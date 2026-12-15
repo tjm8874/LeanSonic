@@ -1071,6 +1071,85 @@ pub fn extract_json_string(body: &str, key: &str) -> Option<String> {
     parse_json_quoted_at(body, val_pos).map(|(s, _)| s)
 }
 
+/// Advance `pos` past a single JSON value (string, balanced object/array, or scalar token).
+fn skip_json_value(src: &str, start: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let &b0 = bytes.get(start)?;
+    match b0 {
+        b'"' => parse_json_quoted_at(src, start).map(|(_, next)| next),
+        b'{' => extract_balanced_json_object(src, start).map(|obj| start + obj.len()),
+        b'[' => extract_balanced_json_array(src, start).map(|arr| start + arr.len()),
+        _ => {
+            let mut pos = start;
+            while pos < bytes.len()
+                && !matches!(bytes[pos], b',' | b'}' | b']')
+                && !bytes[pos].is_ascii_whitespace()
+            {
+                pos += 1;
+            }
+            if pos > start {
+                Some(pos)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Depth-aware top-level JSON object key lookup (`#939`): matches ONLY keys at depth 1 of
+/// `obj`, skipping nested `{...}` / `[...]` values and quoted strings so nested fields
+/// (e.g. `function.arguments.id` or `meta.tool_call_id`) never shadow or substitute for
+/// top-level `tool_calls[].id` or `messages[].tool_call_id`.
+fn find_top_level_json_key_value_start(obj: &str, key: &str) -> Option<usize> {
+    let bytes = obj.as_bytes();
+    let mut pos = 0usize;
+    let skip_ws = |p: &mut usize| {
+        while *p < bytes.len() && bytes[*p].is_ascii_whitespace() {
+            *p += 1;
+        }
+    };
+    skip_ws(&mut pos);
+    if bytes.get(pos) != Some(&b'{') {
+        return None;
+    }
+    pos += 1;
+    loop {
+        skip_ws(&mut pos);
+        if pos >= bytes.len() || bytes[pos] == b'}' {
+            return None;
+        }
+        if bytes[pos] != b'"' {
+            return None;
+        }
+        let (parsed_key, after_key) = parse_json_quoted_at(obj, pos)?;
+        pos = after_key;
+        skip_ws(&mut pos);
+        if bytes.get(pos) != Some(&b':') {
+            return None;
+        }
+        pos += 1;
+        skip_ws(&mut pos);
+        if pos >= bytes.len() {
+            return None;
+        }
+        if parsed_key == key {
+            return Some(pos);
+        }
+        pos = skip_json_value(obj, pos)?;
+        skip_ws(&mut pos);
+        if bytes.get(pos) == Some(&b',') {
+            pos += 1;
+        } else {
+            return None;
+        }
+    }
+}
+
+fn extract_top_level_json_string(obj: &str, key: &str) -> Option<String> {
+    let val_pos = find_top_level_json_key_value_start(obj, key)?;
+    parse_json_quoted_at(obj, val_pos).map(|(s, _)| s)
+}
+
 pub fn extract_json_usize(body: &str, key: &str) -> Option<usize> {
     let val_pos = find_json_key_value_start(body, key)?;
     let digits: String = body[val_pos..]
@@ -1255,7 +1334,7 @@ fn parse_json_object_kv_pairs(raw: &str) -> Result<Vec<(String, String)>, ()> {
 /// `Tessera#3102` so multi-turn agent error-recovery sessions stay alive. Explicit non-object
 /// JSON arguments (e.g., `[1,2]` or primitive values) are rejected cleanly.
 fn parse_message_tool_calls(msg_obj: &str) -> Result<Vec<ChatToolCall>, &'static str> {
-    let Some(arr_start) = find_json_key_value_start(msg_obj, "tool_calls") else {
+    let Some(arr_start) = find_top_level_json_key_value_start(msg_obj, "tool_calls") else {
         return Ok(Vec::new());
     };
     let rest = msg_obj[arr_start..].trim_start();
@@ -1277,41 +1356,42 @@ fn parse_message_tool_calls(msg_obj: &str) -> Result<Vec<ChatToolCall>, &'static
         if arr_slice.as_bytes()[cursor] == b'{' {
             let tc_obj = extract_balanced_json_object(arr_slice, cursor)
                 .ok_or("malformed object inside `tool_calls`")?;
-            let id = extract_json_string(tc_obj, "id").unwrap_or_default();
-            let fn_start = find_json_key_value_start(tc_obj, "function")
+            let id = extract_top_level_json_string(tc_obj, "id").unwrap_or_default();
+            let fn_start = find_top_level_json_key_value_start(tc_obj, "function")
                 .ok_or("missing `function` object in `tool_calls` entry")?;
             let fn_rest = tc_obj[fn_start..].trim_start();
             let fn_offset = tc_obj.len() - fn_rest.len();
             let fn_obj = extract_balanced_json_object(tc_obj, fn_offset)
                 .ok_or("malformed `function` object in `tool_calls` entry")?;
-            let name = extract_json_string(fn_obj, "name")
+            let name = extract_top_level_json_string(fn_obj, "name")
                 .ok_or("missing `function.name` in `tool_calls` entry")?;
             let trimmed_name = name.trim();
             if trimmed_name.is_empty() {
                 return Err("empty `function.name` in `tool_calls` entry");
             }
-            let raw_args = if let Some(arg_start) = find_json_key_value_start(fn_obj, "arguments") {
-                let arg_rest = fn_obj[arg_start..].trim_start();
-                if arg_rest.starts_with("null") {
-                    String::new()
-                } else if arg_rest.starts_with('"') {
-                    let q_idx = fn_obj.len() - arg_rest.len();
-                    let (s, _) = parse_json_quoted_at(fn_obj, q_idx)
-                        .ok_or("malformed string in `tool_calls.function.arguments`")?;
-                    s
-                } else if arg_rest.starts_with('{') {
-                    let o_idx = fn_obj.len() - arg_rest.len();
-                    extract_balanced_json_object(fn_obj, o_idx)
-                        .ok_or("malformed object in `tool_calls.function.arguments`")?
-                        .to_string()
-                } else {
-                    return Err(
+            let raw_args =
+                if let Some(arg_start) = find_top_level_json_key_value_start(fn_obj, "arguments") {
+                    let arg_rest = fn_obj[arg_start..].trim_start();
+                    if arg_rest.starts_with("null") {
+                        String::new()
+                    } else if arg_rest.starts_with('"') {
+                        let q_idx = fn_obj.len() - arg_rest.len();
+                        let (s, _) = parse_json_quoted_at(fn_obj, q_idx)
+                            .ok_or("malformed string in `tool_calls.function.arguments`")?;
+                        s
+                    } else if arg_rest.starts_with('{') {
+                        let o_idx = fn_obj.len() - arg_rest.len();
+                        extract_balanced_json_object(fn_obj, o_idx)
+                            .ok_or("malformed object in `tool_calls.function.arguments`")?
+                            .to_string()
+                    } else {
+                        return Err(
                         "invalid `tool_calls.function.arguments` (expected JSON string or object)",
                     );
-                }
-            } else {
-                String::new()
-            };
+                    }
+                } else {
+                    String::new()
+                };
             let trimmed_args = raw_args.trim();
             let (parsed_params, recovered_malformed) = if trimmed_args.is_empty() {
                 (Vec::new(), false)
@@ -1400,19 +1480,19 @@ pub fn parse_tool_choice_field(body: &str) -> Result<Option<ToolChoice>, &'stati
         let Some(obj) = extract_balanced_json_object(body, obj_start) else {
             return Err("unterminated object in `tool_choice`");
         };
-        let ty = extract_json_string(obj, "type")
+        let ty = extract_top_level_json_string(obj, "type")
             .ok_or("missing `type` in `tool_choice` object (expected \"function\")")?;
         if !ty.trim().eq_ignore_ascii_case("function") {
             return Err("invalid `tool_choice.type` (expected \"function\")");
         }
-        let fn_start = find_json_key_value_start(obj, "function")
+        let fn_start = find_top_level_json_key_value_start(obj, "function")
             .ok_or("missing `function` object in `tool_choice`")?;
         let fn_rest = obj[fn_start..].trim_start();
         let fn_obj_start = obj.len() - fn_rest.len();
         let fn_obj = extract_balanced_json_object(obj, fn_obj_start)
             .ok_or("malformed `tool_choice.function` object")?;
-        let name =
-            extract_json_string(fn_obj, "name").ok_or("missing `tool_choice.function.name`")?;
+        let name = extract_top_level_json_string(fn_obj, "name")
+            .ok_or("missing `tool_choice.function.name`")?;
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return Err("empty `tool_choice.function.name`");
@@ -1655,10 +1735,11 @@ pub fn parse_openai_generation_request(
         }
         if b0 == b'{' {
             if let Some(obj) = extract_balanced_json_object(msgs_slice, cursor) {
-                let role = extract_json_string(obj, "role").unwrap_or_else(|| "user".to_string());
-                let content_opt = extract_json_string(obj, "content");
+                let role = extract_top_level_json_string(obj, "role")
+                    .unwrap_or_else(|| "user".to_string());
+                let content_opt = extract_top_level_json_string(obj, "content");
                 let tool_calls = parse_message_tool_calls(obj)?;
-                let tool_call_id = extract_json_string(obj, "tool_call_id");
+                let tool_call_id = extract_top_level_json_string(obj, "tool_call_id");
                 if content_opt.is_some() || !tool_calls.is_empty() {
                     let content = content_opt.unwrap_or_default();
                     if !content.is_empty() {
