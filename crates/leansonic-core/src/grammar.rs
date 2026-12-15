@@ -1563,18 +1563,85 @@ impl GrammarState {
 // 4. Compiled Token-Level Grammar Engine (`CompiledGrammar` + LRU Bitset Cache)
 // ---------------------------------------------------------------------------
 
-/// Shared read-only vocabulary byte table + first-byte bucket index (`#942`).
+/// Second-byte CSR sub-index for a high-fanout first-byte bucket (`#957`, clean-room adaptation
+/// inspired by `Basalt PR #2528` / `XGrammar` / `DOMINO`).
+/// Splits tokens starting with `b0` into:
+/// - `len1_tids`: tokens of exact length 1 (`[b0]`), unconditionally accepted when `Frame::Literal`
+///   has 1 remaining byte `b0`, preserving duplicate IDs.
+/// - `offsets[257]` + `tids`: tokens of length `>= 2` grouped contiguously by `bytes[1]`, so
+///   building `AllowBitset` scans ONLY second bytes permitted by the hoisted post-literal state `S'`.
+#[derive(Debug, Clone)]
+pub struct SecondByteBucket {
+    pub len1_tids: Vec<u32>,
+    pub offsets: [u32; 257],
+    pub tids: Vec<u32>,
+}
+
+impl SecondByteBucket {
+    fn build(bucket: &[u32], vocab_bytes: &[Vec<u8>]) -> Self {
+        let mut len1_tids = Vec::new();
+        let mut counts = [0u32; 256];
+        let mut total_ge2 = 0usize;
+        for &tid in bucket {
+            let bytes = &vocab_bytes[tid as usize];
+            if bytes.len() == 1 {
+                len1_tids.push(tid);
+            } else if bytes.len() >= 2 {
+                counts[bytes[1] as usize] += 1;
+                total_ge2 += 1;
+            }
+        }
+        let mut offsets = [0u32; 257];
+        for b1 in 0..256 {
+            offsets[b1 + 1] = offsets[b1] + counts[b1];
+        }
+        let mut cursor = offsets;
+        let mut tids = vec![0u32; total_ge2];
+        for &tid in bucket {
+            let bytes = &vocab_bytes[tid as usize];
+            if bytes.len() >= 2 {
+                let b1 = bytes[1] as usize;
+                let pos = cursor[b1] as usize;
+                tids[pos] = tid;
+                cursor[b1] += 1;
+            }
+        }
+        Self {
+            len1_tids,
+            offsets,
+            tids,
+        }
+    }
+
+    #[inline]
+    pub fn slice_for_second_byte(&self, b1: u8) -> &[u32] {
+        let start = self.offsets[b1 as usize] as usize;
+        let end = self.offsets[b1 as usize + 1] as usize;
+        &self.tids[start..end]
+    }
+
+    pub fn approx_heap_bytes(&self) -> usize {
+        self.len1_tids.len() * 4 + self.tids.len() * 4 + std::mem::size_of::<[u32; 257]>()
+    }
+}
+
+/// Minimum first-byte bucket size to build a `SecondByteBucket` CSR sub-index (`#957`).
+/// Always includes `b' '` (`0x20`) when non-empty; caps total shared host index well under `1 MiB`.
+const SECOND_BYTE_INDEX_MIN_BUCKET: usize = 2048;
+
+/// Shared read-only vocabulary byte table + first-byte bucket index (`#942`, `#957`).
 /// Constructed once per server/tokenizer (`Arc`-shared) so per-request `CompiledGrammar`
 /// instantiation avoids re-indexing 248K vocabulary tokens on every guided request.
-/// Also precomputes `string_body_safe_mask` + `string_body_special_tids` so building an
-/// `AllowBitset` for `Frame::StringBody { escaped: false }` is O(special_tokens) (~80× faster,
-/// bit-for-bit identical to a full 248K vocabulary scan).
+/// Also precomputes `string_body_safe_mask` + `string_body_special_tids` (`#942`) and
+/// `second_byte_index` (`#957`) so both `Frame::StringBody` and single-byte `Frame::Literal`
+/// (`": "` trailing space) bitset builds avoid scanning rejected tokens and cloning `GrammarState`.
 #[derive(Debug, Clone)]
 pub struct SharedGrammarVocab {
     pub vocab_bytes: Arc<Vec<Vec<u8>>>,
     pub first_byte_buckets: Arc<Vec<Vec<u32>>>,
     pub string_body_safe_mask: Arc<AllowBitset>,
     pub string_body_special_tids: Arc<Vec<u32>>,
+    pub second_byte_index: Arc<Vec<Option<SecondByteBucket>>>,
 }
 
 impl SharedGrammarVocab {
@@ -1594,12 +1661,30 @@ impl SharedGrammarVocab {
                 }
             }
         }
+        let mut second_byte_index: Vec<Option<SecondByteBucket>> = vec![None; 256];
+        for (b0, bucket) in first_byte_buckets.iter().enumerate() {
+            if !bucket.is_empty()
+                && (b0 == b' ' as usize || bucket.len() >= SECOND_BYTE_INDEX_MIN_BUCKET)
+            {
+                second_byte_index[b0] = Some(SecondByteBucket::build(bucket, &vocab_bytes));
+            }
+        }
         Self {
             vocab_bytes: Arc::new(vocab_bytes),
             first_byte_buckets: Arc::new(first_byte_buckets),
             string_body_safe_mask: Arc::new(string_body_safe_mask),
             string_body_special_tids: Arc::new(string_body_special_tids),
+            second_byte_index: Arc::new(second_byte_index),
         }
+    }
+
+    /// Total host heap bytes used by the `Arc`-shared second-byte CSR index (`#957`).
+    pub fn second_byte_index_bytes(&self) -> usize {
+        self.second_byte_index
+            .iter()
+            .filter_map(Option::as_ref)
+            .map(SecondByteBucket::approx_heap_bytes)
+            .sum()
     }
 }
 
@@ -1657,6 +1742,8 @@ pub struct CompiledGrammar {
     string_body_safe_mask: Arc<AllowBitset>,
     /// Tokens with `b0 >= 0x20` containing `"`, `\`, or `< 0x20` requiring transition check (`#942`).
     string_body_special_tids: Arc<Vec<u32>>,
+    /// Second-byte CSR sub-index for high-fanout first-byte buckets (`#957`, `Arc`-shared).
+    second_byte_index: Arc<Vec<Option<SecondByteBucket>>>,
     eos_token_ids: Vec<u32>,
     /// Control token IDs (such as `<|content_invoke_tool_json|>`) that transition from
     /// an initial pre-grammar state into the structured JSON state even with empty byte strings.
@@ -1696,6 +1783,7 @@ impl CompiledGrammar {
             first_byte_buckets: Arc::clone(&vocab.first_byte_buckets),
             string_body_safe_mask: Arc::clone(&vocab.string_body_safe_mask),
             string_body_special_tids: Arc::clone(&vocab.string_body_special_tids),
+            second_byte_index: Arc::clone(&vocab.second_byte_index),
             eos_token_ids,
             control_token_transitions: Vec::new(),
             awaiting_control_opener: false,
@@ -1738,6 +1826,7 @@ impl CompiledGrammar {
             first_byte_buckets: Arc::clone(&self.first_byte_buckets),
             string_body_safe_mask: Arc::clone(&self.string_body_safe_mask),
             string_body_special_tids: Arc::clone(&self.string_body_special_tids),
+            second_byte_index: Arc::clone(&self.second_byte_index),
             eos_token_ids: self.eos_token_ids.clone(),
             control_token_transitions: self.control_token_transitions.clone(),
             awaiting_control_opener: self.awaiting_control_opener,
@@ -1819,6 +1908,75 @@ impl CompiledGrammar {
                 let bytes = &self.vocab_bytes[tid as usize];
                 if state.can_accept_bytes(bytes) {
                     bs.allow(tid as usize);
+                }
+            }
+            bs
+        } else if let Some(Frame::Literal { bytes: lit, pos }) = state.stack.last() {
+            // Issue #957 (`literal_one_byte_second_byte_split_equiv_957` &
+            // `literal_prefix_shared_next_state_equiv_957`): hoist post-literal state `S'` and
+            // `next_allowed = S'.allowed_bytes()` ONCE instead of cloning `GrammarState` per token!
+            let mut bs = AllowBitset::new_empty(n_vocab);
+            let rem = &lit[*pos..];
+            if !rem.is_empty() {
+                let mut next_state = state.clone();
+                next_state.stack.pop();
+                next_state.normalize();
+                let next_allowed = next_state.allowed_bytes();
+                let b0 = rem[0];
+                if rem.len() == 1 {
+                    if let Some(sb) = &self.second_byte_index[b0 as usize] {
+                        for &tid in &sb.len1_tids {
+                            bs.allow(tid as usize);
+                        }
+                        for (wi, &word) in next_allowed.iter().enumerate() {
+                            let mut w = word;
+                            while w != 0 {
+                                let bit = w.trailing_zeros() as usize;
+                                w &= w - 1;
+                                let b1 = ((wi << 6) + bit) as u8;
+                                for &tid in sb.slice_for_second_byte(b1) {
+                                    let bytes = &self.vocab_bytes[tid as usize];
+                                    if next_state.can_accept_bytes(&bytes[1..]) {
+                                        bs.allow(tid as usize);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for &tid in &self.first_byte_buckets[b0 as usize] {
+                            let bytes = &self.vocab_bytes[tid as usize];
+                            if bytes.len() == 1 {
+                                bs.allow(tid as usize);
+                            } else {
+                                let b1 = bytes[1];
+                                if ((next_allowed[(b1 >> 6) as usize] >> (b1 & 63)) & 1) != 0
+                                    && next_state.can_accept_bytes(&bytes[1..])
+                                {
+                                    bs.allow(tid as usize);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for &tid in &self.first_byte_buckets[b0 as usize] {
+                        let bytes = &self.vocab_bytes[tid as usize];
+                        if bytes.len() < rem.len() {
+                            if rem.starts_with(bytes) {
+                                bs.allow(tid as usize);
+                            }
+                        } else if bytes.len() == rem.len() {
+                            if bytes.as_slice() == rem {
+                                bs.allow(tid as usize);
+                            }
+                        } else if bytes.starts_with(rem) {
+                            let b_next = bytes[rem.len()];
+                            if ((next_allowed[(b_next >> 6) as usize] >> (b_next & 63)) & 1) != 0
+                                && next_state.can_accept_bytes(&bytes[rem.len()..])
+                            {
+                                bs.allow(tid as usize);
+                            }
+                        }
+                    }
                 }
             }
             bs
@@ -1974,6 +2132,70 @@ impl CompiledGrammar {
         }
         if state.is_unescaped_string_body() && self.string_body_safe_mask.count_allowed() > 1 {
             return None;
+        }
+        if let Some(Frame::Literal { bytes: lit, pos }) = state.stack.last() {
+            let rem = &lit[*pos..];
+            if rem.is_empty() {
+                return None;
+            }
+            let mut next_state = state.clone();
+            next_state.stack.pop();
+            next_state.normalize();
+            let next_allowed = next_state.allowed_bytes();
+            let b0 = rem[0];
+            let mut found: Option<u32> = None;
+            let mut record = |tid: u32| -> bool {
+                if let Some(prev) = found {
+                    if prev != tid {
+                        return false;
+                    }
+                } else {
+                    found = Some(tid);
+                }
+                true
+            };
+            if rem.len() == 1 {
+                if let Some(sb) = &self.second_byte_index[b0 as usize] {
+                    for &tid in &sb.len1_tids {
+                        if !record(tid) {
+                            return None;
+                        }
+                    }
+                    for (wi, &word) in next_allowed.iter().enumerate() {
+                        let mut w = word;
+                        while w != 0 {
+                            let bit = w.trailing_zeros() as usize;
+                            w &= w - 1;
+                            let b1 = ((wi << 6) + bit) as u8;
+                            for &tid in sb.slice_for_second_byte(b1) {
+                                let bytes = &self.vocab_bytes[tid as usize];
+                                if next_state.can_accept_bytes(&bytes[1..]) && !record(tid) {
+                                    return None;
+                                }
+                            }
+                        }
+                    }
+                    return found;
+                }
+            }
+            for &tid in &self.first_byte_buckets[b0 as usize] {
+                let bytes = &self.vocab_bytes[tid as usize];
+                let ok = if bytes.len() < rem.len() {
+                    rem.starts_with(bytes)
+                } else if bytes.len() == rem.len() {
+                    bytes.as_slice() == rem
+                } else if bytes.starts_with(rem) {
+                    let b_next = bytes[rem.len()];
+                    ((next_allowed[(b_next >> 6) as usize] >> (b_next & 63)) & 1) != 0
+                        && next_state.can_accept_bytes(&bytes[rem.len()..])
+                } else {
+                    false
+                };
+                if ok && !record(tid) {
+                    return None;
+                }
+            }
+            return found;
         }
         let mut found: Option<u32> = None;
         if state.is_accepting() {
@@ -3167,5 +3389,106 @@ mod tests {
             (vec![0], vec![false]),
             "when count_allowed() > 1, walk_forced_spec_drafts MUST NOT force longest token 1 over draft 0 (#952)"
         );
+    }
+
+    #[test]
+    fn literal_second_byte_index_matches_bruteforce_0ulp_957() {
+        // Exhaustive #957 CPU equivalence check across trailing-space string (`"`), integer (`-0..9`),
+        // boolean (`t`/`f`), multi-byte literals, duplicate byte IDs, boundary-crossing tokens, and EOS.
+        let schema = JsonSchema::from_json_str(
+            r#"{
+                "type": "object",
+                "properties": {
+                    "s": {"type": "string"},
+                    "n": {"type": "integer"},
+                    "b": {"type": "boolean"}
+                },
+                "required": ["s", "n", "b"],
+                "additionalProperties": false
+            }"#,
+        )
+        .unwrap();
+
+        let mut vocab: Vec<Vec<u8>> = vec![
+            b" ".to_vec(),
+            b" ".to_vec(), // duplicate 1-byte ID for space!
+            b" \"".to_vec(),
+            b" \"Tokyo".to_vec(),
+            b" \"Tokyo\", \"n\": ".to_vec(),
+            b" \"bad\nctrl".to_vec(),
+            b" 42".to_vec(),
+            b" -7".to_vec(),
+            b" -".to_vec(),
+            b" true".to_vec(),
+            b" false".to_vec(),
+            b" t".to_vec(),
+            b" xyz".to_vec(),
+            b" \xff".to_vec(),
+            b"{\"s\":".to_vec(),
+            b"{\"s\": ".to_vec(),
+            b"\", \"n\":".to_vec(),
+            b", \"b\":".to_vec(),
+            b"123".to_vec(),
+            b"true".to_vec(),
+            b"}".to_vec(),
+            vec![], // control / empty
+        ];
+        // Add 256 ASCII/byte singletons + extra space-prefixed decoys
+        for b in 0u8..=127u8 {
+            vocab.push(vec![b]);
+        }
+        for i in 0u8..64u8 {
+            vocab.push(vec![b' ', b'a' + (i % 26), b'0' + (i % 10)]);
+        }
+        let eos = vocab.len() as u32;
+        vocab.push(Vec::new());
+
+        let mut cg = CompiledGrammar::new(
+            GrammarState::from_json_schema(schema),
+            vocab.clone(),
+            vec![eos],
+            64,
+        );
+        let check_state_exact = |cg: &mut CompiledGrammar, label: &str| {
+            let fast_bs = cg.allow_bitset().clone();
+            let mut brute_bs = AllowBitset::new_empty(vocab.len());
+            if cg.state().is_accepting() {
+                brute_bs.allow(eos as usize);
+            }
+            for (tid, bytes) in vocab.iter().enumerate() {
+                if !bytes.is_empty() && cg.state().advance_bytes(bytes).is_some() {
+                    brute_bs.allow(tid);
+                }
+            }
+            assert_eq!(
+                fast_bs.as_u32_slice(),
+                brute_bs.as_u32_slice(),
+                "{label}: fast allow_bitset MUST match advance_bytes brute-force 0-ULP (#957)"
+            );
+            assert_eq!(
+                cg.unique_allowed_token_in_state(cg.state(), cg.is_awaiting_control_opener()),
+                brute_bs.unique_allowed_token(),
+                "{label}: unique_allowed_token_in_state MUST match brute-force unique_allowed_token (#957)"
+            );
+        };
+
+        // 1. Initial multi-byte literal `{"s": `
+        check_state_exact(&mut cg, "init_literal");
+        // 2. Trailing-space literal before string (`"`)
+        assert!(cg.advance_token(14)); // `{"s":`
+        check_state_exact(&mut cg, "trailing_space_before_string");
+        // 3. Advance into string, close quote, reach trailing-space before integer (`-0..9`)
+        assert!(cg.advance_token(3)); // ` "Tokyo`
+        assert!(cg.advance_token(16)); // `", "n":`
+        check_state_exact(&mut cg, "trailing_space_before_int");
+        // 4. Advance integer, reach trailing-space before boolean (`t`/`f`)
+        assert!(cg.advance_token(6)); // ` 42`
+        assert!(cg.advance_token(17)); // `, "b":`
+        check_state_exact(&mut cg, "trailing_space_before_bool");
+        // 5. Advance boolean, close object, check accepting EOS state
+        assert!(cg.advance_token(9)); // ` true`
+        check_state_exact(&mut cg, "before_close_brace");
+        assert!(cg.advance_token(20)); // `}`
+        check_state_exact(&mut cg, "accepting_eos");
     }
 }

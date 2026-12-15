@@ -636,4 +636,123 @@ theorem walk_forced_drafts_excludes_forced_from_spec_accepted_942
       rw [List.length_take]; exact Nat.min_le_left _ _
     omega
 
+-- ============================================================================
+-- 8. Single-Byte Literal Split & Second-Byte Index Equivalence (#957)
+-- ============================================================================
+
+/-- Reference acceptance predicate for a non-empty token `bytes` when the active grammar
+    top frame is `Frame::Literal` with remaining 1-byte suffix `[b0]`, followed by state `S'`
+    whose byte acceptance predicate is `accNext` (`#957`). -/
+def literalOneByteRefAccept (b0 : UInt8) (accNext : List UInt8 → Bool) : List UInt8 → Bool
+  | [] => false
+  | b :: rest =>
+    if b == b0 then
+      match rest with
+      | [] => true
+      | _ => accNext rest
+    else
+      false
+
+/-- Indexed acceptance predicate splitting `len == 1` (`[b0]`) from `len >= 2` (`b0 :: b1 :: tail`),
+    filtering `b1` through `nextAllowed` (`S'.allowed_bytes()`, `#957`). -/
+def literalOneByteIndexedAccept
+    (b0 : UInt8) (nextAllowed : UInt8 → Bool) (accNext : List UInt8 → Bool) :
+    List UInt8 → Bool
+  | [] => false
+  | b :: rest =>
+    if b == b0 then
+      match rest with
+      | [] => true
+      | b1 :: tail => nextAllowed b1 && accNext (b1 :: tail)
+    else
+      false
+
+/-- **Theorem 8a (`literal_one_byte_second_byte_split_equiv_957`, Issue #957)**:
+    Whenever `nextAllowed` is a sound first-byte filter for `accNext`
+    (`∀ b1 tail, accNext (b1 :: tail) = true → nextAllowed b1 = true`), splitting the
+    `b0` bucket into `len == 1` (`len1_tids`) and `nextAllowed`-filtered second-byte sub-buckets
+    (`b1`) accepts the **exact same token set** as full-bucket scanning (`0-ULP`, preserves
+    duplicate byte tokens, length-1 tokens, and boundary-crossing multi-byte tokens identically). -/
+theorem literal_one_byte_second_byte_split_equiv_957
+    (b0 : UInt8) (nextAllowed : UInt8 → Bool) (accNext : List UInt8 → Bool)
+    (hSound : ∀ b1 tail, accNext (b1 :: tail) = true → nextAllowed b1 = true)
+    (bytes : List UInt8) :
+    literalOneByteIndexedAccept b0 nextAllowed accNext bytes =
+      literalOneByteRefAccept b0 accNext bytes := by
+  cases bytes with
+  | nil => rfl
+  | cons b rest =>
+    simp only [literalOneByteIndexedAccept, literalOneByteRefAccept]
+    by_cases hb : (b == b0) = true
+    · simp only [hb, ↓reduceIte]
+      cases rest with
+      | nil => rfl
+      | cons b1 tail =>
+        cases hAcc : accNext (b1 :: tail)
+        · simp [hAcc]
+        · have hNa : nextAllowed b1 = true := hSound b1 tail hAcc
+          simp [hNa, hAcc]
+    · simp [hb]
+
+/-- Reference acceptance predicate for an arbitrary non-empty literal remainder `rem` followed
+    by hoisted post-literal state `S'` (`accNext`, `#957`). -/
+def literalPrefixRefAccept (rem : List UInt8) (accNext : List UInt8 → Bool)
+    (bytes : List UInt8) : Bool :=
+  if bytes.isEmpty then false
+  else if bytes.length < rem.length then
+    (rem.take bytes.length) == bytes
+  else if bytes.length == rem.length then
+    bytes == rem
+  else
+    (bytes.take rem.length == rem) && accNext (bytes.drop rem.length)
+
+/-- Second-byte-guarded acceptance predicate for an arbitrary non-empty literal remainder `rem`
+    using hoisted `S'` and `nextAllowed = S'.allowed_bytes()` (`#957`). -/
+def literalPrefixGuardedAccept (rem : List UInt8) (nextAllowed : UInt8 → Bool)
+    (accNext : List UInt8 → Bool) (bytes : List UInt8) : Bool :=
+  if bytes.isEmpty then false
+  else if bytes.length < rem.length then
+    (rem.take bytes.length) == bytes
+  else if bytes.length == rem.length then
+    bytes == rem
+  else
+    match bytes.drop rem.length with
+    | [] => false
+    | b1 :: tail =>
+      (bytes.take rem.length == rem) && nextAllowed b1 && accNext (b1 :: tail)
+
+/-- **Theorem 8b (`literal_prefix_shared_next_state_equiv_957`, Issue #957)**:
+    Hoisting post-literal state `S'` and gating `bytes.drop rem.length` on `nextAllowed`
+    is identically equal to `literalPrefixRefAccept` for every `rem` and every token `bytes`. -/
+theorem literal_prefix_shared_next_state_equiv_957
+    (rem : List UInt8) (nextAllowed : UInt8 → Bool) (accNext : List UInt8 → Bool)
+    (hSound : ∀ b1 tail, accNext (b1 :: tail) = true → nextAllowed b1 = true)
+    (bytes : List UInt8) :
+    literalPrefixGuardedAccept rem nextAllowed accNext bytes =
+      literalPrefixRefAccept rem accNext bytes := by
+  unfold literalPrefixGuardedAccept literalPrefixRefAccept
+  by_cases hEmp : bytes.isEmpty = true
+  · simp [hEmp]
+  · simp only [hEmp, Bool.false_eq_true, ↓reduceIte]
+    by_cases hLt : bytes.length < rem.length
+    · simp [hLt]
+    · simp only [hLt, ↓reduceIte]
+      by_cases hEq : (bytes.length == rem.length) = true
+      · simp [hEq]
+      · simp only [hEq, Bool.false_eq_true, ↓reduceIte]
+        have hGt : rem.length < bytes.length := by
+          have hNe : bytes.length ≠ rem.length := by
+            intro h; exact hEq (beq_iff_eq.mpr h)
+          omega
+        cases hDrop : bytes.drop rem.length with
+        | nil =>
+          have hLen : (bytes.drop rem.length).length = 0 := by rw [hDrop]; rfl
+          rw [List.length_drop] at hLen
+          omega
+        | cons b1 tail =>
+          cases hAcc : accNext (b1 :: tail)
+          · simp [hAcc]
+          · have hNa : nextAllowed b1 = true := hSound b1 tail hAcc
+            simp [hNa, hAcc]
+
 end LeanSonic.Proofs.GrammarBitset
