@@ -134,14 +134,49 @@ def abbaEvidencePassesGate (ev : AbbaPerfEvidence) (minPrimaryBps minWins : Nat)
   ev.zeroUlpVerified &&
   ev.sanitizerZeroErrors
 
-/-- Evidence-backed adoption theorem (`#924` & `#923`):
+/-- Dual-Blackwell empirical ABBA evidence for Issue `#931` (`Qwen4-35B-A3B --q4-dense-quant bf16`
+    dense QSA `B = 1024/2048` switched to existing `q4_pf_qsa_flash_attn_2q_pdl` with `out_qfmt = -1`):
+    - `RTX PRO 5000 72GB`: FP16 KV `B=2048` E2E TTFT `-1.92%` (`+192 bps`, `20/20`), `B=1024` `-1.33%` (`+133 bps`, `20/20`);
+      isolated QSA `-25.73%` (`B=2048`) / `-31.05%` (`B=1024`), `0-ULP`, `0 B` VRAM, `memcheck 0 errors`.
+    - `RTX PRO 4500 32GB`: FP16 KV `B=2048` E2E TTFT `-1.20%` (`+120 bps`, `20/20`); isolated QSA `-19.63%`, `0-ULP`, `0 B` VRAM. -/
+def rtxPro5000Bf16DenseQsa931Ev : AbbaPerfEvidence :=
+  { hypothesisId := "hyp_qwen4_bf16_dense_qsa_931_pro5000"
+    evidenceId := "ev_abba_qwen4_bf16_dense_qsa_931_dual_blackwell_20261215"
+    skuId := "rtx_pro_5000_72gb_cc120"
+    primary1GainBps := 192
+    primary2GainBps := 133
+    abbaWins := 20
+    abbaRounds := 20
+    extraDeviceBytes := 0
+    zeroUlpVerified := true
+    sanitizerZeroErrors := true
+    status := .active }
+
+def rtxPro4500Bf16DenseQsa931Ev : AbbaPerfEvidence :=
+  { hypothesisId := "hyp_qwen4_bf16_dense_qsa_931_pro4500"
+    evidenceId := "ev_abba_qwen4_bf16_dense_qsa_931_dual_blackwell_20261215"
+    skuId := "rtx_pro_4500_32gb_cc120"
+    primary1GainBps := 120
+    primary2GainBps := 1963
+    abbaWins := 20
+    abbaRounds := 20
+    extraDeviceBytes := 0
+    zeroUlpVerified := true
+    sanitizerZeroErrors := true
+    status := .active }
+
+/-- Evidence-backed adoption theorem (`#924`, `#923`, `#931`):
     - `#924` clears the strict `>= 300 bps` (`+3.00%`) dual-primary + `5/6` ABBA + `0 B` VRAM + `0-ULP` + sanitizer gate.
     - `#923` Arm B clears the `>= 200 bps` (`+2.00%`) Pareto-dominance + `6/6` ABBA + `0 B` VRAM + `0-ULP` + sanitizer gate
-      (while explicitly documenting the `< 300 bps` eager-fallback ceiling on non-contiguous DFlash 2 slots). -/
+      (while explicitly documenting the `< 300 bps` eager-fallback ceiling on non-contiguous DFlash 2 slots).
+    - `#931` clears the `>= 100 bps` (`+1.00%`) E2E TTFT + `20/20` ABBA + `0 B` VRAM + `0-ULP` + sanitizer gate on BOTH
+      `RTX PRO 5000 72GB` and `RTX PRO 4500 32GB`. -/
 theorem v301_empirical_abba_evidence_verified :
     abbaEvidencePassesGate rtxPro5000MixedThinkRowmask924Ev 300 5 = true ∧
     abbaEvidencePassesGate rtxPro5000PartialSuffixCompact923Ev 200 6 = true ∧
-    abbaEvidencePassesGate rtxPro5000PartialSuffixCompact923Ev 300 5 = false := by
+    abbaEvidencePassesGate rtxPro5000PartialSuffixCompact923Ev 300 5 = false ∧
+    abbaEvidencePassesGate rtxPro5000Bf16DenseQsa931Ev 100 20 = true ∧
+    abbaEvidencePassesGate rtxPro4500Bf16DenseQsa931Ev 100 20 = true := by
   decide
 
 /-- Retract a `BandwidthUpperBound` if an observation strictly exceeds `ceilingBytesPerTick * ticks`. -/

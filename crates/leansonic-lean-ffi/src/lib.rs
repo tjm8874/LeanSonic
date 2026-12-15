@@ -120,6 +120,13 @@ extern "C" {
         history_len: u64,
         max_k: u64,
     ) -> u64;
+    fn leansonic_v3_plan_q4_bf16_dense_qsa_931(
+        kv_mode: u64,
+        sel_ptr: u64,
+        start_pos: u64,
+        b_tokens: u64,
+        sm_maj: u64,
+    ) -> u64;
 }
 
 /// Initialize the statically-linked Lean 4.36.0 runtime once (no-op when `lean-ffi` is disabled).
@@ -720,6 +727,28 @@ pub fn q4_suffix_peek_bounds_928_layer1(
             anchored_n,
             history_len,
             max_k,
+        )
+    }
+}
+
+pub fn plan_q4_bf16_dense_qsa_931_packed_layer1(
+    kv_mode: u64,
+    sel_ptr: u64,
+    start_pos: u64,
+    b_tokens: u64,
+    sm_maj: u64,
+) -> u64 {
+    #[cfg(feature = "lean-ffi")]
+    {
+        init_lean_runtime().expect("Lean 4 runtime init");
+        unsafe {
+            leansonic_v3_plan_q4_bf16_dense_qsa_931(kv_mode, sel_ptr, start_pos, b_tokens, sm_maj)
+        }
+    }
+    #[cfg(not(feature = "lean-ffi"))]
+    {
+        leansonic_core::generated_low_ir::plan_q4_bf16_dense_qsa_931_packed_ir(
+            kv_mode, sel_ptr, start_pos, b_tokens, sm_maj,
         )
     }
 }
@@ -1491,5 +1520,22 @@ mod tests {
         bank.arm(1, 18, 4, 20);
         let hist22: Vec<u32> = (0..22).map(|x| x as u32).collect();
         assert!(bank.peek_continuation(1, &hist22, 22, 7).is_none());
+
+        // 3. Issue #931: Layer 1 (Lean 4 FFI) == Layer 2 (LowRustIR) parity across boundaries
+        use leansonic_core::generated_low_ir::plan_q4_bf16_dense_qsa_931_packed_ir;
+        for kv in [0u64, 1, 2] {
+            for sel in [0u64, 1] {
+                for sp in [0u64, 512, 1024, 2048, u64::MAX] {
+                    for b in [0u64, 1, 33, 513, 1024, 2048, 2049] {
+                        for sm in [0u64, 9, 12] {
+                            assert_eq!(
+                                plan_q4_bf16_dense_qsa_931_packed_layer1(kv, sel, sp, b, sm),
+                                plan_q4_bf16_dense_qsa_931_packed_ir(kv, sel, sp, b, sm)
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

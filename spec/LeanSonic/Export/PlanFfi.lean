@@ -165,4 +165,10 @@ def ffiQ4SuffixPeekBounds928
     (q4SuffixPeekBounds928Nat (enabled != 0) slot.toNat srcPos.toNat matchLen.toNat
       anchoredN.toNat historyLen.toNat maxK.toNat)
 
+@[export leansonic_v3_plan_q4_bf16_dense_qsa_931]
+def ffiPlanQ4Bf16DenseQsa931
+    (kvMode selPtr startPos bTokens smMaj : UInt64) : UInt64 :=
+  UInt64.ofNat
+    (packQ4Bf16DenseQsa931Plan kvMode.toNat selPtr.toNat startPos.toNat bTokens.toNat smMaj.toNat)
+
 end LeanSonic.Export.PlanFfi

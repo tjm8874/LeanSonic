@@ -1714,6 +1714,109 @@ impl Qwen4GpuEngine {
         }
         Ok(next_toks)
     }
+
+    /// Issue #931: Unified BF16 `o_proj` QSA FlashAttention launcher (normal & variable-length).
+    /// Dispatches via Lean 4 `LowRustIR` (`plan_q4_bf16_dense_qsa_931_packed_ir`) to the existing
+    /// 15-arg async-K/V reverse-CTA `q4_pf_qsa_flash_attn_2q_pdl` (`out_qfmt = -1`, `out_bf16 = x_bf16`)
+    /// whenever `sm_120`, FP16/INT8 KV (`kv_mode != 2`), `sel_ptr == 0` (dense), `b > 0`, and
+    /// `start_pos + b <= 2048` (default ON; disable via `LEANSONIC_Q4_BF16_QSA_2Q_PDL=0`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn launch_bf16_qsa_flash_attn_931(
+        &self,
+        mut qo: CUdeviceptr,
+        mut qg: CUdeviceptr,
+        mut kc: CUdeviceptr,
+        mut vc: CUdeviceptr,
+        mut ks: CUdeviceptr,
+        mut vs: CUdeviceptr,
+        mut aob: CUdeviceptr,
+        mut start_pos: i32,
+        mut b: i32,
+        mut ki8_attn: i32,
+        mut sel_ptr: CUdeviceptr,
+    ) -> Result<(), String> {
+        static BF16_QSA_2Q_PDL_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let mut ao_null: CUdeviceptr = 0;
+        let sm_maj = self
+            .ctx
+            .compute_capability()
+            .map_or(0u64, |(maj, _)| maj as u64);
+        let plan_931 = if start_pos >= 0
+            && b > 0
+            && *BF16_QSA_2Q_PDL_ENV.get_or_init(|| {
+                std::env::var("LEANSONIC_Q4_BF16_QSA_2Q_PDL")
+                    .map(|v| v != "0")
+                    .unwrap_or(true)
+            }) {
+            crate::generated_low_ir::plan_q4_bf16_dense_qsa_931_packed_ir(
+                self.kv_mode as u64,
+                sel_ptr,
+                start_pos as u64,
+                b as u64,
+                sm_maj,
+            )
+        } else {
+            0
+        };
+        if plan_931 != 0 {
+            let gy = (plan_931 & 0xFFFF) as u32;
+            let bx = ((plan_931 >> 16) & 0xFFFF) as u32;
+            let mut oq_null: CUdeviceptr = 0;
+            let mut osc_null: CUdeviceptr = 0;
+            let mut qf: i32 = -1;
+            let mut a15: [*mut c_void; 15] = [
+                (&mut qo as *mut CUdeviceptr).cast(),
+                (&mut qg as *mut CUdeviceptr).cast(),
+                (&mut kc as *mut CUdeviceptr).cast(),
+                (&mut vc as *mut CUdeviceptr).cast(),
+                (&mut ks as *mut CUdeviceptr).cast(),
+                (&mut vs as *mut CUdeviceptr).cast(),
+                (&mut ao_null as *mut CUdeviceptr).cast(),
+                (&mut aob as *mut CUdeviceptr).cast(),
+                (&mut oq_null as *mut CUdeviceptr).cast(),
+                (&mut osc_null as *mut CUdeviceptr).cast(),
+                (&mut qf as *mut i32).cast(),
+                (&mut start_pos as *mut i32).cast(),
+                (&mut b as *mut i32).cast(),
+                (&mut ki8_attn as *mut i32).cast(),
+                (&mut sel_ptr as *mut CUdeviceptr).cast(),
+            ];
+            return self.launch_pdl(self.fns.pf_qsa_flash_attn_2q_pdl, 2, gy, bx, &mut a15);
+        }
+        let mut a12: [*mut c_void; 12] = [
+            (&mut qo as *mut CUdeviceptr).cast(),
+            (&mut qg as *mut CUdeviceptr).cast(),
+            (&mut kc as *mut CUdeviceptr).cast(),
+            (&mut vc as *mut CUdeviceptr).cast(),
+            (&mut ks as *mut CUdeviceptr).cast(),
+            (&mut vs as *mut CUdeviceptr).cast(),
+            (&mut ao_null as *mut CUdeviceptr).cast(),
+            (&mut aob as *mut CUdeviceptr).cast(),
+            (&mut start_pos as *mut i32).cast(),
+            (&mut b as *mut i32).cast(),
+            (&mut ki8_attn as *mut i32).cast(),
+            (&mut sel_ptr as *mut CUdeviceptr).cast(),
+        ];
+        if self.kv_mode == 2 {
+            self.launch(self.fns.pf_qsa_flash_attn_nvfp4, 2, b as u32, 256, &mut a12)
+        } else if sel_ptr != 0 && start_pos >= 4096 {
+            self.launch(
+                self.fns.pf_qsa_flash_attn_2q,
+                2,
+                (b as u32).div_ceil(2),
+                128,
+                &mut a12,
+            )
+        } else {
+            self.launch(
+                self.fns.pf_qsa_flash_attn,
+                2,
+                (b as u32).div_ceil(4),
+                256,
+                &mut a12,
+            )
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1791,5 +1894,35 @@ mod v3_bf16_tc_launch_planner_tests {
         assert_eq!(plan_q4_nvfp4_streamk_packed_ir(4096, 100, 110), 0);
         assert_eq!(plan_q4_nvfp4_streamk_packed_ir(4096, 4096, 0), 0);
         assert_eq!(plan_q4_nvfp4_streamk_packed_ir(4096, 4096, 65_536), 0);
+    }
+
+    #[test]
+    fn bf16_dense_qsa_931_planner_admits_fp16_int8_dense_and_rejects_faults() {
+        use crate::generated_low_ir::plan_q4_bf16_dense_qsa_931_packed_ir;
+        // FP16 (kv=0) & INT8 (kv=1) dense <= 2048 on sm_120 -> grid_y = ceil(b/4), block = 256, id = 1
+        let p2048 = plan_q4_bf16_dense_qsa_931_packed_ir(0, 0, 0, 2048, 12);
+        assert_eq!(p2048 & 0xFFFF, 512);
+        assert_eq!((p2048 >> 16) & 0xFFFF, 256);
+        assert_eq!((p2048 >> 32) & 0xFFFF, 1);
+
+        let p33_i8 = plan_q4_bf16_dense_qsa_931_packed_ir(1, 0, 512, 33, 12);
+        assert_eq!(p33_i8 & 0xFFFF, 9);
+        assert_eq!((p33_i8 >> 16) & 0xFFFF, 256);
+
+        // Planted faults / fallback boundaries: NVFP4 KV (kv=2), sparse sel_ptr != 0,
+        // start+b > 2048, b=0, non-Blackwell sm_maj != 12, and u64::MAX saturating overflow
+        assert_eq!(plan_q4_bf16_dense_qsa_931_packed_ir(2, 0, 0, 2048, 12), 0);
+        assert_eq!(plan_q4_bf16_dense_qsa_931_packed_ir(0, 1, 0, 2048, 12), 0);
+        assert_eq!(plan_q4_bf16_dense_qsa_931_packed_ir(0, 0, 0, 2049, 12), 0);
+        assert_eq!(
+            plan_q4_bf16_dense_qsa_931_packed_ir(0, 0, 1025, 1024, 12),
+            0
+        );
+        assert_eq!(plan_q4_bf16_dense_qsa_931_packed_ir(0, 0, 0, 0, 12), 0);
+        assert_eq!(plan_q4_bf16_dense_qsa_931_packed_ir(0, 0, 0, 2048, 9), 0);
+        assert_eq!(
+            plan_q4_bf16_dense_qsa_931_packed_ir(0, 0, u64::MAX, 1, 12),
+            0
+        );
     }
 }
