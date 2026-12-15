@@ -1016,7 +1016,487 @@ theorem ir_shortlist_bound_k_sup_exact (kSup supportLen : Nat) :
   · unfold shortlistBoundKSupNat
     exact Nat.min_le_right _ _
 
-/-- Complete list of Lean v3.0.0 Layer 2 functions emitted into `generated_low_ir.rs` (18 functions). -/
+/-- #924 Wave slot-mask 4-class classifier (Lean LowRustIR SSOT):
+    - `0` = `UniformUnmasked` (all slots unmasked, or empty)
+    - `1` = `UniformForbidThink` (all slots forbid_thinking, zero AllowBitset)
+    - `2` = `MixedForbidThinkOnly` (0 < forbidCount < activeCount, zero AllowBitset)
+    - `3` = `HeterogeneousBitset` (any AllowBitset active, or invalid count fail-closed). -/
+def classifyBatchSlotMasks924Nat (anyBitset : Bool) (forbidCount activeCount : Nat) : Nat :=
+  if activeCount == 0 then 0
+  else if anyBitset then 3
+  else if forbidCount == 0 then 0
+  else if forbidCount == activeCount then 1
+  else if forbidCount < activeCount then 2
+  else 3
+
+def irClassifyBatchSlotMasks924Expr : U64Expr :=
+  let anyB := BoolExpr.var "any_bitset"
+  let fCnt := U64Expr.var "forbid_count"
+  let aCnt := U64Expr.var "active_count"
+  U64Expr.ite (.eq aCnt (.lit 0)) (.lit 0) <|
+  U64Expr.ite anyB (.lit 3) <|
+  U64Expr.ite (.eq fCnt (.lit 0)) (.lit 0) <|
+  U64Expr.ite (.eq fCnt aCnt) (.lit 1) <|
+  U64Expr.ite (.lt fCnt aCnt) (.lit 2) (.lit 3)
+
+def irClassifyBatchSlotMasks924Fn : FnDecl :=
+  { name := "classify_batch_slot_masks_924_ir"
+    doc := "Lean v3.0.0+ LowRustIR (#924): 4-class wave mask classifier (0=Unmasked, 1=UniformForbid, 2=MixedForbidOnly, 3=Bitset/FailClosed)."
+    params := [("any_bitset", .bool), ("forbid_count", .u64), ("active_count", .u64)]
+    body := .retU64 irClassifyBatchSlotMasks924Expr }
+
+theorem ir_classify_batch_slot_masks_924_exact
+    (anyBitset : Bool) (forbidCount activeCount : Nat) :
+    let env : Env :=
+      { u64Val := fun s =>
+          if s == "forbid_count" then forbidCount
+          else if s == "active_count" then activeCount
+          else 0
+        boolVal := fun s => if s == "any_bitset" then anyBitset else false }
+    evalU64 env irClassifyBatchSlotMasks924Expr =
+      classifyBatchSlotMasks924Nat anyBitset forbidCount activeCount := by
+  have hNe : ("active_count" == "forbid_count") = false := by decide
+  have h0 : Nat.min u64MaxNat 0 = 0 := by decide
+  have h1 : Nat.min u64MaxNat 1 = 1 := by decide
+  have h2 : Nat.min u64MaxNat 2 = 2 := by decide
+  have h3 : Nat.min u64MaxNat 3 = 3 := by decide
+  simp only [irClassifyBatchSlotMasks924Expr, classifyBatchSlotMasks924Nat, evalU64, evalBool,
+    beq_self_eq_true, hNe, ↓reduceIte, Bool.false_eq_true, h0, h1, h2, h3]
+  by_cases ha : activeCount = 0
+  · simp [ha]
+  · cases anyBitset <;> by_cases hf0 : forbidCount = 0 <;> by_cases hfe : forbidCount = activeCount <;>
+      by_cases hlt : forbidCount < activeCount <;> simp [ha, hf0, hfe, hlt]
+
+/-- #924 Chunk row -> participating slot index (`(chunkOff + localRow) / mPer`, zero-safe). -/
+def forbidChunkRowSlotIdx924Nat (chunkOff localRow mPer : Nat) : Nat :=
+  if mPer == 0 then 0 else satAdd64 chunkOff localRow / mPer
+
+def irForbidChunkRowSlotIdx924Expr : U64Expr :=
+  U64Expr.div (U64Expr.satAdd (.var "chunk_off") (.var "local_row")) (.var "m_per")
+
+def irForbidChunkRowSlotIdx924Fn : FnDecl :=
+  { name := "forbid_chunk_row_slot_idx_924_ir"
+    doc := "Lean v3.0.0+ LowRustIR (#924): exact slot index (chunk_off + local_row) / m_per across split-slot chunk boundaries."
+    params := [("chunk_off", .u64), ("local_row", .u64), ("m_per", .u64)]
+    body := .retU64 irForbidChunkRowSlotIdx924Expr }
+
+theorem ir_forbid_chunk_row_slot_idx_924_exact
+    (chunkOff localRow mPer : Nat) (hNoOv : chunkOff + localRow ≤ u64MaxNat) (hM : 0 < mPer) :
+    let env : Env :=
+      { u64Val := fun s =>
+          if s == "chunk_off" then chunkOff
+          else if s == "local_row" then localRow
+          else if s == "m_per" then mPer
+          else 0
+        boolVal := fun _ => false }
+    evalU64 env irForbidChunkRowSlotIdx924Expr = (chunkOff + localRow) / mPer := by
+  have h1 : ("local_row" == "chunk_off") = false := by decide
+  have h2 : ("m_per" == "chunk_off") = false := by decide
+  have h3 : ("m_per" == "local_row") = false := by decide
+  have hNe0 : (mPer == 0) = false := by
+    simp only [beq_eq_false_iff_ne]; omega
+  simp only [irForbidChunkRowSlotIdx924Expr, evalU64, beq_self_eq_true, h1, h2, h3,
+    ↓reduceIte, Bool.false_eq_true, hNe0, satAdd64, Nat.min_eq_right hNoOv]
+
+/-- #924 Shift-safe full-chunk bitmask for `subRows` rows (`0` -> `0`, `>= 64` -> `u64MaxNat`,
+    `1..63` -> `2^subRows - 1`), completely eliminating `1u64 << 64` shift-overflow UB. -/
+def certHeadChunkFullMask924Nat (subRows : Nat) : Nat :=
+  if subRows == 0 then 0
+  else if subRows < 64 then ((1 * 2 ^ subRows) % (u64MaxNat + 1)) - 1
+  else u64MaxNat
+
+def irCertHeadChunkFullMask924Expr : U64Expr :=
+  let sub := U64Expr.var "sub_rows"
+  U64Expr.ite (.eq sub (.lit 0)) (.lit 0) <|
+  U64Expr.ite (.lt sub (.lit 64))
+    (U64Expr.satSub (U64Expr.shlVar (.lit 1) sub) (.lit 1))
+    (.lit u64MaxNat)
+
+def irCertHeadChunkFullMask924Fn : FnDecl :=
+  { name := "cert_head_chunk_full_mask_924_ir"
+    doc := "Lean v3.0.0+ LowRustIR (#924): shift-safe all-ones bitmask for sub_rows <= 64 (0->0, 64->u64::MAX)."
+    params := [("sub_rows", .u64)]
+    body := .retU64 irCertHeadChunkFullMask924Expr }
+
+theorem ir_cert_head_chunk_full_mask_924_exact (subRows : Nat) :
+    let env : Env :=
+      { u64Val := fun s => if s == "sub_rows" then subRows else 0
+        boolVal := fun _ => false }
+    evalU64 env irCertHeadChunkFullMask924Expr = certHeadChunkFullMask924Nat subRows := by
+  have h0 : Nat.min u64MaxNat 0 = 0 := by decide
+  have h1 : Nat.min u64MaxNat 1 = 1 := by decide
+  have h64 : Nat.min u64MaxNat 64 = 64 := by decide
+  have hMax : Nat.min u64MaxNat u64MaxNat = u64MaxNat := Nat.min_self _
+  simp only [irCertHeadChunkFullMask924Expr, certHeadChunkFullMask924Nat, evalU64, evalBool,
+    beq_self_eq_true, ↓reduceIte, h0, h1, h64, hMax]
+  by_cases hz : subRows = 0
+  · simp [hz]
+  · simp only [hz, beq_iff_eq, ↓reduceIte, decide_eq_true_eq]
+    by_cases hlt : subRows < 64 <;> simp [hlt]
+
+/-- #924 Per-chunk `CertHead` dispatcher over masked 64-bit `rowMask`:
+    - `subRows == 0 || subRows > 64` -> `3` (fail-closed)
+    - `eff == 0` -> `0` (uniform unmasked existing `enqueue_greedy(-1)`)
+    - `eff == fullMask(subRows)` -> `1` (uniform forbid existing `enqueue_greedy(forbid_id)`)
+    - otherwise -> `2` (mixed 64-bit row-mask batched `enqueue_greedy_rowmask`). -/
+def certHeadMixedChunkDispatch924Nat (rowMask subRows : Nat) : Nat :=
+  if subRows == 0 || subRows > 64 then 3
+  else
+    let fm := certHeadChunkFullMask924Nat subRows
+    let eff := Nat.land rowMask fm
+    if eff == 0 then 0
+    else if eff == fm then 1
+    else 2
+
+def irCertHeadMixedChunkDispatch924Expr : U64Expr :=
+  let rm := U64Expr.var "row_mask"
+  let sub := U64Expr.var "sub_rows"
+  let badSub := BoolExpr.or (.eq sub (.lit 0)) (.lt (.lit 64) sub)
+  U64Expr.ite badSub (.lit 3) <|
+  .letU64 "full_mask"
+    (U64Expr.ite (.lt sub (.lit 64))
+      (U64Expr.satSub (U64Expr.shlVar (.lit 1) sub) (.lit 1))
+      (.lit u64MaxNat)) <|
+  .letU64 "eff" (U64Expr.bitAnd rm (.var "full_mask")) <|
+  U64Expr.ite (.eq (.var "eff") (.lit 0)) (.lit 0) <|
+  U64Expr.ite (.eq (.var "eff") (.var "full_mask")) (.lit 1) (.lit 2)
+
+def irCertHeadMixedChunkDispatch924Fn : FnDecl :=
+  { name := "cert_head_mixed_chunk_dispatch_924_ir"
+    doc := "Lean v3.0.0+ LowRustIR (#924): chunk dispatch (0=unmasked, 1=uniform_forbid, 2=mixed_rowmask, 3=invalid_fail_closed)."
+    params := [("row_mask", .u64), ("sub_rows", .u64)]
+    body := .retU64 irCertHeadMixedChunkDispatch924Expr }
+
+/-- #924 Per-row predicate shared identically across all 4 CertHead stages
+    (proxy16/proxy64, seed_cutoff, prune_ballot, exact_verify/overflow). -/
+def forbidMaskRowActive924Nat (rowMask localRow subRows : Nat) : Bool :=
+  decide (localRow < subRows) &&
+  decide (subRows ≤ 64) &&
+  decide (Nat.land (if localRow < 64 then rowMask / 2 ^ localRow else 0) 1 = 1)
+
+def irForbidMaskRowActive924Expr : BoolExpr :=
+  let rm := U64Expr.var "row_mask"
+  let row := U64Expr.var "local_row"
+  let sub := U64Expr.var "sub_rows"
+  BoolExpr.and
+    (BoolExpr.and (.lt row sub) (.le sub (.lit 64)))
+    (.eq (U64Expr.bitAnd (U64Expr.shrVar rm row) (.lit 1)) (.lit 1))
+
+def irForbidMaskRowActive924Fn : FnDecl :=
+  { name := "forbid_mask_row_active_924_ir"
+    doc := "Lean v3.0.0+ LowRustIR (#924): exact per-row forbid predicate matching CUDA ((mask >> row) & 1) across all 4 CertHead stages."
+    params := [("row_mask", .u64), ("local_row", .u64), ("sub_rows", .u64)]
+    body := .retBool irForbidMaskRowActive924Expr }
+
+theorem cert_head_rowmask_boundaries_and_4stage_exact_924 :
+    certHeadChunkFullMask924Nat 0 = 0 ∧
+    certHeadChunkFullMask924Nat 1 = 1 ∧
+    certHeadChunkFullMask924Nat 16 = 65535 ∧
+    certHeadChunkFullMask924Nat 32 = 4294967295 ∧
+    certHeadChunkFullMask924Nat 63 = 9223372036854775807 ∧
+    certHeadChunkFullMask924Nat 64 = u64MaxNat ∧
+    certHeadMixedChunkDispatch924Nat 0 64 = 0 ∧
+    certHeadMixedChunkDispatch924Nat u64MaxNat 64 = 1 ∧
+    certHeadMixedChunkDispatch924Nat 65535 16 = 1 ∧
+    certHeadMixedChunkDispatch924Nat (1 * 2 ^ 31 + 1 * 2 ^ 32 + 1 * 2 ^ 63) 64 = 2 ∧
+    certHeadMixedChunkDispatch924Nat 0 0 = 3 ∧
+    certHeadMixedChunkDispatch924Nat 0 65 = 3 ∧
+    forbidMaskRowActive924Nat (1 * 2 ^ 31) 31 64 = true ∧
+    forbidMaskRowActive924Nat (1 * 2 ^ 32) 32 64 = true ∧
+    forbidMaskRowActive924Nat (1 * 2 ^ 63) 63 64 = true ∧
+    forbidMaskRowActive924Nat (1 * 2 ^ 63) 63 63 = false ∧
+    -- Split-slot chunking for M = 3, 5, 6, 7 across 64-row boundary
+    forbidChunkRowSlotIdx924Nat 64 0 3 = 21 ∧
+    forbidChunkRowSlotIdx924Nat 64 2 3 = 22 ∧
+    forbidChunkRowSlotIdx924Nat 64 0 5 = 12 ∧
+    forbidChunkRowSlotIdx924Nat 64 1 5 = 13 ∧
+    forbidChunkRowSlotIdx924Nat 64 0 6 = 10 ∧
+    forbidChunkRowSlotIdx924Nat 64 2 6 = 11 ∧
+    forbidChunkRowSlotIdx924Nat 64 0 7 = 9 ∧
+    forbidChunkRowSlotIdx924Nat 64 6 7 = 10 := by
+  decide
+
+/-- #923 Partial suffix hit -> DFlash 2 neural drafter compaction dispatch:
+    - `0` = All suffix hit (or empty batch): skip neural draft completely
+    - `1` = Full batch `C` neural draft (`U = 1`, `U = C`, `U > maxUCompact`, or fail-closed `U > C`)
+    - `2` = Compact `U`-slot neural draft (`2 <= U < C` and `U <= maxUCompact`). -/
+def dflash2PartialSuffixDispatch923Nat (cActive uMiss maxUCompact : Nat) : Nat :=
+  if cActive == 0 || uMiss == 0 then 0
+  else if 2 ≤ uMiss && uMiss < cActive && uMiss ≤ maxUCompact then 2
+  else 1
+
+def irDflash2PartialSuffixDispatch923Expr : U64Expr :=
+  let c := U64Expr.var "c_active"
+  let u := U64Expr.var "u_miss"
+  let m := U64Expr.var "max_u_compact"
+  let allHit := BoolExpr.or (.eq c (.lit 0)) (.eq u (.lit 0))
+  let doCompact := BoolExpr.and
+    (BoolExpr.and (.le (.lit 2) u) (.lt u c))
+    (.le u m)
+  U64Expr.ite allHit (.lit 0) (U64Expr.ite doCompact (.lit 2) (.lit 1))
+
+def irDflash2PartialSuffixDispatch923Fn : FnDecl :=
+  { name := "dflash2_partial_suffix_dispatch_923_ir"
+    doc := "Lean v3.0.0+ LowRustIR (#923): DFlash 2 partial suffix draft dispatch (0=skip_all_hit, 1=full_C, 2=compact_U)."
+    params := [("c_active", .u64), ("u_miss", .u64), ("max_u_compact", .u64)]
+    body := .retU64 irDflash2PartialSuffixDispatch923Expr }
+
+theorem ir_dflash2_partial_suffix_dispatch_923_exact
+    (cActive uMiss maxUCompact : Nat) :
+    let env : Env :=
+      { u64Val := fun s =>
+          if s == "c_active" then cActive
+          else if s == "u_miss" then uMiss
+          else if s == "max_u_compact" then maxUCompact
+          else 0
+        boolVal := fun _ => false }
+    evalU64 env irDflash2PartialSuffixDispatch923Expr =
+      dflash2PartialSuffixDispatch923Nat cActive uMiss maxUCompact := by
+  have h1 : ("u_miss" == "c_active") = false := by decide
+  have h2 : ("max_u_compact" == "c_active") = false := by decide
+  have h3 : ("max_u_compact" == "u_miss") = false := by decide
+  have h0 : Nat.min u64MaxNat 0 = 0 := by decide
+  have h1m : Nat.min u64MaxNat 1 = 1 := by decide
+  have h2m : Nat.min u64MaxNat 2 = 2 := by decide
+  simp only [irDflash2PartialSuffixDispatch923Expr, dflash2PartialSuffixDispatch923Nat,
+    evalU64, evalBool, beq_self_eq_true, h1, h2, h3, ↓reduceIte, Bool.false_eq_true,
+    h0, h1m, h2m]
+  by_cases hc0 : cActive = 0
+  · simp [hc0]
+  · by_cases hu0 : uMiss = 0
+    · simp [hc0, hu0]
+    · by_cases h2u : 2 ≤ uMiss <;> by_cases huc : uMiss < cActive <;> by_cases hum : uMiss ≤ maxUCompact
+        <;> simp [hc0, hu0, h2u, huc, hum]
+
+/-- #923 Compaction index extraction & inverse scatter/gather uniqueness law:
+    Filtering `List.range c` by unmatched predicate `isMiss` preserves strict order (hence
+    injectivity: no duplicate logical indices, no cross-slot collision) and every compact slot `j`
+    maps back to a unique unmatched logical index `< c`. -/
+def compactMissIndices923 (isMiss : Nat → Bool) (c : Nat) : List Nat :=
+  (List.range c).filter isMiss
+
+theorem compact_miss_indices_923_subset_and_miss (isMiss : Nat → Bool) (c i : Nat)
+    (hMem : i ∈ compactMissIndices923 isMiss c) :
+    i < c ∧ isMiss i = true := by
+  unfold compactMissIndices923 at hMem
+  rw [List.mem_filter, List.mem_range] at hMem
+  exact hMem
+
+theorem compact_miss_indices_923_nodup (isMiss : Nat → Bool) (c : Nat) :
+    (compactMissIndices923 isMiss c).Nodup := by
+  unfold compactMissIndices923 List.Nodup
+  exact List.Pairwise.filter isMiss List.nodup_range
+
+theorem compact_miss_indices_923_len_le (isMiss : Nat → Bool) (c : Nat) :
+    (compactMissIndices923 isMiss c).length ≤ c := by
+  unfold compactMissIndices923
+  calc (List.filter isMiss (List.range c)).length
+      ≤ (List.range c).length := List.length_filter_le isMiss (List.range c)
+    _ = c := List.length_range
+
+-- ============================================================================
+-- #928: `spec_curvek.rs` `adaptive_burst_k` & `Q4SlotSuffixBank` LowRustIR
+-- ============================================================================
+
+/-- Pure match-length-adaptive suffix burst width (`#841` / `#928`), bounded by
+    `SPEC_VERIFY_WINDOW - 1 = 15` and `maxBurstK`. -/
+def adaptiveSuffixBurstK928Nat
+    (matchLen minMatch maxBurstK cSlots maxC : Nat) : Nat :=
+  if matchLen < minMatch || cSlots > maxC || maxBurstK == 0 then 0
+  else
+    let raw :=
+      if matchLen ≥ 16 then 15
+      else if matchLen ≥ 12 then 12
+      else if matchLen ≥ 8 then 8
+      else 7
+    Nat.min raw (Nat.min maxBurstK 15)
+
+def irAdaptiveSuffixBurstK928Expr : U64Expr :=
+  let ml := U64Expr.var "match_len"
+  let mm := U64Expr.var "min_match"
+  let mb := U64Expr.var "max_burst_k"
+  let cs := U64Expr.var "c_slots"
+  let mc := U64Expr.var "max_c"
+  let reject := BoolExpr.or
+    (BoolExpr.or (.lt ml mm) (.lt mc cs))
+    (.eq mb (.lit 0))
+  let raw :=
+    U64Expr.ite (.le (.lit 16) ml) (.lit 15) <|
+    U64Expr.ite (.le (.lit 12) ml) (.lit 12) <|
+    U64Expr.ite (.le (.lit 8) ml) (.lit 8) (.lit 7)
+  let cap := U64Expr.min mb (.lit 15)
+  U64Expr.ite reject (.lit 0) (U64Expr.min raw cap)
+
+def irAdaptiveSuffixBurstK928Fn : FnDecl :=
+  { name := "adaptive_suffix_burst_k_928_ir"
+    doc := "Lean v3.0.0+ LowRustIR (#928): match-length-adaptive suffix burst width bounded by SPEC_VERIFY_WINDOW - 1 = 15."
+    params :=
+      [ ("match_len", .u64), ("min_match", .u64), ("max_burst_k", .u64)
+      , ("c_slots", .u64), ("max_c", .u64) ]
+    body := .retU64 irAdaptiveSuffixBurstK928Expr }
+
+theorem adaptive_suffix_burst_k_928_bounded_and_monotone
+    (m1 m2 minMatch maxBurstK cSlots maxC : Nat) (hLe : m1 ≤ m2) :
+    adaptiveSuffixBurstK928Nat m1 minMatch maxBurstK cSlots maxC ≤ 15 ∧
+    adaptiveSuffixBurstK928Nat m1 minMatch maxBurstK cSlots maxC ≤ maxBurstK ∧
+    adaptiveSuffixBurstK928Nat m1 minMatch maxBurstK cSlots maxC ≤
+      adaptiveSuffixBurstK928Nat m2 minMatch maxBurstK cSlots maxC := by
+  unfold adaptiveSuffixBurstK928Nat
+  by_cases h1 : (decide (m1 < minMatch) || decide (cSlots > maxC) || maxBurstK == 0) = true
+  · simp [h1]
+  · have h2 : (decide (m2 < minMatch) || decide (cSlots > maxC) || maxBurstK == 0) = false := by
+      simp only [Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq, not_or] at h1
+      simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not, beq_eq_false_iff_ne]
+      omega
+    simp only [h1, h2, ↓reduceIte, Bool.false_eq_true]
+    have hRawLe :
+        (if m1 ≥ 16 then 15 else if m1 ≥ 12 then 12 else if m1 ≥ 8 then 8 else 7) ≤
+        (if m2 ≥ 16 then 15 else if m2 ≥ 12 then 12 else if m2 ≥ 8 then 8 else 7) := by
+      by_cases a1 : m1 ≥ 16 <;> by_cases a2 : m1 ≥ 12 <;> by_cases a3 : m1 ≥ 8 <;>
+      by_cases b1 : m2 ≥ 16 <;> by_cases b2 : m2 ≥ 12 <;> by_cases b3 : m2 ≥ 8 <;>
+        simp [a1, a2, a3, b1, b2, b3] <;> omega
+    refine ⟨Nat.le_trans (Nat.min_le_right _ _) (Nat.min_le_right _ _),
+            Nat.le_trans (Nat.min_le_right _ _) (Nat.min_le_left _ _),
+            Nat.le_min.mpr ⟨Nat.le_trans (Nat.min_le_left _ _) hRawLe, Nat.min_le_right _ _⟩⟩
+
+/-- #928 `Q4SlotSuffixBank::arm` precondition guard (`enabled && slot < 32 && srcPos < anchoredN`). -/
+def q4SuffixArmValid928Nat (enabled : Bool) (slot srcPos anchoredN : Nat) : Bool :=
+  enabled && decide (slot < 32) && decide (srcPos < anchoredN)
+
+def irQ4SuffixArmValid928Expr : BoolExpr :=
+  BoolExpr.and
+    (BoolExpr.and (.var "enabled") (.lt (.var "slot") (.lit 32)))
+    (.lt (.var "src_pos") (.var "anchored_n"))
+
+def irQ4SuffixArmValid928Fn : FnDecl :=
+  { name := "q4_suffix_arm_valid_928_ir"
+    doc := "Lean v3.0.0+ LowRustIR (#928): Q4SlotSuffixBank::arm precondition guard (enabled && slot < 32 && src_pos < anchored_n)."
+    params := [("enabled", .bool), ("slot", .u64), ("src_pos", .u64), ("anchored_n", .u64)]
+    body := .retBool irQ4SuffixArmValid928Expr }
+
+/-- #928 `Q4SlotSuffixBank::peek_continuation` bounds & slice-safety planner:
+    Returns `0` on rejection, or packed 64-bit word:
+    - bits `0..31`  (32b): `take = min(min(maxK, 4294967295), historyLen - newSrc)` (`1..=historyLen - newSrc`)
+    - bits `32..39` (8b) : `delta = (historyLen + 1) - anchoredN` (`1..=32`)
+    - bits `40..47` (8b) : `newM = min(matchLen + delta, 64)` (`1..=64`)
+    - bit  `48`     (1b) : `1` (valid flag). -/
+def q4SuffixPeekBounds928Nat
+    (enabled : Bool) (slot srcPos matchLen anchoredN historyLen maxK : Nat) : Nat :=
+  let n := satAdd64 historyLen 1
+  if !enabled || maxK == 0 || slot ≥ 32 || n ≤ anchoredN then 0
+  else
+    let delta := n - anchoredN
+    if delta > 32 then 0
+    else
+      let newSrc := satAdd64 srcPos delta
+      if newSrc ≥ historyLen then 0
+      else
+        let avail := historyLen - newSrc
+        let take := Nat.min (Nat.min maxK 4294967295) avail
+        if take == 0 then 0
+        else
+          let newM := Nat.min (satAdd64 matchLen delta) 64
+          Nat.lor
+            (Nat.lor
+              (Nat.lor take ((delta * 2 ^ 32) % (u64MaxNat + 1)))
+              ((newM * 2 ^ 40) % (u64MaxNat + 1)))
+            (1 * 2 ^ 48)
+
+def irQ4SuffixPeekBounds928Expr : U64Expr :=
+  let en := BoolExpr.var "enabled"
+  let sl := U64Expr.var "slot"
+  let sp := U64Expr.var "src_pos"
+  let ml := U64Expr.var "match_len"
+  let an := U64Expr.var "anchored_n"
+  let hl := U64Expr.var "history_len"
+  let mk := U64Expr.var "max_k"
+  .letU64 "n" (U64Expr.satAdd hl (.lit 1)) <|
+  let badPre := BoolExpr.or
+    (BoolExpr.or (BoolExpr.not en) (.eq mk (.lit 0)))
+    (BoolExpr.or (.le (.lit 32) sl) (.le (.var "n") an))
+  U64Expr.ite badPre (.lit 0) <|
+  .letU64 "delta" (U64Expr.satSub (.var "n") an) <|
+  U64Expr.ite (.lt (.lit 32) (.var "delta")) (.lit 0) <|
+  .letU64 "new_src" (U64Expr.satAdd sp (.var "delta")) <|
+  U64Expr.ite (.le hl (.var "new_src")) (.lit 0) <|
+  .letU64 "avail" (U64Expr.satSub hl (.var "new_src")) <|
+  .letU64 "take" (U64Expr.min (U64Expr.min mk (.lit 4294967295)) (.var "avail")) <|
+  U64Expr.ite (.eq (.var "take") (.lit 0)) (.lit 0) <|
+  .letU64 "new_m" (U64Expr.min (U64Expr.satAdd ml (.var "delta")) (.lit 64)) <|
+  U64Expr.bitOr
+    (U64Expr.bitOr
+      (U64Expr.bitOr (.var "take") (U64Expr.shl (.var "delta") 32))
+      (U64Expr.shl (.var "new_m") 40))
+    (U64Expr.shl (.lit 1) 48)
+
+def irQ4SuffixPeekBounds928Fn : FnDecl :=
+  { name := "q4_suffix_peek_bounds_928_ir"
+    doc := "Lean v3.0.0+ LowRustIR (#928): Q4SlotSuffixBank::peek_continuation OOB-safe bounds planner (0=reject; packed take|delta<<32|new_m<<40|1<<48)."
+    params :=
+      [ ("enabled", .bool), ("slot", .u64), ("src_pos", .u64), ("match_len", .u64)
+      , ("anchored_n", .u64), ("history_len", .u64), ("max_k", .u64) ]
+    body := .retU64 irQ4SuffixPeekBounds928Expr }
+
+/-- #928 Safety theorem: whenever `q4SuffixPeekBounds928Nat` returns non-zero (valid),
+    `0 < delta ≤ 32`, `srcPos + delta < historyLen`, and `srcPos + delta + take ≤ historyLen`
+    (guaranteed zero out-of-bounds slice panic on `history[new_src .. new_src + take]`). -/
+theorem q4_suffix_peek_bounds_928_oob_safe
+    (enabled : Bool) (slot srcPos matchLen anchoredN historyLen maxK : Nat)
+    (hHist : historyLen < u64MaxNat)
+    (hSrc : srcPos + 32 ≤ u64MaxNat)
+    (hValid : q4SuffixPeekBounds928Nat enabled slot srcPos matchLen anchoredN historyLen maxK ≠ 0) :
+    let delta := (historyLen + 1) - anchoredN
+    let newSrc := srcPos + delta
+    let avail := historyLen - newSrc
+    let take := Nat.min (Nat.min maxK 4294967295) avail
+    enabled = true ∧ slot < 32 ∧ 0 < delta ∧ delta ≤ 32 ∧
+    newSrc < historyLen ∧ newSrc + take ≤ historyLen := by
+  unfold q4SuffixPeekBounds928Nat at hValid
+  have hSatN : satAdd64 historyLen 1 = historyLen + 1 := by
+    unfold satAdd64; exact Nat.min_eq_right (by omega)
+  rw [hSatN] at hValid
+  dsimp only at hValid ⊢
+  by_cases hPre : (!enabled || maxK == 0 || decide (slot ≥ 32) || decide (historyLen + 1 ≤ anchoredN)) = true
+  · simp [hPre] at hValid
+  · simp only [hPre] at hValid
+    by_cases hDelta : (historyLen + 1) - anchoredN > 32
+    · simp [hDelta] at hValid
+    · simp only [hDelta, ↓reduceIte] at hValid
+      have hSatSrc : satAdd64 srcPos ((historyLen + 1) - anchoredN) =
+          srcPos + ((historyLen + 1) - anchoredN) := by
+        unfold satAdd64; exact Nat.min_eq_right (by omega)
+      rw [hSatSrc] at hValid
+      by_cases hNewSrc : srcPos + ((historyLen + 1) - anchoredN) ≥ historyLen
+      · simp [hNewSrc] at hValid
+      · have hEn : enabled = true := by
+          cases enabled
+          · simp at hPre
+          · rfl
+        have hPreF : (!enabled || maxK == 0 || decide (slot ≥ 32) || decide (historyLen + 1 ≤ anchoredN)) = false :=
+          Bool.eq_false_iff.mpr hPre
+        simp only [Bool.or_eq_false_iff, Bool.not_eq_false', beq_eq_false_iff_ne, decide_eq_false_iff_not] at hPreF
+        have hSl : slot < 32 := by omega
+        have hGt : anchoredN < historyLen + 1 := by omega
+        have hNewLt : srcPos + ((historyLen + 1) - anchoredN) < historyLen := by omega
+        have hTakeLe : Nat.min (Nat.min maxK 4294967295) (historyLen - (srcPos + ((historyLen + 1) - anchoredN)))
+            ≤ historyLen - (srcPos + ((historyLen + 1) - anchoredN)) := Nat.min_le_right _ _
+        refine ⟨hEn, hSl, by omega, by omega, hNewLt, by omega⟩
+
+/-- Concrete boundary verification for `#928` planted faults (`delta=33`, `srcPos >= anchoredN`,
+    `newSrc >= historyLen`, `matchLen < minMatch`). -/
+theorem q4_suffix_928_planted_faults_rejected :
+    q4SuffixArmValid928Nat true 0 10 20 = true ∧
+    q4SuffixArmValid928Nat true 0 20 20 = false ∧
+    q4SuffixArmValid928Nat true 32 10 20 = false ∧
+    q4SuffixArmValid928Nat false 0 10 20 = false ∧
+    q4SuffixPeekBounds928Nat true 0 10 4 20 52 7 = 0 ∧
+    q4SuffixPeekBounds928Nat true 0 45 4 20 50 7 = 0 ∧
+    q4SuffixPeekBounds928Nat true 0 10 4 20 23 7 ≠ 0 ∧
+    adaptiveSuffixBurstK928Nat 3 4 15 1 32 = 0 ∧
+    adaptiveSuffixBurstK928Nat 16 4 15 1 32 = 15 := by
+  decide
+
+/-- Complete list of Lean v3.0.0+ Layer 2 functions emitted into `generated_low_ir.rs` (27 functions). -/
 def v3LowRustIrFunctions : List FnDecl :=
   [ irMemoryPlanFitsFn
   , irSm120CarveoutKiBFn
@@ -1035,6 +1515,15 @@ def v3LowRustIrFunctions : List FnDecl :=
   , irSplitMix64FromLaneKeyFn
   , irPlanQ4W8A8Fp8StreamKFn
   , irPlanQ4QsaFlashAttnFn
-  , irShortlistBoundKSupFn ]
+  , irShortlistBoundKSupFn
+  , irClassifyBatchSlotMasks924Fn
+  , irForbidChunkRowSlotIdx924Fn
+  , irCertHeadChunkFullMask924Fn
+  , irCertHeadMixedChunkDispatch924Fn
+  , irForbidMaskRowActive924Fn
+  , irDflash2PartialSuffixDispatch923Fn
+  , irAdaptiveSuffixBurstK928Fn
+  , irQ4SuffixArmValid928Fn
+  , irQ4SuffixPeekBounds928Fn ]
 
 end LeanSonic.Proofs.V3Foundation

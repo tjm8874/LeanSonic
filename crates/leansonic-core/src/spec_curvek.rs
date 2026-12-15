@@ -16,9 +16,9 @@
 //!   *"CurveK: Throughput-Curve Estimation for Batched Speculative Decoding"*, `arXiv:2612.05252`
 //!   (2026). Zero external code copied; zero external crates added.
 
-pub const CURVEK_MAX_K: usize = 16;
-pub const CURVEK_DEFAULT_BUCKETS: &[usize] = &[0, 1, 2, 4, 8];
-pub const CURVEK_DFLASH2_BUCKETS: &[usize] = &[0, 1, 2, 4, 7];
+pub const CURVEK_MAX_K: usize = crate::generated_spec::CURVEK_MAX_K_SSOT;
+pub const CURVEK_DEFAULT_BUCKETS: &[usize] = &crate::generated_spec::CURVEK_DEFAULT_BUCKETS_SSOT;
+pub const CURVEK_DFLASH2_BUCKETS: &[usize] = &crate::generated_spec::CURVEK_DFLASH2_BUCKETS_SSOT;
 
 /// Per-slot position-specific acceptance survival curve `P_hat(accept >= j)` for `j = 1..=16`.
 #[derive(Clone, Debug)]
@@ -238,10 +238,10 @@ impl CurveKCostModel {
     }
 }
 
-/// Discrete pre-captured CUDA Graph verify batch buckets for single-slot (`C = 1`) TAPS (`#533`).
-pub const TAPS_GRAPH_BUCKETS_C1: &[usize] = &[1, 2, 4, 6, 8, 12, 16];
-/// Discrete pre-captured CUDA Graph verify batch buckets for multi-slot (`C >= 2`, `#531` + `#533`).
-pub const TAPS_GRAPH_BUCKETS_MS: &[usize] = &[1, 4, 8, 16, 32, 64, 128, 256];
+/// Discrete pre-captured CUDA Graph verify batch buckets for single-slot (`C = 1`) TAPS (`#533`, `#928` Lean SSOT).
+pub const TAPS_GRAPH_BUCKETS_C1: &[usize] = &crate::generated_spec::TAPS_GRAPH_BUCKETS_C1_SSOT;
+/// Discrete pre-captured CUDA Graph verify batch buckets for multi-slot (`C >= 2`, `#531` + `#533`, `#928` Lean SSOT).
+pub const TAPS_GRAPH_BUCKETS_MS: &[usize] = &crate::generated_spec::TAPS_GRAPH_BUCKETS_MS_SSOT;
 
 /// Candidate node for TAPS prefix-conditioned tree pruning (`#533`, `arXiv:2606.00487` adaptation).
 #[derive(Clone, Copy, Debug)]
@@ -702,8 +702,8 @@ impl SuffixDrafter {
         out
     }
 
-    /// Pure match-length-adaptive suffix burst width (`#841`, mirrors Lean 4
-    /// `SpecVerify.lean::adaptiveSuffixBurstK841`, bounded by Lean SSOT `SPEC_VERIFY_WINDOW - 1`).
+    /// Pure match-length-adaptive suffix burst width (`#841`, `#928`), delegated 1-to-1 to
+    /// Lean 4 `LowRustIR` (`generated_low_ir::adaptive_suffix_burst_k_928_ir`).
     #[inline]
     pub const fn adaptive_burst_k(
         match_len: usize,
@@ -712,29 +712,13 @@ impl SuffixDrafter {
         c_slots: usize,
         max_c: usize,
     ) -> usize {
-        let max_verify_drafts = crate::generated_spec::SPEC_VERIFY_WINDOW - 1;
-        if match_len < min_match || c_slots > max_c || max_burst_k == 0 {
-            return 0;
-        }
-        let raw = if match_len >= crate::generated_spec::SPEC_VERIFY_WINDOW {
-            max_verify_drafts
-        } else if match_len >= 12 {
-            12
-        } else if match_len >= 8 {
-            8
-        } else {
-            7
-        };
-        let cap = if max_burst_k < max_verify_drafts {
-            max_burst_k
-        } else {
-            max_verify_drafts
-        };
-        if raw < cap {
-            raw
-        } else {
-            cap
-        }
+        crate::generated_low_ir::adaptive_suffix_burst_k_928_ir(
+            match_len as u64,
+            min_match as u64,
+            max_burst_k as u64,
+            c_slots as u64,
+            max_c as u64,
+        ) as usize
     }
 
     /// Zero-allocation long-context N-gram suffix drafter (`[8, 6, 4]` full history + `[3, 2]` trailing `4096`).
@@ -789,11 +773,12 @@ pub struct Q4SlotSuffixCursor {
     pub anchored_n: usize,
 }
 
-/// Fixed-capacity (`32`-slot) stateful suffix cursor bank for `Qwen4GpuEngine` (`#912`).
+/// Fixed-capacity (`Q4_SUFFIX_BANK_SLOTS_SSOT = 32`) stateful suffix cursor bank for
+/// `Qwen4GpuEngine` (`#912`, `#928` Lean SSOT + `LowRustIR` guarded).
 #[derive(Clone, Debug)]
 pub struct Q4SlotSuffixBank {
     pub enabled: bool,
-    slots: [Option<Q4SlotSuffixCursor>; 32],
+    slots: [Option<Q4SlotSuffixCursor>; crate::generated_spec::Q4_SUFFIX_BANK_SLOTS_SSOT],
 }
 
 impl Default for Q4SlotSuffixBank {
@@ -806,25 +791,25 @@ impl Q4SlotSuffixBank {
     pub const fn new() -> Self {
         Self {
             enabled: true,
-            slots: [None; 32],
+            slots: [None; crate::generated_spec::Q4_SUFFIX_BANK_SLOTS_SSOT],
         }
     }
 
     #[inline]
     pub fn clear_slot(&mut self, slot: usize) {
-        if slot < self.slots.len() {
+        if slot < crate::generated_spec::Q4_SUFFIX_BANK_SLOTS_SSOT {
             self.slots[slot] = None;
         }
     }
 
     #[inline]
     pub fn clear_all(&mut self) {
-        self.slots = [None; 32];
+        self.slots = [None; crate::generated_spec::Q4_SUFFIX_BANK_SLOTS_SSOT];
     }
 
     #[inline]
     pub fn swap_with_slot0(&mut self, slot: usize) {
-        if slot > 0 && slot < self.slots.len() {
+        if slot > 0 && slot < crate::generated_spec::Q4_SUFFIX_BANK_SLOTS_SSOT {
             self.slots.swap(0, slot);
         }
     }
@@ -836,19 +821,24 @@ impl Q4SlotSuffixBank {
 
     #[inline]
     pub fn arm(&mut self, slot: usize, src_pos: usize, match_len: usize, anchored_n: usize) {
-        if !self.enabled || slot >= self.slots.len() || src_pos >= anchored_n {
+        if !crate::generated_low_ir::q4_suffix_arm_valid_928_ir(
+            self.enabled,
+            slot as u64,
+            src_pos as u64,
+            anchored_n as u64,
+        ) {
             return;
         }
         self.slots[slot] = Some(Q4SlotSuffixCursor {
             src_pos,
-            match_len: match_len.min(64),
+            match_len: match_len.min(crate::generated_spec::Q4_SUFFIX_MATCH_LEN_CAP_SSOT),
             anchored_n,
         });
     }
 
-    /// Pure read-only O(1) continuation peek (`#912`, idempotent across repeated checks):
+    /// Pure read-only O(1) continuation peek (`#912`, `#928` Lean `LowRustIR` bounds-guarded):
     /// returns `Some((new_src_pos, new_match_len, draft_tokens))` iff the stored cursor for `slot`
-    /// matches every newly committed token since `anchored_n` and still has continuation tokens.
+    /// passes `q4_suffix_peek_bounds_928_ir` and matches every newly committed token since `anchored_n`.
     pub fn peek_continuation(
         &self,
         slot: usize,
@@ -856,35 +846,33 @@ impl Q4SlotSuffixBank {
         cur_tok: u32,
         max_k: usize,
     ) -> Option<(usize, usize, Vec<u32>)> {
-        if !self.enabled || max_k == 0 || slot >= self.slots.len() {
+        if !self.enabled || max_k == 0 || slot >= crate::generated_spec::Q4_SUFFIX_BANK_SLOTS_SSOT {
             return None;
         }
         let c = self.slots[slot]?;
+        let packed = crate::generated_low_ir::q4_suffix_peek_bounds_928_ir(
+            self.enabled,
+            slot as u64,
+            c.src_pos as u64,
+            c.match_len as u64,
+            c.anchored_n as u64,
+            history.len() as u64,
+            max_k as u64,
+        );
+        if ((packed >> 48) & 1) == 0 {
+            return None;
+        }
+        let take = (packed & 0xFFFF_FFFF) as usize;
+        let delta = ((packed >> 32) & 0xFF) as usize;
+        let new_m = ((packed >> 40) & 0xFF) as usize;
         let n = history.len() + 1;
-        if n <= c.anchored_n {
-            return None;
-        }
-        let delta = n - c.anchored_n;
-        // Sanity cap: only follow continuous decode progression (single verify window <= 32 tokens).
-        if delta > 32 {
-            return None;
-        }
-        let new_src = c.src_pos.checked_add(delta)?;
-        if new_src >= history.len() {
-            return None;
-        }
+        let new_src = c.src_pos + delta;
         // Verify all `delta` newly committed tokens match `history[c.src_pos .. new_src]`.
         let at = |i: usize| if i + 1 == n { cur_tok } else { history[i] };
         for j in 0..delta {
             if at(c.anchored_n + j) != history[c.src_pos + j] {
                 return None;
             }
-        }
-        let new_m = c.match_len.saturating_add(delta).min(64);
-        let avail = history.len() - new_src;
-        let take = max_k.min(avail);
-        if take == 0 {
-            return None;
         }
         Some((new_src, new_m, history[new_src..new_src + take].to_vec()))
     }
@@ -910,7 +898,8 @@ pub struct ForesparkConfig {
     pub fixed_overhead_ms: f64,
 }
 
-pub const FORESPARK_DEFAULT_BUCKETS: &[usize] = &[1, 2, 4, 8, 16, 32, 64, 128, 256];
+pub const FORESPARK_DEFAULT_BUCKETS: &[usize] =
+    &crate::generated_spec::FORESPARK_DEFAULT_BUCKETS_SSOT;
 
 impl Default for ForesparkConfig {
     fn default() -> Self {

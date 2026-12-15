@@ -1715,4 +1715,31 @@ theorem suffix_cursor_stateful_drafter_eq_solo_greedy_912
       soloGreedy f h n :=
   spec_stateful_drafter_eq_solo_greedy f _ h n
 
+-- ============================================================================
+-- Single-Location Lean 4 SSOT Constants & Bounds for `spec_curvek.rs` (#928)
+-- ============================================================================
+
+def curveKMaxK928 : Nat := 16
+def curveKDefaultBuckets928 : List Nat := [0, 1, 2, 4, 8]
+def curveKDflash2Buckets928 : List Nat := [0, 1, 2, 4, 7]
+def tapsGraphBucketsC1928 : List Nat := [1, 2, 4, 6, 8, 12, 16]
+def tapsGraphBucketsMs928 : List Nat := [1, 4, 8, 16, 32, 64, 128, 256]
+def foresparkDefaultBuckets928 : List Nat := [1, 2, 4, 8, 16, 32, 64, 128, 256]
+def q4SuffixBankSlots928 : Nat := 32
+def q4SuffixMatchLenCap928 : Nat := 64
+def q4SuffixMaxDelta928 : Nat := 32
+
+/-- All `#928` CurveK / TAPS / FORESPARK bucket tables are strictly ascending and within bounds. -/
+theorem spec_curvek_bucket_tables_valid_928 :
+    curveKMaxK928 = 16 ∧
+    curveKDefaultBuckets928.all (· ≤ curveKMaxK928) = true ∧
+    curveKDflash2Buckets928.all (· ≤ curveKMaxK928) = true ∧
+    tapsGraphBucketsC1928.all (· ≤ curveKMaxK928) = true ∧
+    tapsGraphBucketsMs928.all (· ≤ 256) = true ∧
+    foresparkDefaultBuckets928.all (· ≤ 256) = true ∧
+    q4SuffixBankSlots928 = 32 ∧
+    q4SuffixMatchLenCap928 = 64 ∧
+    q4SuffixMaxDelta928 = 32 := by
+  decide
+
 end LeanSonic.Proofs

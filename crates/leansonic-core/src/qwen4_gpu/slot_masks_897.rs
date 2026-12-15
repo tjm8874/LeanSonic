@@ -40,6 +40,14 @@ pub(super) struct Q4SlotMaskBank {
     /// `0 = Arm A (baseline per-slot eager)`, `1 = Arm B (batched CertHead only, default per #920 ABBA)`,
     /// `2 = Arm C (keyed CUDA Graph only)`, `3 = Arm D (batched CertHead + keyed Graph)`.
     pub(super) uniform_think_mode_920: u8,
+    /// `#924` mixed `forbid_thinking` arm selector:
+    /// `0 = Arm A (baseline per-slot)`, `1 = Arm B (contiguous identical-flag run coalescing)`,
+    /// `2 = Arm C (64-bit per-row mask batched CertHead, Lean LowRustIR controlled)`.
+    pub(super) mixed_think_mode_924: u8,
+    /// `#923` partial suffix hit -> compact DFlash 2 drafter selector:
+    /// `0 = Arm A (baseline full C draft)`, `1 = Arm B (compact whenever 2 <= U < C)`,
+    /// `2 = Arm C (compact whenever 2 <= U <= C/2)`.
+    pub(super) partial_suffix_mode_923: u8,
 }
 
 impl Q4SlotMaskBank {
@@ -51,11 +59,14 @@ impl Q4SlotMaskBank {
             suffix_tail_buf_911: None,
             suffix_lm_head_mode_911: 2,
             uniform_think_mode_920: 1,
+            mixed_think_mode_924: 2,
+            partial_suffix_mode_923: 1,
         }
     }
 }
 
-/// Wave-level slot-mask equivalence class for `#920` (`verify_batch_slots` & `enqueue_batch_slots_lm_head`).
+/// Wave-level slot-mask equivalence class (`#920` / `#924`), classified via Lean `LowRustIR`
+/// `crate::generated_low_ir::classify_batch_slot_masks_924_ir`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum BatchSlotMaskClass920 {
     /// Every slot in the wave has `forbid_thinking == false` and `allow_active == false` (`forbid_id = -1`).
@@ -63,7 +74,9 @@ pub(super) enum BatchSlotMaskClass920 {
     /// Every slot in the wave has `forbid_thinking == true` and `allow_active == false`
     /// (`forbid_id = QWEN_TOK_THINK_OPEN as i32`).
     UniformForbidThink,
-    /// Mixed `forbid_thinking` values or at least one active `AllowBitset` (must stay per-slot eager).
+    /// Mixed `forbid_thinking` (`true`/`false` both present) with ZERO active `AllowBitset` (`#924`).
+    MixedForbidThinkOnly,
+    /// At least one active `AllowBitset` (or invalid state fail-closed: strict per-slot isolation).
     HeterogeneousOrBitset,
 }
 
@@ -215,6 +228,117 @@ impl Qwen4GpuEngine {
         self.slot_masks.uniform_think_mode_920
     }
 
+    /// Selects `#924` mixed `forbid_thinking` arm (`0=A` per-slot, `1=B` contiguous runs, `2=C` 64-bit rowmask).
+    pub fn set_mixed_forbid_think_mode_924(&mut self, mode: u8) {
+        self.slot_masks.mixed_think_mode_924 = mode.min(2);
+    }
+
+    #[inline]
+    pub fn mixed_forbid_think_mode_924(&self) -> u8 {
+        self.slot_masks.mixed_think_mode_924
+    }
+
+    /// Selects `#923` partial-suffix DFlash 2 compaction arm (`0=A` full C, `1=B` compact 2<=U<C, `2=C` compact 2<=U<=C/2).
+    pub fn set_partial_suffix_mode_923(&mut self, mode: u8) {
+        self.slot_masks.partial_suffix_mode_923 = mode.min(2);
+    }
+
+    #[inline]
+    pub fn partial_suffix_mode_923(&self) -> u8 {
+        self.slot_masks.partial_suffix_mode_923
+    }
+
+    /// Issue `#923`: Compacts DFlash 2 neural drafting strictly to unmatched slots `U` (`2 <= U < C`)
+    /// via Lean `LowRustIR` `dflash2_partial_suffix_dispatch_923_ir`, preserving physical slot IDs
+    /// for KV ring & `pinned_out` and reconstructing `all_toks` + `max_drafted` identically to full `C`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draft_batch_with_partial_suffix_923(
+        df2: &mut crate::qwen4_dflash2::Qwen4DFlash2Drafter,
+        embed_ptr: CUdeviceptr,
+        cert_ref: &cert_head::Q4CertHeadGpu,
+        slots: &[usize],
+        cur_toks: &[u32],
+        k: usize,
+        mode_923: u8,
+        is_greedy: bool,
+        suffix_overlay: &[Option<Vec<u32>>],
+        all_toks: &mut [[u32; 8]],
+        mut max_drafted: usize,
+    ) -> Result<usize, String> {
+        let c = slots.len();
+        let mut miss_logical = [0usize; 32];
+        let mut miss_slots = [0usize; 32];
+        let mut miss_anchors = [0u32; 32];
+        let mut u_miss = 0usize;
+        if mode_923 != 0 && is_greedy && !suffix_overlay.is_empty() && c <= 32 {
+            for si in 0..c {
+                let has_hit = suffix_overlay.get(si).and_then(|o| o.as_ref()).is_some();
+                if !has_hit {
+                    miss_logical[u_miss] = si;
+                    miss_slots[u_miss] = slots[si];
+                    miss_anchors[u_miss] = cur_toks[si];
+                    u_miss += 1;
+                }
+            }
+        }
+        let max_u_compact = match mode_923 {
+            1 => c.saturating_sub(1),
+            2 => c / 2,
+            _ => 0,
+        };
+        let use_compact = mode_923 != 0
+            && is_greedy
+            && !suffix_overlay.is_empty()
+            && c <= 32
+            && crate::generated_low_ir::dflash2_partial_suffix_dispatch_923_ir(
+                c as u64,
+                u_miss as u64,
+                max_u_compact as u64,
+            ) == 2;
+
+        if use_compact {
+            let miss_toks = df2.draft_tokens_batch(
+                embed_ptr,
+                cert_ref,
+                &miss_slots[..u_miss],
+                &miss_anchors[..u_miss],
+                k,
+            )?;
+            let mut miss_pos = 0usize;
+            for si in 0..c {
+                let chosen: &[u32] =
+                    if let Some(hit) = suffix_overlay.get(si).and_then(|o| o.as_deref()) {
+                        hit
+                    } else {
+                        debug_assert_eq!(miss_logical[miss_pos], si);
+                        let sl_toks = miss_toks[miss_pos].as_slice();
+                        miss_pos += 1;
+                        sl_toks
+                    };
+                max_drafted = max_drafted.max(chosen.len());
+                all_toks[si][0] = cur_toks[si];
+                for j in 0..k {
+                    all_toks[si][1 + j] = chosen.get(j).copied().unwrap_or(cur_toks[si]);
+                }
+            }
+            debug_assert_eq!(miss_pos, u_miss);
+        } else {
+            let batch_toks = df2.draft_tokens_batch(embed_ptr, cert_ref, slots, cur_toks, k)?;
+            for (si, toks) in batch_toks.into_iter().enumerate() {
+                let chosen = suffix_overlay
+                    .get(si)
+                    .and_then(|o| o.as_deref())
+                    .unwrap_or(toks.as_slice());
+                max_drafted = max_drafted.max(chosen.len());
+                all_toks[si][0] = cur_toks[si];
+                for j in 0..k {
+                    all_toks[si][1 + j] = chosen.get(j).copied().unwrap_or(cur_toks[si]);
+                }
+            }
+        }
+        Ok(max_drafted)
+    }
+
     #[cfg(test)]
     pub(super) fn reset_verify_graphs_for_test_920(&mut self) {
         if let Some(vs) = self.ms_verify_snap.as_mut() {
@@ -238,31 +362,30 @@ impl Qwen4GpuEngine {
         }
     }
 
-    /// Classifies participating physical `slots` strictly into `UniformUnmasked`,
-    /// `UniformForbidThink`, or `HeterogeneousOrBitset` (`#920`).
+    /// Classifies participating physical `slots` strictly via Lean `LowRustIR`
+    /// `classify_batch_slot_masks_924_ir` (`#920` / `#924`).
     #[inline]
     pub(super) fn classify_batch_slot_masks_920(&self, slots: &[usize]) -> BatchSlotMaskClass920 {
-        if slots.is_empty() {
-            return BatchSlotMaskClass920::UniformUnmasked;
-        }
-        let mut all_unmasked = true;
-        let mut all_forbid_think = true;
+        let mut any_bitset = false;
+        let mut forbid_count = 0u64;
         for &sl in slots {
             if self.slot_allow_bitset_active(sl) {
-                return BatchSlotMaskClass920::HeterogeneousOrBitset;
+                any_bitset = true;
+                break;
             }
             if self.slot_forbid_thinking(sl) {
-                all_unmasked = false;
-            } else {
-                all_forbid_think = false;
+                forbid_count += 1;
             }
         }
-        if all_unmasked {
-            BatchSlotMaskClass920::UniformUnmasked
-        } else if all_forbid_think {
-            BatchSlotMaskClass920::UniformForbidThink
-        } else {
-            BatchSlotMaskClass920::HeterogeneousOrBitset
+        match crate::generated_low_ir::classify_batch_slot_masks_924_ir(
+            any_bitset,
+            forbid_count,
+            slots.len() as u64,
+        ) {
+            0 => BatchSlotMaskClass920::UniformUnmasked,
+            1 => BatchSlotMaskClass920::UniformForbidThink,
+            2 => BatchSlotMaskClass920::MixedForbidThinkOnly,
+            _ => BatchSlotMaskClass920::HeterogeneousOrBitset,
         }
     }
 
@@ -413,6 +536,113 @@ impl Qwen4GpuEngine {
                     )?;
                 }
                 return Ok(true);
+            }
+        }
+
+        // Issue #924: Mixed `forbid_thinking` ONLY (zero active AllowBitset across all slots,
+        // greedy, BF16 head, CertHead enabled, certified_rounding disabled).
+        if mask_class == BatchSlotMaskClass920::MixedForbidThinkOnly
+            && self.slot_masks.mixed_think_mode_924 != 0
+            && self.sampling_temp == 0.0
+            && (b > 1 || allow_c1_cert)
+            && !self.certified_rounding
+            && slots.iter().all(|&sl| !self.slot_allow_bitset_active(sl))
+        {
+            if let (Some(ch), DenseWeight::Bf16(w_buf)) = (&self.cert_head, &self.lm_head) {
+                let lim = cert_chunk_lim.min(ch.max_m()).min(64);
+                let forbid_tok = crate::qwen_bpe::QWEN_TOK_THINK_OPEN as i32;
+                if self.slot_masks.mixed_think_mode_924 == 1 {
+                    // Arm B (#924): coalesce contiguous runs of identical `forbid_thinking` slots
+                    let mut si = 0usize;
+                    while si < c {
+                        let f_cur = self.slot_forbid_thinking(slots[si]);
+                        let mut sj = si + 1;
+                        while sj < c && self.slot_forbid_thinking(slots[sj]) == f_cur {
+                            sj += 1;
+                        }
+                        let run_off = si * m_per;
+                        let run_rows = (sj - si) * m_per;
+                        let fid = if f_cur { forbid_tok } else { -1 };
+                        for sub_off in (0..run_rows).step_by(lim) {
+                            let m_chunk = (run_rows - sub_off).min(lim);
+                            ch.enqueue_greedy(
+                                &self.ctx,
+                                self.ctx.compute_stream,
+                                w_buf.ptr,
+                                pf_x + ((run_off + sub_off) * Q4_D * 4) as u64,
+                                m_chunk,
+                                argmax_c4 + ((run_off + sub_off) * 4) as u64,
+                                fid,
+                            )?;
+                        }
+                        si = sj;
+                    }
+                    return Ok(true);
+                }
+                // Arm C (#924): pack up to 64 rows per chunk into a `u64` row forbid mask via
+                // Lean `LowRustIR` (`forbid_chunk_row_slot_idx_924_ir` + `cert_head_mixed_chunk_dispatch_924_ir`).
+                let mut all_ok = true;
+                for off in (0..b).step_by(lim) {
+                    let sub = (b - off).min(lim);
+                    let mut row_mask = 0u64;
+                    for j in 0..sub {
+                        let si = crate::generated_low_ir::forbid_chunk_row_slot_idx_924_ir(
+                            off as u64,
+                            j as u64,
+                            m_per as u64,
+                        ) as usize;
+                        if si < c && self.slot_forbid_thinking(slots[si]) {
+                            row_mask |= 1u64 << (j as u32);
+                        }
+                    }
+                    let x_ptr = pf_x + (off * Q4_D * 4) as u64;
+                    let out_ptr = argmax_c4 + (off * 4) as u64;
+                    match crate::generated_low_ir::cert_head_mixed_chunk_dispatch_924_ir(
+                        row_mask, sub as u64,
+                    ) {
+                        0 => {
+                            ch.enqueue_greedy(
+                                &self.ctx,
+                                self.ctx.compute_stream,
+                                w_buf.ptr,
+                                x_ptr,
+                                sub,
+                                out_ptr,
+                                -1,
+                            )?;
+                        }
+                        1 => {
+                            ch.enqueue_greedy(
+                                &self.ctx,
+                                self.ctx.compute_stream,
+                                w_buf.ptr,
+                                x_ptr,
+                                sub,
+                                out_ptr,
+                                forbid_tok,
+                            )?;
+                        }
+                        2 => {
+                            ch.enqueue_greedy_rowmask(
+                                &self.ctx,
+                                self.ctx.compute_stream,
+                                w_buf.ptr,
+                                x_ptr,
+                                sub,
+                                out_ptr,
+                                forbid_tok,
+                                row_mask,
+                            )?;
+                        }
+                        _ => {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if all_ok {
+                    return Ok(true);
+                }
             }
         }
 
@@ -1260,8 +1490,6 @@ mod tests {
             let mut n_forbid = 0usize;
             for mask in 0..total {
                 let mut bank = Q4SlotMaskBank::new();
-                let mut all_f0 = true;
-                let mut all_f1 = true;
                 let mut any_bs = false;
                 for s in 0..c {
                     let st = (mask >> (2 * s)) & 3;
@@ -1269,18 +1497,17 @@ mod tests {
                     let bs = (st & 2) != 0;
                     bank.forbid_thinking[s] = f;
                     bank.allow_active[s] = bs;
-                    all_f0 &= !f;
-                    all_f1 &= f;
                     any_bs |= bs;
                 }
-                let cls = if any_bs {
-                    BatchSlotMaskClass920::HeterogeneousOrBitset
-                } else if all_f0 {
-                    BatchSlotMaskClass920::UniformUnmasked
-                } else if all_f1 {
-                    BatchSlotMaskClass920::UniformForbidThink
-                } else {
-                    BatchSlotMaskClass920::HeterogeneousOrBitset
+                let cls = match crate::generated_low_ir::classify_batch_slot_masks_924_ir(
+                    any_bs,
+                    (0..c).filter(|&s| bank.forbid_thinking[s]).count() as u64,
+                    c as u64,
+                ) {
+                    0 => BatchSlotMaskClass920::UniformUnmasked,
+                    1 => BatchSlotMaskClass920::UniformForbidThink,
+                    2 => BatchSlotMaskClass920::MixedForbidThinkOnly,
+                    _ => BatchSlotMaskClass920::HeterogeneousOrBitset,
                 };
                 match cls {
                     BatchSlotMaskClass920::UniformUnmasked => {
@@ -1291,12 +1518,15 @@ mod tests {
                         n_forbid += 1;
                         assert!((0..c).all(|s| bank.forbid_thinking[s] && !bank.allow_active[s]));
                     }
-                    BatchSlotMaskClass920::HeterogeneousOrBitset => {
+                    BatchSlotMaskClass920::MixedForbidThinkOnly => {
+                        assert!((0..c).all(|s| !bank.allow_active[s]));
                         assert!(
-                            (0..c).any(|s| bank.allow_active[s])
-                                || ((0..c).any(|s| bank.forbid_thinking[s])
-                                    && (0..c).any(|s| !bank.forbid_thinking[s]))
+                            (0..c).any(|s| bank.forbid_thinking[s])
+                                && (0..c).any(|s| !bank.forbid_thinking[s])
                         );
+                    }
+                    BatchSlotMaskClass920::HeterogeneousOrBitset => {
+                        assert!((0..c).any(|s| bank.allow_active[s]));
                     }
                 }
             }
@@ -1539,5 +1769,699 @@ mod tests {
             );
         }
         eng.set_uniform_forbid_think_mode_920(1);
+    }
+
+    /// CPU exhaustive verification for `#924` (64-bit rowmask chunking across split-slot `M=1..=8`,
+    /// `lim=16/64`, bit 31/32/63, `sub=64`, Lean `LowRustIR` dispatch) and `#923` (partial suffix
+    /// compaction index injectivity & scatter/gather reconstruction across `C=2..=10`).
+    #[test]
+    fn forbid_mask_chunk_64bit_boundaries_and_partial_suffix_923_924() {
+        use crate::generated_low_ir::{
+            cert_head_chunk_full_mask_924_ir, cert_head_mixed_chunk_dispatch_924_ir,
+            dflash2_partial_suffix_dispatch_923_ir, forbid_chunk_row_slot_idx_924_ir,
+            forbid_mask_row_active_924_ir,
+        };
+
+        // 1. #924 exhaustive split-slot chunk mapping across C=2..=8, M=1..=8, lim=16 & 64
+        for c in 2usize..=8 {
+            for pattern in 0usize..(1usize << c) {
+                let flags: Vec<bool> = (0..c).map(|s| ((pattern >> s) & 1) != 0).collect();
+                for m_per in 1usize..=8 {
+                    let b = c * m_per;
+                    for &lim in &[16usize, 64usize] {
+                        let mut expanded = Vec::with_capacity(b);
+                        for off in (0..b).step_by(lim) {
+                            let sub = (b - off).min(lim);
+                            let mut row_mask = 0u64;
+                            for j in 0..sub {
+                                let si = forbid_chunk_row_slot_idx_924_ir(
+                                    off as u64,
+                                    j as u64,
+                                    m_per as u64,
+                                ) as usize;
+                                if flags[si] {
+                                    row_mask |= 1u64 << (j as u32);
+                                }
+                            }
+                            let full_m = cert_head_chunk_full_mask_924_ir(sub as u64);
+                            assert_eq!(row_mask & !full_m, 0, "upper bits must be zero");
+                            let disp = cert_head_mixed_chunk_dispatch_924_ir(row_mask, sub as u64);
+                            for j in 0..sub {
+                                let bit_on =
+                                    forbid_mask_row_active_924_ir(row_mask, j as u64, sub as u64);
+                                match disp {
+                                    0 => assert!(!bit_on),
+                                    1 => assert!(bit_on),
+                                    2 => {}
+                                    _ => panic!("unexpected invalid dispatch {disp}"),
+                                }
+                                expanded.push(bit_on);
+                            }
+                        }
+                        assert_eq!(expanded.len(), b);
+                        for si in 0..c {
+                            for r in 0..m_per {
+                                assert_eq!(expanded[si * m_per + r], flags[si]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Specific bit 31 / 32 / 63 & sub=64 boundary assertions
+        assert_eq!(cert_head_chunk_full_mask_924_ir(64), u64::MAX);
+        assert_eq!(cert_head_mixed_chunk_dispatch_924_ir(u64::MAX, 64), 1);
+        assert_eq!(cert_head_mixed_chunk_dispatch_924_ir(0, 64), 0);
+        assert_eq!(cert_head_mixed_chunk_dispatch_924_ir(1u64 << 63, 64), 2);
+        assert!(forbid_mask_row_active_924_ir(1u64 << 31, 31, 64));
+        assert!(forbid_mask_row_active_924_ir(1u64 << 32, 32, 64));
+        assert!(forbid_mask_row_active_924_ir(1u64 << 63, 63, 64));
+        assert!(!forbid_mask_row_active_924_ir(1u64 << 63, 63, 63));
+        assert_eq!(cert_head_mixed_chunk_dispatch_924_ir(0, 0), 3);
+        assert_eq!(cert_head_mixed_chunk_dispatch_924_ir(0, 65), 3);
+
+        // 2. #923 exhaustive compaction & inverse scatter/gather equivalence across C=2..=10
+        for c in 2usize..=10 {
+            let slots: Vec<usize> = (0..c).map(|i| (i * 7 + 3) % 32).collect();
+            let cur_toks: Vec<u32> = (0..c).map(|i| 1000 + i as u32 * 13).collect();
+            for hit_bits in 0usize..(1usize << c) {
+                let overlay: Vec<Option<Vec<u32>>> = (0..c)
+                    .map(|si| {
+                        if ((hit_bits >> si) & 1) != 0 {
+                            let len = 4 + (si % 4);
+                            Some((0..len).map(|j| 5000 + si as u32 * 10 + j as u32).collect())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                let u_miss = overlay.iter().filter(|o| o.is_none()).count();
+                let mock_df2 = |sl: usize, anc: u32| -> Vec<u32> {
+                    (0..7).map(|j| (sl as u32) * 100 + (anc % 97) + j).collect()
+                };
+                // Reference: draft all C, then overlay hits
+                let mut ref_toks = vec![[0u32; 8]; c];
+                let mut ref_max = 1usize;
+                for si in 0..c {
+                    let neural = mock_df2(slots[si], cur_toks[si]);
+                    let chosen = overlay[si].as_deref().unwrap_or(neural.as_slice());
+                    ref_max = ref_max.max(chosen.len());
+                    ref_toks[si][0] = cur_toks[si];
+                    for j in 0..7 {
+                        ref_toks[si][1 + j] = chosen.get(j).copied().unwrap_or(cur_toks[si]);
+                    }
+                }
+                // Compact: draft only miss slots when Lean LowRustIR returns 2
+                let disp =
+                    dflash2_partial_suffix_dispatch_923_ir(c as u64, u_miss as u64, (c - 1) as u64);
+                if u_miss == 0 {
+                    assert_eq!(disp, 0);
+                    continue;
+                }
+                let mut got_toks = vec![[0u32; 8]; c];
+                let mut got_max = 1usize;
+                if disp == 2 {
+                    assert!((2..c).contains(&u_miss));
+                    let mut miss_slots = Vec::new();
+                    let mut miss_anc = Vec::new();
+                    for si in 0..c {
+                        if overlay[si].is_none() {
+                            miss_slots.push(slots[si]);
+                            miss_anc.push(cur_toks[si]);
+                        }
+                    }
+                    let miss_out: Vec<Vec<u32>> = miss_slots
+                        .iter()
+                        .zip(&miss_anc)
+                        .map(|(&sl, &a)| mock_df2(sl, a))
+                        .collect();
+                    let mut mp = 0usize;
+                    for si in 0..c {
+                        let chosen = if let Some(hit) = overlay[si].as_deref() {
+                            hit
+                        } else {
+                            let s = miss_out[mp].as_slice();
+                            mp += 1;
+                            s
+                        };
+                        got_max = got_max.max(chosen.len());
+                        got_toks[si][0] = cur_toks[si];
+                        for j in 0..7 {
+                            got_toks[si][1 + j] = chosen.get(j).copied().unwrap_or(cur_toks[si]);
+                        }
+                    }
+                    assert_eq!(mp, u_miss);
+                    assert_eq!(got_max, ref_max);
+                    assert_eq!(got_toks, ref_toks);
+                } else {
+                    assert_eq!(disp, 1);
+                    assert!(u_miss == 1 || u_miss == c);
+                }
+            }
+        }
+    }
+
+    /// Gate 3 + Gate 4 Blackwell GPU 3-arm (`A` baseline per-slot, `B` contiguous runs,
+    /// `C` 64-bit rowmask batched CertHead) ABBA + `0-ULP` + `AllowBitset` + split-slot `M=3,5,6,7`
+    /// parity benchmark for Issue `#924`.
+    #[test]
+    #[ignore = "requires Blackwell GPU + Qwen4 NVFP4 + DFlash2 via Q4_TEST_WEIGHTS_DIR & Q4_TEST_DFLASH2_DIR"]
+    fn q4_mixed_forbid_think_rowmask_abba_924() {
+        use crate::qwen_bpe::{QwenBpeTokenizer, QWEN_TOK_THINK_OPEN};
+        use std::path::Path;
+        use std::time::Instant;
+
+        let dir = std::env::var("Q4_TEST_WEIGHTS_DIR").expect("Q4_TEST_WEIGHTS_DIR");
+        let df2_dir = std::env::var("Q4_TEST_DFLASH2_DIR").expect("Q4_TEST_DFLASH2_DIR");
+        let gen_toks: usize = std::env::var("Q4_924_GEN")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(256);
+        let rounds: usize = std::env::var("Q4_924_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let tok_path = {
+            let direct = Path::new(&dir).join("tokenizer.json");
+            if direct.exists() {
+                direct
+            } else {
+                Path::new(&dir).join("tokenizer-compat/tokenizer.json")
+            }
+        };
+        let tok = QwenBpeTokenizer::load_from_file(&tok_path).expect("tok");
+        let topics = [
+            "Rust lock-free ring buffer memory ordering",
+            "Blackwell sm_120a NVFP4 Tensor Core scheduling",
+            "PostgreSQL MVCC and B-tree index compaction",
+            "Linux io_uring O_DIRECT NVMe queue depth",
+            "Lean 4 formal verification of overflow bounds",
+            "Transformer PagedAttention and KV cache tiling",
+            "HTTP/3 QUIC congestion control BBRv2",
+            "Compiler SSA register allocation graph coloring",
+        ];
+        let mk_prompts = |n: usize| -> Vec<Vec<u32>> {
+            (0..n)
+                .map(|i| {
+                    let mut text = format!(
+                        "<|im_start|>system\nYou are a concise engineer.<|im_end|>\n<|im_start|>user\nRequest #{i}: "
+                    );
+                    let mut rep = 0usize;
+                    while text.len() < 512 * 4 {
+                        text.push_str(&format!(
+                            "Detail {rep}: Explain {} with concrete metrics and Rust examples. ",
+                            topics[(i + rep * 3) % topics.len()]
+                        ));
+                        rep += 1;
+                    }
+                    text.push_str("<|im_end|>\n<|im_start|>assistant\n");
+                    let mut ids = tok.encode(&text);
+                    if ids.len() > 512 {
+                        ids.truncate(512);
+                    }
+                    ids
+                })
+                .collect()
+        };
+        let prompts16 = mk_prompts(16);
+
+        let mut eng = Qwen4GpuEngine::load_from_dir(Path::new(&dir), 4096).expect("load Q4");
+        eng.init_slots(16).expect("init_slots");
+        assert!(
+            eng.load_dflash2(Some(Path::new(&df2_dir)))
+                .expect("load_dflash2"),
+            "DFlash2 must load"
+        );
+        let kv_lbl = eng.kv_mode_label().to_string();
+        let ch_max_m = eng.cert_head.as_ref().map_or(0, |c| c.max_m());
+        let vram_used = |e: &Qwen4GpuEngine| -> usize {
+            e.ctx
+                .mem_info()
+                .map(|(f, t)| t.saturating_sub(f))
+                .unwrap_or(0)
+        };
+        let vram_base = vram_used(&eng);
+
+        let run_cfg = |eng: &mut Qwen4GpuEngine,
+                       arm: u8,
+                       slots: &[usize],
+                       flags: &[bool],
+                       gen: usize|
+         -> (Vec<Vec<u32>>, f64, f64) {
+            let c = slots.len();
+            eng.set_mixed_forbid_think_mode_924(arm);
+            let mut cur = vec![0u32; c];
+            for (si, &sl) in slots.iter().enumerate() {
+                eng.clear_slot_masks(sl);
+                eng.reset_slot(sl).unwrap();
+                eng.set_slot_forbid_thinking(sl, flags[si]);
+                cur[si] = eng.prefill_slot_chunk(sl, &prompts16[si], true).unwrap();
+            }
+            let mut out: Vec<Vec<u32>> = cur.iter().map(|&t| vec![t]).collect();
+            let mut itls = Vec::new();
+            let mut total_gen = 0usize;
+            eng.ctx.sync_compute().unwrap();
+            let t0 = Instant::now();
+            while out.iter().any(|v| v.len() < gen) {
+                let tw = Instant::now();
+                let res = eng
+                    .spec_decode_batch_slots_with_histories(slots, &cur, None, 7)
+                    .expect("spec_decode");
+                let dt_ms = tw.elapsed().as_secs_f64() * 1e3;
+                let mut step_em = 0usize;
+                for (si, (em, _, _)) in res.into_iter().enumerate() {
+                    for nt in em {
+                        if flags[si] {
+                            assert_ne!(
+                                nt, QWEN_TOK_THINK_OPEN,
+                                "#924 forbid slot {si} emitted <think> under arm={arm}!"
+                            );
+                        }
+                        if out[si].len() < gen {
+                            out[si].push(nt);
+                            cur[si] = nt;
+                            step_em += 1;
+                            total_gen += 1;
+                        }
+                    }
+                }
+                if step_em > 0 {
+                    itls.push(dt_ms / ((step_em as f64) / (c as f64)).max(1.0));
+                }
+            }
+            eng.ctx.sync_compute().unwrap();
+            let tps = total_gen as f64 / t0.elapsed().as_secs_f64();
+            itls.sort_by(|x, y| x.total_cmp(y));
+            let itl_p95 = itls[((itls.len() as f64) * 0.95).ceil() as usize - 1];
+            (out, tps, itl_p95)
+        };
+
+        // 1. Parity checks: C=16 alternating, single-forbid, non-contiguous physical slots,
+        //    split-slot verify_batch_slots (M=3, 5, 6, 7 across 64-row boundary), and C=1 Solo!
+        let slots16: Vec<usize> = (0..16).collect();
+        let noncontig16: Vec<usize> = (0..16).map(|i| (i * 5 + 3) % 16).collect();
+        let alt16: Vec<bool> = (0..16).map(|i| i % 2 == 0).collect();
+        let one16: Vec<bool> = (0..16).map(|i| i == 7).collect();
+        let half16: Vec<bool> = (0..16).map(|i| i < 8).collect();
+        let all_false16 = vec![false; 16];
+        let all_true16 = vec![true; 16];
+        let slots4: Vec<usize> = (0..4).collect();
+        let alt4 = vec![true, false, true, false];
+
+        let (ref_alt, _, _) = run_cfg(&mut eng, 0, &slots16, &alt16, 48);
+        let (b_alt, _, _) = run_cfg(&mut eng, 1, &slots16, &alt16, 48);
+        let (c_alt, _, _) = run_cfg(&mut eng, 2, &slots16, &alt16, 48);
+        assert_eq!(ref_alt, b_alt, "#924 alt16 Arm B != Arm A");
+        assert_eq!(ref_alt, c_alt, "#924 alt16 Arm C != Arm A");
+
+        // Non-contiguous physical slots parity
+        let (ref_nc, _, _) = run_cfg(&mut eng, 0, &noncontig16, &alt16, 32);
+        let (c_nc, _, _) = run_cfg(&mut eng, 2, &noncontig16, &alt16, 32);
+        assert_eq!(ref_nc, c_nc, "#924 non-contiguous slots Arm C != Arm A");
+
+        // Split-slot chunking parity for M=3, 5, 6, 7 on C=16 (B=48, 80, 96, 112 across 64-row boundary)
+        for &m_per in &[3usize, 5, 6, 7] {
+            let mut results = Vec::new();
+            for arm in [0u8, 2u8] {
+                eng.set_mixed_forbid_think_mode_924(arm);
+                let mut cur = [0u32; 16];
+                for si in 0..16 {
+                    eng.clear_slot_masks(si);
+                    eng.reset_slot(si).unwrap();
+                    eng.set_slot_forbid_thinking(si, alt16[si]);
+                    cur[si] = eng.prefill_slot_chunk(si, &prompts16[si], true).unwrap();
+                }
+                let draft_vecs: Vec<Vec<u32>> = cur
+                    .iter()
+                    .enumerate()
+                    .map(|(si, &t)| {
+                        let mut v = vec![t];
+                        for j in 1..m_per {
+                            v.push(if j == 1 {
+                                QWEN_TOK_THINK_OPEN
+                            } else {
+                                200 + si as u32 + j as u32
+                            });
+                        }
+                        v
+                    })
+                    .collect();
+                let slices: Vec<&[u32]> = draft_vecs.iter().map(|v| v.as_slice()).collect();
+                let verified = eng.verify_batch_slots(&slots16, &slices).unwrap();
+                results.push(verified);
+            }
+            assert_eq!(
+                results[0], results[1],
+                "#924 split-slot verify_batch_slots M={m_per} Arm C != Arm A!"
+            );
+        }
+
+        // Independent C=1 Solo parity for slot 0 (forbid=true) and slot 1 (forbid=false)
+        for &(si, forbid) in &[(0usize, true), (1usize, false)] {
+            eng.clear_slot_masks(0);
+            eng.reset().unwrap();
+            eng.set_slot_forbid_thinking(0, forbid);
+            let mut cur = eng.forward_prefill(&prompts16[si], true).unwrap();
+            let mut solo = vec![cur];
+            for _ in 1..48 {
+                cur = eng.forward_token(cur, true).unwrap();
+                solo.push(cur);
+            }
+            assert_eq!(
+                ref_alt[si], solo,
+                "#924 slot {si} (forbid={forbid}) must match independent C=1 Solo 0-ULP!"
+            );
+        }
+        println!(
+            "[924-PARITY PASS] kv={kv_lbl} max_m={ch_max_m} | alt16 A==B==C==Solo, noncontig16, split-slot M=3,5,6,7 all 0-ULP PASS"
+        );
+
+        let med = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|x, y| x.total_cmp(y));
+            v[v.len() / 2]
+        };
+
+        let scenarios: [(&str, &[usize], &[bool]); 6] = [
+            ("C16_alt_8v8", &slots16, &alt16),
+            ("C16_one_1v15", &slots16, &one16),
+            ("C16_half_8v8", &slots16, &half16),
+            ("C16_all_off", &slots16, &all_false16),
+            ("C16_all_on", &slots16, &all_true16),
+            ("C4_alt_2v2", &slots4, &alt4),
+        ];
+
+        for &(name, sls, flg) in &scenarios {
+            // Warmup all 3 arms
+            let _ = run_cfg(&mut eng, 0, sls, flg, 32);
+            let _ = run_cfg(&mut eng, 1, sls, flg, 32);
+            let _ = run_cfg(&mut eng, 2, sls, flg, 32);
+            for &(pair_name, arm_x, arm_y) in &[
+                ("A_vs_B", 0u8, 1u8),
+                ("A_vs_C", 0u8, 2u8),
+                ("B_vs_C", 1u8, 2u8),
+            ] {
+                let (mut xt, mut yt, mut xi, mut yi) =
+                    (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                let mut wins = 0usize;
+                for r in 0..rounds {
+                    let ((ox, tx, ix), (oy, ty, iy)) = if r % 2 == 0 {
+                        (
+                            run_cfg(&mut eng, arm_x, sls, flg, gen_toks),
+                            run_cfg(&mut eng, arm_y, sls, flg, gen_toks),
+                        )
+                    } else {
+                        let ry = run_cfg(&mut eng, arm_y, sls, flg, gen_toks);
+                        let rx = run_cfg(&mut eng, arm_x, sls, flg, gen_toks);
+                        (rx, ry)
+                    };
+                    assert_eq!(ox, oy, "#924 0-ULP mismatch {name} {pair_name} r={r}");
+                    if ty > tx {
+                        wins += 1;
+                    }
+                    xt.push(tx);
+                    yt.push(ty);
+                    xi.push(ix);
+                    yi.push(iy);
+                }
+                let mx = med(&mut xt);
+                let my = med(&mut yt);
+                let mix = med(&mut xi);
+                let miy = med(&mut yi);
+                let vram_d = vram_used(&eng) as isize - vram_base as isize;
+                println!(
+                    "[924-ABBA {name} {pair_name} kv={kv_lbl} gen={gen_toks} max_m={ch_max_m}] \
+                     tok_s: {mx:.2} -> {my:.2} ({:+.2}%, {wins}/{rounds}) | \
+                     itl_p95: {mix:.2} -> {miy:.2} ms ({:+.2}%) | vram_d={vram_d}B",
+                    (my / mx - 1.0) * 100.0,
+                    (miy - mix) / mix * 100.0,
+                );
+            }
+        }
+        eng.set_mixed_forbid_think_mode_924(2);
+    }
+
+    /// Gate 3 + Gate 4 Blackwell GPU 3-arm (`A` baseline full C, `B` compact 2<=U<C,
+    /// `C` compact 2<=U<=C/2) ABBA + `0-ULP` parity benchmark for Issue `#923`.
+    #[test]
+    #[ignore = "requires Blackwell GPU + Qwen4 NVFP4 + DFlash2 via Q4_TEST_WEIGHTS_DIR & Q4_TEST_DFLASH2_DIR"]
+    fn q4_partial_suffix_compact_df2_abba_923() {
+        use crate::qwen_bpe::QwenBpeTokenizer;
+        use std::path::Path;
+        use std::time::Instant;
+
+        let dir = std::env::var("Q4_TEST_WEIGHTS_DIR").expect("Q4_TEST_WEIGHTS_DIR");
+        let df2_dir = std::env::var("Q4_TEST_DFLASH2_DIR").expect("Q4_TEST_DFLASH2_DIR");
+        let gen_toks: usize = std::env::var("Q4_923_GEN")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(256);
+        let rounds: usize = std::env::var("Q4_923_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let tok_path = {
+            let direct = Path::new(&dir).join("tokenizer.json");
+            if direct.exists() {
+                direct
+            } else {
+                Path::new(&dir).join("tokenizer-compat/tokenizer.json")
+            }
+        };
+        let tok = QwenBpeTokenizer::load_from_file(&tok_path).expect("tok");
+
+        let mk_code_edit = |i: usize| -> Vec<u32> {
+            let mut body = String::from(
+                "<|im_start|>system\nYou are a precise code editor.<|im_end|>\n<|im_start|>user\n\
+                 Repeat the following Rust module verbatim, changing only the version constant from 1 to 2:\n```rust\n",
+            );
+            for k in 0..14 {
+                body.push_str(&format!(
+                    "pub fn compute_stage_{i}_{k}(x: u64, y: u64) -> u64 {{ let z = x.wrapping_mul({0}); z.wrapping_add(y ^ {1}) }}\n",
+                    k * 17 + 3,
+                    i * 31 + k * 7
+                ));
+            }
+            body.push_str(
+                "pub const MODULE_VERSION: u32 = 1;\n```\n<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n```rust\n",
+            );
+            tok.encode(&body)
+        };
+        let mk_prose = |i: usize| -> Vec<u32> {
+            let topics = [
+                "geology of deep ocean hydrothermal vents",
+                "history of medieval maritime trade routes",
+                "acoustics of concert hall reverberation",
+                "botany of alpine tundra wildflowers",
+                "evolution of classical Japanese ceramic glazes",
+                "aerodynamics of migratory bird formations",
+                "meteorology of subtropical jet streams",
+                "linguistics of tonal languages in Southeast Asia",
+            ];
+            let s = format!(
+                "<|im_start|>system\nYou are a creative science essayist.<|im_end|>\n<|im_start|>user\n\
+                 Write an original, richly detailed essay #{i} about {} without repeating sentences.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n",
+                topics[i % topics.len()]
+            );
+            tok.encode(&s)
+        };
+
+        let mut eng = Qwen4GpuEngine::load_from_dir(Path::new(&dir), 4096).expect("load Q4");
+        eng.init_slots(32).expect("init_slots");
+        assert!(
+            eng.load_dflash2(Some(Path::new(&df2_dir)))
+                .expect("load_dflash2"),
+            "DFlash2 must load"
+        );
+        let kv_lbl = eng.kv_mode_label().to_string();
+        let vram_used = |e: &Qwen4GpuEngine| -> usize {
+            e.ctx
+                .mem_info()
+                .map(|(f, t)| t.saturating_sub(f))
+                .unwrap_or(0)
+        };
+        let vram_base = vram_used(&eng);
+
+        let run_mix = |eng: &mut Qwen4GpuEngine,
+                       arm: u8,
+                       slots: &[usize],
+                       prompts: &[Vec<u32>],
+                       gen: usize|
+         -> (Vec<Vec<u32>>, f64, f64, usize, usize, usize) {
+            let c = slots.len();
+            eng.set_partial_suffix_mode_923(arm);
+            let mut cur = vec![0u32; c];
+            let mut hists: Vec<Vec<u32>> = prompts.to_vec();
+            for (si, &sl) in slots.iter().enumerate() {
+                eng.clear_slot_masks(sl);
+                eng.reset_slot(sl).unwrap();
+                cur[si] = eng.prefill_slot_chunk(sl, &prompts[si], true).unwrap();
+            }
+            let mut out: Vec<Vec<u32>> = cur.iter().map(|&t| vec![t]).collect();
+            let mut itls = Vec::new();
+            let mut total_gen = 0usize;
+            let mut n_win = 0usize;
+            let mut n_partial = 0usize;
+            let mut n_all_hit = 0usize;
+            let mut probe_cursors = crate::spec_curvek::Q4SlotSuffixBank::new();
+            eng.ctx.sync_compute().unwrap();
+            let t0 = Instant::now();
+            while out.iter().any(|v| v.len() < gen) {
+                let h_refs: Vec<&[u32]> = hists.iter().map(|h| h.as_slice()).collect();
+                let (all_h, ov) = super::mtp::try_batch_suffix_overlay_912(
+                    &mut probe_cursors,
+                    slots,
+                    &h_refs,
+                    &cur,
+                    7,
+                    32,
+                );
+                n_win += 1;
+                if all_h {
+                    n_all_hit += 1;
+                } else {
+                    let u = ov.iter().filter(|o| o.is_none()).count();
+                    if u >= 2 && u < c {
+                        n_partial += 1;
+                    }
+                }
+                let tw = Instant::now();
+                let res = eng
+                    .spec_decode_batch_slots_with_histories(slots, &cur, Some(&h_refs), 7)
+                    .expect("spec_decode");
+                let dt_ms = tw.elapsed().as_secs_f64() * 1e3;
+                let mut step_em = 0usize;
+                for (si, (em, _, _)) in res.into_iter().enumerate() {
+                    for nt in em {
+                        hists[si].push(cur[si]);
+                        cur[si] = nt;
+                        if out[si].len() < gen {
+                            out[si].push(nt);
+                            step_em += 1;
+                            total_gen += 1;
+                        }
+                    }
+                }
+                if step_em > 0 {
+                    itls.push(dt_ms / ((step_em as f64) / (c as f64)).max(1.0));
+                }
+            }
+            eng.ctx.sync_compute().unwrap();
+            let tps = total_gen as f64 / t0.elapsed().as_secs_f64();
+            itls.sort_by(|x, y| x.total_cmp(y));
+            let itl_p95 = itls[((itls.len() as f64) * 0.95).ceil() as usize - 1];
+            (out, tps, itl_p95, n_win, n_partial, n_all_hit)
+        };
+
+        // Build prompt suites:
+        // 1. C=32 24 code_edit + 8 prose (interleaved)
+        let p32_24_8: Vec<Vec<u32>> = (0..32)
+            .map(|i| {
+                if i % 4 == 3 {
+                    mk_prose(i)
+                } else {
+                    mk_code_edit(i)
+                }
+            })
+            .collect();
+        // 2. C=32 16 code_edit + 16 prose (alternating)
+        let p32_16_16: Vec<Vec<u32>> = (0..32)
+            .map(|i| {
+                if i % 2 == 0 {
+                    mk_code_edit(i)
+                } else {
+                    mk_prose(i)
+                }
+            })
+            .collect();
+        // 3. C=8 4 code_edit + 4 prose on non-contiguous slots (slot 0 excluded: 1..=8)
+        let p8_4_4: Vec<Vec<u32>> = (0..8)
+            .map(|i| {
+                if i % 2 == 0 {
+                    mk_code_edit(i)
+                } else {
+                    mk_prose(i)
+                }
+            })
+            .collect();
+        // 4. C=32 all prose (all miss control)
+        let p32_all_prose: Vec<Vec<u32>> = (0..32).map(mk_prose).collect();
+
+        let slots32: Vec<usize> = (0..32).collect();
+        let slots8_no0: Vec<usize> = (1..=8).collect();
+
+        // Parity check including slot 0 excluded & independent C=1 Solo
+        let (ref8, _, _, w8, par8, ah8) = run_mix(&mut eng, 0, &slots8_no0, &p8_4_4, 48);
+        let (b8, _, _, _, _, _) = run_mix(&mut eng, 1, &slots8_no0, &p8_4_4, 48);
+        let (c8, _, _, _, _, _) = run_mix(&mut eng, 2, &slots8_no0, &p8_4_4, 48);
+        assert_eq!(ref8, b8, "#923 C=8 slot0-excluded Arm B != Arm A");
+        assert_eq!(ref8, c8, "#923 C=8 slot0-excluded Arm C != Arm A");
+        eng.clear_slot_masks(0);
+        eng.reset().unwrap();
+        let mut s_cur = eng.forward_prefill(&p8_4_4[0], true).unwrap();
+        let mut solo = vec![s_cur];
+        for _ in 1..48 {
+            s_cur = eng.forward_token(s_cur, true).unwrap();
+            solo.push(s_cur);
+        }
+        assert_eq!(ref8[0], solo, "#923 slot 0 must match C=1 Solo 0-ULP!");
+        println!(
+            "[923-PARITY PASS] kv={kv_lbl} C=8(no slot0) win={w8} partial={par8} allhit={ah8} | A==B==C==Solo 0-ULP PASS"
+        );
+
+        let med = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|x, y| x.total_cmp(y));
+            v[v.len() / 2]
+        };
+        type BenchSuite924<'a> = (&'a str, &'a [usize], &'a [Vec<u32>]);
+        let suites: [BenchSuite924<'_>; 4] = [
+            ("C32_24code_8prose", &slots32, &p32_24_8),
+            ("C32_16code_16prose", &slots32, &p32_16_16),
+            ("C8_no0_4code_4prose", &slots8_no0, &p8_4_4),
+            ("C32_all_prose_ctrl", &slots32, &p32_all_prose),
+        ];
+
+        for &(name, sls, prm) in &suites {
+            let (_, _, _, nw, np, na) = run_mix(&mut eng, 0, sls, prm, 48);
+            let _ = run_mix(&mut eng, 1, sls, prm, 48);
+            let _ = run_mix(&mut eng, 2, sls, prm, 48);
+            for &(cand_name, cand_arm) in &[("B_all_partial", 1u8), ("C_u_le_half", 2u8)] {
+                let (mut at, mut bt, mut ai, mut bi) =
+                    (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                let mut wins = 0usize;
+                for r in 0..rounds {
+                    let ((oa, ta, ia, _, _, _), (ob, tb, ib, _, _, _)) = if r % 2 == 0 {
+                        (
+                            run_mix(&mut eng, 0, sls, prm, gen_toks),
+                            run_mix(&mut eng, cand_arm, sls, prm, gen_toks),
+                        )
+                    } else {
+                        let rb = run_mix(&mut eng, cand_arm, sls, prm, gen_toks);
+                        let ra = run_mix(&mut eng, 0, sls, prm, gen_toks);
+                        (ra, rb)
+                    };
+                    assert_eq!(oa, ob, "#923 0-ULP mismatch {name} {cand_name} r={r}");
+                    if tb > ta {
+                        wins += 1;
+                    }
+                    at.push(ta);
+                    bt.push(tb);
+                    ai.push(ia);
+                    bi.push(ib);
+                }
+                let ma = med(&mut at);
+                let mb = med(&mut bt);
+                let mia = med(&mut ai);
+                let mib = med(&mut bi);
+                let vram_d = vram_used(&eng) as isize - vram_base as isize;
+                println!(
+                    "[923-ABBA {name} A_vs_{cand_name} kv={kv_lbl} gen={gen_toks} w={nw} partial={np} allhit={na}] \
+                     tok_s: {ma:.2} -> {mb:.2} ({:+.2}%, {wins}/{rounds}) | \
+                     itl_p95: {mia:.2} -> {mib:.2} ms ({:+.2}%) | vram_d={vram_d}B",
+                    (mb / ma - 1.0) * 100.0,
+                    (mib - mia) / mia * 100.0,
+                );
+            }
+        }
+        eng.set_partial_suffix_mode_923(0);
     }
 }

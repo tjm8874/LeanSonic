@@ -2811,20 +2811,23 @@ impl Qwen4GpuEngine {
                 }
             }
         } else {
+            let mode_923 = self.slot_masks.partial_suffix_mode_923;
+            let is_greedy = self.sampling_temp == 0.0;
             let df2 = self.dflash2.as_mut().unwrap();
             if let Some(cert_ref) = self.cert_head.as_ref() {
-                let batch_toks = df2.draft_tokens_batch(embed_ptr, cert_ref, slots, cur_toks, k)?;
-                for (si, toks) in batch_toks.into_iter().enumerate() {
-                    let chosen = suffix_overlay
-                        .get(si)
-                        .and_then(|o| o.as_deref())
-                        .unwrap_or(toks.as_slice());
-                    max_drafted = max_drafted.max(chosen.len());
-                    all_toks[si][0] = cur_toks[si];
-                    for j in 0..k {
-                        all_toks[si][1 + j] = chosen.get(j).copied().unwrap_or(cur_toks[si]);
-                    }
-                }
+                max_drafted = Self::draft_batch_with_partial_suffix_923(
+                    df2,
+                    embed_ptr,
+                    cert_ref,
+                    slots,
+                    cur_toks,
+                    k,
+                    mode_923,
+                    is_greedy,
+                    &suffix_overlay,
+                    &mut all_toks,
+                    max_drafted,
+                )?;
             } else {
                 let mut ns = [0usize; 32];
                 for (si, &sl) in slots.iter().enumerate() {

@@ -76,5 +76,12 @@ theorem emit_moe_mma_min_ctas_per_sm : kMoeGroupedMmaInt8.ctasPerSm = 2 := by de
 theorem emit_default_dynamic_smem_limit_bytes : defaultDynamicSmemLimitBytes = 49152 := by decide
 theorem emit_config_schema_version : schemaVersion = "2.0" := by decide
 theorem emit_v3_rng_constants_match_spec_verify : v3RngStepMul = rngStepMul907 ∧ v3RngLaneMul = rngLaneMul907 ∧ v3RngMix2Mul = rngMix2Mul907 ∧ v3RngDomainGumbelBit = rngDomainGumbelBit907 ∧ v3RngMaxRows = rngMaxRows907 := by decide
+theorem emit_curvek_max_k_928 : curveKMaxK928 = 16 := by decide
+theorem emit_curvek_default_buckets_928 : curveKDefaultBuckets928 = [0, 1, 2, 4, 8] := by decide
+theorem emit_curvek_dflash2_buckets_928 : curveKDflash2Buckets928 = [0, 1, 2, 4, 7] := by decide
+theorem emit_taps_graph_buckets_c1_928 : tapsGraphBucketsC1928 = [1, 2, 4, 6, 8, 12, 16] := by decide
+theorem emit_taps_graph_buckets_ms_928 : tapsGraphBucketsMs928 = [1, 4, 8, 16, 32, 64, 128, 256] := by decide
+theorem emit_forespark_default_buckets_928 : foresparkDefaultBuckets928 = [1, 2, 4, 8, 16, 32, 64, 128, 256] := by decide
+theorem emit_q4_suffix_bank_caps_928 : q4SuffixBankSlots928 = 32 ∧ q4SuffixMatchLenCap928 = 64 ∧ q4SuffixMaxDelta928 = 32 := by decide
 
 end LeanSonic.Generated.EmitKernel

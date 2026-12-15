@@ -125,4 +125,44 @@ def ffiPlanQ4QsaFlashAttnPacked (bTokens : UInt64) : UInt64 :=
 def ffiShortlistBoundKSup (kSup supportLen : UInt64) : UInt64 :=
   UInt64.ofNat (shortlistBoundKSupNat kSup.toNat supportLen.toNat)
 
+@[export leansonic_v3_classify_batch_slot_masks_924]
+def ffiClassifyBatchSlotMasks924 (anyBitset : UInt8) (forbidCount activeCount : UInt64) : UInt64 :=
+  UInt64.ofNat (classifyBatchSlotMasks924Nat (anyBitset != 0) forbidCount.toNat activeCount.toNat)
+
+@[export leansonic_v3_forbid_chunk_row_slot_idx_924]
+def ffiForbidChunkRowSlotIdx924 (chunkOff localRow mPer : UInt64) : UInt64 :=
+  UInt64.ofNat (forbidChunkRowSlotIdx924Nat chunkOff.toNat localRow.toNat mPer.toNat)
+
+@[export leansonic_v3_cert_head_chunk_full_mask_924]
+def ffiCertHeadChunkFullMask924 (subRows : UInt64) : UInt64 :=
+  UInt64.ofNat (certHeadChunkFullMask924Nat subRows.toNat)
+
+@[export leansonic_v3_cert_head_mixed_chunk_dispatch_924]
+def ffiCertHeadMixedChunkDispatch924 (rowMask subRows : UInt64) : UInt64 :=
+  UInt64.ofNat (certHeadMixedChunkDispatch924Nat rowMask.toNat subRows.toNat)
+
+@[export leansonic_v3_forbid_mask_row_active_924]
+def ffiForbidMaskRowActive924 (rowMask localRow subRows : UInt64) : UInt8 :=
+  if forbidMaskRowActive924Nat rowMask.toNat localRow.toNat subRows.toNat then 1 else 0
+
+@[export leansonic_v3_dflash2_partial_suffix_dispatch_923]
+def ffiDflash2PartialSuffixDispatch923 (cActive uMiss maxUCompact : UInt64) : UInt64 :=
+  UInt64.ofNat (dflash2PartialSuffixDispatch923Nat cActive.toNat uMiss.toNat maxUCompact.toNat)
+
+@[export leansonic_v3_adaptive_suffix_burst_k_928]
+def ffiAdaptiveSuffixBurstK928
+    (matchLen minMatch maxBurstK cSlots maxC : UInt64) : UInt64 :=
+  UInt64.ofNat (adaptiveSuffixBurstK928Nat matchLen.toNat minMatch.toNat maxBurstK.toNat cSlots.toNat maxC.toNat)
+
+@[export leansonic_v3_q4_suffix_arm_valid_928]
+def ffiQ4SuffixArmValid928 (enabled : UInt8) (slot srcPos anchoredN : UInt64) : UInt8 :=
+  if q4SuffixArmValid928Nat (enabled != 0) slot.toNat srcPos.toNat anchoredN.toNat then 1 else 0
+
+@[export leansonic_v3_q4_suffix_peek_bounds_928]
+def ffiQ4SuffixPeekBounds928
+    (enabled : UInt8) (slot srcPos matchLen anchoredN historyLen maxK : UInt64) : UInt64 :=
+  UInt64.ofNat
+    (q4SuffixPeekBounds928Nat (enabled != 0) slot.toNat srcPos.toNat matchLen.toNat
+      anchoredN.toNat historyLen.toNat maxK.toNat)
+
 end LeanSonic.Export.PlanFfi

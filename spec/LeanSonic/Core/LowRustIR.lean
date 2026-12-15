@@ -38,6 +38,8 @@ inductive U64Expr where
   | max (a b : U64Expr)
   | shl (a : U64Expr) (bits : Nat)
   | shr (a : U64Expr) (bits : Nat)
+  | shlVar (a b : U64Expr)
+  | shrVar (a b : U64Expr)
   | bitAnd (a b : U64Expr)
   | bitOr (a b : U64Expr)
   | bitXor (a b : U64Expr)
@@ -88,6 +90,12 @@ mutual
     | .max a b => Nat.max (evalU64 env a) (evalU64 env b)
     | .shl a bits => (evalU64 env a * (2 ^ bits)) % (u64MaxNat + 1)
     | .shr a bits => evalU64 env a / (2 ^ bits)
+    | .shlVar a b =>
+        let sv := evalU64 env b
+        if sv < 64 then (evalU64 env a * (2 ^ sv)) % (u64MaxNat + 1) else 0
+    | .shrVar a b =>
+        let sv := evalU64 env b
+        if sv < 64 then evalU64 env a / (2 ^ sv) else 0
     | .bitAnd a b => Nat.land (evalU64 env a) (evalU64 env b)
     | .bitOr a b => Nat.lor (evalU64 env a) (evalU64 env b)
     | .bitXor a b => Nat.xor (evalU64 env a) (evalU64 env b)
@@ -141,6 +149,8 @@ mutual
     | .max a b => s!"(\{ let _a = {emitU64 a}; let _b = {emitU64 b}; if _a >= _b \{ _a } else \{ _b } })"
     | .shl a bits => s!"(({emitU64 a}) << {bits}u32)"
     | .shr a bits => s!"(({emitU64 a}) >> {bits}u32)"
+    | .shlVar a b => s!"(\{ let _s = {emitU64 b}; if _s < 64u64 \{ ({emitU64 a}) << (_s as u32) } else \{ 0u64 } })"
+    | .shrVar a b => s!"(\{ let _s = {emitU64 b}; if _s < 64u64 \{ ({emitU64 a}) >> (_s as u32) } else \{ 0u64 } })"
     | .bitAnd a b => s!"(({emitU64 a}) & ({emitU64 b}))"
     | .bitOr a b => s!"(({emitU64 a}) | ({emitU64 b}))"
     | .bitXor a b => s!"(({emitU64 a}) ^ ({emitU64 b}))"

@@ -80,6 +80,46 @@ extern "C" {
     ) -> u64;
     fn leansonic_v3_plan_q4_qsa_flash_attn_packed(b_tokens: u64) -> u64;
     fn leansonic_v3_shortlist_bound_k_sup(k_sup: u64, support_len: u64) -> u64;
+    fn leansonic_v3_classify_batch_slot_masks_924(
+        any_bitset: u8,
+        forbid_count: u64,
+        active_count: u64,
+    ) -> u64;
+    fn leansonic_v3_forbid_chunk_row_slot_idx_924(
+        chunk_off: u64,
+        local_row: u64,
+        m_per: u64,
+    ) -> u64;
+    fn leansonic_v3_cert_head_chunk_full_mask_924(sub_rows: u64) -> u64;
+    fn leansonic_v3_cert_head_mixed_chunk_dispatch_924(row_mask: u64, sub_rows: u64) -> u64;
+    fn leansonic_v3_forbid_mask_row_active_924(row_mask: u64, local_row: u64, sub_rows: u64) -> u8;
+    fn leansonic_v3_dflash2_partial_suffix_dispatch_923(
+        c_active: u64,
+        u_miss: u64,
+        max_u_compact: u64,
+    ) -> u64;
+    fn leansonic_v3_adaptive_suffix_burst_k_928(
+        match_len: u64,
+        min_match: u64,
+        max_burst_k: u64,
+        c_slots: u64,
+        max_c: u64,
+    ) -> u64;
+    fn leansonic_v3_q4_suffix_arm_valid_928(
+        enabled: u8,
+        slot: u64,
+        src_pos: u64,
+        anchored_n: u64,
+    ) -> u8;
+    fn leansonic_v3_q4_suffix_peek_bounds_928(
+        enabled: u8,
+        slot: u64,
+        src_pos: u64,
+        match_len: u64,
+        anchored_n: u64,
+        history_len: u64,
+        max_k: u64,
+    ) -> u64;
 }
 
 /// Initialize the statically-linked Lean 4.36.0 runtime once (no-op when `lean-ffi` is disabled).
@@ -495,6 +535,195 @@ pub fn shortlist_bound_k_sup_layer1(k_sup: u64, support_len: u64) -> u64 {
     }
 }
 
+pub fn classify_batch_slot_masks_924_layer1(
+    any_bitset: bool,
+    forbid_count: u64,
+    active_count: u64,
+) -> u64 {
+    #[cfg(feature = "lean-ffi")]
+    {
+        init_lean_runtime().expect("Lean 4 runtime init");
+        unsafe {
+            leansonic_v3_classify_batch_slot_masks_924(
+                u8::from(any_bitset),
+                forbid_count,
+                active_count,
+            )
+        }
+    }
+    #[cfg(not(feature = "lean-ffi"))]
+    {
+        leansonic_core::generated_low_ir::classify_batch_slot_masks_924_ir(
+            any_bitset,
+            forbid_count,
+            active_count,
+        )
+    }
+}
+
+pub fn forbid_chunk_row_slot_idx_924_layer1(chunk_off: u64, local_row: u64, m_per: u64) -> u64 {
+    #[cfg(feature = "lean-ffi")]
+    {
+        init_lean_runtime().expect("Lean 4 runtime init");
+        unsafe { leansonic_v3_forbid_chunk_row_slot_idx_924(chunk_off, local_row, m_per) }
+    }
+    #[cfg(not(feature = "lean-ffi"))]
+    {
+        leansonic_core::generated_low_ir::forbid_chunk_row_slot_idx_924_ir(
+            chunk_off, local_row, m_per,
+        )
+    }
+}
+
+pub fn cert_head_chunk_full_mask_924_layer1(sub_rows: u64) -> u64 {
+    #[cfg(feature = "lean-ffi")]
+    {
+        init_lean_runtime().expect("Lean 4 runtime init");
+        unsafe { leansonic_v3_cert_head_chunk_full_mask_924(sub_rows) }
+    }
+    #[cfg(not(feature = "lean-ffi"))]
+    {
+        leansonic_core::generated_low_ir::cert_head_chunk_full_mask_924_ir(sub_rows)
+    }
+}
+
+pub fn cert_head_mixed_chunk_dispatch_924_layer1(row_mask: u64, sub_rows: u64) -> u64 {
+    #[cfg(feature = "lean-ffi")]
+    {
+        init_lean_runtime().expect("Lean 4 runtime init");
+        unsafe { leansonic_v3_cert_head_mixed_chunk_dispatch_924(row_mask, sub_rows) }
+    }
+    #[cfg(not(feature = "lean-ffi"))]
+    {
+        leansonic_core::generated_low_ir::cert_head_mixed_chunk_dispatch_924_ir(row_mask, sub_rows)
+    }
+}
+
+pub fn forbid_mask_row_active_924_layer1(row_mask: u64, local_row: u64, sub_rows: u64) -> bool {
+    #[cfg(feature = "lean-ffi")]
+    {
+        init_lean_runtime().expect("Lean 4 runtime init");
+        unsafe { leansonic_v3_forbid_mask_row_active_924(row_mask, local_row, sub_rows) != 0 }
+    }
+    #[cfg(not(feature = "lean-ffi"))]
+    {
+        leansonic_core::generated_low_ir::forbid_mask_row_active_924_ir(
+            row_mask, local_row, sub_rows,
+        )
+    }
+}
+
+pub fn dflash2_partial_suffix_dispatch_923_layer1(
+    c_active: u64,
+    u_miss: u64,
+    max_u_compact: u64,
+) -> u64 {
+    #[cfg(feature = "lean-ffi")]
+    {
+        init_lean_runtime().expect("Lean 4 runtime init");
+        unsafe { leansonic_v3_dflash2_partial_suffix_dispatch_923(c_active, u_miss, max_u_compact) }
+    }
+    #[cfg(not(feature = "lean-ffi"))]
+    {
+        leansonic_core::generated_low_ir::dflash2_partial_suffix_dispatch_923_ir(
+            c_active,
+            u_miss,
+            max_u_compact,
+        )
+    }
+}
+
+pub fn adaptive_suffix_burst_k_928_layer1(
+    match_len: u64,
+    min_match: u64,
+    max_burst_k: u64,
+    c_slots: u64,
+    max_c: u64,
+) -> u64 {
+    #[cfg(feature = "lean-ffi")]
+    {
+        init_lean_runtime().expect("Lean 4 runtime init");
+        unsafe {
+            leansonic_v3_adaptive_suffix_burst_k_928(
+                match_len,
+                min_match,
+                max_burst_k,
+                c_slots,
+                max_c,
+            )
+        }
+    }
+    #[cfg(not(feature = "lean-ffi"))]
+    {
+        leansonic_core::generated_low_ir::adaptive_suffix_burst_k_928_ir(
+            match_len,
+            min_match,
+            max_burst_k,
+            c_slots,
+            max_c,
+        )
+    }
+}
+
+pub fn q4_suffix_arm_valid_928_layer1(
+    enabled: bool,
+    slot: u64,
+    src_pos: u64,
+    anchored_n: u64,
+) -> bool {
+    #[cfg(feature = "lean-ffi")]
+    {
+        init_lean_runtime().expect("Lean 4 runtime init");
+        unsafe {
+            leansonic_v3_q4_suffix_arm_valid_928(u8::from(enabled), slot, src_pos, anchored_n) != 0
+        }
+    }
+    #[cfg(not(feature = "lean-ffi"))]
+    {
+        leansonic_core::generated_low_ir::q4_suffix_arm_valid_928_ir(
+            enabled, slot, src_pos, anchored_n,
+        )
+    }
+}
+
+pub fn q4_suffix_peek_bounds_928_layer1(
+    enabled: bool,
+    slot: u64,
+    src_pos: u64,
+    match_len: u64,
+    anchored_n: u64,
+    history_len: u64,
+    max_k: u64,
+) -> u64 {
+    #[cfg(feature = "lean-ffi")]
+    {
+        init_lean_runtime().expect("Lean 4 runtime init");
+        unsafe {
+            leansonic_v3_q4_suffix_peek_bounds_928(
+                u8::from(enabled),
+                slot,
+                src_pos,
+                match_len,
+                anchored_n,
+                history_len,
+                max_k,
+            )
+        }
+    }
+    #[cfg(not(feature = "lean-ffi"))]
+    {
+        leansonic_core::generated_low_ir::q4_suffix_peek_bounds_928_ir(
+            enabled,
+            slot,
+            src_pos,
+            match_len,
+            anchored_n,
+            history_len,
+            max_k,
+        )
+    }
+}
+
 /// Fetch the entire compiled Layer 1 `Core/PlanIR.lean` bytecode vector for `(model_id, sm_count)`.
 pub fn compile_full_model_plan_layer1(model_id: u64, sm_count: u64) -> Vec<u64> {
     let mut ops = Vec::new();
@@ -763,8 +992,8 @@ mod tests {
             let op5000 = compile_plan_op_packed_layer1(1, 110, 2).expect("op 2 exists");
             assert_eq!(op5000 & 0xF, 2); // PlanOpKind::prefillNvfp4StreamK
             assert_eq!((op5000 >> 24) & 0xFFFF, 110);
-            assert_eq!((op5000 >> 40) & 0x3FF, 256);
-            assert_eq!((op5000 >> 50) & 1, 1);
+            assert_eq!((op5000 >> 40) & 0x7FF, 256);
+            assert_eq!((op5000 >> 51) & 1, 1);
 
             let op4500 = compile_plan_op_packed_layer1(1, 82, 2).expect("op 2 exists");
             assert_eq!(op4500 & 0xF, 2);
@@ -1120,5 +1349,147 @@ mod tests {
                 let _ = (ctx.api.cuMemFree_v2)(ptr);
             }
         }
+    }
+
+    #[test]
+    fn layer1_matches_layer2_for_923_and_924_lean_controlled_dispatchers() {
+        use leansonic_core::generated_low_ir::{
+            cert_head_chunk_full_mask_924_ir, cert_head_mixed_chunk_dispatch_924_ir,
+            classify_batch_slot_masks_924_ir, dflash2_partial_suffix_dispatch_923_ir,
+            forbid_chunk_row_slot_idx_924_ir, forbid_mask_row_active_924_ir,
+        };
+        init_lean_runtime().expect("init ok");
+
+        for any_bs in [false, true] {
+            for active in [0u64, 1, 4, 16, 32] {
+                for forbid in [0u64, 1, 2, active.saturating_sub(1), active, active + 1] {
+                    assert_eq!(
+                        classify_batch_slot_masks_924_layer1(any_bs, forbid, active),
+                        classify_batch_slot_masks_924_ir(any_bs, forbid, active),
+                    );
+                }
+            }
+        }
+        for off in [0u64, 16, 48, 64, 128] {
+            for j in [0u64, 1, 5, 31, 32, 63] {
+                for m_per in [0u64, 1, 3, 5, 6, 7, 8] {
+                    assert_eq!(
+                        forbid_chunk_row_slot_idx_924_layer1(off, j, m_per),
+                        forbid_chunk_row_slot_idx_924_ir(off, j, m_per),
+                    );
+                }
+            }
+        }
+        for sub in [0u64, 1, 8, 16, 31, 32, 63, 64, 65] {
+            assert_eq!(
+                cert_head_chunk_full_mask_924_layer1(sub),
+                cert_head_chunk_full_mask_924_ir(sub),
+            );
+            for mask in [
+                0u64,
+                1,
+                0xFFFF,
+                1u64 << 31,
+                1u64 << 32,
+                1u64 << 63,
+                u64::MAX,
+                0xAAAA_AAAA_AAAA_AAAA,
+            ] {
+                assert_eq!(
+                    cert_head_mixed_chunk_dispatch_924_layer1(mask, sub),
+                    cert_head_mixed_chunk_dispatch_924_ir(mask, sub),
+                );
+                for row in [0u64, 1, 15, 31, 32, 62, 63, 64] {
+                    assert_eq!(
+                        forbid_mask_row_active_924_layer1(mask, row, sub),
+                        forbid_mask_row_active_924_ir(mask, row, sub),
+                    );
+                }
+            }
+        }
+        for c in [0u64, 1, 2, 4, 8, 16, 32] {
+            for u in [0u64, 1, 2, c / 2, c.saturating_sub(1), c, c + 1] {
+                for max_u in [0u64, 1, c / 2, c.saturating_sub(1), c] {
+                    assert_eq!(
+                        dflash2_partial_suffix_dispatch_923_layer1(c, u, max_u),
+                        dflash2_partial_suffix_dispatch_923_ir(c, u, max_u),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn layer1_matches_layer2_and_spec_curvek_with_planted_faults_928() {
+        use leansonic_core::generated_low_ir::{
+            adaptive_suffix_burst_k_928_ir, q4_suffix_arm_valid_928_ir,
+            q4_suffix_peek_bounds_928_ir,
+        };
+        use leansonic_core::spec_curvek::{Q4SlotSuffixBank, SuffixDrafter};
+
+        init_lean_runtime().expect("init ok");
+
+        // 1. 3-way parity: Lean Layer 1 == LowRustIR Layer 2 == SuffixDrafter::adaptive_burst_k
+        for ml in [0u64, 3, 4, 7, 8, 11, 12, 15, 16, 32] {
+            for mm in [1u64, 4, 8] {
+                for mb in [0u64, 7, 12, 15, 32] {
+                    for cs in [1u64, 16, 32, 33] {
+                        let l1 = adaptive_suffix_burst_k_928_layer1(ml, mm, mb, cs, 32);
+                        let l2 = adaptive_suffix_burst_k_928_ir(ml, mm, mb, cs, 32);
+                        let rt = SuffixDrafter::adaptive_burst_k(
+                            ml as usize,
+                            mm as usize,
+                            mb as usize,
+                            cs as usize,
+                            32,
+                        ) as u64;
+                        assert_eq!(l1, l2);
+                        assert_eq!(l2, rt);
+                    }
+                }
+            }
+        }
+
+        // 2. 3-way parity + planted faults for Q4SlotSuffixBank::arm & peek_continuation
+        for en in [false, true] {
+            for sl in [0u64, 15, 31, 32] {
+                for sp in [0u64, 10, 20, 45] {
+                    for an in [0u64, 10, 20] {
+                        let l1 = q4_suffix_arm_valid_928_layer1(en, sl, sp, an);
+                        let l2 = q4_suffix_arm_valid_928_ir(en, sl, sp, an);
+                        assert_eq!(l1, l2);
+                    }
+                }
+            }
+        }
+        for en in [false, true] {
+            for sl in [0u64, 31, 32] {
+                for sp in [0u64, 10, 45] {
+                    for hl in [0u64, 19, 23, 50, 52] {
+                        for mk in [0u64, 1, 7, 15] {
+                            let l1 = q4_suffix_peek_bounds_928_layer1(en, sl, sp, 4, 20, hl, mk);
+                            let l2 = q4_suffix_peek_bounds_928_ir(en, sl, sp, 4, 20, hl, mk);
+                            assert_eq!(l1, l2);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Planted faults must all be rejected cleanly:
+        // - match_len < min_match
+        assert_eq!(SuffixDrafter::adaptive_burst_k(3, 4, 15, 1, 32), 0);
+        // - src_pos >= anchored_n
+        let mut bank = Q4SlotSuffixBank::new();
+        bank.arm(0, 20, 4, 20);
+        assert!(bank.get(0).is_none());
+        // - delta = 33 (> 32)
+        bank.arm(0, 10, 4, 20);
+        let hist52: Vec<u32> = (0..52).map(|x| x as u32).collect();
+        assert!(bank.peek_continuation(0, &hist52, 52, 7).is_none());
+        // - new_src >= history.len()
+        bank.arm(1, 18, 4, 20);
+        let hist22: Vec<u32> = (0..22).map(|x| x as u32).collect();
+        assert!(bank.peek_continuation(1, &hist22, 22, 7).is_none());
     }
 }
