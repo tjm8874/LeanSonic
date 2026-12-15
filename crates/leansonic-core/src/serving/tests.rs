@@ -1329,3 +1329,117 @@ fn red_green_930_parallel_tool_call_id_out_of_order_canonical_alignment() {
     assert_eq!(req_plain.messages[0].1, "Hello");
     assert_eq!(req_plain.messages[1].1, "Hi");
 }
+
+#[test]
+fn red_green_930_939_nested_object_arg_id_does_not_shadow_top_level_call_id() {
+    // Real Red->Green regression test (#939 Drift-Audit on #930/#936):
+    // When `function.arguments` is a JSON object containing a nested `"id"` field appearing
+    // BEFORE top-level `"id"`, the parser MUST read ONLY the top-level `"id"` of each
+    // `tool_calls` entry (and ONLY top-level `"tool_call_id"` of each message) so in-order
+    // responses are never reversed by key ordering.
+    let fn_before_id = r#"{
+        "messages": [
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"function": {"name": "f", "arguments": {"id": "B"}}, "id": "A", "type": "function"},
+                {"function": {"name": "g", "arguments": {"id": "A"}}, "id": "B", "type": "function"}
+            ]},
+            {"role": "tool", "tool_call_id": "A", "content": "res_A"},
+            {"role": "tool", "tool_call_id": "B", "content": "res_B"}
+        ]
+    }"#;
+    let id_before_fn = r#"{
+        "messages": [
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "A", "type": "function", "function": {"name": "f", "arguments": {"id": "B"}}},
+                {"id": "B", "type": "function", "function": {"name": "g", "arguments": {"id": "A"}}}
+            ]},
+            {"role": "tool", "tool_call_id": "A", "content": "res_A"},
+            {"role": "tool", "tool_call_id": "B", "content": "res_B"}
+        ]
+    }"#;
+    let fn_before_id_reversed_resp = r#"{
+        "messages": [
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"function": {"arguments": {"name": "inner_f", "id": "B"}, "name": "f"}, "id": "A", "type": "function"},
+                {"function": {"arguments": {"name": "inner_g", "id": "A"}, "name": "g"}, "id": "B", "type": "function"}
+            ]},
+            {"role": "tool", "content": "res_B", "meta": {"tool_call_id": "A"}, "tool_call_id": "B"},
+            {"role": "tool", "content": "res_A", "meta": {"tool_call_id": "B"}, "tool_call_id": "A"}
+        ]
+    }"#;
+
+    let req_a = parse_openai_generation_request(fn_before_id, "qwen4-35b-a3b")
+        .expect("fn_before_id must parse");
+    let req_b = parse_openai_generation_request(id_before_fn, "qwen4-35b-a3b")
+        .expect("id_before_fn must parse");
+    let req_c = parse_openai_generation_request(fn_before_id_reversed_resp, "qwen4-35b-a3b")
+        .expect("fn_before_id_reversed_resp must parse");
+
+    let decl_ids_a: Vec<&str> = req_a.message_tool_calls[0]
+        .iter()
+        .map(|tc| tc.id.as_str())
+        .collect();
+    let decl_ids_b: Vec<&str> = req_b.message_tool_calls[0]
+        .iter()
+        .map(|tc| tc.id.as_str())
+        .collect();
+    let decl_ids_c: Vec<&str> = req_c.message_tool_calls[0]
+        .iter()
+        .map(|tc| tc.id.as_str())
+        .collect();
+    assert_eq!(decl_ids_a, vec!["A", "B"]);
+    assert_eq!(decl_ids_b, vec!["A", "B"]);
+    assert_eq!(decl_ids_c, vec!["A", "B"]);
+    assert_eq!(req_c.message_tool_calls[0][0].name, "f");
+    assert_eq!(req_c.message_tool_calls[0][1].name, "g");
+
+    assert_eq!(req_a.messages[1], ("tool".to_string(), "res_A".to_string()));
+    assert_eq!(req_a.messages[2], ("tool".to_string(), "res_B".to_string()));
+    assert_eq!(req_a.messages, req_b.messages);
+    assert_eq!(req_a.prompt, req_b.prompt);
+    assert_eq!(req_a.message_tool_call_ids, req_b.message_tool_call_ids);
+    assert_eq!(req_c.messages, req_b.messages);
+    assert_eq!(req_c.message_tool_call_ids, req_b.message_tool_call_ids);
+
+    // Fail-closed: omitting top-level `"id"` MUST NOT borrow nested `arguments.id`
+    // (must leave `id == ""` and preserve original response order `[res_B, res_A]`).
+    let missing_top_id = r#"{
+        "messages": [
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"function": {"name": "f", "arguments": {"id": "A"}}, "type": "function"},
+                {"function": {"name": "g", "arguments": {"id": "B"}}, "type": "function"}
+            ]},
+            {"role": "tool", "tool_call_id": "B", "content": "res_B"},
+            {"role": "tool", "tool_call_id": "A", "content": "res_A"}
+        ]
+    }"#;
+    let req_missing_tc_id = parse_openai_generation_request(missing_top_id, "qwen4-35b-a3b")
+        .expect("missing_top_id must parse");
+    assert_eq!(req_missing_tc_id.message_tool_calls[0][0].id, "");
+    assert_eq!(req_missing_tc_id.message_tool_calls[0][1].id, "");
+    assert_eq!(req_missing_tc_id.messages[1].1, "res_B");
+    assert_eq!(req_missing_tc_id.messages[2].1, "res_A");
+
+    // Fail-closed: omitting top-level `"tool_call_id"` MUST NOT borrow nested metadata or string content.
+    let missing_top_resp_id = r#"{
+        "messages": [
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "A", "type": "function", "function": {"name": "f", "arguments": "{}"}},
+                {"id": "B", "type": "function", "function": {"name": "g", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "meta": {"tool_call_id": "B"}, "content": "nested_B"},
+            {"role": "tool", "content": "{\"tool_call_id\":\"A\"}"}
+        ]
+    }"#;
+    let req_missing_resp_id = parse_openai_generation_request(missing_top_resp_id, "qwen4-35b-a3b")
+        .expect("missing_top_resp_id must parse");
+    assert_eq!(
+        req_missing_resp_id.message_tool_call_ids,
+        Vec::<Option<String>>::new()
+    );
+    assert_eq!(req_missing_resp_id.messages[1].1, "nested_B");
+    assert_eq!(
+        req_missing_resp_id.messages[2].1,
+        "{\"tool_call_id\":\"A\"}"
+    );
+}

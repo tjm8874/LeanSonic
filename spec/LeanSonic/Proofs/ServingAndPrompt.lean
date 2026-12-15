@@ -2259,4 +2259,79 @@ theorem align_parallel_tool_group_permutations_930 :
     alignParallelToolGroup ["call_A"] [a] = [a] := by
   refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
+/-! ## Top-Level JSON Key Scoping for Parallel Tool Call IDs (Issue #939) -/
+
+/-- Structured JSON value model for depth-aware top-level key lookup (`#939`). -/
+inductive JsonVal939 where
+  | str (s : String)
+  | obj (fields : List (String × JsonVal939))
+  | other
+
+/-- Depth-1 top-level string field lookup matching `extract_top_level_json_string` in
+    `crates/leansonic-core/src/serving/mod.rs` (`#939`). Never descends into nested `.obj`. -/
+def lookupTopLevelStr939 : List (String × JsonVal939) → String → Option String
+  | [], _ => none
+  | (k, v) :: rest, key =>
+      if k == key then
+        match v with
+        | .str s => some s
+        | _ => none
+      else
+        lookupTopLevelStr939 rest key
+
+/-- **Theorem 1 (`lookup_top_level_ignores_nested_obj_939`, Issue #939 — Non-Interference)**:
+    A preceding field `(k', .obj nested)` with `k' ≠ key` is skipped atomically, so nested keys
+    such as `function.arguments.id` or `meta.tool_call_id` NEVER shadow top-level `id` /
+    `tool_call_id`. -/
+theorem lookup_top_level_ignores_nested_obj_939
+    (k' key : String) (nested rest : List (String × JsonVal939)) (hNe : k' ≠ key) :
+    lookupTopLevelStr939 ((k', .obj nested) :: rest) key = lookupTopLevelStr939 rest key := by
+  have hBeq : (k' == key) = false := beq_false_of_ne hNe
+  simp [lookupTopLevelStr939, hBeq]
+
+/-- **Theorem 2 (`lookup_top_level_fail_closed_absent_939`, Issue #939 — Fail-Closed Absence)**:
+    Whenever `key` is absent from the top-level field list `fields.map Prod.fst`, lookup returns
+    `none` even if nested objects contain `(key, .str ...)`, ensuring missing top-level IDs
+    preserve fail-closed input order. -/
+theorem lookup_top_level_fail_closed_absent_939
+    (fields : List (String × JsonVal939)) (key : String)
+    (hAbsent : key ∉ fields.map Prod.fst) :
+    lookupTopLevelStr939 fields key = none := by
+  induction fields with
+  | nil => rfl
+  | cons hd tl ih =>
+    cases hd with
+    | mk k v =>
+      simp only [List.map_cons, List.mem_cons, not_or] at hAbsent
+      have hNe : k ≠ key := fun h => hAbsent.1 h.symm
+      have hBeq : (k == key) = false := beq_false_of_ne hNe
+      simp only [lookupTopLevelStr939, hBeq, Bool.false_eq_true, ↓reduceIte]
+      exact ih hAbsent.2
+
+/-- **Theorem 3 (`lookup_top_level_order_invariant_939`, Issue #939 — Key-Order Invariance)**:
+    For any object with pairwise-distinct top-level keys containing `(key, .str val)`,
+    `lookupTopLevelStr939` returns `some val` regardless of field order (e.g., `function`
+    before `id` vs `id` before `function`). -/
+theorem lookup_top_level_order_invariant_939
+    (fields : List (String × JsonVal939)) (key val : String)
+    (hNodup : (fields.map Prod.fst).Nodup)
+    (hMem : (key, .str val) ∈ fields) :
+    lookupTopLevelStr939 fields key = some val := by
+  induction fields with
+  | nil => cases hMem
+  | cons hd tl ih =>
+    cases hd with
+    | mk k v =>
+      simp only [List.map_cons, List.nodup_cons] at hNodup
+      simp only [List.mem_cons] at hMem
+      rcases hMem with hEq | hInTl
+      · injection hEq with hK hV
+        subst hK; subst hV
+        simp [lookupTopLevelStr939]
+      · have hKInTl : key ∈ tl.map Prod.fst := List.mem_map_of_mem hInTl
+        have hNe : k ≠ key := fun h => hNodup.1 (h ▸ hKInTl)
+        have hBeq : (k == key) = false := beq_false_of_ne hNe
+        simp only [lookupTopLevelStr939, hBeq, Bool.false_eq_true, ↓reduceIte]
+        exact ih hNodup.2 hInTl
+
 end LeanSonic.Proofs
