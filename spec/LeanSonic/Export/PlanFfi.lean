@@ -171,4 +171,10 @@ def ffiPlanQ4Bf16DenseQsa931
   UInt64.ofNat
     (packQ4Bf16DenseQsa931Plan kvMode.toNat selPtr.toNat startPos.toNat bTokens.toNat smMaj.toNat)
 
+@[export leansonic_v3_plan_df2_wide_gemm_929]
+def ffiPlanDf2WideGemm929
+    (rows cols c slices minWideC : UInt64) : UInt64 :=
+  UInt64.ofNat
+    (packDf2WideGemm929Plan rows.toNat cols.toNat c.toNat slices.toNat minWideC.toNat)
+
 end LeanSonic.Export.PlanFfi

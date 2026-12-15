@@ -2508,6 +2508,156 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_df2_gemm_sk_batch(
     }
 }
 
+// B4b. Wide Batched INT8 Tensor Core (`mma.sync.m16n8k32.s8`) Split-K Planar Q8_64 GEMM (#929).
+// 2-Column-Warp `CS=2 x NT=4` (`Block = 256`, `8` warps, `8` slots = `64` tokens/CTA, `2`-stage
+// `cp.async.ca` double-buffered `sA`/`sB`/`sws`/`sxs`, `17,408 B` SMEM -> `3 CTAs/SM` in `64 KiB`,
+// `REG: 75`, `STACK: 0`, `LOCAL: 0`, `0` odd-UR `LDGSTS`).
+// Halves `grid.y` (`ceil(C / 8)`) & weight reads vs `q4_df2_gemm_sk_batch` with exact `0-ULP` parity.
+extern "C" __global__ void __launch_bounds__(256, 3) q4_df2_gemm_sk_wide_batch(
+    const uint4* __restrict__ w_q8,
+    const float* __restrict__ w_sc64,
+    const uint4* __restrict__ x_q8,
+    const float* __restrict__ x_sc64,
+    float* __restrict__ part,
+    int32_t rows,
+    int32_t cols,
+    int32_t slice16,
+    int32_t seg,
+    int32_t seg_stride,
+    int32_t seg_off,
+    int32_t C) {
+    pdl_wait();
+    __shared__ alignas(16) uint32_t sA[2][4][16][16];  //  8,192 B
+    __shared__ alignas(16) uint32_t sB[2][8][8][16];   //  8,192 B
+    __shared__ alignas(16) float sws[2][4][16];        //    512 B
+    __shared__ alignas(16) float sxs[2][8][8];         //    512 B (`17,408 B` total SMEM!)
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;       // 0..7
+    const int lane = tid & 31;
+    const int rw = warp >> 1;        // 0..3 (`16` weight rows/warp = `64` rows/CTA)
+    const int cw = warp & 1;         // 0..1 (`4` slots/warp = `8` slots = `64` tokens/CTA)
+    const int gid = lane >> 2;
+    const int tid4 = lane & 3;
+    const int ar = lane & 15;
+    const int br = lane & 7;
+    const int cols16 = cols >> 4;
+    const int cols64 = cols >> 6;
+    const int slice64 = slice16 >> 2;
+    const int c0 = static_cast<int>(blockIdx.y) * 8;
+    const int nc = (C - c0 < 8) ? (C - c0) : 8;
+    const int c0_16 = static_cast<int>(blockIdx.z) * slice16;
+    const int c0_64 = c0_16 >> 2;
+    const int row_base = (static_cast<int>(blockIdx.x) * 4 + rw) * 16;
+
+    const int a_row64 = tid >> 2;
+    const int a_rw = a_row64 >> 4;
+    const int a_r16 = a_row64 & 15;
+    const int a_c4 = tid & 3;
+    const int a_swz = (a_c4 ^ ((a_r16 >> 1) & 3)) * 4;
+    const int a_grow = static_cast<int>(blockIdx.x) * 64 + a_row64;
+    const int a_prow = (a_grow / seg) * seg_stride + seg_off + (a_grow % seg);
+    const uint4* a_gptr = w_q8 + static_cast<size_t>(a_prow) * cols16 + c0_16 + a_c4;
+    const float* as_gptr = w_sc64 + static_cast<size_t>(a_prow) * cols64 + c0_64;
+
+    const int b_u = tid >> 5;
+    const int b_tok = (tid >> 2) & 7;
+    const int b_c4 = tid & 3;
+    const int b_swz = (b_c4 ^ ((b_tok >> 1) & 3)) * 4;
+    const bool b_valid = (b_u < nc);
+    const size_t b_xrow = static_cast<size_t>(c0 + (b_valid ? b_u : 0)) * 8u + static_cast<size_t>(b_tok);
+    const uint4* b_gptr = x_q8 + b_xrow * cols16 + c0_16 + b_c4;
+    const float* bs_gptr = x_sc64 + b_xrow * cols64 + c0_64;
+
+    auto issue_stage = [&](int st, int g) {
+        const uint32_t sa_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sA[st][a_rw][a_r16][a_swz]));
+        asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(sa_addr), "l"(a_gptr + static_cast<size_t>(g) * 4u) : "memory");
+        if (a_c4 == 0) {
+            const uint32_t sws_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sws[st][a_rw][a_r16]));
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(sws_addr), "l"(as_gptr + g) : "memory");
+        }
+        if (b_valid) {
+            const uint32_t sb_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sB[st][b_u][b_tok][b_swz]));
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(sb_addr), "l"(b_gptr + static_cast<size_t>(g) * 4u) : "memory");
+            if (b_c4 == 0) {
+                const uint32_t sxs_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sxs[st][b_u][b_tok]));
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(sxs_addr), "l"(bs_gptr + g) : "memory");
+            }
+        }
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+    };
+
+    const int t0 = tid4 * 2 + 0;
+    const int t1 = tid4 * 2 + 1;
+    const int u_base = cw * 4;
+    float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc2[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc3[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    if (slice64 > 0) {
+        issue_stage(0, 0);
+        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        __syncthreads();
+    }
+
+    const int ac4_0 = 0 + (lane >> 4), ac4_1 = 2 + (lane >> 4);
+    const int a_off0 = (ac4_0 ^ ((ar >> 1) & 3)) * 4;
+    const int a_off1 = (ac4_1 ^ ((ar >> 1) & 3)) * 4;
+    const int bc4_0 = 0 + ((lane >> 3) & 1), bc4_1 = 2 + ((lane >> 3) & 1);
+    const int b_off0 = (bc4_0 ^ ((br >> 1) & 3)) * 4;
+    const int b_off1 = (bc4_1 ^ ((br >> 1) & 3)) * 4;
+
+    for (int g = 0; g < slice64; ++g) {
+        const int st = g & 1;
+        if (g + 1 < slice64) {
+            issue_stage(st ^ 1, g + 1);
+        }
+        if (u_base < nc) {
+            const float ws0 = sws[st][rw][gid];
+            const float ws1 = sws[st][rw][gid + 8];
+            uint32_t a0_0, a1_0, a2_0, a3_0, a0_1, a1_1, a2_1, a3_1;
+            df2_ldmatrix_x4_b16(a0_0, a1_0, a2_0, a3_0, &sA[st][rw][ar][a_off0]);
+            df2_ldmatrix_x4_b16(a0_1, a1_1, a2_1, a3_1, &sA[st][rw][ar][a_off1]);
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int u = u_base + k;
+                if (u < nc) {
+                    int32_t d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+                    uint32_t b0, b1;
+                    df2_ldmatrix_x2_b16(b0, b1, &sB[st][u][br][b_off0]);
+                    df2_mma_m16n8k32_s8(d0, d1, d2, d3, a0_0, a1_0, a2_0, a3_0, b0, b1);
+                    df2_ldmatrix_x2_b16(b0, b1, &sB[st][u][br][b_off1]);
+                    df2_mma_m16n8k32_s8(d0, d1, d2, d3, a0_1, a1_1, a2_1, a3_1, b0, b1);
+                    const float xs0 = sxs[st][u][t0];
+                    const float xs1 = sxs[st][u][t1];
+                    acc0[k] = __fmaf_rn(static_cast<float>(d0), ws0 * xs0, acc0[k]);
+                    acc1[k] = __fmaf_rn(static_cast<float>(d1), ws0 * xs1, acc1[k]);
+                    acc2[k] = __fmaf_rn(static_cast<float>(d2), ws1 * xs0, acc2[k]);
+                    acc3[k] = __fmaf_rn(static_cast<float>(d3), ws1 * xs1, acc3[k]);
+                }
+            }
+        }
+        if (g + 1 < slice64) {
+            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+            __syncthreads();
+        }
+    }
+
+    float* dst = part + static_cast<size_t>(blockIdx.z) * static_cast<size_t>(C) * 8u * rows;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int u = u_base + k;
+        if (u < nc) {
+            const size_t base_r = static_cast<size_t>(c0 + u) * 8u;
+            dst[(base_r + t0) * rows + row_base + gid] = acc0[k];
+            dst[(base_r + t1) * rows + row_base + gid] = acc1[k];
+            dst[(base_r + t0) * rows + row_base + gid + 8] = acc2[k];
+            dst[(base_r + t1) * rows + row_base + gid + 8] = acc3[k];
+        }
+    }
+}
+
 // B5. Batched QK Prep + Ring Write (`Grid = (18, 8, C)`, `Block = 128`).
 extern "C" __global__ void __launch_bounds__(128, 4) q4_df2_qk_prep_batch(
     const float* __restrict__ qkv,            // [nsplit][C * 8, row_stride]

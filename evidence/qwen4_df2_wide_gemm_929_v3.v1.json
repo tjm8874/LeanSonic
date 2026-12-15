@@ -1,0 +1,77 @@
+{
+  "schema_version": "leansonic.evidence.v1",
+  "evidence_id": "ev_abba_qwen4_df2_wide_gemm_929_dual_blackwell_20261215",
+  "date_utc": "2026-12-15",
+  "issue_id": 929,
+  "model": "Qwen4-35B-A3B NVFP4 + Q8 DFlash 2 (spec=7, INT8 KV, 40/40 VRAM)",
+  "kernel": "q4_df2_gemm_sk_wide_batch",
+  "geometry": {
+    "cs_col_warps": 2,
+    "nt_slots_per_warp": 4,
+    "block_x": 256,
+    "slots_per_cta": 8,
+    "tokens_per_cta": 64,
+    "stages": 2,
+    "static_smem_bytes": 17408,
+    "total_smem_bytes": 18432,
+    "ctas_per_sm": 3,
+    "regs_per_thread": 75,
+    "stack_bytes": 0,
+    "local_bytes": 0,
+    "odd_ur_ldgsts": 0
+  },
+  "lean_low_rust_ir": ["plan_df2_wide_gemm_929_packed_ir"],
+  "lean_theorems": [
+    "ir_plan_df2_wide_gemm_929_exact",
+    "df2_wide_gemm_929_smem_and_weight_read_bounds"
+  ],
+  "extra_device_buffers_bytes": 0,
+  "compute_sanitizer": {
+    "memcheck_padding_65536_errors": 0,
+    "synccheck_errors": 0
+  },
+  "parity": {
+    "isolated_matrix_c_gpu_cases": 56,
+    "isolated_diff_elements": 0,
+    "e2e_c8_c1_eq_cn_0ulp_pass": true,
+    "vram_gib_a_vs_b": [22.18, 22.18]
+  },
+  "gpus": {
+    "rtx_pro_5000_72gb_cc120": {
+      "gpu_name": "NVIDIA RTX PRO 5000 72GB Blackwell",
+      "sm_count": 110,
+      "isolated_weighted_round_abba_n10": {
+        "C1": { "a_ms": 0.3525, "b_ms": 0.2364, "delta_pct": -32.9, "speedup": 1.49 },
+        "C2": { "a_ms": 0.3872, "b_ms": 0.2559, "delta_pct": -33.9, "speedup": 1.51 },
+        "C3": { "a_ms": 0.4219, "b_ms": 0.2811, "delta_pct": -33.4, "speedup": 1.50 },
+        "C4": { "a_ms": 0.4554, "b_ms": 0.3132, "delta_pct": -31.2, "speedup": 1.45 },
+        "C5": { "a_ms": 0.5326, "b_ms": 0.3602, "delta_pct": -32.4, "speedup": 1.48 },
+        "C8": { "a_ms": 0.5498, "b_ms": 0.4345, "delta_pct": -21.0, "speedup": 1.27 },
+        "C16": { "a_ms": 0.7795, "b_ms": 0.6777, "delta_pct": -13.1, "speedup": 1.15 },
+        "C32": { "a_ms": 1.3266, "b_ms": 1.0817, "delta_pct": -18.5, "speedup": 1.23 }
+      },
+      "e2e_multiseq_dflash2_spec7_abba_n6": {
+        "mixed_C8":  { "a_tok_s": 874.4,  "b_tok_s": 878.2,  "delta_pct": 0.43, "ci95_pct": [0.33, 0.46], "wins": "6/6" },
+        "mixed_C16": { "a_tok_s": 1436.0, "b_tok_s": 1441.6, "delta_pct": 0.39, "ci95_pct": [0.32, 0.42], "wins": "6/6" },
+        "mixed_C32": { "a_tok_s": 2071.3, "b_tok_s": 2081.8, "delta_pct": 0.51, "ci95_pct": [0.45, 0.56], "wins": "6/6" },
+        "code_C8":   { "a_tok_s": 819.5,  "b_tok_s": 821.0,  "delta_pct": 0.18, "ci95_pct": [0.17, 0.19], "wins": "6/6" },
+        "code_C16":  { "a_tok_s": 1202.7, "b_tok_s": 1206.2, "delta_pct": 0.30, "ci95_pct": [0.26, 0.34], "wins": "6/6" },
+        "code_C32":  { "a_tok_s": 1666.1, "b_tok_s": 1674.2, "delta_pct": 0.49, "ci95_pct": [0.46, 0.53], "wins": "6/6" }
+      }
+    },
+    "rtx_pro_4500_32gb_cc120": {
+      "gpu_name": "NVIDIA RTX PRO 4500 Blackwell",
+      "sm_count": 82,
+      "isolated_weighted_round_abba_n10": {
+        "C1": { "a_ms": 0.3479, "b_ms": 0.2496, "delta_pct": -28.3, "speedup": 1.39 },
+        "C2": { "a_ms": 0.3808, "b_ms": 0.2734, "delta_pct": -28.2, "speedup": 1.39 },
+        "C3": { "a_ms": 0.4201, "b_ms": 0.3070, "delta_pct": -26.9, "speedup": 1.37 },
+        "C4": { "a_ms": 0.4556, "b_ms": 0.3409, "delta_pct": -25.2, "speedup": 1.34 },
+        "C5": { "a_ms": 0.5335, "b_ms": 0.3953, "delta_pct": -25.9, "speedup": 1.35 },
+        "C8": { "a_ms": 0.5743, "b_ms": 0.5009, "delta_pct": -12.8, "speedup": 1.15 },
+        "C16": { "a_ms": 1.0049, "b_ms": 0.8087, "delta_pct": -19.5, "speedup": 1.24 },
+        "C32": { "a_ms": 1.8810, "b_ms": 1.4673, "delta_pct": -22.0, "speedup": 1.28 }
+      }
+    }
+  }
+}

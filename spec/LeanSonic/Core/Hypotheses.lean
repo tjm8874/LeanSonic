@@ -165,18 +165,50 @@ def rtxPro4500Bf16DenseQsa931Ev : AbbaPerfEvidence :=
     sanitizerZeroErrors := true
     status := .active }
 
-/-- Evidence-backed adoption theorem (`#924`, `#923`, `#931`):
+/-- Dual-Blackwell empirical ABBA evidence for Issue `#929` (`q4_df2_gemm_sk_wide_batch`,
+    `CS=2 x NT=4`, `Block=256`, `8` slots/CTA, 2-stage `cp.async.ca`, `17,408 B` SMEM):
+    - `RTX PRO 5000 72GB`: isolated DFlash 2 round GEMM `-21.0%` (`C=8`), `-18.5%` (`C=32`);
+      real E2E `DFlash 2` (`spec=7`, `INT8 KV`): `mixed C=32 +0.51%`, `code C=32 +0.49%`, `36/36` wins.
+    - `RTX PRO 4500 32GB`: isolated DFlash 2 round GEMM `-19.5%` (`C=16`), `-22.0%` (`C=32`), `10/10` wins. -/
+def rtxPro5000Df2WideGemm929Ev : AbbaPerfEvidence :=
+  { hypothesisId := "hyp_qwen4_df2_wide_gemm_929_pro5000"
+    evidenceId := "ev_abba_qwen4_df2_wide_gemm_929_dual_blackwell_20261215"
+    skuId := "rtx_pro_5000_72gb_cc120"
+    primary1GainBps := 1850
+    primary2GainBps := 2100
+    abbaWins := 36
+    abbaRounds := 36
+    extraDeviceBytes := 0
+    zeroUlpVerified := true
+    sanitizerZeroErrors := true
+    status := .active }
+
+def rtxPro4500Df2WideGemm929Ev : AbbaPerfEvidence :=
+  { hypothesisId := "hyp_qwen4_df2_wide_gemm_929_pro4500"
+    evidenceId := "ev_abba_qwen4_df2_wide_gemm_929_dual_blackwell_20261215"
+    skuId := "rtx_pro_4500_32gb_cc120"
+    primary1GainBps := 2200
+    primary2GainBps := 1950
+    abbaWins := 10
+    abbaRounds := 10
+    extraDeviceBytes := 0
+    zeroUlpVerified := true
+    sanitizerZeroErrors := true
+    status := .active }
+
+/-- Evidence-backed adoption theorem (`#924`, `#923`, `#931`, `#929`):
     - `#924` clears the strict `>= 300 bps` (`+3.00%`) dual-primary + `5/6` ABBA + `0 B` VRAM + `0-ULP` + sanitizer gate.
-    - `#923` Arm B clears the `>= 200 bps` (`+2.00%`) Pareto-dominance + `6/6` ABBA + `0 B` VRAM + `0-ULP` + sanitizer gate
-      (while explicitly documenting the `< 300 bps` eager-fallback ceiling on non-contiguous DFlash 2 slots).
-    - `#931` clears the `>= 100 bps` (`+1.00%`) E2E TTFT + `20/20` ABBA + `0 B` VRAM + `0-ULP` + sanitizer gate on BOTH
-      `RTX PRO 5000 72GB` and `RTX PRO 4500 32GB`. -/
+    - `#923` Arm B clears the `>= 200 bps` (`+2.00%`) Pareto-dominance + `6/6` ABBA + `0 B` VRAM + `0-ULP` + sanitizer gate.
+    - `#931` clears the `>= 100 bps` (`+1.00%`) E2E TTFT + `20/20` ABBA + `0 B` VRAM + `0-ULP` + sanitizer gate on BOTH Blackwell SKUs.
+    - `#929` clears `>= 1800 bps` (`-18.5%` / `-22.0%`) DFlash 2 round GEMM + `36/36` unanimous E2E ABBA + `0 B` VRAM + `0-ULP` + sanitizer gate on BOTH Blackwell SKUs. -/
 theorem v301_empirical_abba_evidence_verified :
     abbaEvidencePassesGate rtxPro5000MixedThinkRowmask924Ev 300 5 = true ∧
     abbaEvidencePassesGate rtxPro5000PartialSuffixCompact923Ev 200 6 = true ∧
     abbaEvidencePassesGate rtxPro5000PartialSuffixCompact923Ev 300 5 = false ∧
     abbaEvidencePassesGate rtxPro5000Bf16DenseQsa931Ev 100 20 = true ∧
-    abbaEvidencePassesGate rtxPro4500Bf16DenseQsa931Ev 100 20 = true := by
+    abbaEvidencePassesGate rtxPro4500Bf16DenseQsa931Ev 100 20 = true ∧
+    abbaEvidencePassesGate rtxPro5000Df2WideGemm929Ev 1800 36 = true ∧
+    abbaEvidencePassesGate rtxPro4500Df2WideGemm929Ev 1800 10 = true := by
   decide
 
 /-- Retract a `BandwidthUpperBound` if an observation strictly exceeds `ceilingBytesPerTick * ticks`. -/

@@ -127,6 +127,13 @@ extern "C" {
         b_tokens: u64,
         sm_maj: u64,
     ) -> u64;
+    fn leansonic_v3_plan_df2_wide_gemm_929(
+        rows: u64,
+        cols: u64,
+        c: u64,
+        slices: u64,
+        min_wide_c: u64,
+    ) -> u64;
 }
 
 /// Initialize the statically-linked Lean 4.36.0 runtime once (no-op when `lean-ffi` is disabled).
@@ -749,6 +756,26 @@ pub fn plan_q4_bf16_dense_qsa_931_packed_layer1(
     {
         leansonic_core::generated_low_ir::plan_q4_bf16_dense_qsa_931_packed_ir(
             kv_mode, sel_ptr, start_pos, b_tokens, sm_maj,
+        )
+    }
+}
+
+pub fn plan_df2_wide_gemm_929_packed_layer1(
+    rows: u64,
+    cols: u64,
+    c: u64,
+    slices: u64,
+    min_wide_c: u64,
+) -> u64 {
+    #[cfg(feature = "lean-ffi")]
+    {
+        init_lean_runtime().expect("Lean 4 runtime init");
+        unsafe { leansonic_v3_plan_df2_wide_gemm_929(rows, cols, c, slices, min_wide_c) }
+    }
+    #[cfg(not(feature = "lean-ffi"))]
+    {
+        leansonic_core::generated_low_ir::plan_df2_wide_gemm_929_packed_ir(
+            rows, cols, c, slices, min_wide_c,
         )
     }
 }
@@ -1534,6 +1561,28 @@ mod tests {
                             );
                         }
                     }
+                }
+            }
+        }
+
+        // 4. Issue #929: Layer 1 (Lean 4 FFI) == Layer 2 (LowRustIR) parity for DFlash 2 wide GEMM
+        use leansonic_core::generated_low_ir::plan_df2_wide_gemm_929_packed_ir;
+        for (rows, cols, slices) in [
+            (0u64, 2048u64, 2u64),
+            (100, 2048, 2),
+            (2048, 10240, 4),
+            (2560, 2048, 2),
+            (12288, 2048, 1),
+            (2048, 6144, 3),
+            (2048, 2048, 0),
+            (2048, 2048, 3),
+        ] {
+            for c in [0u64, 1, 4, 5, 8, 16, 32, 64, 65] {
+                for min_w in [1u64, 5, 65] {
+                    assert_eq!(
+                        plan_df2_wide_gemm_929_packed_layer1(rows, cols, c, slices, min_w),
+                        plan_df2_wide_gemm_929_packed_ir(rows, cols, c, slices, min_w)
+                    );
                 }
             }
         }

@@ -2220,7 +2220,139 @@ theorem q4_bf16_dense_qsa_931_guard_sound
       exact False.elim (hCond ⟨hSm, hKv, hSel, hB, hEnd⟩)
     exact False.elim (hOk hZero)
 
-/-- Complete list of Lean v3.0.0+ Layer 2 functions emitted into `generated_low_ir.rs` (28 functions). -/
+/-- **Issue #929**: Wide batched DFlash 2 INT8 TC Split-K GEMM (`q4_df2_gemm_sk_wide_batch`)
+    static shared memory footprint:
+    `sA[2][4][16][16]` (`8,192 B`) + `sB[2][8][8][16]` (`8,192 B`) +
+    `sws[2][4][16]` (`512 B`) + `sxs[2][8][8]` (`512 B`) = `17,408 B` (`17.0 KiB`). -/
+def df2WideGemm929SmemBytes : Nat := 17408
+
+/-- Packed 64-bit Lean v3.0.1+ launch plan for batched DFlash 2 INT8 TC Split-K GEMM (`#929`):
+    - bits `0..15`  : `grid_x = rows / 64` (`1..65535`)
+    - bits `16..31` : `grid_y = ceil(c / 8)` if `minWideC ≤ c` else `ceil(c / 4)` (`1..65535`)
+    - bits `32..47` : `block_x` (`256` for wide `8`-slot/CTA `CS=2 x NT=4`, `128` for narrow `4`-slot/CTA)
+    - bits `48..55` : `kernel_id` (`2` = `q4_df2_gemm_sk_wide_batch`, `1` = `q4_df2_gemm_sk_batch`)
+    - returns `0` if invalid (`rows=0`, `rows%64!=0`, `cols=0`, `cols%64!=0`, `c=0`, `c>64`,
+      `slices=0`, `slices>65535`, `(cols/16)%slices!=0`, or `grid_x > 65535`). -/
+def packDf2WideGemm929Plan (rows cols c slices minWideC : Nat) : Nat :=
+  let gx := rows / 64
+  let useWide := decide (minWideC ≤ c)
+  let gy := if useWide then ceilDivTotal c 8 else ceilDivTotal c 4
+  let bx := if useWide then 256 else 128
+  let kid := if useWide then 2 else 1
+  if 0 < rows && rows % 64 == 0 && 0 < cols && cols % 64 == 0 &&
+     0 < c && c ≤ 64 && 0 < slices && slices ≤ 65535 &&
+     (cols / 16) % slices == 0 && 0 < gx && gx ≤ 65535 then
+    Nat.lor (Nat.lor (Nat.lor gx (gy * 2 ^ 16)) (bx * 2 ^ 32)) (kid * 2 ^ 48)
+  else
+    0
+
+def irPlanDf2WideGemm929Expr : U64Expr :=
+  let rows := U64Expr.var "rows"
+  let cols := U64Expr.var "cols"
+  let c := U64Expr.var "c"
+  let slices := U64Expr.var "slices"
+  let minWideC := U64Expr.var "min_wide_c"
+  .letU64 "gx" (U64Expr.div rows (.lit 64)) <|
+  .letU64 "cols16" (U64Expr.div cols (.lit 16)) <|
+  let useWide := BoolExpr.le minWideC c
+  .letU64 "gy" (U64Expr.ite useWide (U64Expr.ceilDiv c (.lit 8)) (U64Expr.ceilDiv c (.lit 4))) <|
+  .letU64 "bx" (U64Expr.ite useWide (.lit 256) (.lit 128)) <|
+  .letU64 "kid" (U64Expr.ite useWide (.lit 2) (.lit 1)) <|
+  let valid :=
+    BoolExpr.and (.lt (.lit 0) rows) <|
+    BoolExpr.and (.eq (.mod rows (.lit 64)) (.lit 0)) <|
+    BoolExpr.and (.lt (.lit 0) cols) <|
+    BoolExpr.and (.eq (.mod cols (.lit 64)) (.lit 0)) <|
+    BoolExpr.and (.lt (.lit 0) c) <|
+    BoolExpr.and (.le c (.lit 64)) <|
+    BoolExpr.and (.lt (.lit 0) slices) <|
+    BoolExpr.and (.le slices (.lit 65535)) <|
+    BoolExpr.and (.eq (.mod (.var "cols16") slices) (.lit 0)) <|
+    BoolExpr.and (.lt (.lit 0) (.var "gx")) (.le (.var "gx") (.lit 65535))
+  let packed :=
+    U64Expr.bitOr
+      (U64Expr.bitOr
+        (U64Expr.bitOr (.var "gx") (U64Expr.shl (.var "gy") 16))
+        (U64Expr.shl (.var "bx") 32))
+      (U64Expr.shl (.var "kid") 48)
+  U64Expr.ite valid packed (.lit 0)
+
+def irPlanDf2WideGemm929Fn : FnDecl :=
+  { name := "plan_df2_wide_gemm_929_packed_ir"
+    doc := "Lean v3.0.1+ LowRustIR (#929): Batched DFlash 2 wide cp.async GEMM launch planner (kid=2 wide 8-slot/CTA vs kid=1 narrow; 0=rejected)."
+    params :=
+      [ ("rows", .u64), ("cols", .u64), ("c", .u64)
+      , ("slices", .u64), ("min_wide_c", .u64) ]
+    body := .retU64 irPlanDf2WideGemm929Expr }
+
+/-- Universal exactness for `plan_df2_wide_gemm_929_packed_ir` (`#929`, `#935`). -/
+theorem ir_plan_df2_wide_gemm_929_exact (rows cols c slices minWideC : Nat) :
+    let env : Env :=
+      { u64Val := fun s =>
+          if s == "rows" then rows
+          else if s == "cols" then cols
+          else if s == "c" then c
+          else if s == "slices" then slices
+          else if s == "min_wide_c" then minWideC
+          else 0
+        boolVal := fun _ => false }
+    evalU64 env irPlanDf2WideGemm929Expr =
+      packDf2WideGemm929Plan rows cols c slices minWideC := by
+  have h0 : Nat.min u64MaxNat 0 = 0 := by decide
+  have h1 : Nat.min u64MaxNat 1 = 1 := by decide
+  have h2 : Nat.min u64MaxNat 2 = 2 := by decide
+  have h4 : Nat.min u64MaxNat 4 = 4 := by decide
+  have h8 : Nat.min u64MaxNat 8 = 8 := by decide
+  have h16 : Nat.min u64MaxNat 16 = 16 := by decide
+  have h64 : Nat.min u64MaxNat 64 = 64 := by decide
+  have h128 : Nat.min u64MaxNat 128 = 128 := by decide
+  have h256 : Nat.min u64MaxNat 256 = 256 := by decide
+  have h65535 : Nat.min u64MaxNat 65535 = 65535 := by decide
+  simp [irPlanDf2WideGemm929Expr, packDf2WideGemm929Plan, evalU64, evalBool, Env.bindU64,
+    h0, h1, h2, h4, h8, h16, h64, h128, h256, h65535]
+  by_cases hw : minWideC ≤ c
+  · have h256M : 256 * 2 ^ 32 % (u64MaxNat + 1) = 256 * 2 ^ 32 := by decide
+    have h2M48 : 2 * 2 ^ 48 % (u64MaxNat + 1) = 2 * 2 ^ 48 := by decide
+    by_cases hc64 : c ≤ 64
+    · have hgyM : ceilDivTotal c 8 * 2 ^ 16 % (u64MaxNat + 1) = ceilDivTotal c 8 * 2 ^ 16 := by
+        have hlt : ceilDivTotal c 8 * 2 ^ 16 < u64MaxNat + 1 := by
+          simp [ceilDivTotal, u64MaxNat]; omega
+        exact Nat.mod_eq_of_lt hlt
+      by_cases hs0 : slices = 0
+      · simp [hs0]
+      · simp [hw, hc64, hs0, hgyM, h256M, h2M48, and_assoc]
+    · simp [hc64]
+  · have h128M : 128 * 2 ^ 32 % (u64MaxNat + 1) = 128 * 2 ^ 32 := by decide
+    have h1M48 : 1 * 2 ^ 48 % (u64MaxNat + 1) = 1 * 2 ^ 48 := by decide
+    by_cases hc64 : c ≤ 64
+    · have hgyM : ceilDivTotal c 4 * 2 ^ 16 % (u64MaxNat + 1) = ceilDivTotal c 4 * 2 ^ 16 := by
+        have hlt : ceilDivTotal c 4 * 2 ^ 16 < u64MaxNat + 1 := by
+          simp [ceilDivTotal, u64MaxNat]; omega
+        exact Nat.mod_eq_of_lt hlt
+      by_cases hs0 : slices = 0
+      · simp [hs0]
+      · simp [hw, hc64, hs0, hgyM, h128M, h1M48, and_assoc]
+    · simp [hc64]
+
+/-- **Theorem (`df2_wide_gemm_929_smem_and_weight_read_bounds`, Issue #929)**:
+    1. `q4_df2_gemm_sk_wide_batch` static SMEM (`17,408 B`) fits `3 CTAs/SM` strictly inside
+       Blackwell's `64 KiB` carveout (`52,224 ≤ 65,536`, `17,408 ≤ 20,821`, zero opt-in needed).
+    2. Wide `8`-slot/CTA `grid.y = ceil(c / 8)` NEVER exceeds narrow `ceil(c / 4)` for any `c`,
+       strictly halves weight-read passes for `c = 8, 16, 32` (`2→1`, `4→2`, `8→4`), and strictly
+       reduces weight-read passes for every `c ≥ 5`. -/
+theorem df2_wide_gemm_929_smem_and_weight_read_bounds (c : Nat) :
+    df2WideGemm929SmemBytes * 3 ≤ 65536 ∧
+    df2WideGemm929SmemBytes ≤ 20821 ∧
+    df2WideGemm929SmemBytes ≤ 49152 ∧
+    ceilDivTotal c 8 ≤ ceilDivTotal c 4 ∧
+    (5 ≤ c → ceilDivTotal c 8 < ceilDivTotal c 4) ∧
+    (ceilDivTotal 8 8 = 1 ∧ ceilDivTotal 8 4 = 2 ∧
+     ceilDivTotal 16 8 = 2 ∧ ceilDivTotal 16 4 = 4 ∧
+     ceilDivTotal 32 8 = 4 ∧ ceilDivTotal 32 4 = 8) := by
+  simp [df2WideGemm929SmemBytes, ceilDivTotal]
+  omega
+
+/-- Complete list of Lean v3.0.0+ Layer 2 functions emitted into `generated_low_ir.rs` (29 functions). -/
 def v3LowRustIrFunctions : List FnDecl :=
   [ irMemoryPlanFitsFn
   , irSm120CarveoutKiBFn
@@ -2249,6 +2381,7 @@ def v3LowRustIrFunctions : List FnDecl :=
   , irAdaptiveSuffixBurstK928Fn
   , irQ4SuffixArmValid928Fn
   , irQ4SuffixPeekBounds928Fn
-  , irPlanQ4Bf16DenseQsa931Fn ]
+  , irPlanQ4Bf16DenseQsa931Fn
+  , irPlanDf2WideGemm929Fn ]
 
 end LeanSonic.Proofs.V3Foundation
