@@ -152,11 +152,24 @@ static void qwen38() {
     {
         int m = 4096, n = 4096, k = 2560, groups = k/64;
         Buffer x(m*k, 0x01010101), xs(m*groups*4, one), w(n*k, 0x01010101), ws(n*groups*4, one);
+        // Scales are [K/64, M] and [K/64, N]. Using K/64 as the pitch
+        // would alias adjacent groups and pass a uniform-input check.
+        std::vector<float> sx(m*groups), sw(n*groups);
+        for (int g = 0; g < groups; ++g) {
+            for (int t = 0; t < m; ++t) sx[g*m+t] = (1 + g%2) * (1 + t%2);
+            for (int r = 0; r < n; ++r) sw[g*n+r] = (1 + (g/2)%2) * (1 + 3*(r%2));
+        }
+        CU(cuMemcpyHtoD(xs.ptr, sx.data(), xs.bytes));
+        CU(cuMemcpyHtoD(ws.ptr, sw.data(), ws.bytes));
+        auto reference = [n, groups](size_t i) {
+            // Per four groups, scale products sum to 1+2+2+4.
+            return 64 * (groups/4) * 9 * (1 + (i/n)%2) * (1 + 3*(i%2));
+        };
         Buffer y(m*n*4), z(m*n*4);
-        void *args[] = {&x.ptr,&xs.ptr,&w.ptr,&ws.ptr,&y.ptr,&nil,&m,&n,&k,&n,&zero,&groups,&groups};
-        void *args2[] = {&x.ptr,&xs.ptr,&w.ptr,&ws.ptr,&z.ptr,&nil,&m,&n,&k,&n,&zero,&groups,&groups};
-        Kernel a(mod, "q38_prefill_i8_gemm_128", "[4096,4096,2560]", 32,32,512,52224,args,[&]{ y.floats(k); });
-        Kernel b(mod, "q38_prefill_i8_gemm_64x128", a.shape, 32,64,256,0,args2,[&]{ z.floats(k); });
+        void *args[] = {&x.ptr,&xs.ptr,&w.ptr,&ws.ptr,&y.ptr,&nil,&m,&n,&k,&n,&zero,&m,&n};
+        void *args2[] = {&x.ptr,&xs.ptr,&w.ptr,&ws.ptr,&z.ptr,&nil,&m,&n,&k,&n,&zero,&m,&n};
+        Kernel a(mod, "q38_prefill_i8_gemm_128", "[4096,4096,2560]", 32,32,512,52224,args,[&]{ y.check<float>(reference); });
+        Kernel b(mod, "q38_prefill_i8_gemm_64x128", a.shape, 32,64,256,0,args2,[&]{ z.check<float>(reference); });
         measure(a, &b);
     }
     CU(cuModuleUnload(mod));

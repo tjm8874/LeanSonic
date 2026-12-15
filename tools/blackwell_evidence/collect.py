@@ -142,6 +142,9 @@ def collect(folder, build_info, index, expected, diagnostics):
                status="verified", scope=scope, values=hw["attributes"])]
     for i, row in enumerate(rows):
         name = row.get("kernel", row.get("copy"))
+        if name.startswith("q38_prefill_i8_gemm_"):
+            row["scaleStrides"] = [4096, 4096]
+            row["scalePattern"] = "group_token_row_parity_v1"
         kind = "cuda_event_kernel" if "kernel" in row else "cuda_event_copy"
         ev.append(dict(evidenceId=f"ev_{name}_{tag}_{i}", kind=kind, status="measured",
                        scope=scope, values=summarize(row)))

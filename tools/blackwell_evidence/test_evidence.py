@@ -85,5 +85,31 @@ class Evidence(unittest.TestCase):
                 collect.validate(data)
 
 
+class KernelHypotheses(unittest.TestCase):
+    def test_lean_snapshot_is_exact(self):
+        import export_lean
+        data = export_lean.load()
+        self.assertEqual(export_lean.render(data), export_lean.DEST.read_text())
+        for b in data:
+            e = b["environment"]
+            self.assertEqual(e["probeSha256"], collect.digest(collect.HERE / "probe.cpp"))
+            self.assertEqual(e["collectorSha256"], collect.digest(collect.HERE / "collect.py"))
+
+    def test_unreviewed_profile_cannot_enter_planner(self):
+        from unittest.mock import patch
+        import export_lean
+        with patch.dict(export_lean.NCU_SHA, {next(iter(export_lean.SNAPSHOT)): "0" * 64}):
+            with self.assertRaisesRegex(ValueError, "Unreviewed NCU"):
+                export_lean.render(export_lean.load())
+
+    def test_bad_pitch_cannot_enter_planner(self):
+        import export_lean
+        data = export_lean.load()
+        arm = next(e for e in data[0]["evidence"] if "scaleStrides" in e["values"])
+        arm["values"]["scaleStrides"] = [40, 40]
+        with self.assertRaisesRegex(ValueError, "scale layout"):
+            export_lean.render(data)
+
+
 if __name__ == "__main__":
     unittest.main()
