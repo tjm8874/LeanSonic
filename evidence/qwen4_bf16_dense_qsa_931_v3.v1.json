@@ -1,0 +1,76 @@
+{
+  "schema_version": "leansonic.evidence.v1",
+  "evidence_id": "ev_abba_qwen4_bf16_dense_qsa_931_dual_blackwell_20261215",
+  "date_utc": "2026-12-15",
+  "issue_id": 931,
+  "model": "Qwen4-35B-A3B NVFP4 MoE + --q4-dense-quant bf16 (40/40 VRAM, spec=0)",
+  "cubin_sm120a_sha256": "f4f073acd77531325fe35d93440e599ebb518a7740abd9ba4b771523452e2c9f",
+  "lean_low_rust_ir": ["plan_q4_bf16_dense_qsa_931_packed_ir"],
+  "lean_theorems": [
+    "reverse_cta_bijection_and_exact_row_coverage_931",
+    "ir_plan_q4_bf16_dense_qsa_931_exact",
+    "q4_bf16_dense_qsa_931_guard_sound"
+  ],
+  "extra_device_buffers_bytes": 0,
+  "compute_sanitizer": {
+    "memcheck_padding_65536_errors": 0,
+    "shapes_tested": ["fp16 B=33", "fp16 B=2048", "int8 B=33", "int8 B=2048"]
+  },
+  "parity": {
+    "isolated_shapes_tested": 26,
+    "isolated_diff_elements": 0,
+    "isolated_worst_ulp": 0,
+    "e2e_prefill_logits_sha256_match": true,
+    "e2e_tokens_sha256_match": true,
+    "e2e_final_logits_sha256_match": true,
+    "c4_multiseq_varlen_0ulp_pass": true
+  },
+  "gpus": {
+    "rtx_pro_5000_72gb_cc120": {
+      "gpu_name": "NVIDIA RTX PRO 5000 72GB Blackwell",
+      "sm_count": 110,
+      "vram_gib": [24.10, 71.12],
+      "residency": "40/40 VRAM + 0/40 HostPinned",
+      "isolated_qsa_abba_n12": {
+        "fp16_B1024": { "a_ms": 0.2444, "b_ms": 0.1685, "delta_pct": -31.05, "ci95_pct": [-31.18, -30.98], "wins": "12/12" },
+        "fp16_B2048": { "a_ms": 0.7789, "b_ms": 0.5785, "delta_pct": -25.73, "ci95_pct": [-25.86, -25.65], "wins": "12/12" },
+        "int8_B1024": { "a_ms": 0.2150, "b_ms": 0.1802, "delta_pct": -16.20, "ci95_pct": [-16.33, -16.12], "wins": "12/12" },
+        "int8_B2048": { "a_ms": 0.6895, "b_ms": 0.6233, "delta_pct": -9.60, "ci95_pct": [-9.69, -9.55], "wins": "12/12" }
+      },
+      "e2e_prefill_abba_20pairs": {
+        "fp16_B1024": { "a_ms": 52.08, "b_ms": 51.39, "delta_pct": -1.33, "ci95_pct": [-1.33, -1.28], "p95_ms": [52.09, 51.44], "wins": "20/20" },
+        "fp16_B2048": { "a_ms": 91.72, "b_ms": 89.96, "delta_pct": -1.92, "ci95_pct": [-1.94, -1.91], "p95_ms": [91.77, 90.01], "wins": "20/20" },
+        "fp16_B4096_ctrl": { "a_ms": 177.33, "b_ms": 177.65, "delta_pct": 0.18, "ci95_pct": [-0.34, 0.57], "p95_ms": [178.38, 178.20], "wins": "10/20" },
+        "int8_B1024": { "a_ms": 52.38, "b_ms": 51.97, "delta_pct": -0.78, "ci95_pct": [-1.05, -0.02], "p95_ms": [52.42, 52.02], "wins": "19/20" },
+        "int8_B2048": { "a_ms": 91.17, "b_ms": 90.41, "delta_pct": -0.83, "ci95_pct": [-1.00, -0.23], "p95_ms": [91.22, 91.38], "wins": "18/20" },
+        "int8_B4096_ctrl": { "a_ms": 177.06, "b_ms": 176.81, "delta_pct": -0.14, "ci95_pct": [-0.59, -0.05], "p95_ms": [177.86, 177.00], "wins": "17/20" }
+      },
+      "c4_multiseq_varlen_2034tok": {
+        "fp16_prefill_ms": [163.7, 142.3],
+        "fp16_prefill_delta_pct": -13.07,
+        "int8_prefill_ms": [142.6, 141.9],
+        "int8_prefill_delta_pct": -0.49
+      }
+    },
+    "rtx_pro_4500_32gb_cc120": {
+      "gpu_name": "NVIDIA RTX PRO 4500 Blackwell",
+      "sm_count": 82,
+      "vram_gib": [24.05, 31.37],
+      "residency": "40/40 VRAM + 0/40 HostPinned",
+      "isolated_qsa_abba_n12": {
+        "fp16_B1024": { "a_ms": 0.2732, "b_ms": 0.2014, "delta_pct": -26.29, "ci95_pct": [-26.31, -26.21], "wins": "12/12" },
+        "fp16_B2048": { "a_ms": 0.9846, "b_ms": 0.7913, "delta_pct": -19.63, "ci95_pct": [-19.68, -19.23], "wins": "12/12" },
+        "int8_B1024": { "a_ms": 0.2430, "b_ms": 0.2163, "delta_pct": -10.98, "ci95_pct": [-11.05, -10.92], "wins": "12/12" },
+        "int8_B2048": { "a_ms": 0.8828, "b_ms": 0.8445, "delta_pct": -4.34, "ci95_pct": [-4.30, -3.68], "wins": "12/12" }
+      },
+      "e2e_prefill_abba_20pairs": {
+        "fp16_B1024": { "a_ms": 65.63, "b_ms": 65.29, "delta_pct": -0.52, "ci95_pct": [-2.24, -0.27], "p95_ms": [66.13, 65.48], "wins": "20/20" },
+        "fp16_B2048": { "a_ms": 121.55, "b_ms": 120.09, "delta_pct": -1.20, "ci95_pct": [-1.43, -1.24], "p95_ms": [122.18, 120.29], "wins": "20/20" },
+        "fp16_B4096_ctrl": { "a_ms": 261.28, "b_ms": 259.73, "delta_pct": -0.59, "ci95_pct": [-0.66, -0.56], "p95_ms": [262.01, 260.18], "wins": "20/20" },
+        "int8_B1024": { "a_ms": 66.06, "b_ms": 65.85, "delta_pct": -0.33, "ci95_pct": [-0.93, -0.12], "p95_ms": [66.34, 66.10], "wins": "17/20" },
+        "int8_B2048": { "a_ms": 121.92, "b_ms": 121.26, "delta_pct": -0.55, "ci95_pct": [-0.56, -0.48], "p95_ms": [122.19, 121.51], "wins": "20/20" },
+        "int8_B4096_ctrl": { "a_ms": 259.37, "b_ms": 258.79, "delta_pct": -0.22, "ci95_pct": [-0.30, -0.07], "p95_ms": [259.88, 259.08], "wins": "19/20" }
+      }
+    }
+  }
+}

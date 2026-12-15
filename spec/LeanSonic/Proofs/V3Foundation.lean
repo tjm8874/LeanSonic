@@ -2087,7 +2087,140 @@ theorem ir_q4_suffix_peek_bounds_928_oob_safe
   exact q4_suffix_peek_bounds_928_oob_safe
     enabled slot srcPos matchLen anchoredN historyLen maxK hHistSmall hSrcSmall hOk
 
-/-- Complete list of Lean v3.0.0+ Layer 2 functions emitted into `generated_low_ir.rs` (27 functions). -/
+/-- **Issue #931**: Reverse-CTA 4-row tile base index (`q4_pf_qsa_flash_attn_2q_pdl`):
+    `qt_base(y) = (ceil(B / 4) - 1 - y) * 4` so heavy long-causal tiles launch first. -/
+def reverseCtaRowBase931 (bTokens blockIdxY : Nat) : Nat :=
+  (ceilDivTotal bTokens 4 - 1 - blockIdxY) * 4
+
+/-- **Theorem (`reverse_cta_bijection_and_exact_row_coverage_931`, Issue #931)**:
+    For every `bTokens > 0` (`gridY = ceil(bTokens / 4)`):
+    1. `y ↦ gridY - 1 - y` is an involution on `0 ..< gridY`.
+    2. Every valid query row `qt < bTokens` is hit by `(y = gridY - 1 - qt / 4, r = qt % 4)`
+       with `y < gridY` and `r < 4`.
+    3. Distinct `(y, r)` pairs with `y < gridY` and `r < 4` map to strictly distinct rows
+       (zero duplicate writes, zero gaps, zero OOB writes under `qt < bTokens`). -/
+theorem reverse_cta_bijection_and_exact_row_coverage_931
+    (bTokens y y1 y2 r1 r2 qt : Nat)
+    (_hb : 0 < bTokens)
+    (hy : y < ceilDivTotal bTokens 4)
+    (hqt : qt < bTokens)
+    (hy1 : y1 < ceilDivTotal bTokens 4) (hr1 : r1 < 4)
+    (hy2 : y2 < ceilDivTotal bTokens 4) (hr2 : r2 < 4) :
+    let gridY := ceilDivTotal bTokens 4
+    (gridY - 1 - (gridY - 1 - y) = y) ∧
+    (gridY - 1 - qt / 4 < gridY ∧ qt % 4 < 4 ∧
+      reverseCtaRowBase931 bTokens (gridY - 1 - qt / 4) + qt % 4 = qt) ∧
+    (reverseCtaRowBase931 bTokens y1 + r1 = reverseCtaRowBase931 bTokens y2 + r2 →
+      y1 = y2 ∧ r1 = r2) := by
+  simp [reverseCtaRowBase931, ceilDivTotal] at *
+  refine ⟨by omega, ⟨by omega, by omega, by omega⟩, ?_⟩
+  intro hEq
+  omega
+
+/-- Packed 64-bit Lean v3.0.1+ launch plan for Qwen4 BF16 `o_proj` dense QSA (`#931`):
+    - Returns `grid_y | (256 << 16) | (1 << 32)` (selects `q4_pf_qsa_flash_attn_2q_pdl`
+      with `out_qfmt = -1`, `out_bf16 = x_bf16`, `grid = (2, ceil(b/4))`, `block = 256`)
+      iff `sm_maj == 12`, `kv_mode != 2` (FP16/INT8 KV only), `sel_ptr == 0` (dense),
+      `0 < b_tokens`, and `satAdd64 start_pos b_tokens ≤ 2048`.
+    - Returns `0` (legacy fallback) otherwise. -/
+def packQ4Bf16DenseQsa931Plan (kvMode selPtr startPos bTokens smMaj : Nat) : Nat :=
+  let endPos := satAdd64 startPos bTokens
+  let gy := ceilDivTotal bTokens 4
+  if smMaj == 12 && kvMode < 2 && selPtr == 0 && 0 < bTokens && endPos ≤ 2048 then
+    Nat.lor (Nat.lor gy (256 * 2 ^ 16)) (1 * 2 ^ 32)
+  else
+    0
+
+def irPlanQ4Bf16DenseQsa931Expr : U64Expr :=
+  let kvMode := U64Expr.var "kv_mode"
+  let selPtr := U64Expr.var "sel_ptr"
+  let startPos := U64Expr.var "start_pos"
+  let bTokens := U64Expr.var "b_tokens"
+  let smMaj := U64Expr.var "sm_maj"
+  .letU64 "end_pos" (U64Expr.satAdd startPos bTokens) <|
+  .letU64 "gy" (U64Expr.ceilDiv bTokens (.lit 4)) <|
+  let valid :=
+    BoolExpr.and (.eq smMaj (.lit 12)) <|
+    BoolExpr.and (.lt kvMode (.lit 2)) <|
+    BoolExpr.and (.eq selPtr (.lit 0)) <|
+    BoolExpr.and (.lt (.lit 0) bTokens) (.le (.var "end_pos") (.lit 2048))
+  let packed :=
+    U64Expr.bitOr
+      (U64Expr.bitOr (.var "gy") (U64Expr.shl (.lit 256) 16))
+      (U64Expr.shl (.lit 1) 32)
+  U64Expr.ite valid packed (.lit 0)
+
+def irPlanQ4Bf16DenseQsa931Fn : FnDecl :=
+  { name := "plan_q4_bf16_dense_qsa_931_packed_ir"
+    doc := "Lean v3.0.1+ LowRustIR (#931): Qwen4 BF16 o_proj dense QSA -> q4_pf_qsa_flash_attn_2q_pdl launch plan (0=fallback)."
+    params :=
+      [ ("kv_mode", .u64), ("sel_ptr", .u64), ("start_pos", .u64)
+      , ("b_tokens", .u64), ("sm_maj", .u64) ]
+    body := .retU64 irPlanQ4Bf16DenseQsa931Expr }
+
+/-- Universal exactness for `plan_q4_bf16_dense_qsa_931_packed_ir` (`#931`, `#935`). -/
+theorem ir_plan_q4_bf16_dense_qsa_931_exact (kvMode selPtr startPos bTokens smMaj : Nat) :
+    let env : Env :=
+      { u64Val := fun s =>
+          if s == "kv_mode" then kvMode
+          else if s == "sel_ptr" then selPtr
+          else if s == "start_pos" then startPos
+          else if s == "b_tokens" then bTokens
+          else if s == "sm_maj" then smMaj
+          else 0
+        boolVal := fun _ => false }
+    evalU64 env irPlanQ4Bf16DenseQsa931Expr =
+      packQ4Bf16DenseQsa931Plan kvMode selPtr startPos bTokens smMaj := by
+  have h0 : Nat.min u64MaxNat 0 = 0 := by decide
+  have h1 : Nat.min u64MaxNat 1 = 1 := by decide
+  have h2 : Nat.min u64MaxNat 2 = 2 := by decide
+  have h4 : Nat.min u64MaxNat 4 = 4 := by decide
+  have h12 : Nat.min u64MaxNat 12 = 12 := by decide
+  have h256 : Nat.min u64MaxNat 256 = 256 := by decide
+  have h2048 : Nat.min u64MaxNat 2048 = 2048 := by decide
+  have h256M : 256 * 2 ^ 16 % (u64MaxNat + 1) = 256 * 2 ^ 16 := by decide
+  have h1M32 : 1 * 2 ^ 32 % (u64MaxNat + 1) = 1 * 2 ^ 32 := by decide
+  simp [irPlanQ4Bf16DenseQsa931Expr, packQ4Bf16DenseQsa931Plan, evalU64, evalBool, Env.bindU64,
+    h0, h1, h2, h4, h12, h256, h2048, h256M, h1M32, and_assoc]
+
+/-- Soundness & guard invariants for `#931`: any non-zero plan guarantees `sm_maj = 12`,
+    `kv_mode ≠ 2` (FP16/INT8 only), `sel_ptr = 0` (dense), `1 ≤ bTokens ≤ 2048`,
+    `startPos + bTokens ≤ 2048`, and `1 ≤ ceil(bTokens / 4) ≤ 512`. -/
+theorem q4_bf16_dense_qsa_931_guard_sound
+    (kvMode selPtr startPos bTokens smMaj : Nat)
+    (hOk : packQ4Bf16DenseQsa931Plan kvMode selPtr startPos bTokens smMaj ≠ 0) :
+    smMaj = 12 ∧
+    kvMode < 2 ∧
+    selPtr = 0 ∧
+    0 < bTokens ∧
+    startPos + bTokens ≤ 2048 ∧
+    1 ≤ ceilDivTotal bTokens 4 ∧
+    ceilDivTotal bTokens 4 ≤ 512 := by
+  unfold packQ4Bf16DenseQsa931Plan at hOk
+  by_cases hCond : smMaj = 12 ∧ kvMode < 2 ∧ selPtr = 0 ∧ 0 < bTokens ∧ satAdd64 startPos bTokens ≤ 2048
+  · rcases hCond with ⟨hSm, hKv, hSel, hB, hEnd⟩
+    have hSum : startPos + bTokens ≤ 2048 := by
+      by_cases hBig : u64MaxNat ≤ startPos + bTokens
+      · simp [satAdd64, hBig] at hEnd
+        unfold u64MaxNat at hEnd
+        omega
+      · simp [satAdd64, Nat.min_def, hBig] at hEnd
+        exact hEnd
+    have hGy : 1 ≤ ceilDivTotal bTokens 4 ∧ ceilDivTotal bTokens 4 ≤ 512 := by
+      simp [ceilDivTotal]
+      omega
+    exact ⟨hSm, hKv, hSel, hB, hSum, hGy.1, hGy.2⟩
+  · have hZero :
+        (if (smMaj == 12 && decide (kvMode < 2) && selPtr == 0 && decide (0 < bTokens) &&
+            decide (satAdd64 startPos bTokens ≤ 2048)) = true
+         then Nat.lor (Nat.lor (ceilDivTotal bTokens 4) (256 * 2 ^ 16)) (1 * 2 ^ 32)
+         else 0) = 0 := by
+      simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, ite_eq_right_iff]
+      intro ⟨⟨⟨⟨hSm, hKv⟩, hSel⟩, hB⟩, hEnd⟩
+      exact False.elim (hCond ⟨hSm, hKv, hSel, hB, hEnd⟩)
+    exact False.elim (hOk hZero)
+
+/-- Complete list of Lean v3.0.0+ Layer 2 functions emitted into `generated_low_ir.rs` (28 functions). -/
 def v3LowRustIrFunctions : List FnDecl :=
   [ irMemoryPlanFitsFn
   , irSm120CarveoutKiBFn
@@ -2115,6 +2248,7 @@ def v3LowRustIrFunctions : List FnDecl :=
   , irDflash2PartialSuffixDispatch923Fn
   , irAdaptiveSuffixBurstK928Fn
   , irQ4SuffixArmValid928Fn
-  , irQ4SuffixPeekBounds928Fn ]
+  , irQ4SuffixPeekBounds928Fn
+  , irPlanQ4Bf16DenseQsa931Fn ]
 
 end LeanSonic.Proofs.V3Foundation

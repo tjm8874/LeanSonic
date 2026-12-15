@@ -1867,48 +1867,21 @@ impl Qwen4GpuEngine {
                             }
                         }
                         if is_bf16_o {
-                            let mut ao_null: CUdeviceptr = 0;
-                            let mut aob = self.pf_scratch.as_ref().unwrap().x_bf16.ptr
+                            let aob = self.pf_scratch.as_ref().unwrap().x_bf16.ptr
                                 + (row0 * 4096 * 2) as u64;
-                            let mut a2: [*mut c_void; 12] = [
-                                (&mut qo as *mut CUdeviceptr).cast(),
-                                (&mut qg as *mut CUdeviceptr).cast(),
-                                (&mut kc as *mut CUdeviceptr).cast(),
-                                (&mut vc as *mut CUdeviceptr).cast(),
-                                (&mut ks as *mut CUdeviceptr).cast(),
-                                (&mut vs as *mut CUdeviceptr).cast(),
-                                (&mut ao_null as *mut CUdeviceptr).cast(),
-                                (&mut aob as *mut CUdeviceptr).cast(),
-                                (&mut s_pos as *mut i32).cast(),
-                                (&mut sb_i32 as *mut i32).cast(),
-                                (&mut ki8_attn as *mut i32).cast(),
-                                (&mut sel_slot_ptr as *mut CUdeviceptr).cast(),
-                            ];
-                            if self.kv_mode == 2 {
-                                self.launch(
-                                    self.fns.pf_qsa_flash_attn_nvfp4,
-                                    2,
-                                    sb as u32,
-                                    256,
-                                    &mut a2,
-                                )?;
-                            } else if sel_slot_ptr != 0 && s_pos >= 4096 {
-                                self.launch(
-                                    self.fns.pf_qsa_flash_attn_2q,
-                                    2,
-                                    (sb as u32).div_ceil(2),
-                                    128,
-                                    &mut a2,
-                                )?;
-                            } else {
-                                self.launch(
-                                    self.fns.pf_qsa_flash_attn,
-                                    2,
-                                    (sb as u32).div_ceil(4),
-                                    256,
-                                    &mut a2,
-                                )?;
-                            }
+                            self.launch_bf16_qsa_flash_attn_931(
+                                qo,
+                                qg,
+                                kc,
+                                vc,
+                                ks,
+                                vs,
+                                aob,
+                                s_pos,
+                                sb_i32,
+                                ki8_attn,
+                                sel_slot_ptr,
+                            )?;
                         } else if can_fuse_o_q || use_o_nv {
                             let mut ao_null: CUdeviceptr = 0;
                             let aob_slot = if use_o_nv {
@@ -2425,47 +2398,19 @@ impl Qwen4GpuEngine {
                         .filter(|pf| b * 4096 * 2 <= pf.x_bf16.byte_len),
                 ) {
                     (DenseWeight::Bf16(op_buf), Some(pf_ref)) => {
-                        let mut ao_null: CUdeviceptr = 0;
-                        let mut aob = pf_ref.x_bf16.ptr;
-                        let mut a2: [*mut c_void; 12] = [
-                            (&mut qo as *mut CUdeviceptr).cast(),
-                            (&mut qg as *mut CUdeviceptr).cast(),
-                            (&mut kc as *mut CUdeviceptr).cast(),
-                            (&mut vc as *mut CUdeviceptr).cast(),
-                            (&mut ks as *mut CUdeviceptr).cast(),
-                            (&mut vs as *mut CUdeviceptr).cast(),
-                            (&mut ao_null as *mut CUdeviceptr).cast(),
-                            (&mut aob as *mut CUdeviceptr).cast(),
-                            (&mut sp as *mut i32).cast(),
-                            (&mut bb as *mut i32).cast(),
-                            (&mut ki8_attn as *mut i32).cast(),
-                            (&mut sel_batch_ptr as *mut CUdeviceptr).cast(),
-                        ];
-                        if self.kv_mode == 2 {
-                            self.launch(
-                                self.fns.pf_qsa_flash_attn_nvfp4,
-                                2,
-                                b as u32,
-                                256,
-                                &mut a2,
-                            )?;
-                        } else if sel_batch_ptr != 0 && start_pos >= 4096 {
-                            self.launch(
-                                self.fns.pf_qsa_flash_attn_2q,
-                                2,
-                                (b as u32).div_ceil(2),
-                                128,
-                                &mut a2,
-                            )?;
-                        } else {
-                            self.launch(
-                                self.fns.pf_qsa_flash_attn,
-                                2,
-                                (b as u32).div_ceil(4),
-                                256,
-                                &mut a2,
-                            )?;
-                        }
+                        self.launch_bf16_qsa_flash_attn_931(
+                            qo,
+                            qg,
+                            kc,
+                            vc,
+                            ks,
+                            vs,
+                            pf_ref.x_bf16.ptr,
+                            sp,
+                            bb,
+                            ki8_attn,
+                            sel_batch_ptr,
+                        )?;
                         pf_ref.x_bf16_src.set(0);
                         self.pf_gemm_bf16_from_xb(
                             op_buf.ptr,

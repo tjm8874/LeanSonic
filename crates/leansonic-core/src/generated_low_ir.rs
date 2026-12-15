@@ -216,3 +216,11 @@ pub const fn q4_suffix_arm_valid_928_ir(enabled: bool, slot: u64, src_pos: u64, 
 pub const fn q4_suffix_peek_bounds_928_ir(enabled: bool, slot: u64, src_pos: u64, match_len: u64, anchored_n: u64, history_len: u64, max_k: u64) -> u64 {
     ({ let n: u64 = (history_len).saturating_add(1u64); (if (((!(enabled)) || ((max_k) == (0u64))) || (((32u64) <= (slot)) || ((n) <= (anchored_n)))) { 0u64 } else { ({ let delta: u64 = (n).saturating_sub(anchored_n); (if ((32u64) < (delta)) { 0u64 } else { ({ let new_src: u64 = (src_pos).saturating_add(delta); (if ((history_len) <= (new_src)) { 0u64 } else { ({ let avail: u64 = (history_len).saturating_sub(new_src); ({ let take: u64 = ({ let _a = ({ let _a = max_k; let _b = 4294967295u64; if _a <= _b { _a } else { _b } }); let _b = avail; if _a <= _b { _a } else { _b } }); (if ((take) == (0u64)) { 0u64 } else { ({ let new_m: u64 = ({ let _a = (match_len).saturating_add(delta); let _b = 64u64; if _a <= _b { _a } else { _b } }); ((((((take) | (((delta) << 32u32)))) | (((new_m) << 40u32)))) | (((1u64) << 48u32))) }) }) }) }) }) }) }) }) }) })
 }
+
+/// Lean v3.0.1+ LowRustIR (#931): Qwen4 BF16 o_proj dense QSA -> q4_pf_qsa_flash_attn_2q_pdl launch plan (0=fallback).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn plan_q4_bf16_dense_qsa_931_packed_ir(kv_mode: u64, sel_ptr: u64, start_pos: u64, b_tokens: u64, sm_maj: u64) -> u64 {
+    ({ let end_pos: u64 = (start_pos).saturating_add(b_tokens); ({ let gy: u64 = ({ let _d = 4u64; if _d == 0u64 { 0u64 } else { (b_tokens).div_ceil(_d) } }); (if (((sm_maj) == (12u64)) && (((kv_mode) < (2u64)) && (((sel_ptr) == (0u64)) && (((0u64) < (b_tokens)) && ((end_pos) <= (2048u64)))))) { ((((gy) | (((256u64) << 16u32)))) | (((1u64) << 32u32))) } else { 0u64 }) }) })
+}
