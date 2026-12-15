@@ -1,4 +1,6 @@
-# Blackwell kernel measurements on four GPUs
+# Blackwell kernel measurements on four GPUs (historical)
+
+> **INT8 correction.** The original probe used a scale pitch of 40 instead of 4096. Adjacent groups overlapped, and uniform scales masked the error. Keep these records for provenance only. The [corrected measurements and Lean policy](blackwell_kernel_policy_20261215.md) use independent scale groups, nonuniform scale data and a full-output reference. The offline analysis excludes these historical kernel measurements.
 
 For a 16,480-row Qwen3.8 Q4 GEMV, R2 reduced median latency by **9.64–13.09%** on repeated inputs across all four GPUs. With a separate 128 MiB write before each single launch, R2 tied or trailed R1 at that shape. The 64×128 INT8 prefill tile reduced latency by **4.93–10.50%** at M=N=4096, K=2560. All four devices favored the smaller tile in every paired round. These results motivate testing a policy that considers shape and input reuse. Default dispatch remains unchanged.
 
@@ -86,7 +88,7 @@ The percentages use `100 × (1 − median(B) / median(A))`. A win requires the s
 
 ## Reproduction
 
-Run the [collector](../../tools/blackwell_evidence/collect.py) and [driver client](../../tools/blackwell_evidence/probe.cpp) on Linux with Python 3.10+, g++, a compatible NVIDIA driver and nvcc on PATH. Check indices with `nvidia-smi` first. The collector expects a clean kernel tree and records its Git revision and source hashes. The optional diagnostics require Compute Sanitizer and test NCU access if available.
+The checked-in [collector](../../tools/blackwell_evidence/collect.py) and [driver client](../../tools/blackwell_evidence/probe.cpp) now reproduce the corrected protocol on Linux with Python 3.10+, g++, a compatible NVIDIA driver and nvcc on PATH. Check indices with `nvidia-smi` first. The collector expects a clean kernel tree and records its Git revision and source hashes. The optional diagnostics require Compute Sanitizer and test NCU access if available.
 
 Run the command for each host separately. Use the same absolute checkout and toolkit paths for both builds because `-lineinfo` includes paths. The [comparison tool](../../tools/blackwell_evidence/compare.py) refuses mixed binary hashes, mismatched cases or inconsistent launch settings. Retain a single matching build across hosts when paths differ.
 
