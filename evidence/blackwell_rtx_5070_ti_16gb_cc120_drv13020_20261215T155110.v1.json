@@ -1,0 +1,1297 @@
+{
+  "schemaVersion": 1,
+  "bundleId": "blackwell_rtx_5070_ti_16gb_cc120_drv13020_20261215T155110",
+  "capturedDate": "2026-12-15",
+  "capturedUtc": "2026-12-15T15:51:10.452292+00:00",
+  "environment": {
+    "leansonicBaseCommit": "ae8ddf051c76a26b1444a99102435415069e50eb",
+    "cudaToolkit": "13.0.88",
+    "nvccFlags": [
+      "-std=c++17",
+      "-arch=sm_120a",
+      "--cubin",
+      "-O3",
+      "-lineinfo",
+      "-I",
+      "kernels"
+    ],
+    "sourceSha256": {
+      "kernels/include/certified_head_sm120.cuh": "c3831962d88232e5d6a206fa2a35a57c1c7f303e23310663b27d53acc37d4885",
+      "kernels/include/ink2/01_helpers_and_decode.cuh": "a8e90b3555ab5fb0c3a95d596f4e4ceb8e8a98afc13de60457d0db9552084bae",
+      "kernels/include/ink2/02_batch_and_verify.cuh": "79dbf4275810b87318b045ce50d22a0d0cc8180c231a8c38d7c21c4fa675aa84",
+      "kernels/include/ink2/03_moe_and_multiseq.cuh": "307b5d5c1a2ee8b04fd12a704295e6730a072ce64b83470ef59d481447dcefa5",
+      "kernels/include/ink2/04_prefill_tc_and_conv.cuh": "577b307c0915e0259892b21836a54457471dc0d270c6d890ddc0a6e4ad42e785",
+      "kernels/include/ink2/05_argmax_cert_and_grammar.cuh": "ca41faa441a63f0a717deca31ae4cd19c83934fbe494d1b274804bea42851470",
+      "kernels/include/ink2/06_bounded_kv_merge.cuh": "c64f2a17bcbb6d4cb76be9a39909c0fcbd19feef8886e654cff96def3030684d",
+      "kernels/include/leansonic_verified.cuh": "b5773d5e280953a4160e28c0d9bde8566d0fbb8f9166a2679bfed35895f4b930",
+      "kernels/include/qwen4/01_helpers_and_decode.cuh": "ca197bcb338aac8ea467cb9c321f61bdb354ec6a5856f520aee2c91abefc279e",
+      "kernels/include/qwen4/02_prefill_dense_gdn_qsa.cuh": "4be383a6af6dbb8f157b83e4324b9866b206cca95d3221cfa687c7f2c0b59ff5",
+      "kernels/include/qwen4/03_prefill_moe_and_multiseq.cuh": "d53f1bab6b65276356ba04b16f92af8602d956809e7fa5aac2c9f4cba2691a13",
+      "kernels/include/qwen4/04_mtp_nvfp4_and_qsa_index.cuh": "b42d3ae6ecf5cf69acc2a18f20635b81c1cd2c2db32f27b6c34bf74ecf86a9d3",
+      "kernels/include/qwen4/05_spec_verify_and_mask.cuh": "75830179a046ec25b7a92b63997ce7566f5afa3ae780b7b43730e29ee7d815bf",
+      "kernels/include/qwen4/06_dense_hc_quant.cuh": "334a72b5df33b2d69d792f884e8610063cf33fcc43ff6fe31af5ac82e986a303",
+      "kernels/include/qwen4/07_loop_adapter.cuh": "cf60d2e8c32f6e8029c376c4d10d0c563a1d14afcb02de174b25744f8ac4594c",
+      "kernels/include/qwen4/08_prefill_28k_w8a8_w4a4.cuh": "eac5f415b02e25c424a9dfde97d5d1db1fa570b300669695371466ea2332d196",
+      "kernels/include/qwen4/09_bounded_kv_merge.cuh": "085d213916dc6b64926d6062d17546b4ee943f32e9a4177bd17486de718a6d51",
+      "kernels/include/sm120_ptx.cuh": "eccf06058c6890f9c6d352f82e4681674c6cc68a5b6260bc411fe0d3acef2acf",
+      "kernels/inkling2_sm120.cu": "e1fa2ec23f0a083d0944b8a8f6f197c2efda611efd252a6dcf8560cd1b005d5a",
+      "kernels/qwen38_gdn_wy_sm120.cu": "460754e6836bb740fe331afd2670ba2f7b4cc5d80473b8ed5035a17d85eb17c4",
+      "kernels/qwen38_loop_sm120.cu": "d6e21019595e583ad56f2343835c8d962874199e90a2baf24d0fdff21f8def12",
+      "kernels/qwen38_prefill_sm120.cu": "1d58b9e6f36e887e8ce5f3bf8e69e4dd70fb16d23b87ea5330653c5405ae2574",
+      "kernels/qwen38_qsa_sm120.cu": "956a4d6b381831e4c815609997674dabf2d2666c4e333890a5ca06d9eb22b439",
+      "kernels/qwen38_sm120.cu": "95373f50ca39e3613c27cdfd519d9b3afa696f77cfa84e7d994acae0fa9fb1d1",
+      "kernels/qwen4_sm120.cu": "09e4c4320e7d838250d478d31b69b1c94356cf4680899ca10a1b04e903f25b7c"
+    },
+    "cubinSha256": {
+      "qwen38": "d634b29492410a740d9ff4a97e0922db86fdf5cf0080e7ccbe2834c66f7458f1",
+      "qwen4": "9c3dc72b7b052e43bec3d9e2cd2c4398dddde7550e9a7aaf9c48b055bab459a0",
+      "inkling2": "be34ca168b41e1c6b18ffd6f553f2c99f6133c7b10ad519cdba1bc3f53c33fb8"
+    },
+    "probeSha256": "88ff6ff197e9c8eaa01505993857e919b0d97520b1bb25d6d81a008ac44ec7ff",
+    "collectorSha256": "a900065918b24967eb517ea78f5c8441f79df8d2d7353e46554f024ff1c37306",
+    "executableSha256": "d31ae21b837b1eda2790535fbca092b05e44bd1d1974dd0356671a4bc03084ef",
+    "os": "Linux x86_64 7.0.0-44-generic",
+    "gpu": "NVIDIA GeForce RTX 5070 Ti",
+    "driverVersion": "595.99.02",
+    "driverApiVersion": 13020,
+    "memoryMiB": 16303,
+    "computeCapability": "12.0",
+    "before": {
+      "utilization.gpu": "0",
+      "temperature.gpu": "37",
+      "power.draw": "10.75",
+      "clocks.sm": "300",
+      "clocks.mem": "405",
+      "pstate": "P8",
+      "pcie.link.gen.current": "1",
+      "pcie.link.width.current": "16"
+    },
+    "after": {
+      "utilization.gpu": "87",
+      "temperature.gpu": "41",
+      "power.draw": "129.74",
+      "clocks.sm": "3007",
+      "clocks.mem": "13801",
+      "pstate": "P1",
+      "pcie.link.gen.current": "5",
+      "pcie.link.width.current": "16"
+    }
+  },
+  "checks": {
+    "output": "full synthetic output checked before timing",
+    "memcheck": "0 errors (--padding 65536)",
+    "ncu": "ERR_NVGPUCTRPERM"
+  },
+  "evidence": [
+    {
+      "evidenceId": "ev_driver_attrs_rtx_5070_ti_16gb_cc120_drv13020_20261215T155110",
+      "kind": "driver_api_device_attributes",
+      "status": "verified",
+      "scope": {
+        "skuId": "rtx_5070_ti_16gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "MULTIPROCESSOR_COUNT": 70,
+        "COMPUTE_CAPABILITY_MAJOR": 12,
+        "COMPUTE_CAPABILITY_MINOR": 0,
+        "MEMORY_CLOCK_RATE": 14001000,
+        "MAX_GRID_DIM_X": 2147483647,
+        "MAX_GRID_DIM_Y": 65535,
+        "MAX_GRID_DIM_Z": 65535,
+        "INTEGRATED": 0,
+        "CLUSTER_LAUNCH": 1,
+        "WARP_SIZE": 32,
+        "MAX_THREADS_PER_BLOCK": 1024,
+        "MAX_THREADS_PER_MULTIPROCESSOR": 1536,
+        "MAX_BLOCKS_PER_MULTIPROCESSOR": 24,
+        "MAX_REGISTERS_PER_BLOCK": 65536,
+        "MAX_REGISTERS_PER_MULTIPROCESSOR": 65536,
+        "MAX_SHARED_MEMORY_PER_MULTIPROCESSOR": 102400,
+        "MAX_SHARED_MEMORY_PER_BLOCK": 49152,
+        "MAX_SHARED_MEMORY_PER_BLOCK_OPTIN": 101376,
+        "RESERVED_SHARED_MEMORY_PER_BLOCK": 1024,
+        "L2_CACHE_SIZE": 50331648,
+        "GLOBAL_MEMORY_BUS_WIDTH": 256
+      }
+    },
+    {
+      "evidenceId": "ev_q38_q4_gemv_2560_rtx_5070_ti_16gb_cc120_drv13020_20261215T155110_0",
+      "kind": "cuda_event_kernel",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_5070_ti_16gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "pressureBytes": 0,
+        "launchesPerSample": 10,
+        "kernel": "q38_q4_gemv_2560",
+        "shape": [
+          1,
+          16480,
+          2560
+        ],
+        "grid": [
+          2060,
+          1,
+          1
+        ],
+        "threads": 256,
+        "dynamicSmemBytes": 0,
+        "staticSmemBytes": 11520,
+        "registersPerThread": 38,
+        "localBytesPerThread": 0,
+        "occupancyApiMaxBlocksPerSM": 6,
+        "order": "ABBA:A",
+        "samplesUs": [
+          18.2272002,
+          18.0352002,
+          18.0511996,
+          18.1664005,
+          18.1567997,
+          18.0575997,
+          18.0544004,
+          18.1631997,
+          17.9552004,
+          18.0319995,
+          18.0511996,
+          18.0639997,
+          17.9519996,
+          18.0575997,
+          18.0608004,
+          17.9519996
+        ],
+        "medianUs": 18.0560001,
+        "madUs": 0.0224002
+      }
+    },
+    {
+      "evidenceId": "ev_q38_q4_gemv_2560_r2_rtx_5070_ti_16gb_cc120_drv13020_20261215T155110_1",
+      "kind": "cuda_event_kernel",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_5070_ti_16gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "pressureBytes": 0,
+        "launchesPerSample": 10,
+        "kernel": "q38_q4_gemv_2560_r2",
+        "shape": [
+          1,
+          16480,
+          2560
+        ],
+        "grid": [
+          1030,
+          1,
+          1
+        ],
+        "threads": 256,
+        "dynamicSmemBytes": 0,
+        "staticSmemBytes": 11520,
+        "registersPerThread": 48,
+        "localBytesPerThread": 0,
+        "occupancyApiMaxBlocksPerSM": 5,
+        "order": "ABBA:B",
+        "samplesUs": [
+          15.9391999,
+          16.0319999,
+          15.9679994,
+          15.9071997,
+          15.9135997,
+          16.0543993,
+          15.9871995,
+          15.9104005,
+          16.0063997,
+          15.9935996,
+          16.1344007,
+          16.0096005,
+          16.0096005,
+          15.9679994,
+          16.0096005,
+          15.9007996
+        ],
+        "medianUs": 15.9903995,
+        "madUs": 0.0320002
+      }
+    },
+    {
+      "evidenceId": "ev_q38_q4_gemv_2560_b2_rtx_5070_ti_16gb_cc120_drv13020_20261215T155110_2",
+      "kind": "cuda_event_kernel",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_5070_ti_16gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "pressureBytes": 0,
+        "launchesPerSample": 10,
+        "kernel": "q38_q4_gemv_2560_b2",
+        "shape": [
+          2,
+          16480,
+          2560
+        ],
+        "grid": [
+          515,
+          1,
+          1
+        ],
+        "threads": 512,
+        "dynamicSmemBytes": 0,
+        "staticSmemBytes": 23040,
+        "registersPerThread": 121,
+        "localBytesPerThread": 0,
+        "occupancyApiMaxBlocksPerSM": 1,
+        "order": "single",
+        "samplesUs": [
+          26.4191985,
+          26.4416009,
+          26.3455987,
+          26.3520002,
+          26.3455987,
+          26.4032006,
+          26.355201,
+          26.3615996,
+          26.3487995,
+          26.3327986,
+          26.4191985,
+          26.3615996,
+          26.355201,
+          26.3520002,
+          26.3520002,
+          26.3615996
+        ],
+        "medianUs": 26.355201,
+        "madUs": 0.0064001
+      }
+    },
+    {
+      "evidenceId": "ev_q38_q4_gemv_2560_b4_rtx_5070_ti_16gb_cc120_drv13020_20261215T155110_3",
+      "kind": "cuda_event_kernel",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_5070_ti_16gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "pressureBytes": 0,
+        "launchesPerSample": 10,
+        "kernel": "q38_q4_gemv_2560_b4",
+        "shape": [
+          4,
+          16480,
+          2560
+        ],
+        "grid": [
+          515,
+          1,
+          1
+        ],
+        "threads": 512,
+        "dynamicSmemBytes": 0,
+        "staticSmemBytes": 46080,
+        "registersPerThread": 56,
+        "localBytesPerThread": 0,
+        "occupancyApiMaxBlocksPerSM": 2,
+        "order": "single",
+        "samplesUs": [
+          48.5376,
+          48.5632002,
+          48.4735996,
+          48.4800011,
+          48.4896004,
+          48.4768003,
+          48.2784003,
+          48.4863997,
+          48.2847989,
+          48.2719988,
+          48.3743995,
+          48.2719988,
+          48.4800011,
+          48.3743995,
+          48.4831989,
+          48.2784003
+        ],
+        "medianUs": 48.4752,
+        "madUs": 0.0752001
+      }
+    },
+    {
+      "evidenceId": "ev_q38_q4_gemv_2560_rtx_5070_ti_16gb_cc120_drv13020_20261215T155110_4",
+      "kind": "cuda_event_kernel",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_5070_ti_16gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "pressureBytes": 134217728,
+        "launchesPerSample": 1,
+        "kernel": "q38_q4_gemv_2560",
+        "shape": [
+          1,
+          4096,
+          2560
+        ],
+        "grid": [
+          512,
+          1,
+          1
+        ],
+        "threads": 256,
+        "dynamicSmemBytes": 0,
+        "staticSmemBytes": 11520,
+        "registersPerThread": 38,
+        "localBytesPerThread": 0,
+        "occupancyApiMaxBlocksPerSM": 6,
+        "order": "ABBA:A",
+        "samplesUs": [
+          14.3680004,
+          14.3360002,
+          14.3360002,
+          14.3360002,
+          14.3360002,
+          14.3360002,
+          14.3360002,
+          14.3360002,
+          14.0159996,
+          14.3360002,
+          14.304,
+          14.3360002,
+          14.3360002,
+          14.3360002,
+          14.3360002,
+          14.3360002
+        ],
+        "medianUs": 14.3360002,
+        "madUs": 0.0
+      }
+    },
+    {
+      "evidenceId": "ev_q38_q4_gemv_2560_r2_rtx_5070_ti_16gb_cc120_drv13020_20261215T155110_5",
+      "kind": "cuda_event_kernel",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_5070_ti_16gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "pressureBytes": 134217728,
+        "launchesPerSample": 1,
+        "kernel": "q38_q4_gemv_2560_r2",
+        "shape": [
+          1,
+          4096,
+          2560
+        ],
+        "grid": [
+          256,
+          1,
+          1
+        ],
+        "threads": 256,
+        "dynamicSmemBytes": 0,
+        "staticSmemBytes": 11520,
+        "registersPerThread": 48,
+        "localBytesPerThread": 0,
+        "occupancyApiMaxBlocksPerSM": 5,
+        "order": "ABBA:B",
+        "samplesUs": [
+          14.3360002,
+          14.3360002,
+          14.3360002,
+          14.3360002,
+          14.3360002,
+          14.3360002,
+          14.3360002,
+          14.3360002,
+          14.3360002,
+          14.3360002,
+          14.3360002,
+          14.0159996,
+          14.3360002,
+          14.3360002,
+          14.2400004,
+          14.3360002
+        ],
+        "medianUs": 14.3360002,
+        "madUs": 0.0
+      }
+    },
+    {
+      "evidenceId": "ev_q38_q4_gemv_2560_rtx_5070_ti_16gb_cc120_drv13020_20261215T155110_6",
+      "kind": "cuda_event_kernel",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_5070_ti_16gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "pressureBytes": 134217728,
+        "launchesPerSample": 1,
+        "kernel": "q38_q4_gemv_2560",
+        "shape": [
+          1,
+          8192,
+          2560
+        ],
+        "grid": [
+          1024,
+          1,
+          1
+        ],
+        "threads": 256,
+        "dynamicSmemBytes": 0,
+        "staticSmemBytes": 11520,
+        "registersPerThread": 38,
+        "localBytesPerThread": 0,
+        "occupancyApiMaxBlocksPerSM": 6,
+        "order": "ABBA:A",
+        "samplesUs": [
+          22.5280002,
+          22.5280002,
+          24.5760009,
+          22.5280002,
+          22.5280002,
+          22.5280002,
+          22.5280002,
+          22.5280002,
+          22.5280002,
+          22.2079996,
+          22.5280002,
+          22.5280002,
+          22.5280002,
+          24.5760009,
+          22.5280002,
+          24.5760009
+        ],
+        "medianUs": 22.5280002,
+        "madUs": 0.0
+      }
+    },
+    {
+      "evidenceId": "ev_q38_q4_gemv_2560_r2_rtx_5070_ti_16gb_cc120_drv13020_20261215T155110_7",
+      "kind": "cuda_event_kernel",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_5070_ti_16gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "pressureBytes": 134217728,
+        "launchesPerSample": 1,
+        "kernel": "q38_q4_gemv_2560_r2",
+        "shape": [
+          1,
+          8192,
+          2560
+        ],
+        "grid": [
+          512,
+          1,
+          1
+        ],
+        "threads": 256,
+        "dynamicSmemBytes": 0,
+        "staticSmemBytes": 11520,
+        "registersPerThread": 48,
+        "localBytesPerThread": 0,
+        "occupancyApiMaxBlocksPerSM": 5,
+        "order": "ABBA:B",
+        "samplesUs": [
+          24.5760009,
+          24.5760009,
+          22.1120007,
+          22.1439991,
+          22.5600004,
+          22.5280002,
+          22.5280002,
+          22.5280002,
+          22.5280002,
+          22.5280002,
+          22.5280002,
+          24.5760009,
+          24.5760009,
+          24.5760009,
+          22.5280002,
+          24.5760009
+        ],
+        "medianUs": 22.5280002,
+        "madUs": 0.2080007
+      }
+    },
+    {
+      "evidenceId": "ev_q38_q4_gemv_2560_rtx_5070_ti_16gb_cc120_drv13020_20261215T155110_8",
+      "kind": "cuda_event_kernel",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_5070_ti_16gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "pressureBytes": 134217728,
+        "launchesPerSample": 1,
+        "kernel": "q38_q4_gemv_2560",
+        "shape": [
+          1,
+          16480,
+          2560
+        ],
+        "grid": [
+          2060,
+          1,
+          1
+        ],
+        "threads": 256,
+        "dynamicSmemBytes": 0,
+        "staticSmemBytes": 11520,
+        "registersPerThread": 38,
+        "localBytesPerThread": 0,
+        "occupancyApiMaxBlocksPerSM": 6,
+        "order": "ABBA:A",
+        "samplesUs": [
+          40.959999,
+          40.959999,
+          40.6400003,
+          40.959999,
+          40.959999,
+          43.0079997,
+          40.959999,
+          43.0079997,
+          40.959999,
+          40.959999,
+          40.959999,
+          40.959999,
+          40.959999,
+          40.959999,
+          40.959999,
+          43.0079997
+        ],
+        "medianUs": 40.959999,
+        "madUs": 0.0
+      }
+    },
+    {
+      "evidenceId": "ev_q38_q4_gemv_2560_r2_rtx_5070_ti_16gb_cc120_drv13020_20261215T155110_9",
+      "kind": "cuda_event_kernel",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_5070_ti_16gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "pressureBytes": 134217728,
+        "launchesPerSample": 1,
+        "kernel": "q38_q4_gemv_2560_r2",
+        "shape": [
+          1,
+          16480,
+          2560
+        ],
+        "grid": [
+          1030,
+          1,
+          1
+        ],
+        "threads": 256,
+        "dynamicSmemBytes": 0,
+        "staticSmemBytes": 11520,
+        "registersPerThread": 48,
+        "localBytesPerThread": 0,
+        "occupancyApiMaxBlocksPerSM": 5,
+        "order": "ABBA:B",
+        "samplesUs": [
+          43.0079997,
+          43.0079997,
+          43.0079997,
+          43.0079997,
+          42.6880009,
+          40.959999,
+          40.959999,
+          40.959999,
+          43.0079997,
+          43.0079997,
+          40.959999,
+          40.959999,
+          43.0079997,
+          43.0079997,
+          43.0079997,
+          43.0079997
+        ],
+        "medianUs": 43.0079997,
+        "madUs": 0.0
+      }
+    },
+    {
+      "evidenceId": "ev_q38_q4_gemv_2560_rtx_5070_ti_16gb_cc120_drv13020_20261215T155110_10",
+      "kind": "cuda_event_kernel",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_5070_ti_16gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "pressureBytes": 134217728,
+        "launchesPerSample": 1,
+        "kernel": "q38_q4_gemv_2560",
+        "shape": [
+          1,
+          32768,
+          2560
+        ],
+        "grid": [
+          4096,
+          1,
+          1
+        ],
+        "threads": 256,
+        "dynamicSmemBytes": 0,
+        "staticSmemBytes": 11520,
+        "registersPerThread": 38,
+        "localBytesPerThread": 0,
+        "occupancyApiMaxBlocksPerSM": 6,
+        "order": "ABBA:A",
+        "samplesUs": [
+          79.648003,
+          77.8239965,
+          79.8719972,
+          77.8239965,
+          77.8239965,
+          77.8239965,
+          79.8719972,
+          79.8719972,
+          77.8239965,
+          77.8239965,
+          77.8239965,
+          77.5040016,
+          77.8239965,
+          77.8239965,
+          77.8239965,
+          77.8239965
+        ],
+        "medianUs": 77.8239965,
+        "madUs": 0.0
+      }
+    },
+    {
+      "evidenceId": "ev_q38_q4_gemv_2560_r2_rtx_5070_ti_16gb_cc120_drv13020_20261215T155110_11",
+      "kind": "cuda_event_kernel",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_5070_ti_16gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "pressureBytes": 134217728,
+        "launchesPerSample": 1,
+        "kernel": "q38_q4_gemv_2560_r2",
+        "shape": [
+          1,
+          32768,
+          2560
+        ],
+        "grid": [
+          2048,
+          1,
+          1
+        ],
+        "threads": 256,
+        "dynamicSmemBytes": 0,
+        "staticSmemBytes": 11520,
+        "registersPerThread": 48,
+        "localBytesPerThread": 0,
+        "occupancyApiMaxBlocksPerSM": 5,
+        "order": "ABBA:B",
+        "samplesUs": [
+          79.8719972,
+          79.8719972,
+          79.8719972,
+          79.8719972,
+          79.8719972,
+          77.8239965,
+          77.8239965,
+          77.8239965,
+          77.8239965,
+          77.8239965,
+          79.8719972,
+          79.8719972,
+          79.8719972,
+          79.8719972,
+          79.8719972,
+          79.8719972
+        ],
+        "medianUs": 79.8719972,
+        "madUs": 0.0
+      }
+    },
+    {
+      "evidenceId": "ev_q38_prefill_i8_gemm_128_rtx_5070_ti_16gb_cc120_drv13020_20261215T155110_12",
+      "kind": "cuda_event_kernel",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_5070_ti_16gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "pressureBytes": 0,
+        "launchesPerSample": 10,
+        "kernel": "q38_prefill_i8_gemm_128",
+        "shape": [
+          4096,
+          4096,
+          2560
+        ],
+        "grid": [
+          32,
+          32,
+          1
+        ],
+        "threads": 512,
+        "dynamicSmemBytes": 52224,
+        "staticSmemBytes": 0,
+        "registersPerThread": 120,
+        "localBytesPerThread": 0,
+        "occupancyApiMaxBlocksPerSM": 1,
+        "order": "ABBA:A",
+        "samplesUs": [
+          460.1856232,
+          457.6992035,
+          456.6880226,
+          459.5903873,
+          458.3551884,
+          459.7695827,
+          458.3551884,
+          458.9439869,
+          460.0992203,
+          459.8976135,
+          458.8704109,
+          458.7711811,
+          459.7472191,
+          459.0688229,
+          459.6864223,
+          459.2639923
+        ],
+        "medianUs": 459.1664076,
+        "madUs": 0.5919933
+      }
+    },
+    {
+      "evidenceId": "ev_q38_prefill_i8_gemm_64x128_rtx_5070_ti_16gb_cc120_drv13020_20261215T155110_13",
+      "kind": "cuda_event_kernel",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_5070_ti_16gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "pressureBytes": 0,
+        "launchesPerSample": 10,
+        "kernel": "q38_prefill_i8_gemm_64x128",
+        "shape": [
+          4096,
+          4096,
+          2560
+        ],
+        "grid": [
+          32,
+          64,
+          1
+        ],
+        "threads": 256,
+        "dynamicSmemBytes": 0,
+        "staticSmemBytes": 26112,
+        "registersPerThread": 120,
+        "localBytesPerThread": 0,
+        "occupancyApiMaxBlocksPerSM": 2,
+        "order": "ABBA:B",
+        "samplesUs": [
+          422.9663849,
+          420.9856033,
+          421.1872101,
+          421.5904236,
+          421.8016148,
+          422.1888065,
+          422.0255852,
+          422.4832058,
+          421.8624115,
+          423.0336189,
+          423.0400085,
+          422.3072052,
+          422.9119778,
+          422.6175785,
+          423.020792,
+          422.0928192
+        ],
+        "medianUs": 422.2480059,
+        "madUs": 0.5519867
+      }
+    },
+    {
+      "evidenceId": "ev_q4_pf_bf16_gemm_tc_128x128_rtx_5070_ti_16gb_cc120_drv13020_20261215T155110_14",
+      "kind": "cuda_event_kernel",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_5070_ti_16gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "pressureBytes": 0,
+        "launchesPerSample": 10,
+        "kernel": "q4_pf_bf16_gemm_tc_128x128",
+        "shape": [
+          4096,
+          4096,
+          4096
+        ],
+        "grid": [
+          32,
+          32,
+          1
+        ],
+        "threads": 256,
+        "dynamicSmemBytes": 0,
+        "staticSmemBytes": 32768,
+        "registersPerThread": 125,
+        "localBytesPerThread": 0,
+        "occupancyApiMaxBlocksPerSM": 2,
+        "order": "single",
+        "samplesUs": [
+          1394.1760063,
+          1394.2560196,
+          1393.9519882,
+          1393.8655853,
+          1394.1023827,
+          1393.8559532,
+          1393.8655853,
+          1393.8879967,
+          1393.7760353,
+          1394.192028,
+          1393.9871788,
+          1394.192028,
+          1393.9711571,
+          1394.2784309,
+          1394.095993,
+          1394.2815781
+        ],
+        "medianUs": 1394.0415859,
+        "madUs": 0.1520156
+      }
+    },
+    {
+      "evidenceId": "ev_q4_pf_nvfp4_streamk_gemm_rtx_5070_ti_16gb_cc120_drv13020_20261215T155110_15",
+      "kind": "cuda_event_kernel",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_5070_ti_16gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "pressureBytes": 0,
+        "launchesPerSample": 10,
+        "kernel": "q4_pf_nvfp4_streamk_gemm",
+        "shape": [
+          4096,
+          4096,
+          4096
+        ],
+        "grid": [
+          70,
+          1,
+          1
+        ],
+        "threads": 256,
+        "dynamicSmemBytes": 55296,
+        "staticSmemBytes": 1024,
+        "registersPerThread": 178,
+        "localBytesPerThread": 0,
+        "occupancyApiMaxBlocksPerSM": 1,
+        "order": "single",
+        "samplesUs": [
+          366.079998,
+          365.5616045,
+          365.1551962,
+          365.1743889,
+          365.1616096,
+          364.9503946,
+          365.0784016,
+          365.2607918,
+          365.2704,
+          365.1007891,
+          365.0784016,
+          365.2767897,
+          364.9663925,
+          365.1711941,
+          365.1711941,
+          365.1551962
+        ],
+        "medianUs": 365.1664018,
+        "madUs": 0.0880002
+      }
+    },
+    {
+      "evidenceId": "ev_q4_mtp_rmsnorm_rtx_5070_ti_16gb_cc120_drv13020_20261215T155110_16",
+      "kind": "cuda_event_kernel",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_5070_ti_16gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "pressureBytes": 0,
+        "launchesPerSample": 10,
+        "kernel": "q4_mtp_rmsnorm",
+        "shape": [
+          256,
+          2048
+        ],
+        "grid": [
+          1,
+          256,
+          1
+        ],
+        "threads": 256,
+        "dynamicSmemBytes": 0,
+        "staticSmemBytes": 48,
+        "registersPerThread": 40,
+        "localBytesPerThread": 0,
+        "occupancyApiMaxBlocksPerSM": 6,
+        "order": "single",
+        "samplesUs": [
+          3.0368,
+          3.0592,
+          3.0048,
+          3.0144,
+          3.0239999,
+          3.0208001,
+          3.0176001,
+          3.0208001,
+          3.0208001,
+          3.1199999,
+          3.0239999,
+          2.9983999,
+          3.008,
+          3.0176001,
+          3.0272,
+          3.0208001
+        ],
+        "medianUs": 3.0208001,
+        "madUs": 0.0047999
+      }
+    },
+    {
+      "evidenceId": "ev_q4_mtp_fuse_hc_rtx_5070_ti_16gb_cc120_drv13020_20261215T155110_17",
+      "kind": "cuda_event_kernel",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_5070_ti_16gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "pressureBytes": 0,
+        "launchesPerSample": 10,
+        "kernel": "q4_mtp_fuse_hc",
+        "shape": [
+          256,
+          4,
+          2048
+        ],
+        "grid": [
+          8,
+          1024,
+          1
+        ],
+        "threads": 256,
+        "dynamicSmemBytes": 0,
+        "staticSmemBytes": 0,
+        "registersPerThread": 12,
+        "localBytesPerThread": 0,
+        "occupancyApiMaxBlocksPerSM": 6,
+        "order": "single",
+        "samplesUs": [
+          8.6015999,
+          8.6112,
+          8.5280001,
+          8.5376002,
+          8.5344002,
+          8.5216001,
+          8.5312001,
+          8.5376002,
+          8.5472003,
+          8.5344002,
+          8.5376002,
+          8.5312001,
+          8.7232001,
+          8.5536003,
+          8.5408002,
+          8.5472003
+        ],
+        "medianUs": 8.5376002,
+        "madUs": 0.0080001
+      }
+    },
+    {
+      "evidenceId": "ev_q4_mtp_embed_f32_rtx_5070_ti_16gb_cc120_drv13020_20261215T155110_18",
+      "kind": "cuda_event_kernel",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_5070_ti_16gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "pressureBytes": 0,
+        "launchesPerSample": 10,
+        "kernel": "q4_mtp_embed_f32",
+        "shape": [
+          256,
+          2048
+        ],
+        "grid": [
+          8,
+          256,
+          1
+        ],
+        "threads": 256,
+        "dynamicSmemBytes": 0,
+        "staticSmemBytes": 0,
+        "registersPerThread": 14,
+        "localBytesPerThread": 0,
+        "occupancyApiMaxBlocksPerSM": 6,
+        "order": "single",
+        "samplesUs": [
+          2.9696001,
+          2.8864,
+          2.8000001,
+          2.7968001,
+          2.7616,
+          2.7936,
+          2.8000001,
+          2.8000001,
+          2.8031999,
+          2.8063999,
+          2.7039999,
+          2.6976001,
+          2.9088,
+          2.912,
+          2.7071999,
+          2.8031999
+        ],
+        "medianUs": 2.8000001,
+        "madUs": 0.0224001
+      }
+    },
+    {
+      "evidenceId": "ev_ink2_quant_mxfp8_b_rtx_5070_ti_16gb_cc120_drv13020_20261215T155110_19",
+      "kind": "cuda_event_kernel",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_5070_ti_16gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "pressureBytes": 0,
+        "launchesPerSample": 10,
+        "kernel": "ink2_quant_mxfp8_b",
+        "shape": [
+          1024,
+          2304
+        ],
+        "grid": [
+          1024,
+          18,
+          1
+        ],
+        "threads": 32,
+        "dynamicSmemBytes": 0,
+        "staticSmemBytes": 0,
+        "registersPerThread": 17,
+        "localBytesPerThread": 0,
+        "occupancyApiMaxBlocksPerSM": 24,
+        "order": "single",
+        "samplesUs": [
+          9.8304003,
+          9.7248003,
+          9.7471997,
+          9.7567998,
+          9.6639998,
+          9.6671999,
+          9.6671999,
+          9.6224003,
+          9.7663999,
+          9.7631998,
+          9.8751999,
+          9.6671999,
+          9.6735999,
+          9.7695999,
+          9.6639998,
+          9.6671999
+        ],
+        "medianUs": 9.6992001,
+        "madUs": 0.0416
+      }
+    },
+    {
+      "evidenceId": "ev_ink2_quant_q8_16_2t_b_rtx_5070_ti_16gb_cc120_drv13020_20261215T155110_20",
+      "kind": "cuda_event_kernel",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_5070_ti_16gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "pressureBytes": 0,
+        "launchesPerSample": 10,
+        "kernel": "ink2_quant_q8_16_2t_b",
+        "shape": [
+          1024,
+          2304
+        ],
+        "grid": [
+          36,
+          1024,
+          1
+        ],
+        "threads": 32,
+        "dynamicSmemBytes": 0,
+        "staticSmemBytes": 0,
+        "registersPerThread": 22,
+        "localBytesPerThread": 0,
+        "occupancyApiMaxBlocksPerSM": 24,
+        "order": "single",
+        "samplesUs": [
+          35.2288008,
+          35.2800012,
+          35.3567988,
+          35.3599995,
+          35.2735996,
+          35.1583987,
+          35.1743996,
+          35.3024006,
+          35.1648003,
+          35.3632003,
+          35.353601,
+          35.1743996,
+          35.3632003,
+          35.3664011,
+          35.1776004,
+          35.155201
+        ],
+        "medianUs": 35.2768004,
+        "madUs": 0.0863999
+      }
+    },
+    {
+      "evidenceId": "ev_D2D_rtx_5070_ti_16gb_cc120_drv13020_20261215T155110_21",
+      "kind": "cuda_event_copy",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_5070_ti_16gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "copy": "D2D",
+        "bytes": 268435456,
+        "samplesUs": [
+          695.2639818,
+          696.6720223,
+          696.5119839,
+          695.104003,
+          697.0559955,
+          695.2639818,
+          696.2879896,
+          694.239974,
+          695.2959895,
+          696.2879896,
+          698.4320283,
+          695.8720088,
+          697.3440051,
+          696.2559819,
+          698.3680129,
+          698.3680129
+        ],
+        "medianUs": 696.2879896,
+        "madUs": 1.0080039,
+        "payloadGBps": 385.5236,
+        "readPlusWriteGBps": 771.0472
+      }
+    },
+    {
+      "evidenceId": "ev_H2D_rtx_5070_ti_16gb_cc120_drv13020_20261215T155110_22",
+      "kind": "cuda_event_copy",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_5070_ti_16gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "copy": "H2D",
+        "bytes": 67108864,
+        "samplesUs": [
+          2668.3199406,
+          2701.8880844,
+          2996.9279766,
+          2742.6240444,
+          2654.7520161,
+          2900.5761147,
+          2660.1920128,
+          2718.9440727,
+          2639.136076,
+          2719.6800709,
+          2661.823988,
+          2728.7359238,
+          2630.7199001,
+          2707.007885,
+          2936.3520145,
+          2879.9359798
+        ],
+        "medianUs": 2712.9759789,
+        "madUs": 51.9679784,
+        "payloadGBps": 24.7363
+      }
+    },
+    {
+      "evidenceId": "ev_D2H_rtx_5070_ti_16gb_cc120_drv13020_20261215T155110_23",
+      "kind": "cuda_event_copy",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_5070_ti_16gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "copy": "D2H",
+        "bytes": 67108864,
+        "samplesUs": [
+          2649.9519348,
+          2603.7120819,
+          2698.3680725,
+          2691.7440891,
+          2660.2239609,
+          2682.6241016,
+          2710.0479603,
+          2645.2159882,
+          2705.024004,
+          2562.4320507,
+          2726.3360023,
+          2669.7919369,
+          2656.8639278,
+          2707.3919773,
+          2618.7520027,
+          2640.6719685
+        ],
+        "medianUs": 2665.0079489,
+        "madUs": 30.0481319,
+        "payloadGBps": 25.1815
+      }
+    }
+  ],
+  "method": {
+    "warmupLaunches": 12,
+    "abbaRounds": 8,
+    "copyWarmup": 3,
+    "discardedPasses": 1,
+    "timer": "CUDA events, microseconds per launch",
+    "observedDramBytes": null
+  }
+}

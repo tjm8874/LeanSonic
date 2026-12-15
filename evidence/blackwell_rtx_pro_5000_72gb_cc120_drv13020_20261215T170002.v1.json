@@ -1,0 +1,1297 @@
+{
+  "schemaVersion": 1,
+  "bundleId": "blackwell_rtx_pro_5000_72gb_cc120_drv13020_20261215T170002",
+  "capturedDate": "2026-12-15",
+  "capturedUtc": "2026-12-15T17:00:02.925382+00:00",
+  "environment": {
+    "leansonicBaseCommit": "ae8ddf051c76a26b1444a99102435415069e50eb",
+    "cudaToolkit": "13.0.88",
+    "nvccFlags": [
+      "-std=c++17",
+      "-arch=sm_120a",
+      "--cubin",
+      "-O3",
+      "-lineinfo",
+      "-I",
+      "kernels"
+    ],
+    "sourceSha256": {
+      "kernels/include/certified_head_sm120.cuh": "c3831962d88232e5d6a206fa2a35a57c1c7f303e23310663b27d53acc37d4885",
+      "kernels/include/ink2/01_helpers_and_decode.cuh": "a8e90b3555ab5fb0c3a95d596f4e4ceb8e8a98afc13de60457d0db9552084bae",
+      "kernels/include/ink2/02_batch_and_verify.cuh": "79dbf4275810b87318b045ce50d22a0d0cc8180c231a8c38d7c21c4fa675aa84",
+      "kernels/include/ink2/03_moe_and_multiseq.cuh": "307b5d5c1a2ee8b04fd12a704295e6730a072ce64b83470ef59d481447dcefa5",
+      "kernels/include/ink2/04_prefill_tc_and_conv.cuh": "577b307c0915e0259892b21836a54457471dc0d270c6d890ddc0a6e4ad42e785",
+      "kernels/include/ink2/05_argmax_cert_and_grammar.cuh": "ca41faa441a63f0a717deca31ae4cd19c83934fbe494d1b274804bea42851470",
+      "kernels/include/ink2/06_bounded_kv_merge.cuh": "c64f2a17bcbb6d4cb76be9a39909c0fcbd19feef8886e654cff96def3030684d",
+      "kernels/include/leansonic_verified.cuh": "b5773d5e280953a4160e28c0d9bde8566d0fbb8f9166a2679bfed35895f4b930",
+      "kernels/include/qwen4/01_helpers_and_decode.cuh": "ca197bcb338aac8ea467cb9c321f61bdb354ec6a5856f520aee2c91abefc279e",
+      "kernels/include/qwen4/02_prefill_dense_gdn_qsa.cuh": "4be383a6af6dbb8f157b83e4324b9866b206cca95d3221cfa687c7f2c0b59ff5",
+      "kernels/include/qwen4/03_prefill_moe_and_multiseq.cuh": "d53f1bab6b65276356ba04b16f92af8602d956809e7fa5aac2c9f4cba2691a13",
+      "kernels/include/qwen4/04_mtp_nvfp4_and_qsa_index.cuh": "b42d3ae6ecf5cf69acc2a18f20635b81c1cd2c2db32f27b6c34bf74ecf86a9d3",
+      "kernels/include/qwen4/05_spec_verify_and_mask.cuh": "75830179a046ec25b7a92b63997ce7566f5afa3ae780b7b43730e29ee7d815bf",
+      "kernels/include/qwen4/06_dense_hc_quant.cuh": "334a72b5df33b2d69d792f884e8610063cf33fcc43ff6fe31af5ac82e986a303",
+      "kernels/include/qwen4/07_loop_adapter.cuh": "cf60d2e8c32f6e8029c376c4d10d0c563a1d14afcb02de174b25744f8ac4594c",
+      "kernels/include/qwen4/08_prefill_28k_w8a8_w4a4.cuh": "eac5f415b02e25c424a9dfde97d5d1db1fa570b300669695371466ea2332d196",
+      "kernels/include/qwen4/09_bounded_kv_merge.cuh": "085d213916dc6b64926d6062d17546b4ee943f32e9a4177bd17486de718a6d51",
+      "kernels/include/sm120_ptx.cuh": "eccf06058c6890f9c6d352f82e4681674c6cc68a5b6260bc411fe0d3acef2acf",
+      "kernels/inkling2_sm120.cu": "e1fa2ec23f0a083d0944b8a8f6f197c2efda611efd252a6dcf8560cd1b005d5a",
+      "kernels/qwen38_gdn_wy_sm120.cu": "460754e6836bb740fe331afd2670ba2f7b4cc5d80473b8ed5035a17d85eb17c4",
+      "kernels/qwen38_loop_sm120.cu": "d6e21019595e583ad56f2343835c8d962874199e90a2baf24d0fdff21f8def12",
+      "kernels/qwen38_prefill_sm120.cu": "1d58b9e6f36e887e8ce5f3bf8e69e4dd70fb16d23b87ea5330653c5405ae2574",
+      "kernels/qwen38_qsa_sm120.cu": "956a4d6b381831e4c815609997674dabf2d2666c4e333890a5ca06d9eb22b439",
+      "kernels/qwen38_sm120.cu": "95373f50ca39e3613c27cdfd519d9b3afa696f77cfa84e7d994acae0fa9fb1d1",
+      "kernels/qwen4_sm120.cu": "09e4c4320e7d838250d478d31b69b1c94356cf4680899ca10a1b04e903f25b7c"
+    },
+    "cubinSha256": {
+      "qwen38": "d634b29492410a740d9ff4a97e0922db86fdf5cf0080e7ccbe2834c66f7458f1",
+      "qwen4": "9c3dc72b7b052e43bec3d9e2cd2c4398dddde7550e9a7aaf9c48b055bab459a0",
+      "inkling2": "be34ca168b41e1c6b18ffd6f553f2c99f6133c7b10ad519cdba1bc3f53c33fb8"
+    },
+    "probeSha256": "88ff6ff197e9c8eaa01505993857e919b0d97520b1bb25d6d81a008ac44ec7ff",
+    "collectorSha256": "a900065918b24967eb517ea78f5c8441f79df8d2d7353e46554f024ff1c37306",
+    "executableSha256": "d31ae21b837b1eda2790535fbca092b05e44bd1d1974dd0356671a4bc03084ef",
+    "os": "Linux x86_64 6.8.0-155-generic",
+    "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+    "driverVersion": "595.112.07",
+    "driverApiVersion": 13020,
+    "memoryMiB": 73415,
+    "computeCapability": "12.0",
+    "before": {
+      "utilization.gpu": "0",
+      "temperature.gpu": "32",
+      "power.draw": "8.17",
+      "clocks.sm": "180",
+      "clocks.mem": "405",
+      "pstate": "P8",
+      "pcie.link.gen.current": "1",
+      "pcie.link.width.current": "8"
+    },
+    "after": {
+      "utilization.gpu": "80",
+      "temperature.gpu": "35",
+      "power.draw": "121.09",
+      "clocks.sm": "2595",
+      "clocks.mem": "14001",
+      "pstate": "P0",
+      "pcie.link.gen.current": "5",
+      "pcie.link.width.current": "8"
+    }
+  },
+  "checks": {
+    "output": "full synthetic output checked before timing",
+    "memcheck": "0 errors (--padding 65536)",
+    "ncu": "ERR_NVGPUCTRPERM"
+  },
+  "evidence": [
+    {
+      "evidenceId": "ev_driver_attrs_rtx_pro_5000_72gb_cc120_drv13020_20261215T170002",
+      "kind": "driver_api_device_attributes",
+      "status": "verified",
+      "scope": {
+        "skuId": "rtx_pro_5000_72gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "MULTIPROCESSOR_COUNT": 110,
+        "COMPUTE_CAPABILITY_MAJOR": 12,
+        "COMPUTE_CAPABILITY_MINOR": 0,
+        "MEMORY_CLOCK_RATE": 14001000,
+        "MAX_GRID_DIM_X": 2147483647,
+        "MAX_GRID_DIM_Y": 65535,
+        "MAX_GRID_DIM_Z": 65535,
+        "INTEGRATED": 0,
+        "CLUSTER_LAUNCH": 1,
+        "WARP_SIZE": 32,
+        "MAX_THREADS_PER_BLOCK": 1024,
+        "MAX_THREADS_PER_MULTIPROCESSOR": 1536,
+        "MAX_BLOCKS_PER_MULTIPROCESSOR": 24,
+        "MAX_REGISTERS_PER_BLOCK": 65536,
+        "MAX_REGISTERS_PER_MULTIPROCESSOR": 65536,
+        "MAX_SHARED_MEMORY_PER_MULTIPROCESSOR": 102400,
+        "MAX_SHARED_MEMORY_PER_BLOCK": 49152,
+        "MAX_SHARED_MEMORY_PER_BLOCK_OPTIN": 101376,
+        "RESERVED_SHARED_MEMORY_PER_BLOCK": 1024,
+        "L2_CACHE_SIZE": 100663296,
+        "GLOBAL_MEMORY_BUS_WIDTH": 384
+      }
+    },
+    {
+      "evidenceId": "ev_q38_q4_gemv_2560_rtx_pro_5000_72gb_cc120_drv13020_20261215T170002_0",
+      "kind": "cuda_event_kernel",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_pro_5000_72gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "pressureBytes": 0,
+        "launchesPerSample": 10,
+        "kernel": "q38_q4_gemv_2560",
+        "shape": [
+          1,
+          16480,
+          2560
+        ],
+        "grid": [
+          2060,
+          1,
+          1
+        ],
+        "threads": 256,
+        "dynamicSmemBytes": 0,
+        "staticSmemBytes": 11520,
+        "registersPerThread": 38,
+        "localBytesPerThread": 0,
+        "occupancyApiMaxBlocksPerSM": 6,
+        "order": "ABBA:A",
+        "samplesUs": [
+          14.2976001,
+          14.3424004,
+          14.4672006,
+          14.3135995,
+          14.2271996,
+          14.2912,
+          14.3360004,
+          14.1023993,
+          14.2688006,
+          14.3360004,
+          14.3327996,
+          14.0928,
+          14.1984001,
+          14.3360004,
+          14.3296003,
+          14.1824007
+        ],
+        "medianUs": 14.3055998,
+        "madUs": 0.0335999
+      }
+    },
+    {
+      "evidenceId": "ev_q38_q4_gemv_2560_r2_rtx_pro_5000_72gb_cc120_drv13020_20261215T170002_1",
+      "kind": "cuda_event_kernel",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_pro_5000_72gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "pressureBytes": 0,
+        "launchesPerSample": 10,
+        "kernel": "q38_q4_gemv_2560_r2",
+        "shape": [
+          1,
+          16480,
+          2560
+        ],
+        "grid": [
+          1030,
+          1,
+          1
+        ],
+        "threads": 256,
+        "dynamicSmemBytes": 0,
+        "staticSmemBytes": 11520,
+        "registersPerThread": 48,
+        "localBytesPerThread": 0,
+        "occupancyApiMaxBlocksPerSM": 5,
+        "order": "ABBA:B",
+        "samplesUs": [
+          12.9856005,
+          12.8895998,
+          13.1840006,
+          12.9439995,
+          12.9792005,
+          12.9984006,
+          12.9920006,
+          12.7936006,
+          12.8959998,
+          13.4112,
+          12.9087999,
+          12.8255993,
+          13.008,
+          12.8928006,
+          12.8767997,
+          12.8672004
+        ],
+        "medianUs": 12.9263997,
+        "madUs": 0.0592001
+      }
+    },
+    {
+      "evidenceId": "ev_q38_q4_gemv_2560_b2_rtx_pro_5000_72gb_cc120_drv13020_20261215T170002_2",
+      "kind": "cuda_event_kernel",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_pro_5000_72gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "pressureBytes": 0,
+        "launchesPerSample": 10,
+        "kernel": "q38_q4_gemv_2560_b2",
+        "shape": [
+          2,
+          16480,
+          2560
+        ],
+        "grid": [
+          515,
+          1,
+          1
+        ],
+        "threads": 512,
+        "dynamicSmemBytes": 0,
+        "staticSmemBytes": 23040,
+        "registersPerThread": 121,
+        "localBytesPerThread": 0,
+        "occupancyApiMaxBlocksPerSM": 1,
+        "order": "single",
+        "samplesUs": [
+          20.0703993,
+          20.0767994,
+          19.9616,
+          20.0192004,
+          20.0992003,
+          20.0095996,
+          20.0095996,
+          19.9072003,
+          20.2528,
+          20.0448006,
+          20.2271998,
+          20.0159997,
+          19.9808002,
+          20.0544,
+          20.1215997,
+          19.9231997
+        ],
+        "medianUs": 20.0320005,
+        "madUs": 0.0479996
+      }
+    },
+    {
+      "evidenceId": "ev_q38_q4_gemv_2560_b4_rtx_pro_5000_72gb_cc120_drv13020_20261215T170002_3",
+      "kind": "cuda_event_kernel",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_pro_5000_72gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "pressureBytes": 0,
+        "launchesPerSample": 10,
+        "kernel": "q38_q4_gemv_2560_b4",
+        "shape": [
+          4,
+          16480,
+          2560
+        ],
+        "grid": [
+          515,
+          1,
+          1
+        ],
+        "threads": 512,
+        "dynamicSmemBytes": 0,
+        "staticSmemBytes": 46080,
+        "registersPerThread": 56,
+        "localBytesPerThread": 0,
+        "occupancyApiMaxBlocksPerSM": 2,
+        "order": "single",
+        "samplesUs": [
+          36.4544004,
+          36.8032008,
+          36.5056008,
+          36.6463989,
+          36.5696013,
+          36.4800006,
+          36.7935985,
+          36.5951985,
+          36.4288002,
+          36.7071986,
+          36.7839992,
+          36.4639997,
+          36.6719991,
+          36.5471989,
+          36.4576012,
+          36.5215987
+        ],
+        "medianUs": 36.5584001,
+        "madUs": 0.0975996
+      }
+    },
+    {
+      "evidenceId": "ev_q38_q4_gemv_2560_rtx_pro_5000_72gb_cc120_drv13020_20261215T170002_4",
+      "kind": "cuda_event_kernel",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_pro_5000_72gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "pressureBytes": 134217728,
+        "launchesPerSample": 1,
+        "kernel": "q38_q4_gemv_2560",
+        "shape": [
+          1,
+          4096,
+          2560
+        ],
+        "grid": [
+          512,
+          1,
+          1
+        ],
+        "threads": 256,
+        "dynamicSmemBytes": 0,
+        "staticSmemBytes": 11520,
+        "registersPerThread": 38,
+        "localBytesPerThread": 0,
+        "occupancyApiMaxBlocksPerSM": 6,
+        "order": "ABBA:A",
+        "samplesUs": [
+          12.2880004,
+          12.2880004,
+          12.2880004,
+          14.3360002,
+          12.2880004,
+          12.2880004,
+          12.2880004,
+          12.2880004,
+          12.2880004,
+          12.2880004,
+          12.2880004,
+          12.2880004,
+          12.2880004,
+          12.2880004,
+          12.2880004,
+          12.2880004
+        ],
+        "medianUs": 12.2880004,
+        "madUs": 0.0
+      }
+    },
+    {
+      "evidenceId": "ev_q38_q4_gemv_2560_r2_rtx_pro_5000_72gb_cc120_drv13020_20261215T170002_5",
+      "kind": "cuda_event_kernel",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_pro_5000_72gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "pressureBytes": 134217728,
+        "launchesPerSample": 1,
+        "kernel": "q38_q4_gemv_2560_r2",
+        "shape": [
+          1,
+          4096,
+          2560
+        ],
+        "grid": [
+          256,
+          1,
+          1
+        ],
+        "threads": 256,
+        "dynamicSmemBytes": 0,
+        "staticSmemBytes": 11520,
+        "registersPerThread": 48,
+        "localBytesPerThread": 0,
+        "occupancyApiMaxBlocksPerSM": 5,
+        "order": "ABBA:B",
+        "samplesUs": [
+          12.2880004,
+          12.2880004,
+          14.3360002,
+          12.2880004,
+          12.2880004,
+          12.2560002,
+          12.2880004,
+          14.304,
+          17.4080003,
+          12.2880004,
+          12.2880004,
+          12.2880004,
+          12.2880004,
+          12.2880004,
+          12.2880004,
+          12.2880004
+        ],
+        "medianUs": 12.2880004,
+        "madUs": 0.0
+      }
+    },
+    {
+      "evidenceId": "ev_q38_q4_gemv_2560_rtx_pro_5000_72gb_cc120_drv13020_20261215T170002_6",
+      "kind": "cuda_event_kernel",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_pro_5000_72gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "pressureBytes": 134217728,
+        "launchesPerSample": 1,
+        "kernel": "q38_q4_gemv_2560",
+        "shape": [
+          1,
+          8192,
+          2560
+        ],
+        "grid": [
+          1024,
+          1,
+          1
+        ],
+        "threads": 256,
+        "dynamicSmemBytes": 0,
+        "staticSmemBytes": 11520,
+        "registersPerThread": 38,
+        "localBytesPerThread": 0,
+        "occupancyApiMaxBlocksPerSM": 6,
+        "order": "ABBA:A",
+        "samplesUs": [
+          18.4320007,
+          18.4320007,
+          18.4320007,
+          18.4320007,
+          18.4320007,
+          18.4320007,
+          20.4799995,
+          18.4320007,
+          18.4320007,
+          21.5039998,
+          18.4320007,
+          18.4320007,
+          18.4320007,
+          18.4320007,
+          18.4320007,
+          18.4320007
+        ],
+        "medianUs": 18.4320007,
+        "madUs": 0.0
+      }
+    },
+    {
+      "evidenceId": "ev_q38_q4_gemv_2560_r2_rtx_pro_5000_72gb_cc120_drv13020_20261215T170002_7",
+      "kind": "cuda_event_kernel",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_pro_5000_72gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "pressureBytes": 134217728,
+        "launchesPerSample": 1,
+        "kernel": "q38_q4_gemv_2560_r2",
+        "shape": [
+          1,
+          8192,
+          2560
+        ],
+        "grid": [
+          512,
+          1,
+          1
+        ],
+        "threads": 256,
+        "dynamicSmemBytes": 0,
+        "staticSmemBytes": 11520,
+        "registersPerThread": 48,
+        "localBytesPerThread": 0,
+        "occupancyApiMaxBlocksPerSM": 5,
+        "order": "ABBA:B",
+        "samplesUs": [
+          18.4320007,
+          18.4320007,
+          18.4320007,
+          18.4320007,
+          19.4559991,
+          18.4320007,
+          18.4320007,
+          18.4320007,
+          18.4320007,
+          18.4320007,
+          20.4799995,
+          18.4320007,
+          18.4320007,
+          18.4320007,
+          20.4799995,
+          18.4320007
+        ],
+        "medianUs": 18.4320007,
+        "madUs": 0.0
+      }
+    },
+    {
+      "evidenceId": "ev_q38_q4_gemv_2560_rtx_pro_5000_72gb_cc120_drv13020_20261215T170002_8",
+      "kind": "cuda_event_kernel",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_pro_5000_72gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "pressureBytes": 134217728,
+        "launchesPerSample": 1,
+        "kernel": "q38_q4_gemv_2560",
+        "shape": [
+          1,
+          16480,
+          2560
+        ],
+        "grid": [
+          2060,
+          1,
+          1
+        ],
+        "threads": 256,
+        "dynamicSmemBytes": 0,
+        "staticSmemBytes": 11520,
+        "registersPerThread": 38,
+        "localBytesPerThread": 0,
+        "occupancyApiMaxBlocksPerSM": 6,
+        "order": "ABBA:A",
+        "samplesUs": [
+          30.7199992,
+          30.7199992,
+          30.7199992,
+          30.7199992,
+          30.7199992,
+          32.7679999,
+          30.7199992,
+          32.7679999,
+          30.7199992,
+          30.7199992,
+          30.7199992,
+          30.7199992,
+          30.7199992,
+          30.4000005,
+          32.7679999,
+          33.7920003
+        ],
+        "medianUs": 30.7199992,
+        "madUs": 0.0
+      }
+    },
+    {
+      "evidenceId": "ev_q38_q4_gemv_2560_r2_rtx_pro_5000_72gb_cc120_drv13020_20261215T170002_9",
+      "kind": "cuda_event_kernel",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_pro_5000_72gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "pressureBytes": 134217728,
+        "launchesPerSample": 1,
+        "kernel": "q38_q4_gemv_2560_r2",
+        "shape": [
+          1,
+          16480,
+          2560
+        ],
+        "grid": [
+          1030,
+          1,
+          1
+        ],
+        "threads": 256,
+        "dynamicSmemBytes": 0,
+        "staticSmemBytes": 11520,
+        "registersPerThread": 48,
+        "localBytesPerThread": 0,
+        "occupancyApiMaxBlocksPerSM": 5,
+        "order": "ABBA:B",
+        "samplesUs": [
+          30.7199992,
+          30.7199992,
+          30.7199992,
+          32.7679999,
+          32.7679999,
+          30.7199992,
+          30.7199992,
+          30.7199992,
+          30.7199992,
+          30.7199992,
+          33.7920003,
+          30.7199992,
+          30.7199992,
+          30.7199992,
+          30.7199992,
+          30.7199992
+        ],
+        "medianUs": 30.7199992,
+        "madUs": 0.0
+      }
+    },
+    {
+      "evidenceId": "ev_q38_q4_gemv_2560_rtx_pro_5000_72gb_cc120_drv13020_20261215T170002_10",
+      "kind": "cuda_event_kernel",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_pro_5000_72gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "pressureBytes": 134217728,
+        "launchesPerSample": 1,
+        "kernel": "q38_q4_gemv_2560",
+        "shape": [
+          1,
+          32768,
+          2560
+        ],
+        "grid": [
+          4096,
+          1,
+          1
+        ],
+        "threads": 256,
+        "dynamicSmemBytes": 0,
+        "staticSmemBytes": 11520,
+        "registersPerThread": 38,
+        "localBytesPerThread": 0,
+        "occupancyApiMaxBlocksPerSM": 6,
+        "order": "ABBA:A",
+        "samplesUs": [
+          53.2479994,
+          55.2960001,
+          53.2479994,
+          53.2479994,
+          53.2479994,
+          53.2479994,
+          53.2479994,
+          53.2479994,
+          53.2479994,
+          53.2479994,
+          53.2479994,
+          54.2719997,
+          55.2960001,
+          53.2479994,
+          53.2479994,
+          53.2479994
+        ],
+        "medianUs": 53.2479994,
+        "madUs": 0.0
+      }
+    },
+    {
+      "evidenceId": "ev_q38_q4_gemv_2560_r2_rtx_pro_5000_72gb_cc120_drv13020_20261215T170002_11",
+      "kind": "cuda_event_kernel",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_pro_5000_72gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "pressureBytes": 134217728,
+        "launchesPerSample": 1,
+        "kernel": "q38_q4_gemv_2560_r2",
+        "shape": [
+          1,
+          32768,
+          2560
+        ],
+        "grid": [
+          2048,
+          1,
+          1
+        ],
+        "threads": 256,
+        "dynamicSmemBytes": 0,
+        "staticSmemBytes": 11520,
+        "registersPerThread": 48,
+        "localBytesPerThread": 0,
+        "occupancyApiMaxBlocksPerSM": 5,
+        "order": "ABBA:B",
+        "samplesUs": [
+          55.2960001,
+          55.2960001,
+          55.2960001,
+          57.3440008,
+          55.2960001,
+          55.2960001,
+          55.2960001,
+          55.2960001,
+          55.2960001,
+          55.2960001,
+          55.2960001,
+          55.2960001,
+          55.2960001,
+          57.3440008,
+          55.2960001,
+          55.2960001
+        ],
+        "medianUs": 55.2960001,
+        "madUs": 0.0
+      }
+    },
+    {
+      "evidenceId": "ev_q38_prefill_i8_gemm_128_rtx_pro_5000_72gb_cc120_drv13020_20261215T170002_12",
+      "kind": "cuda_event_kernel",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_pro_5000_72gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "pressureBytes": 0,
+        "launchesPerSample": 10,
+        "kernel": "q38_prefill_i8_gemm_128",
+        "shape": [
+          4096,
+          4096,
+          2560
+        ],
+        "grid": [
+          32,
+          32,
+          1
+        ],
+        "threads": 512,
+        "dynamicSmemBytes": 52224,
+        "staticSmemBytes": 0,
+        "registersPerThread": 120,
+        "localBytesPerThread": 0,
+        "occupancyApiMaxBlocksPerSM": 1,
+        "order": "ABBA:A",
+        "samplesUs": [
+          351.8464088,
+          353.6959887,
+          353.619194,
+          352.6848078,
+          352.2912025,
+          352.4287939,
+          352.2336006,
+          352.5183916,
+          352.512002,
+          352.3904085,
+          352.5952101,
+          352.3008108,
+          352.5696039,
+          353.7823915,
+          352.6943922,
+          353.0495882
+        ],
+        "medianUs": 352.5439978,
+        "madUs": 0.1983881
+      }
+    },
+    {
+      "evidenceId": "ev_q38_prefill_i8_gemm_64x128_rtx_pro_5000_72gb_cc120_drv13020_20261215T170002_13",
+      "kind": "cuda_event_kernel",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_pro_5000_72gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "pressureBytes": 0,
+        "launchesPerSample": 10,
+        "kernel": "q38_prefill_i8_gemm_64x128",
+        "shape": [
+          4096,
+          4096,
+          2560
+        ],
+        "grid": [
+          32,
+          64,
+          1
+        ],
+        "threads": 256,
+        "dynamicSmemBytes": 0,
+        "staticSmemBytes": 26112,
+        "registersPerThread": 120,
+        "localBytesPerThread": 0,
+        "occupancyApiMaxBlocksPerSM": 2,
+        "order": "ABBA:B",
+        "samplesUs": [
+          317.7792072,
+          315.4016018,
+          315.6383991,
+          316.0288095,
+          315.440011,
+          315.1551962,
+          316.1855936,
+          315.2224064,
+          314.6528006,
+          315.1808023,
+          316.220808,
+          316.9312,
+          316.0511971,
+          315.0655985,
+          315.7984018,
+          314.8736
+        ],
+        "medianUs": 315.5392051,
+        "madUs": 0.4816055
+      }
+    },
+    {
+      "evidenceId": "ev_q4_pf_bf16_gemm_tc_128x128_rtx_pro_5000_72gb_cc120_drv13020_20261215T170002_14",
+      "kind": "cuda_event_kernel",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_pro_5000_72gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "pressureBytes": 0,
+        "launchesPerSample": 10,
+        "kernel": "q4_pf_bf16_gemm_tc_128x128",
+        "shape": [
+          4096,
+          4096,
+          4096
+        ],
+        "grid": [
+          32,
+          32,
+          1
+        ],
+        "threads": 256,
+        "dynamicSmemBytes": 0,
+        "staticSmemBytes": 32768,
+        "registersPerThread": 125,
+        "localBytesPerThread": 0,
+        "occupancyApiMaxBlocksPerSM": 2,
+        "order": "single",
+        "samplesUs": [
+          614.0927792,
+          616.9536114,
+          616.6880131,
+          615.4208183,
+          613.5744095,
+          612.7359867,
+          614.0480042,
+          611.9167805,
+          614.2687798,
+          613.808012,
+          613.6832237,
+          612.9951954,
+          612.8736019,
+          613.2095814,
+          612.3007774,
+          612.4576092
+        ],
+        "medianUs": 613.6288166,
+        "madUs": 0.6975889
+      }
+    },
+    {
+      "evidenceId": "ev_q4_pf_nvfp4_streamk_gemm_rtx_pro_5000_72gb_cc120_drv13020_20261215T170002_15",
+      "kind": "cuda_event_kernel",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_pro_5000_72gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "pressureBytes": 0,
+        "launchesPerSample": 10,
+        "kernel": "q4_pf_nvfp4_streamk_gemm",
+        "shape": [
+          4096,
+          4096,
+          4096
+        ],
+        "grid": [
+          110,
+          1,
+          1
+        ],
+        "threads": 256,
+        "dynamicSmemBytes": 55296,
+        "staticSmemBytes": 1024,
+        "registersPerThread": 178,
+        "localBytesPerThread": 0,
+        "occupancyApiMaxBlocksPerSM": 1,
+        "order": "single",
+        "samplesUs": [
+          275.9680033,
+          278.2016039,
+          277.9583931,
+          277.6479959,
+          277.6544094,
+          277.404809,
+          277.3535967,
+          277.193594,
+          277.2991896,
+          276.7616034,
+          277.2288084,
+          277.6096106,
+          277.5039911,
+          277.305603,
+          277.3184061,
+          276.979208
+        ],
+        "medianUs": 277.3360014,
+        "madUs": 0.2207995
+      }
+    },
+    {
+      "evidenceId": "ev_q4_mtp_rmsnorm_rtx_pro_5000_72gb_cc120_drv13020_20261215T170002_16",
+      "kind": "cuda_event_kernel",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_pro_5000_72gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "pressureBytes": 0,
+        "launchesPerSample": 10,
+        "kernel": "q4_mtp_rmsnorm",
+        "shape": [
+          256,
+          2048
+        ],
+        "grid": [
+          1,
+          256,
+          1
+        ],
+        "threads": 256,
+        "dynamicSmemBytes": 0,
+        "staticSmemBytes": 48,
+        "registersPerThread": 40,
+        "localBytesPerThread": 0,
+        "occupancyApiMaxBlocksPerSM": 6,
+        "order": "single",
+        "samplesUs": [
+          2.9696001,
+          3.0368,
+          2.9408,
+          2.9152,
+          2.9568,
+          3.7632,
+          3.0624,
+          3.5872001,
+          2.9312,
+          2.8704001,
+          2.8704001,
+          3.0528,
+          2.8672,
+          2.8128,
+          2.9088,
+          2.8896
+        ],
+        "medianUs": 2.936,
+        "madUs": 0.0655999
+      }
+    },
+    {
+      "evidenceId": "ev_q4_mtp_fuse_hc_rtx_pro_5000_72gb_cc120_drv13020_20261215T170002_17",
+      "kind": "cuda_event_kernel",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_pro_5000_72gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "pressureBytes": 0,
+        "launchesPerSample": 10,
+        "kernel": "q4_mtp_fuse_hc",
+        "shape": [
+          256,
+          4,
+          2048
+        ],
+        "grid": [
+          8,
+          1024,
+          1
+        ],
+        "threads": 256,
+        "dynamicSmemBytes": 0,
+        "staticSmemBytes": 0,
+        "registersPerThread": 12,
+        "localBytesPerThread": 0,
+        "occupancyApiMaxBlocksPerSM": 6,
+        "order": "single",
+        "samplesUs": [
+          9.0112001,
+          9.1487996,
+          8.9727998,
+          8.9599997,
+          9.0944,
+          8.9599997,
+          9.0048,
+          8.9919999,
+          8.9663997,
+          9.0879999,
+          8.9535996,
+          9.1136001,
+          8.9088,
+          8.9248002,
+          9.1136001,
+          9.0911999
+        ],
+        "medianUs": 8.9983999,
+        "madUs": 0.0592
+      }
+    },
+    {
+      "evidenceId": "ev_q4_mtp_embed_f32_rtx_pro_5000_72gb_cc120_drv13020_20261215T170002_18",
+      "kind": "cuda_event_kernel",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_pro_5000_72gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "pressureBytes": 0,
+        "launchesPerSample": 10,
+        "kernel": "q4_mtp_embed_f32",
+        "shape": [
+          256,
+          2048
+        ],
+        "grid": [
+          8,
+          256,
+          1
+        ],
+        "threads": 256,
+        "dynamicSmemBytes": 0,
+        "staticSmemBytes": 0,
+        "registersPerThread": 14,
+        "localBytesPerThread": 0,
+        "occupancyApiMaxBlocksPerSM": 6,
+        "order": "single",
+        "samplesUs": [
+          3.0719999,
+          2.8704001,
+          2.8416,
+          2.8287999,
+          3.0848,
+          2.9503999,
+          3.5360001,
+          2.9216001,
+          2.8991999,
+          2.9088,
+          2.8608,
+          3.4623999,
+          3.008,
+          3.0495999,
+          2.8864,
+          2.8864
+        ],
+        "medianUs": 2.9152001,
+        "madUs": 0.0640001
+      }
+    },
+    {
+      "evidenceId": "ev_ink2_quant_mxfp8_b_rtx_pro_5000_72gb_cc120_drv13020_20261215T170002_19",
+      "kind": "cuda_event_kernel",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_pro_5000_72gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "pressureBytes": 0,
+        "launchesPerSample": 10,
+        "kernel": "ink2_quant_mxfp8_b",
+        "shape": [
+          1024,
+          2304
+        ],
+        "grid": [
+          1024,
+          18,
+          1
+        ],
+        "threads": 32,
+        "dynamicSmemBytes": 0,
+        "staticSmemBytes": 0,
+        "registersPerThread": 17,
+        "localBytesPerThread": 0,
+        "occupancyApiMaxBlocksPerSM": 24,
+        "order": "single",
+        "samplesUs": [
+          9.984,
+          10.1728,
+          9.9487998,
+          10.2016002,
+          9.8751999,
+          10.2559999,
+          10.0319996,
+          10.0064002,
+          10.0768,
+          10.0543998,
+          9.9776,
+          9.9711999,
+          9.9968001,
+          10.1056002,
+          9.9296004,
+          10.0768
+        ],
+        "medianUs": 10.0191999,
+        "madUs": 0.0576001
+      }
+    },
+    {
+      "evidenceId": "ev_ink2_quant_q8_16_2t_b_rtx_pro_5000_72gb_cc120_drv13020_20261215T170002_20",
+      "kind": "cuda_event_kernel",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_pro_5000_72gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "pressureBytes": 0,
+        "launchesPerSample": 10,
+        "kernel": "ink2_quant_q8_16_2t_b",
+        "shape": [
+          1024,
+          2304
+        ],
+        "grid": [
+          36,
+          1024,
+          1
+        ],
+        "threads": 32,
+        "dynamicSmemBytes": 0,
+        "staticSmemBytes": 0,
+        "registersPerThread": 22,
+        "localBytesPerThread": 0,
+        "occupancyApiMaxBlocksPerSM": 24,
+        "order": "single",
+        "samplesUs": [
+          36.4544004,
+          38.0288005,
+          36.5855992,
+          37.2927994,
+          37.0175987,
+          37.1327996,
+          36.928001,
+          36.8416011,
+          36.9120002,
+          36.7199987,
+          36.8959993,
+          36.9856,
+          36.8416011,
+          36.9215995,
+          36.6975993,
+          36.8319988
+        ],
+        "medianUs": 36.9039997,
+        "madUs": 0.0975996
+      }
+    },
+    {
+      "evidenceId": "ev_D2D_rtx_pro_5000_72gb_cc120_drv13020_20261215T170002_21",
+      "kind": "cuda_event_copy",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_pro_5000_72gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "copy": "D2D",
+        "bytes": 268435456,
+        "samplesUs": [
+          505.3120255,
+          493.9840138,
+          490.9119904,
+          489.823997,
+          486.5599871,
+          485.8880043,
+          486.5280092,
+          486.4319861,
+          486.6560102,
+          485.0560129,
+          487.2640073,
+          485.3760004,
+          485.5040014,
+          484.8960042,
+          483.6800098,
+          482.8799963
+        ],
+        "medianUs": 486.4799976,
+        "madUs": 1.263991,
+        "payloadGBps": 551.7914,
+        "readPlusWriteGBps": 1103.5827
+      }
+    },
+    {
+      "evidenceId": "ev_H2D_rtx_pro_5000_72gb_cc120_drv13020_20261215T170002_22",
+      "kind": "cuda_event_copy",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_pro_5000_72gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "copy": "H2D",
+        "bytes": 67108864,
+        "samplesUs": [
+          2342.6239491,
+          2336.6398811,
+          2338.1121159,
+          2336.6398811,
+          2336.2560272,
+          2337.6638889,
+          2335.8080387,
+          2335.6800079,
+          2335.6161118,
+          2335.711956,
+          2339.936018,
+          2335.6800079,
+          2335.4239464,
+          2336.0319138,
+          2327.0719051,
+          2326.1759281
+        ],
+        "medianUs": 2335.9199763,
+        "madUs": 0.6079673,
+        "payloadGBps": 28.7291
+      }
+    },
+    {
+      "evidenceId": "ev_D2H_rtx_pro_5000_72gb_cc120_drv13020_20261215T170002_23",
+      "kind": "cuda_event_copy",
+      "status": "measured",
+      "scope": {
+        "skuId": "rtx_pro_5000_72gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "copy": "D2H",
+        "bytes": 67108864,
+        "samplesUs": [
+          2351.7439365,
+          2351.6480923,
+          2351.8400192,
+          2351.6480923,
+          2351.8719673,
+          2345.5679417,
+          2345.2160358,
+          2351.6159058,
+          2352.8320789,
+          2351.5200615,
+          2344.6719646,
+          2343.8720703,
+          2344.0001011,
+          2344.5119858,
+          2343.5199261,
+          2346.9119072
+        ],
+        "medianUs": 2349.2159843,
+        "madUs": 3.1360388,
+        "payloadGBps": 28.5665
+      }
+    }
+  ],
+  "method": {
+    "warmupLaunches": 12,
+    "abbaRounds": 8,
+    "copyWarmup": 3,
+    "discardedPasses": 1,
+    "timer": "CUDA events, microseconds per launch",
+    "observedDramBytes": null
+  }
+}

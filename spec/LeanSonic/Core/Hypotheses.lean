@@ -71,6 +71,42 @@ def rtxPro5000D2dEstimate : BandwidthEstimate :=
     medianMBps := 1117200
     status := .active }
 
+/-- NVIDIA RTX PRO 5000 72GB Blackwell, Driver API 13020. Prediction for a
+    256 MiB D2D copy in decimal MB/s, counting both read and write. -/
+def rtxPro5000D2dEstimate20261215 : BandwidthEstimate :=
+  { hypothesisId := "hyp_pro_5000_d2d_256mib_20261215"
+    evidenceId := "ev_D2D_rtx_pro_5000_72gb_cc120_drv13020_20261215T170002_21"
+    skuId := "rtx_pro_5000_72gb_cc120"
+    medianMBps := 1103583
+    status := .active }
+
+/-- NVIDIA RTX PRO 4500 Blackwell, Driver API 13020. Prediction for a
+    256 MiB D2D copy in decimal MB/s, counting both read and write. -/
+def rtxPro4500D2dEstimate20261215 : BandwidthEstimate :=
+  { hypothesisId := "hyp_pro_4500_d2d_256mib_20261215"
+    evidenceId := "ev_D2D_rtx_pro_4500_32gb_cc120_drv13020_20261215T170007_21"
+    skuId := "rtx_pro_4500_32gb_cc120"
+    medianMBps := 728209
+    status := .active }
+
+/-- NVIDIA GeForce RTX 5070 Ti, Driver API 13020. Prediction for a
+    256 MiB D2D copy in decimal MB/s, counting both read and write. -/
+def rtx5070TiD2dEstimate20261215 : BandwidthEstimate :=
+  { hypothesisId := "hyp_5070_ti_d2d_256mib_20261215"
+    evidenceId := "ev_D2D_rtx_5070_ti_16gb_cc120_drv13020_20261215T155110_21"
+    skuId := "rtx_5070_ti_16gb_cc120"
+    medianMBps := 771047
+    status := .active }
+
+/-- NVIDIA GeForce RTX 5060 Ti, Driver API 13020. Prediction for a
+    256 MiB D2D copy in decimal MB/s, counting both read and write. -/
+def rtx5060TiD2dEstimate20261215 : BandwidthEstimate :=
+  { hypothesisId := "hyp_5060_ti_d2d_256mib_20261215"
+    evidenceId := "ev_D2D_rtx_5060_ti_16gb_cc120_drv13020_20261215T155115_21"
+    skuId := "rtx_5060_ti_16gb_cc120"
+    medianMBps := 385958
+    status := .active }
+
 /-- Structured empirical ABBA speedup evidence record (`v3.0.1` Evidence-backed Theorem bridge):
     captures exact integer basis-point throughput deltas (`gainBps = round(pct * 100)`),
     ABBA win counts, `0-ULP` parity, zero extra device VRAM, and `compute-sanitizer` status. -/
