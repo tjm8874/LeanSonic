@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "date_utc": "2026-12-15",
+  "issues": [919, 920],
+  "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+  "arch": "sm_120a",
+  "driver": "595.99.02",
+  "model": "Qwen4-35B-A3B NVFP4 PresetB-Q6Q8",
+  "issue_919": {
+    "verdict": "ADOPTED",
+    "default_mode": "OverlapWriteSha",
+    "prompt_len": 65536,
+    "kv_mode": "fp16",
+    "rounds": 6,
+    "reps_per_round": 2,
+    "parity_0ulp": true,
+    "cross_restore_910_exact": true,
+    "memcheck_padding_65536_errors": 0,
+    "unsaturated_a_vs_b": {
+      "wall_med_ms": [1246.35, 732.25],
+      "wall_delta_pct": -41.25,
+      "fg_itl_p95_ms": [1365.22, 779.76],
+      "fg_itl_p95_delta_pct": -42.88,
+      "write_ms": [623.5, 629.1],
+      "sha_ms": [527.9, 544.4],
+      "join_wait_ms": 14.3,
+      "cpu_ticks_delta_pct": 2.91,
+      "rss_delta_mib": 0.0,
+      "vram_delta_bytes": 0,
+      "abba_wins": 6
+    },
+    "saturated_c_vs_b": {
+      "wall_med_ms": [2333.27, 2263.01],
+      "wall_delta_pct": -3.01,
+      "fg_itl_p95_ms": [2919.97, 2886.92],
+      "fg_itl_p95_delta_pct": -1.13,
+      "cpu_ticks_delta_pct": -0.91,
+      "abba_wins": 6
+    }
+  },
+  "issue_920": {
+    "verdict": "ADOPTED_ARM_B",
+    "default_mode": "BatchedCertHeadOnly",
+    "kv_mode": "int8",
+    "dflash2": true,
+    "gen_tokens": 256,
+    "rounds": 6,
+    "max_m": 64,
+    "parity_0ulp": true,
+    "memcheck_padding_65536_errors": 0,
+    "c4": {
+      "a_vs_b_head": {"tok_s": [479.11, 496.19], "delta_pct": 3.57, "itl_p95_delta_pct": -3.67, "graphs": 0, "vram_delta_bytes": 0, "abba_wins": 6},
+      "a_vs_c_graph": {"tok_s": [478.61, 480.39], "delta_pct": 0.37, "itl_p95_delta_pct": -0.50, "graphs": 4, "vram_delta_bytes": 0, "abba_wins": 6},
+      "a_vs_d_both": {"tok_s": [478.53, 497.25], "delta_pct": 3.91, "itl_p95_delta_pct": -4.20, "graphs": 4, "vram_delta_bytes": 0, "abba_wins": 6}
+    },
+    "c16": {
+      "a_vs_b_head": {"tok_s": [665.85, 718.76], "delta_pct": 7.95, "itl_p95_delta_pct": -7.44, "graphs": 0, "vram_delta_bytes": 0, "abba_wins": 6},
+      "a_vs_c_graph": {"tok_s": [664.72, 665.98], "delta_pct": 0.19, "itl_p95_delta_pct": -0.13, "graphs": 4, "vram_delta_bytes": 0, "abba_wins": 6},
+      "a_vs_d_both": {"tok_s": [664.63, 717.88], "delta_pct": 8.01, "itl_p95_delta_pct": -7.55, "graphs": 4, "vram_delta_bytes": 0, "abba_wins": 6}
+    }
+  }
+}

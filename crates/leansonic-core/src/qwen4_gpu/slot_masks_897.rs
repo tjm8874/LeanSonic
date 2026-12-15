@@ -36,6 +36,10 @@ pub(super) struct Q4SlotMaskBank {
     /// `#911` arm selector: `0 = Arm A (baseline)`, `1 = Arm B (per-step finishing only)`,
     /// `2 = Arm C (deferred single batched LM head, default if ABBA passes)`.
     pub(super) suffix_lm_head_mode_911: u8,
+    /// `#920` uniform `forbid_thinking` arm selector:
+    /// `0 = Arm A (baseline per-slot eager)`, `1 = Arm B (batched CertHead only, default per #920 ABBA)`,
+    /// `2 = Arm C (keyed CUDA Graph only)`, `3 = Arm D (batched CertHead + keyed Graph)`.
+    pub(super) uniform_think_mode_920: u8,
 }
 
 impl Q4SlotMaskBank {
@@ -46,8 +50,21 @@ impl Q4SlotMaskBank {
             d_allow_bitsets: core::array::from_fn(|_| None),
             suffix_tail_buf_911: None,
             suffix_lm_head_mode_911: 2,
+            uniform_think_mode_920: 1,
         }
     }
+}
+
+/// Wave-level slot-mask equivalence class for `#920` (`verify_batch_slots` & `enqueue_batch_slots_lm_head`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BatchSlotMaskClass920 {
+    /// Every slot in the wave has `forbid_thinking == false` and `allow_active == false` (`forbid_id = -1`).
+    UniformUnmasked,
+    /// Every slot in the wave has `forbid_thinking == true` and `allow_active == false`
+    /// (`forbid_id = QWEN_TOK_THINK_OPEN as i32`).
+    UniformForbidThink,
+    /// Mixed `forbid_thinking` values or at least one active `AllowBitset` (must stay per-slot eager).
+    HeterogeneousOrBitset,
 }
 
 /// Per-step LM head action for `forward_batch_decode_slots_impl` (`#911`).
@@ -188,6 +205,67 @@ impl Qwen4GpuEngine {
             .any(|&sl| self.slot_forbid_thinking(sl) || self.slot_allow_bitset_active(sl))
     }
 
+    /// Selects `#920` uniform `forbid_thinking` arm (`0=A`, `1=B`, `2=C`, `3=D`).
+    pub fn set_uniform_forbid_think_mode_920(&mut self, mode: u8) {
+        self.slot_masks.uniform_think_mode_920 = mode.min(3);
+    }
+
+    #[inline]
+    pub fn uniform_forbid_think_mode_920(&self) -> u8 {
+        self.slot_masks.uniform_think_mode_920
+    }
+
+    #[cfg(test)]
+    pub(super) fn reset_verify_graphs_for_test_920(&mut self) {
+        if let Some(vs) = self.ms_verify_snap.as_mut() {
+            vs.verify_graphs.clear();
+            vs.graph_failed = false;
+            vs.forbid_graph_failed = false;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn verify_graph_stats_920(&self) -> (usize, bool, bool, usize) {
+        let max_m = self.cert_head.as_ref().map_or(0, |ch| ch.max_m());
+        match self.ms_verify_snap.as_ref() {
+            Some(vs) => (
+                vs.verify_graphs.len(),
+                vs.graph_failed,
+                vs.forbid_graph_failed,
+                max_m,
+            ),
+            None => (0, false, false, max_m),
+        }
+    }
+
+    /// Classifies participating physical `slots` strictly into `UniformUnmasked`,
+    /// `UniformForbidThink`, or `HeterogeneousOrBitset` (`#920`).
+    #[inline]
+    pub(super) fn classify_batch_slot_masks_920(&self, slots: &[usize]) -> BatchSlotMaskClass920 {
+        if slots.is_empty() {
+            return BatchSlotMaskClass920::UniformUnmasked;
+        }
+        let mut all_unmasked = true;
+        let mut all_forbid_think = true;
+        for &sl in slots {
+            if self.slot_allow_bitset_active(sl) {
+                return BatchSlotMaskClass920::HeterogeneousOrBitset;
+            }
+            if self.slot_forbid_thinking(sl) {
+                all_unmasked = false;
+            } else {
+                all_forbid_think = false;
+            }
+        }
+        if all_unmasked {
+            BatchSlotMaskClass920::UniformUnmasked
+        } else if all_forbid_think {
+            BatchSlotMaskClass920::UniformForbidThink
+        } else {
+            BatchSlotMaskClass920::HeterogeneousOrBitset
+        }
+    }
+
     /// Swaps slot `0`'s active mask state with `slot`'s stored mask state when `swap_slot_state`
     /// temporarily promotes a non-zero slot into slot `0` for `C = 1` solo decode/spec (`#897`).
     /// Preserves single-slot CUDA Graphs whenever both slots share identical unmasked state.
@@ -285,9 +363,9 @@ impl Qwen4GpuEngine {
     ) -> Result<bool, String> {
         let c = slots.len();
         let b = c * m_per;
-        let any_masked = self.any_slot_mask_active(slots);
+        let mask_class = self.classify_batch_slot_masks_920(slots);
 
-        if !any_masked {
+        if mask_class == BatchSlotMaskClass920::UniformUnmasked {
             if (b > 1 || allow_c1_cert) && !self.certified_rounding {
                 if let (Some(ch), DenseWeight::Bf16(w_buf)) = (&self.cert_head, &self.lm_head) {
                     let lim = cert_chunk_lim.min(ch.max_m());
@@ -307,6 +385,35 @@ impl Qwen4GpuEngine {
                 }
             }
             return Ok(false);
+        }
+
+        // Issue #920 (Arms B & D): when EVERY participating slot in a greedy BF16-head wave
+        // shares the exact same `forbid_thinking=true` and `allow_bitset=None`, batch all `B`
+        // rows through `CertHead::enqueue_greedy(..., QWEN_TOK_THINK_OPEN)` chunked by `max_m`.
+        let uniform_batched_head_on = matches!(self.slot_masks.uniform_think_mode_920, 1 | 3);
+        if mask_class == BatchSlotMaskClass920::UniformForbidThink
+            && uniform_batched_head_on
+            && self.sampling_temp == 0.0
+            && (b > 1 || allow_c1_cert)
+            && !self.certified_rounding
+        {
+            if let (Some(ch), DenseWeight::Bf16(w_buf)) = (&self.cert_head, &self.lm_head) {
+                let lim = cert_chunk_lim.min(ch.max_m());
+                let forbid_id = crate::qwen_bpe::QWEN_TOK_THINK_OPEN as i32;
+                for off in (0..b).step_by(lim) {
+                    let m_chunk = (b - off).min(lim);
+                    ch.enqueue_greedy(
+                        &self.ctx,
+                        self.ctx.compute_stream,
+                        w_buf.ptr,
+                        pf_x + (off * Q4_D * 4) as u64,
+                        m_chunk,
+                        argmax_c4 + (off * 4) as u64,
+                        forbid_id,
+                    )?;
+                }
+                return Ok(true);
+            }
         }
 
         // Masked / mixed-slot path: strictly isolate each slot `slots[si]`'s `m_per` rows!
@@ -1140,5 +1247,297 @@ mod tests {
             prompt.len(),
             (mb / ma - 1.0) * 100.0
         );
+    }
+
+    /// Exhaustive CPU classification test for Issue `#920` (`BatchSlotMaskClass920`):
+    /// Enumerates all `4^C` `(forbid_thinking, allow_active)` states for `C = 2..=6` and asserts
+    /// `UniformUnmasked` and `UniformForbidThink` NEVER admit heterogeneous or bitset-active slots.
+    #[test]
+    fn classify_batch_slot_masks_920_exhaustive_and_key_separation() {
+        for c in 2usize..=6 {
+            let total = 1usize << (2 * c);
+            let mut n_unmasked = 0usize;
+            let mut n_forbid = 0usize;
+            for mask in 0..total {
+                let mut bank = Q4SlotMaskBank::new();
+                let mut all_f0 = true;
+                let mut all_f1 = true;
+                let mut any_bs = false;
+                for s in 0..c {
+                    let st = (mask >> (2 * s)) & 3;
+                    let f = (st & 1) != 0;
+                    let bs = (st & 2) != 0;
+                    bank.forbid_thinking[s] = f;
+                    bank.allow_active[s] = bs;
+                    all_f0 &= !f;
+                    all_f1 &= f;
+                    any_bs |= bs;
+                }
+                let cls = if any_bs {
+                    BatchSlotMaskClass920::HeterogeneousOrBitset
+                } else if all_f0 {
+                    BatchSlotMaskClass920::UniformUnmasked
+                } else if all_f1 {
+                    BatchSlotMaskClass920::UniformForbidThink
+                } else {
+                    BatchSlotMaskClass920::HeterogeneousOrBitset
+                };
+                match cls {
+                    BatchSlotMaskClass920::UniformUnmasked => {
+                        n_unmasked += 1;
+                        assert!((0..c).all(|s| !bank.forbid_thinking[s] && !bank.allow_active[s]));
+                    }
+                    BatchSlotMaskClass920::UniformForbidThink => {
+                        n_forbid += 1;
+                        assert!((0..c).all(|s| bank.forbid_thinking[s] && !bank.allow_active[s]));
+                    }
+                    BatchSlotMaskClass920::HeterogeneousOrBitset => {
+                        assert!(
+                            (0..c).any(|s| bank.allow_active[s])
+                                || ((0..c).any(|s| bank.forbid_thinking[s])
+                                    && (0..c).any(|s| !bank.forbid_thinking[s]))
+                        );
+                    }
+                }
+            }
+            assert_eq!(n_unmasked, 1);
+            assert_eq!(n_forbid, 1);
+        }
+    }
+
+    /// Gate 3 + Gate 4 Blackwell GPU 4-arm (`A` baseline, `B` batched CertHead, `C` keyed Graph,
+    /// `D` both) ABBA + alternating `Unmasked -> AllForbid -> Mixed -> AllForbid -> Unmasked`
+    /// `0-ULP` parity audit for Issue `#920` (`C=4` & `C=16`, `512`-tok distinct prompts, `256`-tok
+    /// gen, `INT8 KV`, `DFlash 2 spec=7`, `6` rounds).
+    #[test]
+    #[ignore = "requires Blackwell GPU + Qwen4 NVFP4 + DFlash2 via Q4_TEST_WEIGHTS_DIR & Q4_TEST_DFLASH2_DIR"]
+    fn q4_uniform_forbid_think_graph_and_head_abba_920() {
+        use crate::qwen_bpe::{QwenBpeTokenizer, QWEN_TOK_THINK_OPEN};
+        use std::path::Path;
+        use std::time::Instant;
+
+        let dir = std::env::var("Q4_TEST_WEIGHTS_DIR").expect("Q4_TEST_WEIGHTS_DIR");
+        let df2_dir = std::env::var("Q4_TEST_DFLASH2_DIR").expect("Q4_TEST_DFLASH2_DIR");
+        let c_slots: usize = std::env::var("Q4_920_C")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(16);
+        let gen_toks: usize = std::env::var("Q4_920_GEN")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(256);
+        let rounds: usize = std::env::var("Q4_920_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let tok_path = {
+            let direct = Path::new(&dir).join("tokenizer.json");
+            if direct.exists() {
+                direct
+            } else {
+                Path::new(&dir).join("tokenizer-compat/tokenizer.json")
+            }
+        };
+        let tok = QwenBpeTokenizer::load_from_file(&tok_path).expect("tok");
+
+        let topics = [
+            "Rust lock-free ring buffer memory ordering",
+            "Blackwell sm_120a NVFP4 Tensor Core scheduling",
+            "PostgreSQL MVCC and B-tree index compaction",
+            "Linux io_uring O_DIRECT NVMe queue depth",
+            "Lean 4 formal verification of overflow bounds",
+            "Transformer PagedAttention and KV cache tiling",
+            "HTTP/3 QUIC congestion control BBRv2",
+            "Compiler SSA register allocation graph coloring",
+        ];
+        let prompts: Vec<Vec<u32>> = (0..c_slots)
+            .map(|i| {
+                let mut text = format!(
+                    "<|im_start|>system\nYou are a concise engineer.<|im_end|>\n<|im_start|>user\nRequest #{i}: "
+                );
+                let mut rep = 0usize;
+                while text.len() < 512 * 4 {
+                    text.push_str(&format!(
+                        "Detail {rep}: Explain {} with concrete metrics and Rust examples. ",
+                        topics[(i + rep * 3) % topics.len()]
+                    ));
+                    rep += 1;
+                }
+                text.push_str("<|im_end|>\n<|im_start|>assistant\n");
+                let mut ids = tok.encode(&text);
+                if ids.len() > 512 {
+                    ids.truncate(512);
+                }
+                ids
+            })
+            .collect();
+
+        let mut eng = Qwen4GpuEngine::load_from_dir(Path::new(&dir), 4096).expect("load Q4");
+        eng.init_slots(c_slots.max(4)).expect("init_slots");
+        assert!(
+            eng.load_dflash2(Some(Path::new(&df2_dir)))
+                .expect("load_dflash2"),
+            "DFlash2 must load"
+        );
+        let kv_lbl = eng.kv_mode_label().to_string();
+        let all_slots: Vec<usize> = (0..c_slots).collect();
+
+        let run_batch = |eng: &mut Qwen4GpuEngine,
+                         arm: u8,
+                         forbid_flags: &[bool],
+                         gen: usize|
+         -> (Vec<Vec<u32>>, f64, f64) {
+            eng.set_uniform_forbid_think_mode_920(arm);
+            let mut cur = vec![0u32; c_slots];
+            for (si, &sl) in all_slots.iter().enumerate() {
+                eng.clear_slot_masks(sl);
+                eng.reset_slot(sl).unwrap();
+                eng.set_slot_forbid_thinking(sl, forbid_flags[si]);
+                cur[si] = eng.prefill_slot_chunk(sl, &prompts[si], true).unwrap();
+            }
+            let mut out: Vec<Vec<u32>> = cur.iter().map(|&t| vec![t]).collect();
+            let mut itls = Vec::new();
+            let mut total_gen = 0usize;
+            eng.ctx.sync_compute().unwrap();
+            let t0 = Instant::now();
+            while out.iter().any(|v| v.len() < gen) {
+                let tw = Instant::now();
+                let res = eng
+                    .spec_decode_batch_slots_with_histories(&all_slots, &cur, None, 7)
+                    .expect("spec_decode_batch_slots");
+                let dt_ms = tw.elapsed().as_secs_f64() * 1e3;
+                let mut step_em = 0usize;
+                for (si, (em, _, _)) in res.into_iter().enumerate() {
+                    for nt in em {
+                        if forbid_flags[si] {
+                            assert_ne!(
+                                nt, QWEN_TOK_THINK_OPEN,
+                                "forbid_thinking slot {si} emitted <think> under arm={arm}!"
+                            );
+                        }
+                        if out[si].len() < gen {
+                            out[si].push(nt);
+                            cur[si] = nt;
+                            step_em += 1;
+                            total_gen += 1;
+                        }
+                    }
+                }
+                if step_em > 0 {
+                    itls.push(dt_ms / ((step_em as f64) / (c_slots as f64)).max(1.0));
+                }
+            }
+            eng.ctx.sync_compute().unwrap();
+            let tps = total_gen as f64 / t0.elapsed().as_secs_f64();
+            itls.sort_by(|x, y| x.total_cmp(y));
+            let itl_p95 = itls[((itls.len() as f64) * 0.95).ceil() as usize - 1];
+            (out, tps, itl_p95)
+        };
+
+        // 1. Alternating state-machine 0-ULP parity test:
+        //    Unmasked -> AllForbid -> Mixed -> AllForbid -> Unmasked (same shape, zero cross-replay!)
+        let all_false = vec![false; c_slots];
+        let all_true = vec![true; c_slots];
+        let mut mixed = vec![false; c_slots];
+        mixed[0] = true;
+        if c_slots > 2 {
+            mixed[2] = true;
+        }
+        let (ref_unmasked, _, _) = run_batch(&mut eng, 0, &all_false, 48);
+        let (ref_all_forbid, _, _) = run_batch(&mut eng, 0, &all_true, 48);
+        let (ref_mixed, _, _) = run_batch(&mut eng, 0, &mixed, 48);
+
+        for (step_name, flags, expected) in [
+            ("Unmasked_1", &all_false, &ref_unmasked),
+            ("AllForbid_1", &all_true, &ref_all_forbid),
+            ("Mixed", &mixed, &ref_mixed),
+            ("AllForbid_2", &all_true, &ref_all_forbid),
+            ("Unmasked_2", &all_false, &ref_unmasked),
+        ] {
+            let (got, _, _) = run_batch(&mut eng, 3, flags, 48);
+            assert_eq!(
+                &got, expected,
+                "#920 Arm D parity mismatch on alternating phase {step_name}!"
+            );
+        }
+        for &(lbl, arm) in &[("B", 1u8), ("C", 2u8), ("D", 3u8)] {
+            let (got, _, _) = run_batch(&mut eng, arm, &all_true, 48);
+            assert_eq!(got, ref_all_forbid, "#920 Arm {lbl} != Arm A (0-ULP)");
+        }
+        // Check independent C=1 Solo parity for slot 0 under forbid_thinking=true
+        eng.clear_slot_masks(0);
+        eng.reset().unwrap();
+        eng.set_slot_forbid_thinking(0, true);
+        let mut s0_cur = eng.forward_prefill(&prompts[0], true).unwrap();
+        let mut s0_solo = vec![s0_cur];
+        for _ in 1..48 {
+            s0_cur = eng.forward_token(s0_cur, true).unwrap();
+            s0_solo.push(s0_cur);
+        }
+        assert_eq!(
+            ref_all_forbid[0], s0_solo,
+            "#920 AllForbid slot 0 must match independent C=1 Solo 0-ULP!"
+        );
+        println!(
+            "[920-PARITY PASS] C={c_slots} kv={kv_lbl} | alternating Unmasked/AllForbid/Mixed + A==B==C==D==Solo 0-ULP PASS"
+        );
+
+        let med = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|x, y| x.total_cmp(y));
+            v[v.len() / 2]
+        };
+        let vram_used = |e: &Qwen4GpuEngine| -> usize {
+            e.ctx
+                .mem_info()
+                .map(|(f, t)| t.saturating_sub(f))
+                .unwrap_or(0)
+        };
+
+        // Warmup graphs across all arms and record baseline VRAM
+        let vram_base = vram_used(&eng);
+
+        for &(cand_name, cand_arm) in &[("B_head", 1u8), ("C_graph", 2u8), ("D_both", 3u8)] {
+            // Isolate each candidate's graph cache so C_graph never reuses D_both's batched graph!
+            eng.reset_verify_graphs_for_test_920();
+            let _ = run_batch(&mut eng, 0, &all_true, 48);
+            let _ = run_batch(&mut eng, cand_arm, &all_true, 48);
+            let (g_len, g_fail, fg_fail, ch_max_m) = eng.verify_graph_stats_920();
+            let (mut a_tps, mut b_tps) = (Vec::new(), Vec::new());
+            let (mut a_itl, mut b_itl) = (Vec::new(), Vec::new());
+            let mut wins = 0usize;
+            for r in 0..rounds {
+                let ((oa, ta, ia), (ob, tb, ib)) = if r % 2 == 0 {
+                    (
+                        run_batch(&mut eng, 0, &all_true, gen_toks),
+                        run_batch(&mut eng, cand_arm, &all_true, gen_toks),
+                    )
+                } else {
+                    let rb = run_batch(&mut eng, cand_arm, &all_true, gen_toks);
+                    let ra = run_batch(&mut eng, 0, &all_true, gen_toks);
+                    (ra, rb)
+                };
+                assert_eq!(oa, ob, "0-ULP mismatch in ABBA {cand_name} round={r}");
+                if tb > ta {
+                    wins += 1;
+                }
+                a_tps.push(ta);
+                b_tps.push(tb);
+                a_itl.push(ia);
+                b_itl.push(ib);
+            }
+            let ma = med(&mut a_tps);
+            let mb = med(&mut b_tps);
+            let mia = med(&mut a_itl);
+            let mib = med(&mut b_itl);
+            let vram_d = vram_used(&eng) as isize - vram_base as isize;
+            println!(
+                "[920-ABBA A_vs_{cand_name} C={c_slots} kv={kv_lbl} gen={gen_toks} graphs={g_len} gfail={g_fail} fgfail={fg_fail} max_m={ch_max_m}] \
+                 tok_s_med: {ma:.2} -> {mb:.2} ({:+.2}%, {wins}/{rounds}) | \
+                 itl_p95: {mia:.2} -> {mib:.2} ms ({:+.2}%) | vram_d={vram_d}B",
+                (mb / ma - 1.0) * 100.0,
+                (mib - mia) / mia * 100.0,
+            );
+        }
+        eng.set_uniform_forbid_think_mode_920(1);
     }
 }

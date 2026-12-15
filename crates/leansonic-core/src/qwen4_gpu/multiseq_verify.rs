@@ -687,6 +687,7 @@ impl Qwen4GpuEngine {
             qsa_idx_q_b: DeviceBuf::alloc_zeroed(&self.ctx, max_b * 4 * 128 * 4)?,
             verify_graphs: std::collections::HashMap::new(),
             graph_failed: false,
+            forbid_graph_failed: false,
             commit_stream,
             ev_verify_done,
             ev_commit_done,
@@ -1144,31 +1145,53 @@ impl Qwen4GpuEngine {
             }
         }
 
-        // 2. Bucketed CUDA Graph Replay or Capture for `(c, m_per, any_sparse, pfx_owner, pfx_len)` (`B = C * M <= 256`)
-        let any_masked = self.any_slot_mask_active(slots);
+        // 2. Bucketed CUDA Graph Replay or Capture for `(c, m_per, any_sparse, pfx_owner, pfx_len, graph_forbid_id)` (`B = C * M <= 256`, `#920`)
+        let mask_class = self.classify_batch_slot_masks_920(slots);
+        let uniform_graph_on = matches!(self.uniform_forbid_think_mode_920(), 2 | 3);
+        let graph_forbid_opt: Option<i32> = match mask_class {
+            slot_masks_897::BatchSlotMaskClass920::UniformUnmasked => Some(-1),
+            slot_masks_897::BatchSlotMaskClass920::UniformForbidThink
+                if uniform_graph_on
+                    && self.sampling_temp == 0.0
+                    && !self.certified_rounding
+                    && self.cert_head.is_some()
+                    && matches!(self.lm_head, DenseWeight::Bf16(_)) =>
+            {
+                Some(crate::qwen_bpe::QWEN_TOK_THINK_OPEN as i32)
+            }
+            _ => None,
+        };
         let pfx_info = self.shared_prefix_for_slots(slots);
         let (pfx_owner, pfx_len) = pfx_info.unwrap_or((0, 0));
-        let bucket_key = (c, m_per, any_sparse, pfx_owner, pfx_len);
-        let graph_hit = !any_masked
-            && self
-                .ms_verify_snap
-                .as_ref()
-                .and_then(|v| v.verify_graphs.get(&bucket_key))
-                .is_some();
+        let bucket_key_opt =
+            graph_forbid_opt.map(|fid| (c, m_per, any_sparse, pfx_owner, pfx_len, fid));
+        let graph_hit = bucket_key_opt
+            .and_then(|bk| {
+                self.ms_verify_snap
+                    .as_ref()
+                    .and_then(|v| v.verify_graphs.get(&bk))
+            })
+            .is_some();
         if graph_hit {
+            let bk = bucket_key_opt.unwrap();
             self.ms_verify_snap
                 .as_ref()
                 .unwrap()
                 .verify_graphs
-                .get(&bucket_key)
+                .get(&bk)
                 .unwrap()
                 .replay()?;
         } else {
-            let can_cap = !any_masked
-                && self
-                    .ms_verify_snap
-                    .as_ref()
-                    .is_some_and(|v| !v.graph_failed && v.verify_graphs.len() < 16);
+            let can_cap = bucket_key_opt.is_some_and(|bk| {
+                self.ms_verify_snap.as_ref().is_some_and(|v| {
+                    let failed = if bk.5 >= 0 {
+                        v.forbid_graph_failed
+                    } else {
+                        v.graph_failed
+                    };
+                    !failed && v.verify_graphs.len() < 16
+                })
+            });
             let run_body = || -> Result<(), String> {
                 self.launch_pf_embed_hc4_rows(pf_tok_ids, pf_hc, b)?;
 
@@ -2381,6 +2404,7 @@ impl Qwen4GpuEngine {
                 Ok(())
             };
             if can_cap {
+                let bk = bucket_key_opt.unwrap();
                 self.ctx.sync_compute()?;
                 let cap_res = CapturedGraphExec::capture(&self.ctx, |_| run_body());
                 match cap_res {
@@ -2390,11 +2414,16 @@ impl Qwen4GpuEngine {
                             .as_mut()
                             .unwrap()
                             .verify_graphs
-                            .insert(bucket_key, g);
+                            .insert(bk, g);
                     }
                     Err(_) => {
                         run_body()?;
-                        self.ms_verify_snap.as_mut().unwrap().graph_failed = true;
+                        let vs = self.ms_verify_snap.as_mut().unwrap();
+                        if bk.5 >= 0 {
+                            vs.forbid_graph_failed = true;
+                        } else {
+                            vs.graph_failed = true;
+                        }
                     }
                 }
             } else {

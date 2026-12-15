@@ -6574,4 +6574,291 @@ mod qwen4_668_tests {
         }
         let _ = std::fs::remove_dir_all(&disk_dir);
     }
+
+    /// Gate 3 + Gate 4 real Blackwell GPU + local ext4 NVMe benchmark for Issue `#919`:
+    /// Compares Arm A (`SerialInline`), Arm B (`OverlapWriteSha`), and Arm C (`SerialWorkerSha`)
+    /// on 64K FP16 KV `C=4` (slots 0..2 real foreground decode + slot 3 evicting, `6` rounds x
+    /// `2` evictions), measuring eviction wall median, real foreground token-interval p95, CPU
+    /// ticks, RSS delta, VRAM delta, `0-ULP` parity, and `#910` cross-restore parity.
+    #[test]
+    #[ignore = "requires Blackwell GPU + local ext4 NVMe + Q4_TEST_WEIGHTS_DIR"]
+    fn bench_evict_overlap_write_sha_919() {
+        use leansonic_core::nvme_prefix_cache::{
+            DiskEvictOverlapMode, DiskRestorePipelineMode, StreamingDiskParkStore,
+            MAX_EVICT_STAGING_BYTES,
+        };
+        use leansonic_core::sha256::Sha256Backend;
+        use leansonic_core::sticky_slot::{GdnRestQuantMode, PromptParkKey};
+        use std::path::Path;
+        use std::time::Instant;
+
+        let dir = std::env::var("Q4_TEST_WEIGHTS_DIR").expect("Q4_TEST_WEIGHTS_DIR");
+        let disk_dir = std::env::var("Q4_919_DISK_DIR")
+            .unwrap_or_else(|_| "/models/leansonic-work-522/tmp_disk_evict_919".to_string());
+        let prompt_len: usize = std::env::var("Q4_919_LEN")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(65_536);
+        let rounds: usize = std::env::var("Q4_919_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let reps: usize = std::env::var("Q4_919_REPS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(2);
+        let _ = std::fs::remove_dir_all(&disk_dir);
+
+        let max_ctx = (prompt_len + 512).div_ceil(256) * 256;
+        let mut gpu = Qwen4GpuEngine::load_from_dir(Path::new(&dir), max_ctx).expect("load Q4");
+        gpu.init_slots(4).expect("init_slots(4)");
+        let kv_label = gpu.kv_mode_label().to_string();
+        let gdn_mode = GdnRestQuantMode::ExactFp32;
+
+        let p_evict: Vec<u32> = (0..prompt_len)
+            .map(|i| 1000 + ((i * 41 + 13) % 30000) as u32)
+            .collect();
+        let p_fg: Vec<Vec<u32>> = (0..3)
+            .map(|s| {
+                (0..256)
+                    .map(|i| 2000 + ((s * 700 + i * 19 + 5) % 30000) as u32)
+                    .collect()
+            })
+            .collect();
+
+        let mut seed_fg = Vec::with_capacity(3);
+        let mut fg_init_toks = [0u32; 3];
+        for s in 0..3 {
+            gpu.reset_slot(s).unwrap();
+            fg_init_toks[s] = gpu.prefill_slot_chunk(s, &p_fg[s], true).unwrap();
+            seed_fg.push(gpu.park_slot_snapshot(s, gdn_mode).unwrap());
+        }
+        gpu.reset_slot(3).unwrap();
+        let _ = gpu.prefill_slot_chunk(3, &p_evict, false).unwrap();
+        let seed_s3 = gpu.park_slot_snapshot(3, gdn_mode).unwrap();
+
+        let mut store = StreamingDiskParkStore::open_checked(
+            &disk_dir,
+            8 * 1024 * 1024 * 1024,
+            MAX_EVICT_STAGING_BYTES,
+            100,
+            false,
+        )
+        .unwrap();
+        store.set_sha256_backend(Sha256Backend::Auto);
+        store.set_restore_pipeline_mode(DiskRestorePipelineMode::PipelinedRead1Sha3);
+        let key = PromptParkKey::from_tokens_with_loop("qwen4", &kv_label, &p_evict, "", 1);
+
+        let read_vm_rss_kib = || -> u64 {
+            std::fs::read_to_string("/proc/self/status")
+                .unwrap_or_default()
+                .lines()
+                .find(|l| l.starts_with("VmRSS:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0)
+        };
+        let read_cpu_ticks = || -> u64 {
+            let s = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+            let after = s.rfind(')').map(|i| &s[i + 2..]).unwrap_or("");
+            let f: Vec<&str> = after.split_whitespace().collect();
+            let ut: u64 = f.get(11).and_then(|x| x.parse().ok()).unwrap_or(0);
+            let st: u64 = f.get(12).and_then(|x| x.parse().ok()).unwrap_or(0);
+            ut + st
+        };
+        let vram_used_bytes = |e: &Qwen4GpuEngine| -> usize {
+            e.ctx
+                .mem_info()
+                .map(|(free, total)| total.saturating_sub(free))
+                .unwrap_or(0)
+        };
+
+        struct EvSample919 {
+            wall_ms: f64,
+            fg_itl_ms: f64,
+            write_ms: f64,
+            sha_ms: f64,
+            join_ms: f64,
+            sync_ms: f64,
+            cpu_ticks: u64,
+            rss_delta_mib: f64,
+            vram_delta_bytes: isize,
+            footer: String,
+            fg_toks: [u32; 3],
+        }
+
+        let mut run_one = |mode: DiskEvictOverlapMode| -> EvSample919 {
+            store.set_evict_overlap_mode(mode);
+            for (si, snap_fg) in seed_fg.iter().enumerate().take(3) {
+                gpu.restore_slot_snapshot(si, snap_fg, gdn_mode).unwrap();
+            }
+            gpu.restore_slot_snapshot(3, &seed_s3, gdn_mode).unwrap();
+            let mut cur_fg = fg_init_toks;
+            let out0 = gpu.forward_batch_decode_slots(&[0, 1, 2], &cur_fg).unwrap();
+            cur_fg.copy_from_slice(&out0);
+            let t_fg_prev = Instant::now();
+
+            let rss0 = read_vm_rss_kib();
+            let mut rss_max = rss0;
+            let vram0 = vram_used_bytes(&gpu);
+            let ct0 = read_cpu_ticks();
+            let t_ev = Instant::now();
+            let rcpt = gpu
+                .stream_park_slot_to_disk(
+                    3,
+                    gdn_mode,
+                    &mut store,
+                    key.clone(),
+                    p_evict.clone(),
+                    |_| {
+                        rss_max = rss_max.max(read_vm_rss_kib());
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            let wall_ms = t_ev.elapsed().as_secs_f64() * 1e3;
+            let ct1 = read_cpu_ticks();
+            rss_max = rss_max.max(read_vm_rss_kib());
+            let vram1 = vram_used_bytes(&gpu);
+
+            let out1 = gpu.forward_batch_decode_slots(&[0, 1, 2], &cur_fg).unwrap();
+            let fg_itl_ms = t_fg_prev.elapsed().as_secs_f64() * 1e3;
+            cur_fg.copy_from_slice(&out1);
+            let tm = store.last_evict_timings();
+            EvSample919 {
+                wall_ms,
+                fg_itl_ms,
+                write_ms: tm.write_ms,
+                sha_ms: tm.sha_ms,
+                join_ms: tm.join_wait_ms,
+                sync_ms: tm.sync_rename_ms,
+                cpu_ticks: ct1.saturating_sub(ct0),
+                rss_delta_mib: (rss_max.saturating_sub(rss0) as f64) / 1024.0,
+                vram_delta_bytes: vram1 as isize - vram0 as isize,
+                footer: rcpt.payload_sha256,
+                fg_toks: cur_fg,
+            }
+        };
+
+        // Warmup + cross-arm byte/footer/foreground 0-ULP parity
+        let wa = run_one(DiskEvictOverlapMode::SerialInline);
+        let wb = run_one(DiskEvictOverlapMode::OverlapWriteSha);
+        let wc = run_one(DiskEvictOverlapMode::SerialWorkerSha);
+        assert_eq!(wb.footer, wa.footer, "Arm B footer != Arm A!");
+        assert_eq!(wc.footer, wa.footer, "Arm C footer != Arm A!");
+        assert_eq!(wb.fg_toks, wa.fg_toks, "Arm B foreground != Arm A!");
+        assert_eq!(wc.fg_toks, wa.fg_toks, "Arm C foreground != Arm A!");
+
+        let med = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|x, y| x.total_cmp(y));
+            v[v.len() / 2]
+        };
+        let p95 = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|x, y| x.total_cmp(y));
+            let idx = ((v.len() as f64) * 0.95).ceil() as usize;
+            v[idx.saturating_sub(1).min(v.len() - 1)]
+        };
+
+        for &(cmp_name, base_mode) in &[
+            ("A_vs_B", DiskEvictOverlapMode::SerialInline),
+            ("C_vs_B", DiskEvictOverlapMode::SerialWorkerSha),
+        ] {
+            let (mut wa_v, mut wb_v) = (Vec::new(), Vec::new());
+            let (mut ia_v, mut ib_v) = (Vec::new(), Vec::new());
+            let (mut wra, mut wrb) = (Vec::new(), Vec::new());
+            let (mut sha, mut shb) = (Vec::new(), Vec::new());
+            let (mut jnb, mut syb) = (Vec::new(), Vec::new());
+            let (mut cta, mut ctb) = (Vec::new(), Vec::new());
+            let (mut rsa, mut rsb) = (Vec::new(), Vec::new());
+            let mut max_vd: isize = 0;
+            let mut wins_wall = 0usize;
+            for r in 0..rounds {
+                let mut rw0 = Vec::new();
+                let mut rw1 = Vec::new();
+                for _ in 0..reps {
+                    let (s0, s1) = if r % 2 == 0 {
+                        (
+                            run_one(base_mode),
+                            run_one(DiskEvictOverlapMode::OverlapWriteSha),
+                        )
+                    } else {
+                        let s1 = run_one(DiskEvictOverlapMode::OverlapWriteSha);
+                        let s0 = run_one(base_mode);
+                        (s0, s1)
+                    };
+                    assert_eq!(s0.footer, s1.footer);
+                    assert_eq!(s0.fg_toks, s1.fg_toks);
+                    rw0.push(s0.wall_ms);
+                    rw1.push(s1.wall_ms);
+                    wa_v.push(s0.wall_ms);
+                    wb_v.push(s1.wall_ms);
+                    ia_v.push(s0.fg_itl_ms);
+                    ib_v.push(s1.fg_itl_ms);
+                    wra.push(s0.write_ms);
+                    wrb.push(s1.write_ms);
+                    sha.push(s0.sha_ms);
+                    shb.push(s1.sha_ms);
+                    jnb.push(s1.join_ms);
+                    syb.push(s1.sync_ms);
+                    cta.push(s0.cpu_ticks as f64);
+                    ctb.push(s1.cpu_ticks as f64);
+                    rsa.push(s0.rss_delta_mib);
+                    rsb.push(s1.rss_delta_mib);
+                    max_vd = max_vd.max(s1.vram_delta_bytes);
+                }
+                if med(&mut rw1) < med(&mut rw0) {
+                    wins_wall += 1;
+                }
+            }
+            let mw0 = med(&mut wa_v);
+            let mw1 = med(&mut wb_v);
+            let pi0 = p95(&mut ia_v);
+            let pi1 = p95(&mut ib_v);
+            let mc0 = med(&mut cta);
+            let mc1 = med(&mut ctb);
+            println!(
+                "[919-EVICT {cmp_name} kv={kv_label} len={prompt_len} n={}] \
+                 wall_med: {mw0:.2} -> {mw1:.2} ms ({:+.2}%, {wins_wall}/{rounds}) | \
+                 fg_itl_p95: {pi0:.2} -> {pi1:.2} ms ({:+.2}%) | \
+                 write={:.1}->{:.1}ms sha={:.1}->{:.1}ms join_wait={:.1}ms sync={:.1}ms | \
+                 cpu_ticks={mc0:.0}->{mc1:.0} ({:+.2}%) rss_d={:.1}->{:.1}MiB vram_d={max_vd}B",
+                rounds * reps,
+                (mw1 - mw0) / mw0 * 100.0,
+                (pi1 - pi0) / pi0 * 100.0,
+                med(&mut wra),
+                med(&mut wrb),
+                med(&mut sha),
+                med(&mut shb),
+                med(&mut jnb),
+                med(&mut syb),
+                if mc0 > 0.0 {
+                    (mc1 - mc0) / mc0 * 100.0
+                } else {
+                    0.0
+                },
+                med(&mut rsa),
+                med(&mut rsb),
+            );
+        }
+        // Cross-restore `#910` check on the latest Arm B file (after `run_one` borrow ends):
+        let _ = run_one(DiskEvictOverlapMode::OverlapWriteSha);
+        let mut p_evict_plus1 = p_evict.clone();
+        p_evict_plus1.push(42);
+        let restored = store
+            .restore_longest_prefix_respelled_matching(
+                "qwen4",
+                &kv_label,
+                &p_evict_plus1,
+                "",
+                1,
+                None,
+                |_| true,
+            )
+            .unwrap()
+            .expect("#910 cross-restore of #919 evicted file must hit!");
+        assert_eq!(restored.0, prompt_len);
+        assert_eq!(restored.1.kv_bytes, seed_s3.kv_bytes);
+        assert_eq!(restored.1.recurrent_bytes, seed_s3.recurrent_bytes);
+        let _ = std::fs::remove_dir_all(&disk_dir);
+    }
 }
