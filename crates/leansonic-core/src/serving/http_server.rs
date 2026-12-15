@@ -242,6 +242,7 @@ fn handle_http_connection(
     leases: &SlotLeaseManager,
     vram_ctrl: &crate::elastic_slot_pool::BPauseController,
     salt: &SaltAdmissionController,
+    written_calls: &std::sync::Mutex<WrittenToolCallCache>,
     default_model: &str,
     backend: &dyn ServingBackend,
 ) {
@@ -402,7 +403,7 @@ fn handle_http_connection(
         }
         ("POST", "/v1/chat/completions") | ("POST", "/v1/completions") => {
             let is_chat = path == "/v1/chat/completions";
-            let req = match parse_openai_generation_request(&body, default_model) {
+            let mut req = match parse_openai_generation_request(&body, default_model) {
                 Ok(r) => r,
                 Err(msg) => {
                     let err = format!(
@@ -413,6 +414,11 @@ fn handle_http_connection(
                     return;
                 }
             };
+            if is_chat && !req.message_tool_calls.is_empty() {
+                if let Ok(mut wc) = written_calls.lock() {
+                    wc.apply_to_request(&mut req);
+                }
+            }
 
             let session_id = header_session_id.or_else(|| extract_json_session_id(&body));
             let prompt_tokens_est = tokenize_prompt(&req.prompt).len().max(1);
@@ -604,6 +610,16 @@ fn handle_http_connection(
 
                 match gen_res {
                     Ok(out) if !write_failed => {
+                        if is_chat && out.text.contains("<tool_call>") {
+                            if let Ok(mut wc) = written_calls.lock() {
+                                let parsed = parse_qwen4_xml_tool_calls(&out.text);
+                                let cids: Vec<String> = (0..parsed.len())
+                                    .map(|idx| format!("{req_id}-tc{idx}"))
+                                    .collect();
+                                let cid_refs: Vec<&str> = cids.iter().map(String::as_str).collect();
+                                wc.record_from_qwen4_output(&cid_refs, &out.text);
+                            }
+                        }
                         let terminal_burst = build_terminal_sse_burst(
                             &mut guard,
                             is_chat,
@@ -661,6 +677,16 @@ fn handle_http_connection(
                     }
                 };
                 let escaped_text = json_escape(&out.text);
+                if is_chat && out.text.contains("<tool_call>") {
+                    if let Ok(mut wc) = written_calls.lock() {
+                        let parsed = parse_qwen4_xml_tool_calls(&out.text);
+                        let cids: Vec<String> = (0..parsed.len())
+                            .map(|idx| format!("{req_id}-tc{idx}"))
+                            .collect();
+                        let cid_refs: Vec<&str> = cids.iter().map(String::as_str).collect();
+                        wc.record_from_qwen4_output(&cid_refs, &out.text);
+                    }
+                }
                 let reasoning_kv = if out.reasoning_content.is_empty() {
                     String::new()
                 } else {
@@ -771,6 +797,7 @@ pub fn serve_openai_http_with_listener_backend_and_admission(
     let vram_ctrl = Arc::new(crate::elastic_slot_pool::BPauseController::new(
         default_pool,
     ));
+    let written_calls = Arc::new(std::sync::Mutex::new(WrittenToolCallCache::default()));
     for incoming in listener.incoming() {
         if shutdown.load(Ordering::Acquire) {
             break;
@@ -782,6 +809,7 @@ pub fn serve_openai_http_with_listener_backend_and_admission(
             let leases_ref = Arc::clone(&leases);
             let vram_ref = Arc::clone(&vram_ctrl);
             let salt_ref = Arc::clone(&salt);
+            let written_ref = Arc::clone(&written_calls);
             let model_ref = default_model.clone();
             let backend_ref = Arc::clone(&backend);
             thread::spawn(move || {
@@ -790,6 +818,7 @@ pub fn serve_openai_http_with_listener_backend_and_admission(
                     &leases_ref,
                     &vram_ref,
                     &salt_ref,
+                    &written_ref,
                     &model_ref,
                     backend_ref.as_ref(),
                 );

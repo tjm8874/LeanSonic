@@ -1443,3 +1443,93 @@ fn red_green_930_939_nested_object_arg_id_does_not_shadow_top_level_call_id() {
         "{\"tool_call_id\":\"A\"}"
     );
 }
+
+#[test]
+fn red_green_943_written_tool_call_cache_exact_match_lru_and_fail_closed() {
+    // 1. Canonical-only model output MUST NOT allocate any cache entries (0 B overhead).
+    let mut cache = WrittenToolCallCache::new(2);
+    let canonical_xml = "<tool_call>\n<function=ping>\n<parameter=host>\nlocalhost\n</parameter>\n<parameter=count>\n3\n</parameter>\n</function>\n</tool_call>";
+    assert_eq!(
+        cache.record_from_qwen4_output(&["call_canon"], canonical_xml),
+        0
+    );
+    assert!(cache.is_empty());
+
+    // 2. Non-canonical Pythonic / formatted spellings (True, False, None, +420, 1.50, pretty JSON)
+    //    MUST be recorded and restored on exact (call_id, fn_name, canonical_args) match.
+    let respelled_xml = "<tool_call>\n<function=run_job>\n\
+        <parameter=verbose>\nTrue\n</parameter>\n\
+        <parameter=dry_run>\nFalse\n</parameter>\n\
+        <parameter=opt>\nNone\n</parameter>\n\
+        <parameter=port>\n+420\n</parameter>\n\
+        <parameter=timeout>\n1.50\n</parameter>\n\
+        <parameter=cfg>\n{\"a\": 1, \"b\": 2}\n</parameter>\n\
+        <parameter=label>\nprod\n</parameter>\n\
+        </function>\n</tool_call>";
+    assert_eq!(
+        cache.record_from_qwen4_output(&["call_1"], respelled_xml),
+        1
+    );
+    assert_eq!(cache.len(), 1);
+
+    let turn2_exact = r#"{
+        "messages": [
+            {"role": "user", "content": "Run job"},
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {
+                    "name": "run_job",
+                    "arguments": "{\"verbose\":true,\"dry_run\":false,\"opt\":null,\"port\":420,\"timeout\":1.5,\"cfg\":{\"a\":1,\"b\":2},\"label\":\"prod\"}"
+                }}
+            ]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "ok"}
+        ]
+    }"#;
+    let mut req_exact = parse_openai_generation_request(turn2_exact, "qwen4-35b-a3b").unwrap();
+    assert_eq!(cache.apply_to_request(&mut req_exact), 1);
+    let tc = &req_exact.message_tool_calls[1][0];
+    assert_eq!(tc.resolved_param_text("verbose", "true"), "True");
+    assert_eq!(tc.resolved_param_text("dry_run", "false"), "False");
+    assert_eq!(tc.resolved_param_text("opt", "null"), "None");
+    assert_eq!(tc.resolved_param_text("port", "420"), "+420");
+    assert_eq!(tc.resolved_param_text("timeout", "1.5"), "1.50");
+    assert_eq!(
+        tc.resolved_param_text("cfg", "{\"a\":1,\"b\":2}"),
+        "{\"a\": 1, \"b\": 2}"
+    );
+    assert_eq!(tc.resolved_param_text("label", "prod"), "prod");
+
+    // 3. Client-edited argument MUST miss and fail closed to canonical JSON rendering.
+    let turn2_edited = turn2_exact.replace("\\\"verbose\\\":true", "\\\"verbose\\\":false");
+    assert_ne!(turn2_edited, turn2_exact);
+    let mut req_edited = parse_openai_generation_request(&turn2_edited, "qwen4-35b-a3b").unwrap();
+    assert_eq!(cache.apply_to_request(&mut req_edited), 0);
+    let tc_ed = &req_edited.message_tool_calls[1][0];
+    assert!(tc_ed.written_params.is_empty());
+    assert_eq!(tc_ed.resolved_param_text("verbose", "false"), "false");
+
+    // 4. Different call_id or function name MUST miss (fail closed).
+    let turn2_other_id = turn2_exact.replace("call_1", "call_other");
+    let mut req_other = parse_openai_generation_request(&turn2_other_id, "qwen4-35b-a3b").unwrap();
+    assert_eq!(cache.apply_to_request(&mut req_other), 0);
+
+    // 5. Bounded LRU capacity (`cap = 2`): inserting 2 more entries evicts LRU without exceeding cap.
+    assert!(cache.record(
+        "call_2",
+        "f2",
+        "{\"x\":\"true\"}",
+        vec![("x".into(), "True".into())]
+    ));
+    assert_eq!(cache.len(), 2);
+    // Touch call_1 to make it MRU; inserting call_3 must evict call_2, keeping call_1 and call_3.
+    let mut req_touch = parse_openai_generation_request(turn2_exact, "qwen4-35b-a3b").unwrap();
+    assert_eq!(cache.apply_to_request(&mut req_touch), 1);
+    assert!(cache.record(
+        "call_3",
+        "f3",
+        "{\"y\":\"null\"}",
+        vec![("y".into(), "None".into())]
+    ));
+    assert_eq!(cache.len(), 2);
+    assert!(cache.lookup("call_2", "f2", "{\"x\":\"true\"}").is_none());
+    assert!(cache.lookup("call_3", "f3", "{\"y\":\"null\"}").is_some());
+}
