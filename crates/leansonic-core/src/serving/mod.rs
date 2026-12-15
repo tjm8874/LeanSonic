@@ -532,6 +532,9 @@ pub struct GenerationRequest {
     /// Parallel per-message structured OpenAI `tool_calls` arrays (`#802`).
     /// When non-empty, `message_tool_calls.len() == messages.len()`.
     pub message_tool_calls: Vec<Vec<ChatToolCall>>,
+    /// Parallel per-message optional OpenAI `"tool_call_id"` strings (`#930`).
+    /// When non-empty, `message_tool_call_ids.len() == messages.len()`.
+    pub message_tool_call_ids: Vec<Option<String>>,
     pub max_tokens: usize,
     pub stream: bool,
     pub reasoning_effort: Option<String>,
@@ -1419,6 +1422,140 @@ pub fn parse_tool_choice_field(body: &str) -> Result<Option<ToolChoice>, &'stati
     Err("invalid `tool_choice` value (expected string or {\"type\":\"function\",\"function\":{\"name\":\"...\"}})")
 }
 
+/// Checks whether all string slices in `ids` are non-empty and pairwise distinct
+/// (exact mirror of Lean 4 `LeanSonic.Proofs.allNonEmptyDistinct930`, Issue `#930`).
+fn all_non_empty_distinct_930<'a, I>(ids: I) -> bool
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut seen: Vec<&'a str> = Vec::new();
+    for id in ids {
+        if id.is_empty() || seen.contains(&id) {
+            return false;
+        }
+        seen.push(id);
+    }
+    true
+}
+
+fn align_parallel_tool_results_with_parts(
+    messages: &mut [(String, String)],
+    message_tool_calls: &mut [Vec<ChatToolCall>],
+    message_tool_call_ids: &mut [Option<String>],
+    mut parts: Option<&mut [String]>,
+) -> usize {
+    let n = messages.len();
+    if message_tool_calls.len() != n || message_tool_call_ids.len() != n {
+        return 0;
+    }
+    if let Some(ref p) = parts {
+        if p.len() != n {
+            return 0;
+        }
+    }
+
+    let mut aligned_groups = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        let is_assistant = messages[i].0.trim().eq_ignore_ascii_case("assistant");
+        let declared = &message_tool_calls[i];
+        if !is_assistant || declared.len() < 2 {
+            i += 1;
+            continue;
+        }
+
+        let run_start = i + 1;
+        let mut run_end = run_start;
+        while run_end < n && messages[run_end].0.trim().eq_ignore_ascii_case("tool") {
+            run_end += 1;
+        }
+        let run_len = run_end - run_start;
+        if run_len != declared.len() {
+            i = run_end;
+            continue;
+        }
+
+        let declared_ids: Vec<&str> = declared.iter().map(|tc| tc.id.as_str()).collect();
+        if !all_non_empty_distinct_930(declared_ids.iter().copied()) {
+            i = run_end;
+            continue;
+        }
+
+        let mut resp_ids: Vec<&str> = Vec::with_capacity(run_len);
+        let mut all_present = true;
+        for id_opt in &message_tool_call_ids[run_start..run_end] {
+            match id_opt.as_deref() {
+                Some(id) => resp_ids.push(id),
+                None => {
+                    all_present = false;
+                    break;
+                }
+            }
+        }
+        if !all_present || !all_non_empty_distinct_930(resp_ids.iter().copied()) {
+            i = run_end;
+            continue;
+        }
+
+        let mut perm: Vec<usize> = Vec::with_capacity(run_len);
+        let mut bijective = true;
+        for &decl_id in &declared_ids {
+            match resp_ids.iter().position(|&rid| rid == decl_id) {
+                Some(pos) => perm.push(pos),
+                None => {
+                    bijective = false;
+                    break;
+                }
+            }
+        }
+        if !bijective {
+            i = run_end;
+            continue;
+        }
+
+        let needs_reorder = perm.iter().enumerate().any(|(dst, &src)| dst != src);
+        if needs_reorder {
+            let orig_msgs: Vec<(String, String)> = messages[run_start..run_end].to_vec();
+            let orig_tcs: Vec<Vec<ChatToolCall>> = message_tool_calls[run_start..run_end].to_vec();
+            let orig_ids: Vec<Option<String>> = message_tool_call_ids[run_start..run_end].to_vec();
+            for (dst, &src) in perm.iter().enumerate() {
+                messages[run_start + dst] = orig_msgs[src].clone();
+                message_tool_calls[run_start + dst] = orig_tcs[src].clone();
+                message_tool_call_ids[run_start + dst] = orig_ids[src].clone();
+            }
+            if let Some(ref mut p_slice) = parts {
+                let orig_parts: Vec<String> = p_slice[run_start..run_end].to_vec();
+                for (dst, &src) in perm.iter().enumerate() {
+                    p_slice[run_start + dst] = orig_parts[src].clone();
+                }
+            }
+            aligned_groups += 1;
+        }
+
+        i = run_end;
+    }
+    aligned_groups
+}
+
+/// Canonically aligns contiguous `role: "tool"` response runs following parallel assistant
+/// `tool_calls` (`len >= 2`) into declaration order (`#930`).
+///
+/// Exact runtime counterpart of Lean 4 `LeanSonic.Proofs.alignParallelToolGroup`:
+/// reorders ONLY when `declared_ids` and response `tool_call_id`s form a non-empty distinct
+/// bijection of equal length; otherwise fail-closed (preserves original order verbatim).
+pub fn align_parallel_tool_results(
+    messages: &mut [(String, String)],
+    message_tool_calls: &mut [Vec<ChatToolCall>],
+    message_tool_call_ids: &mut [Option<String>],
+) -> usize {
+    align_parallel_tool_results_with_parts(
+        messages,
+        message_tool_calls,
+        message_tool_call_ids,
+        None,
+    )
+}
+
 /// Extract concatenated prompt from OpenAI Chat Completions `"messages": [{"role":..,"content":..}]`
 /// or raw Completions `"prompt": "..."`.
 pub fn parse_openai_generation_request(
@@ -1477,6 +1614,7 @@ pub fn parse_openai_generation_request(
             prompt: raw_prompt,
             messages: Vec::new(),
             message_tool_calls: Vec::new(),
+            message_tool_call_ids: Vec::new(),
             max_tokens,
             stream,
             reasoning_effort,
@@ -1500,7 +1638,9 @@ pub fn parse_openai_generation_request(
     let mut parts = Vec::new();
     let mut messages = Vec::new();
     let mut message_tool_calls = Vec::new();
+    let mut message_tool_call_ids = Vec::new();
     let mut any_tool_calls = false;
+    let mut any_tool_call_ids = false;
     while cursor < msgs_slice.len() {
         let rest = &msgs_slice[cursor..];
         let trimmed = rest.trim_start();
@@ -1518,6 +1658,7 @@ pub fn parse_openai_generation_request(
                 let role = extract_json_string(obj, "role").unwrap_or_else(|| "user".to_string());
                 let content_opt = extract_json_string(obj, "content");
                 let tool_calls = parse_message_tool_calls(obj)?;
+                let tool_call_id = extract_json_string(obj, "tool_call_id");
                 if content_opt.is_some() || !tool_calls.is_empty() {
                     let content = content_opt.unwrap_or_default();
                     if !content.is_empty() {
@@ -1535,8 +1676,12 @@ pub fn parse_openai_generation_request(
                     if !tool_calls.is_empty() {
                         any_tool_calls = true;
                     }
+                    if tool_call_id.is_some() {
+                        any_tool_call_ids = true;
+                    }
                     messages.push((role, content));
                     message_tool_calls.push(tool_calls);
+                    message_tool_call_ids.push(tool_call_id);
                 }
                 cursor += obj.len();
                 continue;
@@ -1548,8 +1693,19 @@ pub fn parse_openai_generation_request(
     if messages.is_empty() {
         return Err("no string `content` or `tool_calls` entries found in `messages`");
     }
+    if any_tool_calls && any_tool_call_ids {
+        align_parallel_tool_results_with_parts(
+            &mut messages,
+            &mut message_tool_calls,
+            &mut message_tool_call_ids,
+            Some(&mut parts),
+        );
+    }
     if !any_tool_calls {
         message_tool_calls.clear();
+    }
+    if !any_tool_call_ids {
+        message_tool_call_ids.clear();
     }
 
     Ok(GenerationRequest {
@@ -1557,6 +1713,7 @@ pub fn parse_openai_generation_request(
         prompt: parts.join("\n"),
         messages,
         message_tool_calls,
+        message_tool_call_ids,
         max_tokens,
         stream,
         reasoning_effort,

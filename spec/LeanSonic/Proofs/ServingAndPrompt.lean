@@ -1956,4 +1956,307 @@ theorem uniform_forbid_think_key_separation_and_exact_920
   · simp [qwen4SlotTokenAllowed897, hiForbid, hiNoAllow, hjForbid, hjNoAllow]
   · simp [qwen4SlotTokenAllowed897, hiForbid, hiNoAllow]
 
+-- ============================================================================
+-- Issue #930: Parallel `tool_call_id` Canonical Alignment & Bijection Proofs
+-- ============================================================================
+
+/-- True iff every string in `xs` is non-empty and pairwise distinct (`#930`). -/
+def allNonEmptyDistinct930 : List String → Bool
+  | [] => true
+  | x :: rest => !x.isEmpty && !rest.contains x && allNonEmptyDistinct930 rest
+
+/-- Lookup the first response entry whose optional `tool_call_id` matches `targetId` (`#930`). -/
+def findToolResponseById930 {α : Type} (targetId : String) :
+    List (Option String × α) → Option (Option String × α)
+  | [] => none
+  | entry :: rest =>
+    if entry.1 == some targetId then some entry else findToolResponseById930 targetId rest
+
+/-- Reorder `responses` to match `declaredIds` declaration order; returns `none` if any
+    declared ID is absent from `responses` (`#930`). -/
+def reorderByDeclaredIds930 {α : Type} :
+    List String → List (Option String × α) → Option (List (Option String × α))
+  | [], _ => some []
+  | id :: restIds, responses =>
+    match findToolResponseById930 id responses with
+    | none => none
+    | some entry =>
+      match reorderByDeclaredIds930 restIds responses with
+      | none => none
+      | some restAligned => some (entry :: restAligned)
+
+/-- Extract non-missing `tool_call_id` strings from a contiguous `role: "tool"` group;
+    returns `none` if any entry lacks `tool_call_id` (`#930`). -/
+def extractAllToolCallIds930 {α : Type} : List (Option String × α) → Option (List String)
+  | [] => some []
+  | (none, _) :: _ => none
+  | (some id, _) :: rest =>
+    match extractAllToolCallIds930 rest with
+    | none => none
+    | some restIds => some (id :: restIds)
+
+/-- Pure SSOT canonical alignment for a contiguous `role: "tool"` response group following
+    an assistant message declaring `declaredIds` (`#930`, clean-room design).
+    Reorders `responses` into `declaredIds` declaration order ONLY when `declaredIds.length ≥ 2`,
+    `responses.length = declaredIds.length`, all declared and response IDs are non-empty and
+    pairwise distinct, and every declared ID resolves to a response; otherwise fail-closed
+    (preserves `responses` verbatim). -/
+def alignParallelToolGroup {α : Type}
+    (declaredIds : List String)
+    (responses : List (Option String × α)) : List (Option String × α) :=
+  if declaredIds.length < 2 || responses.length != declaredIds.length || !allNonEmptyDistinct930 declaredIds then
+    responses
+  else
+    match extractAllToolCallIds930 responses with
+    | none => responses
+    | some respIds =>
+      if !allNonEmptyDistinct930 respIds then
+        responses
+      else
+        match reorderByDeclaredIds930 declaredIds responses with
+        | none => responses
+        | some aligned => aligned
+
+private theorem findToolResponseById930_sound {α : Type}
+    (targetId : String) (responses : List (Option String × α)) (entry : Option String × α)
+    (h : findToolResponseById930 targetId responses = some entry) :
+    entry.1 = some targetId ∧ entry ∈ responses := by
+  induction responses with
+  | nil =>
+    simp [findToolResponseById930] at h
+  | cons hd tl ih =>
+    simp only [findToolResponseById930] at h
+    by_cases heq : hd.1 == some targetId
+    · simp [heq] at h
+      subst h
+      exact ⟨beq_iff_eq.mp heq, List.Mem.head _⟩
+    · simp [heq] at h
+      have ⟨hId, hMem⟩ := ih h
+      exact ⟨hId, List.Mem.tail _ hMem⟩
+
+private theorem reorderByDeclaredIds930_props {α : Type}
+    (declaredIds : List String) (responses aligned : List (Option String × α))
+    (h : reorderByDeclaredIds930 declaredIds responses = some aligned) :
+    aligned.length = declaredIds.length ∧
+    aligned.map Prod.fst = declaredIds.map some ∧
+    ∀ e, e ∈ aligned → e ∈ responses := by
+  induction declaredIds generalizing aligned with
+  | nil =>
+    simp [reorderByDeclaredIds930] at h
+    subst h
+    simp
+  | cons id restIds ih =>
+    simp only [reorderByDeclaredIds930] at h
+    cases hf : findToolResponseById930 id responses with
+    | none => simp [hf] at h
+    | some entry =>
+      simp only [hf] at h
+      cases hr : reorderByDeclaredIds930 restIds responses with
+      | none => simp [hr] at h
+      | some restAligned =>
+        simp only [hr, Option.some.injEq] at h
+        subst h
+        have ⟨hEntryId, hEntryMem⟩ := findToolResponseById930_sound id responses entry hf
+        have ⟨hLen, hMap, hSub⟩ := ih restAligned hr
+        refine ⟨by simp [hLen], by simp [hEntryId, hMap], ?_⟩
+        intro e he
+        cases he with
+        | head => exact hEntryMem
+        | tail _ hTail => exact hSub e hTail
+
+private theorem reorderByDeclaredIds930_skip_head {α : Type}
+    (ids : List String) (hdId : String) (hdVal : α) (rest : List (Option String × α))
+    (hNotIn : ids.contains hdId = false) :
+    reorderByDeclaredIds930 ids ((some hdId, hdVal) :: rest) =
+      reorderByDeclaredIds930 ids rest := by
+  induction ids with
+  | nil => rfl
+  | cons id restIds ih =>
+    have hNe : (hdId == id) = false ∧ restIds.contains hdId = false := by
+      simp only [List.contains_cons, Bool.or_eq_false_iff] at hNotIn
+      exact hNotIn
+    have hHeadNe : ((some hdId : Option String) == some id) = false := by
+      cases hEq : (some hdId == some id)
+      · rfl
+      · have hStr : hdId = id := Option.some.inj (beq_iff_eq.mp hEq)
+        subst hStr
+        simp at hNe
+    simp only [reorderByDeclaredIds930, findToolResponseById930, hHeadNe, Bool.false_eq_true, ↓reduceIte]
+    rw [ih hNe.2]
+
+private theorem reorderByDeclaredIds930_identity_when_aligned {α : Type}
+    (declaredIds : List String) (responses : List (Option String × α))
+    (hMap : responses.map Prod.fst = declaredIds.map some)
+    (hDist : allNonEmptyDistinct930 declaredIds = true) :
+    reorderByDeclaredIds930 declaredIds responses = some responses := by
+  induction declaredIds generalizing responses with
+  | nil =>
+    cases responses with
+    | nil => rfl
+    | cons _ _ => simp at hMap
+  | cons id restIds ih =>
+    cases responses with
+    | nil => simp at hMap
+    | cons hd tl =>
+      cases hd with
+      | mk hdIdOpt hdVal =>
+        simp only [List.map_cons, List.cons.injEq] at hMap
+        have ⟨hHeadId, hTailMap⟩ := hMap
+        subst hHeadId
+        simp only [allNonEmptyDistinct930, Bool.and_eq_true, Bool.not_eq_true'] at hDist
+        have hNotIn : restIds.contains id = false := hDist.1.2
+        have hRestDist : allNonEmptyDistinct930 restIds = true := hDist.2
+        simp only [reorderByDeclaredIds930, findToolResponseById930, beq_self_eq_true, ↓reduceIte]
+        rw [reorderByDeclaredIds930_skip_head restIds id hdVal tl hNotIn]
+        rw [ih tl hTailMap hRestDist]
+
+private theorem extractAllToolCallIds930_of_map_some {α : Type}
+    (declaredIds : List String) (responses : List (Option String × α))
+    (hMap : responses.map Prod.fst = declaredIds.map some) :
+    extractAllToolCallIds930 responses = some declaredIds := by
+  induction declaredIds generalizing responses with
+  | nil =>
+    cases responses with
+    | nil => rfl
+    | cons _ _ => simp at hMap
+  | cons id restIds ih =>
+    cases responses with
+    | nil => simp at hMap
+    | cons hd tl =>
+      cases hd with
+      | mk hdIdOpt hdVal =>
+        simp only [List.map_cons, List.cons.injEq] at hMap
+        have ⟨hHeadId, hTailMap⟩ := hMap
+        subst hHeadId
+        simp only [extractAllToolCallIds930, ih tl hTailMap]
+
+/-- **Theorem 1 (`align_parallel_tool_group_identity_930`, Issue #930 — Identity)**:
+    1. Any single-call or empty declaration (`declaredIds.length < 2`) leaves `responses` unchanged.
+    2. Any already-aligned response group (`responses.map Prod.fst = declaredIds.map some`)
+       returns `responses` identically. -/
+theorem align_parallel_tool_group_identity_930 {α : Type}
+    (declaredIds : List String) (responses : List (Option String × α)) :
+    (declaredIds.length < 2 → alignParallelToolGroup declaredIds responses = responses) ∧
+    (responses.map Prod.fst = declaredIds.map some →
+      alignParallelToolGroup declaredIds responses = responses) := by
+  refine ⟨?_, ?_⟩
+  · intro hLt
+    unfold alignParallelToolGroup
+    simp [hLt]
+  · intro hMap
+    unfold alignParallelToolGroup
+    by_cases hGuard : declaredIds.length < 2 ∨ responses.length ≠ declaredIds.length ∨
+        allNonEmptyDistinct930 declaredIds = false
+    · rcases hGuard with h1 | h2 | h3
+      · simp [h1]
+      · simp [h2]
+      · simp [h3]
+    · have hGe : ¬(declaredIds.length < 2) := fun h => hGuard (Or.inl h)
+      have hLen : responses.length = declaredIds.length :=
+        Classical.byContradiction fun h => hGuard (Or.inr (Or.inl h))
+      have hDist : allNonEmptyDistinct930 declaredIds = true := by
+        cases hd : allNonEmptyDistinct930 declaredIds
+        · exact False.elim (hGuard (Or.inr (Or.inr hd)))
+        · rfl
+      have hExt := extractAllToolCallIds930_of_map_some declaredIds responses hMap
+      have hReo := reorderByDeclaredIds930_identity_when_aligned declaredIds responses hMap hDist
+      simp [hGe, hLen, hDist, hExt, hReo]
+
+/-- **Theorem 2 (`align_parallel_tool_group_bijective_930`, Issue #930 — Bijection & Non-Destructive Alignment)**:
+    Whenever a parallel tool-call group (`declaredIds.length ≥ 2`, matching length, distinct
+    non-empty declared & response IDs) resolves every declared ID (`reorderByDeclaredIds930 = some aligned`),
+    `alignParallelToolGroup` produces `aligned` with:
+    - exact length preservation (`aligned.length = declaredIds.length = responses.length`),
+    - exact declaration-order `tool_call_id` match at every index `i`, and
+    - strict subset preservation (`∀ e ∈ aligned, e ∈ responses`, zero fabricated or dropped entries). -/
+theorem align_parallel_tool_group_bijective_930 {α : Type}
+    (declaredIds : List String) (responses aligned : List (Option String × α))
+    (respIds : List String)
+    (hGe : 2 ≤ declaredIds.length)
+    (hLen : responses.length = declaredIds.length)
+    (hDeclDist : allNonEmptyDistinct930 declaredIds = true)
+    (hExt : extractAllToolCallIds930 responses = some respIds)
+    (hRespDist : allNonEmptyDistinct930 respIds = true)
+    (hReo : reorderByDeclaredIds930 declaredIds responses = some aligned) :
+    alignParallelToolGroup declaredIds responses = aligned ∧
+    aligned.length = responses.length ∧
+    aligned.map Prod.fst = declaredIds.map some ∧
+    (∀ e, e ∈ aligned → e ∈ responses) := by
+  have hNotLt : ¬(declaredIds.length < 2) := by omega
+  have hEq : alignParallelToolGroup declaredIds responses = aligned := by
+    unfold alignParallelToolGroup
+    simp [hNotLt, hLen, hDeclDist, hExt, hRespDist, hReo]
+  have ⟨hALen, hAMap, hASub⟩ := reorderByDeclaredIds930_props declaredIds responses aligned hReo
+  exact ⟨hEq, by omega, hAMap, hASub⟩
+
+/-- **Theorem 3 (`align_parallel_tool_group_fail_closed_930`, Issue #930 — Fail-Closed Preservation)**:
+    Any invalid group — length mismatch, duplicate/empty declared IDs, missing `tool_call_id`,
+    duplicate/empty response IDs, or unknown/unmatched ID — preserves `responses` verbatim. -/
+theorem align_parallel_tool_group_fail_closed_930 {α : Type}
+    (declaredIds : List String) (responses : List (Option String × α)) :
+    (responses.length ≠ declaredIds.length →
+      alignParallelToolGroup declaredIds responses = responses) ∧
+    (allNonEmptyDistinct930 declaredIds = false →
+      alignParallelToolGroup declaredIds responses = responses) ∧
+    (extractAllToolCallIds930 responses = none →
+      alignParallelToolGroup declaredIds responses = responses) ∧
+    (∀ respIds, extractAllToolCallIds930 responses = some respIds →
+      allNonEmptyDistinct930 respIds = false →
+      alignParallelToolGroup declaredIds responses = responses) ∧
+    (reorderByDeclaredIds930 declaredIds responses = none →
+      alignParallelToolGroup declaredIds responses = responses) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · intro hNe; unfold alignParallelToolGroup; simp [hNe]
+  · intro hBad; unfold alignParallelToolGroup; simp [hBad]
+  · intro hNone
+    unfold alignParallelToolGroup
+    by_cases hG : (declaredIds.length < 2 || responses.length != declaredIds.length || !allNonEmptyDistinct930 declaredIds) = true
+    · simp [hG]
+    · simp [hG, hNone]
+  · intro respIds hExt hBad
+    unfold alignParallelToolGroup
+    by_cases hG : (declaredIds.length < 2 || responses.length != declaredIds.length || !allNonEmptyDistinct930 declaredIds) = true
+    · simp [hG]
+    · simp [hG, hExt, hBad]
+  · intro hNone
+    unfold alignParallelToolGroup
+    by_cases hG : (declaredIds.length < 2 || responses.length != declaredIds.length || !allNonEmptyDistinct930 declaredIds) = true
+    · simp [hG]
+    · simp only [hG, Bool.false_eq_true, ↓reduceIte]
+      cases hExt : extractAllToolCallIds930 responses with
+      | none => rfl
+      | some respIds =>
+        by_cases hR : (!allNonEmptyDistinct930 respIds) = true
+        · simp [hR]
+        · simp [hR, hNone]
+
+/-- Concrete differential golden check covering all 2-call & 3-call permutations plus fail-closed
+    edge cases (missing ID, duplicate ID, unknown ID, length mismatch, single call) (`#930`). -/
+theorem align_parallel_tool_group_permutations_930 :
+    let d2 := ["call_A", "call_B"]
+    let d3 := ["c1", "c2", "c3"]
+    let a := (some "call_A", "res_A")
+    let b := (some "call_B", "res_B")
+    let x1 := (some "c1", "r1")
+    let x2 := (some "c2", "r2")
+    let x3 := (some "c3", "r3")
+    -- Reversed 2-call aligns to declaration order
+    alignParallelToolGroup d2 [b, a] = [a, b] ∧
+    -- Forward 2-call unchanged
+    alignParallelToolGroup d2 [a, b] = [a, b] ∧
+    -- All 6 permutations of 3-call canonicalize identically
+    alignParallelToolGroup d3 [x1, x2, x3] = [x1, x2, x3] ∧
+    alignParallelToolGroup d3 [x1, x3, x2] = [x1, x2, x3] ∧
+    alignParallelToolGroup d3 [x2, x1, x3] = [x1, x2, x3] ∧
+    alignParallelToolGroup d3 [x2, x3, x1] = [x1, x2, x3] ∧
+    alignParallelToolGroup d3 [x3, x1, x2] = [x1, x2, x3] ∧
+    alignParallelToolGroup d3 [x3, x2, x1] = [x1, x2, x3] ∧
+    -- Fail-closed cases preserve original order verbatim
+    alignParallelToolGroup d2 [(none, "res_B"), a] = [(none, "res_B"), a] ∧
+    alignParallelToolGroup d2 [a, a] = [a, a] ∧
+    alignParallelToolGroup d2 [(some "call_X", "res_X"), a] = [(some "call_X", "res_X"), a] ∧
+    alignParallelToolGroup d2 [b] = [b] ∧
+    alignParallelToolGroup ["call_A"] [a] = [a] := by
+  refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
 end LeanSonic.Proofs

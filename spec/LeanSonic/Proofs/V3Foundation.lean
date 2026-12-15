@@ -1496,6 +1496,597 @@ theorem q4_suffix_928_planted_faults_rejected :
     adaptiveSuffixBurstK928Nat 16 4 15 1 32 = 15 := by
   decide
 
+-- ============================================================================
+-- #935: Universal `ir_*_exact` Equivalence Proofs for ALL 13 Remaining
+-- Layer 2 `LowRustIR` Functions (27/27 = 100% Layer 1 <-> Layer 2 Coverage)
+-- ============================================================================
+
+private theorem eval_irSm120CarveoutKiB_any (env : Env) (e : U64Expr) :
+    evalU64 env (irSm120CarveoutKiB e) = sm120CarveoutKiBTotal (evalU64 env e) := by
+  unfold irSm120CarveoutKiB sm120CarveoutKiBTotal
+  have h0 : Nat.min u64MaxNat 0 = 0 := by decide
+  have h8 : Nat.min u64MaxNat 8 = 8 := by decide
+  have h16 : Nat.min u64MaxNat 16 = 16 := by decide
+  have h32 : Nat.min u64MaxNat 32 = 32 := by decide
+  have h64 : Nat.min u64MaxNat 64 = 64 := by decide
+  have h100 : Nat.min u64MaxNat 100 = 100 := by decide
+  have h129 : Nat.min u64MaxNat 129 = 129 := by decide
+  have h8k : Nat.min u64MaxNat (8 * 1024) = 8 * 1024 := by decide
+  have h16k : Nat.min u64MaxNat (16 * 1024) = 16 * 1024 := by decide
+  have h32k : Nat.min u64MaxNat (32 * 1024) = 32 * 1024 := by decide
+  have h64k : Nat.min u64MaxNat (64 * 1024) = 64 * 1024 := by decide
+  have h100k : Nat.min u64MaxNat (100 * 1024) = 100 * 1024 := by decide
+  simp only [evalU64, evalBool, h0, h8, h16, h32, h64, h100, h129, h8k, h16k, h32k, h64k, h100k]
+  by_cases c0 : evalU64 env e = 0
+  · simp [c0]
+  · by_cases c8 : evalU64 env e ≤ 8 * 1024
+    · simp [c0, c8]
+    · by_cases c16 : evalU64 env e ≤ 16 * 1024
+      · simp [c0, c8, c16]
+      · by_cases c32 : evalU64 env e ≤ 32 * 1024
+        · simp [c0, c8, c16, c32]
+        · by_cases c64 : evalU64 env e ≤ 64 * 1024
+          · simp [c0, c8, c16, c32, c64]
+          · by_cases c100 : evalU64 env e ≤ 100 * 1024 <;> simp [c0, c8, c16, c32, c64, c100]
+
+/-- 1 & 2 (#935): Universal exactness for `check_rtx_pro_5000_kernel_ir` and `check_rtx_pro_4500_kernel_ir`. -/
+theorem ir_check_kernel_on_profile_exact
+    (prof : GpuHardwareProfile)
+    (hWarpPos : prof.warpSize > 0)
+    (hRegGranPos : prof.regAllocGranularity > 0)
+    (hWarpLe : prof.warpSize ≤ u64MaxNat)
+    (hRegGranLe : prof.regAllocGranularity ≤ u64MaxNat)
+    (hSysLe : prof.sysReservedSmemPerCtaBytes ≤ u64MaxNat)
+    (hCombLe : prof.combinedL1SmemKiB ≤ u64MaxNat)
+    (hMaxThLe : prof.maxThreadsPerCta ≤ u64MaxNat)
+    (hMaxCtaLe : prof.maxCtasPerSm ≤ u64MaxNat)
+    (hMaxRegLe : prof.maxRegsPerThread ≤ u64MaxNat)
+    (hMaxOptLe : prof.maxOptInSmemPerCtaBytes ≤ u64MaxNat)
+    (hMaxWLe : prof.maxWarpsPerSm ≤ u64MaxNat)
+    (hRegsSmLe : prof.regsPerSm ≤ u64MaxNat)
+    (threads rawRegs userSmem alignPad ctas cluster minL1 : Nat) :
+    let env : Env :=
+      { u64Val := fun s =>
+          if s == "threads_per_cta" then threads
+          else if s == "raw_regs" then rawRegs
+          else if s == "user_smem" then userSmem
+          else if s == "align_pad" then alignPad
+          else if s == "ctas_per_sm" then ctas
+          else if s == "cluster_ctas" then cluster
+          else if s == "min_l1_kib" then minL1
+          else 0
+        boolVal := fun _ => false }
+    evalBool env (irCheckKernelOnProfileExpr prof) =
+      checkKernelOnProfile prof threads rawRegs userSmem alignPad ctas cluster minL1 := by
+  have hWNe0 : (prof.warpSize == 0) = false := by
+    simp only [beq_eq_false_iff_ne]; omega
+  have hRGNe0 : (prof.regAllocGranularity == 0) = false := by
+    simp only [beq_eq_false_iff_ne]; omega
+  have h0 : Nat.min u64MaxNat 0 = 0 := by decide
+  have h1 : Nat.min u64MaxNat 1 = 1 := by decide
+  have h2 : Nat.min u64MaxNat 2 = 2 := by decide
+  simp only [irCheckKernelOnProfileExpr, checkKernelOnProfile, roundUp64, hRGNe0,
+    evalBool, evalU64, Env.bindU64, eval_irSm120CarveoutKiB_any,
+    Nat.min_eq_right hWarpLe, Nat.min_eq_right hRegGranLe, Nat.min_eq_right hSysLe,
+    Nat.min_eq_right hCombLe, Nat.min_eq_right hMaxThLe, Nat.min_eq_right hMaxCtaLe,
+    Nat.min_eq_right hMaxRegLe, Nat.min_eq_right hMaxOptLe, Nat.min_eq_right hMaxWLe,
+    Nat.min_eq_right hRegsSmLe, h0, h1, h2, hWNe0, Bool.false_eq_true, ↓reduceIte,
+    Bool.and_assoc]
+  rfl
+
+theorem ir_check_rtx_pro_5000_kernel_exact
+    (threads rawRegs userSmem alignPad ctas cluster minL1 : Nat) :
+    let env : Env :=
+      { u64Val := fun s =>
+          if s == "threads_per_cta" then threads
+          else if s == "raw_regs" then rawRegs
+          else if s == "user_smem" then userSmem
+          else if s == "align_pad" then alignPad
+          else if s == "ctas_per_sm" then ctas
+          else if s == "cluster_ctas" then cluster
+          else if s == "min_l1_kib" then minL1
+          else 0
+        boolVal := fun _ => false }
+    evalBool env (irCheckKernelOnProfileExpr rtxPro5000Cc120Drv13020) =
+      checkKernelOnProfile rtxPro5000Cc120Drv13020 threads rawRegs userSmem alignPad ctas cluster minL1 :=
+  ir_check_kernel_on_profile_exact rtxPro5000Cc120Drv13020
+    (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)
+    (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)
+    threads rawRegs userSmem alignPad ctas cluster minL1
+
+theorem ir_check_rtx_pro_4500_kernel_exact
+    (threads rawRegs userSmem alignPad ctas cluster minL1 : Nat) :
+    let env : Env :=
+      { u64Val := fun s =>
+          if s == "threads_per_cta" then threads
+          else if s == "raw_regs" then rawRegs
+          else if s == "user_smem" then userSmem
+          else if s == "align_pad" then alignPad
+          else if s == "ctas_per_sm" then ctas
+          else if s == "cluster_ctas" then cluster
+          else if s == "min_l1_kib" then minL1
+          else 0
+        boolVal := fun _ => false }
+    evalBool env (irCheckKernelOnProfileExpr rtxPro4500Cc120Drv13020) =
+      checkKernelOnProfile rtxPro4500Cc120Drv13020 threads rawRegs userSmem alignPad ctas cluster minL1 :=
+  ir_check_kernel_on_profile_exact rtxPro4500Cc120Drv13020
+    (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)
+    (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)
+    threads rawRegs userSmem alignPad ctas cluster minL1
+
+/-- 3 (#935): Universal exactness for `plan_prefill_i8_gemm_packed_ir`. -/
+theorem ir_plan_prefill_i8_gemm_exact (rows tokens minTokens128 : Nat) :
+    let env : Env :=
+      { u64Val := fun s =>
+          if s == "rows" then rows
+          else if s == "tokens" then tokens
+          else if s == "min_tokens_128" then minTokens128
+          else 0
+        boolVal := fun _ => false }
+    evalU64 env irPlanPrefillI8GemmExpr = packPrefillI8GemmPlan rows tokens minTokens128 := by
+  have h0 : Nat.min u64MaxNat 0 = 0 := by decide
+  have h1 : Nat.min u64MaxNat 1 = 1 := by decide
+  have h2 : Nat.min u64MaxNat 2 = 2 := by decide
+  have h64 : Nat.min u64MaxNat 64 = 64 := by decide
+  have h128 : Nat.min u64MaxNat 128 = 128 := by decide
+  have h256 : Nat.min u64MaxNat 256 = 256 := by decide
+  have h512 : Nat.min u64MaxNat 512 = 512 := by decide
+  have h65535 : Nat.min u64MaxNat 65535 = 65535 := by decide
+  simp [irPlanPrefillI8GemmExpr, packPrefillI8GemmPlan, evalU64, evalBool, Env.bindU64,
+    h0, h1, h2, h64, h128, h256, h512, h65535]
+  by_cases hu : minTokens128 ≤ tokens
+  · simp [hu]
+    by_cases hr : rows = 0
+    · simp [hr]
+    · by_cases ht : tokens = 0
+      · simp [hr, ht]
+      · by_cases hgx : ceilDivTotal rows 128 ≤ 65535
+        · by_cases hgy : ceilDivTotal tokens 128 ≤ 65535
+          · have hgyM : ceilDivTotal tokens 128 * 2 ^ 16 % (u64MaxNat + 1) = ceilDivTotal tokens 128 * 2 ^ 16 :=
+              Nat.mod_eq_of_lt (by unfold u64MaxNat; omega)
+            have h512M : 512 * 2 ^ 32 % (u64MaxNat + 1) = 512 * 2 ^ 32 := by decide
+            have h1M : 1 * 2 ^ 48 % (u64MaxNat + 1) = 1 * 2 ^ 48 := by decide
+            have h1M56 : 1 * 2 ^ 56 % (u64MaxNat + 1) = 1 * 2 ^ 56 := by decide
+            have hrp : 0 < rows := by omega
+            have htp : 0 < tokens := by omega
+            have hgxF : ¬(ceilDivTotal rows 128 > 65535) := by omega
+            have hgyF : ¬(ceilDivTotal tokens 128 > 65535) := by omega
+            simp [hr, ht, hrp, htp, hgx, hgy, hgxF, hgyF, hgyM, h512M, h1M, h1M56]
+          · have hgyG : ceilDivTotal tokens 128 > 65535 := by omega
+            simp [hr, ht, hgx, hgy, hgyG]
+        · have hgxG : ceilDivTotal rows 128 > 65535 := by omega
+          simp [hr, ht, hgx, hgxG]
+  · simp [hu]
+    by_cases hr : rows = 0
+    · simp [hr]
+    · by_cases ht : tokens = 0
+      · simp [hr, ht]
+      · by_cases hgx : ceilDivTotal rows 128 ≤ 65535
+        · by_cases hgy : ceilDivTotal tokens 64 ≤ 65535
+          · have hgyM : ceilDivTotal tokens 64 * 2 ^ 16 % (u64MaxNat + 1) = ceilDivTotal tokens 64 * 2 ^ 16 :=
+              Nat.mod_eq_of_lt (by unfold u64MaxNat; omega)
+            have h256M : 256 * 2 ^ 32 % (u64MaxNat + 1) = 256 * 2 ^ 32 := by decide
+            have h2M : 2 * 2 ^ 48 % (u64MaxNat + 1) = 2 * 2 ^ 48 := by decide
+            have hrp : 0 < rows := by omega
+            have htp : 0 < tokens := by omega
+            have hgxF : ¬(ceilDivTotal rows 128 > 65535) := by omega
+            have hgyF : ¬(ceilDivTotal tokens 64 > 65535) := by omega
+            simp [hr, ht, hrp, htp, hgx, hgy, hgxF, hgyF, hgyM, h256M, h2M]
+          · have hgyG : ceilDivTotal tokens 64 > 65535 := by omega
+            simp [hr, ht, hgx, hgy, hgyG]
+        · have hgxG : ceilDivTotal rows 128 > 65535 := by omega
+          simp [hr, ht, hgx, hgxG]
+
+/-- 4 (#935): Universal exactness for `check_hybrid_state_pool_ir` over all non-overflowing 64-bit inputs. -/
+theorem ir_check_hybrid_state_pool_exact
+    (maxSlots specWin maxBatch kvAlign swaWin swaRing recSlots margin : Nat)
+    (hSwa : swaWin + maxBatch ≤ u64MaxNat)
+    (hSpec1 : 1 + specWin ≤ u64MaxNat)
+    (hRec : maxSlots * (1 + specWin) ≤ u64MaxNat)
+    (hMarg100 : 100 + margin ≤ u64MaxNat)
+    (hMarg8 : 8 * (100 + margin) ≤ u64MaxNat)
+    (hSpec100 : specWin * 100 ≤ u64MaxNat) :
+    let env : Env :=
+      { u64Val := fun s =>
+          if s == "max_concurrent_slots" then maxSlots
+          else if s == "spec_verify_window" then specWin
+          else if s == "max_batch_rows" then maxBatch
+          else if s == "kv_block_align_tokens" then kvAlign
+          else if s == "swa_window_tokens" then swaWin
+          else if s == "swa_ring_capacity_tokens" then swaRing
+          else if s == "recurrent_state_slots" then recSlots
+          else if s == "suffix_margin_percent" then margin
+          else 0
+        boolVal := fun _ => false }
+    evalBool env irCheckHybridStatePoolExpr =
+      checkHybridStatePoolPolicy maxSlots specWin maxBatch kvAlign swaWin swaRing recSlots margin := by
+  have h0 : Nat.min u64MaxNat 0 = 0 := by decide
+  have h1 : Nat.min u64MaxNat 1 = 1 := by decide
+  have h8 : Nat.min u64MaxNat 8 = 8 := by decide
+  have h16 : Nat.min u64MaxNat 16 = 16 := by decide
+  have h64 : Nat.min u64MaxNat 64 = 64 := by decide
+  have h100 : Nat.min u64MaxNat 100 = 100 := by decide
+  have hSwaSat : satAdd64 swaWin maxBatch = swaWin + maxBatch := by
+    unfold satAdd64; exact Nat.min_eq_right hSwa
+  have hSpec1Sat : satAdd64 1 specWin = 1 + specWin := by
+    unfold satAdd64; exact Nat.min_eq_right hSpec1
+  have hRecSat : satMul64 maxSlots (1 + specWin) = maxSlots * (1 + specWin) := by
+    unfold satMul64; exact Nat.min_eq_right hRec
+  have hMarg100Sat : satAdd64 100 margin = 100 + margin := by
+    unfold satAdd64; exact Nat.min_eq_right hMarg100
+  have hMarg8Sat : satMul64 8 (100 + margin) = 8 * (100 + margin) := by
+    unfold satMul64; exact Nat.min_eq_right hMarg8
+  have hSpec100Sat : satMul64 specWin 100 = specWin * 100 := by
+    unfold satMul64; exact Nat.min_eq_right hSpec100
+  simp [irCheckHybridStatePoolExpr, checkHybridStatePoolPolicy, evalBool, evalU64,
+    h0, h1, h8, h16, h64, h100, hSwaSat, hSpec1Sat, hRecSat, hMarg100Sat, hMarg8Sat, hSpec100Sat,
+    Bool.and_assoc]
+  by_cases hk64 : kvAlign = 64
+  · subst hk64; simp
+  · simp [hk64]
+
+private theorem nat_min_eq_zero_iff (a b : Nat) (ha : a ≠ 0) :
+    Nat.min a b = 0 ↔ b = 0 := by
+  by_cases h : a ≤ b
+  · simp [h, ha]; omega
+  · simp [Nat.min_def, h]
+
+/-- 5 (#935): Universal exactness for `plan_q4_nvfp4_streamk_packed_ir`. -/
+theorem ir_plan_q4_nvfp4_streamk_exact (m nTot smCount : Nat) :
+    let env : Env :=
+      { u64Val := fun s =>
+          if s == "m" then m
+          else if s == "n_tot" then nTot
+          else if s == "sm_count" then smCount
+          else 0
+        boolVal := fun _ => false }
+    evalU64 env irPlanQ4Nvfp4StreamKExpr = packQ4Nvfp4StreamKPlan m nTot smCount := by
+  have h0 : Nat.min u64MaxNat 0 = 0 := by decide
+  have h1 : Nat.min u64MaxNat 1 = 1 := by decide
+  have h128 : Nat.min u64MaxNat 128 = 128 := by decide
+  have h256 : Nat.min u64MaxNat 256 = 256 := by decide
+  have h55296 : Nat.min u64MaxNat 55296 = 55296 := by decide
+  have h65535 : Nat.min u64MaxNat 65535 = 65535 := by decide
+  have h256M : 256 * 2 ^ 16 % (u64MaxNat + 1) = 256 * 2 ^ 16 := by decide
+  have h55296M : 55296 * 2 ^ 32 % (u64MaxNat + 1) = 55296 * 2 ^ 32 := by decide
+  have h1M48 : 1 * 2 ^ 48 % (u64MaxNat + 1) = 1 * 2 ^ 48 := by decide
+  simp [irPlanQ4Nvfp4StreamKExpr, packQ4Nvfp4StreamKPlan, evalU64, evalBool, Env.bindU64,
+    h0, h1, h128, h256, h55296, h65535, h256M, h55296M, h1M48]
+  by_cases hm : m = 0
+  · simp [hm]
+  · by_cases hn : nTot = 0
+    · simp [hm, hn]
+    · by_cases hmod : nTot % 128 = 0
+      · by_cases hsm0 : smCount = 0
+        · simp [hm, hn, hmod, hsm0]
+        · by_cases hsmMax : smCount ≤ 65535
+          · by_cases hgx0 : Nat.min smCount (satMul64 (ceilDivTotal m 128) (nTot / 128)) = 0
+            · have hMn0 : satMul64 (ceilDivTotal m 128) (nTot / 128) = 0 :=
+                (nat_min_eq_zero_iff smCount _ hsm0).mp hgx0
+              simp [hm, hn, hmod, hsm0, hsmMax, hMn0]
+            · have hMnNe : satMul64 (ceilDivTotal m 128) (nTot / 128) ≠ 0 := by
+                intro h0
+                exact hgx0 ((nat_min_eq_zero_iff smCount _ hsm0).mpr h0)
+              have hgxMax : Nat.min smCount (satMul64 (ceilDivTotal m 128) (nTot / 128)) ≤ 65535 :=
+                Nat.le_trans (Nat.min_le_left _ _) hsmMax
+              have hmp : 0 < m := by omega
+              have hnp : 0 < nTot := by omega
+              have hsmp : 0 < smCount := by omega
+              have hgxp : 0 < Nat.min smCount (satMul64 (ceilDivTotal m 128) (nTot / 128)) := by omega
+              have hsmF : ¬(smCount > 65535) := by omega
+              have hgxF : ¬(Nat.min smCount (satMul64 (ceilDivTotal m 128) (nTot / 128)) > 65535) := by omega
+              simp [hm, hn, hmod, hsm0, hsmMax, hMnNe, hgxMax, hmp, hnp, hsmp, hgxp, hsmF, hgxF]
+          · have hsmG : smCount > 65535 := by omega
+            simp [hm, hn, hmod, hsm0, hsmMax, hsmG]
+      · simp [hm, hn, hmod]
+
+/-- 6 (#935): Universal exactness for `plan_q4_bf16_tc_packed_ir`. -/
+theorem ir_plan_q4_bf16_tc_exact (m n minTiles128x128 : Nat) :
+    let env : Env :=
+      { u64Val := fun s =>
+          if s == "m" then m
+          else if s == "n" then n
+          else if s == "min_tiles_128x128" then minTiles128x128
+          else 0
+        boolVal := fun _ => false }
+    evalU64 env irPlanQ4Bf16TcExpr = packQ4Bf16TcPlan m n minTiles128x128 := by
+  have h0 : Nat.min u64MaxNat 0 = 0 := by decide
+  have h1 : Nat.min u64MaxNat 1 = 1 := by decide
+  have h2 : Nat.min u64MaxNat 2 = 2 := by decide
+  have h64 : Nat.min u64MaxNat 64 = 64 := by decide
+  have h96 : Nat.min u64MaxNat 96 = 96 := by decide
+  have h128 : Nat.min u64MaxNat 128 = 128 := by decide
+  have h256 : Nat.min u64MaxNat 256 = 256 := by decide
+  have h65535 : Nat.min u64MaxNat 65535 = 65535 := by decide
+  simp [irPlanQ4Bf16TcExpr, packQ4Bf16TcPlan, evalU64, evalBool, Env.bindU64,
+    h0, h1, h2, h64, h96, h128, h256, h65535]
+  by_cases hu : 96 ≤ m ∧ minTiles128x128 ≤ satMul64 (n / 128) (ceilDivTotal m 128)
+  · simp [hu.1, hu.2]
+    have h256M : 256 * 2 ^ 32 % (u64MaxNat + 1) = 256 * 2 ^ 32 := by decide
+    have h1M48 : 1 * 2 ^ 48 % (u64MaxNat + 1) = 1 * 2 ^ 48 := by decide
+    by_cases hm : m = 0
+    · simp [hm]
+    · by_cases hn : n = 0
+      · simp [hm, hn]
+      · by_cases hmod : n % 128 = 0
+        · by_cases hgx0 : n / 128 = 0
+          · have hlt128 : n < 128 := by omega
+            have hge128 : ¬(128 ≤ n) := by omega
+            simp [hm, hn, hmod, hgx0, hlt128, hge128]
+          · have hge128 : 128 ≤ n := by omega
+            have hlt128 : ¬(n < 128) := by omega
+            by_cases hgxMax : n / 128 ≤ 65535
+            · by_cases hgy0 : ceilDivTotal m 128 = 0
+              · simp [hm, hn, hmod, hge128, hlt128, hgxMax, hgy0]
+              · by_cases hgyMax : ceilDivTotal m 128 ≤ 65535
+                · have hgyM : ceilDivTotal m 128 * 2 ^ 16 % (u64MaxNat + 1) = ceilDivTotal m 128 * 2 ^ 16 :=
+                    Nat.mod_eq_of_lt (by unfold u64MaxNat; omega)
+                  have hmp : 0 < m := by omega
+                  have hnp : 0 < n := by omega
+                  have hgyp : 0 < ceilDivTotal m 128 := by omega
+                  have hgxF : ¬(n / 128 > 65535) := by omega
+                  have hgyF : ¬(ceilDivTotal m 128 > 65535) := by omega
+                  simp [hm, hn, hmod, hge128, hlt128, hgxMax, hgy0, hgyMax, hmp, hnp, hgyp, hgxF, hgyF, hgyM, h256M, h1M48]
+                · have hgyG : ceilDivTotal m 128 > 65535 := by omega
+                  simp [hm, hn, hmod, hge128, hlt128, hgxMax, hgy0, hgyMax, hgyG]
+            · have hgxG : n / 128 > 65535 := by omega
+              simp [hm, hn, hmod, hge128, hlt128, hgxMax, hgxG]
+        · simp [hm, hn, hmod]
+  · have hnot : ¬(96 ≤ m ∧ minTiles128x128 ≤ satMul64 (n / 128) (ceilDivTotal m 128)) := hu
+    simp [hnot]
+    have h128M : 128 * 2 ^ 32 % (u64MaxNat + 1) = 128 * 2 ^ 32 := by decide
+    have h2M48 : 2 * 2 ^ 48 % (u64MaxNat + 1) = 2 * 2 ^ 48 := by decide
+    by_cases hm : m = 0
+    · simp [hm]
+    · by_cases hn : n = 0
+      · simp [hm, hn]
+      · by_cases hmod : n % 128 = 0
+        · by_cases hgx0 : n / 128 = 0
+          · have hlt128 : n < 128 := by omega
+            have hge128 : ¬(128 ≤ n) := by omega
+            simp [hm, hn, hmod, hgx0, hlt128, hge128]
+          · have hge128 : 128 ≤ n := by omega
+            have hlt128 : ¬(n < 128) := by omega
+            by_cases hgxMax : n / 128 ≤ 65535
+            · by_cases hgy0 : ceilDivTotal m 64 = 0
+              · simp [hm, hn, hmod, hge128, hlt128, hgxMax, hgy0]
+              · by_cases hgyMax : ceilDivTotal m 64 ≤ 65535
+                · have hgyM : ceilDivTotal m 64 * 2 ^ 16 % (u64MaxNat + 1) = ceilDivTotal m 64 * 2 ^ 16 :=
+                    Nat.mod_eq_of_lt (by unfold u64MaxNat; omega)
+                  have hmp : 0 < m := by omega
+                  have hnp : 0 < n := by omega
+                  have hgyp : 0 < ceilDivTotal m 64 := by omega
+                  have hgxF : ¬(n / 128 > 65535) := by omega
+                  have hgyF : ¬(ceilDivTotal m 64 > 65535) := by omega
+                  simp [hm, hn, hmod, hge128, hlt128, hgxMax, hgy0, hgyMax, hmp, hnp, hgyp, hgxF, hgyF, hgyM, h128M, h2M48]
+                · have hgyG : ceilDivTotal m 64 > 65535 := by omega
+                  simp [hm, hn, hmod, hge128, hlt128, hgxMax, hgy0, hgyMax, hgyG]
+            · have hgxG : n / 128 > 65535 := by omega
+              simp [hm, hn, hmod, hge128, hlt128, hgxMax, hgxG]
+        · simp [hm, hn, hmod]
+
+/-- 7 (#935): Universal exactness for `plan_q4_w8a8_fp8_streamk_packed_ir`. -/
+theorem ir_plan_q4_w8a8_fp8_streamk_exact (m nTot splitK smCount : Nat) (isFp8 : Bool) :
+    let env : Env :=
+      { u64Val := fun s =>
+          if s == "m" then m
+          else if s == "n_tot" then nTot
+          else if s == "split_k" then splitK
+          else if s == "sm_count" then smCount
+          else 0
+        boolVal := fun s => if s == "is_fp8" then isFp8 else false }
+    evalU64 env irPlanQ4W8A8Fp8StreamKExpr = packQ4W8A8Fp8StreamKPlan m nTot splitK smCount isFp8 := by
+  have h0 : Nat.min u64MaxNat 0 = 0 := by decide
+  have h1 : Nat.min u64MaxNat 1 = 1 := by decide
+  have h2 : Nat.min u64MaxNat 2 = 2 := by decide
+  have h128 : Nat.min u64MaxNat 128 = 128 := by decide
+  have h256 : Nat.min u64MaxNat 256 = 256 := by decide
+  have h65535 : Nat.min u64MaxNat 65535 = 65535 := by decide
+  have h256M : 256 * 2 ^ 32 % (u64MaxNat + 1) = 256 * 2 ^ 32 := by decide
+  have h1M56 : 1 * 2 ^ 56 % (u64MaxNat + 1) = 1 * 2 ^ 56 := by decide
+  have h1M48 : 1 * 2 ^ 48 % (u64MaxNat + 1) = 1 * 2 ^ 48 := by decide
+  have h2M48 : 2 * 2 ^ 48 % (u64MaxNat + 1) = 2 * 2 ^ 48 := by decide
+  simp [irPlanQ4W8A8Fp8StreamKExpr, packQ4W8A8Fp8StreamKPlan, evalU64, evalBool, Env.bindU64,
+    h0, h1, h2, h128, h256, h65535, h256M, h1M56]
+  by_cases hm : m = 0
+  · simp [hm]
+  · by_cases hn : nTot = 0
+    · simp [hm, hn]
+    · by_cases hmod : nTot % 128 = 0
+      · by_cases hsm0 : smCount = 0
+        · simp [hm, hn, hmod, hsm0]
+        · by_cases hsmMax : smCount ≤ 65535
+          · by_cases hsk : Nat.max splitK 1 ≤ 65535
+            · by_cases hgx0 : Nat.min smCount (satMul64 (Nat.max splitK 1) (satMul64 (ceilDivTotal m 128) (nTot / 128))) = 0
+              · have hTot0 : satMul64 (Nat.max splitK 1) (satMul64 (ceilDivTotal m 128) (nTot / 128)) = 0 :=
+                  (nat_min_eq_zero_iff smCount _ hsm0).mp hgx0
+                simp [hm, hn, hmod, hsm0, hsmMax, hsk, hTot0]
+              · have hTotNe : satMul64 (Nat.max splitK 1) (satMul64 (ceilDivTotal m 128) (nTot / 128)) ≠ 0 := by
+                  intro h0
+                  exact hgx0 ((nat_min_eq_zero_iff smCount _ hsm0).mpr h0)
+                have hgxMax : Nat.min smCount (satMul64 (Nat.max splitK 1) (satMul64 (ceilDivTotal m 128) (nTot / 128))) ≤ 65535 :=
+                  Nat.le_trans (Nat.min_le_left _ _) hsmMax
+                have hskM : Nat.max splitK 1 * 2 ^ 16 % (u64MaxNat + 1) = Nat.max splitK 1 * 2 ^ 16 :=
+                  Nat.mod_eq_of_lt (by unfold u64MaxNat; omega)
+                have hmp : 0 < m := by omega
+                have hnp : 0 < nTot := by omega
+                have hsmp : 0 < smCount := by omega
+                have hgxp : 0 < Nat.min smCount (satMul64 (Nat.max splitK 1) (satMul64 (ceilDivTotal m 128) (nTot / 128))) := by omega
+                have hsmF : ¬(smCount > 65535) := by omega
+                have hskF : ¬(Nat.max splitK 1 > 65535) := by omega
+                have hgxF : ¬(Nat.min smCount (satMul64 (Nat.max splitK 1) (satMul64 (ceilDivTotal m 128) (nTot / 128))) > 65535) := by omega
+                cases isFp8 <;>
+                  simp [hm, hn, hmod, hsm0, hsmMax, hsk, hTotNe, hgxMax, hmp, hnp, hsmp, hgxp, hsmF, hskF, hgxF,
+                    hskM, h1M48, h2M48]
+            · have hskG : Nat.max splitK 1 > 65535 := by omega
+              simp [hm, hn, hmod, hsm0, hsmMax, hsk, hskG]
+          · have hsmG : smCount > 65535 := by omega
+            simp [hm, hn, hmod, hsm0, hsmMax, hsmG]
+      · simp [hm, hn, hmod]
+
+/-- 8 (#935): Universal exactness for `plan_q4_qsa_flash_attn_packed_ir`. -/
+theorem ir_plan_q4_qsa_flash_attn_exact (bTokens : Nat) :
+    let env : Env :=
+      { u64Val := fun s => if s == "b_tokens" then bTokens else 0
+        boolVal := fun _ => false }
+    evalU64 env irPlanQ4QsaFlashAttnExpr = packQ4QsaFlashAttnPlan bTokens := by
+  have h0 : Nat.min u64MaxNat 0 = 0 := by decide
+  have h2 : Nat.min u64MaxNat 2 = 2 := by decide
+  have h4 : Nat.min u64MaxNat 4 = 4 := by decide
+  have h256 : Nat.min u64MaxNat 256 = 256 := by decide
+  have h65535 : Nat.min u64MaxNat 65535 = 65535 := by decide
+  have h256M : 256 * 2 ^ 32 % (u64MaxNat + 1) = 256 * 2 ^ 32 := by decide
+  simp [irPlanQ4QsaFlashAttnExpr, packQ4QsaFlashAttnPlan, evalU64, evalBool, Env.bindU64,
+    h0, h2, h4, h256, h65535, h256M]
+  by_cases hb : bTokens = 0
+  · simp [hb]
+  · by_cases hgy : ceilDivTotal bTokens 4 ≤ 65535
+    · have hgyM : ceilDivTotal bTokens 4 * 2 ^ 16 % (u64MaxNat + 1) = ceilDivTotal bTokens 4 * 2 ^ 16 :=
+        Nat.mod_eq_of_lt (by unfold u64MaxNat; omega)
+      have hbp : 0 < bTokens := by omega
+      have hgyF : ¬(ceilDivTotal bTokens 4 > 65535) := by omega
+      simp [hb, hgy, hbp, hgyF, hgyM]
+    · have hgyG : ceilDivTotal bTokens 4 > 65535 := by omega
+      simp [hb, hgy, hgyG]
+
+/-- 9 (#935): Universal exactness for `cert_head_mixed_chunk_dispatch_924_ir`. -/
+theorem ir_cert_head_mixed_chunk_dispatch_924_exact (rowMask subRows : Nat) :
+    let env : Env :=
+      { u64Val := fun s =>
+          if s == "row_mask" then rowMask
+          else if s == "sub_rows" then subRows
+          else 0
+        boolVal := fun _ => false }
+    evalU64 env irCertHeadMixedChunkDispatch924Expr =
+      certHeadMixedChunkDispatch924Nat rowMask subRows := by
+  have h0 : Nat.min u64MaxNat 0 = 0 := by decide
+  have h1 : Nat.min u64MaxNat 1 = 1 := by decide
+  have h2 : Nat.min u64MaxNat 2 = 2 := by decide
+  have h3 : Nat.min u64MaxNat 3 = 3 := by decide
+  have h64 : Nat.min u64MaxNat 64 = 64 := by decide
+  have hMax : Nat.min u64MaxNat u64MaxNat = u64MaxNat := Nat.min_self _
+  simp [irCertHeadMixedChunkDispatch924Expr, certHeadMixedChunkDispatch924Nat,
+    certHeadChunkFullMask924Nat, evalU64, evalBool, Env.bindU64,
+    h0, h1, h2, h3, h64, hMax]
+  by_cases hs0 : subRows = 0
+  · simp [hs0]
+  · by_cases hs64 : 64 < subRows
+    · simp [hs0, hs64]
+    · by_cases hlt : subRows < 64
+      · simp [hs0, hs64, hlt]
+      · simp [hs0, hs64, hlt]
+
+/-- 10 (#935): Universal exactness for `forbid_mask_row_active_924_ir`. -/
+theorem ir_forbid_mask_row_active_924_exact (rowMask localRow subRows : Nat) :
+    let env : Env :=
+      { u64Val := fun s =>
+          if s == "row_mask" then rowMask
+          else if s == "local_row" then localRow
+          else if s == "sub_rows" then subRows
+          else 0
+        boolVal := fun _ => false }
+    evalBool env irForbidMaskRowActive924Expr =
+      forbidMaskRowActive924Nat rowMask localRow subRows := by
+  have h1 : Nat.min u64MaxNat 1 = 1 := by decide
+  have h64 : Nat.min u64MaxNat 64 = 64 := by decide
+  simp [irForbidMaskRowActive924Expr, forbidMaskRowActive924Nat, evalBool, evalU64, h1, h64]
+
+/-- 11 (#935): Universal exactness for `adaptive_suffix_burst_k_928_ir`. -/
+theorem ir_adaptive_suffix_burst_k_928_exact
+    (matchLen minMatch maxBurstK cSlots maxC : Nat) :
+    let env : Env :=
+      { u64Val := fun s =>
+          if s == "match_len" then matchLen
+          else if s == "min_match" then minMatch
+          else if s == "max_burst_k" then maxBurstK
+          else if s == "c_slots" then cSlots
+          else if s == "max_c" then maxC
+          else 0
+        boolVal := fun _ => false }
+    evalU64 env irAdaptiveSuffixBurstK928Expr =
+      adaptiveSuffixBurstK928Nat matchLen minMatch maxBurstK cSlots maxC := by
+  have h0 : Nat.min u64MaxNat 0 = 0 := by decide
+  have h7 : Nat.min u64MaxNat 7 = 7 := by decide
+  have h8 : Nat.min u64MaxNat 8 = 8 := by decide
+  have h12 : Nat.min u64MaxNat 12 = 12 := by decide
+  have h15 : Nat.min u64MaxNat 15 = 15 := by decide
+  have h16 : Nat.min u64MaxNat 16 = 16 := by decide
+  simp [irAdaptiveSuffixBurstK928Expr, adaptiveSuffixBurstK928Nat, evalU64, evalBool,
+    h0, h7, h8, h12, h15, h16]
+
+/-- 12 (#935): Universal exactness for `q4_suffix_arm_valid_928_ir`. -/
+theorem ir_q4_suffix_arm_valid_928_exact
+    (enabled : Bool) (slot srcPos anchoredN : Nat) :
+    let env : Env :=
+      { u64Val := fun s =>
+          if s == "slot" then slot
+          else if s == "src_pos" then srcPos
+          else if s == "anchored_n" then anchoredN
+          else 0
+        boolVal := fun s => if s == "enabled" then enabled else false }
+    evalBool env irQ4SuffixArmValid928Expr =
+      q4SuffixArmValid928Nat enabled slot srcPos anchoredN := by
+  have h32 : Nat.min u64MaxNat 32 = 32 := by decide
+  simp [irQ4SuffixArmValid928Expr, q4SuffixArmValid928Nat, evalBool, evalU64, h32]
+
+/-- 13 (#935): Universal exactness for `q4_suffix_peek_bounds_928_ir`. -/
+theorem ir_q4_suffix_peek_bounds_928_exact
+    (enabled : Bool) (slot srcPos matchLen anchoredN historyLen maxK : Nat) :
+    let env : Env :=
+      { u64Val := fun s =>
+          if s == "slot" then slot
+          else if s == "src_pos" then srcPos
+          else if s == "match_len" then matchLen
+          else if s == "anchored_n" then anchoredN
+          else if s == "history_len" then historyLen
+          else if s == "max_k" then maxK
+          else 0
+        boolVal := fun s => if s == "enabled" then enabled else false }
+    evalU64 env irQ4SuffixPeekBounds928Expr =
+      q4SuffixPeekBounds928Nat enabled slot srcPos matchLen anchoredN historyLen maxK := by
+  have h0 : Nat.min u64MaxNat 0 = 0 := by decide
+  have h1 : Nat.min u64MaxNat 1 = 1 := by decide
+  have h32 : Nat.min u64MaxNat 32 = 32 := by decide
+  have h64 : Nat.min u64MaxNat 64 = 64 := by decide
+  have hU32 : Nat.min u64MaxNat 4294967295 = 4294967295 := by decide
+  have h1M48 : 1 * 2 ^ 48 % (u64MaxNat + 1) = 1 * 2 ^ 48 := by decide
+  simp [irQ4SuffixPeekBounds928Expr, q4SuffixPeekBounds928Nat, evalU64, evalBool, Env.bindU64,
+    h0, h1, h32, h64, hU32, h1M48, or_assoc]
+
+/-- Direct Layer 2 IR OOB-safety corollary (`#935`): any non-zero output of the emitted
+    `q4_suffix_peek_bounds_928_ir` expression guarantees `slot < 32`, `1 ≤ delta ≤ 32`,
+    `srcPos + delta + draftLen ≤ historyLen`, and `draftLen ≤ maxK`. -/
+theorem ir_q4_suffix_peek_bounds_928_oob_safe
+    (enabled : Bool) (slot srcPos matchLen anchoredN historyLen maxK : Nat)
+    (hHistSmall : historyLen < u64MaxNat)
+    (hSrcSmall : srcPos + 32 ≤ u64MaxNat)
+    (hOk :
+      let env : Env :=
+        { u64Val := fun s =>
+            if s == "slot" then slot
+            else if s == "src_pos" then srcPos
+            else if s == "match_len" then matchLen
+            else if s == "anchored_n" then anchoredN
+            else if s == "history_len" then historyLen
+            else if s == "max_k" then maxK
+            else 0
+          boolVal := fun s => if s == "enabled" then enabled else false }
+      evalU64 env irQ4SuffixPeekBounds928Expr ≠ 0) :
+    let delta := (historyLen + 1) - anchoredN
+    let newSrc := srcPos + delta
+    let avail := historyLen - newSrc
+    let take := Nat.min (Nat.min maxK 4294967295) avail
+    enabled = true ∧
+    slot < 32 ∧
+    0 < delta ∧
+    delta ≤ 32 ∧
+    newSrc < historyLen ∧
+    newSrc + take ≤ historyLen := by
+  dsimp only at hOk
+  rw [ir_q4_suffix_peek_bounds_928_exact] at hOk
+  exact q4_suffix_peek_bounds_928_oob_safe
+    enabled slot srcPos matchLen anchoredN historyLen maxK hHistSmall hSrcSmall hOk
+
 /-- Complete list of Lean v3.0.0+ Layer 2 functions emitted into `generated_low_ir.rs` (27 functions). -/
 def v3LowRustIrFunctions : List FnDecl :=
   [ irMemoryPlanFitsFn
