@@ -171,6 +171,7 @@ pub const REPO_PATH_RULES: &[PathRuleSpec] = &[
     PathRuleSpec { kind: PathMatchKind::Prefix, pattern: "crates/leansonic-core/src/qwen4_", component: ComponentId::Qwen4Engine },
     PathRuleSpec { kind: PathMatchKind::Prefix, pattern: "crates/leansonic-core/", component: ComponentId::CommonCore },
     PathRuleSpec { kind: PathMatchKind::Prefix, pattern: "crates/leansonic-tuner/", component: ComponentId::CommonCore },
+    PathRuleSpec { kind: PathMatchKind::Prefix, pattern: "crates/leansonic-lean-ffi/", component: ComponentId::CommonCore },
 ];
 
 #[rustfmt::skip]

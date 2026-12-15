@@ -88,20 +88,27 @@ impl VisitProgram {
             return Err(ScheduleError::EmptyVisits);
         }
         for (idx, op) in self.visits.iter().enumerate() {
-            if op.visit_index != idx {
-                return Err(ScheduleError::NonContiguousVisit {
-                    expected: idx,
-                    got: op.visit_index,
-                });
-            }
-            if op.physical_layer_id >= self.physical_layers {
-                return Err(ScheduleError::OutOfBoundsPhysicalLayer {
-                    visit: idx,
-                    layer_id: op.physical_layer_id,
-                    max_layers: self.physical_layers,
-                });
-            }
-            if op.top_k_experts == 0 || op.top_k_experts > op.num_experts {
+            if !crate::generated_low_ir::check_visit_op_ir(
+                op.visit_index as u64,
+                idx as u64,
+                op.physical_layer_id as u64,
+                self.physical_layers as u64,
+                op.top_k_experts as u64,
+                op.num_experts as u64,
+            ) {
+                if op.visit_index != idx {
+                    return Err(ScheduleError::NonContiguousVisit {
+                        expected: idx,
+                        got: op.visit_index,
+                    });
+                }
+                if op.physical_layer_id >= self.physical_layers {
+                    return Err(ScheduleError::OutOfBoundsPhysicalLayer {
+                        visit: idx,
+                        layer_id: op.physical_layer_id,
+                        max_layers: self.physical_layers,
+                    });
+                }
                 return Err(ScheduleError::InvalidExpertTopK {
                     visit: idx,
                     top_k: op.top_k_experts,

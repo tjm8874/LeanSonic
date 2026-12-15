@@ -1,0 +1,144 @@
+{
+  "schemaVersion": 1,
+  "bundleId": "dual_blackwell_prefill_tc_v3_20261214",
+  "capturedDate": "2026-12-14",
+  "cubins": {
+    "qwen38_sm120a_sha256": "e4b142b293e3fd064a848bcc1137c35c97828db94d0a6cb5ff026a31974a4b85",
+    "qwen4_sm120a_sha256": "5f001f4d6b1655650029889097afb338eb12fb2717849c826879b56fab333e3c"
+  },
+  "evidence": [
+    {
+      "evidenceId": "ev_d2d_256mib_pro4500_20261214",
+      "kind": "cuda_event_bandwidth",
+      "purpose": "prediction",
+      "status": "verified",
+      "scope": {
+        "skuId": "rtx_pro_4500_32gb_cc120",
+        "payloadBytes": 268435456,
+        "trafficBytes": 536870912,
+        "rounds": 20
+      },
+      "values": {
+        "meanGBps": 741.2,
+        "nominalPeakGBps": 896.1,
+        "efficiencyPctOfPeak": 82.71
+      }
+    },
+    {
+      "evidenceId": "ev_xray_prefill_tc_sm120a_cuda130",
+      "kind": "cuda_xray_sass_and_occupancy",
+      "status": "verified",
+      "kernels": {
+        "q38_prefill_i8_gemm_128": { "blockThreads": 512, "registers": 120, "dynamicSmemOptInBytes": 52224, "activeBlocksPerSm": 1, "theoreticalOccupancyPct": 33.33 },
+        "q38_moe_prefill_i8_z24_up_tile96": { "blockThreads": 512, "registers": 128, "dynamicSmemOptInBytes": 50944, "activeBlocksPerSm": 1, "theoreticalOccupancyPct": 33.33 },
+        "q4_pf_nvfp4_streamk_gemm": { "blockThreads": 256, "registers": 178, "staticSmemBytes": 1024, "activeBlocksPerSm": 1, "theoreticalOccupancyPct": 16.67 },
+        "q4_pf_fp8_streamk_gemm": { "blockThreads": 256, "registers": 240, "staticSmemBytes": 0, "activeBlocksPerSm": 1, "theoreticalOccupancyPct": 16.67 },
+        "q4_pf_bf16_gemm_tc_128": { "blockThreads": 256, "registers": 134, "staticSmemBytes": 24576, "activeBlocksPerSm": 1, "theoreticalOccupancyPct": 16.67 }
+      }
+    },
+    {
+      "evidenceId": "ev_ncu_prefill_i8_tc_pro5000_20261214",
+      "kind": "nsight_compute_counters",
+      "status": "verified",
+      "scope": {
+        "skuId": "rtx_pro_5000_72gb_cc120",
+        "smCount": 110,
+        "l2MiB": 96,
+        "tokens": 4096,
+        "rows": 4096,
+        "depth": 2560,
+        "totalOps": 85899345920,
+        "cacheControl": "all"
+      },
+      "kernels": {
+        "q38_prefill_i8_gemm_128": {
+          "grid": [32, 32, 1],
+          "block": 512,
+          "dynamicSmemBytes": 52224,
+          "gpuTimeDurationNs": 356288,
+          "achievedTops": 241.1,
+          "dramBytesSum": 51692032,
+          "dramBytesOpReadSum": 21054464,
+          "dramBytesOpWriteSum": 30637568,
+          "dramThroughputPctPeak": 11.32,
+          "ltsBytesSum": 780684256,
+          "ltsSectorHitRatePct": 88.71,
+          "pipeTensorCyclesActivePct": 45.22,
+          "smWarpsActivePct": 33.25,
+          "stallMathPipeThrottlePct": 18.93,
+          "stallBarrierPct": 15.25,
+          "stallLongScoreboardPct": 3.18
+        },
+        "q38_prefill_i8_gemm_64x128": {
+          "grid": [32, 64, 1],
+          "block": 256,
+          "dynamicSmemBytes": 0,
+          "gpuTimeDurationNs": 324064,
+          "achievedTops": 265.1,
+          "dramBytesSum": 54325760,
+          "dramBytesOpReadSum": 21053184,
+          "dramBytesOpWriteSum": 33272576,
+          "dramThroughputPctPeak": 13.08,
+          "ltsBytesSum": 1137150944,
+          "ltsSectorHitRatePct": 96.71,
+          "pipeTensorCyclesActivePct": 48.26
+        }
+      }
+    },
+    {
+      "evidenceId": "ev_ncu_prefill_i8_tc_pro4500_20261214",
+      "kind": "nsight_compute_counters",
+      "status": "verified",
+      "scope": {
+        "skuId": "rtx_pro_4500_32gb_cc120",
+        "smCount": 82,
+        "l2MiB": 64,
+        "tokens": 4096,
+        "rows": 4096,
+        "depth": 2560,
+        "totalOps": 85899345920,
+        "cacheControl": "all"
+      },
+      "kernels": {
+        "q38_prefill_i8_gemm_128": {
+          "grid": [32, 32, 1],
+          "block": 512,
+          "dynamicSmemBytes": 52224,
+          "gpuTimeDurationNs": 430176,
+          "achievedTops": 199.7,
+          "dramThroughputPctPeak": 17.18,
+          "ltsBytesSum": 780570240,
+          "ltsSectorHitRatePct": 88.70,
+          "pipeTensorCyclesActivePct": 45.11,
+          "smWarpsActivePct": 33.24,
+          "stallMathPipeThrottlePct": 18.87,
+          "stallBarrierPct": 15.33,
+          "stallLongScoreboardPct": 3.28
+        },
+        "q38_prefill_i8_gemm_64x128": {
+          "grid": [32, 64, 1],
+          "block": 256,
+          "dynamicSmemBytes": 0,
+          "gpuTimeDurationNs": 404736,
+          "achievedTops": 212.2,
+          "dramBytesSum": 65727744,
+          "dramBytesOpReadSum": 21054720,
+          "dramBytesOpWriteSum": 44673024,
+          "dramThroughputPctPeak": 19.00,
+          "ltsBytesSum": 1137017568,
+          "ltsSectorHitRatePct": 96.67,
+          "pipeTensorCyclesActivePct": 48.44,
+          "smWarpsActivePct": 32.64,
+          "stallMathPipeThrottlePct": 13.47,
+          "stallBarrierPct": 14.65,
+          "stallLongScoreboardPct": 5.02
+        }
+      },
+      "findings": [
+        "Both RTX PRO 5000 (110 SMs) and RTX PRO 4500 (82 SMs) confirm Prefill INT8 GEMM is strictly Tensor Core / math-pipe bound (11-19% DRAM utilization, 3-5% long_scoreboard, 45-48% active tensor pipe).",
+        "At 4096x4096x2560, 64x128 outperforms 128x128 by +10.0% on Pro 5000 (265.1 vs 241.1 TOP/s) and +6.3% on Pro 4500 (212.2 vs 199.7 TOP/s) while requiring 0 B dynamic SMEM opt-in; threshold min_tokens_128 must therefore be a Hypothesis parameter, not a hardcoded Axiom.",
+        "Smaller L2 on Pro 4500 (64 MiB vs 96 MiB) increases DRAM writeback of the 67.1 MB output tensor (44.67 MB vs 33.27 MB) while DRAM reads remain exact 1x single-read (~21.05 MB) on both SKUs."
+      ]
+    }
+  ]
+}

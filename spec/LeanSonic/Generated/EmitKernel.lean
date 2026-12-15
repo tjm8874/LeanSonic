@@ -13,6 +13,8 @@ import LeanSonic.Proofs.CertifiedHead
 import LeanSonic.ConfigSchema
 import LeanSonic.Proofs.VramAdmission
 import LeanSonic.Proofs.CrossSkuPortability
+import LeanSonic.Proofs.SpecVerify
+import LeanSonic.Core.MathAndIsa
 
 namespace LeanSonic.Generated.EmitKernel
 
@@ -22,6 +24,7 @@ open LeanSonic.Proofs.CertifiedHead
 open LeanSonic.ConfigSchema
 open LeanSonic.Proofs.VramAdmission
 open LeanSonic.Proofs.CrossSkuPortability
+open LeanSonic.Core.MathAndIsa
 
 theorem emit_sm120_combined_l1_smem_kib : sm120CombinedL1SmemKiB = 128 := by decide
 theorem emit_sm120_max_smem_per_sm_bytes : sm120MaxSmemPerSmBytes = 102400 := by decide
@@ -72,5 +75,6 @@ theorem emit_moe_mma_threads : kMoeGroupedMmaInt8.threadsPerCta = 256 := by deci
 theorem emit_moe_mma_min_ctas_per_sm : kMoeGroupedMmaInt8.ctasPerSm = 2 := by decide
 theorem emit_default_dynamic_smem_limit_bytes : defaultDynamicSmemLimitBytes = 49152 := by decide
 theorem emit_config_schema_version : schemaVersion = "2.0" := by decide
+theorem emit_v3_rng_constants_match_spec_verify : v3RngStepMul = rngStepMul907 ∧ v3RngLaneMul = rngLaneMul907 ∧ v3RngMix2Mul = rngMix2Mul907 ∧ v3RngDomainGumbelBit = rngDomainGumbelBit907 ∧ v3RngMaxRows = rngMaxRows907 := by decide
 
 end LeanSonic.Generated.EmitKernel

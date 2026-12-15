@@ -1,0 +1,157 @@
+{
+  "schemaVersion": 1,
+  "bundleId": "qwen4_fp8_qsa_dual_blackwell_v3_20261215",
+  "capturedDate": "2026-12-15",
+  "cubins": {
+    "qwen4_sm120a_sha256": "5f001f4d6b1655650029889097afb338eb12fb2717849c826879b56fab333e3c"
+  },
+  "evidence": [
+    {
+      "evidenceId": "ev_ncu_qwen4_fp8_qsa_pro5000_20261215",
+      "kind": "nsight_compute_counters",
+      "purpose": "explanation_and_prediction",
+      "status": "verified",
+      "scope": {
+        "skuId": "rtx_pro_5000_72gb_cc120",
+        "smCount": 110,
+        "l2MiB": 96,
+        "gemmShape": [4096, 4096, 4096],
+        "qsaDenseB": 4096,
+        "cacheControl": "all"
+      },
+      "kernels": {
+        "q4_pf_fp8_streamk_gemm": {
+          "grid": [110, 1, 1],
+          "block": 256,
+          "dynamicSmemBytes": 67584,
+          "smemCarveoutKiB": 100,
+          "gpuTimeDurationNs": 680928,
+          "achievedTflops": 201.84,
+          "dramBytesSum": 64669952,
+          "dramBytesOpReadSum": 34401792,
+          "dramBytesOpWriteSum": 30268160,
+          "dramThroughputPctPeak": 7.41,
+          "ltsBytesSum": 1233678784,
+          "ltsSectorHitRatePct": 91.76,
+          "pipeTensorCyclesActivePct": 59.21,
+          "smWarpsActivePct": 16.66,
+          "stallBarrierPct": 7.34,
+          "stallLongScoreboardPct": 5.94,
+          "stallMathPipeThrottlePct": 25.62
+        },
+        "q4_pf_w8a8_streamk_gemm": {
+          "grid": [110, 1, 1],
+          "block": 256,
+          "dynamicSmemBytes": 67584,
+          "smemCarveoutKiB": 100,
+          "gpuTimeDurationNs": 670752,
+          "achievedTops": 204.90,
+          "dramBytesSum": 64550656,
+          "dramBytesOpReadSum": 34390784,
+          "dramBytesOpWriteSum": 30159872,
+          "dramThroughputPctPeak": 7.51,
+          "ltsBytesSum": 1232251200,
+          "ltsSectorHitRatePct": 91.79,
+          "pipeTensorCyclesActivePct": 58.25,
+          "smWarpsActivePct": 16.66,
+          "stallBarrierPct": 7.25,
+          "stallLongScoreboardPct": 5.98,
+          "stallMathPipeThrottlePct": 24.61
+        },
+        "q4_pf_qsa_flash_attn": {
+          "grid": [2, 1024, 1],
+          "block": 256,
+          "staticSmemBytes": 30292,
+          "gpuTimeDurationNs": 4246624,
+          "dramBytesSum": 183645696,
+          "dramBytesOpReadSum": 143624704,
+          "dramBytesOpWriteSum": 40020992,
+          "dramThroughputPctPeak": 3.37,
+          "ltsBytesSum": 4490587840,
+          "ltsSectorHitRatePct": 96.43,
+          "pipeTensorCyclesActivePct": 17.77,
+          "smWarpsActivePct": 31.77,
+          "stallBarrierPct": 4.60,
+          "stallLongScoreboardPct": 41.81,
+          "stallMathPipeThrottlePct": 1.39
+        }
+      }
+    },
+    {
+      "evidenceId": "ev_ncu_qwen4_fp8_qsa_pro4500_20261215",
+      "kind": "nsight_compute_counters",
+      "purpose": "explanation_and_prediction",
+      "status": "verified",
+      "scope": {
+        "skuId": "rtx_pro_4500_32gb_cc120",
+        "smCount": 82,
+        "l2MiB": 64,
+        "gemmShape": [4096, 4096, 4096],
+        "qsaDenseB": 4096,
+        "cacheControl": "all"
+      },
+      "kernels": {
+        "q4_pf_fp8_streamk_gemm": {
+          "grid": [82, 1, 1],
+          "block": 256,
+          "dynamicSmemBytes": 67584,
+          "smemCarveoutKiB": 100,
+          "gpuTimeDurationNs": 892800,
+          "achievedTflops": 153.94,
+          "dramBytesSum": 76531712,
+          "dramBytesOpReadSum": 34392576,
+          "dramBytesOpWriteSum": 42139136,
+          "dramThroughputPctPeak": 10.03,
+          "ltsBytesSum": 1233417792,
+          "ltsSectorHitRatePct": 91.78,
+          "pipeTensorCyclesActivePct": 58.88,
+          "smWarpsActivePct": 16.66,
+          "stallBarrierPct": 7.34,
+          "stallLongScoreboardPct": 6.16,
+          "stallMathPipeThrottlePct": 25.47
+        },
+        "q4_pf_w8a8_streamk_gemm": {
+          "grid": [82, 1, 1],
+          "block": 256,
+          "dynamicSmemBytes": 67584,
+          "smemCarveoutKiB": 100,
+          "gpuTimeDurationNs": 908032,
+          "achievedTops": 151.36,
+          "dramBytesSum": 76686080,
+          "dramBytesOpReadSum": 34390784,
+          "dramBytesOpWriteSum": 42295296,
+          "dramThroughputPctPeak": 9.88,
+          "ltsBytesSum": 1232031744,
+          "ltsSectorHitRatePct": 91.80,
+          "pipeTensorCyclesActivePct": 57.85,
+          "smWarpsActivePct": 16.66,
+          "stallBarrierPct": 7.24,
+          "stallLongScoreboardPct": 6.17,
+          "stallMathPipeThrottlePct": 24.43
+        },
+        "q4_pf_qsa_flash_attn": {
+          "grid": [2, 1024, 1],
+          "block": 256,
+          "staticSmemBytes": 30292,
+          "gpuTimeDurationNs": 5760320,
+          "dramBytesSum": 193042176,
+          "dramBytesOpReadSum": 142659584,
+          "dramBytesOpWriteSum": 50382592,
+          "dramThroughputPctPeak": 3.92,
+          "ltsBytesSum": 4494585216,
+          "ltsSectorHitRatePct": 96.45,
+          "pipeTensorCyclesActivePct": 18.28,
+          "smWarpsActivePct": 32.16,
+          "stallBarrierPct": 4.97,
+          "stallLongScoreboardPct": 40.41,
+          "stallMathPipeThrottlePct": 1.37
+        }
+      },
+      "findings": [
+        "Both q4_pf_fp8_streamk_gemm and q4_pf_w8a8_streamk_gemm achieve exact 1x DRAM single-read (~34.39 MB vs 34.34 MB theoretical W+X+scales) at 4096x4096x4096 and are Tensor Core / math-pipe bound (58-59% tensor active, 25% math_pipe_throttle, 7-10% DRAM throughput).",
+        "Because 67,584 B + 1,024 B system SMEM = 68,608 B > 65,536 B, FP8/W8A8 Stream-K steps into the 100 KiB SMEM carveout (28 KiB L1), whereas NVFP4 Stream-K (55,296 B + 1,024 B = 56,320 B <= 64 KiB) keeps 64 KiB L1 intact and runs 2.43x faster on Pro 5000 (280.5 us vs 680.9 us) and 2.67x faster on Pro 4500 (334.4 us vs 892.8 us).",
+        "Dense causal q4_pf_qsa_flash_attn (B=4096, 2 CTAs/SM, 96.4% L2 hit) is dominated by long_scoreboard stalls (40.4-41.8%) with only 3.4-3.9% DRAM utilization and 17.8-18.3% tensor pipe activity, identifying KV load-to-use latency (not DRAM bandwidth) as the primary optimization lever."
+      ]
+    }
+  ]
+}

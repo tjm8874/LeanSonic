@@ -52,3 +52,11 @@ import LeanSonic.Proofs.NvencKvBijection
 import LeanSonic.Proofs.Sha256BorrowedPadding
 import LeanSonic.Proofs.DiskRestoreSplitEquiv
 import LeanSonic.Proofs.ChangeImpactAndNonInterference
+import LeanSonic.Core.HardwareAxioms
+import LeanSonic.Core.MathAndIsa
+import LeanSonic.Core.Hypotheses
+import LeanSonic.Core.LowRustIR
+import LeanSonic.Core.PlanIR
+import LeanSonic.Policy.ModelAndServingPolicy
+import LeanSonic.Proofs.V3Foundation
+import LeanSonic.Export.PlanFfi

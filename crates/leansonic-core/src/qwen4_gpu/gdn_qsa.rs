@@ -75,9 +75,27 @@ impl Qwen4GpuEngine {
         n1: i32,
         post_op: i32,
     ) -> Result<(), String> {
-        let n_tot = (n0 + n1) as u32;
-        let mn_tiles = (m as u32).div_ceil(128) * (n_tot / 128);
-        let gx = mn_tiles.min(self.sm_count).max(1);
+        let n_tot = n0.saturating_add(n1);
+        if m <= 0 || n_tot <= 0 {
+            return Err(format!(
+                "plan_q4_nvfp4_streamk_packed_ir rejected non-positive dims (m={m}, n0={n0}, n1={n1})"
+            ));
+        }
+        let packed = crate::generated_low_ir::plan_q4_nvfp4_streamk_packed_ir(
+            m as u64,
+            n_tot as u64,
+            self.sm_count as u64,
+        );
+        if packed == 0 {
+            return Err(format!(
+                "plan_q4_nvfp4_streamk_packed_ir rejected invalid launch (m={m}, n_tot={n_tot}, sm_count={})",
+                self.sm_count
+            ));
+        }
+        let gx = (packed & 0xFFFF) as u32;
+        let bx = ((packed >> 16) & 0xFFFF) as u32;
+        let dyn_smem = ((packed >> 32) & 0xFFFF) as u32;
+        debug_assert_eq!((packed >> 48) & 1, 1, "NVFP4 Stream-K requires SMEM opt-in");
         let mut wc = w.codes.ptr;
         let mut ws = w.scales.ptr;
         let mut wg = w.gs.ptr;
@@ -114,8 +132,8 @@ impl Qwen4GpuEngine {
             self.fns.pf_nvfp4_streamk_gemm,
             gx,
             1,
-            256,
-            55_296,
+            bx,
+            dyn_smem,
             &mut args,
         )
     }

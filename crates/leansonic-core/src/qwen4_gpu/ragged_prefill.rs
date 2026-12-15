@@ -67,16 +67,38 @@ impl Qwen4GpuEngine {
         split_k: i32,
         post_op: i32,
     ) -> Result<(), String> {
-        let n_tot = (n0 + n1 + n2 + n3) as u32;
-        let ob = (m as u32).div_ceil(128) * (n_tot / 128);
-        // Honor caller's explicit `split_k` contract: callers passing `split_k = 4` (HC `mix_down`)
-        // unconditionally run `launch_hc_low_reduce4` across all 4 partial slices of `pf_hc_low`,
-        // so silently collapsing `split_k = 4 -> 1` when `ob >= sm_count` (e.g. `b = 16384` on
-        // 110-SM PRO 5000) left slices 1..3 stale and broke `0-ULP` chunk-width parity (#773).
-        let eff_split_k = split_k.max(1);
-        let total_jobs = (eff_split_k as u32) * ob;
-        let gx = total_jobs.min(self.sm_count).max(1);
+        let n_tot = n0.saturating_add(n1).saturating_add(n2).saturating_add(n3);
         let is_fp8 = (post_op & 0x100) != 0;
+        if m <= 0 || n_tot <= 0 {
+            return Err(format!(
+                "plan_q4_w8a8_fp8_streamk_packed_ir rejected non-positive dims (m={m}, n_tot={n_tot})"
+            ));
+        }
+        // Honor caller's explicit `split_k` contract (`#773`) via Lean v3.0.0 LowRustIR planner:
+        // `eff_split_k = max(split_k, 1)` NEVER silently collapses `split_k = 4 -> 1`.
+        let split_k_u64 = split_k.max(0) as u64;
+        let packed = crate::generated_low_ir::plan_q4_w8a8_fp8_streamk_packed_ir(
+            m as u64,
+            n_tot as u64,
+            split_k_u64,
+            self.sm_count as u64,
+            is_fp8,
+        );
+        if packed == 0 {
+            return Err(format!(
+                "plan_q4_w8a8_fp8_streamk_packed_ir rejected invalid launch (m={m}, n_tot={n_tot}, split_k={split_k}, sm_count={})",
+                self.sm_count
+            ));
+        }
+        let gx = (packed & 0xFFFF) as u32;
+        let eff_split_k = ((packed >> 16) & 0xFFFF) as i32;
+        let bx = ((packed >> 32) & 0xFFFF) as u32;
+        let kernel_id = ((packed >> 48) & 0xFF) as u8;
+        debug_assert_eq!(
+            (packed >> 56) & 1,
+            1,
+            "W8A8/FP8 Stream-K requires 67,584 B SMEM opt-in"
+        );
         let mut wi = w_i8;
         let mut ws = w_sc_f16;
         let mut xq = x_q_u32;
@@ -111,12 +133,16 @@ impl Qwen4GpuEngine {
             (&mut sk as *mut i32).cast(),
             (&mut po as *mut i32).cast(),
         ];
-        let fn_h = if is_fp8 {
-            self.fns.pf_fp8_streamk_gemm
-        } else {
-            self.fns.pf_w8a8_streamk_gemm
+        let fn_h = match kernel_id {
+            1 => self.fns.pf_fp8_streamk_gemm,
+            2 => self.fns.pf_w8a8_streamk_gemm,
+            other => {
+                return Err(format!(
+                    "plan_q4_w8a8_fp8_streamk_packed_ir returned unknown kernel_id={other}"
+                ));
+            }
         };
-        self.launch_pdl_dyn(fn_h, gx, 1, 256, 67_584, &mut args)
+        self.launch_pdl_dyn(fn_h, gx, 1, bx, 67_584, &mut args)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -149,18 +175,27 @@ impl Qwen4GpuEngine {
             (&mut k_v as *mut i32).cast(),
             (&mut po as *mut i32).cast(),
         ];
-        let gx = (n as u32) / 128;
-        let gy128 = (m as u32).div_ceil(128);
-        if m >= 96 && gx * gy128 >= 110 {
-            self.launch(self.fns.pf_bf16_gemm_tc_128x128, gx, gy128, 256, &mut args)
-        } else {
-            self.launch(
-                self.fns.pf_bf16_gemm_tc_128,
-                gx,
-                (m as u32).div_ceil(64),
-                128,
-                &mut args,
-            )
+        if m <= 0 || n <= 0 {
+            return Err(format!(
+                "plan_q4_bf16_tc_packed_ir rejected non-positive dims (m={m}, n={n})"
+            ));
+        }
+        let packed = crate::generated_low_ir::plan_q4_bf16_tc_packed_ir(m as u64, n as u64, 110);
+        if packed == 0 {
+            return Err(format!(
+                "plan_q4_bf16_tc_packed_ir rejected invalid launch (m={m}, n={n})"
+            ));
+        }
+        let gx = (packed & 0xFFFF) as u32;
+        let gy = ((packed >> 16) & 0xFFFF) as u32;
+        let bx = ((packed >> 32) & 0xFFFF) as u32;
+        let kernel_id = ((packed >> 48) & 0xFF) as u8;
+        match kernel_id {
+            1 => self.launch(self.fns.pf_bf16_gemm_tc_128x128, gx, gy, bx, &mut args),
+            2 => self.launch(self.fns.pf_bf16_gemm_tc_128, gx, gy, bx, &mut args),
+            other => Err(format!(
+                "plan_q4_bf16_tc_packed_ir returned unknown kernel_id={other} (m={m}, n={n})"
+            )),
         }
     }
 
@@ -1678,5 +1713,83 @@ impl Qwen4GpuEngine {
             }
         }
         Ok(next_toks)
+    }
+}
+
+#[cfg(test)]
+mod v3_bf16_tc_launch_planner_tests {
+    use crate::generated_low_ir::plan_q4_bf16_tc_packed_ir;
+
+    #[test]
+    fn bf16_tc_planner_selects_tile_regime_and_rejects_faults() {
+        // Large prefill (4096x4096): selects 128x128 (kernel_id=1, 32x32 grid, 256 threads)
+        let p_large = plan_q4_bf16_tc_packed_ir(4096, 4096, 110);
+        assert_eq!(p_large & 0xFFFF, 32);
+        assert_eq!((p_large >> 16) & 0xFFFF, 32);
+        assert_eq!((p_large >> 32) & 0xFFFF, 256);
+        assert_eq!((p_large >> 48) & 0xFF, 1);
+
+        // Short prefill (m=64 < 96): selects 64x128 (kernel_id=2, 32x1 grid, 128 threads)
+        let p_small = plan_q4_bf16_tc_packed_ir(64, 4096, 110);
+        assert_eq!(p_small & 0xFFFF, 32);
+        assert_eq!((p_small >> 16) & 0xFFFF, 1);
+        assert_eq!((p_small >> 32) & 0xFFFF, 128);
+        assert_eq!((p_small >> 48) & 0xFF, 2);
+
+        // Red-Control planted faults: m=0, unaligned n, grid_y overflow (> 65535)
+        assert_eq!(plan_q4_bf16_tc_packed_ir(0, 4096, 110), 0);
+        assert_eq!(plan_q4_bf16_tc_packed_ir(4096, 100, 110), 0);
+        assert_eq!(plan_q4_bf16_tc_packed_ir(65_536 * 128, 4096, 110), 0);
+    }
+
+    #[test]
+    fn w8a8_fp8_streamk_planner_preserves_splitk_773_and_rejects_faults() {
+        use crate::generated_low_ir::plan_q4_w8a8_fp8_streamk_packed_ir;
+        // #773 regression guard: split_k=4 MUST be preserved even when ob >= sm_count (b=16384)
+        let p4 = plan_q4_w8a8_fp8_streamk_packed_ir(16_384, 4096, 4, 110, true);
+        assert_eq!(p4 & 0xFFFF, 110);
+        assert_eq!((p4 >> 16) & 0xFFFF, 4);
+        assert_eq!((p4 >> 32) & 0xFFFF, 256);
+        assert_eq!((p4 >> 48) & 0xFF, 1);
+        assert_eq!((p4 >> 56) & 1, 1);
+
+        // W8A8 INT8 on RTX PRO 4500 (82 SMs), split_k=0 clamps to 1
+        let p1 = plan_q4_w8a8_fp8_streamk_packed_ir(4096, 4096, 0, 82, false);
+        assert_eq!(p1 & 0xFFFF, 82);
+        assert_eq!((p1 >> 16) & 0xFFFF, 1);
+        assert_eq!((p1 >> 48) & 0xFF, 2);
+
+        // Red-Control planted faults
+        assert_eq!(plan_q4_w8a8_fp8_streamk_packed_ir(0, 4096, 1, 110, true), 0);
+        assert_eq!(
+            plan_q4_w8a8_fp8_streamk_packed_ir(4096, 100, 1, 110, true),
+            0
+        );
+        assert_eq!(
+            plan_q4_w8a8_fp8_streamk_packed_ir(4096, 4096, 1, 0, true),
+            0
+        );
+    }
+
+    #[test]
+    fn nvfp4_streamk_planner_matches_dual_blackwell_and_rejects_faults() {
+        use crate::generated_low_ir::plan_q4_nvfp4_streamk_packed_ir;
+        let p5000 = plan_q4_nvfp4_streamk_packed_ir(4096, 4096, 110);
+        assert_eq!(p5000 & 0xFFFF, 110);
+        assert_eq!((p5000 >> 16) & 0xFFFF, 256);
+        assert_eq!((p5000 >> 32) & 0xFFFF, 55_296);
+        assert_eq!((p5000 >> 48) & 1, 1);
+
+        let p4500 = plan_q4_nvfp4_streamk_packed_ir(4096, 4096, 82);
+        assert_eq!(p4500 & 0xFFFF, 82);
+        assert_eq!((p4500 >> 32) & 0xFFFF, 55_296);
+
+        let p_small = plan_q4_nvfp4_streamk_packed_ir(64, 256, 110);
+        assert_eq!(p_small & 0xFFFF, 2);
+
+        assert_eq!(plan_q4_nvfp4_streamk_packed_ir(0, 4096, 110), 0);
+        assert_eq!(plan_q4_nvfp4_streamk_packed_ir(4096, 100, 110), 0);
+        assert_eq!(plan_q4_nvfp4_streamk_packed_ir(4096, 4096, 0), 0);
+        assert_eq!(plan_q4_nvfp4_streamk_packed_ir(4096, 4096, 65_536), 0);
     }
 }

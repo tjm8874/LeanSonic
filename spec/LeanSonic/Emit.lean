@@ -28,6 +28,8 @@ import LeanSonic.Proofs.VramAdmission
 import LeanSonic.Proofs.CrossSkuPortability
 import LeanSonic.Proofs.ChangeImpactAndNonInterference
 import LeanSonic.Proofs.SpecVerify
+import LeanSonic.Core.LowRustIR
+import LeanSonic.Proofs.V3Foundation
 
 open LeanSonic
 open LeanSonic.Proofs
@@ -214,7 +216,9 @@ def emitRustSpec : String :=
     , "    k_sup: usize,"
     , "    vid: u32,"
     , ") -> Option<usize> {"
-    , "    let bound = k_sup.min(support_ids.len()).min(SHORTLIST_NORM_K_SUP_SSOT);"
+    , "    let bound ="
+    , "        crate::generated_low_ir::shortlist_bound_k_sup_ir(k_sup as u64, support_ids.len() as u64)"
+    , "            as usize;"
     , "    for (j, &sid) in support_ids[..bound].iter().enumerate() {"
     , "        if sid == vid {"
     , "            return Some(j);"
@@ -271,26 +275,24 @@ def emitRustSpec : String :=
     , "pub const RNG_MAX_ROWS_907: u64 = " ++ toString rngMaxRows907 ++ ";"
     , ""
     , "/// Domain-tagged scalar lane key (`bit 63 = 0`, `SpecVerify.lean::rng_domain_keys_disjoint_and_injective_907`)."
+    , "/// Delegated 1-to-1 to Lean v3.0.0 `LowRustIR` (`generated_low_ir::rng_domain_key_scalar_ir`)."
     , "#[inline]"
     , "pub const fn rng_domain_key_scalar_ssot(subkey: u64) -> u64 {"
-    , "    subkey & (RNG_DOMAIN_GUMBEL_BIT_907 - 1)"
+    , "    crate::generated_low_ir::rng_domain_key_scalar_ir(subkey)"
     , "}"
     , ""
     , "/// Domain-tagged Gumbel candidate lane key (`bit 63 = 1`, `SpecVerify.lean::rng_domain_keys_disjoint_and_injective_907`)."
+    , "/// Delegated 1-to-1 to Lean v3.0.0 `LowRustIR` (`generated_low_ir::rng_domain_key_gumbel_ir`)."
     , "#[inline]"
     , "pub const fn rng_domain_key_gumbel_ssot(row: u32, vocab_id: u32) -> u64 {"
-    , "    RNG_DOMAIN_GUMBEL_BIT_907 | (((row as u64) & (RNG_MAX_ROWS_907 - 1)) << 32) | (vocab_id as u64)"
+    , "    crate::generated_low_ir::rng_domain_key_gumbel_ir(row as u64, vocab_id as u64)"
     , "}"
     , ""
     , "/// SplitMix64 64-bit counter avalanche from a Lean-verified domain-separated `lane_key` (`#907`)."
+    , "/// Delegated 1-to-1 to Lean v3.0.0 `LowRustIR` (`generated_low_ir::splitmix64_from_lane_key_ir`)."
     , "#[inline]"
     , "pub const fn splitmix64_from_lane_key_ssot(seed: u64, step: u64, lane_key: u64) -> u64 {"
-    , "    let mut z = seed"
-    , "        .wrapping_add(step.wrapping_mul(RNG_STEP_MUL_907))"
-    , "        .wrapping_add(lane_key.wrapping_mul(RNG_LANE_MUL_907));"
-    , "    z = (z ^ (z >> 30)).wrapping_mul(RNG_LANE_MUL_907);"
-    , "    z = (z ^ (z >> 27)).wrapping_mul(RNG_MIX2_MUL_907);"
-    , "    z ^ (z >> 31)"
+    , "    crate::generated_low_ir::splitmix64_from_lane_key_ir(seed, step, lane_key)"
     , "}"
     , ""
     , "/// Lean-emitted RNG domain-key verification vectors `(is_gumbel, arg0, arg1, expected_key)` (`#907`)."
@@ -1008,6 +1010,8 @@ def emitKernelProofsLean : String :=
     , "import LeanSonic.ConfigSchema"
     , "import LeanSonic.Proofs.VramAdmission"
     , "import LeanSonic.Proofs.CrossSkuPortability"
+    , "import LeanSonic.Proofs.SpecVerify"
+    , "import LeanSonic.Core.MathAndIsa"
     , ""
     , "namespace LeanSonic.Generated.EmitKernel"
     , ""
@@ -1017,6 +1021,7 @@ def emitKernelProofsLean : String :=
     , "open LeanSonic.ConfigSchema"
     , "open LeanSonic.Proofs.VramAdmission"
     , "open LeanSonic.Proofs.CrossSkuPortability"
+    , "open LeanSonic.Core.MathAndIsa"
     , ""
     , s!"theorem emit_sm120_combined_l1_smem_kib : sm120CombinedL1SmemKiB = {sm120CombinedL1SmemKiB} := by decide"
     , s!"theorem emit_sm120_max_smem_per_sm_bytes : sm120MaxSmemPerSmBytes = {sm120MaxSmemPerSmBytes} := by decide"
@@ -1067,6 +1072,7 @@ def emitKernelProofsLean : String :=
     , s!"theorem emit_moe_mma_min_ctas_per_sm : kMoeGroupedMmaInt8.ctasPerSm = {kMoeGroupedMmaInt8.ctasPerSm} := by decide"
     , s!"theorem emit_default_dynamic_smem_limit_bytes : defaultDynamicSmemLimitBytes = {defaultDynamicSmemLimitBytes} := by decide"
     , s!"theorem emit_config_schema_version : schemaVersion = \"{schemaVersion}\" := by decide"
+    , "theorem emit_v3_rng_constants_match_spec_verify : v3RngStepMul = rngStepMul907 ∧ v3RngLaneMul = rngLaneMul907 ∧ v3RngMix2Mul = rngMix2Mul907 ∧ v3RngDomainGumbelBit = rngDomainGumbelBit907 ∧ v3RngMaxRows = rngMaxRows907 := by decide"
     , ""
     , "end LeanSonic.Generated.EmitKernel"
     , ""
@@ -1085,7 +1091,8 @@ def main (args : List String) : IO UInt32 := do
   let niRsPath := System.FilePath.mk (repoRoot ++ "/crates/leansonic-core/src/generated_non_interference.rs")
   let archMdPath := System.FilePath.mk (repoRoot ++ "/docs/ARCHITECTURE_AND_KERNEL_MAP.md")
   let emitKernelPath := System.FilePath.mk (repoRoot ++ "/spec/LeanSonic/Generated/EmitKernel.lean")
-  for path in [rsPath, cuhPath, cfgRsPath, cfgMdPath, featRsPath, skuRsPath, niRsPath, archMdPath, emitKernelPath] do
+  let lowIrRsPath := System.FilePath.mk (repoRoot ++ "/crates/leansonic-core/src/generated_low_ir.rs")
+  for path in [rsPath, cuhPath, cfgRsPath, cfgMdPath, featRsPath, skuRsPath, niRsPath, archMdPath, emitKernelPath, lowIrRsPath] do
     if let some parent := path.parent then
       IO.FS.createDirAll parent
   IO.FS.writeFile rsPath emitRustSpec
@@ -1097,5 +1104,6 @@ def main (args : List String) : IO UInt32 := do
   IO.FS.writeFile niRsPath emitRustNonInterference
   IO.FS.writeFile archMdPath emitArchitectureAndKernelMapMd
   IO.FS.writeFile emitKernelPath emitKernelProofsLean
-  IO.println s!"[leansonic-gen] Verified proofs OK -> emitted {rsPath}, {cuhPath}, {cfgRsPath}, {cfgMdPath}, {featRsPath}, {skuRsPath}, {niRsPath}, {archMdPath}, and {emitKernelPath}"
+  IO.FS.writeFile lowIrRsPath (LeanSonic.Core.LowRustIR.emitRustModule LeanSonic.Proofs.V3Foundation.v3LowRustIrFunctions)
+  IO.println s!"[leansonic-gen] Verified proofs OK -> emitted {rsPath}, {cuhPath}, {cfgRsPath}, {cfgMdPath}, {featRsPath}, {skuRsPath}, {niRsPath}, {archMdPath}, {emitKernelPath}, and {lowIrRsPath}"
   return 0
