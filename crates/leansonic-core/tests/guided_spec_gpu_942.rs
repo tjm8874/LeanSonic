@@ -160,6 +160,16 @@ fn gpu_qwen4_guided_spec_0ulp_and_abba_942() {
         })
         .collect();
     let shared_vocab = SharedGrammarVocab::from_vocab_bytes(vocab_bytes);
+    let sb_bytes = shared_vocab.second_byte_index_bytes();
+    println!(
+        "[#957] SharedGrammarVocab::second_byte_index_bytes = {} B ({:.1} KiB)",
+        sb_bytes,
+        sb_bytes as f64 / 1024.0
+    );
+    assert!(
+        sb_bytes <= 1024 * 1024,
+        "second_byte_index_bytes ({sb_bytes} B) must stay <= 1 MiB (#957)"
+    );
     let schema = JsonSchema::from_json_str(MULTI_CITY_SCHEMA_JSON).expect("parse schema");
     let rf = ResponseFormat::JsonSchema {
         name: "world_cities".to_string(),

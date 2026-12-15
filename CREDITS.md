@@ -1118,3 +1118,14 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     `spec/LeanSonic/Proofs/PtxKernelSafety.lean` (Section 9) and the expanded `.ptx` `.entry`
     static auditor in `tools/audit_ptx_lean.py` were authored completely from scratch for
     LeanSonic; zero external code was copied.
+
+## Second-Byte CSR Literal Mask Index & Hoisted Post-Literal Grammar Transition (`#957`)
+
+- **Clean-room references:** `jesdga95/basalt` PR `#2528` (MIT License, second-byte range splitting
+  for large vocabulary buckets), *XGrammar* (`arXiv:2411.15100`, vocabulary preprocessing concepts),
+  and *DOMINO* (`arXiv:2403.06988`, cross-token boundary constraint concepts). The `SecondByteBucket`
+  CSR index, hoisted post-literal `allow_bitset_for_state` / `unique_allowed_token_in_state` paths
+  in `crates/leansonic-core/src/grammar.rs`, and the formal equivalence proofs
+  (`literal_one_byte_second_byte_split_equiv_957`, `literal_prefix_shared_next_state_equiv_957`) in
+  `spec/LeanSonic/Proofs/GrammarBitset.lean` were authored completely from scratch for LeanSonic;
+  zero external code was copied.
