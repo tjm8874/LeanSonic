@@ -1,0 +1,126 @@
+{
+  "schemaVersion": 1,
+  "bundleId": "qwen4_dual_blackwell_v3_20261215",
+  "capturedDate": "2026-12-15",
+  "cubins": {
+    "qwen4_sm120a_sha256": "5f001f4d6b1655650029889097afb338eb12fb2717849c826879b56fab333e3c"
+  },
+  "evidence": [
+    {
+      "evidenceId": "ev_ncu_qwen4_tc_pro5000_20261215",
+      "kind": "nsight_compute_counters",
+      "purpose": "explanation_and_prediction",
+      "status": "verified",
+      "scope": {
+        "skuId": "rtx_pro_5000_72gb_cc120",
+        "smCount": 110,
+        "l2MiB": 96,
+        "m": 4096,
+        "n": 4096,
+        "k": 4096,
+        "totalFlops": 137438953472,
+        "cacheControl": "all"
+      },
+      "kernels": {
+        "q4_pf_bf16_gemm_tc_128x128": {
+          "grid": [32, 32, 1],
+          "block": 256,
+          "dynamicSmemBytes": 0,
+          "gpuTimeDurationNs": 617856,
+          "achievedTflops": 222.44,
+          "dramBytesSum": 97561344,
+          "dramBytesOpReadSum": 67146752,
+          "dramBytesOpWriteSum": 30414592,
+          "dramThroughputPctPeak": 12.32,
+          "ltsBytesSum": 2215141280,
+          "ltsSectorHitRatePct": 93.94,
+          "pipeTensorCyclesActivePct": 83.67,
+          "smWarpsActivePct": 31.68,
+          "stallBarrierPct": 8.31,
+          "stallLongScoreboardPct": 2.50,
+          "stallMathPipeThrottlePct": 38.07
+        },
+        "q4_pf_nvfp4_streamk_gemm": {
+          "grid": [110, 1, 1],
+          "block": 256,
+          "dynamicSmemBytes": 55296,
+          "gpuTimeDurationNs": 280512,
+          "achievedTflops": 489.96,
+          "speedupVsBf16": 2.203,
+          "dramBytesSum": 48577280,
+          "dramBytesOpReadSum": 18935808,
+          "dramBytesOpWriteSum": 29641472,
+          "dramThroughputPctPeak": 13.51,
+          "ltsBytesSum": 673370368,
+          "ltsSectorHitRatePct": 87.23,
+          "pipeTensorCyclesActivePct": 46.15,
+          "smWarpsActivePct": 16.66,
+          "stallBarrierPct": 6.41,
+          "stallLongScoreboardPct": 6.15,
+          "stallMathPipeThrottlePct": 18.42
+        }
+      }
+    },
+    {
+      "evidenceId": "ev_ncu_qwen4_tc_pro4500_20261215",
+      "kind": "nsight_compute_counters",
+      "purpose": "explanation_and_prediction",
+      "status": "verified",
+      "scope": {
+        "skuId": "rtx_pro_4500_32gb_cc120",
+        "smCount": 82,
+        "l2MiB": 64,
+        "m": 4096,
+        "n": 4096,
+        "k": 4096,
+        "totalFlops": 137438953472,
+        "cacheControl": "all"
+      },
+      "kernels": {
+        "q4_pf_bf16_gemm_tc_128x128": {
+          "grid": [32, 32, 1],
+          "block": 256,
+          "dynamicSmemBytes": 0,
+          "gpuTimeDurationNs": 757792,
+          "achievedTflops": 181.37,
+          "dramBytesSum": 114127616,
+          "dramBytesOpReadSum": 67174144,
+          "dramBytesOpWriteSum": 46953472,
+          "dramThroughputPctPeak": 17.62,
+          "ltsBytesSum": 2214986624,
+          "ltsSectorHitRatePct": 93.94,
+          "pipeTensorCyclesActivePct": 83.99,
+          "smWarpsActivePct": 32.09,
+          "stallBarrierPct": 8.26,
+          "stallLongScoreboardPct": 2.51,
+          "stallMathPipeThrottlePct": 38.09
+        },
+        "q4_pf_nvfp4_streamk_gemm": {
+          "grid": [82, 1, 1],
+          "block": 256,
+          "dynamicSmemBytes": 55296,
+          "gpuTimeDurationNs": 334368,
+          "achievedTflops": 411.04,
+          "speedupVsBf16": 2.266,
+          "dramBytesSum": 60642304,
+          "dramBytesOpReadSum": 18939904,
+          "dramBytesOpWriteSum": 41702400,
+          "dramThroughputPctPeak": 21.22,
+          "ltsBytesSum": 673191488,
+          "ltsSectorHitRatePct": 87.22,
+          "pipeTensorCyclesActivePct": 45.67,
+          "smWarpsActivePct": 16.66,
+          "stallBarrierPct": 6.45,
+          "stallLongScoreboardPct": 6.89,
+          "stallMathPipeThrottlePct": 18.20
+        }
+      },
+      "findings": [
+        "On both Blackwell SKUs (RTX PRO 5000 110 SMs and RTX PRO 4500 82 SMs), native NVFP4 block-scaled Stream-K (`q4_pf_nvfp4_streamk_gemm`) delivers 2.20x-2.27x higher TFLOP/s than BF16 TC (`q4_pf_bf16_gemm_tc_128x128`): 490.0 vs 222.4 TFLOP/s on Pro 5000 and 411.0 vs 181.4 TFLOP/s on Pro 4500.",
+        "Both kernels achieve exact 1x single-read DRAM efficiency under Cold-L2: BF16 reads 67.15 MB (theory 67.11 MB for two 4096x4096 BF16 matrices) and NVFP4 reads 18.94 MB (theory 18.87 MB for NVFP4 codes + UE4M3 block scales).",
+        "BF16 TC saturates 83.7%-84.0% active Tensor Core cycles (38.1% math_pipe_throttle, 12.3%-17.6% DRAM throughput), whereas NVFP4 Stream-K runs at 45.7%-46.2% active Tensor Core cycles at 1 CTA/SM (55,296 B dynamic SMEM opt-in, 16.66% warps active), leaving headroom in software pipelining / register pressure.",
+        "Stream-K persistent grid size MUST match device SM count (`grid_x = min(sm_count, mn_tiles)` = 110 on Pro 5000, 82 on Pro 4500) and requires 55,296 B dynamic SMEM opt-in (> 48 KiB default)."
+      ]
+    }
+  ]
+}

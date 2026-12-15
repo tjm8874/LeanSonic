@@ -80,3 +80,43 @@ pub const fn check_hybrid_state_pool_ir(max_concurrent_slots: u64, spec_verify_w
 pub const fn vram_ledger_can_reserve_ir(current_used: u64, delta: u64, budget: u64) -> bool {
     (((current_used) <= (budget)) && ((delta) <= ((budget).saturating_sub(current_used))))
 }
+
+/// Lean v3.0.0 LowRustIR: Qwen4 NVFP4 Stream-K launch plan (grid=min(sm_count, tiles), 55296B opt-in SMEM; 0=rejected).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn plan_q4_nvfp4_streamk_packed_ir(m: u64, n_tot: u64, sm_count: u64) -> u64 {
+    ({ let m_tiles: u64 = ({ let _d = 128u64; if _d == 0u64 { 0u64 } else { (m).div_ceil(_d) } }); ({ let n_tiles: u64 = (match (n_tot).checked_div(128u64) { Some(v) => v, None => 0u64 }); ({ let mn_tiles: u64 = (m_tiles).saturating_mul(n_tiles); ({ let grid_x: u64 = ({ let _a = sm_count; let _b = mn_tiles; if _a <= _b { _a } else { _b } }); (if (((0u64) < (m)) && (((0u64) < (n_tot)) && ((((match (n_tot).checked_rem(128u64) { Some(v) => v, None => 0u64 })) == (0u64)) && (((0u64) < (sm_count)) && (((sm_count) <= (65535u64)) && (((0u64) < (grid_x)) && ((grid_x) <= (65535u64)))))))) { ((((((grid_x) | (((256u64) << 16u32)))) | (((55296u64) << 32u32)))) | (((1u64) << 48u32))) } else { 0u64 }) }) }) }) })
+}
+
+/// Lean v3.0.0 LowRustIR: Qwen4 BF16 TC 2D launch plan (128x128 vs 64x128; 0=rejected).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn plan_q4_bf16_tc_packed_ir(m: u64, n: u64, min_tiles_128x128: u64) -> u64 {
+    ({ let grid_x: u64 = (match (n).checked_div(128u64) { Some(v) => v, None => 0u64 }); ({ let gy128: u64 = ({ let _d = 128u64; if _d == 0u64 { 0u64 } else { (m).div_ceil(_d) } }); ({ let tiles128: u64 = (grid_x).saturating_mul(gy128); ({ let grid_y: u64 = (if (((96u64) <= (m)) && ((min_tiles_128x128) <= (tiles128))) { gy128 } else { ({ let _d = 64u64; if _d == 0u64 { 0u64 } else { (m).div_ceil(_d) } }) }); ({ let block_x: u64 = (if (((96u64) <= (m)) && ((min_tiles_128x128) <= (tiles128))) { 256u64 } else { 128u64 }); ({ let kernel_id: u64 = (if (((96u64) <= (m)) && ((min_tiles_128x128) <= (tiles128))) { 1u64 } else { 2u64 }); (if (((0u64) < (m)) && (((0u64) < (n)) && ((((match (n).checked_rem(128u64) { Some(v) => v, None => 0u64 })) == (0u64)) && (((0u64) < (grid_x)) && (((grid_x) <= (65535u64)) && (((0u64) < (grid_y)) && ((grid_y) <= (65535u64)))))))) { ((((((grid_x) | (((grid_y) << 16u32)))) | (((block_x) << 32u32)))) | (((kernel_id) << 48u32))) } else { 0u64 }) }) }) }) }) }) })
+}
+
+/// Lean v3.0.0 LowRustIR: domain-tagged scalar RNG key (bit 63 = 0, replaces Emit.lean string template).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn rng_domain_key_scalar_ir(subkey: u64) -> u64 {
+    ((subkey) & (9223372036854775807u64))
+}
+
+/// Lean v3.0.0 LowRustIR: domain-tagged Gumbel RNG key (bit 63 = 1, replaces Emit.lean string template).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn rng_domain_key_gumbel_ir(row: u64, vocab_id: u64) -> u64 {
+    ((((9223372036854775808u64) | (((((row) & (2147483647u64))) << 32u32)))) | (((vocab_id) & (4294967295u64))))
+}
+
+/// Lean v3.0.0 LowRustIR: 64-bit SplitMix64 counter avalanche (replaces Emit.lean string template).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn splitmix64_from_lane_key_ir(seed: u64, step: u64, lane_key: u64) -> u64 {
+    ({ let z0: u64 = ((seed).wrapping_add((step).wrapping_mul(11400714819323198485u64))).wrapping_add((lane_key).wrapping_mul(13787848793156543929u64)); ({ let z1: u64 = (((z0) ^ (((z0) >> 30u32)))).wrapping_mul(13787848793156543929u64); ({ let z2: u64 = (((z1) ^ (((z1) >> 27u32)))).wrapping_mul(10723151780598845931u64); ((z2) ^ (((z2) >> 31u32))) }) }) })
+}

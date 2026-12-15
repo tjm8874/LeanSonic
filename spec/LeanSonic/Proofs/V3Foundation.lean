@@ -592,7 +592,267 @@ theorem ir_vram_ledger_can_reserve_exact (currentUsed delta budget : Nat) :
   · have hNot : ¬ (currentUsed + delta ≤ budget) := by omega
     simp [h1, hNot]
 
-/-- Complete list of Lean v3.0.0 Layer 2 functions emitted into `generated_low_ir.rs` (10 functions). -/
+-- ============================================================================
+-- 6. Qwen4 Mainline Prefill TC Planners (`NVFP4 Stream-K` & `BF16 TC`)
+-- ============================================================================
+
+/-- Dual-Blackwell Cold-L2 NCU empirical theorem (`evidence/qwen4_dual_blackwell_v3.v1.json`):
+    At `4096×4096×4096` (`137.44 GFLOP`), native NVFP4 Stream-K achieves `> 2.2x` speedup over
+    BF16 TC on BOTH RTX PRO 5000 (`280.5 µs` vs `617.9 µs`) and RTX PRO 4500 (`334.4 µs` vs `757.8 µs`),
+    while reading exact 1× compressed weights+activations (`18.94 MB` vs `67.15 MB`, `> 3.5x` DRAM reduction). -/
+theorem q4_bf16_vs_nvfp4_dual_blackwell_ncu_speedup :
+    280512 * 22 < 617856 * 10 ∧
+    334368 * 22 < 757792 * 10 ∧
+    18935808 * 35 < 67146752 * 10 ∧
+    18939904 * 35 < 67174144 * 10 ∧
+    checkKernelOnProfile rtxPro5000Cc120Drv13020 256 178 55296 0 1 1 64 = true ∧
+    checkKernelOnProfile rtxPro4500Cc120Drv13020 256 178 55296 0 1 1 64 = true := by
+  decide
+
+/-- Packed 64-bit Qwen4 NVFP4 Stream-K GEMM launch plan (`q4_pf_nvfp4_streamk_gemm`):
+    - bits `0..15`  : `grid_x = min(sm_count, ceil(m/128) * (n_tot/128))` (`1..65535`)
+    - bits `16..31` : `block_x` (`256`)
+    - bits `32..47` : `dynamic_smem_bytes` (`55296`)
+    - bit  `48`     : `needs_smem_optin` (`1`, since `55296 > 49152`)
+    - returns `0` if `m == 0`, `n_tot == 0`, `n_tot % 128 != 0`, `sm_count == 0`, or `sm_count > 65535`. -/
+def packQ4Nvfp4StreamKPlan (m nTot smCount : Nat) : Nat :=
+  let mnTiles := satMul64 (ceilDivTotal m 128) (nTot / 128)
+  let gridX := Nat.min smCount mnTiles
+  if m == 0 || nTot == 0 || nTot % 128 != 0 || smCount == 0 || smCount > 65535 || gridX == 0 || gridX > 65535 then
+    0
+  else
+    Nat.lor
+      (Nat.lor (Nat.lor gridX (256 * 2 ^ 16)) (55296 * 2 ^ 32))
+      (1 * 2 ^ 48)
+
+def irPlanQ4Nvfp4StreamKExpr : U64Expr :=
+  let m := U64Expr.var "m"
+  let nTot := U64Expr.var "n_tot"
+  let smCount := U64Expr.var "sm_count"
+  .letU64 "m_tiles" (U64Expr.ceilDiv m (.lit 128)) <|
+  .letU64 "n_tiles" (U64Expr.div nTot (.lit 128)) <|
+  .letU64 "mn_tiles" (U64Expr.satMul (.var "m_tiles") (.var "n_tiles")) <|
+  .letU64 "grid_x" (U64Expr.min smCount (.var "mn_tiles")) <|
+  let valid :=
+    BoolExpr.and (.lt (.lit 0) m) <|
+    BoolExpr.and (.lt (.lit 0) nTot) <|
+    BoolExpr.and (.eq (.mod nTot (.lit 128)) (.lit 0)) <|
+    BoolExpr.and (.lt (.lit 0) smCount) <|
+    BoolExpr.and (.le smCount (.lit 65535)) <|
+    BoolExpr.and (.lt (.lit 0) (.var "grid_x")) (.le (.var "grid_x") (.lit 65535))
+  let packed :=
+    U64Expr.bitOr
+      (U64Expr.bitOr
+        (U64Expr.bitOr (.var "grid_x") (U64Expr.shl (.lit 256) 16))
+        (U64Expr.shl (.lit 55296) 32))
+      (U64Expr.shl (.lit 1) 48)
+  U64Expr.ite valid packed (.lit 0)
+
+def irPlanQ4Nvfp4StreamKFn : FnDecl :=
+  { name := "plan_q4_nvfp4_streamk_packed_ir"
+    doc := "Lean v3.0.0 LowRustIR: Qwen4 NVFP4 Stream-K launch plan (grid=min(sm_count, tiles), 55296B opt-in SMEM; 0=rejected)."
+    params := [("m", .u64), ("n_tot", .u64), ("sm_count", .u64)]
+    body := .retU64 irPlanQ4Nvfp4StreamKExpr }
+
+theorem q4_nvfp4_streamk_grid_bounds
+    (m nTot smCount : Nat)
+    (hm : 0 < m) (hn : 0 < nTot) (hAlign : nTot % 128 = 0) (hSm : 0 < smCount) :
+    let mnTiles := satMul64 (ceilDivTotal m 128) (nTot / 128)
+    let gridX := Nat.min smCount mnTiles
+    1 ≤ gridX ∧ gridX ≤ smCount ∧ gridX ≤ mnTiles := by
+  have hmTiles : 1 ≤ ceilDivTotal m 128 := by simp [ceilDivTotal]; omega
+  have hnTiles : 1 ≤ nTot / 128 := by omega
+  have hProd : 1 ≤ ceilDivTotal m 128 * (nTot / 128) := Nat.mul_pos hmTiles hnTiles
+  have hSat : 1 ≤ satMul64 (ceilDivTotal m 128) (nTot / 128) := by
+    unfold satMul64 u64MaxNat
+    exact Nat.le_min.mpr ⟨by omega, hProd⟩
+  refine ⟨Nat.le_min.mpr ⟨hSm, hSat⟩, Nat.min_le_left _ _, Nat.min_le_right _ _⟩
+
+theorem q4_nvfp4_streamk_dual_sku_geometry :
+    packQ4Nvfp4StreamKPlan 4096 4096 110 % 65536 = 110 ∧
+    packQ4Nvfp4StreamKPlan 4096 4096 82 % 65536 = 82 ∧
+    packQ4Nvfp4StreamKPlan 64 256 110 % 65536 = 2 ∧
+    (packQ4Nvfp4StreamKPlan 4096 4096 110 / 2 ^ 32) % 65536 = 55296 ∧
+    (packQ4Nvfp4StreamKPlan 4096 4096 110 / 2 ^ 48) % 2 = 1 ∧
+    packQ4Nvfp4StreamKPlan 0 4096 110 = 0 ∧
+    packQ4Nvfp4StreamKPlan 4096 100 110 = 0 ∧
+    packQ4Nvfp4StreamKPlan 4096 4096 0 = 0 := by
+  decide
+
+/-- Packed 64-bit Qwen4 BF16 Tensor Core 2D launch plan (`q4_pf_bf16_gemm_tc_128x128` vs `tc_128`):
+    - bits `0..15`  : `grid_x = n / 128` (`1..65535`)
+    - bits `16..31` : `grid_y = ceil(m / tile_m)` (`1..65535`)
+    - bits `32..47` : `block_x` (`256` for `128x128`, `128` for `64x128`)
+    - bits `48..55` : `kernel_id` (`1` = `pf_bf16_gemm_tc_128x128`, `2` = `pf_bf16_gemm_tc_128`)
+    - returns `0` if `m == 0`, `n == 0`, `n % 128 != 0`, `grid_x > 65535`, or `grid_y > 65535`. -/
+def packQ4Bf16TcPlan (m n minTiles128x128 : Nat) : Nat :=
+  let gridX := n / 128
+  let gy128 := ceilDivTotal m 128
+  let use128 := decide (96 ≤ m) && decide (minTiles128x128 ≤ satMul64 gridX gy128)
+  let gridY := if use128 then gy128 else ceilDivTotal m 64
+  let blockX := if use128 then 256 else 128
+  let kernelId := if use128 then 1 else 2
+  if m == 0 || n == 0 || n % 128 != 0 || gridX == 0 || gridX > 65535 || gridY == 0 || gridY > 65535 then
+    0
+  else
+    Nat.lor
+      (Nat.lor (Nat.lor gridX (gridY * 2 ^ 16)) (blockX * 2 ^ 32))
+      (kernelId * 2 ^ 48)
+
+def irPlanQ4Bf16TcExpr : U64Expr :=
+  let m := U64Expr.var "m"
+  let n := U64Expr.var "n"
+  let minTiles := U64Expr.var "min_tiles_128x128"
+  .letU64 "grid_x" (U64Expr.div n (.lit 128)) <|
+  .letU64 "gy128" (U64Expr.ceilDiv m (.lit 128)) <|
+  .letU64 "tiles128" (U64Expr.satMul (.var "grid_x") (.var "gy128")) <|
+  let use128 := BoolExpr.and (.le (.lit 96) m) (.le minTiles (.var "tiles128"))
+  .letU64 "grid_y" (U64Expr.ite use128 (.var "gy128") (U64Expr.ceilDiv m (.lit 64))) <|
+  .letU64 "block_x" (U64Expr.ite use128 (.lit 256) (.lit 128)) <|
+  .letU64 "kernel_id" (U64Expr.ite use128 (.lit 1) (.lit 2)) <|
+  let valid :=
+    BoolExpr.and (.lt (.lit 0) m) <|
+    BoolExpr.and (.lt (.lit 0) n) <|
+    BoolExpr.and (.eq (.mod n (.lit 128)) (.lit 0)) <|
+    BoolExpr.and (.lt (.lit 0) (.var "grid_x")) <|
+    BoolExpr.and (.le (.var "grid_x") (.lit 65535)) <|
+    BoolExpr.and (.lt (.lit 0) (.var "grid_y")) (.le (.var "grid_y") (.lit 65535))
+  let packed :=
+    U64Expr.bitOr
+      (U64Expr.bitOr
+        (U64Expr.bitOr (.var "grid_x") (U64Expr.shl (.var "grid_y") 16))
+        (U64Expr.shl (.var "block_x") 32))
+      (U64Expr.shl (.var "kernel_id") 48)
+  U64Expr.ite valid packed (.lit 0)
+
+def irPlanQ4Bf16TcFn : FnDecl :=
+  { name := "plan_q4_bf16_tc_packed_ir"
+    doc := "Lean v3.0.0 LowRustIR: Qwen4 BF16 TC 2D launch plan (128x128 vs 64x128; 0=rejected)."
+    params := [("m", .u64), ("n", .u64), ("min_tiles_128x128", .u64)]
+    body := .retU64 irPlanQ4Bf16TcExpr }
+
+theorem q4_bf16_tc_2d_tile_coverage (m n : Nat) (hAlign : n % 128 = 0) :
+    n = (n / 128) * 128 ∧
+    m ≤ ceilDivTotal m 128 * 128 ∧
+    m ≤ ceilDivTotal m 64 * 64 := by
+  simp [ceilDivTotal]
+  omega
+
+theorem q4_bf16_tc_4096_and_small_geometry :
+    packQ4Bf16TcPlan 4096 4096 110 % 65536 = 32 ∧
+    (packQ4Bf16TcPlan 4096 4096 110 / 65536) % 65536 = 32 ∧
+    (packQ4Bf16TcPlan 4096 4096 110 / 2 ^ 32) % 65536 = 256 ∧
+    (packQ4Bf16TcPlan 4096 4096 110 / 2 ^ 48) % 256 = 1 ∧
+    packQ4Bf16TcPlan 64 4096 110 % 65536 = 32 ∧
+    (packQ4Bf16TcPlan 64 4096 110 / 65536) % 65536 = 1 ∧
+    (packQ4Bf16TcPlan 64 4096 110 / 2 ^ 32) % 65536 = 128 ∧
+    (packQ4Bf16TcPlan 64 4096 110 / 2 ^ 48) % 256 = 2 ∧
+    packQ4Bf16TcPlan 4096 100 110 = 0 ∧
+    packQ4Bf16TcPlan 0 4096 110 = 0 := by
+  decide
+
+-- ============================================================================
+-- 7. Domain-Separated SplitMix64 Counter RNG in LowRustIR (`#907` Migration)
+-- ============================================================================
+
+def irRngDomainKeyScalarExpr : U64Expr :=
+  U64Expr.bitAnd (.var "subkey") (.lit (v3RngDomainGumbelBit - 1))
+
+def irRngDomainKeyScalarFn : FnDecl :=
+  { name := "rng_domain_key_scalar_ir"
+    doc := "Lean v3.0.0 LowRustIR: domain-tagged scalar RNG key (bit 63 = 0, replaces Emit.lean string template)."
+    params := [("subkey", .u64)]
+    body := .retU64 irRngDomainKeyScalarExpr }
+
+def irRngDomainKeyGumbelExpr : U64Expr :=
+  U64Expr.bitOr
+    (U64Expr.bitOr
+      (.lit v3RngDomainGumbelBit)
+      (U64Expr.shl (U64Expr.bitAnd (.var "row") (.lit (v3RngMaxRows - 1))) 32))
+    (U64Expr.bitAnd (.var "vocab_id") (.lit (v3RngMaxVocab - 1)))
+
+def irRngDomainKeyGumbelFn : FnDecl :=
+  { name := "rng_domain_key_gumbel_ir"
+    doc := "Lean v3.0.0 LowRustIR: domain-tagged Gumbel RNG key (bit 63 = 1, replaces Emit.lean string template)."
+    params := [("row", .u64), ("vocab_id", .u64)]
+    body := .retU64 irRngDomainKeyGumbelExpr }
+
+def irSplitMix64FromLaneKeyExpr : U64Expr :=
+  let seed := U64Expr.var "seed"
+  let step := U64Expr.var "step"
+  let laneKey := U64Expr.var "lane_key"
+  .letU64 "z0"
+    (U64Expr.wrapAdd
+      (U64Expr.wrapAdd seed (U64Expr.wrapMul step (.lit v3RngStepMul)))
+      (U64Expr.wrapMul laneKey (.lit v3RngLaneMul))) <|
+  .letU64 "z1"
+    (U64Expr.wrapMul (U64Expr.bitXor (.var "z0") (U64Expr.shr (.var "z0") 30)) (.lit v3RngLaneMul)) <|
+  .letU64 "z2"
+    (U64Expr.wrapMul (U64Expr.bitXor (.var "z1") (U64Expr.shr (.var "z1") 27)) (.lit v3RngMix2Mul)) <|
+  U64Expr.bitXor (.var "z2") (U64Expr.shr (.var "z2") 31)
+
+def irSplitMix64FromLaneKeyFn : FnDecl :=
+  { name := "splitmix64_from_lane_key_ir"
+    doc := "Lean v3.0.0 LowRustIR: 64-bit SplitMix64 counter avalanche (replaces Emit.lean string template)."
+    params := [("seed", .u64), ("step", .u64), ("lane_key", .u64)]
+    body := .retU64 irSplitMix64FromLaneKeyExpr }
+
+private theorem v3_rng_lit_min_eq :
+    Nat.min u64MaxNat (v3RngDomainGumbelBit - 1) = v3RngDomainGumbelBit - 1 ∧
+    Nat.min u64MaxNat v3RngDomainGumbelBit = v3RngDomainGumbelBit ∧
+    Nat.min u64MaxNat (v3RngMaxRows - 1) = v3RngMaxRows - 1 ∧
+    Nat.min u64MaxNat (v3RngMaxVocab - 1) = v3RngMaxVocab - 1 ∧
+    Nat.min u64MaxNat v3RngStepMul = v3RngStepMul ∧
+    Nat.min u64MaxNat v3RngLaneMul = v3RngLaneMul ∧
+    Nat.min u64MaxNat v3RngMix2Mul = v3RngMix2Mul ∧
+    u64MaxNat + 1 = v3RngWordMod ∧
+    (2 : Nat) ^ 32 = v3RngMaxVocab := by
+  unfold u64MaxNat v3RngDomainGumbelBit v3RngMaxRows v3RngMaxVocab v3RngStepMul v3RngLaneMul v3RngMix2Mul v3RngWordMod
+  refine ⟨Nat.min_eq_right (by omega), Nat.min_eq_right (by omega), Nat.min_eq_right (by omega),
+          Nat.min_eq_right (by omega), Nat.min_eq_right (by omega), Nat.min_eq_right (by omega),
+          Nat.min_eq_right (by omega), by omega, by decide⟩
+
+theorem ir_rng_domain_key_scalar_exact (subkey : Nat) :
+    let env : Env :=
+      { u64Val := fun s => if s == "subkey" then subkey else 0
+        boolVal := fun _ => false }
+    evalU64 env irRngDomainKeyScalarExpr = v3RngDomainKeyScalar subkey := by
+  have h := v3_rng_lit_min_eq
+  simp only [irRngDomainKeyScalarExpr, v3RngDomainKeyScalar, evalU64, beq_self_eq_true, ↓reduceIte, h.1]
+
+theorem ir_rng_domain_key_gumbel_exact (row vocabId : Nat) :
+    let env : Env :=
+      { u64Val := fun s =>
+          if s == "row" then row
+          else if s == "vocab_id" then vocabId
+          else 0
+        boolVal := fun _ => false }
+    evalU64 env irRngDomainKeyGumbelExpr = v3RngDomainKeyGumbel row vocabId := by
+  have h := v3_rng_lit_min_eq
+  have hNe : ("vocab_id" == "row") = false := by decide
+  simp only [irRngDomainKeyGumbelExpr, v3RngDomainKeyGumbel, evalU64,
+    beq_self_eq_true, hNe, ↓reduceIte, Bool.false_eq_true,
+    h.2.1, h.2.2.1, h.2.2.2.1, h.2.2.2.2.2.2.2.1, h.2.2.2.2.2.2.2.2]
+
+theorem ir_splitmix64_from_lane_key_exact (seed step laneKey : Nat) :
+    let env : Env :=
+      { u64Val := fun s =>
+          if s == "seed" then seed
+          else if s == "step" then step
+          else if s == "lane_key" then laneKey
+          else 0
+        boolVal := fun _ => false }
+    evalU64 env irSplitMix64FromLaneKeyExpr = v3SplitMix64FromLaneKey seed step laneKey := by
+  have h := v3_rng_lit_min_eq
+  have hStep : ("step" == "seed") = false := by decide
+  have hLane1 : ("lane_key" == "seed") = false := by decide
+  have hLane2 : ("lane_key" == "step") = false := by decide
+  dsimp only [irSplitMix64FromLaneKeyExpr, v3SplitMix64FromLaneKey]
+  simp only [evalU64, Env.bindU64, beq_self_eq_true, hStep, hLane1, hLane2,
+    ↓reduceIte, Bool.false_eq_true,
+    h.2.2.2.2.1, h.2.2.2.2.2.1, h.2.2.2.2.2.2.1, h.2.2.2.2.2.2.2.1]
+
+/-- Complete list of Lean v3.0.0 Layer 2 functions emitted into `generated_low_ir.rs` (15 functions). -/
 def v3LowRustIrFunctions : List FnDecl :=
   [ irMemoryPlanFitsFn
   , irSm120CarveoutKiBFn
@@ -603,6 +863,11 @@ def v3LowRustIrFunctions : List FnDecl :=
   , irSelectMoeRegimeFn
   , irCheckVisitOpFn
   , irCheckHybridStatePoolFn
-  , irVramLedgerCanReserveFn ]
+  , irVramLedgerCanReserveFn
+  , irPlanQ4Nvfp4StreamKFn
+  , irPlanQ4Bf16TcFn
+  , irRngDomainKeyScalarFn
+  , irRngDomainKeyGumbelFn
+  , irSplitMix64FromLaneKeyFn ]
 
 end LeanSonic.Proofs.V3Foundation

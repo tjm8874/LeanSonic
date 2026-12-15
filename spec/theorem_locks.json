@@ -45,6 +45,7 @@
   "LeanSonic.Generated.EmitKernel.emit_spilled_staging_buffer_mib": "d898f475466eaf0b52af90ef7d416b5a5e61f2d8e8def6824b95c3192a69a743",
   "LeanSonic.Generated.EmitKernel.emit_swa_ring_capacity_tokens": "7cded844cdb082a156e50168d91585b89106b751abd06aea667390a89746c143",
   "LeanSonic.Generated.EmitKernel.emit_swa_window_tokens": "0280eb6fedc92e3f441d65e5afb9bd3da2581cf80f7e030fb07e92c6c07b9734",
+  "LeanSonic.Generated.EmitKernel.emit_v3_rng_constants_match_spec_verify": "6555f57d0cc348a37ab84c93edb877bc29a3f28e91ce4680848d446b28eded02",
   "LeanSonic.Generated.EmitKernel.emit_vram_admission_default_reserve_mib": "c34b9519d197d34bf201676f7e5d30878b1ddc85908581efe134290d136e0804",
   "LeanSonic.Generated.EmitKernel.emit_vram_admission_flist_q38_reserve_mib": "6df3771e0db16b20a2ed74d641f89058a5e0794d01379a4b1af36a13e06536cc",
   "LeanSonic.Generated.EmitKernel.emit_vram_admission_vmm_granule_bytes": "d88303964099bfe6207da1721351d118d598125c87314b713b2d6a732bd83051",

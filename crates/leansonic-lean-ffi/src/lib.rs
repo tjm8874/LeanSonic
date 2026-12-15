@@ -63,6 +63,14 @@ extern "C" {
         margin: u64,
     ) -> u8;
     fn leansonic_v3_vram_ledger_can_reserve(current_used: u64, delta: u64, budget: u64) -> u8;
+    fn leansonic_v3_plan_q4_nvfp4_streamk_packed(m: u64, n_tot: u64, sm_count: u64) -> u64;
+    fn leansonic_v3_plan_q4_bf16_tc_packed(m: u64, n: u64, min_tiles_128x128: u64) -> u64;
+    fn leansonic_v3_rng_domain_key_scalar(subkey: u64) -> u64;
+    fn leansonic_v3_rng_domain_key_gumbel(row: u64, vocab_id: u64) -> u64;
+    fn leansonic_v3_splitmix64_from_lane_key(seed: u64, step: u64, lane_key: u64) -> u64;
+    fn leansonic_v3_compile_plan_op_packed(model_id: u64, sm_count: u64, op_idx: u64) -> u64;
+    fn leansonic_v3_verify_model_plan(model_id: u64, sm_count: u64) -> u8;
+    fn leansonic_v3_verify_fault_injected_plan(fault_kind: u64) -> u8;
 }
 
 /// Initialize the statically-linked Lean 4.36.0 runtime once (no-op when `lean-ffi` is disabled).
@@ -324,16 +332,129 @@ pub fn vram_ledger_can_reserve_layer1(current_used: u64, delta: u64, budget: u64
     }
 }
 
+pub fn plan_q4_nvfp4_streamk_packed_layer1(m: u64, n_tot: u64, sm_count: u64) -> u64 {
+    #[cfg(feature = "lean-ffi")]
+    {
+        init_lean_runtime().expect("Lean 4 runtime init");
+        unsafe { leansonic_v3_plan_q4_nvfp4_streamk_packed(m, n_tot, sm_count) }
+    }
+    #[cfg(not(feature = "lean-ffi"))]
+    {
+        leansonic_core::generated_low_ir::plan_q4_nvfp4_streamk_packed_ir(m, n_tot, sm_count)
+    }
+}
+
+pub fn plan_q4_bf16_tc_packed_layer1(m: u64, n: u64, min_tiles_128x128: u64) -> u64 {
+    #[cfg(feature = "lean-ffi")]
+    {
+        init_lean_runtime().expect("Lean 4 runtime init");
+        unsafe { leansonic_v3_plan_q4_bf16_tc_packed(m, n, min_tiles_128x128) }
+    }
+    #[cfg(not(feature = "lean-ffi"))]
+    {
+        leansonic_core::generated_low_ir::plan_q4_bf16_tc_packed_ir(m, n, min_tiles_128x128)
+    }
+}
+
+pub fn rng_domain_key_scalar_layer1(subkey: u64) -> u64 {
+    #[cfg(feature = "lean-ffi")]
+    {
+        init_lean_runtime().expect("Lean 4 runtime init");
+        unsafe { leansonic_v3_rng_domain_key_scalar(subkey) }
+    }
+    #[cfg(not(feature = "lean-ffi"))]
+    {
+        leansonic_core::generated_low_ir::rng_domain_key_scalar_ir(subkey)
+    }
+}
+
+pub fn rng_domain_key_gumbel_layer1(row: u64, vocab_id: u64) -> u64 {
+    #[cfg(feature = "lean-ffi")]
+    {
+        init_lean_runtime().expect("Lean 4 runtime init");
+        unsafe { leansonic_v3_rng_domain_key_gumbel(row, vocab_id) }
+    }
+    #[cfg(not(feature = "lean-ffi"))]
+    {
+        leansonic_core::generated_low_ir::rng_domain_key_gumbel_ir(row, vocab_id)
+    }
+}
+
+pub fn splitmix64_from_lane_key_layer1(seed: u64, step: u64, lane_key: u64) -> u64 {
+    #[cfg(feature = "lean-ffi")]
+    {
+        init_lean_runtime().expect("Lean 4 runtime init");
+        unsafe { leansonic_v3_splitmix64_from_lane_key(seed, step, lane_key) }
+    }
+    #[cfg(not(feature = "lean-ffi"))]
+    {
+        leansonic_core::generated_low_ir::splitmix64_from_lane_key_ir(seed, step, lane_key)
+    }
+}
+
+/// Layer 1 `Core/PlanIR.lean` bytecode instruction fetch (`0` = invalid or EOF).
+/// Requires `--features lean-ffi` to invoke Lean directly; returns `None` when disabled.
+pub fn compile_plan_op_packed_layer1(model_id: u64, sm_count: u64, op_idx: u64) -> Option<u64> {
+    #[cfg(feature = "lean-ffi")]
+    {
+        init_lean_runtime().expect("Lean 4 runtime init");
+        let w = unsafe { leansonic_v3_compile_plan_op_packed(model_id, sm_count, op_idx) };
+        if w == 0 {
+            None
+        } else {
+            Some(w)
+        }
+    }
+    #[cfg(not(feature = "lean-ffi"))]
+    {
+        let _ = (model_id, sm_count, op_idx);
+        None
+    }
+}
+
+/// Layer 1 `Core/PlanIR.lean` causal DAG + launch-bounds verifier for compiled model plans.
+pub fn verify_model_plan_layer1(model_id: u64, sm_count: u64) -> Option<bool> {
+    #[cfg(feature = "lean-ffi")]
+    {
+        init_lean_runtime().expect("Lean 4 runtime init");
+        Some(unsafe { leansonic_v3_verify_model_plan(model_id, sm_count) != 0 })
+    }
+    #[cfg(not(feature = "lean-ffi"))]
+    {
+        let _ = (model_id, sm_count);
+        None
+    }
+}
+
+/// Layer 1 Red-Control verifier: executes Lean's `verifyFaultInjectedPlan(fault_kind)` directly.
+pub fn verify_fault_injected_plan_layer1(fault_kind: u64) -> Option<bool> {
+    #[cfg(feature = "lean-ffi")]
+    {
+        init_lean_runtime().expect("Lean 4 runtime init");
+        Some(unsafe { leansonic_v3_verify_fault_injected_plan(fault_kind) != 0 })
+    }
+    #[cfg(not(feature = "lean-ffi"))]
+    {
+        let _ = fault_kind;
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use leansonic_core::generated_low_ir::{
         check_hybrid_state_pool_ir, check_rtx_pro_4500_kernel_ir, check_rtx_pro_5000_kernel_ir,
         check_visit_op_ir, memory_plan_fits_ir, plan_prefill_i8_gemm_packed_ir,
-        plan_q4_gemv_2560_packed_ir, select_moe_regime_packed_ir, sm120_carveout_kib_ir,
-        vram_ledger_can_reserve_ir,
+        plan_q4_bf16_tc_packed_ir, plan_q4_gemv_2560_packed_ir, plan_q4_nvfp4_streamk_packed_ir,
+        rng_domain_key_gumbel_ir, rng_domain_key_scalar_ir, select_moe_regime_packed_ir,
+        sm120_carveout_kib_ir, splitmix64_from_lane_key_ir, vram_ledger_can_reserve_ir,
     };
     use leansonic_core::generated_sku_portability::MemoryTopology;
+    use leansonic_core::generated_spec::{
+        rng_domain_key_gumbel_ssot, rng_domain_key_scalar_ssot, splitmix64_from_lane_key_ssot,
+        RNG_DOMAIN_KEY_VECTORS_907,
+    };
     use leansonic_core::vram_admission::{memory_plan_fits, VramBudgetLedger};
 
     #[test]
@@ -497,6 +618,93 @@ mod tests {
                         assert_eq!(l2, ledger.try_reserve("probe", delta as usize).is_ok());
                     }
                 }
+            }
+        }
+
+        // 11. Qwen4 NVFP4 Stream-K planner (Pro 5000 = 110 SMs, Pro 4500 = 82 SMs, faults = 0)
+        for &m in &[0u64, 1, 64, 128, 4096] {
+            for &n_tot in &[0u64, 100, 128, 256, 4096] {
+                for &sm in &[0u64, 82, 110, 65_536] {
+                    assert_eq!(
+                        plan_q4_nvfp4_streamk_packed_layer1(m, n_tot, sm),
+                        plan_q4_nvfp4_streamk_packed_ir(m, n_tot, sm)
+                    );
+                }
+            }
+        }
+
+        // 12. Qwen4 BF16 TC 2D planner (128x128 vs 64x128)
+        for &m in &[0u64, 1, 64, 95, 96, 128, 4096, 65_536 * 128] {
+            for &n in &[0u64, 100, 128, 4096] {
+                assert_eq!(
+                    plan_q4_bf16_tc_packed_layer1(m, n, 110),
+                    plan_q4_bf16_tc_packed_ir(m, n, 110)
+                );
+            }
+        }
+
+        // 13-15. 3-way parity: Layer 1 Lean == Layer 2 LowRustIR == generated_spec RNG (#907)
+        for &(is_gumbel, arg0, arg1, expected) in &RNG_DOMAIN_KEY_VECTORS_907 {
+            if is_gumbel {
+                let l1 = rng_domain_key_gumbel_layer1(arg0, arg1);
+                let l2 = rng_domain_key_gumbel_ir(arg0, arg1);
+                let ssot = rng_domain_key_gumbel_ssot(arg0 as u32, arg1 as u32);
+                assert_eq!(l1, expected);
+                assert_eq!(l2, expected);
+                assert_eq!(ssot, expected);
+            } else {
+                let l1 = rng_domain_key_scalar_layer1(arg0);
+                let l2 = rng_domain_key_scalar_ir(arg0);
+                let ssot = rng_domain_key_scalar_ssot(arg0);
+                assert_eq!(l1, expected);
+                assert_eq!(l2, expected);
+                assert_eq!(ssot, expected);
+            }
+        }
+        for &seed in &[0u64, 42, 0xDEAD_BEEF_CAFE_BABE, u64::MAX] {
+            for &step in &[0u64, 1, 17, u64::MAX] {
+                let k_scalar = rng_domain_key_scalar_layer1(1);
+                let k_gumbel = rng_domain_key_gumbel_layer1(0, 1);
+                assert_ne!(k_scalar, k_gumbel);
+                let s1 = splitmix64_from_lane_key_layer1(seed, step, k_scalar);
+                let s2 = splitmix64_from_lane_key_ir(seed, step, k_scalar);
+                let s3 = splitmix64_from_lane_key_ssot(seed, step, k_scalar);
+                assert_eq!(s1, s2);
+                assert_eq!(s2, s3);
+                let g1 = splitmix64_from_lane_key_layer1(seed, step, k_gumbel);
+                let g2 = splitmix64_from_lane_key_ir(seed, step, k_gumbel);
+                let g3 = splitmix64_from_lane_key_ssot(seed, step, k_gumbel);
+                assert_eq!(g1, g2);
+                assert_eq!(g2, g3);
+                assert_ne!(s1, g1);
+            }
+        }
+
+        // 16-18. Layer 1 PlanIR compiled schedule verification + Red-Control planted faults
+        #[cfg(feature = "lean-ffi")]
+        {
+            assert_eq!(verify_model_plan_layer1(0, 110), Some(true));
+            assert_eq!(verify_model_plan_layer1(0, 82), Some(true));
+            assert_eq!(verify_model_plan_layer1(1, 110), Some(true));
+            assert_eq!(verify_model_plan_layer1(1, 82), Some(true));
+            assert_eq!(verify_model_plan_layer1(0, 0), Some(false));
+            assert_eq!(verify_model_plan_layer1(2, 110), Some(false));
+
+            // Fetch compiled Qwen4 Stream-K op (index 2) for Pro 5000 & Pro 4500
+            let op5000 = compile_plan_op_packed_layer1(1, 110, 2).expect("op 2 exists");
+            assert_eq!(op5000 & 0xF, 2); // PlanOpKind::prefillNvfp4StreamK
+            assert_eq!((op5000 >> 24) & 0xFFFF, 110);
+            assert_eq!((op5000 >> 40) & 0x3FF, 256);
+            assert_eq!((op5000 >> 50) & 1, 1);
+
+            let op4500 = compile_plan_op_packed_layer1(1, 82, 2).expect("op 2 exists");
+            assert_eq!(op4500 & 0xF, 2);
+            assert_eq!((op4500 >> 24) & 0xFFFF, 82);
+            assert_eq!(compile_plan_op_packed_layer1(1, 110, 99), None);
+
+            // Red-Control: all 4 planted-fault plans rejected by Lean's causal verifier
+            for fault_kind in 0..4 {
+                assert_eq!(verify_fault_injected_plan_layer1(fault_kind), Some(false));
             }
         }
     }

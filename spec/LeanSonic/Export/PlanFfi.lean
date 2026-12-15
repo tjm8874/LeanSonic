@@ -7,12 +7,16 @@
 -/
 
 import LeanSonic.Core.HardwareAxioms
+import LeanSonic.Core.MathAndIsa
+import LeanSonic.Core.PlanIR
 import LeanSonic.Policy.ModelAndServingPolicy
 import LeanSonic.Proofs.V3Foundation
 
 namespace LeanSonic.Export.PlanFfi
 
 open LeanSonic.Core.HardwareAxioms
+open LeanSonic.Core.MathAndIsa
+open LeanSonic.Core.PlanIR
 open LeanSonic.Policy.ModelAndServing
 open LeanSonic.Proofs.V3Foundation
 
@@ -76,5 +80,37 @@ def ffiCheckHybridStatePool
 def ffiVramLedgerCanReserve (currentUsed delta budget : UInt64) : UInt8 :=
   if vramLedgerCanReserveNat currentUsed.toNat delta.toNat budget.toNat
   then 1 else 0
+
+@[export leansonic_v3_plan_q4_nvfp4_streamk_packed]
+def ffiPlanQ4Nvfp4StreamKPacked (m nTot smCount : UInt64) : UInt64 :=
+  UInt64.ofNat (packQ4Nvfp4StreamKPlan m.toNat nTot.toNat smCount.toNat)
+
+@[export leansonic_v3_plan_q4_bf16_tc_packed]
+def ffiPlanQ4Bf16TcPacked (m n minTiles128x128 : UInt64) : UInt64 :=
+  UInt64.ofNat (packQ4Bf16TcPlan m.toNat n.toNat minTiles128x128.toNat)
+
+@[export leansonic_v3_rng_domain_key_scalar]
+def ffiRngDomainKeyScalar (subkey : UInt64) : UInt64 :=
+  UInt64.ofNat (v3RngDomainKeyScalar subkey.toNat)
+
+@[export leansonic_v3_rng_domain_key_gumbel]
+def ffiRngDomainKeyGumbel (row vocabId : UInt64) : UInt64 :=
+  UInt64.ofNat (v3RngDomainKeyGumbel row.toNat vocabId.toNat)
+
+@[export leansonic_v3_splitmix64_from_lane_key]
+def ffiSplitMix64FromLaneKey (seed step laneKey : UInt64) : UInt64 :=
+  UInt64.ofNat (v3SplitMix64FromLaneKey seed.toNat step.toNat laneKey.toNat)
+
+@[export leansonic_v3_compile_plan_op_packed]
+def ffiCompilePlanOpPacked (modelId smCount opIdx : UInt64) : UInt64 :=
+  UInt64.ofNat (compileModelPlanOpPacked modelId.toNat smCount.toNat opIdx.toNat)
+
+@[export leansonic_v3_verify_model_plan]
+def ffiVerifyModelPlan (modelId smCount : UInt64) : UInt8 :=
+  if verifyModelPlan modelId.toNat smCount.toNat then 1 else 0
+
+@[export leansonic_v3_verify_fault_injected_plan]
+def ffiVerifyFaultInjectedPlan (faultKind : UInt64) : UInt8 :=
+  if verifyFaultInjectedPlan faultKind.toNat then 1 else 0
 
 end LeanSonic.Export.PlanFfi

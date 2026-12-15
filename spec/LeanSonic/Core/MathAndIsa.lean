@@ -125,4 +125,46 @@ theorem slot_bands_disjoint_forall (s1 s2 specWindow : Nat) (hNe : s1 ≠ s2) :
     have hGt : s2 < s1 := by omega
     exact Nat.mul_le_mul_right (1 + specWindow) hGt
 
+-- ============================================================================
+-- 4. Pure 64-Bit Domain-Separated SplitMix64 Counter RNG (`#907`)
+-- ============================================================================
+
+def v3RngStepMul : Nat := 11400714819323198485
+def v3RngLaneMul : Nat := 13787848793156543929
+def v3RngMix2Mul : Nat := 10723151780598845931
+def v3RngDomainGumbelBit : Nat := 9223372036854775808
+def v3RngMaxRows : Nat := 2147483648
+def v3RngMaxVocab : Nat := 4294967296
+def v3RngWordMod : Nat := 18446744073709551616
+
+def v3RngDomainKeyScalar (subkey : Nat) : Nat :=
+  Nat.land subkey (v3RngDomainGumbelBit - 1)
+
+def v3RngDomainKeyGumbel (row vocabId : Nat) : Nat :=
+  Nat.lor
+    (Nat.lor v3RngDomainGumbelBit
+      ((Nat.land row (v3RngMaxRows - 1) * v3RngMaxVocab) % v3RngWordMod))
+    (Nat.land vocabId (v3RngMaxVocab - 1))
+
+def v3SplitMix64FromLaneKey (seed step laneKey : Nat) : Nat :=
+  let z0 := ((seed + (step * v3RngStepMul) % v3RngWordMod) % v3RngWordMod +
+             (laneKey * v3RngLaneMul) % v3RngWordMod) % v3RngWordMod
+  let z1 := (Nat.xor z0 (z0 / 2 ^ 30) * v3RngLaneMul) % v3RngWordMod
+  let z2 := (Nat.xor z1 (z1 / 2 ^ 27) * v3RngMix2Mul) % v3RngWordMod
+  Nat.xor z2 (z2 / 2 ^ 31)
+
+/-- Concrete verification that the bitwise 64-bit RNG keys match `#907` domain separation
+    and produce strictly distinct SplitMix64 avalanche outputs for scalar(1) vs gumbel(0, 1). -/
+theorem v3_rng_domain_keys_and_splitmix64_verified :
+    v3RngDomainKeyScalar 0 = 0 ∧
+    v3RngDomainKeyScalar 1 = 1 ∧
+    v3RngDomainKeyScalar 42 = 42 ∧
+    v3RngDomainKeyGumbel 0 0 = 9223372036854775808 ∧
+    v3RngDomainKeyGumbel 0 1 = 9223372036854775809 ∧
+    v3RngDomainKeyGumbel 1 1 = 9223372041149743105 ∧
+    v3RngDomainKeyScalar 1 ≠ v3RngDomainKeyGumbel 0 1 ∧
+    v3SplitMix64FromLaneKey 42 0 (v3RngDomainKeyScalar 1) ≠
+      v3SplitMix64FromLaneKey 42 0 (v3RngDomainKeyGumbel 0 1) := by
+  decide
+
 end LeanSonic.Core.MathAndIsa

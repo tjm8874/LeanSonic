@@ -149,18 +149,27 @@ impl Qwen4GpuEngine {
             (&mut k_v as *mut i32).cast(),
             (&mut po as *mut i32).cast(),
         ];
-        let gx = (n as u32) / 128;
-        let gy128 = (m as u32).div_ceil(128);
-        if m >= 96 && gx * gy128 >= 110 {
-            self.launch(self.fns.pf_bf16_gemm_tc_128x128, gx, gy128, 256, &mut args)
-        } else {
-            self.launch(
-                self.fns.pf_bf16_gemm_tc_128,
-                gx,
-                (m as u32).div_ceil(64),
-                128,
-                &mut args,
-            )
+        if m <= 0 || n <= 0 {
+            return Err(format!(
+                "plan_q4_bf16_tc_packed_ir rejected non-positive dims (m={m}, n={n})"
+            ));
+        }
+        let packed = crate::generated_low_ir::plan_q4_bf16_tc_packed_ir(m as u64, n as u64, 110);
+        if packed == 0 {
+            return Err(format!(
+                "plan_q4_bf16_tc_packed_ir rejected invalid launch (m={m}, n={n})"
+            ));
+        }
+        let gx = (packed & 0xFFFF) as u32;
+        let gy = ((packed >> 16) & 0xFFFF) as u32;
+        let bx = ((packed >> 32) & 0xFFFF) as u32;
+        let kernel_id = ((packed >> 48) & 0xFF) as u8;
+        match kernel_id {
+            1 => self.launch(self.fns.pf_bf16_gemm_tc_128x128, gx, gy, bx, &mut args),
+            2 => self.launch(self.fns.pf_bf16_gemm_tc_128, gx, gy, bx, &mut args),
+            other => Err(format!(
+                "plan_q4_bf16_tc_packed_ir returned unknown kernel_id={other} (m={m}, n={n})"
+            )),
         }
     }
 
@@ -1678,5 +1687,32 @@ impl Qwen4GpuEngine {
             }
         }
         Ok(next_toks)
+    }
+}
+
+#[cfg(test)]
+mod v3_bf16_tc_launch_planner_tests {
+    use crate::generated_low_ir::plan_q4_bf16_tc_packed_ir;
+
+    #[test]
+    fn bf16_tc_planner_selects_tile_regime_and_rejects_faults() {
+        // Large prefill (4096x4096): selects 128x128 (kernel_id=1, 32x32 grid, 256 threads)
+        let p_large = plan_q4_bf16_tc_packed_ir(4096, 4096, 110);
+        assert_eq!(p_large & 0xFFFF, 32);
+        assert_eq!((p_large >> 16) & 0xFFFF, 32);
+        assert_eq!((p_large >> 32) & 0xFFFF, 256);
+        assert_eq!((p_large >> 48) & 0xFF, 1);
+
+        // Short prefill (m=64 < 96): selects 64x128 (kernel_id=2, 32x1 grid, 128 threads)
+        let p_small = plan_q4_bf16_tc_packed_ir(64, 4096, 110);
+        assert_eq!(p_small & 0xFFFF, 32);
+        assert_eq!((p_small >> 16) & 0xFFFF, 1);
+        assert_eq!((p_small >> 32) & 0xFFFF, 128);
+        assert_eq!((p_small >> 48) & 0xFF, 2);
+
+        // Red-Control planted faults: m=0, unaligned n, grid_y overflow (> 65535)
+        assert_eq!(plan_q4_bf16_tc_packed_ir(0, 4096, 110), 0);
+        assert_eq!(plan_q4_bf16_tc_packed_ir(4096, 100, 110), 0);
+        assert_eq!(plan_q4_bf16_tc_packed_ir(65_536 * 128, 4096, 110), 0);
     }
 }

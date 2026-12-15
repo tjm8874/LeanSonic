@@ -221,26 +221,24 @@ pub const RNG_DOMAIN_GUMBEL_BIT_907: u64 = 9223372036854775808;
 pub const RNG_MAX_ROWS_907: u64 = 2147483648;
 
 /// Domain-tagged scalar lane key (`bit 63 = 0`, `SpecVerify.lean::rng_domain_keys_disjoint_and_injective_907`).
+/// Delegated 1-to-1 to Lean v3.0.0 `LowRustIR` (`generated_low_ir::rng_domain_key_scalar_ir`).
 #[inline]
 pub const fn rng_domain_key_scalar_ssot(subkey: u64) -> u64 {
-    subkey & (RNG_DOMAIN_GUMBEL_BIT_907 - 1)
+    crate::generated_low_ir::rng_domain_key_scalar_ir(subkey)
 }
 
 /// Domain-tagged Gumbel candidate lane key (`bit 63 = 1`, `SpecVerify.lean::rng_domain_keys_disjoint_and_injective_907`).
+/// Delegated 1-to-1 to Lean v3.0.0 `LowRustIR` (`generated_low_ir::rng_domain_key_gumbel_ir`).
 #[inline]
 pub const fn rng_domain_key_gumbel_ssot(row: u32, vocab_id: u32) -> u64 {
-    RNG_DOMAIN_GUMBEL_BIT_907 | (((row as u64) & (RNG_MAX_ROWS_907 - 1)) << 32) | (vocab_id as u64)
+    crate::generated_low_ir::rng_domain_key_gumbel_ir(row as u64, vocab_id as u64)
 }
 
 /// SplitMix64 64-bit counter avalanche from a Lean-verified domain-separated `lane_key` (`#907`).
+/// Delegated 1-to-1 to Lean v3.0.0 `LowRustIR` (`generated_low_ir::splitmix64_from_lane_key_ir`).
 #[inline]
 pub const fn splitmix64_from_lane_key_ssot(seed: u64, step: u64, lane_key: u64) -> u64 {
-    let mut z = seed
-        .wrapping_add(step.wrapping_mul(RNG_STEP_MUL_907))
-        .wrapping_add(lane_key.wrapping_mul(RNG_LANE_MUL_907));
-    z = (z ^ (z >> 30)).wrapping_mul(RNG_LANE_MUL_907);
-    z = (z ^ (z >> 27)).wrapping_mul(RNG_MIX2_MUL_907);
-    z ^ (z >> 31)
+    crate::generated_low_ir::splitmix64_from_lane_key_ir(seed, step, lane_key)
 }
 
 /// Lean-emitted RNG domain-key verification vectors `(is_gumbel, arg0, arg1, expected_key)` (`#907`).

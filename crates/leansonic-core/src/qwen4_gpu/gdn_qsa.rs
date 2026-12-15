@@ -75,9 +75,27 @@ impl Qwen4GpuEngine {
         n1: i32,
         post_op: i32,
     ) -> Result<(), String> {
-        let n_tot = (n0 + n1) as u32;
-        let mn_tiles = (m as u32).div_ceil(128) * (n_tot / 128);
-        let gx = mn_tiles.min(self.sm_count).max(1);
+        let n_tot = n0.saturating_add(n1);
+        if m <= 0 || n_tot <= 0 {
+            return Err(format!(
+                "plan_q4_nvfp4_streamk_packed_ir rejected non-positive dims (m={m}, n0={n0}, n1={n1})"
+            ));
+        }
+        let packed = crate::generated_low_ir::plan_q4_nvfp4_streamk_packed_ir(
+            m as u64,
+            n_tot as u64,
+            self.sm_count as u64,
+        );
+        if packed == 0 {
+            return Err(format!(
+                "plan_q4_nvfp4_streamk_packed_ir rejected invalid launch (m={m}, n_tot={n_tot}, sm_count={})",
+                self.sm_count
+            ));
+        }
+        let gx = (packed & 0xFFFF) as u32;
+        let bx = ((packed >> 16) & 0xFFFF) as u32;
+        let dyn_smem = ((packed >> 32) & 0xFFFF) as u32;
+        debug_assert_eq!((packed >> 48) & 1, 1, "NVFP4 Stream-K requires SMEM opt-in");
         let mut wc = w.codes.ptr;
         let mut ws = w.scales.ptr;
         let mut wg = w.gs.ptr;
@@ -114,8 +132,8 @@ impl Qwen4GpuEngine {
             self.fns.pf_nvfp4_streamk_gemm,
             gx,
             1,
-            256,
-            55_296,
+            bx,
+            dyn_smem,
             &mut args,
         )
     }
@@ -3179,4 +3197,33 @@ where
     bd.host_pack_ms = t_pack.elapsed().as_secs_f64() * 1000.0;
     debug_assert_eq!(rec.len(), rec_exact_bytes);
     Ok((rec, bd))
+}
+
+#[cfg(test)]
+mod v3_nvfp4_launch_planner_tests {
+    use crate::generated_low_ir::plan_q4_nvfp4_streamk_packed_ir;
+
+    #[test]
+    fn nvfp4_streamk_planner_matches_dual_blackwell_and_rejects_faults() {
+        // RTX PRO 5000 (110 SMs) & RTX PRO 4500 (82 SMs) at 4096x4096
+        let p5000 = plan_q4_nvfp4_streamk_packed_ir(4096, 4096, 110);
+        assert_eq!(p5000 & 0xFFFF, 110);
+        assert_eq!((p5000 >> 16) & 0xFFFF, 256);
+        assert_eq!((p5000 >> 32) & 0xFFFF, 55_296);
+        assert_eq!((p5000 >> 48) & 1, 1);
+
+        let p4500 = plan_q4_nvfp4_streamk_packed_ir(4096, 4096, 82);
+        assert_eq!(p4500 & 0xFFFF, 82);
+        assert_eq!((p4500 >> 32) & 0xFFFF, 55_296);
+
+        // Small problem clamps grid_x to mn_tiles (1 * 2 = 2 < 110)
+        let p_small = plan_q4_nvfp4_streamk_packed_ir(64, 256, 110);
+        assert_eq!(p_small & 0xFFFF, 2);
+
+        // Red-Control planted faults: zero rows, unaligned N, zero SMs, >65535 SMs
+        assert_eq!(plan_q4_nvfp4_streamk_packed_ir(0, 4096, 110), 0);
+        assert_eq!(plan_q4_nvfp4_streamk_packed_ir(4096, 100, 110), 0);
+        assert_eq!(plan_q4_nvfp4_streamk_packed_ir(4096, 4096, 0), 0);
+        assert_eq!(plan_q4_nvfp4_streamk_packed_ir(4096, 4096, 65_536), 0);
+    }
 }
