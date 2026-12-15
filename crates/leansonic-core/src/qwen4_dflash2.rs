@@ -504,8 +504,6 @@ struct Q4Df2BatchScratch {
     h_commit_metas: PinnedHostBuf,
     graphs: std::collections::HashMap<(usize, usize), CapturedGraphExec>,
     commit_graphs: std::collections::HashMap<usize, CapturedGraphExec>,
-    commit_warmed: bool,
-    draft_warmed: bool,
 }
 
 unsafe impl Send for Q4Df2BatchScratch {}
@@ -559,8 +557,6 @@ impl Q4Df2BatchScratch {
             h_commit_metas: PinnedHostBuf::alloc_zeroed(ctx, max_c * 4 * 4)?,
             graphs: std::collections::HashMap::new(),
             commit_graphs: std::collections::HashMap::new(),
-            commit_warmed: false,
-            draft_warmed: false,
         })
     }
 }
@@ -2502,7 +2498,11 @@ impl Qwen4DFlash2Drafter {
             return Ok(());
         }
 
-        let can_graph_c = !self.graph_failed && bs.commit_warmed;
+        // Issue #962: Use drafter-wide `self.commit_warmed` (already initialized during load by
+        // `warmup_before_graph_capture`) instead of a lazy batch-only warmup flag so the first
+        // non-fast-path `c` bucket captures in cycle 1 rather than lazily allocating a 2 MiB
+        // CUDA Graph on cycle 2.
+        let can_graph_c = !self.graph_failed && self.commit_warmed;
         if can_graph_c {
             if let Some(g) = bs.commit_graphs.get(&c) {
                 g.replay()?;
@@ -2648,7 +2648,6 @@ impl Qwen4DFlash2Drafter {
             }
         } else {
             run_commit_body(stream)?;
-            self.batch_scr.as_mut().unwrap().commit_warmed = true;
         }
         for (si, &sl) in slots.iter().enumerate() {
             let kk = keeps[si] as usize;
@@ -3375,8 +3374,9 @@ impl Qwen4DFlash2Drafter {
         }
 
         let is_canon_slots = slots.iter().enumerate().all(|(i, &sl)| i == sl);
-        let can_graph_b =
-            is_canon_slots && self.mask_ready && bs.draft_warmed && !self.graph_failed;
+        // Issue #962: Capture as soon as `self.mask_ready` is true (matching single-slot
+        // `enqueue_draft_nosync`), avoiding a deferred extra graph capture on cycle 2.
+        let can_graph_b = is_canon_slots && self.mask_ready && !self.graph_failed;
         let gkey = (c, n);
         if can_graph_b {
             if let Some(g) = bs.graphs.get(&gkey) {
@@ -3762,7 +3762,6 @@ impl Qwen4DFlash2Drafter {
             }
         } else {
             run_draft_body(stream)?;
-            self.batch_scr.as_mut().unwrap().draft_warmed = true;
         }
         self.mask_ready = true;
 

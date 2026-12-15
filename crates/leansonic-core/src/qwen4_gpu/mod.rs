@@ -1395,7 +1395,9 @@ impl Qwen4GpuEngine {
         self.mtp_tree_rescues = 0;
         self.suffix_copy_streak = 0;
         self.suffix_copy_cooldown = 0;
-        self.suffix_cursors.clear_slot(self.active_slot);
+        // Issue #962: `swap_slot_state(slot)` already placed the active slot's cursor into
+        // index `0` (mirroring `pos`, `ple_prev*`, and `layers`), so reset must clear index `0`.
+        self.suffix_cursors.clear_slot(0);
         let prev_pos = self.pos;
         self.pos = 0;
         self.ple_prev1 = Q4_PLE_EOS_ID;

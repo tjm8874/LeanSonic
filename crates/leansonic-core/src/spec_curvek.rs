@@ -1241,4 +1241,21 @@ mod tests {
         assert_eq!(alloc.total_rows, 4 + alloc.per_slot_k.iter().sum::<usize>());
         assert!(alloc.bucket_rows >= alloc.total_rows);
     }
+
+    #[test]
+    fn q4_slot_suffix_bank_swap_and_clear_slot0_preserves_peer_962() {
+        let mut bank = Q4SlotSuffixBank::new();
+        bank.arm(0, 10, 12, 40);
+        bank.arm(5, 22, 16, 80);
+
+        // Simulate `prefill_slot(5)` / `reset_slot(5)`:
+        // swap slot 5 into index 0 -> clear index 0 -> swap back.
+        bank.swap_with_slot0(5);
+        bank.clear_slot(0);
+        bank.swap_with_slot0(5);
+
+        assert!(bank.get(5).is_none(), "slot 5 must be cleared after reset");
+        let c0 = bank.get(0).expect("slot 0 cursor must remain intact");
+        assert_eq!((c0.src_pos, c0.match_len, c0.anchored_n), (10, 12, 40));
+    }
 }
