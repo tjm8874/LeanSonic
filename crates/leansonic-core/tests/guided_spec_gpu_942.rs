@@ -38,53 +38,37 @@ fn guided_spec_multi_span_forced_cursor_and_serving_request_942() {
         .as_ref()
         .expect("response_format must be populated");
 
-    let mut vocab: Vec<Vec<u8>> = (0u8..128u8).map(|b| vec![b]).collect();
+    // Unique-token vocabulary where each forced JSON key span satisfies `hUnique` (`count_allowed() == 1`, #952):
+    let mut vocab: Vec<Vec<u8>> = vec![
+        b"\"".to_vec(),
+        b"Tokyo".to_vec(),
+        b"Japan".to_vec(),
+        b"Asia".to_vec(),
+    ];
+    let tok_quote = 0u32;
+    let tok_tokyo = 1u32;
+    let tok_japan = 2u32;
+    let tok_asia = 3u32;
     let tok_city_key = vocab.len() as u32;
     vocab.push(b"{\"city\": \"".to_vec());
-    let tok_tokyo = vocab.len() as u32;
-    vocab.push(b"Tokyo".to_vec());
-    let tok_country_key = vocab.len() as u32;
-    vocab.push(b"\", \"country\": \"".to_vec());
-    let tok_japan = vocab.len() as u32;
-    vocab.push(b"Japan".to_vec());
-    let tok_cont_key = vocab.len() as u32;
-    vocab.push(b"\", \"continent\": \"".to_vec());
-    let tok_asia = vocab.len() as u32;
-    vocab.push(b"Asia".to_vec());
-    let tok_pop_key = vocab.len() as u32;
-    vocab.push(b"\", \"population\": ".to_vec());
+    let tok_after_q_country = vocab.len() as u32;
+    vocab.push(b", \"country\": \"".to_vec());
+    let tok_after_q_cont = vocab.len() as u32;
+    vocab.push(b", \"continent\": \"".to_vec());
     let eos = vocab.len() as u32;
     vocab.push(Vec::new());
 
-    let shared = SharedGrammarVocab::from_vocab_bytes(vocab);
-    let _cg = CompiledGrammar::from_response_format_shared(rf, &shared, vec![eos], 64)
+    let shared2 = SharedGrammarVocab::from_vocab_bytes(vocab);
+    let cg2 = CompiledGrammar::from_response_format_shared(rf, &shared2, vec![eos], 64)
         .expect("CompiledGrammar must compile");
-
-    // Draft sequence spanning multiple forced JSON key spans:
-    // `{"city": "` (forced) -> `Tokyo` -> `"` -> `, "country": "` (forced!) -> `Japan` -> `"` -> `, "continent": "` (forced!)
-    let tok_colon_country = shared.vocab_bytes.len() as u32;
-    let _ = (
-        tok_country_key,
-        tok_cont_key,
-        tok_pop_key,
-        tok_colon_country,
-    );
-
-    let mut vocab2 = (*shared.vocab_bytes).clone();
-    let tok_after_q_country = vocab2.len() as u32;
-    vocab2.push(b", \"country\": \"".to_vec());
-    let tok_after_q_cont = vocab2.len() as u32;
-    vocab2.push(b", \"continent\": \"".to_vec());
-    let shared2 = SharedGrammarVocab::from_vocab_bytes(vocab2);
-    let cg2 = CompiledGrammar::from_response_format_shared(rf, &shared2, vec![eos], 64).unwrap();
 
     let drafts = vec![
         tok_city_key,
         tok_tokyo,
-        b'"' as u32,
+        tok_quote,
         tok_after_q_country,
         tok_japan,
-        b'"' as u32,
+        tok_quote,
         tok_after_q_cont,
         tok_asia,
     ];
@@ -93,7 +77,7 @@ fn guided_spec_multi_span_forced_cursor_and_serving_request_942() {
     assert_eq!(
         plan.is_forced,
         vec![true, false, false, true, false, false, true, false],
-        "all 3 forced key spans MUST align draft cursor without halting at span 1"
+        "all 3 strictly-unique forced key spans MUST align draft cursor without halting at span 1"
     );
     // Forced tokens MUST be excluded from non-forced acceptance counts (`CurveK` / `DraftPolicy`).
     assert_eq!(plan.count_non_forced_drafted(), 5);
@@ -204,20 +188,18 @@ fn gpu_qwen4_guided_spec_0ulp_and_abba_942() {
         .expect("compile grammar")
     };
 
-    // Single-span baseline (pre-#942 / pre-tessera#3325): splices at most ONE forced span
-    // and halts immediately without advancing `di += forced_span.len()` across it!
+    // Single-span baseline (pre-#942 / pre-tessera#3325) with strict `#952` `hUnique` guard:
     let walk_single_span =
         |g: &CompiledGrammar, drafts: &[u32], max_window: usize| -> ForcedDraftPlan {
             let mut plan = ForcedDraftPlan::default();
             let mut sim = g.clone_state_snapshot();
             let mut di = 0usize;
             while plan.tokens.len() < max_window {
-                let forced_span = sim.forced_continuation();
+                let forced_span = sim.unique_forced_span();
                 if !forced_span.is_empty() {
                     let take = forced_span.len().min(max_window - plan.tokens.len());
                     plan.tokens.extend_from_slice(&forced_span[..take]);
                     plan.is_forced.extend(std::iter::repeat_n(true, take));
-                    // Pre-#942 behavior: halt after splicing the first forced span without aligning `di`!
                     break;
                 }
                 let Some(&dt) = drafts.get(di) else {
@@ -236,7 +218,7 @@ fn gpu_qwen4_guided_spec_0ulp_and_abba_942() {
             plan
         };
 
-    // Helper: Reference (`--spec 0` + Jump-Forward forced_continuation, ground truth `0-ULP`).
+    // Helper: PURE grammar-masked `--spec 0` Reference (NO `forced_continuation()`, `#952` ground truth!).
     let run_ref_solo = |gpu: &mut Qwen4GpuEngine| -> (Vec<u32>, usize, f64) {
         gpu.reset_slot(0).unwrap();
         gpu.set_forbid_thinking(true);
@@ -249,19 +231,6 @@ fn gpu_qwen4_guided_spec_0ulp_and_abba_942() {
         let t0 = Instant::now();
         let mut steps = 0usize;
         while out.len() < max_new && cur != QWEN_TOK_IM_END && cur != QWEN_TOK_ENDOFTEXT {
-            let forced = g.forced_continuation();
-            if !forced.is_empty() {
-                for ft in forced {
-                    let _ = gpu.forward_token(cur, false).unwrap();
-                    steps += 1;
-                    out.push(ft);
-                    cur = ft;
-                    if out.len() >= max_new || cur == QWEN_TOK_IM_END || cur == QWEN_TOK_ENDOFTEXT {
-                        break;
-                    }
-                }
-                continue;
-            }
             let bs = g.allow_bitset().clone();
             gpu.set_allow_bitset(&bs).unwrap();
             cur = gpu.forward_token(cur, true).unwrap();
@@ -367,8 +336,164 @@ fn gpu_qwen4_guided_spec_0ulp_and_abba_942() {
         nf_acc_b,
         forced_acc_b
     );
-    assert_eq!(toks_a, toks_ref, "Arm A MUST match --spec 0 0-ULP");
-    assert_eq!(toks_b, toks_ref, "Arm B MUST match --spec 0 0-ULP");
+    assert_eq!(
+        toks_a, toks_ref,
+        "Arm A MUST match pure masked --spec 0 0-ULP (#952)"
+    );
+    assert_eq!(
+        toks_b, toks_ref,
+        "Arm B MUST match pure masked --spec 0 0-ULP (#952)"
+    );
+
+    // 1b. Issue #953 full-vocab `read_logits()` verification across `non_forced = 2, 3, 4`
+    //     for BOTH full acceptance AND mid-window rejection against Solo FP32 masked `forward_token`
+    //     at the exact same committed row!
+    //     Find a position in `toks_ref` where 4 consecutive states are ALL non-forced (`count_allowed() >= 2`)
+    //     so `d_len = 1, 2, 3` yields exact `non_forced = 2, 3, 4` AND valid alternative tokens exist!
+    let anchor_idx = {
+        let mut g_scan = make_grammar();
+        let mut found = None;
+        for i in 0..toks_ref.len().saturating_sub(5) {
+            assert!(g_scan.advance_token(toks_ref[i]));
+            let mut g_win = g_scan.clone_state_snapshot();
+            let mut all_multi = true;
+            for &t in &toks_ref[i + 1..=i + 4] {
+                if g_win
+                    .unique_allowed_token_in_state(
+                        g_win.state(),
+                        g_win.is_awaiting_control_opener(),
+                    )
+                    .is_some()
+                {
+                    all_multi = false;
+                    break;
+                }
+                if !g_win.advance_token(t) {
+                    all_multi = false;
+                    break;
+                }
+            }
+            if all_multi {
+                found = Some(i);
+                break;
+            }
+        }
+        found.expect("must find 4 consecutive non-forced positions in toks_ref")
+    };
+    let mut prefix_plus_anchor = prompt_ids.clone();
+    prefix_plus_anchor.extend_from_slice(&toks_ref[..anchor_idx]);
+
+    for &non_forced_rows in &[2usize, 3usize, 4usize] {
+        let d_len = non_forced_rows - 1;
+        for &mid_reject in &[false, true] {
+            let mut drafts: Vec<u32> = toks_ref[anchor_idx + 1..anchor_idx + 1 + d_len].to_vec();
+            if mid_reject {
+                let rej_idx = if d_len >= 2 { 1 } else { 0 };
+                let mut g_pick = make_grammar();
+                for &t in &toks_ref[..anchor_idx + 1 + rej_idx] {
+                    assert!(g_pick.advance_token(t));
+                }
+                let bs = g_pick.allow_bitset().clone();
+                let alt = (0..Q4_VOCAB as u32)
+                    .find(|&id| id != drafts[rej_idx] && bs.is_allowed(id as usize))
+                    .expect("alternative grammar-valid token must exist");
+                drafts[rej_idx] = alt;
+            }
+            let plan = ForcedDraftPlan {
+                is_forced: vec![false; d_len],
+                tokens: drafts,
+            };
+
+            // Production guided verify (`certified_rounding = false`: `CertHead` lazy `read_logits()`
+            // for `non_forced = 2, 3`; dense `lm_head_launch` + mask for `non_forced = 4`).
+            gpu.reset_slot(0).unwrap();
+            gpu.set_forbid_thinking(true);
+            gpu.set_certified_rounding(false);
+            let mut g_fast = make_grammar();
+            for &t in &toks_ref[..anchor_idx] {
+                assert!(g_fast.advance_token(t));
+            }
+            let bs_anchor = g_fast.allow_bitset().clone();
+            gpu.set_allow_bitset(&bs_anchor).unwrap();
+            let cur_f = gpu.prefill_slot(0, &prefix_plus_anchor).unwrap();
+            assert_eq!(cur_f, toks_ref[anchor_idx]);
+            g_fast.advance_token(cur_f);
+            let (em_f, acc_f) = gpu
+                .verify_spec_tokens_guided(cur_f, &plan, &mut g_fast)
+                .unwrap();
+            let lg_fast = gpu.read_logits().unwrap();
+
+            if mid_reject {
+                assert!(acc_f < d_len, "mid_reject case must reject before d_len");
+            } else {
+                assert_eq!(
+                    acc_f, d_len,
+                    "full-accept case must accept all d_len drafts"
+                );
+            }
+
+            // Solo FP32 masked `--spec 0` reference advancing to the EXACT same committed row (`acc_f`)!
+            gpu.reset_slot(0).unwrap();
+            gpu.set_forbid_thinking(true);
+            gpu.set_certified_rounding(false);
+            let mut g_solo = make_grammar();
+            for &t in &toks_ref[..anchor_idx] {
+                assert!(g_solo.advance_token(t));
+            }
+            gpu.set_allow_bitset(&bs_anchor).unwrap();
+            let mut cur_s = gpu.prefill_slot(0, &prefix_plus_anchor).unwrap();
+            assert_eq!(cur_s, toks_ref[anchor_idx]);
+            g_solo.advance_token(cur_s);
+            let mut solo_em = Vec::with_capacity(acc_f + 1);
+            for _ in 0..=acc_f {
+                let bs = g_solo.allow_bitset().clone();
+                gpu.set_allow_bitset(&bs).unwrap();
+                cur_s = gpu.forward_token(cur_s, true).unwrap();
+                g_solo.advance_token(cur_s);
+                solo_em.push(cur_s);
+            }
+            let lg_solo = gpu.read_logits().unwrap();
+
+            assert_eq!(
+                em_f, solo_em,
+                "emitted mismatch vs solo (non_forced={non_forced_rows}, mid_reject={mid_reject})"
+            );
+            assert_eq!(lg_fast.len(), Q4_VOCAB);
+            let mut mask_mismatches = 0usize;
+            let mut max_abs_diff = 0.0f32;
+            let mut bit_mismatches = 0usize;
+            for (v, (&a, &b_val)) in lg_fast.iter().zip(lg_solo.iter()).enumerate() {
+                if a.is_infinite() != b_val.is_infinite() || a.is_nan() || b_val.is_nan() {
+                    if mask_mismatches < 5 {
+                        eprintln!(
+                            "[#953 MASK MISMATCH] nf={non_forced_rows} rej={mid_reject} v={v}: fast={a} solo={b_val}"
+                        );
+                    }
+                    mask_mismatches += 1;
+                } else if a.is_finite() {
+                    let d = (a - b_val).abs();
+                    if d > max_abs_diff {
+                        max_abs_diff = d;
+                    }
+                    if a.to_bits() != b_val.to_bits() {
+                        bit_mismatches += 1;
+                    }
+                }
+            }
+            assert_eq!(
+                mask_mismatches, 0,
+                "every disallowed vocab token MUST be -inf identically across all {Q4_VOCAB} entries (nf={non_forced_rows}, rej={mid_reject}, #953)"
+            );
+            assert_eq!(
+                bit_mismatches, 0,
+                "allowed-token logits MUST match Solo FP32 masked logits bit-exact 0-ULP across all {Q4_VOCAB} entries (nf={non_forced_rows}, rej={mid_reject}, max_abs_diff={max_abs_diff}, #953)"
+            );
+            println!(
+                "[#953] read_logits() PASS: non_forced={non_forced_rows}, mid_reject={mid_reject}, acc={acc_f}/{d_len}, mask_mismatches=0/{Q4_VOCAB}, max_abs_diff={max_abs_diff:.6}, bit_diffs={bit_mismatches}"
+            );
+        }
+    }
+
     if san_only {
         return;
     }
