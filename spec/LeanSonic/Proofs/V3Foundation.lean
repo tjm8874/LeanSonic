@@ -2232,7 +2232,7 @@ def df2WideGemm929SmemBytes : Nat := 17408
     - bits `32..47` : `block_x` (`256` for wide `8`-slot/CTA `CS=2 x NT=4`, `128` for narrow `4`-slot/CTA)
     - bits `48..55` : `kernel_id` (`2` = `q4_df2_gemm_sk_wide_batch`, `1` = `q4_df2_gemm_sk_batch`)
     - returns `0` if invalid (`rows=0`, `rows%64!=0`, `cols=0`, `cols%64!=0`, `c=0`, `c>64`,
-      `slices=0`, `slices>65535`, `(cols/16)%slices!=0`, or `grid_x > 65535`). -/
+      `slices=0`, `slices>65535`, `(cols/64)%slices!=0`, or `grid_x > 65535`). -/
 def packDf2WideGemm929Plan (rows cols c slices minWideC : Nat) : Nat :=
   let gx := rows / 64
   let useWide := decide (minWideC ≤ c)
@@ -2241,7 +2241,7 @@ def packDf2WideGemm929Plan (rows cols c slices minWideC : Nat) : Nat :=
   let kid := if useWide then 2 else 1
   if 0 < rows && rows % 64 == 0 && 0 < cols && cols % 64 == 0 &&
      0 < c && c ≤ 64 && 0 < slices && slices ≤ 65535 &&
-     (cols / 16) % slices == 0 && 0 < gx && gx ≤ 65535 then
+     (cols / 64) % slices == 0 && 0 < gx && gx ≤ 65535 then
     Nat.lor (Nat.lor (Nat.lor gx (gy * 2 ^ 16)) (bx * 2 ^ 32)) (kid * 2 ^ 48)
   else
     0
@@ -2253,7 +2253,7 @@ def irPlanDf2WideGemm929Expr : U64Expr :=
   let slices := U64Expr.var "slices"
   let minWideC := U64Expr.var "min_wide_c"
   .letU64 "gx" (U64Expr.div rows (.lit 64)) <|
-  .letU64 "cols16" (U64Expr.div cols (.lit 16)) <|
+  .letU64 "cols64" (U64Expr.div cols (.lit 64)) <|
   let useWide := BoolExpr.le minWideC c
   .letU64 "gy" (U64Expr.ite useWide (U64Expr.ceilDiv c (.lit 8)) (U64Expr.ceilDiv c (.lit 4))) <|
   .letU64 "bx" (U64Expr.ite useWide (.lit 256) (.lit 128)) <|
@@ -2267,7 +2267,7 @@ def irPlanDf2WideGemm929Expr : U64Expr :=
     BoolExpr.and (.le c (.lit 64)) <|
     BoolExpr.and (.lt (.lit 0) slices) <|
     BoolExpr.and (.le slices (.lit 65535)) <|
-    BoolExpr.and (.eq (.mod (.var "cols16") slices) (.lit 0)) <|
+    BoolExpr.and (.eq (.mod (.var "cols64") slices) (.lit 0)) <|
     BoolExpr.and (.lt (.lit 0) (.var "gx")) (.le (.var "gx") (.lit 65535))
   let packed :=
     U64Expr.bitOr
@@ -2303,13 +2303,12 @@ theorem ir_plan_df2_wide_gemm_929_exact (rows cols c slices minWideC : Nat) :
   have h2 : Nat.min u64MaxNat 2 = 2 := by decide
   have h4 : Nat.min u64MaxNat 4 = 4 := by decide
   have h8 : Nat.min u64MaxNat 8 = 8 := by decide
-  have h16 : Nat.min u64MaxNat 16 = 16 := by decide
   have h64 : Nat.min u64MaxNat 64 = 64 := by decide
   have h128 : Nat.min u64MaxNat 128 = 128 := by decide
   have h256 : Nat.min u64MaxNat 256 = 256 := by decide
   have h65535 : Nat.min u64MaxNat 65535 = 65535 := by decide
   simp [irPlanDf2WideGemm929Expr, packDf2WideGemm929Plan, evalU64, evalBool, Env.bindU64,
-    h0, h1, h2, h4, h8, h16, h64, h128, h256, h65535]
+    h0, h1, h2, h4, h8, h64, h128, h256, h65535]
   by_cases hw : minWideC ≤ c
   · have h256M : 256 * 2 ^ 32 % (u64MaxNat + 1) = 256 * 2 ^ 32 := by decide
     have h2M48 : 2 * 2 ^ 48 % (u64MaxNat + 1) = 2 * 2 ^ 48 := by decide
@@ -2351,6 +2350,58 @@ theorem df2_wide_gemm_929_smem_and_weight_read_bounds (c : Nat) :
      ceilDivTotal 32 8 = 4 ∧ ceilDivTotal 32 4 = 8) := by
   simp [df2WideGemm929SmemBytes, ceilDivTotal]
   omega
+
+/-- **Theorem (`df2_wide_gemm_929_valid_implies_slice64_exact_947`, Issue #947)**:
+    Whenever `packDf2WideGemm929Plan` accepts `(rows, cols, c, slices, minWideC)` (returns `≠ 0`),
+    the CUDA kernels' `slice16 = (cols / 16) / slices` and `slice64 = slice16 >> 2` satisfy:
+    1. `slice16 % 4 = 0` (zero fractional-64-column K truncation),
+    2. `0 < slice16 / 4` (`slice64 ≥ 1`; loop never runs 0 iterations),
+    3. `(slice16 / 4) * 64 * slices = cols` (exact full-K coverage across all Split-K slices). -/
+theorem df2_wide_gemm_929_valid_implies_slice64_exact_947
+    (rows cols c slices minWideC : Nat)
+    (hValid : packDf2WideGemm929Plan rows cols c slices minWideC ≠ 0) :
+    let slice16 := (cols / 16) / slices
+    slice16 % 4 = 0 ∧ 0 < slice16 / 4 ∧ (slice16 / 4) * 64 * slices = cols := by
+  dsimp only [packDf2WideGemm929Plan] at hValid
+  split at hValid
+  · rename_i hCond
+    simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hCond
+    rcases hCond with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, _⟩, hColsPos⟩, hCols64⟩, _⟩, _⟩, hSlicesPos⟩, _⟩, hDiv64⟩, _⟩, _⟩
+    have hColsEq : cols = (cols / 64) * 64 := by omega
+    have hCols64Pos : 0 < cols / 64 := by omega
+    have hQMul : (cols / 64) / slices * slices = cols / 64 := by
+      have hdm := Nat.div_add_mod (cols / 64) slices
+      rw [hDiv64, Nat.add_zero, Nat.mul_comm] at hdm
+      exact hdm
+    generalize (cols / 64) / slices = q at hQMul
+    have hQPos : 0 < q := by
+      by_cases hq0 : q = 0
+      · rw [hq0, Nat.zero_mul] at hQMul
+        omega
+      · omega
+    have hColsQ : cols = q * 64 * slices := by
+      calc
+        cols = (cols / 64) * 64 := hColsEq
+        _ = (q * slices) * 64 := by rw [hQMul]
+        _ = q * 64 * slices := by rw [Nat.mul_right_comm]
+    have hCols16Eq : cols / 16 = (q * 4) * slices := by
+      have h1 : cols = ((q * 4) * slices) * 16 := by
+        calc
+          cols = q * 64 * slices := hColsQ
+          _ = q * (4 * 16) * slices := by rfl
+          _ = ((q * 4) * slices) * 16 := by
+            rw [← Nat.mul_assoc q 4 16, Nat.mul_right_comm (q * 4) 16 slices]
+      rw [h1, Nat.mul_div_cancel _ (by decide : 0 < 16)]
+    have hSlice16Eq : (cols / 16) / slices = q * 4 := by
+      rw [hCols16Eq, Nat.mul_div_cancel _ hSlicesPos]
+    dsimp only
+    rw [hSlice16Eq]
+    refine ⟨by omega, ?_, ?_⟩
+    · rw [Nat.mul_div_cancel _ (by decide : 0 < 4)]
+      exact hQPos
+    · rw [Nat.mul_div_cancel _ (by decide : 0 < 4)]
+      exact hColsQ.symm
+  · exact absurd rfl hValid
 
 /-- Complete list of Lean v3.0.0+ Layer 2 functions emitted into `generated_low_ir.rs` (29 functions). -/
 def v3LowRustIrFunctions : List FnDecl :=
