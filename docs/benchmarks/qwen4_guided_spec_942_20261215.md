@@ -36,3 +36,17 @@
    - `SharedGrammarVocab` constructed once at server startup (`Arc`-shared across requests) with precomputed `string_body_safe_mask` + `string_body_special_tids` (`O(special_tokens)` bitset build for `Frame::StringBody { escaped: false }`).
    - `CompiledGrammar::allow_bitset_for_state` reuses `grammar`'s persistent LRU cache across verify rows.
    - `verify_spec_tree_tokens_impl` replays the `verify_prefix_graphs` 40-layer body CUDA Graph during guided verification and runs `CertHead` masked greedy for `<= 3` non-forced rows (`0-ULP`).
+
+## Strict `hUnique` & Full-Vocab `read_logits()` Hardening Addendum (`#952`, `#953`)
+
+Verified on `NVIDIA RTX PRO 5000 72GB Blackwell` (`Qwen4-35B-A3B` Official NVFP4 `PresetB-Q6Q8` + `DFlash 2`):
+
+- **Pure Masked `--spec 0` Parity (`#952`, NO `forced_continuation()`)**:
+  - `walk_forced_spec_drafts` and `verify_spec_tokens_guided` (including the bonus row) force a token ONLY when `unique_allowed_token_in_state` proves `count_allowed() == 1` (`hUnique` in `GrammarBitset.lean::forced_token_unique_equivalence`).
+  - `Ref (pure masked --spec 0)` == `Arm A (single-span hUnique)` == `Arm B (#942/#952 multi-span hUnique)`: **`188/188` tokens bit-exact `0-ULP`**, valid JSON.
+  - `N=6` Interleaved ABBA: `Ref` `72.28 tok/s` (`187` steps) -> `Arm A` `85.35 tok/s` (`46` steps, `4.065 tok/step`) -> `Arm B` **`86.26 tok/s` (`42` steps, `4.452 tok/step`, `+1.06%`, `6/6` wins)**.
+- **Full-Vocab `read_logits()` `0-ULP` Parity (`#953`)**:
+  - Unified `guided_verify_uses_cert_head_953` (`non_forced <= 3`) across compute and commit paths + preserved `d_logits_dirty_allow_bitset` for lazy `read_logits()`.
+  - Across **all 6 cases** (`non_forced ∈ {2, 3, 4}` × `{full_accept, mid_reject}`): **`0 / 248,320` mask mismatches, `max_abs_diff = 0.000000`, `0` bit diffs** vs Solo FP32 masked `forward_token` + `read_logits()`.
+  - `compute-sanitizer --tool memcheck --padding 65536`: **`0 errors`**.
+

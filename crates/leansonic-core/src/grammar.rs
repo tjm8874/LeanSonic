@@ -1100,15 +1100,60 @@ impl GrammarState {
 
     /// Compute exact 256-bit allowed next-byte mask `[u64; 4]`.
     pub fn allowed_bytes(&self) -> [u64; 4] {
-        if let [Frame::Union(branches)] = self.stack.as_slice() {
-            let mut mask = [0u64; 4];
-            for br in branches {
-                let bm = br.allowed_bytes();
-                for i in 0..4 {
-                    mask[i] |= bm[i];
+        match self.stack.last() {
+            None => return [0u64; 4],
+            Some(Frame::Union(branches)) if self.stack.len() == 1 => {
+                let mut mask = [0u64; 4];
+                for br in branches {
+                    let bm = br.allowed_bytes();
+                    for i in 0..4 {
+                        mask[i] |= bm[i];
+                    }
                 }
+                return mask;
             }
-            return mask;
+            Some(Frame::Literal { bytes, pos }) => {
+                let mut mask = [0u64; 4];
+                if let Some(&b) = bytes.get(*pos) {
+                    mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+                }
+                return mask;
+            }
+            Some(Frame::LiteralUnion { alts, pos }) => {
+                let mut mask = [0u64; 4];
+                for a in alts {
+                    if let Some(&b) = a.get(*pos) {
+                        mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+                    }
+                }
+                return mask;
+            }
+            Some(Frame::StringBody { escaped: false }) => {
+                // Every byte >= 0x20 is allowed (`"` closes string, `\` escapes, others stay in body).
+                return [0xFFFF_FFFF_0000_0000u64, u64::MAX, u64::MAX, u64::MAX];
+            }
+            Some(Frame::StringBody { escaped: true }) => {
+                let mut mask = [0u64; 4];
+                for &b in b"\"\\/bfnrt" {
+                    mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+                }
+                return mask;
+            }
+            Some(Frame::IntStart | Frame::NumStart) => {
+                let mut mask = [0u64; 4];
+                for &b in b"-0123456789" {
+                    mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+                }
+                return mask;
+            }
+            Some(Frame::IntFirstDigit | Frame::NumFirstDigit | Frame::NumFracFirst) => {
+                let mut mask = [0u64; 4];
+                for &b in b"0123456789" {
+                    mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+                }
+                return mask;
+            }
+            _ => {}
         }
         let mut mask = [0u64; 4];
         for b in 0u8..=255u8 {
@@ -1382,6 +1427,98 @@ impl GrammarState {
             cur = cur.advance_byte(b)?;
         }
         Some(cur)
+    }
+
+    /// Zero-allocation fast-path predicate equivalent to `self.advance_bytes(bytes).is_some()` (`#952`).
+    /// Eliminates deep `GrammarState` (`Vec<Frame>`) clones on the 99.9%+ rejected tokens in
+    /// high-fanout first-byte buckets (such as `' '` with ~95K BPE tokens during `Frame::Literal`).
+    pub fn can_accept_bytes(&self, bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return true;
+        }
+        match self.stack.last() {
+            Some(Frame::Literal { bytes: lit, pos }) => {
+                let rem = &lit[*pos..];
+                if bytes.len() < rem.len() {
+                    return rem.starts_with(bytes);
+                }
+                if !bytes.starts_with(rem) {
+                    return false;
+                }
+                if bytes.len() == rem.len() {
+                    return true;
+                }
+                let mut next = self.clone();
+                next.stack.pop();
+                next.normalize();
+                next.can_accept_bytes(&bytes[rem.len()..])
+            }
+            Some(Frame::StringBody { escaped: false }) => {
+                let mut idx = 0usize;
+                while idx < bytes.len() {
+                    let b = bytes[idx];
+                    if b == b'"' || b == b'\\' {
+                        return self.advance_bytes(&bytes[idx..]).is_some();
+                    }
+                    if b < 0x20 {
+                        return false;
+                    }
+                    idx += 1;
+                }
+                true
+            }
+            Some(Frame::IntDigits) => {
+                let mut idx = 0usize;
+                while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+                    idx += 1;
+                }
+                if idx == bytes.len() {
+                    return true;
+                }
+                let mut next = self.clone();
+                next.stack.pop();
+                next.normalize();
+                next.can_accept_bytes(&bytes[idx..])
+            }
+            Some(Frame::NumDigits) => {
+                let mut idx = 0usize;
+                while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+                    idx += 1;
+                }
+                if idx == bytes.len() {
+                    return true;
+                }
+                self.advance_bytes(&bytes[idx..]).is_some()
+            }
+            Some(Frame::NumFracDigits) => {
+                let mut idx = 0usize;
+                while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+                    idx += 1;
+                }
+                if idx == bytes.len() {
+                    return true;
+                }
+                let mut next = self.clone();
+                next.stack.pop();
+                next.normalize();
+                next.can_accept_bytes(&bytes[idx..])
+            }
+            Some(Frame::LiteralUnion { alts, pos }) => {
+                let matching_any = alts.iter().any(|a| {
+                    let rem = &a[*pos..];
+                    if bytes.len() <= rem.len() {
+                        rem.starts_with(bytes)
+                    } else {
+                        bytes.starts_with(rem)
+                    }
+                });
+                if !matching_any {
+                    return false;
+                }
+                self.advance_bytes(bytes).is_some()
+            }
+            _ => self.advance_bytes(bytes).is_some(),
+        }
     }
 
     /// Extract the maximal deterministic forced byte prefix (`Jump-Forward`!):
@@ -1680,7 +1817,7 @@ impl CompiledGrammar {
             }
             for &tid in self.string_body_special_tids.iter() {
                 let bytes = &self.vocab_bytes[tid as usize];
-                if state.advance_bytes(bytes).is_some() {
+                if state.can_accept_bytes(bytes) {
                     bs.allow(tid as usize);
                 }
             }
@@ -1701,7 +1838,7 @@ impl CompiledGrammar {
                     let b0 = (wi << 6) + bit;
                     for &tid in &self.first_byte_buckets[b0] {
                         let bytes = &self.vocab_bytes[tid as usize];
-                        if state.advance_bytes(bytes).is_some() {
+                        if state.can_accept_bytes(bytes) {
                             bs.allow(tid as usize);
                         }
                     }
@@ -1820,16 +1957,98 @@ impl CompiledGrammar {
         forced
     }
 
-    /// Multi-span cursor-aligned speculative draft planner (`#942`, `kindlingai/tessera#3325`).
+    /// Check whether **strictly one** token ID in the entire vocabulary is allowed from `(state, awaiting)`,
+    /// matching Lean 4 `GrammarBitset.lean::forced_token_unique_equivalence`'s `hUnique` precondition (`#952`).
+    /// Exits early as soon as a 2nd valid token is found (nanoseconds on `StringBody` / multi-byte states).
+    pub fn unique_allowed_token_in_state(
+        &self,
+        state: &GrammarState,
+        awaiting_control_opener: bool,
+    ) -> Option<u32> {
+        if awaiting_control_opener {
+            return if self.control_token_transitions.len() == 1 {
+                Some(self.control_token_transitions[0].0)
+            } else {
+                None
+            };
+        }
+        if state.is_unescaped_string_body() && self.string_body_safe_mask.count_allowed() > 1 {
+            return None;
+        }
+        let mut found: Option<u32> = None;
+        if state.is_accepting() {
+            for &eos in &self.eos_token_ids {
+                if let Some(prev) = found {
+                    if prev != eos {
+                        return None;
+                    }
+                } else {
+                    found = Some(eos);
+                }
+            }
+        }
+        let allowed_first = state.allowed_bytes();
+        for (wi, &word) in allowed_first.iter().enumerate() {
+            let mut w = word;
+            while w != 0 {
+                let bit = w.trailing_zeros() as usize;
+                w &= w - 1;
+                let b0 = (wi << 6) + bit;
+                for &tid in &self.first_byte_buckets[b0] {
+                    let bytes = &self.vocab_bytes[tid as usize];
+                    if state.can_accept_bytes(bytes) {
+                        if let Some(prev) = found {
+                            if prev != tid {
+                                return None;
+                            }
+                        } else {
+                            found = Some(tid);
+                        }
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// Extract a sequence of strictly unique forced token IDs (`count_allowed() == 1` at EVERY step,
+    /// satisfying Lean 4 `forced_token_unique_equivalence`'s `hUnique`, `#952`), advancing `self`.
+    pub fn unique_forced_span(&mut self) -> Vec<u32> {
+        let mut forced = Vec::new();
+        for _ in 0..256 {
+            let Some(tid) =
+                self.unique_allowed_token_in_state(&self.state, self.awaiting_control_opener)
+            else {
+                break;
+            };
+            let was_terminal_eos = !self.awaiting_control_opener
+                && self.state.is_accepting()
+                && self.eos_token_ids.contains(&tid);
+            if !self.advance_token(tid) {
+                break;
+            }
+            forced.push(tid);
+            if was_terminal_eos {
+                break;
+            }
+        }
+        forced
+    }
+
+    /// Multi-span cursor-aligned speculative draft planner (`#942`, `#952`, `kindlingai/tessera#3325`).
     ///
-    /// Exact Rust counterpart of Lean 4 `GrammarBitset.lean::walkForcedDrafts942`:
+    /// Exact Rust counterpart of Lean 4 `GrammarBitset.lean::walkForcedDrafts942` +
+    /// `forced_token_unique_equivalence` (`hUnique`):
     /// - Does NOT mutate `self` until target verification commits.
-    /// - Whenever the current grammar state emits a deterministic forced span `span`:
+    /// - Marks a token `is_forced = true` ONLY when `unique_allowed_token_in_state` confirms
+    ///   strictly 1 allowed token in the vocabulary (`count_allowed() == 1`, `0-ULP` identical
+    ///   to pure grammar-masked `--spec 0` without Jump-Forward BPE re-tokenization, `#952`).
+    /// - Whenever a strictly unique forced span `span` is emitted:
     ///   - Splices `span` (up to remaining `max_window`) with `is_forced = true`.
     ///   - If `draft_tokens[di..]` starts with `&span`, advances `di += span.len()` so
     ///     downstream draft tokens stay aligned across multiple forced spans!
     ///   - Otherwise halts drafting cleanly at the forced-span boundary (`0-ULP` fallback).
-    /// - Whenever no forced span exists, validates `draft_tokens[di]` against the current state;
+    /// - Whenever `count_allowed() != 1`, validates `draft_tokens[di]` against the current state;
     ///   if valid, emits `(dt, is_forced = false)` and advances `di += 1`; otherwise halts.
     pub fn walk_forced_spec_drafts(
         &self,
@@ -1847,7 +2066,7 @@ impl CompiledGrammar {
         let mut di = 0usize;
 
         while plan.tokens.len() < max_window {
-            let forced_span = sim.forced_continuation();
+            let forced_span = sim.unique_forced_span();
             if !forced_span.is_empty() {
                 let rem = max_window - plan.tokens.len();
                 let take = forced_span.len().min(rem);
@@ -2748,13 +2967,26 @@ mod tests {
 
     #[test]
     fn red_green_942_walk_forced_spec_drafts_multi_span_cursor_alignment() {
-        // Multi-span JSON schema `{"a": integer, "b": boolean, "c": integer}`:
-        // Forced spans: `{"a":` -> free integer -> `,"b":` -> free bool (`true`/`false`) -> `,"c":` -> free integer -> `}`
-        let mut vocab = test_vocab();
+        // Multi-span JSON schema `{"a": integer, "b": boolean, "c": integer}` with strictly unique
+        // forced tokens (`count_allowed() == 1`, satisfying `forced_token_unique_equivalence`, #952):
+        // - Initial state: only `{"a": ` allowed -> forced!
+        // - After `7`: `7`, `9`, or `, "b": ` allowed -> non-forced draft `, "b": `!
+        // - After `t`: only `rue` allowed -> forced!
+        // - After `true`: only `, "c": ` allowed -> forced!
+        let mut vocab: Vec<Vec<u8>> = vec![
+            b"7".to_vec(),
+            b"9".to_vec(),
+            b"t".to_vec(),
+            b"f".to_vec(),
+            b"}".to_vec(),
+        ];
+        let tok_7 = 0u32;
+        let tok_9 = 1u32;
+        let tok_t = 2u32;
         let tok_open_a = vocab.len() as u32;
         vocab.push(b"{\"a\": ".to_vec());
-        let tok_space_b = vocab.len() as u32;
-        vocab.push(b" \"b\": ".to_vec());
+        let tok_comma_b = vocab.len() as u32;
+        vocab.push(b", \"b\": ".to_vec());
         let tok_comma_c = vocab.len() as u32;
         vocab.push(b", \"c\": ".to_vec());
         let tok_rue = vocab.len() as u32;
@@ -2780,68 +3012,60 @@ mod tests {
             name: "multi_span".to_string(),
             schema,
         };
-        let cg = CompiledGrammar::from_response_format_shared(&rf, &shared, vec![eos], 64)
+        let mut cg = CompiledGrammar::from_response_format_shared(&rf, &shared, vec![eos], 64)
             .expect("compiled grammar");
+        // Verify initial forced token satisfies `hUnique` (`count_allowed() == 1`).
+        assert_eq!(cg.allow_bitset().unique_allowed_token(), Some(tok_open_a));
 
-        // 1. Drafter predicts across 4 forced spans (`{"a": `, ` "b": `, `rue`, `, "c": `):
+        // 1. Drafter predicts across multiple strictly-unique forced spans (`{"a": `, `rue`, `, "c": `):
         //    `walk_forced_spec_drafts` MUST align the draft cursor across EVERY matching forced
         //    span (`di += span.len()`) instead of halting at the first forced span!
         let drafts = vec![
             tok_open_a,
-            b'7' as u32,
-            b',' as u32,
-            tok_space_b,
-            b't' as u32,
+            tok_7,
+            tok_comma_b,
+            tok_t,
             tok_rue,
             tok_comma_c,
-            b'9' as u32,
+            tok_9,
         ];
-        let plan = cg.walk_forced_spec_drafts(&drafts, 8);
+        let plan = cg.walk_forced_spec_drafts(&drafts, 7);
         assert_eq!(plan.tokens, drafts);
         assert_eq!(
             plan.is_forced,
-            vec![true, false, false, true, false, true, true, false],
+            vec![true, false, false, false, true, true, false],
             "forced spans MUST be flagged is_forced=true while free draft tokens stay false"
         );
         // Must NOT have mutated `cg` during read-only planning!
         assert!(!cg.is_accepting());
         assert_eq!(plan.count_non_forced_drafted(), 4);
-        assert_eq!(plan.count_non_forced_accepted(8), 4);
-        assert_eq!(plan.count_non_forced_accepted(4), 2);
+        assert_eq!(plan.count_non_forced_accepted(7), 4);
+        assert_eq!(plan.count_non_forced_accepted(4), 3);
         assert_eq!(plan.count_non_forced_accepted(1), 0);
 
-        // 2. Mismatch fallback: when draft diverges at a forced span (`b't'` -> forced `rue`,
-        //    but drafter wrote `b'x'`), the forced span `rue` is still spliced (`is_forced = true`)
+        // 2. Mismatch fallback: when draft diverges at a forced span (`t` -> forced `[rue, ", \"c\": "]`,
+        //    but drafter wrote `tok_9`), the forced span is still spliced (`is_forced = true`)
         //    and drafting halts cleanly at the boundary!
         let mismatch_at_forced = vec![
             tok_open_a,
-            b'7' as u32,
-            b',' as u32,
-            tok_space_b,
-            b't' as u32,
-            b'x' as u32, // diverges from forced `[tok_rue, tok_comma_c]`
-            b'9' as u32, // MUST NOT be consumed after mismatch!
+            tok_7,
+            tok_comma_b,
+            tok_t,
+            tok_9, // diverges from forced `[tok_rue, tok_comma_c]`
+            tok_7, // MUST NOT be consumed after mismatch!
         ];
-        let plan_mm = cg.walk_forced_spec_drafts(&mismatch_at_forced, 8);
+        let plan_mm = cg.walk_forced_spec_drafts(&mismatch_at_forced, 7);
         assert_eq!(
             plan_mm.tokens,
-            vec![
-                tok_open_a,
-                b'7' as u32,
-                b',' as u32,
-                tok_space_b,
-                b't' as u32,
-                tok_rue,
-                tok_comma_c,
-            ]
+            vec![tok_open_a, tok_7, tok_comma_b, tok_t, tok_rue, tok_comma_c,]
         );
         assert_eq!(
             plan_mm.is_forced,
-            vec![true, false, false, true, false, true, true],
+            vec![true, false, false, false, true, true],
             "forced span `[rue, \", \\\"c\\\": \"]` MUST still be spliced, and drafting MUST halt at mismatch boundary"
         );
 
-        // 3. Empty drafts still splice the initial forced span (`{"a":`)!
+        // 3. Empty drafts still splice the initial unique forced span (`{"a": `)!
         let plan_empty = cg.walk_forced_spec_drafts(&[], 7);
         assert_eq!(plan_empty.tokens, vec![tok_open_a]);
         assert_eq!(plan_empty.is_forced, vec![true]);
@@ -2897,5 +3121,51 @@ mod tests {
         let cached_bs = cg.allow_bitset_for_state(&st, false).clone();
         assert_eq!(cg.cache_hits, hits_before + 1);
         assert_eq!(cached_bs.as_u32_slice(), brute_bs.as_u32_slice());
+    }
+
+    #[test]
+    fn red_green_952_non_unique_forced_prefix_must_not_override_masked_argmax() {
+        // Issue #952 exact Drift-Audit repro:
+        // Both token 0 (`"{"`) and token 1 (`"{\"a\": "`) are valid prefixes of the unique forced
+        // byte prefix `"{\"a\": "` -> `count_allowed() == 2`, `unique_allowed_token() == None`.
+        // `forced_token_unique_equivalence`'s `hUnique` does NOT hold, so `walk_forced_spec_drafts`
+        // MUST NOT force token 1 over token 0 (which has higher masked logit score 2.0 > 1.0)!
+        let schema = JsonSchema::from_json_str(
+            r#"{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"],"additionalProperties":false}"#,
+        )
+        .unwrap();
+        let mut g = CompiledGrammar::new(
+            GrammarState::from_json_schema(schema),
+            vec![
+                b"{".to_vec(),
+                b"{\"a\": ".to_vec(),
+                b"1".to_vec(),
+                b"}".to_vec(),
+                vec![],
+            ],
+            vec![4],
+            8,
+        );
+        let mut scores = [2.0f32, 1.0, 9.0, 8.0, 7.0];
+        let bs = g.allow_bitset();
+        bs.apply_to_logits(&mut scores);
+        assert_eq!(bs.count_allowed(), 2);
+        assert_eq!(bs.unique_allowed_token(), None);
+        assert_eq!(
+            scores,
+            [
+                2.0,
+                1.0,
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY
+            ]
+        );
+        let plan = g.walk_forced_spec_drafts(&[0], 1);
+        assert_eq!(
+            (plan.tokens, plan.is_forced),
+            (vec![0], vec![false]),
+            "when count_allowed() > 1, walk_forced_spec_drafts MUST NOT force longest token 1 over draft 0 (#952)"
+        );
     }
 }

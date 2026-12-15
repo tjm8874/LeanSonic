@@ -3494,21 +3494,38 @@ impl Qwen4GpuEngine {
                 Q4_VOCAB.div_ceil(32) * 4,
             )?);
         }
+        if self.d_logits_dirty_allow_bitset.is_none() {
+            self.d_logits_dirty_allow_bitset = Some(DeviceBuf::alloc_zeroed(
+                &self.ctx,
+                Q4_VOCAB.div_ceil(32) * 4,
+            )?);
+        }
         let mut sim = grammar.clone_state_snapshot();
         let mut row_masks: Vec<Option<crate::grammar::AllowBitset>> = Vec::with_capacity(b);
         let mut forced_toks: Vec<Option<u32>> = Vec::with_capacity(b);
         for j in 0..b {
             if j < d_len && plan.is_forced[j] {
-                row_masks.push(None);
-                forced_toks.push(Some(plan.tokens[j]));
+                // Guard `#952`: only bypass masking when `hUnique` (`count_allowed() == 1` with
+                // exact token `plan.tokens[j]`) actually holds; otherwise fail closed to masked argmax!
+                if sim.unique_allowed_token_in_state(sim.state(), sim.is_awaiting_control_opener())
+                    == Some(plan.tokens[j])
+                {
+                    row_masks.push(None);
+                    forced_toks.push(Some(plan.tokens[j]));
+                } else {
+                    row_masks.push(Some(
+                        grammar
+                            .allow_bitset_for_state(sim.state(), sim.is_awaiting_control_opener())
+                            .clone(),
+                    ));
+                    forced_toks.push(None);
+                }
                 sim.advance_token(plan.tokens[j]);
             } else if j == d_len {
-                // Bonus row after the last drafted token: if a deterministic forced span begins
-                // (or continues across a `max_window`-truncated forced span), emit its first
-                // forced token directly to stay 100% `0-ULP` aligned with Jump-Forward `--spec 0`
-                // and skip the bonus LM-head row!
-                let bonus_forced = sim.forced_continuation();
-                if let Some(&f_bonus) = bonus_forced.first() {
+                // Bonus row (`#952`): force ONLY when `count_allowed() == 1` (`hUnique`)!
+                if let Some(f_bonus) =
+                    sim.unique_allowed_token_in_state(sim.state(), sim.is_awaiting_control_opener())
+                {
                     row_masks.push(None);
                     forced_toks.push(Some(f_bonus));
                 } else {
@@ -3838,7 +3855,7 @@ impl Qwen4GpuEngine {
                 }
             }
         }
-        if let Some(row_masks) = guided_row_masks {
+        let guided_used_cert_head = if let Some(row_masks) = guided_row_masks {
             if use_guided_body_graph {
                 if let Some(g) = self
                     .verify_snap
@@ -3853,7 +3870,7 @@ impl Qwen4GpuEngine {
                         false,
                         true,
                         Some(row_masks),
-                    )?;
+                    )?
                 } else {
                     self.record_verify_forward_range_with_head(
                         b,
@@ -3862,7 +3879,7 @@ impl Qwen4GpuEngine {
                         true,
                         true,
                         Some(row_masks),
-                    )?;
+                    )?
                 }
             } else {
                 self.record_verify_forward_range_with_head(
@@ -3872,7 +3889,7 @@ impl Qwen4GpuEngine {
                     true,
                     true,
                     Some(row_masks),
-                )?;
+                )?
             }
         } else if use_prefix_graph {
             if let Some(g) = self
@@ -3885,6 +3902,7 @@ impl Qwen4GpuEngine {
             } else {
                 self.record_verify_forward(b)?;
             }
+            false
         } else if use_graph {
             if let Some(g) = self
                 .verify_snap
@@ -3895,9 +3913,11 @@ impl Qwen4GpuEngine {
             } else {
                 self.record_verify_forward(b)?;
             }
+            false
         } else {
             self.record_verify_forward(b)?;
-        }
+            false
+        };
         if let Some(df2) = &mut self.dflash2 {
             if df2.aux_overlap_c1_eligible(b) {
                 df2.mark_aux_precomputed_c1(b);
@@ -4098,19 +4118,17 @@ impl Qwen4GpuEngine {
             }
         }
         let pf_x = self.pf_scratch.as_ref().unwrap().x.ptr;
-        let used_cert_head = if let Some(row_masks) = guided_row_masks {
-            let non_forced = row_masks.iter().filter(|m| m.is_some()).count();
-            non_forced == 0
-                || (non_forced <= 2
-                    && !self.certified_rounding
-                    && self.cert_head.is_some()
-                    && matches!(self.lm_head, DenseWeight::Bf16(_)))
+        // Single-source-of-truth `used_cert_head` (`#953`): guided path receives the exact boolean
+        // returned by `record_verify_forward_range_with_head` (so `non_forced == 3` can never drift!).
+        let used_cert_head = if is_guided {
+            guided_used_cert_head
         } else {
             !self.allow_bitset_active
                 && !self.certified_rounding
                 && (self.sampling_temp > 0.0
                     || (self.cert_head.is_some() && matches!(self.lm_head, DenseWeight::Bf16(_))))
         };
+        let mut dirty_allow_bitset = false;
         unsafe {
             check_cu(
                 (self.ctx.api.cuMemcpyDtoDAsync_v2)(
@@ -4131,6 +4149,32 @@ impl Qwen4GpuEngine {
                     ),
                     "DtoD(verify_last_x_keep)",
                 )?;
+                if is_guided {
+                    let row_bs: Option<crate::grammar::AllowBitset> = guided_row_masks
+                        .and_then(|ms| ms.get(last_row))
+                        .and_then(|m| m.clone())
+                        .or_else(|| {
+                            guided_forced_toks
+                                .and_then(|fs| fs.get(last_row))
+                                .and_then(|&f| f)
+                                .map(|ftok| {
+                                    let mut bs = crate::grammar::AllowBitset::new_empty(Q4_VOCAB);
+                                    bs.allow(ftok as usize);
+                                    bs
+                                })
+                        });
+                    if let (Some(bs), Some(db_snap)) = (row_bs, &self.d_logits_dirty_allow_bitset) {
+                        check_cu(
+                            (self.ctx.api.cuMemcpyHtoD_v2)(
+                                db_snap.ptr,
+                                bs.as_u32_slice().as_ptr().cast(),
+                                bs.byte_len(),
+                            ),
+                            "cuMemcpyHtoD(guided_logits_dirty_allow_bitset)",
+                        )?;
+                        dirty_allow_bitset = true;
+                    }
+                }
             } else {
                 check_cu(
                     (self.ctx.api.cuMemcpyDtoDAsync_v2)(
@@ -4141,12 +4185,65 @@ impl Qwen4GpuEngine {
                     ),
                     "DtoD(verify_logits_keep)",
                 )?;
+                // If dense guided verify committed a uniquely forced row (whose row skipped
+                // `mask_logits_allow_bitset`), apply its 1-bit `AllowBitset` + `forbid_thinking`
+                // so `read_logits()` matches masked dense logits 0-ULP across the entire vocab!
+                if is_guided
+                    && guided_row_masks
+                        .and_then(|ms| ms.get(last_row))
+                        .is_some_and(Option::is_none)
+                {
+                    if let (Some(ftok), Some(db_snap)) = (
+                        guided_forced_toks
+                            .and_then(|fs| fs.get(last_row))
+                            .and_then(|&f| f),
+                        &self.d_logits_dirty_allow_bitset,
+                    ) {
+                        let mut bs = crate::grammar::AllowBitset::new_empty(Q4_VOCAB);
+                        bs.allow(ftok as usize);
+                        check_cu(
+                            (self.ctx.api.cuMemcpyHtoD_v2)(
+                                db_snap.ptr,
+                                bs.as_u32_slice().as_ptr().cast(),
+                                bs.byte_len(),
+                            ),
+                            "cuMemcpyHtoD(guided_dense_forced_bitset)",
+                        )?;
+                        let mut lg = self.d_logits.ptr;
+                        let mut aw = db_snap.ptr;
+                        let mut m_args: [*mut c_void; 2] = [
+                            (&mut lg as *mut CUdeviceptr).cast(),
+                            (&mut aw as *mut CUdeviceptr).cast(),
+                        ];
+                        self.launch(
+                            self.fns.mask_logits_allow_bitset,
+                            (Q4_VOCAB / 256) as u32,
+                            1,
+                            256,
+                            &mut m_args,
+                        )?;
+                        if self.forbid_thinking {
+                            let neg_inf_src = self.h_step_meta.host_ptr.add(8).cast();
+                            let dst = self.d_logits.ptr
+                                + (crate::qwen_bpe::QWEN_TOK_THINK_OPEN as usize * 4) as u64;
+                            check_cu(
+                                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                                    dst,
+                                    neg_inf_src,
+                                    4,
+                                    self.ctx.compute_stream,
+                                ),
+                                "cuMemcpyHtoDAsync(guided_dense_forced_forbid)",
+                            )?;
+                        }
+                    }
+                }
             }
         }
         self.logits_dirty.set(used_cert_head);
         self.logits_dirty_forbid
             .set(used_cert_head && self.forbid_thinking);
-        self.logits_dirty_allow_bitset.set(false);
+        self.logits_dirty_allow_bitset.set(dirty_allow_bitset);
 
         // Zero-Copy Dual-Parity Verify State Commit/Rollback (`0 B` SSM DtoD on BOTH full & partial accept!):
         // - `record_verify_forward` keeps `ssm_state` untouched (`P_par`) and writes speculative post-`b` SSM state into `gdn_ssm0` (`P_{1-par}`).
@@ -4417,16 +4514,20 @@ impl Qwen4GpuEngine {
         include_embed: bool,
         include_tail: bool,
     ) -> Result<(), String> {
-        self.record_verify_forward_range_with_head(
+        let _ = self.record_verify_forward_range_with_head(
             b,
             l_start,
             l_end,
             include_embed,
             include_tail,
             None,
-        )
+        )?;
+        Ok(())
     }
 
+    /// Returns `Ok(true)` iff the guided head bypassed dense `lm_head_launch` into `logits_b`
+    /// (`non_forced == 0` or `CertHead` masked path), so callers preserve `d_last_logits_x` +
+    /// `d_logits_dirty_allow_bitset` with zero threshold drift (`#953`).
     fn record_verify_forward_range_with_head(
         &self,
         b: usize,
@@ -4435,7 +4536,7 @@ impl Qwen4GpuEngine {
         include_embed: bool,
         include_tail: bool,
         guided_row_masks: Option<&[Option<crate::grammar::AllowBitset>]>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let pf = self.pf_scratch.as_ref().unwrap();
         pf.x_q8_src.set(0);
         let pf_tok_ids = pf.tok_ids.ptr;
@@ -5938,22 +6039,22 @@ impl Qwen4GpuEngine {
                     df2.join_aux_stream()?;
                 }
             }
-            return Ok(());
+            return Ok(false);
         }
         // Final HC + Certified `NVFP4` Proxy / Weight-Sharing LM Head + Argmax / Sampling -> Mapped Pinned Host (`0` DtoH!)
         run_hc_b(&self.final_hc, true)?;
-        let finish_aux = || -> Result<(), String> {
+        let finish_aux = |used_cert: bool| -> Result<bool, String> {
             if df2_aux_forked {
                 if let Some(df2) = &self.dflash2 {
                     df2.join_aux_stream()?;
                 }
             }
-            Ok(())
+            Ok(used_cert)
         };
         if let Some(row_masks) = guided_row_masks {
             let non_forced = row_masks.iter().filter(|m| m.is_some()).count();
             if non_forced == 0 {
-                return finish_aux();
+                return finish_aux(true);
             }
             let db = self
                 .d_allow_bitset
@@ -5964,7 +6065,12 @@ impl Qwen4GpuEngine {
             } else {
                 -1
             };
-            if non_forced <= 3 && !self.certified_rounding {
+            if guided_verify_uses_cert_head_953(
+                non_forced,
+                self.certified_rounding,
+                self.cert_head.is_some(),
+                matches!(self.lm_head, DenseWeight::Bf16(_)),
+            ) {
                 if let (Some(ch), DenseWeight::Bf16(w_buf)) = (&self.cert_head, &self.lm_head) {
                     for (j, m_opt) in row_masks.iter().enumerate().take(b) {
                         if let Some(bs) = m_opt {
@@ -5991,7 +6097,7 @@ impl Qwen4GpuEngine {
                             )?;
                         }
                     }
-                    return finish_aux();
+                    return finish_aux(true);
                 }
             }
             self.lm_head_launch(pf_x, logits_b, b_i32)?;
@@ -6045,11 +6151,11 @@ impl Qwen4GpuEngine {
                     self.launch(self.fns.argmax_vocab, 1, 1, 256, &mut a_args)?;
                 }
             }
-            return finish_aux();
+            return finish_aux(false);
         }
         if !self.allow_bitset_active && self.sampling_temp > 0.0 {
             self.enqueue_sample_rows(pf_x, logits_b, pf_tok_ids + 4, b, false)?;
-            return finish_aux();
+            return finish_aux(true);
         }
         if !self.allow_bitset_active && !self.certified_rounding {
             if let (Some(ch), DenseWeight::Bf16(w_buf)) = (&self.cert_head, &self.lm_head) {
@@ -6067,7 +6173,7 @@ impl Qwen4GpuEngine {
                     argmax_b,
                     forbid_id,
                 )?;
-                return finish_aux();
+                return finish_aux(true);
             }
         }
         self.lm_head_launch(pf_x, logits_b, b_i32)?;
@@ -6079,7 +6185,7 @@ impl Qwen4GpuEngine {
             (&mut out as *mut CUdeviceptr).cast(),
         ];
         self.launch(self.fns.argmax_vocab, 1, b as u32, 256, &mut a)?;
-        finish_aux()
+        finish_aux(false)
     }
 
     /// Hybrid `Qwen4DFlash2Drafter` (with `CurveK` `#496` / `AdaptiveProseGate` `#495`) +
@@ -7271,6 +7377,19 @@ pub(crate) fn try_batch_suffix_overlay_841(
     (all_matched, per_slot)
 }
 
+/// Single-source-of-truth decision for whether guided verify uses `CertHead` masked greedy
+/// (skipping dense `lm_head_launch` into `logits_b` -> requiring `logits_dirty = true` +
+/// `d_logits_dirty_allow_bitset` snapshot for `read_logits()` parity, `#953`).
+#[inline]
+pub(crate) fn guided_verify_uses_cert_head_953(
+    non_forced: usize,
+    certified_rounding: bool,
+    has_cert_head: bool,
+    is_bf16_lm_head: bool,
+) -> bool {
+    non_forced == 0 || (non_forced <= 3 && !certified_rounding && has_cert_head && is_bf16_lm_head)
+}
+
 #[cfg(test)]
 mod tests_788 {
     use super::*;
@@ -7497,5 +7616,36 @@ mod tests_788 {
             bank2.get(0).is_none(),
             "slot 1 cursor must not bleed into slot 0"
         );
+    }
+
+    #[test]
+    fn red_green_953_guided_cert_head_threshold_and_three_non_forced_rows() {
+        use crate::grammar::{CompiledGrammar, GrammarState, JsonSchema};
+        // Exact #953 CPU repro: 2 normal rows + 1 bonus row = 3 non-forced rows!
+        let schema = JsonSchema::from_json_str(r#"{"type":"string"}"#).unwrap();
+        let mut g = CompiledGrammar::new(
+            GrammarState::from_json_schema(schema),
+            vec![b"\"".to_vec(), b"a".to_vec(), b"b".to_vec(), vec![]],
+            vec![3],
+            8,
+        );
+        assert!(g.advance_token(0));
+        let p = g.walk_forced_spec_drafts(&[1, 2], 2);
+        assert_eq!(p.is_forced, vec![false, false]);
+        for &t in &p.tokens {
+            assert!(g.advance_token(t));
+        }
+        assert!(g.unique_forced_span().is_empty());
+        // Single-source-of-truth threshold: non_forced = 0, 1, 2, 3 all use CertHead (`logits_dirty = true`);
+        // non_forced = 4 uses dense `lm_head_launch` (`logits_dirty = false`); certified_rounding forces dense!
+        for nf in 0..=3 {
+            assert!(
+                guided_verify_uses_cert_head_953(nf, false, true, true),
+                "nf={nf} must mark used_cert_head=true (#953)"
+            );
+        }
+        assert!(!guided_verify_uses_cert_head_953(4, false, true, true));
+        assert!(!guided_verify_uses_cert_head_953(3, true, true, true));
+        assert!(guided_verify_uses_cert_head_953(0, true, false, false));
     }
 }
