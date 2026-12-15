@@ -76,6 +76,8 @@ if [[ "${RUN_CUDA_SASS:-0}" == "1" ]] && command -v nvcc >/dev/null 2>&1; then
       nvcc -O3 -arch="$arch" -I kernels -I kernels/include -cubin "kernels/${tu}.cu" -o "${TMP_CUBIN}/${tu}_${arch}.cubin"
       python3 ci/audit_sass.py --cubin "${TMP_CUBIN}/${tu}_${arch}.cubin"
       python3 tools/audit_ldgsts_ur.py --cubin "${TMP_CUBIN}/${tu}_${arch}.cubin"
+      nvcc -O3 -arch="$arch" -I kernels -I kernels/include --ptx "kernels/${tu}.cu" -o "${TMP_CUBIN}/${tu}_${arch}.ptx"
+      python3 tools/audit_ptx_lean.py --ptx "${TMP_CUBIN}/${tu}_${arch}.ptx"
     done
   done
 fi

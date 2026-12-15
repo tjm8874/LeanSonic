@@ -523,4 +523,178 @@ theorem cuda_graph_drop_after_sync_safe_913 (inFl : Bool) :
     ¬ graphOpSafe { alive := true, inFlight := true } .execDestroy := by
   cases inFl <;> simp [graphOpSafe, graphOpStep]
 
+-- ============================================================================
+-- 9. Barrier-Phase SMEM Write Non-Conflict (MAP) & Expanded PTX Safety (#951)
+-- ============================================================================
+
+/-- Barrier-phase shared memory write access descriptor (clean-room MAP model, `#951`):
+    models a `.shared` store or `cp.async` write of `[offsetBytes, offsetBytes + sizeBytes)`
+    issued by logical `writerId` (warp/lane) during barrier phase `phaseId`. -/
+structure BarrierPhaseWriteAccess where
+  phaseId : Nat
+  writerId : Nat
+  offsetBytes : Nat
+  sizeBytes : Nat
+  deriving Repr, DecidableEq
+
+/-- Two half-open byte intervals `[off1, off1 + sz1)` and `[off2, off2 + sz2)` are disjoint. -/
+def byteIntervalsDisjoint (off1 sz1 off2 sz2 : Nat) : Prop :=
+  off1 + sz1 ≤ off2 ∨ off2 + sz2 ≤ off1
+
+instance (off1 sz1 off2 sz2 : Nat) : Decidable (byteIntervalsDisjoint off1 sz1 off2 sz2) := by
+  unfold byteIntervalsDisjoint
+  infer_instance
+
+/-- Two `.shared` write accesses are race-free iff they execute in distinct barrier phases
+    (separated by `bar.sync` / `mbarrier.try_wait`), originate from the same writer, or
+    target strictly disjoint byte intervals. -/
+def writePairRaceFree (a b : BarrierPhaseWriteAccess) : Prop :=
+  a.phaseId ≠ b.phaseId ∨
+  a.writerId = b.writerId ∨
+  byteIntervalsDisjoint a.offsetBytes a.sizeBytes b.offsetBytes b.sizeBytes
+
+instance (a b : BarrierPhaseWriteAccess) : Decidable (writePairRaceFree a b) := by
+  unfold writePairRaceFree
+  infer_instance
+
+/-- Helper checking that `a` is race-free against every access in `rest`. -/
+def writeRaceFreeAgainst (a : BarrierPhaseWriteAccess) : List BarrierPhaseWriteAccess → Prop
+  | [] => True
+  | b :: rest => writePairRaceFree a b ∧ writeRaceFreeAgainst a rest
+
+instance instDecidableWriteRaceFreeAgainst (a : BarrierPhaseWriteAccess) :
+    (rest : List BarrierPhaseWriteAccess) → Decidable (writeRaceFreeAgainst a rest)
+  | [] => isTrue trivial
+  | b :: rest =>
+    let _ := instDecidableWriteRaceFreeAgainst a rest
+    by unfold writeRaceFreeAgainst; infer_instance
+
+/-- Helper checking all pairwise write non-conflicts in a list of accesses. -/
+def allWritesPairwiseRaceFree : List BarrierPhaseWriteAccess → Prop
+  | [] => True
+  | a :: rest => writeRaceFreeAgainst a rest ∧ allWritesPairwiseRaceFree rest
+
+instance instDecidableAllWritesPairwiseRaceFree :
+    (xs : List BarrierPhaseWriteAccess) → Decidable (allWritesPairwiseRaceFree xs)
+  | [] => isTrue trivial
+  | a :: rest =>
+    let _ := instDecidableAllWritesPairwiseRaceFree rest
+    by unfold allWritesPairwiseRaceFree; infer_instance
+
+/-- Helper checking every access stays within `[0, capacityBytes)` with positive byte size. -/
+def allWritesInBounds (capacityBytes : Nat) : List BarrierPhaseWriteAccess → Prop
+  | [] => True
+  | a :: rest =>
+    0 < a.sizeBytes ∧ a.offsetBytes + a.sizeBytes ≤ capacityBytes ∧
+    allWritesInBounds capacityBytes rest
+
+instance instDecidableAllWritesInBounds (capacityBytes : Nat) :
+    (xs : List BarrierPhaseWriteAccess) → Decidable (allWritesInBounds capacityBytes xs)
+  | [] => isTrue trivial
+  | a :: rest =>
+    let _ := instDecidableAllWritesInBounds capacityBytes rest
+    by unfold allWritesInBounds; infer_instance
+
+/-- Decidable Barrier-Phase SMEM Write Race-Freedom predicate (`#951`):
+    1. `capacityBytes ≤ sm120MaxOptinSmemBytes` (`101,376 B` Blackwell `sm_120` ceiling),
+    2. Every write access has `0 < sizeBytes` and `offsetBytes + sizeBytes ≤ capacityBytes`,
+    3. Every pair of accesses in the same barrier phase from distinct writers is byte-disjoint. -/
+def phaseWriteRaceFree (accesses : List BarrierPhaseWriteAccess) (capacityBytes : Nat) : Prop :=
+  capacityBytes ≤ sm120MaxOptinSmemBytes ∧
+  allWritesInBounds capacityBytes accesses ∧
+  allWritesPairwiseRaceFree accesses
+
+instance (accesses : List BarrierPhaseWriteAccess) (capacityBytes : Nat) :
+    Decidable (phaseWriteRaceFree accesses capacityBytes) := by
+  unfold phaseWriteRaceFree
+  infer_instance
+
+/-- **Theorem (`phase_write_stride_partition_disjoint_951`, Issue #951)**:
+    For ANY distinct writers `w1 ≠ w2` writing stride-partitioned SMEM tiles
+    `[w1 * stride, (w1 + 1) * stride)` and `[w2 * stride, (w2 + 1) * stride)` in the same
+    barrier phase (`0 < stride`), their writes are unconditionally race-free. -/
+theorem phase_write_stride_partition_disjoint_951
+    (phase w1 w2 stride : Nat)
+    (hStride : 0 < stride) (hNeq : w1 ≠ w2) :
+    writePairRaceFree
+      { phaseId := phase, writerId := w1, offsetBytes := w1 * stride, sizeBytes := stride }
+      { phaseId := phase, writerId := w2, offsetBytes := w2 * stride, sizeBytes := stride } := by
+  refine Or.inr (Or.inr ?_)
+  unfold byteIntervalsDisjoint
+  have hDisj := stage_byte_intervals_disjoint w1 w2 stride hStride hNeq
+  simpa [Nat.add_mul, Nat.one_mul] using hDisj
+
+/-- **Theorem (`phase_write_disjoint_warps_race_free_951`, Issue #951)**:
+    Two distinct writers storing adjacent non-overlapping SMEM tiles `[off, off + stride)` and
+    `[off + stride, off + 2 * stride)` within `cap ≤ sm120MaxOptinSmemBytes` in the same
+    barrier phase satisfy `phaseWriteRaceFree`. -/
+theorem phase_write_disjoint_warps_race_free_951
+    (phase w1 w2 off stride cap : Nat)
+    (hStride : 0 < stride)
+    (hFit : off + 2 * stride ≤ cap)
+    (hCap : cap ≤ sm120MaxOptinSmemBytes) :
+    phaseWriteRaceFree
+      [ { phaseId := phase, writerId := w1, offsetBytes := off, sizeBytes := stride }
+      , { phaseId := phase, writerId := w2, offsetBytes := off + stride, sizeBytes := stride } ]
+      cap := by
+  refine ⟨hCap, ?_, ?_⟩
+  · simp only [allWritesInBounds]
+    exact ⟨hStride, by omega, hStride, by omega, trivial⟩
+  · simp only [allWritesPairwiseRaceFree, writeRaceFreeAgainst, writePairRaceFree,
+      byteIntervalsDisjoint, and_true]
+    exact Or.inr (Or.inr (Or.inl (by omega)))
+
+/-- **Theorem (`phase_write_barrier_separated_race_free_951`, Issue #951)**:
+    Distinct writers targeting the exact same SMEM region `[off, off + sz)` in distinct barrier
+    phases `p1 ≠ p2` (separated by `bar.sync` / `mbarrier.try_wait`) satisfy `phaseWriteRaceFree`. -/
+theorem phase_write_barrier_separated_race_free_951
+    (p1 p2 w1 w2 off sz cap : Nat)
+    (hPhaseNeq : p1 ≠ p2)
+    (hSz : 0 < sz)
+    (hFit : off + sz ≤ cap)
+    (hCap : cap ≤ sm120MaxOptinSmemBytes) :
+    phaseWriteRaceFree
+      [ { phaseId := p1, writerId := w1, offsetBytes := off, sizeBytes := sz }
+      , { phaseId := p2, writerId := w2, offsetBytes := off, sizeBytes := sz } ]
+      cap := by
+  refine ⟨hCap, ?_, ?_⟩
+  · simp only [allWritesInBounds]
+    exact ⟨hSz, hFit, hSz, hFit, trivial⟩
+  · simp only [allWritesPairwiseRaceFree, writeRaceFreeAgainst, writePairRaceFree, and_true]
+    exact Or.inl hPhaseNeq
+
+/-- **Mutation Theorem (`mutation_same_phase_smem_write_race_rejected_951`, Issue #951)**:
+    Planted same-phase SMEM data race: two distinct writers (`w1 ≠ w2`) writing overlapping
+    non-empty intervals (`off1 < off2 + sz2` and `off2 < off1 + sz1`) in the SAME barrier phase
+    strictly violate `phaseWriteRaceFree`. -/
+theorem mutation_same_phase_smem_write_race_rejected_951
+    (phase w1 w2 off1 sz1 off2 sz2 cap : Nat)
+    (hWriterNeq : w1 ≠ w2)
+    (hOverlap1 : off1 < off2 + sz2)
+    (hOverlap2 : off2 < off1 + sz1) :
+    ¬ phaseWriteRaceFree
+      [ { phaseId := phase, writerId := w1, offsetBytes := off1, sizeBytes := sz1 }
+      , { phaseId := phase, writerId := w2, offsetBytes := off2, sizeBytes := sz2 } ]
+      cap := by
+  intro hSafe
+  rcases hSafe with ⟨_, _, hPair⟩
+  simp only [allWritesPairwiseRaceFree, writeRaceFreeAgainst, writePairRaceFree,
+    byteIntervalsDisjoint, and_true] at hPair
+  rcases hPair with hPhase | hWriter | hDisj
+  · exact hPhase rfl
+  · exact hWriterNeq hWriter
+  · omega
+
+/-- **Mutation Theorem (`mutation_ptx_wait_group_exceeds_stages_rejected_951`, Issue #951)**:
+    In expanded PTX, any `cp.async.wait_group wg` where `stages ≤ wg` strictly violates
+    `validAsyncPipeline`, killing template-expanded stage-overlap bugs. -/
+theorem mutation_ptx_wait_group_exceeds_stages_rejected_951
+    (stages stride tot wg : Nat)
+    (hExceed : stages ≤ wg) :
+    ¬ validAsyncPipeline
+      { numStages := stages, stageStrideBytes := stride, totalSmemBytes := tot, waitGroupN := wg } := by
+  intro hValid
+  dsimp only [validAsyncPipeline] at hValid
+  omega
+
 end LeanSonic.Proofs.PtxKernelSafety

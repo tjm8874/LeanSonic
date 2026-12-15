@@ -49,7 +49,34 @@ RE_MBAR_INIT = re.compile(r'mbarrier\.init')
 RE_MBAR_ARRIVE = re.compile(r'mbarrier\.arrive')
 RE_MBAR_WAIT = re.compile(r'mbarrier\.try_wait')
 RE_GLOBAL_KERNEL = re.compile(r'__global__\s+void\b')
+RE_PTX_ENTRY = re.compile(r'(?:\.visible\s+)?\.entry\s+([A-Za-z_.$][A-Za-z0-9_.$]*)\s*\(')
+RE_PTX_HEADER = re.compile(r'^\s*\.version\s+\d+\.\d+\b', re.MULTILINE)
+RE_PTX_SHARED_DECL = re.compile(
+    r'\.shared\b[^;]*?\.(b8|u8|s8|b16|u16|s16|f16|bf16|b32|u32|s32|f32|b64|u64|s64|f64|v2|v4)\b'
+    r'(?:\.(b8|u8|s8|b16|u16|s16|f16|bf16|b32|u32|s32|f32|b64|u64|s64|f64))?\s+'
+    r'([A-Za-z_.$][A-Za-z0-9_.$]*)(?:\s*\[\s*(\d*)\s*\])?\s*;'
+)
+RE_PTX_ST_SHARED = re.compile(
+    r'(?:(@!?%[A-Za-z0-9_.$]+)\s+)?st(?:\.(?:weak|relaxed|release|volatile|cta|cluster|gpu|sys|wb|cg|cs|wt))*'
+    r'\.shared(?:\.(?:weak|relaxed|release|volatile|cta|cluster|gpu|sys|wb|cg|cs|wt))*'
+    r'\.(?:(v2|v4)\.)?(b8|u8|s8|b16|u16|s16|f16|bf16|b32|u32|s32|f32|b64|u64|s64|f64)\s*'
+    r'\[\s*([A-Za-z_.$][A-Za-z0-9_.$]*)(?:\s*\+\s*(\d+))?\s*\]'
+)
+RE_PTX_CP_ASYNC_SYM = re.compile(
+    r'(?:(@!?%[A-Za-z0-9_.$]+)\s+)?cp\.async\.(cg|ca)\.shared\.global\s*'
+    r'\[\s*([A-Za-z_.$][A-Za-z0-9_.$]*)(?:\s*\+\s*(\d+))?\s*\][^;]*,\s*(\d+)\s*;'
+)
+RE_PTX_PHASE_BARRIER = re.compile(r'\b(?:bar\.sync|barrier\.sync|mbarrier\.try_wait)\b')
+RE_PTX_MAP_WRITER_TAG = re.compile(r'//\s*@map_writer\s*=\s*([A-Za-z0-9_]+)')
+RE_PTX_STAGE_HINT = re.compile(r'//\s*@ptx_stages\s*=\s*(\d+)')
 RE_STAGE_ARRAY = re.compile(r'uint4\s+s[A-Za-z0-9_]*\[(\d+)\]')
+
+PTX_SCALAR_BYTES = {
+    "b8": 1, "u8": 1, "s8": 1,
+    "b16": 2, "u16": 2, "s16": 2, "f16": 2, "bf16": 2,
+    "b32": 4, "u32": 4, "s32": 4, "f32": 4,
+    "b64": 8, "u64": 8, "s64": 8, "f64": 8,
+}
 RE_SMEM_BYTES_DECL = re.compile(r'__shared__\s+(?:alignas\(\d+\)\s+)?(?:unsigned\s+char|uint8_t)\s+\w+\[(\d+)\]')
 RE_THREAD_DEP_IDENT = re.compile(
     r'\b(?:threadIdx(?:\.[xyz])?|tid|lane|lane_id|warp|warp_id|wid|local_tid|tx|ty)\b'
@@ -273,8 +300,211 @@ def split_kernel_bodies(src: str) -> list[tuple[str, str]]:
     return chunks
 
 
+def is_ptx_source(label: str, raw_src: str) -> bool:
+    return label.endswith(".ptx") or bool(RE_PTX_HEADER.search(raw_src)) or bool(RE_PTX_ENTRY.search(raw_src))
+
+
+def split_ptx_entries(raw_src: str) -> list[tuple[str, str]]:
+    """Split compiled PTX text into `(entry_name, raw_body)` chunks (preserving `// @map_writer` annotations)."""
+    entries: list[tuple[str, str]] = []
+    n = len(raw_src)
+    for m in RE_PTX_ENTRY.finditer(raw_src):
+        name = m.group(1)
+        brace_open = raw_src.find("{", m.end())
+        if brace_open < 0:
+            continue
+        depth = 0
+        i = brace_open
+        while i < n:
+            ch = raw_src[i]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    entries.append((name, raw_src[m.start() : i + 1]))
+                    break
+            i += 1
+    return entries
+
+
+def ptx_decl_elem_bytes(ty1: str, ty2: str | None) -> int:
+    if ty1 == "v2":
+        return 2 * PTX_SCALAR_BYTES.get(ty2 or "b32", 4)
+    if ty1 == "v4":
+        return 4 * PTX_SCALAR_BYTES.get(ty2 or "b32", 4)
+    return PTX_SCALAR_BYTES.get(ty1, 1)
+
+
+def audit_ptx_barrier_phase_writes(
+    loc: str,
+    raw_body: str,
+    shared_sizes: dict[str, int],
+) -> list[str]:
+    """
+    Clean-room MAP (Memory Access Protocol) barrier-phase `.shared` write verifier (`#951`):
+    mirrors `PtxKernelSafety.lean::phaseWriteRaceFree`:
+      - Tracks `phase_id`, incremented at every `bar.sync` / `barrier.sync` / `mbarrier.try_wait`.
+      - Checks static constant-offset `st.shared.* [sym + off]` and `cp.async.*.shared.global [sym + off], ..., sz`
+        bounds against `shared_sizes[sym]`.
+      - Rejects overlapping byte ranges `[off1, off1 + sz1) ∩ [off2, off2 + sz2) != ∅` written by
+        distinct writers (`writer1 != writer2`) within the SAME `phase_id` on the same `.shared` symbol.
+    """
+    violations: list[str] = []
+    phase_id = 0
+    # (phase_id, sym, writer, off, sz)
+    writes: list[tuple[int, str, str, int, int]] = []
+    pending_writer: str | None = None
+
+    for line in raw_body.splitlines():
+        w_m = RE_PTX_MAP_WRITER_TAG.search(line)
+        if w_m:
+            pending_writer = w_m.group(1)
+        code = re.sub(r'//[^\n]*', '', line).strip()
+        if not code:
+            continue
+        if RE_PTX_PHASE_BARRIER.search(code):
+            phase_id += 1
+            pending_writer = None
+            continue
+
+        matched_write = None
+        m_st = RE_PTX_ST_SHARED.search(code)
+        if m_st:
+            pred, vec, scalar, sym, off_s = m_st.groups()
+            sz = (2 if vec == "v2" else 4 if vec == "v4" else 1) * PTX_SCALAR_BYTES.get(scalar, 4)
+            off = int(off_s) if off_s else 0
+            writer = pending_writer or (pred if pred else "uniform")
+            matched_write = (sym, writer, off, sz)
+        else:
+            m_cp = RE_PTX_CP_ASYNC_SYM.search(code)
+            if m_cp:
+                pred, _mode, sym, off_s, sz_s = m_cp.groups()
+                off = int(off_s) if off_s else 0
+                sz = int(sz_s)
+                writer = pending_writer or (pred if pred else "uniform")
+                matched_write = (sym, writer, off, sz)
+
+        if matched_write is not None:
+            sym, writer, off, sz = matched_write
+            pending_writer = None
+            if sym in shared_sizes and shared_sizes[sym] > 0:
+                if off + sz > shared_sizes[sym]:
+                    violations.append(
+                        f"{loc}: static .shared OOB write on `{sym}` [{off}, {off + sz}) exceeds declared {shared_sizes[sym]} B"
+                    )
+            for prev_phase, prev_sym, prev_writer, prev_off, prev_sz in writes:
+                if prev_phase == phase_id and prev_sym == sym and prev_writer != writer:
+                    if off < prev_off + prev_sz and prev_off < off + sz:
+                        violations.append(
+                            f"{loc}: same-phase SMEM write race (phase={phase_id}, sym=`{sym}`): "
+                            f"writer `{prev_writer}` [{prev_off}, {prev_off + prev_sz}) overlaps "
+                            f"writer `{writer}` [{off}, {off + sz}) without intervening bar.sync/mbarrier.try_wait"
+                        )
+            writes.append((phase_id, sym, writer, off, sz))
+    return violations
+
+
+def audit_ptx_text(label: str, raw_src: str) -> list[str]:
+    """Audit expanded `nvcc --ptx` text per `.entry` against `PtxKernelSafety.lean` (`#951`)."""
+    violations: list[str] = []
+    entries = split_ptx_entries(raw_src)
+    if not entries:
+        entries = [("<ptx_module>", raw_src)]
+
+    # Module-level `.shared` symbols and mbarrier presence (for cross-function device calls)
+    mod_clean = strip_comments(raw_src)
+    mod_has_mbar_init = bool(RE_MBAR_INIT.search(mod_clean))
+    mod_has_mbar_arrive = bool(RE_MBAR_ARRIVE.search(mod_clean))
+
+    for kname, raw_body in entries:
+        loc = f"{label}::{kname}"
+        body = strip_comments(raw_body)
+
+        # 1. bar.sync ID and warp-aligned thread count check
+        for m in RE_BAR_SYNC.finditer(body):
+            bar_id_tok, count_tok = m.group(1), m.group(2)
+            count = int(count_tok)
+            if count <= 0 or count > PTX_MAX_CTA_THREADS or (count % PTX_WARP_SIZE) != 0:
+                violations.append(
+                    f"{loc}: invalid bar.sync thread count {count} (must be 32..1024 multiple of 32)"
+                )
+            if bar_id_tok.isdigit():
+                bar_id = int(bar_id_tok)
+                if bar_id >= PTX_MAX_NAMED_BARRIERS:
+                    violations.append(
+                        f"{loc}: bar.sync barrier id {bar_id} >= {PTX_MAX_NAMED_BARRIERS}"
+                    )
+
+        # 2. Expanded cp.async: NO template `%0` bypass; concrete `wait_group N` required!
+        if RE_CP_WAIT_GROUP_TMPL.search(body):
+            violations.append(f"{loc}: unexpanded template placeholder in cp.async.wait_group")
+        has_commit = bool(RE_CP_COMMIT.search(body))
+        wait_groups = [int(m.group(1)) for m in RE_CP_WAIT_GROUP.finditer(body)]
+        has_wait_all = bool(RE_CP_WAIT_ALL.search(body))
+        if has_commit and not wait_groups and not has_wait_all:
+            violations.append(
+                f"{loc}: expanded PTX cp.async.commit_group without concrete cp.async.wait_group / wait_all"
+            )
+        stage_hints = [int(m.group(1)) for m in RE_PTX_STAGE_HINT.finditer(raw_body)]
+        if wait_groups and stage_hints:
+            max_stages = max(stage_hints)
+            for wg in wait_groups:
+                if wg >= max_stages:
+                    violations.append(
+                        f"{loc}: expanded PTX stage buffer overlap: cp.async.wait_group {wg} with stages={max_stages} (requires N < stages)"
+                    )
+
+        # 3. cp.async transfer size alignment (`cg` strictly 16 B; `ca` in {4, 8, 16} B)
+        for m in RE_CP_ASYNC_SIZE.finditer(body):
+            mode, sz = m.group(1), int(m.group(2))
+            if mode == "cg" and sz != 16:
+                violations.append(
+                    f"{loc}: invalid cp.async.cg transfer size {sz} B (PTX requires 16 B)"
+                )
+            elif mode == "ca" and sz not in (4, 8, 16):
+                violations.append(
+                    f"{loc}: invalid cp.async.ca transfer size {sz} B (PTX requires 4, 8, or 16 B)"
+                )
+
+        # 4. mbarrier lifecycle check (local or module-level helper)
+        has_mbar_wait = bool(RE_MBAR_WAIT.search(body))
+        has_mbar_init = bool(RE_MBAR_INIT.search(body)) or mod_has_mbar_init
+        has_mbar_arrive = bool(RE_MBAR_ARRIVE.search(body)) or mod_has_mbar_arrive
+        if has_mbar_wait and (not has_mbar_init or not has_mbar_arrive):
+            violations.append(
+                f"{loc}: expanded PTX mbarrier.try_wait missing matching mbarrier.init or mbarrier.arrive"
+            )
+
+        # 5. Total static `.shared` capacity per `.entry` <= sm_120 max opt-in (`101,376 B`)
+        shared_sizes: dict[str, int] = {}
+        total_static_smem = 0
+        for m in RE_PTX_SHARED_DECL.finditer(body):
+            ty1, ty2, sym, count_s = m.groups()
+            if count_s == "":
+                # `extern __shared__` (`[]`): dynamic SMEM verified by Lean/cubin opt-in table.
+                shared_sizes[sym] = 0
+                continue
+            elem_b = ptx_decl_elem_bytes(ty1, ty2)
+            cnt = int(count_s) if count_s is not None else 1
+            nbytes = elem_b * cnt
+            shared_sizes[sym] = nbytes
+            total_static_smem += nbytes
+        if total_static_smem > SM120_MAX_OPTIN_SMEM_BYTES:
+            violations.append(
+                f"{loc}: expanded PTX total static .shared {total_static_smem} B exceeds sm_120 max opt-in {SM120_MAX_OPTIN_SMEM_BYTES} B"
+            )
+
+        # 6. Barrier-phase SMEM write non-conflict (MAP) check (#951)
+        violations.extend(audit_ptx_barrier_phase_writes(loc, raw_body, shared_sizes))
+
+    return violations
+
+
 def audit_source_text(label: str, raw_src: str) -> list[str]:
     """Audit CUDA/PTX source text and return a list of safety violation strings."""
+    if is_ptx_source(label, raw_src):
+        return audit_ptx_text(label, raw_src)
     src = strip_comments(raw_src)
     violations: list[str] = []
 
@@ -452,14 +682,124 @@ def run_self_test() -> int:
             return 1
 
     print(
-        f"[PASS] PTX Lean audit self-test: 1 clean + {len(mutations)} planted-fault mutations verified (100% kill rate)."
+        f"[PASS] PTX Lean audit self-test: 1 clean + {len(mutations)} planted-fault CUDA mutations verified (100% kill rate)."
+    )
+
+    # Expanded `.ptx` + MAP barrier-phase non-conflict self-tests (#951)
+    clean_ptx = """
+    .version 8.7
+    .target sm_120a
+    .address_size 64
+    .visible .entry clean_expanded_map_kernel() {
+        // @ptx_stages=3
+        .shared .align 16 .b8 smem_buf[65536];
+        // @map_writer=warp0
+        st.shared.v4.u32 [smem_buf+0], {%r1, %r2, %r3, %r4};
+        // @map_writer=warp1
+        st.shared.v4.u32 [smem_buf+16], {%r1, %r2, %r3, %r4};
+        cp.async.cg.shared.global [smem_buf+32], [%rd1], 16;
+        cp.async.commit_group;
+        cp.async.wait_group 1;
+        bar.sync 0, 128;
+        // Phase 1: warp1 safely reuses [0, 16) after bar.sync!
+        // @map_writer=warp1
+        st.shared.v4.u32 [smem_buf+0], {%r1, %r2, %r3, %r4};
+        ret;
+    }
+    """
+    v_ptx_clean = audit_source_text("clean_map.ptx", clean_ptx)
+    if v_ptx_clean:
+        print(f"[FAIL] PTX Lean audit self-test: clean expanded PTX rejected: {v_ptx_clean}", file=sys.stderr)
+        return 1
+
+    ptx_mutations = [
+        (
+            "ptx_expanded_wait_group_exceeds_stages.ptx",
+            """
+            .version 8.7
+            .target sm_120a
+            .visible .entry bad_wg() {
+                // @ptx_stages=3
+                .shared .align 16 .b8 smem_buf[16384];
+                cp.async.commit_group;
+                cp.async.wait_group 3;
+                ret;
+            }
+            """,
+        ),
+        (
+            "ptx_expanded_smem_decl_overflow.ptx",
+            f"""
+            .version 8.7
+            .target sm_120a
+            .visible .entry bad_smem() {{
+                .shared .align 16 .b8 smem_a[65536];
+                .shared .align 16 .b8 smem_b[{SM120_MAX_OPTIN_SMEM_BYTES - 65536 + 16}];
+                ret;
+            }}
+            """,
+        ),
+        (
+            "ptx_expanded_same_phase_smem_write_race.ptx",
+            """
+            .version 8.7
+            .target sm_120a
+            .visible .entry bad_map_race() {
+                .shared .align 16 .b8 smem_buf[1024];
+                // @map_writer=warp0
+                st.shared.v4.u32 [smem_buf+0], {%r1, %r2, %r3, %r4};
+                // @map_writer=warp1
+                st.shared.v4.u32 [smem_buf+8], {%r1, %r2, %r3, %r4};
+                ret;
+            }
+            """,
+        ),
+        (
+            "ptx_expanded_smem_oob_write.ptx",
+            """
+            .version 8.7
+            .target sm_120a
+            .visible .entry bad_oob() {
+                .shared .align 16 .b8 smem_buf[64];
+                // @map_writer=warp0
+                st.shared.v4.u32 [smem_buf+56], {%r1, %r2, %r3, %r4};
+                ret;
+            }
+            """,
+        ),
+        (
+            "ptx_expanded_missing_mbarrier_arrive.ptx",
+            """
+            .version 8.7
+            .target sm_120a
+            .visible .entry bad_mbar_ptx() {
+                mbarrier.init.shared.b64 [%r0], 1;
+                mbarrier.try_wait.parity.shared.b64 %p0, [%r0], 0;
+                ret;
+            }
+            """,
+        ),
+    ]
+
+    for name, src in ptx_mutations:
+        v = audit_source_text(name, src)
+        if not v:
+            print(
+                f"[FAIL] PTX Lean audit self-test: planted expanded-PTX mutation `{name}` was NOT caught!",
+                file=sys.stderr,
+            )
+            return 1
+
+    print(
+        f"[PASS] Expanded PTX + MAP self-test: 1 clean + {len(ptx_mutations)} planted-fault PTX mutations verified (100% kill rate)."
     )
     return 0
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="LeanSonic PTX-level Lean 4 kernel safety auditor (#698)")
+    parser = argparse.ArgumentParser(description="LeanSonic PTX-level Lean 4 kernel safety auditor (#698, #951)")
     parser.add_argument("--self-test", action="store_true", help="Run mutation-killing self-test suite")
+    parser.add_argument("--ptx", action="append", type=Path, default=[], help="Audit compiled .ptx file(s) from nvcc --ptx (#951)")
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1], help="Repository root")
     args = parser.parse_args()
 
@@ -467,6 +807,22 @@ def main() -> int:
         rc = run_self_test()
         if rc != 0:
             return rc
+
+    if args.ptx:
+        ptx_violations: list[str] = []
+        for ptx_path in args.ptx:
+            if not ptx_path.is_file():
+                print(f"[FAIL] PTX file not found: {ptx_path}", file=sys.stderr)
+                return 1
+            text = ptx_path.read_text(encoding="utf-8", errors="replace")
+            ptx_violations.extend(audit_ptx_text(ptx_path.name, text))
+        if ptx_violations:
+            print(f"[FAIL] Expanded PTX Lean audit found {len(ptx_violations)} violation(s):", file=sys.stderr)
+            for v in ptx_violations:
+                print(f"  - {v}", file=sys.stderr)
+            return 1
+        print(f"[PASS] Expanded PTX Lean audit clean ({len(args.ptx)} .ptx file(s) verified).")
+        return 0
 
     kernels_dir = args.root / "kernels"
     files = sorted(
