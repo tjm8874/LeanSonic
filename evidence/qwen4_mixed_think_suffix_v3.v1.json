@@ -1,0 +1,95 @@
+{
+  "schema_version": "leansonic.evidence.v1",
+  "evidence_id": "ev_abba_qwen4_mixed_think_924_partial_suffix_923_pro5000_20261215",
+  "date_utc": "2026-12-15",
+  "release": "v3.0.1",
+  "hardware": {
+    "gpu_name": "NVIDIA RTX PRO 5000 72GB Blackwell",
+    "sku_id": "rtx_pro_5000_72gb_cc120",
+    "compute_capability": "12.0",
+    "sm_count": 110,
+    "model": "Qwen4-35B-A3B NVFP4 PresetB-Q6Q8 (40/40 VRAM) + Q8 DFlash 2 (spec=7)"
+  },
+  "issue_924_mixed_forbid_think_rowmask_cert_head": {
+    "kv_mode": "INT8",
+    "gdn_mode": "ExactFp32",
+    "gen_tokens": 256,
+    "abba_rounds": 6,
+    "adopted_arm": "C_rowmask_u64 (mixed_think_mode_924 = 2)",
+    "lean_low_rust_ir": [
+      "classify_batch_slot_masks_924_ir",
+      "forbid_chunk_row_slot_idx_924_ir",
+      "cert_head_chunk_full_mask_924_ir",
+      "cert_head_mixed_chunk_dispatch_924_ir",
+      "forbid_mask_row_active_924_ir"
+    ],
+    "cubin_sm120a_resources": {
+      "q4_cert_head_proxy_scan_mxf4_rowmask": { "reg": 48, "stack": 0, "shared": 11328, "local": 0 },
+      "q4_cert_head_proxy_scan_mxf4_m64_rowmask": { "reg": 85, "stack": 0, "shared": 23808, "local": 0 },
+      "q4_cert_head_seed_cutoff_rowmask": { "reg": 64, "stack": 0, "shared": 9296, "local": 0 },
+      "q4_cert_head_prune_ballot_rowmask": { "reg": 28, "stack": 0, "shared": 1024, "local": 0 },
+      "q4_cert_head_exact_verify_rowmask": { "reg": 66, "stack": 0, "shared": 9280, "local": 0 }
+    },
+    "parity": "0-ULP PASS (A==B==C==Solo, noncontig16, split-slot M=3,5,6,7)",
+    "extra_device_buffers_bytes": 0,
+    "extra_cuda_graphs": 0,
+    "compute_sanitizer": {
+      "memcheck_padding_65536_errors": 0,
+      "synccheck_errors": 0
+    },
+    "abba_results": {
+      "C16_alt_8v8": {
+        "A_vs_B_pct": 0.11, "A_vs_B_wins": "4/6",
+        "A_vs_C_tok_s": [680.58, 735.88], "A_vs_C_pct": 8.13, "A_vs_C_wins": "6/6", "A_vs_C_itl_p95_pct": -7.59,
+        "B_vs_C_tok_s": [677.57, 732.32], "B_vs_C_pct": 8.08, "B_vs_C_wins": "6/6", "B_vs_C_itl_p95_pct": -7.52
+      },
+      "C16_one_1v15": {
+        "A_vs_B_tok_s": [710.17, 766.67], "A_vs_B_pct": 7.96, "A_vs_B_wins": "6/6",
+        "A_vs_C_tok_s": [710.22, 770.68], "A_vs_C_pct": 8.51, "A_vs_C_wins": "6/6", "A_vs_C_itl_p95_pct": -7.56,
+        "B_vs_C_tok_s": [766.56, 771.12], "B_vs_C_pct": 0.59, "B_vs_C_wins": "6/6", "B_vs_C_itl_p95_pct": -0.42
+      },
+      "C16_half_8v8": {
+        "A_vs_C_tok_s": [684.66, 739.82], "A_vs_C_pct": 8.06, "A_vs_C_wins": "6/6", "B_vs_C_pct": 0.00
+      },
+      "C4_alt_2v2": {
+        "A_vs_C_tok_s": [440.42, 458.05], "A_vs_C_pct": 4.00, "A_vs_C_wins": "6/6", "B_vs_C_pct": 4.00
+      },
+      "C16_all_off_ctrl": { "A_vs_C_pct": -0.01, "A_vs_C_itl_p95_pct": 0.00 },
+      "C16_all_on_ctrl": { "A_vs_C_pct": 0.00, "A_vs_C_itl_p95_pct": 0.00 }
+    }
+  },
+  "issue_923_partial_suffix_compact_df2_draft": {
+    "kv_mode": "NVFP4",
+    "gen_tokens": 256,
+    "abba_rounds": 6,
+    "adopted_arm": "B_all_partial (partial_suffix_mode_923 = 1, 2 <= U < C)",
+    "lean_low_rust_ir": ["dflash2_partial_suffix_dispatch_923_ir"],
+    "parity": "0-ULP PASS (A==B==C==Solo, slot 0 excluded C=8)",
+    "extra_device_buffers_bytes": 0,
+    "compute_sanitizer": {
+      "memcheck_padding_65536_errors": 0,
+      "synccheck_errors": 0
+    },
+    "note": "Arm B wins 6/6 on every partial & control suite (24/24 rounds, 0 B VRAM, 0-ULP, lower ITL p95) despite non-contiguous miss_slots falling back from DFlash2 CUDA Graph to eager execution, which caps primary gains at +2.94% / +2.23%.",
+    "abba_results": {
+      "C32_24code_8prose": {
+        "windows": 32, "partial_windows": 31,
+        "A_vs_B_tok_s": [804.16, 827.84], "A_vs_B_pct": 2.94, "A_vs_B_wins": "6/6", "A_vs_B_itl_p95_pct": -1.56,
+        "A_vs_C_tok_s": [793.03, 801.95], "A_vs_C_pct": 1.12, "A_vs_C_wins": "6/6"
+      },
+      "C32_16code_16prose": {
+        "windows": 32, "partial_windows": 31,
+        "A_vs_B_tok_s": [782.33, 799.76], "A_vs_B_pct": 2.23, "A_vs_B_wins": "6/6", "A_vs_B_itl_p95_pct": -1.09,
+        "A_vs_C_tok_s": [783.34, 783.93], "A_vs_C_pct": 0.08, "A_vs_C_wins": "6/6"
+      },
+      "C8_no0_4code_4prose": {
+        "windows": 28, "partial_windows": 25,
+        "A_vs_B_tok_s": [435.82, 439.32], "A_vs_B_pct": 0.80, "A_vs_B_wins": "6/6", "A_vs_B_itl_p95_pct": -0.99
+      },
+      "C32_all_prose_ctrl": {
+        "windows": 32, "partial_windows": 0,
+        "A_vs_B_tok_s": [944.23, 944.45], "A_vs_B_pct": 0.02, "A_vs_B_wins": "6/6", "A_vs_B_itl_p95_pct": -0.02
+      }
+    }
+  }
+}

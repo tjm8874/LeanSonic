@@ -144,3 +144,75 @@ pub const fn plan_q4_qsa_flash_attn_packed_ir(b_tokens: u64) -> u64 {
 pub const fn shortlist_bound_k_sup_ir(k_sup: u64, support_len: u64) -> u64 {
     ({ let _a = ({ let _a = k_sup; let _b = support_len; if _a <= _b { _a } else { _b } }); let _b = 16u64; if _a <= _b { _a } else { _b } })
 }
+
+/// Lean v3.0.0+ LowRustIR (#924): 4-class wave mask classifier (0=Unmasked, 1=UniformForbid, 2=MixedForbidOnly, 3=Bitset/FailClosed).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn classify_batch_slot_masks_924_ir(any_bitset: bool, forbid_count: u64, active_count: u64) -> u64 {
+    (if ((active_count) == (0u64)) { 0u64 } else { (if any_bitset { 3u64 } else { (if ((forbid_count) == (0u64)) { 0u64 } else { (if ((forbid_count) == (active_count)) { 1u64 } else { (if ((forbid_count) < (active_count)) { 2u64 } else { 3u64 }) }) }) }) })
+}
+
+/// Lean v3.0.0+ LowRustIR (#924): exact slot index (chunk_off + local_row) / m_per across split-slot chunk boundaries.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn forbid_chunk_row_slot_idx_924_ir(chunk_off: u64, local_row: u64, m_per: u64) -> u64 {
+    (match ((chunk_off).saturating_add(local_row)).checked_div(m_per) { Some(v) => v, None => 0u64 })
+}
+
+/// Lean v3.0.0+ LowRustIR (#924): shift-safe all-ones bitmask for sub_rows <= 64 (0->0, 64->u64::MAX).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cert_head_chunk_full_mask_924_ir(sub_rows: u64) -> u64 {
+    (if ((sub_rows) == (0u64)) { 0u64 } else { (if ((sub_rows) < (64u64)) { (({ let _s = sub_rows; if _s < 64u64 { (1u64) << (_s as u32) } else { 0u64 } })).saturating_sub(1u64) } else { 18446744073709551615u64 }) })
+}
+
+/// Lean v3.0.0+ LowRustIR (#924): chunk dispatch (0=unmasked, 1=uniform_forbid, 2=mixed_rowmask, 3=invalid_fail_closed).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cert_head_mixed_chunk_dispatch_924_ir(row_mask: u64, sub_rows: u64) -> u64 {
+    (if (((sub_rows) == (0u64)) || ((64u64) < (sub_rows))) { 3u64 } else { ({ let full_mask: u64 = (if ((sub_rows) < (64u64)) { (({ let _s = sub_rows; if _s < 64u64 { (1u64) << (_s as u32) } else { 0u64 } })).saturating_sub(1u64) } else { 18446744073709551615u64 }); ({ let eff: u64 = ((row_mask) & (full_mask)); (if ((eff) == (0u64)) { 0u64 } else { (if ((eff) == (full_mask)) { 1u64 } else { 2u64 }) }) }) }) })
+}
+
+/// Lean v3.0.0+ LowRustIR (#924): exact per-row forbid predicate matching CUDA ((mask >> row) & 1) across all 4 CertHead stages.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn forbid_mask_row_active_924_ir(row_mask: u64, local_row: u64, sub_rows: u64) -> bool {
+    ((((local_row) < (sub_rows)) && ((sub_rows) <= (64u64))) && ((((({ let _s = local_row; if _s < 64u64 { (row_mask) >> (_s as u32) } else { 0u64 } })) & (1u64))) == (1u64)))
+}
+
+/// Lean v3.0.0+ LowRustIR (#923): DFlash 2 partial suffix draft dispatch (0=skip_all_hit, 1=full_C, 2=compact_U).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dflash2_partial_suffix_dispatch_923_ir(c_active: u64, u_miss: u64, max_u_compact: u64) -> u64 {
+    (if (((c_active) == (0u64)) || ((u_miss) == (0u64))) { 0u64 } else { (if ((((2u64) <= (u_miss)) && ((u_miss) < (c_active))) && ((u_miss) <= (max_u_compact))) { 2u64 } else { 1u64 }) })
+}
+
+/// Lean v3.0.0+ LowRustIR (#928): match-length-adaptive suffix burst width bounded by SPEC_VERIFY_WINDOW - 1 = 15.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn adaptive_suffix_burst_k_928_ir(match_len: u64, min_match: u64, max_burst_k: u64, c_slots: u64, max_c: u64) -> u64 {
+    (if ((((match_len) < (min_match)) || ((max_c) < (c_slots))) || ((max_burst_k) == (0u64))) { 0u64 } else { ({ let _a = (if ((16u64) <= (match_len)) { 15u64 } else { (if ((12u64) <= (match_len)) { 12u64 } else { (if ((8u64) <= (match_len)) { 8u64 } else { 7u64 }) }) }); let _b = ({ let _a = max_burst_k; let _b = 15u64; if _a <= _b { _a } else { _b } }); if _a <= _b { _a } else { _b } }) })
+}
+
+/// Lean v3.0.0+ LowRustIR (#928): Q4SlotSuffixBank::arm precondition guard (enabled && slot < 32 && src_pos < anchored_n).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_suffix_arm_valid_928_ir(enabled: bool, slot: u64, src_pos: u64, anchored_n: u64) -> bool {
+    ((enabled && ((slot) < (32u64))) && ((src_pos) < (anchored_n)))
+}
+
+/// Lean v3.0.0+ LowRustIR (#928): Q4SlotSuffixBank::peek_continuation OOB-safe bounds planner (0=reject; packed take|delta<<32|new_m<<40|1<<48).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_suffix_peek_bounds_928_ir(enabled: bool, slot: u64, src_pos: u64, match_len: u64, anchored_n: u64, history_len: u64, max_k: u64) -> u64 {
+    ({ let n: u64 = (history_len).saturating_add(1u64); (if (((!(enabled)) || ((max_k) == (0u64))) || (((32u64) <= (slot)) || ((n) <= (anchored_n)))) { 0u64 } else { ({ let delta: u64 = (n).saturating_sub(anchored_n); (if ((32u64) < (delta)) { 0u64 } else { ({ let new_src: u64 = (src_pos).saturating_add(delta); (if ((history_len) <= (new_src)) { 0u64 } else { ({ let avail: u64 = (history_len).saturating_sub(new_src); ({ let take: u64 = ({ let _a = ({ let _a = max_k; let _b = 4294967295u64; if _a <= _b { _a } else { _b } }); let _b = avail; if _a <= _b { _a } else { _b } }); (if ((take) == (0u64)) { 0u64 } else { ({ let new_m: u64 = ({ let _a = (match_len).saturating_add(delta); let _b = 64u64; if _a <= _b { _a } else { _b } }); ((((((take) | (((delta) << 32u32)))) | (((new_m) << 40u32)))) | (((1u64) << 48u32))) }) }) }) }) }) }) }) }) }) })
+}

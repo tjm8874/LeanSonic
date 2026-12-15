@@ -50,6 +50,27 @@ pub const VRAM_ADMISSION_FLIST_Q38_RESERVE_MIB: usize = 2560;
 pub const VRAM_ADMISSION_DEFAULT_RESERVE_MIB: usize = 512;
 pub const VRAM_ADMISSION_VMM_GRANULE_BYTES: usize = 2097152;
 
+/// SSOT CurveK / TAPS / FORESPARK / Q4SlotSuffixBank constants (`Issue #928`).
+pub const CURVEK_MAX_K_SSOT: usize = 16;
+#[rustfmt::skip]
+pub const CURVEK_DEFAULT_BUCKETS_SSOT: [usize; 5] =
+    [0, 1, 2, 4, 8];
+#[rustfmt::skip]
+pub const CURVEK_DFLASH2_BUCKETS_SSOT: [usize; 5] =
+    [0, 1, 2, 4, 7];
+#[rustfmt::skip]
+pub const TAPS_GRAPH_BUCKETS_C1_SSOT: [usize; 7] =
+    [1, 2, 4, 6, 8, 12, 16];
+#[rustfmt::skip]
+pub const TAPS_GRAPH_BUCKETS_MS_SSOT: [usize; 8] =
+    [1, 4, 8, 16, 32, 64, 128, 256];
+#[rustfmt::skip]
+pub const FORESPARK_DEFAULT_BUCKETS_SSOT: [usize; 9] =
+    [1, 2, 4, 8, 16, 32, 64, 128, 256];
+pub const Q4_SUFFIX_BANK_SLOTS_SSOT: usize = 32;
+pub const Q4_SUFFIX_MATCH_LEN_CAP_SSOT: usize = 64;
+pub const Q4_SUFFIX_MAX_DELTA_SSOT: usize = 32;
+
 /// Hardware CUDA `gridDim.y` / `gridDim.z` ceiling (`2^16 - 1 = 65,535`, Issue `#497`).
 pub const CUDA_MAX_GRID_YZ: u32 = 65535;
 

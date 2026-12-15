@@ -65,14 +65,14 @@ structure PlanOp where
   smemOptIn : Bool
   deriving DecidableEq, Repr
 
-/-- Compact 64-bit C-ABI instruction encoding (`0` is reserved for invalid / EOF):
+/-- Compact 64-bit C-ABI instruction encoding (`0` is reserved for invalid / EOF, `#926`):
     - bits `0..3`   (4b)  : `opKind.code` (`1..9`)
     - bits `4..9`   (6b)  : `visitIdx % 64`
     - bits `10..15` (6b)  : `layerId % 64`
     - bits `16..23` (8b)  : `eventOrParam % 256`
     - bits `24..39` (16b) : `gridX % 65536`
-    - bits `40..49` (10b) : `blockX % 1024`
-    - bit  `50`     (1b)  : `smemOptIn` (`0` or `1`) -/
+    - bits `40..50` (11b) : `blockX % 2048` (losslessly encodes full `0..=1024` Blackwell CTA ceiling!)
+    - bit  `51`     (1b)  : `smemOptIn` (`0` or `1`) -/
 def encodePlanOp (op : PlanOp) : Nat :=
   op.opKind.code +
     16 * (
@@ -80,18 +80,114 @@ def encodePlanOp (op : PlanOp) : Nat :=
       + (op.layerId % 64) * 64
       + (op.eventOrParam % 256) * 4096
       + (op.gridX % 65536) * 1048576
-      + (op.blockX % 1024) * 68719476736
-      + (if op.smemOptIn then 1 else 0) * 70368744177664
+      + (op.blockX % 2048) * 68719476736
+      + (if op.smemOptIn then 1 else 0) * 140737488355328
     )
 
 def decodePlanOpKindCode (word : Nat) : Nat :=
   word % 16
+
+def decodePlanOpVisitIdx (word : Nat) : Nat :=
+  (word / 2 ^ 4) % 64
+
+def decodePlanOpLayerId (word : Nat) : Nat :=
+  (word / 2 ^ 10) % 64
+
+def decodePlanOpEventOrParam (word : Nat) : Nat :=
+  (word / 2 ^ 16) % 256
+
+def decodePlanOpGridX (word : Nat) : Nat :=
+  (word / 2 ^ 24) % 65536
+
+def decodePlanOpBlockX (word : Nat) : Nat :=
+  (word / 2 ^ 40) % 2048
+
+def decodePlanOpSmemOptIn (word : Nat) : Bool :=
+  (word / 2 ^ 51) % 2 = 1
 
 theorem encode_plan_op_kind_roundtrip (op : PlanOp) :
     decodePlanOpKindCode (encodePlanOp op) = op.opKind.code := by
   unfold decodePlanOpKindCode encodePlanOp
   rw [Nat.add_mul_mod_self_left]
   cases op.opKind <;> decide
+
+/-- Full-field lossless roundtrip theorem (`#926`): for ANY valid `PlanOp` including
+    `blockX = 1024` (full Blackwell CTA ceiling), every field decodes identically after packing. -/
+theorem encode_plan_op_full_roundtrip_926 (op : PlanOp)
+    (hV : op.visitIdx < 64)
+    (hL : op.layerId < 64)
+    (hE : op.eventOrParam < 256)
+    (hG : op.gridX < 65536)
+    (hB : op.blockX ≤ 1024) :
+    let w := encodePlanOp op
+    decodePlanOpKindCode w = op.opKind.code ∧
+    decodePlanOpVisitIdx w = op.visitIdx ∧
+    decodePlanOpLayerId w = op.layerId ∧
+    decodePlanOpEventOrParam w = op.eventOrParam ∧
+    decodePlanOpGridX w = op.gridX ∧
+    decodePlanOpBlockX w = op.blockX ∧
+    decodePlanOpSmemOptIn w = op.smemOptIn := by
+  have hCode : op.opKind.code < 16 := by cases op.opKind <;> decide
+  have hB2048 : op.blockX < 2048 := Nat.lt_of_le_of_lt hB (by decide)
+  have hSm : (if op.smemOptIn then 1 else 0) < 2 := by cases op.smemOptIn <;> decide
+  dsimp only
+  unfold encodePlanOp decodePlanOpKindCode decodePlanOpVisitIdx decodePlanOpLayerId
+    decodePlanOpEventOrParam decodePlanOpGridX decodePlanOpBlockX decodePlanOpSmemOptIn
+  rw [Nat.mod_eq_of_lt hV, Nat.mod_eq_of_lt hL, Nat.mod_eq_of_lt hE,
+      Nat.mod_eq_of_lt hG, Nat.mod_eq_of_lt hB2048]
+  have h_horner : op.opKind.code + 16 * (op.visitIdx + op.layerId * 64 + op.eventOrParam * 4096 +
+        op.gridX * 1048576 + op.blockX * 68719476736 +
+        (if op.smemOptIn then 1 else 0) * 140737488355328)
+      = op.opKind.code + 2 ^ 4 * (op.visitIdx + 64 * (op.layerId + 64 * (op.eventOrParam +
+          256 * (op.gridX + 65536 * (op.blockX + 2048 * (if op.smemOptIn then 1 else 0)))))) := by
+    omega
+  have h_div4 : (op.opKind.code + 16 * (op.visitIdx + op.layerId * 64 + op.eventOrParam * 4096 +
+        op.gridX * 1048576 + op.blockX * 68719476736 +
+        (if op.smemOptIn then 1 else 0) * 140737488355328)) / 2 ^ 4
+      = op.visitIdx + 64 * (op.layerId + 64 * (op.eventOrParam +
+          256 * (op.gridX + 65536 * (op.blockX + 2048 * (if op.smemOptIn then 1 else 0))))) := by
+    rw [h_horner, Nat.add_mul_div_left _ _ (by decide), Nat.div_eq_of_lt hCode, Nat.zero_add]
+  have h_div10 : (op.opKind.code + 16 * (op.visitIdx + op.layerId * 64 + op.eventOrParam * 4096 +
+        op.gridX * 1048576 + op.blockX * 68719476736 +
+        (if op.smemOptIn then 1 else 0) * 140737488355328)) / 2 ^ 10
+      = op.layerId + 64 * (op.eventOrParam +
+          256 * (op.gridX + 65536 * (op.blockX + 2048 * (if op.smemOptIn then 1 else 0)))) := by
+    have h2 : (2 ^ 10 : Nat) = 2 ^ 4 * 64 := by decide
+    rw [h2, ← Nat.div_div_eq_div_mul, h_div4, Nat.add_mul_div_left _ _ (by decide), Nat.div_eq_of_lt hV, Nat.zero_add]
+  have h_div16 : (op.opKind.code + 16 * (op.visitIdx + op.layerId * 64 + op.eventOrParam * 4096 +
+        op.gridX * 1048576 + op.blockX * 68719476736 +
+        (if op.smemOptIn then 1 else 0) * 140737488355328)) / 2 ^ 16
+      = op.eventOrParam +
+          256 * (op.gridX + 65536 * (op.blockX + 2048 * (if op.smemOptIn then 1 else 0))) := by
+    have h2 : (2 ^ 16 : Nat) = 2 ^ 10 * 64 := by decide
+    rw [h2, ← Nat.div_div_eq_div_mul, h_div10, Nat.add_mul_div_left _ _ (by decide), Nat.div_eq_of_lt hL, Nat.zero_add]
+  have h_div24 : (op.opKind.code + 16 * (op.visitIdx + op.layerId * 64 + op.eventOrParam * 4096 +
+        op.gridX * 1048576 + op.blockX * 68719476736 +
+        (if op.smemOptIn then 1 else 0) * 140737488355328)) / 2 ^ 24
+      = op.gridX + 65536 * (op.blockX + 2048 * (if op.smemOptIn then 1 else 0)) := by
+    have h2 : (2 ^ 24 : Nat) = 2 ^ 16 * 256 := by decide
+    rw [h2, ← Nat.div_div_eq_div_mul, h_div16, Nat.add_mul_div_left _ _ (by decide), Nat.div_eq_of_lt hE, Nat.zero_add]
+  have h_div40 : (op.opKind.code + 16 * (op.visitIdx + op.layerId * 64 + op.eventOrParam * 4096 +
+        op.gridX * 1048576 + op.blockX * 68719476736 +
+        (if op.smemOptIn then 1 else 0) * 140737488355328)) / 2 ^ 40
+      = op.blockX + 2048 * (if op.smemOptIn then 1 else 0) := by
+    have h2 : (2 ^ 40 : Nat) = 2 ^ 24 * 65536 := by decide
+    rw [h2, ← Nat.div_div_eq_div_mul, h_div24, Nat.add_mul_div_left _ _ (by decide), Nat.div_eq_of_lt hG, Nat.zero_add]
+  have h_div51 : (op.opKind.code + 16 * (op.visitIdx + op.layerId * 64 + op.eventOrParam * 4096 +
+        op.gridX * 1048576 + op.blockX * 68719476736 +
+        (if op.smemOptIn then 1 else 0) * 140737488355328)) / 2 ^ 51
+      = (if op.smemOptIn then 1 else 0) := by
+    have h2 : (2 ^ 51 : Nat) = 2 ^ 40 * 2048 := by decide
+    rw [h2, ← Nat.div_div_eq_div_mul, h_div40, Nat.add_mul_div_left _ _ (by decide), Nat.div_eq_of_lt hB2048, Nat.zero_add]
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · rw [Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hCode]
+  · rw [h_div4, Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hV]
+  · rw [h_div10, Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hL]
+  · rw [h_div16, Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hE]
+  · rw [h_div24, Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hG]
+  · rw [h_div40, Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hB2048]
+  · rw [h_div51, Nat.mod_eq_of_lt hSm]
+    cases op.smemOptIn <;> rfl
 
 /-- Causal DAG & launch-bounds verifier for an Execution Plan instruction list. -/
 def verifyPlanCausalOrderAux
@@ -227,10 +323,23 @@ theorem qwen4_compiled_plan_streamk_op_exact :
     let op4500 := compileModelPlanOpPacked 1 82 2
     decodePlanOpKindCode op5000 = PlanOpKind.prefillNvfp4StreamK.code ∧
     (op5000 / 2 ^ 24) % 65536 = 110 ∧
-    (op5000 / 2 ^ 40) % 1024 = 256 ∧
-    (op5000 / 2 ^ 50) % 2 = 1 ∧
+    (op5000 / 2 ^ 40) % 2048 = 256 ∧
+    (op5000 / 2 ^ 51) % 2 = 1 ∧
     (op4500 / 2 ^ 24) % 65536 = 82 ∧
     compileModelPlanOpPacked 1 110 99 = 0 := by
+  decide
+
+/-- Regression theorem (`#926`): a valid `blockX = 1024` compute op passes `verifyPlanCausalOrder`
+    and encodes/decodes without wrapping to `0` (preserving `smemOptIn = true` on bit 51). -/
+theorem plan_op_blockx_1024_roundtrip_and_verified_926 :
+    let op : PlanOp :=
+      { opKind := .prefillNvfp4StreamK, visitIdx := 3, layerId := 7,
+        eventOrParam := 42, gridX := 110, blockX := 1024, smemOptIn := true }
+    let w := encodePlanOp op
+    verifyPlanCausalOrder [op] = true ∧
+    decodePlanOpBlockX w = 1024 ∧
+    decodePlanOpSmemOptIn w = true ∧
+    decodePlanOpGridX w = 110 := by
   decide
 
 end LeanSonic.Core.PlanIR

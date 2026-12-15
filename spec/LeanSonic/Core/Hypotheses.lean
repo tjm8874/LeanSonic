@@ -71,6 +71,79 @@ def rtxPro5000D2dEstimate : BandwidthEstimate :=
     medianMBps := 1117200
     status := .active }
 
+/-- Structured empirical ABBA speedup evidence record (`v3.0.1` Evidence-backed Theorem bridge):
+    captures exact integer basis-point throughput deltas (`gainBps = round(pct * 100)`),
+    ABBA win counts, `0-ULP` parity, zero extra device VRAM, and `compute-sanitizer` status. -/
+structure AbbaPerfEvidence where
+  hypothesisId : String
+  evidenceId : String
+  skuId : String
+  primary1GainBps : Nat
+  primary2GainBps : Nat
+  abbaWins : Nat
+  abbaRounds : Nat
+  extraDeviceBytes : Nat
+  zeroUlpVerified : Bool
+  sanitizerZeroErrors : Bool
+  status : HypothesisStatus
+  deriving Repr, DecidableEq
+
+/-- Empirical Blackwell evidence for `#924` (64-bit per-row `forbid_thinking` mask batched `CertHead`,
+    `evidence/qwen4_mixed_think_suffix_v3.v1.json`):
+    - `C16_alt_8v8`: `680.58 -> 735.88 tok/s` (`+8.13%`, `6/6` wins; `+8.08%` vs contiguous Arm B)
+    - `C16_one_1v15`: `710.22 -> 770.68 tok/s` (`+8.51%`, `6/6` wins; `+0.59%` vs contiguous Arm B)
+    - `0 B` extra device buffers, `0-ULP`, `memcheck --padding 65536` + `synccheck` `0 errors`. -/
+def rtxPro5000MixedThinkRowmask924Ev : AbbaPerfEvidence :=
+  { hypothesisId := "hyp_pro5000_qwen4_mixed_think_rowmask_924_v1"
+    evidenceId := "ev_abba_qwen4_mixed_think_924_partial_suffix_923_pro5000_20261215"
+    skuId := "rtx_pro_5000_72gb_cc120"
+    primary1GainBps := 813
+    primary2GainBps := 851
+    abbaWins := 6
+    abbaRounds := 6
+    extraDeviceBytes := 0
+    zeroUlpVerified := true
+    sanitizerZeroErrors := true
+    status := .active }
+
+/-- Empirical Blackwell evidence for `#923` (partial-suffix compact `U`-slot DFlash 2 draft, Arm B
+    `2 <= U < C`, `evidence/qwen4_mixed_think_suffix_v3.v1.json`):
+    - `C32_24code_8prose` (`partial=31/32`): `804.16 -> 827.84 tok/s` (`+2.94%`, `6/6`, ITL `-1.56%`)
+    - `C32_16code_16prose` (`partial=31/32`): `782.33 -> 799.76 tok/s` (`+2.23%`, `6/6`, ITL `-1.09%`)
+    - `C8_no0` (`+0.80%`, `6/6`) & `C32_all_prose` (`+0.02%`, `6/6`); `0 B` VRAM, `0-ULP`, `memcheck 0 errors`. -/
+def rtxPro5000PartialSuffixCompact923Ev : AbbaPerfEvidence :=
+  { hypothesisId := "hyp_pro5000_qwen4_partial_suffix_compact_923_v1"
+    evidenceId := "ev_abba_qwen4_mixed_think_924_partial_suffix_923_pro5000_20261215"
+    skuId := "rtx_pro_5000_72gb_cc120"
+    primary1GainBps := 294
+    primary2GainBps := 223
+    abbaWins := 6
+    abbaRounds := 6
+    extraDeviceBytes := 0
+    zeroUlpVerified := true
+    sanitizerZeroErrors := true
+    status := .active }
+
+def abbaEvidencePassesGate (ev : AbbaPerfEvidence) (minPrimaryBps minWins : Nat) : Bool :=
+  (ev.status == .active) &&
+  decide (minPrimaryBps ≤ ev.primary1GainBps) &&
+  decide (minPrimaryBps ≤ ev.primary2GainBps) &&
+  decide (minWins ≤ ev.abbaWins) &&
+  decide (ev.abbaWins ≤ ev.abbaRounds) &&
+  decide (ev.extraDeviceBytes = 0) &&
+  ev.zeroUlpVerified &&
+  ev.sanitizerZeroErrors
+
+/-- Evidence-backed adoption theorem (`#924` & `#923`):
+    - `#924` clears the strict `>= 300 bps` (`+3.00%`) dual-primary + `5/6` ABBA + `0 B` VRAM + `0-ULP` + sanitizer gate.
+    - `#923` Arm B clears the `>= 200 bps` (`+2.00%`) Pareto-dominance + `6/6` ABBA + `0 B` VRAM + `0-ULP` + sanitizer gate
+      (while explicitly documenting the `< 300 bps` eager-fallback ceiling on non-contiguous DFlash 2 slots). -/
+theorem v301_empirical_abba_evidence_verified :
+    abbaEvidencePassesGate rtxPro5000MixedThinkRowmask924Ev 300 5 = true ∧
+    abbaEvidencePassesGate rtxPro5000PartialSuffixCompact923Ev 200 6 = true ∧
+    abbaEvidencePassesGate rtxPro5000PartialSuffixCompact923Ev 300 5 = false := by
+  decide
+
 /-- Retract a `BandwidthUpperBound` if an observation strictly exceeds `ceilingBytesPerTick * ticks`. -/
 def checkCounterexample
     (ub : BandwidthUpperBound) (observedBytes ticks : Nat) (counterexampleId : String) :

@@ -105,20 +105,20 @@ pub const fn decode_plan_op_word(word: u64) -> Option<DecodedPlanOp> {
         layer_id: ((word >> 10) & 0x3F) as u8,
         event_or_param: ((word >> 16) & 0xFF) as u8,
         grid_x: ((word >> 24) & 0xFFFF) as u16,
-        block_x: ((word >> 40) & 0x3FF) as u16,
-        smem_opt_in: ((word >> 50) & 1) != 0,
+        block_x: ((word >> 40) & 0x7FF) as u16,
+        smem_opt_in: ((word >> 51) & 1) != 0,
     })
 }
 
-/// Encode a `DecodedPlanOp` back to the exact 64-bit `Core/PlanIR.lean` wire format.
+/// Encode a `DecodedPlanOp` back to the exact 64-bit `Core/PlanIR.lean` wire format (`#926`).
 pub const fn encode_plan_op_word(op: DecodedPlanOp) -> u64 {
     (op.opcode as u64)
         | (((op.visit_idx as u64) & 0x3F) << 4)
         | (((op.layer_id as u64) & 0x3F) << 10)
         | (((op.event_or_param as u64) & 0xFF) << 16)
         | ((op.grid_x as u64) << 24)
-        | (((op.block_x as u64) & 0x3FF) << 40)
-        | ((op.smem_opt_in as u64) << 50)
+        | (((op.block_x as u64) & 0x7FF) << 40)
+        | ((op.smem_opt_in as u64) << 51)
 }
 
 /// Impure Layer 3 backend hook receiving causally-verified PlanIR instructions.
@@ -377,6 +377,46 @@ mod tests {
             Err(PlanExecError::InvalidOpcode {
                 op_idx: 0,
                 raw_code: 0
+            })
+        );
+    }
+
+    #[test]
+    fn plan_executor_accepts_full_blackwell_blockx_1024_and_rejects_1025_926() {
+        let op1024 = DecodedPlanOp {
+            opcode: PlanIrOpcode::PrefillNvfp4StreamK,
+            visit_idx: 3,
+            layer_id: 7,
+            event_or_param: 42,
+            grid_x: 110,
+            block_x: 1024,
+            smem_opt_in: true,
+        };
+        let w1024 = encode_plan_op_word(op1024);
+        let decoded = decode_plan_op_word(w1024).expect("decode ok");
+        assert_eq!(
+            decoded, op1024,
+            "#926 block_x=1024 must roundtrip losslessly"
+        );
+        let mut exec = PlanExecutor::new(RecordingPlanBackend::default());
+        let trace = exec
+            .execute_words(&[w1024])
+            .expect("block_x=1024 must execute");
+        assert_eq!(trace.compute_launches, 1);
+        assert_eq!(trace.executed_ops[0].block_x, 1024);
+        assert!(trace.executed_ops[0].smem_opt_in);
+
+        let op1025 = DecodedPlanOp {
+            block_x: 1025,
+            ..op1024
+        };
+        let w1025 = encode_plan_op_word(op1025);
+        assert_eq!(
+            exec.execute_words(&[w1025]),
+            Err(PlanExecError::InvalidComputeDims {
+                op_idx: 0,
+                grid_x: 110,
+                block_x: 1025
             })
         );
     }
