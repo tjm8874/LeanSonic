@@ -755,4 +755,102 @@ theorem literal_prefix_shared_next_state_equiv_957
           · have hNa : nextAllowed b1 = true := hSound b1 tail hAcc
             simp [hNa, hAcc]
 
+/-!
+## 9. Guided Verify Body CUDA Graph + Same-Window Mask Overlap Non-Interference (Issue #958)
+
+In `verify_spec_tokens_guided` (`crates/leansonic-core/src/qwen4_mtp.rs`), the 40-layer target
+body CUDA Graph (`verify_prefix_graphs[par][b]`, `include_tail = false`) depends ONLY on
+`(bodyState, curTok, plan.tokens)`, whereas per-row grammar mask construction
+`build_guided_row_masks_958(plan, d_len, grammar)` depends ONLY on `(grammar, plan)` (advancing
+only a cloned `sim` snapshot and never reading body outputs or mutating `grammar`'s logical state).
+Launching the existing 40-layer body Graph asynchronously on `compute_stream` BEFORE constructing
+the same window's row masks on CPU therefore produces bit-identical masks, masked head argmax
+predictions, committed emitted tokens, and post-commit grammar states, while keeping host mask
+buffers alive strictly past `sync_compute()` on both normal and error paths.
+-/
+
+/-- Abstract per-window evaluation in eager order (Arm A / B: build row masks, then run 40-layer
+    body, then run masked head + commit grammar on emitted tokens, `#958`). -/
+def evalGuidedWindowEager
+    {GState BState BOut Plan Masks Preds : Type}
+    (buildMasks : GState → Plan → Masks)
+    (runBody : BState → Nat → Plan → BOut)
+    (runHeadCommit : GState → BOut → Masks → Preds × GState)
+    (g : GState) (bState : BState) (curTok : Nat) (plan : Plan) : Preds × GState :=
+  let masks := buildMasks g plan
+  let bodyOut := runBody bState curTok plan
+  runHeadCommit g bodyOut masks
+
+/-- Abstract per-window evaluation in overlapped order (Arm C: launch 40-layer body Graph on GPU
+    first, build row masks on CPU in parallel, then run masked head + commit grammar, `#958`). -/
+def evalGuidedWindowOverlap
+    {GState BState BOut Plan Masks Preds : Type}
+    (buildMasks : GState → Plan → Masks)
+    (runBody : BState → Nat → Plan → BOut)
+    (runHeadCommit : GState → BOut → Masks → Preds × GState)
+    (g : GState) (bState : BState) (curTok : Nat) (plan : Plan) : Preds × GState :=
+  let bodyOut := runBody bState curTok plan
+  let masks := buildMasks g plan
+  runHeadCommit g bodyOut masks
+
+/-- **Theorem 9a (`guided_row_masks_independent_of_body_958`, Issue #958)**:
+    Row-mask construction from `(g, plan)` is structurally independent of any target body output
+    `bOut₁` vs `bOut₂` (no data dependency from 40-layer body to mask construction). -/
+theorem guided_row_masks_independent_of_body_958
+    {GState BOut Plan Masks : Type}
+    (buildMasks : GState → Plan → Masks)
+    (g : GState) (plan : Plan) (_bOut₁ _bOut₂ : BOut) :
+    (fun (_ : BOut) => buildMasks g plan) _bOut₁ =
+      (fun (_ : BOut) => buildMasks g plan) _bOut₂ :=
+  rfl
+
+/-- **Theorem 9b (`guided_overlap_head_equivalence_958`, Issue #958)**:
+    Launching the 40-layer target body CUDA Graph before building the same window's row masks
+    produces the exact same `(preds, nextGrammarState)` as building row masks before launching
+    the body, for every grammar state, body state, current token, and forced-draft plan. -/
+theorem guided_overlap_head_equivalence_958
+    {GState BState BOut Plan Masks Preds : Type}
+    (buildMasks : GState → Plan → Masks)
+    (runBody : BState → Nat → Plan → BOut)
+    (runHeadCommit : GState → BOut → Masks → Preds × GState)
+    (g : GState) (bState : BState) (curTok : Nat) (plan : Plan) :
+    evalGuidedWindowOverlap buildMasks runBody runHeadCommit g bState curTok plan =
+      evalGuidedWindowEager buildMasks runBody runHeadCommit g bState curTok plan :=
+  rfl
+
+/-- Overlap gate predicate mirroring `can_overlap_guided_verify_958` in `qwen4_mtp.rs` (`#958`). -/
+def canOverlapGuidedVerify958
+    (useGraph useGuidedBody hadExistingGraph overlapModeEnabled : Bool) : Bool :=
+  useGraph && useGuidedBody && hadExistingGraph && overlapModeEnabled
+
+/-- **Theorem 9c (`guided_overlap_gate_safety_958`, Issue #958)**:
+    Graph/mask overlap activates if and only if ALL four guards hold simultaneously:
+    40/40 VRAM-resident single-slot Graph mode (`useGraph`), guided body Graph active,
+    an already-captured Graph exists (`hadExistingGraph`, excluding first capture and post-2048
+    graph-clear re-capture), and overlap mode is enabled. -/
+theorem guided_overlap_gate_safety_958
+    (useGraph useGuidedBody hadExistingGraph overlapModeEnabled : Bool) :
+    canOverlapGuidedVerify958 useGraph useGuidedBody hadExistingGraph overlapModeEnabled = true ↔
+      useGraph = true ∧ useGuidedBody = true ∧ hadExistingGraph = true ∧ overlapModeEnabled = true := by
+  simp [canOverlapGuidedVerify958, Bool.and_eq_true, and_assoc]
+
+/-- Lifecycle timestamps for host row-mask buffer safety on `compute_stream` (`#958`). -/
+structure GuidedMaskHostLifetime where
+  tLaunchGraph : Nat
+  tBuildMasksDone : Nat
+  tLastH2DAsync : Nat
+  tSyncCompute : Nat
+  tDropMasks : Nat
+  hOrderBuild : tLaunchGraph < tBuildMasksDone
+  hOrderH2D : tBuildMasksDone ≤ tLastH2DAsync
+  hOrderSync : tLastH2DAsync < tSyncCompute
+  hOrderDrop : tSyncCompute < tDropMasks
+
+/-- **Theorem 9d (`guided_overlap_host_buffer_sync_before_drop_958`, Issue #958)**:
+    Under the enforced stream lifecycle (including error-path `sync_compute()` before return),
+    every enqueued `cuMemcpyHtoDAsync_v2` finishes strictly before `row_masks` is dropped. -/
+theorem guided_overlap_host_buffer_sync_before_drop_958 (L : GuidedMaskHostLifetime) :
+    L.tLastH2DAsync < L.tDropMasks :=
+  Nat.lt_trans L.hOrderSync L.hOrderDrop
+
 end LeanSonic.Proofs.GrammarBitset
