@@ -177,4 +177,8 @@ def ffiPlanDf2WideGemm929
   UInt64.ofNat
     (packDf2WideGemm929Plan rows.toNat cols.toNat c.toNat slices.toNat minWideC.toNat)
 
+@[export leansonic_v3_plan_q4_gdn_wy_scan_v310]
+def ffiPlanQ4GdnWyScanV310 (smCount : UInt64) : UInt64 :=
+  UInt64.ofNat (packQ4GdnWyScanV310Plan smCount.toNat)
+
 end LeanSonic.Export.PlanFfi

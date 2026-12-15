@@ -134,6 +134,7 @@ extern "C" {
         slices: u64,
         min_wide_c: u64,
     ) -> u64;
+    fn leansonic_v3_plan_q4_gdn_wy_scan_v310(sm_count: u64) -> u64;
 }
 
 /// Initialize the statically-linked Lean 4.36.0 runtime once (no-op when `lean-ffi` is disabled).
@@ -777,6 +778,18 @@ pub fn plan_df2_wide_gemm_929_packed_layer1(
         leansonic_core::generated_low_ir::plan_df2_wide_gemm_929_packed_ir(
             rows, cols, c, slices, min_wide_c,
         )
+    }
+}
+
+pub fn plan_q4_gdn_wy_scan_v310_packed_layer1(sm_count: u64) -> u64 {
+    #[cfg(feature = "lean-ffi")]
+    {
+        init_lean_runtime().expect("Lean 4 runtime init");
+        unsafe { leansonic_v3_plan_q4_gdn_wy_scan_v310(sm_count) }
+    }
+    #[cfg(not(feature = "lean-ffi"))]
+    {
+        leansonic_core::generated_low_ir::plan_q4_gdn_wy_scan_v310_packed_ir(sm_count)
     }
 }
 
@@ -1605,5 +1618,34 @@ mod tests {
             plan_df2_wide_gemm_929_packed_layer1(2048, 2048, 8, 32, 1),
             0
         );
+
+        // 5. v3.1.0 (`Nsys -> cuda-xray -> LowRustIR`): Layer 1 == Layer 2 parity for GDN WY scan
+        use leansonic_core::generated_low_ir::plan_q4_gdn_wy_scan_v310_packed_ir;
+        for sm in [
+            0u64, 1, 36, 48, 63, 64, 70, 82, 84, 95, 96, 110, 170, 188, 65535, 65536,
+        ] {
+            assert_eq!(
+                plan_q4_gdn_wy_scan_v310_packed_layer1(sm),
+                plan_q4_gdn_wy_scan_v310_packed_ir(sm),
+                "Layer 1 == Layer 2 mismatch for sm={sm}"
+            );
+        }
+        // Fail-closed on invalid sm_count
+        assert_eq!(plan_q4_gdn_wy_scan_v310_packed_layer1(0), 0);
+        assert_eq!(plan_q4_gdn_wy_scan_v310_packed_layer1(65536), 0);
+        // RTX PRO 4500 (82 SMs), RTX 5070 Ti (70 SMs), RTX 5060 Ti (36 SMs) -> kid=1 (128x128)
+        for sm in [36u64, 70, 82, 84, 95] {
+            let p = plan_q4_gdn_wy_scan_v310_packed_ir(sm);
+            assert_eq!(p & 0xFFFF, 128);
+            assert_eq!((p >> 16) & 0xFFFF, 128);
+            assert_eq!((p >> 32) & 0xFF, 1);
+        }
+        // RTX PRO 5000 (110 SMs), RTX 5090 (170 SMs), sm=96 -> kid=0 (96x192, 64 KiB L1 intact)
+        for sm in [96u64, 110, 170, 188] {
+            let p = plan_q4_gdn_wy_scan_v310_packed_ir(sm);
+            assert_eq!(p & 0xFFFF, 96);
+            assert_eq!((p >> 16) & 0xFFFF, 192);
+            assert_eq!((p >> 32) & 0xFF, 0);
+        }
     }
 }

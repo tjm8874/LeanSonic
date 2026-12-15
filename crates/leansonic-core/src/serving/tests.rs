@@ -1533,3 +1533,84 @@ fn red_green_943_written_tool_call_cache_exact_match_lru_and_fail_closed() {
     assert!(cache.lookup("call_2", "f2", "{\"x\":\"true\"}").is_none());
     assert!(cache.lookup("call_3", "f3", "{\"y\":\"null\"}").is_some());
 }
+
+#[test]
+fn red_green_961_braced_bracketed_non_json_tool_params_roundtrip() {
+    // Real Red->Green regression test (Issue #961):
+    // Non-JSON string values starting/ending with `{...}` or `[...]` (templates `{user_id}`,
+    // `{hello world}`, regex `[a-z]`, concatenated objects `{"a":1}{"b":2}`, `{a: 1}`) MUST be
+    // emitted as valid quoted JSON strings (never raw unquoted JSON), preserve internal whitespace,
+    // parse cleanly with RFC 8259 `crate::config::parse_json`, and hit `WrittenToolCallCache` on Turn 2!
+    let written: Vec<(String, String)> = vec![
+        ("template".into(), "{user_id}".into()),
+        ("greeting".into(), "{hello world}".into()),
+        ("pattern".into(), "[a-z]".into()),
+        ("concat".into(), "{\"a\":1}{\"b\":2}".into()),
+        ("js_obj".into(), "{a: 1}".into()),
+        ("valid_obj".into(), "{ \"k\" : 1 }".into()),
+        ("valid_arr".into(), "[ 1 , 2 ]".into()),
+    ];
+
+    // 1. Non-JSON `{hello world}` MUST preserve its internal space in canonicalization.
+    assert_eq!(
+        canonicalize_tool_param_value("{hello world}"),
+        "{hello world}"
+    );
+    assert_eq!(canonicalize_tool_param_value("[a-z]"), "[a-z]");
+    assert_eq!(canonicalize_tool_param_value("{ \"k\" : 1 }"), "{\"k\":1}");
+    assert_eq!(canonicalize_tool_param_value("[ 1 , 2 ]"), "[1,2]");
+
+    // 2. Emitted OpenAI `function.arguments` MUST be valid RFC 8259 JSON.
+    let args_json = format_openai_tool_call_json_args(&written);
+    assert!(
+        crate::config::parse_json(&args_json).is_ok(),
+        "format_openai_tool_call_json_args MUST emit valid RFC 8259 JSON, got: {args_json}"
+    );
+
+    // 3. Turn 1 XML -> OpenAI JSON -> Turn 2 echo MUST NOT fall back to recovered_malformed and MUST hit cache!
+    let turn1_xml = "<tool_call>\n<function=search>\n\
+        <parameter=template>\n{user_id}\n</parameter>\n\
+        <parameter=greeting>\n{hello world}\n</parameter>\n\
+        <parameter=pattern>\n[a-z]\n</parameter>\n\
+        <parameter=concat>\n{\"a\":1}{\"b\":2}\n</parameter>\n\
+        <parameter=js_obj>\n{a: 1}\n</parameter>\n\
+        <parameter=valid_obj>\n{ \"k\" : 1 }\n</parameter>\n\
+        <parameter=valid_arr>\n[ 1 , 2 ]\n</parameter>\n\
+        </function>\n</tool_call>";
+    let mut cache = WrittenToolCallCache::new(8);
+    assert_eq!(cache.record_from_qwen4_output(&["call_961"], turn1_xml), 1);
+
+    let escaped_args = json_escape(&args_json);
+    let turn2_body = format!(
+        r#"{{
+            "model": "qwen4-35b-a3b",
+            "messages": [
+                {{"role": "user", "content": "Run search"}},
+                {{
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {{"id": "call_961", "type": "function", "function": {{"name": "search", "arguments": "{escaped_args}"}}}}
+                    ]
+                }},
+                {{"role": "tool", "tool_call_id": "call_961", "content": "ok"}}
+            ],
+            "max_tokens": 16
+        }}"#
+    );
+    let mut req = parse_openai_generation_request(&turn2_body, "qwen4-35b-a3b")
+        .expect("Turn 2 echo of #961 arguments must parse cleanly");
+    assert_eq!(req.message_tool_calls[1].len(), 1);
+    assert!(
+        !req.message_tool_calls[1][0].recovered_malformed,
+        "Turn 2 echo MUST NOT fall back to recovered_malformed (#961)"
+    );
+    assert_eq!(cache.apply_to_request(&mut req), 1);
+    let tc = &req.message_tool_calls[1][0];
+    let resolved: Vec<(String, String)> = tc
+        .parsed_params
+        .iter()
+        .map(|(k, v)| (k.clone(), tc.resolved_param_text(k, v).to_string()))
+        .collect();
+    assert_eq!(resolved, written);
+}

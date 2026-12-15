@@ -8080,6 +8080,297 @@ extern "C" __global__ void __launch_bounds__(192, 1) q4_pf_gdn_wy_scan_128cta_ch
         b_count, n_chunks, ssm_state, nullptr, nullptr, nullptr, nullptr, o_raw_batch);
 }
 
+// Lean v3.1.0 (`Nsys -> cuda-xray -> LowRustIR plan_q4_gdn_wy_scan_v310_packed_ir`):
+// 128-CTA (`32 vh x 4 dv_s`), `Block = 128` (`4` warps/CTA, `0` wasted warps!), `41,984 B` SMEM
+// (`2 CTAs/SM = 86,016 B <= 100 KiB`), `REG <= 255`, `STACK: 0`, `LOCAL: 0`, `100% 0-ULP` identical
+// to `q4_pf_gdn_wy_scan_128cta_chunk64`. Collapses `2 -> 1` wave on `64 <= sm_count < 96`
+// (`RTX PRO 4500 82 SMs`, `RTX 5080 84 SMs`, `RTX 5070 Ti 70 SMs`) and `3 -> 2` on `36 SMs`!
+extern "C" __global__ void __launch_bounds__(128, 2) q4_pf_gdn_wy_scan_128cta_b128(
+    const uint32_t* __restrict__ wy_u_f16,
+    const uint32_t* __restrict__ wy_w_f16,
+    const uint32_t* __restrict__ wy_qd_f16,
+    const uint32_t* __restrict__ wy_ket_f16,
+    const uint32_t* __restrict__ wy_m_f16,
+    const float* __restrict__ wy_gend_f32,
+    int32_t b_count,
+    int32_t n_chunks,
+    float* __restrict__ ssm_state_lin,
+    float* __restrict__ o_raw_batch) {
+    q4_pdl_wait();
+    __shared__ alignas(16) union {
+        uint32_t mat64x128[64][64];             // 16,384 B (XOR-swizzled)
+        uint32_t ket[128][32];                  // 16,384 B (XOR-swizzled)
+    } smem_a[2];                                // 32,768 B (ping-pong)
+    __shared__ alignas(16) union {
+        uint32_t m64x64[64][36];                //  9,216 B
+        uint32_t sb[4][8][68];                  //  8,704 B (`<= 9,216 B`)
+    } smem_aux;                                 // `41,984 B` -> `2 CTAs/SM` (`86,016 B <= 100 KiB`)
+
+    const bool bf16_io = (b_count & 0x40000000) != 0;
+    const int chunk_base = (b_count >> 18) & 0xFFFu;
+    b_count &= 0x3FFFF;
+    const int vh = static_cast<int>(blockIdx.x) >> 2;       // 0..31
+    const int dv_s = static_cast<int>(blockIdx.x) & 3;      // 0..3
+    const int tid = static_cast<int>(threadIdx.x);          // 0..127
+    const int warp_id = tid >> 5;                           // 0..3
+    const int lane = tid & 31;
+    const int ar = lane >> 2;
+    const int kp_off = lane & 3;
+    const int dv_warp_base = (dv_s * 4 + warp_id) * 8;      // 0..120 (100% active)
+
+    float* S_vh = ssm_state_lin + static_cast<size_t>(vh) * 16384u;
+    float s_acc[8][4];
+    #pragma unroll
+    for (int mr = 0; mr < 8; ++mr) {
+        const int r0 = mr * 16 + ar;
+        const int r1 = r0 + 8;
+        const int c0 = dv_warp_base + kp_off * 2;
+        s_acc[mr][0] = S_vh[(c0 + 0) * 128 + r0];
+        s_acc[mr][1] = S_vh[(c0 + 1) * 128 + r0];
+        s_acc[mr][2] = S_vh[(c0 + 0) * 128 + r1];
+        s_acc[mr][3] = S_vh[(c0 + 1) * 128 + r1];
+    }
+
+    auto async_load_64x128 = [&](int buf, const uint32_t* src) __attribute__((always_inline)) {
+        const uint4* src4 = reinterpret_cast<const uint4*>(src);
+        #pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            const int i = tid + s * 128; // exact 1024 uint4 (zero branch)
+            const int r = i >> 4;
+            const int c16 = (i & 15) ^ (r & 7);
+            q4_cp_async_16B(&smem_a[buf].mat64x128[r][c16 * 4], src4 + i);
+        }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+    };
+    auto async_load_m64x64 = [&](const uint32_t* src) __attribute__((always_inline)) {
+        const uint4* src4 = reinterpret_cast<const uint4*>(src);
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int i = tid + s * 128; // exact 512 uint4 (zero branch)
+            q4_cp_async_16B(&smem_aux.m64x64[i >> 3][(i & 7) * 4], src4 + i);
+        }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+    };
+    auto async_load_ket = [&](int buf, const uint32_t* src) __attribute__((always_inline)) {
+        const uint4* src4 = reinterpret_cast<const uint4*>(src);
+        #pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            const int i = tid + s * 128; // exact 1024 uint4 (zero branch)
+            const int r = i >> 3;
+            const int c8 = (i & 7) ^ (r & 7);
+            q4_cp_async_16B(&smem_a[buf].ket[r][c8 * 4], src4 + i);
+        }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+    };
+
+    if (n_chunks > 0) {
+        const size_t first_slot64 = static_cast<size_t>(vh) * 4096u;
+        async_load_64x128(0, wy_w_f16 + first_slot64);
+    }
+
+    for (int ci = 0; ci < n_chunks; ++ci) {
+        const int t0 = (chunk_base + ci) * 64;
+        const int len = ((b_count - t0) < 64) ? (b_count - t0) : 64;
+        const size_t slot64 = (static_cast<size_t>(ci) * 32u + static_cast<size_t>(vh)) * 4096u;
+        const size_t slot32 = (static_cast<size_t>(ci) * 32u + static_cast<size_t>(vh)) * 2048u;
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        asm volatile("cp.async.wait_all;\n" ::: "memory");
+#endif
+        #pragma unroll
+        for (int mr = 0; mr < 8; ++mr) {
+            const int col0 = kp_off * 2;
+            const int col1 = col0 + 1;
+            const float p0 = __shfl_xor_sync(0xFFFFFFFFu, s_acc[mr][0], 4);
+            const float p1 = __shfl_xor_sync(0xFFFFFFFFu, s_acc[mr][1], 4);
+            const float p2 = __shfl_xor_sync(0xFFFFFFFFu, s_acc[mr][2], 4);
+            const float p3 = __shfl_xor_sync(0xFFFFFFFFu, s_acc[mr][3], 4);
+            if ((ar & 1) == 0) {
+                const int dk_p0 = mr * 8 + (ar >> 1);
+                const int dk_p1 = dk_p0 + 4;
+                smem_aux.sb[warp_id][col0][dk_p0] = q4_pack_f16x2(s_acc[mr][0], p0);
+                smem_aux.sb[warp_id][col1][dk_p0] = q4_pack_f16x2(s_acc[mr][1], p1);
+                smem_aux.sb[warp_id][col0][dk_p1] = q4_pack_f16x2(s_acc[mr][2], p2);
+                smem_aux.sb[warp_id][col1][dk_p1] = q4_pack_f16x2(s_acc[mr][3], p3);
+            }
+        }
+        __syncthreads();
+        async_load_64x128(1, wy_qd_f16 + slot64);
+
+        float delta_acc[4][4];
+        const uint32_t* u_src = wy_u_f16 + slot64;
+        const int ldm_ac_off = (lane >> 4) * 4;
+        const int ldm_ac_c16 = lane >> 4;
+        const int ldm_bc_off = ((lane >> 3) & 1) * 4;
+        const int ldm_bc_c8 = (lane >> 3) & 1;
+        const int ldm_sb_r = lane & 7;
+        #pragma unroll
+        for (int tm = 0; tm < 4; ++tm) {
+            const int r0 = tm * 16 + ar;
+            const int r1 = r0 + 8;
+            const int ldm_ar = tm * 16 + (lane & 15);
+            const int pair_c = (dv_warp_base >> 1) + kp_off;
+            const float2 u0 = q4_unpack_f16x2(u_src[r0 * 64 + pair_c]);
+            const float2 u1 = q4_unpack_f16x2(u_src[r1 * 64 + pair_c]);
+            float ws[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (int ks = 0; ks < 8; ++ks) {
+                uint32_t wa0, wa1, wa2, wa3, sb0, sb1;
+                const int w_c16 = (ks * 2 + ldm_ac_c16) ^ (ldm_ar & 7);
+                q4_ldmatrix_x4_b16(wa0, wa1, wa2, wa3, &smem_a[0].mat64x128[ldm_ar][w_c16 * 4]);
+                q4_ldmatrix_x2_mxf4(sb0, sb1, &smem_aux.sb[warp_id][ldm_sb_r][ks * 8 + ldm_bc_off]);
+                q4_mma_m16n8k16_f16(ws[0], ws[1], ws[2], ws[3], wa0, wa1, wa2, wa3, sb0, sb1);
+            }
+            delta_acc[tm][0] = (r0 < len) ? (u0.x - ws[0]) : 0.0f;
+            delta_acc[tm][1] = (r0 < len) ? (u0.y - ws[1]) : 0.0f;
+            delta_acc[tm][2] = (r1 < len) ? (u1.x - ws[2]) : 0.0f;
+            delta_acc[tm][3] = (r1 < len) ? (u1.y - ws[3]) : 0.0f;
+        }
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        asm volatile("cp.async.wait_all;\n" ::: "memory");
+#endif
+        __syncthreads();
+        async_load_ket(0, wy_ket_f16 + slot64);
+
+        float o_acc[4][4];
+        #pragma unroll
+        for (int tm = 0; tm < 4; ++tm) {
+            const int ldm_ar = tm * 16 + (lane & 15);
+            o_acc[tm][0] = o_acc[tm][1] = o_acc[tm][2] = o_acc[tm][3] = 0.0f;
+            #pragma unroll
+            for (int ks = 0; ks < 8; ++ks) {
+                uint32_t qa0, qa1, qa2, qa3, sb0, sb1;
+                const int q_c16 = (ks * 2 + ldm_ac_c16) ^ (ldm_ar & 7);
+                q4_ldmatrix_x4_b16(qa0, qa1, qa2, qa3, &smem_a[1].mat64x128[ldm_ar][q_c16 * 4]);
+                q4_ldmatrix_x2_mxf4(sb0, sb1, &smem_aux.sb[warp_id][ldm_sb_r][ks * 8 + ldm_bc_off]);
+                q4_mma_m16n8k16_f16(
+                    o_acc[tm][0], o_acc[tm][1], o_acc[tm][2], o_acc[tm][3],
+                    qa0, qa1, qa2, qa3, sb0, sb1);
+            }
+        }
+        __syncthreads();
+
+        async_load_m64x64(wy_m_f16 + slot32);
+        #pragma unroll
+        for (int tm = 0; tm < 4; ++tm) {
+            const int col0 = kp_off * 2;
+            const int col1 = col0 + 1;
+            const int dr0 = warp_id * 8 + col0;
+            const int dr1 = warp_id * 8 + col1;
+            const float p0 = __shfl_xor_sync(0xFFFFFFFFu, delta_acc[tm][0], 4);
+            const float p1 = __shfl_xor_sync(0xFFFFFFFFu, delta_acc[tm][1], 4);
+            const float p2 = __shfl_xor_sync(0xFFFFFFFFu, delta_acc[tm][2], 4);
+            const float p3 = __shfl_xor_sync(0xFFFFFFFFu, delta_acc[tm][3], 4);
+            if ((ar & 1) == 0) {
+                const int tp0 = tm * 8 + (ar >> 1);
+                const int tp1 = tp0 + 4;
+                const int c0_s0 = ((tp0 >> 2) ^ (dr0 & 7)) * 4 + (tp0 & 3);
+                const int c1_s0 = ((tp0 >> 2) ^ (dr1 & 7)) * 4 + (tp0 & 3);
+                const int c0_s1 = ((tp1 >> 2) ^ (dr0 & 7)) * 4 + (tp1 & 3);
+                const int c1_s1 = ((tp1 >> 2) ^ (dr1 & 7)) * 4 + (tp1 & 3);
+                smem_a[1].mat64x128[dr0][c0_s0] = q4_pack_f16x2(delta_acc[tm][0], p0);
+                smem_a[1].mat64x128[dr1][c1_s0] = q4_pack_f16x2(delta_acc[tm][1], p1);
+                smem_a[1].mat64x128[dr0][c0_s1] = q4_pack_f16x2(delta_acc[tm][2], p2);
+                smem_a[1].mat64x128[dr1][c1_s1] = q4_pack_f16x2(delta_acc[tm][3], p3);
+            }
+        }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        asm volatile("cp.async.wait_all;\n" ::: "memory");
+#endif
+        __syncthreads();
+
+        const int ldm_dr = warp_id * 8 + ldm_sb_r;
+        #pragma unroll
+        for (int tm = 0; tm < 4; ++tm) {
+            const int r0 = tm * 16 + ar;
+            const int r1 = r0 + 8;
+            const int ldm_ar = tm * 16 + (lane & 15);
+            #pragma unroll
+            for (int ks = 0; ks <= tm; ++ks) {
+                uint32_t ma0, ma1, ma2, ma3, db0, db1;
+                const int d_c8 = (ks * 2 + ldm_bc_c8) ^ (ldm_dr & 7);
+                q4_ldmatrix_x4_b16(ma0, ma1, ma2, ma3, &smem_aux.m64x64[ldm_ar][ks * 8 + ldm_ac_off]);
+                q4_ldmatrix_x2_mxf4(db0, db1, &smem_a[1].mat64x128[ldm_dr][d_c8 * 4]);
+                q4_mma_m16n8k16_f16(
+                    o_acc[tm][0], o_acc[tm][1], o_acc[tm][2], o_acc[tm][3],
+                    ma0, ma1, ma2, ma3, db0, db1);
+            }
+            const int c0 = dv_warp_base + kp_off * 2;
+            if (r0 < len) {
+                if (bf16_io) {
+                    *reinterpret_cast<uint32_t*>(
+                        reinterpret_cast<uint16_t*>(o_raw_batch) + static_cast<size_t>(t0 + r0) * 4096u + vh * 128 + c0) =
+                        q4_pack_bf16x2(o_acc[tm][0], o_acc[tm][1]);
+                } else {
+                    *reinterpret_cast<float2*>(
+                        o_raw_batch + static_cast<size_t>(t0 + r0) * 4096u + vh * 128 + c0) =
+                        make_float2(o_acc[tm][0], o_acc[tm][1]);
+                }
+            }
+            if (r1 < len) {
+                if (bf16_io) {
+                    *reinterpret_cast<uint32_t*>(
+                        reinterpret_cast<uint16_t*>(o_raw_batch) + static_cast<size_t>(t0 + r1) * 4096u + vh * 128 + c0) =
+                        q4_pack_bf16x2(o_acc[tm][2], o_acc[tm][3]);
+                } else {
+                    *reinterpret_cast<float2*>(
+                        o_raw_batch + static_cast<size_t>(t0 + r1) * 4096u + vh * 128 + c0) =
+                        make_float2(o_acc[tm][2], o_acc[tm][3]);
+                }
+            }
+        }
+
+        const float g_end_exp = wy_gend_f32[static_cast<size_t>(ci) * 32u + vh];
+        #pragma unroll
+        for (int mr = 0; mr < 8; ++mr) {
+            s_acc[mr][0] *= g_end_exp;
+            s_acc[mr][1] *= g_end_exp;
+            s_acc[mr][2] *= g_end_exp;
+            s_acc[mr][3] *= g_end_exp;
+        }
+
+        #pragma unroll
+        for (int mr = 0; mr < 8; ++mr) {
+            const int ldm_ar = mr * 16 + (lane & 15);
+            #pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                uint32_t ka0, ka1, ka2, ka3, db0, db1;
+                const int k_c8 = (ks * 2 + ldm_ac_c16) ^ (ldm_ar & 7);
+                const int d_c8 = (ks * 2 + ldm_bc_c8) ^ (ldm_dr & 7);
+                q4_ldmatrix_x4_b16(ka0, ka1, ka2, ka3, &smem_a[0].ket[ldm_ar][k_c8 * 4]);
+                q4_ldmatrix_x2_mxf4(db0, db1, &smem_a[1].mat64x128[ldm_dr][d_c8 * 4]);
+                q4_mma_m16n8k16_f16(
+                    s_acc[mr][0], s_acc[mr][1], s_acc[mr][2], s_acc[mr][3],
+                    ka0, ka1, ka2, ka3, db0, db1);
+            }
+        }
+        __syncthreads();
+        if (ci + 1 < n_chunks) {
+            const size_t nxt_slot64 = (static_cast<size_t>(ci + 1) * 32u + static_cast<size_t>(vh)) * 4096u;
+            async_load_64x128(0, wy_w_f16 + nxt_slot64);
+        }
+    }
+
+    q4_pdl_trigger();
+    #pragma unroll
+    for (int mr = 0; mr < 8; ++mr) {
+        const int r0 = mr * 16 + ar;
+        const int r1 = r0 + 8;
+        const int c0 = dv_warp_base + kp_off * 2;
+        S_vh[(c0 + 0) * 128 + r0] = s_acc[mr][0];
+        S_vh[(c0 + 1) * 128 + r0] = s_acc[mr][1];
+        S_vh[(c0 + 0) * 128 + r1] = s_acc[mr][2];
+        S_vh[(c0 + 1) * 128 + r1] = s_acc[mr][3];
+    }
+}
+
 // Issue #755: Ragged Multi-Slot (`C = 2..32`) Chunk-64 WY Recurrence (FP16 TC, `Grid = (96, C)`, `Block = 192`).
 extern "C" __global__ void __launch_bounds__(192, 1) q4_ms_gdn_wy_ragged_rec(
     const uint32_t* __restrict__ wy_u_f16,

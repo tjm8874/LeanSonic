@@ -2403,7 +2403,170 @@ theorem df2_wide_gemm_929_valid_implies_slice64_exact_947
       exact hColsQ.symm
   · exact absurd rfl hValid
 
-/-- Complete list of Lean v3.0.0+ Layer 2 functions emitted into `generated_low_ir.rs` (29 functions). -/
+/-!
+## 18. `v3.1.0` `Nsys -> cuda-xray -> Evidence` Driven GDN WY Scan Wave-Quantization Planner
+    (`plan_q4_gdn_wy_scan_v310_packed_ir`)
+
+`cuda-xray` SASS/occupancy analysis on `sm_120a` established that:
+- `q4_pf_gdn_wy_scan_128cta_chunk64` (`Grid = 96`, `Block = 192`, `196` regs, `45,824 B` SMEM)
+  fits `1 CTA/SM` (`46,848 B <= 65,536 B`, `64 KiB` L1 intact), taking `waves_96 = ceil(96 / smCount)`.
+  On `smCount >= 96` (`RTX PRO 5000` `110 SMs`, `RTX 5090` `170 SMs`), `waves_96 = 1` (single wave).
+  On `64 <= smCount < 96` (`RTX PRO 4500` `82 SMs`, `RTX 5080` `84 SMs`, `RTX 5070 Ti` `70 SMs`),
+  `waves_96 = 2` (2-wave cliff!).
+- `q4_pf_gdn_wy_scan_128cta_b128` (`Grid = 128`, `Block = 128`, `254` regs, `41,984 B` SMEM,
+  `0` wasted warps, `0-ULP` identical) fits `2 CTAs/SM` (`2 * (41,984 + 1,024) = 86,016 B <= 102,400 B`),
+  taking `waves_128 = ceil(128 / (2 * smCount)) = ceil(64 / smCount)` — collapsing `2 -> 1` wave
+  on Pro 4500 / 5080 / 5070 Ti (`-39.35%` / `1.65x` kernel latency on RTX PRO 4500) and `3 -> 2`
+  waves on RTX 5060 Ti (`36 SMs`), while preserving `kid = 0` (`Grid = 96, Block = 192`) on
+  `smCount >= 96` (`0%` regression on Pro 5000).
+
+Packed 64-bit return format (`0` = rejected invalid `smCount`):
+- bits `0..15`:  `gx` (`128` if `kid = 1` else `96`)
+- bits `16..31`: `bx` (`128` if `kid = 1` else `192`)
+- bits `32..39`: `kid` (`1` = `q4_pf_gdn_wy_scan_128cta_b128`, `0` = `q4_pf_gdn_wy_scan_128cta_chunk64`)
+- bits `40..55`: `selected_waves` (`waves_128` if `kid = 1` else `waves_96`)
+-/
+
+def gdnWyScan96SmemBytes : Nat := 45824
+def gdnWyScan128SmemBytes : Nat := 41984
+
+def gdnWyScanWaves96 (smCount : Nat) : Nat := ceilDivTotal 96 smCount
+def gdnWyScanWaves128 (smCount : Nat) : Nat := ceilDivTotal 64 smCount
+
+def packQ4GdnWyScanV310Plan (smCount : Nat) : Nat :=
+  if 0 < smCount && smCount ≤ 65535 then
+    let w96 := gdnWyScanWaves96 smCount
+    let w128 := gdnWyScanWaves128 smCount
+    if w128 < w96 then
+      ((128 ||| (128 * 2 ^ 16)) ||| (1 * 2 ^ 32)) ||| (w128 * 2 ^ 40)
+    else
+      (96 ||| (192 * 2 ^ 16)) ||| (w96 * 2 ^ 40)
+  else
+    0
+
+def irPlanQ4GdnWyScanV310Expr : U64Expr :=
+  let sm := U64Expr.var "sm_count"
+  let valid := BoolExpr.and (.lt (.lit 0) sm) (.le sm (.lit 65535))
+  .letU64 "w96" (U64Expr.ceilDiv (.lit 96) sm) <|
+  .letU64 "w128" (U64Expr.ceilDiv (.lit 64) sm) <|
+  let use128 := BoolExpr.lt (.var "w128") (.var "w96")
+  let p128 :=
+    U64Expr.bitOr
+      (U64Expr.bitOr
+        (U64Expr.bitOr (.lit 128) (U64Expr.shl (.lit 128) 16))
+        (U64Expr.shl (.lit 1) 32))
+      (U64Expr.shl (.var "w128") 40)
+  let p96 :=
+    U64Expr.bitOr
+      (U64Expr.bitOr (.lit 96) (U64Expr.shl (.lit 192) 16))
+      (U64Expr.shl (.var "w96") 40)
+  U64Expr.ite valid (U64Expr.ite use128 p128 p96) (.lit 0)
+
+def irPlanQ4GdnWyScanV310Fn : FnDecl :=
+  { name := "plan_q4_gdn_wy_scan_v310_packed_ir"
+    doc := "Lean v3.1.0 LowRustIR (Nsys + cuda-xray wave-quantization theorem): selects 128-CTA 2-CTAs/SM GDN WY scan (kid=1) iff waves_128 < waves_96, else 96-CTA 64KiB-L1 (kid=0); 0=rejected."
+    params := [ ("sm_count", .u64) ]
+    body := .retU64 irPlanQ4GdnWyScanV310Expr }
+
+/-- Universal Layer 1 == Layer 2 exactness for `plan_q4_gdn_wy_scan_v310_packed_ir` (`v3.1.0`). -/
+theorem ir_plan_q4_gdn_wy_scan_v310_exact (smCount : Nat) :
+    let env : Env :=
+      { u64Val := fun s => if s == "sm_count" then smCount else 0
+        boolVal := fun _ => false }
+    evalU64 env irPlanQ4GdnWyScanV310Expr = packQ4GdnWyScanV310Plan smCount := by
+  have h0 : Nat.min u64MaxNat 0 = 0 := by decide
+  have h1 : Nat.min u64MaxNat 1 = 1 := by decide
+  have h64 : Nat.min u64MaxNat 64 = 64 := by decide
+  have h96 : Nat.min u64MaxNat 96 = 96 := by decide
+  have h128 : Nat.min u64MaxNat 128 = 128 := by decide
+  have h192 : Nat.min u64MaxNat 192 = 192 := by decide
+  have h65535 : Nat.min u64MaxNat 65535 = 65535 := by decide
+  have h128M16 : 128 * 2 ^ 16 % (u64MaxNat + 1) = 128 * 2 ^ 16 := by decide
+  have h192M16 : 192 * 2 ^ 16 % (u64MaxNat + 1) = 192 * 2 ^ 16 := by decide
+  have h1M32 : 1 * 2 ^ 32 % (u64MaxNat + 1) = 1 * 2 ^ 32 := by decide
+  simp [irPlanQ4GdnWyScanV310Expr, packQ4GdnWyScanV310Plan, gdnWyScanWaves96, gdnWyScanWaves128,
+    evalU64, evalBool, Env.bindU64, h0, h1, h64, h96, h128, h192, h65535,
+    h128M16, h192M16, h1M32]
+  by_cases hPos : 0 < smCount
+  · by_cases hLe : smCount ≤ 65535
+    · have hNe0 : smCount ≠ 0 := by omega
+      have hW96Le : ceilDivTotal 96 smCount ≤ 96 := by
+        simp [ceilDivTotal, hNe0]
+        exact Nat.div_le_of_le_mul (by omega)
+      have hW128Le : ceilDivTotal 64 smCount ≤ 64 := by
+        simp [ceilDivTotal, hNe0]
+        exact Nat.div_le_of_le_mul (by omega)
+      have hw96M : ceilDivTotal 96 smCount * 2 ^ 40 % (u64MaxNat + 1) =
+          ceilDivTotal 96 smCount * 2 ^ 40 := by
+        have hlt : ceilDivTotal 96 smCount * 2 ^ 40 < u64MaxNat + 1 := by
+          simp [u64MaxNat]; omega
+        exact Nat.mod_eq_of_lt hlt
+      have hw128M : ceilDivTotal 64 smCount * 2 ^ 40 % (u64MaxNat + 1) =
+          ceilDivTotal 64 smCount * 2 ^ 40 := by
+        have hlt : ceilDivTotal 64 smCount * 2 ^ 40 < u64MaxNat + 1 := by
+          simp [u64MaxNat]; omega
+        exact Nat.mod_eq_of_lt hlt
+      simp [hPos, hLe, hw96M, hw128M]
+    · simp [hPos, hLe]
+  · simp [hPos]
+
+/-- **Theorem (`gdn_wy_scan_v310_smem_and_wave_dominance`, v3.1.0)**:
+    1. `q4_pf_gdn_wy_scan_128cta_b128` (`41,984 B` + `1,024 B` reserved = `43,008 B`) fits
+       `2 CTAs/SM` strictly inside SM120's `100 KiB` (`102,400 B`) SMEM budget (`86,016 ≤ 102,400`).
+    2. `q4_pf_gdn_wy_scan_128cta_chunk64` (`45,824 B` + `1,024 B` = `46,848 B`) fits `1 CTA/SM`
+       strictly inside SM120's `64 KiB` (`65,536 B`) carveout (`64 KiB` L1 intact).
+    3. Exact equivalence `ceilDivTotal 128 (2 * smCount) = gdnWyScanWaves128 smCount` for all `smCount > 0`.
+    4. For every Blackwell GPU with `64 ≤ smCount ≤ 95` (`RTX PRO 4500 82 SMs`, `RTX 5080 84 SMs`,
+       `RTX 5070 Ti 70 SMs`), `gdnWyScanWaves128 smCount = 1 < 2 = gdnWyScanWaves96 smCount`.
+    5. For `RTX 5060 Ti` (`36 SMs`), `gdnWyScanWaves128 36 = 2 < 3 = gdnWyScanWaves96 36`.
+    6. For every GPU with `smCount ≥ 96` (`RTX PRO 5000 110 SMs`, `RTX 5090 170 SMs`),
+       `gdnWyScanWaves96 smCount = 1` and `¬(gdnWyScanWaves128 smCount < gdnWyScanWaves96 smCount)`. -/
+theorem gdn_wy_scan_v310_smem_and_wave_dominance (smCount : Nat) :
+    2 * (gdnWyScan128SmemBytes + 1024) ≤ 102400 ∧
+    gdnWyScan96SmemBytes + 1024 ≤ 65536 ∧
+    (0 < smCount → ceilDivTotal 128 (2 * smCount) = gdnWyScanWaves128 smCount) ∧
+    (64 ≤ smCount ∧ smCount ≤ 95 →
+      gdnWyScanWaves128 smCount = 1 ∧ gdnWyScanWaves96 smCount = 2 ∧
+      gdnWyScanWaves128 smCount < gdnWyScanWaves96 smCount) ∧
+    (gdnWyScanWaves128 36 = 2 ∧ gdnWyScanWaves96 36 = 3) ∧
+    (96 ≤ smCount →
+      gdnWyScanWaves96 smCount = 1 ∧ gdnWyScanWaves128 smCount = 1 ∧
+      ¬(gdnWyScanWaves128 smCount < gdnWyScanWaves96 smCount)) := by
+  refine ⟨by decide, by decide, ?_, ?_, by decide, ?_⟩
+  · intro hPos
+    have hSmB : (smCount == 0) = false := beq_false_of_ne (by omega)
+    have h2SmB : (2 * smCount == 0) = false := beq_false_of_ne (by omega)
+    simp only [gdnWyScanWaves128, ceilDivTotal, hSmB, h2SmB, Bool.false_eq_true, ↓reduceIte]
+    have hEq : 128 + 2 * smCount - 1 = (64 + smCount - 1) * 2 + 1 := by omega
+    rw [hEq, ← Nat.div_div_eq_div_mul]
+    have hDiv2 : ((64 + smCount - 1) * 2 + 1) / 2 = 64 + smCount - 1 := by omega
+    rw [hDiv2]
+  · intro ⟨hLo, hHi⟩
+    have hSmB : (smCount == 0) = false := beq_false_of_ne (by omega)
+    simp only [gdnWyScanWaves128, gdnWyScanWaves96, ceilDivTotal, hSmB, Bool.false_eq_true, ↓reduceIte]
+    have h1 : (64 + smCount - 1) / smCount = 1 :=
+      Nat.le_antisymm
+        (Nat.le_of_lt_succ (Nat.div_lt_iff_lt_mul (by omega) |>.mpr (by omega)))
+        (Nat.le_div_iff_mul_le (by omega) |>.mpr (by omega))
+    have h2 : (96 + smCount - 1) / smCount = 2 :=
+      Nat.le_antisymm
+        (Nat.le_of_lt_succ (Nat.div_lt_iff_lt_mul (by omega) |>.mpr (by omega)))
+        (Nat.le_div_iff_mul_le (by omega) |>.mpr (by omega))
+    omega
+  · intro h96
+    have hSmB : (smCount == 0) = false := beq_false_of_ne (by omega)
+    simp only [gdnWyScanWaves128, gdnWyScanWaves96, ceilDivTotal, hSmB, Bool.false_eq_true, ↓reduceIte]
+    have h1 : (96 + smCount - 1) / smCount = 1 :=
+      Nat.le_antisymm
+        (Nat.le_of_lt_succ (Nat.div_lt_iff_lt_mul (by omega) |>.mpr (by omega)))
+        (Nat.le_div_iff_mul_le (by omega) |>.mpr (by omega))
+    have h2 : (64 + smCount - 1) / smCount = 1 :=
+      Nat.le_antisymm
+        (Nat.le_of_lt_succ (Nat.div_lt_iff_lt_mul (by omega) |>.mpr (by omega)))
+        (Nat.le_div_iff_mul_le (by omega) |>.mpr (by omega))
+    omega
+
+/-- Complete list of Lean v3.0.0+ Layer 2 functions emitted into `generated_low_ir.rs` (30 functions). -/
 def v3LowRustIrFunctions : List FnDecl :=
   [ irMemoryPlanFitsFn
   , irSm120CarveoutKiBFn
@@ -2433,6 +2596,7 @@ def v3LowRustIrFunctions : List FnDecl :=
   , irQ4SuffixArmValid928Fn
   , irQ4SuffixPeekBounds928Fn
   , irPlanQ4Bf16DenseQsa931Fn
-  , irPlanDf2WideGemm929Fn ]
+  , irPlanDf2WideGemm929Fn
+  , irPlanQ4GdnWyScanV310Fn ]
 
 end LeanSonic.Proofs.V3Foundation

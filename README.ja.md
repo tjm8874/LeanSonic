@@ -2,13 +2,13 @@
 
 LeanSonic は、NVIDIA Blackwell GPU（`sm_120a` / `sm_121a`）向けに構築された **Lean 4 形式検証済み・外部依存ゼロの純 Rust / CUDA 推論エンジン** です。形式証明と自律最適化パイプラインを組み合わせ、次世代ハイブリッド MoE / Looped LLM（**`Qwen4-35B-A3B`**・**`Inkling-2-Mini`**・**`Qwen3.8-Flash-Next`**）をビット完全一致（`0-ULP`）のまま高速実行します。
 
-**[English](./README.md)** | [日本語ドキュメント](./README.ja.md) | **[最新リリース (`v3.0.1`)](https://github.com/tjm8874/LeanSonic/releases/tag/v3.0.1)** | **[`v3.0.0` アーキテクチャ](./docs/V3_ARCHITECTURE.md)** | **[全リリース履歴索引 (`v0.1.0`〜`v3.0.1`)](./docs/releases/INDEX.ja.md)** | **[カーネル＆アーキテクチャ逆引き地図](./docs/ARCHITECTURE_AND_KERNEL_MAP.md)**
+**[English](./README.md)** | [日本語ドキュメント](./README.ja.md) | **[最新リリース (`v3.1.0`)](https://github.com/tjm8874/LeanSonic/releases/tag/v3.1.0)** | **[`v3.0.0` アーキテクチャ](./docs/V3_ARCHITECTURE.md)** | **[全リリース履歴索引 (`v0.1.0`〜`v3.1.0`)](./docs/releases/INDEX.ja.md)** | **[カーネル＆アーキテクチャ逆引き地図](./docs/ARCHITECTURE_AND_KERNEL_MAP.md)**
 
 ---
 
 ## 最新 Blackwell 実測ベンチマーク（`v2.26.0`, `sm_120a`）
 
-`compute-sanitizer --padding 65536`（`0 errors`）・`4,623` 本の Lean 4 定理（`0 sorry`・独自公理 `0`・忠実度変異 `50/50` 撃墜）・**`0-ULP` 貪欲/Top-K 一致**（`Solo == MTP == DFlash2 == C=1..32 pc=6 == DMTP == --engram-ssd`）および `RTX PRO 5000 72 GB` ＋ 実機 `RTX 5070 Ti 16 GB` 双方の同一実機直接対決レシート（`Basalt v0.7.3 fc721dec25` 対比 [`v2.26.0` 対決](./docs/benchmarks/rival_basalt_073_qwen4_20261214.md)、`2026-12-14`）で検証済みです。
+`compute-sanitizer --padding 65536`（`0 errors`）・`4,653` 本の Lean 4 定理（`0 sorry`・独自公理 `0`・忠実度変異 `50/50` 撃墜）・**`0-ULP` 貪欲/Top-K 一致**（`Solo == MTP == DFlash2 == C=1..32 pc=6 == DMTP == --engram-ssd`）および `RTX PRO 5000 72 GB` ＋ 実機 `RTX 5070 Ti 16 GB` 双方の同一実機直接対決レシート（`Basalt v0.7.3 fc721dec25` 対比 [`v2.26.0` 対決](./docs/benchmarks/rival_basalt_073_qwen4_20261214.md)、`2026-12-14`）で検証済みです。
 *用語凡例：* **NVFP4**＝Blackwell 4-bit FP4 重み/KV · **DFlash2**＝5 層ブロック拡散投機ドラフター · **DMTP**＝`Qwen3.8` ブロック拡散ドラフター（追加頭 VRAM `0 B`） · **Engram SSD**＝`O_DIRECT`/`io_uring` NVMe 配置 · **0-ULP**＝単独デコードとのビット完全一致。
 
 ### 1. ワークステーション帯（`NVIDIA RTX PRO 5000 72 GB` / `32 GB` Blackwell）
@@ -22,7 +22,7 @@ LeanSonic は、NVIDIA Blackwell GPU（`sm_120a` / `sm_121a`）向けに構築�
 | **`Qwen3.8-Flash-Next` (`3.5 bpw`)** | **`40.0 GiB`** | `8,080 tok/s` | `161.5 tok/s` | `432` (`MTP`) · **`336.0`** (`#845` `DMTP` JSON `+18.3%`) | — | `256K+`（`NVFP4` KV） |
 
 - **公平比較注記（`2026-12-14`・`Qwen4-35B-A3B NVFP4` vs `Basalt v0.7.3 fc721dec25`）**:
-  - **LeanSonic 優位項目（`RTX PRO 5000 72 GB`）**: **Cold Prefill（`100% 0-ULP`）**（`16K NVFP4` 既定 **`27,391`** [`+3.0%`] / `auto` **`29,752`** [cold `29,937`, **`+11.9%`**]、`64K NVFP4` 既定 **`26,365`** [`+3.8%`] / `auto` **`28,274`** [cold `28,389`, **`+11.4%`**]、`16K INT8` **`29,045`** [`+6.9%`]、`64K INT8` **`27,657`** [`+11.8%`]）、**`C=1` Solo**（`298.3 / 297.6 / 298.2` `INT8`・`298.3 / 297.8 / 298.7` `NVFP4`、**`+13.4%〜15.1%`**）、**`16K` NVFP4 TC QSA（`#870`）**（Solo `269.2` `+4.3%` / `DF2` `686.2` `+3.4%` / `C=4` `611.1` `+5.6%`）、**`C=1` `DFlash2`** `INT8 struct`（**`1,038.8`** / `k=7` **`1,040.6`**, `+4.2%`）＆ `NVFP4 prose`（**`374.0`**, `+3.1%`）、**`C=16/32` 並列 `DFlash2`（`#770` `pc=0` / `pc=6`）**（`C=32` **`6,342` `INT8` / `6,259` `NVFP4`** `pc=0` [**`+77.3%〜85.9%`** vs `Basalt pc=0`]、**`6,380` / `6,282`** `pc=6` dec・E2E `6,203` / `6,108`・Prefill `25.2×`・`Basalt pc=6` と `-0.4%〜-2.0%` 僅差、`0-ULP`）、**有界 KV 統合（`#871`, `128K +17.8%`, `54.1×` 圧縮）**、**Single-Flight＋VMM CoW（`#829`/`#808`, TTFT `13.3×` / KV `-84%`）**、**原版 `BF16` Engram SSD（`#838`, KLD `-10.1%`）＆ `io_uring`（`#834`, `+10.4%`）**、**`Qwen3.8` DMTP（`#845`, 追加頭 VRAM `0 B`）**、および **`4,623` 本の Lean 4 定理（`55` モジュール）**。
+  - **LeanSonic 優位項目（`RTX PRO 5000 72 GB`）**: **Cold Prefill（`100% 0-ULP`）**（`16K NVFP4` 既定 **`27,391`** [`+3.0%`] / `auto` **`29,752`** [cold `29,937`, **`+11.9%`**]、`64K NVFP4` 既定 **`26,365`** [`+3.8%`] / `auto` **`28,274`** [cold `28,389`, **`+11.4%`**]、`16K INT8` **`29,045`** [`+6.9%`]、`64K INT8` **`27,657`** [`+11.8%`]）、**`C=1` Solo**（`298.3 / 297.6 / 298.2` `INT8`・`298.3 / 297.8 / 298.7` `NVFP4`、**`+13.4%〜15.1%`**）、**`16K` NVFP4 TC QSA（`#870`）**（Solo `269.2` `+4.3%` / `DF2` `686.2` `+3.4%` / `C=4` `611.1` `+5.6%`）、**`C=1` `DFlash2`** `INT8 struct`（**`1,038.8`** / `k=7` **`1,040.6`**, `+4.2%`）＆ `NVFP4 prose`（**`374.0`**, `+3.1%`）、**`C=16/32` 並列 `DFlash2`（`#770` `pc=0` / `pc=6`）**（`C=32` **`6,342` `INT8` / `6,259` `NVFP4`** `pc=0` [**`+77.3%〜85.9%`** vs `Basalt pc=0`]、**`6,380` / `6,282`** `pc=6` dec・E2E `6,203` / `6,108`・Prefill `25.2×`・`Basalt pc=6` と `-0.4%〜-2.0%` 僅差、`0-ULP`）、**有界 KV 統合（`#871`, `128K +17.8%`, `54.1×` 圧縮）**、**Single-Flight＋VMM CoW（`#829`/`#808`, TTFT `13.3×` / KV `-84%`）**、**原版 `BF16` Engram SSD（`#838`, KLD `-10.1%`）＆ `io_uring`（`#834`, `+10.4%`）**、**`Qwen3.8` DMTP（`#845`, 追加頭 VRAM `0 B`）**、および **`4,653` 本の Lean 4 定理（`55` モジュール）**。
   - **`Basalt v0.7.3` 優位項目**: 短文 `C=1` `DFlash2` `conv`（`473.7–490.2` vs `358.0–418.8`）・`prose INT8`（`372.9` vs `362.8`）・`NVFP4 struct`（`1,003.7` vs `987.3`）、`pc=6` `C=16`（`5,455–5,618` vs `4,861–4,951`）、および 16 GB `16K` Prefill（`20,149` eng / `17,088` wall）・16 GB `DFlash2`（`750` `struct`）。
 - **再現手順 ＆ 詳細レシート**: **[1 コマンド再現 (`tools/repro_headline.sh`)](./docs/benchmarks/README.md)** · [**直接対決 vs `Basalt v0.7.3`（`PRO 5000`＋`5070 Ti 16 GB`）**](./docs/benchmarks/rival_basalt_073_qwen4_20261214.md)（[比較図](./docs/benchmarks/rival_basalt_073_qwen4_20261214.ja.svg)）· [**`pc=6` `#770`**](./docs/benchmarks/multiseq_prefix_cache_pc6_20261214.md) · [**TC QSA `#870`**](./docs/benchmarks/nvfp4_tc_qsa_decode_870_20261214.md) · [**KV 統合 `#871`**](./docs/benchmarks/bounded_kv_merge_recall_871_20261214.md) · [**`Qwen3.8` DMTP `#845`**](./docs/benchmarks/qwen38_dmtp_845_20261214.md)。
 
@@ -49,7 +49,7 @@ LeanSonic は、NVIDIA Blackwell GPU（`sm_120a` / `sm_121a`）向けに構築�
 
 ## なぜ `LeanSonic` なのか？
 
-1. **Blackwell（`sm_120`）の「性能の崖」と潜在バグを Lean 4 で構造排除**: `64 KiB → 100 KiB` の離散 SMEM カーブアウト境界超過による L1 キャッシュ激減（`64 → 28 KiB`）、`union Smem` 生存期間エイリアス、レジスタスピル（`STACK > 0`）、`O_DIRECT` 境界超過、ループ層で増幅する `1-ULP` 誤差を **Lean 4 形式仕様（`spec/`・`4,623` 定理・`0 sorry`・独自公理 `0`）** で事前証明し、Rust / CUDA ヘッダを一方向生成します。
+1. **Blackwell（`sm_120`）の「性能の崖」と潜在バグを Lean 4 で構造排除**: `64 KiB → 100 KiB` の離散 SMEM カーブアウト境界超過による L1 キャッシュ激減（`64 → 28 KiB`）、`union Smem` 生存期間エイリアス、レジスタスピル（`STACK > 0`）、`O_DIRECT` 境界超過、ループ層で増幅する `1-ULP` 誤差を **Lean 4 形式仕様（`spec/`・`4,653` 定理・`0 sorry`・独自公理 `0`）** で事前証明し、Rust / CUDA ヘッダを一方向生成します。
 2. **人間レビュー不要の自律改善ループ（Immutable Trust Core）**: 凍結信頼コア（`Gate 0`: `Axioms.lean`・`ci/`・`.github/`・`CODEOWNERS`）を物理分離し、AI エージェントによるテスト改ざん（Reward Hacking）やモデル間干渉（`ChangeImpactAndNonInterference.lean`）を機械的にブロックしたまま **`Issue → PR → 5 段階ゲート → マージ → Release`** を自律運用します。
 3. **サードパーティ依存ゼロの純 Rust 構成**: `leansonic-core`・`leansonic-tuner`・`leansonic-cli` はすべて Rust 標準ライブラリのみで実装されており、高速ビルドとゼロオーバーヘッド NVTX v3 計装（`--features nvtx`）を備えます。
 
@@ -143,7 +143,7 @@ VRAM 容量別の推奨構成・テキスト専用軽量パック作成（`pytho
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ 第1層: Lean 4 形式仕様・不変条件証明・定数コード生成 (`spec/`)               │
-│  • 55 モジュール計 4,623 定理（`0 sorry`・独自公理 `0`）                     │
+│  • 55 モジュール計 4,653 定理（`0 sorry`・独自公理 `0`）                     │
 │  • SM120 Carveout・BasinKV・StateTier・O_DIRECT 整列・`0-ULP` 非干渉証明     │
 │  • `lake exe leansonic-gen ..` により `generated_*.rs`・`.cuh`・設計書を生成 │
 └──────────────────────────────────────┬───────────────────────────────────────┘

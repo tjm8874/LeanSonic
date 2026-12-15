@@ -1,0 +1,126 @@
+{
+  "schemaVersion": 1,
+  "bundleId": "qwen4_fp8_streamk_xray_v310_20261215",
+  "capturedDate": "2026-12-15",
+  "workflow": "Nsys (--cuda-graph-trace=node) -> cuda-xray analyze (sm_120a) -> Dual-Blackwell Cold-L2 5-candidate shootout -> Formal Hypothesis Retraction",
+  "evidence": [
+    {
+      "evidenceId": "ev_xray_fp8_streamk_5cand_dual_blackwell_20261215",
+      "kind": "nsys_cuda_xray_cold_l2_refutation",
+      "purpose": "counterexample_retraction_and_sol_saturation_ceiling",
+      "status": "verified",
+      "targetKernel": "q4_pf_fp8_streamk_gemm",
+      "nsys16kPrefillShare": {
+        "totalGpuKernelMs": 1188.18,
+        "kernelMs": 352.35,
+        "sharePct": 29.7,
+        "launches": 402,
+        "avgUs": 876.50,
+        "grid": [110, 1, 1],
+        "block": 256,
+        "dynamicSmemBytes": 67584
+      },
+      "cudaXrayAnalyzeSm120a": {
+        "cand0_base_b256_bk128": {
+          "blockThreads": 256,
+          "registers": 238,
+          "dynamicSmemBytes": 67584,
+          "stackBytes": 0,
+          "localMemBytes": 0,
+          "activeBlocksPerSm": 1,
+          "theoreticalOccupancyPct": 16.7,
+          "qmmaCount": 64,
+          "qmmaPerLdmatrix": 2.67
+        },
+        "cand1_b512_bk128_2stg": {
+          "blockThreads": 512,
+          "registers": 128,
+          "dynamicSmemBytes": 67584,
+          "stackBytes": 0,
+          "localMemBytes": 0,
+          "activeBlocksPerSm": 1,
+          "theoreticalOccupancyPct": 33.3,
+          "qmmaCount": 32,
+          "qmmaPerLdmatrix": 2.00
+        },
+        "cand2_b512_bk64_3stg_64kib": {
+          "blockThreads": 512,
+          "registers": 126,
+          "dynamicSmemBytes": 51200,
+          "stackBytes": 0,
+          "localMemBytes": 0,
+          "activeBlocksPerSm": 1,
+          "theoreticalOccupancyPct": 33.3,
+          "qmmaCount": 16,
+          "qmmaPerLdmatrix": 2.00
+        },
+        "cand3_b256_2cta_bm64_bk64_64kib": {
+          "blockThreads": 256,
+          "registers": 128,
+          "dynamicSmemBytes": 26112,
+          "stackBytes": 0,
+          "localMemBytes": 0,
+          "activeBlocksPerSm": 2,
+          "theoreticalOccupancyPct": 33.3,
+          "qmmaCount": 16,
+          "qmmaPerLdmatrix": 2.00
+        },
+        "cand4_b256_2cta_bm64_bk128": {
+          "blockThreads": 256,
+          "registers": 124,
+          "dynamicSmemBytes": 50176,
+          "stackBytes": 0,
+          "localMemBytes": 0,
+          "activeBlocksPerSm": 2,
+          "theoreticalOccupancyPct": 33.3,
+          "qmmaCount": 32,
+          "qmmaPerLdmatrix": 2.00
+        }
+      },
+      "coldL2DualBlackwell": {
+        "rtx_pro_5000_72gb_cc120": {
+          "outProj_16384x4096x2048": {
+            "cand0_us": 831.5,
+            "cand0_tflops": 330.6,
+            "cand1_delta_pct": -1.93,
+            "cand2_delta_pct": -13.06,
+            "cand3_delta_pct": -12.50,
+            "cand4_delta_pct": -4.02,
+            "zeroUlpBitDiffs": 0
+          },
+          "sq_4096x4096x4096": {
+            "cand0_us": 442.4,
+            "cand0_tflops": 310.7,
+            "cand1_delta_pct": -2.27,
+            "cand2_delta_pct": -12.90,
+            "cand3_delta_pct": -8.86,
+            "cand4_delta_pct": -0.92,
+            "zeroUlpBitDiffs": 0
+          }
+        },
+        "rtx_pro_4500_32gb_cc120": {
+          "outProj_16384x4096x2048": {
+            "cand0_us": 1028.1,
+            "cand0_tflops": 267.4,
+            "cand1_delta_pct": -3.83,
+            "cand2_delta_pct": -14.17,
+            "cand3_delta_pct": -16.61,
+            "cand4_delta_pct": -9.69,
+            "zeroUlpBitDiffs": 0
+          },
+          "sq_4096x4096x4096": {
+            "cand0_us": 534.5,
+            "cand0_tflops": 257.1,
+            "cand1_delta_pct": -3.28,
+            "cand2_delta_pct": -14.10,
+            "cand3_delta_pct": -13.29,
+            "cand4_delta_pct": -5.44,
+            "zeroUlpBitDiffs": 0
+          }
+        }
+      },
+      "leanHypothesis": "LeanSonic.Core.Hypotheses.fp8StreamkOccupancyHypRetractedV310",
+      "verdict": "RETRACTED_BY_COUNTEREXAMPLE (88% SOL saturation veto: baseline cand0 already reaches 330.6 TFLOP/s via 2.67x QMMA/ldmatrix; retain baseline and pivot to non-saturated GDN WY scan wave cliff)."
+    }
+  ]
+}

@@ -573,7 +573,9 @@ pub fn canonicalize_tool_param_value(raw: &str) -> String {
         "None" | "null" => return "null".to_string(),
         _ => {}
     }
-    if (t.starts_with('{') && t.ends_with('}')) || (t.starts_with('[') && t.ends_with(']')) {
+    if ((t.starts_with('{') && t.ends_with('}')) || (t.starts_with('[') && t.ends_with(']')))
+        && crate::config::parse_json(t).is_ok()
+    {
         return compact_json_ws(t);
     }
     if !t.is_empty()
@@ -631,8 +633,9 @@ pub fn format_openai_tool_call_json_args(params: &[(String, String)]) -> String 
         let t = cv.trim();
         let is_json_primitive = matches!(t, "true" | "false" | "null")
             || is_canonical_json_number_str(t)
-            || ((t.starts_with('{') && t.ends_with('}'))
-                || (t.starts_with('[') && t.ends_with(']')));
+            || (((t.starts_with('{') && t.ends_with('}'))
+                || (t.starts_with('[') && t.ends_with(']')))
+                && crate::config::parse_json(t).is_ok());
         out.push('"');
         out.push_str(&json_escape(k));
         out.push_str("\":");
