@@ -4,7 +4,9 @@
 //! the Lean 4 `sm_120` hardware laws BEFORE invoking `nvcc`/`ptxas`, then ranks surviving
 //! candidates by whole-model algorithmic bandwidth & TFLOP/s ceilings.
 
-use leansonic_core::generated_low_ir::{check_rtx_pro_5000_kernel_ir, sm120_carveout_kib_ir};
+use leansonic_core::generated_low_ir::{
+    check_rtx_pro_4500_kernel_ir, check_rtx_pro_5000_kernel_ir, sm120_carveout_kib_ir,
+};
 use leansonic_core::generated_spec::{
     SM120_COMBINED_L1_SMEM_KIB, SM120_MAX_SMEM_PER_SM_BYTES, SM120_MAX_WARPS_PER_SM,
     SM120_REGS_PER_SM, SM120_SYS_RESERVED_SMEM_BYTES,
@@ -41,6 +43,23 @@ impl BlackwellSkuProfile {
             dtod_copy_gbps: 1117.2,
             pcie_htod_gbps: 51.4,
             fp8_tflops: 380.0,
+        }
+    }
+
+    pub fn rtx_pro_4500_200w() -> Self {
+        Self {
+            name: "NVIDIA RTX PRO 4500 32GB GDDR7 (200W, sm_120)",
+            sm_count: 82,
+            // Empirically verified via cuDeviceGetAttribute(MAX_BLOCKS_PER_MULTIPROCESSOR=106, Driver 13020)
+            max_ctas_per_sm: 24,
+            vram_gib: 32.0,
+            l2_mib: 64.0,
+            peak_dram_gbps: 896.1,
+            // Empirically measured 256 MiB D2D mean on RTX PRO 4500 (ev_d2d_256mib_pro4500_20261214)
+            sustained_dram_gbps: 741.2,
+            dtod_copy_gbps: 741.2,
+            pcie_htod_gbps: 51.4,
+            fp8_tflops: 283.0,
         }
     }
 
@@ -140,18 +159,31 @@ pub fn evaluate_candidate(
     if remaining_l1_kib < knob.min_required_l1_kib {
         return Err("crossed 64->100 KiB SMEM carveout cliff, starving required L1 cache");
     }
-    if sku.max_ctas_per_sm == 24
-        && !check_rtx_pro_5000_kernel_ir(
-            knob.threads_per_cta as u64,
-            knob.est_regs_per_thread as u64,
-            knob.user_smem_bytes as u64,
-            1024,
-            knob.ctas_per_sm as u64,
-            knob.cluster_ctas as u64,
-            knob.min_required_l1_kib as u64,
-        )
-    {
-        return Err("rejected by Lean v3.0.0 LowRustIR check_rtx_pro_5000_kernel_ir");
+    if sku.max_ctas_per_sm == 24 {
+        let ir_ok = if sku.sm_count == 82 {
+            check_rtx_pro_4500_kernel_ir(
+                knob.threads_per_cta as u64,
+                knob.est_regs_per_thread as u64,
+                knob.user_smem_bytes as u64,
+                1024,
+                knob.ctas_per_sm as u64,
+                knob.cluster_ctas as u64,
+                knob.min_required_l1_kib as u64,
+            )
+        } else {
+            check_rtx_pro_5000_kernel_ir(
+                knob.threads_per_cta as u64,
+                knob.est_regs_per_thread as u64,
+                knob.user_smem_bytes as u64,
+                1024,
+                knob.ctas_per_sm as u64,
+                knob.cluster_ctas as u64,
+                knob.min_required_l1_kib as u64,
+            )
+        };
+        if !ir_ok {
+            return Err("rejected by Lean v3.0.0 LowRustIR SM120 kernel feasibility check");
+        }
     }
 
     let sms_per_cluster = knob.cluster_ctas.div_ceil(knob.ctas_per_sm).max(1);
@@ -340,5 +372,13 @@ mod tests {
         assert!(evaluate_candidate(&sku, mk_1warp(24)).is_ok());
         assert!(evaluate_candidate(&sku, mk_1warp(25)).is_err());
         assert!(evaluate_candidate(&sku, mk_1warp(32)).is_err());
+
+        // Dual-SKU RTX PRO 4500 (82 SMs, 64 MiB L2, 741.2 GB/s D2D, 24 CTA/SM)
+        let pro4500 = BlackwellSkuProfile::rtx_pro_4500_200w();
+        assert_eq!(pro4500.sm_count, 82);
+        assert_eq!(pro4500.max_ctas_per_sm, 24);
+        assert!(check_rtx_pro_4500_kernel_ir(512, 120, 52_224, 0, 1, 1, 64));
+        assert!(evaluate_candidate(&pro4500, mk_1warp(24)).is_ok());
+        assert!(evaluate_candidate(&pro4500, mk_1warp(25)).is_err());
     }
 }

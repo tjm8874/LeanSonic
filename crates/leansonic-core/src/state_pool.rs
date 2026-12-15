@@ -10,9 +10,10 @@
 use std::collections::HashMap;
 
 use crate::bytecode::SequenceMixOp;
+use crate::generated_low_ir::check_hybrid_state_pool_ir;
 use crate::generated_spec::{
     KV_BLOCK_ALIGN_TOKENS, MAX_BATCH_ROWS, MAX_CONCURRENT_SLOTS, RECURRENT_STATE_SLOTS,
-    SPEC_VERIFY_WINDOW, SWA_RING_CAPACITY_TOKENS,
+    SPEC_VERIFY_WINDOW, SWA_RING_CAPACITY_TOKENS, SWA_WINDOW_TOKENS,
 };
 
 #[derive(Debug, Clone)]
@@ -49,6 +50,16 @@ pub struct HybridSlotPool {
 impl HybridSlotPool {
     pub fn new(state_dim: usize) -> Self {
         let total_rec_slots = RECURRENT_STATE_SLOTS;
+        assert!(check_hybrid_state_pool_ir(
+            MAX_CONCURRENT_SLOTS as u64,
+            SPEC_VERIFY_WINDOW as u64,
+            MAX_BATCH_ROWS as u64,
+            KV_BLOCK_ALIGN_TOKENS as u64,
+            SWA_WINDOW_TOKENS as u64,
+            SWA_RING_CAPACITY_TOKENS as u64,
+            total_rec_slots as u64,
+            5,
+        ));
         assert_eq!(
             total_rec_slots,
             MAX_CONCURRENT_SLOTS * (1 + SPEC_VERIFY_WINDOW)

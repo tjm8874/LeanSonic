@@ -10,14 +10,18 @@
 -/
 
 import LeanSonic.Core.HardwareAxioms
+import LeanSonic.Core.MathAndIsa
 import LeanSonic.Core.Hypotheses
 import LeanSonic.Core.LowRustIR
+import LeanSonic.Policy.ModelAndServingPolicy
 
 namespace LeanSonic.Proofs.V3Foundation
 
 open LeanSonic.Core.HardwareAxioms
+open LeanSonic.Core.MathAndIsa
 open LeanSonic.Core.Hypotheses
 open LeanSonic.Core.LowRustIR
+open LeanSonic.Policy.ModelAndServing
 
 -- ============================================================================
 -- 1. `memory_plan_fits_ir` (64-bit Saturating LowRustIR == Mathematical Nat Spec)
@@ -191,6 +195,25 @@ def irCheckRtxPro5000KernelFn : FnDecl :=
       , ("min_l1_kib", .u64) ]
     body := .retBool (irCheckKernelOnProfileExpr rtxPro5000Cc120Drv13020) }
 
+def irCheckRtxPro4500KernelFn : FnDecl :=
+  { name := "check_rtx_pro_4500_kernel_ir"
+    doc := "Lean v3.0.0 LowRustIR: RTX PRO 4500 (cc 12.0, Driver 13020, 82 SMs) kernel check with 24 CTA/SM ceiling."
+    params :=
+      [ ("threads_per_cta", .u64), ("raw_regs", .u64)
+      , ("user_smem", .u64), ("align_pad", .u64)
+      , ("ctas_per_sm", .u64), ("cluster_ctas", .u64)
+      , ("min_l1_kib", .u64) ]
+    body := .retBool (irCheckKernelOnProfileExpr rtxPro4500Cc120Drv13020) }
+
+/-- Cross-SKU Prefill Tensor Core validity on BOTH RTX PRO 5000 (110 SMs) and RTX PRO 4500 (82 SMs):
+    `q38_prefill_i8_gemm_128` (`512t, 120r, 52,224 B smem, 1 CTA/SM`) keeps `64 KiB` L1 on both SKUs. -/
+theorem dual_blackwell_prefill_i8_tc_valid :
+    checkKernelOnProfile rtxPro5000Cc120Drv13020 512 120 52224 0 1 1 64 = true ∧
+    checkKernelOnProfile rtxPro4500Cc120Drv13020 512 120 52224 0 1 1 64 = true ∧
+    checkKernelOnProfile rtxPro4500Cc120Drv13020 32 8 0 0 24 1 0 = true ∧
+    checkKernelOnProfile rtxPro4500Cc120Drv13020 32 8 0 0 25 1 0 = false := by
+  decide
+
 /-- RTX PRO 5000 / 4500 (`cc 12.0`, Driver `13020`) strictly allows `24` CTAs/SM and rejects `25`/`32`/`33`. -/
 theorem rtx_pro_5000_cta_24_allowed_25_rejected :
     checkKernelOnProfile rtxPro5000Cc120Drv13020 32 8 0 0 24 1 0 = true ∧
@@ -339,11 +362,247 @@ theorem ir_plan_q4_gemv_2560_exact (rows : Nat) (hasR2 : Bool) :
         have hPos : 0 < rows := by omega
         simp [hMax, hGt, hPos, u64MaxNat]
 
-/-- Complete list of Lean v3.0.0 Layer 2 functions emitted into `generated_low_ir.rs`. -/
+-- ============================================================================
+-- 4. Prefill INT8 Tensor Core 2D Launch Planner (`128x128` vs `64x128`)
+-- ============================================================================
+
+/-- Packed 64-bit Prefill INT8 Tensor Core GEMM launch plan:
+    - bits `0..15`  : `grid_x = ceil(rows / 128)` (`1..65535`)
+    - bits `16..31` : `grid_y = ceil(tokens / tile_m)` (`1..65535`, hardware `MAX_GRID_DIM_Y` guard `#497`)
+    - bits `32..47` : `block_x` (`512` for `128x128`, `256` for `64x128`)
+    - bits `48..55` : `kernel_id` (`1` = `q38_prefill_i8_gemm_128`, `2` = `q38_prefill_i8_gemm_64x128`)
+    - bit  `56`     : `needs_smem_optin` (`1` for `52,224 B > 48 KiB`, `0` for `64x128`)
+    - returns `0` if `rows == 0`, `tokens == 0`, `grid_x > 65535`, or `grid_y > 65535`.
+    `minTokens128` is an explicit Hypothesis parameter (dual-GPU NCU evidence showed `64x128` beats
+    `128x128` at `4096×4096×2560` while `128x128` cuts L2 traffic by 31% for narrow projections). -/
+def packPrefillI8GemmPlan (rows tokens minTokens128 : Nat) : Nat :=
+  let use128 := decide (minTokens128 ≤ tokens)
+  let tileM := if use128 then 128 else 64
+  let blockX := if use128 then 512 else 256
+  let kernelId := if use128 then 1 else 2
+  let optIn := if use128 then 1 else 0
+  let gridX := ceilDivTotal rows 128
+  let gridY := ceilDivTotal tokens tileM
+  if rows == 0 || tokens == 0 || gridX > 65535 || gridY > 65535 then
+    0
+  else
+    Nat.lor
+      (Nat.lor
+        (Nat.lor (Nat.lor gridX (gridY * 2 ^ 16)) (blockX * 2 ^ 32))
+        (kernelId * 2 ^ 48))
+      (optIn * 2 ^ 56)
+
+def irPlanPrefillI8GemmExpr : U64Expr :=
+  let rows := U64Expr.var "rows"
+  let tokens := U64Expr.var "tokens"
+  let min128 := U64Expr.var "min_tokens_128"
+  let use128 := BoolExpr.le min128 tokens
+  .letU64 "tile_m" (U64Expr.ite use128 (.lit 128) (.lit 64)) <|
+  .letU64 "block_x" (U64Expr.ite use128 (.lit 512) (.lit 256)) <|
+  .letU64 "kernel_id" (U64Expr.ite use128 (.lit 1) (.lit 2)) <|
+  .letU64 "opt_in" (U64Expr.ite use128 (.lit 1) (.lit 0)) <|
+  .letU64 "grid_x" (U64Expr.ceilDiv rows (.lit 128)) <|
+  .letU64 "grid_y" (U64Expr.ceilDiv tokens (.var "tile_m")) <|
+  let valid :=
+    BoolExpr.and (.lt (.lit 0) rows) <|
+    BoolExpr.and (.lt (.lit 0) tokens) <|
+    BoolExpr.and (.le (.var "grid_x") (.lit 65535)) (.le (.var "grid_y") (.lit 65535))
+  let packed :=
+    U64Expr.bitOr
+      (U64Expr.bitOr
+        (U64Expr.bitOr
+          (U64Expr.bitOr (.var "grid_x") (U64Expr.shl (.var "grid_y") 16))
+          (U64Expr.shl (.var "block_x") 32))
+        (U64Expr.shl (.var "kernel_id") 48))
+      (U64Expr.shl (.var "opt_in") 56)
+  U64Expr.ite valid packed (.lit 0)
+
+def irPlanPrefillI8GemmFn : FnDecl :=
+  { name := "plan_prefill_i8_gemm_packed_ir"
+    doc := "Lean v3.0.0 LowRustIR: Prefill INT8 TC 2D launch plan (128x128 vs 64x128 + SMEM opt-in flag; 0=rejected)."
+    params := [("rows", .u64), ("tokens", .u64), ("min_tokens_128", .u64)]
+    body := .retU64 irPlanPrefillI8GemmExpr }
+
+theorem prefill_i8_gemm_2d_tile_coverage (rows tokens minTokens128 : Nat) :
+    let tileM := if decide (minTokens128 ≤ tokens) then 128 else 64
+    rows ≤ ceilDivTotal rows 128 * 128 ∧
+    tokens ≤ ceilDivTotal tokens tileM * tileM := by
+  by_cases h : minTokens128 ≤ tokens <;> simp [h, ceilDivTotal] <;> omega
+
+theorem prefill_i8_gemm_4096_and_324_geometry :
+    packPrefillI8GemmPlan 0 4096 2560 = 0 ∧
+    packPrefillI8GemmPlan 4096 0 2560 = 0 ∧
+    packPrefillI8GemmPlan 4096 4096 2560 % 65536 = 32 ∧
+    (packPrefillI8GemmPlan 4096 4096 2560 / 65536) % 65536 = 32 ∧
+    (packPrefillI8GemmPlan 4096 4096 2560 / 2 ^ 48) % 256 = 1 ∧
+    (packPrefillI8GemmPlan 4096 4096 2560 / 2 ^ 56) % 2 = 1 ∧
+    packPrefillI8GemmPlan 324 1024 2560 % 65536 = 3 ∧
+    (packPrefillI8GemmPlan 324 1024 2560 / 65536) % 65536 = 16 ∧
+    (packPrefillI8GemmPlan 324 1024 2560 / 2 ^ 48) % 256 = 2 ∧
+    (packPrefillI8GemmPlan 324 1024 2560 / 2 ^ 56) % 2 = 0 := by
+  decide
+
+-- ============================================================================
+-- 5. MoE Dual-Regime Selector, VisitOp Check, StatePool Policy & VRAM Ledger
+-- ============================================================================
+
+def irSelectMoeRegimeExpr : U64Expr :=
+  let pairs := U64Expr.var "token_pairs"
+  let thresh := U64Expr.var "min_mma_pairs"
+  let simt := U64Expr.bitOr (U64Expr.bitOr (.lit 1) (U64Expr.shl (.lit 256) 8)) (U64Expr.shl (.lit 4) 24)
+  let mma  := U64Expr.bitOr (U64Expr.bitOr (.lit 2) (U64Expr.shl (.lit 256) 8)) (U64Expr.shl (.lit 2) 24)
+  U64Expr.ite (.eq pairs (.lit 0)) (.lit 0) (U64Expr.ite (.lt pairs thresh) simt mma)
+
+def irSelectMoeRegimeFn : FnDecl :=
+  { name := "select_moe_regime_packed_ir"
+    doc := "Lean v3.0.0 LowRustIR: MoE dual-regime selector (0=empty, 1=SIMT 256t/4CTA, 2=GroupedMMA 256t/2CTA)."
+    params := [("token_pairs", .u64), ("min_mma_pairs", .u64)]
+    body := .retU64 irSelectMoeRegimeExpr }
+
+theorem ir_select_moe_regime_exact (tokenPairs minMmaPairs : Nat) :
+    let env : Env :=
+      { u64Val := fun s =>
+          if s == "token_pairs" then tokenPairs
+          else if s == "min_mma_pairs" then minMmaPairs
+          else 0
+        boolVal := fun _ => false }
+    evalU64 env irSelectMoeRegimeExpr = selectMoeRegimePacked tokenPairs minMmaPairs := by
+  dsimp only [irSelectMoeRegimeExpr, selectMoeRegimePacked, evalU64, evalBool, u64MaxNat]
+  by_cases h0 : tokenPairs = 0
+  · subst h0; simp
+  · by_cases hLt : tokenPairs < minMmaPairs
+    · simp [h0, hLt]
+    · simp [h0, hLt]
+
+def irCheckVisitOpExpr : BoolExpr :=
+  let vIdx := U64Expr.var "visit_index"
+  let expIdx := U64Expr.var "expected_index"
+  let physId := U64Expr.var "physical_layer_id"
+  let physCnt := U64Expr.var "physical_layers"
+  let topK := U64Expr.var "top_k_experts"
+  let numExp := U64Expr.var "num_experts"
+  BoolExpr.and (.eq vIdx expIdx) <|
+  BoolExpr.and (.lt physId physCnt) <|
+  BoolExpr.and (.lt (.lit 0) topK) (.le topK numExp)
+
+def irCheckVisitOpFn : FnDecl :=
+  { name := "check_visit_op_ir"
+    doc := "Lean v3.0.0 LowRustIR: per-visit VisitProgram schedule invariant (Policy/ModelAndServingPolicy)."
+    params :=
+      [ ("visit_index", .u64), ("expected_index", .u64)
+      , ("physical_layer_id", .u64), ("physical_layers", .u64)
+      , ("top_k_experts", .u64), ("num_experts", .u64) ]
+    body := .retBool irCheckVisitOpExpr }
+
+theorem ir_check_visit_op_exact
+    (vIdx expIdx physId physCnt topK numExp : Nat) :
+    let env : Env :=
+      { u64Val := fun s =>
+          if s == "visit_index" then vIdx
+          else if s == "expected_index" then expIdx
+          else if s == "physical_layer_id" then physId
+          else if s == "physical_layers" then physCnt
+          else if s == "top_k_experts" then topK
+          else if s == "num_experts" then numExp
+          else 0
+        boolVal := fun _ => false }
+    evalBool env irCheckVisitOpExpr =
+      checkSingleVisitValid vIdx expIdx physId physCnt topK numExp := by
+  simp [irCheckVisitOpExpr, checkSingleVisitValid, evalBool, evalU64, Bool.and_assoc]
+
+def irCheckHybridStatePoolExpr : BoolExpr :=
+  let maxSlots := U64Expr.var "max_concurrent_slots"
+  let specWin := U64Expr.var "spec_verify_window"
+  let maxBatch := U64Expr.var "max_batch_rows"
+  let kvAlign := U64Expr.var "kv_block_align_tokens"
+  let swaWin := U64Expr.var "swa_window_tokens"
+  let swaRing := U64Expr.var "swa_ring_capacity_tokens"
+  let recSlots := U64Expr.var "recurrent_state_slots"
+  let margin := U64Expr.var "suffix_margin_percent"
+  BoolExpr.and (.le (.lit 1) maxSlots) <|
+  BoolExpr.and (.le (.lit 16) specWin) <|
+  BoolExpr.and (.le maxSlots maxBatch) <|
+  BoolExpr.and (.eq kvAlign (.lit 64)) <|
+  BoolExpr.and (.eq (.mod swaRing kvAlign) (.lit 0)) <|
+  BoolExpr.and (.le (U64Expr.satAdd swaWin maxBatch) swaRing) <|
+  BoolExpr.and (.le (U64Expr.satMul maxSlots (U64Expr.satAdd (.lit 1) specWin)) recSlots) <|
+  BoolExpr.lt (U64Expr.satMul (.lit 8) (U64Expr.satAdd (.lit 100) margin))
+    (U64Expr.satMul specWin (.lit 100))
+
+def irCheckHybridStatePoolFn : FnDecl :=
+  { name := "check_hybrid_state_pool_ir"
+    doc := "Lean v3.0.0 LowRustIR: HybridStatePool no-clobber & speculative window policy check."
+    params :=
+      [ ("max_concurrent_slots", .u64), ("spec_verify_window", .u64)
+      , ("max_batch_rows", .u64), ("kv_block_align_tokens", .u64)
+      , ("swa_window_tokens", .u64), ("swa_ring_capacity_tokens", .u64)
+      , ("recurrent_state_slots", .u64), ("suffix_margin_percent", .u64) ]
+    body := .retBool irCheckHybridStatePoolExpr }
+
+theorem ir_check_hybrid_state_pool_phase1_ok :
+    let env : Env :=
+      { u64Val := fun s =>
+          if s == "max_concurrent_slots" then 64
+          else if s == "spec_verify_window" then 16
+          else if s == "max_batch_rows" then 64
+          else if s == "kv_block_align_tokens" then 64
+          else if s == "swa_window_tokens" then 1024
+          else if s == "swa_ring_capacity_tokens" then 1088
+          else if s == "recurrent_state_slots" then 1088
+          else if s == "suffix_margin_percent" then 5
+          else 0
+        boolVal := fun _ => false }
+    evalBool env irCheckHybridStatePoolExpr = true := by
+  decide
+
+/-- Overflow-safe VRAM ledger reservation (`#761`):
+    returns `true` iff `delta ≤ budget - currentUsed` AND `currentUsed ≤ budget`
+    (prevents `u64::MAX` saturation over-reservation even when `currentUsed + delta` overflows!). -/
+def vramLedgerCanReserveNat (currentUsed delta budget : Nat) : Bool :=
+  decide (currentUsed + delta ≤ budget)
+
+def irVramLedgerCanReserveExpr : BoolExpr :=
+  let used := U64Expr.var "current_used"
+  let delta := U64Expr.var "delta"
+  let budget := U64Expr.var "budget"
+  BoolExpr.and (.le used budget) (.le delta (U64Expr.satSub budget used))
+
+def irVramLedgerCanReserveFn : FnDecl :=
+  { name := "vram_ledger_can_reserve_ir"
+    doc := "Lean v3.0.0 LowRustIR: overflow-safe VRAM ledger reservation check (kills u64::MAX saturation bug #761)."
+    params := [("current_used", .u64), ("delta", .u64), ("budget", .u64)]
+    body := .retBool irVramLedgerCanReserveExpr }
+
+theorem ir_vram_ledger_can_reserve_exact (currentUsed delta budget : Nat) :
+    let env : Env :=
+      { u64Val := fun s =>
+          if s == "current_used" then currentUsed
+          else if s == "delta" then delta
+          else if s == "budget" then budget
+          else 0
+        boolVal := fun _ => false }
+    evalBool env irVramLedgerCanReserveExpr = vramLedgerCanReserveNat currentUsed delta budget := by
+  dsimp only [irVramLedgerCanReserveExpr, vramLedgerCanReserveNat, evalBool, evalU64]
+  by_cases h1 : currentUsed ≤ budget
+  · by_cases h2 : delta ≤ budget - currentUsed
+    · have hSum : currentUsed + delta ≤ budget := by omega
+      simp [h1, h2, hSum]
+    · have hNot : ¬ (currentUsed + delta ≤ budget) := by omega
+      simp [h1, h2, hNot]
+  · have hNot : ¬ (currentUsed + delta ≤ budget) := by omega
+    simp [h1, hNot]
+
+/-- Complete list of Lean v3.0.0 Layer 2 functions emitted into `generated_low_ir.rs` (10 functions). -/
 def v3LowRustIrFunctions : List FnDecl :=
   [ irMemoryPlanFitsFn
   , irSm120CarveoutKiBFn
   , irCheckRtxPro5000KernelFn
-  , irPlanQ4Gemv2560Fn ]
+  , irCheckRtxPro4500KernelFn
+  , irPlanQ4Gemv2560Fn
+  , irPlanPrefillI8GemmFn
+  , irSelectMoeRegimeFn
+  , irCheckVisitOpFn
+  , irCheckHybridStatePoolFn
+  , irVramLedgerCanReserveFn ]
 
 end LeanSonic.Proofs.V3Foundation

@@ -1005,25 +1005,31 @@ impl Qwen38GpuEngine {
                             x_i8, x_sc, wi_all, ws_all, low, inj_out, count, nr, nc, stride, post,
                             x_sc_st, w_sc_st
                         ];
-                        if batch >= 2560 {
-                            self.launch_kern_smem(
+                        let plan =
+                            plan_prefill_i8_gemm_verified(total_rows as u64, batch as u64, 2560)?;
+                        match plan.kernel_id {
+                            PREFILL_I8_GEMM_KERNEL_128 => self.launch_kern_smem(
                                 stream,
                                 gk.prefill_i8_gemm128,
-                                (3, (batch as u32).div_ceil(128)),
-                                512,
-                                52_224,
+                                (plan.grid_x, plan.grid_y),
+                                plan.block_x,
+                                plan.dynamic_smem_bytes,
                                 &mut g_args,
                                 "q38_prefill_i8_gemm_128",
-                            )?;
-                        } else {
-                            self.launch_kern(
+                            )?,
+                            PREFILL_I8_GEMM_KERNEL_64X128 => self.launch_kern(
                                 stream,
                                 gk.prefill_i8_gemm64x128,
-                                (3, (batch as u32).div_ceil(64)),
-                                256,
+                                (plan.grid_x, plan.grid_y),
+                                plan.block_x,
                                 &mut g_args,
                                 "q38_prefill_i8_gemm_64x128",
-                            )?;
+                            )?,
+                            other => {
+                                return Err(format!(
+                                    "Lean LowRustIR returned unknown Prefill INT8 kernel_id={other}"
+                                ))
+                            }
                         }
                     } else if weight_cap_bytes >= total_rows * Q38_HC_D * 2 {
                         self.unpack_weight_slice(
@@ -1142,25 +1148,31 @@ impl Qwen38GpuEngine {
                             x_i8, x_sc, wi_all, ws_all, low, inj_out, count, nr, nc, stride, post,
                             x_sc_st, w_sc_st
                         ];
-                        if batch >= 2560 {
-                            self.launch_kern_smem(
+                        let plan =
+                            plan_prefill_i8_gemm_verified(total_rows as u64, batch as u64, 2560)?;
+                        match plan.kernel_id {
+                            PREFILL_I8_GEMM_KERNEL_128 => self.launch_kern_smem(
                                 stream,
                                 gk.prefill_i8_gemm128,
-                                (3, (batch as u32).div_ceil(128)),
-                                512,
-                                52_224,
+                                (plan.grid_x, plan.grid_y),
+                                plan.block_x,
+                                plan.dynamic_smem_bytes,
                                 &mut g_args,
                                 "q38_prefill_i8_gemm_128",
-                            )?;
-                        } else {
-                            self.launch_kern(
+                            )?,
+                            PREFILL_I8_GEMM_KERNEL_64X128 => self.launch_kern(
                                 stream,
                                 gk.prefill_i8_gemm64x128,
-                                (3, (batch as u32).div_ceil(64)),
-                                256,
+                                (plan.grid_x, plan.grid_y),
+                                plan.block_x,
                                 &mut g_args,
                                 "q38_prefill_i8_gemm_64x128",
-                            )?;
+                            )?,
+                            other => {
+                                return Err(format!(
+                                    "Lean LowRustIR returned unknown Prefill INT8 kernel_id={other}"
+                                ))
+                            }
                         }
                     } else if weight_cap_bytes >= total_rows * Q38_HC_D * 2 {
                         self.unpack_weight_slice(
@@ -1388,5 +1400,81 @@ mod tests {
         assert_eq!(engine.current_pos(), position);
         assert_eq!(engine.read_last_logits()?, logits);
         Ok(())
+    }
+}
+
+/// Lean v3.0.0 Layer 2 (`LowRustIR`) kernel IDs for Prefill INT8 Tensor Core GEMM.
+pub const PREFILL_I8_GEMM_KERNEL_128: u8 = 1;
+pub const PREFILL_I8_GEMM_KERNEL_64X128: u8 = 2;
+
+/// Co-determined 2D launch plan decoded from `crate::generated_low_ir::plan_prefill_i8_gemm_packed_ir`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrefillI8GemmPlan {
+    pub kernel_id: u8,
+    pub grid_x: u32,
+    pub grid_y: u32,
+    pub block_x: u32,
+    pub dynamic_smem_bytes: u32,
+    pub needs_smem_optin: bool,
+}
+
+/// Decode and validate a Prefill INT8 Tensor Core 2D launch plan directly from Lean `LowRustIR`.
+#[inline]
+pub fn plan_prefill_i8_gemm_verified(
+    rows: u64,
+    tokens: u64,
+    min_tokens_128: u64,
+) -> Result<PrefillI8GemmPlan, String> {
+    let raw = crate::generated_low_ir::plan_prefill_i8_gemm_packed_ir(rows, tokens, min_tokens_128);
+    if raw == 0 {
+        return Err(format!(
+            "Lean LowRustIR rejected Prefill INT8 GEMM launch for rows={rows}, tokens={tokens}, min_tokens_128={min_tokens_128}"
+        ));
+    }
+    let needs_optin = ((raw >> 56) & 1) != 0;
+    Ok(PrefillI8GemmPlan {
+        grid_x: (raw & 0xFFFF) as u32,
+        grid_y: ((raw >> 16) & 0xFFFF) as u32,
+        block_x: ((raw >> 32) & 0xFFFF) as u32,
+        kernel_id: ((raw >> 48) & 0xFF) as u8,
+        dynamic_smem_bytes: if needs_optin { 52_224 } else { 0 },
+        needs_smem_optin: needs_optin,
+    })
+}
+
+#[cfg(test)]
+mod v3_prefill_i8_plan_tests {
+    use super::*;
+
+    #[test]
+    fn lean_low_ir_plans_prefill_i8_tc_2d_and_enforces_grid_y_guard() {
+        let p128 = plan_prefill_i8_gemm_verified(324, 4096, 2560).expect("324x4096 128x128 ok");
+        assert_eq!(
+            p128,
+            PrefillI8GemmPlan {
+                kernel_id: PREFILL_I8_GEMM_KERNEL_128,
+                grid_x: 3,
+                grid_y: 32,
+                block_x: 512,
+                dynamic_smem_bytes: 52_224,
+                needs_smem_optin: true,
+            }
+        );
+        let p64 = plan_prefill_i8_gemm_verified(324, 1024, 2560).expect("324x1024 64x128 ok");
+        assert_eq!(
+            p64,
+            PrefillI8GemmPlan {
+                kernel_id: PREFILL_I8_GEMM_KERNEL_64X128,
+                grid_x: 3,
+                grid_y: 16,
+                block_x: 256,
+                dynamic_smem_bytes: 0,
+                needs_smem_optin: false,
+            }
+        );
+        // Red controls: 0 rows, 0 tokens, grid_y > 65535 overflow all rejected
+        assert!(plan_prefill_i8_gemm_verified(0, 4096, 2560).is_err());
+        assert!(plan_prefill_i8_gemm_verified(324, 0, 2560).is_err());
+        assert!(plan_prefill_i8_gemm_verified(324, 65_535 * 128 + 1, 2560).is_err());
     }
 }

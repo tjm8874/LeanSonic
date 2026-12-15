@@ -25,10 +25,58 @@ pub const fn check_rtx_pro_5000_kernel_ir(threads_per_cta: u64, raw_regs: u64, u
     ({ let user_plus_pad: u64 = (user_smem).saturating_add(align_pad); ({ let total_smem: u64 = (ctas_per_sm).saturating_mul(((user_smem).saturating_add(align_pad)).saturating_add(1024u64)); ({ let carveout: u64 = (if ((total_smem) == (0u64)) { 0u64 } else { (if ((total_smem) <= (8192u64)) { 8u64 } else { (if ((total_smem) <= (16384u64)) { 16u64 } else { (if ((total_smem) <= (32768u64)) { 32u64 } else { (if ((total_smem) <= (65536u64)) { 64u64 } else { (if ((total_smem) <= (102400u64)) { 100u64 } else { 129u64 }) }) }) }) }) }); ({ let warps_per_cta: u64 = (match (threads_per_cta).checked_div(32u64) { Some(v) => v, None => 0u64 }); ({ let total_warps: u64 = (warps_per_cta).saturating_mul(ctas_per_sm); ({ let aligned_regs: u64 = (({ let _d = 8u64; if _d == 0u64 { 0u64 } else { (raw_regs).div_ceil(_d) } })).saturating_mul(8u64); ({ let total_regs: u64 = ((threads_per_cta).saturating_mul(aligned_regs)).saturating_mul(ctas_per_sm); (((0u64) < (threads_per_cta)) && ((((match (threads_per_cta).checked_rem(32u64) { Some(v) => v, None => 0u64 })) == (0u64)) && (((threads_per_cta) <= (1024u64)) && (((0u64) < (ctas_per_sm)) && (((ctas_per_sm) <= (24u64)) && (((1u64) <= (cluster_ctas)) && (((cluster_ctas) <= (2u64)) && (((raw_regs) <= (255u64)) && (((user_plus_pad) <= (101376u64)) && (((total_warps) <= (48u64)) && (((total_regs) <= (65536u64)) && (((carveout) <= (128u64)) && ((min_l1_kib) <= ((128u64).saturating_sub(carveout))))))))))))))) }) }) }) }) }) }) })
 }
 
+/// Lean v3.0.0 LowRustIR: RTX PRO 4500 (cc 12.0, Driver 13020, 82 SMs) kernel check with 24 CTA/SM ceiling.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn check_rtx_pro_4500_kernel_ir(threads_per_cta: u64, raw_regs: u64, user_smem: u64, align_pad: u64, ctas_per_sm: u64, cluster_ctas: u64, min_l1_kib: u64) -> bool {
+    ({ let user_plus_pad: u64 = (user_smem).saturating_add(align_pad); ({ let total_smem: u64 = (ctas_per_sm).saturating_mul(((user_smem).saturating_add(align_pad)).saturating_add(1024u64)); ({ let carveout: u64 = (if ((total_smem) == (0u64)) { 0u64 } else { (if ((total_smem) <= (8192u64)) { 8u64 } else { (if ((total_smem) <= (16384u64)) { 16u64 } else { (if ((total_smem) <= (32768u64)) { 32u64 } else { (if ((total_smem) <= (65536u64)) { 64u64 } else { (if ((total_smem) <= (102400u64)) { 100u64 } else { 129u64 }) }) }) }) }) }); ({ let warps_per_cta: u64 = (match (threads_per_cta).checked_div(32u64) { Some(v) => v, None => 0u64 }); ({ let total_warps: u64 = (warps_per_cta).saturating_mul(ctas_per_sm); ({ let aligned_regs: u64 = (({ let _d = 8u64; if _d == 0u64 { 0u64 } else { (raw_regs).div_ceil(_d) } })).saturating_mul(8u64); ({ let total_regs: u64 = ((threads_per_cta).saturating_mul(aligned_regs)).saturating_mul(ctas_per_sm); (((0u64) < (threads_per_cta)) && ((((match (threads_per_cta).checked_rem(32u64) { Some(v) => v, None => 0u64 })) == (0u64)) && (((threads_per_cta) <= (1024u64)) && (((0u64) < (ctas_per_sm)) && (((ctas_per_sm) <= (24u64)) && (((1u64) <= (cluster_ctas)) && (((cluster_ctas) <= (2u64)) && (((raw_regs) <= (255u64)) && (((user_plus_pad) <= (101376u64)) && (((total_warps) <= (48u64)) && (((total_regs) <= (65536u64)) && (((carveout) <= (128u64)) && ((min_l1_kib) <= ((128u64).saturating_sub(carveout))))))))))))))) }) }) }) }) }) }) })
+}
+
 /// Lean v3.0.0 LowRustIR: Q4 GEMV (cols=2560) packed launch plan (0=rejected).
 #[inline]
 #[rustfmt::skip]
 #[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
 pub const fn plan_q4_gemv_2560_packed_ir(rows: u64, has_r2: bool) -> u64 {
     ({ let rows_per_cta: u64 = (if has_r2 { 16u64 } else { 8u64 }); ({ let kernel_id: u64 = (if has_r2 { 1u64 } else { 2u64 }); ({ let grid_x: u64 = ({ let _d = rows_per_cta; if _d == 0u64 { 0u64 } else { (rows).div_ceil(_d) } }); (if (((0u64) < (rows)) && ((grid_x) <= (65535u64))) { ((((((grid_x) | (((256u64) << 16u32)))) | (((11520u64) << 32u32)))) | (((kernel_id) << 48u32))) } else { 0u64 }) }) }) })
+}
+
+/// Lean v3.0.0 LowRustIR: Prefill INT8 TC 2D launch plan (128x128 vs 64x128 + SMEM opt-in flag; 0=rejected).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn plan_prefill_i8_gemm_packed_ir(rows: u64, tokens: u64, min_tokens_128: u64) -> u64 {
+    ({ let tile_m: u64 = (if ((min_tokens_128) <= (tokens)) { 128u64 } else { 64u64 }); ({ let block_x: u64 = (if ((min_tokens_128) <= (tokens)) { 512u64 } else { 256u64 }); ({ let kernel_id: u64 = (if ((min_tokens_128) <= (tokens)) { 1u64 } else { 2u64 }); ({ let opt_in: u64 = (if ((min_tokens_128) <= (tokens)) { 1u64 } else { 0u64 }); ({ let grid_x: u64 = ({ let _d = 128u64; if _d == 0u64 { 0u64 } else { (rows).div_ceil(_d) } }); ({ let grid_y: u64 = ({ let _d = tile_m; if _d == 0u64 { 0u64 } else { (tokens).div_ceil(_d) } }); (if (((0u64) < (rows)) && (((0u64) < (tokens)) && (((grid_x) <= (65535u64)) && ((grid_y) <= (65535u64))))) { ((((((((grid_x) | (((grid_y) << 16u32)))) | (((block_x) << 32u32)))) | (((kernel_id) << 48u32)))) | (((opt_in) << 56u32))) } else { 0u64 }) }) }) }) }) }) })
+}
+
+/// Lean v3.0.0 LowRustIR: MoE dual-regime selector (0=empty, 1=SIMT 256t/4CTA, 2=GroupedMMA 256t/2CTA).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn select_moe_regime_packed_ir(token_pairs: u64, min_mma_pairs: u64) -> u64 {
+    (if ((token_pairs) == (0u64)) { 0u64 } else { (if ((token_pairs) < (min_mma_pairs)) { ((((1u64) | (((256u64) << 8u32)))) | (((4u64) << 24u32))) } else { ((((2u64) | (((256u64) << 8u32)))) | (((2u64) << 24u32))) }) })
+}
+
+/// Lean v3.0.0 LowRustIR: per-visit VisitProgram schedule invariant (Policy/ModelAndServingPolicy).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn check_visit_op_ir(visit_index: u64, expected_index: u64, physical_layer_id: u64, physical_layers: u64, top_k_experts: u64, num_experts: u64) -> bool {
+    (((visit_index) == (expected_index)) && (((physical_layer_id) < (physical_layers)) && (((0u64) < (top_k_experts)) && ((top_k_experts) <= (num_experts)))))
+}
+
+/// Lean v3.0.0 LowRustIR: HybridStatePool no-clobber & speculative window policy check.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn check_hybrid_state_pool_ir(max_concurrent_slots: u64, spec_verify_window: u64, max_batch_rows: u64, kv_block_align_tokens: u64, swa_window_tokens: u64, swa_ring_capacity_tokens: u64, recurrent_state_slots: u64, suffix_margin_percent: u64) -> bool {
+    (((1u64) <= (max_concurrent_slots)) && (((16u64) <= (spec_verify_window)) && (((max_concurrent_slots) <= (max_batch_rows)) && (((kv_block_align_tokens) == (64u64)) && ((((match (swa_ring_capacity_tokens).checked_rem(kv_block_align_tokens) { Some(v) => v, None => 0u64 })) == (0u64)) && ((((swa_window_tokens).saturating_add(max_batch_rows)) <= (swa_ring_capacity_tokens)) && ((((max_concurrent_slots).saturating_mul((1u64).saturating_add(spec_verify_window))) <= (recurrent_state_slots)) && (((8u64).saturating_mul((100u64).saturating_add(suffix_margin_percent))) < ((spec_verify_window).saturating_mul(100u64))))))))))
+}
+
+/// Lean v3.0.0 LowRustIR: overflow-safe VRAM ledger reservation check (kills u64::MAX saturation bug #761).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn vram_ledger_can_reserve_ir(current_used: u64, delta: u64, budget: u64) -> bool {
+    (((current_used) <= (budget)) && ((delta) <= ((budget).saturating_sub(current_used))))
 }

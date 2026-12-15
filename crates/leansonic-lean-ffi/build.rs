@@ -15,9 +15,12 @@ fn run_checked(cmd: &mut Command, label: &str) {
 
 fn main() {
     println!("cargo:rerun-if-changed=csrc/lean_v3_init.c");
+    println!("cargo:rerun-if-changed=../../spec/LeanSonic/Axioms.lean");
     println!("cargo:rerun-if-changed=../../spec/LeanSonic/Core/HardwareAxioms.lean");
+    println!("cargo:rerun-if-changed=../../spec/LeanSonic/Core/MathAndIsa.lean");
     println!("cargo:rerun-if-changed=../../spec/LeanSonic/Core/Hypotheses.lean");
     println!("cargo:rerun-if-changed=../../spec/LeanSonic/Core/LowRustIR.lean");
+    println!("cargo:rerun-if-changed=../../spec/LeanSonic/Policy/ModelAndServingPolicy.lean");
     println!("cargo:rerun-if-changed=../../spec/LeanSonic/Proofs/V3Foundation.lean");
     println!("cargo:rerun-if-changed=../../spec/LeanSonic/Export/PlanFfi.lean");
 
@@ -52,9 +55,15 @@ fn main() {
 
         let ir_dir = spec_dir.join(".lake/build/ir/LeanSonic");
         let c_sources = [
+            ("Axioms", ir_dir.join("Axioms.c")),
             ("HardwareAxioms", ir_dir.join("Core/HardwareAxioms.c")),
+            ("MathAndIsa", ir_dir.join("Core/MathAndIsa.c")),
             ("Hypotheses", ir_dir.join("Core/Hypotheses.c")),
             ("LowRustIR", ir_dir.join("Core/LowRustIR.c")),
+            (
+                "ModelAndServingPolicy",
+                ir_dir.join("Policy/ModelAndServingPolicy.c"),
+            ),
             ("V3Foundation", ir_dir.join("Proofs/V3Foundation.c")),
             ("PlanFfi", ir_dir.join("Export/PlanFfi.c")),
             ("lean_v3_init", manifest_dir.join("csrc/lean_v3_init.c")),
