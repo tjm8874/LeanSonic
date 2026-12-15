@@ -166,6 +166,7 @@ mutual
     | .eq a b => s!"(({emitU64 a}) == ({emitU64 b}))"
     | .and a b => s!"({emitBool a} && {emitBool b})"
     | .or a b => s!"({emitBool a} || {emitBool b})"
+    | .not (.eq a b) => s!"(({emitU64 a}) != ({emitU64 b}))"
     | .not a => s!"(!({emitBool a}))"
     | .letU64 name rhs body => s!"(\{ let {name}: u64 = {emitU64 rhs}; {emitBool body} })"
     | .ite c t f => s!"(if {emitBool c} \{ {emitBool t} } else \{ {emitBool f} })"

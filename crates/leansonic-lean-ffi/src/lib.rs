@@ -135,6 +135,33 @@ extern "C" {
         min_wide_c: u64,
     ) -> u64;
     fn leansonic_v3_plan_q4_gdn_wy_scan_v310(sm_count: u64) -> u64;
+    fn leansonic_v3_kernel_lower_bound_ns_v320(
+        bytes_moved: u64,
+        flops: u64,
+        bw_mbps: u64,
+        tc_gflops: u64,
+        fixed_launch_ns: u64,
+    ) -> u64;
+    fn leansonic_v3_eval_perf_verdict_v320(
+        measured_ns: u64,
+        lb_ns: u64,
+        e2e_total_ns: u64,
+        sol_thresh_bps: u64,
+        amdahl_floor_bps: u64,
+        grid_ctas: u64,
+        ctas_per_sm: u64,
+        sm_count: u64,
+        flags: u64,
+    ) -> u64;
+    fn leansonic_v3_plan_q4_bq_multi4_v320(
+        tot_rows: u64,
+        cols: u64,
+        b: u64,
+        xq_non_null: u64,
+        fmt: u64,
+        rows_aligned8: u64,
+        sm_count: u64,
+    ) -> u64;
 }
 
 /// Initialize the statically-linked Lean 4.36.0 runtime once (no-op when `lean-ffi` is disabled).
@@ -790,6 +817,122 @@ pub fn plan_q4_gdn_wy_scan_v310_packed_layer1(sm_count: u64) -> u64 {
     #[cfg(not(feature = "lean-ffi"))]
     {
         leansonic_core::generated_low_ir::plan_q4_gdn_wy_scan_v310_packed_ir(sm_count)
+    }
+}
+
+pub fn kernel_lower_bound_ns_v320_layer1(
+    bytes_moved: u64,
+    flops: u64,
+    bw_mbps: u64,
+    tc_gflops: u64,
+    fixed_launch_ns: u64,
+) -> u64 {
+    #[cfg(feature = "lean-ffi")]
+    {
+        init_lean_runtime().expect("Lean 4 runtime init");
+        unsafe {
+            leansonic_v3_kernel_lower_bound_ns_v320(
+                bytes_moved,
+                flops,
+                bw_mbps,
+                tc_gflops,
+                fixed_launch_ns,
+            )
+        }
+    }
+    #[cfg(not(feature = "lean-ffi"))]
+    {
+        leansonic_core::generated_low_ir::kernel_lower_bound_ns_v320_ir(
+            bytes_moved,
+            flops,
+            bw_mbps,
+            tc_gflops,
+            fixed_launch_ns,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn eval_perf_verdict_v320_packed_layer1(
+    measured_ns: u64,
+    lb_ns: u64,
+    e2e_total_ns: u64,
+    sol_thresh_bps: u64,
+    amdahl_floor_bps: u64,
+    grid_ctas: u64,
+    ctas_per_sm: u64,
+    sm_count: u64,
+    flags: u64,
+) -> u64 {
+    #[cfg(feature = "lean-ffi")]
+    {
+        init_lean_runtime().expect("Lean 4 runtime init");
+        unsafe {
+            leansonic_v3_eval_perf_verdict_v320(
+                measured_ns,
+                lb_ns,
+                e2e_total_ns,
+                sol_thresh_bps,
+                amdahl_floor_bps,
+                grid_ctas,
+                ctas_per_sm,
+                sm_count,
+                flags,
+            )
+        }
+    }
+    #[cfg(not(feature = "lean-ffi"))]
+    {
+        leansonic_core::generated_low_ir::eval_perf_verdict_v320_packed_ir(
+            measured_ns,
+            lb_ns,
+            e2e_total_ns,
+            sol_thresh_bps,
+            amdahl_floor_bps,
+            grid_ctas,
+            ctas_per_sm,
+            sm_count,
+            flags,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn plan_q4_bq_multi4_v320_packed_layer1(
+    tot_rows: u64,
+    cols: u64,
+    b: u64,
+    xq_non_null: u64,
+    fmt: u64,
+    rows_aligned8: u64,
+    sm_count: u64,
+) -> u64 {
+    #[cfg(feature = "lean-ffi")]
+    {
+        init_lean_runtime().expect("Lean 4 runtime init");
+        unsafe {
+            leansonic_v3_plan_q4_bq_multi4_v320(
+                tot_rows,
+                cols,
+                b,
+                xq_non_null,
+                fmt,
+                rows_aligned8,
+                sm_count,
+            )
+        }
+    }
+    #[cfg(not(feature = "lean-ffi"))]
+    {
+        leansonic_core::generated_low_ir::plan_q4_bq_multi4_v320_packed_ir(
+            tot_rows,
+            cols,
+            b,
+            xq_non_null,
+            fmt,
+            rows_aligned8,
+            sm_count,
+        )
     }
 }
 
@@ -1646,6 +1789,91 @@ mod tests {
             assert_eq!(p & 0xFFFF, 96);
             assert_eq!((p >> 16) & 0xFFFF, 192);
             assert_eq!((p >> 32) & 0xFF, 0);
+        }
+
+        // 6. v3.2.0 (`Core/PerfBound.lean`): Layer 1 (Lean 4 FFI) == Layer 2 (LowRustIR) parity
+        //    for Roofline lower-bound floor and deterministic SOL Stop-Certificate / Attack Classifier
+        use leansonic_core::generated_low_ir::{
+            eval_perf_verdict_v320_packed_ir, kernel_lower_bound_ns_v320_ir,
+        };
+        for &(bytes, flops, bw, tc, launch) in &[
+            (0u64, 0u64, 1_117_200u64, 360_000u64, 6600u64),
+            (26_444_160, 0, 1_117_200, 360_000, 6600),
+            (100_000_000, 116_500_000_000_000, 1_117_200, 360_000, 6600),
+            (500_000_000, 0, 741_200, 265_000, 6600),
+            (1_000_000, 1_000_000, 0, 0, 6600),
+        ] {
+            assert_eq!(
+                kernel_lower_bound_ns_v320_layer1(bytes, flops, bw, tc, launch),
+                kernel_lower_bound_ns_v320_ir(bytes, flops, bw, tc, launch),
+                "Layer 1 == Layer 2 lower-bound mismatch for ({bytes}, {flops})"
+            );
+        }
+        let verdict_cases: [[u64; 10]; 5] = [
+            // FP8 Stream-K on RTX PRO 5000 -> STOP_CERTIFIED_SOL_SATURATED (0)
+            [
+                352_350_000,
+                323_600_000,
+                1_186_000_000,
+                9150,
+                25,
+                110,
+                1,
+                110,
+                1 << 12,
+                0,
+            ],
+            // Pre-v3.1.0 GDN WY scan on RTX PRO 4500 -> ATTACK_WAVE_QUANTIZATION (3)
+            [2_102_800, 1_250_000, 914_000_000, 9200, 5, 96, 1, 82, 1, 3],
+            // Post-v3.1.0 GDN WY scan on RTX PRO 4500 -> STOP_CERTIFIED_SOL_SATURATED (0)
+            [1_275_400, 1_250_000, 893_000_000, 9200, 5, 128, 2, 82, 1, 0],
+            // Retracted compute/stall class -> STOP_RETRACTED_CLASS (2)
+            [
+                10_000_000,
+                6_000_000,
+                100_000_000,
+                9200,
+                25,
+                110,
+                1,
+                110,
+                1 << 14,
+                2,
+            ],
+            // Amdahl negligible (< 0.25% E2E) -> STOP_AMDAHL_NEGLIGIBLE (1)
+            [100_000, 50_000, 1_000_000_000, 9200, 25, 110, 1, 110, 1, 1],
+        ];
+        for [meas, lb, e2e, sol_th, amd_fl, grid, cta_sm, sms, flags, exp_code] in verdict_cases {
+            let l1 = eval_perf_verdict_v320_packed_layer1(
+                meas, lb, e2e, sol_th, amd_fl, grid, cta_sm, sms, flags,
+            );
+            let l2 = eval_perf_verdict_v320_packed_ir(
+                meas, lb, e2e, sol_th, amd_fl, grid, cta_sm, sms, flags,
+            );
+            assert_eq!(l1, l2, "Layer 1 == Layer 2 perf verdict mismatch");
+            assert_eq!(l1 & 0xFF, exp_code, "unexpected verdict code");
+            assert_eq!((l1 >> 48) & 0xFF, u64::from(exp_code <= 2));
+        }
+
+        // 7. v3.2.0 (`plan_q4_bq_multi4_v320_packed_ir`): Layer 1 == Layer 2 parity
+        use leansonic_core::generated_low_ir::plan_q4_bq_multi4_v320_packed_ir;
+        for &(tot_rows, cols, b, xq, fmt, al8, sm, exp_kid) in &[
+            (12288u64, 2048u64, 1u64, 1u64, 1u64, 1u64, 110u64, 1u64),
+            (12288, 2048, 1, 1, 1, 1, 82, 1),
+            (12288, 2048, 8, 1, 1, 1, 82, 2),
+            (9856, 2048, 8, 1, 1, 1, 70, 2),
+            (12288, 2048, 8, 1, 1, 1, 110, 3),
+            (9856, 2048, 8, 1, 1, 1, 170, 3),
+            (12288, 2048, 1, 0, 1, 1, 110, 1),
+            (12288, 2048, 8, 0, 1, 1, 110, 0),
+            (12288, 2048, 8, 1, 3, 1, 110, 0),
+            (12288, 2048, 16, 1, 1, 1, 110, 0),
+            (0, 2048, 1, 1, 1, 1, 110, 0),
+        ] {
+            let l1 = plan_q4_bq_multi4_v320_packed_layer1(tot_rows, cols, b, xq, fmt, al8, sm);
+            let l2 = plan_q4_bq_multi4_v320_packed_ir(tot_rows, cols, b, xq, fmt, al8, sm);
+            assert_eq!(l1, l2, "Layer 1 == Layer 2 mismatch for bq_multi4_v320");
+            assert_eq!((l1 >> 32) & 0xFF, exp_kid);
         }
     }
 }

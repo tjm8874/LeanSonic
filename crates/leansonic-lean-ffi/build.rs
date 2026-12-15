@@ -20,6 +20,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../../spec/LeanSonic/Core/MathAndIsa.lean");
     println!("cargo:rerun-if-changed=../../spec/LeanSonic/Core/Hypotheses.lean");
     println!("cargo:rerun-if-changed=../../spec/LeanSonic/Core/LowRustIR.lean");
+    println!("cargo:rerun-if-changed=../../spec/LeanSonic/Core/PerfBound.lean");
     println!("cargo:rerun-if-changed=../../spec/LeanSonic/Core/PlanIR.lean");
     println!("cargo:rerun-if-changed=../../spec/LeanSonic/Policy/ModelAndServingPolicy.lean");
     println!("cargo:rerun-if-changed=../../spec/LeanSonic/Proofs/V3Foundation.lean");
@@ -61,6 +62,7 @@ fn main() {
             ("MathAndIsa", ir_dir.join("Core/MathAndIsa.c")),
             ("Hypotheses", ir_dir.join("Core/Hypotheses.c")),
             ("LowRustIR", ir_dir.join("Core/LowRustIR.c")),
+            ("PerfBound", ir_dir.join("Core/PerfBound.c")),
             ("PlanIR", ir_dir.join("Core/PlanIR.c")),
             (
                 "ModelAndServingPolicy",

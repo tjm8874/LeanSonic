@@ -170,6 +170,13 @@ def abbaEvidencePassesGate (ev : AbbaPerfEvidence) (minPrimaryBps minWins : Nat)
   ev.zeroUlpVerified &&
   ev.sanitizerZeroErrors
 
+/-- Strict unanimous ABBA evidence gate (`Issue #965`):
+    requires ALL rounds to win (`ev.abbaWins = ev.abbaRounds`, rejecting e.g. `6/7` or `10/11`),
+    in addition to `abbaEvidencePassesGate`. -/
+def abbaEvidencePassesUnanimousGate (ev : AbbaPerfEvidence) (minPrimaryBps minWins : Nat) : Bool :=
+  abbaEvidencePassesGate ev minPrimaryBps minWins &&
+  decide (ev.abbaWins = ev.abbaRounds)
+
 /-- Dual-Blackwell empirical ABBA evidence for Issue `#931` (`Qwen4-35B-A3B --q4-dense-quant bf16`
     dense QSA `B = 1024/2048` switched to existing `q4_pf_qsa_flash_attn_2q_pdl` with `out_qfmt = -1`):
     - `RTX PRO 5000 72GB`: FP16 KV `B=2048` E2E TTFT `-1.92%` (`+192 bps`, `20/20`), `B=1024` `-1.33%` (`+133 bps`, `20/20`);
@@ -314,16 +321,60 @@ def rtxPro5000GuidedOverlap958Ev : AbbaPerfEvidence :=
     sanitizerZeroErrors := true
     status := .active }
 
-/-- **Theorem (`v310_xray_evidence_and_refutation_verified`, v3.1.0)**:
+/-- **Theorem (`v310_xray_evidence_and_refutation_verified`, v3.1.0 / Issue #965)**:
     1. The naive FP8 Stream-K occupancy hypothesis is formally retracted by Dual-Blackwell counterexample.
-    2. `q4_pf_gdn_wy_scan_128cta_b128` passes the strict `>= 3500 bps` (`-37.3%..-39.4%`) + `6/6` ABBA + `0 B` VRAM + `0-ULP` + sanitizer gate on RTX PRO 4500.
-    3. Guided JSON speculative decoding `#957` and `#958` both pass strict `0-ULP` + `0 B` VRAM + sanitizer + unanimous ABBA gates (`+329.9%` and `+22.74%`). -/
+    2. `q4_pf_gdn_wy_scan_128cta_b128` passes the strict `>= 3500 bps` (`-37.3%..-39.4%`) + unanimous `6/6` ABBA + `0 B` VRAM + `0-ULP` + sanitizer gate on RTX PRO 4500.
+    3. Guided JSON speculative decoding `#957` (`6/6`) and `#958` (`10/10`) both pass the strict unanimous ABBA gate (`ev.abbaWins = ev.abbaRounds`), and non-unanimous counterexamples (`6/7`, `10/11`) are rejected. -/
 theorem v310_xray_evidence_and_refutation_verified :
     fp8StreamkOccupancyHypRetractedV310.status =
       .retractedByCounterexample "ev_xray_fp8_streamk_5cand_dual_blackwell_20261215" ∧
-    abbaEvidencePassesGate rtxPro4500GdnWyScanV310Ev 3500 6 = true ∧
-    abbaEvidencePassesGate rtxPro5000GuidedSpec957Ev 18000 6 = true ∧
-    abbaEvidencePassesGate rtxPro5000GuidedOverlap958Ev 600 10 = true := by
+    abbaEvidencePassesUnanimousGate rtxPro4500GdnWyScanV310Ev 3500 6 = true ∧
+    abbaEvidencePassesUnanimousGate rtxPro5000GuidedSpec957Ev 18000 6 = true ∧
+    abbaEvidencePassesUnanimousGate rtxPro5000GuidedOverlap958Ev 600 10 = true ∧
+    abbaEvidencePassesUnanimousGate { rtxPro5000GuidedSpec957Ev with abbaRounds := 7 } 18000 6 = false ∧
+    abbaEvidencePassesUnanimousGate { rtxPro5000GuidedOverlap958Ev with abbaRounds := 11 } 600 10 = false := by
+  decide
+
+/-- Dual-Blackwell empirical ABBA evidence for `v3.2.0` Lean `sol-map` SM120 carveout-cliff elimination
+    (`q4_bq_gemv_multi4_b1`, `2,112 B` SMEM / `112 KiB` L1, `evidence/qwen4_sol_map_bq_multi4_v320.v1.json`):
+    - `RTX PRO 5000 72GB` `C=1 Solo`: `298.08 -> 306.35 tok/s` (`+2.78%`, `5/5` unanimous);
+      kernel `19.64 -> 17.33 us/call` (`-11.76%`, `94.75%` sustained D2D SOL -> `STOP_CERTIFIED_SOL_SATURATED`).
+    - `RTX PRO 4500 32GB` `C=1 Solo`: `236.38 -> 241.80 tok/s` (`+2.30%`, `5/5` unanimous);
+      `C=1 DFlash 2` (`BN32+db`): `422.70 -> 424.70 tok/s` (`+0.47%`, `5/5` unanimous). -/
+def rtxPro5000BqMulti4B1V320Ev : AbbaPerfEvidence :=
+  { hypothesisId := "hyp_qwen4_bq_multi4_b1_carveout_v320_pro5000"
+    evidenceId := "ev_sol_map_qwen4_bq_multi4_v320_dual_blackwell_20261215"
+    skuId := "rtx_pro_5000_72gb_cc120"
+    primary1GainBps := 278
+    primary2GainBps := 1176
+    abbaWins := 5
+    abbaRounds := 5
+    extraDeviceBytes := 0
+    zeroUlpVerified := true
+    sanitizerZeroErrors := true
+    status := .active }
+
+def rtxPro4500BqMulti4V320Ev : AbbaPerfEvidence :=
+  { hypothesisId := "hyp_qwen4_bq_multi4_carveout_v320_pro4500"
+    evidenceId := "ev_sol_map_qwen4_bq_multi4_v320_dual_blackwell_20261215"
+    skuId := "rtx_pro_4500_32gb_cc120"
+    primary1GainBps := 230
+    primary2GainBps := 47
+    abbaWins := 5
+    abbaRounds := 5
+    extraDeviceBytes := 0
+    zeroUlpVerified := true
+    sanitizerZeroErrors := true
+    status := .active }
+
+/-- **Theorem (`v320_sol_map_multi4_evidence_verified`, v3.2.0)**:
+    Verifies unanimous `5/5` ABBA wins, `0 B` VRAM, `0-ULP`, and sanitizer-clean status on BOTH
+    Blackwell SKUs, and rejects non-unanimous `5/6` counterexamples (`#965`). -/
+theorem v320_sol_map_multi4_evidence_verified :
+    abbaEvidencePassesUnanimousGate rtxPro5000BqMulti4B1V320Ev 250 5 = true ∧
+    abbaEvidencePassesUnanimousGate rtxPro4500BqMulti4V320Ev 40 5 = true ∧
+    abbaEvidencePassesUnanimousGate { rtxPro5000BqMulti4B1V320Ev with abbaRounds := 6 } 250 5 = false ∧
+    abbaEvidencePassesUnanimousGate { rtxPro4500BqMulti4V320Ev with abbaRounds := 6 } 40 5 = false := by
   decide
 
 /-- Retract a `BandwidthUpperBound` if an observation strictly exceeds `ceilingBytesPerTick * ticks`. -/

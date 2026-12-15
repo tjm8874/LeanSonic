@@ -29,6 +29,7 @@ import LeanSonic.Proofs.CrossSkuPortability
 import LeanSonic.Proofs.ChangeImpactAndNonInterference
 import LeanSonic.Proofs.SpecVerify
 import LeanSonic.Core.LowRustIR
+import LeanSonic.Core.PerfBound
 import LeanSonic.Proofs.V3Foundation
 
 open LeanSonic
@@ -1120,7 +1121,8 @@ def main (args : List String) : IO UInt32 := do
   let archMdPath := System.FilePath.mk (repoRoot ++ "/docs/ARCHITECTURE_AND_KERNEL_MAP.md")
   let emitKernelPath := System.FilePath.mk (repoRoot ++ "/spec/LeanSonic/Generated/EmitKernel.lean")
   let lowIrRsPath := System.FilePath.mk (repoRoot ++ "/crates/leansonic-core/src/generated_low_ir.rs")
-  for path in [rsPath, cuhPath, cfgRsPath, cfgMdPath, featRsPath, skuRsPath, niRsPath, archMdPath, emitKernelPath, lowIrRsPath] do
+  let perfLawsJsonPath := System.FilePath.mk (repoRoot ++ "/crates/leansonic-tuner/perf_laws.ssot.json")
+  for path in [rsPath, cuhPath, cfgRsPath, cfgMdPath, featRsPath, skuRsPath, niRsPath, archMdPath, emitKernelPath, lowIrRsPath, perfLawsJsonPath] do
     if let some parent := path.parent then
       IO.FS.createDirAll parent
   IO.FS.writeFile rsPath emitRustSpec
@@ -1133,5 +1135,6 @@ def main (args : List String) : IO UInt32 := do
   IO.FS.writeFile archMdPath emitArchitectureAndKernelMapMd
   IO.FS.writeFile emitKernelPath emitKernelProofsLean
   IO.FS.writeFile lowIrRsPath (LeanSonic.Core.LowRustIR.emitRustModule LeanSonic.Proofs.V3Foundation.v3LowRustIrFunctions)
-  IO.println s!"[leansonic-gen] Verified proofs OK -> emitted {rsPath}, {cuhPath}, {cfgRsPath}, {cfgMdPath}, {featRsPath}, {skuRsPath}, {niRsPath}, {archMdPath}, {emitKernelPath}, and {lowIrRsPath}"
+  IO.FS.writeFile perfLawsJsonPath LeanSonic.Core.PerfBound.emitPerfLawsSsotJson
+  IO.println s!"[leansonic-gen] Verified proofs OK -> emitted {rsPath}, {cuhPath}, {cfgRsPath}, {cfgMdPath}, {featRsPath}, {skuRsPath}, {niRsPath}, {archMdPath}, {emitKernelPath}, {lowIrRsPath}, and {perfLawsJsonPath}"
   return 0

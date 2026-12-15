@@ -254,6 +254,7 @@ struct Q4Kernels {
     bq_i8_quant_act_w8: CUfunction,
     bq_gemv_b8: CUfunction,
     bq_gemv_1r_b8: CUfunction,
+    bq_gemv_multi4_b1: CUfunction,
     bq_gemv_multi4_b8: CUfunction,
     bq_gemv_small_b8: CUfunction,
     bq_shared_gate_up_swiglu_b8: CUfunction,
@@ -266,6 +267,7 @@ struct Q4Kernels {
     vf_bq_gemm_tc_m16: CUfunction,
     vf_bq_gemm_multi4_tc_m16: CUfunction,
     vf_bq_gemm_multi4_tc_b8: CUfunction,
+    vf_bq_gemm_multi4_tc_bn32_b8: CUfunction,
     rb_conv_qsa_all: CUfunction,
     rb_gdn_ssm_all: CUfunction,
     gdn_rest_quant_i8_vaxis: CUfunction,
@@ -519,6 +521,7 @@ impl Q4Kernels {
             bq_i8_quant_act_w8: load("q4_bq_i8_quant_act_w8")?,
             bq_gemv_b8: load("q4_bq_gemv_b8")?,
             bq_gemv_1r_b8: load("q4_bq_gemv_1r_b8")?,
+            bq_gemv_multi4_b1: load("q4_bq_gemv_multi4_b1")?,
             bq_gemv_multi4_b8: load("q4_bq_gemv_multi4_b8")?,
             bq_gemv_small_b8: load("q4_bq_gemv_small_b8")?,
             bq_shared_gate_up_swiglu_b8: load("q4_bq_shared_gate_up_swiglu_b8")?,
@@ -531,6 +534,7 @@ impl Q4Kernels {
             vf_bq_gemm_tc_m16: load("q4_vf_bq_gemm_tc_m16")?,
             vf_bq_gemm_multi4_tc_m16: load("q4_vf_bq_gemm_multi4_tc_m16")?,
             vf_bq_gemm_multi4_tc_b8: load("q4_vf_bq_gemm_multi4_tc_b8")?,
+            vf_bq_gemm_multi4_tc_bn32_b8: load("q4_vf_bq_gemm_multi4_tc_bn32_b8")?,
             rb_conv_qsa_all: load("q4_rb_conv_qsa_all")?,
             rb_gdn_ssm_all: load("q4_rb_gdn_ssm_all")?,
             gdn_rest_quant_i8_vaxis: load("q4_gdn_rest_quant_i8_vaxis")?,
@@ -2622,138 +2626,6 @@ impl Qwen4GpuEngine {
                 &mut args,
             )
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn gemv_bq_multi4_launch(
-        &self,
-        t0: (&dense_quant::BlockQuantGpu, CUdeviceptr, i32),
-        t1: (&dense_quant::BlockQuantGpu, CUdeviceptr, i32),
-        t2: Option<(&dense_quant::BlockQuantGpu, CUdeviceptr, i32)>,
-        t3: Option<(&dense_quant::BlockQuantGpu, CUdeviceptr, i32)>,
-        x_f32: CUdeviceptr,
-        xq_pre: CUdeviceptr,
-        xsc_pre: CUdeviceptr,
-        cols: i32,
-        b: i32,
-    ) -> Result<(), String> {
-        let mut wm0 = t0.0.main.ptr;
-        let mut wa0 = t0.0.aux.as_ref().map_or(0, |buf| buf.ptr);
-        let mut ws0 = t0.0.scales_f16.ptr;
-        let mut y0 = t0.1;
-        let mut r0 = t0.2;
-
-        let mut wm1 = t1.0.main.ptr;
-        let mut wa1 = t1.0.aux.as_ref().map_or(0, |buf| buf.ptr);
-        let mut ws1 = t1.0.scales_f16.ptr;
-        let mut y1 = t1.1;
-        let mut r1 = t1.2;
-
-        let (mut wm2, mut wa2, mut ws2, mut y2, mut r2) = if let Some((bq, y, r)) = t2 {
-            (
-                bq.main.ptr,
-                bq.aux.as_ref().map_or(0, |buf| buf.ptr),
-                bq.scales_f16.ptr,
-                y,
-                r,
-            )
-        } else {
-            (0, 0, 0, 0, 0)
-        };
-        let (mut wm3, mut wa3, mut ws3, mut y3, mut r3) = if let Some((bq, y, r)) = t3 {
-            (
-                bq.main.ptr,
-                bq.aux.as_ref().map_or(0, |buf| buf.ptr),
-                bq.scales_f16.ptr,
-                y,
-                r,
-            )
-        } else {
-            (0, 0, 0, 0, 0)
-        };
-
-        let mut xf = x_f32;
-        let mut xq = xq_pre;
-        let mut xs = xsc_pre;
-        let mut c = cols;
-        let mut bb = b;
-        let mut fmt = t0.0.fmt.as_kernel_fmt().unwrap_or(0);
-        let mut args: [*mut c_void; 26] = [
-            (&mut wm0 as *mut CUdeviceptr).cast(),
-            (&mut wa0 as *mut CUdeviceptr).cast(),
-            (&mut ws0 as *mut CUdeviceptr).cast(),
-            (&mut y0 as *mut CUdeviceptr).cast(),
-            (&mut r0 as *mut i32).cast(),
-            (&mut wm1 as *mut CUdeviceptr).cast(),
-            (&mut wa1 as *mut CUdeviceptr).cast(),
-            (&mut ws1 as *mut CUdeviceptr).cast(),
-            (&mut y1 as *mut CUdeviceptr).cast(),
-            (&mut r1 as *mut i32).cast(),
-            (&mut wm2 as *mut CUdeviceptr).cast(),
-            (&mut wa2 as *mut CUdeviceptr).cast(),
-            (&mut ws2 as *mut CUdeviceptr).cast(),
-            (&mut y2 as *mut CUdeviceptr).cast(),
-            (&mut r2 as *mut i32).cast(),
-            (&mut wm3 as *mut CUdeviceptr).cast(),
-            (&mut wa3 as *mut CUdeviceptr).cast(),
-            (&mut ws3 as *mut CUdeviceptr).cast(),
-            (&mut y3 as *mut CUdeviceptr).cast(),
-            (&mut r3 as *mut i32).cast(),
-            (&mut xf as *mut CUdeviceptr).cast(),
-            (&mut xq as *mut CUdeviceptr).cast(),
-            (&mut xs as *mut CUdeviceptr).cast(),
-            (&mut c as *mut i32).cast(),
-            (&mut bb as *mut i32).cast(),
-            (&mut fmt as *mut i32).cast(),
-        ];
-        let tot_rows = (r0 + r1 + r2 + r3) as u32;
-        if (2..=8).contains(&b)
-            && cols == 2048
-            && fmt != 3
-            && xq_pre != 0
-            && ((r0 | r1 | r2 | r3) & 7) == 0
-        {
-            return self.launch_pdl(
-                self.fns.vf_bq_gemm_multi4_tc_b8,
-                tot_rows.div_ceil(64),
-                1,
-                256,
-                &mut args,
-            );
-        }
-        if b >= 96
-            && fmt != 3
-            && xq_pre != 0
-            && ((r0 | r1 | r2 | r3) & 63) == 0
-            && (cols & 127) == 0
-        {
-            self.gemv_bq_launch(t0.0, x_f32, xq_pre, xsc_pre, t0.1, t0.2, cols, b, 0)?;
-            self.gemv_bq_launch(t1.0, x_f32, xq_pre, xsc_pre, t1.1, t1.2, cols, b, 0)?;
-            if let Some((bq2, y2p, r2v)) = t2 {
-                self.gemv_bq_launch(bq2, x_f32, xq_pre, xsc_pre, y2p, r2v, cols, b, 0)?;
-            }
-            if let Some((bq3, y3p, r3v)) = t3 {
-                self.gemv_bq_launch(bq3, x_f32, xq_pre, xsc_pre, y3p, r3v, cols, b, 0)?;
-            }
-            return Ok(());
-        }
-        if b >= 6 && fmt != 3 && xq_pre != 0 && ((r0 | r1 | r2 | r3) & 31) == 0 && (cols & 127) == 0
-        {
-            return self.launch(
-                self.fns.vf_bq_gemm_multi4_tc_m16,
-                tot_rows / 32,
-                (b as u32).div_ceil(16),
-                256,
-                &mut args,
-            );
-        }
-        self.launch_pdl(
-            self.fns.bq_gemv_multi4_b8,
-            tot_rows.div_ceil(16),
-            (b as u32).div_ceil(8),
-            256,
-            &mut args,
-        )
     }
 
     fn gemv_dense(

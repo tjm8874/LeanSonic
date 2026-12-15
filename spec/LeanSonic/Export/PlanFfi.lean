@@ -8,6 +8,7 @@
 
 import LeanSonic.Core.HardwareAxioms
 import LeanSonic.Core.MathAndIsa
+import LeanSonic.Core.PerfBound
 import LeanSonic.Core.PlanIR
 import LeanSonic.Policy.ModelAndServingPolicy
 import LeanSonic.Proofs.V3Foundation
@@ -16,6 +17,7 @@ namespace LeanSonic.Export.PlanFfi
 
 open LeanSonic.Core.HardwareAxioms
 open LeanSonic.Core.MathAndIsa
+open LeanSonic.Core.PerfBound
 open LeanSonic.Core.PlanIR
 open LeanSonic.Policy.ModelAndServing
 open LeanSonic.Proofs.V3Foundation
@@ -180,5 +182,28 @@ def ffiPlanDf2WideGemm929
 @[export leansonic_v3_plan_q4_gdn_wy_scan_v310]
 def ffiPlanQ4GdnWyScanV310 (smCount : UInt64) : UInt64 :=
   UInt64.ofNat (packQ4GdnWyScanV310Plan smCount.toNat)
+
+@[export leansonic_v3_kernel_lower_bound_ns_v320]
+def ffiKernelLowerBoundNsV320
+    (bytesMoved flops bwMBps tcGflops fixedLaunchNs : UInt64) : UInt64 :=
+  UInt64.ofNat
+    (kernelLowerBoundNsV320 bytesMoved.toNat flops.toNat bwMBps.toNat tcGflops.toNat
+      fixedLaunchNs.toNat)
+
+@[export leansonic_v3_eval_perf_verdict_v320]
+def ffiEvalPerfVerdictV320
+    (measuredNs lbNs e2eTotalNs solThreshBps amdahlFloorBps
+     gridCtas ctasPerSm smCount flags : UInt64) : UInt64 :=
+  UInt64.ofNat
+    (evalPerfVerdictV320Packed measuredNs.toNat lbNs.toNat e2eTotalNs.toNat
+      solThreshBps.toNat amdahlFloorBps.toNat gridCtas.toNat ctasPerSm.toNat
+      smCount.toNat flags.toNat)
+
+@[export leansonic_v3_plan_q4_bq_multi4_v320]
+def ffiPlanQ4BqMulti4V320
+    (totRows cols b xqNonNull fmt rowsAligned8 smCount : UInt64) : UInt64 :=
+  UInt64.ofNat
+    (packQ4BqMulti4V320Plan totRows.toNat cols.toNat b.toNat xqNonNull.toNat
+      fmt.toNat rowsAligned8.toNat smCount.toNat)
 
 end LeanSonic.Export.PlanFfi

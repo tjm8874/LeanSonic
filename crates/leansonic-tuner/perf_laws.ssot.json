@@ -1,0 +1,73 @@
+{
+  "schema": "leansonic.perf_laws.ssot.v1",
+  "generated_from": "spec/LeanSonic/Core/PerfBound.lean",
+  "sm_120_hardware_axioms": {
+    "regs_per_sm": 65536,
+    "max_warps_per_sm": 48,
+    "max_ctas_per_sm": 24,
+    "combined_l1_smem_kib": 128,
+    "max_smem_per_sm_bytes": 102400,
+    "sys_reserved_smem_per_cta_bytes": 1024,
+    "carveouts_kib": [0, 8, 16, 32, 64, 100]
+  },
+  "verdict_codes": {
+    "0": "STOP_CERTIFIED_SOL_SATURATED",
+    "1": "STOP_AMDAHL_NEGLIGIBLE",
+    "2": "STOP_RETRACTED_CLASS",
+    "3": "ATTACK_WAVE_QUANTIZATION",
+    "4": "ATTACK_SMEM_CARVEOUT_CLIFF",
+    "5": "ATTACK_MEMORY_OR_FUSION",
+    "6": "ATTACK_COMPUTE_OR_STALL"
+  },
+  "retracted_hypotheses": [
+    {
+      "hypothesis_id": "hyp_qwen4_fp8_streamk_occupancy_lift_v310",
+      "evidence_id": "ev_xray_fp8_streamk_5cand_dual_blackwell_20261215",
+      "kernel_pattern": "q4_pf_fp8_streamk_gemm",
+      "retracted_attack_codes": [4, 6],
+      "reason": "Baseline cand0 already hits 330.6 TFLOP/s (~92% SOL); raising occupancy 16.7%->33.3% regresses -1.93%..-16.61% across Dual Blackwell."
+    }
+  ],
+  "skus": {
+    "rtx_pro_5000_72gb_cc120": {
+      "evidence_id": "ev_d2d_256mib_pro5000_20261214",
+      "sm_count": 110,
+      "max_ctas_per_sm": 24,
+      "fixed_launch_ns": 6600,
+      "sustained_bw_mbps": 1117200,
+      "sustained_fp8_gflops": 360000,
+      "default_sol_thresh_bps": 9200,
+      "default_amdahl_floor_bps": 25
+    },
+    "rtx_pro_4500_32gb_cc120": {
+      "evidence_id": "ev_D2D_rtx_pro_4500_32gb_cc120_drv13020_20261215T170007_21",
+      "sm_count": 82,
+      "max_ctas_per_sm": 24,
+      "fixed_launch_ns": 6600,
+      "sustained_bw_mbps": 741200,
+      "sustained_fp8_gflops": 265000,
+      "default_sol_thresh_bps": 9200,
+      "default_amdahl_floor_bps": 25
+    },
+    "rtx_5070_ti_16gb_cc120": {
+      "evidence_id": "ev_D2D_rtx_5070_ti_16gb_cc120_drv13020_20261215T155110_21",
+      "sm_count": 70,
+      "max_ctas_per_sm": 24,
+      "fixed_launch_ns": 6600,
+      "sustained_bw_mbps": 771047,
+      "sustained_fp8_gflops": 240000,
+      "default_sol_thresh_bps": 9200,
+      "default_amdahl_floor_bps": 25
+    },
+    "rtx_5060_ti_16gb_cc120": {
+      "evidence_id": "ev_D2D_rtx_5060_ti_16gb_cc120_drv13020_20261215T155115_21",
+      "sm_count": 36,
+      "max_ctas_per_sm": 24,
+      "fixed_launch_ns": 6600,
+      "sustained_bw_mbps": 385958,
+      "sustained_fp8_gflops": 130000,
+      "default_sol_thresh_bps": 9200,
+      "default_amdahl_floor_bps": 25
+    }
+  }
+}

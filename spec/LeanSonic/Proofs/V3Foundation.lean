@@ -13,6 +13,7 @@ import LeanSonic.Core.HardwareAxioms
 import LeanSonic.Core.MathAndIsa
 import LeanSonic.Core.Hypotheses
 import LeanSonic.Core.LowRustIR
+import LeanSonic.Core.PerfBound
 import LeanSonic.Policy.ModelAndServingPolicy
 
 namespace LeanSonic.Proofs.V3Foundation
@@ -21,6 +22,7 @@ open LeanSonic.Core.HardwareAxioms
 open LeanSonic.Core.MathAndIsa
 open LeanSonic.Core.Hypotheses
 open LeanSonic.Core.LowRustIR
+open LeanSonic.Core.PerfBound
 open LeanSonic.Policy.ModelAndServing
 
 -- ============================================================================
@@ -2566,7 +2568,7 @@ theorem gdn_wy_scan_v310_smem_and_wave_dominance (smCount : Nat) :
         (Nat.le_div_iff_mul_le (by omega) |>.mpr (by omega))
     omega
 
-/-- Complete list of Lean v3.0.0+ Layer 2 functions emitted into `generated_low_ir.rs` (30 functions). -/
+/-- Complete list of Lean v3.0.0+ Layer 2 functions emitted into `generated_low_ir.rs` (33 functions). -/
 def v3LowRustIrFunctions : List FnDecl :=
   [ irMemoryPlanFitsFn
   , irSm120CarveoutKiBFn
@@ -2597,6 +2599,9 @@ def v3LowRustIrFunctions : List FnDecl :=
   , irQ4SuffixPeekBounds928Fn
   , irPlanQ4Bf16DenseQsa931Fn
   , irPlanDf2WideGemm929Fn
-  , irPlanQ4GdnWyScanV310Fn ]
+  , irPlanQ4GdnWyScanV310Fn
+  , irKernelLowerBoundNsV320Fn
+  , irEvalPerfVerdictV320Fn
+  , irPlanQ4BqMulti4V320Fn ]
 
 end LeanSonic.Proofs.V3Foundation
