@@ -52,6 +52,10 @@ All measurements were collected under Cold-L2 (`ncu --cache-control all`) with e
 
 ---
 
+### Four-GPU CUDA event measurements
+
+The [RTX PRO 5000, PRO 4500, 5070 Ti and 5060 Ti comparison](benchmarks/blackwell_four_gpu_20261215.md) uses the same three cubins across 13 kernels, 21 launch cases and three copy directions per GPU. All four devices reported a 24-block limit per SM with Driver API 13020. Each 256 MiB D2D read-plus-write median enters Lean as a prediction-only `BandwidthEstimate`. Q4 GEMV timing depends on the input reuse protocol. Default dispatch remains unchanged.
+
 ## 4. Layer 1 Static C-FFI, Layer 2 `LowRustIR`, and Layer 3 `PlanExecutor`
 
 ### Layer 1 (`crates/leansonic-lean-ffi`, `--features lean-ffi`)
