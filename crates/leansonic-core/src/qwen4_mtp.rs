@@ -82,6 +82,7 @@ pub(super) struct Q4VerifySnap {
     d_sel_blocks_b: DeviceBuf,            // `[16, 512]` I32 (`32 KiB`)
     pub(crate) verify_graphs: [Vec<Option<CapturedGraphExec>>; 2], // Per-parity, per-bucket `b in 2..=16` captured verify graphs (slot 0)
     pub(crate) verify_prefix_graphs: [Vec<Option<CapturedGraphExec>>; 2], // Per-parity, per-bucket resident prefix graphs (`0..resident_layers`) for spilled 16 GB tier (`#768`)
+    pub(crate) verify_prefix_graph_captures: u64, // Total `verify_prefix_graphs` captures (`#958` re-capture guard)
     pub(crate) rollback_graphs: [Vec<Option<CapturedGraphExec>>; 2], // Per-parity, per-`k_keep in 1..=15` captured GDN/QSA/PLE rollback graphs (slot 0)
 }
 
@@ -268,6 +269,7 @@ impl Q4VerifySnap {
             d_sel_blocks_b,
             verify_graphs,
             verify_prefix_graphs,
+            verify_prefix_graph_captures: 0,
             rollback_graphs,
         })
     }
@@ -3464,15 +3466,30 @@ impl Qwen4GpuEngine {
         split_parent: usize,
         split_m: usize,
     ) -> Result<(Vec<u32>, usize, bool), String> {
-        self.verify_spec_tree_tokens_impl(cur_tok, drafts, split_parent, split_m, None, None)
+        self.verify_spec_tree_tokens_impl(
+            cur_tok,
+            drafts,
+            split_parent,
+            split_m,
+            GuidedVerifyInput::None,
+        )
     }
 
-    /// Guided multi-span speculative verification (`#942`, `kindlingai/tessera#3325`):
+    /// Returns total `verify_prefix_graphs` captures recorded on this engine (`#958` telemetry).
+    #[inline]
+    pub fn verify_prefix_graph_capture_count(&self) -> u64 {
+        self.verify_snap
+            .as_ref()
+            .map_or(0, |vs| vs.verify_prefix_graph_captures)
+    }
+
+    /// Guided multi-span speculative verification (`#942`, `#958`, `kindlingai/tessera#3325`):
     /// verifies a `ForcedDraftPlan` (`plan.tokens` + `plan.is_forced`) in a single batched
     /// target forward pass (`B = 1 + plan.len()`) with per-row `CompiledGrammar` masking on
     /// non-forced rows (`0-ULP` identical to grammar-masked `--spec 0`), skipping mask + argmax
-    /// on deterministically forced rows (`forced_token_unique_equivalence`), and advancing
-    /// `grammar` only across the committed `emitted` tokens.
+    /// on deterministically forced rows (`forced_token_unique_equivalence`), overlapping CPU
+    /// row-mask construction with the already-captured 40-layer body CUDA Graph (`#958`), and
+    /// advancing `grammar` only across the committed `emitted` tokens.
     pub fn verify_spec_tokens_guided(
         &mut self,
         cur_tok: u32,
@@ -3500,60 +3517,24 @@ impl Qwen4GpuEngine {
                 Q4_VOCAB.div_ceil(32) * 4,
             )?);
         }
-        let mut sim = grammar.clone_state_snapshot();
-        let mut row_masks: Vec<Option<crate::grammar::AllowBitset>> = Vec::with_capacity(b);
-        let mut forced_toks: Vec<Option<u32>> = Vec::with_capacity(b);
-        for j in 0..b {
-            if j < d_len && plan.is_forced[j] {
-                // Guard `#952`: only bypass masking when `hUnique` (`count_allowed() == 1` with
-                // exact token `plan.tokens[j]`) actually holds; otherwise fail closed to masked argmax!
-                if sim.unique_allowed_token_in_state(sim.state(), sim.is_awaiting_control_opener())
-                    == Some(plan.tokens[j])
-                {
-                    row_masks.push(None);
-                    forced_toks.push(Some(plan.tokens[j]));
-                } else {
-                    row_masks.push(Some(
-                        grammar
-                            .allow_bitset_for_state(sim.state(), sim.is_awaiting_control_opener())
-                            .clone(),
-                    ));
-                    forced_toks.push(None);
-                }
-                sim.advance_token(plan.tokens[j]);
-            } else if j == d_len {
-                // Bonus row (`#952`): force ONLY when `count_allowed() == 1` (`hUnique`)!
-                if let Some(f_bonus) =
-                    sim.unique_allowed_token_in_state(sim.state(), sim.is_awaiting_control_opener())
-                {
-                    row_masks.push(None);
-                    forced_toks.push(Some(f_bonus));
-                } else {
-                    row_masks.push(Some(
-                        grammar
-                            .allow_bitset_for_state(sim.state(), sim.is_awaiting_control_opener())
-                            .clone(),
-                    ));
-                    forced_toks.push(None);
-                }
-            } else {
-                row_masks.push(Some(
-                    grammar
-                        .allow_bitset_for_state(sim.state(), sim.is_awaiting_control_opener())
-                        .clone(),
-                ));
-                forced_toks.push(None);
-                sim.advance_token(plan.tokens[j]);
-            }
-        }
-        let (emitted, acc, _) = self.verify_spec_tree_tokens_impl(
-            cur_tok,
-            &plan.tokens[..d_len],
-            0,
-            b,
-            Some(&row_masks),
-            Some(&forced_toks),
-        )?;
+        let (emitted, acc, _) = if self.slot_masks.guided_verify_overlap_mode_958 == 0 {
+            let prepared = build_guided_row_masks_958(plan, d_len, grammar);
+            self.verify_spec_tree_tokens_impl(
+                cur_tok,
+                &plan.tokens[..d_len],
+                0,
+                b,
+                GuidedVerifyInput::Prepared(prepared),
+            )?
+        } else {
+            self.verify_spec_tree_tokens_impl(
+                cur_tok,
+                &plan.tokens[..d_len],
+                0,
+                b,
+                GuidedVerifyInput::Deferred { plan, grammar },
+            )?
+        };
         for &t in &emitted {
             grammar.advance_token(t);
         }
@@ -3566,8 +3547,7 @@ impl Qwen4GpuEngine {
         drafts: &[u32],
         split_parent: usize,
         split_m: usize,
-        guided_row_masks: Option<&[Option<crate::grammar::AllowBitset>]>,
-        guided_forced_toks: Option<&[Option<u32>]>,
+        guided: GuidedVerifyInput<'_>,
     ) -> Result<(Vec<u32>, usize, bool), String> {
         if drafts.is_empty() {
             let t = self.forward_token(cur_tok, true)?;
@@ -3580,7 +3560,7 @@ impl Qwen4GpuEngine {
             return Ok((vec![t], 0, false));
         }
         self.ensure_active_slot_kv_rw(self.pos, self.pos + b)?;
-        let is_guided = guided_row_masks.is_some();
+        let is_guided = !matches!(guided, GuidedVerifyInput::None);
         let is_tree = !is_guided
             && self.sampling_temp == 0.0
             && !self.allow_bitset_active
@@ -3811,19 +3791,23 @@ impl Qwen4GpuEngine {
         let use_guided_body_graph =
             is_guided && (use_graph || use_prefix_graph) && self.resident_layers > 0;
         let par = self.ssm_parity as usize;
+        let mut had_existing_prefix_graph = false;
         if use_prefix_graph || use_guided_body_graph {
             let has_pg = self
                 .verify_snap
                 .as_ref()
                 .and_then(|vs| vs.verify_prefix_graphs[par].get(b).and_then(|g| g.as_ref()))
                 .is_some();
+            had_existing_prefix_graph = has_pg;
             if !has_pg {
                 self.ctx.sync_compute()?;
                 match CapturedGraphExec::capture(&self.ctx, |_| {
                     self.record_verify_forward_range(b, 0, self.resident_layers, true, false)
                 }) {
                     Ok(g) => {
-                        self.verify_snap.as_mut().unwrap().verify_prefix_graphs[par][b] = Some(g);
+                        let vs = self.verify_snap.as_mut().unwrap();
+                        vs.verify_prefix_graphs[par][b] = Some(g);
+                        vs.verify_prefix_graph_captures += 1;
                     }
                     Err(e) => {
                         eprintln!(
@@ -3855,41 +3839,93 @@ impl Qwen4GpuEngine {
                 }
             }
         }
-        let guided_used_cert_head = if let Some(row_masks) = guided_row_masks {
-            if use_guided_body_graph {
-                if let Some(g) = self
+        // Issue #958: overlap same-window CPU row-mask construction ONLY on existing 40/40 VRAM-resident
+        // single-slot CUDA Graph replay (`can_overlap_guided_verify_958`); first capture, capture failure,
+        // spill (`spilled_layers > 0`), `slot != 0`, and post-2048 graph-clear re-capture stay in original order.
+        let can_overlap_958 = can_overlap_guided_verify_958(
+            use_graph,
+            use_guided_body_graph,
+            had_existing_prefix_graph,
+            self.slot_masks.guided_verify_overlap_mode_958 == 2,
+        );
+        // `guided_resolved` stays alive strictly past `self.ctx.sync_compute()` (and on error paths
+        // we explicitly sync before returning) so in-flight H2D transfers never read freed host buffers.
+        let mut guided_resolved: Option<GuidedRowMasks> = None;
+        let guided_used_cert_head = if is_guided {
+            let has_pg = use_guided_body_graph
+                && self
                     .verify_snap
                     .as_ref()
                     .and_then(|vs| vs.verify_prefix_graphs[par].get(b).and_then(|x| x.as_ref()))
-                {
-                    g.replay()?;
-                    self.record_verify_forward_range_with_head(
+                    .is_some();
+            if has_pg {
+                if can_overlap_958 {
+                    if let Err(e) = self
+                        .verify_snap
+                        .as_ref()
+                        .and_then(|vs| vs.verify_prefix_graphs[par].get(b).and_then(|x| x.as_ref()))
+                        .unwrap()
+                        .replay()
+                    {
+                        let _ = self.ctx.sync_compute();
+                        return Err(e);
+                    }
+                    guided_resolved = Some(materialize_guided_row_masks_958(guided, d_len));
+                    let row_masks = &guided_resolved.as_ref().unwrap().row_masks;
+                    match self.record_verify_forward_range_with_head(
                         b,
                         self.resident_layers,
                         Q4_LAYERS,
                         false,
                         true,
                         Some(row_masks),
-                    )?
+                    ) {
+                        Ok(used_cert) => used_cert,
+                        Err(e) => {
+                            let _ = self.ctx.sync_compute();
+                            return Err(e);
+                        }
+                    }
                 } else {
-                    self.record_verify_forward_range_with_head(
+                    guided_resolved = Some(materialize_guided_row_masks_958(guided, d_len));
+                    self.verify_snap
+                        .as_ref()
+                        .and_then(|vs| vs.verify_prefix_graphs[par].get(b).and_then(|x| x.as_ref()))
+                        .unwrap()
+                        .replay()?;
+                    let row_masks = &guided_resolved.as_ref().unwrap().row_masks;
+                    match self.record_verify_forward_range_with_head(
                         b,
-                        0,
+                        self.resident_layers,
                         Q4_LAYERS,
-                        true,
+                        false,
                         true,
                         Some(row_masks),
-                    )?
+                    ) {
+                        Ok(used_cert) => used_cert,
+                        Err(e) => {
+                            let _ = self.ctx.sync_compute();
+                            return Err(e);
+                        }
+                    }
                 }
             } else {
-                self.record_verify_forward_range_with_head(
+                guided_resolved = Some(materialize_guided_row_masks_958(guided, d_len));
+                let row_masks = &guided_resolved.as_ref().unwrap().row_masks;
+                match self.record_verify_forward_range_with_head(
                     b,
                     0,
                     Q4_LAYERS,
                     true,
                     true,
                     Some(row_masks),
-                )?
+                ) {
+                    Ok(used_cert) => used_cert,
+                    Err(e) => {
+                        let _ = self.ctx.sync_compute();
+                        return Err(e);
+                    }
+                }
             }
         } else if use_prefix_graph {
             if let Some(g) = self
@@ -4019,8 +4055,8 @@ impl Qwen4GpuEngine {
                     *slot = core::ptr::read_volatile(hp.add(i));
                 }
             }
-            if let Some(forced_toks) = guided_forced_toks {
-                for (i, fopt) in forced_toks.iter().enumerate().take(b) {
+            if let Some(resolved) = &guided_resolved {
+                for (i, fopt) in resolved.forced_toks.iter().enumerate().take(b) {
                     if let Some(ftok) = fopt {
                         preds_i32[i] = *ftok as i32;
                     }
@@ -4150,12 +4186,14 @@ impl Qwen4GpuEngine {
                     "DtoD(verify_last_x_keep)",
                 )?;
                 if is_guided {
-                    let row_bs: Option<crate::grammar::AllowBitset> = guided_row_masks
-                        .and_then(|ms| ms.get(last_row))
+                    let row_bs: Option<crate::grammar::AllowBitset> = guided_resolved
+                        .as_ref()
+                        .and_then(|g| g.row_masks.get(last_row))
                         .and_then(|m| m.clone())
                         .or_else(|| {
-                            guided_forced_toks
-                                .and_then(|fs| fs.get(last_row))
+                            guided_resolved
+                                .as_ref()
+                                .and_then(|g| g.forced_toks.get(last_row))
                                 .and_then(|&f| f)
                                 .map(|ftok| {
                                     let mut bs = crate::grammar::AllowBitset::new_empty(Q4_VOCAB);
@@ -4189,13 +4227,15 @@ impl Qwen4GpuEngine {
                 // `mask_logits_allow_bitset`), apply its 1-bit `AllowBitset` + `forbid_thinking`
                 // so `read_logits()` matches masked dense logits 0-ULP across the entire vocab!
                 if is_guided
-                    && guided_row_masks
-                        .and_then(|ms| ms.get(last_row))
+                    && guided_resolved
+                        .as_ref()
+                        .and_then(|g| g.row_masks.get(last_row))
                         .is_some_and(Option::is_none)
                 {
                     if let (Some(ftok), Some(db_snap)) = (
-                        guided_forced_toks
-                            .and_then(|fs| fs.get(last_row))
+                        guided_resolved
+                            .as_ref()
+                            .and_then(|g| g.forced_toks.get(last_row))
                             .and_then(|&f| f),
                         &self.d_logits_dirty_allow_bitset,
                     ) {
@@ -7377,6 +7417,108 @@ pub(crate) fn try_batch_suffix_overlay_841(
     (all_matched, per_slot)
 }
 
+/// Per-row grammar masks + uniquely forced token IDs for one guided verify window (`#958`).
+pub(crate) struct GuidedRowMasks {
+    pub(crate) row_masks: Vec<Option<crate::grammar::AllowBitset>>,
+    pub(crate) forced_toks: Vec<Option<u32>>,
+}
+
+/// Explicit guided verify payload (`#958`): keeps `is_guided = true` unambiguous even before
+/// deferred row masks are materialized behind an already-captured 40-layer body CUDA Graph.
+enum GuidedVerifyInput<'a> {
+    None,
+    Prepared(GuidedRowMasks),
+    Deferred {
+        plan: &'a crate::grammar::ForcedDraftPlan,
+        grammar: &'a mut crate::grammar::CompiledGrammar,
+    },
+}
+
+/// Pure-state-semantics row-mask builder for one guided verify window (`#958`):
+/// - Clones `grammar`'s logical state into a temporary `sim` (never advances `grammar` itself).
+/// - Populates `grammar`'s state->bitset LRU cache as its only side effect.
+/// - Depends strictly on `(plan, d_len, grammar)` — completely independent of target 40-layer body outputs.
+/// - Preserves `#952` `hUnique` (`count_allowed() == 1`) checks on every forced draft row and the bonus row.
+pub(crate) fn build_guided_row_masks_958(
+    plan: &crate::grammar::ForcedDraftPlan,
+    d_len: usize,
+    grammar: &mut crate::grammar::CompiledGrammar,
+) -> GuidedRowMasks {
+    let b = 1 + d_len;
+    let mut sim = grammar.clone_state_snapshot();
+    let mut row_masks: Vec<Option<crate::grammar::AllowBitset>> = Vec::with_capacity(b);
+    let mut forced_toks: Vec<Option<u32>> = Vec::with_capacity(b);
+    for j in 0..b {
+        if j < d_len && plan.is_forced[j] {
+            // Guard `#952`: only bypass masking when `hUnique` (`count_allowed() == 1` with
+            // exact token `plan.tokens[j]`) actually holds; otherwise fail closed to masked argmax!
+            if sim.unique_allowed_token_in_state(sim.state(), sim.is_awaiting_control_opener())
+                == Some(plan.tokens[j])
+            {
+                row_masks.push(None);
+                forced_toks.push(Some(plan.tokens[j]));
+            } else {
+                row_masks.push(Some(
+                    grammar
+                        .allow_bitset_for_state(sim.state(), sim.is_awaiting_control_opener())
+                        .clone(),
+                ));
+                forced_toks.push(None);
+            }
+            sim.advance_token(plan.tokens[j]);
+        } else if j == d_len {
+            // Bonus row (`#952`): force ONLY when `count_allowed() == 1` (`hUnique`)!
+            if let Some(f_bonus) =
+                sim.unique_allowed_token_in_state(sim.state(), sim.is_awaiting_control_opener())
+            {
+                row_masks.push(None);
+                forced_toks.push(Some(f_bonus));
+            } else {
+                row_masks.push(Some(
+                    grammar
+                        .allow_bitset_for_state(sim.state(), sim.is_awaiting_control_opener())
+                        .clone(),
+                ));
+                forced_toks.push(None);
+            }
+        } else {
+            row_masks.push(Some(
+                grammar
+                    .allow_bitset_for_state(sim.state(), sim.is_awaiting_control_opener())
+                    .clone(),
+            ));
+            forced_toks.push(None);
+            sim.advance_token(plan.tokens[j]);
+        }
+    }
+    GuidedRowMasks {
+        row_masks,
+        forced_toks,
+    }
+}
+
+#[inline]
+fn materialize_guided_row_masks_958(guided: GuidedVerifyInput<'_>, d_len: usize) -> GuidedRowMasks {
+    match guided {
+        GuidedVerifyInput::Prepared(p) => p,
+        GuidedVerifyInput::Deferred { plan, grammar } => {
+            build_guided_row_masks_958(plan, d_len, grammar)
+        }
+        GuidedVerifyInput::None => unreachable!("materialize called on unguided input"),
+    }
+}
+
+/// Gate predicate matching Lean 4 `canOverlapGuidedVerify958` (`spec/LeanSonic/Proofs/GrammarBitset.lean`).
+#[inline]
+pub(crate) fn can_overlap_guided_verify_958(
+    use_graph: bool,
+    use_guided_body_graph: bool,
+    had_existing_prefix_graph: bool,
+    overlap_mode_enabled: bool,
+) -> bool {
+    use_graph && use_guided_body_graph && had_existing_prefix_graph && overlap_mode_enabled
+}
+
 /// Single-source-of-truth decision for whether guided verify uses `CertHead` masked greedy
 /// (skipping dense `lm_head_launch` into `logits_b` -> requiring `logits_dirty = true` +
 /// `d_logits_dirty_allow_bitset` snapshot for `read_logits()` parity, `#953`).
@@ -7647,5 +7789,55 @@ mod tests_788 {
         assert!(!guided_verify_uses_cert_head_953(4, false, true, true));
         assert!(!guided_verify_uses_cert_head_953(3, true, true, true));
         assert!(guided_verify_uses_cert_head_953(0, true, false, false));
+    }
+
+    #[test]
+    fn guided_row_masks_958_helper_and_overlap_gate_safety() {
+        use crate::grammar::{CompiledGrammar, GrammarState, JsonSchema};
+        // Overlap gate fires ONLY when all 4 invariants hold (existing 40/40 resident Graph hit + mode=2):
+        assert!(can_overlap_guided_verify_958(true, true, true, true));
+        assert!(!can_overlap_guided_verify_958(false, true, true, true)); // spill / slot!=0 / graph_failed
+        assert!(!can_overlap_guided_verify_958(true, false, true, true)); // unguided / 0 resident
+        assert!(!can_overlap_guided_verify_958(true, true, false, true)); // first capture / post-2048 clear
+        assert!(!can_overlap_guided_verify_958(true, true, true, false)); // mode 0/1
+
+        // Pure-state-semantics check: `build_guided_row_masks_958` does NOT advance `grammar` logical state
+        // and produces bit-identical `(row_masks, forced_toks)` across repeated calls (Arm A == Arm B == Arm C)!
+        let schema = JsonSchema::from_json_str(
+            r#"{"type":"object","properties":{"a":{"type":"string"}},"required":["a"],"additionalProperties":false}"#,
+        )
+        .unwrap();
+        let vocab = vec![
+            b"{\"a\": \"".to_vec(),
+            b"hi".to_vec(),
+            b"\"}".to_vec(),
+            vec![],
+        ];
+        let mut g_a = CompiledGrammar::new(
+            GrammarState::from_json_schema(schema.clone()),
+            vocab.clone(),
+            vec![3],
+            16,
+        );
+        let mut g_c =
+            CompiledGrammar::new(GrammarState::from_json_schema(schema), vocab, vec![3], 16);
+        let plan = g_a.walk_forced_spec_drafts(&[0, 1, 2, 3], 4);
+        assert!(!plan.is_empty());
+        let state_before = g_c.state().clone();
+        let m_a = build_guided_row_masks_958(&plan, plan.tokens.len(), &mut g_a);
+        let m_c = build_guided_row_masks_958(&plan, plan.tokens.len(), &mut g_c);
+        assert_eq!(
+            g_c.state(),
+            &state_before,
+            "build_guided_row_masks_958 must not advance logical grammar state"
+        );
+        assert_eq!(m_a.forced_toks, m_c.forced_toks);
+        assert_eq!(m_a.row_masks.len(), m_c.row_masks.len());
+        for (ra, rc) in m_a.row_masks.iter().zip(m_c.row_masks.iter()) {
+            assert_eq!(
+                ra.as_ref().map(|b| b.as_u32_slice()),
+                rc.as_ref().map(|b| b.as_u32_slice())
+            );
+        }
     }
 }

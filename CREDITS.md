@@ -1129,3 +1129,17 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   (`literal_one_byte_second_byte_split_equiv_957`, `literal_prefix_shared_next_state_equiv_957`) in
   `spec/LeanSonic/Proofs/GrammarBitset.lean` were authored completely from scratch for LeanSonic;
   zero external code was copied.
+
+## Guided Speculative Verify 40-Layer CUDA Graph + Same-Window Mask Overlap (`#958`)
+
+- **Clean-room references:** *vLLM* (`Apache-2.0 License`, `vllm-project/vllm`, asynchronous forward
+  dispatch overlapping CPU grammar bitmask generation before result wait), *XGrammar*
+  (`arXiv:2411.15100`, CPU grammar mask / GPU forward overlap concepts), and *Strata* PR `#3800`
+  (`MIT License`, per-row window token masks). The explicit `GuidedVerifyInput` deferred schedule,
+  side-effect-bounded `build_guided_row_masks_958` helper, existing-Graph-replay overlap path with
+  error-path `sync_compute()` host-buffer protection in `crates/leansonic-core/src/qwen4_mtp.rs` and
+  `crates/leansonic-core/src/qwen4_gpu/slot_masks_897.rs`, and the formal non-interference /
+  lifetime proofs (`guided_row_masks_independent_of_body_958`, `guided_overlap_head_equivalence_958`,
+  `guided_overlap_gate_safety_958`, `guided_overlap_host_buffer_sync_before_drop_958`) in
+  `spec/LeanSonic/Proofs/GrammarBitset.lean` were authored completely from scratch for LeanSonic;
+  zero external code was copied.

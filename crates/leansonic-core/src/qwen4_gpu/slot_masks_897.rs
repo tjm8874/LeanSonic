@@ -48,6 +48,10 @@ pub(super) struct Q4SlotMaskBank {
     /// `0 = Arm A (baseline full C draft)`, `1 = Arm B (compact whenever 2 <= U < C)`,
     /// `2 = Arm C (compact whenever 2 <= U <= C/2)`.
     pub(super) partial_suffix_mode_923: u8,
+    /// Guided verify body CUDA Graph + same-window mask overlap mode (`#958`):
+    /// `0` = Arm A (eager before verify), `1` = Arm B (deferred before replay),
+    /// `2` = Arm C (default: replay existing 40-layer Graph first, then build masks on CPU).
+    pub(crate) guided_verify_overlap_mode_958: u8,
 }
 
 impl Q4SlotMaskBank {
@@ -61,6 +65,7 @@ impl Q4SlotMaskBank {
             uniform_think_mode_920: 1,
             mixed_think_mode_924: 2,
             partial_suffix_mode_923: 1,
+            guided_verify_overlap_mode_958: 2,
         }
     }
 }
@@ -116,6 +121,19 @@ impl Qwen4GpuEngine {
         } else {
             false
         }
+    }
+
+    /// Sets guided speculative verify 40-layer CUDA Graph + row-mask overlap mode (`#958`):
+    /// `0` = Arm A (eager before verify), `1` = Arm B (deferred before replay),
+    /// `2` = Arm C (default: replay existing Graph first, overlap CPU row-mask construction).
+    pub fn set_guided_verify_overlap_mode_958(&mut self, mode: u8) {
+        self.slot_masks.guided_verify_overlap_mode_958 = mode.min(2);
+    }
+
+    /// Returns the active guided speculative verify Graph/mask overlap mode (`#958`).
+    #[inline]
+    pub fn guided_verify_overlap_mode_958(&self) -> u8 {
+        self.slot_masks.guided_verify_overlap_mode_958
     }
 
     /// Uploads a per-slot vocabulary `AllowBitset` (`Grammar` / `tool_choice`, `#897`) into
