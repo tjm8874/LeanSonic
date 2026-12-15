@@ -1770,4 +1770,26 @@ mod v3_bf16_tc_launch_planner_tests {
             0
         );
     }
+
+    #[test]
+    fn nvfp4_streamk_planner_matches_dual_blackwell_and_rejects_faults() {
+        use crate::generated_low_ir::plan_q4_nvfp4_streamk_packed_ir;
+        let p5000 = plan_q4_nvfp4_streamk_packed_ir(4096, 4096, 110);
+        assert_eq!(p5000 & 0xFFFF, 110);
+        assert_eq!((p5000 >> 16) & 0xFFFF, 256);
+        assert_eq!((p5000 >> 32) & 0xFFFF, 55_296);
+        assert_eq!((p5000 >> 48) & 1, 1);
+
+        let p4500 = plan_q4_nvfp4_streamk_packed_ir(4096, 4096, 82);
+        assert_eq!(p4500 & 0xFFFF, 82);
+        assert_eq!((p4500 >> 32) & 0xFFFF, 55_296);
+
+        let p_small = plan_q4_nvfp4_streamk_packed_ir(64, 256, 110);
+        assert_eq!(p_small & 0xFFFF, 2);
+
+        assert_eq!(plan_q4_nvfp4_streamk_packed_ir(0, 4096, 110), 0);
+        assert_eq!(plan_q4_nvfp4_streamk_packed_ir(4096, 100, 110), 0);
+        assert_eq!(plan_q4_nvfp4_streamk_packed_ir(4096, 4096, 0), 0);
+        assert_eq!(plan_q4_nvfp4_streamk_packed_ir(4096, 4096, 65_536), 0);
+    }
 }
