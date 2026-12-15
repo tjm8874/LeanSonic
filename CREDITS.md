@@ -1143,3 +1143,12 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   `guided_overlap_gate_safety_958`, `guided_overlap_host_buffer_sync_before_drop_958`) in
   `spec/LeanSonic/Proofs/GrammarBitset.lean` were authored completely from scratch for LeanSonic;
   zero external code was copied.
+
+## CUDA X-Ray (`cuda-xray`) Profiling & Forensics Tooling (`v3.0.0` / `v3.1.0`)
+
+- **Tooling reference:** *CUDA X-Ray* (`MIT License`, by Lasse / `Maxrio9` and Niklas Lenz /
+  `Nipale-ai`, adapted from *Metal X-Ray* `jasontitus/metal-xray`, `MIT License`) used externally as
+  an offline SASS/PTX occupancy-cliff forensics and profiling tool (`worker-status`, `chip-info`,
+  `profile`, `analyze-trace`, `analyze`) to capture empirical Evidence bundles (`evidence/*.v1.json`)
+  feeding LeanSonic's `Core/Hypotheses.lean` and `LowRustIR` dispatchers. Zero external code was
+  copied into LeanSonic.

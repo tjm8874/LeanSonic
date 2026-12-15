@@ -232,3 +232,11 @@ pub const fn plan_q4_bf16_dense_qsa_931_packed_ir(kv_mode: u64, sel_ptr: u64, st
 pub const fn plan_df2_wide_gemm_929_packed_ir(rows: u64, cols: u64, c: u64, slices: u64, min_wide_c: u64) -> u64 {
     ({ let gx: u64 = (match (rows).checked_div(64u64) { Some(v) => v, None => 0u64 }); ({ let cols64: u64 = (match (cols).checked_div(64u64) { Some(v) => v, None => 0u64 }); ({ let gy: u64 = (if ((min_wide_c) <= (c)) { ({ let _d = 8u64; if _d == 0u64 { 0u64 } else { (c).div_ceil(_d) } }) } else { ({ let _d = 4u64; if _d == 0u64 { 0u64 } else { (c).div_ceil(_d) } }) }); ({ let bx: u64 = (if ((min_wide_c) <= (c)) { 256u64 } else { 128u64 }); ({ let kid: u64 = (if ((min_wide_c) <= (c)) { 2u64 } else { 1u64 }); (if (((0u64) < (rows)) && ((((match (rows).checked_rem(64u64) { Some(v) => v, None => 0u64 })) == (0u64)) && (((0u64) < (cols)) && ((((match (cols).checked_rem(64u64) { Some(v) => v, None => 0u64 })) == (0u64)) && (((0u64) < (c)) && (((c) <= (64u64)) && (((0u64) < (slices)) && (((slices) <= (65535u64)) && ((((match (cols64).checked_rem(slices) { Some(v) => v, None => 0u64 })) == (0u64)) && (((0u64) < (gx)) && ((gx) <= (65535u64)))))))))))) { ((((((gx) | (((gy) << 16u32)))) | (((bx) << 32u32)))) | (((kid) << 48u32))) } else { 0u64 }) }) }) }) }) })
 }
+
+/// Lean v3.1.0 LowRustIR (Nsys + cuda-xray wave-quantization theorem): selects 128-CTA 2-CTAs/SM GDN WY scan (kid=1) iff waves_128 < waves_96, else 96-CTA 64KiB-L1 (kid=0); 0=rejected.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn plan_q4_gdn_wy_scan_v310_packed_ir(sm_count: u64) -> u64 {
+    ({ let w96: u64 = ({ let _d = sm_count; if _d == 0u64 { 0u64 } else { (96u64).div_ceil(_d) } }); ({ let w128: u64 = ({ let _d = sm_count; if _d == 0u64 { 0u64 } else { (64u64).div_ceil(_d) } }); (if (((0u64) < (sm_count)) && ((sm_count) <= (65535u64))) { (if ((w128) < (w96)) { ((((((128u64) | (((128u64) << 16u32)))) | (((1u64) << 32u32)))) | (((w128) << 40u32))) } else { ((((96u64) | (((192u64) << 16u32)))) | (((w96) << 40u32))) }) } else { 0u64 }) }) })
+}

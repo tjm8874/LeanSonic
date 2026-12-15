@@ -1,0 +1,63 @@
+{
+  "schemaVersion": 1,
+  "bundleId": "qwen4_guided_spec_957_958_v310_20261215",
+  "capturedDate": "2026-12-15",
+  "evidence": [
+    {
+      "evidenceId": "ev_abba_qwen4_guided_spec_957_958_pro5000_20261215",
+      "kind": "interleaved_abba_and_0ulp_parity",
+      "purpose": "guided_speculative_decode_speedup_verification",
+      "status": "verified",
+      "skuId": "rtx_pro_5000_72gb_cc120",
+      "model": "Qwen4-35B-A3B Official NVFP4 PresetB-Q6Q8 (40/40 VRAM, FP16 KV) + 5-layer DFlash 2 (cap=7)",
+      "workload": "3-city x 6 required fields strict JSON Schema (188 output tokens, 42 guided windows, temp=0, forbid_thinking=true)",
+      "issue957": {
+        "secondByteIndexHostRamBytes": 818640,
+        "extraVramBytes": 0,
+        "pureMaskedSpec0_tok_s": [72.42, 203.23],
+        "pureMaskedSpeedup": 2.81,
+        "guidedDflash2MultiSpan_tok_s": [86.02, 369.79],
+        "guidedDflash2Speedup": 4.30,
+        "abbaWins": "6/6",
+        "zeroUlpTokens": "188/188",
+        "readLogitsBitDiffs": "0/248320 (6/6 cases)",
+        "memcheckPadding65536Errors": 0
+      },
+      "issue958": {
+        "extraVramBytes": 0,
+        "graphRecapturesDelta": 0,
+        "mainPost957_abba_n10": {
+          "baseTokS": 366.08,
+          "candTokS": 449.33,
+          "medianDeltaPct": 22.74,
+          "meanDeltaPct": 22.81,
+          "ci95Pct": [22.61, 23.02],
+          "wins": "10/10",
+          "p95ItlMs": [6.24, 5.77]
+        },
+        "twoByTwoPre957_abba_n10": {
+          "baseTokS": 86.04,
+          "candTokS": 92.01,
+          "medianDeltaPct": 6.94,
+          "meanDeltaPct": 7.10,
+          "ci95Pct": [6.56, 7.65],
+          "wins": "10/10"
+        },
+        "combined957Plus958Speedup": 5.22,
+        "zeroUlpTokens": "188/188",
+        "readLogitsBitDiffs": "0/248320 (6/6 cases)",
+        "memcheckPadding65536Errors": 0,
+        "synccheckErrors": 0
+      },
+      "leanTheorems": [
+        "LeanSonic.Proofs.GrammarBitset.literal_one_byte_second_byte_split_equiv_957",
+        "LeanSonic.Proofs.GrammarBitset.literal_prefix_shared_next_state_equiv_957",
+        "LeanSonic.Proofs.GrammarBitset.guided_row_masks_independent_of_body_958",
+        "LeanSonic.Proofs.GrammarBitset.guided_overlap_head_equivalence_958",
+        "LeanSonic.Proofs.GrammarBitset.guided_overlap_gate_safety_958",
+        "LeanSonic.Proofs.GrammarBitset.guided_overlap_host_buffer_sync_before_drop_958",
+        "LeanSonic.Core.Hypotheses.v310_xray_evidence_and_refutation_verified"
+      ]
+    }
+  ]
+}

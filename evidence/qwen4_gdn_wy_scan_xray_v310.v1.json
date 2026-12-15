@@ -1,0 +1,90 @@
+{
+  "schemaVersion": 1,
+  "bundleId": "qwen4_gdn_wy_scan_xray_v310_20261215",
+  "capturedDate": "2026-12-15",
+  "workflow": "Nsys (--cuda-graph-trace=node) -> cuda-xray analyze (sm_120a) -> Lean 4 Wave-Quantization Theorem & LowRustIR (plan_q4_gdn_wy_scan_v310_packed_ir) -> Dual-Blackwell Cold-L2 & E2E ABBA",
+  "evidence": [
+    {
+      "evidenceId": "ev_xray_qwen4_gdn_wy_scan_v310_dual_blackwell_20261215",
+      "kind": "nsys_cuda_xray_wave_quantization_optimization",
+      "purpose": "theory_driven_multi_sku_dispatch_verification",
+      "status": "verified",
+      "kernels": {
+        "kid0_baseline": {
+          "name": "q4_pf_gdn_wy_scan_128cta_chunk64",
+          "gridX": 96,
+          "blockX": 192,
+          "warpsPerCta": 6,
+          "registers": 196,
+          "staticSmemBytes": 45824,
+          "allocatedSmemWithReservedBytes": 46848,
+          "smemCarveoutKiB": 64,
+          "stackBytes": 0,
+          "localMemBytes": 0,
+          "activeBlocksPerSm": 1,
+          "theoreticalOccupancyPct": 12.5,
+          "wastedWarpsPer32Heads": 64
+        },
+        "kid1_v310_wave_collapsed": {
+          "name": "q4_pf_gdn_wy_scan_128cta_b128",
+          "gridX": 128,
+          "blockX": 128,
+          "warpsPerCta": 4,
+          "registers": 254,
+          "staticSmemBytes": 41984,
+          "allocatedSmemWithReservedBytes": 43008,
+          "smemCarveoutKiB": 100,
+          "stackBytes": 0,
+          "localMemBytes": 0,
+          "activeBlocksPerSm": 2,
+          "theoreticalOccupancyPct": 16.7,
+          "wastedWarpsPer32Heads": 0
+        }
+      },
+      "leanDispatcher": {
+        "layer2LowRustIr": "plan_q4_gdn_wy_scan_v310_packed_ir",
+        "layer1CffiExport": "leansonic_v3_plan_q4_gdn_wy_scan_v310",
+        "theorems": [
+          "LeanSonic.Proofs.V3Foundation.ir_plan_q4_gdn_wy_scan_v310_exact",
+          "LeanSonic.Proofs.V3Foundation.gdn_wy_scan_v310_smem_and_wave_dominance",
+          "LeanSonic.Core.Hypotheses.v310_xray_evidence_and_refutation_verified"
+        ]
+      },
+      "isolatedColdL2AbbaN6": {
+        "rtx_pro_4500_32gb_cc120": {
+          "smCount": 82,
+          "selectedKid": 1,
+          "wavesBefore": 2,
+          "wavesAfter": 1,
+          "B2048": { "baseUs": 283.6, "candUs": 184.8, "deltaPct": -34.84, "speedup": 1.53, "wins": "6/6", "zeroUlpDiffs": { "S": 0, "O": 0 } },
+          "B4096": { "baseUs": 542.7, "candUs": 340.5, "deltaPct": -37.26, "speedup": 1.59, "wins": "6/6", "zeroUlpDiffs": { "S": 0, "O": 0 } },
+          "B16384": { "baseUs": 2102.8, "candUs": 1275.4, "deltaPct": -39.35, "speedup": 1.65, "wins": "6/6", "zeroUlpDiffs": { "S": 0, "O": 0 } }
+        },
+        "rtx_pro_5000_72gb_cc120": {
+          "smCount": 110,
+          "selectedKid": 0,
+          "wavesBefore": 1,
+          "wavesAfter": 1,
+          "B16384_kid0_us": 1157.4,
+          "B16384_kid1_us": 1179.1,
+          "note": "Lean LowRustIR retains kid=0 on smCount >= 96 because waves_128 == waves_96 == 1 and kid=0 keeps 64 KiB L1 intact (+1.88% faster than kid=1 on 110 SMs)."
+        }
+      },
+      "e2e16kColdPrefillAbba": {
+        "rtx_pro_4500_32gb_cc120": {
+          "nvfp4_kv_n5": { "baseTokS": 17513.4, "candTokS": 17916.8, "baseMs": 935.51, "candMs": 914.44, "deltaPct": 2.30, "savedMs": 21.07, "wins": "5/5", "zeroUlp": true },
+          "int8_kv_n5": { "baseTokS": 17147.2, "candTokS": 17544.9, "baseMs": 955.49, "candMs": 933.84, "deltaPct": 2.32, "savedMs": 21.65, "wins": "5/5", "zeroUlp": true }
+        },
+        "rtx_pro_5000_72gb_cc120": {
+          "nvfp4_kv_n3": { "baseTokS": 27732.0, "candTokS": 27729.1, "baseMs": 590.80, "candMs": 590.86, "deltaPct": -0.01, "wins": "2/3", "zeroUlp": true }
+        }
+      },
+      "extraDeviceBuffersBytes": 0,
+      "expandedPtxMapAudit": { "sm_120a": "PASS", "sm_121a": "PASS" },
+      "computeSanitizerPro4500Kid1": {
+        "memcheckPadding65536Errors": 0,
+        "synccheckErrors": 0
+      }
+    }
+  ]
+}

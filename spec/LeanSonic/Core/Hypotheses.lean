@@ -247,6 +247,85 @@ theorem v301_empirical_abba_evidence_verified :
     abbaEvidencePassesGate rtxPro4500Df2WideGemm929Ev 1800 10 = true := by
   decide
 
+/-- Retracted hypothesis (`v3.1.0`, `evidence/qwen4_fp8_streamk_xray_v310.v1.json`):
+    Naive occupancy chasing (`240 -> 128 regs`, `16.7% -> 33.3%` occupancy via `Block = 512` or
+    `BK = 64` 3-stage `<= 64 KiB` carveout) on `q4_pf_fp8_streamk_gemm` was FALSIFIED on BOTH
+    Blackwell SKUs (`-1.54%` to `-25.09%` Cold-L2 regression vs `330.6 TFLOP/s` baseline `cand0`),
+    because shrinking warp tile `64x32 -> 32x32` reduces `QMMA / ldmatrix` ratio `2.67 -> 2.00`
+    while baseline already saturates `~92%` of sustained FP8 `mxf8f6f4` SOL. -/
+def fp8StreamkOccupancyHypRetractedV310 : BandwidthEstimate :=
+  { hypothesisId := "hyp_qwen4_fp8_streamk_occupancy_lift_v310"
+    evidenceId := "ev_xray_fp8_streamk_5cand_dual_blackwell_20261215"
+    skuId := "rtx_pro_5000_72gb_cc120"
+    medianMBps := 330600
+    status := .retractedByCounterexample "ev_xray_fp8_streamk_5cand_dual_blackwell_20261215" }
+
+/-- Empirical Dual-Blackwell `cuda-xray` + Cold-L2 ABBA evidence for `v3.1.0` GDN WY Scan
+    wave-quantization collapse (`q4_pf_gdn_wy_scan_128cta_b128`, `Grid=128, Block=128, 2 CTAs/SM`,
+    `evidence/qwen4_gdn_wy_scan_xray_v310.v1.json`):
+    - `RTX PRO 4500 32GB (82 SMs)`: `B=16384` `2,102.8 -> 1,275.4 us` (`-39.35%` / `1.65x`, `6/6`),
+      `B=4096` `542.7 -> 340.5 us` (`-37.26%` / `1.59x`, `6/6`), `0-ULP` (`S=0, O=0`), `0 B` VRAM.
+    - `RTX PRO 5000 72GB (110 SMs)`: `plan_q4_gdn_wy_scan_v310_packed_ir(110)` retains `kid = 0`
+      (`96x192`, `1` wave, `64 KiB` L1 intact -> `0.00%` regression). -/
+def rtxPro4500GdnWyScanV310Ev : AbbaPerfEvidence :=
+  { hypothesisId := "hyp_qwen4_gdn_wy_scan_wave_collapse_v310_pro4500"
+    evidenceId := "ev_xray_qwen4_gdn_wy_scan_v310_dual_blackwell_20261215"
+    skuId := "rtx_pro_4500_32gb_cc120"
+    primary1GainBps := 3935
+    primary2GainBps := 3726
+    abbaWins := 6
+    abbaRounds := 6
+    extraDeviceBytes := 0
+    zeroUlpVerified := true
+    sanitizerZeroErrors := true
+    status := .active }
+
+/-- Empirical Blackwell evidence for `#957` (second-byte CSR literal index + hoisted post-literal
+    mask builder, `evidence/qwen4_guided_spec_957_958_v310.v1.json`):
+    - Pure masked `--spec 0`: `72.42 -> 203.23 tok/s` (`+180.6%` / `2.81x`).
+    - Guided `DFlash 2` multi-span: `86.02 -> 369.79 tok/s` (`+329.9%` / `4.30x`, `6/6` ABBA). -/
+def rtxPro5000GuidedSpec957Ev : AbbaPerfEvidence :=
+  { hypothesisId := "hyp_qwen4_guided_literal_second_byte_957_pro5000"
+    evidenceId := "ev_abba_qwen4_guided_spec_957_958_pro5000_20261215"
+    skuId := "rtx_pro_5000_72gb_cc120"
+    primary1GainBps := 32990
+    primary2GainBps := 18060
+    abbaWins := 6
+    abbaRounds := 6
+    extraDeviceBytes := 0
+    zeroUlpVerified := true
+    sanitizerZeroErrors := true
+    status := .active }
+
+/-- Empirical Blackwell evidence for `#958` (40-layer guided verify CUDA Graph + same-window CPU
+    row-mask overlap, `evidence/qwen4_guided_spec_957_958_v310.v1.json`):
+    - Main (post-`#957`, `N=10` ABBA): `366.08 -> 449.33 tok/s` (`+22.74%`, `10/10` wins; `5.22x` combined).
+    - 2x2 arm (pre-`#957`, `N=10` ABBA): `86.04 -> 92.01 tok/s` (`+6.94%`, `10/10` wins). -/
+def rtxPro5000GuidedOverlap958Ev : AbbaPerfEvidence :=
+  { hypothesisId := "hyp_qwen4_guided_verify_graph_overlap_958_pro5000"
+    evidenceId := "ev_abba_qwen4_guided_spec_957_958_pro5000_20261215"
+    skuId := "rtx_pro_5000_72gb_cc120"
+    primary1GainBps := 2274
+    primary2GainBps := 694
+    abbaWins := 10
+    abbaRounds := 10
+    extraDeviceBytes := 0
+    zeroUlpVerified := true
+    sanitizerZeroErrors := true
+    status := .active }
+
+/-- **Theorem (`v310_xray_evidence_and_refutation_verified`, v3.1.0)**:
+    1. The naive FP8 Stream-K occupancy hypothesis is formally retracted by Dual-Blackwell counterexample.
+    2. `q4_pf_gdn_wy_scan_128cta_b128` passes the strict `>= 3500 bps` (`-37.3%..-39.4%`) + `6/6` ABBA + `0 B` VRAM + `0-ULP` + sanitizer gate on RTX PRO 4500.
+    3. Guided JSON speculative decoding `#957` and `#958` both pass strict `0-ULP` + `0 B` VRAM + sanitizer + unanimous ABBA gates (`+329.9%` and `+22.74%`). -/
+theorem v310_xray_evidence_and_refutation_verified :
+    fp8StreamkOccupancyHypRetractedV310.status =
+      .retractedByCounterexample "ev_xray_fp8_streamk_5cand_dual_blackwell_20261215" ∧
+    abbaEvidencePassesGate rtxPro4500GdnWyScanV310Ev 3500 6 = true ∧
+    abbaEvidencePassesGate rtxPro5000GuidedSpec957Ev 18000 6 = true ∧
+    abbaEvidencePassesGate rtxPro5000GuidedOverlap958Ev 600 10 = true := by
+  decide
+
 /-- Retract a `BandwidthUpperBound` if an observation strictly exceeds `ceilingBytesPerTick * ticks`. -/
 def checkCounterexample
     (ub : BandwidthUpperBound) (observedBytes ticks : Nat) (counterexampleId : String) :

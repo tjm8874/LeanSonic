@@ -1243,15 +1243,24 @@ impl Qwen4GpuEngine {
                             &mut a_scan,
                         )?;
                     } else {
-                        self.launch_pdl(
-                            self.fns.pf_gdn_wy_scan_128cta_chunk64,
-                            96,
-                            1,
-                            192,
-                            &mut a_scan,
-                        )?;
+                        // Lean v3.1.0 LowRustIR (`plan_q4_gdn_wy_scan_v310_packed_ir`):
+                        // Selects 128-CTA 2-CTAs/SM (`q4_pf_gdn_wy_scan_128cta_b128`, 0-ULP) iff
+                        // `waves_128 < waves_96` (collapsing `2->1` wave on 64..95 SMs such as
+                        // RTX PRO 4500 82 SMs / RTX 5070 Ti 70 SMs; `3->2` on RTX 5060 Ti 36 SMs),
+                        // while preserving `96x192` (`64 KiB` L1 intact) on `sm_count >= 96`.
+                        let packed = crate::generated_low_ir::plan_q4_gdn_wy_scan_v310_packed_ir(
+                            self.sm_count as u64,
+                        );
+                        let gx = (packed & 0xFFFF) as u32;
+                        let bx = ((packed >> 16) & 0xFFFF) as u32;
+                        let kid = ((packed >> 32) & 0xFF) as u8;
+                        let scan_fn = if kid == 1 {
+                            self.fns.pf_gdn_wy_scan_128cta_b128
+                        } else {
+                            self.fns.pf_gdn_wy_scan_128cta_chunk64
+                        };
+                        self.launch_pdl(scan_fn, gx, 1, bx, &mut a_scan)?;
                     }
-                    let _ = self.fns.pf_gdn_wy_scan_chunk64;
                 } else {
                     {
                         let mut qi = pf_qkv;
