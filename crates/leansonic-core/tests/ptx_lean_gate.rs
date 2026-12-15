@@ -42,6 +42,10 @@ fn ptx_lean_kernel_safety_audit_and_mutation_kill_suite_pass() {
         "missing self-test pass line:\n{stdout}"
     );
     assert!(
+        stdout.contains("[PASS] Expanded PTX + MAP self-test"),
+        "missing expanded PTX + MAP self-test pass line (#951):\n{stdout}"
+    );
+    assert!(
         stdout.contains("[PASS] PTX Lean kernel safety audit clean"),
         "missing full-scan pass line:\n{stdout}"
     );

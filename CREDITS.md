@@ -1104,3 +1104,17 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   HC-4 mean tap hook (`crates/leansonic-core/src/qwen38_gpu/`), and Lean 4 non-aliasing / `0-ULP`
   verification proofs (`spec/LeanSonic/Proofs/SpecVerify.lean`) were authored completely from
   scratch for LeanSonic with zero external crate dependencies; zero external code was copied.
+
+## Expanded `nvcc --ptx` Resource & Barrier-Phase SMEM Write Non-Conflict (MAP) Audit (`#951`)
+
+- **Clean-room references:**
+  - Luk Koska, Tom Koska, Ben Koska, *Formalizing PTX in Lean to Prove GPU Kernel Correctness*
+    (`arXiv:2611.04447`, Nov 2026 — paper concepts only) for compiled-PTX `mbarrier`, `cp.async`,
+    and memory safety modeling guidance.
+  - Bruno Cogumbreiro et al., *Faial* (`MIT License`, `github.com/cogumbreiro/faial`) for the
+    conceptual Memory Access Protocols (MAPs) design separating shared-memory writes into
+    barrier-delimited phases.
+  - All Lean 4 barrier-phase write race-freedom definitions and universal theorems in
+    `spec/LeanSonic/Proofs/PtxKernelSafety.lean` (Section 9) and the expanded `.ptx` `.entry`
+    static auditor in `tools/audit_ptx_lean.py` were authored completely from scratch for
+    LeanSonic; zero external code was copied.
