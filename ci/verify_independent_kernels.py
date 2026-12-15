@@ -69,7 +69,8 @@ def check_local_instance_and_symbol_shadowing(
 
     1. Forbids `local instance` anywhere under `spec/LeanSonic/**/*.lean`.
     2. Extracts all trusted Spec symbols from `Axioms.lean`, `ConfigSchema.lean`,
-       and `Generated/*.lean` and forbids redefining them in `Proofs/**/*.lean`.
+       `Generated/*.lean`, `Core/*.lean`, `Policy/*.lean`, and `Export/*.lean`,
+       and forbids redefining them in `Proofs/**/*.lean`.
     3. Optionally runs external `comparator` CLI when installed and requested.
     """
     pkg_dir = spec_dir / "LeanSonic"
@@ -81,9 +82,10 @@ def check_local_instance_and_symbol_shadowing(
         fp = pkg_dir / name
         if fp.is_file():
             trusted_files.append(fp)
-    gen_dir = pkg_dir / "Generated"
-    if gen_dir.is_dir():
-        trusted_files.extend(sorted(gen_dir.glob("*.lean")))
+    for sub in ("Generated", "Core", "Policy", "Export"):
+        sub_dir = pkg_dir / sub
+        if sub_dir.is_dir():
+            trusted_files.extend(sorted(sub_dir.glob("*.lean")))
 
     trusted_syms: dict[str, str] = {}
     for fp in trusted_files:
@@ -277,12 +279,18 @@ def run_self_test(spec_dir: pathlib.Path) -> int:
         )
         (proofs / "BadLocalInst.lean").unlink()
 
-        # Inject trusted spec symbol redefinition
-        (proofs / "BadShadow.lean").write_text("def trustedBudget : Nat := 999999\n", encoding="utf-8")
-        bad_sh_ok, bad_sh_msg, bad_sh_findings = check_local_instance_and_symbol_shadowing(root)
-        assert not bad_sh_ok and any(f["rule"] == "symbol_shadowing" for f in bad_sh_findings), (
-            f"Trusted symbol shadowing MUST fail closed, got: {bad_sh_ok} {bad_sh_msg}"
-        )
+        # Inject trusted spec symbol redefinition (`Axioms.lean`, `Core/*.lean`, `Policy/*.lean`)
+        (pkg / "Core").mkdir(parents=True)
+        (pkg / "Policy").mkdir(parents=True)
+        (pkg / "Core" / "PlanIR.lean").write_text("def coreTrustedOp : Nat := 7\n", encoding="utf-8")
+        (pkg / "Policy" / "ModelPolicy.lean").write_text("def policyTrustedLimit : Nat := 32\n", encoding="utf-8")
+        for sym in ("trustedBudget", "coreTrustedOp", "policyTrustedLimit"):
+            (proofs / "BadShadow.lean").write_text(f"def {sym} : Nat := 999999\n", encoding="utf-8")
+            bad_sh_ok, bad_sh_msg, bad_sh_findings = check_local_instance_and_symbol_shadowing(root)
+            assert not bad_sh_ok and any(f["rule"] == "symbol_shadowing" for f in bad_sh_findings), (
+                f"Trusted symbol shadowing (`{sym}`) MUST fail closed, got: {bad_sh_ok} {bad_sh_msg}"
+            )
+            (proofs / "BadShadow.lean").unlink()
 
     print(
         "[PASS] Independent kernel self-test: missing-kernel, local_instance_shadowing, "

@@ -37,6 +37,8 @@ if command -v lake >/dev/null 2>&1; then
     crates/leansonic-core/src/generated_feature_contracts.rs \
     crates/leansonic-core/src/generated_sku_portability.rs \
     crates/leansonic-core/src/generated_non_interference.rs \
+    crates/leansonic-core/src/generated_low_ir.rs \
+    crates/leansonic-tuner/perf_laws.ssot.json \
     kernels/include/leansonic_verified.cuh \
     docs/CONFIG_REFERENCE.md \
     docs/ARCHITECTURE_AND_KERNEL_MAP.md \
@@ -86,5 +88,8 @@ echo "==> [Gate 2c / Gate 3 CPU] Rust Format, Clippy (-D warnings) & Workspace T
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+if command -v lake >/dev/null 2>&1; then
+  cargo test -p leansonic-lean-ffi --features lean-ffi
+fi
 
 echo "[ALL GATES PASSED] Ready for PR / Blackwell GPU Gate 4."

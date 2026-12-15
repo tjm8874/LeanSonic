@@ -393,23 +393,23 @@ theorem kernel_lower_bound_dominates_both_floors
   exact ⟨Nat.le_max_left _ _, Nat.le_max_right _ _⟩
 
 /-- **SOL Saturation Headroom Theorem (`sol_saturated_bounds_remaining_headroom`)**:
-    When a kernel satisfies `lbNs ≤ measuredNs` (no counterexample to the calibrated ceiling),
-    `0 < measuredNs`, `lbNs * 10000 ≤ u64MaxNat`, and `solEfficiencyBpsV320 measuredNs lbNs ≥ solThreshBps`,
+    When a kernel satisfies `0 < measuredNs`, `lbNs * 10000 ≤ u64MaxNat`, and
+    `solEfficiencyBpsV320 measuredNs lbNs ≥ solThreshBps`, then `solThreshBps ≤ 10000` and
     its remaining savable fraction is mathematically bounded by
-    `savableUpperBoundNsV320 measuredNs lbNs * 10000 ≤ measuredNs * (10000 - solThreshBps)`.
+    `savableUpperBoundNsV320 measuredNs lbNs * 10000 + measuredNs * solThreshBps ≤ measuredNs * 10000`.
     For `solThreshBps = 9500` (95% SOL), at most `5%` kernel headroom can exist under fixed workload. -/
 theorem sol_saturated_bounds_remaining_headroom
     (measuredNs lbNs solThreshBps : Nat)
     (hPos : 0 < measuredNs)
-    (hLbLe : lbNs ≤ measuredNs)
     (hNoOv : lbNs * 10000 ≤ u64MaxNat)
-    (_hThLe : solThreshBps ≤ 10000)
     (hSat : solThreshBps ≤ solEfficiencyBpsV320 measuredNs lbNs) :
-    savableUpperBoundNsV320 measuredNs lbNs * 10000 ≤
-      measuredNs * (10000 - solThreshBps) := by
+    solThreshBps ≤ 10000 ∧
+    savableUpperBoundNsV320 measuredNs lbNs * 10000 + measuredNs * solThreshBps ≤
+      measuredNs * 10000 := by
   have hNe0 : (measuredNs == 0) = false := beq_false_of_ne (by omega)
   have hSatMul : satMul64 lbNs 10000 = lbNs * 10000 := Nat.min_eq_right hNoOv
   simp only [solEfficiencyBpsV320, hNe0, Bool.false_eq_true, ↓reduceIte, hSatMul] at hSat
+  have hThLe : solThreshBps ≤ 10000 := Nat.le_trans hSat (Nat.min_le_left _ _)
   have hDivGe : solThreshBps ≤ (lbNs * 10000) / measuredNs :=
     Nat.le_trans hSat (Nat.min_le_right _ _)
   have hMulLe : solThreshBps * measuredNs ≤ lbNs * 10000 :=
@@ -418,11 +418,11 @@ theorem sol_saturated_bounds_remaining_headroom
   rw [hSav]
   have hDist : (measuredNs - lbNs) * 10000 = measuredNs * 10000 - lbNs * 10000 :=
     Nat.sub_mul measuredNs lbNs 10000
-  have hRhs : measuredNs * (10000 - solThreshBps) = measuredNs * 10000 - measuredNs * solThreshBps :=
-    Nat.mul_sub_left_distrib measuredNs 10000 solThreshBps
-  rw [hDist, hRhs]
   have hComm : measuredNs * solThreshBps = solThreshBps * measuredNs := Nat.mul_comm _ _
-  omega
+  have hCap : measuredNs * solThreshBps ≤ measuredNs * 10000 :=
+    Nat.mul_le_mul_left measuredNs hThLe
+  rw [hDist]
+  exact ⟨hThLe, by omega⟩
 
 /-- **Amdahl Negligible Cutoff Theorem (`amdahl_negligible_bounds_e2e_gain`)**:
     If `0 < e2eTotalNs`, `savableNs * 10000 ≤ u64MaxNat`, and

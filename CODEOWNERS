@@ -13,6 +13,11 @@
 
 /CODEOWNERS                        @tjm8874
 /spec/LeanSonic/Axioms.lean        @tjm8874
+/spec/theorem_locks.json           @tjm8874
+/spec/LeanSonic/Core/              @tjm8874
+/spec/LeanSonic/Policy/            @tjm8874
+/spec/LeanSonic/Export/            @tjm8874
+/evidence/                         @tjm8874
 /ci/                               @tjm8874
 /.github/                          @tjm8874
 /benches/goldens/                  @tjm8874

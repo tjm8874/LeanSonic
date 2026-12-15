@@ -15,6 +15,11 @@ import sys
 IMMUTABLE_PREFIXES = (
     "CODEOWNERS",
     "spec/LeanSonic/Axioms.lean",
+    "spec/theorem_locks.json",
+    "spec/LeanSonic/Core/",
+    "spec/LeanSonic/Policy/",
+    "spec/LeanSonic/Export/",
+    "evidence/",
     "ci/",
     ".github/",
     "benches/goldens/",
@@ -36,6 +41,11 @@ def changed_files(base_ref: str, head_ref: str) -> list[str]:
 
 def run_self_test() -> int:
     assert is_immutable_path("spec/LeanSonic/Axioms.lean")
+    assert is_immutable_path("spec/theorem_locks.json")
+    assert is_immutable_path("spec/LeanSonic/Core/PerfBound.lean")
+    assert is_immutable_path("spec/LeanSonic/Policy/ModelAndServingPolicy.lean")
+    assert is_immutable_path("spec/LeanSonic/Export/PlanFfi.lean")
+    assert is_immutable_path("evidence/qwen4_sol_map_bq_multi4_v320.v1.json")
     assert is_immutable_path("ci/audit_sass.py")
     assert is_immutable_path(".github/workflows/gate_blackwell_gpu.yml")
     assert is_immutable_path("benches/goldens/inkling2_mini_baseline.json")
