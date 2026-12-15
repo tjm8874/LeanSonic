@@ -124,6 +124,12 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     SMEM inside `64 KiB` carveout, `STACK: 0`, row-independent `0-ULP` batch invariance,
     bit-exact `!use_sparse` fallback) and compile-time specialized 32-split reduce; zero
     external code copied.
+  - Wide-window multi-slot drafter `cp.async` GEMM (`jesdga95/basalt#2760`, MIT License —
+    Issue `#929`): clean-room `CS=2 x NT=4` (`Block=256`, `8` slots = `64` tokens/CTA,
+    `2`-stage `cp.async.ca` double-buffered `17,408 B` SMEM -> `3 CTAs/SM` in `64 KiB` carveout,
+    `REG: 75`, `STACK: 0`, `0` odd-UR `LDGSTS`, `0-ULP` bit-exact) batched DFlash 2 Split-K
+    `Q8_64` GEMM (`q4_df2_gemm_sk_wide_batch`) dispatched by Lean 4 `LowRustIR`
+    (`plan_df2_wide_gemm_929_packed_ir`); zero external code copied.
   - Native Blackwell Tensor Core `NVFP4` KV QSA prefill (`jesdga95/basalt` `v0.7.3` `fc721dec25`,
     MIT License — Issue `#731`): clean-room conceptual benchmark target motivating LeanSonic's
     `q4_pf_qsa_flash_attn_2q_sparse_fp4` (`KV_TILE = 32`, `4 CTAs/SM` inside `64 KiB` carveout,

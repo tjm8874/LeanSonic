@@ -224,3 +224,11 @@ pub const fn q4_suffix_peek_bounds_928_ir(enabled: bool, slot: u64, src_pos: u64
 pub const fn plan_q4_bf16_dense_qsa_931_packed_ir(kv_mode: u64, sel_ptr: u64, start_pos: u64, b_tokens: u64, sm_maj: u64) -> u64 {
     ({ let end_pos: u64 = (start_pos).saturating_add(b_tokens); ({ let gy: u64 = ({ let _d = 4u64; if _d == 0u64 { 0u64 } else { (b_tokens).div_ceil(_d) } }); (if (((sm_maj) == (12u64)) && (((kv_mode) < (2u64)) && (((sel_ptr) == (0u64)) && (((0u64) < (b_tokens)) && ((end_pos) <= (2048u64)))))) { ((((gy) | (((256u64) << 16u32)))) | (((1u64) << 32u32))) } else { 0u64 }) }) })
 }
+
+/// Lean v3.0.1+ LowRustIR (#929): Batched DFlash 2 wide cp.async GEMM launch planner (kid=2 wide 8-slot/CTA vs kid=1 narrow; 0=rejected).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn plan_df2_wide_gemm_929_packed_ir(rows: u64, cols: u64, c: u64, slices: u64, min_wide_c: u64) -> u64 {
+    ({ let gx: u64 = (match (rows).checked_div(64u64) { Some(v) => v, None => 0u64 }); ({ let cols16: u64 = (match (cols).checked_div(16u64) { Some(v) => v, None => 0u64 }); ({ let gy: u64 = (if ((min_wide_c) <= (c)) { ({ let _d = 8u64; if _d == 0u64 { 0u64 } else { (c).div_ceil(_d) } }) } else { ({ let _d = 4u64; if _d == 0u64 { 0u64 } else { (c).div_ceil(_d) } }) }); ({ let bx: u64 = (if ((min_wide_c) <= (c)) { 256u64 } else { 128u64 }); ({ let kid: u64 = (if ((min_wide_c) <= (c)) { 2u64 } else { 1u64 }); (if (((0u64) < (rows)) && ((((match (rows).checked_rem(64u64) { Some(v) => v, None => 0u64 })) == (0u64)) && (((0u64) < (cols)) && ((((match (cols).checked_rem(64u64) { Some(v) => v, None => 0u64 })) == (0u64)) && (((0u64) < (c)) && (((c) <= (64u64)) && (((0u64) < (slices)) && (((slices) <= (65535u64)) && ((((match (cols16).checked_rem(slices) { Some(v) => v, None => 0u64 })) == (0u64)) && (((0u64) < (gx)) && ((gx) <= (65535u64)))))))))))) { ((((((gx) | (((gy) << 16u32)))) | (((bx) << 32u32)))) | (((kid) << 48u32))) } else { 0u64 }) }) }) }) }) })
+}

@@ -198,6 +198,8 @@ pub struct Q4Df2Kernels {
     pub conv2_quant_batch: CUfunction,
     pub conv2_post_batch: CUfunction,
     pub gemm_sk_batch: CUfunction,
+    /// Issue #929: Wide `CS=2 x NT=4` (`Block=256`, `8` slots/CTA, 2-stage `cp.async.ca`) GEMM.
+    pub gemm_sk_wide_batch: CUfunction,
     pub qk_prep_batch: CUfunction,
     pub attn_q8_batch: CUfunction,
     pub silu_quant_batch: CUfunction,
@@ -262,6 +264,7 @@ impl Q4Df2Kernels {
             conv2_quant_batch: get("q4_df2_conv2_quant_batch")?,
             conv2_post_batch: get("q4_df2_conv2_post_batch")?,
             gemm_sk_batch: get("q4_df2_gemm_sk_batch")?,
+            gemm_sk_wide_batch: get("q4_df2_gemm_sk_wide_batch")?,
             qk_prep_batch: get("q4_df2_qk_prep_batch")?,
             attn_q8_batch: get("q4_df2_attn_q8_batch")?,
             silu_quant_batch: get("q4_df2_silu_quant_batch")?,
@@ -1769,6 +1772,50 @@ impl Qwen4DFlash2Drafter {
         Ok(())
     }
 
+    /// Issue #929: Dispatches batched DFlash 2 Split-K Q8_64 GEMM via Lean 4 `LowRustIR`
+    /// (`plan_df2_wide_gemm_929_packed_ir`): defaults to `q4_df2_gemm_sk_wide_batch`
+    /// (`CS=2 x NT=4`, `Block=256`, `8` slots/CTA, 2-stage `cp.async.ca`, `17,408 B` SMEM)
+    /// across `C = 1..=32` (`LEANSONIC_DF2_WIDE_GEMM=0` selects legacy `q4_df2_gemm_sk_batch`).
+    fn launch_gemm_sk_batch_929(
+        &self,
+        stream: CUstream,
+        rows: usize,
+        cols: usize,
+        c: usize,
+        nsplit: usize,
+        args: &mut [*mut c_void],
+    ) -> Result<(), String> {
+        static DF2_WIDE_GEMM_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enable_wide = *DF2_WIDE_GEMM_ENV.get_or_init(|| {
+            std::env::var("LEANSONIC_DF2_WIDE_GEMM")
+                .map(|v| v != "0")
+                .unwrap_or(true)
+        });
+        let min_wide_c = if enable_wide { 1u64 } else { 65u64 };
+        let packed = crate::generated_low_ir::plan_df2_wide_gemm_929_packed_ir(
+            rows as u64,
+            cols as u64,
+            c as u64,
+            nsplit as u64,
+            min_wide_c,
+        );
+        if packed == 0 {
+            return Err(format!(
+                "plan_df2_wide_gemm_929_packed_ir rejected invalid dims (rows={rows}, cols={cols}, c={c}, nsplit={nsplit})"
+            ));
+        }
+        let gx = (packed & 0xFFFF) as u32;
+        let gy = ((packed >> 16) & 0xFFFF) as u32;
+        let bx = ((packed >> 32) & 0xFFFF) as u32;
+        let kid = (packed >> 48) & 0xFF;
+        let func = if kid == 2 {
+            self.fns.gemm_sk_wide_batch
+        } else {
+            self.fns.gemm_sk_batch
+        };
+        self.launch(stream, func, (gx, gy, nsplit as u32), bx, args)
+    }
+
     fn launch(
         &self,
         stream: CUstream,
@@ -2071,15 +2118,12 @@ impl Qwen4DFlash2Drafter {
                 c_i32,
             );
             let mut a = args![pw, pws, px, pxs, pp, r, cols, sl16, seg, ss, so, cc];
-            self.launch(
+            self.launch_gemm_sk_batch_929(
                 self.aux_stream,
-                self.fns.gemm_sk_batch,
-                (
-                    (fc_view.rows / 64) as u32,
-                    c.div_ceil(4) as u32,
-                    SK_FC as u32,
-                ),
-                128,
+                fc_view.rows,
+                fc_view.cols,
+                c,
+                SK_FC,
                 &mut a,
             )?;
         }
@@ -2116,13 +2160,7 @@ impl Qwen4DFlash2Drafter {
                 c_i32,
             );
             let mut a = args![pw, pws, px, pxs, pp, r, cols, sl16, seg, ss, so, cc];
-            self.launch(
-                self.aux_stream,
-                self.fns.gemm_sk_batch,
-                ((kv_rows / 64) as u32, c.div_ceil(4) as u32, SK_QKV as u32),
-                128,
-                &mut a,
-            )?;
+            self.launch_gemm_sk_batch_929(self.aux_stream, kv_rows, wqkv.cols, c, SK_QKV, &mut a)?;
         }
         unsafe {
             check_cu(
@@ -2526,17 +2564,7 @@ impl Qwen4DFlash2Drafter {
                     c_i32,
                 );
                 let mut a = args![pw, pws, px, pxs, pp, r, cols, sl16, seg, ss, so, cc];
-                self.launch(
-                    s_cur,
-                    self.fns.gemm_sk_batch,
-                    (
-                        (fc_view.rows / 64) as u32,
-                        c.div_ceil(4) as u32,
-                        SK_FC as u32,
-                    ),
-                    128,
-                    &mut a,
-                )?;
+                self.launch_gemm_sk_batch_929(s_cur, fc_view.rows, fc_view.cols, c, SK_FC, &mut a)?;
             }
             // 3. RMSNorm + Q8_64 quant across all `C * 8` rows
             {
@@ -2573,13 +2601,7 @@ impl Qwen4DFlash2Drafter {
                     c_i32,
                 );
                 let mut a = args![pw, pws, px, pxs, pp, r, cols, sl16, seg, ss, so, cc];
-                self.launch(
-                    s_cur,
-                    self.fns.gemm_sk_batch,
-                    ((kv_rows / 64) as u32, c.div_ceil(4) as u32, SK_QKV as u32),
-                    128,
-                    &mut a,
-                )?;
+                self.launch_gemm_sk_batch_929(s_cur, kv_rows, wqkv.cols, c, SK_QKV, &mut a)?;
             }
             // 5. Batched 5-layer head-norm + NeoX RoPE + KV ring commit (`Grid = (10, 8, C)`)
             {
@@ -3389,13 +3411,7 @@ impl Qwen4DFlash2Drafter {
                 c_i32,
             );
             let mut a = args![pw, pws, px, pxs, pp, r, cols, sl16, seg, ss, so, cc];
-            self.launch(
-                s_cur,
-                self.fns.gemm_sk_batch,
-                ((w.rows / 64) as u32, (c as u32).div_ceil(4), nsplit as u32),
-                128,
-                &mut a,
-            )
+            self.launch_gemm_sk_batch_929(s_cur, w.rows, w.cols, c, nsplit, &mut a)
         };
         let gemm_batch_w = |s_cur: CUstream,
                             w: &Df2Weight,
@@ -3993,5 +4009,32 @@ mod df2_ring_park_tests_694 {
                 && nt_body.contains("cuEventRecord)(cv.ev_ring_h2d, self.ctx.compute_stream)"),
             "note_tokens must guard pinned_ring_ids reuse with ev_ring_h2d (#767)"
         );
+    }
+
+    #[test]
+    fn df2_wide_gemm_929_planner_halves_weight_reads_and_rejects_faults() {
+        use crate::generated_low_ir::plan_df2_wide_gemm_929_packed_ir;
+        // Wide mode (min_wide_c = 1): C=8 -> gy=1, C=16 -> gy=2, C=32 -> gy=4, bx=256, kid=2
+        for (c, expected_gy) in [(1u64, 1u64), (5, 1), (8, 1), (9, 2), (16, 2), (32, 4)] {
+            let p = plan_df2_wide_gemm_929_packed_ir(2048, 10240, c, 4, 1);
+            assert_eq!(p & 0xFFFF, 32);
+            assert_eq!((p >> 16) & 0xFFFF, expected_gy);
+            assert_eq!((p >> 32) & 0xFFFF, 256);
+            assert_eq!((p >> 48) & 0xFF, 2);
+        }
+        // Narrow fallback (min_wide_c = 65): C=8 -> gy=2, C=16 -> gy=4, C=32 -> gy=8, bx=128, kid=1
+        for (c, expected_gy) in [(8u64, 2u64), (16, 4), (32, 8)] {
+            let p = plan_df2_wide_gemm_929_packed_ir(2048, 10240, c, 4, 65);
+            assert_eq!((p >> 16) & 0xFFFF, expected_gy);
+            assert_eq!((p >> 32) & 0xFFFF, 128);
+            assert_eq!((p >> 48) & 0xFF, 1);
+        }
+        // Planted faults rejected (0)
+        assert_eq!(plan_df2_wide_gemm_929_packed_ir(0, 2048, 8, 2, 1), 0);
+        assert_eq!(plan_df2_wide_gemm_929_packed_ir(100, 2048, 8, 2, 1), 0);
+        assert_eq!(plan_df2_wide_gemm_929_packed_ir(2048, 2048, 0, 2, 1), 0);
+        assert_eq!(plan_df2_wide_gemm_929_packed_ir(2048, 2048, 65, 2, 1), 0);
+        assert_eq!(plan_df2_wide_gemm_929_packed_ir(2048, 2048, 8, 0, 1), 0);
+        assert_eq!(plan_df2_wide_gemm_929_packed_ir(2048, 2048, 8, 3, 1), 0);
     }
 }
