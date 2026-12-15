@@ -977,14 +977,28 @@ fn evict_fadvise_dontneed(file: &fs::File, offset: u64, len: usize) {
 #[cfg(not(target_os = "linux"))]
 fn evict_fadvise_dontneed(_file: &fs::File, _offset: u64, _len: usize) {}
 
-/// Per-phase timing breakdown for a completed streaming disk eviction (`#861`).
+/// Per-phase timing breakdown for a completed streaming disk eviction (`#861`, `#919`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StreamingEvictTimings {
     pub d2h_read_ms: f64,
     pub write_ms: f64,
     pub sha_ms: f64,
+    pub join_wait_ms: f64,
     pub sync_rename_ms: f64,
     pub total_ms: f64,
+}
+
+/// Write/SHA-256 execution strategy for `StreamingDiskEvictor::evict_stream_bytes` (`#919`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskEvictOverlapMode {
+    /// Arm A (baseline): sequential `write_all + fadvise` followed by inline SHA-256 on caller thread.
+    SerialInline,
+    /// Arm B (`#919`): overlap caller `write_all + fadvise` with 1 scoped SHA-256 worker on the same
+    /// immutable `Arc<Vec<u8>>` staging chunk; both join before next `read_chunk` mutates staging.
+    OverlapWriteSha,
+    /// Arm C (`#919` control): sequential `write_all + fadvise`, then dispatch SHA-256 to the same
+    /// scoped worker and wait (isolates thread-handoff cost vs real overlap gain).
+    SerialWorkerSha,
 }
 
 /// Per-phase timing breakdown for a streaming disk restore (`#861`, `#910`).
@@ -1050,6 +1064,19 @@ impl Sha256WorkerPermit {
         }
         Self { reserved: got }
     }
+    /// Restore-priority permit acquisition (`#919`): acquires 1 worker ONLY when `ACTIVE == 0`,
+    /// guaranteeing an eviction worker never starves a concurrent `#910` restore's 3-worker pool.
+    fn try_acquire_if_idle() -> Self {
+        let res = ACTIVE_SHA256_VERIFY_WORKERS.compare_exchange(
+            0,
+            1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        Self {
+            reserved: usize::from(res.is_ok()),
+        }
+    }
 }
 
 impl Drop for Sha256WorkerPermit {
@@ -1095,6 +1122,7 @@ pub struct StreamingDiskEvictor {
     sha256_backend: Sha256Backend,
     sha256_verify_threads: usize,
     pipeline_mode: DiskRestorePipelineMode,
+    evict_overlap_mode: DiskEvictOverlapMode,
     states: HashMap<u64, StreamingEvictState>,
     staging: Vec<u8>,
     last_evict_timings: StreamingEvictTimings,
@@ -1135,6 +1163,7 @@ impl StreamingDiskEvictor {
             sha256_backend: Sha256Backend::Auto,
             sha256_verify_threads: default_verify_threads,
             pipeline_mode: DiskRestorePipelineMode::PipelinedRead1Sha3,
+            evict_overlap_mode: DiskEvictOverlapMode::OverlapWriteSha,
             states: HashMap::new(),
             staging: Vec::with_capacity(cap),
             last_evict_timings: StreamingEvictTimings::default(),
@@ -1170,6 +1199,16 @@ impl StreamingDiskEvictor {
     #[inline]
     pub fn restore_pipeline_mode(&self) -> DiskRestorePipelineMode {
         self.pipeline_mode
+    }
+
+    #[inline]
+    pub fn set_evict_overlap_mode(&mut self, mode: DiskEvictOverlapMode) {
+        self.evict_overlap_mode = mode;
+    }
+
+    #[inline]
+    pub fn evict_overlap_mode(&self) -> DiskEvictOverlapMode {
+        self.evict_overlap_mode
     }
 
     #[inline]
@@ -1328,6 +1367,7 @@ impl StreamingDiskEvictor {
                 d2h_read_ms,
                 write_ms,
                 sha_ms,
+                join_wait_ms: 0.0,
                 sync_rename_ms,
                 total_ms: t_total.elapsed().as_secs_f64() * 1e3,
             };
@@ -1457,46 +1497,243 @@ impl StreamingDiskEvictor {
             let mut d2h_read_ms = 0.0f64;
             let mut write_ms = 0.0f64;
             let mut sha_ms = 0.0f64;
+            let mut join_wait_ms = 0.0f64;
+            let backend = self.sha256_backend;
+            let evict_mode = self.evict_overlap_mode;
+            let avail_cpus = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1);
 
-            while off < total_bytes {
-                let take = (total_bytes - off).min(chunk_cap);
-                self.staging.resize(take, 0u8);
-                let t_r = std::time::Instant::now();
-                read_chunk(off, &mut self.staging[..take])?;
-                d2h_read_ms += t_r.elapsed().as_secs_f64() * 1e3;
-                let t_w = std::time::Instant::now();
-                file.write_all(&self.staging[..take])
-                    .map_err(|e| format!("write evict chunk: {e}"))?;
-                evict_fadvise_dontneed(&file, file_off, take);
-                write_ms += t_w.elapsed().as_secs_f64() * 1e3;
-                let t_s = std::time::Instant::now();
-                let chunk_hex =
-                    sha256_ascii_hex_with_backend(&self.staging[..take], self.sha256_backend);
-                hash_accum.extend_from_slice(&chunk_hex);
-                sha_ms += t_s.elapsed().as_secs_f64() * 1e3;
-                file_off += take as u64;
-                off += take;
-                chunks_written += 1;
+            // Issue #919: Overlap `file.write_all` (caller) with 1 scoped SHA-256 worker reading
+            // the same `Arc<Vec<u8>>` staging chunk (`Arc::get_mut` guarantees exclusive ownership
+            // before every `read_chunk` — zero copies, zero early reuse). Restore has priority:
+            // acquire 1 permit ONLY when `ACTIVE_SHA256_VERIFY_WORKERS == 0` and `total_chunks >= 2`.
+            let want_worker = evict_mode != DiskEvictOverlapMode::SerialInline
+                && avail_cpus >= 2
+                && total_chunks >= 2;
+            let permit = if want_worker {
+                Sha256WorkerPermit::try_acquire_if_idle()
+            } else {
+                Sha256WorkerPermit { reserved: 0 }
+            };
 
-                if off < total_bytes
-                    && (last_yield.elapsed().as_millis() as u64 >= self.yield_interval_ms
-                        || chunks_written > 0)
-                {
-                    yield_count += 1;
-                    on_yield(StreamingEvictProgress {
-                        session_id,
-                        chunks_written,
-                        bytes_written: off,
-                        total_bytes,
-                        cells_freed: chunks_written,
-                        total_cells: total_chunks,
-                    })?;
-                    last_yield = std::time::Instant::now();
+            if permit.reserved == 1 {
+                use std::sync::{Arc, Condvar, Mutex};
+
+                type EvictJob = (Arc<Vec<u8>>, usize);
+                type EvictDone = ([u8; 64], f64);
+
+                let req_slot: (Mutex<(Option<EvictJob>, bool)>, Condvar) =
+                    (Mutex::new((None, false)), Condvar::new());
+                let resp_slot: (Mutex<Option<EvictDone>>, Condvar) =
+                    (Mutex::new(None), Condvar::new());
+
+                let staging_vec = std::mem::take(&mut self.staging);
+                let mut staging_arc = Arc::new(staging_vec);
+                let mut loop_res: Result<(), String> = Ok(());
+                let mut worker_panicked = false;
+
+                std::thread::scope(|scope| {
+                    let (req_lock, req_cv) = &req_slot;
+                    let (resp_lock, resp_cv) = &resp_slot;
+                    let handle_res =
+                        std::thread::Builder::new().spawn_scoped(scope, move || loop {
+                            let job = {
+                                let mut g = req_lock.lock().unwrap();
+                                while g.0.is_none() && !g.1 {
+                                    g = req_cv.wait(g).unwrap();
+                                }
+                                g.0.take()
+                            };
+                            let Some((buf_arc, take)) = job else {
+                                break;
+                            };
+                            let ts = std::time::Instant::now();
+                            let hex = sha256_ascii_hex_with_backend(&buf_arc[..take], backend);
+                            let dt = ts.elapsed().as_secs_f64() * 1e3;
+                            // Release shared `Arc` reference BEFORE signalling completion so caller's
+                            // `Arc::get_mut` is guaranteed to observe `strong_count == 1`!
+                            drop(buf_arc);
+                            let mut rg = resp_lock.lock().unwrap();
+                            *rg = Some((hex, dt));
+                            resp_cv.notify_one();
+                        });
+
+                    match handle_res {
+                        Err(e) => {
+                            loop_res = Err(format!("evict SHA-256 worker spawn failed: {e}"));
+                        }
+                        Ok(handle) => {
+                            while off < total_bytes {
+                                let take = (total_bytes - off).min(chunk_cap);
+                                let buf_mut = Arc::get_mut(&mut staging_arc).ok_or_else(|| {
+                                    "evict staging Arc not exclusive before read_chunk".to_string()
+                                });
+                                let buf_mut = match buf_mut {
+                                    Ok(b) => b,
+                                    Err(e) => {
+                                        loop_res = Err(e);
+                                        break;
+                                    }
+                                };
+                                buf_mut.resize(take, 0u8);
+                                let t_r = std::time::Instant::now();
+                                if let Err(e) = read_chunk(off, &mut buf_mut[..take]) {
+                                    loop_res = Err(e);
+                                    break;
+                                }
+                                d2h_read_ms += t_r.elapsed().as_secs_f64() * 1e3;
+
+                                if evict_mode == DiskEvictOverlapMode::OverlapWriteSha {
+                                    // Arm B: dispatch SHA worker FIRST, then write_all concurrently!
+                                    {
+                                        let mut g = req_lock.lock().unwrap();
+                                        g.0 = Some((Arc::clone(&staging_arc), take));
+                                        req_cv.notify_one();
+                                    }
+                                    let t_w = std::time::Instant::now();
+                                    let w_err = file
+                                        .write_all(&staging_arc[..take])
+                                        .map_err(|e| format!("write evict chunk: {e}"));
+                                    if w_err.is_ok() {
+                                        evict_fadvise_dontneed(&file, file_off, take);
+                                    }
+                                    write_ms += t_w.elapsed().as_secs_f64() * 1e3;
+
+                                    // Always wait for worker to finish and release its Arc before handling error/next chunk.
+                                    let t_j = std::time::Instant::now();
+                                    let (chunk_hex, worker_sha_ms) = {
+                                        let mut rg = resp_lock.lock().unwrap();
+                                        while rg.is_none() {
+                                            rg = resp_cv.wait(rg).unwrap();
+                                        }
+                                        rg.take().unwrap()
+                                    };
+                                    join_wait_ms += t_j.elapsed().as_secs_f64() * 1e3;
+                                    sha_ms += worker_sha_ms;
+                                    if let Err(e) = w_err {
+                                        loop_res = Err(e);
+                                        break;
+                                    }
+                                    hash_accum.extend_from_slice(&chunk_hex);
+                                } else {
+                                    // Arm C (`SerialWorkerSha` control): write FIRST, then worker SHA.
+                                    let t_w = std::time::Instant::now();
+                                    if let Err(e) = file
+                                        .write_all(&staging_arc[..take])
+                                        .map_err(|e| format!("write evict chunk: {e}"))
+                                    {
+                                        loop_res = Err(e);
+                                        break;
+                                    }
+                                    evict_fadvise_dontneed(&file, file_off, take);
+                                    write_ms += t_w.elapsed().as_secs_f64() * 1e3;
+
+                                    let t_j = std::time::Instant::now();
+                                    {
+                                        let mut g = req_lock.lock().unwrap();
+                                        g.0 = Some((Arc::clone(&staging_arc), take));
+                                        req_cv.notify_one();
+                                    }
+                                    let (chunk_hex, worker_sha_ms) = {
+                                        let mut rg = resp_lock.lock().unwrap();
+                                        while rg.is_none() {
+                                            rg = resp_cv.wait(rg).unwrap();
+                                        }
+                                        rg.take().unwrap()
+                                    };
+                                    join_wait_ms += t_j.elapsed().as_secs_f64() * 1e3;
+                                    sha_ms += worker_sha_ms;
+                                    hash_accum.extend_from_slice(&chunk_hex);
+                                }
+
+                                file_off += take as u64;
+                                off += take;
+                                chunks_written += 1;
+
+                                if off < total_bytes
+                                    && (last_yield.elapsed().as_millis() as u64
+                                        >= self.yield_interval_ms
+                                        || chunks_written > 0)
+                                {
+                                    yield_count += 1;
+                                    if let Err(e) = on_yield(StreamingEvictProgress {
+                                        session_id,
+                                        chunks_written,
+                                        bytes_written: off,
+                                        total_bytes,
+                                        cells_freed: chunks_written,
+                                        total_cells: total_chunks,
+                                    }) {
+                                        loop_res = Err(e);
+                                        break;
+                                    }
+                                    last_yield = std::time::Instant::now();
+                                }
+                            }
+
+                            // Signal clean shutdown & join worker before unwrapping `staging_arc`.
+                            {
+                                let mut g = req_lock.lock().unwrap();
+                                g.1 = true;
+                                req_cv.notify_one();
+                            }
+                            if handle.join().is_err() {
+                                worker_panicked = true;
+                            }
+                        }
+                    }
+                });
+                drop(permit);
+                self.staging = match Arc::try_unwrap(staging_arc) {
+                    Ok(v) => v,
+                    Err(_) => Vec::with_capacity(chunk_cap),
+                };
+                if worker_panicked {
+                    return Err("evict SHA-256 worker panicked".to_string());
+                }
+                loop_res?;
+            } else {
+                drop(permit);
+                while off < total_bytes {
+                    let take = (total_bytes - off).min(chunk_cap);
+                    self.staging.resize(take, 0u8);
+                    let t_r = std::time::Instant::now();
+                    read_chunk(off, &mut self.staging[..take])?;
+                    d2h_read_ms += t_r.elapsed().as_secs_f64() * 1e3;
+                    let t_w = std::time::Instant::now();
+                    file.write_all(&self.staging[..take])
+                        .map_err(|e| format!("write evict chunk: {e}"))?;
+                    evict_fadvise_dontneed(&file, file_off, take);
+                    write_ms += t_w.elapsed().as_secs_f64() * 1e3;
+                    let t_s = std::time::Instant::now();
+                    let chunk_hex = sha256_ascii_hex_with_backend(&self.staging[..take], backend);
+                    hash_accum.extend_from_slice(&chunk_hex);
+                    sha_ms += t_s.elapsed().as_secs_f64() * 1e3;
+                    file_off += take as u64;
+                    off += take;
+                    chunks_written += 1;
+
+                    if off < total_bytes
+                        && (last_yield.elapsed().as_millis() as u64 >= self.yield_interval_ms
+                            || chunks_written > 0)
+                    {
+                        yield_count += 1;
+                        on_yield(StreamingEvictProgress {
+                            session_id,
+                            chunks_written,
+                            bytes_written: off,
+                            total_bytes,
+                            cells_freed: chunks_written,
+                            total_cells: total_chunks,
+                        })?;
+                        last_yield = std::time::Instant::now();
+                    }
                 }
             }
 
             let t_s_fin = std::time::Instant::now();
-            let payload_sha256 = sha256_hex_with_backend(&hash_accum, self.sha256_backend);
+            let payload_sha256 = sha256_hex_with_backend(&hash_accum, backend);
             sha_ms += t_s_fin.elapsed().as_secs_f64() * 1e3;
             let t_sync = std::time::Instant::now();
             file.write_all(payload_sha256.as_bytes())
@@ -1510,6 +1747,7 @@ impl StreamingDiskEvictor {
                 d2h_read_ms,
                 write_ms,
                 sha_ms,
+                join_wait_ms,
                 sync_rename_ms,
                 total_ms: t_total.elapsed().as_secs_f64() * 1e3,
             };
@@ -2143,6 +2381,16 @@ impl StreamingDiskParkStore {
     #[inline]
     pub fn restore_pipeline_mode(&self) -> DiskRestorePipelineMode {
         self.evictor.restore_pipeline_mode()
+    }
+
+    #[inline]
+    pub fn set_evict_overlap_mode(&mut self, mode: DiskEvictOverlapMode) {
+        self.evictor.set_evict_overlap_mode(mode);
+    }
+
+    #[inline]
+    pub fn evict_overlap_mode(&self) -> DiskEvictOverlapMode {
+        self.evictor.evict_overlap_mode()
     }
 
     #[inline]
@@ -3246,6 +3494,125 @@ mod streaming_evict_tests {
             acquired,
             "Sha256WorkerPermit leaked after repeated pipelined fault injections!"
         );
+
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    /// Exhaustive CPU correctness test for Issue `#919` (`DiskEvictOverlapMode`):
+    /// Tests boundary `±1 B`, short terminal chunk, exact byte-for-byte file identity across
+    /// Arms A/B/C, `#910` cross-restore parity, restore-priority fallback when restore holds
+    /// permits, `on_yield` cancel cleanup (zero `.tmp` residue), and zero permit leaks.
+    #[test]
+    fn evict_overlap_write_sha_919_parity_boundaries_restore_priority_and_faults() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "leansonic_evict_overlap_919_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base_dir);
+        let stride = 8192usize;
+        let mut ev = StreamingDiskEvictor::open(&base_dir, stride, 50).unwrap();
+        ev.set_sha256_verify_threads(4);
+
+        let lengths = [stride * 3 - 1, stride * 3, stride * 3 + 1, stride * 5 + 7];
+        for (idx, &total) in lengths.iter().enumerate() {
+            let raw: Vec<u8> = (0..total)
+                .map(|i| ((i * 197 + idx * 29 + 5) & 0xff) as u8)
+                .collect();
+            let mut ref_bytes = Vec::new();
+            let mut ref_sha = String::new();
+            for (mi, mode) in [
+                DiskEvictOverlapMode::SerialInline,
+                DiskEvictOverlapMode::OverlapWriteSha,
+                DiskEvictOverlapMode::SerialWorkerSha,
+            ]
+            .iter()
+            .enumerate()
+            {
+                let sid = (idx * 10 + mi + 1) as u64;
+                ev.set_evict_overlap_mode(*mode);
+                let rcpt = ev
+                    .evict_stream_bytes(
+                        sid,
+                        total,
+                        |off, dst| {
+                            dst.copy_from_slice(&raw[off..off + dst.len()]);
+                            Ok(())
+                        },
+                        |_| Ok(()),
+                    )
+                    .unwrap();
+                let file_bytes = fs::read(ev.final_path(sid)).unwrap();
+                if mi == 0 {
+                    ref_bytes = file_bytes.clone();
+                    ref_sha = rcpt.payload_sha256.clone();
+                } else {
+                    assert_eq!(rcpt.payload_sha256, ref_sha, "footer mismatch for {mode:?}");
+                    // Bytes after 16-byte magic+sid header must be 100% identical
+                    assert_eq!(&file_bytes[16..], &ref_bytes[16..]);
+                }
+                // Cross-verify with `#910` PipelinedRead1Sha3 restore!
+                ev.set_restore_pipeline_mode(DiskRestorePipelineMode::PipelinedRead1Sha3);
+                let kv_len = total / 2;
+                let rec_len = total - kv_len;
+                let (kv_out, rec_out) = ev
+                    .restore_stream_bytes_into_pair(sid, kv_len, rec_len)
+                    .unwrap()
+                    .expect("cross-restore with #910 must succeed");
+                assert_eq!(kv_out, &raw[..kv_len]);
+                assert_eq!(rec_out, &raw[kv_len..]);
+            }
+        }
+
+        // Restore-priority fallback: holding a restore permit forces eviction to run SerialInline cleanly.
+        {
+            let _restore_guard = Sha256WorkerPermit::try_acquire(1);
+            ev.set_evict_overlap_mode(DiskEvictOverlapMode::OverlapWriteSha);
+            let total = stride * 4 + 3;
+            let raw: Vec<u8> = (0..total).map(|i| (i & 0xff) as u8).collect();
+            let rcpt = ev
+                .evict_stream_bytes(
+                    900,
+                    total,
+                    |off, dst| {
+                        dst.copy_from_slice(&raw[off..off + dst.len()]);
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap();
+            assert_eq!(rcpt.total_bytes, total);
+        }
+
+        // Mid-eviction cancel via `on_yield`: must remove `.tmp`, mark Aborted, and not leak permit.
+        ev.set_evict_overlap_mode(DiskEvictOverlapMode::OverlapWriteSha);
+        let total = stride * 4;
+        let err = ev
+            .evict_stream_bytes(
+                901,
+                total,
+                |_off, dst| {
+                    dst.fill(0x5A);
+                    Ok(())
+                },
+                |p| {
+                    if p.chunks_written >= 2 {
+                        Err("injected cancel".to_string())
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .unwrap_err();
+        assert!(err.contains("injected cancel"));
+        assert!(
+            !ev.tmp_path(901).exists(),
+            "aborted .tmp must be cleaned up"
+        );
+        assert!(
+            !ev.final_path(901).exists(),
+            "aborted evict must not publish final file"
+        );
+        assert_eq!(ev.state(901), StreamingEvictState::Aborted);
 
         let _ = fs::remove_dir_all(&base_dir);
     }

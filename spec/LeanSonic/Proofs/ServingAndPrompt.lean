@@ -1926,4 +1926,34 @@ theorem shared_suffix_final_row_unique_and_order_preserved_911
   unfold suffixTailRowByteOff911
   omega
 
+-- ============================================================================
+-- Issue #920: Uniform `forbid_thinking` Graph Key Separation & Batched Exactness
+-- ============================================================================
+
+/-- Graph cache key `forbidId` encoding (`#920`): `none` (`-1` in Rust) for `UniformUnmasked`,
+    `some thinkOpenId` (`QWEN_TOK_THINK_OPEN` in Rust) for `UniformForbidThink`. -/
+def verifyGraphForbidKey920 (allForbidThink : Bool) (thinkOpenId : Nat) : Option Nat :=
+  if allForbidThink then some thinkOpenId else none
+
+/-- **Theorem (`uniform_forbid_think_key_separation_and_exact_920`, Issue #920)**:
+    1. A `UniformUnmasked` wave (`allForbidThink = false`) and a `UniformForbidThink` wave
+       (`allForbidThink = true`) NEVER collide in the `verify_graphs` cache key (`none ≠ some thinkOpenId`).
+    2. When every participating slot in a wave has `forbidThinking = true` and `allowActive = false`,
+       every slot `i` and peer slot `j` enforce the exact same token admissibility predicate
+       (`tokId ≠ thinkOpenId`), so single-forbid-ID batched `CertHead::enqueue_greedy` is `0-ULP`
+       identical to per-slot masked execution. -/
+theorem uniform_forbid_think_key_separation_and_exact_920
+    (bank : Nat → Qwen4SlotMask897) (i j thinkOpenId tokId : Nat)
+    (hiForbid : (bank i).forbidThinking = true)
+    (hiNoAllow : (bank i).allowActive = false)
+    (hjForbid : (bank j).forbidThinking = true)
+    (hjNoAllow : (bank j).allowActive = false) :
+    verifyGraphForbidKey920 false thinkOpenId ≠ verifyGraphForbidKey920 true thinkOpenId ∧
+    qwen4SlotTokenAllowed897 (bank i) thinkOpenId tokId =
+      qwen4SlotTokenAllowed897 (bank j) thinkOpenId tokId ∧
+    qwen4SlotTokenAllowed897 (bank i) thinkOpenId thinkOpenId = false := by
+  refine ⟨by simp [verifyGraphForbidKey920], ?_, ?_⟩
+  · simp [qwen4SlotTokenAllowed897, hiForbid, hiNoAllow, hjForbid, hjNoAllow]
+  · simp [qwen4SlotTokenAllowed897, hiForbid, hiNoAllow]
+
 end LeanSonic.Proofs

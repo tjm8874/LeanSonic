@@ -1079,8 +1079,10 @@ struct Q4MsVerifySnap {
     ple_key_snap: DeviceBuf,    // [max_b, 8192] F32 (Issue #730: disjoint from pf_scratch arena)
     qsa_idx_k_snap: DeviceBuf,  // [10, max_b, 128] F32 (Issue #669 Track 2)
     qsa_idx_q_b: DeviceBuf,     // [max_b, 4, 128] F32 (Issue #669 Track 2)
-    verify_graphs: std::collections::HashMap<(usize, usize, bool, usize, usize), CapturedGraphExec>,
+    verify_graphs:
+        std::collections::HashMap<(usize, usize, bool, usize, usize, i32), CapturedGraphExec>,
     graph_failed: bool,
+    forbid_graph_failed: bool,
     // Issue #648: Auxiliary non-blocking stream & events for async GDN/PLE commit beside DFlash 2.
     commit_stream: crate::cuda_ffi::CUstream,
     ev_verify_done: crate::cuda_ffi::CUevent,

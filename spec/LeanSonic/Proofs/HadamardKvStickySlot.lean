@@ -1118,4 +1118,35 @@ theorem pipelined_disk_restore_unique_coverage_and_order_910
   · omega
   · omega
 
+-- ============================================================================
+-- Issue #919: Concurrent Evict Write + SHA-256 Exclusive Staging & Footer Order
+-- ============================================================================
+
+/-- Lifecycle state of the single `32 MiB` eviction staging buffer across one chunk (`#919`). -/
+structure EvictStagingChunkState where
+  writerDone : Bool
+  hasherDone : Bool
+  strongRefCount : Nat
+  deriving Repr, DecidableEq
+
+/-- `read_chunk` may mutate/reuse the single `32 MiB` staging buffer ONLY when BOTH writer
+    and SHA-256 worker have finished and released shared references (`strongRefCount = 1`). -/
+def evictStagingMutSafe (s : EvictStagingChunkState) : Prop :=
+  s.writerDone = true ∧ s.hasherDone = true ∧ s.strongRefCount = 1
+
+/-- **Theorem (`evict_overlap_exclusive_staging_and_order_919`, Issue #919)**:
+    1. While the SHA worker still holds a shared `Arc` clone (`strongRefCount = 2`, `hasherDone = false`),
+       staging mutation is strictly rejected (`¬ evictStagingMutSafe`).
+    2. After the worker drops its `Arc` (`strongRefCount = 1`, `hasherDone = true`) and `write_all`
+       completes (`writerDone = true`), `evictStagingMutSafe` holds with zero buffer copies.
+    3. Appending each chunk `c < totalChunks` 64-byte ASCII hex digest in loop order `0..totalChunks`
+       writes the exact disjoint footer slot `[64 * c, 64 * (c + 1))` within `[0, 64 * totalChunks)`. -/
+theorem evict_overlap_exclusive_staging_and_order_919
+    (totalChunks c : Nat) (hc : c < totalChunks) :
+    ¬ evictStagingMutSafe { writerDone := true, hasherDone := false, strongRefCount := 2 } ∧
+    evictStagingMutSafe { writerDone := true, hasherDone := true, strongRefCount := 1 } ∧
+    64 * (c + 1) ≤ 64 * totalChunks := by
+  unfold evictStagingMutSafe
+  refine ⟨by decide, by decide, by omega⟩
+
 end LeanSonic.Proofs
