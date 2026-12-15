@@ -598,12 +598,16 @@ pub fn canonicalize_tool_param_value(raw: &str) -> String {
 
 /// Deterministic canonical signature of ordered `(key, value)` tool parameters (`#943`).
 pub fn canonicalize_tool_call_args(params: &[(String, String)]) -> String {
+    let mut sorted: Vec<(&str, String)> = params
+        .iter()
+        .map(|(k, v)| (k.as_str(), canonicalize_tool_param_value(v)))
+        .collect();
+    sorted.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
     let mut out = String::from("{");
-    for (idx, (k, v)) in params.iter().enumerate() {
+    for (idx, (k, cv)) in sorted.into_iter().enumerate() {
         if idx > 0 {
             out.push(',');
         }
-        let cv = canonicalize_tool_param_value(v);
         out.push('"');
         out.push_str(&json_escape(k));
         out.push_str("\":\"");
@@ -612,6 +616,81 @@ pub fn canonicalize_tool_call_args(params: &[(String, String)]) -> String {
     }
     out.push('}');
     out
+}
+
+/// Format parsed Qwen4 tool-call parameters into a valid OpenAI `"arguments"` JSON object string
+/// preserving parameter order and JSON primitive types (`true`/`false`/`null`/numbers/objects/arrays)
+/// so OpenAI clients can directly parse and echo Turn 1 `tool_calls` back on Turn 2 (`#946`).
+pub fn format_openai_tool_call_json_args(params: &[(String, String)]) -> String {
+    let mut out = String::from("{");
+    for (idx, (k, raw)) in params.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let cv = canonicalize_tool_param_value(raw);
+        let t = cv.trim();
+        let is_json_primitive = matches!(t, "true" | "false" | "null")
+            || is_canonical_json_number_str(t)
+            || ((t.starts_with('{') && t.ends_with('}'))
+                || (t.starts_with('[') && t.ends_with(']')));
+        out.push('"');
+        out.push_str(&json_escape(k));
+        out.push_str("\":");
+        if is_json_primitive {
+            out.push_str(t);
+        } else {
+            out.push('"');
+            out.push_str(&json_escape(&cv));
+            out.push('"');
+        }
+    }
+    out.push('}');
+    out
+}
+
+fn is_canonical_json_number_str(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    if b[i] == b'-' {
+        i += 1;
+        if i >= b.len() {
+            return false;
+        }
+    }
+    if b[i] == b'0' {
+        i += 1;
+    } else if b[i].is_ascii_digit() {
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+    } else {
+        return false;
+    }
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        if i >= b.len() || !b[i].is_ascii_digit() {
+            return false;
+        }
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    if i < b.len() && matches!(b[i], b'e' | b'E') {
+        i += 1;
+        if i < b.len() && matches!(b[i], b'+' | b'-') {
+            i += 1;
+        }
+        if i >= b.len() || !b[i].is_ascii_digit() {
+            return false;
+        }
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    i == b.len()
 }
 
 /// Parsed Qwen4 XML `<tool_call>` block extracted from model-generated assistant output (`#943`).

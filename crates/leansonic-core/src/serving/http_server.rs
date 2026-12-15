@@ -2,7 +2,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -237,12 +237,58 @@ fn parse_reserve_mib(body: &str) -> Result<usize, &'static str> {
         .map_err(|_| "`reserve_mib` integer overflow")
 }
 
+/// Parses Qwen4 `<tool_call>` blocks from model output, records any non-canonical parameter
+/// spellings into the single HTTP-layer `WrittenToolCallCache` under `{req_id}-tc{idx}`, and
+/// formats the exact OpenAI JSON `"tool_calls"` array items using those identical `id`s (`#946`).
+fn record_and_format_openai_tool_calls(
+    written_calls: &std::sync::Mutex<WrittenToolCallCache>,
+    req_id: &str,
+    raw_output: &str,
+    include_index: bool,
+) -> String {
+    if !raw_output.contains("<tool_call>") {
+        return String::new();
+    }
+    let parsed = parse_qwen4_xml_tool_calls(raw_output);
+    if parsed.is_empty() {
+        return String::new();
+    }
+    let mut items = Vec::with_capacity(parsed.len());
+    let mut wc_guard = written_calls.lock().ok();
+    for (idx, call) in parsed.into_iter().enumerate() {
+        let cid = format!("{req_id}-tc{idx}");
+        let name_esc = json_escape(&call.name);
+        let openai_args = format_openai_tool_call_json_args(&call.raw_params);
+        let args_esc = json_escape(&openai_args);
+        if include_index {
+            items.push(format!(
+                "{{\"index\":{idx},\"id\":\"{cid}\",\"type\":\"function\",\"function\":{{\"name\":\"{name_esc}\",\"arguments\":\"{args_esc}\"}}}}"
+            ));
+        } else {
+            items.push(format!(
+                "{{\"id\":\"{cid}\",\"type\":\"function\",\"function\":{{\"name\":\"{name_esc}\",\"arguments\":\"{args_esc}\"}}}}"
+            ));
+        }
+        if let Some(ref mut wc) = wc_guard {
+            wc.record(
+                &cid,
+                &call.name,
+                &call.canonical_args,
+                call.non_canonical_params,
+            );
+        }
+    }
+    items.join(",")
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_http_connection(
     mut stream: TcpStream,
     leases: &SlotLeaseManager,
     vram_ctrl: &crate::elastic_slot_pool::BPauseController,
     salt: &SaltAdmissionController,
     written_calls: &std::sync::Mutex<WrittenToolCallCache>,
+    req_seq: &AtomicU64,
     default_model: &str,
     backend: &dyn ServingBackend,
 ) {
@@ -491,7 +537,8 @@ fn handle_http_connection(
             };
 
             let created = unix_timestamp_secs();
-            let req_id = format!("chatcmpl-leansonic-s{}", lease.slot_id);
+            let seq = req_seq.fetch_add(1, Ordering::Relaxed);
+            let req_id = format!("chatcmpl-leansonic-s{}-r{seq}", lease.slot_id);
 
             if req.stream {
                 // OpenAI SSE (`text/event-stream`) guarded by `SseProtocolGuard`!
@@ -610,14 +657,22 @@ fn handle_http_connection(
 
                 match gen_res {
                     Ok(out) if !write_failed => {
-                        if is_chat && out.text.contains("<tool_call>") {
-                            if let Ok(mut wc) = written_calls.lock() {
-                                let parsed = parse_qwen4_xml_tool_calls(&out.text);
-                                let cids: Vec<String> = (0..parsed.len())
-                                    .map(|idx| format!("{req_id}-tc{idx}"))
-                                    .collect();
-                                let cid_refs: Vec<&str> = cids.iter().map(String::as_str).collect();
-                                wc.record_from_qwen4_output(&cid_refs, &out.text);
+                        if is_chat {
+                            let tc_json = record_and_format_openai_tool_calls(
+                                written_calls,
+                                &req_id,
+                                &out.text,
+                                true,
+                            );
+                            if !tc_json.is_empty() {
+                                guard
+                                    .transition(SseFrameKind::ContentDelta)
+                                    .expect("valid SSE tool_calls delta transition");
+                                let tc_chunk = format!(
+                                    "data: {{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{tc_json}]}},\"finish_reason\":null}}]}}\n\n",
+                                    out.model
+                                );
+                                let _ = stream.write_all(tc_chunk.as_bytes());
                             }
                         }
                         let terminal_burst = build_terminal_sse_burst(
@@ -677,16 +732,21 @@ fn handle_http_connection(
                     }
                 };
                 let escaped_text = json_escape(&out.text);
-                if is_chat && out.text.contains("<tool_call>") {
-                    if let Ok(mut wc) = written_calls.lock() {
-                        let parsed = parse_qwen4_xml_tool_calls(&out.text);
-                        let cids: Vec<String> = (0..parsed.len())
-                            .map(|idx| format!("{req_id}-tc{idx}"))
-                            .collect();
-                        let cid_refs: Vec<&str> = cids.iter().map(String::as_str).collect();
-                        wc.record_from_qwen4_output(&cid_refs, &out.text);
+                let tool_calls_kv = if is_chat {
+                    let tc_json = record_and_format_openai_tool_calls(
+                        written_calls,
+                        &req_id,
+                        &out.text,
+                        false,
+                    );
+                    if tc_json.is_empty() {
+                        String::new()
+                    } else {
+                        format!(",\"tool_calls\":[{tc_json}]")
                     }
-                }
+                } else {
+                    String::new()
+                };
                 let reasoning_kv = if out.reasoning_content.is_empty() {
                     String::new()
                 } else {
@@ -699,7 +759,7 @@ fn handle_http_connection(
                 let resp = if is_chat {
                     format!(
                         "{{\"id\":\"{req_id}\",\"object\":\"chat.completion\",\"created\":{created},\"model\":\"{}\",\
-                         \"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{escaped_text}\"{reasoning_kv}}},\"finish_reason\":\"{fin_str}\"}}],\
+                         \"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{escaped_text}\"{reasoning_kv}{tool_calls_kv}}},\"finish_reason\":\"{fin_str}\"}}],\
                          \"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
                         out.model,
                         out.usage.prompt_tokens,
@@ -798,6 +858,7 @@ pub fn serve_openai_http_with_listener_backend_and_admission(
         default_pool,
     ));
     let written_calls = Arc::new(std::sync::Mutex::new(WrittenToolCallCache::default()));
+    let req_seq = Arc::new(AtomicU64::new(0));
     for incoming in listener.incoming() {
         if shutdown.load(Ordering::Acquire) {
             break;
@@ -810,6 +871,7 @@ pub fn serve_openai_http_with_listener_backend_and_admission(
             let vram_ref = Arc::clone(&vram_ctrl);
             let salt_ref = Arc::clone(&salt);
             let written_ref = Arc::clone(&written_calls);
+            let req_seq_ref = Arc::clone(&req_seq);
             let model_ref = default_model.clone();
             let backend_ref = Arc::clone(&backend);
             thread::spawn(move || {
@@ -819,6 +881,7 @@ pub fn serve_openai_http_with_listener_backend_and_admission(
                     &vram_ref,
                     &salt_ref,
                     &written_ref,
+                    &req_seq_ref,
                     &model_ref,
                     backend_ref.as_ref(),
                 );
@@ -1723,6 +1786,212 @@ mod salt_http_tests {
                 "disconnect monitor failed to cancel stream={stream_flag} within 2s (#809)"
             );
         }
+
+        shutdown.store(true, Ordering::Release);
+        let _ = TcpStream::connect(addr);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn red_green_946_http_written_tool_call_cache_turn1_to_turn2_sse_and_nonstream() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        const TURN1_XML: &str = "<tool_call>\n<function=search_docs>\n<parameter=verbose>True</parameter>\n<parameter=limit>+420</parameter>\n<parameter=score>1.50</parameter>\n</function>\n</tool_call>";
+
+        type ResolvedParamsLog = Arc<Mutex<Vec<Vec<(String, String)>>>>;
+        struct ToolCallRoundtripBackend {
+            seen_resolved: ResolvedParamsLog,
+        }
+        impl ServingBackend for ToolCallRoundtripBackend {
+            fn backend_label(&self) -> String {
+                "tool-call-946".to_string()
+            }
+            fn model_ids(&self) -> Vec<String> {
+                vec!["qwen4-35b-a3b".to_string()]
+            }
+            fn generate(
+                &self,
+                _req: &GenerationRequest,
+                _slot_id: usize,
+                _on_delta: &mut dyn FnMut(&str),
+            ) -> Result<GenerationOutput, String> {
+                unreachable!()
+            }
+            fn generate_prepared_stream_cancellable(
+                &self,
+                req: &GenerationRequest,
+                _slot_id: usize,
+                _cancel: Arc<AtomicBool>,
+                _prepared_prompt_ids: Option<Vec<u32>>,
+                on_event: &mut dyn FnMut(StreamDelta<'_>),
+            ) -> Result<GenerationOutput, String> {
+                let has_assistant_tc = req.message_tool_calls.iter().any(|v| !v.is_empty());
+                if has_assistant_tc {
+                    let mut resolved = Vec::new();
+                    for calls in &req.message_tool_calls {
+                        for tc in calls {
+                            for (k, v) in &tc.parsed_params {
+                                resolved
+                                    .push((k.clone(), tc.resolved_param_text(k, v).to_string()));
+                            }
+                        }
+                    }
+                    self.seen_resolved.lock().unwrap().push(resolved);
+                    on_event(StreamDelta::Visible("done"));
+                    return Ok(GenerationOutput {
+                        model: "qwen4-35b-a3b".to_string(),
+                        text: "done".to_string(),
+                        reasoning_content: String::new(),
+                        token_ids: vec![1],
+                        step_logit_bits: Vec::new(),
+                        prefill_chunks_executed: 1,
+                        finish_reason: FinishReason::Stop,
+                        usage: OpenAiUsage::new(10, 1),
+                        elapsed_ms: 1.0,
+                    });
+                }
+                on_event(StreamDelta::Visible(TURN1_XML));
+                Ok(GenerationOutput {
+                    model: "qwen4-35b-a3b".to_string(),
+                    text: TURN1_XML.to_string(),
+                    reasoning_content: String::new(),
+                    token_ids: vec![1, 2, 3],
+                    step_logit_bits: Vec::new(),
+                    prefill_chunks_executed: 1,
+                    finish_reason: FinishReason::Stop,
+                    usage: OpenAiUsage::new(8, 3),
+                    elapsed_ms: 1.0,
+                })
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+        let addr = listener.local_addr().unwrap();
+        let seen_resolved = Arc::new(Mutex::new(Vec::new()));
+        let backend = Arc::new(ToolCallRoundtripBackend {
+            seen_resolved: Arc::clone(&seen_resolved),
+        });
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let sh_srv = Arc::clone(&shutdown);
+        let handle = std::thread::spawn(move || {
+            let _ = serve_openai_http_with_listener_and_backend(
+                listener,
+                "qwen4-35b-a3b".to_string(),
+                backend,
+                sh_srv,
+            );
+        });
+
+        let post_chat = |body: &str| -> String {
+            send_http(
+                addr,
+                &format!(
+                    "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            )
+        };
+
+        let mut emitted_ids = Vec::new();
+        for stream_flag in [false, true] {
+            // Turn 1: server emits Qwen4 `<tool_call>` XML with non-canonical spellings (`True`, `+420`, `1.50`)
+            let t1_body = format!(
+                "{{\"model\":\"qwen4-35b-a3b\",\"messages\":[{{\"role\":\"user\",\"content\":\"search\"}}],\"max_tokens\":64,\"stream\":{stream_flag}}}"
+            );
+            let t1_resp = post_chat(&t1_body);
+            assert!(t1_resp.starts_with("HTTP/1.1 200 OK"), "{t1_resp}");
+            let tc_pos = t1_resp.find("\"tool_calls\":[").unwrap_or_else(|| {
+                panic!("Turn 1 (stream={stream_flag}) HTTP response MUST emit `tool_calls` with recorded call_id (#946): {t1_resp}")
+            });
+            let tc_slice = &t1_resp[tc_pos..];
+            let cid = extract_json_string(tc_slice, "id").unwrap_or_else(|| {
+                panic!("Turn 1 (stream={stream_flag}) `tool_calls[0]` MUST carry `id` (#946): {tc_slice}")
+            });
+            assert!(
+                tc_slice.contains("\"name\":\"search_docs\""),
+                "Turn 1 tool_calls must include function name: {tc_slice}"
+            );
+            let emitted_args = extract_json_string(tc_slice, "arguments").unwrap_or_else(|| {
+                panic!("Turn 1 (stream={stream_flag}) `tool_calls[0].function` MUST carry `arguments` (#946): {tc_slice}")
+            });
+            assert_eq!(
+                emitted_args, "{\"verbose\":true,\"limit\":420,\"score\":1.5}",
+                "Turn 1 HTTP tool_calls arguments must be valid typed OpenAI JSON preserving parameter order"
+            );
+            emitted_ids.push(cid.clone());
+
+            // Turn 2a: OpenAI client echoes exact `cid` + verbatim Turn 1 `arguments` -> bit-exact order & spellings!
+            let escaped_args = json_escape(&emitted_args);
+            let t2_verbatim = format!(
+                "{{\"model\":\"qwen4-35b-a3b\",\"messages\":[\
+                 {{\"role\":\"user\",\"content\":\"search\"}},\
+                 {{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{{\"id\":\"{cid}\",\"type\":\"function\",\"function\":{{\"name\":\"search_docs\",\"arguments\":\"{escaped_args}\"}}}}]}},\
+                 {{\"role\":\"tool\",\"tool_call_id\":\"{cid}\",\"content\":\"ok\"}}\
+                 ],\"max_tokens\":16,\"stream\":false}}"
+            );
+            let t2_v_resp = post_chat(&t2_verbatim);
+            assert!(t2_v_resp.starts_with("HTTP/1.1 200 OK"), "{t2_v_resp}");
+            let got_v = seen_resolved.lock().unwrap().last().cloned().unwrap();
+            assert_eq!(
+                got_v,
+                vec![
+                    ("verbose".to_string(), "True".to_string()),
+                    ("limit".to_string(), "+420".to_string()),
+                    ("score".to_string(), "1.50".to_string()),
+                ],
+                "Turn 2 verbatim echo (from stream={stream_flag} Turn 1) MUST restore exact order & non-canonical spellings (#946)"
+            );
+
+            // Turn 2b: OpenAI client with `sort_keys=True` re-ordered JSON -> ALSO hits WrittenToolCallCache!
+            let t2_body = format!(
+                "{{\"model\":\"qwen4-35b-a3b\",\"messages\":[\
+                 {{\"role\":\"user\",\"content\":\"search\"}},\
+                 {{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{{\"id\":\"{cid}\",\"type\":\"function\",\"function\":{{\"name\":\"search_docs\",\"arguments\":\"{{\\\"limit\\\":420,\\\"score\\\":1.5,\\\"verbose\\\":true}}\"}}}}]}},\
+                 {{\"role\":\"tool\",\"tool_call_id\":\"{cid}\",\"content\":\"ok\"}}\
+                 ],\"max_tokens\":16,\"stream\":false}}"
+            );
+            let t2_resp = post_chat(&t2_body);
+            assert!(t2_resp.starts_with("HTTP/1.1 200 OK"), "{t2_resp}");
+            let got = seen_resolved.lock().unwrap().last().cloned().unwrap();
+            assert_eq!(
+                got,
+                vec![
+                    ("limit".to_string(), "+420".to_string()),
+                    ("score".to_string(), "1.50".to_string()),
+                    ("verbose".to_string(), "True".to_string()),
+                ],
+                "Turn 2 sorted-keys echo (from stream={stream_flag} Turn 1) MUST hit WrittenToolCallCache (#946)"
+            );
+        }
+
+        // Sequential requests on slot 0 MUST receive distinct call_ids (no slot-0 collision!).
+        assert_ne!(
+            emitted_ids[0], emitted_ids[1],
+            "sequential requests on slot 0 must emit distinct call_ids"
+        );
+
+        // Client-edited argument (`limit: 421`) under the exact Turn 1 `cid` MUST fail closed to canonical JSON!
+        let cid0 = &emitted_ids[0];
+        let t2_edited = format!(
+            "{{\"model\":\"qwen4-35b-a3b\",\"messages\":[\
+             {{\"role\":\"user\",\"content\":\"search\"}},\
+             {{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{{\"id\":\"{cid0}\",\"type\":\"function\",\"function\":{{\"name\":\"search_docs\",\"arguments\":\"{{\\\"limit\\\":421,\\\"score\\\":1.5,\\\"verbose\\\":true}}\"}}}}]}},\
+             {{\"role\":\"tool\",\"tool_call_id\":\"{cid0}\",\"content\":\"ok\"}}\
+             ],\"max_tokens\":16,\"stream\":false}}"
+        );
+        let t2_ed_resp = post_chat(&t2_edited);
+        assert!(t2_ed_resp.starts_with("HTTP/1.1 200 OK"), "{t2_ed_resp}");
+        let got_ed = seen_resolved.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(
+            got_ed,
+            vec![
+                ("limit".to_string(), "421".to_string()),
+                ("score".to_string(), "1.5".to_string()),
+                ("verbose".to_string(), "true".to_string()),
+            ],
+            "client-edited tool call arguments must fail closed to canonical rendering"
+        );
 
         shutdown.store(true, Ordering::Release);
         let _ = TcpStream::connect(addr);
