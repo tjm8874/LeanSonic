@@ -354,6 +354,7 @@ fn single_prompt_minus_p_and_openai_serve_http_sse_are_0ulp_identical() {
             prompt: prompt_text.to_string(),
             messages: Vec::new(),
             message_tool_calls: Vec::new(),
+            message_tool_call_ids: Vec::new(),
             max_tokens: 6,
             stream: false,
             reasoning_effort: None,
@@ -382,6 +383,7 @@ fn single_prompt_minus_p_and_openai_serve_http_sse_are_0ulp_identical() {
             prompt: prompt_text.to_string(),
             messages: Vec::new(),
             message_tool_calls: Vec::new(),
+            message_tool_call_ids: Vec::new(),
             max_tokens: 6,
             stream: false,
             reasoning_effort: None,
@@ -1123,4 +1125,207 @@ fn red_green_802_openai_tool_calls_content_null_and_malformed_args_preserved() {
         "expected HTTP 200 for content:null + malformed tool_calls replay, got: {}",
         &resp[..resp.len().min(200)]
     );
+}
+
+#[test]
+fn red_green_930_parallel_tool_call_id_out_of_order_canonical_alignment() {
+    // Real Red->Green regression test (#930):
+    // Out-of-order parallel `role: "tool"` replies `[call_B, call_A]` after assistant
+    // `tool_calls: [call_A, call_B]` MUST be canonically aligned to declaration order
+    // `[call_A, call_B]` so ChatML `<tool_response>` positional pairing never silently
+    // cross-wires tool results.
+    let reversed_2 = r#"{
+        "model": "qwen4-35b-a3b",
+        "messages": [
+            {"role": "user", "content": "Check weather in Tokyo and Paris"},
+            {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [
+                    {"id": "call_A", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Tokyo\"}"}},
+                    {"id": "call_B", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}}
+                ]
+            },
+            {"role": "tool", "tool_call_id": "call_B", "content": "Paris: 15C"},
+            {"role": "tool", "tool_call_id": "call_A", "content": "Tokyo: 22C"}
+        ],
+        "max_tokens": 16
+    }"#;
+    let forward_2 = r#"{
+        "model": "qwen4-35b-a3b",
+        "messages": [
+            {"role": "user", "content": "Check weather in Tokyo and Paris"},
+            {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [
+                    {"id": "call_A", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Tokyo\"}"}},
+                    {"id": "call_B", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}}
+                ]
+            },
+            {"role": "tool", "tool_call_id": "call_A", "content": "Tokyo: 22C"},
+            {"role": "tool", "tool_call_id": "call_B", "content": "Paris: 15C"}
+        ],
+        "max_tokens": 16
+    }"#;
+
+    let req_rev = parse_openai_generation_request(reversed_2, "qwen4-35b-a3b")
+        .expect("reversed 2-call request must parse");
+    let req_fwd = parse_openai_generation_request(forward_2, "qwen4-35b-a3b")
+        .expect("forward 2-call request must parse");
+
+    assert_eq!(
+        req_rev.messages[2],
+        ("tool".to_string(), "Tokyo: 22C".to_string())
+    );
+    assert_eq!(
+        req_rev.messages[3],
+        ("tool".to_string(), "Paris: 15C".to_string())
+    );
+    assert_eq!(
+        req_rev.message_tool_call_ids,
+        vec![
+            None,
+            None,
+            Some("call_A".to_string()),
+            Some("call_B".to_string()),
+        ]
+    );
+    assert_eq!(req_rev.messages, req_fwd.messages);
+    assert_eq!(req_rev.prompt, req_fwd.prompt);
+
+    // All 6 permutations of a 3-call parallel group MUST canonicalize identically
+    // (1:1 differential parity with Lean 4 `align_parallel_tool_group_permutations_930`).
+    let entries = [("c1", "res_1"), ("c2", "res_2"), ("c3", "res_3")];
+    let perms = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    let mut canonical_msgs = None;
+    for p in perms {
+        let body = format!(
+            r#"{{
+                "model": "qwen4-35b-a3b",
+                "messages": [
+                    {{"role": "user", "content": "Run 3 tools"}},
+                    {{
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [
+                            {{"id": "c1", "type": "function", "function": {{"name": "f", "arguments": "{{}}"}}}},
+                            {{"id": "c2", "type": "function", "function": {{"name": "f", "arguments": "{{}}"}}}},
+                            {{"id": "c3", "type": "function", "function": {{"name": "f", "arguments": "{{}}"}}}}
+                        ]
+                    }},
+                    {{"role": "tool", "tool_call_id": "{}", "content": "{}"}},
+                    {{"role": "tool", "tool_call_id": "{}", "content": "{}"}},
+                    {{"role": "tool", "tool_call_id": "{}", "content": "{}"}}
+                ]
+            }}"#,
+            entries[p[0]].0,
+            entries[p[0]].1,
+            entries[p[1]].0,
+            entries[p[1]].1,
+            entries[p[2]].0,
+            entries[p[2]].1,
+        );
+        let req = parse_openai_generation_request(&body, "qwen4-35b-a3b").unwrap();
+        assert_eq!(req.messages[2].1, "res_1");
+        assert_eq!(req.messages[3].1, "res_2");
+        assert_eq!(req.messages[4].1, "res_3");
+        if let Some(ref expected) = canonical_msgs {
+            assert_eq!(&req.messages, expected);
+        } else {
+            canonical_msgs = Some(req.messages);
+        }
+    }
+
+    // Fail-closed cases: missing tool_call_id, duplicate ID, unknown ID, length mismatch,
+    // single tool call, and normal non-tool chat MUST preserve input order verbatim.
+    let missing_id_body = r#"{
+        "model": "qwen4-35b-a3b",
+        "messages": [
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "call_A", "type": "function", "function": {"name": "f", "arguments": "{}"}},
+                {"id": "call_B", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "content": "B_no_id"},
+            {"role": "tool", "tool_call_id": "call_A", "content": "A_with_id"}
+        ]
+    }"#;
+    let req_missing = parse_openai_generation_request(missing_id_body, "qwen4-35b-a3b").unwrap();
+    assert_eq!(req_missing.messages[1].1, "B_no_id");
+    assert_eq!(req_missing.messages[2].1, "A_with_id");
+
+    let dup_id_body = r#"{
+        "model": "qwen4-35b-a3b",
+        "messages": [
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "call_A", "type": "function", "function": {"name": "f", "arguments": "{}"}},
+                {"id": "call_B", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "call_B", "content": "dup_1"},
+            {"role": "tool", "tool_call_id": "call_B", "content": "dup_2"}
+        ]
+    }"#;
+    let req_dup = parse_openai_generation_request(dup_id_body, "qwen4-35b-a3b").unwrap();
+    assert_eq!(req_dup.messages[1].1, "dup_1");
+    assert_eq!(req_dup.messages[2].1, "dup_2");
+
+    let unknown_id_body = r#"{
+        "model": "qwen4-35b-a3b",
+        "messages": [
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "call_A", "type": "function", "function": {"name": "f", "arguments": "{}"}},
+                {"id": "call_B", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "call_X", "content": "unknown_X"},
+            {"role": "tool", "tool_call_id": "call_A", "content": "known_A"}
+        ]
+    }"#;
+    let req_unknown = parse_openai_generation_request(unknown_id_body, "qwen4-35b-a3b").unwrap();
+    assert_eq!(req_unknown.messages[1].1, "unknown_X");
+    assert_eq!(req_unknown.messages[2].1, "known_A");
+
+    let len_mismatch_body = r#"{
+        "model": "qwen4-35b-a3b",
+        "messages": [
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "call_A", "type": "function", "function": {"name": "f", "arguments": "{}"}},
+                {"id": "call_B", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "call_B", "content": "only_B"}
+        ]
+    }"#;
+    let req_mismatch = parse_openai_generation_request(len_mismatch_body, "qwen4-35b-a3b").unwrap();
+    assert_eq!(req_mismatch.messages[1].1, "only_B");
+
+    let single_call_body = r#"{
+        "model": "qwen4-35b-a3b",
+        "messages": [
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "call_A", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "call_A", "content": "solo_A"}
+        ]
+    }"#;
+    let req_single = parse_openai_generation_request(single_call_body, "qwen4-35b-a3b").unwrap();
+    assert_eq!(req_single.messages[1].1, "solo_A");
+
+    let plain_chat = r#"{
+        "model": "qwen4-35b-a3b",
+        "messages": [
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "content": "Hi"}
+        ]
+    }"#;
+    let req_plain = parse_openai_generation_request(plain_chat, "qwen4-35b-a3b").unwrap();
+    assert!(req_plain.message_tool_calls.is_empty());
+    assert!(req_plain.message_tool_call_ids.is_empty());
+    assert_eq!(req_plain.messages[0].1, "Hello");
+    assert_eq!(req_plain.messages[1].1, "Hi");
 }

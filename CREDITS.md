@@ -163,6 +163,12 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     (`ashhart/TensorFold#7455` Apache-2.0, `kindlingai/tessera#2829` MIT — Issue `#694`):
     clean-room bounded active-ring serialization (`Q4DF2R01`, `<= 2048` rows) with fail-closed
     `lo = target_pos` clamping on any mismatch or cancelled-prefix reuse; zero external code copied.
+  - Parallel `tool_call_id` out-of-order response canonical alignment
+    (`ashhart/TensorFold#8152`, `Apache-2.0 License` — Issue `#930`): clean-room self-audit
+    extracting optional per-message `"tool_call_id"` in `parse_openai_generation_request` and
+    reordering contiguous bijective parallel `role: "tool"` response groups into assistant
+    `tool_calls` declaration order with fail-closed preservation and Lean 4 formal bijection
+    proofs (`ServingAndPrompt.lean::align_parallel_tool_group_*_930`); zero external code copied.
   - QSA Verify hardware `cvt.rn.f16x2.e2m1x2` `--kv nvfp4` unpack, 2-query zero-SMEM dense shared
     KV sweep, and multi-query shared `idx_block_k_fp16` block scorer (`jesdga95/basalt`
     `631600e40a` / `9e0ab9b197` / `641cb6f0d2` / `PR #2179`, MIT License — Issue `#693`):
