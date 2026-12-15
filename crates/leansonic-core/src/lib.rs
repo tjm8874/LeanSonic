@@ -23,6 +23,7 @@ pub mod flist_quant;
 pub mod flist_quant_gpu;
 pub mod generated_config_schema;
 pub mod generated_feature_contracts;
+pub mod generated_low_ir;
 pub mod generated_non_interference;
 pub mod generated_sku_portability;
 pub mod generated_spec;

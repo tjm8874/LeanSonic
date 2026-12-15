@@ -1,0 +1,16 @@
+[package]
+name = "leansonic-lean-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "LeanSonic v3.0.0 Layer 1 opt-in static C-FFI bridge to Lean 4.36.0 verified planners"
+
+[features]
+default = []
+lean-ffi = []
+
+[dependencies]
+leansonic-core = { path = "../leansonic-core" }

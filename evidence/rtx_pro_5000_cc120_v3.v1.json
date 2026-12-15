@@ -1,0 +1,203 @@
+{
+  "schemaVersion": 1,
+  "bundleId": "rtx_pro_5000_cc120_v3_foundation_20261214",
+  "capturedDate": "2026-12-14",
+  "environment": {
+    "os": "Linux x86_64 (Ubuntu, kernel 6.8)",
+    "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+    "computeCapability": "12.0",
+    "driverVersion": "595.112.07",
+    "driverApiVersion": 13020,
+    "cudaToolkit": "13.0.88",
+    "leanToolchain": "leanprover/lean4:v4.36.0",
+    "rustToolchain": "1.96.1",
+    "cudaXrayVersion": "0.2.0",
+    "cudaXrayCommit": "1286b00210377e3ce4a06551972bbf3dcb80d3ea",
+    "leansonicBaseCommit": "3f69d57"
+  },
+  "evidence": [
+    {
+      "evidenceId": "ev_driver_attrs_pro5000_cc120_drv13020",
+      "kind": "driver_api_device_attributes",
+      "status": "verified",
+      "scope": {
+        "skuId": "rtx_pro_5000_72gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "COMPUTE_CAPABILITY_MAJOR": 12,
+        "COMPUTE_CAPABILITY_MINOR": 0,
+        "MULTIPROCESSOR_COUNT": 110,
+        "WARP_SIZE": 32,
+        "MAX_THREADS_PER_BLOCK": 1024,
+        "MAX_THREADS_PER_MULTIPROCESSOR": 1536,
+        "MAX_BLOCKS_PER_MULTIPROCESSOR": 24,
+        "MAX_REGISTERS_PER_BLOCK": 65536,
+        "MAX_REGISTERS_PER_MULTIPROCESSOR": 65536,
+        "MAX_SHARED_MEMORY_PER_BLOCK": 49152,
+        "MAX_SHARED_MEMORY_PER_BLOCK_OPTIN": 101376,
+        "MAX_SHARED_MEMORY_PER_MULTIPROCESSOR": 102400,
+        "RESERVED_SHARED_MEMORY_PER_BLOCK": 1024,
+        "L2_CACHE_SIZE": 100663296,
+        "MEMORY_CLOCK_RATE_KHZ": 14001000,
+        "GLOBAL_MEMORY_BUS_WIDTH_BITS": 384,
+        "MAX_GRID_DIM_X": 2147483647,
+        "MAX_GRID_DIM_Y": 65535,
+        "MAX_GRID_DIM_Z": 65535,
+        "INTEGRATED": 0,
+        "CLUSTER_LAUNCH": 1,
+        "nominalPeakDramGBps": 1344.1
+      },
+      "contradicts": [
+        "spec/LeanSonic/Axioms.lean::sm120MaxCtasPerSm=32"
+      ]
+    },
+    {
+      "evidenceId": "ev_driver_attrs_pro4500_cc120_drv13020",
+      "kind": "driver_api_device_attributes",
+      "status": "verified",
+      "scope": {
+        "skuId": "rtx_pro_4500_32gb_cc120",
+        "driverApiVersion": 13020
+      },
+      "values": {
+        "MULTIPROCESSOR_COUNT": 82,
+        "MAX_THREADS_PER_MULTIPROCESSOR": 1536,
+        "MAX_BLOCKS_PER_MULTIPROCESSOR": 24,
+        "RESERVED_SHARED_MEMORY_PER_BLOCK": 1024,
+        "L2_CACHE_SIZE": 67108864,
+        "MEMORY_CLOCK_RATE_KHZ": 14001000,
+        "GLOBAL_MEMORY_BUS_WIDTH_BITS": 256,
+        "nominalPeakDramGBps": 896.1
+      }
+    },
+    {
+      "evidenceId": "ev_sass_q38_q4_gemv_2560_sm120a_cuda130",
+      "kind": "cuda_xray_sass_and_occupancy",
+      "status": "verified",
+      "cubinSha256": "e4b142b293e3fd064a848bcc1137c35c97828db94d0a6cb5ff026a31974a4b85",
+      "kernels": {
+        "q38_q4_gemv_2560_r2": {
+          "blockThreads": 256,
+          "registers": 48,
+          "staticSmemBytes": 11520,
+          "reservedSmemBytes": 1024,
+          "allocatedSmemPerBlockBytes": 12544,
+          "barriers": 1,
+          "spillBytes": 0,
+          "activeBlocksPerSm": 5,
+          "theoreticalOccupancyPct": 83.33,
+          "limiter": "registers",
+          "sassTotalInsns": 528,
+          "sassI2fpCount": 64,
+          "sassFfmaCount": 66,
+          "sassLop3Count": 63,
+          "sassLdgCount": 9
+        },
+        "q38_q4_gemv_2560": {
+          "blockThreads": 256,
+          "registers": 38,
+          "staticSmemBytes": 11520,
+          "reservedSmemBytes": 1024,
+          "allocatedSmemPerBlockBytes": 12544,
+          "barriers": 1,
+          "spillBytes": 0,
+          "activeBlocksPerSm": 6,
+          "theoreticalOccupancyPct": 100.0,
+          "limiter": "registers,warps",
+          "sassTotalInsns": 344,
+          "sassI2fpCount": 32,
+          "sassFfmaCount": 33,
+          "sassLop3Count": 35,
+          "sassLdgCount": 6
+        }
+      },
+      "contradicts": [
+        "spec/LeanSonic/Proofs/RooflineLaws.lean::q38Gemv2560R2DecodeSpec.xuConvertOps=0",
+        "spec/LeanSonic/Proofs/RooflineLaws.lean::q38Gemv2560R2DecodeSpec.minTheoreticalBytes=23731200"
+      ]
+    },
+    {
+      "evidenceId": "ev_sass_ink2_1warp_3kernels_sm120a_cuda130",
+      "kind": "cuda_xray_sass_and_occupancy",
+      "status": "verified",
+      "cubinSha256": "c705a4157a3b1bac58ed7b15f665e35acb809c4c42637cbeb829e8dae11c4f41",
+      "kernels": {
+        "ink2_quant_mxfp8_b": { "blockThreads": 32, "registers": 17, "staticSmemBytes": 0, "activeBlocksPerSm": 24, "theoreticalOccupancyPct": 50.0 },
+        "ink2_quant_q8_16_2t_b": { "blockThreads": 32, "registers": 22, "staticSmemBytes": 0, "activeBlocksPerSm": 24, "theoreticalOccupancyPct": 50.0 },
+        "ink2_router_gemv_topk8": { "blockThreads": 32, "registers": 48, "staticSmemBytes": 64, "alignedSmemPerBlockBytes": 1152, "activeBlocksPerSm": 24, "theoreticalOccupancyPct": 50.0 }
+      }
+    },
+    {
+      "evidenceId": "ev_d2d_256mib_pro5000_20261214",
+      "kind": "cuda_event_bandwidth",
+      "purpose": "prediction",
+      "status": "verified",
+      "scope": {
+        "skuId": "rtx_pro_5000_72gb_cc120",
+        "payloadBytes": 268435456,
+        "trafficBytes": 536870912,
+        "rounds": 20
+      },
+      "values": {
+        "medianGBps": 1117.2,
+        "meanGBps": 1116.6,
+        "ci95GBps": 1.8,
+        "p95GBps": 1122.6
+      }
+    },
+    {
+      "evidenceId": "ev_abba_q4_gemv_2560_pro5000_20261214",
+      "kind": "palindromic_abba_and_holdout",
+      "purpose": "prediction",
+      "status": "verified",
+      "scope": {
+        "skuId": "rtx_pro_5000_72gb_cc120",
+        "cols": 2560,
+        "postMode": 1,
+        "l2FlushBytes": 268435456,
+        "rounds": 16
+      },
+      "parity": {
+        "shapesTested": [53, 1024, 16480],
+        "postModesTested": [0, 1, 2],
+        "zeroUlpMismatches": 0,
+        "canaryGuardBytesPerSide": 4096,
+        "canaryCorruptions": 0
+      },
+      "warmL2_16480": {
+        "r1MedianUs": 14.11,
+        "r2MedianUs": 12.87,
+        "pairedDeltaAMinusBUs": 1.26,
+        "pairedCi95Us": 0.06,
+        "speedup": 1.097
+      },
+      "coldL2_16480": {
+        "r1MedianUs": 31.66,
+        "r2MedianUs": 31.60,
+        "pairedDeltaAMinusBUs": -0.48,
+        "pairedCi95Us": 0.69,
+        "speedup": 1.002,
+        "r2EffectiveGBps_exact26444160B": 836.8
+      },
+      "coldL2_holdout_r2": [
+        { "rows": 4096, "exactBytes": 6579968, "r2MedianUs": 12.81, "r1MedianUs": 12.29, "effGBps": 513.8 },
+        { "rows": 8192, "exactBytes": 13149952, "r2MedianUs": 18.43, "r1MedianUs": 18.95, "effGBps": 713.4 },
+        { "rows": 16480, "exactBytes": 26444160, "r2MedianUs": 31.60, "r1MedianUs": 31.66, "effGBps": 836.8 },
+        { "rows": 24576, "exactBytes": 39429888, "r2MedianUs": 43.26, "r1MedianUs": 42.50, "effGBps": 911.4 },
+        { "rows": 32768, "exactBytes": 52569856, "r2MedianUs": 56.30, "r1MedianUs": 54.74, "effGBps": 933.7 }
+      ],
+      "affineFit": {
+        "fixedOverheadUs": 6.6,
+        "asympBwGBps": 1057.7,
+        "maxHoldoutErrorPct": 3.3
+      }
+    },
+    {
+      "evidenceId": "ev_ncu_q4_gemv_2560_pro5000_20261214",
+      "kind": "nsight_compute_counters",
+      "status": "unmeasured",
+      "reason": "ERR_NVGPUCTRPERM (host RmProfilingAdminOnly=1 without passwordless ncu privilege); recorded as missing per v3.0.0 evidence policy."
+    }
+  ]
+}

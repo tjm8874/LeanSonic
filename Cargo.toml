@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/leansonic-core",
+    "crates/leansonic-lean-ffi",
     "crates/leansonic-tuner",
     "crates/leansonic-cli",
 ]

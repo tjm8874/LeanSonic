@@ -496,6 +496,7 @@ def repoPathRules : List PathRule :=
   , { kind := .prefixMatch, pattern := "crates/leansonic-core/src/qwen4_", component := .qwen4Engine }
   , { kind := .prefixMatch, pattern := "crates/leansonic-core/", component := .commonCore }
   , { kind := .prefixMatch, pattern := "crates/leansonic-tuner/", component := .commonCore }
+  , { kind := .prefixMatch, pattern := "crates/leansonic-lean-ffi/", component := .commonCore }
   ]
 
 -- ============================================================================

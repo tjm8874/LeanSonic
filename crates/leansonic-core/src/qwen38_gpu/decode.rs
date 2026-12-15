@@ -1553,24 +1553,35 @@ impl Qwen38GpuEngine {
             )
         } else if cols == (Q38_D as i32) {
             let mut p = kargs![w_p, sc_p, bi_p, x_p, y_p, rows, mode];
-            if let Some(gk) = &self.fns.gdn_wy {
-                self.launch_kern(
-                    stream,
-                    gk.q4_gemv_2560_r2,
-                    ((rows as u32).div_ceil(16), 1),
-                    256,
-                    &mut p,
-                    "q38_q4_gemv_2560_r2",
-                )
-            } else {
-                self.launch_kern(
+            let has_r2 = self.fns.gdn_wy.is_some();
+            let plan = plan_q4_gemv_2560_verified(rows.max(0) as u64, has_r2)?;
+            verify_q4_gemv_2560_launch(rows.max(0) as u64, has_r2, plan)?;
+            match plan.kernel_id {
+                Q4_GEMV_2560_KERNEL_R2 => {
+                    let gk =
+                        self.fns.gdn_wy.as_ref().ok_or(
+                            "Lean plan selected q38_q4_gemv_2560_r2 but module not loaded",
+                        )?;
+                    self.launch_kern(
+                        stream,
+                        gk.q4_gemv_2560_r2,
+                        (plan.grid_x, 1),
+                        plan.block_x,
+                        &mut p,
+                        "q38_q4_gemv_2560_r2",
+                    )
+                }
+                Q4_GEMV_2560_KERNEL_R1 => self.launch_kern(
                     stream,
                     self.fns.q4_gemv_2560,
-                    (grid_x, 1),
-                    256,
+                    (plan.grid_x, 1),
+                    plan.block_x,
                     &mut p,
                     "q38_q4_gemv_2560",
-                )
+                ),
+                other => Err(format!(
+                    "Lean LowRustIR returned unknown Q4 GEMV kernel_id={other}"
+                )),
             }
         } else {
             let mut p = kargs![w_p, sc_p, bi_p, x_p, y_p, rows, cols, mode];
@@ -2544,5 +2555,95 @@ impl Qwen38GpuEngine {
             )?;
         }
         Ok(())
+    }
+}
+
+/// Lean v3.0.0 Layer 2 (`LowRustIR`) kernel IDs for `cols = 2560` Q4 GEMV.
+pub const Q4_GEMV_2560_KERNEL_R2: u8 = 1;
+pub const Q4_GEMV_2560_KERNEL_R1: u8 = 2;
+
+/// Co-determined Q4 GEMV (`cols = 2560`) launch plan decoded from
+/// `crate::generated_low_ir::plan_q4_gemv_2560_packed_ir`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Q4Gemv2560LaunchPlan {
+    pub kernel_id: u8,
+    pub grid_x: u32,
+    pub block_x: u32,
+    pub smem_bytes: u32,
+}
+
+/// Decode and validate a Q4 GEMV (`cols = 2560`) launch plan directly from Lean `LowRustIR`.
+#[inline]
+pub fn plan_q4_gemv_2560_verified(rows: u64, has_r2: bool) -> Result<Q4Gemv2560LaunchPlan, String> {
+    let raw = crate::generated_low_ir::plan_q4_gemv_2560_packed_ir(rows, has_r2);
+    if raw == 0 {
+        return Err(format!(
+            "Lean LowRustIR rejected Q4 GEMV (cols=2560) launch for rows={rows}, has_r2={has_r2}"
+        ));
+    }
+    Ok(Q4Gemv2560LaunchPlan {
+        grid_x: (raw & 0xFFFF) as u32,
+        block_x: ((raw >> 16) & 0xFFFF) as u32,
+        smem_bytes: ((raw >> 32) & 0xFFFF) as u32,
+        kernel_id: ((raw >> 48) & 0xFF) as u8,
+    })
+}
+
+/// Layer 3 Trace Guard: rejects any `(kernel_id, grid_x, block_x, smem_bytes)` that disagrees
+/// with the Lean `LowRustIR` plan for `(rows, has_r2)`.
+#[inline]
+pub fn verify_q4_gemv_2560_launch(
+    rows: u64,
+    has_r2: bool,
+    attempted: Q4Gemv2560LaunchPlan,
+) -> Result<(), String> {
+    let expected = plan_q4_gemv_2560_verified(rows, has_r2)?;
+    if attempted != expected {
+        return Err(format!(
+            "Q4 GEMV launch violation for rows={rows} has_r2={has_r2}: attempted={attempted:?} != lean_expected={expected:?}"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod v3_q4_gemv_launch_tests {
+    use super::*;
+
+    #[test]
+    fn lean_low_ir_plans_q4_gemv_16480_and_rejects_planted_faults() {
+        let r2 = plan_q4_gemv_2560_verified(16_480, true).expect("16480 r2 valid");
+        assert_eq!(
+            r2,
+            Q4Gemv2560LaunchPlan {
+                kernel_id: Q4_GEMV_2560_KERNEL_R2,
+                grid_x: 1030,
+                block_x: 256,
+                smem_bytes: 11_520,
+            }
+        );
+        let r1 = plan_q4_gemv_2560_verified(16_480, false).expect("16480 r1 valid");
+        assert_eq!(
+            r1,
+            Q4Gemv2560LaunchPlan {
+                kernel_id: Q4_GEMV_2560_KERNEL_R1,
+                grid_x: 2060,
+                block_x: 256,
+                smem_bytes: 11_520,
+            }
+        );
+        assert!(verify_q4_gemv_2560_launch(16_480, true, r2).is_ok());
+        assert!(verify_q4_gemv_2560_launch(16_480, false, r1).is_ok());
+
+        // Red-Control #1: zero rows rejected
+        assert!(plan_q4_gemv_2560_verified(0, true).is_err());
+        // Red-Control #2: 1 block short (1029 < 1030) rejected
+        let short_grid = Q4Gemv2560LaunchPlan { grid_x: 1029, ..r2 };
+        assert!(verify_q4_gemv_2560_launch(16_480, true, short_grid).is_err());
+        // Red-Control #3: kernel/grid mismatch (r2 kernel with r1 grid 2060) rejected
+        let mismatched = Q4Gemv2560LaunchPlan { grid_x: 2060, ..r2 };
+        assert!(verify_q4_gemv_2560_launch(16_480, true, mismatched).is_err());
+        // Red-Control #4: grid_x > 65535 overflow rejected
+        assert!(plan_q4_gemv_2560_verified(65_535 * 16 + 1, true).is_err());
     }
 }

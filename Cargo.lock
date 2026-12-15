@@ -15,6 +15,13 @@ name = "leansonic-core"
 version = "2.26.1"
 
 [[package]]
+name = "leansonic-lean-ffi"
+version = "2.26.1"
+dependencies = [
+ "leansonic-core",
+]
+
+[[package]]
 name = "leansonic-tuner"
 version = "2.26.1"
 dependencies = [

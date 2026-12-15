@@ -4,6 +4,7 @@
 //! the Lean 4 `sm_120` hardware laws BEFORE invoking `nvcc`/`ptxas`, then ranks surviving
 //! candidates by whole-model algorithmic bandwidth & TFLOP/s ceilings.
 
+use leansonic_core::generated_low_ir::{check_rtx_pro_5000_kernel_ir, sm120_carveout_kib_ir};
 use leansonic_core::generated_spec::{
     SM120_COMBINED_L1_SMEM_KIB, SM120_MAX_SMEM_PER_SM_BYTES, SM120_MAX_WARPS_PER_SM,
     SM120_REGS_PER_SM, SM120_SYS_RESERVED_SMEM_BYTES,
@@ -13,8 +14,12 @@ use leansonic_core::generated_spec::{
 pub struct BlackwellSkuProfile {
     pub name: &'static str,
     pub sm_count: usize,
+    pub max_ctas_per_sm: usize,
     pub vram_gib: f64,
     pub l2_mib: f64,
+    /// Nominal hardware peak DRAM bandwidth (from Driver API clock × bus width, Axiom).
+    pub peak_dram_gbps: f64,
+    /// Empirically measured sustained DRAM bandwidth (prediction Hypothesis, NOT an upper bound).
     pub sustained_dram_gbps: f64,
     pub dtod_copy_gbps: f64,
     pub pcie_htod_gbps: f64,
@@ -26,10 +31,14 @@ impl BlackwellSkuProfile {
         Self {
             name: "NVIDIA RTX PRO 5000 72GB GDDR7 (300W, sm_120)",
             sm_count: 110,
+            // Empirically verified via cuDeviceGetAttribute(MAX_BLOCKS_PER_MULTIPROCESSOR=106, Driver 13020)
+            max_ctas_per_sm: 24,
             vram_gib: 72.0,
             l2_mib: 96.0,
-            sustained_dram_gbps: 1344.0,
-            dtod_copy_gbps: 890.0,
+            peak_dram_gbps: 1344.1,
+            // Empirically measured 256 MiB D2D median on RTX PRO 5000 (ev_d2d_256mib_pro5000_20261214)
+            sustained_dram_gbps: 1117.2,
+            dtod_copy_gbps: 1117.2,
             pcie_htod_gbps: 51.4,
             fp8_tflops: 380.0,
         }
@@ -39,8 +48,10 @@ impl BlackwellSkuProfile {
         Self {
             name: "NVIDIA GeForce RTX 5070 Ti 16GB GDDR7 (300W, sm_120, Spilled Host)",
             sm_count: 70,
+            max_ctas_per_sm: 24,
             vram_gib: 16.0,
             l2_mib: 48.0,
+            peak_dram_gbps: 896.0,
             sustained_dram_gbps: 759.8,
             dtod_copy_gbps: 447.0,
             pcie_htod_gbps: 25.7, // Coalesced PCIe Gen4 x16 pinned DDR4/DDR5
@@ -74,31 +85,36 @@ pub struct EvaluatedCandidate {
     pub composite_score: f64,
 }
 
+/// Discrete SM120 SMEM carveout step delegating directly to Lean v3.0.0 `LowRustIR`
+/// (`sm120_carveout_kib_ir`, zero hand-duplicated threshold tables).
 pub fn sm120_carveout_kib(total_smem_per_sm_bytes: usize) -> Option<usize> {
-    if total_smem_per_sm_bytes == 0 {
-        Some(0)
-    } else if total_smem_per_sm_bytes <= 8 * 1024 {
-        Some(8)
-    } else if total_smem_per_sm_bytes <= 16 * 1024 {
-        Some(16)
-    } else if total_smem_per_sm_bytes <= 32 * 1024 {
-        Some(32)
-    } else if total_smem_per_sm_bytes <= 64 * 1024 {
-        Some(64)
-    } else if total_smem_per_sm_bytes <= SM120_MAX_SMEM_PER_SM_BYTES {
-        Some(100)
+    let c = sm120_carveout_kib_ir(total_smem_per_sm_bytes as u64) as usize;
+    if c <= SM120_COMBINED_L1_SMEM_KIB && total_smem_per_sm_bytes <= SM120_MAX_SMEM_PER_SM_BYTES {
+        Some(c)
     } else {
         None
     }
 }
 
-/// Evaluate & prune a candidate knob configuration against `sm_120` discrete cliffs.
+/// Evaluate & prune a candidate knob configuration against `sm_120` discrete cliffs
+/// and Lean v3.0.0 `LowRustIR` (`check_rtx_pro_5000_kernel_ir`, 24 CTA/SM ceiling).
 pub fn evaluate_candidate(
     sku: &BlackwellSkuProfile,
     knob: CandidateKnob,
 ) -> Result<EvaluatedCandidate, &'static str> {
     if knob.threads_per_cta == 0 || !knob.threads_per_cta.is_multiple_of(32) {
         return Err("threads_per_cta must be a positive multiple of 32");
+    }
+    if knob.threads_per_cta > 1024 {
+        return Err("threads_per_cta exceeds 1024 hardware per-CTA limit");
+    }
+    if knob.ctas_per_sm == 0 || knob.ctas_per_sm > sku.max_ctas_per_sm {
+        return Err(
+            "ctas_per_sm exceeds live Driver API max_blocks_per_multiprocessor (24 on cc 12.0)",
+        );
+    }
+    if knob.est_regs_per_thread > 255 {
+        return Err("est_regs_per_thread exceeds 255 hardware per-thread register limit");
     }
     if knob.cluster_ctas == 0 || knob.cluster_ctas > 2 {
         return Err("cluster_ctas > 2 rejected due to multi-wave cluster tail idling cliff");
@@ -123,6 +139,19 @@ pub fn evaluate_candidate(
     let remaining_l1_kib = SM120_COMBINED_L1_SMEM_KIB - carveout_kib;
     if remaining_l1_kib < knob.min_required_l1_kib {
         return Err("crossed 64->100 KiB SMEM carveout cliff, starving required L1 cache");
+    }
+    if sku.max_ctas_per_sm == 24
+        && !check_rtx_pro_5000_kernel_ir(
+            knob.threads_per_cta as u64,
+            knob.est_regs_per_thread as u64,
+            knob.user_smem_bytes as u64,
+            1024,
+            knob.ctas_per_sm as u64,
+            knob.cluster_ctas as u64,
+            knob.min_required_l1_kib as u64,
+        )
+    {
+        return Err("rejected by Lean v3.0.0 LowRustIR check_rtx_pro_5000_kernel_ir");
     }
 
     let sms_per_cluster = knob.cluster_ctas.div_ceil(knob.ctas_per_sm).max(1);
@@ -287,5 +316,29 @@ mod tests {
         let eval = evaluate_candidate(&sku, good_q8).expect("valid SM120 Q8 kernel");
         assert_eq!(eval.carveout_kib, 64);
         assert_eq!(eval.remaining_l1_kib, 64);
+    }
+
+    #[test]
+    fn enforces_live_24_cta_per_sm_ceiling_and_separates_peak_from_sustained_bw() {
+        let sku = BlackwellSkuProfile::rtx_pro_5000_300w();
+        assert_eq!(sku.max_ctas_per_sm, 24);
+        assert!(sku.peak_dram_gbps > sku.sustained_dram_gbps);
+
+        let mk_1warp = |ctas: usize| CandidateKnob {
+            label: format!("1warp_{ctas}cta"),
+            tile_m: 32,
+            tile_n: 32,
+            tile_k: 32,
+            stages: 1,
+            threads_per_cta: 32,
+            est_regs_per_thread: 8,
+            user_smem_bytes: 0,
+            ctas_per_sm: ctas,
+            cluster_ctas: 1,
+            min_required_l1_kib: 0,
+        };
+        assert!(evaluate_candidate(&sku, mk_1warp(24)).is_ok());
+        assert!(evaluate_candidate(&sku, mk_1warp(25)).is_err());
+        assert!(evaluate_candidate(&sku, mk_1warp(32)).is_err());
     }
 }
