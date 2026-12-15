@@ -120,3 +120,27 @@ pub const fn rng_domain_key_gumbel_ir(row: u64, vocab_id: u64) -> u64 {
 pub const fn splitmix64_from_lane_key_ir(seed: u64, step: u64, lane_key: u64) -> u64 {
     ({ let z0: u64 = ((seed).wrapping_add((step).wrapping_mul(11400714819323198485u64))).wrapping_add((lane_key).wrapping_mul(13787848793156543929u64)); ({ let z1: u64 = (((z0) ^ (((z0) >> 30u32)))).wrapping_mul(13787848793156543929u64); ({ let z2: u64 = (((z1) ^ (((z1) >> 27u32)))).wrapping_mul(10723151780598845931u64); ((z2) ^ (((z2) >> 31u32))) }) }) })
 }
+
+/// Lean v3.0.0 LowRustIR: Qwen4 W8A8/FP8 Stream-K launch plan preserving explicit split_k (#773; 0=rejected).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn plan_q4_w8a8_fp8_streamk_packed_ir(m: u64, n_tot: u64, split_k: u64, sm_count: u64, is_fp8: bool) -> u64 {
+    ({ let m_tiles: u64 = ({ let _d = 128u64; if _d == 0u64 { 0u64 } else { (m).div_ceil(_d) } }); ({ let n_tiles: u64 = (match (n_tot).checked_div(128u64) { Some(v) => v, None => 0u64 }); ({ let ob: u64 = (m_tiles).saturating_mul(n_tiles); ({ let eff_split_k: u64 = ({ let _a = split_k; let _b = 1u64; if _a >= _b { _a } else { _b } }); ({ let total_jobs: u64 = (eff_split_k).saturating_mul(ob); ({ let grid_x: u64 = ({ let _a = sm_count; let _b = total_jobs; if _a <= _b { _a } else { _b } }); ({ let kernel_id: u64 = (if is_fp8 { 1u64 } else { 2u64 }); (if (((0u64) < (m)) && (((0u64) < (n_tot)) && ((((match (n_tot).checked_rem(128u64) { Some(v) => v, None => 0u64 })) == (0u64)) && (((0u64) < (sm_count)) && (((sm_count) <= (65535u64)) && (((eff_split_k) <= (65535u64)) && (((0u64) < (grid_x)) && ((grid_x) <= (65535u64))))))))) { ((((((((grid_x) | (((eff_split_k) << 16u32)))) | (((256u64) << 32u32)))) | (((kernel_id) << 48u32)))) | (((1u64) << 56u32))) } else { 0u64 }) }) }) }) }) }) }) })
+}
+
+/// Lean v3.0.0 LowRustIR: Qwen4 QSA FlashAttention prefill launch plan (grid=(2, ceil(B/4)), block=256; 0=rejected).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn plan_q4_qsa_flash_attn_packed_ir(b_tokens: u64) -> u64 {
+    ({ let grid_y: u64 = ({ let _d = 4u64; if _d == 0u64 { 0u64 } else { (b_tokens).div_ceil(_d) } }); (if (((0u64) < (b_tokens)) && ((grid_y) <= (65535u64))) { ((((2u64) | (((grid_y) << 16u32)))) | (((256u64) << 32u32))) } else { 0u64 }) })
+}
+
+/// Lean v3.0.0 LowRustIR: bounded shortlist support scan limit min(k_sup, support_len, 16) (#900).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn shortlist_bound_k_sup_ir(k_sup: u64, support_len: u64) -> u64 {
+    ({ let _a = ({ let _a = k_sup; let _b = support_len; if _a <= _b { _a } else { _b } }); let _b = 16u64; if _a <= _b { _a } else { _b } })
+}

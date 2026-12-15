@@ -71,6 +71,15 @@ extern "C" {
     fn leansonic_v3_compile_plan_op_packed(model_id: u64, sm_count: u64, op_idx: u64) -> u64;
     fn leansonic_v3_verify_model_plan(model_id: u64, sm_count: u64) -> u8;
     fn leansonic_v3_verify_fault_injected_plan(fault_kind: u64) -> u8;
+    fn leansonic_v3_plan_q4_w8a8_fp8_streamk_packed(
+        m: u64,
+        n_tot: u64,
+        split_k: u64,
+        sm_count: u64,
+        is_fp8: u8,
+    ) -> u64;
+    fn leansonic_v3_plan_q4_qsa_flash_attn_packed(b_tokens: u64) -> u64;
+    fn leansonic_v3_shortlist_bound_k_sup(k_sup: u64, support_len: u64) -> u64;
 }
 
 /// Initialize the statically-linked Lean 4.36.0 runtime once (no-op when `lean-ffi` is disabled).
@@ -440,6 +449,64 @@ pub fn verify_fault_injected_plan_layer1(fault_kind: u64) -> Option<bool> {
     }
 }
 
+pub fn plan_q4_w8a8_fp8_streamk_packed_layer1(
+    m: u64,
+    n_tot: u64,
+    split_k: u64,
+    sm_count: u64,
+    is_fp8: bool,
+) -> u64 {
+    #[cfg(feature = "lean-ffi")]
+    {
+        init_lean_runtime().expect("Lean 4 runtime init");
+        unsafe {
+            leansonic_v3_plan_q4_w8a8_fp8_streamk_packed(m, n_tot, split_k, sm_count, is_fp8 as u8)
+        }
+    }
+    #[cfg(not(feature = "lean-ffi"))]
+    {
+        leansonic_core::generated_low_ir::plan_q4_w8a8_fp8_streamk_packed_ir(
+            m, n_tot, split_k, sm_count, is_fp8,
+        )
+    }
+}
+
+pub fn plan_q4_qsa_flash_attn_packed_layer1(b_tokens: u64) -> u64 {
+    #[cfg(feature = "lean-ffi")]
+    {
+        init_lean_runtime().expect("Lean 4 runtime init");
+        unsafe { leansonic_v3_plan_q4_qsa_flash_attn_packed(b_tokens) }
+    }
+    #[cfg(not(feature = "lean-ffi"))]
+    {
+        leansonic_core::generated_low_ir::plan_q4_qsa_flash_attn_packed_ir(b_tokens)
+    }
+}
+
+pub fn shortlist_bound_k_sup_layer1(k_sup: u64, support_len: u64) -> u64 {
+    #[cfg(feature = "lean-ffi")]
+    {
+        init_lean_runtime().expect("Lean 4 runtime init");
+        unsafe { leansonic_v3_shortlist_bound_k_sup(k_sup, support_len) }
+    }
+    #[cfg(not(feature = "lean-ffi"))]
+    {
+        leansonic_core::generated_low_ir::shortlist_bound_k_sup_ir(k_sup, support_len)
+    }
+}
+
+/// Fetch the entire compiled Layer 1 `Core/PlanIR.lean` bytecode vector for `(model_id, sm_count)`.
+pub fn compile_full_model_plan_layer1(model_id: u64, sm_count: u64) -> Vec<u64> {
+    let mut ops = Vec::new();
+    for idx in 0..256u64 {
+        let Some(w) = compile_plan_op_packed_layer1(model_id, sm_count, idx) else {
+            break;
+        };
+        ops.push(w);
+    }
+    ops
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -447,8 +514,10 @@ mod tests {
         check_hybrid_state_pool_ir, check_rtx_pro_4500_kernel_ir, check_rtx_pro_5000_kernel_ir,
         check_visit_op_ir, memory_plan_fits_ir, plan_prefill_i8_gemm_packed_ir,
         plan_q4_bf16_tc_packed_ir, plan_q4_gemv_2560_packed_ir, plan_q4_nvfp4_streamk_packed_ir,
+        plan_q4_qsa_flash_attn_packed_ir, plan_q4_w8a8_fp8_streamk_packed_ir,
         rng_domain_key_gumbel_ir, rng_domain_key_scalar_ir, select_moe_regime_packed_ir,
-        sm120_carveout_kib_ir, splitmix64_from_lane_key_ir, vram_ledger_can_reserve_ir,
+        shortlist_bound_k_sup_ir, sm120_carveout_kib_ir, splitmix64_from_lane_key_ir,
+        vram_ledger_can_reserve_ir,
     };
     use leansonic_core::generated_sku_portability::MemoryTopology;
     use leansonic_core::generated_spec::{
@@ -705,6 +774,350 @@ mod tests {
             // Red-Control: all 4 planted-fault plans rejected by Lean's causal verifier
             for fault_kind in 0..4 {
                 assert_eq!(verify_fault_injected_plan_layer1(fault_kind), Some(false));
+            }
+
+            // End-to-end Layer 1 (Lean 4) -> Layer 3 (PlanExecutor) bytecode execution!
+            use leansonic_core::plan_executor::{PlanExecutor, PlanIrOpcode, RecordingPlanBackend};
+            for &sm in &[82u64, 110u64] {
+                let ink_words = compile_full_model_plan_layer1(0, sm);
+                assert_eq!(ink_words.len(), 8);
+                let mut exec0 = PlanExecutor::new(RecordingPlanBackend::default());
+                let tr0 = exec0.execute_words(&ink_words).expect("Inkling-2 plan ok");
+                assert_eq!(tr0.compute_launches, 4);
+                assert_eq!(tr0.events_recorded, vec![1, 2]);
+                assert_eq!(tr0.events_waited, vec![1, 2]);
+
+                let q4_words = compile_full_model_plan_layer1(1, sm);
+                assert_eq!(q4_words.len(), 7);
+                let mut exec1 = PlanExecutor::new(RecordingPlanBackend::default());
+                let tr1 = exec1.execute_words(&q4_words).expect("Qwen4 plan ok");
+                assert_eq!(tr1.compute_launches, 3);
+                assert!(tr1.engram_prefetched && tr1.engram_injected);
+                assert_eq!(
+                    tr1.executed_ops[2].opcode,
+                    PlanIrOpcode::PrefillNvfp4StreamK
+                );
+                assert_eq!(tr1.executed_ops[2].grid_x, sm as u16);
+                assert!(tr1.executed_ops[2].smem_opt_in);
+            }
+        }
+
+        // 19-21. W8A8/FP8 Stream-K (#773), QSA FlashAttn & Shortlist bound 3-way parity
+        for &m in &[0u64, 128, 4096, 16_384] {
+            for &n_tot in &[0u64, 100, 4096] {
+                for &sk in &[0u64, 1, 4] {
+                    for &sm in &[0u64, 82, 110] {
+                        for &fp8 in &[false, true] {
+                            assert_eq!(
+                                plan_q4_w8a8_fp8_streamk_packed_layer1(m, n_tot, sk, sm, fp8),
+                                plan_q4_w8a8_fp8_streamk_packed_ir(m, n_tot, sk, sm, fp8)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        for &b in &[0u64, 1, 4, 4096, 65_535 * 4, 65_535 * 4 + 1] {
+            assert_eq!(
+                plan_q4_qsa_flash_attn_packed_layer1(b),
+                plan_q4_qsa_flash_attn_packed_ir(b)
+            );
+        }
+        for &k in &[0u64, 1, 8, 16, 32, u64::MAX] {
+            for &len in &[0u64, 4, 16, 64] {
+                assert_eq!(
+                    shortlist_bound_k_sup_layer1(k, len),
+                    shortlist_bound_k_sup_ir(k, len)
+                );
+            }
+        }
+    }
+
+    /// Live Blackwell GPU E2E test: compiles Qwen4+Engram 64-bit bytecode directly inside
+    /// statically-linked Lean 4.36.0 (`Core/PlanIR.lean`) and executes real CUDA Driver API
+    /// `cuEventRecord` / `cuStreamWaitEvent` / `cuLaunchKernel` (`q4_pf_nvfp4_streamk_gemm` &
+    /// `q4_pf_bf16_gemm_tc_128x128`) through Layer 3 `PlanExecutor`.
+    /// Invoke on a Blackwell host with:
+    /// `LEANSONIC_V3_CUBIN=/path/to/qwen4_sm120a.cubin cargo test -p leansonic-lean-ffi --features lean-ffi live_gpu_layer1_to_layer3_plan_executor -- --ignored --nocapture`
+    #[test]
+    #[ignore = "requires physical Blackwell GPU and LEANSONIC_V3_CUBIN"]
+    #[cfg(feature = "lean-ffi")]
+    fn live_gpu_layer1_to_layer3_plan_executor() {
+        use core::ffi::c_void;
+        use leansonic_core::cuda_ffi::{
+            check_cu, CUdeviceptr, CUevent, CUfunction, CUmodule, CudaContextHandle,
+        };
+        use leansonic_core::plan_executor::{
+            DecodedPlanOp, PlanBackend, PlanExecutor, PlanIrOpcode,
+        };
+        use std::collections::BTreeMap;
+        use std::ffi::CString;
+
+        const CU_DEVICE_ATTR_SM_COUNT: i32 = 16;
+        const CU_FUNC_ATTR_MAX_DYNAMIC_SHARED_SIZE_BYTES: i32 = 8;
+
+        let cubin_path = std::env::var("LEANSONIC_V3_CUBIN")
+            .expect("set LEANSONIC_V3_CUBIN to qwen4_sm120a.cubin");
+        let cubin_bytes = std::fs::read(&cubin_path).expect("read cubin");
+        let ctx = CudaContextHandle::init(0).expect("CudaContextHandle::init(0)");
+        let sm_count = ctx
+            .device_attr(CU_DEVICE_ATTR_SM_COUNT)
+            .expect("SM count attr") as u64;
+        assert!(sm_count > 0, "valid GPU SM count");
+        assert_eq!(verify_model_plan_layer1(1, sm_count), Some(true));
+
+        let words = compile_full_model_plan_layer1(1, sm_count);
+        assert_eq!(words.len(), 7);
+
+        let mut module: CUmodule = core::ptr::null_mut();
+        let mut fn_nvfp4: CUfunction = core::ptr::null_mut();
+        let mut fn_bf16: CUfunction = core::ptr::null_mut();
+        unsafe {
+            check_cu(
+                (ctx.api.cuModuleLoadData)(&mut module, cubin_bytes.as_ptr().cast()),
+                "cuModuleLoadData",
+            )
+            .unwrap();
+            let n1 = CString::new("q4_pf_nvfp4_streamk_gemm").unwrap();
+            let n2 = CString::new("q4_pf_bf16_gemm_tc_128x128").unwrap();
+            check_cu(
+                (ctx.api.cuModuleGetFunction)(&mut fn_nvfp4, module, n1.as_ptr()),
+                "get nvfp4",
+            )
+            .unwrap();
+            check_cu(
+                (ctx.api.cuModuleGetFunction)(&mut fn_bf16, module, n2.as_ptr()),
+                "get bf16",
+            )
+            .unwrap();
+            check_cu(
+                (ctx.api.cuFuncSetAttribute)(
+                    fn_nvfp4,
+                    CU_FUNC_ATTR_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                    55_296,
+                ),
+                "opt-in 55296B SMEM",
+            )
+            .unwrap();
+        }
+
+        // Allocate valid device buffers (M=4096, N=4096, K=4096 for BF16/NVFP4)
+        let alloc_zero = |bytes: usize| -> CUdeviceptr {
+            let mut ptr: CUdeviceptr = 0;
+            unsafe {
+                check_cu((ctx.api.cuMemAlloc_v2)(&mut ptr, bytes), "cuMemAlloc").unwrap();
+                check_cu((ctx.api.cuMemsetD8_v2)(ptr, 0, bytes), "cuMemset").unwrap();
+            }
+            ptr
+        };
+        let m: i32 = 4096;
+        let n: i32 = 4096;
+        let k: i32 = 4096;
+        let d_wc = alloc_zero((n as usize) * (k as usize) / 2);
+        let d_wsc = alloc_zero((n as usize) * (k as usize) / 16);
+        let d_wgs = alloc_zero((n as usize) * 4);
+        let d_xc = alloc_zero((m as usize) * (k as usize) / 2);
+        let d_xsc = alloc_zero((m as usize) * (k as usize) / 16);
+        let d_xgs = alloc_zero((m as usize) * 4);
+        let d_wbf = alloc_zero((n as usize) * (k as usize) * 2);
+        let d_xbf = alloc_zero((m as usize) * (k as usize) * 2);
+        let d_y = alloc_zero((m as usize) * (n as usize) * 4);
+
+        struct LiveCudaBackend<'a> {
+            ctx: &'a CudaContextHandle,
+            fn_nvfp4: CUfunction,
+            fn_bf16: CUfunction,
+            events: BTreeMap<u8, CUevent>,
+            d_wc: CUdeviceptr,
+            d_wsc: CUdeviceptr,
+            d_wgs: CUdeviceptr,
+            d_xc: CUdeviceptr,
+            d_xsc: CUdeviceptr,
+            d_xgs: CUdeviceptr,
+            d_wbf: CUdeviceptr,
+            d_xbf: CUdeviceptr,
+            d_y: CUdeviceptr,
+            launched_gpu_kernels: usize,
+        }
+
+        impl<'a> PlanBackend for LiveCudaBackend<'a> {
+            fn on_record_event(&mut self, op: DecodedPlanOp) -> Result<(), String> {
+                let ev = *self.events.entry(op.event_or_param).or_insert_with(|| {
+                    let mut e: CUevent = core::ptr::null_mut();
+                    unsafe {
+                        check_cu((self.ctx.api.cuEventCreate)(&mut e, 0x2), "cuEventCreate")
+                            .unwrap();
+                    }
+                    e
+                });
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuEventRecord)(ev, self.ctx.compute_stream),
+                        "cuEventRecord",
+                    )
+                }
+            }
+            fn on_wait_event(&mut self, op: DecodedPlanOp) -> Result<(), String> {
+                let ev = *self
+                    .events
+                    .get(&op.event_or_param)
+                    .ok_or_else(|| format!("missing CUevent {}", op.event_or_param))?;
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuStreamWaitEvent)(self.ctx.compute_stream, ev, 0),
+                        "cuStreamWaitEvent",
+                    )
+                }
+            }
+            fn on_engram_prefetch(&mut self, _op: DecodedPlanOp) -> Result<(), String> {
+                Ok(())
+            }
+            fn on_engram_inject(&mut self, _op: DecodedPlanOp) -> Result<(), String> {
+                Ok(())
+            }
+            fn on_launch_compute(&mut self, op: DecodedPlanOp) -> Result<(), String> {
+                match op.opcode {
+                    PlanIrOpcode::PrefillNvfp4StreamK => {
+                        let mut wc = self.d_wc;
+                        let mut wsc = self.d_wsc;
+                        let mut wgs = self.d_wgs;
+                        let mut xc = self.d_xc;
+                        let mut xsc = self.d_xsc;
+                        let mut xgs = self.d_xgs;
+                        let mut y0 = self.d_y;
+                        let mut y1: CUdeviceptr = 0;
+                        let mut mv: i32 = 4096;
+                        let mut kv: i32 = 4096;
+                        let mut d0: i32 = 4096;
+                        let mut ys: i32 = 4096;
+                        let mut yc: i32 = 0;
+                        let mut d1: i32 = 0;
+                        let mut po: i32 = 0;
+                        let mut args: [*mut c_void; 15] = [
+                            (&mut wc as *mut CUdeviceptr).cast(),
+                            (&mut wsc as *mut CUdeviceptr).cast(),
+                            (&mut wgs as *mut CUdeviceptr).cast(),
+                            (&mut xc as *mut CUdeviceptr).cast(),
+                            (&mut xsc as *mut CUdeviceptr).cast(),
+                            (&mut xgs as *mut CUdeviceptr).cast(),
+                            (&mut y0 as *mut CUdeviceptr).cast(),
+                            (&mut y1 as *mut CUdeviceptr).cast(),
+                            (&mut mv as *mut i32).cast(),
+                            (&mut kv as *mut i32).cast(),
+                            (&mut d0 as *mut i32).cast(),
+                            (&mut ys as *mut i32).cast(),
+                            (&mut yc as *mut i32).cast(),
+                            (&mut d1 as *mut i32).cast(),
+                            (&mut po as *mut i32).cast(),
+                        ];
+                        let smem = if op.smem_opt_in { 55_296 } else { 0 };
+                        unsafe {
+                            check_cu(
+                                (self.ctx.api.cuLaunchKernel)(
+                                    self.fn_nvfp4,
+                                    op.grid_x as u32,
+                                    1,
+                                    1,
+                                    op.block_x as u32,
+                                    1,
+                                    1,
+                                    smem,
+                                    self.ctx.compute_stream,
+                                    args.as_mut_ptr(),
+                                    core::ptr::null_mut(),
+                                ),
+                                "launch q4_pf_nvfp4_streamk_gemm",
+                            )?;
+                        }
+                        self.launched_gpu_kernels += 1;
+                        Ok(())
+                    }
+                    PlanIrOpcode::PrefillBf16Tc => {
+                        let mut w = self.d_wbf;
+                        let mut xb = self.d_xbf;
+                        let mut y = self.d_y;
+                        let mut yb: CUdeviceptr = 0;
+                        let mut mv: i32 = 4096;
+                        let mut nv: i32 = 4096;
+                        let mut kv: i32 = 4096;
+                        let mut po: i32 = 0;
+                        let mut args: [*mut c_void; 8] = [
+                            (&mut w as *mut CUdeviceptr).cast(),
+                            (&mut xb as *mut CUdeviceptr).cast(),
+                            (&mut y as *mut CUdeviceptr).cast(),
+                            (&mut yb as *mut CUdeviceptr).cast(),
+                            (&mut mv as *mut i32).cast(),
+                            (&mut nv as *mut i32).cast(),
+                            (&mut kv as *mut i32).cast(),
+                            (&mut po as *mut i32).cast(),
+                        ];
+                        unsafe {
+                            check_cu(
+                                (self.ctx.api.cuLaunchKernel)(
+                                    self.fn_bf16,
+                                    op.grid_x as u32,
+                                    32,
+                                    1,
+                                    op.block_x as u32,
+                                    1,
+                                    1,
+                                    0,
+                                    self.ctx.compute_stream,
+                                    args.as_mut_ptr(),
+                                    core::ptr::null_mut(),
+                                ),
+                                "launch q4_pf_bf16_gemm_tc_128x128",
+                            )?;
+                        }
+                        self.launched_gpu_kernels += 1;
+                        Ok(())
+                    }
+                    _ => Ok(()),
+                }
+            }
+        }
+
+        let backend = LiveCudaBackend {
+            ctx: &ctx,
+            fn_nvfp4,
+            fn_bf16,
+            events: BTreeMap::new(),
+            d_wc,
+            d_wsc,
+            d_wgs,
+            d_xc,
+            d_xsc,
+            d_xgs,
+            d_wbf,
+            d_xbf,
+            d_y,
+            launched_gpu_kernels: 0,
+        };
+        let mut exec = PlanExecutor::new(backend);
+        let trace = exec.execute_words(&words).expect("live GPU plan execution");
+        ctx.sync_compute().expect("cuStreamSynchronize");
+
+        println!(
+            "[LIVE GPU PLAN EXECUTOR] device={} SMs={} executed_ops={} gpu_kernels={} events_recorded={:?} events_waited={:?} engram_prefetch={} engram_inject={}",
+            ctx.device_name,
+            sm_count,
+            trace.executed_ops.len(),
+            exec.backend.launched_gpu_kernels,
+            trace.events_recorded,
+            trace.events_waited,
+            trace.engram_prefetched,
+            trace.engram_injected
+        );
+        assert_eq!(trace.executed_ops.len(), 7);
+        assert_eq!(exec.backend.launched_gpu_kernels, 2);
+        assert!(trace.engram_prefetched && trace.engram_injected);
+
+        unsafe {
+            for &ev in exec.backend.events.values() {
+                let _ = (ctx.api.cuEventDestroy_v2)(ev);
+            }
+            for ptr in [d_wc, d_wsc, d_wgs, d_xc, d_xsc, d_xgs, d_wbf, d_xbf, d_y] {
+                let _ = (ctx.api.cuMemFree_v2)(ptr);
             }
         }
     }

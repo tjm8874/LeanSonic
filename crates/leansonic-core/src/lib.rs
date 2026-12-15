@@ -45,6 +45,7 @@ pub mod non_interference;
 pub mod nvme_prefix_cache;
 pub mod nvtx;
 pub mod offload;
+pub mod plan_executor;
 pub mod ple_quant;
 mod qwen38_batch_parity;
 pub mod qwen38_cpu_moe;

@@ -113,4 +113,16 @@ def ffiVerifyModelPlan (modelId smCount : UInt64) : UInt8 :=
 def ffiVerifyFaultInjectedPlan (faultKind : UInt64) : UInt8 :=
   if verifyFaultInjectedPlan faultKind.toNat then 1 else 0
 
+@[export leansonic_v3_plan_q4_w8a8_fp8_streamk_packed]
+def ffiPlanQ4W8A8Fp8StreamKPacked (m nTot splitK smCount : UInt64) (isFp8 : UInt8) : UInt64 :=
+  UInt64.ofNat (packQ4W8A8Fp8StreamKPlan m.toNat nTot.toNat splitK.toNat smCount.toNat (isFp8 != 0))
+
+@[export leansonic_v3_plan_q4_qsa_flash_attn_packed]
+def ffiPlanQ4QsaFlashAttnPacked (bTokens : UInt64) : UInt64 :=
+  UInt64.ofNat (packQ4QsaFlashAttnPlan bTokens.toNat)
+
+@[export leansonic_v3_shortlist_bound_k_sup]
+def ffiShortlistBoundKSup (kSup supportLen : UInt64) : UInt64 :=
+  UInt64.ofNat (shortlistBoundKSupNat kSup.toNat supportLen.toNat)
+
 end LeanSonic.Export.PlanFfi

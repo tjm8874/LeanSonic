@@ -852,7 +852,171 @@ theorem ir_splitmix64_from_lane_key_exact (seed step laneKey : Nat) :
     ↓reduceIte, Bool.false_eq_true,
     h.2.2.2.2.1, h.2.2.2.2.2.1, h.2.2.2.2.2.2.1, h.2.2.2.2.2.2.2.1]
 
-/-- Complete list of Lean v3.0.0 Layer 2 functions emitted into `generated_low_ir.rs` (15 functions). -/
+-- ============================================================================
+-- 8. Qwen4 W8A8/FP8 Stream-K (`#773`), QSA FlashAttn & Shortlist Bound LowRustIR
+-- ============================================================================
+
+/-- Dual-Blackwell Cold-L2 NCU empirical theorem (`evidence/qwen4_fp8_qsa_dual_blackwell_v3.v1.json`):
+    - NVFP4 Stream-K (`55,296 B + 1,024 B -> 64 KiB` carveout, `64 KiB` L1) runs `> 2.4x` faster
+      than FP8 Stream-K (`67,584 B + 1,024 B -> 100 KiB` carveout, `28 KiB` L1) on Pro 5000 and
+      `> 2.6x` faster on Pro 4500.
+    - Both FP8/W8A8 Stream-K (`67,584 B`) remain valid at `1 CTA/SM` with `minL1 = 28 KiB` on both SKUs. -/
+theorem q4_fp8_w8a8_qsa_dual_blackwell_ncu_verified :
+    280512 * 24 < 680928 * 10 ∧
+    334368 * 26 < 892800 * 10 ∧
+    sm120CarveoutKiBTotal (55296 + 1024) = 64 ∧
+    sm120CarveoutKiBTotal (67584 + 1024) = 100 ∧
+    checkKernelOnProfile rtxPro5000Cc120Drv13020 256 240 67584 0 1 1 28 = true ∧
+    checkKernelOnProfile rtxPro4500Cc120Drv13020 256 240 67584 0 1 1 28 = true ∧
+    checkKernelOnProfile rtxPro5000Cc120Drv13020 256 240 67584 0 1 1 64 = false := by
+  decide
+
+/-- Packed 64-bit Qwen4 W8A8/FP8 Stream-K GEMM launch plan (`#773` explicit `split_k` contract):
+    - bits `0..15`  : `grid_x = min(sm_count, max(split_k, 1) * ceil(m/128) * (n_tot/128))` (`1..65535`)
+    - bits `16..31` : `eff_split_k = max(split_k, 1)` (`1..65535`; NEVER silently collapses `4 -> 1`!)
+    - bits `32..47` : `block_x` (`256`)
+    - bits `48..55` : `kernel_id` (`1` = `pf_fp8_streamk_gemm`, `2` = `pf_w8a8_streamk_gemm`)
+    - bit  `56`     : `needs_smem_optin` (`1`, `67,584 B > 48 KiB`)
+    - returns `0` if invalid (`m=0`, `n_tot=0`, `n_tot%128!=0`, `sm_count=0`, or overflow `> 65535`). -/
+def packQ4W8A8Fp8StreamKPlan (m nTot splitK smCount : Nat) (isFp8 : Bool) : Nat :=
+  let ob := satMul64 (ceilDivTotal m 128) (nTot / 128)
+  let effSplitK := Nat.max splitK 1
+  let totalJobs := satMul64 effSplitK ob
+  let gridX := Nat.min smCount totalJobs
+  let kernelId := if isFp8 then 1 else 2
+  if m == 0 || nTot == 0 || nTot % 128 != 0 || smCount == 0 || smCount > 65535 ||
+     effSplitK > 65535 || gridX == 0 || gridX > 65535 then
+    0
+  else
+    Nat.lor
+      (Nat.lor
+        (Nat.lor (Nat.lor gridX (effSplitK * 2 ^ 16)) (256 * 2 ^ 32))
+        (kernelId * 2 ^ 48))
+      (1 * 2 ^ 56)
+
+def irPlanQ4W8A8Fp8StreamKExpr : U64Expr :=
+  let m := U64Expr.var "m"
+  let nTot := U64Expr.var "n_tot"
+  let splitK := U64Expr.var "split_k"
+  let smCount := U64Expr.var "sm_count"
+  let isFp8 := BoolExpr.var "is_fp8"
+  .letU64 "m_tiles" (U64Expr.ceilDiv m (.lit 128)) <|
+  .letU64 "n_tiles" (U64Expr.div nTot (.lit 128)) <|
+  .letU64 "ob" (U64Expr.satMul (.var "m_tiles") (.var "n_tiles")) <|
+  .letU64 "eff_split_k" (U64Expr.max splitK (.lit 1)) <|
+  .letU64 "total_jobs" (U64Expr.satMul (.var "eff_split_k") (.var "ob")) <|
+  .letU64 "grid_x" (U64Expr.min smCount (.var "total_jobs")) <|
+  .letU64 "kernel_id" (U64Expr.ite isFp8 (.lit 1) (.lit 2)) <|
+  let valid :=
+    BoolExpr.and (.lt (.lit 0) m) <|
+    BoolExpr.and (.lt (.lit 0) nTot) <|
+    BoolExpr.and (.eq (.mod nTot (.lit 128)) (.lit 0)) <|
+    BoolExpr.and (.lt (.lit 0) smCount) <|
+    BoolExpr.and (.le smCount (.lit 65535)) <|
+    BoolExpr.and (.le (.var "eff_split_k") (.lit 65535)) <|
+    BoolExpr.and (.lt (.lit 0) (.var "grid_x")) (.le (.var "grid_x") (.lit 65535))
+  let packed :=
+    U64Expr.bitOr
+      (U64Expr.bitOr
+        (U64Expr.bitOr
+          (U64Expr.bitOr (.var "grid_x") (U64Expr.shl (.var "eff_split_k") 16))
+          (U64Expr.shl (.lit 256) 32))
+        (U64Expr.shl (.var "kernel_id") 48))
+      (U64Expr.shl (.lit 1) 56)
+  U64Expr.ite valid packed (.lit 0)
+
+def irPlanQ4W8A8Fp8StreamKFn : FnDecl :=
+  { name := "plan_q4_w8a8_fp8_streamk_packed_ir"
+    doc := "Lean v3.0.0 LowRustIR: Qwen4 W8A8/FP8 Stream-K launch plan preserving explicit split_k (#773; 0=rejected)."
+    params :=
+      [ ("m", .u64), ("n_tot", .u64), ("split_k", .u64)
+      , ("sm_count", .u64), ("is_fp8", .bool) ]
+    body := .retU64 irPlanQ4W8A8Fp8StreamKExpr }
+
+/-- Issue `#773` formal invariant: `eff_split_k = max(split_k, 1)` NEVER silently collapses
+    caller's explicit `split_k = 4` even when `ob >= sm_count`, and `grid_x` is bounded by `sm_count`. -/
+theorem q4_w8a8_fp8_streamk_splitk_contract_773 :
+    let p4 := packQ4W8A8Fp8StreamKPlan 16384 4096 4 110 true
+    let p1 := packQ4W8A8Fp8StreamKPlan 4096 4096 0 82 false
+    p4 % 65536 = 110 ∧
+    (p4 / 65536) % 65536 = 4 ∧
+    (p4 / 2 ^ 48) % 256 = 1 ∧
+    (p4 / 2 ^ 56) % 2 = 1 ∧
+    p1 % 65536 = 82 ∧
+    (p1 / 65536) % 65536 = 1 ∧
+    (p1 / 2 ^ 48) % 256 = 2 ∧
+    packQ4W8A8Fp8StreamKPlan 0 4096 1 110 true = 0 ∧
+    packQ4W8A8Fp8StreamKPlan 4096 100 1 110 true = 0 := by
+  decide
+
+/-- Packed 64-bit Qwen4 Dense QSA FlashAttention prefill launch plan (`q4_pf_qsa_flash_attn`):
+    - bits `0..15`  : `grid_x = 2` (KV heads)
+    - bits `16..31` : `grid_y = ceil(b_tokens / 4)` (`1..65535`)
+    - bits `32..47` : `block_x = 256` (`8 warps`, `30,292 B` static SMEM -> `2 CTAs/SM`)
+    - returns `0` if `b_tokens == 0` or `grid_y > 65535`. -/
+def packQ4QsaFlashAttnPlan (bTokens : Nat) : Nat :=
+  let gridY := ceilDivTotal bTokens 4
+  if bTokens == 0 || gridY > 65535 then
+    0
+  else
+    Nat.lor (Nat.lor 2 (gridY * 2 ^ 16)) (256 * 2 ^ 32)
+
+def irPlanQ4QsaFlashAttnExpr : U64Expr :=
+  let b := U64Expr.var "b_tokens"
+  .letU64 "grid_y" (U64Expr.ceilDiv b (.lit 4)) <|
+  let valid := BoolExpr.and (.lt (.lit 0) b) (.le (.var "grid_y") (.lit 65535))
+  let packed := U64Expr.bitOr
+    (U64Expr.bitOr (.lit 2) (U64Expr.shl (.var "grid_y") 16))
+    (U64Expr.shl (.lit 256) 32)
+  U64Expr.ite valid packed (.lit 0)
+
+def irPlanQ4QsaFlashAttnFn : FnDecl :=
+  { name := "plan_q4_qsa_flash_attn_packed_ir"
+    doc := "Lean v3.0.0 LowRustIR: Qwen4 QSA FlashAttention prefill launch plan (grid=(2, ceil(B/4)), block=256; 0=rejected)."
+    params := [("b_tokens", .u64)]
+    body := .retU64 irPlanQ4QsaFlashAttnExpr }
+
+theorem q4_qsa_flash_attn_4tok_coverage (bTokens : Nat) :
+    bTokens ≤ ceilDivTotal bTokens 4 * 4 := by
+  simp [ceilDivTotal]; omega
+
+/-- Shortlist support scan bound (`#900`): `min(min(k_sup, support_len), 16)`. -/
+def shortlistBoundKSupNat (kSup supportLen : Nat) : Nat :=
+  Nat.min (Nat.min kSup supportLen) 16
+
+def irShortlistBoundKSupExpr : U64Expr :=
+  U64Expr.min (U64Expr.min (.var "k_sup") (.var "support_len")) (.lit 16)
+
+def irShortlistBoundKSupFn : FnDecl :=
+  { name := "shortlist_bound_k_sup_ir"
+    doc := "Lean v3.0.0 LowRustIR: bounded shortlist support scan limit min(k_sup, support_len, 16) (#900)."
+    params := [("k_sup", .u64), ("support_len", .u64)]
+    body := .retU64 irShortlistBoundKSupExpr }
+
+theorem ir_shortlist_bound_k_sup_exact (kSup supportLen : Nat) :
+    let env : Env :=
+      { u64Val := fun s =>
+          if s == "k_sup" then kSup
+          else if s == "support_len" then supportLen
+          else 0
+        boolVal := fun _ => false }
+    evalU64 env irShortlistBoundKSupExpr = shortlistBoundKSupNat kSup supportLen ∧
+    shortlistBoundKSupNat kSup supportLen ≤ kSup ∧
+    shortlistBoundKSupNat kSup supportLen ≤ supportLen ∧
+    shortlistBoundKSupNat kSup supportLen ≤ 16 := by
+  have hNe : ("support_len" == "k_sup") = false := by decide
+  have hMin16 : Nat.min u64MaxNat 16 = 16 := by decide
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · simp only [irShortlistBoundKSupExpr, shortlistBoundKSupNat, evalU64,
+      beq_self_eq_true, hNe, ↓reduceIte, Bool.false_eq_true, hMin16]
+  · unfold shortlistBoundKSupNat
+    exact Nat.le_trans (Nat.min_le_left _ _) (Nat.min_le_left _ _)
+  · unfold shortlistBoundKSupNat
+    exact Nat.le_trans (Nat.min_le_left _ _) (Nat.min_le_right _ _)
+  · unfold shortlistBoundKSupNat
+    exact Nat.min_le_right _ _
+
+/-- Complete list of Lean v3.0.0 Layer 2 functions emitted into `generated_low_ir.rs` (18 functions). -/
 def v3LowRustIrFunctions : List FnDecl :=
   [ irMemoryPlanFitsFn
   , irSm120CarveoutKiBFn
@@ -868,6 +1032,9 @@ def v3LowRustIrFunctions : List FnDecl :=
   , irPlanQ4Bf16TcFn
   , irRngDomainKeyScalarFn
   , irRngDomainKeyGumbelFn
-  , irSplitMix64FromLaneKeyFn ]
+  , irSplitMix64FromLaneKeyFn
+  , irPlanQ4W8A8Fp8StreamKFn
+  , irPlanQ4QsaFlashAttnFn
+  , irShortlistBoundKSupFn ]
 
 end LeanSonic.Proofs.V3Foundation

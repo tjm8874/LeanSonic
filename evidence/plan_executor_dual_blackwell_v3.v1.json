@@ -1,0 +1,41 @@
+{
+  "schemaVersion": 1,
+  "bundleId": "plan_executor_dual_blackwell_v3_20261215",
+  "capturedDate": "2026-12-15",
+  "cubinSha256": "5f001f4d6b1655650029889097afb338eb12fb2717849c826879b56fab333e3c",
+  "binaryDynamicDepsLinuxX86_64": [
+    "linux-vdso.so.1",
+    "libm.so.6",
+    "libgcc_s.so.1",
+    "libc.so.6",
+    "/lib64/ld-linux-x86-64.so.2"
+  ],
+  "runs": [
+    {
+      "skuId": "rtx_pro_5000_72gb_cc120",
+      "deviceName": "NVIDIA RTX PRO 5000 72GB Blackwell",
+      "smCount": 110,
+      "modelId": 1,
+      "executedOps": 7,
+      "gpuKernelsLaunched": 2,
+      "eventsRecorded": [1],
+      "eventsWaited": [1],
+      "engramPrefetched": true,
+      "engramInjected": true,
+      "status": "pass"
+    },
+    {
+      "skuId": "rtx_pro_4500_32gb_cc120",
+      "deviceName": "NVIDIA RTX PRO 4500 Blackwell",
+      "smCount": 82,
+      "modelId": 1,
+      "executedOps": 7,
+      "gpuKernelsLaunched": 2,
+      "eventsRecorded": [1],
+      "eventsWaited": [1],
+      "engramPrefetched": true,
+      "engramInjected": true,
+      "status": "pass"
+    }
+  ]
+}

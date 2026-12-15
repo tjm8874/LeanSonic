@@ -216,7 +216,7 @@ def emitRustSpec : String :=
     , "    k_sup: usize,"
     , "    vid: u32,"
     , ") -> Option<usize> {"
-    , "    let bound = k_sup.min(support_ids.len()).min(SHORTLIST_NORM_K_SUP_SSOT);"
+    , "    let bound = crate::generated_low_ir::shortlist_bound_k_sup_ir(k_sup as u64, support_ids.len() as u64) as usize;"
     , "    for (j, &sid) in support_ids[..bound].iter().enumerate() {"
     , "        if sid == vid {"
     , "            return Some(j);"
