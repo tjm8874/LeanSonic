@@ -4036,5 +4036,14 @@ mod df2_ring_park_tests_694 {
         assert_eq!(plan_df2_wide_gemm_929_packed_ir(2048, 2048, 65, 2, 1), 0);
         assert_eq!(plan_df2_wide_gemm_929_packed_ir(2048, 2048, 8, 0, 1), 0);
         assert_eq!(plan_df2_wide_gemm_929_packed_ir(2048, 2048, 8, 3, 1), 0);
+        // Issue #947 Red->Green counterexamples: slice16 % 4 != 0 must fail closed (0)!
+        // - (2048, 2048, 8, 64, 1): slice16 = 2 -> slice64 = 0 (silent all-zero output!)
+        // - (2048, 2560, 8, 32, 1): slice16 = 5 -> slice64 = 1 (silent 16-col K truncation!)
+        // - (2048, 2048, 8, 128, 1): slice16 = 1 -> slice64 = 0
+        assert_eq!(plan_df2_wide_gemm_929_packed_ir(2048, 2048, 8, 64, 1), 0);
+        assert_eq!(plan_df2_wide_gemm_929_packed_ir(2048, 2560, 8, 32, 1), 0);
+        assert_eq!(plan_df2_wide_gemm_929_packed_ir(2048, 2048, 8, 128, 1), 0);
+        // Boundary valid split: (2048, 2048, 8, 32, 1) has slice16 = 4 -> slice64 = 1 (valid!)
+        assert_ne!(plan_df2_wide_gemm_929_packed_ir(2048, 2048, 8, 32, 1), 0);
     }
 }

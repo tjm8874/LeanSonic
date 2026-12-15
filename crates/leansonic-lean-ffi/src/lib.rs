@@ -1565,7 +1565,7 @@ mod tests {
             }
         }
 
-        // 4. Issue #929: Layer 1 (Lean 4 FFI) == Layer 2 (LowRustIR) parity for DFlash 2 wide GEMM
+        // 4. Issue #929 / #947: Layer 1 (Lean 4 FFI) == Layer 2 (LowRustIR) parity for DFlash 2 wide GEMM
         use leansonic_core::generated_low_ir::plan_df2_wide_gemm_929_packed_ir;
         for (rows, cols, slices) in [
             (0u64, 2048u64, 2u64),
@@ -1576,6 +1576,10 @@ mod tests {
             (2048, 6144, 3),
             (2048, 2048, 0),
             (2048, 2048, 3),
+            (2048, 2048, 32),
+            (2048, 2048, 64),
+            (2048, 2048, 128),
+            (2048, 2560, 32),
         ] {
             for c in [0u64, 1, 4, 5, 8, 16, 32, 64, 65] {
                 for min_w in [1u64, 5, 65] {
@@ -1586,5 +1590,20 @@ mod tests {
                 }
             }
         }
+        // Issue #947 counterexamples must be rejected (0) in both Layer 1 and Layer 2!
+        assert_eq!(
+            plan_df2_wide_gemm_929_packed_layer1(2048, 2048, 8, 64, 1),
+            0
+        );
+        assert_eq!(
+            plan_df2_wide_gemm_929_packed_layer1(2048, 2560, 8, 32, 1),
+            0
+        );
+        assert_eq!(plan_df2_wide_gemm_929_packed_ir(2048, 2048, 8, 64, 1), 0);
+        assert_eq!(plan_df2_wide_gemm_929_packed_ir(2048, 2560, 8, 32, 1), 0);
+        assert_ne!(
+            plan_df2_wide_gemm_929_packed_layer1(2048, 2048, 8, 32, 1),
+            0
+        );
     }
 }
