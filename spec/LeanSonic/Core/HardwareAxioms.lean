@@ -149,12 +149,24 @@ def q4Storage3Arrays2560 (rows : Nat) : Nat :=
 def q4LogicalBytesWithXY2560 (rows : Nat) : Nat :=
   q4Storage3Arrays2560 rows + 2560 * 4 + rows * 4
 
-/-- `q38_q4_gemv_2560_r2` (`16,480 × 2,560`) honest 4-layer record:
-    `observedDramBytes := none` while `ncu` is `ERR_NVGPUCTRPERM`. -/
+/-- `q38_q4_gemv_2560_r2` (`16,480 × 2,560`) Nsight Compute 4-layer byte record
+    (`ev_ncu_q4_gemv_2560_pro5000_20261214`, `--cache-control all`):
+    - `storageBytes`: `26,368,000 B` (`w_u128 + sc_u32 + bi_u32`)
+    - `logicalReadWriteBytes`: `26,444,160 B` (`3 arrays + x4 + y`)
+    - `requestedInstrBytes` (L1TEX `l1tex__t_bytes.sum`): `37,442,560 B`
+    - `observedDramBytes` (`dram__bytes.sum`, `0 B` write): `26,388,736 B`. -/
 def q4Gemv2560R2Bytes16480 : ByteAccounting4Layer :=
   { storageBytes := q4Storage3Arrays2560 16480
     logicalReadWriteBytes := q4LogicalBytesWithXY2560 16480
-    requestedInstrBytes := none
-    observedDramBytes := none }
+    requestedInstrBytes := some 37442560
+    observedDramBytes := some 26388736 }
+
+/-- `q38_q4_gemv_2560` (`16,480 × 2,560`, legacy 2,060 CTAs) Nsight Compute 4-layer byte record:
+    higher L1TEX (`47,989,760 B`, +28.2% vs `r2`) due to 2× CTA staging of `x4`, same DRAM (`26,385,920 B`). -/
+def q4Gemv2560R1Bytes16480 : ByteAccounting4Layer :=
+  { storageBytes := q4Storage3Arrays2560 16480
+    logicalReadWriteBytes := q4LogicalBytesWithXY2560 16480
+    requestedInstrBytes := some 47989760
+    observedDramBytes := some 26385920 }
 
 end LeanSonic.Core.HardwareAxioms

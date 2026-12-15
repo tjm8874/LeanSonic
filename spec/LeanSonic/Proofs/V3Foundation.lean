@@ -243,6 +243,24 @@ theorem q4_storage_16480_exact :
     q4WeightsBytes2560 16480 + q4ScalesBytes2560 16480 = 23731200 := by
   decide
 
+/-- Empirically closed 4-layer byte hierarchy for `q38_q4_gemv_2560_r2` vs `q38_q4_gemv_2560`
+    (`ev_ncu_q4_gemv_2560_pro5000_20261214`):
+    1. Observed Cold-L2 DRAM (`26,388,736 B`) strictly exceeds `storage + x4` (`26,378,240 B`)
+       and stays within `0.1%` of 3-array storage (`26,368,000 B`), while refuting legacy
+       `23,731,200 B` by `> 2.65 MB`.
+    2. Output `y` (`65,920 B`) stays in write-back L2 (`observedDram < logicalReadWriteBytes`).
+    3. `r2` reduces L1TEX traffic (`37.44 MB` vs `47.99 MB`) relative to `r1`. -/
+theorem q4_gemv_16480_ncu_4layer_hierarchy :
+    q4Gemv2560R2Bytes16480.observedDramBytes = some 26388736 ∧
+    q4Gemv2560R1Bytes16480.observedDramBytes = some 26385920 ∧
+    q4Storage3Arrays2560 16480 + 2560 * 4 ≤ 26388736 ∧
+    26388736 < q4LogicalBytesWithXY2560 16480 ∧
+    23731200 + 2636800 ≤ 26388736 ∧
+    q4Gemv2560R2Bytes16480.requestedInstrBytes = some 37442560 ∧
+    q4Gemv2560R1Bytes16480.requestedInstrBytes = some 47989760 ∧
+    37442560 < 47989760 := by
+  decide
+
 /-- Packed 64-bit Q4 GEMV (`cols = 2560`) launch plan:
     - bits `0..15`  : `grid_x` (`1..65535`; whole return `0` = rejected)
     - bits `16..31` : `block_x` (`256`)

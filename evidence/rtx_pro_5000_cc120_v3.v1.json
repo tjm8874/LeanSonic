@@ -196,8 +196,69 @@
     {
       "evidenceId": "ev_ncu_q4_gemv_2560_pro5000_20261214",
       "kind": "nsight_compute_counters",
-      "status": "unmeasured",
-      "reason": "ERR_NVGPUCTRPERM (host RmProfilingAdminOnly=1 without passwordless ncu privilege); recorded as missing per v3.0.0 evidence policy."
+      "status": "verified",
+      "scope": {
+        "skuId": "rtx_pro_5000_72gb_cc120",
+        "ncuVersion": "2025.3.1.0",
+        "cacheControl": "all",
+        "clockControl": "none",
+        "rows": 16480,
+        "cols": 2560,
+        "postMode": 1
+      },
+      "kernels": {
+        "q38_q4_gemv_2560": {
+          "gridX": 2060,
+          "blockX": 256,
+          "gpuTimeDurationNs": 25920,
+          "dramBytesSum": 26385920,
+          "dramBytesOpReadSum": 26386176,
+          "dramBytesOpWriteSum": 0,
+          "dramSectorsOpReadSum": 824568,
+          "dramThroughputPctPeak": 79.41,
+          "ltsBytesSum": 37257696,
+          "ltsSectorHitRatePct": 29.09,
+          "l1texBytesSum": 47989760,
+          "smWarpsActivePct": 88.04,
+          "stallLongScoreboardPct": 61.24,
+          "stallShortScoreboardPct": 5.95,
+          "stallMathPipeThrottlePct": 4.22,
+          "stallBarrierPct": 3.67,
+          "stallWaitPct": 3.42,
+          "instPipeFmaSum": 2752160,
+          "instPipeAluSum": 5388960,
+          "instPipeLsuSum": 1005280,
+          "instPipeXuSum": 32960
+        },
+        "q38_q4_gemv_2560_r2": {
+          "gridX": 1030,
+          "blockX": 256,
+          "gpuTimeDurationNs": 26144,
+          "dramBytesSum": 26388736,
+          "dramBytesOpReadSum": 26403328,
+          "dramBytesOpWriteSum": 0,
+          "dramSectorsOpReadSum": 825104,
+          "dramThroughputPctPeak": 78.84,
+          "ltsBytesSum": 30243200,
+          "ltsSectorHitRatePct": 12.66,
+          "l1texBytesSum": 37442560,
+          "smWarpsActivePct": 75.19,
+          "stallLongScoreboardPct": 67.80,
+          "stallShortScoreboardPct": 7.98,
+          "stallMathPipeThrottlePct": 3.26,
+          "stallBarrierPct": 1.02,
+          "stallWaitPct": 3.75,
+          "instPipeFmaSum": 2447280,
+          "instPipeAluSum": 5026400,
+          "instPipeLsuSum": 626240,
+          "instPipeXuSum": 32960
+        }
+      },
+      "findings": [
+        "Observed Cold-L2 DRAM traffic (~26.39 MB read, 0 B write) confirms 3-array storage (26,368,000 B) + x4 (10,240 B) and refutes legacy RooflineLaws 23,731,200 B (-10.1%, missing bi_u32).",
+        "Output y (65,920 B) stays fully absorbed in the 96 MiB write-back L2 cache (dram__bytes_op_write.sum = 0).",
+        "On Blackwell sm_120, smsp__inst_executed_pipe_xu.sum = 32,960 (= 2 * 16,480 MUFU ops for ptx_silu only); I2FP executes on pipe_fma rather than the 16-wide XU pipe."
+      ]
     }
   ]
 }
