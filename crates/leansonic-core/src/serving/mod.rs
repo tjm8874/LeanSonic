@@ -499,7 +499,11 @@ pub fn render_qwen38_multiturn_bytes(
     out.into_bytes()
 }
 
-/// Structured OpenAI assistant `tool_calls[]` entry extracted from `"messages"` (`#802`).
+/// Maximum bounded capacity for `WrittenToolCallCache` (`#943`, proved in
+/// `ServingAndPrompt.lean::written_call_cache_bounded_943`).
+pub const WRITTEN_TOOL_CALL_CACHE_MAX_ENTRIES: usize = 4096;
+
+/// Structured OpenAI assistant `tool_calls[]` entry extracted from `"messages"` (`#802`, `#943`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatToolCall {
     pub id: String,
@@ -511,6 +515,356 @@ pub struct ChatToolCall {
     pub parsed_params: Vec<(String, String)>,
     /// `true` iff `arguments` began with `{` but had syntax errors and was fail-safe recovered.
     pub recovered_malformed: bool,
+    /// Optional per-parameter model-written raw spellings (`#943`, `Strata#9857`) restored by
+    /// `WrittenToolCallCache` on exact `(call_id, fn_name, canonical_args)` match. Applied ONLY
+    /// to XML `<parameter=...>` templates via `PromptSegment::UntrustedText`; empty (`0 B` heap)
+    /// when all parameters are already canonical.
+    pub written_params: Vec<(String, String)>,
+}
+
+impl ChatToolCall {
+    /// Returns the cached model-written raw spelling for `key` if attached (`#943`), otherwise
+    /// falls back to `canonical_val`.
+    #[inline]
+    pub fn resolved_param_text<'a>(&'a self, key: &str, canonical_val: &'a str) -> &'a str {
+        if self.written_params.is_empty() {
+            return canonical_val;
+        }
+        self.written_params
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, raw)| raw.as_str())
+            .unwrap_or(canonical_val)
+    }
+}
+
+/// Strip ASCII whitespace outside quoted JSON string literals for canonical JSON comparison (`#943`).
+fn compact_json_ws(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut in_str = false;
+    let mut escaped = false;
+    for ch in src.chars() {
+        if in_str {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+        } else if ch == '"' {
+            in_str = true;
+            out.push(ch);
+        } else if !ch.is_ascii_whitespace() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Canonicalize a single parameter value for exact-match comparison between model-emitted Qwen4
+/// XML `<parameter=...>` text and OpenAI JSON `function.arguments` (`#943`).
+pub fn canonicalize_tool_param_value(raw: &str) -> String {
+    let t = raw.trim();
+    match t {
+        "True" | "true" => return "true".to_string(),
+        "False" | "false" => return "false".to_string(),
+        "None" | "null" => return "null".to_string(),
+        _ => {}
+    }
+    if (t.starts_with('{') && t.ends_with('}')) || (t.starts_with('[') && t.ends_with(']')) {
+        return compact_json_ws(t);
+    }
+    if !t.is_empty()
+        && t.bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.' | b'e' | b'E'))
+    {
+        let unsigned = t.strip_prefix('+').unwrap_or(t);
+        if let Ok(iv) = unsigned.parse::<i64>() {
+            return iv.to_string();
+        }
+        if let Ok(fv) = unsigned.parse::<f64>() {
+            if fv.is_finite() {
+                if fv == 0.0 {
+                    return "0".to_string();
+                }
+                return fv.to_string();
+            }
+        }
+    }
+    raw.to_string()
+}
+
+/// Deterministic canonical signature of ordered `(key, value)` tool parameters (`#943`).
+pub fn canonicalize_tool_call_args(params: &[(String, String)]) -> String {
+    let mut out = String::from("{");
+    for (idx, (k, v)) in params.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let cv = canonicalize_tool_param_value(v);
+        out.push('"');
+        out.push_str(&json_escape(k));
+        out.push_str("\":\"");
+        out.push_str(&json_escape(&cv));
+        out.push('"');
+    }
+    out.push('}');
+    out
+}
+
+/// Parsed Qwen4 XML `<tool_call>` block extracted from model-generated assistant output (`#943`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedQwenToolCall {
+    pub name: String,
+    pub canonical_args: String,
+    pub raw_params: Vec<(String, String)>,
+    /// Subset of `(key, raw_value)` whose raw model text differs from canonical JSON rendering.
+    pub non_canonical_params: Vec<(String, String)>,
+}
+
+/// Extract `<tool_call>\n<function=NAME>\n<parameter=K>\nRAW\n</parameter>\n</function>\n</tool_call>`
+/// blocks from Qwen4 model output and identify any parameters whose written spelling differs from
+/// canonical JSON (`#943`, `Strata#9857`).
+pub fn parse_qwen4_xml_tool_calls(text: &str) -> Vec<ParsedQwenToolCall> {
+    let mut out = Vec::new();
+    let mut search = text;
+    while let Some(open_idx) = search.find("<tool_call>") {
+        let after_open = &search[open_idx + "<tool_call>".len()..];
+        let Some(close_idx) = after_open.find("</tool_call>") else {
+            break;
+        };
+        let block = &after_open[..close_idx];
+        search = &after_open[close_idx + "</tool_call>".len()..];
+
+        let Some(fn_idx) = block.find("<function=") else {
+            continue;
+        };
+        let after_fn = &block[fn_idx + "<function=".len()..];
+        let Some(fn_end) = after_fn.find('>') else {
+            continue;
+        };
+        let fn_name = after_fn[..fn_end].trim();
+        if fn_name.is_empty() {
+            continue;
+        }
+        let body_after_fn = &after_fn[fn_end + 1..];
+        let body = body_after_fn
+            .find("</function>")
+            .map(|end| &body_after_fn[..end])
+            .unwrap_or(body_after_fn);
+
+        let mut raw_params = Vec::new();
+        let mut p_cursor = body;
+        while let Some(p_idx) = p_cursor.find("<parameter=") {
+            let after_p = &p_cursor[p_idx + "<parameter=".len()..];
+            let Some(p_name_end) = after_p.find('>') else {
+                break;
+            };
+            let p_name = after_p[..p_name_end].trim();
+            let after_tag = &after_p[p_name_end + 1..];
+            let Some(p_close) = after_tag.find("</parameter>") else {
+                break;
+            };
+            let mut raw_val = &after_tag[..p_close];
+            if let Some(stripped) = raw_val.strip_prefix('\n') {
+                raw_val = stripped;
+            }
+            if let Some(stripped) = raw_val.strip_suffix('\n') {
+                raw_val = stripped;
+            }
+            if !p_name.is_empty() {
+                raw_params.push((p_name.to_string(), raw_val.to_string()));
+            }
+            p_cursor = &after_tag[p_close + "</parameter>".len()..];
+        }
+
+        let canonical_args = canonicalize_tool_call_args(&raw_params);
+        let non_canonical_params: Vec<(String, String)> = raw_params
+            .iter()
+            .filter(|(_, raw)| canonicalize_tool_param_value(raw) != *raw)
+            .cloned()
+            .collect();
+        out.push(ParsedQwenToolCall {
+            name: fn_name.to_string(),
+            canonical_args,
+            raw_params,
+            non_canonical_params,
+        });
+    }
+    out
+}
+
+/// Exact lookup key `(call_id, fn_name, canonical_args)` for `WrittenToolCallCache` (`#943`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrittenCallKey {
+    pub call_id: String,
+    pub fn_name: String,
+    pub canonical_args: String,
+}
+
+/// Bounded LRU cache preserving model-written Qwen4 `<parameter=...>` spellings (`#943`,
+/// `Strata#9857`) so Turn 2+ re-encoding reproduces the exact token IDs held in Hybrid KV/GDN
+/// prefix cache. Exact-match only (`(call_id, fn_name, canonical_args)`); client-edited arguments
+/// fail closed to canonical JSON rendering. `0 B` heap overhead when no respelled parameters exist.
+#[derive(Debug, Clone)]
+pub struct WrittenToolCallCache {
+    max_entries: usize,
+    entries: Vec<(WrittenCallKey, Vec<(String, String)>)>,
+    hits: u64,
+    misses: u64,
+}
+
+impl Default for WrittenToolCallCache {
+    fn default() -> Self {
+        Self::new(WRITTEN_TOOL_CALL_CACHE_MAX_ENTRIES)
+    }
+}
+
+impl WrittenToolCallCache {
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.clamp(1, WRITTEN_TOOL_CALL_CACHE_MAX_ENTRIES),
+            entries: Vec::new(),
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn max_entries(&self) -> usize {
+        self.max_entries
+    }
+
+    pub fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    pub fn misses(&self) -> u64 {
+        self.misses
+    }
+
+    /// Record exact-match raw parameter overrides. No-op (`false`, `0 B` allocated) when
+    /// `call_id`, `fn_name`, or `written_params` is empty.
+    pub fn record(
+        &mut self,
+        call_id: &str,
+        fn_name: &str,
+        canonical_args: &str,
+        written_params: Vec<(String, String)>,
+    ) -> bool {
+        if call_id.is_empty() || fn_name.is_empty() || written_params.is_empty() {
+            return false;
+        }
+        let key = WrittenCallKey {
+            call_id: call_id.to_string(),
+            fn_name: fn_name.to_string(),
+            canonical_args: canonical_args.to_string(),
+        };
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
+            self.entries.remove(pos);
+        }
+        if self.entries.len() >= self.max_entries {
+            self.entries.remove(0);
+        }
+        self.entries.push((key, written_params));
+        true
+    }
+
+    /// Parse model-generated Qwen4 `<tool_call>` blocks and record any blocks that contain
+    /// non-canonical parameter spellings, paired positionally with `call_ids`.
+    pub fn record_from_qwen4_output(&mut self, call_ids: &[&str], raw_output: &str) -> usize {
+        if !raw_output.contains("<tool_call>") {
+            return 0;
+        }
+        let parsed = parse_qwen4_xml_tool_calls(raw_output);
+        let mut recorded = 0usize;
+        for (call, &cid) in parsed.into_iter().zip(call_ids.iter()) {
+            if self.record(
+                cid,
+                &call.name,
+                &call.canonical_args,
+                call.non_canonical_params,
+            ) {
+                recorded += 1;
+            }
+        }
+        recorded
+    }
+
+    /// Exact-match lookup on `(call_id, fn_name, canonical_args)`, promoting matched entries to MRU.
+    pub fn lookup(
+        &mut self,
+        call_id: &str,
+        fn_name: &str,
+        canonical_args: &str,
+    ) -> Option<&[(String, String)]> {
+        if self.entries.is_empty() || call_id.is_empty() || fn_name.is_empty() {
+            return None;
+        }
+        if let Some(pos) = self.entries.iter().rposition(|(k, _)| {
+            k.call_id == call_id && k.fn_name == fn_name && k.canonical_args == canonical_args
+        }) {
+            let last = self.entries.len() - 1;
+            if pos != last {
+                let entry = self.entries.remove(pos);
+                self.entries.push(entry);
+            }
+            self.hits += 1;
+            return Some(self.entries[last].1.as_slice());
+        }
+        self.misses += 1;
+        None
+    }
+
+    /// Attach exact-match written parameter overrides to a slice of `ChatToolCall`s.
+    /// Skips malformed recovered calls (`recovered_malformed == true`) and leaves unmatched calls
+    /// fail-closed with canonical JSON rendering.
+    pub fn apply_to_tool_calls(&mut self, calls: &mut [ChatToolCall]) -> usize {
+        if self.entries.is_empty() {
+            return 0;
+        }
+        let mut applied = 0usize;
+        for tc in calls.iter_mut() {
+            if tc.recovered_malformed || tc.id.is_empty() || tc.parsed_params.is_empty() {
+                continue;
+            }
+            let canon = canonicalize_tool_call_args(&tc.parsed_params);
+            if let Some(overrides) = self.lookup(&tc.id, &tc.name, &canon) {
+                tc.written_params = overrides.to_vec();
+                applied += 1;
+            }
+        }
+        applied
+    }
+
+    /// Attach exact-match written parameter overrides across all turns of a `ChatToolCall` matrix.
+    pub fn apply_to_tool_calls_matrix(&mut self, matrix: &mut [Vec<ChatToolCall>]) -> usize {
+        if self.entries.is_empty() {
+            return 0;
+        }
+        let mut applied = 0usize;
+        for calls in matrix.iter_mut() {
+            applied += self.apply_to_tool_calls(calls);
+        }
+        applied
+    }
+
+    /// Attach exact-match written parameter overrides across all turns of a `GenerationRequest`.
+    pub fn apply_to_request(&mut self, req: &mut GenerationRequest) -> usize {
+        if self.entries.is_empty() || req.message_tool_calls.is_empty() {
+            return 0;
+        }
+        self.apply_to_tool_calls_matrix(&mut req.message_tool_calls)
+    }
 }
 
 /// Borrowed multi-turn chat entry carrying optional structured `tool_calls` (`#802`).
@@ -1409,6 +1763,7 @@ fn parse_message_tool_calls(msg_obj: &str) -> Result<Vec<ChatToolCall>, &'static
                 arguments: raw_args,
                 parsed_params,
                 recovered_malformed,
+                written_params: Vec::new(),
             });
             cursor += tc_obj.len();
             continue;

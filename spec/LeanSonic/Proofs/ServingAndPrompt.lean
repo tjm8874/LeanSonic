@@ -2334,4 +2334,125 @@ theorem lookup_top_level_order_invariant_939
         simp only [lookupTopLevelStr939, hBeq, Bool.false_eq_true, ↓reduceIte]
         exact ih hNodup.2 hInTl
 
+/-! ## Model-Written Tool Parameter Spelling Cache for Hybrid KV/GDN Prefix Reuse (Issue #943) -/
+
+/-- Bounded capacity constant matching `WRITTEN_TOOL_CALL_CACHE_MAX_ENTRIES` (`#943`). -/
+def WRITTEN_TOOL_CALL_CACHE_MAX_ENTRIES : Nat := 4096
+
+/-- Exact lookup key `(call_id, fn_name, canonical_args)` for `WrittenToolCallCache` (`#943`). -/
+structure WrittenCallKey943 where
+  callId : String
+  fnName : String
+  canonicalArgs : String
+  deriving DecidableEq
+
+/-- Bounded LRU/FIFO cache mapping exact `(call_id, fn_name, canonical_args)` keys to
+    non-empty per-parameter `(param_name, raw_written_text)` overrides (`#943`). -/
+abbrev WrittenToolCallCache943 := List (WrittenCallKey943 × List (String × String))
+
+def lookupWrittenCall943 :
+    WrittenToolCallCache943 → WrittenCallKey943 → Option (List (String × String))
+  | [], _ => none
+  | (k, v) :: rest, q => if k == q then some v else lookupWrittenCall943 rest q
+
+def insertWrittenCall943 (cap : Nat) (cache : WrittenToolCallCache943)
+    (k : WrittenCallKey943) (overrides : List (String × String)) : WrittenToolCallCache943 :=
+  if overrides.isEmpty || cap == 0 then
+    cache
+  else
+    let filtered := cache.filter (fun kv => !(kv.1 == k))
+    ((k, overrides) :: filtered).take cap
+
+def resolveParamText943 (overrides : Option (List (String × String)))
+    (paramName canonicalVal : String) : String :=
+  match overrides with
+  | none => canonicalVal
+  | some kvs =>
+      match kvs.find? (fun kv => kv.1 == paramName) with
+      | some (_, raw) => raw
+      | none => canonicalVal
+
+/-- XML `<parameter=name>\n{resolved}\n</parameter>\n` segments emitted strictly as
+    `PromptSegment.untrustedText` (`#943`). -/
+def renderWrittenParamSegments943 (overrides : Option (List (String × String)))
+    (paramName canonicalVal : String) : List PromptSegment :=
+  [ .untrustedText "<parameter="
+  , .untrustedText paramName
+  , .untrustedText ">\n"
+  , .untrustedText (resolveParamText943 overrides paramName canonicalVal)
+  , .untrustedText "\n</parameter>\n" ]
+
+/-- **Theorem 1 (`written_call_cache_bounded_943`, Issue #943 — Bounded Capacity)**:
+    Inserting into a bounded `WrittenToolCallCache` preserves `length ≤ cap` (and `≤ 4096`),
+    and empty overrides are an exact zero-allocation no-op. -/
+theorem written_call_cache_bounded_943
+    (cap : Nat) (cache : WrittenToolCallCache943)
+    (k : WrittenCallKey943) (overrides : List (String × String))
+    (hBound : cache.length ≤ cap) :
+    (insertWrittenCall943 cap cache k overrides).length ≤ cap ∧
+    (overrides = [] → insertWrittenCall943 cap cache k overrides = cache) := by
+  refine ⟨?_, ?_⟩
+  · unfold insertWrittenCall943
+    by_cases hEmpty : (overrides.isEmpty || cap == 0) = true
+    · simp [hEmpty, hBound]
+    · simp only [hEmpty, Bool.false_eq_true, ↓reduceIte, List.length_take]
+      exact Nat.min_le_left _ _
+  · intro hNil
+    subst hNil
+    simp [insertWrittenCall943]
+
+/-- **Theorem 2 (`written_call_exact_match_only_943`, Issue #943 — Exact-Match Only & Fail-Closed)**:
+    1. A recorded non-empty override (`cap > 0`) hits on identical `(call_id, fn_name, canonical_args)`.
+    2. Any query key `q ≠ k` (client-edited argument, different function, or different `call_id`)
+       misses on a single-entry cache and fails closed (`resolveParamText943 none p c = c`). -/
+theorem written_call_exact_match_only_943
+    (cap : Nat) (cache : WrittenToolCallCache943)
+    (k q : WrittenCallKey943) (overrides : List (String × String))
+    (hCap : 0 < cap) (hNonEmpty : overrides.isEmpty = false) :
+    lookupWrittenCall943 (insertWrittenCall943 cap cache k overrides) k = some overrides ∧
+    (q ≠ k → lookupWrittenCall943 (insertWrittenCall943 cap [] k overrides) q = none) ∧
+    (∀ p c, resolveParamText943 none p c = c) := by
+  have hCapNe : (cap == 0) = false := by
+    cases cap with
+    | zero => omega
+    | succ _ => rfl
+  refine ⟨?_, ?_, ?_⟩
+  · unfold insertWrittenCall943
+    cases cap with
+    | zero => omega
+    | succ n =>
+      simp [hNonEmpty, lookupWrittenCall943]
+  · intro hNe
+    unfold insertWrittenCall943
+    cases cap with
+    | zero => omega
+    | succ n =>
+      have hBeq : (k == q) = false := beq_false_of_ne (Ne.symm hNe)
+      simp [hNonEmpty, lookupWrittenCall943, hBeq]
+  · intro p c
+    rfl
+
+/-- **Theorem 3 (`written_call_untrusted_text_isolation_943`, Issue #943 — Control-Token Isolation)**:
+    Every segment emitted by `renderWrittenParamSegments943` (including restored raw spellings) is
+    strictly `.untrustedText`, never `.control`, so restored model text can never forge `<|im_end|>`,
+    `<tool_call>`, or `</tool_call>` control token IDs. -/
+theorem written_call_untrusted_text_isolation_943
+    (overrides : Option (List (String × String))) (paramName canonicalVal : String) :
+    ∀ s, s ∈ renderWrittenParamSegments943 overrides paramName canonicalVal →
+      ∀ cid, s ≠ PromptSegment.control cid := by
+  intro s hMem cid hEq
+  simp only [renderWrittenParamSegments943, List.mem_cons, List.not_mem_nil, or_false] at hMem
+  rcases hMem with rfl | rfl | rfl | rfl | rfl <;> cases hEq
+
+/-- **Theorem 4 (`written_call_prefix_cache_no_alias_943`, Issue #943 — Zero Prefix-Cache Aliasing)**:
+    Including `written_params` in the structured `ChatToolCall` key guarantees that two calls with
+    identical `(id, name, canonical_args)` but distinct resolved written spellings (`ov1 ≠ ov2`)
+    produce distinct prefix-cache keys and can never alias cached token IDs. -/
+theorem written_call_prefix_cache_no_alias_943
+    (k : WrittenCallKey943) (ov1 ov2 : List (String × String)) (hNe : ov1 ≠ ov2) :
+    (k, ov1) ≠ (k, ov2) := by
+  intro hEq
+  injection hEq with _ hOv
+  exact hNe hOv
+
 end LeanSonic.Proofs

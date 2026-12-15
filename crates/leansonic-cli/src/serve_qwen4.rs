@@ -21,14 +21,15 @@ use leansonic_core::nvme_prefix_cache::{
 };
 use leansonic_core::qwen4_gpu::Qwen4GpuEngine;
 use leansonic_core::qwen_bpe::{
-    QwenBpeTokenizer, QWEN_TOK_ENDOFTEXT, QWEN_TOK_IM_END, QWEN_TOK_THINK_CLOSE,
+    PrefixTokenCache, QwenBpeTokenizer, QWEN_TOK_ENDOFTEXT, QWEN_TOK_IM_END, QWEN_TOK_THINK_CLOSE,
     QWEN_TOK_THINK_OPEN,
 };
 use leansonic_core::serving::{
     can_fold_prefill_delta, can_fold_short_within_budget, next_prefill_slice_len,
-    select_next_pending_prefill, short_fold_round_budget, yielded_reinsert_index, FinishReason,
-    GenerationOutput, GenerationRequest, OpenAiUsage, PendingPrefillMeta, PrefillYieldConfig,
-    PrefillYieldStats, ReasoningBudgetGuard, ServingBackend, StreamDelta,
+    parse_qwen4_xml_tool_calls, select_next_pending_prefill, short_fold_round_budget,
+    yielded_reinsert_index, ChatToolCall, ChatTurnRef, FinishReason, GenerationOutput,
+    GenerationRequest, OpenAiUsage, PendingPrefillMeta, PrefillYieldConfig, PrefillYieldStats,
+    ReasoningBudgetGuard, ServingBackend, StreamDelta, WrittenToolCallCache,
     DEFAULT_SHORT_FOLD_MIXED_BUDGET_TOKS, SHORT_FOLD_MAX_LONG_WAIT_ROUNDS,
 };
 #[cfg(test)]
@@ -709,6 +710,8 @@ pub struct Qwen4BatchServingBackend {
     default_effort: String,
     yield_cfg: PrefillYieldConfig,
     yield_stats: Arc<Mutex<PrefillYieldStats>>,
+    prefix_cache: Mutex<PrefixTokenCache>,
+    written_tool_calls: Mutex<WrittenToolCallCache>,
 }
 
 impl Qwen4BatchServingBackend {
@@ -789,7 +792,46 @@ impl Qwen4BatchServingBackend {
             default_effort,
             yield_cfg,
             yield_stats,
+            prefix_cache: Mutex::new(PrefixTokenCache::new(64, max_ctx.saturating_mul(8))),
+            written_tool_calls: Mutex::new(WrittenToolCallCache::default()),
         }))
+    }
+
+    fn encode_request_turns_with_written_cache(
+        &self,
+        req: &GenerationRequest,
+        effort: &str,
+    ) -> Vec<u32> {
+        let mut owned_tool_calls: Option<Vec<Vec<ChatToolCall>>> = None;
+        if !req.message_tool_calls.is_empty() {
+            if let Ok(mut wc) = self.written_tool_calls.lock() {
+                if !wc.is_empty() {
+                    let mut cloned = req.message_tool_calls.clone();
+                    if wc.apply_to_tool_calls_matrix(&mut cloned) > 0 {
+                        owned_tool_calls = Some(cloned);
+                    }
+                }
+            }
+        }
+        let turns: Vec<ChatTurnRef<'_>> = if let Some(ref tc_mat) = owned_tool_calls {
+            req.messages
+                .iter()
+                .enumerate()
+                .map(|(i, (r, c))| ChatTurnRef {
+                    role: r.as_str(),
+                    content: c.as_str(),
+                    tool_calls: tc_mat.get(i).map_or(&[], Vec::as_slice),
+                })
+                .collect()
+        } else {
+            req.structured_turns()
+        };
+        match self.prefix_cache.lock() {
+            Ok(mut cache) => self
+                .tok
+                .encode_qwen4_chat_turns_structured_cached(&mut cache, &turns, effort),
+            Err(_) => self.tok.encode_qwen4_chat_turns_structured(&turns, effort),
+        }
     }
 }
 
@@ -1455,9 +1497,7 @@ impl ServingBackend for Qwen4BatchServingBackend {
                 .as_deref()
                 .unwrap_or(&self.default_effort)
         };
-        let prompt_ids = self
-            .tok
-            .encode_qwen4_chat_turns_structured(&req.structured_turns(), effort);
+        let prompt_ids = self.encode_request_turns_with_written_cache(req, effort);
         let max_new = req.max_tokens.clamp(1, 32768);
         if prompt_ids.len() + max_new > self.max_ctx {
             return Err(
@@ -1530,9 +1570,7 @@ impl ServingBackend for Qwen4BatchServingBackend {
         let thinking_off = is_qwen_thinking_disabled_effort(effort);
         let prompt_ids = match prepared_prompt_ids {
             Some(ids) => ids,
-            None => self
-                .tok
-                .encode_qwen4_chat_turns_structured(&req.structured_turns(), effort),
+            None => self.encode_request_turns_with_written_cache(req, effort),
         };
         let prompt_len = prompt_ids.len();
         let max_new = req.max_tokens.clamp(1, 32768);
@@ -1675,9 +1713,20 @@ impl ServingBackend for Qwen4BatchServingBackend {
         };
         let chunk_div = self.yield_cfg.chunk_rows.max(1);
         let usage = OpenAiUsage::new(prompt_len, generated.len());
+        let visible_text = String::from_utf8_lossy(&dec.text_bytes).into_owned();
+        if visible_text.contains("<tool_call>") {
+            if let Ok(mut wc) = self.written_tool_calls.lock() {
+                let parsed = parse_qwen4_xml_tool_calls(&visible_text);
+                let cids: Vec<String> = (0..parsed.len())
+                    .map(|idx| format!("call_q4_s{_slot_id}_tc{idx}"))
+                    .collect();
+                let cid_refs: Vec<&str> = cids.iter().map(String::as_str).collect();
+                wc.record_from_qwen4_output(&cid_refs, &visible_text);
+            }
+        }
         Ok(GenerationOutput {
             model: "qwen4-35b-a3b".to_string(),
-            text: String::from_utf8_lossy(&dec.text_bytes).into_owned(),
+            text: visible_text,
             reasoning_content: String::from_utf8_lossy(&dec.reasoning_bytes).into_owned(),
             token_ids: generated.into_iter().map(|t| t as usize).collect(),
             step_logit_bits: Vec::new(),

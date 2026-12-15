@@ -175,6 +175,13 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     reordering contiguous bijective parallel `role: "tool"` response groups into assistant
     `tool_calls` declaration order with fail-closed preservation and Lean 4 formal bijection
     proofs (`ServingAndPrompt.lean::align_parallel_tool_group_*_930`); zero external code copied.
+  - Model-written Qwen4 `<parameter=...>` spelling cache for Hybrid KV/GDN prefix reuse
+    (`Niko1221/Strata#9857`, `MIT License` — Issue `#943`): clean-room bounded
+    `WrittenToolCallCache` (`cap <= 4096`, `0 B` overhead when canonical) keyed strictly on
+    `(call_id, fn_name, canonical_args)`, preserving non-canonical spellings (`True`, `False`,
+    `None`, `+420`, `1.50`, pretty JSON) strictly through `PromptSegment::UntrustedText` with
+    `PrefixTokenCache` non-aliasing and Lean 4 formal proofs
+    (`ServingAndPrompt.lean::written_call_*_943`); zero external code copied.
   - QSA Verify hardware `cvt.rn.f16x2.e2m1x2` `--kv nvfp4` unpack, 2-query zero-SMEM dense shared
     KV sweep, and multi-query shared `idx_block_k_fp16` block scorer (`jesdga95/basalt`
     `631600e40a` / `9e0ab9b197` / `641cb6f0d2` / `PR #2179`, MIT License — Issue `#693`):

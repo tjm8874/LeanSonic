@@ -49,6 +49,7 @@ fn tc(id: &str, name: &str, args: &str, params: &[(&str, &str)], malformed: bool
             .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
             .collect(),
         recovered_malformed: malformed,
+        written_params: Vec::new(),
     }
 }
 
@@ -441,6 +442,7 @@ fn bench_structured_turn_cache_abba_825() {
                     arguments: args,
                     parsed_params: params,
                     recovered_malformed: false,
+                    written_params: Vec::new(),
                 });
             }
             cur.push(OwnedTurn {
