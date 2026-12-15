@@ -56,6 +56,7 @@ struct Q4Job {
     starts_in_thinking: bool,
     forbid_thinking: bool,
     static_allow_bitset: Option<leansonic_core::grammar::AllowBitset>,
+    grammar: Option<leansonic_core::grammar::CompiledGrammar>,
     reasoning_budget_tokens: Option<usize>,
     cancel: Arc<AtomicBool>,
     events: Sender<Q4Event>,
@@ -607,6 +608,7 @@ struct Q4PendingPrefill {
     starts_in_thinking: bool,
     forbid_thinking: bool,
     static_allow_bitset: Option<leansonic_core::grammar::AllowBitset>,
+    grammar: Option<leansonic_core::grammar::CompiledGrammar>,
     reasoning_budget_tokens: Option<usize>,
     cancel: Arc<AtomicBool>,
     events: Sender<Q4Event>,
@@ -650,6 +652,7 @@ struct Q4Active {
     max_new: usize,
     in_thinking: bool,
     forbid_thinking: bool,
+    grammar: Option<leansonic_core::grammar::CompiledGrammar>,
     budget_guard: ReasoningBudgetGuard,
     cancel: Arc<AtomicBool>,
     events: Sender<Q4Event>,
@@ -704,6 +707,7 @@ fn emit_q4(a: &mut Q4Active) -> bool {
 pub struct Qwen4BatchServingBackend {
     jobs: Mutex<Sender<Q4Job>>,
     tok: Arc<QwenBpeTokenizer>,
+    grammar_vocab: leansonic_core::grammar::SharedGrammarVocab,
     device_name: String,
     n_slots: usize,
     max_ctx: usize,
@@ -770,6 +774,17 @@ impl Qwen4BatchServingBackend {
         let stats_bg = Arc::clone(&yield_stats);
         let tok = Arc::new(tok);
         let tok_bg = Arc::clone(&tok);
+        let vocab_bytes: Vec<Vec<u8>> = (0..leansonic_core::qwen4_gpu::Q4_VOCAB as u32)
+            .map(|id| {
+                if tok.is_special_token(id) {
+                    Vec::new()
+                } else {
+                    tok.decode_token_bytes(id).to_vec()
+                }
+            })
+            .collect();
+        let grammar_vocab =
+            leansonic_core::grammar::SharedGrammarVocab::from_vocab_bytes(vocab_bytes);
         thread::spawn(move || {
             qwen4_scheduler(
                 gpu,
@@ -786,6 +801,7 @@ impl Qwen4BatchServingBackend {
         Ok(Arc::new(Self {
             jobs: Mutex::new(tx),
             tok,
+            grammar_vocab,
             device_name,
             n_slots,
             max_ctx,
@@ -1004,6 +1020,7 @@ fn qwen4_scheduler(
                         starts_in_thinking: job.starts_in_thinking,
                         forbid_thinking: job.forbid_thinking,
                         static_allow_bitset: job.static_allow_bitset,
+                        grammar: job.grammar,
                         reasoning_budget_tokens: job.reasoning_budget_tokens,
                         cancel: job.cancel,
                         events: job.events,
@@ -1074,7 +1091,11 @@ fn qwen4_scheduler(
             }
             // Issue #755: When `>= 2` short prompts fold in the same round, run one ragged
             // multi-slot prefill wave (`1x` weight read across all 40 layers + 1-launch WY GDN).
-            let batch_ok = if folded_batch.len() >= 2 {
+            let batch_ok = if folded_batch.len() >= 2
+                && !folded_batch
+                    .iter()
+                    .any(|p| p.grammar.is_some() && !p.starts_in_thinking)
+            {
                 let reqs: Vec<(usize, &[u32], bool)> = folded_batch
                     .iter()
                     .map(|p| (p.slot, &p.prompt[p.cursor..], true))
@@ -1106,6 +1127,7 @@ fn qwen4_scheduler(
                         max_new: p.max_new,
                         in_thinking: p.starts_in_thinking,
                         forbid_thinking: p.forbid_thinking,
+                        grammar: p.grammar,
                         budget_guard: ReasoningBudgetGuard::new(p.reasoning_budget_tokens),
                         cancel: p.cancel,
                         events: p.events,
@@ -1125,7 +1147,22 @@ fn qwen4_scheduler(
                     cache.save_prompt_end(&mut gpu, a.slot, &a.hist);
                 }
             } else {
-                for p in folded_batch {
+                for mut p in folded_batch {
+                    gpu.set_slot_forbid_thinking(p.slot, p.forbid_thinking);
+                    if !p.starts_in_thinking {
+                        if let Some(ref mut g) = p.grammar {
+                            let bs = g.allow_bitset().clone();
+                            let _ = gpu.set_slot_allow_bitset(p.slot, &bs);
+                        } else if let Some(ref bs) = p.static_allow_bitset {
+                            let _ = gpu.set_slot_allow_bitset(p.slot, bs);
+                        } else {
+                            gpu.clear_slot_allow_bitset(p.slot);
+                        }
+                    } else if let Some(ref bs) = p.static_allow_bitset {
+                        let _ = gpu.set_slot_allow_bitset(p.slot, bs);
+                    } else {
+                        gpu.clear_slot_allow_bitset(p.slot);
+                    }
                     let slice = &p.prompt[p.cursor..];
                     match gpu.prefill_slot_chunk(p.slot, slice, true) {
                         Ok(tok) => {
@@ -1133,11 +1170,10 @@ fn qwen4_scheduler(
                                 st.chunks_executed += 1;
                                 st.unchunked_prefills += 1;
                             }
-                            gpu.set_slot_forbid_thinking(p.slot, p.forbid_thinking);
-                            if let Some(ref bs) = p.static_allow_bitset {
-                                let _ = gpu.set_slot_allow_bitset(p.slot, bs);
-                            } else {
-                                gpu.clear_slot_allow_bitset(p.slot);
+                            if !p.starts_in_thinking {
+                                if let Some(ref mut g) = p.grammar {
+                                    g.advance_token(tok);
+                                }
                             }
                             let mut a = Q4Active {
                                 slot: p.slot,
@@ -1146,6 +1182,7 @@ fn qwen4_scheduler(
                                 max_new: p.max_new,
                                 in_thinking: p.starts_in_thinking,
                                 forbid_thinking: p.forbid_thinking,
+                                grammar: p.grammar,
                                 budget_guard: ReasoningBudgetGuard::new(p.reasoning_budget_tokens),
                                 cancel: p.cancel,
                                 events: p.events,
@@ -1215,6 +1252,23 @@ fn qwen4_scheduler(
                 _ => raw_end,
             };
             let is_last = end >= p.prompt.len();
+            if is_last {
+                gpu.set_slot_forbid_thinking(p.slot, p.forbid_thinking);
+                if !p.starts_in_thinking {
+                    if let Some(ref mut g) = p.grammar {
+                        let bs = g.allow_bitset().clone();
+                        let _ = gpu.set_slot_allow_bitset(p.slot, &bs);
+                    } else if let Some(ref bs) = p.static_allow_bitset {
+                        let _ = gpu.set_slot_allow_bitset(p.slot, bs);
+                    } else {
+                        gpu.clear_slot_allow_bitset(p.slot);
+                    }
+                } else if let Some(ref bs) = p.static_allow_bitset {
+                    let _ = gpu.set_slot_allow_bitset(p.slot, bs);
+                } else {
+                    gpu.clear_slot_allow_bitset(p.slot);
+                }
+            }
             let slice = &p.prompt[p.cursor..end];
             let was_monolithic = p.cursor == 0 && is_last;
             match gpu.prefill_slot_chunk(p.slot, slice, is_last) {
@@ -1245,11 +1299,10 @@ fn qwen4_scheduler(
                     }
                     if is_last {
                         // Issue #672: Deliver the first SSE token BEFORE `save_prompt_end` D2H.
-                        gpu.set_slot_forbid_thinking(p.slot, p.forbid_thinking);
-                        if let Some(ref bs) = p.static_allow_bitset {
-                            let _ = gpu.set_slot_allow_bitset(p.slot, bs);
-                        } else {
-                            gpu.clear_slot_allow_bitset(p.slot);
+                        if !p.starts_in_thinking {
+                            if let Some(ref mut g) = p.grammar {
+                                g.advance_token(tok);
+                            }
                         }
                         let mut a = Q4Active {
                             slot: p.slot,
@@ -1258,6 +1311,7 @@ fn qwen4_scheduler(
                             max_new: p.max_new,
                             in_thinking: p.starts_in_thinking,
                             forbid_thinking: p.forbid_thinking,
+                            grammar: p.grammar,
                             budget_guard: ReasoningBudgetGuard::new(p.reasoning_budget_tokens),
                             cancel: p.cancel,
                             events: p.events,
@@ -1358,14 +1412,30 @@ fn qwen4_scheduler(
                 let mut a = active.remove(0);
                 spec_mode = BatchSpecMode::Solo(a.slot);
                 let rem = a.max_new.saturating_sub(a.emitted).clamp(1, 7);
-                match gpu.spec_decode_slot_solo(a.slot, &a.hist, a.cur, rem) {
+                let solo_res = if !a.in_thinking {
+                    if let Some(ref mut g) = a.grammar {
+                        gpu.spec_decode_slot_solo_guided(a.slot, &a.hist, a.cur, rem, g)
+                    } else {
+                        gpu.spec_decode_slot_solo(a.slot, &a.hist, a.cur, rem)
+                    }
+                } else {
+                    gpu.spec_decode_slot_solo(a.slot, &a.hist, a.cur, rem)
+                };
+                match solo_res {
                     Ok(emitted_toks) => {
                         let mut alive = true;
+                        let was_thinking = a.in_thinking;
                         for nt in emitted_toks {
                             a.hist.push(a.cur);
                             a.cur = nt;
                             if alive && !emit_q4(&mut a) {
                                 alive = false;
+                            }
+                            if alive && was_thinking && !a.in_thinking && nt != QWEN_TOK_THINK_CLOSE
+                            {
+                                if let Some(ref mut g) = a.grammar {
+                                    g.advance_token(nt);
+                                }
                             }
                         }
                         if alive {
@@ -1398,10 +1468,19 @@ fn qwen4_scheduler(
                     break;
                 }
             }
+            for a in &mut active {
+                if !a.in_thinking {
+                    if let Some(ref mut g) = a.grammar {
+                        let bs = g.allow_bitset().clone();
+                        let _ = gpu.set_slot_allow_bitset(a.slot, &bs);
+                    }
+                }
+            }
             let slot_ids: Vec<usize> = active.iter().map(|a| a.slot).collect();
             let toks: Vec<u32> = active.iter().map(|a| a.cur).collect();
             let hists: Vec<&[u32]> = active.iter().map(|a| a.hist.as_slice()).collect();
-            if gpu.can_verify_batch_slots(&slot_ids, 8) {
+            let any_guided = active.iter().any(|a| a.grammar.is_some());
+            if !any_guided && gpu.can_verify_batch_slots(&slot_ids, 8) {
                 match gpu.spec_decode_batch_slots_with_histories(&slot_ids, &toks, Some(&hists), 7)
                 {
                     Ok(batch_res) => {
@@ -1441,9 +1520,15 @@ fn qwen4_scheduler(
                     Ok(next_toks) => {
                         let mut still = Vec::with_capacity(active.len());
                         for (mut a, nt) in active.drain(..).zip(next_toks) {
+                            let was_thinking = a.in_thinking;
                             a.hist.push(a.cur);
                             a.cur = nt;
                             if emit_q4(&mut a) {
+                                if !was_thinking && !a.in_thinking {
+                                    if let Some(ref mut g) = a.grammar {
+                                        g.advance_token(nt);
+                                    }
+                                }
                                 if a.forbid_thinking && !gpu.slot_forbid_thinking(a.slot) {
                                     gpu.set_slot_forbid_thinking(a.slot, true);
                                 }
@@ -1597,6 +1682,15 @@ impl ServingBackend for Qwen4BatchServingBackend {
             None
         };
 
+        let grammar = req.response_format.as_ref().and_then(|rf| {
+            leansonic_core::grammar::CompiledGrammar::from_response_format_shared(
+                rf,
+                &self.grammar_vocab,
+                vec![QWEN_TOK_IM_END, QWEN_TOK_ENDOFTEXT],
+                256,
+            )
+        });
+
         let (ev_tx, ev_rx) = mpsc::channel::<Q4Event>();
         {
             let tx = self
@@ -1609,6 +1703,7 @@ impl ServingBackend for Qwen4BatchServingBackend {
                 starts_in_thinking: !thinking_off,
                 forbid_thinking: thinking_off,
                 static_allow_bitset,
+                grammar,
                 reasoning_budget_tokens: req.reasoning_budget_tokens,
                 cancel: Arc::clone(&cancel),
                 events: ev_tx,
@@ -2287,6 +2382,7 @@ pub fn cmd_bench_single_flight(args: &[String]) -> Result<(), String> {
             starts_in_thinking: false,
             forbid_thinking: false,
             static_allow_bitset: None,
+            grammar: None,
             reasoning_budget_tokens: None,
             cancel: Arc::clone(&cancel),
             events: ev_tx,
@@ -3297,6 +3393,7 @@ mod qwen4_668_tests {
             max_new: 16,
             in_thinking: true,
             forbid_thinking: false,
+            grammar: None,
             budget_guard: ReasoningBudgetGuard::new(None),
             cancel: Arc::clone(&cancel),
             events: tx,
@@ -3330,6 +3427,7 @@ mod qwen4_668_tests {
             max_new: 1000,
             in_thinking: true,
             forbid_thinking: false,
+            grammar: None,
             budget_guard: ReasoningBudgetGuard::new(None),
             cancel: Arc::clone(&cancel2),
             events: tx2,
@@ -3349,6 +3447,7 @@ mod qwen4_668_tests {
             max_new: 16,
             in_thinking: true,
             forbid_thinking: false,
+            grammar: None,
             budget_guard: ReasoningBudgetGuard::new(Some(2)),
             cancel: Arc::new(AtomicBool::new(false)),
             events: tx3,

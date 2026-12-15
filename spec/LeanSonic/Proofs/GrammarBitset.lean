@@ -349,4 +349,291 @@ theorem unescape_rfc6901_order_and_fail_closed_817 :
       unescapeRfc6901 ['a', '~'] = none := by
   decide
 
+-- ============================================================================
+-- 7. Multi-Span Forced-Continuation Draft Cursor Alignment (#942)
+-- ============================================================================
+
+/-- Plan emitted by `walkForcedDrafts`: `tokens` and parallel `isForced` flags
+    matching `CompiledGrammar::walk_forced_spec_drafts` (`#942`, `tessera#3325`). -/
+structure ForcedDraftPlan942 where
+  tokens : List Nat
+  isForced : List Bool
+  deriving DecidableEq
+
+/-- Sequential grammar transition over a list of tokens. -/
+def stepSeq942 {S : Type} (step : S → Nat → Option S) : S → List Nat → Option S
+  | s, [] => some s
+  | s, t :: ts =>
+    match step s t with
+    | some s' => stepSeq942 step s' ts
+    | none => none
+
+private theorem stepSeq942_append {S : Type} (step : S → Nat → Option S)
+    (s : S) (xs ys : List Nat) :
+    stepSeq942 step s (xs ++ ys) =
+      match stepSeq942 step s xs with
+      | some s' => stepSeq942 step s' ys
+      | none => none := by
+  induction xs generalizing s with
+  | nil => rfl
+  | cons x rest ih =>
+    simp only [List.cons_append, stepSeq942]
+    cases step s x with
+    | none => rfl
+    | some s1 => exact ih s1
+
+private theorem stepSeq942_take_exists {S : Type} (step : S → Nat → Option S)
+    (s sEnd : S) (xs : List Nat) (n : Nat)
+    (hSeq : stepSeq942 step s xs = some sEnd) :
+    ∃ sMid, stepSeq942 step s (xs.take n) = some sMid := by
+  induction xs generalizing s n with
+  | nil => exact ⟨s, by simp [stepSeq942]⟩
+  | cons x rest ih =>
+    cases n with
+    | zero => exact ⟨s, by simp [stepSeq942]⟩
+    | succ k =>
+      simp only [List.take_succ_cons, stepSeq942]
+      simp only [stepSeq942] at hSeq
+      cases hStep : step s x with
+      | none => simp [hStep] at hSeq
+      | some s1 =>
+        simp only [hStep] at hSeq
+        exact ih s1 k hSeq
+
+/-- Exact prefix predicate for `List Nat` matching Rust `slice.starts_with(prefix)`. -/
+def listStartsWith942 : List Nat → List Nat → Bool
+  | [], _ => true
+  | _ :: _, [] => false
+  | p :: ps, x :: xs => (p == x) && listStartsWith942 ps xs
+
+/-- Fuel-bounded pure state machine modeling `CompiledGrammar::walk_forced_spec_drafts` (`#942`).
+    - When `forcedSpan s = some (span, sNext)` with `span ≠ []`:
+      emits `span.take maxWindow` (all `isForced = true`); if `span.length ≤ maxWindow` and
+      `listStartsWith942 span (drafts.drop draftIdx) = true`, advances `draftIdx` by
+      `span.length` and continues walking from `sNext`; otherwise halts cleanly at the boundary.
+    - When `forcedSpan s = none`:
+      validates `drafts[draftIdx]?` via `step`; if valid, emits `(d, false)` and advances
+      `draftIdx + 1`; otherwise halts cleanly. -/
+def walkForcedDrafts942 {S : Type}
+    (step : S → Nat → Option S)
+    (forcedSpan : S → Option (List Nat × S))
+    (s : S) (drafts : List Nat) (draftIdx maxWindow : Nat) : Nat → ForcedDraftPlan942
+  | 0 => { tokens := [], isForced := [] }
+  | fuel + 1 =>
+    if maxWindow == 0 then
+      { tokens := [], isForced := [] }
+    else
+      match forcedSpan s with
+      | some (span, sNext) =>
+        if span.isEmpty then
+          { tokens := [], isForced := [] }
+        else
+          let takeSpan := span.take maxWindow
+          let takeFlags := List.replicate takeSpan.length true
+          if takeSpan.length < span.length then
+            { tokens := takeSpan, isForced := takeFlags }
+          else if listStartsWith942 span (drafts.drop draftIdx) then
+            let rest := walkForcedDrafts942 step forcedSpan sNext drafts
+              (draftIdx + span.length) (maxWindow - takeSpan.length) fuel
+            { tokens := takeSpan ++ rest.tokens
+            , isForced := takeFlags ++ rest.isForced }
+          else
+            { tokens := takeSpan, isForced := takeFlags }
+      | none =>
+        match drafts[draftIdx]? with
+        | none => { tokens := [], isForced := [] }
+        | some d =>
+          match step s d with
+          | none => { tokens := [], isForced := [] }
+          | some sNext =>
+            let rest := walkForcedDrafts942 step forcedSpan sNext drafts
+              (draftIdx + 1) (maxWindow - 1) fuel
+            { tokens := d :: rest.tokens
+            , isForced := false :: rest.isForced }
+
+/-- Count of non-forced accepted tokens (`is_forced = false`) fed to `CurveK` / `DraftPolicy`. -/
+def countNonForcedAccepted942 (isForced : List Bool) (accepted : Nat) : Nat :=
+  (isForced.take accepted).count false
+
+/-- **Theorem 7a (`walk_forced_drafts_lengths_and_bound_942`, Issue #942)**:
+    `tokens` and `isForced` always have equal length `≤ maxWindow`. -/
+theorem walk_forced_drafts_lengths_and_bound_942 {S : Type}
+    (step : S → Nat → Option S)
+    (forcedSpan : S → Option (List Nat × S))
+    (s : S) (drafts : List Nat) (draftIdx maxWindow fuel : Nat) :
+    let p := walkForcedDrafts942 step forcedSpan s drafts draftIdx maxWindow fuel
+    p.tokens.length = p.isForced.length ∧ p.tokens.length ≤ maxWindow := by
+  induction fuel generalizing s draftIdx maxWindow with
+  | zero => simp [walkForcedDrafts942]
+  | succ f ih =>
+    dsimp only
+    unfold walkForcedDrafts942
+    by_cases hZero : (maxWindow == 0) = true
+    · simp [hZero]
+    · have hMwPos : 0 < maxWindow := by
+        cases maxWindow with
+        | zero => simp at hZero
+        | succ _ => omega
+      simp only [hZero, Bool.false_eq_true, ↓reduceIte]
+      cases hF : forcedSpan s with
+      | some pair =>
+        cases pair with
+        | mk span sNext =>
+          dsimp only
+          by_cases hEmp : span.isEmpty = true
+          · simp [hEmp]
+          · simp only [hEmp, Bool.false_eq_true, ↓reduceIte]
+            by_cases hTrunc : (span.take maxWindow).length < span.length
+            · simp only [hTrunc, ↓reduceIte]
+              simp only [List.length_replicate, List.length_take]
+              exact ⟨trivial, Nat.min_le_left _ _⟩
+            · simp only [hTrunc, ↓reduceIte]
+              by_cases hPre : listStartsWith942 span (drafts.drop draftIdx) = true
+              · simp only [hPre, ↓reduceIte, List.length_append, List.length_replicate]
+                have ⟨hEq, hLe⟩ := ih sNext (draftIdx + span.length) (maxWindow - (span.take maxWindow).length)
+                have hTakeLe : (span.take maxWindow).length ≤ maxWindow := by
+                  rw [List.length_take]; exact Nat.min_le_left _ _
+                exact ⟨by omega, by omega⟩
+              · simp only [hPre, Bool.false_eq_true, ↓reduceIte]
+                simp only [List.length_replicate, List.length_take]
+                exact ⟨trivial, Nat.min_le_left _ _⟩
+      | none =>
+        dsimp only
+        cases hGet : drafts[draftIdx]? with
+        | none => simp
+        | some d =>
+          dsimp only
+          cases hStep : step s d with
+          | none => simp
+          | some sNext =>
+            dsimp only
+            simp only [List.length_cons]
+            have ⟨hEq, hLe⟩ := ih sNext (draftIdx + 1) (maxWindow - 1)
+            exact ⟨by omega, by omega⟩
+
+/-- **Theorem 7b (`walk_forced_drafts_all_valid_942`, Issue #942 — Sequential Grammar Validity)**:
+    Whenever `forcedSpan` emits sound forced transitions (`stepSeq942 step s span = some sNext`),
+    every token in `walkForcedDrafts942` (both forced and non-forced) forms a valid sequential
+    grammar trajectory from `s`. -/
+theorem walk_forced_drafts_all_valid_942 {S : Type}
+    (step : S → Nat → Option S)
+    (forcedSpan : S → Option (List Nat × S))
+    (hSound : ∀ s span sNext, forcedSpan s = some (span, sNext) →
+      stepSeq942 step s span = some sNext)
+    (s : S) (drafts : List Nat) (draftIdx maxWindow fuel : Nat) :
+    ∃ sFinal, stepSeq942 step s
+      (walkForcedDrafts942 step forcedSpan s drafts draftIdx maxWindow fuel).tokens = some sFinal := by
+  induction fuel generalizing s draftIdx maxWindow with
+  | zero => exact ⟨s, rfl⟩
+  | succ f ih =>
+    unfold walkForcedDrafts942
+    by_cases hZero : (maxWindow == 0) = true
+    · exact ⟨s, by simp [hZero, stepSeq942]⟩
+    · simp only [hZero, Bool.false_eq_true, ↓reduceIte]
+      cases hF : forcedSpan s with
+      | some pair =>
+        cases pair with
+        | mk span sNext =>
+          dsimp only
+          have hSpanSeq : stepSeq942 step s span = some sNext := hSound s span sNext hF
+          by_cases hEmp : span.isEmpty = true
+          · exact ⟨s, by simp [hEmp, stepSeq942]⟩
+          · simp only [hEmp, Bool.false_eq_true, ↓reduceIte]
+            by_cases hTrunc : (span.take maxWindow).length < span.length
+            · simp only [hTrunc, ↓reduceIte]
+              exact stepSeq942_take_exists step s sNext span maxWindow hSpanSeq
+            · simp only [hTrunc, ↓reduceIte]
+              have hSpanLe : span.length ≤ maxWindow := by
+                simp only [List.length_take] at hTrunc
+                omega
+              have hTakeEq : span.take maxWindow = span := List.take_of_length_le hSpanLe
+              by_cases hPre : listStartsWith942 span (drafts.drop draftIdx) = true
+              · simp only [hPre, ↓reduceIte, hTakeEq, stepSeq942_append, hSpanSeq]
+                exact ih sNext (draftIdx + span.length) (maxWindow - span.length)
+              · simp only [hPre, Bool.false_eq_true, ↓reduceIte, hTakeEq]
+                exact ⟨sNext, hSpanSeq⟩
+      | none =>
+        dsimp only
+        cases hGet : drafts[draftIdx]? with
+        | none => exact ⟨s, rfl⟩
+        | some d =>
+          dsimp only
+          cases hStep : step s d with
+          | none => exact ⟨s, rfl⟩
+          | some sNext =>
+            dsimp only
+            simp only [stepSeq942, hStep]
+            exact ih sNext (draftIdx + 1) (maxWindow - 1)
+
+/-- **Theorem 7c (`walk_forced_drafts_cursor_aligned_942`, Issue #942 — Multi-Span Cursor Alignment)**:
+    When `forcedSpan s = some (span, sNext)` (`0 < span.length ≤ maxWindow`) and
+    `drafts.drop di` starts with `span`, `walkForcedDrafts942` splices `span` (`isForced = true`)
+    and advances the draft cursor by `span.length` to align downstream draft tokens with `sNext`. -/
+theorem walk_forced_drafts_cursor_aligned_942 {S : Type}
+    (step : S → Nat → Option S)
+    (forcedSpan : S → Option (List Nat × S))
+    (s sNext : S) (span drafts : List Nat) (di maxWindow fuel : Nat)
+    (hForced : forcedSpan s = some (span, sNext))
+    (hNonEmpty : span.isEmpty = false)
+    (hFit : span.length ≤ maxWindow)
+    (hMwPos : 0 < maxWindow)
+    (hMatch : listStartsWith942 span (drafts.drop di) = true) :
+    let rest := walkForcedDrafts942 step forcedSpan sNext drafts (di + span.length) (maxWindow - span.length) fuel
+    walkForcedDrafts942 step forcedSpan s drafts di maxWindow (fuel + 1) =
+      { tokens := span ++ rest.tokens
+      , isForced := List.replicate span.length true ++ rest.isForced } := by
+  have hZero : (maxWindow == 0) = false := by
+    cases maxWindow with
+    | zero => omega
+    | succ _ => rfl
+  have hTakeEq : span.take maxWindow = span := List.take_of_length_le hFit
+  have hNotLt : ¬(span.length < span.length) := Nat.lt_irrefl _
+  simp [walkForcedDrafts942, hZero, hForced, hNonEmpty, hTakeEq, hNotLt, hMatch]
+
+/-- **Theorem 7d (`walk_forced_drafts_mismatch_fallback_942`, Issue #942 — Clean Mismatch Halt)**:
+    When `forcedSpan s = some (span, sNext)` (`0 < span.length ≤ maxWindow`) and `drafts.drop di`
+    diverges from `span`, `walkForcedDrafts942` splices `span` (`isForced = true`) and halts
+    cleanly at the boundary (`0-ULP` equivalent to unguided grammar masking). -/
+theorem walk_forced_drafts_mismatch_fallback_942 {S : Type}
+    (step : S → Nat → Option S)
+    (forcedSpan : S → Option (List Nat × S))
+    (s sNext : S) (span drafts : List Nat) (di maxWindow fuel : Nat)
+    (hForced : forcedSpan s = some (span, sNext))
+    (hNonEmpty : span.isEmpty = false)
+    (hFit : span.length ≤ maxWindow)
+    (hMwPos : 0 < maxWindow)
+    (hMismatch : listStartsWith942 span (drafts.drop di) = false) :
+    walkForcedDrafts942 step forcedSpan s drafts di maxWindow (fuel + 1) =
+      { tokens := span, isForced := List.replicate span.length true } := by
+  have hZero : (maxWindow == 0) = false := by
+    cases maxWindow with
+    | zero => omega
+    | succ _ => rfl
+  have hTakeEq : span.take maxWindow = span := List.take_of_length_le hFit
+  have hNotLt : ¬(span.length < span.length) := Nat.lt_irrefl _
+  simp [walkForcedDrafts942, hZero, hForced, hNonEmpty, hTakeEq, hNotLt, hMismatch]
+
+/-- **Theorem 7e (`walk_forced_drafts_excludes_forced_from_spec_accepted_942`, Issue #942)**:
+    Counting non-forced accepted tokens strictly excludes every forced-span token from
+    `spec_accepted` (`CurveK` / `DraftPolicy`): a pure forced span contributes `0`, and any
+    prefix of length `accepted` contributes at most `accepted`. -/
+theorem walk_forced_drafts_excludes_forced_from_spec_accepted_942
+    (flags : List Bool) (accepted n : Nat) :
+    countNonForcedAccepted942 (List.replicate n true) accepted = 0 ∧
+    countNonForcedAccepted942 flags accepted ≤ accepted := by
+  refine ⟨?_, ?_⟩
+  · unfold countNonForcedAccepted942
+    rw [List.take_replicate]
+    generalize min accepted n = m
+    induction m with
+    | zero => rfl
+    | succ k ih =>
+      simp [List.replicate_succ, ih]
+  · unfold countNonForcedAccepted942
+    have h1 : (flags.take accepted).count false ≤ (flags.take accepted).length :=
+      List.count_le_length
+    have h2 : (flags.take accepted).length ≤ accepted := by
+      rw [List.length_take]; exact Nat.min_le_left _ _
+    omega
+
 end LeanSonic.Proofs.GrammarBitset
