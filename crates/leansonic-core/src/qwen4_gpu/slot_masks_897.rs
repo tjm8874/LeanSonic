@@ -248,6 +248,41 @@ impl Qwen4GpuEngine {
         self.slot_masks.partial_suffix_mode_923
     }
 
+    /// Runs solo guided speculative decode (`#942`, `walk_forced_spec_drafts`) on physical `slot`
+    /// (`0..num_slots()`), preserving `100% 0-ULP` equivalence to grammar-masked `--spec 0`.
+    pub fn spec_decode_slot_solo_guided(
+        &mut self,
+        slot: usize,
+        history: &[u32],
+        cur_tok: u32,
+        max_k: usize,
+        grammar: &mut crate::grammar::CompiledGrammar,
+    ) -> Result<Vec<u32>, String> {
+        if slot >= self.num_slots() {
+            return Err(format!(
+                "spec_decode_slot_solo_guided: slot {slot} out of range"
+            ));
+        }
+        self.wait_pending_gdn_commit()?;
+        self.materialize_and_detach_slot_shared_prefix(slot)?;
+        if slot != 0 {
+            if let Some(df2) = &mut self.dflash2 {
+                df2.select_seq(slot)?;
+            }
+            self.swap_slot_state(slot);
+        }
+        let res = self
+            .spec_decode_step_guided(history, cur_tok, max_k, grammar)
+            .map(|(emitted, _, _, _)| emitted);
+        if slot != 0 {
+            self.swap_slot_state(slot);
+            if let Some(df2) = &mut self.dflash2 {
+                let _ = df2.select_seq(0);
+            }
+        }
+        res
+    }
+
     /// Issue `#923`: Compacts DFlash 2 neural drafting strictly to unmatched slots `U` (`2 <= U < C`)
     /// via Lean `LowRustIR` `dflash2_partial_suffix_dispatch_923_ir`, preserving physical slot IDs
     /// for KV ring & `pinned_out` and reconstructing `all_toks` + `max_drafted` identically to full `C`.

@@ -3464,6 +3464,94 @@ impl Qwen4GpuEngine {
         split_parent: usize,
         split_m: usize,
     ) -> Result<(Vec<u32>, usize, bool), String> {
+        self.verify_spec_tree_tokens_impl(cur_tok, drafts, split_parent, split_m, None, None)
+    }
+
+    /// Guided multi-span speculative verification (`#942`, `kindlingai/tessera#3325`):
+    /// verifies a `ForcedDraftPlan` (`plan.tokens` + `plan.is_forced`) in a single batched
+    /// target forward pass (`B = 1 + plan.len()`) with per-row `CompiledGrammar` masking on
+    /// non-forced rows (`0-ULP` identical to grammar-masked `--spec 0`), skipping mask + argmax
+    /// on deterministically forced rows (`forced_token_unique_equivalence`), and advancing
+    /// `grammar` only across the committed `emitted` tokens.
+    pub fn verify_spec_tokens_guided(
+        &mut self,
+        cur_tok: u32,
+        plan: &crate::grammar::ForcedDraftPlan,
+        grammar: &mut crate::grammar::CompiledGrammar,
+    ) -> Result<(Vec<u32>, usize), String> {
+        let d_len = plan.tokens.len().min(Q4_VERIFY_MAX_B - 1);
+        if d_len == 0 || self.pos + 1 + d_len > self.max_ctx {
+            let bs = grammar.allow_bitset().clone();
+            self.set_allow_bitset(&bs)?;
+            let t = self.forward_token(cur_tok, true)?;
+            grammar.advance_token(t);
+            return Ok((vec![t], 0));
+        }
+        let b = 1 + d_len;
+        if self.d_allow_bitset.is_none() {
+            self.d_allow_bitset = Some(DeviceBuf::alloc_zeroed(
+                &self.ctx,
+                Q4_VOCAB.div_ceil(32) * 4,
+            )?);
+        }
+        let mut sim = grammar.clone_state_snapshot();
+        let mut row_masks: Vec<Option<crate::grammar::AllowBitset>> = Vec::with_capacity(b);
+        let mut forced_toks: Vec<Option<u32>> = Vec::with_capacity(b);
+        for j in 0..b {
+            if j < d_len && plan.is_forced[j] {
+                row_masks.push(None);
+                forced_toks.push(Some(plan.tokens[j]));
+                sim.advance_token(plan.tokens[j]);
+            } else if j == d_len {
+                // Bonus row after the last drafted token: if a deterministic forced span begins
+                // (or continues across a `max_window`-truncated forced span), emit its first
+                // forced token directly to stay 100% `0-ULP` aligned with Jump-Forward `--spec 0`
+                // and skip the bonus LM-head row!
+                let bonus_forced = sim.forced_continuation();
+                if let Some(&f_bonus) = bonus_forced.first() {
+                    row_masks.push(None);
+                    forced_toks.push(Some(f_bonus));
+                } else {
+                    row_masks.push(Some(
+                        grammar
+                            .allow_bitset_for_state(sim.state(), sim.is_awaiting_control_opener())
+                            .clone(),
+                    ));
+                    forced_toks.push(None);
+                }
+            } else {
+                row_masks.push(Some(
+                    grammar
+                        .allow_bitset_for_state(sim.state(), sim.is_awaiting_control_opener())
+                        .clone(),
+                ));
+                forced_toks.push(None);
+                sim.advance_token(plan.tokens[j]);
+            }
+        }
+        let (emitted, acc, _) = self.verify_spec_tree_tokens_impl(
+            cur_tok,
+            &plan.tokens[..d_len],
+            0,
+            b,
+            Some(&row_masks),
+            Some(&forced_toks),
+        )?;
+        for &t in &emitted {
+            grammar.advance_token(t);
+        }
+        Ok((emitted, acc))
+    }
+
+    fn verify_spec_tree_tokens_impl(
+        &mut self,
+        cur_tok: u32,
+        drafts: &[u32],
+        split_parent: usize,
+        split_m: usize,
+        guided_row_masks: Option<&[Option<crate::grammar::AllowBitset>]>,
+        guided_forced_toks: Option<&[Option<u32>]>,
+    ) -> Result<(Vec<u32>, usize, bool), String> {
         if drafts.is_empty() {
             let t = self.forward_token(cur_tok, true)?;
             return Ok((vec![t], 0, false));
@@ -3475,7 +3563,9 @@ impl Qwen4GpuEngine {
             return Ok((vec![t], 0, false));
         }
         self.ensure_active_slot_kv_rw(self.pos, self.pos + b)?;
-        let is_tree = self.sampling_temp == 0.0
+        let is_guided = guided_row_masks.is_some();
+        let is_tree = !is_guided
+            && self.sampling_temp == 0.0
             && !self.allow_bitset_active
             && self.active_slot == 0
             && split_m > split_parent + 1
@@ -3701,8 +3791,10 @@ impl Qwen4GpuEngine {
             && self.bevy_enabled
             && self.resident_layers > 0
             && !self.graph_capture_failed;
+        let use_guided_body_graph =
+            is_guided && (use_graph || use_prefix_graph) && self.resident_layers > 0;
         let par = self.ssm_parity as usize;
-        if use_prefix_graph {
+        if use_prefix_graph || use_guided_body_graph {
             let has_pg = self
                 .verify_snap
                 .as_ref()
@@ -3725,7 +3817,7 @@ impl Qwen4GpuEngine {
                 }
             }
         }
-        if use_graph {
+        if use_graph && !is_guided {
             let has_g = self
                 .verify_snap
                 .as_ref()
@@ -3746,7 +3838,43 @@ impl Qwen4GpuEngine {
                 }
             }
         }
-        if use_prefix_graph {
+        if let Some(row_masks) = guided_row_masks {
+            if use_guided_body_graph {
+                if let Some(g) = self
+                    .verify_snap
+                    .as_ref()
+                    .and_then(|vs| vs.verify_prefix_graphs[par].get(b).and_then(|x| x.as_ref()))
+                {
+                    g.replay()?;
+                    self.record_verify_forward_range_with_head(
+                        b,
+                        self.resident_layers,
+                        Q4_LAYERS,
+                        false,
+                        true,
+                        Some(row_masks),
+                    )?;
+                } else {
+                    self.record_verify_forward_range_with_head(
+                        b,
+                        0,
+                        Q4_LAYERS,
+                        true,
+                        true,
+                        Some(row_masks),
+                    )?;
+                }
+            } else {
+                self.record_verify_forward_range_with_head(
+                    b,
+                    0,
+                    Q4_LAYERS,
+                    true,
+                    true,
+                    Some(row_masks),
+                )?;
+            }
+        } else if use_prefix_graph {
             if let Some(g) = self
                 .verify_snap
                 .as_ref()
@@ -3777,7 +3905,8 @@ impl Qwen4GpuEngine {
         }
 
         self.ctx.sync_compute()?;
-        let (emitted, acc, win_m, last_row) = if self.sampling_temp > 0.0
+        let (emitted, acc, win_m, last_row) = if !is_guided
+            && self.sampling_temp > 0.0
             && !self.allow_bitset_active
         {
             // Exact Lossless Speculative Rejection Sampling (Leviathan et al. 2023 / Chen et al. 2023):
@@ -3868,6 +3997,13 @@ impl Qwen4GpuEngine {
                 let hp = self.verify_snap.as_ref().unwrap().h_preds_pinned.host_ptr as *const i32;
                 for (i, slot) in preds_i32.iter_mut().take(b).enumerate() {
                     *slot = core::ptr::read_volatile(hp.add(i));
+                }
+            }
+            if let Some(forced_toks) = guided_forced_toks {
+                for (i, fopt) in forced_toks.iter().enumerate().take(b) {
+                    if let Some(ftok) = fopt {
+                        preds_i32[i] = *ftok as i32;
+                    }
                 }
             }
             if !is_tree {
@@ -3962,10 +4098,19 @@ impl Qwen4GpuEngine {
             }
         }
         let pf_x = self.pf_scratch.as_ref().unwrap().x.ptr;
-        let used_cert_head = !self.allow_bitset_active
-            && !self.certified_rounding
-            && (self.sampling_temp > 0.0
-                || (self.cert_head.is_some() && matches!(self.lm_head, DenseWeight::Bf16(_))));
+        let used_cert_head = if let Some(row_masks) = guided_row_masks {
+            let non_forced = row_masks.iter().filter(|m| m.is_some()).count();
+            non_forced == 0
+                || (non_forced <= 2
+                    && !self.certified_rounding
+                    && self.cert_head.is_some()
+                    && matches!(self.lm_head, DenseWeight::Bf16(_)))
+        } else {
+            !self.allow_bitset_active
+                && !self.certified_rounding
+                && (self.sampling_temp > 0.0
+                    || (self.cert_head.is_some() && matches!(self.lm_head, DenseWeight::Bf16(_))))
+        };
         unsafe {
             check_cu(
                 (self.ctx.api.cuMemcpyDtoDAsync_v2)(
@@ -4271,6 +4416,25 @@ impl Qwen4GpuEngine {
         l_end: usize,
         include_embed: bool,
         include_tail: bool,
+    ) -> Result<(), String> {
+        self.record_verify_forward_range_with_head(
+            b,
+            l_start,
+            l_end,
+            include_embed,
+            include_tail,
+            None,
+        )
+    }
+
+    fn record_verify_forward_range_with_head(
+        &self,
+        b: usize,
+        l_start: usize,
+        l_end: usize,
+        include_embed: bool,
+        include_tail: bool,
+        guided_row_masks: Option<&[Option<crate::grammar::AllowBitset>]>,
     ) -> Result<(), String> {
         let pf = self.pf_scratch.as_ref().unwrap();
         pf.x_q8_src.set(0);
@@ -5769,6 +5933,11 @@ impl Qwen4GpuEngine {
         }
 
         if !include_tail {
+            if df2_aux_forked {
+                if let Some(df2) = &self.dflash2 {
+                    df2.join_aux_stream()?;
+                }
+            }
             return Ok(());
         }
         // Final HC + Certified `NVFP4` Proxy / Weight-Sharing LM Head + Argmax / Sampling -> Mapped Pinned Host (`0` DtoH!)
@@ -5781,6 +5950,103 @@ impl Qwen4GpuEngine {
             }
             Ok(())
         };
+        if let Some(row_masks) = guided_row_masks {
+            let non_forced = row_masks.iter().filter(|m| m.is_some()).count();
+            if non_forced == 0 {
+                return finish_aux();
+            }
+            let db = self
+                .d_allow_bitset
+                .as_ref()
+                .ok_or("guided verify missing d_allow_bitset")?;
+            let forbid_id = if self.forbid_thinking {
+                crate::qwen_bpe::QWEN_TOK_THINK_OPEN as i32
+            } else {
+                -1
+            };
+            if non_forced <= 3 && !self.certified_rounding {
+                if let (Some(ch), DenseWeight::Bf16(w_buf)) = (&self.cert_head, &self.lm_head) {
+                    for (j, m_opt) in row_masks.iter().enumerate().take(b) {
+                        if let Some(bs) = m_opt {
+                            unsafe {
+                                check_cu(
+                                    (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                                        db.ptr,
+                                        bs.as_u32_slice().as_ptr().cast(),
+                                        bs.byte_len(),
+                                        self.ctx.compute_stream,
+                                    ),
+                                    "cuMemcpyHtoDAsync(guided_row_bitset)",
+                                )?;
+                            }
+                            ch.enqueue_greedy_masked(
+                                &self.ctx,
+                                self.ctx.compute_stream,
+                                w_buf.ptr,
+                                pf_x + (j * Q4_D * 4) as u64,
+                                1,
+                                argmax_b + (j * 4) as u64,
+                                db.ptr,
+                                forbid_id,
+                            )?;
+                        }
+                    }
+                    return finish_aux();
+                }
+            }
+            self.lm_head_launch(pf_x, logits_b, b_i32)?;
+            for (j, m_opt) in row_masks.iter().enumerate().take(b) {
+                if let Some(bs) = m_opt {
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                                db.ptr,
+                                bs.as_u32_slice().as_ptr().cast(),
+                                bs.byte_len(),
+                                self.ctx.compute_stream,
+                            ),
+                            "cuMemcpyHtoDAsync(guided_row_bitset_dense)",
+                        )?;
+                    }
+                    let mut row_lg = logits_b + (j * Q4_VOCAB * 4) as u64;
+                    let mut aw = db.ptr;
+                    let mut m_args: [*mut c_void; 2] = [
+                        (&mut row_lg as *mut CUdeviceptr).cast(),
+                        (&mut aw as *mut CUdeviceptr).cast(),
+                    ];
+                    self.launch(
+                        self.fns.mask_logits_allow_bitset,
+                        (Q4_VOCAB / 256) as u32,
+                        1,
+                        256,
+                        &mut m_args,
+                    )?;
+                    if self.forbid_thinking {
+                        let neg_inf_src = unsafe { self.h_step_meta.host_ptr.add(8).cast() };
+                        let dst =
+                            row_lg + (crate::qwen_bpe::QWEN_TOK_THINK_OPEN as usize * 4) as u64;
+                        unsafe {
+                            check_cu(
+                                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                                    dst,
+                                    neg_inf_src,
+                                    4,
+                                    self.ctx.compute_stream,
+                                ),
+                                "cuMemcpyHtoDAsync(guided_forbid_think)",
+                            )?;
+                        }
+                    }
+                    let mut out_j = argmax_b + (j * 4) as u64;
+                    let mut a_args: [*mut c_void; 2] = [
+                        (&mut row_lg as *mut CUdeviceptr).cast(),
+                        (&mut out_j as *mut CUdeviceptr).cast(),
+                    ];
+                    self.launch(self.fns.argmax_vocab, 1, 1, 256, &mut a_args)?;
+                }
+            }
+            return finish_aux();
+        }
         if !self.allow_bitset_active && self.sampling_temp > 0.0 {
             self.enqueue_sample_rows(pf_x, logits_b, pf_tok_ids + 4, b, false)?;
             return finish_aux();
@@ -6526,6 +6792,96 @@ impl Qwen4GpuEngine {
         }
         let t = self.forward_token(cur_tok, true)?;
         Ok((vec![t], 0, 0, false))
+    }
+
+    /// Expose single-window DFlash2 drafting for `#942` guided speculative parity/ABBA benchmarks.
+    pub fn draft_dflash2_tokens_for_test(
+        &mut self,
+        cur_tok: u32,
+        k: usize,
+    ) -> Result<Vec<u32>, String> {
+        let (drafts, _, _, _) = self.draft_dflash2_with_step0(cur_tok, k)?;
+        Ok(drafts)
+    }
+
+    /// Guided speculative decode step with multi-span forced-continuation cursor alignment
+    /// (`#942`, `kindlingai/tessera#3325`).
+    ///
+    /// - Drafts candidate tokens with `DFlash 2` / `MTP` / `Suffix`, aligns the draft cursor
+    ///   across deterministic forced spans via `CompiledGrammar::walk_forced_spec_drafts`,
+    ///   and verifies the entire mixed forced + draft window in ONE batched target pass
+    ///   (`0-ULP` identical to grammar-masked `--spec 0`).
+    /// - Strictly excludes `is_forced` tokens from `DFlash 2` `gate` / `CurveK` / `DraftPolicy`
+    ///   acceptance counters (`walk_forced_drafts_excludes_forced_from_spec_accepted_942`).
+    ///
+    /// Returns `(emitted_tokens, non_forced_drafted, non_forced_accepted, forced_accepted)`.
+    pub fn spec_decode_step_guided(
+        &mut self,
+        history: &[u32],
+        cur_tok: u32,
+        max_k: usize,
+        grammar: &mut crate::grammar::CompiledGrammar,
+    ) -> Result<(Vec<u32>, usize, usize, usize), String> {
+        let cap = max_k.min(Q4_VERIFY_MAX_B - 1).min(7);
+        if cap == 0 {
+            let bs = grammar.allow_bitset().clone();
+            self.set_allow_bitset(&bs)?;
+            let t = self.forward_token(cur_tok, true)?;
+            grammar.advance_token(t);
+            return Ok((vec![t], 0, 0, 0));
+        }
+
+        self.spec_windows += 1;
+        let t_step = Instant::now();
+        let slot = self.active_slot;
+
+        // 1. Obtain raw speculative drafts from active drafter (`DFlash 2` / `MTP` / `Suffix`).
+        let mut used_df2 = false;
+        let raw_drafts: Vec<u32> = if self.dflash2.is_some() {
+            used_df2 = true;
+            let k_rec = cap.min(7);
+            let (df2_drafts, _, _, _) = self.draft_dflash2_with_step0(cur_tok, k_rec)?;
+            df2_drafts
+        } else if self.mtp.is_some() {
+            self.draft_mtp(cur_tok, cap.min(3))?
+        } else {
+            SuffixDrafter::draft_long_context(history, cur_tok, cap)
+        };
+
+        // 2. Align draft cursor across multiple deterministic forced spans (non-mutating lookahead).
+        let plan = grammar.walk_forced_spec_drafts(&raw_drafts, cap);
+        if plan.is_empty() {
+            let bs = grammar.allow_bitset().clone();
+            self.set_allow_bitset(&bs)?;
+            let t = self.forward_token(cur_tok, true)?;
+            grammar.advance_token(t);
+            if used_df2 {
+                let step_ms = t_step.elapsed().as_secs_f64() * 1000.0;
+                if let Some(df2) = &mut self.dflash2 {
+                    df2.gate.observe(0, 0);
+                    df2.curvek.observe_batch_step(&[(slot, 0, 0)], 0, step_ms);
+                }
+            }
+            return Ok((vec![t], 0, 0, 0));
+        }
+
+        // 3. Batch-verify the mixed forced + draft window at `100% 0-ULP` and commit!
+        let (emitted, acc) = self.verify_spec_tokens_guided(cur_tok, &plan, grammar)?;
+        let non_forced_drafted = plan.count_non_forced_drafted();
+        let non_forced_acc = plan.count_non_forced_accepted(acc);
+        let forced_acc = acc.saturating_sub(non_forced_acc);
+        if used_df2 {
+            let step_ms = t_step.elapsed().as_secs_f64() * 1000.0;
+            if let Some(df2) = &mut self.dflash2 {
+                df2.gate.observe(non_forced_drafted, non_forced_acc);
+                df2.curvek.observe_batch_step(
+                    &[(slot, non_forced_drafted, non_forced_acc)],
+                    non_forced_drafted,
+                    step_ms,
+                );
+            }
+        }
+        Ok((emitted, non_forced_drafted, non_forced_acc, forced_acc))
     }
 
     /// Enables or disables `#912` stateful `SuffixCursor` continuation (default `true`; toggleable for ABBA).

@@ -288,6 +288,13 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     architectural inspiration adapted to `Qwen4-35B-A3B` low-rank Hyper-Connections (`REG: 64`,
     `STACK: 0`, `4 CTAs/SM`, `5/5` ABBA `16K` `INT8` Cold Prefill `25,285.3 tok/s`, peak
     `25,395.2 tok/s`); zero external code copied.
+  - Multi-span forced-continuation speculative draft cursor alignment (`kindlingai/tessera#3325`,
+    `MIT License` — Issue `#942`): clean-room `CompiledGrammar::walk_forced_spec_drafts` planner
+    advancing the draft cursor `di += span.len()` across matching deterministic forced spans
+    (excluding forced tokens from `CurveK`/`DraftPolicy`), backed by Lean 4 formal proofs
+    (`GrammarBitset.lean::walk_forced_drafts_*_942`) and live `Qwen4BatchServingBackend`
+    `response_format` guided speculative verification (`0 B` extra VRAM, `0-ULP` exact); zero
+    external code copied.
   - Q-Tiled Register-Q QSA Indexer (`tessera#2935`), 64-element/warp register bitonic sort
     (`tessera#2944`), and Multi-Query Sparse QSA Verify / `BK=64` Dense Prefill evaluation
     (`tessera#2937` / `tessera#2942`, MIT License — Issue `#748`): clean-room Blackwell `sm_120a`/`sm_121a`

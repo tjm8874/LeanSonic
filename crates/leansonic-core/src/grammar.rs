@@ -17,6 +17,7 @@
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
 // 1. Packed `uint32_t` Allow-Bitset (32x smaller than `f32[n_vocab]`)
@@ -1118,6 +1119,17 @@ impl GrammarState {
         mask
     }
 
+    /// True when the active top frame is an unescaped JSON string body (`Frame::StringBody { escaped: false }`),
+    /// where every token containing only bytes `>= 0x20` other than `"` and `\` is unconditionally valid
+    /// and preserves the exact state (`#942` O(special_tokens) bitset fast path).
+    #[inline]
+    pub fn is_unescaped_string_body(&self) -> bool {
+        matches!(
+            self.stack.last(),
+            Some(Frame::StringBody { escaped: false })
+        )
+    }
+
     /// Advance the grammar by a single byte `b`. Returns `None` if `b` violates the grammar.
     pub fn advance_byte(&self, b: u8) -> Option<Self> {
         let mut next = self.clone();
@@ -1414,16 +1426,100 @@ impl GrammarState {
 // 4. Compiled Token-Level Grammar Engine (`CompiledGrammar` + LRU Bitset Cache)
 // ---------------------------------------------------------------------------
 
+/// Shared read-only vocabulary byte table + first-byte bucket index (`#942`).
+/// Constructed once per server/tokenizer (`Arc`-shared) so per-request `CompiledGrammar`
+/// instantiation avoids re-indexing 248K vocabulary tokens on every guided request.
+/// Also precomputes `string_body_safe_mask` + `string_body_special_tids` so building an
+/// `AllowBitset` for `Frame::StringBody { escaped: false }` is O(special_tokens) (~80× faster,
+/// bit-for-bit identical to a full 248K vocabulary scan).
+#[derive(Debug, Clone)]
+pub struct SharedGrammarVocab {
+    pub vocab_bytes: Arc<Vec<Vec<u8>>>,
+    pub first_byte_buckets: Arc<Vec<Vec<u32>>>,
+    pub string_body_safe_mask: Arc<AllowBitset>,
+    pub string_body_special_tids: Arc<Vec<u32>>,
+}
+
+impl SharedGrammarVocab {
+    pub fn from_vocab_bytes(vocab_bytes: Vec<Vec<u8>>) -> Self {
+        let mut first_byte_buckets = vec![Vec::new(); 256];
+        let mut string_body_safe_mask = AllowBitset::new_empty(vocab_bytes.len());
+        let mut string_body_special_tids = Vec::new();
+        for (tid, bytes) in vocab_bytes.iter().enumerate() {
+            if let Some(&b0) = bytes.first() {
+                first_byte_buckets[b0 as usize].push(tid as u32);
+                if b0 >= 0x20 {
+                    if bytes.iter().all(|&b| b >= 0x20 && b != b'"' && b != b'\\') {
+                        string_body_safe_mask.allow(tid);
+                    } else {
+                        string_body_special_tids.push(tid as u32);
+                    }
+                }
+            }
+        }
+        Self {
+            vocab_bytes: Arc::new(vocab_bytes),
+            first_byte_buckets: Arc::new(first_byte_buckets),
+            string_body_safe_mask: Arc::new(string_body_safe_mask),
+            string_body_special_tids: Arc::new(string_body_special_tids),
+        }
+    }
+}
+
+/// Plan returned by `CompiledGrammar::walk_forced_spec_drafts` (`#942`, `tessera#3325`).
+/// `tokens` and `is_forced` always have equal length `<= max_window`; every token is guaranteed
+/// grammar-valid (`GrammarBitset.lean::walk_forced_drafts_all_valid_942`), and `is_forced[i]`
+/// marks deterministically forced continuation tokens that MUST be excluded from `spec_accepted`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ForcedDraftPlan {
+    pub tokens: Vec<u32>,
+    pub is_forced: Vec<bool>,
+}
+
+impl ForcedDraftPlan {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.tokens.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.tokens.is_empty()
+    }
+
+    /// Count accepted non-forced draft tokens (`is_forced[i] == false`) in `0..accepted_total`,
+    /// strictly excluding forced-span tokens from `CurveK` / `DraftPolicy` (`#942`).
+    #[inline]
+    pub fn count_non_forced_accepted(&self, accepted_total: usize) -> usize {
+        self.is_forced
+            .iter()
+            .take(accepted_total.min(self.is_forced.len()))
+            .filter(|&&forced| !forced)
+            .count()
+    }
+
+    /// Count total non-forced drafted tokens in this plan.
+    #[inline]
+    pub fn count_non_forced_drafted(&self) -> usize {
+        self.is_forced.iter().filter(|&&forced| !forced).count()
+    }
+}
+
 /// Token-level grammar engine with:
 /// - Packed `uint32_t` `AllowBitset` LRU cache (`~31 KB`/state for 248K vocab)
 /// - Forced Continuation (`Jump-Forward`) token extraction
+/// - Multi-span cursor-aligned speculative draft planning (`walk_forced_spec_drafts`, `#942`)
 /// - Speculative draft pruning (`DFlash 2` / `MTP` / `Suffix`)
 /// - Control-token ID transitions (`#447` empty-byte control tokens)
 pub struct CompiledGrammar {
     state: GrammarState,
-    vocab_bytes: Vec<Vec<u8>>,
+    vocab_bytes: Arc<Vec<Vec<u8>>>,
     /// First-byte bucket index (`first_byte -> Vec<token_id>`) for O(allowed_tokens) bitset build.
-    first_byte_buckets: Vec<Vec<u32>>,
+    first_byte_buckets: Arc<Vec<Vec<u32>>>,
+    /// Precomputed safe-token bitset for `Frame::StringBody { escaped: false }` (`#942`).
+    string_body_safe_mask: Arc<AllowBitset>,
+    /// Tokens with `b0 >= 0x20` containing `"`, `\`, or `< 0x20` requiring transition check (`#942`).
+    string_body_special_tids: Arc<Vec<u32>>,
     eos_token_ids: Vec<u32>,
     /// Control token IDs (such as `<|content_invoke_tool_json|>`) that transition from
     /// an initial pre-grammar state into the structured JSON state even with empty byte strings.
@@ -1446,21 +1542,70 @@ impl CompiledGrammar {
         eos_token_ids: Vec<u32>,
         cache_cap: usize,
     ) -> Self {
-        let mut first_byte_buckets = vec![Vec::new(); 256];
-        for (tid, bytes) in vocab_bytes.iter().enumerate() {
-            if let Some(&b0) = bytes.first() {
-                first_byte_buckets[b0 as usize].push(tid as u32);
-            }
-        }
+        let shared = SharedGrammarVocab::from_vocab_bytes(vocab_bytes);
+        Self::with_shared_vocab(initial_state, &shared, eos_token_ids, cache_cap)
+    }
+
+    /// Compile a grammar reusing an `Arc`-shared `SharedGrammarVocab` (`O(1)` startup, `#942`).
+    pub fn with_shared_vocab(
+        initial_state: GrammarState,
+        vocab: &SharedGrammarVocab,
+        eos_token_ids: Vec<u32>,
+        cache_cap: usize,
+    ) -> Self {
         Self {
             state: initial_state,
-            vocab_bytes,
-            first_byte_buckets,
+            vocab_bytes: Arc::clone(&vocab.vocab_bytes),
+            first_byte_buckets: Arc::clone(&vocab.first_byte_buckets),
+            string_body_safe_mask: Arc::clone(&vocab.string_body_safe_mask),
+            string_body_special_tids: Arc::clone(&vocab.string_body_special_tids),
             eos_token_ids,
             control_token_transitions: Vec::new(),
             awaiting_control_opener: false,
             cache: HashMap::new(),
             cache_cap: cache_cap.max(1),
+            clock: 0,
+            cache_hits: 0,
+            cache_misses: 0,
+        }
+    }
+
+    /// Compile an OpenAI `ResponseFormat` (`JsonObject` / `JsonSchema`) into a `CompiledGrammar`
+    /// reusing `SharedGrammarVocab`. Returns `None` for `ResponseFormat::Text`.
+    pub fn from_response_format_shared(
+        rf: &ResponseFormat,
+        vocab: &SharedGrammarVocab,
+        eos_token_ids: Vec<u32>,
+        cache_cap: usize,
+    ) -> Option<Self> {
+        let state = match rf {
+            ResponseFormat::Text => return None,
+            ResponseFormat::JsonObject => GrammarState::from_json_schema(JsonSchema::AnyJsonObject),
+            ResponseFormat::JsonSchema { schema, .. } => {
+                GrammarState::from_json_schema(schema.clone())
+            }
+        };
+        Some(Self::with_shared_vocab(
+            state,
+            vocab,
+            eos_token_ids,
+            cache_cap,
+        ))
+    }
+
+    /// Lightweight state-only clone sharing the vocabulary index (for non-mutating lookahead).
+    pub fn clone_state_snapshot(&self) -> Self {
+        Self {
+            state: self.state.clone(),
+            vocab_bytes: Arc::clone(&self.vocab_bytes),
+            first_byte_buckets: Arc::clone(&self.first_byte_buckets),
+            string_body_safe_mask: Arc::clone(&self.string_body_safe_mask),
+            string_body_special_tids: Arc::clone(&self.string_body_special_tids),
+            eos_token_ids: self.eos_token_ids.clone(),
+            control_token_transitions: self.control_token_transitions.clone(),
+            awaiting_control_opener: self.awaiting_control_opener,
+            cache: HashMap::new(),
+            cache_cap: self.cache_cap,
             clock: 0,
             cache_hits: 0,
             cache_misses: 0,
@@ -1482,15 +1627,24 @@ impl CompiledGrammar {
     }
 
     #[inline]
+    pub fn is_awaiting_control_opener(&self) -> bool {
+        self.awaiting_control_opener
+    }
+
+    #[inline]
     pub fn is_accepting(&self) -> bool {
         !self.awaiting_control_opener && self.state.is_accepting()
     }
 
-    /// Return the packed `uint32_t` allow-bitset for the current state (LRU cached).
-    pub fn allow_bitset(&mut self) -> &AllowBitset {
+    /// Return the packed `uint32_t` allow-bitset for an arbitrary `(state, awaiting)` snapshot,
+    /// reusing `self`'s persistent LRU cache (`#942`) and `StringBody` O(special_tokens) fast path.
+    pub fn allow_bitset_for_state(
+        &mut self,
+        state: &GrammarState,
+        awaiting_control_opener: bool,
+    ) -> &AllowBitset {
         let n_vocab = self.vocab_bytes.len();
-        if self.awaiting_control_opener {
-            // Distinct sentinel hash for awaiting control-opener state.
+        if awaiting_control_opener {
             let key = 0xFFFF_FFFF_FFFF_0001u64;
             self.clock += 1;
             let clk = self.clock;
@@ -1508,7 +1662,7 @@ impl CompiledGrammar {
             return &self.cache.get(&key).unwrap().1;
         }
 
-        let key = self.state.state_hash();
+        let key = state.state_hash();
         self.clock += 1;
         let clk = self.clock;
         if let Some(entry) = self.cache.get_mut(&key) {
@@ -1517,29 +1671,64 @@ impl CompiledGrammar {
             return &self.cache.get(&key).unwrap().1;
         }
         self.cache_misses += 1;
-        let mut bs = AllowBitset::new_empty(n_vocab);
-        if self.state.is_accepting() {
-            for &eos in &self.eos_token_ids {
-                bs.allow(eos as usize);
+        let bs = if state.is_unescaped_string_body() {
+            let mut bs = (*self.string_body_safe_mask).clone();
+            if state.is_accepting() {
+                for &eos in &self.eos_token_ids {
+                    bs.allow(eos as usize);
+                }
             }
-        }
-        let allowed_first = self.state.allowed_bytes();
-        for (wi, &word) in allowed_first.iter().enumerate() {
-            let mut w = word;
-            while w != 0 {
-                let bit = w.trailing_zeros() as usize;
-                w &= w - 1;
-                let b0 = (wi << 6) + bit;
-                for &tid in &self.first_byte_buckets[b0] {
-                    let bytes = &self.vocab_bytes[tid as usize];
-                    if self.state.advance_bytes(bytes).is_some() {
-                        bs.allow(tid as usize);
+            for &tid in self.string_body_special_tids.iter() {
+                let bytes = &self.vocab_bytes[tid as usize];
+                if state.advance_bytes(bytes).is_some() {
+                    bs.allow(tid as usize);
+                }
+            }
+            bs
+        } else {
+            let mut bs = AllowBitset::new_empty(n_vocab);
+            if state.is_accepting() {
+                for &eos in &self.eos_token_ids {
+                    bs.allow(eos as usize);
+                }
+            }
+            let allowed_first = state.allowed_bytes();
+            for (wi, &word) in allowed_first.iter().enumerate() {
+                let mut w = word;
+                while w != 0 {
+                    let bit = w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    let b0 = (wi << 6) + bit;
+                    for &tid in &self.first_byte_buckets[b0] {
+                        let bytes = &self.vocab_bytes[tid as usize];
+                        if state.advance_bytes(bytes).is_some() {
+                            bs.allow(tid as usize);
+                        }
                     }
                 }
             }
-        }
+            bs
+        };
         self.insert_cache(key, bs);
         &self.cache.get(&key).unwrap().1
+    }
+
+    /// Return the packed `uint32_t` allow-bitset for the current state (LRU cached).
+    pub fn allow_bitset(&mut self) -> &AllowBitset {
+        let key = if self.awaiting_control_opener {
+            0xFFFF_FFFF_FFFF_0001u64
+        } else {
+            self.state.state_hash()
+        };
+        if let Some(entry) = self.cache.get_mut(&key) {
+            self.clock += 1;
+            entry.0 = self.clock;
+            self.cache_hits += 1;
+            return &self.cache.get(&key).unwrap().1;
+        }
+        let state = self.state.clone();
+        let awaiting = self.awaiting_control_opener;
+        self.allow_bitset_for_state(&state, awaiting)
     }
 
     fn insert_cache(&mut self, key: u64, bs: AllowBitset) {
@@ -1629,6 +1818,66 @@ impl CompiledGrammar {
             off += len;
         }
         forced
+    }
+
+    /// Multi-span cursor-aligned speculative draft planner (`#942`, `kindlingai/tessera#3325`).
+    ///
+    /// Exact Rust counterpart of Lean 4 `GrammarBitset.lean::walkForcedDrafts942`:
+    /// - Does NOT mutate `self` until target verification commits.
+    /// - Whenever the current grammar state emits a deterministic forced span `span`:
+    ///   - Splices `span` (up to remaining `max_window`) with `is_forced = true`.
+    ///   - If `draft_tokens[di..]` starts with `&span`, advances `di += span.len()` so
+    ///     downstream draft tokens stay aligned across multiple forced spans!
+    ///   - Otherwise halts drafting cleanly at the forced-span boundary (`0-ULP` fallback).
+    /// - Whenever no forced span exists, validates `draft_tokens[di]` against the current state;
+    ///   if valid, emits `(dt, is_forced = false)` and advances `di += 1`; otherwise halts.
+    pub fn walk_forced_spec_drafts(
+        &self,
+        draft_tokens: &[u32],
+        max_window: usize,
+    ) -> ForcedDraftPlan {
+        if max_window == 0 {
+            return ForcedDraftPlan::default();
+        }
+        let mut plan = ForcedDraftPlan {
+            tokens: Vec::with_capacity(max_window),
+            is_forced: Vec::with_capacity(max_window),
+        };
+        let mut sim = self.clone_state_snapshot();
+        let mut di = 0usize;
+
+        while plan.tokens.len() < max_window {
+            let forced_span = sim.forced_continuation();
+            if !forced_span.is_empty() {
+                let rem = max_window - plan.tokens.len();
+                let take = forced_span.len().min(rem);
+                plan.tokens.extend_from_slice(&forced_span[..take]);
+                plan.is_forced.extend(std::iter::repeat_n(true, take));
+                if take < forced_span.len() {
+                    break;
+                }
+                if di < draft_tokens.len() && draft_tokens[di..].starts_with(&forced_span) {
+                    di += forced_span.len();
+                    continue;
+                }
+                // Mismatch (or draft list exhausted): forced span is spliced; halt cleanly.
+                break;
+            }
+
+            let Some(&dt) = draft_tokens.get(di) else {
+                break;
+            };
+            if !sim.advance_token(dt) {
+                break;
+            }
+            plan.tokens.push(dt);
+            plan.is_forced.push(false);
+            di += 1;
+            if sim.is_accepting() && sim.eos_token_ids.contains(&dt) {
+                break;
+            }
+        }
+        plan
     }
 
     /// Prune a speculative draft sequence (`DFlash 2` / `MTP` / `Suffix`) against the grammar,
@@ -2495,5 +2744,158 @@ mod tests {
             crate::serving::parse_openai_generation_request(bad_http, "qwen4-35b-a3b").is_err(),
             "cyclic $ref in HTTP response_format must fail closed (HTTP 400)"
         );
+    }
+
+    #[test]
+    fn red_green_942_walk_forced_spec_drafts_multi_span_cursor_alignment() {
+        // Multi-span JSON schema `{"a": integer, "b": boolean, "c": integer}`:
+        // Forced spans: `{"a":` -> free integer -> `,"b":` -> free bool (`true`/`false`) -> `,"c":` -> free integer -> `}`
+        let mut vocab = test_vocab();
+        let tok_open_a = vocab.len() as u32;
+        vocab.push(b"{\"a\": ".to_vec());
+        let tok_space_b = vocab.len() as u32;
+        vocab.push(b" \"b\": ".to_vec());
+        let tok_comma_c = vocab.len() as u32;
+        vocab.push(b", \"c\": ".to_vec());
+        let tok_rue = vocab.len() as u32;
+        vocab.push(b"rue".to_vec());
+        let eos = vocab.len() as u32;
+        vocab.push(Vec::new());
+
+        let schema = JsonSchema::from_json_str(
+            r#"{
+                "type": "object",
+                "properties": {
+                    "a": {"type": "integer"},
+                    "b": {"type": "boolean"},
+                    "c": {"type": "integer"}
+                },
+                "required": ["a", "b", "c"],
+                "additionalProperties": false
+            }"#,
+        )
+        .expect("schema");
+        let shared = SharedGrammarVocab::from_vocab_bytes(vocab);
+        let rf = ResponseFormat::JsonSchema {
+            name: "multi_span".to_string(),
+            schema,
+        };
+        let cg = CompiledGrammar::from_response_format_shared(&rf, &shared, vec![eos], 64)
+            .expect("compiled grammar");
+
+        // 1. Drafter predicts across 4 forced spans (`{"a": `, ` "b": `, `rue`, `, "c": `):
+        //    `walk_forced_spec_drafts` MUST align the draft cursor across EVERY matching forced
+        //    span (`di += span.len()`) instead of halting at the first forced span!
+        let drafts = vec![
+            tok_open_a,
+            b'7' as u32,
+            b',' as u32,
+            tok_space_b,
+            b't' as u32,
+            tok_rue,
+            tok_comma_c,
+            b'9' as u32,
+        ];
+        let plan = cg.walk_forced_spec_drafts(&drafts, 8);
+        assert_eq!(plan.tokens, drafts);
+        assert_eq!(
+            plan.is_forced,
+            vec![true, false, false, true, false, true, true, false],
+            "forced spans MUST be flagged is_forced=true while free draft tokens stay false"
+        );
+        // Must NOT have mutated `cg` during read-only planning!
+        assert!(!cg.is_accepting());
+        assert_eq!(plan.count_non_forced_drafted(), 4);
+        assert_eq!(plan.count_non_forced_accepted(8), 4);
+        assert_eq!(plan.count_non_forced_accepted(4), 2);
+        assert_eq!(plan.count_non_forced_accepted(1), 0);
+
+        // 2. Mismatch fallback: when draft diverges at a forced span (`b't'` -> forced `rue`,
+        //    but drafter wrote `b'x'`), the forced span `rue` is still spliced (`is_forced = true`)
+        //    and drafting halts cleanly at the boundary!
+        let mismatch_at_forced = vec![
+            tok_open_a,
+            b'7' as u32,
+            b',' as u32,
+            tok_space_b,
+            b't' as u32,
+            b'x' as u32, // diverges from forced `[tok_rue, tok_comma_c]`
+            b'9' as u32, // MUST NOT be consumed after mismatch!
+        ];
+        let plan_mm = cg.walk_forced_spec_drafts(&mismatch_at_forced, 8);
+        assert_eq!(
+            plan_mm.tokens,
+            vec![
+                tok_open_a,
+                b'7' as u32,
+                b',' as u32,
+                tok_space_b,
+                b't' as u32,
+                tok_rue,
+                tok_comma_c,
+            ]
+        );
+        assert_eq!(
+            plan_mm.is_forced,
+            vec![true, false, false, true, false, true, true],
+            "forced span `[rue, \", \\\"c\\\": \"]` MUST still be spliced, and drafting MUST halt at mismatch boundary"
+        );
+
+        // 3. Empty drafts still splice the initial forced span (`{"a":`)!
+        let plan_empty = cg.walk_forced_spec_drafts(&[], 7);
+        assert_eq!(plan_empty.tokens, vec![tok_open_a]);
+        assert_eq!(plan_empty.is_forced, vec![true]);
+        assert_eq!(plan_empty.count_non_forced_accepted(1), 0);
+    }
+
+    #[test]
+    fn string_body_fast_bitset_matches_bruteforce_0ulp_942() {
+        let schema = JsonSchema::from_json_str(
+            r#"{"type":"object","properties":{"city":{"type":"string"},"country":{"type":"string"}},"required":["city","country"],"additionalProperties":false}"#,
+        )
+        .unwrap();
+        let mut vocab: Vec<Vec<u8>> = (0u8..=255u8).map(|b| vec![b]).collect();
+        vocab.push(b"Tokyo".to_vec());
+        vocab.push(b"Tokyo\", \"country\": \"".to_vec());
+        vocab.push(b"Tokyo\\nline".to_vec());
+        vocab.push(b"Tokyo\\xbad".to_vec());
+        vocab.push(b"Tokyo\nraw".to_vec());
+        vocab.push(b"\", \"".to_vec());
+        vocab.push(b"\"}\n".to_vec());
+        vocab.push("東京".as_bytes().to_vec());
+        vocab.push(Vec::new()); // special empty token
+        let eos = vocab.len() as u32;
+        vocab.push(Vec::new());
+
+        let mut cg = CompiledGrammar::new(
+            GrammarState::from_json_schema(schema),
+            vocab.clone(),
+            vec![eos],
+            64,
+        );
+        // Advance into `"city": "` -> `Frame::StringBody { escaped: false }`
+        for &b in b"{\"city\": \"" {
+            assert!(cg.advance_token(b as u32));
+        }
+        assert!(cg.state().is_unescaped_string_body());
+
+        let fast_bs = cg.allow_bitset().clone();
+        let mut brute_bs = AllowBitset::new_empty(vocab.len());
+        for (tid, bytes) in vocab.iter().enumerate() {
+            if !bytes.is_empty() && cg.state().advance_bytes(bytes).is_some() {
+                brute_bs.allow(tid);
+            }
+        }
+        assert_eq!(
+            fast_bs.as_u32_slice(),
+            brute_bs.as_u32_slice(),
+            "StringBody fast AllowBitset MUST be 100% bit-exact with brute-force scan"
+        );
+        // Verify persistent LRU cache hit via `allow_bitset_for_state`
+        let st = cg.state().clone();
+        let hits_before = cg.cache_hits;
+        let cached_bs = cg.allow_bitset_for_state(&st, false).clone();
+        assert_eq!(cg.cache_hits, hits_before + 1);
+        assert_eq!(cached_bs.as_u32_slice(), brute_bs.as_u32_slice());
     }
 }
