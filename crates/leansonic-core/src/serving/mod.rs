@@ -574,7 +574,7 @@ pub fn canonicalize_tool_param_value(raw: &str) -> String {
         _ => {}
     }
     if ((t.starts_with('{') && t.ends_with('}')) || (t.starts_with('[') && t.ends_with(']')))
-        && crate::config::parse_json(t).is_ok()
+        && is_valid_rfc8259_json(t)
     {
         return compact_json_ws(t);
     }
@@ -635,7 +635,7 @@ pub fn format_openai_tool_call_json_args(params: &[(String, String)]) -> String 
             || is_canonical_json_number_str(t)
             || (((t.starts_with('{') && t.ends_with('}'))
                 || (t.starts_with('[') && t.ends_with(']')))
-                && crate::config::parse_json(t).is_ok());
+                && is_valid_rfc8259_json(t));
         out.push('"');
         out.push_str(&json_escape(k));
         out.push_str("\":");
@@ -649,6 +649,209 @@ pub fn format_openai_tool_call_json_args(params: &[(String, String)]) -> String 
     }
     out.push('}');
     out
+}
+
+/// Strict RFC 8259 JSON syntax validator for tool-call parameters (`Issue #964`).
+/// Validates JSON grammar purely lexically/structurally without converting numbers to `i64`/`f64`,
+/// so non-RFC numbers (`[01]`, `{"n":1.}`, `[-.5]`) are rejected while arbitrary-precision valid
+/// JSON numbers (`[18446744073709551615]`, `[0.5]`) are accepted.
+pub fn is_valid_rfc8259_json(s: &str) -> bool {
+    struct Rfc8259<'a> {
+        b: &'a [u8],
+        pos: usize,
+        depth: usize,
+    }
+    impl<'a> Rfc8259<'a> {
+        fn skip_ws(&mut self) {
+            while self.pos < self.b.len()
+                && matches!(self.b[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+            {
+                self.pos += 1;
+            }
+        }
+        fn parse_value(&mut self) -> bool {
+            self.skip_ws();
+            if self.pos >= self.b.len() || self.depth > 128 {
+                return false;
+            }
+            match self.b[self.pos] {
+                b'{' => self.parse_object(),
+                b'[' => self.parse_array(),
+                b'"' => self.parse_string(),
+                b't' => self.consume(b"true"),
+                b'f' => self.consume(b"false"),
+                b'n' => self.consume(b"null"),
+                b'-' | b'0'..=b'9' => self.parse_number(),
+                _ => false,
+            }
+        }
+        fn consume(&mut self, lit: &[u8]) -> bool {
+            if self.b[self.pos..].starts_with(lit) {
+                self.pos += lit.len();
+                true
+            } else {
+                false
+            }
+        }
+        fn parse_string(&mut self) -> bool {
+            if self.pos >= self.b.len() || self.b[self.pos] != b'"' {
+                return false;
+            }
+            self.pos += 1;
+            while self.pos < self.b.len() {
+                let c = self.b[self.pos];
+                if c == b'"' {
+                    self.pos += 1;
+                    return true;
+                }
+                if c < 0x20 {
+                    return false;
+                }
+                if c == b'\\' {
+                    self.pos += 1;
+                    if self.pos >= self.b.len() {
+                        return false;
+                    }
+                    match self.b[self.pos] {
+                        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => self.pos += 1,
+                        b'u' => {
+                            if self.pos + 4 >= self.b.len() {
+                                return false;
+                            }
+                            for k in 1..=4 {
+                                if !self.b[self.pos + k].is_ascii_hexdigit() {
+                                    return false;
+                                }
+                            }
+                            self.pos += 5;
+                        }
+                        _ => return false,
+                    }
+                } else {
+                    self.pos += 1;
+                }
+            }
+            false
+        }
+        fn parse_number(&mut self) -> bool {
+            // RFC 8259 Section 6: [ minus ] int [ frac ] [ exp ]
+            if self.pos < self.b.len() && self.b[self.pos] == b'-' {
+                self.pos += 1;
+            }
+            if self.pos >= self.b.len() {
+                return false;
+            }
+            match self.b[self.pos] {
+                b'0' => {
+                    self.pos += 1;
+                }
+                b'1'..=b'9' => {
+                    self.pos += 1;
+                    while self.pos < self.b.len() && self.b[self.pos].is_ascii_digit() {
+                        self.pos += 1;
+                    }
+                }
+                _ => return false,
+            }
+            if self.pos < self.b.len() && self.b[self.pos] == b'.' {
+                self.pos += 1;
+                if self.pos >= self.b.len() || !self.b[self.pos].is_ascii_digit() {
+                    return false;
+                }
+                while self.pos < self.b.len() && self.b[self.pos].is_ascii_digit() {
+                    self.pos += 1;
+                }
+            }
+            if self.pos < self.b.len() && matches!(self.b[self.pos], b'e' | b'E') {
+                self.pos += 1;
+                if self.pos < self.b.len() && matches!(self.b[self.pos], b'+' | b'-') {
+                    self.pos += 1;
+                }
+                if self.pos >= self.b.len() || !self.b[self.pos].is_ascii_digit() {
+                    return false;
+                }
+                while self.pos < self.b.len() && self.b[self.pos].is_ascii_digit() {
+                    self.pos += 1;
+                }
+            }
+            true
+        }
+        fn parse_array(&mut self) -> bool {
+            self.pos += 1;
+            self.depth += 1;
+            self.skip_ws();
+            if self.pos < self.b.len() && self.b[self.pos] == b']' {
+                self.pos += 1;
+                self.depth -= 1;
+                return true;
+            }
+            loop {
+                if !self.parse_value() {
+                    return false;
+                }
+                self.skip_ws();
+                if self.pos >= self.b.len() {
+                    return false;
+                }
+                match self.b[self.pos] {
+                    b',' => self.pos += 1,
+                    b']' => {
+                        self.pos += 1;
+                        self.depth -= 1;
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        fn parse_object(&mut self) -> bool {
+            self.pos += 1;
+            self.depth += 1;
+            self.skip_ws();
+            if self.pos < self.b.len() && self.b[self.pos] == b'}' {
+                self.pos += 1;
+                self.depth -= 1;
+                return true;
+            }
+            loop {
+                self.skip_ws();
+                if !self.parse_string() {
+                    return false;
+                }
+                self.skip_ws();
+                if self.pos >= self.b.len() || self.b[self.pos] != b':' {
+                    return false;
+                }
+                self.pos += 1;
+                if !self.parse_value() {
+                    return false;
+                }
+                self.skip_ws();
+                if self.pos >= self.b.len() {
+                    return false;
+                }
+                match self.b[self.pos] {
+                    b',' => self.pos += 1,
+                    b'}' => {
+                        self.pos += 1;
+                        self.depth -= 1;
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+        }
+    }
+    let mut p = Rfc8259 {
+        b: s.as_bytes(),
+        pos: 0,
+        depth: 0,
+    };
+    if !p.parse_value() {
+        return false;
+    }
+    p.skip_ws();
+    p.pos == p.b.len()
 }
 
 fn is_canonical_json_number_str(s: &str) -> bool {

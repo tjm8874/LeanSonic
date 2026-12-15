@@ -1560,6 +1560,33 @@ fn red_green_961_braced_bracketed_non_json_tool_params_roundtrip() {
     assert_eq!(canonicalize_tool_param_value("{ \"k\" : 1 }"), "{\"k\":1}");
     assert_eq!(canonicalize_tool_param_value("[ 1 , 2 ]"), "[1,2]");
 
+    // Issue #964 strict RFC 8259 number grammar & arbitrary-precision integers (zero i64 overflow):
+    // Invalid RFC 8259 numbers MUST be quoted as strings; valid u64/arbitrary integers MUST stay raw arrays.
+    assert_eq!(
+        format_openai_tool_call_json_args(&[("x".into(), "[01]".into())]),
+        r#"{"x":"[01]"}"#
+    );
+    assert_eq!(
+        format_openai_tool_call_json_args(&[("x".into(), r#"{"n":1.}"#.into())]),
+        r#"{"x":"{\"n\":1.}"}"#
+    );
+    assert_eq!(
+        format_openai_tool_call_json_args(&[("x".into(), "[-.5]".into())]),
+        r#"{"x":"[-.5]"}"#
+    );
+    assert_eq!(
+        format_openai_tool_call_json_args(&[("x".into(), "[18446744073709551615]".into())]),
+        r#"{"x":[18446744073709551615]}"#
+    );
+    assert_eq!(
+        format_openai_tool_call_json_args(&[("x".into(), "[0.5]".into())]),
+        r#"{"x":[0.5]}"#
+    );
+    assert_eq!(
+        format_openai_tool_call_json_args(&[("x".into(), "[a-z]".into())]),
+        r#"{"x":"[a-z]"}"#
+    );
+
     // 2. Emitted OpenAI `function.arguments` MUST be valid RFC 8259 JSON.
     let args_json = format_openai_tool_call_json_args(&written);
     assert!(

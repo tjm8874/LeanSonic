@@ -5,7 +5,8 @@
 //! candidates by whole-model algorithmic bandwidth & TFLOP/s ceilings.
 
 use leansonic_core::generated_low_ir::{
-    check_rtx_pro_4500_kernel_ir, check_rtx_pro_5000_kernel_ir, sm120_carveout_kib_ir,
+    check_rtx_pro_4500_kernel_ir, check_rtx_pro_5000_kernel_ir, eval_perf_verdict_v320_packed_ir,
+    kernel_lower_bound_ns_v320_ir, sm120_carveout_kib_ir,
 };
 use leansonic_core::generated_spec::{
     SM120_COMBINED_L1_SMEM_KIB, SM120_MAX_SMEM_PER_SM_BYTES, SM120_MAX_WARPS_PER_SM,
@@ -291,6 +292,168 @@ pub fn compute_spilled_engram_ceiling_tok_s(
     (tok_s, exposed_pct)
 }
 
+/// Lean v3.2.0 `Core/PerfBound.lean` canonical stop-certificate & attack-axis verdict codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PerfVerdictCode {
+    StopCertifiedSolSaturated = 0,
+    StopAmdahlNegligible = 1,
+    StopRetractedClass = 2,
+    AttackWaveQuantization = 3,
+    AttackSmemCarveoutCliff = 4,
+    AttackMemoryOrFusion = 5,
+    AttackComputeOrStall = 6,
+}
+
+impl PerfVerdictCode {
+    pub fn from_code(code: u64) -> Self {
+        match code {
+            0 => Self::StopCertifiedSolSaturated,
+            1 => Self::StopAmdahlNegligible,
+            2 => Self::StopRetractedClass,
+            3 => Self::AttackWaveQuantization,
+            4 => Self::AttackSmemCarveoutCliff,
+            5 => Self::AttackMemoryOrFusion,
+            _ => Self::AttackComputeOrStall,
+        }
+    }
+
+    pub fn is_stop(self) -> bool {
+        (self as u8) <= 2
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::StopCertifiedSolSaturated => "STOP_CERTIFIED_SOL_SATURATED",
+            Self::StopAmdahlNegligible => "STOP_AMDAHL_NEGLIGIBLE",
+            Self::StopRetractedClass => "STOP_RETRACTED_CLASS",
+            Self::AttackWaveQuantization => "ATTACK_WAVE_QUANTIZATION",
+            Self::AttackSmemCarveoutCliff => "ATTACK_SMEM_CARVEOUT_CLIFF",
+            Self::AttackMemoryOrFusion => "ATTACK_MEMORY_OR_FUSION",
+            Self::AttackComputeOrStall => "ATTACK_COMPUTE_OR_STALL",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct KernelSolInput {
+    pub kernel_name: String,
+    pub measured_ns: u64,
+    pub bytes_moved: u64,
+    pub flops: u64,
+    pub grid_ctas: u64,
+    pub ctas_per_sm: u64,
+    pub smem_carveout_cliff: bool,
+    /// Bitmask of retracted `PerfVerdictCode` values (bit `c` set => class `c` retracted).
+    pub retracted_attack_mask: u8,
+}
+
+#[derive(Debug, Clone)]
+pub struct KernelSolReport {
+    pub kernel_name: String,
+    pub measured_ns: u64,
+    pub lower_bound_ns: u64,
+    pub savable_upper_bound_ns: u64,
+    pub sol_bps: u64,
+    pub e2e_headroom_bps: u64,
+    pub waves: u64,
+    pub wave_eff_pct: u64,
+    pub stop_certified: bool,
+    pub verdict: PerfVerdictCode,
+}
+
+/// Evaluate a single kernel against Lean v3.2.0 `Core/PerfBound.lean` (`LowRustIR` SSOT).
+pub fn evaluate_kernel_sol_v320(
+    sku: &BlackwellSkuProfile,
+    e2e_total_ns: u64,
+    sol_thresh_bps: u64,
+    amdahl_floor_bps: u64,
+    fixed_launch_ns: u64,
+    inp: &KernelSolInput,
+) -> KernelSolReport {
+    let bw_mbps = (sku.sustained_dram_gbps * 1000.0).round() as u64;
+    let tc_gflops = (sku.fp8_tflops * 1000.0).round() as u64;
+    let lb_ns = kernel_lower_bound_ns_v320_ir(
+        inp.bytes_moved,
+        inp.flops,
+        bw_mbps,
+        tc_gflops,
+        fixed_launch_ns,
+    );
+    let dram_ns = kernel_lower_bound_ns_v320_ir(inp.bytes_moved, 0, bw_mbps, 1, fixed_launch_ns);
+    let tc_ns = kernel_lower_bound_ns_v320_ir(0, inp.flops, 1, tc_gflops, fixed_launch_ns);
+    let mut flags: u64 = ((inp.retracted_attack_mask as u64) & 0xFF) << 8;
+    if dram_ns >= tc_ns {
+        flags |= 1;
+    }
+    if inp.smem_carveout_cliff {
+        flags |= 2;
+    }
+    let packed = eval_perf_verdict_v320_packed_ir(
+        inp.measured_ns,
+        lb_ns,
+        e2e_total_ns,
+        sol_thresh_bps,
+        amdahl_floor_bps,
+        inp.grid_ctas,
+        inp.ctas_per_sm,
+        sku.sm_count as u64,
+        flags,
+    );
+    let verdict = PerfVerdictCode::from_code(packed & 0xFF);
+    let sol_bps = (packed >> 8) & 0xFFFF;
+    let e2e_headroom_bps = (packed >> 24) & 0xFFFF;
+    let waves = (packed >> 40) & 0xFF;
+    let stop_certified = ((packed >> 48) & 0xFF) != 0;
+    let wave_eff_pct = (packed >> 56) & 0xFF;
+    KernelSolReport {
+        kernel_name: inp.kernel_name.clone(),
+        measured_ns: inp.measured_ns,
+        lower_bound_ns: lb_ns,
+        savable_upper_bound_ns: inp.measured_ns.saturating_sub(lb_ns),
+        sol_bps,
+        e2e_headroom_bps,
+        waves,
+        wave_eff_pct,
+        stop_certified,
+        verdict,
+    }
+}
+
+/// Rank all trace kernels deterministically: active `ATTACK_*` targets sorted by descending
+/// provable headroom upper bound (`savable_upper_bound_ns`), followed by `STOP_*` certified kernels.
+pub fn rank_sol_headroom_v320(
+    sku: &BlackwellSkuProfile,
+    e2e_total_ns: u64,
+    sol_thresh_bps: u64,
+    amdahl_floor_bps: u64,
+    fixed_launch_ns: u64,
+    inputs: &[KernelSolInput],
+) -> Vec<KernelSolReport> {
+    let mut reports: Vec<KernelSolReport> = inputs
+        .iter()
+        .map(|inp| {
+            evaluate_kernel_sol_v320(
+                sku,
+                e2e_total_ns,
+                sol_thresh_bps,
+                amdahl_floor_bps,
+                fixed_launch_ns,
+                inp,
+            )
+        })
+        .collect();
+    reports.sort_by(|a, b| {
+        a.stop_certified
+            .cmp(&b.stop_certified)
+            .then_with(|| b.savable_upper_bound_ns.cmp(&a.savable_upper_bound_ns))
+            .then_with(|| a.kernel_name.cmp(&b.kernel_name))
+    });
+    reports
+}
+
+/// Embedded Lean-generated one-way JSON SSOT contract (`crates/leansonic-tuner/perf_laws.ssot.json`).
+pub const LEAN_PERF_LAWS_SSOT_JSON: &str = include_str!("../perf_laws.ssot.json");
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,5 +543,67 @@ mod tests {
         assert!(check_rtx_pro_4500_kernel_ir(512, 120, 52_224, 0, 1, 1, 64));
         assert!(evaluate_candidate(&pro4500, mk_1warp(24)).is_ok());
         assert!(evaluate_candidate(&pro4500, mk_1warp(25)).is_err());
+    }
+
+    #[test]
+    fn lean_perf_bound_v320_certifies_stop_and_ranks_attack_targets() {
+        assert!(LEAN_PERF_LAWS_SSOT_JSON.contains("\"max_ctas_per_sm\": 24"));
+        assert!(LEAN_PERF_LAWS_SSOT_JSON.contains("hyp_qwen4_fp8_streamk_occupancy_lift_v310"));
+
+        let pro4500 = BlackwellSkuProfile::rtx_pro_4500_200w();
+        let inputs = vec![
+            // Already near-SOL FP8 Stream-K with retracted occupancy class -> STOP
+            KernelSolInput {
+                kernel_name: "q4_pf_fp8_streamk_gemm".into(),
+                measured_ns: 352_350_000,
+                bytes_moved: 100_000_000,
+                flops: 93_000_000_000_000, // 93 TFLOPs / 283 TFLOP/s = 328.6 ms -> 93.3% SOL
+                grid_ctas: 82,
+                ctas_per_sm: 1,
+                smem_carveout_cliff: true,
+                retracted_attack_mask: (1 << 4) | (1 << 6),
+            },
+            // Pre-v3.1.0 GDN WY scan on 82 SMs -> ATTACK_WAVE_QUANTIZATION (#1 target!)
+            KernelSolInput {
+                kernel_name: "q4_pf_gdn_wy_scan_128cta_chunk64".into(),
+                measured_ns: 63_084_000,
+                bytes_moved: 27_000_000_000, // ~36.4 ms floor -> 26.6 ms savable (> 2.9% E2E)
+                flops: 0,
+                grid_ctas: 96,
+                ctas_per_sm: 1,
+                smem_carveout_cliff: false,
+                retracted_attack_mask: 0,
+            },
+            // Tiny epilogue kernel -> STOP_AMDAHL_NEGLIGIBLE
+            KernelSolInput {
+                kernel_name: "tiny_bias_add".into(),
+                measured_ns: 200_000,
+                bytes_moved: 10_000_000,
+                flops: 0,
+                grid_ctas: 82,
+                ctas_per_sm: 1,
+                smem_carveout_cliff: false,
+                retracted_attack_mask: 0,
+            },
+        ];
+        let ranked = rank_sol_headroom_v320(&pro4500, 914_000_000, 9200, 25, 6600, &inputs);
+        assert_eq!(ranked[0].kernel_name, "q4_pf_gdn_wy_scan_128cta_chunk64");
+        assert_eq!(ranked[0].verdict, PerfVerdictCode::AttackWaveQuantization);
+        assert!(!ranked[0].stop_certified);
+        assert_eq!(ranked[0].waves, 2);
+
+        let fp8 = ranked
+            .iter()
+            .find(|r| r.kernel_name == "q4_pf_fp8_streamk_gemm")
+            .unwrap();
+        assert!(fp8.stop_certified);
+        assert_eq!(fp8.verdict, PerfVerdictCode::StopCertifiedSolSaturated);
+
+        let tiny = ranked
+            .iter()
+            .find(|r| r.kernel_name == "tiny_bias_add")
+            .unwrap();
+        assert!(tiny.stop_certified);
+        assert_eq!(tiny.verdict, PerfVerdictCode::StopAmdahlNegligible);
     }
 }

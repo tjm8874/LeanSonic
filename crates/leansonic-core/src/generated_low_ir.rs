@@ -240,3 +240,27 @@ pub const fn plan_df2_wide_gemm_929_packed_ir(rows: u64, cols: u64, c: u64, slic
 pub const fn plan_q4_gdn_wy_scan_v310_packed_ir(sm_count: u64) -> u64 {
     ({ let w96: u64 = ({ let _d = sm_count; if _d == 0u64 { 0u64 } else { (96u64).div_ceil(_d) } }); ({ let w128: u64 = ({ let _d = sm_count; if _d == 0u64 { 0u64 } else { (64u64).div_ceil(_d) } }); (if (((0u64) < (sm_count)) && ((sm_count) <= (65535u64))) { (if ((w128) < (w96)) { ((((((128u64) | (((128u64) << 16u32)))) | (((1u64) << 32u32)))) | (((w128) << 40u32))) } else { ((((96u64) | (((192u64) << 16u32)))) | (((w96) << 40u32))) }) } else { 0u64 }) }) })
 }
+
+/// Lean v3.2.0 LowRustIR: exact integer-ns Roofline lower bound max(t0 + ceil(bytes*1000/bw_mbps), t0 + ceil(flops/tc_gflops)).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn kernel_lower_bound_ns_v320_ir(bytes_moved: u64, flops: u64, bw_mbps: u64, tc_gflops: u64, fixed_launch_ns: u64) -> u64 {
+    ({ let dram_ns: u64 = (fixed_launch_ns).saturating_add(({ let _d = bw_mbps; if _d == 0u64 { 0u64 } else { ((bytes_moved).saturating_mul(1000u64)).div_ceil(_d) } })); ({ let tc_ns: u64 = (fixed_launch_ns).saturating_add(({ let _d = tc_gflops; if _d == 0u64 { 0u64 } else { (flops).div_ceil(_d) } })); ({ let _a = dram_ns; let _b = tc_ns; if _a >= _b { _a } else { _b } }) }) })
+}
+
+/// Lean v3.2.0 LowRustIR: deterministic SOL stop-certificate & bottleneck attack classifier (0..2=STOP, 3..6=ATTACK).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn eval_perf_verdict_v320_packed_ir(measured_ns: u64, lb_ns: u64, e2e_total_ns: u64, sol_thresh_bps: u64, amdahl_floor_bps: u64, grid_ctas: u64, ctas_per_sm: u64, sm_count: u64, flags: u64) -> u64 {
+    ({ let savable_ns: u64 = (measured_ns).saturating_sub(lb_ns); ({ let sol_bps: u64 = (if ((measured_ns) == (0u64)) { 10000u64 } else { ({ let _a = 10000u64; let _b = (match ((lb_ns).saturating_mul(10000u64)).checked_div(measured_ns) { Some(v) => v, None => 0u64 }); if _a <= _b { _a } else { _b } }) }); ({ let e2e_bps: u64 = (if ((e2e_total_ns) == (0u64)) { 0u64 } else { ({ let _a = 10000u64; let _b = (match ((savable_ns).saturating_mul(10000u64)).checked_div(e2e_total_ns) { Some(v) => v, None => 0u64 }); if _a <= _b { _a } else { _b } }) }); ({ let cap: u64 = (ctas_per_sm).saturating_mul(sm_count); ({ let waves: u64 = (if ((cap) == (0u64)) { 0u64 } else { ({ let _a = 255u64; let _b = ({ let _d = cap; if _d == 0u64 { 0u64 } else { (grid_ctas).div_ceil(_d) } }); if _a <= _b { _a } else { _b } }) }); ({ let denom: u64 = (waves).saturating_mul(cap); ({ let wave_eff_bps: u64 = (if ((denom) == (0u64)) { 10000u64 } else { ({ let _a = 10000u64; let _b = (match ((grid_ctas).saturating_mul(10000u64)).checked_div(denom) { Some(v) => v, None => 0u64 }); if _a <= _b { _a } else { _b } }) }); ({ let wave_eff_pct: u64 = (match (wave_eff_bps).checked_div(100u64) { Some(v) => v, None => 0u64 }); ({ let raw_attack: u64 = (if (((1u64) < (waves)) && ((wave_eff_bps) < (8500u64))) { 3u64 } else { (if ((((flags) & (2u64))) != (0u64)) { 4u64 } else { (if ((((flags) & (1u64))) != (0u64)) { 5u64 } else { 6u64 }) }) }); ({ let retracted_mask: u64 = ((flags) >> 8u32); ({ let attack_mask: u64 = ({ let _s = raw_attack; if _s < 64u64 { (1u64) << (_s as u32) } else { 0u64 } }); ({ let verdict_code: u64 = (if ((sol_thresh_bps) <= (sol_bps)) { 0u64 } else { (if ((e2e_bps) < (amdahl_floor_bps)) { 1u64 } else { (if ((((retracted_mask) & (attack_mask))) != (0u64)) { 2u64 } else { raw_attack }) }) }); ({ let stop_flag: u64 = (if ((verdict_code) <= (2u64)) { 1u64 } else { 0u64 }); ((((((((((verdict_code) | (((sol_bps) << 8u32)))) | (((e2e_bps) << 24u32)))) | (((waves) << 40u32)))) | (((stop_flag) << 48u32)))) | (((wave_eff_pct) << 56u32))) }) }) }) }) }) }) }) }) }) }) }) }) })
+}
+
+/// Lean v3.2.0 LowRustIR (SOL-map SM120 carveout-cliff elimination): dispatches B=1 Zero-SMEM (kid=1), B<=8 BN32+db on <96 SMs (kid=2), and B<=8 BN64+db on >=96 SMs (kid=3).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn plan_q4_bq_multi4_v320_packed_ir(tot_rows: u64, cols: u64, b: u64, xq_non_null: u64, fmt: u64, rows_aligned8: u64, sm_count: u64) -> u64 {
+    ({ let gx16: u64 = ({ let _d = 16u64; if _d == 0u64 { 0u64 } else { (tot_rows).div_ceil(_d) } }); ({ let gx32: u64 = ({ let _d = 32u64; if _d == 0u64 { 0u64 } else { (tot_rows).div_ceil(_d) } }); ({ let gx64: u64 = ({ let _d = 64u64; if _d == 0u64 { 0u64 } else { (tot_rows).div_ceil(_d) } }); (if (((0u64) < (tot_rows)) && (((cols) == (2048u64)) && ((fmt) != (3u64)))) { (if ((b) == (1u64)) { (if ((gx16) <= (65535u64)) { ((((gx16) | (((256u64) << 16u32)))) | (((1u64) << 32u32))) } else { 0u64 }) } else { (if (((xq_non_null) != (0u64)) && (((2u64) <= (b)) && (((b) <= (8u64)) && ((rows_aligned8) != (0u64))))) { (if ((sm_count) < (96u64)) { (if ((gx32) <= (65535u64)) { ((((gx32) | (((128u64) << 16u32)))) | (((2u64) << 32u32))) } else { 0u64 }) } else { (if ((gx64) <= (65535u64)) { ((((gx64) | (((256u64) << 16u32)))) | (((3u64) << 32u32))) } else { 0u64 }) }) } else { 0u64 }) }) } else { 0u64 }) }) }) })
+}

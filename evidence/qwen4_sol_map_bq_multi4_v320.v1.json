@@ -1,0 +1,100 @@
+{
+  "schema": "leansonic.evidence.v1",
+  "evidence_id": "ev_sol_map_qwen4_bq_multi4_v320_dual_blackwell_20261215",
+  "release": "v3.2.0",
+  "date_utc": "2026-12-15",
+  "methodology": "Lean 4 Core/PerfBound.lean -> cuda_next.py v0.4.0 sol-map -> Dual-Blackwell Cold-L2 shootout -> LowRustIR + Layer 1 C-FFI dispatch -> N=5 Interleaved ABBA -> post-opt SOL certification",
+  "model": "Qwen4-35B-A3B (Official NVFP4, PresetB-Q6Q8, 40/40 VRAM)",
+  "retracted_auto_skipped": [
+    {
+      "kernel": "q4_pf_fp8_streamk_gemm",
+      "verdict": "STOP_RETRACTED_CLASS",
+      "hypothesis_id": "hyp_qwen4_fp8_streamk_occupancy_lift_v310",
+      "reason": "Auto-locked by Lean SSOT perf_laws.ssot.json; zero wasted trials."
+    }
+  ],
+  "cold_l2_shootout_12288x2048_q6": {
+    "rtx_pro_5000_72gb_cc120": {
+      "target_a_b1_baseline_us": 26.30,
+      "target_a_b1_zero_smem_pf_us": 24.26,
+      "target_a_b1_gain_pct": 7.79,
+      "target_a_b1_affine_sol_pct": 98.4,
+      "target_a_b1_0ulp_bit_diffs": 0,
+      "target_b_b8_baseline_us": 28.35,
+      "target_b_b8_bn64_db_us": 26.62,
+      "target_b_b8_gain_pct": 6.09,
+      "target_b_b8_0ulp_bit_diffs": 0
+    },
+    "rtx_pro_4500_32gb_cc120": {
+      "target_a_b1_baseline_us": 36.54,
+      "target_a_b1_zero_smem_pf_us": 32.77,
+      "target_a_b1_gain_pct": 10.33,
+      "target_a_b1_affine_sol_pct": 99.6,
+      "target_a_b1_0ulp_bit_diffs": 0,
+      "target_b_b8_baseline_us": 44.74,
+      "target_b_b8_bn32_db_us": 38.59,
+      "target_b_b8_gain_pct": 13.73,
+      "target_b_b8_0ulp_bit_diffs": 0
+    }
+  },
+  "e2e_interleaved_abba_n5": {
+    "rtx_pro_5000_72gb_solo_nvfp4_kv": {
+      "baseline_tok_s": 298.08,
+      "candidate_tok_s": 306.35,
+      "gain_pct": 2.78,
+      "wins": 5,
+      "rounds": 5,
+      "kernel_before_us_per_call": 19.64,
+      "kernel_after_us_per_call": 17.33,
+      "kernel_gain_pct": 11.76,
+      "smem_before_bytes": 16896,
+      "smem_after_bytes": 2112,
+      "l1_before_kib": 28,
+      "l1_after_kib": 112,
+      "sustained_d2d_sol_after_pct": 94.75,
+      "post_opt_verdict": "STOP_CERTIFIED_SOL_SATURATED",
+      "tokens_sha256_prefix": "9b3d25ab3f39e7b0",
+      "final_logits_sha256_prefix": "a71e9e0c3f398f86",
+      "zero_ulp_exact": true
+    },
+    "rtx_pro_4500_32gb_solo_nvfp4_kv": {
+      "baseline_tok_s": 236.38,
+      "candidate_tok_s": 241.80,
+      "gain_pct": 2.30,
+      "wins": 5,
+      "rounds": 5,
+      "tokens_sha256_prefix": "9b3d25ab3f39e7b0",
+      "final_logits_sha256_prefix": "a71e9e0c3f398f86",
+      "zero_ulp_exact": true
+    },
+    "rtx_pro_4500_32gb_dflash2_int8_kv": {
+      "baseline_tok_s": 422.70,
+      "candidate_tok_s": 424.70,
+      "gain_pct": 0.47,
+      "wins": 5,
+      "rounds": 5,
+      "kernel_dispatched": "q4_vf_bq_gemm_multi4_tc_bn32_b8",
+      "tokens_sha256_prefix": "86116c29d5dc3893",
+      "final_logits_sha256_prefix": "acb43bc3daaab7ed",
+      "zero_ulp_exact": true
+    },
+    "rtx_pro_5000_72gb_dflash2_int8_kv": {
+      "baseline_tok_s": 538.65,
+      "candidate_tok_s": 538.85,
+      "gain_pct": 0.04,
+      "wins": 3,
+      "rounds": 5,
+      "kernel_dispatched": "q4_vf_bq_gemm_multi4_tc_b8",
+      "tokens_sha256_prefix": "86116c29d5dc3893",
+      "final_logits_sha256_prefix": "acb43bc3daaab7ed",
+      "zero_ulp_exact": true
+    }
+  },
+  "safety_verification": {
+    "extra_device_bytes": 0,
+    "ptx_map_audit_sm120a": "PASS",
+    "ptx_map_audit_sm121a": "PASS",
+    "compute_sanitizer_memcheck_padding_65536_errors": 0,
+    "compute_sanitizer_synccheck_errors": 0
+  }
+}

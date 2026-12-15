@@ -56,6 +56,7 @@ import LeanSonic.Core.HardwareAxioms
 import LeanSonic.Core.MathAndIsa
 import LeanSonic.Core.Hypotheses
 import LeanSonic.Core.LowRustIR
+import LeanSonic.Core.PerfBound
 import LeanSonic.Core.PlanIR
 import LeanSonic.Policy.ModelAndServingPolicy
 import LeanSonic.Proofs.V3Foundation
