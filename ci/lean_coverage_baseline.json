@@ -2,154 +2,154 @@
   "schema_version": 1,
   "status": "PASS",
   "repo_name": "LeanSonic",
-  "files_scanned": 195,
+  "files_scanned": 202,
   "go_parser": "none",
   "lean_spec": {
-    "lean_files": 47,
-    "theorems_indexed": 1085,
-    "ssot_exported_symbols": 128,
+    "lean_files": 56,
+    "theorems_indexed": 1255,
+    "ssot_exported_symbols": 199,
     "extracted_model_defs": 0
   },
   "overall": {
     "constants": {
-      "total": 994,
-      "ssot_generated": 95,
-      "ssot_referenced": 5,
+      "total": 1046,
+      "ssot_generated": 126,
+      "ssot_referenced": 6,
       "theorem_anchored": 5,
-      "unverified": 889,
-      "ssot_pct": 10.06,
-      "verified_pct": 10.56
+      "unverified": 909,
+      "ssot_pct": 12.62,
+      "verified_pct": 13.1
     },
     "functions": {
-      "total": 3267,
-      "l1_generated_or_extracted": 64,
-      "l2_ssot_wired": 112,
-      "l3_theorem_anchored": 68,
-      "unverified": 3023,
-      "ssot_wired_pct": 5.39,
-      "verified_pct": 7.47,
-      "loc_total": 146625,
-      "ssot_wired_loc_pct": 10.66,
-      "verified_loc_pct": 11.75
+      "total": 3519,
+      "l1_generated_or_extracted": 104,
+      "l2_ssot_wired": 175,
+      "l3_theorem_anchored": 71,
+      "unverified": 3169,
+      "ssot_wired_pct": 7.93,
+      "verified_pct": 9.95,
+      "loc_total": 153189,
+      "ssot_wired_loc_pct": 13.22,
+      "verified_loc_pct": 14.36
     },
     "decisions": {
-      "total": 12518,
-      "lean_guarded": 193,
-      "theorem_anchored": 190,
-      "unverified": 12135,
-      "lean_guarded_pct": 1.54,
-      "verified_pct": 3.06,
-      "unverified_magic_literals": 3626,
+      "total": 13324,
+      "lean_guarded": 356,
+      "theorem_anchored": 240,
+      "unverified": 12728,
+      "lean_guarded_pct": 2.67,
+      "verified_pct": 4.47,
+      "unverified_magic_literals": 3735,
       "branches": {
-        "total": 9287,
-        "lean_guarded": 140,
-        "theorem_anchored": 148,
-        "unverified": 8999,
-        "lean_guarded_pct": 1.51,
-        "verified_pct": 3.1
+        "total": 9956,
+        "lean_guarded": 302,
+        "theorem_anchored": 186,
+        "unverified": 9468,
+        "lean_guarded_pct": 3.03,
+        "verified_pct": 4.9
       },
       "loops": {
-        "total": 3231,
-        "lean_guarded": 53,
-        "theorem_anchored": 42,
-        "unverified": 3136,
-        "lean_guarded_pct": 1.64,
-        "verified_pct": 2.94
+        "total": 3368,
+        "lean_guarded": 54,
+        "theorem_anchored": 54,
+        "unverified": 3260,
+        "lean_guarded_pct": 1.6,
+        "verified_pct": 3.21
       }
     }
   },
   "critical_domain": {
     "constants": {
-      "total": 94,
-      "ssot_generated": 85,
-      "ssot_referenced": 2,
+      "total": 125,
+      "ssot_generated": 116,
+      "ssot_referenced": 3,
       "theorem_anchored": 0,
-      "unverified": 7,
-      "ssot_pct": 92.55,
-      "verified_pct": 92.55
+      "unverified": 6,
+      "ssot_pct": 95.2,
+      "verified_pct": 95.2
     },
     "functions": {
-      "total": 80,
-      "l1_generated_or_extracted": 20,
-      "l2_ssot_wired": 2,
-      "l3_theorem_anchored": 4,
-      "unverified": 54,
-      "ssot_wired_pct": 27.5,
-      "verified_pct": 32.5,
-      "loc_total": 1637,
-      "ssot_wired_loc_pct": 23.89,
-      "verified_loc_pct": 33.17
+      "total": 128,
+      "l1_generated_or_extracted": 60,
+      "l2_ssot_wired": 12,
+      "l3_theorem_anchored": 3,
+      "unverified": 53,
+      "ssot_wired_pct": 56.25,
+      "verified_pct": 58.59,
+      "loc_total": 1881,
+      "ssot_wired_loc_pct": 43.12,
+      "verified_loc_pct": 45.77
     },
     "decisions": {
-      "total": 217,
-      "lean_guarded": 32,
-      "theorem_anchored": 25,
-      "unverified": 160,
-      "lean_guarded_pct": 14.75,
-      "verified_pct": 26.27,
-      "unverified_magic_literals": 22,
+      "total": 370,
+      "lean_guarded": 192,
+      "theorem_anchored": 29,
+      "unverified": 149,
+      "lean_guarded_pct": 51.89,
+      "verified_pct": 59.73,
+      "unverified_magic_literals": 21,
       "branches": {
-        "total": 161,
-        "lean_guarded": 30,
-        "theorem_anchored": 18,
-        "unverified": 113,
-        "lean_guarded_pct": 18.63,
-        "verified_pct": 29.81
+        "total": 313,
+        "lean_guarded": 189,
+        "theorem_anchored": 21,
+        "unverified": 103,
+        "lean_guarded_pct": 60.38,
+        "verified_pct": 67.09
       },
       "loops": {
-        "total": 56,
-        "lean_guarded": 2,
-        "theorem_anchored": 7,
-        "unverified": 47,
-        "lean_guarded_pct": 3.57,
-        "verified_pct": 16.07
+        "total": 57,
+        "lean_guarded": 3,
+        "theorem_anchored": 8,
+        "unverified": 46,
+        "lean_guarded_pct": 5.26,
+        "verified_pct": 19.3
       }
     }
   },
   "by_language": {
     "cuda": {
       "constants": {
-        "total": 282,
+        "total": 284,
         "ssot_generated": 31,
         "ssot_referenced": 1,
         "theorem_anchored": 0,
-        "unverified": 250,
-        "ssot_pct": 11.35,
-        "verified_pct": 11.35
+        "unverified": 252,
+        "ssot_pct": 11.27,
+        "verified_pct": 11.27
       },
       "functions": {
-        "total": 560,
+        "total": 561,
         "l1_generated_or_extracted": 0,
         "l2_ssot_wired": 2,
         "l3_theorem_anchored": 5,
-        "unverified": 553,
+        "unverified": 554,
         "ssot_wired_pct": 0.36,
         "verified_pct": 1.25,
-        "loc_total": 21242,
-        "ssot_wired_loc_pct": 2.66,
-        "verified_loc_pct": 3.14
+        "loc_total": 21359,
+        "ssot_wired_loc_pct": 2.64,
+        "verified_loc_pct": 3.13
       },
       "decisions": {
-        "total": 2148,
+        "total": 2161,
         "lean_guarded": 0,
         "theorem_anchored": 14,
-        "unverified": 2134,
+        "unverified": 2147,
         "lean_guarded_pct": 0.0,
         "verified_pct": 0.65,
-        "unverified_magic_literals": 1118,
+        "unverified_magic_literals": 1125,
         "branches": {
-          "total": 1224,
+          "total": 1235,
           "lean_guarded": 0,
           "theorem_anchored": 10,
-          "unverified": 1214,
+          "unverified": 1225,
           "lean_guarded_pct": 0.0,
-          "verified_pct": 0.82
+          "verified_pct": 0.81
         },
         "loops": {
-          "total": 924,
+          "total": 926,
           "lean_guarded": 0,
           "theorem_anchored": 4,
-          "unverified": 920,
+          "unverified": 922,
           "lean_guarded_pct": 0.0,
           "verified_pct": 0.43
         }
@@ -157,49 +157,49 @@
     },
     "rust": {
       "constants": {
-        "total": 712,
-        "ssot_generated": 64,
-        "ssot_referenced": 4,
+        "total": 762,
+        "ssot_generated": 95,
+        "ssot_referenced": 5,
         "theorem_anchored": 5,
-        "unverified": 639,
-        "ssot_pct": 9.55,
-        "verified_pct": 10.25
+        "unverified": 657,
+        "ssot_pct": 13.12,
+        "verified_pct": 13.78
       },
       "functions": {
-        "total": 2707,
-        "l1_generated_or_extracted": 64,
-        "l2_ssot_wired": 110,
-        "l3_theorem_anchored": 63,
-        "unverified": 2470,
-        "ssot_wired_pct": 6.43,
-        "verified_pct": 8.76,
-        "loc_total": 125383,
-        "ssot_wired_loc_pct": 12.02,
-        "verified_loc_pct": 13.21
+        "total": 2958,
+        "l1_generated_or_extracted": 104,
+        "l2_ssot_wired": 173,
+        "l3_theorem_anchored": 66,
+        "unverified": 2615,
+        "ssot_wired_pct": 9.36,
+        "verified_pct": 11.6,
+        "loc_total": 131830,
+        "ssot_wired_loc_pct": 14.93,
+        "verified_loc_pct": 16.18
       },
       "decisions": {
-        "total": 10370,
-        "lean_guarded": 193,
-        "theorem_anchored": 176,
-        "unverified": 10001,
-        "lean_guarded_pct": 1.86,
-        "verified_pct": 3.56,
-        "unverified_magic_literals": 2508,
+        "total": 11163,
+        "lean_guarded": 356,
+        "theorem_anchored": 226,
+        "unverified": 10581,
+        "lean_guarded_pct": 3.19,
+        "verified_pct": 5.21,
+        "unverified_magic_literals": 2610,
         "branches": {
-          "total": 8063,
-          "lean_guarded": 140,
-          "theorem_anchored": 138,
-          "unverified": 7785,
-          "lean_guarded_pct": 1.74,
-          "verified_pct": 3.45
+          "total": 8721,
+          "lean_guarded": 302,
+          "theorem_anchored": 176,
+          "unverified": 8243,
+          "lean_guarded_pct": 3.46,
+          "verified_pct": 5.48
         },
         "loops": {
-          "total": 2307,
-          "lean_guarded": 53,
-          "theorem_anchored": 38,
-          "unverified": 2216,
-          "lean_guarded_pct": 2.3,
-          "verified_pct": 3.94
+          "total": 2442,
+          "lean_guarded": 54,
+          "theorem_anchored": 50,
+          "unverified": 2338,
+          "lean_guarded_pct": 2.21,
+          "verified_pct": 4.26
         }
       }
     }
@@ -208,18 +208,26 @@
     {
       "file": "crates/leansonic-core/src/qwen4_mtp.rs",
       "unv_consts": 3,
-      "unv_funcs": 41,
-      "unv_decisions": 547,
-      "unv_loops": 64,
-      "magic_literals": 77
+      "unv_funcs": 52,
+      "unv_decisions": 599,
+      "unv_loops": 70,
+      "magic_literals": 80
     },
     {
       "file": "crates/leansonic-cli/src/main.rs",
       "unv_consts": 0,
       "unv_funcs": 34,
-      "unv_decisions": 423,
+      "unv_decisions": 426,
       "unv_loops": 37,
-      "magic_literals": 97
+      "magic_literals": 103
+    },
+    {
+      "file": "crates/leansonic-core/src/serving/mod.rs",
+      "unv_consts": 2,
+      "unv_funcs": 85,
+      "unv_decisions": 299,
+      "unv_loops": 62,
+      "magic_literals": 110
     },
     {
       "file": "crates/leansonic-core/src/cuda_ffi.rs",
@@ -241,9 +249,17 @@
       "file": "crates/leansonic-core/src/qwen_bpe.rs",
       "unv_consts": 21,
       "unv_funcs": 63,
-      "unv_decisions": 229,
-      "unv_loops": 63,
+      "unv_decisions": 231,
+      "unv_loops": 65,
       "magic_literals": 55
+    },
+    {
+      "file": "crates/leansonic-core/src/qwen4_dflash2.rs",
+      "unv_consts": 29,
+      "unv_funcs": 73,
+      "unv_decisions": 196,
+      "unv_loops": 41,
+      "magic_literals": 30
     },
     {
       "file": "kernels/include/ink2/04_prefill_tc_and_conv.cuh",
@@ -252,14 +268,6 @@
       "unv_decisions": 261,
       "unv_loops": 117,
       "magic_literals": 143
-    },
-    {
-      "file": "crates/leansonic-core/src/qwen4_dflash2.rs",
-      "unv_consts": 28,
-      "unv_funcs": 73,
-      "unv_decisions": 193,
-      "unv_loops": 41,
-      "magic_literals": 30
     },
     {
       "file": "kernels/include/qwen4/08_prefill_28k_w8a8_w4a4.cuh",
@@ -276,14 +284,6 @@
       "unv_decisions": 262,
       "unv_loops": 120,
       "magic_literals": 106
-    },
-    {
-      "file": "crates/leansonic-core/src/sticky_slot.rs",
-      "unv_consts": 15,
-      "unv_funcs": 97,
-      "unv_decisions": 180,
-      "unv_loops": 25,
-      "magic_literals": 12
     }
   ],
   "evaluated_scope": "critical_domain",
@@ -701,6 +701,16 @@
       "generated_rule": "**/generated_*.rs"
     },
     {
+      "path": "crates/leansonic-core/src/generated_low_ir.rs",
+      "scanned": true,
+      "critical": true,
+      "generated": true,
+      "generated_by_header": true,
+      "exclude_rule": null,
+      "critical_rule": "crates/leansonic-core/src/generated_*.rs",
+      "generated_rule": "**/generated_*.rs"
+    },
+    {
       "path": "crates/leansonic-core/src/generated_non_interference.rs",
       "scanned": true,
       "critical": true,
@@ -1071,6 +1081,16 @@
       "generated_rule": null
     },
     {
+      "path": "crates/leansonic-core/src/plan_executor.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
       "path": "crates/leansonic-core/src/ple_quant.rs",
       "scanned": true,
       "critical": false,
@@ -1381,6 +1401,16 @@
       "generated_rule": null
     },
     {
+      "path": "crates/leansonic-core/src/qwen4_gpu/bcast_884.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
       "path": "crates/leansonic-core/src/qwen4_gpu/bevy_scheduler.rs",
       "scanned": true,
       "critical": false,
@@ -1512,6 +1542,16 @@
     },
     {
       "path": "crates/leansonic-core/src/qwen4_gpu/ragged_prefill.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-core/src/qwen4_gpu/slot_masks_897.rs",
       "scanned": true,
       "critical": false,
       "generated": false,
@@ -1781,6 +1821,16 @@
       "generated_rule": null
     },
     {
+      "path": "crates/leansonic-core/tests/guided_spec_gpu_942.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
       "path": "crates/leansonic-core/tests/hygiene_gate.rs",
       "scanned": true,
       "critical": false,
@@ -1882,6 +1932,26 @@
     },
     {
       "path": "crates/leansonic-core/tests/vram_admission_wiring.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-lean-ffi/build.rs",
+      "scanned": true,
+      "critical": false,
+      "generated": false,
+      "generated_by_header": false,
+      "exclude_rule": null,
+      "critical_rule": null,
+      "generated_rule": null
+    },
+    {
+      "path": "crates/leansonic-lean-ffi/src/lib.rs",
       "scanned": true,
       "critical": false,
       "generated": false,

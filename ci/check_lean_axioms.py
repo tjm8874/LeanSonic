@@ -34,6 +34,9 @@ import tempfile
 FORBIDDEN_TOKENS = re.compile(
     r"\b(sorry|admit|axiom|unsafe|implemented_by|extern|native_decide)\b"
 )
+KERNEL_BYPASS_RE = re.compile(
+    r"\bset_option\s+(?:«?debug»?\.)?«?(?:skipKernelTC|skipKernelTypeCheck)\b"
+)
 
 # Standard Lean 4 foundational kernel axioms ONLY.
 # Explicitly blocks `sorryAx`, `Lean.ofReduceBool` (`native_decide`), `Lean.trustCompiler`,
@@ -122,6 +125,8 @@ def audit_source_text(label: str, src: str) -> list[str]:
     cleaned = strip_lean_comments(src)
     for match in FORBIDDEN_TOKENS.finditer(cleaned):
         errors.append(f"{label}: forbidden keyword `{match.group(1)}` detected")
+    for match in KERNEL_BYPASS_RE.finditer(cleaned):
+        errors.append(f"{label}: forbidden kernel bypass `{match.group(0)}` detected")
     return errors
 
 
@@ -152,20 +157,80 @@ def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def build_locks_payload(
+    observed_types: dict[str, str],
+    observed_closures: dict[str, str],
+) -> dict:
+    locks = []
+    for name in sorted(observed_types.keys()):
+        locks.append(
+            {
+                "theorem": name,
+                "statement_sha256": sha256_text(observed_types[name]),
+                "closure_sha256": observed_closures[name],
+            }
+        )
+    return {
+        "schema_version": "theorem_locks.v1",
+        "locks": locks,
+    }
+
+
+def _parse_expected_locks(raw_locks: dict) -> tuple[dict[str, tuple[str, str]], list[str]]:
+    errors: list[str] = []
+    parsed: dict[str, tuple[str, str]] = {}
+    if not isinstance(raw_locks, dict) or raw_locks.get("schema_version") != "theorem_locks.v1":
+        return ({}, ["spec/theorem_locks.json must use schema_version `theorem_locks.v1` with closure_sha256"])
+    entries = raw_locks.get("locks")
+    if not isinstance(entries, list) or not entries:
+        return ({}, ["spec/theorem_locks.json `locks` array is missing or empty"])
+    for entry in entries:
+        if not isinstance(entry, dict):
+            errors.append("Invalid non-object entry in spec/theorem_locks.json")
+            continue
+        name = entry.get("theorem")
+        stmt_sha = entry.get("statement_sha256")
+        clos_sha = entry.get("closure_sha256")
+        if not isinstance(name, str) or not name:
+            errors.append("Invalid theorem name in spec/theorem_locks.json")
+            continue
+        if name in parsed:
+            errors.append(f"Duplicate theorem lock entry: {name}")
+            continue
+        if not isinstance(stmt_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", stmt_sha):
+            errors.append(f"Invalid statement_sha256 for {name}")
+            continue
+        if not isinstance(clos_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", clos_sha):
+            errors.append(f"Missing or invalid closure_sha256 for {name}")
+            continue
+        parsed[name] = (stmt_sha, clos_sha)
+    return (parsed, errors)
+
+
 def verify_theorem_locks(
     observed_types: dict[str, str],
-    expected_locks: dict[str, str],
+    observed_closures: dict[str, str],
+    raw_expected_locks: dict,
 ) -> list[str]:
-    errors: list[str] = []
-    for name, expected_sha in sorted(expected_locks.items()):
+    expected_locks, errors = _parse_expected_locks(raw_expected_locks)
+    if errors:
+        return errors
+    for name, (expected_stmt_sha, expected_clos_sha) in sorted(expected_locks.items()):
         if name not in observed_types:
             errors.append(f"Locked theorem missing from Lean environment: {name}")
             continue
-        actual_sha = sha256_text(observed_types[name])
-        if actual_sha != expected_sha:
+        actual_stmt_sha = sha256_text(observed_types[name])
+        if actual_stmt_sha != expected_stmt_sha:
             errors.append(
                 f"Locked theorem statement changed: {name} "
-                f"(expected {expected_sha[:16]}..., got {actual_sha[:16]}...)"
+                f"(expected {expected_stmt_sha[:16]}..., got {actual_stmt_sha[:16]}...)"
+            )
+            continue
+        actual_clos_sha = observed_closures.get(name, "")
+        if actual_clos_sha != expected_clos_sha:
+            errors.append(
+                f"Locked theorem definition closure changed: {name} "
+                f"(expected {expected_clos_sha[:16]}..., got {actual_clos_sha[:16]}...)"
             )
     extra = sorted(set(observed_types.keys()) - set(expected_locks.keys()))
     if extra:
@@ -195,14 +260,14 @@ def extract_emitted_constants(repo_root: pathlib.Path) -> tuple[list[str], list[
 
 def audit_kernel_axioms(
     spec_dir: pathlib.Path,
-) -> tuple[list[str], int, int, int, dict[str, str]]:
+) -> tuple[list[str], int, int, int, dict[str, str], dict[str, str]]:
     """Audit EVERY declaration across all project modules via Lean 4 kernel.
 
-    Returns (errors, audited_modules, audited_theorems, emit_kernel_theorems, lock_expr_map).
+    Returns (errors, audited_modules, audited_theorems, emit_kernel_theorems, lock_expr_map, lock_closure_map).
     """
     modules = discover_project_modules(spec_dir)
     if not modules:
-        return (["No LeanSonic modules found under spec/"], 0, 0, 0, {})
+        return (["No LeanSonic modules found under spec/"], 0, 0, 0, {}, {})
 
     imports = ["import Lean"] + [f"import {m}" for m in modules]
     allowed_lean = ", ".join(f"`{ax}" for ax in sorted(ALLOWED_KERNEL_AXIOMS))
@@ -211,16 +276,29 @@ def audit_kernel_axioms(
     probe_code = "\n".join(imports) + f"""
 
 open Lean in
+private partial def lockExpr : Expr → Json
+  | .app f x => .arr #["app", lockExpr f, lockExpr x]
+  | .lam _ t e b => .arr #["lam", toJson (reprStr b), lockExpr t, lockExpr e]
+  | .forallE _ t e b => .arr #["all", toJson (reprStr b), lockExpr t, lockExpr e]
+  | .letE _ t v e d => .arr #["let", lockExpr t, lockExpr v, lockExpr e, toJson d]
+  | .proj n i e => .arr #["proj", toJson n.toString, toJson i, lockExpr e]
+  | .mdata _ e => lockExpr e
+  | e => .arr #["atom", toJson (reprStr e)]
+
+open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
   let allowed : Array Name := #[{allowed_lean}]
   let required : Array Name := #[{required_lean}]
   let mut projectModIdxs : Array Nat := #[]
+  let mut owned : NameSet := {{}}
   let modNames := env.header.moduleNames
   for i in [:modNames.size] do
     let m := modNames[i]!
     if m == `LeanSonic || m.getRoot == `LeanSonic then
       projectModIdxs := projectModIdxs.push i
+      for cn in env.header.moduleData[i]!.constNames do
+        owned := owned.insert cn
   let mut violations : Nat := 0
   let parseDotted (s : String) : Name :=
     (s.splitOn ".").foldl (fun acc part => Name.str acc part) Name.anonymous
@@ -238,6 +316,7 @@ open Lean in
       violations := violations + 1
   let mut audited : Nat := 0
   let mut emitKernelCount : Nat := 0
+  let mut lockedNames : Array Name := #[]
   for (declName, info) in env.constants.map₁.toList do
     let inProject :=
       match env.getModuleIdxFor? declName with
@@ -283,13 +362,74 @@ open Lean in
           if !allowed.contains ax then
             IO.println s!"[VIOLATION] {{declName}} : {{ax}}"
             violations := violations + 1
-        let isEmitKernel := declName.toString.startsWith "LeanSonic.Generated.EmitKernel.emit_"
+        let declStr := declName.toString
+        let isEmitKernel := declStr.startsWith "LeanSonic.Generated.EmitKernel.emit_"
+        let isCompilerSynthThm : Bool :=
+          let parts := declStr.splitOn "."
+          let hasInternalPart := parts.any fun p =>
+            p.startsWith "_" || p.startsWith "eq_" || p.startsWith "match_" ||
+            p.startsWith "proof_" || p == "induct" || p == "fun_cases" ||
+            p == "brecOn" || p == "below" || p == "ibelow" || p == "recOn" ||
+            p == "casesOn" || p == "noConfusion" || p == "noConfusionType" ||
+            p == "inj" || p == "injEq" || p == "sizeOf_spec" || p == "ofNat_ctorIdx"
+          hasInternalPart || declStr.endsWith ".eq_def"
+        let isV3TrustCore :=
+          !isCompilerSynthThm && (
+            declStr.startsWith "LeanSonic.Core." ||
+            declStr.startsWith "LeanSonic.Policy." ||
+            declStr.startsWith "LeanSonic.Proofs.V3Foundation."
+          )
         if isEmitKernel then
           emitKernelCount := emitKernelCount + 1
-        if isEmitKernel || lockTargets.contains declName then
+        if isEmitKernel || isV3TrustCore || lockTargets.contains declName then
           let reprStr := (toString (repr thmVal.type)).replace "\\n" " "
           IO.println s!"[LOCK] {{declName}} ||| {{reprStr}}"
+          lockedNames := lockedNames.push declName
       | _ => pure ()
+  -- Transitive definition closure lock (#933 / upstream PR #54):
+  -- Emit each reachable project-owned declaration once (no proof terms or source positions)
+  -- and emit each locked theorem's reachable dependency list.
+  let mut emittedDecls : NameSet := {{}}
+  for rootName in lockedNames do
+    let mut todo : Array Name := #[rootName]
+    let mut seen : NameSet := {{}}
+    let mut deps : Array String := #[]
+    while !todo.isEmpty do
+      let n := todo.back!
+      todo := todo.pop
+      if seen.contains n || !owned.contains n then continue
+      seen := seen.insert n
+      deps := deps.push n.toString
+      let some c := env.find? n | continue
+      todo := todo ++ c.type.getUsedConstants
+      let mut nextUsed : Array Name := #[]
+      let payload : Json ← match c with
+        | .defnInfo d =>
+          nextUsed := d.value.getUsedConstants
+          pure (Json.arr #["def", lockExpr d.value])
+        | .inductInfo d =>
+          nextUsed := d.ctors.toArray ++ d.all.toArray
+          pure (Json.arr #["ind", toJson (d.ctors.map Name.toString), toJson d.numParams])
+        | .ctorInfo d => pure (Json.arr #["ctor", toJson d.cidx])
+        | .thmInfo _ => pure (Json.str "theorem")
+        | .recInfo d =>
+          let mut rules : Array Json := #[]
+          for rule in d.rules do
+            nextUsed := nextUsed ++ rule.rhs.getUsedConstants
+            rules := rules.push (lockExpr rule.rhs)
+          pure (Json.arr #["rec", Json.arr rules])
+        | .quotInfo _ => pure (Json.str "quot")
+        | _ =>
+          IO.println s!"[VIOLATION_ATTR] {{n}} : unsupported_closure_dep"
+          violations := violations + 1
+          pure (Json.str "unsupported")
+      todo := todo ++ nextUsed
+      if !emittedDecls.contains n then
+        emittedDecls := emittedDecls.insert n
+        let rowJson := (Json.arr #[lockExpr c.type, payload]).compress
+        IO.println s!"[DECL] {{n}} ||| {{rowJson}}"
+    let depList := (Json.arr (deps.map toJson)).compress
+    IO.println s!"[DEPS] {{rootName}} ||| {{depList}}"
   IO.println s!"[SUMMARY] modules={{projectModIdxs.size}} theorems={{audited}} emit_kernel={{emitKernelCount}} violations={{violations}}"
 """
 
@@ -309,7 +449,7 @@ open Lean in
         tmp_path.unlink(missing_ok=True)
 
     if proc.returncode != 0:
-        return ([f"`lake env lean` failed:\n{proc.stdout}\n{proc.stderr}"], 0, 0, 0, {})
+        return ([f"`lake env lean` failed:\n{proc.stdout}\n{proc.stderr}"], 0, 0, 0, {}, {})
 
     errors: list[str] = []
     audited_modules = 0
@@ -317,6 +457,8 @@ open Lean in
     emit_kernel_theorems = 0
     summary_seen = False
     lock_expr_map: dict[str, str] = {}
+    decl_json_map: dict[str, object] = {}
+    deps_map: dict[str, list[str]] = {}
 
     for raw_line in proc.stdout.splitlines():
         line = raw_line.strip()
@@ -335,6 +477,20 @@ open Lean in
             else:
                 name, expr_repr = payload.split(" ||| ", 1)
                 lock_expr_map[name.strip()] = expr_repr
+        elif line.startswith("[DECL] "):
+            payload = line[len("[DECL] ") :]
+            if " ||| " not in payload:
+                errors.append(f"Malformed [DECL] line: {line}")
+            else:
+                name, row_raw = payload.split(" ||| ", 1)
+                decl_json_map[name.strip()] = json.loads(row_raw)
+        elif line.startswith("[DEPS] "):
+            payload = line[len("[DEPS] ") :]
+            if " ||| " not in payload:
+                errors.append(f"Malformed [DEPS] line: {line}")
+            else:
+                name, dep_raw = payload.split(" ||| ", 1)
+                deps_map[name.strip()] = json.loads(dep_raw)
         elif line.startswith("[SUMMARY]"):
             summary_seen = True
             m = re.match(
@@ -353,6 +509,25 @@ open Lean in
         else:
             errors.append(f"Unexpected Lean audit output: {line}")
 
+    lock_closure_map: dict[str, str] = {}
+    for name in lock_expr_map:
+        deps = deps_map.get(name)
+        if not deps:
+            errors.append(f"Missing transitive closure dependencies for locked theorem: {name}")
+            continue
+        row: dict[str, object] = {}
+        missing_dep = False
+        for dep in deps:
+            if dep not in decl_json_map:
+                errors.append(f"Missing closure payload for declaration `{dep}` (needed by {name})")
+                missing_dep = True
+                break
+            row[dep] = decl_json_map[dep]
+        if not missing_dep:
+            lock_closure_map[name] = sha256_text(
+                json.dumps(row, sort_keys=True, separators=(",", ":"))
+            )
+
     if not summary_seen:
         errors.append("Lean full-environment audit did not emit a [SUMMARY] line")
     elif audited_theorems < len(REQUIRED_THEOREMS):
@@ -361,7 +536,14 @@ open Lean in
             f"REQUIRED_THEOREMS ({len(REQUIRED_THEOREMS)})"
         )
 
-    return (errors, audited_modules, audited_theorems, emit_kernel_theorems, lock_expr_map)
+    return (
+        errors,
+        audited_modules,
+        audited_theorems,
+        emit_kernel_theorems,
+        lock_expr_map,
+        lock_closure_map,
+    )
 
 
 def build_receipt(
@@ -393,7 +575,7 @@ def build_receipt(
 
 
 def run_self_test() -> int:
-    # 1. Lexical negative cases (#634)
+    # 1. Lexical negative cases (#634 + #933 upstream PR #54 kernel bypass)
     assert audit_source_text("clean.lean", "-- implemented_by in comment\ntheorem ok : True := trivial\n") == []
     for kw, snippet in [
         ("implemented_by", "@[implemented_by evil] def f : Nat := 1\n"),
@@ -401,21 +583,49 @@ def run_self_test() -> int:
         ("native_decide", "theorem t : 1 = 1 := by native_decide\n"),
         ("sorry", "theorem t : False := by sorry\n"),
         ("unsafe", "unsafe def bad : Nat := 0\n"),
+        ("skipKernelTC", "set_option debug.skipKernelTC true\ntheorem t : True := trivial\n"),
+        ("skipKernelTypeCheck", "set_option skipKernelTypeCheck true\ntheorem t : True := trivial\n"),
     ]:
         errs = audit_source_text(f"neg_{kw}.lean", snippet)
         assert errs, f"Negative fixture `{kw}` must fail lexical audit"
 
-    # 2. Theorem statement lock negative case (#635): weakening a theorem to `True`
+    # 2. Theorem statement & transitive closure lock negative cases (#635 + #933)
     real_expr = "Lean.Expr.app (Lean.Expr.const `Eq []) (Lean.Expr.lit 1)"
-    locks = {"LeanSonic.Proofs.demo_thm": sha256_text(real_expr)}
-    assert verify_theorem_locks({"LeanSonic.Proofs.demo_thm": real_expr}, locks) == []
+    real_clos = sha256_text('{"helper":["type","body_v1"]}')
+    locks = build_locks_payload(
+        {"LeanSonic.Proofs.demo_thm": real_expr},
+        {"LeanSonic.Proofs.demo_thm": real_clos},
+    )
+    assert (
+        verify_theorem_locks(
+            {"LeanSonic.Proofs.demo_thm": real_expr},
+            {"LeanSonic.Proofs.demo_thm": real_clos},
+            locks,
+        )
+        == []
+    )
     weakened_expr = "Lean.Expr.const `True []"
-    weak_errs = verify_theorem_locks({"LeanSonic.Proofs.demo_thm": weakened_expr}, locks)
+    weak_errs = verify_theorem_locks(
+        {"LeanSonic.Proofs.demo_thm": weakened_expr},
+        {"LeanSonic.Proofs.demo_thm": real_clos},
+        locks,
+    )
     assert weak_errs and "statement changed" in weak_errs[0], "Weakening theorem to True must fail lock check"
 
+    drifted_clos = sha256_text('{"helper":["type","body_weakened"]}')
+    clos_errs = verify_theorem_locks(
+        {"LeanSonic.Proofs.demo_thm": real_expr},
+        {"LeanSonic.Proofs.demo_thm": drifted_clos},
+        locks,
+    )
+    assert clos_errs and "closure changed" in clos_errs[0], (
+        "Mutating transitive auxiliary def must fail closure_sha256 check"
+    )
+
     print(
-        "[PASS] Gate 1 self-test: 1 clean + 5 lexical negative cases "
-        "(implemented_by/extern/native_decide/sorry/unsafe) + 1 statement-lock weakening case verified."
+        "[PASS] Gate 1 self-test: 1 clean + 7 lexical negative cases "
+        "(implemented_by/extern/native_decide/sorry/unsafe/skipKernelTC/skipKernelTypeCheck) "
+        "+ statement-lock & closure_sha256 weakening cases verified."
     )
     return 0
 
@@ -449,9 +659,14 @@ def main() -> int:
             print(f"[FAIL] {e}", file=sys.stderr)
         return 1
 
-    ax_errors, audited_modules, audited_theorems, emit_kernel_theorems, lock_expr_map = (
-        audit_kernel_axioms(spec_dir)
-    )
+    (
+        ax_errors,
+        audited_modules,
+        audited_theorems,
+        emit_kernel_theorems,
+        lock_expr_map,
+        lock_closure_map,
+    ) = audit_kernel_axioms(spec_dir)
     if ax_errors:
         for e in ax_errors:
             print(f"[FAIL] {e}", file=sys.stderr)
@@ -465,16 +680,17 @@ def main() -> int:
         )
         return 1
 
-    computed_locks = {name: sha256_text(expr) for name, expr in sorted(lock_expr_map.items())}
+    computed_locks_payload = build_locks_payload(lock_expr_map, lock_closure_map)
+    locks_count = len(computed_locks_payload["locks"])
     if args.update_locks:
-        locks_path.write_text(json.dumps(computed_locks, indent=2) + "\n", encoding="utf-8")
-        print(f"[INFO] Wrote {len(computed_locks)} theorem locks to {locks_path}")
+        locks_path.write_text(json.dumps(computed_locks_payload, indent=2) + "\n", encoding="utf-8")
+        print(f"[INFO] Wrote {locks_count} theorem locks (with closure_sha256) to {locks_path}")
     else:
         if not locks_path.is_file():
             print("[FAIL] spec/theorem_locks.json is missing (run with --update-locks).", file=sys.stderr)
             return 1
         expected_locks = json.loads(locks_path.read_text(encoding="utf-8"))
-        lock_errors = verify_theorem_locks(lock_expr_map, expected_locks)
+        lock_errors = verify_theorem_locks(lock_expr_map, lock_closure_map, expected_locks)
         if lock_errors:
             for e in lock_errors:
                 print(f"[FAIL] {e}", file=sys.stderr)
@@ -486,7 +702,7 @@ def main() -> int:
         audited_theorems,
         emit_kernel_theorems,
         locks_path,
-        len(computed_locks),
+        locks_count,
     )
     rendered_receipt = json.dumps(receipt, indent=2) + "\n"
     if args.write_receipt:
@@ -513,7 +729,7 @@ def main() -> int:
         f"[PASS] Gate 1: Audited ALL {audited_theorems} Lean 4 theorems across "
         f"{audited_modules} project modules "
         f"(0 `sorry`, 0 custom `axiom`, 0 `implemented_by`/`extern`/`unsafe`/`opaque`, "
-        f"{emit_kernel_theorems} EmitKernel theorems, {len(computed_locks)} locked statements, "
+        f"{emit_kernel_theorems} EmitKernel theorems, {locks_count} locked statements+closures, "
         f"receipt.v1.json synced)."
     )
     return 0

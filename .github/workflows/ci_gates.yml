@@ -73,6 +73,8 @@ jobs:
             crates/leansonic-core/src/generated_feature_contracts.rs \
             crates/leansonic-core/src/generated_sku_portability.rs \
             crates/leansonic-core/src/generated_non_interference.rs \
+            crates/leansonic-core/src/generated_low_ir.rs \
+            crates/leansonic-tuner/perf_laws.ssot.json \
             kernels/include/leansonic_verified.cuh \
             docs/CONFIG_REFERENCE.md \
             docs/ARCHITECTURE_AND_KERNEL_MAP.md \
@@ -111,9 +113,10 @@ jobs:
             --commit-sha "$PR_HEAD" \
             --github-step-summary
 
-      - name: "Gate 3: Workspace Tests & 48-Visit C=1 == C=64 0-ULP Parity Gate"
+      - name: "Gate 3: Workspace Tests, Lean C-FFI Parity & 48-Visit C=1 == C=64 0-ULP Parity Gate"
         run: |
           cargo test --workspace
+          cargo test -p leansonic-lean-ffi --features lean-ffi
           cargo run --release -p leansonic-cli -- info
           cargo run --release -p leansonic-cli -- schedules
           cargo run --release -p leansonic-cli -- -p "Hello Blackwell sm_120" --max-tokens 8 --json

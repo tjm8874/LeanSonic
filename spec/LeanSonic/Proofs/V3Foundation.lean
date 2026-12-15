@@ -2103,7 +2103,6 @@ def reverseCtaRowBase931 (bTokens blockIdxY : Nat) : Nat :=
        (zero duplicate writes, zero gaps, zero OOB writes under `qt < bTokens`). -/
 theorem reverse_cta_bijection_and_exact_row_coverage_931
     (bTokens y y1 y2 r1 r2 qt : Nat)
-    (_hb : 0 < bTokens)
     (hy : y < ceilDivTotal bTokens 4)
     (hqt : qt < bTokens)
     (hy1 : y1 < ceilDivTotal bTokens 4) (hr1 : r1 < 4)
