@@ -2307,6 +2307,8 @@ pub struct StreamingDiskParkStore {
     pub evictions: u64,
     pub aborts: u64,
     pub total_yields: u64,
+    /// Number of superseded entries reclaimed before LRU disk eviction (`#966`).
+    pub superseded_drops: u64,
 }
 
 impl StreamingDiskParkStore {
@@ -2340,6 +2342,7 @@ impl StreamingDiskParkStore {
             evictions: 0,
             aborts: 0,
             total_yields: 0,
+            superseded_drops: 0,
         })
     }
 
@@ -2455,14 +2458,64 @@ impl StreamingDiskParkStore {
         self.budget.can_admit_new_write(needed_bytes)
     }
 
+    /// Reclaims existing committed disk snapshots superseded by `(incoming_key, incoming_tokens, incoming_checkpoints)`
+    /// via Lean 4 SSOT `is_superseded_tail_snapshot_966_ir` (`#966`), unlinking `.evict.bin` and
+    /// updating `budget.total_disk_bytes`. Refuses to delete while `open_read_retained_bytes > 0`
+    /// or `queued_write_bytes > 0` (fail-closed active-transfer guard).
+    pub fn drop_superseded(
+        &mut self,
+        incoming_key: &crate::sticky_slot::PromptParkKey,
+        incoming_tokens: &[u32],
+        incoming_checkpoints: &[usize],
+    ) -> usize {
+        if self.budget.open_read_retained_bytes > 0 || self.budget.queued_write_bytes > 0 {
+            return 0;
+        }
+        let mut dropped = 0usize;
+        let mut idx = 0usize;
+        while idx < self.entries.len() {
+            let lcp = crate::sticky_slot::lcp_len(&self.entries[idx].tokens, incoming_tokens);
+            let shared_ckpt = incoming_checkpoints
+                .iter()
+                .copied()
+                .filter(|&p| p > 0 && p <= lcp)
+                .max()
+                .unwrap_or(0);
+            let superseded = crate::sticky_slot::is_superseded_tail_snapshot_966(
+                &self.entries[idx].key,
+                &self.entries[idx].tokens,
+                incoming_key,
+                incoming_tokens,
+                shared_ckpt,
+                shared_ckpt > 0,
+            );
+            if superseded {
+                let removed = self.entries.remove(idx);
+                self.evictor.remove_session(removed.session_id);
+                self.budget.total_disk_bytes = self
+                    .budget
+                    .total_disk_bytes
+                    .saturating_sub(removed.total_bytes);
+                self.superseded_drops = self.superseded_drops.saturating_add(1);
+                dropped += 1;
+            } else {
+                idx += 1;
+            }
+        }
+        dropped
+    }
+
     /// Streams `(kv_bytes || rec_bytes)` directly to NVMe in `<= 32 MiB` bounded chunks under
-    /// `#830` budget accounting and `100 ms` cooperative yielding (`#846`).
-    pub fn stream_park_byte_stream(
+    /// `#830` budget accounting and `100 ms` cooperative yielding (`#846`), first reclaiming
+    /// any superseded snapshots matching `incoming_checkpoints` (`#966`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_park_byte_stream_with_checkpoints(
         &mut self,
         key: crate::sticky_slot::PromptParkKey,
         tokens: Vec<u32>,
         kv_bytes_len: usize,
         rec_bytes_len: usize,
+        incoming_checkpoints: &[usize],
         read_chunk: impl FnMut(usize, &mut [u8]) -> Result<(), String>,
         on_yield: impl FnMut(StreamingEvictProgress) -> Result<(), String>,
     ) -> Result<StreamingEvictReceipt, String> {
@@ -2472,6 +2525,8 @@ impl StreamingDiskParkStore {
         if total_bytes == 0 {
             return Err("streaming disk park refuses empty snapshot".to_string());
         }
+        // Issue #966: Reclaim superseded entries before evicting unrelated sessions.
+        let _ = self.drop_superseded(&key, &tokens, incoming_checkpoints);
         if !self.evict_lru_for_write(total_bytes) {
             return Err(format!(
                 "streaming disk park budget exhausted: need {total_bytes} B, accounted {} / {} B",
@@ -2527,6 +2582,28 @@ impl StreamingDiskParkStore {
                 Err(e)
             }
         }
+    }
+
+    /// Streams `(kv_bytes || rec_bytes)` directly to NVMe in `<= 32 MiB` bounded chunks under
+    /// `#830` budget accounting and `100 ms` cooperative yielding (`#846`).
+    pub fn stream_park_byte_stream(
+        &mut self,
+        key: crate::sticky_slot::PromptParkKey,
+        tokens: Vec<u32>,
+        kv_bytes_len: usize,
+        rec_bytes_len: usize,
+        read_chunk: impl FnMut(usize, &mut [u8]) -> Result<(), String>,
+        on_yield: impl FnMut(StreamingEvictProgress) -> Result<(), String>,
+    ) -> Result<StreamingEvictReceipt, String> {
+        self.stream_park_byte_stream_with_checkpoints(
+            key,
+            tokens,
+            kv_bytes_len,
+            rec_bytes_len,
+            &[],
+            read_chunk,
+            on_yield,
+        )
     }
 
     /// Peeks the longest matching prefix length stored in this streaming NVMe park store (`#846`).
@@ -3640,5 +3717,95 @@ mod streaming_evict_tests {
                 assert!(!shm_probe.exists());
             }
         }
+    }
+
+    #[test]
+    fn streaming_disk_park_drop_superseded_preserves_unrelated_and_open_reads_966() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "leansonic_stream_park_superseded_966_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base_dir);
+        let snap_bytes = 4096usize;
+        // Disk budget fits strictly 2 snapshots (8192 B).
+        let mut store =
+            StreamingDiskParkStore::open_checked(&base_dir, 2 * snap_bytes, 4096, 100, true)
+                .expect("open StreamingDiskParkStore");
+
+        let sys: Vec<u32> = (1..=20).collect();
+        let mut turn1_a = sys.clone();
+        turn1_a.extend(100..170);
+        turn1_a.extend(900..910);
+        let key1_a = crate::sticky_slot::PromptParkKey::from_tokens("q4", "int8", &turn1_a);
+        store
+            .stream_park_byte_stream(
+                key1_a,
+                turn1_a.clone(),
+                snap_bytes,
+                0,
+                |_off, dst| {
+                    dst.fill(0x11);
+                    Ok(())
+                },
+                |_| Ok(()),
+            )
+            .expect("park turn1_a");
+
+        let mut sess_b = sys.clone();
+        sess_b.extend(2000..2080);
+        let key_b = crate::sticky_slot::PromptParkKey::from_tokens("q4", "int8", &sess_b);
+        store
+            .stream_park_byte_stream(
+                key_b,
+                sess_b.clone(),
+                snap_bytes,
+                0,
+                |_off, dst| {
+                    dst.fill(0x22);
+                    Ok(())
+                },
+                |_| Ok(()),
+            )
+            .expect("park sess_b");
+
+        let mut turn2_a = sys.clone();
+        turn2_a.extend(100..170);
+        turn2_a.extend(950..980);
+        let key2_a = crate::sticky_slot::PromptParkKey::from_tokens("q4", "int8", &turn2_a);
+
+        // Guard: while an open read retains budget, drop_superseded MUST refuse deletion.
+        store.budget.open_read_retained_bytes = 128;
+        assert_eq!(store.drop_superseded(&key2_a, &turn2_a, &[90]), 0);
+        assert_eq!(store.len(), 2);
+        store.budget.open_read_retained_bytes = 0;
+
+        // Now park Turn 2 with checkpoint at 90: Turn 1 is reclaimed, Session B stays intact (0 LRU evictions).
+        store
+            .stream_park_byte_stream_with_checkpoints(
+                key2_a,
+                turn2_a.clone(),
+                snap_bytes,
+                0,
+                &[90],
+                |_off, dst| {
+                    dst.fill(0x33);
+                    Ok(())
+                },
+                |_| Ok(()),
+            )
+            .expect("park turn2_a reclaiming turn1_a");
+
+        assert_eq!(store.superseded_drops, 1);
+        assert_eq!(store.evictions, 0);
+        assert_eq!(store.len(), 2);
+        assert_eq!(store.budget.total_disk_bytes, 2 * snap_bytes);
+        let mut query_b = sess_b.clone();
+        query_b.push(9999);
+        assert_eq!(
+            store.peek_longest_prefix_len("q4", "int8", &query_b, "", 1),
+            sess_b.len()
+        );
+
+        let _ = fs::remove_dir_all(&base_dir);
     }
 }

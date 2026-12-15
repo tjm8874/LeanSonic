@@ -231,6 +231,12 @@ impl Q4SlotCacheManager {
         mut on_yield: impl FnMut(StreamingEvictProgress) -> Result<(), String>,
     ) {
         if let Some(ev) = evicted {
+            // Issue #966: Snapshot outgoing slot's valid GDN checkpoint lengths BEFORE purging
+            // so both RAM (`PromptParkPool`) and NVMe (`StreamingDiskParkStore`) tiers can reclaim
+            // superseded <=25% tail-rewritten snapshots of the same session before LRU eviction.
+            let ev_ckpts = self
+                .gdn_store
+                .checkpoint_lens_for_slot(ev.slot_id, &ev.tokens);
             self.gdn_store.purge_slot(ev.slot_id);
             let can_park_any = self.park_pool.budget_bytes() > 0 || self.disk_park.is_some();
             if ev.should_park && can_park_any && gpu.slot_pos(ev.slot_id) == ev.tokens.len() {
@@ -250,6 +256,10 @@ impl Q4SlotCacheManager {
                                 "",
                                 cur_loops,
                             );
+                            let _ = self
+                                .park_pool
+                                .drop_superseded_and_trim(&key, &ev.tokens, &ev_ckpts);
+                            let _ = disk.drop_superseded(&key, &ev.tokens, &ev_ckpts);
                             if let Ok(rcpt) = gpu.stream_park_slot_to_disk(
                                 ev.slot_id,
                                 self.gdn_mode,
@@ -298,11 +308,20 @@ impl Q4SlotCacheManager {
                                 "",
                                 cur_loops,
                             );
-                            if self.park_pool.park(key.clone(), ev.tokens.clone(), snap) {
+                            if self.park_pool.park_with_checkpoints(
+                                key.clone(),
+                                ev.tokens.clone(),
+                                snap,
+                                &ev_ckpts,
+                            ) {
+                                if let Some(ref mut disk) = self.disk_park {
+                                    let _ = disk.drop_superseded(&key, &ev.tokens, &ev_ckpts);
+                                }
                                 self.slots.auto_parked_evictions += 1;
                             } else if self.park_mode == PromptParkMode::Auto {
                                 // Exact snapshot exceeded RAM budget: rescue via StreamingDiskEvictor (`#846`).
                                 if let Some(ref mut disk) = self.disk_park {
+                                    let _ = disk.drop_superseded(&key, &ev.tokens, &ev_ckpts);
                                     if let Ok(rcpt) = gpu.stream_park_slot_to_disk(
                                         ev.slot_id,
                                         self.gdn_mode,

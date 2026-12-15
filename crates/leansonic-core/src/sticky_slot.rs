@@ -2116,6 +2116,42 @@ pub struct PromptParkPool {
     pub spare_kv_reuses: u64,
     /// Number of threshold-qualified (`>= 8 MiB`) Linux `glibc` `malloc_trim(0)` invocations (`#830`).
     pub heap_trims: u64,
+    /// Number of superseded (strict-prefix or `<= 25%` checkpoint-covered tail-rewritten)
+    /// entries reclaimed before LRU eviction (`#966`).
+    pub superseded_drops: u64,
+}
+
+/// Longest common token prefix length (`#966`).
+#[inline]
+pub fn lcp_len(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+/// Pure Lean 4 SSOT (`LowRustIR` `is_superseded_tail_snapshot_966_ir`) predicate certifying
+/// whether an already-parked snapshot `(e_key, e_tokens)` is superseded by an incoming
+/// `(c_key, c_tokens)` via strict extension or `<= 25%` checkpoint-covered tail rewrite (`#966`).
+#[inline]
+pub fn is_superseded_tail_snapshot_966(
+    e_key: &PromptParkKey,
+    e_tokens: &[u32],
+    c_key: &PromptParkKey,
+    c_tokens: &[u32],
+    e_deepest_shared_ckpt: usize,
+    c_covers_shared_ckpt: bool,
+) -> bool {
+    let same_identity = e_key.model_sha == c_key.model_sha
+        && e_key.quant_mode == c_key.quant_mode
+        && e_key.loop_adapter_sha == c_key.loop_adapter_sha
+        && e_key.loop_passes == c_key.loop_passes;
+    let lcp = lcp_len(e_tokens, c_tokens);
+    crate::generated_low_ir::is_superseded_tail_snapshot_966_ir(
+        same_identity,
+        e_tokens.len() as u64,
+        c_tokens.len() as u64,
+        lcp as u64,
+        e_deepest_shared_ckpt as u64,
+        c_covers_shared_ckpt,
+    )
 }
 
 impl PromptParkPool {
@@ -2132,6 +2168,7 @@ impl PromptParkPool {
             spare_kv_recycles: 0,
             spare_kv_reuses: 0,
             heap_trims: 0,
+            superseded_drops: 0,
         }
     }
 
@@ -2267,14 +2304,74 @@ impl PromptParkPool {
         self.maybe_trim_heap(destroyed);
     }
 
-    /// Parks `(key, tokens, snapshot)` into the bounded LRU pool, releasing any spare recycled
-    /// buffer BEFORE evicting oldest entries to preserve `used_bytes + spare_kv_bytes <= budget_bytes`.
+    /// Reclaims existing parked entries superseded by `(incoming_key, incoming_tokens, incoming_checkpoints)`
+    /// via Lean 4 SSOT `is_superseded_tail_snapshot_966_ir` (`#966`), returning
+    /// `(dropped_entries, destroyed_heap_bytes)` so the caller can aggregate `malloc_trim(0)` (`#830`).
+    pub fn drop_superseded(
+        &mut self,
+        incoming_key: &PromptParkKey,
+        incoming_tokens: &[u32],
+        incoming_checkpoints: &[usize],
+    ) -> (usize, usize) {
+        let mut dropped = 0usize;
+        let mut destroyed_bytes = 0usize;
+        let mut idx = 0usize;
+        while idx < self.entries.len() {
+            let lcp = lcp_len(&self.entries[idx].tokens, incoming_tokens);
+            let shared_ckpt = incoming_checkpoints
+                .iter()
+                .copied()
+                .filter(|&p| p > 0 && p <= lcp)
+                .max()
+                .unwrap_or(0);
+            let superseded = is_superseded_tail_snapshot_966(
+                &self.entries[idx].key,
+                &self.entries[idx].tokens,
+                incoming_key,
+                incoming_tokens,
+                shared_ckpt,
+                shared_ckpt > 0,
+            );
+            if superseded {
+                let evicted = self.entries.swap_remove(idx);
+                let old_bytes = evicted.snapshot.resident_bytes();
+                destroyed_bytes = destroyed_bytes
+                    .saturating_add(evicted.snapshot.kv_bytes.capacity())
+                    .saturating_add(evicted.snapshot.recurrent_bytes.capacity());
+                drop(evicted);
+                self.used_bytes = self.used_bytes.saturating_sub(old_bytes);
+                self.superseded_drops = self.superseded_drops.saturating_add(1);
+                dropped += 1;
+            } else {
+                idx += 1;
+            }
+        }
+        (dropped, destroyed_bytes)
+    }
+
+    /// Reclaims superseded entries and triggers at most one threshold-gated heap trim (`#966` / `#830`).
+    pub fn drop_superseded_and_trim(
+        &mut self,
+        incoming_key: &PromptParkKey,
+        incoming_tokens: &[u32],
+        incoming_checkpoints: &[usize],
+    ) -> usize {
+        let (dropped, destroyed_bytes) =
+            self.drop_superseded(incoming_key, incoming_tokens, incoming_checkpoints);
+        self.maybe_trim_heap(destroyed_bytes);
+        dropped
+    }
+
+    /// Parks `(key, tokens, snapshot)` into the bounded LRU pool, reclaiming any superseded
+    /// strict-prefix or `<= 25%` checkpoint-covered tail-rewritten snapshots (`#966`) and
+    /// releasing any spare recycled buffer BEFORE evicting unrelated entries.
     /// Returns `false` if `snapshot.resident_bytes() > budget_bytes`.
-    pub fn park(
+    pub fn park_with_checkpoints(
         &mut self,
         key: PromptParkKey,
         tokens: Vec<u32>,
         snapshot: ParkedPromptSnapshot,
+        checkpoints: &[usize],
     ) -> bool {
         let entry_bytes = snapshot.resident_bytes();
         if entry_bytes == 0 || entry_bytes > self.budget_bytes {
@@ -2295,6 +2392,10 @@ impl PromptParkPool {
             drop(evicted);
             self.used_bytes = self.used_bytes.saturating_sub(old_bytes);
         }
+        // Issue #966: Drop superseded strict-prefix / <=25% checkpoint-covered tail-rewritten
+        // snapshots of the same session BEFORE touching spare buffers or evicting unrelated sessions.
+        let (_, sup_destroyed) = self.drop_superseded(&key, &tokens, checkpoints);
+        destroyed_bytes = destroyed_bytes.saturating_add(sup_destroyed);
         // Issue #812: Always drop any spare buffer BEFORE evicting a valid entry.
         if self
             .used_bytes
@@ -2340,10 +2441,22 @@ impl PromptParkPool {
             }
         }
         self.parks += 1;
-        // Issue #830: Aggregate destroyed bytes across replacement/eviction/spare drops and
+        // Issue #830: Aggregate destroyed bytes across replacement/superseded/eviction/spare drops and
         // trim Linux glibc `[heap]` at most once per `park()` call (`destroyed_bytes >= 8 MiB`).
         self.maybe_trim_heap(destroyed_bytes);
         true
+    }
+
+    /// Parks `(key, tokens, snapshot)` into the bounded LRU pool, releasing any superseded
+    /// strict-prefix snapshots (`#966`) and spare recycled buffer BEFORE evicting oldest entries.
+    /// Returns `false` if `snapshot.resident_bytes() > budget_bytes`.
+    pub fn park(
+        &mut self,
+        key: PromptParkKey,
+        tokens: Vec<u32>,
+        snapshot: ParkedPromptSnapshot,
+    ) -> bool {
+        self.park_with_checkpoints(key, tokens, snapshot, &[])
     }
 
     /// Looks up the longest strict-prefix (`entry.tokens.len() < prompt.len()`) parked snapshot
@@ -2864,6 +2977,23 @@ impl GdnPromptEndStore {
             last_used: self.tick,
         });
         self.maybe_trim_heap(destroyed_bytes);
+    }
+
+    /// Returns all valid `prompt_end_pos` (`0 < pos <= tokens.len()`) bound to `slot_id`
+    /// whose `prefix_hash` matches `prefix_token_hash(&tokens[..pos])` (`#966`).
+    pub fn checkpoint_lens_for_slot(&self, slot_id: usize, tokens: &[u32]) -> Vec<usize> {
+        let mut out = Vec::new();
+        for e in &self.entries {
+            if e.slot_id == slot_id
+                && e.prompt_end_pos > 0
+                && e.prompt_end_pos <= tokens.len()
+                && prefix_token_hash(&tokens[..e.prompt_end_pos]) == e.prefix_hash
+                && !out.contains(&e.prompt_end_pos)
+            {
+                out.push(e.prompt_end_pos);
+            }
+        }
+        out
     }
 
     /// Returns the longest valid `prompt_end_pos` (`0 < pos <= max_pos < prompt.len()`) bound to
@@ -4349,5 +4479,67 @@ mod statetier_nvfp4_tests {
                 "expected [heap] RSS after clear()+malloc_trim(0) ({after}) <= before ({before})"
             );
         }
+    }
+
+    #[test]
+    fn superseded_tail_snapshot_reclaim_preserves_unrelated_session_966() {
+        use super::{
+            is_superseded_tail_snapshot_966, ParkedPromptSnapshot, PromptParkKey, PromptParkPool,
+        };
+        let mk_snap = |tag: u8| ParkedPromptSnapshot {
+            kv_bytes: vec![tag; 1024],
+            recurrent_bytes: vec![tag; 256],
+        };
+        // Budget fits strictly 2 snapshots (2 * 1280 = 2560 B).
+        let mut pool = PromptParkPool::new(2 * 1280);
+
+        // Session A Turn 1 (100 tokens: 20-tok shared system prompt + 70-tok history + 10-tok tail).
+        let sys: Vec<u32> = (1..=20).collect();
+        let mut turn1_a = sys.clone();
+        turn1_a.extend(100..170);
+        turn1_a.extend(900..910);
+        let key1_a = PromptParkKey::from_tokens("q4", "int8", &turn1_a);
+        assert!(pool.park(key1_a.clone(), turn1_a.clone(), mk_snap(1)));
+
+        // Unrelated Session B (100 tokens: shares ONLY the 20-tok system prompt -> 80% tail diff > 25%).
+        let mut sess_b = sys.clone();
+        sess_b.extend(2000..2080);
+        let key_b = PromptParkKey::from_tokens("q4", "int8", &sess_b);
+        assert!(pool.park(key_b.clone(), sess_b.clone(), mk_snap(2)));
+
+        // Non-clobber check: Session B diverges by 80% > 25% -> MUST NOT be superseded even with ckpt at 20.
+        assert!(!is_superseded_tail_snapshot_966(
+            &key_b, &sess_b, &key1_a, &turn1_a, 20, true
+        ));
+
+        // Session A Turn 2 rewrites last 10% (10 tokens <= 25%) and appends 20 new tokens,
+        // holding a valid shared checkpoint at pos=90 (<= lcp=90).
+        let mut turn2_a = sys.clone();
+        turn2_a.extend(100..170);
+        turn2_a.extend(950..980);
+        let key2_a = PromptParkKey::from_tokens("q4", "int8", &turn2_a);
+        assert!(pool.park_with_checkpoints(key2_a, turn2_a.clone(), mk_snap(3), &[90]));
+
+        // Turn 1 of Session A must be reclaimed, unrelated Session B must remain intact (0 LRU evictions)!
+        assert_eq!(pool.superseded_drops, 1);
+        assert_eq!(pool.evictions, 0);
+        assert_eq!(pool.len(), 2);
+        assert!(pool.used_bytes() <= pool.budget_bytes());
+
+        // Session B still hits 100% prefix restore!
+        let mut query_b = sess_b.clone();
+        query_b.push(9999);
+        let hit_b = pool
+            .restore_longest_prefix("q4", "int8", &query_b)
+            .expect("unrelated Session B must not be evicted by Session A tail rewrite");
+        assert_eq!(hit_b.tokens, sess_b);
+
+        // Turn 3 extending Turn 2 hits Turn 2 directly!
+        let mut query_a3 = turn2_a.clone();
+        query_a3.push(8888);
+        let hit_a = pool
+            .restore_longest_prefix("q4", "int8", &query_a3)
+            .expect("Session A Turn 2 must be parked");
+        assert_eq!(hit_a.tokens, turn2_a);
     }
 }
