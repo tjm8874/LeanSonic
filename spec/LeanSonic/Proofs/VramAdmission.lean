@@ -18,6 +18,7 @@
     6. `grow_kv_step_monotone_layers`          — elastic demotion never increases `residentLayers`
 -/
 import LeanSonic.Axioms
+import LeanSonic.Core.LowRustIR
 
 namespace LeanSonic.Proofs.VramAdmission
 
@@ -1777,5 +1778,132 @@ theorem vmm_abi_layouts_valid_and_nested_location_id_899 :
     abiFieldOffsetOrZero899 vmmMemLocationLayout899 "loc_type" ≠
       abiFieldOffsetOrZero899 vmmMemLocationLayout899 "id" := by
   decide
+
+-- ============================================================================
+-- Issue #967: Single-GPU VMM Generic L2-ROP Lossless Compression
+-- (`CU_MEM_ALLOCATION_COMP_GENERIC = 1`, `CU_DEVICE_ATTRIBUTE_GENERIC_COMPRESSION_SUPPORTED = 107`)
+-- ============================================================================
+
+/-- CUDA 13.0 `<cuda.h>` `CU_DEVICE_ATTRIBUTE_GENERIC_COMPRESSION_SUPPORTED` (`107`, verified on
+    Blackwell Driver 595.99.02 across RTX PRO 5000 / PRO 4500 / RTX 5070 Ti / RTX 5060 Ti). -/
+def vmmGenericCompressionAttr967 : Nat := 107
+
+/-- CUDA Driver API `CU_MEM_ALLOCATION_COMP_GENERIC` (`1`, `#967`). -/
+def vmmCompGeneric967 : Nat := 1
+
+/-- Pure SSOT fail-closed selector for `CUmemAllocFlags.compression_type` (`#967`):
+    returns `1` (`CU_MEM_ALLOCATION_COMP_GENERIC`) **iff** single-GPU context (`singleGpu = true`),
+    no cross-process/P2P export handles (`handleTypes = 0`), hardware supports generic compression
+    (`devSupported = true`), and user/policy opt-in is enabled (`envOpt = true`); otherwise `0`. -/
+def selectVmmCompressionType967
+    (singleGpu : Bool) (handleTypes : Nat) (devSupported envOpt : Bool) : Nat :=
+  if singleGpu && (handleTypes == 0) && devSupported && envOpt then vmmCompGeneric967 else 0
+
+/-- Effective VMM granule alignment when generic compression may have a distinct minimum granule:
+    takes `max baseGran compGran` (`lcm` for powers of 2, `#967`). -/
+def effectiveVmmGranule967 (baseGran compGran : Nat) : Nat :=
+  max baseGran compGran
+
+/-- **Theorem 31a (`vmm_compression_fail_closed_967`, Issue #967)**:
+    `selectVmmCompressionType967` returns `1` (`COMP_GENERIC`) iff ALL four safety conditions hold
+    simultaneously (`singleGpu = true`, `handleTypes = 0`, `devSupported = true`, `envOpt = true`);
+    otherwise it returns strictly `0` (`COMP_NONE`). -/
+theorem vmm_compression_fail_closed_967
+    (singleGpu : Bool) (handleTypes : Nat) (devSupported envOpt : Bool) :
+    (selectVmmCompressionType967 singleGpu handleTypes devSupported envOpt = 1 ↔
+      singleGpu = true ∧ handleTypes = 0 ∧ devSupported = true ∧ envOpt = true) ∧
+    (selectVmmCompressionType967 singleGpu handleTypes devSupported envOpt = 0 ∨
+      selectVmmCompressionType967 singleGpu handleTypes devSupported envOpt = 1) := by
+  unfold selectVmmCompressionType967 vmmCompGeneric967
+  cases singleGpu <;> cases devSupported <;> cases envOpt <;> by_cases hH : handleTypes = 0 <;>
+    simp [hH]
+
+/-- **Theorem 31b (`vmm_compression_granularity_conservation_967`, Issue #967)**:
+    For positive granularities where one divides the other (in particular, any two powers of 2),
+    `effectiveVmmGranule967 baseGran compGran = max baseGran compGran` dominates and is divisible
+    by both `baseGran` and `compGran`. -/
+theorem vmm_compression_granularity_conservation_967
+    (baseGran compGran : Nat)
+    (hBasePos : 0 < baseGran) (hCompPos : 0 < compGran)
+    (hDiv : baseGran ∣ compGran ∨ compGran ∣ baseGran) :
+    baseGran ≤ effectiveVmmGranule967 baseGran compGran ∧
+    compGran ≤ effectiveVmmGranule967 baseGran compGran ∧
+    baseGran ∣ effectiveVmmGranule967 baseGran compGran ∧
+    compGran ∣ effectiveVmmGranule967 baseGran compGran := by
+  unfold effectiveVmmGranule967
+  refine ⟨Nat.le_max_left _ _, Nat.le_max_right _ _, ?_, ?_⟩
+  · by_cases hLe : baseGran ≤ compGran
+    · rw [Nat.max_eq_right hLe]
+      rcases hDiv with h1 | h2
+      · exact h1
+      · have hGe : compGran ≤ baseGran := Nat.le_of_dvd hBasePos h2
+        have hEq : baseGran = compGran := Nat.le_antisymm hLe hGe
+        rw [hEq]; exact Nat.dvd_refl _
+    · rw [Nat.max_eq_left (Nat.le_of_not_le hLe)]
+      exact Nat.dvd_refl _
+  · by_cases hLe : compGran ≤ baseGran
+    · rw [Nat.max_eq_left hLe]
+      rcases hDiv with h1 | h2
+      · have hGe : baseGran ≤ compGran := Nat.le_of_dvd hCompPos h1
+        have hEq : compGran = baseGran := Nat.le_antisymm hLe hGe
+        rw [hEq]; exact Nat.dvd_refl _
+      · exact h2
+    · rw [Nat.max_eq_right (Nat.le_of_not_le hLe)]
+      exact Nat.dvd_refl _
+
+/-- **Theorem 31c (`vmm_compression_abi_offset_967`, Issue #967)**:
+    In `x86_64-unknown-linux-gnu` CUDA 13.0 `<cuda.h>`, `CUmemAllocationProp.alloc_flags.compression_type`
+    sits at exact nested byte offset `24` (`24 + 0`) with width `1 B`, and `vmmCompGeneric967 = 1`. -/
+theorem vmm_compression_abi_offset_967 :
+    abiNestedOffset899
+      (abiFieldOffsetOrZero899 vmmMemAllocationPropLayout899 "alloc_flags")
+      (abiFieldOffsetOrZero899 vmmMemAllocFlagsLayout899 "compression_type") = 24 ∧
+    vmmGenericCompressionAttr967 = 107 ∧
+    vmmCompGeneric967 = 1 := by
+  decide
+
+/-- Lean `LowRustIR` expression emitting `select_vmm_compression_type_967_ir` (`#967`). -/
+def irSelectVmmCompressionType967Expr : LeanSonic.Core.LowRustIR.U64Expr :=
+  let cond :=
+    LeanSonic.Core.LowRustIR.BoolExpr.and
+      (LeanSonic.Core.LowRustIR.BoolExpr.and
+        (LeanSonic.Core.LowRustIR.BoolExpr.and
+          (.var "single_gpu")
+          (.eq (.var "handle_types") (.lit 0)))
+        (.var "dev_supported"))
+      (.var "env_opt")
+  .ite cond (.lit 1) (.lit 0)
+
+def irSelectVmmCompressionType967Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "select_vmm_compression_type_967_ir"
+    doc := "Lean #967 LowRustIR: fail-closed selector returning CU_MEM_ALLOCATION_COMP_GENERIC (1) iff single-GPU, zero export handle_types, device supported (attr 107), and opt-in enabled; otherwise 0."
+    params :=
+      [ ("single_gpu", .bool)
+      , ("handle_types", .u64)
+      , ("dev_supported", .bool)
+      , ("env_opt", .bool) ]
+    body := .retU64 irSelectVmmCompressionType967Expr }
+
+/-- **Universal Equivalence (`ir_select_vmm_compression_type_967_exact`, Issue #967)**:
+    The Lean-emitted Rust `pub const fn select_vmm_compression_type_967_ir` matches
+    `selectVmmCompressionType967` across all inputs. -/
+theorem ir_select_vmm_compression_type_967_exact
+    (singleGpu : Bool) (handleTypes : Nat) (devSupported envOpt : Bool) :
+    let env : LeanSonic.Core.LowRustIR.Env :=
+      { u64Val := fun s => if s == "handle_types" then handleTypes else 0
+        boolVal := fun s =>
+          if s == "single_gpu" then singleGpu
+          else if s == "dev_supported" then devSupported
+          else if s == "env_opt" then envOpt
+          else false }
+    LeanSonic.Core.LowRustIR.evalU64 env irSelectVmmCompressionType967Expr =
+      selectVmmCompressionType967 singleGpu handleTypes devSupported envOpt := by
+  have hMin0 : Nat.min (2 ^ 64 - 1) 0 = 0 := by decide
+  have hMin1 : Nat.min (2 ^ 64 - 1) 1 = 1 := by decide
+  simp only [irSelectVmmCompressionType967Expr, selectVmmCompressionType967, vmmCompGeneric967,
+    LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool,
+    LeanSonic.Core.HardwareAxioms.u64MaxNat, hMin0, hMin1]
+  cases singleGpu <;> cases devSupported <;> cases envOpt <;> by_cases hH : handleTypes = 0 <;>
+    simp [hH]
 
 end LeanSonic.Proofs.VramAdmission

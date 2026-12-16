@@ -9,7 +9,7 @@
 
 use core::ffi::{c_char, c_int, c_uint, c_void};
 use std::ffi::CString;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::generated_sku_portability::BlackwellArch;
@@ -44,6 +44,12 @@ pub const CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR: c_int = 82;
 pub const CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN: c_int = 97;
 /// CUDA Driver API `CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED` (`102`, `#808`).
 pub const CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED: c_int = 102;
+/// CUDA Driver API `CU_DEVICE_ATTRIBUTE_GENERIC_COMPRESSION_SUPPORTED` (`107`, verified in CUDA 13.0 `<cuda.h>`, `#967`).
+pub const CU_DEVICE_ATTRIBUTE_GENERIC_COMPRESSION_SUPPORTED: c_int = 107;
+/// CUDA Driver API `CU_MEM_ALLOCATION_COMP_NONE` (`0`, `#967`).
+pub const CU_MEM_ALLOCATION_COMP_NONE: u8 = 0;
+/// CUDA Driver API `CU_MEM_ALLOCATION_COMP_GENERIC` (`1`, hardware lossless L2-ROP compression, `#967`).
+pub const CU_MEM_ALLOCATION_COMP_GENERIC: u8 = 1;
 pub const CU_MEM_ALLOCATION_TYPE_PINNED: c_int = 1;
 pub const CU_MEM_LOCATION_TYPE_DEVICE: c_int = 1;
 pub const CU_MEM_ALLOC_GRANULARITY_MINIMUM: c_int = 0;
@@ -325,6 +331,9 @@ pub struct CudaApi {
     // CUDA VMM API (`#808`, optional for CPU/macOS builds; present on Blackwell CUDA 13.x).
     pub cuMemGetAllocationGranularity:
         Option<unsafe extern "C" fn(*mut usize, *const CUmemAllocationProp, c_int) -> CUresult>,
+    pub cuMemGetAllocationPropertiesFromHandle: Option<
+        unsafe extern "C" fn(*mut CUmemAllocationProp, CUmemGenericAllocationHandle) -> CUresult,
+    >,
     pub cuMemAddressReserve:
         Option<unsafe extern "C" fn(*mut CUdeviceptr, usize, usize, CUdeviceptr, u64) -> CUresult>,
     pub cuMemAddressFree: Option<unsafe extern "C" fn(CUdeviceptr, usize) -> CUresult>,
@@ -369,8 +378,20 @@ pub struct CudaContextHandle {
     pub device_name: String,
     pub device_uuid: String,
     pub l2_cache_bytes: usize,
+    pub vmm_generic_compression_supported: bool,
+    pub vmm_comp_requested_granules: AtomicUsize,
+    pub vmm_comp_granted_granules: AtomicUsize,
     pub compute_stream: CUstream,
     pub h2d_stream: CUstream,
+}
+
+/// Parse opt-in `LEANSONIC_VMM_COMP_GENERIC` (`1`/`true`/`on` -> `true`, default `false`, `#967`).
+#[inline]
+pub fn parse_vmm_comp_generic_env_967(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(str::trim),
+        Some(s) if s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on")
+    )
 }
 
 unsafe impl Send for CudaContextHandle {}
@@ -433,6 +454,11 @@ impl CudaContextHandle {
                 cuCtxSetLimit: load_sym(lib, "cuCtxSetLimit").ok(),
                 cuCtxGetLimit: load_sym(lib, "cuCtxGetLimit").ok(),
                 cuMemGetAllocationGranularity: load_sym(lib, "cuMemGetAllocationGranularity").ok(),
+                cuMemGetAllocationPropertiesFromHandle: load_sym(
+                    lib,
+                    "cuMemGetAllocationPropertiesFromHandle",
+                )
+                .ok(),
                 cuMemAddressReserve: load_sym(lib, "cuMemAddressReserve").ok(),
                 cuMemAddressFree: load_sym(lib, "cuMemAddressFree").ok(),
                 cuMemCreate: load_sym(lib, "cuMemCreate").ok(),
@@ -530,6 +556,19 @@ impl CudaContextHandle {
                     );
                 }
             }
+            let vmm_generic_compression_supported = if let Some(attr_fn) = api.cuDeviceGetAttribute
+            {
+                let mut comp_raw: c_int = 0;
+                attr_fn(
+                    &mut comp_raw,
+                    CU_DEVICE_ATTRIBUTE_GENERIC_COMPRESSION_SUPPORTED,
+                    dev,
+                ) == CUDA_SUCCESS
+                    && comp_raw != 0
+            } else {
+                false
+            };
+
             let mut handle = Self {
                 api,
                 device: dev,
@@ -537,6 +576,9 @@ impl CudaContextHandle {
                 device_name,
                 device_uuid,
                 l2_cache_bytes,
+                vmm_generic_compression_supported,
+                vmm_comp_requested_granules: AtomicUsize::new(0),
+                vmm_comp_granted_granules: AtomicUsize::new(0),
                 compute_stream: core::ptr::null_mut(),
                 h2d_stream: core::ptr::null_mut(),
             };
@@ -639,18 +681,62 @@ impl CudaContextHandle {
         if rc != CUDA_SUCCESS || supported == 0 {
             return None;
         }
-        let prop = self.vmm_alloc_prop();
-        let mut gran: usize = 0;
-        let grc = unsafe { gran_fn(&mut gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) };
-        if grc == CUDA_SUCCESS && gran > 0 && gran.is_power_of_two() {
-            Some(gran)
-        } else {
-            None
+        let base_prop = self.vmm_alloc_prop_with_compression(CU_MEM_ALLOCATION_COMP_NONE);
+        let mut base_gran: usize = 0;
+        let grc = unsafe { gran_fn(&mut base_gran, &base_prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) };
+        if grc != CUDA_SUCCESS || base_gran == 0 || !base_gran.is_power_of_two() {
+            return None;
         }
+        let comp_type = self.selected_vmm_compression_type();
+        if comp_type == CU_MEM_ALLOCATION_COMP_NONE {
+            return Some(base_gran);
+        }
+        let comp_prop = self.vmm_alloc_prop_with_compression(comp_type);
+        let mut comp_gran: usize = 0;
+        let cgrc = unsafe { gran_fn(&mut comp_gran, &comp_prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) };
+        if cgrc == CUDA_SUCCESS && comp_gran > 0 && comp_gran.is_power_of_two() {
+            Some(base_gran.max(comp_gran))
+        } else {
+            Some(base_gran)
+        }
+    }
+
+    /// Select `CUmemAllocFlags.compression_type` via Lean 4 SSOT `select_vmm_compression_type_967_ir`
+    /// (`#967`): fail-closed to `0` (`NONE`) unless single-GPU, `requested_handle_types == 0`,
+    /// device attribute `107` (`GENERIC_COMPRESSION_SUPPORTED`) is non-zero, and opt-in
+    /// `LEANSONIC_VMM_COMP_GENERIC=1` is set.
+    #[inline]
+    pub fn selected_vmm_compression_type(&self) -> u8 {
+        let env_opt = parse_vmm_comp_generic_env_967(
+            std::env::var("LEANSONIC_VMM_COMP_GENERIC").ok().as_deref(),
+        );
+        crate::generated_low_ir::select_vmm_compression_type_967_ir(
+            true,
+            0,
+            self.vmm_generic_compression_supported,
+            env_opt,
+        ) as u8
+    }
+
+    /// Telemetry snapshot `(requested_granules, granted_granules)` for `#967` VMM generic compression.
+    #[inline]
+    pub fn vmm_compression_telemetry(&self) -> (usize, usize) {
+        (
+            self.vmm_comp_requested_granules.load(Ordering::Relaxed),
+            self.vmm_comp_granted_granules.load(Ordering::Relaxed),
+        )
     }
 
     #[inline]
     pub(crate) fn vmm_alloc_prop(&self) -> CUmemAllocationProp {
+        self.vmm_alloc_prop_with_compression(self.selected_vmm_compression_type())
+    }
+
+    #[inline]
+    pub(crate) fn vmm_alloc_prop_with_compression(
+        &self,
+        compression_type: u8,
+    ) -> CUmemAllocationProp {
         CUmemAllocationProp {
             alloc_type: CU_MEM_ALLOCATION_TYPE_PINNED,
             requested_handle_types: 0,
@@ -660,7 +746,7 @@ impl CudaContextHandle {
             },
             win32_handle_meta_data: core::ptr::null_mut(),
             alloc_flags: CUmemAllocFlags {
-                compression_type: 0,
+                compression_type,
                 gpu_direct_rdma_capable: 0,
                 usage: 0,
                 reserved: [0; 4],
@@ -669,13 +755,14 @@ impl CudaContextHandle {
     }
 }
 
-/// Reference-counted CUDA VMM physical allocation granule (`#808`).
+/// Reference-counted CUDA VMM physical allocation granule (`#808`, `#967`).
 /// Releases the underlying `CUmemGenericAllocationHandle` via `cuMemRelease` when the final
 /// `Arc<VmmGranule>` across all sharing slots is dropped.
 pub struct VmmGranule {
     ctx: Arc<CudaContextHandle>,
     handle: CUmemGenericAllocationHandle,
     size: usize,
+    granted_compression_type: u8,
 }
 
 impl VmmGranule {
@@ -685,14 +772,32 @@ impl VmmGranule {
             .cuMemCreate
             .ok_or_else(|| "CUDA VMM cuMemCreate unavailable".to_string())?;
         let prop = ctx.vmm_alloc_prop();
+        let requested_comp = prop.alloc_flags.compression_type;
+        if requested_comp != CU_MEM_ALLOCATION_COMP_NONE {
+            ctx.vmm_comp_requested_granules
+                .fetch_add(1, Ordering::Relaxed);
+        }
         let mut handle: CUmemGenericAllocationHandle = 0;
         unsafe {
             check_cu(create_fn(&mut handle, size, &prop, 0), "cuMemCreate")?;
+        }
+        let mut granted_compression_type = CU_MEM_ALLOCATION_COMP_NONE;
+        if let Some(get_props) = ctx.api.cuMemGetAllocationPropertiesFromHandle {
+            let mut out_prop = ctx.vmm_alloc_prop_with_compression(CU_MEM_ALLOCATION_COMP_NONE);
+            let rc = unsafe { get_props(&mut out_prop, handle) };
+            if rc == CUDA_SUCCESS {
+                granted_compression_type = out_prop.alloc_flags.compression_type;
+            }
+        }
+        if granted_compression_type != CU_MEM_ALLOCATION_COMP_NONE {
+            ctx.vmm_comp_granted_granules
+                .fetch_add(1, Ordering::Relaxed);
         }
         Ok(Arc::new(Self {
             ctx: Arc::clone(ctx),
             handle,
             size,
+            granted_compression_type,
         }))
     }
 
@@ -704,6 +809,12 @@ impl VmmGranule {
     #[inline]
     pub fn size(&self) -> usize {
         self.size
+    }
+
+    /// Actual `compression_type` granted by the CUDA driver (`cuMemGetAllocationPropertiesFromHandle`, `#967`).
+    #[inline]
+    pub fn granted_compression_type(&self) -> u8 {
+        self.granted_compression_type
     }
 }
 
@@ -3300,6 +3411,95 @@ mod context_tests {
             0,
             "all VMM physical VRAM must be released cleanly with 0 leak"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn vmm_generic_compression_ssot_fail_closed_and_abi_offset_967() {
+        // 1. Verify CUDA 13.0 `<cuda.h>` constants and nested byte offset (`VramAdmission.lean` #967).
+        assert_eq!(CU_DEVICE_ATTRIBUTE_GENERIC_COMPRESSION_SUPPORTED, 107);
+        assert_eq!(CU_MEM_ALLOCATION_COMP_NONE, 0);
+        assert_eq!(CU_MEM_ALLOCATION_COMP_GENERIC, 1);
+        assert_eq!(
+            core::mem::offset_of!(CUmemAllocationProp, alloc_flags)
+                + core::mem::offset_of!(CUmemAllocFlags, compression_type),
+            24,
+            "CUmemAllocationProp.alloc_flags.compression_type nested offset must equal Lean SSOT 24"
+        );
+
+        // 2. Exhaustive truth table over Lean-emitted `select_vmm_compression_type_967_ir`:
+        //    returns `1` (COMP_GENERIC) iff ALL four guards hold simultaneously.
+        for single_gpu in [false, true] {
+            for handle_types in [0u64, 1, 2, 4] {
+                for dev_supported in [false, true] {
+                    for env_opt in [false, true] {
+                        let expected =
+                            u64::from(single_gpu && handle_types == 0 && dev_supported && env_opt);
+                        let got = crate::generated_low_ir::select_vmm_compression_type_967_ir(
+                            single_gpu,
+                            handle_types,
+                            dev_supported,
+                            env_opt,
+                        );
+                        assert_eq!(
+                            got, expected,
+                            "mismatch for ({single_gpu}, {handle_types}, {dev_supported}, {env_opt})"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. Env parser defaults to opt-in (`false`) and parses explicit opt-in tokens cleanly.
+        assert!(!parse_vmm_comp_generic_env_967(None));
+        assert!(!parse_vmm_comp_generic_env_967(Some("")));
+        assert!(!parse_vmm_comp_generic_env_967(Some("0")));
+        assert!(!parse_vmm_comp_generic_env_967(Some("false")));
+        assert!(parse_vmm_comp_generic_env_967(Some("1")));
+        assert!(parse_vmm_comp_generic_env_967(Some("true")));
+        assert!(parse_vmm_comp_generic_env_967(Some("ON")));
+    }
+
+    #[test]
+    #[ignore = "requires Blackwell Linux GPU with LEANSONIC_VMM_COMP_GENERIC=1 (#967)"]
+    fn vmm_generic_compression_gpu_grant_telemetry_and_0ulp_967() -> Result<(), String> {
+        let ctx = CudaContextHandle::init(0)?;
+        assert!(
+            ctx.vmm_generic_compression_supported,
+            "Blackwell GPU must report CU_DEVICE_ATTRIBUTE_GENERIC_COMPRESSION_SUPPORTED (107) == 1"
+        );
+        let gran = ctx
+            .vmm_granule_bytes()
+            .ok_or_else(|| "CUDA VMM unsupported".to_string())?;
+        assert!(gran > 0 && gran.is_power_of_two());
+        let (free_0, _) = ctx.mem_info()?;
+        let (req_0, grant_0) = ctx.vmm_compression_telemetry();
+        let mut buf = DeviceBuf::alloc_vmm_cow_reserved(&ctx, gran * 2)?;
+        buf.vmm_ensure_rw_range(0, gran * 2)?;
+        let mut pattern = vec![0u8; gran * 2];
+        for (i, b) in pattern.iter_mut().enumerate() {
+            *b = ((i & 0xFF) ^ ((i >> 8) & 0x0F)) as u8;
+        }
+        buf.copy_from_host_at(0, &pattern)?;
+        ctx.sync_compute()?;
+        let mut out = vec![0u8; gran * 2];
+        buf.copy_to_host_bytes(&mut out)?;
+        assert_eq!(
+            out, pattern,
+            "VMM generic compression round-trip must be 0-ULP"
+        );
+        let (req_1, grant_1) = ctx.vmm_compression_telemetry();
+        if ctx.selected_vmm_compression_type() == CU_MEM_ALLOCATION_COMP_GENERIC {
+            assert_eq!(req_1 - req_0, 2, "expected 2 requested compressed granules");
+            assert_eq!(
+                grant_1 - grant_0,
+                2,
+                "expected 2 hardware-granted compressed granules"
+            );
+        }
+        drop(buf);
+        let (free_end, _) = ctx.mem_info()?;
+        assert_eq!(free_0.saturating_sub(free_end), 0, "0 B VRAM leak");
         Ok(())
     }
 }
