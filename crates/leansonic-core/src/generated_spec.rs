@@ -66,6 +66,20 @@ pub const Q4_SUFFIX_BANK_SLOTS_SSOT: usize = 32;
 pub const Q4_SUFFIX_MATCH_LEN_CAP_SSOT: usize = 64;
 pub const Q4_SUFFIX_MAX_DELTA_SSOT: usize = 32;
 
+/// SSOT NVMe prefix-cache & streaming eviction constants (`Issue #1022`).
+pub const NVME_DEFAULT_BLOCK_TOKENS_SSOT: usize = 1024;
+pub const NVME_SEGMENT_BYTES_SSOT: usize = 1048576;
+pub const NVME_TMPFS_MAGIC_SSOT: i64 = 16914836;
+pub const NVME_RAMFS_MAGIC_SSOT: i64 = 2240043254;
+pub const NVME_DEFAULT_EVICT_STAGING_BYTES_SSOT: usize = 16777216;
+pub const NVME_MAX_EVICT_STAGING_BYTES_SSOT: usize = 33554432;
+pub const NVME_MIN_EVICT_STAGING_BYTES_SSOT: usize = 4096;
+pub const NVME_DEFAULT_EVICT_YIELD_MS_SSOT: u64 = 100;
+pub const NVME_POSIX_FADV_DONTNEED_SSOT: core::ffi::c_int = 4;
+pub const NVME_MAX_PIPELINED_SHA256_IN_FLIGHT_SSOT: usize = 6;
+pub const NVME_MAX_EXTRA_SHA256_VERIFY_WORKERS_SSOT: usize = 3;
+pub const NVME_MIN_PARALLEL_SHA256_CHUNKS_SSOT: usize = 4;
+
 /// Hardware CUDA `gridDim.y` / `gridDim.z` ceiling (`2^16 - 1 = 65,535`, Issue `#497`).
 pub const CUDA_MAX_GRID_YZ: u32 = 65535;
 
