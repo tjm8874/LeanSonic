@@ -129,6 +129,31 @@ def _normalize_ws(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+def _strip_rust_comments(text: str) -> str:
+    """Strip Rust `//` line comments and `/* ... */` block comments."""
+    no_block = re.sub(r"/\*.*?\*/", " ", text, flags=re.DOTALL)
+    return re.sub(r"//[^\n]*", " ", no_block)
+
+
+def _extract_inner_body(body: str) -> str:
+    """Return whitespace-normalized Rust code strictly inside the function's outer `{ ... }`."""
+    open_idx = body.find("{")
+    close_idx = body.rfind("}")
+    if open_idx == -1 or close_idx == -1 or close_idx <= open_idx:
+        raise ValueError("Malformed Rust function body (missing outer braces)")
+    return _normalize_ws(_strip_rust_comments(body[open_idx + 1 : close_idx]))
+
+
+def _require_exact_body(fn_name: str, body: str, allowed_bodies: tuple[str, ...]) -> None:
+    """Fail closed unless the ENTIRE normalized function body matches one of `allowed_bodies` (#1014)."""
+    inner = _extract_inner_body(body)
+    if inner not in allowed_bodies:
+        raise ValueError(
+            f"Refinement violation in `{fn_name}`: unsupported/unexpected return expression `{inner}` "
+            f"(expected one of {allowed_bodies})"
+        )
+
+
 def _require_clauses(fn_name: str, body: str, clauses: tuple[str, ...]) -> None:
     norm = _normalize_ws(body)
     for clause in clauses:
@@ -201,7 +226,7 @@ def validate_extracted_functions(src: str) -> tuple[dict[str, str], str]:
             if body.count(".saturating_add(") != 2 or body.count(".saturating_mul(") != 2:
                 raise ValueError("`used_bytes` expected 2 `.saturating_add(` and 2 `.saturating_mul(` calls")
         elif name == "within_budget":
-            _require_clauses(name, body, ("self.used_bytes() <= self.budget_bytes",))
+            _require_exact_body(name, body, ("self.used_bytes() <= self.budget_bytes",))
         elif name == "ceil_div":
             if ".checked_add(" not in body or ".checked_div(" not in body or ".div_ceil(" not in body:
                 raise ValueError("`ceil_div` must use checked_add/checked_div/div_ceil overflow-safe lowering")
@@ -218,15 +243,24 @@ def validate_extracted_functions(src: str) -> tuple[dict[str, str], str]:
                 ),
             )
         elif name == "new":
-            _require_clauses(name, body, ("budget_bytes,", "committed_bytes: 0"))
+            _require_exact_body(
+                name,
+                body,
+                (
+                    "Self { budget_bytes, committed_bytes: 0, }",
+                    "Self { budget_bytes, committed_bytes: 0 }",
+                ),
+            )
         elif name == "budget_bytes":
-            _require_clauses(name, body, ("self.budget_bytes",))
+            _require_exact_body(name, body, ("self.budget_bytes",))
         elif name == "committed_bytes":
-            _require_clauses(name, body, ("self.committed_bytes",))
+            _require_exact_body(name, body, ("self.committed_bytes",))
         elif name == "remaining_bytes":
-            if body.count(".saturating_sub(") != 1:
-                raise ValueError("`remaining_bytes` expected 1 `.saturating_sub(` call")
-            _require_clauses(name, body, ("self.budget_bytes.saturating_sub(self.committed_bytes)",))
+            _require_exact_body(
+                name,
+                body,
+                ("self.budget_bytes.saturating_sub(self.committed_bytes)",),
+            )
         elif name == "try_reserve":
             if ".saturating_add(" in body:
                 raise ValueError(
@@ -236,8 +270,11 @@ def validate_extracted_functions(src: str) -> tuple[dict[str, str], str]:
                 raise ValueError("`try_reserve` must use `.checked_add(` to reject overflow fail-closed")
             _require_clauses(name, body, ("if next > self.budget_bytes",))
         elif name == "release":
-            if body.count(".saturating_sub(") != 1:
-                raise ValueError("`release` expected 1 `.saturating_sub(` call")
+            _require_exact_body(
+                name,
+                body,
+                ("self.committed_bytes = self.committed_bytes.saturating_sub(bytes);",),
+            )
         bodies[name] = body
         h.update(name.encode("utf-8"))
         h.update(b":")
@@ -551,10 +588,55 @@ def run_self_test(rust_src: str) -> int:
             print(f"[FAIL] Self-test missed planted `{label}` relaxation!", file=sys.stderr)
             return 1
 
+    # 5. Negative tests (#1014 Gate 1): mutating ANY getter/constructor/release return expression
+    #    (e.g. `self.budget_bytes` -> `self.budget_bytes.saturating_add(1)`) MUST fail extraction
+    #    so regeneration cannot silently re-bless a drifted Rust return expression!
+    for label, fn_tag, old_expr, new_expr in (
+        (
+            "budget_bytes +1 drift",
+            "budget_bytes",
+            "pub fn budget_bytes(&self) -> usize {\n        self.budget_bytes\n    }",
+            "pub fn budget_bytes(&self) -> usize {\n        self.budget_bytes.saturating_add(1)\n    }",
+        ),
+        (
+            "committed_bytes +1 drift",
+            "committed_bytes",
+            "pub fn committed_bytes(&self) -> usize {\n        self.committed_bytes\n    }",
+            "pub fn committed_bytes(&self) -> usize {\n        self.committed_bytes.saturating_add(1)\n    }",
+        ),
+        (
+            "remaining_bytes +1 drift",
+            "remaining_bytes",
+            "self.budget_bytes.saturating_sub(self.committed_bytes)",
+            "self.budget_bytes.saturating_sub(self.committed_bytes).saturating_add(1)",
+        ),
+        (
+            "ledger new budget drift",
+            "new",
+            "Self {\n            budget_bytes,\n            committed_bytes: 0,\n        }",
+            "Self {\n            budget_bytes: budget_bytes.saturating_add(1),\n            committed_bytes: 0,\n        }",
+        ),
+        (
+            "ledger release +1 drift",
+            "release",
+            "self.committed_bytes = self.committed_bytes.saturating_sub(bytes);",
+            "self.committed_bytes = self.committed_bytes.saturating_sub(bytes).saturating_add(1);",
+        ),
+    ):
+        mutated_ret = rust_src.replace(old_expr, new_expr, 1)
+        assert mutated_ret != rust_src, f"mutation `{label}` did not apply"
+        try:
+            validate_extracted_functions(mutated_ret)
+        except ValueError as exc:
+            assert fn_tag in str(exc), f"unexpected error for `{label}`: {exc}"
+        else:
+            print(f"[FAIL] Self-test missed planted `{label}` mutation!", file=sys.stderr)
+            return 1
+
     print(
         "[PASS] vram_admission refinement extractor self-test: "
         "18 functions clean + planted `wrapping_mul`, `try_reserve` saturating_add, "
-        "and 3 `memory_plan_fits` strict-inequality relaxations rejected."
+        "3 `memory_plan_fits` strict-inequality relaxations, and 5 `#1014` return-expr drifts rejected."
     )
     return 0
 

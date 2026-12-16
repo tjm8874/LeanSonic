@@ -91,60 +91,116 @@ pub fn truncated_distribution(logits: &[f32], cfg: SamplingConfig) -> Vec<(u32, 
         .iter()
         .copied()
         .fold(f32::NEG_INFINITY, |a, b| if b > a { b } else { a });
-    if !max_l.is_finite() {
+    if !crate::generated_low_ir::sampling_positive_finite_f64_bits_1013_ir(
+        ((max_l as f64).abs() + 1.0).to_bits(),
+        f64::MAX.to_bits(),
+    ) {
         return vec![(0, 1.0)];
     }
 
     // Fast path for large vocabularies (e.g. 248,320): filter out negligible tail logits
-    // (`(l - max_l) / T < -20.0` has relative weight `< 2e-9`), then apply exact `top_k` & `top_p`.
-    let cutoff = max_l - 20.0 * cfg.temperature;
-    let mut cands: Vec<(u32, f64)> = Vec::with_capacity(256);
-    let mut i = 0usize;
-    while crate::generated_low_ir::sampling_index_continue_995_ir(i as u64, logits.len() as u64) {
-        let v = logits[i];
-        if v >= cutoff {
-            let w = (((v - max_l) as f64) * inv_t).exp();
-            if w > 0.0 {
-                cands.push((i as u32, w));
-            }
-        }
-        i += 1;
-    }
-    if cands.is_empty() {
-        return vec![(0, 1.0)];
-    }
-
-    // Sort descending by weight (tie-break by ascending token ID for deterministic 0-ULP order).
-    cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-    if crate::generated_low_ir::sampling_should_truncate_topk_995_ir(
-        cfg.top_k as u64,
-        cands.len() as u64,
-    ) {
-        cands.truncate(cfg.top_k);
-    }
-
-    let sum_all: f64 = cands.iter().map(|&(_, w)| w).sum();
-    if sum_all <= 0.0 || !sum_all.is_finite() {
-        return vec![(cands[0].0, 1.0)];
-    }
-
-    // Apply nucleus `top_p` truncation (always keeping at least the top-1 token).
+    // (`(l - max_l) / T < -20.0` has relative weight `< exp(-20) ≈ 2.06e-9`), then verify
+    // via the Lean-certified tail-exclusion mass bound (`#1013`) that `top_p` cutoff count `keep`
+    // is invariant to all excluded candidates; if not certified, recompute over all candidates.
+    let max_l_f64 = max_l as f64;
+    let cutoff_f64 = max_l_f64 - 20.0 * (cfg.temperature as f64);
+    let cutoff_bits = (cutoff_f64 + 0.0).to_bits();
+    let cutoff_ord = cutoff_bits ^ ((((cutoff_bits as i64) >> 63) as u64) | (1u64 << 63));
     let top_p = (cfg.top_p as f64).clamp(1e-6, 1.0);
-    if top_p < 1.0 {
-        let mut cum = 0.0;
-        let mut keep = 0usize;
-        while crate::generated_low_ir::sampling_index_continue_995_ir(
-            keep as u64,
-            cands.len() as u64,
-        ) {
-            cum += cands[keep].1 / sum_all;
-            keep += 1;
-            if cum >= top_p {
-                break;
+    let top_p_bits = top_p.to_bits();
+    let mut force_all = 0u64;
+    let mut cands: Vec<(u32, f64)> = Vec::with_capacity(256);
+
+    while crate::generated_low_ir::sampling_index_continue_995_ir(force_all, 2) {
+        cands.clear();
+        let mut dropped_finite = 0u64;
+        let mut i = 0usize;
+        while crate::generated_low_ir::sampling_index_continue_995_ir(i as u64, logits.len() as u64)
+        {
+            let v_f64 = logits[i] as f64;
+            let v_finite = crate::generated_low_ir::sampling_positive_finite_f64_bits_1013_ir(
+                (v_f64.abs() + 1.0).to_bits(),
+                f64::MAX.to_bits(),
+            );
+            let v_bits = (v_f64 + 0.0).to_bits();
+            let v_ord = v_bits ^ ((((v_bits as i64) >> 63) as u64) | (1u64 << 63));
+            if v_finite
+                && crate::generated_low_ir::sampling_prefilter_include_1013_ir(
+                    v_ord, cutoff_ord, force_all,
+                )
+            {
+                let w = ((v_f64 - max_l_f64) * inv_t).exp();
+                if crate::generated_low_ir::sampling_positive_finite_f64_bits_1013_ir(
+                    w.to_bits(),
+                    f64::MAX.to_bits(),
+                ) {
+                    cands.push((i as u32, w));
+                }
+            } else {
+                dropped_finite += u64::from(v_finite);
             }
+            i += 1;
         }
-        cands.truncate(keep.max(1));
+        if !crate::generated_low_ir::sampling_index_continue_995_ir(0, cands.len() as u64) {
+            return vec![(0, 1.0)];
+        }
+
+        // Sort descending by weight (tie-break by ascending token ID for deterministic 0-ULP order).
+        cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let pre_topk_len = cands.len() as u64;
+        if crate::generated_low_ir::sampling_should_truncate_topk_995_ir(
+            cfg.top_k as u64,
+            pre_topk_len,
+        ) {
+            cands.truncate(cfg.top_k);
+        }
+
+        let sum_all: f64 = cands.iter().map(|&(_, w)| w).sum();
+        if !crate::generated_low_ir::sampling_positive_finite_f64_bits_1013_ir(
+            sum_all.to_bits(),
+            f64::MAX.to_bits(),
+        ) {
+            return vec![(cands[0].0, 1.0)];
+        }
+
+        // Apply nucleus `top_p` truncation (always keeping at least the top-1 token) and
+        // check the Lean-certified tail-exclusion mass bound (`#1013`).
+        if crate::generated_low_ir::sampling_nucleus_active_1013_ir(top_p_bits, 1.0_f64.to_bits()) {
+            let mut prefix_mass = 0.0;
+            let mut keep = 0usize;
+            while crate::generated_low_ir::sampling_index_continue_995_ir(
+                keep as u64,
+                cands.len() as u64,
+            ) {
+                prefix_mass += cands[keep].1;
+                keep += 1;
+                let cum = prefix_mass / sum_all;
+                if crate::generated_low_ir::sampling_nucleus_stop_1013_ir(cum.to_bits(), top_p_bits)
+                {
+                    break;
+                }
+            }
+            let dropped_tail = crate::generated_low_ir::sampling_prefilter_tail_count_1013_ir(
+                cfg.top_k as u64,
+                pre_topk_len,
+                dropped_finite,
+            );
+            let tail_upper_safe = (dropped_tail as f64) * (-20.0_f64).exp() * (1.0 + 1e-12)
+                + 64.0 * f64::EPSILON * sum_all;
+            let lower_cum = prefix_mass / (sum_all + tail_upper_safe);
+            if crate::generated_low_ir::sampling_prefilter_needs_recompute_1013_ir(
+                dropped_tail,
+                1,
+                lower_cum.to_bits(),
+                top_p_bits,
+            ) {
+                force_all = 1;
+                continue;
+            }
+            cands.truncate(keep.max(1));
+        }
+        break;
     }
 
     let sum_kept: f64 = cands.iter().map(|&(_, w)| w).sum();
@@ -1741,5 +1797,184 @@ mod tests {
         assert!(shortlist_q_slot_in_bounds_998_ir(0, 1));
         assert!(!shortlist_q_slot_in_bounds_998_ir(1, 1));
         assert!(!shortlist_q_slot_in_bounds_998_ir(0, 0));
+    }
+
+    /// Independent full-candidate nucleus oracle (no -20*T pre-filtering) for Gate 3 `#1013`.
+    fn independent_full_nucleus_oracle(logits: &[f32], cfg: SamplingConfig) -> Vec<(u32, f64)> {
+        let max_l = logits
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, |a, b| if b > a { b } else { a });
+        let inv_t = 1.0 / (cfg.temperature as f64);
+        let mut cands: Vec<(u32, f64)> = logits
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &v)| {
+                if !v.is_finite() {
+                    return None;
+                }
+                let w = (((v as f64) - (max_l as f64)) * inv_t).exp();
+                (w > 0.0 && w.is_finite()).then_some((i as u32, w))
+            })
+            .collect();
+        cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        if cfg.top_k > 0 && cfg.top_k < cands.len() {
+            cands.truncate(cfg.top_k);
+        }
+        let sum_all: f64 = cands.iter().map(|&(_, w)| w).sum();
+        let top_p = (cfg.top_p as f64).clamp(1e-6, 1.0);
+        if top_p < 1.0 {
+            let mut prefix = 0.0;
+            let mut keep = 0usize;
+            for &(_, w) in &cands {
+                prefix += w;
+                keep += 1;
+                if prefix / sum_all >= top_p {
+                    break;
+                }
+            }
+            cands.truncate(keep.max(1));
+        }
+        let sum_kept: f64 = cands.iter().map(|&(_, w)| w).sum();
+        for (_, w) in &mut cands {
+            *w /= sum_kept;
+        }
+        cands
+    }
+
+    #[test]
+    fn red_green_1013_top_p_tie_boundary_matches_full_oracle_and_detects_prefilter_mutant() {
+        use crate::generated_low_ir::{
+            sampling_prefilter_needs_recompute_1013_ir, sampling_prefilter_tail_count_1013_ir,
+        };
+
+        let cfg = SamplingConfig {
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 0.5,
+            ..SamplingConfig::default()
+        };
+
+        // 1. Exact Issue #1013 reproducers: [0, 0, -21] vs [0, 0, -20]
+        for (label, logits) in [
+            ("tail -21 (below -20 cutoff)", vec![0.0f32, 0.0, -21.0]),
+            ("tail -20 (at -20 cutoff)", vec![0.0f32, 0.0, -20.0]),
+            (
+                "3-way tie + tail -25 at top_p=0.5",
+                vec![0.0f32, 0.0, 0.0, -25.0],
+            ),
+            (
+                "2-way tie + 100 tail -22 tokens",
+                [vec![0.0f32, 0.0], vec![-22.0f32; 100]].concat(),
+            ),
+        ] {
+            let got = truncated_distribution(&logits, cfg);
+            let want = independent_full_nucleus_oracle(&logits, cfg);
+            assert_eq!(got.len(), want.len(), "{label}: keep count mismatch");
+            for (a, b) in got.iter().zip(want.iter()) {
+                assert_eq!(a.0, b.0, "{label}: token ID mismatch");
+                assert!(
+                    (a.1 - b.1).abs() <= 1e-15,
+                    "{label}: prob mismatch {} vs {}",
+                    a.1,
+                    b.1
+                );
+            }
+        }
+
+        // Exact 50/50 probabilities for [0, 0, -21]
+        let dist_m21 = truncated_distribution(&[0.0, 0.0, -21.0], cfg);
+        assert_eq!(dist_m21, vec![(0, 0.5), (1, 0.5)]);
+
+        // 2. Coupled verification over 10,000 steps (seed=42): ID 0 and ID 1 MUST split ~50/50
+        let logits_m21 = [0.0f32, 0.0, -21.0];
+        let mut c0 = 0usize;
+        let mut c1 = 0usize;
+        for step in 0..10_000u64 {
+            let (acc, tok) =
+                coupled_draft_temp_verify_step(&logits_m21, &logits_m21, cfg, 1.0, 42, step);
+            assert!(acc, "identical target==draft must always accept");
+            match tok {
+                0 => c0 += 1,
+                1 => c1 += 1,
+                other => panic!("unexpected token {other} outside 2-candidate nucleus"),
+            }
+        }
+        assert!(
+            c0 > 4500 && c1 > 4500 && c0 + c1 == 10_000,
+            "expected balanced ~50/50 split on [0, 0, -21], got {c0}:{c1}"
+        );
+
+        // 3. Threshold straddling tests (just below & just above 0.5) + top_k interactions
+        for &(top_p, top_k) in &[
+            (0.499_999_9_f32, 0usize),
+            (0.5_f32, 0usize),
+            (0.500_000_1_f32, 0usize),
+            (0.5_f32, 2usize),
+            (0.5_f32, 3usize),
+            (0.75_f32, 0usize),
+        ] {
+            let c = SamplingConfig {
+                temperature: 1.0,
+                top_k,
+                top_p,
+                ..SamplingConfig::default()
+            };
+            for logits in [
+                vec![0.0f32, 0.0, -21.0],
+                vec![0.0f32, 0.0, -20.0],
+                vec![0.0f32, 0.0, -19.999],
+                vec![1.0f32, 1.0, -19.5],
+                vec![0.0f32, -0.0001, -21.0],
+            ] {
+                let got = truncated_distribution(&logits, c);
+                let want = independent_full_nucleus_oracle(&logits, c);
+                assert_eq!(
+                    got.len(),
+                    want.len(),
+                    "top_p={top_p}, top_k={top_k}, logits={logits:?}: keep mismatch"
+                );
+                for (a, b) in got.iter().zip(want.iter()) {
+                    assert_eq!(a.0, b.0);
+                    assert!((a.1 - b.1).abs() <= 1e-15);
+                }
+            }
+        }
+
+        // 4. Planted-fault detector: forcing pre-filter always-on (ignoring recompute guard)
+        //    diverges from the full oracle on [0, 0, -21], and the Lean recompute IR catches it!
+        let dropped_tail = sampling_prefilter_tail_count_1013_ir(0, 2, 1);
+        assert_eq!(dropped_tail, 1);
+        let tail_upper = (-20.0_f64).exp() * (1.0 + 1e-12) + 64.0 * f64::EPSILON * 2.0;
+        let lower_cum = 1.0_f64 / (2.0_f64 + tail_upper);
+        assert!(
+            sampling_prefilter_needs_recompute_1013_ir(
+                dropped_tail,
+                1,
+                lower_cum.to_bits(),
+                0.5_f64.to_bits()
+            ),
+            "Lean recompute guard MUST flag [0, 0, -21] at top_p=0.5"
+        );
+        // Contrast: high-confidence [10, 0, -25] at top_p=0.9 is certified invariant (no recompute).
+        let hi_sum = 1.0_f64 + (-10.0_f64).exp();
+        let hi_lower = 1.0_f64 / (hi_sum + tail_upper);
+        assert!(
+            !sampling_prefilter_needs_recompute_1013_ir(
+                1,
+                1,
+                hi_lower.to_bits(),
+                0.9_f64.to_bits()
+            ),
+            "high-confidence step must stay on fast path without full recompute"
+        );
+        // Mutant simulation (pre-filter always on, no recompute) MUST be detected against oracle:
+        let mutant_prefilter_only = truncated_distribution(&[0.0, 0.0], cfg);
+        let oracle_m21 = independent_full_nucleus_oracle(&[0.0, 0.0, -21.0], cfg);
+        assert_ne!(
+            mutant_prefilter_only.len(),
+            oracle_m21.len(),
+            "always-prefilter mutant must fail parity against full oracle on [0, 0, -21]"
+        );
     }
 }

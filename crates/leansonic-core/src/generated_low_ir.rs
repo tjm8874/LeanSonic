@@ -840,3 +840,51 @@ pub const fn forespark_default_max_k_1007_ir() -> u64 {
 pub const fn forespark_bucket_covers_1007_ir(b: u64, rows: u64) -> bool {
     ((rows) <= (b))
 }
+
+/// Exact #1013 prefilter inclusion guard (`force_all != 0 || v_ord >= cutoff_ord`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_prefilter_include_1013_ir(v_ord: u64, cutoff_ord: u64, force_all: u64) -> bool {
+    (((0u64) < (force_all)) || ((cutoff_ord) <= (v_ord)))
+}
+
+/// Exact #1013 upper-bound count of dropped finite tail candidates that could survive top_k.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_prefilter_tail_count_1013_ir(top_k: u64, kept_len: u64, dropped_len: u64) -> u64 {
+    (if ((top_k) == (0u64)) { dropped_len } else { (if ((top_k) <= (kept_len)) { 0u64 } else { ({ let _a = dropped_len; let _b = (top_k).saturating_sub(kept_len); if _a <= _b { _a } else { _b } }) }) })
+}
+
+/// Exact #1013 bit-ordered non-negative f64 guard (`top_p < 1.0`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_nucleus_active_1013_ir(top_p_bits: u64, one_bits: u64) -> bool {
+    ((top_p_bits) < (one_bits))
+}
+
+/// Exact #1013 bit-ordered non-negative f64 nucleus cutoff stop guard (`cum >= top_p`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_nucleus_stop_1013_ir(cum_bits: u64, top_p_bits: u64) -> bool {
+    ((top_p_bits) <= (cum_bits))
+}
+
+/// Exact #1013 tail-exclusion invariance certificate check: true iff full-candidate recompute is required.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_prefilter_needs_recompute_1013_ir(dropped_tail: u64, top_p_active: u64, lower_cum_bits: u64, top_p_bits: u64) -> bool {
+    ((((0u64) < (dropped_tail)) && ((0u64) < (top_p_active))) && ((lower_cum_bits) < (top_p_bits)))
+}
+
+/// Exact #1013 IEEE-754 f64 positive-finite bit guard (`0 < bits <= f64::MAX.to_bits()`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_positive_finite_f64_bits_1013_ir(bits: u64, max_finite_bits: u64) -> bool {
+    (((0u64) < (bits)) && ((bits) <= (max_finite_bits)))
+}
