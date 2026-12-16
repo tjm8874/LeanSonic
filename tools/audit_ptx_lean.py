@@ -33,7 +33,9 @@ import re
 import sys
 from pathlib import Path
 
+SM120_CARVEOUT_SAFE_SMEM_BYTES = 65_536
 SM120_MAX_OPTIN_SMEM_BYTES = 101_376
+CUDA_MAX_GRID_YZ = 65_535
 PTX_MAX_NAMED_BARRIERS = 16
 PTX_MAX_CTA_THREADS = 1024
 PTX_WARP_SIZE = 32
@@ -501,6 +503,62 @@ def audit_ptx_text(label: str, raw_src: str) -> list[str]:
     return violations
 
 
+def extract_ptx_launch_metadata(raw_src: str) -> dict[str, dict[str, int]]:
+    """Extract per-`.entry` static `.shared` total bytes and max `bar.sync` thread count (#1029)."""
+    meta: dict[str, dict[str, int]] = {}
+    for kname, raw_body in split_ptx_entries(raw_src):
+        body = strip_comments(raw_body)
+        total_static_smem = 0
+        for m in RE_PTX_SHARED_DECL.finditer(body):
+            ty1, ty2, _sym, count_s = m.groups()
+            if count_s == "":
+                continue
+            elem_b = ptx_decl_elem_bytes(ty1, ty2)
+            cnt = int(count_s) if count_s is not None else 1
+            total_static_smem += elem_b * cnt
+        min_bar_threads = 0
+        for m in RE_BAR_SYNC.finditer(body):
+            cnt = int(m.group(2))
+            if cnt > min_bar_threads:
+                min_bar_threads = cnt
+        meta[kname] = {
+            "static_smem_bytes": total_static_smem,
+            "min_bar_threads": min_bar_threads,
+        }
+    return meta
+
+
+def validate_ptx_launch_contract(
+    entry: str,
+    ptx_meta: dict[str, dict[str, int]],
+    grid: tuple[int, int, int],
+    block_x: int,
+    dyn_smem_bytes: int,
+    opt_in_max_smem: bool,
+) -> list[str]:
+    """Cross-audit host launch parameters against PTX `.entry` metadata (`#1029`, mirrors Lean 4)."""
+    if entry not in ptx_meta:
+        return [f"{entry}: entry point not found in PTX metadata"]
+    static_smem = ptx_meta[entry]["static_smem_bytes"]
+    min_bar = ptx_meta[entry]["min_bar_threads"]
+    smem_cap = SM120_MAX_OPTIN_SMEM_BYTES if opt_in_max_smem else SM120_CARVEOUT_SAFE_SMEM_BYTES
+    gx, gy, gz = grid
+    errs: list[str] = []
+    if gx <= 0 or gy <= 0 or gy > CUDA_MAX_GRID_YZ or gz <= 0 or gz > CUDA_MAX_GRID_YZ:
+        errs.append(f"{entry}: invalid grid ({gx}, {gy}, {gz})")
+    if block_x <= 0 or block_x > PTX_MAX_CTA_THREADS or (block_x % PTX_WARP_SIZE) != 0:
+        errs.append(f"{entry}: invalid warp-aligned block_x={block_x}")
+    if block_x < min_bar:
+        errs.append(
+            f"{entry}: launch block_x={block_x} < PTX bar.sync min_bar_threads={min_bar} (deadlock hazard)"
+        )
+    if static_smem < 0 or dyn_smem_bytes < 0 or static_smem > smem_cap or dyn_smem_bytes > smem_cap - static_smem:
+        errs.append(
+            f"{entry}: SMEM overflow static={static_smem} + dyn={dyn_smem_bytes} > cap={smem_cap} (opt_in={opt_in_max_smem})"
+        )
+    return errs
+
+
 def audit_source_text(label: str, raw_src: str) -> list[str]:
     """Audit CUDA/PTX source text and return a list of safety violation strings."""
     if is_ptx_source(label, raw_src):
@@ -792,6 +850,39 @@ def run_self_test() -> int:
 
     print(
         f"[PASS] Expanded PTX + MAP self-test: 1 clean + {len(ptx_mutations)} planted-fault PTX mutations verified (100% kill rate)."
+    )
+
+    # Issue #1029: PTX LaunchContract metadata extraction & host/PTX drift detection self-test
+    contract_ptx = """
+    .version 8.7
+    .target sm_120a
+    .visible .entry contract_kernel() {
+        .shared .align 16 .b8 smem_static[32768];
+        bar.sync 1, 256;
+        ret;
+    }
+    """
+    meta = extract_ptx_launch_metadata(contract_ptx)
+    if meta.get("contract_kernel") != {"static_smem_bytes": 32768, "min_bar_threads": 256}:
+        print(f"[FAIL] #1029 PTX launch metadata extraction mismatch: {meta}", file=sys.stderr)
+        return 1
+    if validate_ptx_launch_contract("contract_kernel", meta, (4, 1, 1), 256, 32768, False):
+        print("[FAIL] #1029 clean LaunchContract unexpectedly rejected", file=sys.stderr)
+        return 1
+    bad_contracts = [
+        ("bar_sync_underflow", (4, 1, 1), 128, 0, False),
+        ("no_optin_smem_overflow", (4, 1, 1), 256, 32768 + 16, False),
+        ("optin_smem_overflow", (4, 1, 1), 256, SM120_MAX_OPTIN_SMEM_BYTES - 32768 + 16, True),
+        ("u32_wrap_smem", (4, 1, 1), 256, (1 << 32) - 1, True),
+        ("unaligned_block_x", (4, 1, 1), 255, 0, False),
+        ("zero_grid_x", (0, 1, 1), 256, 0, False),
+    ]
+    for label, grid, bx, dyn_smem, opt_in in bad_contracts:
+        if not validate_ptx_launch_contract("contract_kernel", meta, grid, bx, dyn_smem, opt_in):
+            print(f"[FAIL] #1029 LaunchContract drift `{label}` was NOT caught!", file=sys.stderr)
+            return 1
+    print(
+        f"[PASS] LaunchContract PTX cross-audit self-test (#1029): 1 clean + {len(bad_contracts)} host/PTX drift faults verified."
     )
     return 0
 

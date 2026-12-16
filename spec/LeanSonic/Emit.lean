@@ -23,6 +23,7 @@ import LeanSonic.Proofs.Qwen38GdnWy
 import LeanSonic.Proofs.CpuAvxMoe
 import LeanSonic.Proofs.HadamardKvStickySlot
 import LeanSonic.Proofs.DiskRestoreSplitEquiv
+import LeanSonic.Proofs.PtxKernelSafety
 import LeanSonic.ConfigSchema
 import LeanSonic.Proofs.FeatureZeroUlpContract
 import LeanSonic.Proofs.VramAdmission
@@ -1160,7 +1161,8 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.specSampling1030Fns ++
         LeanSonic.Proofs.DiskRestoreSplitEquiv.nvmePrefixCache1022Fns ++
         LeanSonic.Proofs.servingCachedTokens1031Fns ++
-        LeanSonic.Proofs.gdnCkptAnchor1023Fns))
+        LeanSonic.Proofs.gdnCkptAnchor1023Fns ++
+        LeanSonic.Proofs.PtxKernelSafety.launchContract1029Fns))
   IO.FS.writeFile perfLawsJsonPath LeanSonic.Core.PerfBound.emitPerfLawsSsotJson
   IO.println s!"[leansonic-gen] Verified proofs OK -> emitted {rsPath}, {cuhPath}, {cfgRsPath}, {cfgMdPath}, {featRsPath}, {skuRsPath}, {niRsPath}, {archMdPath}, {emitKernelPath}, {lowIrRsPath}, and {perfLawsJsonPath}"
   return 0

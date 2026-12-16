@@ -142,7 +142,7 @@ impl Qwen4GpuEngine {
                 ));
             }
         };
-        self.launch_pdl_dyn(fn_h, gx, 1, bx, 67_584, &mut args)
+        self.launch_pdl_dyn(fn_h, gx, 1, bx, 67_584, true, &mut args)
     }
 
     #[allow(clippy::too_many_arguments)]

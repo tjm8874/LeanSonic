@@ -189,6 +189,12 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     of a slot's turn-end anchor across multi-turn tool loops, backed by Lean 4 SSOT proofs and
     `LowRustIR` (`HadamardKvStickySlot.lean::non_anchor_never_overwrites_anchor_same_bucket_1023`,
     `anchor_preserved_on_eviction_when_non_anchor_exists_1023`); zero external code copied.
+  - Rust FFI ⇄ PTX kernel launch contract Lean 4 SSOT (`NVIDIA/cuda-rust` / `cuda-oxide` v0.5,
+    Apache-2.0 License; *Scaling Verification of Cryptographic Software with Aeneas, Rust, and
+    Lean*, `arXiv:2609.15648`, CC BY 4.0 / `microsoft/SymCrypt`, MIT License — Issue `#1029`):
+    clean-room `LaunchContractSpec` and overflow-free `validate_cuda_launch_contract` Lean 4
+    `LowRustIR` guard wired into `cuda_ffi.rs` / `qwen4_gpu/mod.rs` plus PTX metadata cross-audit
+    in `tools/audit_ptx_lean.py`; zero external code copied.
   - QSA Verify hardware `cvt.rn.f16x2.e2m1x2` `--kv nvfp4` unpack, 2-query zero-SMEM dense shared
     KV sweep, and multi-query shared `idx_block_k_fp16` block scorer (`jesdga95/basalt`
     `631600e40a` / `9e0ab9b197` / `641cb6f0d2` / `PR #2179`, MIT License — Issue `#693`):

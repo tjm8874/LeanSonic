@@ -2300,22 +2300,13 @@ impl Qwen4GpuEngine {
         args: &mut [*mut c_void],
     ) -> Result<(), String> {
         if self.ctx.api.cuLaunchKernelEx.is_some() {
-            let max_yz = crate::generated_spec::CUDA_MAX_GRID_YZ;
-            if gy > max_yz {
-                let loc = core::panic::Location::caller();
-                return Err(format!(
-                    "CUDA grid.y ceiling exceeded at {}:{} (gx={gx}, gy={gy}, max_yz={max_yz})",
-                    loc.file(),
-                    loc.line()
-                ));
-            }
-            return crate::cuda_ffi::launch_pdl_3d(
+            let contract =
+                crate::cuda_ffi::CudaLaunchContract::new((gx, gy, 1), bx, 0, 0, false, 0);
+            return crate::cuda_ffi::launch_pdl_3d_with_contract(
                 &self.ctx,
                 self.ctx.compute_stream,
                 func,
-                (gx, gy, 1),
-                bx,
-                0,
+                contract,
                 args,
             );
         }
@@ -2333,29 +2324,20 @@ impl Qwen4GpuEngine {
         args: &mut [*mut c_void],
     ) -> Result<(), String> {
         if self.ctx.api.cuLaunchKernelEx.is_some() {
-            let max_yz = crate::generated_spec::CUDA_MAX_GRID_YZ;
-            if gy > max_yz || gz > max_yz {
-                let loc = core::panic::Location::caller();
-                return Err(format!(
-                    "CUDA grid.y/z ceiling exceeded at {}:{} (gx={gx}, gy={gy}, gz={gz}, max_yz={max_yz})",
-                    loc.file(),
-                    loc.line()
-                ));
-            }
-            return crate::cuda_ffi::launch_pdl_3d(
+            let contract =
+                crate::cuda_ffi::CudaLaunchContract::new((gx, gy, gz), bx, 0, 0, false, 0);
+            return crate::cuda_ffi::launch_pdl_3d_with_contract(
                 &self.ctx,
                 self.ctx.compute_stream,
                 func,
-                (gx, gy, gz),
-                bx,
-                0,
+                contract,
                 args,
             );
         }
         self.launch_3d(func, gx, gy, gz, bx, args)
     }
 
-    #[allow(dead_code)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     #[track_caller]
     pub(super) fn launch_pdl_dyn(
         &self,
@@ -2364,32 +2346,30 @@ impl Qwen4GpuEngine {
         gy: u32,
         bx: u32,
         dyn_smem_bytes: u32,
+        opt_in_max_smem: bool,
         args: &mut [*mut c_void],
     ) -> Result<(), String> {
         if self.ctx.api.cuLaunchKernelEx.is_some() {
-            let max_yz = crate::generated_spec::CUDA_MAX_GRID_YZ;
-            if gy > max_yz {
-                let loc = core::panic::Location::caller();
-                return Err(format!(
-                    "CUDA grid.y ceiling exceeded at {}:{} (gx={gx}, gy={gy}, max_yz={max_yz})",
-                    loc.file(),
-                    loc.line()
-                ));
-            }
-            return crate::cuda_ffi::launch_pdl_3d(
+            let contract = crate::cuda_ffi::CudaLaunchContract::new(
+                (gx, gy, 1),
+                bx,
+                0,
+                dyn_smem_bytes,
+                opt_in_max_smem,
+                0,
+            );
+            return crate::cuda_ffi::launch_pdl_3d_with_contract(
                 &self.ctx,
                 self.ctx.compute_stream,
                 func,
-                (gx, gy, 1),
-                bx,
-                dyn_smem_bytes,
+                contract,
                 args,
             );
         }
-        self.launch_dyn(func, gx, gy, bx, dyn_smem_bytes, args)
+        self.launch_dyn(func, gx, gy, bx, dyn_smem_bytes, opt_in_max_smem, args)
     }
 
-    #[allow(dead_code)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     #[track_caller]
     pub(super) fn launch_dyn(
         &self,
@@ -2398,17 +2378,19 @@ impl Qwen4GpuEngine {
         gy: u32,
         bx: u32,
         dyn_smem_bytes: u32,
+        opt_in_max_smem: bool,
         args: &mut [*mut c_void],
     ) -> Result<(), String> {
         let loc = core::panic::Location::caller();
-        let max_yz = crate::generated_spec::CUDA_MAX_GRID_YZ;
-        if gy > max_yz {
-            return Err(format!(
-                "CUDA grid.y ceiling exceeded at {}:{} (gx={gx}, gy={gy}, max_yz={max_yz})",
-                loc.file(),
-                loc.line()
-            ));
-        }
+        let contract = crate::cuda_ffi::CudaLaunchContract::new(
+            (gx, gy, 1),
+            bx,
+            0,
+            dyn_smem_bytes,
+            opt_in_max_smem,
+            0,
+        );
+        contract.verify(&format!("qwen4_dyn @ {}:{}", loc.file(), loc.line()))?;
         unsafe {
             check_cu(
                 (self.ctx.api.cuLaunchKernel)(
@@ -2444,14 +2426,8 @@ impl Qwen4GpuEngine {
         args: &mut [*mut c_void],
     ) -> Result<(), String> {
         let loc = core::panic::Location::caller();
-        let max_yz = crate::generated_spec::CUDA_MAX_GRID_YZ;
-        if gy > max_yz || gz > max_yz {
-            return Err(format!(
-                "CUDA grid.y/z ceiling exceeded at {}:{} (gx={gx}, gy={gy}, gz={gz}, max_yz={max_yz})",
-                loc.file(),
-                loc.line()
-            ));
-        }
+        let contract = crate::cuda_ffi::CudaLaunchContract::new((gx, gy, gz), bx, 0, 0, false, 0);
+        contract.verify(&format!("qwen4_3d @ {}:{}", loc.file(), loc.line()))?;
         unsafe {
             check_cu(
                 (self.ctx.api.cuLaunchKernel)(
@@ -3135,6 +3111,7 @@ impl Qwen4GpuEngine {
                 1,
                 512,
                 55_296,
+                false,
                 &mut a1,
             )?;
         } else {

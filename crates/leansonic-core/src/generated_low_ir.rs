@@ -1120,3 +1120,11 @@ pub const fn gdn_ckpt_victim_better_1023_ir(cand_is_anchor: bool, best_is_anchor
 pub const fn gdn_ckpt_should_mark_anchor_1023_ir(is_strict_live_continuation: bool) -> bool {
     (!(is_strict_live_continuation))
 }
+
+/// Exact #1029 Rust FFI <-> PTX kernel launch contract verifier (overflow-free, panic-free, warp/barrier/SMEM checked).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn validate_cuda_launch_contract(grid_x: u64, grid_y: u64, grid_z: u64, block_x: u64, static_smem_bytes: u64, dynamic_smem_bytes: u64, opt_in_max_smem: bool, min_bar_threads: u64) -> bool {
+    ({ let smem_cap: u64 = (if opt_in_max_smem { 101376u64 } else { 65536u64 }); ((((((((((((0u64) < (grid_x)) && ((0u64) < (grid_y))) && ((grid_y) <= (65535u64))) && ((0u64) < (grid_z))) && ((grid_z) <= (65535u64))) && ((0u64) < (block_x))) && ((block_x) <= (1024u64))) && (((match (block_x).checked_rem(32u64) { Some(v) => v, None => 0u64 })) == (0u64))) && ((min_bar_threads) <= (block_x))) && ((static_smem_bytes) <= (smem_cap))) && ((dynamic_smem_bytes) <= ((smem_cap).saturating_sub(static_smem_bytes)))) })
+}
