@@ -264,3 +264,11 @@ pub const fn eval_perf_verdict_v320_packed_ir(measured_ns: u64, lb_ns: u64, e2e_
 pub const fn plan_q4_bq_multi4_v320_packed_ir(tot_rows: u64, cols: u64, b: u64, xq_non_null: u64, fmt: u64, rows_aligned8: u64, sm_count: u64) -> u64 {
     ({ let gx16: u64 = ({ let _d = 16u64; if _d == 0u64 { 0u64 } else { (tot_rows).div_ceil(_d) } }); ({ let gx32: u64 = ({ let _d = 32u64; if _d == 0u64 { 0u64 } else { (tot_rows).div_ceil(_d) } }); ({ let gx64: u64 = ({ let _d = 64u64; if _d == 0u64 { 0u64 } else { (tot_rows).div_ceil(_d) } }); (if (((0u64) < (tot_rows)) && (((cols) == (2048u64)) && ((fmt) != (3u64)))) { (if ((b) == (1u64)) { (if ((gx16) <= (65535u64)) { ((((gx16) | (((256u64) << 16u32)))) | (((1u64) << 32u32))) } else { 0u64 }) } else { (if (((xq_non_null) != (0u64)) && (((2u64) <= (b)) && (((b) <= (8u64)) && ((rows_aligned8) != (0u64))))) { (if ((sm_count) < (96u64)) { (if ((gx32) <= (65535u64)) { ((((gx32) | (((128u64) << 16u32)))) | (((2u64) << 32u32))) } else { 0u64 }) } else { (if ((gx64) <= (65535u64)) { ((((gx64) | (((256u64) << 16u32)))) | (((3u64) << 32u32))) } else { 0u64 }) }) } else { 0u64 }) }) } else { 0u64 }) }) }) })
 }
+
+/// Lean #966 LowRustIR: pure predicate deciding whether a parked snapshot is superseded by a strict extension or <=25% checkpoint-covered tail rewrite.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn is_superseded_tail_snapshot_966_ir(same_identity: bool, e_len: u64, c_len: u64, lcp_len: u64, e_deepest_shared_ckpt: u64, c_covers_shared_ckpt: bool) -> bool {
+    (if (((((!(same_identity)) || ((e_len) == (0u64))) || ((lcp_len) == (0u64))) || ((e_len) < (lcp_len))) || ((c_len) < (lcp_len))) { false } else { (if (((e_len) < (c_len)) && ((lcp_len) == (e_len))) { true } else { ({ let tail_diff: u64 = (e_len).saturating_sub(lcp_len); (((((tail_diff) <= (((e_len) >> 2u32))) && ((0u64) < (e_deepest_shared_ckpt))) && ((e_deepest_shared_ckpt) <= (lcp_len))) && c_covers_shared_ckpt) }) }) })
+}

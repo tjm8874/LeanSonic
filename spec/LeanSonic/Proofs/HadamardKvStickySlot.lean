@@ -11,6 +11,7 @@
   and tessera (`kindlingai/tessera#1247`, MIT). See `CREDITS.md`.
 -/
 import LeanSonic.Axioms
+import LeanSonic.Core.LowRustIR
 import LeanSonic.Proofs.RooflineLaws
 
 namespace LeanSonic.Proofs
@@ -1148,5 +1149,134 @@ theorem evict_overlap_exclusive_staging_and_order_919
     64 * (c + 1) ≤ 64 * totalChunks := by
   unfold evictStagingMutSafe
   refine ⟨by decide, by decide, by omega⟩
+
+-- ============================================================================
+-- Issue #966: Tail-Rewritten Superseded Parked Snapshot Reclamation (SSOT + LowRustIR)
+-- ============================================================================
+
+/-- Pure decidable predicate certifying when an existing parked snapshot `e` (`eLen` tokens)
+    is strictly superseded by an outgoing/newly-parked conversation `c` (`cLen` tokens) sharing
+    longest common prefix `lcpLen`:
+    1. Model/quant/loop identity matches (`sameIdentity = true`), `0 < lcpLen ≤ min eLen cLen`.
+    2. Either `e` is a strict prefix of `c` (`eLen < cLen ∧ lcpLen = eLen`), OR
+    3. Tail-rewritten continuation: the diverged suffix of `e` is at most `25%` (`eLen - lcpLen ≤ eLen / 4`),
+       `e` has a usable shared checkpoint `0 < eDeepestSharedCkpt ≤ lcpLen`, and `c` already covers it. -/
+def isSupersededTailSnapshot966
+    (sameIdentity : Bool) (eLen cLen lcpLen eDeepestSharedCkpt : Nat)
+    (cCoversSharedCkpt : Bool) : Bool :=
+  if !sameIdentity || eLen == 0 || lcpLen == 0 || lcpLen > eLen || lcpLen > cLen then
+    false
+  else if eLen < cLen && lcpLen == eLen then
+    true
+  else
+    let tailDiff := eLen - lcpLen
+    decide (tailDiff ≤ eLen / 4) &&
+    decide (0 < eDeepestSharedCkpt) &&
+    decide (eDeepestSharedCkpt ≤ lcpLen) &&
+    cCoversSharedCkpt
+
+/-- **Theorem (`superseded_tail_non_clobber_shared_root_966`, Issue #966)**:
+    When two sessions diverge by more than `25%` of `e` (`eLen / 4 < eLen - lcpLen`, e.g.,
+    unrelated sessions sharing only a 2K system prompt on a 16K conversation),
+    `isSupersededTailSnapshot966` MUST return `false`. -/
+theorem superseded_tail_non_clobber_shared_root_966
+    (sameIdentity : Bool) (eLen cLen lcpLen eDeepestSharedCkpt : Nat)
+    (cCoversSharedCkpt : Bool)
+    (hWideDiff : eLen / 4 + lcpLen < eLen) :
+    isSupersededTailSnapshot966 sameIdentity eLen cLen lcpLen eDeepestSharedCkpt cCoversSharedCkpt =
+      false := by
+  unfold isSupersededTailSnapshot966
+  by_cases h1 : (!sameIdentity || eLen == 0 || lcpLen == 0 || lcpLen > eLen || lcpLen > cLen) = true
+  · simp [h1]
+  · simp only [h1, Bool.false_eq_true, ↓reduceIte]
+    have hNeEq : (lcpLen == eLen) = false := by
+      have : lcpLen ≠ eLen := by omega
+      exact beq_false_of_ne this
+    simp [hNeEq]
+    intro hLe _ _
+    omega
+
+/-- **Theorem (`superseded_tail_drop_preserves_budget_966`, Issue #966)**:
+    Dropping any reclaimed superseded entry of size `dropBytes ≤ usedBytes` before parking
+    preserves `usedBytes - dropBytes ≤ budgetBytes`, and strictly frees capacity whenever
+    `0 < dropBytes`. -/
+theorem superseded_tail_drop_preserves_budget_966
+    (usedBytes budgetBytes dropBytes : Nat)
+    (hFit : usedBytes ≤ budgetBytes)
+    (hSub : dropBytes ≤ usedBytes)
+    (hPos : 0 < dropBytes) :
+    usedBytes - dropBytes ≤ budgetBytes ∧ usedBytes - dropBytes < usedBytes := by
+  omega
+
+/-- Layer 2 `LowRustIR` expression for `is_superseded_tail_snapshot_966_ir` (`generated_low_ir.rs`). -/
+def irIsSupersededTailSnapshot966Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  let same := LeanSonic.Core.LowRustIR.BoolExpr.var "same_identity"
+  let eLen := LeanSonic.Core.LowRustIR.U64Expr.var "e_len"
+  let cLen := LeanSonic.Core.LowRustIR.U64Expr.var "c_len"
+  let lcp := LeanSonic.Core.LowRustIR.U64Expr.var "lcp_len"
+  let ckpt := LeanSonic.Core.LowRustIR.U64Expr.var "e_deepest_shared_ckpt"
+  let cov := LeanSonic.Core.LowRustIR.BoolExpr.var "c_covers_shared_ckpt"
+  let invalid :=
+    LeanSonic.Core.LowRustIR.BoolExpr.or
+      (LeanSonic.Core.LowRustIR.BoolExpr.or
+        (LeanSonic.Core.LowRustIR.BoolExpr.or
+          (LeanSonic.Core.LowRustIR.BoolExpr.or
+            (LeanSonic.Core.LowRustIR.BoolExpr.not same)
+            (.eq eLen (.lit 0)))
+          (.eq lcp (.lit 0)))
+        (.lt eLen lcp))
+      (.lt cLen lcp)
+  let strictExt :=
+    LeanSonic.Core.LowRustIR.BoolExpr.and (.lt eLen cLen) (.eq lcp eLen)
+  let tailOk :=
+    LeanSonic.Core.LowRustIR.BoolExpr.letU64 "tail_diff" (.satSub eLen lcp) <|
+      LeanSonic.Core.LowRustIR.BoolExpr.and
+        (LeanSonic.Core.LowRustIR.BoolExpr.and
+          (LeanSonic.Core.LowRustIR.BoolExpr.and
+            (.le (.var "tail_diff") (.shr eLen 2))
+            (.lt (.lit 0) ckpt))
+          (.le ckpt lcp))
+        cov
+  .ite invalid (.lit false) (.ite strictExt (.lit true) tailOk)
+
+def irIsSupersededTailSnapshot966Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "is_superseded_tail_snapshot_966_ir"
+    doc := "Lean #966 LowRustIR: pure predicate deciding whether a parked snapshot is superseded by a strict extension or <=25% checkpoint-covered tail rewrite."
+    params :=
+      [ ("same_identity", .bool)
+      , ("e_len", .u64)
+      , ("c_len", .u64)
+      , ("lcp_len", .u64)
+      , ("e_deepest_shared_ckpt", .u64)
+      , ("c_covers_shared_ckpt", .bool) ]
+    body := .retBool irIsSupersededTailSnapshot966Expr }
+
+/-- **Universal Equivalence (`ir_is_superseded_tail_snapshot_966_exact`, Issue #966)**:
+    The Lean-emitted Rust `pub const fn is_superseded_tail_snapshot_966_ir` evaluates identically
+    to `isSupersededTailSnapshot966` for every `u64` / `bool` input. -/
+theorem ir_is_superseded_tail_snapshot_966_exact
+    (sameIdentity : Bool) (eLen cLen lcpLen eDeepestSharedCkpt : Nat)
+    (cCoversSharedCkpt : Bool) :
+    let env : LeanSonic.Core.LowRustIR.Env :=
+      { u64Val := fun s =>
+          if s == "e_len" then eLen
+          else if s == "c_len" then cLen
+          else if s == "lcp_len" then lcpLen
+          else if s == "e_deepest_shared_ckpt" then eDeepestSharedCkpt
+          else 0
+        boolVal := fun s =>
+          if s == "same_identity" then sameIdentity
+          else if s == "c_covers_shared_ckpt" then cCoversSharedCkpt
+          else false }
+    LeanSonic.Core.LowRustIR.evalBool env irIsSupersededTailSnapshot966Expr =
+      isSupersededTailSnapshot966 sameIdentity eLen cLen lcpLen eDeepestSharedCkpt
+        cCoversSharedCkpt := by
+  simp only [irIsSupersededTailSnapshot966Expr, isSupersededTailSnapshot966,
+    LeanSonic.Core.LowRustIR.evalBool, LeanSonic.Core.LowRustIR.evalU64,
+    LeanSonic.Core.LowRustIR.Env.bindU64, LeanSonic.Core.HardwareAxioms.u64MaxNat, gt_iff_lt]
+  have hPow2 : (2 : Nat) ^ 2 = 4 := by decide
+  have hMin0 : Nat.min (2 ^ 64 - 1) 0 = 0 := by decide
+  simp only [hPow2, hMin0, beq_self_eq_true, ↓reduceIte, Bool.or_assoc, Bool.and_assoc]
+  rfl
 
 end LeanSonic.Proofs

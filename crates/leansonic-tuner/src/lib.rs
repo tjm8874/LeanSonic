@@ -78,6 +78,83 @@ impl BlackwellSkuProfile {
             fp8_tflops: 215.0,
         }
     }
+
+    pub fn rtx_5060_ti_180w() -> Self {
+        Self {
+            name: "NVIDIA GeForce RTX 5060 Ti 16GB GDDR7 (180W, sm_120, Spilled Host)",
+            sm_count: 36,
+            max_ctas_per_sm: 24,
+            vram_gib: 16.0,
+            l2_mib: 32.0,
+            peak_dram_gbps: 448.0,
+            sustained_dram_gbps: 385.958,
+            dtod_copy_gbps: 385.958,
+            pcie_htod_gbps: 25.7,
+            fp8_tflops: 130.0,
+        }
+    }
+}
+
+/// Calibrated SOL roofline ceilings parsed directly from the Lean-generated one-way JSON SSOT
+/// (`crates/leansonic-tuner/perf_laws.ssot.json`, Issue `#977`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeanSolSkuCeiling {
+    pub sku_key: &'static str,
+    pub sm_count: u64,
+    pub max_ctas_per_sm: u64,
+    pub fixed_launch_ns: u64,
+    pub sustained_bw_mbps: u64,
+    pub sustained_fp8_gflops: u64,
+    pub default_sol_thresh_bps: u64,
+    pub default_amdahl_floor_bps: u64,
+}
+
+fn parse_ssot_u64_field(block: &str, field: &str) -> Option<u64> {
+    let needle = format!("\"{field}\":");
+    let pos = block.find(&needle)?;
+    let rest = block[pos + needle.len()..].trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u64>().ok()
+}
+
+/// Looks up the Lean-generated SOL calibration ceiling for a known `sku_key` inside
+/// `LEAN_PERF_LAWS_SSOT_JSON` (`perf_laws.ssot.json`), keeping a single source of truth
+/// between `spec/LeanSonic/Core/PerfBound.lean`, `cuda_next.py`, and Rust (`#977`).
+pub fn lean_ssot_sol_ceiling_by_key(sku_key: &'static str) -> Option<LeanSolSkuCeiling> {
+    let key_pat = format!("\"{sku_key}\":");
+    let start = LEAN_PERF_LAWS_SSOT_JSON.find(&key_pat)?;
+    let rest = &LEAN_PERF_LAWS_SSOT_JSON[start + key_pat.len()..];
+    let brace_open = rest.find('{')?;
+    let body = &rest[brace_open + 1..];
+    let brace_close = body.find('}')?;
+    let block = &body[..brace_close];
+    Some(LeanSolSkuCeiling {
+        sku_key,
+        sm_count: parse_ssot_u64_field(block, "sm_count")?,
+        max_ctas_per_sm: parse_ssot_u64_field(block, "max_ctas_per_sm")?,
+        fixed_launch_ns: parse_ssot_u64_field(block, "fixed_launch_ns")?,
+        sustained_bw_mbps: parse_ssot_u64_field(block, "sustained_bw_mbps")?,
+        sustained_fp8_gflops: parse_ssot_u64_field(block, "sustained_fp8_gflops")?,
+        default_sol_thresh_bps: parse_ssot_u64_field(block, "default_sol_thresh_bps")?,
+        default_amdahl_floor_bps: parse_ssot_u64_field(block, "default_amdahl_floor_bps")?,
+    })
+}
+
+/// Resolves the canonical Lean SSOT SOL ceiling for a `BlackwellSkuProfile`, separating
+/// Lean-calibrated SOL bounds from predictive roofline fields (`#977`).
+pub fn lean_ssot_sol_ceiling_for_sku(sku: &BlackwellSkuProfile) -> Option<LeanSolSkuCeiling> {
+    let key = if sku.name.contains("RTX PRO 5000") {
+        "rtx_pro_5000_72gb_cc120"
+    } else if sku.name.contains("RTX PRO 4500") {
+        "rtx_pro_4500_32gb_cc120"
+    } else if sku.name.contains("RTX 5070 Ti") {
+        "rtx_5070_ti_16gb_cc120"
+    } else if sku.name.contains("RTX 5060 Ti") {
+        "rtx_5060_ti_16gb_cc120"
+    } else {
+        return None;
+    };
+    lean_ssot_sol_ceiling_by_key(key)
 }
 
 #[derive(Debug, Clone)]
@@ -362,6 +439,10 @@ pub struct KernelSolReport {
 }
 
 /// Evaluate a single kernel against Lean v3.2.0 `Core/PerfBound.lean` (`LowRustIR` SSOT).
+///
+/// For known Blackwell SKUs, SOL roofline ceilings (`sustained_bw_mbps`, `sustained_fp8_gflops`,
+/// `sm_count`) are sourced directly from Lean-generated `perf_laws.ssot.json` (`#977`) so Rust
+/// SOL stop/attack verdicts never drift from Lean 4 proofs or `cuda_next.py`.
 pub fn evaluate_kernel_sol_v320(
     sku: &BlackwellSkuProfile,
     e2e_total_ns: u64,
@@ -370,8 +451,14 @@ pub fn evaluate_kernel_sol_v320(
     fixed_launch_ns: u64,
     inp: &KernelSolInput,
 ) -> KernelSolReport {
-    let bw_mbps = (sku.sustained_dram_gbps * 1000.0).round() as u64;
-    let tc_gflops = (sku.fp8_tflops * 1000.0).round() as u64;
+    let (bw_mbps, tc_gflops, sm_count) = match lean_ssot_sol_ceiling_for_sku(sku) {
+        Some(c) => (c.sustained_bw_mbps, c.sustained_fp8_gflops, c.sm_count),
+        None => (
+            (sku.sustained_dram_gbps * 1000.0).round() as u64,
+            (sku.fp8_tflops * 1000.0).round() as u64,
+            sku.sm_count as u64,
+        ),
+    };
     let lb_ns = kernel_lower_bound_ns_v320_ir(
         inp.bytes_moved,
         inp.flops,
@@ -396,7 +483,7 @@ pub fn evaluate_kernel_sol_v320(
         amdahl_floor_bps,
         inp.grid_ctas,
         inp.ctas_per_sm,
-        sku.sm_count as u64,
+        sm_count,
         flags,
     );
     let verdict = PerfVerdictCode::from_code(packed & 0xFF);
@@ -605,5 +692,133 @@ mod tests {
             .unwrap();
         assert!(tiny.stop_certified);
         assert_eq!(tiny.verdict, PerfVerdictCode::StopAmdahlNegligible);
+    }
+
+    #[test]
+    fn rtx_pro_4500_and_all_skus_match_lean_perf_laws_ssot_977() {
+        // Exact Issue #977 regression fixture: RTX PRO 4500 FP8 calibrated ceiling is 265,000 GFLOP/s
+        // (from Lean `PerfBound.lean` -> `perf_laws.ssot.json`), NOT predictive 283,000 GFLOP/s.
+        let sku = BlackwellSkuProfile::rtx_pro_4500_200w();
+        let inp = KernelSolInput {
+            kernel_name: "fixture".into(),
+            measured_ns: 1_006_600,
+            bytes_moved: 0,
+            flops: 250_000_000_000,
+            grid_ctas: 82,
+            ctas_per_sm: 1,
+            smem_carveout_cliff: false,
+            retracted_attack_mask: 0,
+        };
+        let report = evaluate_kernel_sol_v320(&sku, 10_000_000, 9200, 25, 6600, &inp);
+        assert_eq!(report.lower_bound_ns, 949_997);
+        assert_eq!(report.sol_bps, 9437);
+        assert_eq!(report.verdict, PerfVerdictCode::StopCertifiedSolSaturated);
+        assert!(report.stop_certified);
+
+        // Verify all 4 calibrated Blackwell SKUs match `perf_laws.ssot.json` on BOTH DRAM and FP8 bounds.
+        let pairs = [
+            (
+                BlackwellSkuProfile::rtx_pro_5000_300w(),
+                "rtx_pro_5000_72gb_cc120",
+            ),
+            (
+                BlackwellSkuProfile::rtx_pro_4500_200w(),
+                "rtx_pro_4500_32gb_cc120",
+            ),
+            (
+                BlackwellSkuProfile::rtx_5070_ti_300w(),
+                "rtx_5070_ti_16gb_cc120",
+            ),
+            (
+                BlackwellSkuProfile::rtx_5060_ti_180w(),
+                "rtx_5060_ti_16gb_cc120",
+            ),
+        ];
+        for (profile, ssot_key) in pairs {
+            let ssot = lean_ssot_sol_ceiling_by_key(ssot_key)
+                .unwrap_or_else(|| panic!("missing SSOT key {ssot_key}"));
+            let test_cases = [
+                KernelSolInput {
+                    kernel_name: "fp8_fixture".into(),
+                    measured_ns: 1_006_600,
+                    bytes_moved: 0,
+                    flops: 250_000_000_000,
+                    grid_ctas: ssot.sm_count,
+                    ctas_per_sm: 1,
+                    smem_carveout_cliff: false,
+                    retracted_attack_mask: 0,
+                },
+                KernelSolInput {
+                    kernel_name: "dram_fixture".into(),
+                    measured_ns: 500_000,
+                    bytes_moved: 350_000_000,
+                    flops: 0,
+                    grid_ctas: ssot.sm_count * 2,
+                    ctas_per_sm: 2,
+                    smem_carveout_cliff: false,
+                    retracted_attack_mask: 0,
+                },
+            ];
+            for case in &test_cases {
+                let got = evaluate_kernel_sol_v320(
+                    &profile,
+                    10_000_000,
+                    ssot.default_sol_thresh_bps,
+                    ssot.default_amdahl_floor_bps,
+                    ssot.fixed_launch_ns,
+                    case,
+                );
+                let exp_lb = kernel_lower_bound_ns_v320_ir(
+                    case.bytes_moved,
+                    case.flops,
+                    ssot.sustained_bw_mbps,
+                    ssot.sustained_fp8_gflops,
+                    ssot.fixed_launch_ns,
+                );
+                let dram_ns = kernel_lower_bound_ns_v320_ir(
+                    case.bytes_moved,
+                    0,
+                    ssot.sustained_bw_mbps,
+                    1,
+                    ssot.fixed_launch_ns,
+                );
+                let tc_ns = kernel_lower_bound_ns_v320_ir(
+                    0,
+                    case.flops,
+                    1,
+                    ssot.sustained_fp8_gflops,
+                    ssot.fixed_launch_ns,
+                );
+                let flags = u64::from(dram_ns >= tc_ns);
+                let exp_packed = eval_perf_verdict_v320_packed_ir(
+                    case.measured_ns,
+                    exp_lb,
+                    10_000_000,
+                    ssot.default_sol_thresh_bps,
+                    ssot.default_amdahl_floor_bps,
+                    case.grid_ctas,
+                    case.ctas_per_sm,
+                    ssot.sm_count,
+                    flags,
+                );
+                assert_eq!(
+                    got.lower_bound_ns, exp_lb,
+                    "{ssot_key}/{}",
+                    case.kernel_name
+                );
+                assert_eq!(
+                    got.verdict,
+                    PerfVerdictCode::from_code(exp_packed & 0xFF),
+                    "{ssot_key}/{}",
+                    case.kernel_name
+                );
+                assert_eq!(
+                    got.stop_certified,
+                    ((exp_packed >> 48) & 0xFF) != 0,
+                    "{ssot_key}/{}",
+                    case.kernel_name
+                );
+            }
+        }
     }
 }

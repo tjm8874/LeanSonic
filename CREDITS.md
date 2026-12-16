@@ -1152,3 +1152,14 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   `profile`, `analyze-trace`, `analyze`) to capture empirical Evidence bundles (`evidence/*.v1.json`)
   feeding LeanSonic's `Core/Hypotheses.lean` and `LowRustIR` dispatchers. Zero external code was
   copied into LeanSonic.
+
+## Superseded Tail-Rewrite Parked Snapshot Reclamation (`#966`)
+
+- **Clean-room inspiration:** *Strata* PR `#9888` (`MIT License`, `Niko1221/Strata`) for detecting
+  and reclaiming tail-rewritten superseded parked snapshots in RAM and disk parking tiers before
+  evicting unrelated sessions. The Lean 4 SSOT predicate and proofs (`isSupersededTailSnapshot966`,
+  `superseded_tail_non_clobber_shared_root_966`, `superseded_tail_drop_preserves_budget_966`,
+  `ir_is_superseded_tail_snapshot_966_exact`) in `spec/LeanSonic/Proofs/HadamardKvStickySlot.lean`,
+  the `LowRustIR` emitted helper in `crates/leansonic-core/src/generated_low_ir.rs`, and the
+  `PromptParkPool` / `StreamingDiskParkStore` / `Q4SlotCacheManager` reclamation logic were
+  authored completely from scratch for LeanSonic; zero external code was copied.

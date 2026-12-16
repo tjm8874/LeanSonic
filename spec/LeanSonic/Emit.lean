@@ -1134,7 +1134,10 @@ def main (args : List String) : IO UInt32 := do
   IO.FS.writeFile niRsPath emitRustNonInterference
   IO.FS.writeFile archMdPath emitArchitectureAndKernelMapMd
   IO.FS.writeFile emitKernelPath emitKernelProofsLean
-  IO.FS.writeFile lowIrRsPath (LeanSonic.Core.LowRustIR.emitRustModule LeanSonic.Proofs.V3Foundation.v3LowRustIrFunctions)
+  IO.FS.writeFile lowIrRsPath
+    (LeanSonic.Core.LowRustIR.emitRustModule
+      (LeanSonic.Proofs.V3Foundation.v3LowRustIrFunctions ++
+        [LeanSonic.Proofs.irIsSupersededTailSnapshot966Fn]))
   IO.FS.writeFile perfLawsJsonPath LeanSonic.Core.PerfBound.emitPerfLawsSsotJson
   IO.println s!"[leansonic-gen] Verified proofs OK -> emitted {rsPath}, {cuhPath}, {cfgRsPath}, {cfgMdPath}, {featRsPath}, {skuRsPath}, {niRsPath}, {archMdPath}, {emitKernelPath}, {lowIrRsPath}, and {perfLawsJsonPath}"
   return 0
