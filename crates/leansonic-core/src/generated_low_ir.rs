@@ -384,3 +384,99 @@ pub const fn copy_consensus_cyclic_reuse_idx_979_ir(i: u64, best_end: u64, n: u6
 pub const fn copy_consensus_cont_idx_979_ir(end_pos: u64, off: u64, n: u64) -> u64 {
     (if ((end_pos) < (n)) { (end_pos).saturating_add((match (off).checked_rem((n).saturating_sub(end_pos)) { Some(v) => v, None => 0u64 })) } else { 0u64 })
 }
+
+/// Lean #995 LowRustIR: bounded slice scan guard (idx < len).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_index_continue_995_ir(idx: u64, len: u64) -> bool {
+    ((idx) < (len))
+}
+
+/// Lean #995 LowRustIR: true iff 0 < top_k < cand_len.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_should_truncate_topk_995_ir(top_k: u64, cand_len: u64) -> bool {
+    (((0u64) < (top_k)) && ((top_k) < (cand_len)))
+}
+
+/// Lean #995 LowRustIR: effective shortlist support size min(ids_len, min(q_len, 16)).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn shortlist_effective_k_sup_995_ir(ids_len: u64, q_len: u64) -> u64 {
+    ({ let _a = ids_len; let _b = ({ let _a = q_len; let _b = 16u64; if _a <= _b { _a } else { _b } }); if _a <= _b { _a } else { _b } })
+}
+
+/// Lean #995 LowRustIR: shortlist support loop guard (j < k_sup <= 16).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn shortlist_loop_continue_995_ir(j: u64, k_sup: u64) -> bool {
+    (((j) < (k_sup)) && ((k_sup) <= (16u64)))
+}
+
+/// Lean #995 LowRustIR: draft token membership guard (draft_idx < k_sup <= 16).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn shortlist_draft_in_support_995_ir(draft_idx: u64, k_sup: u64) -> bool {
+    (((draft_idx) < (k_sup)) && ((k_sup) <= (16u64)))
+}
+
+/// Lean #995 LowRustIR: TailGraftedTree capacity max(max_verify_batch, 1).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tree_verify_cap_995_ir(max_verify_batch: u64) -> u64 {
+    ({ let _a = max_verify_batch; let _b = 1u64; if _a >= _b { _a } else { _b } })
+}
+
+/// Lean #995 LowRustIR: effective root branch width min(root_width, branches_len).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tree_root_width_995_ir(root_width: u64, branches_len: u64) -> u64 {
+    ({ let _a = root_width; let _b = branches_len; if _a <= _b { _a } else { _b } })
+}
+
+/// Lean #995 LowRustIR: branch/tail append guard (d < branch_len, d < branch_depth, nodes_len < cap).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tree_branch_step_continue_995_ir(d: u64, branch_len: u64, branch_depth: u64, nodes_len: u64, cap: u64) -> bool {
+    ((((d) < (branch_len)) && ((d) < (branch_depth))) && ((nodes_len) < (cap)))
+}
+
+/// Lean #995 LowRustIR: saturating child depth (base_depth + 1 + offset).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tree_child_depth_995_ir(base_depth: u64, offset: u64) -> u64 {
+    ((base_depth).saturating_add(1u64)).saturating_add(offset)
+}
+
+/// Lean #995 LowRustIR: exact tree traversal active-node guard (cur_node < nodes_len).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tree_traversal_active_995_ir(cur_node: u64, nodes_len: u64) -> bool {
+    ((cur_node) < (nodes_len))
+}
+
+/// Lean #995 LowRustIR: maps zero RNG word to 1 for strictly positive clzll uniform.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn clzll_sanitize_word_995_ir(k: u64) -> u64 {
+    (if ((k) == (0u64)) { 1u64 } else { k })
+}
+
+/// Lean #995 LowRustIR: clamps leading-zero shift to <= 40.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn clzll_shift_cap_995_ir(lz: u64) -> u64 {
+    ({ let _a = lz; let _b = 40u64; if _a <= _b { _a } else { _b } })
+}
