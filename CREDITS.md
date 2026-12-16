@@ -1211,3 +1211,15 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   (`string_body_escaped_grouped_accept_equiv_986`, `string_body_escaped_suffix_state_equiv_986`) in
   `spec/LeanSonic/Proofs/GrammarBitset.lean` were authored completely from scratch for LeanSonic;
   zero external code was copied.
+
+## `anyOf` / `Union` All-`StringBody` Shared Post-Quote Suffix Grouping (`#988`)
+
+- **Clean-room inspiration:** *XGrammar* (`arXiv:2411.15100`, `Apache-2.0 License`, union-state mask
+  composition and PR `#1065` parent-state suffix evaluation), with *Basalt* `#2301` (`MIT License`,
+  heterogeneous-branch regression reference) and *vLLM* `#74201` (`Apache-2.0 License`, speculative
+  verify/bonus row contract comparison). The zero-extra-memory `is_union_all_unescaped_string_body`
+  fast path sharing `#968`'s `string_body_always_mask` / `string_body_close_groups` across all union
+  branches in `crates/leansonic-core/src/grammar.rs` and the formal equivalence proofs
+  (`union_parent_allowed_sound_988`, `union_string_body_grouped_accept_equiv_988`,
+  `union_allowed_string_body_equiv_988`) in `spec/LeanSonic/Proofs/GrammarBitset.lean` were authored
+  completely from scratch for LeanSonic; zero external code was copied.
