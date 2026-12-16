@@ -172,17 +172,22 @@ fn exact_dyadic_nucleus_keep_count_1020(cands: &[(u32, f64)], top_p: f64) -> usi
 ///
 /// When `cfg.is_greedy()`, returns `[(argmax_id, 1.0)]`.
 pub fn truncated_distribution(logits: &[f32], cfg: SamplingConfig) -> Vec<(u32, f64)> {
-    if logits.is_empty() {
+    if !crate::generated_low_ir::sampling_index_continue_995_ir(0, logits.len() as u64) {
         return Vec::new();
     }
-    if cfg.is_greedy() {
+    let f32_ord = |v: f32| -> u64 {
+        let b = (v + 0.0).to_bits();
+        let ord = (b ^ ((((b as i32) >> 31) as u32) | (1u32 << 31))) as u64;
+        ord * u64::from(!v.is_nan())
+    };
+    if crate::generated_low_ir::curvek_is_zero_r2_ir(u64::from(!cfg.is_greedy())) {
         let mut best_id = 0u32;
         let mut best_v = f32::NEG_INFINITY;
         let mut i = 0usize;
         while crate::generated_low_ir::sampling_index_continue_995_ir(i as u64, logits.len() as u64)
         {
             let v = logits[i];
-            if v > best_v {
+            if crate::generated_low_ir::curvek_ord_gt_r2_ir(f32_ord(v), f32_ord(best_v)) {
                 best_v = v;
                 best_id = i as u32;
             }
@@ -192,10 +197,13 @@ pub fn truncated_distribution(logits: &[f32], cfg: SamplingConfig) -> Vec<(u32, 
     }
 
     let inv_t = 1.0 / (cfg.temperature as f64);
-    let max_l = logits
-        .iter()
-        .copied()
-        .fold(f32::NEG_INFINITY, |a, b| if b > a { b } else { a });
+    let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, |a, b| {
+        if crate::generated_low_ir::curvek_ord_gt_r2_ir(f32_ord(b), f32_ord(a)) {
+            b
+        } else {
+            a
+        }
+    });
     if !crate::generated_low_ir::sampling_positive_finite_f64_bits_1013_ir(
         ((max_l as f64).abs() + 1.0).to_bits(),
         f64::MAX.to_bits(),
@@ -407,10 +415,17 @@ pub fn sample_from_sparse(dist: &[(u32, f64)], u: f64) -> (u32, f64) {
     debug_assert!(!dist.is_empty());
     let mut cdf = 0.0;
     let mut i = 0usize;
+    let f64_ord = |x: f64| -> u64 {
+        let b = (x + 0.0).to_bits();
+        b ^ ((((b as i64) >> 63) as u64) | (1u64 << 63))
+    };
     while crate::generated_low_ir::sampling_index_continue_995_ir(i as u64, dist.len() as u64) {
         let (tok, p) = dist[i];
         cdf += p;
-        if u <= cdf {
+        if !u.is_nan()
+            && !cdf.is_nan()
+            && crate::generated_low_ir::curvek_ord_le_r2_ir(f64_ord(u), f64_ord(cdf))
+        {
             return (tok, p);
         }
         i += 1;
@@ -865,7 +880,7 @@ impl TailGraftedTree {
                     depth: crate::generated_low_ir::tree_child_depth_995_ir(0, d as u64) as usize,
                 });
                 parent = idx;
-                if b_idx == 0 {
+                if crate::generated_low_ir::curvek_is_zero_r2_ir(b_idx as u64) {
                     primary_leaf = idx;
                 }
                 d += 1;
@@ -908,10 +923,7 @@ impl TailGraftedTree {
             .iter()
             .enumerate()
             .filter_map(|(i, n)| {
-                let (has_parent, parent_idx) = match n.parent {
-                    Some(p) => (1u64, p as u64),
-                    None => (0u64, 0u64),
-                };
+                let (has_parent, parent_idx) = n.parent.map_or((0u64, 0u64), |p| (1u64, p as u64));
                 if crate::generated_low_ir::tree_node_has_parent_1008_ir(
                     has_parent,
                     parent_idx,

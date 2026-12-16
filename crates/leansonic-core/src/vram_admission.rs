@@ -13,9 +13,8 @@
 
 use crate::generated_sku_portability::MemoryTopology;
 use crate::generated_spec::{
-    audit_vmm_physical_handles_ssot, VmmAuditError, BYTES_PER_MIB,
-    VRAM_ADMISSION_DEFAULT_RESERVE_MIB, VRAM_ADMISSION_FLIST_Q38_RESERVE_MIB,
-    VRAM_ADMISSION_VMM_GRANULE_BYTES,
+    audit_vmm_physical_handles_ssot, BYTES_PER_MIB, VRAM_ADMISSION_DEFAULT_RESERVE_MIB,
+    VRAM_ADMISSION_FLIST_Q38_RESERVE_MIB,
 };
 
 /// Canonical minimum VRAM reserve in bytes for Qwen3.8 FLIST scratch (`2560 MiB`, Lean-verified).
@@ -422,43 +421,14 @@ impl VramBudgetLedger {
         handles_and_sizes: &[(u64, usize)],
     ) -> Result<(usize, usize), String> {
         audit_vmm_physical_handles_ssot(self.committed_bytes, self.budget_bytes, handles_and_sizes)
-            .map_err(|err| match err {
-                VmmAuditError::UnalignedGranule { handle, size_bytes } => format!(
-                    "VramBudgetLedger VMM handle {handle:#x} has unaligned granule size {size_bytes} (expected multiple of {VRAM_ADMISSION_VMM_GRANULE_BYTES} B)"
-                ),
-                VmmAuditError::ConflictingHandleSize {
-                    handle,
-                    prev_size,
-                    new_size,
-                } => format!(
-                    "VramBudgetLedger VMM handle {handle:#x} has conflicting granule sizes: {prev_size} B vs {new_size} B"
-                ),
-                VmmAuditError::UniqueSumOverflow => format!(
-                    "VramBudgetLedger VMM audit unique granule sum overflowed usize::MAX (budget {})",
-                    self.budget_bytes
-                ),
-                VmmAuditError::TotalOverflow {
-                    committed_bytes,
-                    unique_bytes,
-                } => format!(
-                    "VramBudgetLedger VMM audit overflowed usize::MAX: committed {committed_bytes} + unique_vmm {unique_bytes} (budget {})",
-                    self.budget_bytes
-                ),
-                VmmAuditError::BudgetExceeded {
-                    total_bytes,
-                    budget_bytes,
-                } => format!(
-                    "VramBudgetLedger VMM audit exceeded budget: committed {} + unique_vmm {} ({total_bytes}) > budget {budget_bytes}",
-                    self.committed_bytes,
-                    total_bytes.saturating_sub(self.committed_bytes)
-                ),
-            })
+            .map_err(|err| err.format_with_ledger(self.committed_bytes, self.budget_bytes))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::generated_spec::{VmmAuditError, VRAM_ADMISSION_VMM_GRANULE_BYTES};
 
     const MIB: usize = BYTES_PER_MIB;
     const GIB: usize = 1024 * MIB;

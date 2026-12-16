@@ -241,7 +241,7 @@ theorem chunked_prefill_yield_progress_and_bound (cursor chunkLen total : Nat)
 /-- MoE Coupon-Collector Adaptive Multi-Slot Draft Allocation (`#347`):
     When `1 ≤ C ≤ maxRows` and each slot's draft length satisfies `k_i ≤ (maxRows - C) / C`,
     the total verify rows `C * (1 + k_max)` never exceed `maxRows = MAX_MS_ROWS`. -/
-theorem coupon_collector_batch_k_bounded (c maxRows : Nat) (hc : 0 < c) (hle : c ≤ maxRows) :
+theorem coupon_collector_batch_k_bounded (c maxRows : Nat) (_hc : 0 < c) (hle : c ≤ maxRows) :
     let kMax := (maxRows - c) / c
     c * (1 + kMax) ≤ maxRows := by
   dsimp only

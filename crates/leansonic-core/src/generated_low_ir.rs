@@ -1152,3 +1152,251 @@ pub const fn can_reuse_qwen4_prefix_zero_ulp_1032_ir(prompt_len: u64, reuse_len:
 pub const fn validate_cuda_launch_contract(grid_x: u64, grid_y: u64, grid_z: u64, block_x: u64, static_smem_bytes: u64, dynamic_smem_bytes: u64, opt_in_max_smem: bool, min_bar_threads: u64) -> bool {
     ({ let smem_cap: u64 = (if opt_in_max_smem { 101376u64 } else { 65536u64 }); ((((((((((((0u64) < (grid_x)) && ((0u64) < (grid_y))) && ((grid_y) <= (65535u64))) && ((0u64) < (grid_z))) && ((grid_z) <= (65535u64))) && ((0u64) < (block_x))) && ((block_x) <= (1024u64))) && (((match (block_x).checked_rem(32u64) { Some(v) => v, None => 0u64 })) == (0u64))) && ((min_bar_threads) <= (block_x))) && ((static_smem_bytes) <= (smem_cap))) && ((dynamic_smem_bytes) <= ((smem_cap).saturating_sub(static_smem_bytes)))) })
 }
+
+/// Lean SSOT 4 KiB O_DIRECT downward offset alignment (`#563`, Round 2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn engram_odirect_align_down_4k_r2_ir(off: u64) -> u64 {
+    ((match (off).checked_div(4096u64) { Some(v) => v, None => 0u64 })).saturating_mul(4096u64)
+}
+
+/// Lean SSOT overflow-safe 4 KiB O_DIRECT read length covering `[off, off + len)` (`#563`, Round 2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn engram_odirect_align_len_4k_r2_ir(off: u64, len: u64) -> u64 {
+    ({ let aligned_off: u64 = ((match (off).checked_div(4096u64) { Some(v) => v, None => 0u64 })).saturating_mul(4096u64); ({ let delta: u64 = (off).saturating_sub(aligned_off); (({ let _d = 4096u64; if _d == 0u64 { 0u64 } else { ((delta).saturating_add(len)).div_ceil(_d) } })).saturating_mul(4096u64) }) })
+}
+
+/// Lean SSOT injective 64-bit io_uring user_data cookie `(gen, slot, miss_idx)` (`#834`, Round 2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn engram_iouring_user_data_r2_ir(gen: u64, slot: u64, miss_idx: u64) -> u64 {
+    ((((((((gen) & (4294967295u64))) << 32u32)) | (((((slot) & (65535u64))) << 16u32)))) | (((miss_idx) & (65535u64))))
+}
+
+/// Lean SSOT io_uring user_data generation decoder (`#834`, Round 2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn engram_iouring_decode_gen_r2_ir(cookie: u64) -> u64 {
+    ((((cookie) >> 32u32)) & (4294967295u64))
+}
+
+/// Lean SSOT io_uring user_data slot decoder (`#834`, Round 2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn engram_iouring_decode_slot_r2_ir(cookie: u64) -> u64 {
+    ((((cookie) >> 16u32)) & (65535u64))
+}
+
+/// Lean SSOT io_uring user_data miss_idx decoder (`#834`, Round 2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn engram_iouring_decode_miss_r2_ir(cookie: u64) -> u64 {
+    ((cookie) & (65535u64))
+}
+
+/// Lean SSOT bounded Engram SSD cache MiB clamp `[1, 16384]` preventing `cache_mib * 1 MiB` overflow (Round 2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn engram_clamp_cache_mib_r2_ir(cache_mib: u64) -> u64 {
+    ({ let _a = ({ let _a = cache_mib; let _b = 1u64; if _a >= _b { _a } else { _b } }); let _b = 16384u64; if _a <= _b { _a } else { _b } })
+}
+
+/// Lean SSOT zero/overflow-safe CLOCK stripe entry budget (`#563`, Round 2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn engram_cache_per_stripe_entries_r2_ir(cache_mib: u64, row_bytes: u64) -> u64 {
+    ({ let clamped: u64 = ({ let _a = ({ let _a = cache_mib; let _b = 1u64; if _a >= _b { _a } else { _b } }); let _b = 16384u64; if _a <= _b { _a } else { _b } }); ({ let budget: u64 = (clamped).saturating_mul(1048576u64); ({ let total: u64 = ({ let _a = (match (budget).checked_div(row_bytes) { Some(v) => v, None => 0u64 }); let _b = 16u64; if _a >= _b { _a } else { _b } }); ({ let _a = (match (total).checked_div(16u64) { Some(v) => v, None => 0u64 }); let _b = 1u64; if _a >= _b { _a } else { _b } }) }) }) })
+}
+
+/// Lean SSOT fail-closed row_bytes guard `0 < row_bytes <= 256` matching AnchorPrefetchBuf (Round 2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn engram_row_bytes_valid_r2_ir(row_bytes: u64) -> bool {
+    (((0u64) < (row_bytes)) && ((row_bytes) <= (256u64)))
+}
+
+/// Lean SSOT expected shard row bytes (`128` FP8 vs `256` BF16, `#838`, Round 2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn engram_shard_expected_row_bytes_r2_ir(is_fp8: bool) -> u64 {
+    (if is_fp8 { 128u64 } else { 256u64 })
+}
+
+/// Lean SSOT Solo DFlash2 anchor prefetch reuse predicate (`#898`, Round 2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn engram_anchor_reuse_allowed_r2_ir(in_flight: bool, key_match: bool, io_ok: bool) -> bool {
+    ((in_flight && key_match) && io_ok)
+}
+
+/// Lean SSOT parallel verify gather fail-closed commit barrier (`#800`, Round 2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn engram_verify_commit_allowed_r2_ir(ok_reads: u64, total_misses: u64, done_workers: u64, active_workers: u64) -> bool {
+    (((ok_reads) == (total_misses)) && ((done_workers) == (active_workers)))
+}
+
+/// Lean SSOT io_uring submit/drain fail-closed commit barrier (`#849`, Round 2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn engram_iouring_commit_allowed_r2_ir(accepted: u64, queued: u64, reaped: u64, total_misses: u64) -> bool {
+    ((((queued) <= (accepted)) && ((reaped) == (total_misses))) && ((accepted) == (total_misses)))
+}
+
+/// Lean SSOT zero/overflow-safe BasinKV sparse block count (`BasinKv.lean`, Round 2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_sparse_blocks_r2_ir(working_set: u64, sinks: u64, local_window: u64, block_size: u64) -> u64 {
+    ({ let bs: u64 = ({ let _a = block_size; let _b = 1u64; if _a >= _b { _a } else { _b } }); ({ let fixed: u64 = (sinks).saturating_add(local_window); (match ((working_set).saturating_sub(fixed)).checked_div(bs) { Some(v) => v, None => 0u64 }) }) })
+}
+
+/// Lean SSOT zero/overflow-safe BasinKV working-set token count (`BasinKv.lean`, Round 2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_working_set_tokens_r2_ir(working_set: u64, sinks: u64, local_window: u64, block_size: u64) -> u64 {
+    ({ let bs: u64 = ({ let _a = block_size; let _b = 1u64; if _a >= _b { _a } else { _b } }); ({ let fixed: u64 = (sinks).saturating_add(local_window); ({ let sp: u64 = (match ((working_set).saturating_sub(fixed)).checked_div(bs) { Some(v) => v, None => 0u64 }); ((sinks).saturating_add((sp).saturating_mul(bs))).saturating_add(local_window) }) }) })
+}
+
+/// Lean SSOT O(1) bounded GPU KV occupancy `min(context_len, ws_tokens)` (`BasinKv.lean`, Round 2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_active_gpu_tokens_r2_ir(context_len: u64, ws_tokens: u64) -> u64 {
+    ({ let _a = context_len; let _b = ws_tokens; if _a <= _b { _a } else { _b } })
+}
+
+/// Lean SSOT BasinKV Host RAM vector bytes (`D/2 + 4` WHT-INT4 vs `D + 4` INT8, Round 2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_host_vec_bytes_r2_ir(head_dim: u64, is_wht_int4: bool) -> u64 {
+    (if is_wht_int4 { ((match (head_dim).checked_div(2u64) { Some(v) => v, None => 0u64 })).saturating_add(4u64) } else { (head_dim).saturating_add(4u64) })
+}
+
+/// Lean SSOT AuthorityKV <= 25% protected block cap `(W / 4) / max(bs, 1)` (`#697`, Round 2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_max_protected_blocks_r2_ir(working_set: u64, block_size: u64) -> u64 {
+    (match ((match (working_set).checked_div(4u64) { Some(v) => v, None => 0u64 })).checked_div(({ let _a = block_size; let _b = 1u64; if _a >= _b { _a } else { _b } })) { Some(v) => v, None => 0u64 })
+}
+
+/// Lean SSOT AuthorityKV protected candidate cap `min(k_keep, max_protected_blocks)` (`#697`, Round 2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_capped_protected_count_r2_ir(k_keep: u64, max_protected_blocks: u64) -> u64 {
+    ({ let _a = k_keep; let _b = max_protected_blocks; if _a <= _b { _a } else { _b } })
+}
+
+/// Lean SSOT zero/overflow-safe env working-set alignment (`BasinKv.lean`, Round 2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_env_align_working_set_r2_ir(req_w: u64, sinks: u64, local_window: u64, block_size: u64) -> u64 {
+    ({ let bs: u64 = ({ let _a = block_size; let _b = 1u64; if _a >= _b { _a } else { _b } }); ({ let min_w: u64 = ((sinks).saturating_add(local_window)).saturating_add(bs); ((match (({ let _a = req_w; let _b = min_w; if _a >= _b { _a } else { _b } })).checked_div(bs) { Some(v) => v, None => 0u64 })).saturating_mul(bs) }) })
+}
+
+/// Lean SSOT zero-safe SphereIndex candidate upper block bound (`BasinKv.lean`, Round 2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_select_cand_end_r2_ir(total_tokens: u64, local_window: u64, block_size: u64, sphere_blocks_len: u64, n_kv: u64) -> u64 {
+    ({ let bs: u64 = ({ let _a = block_size; let _b = 1u64; if _a >= _b { _a } else { _b } }); ({ let kv: u64 = ({ let _a = n_kv; let _b = 1u64; if _a >= _b { _a } else { _b } }); ({ let _a = (match ((total_tokens).saturating_sub(local_window)).checked_div(bs) { Some(v) => v, None => 0u64 }); let _b = (match (sphere_blocks_len).checked_div(kv) { Some(v) => v, None => 0u64 }); if _a <= _b { _a } else { _b } }) }) })
+}
+
+/// Lean SSOT BoundedMerge occupancy transition (`#871`, Round 2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_bounded_merge_step_occ_r2_ir(occ: u64, capacity: u64, post_compact_occ: u64) -> u64 {
+    (if (((occ).saturating_add(1u64)) < (capacity)) { (occ).saturating_add(1u64) } else { post_compact_occ })
+}
+
+/// Lean SSOT Qwen4 suffix burst cap bounded by verify batch (15) and remaining context (`#774`, Round 2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_effective_suffix_burst_cap_r2_ir(cap: u64, max_ctx: u64, pos: u64) -> u64 {
+    ({ let ctx_rem: u64 = (max_ctx).saturating_sub((pos).saturating_add(1u64)); ({ let _a = ({ let _a = cap; let _b = 15u64; if _a <= _b { _a } else { _b } }); let _b = ctx_rem; if _a <= _b { _a } else { _b } }) })
+}
+
+/// Lean SSOT validity bit unpacker for `q4_suffix_peek_bounds_928_ir` (eliminates magic `48`, Round 2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_suffix_peek_is_valid_r2_ir(packed: u64) -> bool {
+    ((((((packed) >> 48u32)) & (1u64))) != (0u64))
+}
+
+/// Lean SSOT `take` field unpacker for `q4_suffix_peek_bounds_928_ir` (Round 2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_suffix_peek_take_r2_ir(packed: u64) -> u64 {
+    ((packed) & (4294967295u64))
+}
+
+/// Lean SSOT `delta` field unpacker for `q4_suffix_peek_bounds_928_ir` (Round 2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_suffix_peek_delta_r2_ir(packed: u64) -> u64 {
+    ((((packed) >> 32u32)) & (255u64))
+}
+
+/// Lean SSOT `new_m` field unpacker for `q4_suffix_peek_bounds_928_ir` (Round 2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_suffix_peek_new_m_r2_ir(packed: u64) -> u64 {
+    ((((packed) >> 40u32)) & (255u64))
+}
+
+/// Lean SSOT u64 equality guard for CurveK / Suffix / Sampling state transitions (Round 2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn curvek_eq_u64_r2_ir(a: u64, b: u64) -> bool {
+    ((a) == (b))
+}
+
+/// Lean SSOT zero-value guard for CurveK / Suffix / Sampling (Round 2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn curvek_is_zero_r2_ir(x: u64) -> bool {
+    ((x) == (0u64))
+}
+
+/// Lean SSOT strict order-key greater-than guard for IEEE-754 total-order comparisons (Round 2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn curvek_ord_gt_r2_ir(a_ord: u64, b_ord: u64) -> bool {
+    ((b_ord) < (a_ord))
+}
+
+/// Lean SSOT order-key less-or-equal guard for IEEE-754 total-order comparisons (Round 2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn curvek_ord_le_r2_ir(a_ord: u64, b_ord: u64) -> bool {
+    ((a_ord) <= (b_ord))
+}

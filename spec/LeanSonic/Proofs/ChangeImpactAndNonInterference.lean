@@ -561,7 +561,7 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , leanTheorems  :=
         [ { file := "spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean", declName := "LeanSonic.Proofs.Qwen4Dflash2Qsa.q4_v290_step5_kernels_sm120_valid" }
         , { file := "spec/LeanSonic/Proofs/Qwen4Dflash2Qsa.lean", declName := "LeanSonic.Proofs.Qwen4Dflash2Qsa.q4_mxf4_scratch_fits_in_dead_qkv" }
-        , { file := "spec/LeanSonic/Proofs/VramAdmission.lean", declName := "LeanSonic.Proofs.VramAdmission.admitted_plan_never_oom" } ]
+        , { file := "spec/LeanSonic/Proofs/VramAdmission/CoreAndLedger.lean", declName := "LeanSonic.Proofs.VramAdmission.admitted_plan_never_oom" } ]
     , minTestCmd    := "cargo test -p leansonic-core qwen4_gpu"
     , minBenchCmd   := "./target/release/leansonic bench --weights <QWEN4_DIR> --tokens synth:16384 --gen 1 --spec 0" }
   , { prefixPattern := "q4_pf_quant_nvfp4_"
@@ -658,7 +658,7 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , cudaUnit      := "kernels/include/qwen4/01_helpers_and_decode.cuh + 04_mtp_nvfp4_and_qsa_index.cuh"
     , rustCallers   := "crates/leansonic-core/src/qwen4_gpu/decode.rs (record_forward_token) + multiseq.rs + spilled.rs (TierBuf)"
     , leanTheorems  :=
-        [ { file := "spec/LeanSonic/Proofs/VramAdmission.lean", declName := "LeanSonic.Proofs.VramAdmission.admitted_plan_never_oom" }
+        [ { file := "spec/LeanSonic/Proofs/VramAdmission/CoreAndLedger.lean", declName := "LeanSonic.Proofs.VramAdmission.admitted_plan_never_oom" }
         , { file := "spec/LeanSonic/Proofs/SpilledAndEngram.lean", declName := "LeanSonic.Proofs.resident_eq_spilled_moe_0ulp" } ]
     , minTestCmd    := "cargo test -p leansonic-core verify_16gb_q8_dense_zero_spill"
     , minBenchCmd   := "./target/release/leansonic bench --weights <QWEN4_DIR> --tokens synth:1024 --gen 256 --spec 0" }
@@ -706,7 +706,7 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
     , cudaUnit      := "kernels/include/qwen4/05_spec_verify_and_mask.cuh"
     , rustCallers   := "crates/leansonic-core/src/qwen4_gpu/mod.rs (mask_think_open_if_forbidden, set_allow_bitset)"
     , leanTheorems  :=
-        [ { file := "spec/LeanSonic/Proofs/GrammarBitset.lean", declName := "LeanSonic.Proofs.GrammarBitset.masked_argmax_sound" }
+        [ { file := "spec/LeanSonic/Proofs/GrammarBitset/CoreAndBitset.lean", declName := "LeanSonic.Proofs.GrammarBitset.masked_argmax_sound" }
         , { file := "spec/LeanSonic/Proofs/FeatureZeroUlpContract.lean", declName := "LeanSonic.Proofs.FeatureZeroUlpContract.disabled_semantic_feature_is_identity" } ]
     , minTestCmd    := "cargo test -p leansonic-core q4_mask_logits_allow_bitset_c4_0ulp_parity"
     , minBenchCmd   := "./target/release/leansonic bench --weights <QWEN4_DIR> --tokens synth:512 --gen 64 --spec 0" }
