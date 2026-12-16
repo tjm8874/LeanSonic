@@ -2617,4 +2617,281 @@ theorem ir_spec_sampling_guards_exact_995
   · simp [irClzllShiftCap995Expr, clzllShiftCap995,
       LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.HardwareAxioms.u64MaxNat, hMin40]
 
+/-! ## Issue #998: Unified Shortlist Support Partition (`scan` == `verify`) -/
+
+/-- Canonical shortlist support length shared by BOTH `shortlist_single_pass_scan` and
+    `shortlist_leviathan_verify` (Issue #998). Depends ONLY on `idsLen` and `16`, never on
+    `qLen`, so short `support_q` cannot drop scanned support logits from verification. -/
+def shortlistSupportLen998 (idsLen : Nat) : Nat :=
+  Nat.min idsLen shortlistKSup995
+
+/-- Bounds predicate for reading `support_q[j]` during verification (missing entries default to `0.0`). -/
+def shortlistQSlotInBounds998 (j qLen : Nat) : Bool :=
+  decide (j < qLen)
+
+theorem shortlist_support_len_bounds_998 (idsLen : Nat) :
+    shortlistSupportLen998 idsLen ≤ idsLen ∧
+    shortlistSupportLen998 idsLen ≤ shortlistKSup995 := by
+  exact ⟨Nat.min_le_left _ _, Nat.min_le_right _ _⟩
+
+theorem shortlist_support_partition_preserves_all_scanned_998 (idsLen qLen j : Nat)
+    (h : j < shortlistSupportLen998 idsLen) :
+    j < idsLen ∧ j < shortlistKSup995 ∧
+    (shortlistQSlotInBounds998 j qLen = true ↔ j < qLen) := by
+  have hb := shortlist_support_len_bounds_998 idsLen
+  exact ⟨Nat.lt_of_lt_of_le h hb.1, Nat.lt_of_lt_of_le h hb.2, by
+    simp [shortlistQSlotInBounds998]⟩
+
+def irShortlistSupportLen998Expr : LeanSonic.Core.LowRustIR.U64Expr :=
+  .min (.var "ids_len") (.lit shortlistKSup995)
+
+def irShortlistSupportLen998Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "shortlist_support_len_998_ir"
+    doc := "Lean #998 LowRustIR: unified scan/verify shortlist support length min(ids_len, 16) independent of q_len."
+    params := [("ids_len", .u64)]
+    body := .retU64 irShortlistSupportLen998Expr }
+
+def irShortlistQSlotInBounds998Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .lt (.var "j") (.var "q_len")
+
+def irShortlistQSlotInBounds998Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "shortlist_q_slot_in_bounds_998_ir"
+    doc := "Lean #998 LowRustIR: exact draft-probability index guard (j < q_len); out-of-range defaults to 0.0."
+    params := [("j", .u64), ("q_len", .u64)]
+    body := .retBool irShortlistQSlotInBounds998Expr }
+
+def shortlistSupportLowRustIr998Fns : List LeanSonic.Core.LowRustIR.FnDecl :=
+  [ irShortlistSupportLen998Fn, irShortlistQSlotInBounds998Fn ]
+
+theorem ir_shortlist_support_998_exact (idsLen j qLen : Nat) :
+    let env : LeanSonic.Core.LowRustIR.Env :=
+      { u64Val := fun s =>
+          match s with
+          | "ids_len" => idsLen
+          | "j" => j
+          | "q_len" => qLen
+          | _ => 0
+        boolVal := fun _ => false }
+    LeanSonic.Core.LowRustIR.evalU64 env irShortlistSupportLen998Expr =
+      shortlistSupportLen998 idsLen ∧
+    LeanSonic.Core.LowRustIR.evalBool env irShortlistQSlotInBounds998Expr =
+      shortlistQSlotInBounds998 j qLen := by
+  have hMin16 : Nat.min (2 ^ 64 - 1) 16 = 16 := by decide
+  refine ⟨?_, ?_⟩
+  · simp [irShortlistSupportLen998Expr, shortlistSupportLen998, shortlistKSup995,
+      LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.HardwareAxioms.u64MaxNat, hMin16]
+  · simp [irShortlistQSlotInBounds998Expr, shortlistQSlotInBounds998,
+      LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool]
+
+/-! ## Issue #999: `copy_run` & `draft_long_context` Search Window & Cyclic Reuse SSOT -/
+
+def draftLongCtxNumGrams999 : Nat := 5
+def draftLongCtxWin3Gram999 : Nat := 4096
+def draftLongCtxWin2Gram999 : Nat := 2048
+
+def draftLongCtxGram999 (idx : Nat) : Nat :=
+  if idx = 0 then 8
+  else if idx = 1 then 6
+  else if idx = 2 then 4
+  else if idx = 3 then 3
+  else 2
+
+def draftLongCtxWin999 (idx : Nat) : Nat :=
+  if idx = 3 then draftLongCtxWin3Gram999
+  else if idx = 4 then draftLongCtxWin2Gram999
+  else LeanSonic.Core.HardwareAxioms.u64MaxNat
+
+def suffixWindowMinEnd999 (n gram win : Nat) : Nat :=
+  Nat.max gram ((n - 1) - win)
+
+def suffixGramLoopContinue999 (idx : Nat) : Bool :=
+  decide (idx < draftLongCtxNumGrams999)
+
+def suffixRevEndContinue999 (endPos minEnd : Nat) : Bool :=
+  decide (minEnd ≤ endPos)
+
+def suffixEmitStepContinue999 (i maxK : Nat) : Bool :=
+  decide (i < maxK)
+
+def suffixReuseFromHistory999 (endPos i n : Nat) : Bool :=
+  decide (endPos + i < n)
+
+def suffixCyclicOutIdx999 (endPos i n : Nat) : Nat :=
+  i - (n - endPos)
+
+theorem suffix_window_min_end_bounds_999 (n gram win : Nat) (h : gram < n) :
+    gram ≤ suffixWindowMinEnd999 n gram win ∧
+    suffixWindowMinEnd999 n gram win < n := by
+  unfold suffixWindowMinEnd999
+  constructor
+  · exact Nat.le_max_left _ _
+  · exact Nat.max_lt.mpr ⟨h, by omega⟩
+
+theorem suffix_rev_end_in_bounds_999 (n gram win endPos : Nat)
+    (hGram : gram < n) (hEndLt : endPos < n)
+    (hCont : suffixRevEndContinue999 endPos (suffixWindowMinEnd999 n gram win) = true) :
+    gram ≤ endPos ∧ endPos < n := by
+  have hMin := (suffix_window_min_end_bounds_999 n gram win hGram).1
+  have hGe : suffixWindowMinEnd999 n gram win ≤ endPos := by
+    simpa [suffixRevEndContinue999] using hCont
+  exact ⟨Nat.le_trans hMin hGe, hEndLt⟩
+
+theorem suffix_cyclic_out_idx_strictly_lt_999 (endPos i n : Nat)
+    (hEndLt : endPos < n) (hWrap : suffixReuseFromHistory999 endPos i n = false) :
+    suffixCyclicOutIdx999 endPos i n < i := by
+  have hGe : ¬ (endPos + i < n) := by
+    simpa [suffixReuseFromHistory999] using hWrap
+  unfold suffixCyclicOutIdx999
+  omega
+
+theorem draft_long_ctx_window_boundaries_999 :
+    suffixWindowMinEnd999 2051 2 draftLongCtxWin2Gram999 = 2 ∧
+    suffixWindowMinEnd999 2052 2 draftLongCtxWin2Gram999 = 3 ∧
+    suffixWindowMinEnd999 4100 3 draftLongCtxWin3Gram999 = 3 ∧
+    suffixWindowMinEnd999 4101 3 draftLongCtxWin3Gram999 = 4 := by
+  decide
+
+def irDraftLongCtxGram999Expr : LeanSonic.Core.LowRustIR.U64Expr :=
+  .ite (.eq (.var "idx") (.lit 0)) (.lit 8)
+    (.ite (.eq (.var "idx") (.lit 1)) (.lit 6)
+      (.ite (.eq (.var "idx") (.lit 2)) (.lit 4)
+        (.ite (.eq (.var "idx") (.lit 3)) (.lit 3) (.lit 2))))
+
+def irDraftLongCtxGram999Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "draft_long_ctx_gram_999_ir"
+    doc := "Lean #999 LowRustIR: long-context N-gram schedule [8, 6, 4, 3, 2]."
+    params := [("idx", .u64)]
+    body := .retU64 irDraftLongCtxGram999Expr }
+
+def irDraftLongCtxWin999Expr : LeanSonic.Core.LowRustIR.U64Expr :=
+  .ite (.eq (.var "idx") (.lit 3)) (.lit draftLongCtxWin3Gram999)
+    (.ite (.eq (.var "idx") (.lit 4)) (.lit draftLongCtxWin2Gram999)
+      (.lit LeanSonic.Core.HardwareAxioms.u64MaxNat))
+
+def irDraftLongCtxWin999Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "draft_long_ctx_win_999_ir"
+    doc := "Lean #999 LowRustIR: search window per gram (full for 8/6/4, 4096 for 3-gram, 2048 for 2-gram)."
+    params := [("idx", .u64)]
+    body := .retU64 irDraftLongCtxWin999Expr }
+
+def irSuffixWindowMinEnd999Expr : LeanSonic.Core.LowRustIR.U64Expr :=
+  .max (.var "gram") (.satSub (.satSub (.var "n") (.lit 1)) (.var "win"))
+
+def irSuffixWindowMinEnd999Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "suffix_window_min_end_999_ir"
+    doc := "Lean #999 LowRustIR: exact lower bound max(gram, (n - 1) - win) in [gram, n)."
+    params := [("n", .u64), ("gram", .u64), ("win", .u64)]
+    body := .retU64 irSuffixWindowMinEnd999Expr }
+
+def irSuffixGramLoopContinue999Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .lt (.var "idx") (.lit draftLongCtxNumGrams999)
+
+def irSuffixGramLoopContinue999Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "suffix_gram_loop_continue_999_ir"
+    doc := "Lean #999 LowRustIR: outer gram-schedule loop guard (idx < 5)."
+    params := [("idx", .u64)]
+    body := .retBool irSuffixGramLoopContinue999Expr }
+
+def irSuffixRevEndContinue999Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .le (.var "min_end") (.var "end_pos")
+
+def irSuffixRevEndContinue999Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "suffix_rev_end_continue_999_ir"
+    doc := "Lean #999 LowRustIR: reverse suffix-scan loop guard (min_end <= end_pos)."
+    params := [("end_pos", .u64), ("min_end", .u64)]
+    body := .retBool irSuffixRevEndContinue999Expr }
+
+def irSuffixEmitStepContinue999Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .lt (.var "i") (.var "max_k")
+
+def irSuffixEmitStepContinue999Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "suffix_emit_step_continue_999_ir"
+    doc := "Lean #999 LowRustIR: continuation emit loop guard (i < max_k)."
+    params := [("i", .u64), ("max_k", .u64)]
+    body := .retBool irSuffixEmitStepContinue999Expr }
+
+def irSuffixReuseFromHistory999Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .lt (.satAdd (.var "end_pos") (.var "i")) (.var "n")
+
+def irSuffixReuseFromHistory999Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "suffix_reuse_from_history_999_ir"
+    doc := "Lean #999 LowRustIR: history vs cyclic output-reuse switch (end_pos + i < n)."
+    params := [("end_pos", .u64), ("i", .u64), ("n", .u64)]
+    body := .retBool irSuffixReuseFromHistory999Expr }
+
+def irSuffixCyclicOutIdx999Expr : LeanSonic.Core.LowRustIR.U64Expr :=
+  .satSub (.var "i") (.satSub (.var "n") (.var "end_pos"))
+
+def irSuffixCyclicOutIdx999Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "suffix_cyclic_out_idx_999_ir"
+    doc := "Lean #999 LowRustIR: cyclic output-reuse index i - (n - end_pos) < i."
+    params := [("end_pos", .u64), ("i", .u64), ("n", .u64)]
+    body := .retU64 irSuffixCyclicOutIdx999Expr }
+
+def suffixCopyRunLongCtxLowRustIr999Fns : List LeanSonic.Core.LowRustIR.FnDecl :=
+  [ irDraftLongCtxGram999Fn
+  , irDraftLongCtxWin999Fn
+  , irSuffixWindowMinEnd999Fn
+  , irSuffixGramLoopContinue999Fn
+  , irSuffixRevEndContinue999Fn
+  , irSuffixEmitStepContinue999Fn
+  , irSuffixReuseFromHistory999Fn
+  , irSuffixCyclicOutIdx999Fn ]
+
+theorem ir_draft_long_ctx_schedule_999_exact (idx : Nat) :
+    let env : LeanSonic.Core.LowRustIR.Env :=
+      { u64Val := fun s => if s = "idx" then idx else 0, boolVal := fun _ => false }
+    LeanSonic.Core.LowRustIR.evalU64 env irDraftLongCtxGram999Expr = draftLongCtxGram999 idx ∧
+    LeanSonic.Core.LowRustIR.evalU64 env irDraftLongCtxWin999Expr = draftLongCtxWin999 idx ∧
+    LeanSonic.Core.LowRustIR.evalBool env irSuffixGramLoopContinue999Expr =
+      suffixGramLoopContinue999 idx := by
+  have hMin : Nat.min (2 ^ 64 - 1) (2 ^ 64 - 1) = 2 ^ 64 - 1 := Nat.min_self _
+  refine ⟨?_, ?_, ?_⟩
+  · rcases idx with _ | _ | _ | _ | _ | k <;>
+      simp [irDraftLongCtxGram999Expr, draftLongCtxGram999,
+        LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool,
+        LeanSonic.Core.HardwareAxioms.u64MaxNat]
+  · rcases idx with _ | _ | _ | _ | _ | k <;>
+      simp [irDraftLongCtxWin999Expr, draftLongCtxWin999,
+        draftLongCtxWin3Gram999, draftLongCtxWin2Gram999,
+        LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool,
+        LeanSonic.Core.HardwareAxioms.u64MaxNat, hMin]
+  · simp [irSuffixGramLoopContinue999Expr, suffixGramLoopContinue999, draftLongCtxNumGrams999,
+      LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool,
+      LeanSonic.Core.HardwareAxioms.u64MaxNat]; rfl
+
+theorem ir_suffix_copy_run_guards_999_exact (n gram win endPos minEnd i maxK : Nat)
+    (hNoOv : endPos + i ≤ LeanSonic.Core.HardwareAxioms.u64MaxNat) :
+    let env : LeanSonic.Core.LowRustIR.Env :=
+      { u64Val := fun s =>
+          match s with
+          | "n" => n | "gram" => gram | "win" => win | "end_pos" => endPos
+          | "min_end" => minEnd | "i" => i | "max_k" => maxK | _ => 0
+        boolVal := fun _ => false }
+    LeanSonic.Core.LowRustIR.evalU64 env irSuffixWindowMinEnd999Expr =
+      suffixWindowMinEnd999 n gram win ∧
+    LeanSonic.Core.LowRustIR.evalBool env irSuffixRevEndContinue999Expr =
+      suffixRevEndContinue999 endPos minEnd ∧
+    LeanSonic.Core.LowRustIR.evalBool env irSuffixEmitStepContinue999Expr =
+      suffixEmitStepContinue999 i maxK ∧
+    LeanSonic.Core.LowRustIR.evalBool env irSuffixReuseFromHistory999Expr =
+      suffixReuseFromHistory999 endPos i n ∧
+    LeanSonic.Core.LowRustIR.evalU64 env irSuffixCyclicOutIdx999Expr =
+      suffixCyclicOutIdx999 endPos i n := by
+  have hMin1 : Nat.min (2 ^ 64 - 1) 1 = 1 := by decide
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · simp [irSuffixWindowMinEnd999Expr, suffixWindowMinEnd999,
+      LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.HardwareAxioms.u64MaxNat, hMin1]
+  · simp [irSuffixRevEndContinue999Expr, suffixRevEndContinue999,
+      LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool]
+  · simp [irSuffixEmitStepContinue999Expr, suffixEmitStepContinue999,
+      LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool]
+  · simp only [irSuffixReuseFromHistory999Expr, suffixReuseFromHistory999,
+      LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool,
+      LeanSonic.Core.HardwareAxioms.satAdd64]
+    have hSat : LeanSonic.Core.HardwareAxioms.u64MaxNat.min (endPos + i) = endPos + i :=
+      Nat.min_eq_right hNoOv
+    rw [hSat]
+  · simp [irSuffixCyclicOutIdx999Expr, suffixCyclicOutIdx999, LeanSonic.Core.LowRustIR.evalU64]
+
 end LeanSonic.Proofs

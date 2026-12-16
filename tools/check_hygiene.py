@@ -242,6 +242,10 @@ def inspect_blob(
 
 
 RE_RELEASE_TAG_LINK = re.compile(r"releases/tag/(v\d+\.\d+\.\d+)")
+RE_LATEST_RELEASES_TOP = re.compile(
+    r"##\s*(?:Latest Releases|最新リリース)[^\n]*\n(?:[^\n]*\n){0,8}?\|\s*\*\*`(v\d+\.\d+\.\d+)`\*\*"
+)
+RE_ARCHIVE_RANGE_TAG = re.compile(r"`v0\.1\.0`\s*(?:–|〜|-)\s*`(v\d+\.\d+\.\d+)`")
 RE_MD_REL_LINK = re.compile(r"\]\((\.\.?/[^)#\s]+)")
 RE_CARGO_VERSION = re.compile(r'^\s*version\s*=\s*"(\d+\.\d+\.\d+)"', re.MULTILINE)
 RE_README_THEOREM_COUNT = re.compile(
@@ -290,7 +294,31 @@ def check_release_docs_sync(
         )
 
     if latest_tag:
+        for fname in ("README.md", "README.ja.md"):
+            fpath = root / fname
+            if not fpath.is_file():
+                continue
+            rtext = fpath.read_text(encoding="utf-8")
+            m_top = RE_LATEST_RELEASES_TOP.search(rtext)
+            if m_top and m_top.group(1) != latest_tag:
+                errors.append(
+                    f"{fname}: Latest Releases table top row `{m_top.group(1)}` != latest tag `{latest_tag}` (#997)"
+                )
+            for m_rng in RE_ARCHIVE_RANGE_TAG.finditer(rtext):
+                if m_rng.group(1) != latest_tag:
+                    errors.append(
+                        f"{fname}: Release Archive range end `{m_rng.group(1)}` != latest tag `{latest_tag}` (#997)"
+                    )
         rel_dir = root / "docs" / "releases"
+        latest_report_theorems: int | None = None
+        en_report = rel_dir / f"{latest_tag}_report.md"
+        if en_report.is_file():
+            rep_counts = [
+                int((m.group(1) or m.group(2)).replace(",", ""))
+                for m in RE_README_THEOREM_COUNT.finditer(en_report.read_text(encoding="utf-8"))
+            ]
+            if rep_counts:
+                latest_report_theorems = max(rep_counts)
         for suffix in ("_report.md", "_report.ja.md"):
             report_path = rel_dir / f"{latest_tag}{suffix}"
             if not report_path.is_file():
@@ -544,6 +572,11 @@ def check_release_docs_sync(
                     f"{fname}: Lean 4 theorem count {only} != docs/benchmarks/receipt.v1.json "
                     f"{v1_receipt_theorems} (#635)"
                 )
+            if latest_tag and latest_report_theorems is not None and only < latest_report_theorems:
+                errors.append(
+                    f"{fname}: Lean 4 theorem count {only} < latest release report "
+                    f"docs/releases/{latest_tag}_report.md ({latest_report_theorems}) (#997)"
+                )
             if expected_lean_theorems is not None and only != expected_lean_theorems:
                 errors.append(
                     f"{fname}: Lean 4 theorem count {only} != Gate 1 audited {expected_lean_theorems} (#621)"
@@ -657,9 +690,26 @@ def run_self_test() -> int:
         assert any("Gate 1 audited 2289" in e for e in errs), "must detect Lean 4 theorem drift"
         assert any("theorem count mismatch" in e for e in errs), "must detect EN/JA theorem mismatch"
 
+        # Plant 6 (#997): stale Latest Releases top row and archive range in README
+        (troot / "README.md").write_text(
+            "[Latest](https://github.com/tjm8874/LeanSonic/releases/tag/v9.9.9)\n"
+            "## Latest Releases (Top 5)\n\n"
+            "Full archive (`v0.1.0` – `v9.9.8`)\n\n"
+            "| Release | Date | Highlights |\n| :--- | :---: | :--- |\n"
+            "| **`v9.9.8`** | `2026-12-15` | stale |\n",
+            encoding="utf-8",
+        )
+        (troot / "README.ja.md").write_text(
+            "[最新](https://github.com/tjm8874/LeanSonic/releases/tag/v9.9.9)\n",
+            encoding="utf-8",
+        )
+        errs = check_release_docs_sync(troot)
+        assert any("Latest Releases table top row" in e for e in errs), "must detect stale Latest Releases row (#997)"
+        assert any("Release Archive range end" in e for e in errs), "must detect stale archive range (#997)"
+
     print(
         f"[PASS] Hygiene self-test: 1 clean + {len(negatives)} planted-violation + "
-        "6 release/headline-sync cases verified."
+        "7 release/headline-sync cases verified."
     )
     return 0
 

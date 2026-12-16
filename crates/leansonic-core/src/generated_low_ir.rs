@@ -480,3 +480,83 @@ pub const fn clzll_sanitize_word_995_ir(k: u64) -> u64 {
 pub const fn clzll_shift_cap_995_ir(lz: u64) -> u64 {
     ({ let _a = lz; let _b = 40u64; if _a <= _b { _a } else { _b } })
 }
+
+/// Lean #998 LowRustIR: unified scan/verify shortlist support length min(ids_len, 16) independent of q_len.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn shortlist_support_len_998_ir(ids_len: u64) -> u64 {
+    ({ let _a = ids_len; let _b = 16u64; if _a <= _b { _a } else { _b } })
+}
+
+/// Lean #998 LowRustIR: exact draft-probability index guard (j < q_len); out-of-range defaults to 0.0.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn shortlist_q_slot_in_bounds_998_ir(j: u64, q_len: u64) -> bool {
+    ((j) < (q_len))
+}
+
+/// Lean #999 LowRustIR: long-context N-gram schedule [8, 6, 4, 3, 2].
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn draft_long_ctx_gram_999_ir(idx: u64) -> u64 {
+    (if ((idx) == (0u64)) { 8u64 } else { (if ((idx) == (1u64)) { 6u64 } else { (if ((idx) == (2u64)) { 4u64 } else { (if ((idx) == (3u64)) { 3u64 } else { 2u64 }) }) }) })
+}
+
+/// Lean #999 LowRustIR: search window per gram (full for 8/6/4, 4096 for 3-gram, 2048 for 2-gram).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn draft_long_ctx_win_999_ir(idx: u64) -> u64 {
+    (if ((idx) == (3u64)) { 4096u64 } else { (if ((idx) == (4u64)) { 2048u64 } else { 18446744073709551615u64 }) })
+}
+
+/// Lean #999 LowRustIR: exact lower bound max(gram, (n - 1) - win) in [gram, n).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn suffix_window_min_end_999_ir(n: u64, gram: u64, win: u64) -> u64 {
+    ({ let _a = gram; let _b = ((n).saturating_sub(1u64)).saturating_sub(win); if _a >= _b { _a } else { _b } })
+}
+
+/// Lean #999 LowRustIR: outer gram-schedule loop guard (idx < 5).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn suffix_gram_loop_continue_999_ir(idx: u64) -> bool {
+    ((idx) < (5u64))
+}
+
+/// Lean #999 LowRustIR: reverse suffix-scan loop guard (min_end <= end_pos).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn suffix_rev_end_continue_999_ir(end_pos: u64, min_end: u64) -> bool {
+    ((min_end) <= (end_pos))
+}
+
+/// Lean #999 LowRustIR: continuation emit loop guard (i < max_k).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn suffix_emit_step_continue_999_ir(i: u64, max_k: u64) -> bool {
+    ((i) < (max_k))
+}
+
+/// Lean #999 LowRustIR: history vs cyclic output-reuse switch (end_pos + i < n).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn suffix_reuse_from_history_999_ir(end_pos: u64, i: u64, n: u64) -> bool {
+    (((end_pos).saturating_add(i)) < (n))
+}
+
+/// Lean #999 LowRustIR: cyclic output-reuse index i - (n - end_pos) < i.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn suffix_cyclic_out_idx_999_ir(end_pos: u64, i: u64, n: u64) -> u64 {
+    (i).saturating_sub((n).saturating_sub(end_pos))
+}

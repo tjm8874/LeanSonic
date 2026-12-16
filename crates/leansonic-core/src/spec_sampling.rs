@@ -301,10 +301,12 @@ pub fn shortlist_single_pass_scan(
     use crate::generated_spec::{
         shortlist_common_ref_scaled_delta_ssot, shortlist_find_support_slot_ssot,
         shortlist_outside_candidate_beats_ssot, shortlist_scan_outside_lse_step_ssot,
-        SHORTLIST_NORM_K_SUP_SSOT,
     };
 
-    let k_sup = support_ids.len().min(SHORTLIST_NORM_K_SUP_SSOT);
+    // Issue #998 (`shortlist_support_partition_preserves_all_scanned_998`):
+    // Both scan and verify use the exact same Lean SSOT support length `min(support_ids.len(), 16)`.
+    let k_sup =
+        crate::generated_low_ir::shortlist_support_len_998_ir(support_ids.len() as u64) as usize;
     let mut support_logits = [f32::NEG_INFINITY; SHORTLIST_K_SUP];
     let greedy = !temperature.is_finite() || temperature <= 0.0;
 
@@ -388,10 +390,12 @@ pub fn shortlist_leviathan_verify(
 ) -> (bool, u32) {
     use crate::generated_spec::shortlist_common_ref_scaled_delta_ssot;
 
-    let k_sup = crate::generated_low_ir::shortlist_effective_k_sup_995_ir(
-        support_ids.len() as u64,
-        support_q.len() as u64,
-    ) as usize;
+    // Issue #998 (`shortlist_support_partition_preserves_all_scanned_998`):
+    // Use the exact same support length as `shortlist_single_pass_scan` (`min(support_ids.len(), 16)`),
+    // independent of `support_q.len()`. Missing `support_q[j]` entries default to `0.0` so no
+    // scanned support candidate can ever disappear from verification.
+    let k_sup =
+        crate::generated_low_ir::shortlist_support_len_998_ir(support_ids.len() as u64) as usize;
     let greedy = !temperature.is_finite() || temperature <= 0.0;
     if greedy {
         let mut best_v = summary.best_key;
@@ -406,8 +410,15 @@ pub fn shortlist_leviathan_verify(
             }
             j += 1;
         }
-        let draft_tok = support_ids.get(draft_idx).copied().unwrap_or(u32::MAX);
-        return (best_id == draft_tok, best_id);
+        let draft_tok = if crate::generated_low_ir::shortlist_draft_in_support_995_ir(
+            draft_idx as u64,
+            k_sup as u64,
+        ) {
+            support_ids[draft_idx]
+        } else {
+            u32::MAX
+        };
+        return (best_id == draft_tok && draft_tok != u32::MAX, best_id);
     }
 
     let mut m_all = summary.m_out;
@@ -443,7 +454,14 @@ pub fn shortlist_leviathan_verify(
     let inv_z = 1.0 / z_total;
     if crate::generated_low_ir::shortlist_draft_in_support_995_ir(draft_idx as u64, k_sup as u64) {
         let p_d = sup_w[draft_idx] * inv_z;
-        let q_d = support_q[draft_idx];
+        let q_d = if crate::generated_low_ir::shortlist_q_slot_in_bounds_998_ir(
+            draft_idx as u64,
+            support_q.len() as u64,
+        ) {
+            support_q[draft_idx]
+        } else {
+            0.0
+        };
         if q_d > 0.0 && u_accept * q_d < p_d {
             return (true, support_ids[draft_idx]);
         }
@@ -455,7 +473,15 @@ pub fn shortlist_leviathan_verify(
     let mut j = 0usize;
     while crate::generated_low_ir::shortlist_loop_continue_995_ir(j as u64, k_sup as u64) {
         let p_j = sup_w[j] * inv_z;
-        let diff = p_j - support_q[j];
+        let q_j = if crate::generated_low_ir::shortlist_q_slot_in_bounds_998_ir(
+            j as u64,
+            support_q.len() as u64,
+        ) {
+            support_q[j]
+        } else {
+            0.0
+        };
+        let diff = p_j - q_j;
         if diff > 0.0 {
             res_w[j] = diff;
             res_sum += diff;
@@ -471,7 +497,7 @@ pub fn shortlist_leviathan_verify(
         let target_tok = if summary.best_tok != u32::MAX {
             summary.best_tok
         } else {
-            support_ids[0]
+            support_ids.first().copied().unwrap_or(u32::MAX)
         };
         return (false, target_tok);
     }
@@ -489,7 +515,10 @@ pub fn shortlist_leviathan_verify(
     if res_w[SHORTLIST_K_SUP] > 0.0 {
         return (false, summary.best_tok);
     }
-    (false, support_ids[0])
+    (
+        false,
+        support_ids.first().copied().unwrap_or(summary.best_tok),
+    )
 }
 
 /// Configuration for a zero-sync tail-grafted MTP verification tree (`#442` Track 3).
@@ -1526,5 +1555,138 @@ mod tests {
         assert_eq!(clzll_shift_cap_995_ir(63), 40);
         assert_eq!(clzll_shift_cap_995_ir(12), 12);
         assert!(clzll_uniform_f32(0) > 0.0 && clzll_uniform_f32(0) < 1.0);
+    }
+
+    #[test]
+    fn shortlist_mismatched_q_len_preserves_argmax_and_support_998() {
+        use crate::generated_low_ir::{
+            shortlist_q_slot_in_bounds_998_ir, shortlist_support_len_998_ir,
+        };
+
+        // 1. Exact reproduction table from Issue #998 at both temperature = 0.0 and 1.0:
+        //    logits = [0.0, 100.0], support_ids = [0, 1], draft_idx = 0.
+        //    Regardless of whether q has 2, 1, or 0 entries, ID 1 (logit 100.0) MUST NOT vanish.
+        for &temp in &[0.0f32, 1.0f32] {
+            let s = shortlist_single_pass_scan(&[0.0, 100.0], &[0, 1], temp, 42, 0, 0);
+            for q in [&[1.0, 0.0][..], &[1.0][..], &[][..]] {
+                let (acc, tok) = shortlist_leviathan_verify(&s, &[0, 1], q, 0, temp, 0.5, 0.5);
+                assert!(
+                    !acc && tok == 1,
+                    "Issue #998 regression: temp={temp}, q={q:?} returned ({acc}, {tok}) != (false, 1)"
+                );
+            }
+        }
+
+        // 2. 16 boundary cases across support sizes 0..=18, short/empty/long q, and greedy argmax:
+        type SupportCase = (Vec<f32>, Vec<u32>, Vec<f64>, usize, u32);
+        let cases: &[SupportCase] = &[
+            // (logits, support_ids, q, draft_idx, expected_greedy_argmax)
+            (vec![10.0, 5.0], vec![], vec![], 0, 0),
+            (vec![1.0, 9.0], vec![0], vec![], 0, 1),
+            (vec![1.0, 9.0], vec![1], vec![], 0, 1),
+            (vec![1.0, 9.0, 3.0], vec![0, 1], vec![], 0, 1),
+            (vec![1.0, 9.0, 3.0], vec![0, 1], vec![1.0], 0, 1),
+            (vec![1.0, 9.0, 3.0], vec![0, 1], vec![0.2, 0.8], 1, 1),
+            (vec![1.0, 2.0, 3.0, 50.0], vec![0, 1, 2, 3], vec![0.5], 0, 3),
+            (vec![1.0, 2.0, 3.0, 50.0], vec![0, 1, 2, 3], vec![], 3, 3),
+            (vec![50.0, 2.0, 3.0, 4.0], vec![0, 1, 2, 3], vec![0.0], 0, 0),
+            (vec![1.0; 18], (0..18).collect(), vec![], 0, 0),
+            (
+                {
+                    let mut v = vec![0.0; 20];
+                    v[15] = 42.0;
+                    v
+                },
+                (0..16).collect(),
+                vec![0.5; 4],
+                0,
+                15,
+            ),
+            (
+                {
+                    let mut v = vec![0.0; 20];
+                    v[15] = 42.0;
+                    v
+                },
+                (0..16).collect(),
+                vec![],
+                15,
+                15,
+            ),
+            (
+                {
+                    let mut v = vec![0.0; 20];
+                    v[16] = 42.0;
+                    v
+                },
+                (0..18).collect(),
+                vec![0.5; 2],
+                16,
+                16,
+            ),
+            (
+                {
+                    let mut v = vec![0.0; 20];
+                    v[17] = 42.0;
+                    v
+                },
+                (0..16).collect(),
+                vec![0.5; 8],
+                0,
+                17,
+            ),
+            (
+                {
+                    let mut v = vec![0.0; 8];
+                    v[7] = 99.0;
+                    v
+                },
+                vec![0, 2, 4, 6, 7],
+                vec![0.5, 0.5],
+                4,
+                7,
+            ),
+            (
+                {
+                    let mut v = vec![0.0; 8];
+                    v[5] = 99.0;
+                    v
+                },
+                vec![0, 1, 2, 3, 4],
+                vec![0.5],
+                0,
+                5,
+            ),
+        ];
+        assert_eq!(cases.len(), 16);
+        for (ci, (logits, ids, q, draft_idx, want_argmax)) in cases.iter().enumerate() {
+            // Greedy (temp=0.0): MUST return exact argmax within vocab and never u32::MAX.
+            let s0 = shortlist_single_pass_scan(logits, ids, 0.0, 7, ci as u64, 0);
+            let (acc0, tok0) = shortlist_leviathan_verify(&s0, ids, q, *draft_idx, 0.0, 0.5, 0.5);
+            assert!(
+                (tok0 as usize) < logits.len(),
+                "case {ci}: greedy returned out-of-vocab token {tok0}"
+            );
+            assert_eq!(tok0, *want_argmax, "case {ci}: greedy argmax mismatch");
+            let k_sup = shortlist_support_len_998_ir(ids.len() as u64) as usize;
+            let expected_acc = *draft_idx < k_sup && ids[*draft_idx] == *want_argmax;
+            assert_eq!(acc0, expected_acc, "case {ci}: greedy accept mismatch");
+
+            // Stochastic (temp=1.0): MUST return a valid in-vocab token ID for every case.
+            let s1 = shortlist_single_pass_scan(logits, ids, 1.0, 7, ci as u64, 0);
+            let (_acc1, tok1) = shortlist_leviathan_verify(&s1, ids, q, *draft_idx, 1.0, 0.5, 0.5);
+            assert!(
+                (tok1 as usize) < logits.len(),
+                "case {ci}: temp=1.0 returned out-of-vocab token {tok1}"
+            );
+        }
+
+        // 3. Lean LowRustIR helper unit/mutant checks
+        assert_eq!(shortlist_support_len_998_ir(0), 0);
+        assert_eq!(shortlist_support_len_998_ir(16), 16);
+        assert_eq!(shortlist_support_len_998_ir(25), 16);
+        assert!(shortlist_q_slot_in_bounds_998_ir(0, 1));
+        assert!(!shortlist_q_slot_in_bounds_998_ir(1, 1));
+        assert!(!shortlist_q_slot_in_bounds_998_ir(0, 0));
     }
 }
