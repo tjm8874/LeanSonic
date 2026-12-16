@@ -891,10 +891,28 @@ CUDA_CONSTEXPR_RE = re.compile(
     re.MULTILINE,
 )
 CUDA_DEFINE_RE = re.compile(r"^[ \t]*#[ \t]*define[ \t]+([A-Z][A-Z0-9_]{2,})[ \t]+([^\n\\]+)", re.MULTILINE)
+# The string masker has already blanked the language in extern "C".
 CUDA_FN_RE = re.compile(
-    r"^[ \t]*(?:template[ \t]*<[^>\n]*>[ \t]*\n?[ \t]*)?(?:(?:__global__|__device__|__host__|static|inline|__forceinline__|extern[ \t]+\"C\")[ \t]+)+[A-Za-z_][A-Za-z0-9_:<>*& \t]*?\b([A-Za-z_][A-Za-z0-9_]*)[ \t]*\(",
+    r"^[ \t]*(?:template[ \t]*<[^>\n]*>\s*)?"
+    r"(?:(?:__global__|__device__|__host__|static|inline|__forceinline__|extern)\s+)+"
+    r"[A-Za-z_][A-Za-z0-9_:<>*&\s]*?\b([A-Za-z_][A-Za-z0-9_]*)\s*\(",
     re.MULTILINE,
 )
+CUDA_ATTR_RE = re.compile(r"\b(?:__launch_bounds__|__attribute__|__align__|alignas|__cluster_dims__)\s*\(")
+
+
+def _mask_cuda_attributes(masked: str) -> str:
+    """Skip balanced attribute arguments without moving source locations."""
+    out = list(masked)
+    pos = 0
+    while match := CUDA_ATTR_RE.search(masked, pos):
+        pos = _find_matching_paren(masked, match.end() - 1) + 1
+        for i in range(match.start(), pos):
+            if masked[i] != "\n":
+                out[i] = " "
+    return "".join(out)
+
+
 CUDA_DECISION_RE = re.compile(r"\b(else[ \t]+if|if|switch|for|while)[ \t]*\(")
 CUDA_CONTROL_KEYWORDS = frozenset({"if", "for", "while", "switch", "catch", "return", "sizeof", "alignof"})
 
@@ -954,7 +972,7 @@ def parse_cuda_file(
         )
 
     fn_spans: list[tuple[int, int, str]] = []
-    for m in CUDA_FN_RE.finditer(masked):
+    for m in CUDA_FN_RE.finditer(_mask_cuda_attributes(masked)):
         name = m.group(1)
         if name in CUDA_CONTROL_KEYWORDS:
             continue
