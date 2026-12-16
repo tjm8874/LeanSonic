@@ -11,27 +11,31 @@
 //! - `one_hop_preserves_length`, `one_hop_monotone`, `one_hop_promotes_successor`
 //! - `wht_int4_d256_bytes` (`132 B/vec`), `wht_int4_d128_bytes` (`68 B/vec`)
 
-/// Default fixed GPU working set (`W = 2,048` tokens/head).
-pub const DEFAULT_WORKING_SET: usize = 2048;
-/// Default Sink tokens kept permanently resident at positions `[0 .. sinks)`.
-pub const DEFAULT_SINKS: usize = 128;
-/// Default Local window for Inkling-2-Mini (`1,024` covers 100% of `kExtent = 1024` relative bias).
-pub const DEFAULT_INK2_LOCAL_WINDOW: usize = 1024;
-/// Default fixed GPU working set for Qwen3.8-Flash-Next (`1,920 = 128 Sinks + 44 * 32 Sparse + 384 Local`).
+/// Default fixed GPU working set (`W = 2,048` tokens/head, `BasinKv.lean` SSOT).
+pub const DEFAULT_WORKING_SET: usize = crate::generated_spec::BASIN_KV_DEFAULT_WORKING_SET_SSOT;
+/// Default Sink tokens kept permanently resident at positions `[0 .. sinks)` (`BasinKv.lean` SSOT).
+pub const DEFAULT_SINKS: usize = crate::generated_spec::BASIN_KV_DEFAULT_SINKS_SSOT;
+/// Default Local window for Inkling-2-Mini (`1,024` covers 100% of `kExtent = 1024` relative bias, `BasinKv.lean` SSOT).
+pub const DEFAULT_INK2_LOCAL_WINDOW: usize =
+    crate::generated_spec::BASIN_KV_DEFAULT_INK2_LOCAL_WINDOW_SSOT;
+/// Default fixed GPU working set for Qwen3.8-Flash-Next (`1,920 = 128 Sinks + 44 * 32 Sparse + 384 Local`, `BasinKv.lean` SSOT).
 /// Verified `2/2 PASS` on 128K Long Needle (`MARSH-527`, `CORAL-841`) while keeping `QSA KV VRAM = 96 MiB` O(1).
-pub const DEFAULT_Q38_WORKING_SET: usize = 1920;
-/// Default Local window for Qwen3.8-Flash-Next (`384` tokens).
-pub const DEFAULT_Q38_LOCAL_WINDOW: usize = 384;
-/// Default sparse block granularity (`32` tokens/block).
-pub const DEFAULT_BLOCK_SIZE: usize = 32;
+pub const DEFAULT_Q38_WORKING_SET: usize =
+    crate::generated_spec::BASIN_KV_DEFAULT_Q38_WORKING_SET_SSOT;
+/// Default Local window for Qwen3.8-Flash-Next (`384` tokens, `BasinKv.lean` SSOT).
+pub const DEFAULT_Q38_LOCAL_WINDOW: usize =
+    crate::generated_spec::BASIN_KV_DEFAULT_Q38_LOCAL_WINDOW_SSOT;
+/// Default sparse block granularity (`32` tokens/block, `BasinKv.lean` SSOT).
+pub const DEFAULT_BLOCK_SIZE: usize = crate::generated_spec::BASIN_KV_DEFAULT_BLOCK_SIZE_SSOT;
 /// Default Partial-RoPE / NoPE subspace radius weight (`alpha = 0.25`).
 pub const DEFAULT_ALPHA: f32 = 0.25;
-/// Default Host RAM offload budget (`8 GiB`).
-pub const DEFAULT_HOST_BUDGET_BYTES: usize = 8usize << 30;
+/// Default Host RAM offload budget (`8 GiB`, `BasinKv.lean` SSOT).
+pub const DEFAULT_HOST_BUDGET_BYTES: usize =
+    crate::generated_spec::BASIN_KV_DEFAULT_HOST_BUDGET_BYTES_SSOT;
 /// Maximum fraction of `working_set` (`W`) that `AuthorityKV` (`#697`, `arXiv:2612.14376`)
-/// may pin for `Protected` (`system`/`developer`) spans: `1/4` (`<= 25%` of `W`), so a large
-/// system prompt can never starve the sparse + local working set.
-pub const AUTHORITY_MAX_PROTECTED_FRAC_DEN: usize = 4;
+/// may pin for `Protected` (`system`/`developer`) spans: `1/4` (`<= 25%` of `W`, `BasinKv.lean` SSOT).
+pub const AUTHORITY_MAX_PROTECTED_FRAC_DEN: usize =
+    crate::generated_spec::BASIN_KV_AUTHORITY_MAX_PROTECTED_FRAC_DEN_SSOT;
 
 /// Chat-role authority tier for `AuthorityKV` (`arXiv:2612.14376`, Issue `#697`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,8 +89,10 @@ impl AuthorityKvMask {
     /// and sparse block granularity `block_size`.
     pub fn from_role_spans(spans: &[RoleSpan], working_set: usize, block_size: usize) -> Self {
         let bs = block_size.max(1);
-        let max_protected_tokens = working_set / AUTHORITY_MAX_PROTECTED_FRAC_DEN;
-        let max_protected_blocks = max_protected_tokens / bs;
+        let max_protected_blocks = crate::generated_low_ir::basin_max_protected_blocks_r2_ir(
+            working_set as u64,
+            bs as u64,
+        ) as usize;
 
         let max_end = spans.iter().map(|s| s.end).max().unwrap_or(0);
         let n_blocks = max_end.div_ceil(bs);
@@ -145,7 +151,10 @@ impl AuthorityKvMask {
         cand_end: usize,
         k_keep: usize,
     ) -> Vec<usize> {
-        let cap = k_keep.min(self.max_protected_blocks);
+        let cap = crate::generated_low_ir::basin_capped_protected_count_r2_ir(
+            k_keep as u64,
+            self.max_protected_blocks as u64,
+        ) as usize;
         self.protected_blocks
             .iter()
             .copied()
@@ -192,9 +201,9 @@ impl BasinKvConfig {
         }
     }
 
-    /// Qwen3.8-Flash-Next default (`W = 1536 = 128 Sinks + 32 * 32 Sparse + 384 Local`).
-    /// Keeps `W + 512 <= 2048` (`n_blocks <= 512`) so both wide prefill chunks (`<= 512`)
-    /// and up to `512` decode tokens run exact dense QSA attention over the BasinKV working set.
+    /// Qwen3.8-Flash-Next default (`W = 1920 = 128 Sinks + 44 * 32 Sparse + 384 Local`, `BasinKv.lean` SSOT).
+    /// Matches `q38BasinKvDefaultLayoutR2` so wide prefill chunks and decode tokens stay within the
+    /// exact `O(1)` BasinKV working set.
     pub fn q38_default(enabled: bool) -> Self {
         Self {
             enabled,
@@ -211,8 +220,12 @@ impl BasinKvConfig {
     fn apply_env_overrides(mut cfg: Self) -> Self {
         if let Ok(v) = std::env::var("LEANSONIC_SPARSE_KV_W") {
             if let Ok(w) = v.parse::<usize>() {
-                let min_w = cfg.sinks + cfg.local_window + cfg.block_size;
-                cfg.working_set = (w.max(min_w) / cfg.block_size) * cfg.block_size;
+                cfg.working_set = crate::generated_low_ir::basin_env_align_working_set_r2_ir(
+                    w as u64,
+                    cfg.sinks as u64,
+                    cfg.local_window as u64,
+                    cfg.block_size as u64,
+                ) as usize;
             }
         }
         if let Ok(v) = std::env::var("LEANSONIC_SPARSE_KV_ALPHA") {
@@ -254,27 +267,44 @@ impl BasinKvConfig {
         Self::apply_env_overrides(Self::q38_default(enabled))
     }
 
-    /// Number of sparse blocks that fit in the fixed GPU working set `W`.
+    /// Number of sparse blocks that fit in the fixed GPU working set `W` (Lean SSOT zero/overflow-safe).
     #[inline]
     pub fn sparse_blocks(&self) -> usize {
-        self.working_set
-            .saturating_sub(self.sinks + self.local_window)
-            / self.block_size
+        crate::generated_low_ir::basin_sparse_blocks_r2_ir(
+            self.working_set as u64,
+            self.sinks as u64,
+            self.local_window as u64,
+            self.block_size as u64,
+        ) as usize
     }
 
-    /// Total fixed GPU working-set tokens `|Sinks| + |Sparse| + |Local| <= W`.
+    /// Total fixed GPU working-set tokens `|Sinks| + |Sparse| + |Local| <= W` (Lean SSOT zero/overflow-safe).
     #[inline]
     pub fn working_set_tokens(&self) -> usize {
-        self.sinks + self.sparse_blocks() * self.block_size + self.local_window
+        crate::generated_low_ir::basin_working_set_tokens_r2_ir(
+            self.working_set as u64,
+            self.sinks as u64,
+            self.local_window as u64,
+            self.block_size as u64,
+        ) as usize
     }
 
-    /// Bytes per vector in Host RAM (`D + 4` for INT8, `D / 2 + 4` for WHT-INT4).
+    /// Effective GPU KV occupancy `min(context_len, working_set_tokens)` (Lean SSOT O(1) bound).
+    #[inline]
+    pub fn active_gpu_tokens(&self, context_len: usize) -> usize {
+        crate::generated_low_ir::basin_active_gpu_tokens_r2_ir(
+            context_len as u64,
+            self.working_set_tokens() as u64,
+        ) as usize
+    }
+
+    /// Bytes per vector in Host RAM (`D + 4` for INT8, `D / 2 + 4` for WHT-INT4, Lean SSOT).
     #[inline]
     pub fn host_vec_bytes(&self, head_dim: usize) -> usize {
-        match self.host_format {
-            HostKvFormat::Int8 => head_dim + 4,
-            HostKvFormat::WhtInt4 => head_dim / 2 + 4,
-        }
+        crate::generated_low_ir::basin_host_vec_bytes_r2_ir(
+            head_dim as u64,
+            matches!(self.host_format, HostKvFormat::WhtInt4),
+        ) as usize
     }
 }
 
@@ -728,10 +758,15 @@ impl BasinKvHostSlot {
         out_blocks: &mut Vec<usize>,
     ) {
         out_blocks.clear();
-        let bs = self.cfg.block_size;
+        let bs = self.cfg.block_size.max(1);
         let sink_blocks = self.cfg.sinks / bs;
-        let local_start = total_tokens.saturating_sub(self.cfg.local_window);
-        let cand_end = (local_start / bs).min(self.sphere_blocks.len() / self.n_kv);
+        let cand_end = crate::generated_low_ir::basin_select_cand_end_r2_ir(
+            total_tokens as u64,
+            self.cfg.local_window as u64,
+            self.cfg.block_size as u64,
+            self.sphere_blocks.len() as u64,
+            self.n_kv as u64,
+        ) as usize;
         if cand_end <= sink_blocks {
             return;
         }
@@ -1313,5 +1348,37 @@ impl Nvfp4QsaBasinStore {
             &self.k_scales[qsa_layer][s0..s0 + s_len],
             &self.v_scales[qsa_layer][s0..s0 + s_len],
         ))
+    }
+}
+
+#[cfg(test)]
+mod round2_ssot_tests {
+    use super::*;
+
+    #[test]
+    fn basin_kv_r2_zero_block_size_and_overflow_never_panic() {
+        let degenerate = BasinKvConfig {
+            enabled: true,
+            working_set: 2048,
+            sinks: usize::MAX,
+            local_window: 1024,
+            block_size: 0,
+            alpha: DEFAULT_ALPHA,
+            host_format: HostKvFormat::WhtInt4,
+            host_budget_bytes: DEFAULT_HOST_BUDGET_BYTES,
+        };
+        assert_eq!(degenerate.sparse_blocks(), 0);
+        assert_eq!(degenerate.host_vec_bytes(256), 132);
+
+        let slot = BasinKvHostSlot::new(degenerate, 0, 128, 64);
+        let mut out = Vec::new();
+        slot.select_top_k_blocks(&[], 4096, &mut out);
+        assert!(out.is_empty());
+
+        let q38 = BasinKvConfig::q38_default(true);
+        assert_eq!(q38.working_set, 1920);
+        assert_eq!(q38.sparse_blocks(), 44);
+        assert_eq!(q38.working_set_tokens(), 1920);
+        assert_eq!(q38.active_gpu_tokens(1_048_576), 1920);
     }
 }

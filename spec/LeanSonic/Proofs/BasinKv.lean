@@ -13,6 +13,7 @@
 -/
 
 import LeanSonic.Proofs.ServingAndPrompt
+import LeanSonic.Core.LowRustIR
 
 namespace LeanSonic.Proofs.BasinKv
 
@@ -881,5 +882,256 @@ theorem episodic_recall_session_isolation_871
   unfold filterSessionChunks at hMem
   rw [List.mem_filter] at hMem
   exact of_decide_eq_true hMem.2
+
+-- ============================================================================
+-- 8. Round 2 Lean SSOT Constants & LowRustIR Wiring for `basin_kv.rs`
+-- ============================================================================
+
+/-- Production Qwen3.8-Flash-Next default BasinKV layout (`W = 1920 = 128 + 44*32 + 384`),
+    resolving the 3-way drift between `basin_kv.rs` (`1920`), doc (`1536`), and `q38BasinKvLayout` (`2048`). -/
+def q38BasinKvDefaultLayoutR2 : BasinKvLayout :=
+  { sinks := 128
+    sparseBlocks := 44
+    blockSize := 32
+    localWindow := 384
+    maxWorkingSet := 1920 }
+
+theorem q38_basin_kv_default_r2_valid :
+    validWorkingSet q38BasinKvDefaultLayoutR2 ∧
+    workingSetTokens q38BasinKvDefaultLayoutR2 = 1920 := by
+  unfold validWorkingSet workingSetTokens q38BasinKvDefaultLayoutR2
+  decide
+
+def basinDefaultWorkingSetR2 : Nat := ink2BasinKvLayout.maxWorkingSet
+def basinDefaultSinksR2 : Nat := ink2BasinKvLayout.sinks
+def basinDefaultInk2LocalWindowR2 : Nat := ink2BasinKvLayout.localWindow
+def basinDefaultQ38WorkingSetR2 : Nat := q38BasinKvDefaultLayoutR2.maxWorkingSet
+def basinDefaultQ38LocalWindowR2 : Nat := q38BasinKvDefaultLayoutR2.localWindow
+def basinDefaultBlockSizeR2 : Nat := ink2BasinKvLayout.blockSize
+def basinDefaultHostBudgetBytesR2 : Nat := 8 * 1024 * 1024 * 1024
+def basinAuthorityMaxProtectedFracDenR2 : Nat := 4
+
+def basinSparseBlocksR2 (workingSet sinks localWindow blockSize : Nat) : Nat :=
+  let bs := Nat.max blockSize 1
+  let fixed := LeanSonic.Core.HardwareAxioms.satAdd64 sinks localWindow
+  (workingSet - fixed) / bs
+
+def basinWorkingSetTokensR2 (workingSet sinks localWindow blockSize : Nat) : Nat :=
+  let bs := Nat.max blockSize 1
+  let sp := basinSparseBlocksR2 workingSet sinks localWindow bs
+  LeanSonic.Core.HardwareAxioms.satAdd64
+    (LeanSonic.Core.HardwareAxioms.satAdd64 sinks (LeanSonic.Core.HardwareAxioms.satMul64 sp bs))
+    localWindow
+
+def basinActiveGpuTokensR2 (contextLen wsTokens : Nat) : Nat :=
+  Nat.min contextLen wsTokens
+
+def basinHostVecBytesR2 (headDim : Nat) (isWhtInt4 : Bool) : Nat :=
+  if isWhtInt4 then LeanSonic.Core.HardwareAxioms.satAdd64 (headDim / 2) 4
+  else LeanSonic.Core.HardwareAxioms.satAdd64 headDim 4
+
+def basinMaxProtectedBlocksR2 (workingSet blockSize : Nat) : Nat :=
+  (workingSet / basinAuthorityMaxProtectedFracDenR2) / (Nat.max blockSize 1)
+
+def basinCappedProtectedCountR2 (kKeep maxProtectedBlocks : Nat) : Nat :=
+  Nat.min kKeep maxProtectedBlocks
+
+def basinEnvAlignWorkingSetR2 (reqW sinks localWindow blockSize : Nat) : Nat :=
+  let bs := Nat.max blockSize 1
+  let minW := LeanSonic.Core.HardwareAxioms.satAdd64
+    (LeanSonic.Core.HardwareAxioms.satAdd64 sinks localWindow) bs
+  LeanSonic.Core.HardwareAxioms.satMul64 ((Nat.max reqW minW) / bs) bs
+
+def basinSelectCandEndR2 (totalTokens localWindow blockSize sphereBlocksLen nKv : Nat) : Nat :=
+  let bs := Nat.max blockSize 1
+  let kv := Nat.max nKv 1
+  Nat.min ((totalTokens - localWindow) / bs) (sphereBlocksLen / kv)
+
+def basinBoundedMergeStepOccR2 (occ capacity postCompactOcc : Nat) : Nat :=
+  if LeanSonic.Core.HardwareAxioms.satAdd64 occ 1 < capacity then
+    LeanSonic.Core.HardwareAxioms.satAdd64 occ 1
+  else postCompactOcc
+
+def irBasinSparseBlocksR2Expr : LeanSonic.Core.LowRustIR.U64Expr :=
+  .letU64 "bs" (.max (.var "block_size") (.lit 1))
+    (.letU64 "fixed" (.satAdd (.var "sinks") (.var "local_window"))
+      (.div (.satSub (.var "working_set") (.var "fixed")) (.var "bs")))
+
+def irBasinWorkingSetTokensR2Expr : LeanSonic.Core.LowRustIR.U64Expr :=
+  .letU64 "bs" (.max (.var "block_size") (.lit 1))
+    (.letU64 "fixed" (.satAdd (.var "sinks") (.var "local_window"))
+      (.letU64 "sp" (.div (.satSub (.var "working_set") (.var "fixed")) (.var "bs"))
+        (.satAdd (.satAdd (.var "sinks") (.satMul (.var "sp") (.var "bs"))) (.var "local_window"))))
+
+def irBasinActiveGpuTokensR2Expr : LeanSonic.Core.LowRustIR.U64Expr :=
+  .min (.var "context_len") (.var "ws_tokens")
+
+def irBasinHostVecBytesR2Expr : LeanSonic.Core.LowRustIR.U64Expr :=
+  .ite (.var "is_wht_int4")
+    (.satAdd (.div (.var "head_dim") (.lit 2)) (.lit 4))
+    (.satAdd (.var "head_dim") (.lit 4))
+
+def irBasinMaxProtectedBlocksR2Expr : LeanSonic.Core.LowRustIR.U64Expr :=
+  .div (.div (.var "working_set") (.lit 4)) (.max (.var "block_size") (.lit 1))
+
+def irBasinCappedProtectedCountR2Expr : LeanSonic.Core.LowRustIR.U64Expr :=
+  .min (.var "k_keep") (.var "max_protected_blocks")
+
+def irBasinEnvAlignWorkingSetR2Expr : LeanSonic.Core.LowRustIR.U64Expr :=
+  .letU64 "bs" (.max (.var "block_size") (.lit 1))
+    (.letU64 "min_w" (.satAdd (.satAdd (.var "sinks") (.var "local_window")) (.var "bs"))
+      (.satMul (.div (.max (.var "req_w") (.var "min_w")) (.var "bs")) (.var "bs")))
+
+def irBasinSelectCandEndR2Expr : LeanSonic.Core.LowRustIR.U64Expr :=
+  .letU64 "bs" (.max (.var "block_size") (.lit 1))
+    (.letU64 "kv" (.max (.var "n_kv") (.lit 1))
+      (.min (.div (.satSub (.var "total_tokens") (.var "local_window")) (.var "bs"))
+            (.div (.var "sphere_blocks_len") (.var "kv"))))
+
+def irBasinBoundedMergeStepOccR2Expr : LeanSonic.Core.LowRustIR.U64Expr :=
+  .ite (.lt (.satAdd (.var "occ") (.lit 1)) (.var "capacity"))
+    (.satAdd (.var "occ") (.lit 1))
+    (.var "post_compact_occ")
+
+def basinKvLowRustIrR2Fns : List LeanSonic.Core.LowRustIR.FnDecl :=
+  [ { name := "basin_sparse_blocks_r2_ir"
+      doc := "Lean SSOT zero/overflow-safe BasinKV sparse block count (`BasinKv.lean`, Round 2)."
+      params := [("working_set", .u64), ("sinks", .u64), ("local_window", .u64), ("block_size", .u64)]
+      body := .retU64 irBasinSparseBlocksR2Expr }
+  , { name := "basin_working_set_tokens_r2_ir"
+      doc := "Lean SSOT zero/overflow-safe BasinKV working-set token count (`BasinKv.lean`, Round 2)."
+      params := [("working_set", .u64), ("sinks", .u64), ("local_window", .u64), ("block_size", .u64)]
+      body := .retU64 irBasinWorkingSetTokensR2Expr }
+  , { name := "basin_active_gpu_tokens_r2_ir"
+      doc := "Lean SSOT O(1) bounded GPU KV occupancy `min(context_len, ws_tokens)` (`BasinKv.lean`, Round 2)."
+      params := [("context_len", .u64), ("ws_tokens", .u64)]
+      body := .retU64 irBasinActiveGpuTokensR2Expr }
+  , { name := "basin_host_vec_bytes_r2_ir"
+      doc := "Lean SSOT BasinKV Host RAM vector bytes (`D/2 + 4` WHT-INT4 vs `D + 4` INT8, Round 2)."
+      params := [("head_dim", .u64), ("is_wht_int4", .bool)]
+      body := .retU64 irBasinHostVecBytesR2Expr }
+  , { name := "basin_max_protected_blocks_r2_ir"
+      doc := "Lean SSOT AuthorityKV <= 25% protected block cap `(W / 4) / max(bs, 1)` (`#697`, Round 2)."
+      params := [("working_set", .u64), ("block_size", .u64)]
+      body := .retU64 irBasinMaxProtectedBlocksR2Expr }
+  , { name := "basin_capped_protected_count_r2_ir"
+      doc := "Lean SSOT AuthorityKV protected candidate cap `min(k_keep, max_protected_blocks)` (`#697`, Round 2)."
+      params := [("k_keep", .u64), ("max_protected_blocks", .u64)]
+      body := .retU64 irBasinCappedProtectedCountR2Expr }
+  , { name := "basin_env_align_working_set_r2_ir"
+      doc := "Lean SSOT zero/overflow-safe env working-set alignment (`BasinKv.lean`, Round 2)."
+      params := [("req_w", .u64), ("sinks", .u64), ("local_window", .u64), ("block_size", .u64)]
+      body := .retU64 irBasinEnvAlignWorkingSetR2Expr }
+  , { name := "basin_select_cand_end_r2_ir"
+      doc := "Lean SSOT zero-safe SphereIndex candidate upper block bound (`BasinKv.lean`, Round 2)."
+      params := [("total_tokens", .u64), ("local_window", .u64), ("block_size", .u64), ("sphere_blocks_len", .u64), ("n_kv", .u64)]
+      body := .retU64 irBasinSelectCandEndR2Expr }
+  , { name := "basin_bounded_merge_step_occ_r2_ir"
+      doc := "Lean SSOT BoundedMerge occupancy transition (`#871`, Round 2)."
+      params := [("occ", .u64), ("capacity", .u64), ("post_compact_occ", .u64)]
+      body := .retU64 irBasinBoundedMergeStepOccR2Expr }
+  ]
+
+theorem basin_kv_r2_zero_safe_and_bounded
+    (workingSet sinks localWindow blockSize contextLen : Nat)
+    (hFit : sinks + localWindow ≤ workingSet)
+    (hU64 : workingSet ≤ LeanSonic.Core.HardwareAxioms.u64MaxNat) :
+    basinWorkingSetTokensR2 workingSet sinks localWindow blockSize ≤ workingSet ∧
+    basinActiveGpuTokensR2 contextLen (basinWorkingSetTokensR2 workingSet sinks localWindow blockSize) ≤ workingSet ∧
+    basinMaxProtectedBlocksR2 workingSet blockSize * Nat.max blockSize 1 ≤ workingSet / 4 := by
+  unfold basinWorkingSetTokensR2 basinSparseBlocksR2 basinActiveGpuTokensR2
+    basinMaxProtectedBlocksR2 basinAuthorityMaxProtectedFracDenR2
+    LeanSonic.Core.HardwareAxioms.satAdd64 LeanSonic.Core.HardwareAxioms.satMul64
+    LeanSonic.Core.HardwareAxioms.u64MaxNat at *
+  dsimp only
+  have hMaxIdem : Nat.max (Nat.max blockSize 1) 1 = Nat.max blockSize 1 := by
+    simp only [Nat.max_def]; split <;> (try split) <;> omega
+  rw [hMaxIdem]
+  have hFixMin : Nat.min 18446744073709551615 (sinks + localWindow) = sinks + localWindow :=
+    Nat.min_eq_right (by omega)
+  rw [hFixMin]
+  have hDivMul : (workingSet - (sinks + localWindow)) / Nat.max blockSize 1 * Nat.max blockSize 1 ≤
+      workingSet - (sinks + localWindow) :=
+    Nat.div_mul_le_self _ _
+  have hWsLe :
+      Nat.min 18446744073709551615
+        (Nat.min 18446744073709551615
+          (sinks + Nat.min 18446744073709551615
+            ((workingSet - (sinks + localWindow)) / Nat.max blockSize 1 * Nat.max blockSize 1)) +
+          localWindow) ≤ workingSet := by
+    have h1 : Nat.min 18446744073709551615
+        ((workingSet - (sinks + localWindow)) / Nat.max blockSize 1 * Nat.max blockSize 1) ≤
+        workingSet - (sinks + localWindow) :=
+      Nat.le_trans (Nat.min_le_right _ _) hDivMul
+    have h2 : Nat.min 18446744073709551615
+        (sinks + Nat.min 18446744073709551615
+          ((workingSet - (sinks + localWindow)) / Nat.max blockSize 1 * Nat.max blockSize 1)) ≤
+        sinks + (workingSet - (sinks + localWindow)) :=
+      Nat.le_trans (Nat.min_le_right _ _) (Nat.add_le_add_left h1 sinks)
+    have h3 : Nat.min 18446744073709551615
+        (Nat.min 18446744073709551615
+          (sinks + Nat.min 18446744073709551615
+            ((workingSet - (sinks + localWindow)) / Nat.max blockSize 1 * Nat.max blockSize 1)) +
+          localWindow) ≤ sinks + (workingSet - (sinks + localWindow)) + localWindow :=
+      Nat.le_trans (Nat.min_le_right _ _) (Nat.add_le_add_right h2 localWindow)
+    omega
+  have hProt : (workingSet / 4) / Nat.max blockSize 1 * Nat.max blockSize 1 ≤ workingSet / 4 :=
+    Nat.div_mul_le_self _ _
+  refine ⟨hWsLe, Nat.le_trans (Nat.min_le_right _ _) hWsLe, hProt⟩
+
+theorem ir_basin_kv_r2_exact
+    (workingSet sinks localWindow blockSize contextLen wsTokens headDim kKeep maxProt
+     reqW totalTokens sphereBlocksLen nKv occ capacity postCompactOcc : Nat)
+    (isWhtInt4 : Bool) :
+    let env : LeanSonic.Core.LowRustIR.Env :=
+      { u64Val := fun s =>
+          match s with
+          | "working_set" => workingSet | "sinks" => sinks | "local_window" => localWindow
+          | "block_size" => blockSize | "context_len" => contextLen | "ws_tokens" => wsTokens
+          | "head_dim" => headDim | "k_keep" => kKeep | "max_protected_blocks" => maxProt
+          | "req_w" => reqW | "total_tokens" => totalTokens | "sphere_blocks_len" => sphereBlocksLen
+          | "n_kv" => nKv | "occ" => occ | "capacity" => capacity
+          | "post_compact_occ" => postCompactOcc | _ => 0
+        boolVal := fun s => match s with | "is_wht_int4" => isWhtInt4 | _ => false }
+    LeanSonic.Core.LowRustIR.evalU64 env irBasinSparseBlocksR2Expr =
+      basinSparseBlocksR2 workingSet sinks localWindow blockSize ∧
+    LeanSonic.Core.LowRustIR.evalU64 env irBasinWorkingSetTokensR2Expr =
+      basinWorkingSetTokensR2 workingSet sinks localWindow blockSize ∧
+    LeanSonic.Core.LowRustIR.evalU64 env irBasinActiveGpuTokensR2Expr =
+      basinActiveGpuTokensR2 contextLen wsTokens ∧
+    LeanSonic.Core.LowRustIR.evalU64 env irBasinHostVecBytesR2Expr =
+      basinHostVecBytesR2 headDim isWhtInt4 ∧
+    LeanSonic.Core.LowRustIR.evalU64 env irBasinMaxProtectedBlocksR2Expr =
+      basinMaxProtectedBlocksR2 workingSet blockSize ∧
+    LeanSonic.Core.LowRustIR.evalU64 env irBasinCappedProtectedCountR2Expr =
+      basinCappedProtectedCountR2 kKeep maxProt ∧
+    LeanSonic.Core.LowRustIR.evalU64 env irBasinEnvAlignWorkingSetR2Expr =
+      basinEnvAlignWorkingSetR2 reqW sinks localWindow blockSize ∧
+    LeanSonic.Core.LowRustIR.evalU64 env irBasinSelectCandEndR2Expr =
+      basinSelectCandEndR2 totalTokens localWindow blockSize sphereBlocksLen nKv ∧
+    LeanSonic.Core.LowRustIR.evalU64 env irBasinBoundedMergeStepOccR2Expr =
+      basinBoundedMergeStepOccR2 occ capacity postCompactOcc := by
+  have hBsNe : (Nat.max blockSize 1 == 0) = false := by
+    simp only [beq_eq_false_iff_ne, Nat.max_def]
+    split <;> omega
+  have hKvNe : (Nat.max nKv 1 == 0) = false := by
+    simp only [beq_eq_false_iff_ne, Nat.max_def]
+    split <;> omega
+  have hMaxIdem : Nat.max (Nat.max blockSize 1) 1 = Nat.max blockSize 1 := by
+    simp only [Nat.max_def]; split <;> (try split) <;> omega
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;>
+    simp [irBasinSparseBlocksR2Expr, basinSparseBlocksR2,
+      irBasinWorkingSetTokensR2Expr, basinWorkingSetTokensR2,
+      irBasinActiveGpuTokensR2Expr, basinActiveGpuTokensR2,
+      irBasinHostVecBytesR2Expr, basinHostVecBytesR2,
+      irBasinMaxProtectedBlocksR2Expr, basinMaxProtectedBlocksR2,
+      basinAuthorityMaxProtectedFracDenR2,
+      irBasinCappedProtectedCountR2Expr, basinCappedProtectedCountR2,
+      irBasinEnvAlignWorkingSetR2Expr, basinEnvAlignWorkingSetR2,
+      irBasinSelectCandEndR2Expr, basinSelectCandEndR2,
+      irBasinBoundedMergeStepOccR2Expr, basinBoundedMergeStepOccR2,
+      hBsNe, hKvNe, hMaxIdem,
+      LeanSonic.Core.HardwareAxioms.u64MaxNat, LeanSonic.Core.LowRustIR.Env.bindU64,
+      LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool]
 
 end LeanSonic.Proofs.BasinKv

@@ -16,7 +16,7 @@ use crate::qwen4_dflash2::{find_qwen4_dflash2, Q4TargetHeadRef, Qwen4DFlash2Draf
 use crate::spec_curvek::SuffixDrafter;
 use crate::weights::f32_to_e4m3_pos;
 
-pub const Q4_VERIFY_MAX_B: usize = 16;
+pub const Q4_VERIFY_MAX_B: usize = crate::generated_spec::Q4_VERIFY_MAX_B_SSOT;
 
 pub(super) const MTP_COMMIT_CHUNK: usize = 64;
 const MTP_COMMIT_BUF_CAP: usize = 4096;
@@ -7268,14 +7268,11 @@ pub(crate) const fn effective_suffix_burst_cap_774(
     max_ctx: usize,
     pos: usize,
 ) -> usize {
-    let ctx_rem = max_ctx.saturating_sub(pos.saturating_add(1));
-    let verify_cap = Q4_VERIFY_MAX_B - 1;
-    let bounded = if cap < verify_cap { cap } else { verify_cap };
-    if bounded < ctx_rem {
-        bounded
-    } else {
-        ctx_rem
-    }
+    crate::generated_low_ir::q4_effective_suffix_burst_cap_r2_ir(
+        cap as u64,
+        max_ctx as u64,
+        pos as u64,
+    ) as usize
 }
 
 #[cfg(test)]

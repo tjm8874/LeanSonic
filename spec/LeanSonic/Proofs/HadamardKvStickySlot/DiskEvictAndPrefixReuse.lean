@@ -1,0 +1,800 @@
+import LeanSonic.Proofs.HadamardKvStickySlot.KvAndPromptPark
+
+namespace LeanSonic.Proofs
+
+open LeanSonic
+
+-- ============================================================================
+-- Issue #846: StreamingDiskEvictor Serving Wiring & --prompt-park-mode Routing
+-- ============================================================================
+
+/-- Strict separation of `PromptParkPool` total-budget impossibility vs current free capacity (`#846`). -/
+inductive PromptParkFit where
+  | fitsNow
+  | fitsAfterEviction
+  | exceedsTotalBudget
+deriving DecidableEq, Repr
+
+/-- CLI / config `--prompt-park-mode` policy (`#846`). -/
+inductive PromptParkMode where
+  | auto
+  | stream
+  | image
+deriving DecidableEq, Repr
+
+/-- Resolved eviction routing target (`#846`). -/
+inductive PromptParkRoute where
+  | ramImage
+  | streamDisk
+  | drop
+deriving DecidableEq, Repr
+
+/-- Classifies whether `entryBytes` fits in `PromptParkPool` now, after LRU eviction,
+    or exceeds `budgetBytes` altogether (`#846`). -/
+def classifyPromptParkFit (entryBytes usedBytes budgetBytes : Nat) : PromptParkFit :=
+  if budgetBytes = 0 || budgetBytes < entryBytes then
+    .exceedsTotalBudget
+  else if entryBytes ≤ budgetBytes - usedBytes then
+    .fitsNow
+  else
+    .fitsAfterEviction
+
+/-- Deterministic routing between Host-RAM image parking, `StreamingDiskEvictor`, and drop (`#846`). -/
+def decidePromptParkRoute (mode : PromptParkMode) (fit : PromptParkFit) (hasDisk : Bool) :
+    PromptParkRoute :=
+  match mode with
+  | .image =>
+    match fit with
+    | .exceedsTotalBudget => .drop
+    | _ => .ramImage
+  | .stream =>
+    if hasDisk then .streamDisk
+    else match fit with
+      | .exceedsTotalBudget => .drop
+      | _ => .ramImage
+  | .auto =>
+    match fit with
+    | .exceedsTotalBudget => if hasDisk then .streamDisk else .drop
+    | _ => .ramImage
+
+/-- Bounded streaming staging buffer cap (`4 KiB ≤ cap ≤ 32 MiB`, matching `MAX_EVICT_STAGING_BYTES`). -/
+def streamingStagingCap (reqBytes : Nat) : Nat :=
+  min (max reqBytes 4096) (32 * 1024 * 1024)
+
+/-- **Streaming Disk Park Routing, Staging Cap & Disk Budget Theorem (`#846`)**:
+    1. **Typed Fit Separation**: `classifyPromptParkFit` returns `.exceedsTotalBudget` iff
+       `budget = 0 ∨ budget < entry`, separating total-budget impossibility from transient eviction.
+    2. **Mode Routing Conservation**:
+       - `.image` mode NEVER routes to `.streamDisk`.
+       - `.auto` mode rescues `.exceedsTotalBudget` snapshots via `.streamDisk` whenever `hasDisk = true`.
+       - `.stream` mode always routes to `.streamDisk` whenever `hasDisk = true`.
+       - Routing to `.ramImage` implies `fit ≠ .exceedsTotalBudget`; routing to `.streamDisk` implies `hasDisk = true`.
+    3. **Bounded Staging Cap**: `4 KiB ≤ streamingStagingCap reqBytes ≤ 32 MiB` for all `reqBytes`.
+    4. **Disk Budget Consistency (`#830`)**: Enqueuing `entryBytes` under
+       `totalDisk + queuedWrite + openRead + entryBytes ≤ diskBudget` preserves the `#830` budget invariant. -/
+theorem streaming_disk_park_routing_and_staging_cap_846
+    (entryBytes usedBytes budgetBytes reqBytes totalDisk queuedWrite openRead diskBudget : Nat)
+    (mode : PromptParkMode) (fit : PromptParkFit) (hasDisk : Bool)
+    (hDisk : totalDisk + queuedWrite + openRead + entryBytes ≤ diskBudget) :
+    (classifyPromptParkFit entryBytes usedBytes budgetBytes = .exceedsTotalBudget ↔
+      budgetBytes = 0 ∨ budgetBytes < entryBytes) ∧
+    (decidePromptParkRoute .image fit hasDisk ≠ .streamDisk) ∧
+    (decidePromptParkRoute .auto .exceedsTotalBudget true = .streamDisk) ∧
+    (decidePromptParkRoute .stream fit true = .streamDisk) ∧
+    (decidePromptParkRoute mode fit hasDisk = .ramImage → fit ≠ .exceedsTotalBudget) ∧
+    (decidePromptParkRoute mode fit hasDisk = .streamDisk → hasDisk = true) ∧
+    (4096 ≤ streamingStagingCap reqBytes ∧ streamingStagingCap reqBytes ≤ 32 * 1024 * 1024) ∧
+    (totalDisk + (queuedWrite + entryBytes) + openRead ≤ diskBudget) := by
+  refine ⟨?_, ?_, rfl, rfl, ?_, ?_, ?_, ?_⟩
+  · unfold classifyPromptParkFit
+    by_cases h0 : budgetBytes = 0 ∨ budgetBytes < entryBytes
+    · have hb : (budgetBytes = 0 || budgetBytes < entryBytes) = true := by
+        cases h0 with
+        | inl h => simp [h]
+        | inr h => simp [h]
+      simp [hb, h0]
+    · have hb : (budgetBytes = 0 || budgetBytes < entryBytes) = false := by
+        simp [Bool.or_eq_false_iff]; omega
+      simp only [hb, Bool.false_eq_true, ↓reduceIte]
+      split <;> simp [h0]
+  · cases fit <;> cases hasDisk <;> decide
+  · intro hRam
+    cases mode <;> cases fit <;> cases hasDisk <;> simp_all [decidePromptParkRoute]
+  · intro hStream
+    cases mode <;> cases fit <;> cases hasDisk <;> simp_all [decidePromptParkRoute]
+  · unfold streamingStagingCap
+    omega
+  · omega
+
+-- ============================================================================
+-- Issue #878: Parallel Independent SHA-256 Chunk Partition Cover & Order Proof
+-- ============================================================================
+
+/-- Start index of worker `i` when partitioning `numChunks` contiguous chunks across `workers` (`#878`). -/
+def sha256ChunkRangeStart (numChunks workers i : Nat) : Nat :=
+  i * (numChunks / workers) + min i (numChunks % workers)
+
+/-- End index (exclusive) of worker `i` in the contiguous `numChunks` partition (`#878`). -/
+def sha256ChunkRangeEnd (numChunks workers i : Nat) : Nat :=
+  sha256ChunkRangeStart numChunks workers (i + 1)
+
+/-- Total worker count clamped to `[1, min(numChunks, 4)]` (`1` caller + at most `3` extra workers; `#878`). -/
+def sha256EffectiveWorkers (numChunks reqWorkers : Nat) : Nat :=
+  min (min (max reqWorkers 1) 4) numChunks
+
+/-- **Parallel SHA-256 Chunk Partition Exact Cover, Disjointness & Byte-Slot Invariant (`#878`)**:
+    For any `numChunks ≥ 1` and `workers` with `1 ≤ workers ≤ numChunks`:
+    1. Worker `0` starts at chunk `0`, and worker `workers - 1` ends at `numChunks`.
+    2. Adjacent workers meet with zero gap and zero overlap: `end(i) = start(i + 1)`.
+    3. Every worker `i < workers` owns a strictly non-empty subrange (`start(i) < end(i) ≤ numChunks`),
+       and disjoint byte output slices `[64 * start(i), 64 * end(i))` reconstruct the exact ordered
+       `64 * numChunks`-byte ASCII hex footer input regardless of worker completion order.
+    4. Process-wide extra workers (`effectiveWorkers - 1`) never exceed `3` (`MAX_EXTRA_SHA256_VERIFY_WORKERS`). -/
+theorem sha256_parallel_chunk_partition_exact_cover_878
+    (numChunks workers reqWorkers i : Nat)
+    (hWPos : 1 ≤ workers)
+    (hWLe : workers ≤ numChunks)
+    (hi : i < workers) :
+    sha256ChunkRangeStart numChunks workers 0 = 0 ∧
+    sha256ChunkRangeStart numChunks workers workers = numChunks ∧
+    sha256ChunkRangeEnd numChunks workers i = sha256ChunkRangeStart numChunks workers (i + 1) ∧
+    sha256ChunkRangeStart numChunks workers i < sha256ChunkRangeEnd numChunks workers i ∧
+    sha256ChunkRangeEnd numChunks workers i ≤ numChunks ∧
+    64 * sha256ChunkRangeEnd numChunks workers i ≤ 64 * numChunks ∧
+    sha256EffectiveWorkers numChunks reqWorkers ≤ 4 := by
+  have hBasePos : 1 ≤ numChunks / workers := Nat.div_pos hWLe hWPos
+  have hRemLt : numChunks % workers < workers := Nat.mod_lt numChunks hWPos
+  have hDivMod : workers * (numChunks / workers) + numChunks % workers = numChunks :=
+    Nat.div_add_mod numChunks workers
+  refine ⟨?_, ?_, rfl, ?_, ?_, ?_, ?_⟩
+  · simp [sha256ChunkRangeStart]
+  · unfold sha256ChunkRangeStart
+    have hMin : min workers (numChunks % workers) = numChunks % workers := by omega
+    rw [hMin]
+    exact hDivMod
+  · unfold sha256ChunkRangeEnd sha256ChunkRangeStart
+    have hMul : (i + 1) * (numChunks / workers) = i * (numChunks / workers) + numChunks / workers := by
+      rw [Nat.add_mul, Nat.one_mul]
+    omega
+  · unfold sha256ChunkRangeEnd sha256ChunkRangeStart
+    have hMulLe : (i + 1) * (numChunks / workers) ≤ workers * (numChunks / workers) :=
+      Nat.mul_le_mul_right _ (Nat.succ_le_of_lt hi)
+    have hMinLe : min (i + 1) (numChunks % workers) ≤ numChunks % workers := Nat.min_le_right _ _
+    omega
+  · unfold sha256ChunkRangeEnd sha256ChunkRangeStart
+    have hMulLe : (i + 1) * (numChunks / workers) ≤ workers * (numChunks / workers) :=
+      Nat.mul_le_mul_right _ (Nat.succ_le_of_lt hi)
+    have hMinLe : min (i + 1) (numChunks % workers) ≤ numChunks % workers := Nat.min_le_right _ _
+    omega
+  · unfold sha256EffectiveWorkers
+    omega
+
+-- ============================================================================
+-- Issue #910: Pipelined 32 MiB Read + 3-Worker SHA-256 Exact Coverage & Order
+-- ============================================================================
+
+/-- Byte start offset of pipelined chunk `cidx` (`#910`). -/
+def pipeChunkStart910 (stride cidx : Nat) : Nat :=
+  cidx * stride
+
+/-- Exclusive byte end offset of pipelined chunk `cidx` clamped to `totalBytes` (`#910`). -/
+def pipeChunkEnd910 (totalBytes stride cidx : Nat) : Nat :=
+  min ((cidx + 1) * stride) totalBytes
+
+/-- **Theorem (`pipelined_disk_restore_unique_coverage_and_order_910`, Issue #910)**:
+    For any `stride > 0`, `totalBytes > 0`, and `totalChunks = (totalBytes + stride - 1) / stride`:
+    1. Every byte position `b < totalBytes` belongs to a UNIQUE chunk `cidx = b / stride < totalChunks`
+       with `pipeChunkStart910 stride cidx ≤ b < pipeChunkEnd910 totalBytes stride cidx`.
+    2. Distinct chunk indices `i ≠ j` map to strictly disjoint 64-byte footer slots
+       `[64 * i, 64 * (i + 1))` and `[64 * j, 64 * (j + 1))` within `[0, 64 * totalChunks)`,
+       guaranteeing out-of-order worker completion reproduces the exact sequential footer order. -/
+theorem pipelined_disk_restore_unique_coverage_and_order_910
+    (totalBytes stride b i j : Nat)
+    (hStride : 0 < stride)
+    (hb : b < totalBytes)
+    (hi : i < (totalBytes + stride - 1) / stride)
+    (hj : j < (totalBytes + stride - 1) / stride)
+    (hNe : i ≠ j) :
+    let totalChunks := (totalBytes + stride - 1) / stride
+    let c := b / stride
+    c < totalChunks ∧
+    pipeChunkStart910 stride c ≤ b ∧
+    b < pipeChunkEnd910 totalBytes stride c ∧
+    64 * (i + 1) ≤ 64 * totalChunks ∧
+    64 * (j + 1) ≤ 64 * totalChunks ∧
+    (64 * (i + 1) ≤ 64 * j ∨ 64 * (j + 1) ≤ 64 * i) := by
+  dsimp only
+  unfold pipeChunkStart910 pipeChunkEnd910
+  have hDivMod : (b / stride) * stride + b % stride = b := by
+    rw [Nat.mul_comm]
+    exact Nat.div_add_mod b stride
+  have hModLt : b % stride < stride := Nat.mod_lt b hStride
+  have hC : b / stride < (totalBytes + stride - 1) / stride := by
+    have hSub : (b / stride + 1) * stride ≤ totalBytes + stride - 1 := by
+      rw [Nat.add_mul, Nat.one_mul]
+      omega
+    have hLe : b / stride + 1 ≤ (totalBytes + stride - 1) / stride :=
+      (Nat.le_div_iff_mul_le hStride).2 hSub
+    omega
+  refine ⟨hC, ?_, ?_, ?_, ?_, ?_⟩
+  · omega
+  · have hSucc : (b / stride + 1) * stride = (b / stride) * stride + stride := by
+      rw [Nat.add_mul, Nat.one_mul]
+    omega
+  · omega
+  · omega
+  · omega
+
+-- ============================================================================
+-- Issue #919: Concurrent Evict Write + SHA-256 Exclusive Staging & Footer Order
+-- ============================================================================
+
+/-- Lifecycle state of the single `32 MiB` eviction staging buffer across one chunk (`#919`). -/
+structure EvictStagingChunkState where
+  writerDone : Bool
+  hasherDone : Bool
+  strongRefCount : Nat
+  deriving Repr, DecidableEq
+
+/-- `read_chunk` may mutate/reuse the single `32 MiB` staging buffer ONLY when BOTH writer
+    and SHA-256 worker have finished and released shared references (`strongRefCount = 1`). -/
+def evictStagingMutSafe (s : EvictStagingChunkState) : Prop :=
+  s.writerDone = true ∧ s.hasherDone = true ∧ s.strongRefCount = 1
+
+/-- **Theorem (`evict_overlap_exclusive_staging_and_order_919`, Issue #919)**:
+    1. While the SHA worker still holds a shared `Arc` clone (`strongRefCount = 2`, `hasherDone = false`),
+       staging mutation is strictly rejected (`¬ evictStagingMutSafe`).
+    2. After the worker drops its `Arc` (`strongRefCount = 1`, `hasherDone = true`) and `write_all`
+       completes (`writerDone = true`), `evictStagingMutSafe` holds with zero buffer copies.
+    3. Appending each chunk `c < totalChunks` 64-byte ASCII hex digest in loop order `0..totalChunks`
+       writes the exact disjoint footer slot `[64 * c, 64 * (c + 1))` within `[0, 64 * totalChunks)`. -/
+theorem evict_overlap_exclusive_staging_and_order_919
+    (totalChunks c : Nat) (hc : c < totalChunks) :
+    ¬ evictStagingMutSafe { writerDone := true, hasherDone := false, strongRefCount := 2 } ∧
+    evictStagingMutSafe { writerDone := true, hasherDone := true, strongRefCount := 1 } ∧
+    64 * (c + 1) ≤ 64 * totalChunks := by
+  unfold evictStagingMutSafe
+  refine ⟨by decide, by decide, by omega⟩
+
+-- ============================================================================
+-- Issue #966: Tail-Rewritten Superseded Parked Snapshot Reclamation (SSOT + LowRustIR)
+-- ============================================================================
+
+/-- Pure decidable predicate certifying when an existing parked snapshot `e` (`eLen` tokens)
+    is strictly superseded by an outgoing/newly-parked conversation `c` (`cLen` tokens) sharing
+    longest common prefix `lcpLen`:
+    1. Model/quant/loop identity matches (`sameIdentity = true`), `0 < lcpLen ≤ min eLen cLen`.
+    2. Either `e` is a strict prefix of `c` (`eLen < cLen ∧ lcpLen = eLen`), OR
+    3. Tail-rewritten continuation: the diverged suffix of `e` is at most `25%` (`eLen - lcpLen ≤ eLen / 4`),
+       `e` has a usable shared checkpoint `0 < eDeepestSharedCkpt ≤ lcpLen`, and `c` already covers it. -/
+def isSupersededTailSnapshot966
+    (sameIdentity : Bool) (eLen cLen lcpLen eDeepestSharedCkpt : Nat)
+    (cCoversSharedCkpt : Bool) : Bool :=
+  if !sameIdentity || eLen == 0 || lcpLen == 0 || lcpLen > eLen || lcpLen > cLen then
+    false
+  else if eLen < cLen && lcpLen == eLen then
+    true
+  else
+    let tailDiff := eLen - lcpLen
+    decide (tailDiff ≤ eLen / 4) &&
+    decide (0 < eDeepestSharedCkpt) &&
+    decide (eDeepestSharedCkpt ≤ lcpLen) &&
+    cCoversSharedCkpt
+
+/-- **Theorem (`superseded_tail_non_clobber_shared_root_966`, Issue #966)**:
+    When two sessions diverge by more than `25%` of `e` (`eLen / 4 < eLen - lcpLen`, e.g.,
+    unrelated sessions sharing only a 2K system prompt on a 16K conversation),
+    `isSupersededTailSnapshot966` MUST return `false`. -/
+theorem superseded_tail_non_clobber_shared_root_966
+    (sameIdentity : Bool) (eLen cLen lcpLen eDeepestSharedCkpt : Nat)
+    (cCoversSharedCkpt : Bool)
+    (hWideDiff : eLen / 4 + lcpLen < eLen) :
+    isSupersededTailSnapshot966 sameIdentity eLen cLen lcpLen eDeepestSharedCkpt cCoversSharedCkpt =
+      false := by
+  unfold isSupersededTailSnapshot966
+  by_cases h1 : (!sameIdentity || eLen == 0 || lcpLen == 0 || lcpLen > eLen || lcpLen > cLen) = true
+  · simp [h1]
+  · simp only [h1, Bool.false_eq_true, ↓reduceIte]
+    have hNeEq : (lcpLen == eLen) = false := by
+      have : lcpLen ≠ eLen := by omega
+      exact beq_false_of_ne this
+    simp [hNeEq]
+    intro hLe _ _
+    omega
+
+/-- **Theorem (`superseded_tail_drop_preserves_budget_966`, Issue #966)**:
+    Dropping any reclaimed superseded entry of size `dropBytes ≤ usedBytes` before parking
+    preserves `usedBytes - dropBytes ≤ budgetBytes`, and strictly frees capacity whenever
+    `0 < dropBytes`. -/
+theorem superseded_tail_drop_preserves_budget_966
+    (usedBytes budgetBytes dropBytes : Nat)
+    (hFit : usedBytes ≤ budgetBytes)
+    (hSub : dropBytes ≤ usedBytes)
+    (hPos : 0 < dropBytes) :
+    usedBytes - dropBytes ≤ budgetBytes ∧ usedBytes - dropBytes < usedBytes := by
+  omega
+
+/-- Layer 2 `LowRustIR` expression for `is_superseded_tail_snapshot_966_ir` (`generated_low_ir.rs`). -/
+def irIsSupersededTailSnapshot966Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  let same := LeanSonic.Core.LowRustIR.BoolExpr.var "same_identity"
+  let eLen := LeanSonic.Core.LowRustIR.U64Expr.var "e_len"
+  let cLen := LeanSonic.Core.LowRustIR.U64Expr.var "c_len"
+  let lcp := LeanSonic.Core.LowRustIR.U64Expr.var "lcp_len"
+  let ckpt := LeanSonic.Core.LowRustIR.U64Expr.var "e_deepest_shared_ckpt"
+  let cov := LeanSonic.Core.LowRustIR.BoolExpr.var "c_covers_shared_ckpt"
+  let invalid :=
+    LeanSonic.Core.LowRustIR.BoolExpr.or
+      (LeanSonic.Core.LowRustIR.BoolExpr.or
+        (LeanSonic.Core.LowRustIR.BoolExpr.or
+          (LeanSonic.Core.LowRustIR.BoolExpr.or
+            (LeanSonic.Core.LowRustIR.BoolExpr.not same)
+            (.eq eLen (.lit 0)))
+          (.eq lcp (.lit 0)))
+        (.lt eLen lcp))
+      (.lt cLen lcp)
+  let strictExt :=
+    LeanSonic.Core.LowRustIR.BoolExpr.and (.lt eLen cLen) (.eq lcp eLen)
+  let tailOk :=
+    LeanSonic.Core.LowRustIR.BoolExpr.letU64 "tail_diff" (.satSub eLen lcp) <|
+      LeanSonic.Core.LowRustIR.BoolExpr.and
+        (LeanSonic.Core.LowRustIR.BoolExpr.and
+          (LeanSonic.Core.LowRustIR.BoolExpr.and
+            (.le (.var "tail_diff") (.shr eLen 2))
+            (.lt (.lit 0) ckpt))
+          (.le ckpt lcp))
+        cov
+  .ite invalid (.lit false) (.ite strictExt (.lit true) tailOk)
+
+def irIsSupersededTailSnapshot966Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "is_superseded_tail_snapshot_966_ir"
+    doc := "Lean #966 LowRustIR: pure predicate deciding whether a parked snapshot is superseded by a strict extension or <=25% checkpoint-covered tail rewrite."
+    params :=
+      [ ("same_identity", .bool)
+      , ("e_len", .u64)
+      , ("c_len", .u64)
+      , ("lcp_len", .u64)
+      , ("e_deepest_shared_ckpt", .u64)
+      , ("c_covers_shared_ckpt", .bool) ]
+    body := .retBool irIsSupersededTailSnapshot966Expr }
+
+/-- **Universal Equivalence (`ir_is_superseded_tail_snapshot_966_exact`, Issue #966)**:
+    The Lean-emitted Rust `pub const fn is_superseded_tail_snapshot_966_ir` evaluates identically
+    to `isSupersededTailSnapshot966` for every `u64` / `bool` input. -/
+theorem ir_is_superseded_tail_snapshot_966_exact
+    (sameIdentity : Bool) (eLen cLen lcpLen eDeepestSharedCkpt : Nat)
+    (cCoversSharedCkpt : Bool) :
+    let env : LeanSonic.Core.LowRustIR.Env :=
+      { u64Val := fun s =>
+          if s == "e_len" then eLen
+          else if s == "c_len" then cLen
+          else if s == "lcp_len" then lcpLen
+          else if s == "e_deepest_shared_ckpt" then eDeepestSharedCkpt
+          else 0
+        boolVal := fun s =>
+          if s == "same_identity" then sameIdentity
+          else if s == "c_covers_shared_ckpt" then cCoversSharedCkpt
+          else false }
+    LeanSonic.Core.LowRustIR.evalBool env irIsSupersededTailSnapshot966Expr =
+      isSupersededTailSnapshot966 sameIdentity eLen cLen lcpLen eDeepestSharedCkpt
+        cCoversSharedCkpt := by
+  simp only [irIsSupersededTailSnapshot966Expr, isSupersededTailSnapshot966,
+    LeanSonic.Core.LowRustIR.evalBool, LeanSonic.Core.LowRustIR.evalU64,
+    LeanSonic.Core.LowRustIR.Env.bindU64, LeanSonic.Core.HardwareAxioms.u64MaxNat, gt_iff_lt]
+  have hPow2 : (2 : Nat) ^ 2 = 4 := by decide
+  have hMin0 : Nat.min (2 ^ 64 - 1) 0 = 0 := by decide
+  simp only [hPow2, hMin0, beq_self_eq_true, ↓reduceIte, Bool.or_assoc, Bool.and_assoc]
+  rfl
+
+-- ============================================================================
+-- Issue #1023: Pre-Tool-Call Turn Anchor Preservation in GdnPromptEndStore
+-- ============================================================================
+
+/-- Overwrite eligibility predicate for `GdnPromptEndStore::save_for_slot_with_anchor` (`#1023`).
+    Allows overwriting an existing entry on the same slot iff:
+    - exact `(prefix_hash, prompt_end_pos)` match (`exactMatch = true`), OR
+    - same 512-token bucket AND either the existing entry is NOT a turn anchor (`!existingIsAnchor`)
+      or the incoming entry is itself a new turn anchor (`incomingIsAnchor`). -/
+def canOverwriteGdnCkpt1023
+    (sameSlot sameBucket exactMatch existingIsAnchor incomingIsAnchor : Bool) : Bool :=
+  sameSlot && (exactMatch || (sameBucket && (!existingIsAnchor || incomingIsAnchor)))
+
+/-- Theorem 1 (`#1023`): A non-anchor tool-turn save in the same 512-token bucket NEVER
+    overwrites an active `is_anchor` checkpoint at a distinct position. -/
+theorem non_anchor_never_overwrites_anchor_same_bucket_1023 (sameSlot : Bool) :
+    canOverwriteGdnCkpt1023 sameSlot true false true false = false := by
+  cases sameSlot <;> decide
+
+/-- Theorem 2 (`#1023`): Exact-position updates and non-anchor same-bucket overwrites remain
+    permitted on the same slot (preserving bounded checkpoint count per session). -/
+theorem exact_match_and_non_anchor_overwrite_allowed_1023
+    (sameBucket existingIsAnchor incomingIsAnchor : Bool) :
+    canOverwriteGdnCkpt1023 true sameBucket true existingIsAnchor incomingIsAnchor = true ∧
+    canOverwriteGdnCkpt1023 true true false false incomingIsAnchor = true := by
+  cases sameBucket <;> cases existingIsAnchor <;> cases incomingIsAnchor <;> decide
+
+/-- Pairwise eviction victim comparator (`#1023`): returns `true` iff candidate
+    `(candIsAnchor, candTick)` is a strictly preferred eviction victim over `(bestIsAnchor, bestTick)`:
+    non-anchors are ALWAYS evicted before anchors, with oldest `last_used` tie-breaking inside
+    each tier. -/
+def gdnCkptVictimBetter1023
+    (candIsAnchor bestIsAnchor : Bool) (candTick bestTick : Nat) : Bool :=
+  (!candIsAnchor && bestIsAnchor) ||
+  ((candIsAnchor == bestIsAnchor) && decide (candTick < bestTick))
+
+/-- Entry metadata abstraction for anchor-aware LRU victim selection (`#1023`). -/
+structure GdnCkptMeta1023 where
+  isAnchor : Bool
+  lastUsed : Nat
+  deriving DecidableEq, Repr
+
+/-- Fold helper selecting the winning `(idx, meta)` victim across a non-empty list. -/
+def selectGdnCkptVictimAux1023 :
+    Nat → Nat → GdnCkptMeta1023 → List GdnCkptMeta1023 → Nat × GdnCkptMeta1023
+  | _, bestIdx, bestMeta, [] => (bestIdx, bestMeta)
+  | curIdx, bestIdx, bestMeta, x :: xs =>
+      if gdnCkptVictimBetter1023 x.isAnchor bestMeta.isAnchor x.lastUsed bestMeta.lastUsed then
+        selectGdnCkptVictimAux1023 (curIdx + 1) curIdx x xs
+      else
+        selectGdnCkptVictimAux1023 (curIdx + 1) bestIdx bestMeta xs
+
+/-- Anchor-aware LRU victim selector over `entries` (`#1023`). -/
+def selectGdnCkptVictim1023 : List GdnCkptMeta1023 → Option (Nat × GdnCkptMeta1023)
+  | [] => none
+  | x :: xs => some (selectGdnCkptVictimAux1023 1 0 x xs)
+
+private theorem selectGdnCkptVictimAux_preserves_non_anchor_1023
+    (curIdx bestIdx : Nat) (bestMeta : GdnCkptMeta1023) (xs : List GdnCkptMeta1023)
+    (hNon : bestMeta.isAnchor = false ∨ ∃ y ∈ xs, y.isAnchor = false) :
+    (selectGdnCkptVictimAux1023 curIdx bestIdx bestMeta xs).2.isAnchor = false := by
+  induction xs generalizing curIdx bestIdx bestMeta with
+  | nil =>
+      rcases hNon with hB | ⟨_, hMem, _⟩
+      · exact hB
+      · cases hMem
+  | cons x rest ih =>
+      unfold selectGdnCkptVictimAux1023
+      by_cases hCmp :
+          gdnCkptVictimBetter1023 x.isAnchor bestMeta.isAnchor x.lastUsed bestMeta.lastUsed = true
+      · simp only [hCmp, ↓reduceIte]
+        apply ih
+        rcases hNon with hB | ⟨y, hMem, hY⟩
+        · have hXFalse : x.isAnchor = false := by
+            unfold gdnCkptVictimBetter1023 at hCmp
+            cases hx : x.isAnchor <;> simp [hx, hB] at hCmp
+            rfl
+          exact Or.inl hXFalse
+        · rcases List.mem_cons.mp hMem with rfl | hInRest
+          · exact Or.inl hY
+          · exact Or.inr ⟨y, hInRest, hY⟩
+      · simp only [hCmp, Bool.false_eq_true, ↓reduceIte]
+        apply ih
+        rcases hNon with hB | ⟨y, hMem, hY⟩
+        · exact Or.inl hB
+        · rcases List.mem_cons.mp hMem with rfl | hInRest
+          · have hBFalse : bestMeta.isAnchor = false := by
+              unfold gdnCkptVictimBetter1023 at hCmp
+              cases hb : bestMeta.isAnchor <;> simp [hb, hY] at hCmp
+              rfl
+            exact Or.inl hBFalse
+          · exact Or.inr ⟨y, hInRest, hY⟩
+
+/-- Theorem 3 (`#1023`): Whenever at least one non-anchor entry exists in `GdnPromptEndStore`,
+    anchor-aware LRU eviction ALWAYS selects a non-anchor victim and preserves every
+    `is_anchor = true` turn anchor checkpoint. -/
+theorem anchor_preserved_on_eviction_when_non_anchor_exists_1023
+    (entries : List GdnCkptMeta1023) (y : GdnCkptMeta1023)
+    (hMem : y ∈ entries) (hNon : y.isAnchor = false) :
+    ∃ idx victim,
+      selectGdnCkptVictim1023 entries = some (idx, victim) ∧
+      victim.isAnchor = false := by
+  cases entries with
+  | nil => cases hMem
+  | cons x xs =>
+      refine ⟨(selectGdnCkptVictimAux1023 1 0 x xs).1, (selectGdnCkptVictimAux1023 1 0 x xs).2, rfl, ?_⟩
+      apply selectGdnCkptVictimAux_preserves_non_anchor_1023
+      rcases List.mem_cons.mp hMem with rfl | hInRest
+      · exact Or.inl hNon
+      · exact Or.inr ⟨y, hInRest, hNon⟩
+
+/-- Turn-anchor assignment rule (`#1023`): any non-strict-live-continuation request (cold prefill,
+    checkpoint restore, active clone, respelled prefix, or park restore) starts a new exact
+    continuation chain (`is_anchor = true`); strict live `IdleCached` continuations (tool-call
+    chains) keep the existing anchor undisturbed (`is_anchor = false`). -/
+def shouldMarkPromptEndAnchor1023 (isStrictLiveContinuation : Bool) : Bool :=
+  !isStrictLiveContinuation
+
+-- Layer 2 LowRustIR Declarations (`#1023`)
+def irGdnCkptCanOverwrite1023Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .and (.var "same_slot")
+    (.or (.var "exact_match")
+      (.and (.var "same_bucket")
+        (.or (.not (.var "existing_is_anchor")) (.var "incoming_is_anchor"))))
+
+def irGdnCkptCanOverwrite1023Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "gdn_ckpt_can_overwrite_1023_ir"
+    doc := "Exact #1023 GdnPromptEndStore overwrite-eligibility guard protecting same-bucket turn anchors."
+    params :=
+      [ ("same_slot", .bool), ("same_bucket", .bool), ("exact_match", .bool)
+      , ("existing_is_anchor", .bool), ("incoming_is_anchor", .bool) ]
+    body := .retBool irGdnCkptCanOverwrite1023Expr }
+
+def irGdnCkptVictimBetter1023Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .or (.and (.not (.var "cand_is_anchor")) (.var "best_is_anchor"))
+    (.and (.or (.and (.var "cand_is_anchor") (.var "best_is_anchor"))
+               (.and (.not (.var "cand_is_anchor")) (.not (.var "best_is_anchor"))))
+      (.lt (.var "cand_tick") (.var "best_tick")))
+
+def irGdnCkptVictimBetter1023Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "gdn_ckpt_victim_better_1023_ir"
+    doc := "Exact #1023 anchor-aware LRU victim comparator (evicts non-anchors before anchors, oldest first)."
+    params :=
+      [ ("cand_is_anchor", .bool), ("best_is_anchor", .bool)
+      , ("cand_tick", .u64), ("best_tick", .u64) ]
+    body := .retBool irGdnCkptVictimBetter1023Expr }
+
+def irGdnCkptShouldMarkAnchor1023Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .not (.var "is_strict_live_continuation")
+
+def irGdnCkptShouldMarkAnchor1023Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "gdn_ckpt_should_mark_anchor_1023_ir"
+    doc := "Exact #1023 turn-anchor assignment predicate: true iff request is not a strict live IdleCached continuation."
+    params := [("is_strict_live_continuation", .bool)]
+    body := .retBool irGdnCkptShouldMarkAnchor1023Expr }
+
+def gdnCkptAnchor1023Fns : List LeanSonic.Core.LowRustIR.FnDecl :=
+  [ irGdnCkptCanOverwrite1023Fn
+  , irGdnCkptVictimBetter1023Fn
+  , irGdnCkptShouldMarkAnchor1023Fn ]
+
+/-- Universal LowRustIR equivalence for `#1023` turn-anchor guards & comparator. -/
+theorem ir_gdn_ckpt_anchor_1023_exact
+    (sameSlot sameBucket exactMatch existingIsAnchor incomingIsAnchor
+     candIsAnchor bestIsAnchor isStrictLive : Bool)
+    (candTick bestTick : Nat) :
+    let env : LeanSonic.Core.LowRustIR.Env :=
+      { u64Val := fun s =>
+          match s with
+          | "cand_tick" => candTick | "best_tick" => bestTick | _ => 0
+        boolVal := fun s =>
+          match s with
+          | "same_slot" => sameSlot | "same_bucket" => sameBucket
+          | "exact_match" => exactMatch | "existing_is_anchor" => existingIsAnchor
+          | "incoming_is_anchor" => incomingIsAnchor | "cand_is_anchor" => candIsAnchor
+          | "best_is_anchor" => bestIsAnchor
+          | "is_strict_live_continuation" => isStrictLive | _ => false }
+    LeanSonic.Core.LowRustIR.evalBool env irGdnCkptCanOverwrite1023Expr =
+      canOverwriteGdnCkpt1023 sameSlot sameBucket exactMatch existingIsAnchor incomingIsAnchor ∧
+    LeanSonic.Core.LowRustIR.evalBool env irGdnCkptVictimBetter1023Expr =
+      gdnCkptVictimBetter1023 candIsAnchor bestIsAnchor candTick bestTick ∧
+    LeanSonic.Core.LowRustIR.evalBool env irGdnCkptShouldMarkAnchor1023Expr =
+      shouldMarkPromptEndAnchor1023 isStrictLive := by
+  refine ⟨?_, ?_, ?_⟩
+  · simp [irGdnCkptCanOverwrite1023Expr, canOverwriteGdnCkpt1023,
+      LeanSonic.Core.LowRustIR.evalBool]
+  · cases candIsAnchor <;> cases bestIsAnchor <;>
+      simp [irGdnCkptVictimBetter1023Expr, gdnCkptVictimBetter1023,
+        LeanSonic.Core.LowRustIR.evalBool, LeanSonic.Core.LowRustIR.evalU64]
+  · simp [irGdnCkptShouldMarkAnchor1023Expr, shouldMarkPromptEndAnchor1023,
+      LeanSonic.Core.LowRustIR.evalBool]
+
+-- ============================================================================
+-- Issue #1032: Qwen4 0-ULP Prefix Reuse Eligibility & 64-Aligned In-Prefill Snapshot
+-- ============================================================================
+
+/-- Minimum prompt length (`512` tokens, Marconi cost-aware floor `#672`) before capturing a
+    64-aligned `ExactFp32` GDN/Conv/PLE snapshot during prefill (`#1032`). -/
+def qwen4AlignedSnapMinTokens1032 : Nat := 512
+
+/-- Chunkwise-64 WY GDN alignment stride (`64` tokens, `#530`/`#1032`). -/
+def qwen4WyChunkStride1032 : Nat := 64
+
+/-- Batched prefill WY-64 / W8A8 activation threshold (`32` tokens, `#1032`). -/
+def qwen4WyPrefillMinBatch1032 : Nat := 32
+
+/-- Exact 64-aligned in-prefill snapshot boundary `K_64(N)` (`#1032`):
+    returns `0` when `N < 512`, otherwise `((N - 32) / 64) * 64`.
+    Guarantees `K_64 % 64 = 0`, `64 ≤ K_64`, and tail `N - K_64 ∈ [32, 95]`. -/
+def qwen4AlignedSnapPos1032 (promptLen : Nat) : Nat :=
+  if promptLen < qwen4AlignedSnapMinTokens1032 then
+    0
+  else
+    ((promptLen - qwen4WyPrefillMinBatch1032) / qwen4WyChunkStride1032) * qwen4WyChunkStride1032
+
+/-- Exact length of the final `forward_prefill_impl` chunk for `len` tokens under outer chunk
+    limit `maxB` (`len % maxB`, or `maxB` when `maxB ∣ len` and `len > 0`). -/
+def qwen4LastChunkLen1032 (len maxB : Nat) : Nat :=
+  if maxB = 0 then
+    len
+  else
+    let r := len % maxB
+    if r = 0 then maxB else r
+
+/-- Exact `0-ULP` Qwen4 prefix-reuse eligibility predicate (`#1032`):
+    authorizes skipping `prompt[0..reuseLen)` iff the restored/live state is mathematically
+    guaranteed to execute the exact same WY-64 chunk boundaries and `b ≥ 32` vs `3 ≤ b < 32`
+    prefill regime as cold monolithic `forward_prefill(prompt[0..promptLen))`, with zero
+    `RestingInt8ValueAxis` drift and zero post-decode `forward_token` GEMV contamination.
+    Any path returning `false` MUST fail-closed to cold recompute (`reuse_len = 0`). -/
+def canReuseQwen4PrefixZeroUlp1032
+    (promptLen reuseLen maxB : Nat) (isExactFp32 hasDecodeTokens : Bool) : Bool :=
+  if !isExactFp32 || hasDecodeTokens || reuseLen = 0 || promptLen ≤ reuseLen then
+    false
+  else
+    let suffix := promptLen - reuseLen
+    if promptLen < qwen4WyPrefillMinBatch1032 then
+      decide (3 ≤ reuseLen) && decide (3 ≤ suffix)
+    else
+      decide (qwen4WyChunkStride1032 ≤ reuseLen) &&
+      decide (reuseLen % qwen4WyChunkStride1032 = 0) &&
+      decide (qwen4WyChunkStride1032 ≤ maxB) &&
+      decide (maxB % qwen4WyChunkStride1032 = 0) &&
+      (decide (reuseLen % maxB = 0) ||
+        (decide (qwen4WyPrefillMinBatch1032 ≤ qwen4LastChunkLen1032 promptLen maxB) &&
+         decide (qwen4WyPrefillMinBatch1032 ≤ qwen4LastChunkLen1032 suffix maxB)))
+
+/-- Theorem 1 (`#1032`): For every `promptLen ≥ 512`, `K = qwen4AlignedSnapPos1032 promptLen`
+    is a non-zero multiple of `64` (and hence `4`, aligning QSA 4-token index blocks too),
+    forms a strict prefix `K < promptLen`, and leaves a tail `promptLen - K ∈ [32, 95]`. -/
+theorem qwen4_aligned_snap_pos_bounds_1032 (promptLen : Nat) (hge : 512 ≤ promptLen) :
+    let k := qwen4AlignedSnapPos1032 promptLen
+    k % 64 = 0 ∧ k % 4 = 0 ∧ 64 ≤ k ∧ k + 32 ≤ promptLen ∧ promptLen ≤ k + 95 := by
+  dsimp only [qwen4AlignedSnapPos1032, qwen4AlignedSnapMinTokens1032,
+    qwen4WyPrefillMinBatch1032, qwen4WyChunkStride1032]
+  have hnot : ¬ promptLen < 512 := by omega
+  simp only [hnot, ↓reduceIte]
+  omega
+
+/-- Theorem 2 (`#1032`): Every authorized `0-ULP` prefix reuse strictly preserves the Lean
+    strict-prefix bound `0 < reuseLen ∧ reuseLen < promptLen`, requires `ExactFp32`, and
+    rejects post-decode `forward_token` contamination (`hasDecodeTokens = false`). -/
+theorem can_reuse_qwen4_zero_ulp_sound_1032
+    (promptLen reuseLen maxB : Nat) (isExactFp32 hasDecodeTokens : Bool)
+    (h : canReuseQwen4PrefixZeroUlp1032 promptLen reuseLen maxB isExactFp32 hasDecodeTokens = true) :
+    0 < reuseLen ∧ reuseLen < promptLen ∧ isExactFp32 = true ∧ hasDecodeTokens = false := by
+  unfold canReuseQwen4PrefixZeroUlp1032 at h
+  cases isExactFp32 <;> cases hasDecodeTokens <;> simp at h
+  split at h
+  · exact ⟨by omega, by omega, rfl, rfl⟩
+  · exact ⟨by omega, by omega, rfl, rfl⟩
+
+/-- Theorem 3 (`#1032`): For any `promptLen ≥ 32`, non-64-aligned splits (`reuseLen % 64 ≠ 0`)
+    and `RestingInt8ValueAxis` / post-decode paths are unconditionally rejected (fail-closed). -/
+theorem can_reuse_qwen4_zero_ulp_rejects_unaligned_1032
+    (promptLen reuseLen maxB : Nat) (isExactFp32 hasDecodeTokens : Bool)
+    (hge : 32 ≤ promptLen) (hun : reuseLen % 64 ≠ 0) :
+    canReuseQwen4PrefixZeroUlp1032 promptLen reuseLen maxB isExactFp32 hasDecodeTokens = false := by
+  unfold canReuseQwen4PrefixZeroUlp1032 qwen4WyPrefillMinBatch1032 qwen4WyChunkStride1032
+  by_cases hguard : (!isExactFp32 || hasDecodeTokens || decide (reuseLen = 0) || decide (promptLen ≤ reuseLen)) = true
+  · simp [hguard]
+  · have hnotlt : ¬ promptLen < 32 := by omega
+    simp [hguard, hnotlt, hun]
+
+/-- Theorem 4 (`#1032`): For any `promptLen ≥ 512` and 64-aligned `maxB ≥ 64` whose final
+    monolithic chunk has `≥ 32` tokens, restoring an `ExactFp32` in-prefill snapshot at
+    `K = qwen4AlignedSnapPos1032 promptLen` (whether resend or follow-up `extLen ≥ promptLen`
+    with `qwen4LastChunkLen1032 (extLen - K) maxB ≥ 32`) is authorized as `0-ULP`. -/
+theorem can_reuse_qwen4_zero_ulp_accepts_aligned_snap_1032
+    (promptLen extLen suffixLen maxB : Nat)
+    (hge : 512 ≤ promptLen) (hext : promptLen ≤ extLen)
+    (hSufEq : qwen4AlignedSnapPos1032 promptLen + suffixLen = extLen)
+    (hmaxB : 64 ≤ maxB) (hmaxB64 : maxB % 64 = 0)
+    (hFullTail : 32 ≤ qwen4LastChunkLen1032 extLen maxB)
+    (hSufTail : 32 ≤ qwen4LastChunkLen1032 suffixLen maxB) :
+    canReuseQwen4PrefixZeroUlp1032
+      extLen (qwen4AlignedSnapPos1032 promptLen) maxB true false = true := by
+  have hb := qwen4_aligned_snap_pos_bounds_1032 promptLen hge
+  rcases hb with ⟨hk64, _, hkge64, hk32, _⟩
+  unfold canReuseQwen4PrefixZeroUlp1032 qwen4WyPrefillMinBatch1032 qwen4WyChunkStride1032
+  have hne0 : qwen4AlignedSnapPos1032 promptLen ≠ 0 := by omega
+  have hnotle : ¬ extLen ≤ qwen4AlignedSnapPos1032 promptLen := by omega
+  have hnotlt32 : ¬ extLen < 32 := by omega
+  have hsub : extLen - qwen4AlignedSnapPos1032 promptLen = suffixLen := by omega
+  simp [hne0, hnotle, hnotlt32, hkge64, hk64, hmaxB, hmaxB64, hFullTail, hsub, hSufTail]
+
+-- Layer 2 LowRustIR Declarations (`#1032`)
+def irQwen4AlignedSnapPos1032Expr : LeanSonic.Core.LowRustIR.U64Expr :=
+  .ite (.lt (.var "prompt_len") (.lit 512))
+    (.lit 0)
+    (.satMul (.div (.satSub (.var "prompt_len") (.lit 32)) (.lit 64)) (.lit 64))
+
+def irQwen4AlignedSnapPos1032Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "qwen4_aligned_snap_pos_1032_ir"
+    doc := "Exact #1032 64-aligned in-prefill snapshot boundary K_64(N) = ((N - 32) / 64) * 64 for N >= 512 (0 otherwise)."
+    params := [("prompt_len", .u64)]
+    body := .retU64 irQwen4AlignedSnapPos1032Expr }
+
+def irQwen4LastChunkLen1032Expr (lenExpr maxBExpr : LeanSonic.Core.LowRustIR.U64Expr) :
+    LeanSonic.Core.LowRustIR.U64Expr :=
+  .ite (.eq maxBExpr (.lit 0))
+    lenExpr
+    (.letU64 "rem" (.mod lenExpr maxBExpr)
+      (.ite (.eq (.var "rem") (.lit 0)) maxBExpr (.var "rem")))
+
+def irCanReuseQwen4PrefixZeroUlp1032Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .ite
+    (.or (.not (.var "is_exact_fp32"))
+      (.or (.var "has_decode_tokens")
+        (.or (.eq (.var "reuse_len") (.lit 0))
+          (.le (.var "prompt_len") (.var "reuse_len")))))
+    (.lit false)
+    (.letU64 "suffix" (.satSub (.var "prompt_len") (.var "reuse_len"))
+      (.ite (.lt (.var "prompt_len") (.lit 32))
+        (.and (.le (.lit 3) (.var "reuse_len")) (.le (.lit 3) (.var "suffix")))
+        (.and (.le (.lit 64) (.var "reuse_len"))
+          (.and (.eq (.mod (.var "reuse_len") (.lit 64)) (.lit 0))
+            (.and (.le (.lit 64) (.var "max_b"))
+              (.and (.eq (.mod (.var "max_b") (.lit 64)) (.lit 0))
+                (.or (.eq (.mod (.var "reuse_len") (.var "max_b")) (.lit 0))
+                  (.and
+                    (.le (.lit 32) (irQwen4LastChunkLen1032Expr (.var "prompt_len") (.var "max_b")))
+                    (.le (.lit 32) (irQwen4LastChunkLen1032Expr (.var "suffix") (.var "max_b")))))))))))
+
+def irCanReuseQwen4PrefixZeroUlp1032Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "can_reuse_qwen4_prefix_zero_ulp_1032_ir"
+    doc := "Exact #1032 fail-closed 0-ULP Qwen4 prefix reuse eligibility guard (WY-64 + ExactFp32 + no decode GEMV)."
+    params :=
+      [ ("prompt_len", .u64), ("reuse_len", .u64), ("max_b", .u64)
+      , ("is_exact_fp32", .bool), ("has_decode_tokens", .bool) ]
+    body := .retBool irCanReuseQwen4PrefixZeroUlp1032Expr }
+
+def qwen4PrefixZeroUlp1032Fns : List LeanSonic.Core.LowRustIR.FnDecl :=
+  [ irQwen4AlignedSnapPos1032Fn
+  , irCanReuseQwen4PrefixZeroUlp1032Fn ]
+
+/-- Universal LowRustIR equivalence for `#1032` 64-aligned snapshot & 0-ULP prefix reuse guards. -/
+theorem ir_qwen4_prefix_zero_ulp_1032_exact
+    (promptLen reuseLen maxB : Nat) (isExactFp32 hasDecodeTokens : Bool)
+    (hPl : promptLen ≤ LeanSonic.Core.HardwareAxioms.u64MaxNat) :
+    let env : LeanSonic.Core.LowRustIR.Env :=
+      { u64Val := fun s =>
+          match s with
+          | "prompt_len" => promptLen | "reuse_len" => reuseLen
+          | "max_b" => maxB | _ => 0
+        boolVal := fun s =>
+          match s with
+          | "is_exact_fp32" => isExactFp32
+          | "has_decode_tokens" => hasDecodeTokens | _ => false }
+    LeanSonic.Core.LowRustIR.evalU64 env irQwen4AlignedSnapPos1032Expr =
+      qwen4AlignedSnapPos1032 promptLen ∧
+    LeanSonic.Core.LowRustIR.evalBool env irCanReuseQwen4PrefixZeroUlp1032Expr =
+      canReuseQwen4PrefixZeroUlp1032 promptLen reuseLen maxB isExactFp32 hasDecodeTokens := by
+  refine ⟨?_, ?_⟩
+  · unfold irQwen4AlignedSnapPos1032Expr qwen4AlignedSnapPos1032
+      qwen4AlignedSnapMinTokens1032 qwen4WyPrefillMinBatch1032 qwen4WyChunkStride1032
+    simp only [LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool,
+      LeanSonic.Core.HardwareAxioms.satMul64]
+    have hMin512 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 512 = 512 := by decide
+    have hMin32 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 32 = 32 := by decide
+    have hMin64 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 64 = 64 := by decide
+    have hMin0 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 0 = 0 := by decide
+    rw [hMin512, hMin32, hMin64, hMin0]
+    by_cases hlt : promptLen < 512
+    · simp [hlt]
+    · simp only [hlt, decide_false, Bool.false_eq_true, ↓reduceIte, beq_iff_eq,
+        show (64 : Nat) ≠ 0 by decide]
+      exact Nat.min_eq_right (by omega)
+  · unfold irCanReuseQwen4PrefixZeroUlp1032Expr irQwen4LastChunkLen1032Expr
+      canReuseQwen4PrefixZeroUlp1032 qwen4LastChunkLen1032
+      qwen4WyPrefillMinBatch1032 qwen4WyChunkStride1032
+    simp only [LeanSonic.Core.LowRustIR.evalBool, LeanSonic.Core.LowRustIR.evalU64,
+      LeanSonic.Core.LowRustIR.Env.bindU64]
+    have hMin0 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 0 = 0 := by decide
+    have hMin3 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 3 = 3 := by decide
+    have hMin32 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 32 = 32 := by decide
+    have hMin64 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 64 = 64 := by decide
+    rw [hMin0, hMin3, hMin32, hMin64]
+    cases isExactFp32 <;> cases hasDecodeTokens
+    · simp
+    · simp
+    · by_cases hre0 : reuseLen = 0
+      · simp [hre0]
+      · by_cases hle : promptLen ≤ reuseLen
+        · simp [hre0, hle]
+        · by_cases hlt32 : promptLen < 32
+          · simp [hre0, hle, hlt32]
+          · by_cases hmb0 : maxB = 0
+            · simp [hre0, hle, hlt32, hmb0]
+            · simp [hre0, hle, hlt32, hmb0, Bool.and_assoc]
+    · simp
+
+end LeanSonic.Proofs

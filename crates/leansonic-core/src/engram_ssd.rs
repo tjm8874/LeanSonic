@@ -22,21 +22,24 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
-/// Canonical 4 KiB NVMe / Linux `O_DIRECT` sector alignment.
-pub const O_DIRECT_ALIGN: usize = 4096;
+/// Canonical 4 KiB NVMe / Linux `O_DIRECT` sector alignment (`EngramPrefetch.lean` SSOT).
+pub const O_DIRECT_ALIGN: usize = crate::generated_spec::ENGRAM_O_DIRECT_ALIGN_SSOT;
 
-/// Default bounded hot-row cache budget in MiB (`--engram-ssd-cache-mib`, default `256 MiB`).
-pub const DEFAULT_ENGRAM_SSD_CACHE_MIB: usize = 256;
+/// Default bounded hot-row cache budget in MiB (`--engram-ssd-cache-mib`, default `256 MiB`, Lean SSOT).
+pub const DEFAULT_ENGRAM_SSD_CACHE_MIB: usize =
+    crate::generated_spec::ENGRAM_SSD_DEFAULT_CACHE_MIB_SSOT;
 
-/// Default persistent worker count for window-parallel verify gather (`#800`).
-pub const DEFAULT_VERIFY_PARALLEL_WORKERS: usize = 8;
+/// Default persistent worker count for window-parallel verify gather (`#800`, Lean SSOT).
+pub const DEFAULT_VERIFY_PARALLEL_WORKERS: usize =
+    crate::generated_spec::ENGRAM_VERIFY_DEFAULT_WORKERS_SSOT;
 
 /// Default minimum unique misses in a verify window before dispatching to the persistent worker
-/// pool (`#800`); smaller miss counts stay synchronous on a reusable 4 KiB-aligned bounce buffer.
-pub const DEFAULT_VERIFY_PARALLEL_THRESHOLD: usize = 8;
+/// pool (`#800`, Lean SSOT); smaller miss counts stay synchronous on a reusable 4 KiB-aligned bounce buffer.
+pub const DEFAULT_VERIFY_PARALLEL_THRESHOLD: usize =
+    crate::generated_spec::ENGRAM_VERIFY_PARALLEL_THRESHOLD_SSOT;
 
-/// Maximum logical PLE row references in a single `verify_batch_slots` window (`32 * 8 * 16`).
-pub const MAX_VERIFY_WINDOW_REFS: usize = 4096;
+/// Maximum logical PLE row references in a single `verify_batch_slots` window (`32 * 8 * 16`, Lean SSOT).
+pub const MAX_VERIFY_WINDOW_REFS: usize = crate::generated_spec::ENGRAM_VERIFY_MAX_WINDOW_REFS_SSOT;
 
 /// Execution mode for `verify_batch_slots` Engram SSD gather (`#800` / `#834` A/B/C evaluation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,14 +54,16 @@ pub enum SsdVerifyGatherMode {
     IoUring,
 }
 
-/// Maximum persistent sync `pread` workers allowed for `#834` Arm B comparison (default remains `8`).
-pub const MAX_VERIFY_PARALLEL_WORKERS: usize = 16;
+/// Maximum persistent sync `pread` workers allowed for `#834` Arm B comparison (default remains `8`, Lean SSOT).
+pub const MAX_VERIFY_PARALLEL_WORKERS: usize =
+    crate::generated_spec::ENGRAM_VERIFY_MAX_WORKERS_SSOT;
 
-/// Maximum bounded in-flight queue depth for `#834` Linux `io_uring` gather (`64 × 8 KiB = 512 KiB`).
-pub const MAX_VERIFY_IOURING_QD: usize = 64;
+/// Maximum bounded in-flight queue depth for `#834` Linux `io_uring` gather (`64 × 8 KiB = 512 KiB`, Lean SSOT).
+pub const MAX_VERIFY_IOURING_QD: usize = crate::generated_spec::ENGRAM_VERIFY_MAX_IOURING_QD_SSOT;
 
-/// Default bounded `io_uring` queue depth on Linux `O_DIRECT` (`#834`, `+10.4%` at `C=32`, `-67%` p95).
-pub const DEFAULT_VERIFY_IOURING_QD: usize = 64;
+/// Default bounded `io_uring` queue depth on Linux `O_DIRECT` (`#834`, `+10.4%` at `C=32`, `-67%` p95, Lean SSOT).
+pub const DEFAULT_VERIFY_IOURING_QD: usize =
+    crate::generated_spec::ENGRAM_VERIFY_DEFAULT_IOURING_QD_SSOT;
 
 /// Per-window telemetry snapshot for `#800` / `#834` empirical profiling & ABBA evaluation.
 #[derive(Debug, Clone, Copy, Default)]
@@ -110,10 +115,11 @@ impl EngramSsdConfig {
             let s = v.trim();
             s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on")
         });
-        let cache_mib = cache_mib_env
+        let cache_mib_raw = cache_mib_env
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(DEFAULT_ENGRAM_SSD_CACHE_MIB)
-            .clamp(1, 16_384);
+            .unwrap_or(DEFAULT_ENGRAM_SSD_CACHE_MIB);
+        let cache_mib =
+            crate::generated_low_ir::engram_clamp_cache_mib_r2_ir(cache_mib_raw as u64) as usize;
         let source_dir = match source_env {
             None => None,
             Some(raw) => Some(validate_engram_ssd_source_value(raw)?),
@@ -121,7 +127,7 @@ impl EngramSsdConfig {
         Ok(Self {
             enabled,
             cache_mib,
-            io_threads: 8,
+            io_threads: crate::generated_spec::ENGRAM_SSD_DEFAULT_IO_THREADS_SSOT,
             source_dir,
         })
     }
@@ -144,16 +150,17 @@ impl EngramSsdConfig {
             let s = v.trim();
             s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on")
         });
-        let cache_mib = cm
+        let cache_mib_raw = cm
             .as_deref()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(DEFAULT_ENGRAM_SSD_CACHE_MIB)
-            .clamp(1, 16_384);
+            .unwrap_or(DEFAULT_ENGRAM_SSD_CACHE_MIB);
+        let cache_mib =
+            crate::generated_low_ir::engram_clamp_cache_mib_r2_ir(cache_mib_raw as u64) as usize;
         let source_dir = src.filter(|s| !s.is_empty()).map(PathBuf::from);
         Self {
             enabled,
             cache_mib,
-            io_threads: 8,
+            io_threads: crate::generated_spec::ENGRAM_SSD_DEFAULT_IO_THREADS_SSOT,
             source_dir,
         }
     }
@@ -182,7 +189,8 @@ pub fn validate_engram_shard_specs(
     let first_fp8 = specs[0].is_fp8;
     let first_rb = specs[0].row_bytes;
     for (idx, sp) in specs.iter().enumerate() {
-        let expected_rb = if sp.is_fp8 { 128usize } else { 256usize };
+        let expected_rb =
+            crate::generated_low_ir::engram_shard_expected_row_bytes_r2_ir(sp.is_fp8) as usize;
         if sp.row_bytes != expected_rb {
             return Err(format!(
                 "Engram SSD shard {idx} invalid row_bytes={} for is_fp8={} (expected {})",
@@ -206,13 +214,13 @@ pub fn validate_engram_shard_specs(
     Ok(())
 }
 
-/// Pure 4 KiB alignment helper mirroring `EngramPrefetch.oDirectAlignDown4K` & `oDirectAlignLen4K`.
+/// Pure 4 KiB alignment helper delegated to Lean 4 `LowRustIR` (`EngramPrefetch.oDirectAlignDown4K` & `oDirectAlignLen4K`).
 #[inline]
 pub const fn align_4k_range(off: u64, len: usize) -> (u64, usize, usize) {
-    let a = O_DIRECT_ALIGN as u64;
-    let aligned_off = (off / a) * a;
-    let delta = (off - aligned_off) as usize;
-    let aligned_len = (delta + len).div_ceil(O_DIRECT_ALIGN) * O_DIRECT_ALIGN;
+    let aligned_off = crate::generated_low_ir::engram_odirect_align_down_4k_r2_ir(off);
+    let delta = off.saturating_sub(aligned_off) as usize;
+    let aligned_len =
+        crate::generated_low_ir::engram_odirect_align_len_4k_r2_ir(off, len as u64) as usize;
     (aligned_off, aligned_len, delta)
 }
 
@@ -731,18 +739,22 @@ impl Drop for SsdWorkerPool {
 }
 
 /// Encodes `(gen, slot, miss_idx)` into a 64-bit `io_uring` `user_data` cookie (`#834`,
-/// proved injective in `EngramPrefetch.lean::engram_iouring_slot_reuse_and_drain_barrier_834`).
+/// delegated to Lean 4 `LowRustIR` `engram_iouring_user_data_r2_ir`).
 #[inline]
 pub const fn encode_iouring_user_data(gen: u32, slot: u16, miss_idx: u16) -> u64 {
-    ((gen as u64) << 32) | ((slot as u64) << 16) | (miss_idx as u64)
+    crate::generated_low_ir::engram_iouring_user_data_r2_ir(
+        gen as u64,
+        slot as u64,
+        miss_idx as u64,
+    )
 }
 
 #[inline]
 pub const fn decode_iouring_user_data(cookie: u64) -> (u32, u16, u16) {
     (
-        (cookie >> 32) as u32,
-        ((cookie >> 16) & 0xffff) as u16,
-        (cookie & 0xffff) as u16,
+        crate::generated_low_ir::engram_iouring_decode_gen_r2_ir(cookie) as u32,
+        crate::generated_low_ir::engram_iouring_decode_slot_r2_ir(cookie) as u16,
+        crate::generated_low_ir::engram_iouring_decode_miss_r2_ir(cookie) as u16,
     )
 }
 
@@ -1537,8 +1549,14 @@ where
     }
 
     let unsubmitted_total = queued.saturating_sub(accepted_total);
-    let commit_allowed =
-        !ring_poisoned && first_err.is_none() && accepted_total == queued && reaped_total == queued;
+    let commit_allowed = !ring_poisoned
+        && first_err.is_none()
+        && crate::generated_low_ir::engram_iouring_commit_allowed_r2_ir(
+            accepted_total as u64,
+            queued as u64,
+            reaped_total as u64,
+            queued as u64,
+        );
     IoUringSubmitDrainOutcome {
         accepted_total,
         reaped_total,
@@ -1617,8 +1635,11 @@ impl EngramSsdStore {
             return Err("EngramSsdStore requires at least one shard".to_string());
         }
         let row_bytes = shards[0].row_bytes;
-        if row_bytes == 0 {
-            return Err("EngramSsdStore row_bytes must be > 0".to_string());
+        if !crate::generated_low_ir::engram_row_bytes_valid_r2_ir(row_bytes as u64) {
+            return Err(format!(
+                "EngramSsdStore invalid row_bytes={row_bytes} (expected 1..={})",
+                crate::generated_spec::ENGRAM_SSD_MAX_ROW_BYTES_SSOT
+            ));
         }
         let mut path_to_file: HashMap<PathBuf, usize> = HashMap::new();
         let mut files: Vec<OpenShardFile> = Vec::new();
@@ -1643,10 +1664,15 @@ impl EngramSsdStore {
             shard_to_file.push(fidx);
         }
 
-        const NUM_STRIPES: usize = 16;
-        let cache_budget_bytes = cache_mib.max(1) * 1024 * 1024;
-        let total_entries = (cache_budget_bytes / row_bytes).max(NUM_STRIPES);
-        let per_stripe = (total_entries / NUM_STRIPES).max(1);
+        const NUM_STRIPES: usize = crate::generated_spec::ENGRAM_SSD_CACHE_STRIPES_SSOT;
+        let clamped_cache_mib =
+            crate::generated_low_ir::engram_clamp_cache_mib_r2_ir(cache_mib as u64) as usize;
+        let cache_budget_bytes =
+            clamped_cache_mib.saturating_mul(crate::generated_spec::BYTES_PER_MIB);
+        let per_stripe = crate::generated_low_ir::engram_cache_per_stripe_entries_r2_ir(
+            clamped_cache_mib as u64,
+            row_bytes as u64,
+        ) as usize;
         let stripes = (0..NUM_STRIPES)
             .map(|_| Mutex::new(CacheStripe::new(per_stripe, row_bytes)))
             .collect();
@@ -2356,12 +2382,14 @@ impl EngramSsdStore {
                 let raw_slice = &buf.miss_raw[mi * rb..(mi + 1) * rb];
                 self.stripes[sidx].lock().unwrap().insert(key, raw_slice);
             }
-            let anchor_hits = 16usize.saturating_sub(n_misses);
+            let anchor_hits = buf.hit_mask.count_ones() as usize;
             self.hits.fetch_add(anchor_hits as u64, Ordering::Relaxed);
             self.misses.fetch_add(n_misses as u64, Ordering::Relaxed);
 
-            if reqs.len() >= 16 && reqs[..16] == buf.reqs[..] && ple_host.len() >= reqs.len() * 128
-            {
+            let key_match = reqs.len() >= crate::generated_spec::ENGRAM_ANCHOR_HEADS_SSOT
+                && reqs[..crate::generated_spec::ENGRAM_ANCHOR_HEADS_SSOT] == buf.reqs[..]
+                && ple_host.len() >= reqs.len() * 128;
+            if crate::generated_low_ir::engram_anchor_reuse_allowed_r2_ir(true, key_match, true) {
                 let t0 = std::time::Instant::now();
                 for h in 0..16usize {
                     let shard_idx = buf.reqs[h].0;
@@ -3278,6 +3306,57 @@ mod tests {
         store.clear_cache();
         let _ = store.begin_anchor_prefetch(&anchor).unwrap();
         store.cancel_anchor_prefetch();
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn engram_ssd_r2_open_rejects_oversized_row_bytes_and_clamps_huge_cache_mib() {
+        let dir =
+            std::env::temp_dir().join(format!("leansonic_engram_r2_guards_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let shard_path = dir.join("shard0.bin");
+        std::fs::write(&shard_path, vec![0u8; 8192]).unwrap();
+
+        // Defect #2b: row_bytes > 256 must fail closed in `open` instead of panicking in AnchorPrefetchBuf.
+        let bad_spec = EngramShardSpec {
+            path: shard_path.clone(),
+            tensor_file_offset: 0,
+            tensor_byte_len: 8192,
+            row_bytes: 512,
+            is_fp8: false,
+        };
+        assert!(
+            EngramSsdStore::open(vec![bad_spec], 16).is_err(),
+            "row_bytes > 256 must be rejected fail-closed"
+        );
+
+        // Defect #2a: cache_mib = usize::MAX must clamp cleanly via Lean SSOT without overflow panic.
+        let ok_spec = EngramShardSpec {
+            path: shard_path,
+            tensor_file_offset: 0,
+            tensor_byte_len: 8192,
+            row_bytes: 128,
+            is_fp8: true,
+        };
+        let store = EngramSsdStore::open(vec![ok_spec], usize::MAX).unwrap();
+        assert_eq!(
+            store.cache_budget_bytes(),
+            crate::generated_spec::ENGRAM_SSD_MAX_CACHE_MIB_SSOT
+                * crate::generated_spec::BYTES_PER_MIB
+        );
+
+        // Defect #2c: deduplicated anchor misses must report exact hit_mask count (`0`), not `16 - unique_misses` (`15`).
+        let dup_anchor = [(0usize, 0usize); 16];
+        let _ = store.begin_anchor_prefetch(&dup_anchor).unwrap();
+        let lut = [1.0f32; 256];
+        let mut ple = vec![0.0f32; 16 * 128];
+        let _ = store
+            .gather_verify_window_with_anchor_f32(&dup_anchor, &lut, &mut ple)
+            .unwrap();
+        assert_eq!(store.hits.load(Ordering::Relaxed), 0);
+        assert_eq!(store.misses.load(Ordering::Relaxed), 1);
+
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }

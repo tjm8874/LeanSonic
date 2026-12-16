@@ -12,6 +12,8 @@ import LeanSonic.Axioms
 import LeanSonic.Proofs.Inkling2Mini
 import LeanSonic.Proofs.ServingAndPrompt
 import LeanSonic.Proofs.SpilledAndEngram
+import LeanSonic.Proofs.EngramPrefetch
+import LeanSonic.Proofs.BasinKv
 import LeanSonic.Proofs.RooflineLaws
 import LeanSonic.Proofs.CertifiedHead
 import LeanSonic.Proofs.Ink2PrefillArena
@@ -109,6 +111,7 @@ def emitRustSpec : String :=
     , ""
     , "/// SSOT CurveK / TAPS / FORESPARK / Q4SlotSuffixBank constants (`Issue #928`, `#1007`)."
     , "pub const CURVEK_MAX_K_SSOT: usize = " ++ toString curveKMaxK928 ++ ";"
+    , "pub const Q4_VERIFY_MAX_B_SSOT: usize = " ++ toString q4VerifyMaxBR2 ++ ";"
     , "#[rustfmt::skip]"
     , "pub const CURVEK_DEFAULT_BUCKETS_SSOT: &[usize] = &[" ++ renderNatList curveKDefaultBuckets928 ++ "];"
     , "#[rustfmt::skip]"
@@ -122,6 +125,34 @@ def emitRustSpec : String :=
     , "pub const Q4_SUFFIX_BANK_SLOTS_SSOT: usize = " ++ toString q4SuffixBankSlots928 ++ ";"
     , "pub const Q4_SUFFIX_MATCH_LEN_CAP_SSOT: usize = " ++ toString q4SuffixMatchLenCap928 ++ ";"
     , "pub const Q4_SUFFIX_MAX_DELTA_SSOT: usize = " ++ toString q4SuffixMaxDelta928 ++ ";"
+    , ""
+    , "/// SSOT Engram SSD O_DIRECT & io_uring verify gather constants (`EngramPrefetch.lean`, Round 2)."
+    , "pub const ENGRAM_O_DIRECT_ALIGN_SSOT: usize = " ++ toString engramOdirectAlign4KR2 ++ ";"
+    , "pub const ENGRAM_SSD_DEFAULT_CACHE_MIB_SSOT: usize = " ++ toString engramSsdDefaultCacheMiBR2 ++ ";"
+    , "pub const ENGRAM_SSD_MIN_CACHE_MIB_SSOT: usize = " ++ toString engramSsdMinCacheMiBR2 ++ ";"
+    , "pub const ENGRAM_SSD_MAX_CACHE_MIB_SSOT: usize = " ++ toString engramSsdMaxCacheMiBR2 ++ ";"
+    , "pub const ENGRAM_SSD_CACHE_STRIPES_SSOT: usize = " ++ toString engramSsdCacheStripesR2 ++ ";"
+    , "pub const ENGRAM_SSD_DEFAULT_IO_THREADS_SSOT: usize = " ++ toString engramSsdDefaultIoThreadsR2 ++ ";"
+    , "pub const ENGRAM_VERIFY_DEFAULT_WORKERS_SSOT: usize = " ++ toString engramVerifyDefaultWorkersR2 ++ ";"
+    , "pub const ENGRAM_VERIFY_MAX_WORKERS_SSOT: usize = " ++ toString engramVerifyMaxWorkersR2 ++ ";"
+    , "pub const ENGRAM_VERIFY_PARALLEL_THRESHOLD_SSOT: usize = " ++ toString engramVerifyParallelThresholdR2 ++ ";"
+    , "pub const ENGRAM_VERIFY_MAX_WINDOW_REFS_SSOT: usize = " ++ toString engramVerifyMaxWindowRefsR2 ++ ";"
+    , "pub const ENGRAM_VERIFY_DEFAULT_IOURING_QD_SSOT: usize = " ++ toString engramVerifyDefaultIoUringQdR2 ++ ";"
+    , "pub const ENGRAM_VERIFY_MAX_IOURING_QD_SSOT: usize = " ++ toString engramVerifyMaxIoUringQdR2 ++ ";"
+    , "pub const ENGRAM_SSD_FP8_ROW_BYTES_SSOT: usize = " ++ toString engramSsdFp8RowBytesR2 ++ ";"
+    , "pub const ENGRAM_SSD_BF16_ROW_BYTES_SSOT: usize = " ++ toString engramSsdBf16RowBytesR2 ++ ";"
+    , "pub const ENGRAM_SSD_MAX_ROW_BYTES_SSOT: usize = " ++ toString engramSsdMaxRowBytesR2 ++ ";"
+    , "pub const ENGRAM_ANCHOR_HEADS_SSOT: usize = " ++ toString engramAnchorHeadsR2 ++ ";"
+    , ""
+    , "/// SSOT BasinKV O(1) sparse working-set & AuthorityKV constants (`BasinKv.lean`, Round 2)."
+    , "pub const BASIN_KV_DEFAULT_WORKING_SET_SSOT: usize = " ++ toString LeanSonic.Proofs.BasinKv.basinDefaultWorkingSetR2 ++ ";"
+    , "pub const BASIN_KV_DEFAULT_SINKS_SSOT: usize = " ++ toString LeanSonic.Proofs.BasinKv.basinDefaultSinksR2 ++ ";"
+    , "pub const BASIN_KV_DEFAULT_INK2_LOCAL_WINDOW_SSOT: usize = " ++ toString LeanSonic.Proofs.BasinKv.basinDefaultInk2LocalWindowR2 ++ ";"
+    , "pub const BASIN_KV_DEFAULT_Q38_WORKING_SET_SSOT: usize = " ++ toString LeanSonic.Proofs.BasinKv.basinDefaultQ38WorkingSetR2 ++ ";"
+    , "pub const BASIN_KV_DEFAULT_Q38_LOCAL_WINDOW_SSOT: usize = " ++ toString LeanSonic.Proofs.BasinKv.basinDefaultQ38LocalWindowR2 ++ ";"
+    , "pub const BASIN_KV_DEFAULT_BLOCK_SIZE_SSOT: usize = " ++ toString LeanSonic.Proofs.BasinKv.basinDefaultBlockSizeR2 ++ ";"
+    , "pub const BASIN_KV_DEFAULT_HOST_BUDGET_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.BasinKv.basinDefaultHostBudgetBytesR2 ++ ";"
+    , "pub const BASIN_KV_AUTHORITY_MAX_PROTECTED_FRAC_DEN_SSOT: usize = " ++ toString LeanSonic.Proofs.BasinKv.basinAuthorityMaxProtectedFracDenR2 ++ ";"
     , ""
     , "/// SSOT NVMe prefix-cache & streaming eviction constants (`Issue #1022`)."
     , "pub const NVME_DEFAULT_BLOCK_TOKENS_SSOT: usize = " ++ toString LeanSonic.Proofs.DiskRestoreSplitEquiv.nvmeDefaultBlockTokens1022 ++ ";"
@@ -176,6 +207,40 @@ def emitRustSpec : String :=
     , "        total_bytes: usize,"
     , "        budget_bytes: usize,"
     , "    },"
+    , "}"
+    , ""
+    , "impl VmmAuditError {"
+    , "    /// Formats a Lean-verified `VmmAuditError` diagnostic against ledger `(committed, budget)`."
+    , "    pub fn format_with_ledger(self, ledger_committed: usize, ledger_budget: usize) -> String {"
+    , "        match self {"
+    , "            VmmAuditError::UnalignedGranule { handle, size_bytes } => format!("
+    , "                \"VramBudgetLedger VMM handle {handle:#x} has unaligned granule size {size_bytes} (expected multiple of {VRAM_ADMISSION_VMM_GRANULE_BYTES} B)\""
+    , "            ),"
+    , "            VmmAuditError::ConflictingHandleSize {"
+    , "                handle,"
+    , "                prev_size,"
+    , "                new_size,"
+    , "            } => format!("
+    , "                \"VramBudgetLedger VMM handle {handle:#x} has conflicting granule sizes: {prev_size} B vs {new_size} B\""
+    , "            ),"
+    , "            VmmAuditError::UniqueSumOverflow => format!("
+    , "                \"VramBudgetLedger VMM audit unique granule sum overflowed usize::MAX (budget {ledger_budget})\""
+    , "            ),"
+    , "            VmmAuditError::TotalOverflow {"
+    , "                committed_bytes,"
+    , "                unique_bytes,"
+    , "            } => format!("
+    , "                \"VramBudgetLedger VMM audit overflowed usize::MAX: committed {committed_bytes} + unique_vmm {unique_bytes} (budget {ledger_budget})\""
+    , "            ),"
+    , "            VmmAuditError::BudgetExceeded {"
+    , "                total_bytes,"
+    , "                budget_bytes,"
+    , "            } => format!("
+    , "                \"VramBudgetLedger VMM audit exceeded budget: committed {ledger_committed} + unique_vmm {} ({total_bytes}) > budget {budget_bytes}\","
+    , "                total_bytes.saturating_sub(ledger_committed)"
+    , "            ),"
+    , "        }"
+    , "    }"
     , "}"
     , ""
     , "/// Lean-generated order-invariant two-pass VMM physical granule audit (`Issue #877`)."
@@ -1163,7 +1228,10 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.servingCachedTokens1031Fns ++
         LeanSonic.Proofs.gdnCkptAnchor1023Fns ++
         LeanSonic.Proofs.qwen4PrefixZeroUlp1032Fns ++
-        LeanSonic.Proofs.PtxKernelSafety.launchContract1029Fns))
+        LeanSonic.Proofs.PtxKernelSafety.launchContract1029Fns ++
+        LeanSonic.Proofs.engramSsdLowRustIrR2Fns ++
+        LeanSonic.Proofs.BasinKv.basinKvLowRustIrR2Fns ++
+        LeanSonic.Proofs.specRound2GuardLowRustIrFns))
   IO.FS.writeFile perfLawsJsonPath LeanSonic.Core.PerfBound.emitPerfLawsSsotJson
   IO.println s!"[leansonic-gen] Verified proofs OK -> emitted {rsPath}, {cuhPath}, {cfgRsPath}, {cfgMdPath}, {featRsPath}, {skuRsPath}, {niRsPath}, {archMdPath}, {emitKernelPath}, {lowIrRsPath}, and {perfLawsJsonPath}"
   return 0

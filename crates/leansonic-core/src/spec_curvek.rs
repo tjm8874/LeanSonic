@@ -79,12 +79,19 @@ impl CurveKSlotCurve {
             j += 1;
         }
         // Enforce probability monotonicity `P(accept >= j) <= P(accept >= j - 1)`.
+        let f64_ord = |x: f64| -> u64 {
+            let b = (x + 0.0).to_bits();
+            b ^ ((((b as i64) >> 63) as u64) | (1u64 << 63))
+        };
         let mut m = 1usize;
         while crate::generated_low_ir::curvek_idx_lt_1007_ir(
             m as u64,
             crate::generated_spec::CURVEK_MAX_K_SSOT as u64,
         ) {
-            if self.survival[m] > self.survival[m - 1] {
+            if crate::generated_low_ir::curvek_ord_gt_r2_ir(
+                f64_ord(self.survival[m]),
+                f64_ord(self.survival[m - 1]),
+            ) {
                 self.survival[m] = self.survival[m - 1];
             }
             m += 1;
@@ -95,11 +102,19 @@ impl CurveKSlotCurve {
         if crate::generated_low_ir::curvek_idx_lt_1007_ir(
             d as u64,
             crate::generated_spec::CURVEK_MAX_K_SSOT as u64,
-        ) && (acc == d || self.survival[d - 1] > 0.25)
+        ) && (crate::generated_low_ir::curvek_eq_u64_r2_ir(acc as u64, d as u64)
+            || crate::generated_low_ir::curvek_ord_gt_r2_ir(
+                f64_ord(self.survival[d - 1]),
+                f64_ord(0.25),
+            ))
         {
             let tail_p = self.survival[d - 1].clamp(0.05, 0.96);
             let step_rate = tail_p.powf(1.0 / (d as f64));
-            let blend = if acc == d { 0.55 } else { 0.35 };
+            let blend = if crate::generated_low_ir::curvek_eq_u64_r2_ir(acc as u64, d as u64) {
+                0.55
+            } else {
+                0.35
+            };
             let mut prev = tail_p;
             let mut tj = d + 1;
             while crate::generated_low_ir::curvek_idx_le_1007_ir(
@@ -107,7 +122,10 @@ impl CurveKSlotCurve {
                 crate::generated_spec::CURVEK_MAX_K_SSOT as u64,
             ) {
                 prev *= step_rate;
-                if prev > self.survival[tj - 1] {
+                if crate::generated_low_ir::curvek_ord_gt_r2_ir(
+                    f64_ord(prev),
+                    f64_ord(self.survival[tj - 1]),
+                ) {
                     self.survival[tj - 1] = (1.0 - blend) * self.survival[tj - 1] + blend * prev;
                 }
                 tj += 1;
@@ -223,8 +241,15 @@ impl CurveKCostModel {
         let b = crate::generated_low_ir::curvek_clamp_b_1007_ir(b_slots as u64) as usize;
         let kk = crate::generated_low_ir::curvek_clamp_k_1007_ir(k as u64) as usize;
         let prior = self.prior_step_ms(b, kk);
-        if self.measured_b == b {
-            if self.measured_ms[kk] > 0.0 {
+        let f64_ord = |x: f64| -> u64 {
+            let b = (x + 0.0).to_bits();
+            b ^ ((((b as i64) >> 63) as u64) | (1u64 << 63))
+        };
+        if crate::generated_low_ir::curvek_eq_u64_r2_ir(self.measured_b as u64, b as u64) {
+            if crate::generated_low_ir::curvek_ord_gt_r2_ir(
+                f64_ord(self.measured_ms[kk]),
+                f64_ord(0.0),
+            ) {
                 return 0.20 * prior + 0.80 * self.measured_ms[kk];
             }
             if crate::generated_low_ir::curvek_idx_lt_1007_ir(0, kk as u64) {
@@ -236,7 +261,7 @@ impl CurveKCostModel {
                     crate::generated_spec::CURVEK_MAX_K_SSOT as u64,
                 ) {
                     let m_obs = self.measured_ms[obs_k];
-                    if m_obs > 0.0 {
+                    if crate::generated_low_ir::curvek_ord_gt_r2_ir(f64_ord(m_obs), f64_ord(0.0)) {
                         ratio_sum += m_obs / self.prior_step_ms(b, obs_k);
                         ratio_cnt += 1;
                     }
@@ -253,22 +278,29 @@ impl CurveKCostModel {
 
     #[inline]
     pub fn observe_step_ms(&mut self, b_slots: usize, k: usize, elapsed_ms: f64) {
-        if elapsed_ms <= 0.0 || !elapsed_ms.is_finite() {
+        let f64_ord = |x: f64| -> u64 {
+            let b = (x + 0.0).to_bits();
+            b ^ ((((b as i64) >> 63) as u64) | (1u64 << 63))
+        };
+        if !elapsed_ms.is_finite()
+            || crate::generated_low_ir::curvek_ord_le_r2_ir(f64_ord(elapsed_ms), f64_ord(0.0))
+        {
             return;
         }
         let b = crate::generated_low_ir::curvek_clamp_b_1007_ir(b_slots as u64) as usize;
         let kk = crate::generated_low_ir::curvek_clamp_k_1007_ir(k as u64) as usize;
-        if self.measured_b != b {
+        if !crate::generated_low_ir::curvek_eq_u64_r2_ir(self.measured_b as u64, b as u64) {
             self.measured_ms = [0.0; CURVEK_MAX_K + 1];
             self.measured_b = b;
         }
         let clamped = elapsed_ms.min(self.prior_step_ms(b, kk) * 2.2);
         let cur = self.measured_ms[kk];
-        self.measured_ms[kk] = if cur <= 0.0 {
-            clamped
-        } else {
-            0.80 * cur + 0.20 * clamped
-        };
+        self.measured_ms[kk] =
+            if crate::generated_low_ir::curvek_ord_le_r2_ir(f64_ord(cur), f64_ord(0.0)) {
+                clamped
+            } else {
+                0.80 * cur + 0.20 * clamped
+            };
     }
 }
 
@@ -338,7 +370,11 @@ impl CurveKCostModel {
             let bk = Self::snap_to_graph_bucket(1, buckets);
             let ms = self.estimate_step_ms(b_slots, bk.saturating_sub(1));
             return TapsPruningDecision {
-                selected_indices: if n == 1 { vec![0] } else { Vec::new() },
+                selected_indices: if crate::generated_low_ir::curvek_eq_u64_r2_ir(n as u64, 1) {
+                    vec![0]
+                } else {
+                    Vec::new()
+                },
                 budget_bucket: bk,
                 expected_tokens: 1.0,
                 est_step_ms: ms,
@@ -387,7 +423,11 @@ impl CurveKCostModel {
             }
             let ms = self.estimate_step_ms(b_slots, bk.saturating_sub(1));
             let score = exp_tok / ms;
-            if score > best_score {
+            let f64_ord = |x: f64| -> u64 {
+                let b = (x + 0.0).to_bits();
+                b ^ ((((b as i64) >> 63) as u64) | (1u64 << 63))
+            };
+            if crate::generated_low_ir::curvek_ord_gt_r2_ir(f64_ord(score), f64_ord(best_score)) {
                 best_score = score;
                 best_bucket = bk;
                 best_take = take;
@@ -514,7 +554,7 @@ impl CurveKController {
     /// Evaluates estimated batch throughput `(tok/s)` for candidate draft length `k` across `active_slots`.
     #[inline]
     pub fn estimated_throughput_tok_s(&self, active_slots: &[usize], k: usize) -> f64 {
-        if active_slots.is_empty() {
+        if crate::generated_low_ir::curvek_is_zero_r2_ir(active_slots.len() as u64) {
             return 0.0;
         }
         let kk = crate::generated_low_ir::curvek_clamp_k_1007_ir(k as u64) as usize;
@@ -542,19 +582,30 @@ impl CurveKController {
         let cands = self.valid_buckets(cap);
         let mut best_k = 0usize;
         let mut best_thr = self.estimated_throughput_tok_s(active_slots, 0);
+        let f64_ord = |x: f64| -> u64 {
+            let b = (x + 0.0).to_bits();
+            b ^ ((((b as i64) >> 63) as u64) | (1u64 << 63))
+        };
         let mut ci = 1usize;
         while crate::generated_low_ir::curvek_idx_lt_1007_ir(ci as u64, cands.len() as u64) {
             let k = cands[ci];
             let thr = self.estimated_throughput_tok_s(active_slots, k);
             // Require >= 1.5% margin over `k = 0` so borderline prose cleanly picks `k* = 0`.
-            let margin = if best_k == 0 { 1.015 } else { 1.0 };
-            if thr > best_thr * margin {
+            let margin = if crate::generated_low_ir::curvek_is_zero_r2_ir(best_k as u64) {
+                1.015
+            } else {
+                1.0
+            };
+            if crate::generated_low_ir::curvek_ord_gt_r2_ir(
+                f64_ord(thr),
+                f64_ord(best_thr * margin),
+            ) {
                 best_thr = thr;
                 best_k = k;
             }
             ci += 1;
         }
-        if best_k == 0 {
+        if crate::generated_low_ir::curvek_is_zero_r2_ir(best_k as u64) {
             self.zero_streak += 1;
             if crate::generated_low_ir::curvek_ctrl_should_probe_1007_ir(
                 self.probe_interval as u64,
@@ -606,7 +657,7 @@ impl CurveKController {
             self.observe_slot(slot, drafted, accepted);
             oi += 1;
         }
-        if !slot_outcomes.is_empty() {
+        if crate::generated_low_ir::curvek_idx_lt_1007_ir(0, slot_outcomes.len() as u64) {
             self.cost
                 .observe_step_ms(slot_outcomes.len(), chosen_k, elapsed_ms);
         }
@@ -626,7 +677,7 @@ impl CurveKController {
             }
             k += 1;
         }
-        if parts.is_empty() {
+        if crate::generated_low_ir::curvek_is_zero_r2_ir(parts.len() as u64) {
             "none".to_string()
         } else {
             parts.join(",")
@@ -691,10 +742,19 @@ impl SuffixDrafter {
             suffix_reuse_from_history_999_ir, suffix_rev_end_continue_999_ir,
         };
         let n = history.len() + 1;
-        if min_match == 0 || max_k == 0 || n <= min_match {
+        if crate::generated_low_ir::curvek_is_zero_r2_ir(min_match as u64)
+            || crate::generated_low_ir::curvek_is_zero_r2_ir(max_k as u64)
+            || crate::generated_low_ir::curvek_idx_le_1007_ir(n as u64, min_match as u64)
+        {
             return Vec::new();
         }
-        let at = |i: usize| if i + 1 == n { next_tok } else { history[i] };
+        let at = |i: usize| {
+            if crate::generated_low_ir::curvek_eq_u64_r2_ir((i + 1) as u64, n as u64) {
+                next_tok
+            } else {
+                history[i]
+            }
+        };
         let mut end = n - 1;
         while suffix_rev_end_continue_999_ir(end as u64, min_match as u64) {
             if (1..=min_match).all(|j| at(end - j) == at(n - j)) {
@@ -713,7 +773,7 @@ impl SuffixDrafter {
                 }
                 return out;
             }
-            if end == min_match {
+            if crate::generated_low_ir::curvek_eq_u64_r2_ir(end as u64, min_match as u64) {
                 break;
             }
             end -= 1;
@@ -747,7 +807,13 @@ impl SuffixDrafter {
         ) {
             return Vec::new();
         }
-        let at = |i: usize| if i + 1 == n { next_tok } else { history[i] };
+        let at = |i: usize| {
+            if crate::generated_low_ir::curvek_eq_u64_r2_ir((i + 1) as u64, n as u64) {
+                next_tok
+            } else {
+                history[i]
+            }
+        };
         let min_end =
             crate::generated_low_ir::copy_consensus_min_end_979_ir(n as u64, min_match as u64)
                 as usize;
@@ -775,13 +841,13 @@ impl SuffixDrafter {
                     n_hits += 1;
                 }
             }
-            if end == min_end {
+            if crate::generated_low_ir::curvek_eq_u64_r2_ir(end as u64, min_end as u64) {
                 has_more = false;
             } else {
                 end -= 1;
             }
         }
-        if n_hits == 0 {
+        if crate::generated_low_ir::curvek_is_zero_r2_ir(n_hits as u64) {
             return Vec::new();
         }
         let cont = |end_pos: usize, off: usize| -> u32 {
@@ -807,13 +873,13 @@ impl SuffixDrafter {
         let (best_end, best_m) = hits[best_idx];
         let mut max_agree = 0usize;
         let mut second_m = 0usize;
-        if n_hits >= 2 {
+        if crate::generated_low_ir::curvek_idx_le_1007_ir(2, n_hits as u64) {
             let mut oi = 0usize;
             while crate::generated_low_ir::copy_consensus_agree_continue_979_ir(
                 oi as u64,
                 n_hits as u64,
             ) {
-                if oi != best_idx {
+                if !crate::generated_low_ir::curvek_eq_u64_r2_ir(oi as u64, best_idx as u64) {
                     let (other_end, other_m) = hits[oi];
                     second_m = second_m.max(other_m);
                     let ag = (0..consensus_cap)
@@ -832,7 +898,7 @@ impl SuffixDrafter {
             single_cap as u64,
             consensus_cap as u64,
         ) as usize;
-        if take_len == 0 {
+        if crate::generated_low_ir::curvek_is_zero_r2_ir(take_len as u64) {
             return Vec::new();
         }
         let mut out = Vec::with_capacity(take_len);
@@ -896,16 +962,24 @@ impl SuffixDrafter {
             suffix_window_min_end_999_ir,
         };
         let n = history.len() + 1;
-        if max_k == 0 || n < 5 {
+        if crate::generated_low_ir::curvek_is_zero_r2_ir(max_k as u64)
+            || crate::generated_low_ir::curvek_idx_lt_1007_ir(n as u64, 5)
+        {
             return Vec::new();
         }
-        let at = |i: usize| if i + 1 == n { next_tok } else { history[i] };
+        let at = |i: usize| {
+            if crate::generated_low_ir::curvek_eq_u64_r2_ir((i + 1) as u64, n as u64) {
+                next_tok
+            } else {
+                history[i]
+            }
+        };
         let mut g_idx = 0u64;
         while suffix_gram_loop_continue_999_ir(g_idx) {
             let gram = draft_long_ctx_gram_999_ir(g_idx) as usize;
             let win = draft_long_ctx_win_999_ir(g_idx);
             g_idx += 1;
-            if n <= gram {
+            if crate::generated_low_ir::curvek_idx_le_1007_ir(n as u64, gram as u64) {
                 continue;
             }
             let min_end = suffix_window_min_end_999_ir(n as u64, gram as u64, win) as usize;
@@ -929,7 +1003,7 @@ impl SuffixDrafter {
                     }
                     return out;
                 }
-                if end == min_end {
+                if crate::generated_low_ir::curvek_eq_u64_r2_ir(end as u64, min_end as u64) {
                     break;
                 }
                 end -= 1;
@@ -1047,19 +1121,28 @@ impl Q4SlotSuffixBank {
             history.len() as u64,
             max_k as u64,
         );
-        if ((packed >> 48) & 1) == 0 {
+        if !crate::generated_low_ir::q4_suffix_peek_is_valid_r2_ir(packed) {
             return None;
         }
-        let take = (packed & 0xFFFF_FFFF) as usize;
-        let delta = ((packed >> 32) & 0xFF) as usize;
-        let new_m = ((packed >> 40) & 0xFF) as usize;
+        let take = crate::generated_low_ir::q4_suffix_peek_take_r2_ir(packed) as usize;
+        let delta = crate::generated_low_ir::q4_suffix_peek_delta_r2_ir(packed) as usize;
+        let new_m = crate::generated_low_ir::q4_suffix_peek_new_m_r2_ir(packed) as usize;
         let n = history.len() + 1;
         let new_src = c.src_pos + delta;
         // Verify all `delta` newly committed tokens match `history[c.src_pos .. new_src]`.
-        let at = |i: usize| if i + 1 == n { cur_tok } else { history[i] };
+        let at = |i: usize| {
+            if crate::generated_low_ir::curvek_eq_u64_r2_ir((i + 1) as u64, n as u64) {
+                cur_tok
+            } else {
+                history[i]
+            }
+        };
         let mut j = 0usize;
         while crate::generated_low_ir::curvek_idx_lt_1007_ir(j as u64, delta as u64) {
-            if at(c.anchored_n + j) != history[c.src_pos + j] {
+            if !crate::generated_low_ir::curvek_eq_u64_r2_ir(
+                at(c.anchored_n + j) as u64,
+                history[c.src_pos + j] as u64,
+            ) {
                 return None;
             }
             j += 1;
@@ -1198,6 +1281,11 @@ impl ForesparkAllocator {
         let (mut best_bucket, t0) = eval_t_eff(c);
         let mut best_tp = best_exp / t0;
 
+        let f64_ord = |x: f64| -> u64 {
+            let b = (x + 0.0).to_bits();
+            b ^ ((((b as i64) >> 63) as u64) | (1u64 << 63))
+        };
+        let tp_tie_eps = 1e-12_f64;
         let mut cum_exp = c as f64;
         let mut idx = 0usize;
         while crate::generated_low_ir::curvek_idx_lt_1007_ir(idx as u64, cands.len() as u64) {
@@ -1207,7 +1295,10 @@ impl ForesparkAllocator {
             let rows = c + m;
             let (b, t_tot) = eval_t_eff(rows);
             let tp = cum_exp / t_tot;
-            if tp > best_tp + 1e-12 {
+            if crate::generated_low_ir::curvek_ord_gt_r2_ir(
+                f64_ord(tp),
+                f64_ord(best_tp + tp_tie_eps),
+            ) {
                 best_tp = tp;
                 best_m = m;
                 best_exp = cum_exp;

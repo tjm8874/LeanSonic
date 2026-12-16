@@ -52,6 +52,7 @@ pub const VRAM_ADMISSION_VMM_GRANULE_BYTES: usize = 2097152;
 
 /// SSOT CurveK / TAPS / FORESPARK / Q4SlotSuffixBank constants (`Issue #928`, `#1007`).
 pub const CURVEK_MAX_K_SSOT: usize = 16;
+pub const Q4_VERIFY_MAX_B_SSOT: usize = 16;
 #[rustfmt::skip]
 pub const CURVEK_DEFAULT_BUCKETS_SSOT: &[usize] = &[0, 1, 2, 4, 8];
 #[rustfmt::skip]
@@ -65,6 +66,34 @@ pub const FORESPARK_DEFAULT_BUCKETS_SSOT: &[usize] = &[1, 2, 4, 8, 16, 32, 64, 1
 pub const Q4_SUFFIX_BANK_SLOTS_SSOT: usize = 32;
 pub const Q4_SUFFIX_MATCH_LEN_CAP_SSOT: usize = 64;
 pub const Q4_SUFFIX_MAX_DELTA_SSOT: usize = 32;
+
+/// SSOT Engram SSD O_DIRECT & io_uring verify gather constants (`EngramPrefetch.lean`, Round 2).
+pub const ENGRAM_O_DIRECT_ALIGN_SSOT: usize = 4096;
+pub const ENGRAM_SSD_DEFAULT_CACHE_MIB_SSOT: usize = 256;
+pub const ENGRAM_SSD_MIN_CACHE_MIB_SSOT: usize = 1;
+pub const ENGRAM_SSD_MAX_CACHE_MIB_SSOT: usize = 16384;
+pub const ENGRAM_SSD_CACHE_STRIPES_SSOT: usize = 16;
+pub const ENGRAM_SSD_DEFAULT_IO_THREADS_SSOT: usize = 8;
+pub const ENGRAM_VERIFY_DEFAULT_WORKERS_SSOT: usize = 8;
+pub const ENGRAM_VERIFY_MAX_WORKERS_SSOT: usize = 16;
+pub const ENGRAM_VERIFY_PARALLEL_THRESHOLD_SSOT: usize = 8;
+pub const ENGRAM_VERIFY_MAX_WINDOW_REFS_SSOT: usize = 4096;
+pub const ENGRAM_VERIFY_DEFAULT_IOURING_QD_SSOT: usize = 64;
+pub const ENGRAM_VERIFY_MAX_IOURING_QD_SSOT: usize = 64;
+pub const ENGRAM_SSD_FP8_ROW_BYTES_SSOT: usize = 128;
+pub const ENGRAM_SSD_BF16_ROW_BYTES_SSOT: usize = 256;
+pub const ENGRAM_SSD_MAX_ROW_BYTES_SSOT: usize = 256;
+pub const ENGRAM_ANCHOR_HEADS_SSOT: usize = 16;
+
+/// SSOT BasinKV O(1) sparse working-set & AuthorityKV constants (`BasinKv.lean`, Round 2).
+pub const BASIN_KV_DEFAULT_WORKING_SET_SSOT: usize = 2048;
+pub const BASIN_KV_DEFAULT_SINKS_SSOT: usize = 128;
+pub const BASIN_KV_DEFAULT_INK2_LOCAL_WINDOW_SSOT: usize = 1024;
+pub const BASIN_KV_DEFAULT_Q38_WORKING_SET_SSOT: usize = 1920;
+pub const BASIN_KV_DEFAULT_Q38_LOCAL_WINDOW_SSOT: usize = 384;
+pub const BASIN_KV_DEFAULT_BLOCK_SIZE_SSOT: usize = 32;
+pub const BASIN_KV_DEFAULT_HOST_BUDGET_BYTES_SSOT: usize = 8589934592;
+pub const BASIN_KV_AUTHORITY_MAX_PROTECTED_FRAC_DEN_SSOT: usize = 4;
 
 /// SSOT NVMe prefix-cache & streaming eviction constants (`Issue #1022`).
 pub const NVME_DEFAULT_BLOCK_TOKENS_SSOT: usize = 1024;
@@ -119,6 +148,40 @@ pub enum VmmAuditError {
         total_bytes: usize,
         budget_bytes: usize,
     },
+}
+
+impl VmmAuditError {
+    /// Formats a Lean-verified `VmmAuditError` diagnostic against ledger `(committed, budget)`.
+    pub fn format_with_ledger(self, ledger_committed: usize, ledger_budget: usize) -> String {
+        match self {
+            VmmAuditError::UnalignedGranule { handle, size_bytes } => format!(
+                "VramBudgetLedger VMM handle {handle:#x} has unaligned granule size {size_bytes} (expected multiple of {VRAM_ADMISSION_VMM_GRANULE_BYTES} B)"
+            ),
+            VmmAuditError::ConflictingHandleSize {
+                handle,
+                prev_size,
+                new_size,
+            } => format!(
+                "VramBudgetLedger VMM handle {handle:#x} has conflicting granule sizes: {prev_size} B vs {new_size} B"
+            ),
+            VmmAuditError::UniqueSumOverflow => format!(
+                "VramBudgetLedger VMM audit unique granule sum overflowed usize::MAX (budget {ledger_budget})"
+            ),
+            VmmAuditError::TotalOverflow {
+                committed_bytes,
+                unique_bytes,
+            } => format!(
+                "VramBudgetLedger VMM audit overflowed usize::MAX: committed {committed_bytes} + unique_vmm {unique_bytes} (budget {ledger_budget})"
+            ),
+            VmmAuditError::BudgetExceeded {
+                total_bytes,
+                budget_bytes,
+            } => format!(
+                "VramBudgetLedger VMM audit exceeded budget: committed {ledger_committed} + unique_vmm {} ({total_bytes}) > budget {budget_bytes}",
+                total_bytes.saturating_sub(ledger_committed)
+            ),
+        }
+    }
 }
 
 /// Lean-generated order-invariant two-pass VMM physical granule audit (`Issue #877`).
