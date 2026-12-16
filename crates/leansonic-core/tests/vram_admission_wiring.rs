@@ -206,7 +206,54 @@ fn scenario_32gb_pro4500_qwen38_flist_admits_split_and_ledger_enforces_bound() {
         }
     }
     assert_eq!(placed, plan.resident_layers);
+    assert_eq!(
+        ledger.budget_bytes(),
+        free_before_experts.saturating_sub(FLIST_Q38_VRAM_RESERVE_BYTES)
+    );
+    assert_eq!(ledger.committed_bytes(), placed * layer_bytes);
+    assert_eq!(
+        ledger.remaining_bytes(),
+        ledger.budget_bytes() - ledger.committed_bytes()
+    );
     assert!(ledger.committed_bytes() <= ledger.budget_bytes());
+}
+
+#[test]
+fn vram_budget_ledger_exact_getters_and_boundaries_1014() {
+    // Gate 3 (#1014): Exact equality for initial budgets 0, 8, usize::MAX — catches any +1
+    // budget/committed/remaining return-value drift even if extractor checks were bypassed.
+    for &initial_budget in &[0usize, 8usize, usize::MAX] {
+        let ledger = VramBudgetLedger::new(initial_budget);
+        assert_eq!(ledger.budget_bytes(), initial_budget);
+        assert_eq!(ledger.committed_bytes(), 0);
+        assert_eq!(ledger.remaining_bytes(), initial_budget);
+    }
+
+    // Reserve / release exactness on budget = 8
+    let mut l8 = VramBudgetLedger::new(8);
+    assert!(l8.try_reserve("a", 3).is_ok());
+    assert_eq!(l8.budget_bytes(), 8);
+    assert_eq!(l8.committed_bytes(), 3);
+    assert_eq!(l8.remaining_bytes(), 5);
+    assert!(l8.try_reserve("overflow_budget", 6).is_err());
+    assert_eq!(l8.committed_bytes(), 3);
+    l8.release(2);
+    assert_eq!(l8.committed_bytes(), 1);
+    assert_eq!(l8.remaining_bytes(), 7);
+    l8.release(10);
+    assert_eq!(l8.committed_bytes(), 0);
+    assert_eq!(l8.remaining_bytes(), 8);
+
+    // Boundary exactness on budget = usize::MAX (checked_add overflow rejection)
+    let mut lmax = VramBudgetLedger::new(usize::MAX);
+    assert!(lmax.try_reserve("full", usize::MAX).is_ok());
+    assert_eq!(lmax.budget_bytes(), usize::MAX);
+    assert_eq!(lmax.committed_bytes(), usize::MAX);
+    assert_eq!(lmax.remaining_bytes(), 0);
+    assert!(lmax.try_reserve("plus_one", 1).is_err());
+    lmax.release(1);
+    assert_eq!(lmax.committed_bytes(), usize::MAX - 1);
+    assert_eq!(lmax.remaining_bytes(), 1);
 }
 
 #[test]

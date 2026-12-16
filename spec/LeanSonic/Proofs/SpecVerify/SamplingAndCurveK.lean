@@ -1087,4 +1087,289 @@ theorem spec_curvek_safety_invariants_1007 (k b parent i : Nat) (hi : 0 < i) :
   have hLe : Nat.min parent (i - 1) ≤ i - 1 := Nat.min_le_right _ _
   omega
 
+-- ============================================================================
+-- Issue #1013: Exact Nucleus (`top_p`) Cutoff Invariance & Tail-Exclusion
+-- Recompute Guard (`spec_sampling.rs::truncated_distribution`)
+-- ============================================================================
+
+/-- Exact prefix mass sum of the first `k` sorted candidates (`#1013`). -/
+def nucleusPrefixMass (ws : List Nat) (k : Nat) : Nat :=
+  (ws.take k).sum
+
+/-- Exact nucleus (`top_p`) cutoff specification (`#1013`):
+    `1 ≤ k ≤ ws.length`, every proper prefix `0 < j < k` stays strictly below `pNum / denom * totalMass`,
+    and including the `k`-th candidate reaches or exceeds `pNum / denom * totalMass` (or exhausts `ws`). -/
+def nucleusSatisfiesCutoff (ws : List Nat) (totalMass pNum denom k : Nat) : Prop :=
+  1 ≤ k ∧ k ≤ ws.length ∧
+  (∀ j, 1 ≤ j → j < k → nucleusPrefixMass ws j * denom < pNum * totalMass) ∧
+  (nucleusPrefixMass ws k * denom ≥ pNum * totalMass ∨ k = ws.length)
+
+/-- Executable accumulator returning the exact nucleus keep count `k` (`#1013`). -/
+def nucleusKeepAux (acc : Nat) : List Nat → Nat → Nat → Nat → Nat
+  | [], _, _, _ => 0
+  | w :: rest, totalMass, pNum, denom =>
+      let acc' := acc + w
+      if acc' * denom ≥ pNum * totalMass then 1
+      else nucleusKeepAux acc' rest totalMass pNum denom + 1
+
+def nucleusKeepCount (ws : List Nat) (totalMass pNum denom : Nat) : Nat :=
+  nucleusKeepAux 0 ws totalMass pNum denom
+
+private theorem nucleusKeepAux_spec (acc : Nat) (ws : List Nat) (totalMass pNum denom : Nat)
+    (hne : ws ≠ []) :
+    let k := nucleusKeepAux acc ws totalMass pNum denom
+    1 ≤ k ∧ k ≤ ws.length ∧
+    (∀ j, 1 ≤ j → j < k → (acc + nucleusPrefixMass ws j) * denom < pNum * totalMass) ∧
+    ((acc + nucleusPrefixMass ws k) * denom ≥ pNum * totalMass ∨ k = ws.length) := by
+  induction ws generalizing acc with
+  | nil => exact False.elim (hne rfl)
+  | cons w rest ih =>
+    unfold nucleusKeepAux
+    dsimp only
+    by_cases hStop : (acc + w) * denom ≥ pNum * totalMass
+    · simp only [hStop, ↓reduceIte]
+      refine ⟨Nat.le_refl 1, by simp, fun _ _ h => by omega, Or.inl ?_⟩
+      simp [nucleusPrefixMass]; exact hStop
+    simp only [hStop, ↓reduceIte]
+    cases rest with
+    | nil =>
+      simp only [nucleusKeepAux, Nat.zero_add, List.length_singleton]
+      exact ⟨Nat.le_refl 1, Nat.le_refl 1, fun _ _ h => by omega, Or.inr trivial⟩
+    | cons w2 rest2 =>
+      rcases ih (acc + w) (List.cons_ne_nil _ _) with ⟨hk1, hkLe, hLtR, hGeR⟩
+      refine ⟨by omega, by simp only [List.length_cons] at hkLe ⊢; omega, ?_, ?_⟩
+      · intro j hj1 hjlt
+        rcases j with _ | _ | j''
+        · omega
+        · simp only [nucleusPrefixMass, List.take_succ_cons, List.take_zero, List.sum_cons,
+            List.sum_nil, Nat.add_zero]
+          omega
+        · have hStep := hLtR (j'' + 1) (by omega) (by omega)
+          simp only [nucleusPrefixMass, List.take_succ_cons, List.sum_cons] at hStep ⊢
+          have hAssoc : acc + (w + (w2 + (List.take j'' rest2).sum)) =
+              acc + w + (w2 + (List.take j'' rest2).sum) := by omega
+          rw [hAssoc]; exact hStep
+      · rcases hGeR with hGe | hLen
+        · left
+          simp only [nucleusPrefixMass, List.take_succ_cons, List.sum_cons] at hGe ⊢
+          have hAssoc : acc + (w + (List.take (nucleusKeepAux (acc + w) (w2 :: rest2) totalMass pNum denom) (w2 :: rest2)).sum) =
+              acc + w + (List.take (nucleusKeepAux (acc + w) (w2 :: rest2) totalMass pNum denom) (w2 :: rest2)).sum := by omega
+          rw [hAssoc]; exact hGe
+        · right; simp [hLen]
+
+/-- Theorem 1 (`#1013`): `nucleusKeepCount` satisfies the exact cutoff specification. -/
+theorem nucleusKeepCount_satisfies_cutoff_1013 (ws : List Nat) (totalMass pNum denom : Nat)
+    (hne : ws ≠ []) :
+    nucleusSatisfiesCutoff ws totalMass pNum denom (nucleusKeepCount ws totalMass pNum denom) := by
+  have h := nucleusKeepAux_spec 0 ws totalMass pNum denom hne
+  simpa [nucleusKeepCount, nucleusSatisfiesCutoff, Nat.zero_add] using h
+
+/-- Theorem 2 (`#1013`): The nucleus cutoff count `k` satisfying `nucleusSatisfiesCutoff` is unique. -/
+theorem nucleusKeepCount_unique_1013 (ws : List Nat) (totalMass pNum denom k1 k2 : Nat)
+    (h1 : nucleusSatisfiesCutoff ws totalMass pNum denom k1)
+    (h2 : nucleusSatisfiesCutoff ws totalMass pNum denom k2) :
+    k1 = k2 := by
+  rcases h1 with ⟨h1Ge, h1Le, h1Lt, h1Stop⟩
+  rcases h2 with ⟨h2Ge, h2Le, h2Lt, h2Stop⟩
+  by_cases hlt12 : k1 < k2
+  · have hStrict := h2Lt k1 h1Ge hlt12
+    rcases h1Stop with hGe | hEnd <;> omega
+  · by_cases hlt21 : k2 < k1
+    · have hStrict := h1Lt k2 h2Ge hlt21
+      rcases h2Stop with hGe | hEnd <;> omega
+    · omega
+
+/-- Theorem 3 (`#1013`): Tail-Exclusion Mass-Bound Invariance Certificate.
+    If the pre-filtered keep count `k` clears `pNum * (wsKept.sum + tailMassUpper)`,
+    then adding ANY dropped tail `wsTail` with `wsTail.sum ≤ tailMassUpper` yields the
+    EXACT same nucleus keep count `k` and IDENTICAL kept candidate slice `wsFull.take k = wsKept.take k`. -/
+theorem nucleusKeepCount_prefilter_invariant_1013
+    (wsKept wsTail : List Nat) (pNum denom tailMassUpper : Nat)
+    (hne : wsKept ≠ [])
+    (hTailBound : wsTail.sum ≤ tailMassUpper)
+    (hCert : nucleusPrefixMass wsKept (nucleusKeepCount wsKept wsKept.sum pNum denom) * denom ≥
+      pNum * (wsKept.sum + tailMassUpper)) :
+    let wsFull := wsKept ++ wsTail
+    let k := nucleusKeepCount wsKept wsKept.sum pNum denom
+    nucleusKeepCount wsFull wsFull.sum pNum denom = k ∧
+    wsFull.take k = wsKept.take k := by
+  intro wsFull k
+  have hKeptSat := nucleusKeepCount_satisfies_cutoff_1013 wsKept wsKept.sum pNum denom hne
+  rcases hKeptSat with ⟨hk1, hkLe, hKeptLt, _⟩
+  have hFullNe : wsFull ≠ [] := by
+    intro hNil; exact hne (List.append_eq_nil_iff.mp hNil).1
+  have hFullSum : wsFull.sum = wsKept.sum + wsTail.sum := List.sum_append
+  have hTakeEq : ∀ j, j ≤ wsKept.length → wsFull.take j = wsKept.take j := fun j hj =>
+    List.take_append_of_le_length hj
+  have hFullSatK : nucleusSatisfiesCutoff wsFull wsFull.sum pNum denom k := by
+    refine ⟨hk1, by simp [wsFull]; omega, ?_, Or.inl ?_⟩
+    · intro j hj1 hjlt
+      have hjLe : j ≤ wsKept.length := by omega
+      have hPm : nucleusPrefixMass wsFull j = nucleusPrefixMass wsKept j := by
+        simp [nucleusPrefixMass, hTakeEq j hjLe]
+      rw [hPm, hFullSum]
+      have hBase := hKeptLt j hj1 hjlt
+      have hMono : pNum * wsKept.sum ≤ pNum * (wsKept.sum + wsTail.sum) :=
+        Nat.mul_le_mul_left pNum (Nat.le_add_right _ _)
+      omega
+    · have hPm : nucleusPrefixMass wsFull k = nucleusPrefixMass wsKept k := by
+        simp [nucleusPrefixMass, hTakeEq k hkLe]
+      rw [hPm, hFullSum]
+      have hUp : pNum * (wsKept.sum + wsTail.sum) ≤ pNum * (wsKept.sum + tailMassUpper) :=
+        Nat.mul_le_mul_left pNum (Nat.add_le_add_left hTailBound _)
+      exact Nat.le_trans hUp hCert
+  have hFullSat := nucleusKeepCount_satisfies_cutoff_1013 wsFull wsFull.sum pNum denom hFullNe
+  exact ⟨nucleusKeepCount_unique_1013 wsFull wsFull.sum pNum denom _ k hFullSat hFullSatK,
+         hTakeEq k hkLe⟩
+
+/-- Theorem 4 (`#1013`): Certified pre-filtered nucleus slice preserves exact Leviathan
+    rejection-sampling marginal identity (`leviathan_marginal_eq_target`). -/
+theorem nucleus_prefilter_exact_rejection_input_1013
+    (wsKept wsTail : List Nat) (pNum denom tailMassUpper pv qv Z : Nat)
+    (hne : wsKept ≠ [])
+    (hTailBound : wsTail.sum ≤ tailMassUpper)
+    (hCert : nucleusPrefixMass wsKept (nucleusKeepCount wsKept wsKept.sum pNum denom) * denom ≥
+      pNum * (wsKept.sum + tailMassUpper)) :
+    (wsKept ++ wsTail).take (nucleusKeepCount (wsKept ++ wsTail) (wsKept ++ wsTail).sum pNum denom) =
+      wsKept.take (nucleusKeepCount wsKept wsKept.sum pNum denom) ∧
+    Nat.min pv qv * Z + Z * (pv - Nat.min pv qv) = pv * Z := by -- allow-unguarded: Nat.min_le_left pv qv
+  rcases nucleusKeepCount_prefilter_invariant_1013 wsKept wsTail pNum denom tailMassUpper hne hTailBound hCert
+    with ⟨hK, hTake⟩
+  rw [hK]
+  exact ⟨hTake, leviathan_marginal_eq_target pv qv Z⟩
+
+-- LowRustIR guards for `spec_sampling.rs::truncated_distribution` (#1013)
+def samplingPrefilterInclude1013 (vOrd cutoffOrd forceAll : Nat) : Bool :=
+  decide (forceAll ≠ 0) || decide (cutoffOrd ≤ vOrd)
+
+def irSamplingPrefilterInclude1013Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .or (.lt (.lit 0) (.var "force_all")) (.le (.var "cutoff_ord") (.var "v_ord"))
+
+def irSamplingPrefilterInclude1013Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "sampling_prefilter_include_1013_ir"
+    doc := "Exact #1013 prefilter inclusion guard (`force_all != 0 || v_ord >= cutoff_ord`)."
+    params := [("v_ord", .u64), ("cutoff_ord", .u64), ("force_all", .u64)]
+    body := .retBool irSamplingPrefilterInclude1013Expr }
+
+def samplingPrefilterTailCount1013 (topK keptLen droppedLen : Nat) : Nat :=
+  if topK = 0 then droppedLen
+  else if topK ≤ keptLen then 0
+  else Nat.min droppedLen (topK - keptLen)
+
+def irSamplingPrefilterTailCount1013Expr : LeanSonic.Core.LowRustIR.U64Expr :=
+  .ite (.eq (.var "top_k") (.lit 0))
+    (.var "dropped_len")
+    (.ite (.le (.var "top_k") (.var "kept_len"))
+      (.lit 0)
+      (.min (.var "dropped_len") (.satSub (.var "top_k") (.var "kept_len"))))
+
+def irSamplingPrefilterTailCount1013Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "sampling_prefilter_tail_count_1013_ir"
+    doc := "Exact #1013 upper-bound count of dropped finite tail candidates that could survive top_k."
+    params := [("top_k", .u64), ("kept_len", .u64), ("dropped_len", .u64)]
+    body := .retU64 irSamplingPrefilterTailCount1013Expr }
+
+def samplingNucleusActive1013 (topPBits oneBits : Nat) : Bool :=
+  decide (topPBits < oneBits)
+
+def irSamplingNucleusActive1013Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .lt (.var "top_p_bits") (.var "one_bits")
+
+def irSamplingNucleusActive1013Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "sampling_nucleus_active_1013_ir"
+    doc := "Exact #1013 bit-ordered non-negative f64 guard (`top_p < 1.0`)."
+    params := [("top_p_bits", .u64), ("one_bits", .u64)]
+    body := .retBool irSamplingNucleusActive1013Expr }
+
+def samplingNucleusStop1013 (cumBits topPBits : Nat) : Bool :=
+  decide (topPBits ≤ cumBits)
+
+def irSamplingNucleusStop1013Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .le (.var "top_p_bits") (.var "cum_bits")
+
+def irSamplingNucleusStop1013Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "sampling_nucleus_stop_1013_ir"
+    doc := "Exact #1013 bit-ordered non-negative f64 nucleus cutoff stop guard (`cum >= top_p`)."
+    params := [("cum_bits", .u64), ("top_p_bits", .u64)]
+    body := .retBool irSamplingNucleusStop1013Expr }
+
+def samplingPrefilterNeedsRecompute1013 (droppedTail topPActive lowerCumBits topPBits : Nat) : Bool :=
+  decide (0 < droppedTail) && decide (0 < topPActive) && decide (lowerCumBits < topPBits)
+
+def irSamplingPrefilterNeedsRecompute1013Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .and (.and (.lt (.lit 0) (.var "dropped_tail")) (.lt (.lit 0) (.var "top_p_active")))
+       (.lt (.var "lower_cum_bits") (.var "top_p_bits"))
+
+def irSamplingPrefilterNeedsRecompute1013Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "sampling_prefilter_needs_recompute_1013_ir"
+    doc := "Exact #1013 tail-exclusion invariance certificate check: true iff full-candidate recompute is required."
+    params := [("dropped_tail", .u64), ("top_p_active", .u64), ("lower_cum_bits", .u64), ("top_p_bits", .u64)]
+    body := .retBool irSamplingPrefilterNeedsRecompute1013Expr }
+
+def samplingPositiveFiniteF64Bits1013 (bits maxFiniteBits : Nat) : Bool :=
+  decide (0 < bits) && decide (bits ≤ maxFiniteBits)
+
+def irSamplingPositiveFiniteF64Bits1013Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .and (.lt (.lit 0) (.var "bits")) (.le (.var "bits") (.var "max_finite_bits"))
+
+def irSamplingPositiveFiniteF64Bits1013Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "sampling_positive_finite_f64_bits_1013_ir"
+    doc := "Exact #1013 IEEE-754 f64 positive-finite bit guard (`0 < bits <= f64::MAX.to_bits()`)."
+    params := [("bits", .u64), ("max_finite_bits", .u64)]
+    body := .retBool irSamplingPositiveFiniteF64Bits1013Expr }
+
+def specSamplingTopP1013Fns : List LeanSonic.Core.LowRustIR.FnDecl :=
+  [ irSamplingPrefilterInclude1013Fn
+  , irSamplingPrefilterTailCount1013Fn
+  , irSamplingNucleusActive1013Fn
+  , irSamplingNucleusStop1013Fn
+  , irSamplingPrefilterNeedsRecompute1013Fn
+  , irSamplingPositiveFiniteF64Bits1013Fn ]
+
+theorem ir_sampling_topp_prefilter_1013_exact
+    (vOrd cutoffOrd forceAll topK keptLen droppedLen topPBits oneBits cumBits
+     droppedTail topPActive lowerCumBits bits maxFiniteBits : Nat) :
+    let env : LeanSonic.Core.LowRustIR.Env :=
+      { u64Val := fun s =>
+          match s with
+          | "v_ord" => vOrd | "cutoff_ord" => cutoffOrd | "force_all" => forceAll
+          | "top_k" => topK | "kept_len" => keptLen | "dropped_len" => droppedLen
+          | "top_p_bits" => topPBits | "one_bits" => oneBits | "cum_bits" => cumBits
+          | "dropped_tail" => droppedTail | "top_p_active" => topPActive
+          | "lower_cum_bits" => lowerCumBits | "bits" => bits | "max_finite_bits" => maxFiniteBits
+          | _ => 0
+        boolVal := fun _ => false }
+    LeanSonic.Core.LowRustIR.evalBool env irSamplingPrefilterInclude1013Expr =
+      samplingPrefilterInclude1013 vOrd cutoffOrd forceAll ∧
+    LeanSonic.Core.LowRustIR.evalU64 env irSamplingPrefilterTailCount1013Expr =
+      samplingPrefilterTailCount1013 topK keptLen droppedLen ∧
+    LeanSonic.Core.LowRustIR.evalBool env irSamplingNucleusActive1013Expr =
+      samplingNucleusActive1013 topPBits oneBits ∧
+    LeanSonic.Core.LowRustIR.evalBool env irSamplingNucleusStop1013Expr =
+      samplingNucleusStop1013 cumBits topPBits ∧
+    LeanSonic.Core.LowRustIR.evalBool env irSamplingPrefilterNeedsRecompute1013Expr =
+      samplingPrefilterNeedsRecompute1013 droppedTail topPActive lowerCumBits topPBits ∧
+    LeanSonic.Core.LowRustIR.evalBool env irSamplingPositiveFiniteF64Bits1013Expr =
+      samplingPositiveFiniteF64Bits1013 bits maxFiniteBits := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  · simp [irSamplingPrefilterInclude1013Expr, samplingPrefilterInclude1013,
+      LeanSonic.Core.HardwareAxioms.u64MaxNat, LeanSonic.Core.LowRustIR.evalU64,
+      LeanSonic.Core.LowRustIR.evalBool]
+    by_cases h : forceAll = 0
+    · simp [h]
+    · simp [h]; left; omega
+  · simp [irSamplingPrefilterTailCount1013Expr, samplingPrefilterTailCount1013,
+      LeanSonic.Core.HardwareAxioms.u64MaxNat, LeanSonic.Core.LowRustIR.evalU64,
+      LeanSonic.Core.LowRustIR.evalBool]
+  · simp [irSamplingNucleusActive1013Expr, samplingNucleusActive1013,
+      LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool]
+  · simp [irSamplingNucleusStop1013Expr, samplingNucleusStop1013,
+      LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool]
+  · simp [irSamplingPrefilterNeedsRecompute1013Expr, samplingPrefilterNeedsRecompute1013,
+      LeanSonic.Core.HardwareAxioms.u64MaxNat, LeanSonic.Core.LowRustIR.evalU64,
+      LeanSonic.Core.LowRustIR.evalBool]
+  · simp [irSamplingPositiveFiniteF64Bits1013Expr, samplingPositiveFiniteF64Bits1013,
+      LeanSonic.Core.HardwareAxioms.u64MaxNat, LeanSonic.Core.LowRustIR.evalU64,
+      LeanSonic.Core.LowRustIR.evalBool]
+
 end LeanSonic.Proofs
