@@ -1612,13 +1612,19 @@ fn q4_cert_head_masked_0ulp_edge_cases_806() {
         x
     };
 
-    let d_logits = DeviceBuf::alloc_zeroed(&ctx, Q4_VOCAB * 4).expect("alloc d_logits");
-    let d_out_ref = DeviceBuf::alloc_zeroed(&ctx, 4).expect("alloc d_out_ref");
-    let d_out_ch = DeviceBuf::alloc_zeroed(&ctx, 4).expect("alloc d_out_ch");
+    let d_logits = DeviceBuf::alloc_zeroed(&ctx, 8 * Q4_VOCAB * 4).expect("alloc d_logits");
+    let d_out_ref = DeviceBuf::alloc_zeroed(&ctx, 8 * 4).expect("alloc d_out_ref");
+    let d_out_ch = DeviceBuf::alloc_zeroed(&ctx, 8 * 4).expect("alloc d_out_ch");
 
-    let run_case = |label: &str, h_x: &[f32], bitset: &AllowBitset, forbid: i32| -> (i32, i32) {
-        let d_x = DeviceBuf::from_host_bytes(&ctx, crate::certified_head::f32_slice_bytes(h_x))
-            .expect("upload d_x");
+    let run_batch = |label: &str,
+                     m_rows: usize,
+                     h_x_flat: &[f32],
+                     bitset: &AllowBitset,
+                     forbid: i32|
+     -> (Vec<i32>, Vec<i32>) {
+        let d_x =
+            DeviceBuf::from_host_bytes(&ctx, crate::certified_head::f32_slice_bytes(h_x_flat))
+                .expect("upload d_x");
         let d_bs = DeviceBuf::from_host_bytes(&ctx, unsafe {
             core::slice::from_raw_parts(bitset.as_u32_slice().as_ptr().cast(), bitset.byte_len())
         })
@@ -1630,7 +1636,7 @@ fn q4_cert_head_masked_0ulp_edge_cases_806() {
         let mut yp = d_logits.ptr;
         let mut rows = Q4_VOCAB as i32;
         let mut cols = Q4_D as i32;
-        let mut bb = 1i32;
+        let mut bb = m_rows as i32;
         let mut po = 0i32;
         let mut a: [*mut c_void; 7] = [
             (&mut wp as *mut CUdeviceptr).cast(),
@@ -1660,75 +1666,77 @@ fn q4_cert_head_masked_0ulp_edge_cases_806() {
             )
             .unwrap();
         }
-        let mut lg = d_logits.ptr;
-        let mut aw = d_bs.ptr;
-        let mut am: [*mut c_void; 2] = [
-            (&mut lg as *mut CUdeviceptr).cast(),
-            (&mut aw as *mut CUdeviceptr).cast(),
-        ];
-        unsafe {
-            check_cu(
-                (ctx.api.cuLaunchKernel)(
-                    fns.mask_logits_allow_bitset,
-                    (Q4_VOCAB / 256) as u32,
-                    1,
-                    1,
-                    256,
-                    1,
-                    1,
-                    0,
-                    ctx.compute_stream,
-                    am.as_mut_ptr(),
-                    core::ptr::null_mut(),
-                ),
-                "ref mask_allow_bitset",
-            )
-            .unwrap();
-        }
-        if forbid >= 0 {
-            ctx.sync_compute().unwrap();
-            let neg_inf = f32::NEG_INFINITY.to_bits();
-            let dst = d_logits.ptr + (forbid as usize * 4) as u64;
+        for j in 0..m_rows {
+            let mut lg = d_logits.ptr + (j * Q4_VOCAB * 4) as u64;
+            let mut aw = d_bs.ptr;
+            let mut am: [*mut c_void; 2] = [
+                (&mut lg as *mut CUdeviceptr).cast(),
+                (&mut aw as *mut CUdeviceptr).cast(),
+            ];
             unsafe {
                 check_cu(
-                    (ctx.api.cuMemcpyHtoD_v2)(dst, (&neg_inf as *const u32).cast(), 4),
-                    "ref mask forbid",
+                    (ctx.api.cuLaunchKernel)(
+                        fns.mask_logits_allow_bitset,
+                        (Q4_VOCAB / 256) as u32,
+                        1,
+                        1,
+                        256,
+                        1,
+                        1,
+                        0,
+                        ctx.compute_stream,
+                        am.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ),
+                    "ref mask_allow_bitset",
+                )
+                .unwrap();
+            }
+            if forbid >= 0 {
+                ctx.sync_compute().unwrap();
+                let neg_inf = f32::NEG_INFINITY.to_bits();
+                let dst = lg + (forbid as usize * 4) as u64;
+                unsafe {
+                    check_cu(
+                        (ctx.api.cuMemcpyHtoD_v2)(dst, (&neg_inf as *const u32).cast(), 4),
+                        "ref mask forbid",
+                    )
+                    .unwrap();
+                }
+            }
+            let mut out = d_out_ref.ptr + (j * 4) as u64;
+            let mut aa: [*mut c_void; 2] = [
+                (&mut lg as *mut CUdeviceptr).cast(),
+                (&mut out as *mut CUdeviceptr).cast(),
+            ];
+            unsafe {
+                check_cu(
+                    (ctx.api.cuLaunchKernel)(
+                        fns.argmax_vocab,
+                        1,
+                        1,
+                        1,
+                        256,
+                        1,
+                        1,
+                        0,
+                        ctx.compute_stream,
+                        aa.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ),
+                    "ref argmax",
                 )
                 .unwrap();
             }
         }
-        let mut out = d_out_ref.ptr;
-        let mut aa: [*mut c_void; 2] = [
-            (&mut lg as *mut CUdeviceptr).cast(),
-            (&mut out as *mut CUdeviceptr).cast(),
-        ];
-        unsafe {
-            check_cu(
-                (ctx.api.cuLaunchKernel)(
-                    fns.argmax_vocab,
-                    1,
-                    1,
-                    1,
-                    256,
-                    1,
-                    1,
-                    0,
-                    ctx.compute_stream,
-                    aa.as_mut_ptr(),
-                    core::ptr::null_mut(),
-                ),
-                "ref argmax",
-            )
-            .unwrap();
-        }
 
-        // Masked CertHead (`#806`)
+        // Masked CertHead (`#806` M=1 and `#1019` M=2..=8)
         ch.enqueue_greedy_masked(
             &ctx,
             ctx.compute_stream,
             d_w.ptr,
             d_x.ptr,
-            1,
+            m_rows,
             d_out_ch.ptr,
             d_bs.ptr,
             forbid,
@@ -1736,26 +1744,30 @@ fn q4_cert_head_masked_0ulp_edge_cases_806() {
         .expect("masked cert_head enqueue");
         ctx.sync_compute().unwrap();
 
-        let mut ref_id = -1i32;
-        let mut got_id = -1i32;
+        let mut ref_ids = vec![-1i32; m_rows];
+        let mut got_ids = vec![-1i32; m_rows];
         unsafe {
             check_cu(
-                (ctx.api.cuMemcpyDtoH_v2)((&mut ref_id as *mut i32).cast(), d_out_ref.ptr, 4),
+                (ctx.api.cuMemcpyDtoH_v2)(ref_ids.as_mut_ptr().cast(), d_out_ref.ptr, m_rows * 4),
                 "DtoH ref",
             )
             .unwrap();
             check_cu(
-                (ctx.api.cuMemcpyDtoH_v2)((&mut got_id as *mut i32).cast(), d_out_ch.ptr, 4),
+                (ctx.api.cuMemcpyDtoH_v2)(got_ids.as_mut_ptr().cast(), d_out_ch.ptr, m_rows * 4),
                 "DtoH got",
             )
             .unwrap();
         }
-        let sus_cnt = ch.read_last_suspect_counts(&ctx, 1).unwrap()[0];
+        let sus_cnts = ch.read_last_suspect_counts(&ctx, m_rows).unwrap();
         assert_eq!(
-            got_id, ref_id,
-            "[{label}] 0-ULP mismatch: masked_cert_head={got_id} vs dense_ref={ref_id} (suspects={sus_cnt})"
+            got_ids, ref_ids,
+            "[{label}] m={m_rows} 0-ULP mismatch: masked={got_ids:?} vs dense={ref_ids:?} (suspects={sus_cnts:?})"
         );
-        (got_id, sus_cnt)
+        (got_ids, sus_cnts)
+    };
+    let run_case = |label: &str, h_x: &[f32], bitset: &AllowBitset, forbid: i32| -> (i32, i32) {
+        let (ids, sus) = run_batch(label, 1, h_x, bitset, forbid);
+        (ids[0], sus[0])
     };
 
     // Case 1: Global max (row 0 & row 1 & row 1000) disallowed -> must pick best eligible row
@@ -1855,7 +1867,70 @@ fn q4_cert_head_masked_0ulp_edge_cases_806() {
         );
     }
 
-    eprintln!("[PASS] q4_cert_head_masked_0ulp_edge_cases_806: all 6 masked CertHead edge cases 0-ULP exact");
+    // Case 7 (`#1019`): Multi-row `m = 2..=8` with distinct per-row inputs (normal, tie, forbid,
+    // `+0`/`-0` overflow, `NaN`, 1-bit flip, empty/all-`-inf`) matching dense reference bit-exact!
+    {
+        let mut bs_wide = AllowBitset::new_empty(Q4_VOCAB);
+        for v in 2..Q4_VOCAB {
+            bs_wide.allow(v);
+        }
+        let row_bank: [Vec<f32>; 8] = [
+            make_x_for_row(5000, 10.0),
+            make_x_for_row(12345, 8.0),
+            make_x_for_row(think_id, 12.0),
+            vec![0.0f32; Q4_D],
+            vec![-0.0f32; Q4_D],
+            vec![f32::NAN; Q4_D],
+            make_x_for_row(99999, 9.0),
+            make_x_for_row(200123, 11.0),
+        ];
+        for m in 2..=8usize {
+            let flat: Vec<f32> = row_bank[..m].iter().flatten().copied().collect();
+            let (got, sus) = run_batch("multirow_edges_1019", m, &flat, &bs_wide, think_id as i32);
+            assert_eq!(got[1], 12345);
+            if m >= 3 {
+                assert_ne!(got[2], think_id as i32);
+            }
+            if m >= 4 {
+                assert_eq!(got[3], 2);
+                assert!(sus[3] > 16_384);
+            }
+            if m >= 5 {
+                assert_eq!(got[4], 2);
+            }
+            if m >= 6 {
+                assert_eq!(got[5], 0);
+            }
+        }
+        let mut bs_flip = bs_wide.clone();
+        bs_flip.disallow(12345);
+        let flat4: Vec<f32> = row_bank[..4].iter().flatten().copied().collect();
+        assert_eq!(
+            run_batch(
+                "multirow_1bit_flip_1019",
+                4,
+                &flat4,
+                &bs_flip,
+                think_id as i32
+            )
+            .0[1],
+            67890
+        );
+        let flat8: Vec<f32> = row_bank.iter().flatten().copied().collect();
+        assert_eq!(
+            run_batch(
+                "multirow_empty_1019",
+                8,
+                &flat8,
+                &AllowBitset::new_empty(Q4_VOCAB),
+                -1
+            )
+            .0,
+            vec![0i32; 8]
+        );
+    }
+
+    eprintln!("[PASS] q4_cert_head_masked_0ulp_edge_cases_806: M=1..=8 masked CertHead edge cases 0-ULP exact");
 }
 
 #[test]

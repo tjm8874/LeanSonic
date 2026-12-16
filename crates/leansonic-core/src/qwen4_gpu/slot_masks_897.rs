@@ -55,6 +55,10 @@ pub(super) struct Q4SlotMaskBank {
     /// Guided few-allowed direct BF16 LM-head mode (`#969`):
     /// `0` = disabled (Arm A baseline), `1` = enabled (default: T <= 64 direct sparse eval).
     pub(crate) guided_few_allowed_mode_969: u8,
+    /// Guided identical-window multi-row masked `CertHead` mode (`#1019`):
+    /// `0` = disabled (Arm A baseline), `1` = `2..=3` (Arm B), `2` = `4..=8` (Arm C),
+    /// `3` = `2..=8` (Arm D).
+    pub(crate) guided_identical_window_mode_1019: u8,
 }
 
 impl Q4SlotMaskBank {
@@ -70,6 +74,7 @@ impl Q4SlotMaskBank {
             partial_suffix_mode_923: 1,
             guided_verify_overlap_mode_958: 2,
             guided_few_allowed_mode_969: 1,
+            guided_identical_window_mode_1019: 3,
         }
     }
 }
@@ -107,6 +112,12 @@ impl Qwen4GpuEngine {
     /// Select `#969` guided few-allowed direct BF16 LM-head mode (`0` = disabled baseline, `1` = enabled).
     pub fn set_guided_few_allowed_mode_969(&mut self, mode: u8) {
         self.slot_masks.guided_few_allowed_mode_969 = mode.min(1);
+    }
+
+    /// Select `#1019` guided identical-window multi-row masked `CertHead` mode
+    /// (`0` = disabled Arm A, `1` = `2..=3` Arm B, `2` = `4..=8` Arm C, `3` = `2..=8` Arm D).
+    pub fn set_guided_identical_window_mode_1019(&mut self, mode: u8) {
+        self.slot_masks.guided_identical_window_mode_1019 = mode.min(3);
     }
 
     /// Sets per-slot `<think>` opener suppression (`#897`) without affecting any peer slot `j != slot`.

@@ -1794,4 +1794,76 @@ theorem union_multi_byte_literal_unique_equiv_1018
     rw [union_multi_byte_literal_indexed_equiv_1018 b0 b1 tailRem branches hNonEmpty hSound (vocab t)]
     exact hUniqueRef t
 
+-- ============================================================================
+-- 17. Issue #1019: Guided Verify Identical-Window Multi-Row `CertHead` (`2..=8`)
+-- ============================================================================
+
+/-- Window-level identical-mask eligibility predicate (`#1019`): holds iff `2 ≤ b ≤ 8` and
+    every row `j < b` (including the bonus row) has a non-forced mask `some m_j` agreeing
+    bit-for-bit with `commonMask` across every token `v < nVocab`. -/
+def identicalWindowMasksHold1019
+    (b nVocab : Nat)
+    (rowMasks : Nat → Option (Nat → Bool))
+    (commonMask : Nat → Bool) : Prop :=
+  2 ≤ b ∧ b ≤ 8 ∧
+  ∀ j, j < b → ∃ m, rowMasks j = some m ∧ ∀ v, v < nVocab → m v = commonMask v
+
+/-- Pointwise agreement of two allow predicates on `0 .. n-1` implies identical
+    `maskedArgmaxAux` on any logit vector `logits` (`#1019`). -/
+private theorem maskedArgmaxAux_congr_1019
+    (a1 a2 : Nat → Bool) (logits : Nat → Int) (n : Nat)
+    (hEq : ∀ v, v < n → a1 v = a2 v) :
+    maskedArgmaxAux a1 logits n = maskedArgmaxAux a2 logits n := by
+  induction n with
+  | zero => rfl
+  | succ k ih =>
+    simp only [maskedArgmaxAux]
+    rw [ih (fun v hv => hEq v (Nat.lt_succ_of_lt hv)), hEq k (Nat.lt_succ_self k)]
+
+/-- **Theorem 17a (`identical_window_masked_argmax_per_row_equiv_1019`, Issue #1019)**:
+    When `identicalWindowMasksHold1019 b nVocab rowMasks commonMask` holds, uploading
+    `commonMask` ONCE and running multi-row masked `CertHead` (`m_rows = b`) over each
+    row's own logit vector `rowLogits j` produces the exact same per-row `maskedArgmaxAux`
+    winner as per-row masking (`m_j`) for every row `j < b` and every `forbidId` (`0-ULP`). -/
+theorem identical_window_masked_argmax_per_row_equiv_1019
+    (b nVocab : Nat)
+    (rowMasks : Nat → Option (Nat → Bool))
+    (commonMask : Nat → Bool)
+    (forbidId : Option Nat)
+    (rowLogits : Nat → Nat → Int)
+    (hHold : identicalWindowMasksHold1019 b nVocab rowMasks commonMask) :
+    ∀ j, j < b →
+      ∃ m, rowMasks j = some m ∧
+        maskedArgmaxAux (fun v => commonMask v && (forbidId != some v)) (rowLogits j) nVocab =
+          maskedArgmaxAux (fun v => m v && (forbidId != some v)) (rowLogits j) nVocab := by
+  rcases hHold with ⟨_, _, hRows⟩
+  intro j hj
+  rcases hRows j hj with ⟨m, hSome, hBitEq⟩
+  refine ⟨m, hSome, ?_⟩
+  apply maskedArgmaxAux_congr_1019
+  intro v hv
+  rw [hBitEq v hv]
+
+/-- **Theorem 17b (`identical_window_one_bit_or_forced_rejects_1019`, Issue #1019)**:
+    Any single-bit mask difference on any row `j < b` (`v < nVocab`, `m v ≠ commonMask v`) OR
+    any forced row (`rowMasks j = none`) falsifies `identicalWindowMasksHold1019`, forcing
+    fail-closed fallback to per-row evaluation. -/
+theorem identical_window_one_bit_or_forced_rejects_1019
+    (b nVocab : Nat)
+    (rowMasks : Nat → Option (Nat → Bool))
+    (commonMask : Nat → Bool) :
+    ((∃ j, j < b ∧ rowMasks j = none) → ¬ identicalWindowMasksHold1019 b nVocab rowMasks commonMask) ∧
+    ((∃ j m v, j < b ∧ v < nVocab ∧ rowMasks j = some m ∧ m v ≠ commonMask v) →
+      ¬ identicalWindowMasksHold1019 b nVocab rowMasks commonMask) := by
+  constructor
+  · rintro ⟨j, hj, hNone⟩ ⟨_, _, hRows⟩
+    rcases hRows j hj with ⟨m, hSome, _⟩
+    rw [hNone] at hSome
+    cases hSome
+  · rintro ⟨j, m, v, hj, hv, hSome, hNe⟩ ⟨_, _, hRows⟩
+    rcases hRows j hj with ⟨m', hSome', hBitEq⟩
+    rw [hSome] at hSome'
+    cases hSome'
+    exact hNe (hBitEq v hv)
+
 end LeanSonic.Proofs.GrammarBitset
