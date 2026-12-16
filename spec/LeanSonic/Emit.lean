@@ -22,6 +22,7 @@ import LeanSonic.Proofs.Qwen38MixedExperts
 import LeanSonic.Proofs.Qwen38GdnWy
 import LeanSonic.Proofs.CpuAvxMoe
 import LeanSonic.Proofs.HadamardKvStickySlot
+import LeanSonic.Proofs.DiskRestoreSplitEquiv
 import LeanSonic.ConfigSchema
 import LeanSonic.Proofs.FeatureZeroUlpContract
 import LeanSonic.Proofs.VramAdmission
@@ -120,6 +121,20 @@ def emitRustSpec : String :=
     , "pub const Q4_SUFFIX_BANK_SLOTS_SSOT: usize = " ++ toString q4SuffixBankSlots928 ++ ";"
     , "pub const Q4_SUFFIX_MATCH_LEN_CAP_SSOT: usize = " ++ toString q4SuffixMatchLenCap928 ++ ";"
     , "pub const Q4_SUFFIX_MAX_DELTA_SSOT: usize = " ++ toString q4SuffixMaxDelta928 ++ ";"
+    , ""
+    , "/// SSOT NVMe prefix-cache & streaming eviction constants (`Issue #1022`)."
+    , "pub const NVME_DEFAULT_BLOCK_TOKENS_SSOT: usize = " ++ toString LeanSonic.Proofs.DiskRestoreSplitEquiv.nvmeDefaultBlockTokens1022 ++ ";"
+    , "pub const NVME_SEGMENT_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.DiskRestoreSplitEquiv.nvmeSegmentBytes1022 ++ ";"
+    , "pub const NVME_TMPFS_MAGIC_SSOT: i64 = " ++ toString LeanSonic.Proofs.DiskRestoreSplitEquiv.nvmeTmpfsMagic1022 ++ ";"
+    , "pub const NVME_RAMFS_MAGIC_SSOT: i64 = " ++ toString LeanSonic.Proofs.DiskRestoreSplitEquiv.nvmeRamfsMagic1022 ++ ";"
+    , "pub const NVME_DEFAULT_EVICT_STAGING_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.DiskRestoreSplitEquiv.nvmeDefaultEvictStagingBytes1022 ++ ";"
+    , "pub const NVME_MAX_EVICT_STAGING_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.DiskRestoreSplitEquiv.nvmeMaxEvictStagingBytes1022 ++ ";"
+    , "pub const NVME_MIN_EVICT_STAGING_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.DiskRestoreSplitEquiv.nvmeMinEvictStagingBytes1022 ++ ";"
+    , "pub const NVME_DEFAULT_EVICT_YIELD_MS_SSOT: u64 = " ++ toString LeanSonic.Proofs.DiskRestoreSplitEquiv.nvmeDefaultEvictYieldMs1022 ++ ";"
+    , "pub const NVME_POSIX_FADV_DONTNEED_SSOT: core::ffi::c_int = " ++ toString LeanSonic.Proofs.DiskRestoreSplitEquiv.nvmePosixFadvDontneed1022 ++ ";"
+    , "pub const NVME_MAX_PIPELINED_SHA256_IN_FLIGHT_SSOT: usize = " ++ toString LeanSonic.Proofs.DiskRestoreSplitEquiv.nvmeMaxPipelinedSha256InFlight1022 ++ ";"
+    , "pub const NVME_MAX_EXTRA_SHA256_VERIFY_WORKERS_SSOT: usize = " ++ toString LeanSonic.Proofs.DiskRestoreSplitEquiv.nvmeMaxExtraSha256VerifyWorkers1022 ++ ";"
+    , "pub const NVME_MIN_PARALLEL_SHA256_CHUNKS_SSOT: usize = " ++ toString LeanSonic.Proofs.DiskRestoreSplitEquiv.nvmeMinParallelSha256Chunks1022 ++ ";"
     , ""
     , "/// Hardware CUDA `gridDim.y` / `gridDim.z` ceiling (`2^16 - 1 = 65,535`, Issue `#497`)."
     , "pub const CUDA_MAX_GRID_YZ: u32 = " ++ toString cudaMaxGridYZ ++ ";"
@@ -1142,7 +1157,8 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.specCurveKLowRustIr1007Fns ++
         LeanSonic.Proofs.specSamplingTopP1013Fns ++
         LeanSonic.Proofs.specSampling1020And1021Fns ++
-        LeanSonic.Proofs.specSampling1030Fns))
+        LeanSonic.Proofs.specSampling1030Fns ++
+        LeanSonic.Proofs.DiskRestoreSplitEquiv.nvmePrefixCache1022Fns))
   IO.FS.writeFile perfLawsJsonPath LeanSonic.Core.PerfBound.emitPerfLawsSsotJson
   IO.println s!"[leansonic-gen] Verified proofs OK -> emitted {rsPath}, {cuhPath}, {cfgRsPath}, {cfgMdPath}, {featRsPath}, {skuRsPath}, {niRsPath}, {archMdPath}, {emitKernelPath}, {lowIrRsPath}, and {perfLawsJsonPath}"
   return 0

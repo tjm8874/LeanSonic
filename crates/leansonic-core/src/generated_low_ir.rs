@@ -976,3 +976,115 @@ pub const fn tree_step_next_drafts_1021_ir(accepted_drafts: u64, accepted_slot_p
 pub const fn sampling_exact_keep_needs_tail_recheck_1030_ir(dropped_tail: u64, exact_keep: u64, approx_keep: u64) -> bool {
     (((0u64) < (dropped_tail)) && ((exact_keep) != (approx_keep)))
 }
+
+/// Exact #1022 volatile RAM-backed filesystem detector (tmpfs / ramfs).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nvme_is_volatile_ram_fs_type_1022_ir(f_type_bits: u64) -> bool {
+    (((f_type_bits) == (16914836u64)) || ((f_type_bits) == (2240043254u64)))
+}
+
+/// Exact #1022 fail-closed backing filesystem admission guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nvme_backing_fs_allowed_1022_ir(f_type_bits: u64, allow_volatile_fs: bool) -> bool {
+    (allow_volatile_fs || (!((((f_type_bits) == (16914836u64)) || ((f_type_bits) == (2240043254u64))))))
+}
+
+/// Exact #1022 saturated accounted disk bytes (total + queued + open_read).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nvme_accounted_disk_bytes_1022_ir(total_disk: u64, queued_write: u64, open_read: u64) -> u64 {
+    ((total_disk).saturating_add(queued_write)).saturating_add(open_read)
+}
+
+/// Exact #1022 overflow-free async disk budget admission check (iff total+queued+open_read+new_write <= disk_budget).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nvme_can_admit_new_write_1022_ir(total_disk: u64, queued_write: u64, open_read: u64, new_write: u64, disk_budget: u64) -> bool {
+    (((total_disk) <= (disk_budget)) && ({ let rem1: u64 = (disk_budget).saturating_sub(total_disk); (((queued_write) <= (rem1)) && ({ let rem2: u64 = (rem1).saturating_sub(queued_write); (((open_read) <= (rem2)) && ({ let rem3: u64 = (rem2).saturating_sub(open_read); ((new_write) <= (rem3)) })) })) }))
+}
+
+/// Exact #1022 RAM drain admission gate (required <= avail_ram + pending_release).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nvme_ram_gate_admits_after_writer_drain_1022_ir(avail_ram: u64, pending_release: u64, required: u64) -> bool {
+    ((required) <= ((avail_ram).saturating_add(pending_release)))
+}
+
+/// Exact #1022 staging buffer clamp into [4096, 32 MiB].
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nvme_clamp_evict_staging_bytes_1022_ir(requested: u64) -> u64 {
+    ({ let _a = ({ let _a = requested; let _b = 4096u64; if _a >= _b { _a } else { _b } }); let _b = 33554432u64; if _a <= _b { _a } else { _b } })
+}
+
+/// Exact #1022 SHA-256 verification thread clamp into [1, 4].
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nvme_clamp_verify_threads_1022_ir(requested: u64) -> u64 {
+    ({ let _a = ({ let _a = requested; let _b = 1u64; if _a >= _b { _a } else { _b } }); let _b = 4u64; if _a <= _b { _a } else { _b } })
+}
+
+/// Exact #1022 pipelined DirectSplitRead + 3-SHA-worker activation gate.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nvme_should_use_pipelined_restore_1022_ir(is_pipelined_mode: bool, verify_threads: u64, avail_cpus: u64, total_chunks: u64) -> bool {
+    (((is_pipelined_mode && ((3u64) < (verify_threads))) && ((3u64) < (avail_cpus))) && ((4u64) <= (total_chunks)))
+}
+
+/// Exact #1022 non-reentrant eviction start guard (state_tag != Evicting).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nvme_evict_state_can_start_1022_ir(state_tag: u64) -> bool {
+    ((state_tag) != (1u64))
+}
+
+/// Exact #1022 restore readiness guard (state_tag == Committed).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nvme_evict_state_can_restore_1022_ir(state_tag: u64) -> bool {
+    ((state_tag) == (2u64))
+}
+
+/// Exact #1022 streaming eviction cell-size validity guard (0 < cell_bytes <= staging_bytes).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nvme_evict_cell_bytes_valid_1022_ir(cell_bytes: u64, staging_bytes: u64) -> bool {
+    (((0u64) < (cell_bytes)) && ((cell_bytes) <= (staging_bytes)))
+}
+
+/// Exact #1022 LRU admission feasibility guard (0 < disk_budget && needed_bytes <= disk_budget).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nvme_lru_write_possible_1022_ir(needed_bytes: u64, disk_budget: u64) -> bool {
+    (((0u64) < (disk_budget)) && ((needed_bytes) <= (disk_budget)))
+}
+
+/// Exact #1022 active-transfer fail-closed guard for drop_superseded.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nvme_drop_superseded_allowed_1022_ir(open_read_retained: u64, queued_write: u64) -> bool {
+    (((open_read_retained) == (0u64)) && ((queued_write) == (0u64)))
+}
+
+/// Exact #1022 static contiguous SHA-256 chunk range length per worker.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nvme_partition_chunk_len_1022_ir(total_chunks: u64, workers: u64, worker_idx: u64) -> u64 {
+    (if ((workers) == (0u64)) { 0u64 } else { ((match (total_chunks).checked_div(workers) { Some(v) => v, None => 0u64 })).saturating_add((if ((worker_idx) < ((match (total_chunks).checked_rem(workers) { Some(v) => v, None => 0u64 }))) { 1u64 } else { 0u64 })) })
+}

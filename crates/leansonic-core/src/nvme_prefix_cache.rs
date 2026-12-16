@@ -24,28 +24,28 @@ use crate::sha256::{
 };
 
 /// Default token block granularity (`B = 1024` tokens) for `O(L / B)` block-hash chain indexing.
-pub const DEFAULT_BLOCK_TOKENS: usize = 1024;
+pub const DEFAULT_BLOCK_TOKENS: usize = crate::generated_spec::NVME_DEFAULT_BLOCK_TOKENS_SSOT;
 
 /// Content-addressed NVMe segment size (`1 MiB`).
-pub const SEGMENT_BYTES: usize = 1024 * 1024;
+pub const SEGMENT_BYTES: usize = crate::generated_spec::NVME_SEGMENT_BYTES_SSOT;
 
 /// Linux `statfs::f_type` magic for `tmpfs` (`TMPFS_MAGIC`; #683).
-pub const TMPFS_MAGIC: i64 = 0x0102_1994;
+pub const TMPFS_MAGIC: i64 = crate::generated_spec::NVME_TMPFS_MAGIC_SSOT;
 
 /// Linux `statfs::f_type` magic for `ramfs` (`RAMFS_MAGIC`; #683).
-pub const RAMFS_MAGIC: i64 = 0x8584_58f6;
+pub const RAMFS_MAGIC: i64 = crate::generated_spec::NVME_RAMFS_MAGIC_SSOT;
 
-/// Returns `true` when `f_type` identifies a volatile RAM-backed filesystem (`tmpfs` / `ramfs`; #683).
+/// Returns `true` when `f_type` identifies a volatile RAM-backed filesystem (`tmpfs` / `ramfs`; #683, #1022).
 #[inline]
 pub const fn is_volatile_ram_fs_type(f_type: i64) -> bool {
-    f_type == TMPFS_MAGIC || f_type == RAMFS_MAGIC
+    crate::generated_low_ir::nvme_is_volatile_ram_fs_type_1022_ir(f_type as u64)
 }
 
-/// Fail-closed validation of a backing filesystem `f_type` for `NvmePrefixCache` (#683).
+/// Fail-closed validation of a backing filesystem `f_type` for `NvmePrefixCache` (#683, #1022).
 /// Rejects `tmpfs` / `ramfs` unless `allow_volatile_fs == true` so container RAM is never
 /// silently double-consumed by disk-tier cache writes.
 pub fn validate_backing_fs_type(f_type: i64, allow_volatile_fs: bool) -> Result<(), String> {
-    if !allow_volatile_fs && is_volatile_ram_fs_type(f_type) {
+    if !crate::generated_low_ir::nvme_backing_fs_allowed_1022_ir(f_type as u64, allow_volatile_fs) {
         let kind = if f_type == TMPFS_MAGIC {
             "tmpfs"
         } else {
@@ -284,23 +284,32 @@ pub struct AsyncDiskBudgetState {
 
 impl AsyncDiskBudgetState {
     /// Total accounted disk footprint including committed segments, queued async writes,
-    /// and unlinked-but-still-open read handles (`basalt#2581`).
+    /// and unlinked-but-still-open read handles (`basalt#2581`, `#1022`).
     #[inline]
     pub const fn accounted_bytes(&self) -> usize {
-        self.total_disk_bytes
-            .saturating_add(self.queued_write_bytes)
-            .saturating_add(self.open_read_retained_bytes)
+        crate::generated_low_ir::nvme_accounted_disk_bytes_1022_ir(
+            self.total_disk_bytes as u64,
+            self.queued_write_bytes as u64,
+            self.open_read_retained_bytes as u64,
+        ) as usize
     }
 
-    /// Returns `true` iff admitting a new write of `new_write_bytes` keeps the full
-    /// accounted disk footprint within `disk_budget_bytes` (`basalt#2581`).
+    /// Returns `true` iff admitting a new write of `new_write_bytes` keeps the exact
+    /// mathematical sum `total + queued + open_read + new_write <= disk_budget_bytes`
+    /// without saturation wrap even when `disk_budget_bytes == usize::MAX` (`basalt#2581`, `#1022`).
     #[inline]
     pub const fn can_admit_new_write(&self, new_write_bytes: usize) -> bool {
-        self.accounted_bytes().saturating_add(new_write_bytes) <= self.disk_budget_bytes
+        crate::generated_low_ir::nvme_can_admit_new_write_1022_ir(
+            self.total_disk_bytes as u64,
+            self.queued_write_bytes as u64,
+            self.open_read_retained_bytes as u64,
+            new_write_bytes as u64,
+            self.disk_budget_bytes as u64,
+        )
     }
 }
 
-/// RAM admission gate helper for future asynchronous SSD eviction (`Strata#9664`, `#830`).
+/// RAM admission gate helper for future asynchronous SSD eviction (`Strata#9664`, `#830`, `#1022`).
 ///
 /// Before rejecting a snapshot on host RAM pressure, callers with an in-flight async SSD
 /// writer must account for (or drain until completion) `pending_writer_release_bytes`
@@ -311,7 +320,11 @@ pub const fn ram_gate_admits_after_writer_drain(
     pending_writer_release_bytes: usize,
     required_bytes: usize,
 ) -> bool {
-    avail_ram_bytes.saturating_add(pending_writer_release_bytes) >= required_bytes
+    crate::generated_low_ir::nvme_ram_gate_admits_after_writer_drain_1022_ir(
+        avail_ram_bytes as u64,
+        pending_writer_release_bytes as u64,
+        required_bytes as u64,
+    )
 }
 
 /// Content-addressed NVMe persistent prefix cache with 1 MiB deduplicated segments,
@@ -913,21 +926,34 @@ mod tests {
 // ============================================================================
 
 /// Default fixed staging buffer size (`16 MiB`, capped at `32 MiB`) for streaming Disk-Tier eviction.
-pub const DEFAULT_EVICT_STAGING_BYTES: usize = 16 * 1024 * 1024;
+pub const DEFAULT_EVICT_STAGING_BYTES: usize =
+    crate::generated_spec::NVME_DEFAULT_EVICT_STAGING_BYTES_SSOT;
 /// Maximum allowed staging buffer size (`32 MiB`, proven bounded in Lean 4).
-pub const MAX_EVICT_STAGING_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_EVICT_STAGING_BYTES: usize = crate::generated_spec::NVME_MAX_EVICT_STAGING_BYTES_SSOT;
 /// Default cooperative foreground-decode yield interval (`100 ms`).
-pub const DEFAULT_EVICT_YIELD_MS: u64 = 100;
+pub const DEFAULT_EVICT_YIELD_MS: u64 = crate::generated_spec::NVME_DEFAULT_EVICT_YIELD_MS_SSOT;
 
 const EVICT_MAGIC: &[u8; 8] = b"LSEVICT1";
 
-/// Non-reentrant lifecycle state for a Disk-Tier streaming session eviction (`#615`).
+/// Non-reentrant lifecycle state for a Disk-Tier streaming session eviction (`#615`, `#1022`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamingEvictState {
     Idle,
     Evicting,
     Committed,
     Aborted,
+}
+
+impl StreamingEvictState {
+    #[inline]
+    pub const fn tag(self) -> u64 {
+        match self {
+            Self::Idle => 0,
+            Self::Evicting => 1,
+            Self::Committed => 2,
+            Self::Aborted => 3,
+        }
+    }
 }
 
 /// Progress snapshot delivered to the foreground-decode yield callback (`#615`).
@@ -955,7 +981,8 @@ pub struct StreamingEvictReceipt {
 #[cfg(target_os = "linux")]
 fn evict_fadvise_dontneed(file: &fs::File, offset: u64, len: usize) {
     use std::os::unix::io::AsRawFd;
-    const POSIX_FADV_DONTNEED: core::ffi::c_int = 4;
+    const POSIX_FADV_DONTNEED: core::ffi::c_int =
+        crate::generated_spec::NVME_POSIX_FADV_DONTNEED_SSOT;
     extern "C" {
         fn posix_fadvise(
             fd: core::ffi::c_int,
@@ -1023,15 +1050,18 @@ pub enum DiskRestorePipelineMode {
     PipelinedRead1Sha3,
 }
 
-/// Maximum in-flight unhashed chunks queued between sequential reader and 3 SHA workers (`#910`).
-pub const MAX_PIPELINED_SHA256_IN_FLIGHT: usize = 6;
+/// Maximum in-flight unhashed chunks queued between sequential reader and 3 SHA workers (`#910`, `#1022`).
+pub const MAX_PIPELINED_SHA256_IN_FLIGHT: usize =
+    crate::generated_spec::NVME_MAX_PIPELINED_SHA256_IN_FLIGHT_SSOT;
 
-/// Maximum extra worker threads allowed process-wide for parallel disk-restore SHA-256 (`#878`).
+/// Maximum extra worker threads allowed process-wide for parallel disk-restore SHA-256 (`#878`, `#1022`).
 /// Total threads including the caller is at most `1 + MAX_EXTRA_SHA256_VERIFY_WORKERS = 4`.
-pub const MAX_EXTRA_SHA256_VERIFY_WORKERS: usize = 3;
+pub const MAX_EXTRA_SHA256_VERIFY_WORKERS: usize =
+    crate::generated_spec::NVME_MAX_EXTRA_SHA256_VERIFY_WORKERS_SSOT;
 
-/// Minimum chunk count to spawn parallel SHA-256 verification workers (`#878`).
-pub const MIN_PARALLEL_SHA256_CHUNKS: usize = 4;
+/// Minimum chunk count to spawn parallel SHA-256 verification workers (`#878`, `#1022`).
+pub const MIN_PARALLEL_SHA256_CHUNKS: usize =
+    crate::generated_spec::NVME_MIN_PARALLEL_SHA256_CHUNKS_SSOT;
 
 static ACTIVE_SHA256_VERIFY_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
@@ -1087,8 +1117,8 @@ impl Drop for Sha256WorkerPermit {
     }
 }
 
-/// Static contiguous chunk-range partitioning (`#878`): divides `total_chunks` into `workers`
-/// non-empty contiguous `[lo, hi)` ranges covering `0..total_chunks` without overlap or gap.
+/// Static contiguous chunk-range partitioning (`#878`, `#1022`): divides `total_chunks` into
+/// `workers` non-empty contiguous `[lo, hi)` ranges covering `0..total_chunks` without overlap or gap.
 #[inline]
 pub(crate) fn partition_sha256_chunk_ranges_878(
     total_chunks: usize,
@@ -1098,12 +1128,14 @@ pub(crate) fn partition_sha256_chunk_ranges_878(
         return Vec::new();
     }
     let w = workers.clamp(1, total_chunks);
-    let base = total_chunks / w;
-    let rem = total_chunks % w;
     let mut out = Vec::with_capacity(w);
     let mut cur = 0usize;
     for i in 0..w {
-        let len = base + usize::from(i < rem);
+        let len = crate::generated_low_ir::nvme_partition_chunk_len_1022_ir(
+            total_chunks as u64,
+            w as u64,
+            i as u64,
+        ) as usize;
         out.push((cur, cur + len));
         cur += len;
     }
@@ -1150,12 +1182,15 @@ impl StreamingDiskEvictor {
         check_backing_fs_not_volatile(&dir, allow_volatile_fs)?;
         fs::create_dir_all(&dir)
             .map_err(|e| format!("create streaming evict dir {}: {e}", dir.display()))?;
-        let cap = staging_bytes.clamp(4096, MAX_EVICT_STAGING_BYTES);
-        let default_verify_threads = std::env::var("LEANSONIC_DISK_SHA256_THREADS")
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .unwrap_or(1 + MAX_EXTRA_SHA256_VERIFY_WORKERS)
-            .clamp(1, 1 + MAX_EXTRA_SHA256_VERIFY_WORKERS);
+        let cap =
+            crate::generated_low_ir::nvme_clamp_evict_staging_bytes_1022_ir(staging_bytes as u64)
+                as usize;
+        let default_verify_threads = crate::generated_low_ir::nvme_clamp_verify_threads_1022_ir(
+            std::env::var("LEANSONIC_DISK_SHA256_THREADS")
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or((1 + MAX_EXTRA_SHA256_VERIFY_WORKERS) as u64),
+        ) as usize;
         Ok(Self {
             dir,
             staging_bytes: cap,
@@ -1183,7 +1218,8 @@ impl StreamingDiskEvictor {
 
     #[inline]
     pub fn set_sha256_verify_threads(&mut self, threads: usize) {
-        self.sha256_verify_threads = threads.clamp(1, 1 + MAX_EXTRA_SHA256_VERIFY_WORKERS);
+        self.sha256_verify_threads =
+            crate::generated_low_ir::nvme_clamp_verify_threads_1022_ir(threads as u64) as usize;
     }
 
     #[inline]
@@ -1236,7 +1272,7 @@ impl StreamingDiskEvictor {
 
     #[inline]
     pub fn can_restore(&self, session_id: u64) -> bool {
-        self.state(session_id) == StreamingEvictState::Committed
+        crate::generated_low_ir::nvme_evict_state_can_restore_1022_ir(self.state(session_id).tag())
     }
 
     fn final_path(&self, session_id: u64) -> PathBuf {
@@ -1259,10 +1295,15 @@ impl StreamingDiskEvictor {
         mut on_cell_freed: impl FnMut(usize),
         mut on_yield: impl FnMut(StreamingEvictProgress) -> Result<(), String>,
     ) -> Result<StreamingEvictReceipt, String> {
-        if self.state(session_id) == StreamingEvictState::Evicting {
+        if !crate::generated_low_ir::nvme_evict_state_can_start_1022_ir(
+            self.state(session_id).tag(),
+        ) {
             return Err(format!("session {session_id} is already evicting"));
         }
-        if cell_bytes == 0 || cell_bytes > self.staging_bytes {
+        if !crate::generated_low_ir::nvme_evict_cell_bytes_valid_1022_ir(
+            cell_bytes as u64,
+            self.staging_bytes as u64,
+        ) {
             return Err(format!(
                 "invalid cell_bytes {cell_bytes} for staging_bytes {}",
                 self.staging_bytes
@@ -1464,7 +1505,9 @@ impl StreamingDiskEvictor {
         mut read_chunk: impl FnMut(usize, &mut [u8]) -> Result<(), String>,
         mut on_yield: impl FnMut(StreamingEvictProgress) -> Result<(), String>,
     ) -> Result<StreamingEvictReceipt, String> {
-        if self.state(session_id) == StreamingEvictState::Evicting {
+        if !crate::generated_low_ir::nvme_evict_state_can_start_1022_ir(
+            self.state(session_id).tag(),
+        ) {
             return Err(format!("session {session_id} is already evicting"));
         }
         if total_bytes == 0 {
@@ -1861,10 +1904,12 @@ impl StreamingDiskEvictor {
         // scoped SHA-256 workers (plus 4-way tail drain after EOF) sharing the process-wide
         // `Sha256WorkerPermit` (3 extra workers). Falls back to post-read path if `< 3` permits
         // are available, `total_chunks < MIN_PARALLEL_SHA256_CHUNKS`, or `< 4` CPUs.
-        let try_pipeline = self.pipeline_mode == DiskRestorePipelineMode::PipelinedRead1Sha3
-            && self.sha256_verify_threads > MAX_EXTRA_SHA256_VERIFY_WORKERS
-            && avail_cpus > MAX_EXTRA_SHA256_VERIFY_WORKERS
-            && total_chunks >= MIN_PARALLEL_SHA256_CHUNKS;
+        let try_pipeline = crate::generated_low_ir::nvme_should_use_pipelined_restore_1022_ir(
+            self.pipeline_mode == DiskRestorePipelineMode::PipelinedRead1Sha3,
+            self.sha256_verify_threads as u64,
+            avail_cpus as u64,
+            total_chunks as u64,
+        );
 
         if try_pipeline {
             let permit = Sha256WorkerPermit::try_acquire(MAX_EXTRA_SHA256_VERIFY_WORKERS);
@@ -2435,7 +2480,10 @@ impl StreamingDiskParkStore {
 
     /// Evicts oldest committed entries until `budget.can_admit_new_write(needed_bytes)` is satisfied.
     fn evict_lru_for_write(&mut self, needed_bytes: usize) -> bool {
-        if self.budget.disk_budget_bytes == 0 || needed_bytes > self.budget.disk_budget_bytes {
+        if !crate::generated_low_ir::nvme_lru_write_possible_1022_ir(
+            needed_bytes as u64,
+            self.budget.disk_budget_bytes as u64,
+        ) {
             return false;
         }
         while !self.budget.can_admit_new_write(needed_bytes) {
@@ -2468,7 +2516,10 @@ impl StreamingDiskParkStore {
         incoming_tokens: &[u32],
         incoming_checkpoints: &[usize],
     ) -> usize {
-        if self.budget.open_read_retained_bytes > 0 || self.budget.queued_write_bytes > 0 {
+        if !crate::generated_low_ir::nvme_drop_superseded_allowed_1022_ir(
+            self.budget.open_read_retained_bytes as u64,
+            self.budget.queued_write_bytes as u64,
+        ) {
             return 0;
         }
         let mut dropped = 0usize;
@@ -2855,6 +2906,121 @@ mod streaming_evict_tests {
         assert!(!ram_gate_admits_after_writer_drain(400, 0, 500));
         assert!(ram_gate_admits_after_writer_drain(400, 150, 500));
         assert!(!ram_gate_admits_after_writer_drain(400, 99, 500));
+    }
+
+    #[test]
+    fn red_green_1022_disk_budget_overflow_four_boundary_cases() {
+        use crate::generated_low_ir::{
+            nvme_backing_fs_allowed_1022_ir, nvme_can_admit_new_write_1022_ir,
+            nvme_clamp_evict_staging_bytes_1022_ir, nvme_clamp_verify_threads_1022_ir,
+            nvme_drop_superseded_allowed_1022_ir, nvme_evict_cell_bytes_valid_1022_ir,
+            nvme_evict_state_can_restore_1022_ir, nvme_evict_state_can_start_1022_ir,
+            nvme_is_volatile_ram_fs_type_1022_ir, nvme_lru_write_possible_1022_ir,
+            nvme_ram_gate_admits_after_writer_drain_1022_ir,
+            nvme_should_use_pipelined_restore_1022_ir,
+        };
+
+        let m = usize::MAX;
+        let cases: [(usize, usize, usize, usize, bool); 4] = [
+            (m - 1, 0, 0, 1, true),
+            (m, 0, 0, 1, false),
+            (m, 1, 0, 0, false),
+            (m - 1, 1, 1, 0, false),
+        ];
+        for (total, queued, open_read, new_write, want) in cases {
+            let s = AsyncDiskBudgetState {
+                total_disk_bytes: total,
+                queued_write_bytes: queued,
+                open_read_retained_bytes: open_read,
+                disk_budget_bytes: m,
+            };
+            let oracle_checked = total
+                .checked_add(queued)
+                .and_then(|v| v.checked_add(open_read))
+                .and_then(|v| v.checked_add(new_write))
+                .is_some_and(|sum| sum <= m);
+            assert_eq!(oracle_checked, want);
+            assert_eq!(
+                s.can_admit_new_write(new_write),
+                want,
+                "case ({total}, {queued}, {open_read}, {new_write}) at budget=usize::MAX"
+            );
+            assert_eq!(
+                nvme_can_admit_new_write_1022_ir(
+                    total as u64,
+                    queued as u64,
+                    open_read as u64,
+                    new_write as u64,
+                    m as u64,
+                ),
+                want
+            );
+        }
+
+        // Additional differential boundary checks across all #1022 LowRustIR guards & SSOT constants:
+        assert_eq!(DEFAULT_BLOCK_TOKENS, 1024);
+        assert_eq!(SEGMENT_BYTES, 1024 * 1024);
+        assert_eq!(DEFAULT_EVICT_STAGING_BYTES, 16 * 1024 * 1024);
+        assert_eq!(MAX_EVICT_STAGING_BYTES, 32 * 1024 * 1024);
+        assert_eq!(DEFAULT_EVICT_YIELD_MS, 100);
+        assert_eq!(MAX_PIPELINED_SHA256_IN_FLIGHT, 6);
+        assert_eq!(MAX_EXTRA_SHA256_VERIFY_WORKERS, 3);
+        assert_eq!(MIN_PARALLEL_SHA256_CHUNKS, 4);
+
+        // Volatile FS fail-closed parity
+        assert!(nvme_is_volatile_ram_fs_type_1022_ir(TMPFS_MAGIC as u64));
+        assert!(nvme_is_volatile_ram_fs_type_1022_ir(RAMFS_MAGIC as u64));
+        assert!(!nvme_backing_fs_allowed_1022_ir(TMPFS_MAGIC as u64, false));
+        assert!(!nvme_backing_fs_allowed_1022_ir(RAMFS_MAGIC as u64, false));
+        assert!(nvme_backing_fs_allowed_1022_ir(TMPFS_MAGIC as u64, true));
+        assert!(nvme_backing_fs_allowed_1022_ir(0xEF53, false));
+
+        // RAM drain gate u64::MAX saturation parity
+        assert!(nvme_ram_gate_admits_after_writer_drain_1022_ir(
+            u64::MAX,
+            1,
+            u64::MAX
+        ));
+        assert!(!nvme_ram_gate_admits_after_writer_drain_1022_ir(
+            u64::MAX - 2,
+            1,
+            u64::MAX
+        ));
+
+        // Staging clamp, thread clamp, pipelined restore gate, lifecycle & active-transfer guards
+        assert_eq!(nvme_clamp_evict_staging_bytes_1022_ir(0), 4096);
+        assert_eq!(
+            nvme_clamp_evict_staging_bytes_1022_ir(u64::MAX),
+            MAX_EVICT_STAGING_BYTES as u64
+        );
+        assert_eq!(nvme_clamp_verify_threads_1022_ir(0), 1);
+        assert_eq!(nvme_clamp_verify_threads_1022_ir(99), 4);
+        assert!(nvme_should_use_pipelined_restore_1022_ir(true, 4, 4, 4));
+        assert!(!nvme_should_use_pipelined_restore_1022_ir(false, 4, 4, 4));
+        assert!(!nvme_should_use_pipelined_restore_1022_ir(true, 3, 4, 4));
+        assert!(!nvme_should_use_pipelined_restore_1022_ir(true, 4, 3, 4));
+        assert!(!nvme_should_use_pipelined_restore_1022_ir(true, 4, 4, 3));
+        assert!(!nvme_evict_state_can_start_1022_ir(
+            StreamingEvictState::Evicting.tag()
+        ));
+        assert!(nvme_evict_state_can_start_1022_ir(
+            StreamingEvictState::Idle.tag()
+        ));
+        assert!(nvme_evict_state_can_restore_1022_ir(
+            StreamingEvictState::Committed.tag()
+        ));
+        assert!(!nvme_evict_state_can_restore_1022_ir(
+            StreamingEvictState::Aborted.tag()
+        ));
+        assert!(!nvme_evict_cell_bytes_valid_1022_ir(0, 4096));
+        assert!(nvme_evict_cell_bytes_valid_1022_ir(4096, 4096));
+        assert!(!nvme_evict_cell_bytes_valid_1022_ir(4097, 4096));
+        assert!(!nvme_lru_write_possible_1022_ir(1, 0));
+        assert!(nvme_lru_write_possible_1022_ir(1024, 1024));
+        assert!(!nvme_lru_write_possible_1022_ir(1025, 1024));
+        assert!(nvme_drop_superseded_allowed_1022_ir(0, 0));
+        assert!(!nvme_drop_superseded_allowed_1022_ir(1, 0));
+        assert!(!nvme_drop_superseded_allowed_1022_ir(0, 1));
     }
 
     #[test]
