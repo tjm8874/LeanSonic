@@ -1596,7 +1596,8 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_bf16_gemv_small(
 
 // 3. 4-Stream Hyper-Connection RMSNorm (+ optional branch residual add + optional fused `Q8_128` quant).
 // Grid: `(4, B)` (1 CTA per stream `s in 0..3`), Block: `256` (`8` warps x `2` `Q8_128` blocks/warp = `2048` floats).
-extern "C" __global__ void __launch_bounds__(256, 4) q4_hc_norm4(
+template<bool Join>
+__device__ __forceinline__ void q4_hc_norm4_impl(
     float* hc_state,                       // [B, 4, 2048]
     const float* branch,                   // [B, 2048] or nullptr
     const float* inj_weights,              // [B, 4] or nullptr
@@ -1604,7 +1605,9 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_hc_norm4(
     float* __restrict__ hc_normed,         // [B, 4, 2048]
     int zero_centered,
     int32_t* __restrict__ xq_out,          // Optional `[B, 2048]` (`64 x 32` packed int8x4) or nullptr
-    float* __restrict__ xsc_out) {         // Optional `[B, 64]` scales or nullptr
+    float* __restrict__ xsc_out,           // Optional [B, 64] scales or nullptr
+    const float* shared,
+    const float* gate) {
     const int s = blockIdx.x;
     const size_t t = blockIdx.y;
     const int tid = threadIdx.x;
@@ -1627,8 +1630,22 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_hc_norm4(
         v4_0 = reinterpret_cast<const float4*>(st)[warp * 64 + lane];
         v4_1 = reinterpret_cast<const float4*>(st)[warp * 64 + 32 + lane];
         q4_pdl_wait();
-        const float4 b4_0 = reinterpret_cast<const float4*>(br)[warp * 64 + lane];
-        const float4 b4_1 = reinterpret_cast<const float4*>(br)[warp * 64 + 32 + lane];
+        float4 b4_0 = reinterpret_cast<const float4*>(br)[warp * 64 + lane];
+        float4 b4_1 = reinterpret_cast<const float4*>(br)[warp * 64 + 32 + lane];
+        // Keep the FP32 shared-expert join before the HC injection FMA.
+        if constexpr (Join) {
+            const float sg = sigmoid_f32(gate[t]);
+            const float4 sh0 = reinterpret_cast<const float4*>(shared + t * kQ4D)[warp * 64 + lane];
+            const float4 sh1 = reinterpret_cast<const float4*>(shared + t * kQ4D)[warp * 64 + 32 + lane];
+            b4_0.x = fmaf(sg, sh0.x, b4_0.x);
+            b4_0.y = fmaf(sg, sh0.y, b4_0.y);
+            b4_0.z = fmaf(sg, sh0.z, b4_0.z);
+            b4_0.w = fmaf(sg, sh0.w, b4_0.w);
+            b4_1.x = fmaf(sg, sh1.x, b4_1.x);
+            b4_1.y = fmaf(sg, sh1.y, b4_1.y);
+            b4_1.z = fmaf(sg, sh1.z, b4_1.z);
+            b4_1.w = fmaf(sg, sh1.w, b4_1.w);
+        }
         v4_0.x = fmaf(w_inj, b4_0.x, v4_0.x);
         v4_0.y = fmaf(w_inj, b4_0.y, v4_0.y);
         v4_0.z = fmaf(w_inj, b4_0.z, v4_0.z);
@@ -1704,6 +1721,34 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_hc_norm4(
     };
     norm_and_quant128(0, v4_0, g2_0);
     norm_and_quant128(1, v4_1, g2_1);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4) q4_hc_norm4(
+    float* hc_state,                       // [B, 4, 2048]
+    const float* branch,                   // [B, 2048] or nullptr
+    const float* inj_weights,              // [B, 4] or nullptr
+    const uint16_t* __restrict__ gamma,    // [4, 2048] BF16
+    float* __restrict__ hc_normed,         // [B, 4, 2048]
+    int zero_centered,
+    int32_t* __restrict__ xq_out,          // Optional `[B, 2048]` (`64 x 32` packed int8x4) or nullptr
+    float* __restrict__ xsc_out) {
+    q4_hc_norm4_impl<false>(hc_state, branch, inj_weights, gamma, hc_normed, zero_centered, xq_out, xsc_out,
+                             nullptr, nullptr);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4) q4_hc_norm4_join(
+    float* hc_state,                       // [B, 4, 2048]
+    const float* branch,                   // [B, 2048] or nullptr
+    const float* inj_weights,              // [B, 4] or nullptr
+    const uint16_t* __restrict__ gamma,    // [4, 2048] BF16
+    float* __restrict__ hc_normed,         // [B, 4, 2048]
+    int zero_centered,
+    int32_t* __restrict__ xq_out,          // Optional `[B, 2048]` (`64 x 32` packed int8x4) or nullptr
+    float* __restrict__ xsc_out,
+    const float* shared,
+    const float* gate) {
+    q4_hc_norm4_impl<true>(hc_state, branch, inj_weights, gamma, hc_normed, zero_centered, xq_out, xsc_out,
+                             shared, gate);
 }
 
 // 4. Mix 4 HC streams into `[2048]` block input: `out[d] = 0.25 * sum_s sig_up[s,d] * hc_normed[s,d]`.
@@ -2812,6 +2857,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_qsa_attn_decode(
 // Loads each K/V token ONCE for 2 adjacent verify queries `(q0, q1)` of the same slot
 // (`2x` fewer KV DRAM/L2 reads & `2x` fewer E2M1/INT8 dequant instructions, `STACK: 0`, `LOCAL: 0`).
 // Exact causal mask: `q0` attends to `t < seq_len0`, `q1` attends to `t < seq_len1` (`seq_len0 <= seq_len1`).
+template<bool Tile>
 __device__ __forceinline__ void q4_qsa_attn_decode_dense_2q_body(
     const float* q0_4096,
     const float* q1_4096,
@@ -2860,14 +2906,27 @@ __device__ __forceinline__ void q4_qsa_attn_decode_dense_2q_body(
     }
 
     float qv0[8], qv1[8], acc0[8], acc1[8];
-    const float* qp0 = q0_4096 + hq * 256;
-    const float* qp1 = q1_4096 + hq * 256;
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        qv0[i] = qp0[lane * 8 + i];
-        qv1[i] = qp1[lane * 8 + i];
-        acc0[i] = 0.0f;
-        acc1[i] = 0.0f;
+    if constexpr (Tile) {
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int x = hq * 256 + lane * 8 + 4 * p;
+            const float4 u = reinterpret_cast<const float4*>(q0_4096 + x)[0];
+            const float4 v = reinterpret_cast<const float4*>(q1_4096 + x)[0];
+            qv0[4 * p] = u.x; qv0[4 * p + 1] = u.y; qv0[4 * p + 2] = u.z; qv0[4 * p + 3] = u.w;
+            qv1[4 * p] = v.x; qv1[4 * p + 1] = v.y; qv1[4 * p + 2] = v.z; qv1[4 * p + 3] = v.w;
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) acc0[i] = acc1[i] = 0.0f;
+    } else {
+        const float* qp0 = q0_4096 + hq * 256;
+        const float* qp1 = q1_4096 + hq * 256;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            qv0[i] = qp0[lane * 8 + i];
+            qv1[i] = qp1[lane * 8 + i];
+            acc0[i] = 0.0f;
+            acc1[i] = 0.0f;
+        }
     }
 
     float m0 = -__int_as_float(0x7f800000), l0 = 0.0f;
@@ -2989,12 +3048,33 @@ __device__ __forceinline__ void q4_qsa_attn_decode_dense_2q_body(
             m1 = mn1;
         }
     } else {
+        // Short INT8 splits have at most 16 rows. Share each KV row across
+        // all eight query warps, leaving the recurrence below in token order.
+        struct KvTile {
+            uint2 keys[16][32], values[16][32];
+            float2 factors[16];
+        };
+        KvTile* tile = nullptr;
+        if constexpr (Tile) {
+            __shared__ KvTile storage;
+            tile = &storage;
+            for (int z = warp; z < i_end1 - i_beg; z += 8) {
+                const size_t row = static_cast<size_t>(i_beg + z) * kQ4QsaNKV + hkv;
+                tile->keys[z][lane] = reinterpret_cast<const uint2*>(k_cache)[row * 32 + lane];
+                tile->values[z][lane] = reinterpret_cast<const uint2*>(v_cache)[row * 32 + lane];
+                if (lane == 0) {
+                    tile->factors[z] = make_float2(f16_to_f32(k_scales[row]), f16_to_f32(v_scales[row]));
+                }
+            }
+            __syncthreads();
+        }
         for (int t = i_beg; t < i_end1; ++t) {
             const size_t hs = static_cast<size_t>(t) * kQ4QsaNKV + hkv;
-            const float ks = f16_to_f32(k_scales[hs]);
-            const float vs = f16_to_f32(v_scales[hs]);
-            const uint2 kw2 = reinterpret_cast<const uint2*>(k_cache)[hs * 32u + lane];
-            const uint2 vw2 = reinterpret_cast<const uint2*>(v_cache)[hs * 32u + lane];
+            const int z = t - i_beg;
+            const float ks = Tile ? tile->factors[z].x : f16_to_f32(k_scales[hs]);
+            const float vs = Tile ? tile->factors[z].y : f16_to_f32(v_scales[hs]);
+            const uint2 kw2 = Tile ? tile->keys[z][lane] : reinterpret_cast<const uint2*>(k_cache)[hs * 32u + lane];
+            const uint2 vw2 = Tile ? tile->values[z][lane] : reinterpret_cast<const uint2*>(v_cache)[hs * 32u + lane];
             const float kf[8] = {
                 static_cast<float>(static_cast<int8_t>(kw2.x & 0xFFu)) * ks,
                 static_cast<float>(static_cast<int8_t>((kw2.x >> 8) & 0xFFu)) * ks,
@@ -3060,10 +3140,21 @@ __device__ __forceinline__ void q4_qsa_attn_decode_dense_2q_body(
 
     float* dst0 = split_out0 + (static_cast<size_t>(sp) * kQ4QsaNQ + hq) * 256;
     float* dst1 = split_out1 + (static_cast<size_t>(sp) * kQ4QsaNQ + hq) * 256;
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        dst0[lane * 8 + i] = acc0[i];
-        dst1[lane * 8 + i] = acc1[i];
+    if constexpr (Tile) {
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int i = p * 4;
+            reinterpret_cast<float4*>(dst0)[2 * lane + p] =
+                make_float4(acc0[i], acc0[i + 1], acc0[i + 2], acc0[i + 3]);
+            reinterpret_cast<float4*>(dst1)[2 * lane + p] =
+                make_float4(acc1[i], acc1[i + 1], acc1[i + 2], acc1[i + 3]);
+        }
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            dst0[lane * 8 + i] = acc0[i];
+            dst1[lane * 8 + i] = acc1[i];
+        }
     }
     if (lane == 0) {
         split_ml0[(sp * kQ4QsaNQ + hq) * 2 + 0] = m0;
@@ -3073,7 +3164,8 @@ __device__ __forceinline__ void q4_qsa_attn_decode_dense_2q_body(
     }
 }
 
-extern "C" __global__ void __launch_bounds__(256, 2) q4_qsa_attn_verify_dense_2q(
+template<bool Tile>
+__device__ __forceinline__ void q4_qsa_attn_verify_dense_2q_impl(
     const float* q_4096,
     const void* k_cache,
     const void* v_cache,
@@ -3092,8 +3184,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_qsa_attn_verify_dense_2q
     const int tree_mode = step_meta[36];
     const int skip0 = (base_pos + static_cast<int>(bt0)) - pos0;
     const int skip1 = (base_pos + static_cast<int>(bt1)) - pos1;
-    if (tree_mode == 0 && skip0 == 0 && skip1 == 0) {
-        q4_qsa_attn_decode_dense_2q_body(
+    if (tree_mode == 0 && skip0 == 0 && skip1 == 0 && (!Tile || pos1 < 16 * kQ4QsaSplits)) {
+        q4_qsa_attn_decode_dense_2q_body<Tile>(
             q_4096 + bt0 * 4096u,
             q_4096 + bt1 * 4096u,
             k_cache, v_cache, k_scales, v_scales,
@@ -3124,6 +3216,36 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_qsa_attn_verify_dense_2q
             (tree_mode != 0) ? static_cast<uint32_t>(step_meta[69 + bt1]) : 0u);
     }
     q4_pdl_trigger();
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) q4_qsa_attn_verify_dense_2q(
+    const float* q_4096,
+    const void* k_cache,
+    const void* v_cache,
+    const uint16_t* k_scales,
+    const uint16_t* v_scales,
+    float* __restrict__ split_out,
+    float* __restrict__ split_ml,
+    const int* step_meta,
+    int kv_int8) {
+    q4_qsa_attn_verify_dense_2q_impl<false>(q_4096, k_cache, v_cache, k_scales, v_scales,
+                                            split_out, split_ml, step_meta, kv_int8);
+}
+
+// Dispatched only for plain INT8 KV. Tree and long-context rows use the single-query body.
+
+extern "C" __global__ void __launch_bounds__(256, 3) q4_front_short(
+    const float* q_4096,
+    const void* k_cache,
+    const void* v_cache,
+    const uint16_t* k_scales,
+    const uint16_t* v_scales,
+    float* __restrict__ split_out,
+    float* __restrict__ split_ml,
+    const int* step_meta,
+    int /*kv_int8*/) {
+    q4_qsa_attn_verify_dense_2q_impl<true>(q_4096, k_cache, v_cache, k_scales, v_scales,
+                                            split_out, split_ml, step_meta, 1);
 }
 
 extern "C" __global__ void __launch_bounds__(256, 4) q4_ms_qsa_attn_decode(

@@ -1243,98 +1243,42 @@ impl Qwen4GpuEngine {
                         p, pf_hc, lp_anchor, lp_m_prev, lp_cat, lp_s_hat, lp_rms_a, lp_mid128, b,
                     )?;
                 }
-                {
-                    let _nvtx_hc = crate::nvtx_range!("Qwen4::Prefill::L{:02}::HC_Attn", l);
-                    let (br_ptr, md_ptr, so_ptr, sg_ptr) = if prev_moe_fused {
+                let fold_here = has_prev_branch && self.layers[l].ple.is_some();
+                if fold_here {
+                    let (br, md, so, sg) = if prev_moe_fused {
                         (0, pf_moe_down_out, pf_sh_out, pf_sh_gate)
-                    } else if has_prev_branch {
+                    } else {
                         (pf_branch, 0, 0, 0)
-                    } else {
-                        (0, 0, 0, 0)
                     };
-                    let ij_ptr = if has_prev_branch { pf_hc_inj } else { 0 };
-                    let attn_x_qfmt = if let Some(w8) = &self.pf_layer_w8[l] {
-                        if w8.is_fp8 {
-                            3
-                        } else {
-                            0
-                        }
+                    let nv = md != 0
+                        && self.use_mxf4_moe_prefill
+                        && matches!(self.layers[0].moe, MoeWeightsGpu::Nvfp4 { .. });
+                    let flist = md != 0
+                        && !loop_on
+                        && matches!(self.layers[0].moe, MoeWeightsGpu::Flist { .. });
+                    let md_flags = if b >= 32 {
+                        pf_hc_bq_md_flags(nv, flist, loop_on)
+                    } else if nv {
+                        0x100
                     } else {
-                        match &self.layers[l].attn {
-                            AttnLayerGpu::Gdn {
-                                in_proj_qkv: DenseWeight::BlockQuant(bq),
-                                ..
-                            }
-                            | AttnLayerGpu::Qsa {
-                                q_proj: DenseWeight::BlockQuant(bq),
-                                ..
-                            } => {
-                                if bq.fmt == dense_quant::Q4DenseFmt::Fp8 {
-                                    3
-                                } else {
-                                    0
-                                }
-                            }
-                            AttnLayerGpu::Gdn {
-                                in_proj_qkv: DenseWeight::Q8 { .. },
-                                ..
-                            }
-                            | AttnLayerGpu::Qsa {
-                                q_proj: DenseWeight::Q8 { .. },
-                                ..
-                            } => 0,
-                            _ => -1,
-                        }
+                        0
                     };
-                    let df2_taps_attn = p == 0 && self.dflash2.is_some() && df2_tail.is_some();
-                    let (need_attn_x_f32, need_attn_x_bf16) = if b >= 32 {
-                        if let Some(w8) = &self.pf_layer_w8[l] {
-                            match &self.layers[l].attn {
-                                AttnLayerGpu::Gdn { .. } => (df2_taps_attn, true),
-                                AttnLayerGpu::Qsa { index_qk_proj, .. } => (
-                                    df2_taps_attn
-                                        || (index_qk_proj.is_some() && w8.attn_in_n.3 == 0),
-                                    false,
-                                ),
-                            }
-                        } else {
-                            (true, true)
-                        }
+                    let shared_fmt = if b >= 32 && prev_moe_fused && prev_sh_out_bf16 {
+                        0x200
                     } else {
-                        (true, true)
+                        0
                     };
-                    run_pf_hc(
-                        self,
-                        &self.layers[l].attn_hc,
-                        self.pf_layer_w8[l]
-                            .as_ref()
-                            .and_then(|w| w.attn_hc.as_ref().map(|h| (w.is_fp8, h))),
-                        br_ptr,
-                        md_ptr,
-                        so_ptr,
-                        sg_ptr,
-                        ij_ptr,
-                        attn_x_qfmt,
-                        need_attn_x_f32,
-                        need_attn_x_bf16,
-                        prev_moe_fused && prev_sh_out_bf16,
+                    self.fold_before_ple(
+                        pf_hc,
+                        br,
+                        md,
+                        so,
+                        sg,
+                        pf_hc_inj,
+                        pf_hc_flag | md_flags | shared_fmt,
+                        b_i32,
                     )?;
-                    if p == 0 {
-                        if let (Some(df2), Some((src_r0, cap_rows))) = (&self.dflash2, df2_tail) {
-                            df2.maybe_record_layer_tap_mode(
-                                l,
-                                false,
-                                pf_hc,
-                                pf_hc_norm,
-                                pf_x,
-                                src_r0,
-                                cap_rows,
-                                pf_hc_bf16_mode,
-                            )?;
-                        }
-                    }
                 }
-
                 // Layer 1 PLE/Engram 2D token-parallel injection (0 WAR race, 45x faster!)
                 if let Some(ple) = &self.layers[l].ple {
                     let _nvtx_ple = crate::nvtx_range!("Qwen4::Prefill::L{:02}::Engram_PLE", l);
@@ -1366,7 +1310,7 @@ impl Qwen4GpuEngine {
                         }
                         chunk0_ple_uploaded = true;
                     }
-                    // Stage `pf_ple_emb` BF16 into dead `pf_qkv` so `pf_x_bf16` (`== pf_x`) stays intact!
+                    // Stage PLE before the attention input is materialized.
                     if b >= 32 {
                         let mut src = pf_ple_emb;
                         let mut dst = pf_qkv;
@@ -1502,6 +1446,104 @@ impl Qwen4GpuEngine {
                                 (&mut bb as *mut i32).cast(),
                             ];
                             self.launch(self.fns.pf_ple_conv_commit, 32, 1, 256, &mut a3)?;
+                        }
+                    }
+                }
+
+                {
+                    let _nvtx_hc = crate::nvtx_range!("Qwen4::Prefill::L{:02}::HC_Attn", l);
+                    let (br_ptr, md_ptr, so_ptr, sg_ptr) = if fold_here {
+                        (0, 0, 0, 0)
+                    } else if prev_moe_fused {
+                        (0, pf_moe_down_out, pf_sh_out, pf_sh_gate)
+                    } else if has_prev_branch {
+                        (pf_branch, 0, 0, 0)
+                    } else {
+                        (0, 0, 0, 0)
+                    };
+                    let ij_ptr = if has_prev_branch && !fold_here {
+                        pf_hc_inj
+                    } else {
+                        0
+                    };
+                    let attn_x_qfmt = if let Some(w8) = &self.pf_layer_w8[l] {
+                        if w8.is_fp8 {
+                            3
+                        } else {
+                            0
+                        }
+                    } else {
+                        match &self.layers[l].attn {
+                            AttnLayerGpu::Gdn {
+                                in_proj_qkv: DenseWeight::BlockQuant(bq),
+                                ..
+                            }
+                            | AttnLayerGpu::Qsa {
+                                q_proj: DenseWeight::BlockQuant(bq),
+                                ..
+                            } => {
+                                if bq.fmt == dense_quant::Q4DenseFmt::Fp8 {
+                                    3
+                                } else {
+                                    0
+                                }
+                            }
+                            AttnLayerGpu::Gdn {
+                                in_proj_qkv: DenseWeight::Q8 { .. },
+                                ..
+                            }
+                            | AttnLayerGpu::Qsa {
+                                q_proj: DenseWeight::Q8 { .. },
+                                ..
+                            } => 0,
+                            _ => -1,
+                        }
+                    };
+                    let df2_taps_attn = p == 0 && self.dflash2.is_some() && df2_tail.is_some();
+                    let (need_attn_x_f32, need_attn_x_bf16) = if b >= 32 {
+                        if let Some(w8) = &self.pf_layer_w8[l] {
+                            match &self.layers[l].attn {
+                                AttnLayerGpu::Gdn { .. } => (df2_taps_attn, true),
+                                AttnLayerGpu::Qsa { index_qk_proj, .. } => (
+                                    df2_taps_attn
+                                        || (index_qk_proj.is_some() && w8.attn_in_n.3 == 0),
+                                    false,
+                                ),
+                            }
+                        } else {
+                            (true, true)
+                        }
+                    } else {
+                        (true, true)
+                    };
+                    run_pf_hc(
+                        self,
+                        &self.layers[l].attn_hc,
+                        self.pf_layer_w8[l]
+                            .as_ref()
+                            .and_then(|w| w.attn_hc.as_ref().map(|h| (w.is_fp8, h))),
+                        br_ptr,
+                        md_ptr,
+                        so_ptr,
+                        sg_ptr,
+                        ij_ptr,
+                        attn_x_qfmt,
+                        need_attn_x_f32,
+                        need_attn_x_bf16,
+                        prev_moe_fused && prev_sh_out_bf16,
+                    )?;
+                    if p == 0 {
+                        if let (Some(df2), Some((src_r0, cap_rows))) = (&self.dflash2, df2_tail) {
+                            df2.maybe_record_layer_tap_mode(
+                                l,
+                                false,
+                                pf_hc,
+                                pf_hc_norm,
+                                pf_x,
+                                src_r0,
+                                cap_rows,
+                                pf_hc_bf16_mode,
+                            )?;
                         }
                     }
                 }

@@ -286,36 +286,19 @@ impl Qwen4GpuEngine {
                 )?;
             }
 
-            // Attention HC norm (folding previous layer's MoE branch if l > 0)
-            {
-                let _nvtx_hc = crate::nvtx_range!("Qwen4::Decode::L{:02}::HC_Attn", l);
-                let br_ptr = if has_prev_branch {
-                    self.d_branch.ptr
-                } else {
-                    0
-                };
-                let ij_ptr = if has_prev_branch {
-                    self.d_hc_inj.ptr
-                } else {
-                    0
-                };
-                self.run_hc_norm(&self.layers[l].attn_hc, br_ptr, ij_ptr)?;
-                self.run_hc_mix(&self.layers[l].attn_hc)?;
-                if p == 0 {
-                    if let Some(df2) = &self.dflash2 {
-                        df2.maybe_record_layer_tap(
-                            l,
-                            false,
-                            self.d_hc.ptr,
-                            self.d_hc_norm.ptr,
-                            self.d_x.ptr,
-                            0,
-                            1,
-                        )?;
-                    }
-                }
+            let fold_here = has_prev_branch && self.layers[l].ple.is_some();
+            if fold_here {
+                self.fold_before_ple(
+                    self.d_hc.ptr,
+                    self.d_branch.ptr,
+                    0,
+                    0,
+                    0,
+                    self.d_hc_inj.ptr,
+                    0,
+                    1,
+                )?;
             }
-
             // Layer 1 PLE/Engram injection right before attention
             if let Some(ple) = &self.layers[l].ple {
                 let _nvtx_ple = crate::nvtx_range!("Qwen4::Decode::L{:02}::Engram_PLE", l);
@@ -358,6 +341,36 @@ impl Qwen4GpuEngine {
                     (&mut zc as *mut i32).cast(),
                 ];
                 self.launch(self.fns.ple_gate_conv, 4, 1, 256, &mut args)?;
+            }
+
+            // Attention HC norm (folding previous layer's MoE branch if l > 0)
+            {
+                let _nvtx_hc = crate::nvtx_range!("Qwen4::Decode::L{:02}::HC_Attn", l);
+                let br_ptr = if has_prev_branch && !fold_here {
+                    self.d_branch.ptr
+                } else {
+                    0
+                };
+                let ij_ptr = if has_prev_branch && !fold_here {
+                    self.d_hc_inj.ptr
+                } else {
+                    0
+                };
+                self.run_hc_norm(&self.layers[l].attn_hc, br_ptr, ij_ptr)?;
+                self.run_hc_mix(&self.layers[l].attn_hc)?;
+                if p == 0 {
+                    if let Some(df2) = &self.dflash2 {
+                        df2.maybe_record_layer_tap(
+                            l,
+                            false,
+                            self.d_hc.ptr,
+                            self.d_hc_norm.ptr,
+                            self.d_x.ptr,
+                            0,
+                            1,
+                        )?;
+                    }
+                }
             }
 
             self.step_attn_layer_decode(l, p)?;

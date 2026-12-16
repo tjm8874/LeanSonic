@@ -208,6 +208,17 @@ struct Q4Kernels {
     // Phase 5 (v2.5.3) Native ModelOpt NVFP4 MoE kernels
     moe_nvfp4_up_swiglu: VerifiedCuFunction,
     moe_nvfp4_down_reduce: VerifiedCuFunction,
+    reuse_plan: VerifiedCuFunction,
+    reuse_pair: VerifiedCuFunction,
+    reuse_shared: VerifiedCuFunction,
+    down_fix6occ: VerifiedCuFunction,
+    down_ordered: VerifiedCuFunction,
+    hc_norm4_join: VerifiedCuFunction,
+    front_short: VerifiedCuFunction,
+    front_gdn: VerifiedCuFunction,
+    moe_combine: VerifiedCuFunction,
+    moe_up_early: VerifiedCuFunction,
+    moe_down_only: VerifiedCuFunction,
     pf_moe_nvfp4_up_grouped: VerifiedCuFunction,
     pf_moe_nvfp4_down_grouped: VerifiedCuFunction,
     // Phase 6 (v2.5.4) Blackwell Hardware Tensor Core Roofline Prefill kernels
@@ -465,6 +476,17 @@ impl Q4Kernels {
             mtp_proxy_top1_prob: load("q4_mtp_proxy_top1_prob")?,
             moe_nvfp4_up_swiglu: load("q4_moe_nvfp4_up_swiglu")?,
             moe_nvfp4_down_reduce: load("q4_moe_nvfp4_down_reduce")?,
+            reuse_plan: load("q4_reuse_plan")?,
+            reuse_pair: load("q4_reuse_pair")?,
+            reuse_shared: load("q4_reuse_shared")?,
+            down_fix6occ: load("q4_down_fix6occ")?,
+            down_ordered: load("q4_down_ordered")?,
+            hc_norm4_join: load("q4_hc_norm4_join")?,
+            front_short: load("q4_front_short")?,
+            front_gdn: load("q4_front_gdn")?,
+            moe_combine: load("q4_moe_combine")?,
+            moe_up_early: load("q4_moe_up_early")?,
+            moe_down_only: load("q4_moe_down_only")?,
             pf_moe_nvfp4_up_grouped: {
                 let f = load("q4_pf_moe_nvfp4_up_grouped")?;
                 unsafe {
@@ -3689,3 +3711,50 @@ impl Qwen4GpuEngine {
 pub(crate) use cert_rounding::{
     check_gemv_bq_prequant_invariant, compact_16gb_allowed, fp8_e4m3_to_f32,
 };
+
+impl Qwen4GpuEngine {
+    // Fold the pending MoE output exactly once. Keep the same rounding, layout and
+    // packed MoE formats as prefill, without computing RMS, mixing or new gates.
+    #[allow(clippy::too_many_arguments)]
+    fn fold_before_ple(
+        &self,
+        mut state: CUdeviceptr,
+        mut branch: CUdeviceptr,
+        mut down: CUdeviceptr,
+        mut shared: CUdeviceptr,
+        mut gate: CUdeviceptr,
+        mut inj: CUdeviceptr,
+        mut flags: i32,
+        mut rows: i32,
+    ) -> Result<(), String> {
+        debug_assert!(rows > 0 && inj != 0 && (branch != 0 || down != 0));
+        let mut null: CUdeviceptr = 0;
+        let empty = (&mut null as *mut CUdeviceptr).cast();
+        let mut fmt = -1i32;
+        let mut args: [*mut c_void; 16] = [
+            (&mut state as *mut CUdeviceptr).cast(),
+            (&mut branch as *mut CUdeviceptr).cast(),
+            (&mut down as *mut CUdeviceptr).cast(),
+            (&mut shared as *mut CUdeviceptr).cast(),
+            (&mut gate as *mut CUdeviceptr).cast(),
+            (&mut inj as *mut CUdeviceptr).cast(),
+            empty,
+            empty,
+            empty,
+            empty,
+            empty,
+            empty,
+            empty,
+            (&mut fmt as *mut i32).cast(),
+            (&mut flags as *mut i32).cast(),
+            (&mut rows as *mut i32).cast(),
+        ];
+        self.launch(
+            self.fns.pf_hc_norm4_fused_inj,
+            (rows as u32).div_ceil(4),
+            1,
+            256,
+            &mut args,
+        )
+    }
+}

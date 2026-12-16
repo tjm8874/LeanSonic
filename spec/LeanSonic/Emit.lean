@@ -1216,6 +1216,7 @@ def main (args : List String) : IO UInt32 := do
         [ LeanSonic.Proofs.irIsSupersededTailSnapshot966Fn
         , LeanSonic.Proofs.VramAdmission.irSelectVmmCompressionType967Fn ] ++
         LeanSonic.Proofs.copyConsensusLowRustIr979Fns ++
+        [LeanSonic.Proofs.irDflash2DeclineSuffixFn] ++
         LeanSonic.Proofs.specSamplingLowRustIr995Fns ++
         LeanSonic.Proofs.shortlistSupportLowRustIr998Fns ++
         LeanSonic.Proofs.suffixCopyRunLongCtxLowRustIr999Fns ++

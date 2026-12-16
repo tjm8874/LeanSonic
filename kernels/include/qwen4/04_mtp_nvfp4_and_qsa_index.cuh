@@ -284,17 +284,15 @@ extern "C" __global__ void __launch_bounds__(512, 1) q4_mtp_proxy_top1_prob(
 // N1. Decode/Small-Batch Top-8 NVFP4 MoE Up + Gate + SwiGLU (`0 B` SMEM, `0` barriers, `128 KiB` L1, `0-ULP` Exact `#506`/`#524`).
 // `2` `r` (`2 gate + 2 up` = `4` rows) per warp (`16` `r`/CTA, `Grid = (32, B * 8)`, `Block = 256`, `4 CTAs/SM = 32 warps/SM`, `STACK: 0`, `#595`).
 // Shares `x0..x3` registers across `r0` & `r1` (`2x` fewer `x_f32` L1 loads & `2x` fewer CTAs, `0-ULP` Exact!).
-extern "C" __global__ void __launch_bounds__(256, 4) q4_moe_nvfp4_up_swiglu(
+template<bool Early>
+__device__ __forceinline__ void q4_moe_nvfp4_up_swiglu_impl(
     const uint8_t* __restrict__ gate_up_u8,  // [256, 1024, 1024]
     const uint8_t* __restrict__ gate_up_sc,  // [256, 1024, 128] E4M3
     const float* __restrict__ gate_up_sc2,   // [256, 2] (gate_sc2, up_sc2)
     const float* x_f32,                      // [B, 2048]
-    const int* top8_ids,                     // [B * 8]
+    int pair, int exp,
     float* __restrict__ mid_out) {           // [B * 8, 512]
-    q4_pdl_wait();
-    const int pair = static_cast<int>(blockIdx.y);
     const int tok = pair >> 3;
-    const int exp = top8_ids[pair];
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int r0 = static_cast<int>(blockIdx.x) * 16 + warp * 2;
@@ -354,7 +352,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_moe_nvfp4_up_swiglu(
     au0 = warp_sum(au0) * u_sc2;
     ag1 = warp_sum(ag1) * g_sc2;
     au1 = warp_sum(au1) * u_sc2;
-    q4_pdl_trigger();
+    if (!Early) q4_pdl_trigger();
     if (lane == 0) {
         const size_t base_out = static_cast<size_t>(pair) * kQ4MoeFf + r0;
         mid_out[base_out + 0] = silu_f32(ag0) * au0;
@@ -362,9 +360,36 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_moe_nvfp4_up_swiglu(
     }
 }
 
+extern "C" __global__ void __launch_bounds__(256, 4) q4_moe_nvfp4_up_swiglu(
+    const uint8_t* __restrict__ gate_up_u8,  // [256, 1024, 1024]
+    const uint8_t* __restrict__ gate_up_sc,  // [256, 1024, 128] E4M3
+    const float* __restrict__ gate_up_sc2,   // [256, 2] (gate_sc2, up_sc2)
+    const float* x_f32,                      // [B, 2048]
+    const int* top8_ids,                     // [B * 8]
+    float* __restrict__ mid_out) {
+    q4_pdl_wait();
+    const int pair = static_cast<int>(blockIdx.y);
+    q4_moe_nvfp4_up_swiglu_impl<false>(gate_up_u8, gate_up_sc, gate_up_sc2, x_f32, pair, top8_ids[pair], mid_out);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4) q4_moe_up_early(
+    const uint8_t* __restrict__ gate_up_u8,  // [256, 1024, 1024]
+    const uint8_t* __restrict__ gate_up_sc,  // [256, 1024, 128] E4M3
+    const float* __restrict__ gate_up_sc2,   // [256, 2] (gate_sc2, up_sc2)
+    const float* x_f32,                      // [B, 2048]
+    const int* top8_ids,                     // [B * 8]
+    float* __restrict__ mid_out) {
+    q4_pdl_wait();
+    // Down may fetch routed weights now. It still waits before consuming mid_out.
+    q4_pdl_trigger();
+    const int pair = static_cast<int>(blockIdx.y);
+    q4_moe_nvfp4_up_swiglu_impl<true>(gate_up_u8, gate_up_sc, gate_up_sc2, x_f32, pair, top8_ids[pair], mid_out);
+}
+
 // N2. Decode/Small-Batch Top-8 NVFP4 MoE Down + Weighted Reduce + Shared Expert (`0 B` SMEM, `0` barriers, `128 KiB` L1, `0-ULP` Exact `#506`/`#524`/`#595`).
 // `4` rows/warp (`16` rows/CTA, `Grid = (128, B)`, `Block = 128`) + SM120 PDL expert-0 weight preload before `q4_pdl_wait()`!
-extern "C" __global__ void __launch_bounds__(128, 6) q4_moe_nvfp4_down_reduce(
+template<bool Split>
+__device__ __forceinline__ void q4_moe_nvfp4_down_reduce_impl(
     const uint8_t* __restrict__ down_u8,     // [256, 2048, 256]
     const uint8_t* __restrict__ down_sc,     // [256, 2048, 32] E4M3
     const float* __restrict__ down_sc2,      // [256]
@@ -378,8 +403,10 @@ extern "C" __global__ void __launch_bounds__(128, 6) q4_moe_nvfp4_down_reduce(
     mid_in += static_cast<size_t>(tok) * (kQ4TopK * kQ4MoeFf);
     top8_ids += tok * kQ4TopK;
     top8_w += tok * kQ4TopK;
-    sh_out += static_cast<size_t>(tok) * kQ4D;
-    sh_gate += tok;
+    if constexpr (!Split) {
+        sh_out += static_cast<size_t>(tok) * kQ4D;
+        sh_gate += tok;
+    }
     branch_out += static_cast<size_t>(tok) * kQ4D;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -438,11 +465,220 @@ extern "C" __global__ void __launch_bounds__(128, 6) q4_moe_nvfp4_down_reduce(
     }
     q4_pdl_trigger();
     if (lane == 0) {
+        if (Split) {
+            *reinterpret_cast<float4*>(branch_out + r0) = make_float4(t0, t1, t2, t3);
+            return;
+        }
         const float sg = sigmoid_f32(sh_gate[0]);
         const float4 sv = *reinterpret_cast<const float4*>(sh_out + r0);
         *reinterpret_cast<float4*>(branch_out + r0) = make_float4(
             fmaf(sg, sv.x, t0), fmaf(sg, sv.y, t1), fmaf(sg, sv.z, t2), fmaf(sg, sv.w, t3));
     }
+}
+
+extern "C" __global__ void __launch_bounds__(128, 6) q4_moe_nvfp4_down_reduce(
+    const uint8_t* __restrict__ down_u8,     // [256, 2048, 256]
+    const uint8_t* __restrict__ down_sc,     // [256, 2048, 32] E4M3
+    const float* __restrict__ down_sc2,      // [256]
+    const float* mid_in,                     // [B * 8, 512]
+    const int* top8_ids,                     // [B * 8]
+    const float* top8_w,                     // [B * 8]
+    const float* sh_out,                     // [B, 2048]
+    const float* sh_gate,                    // [B]
+    float* __restrict__ branch_out) {
+    q4_moe_nvfp4_down_reduce_impl<false>(down_u8, down_sc, down_sc2, mid_in, top8_ids, top8_w, sh_out, sh_gate, branch_out);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 5) q4_moe_down_only(
+    const uint8_t* __restrict__ down_u8,     // [256, 2048, 256]
+    const uint8_t* __restrict__ down_sc,     // [256, 2048, 32] E4M3
+    const float* __restrict__ down_sc2,      // [256]
+    const float* mid_in,                     // [B * 8, 512]
+    const int* top8_ids,                     // [B * 8]
+    const float* top8_w,                     // [B * 8]
+    const float* sh_out,                     // [B, 2048]
+    const float* sh_gate,                    // [B]
+    float* __restrict__ branch_out) {
+    q4_moe_nvfp4_down_reduce_impl<true>(down_u8, down_sc, down_sc2, mid_in, top8_ids, top8_w, sh_out, sh_gate, branch_out);
+}
+
+extern "C" __global__ void q4_moe_combine(const float* __restrict__ shared,
+    const float* __restrict__ gate, float* __restrict__ branch) {
+    q4_pdl_wait();
+    const int i = blockIdx.y * (kQ4D / 4) + blockIdx.x * blockDim.x + threadIdx.x;
+    const float4 sv = reinterpret_cast<const float4*>(shared)[i];
+    const float4 t = reinterpret_cast<const float4*>(branch)[i];
+    const float sg = sigmoid_f32(gate[blockIdx.y]);
+    q4_pdl_trigger();
+    reinterpret_cast<float4*>(branch)[i] = make_float4(
+        fmaf(sg, sv.x, t.x), fmaf(sg, sv.y, t.y), fmaf(sg, sv.z, t.z), fmaf(sg, sv.w, t.w));
+}
+
+// B=8 verify: sort the 64 (token, top-k rank) slots by expert, breaking ties by slot.
+// Pair adjacent occurrences of each expert. Bits 0..7 hold the expert, 8..15 the
+// original slot, and 16..23 its partner (64 for an unpaired occurrence).
+extern "C" __global__ void q4_reuse_plan(const int* ids, int* plan) {
+    __shared__ int keys[64];
+    q4_pdl_wait();
+    const int i = threadIdx.x;
+    const int e = ids[i];
+    keys[i] = e;
+    __syncthreads();
+    int rank = 0, before = 0, prev = -1, next = 64;
+    #pragma unroll
+    for (int j = 0; j < 64; ++j) {
+        const int other = keys[j];
+        rank += (other < e);
+        if (other == e && j < i) {
+            before++;
+            prev = j;
+        }
+        if (other == e && j > i) next = min(next, j);
+    }
+    const int mate = (before & 1) ? prev : next;
+    plan[rank + before] = e | (i << 8) | (mate << 16);
+    q4_pdl_trigger();
+}
+
+// The two CTAs for a pair partition channels by parity. Each load of gate/up
+// weights then serves both token rows. Singletons use the regular two-row path.
+extern "C" __global__ void __launch_bounds__(256, 3) q4_reuse_pair(
+    const uint8_t* __restrict__ gate_up_u8,  // [256, 1024, 1024]
+    const uint8_t* __restrict__ gate_up_sc,  // [256, 1024, 128] E4M3
+    const float* __restrict__ gate_up_sc2,   // [256, 2] (gate_sc2, up_sc2)
+    const float* x_f32,                      // [B, 2048]
+    const int* plan,                         // [64] packed by q4_reuse_plan
+    float* __restrict__ mid_out) {
+
+    q4_pdl_wait();
+    q4_pdl_trigger();
+    const int meta = plan[blockIdx.y];
+    const int pair = (meta >> 8) & 255, exp = meta & 255, mate = meta >> 16;
+
+    if (mate < 64) {
+        const int lane = threadIdx.x & 31;
+        const int r = blockIdx.x * 16 + (threadIdx.x >> 5) * 2 + int(pair > mate);
+        const int pair0 = min(pair, mate), pair1 = max(pair, mate);
+        const int off = exp * 1024 + r;
+        const uint2* wg = reinterpret_cast<const uint2*>(gate_up_u8) + off * 128;
+        const uint2* wu = wg + 512 * 128;
+        const uint8_t* sg = gate_up_sc + off * 128;
+        const uint8_t* su = sg + 512 * 128;
+        const float4* xa = reinterpret_cast<const float4*>(x_f32 + (pair0 >> 3) * 2048);
+        const float4* xb = reinterpret_cast<const float4*>(x_f32 + (pair1 >> 3) * 2048);
+        float ga = 0, ua = 0, gb = 0, ub = 0;
+        #pragma unroll
+        for (int k = 0; k < 4; k++) {
+            const int j = lane + k * 32;
+            const uint2 g = q4_ld_cg_u2(wg + j), u = q4_ld_cg_u2(wu + j);
+            const float gs = fp8_e4m3_hw_f32(q4_ld_u8(sg, j)), us = fp8_e4m3_hw_f32(q4_ld_u8(su, j));
+            const float4 *x = xa + 4 * j, *y = xb + 4 * j;
+            ga = fmaf(dot16_nvfp4_u2_f32(g, x[0], x[1], x[2], x[3]), gs, ga);
+            ua = fmaf(dot16_nvfp4_u2_f32(u, x[0], x[1], x[2], x[3]), us, ua);
+            gb = fmaf(dot16_nvfp4_u2_f32(g, y[0], y[1], y[2], y[3]), gs, gb);
+            ub = fmaf(dot16_nvfp4_u2_f32(u, y[0], y[1], y[2], y[3]), us, ub);
+        }
+        ga = warp_sum(ga) * gate_up_sc2[exp * 2];
+        ua = warp_sum(ua) * gate_up_sc2[exp * 2 + 1];
+        gb = warp_sum(gb) * gate_up_sc2[exp * 2];
+        ub = warp_sum(ub) * gate_up_sc2[exp * 2 + 1];
+        if (lane == 0) {
+            mid_out[pair0 * 512 + r] = silu_f32(ga) * ua;
+            mid_out[pair1 * 512 + r] = silu_f32(gb) * ub;
+        }
+        return;
+    }
+
+    q4_moe_nvfp4_up_swiglu_impl<true>(gate_up_u8, gate_up_sc, gate_up_sc2, x_f32, pair, exp, mid_out);
+}
+
+// Each warp computes exactly four results per iteration. Paired slots
+// partition the four channels (0,1 vs 2,3), then each evaluates both rows.
+template<bool Pair>
+__device__ __forceinline__ void q4_down_fixed_impl(
+    const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
+    const float* __restrict__ mid, float* __restrict__ parts, int expert, int p, int mate) {
+    constexpr int Steps = 4;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int base = blockIdx.x * Steps * 16 + warp * 4 + (Pair && p > mate ? 2 : 0);
+    const int first = Pair ? min(p, mate) : p, second = max(p, mate);
+    constexpr int R = Pair ? 2 : 4;
+    const int off = (expert * 2048 + base) * 32 + lane;
+    const uint2* wc = reinterpret_cast<const uint2*>(codes) + off;
+    const uint8_t* ws = scales + off;
+    uint2 w[R];
+    uint8_t sc[R];
+    #pragma unroll
+    for (int j = 0; j < R; j++) {
+        w[j] = q4_ld_cg_u2(wc + 32 * j);
+        sc[j] = q4_ld_u8(ws, 32 * j);
+    }
+    q4_pdl_wait();
+    const float4* a = reinterpret_cast<const float4*>(mid + first * 512) + lane * 4;
+    const float4* b = reinterpret_cast<const float4*>(mid + second * 512) + lane * 4;
+    const float4 a0 = a[0], a1 = a[1], a2 = a[2], a3 = a[3];
+    float4 b0, b1, b2, b3;
+    if (Pair) {
+        b0 = b[0];
+        b1 = b[1];
+        b2 = b[2];
+        b3 = b[3];
+    }
+    #pragma unroll
+    for (int t = 0; t < Steps; t++) {
+        float d[4];
+        #pragma unroll
+        for (int j = 0; j < R; j++) {
+            const uint2 v = w[j];
+            const float s = fp8_e4m3_hw_f32(sc[j]);
+            if (t + 1 < Steps) {
+                w[j] = q4_ld_cg_u2(wc + 512 * (t + 1) + 32 * j);
+                sc[j] = q4_ld_u8(ws, 512 * (t + 1) + 32 * j);
+            }
+            d[j] = warp_sum(dot16_nvfp4_u2_f32(v, a0, a1, a2, a3) * s);
+            if (Pair) d[j + 2] = warp_sum(dot16_nvfp4_u2_f32(v, b0, b1, b2, b3) * s);
+        }
+        if (lane == 0) {
+            const int r = base + 16 * t;
+            if (Pair) {
+                *reinterpret_cast<float2*>(parts + first * 2048 + r) = make_float2(d[0], d[1]);
+                *reinterpret_cast<float2*>(parts + second * 2048 + r) = make_float2(d[2], d[3]);
+            } else
+                *reinterpret_cast<float4*>(parts + first * 2048 + r) = make_float4(d[0], d[1], d[2], d[3]);
+        }
+    }
+    q4_pdl_trigger();
+}
+
+extern "C" __global__ void __launch_bounds__(128, 6) q4_down_fix6occ(
+    const uint8_t* codes, const uint8_t* scales, const float* mid, const int* plan, float* parts) {
+    const int meta = plan[blockIdx.y], e = meta & 255, slot = (meta >> 8) & 255, other = meta >> 16;
+    if (other < 64)
+        q4_down_fixed_impl<true>(codes, scales, mid, parts, e, slot, other);
+    else
+        q4_down_fixed_impl<false>(codes, scales, mid, parts, e, slot, slot);
+}
+
+// Read the partials in original router order to preserve the sequential FP32 FMAs.
+extern "C" __global__ void q4_down_ordered(const float* __restrict__ parts, const int* __restrict__ ids,
+                                           const float* __restrict__ weights, const float* __restrict__ sc2,
+                                           float* __restrict__ branch) {
+    const int tok = blockIdx.y, i = blockIdx.x * 128 + threadIdx.x;
+    float w[8];
+    #pragma unroll
+    for (int j = 0; j < 8; j++) w[j] = weights[8 * tok + j] * sc2[ids[8 * tok + j]];
+    q4_pdl_wait();
+    float4 acc = make_float4(0, 0, 0, 0);
+    #pragma unroll
+    for (int j = 0; j < 8; j++) {
+        const float4 v = reinterpret_cast<const float4*>(parts)[(8 * tok + j) * 512 + i];
+        acc.x = fmaf(w[j], v.x, acc.x);
+        acc.y = fmaf(w[j], v.y, acc.y);
+        acc.z = fmaf(w[j], v.z, acc.z);
+        acc.w = fmaf(w[j], v.w, acc.w);
+    }
+    reinterpret_cast<float4*>(branch)[tok * 512 + i] = acc;
+    q4_pdl_trigger();
 }
 
 // N3. Dual-Tile `BM=128, BK=64` + `ldmatrix.x4` XOR-Swizzled Tensor Core Grouped NVFP4 MoE Up+Gate+SwiGLU -> Fused `mid_bf16` (`#506`).

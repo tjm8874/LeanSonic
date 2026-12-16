@@ -1430,6 +1430,9 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_pf_hc_norm4_fused_inj(
                     st4[tid * 2 + 1] = v1;
                 }
             }
+            // Residual-only pass before PLE. The host also passes null injection outputs.
+            // Every thread takes this branch, before the first reduction/barrier.
+            if (gamma == nullptr) continue;
             const float sq = warp_sum(
                 fmaf(v0.x, v0.x, fmaf(v0.y, v0.y, fmaf(v0.z, v0.z, v0.w * v0.w)))
               + fmaf(v1.x, v1.x, fmaf(v1.y, v1.y, fmaf(v1.z, v1.z, v1.w * v1.w))));

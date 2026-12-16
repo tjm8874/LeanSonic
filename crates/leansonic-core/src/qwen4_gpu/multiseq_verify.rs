@@ -1309,14 +1309,10 @@ impl Qwen4GpuEngine {
                 let mut qi = 0usize;
                 let mut df2_aux_forked = false;
                 for l in 0..Q4_LAYERS {
-                    run_hc_b(&self.layers[l].attn_hc, l > 0)?;
-                    if let Some(df2) = &self.dflash2 {
-                        df2.maybe_record_layer_tap(l, false, pf_hc, pf_hc_norm, pf_x, 0, b)?;
-                        if df2.maybe_fork_aux_batch(l, false, c, m_per)? {
-                            df2_aux_forked = true;
-                        }
+                    let fold_here = l > 0 && self.layers[l].ple.is_some();
+                    if fold_here {
+                        self.fold_before_ple(pf_hc, pf_branch, 0, 0, 0, pf_hc_inj, 0, b as i32)?;
                     }
-
                     // Layer 1 PLE (read-only verify; saves ring entries into dedicated `ple_key_snap`
                     // disjoint from `pf_scratch.phase_arena` so QSA/GDN layers never clobber it, #730).
                     if let Some(ple) = &self.layers[l].ple {
@@ -1363,6 +1359,14 @@ impl Qwen4GpuEngine {
                             (&mut zc as *mut i32).cast(),
                         ];
                         self.launch(self.fns.ms_ple_gate_conv_verify, 4, c as u32, 256, &mut a)?;
+                    }
+
+                    run_hc_b(&self.layers[l].attn_hc, l > 0 && !fold_here)?;
+                    if let Some(df2) = &self.dflash2 {
+                        df2.maybe_record_layer_tap(l, false, pf_hc, pf_hc_norm, pf_x, 0, b)?;
+                        if df2.maybe_fork_aux_batch(l, false, c, m_per)? {
+                            df2_aux_forked = true;
+                        }
                     }
 
                     // Attention
