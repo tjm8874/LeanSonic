@@ -1544,4 +1544,102 @@ theorem any_json_obj_parent_reach_depth_cond_987
     have hSub : k + 2 - 1 = k + 1 := by omega
     simp [anyJsonObjRefAcceptAux987, hNotLe, hSub]
 
+-- ============================================================================
+-- 15. Issue #1002: `anyOf` / `Union` Shared 1-Byte `Literal` Second-Byte Index
+-- ============================================================================
+
+/-- Reference per-branch union acceptance when every branch waits on the same remaining
+    1-byte literal `b0`, followed by its own post-`b0` continuation `accNext` (`#1002`). -/
+def unionOneByteLitRefAccept1002
+    (b0 : UInt8) (branchAccs : List (List UInt8 → Bool)) (bytes : List UInt8) : Bool :=
+  branchAccs.any (fun acc => literalOneByteRefAccept b0 acc bytes)
+
+/-- Shared union post-`b0` acceptance: `rest` is accepted iff AT LEAST ONE surviving branch
+    accepts the ENTIRE slice `rest` (no mid-token cross-branch switching, `#1002`). -/
+def unionPostAcc1002 (branchAccs : List (List UInt8 → Bool)) (rest : List UInt8) : Bool :=
+  branchAccs.any (fun acc => acc rest)
+
+/-- Shared union next-byte filter: `b1` is allowed after `b0` iff at least one surviving branch's
+    `nextAllowed` permits `b1` (connected to `unionAllowed` from Theorem 5a, `#1002`). -/
+def unionPostNextAllowed1002 (branchNexts : List (UInt8 → Bool)) (b1 : UInt8) : Bool :=
+  unionAllowed (branchNexts.map fun f => fun n => f (UInt8.ofNat n)) b1.toNat
+
+/-- **Theorem 15a (`union_one_byte_literal_next_sound_1002`, Issue #1002)**:
+    If every branch's `nextAllowed` is a sound first-byte filter for its `accNext`, then the
+    disjunction `unionPostNextAllowed1002` is a sound first-byte filter for `unionPostAcc1002`. -/
+theorem union_one_byte_literal_next_sound_1002
+    (branches : List ((UInt8 → Bool) × (List UInt8 → Bool)))
+    (hSound : ∀ p ∈ branches, ∀ b1 tail, p.2 (b1 :: tail) = true → p.1 b1 = true)
+    (b1 : UInt8) (tail : List UInt8)
+    (hAcc : unionPostAcc1002 (branches.map Prod.snd) (b1 :: tail) = true) :
+    unionPostNextAllowed1002 (branches.map Prod.fst) b1 = true := by
+  unfold unionPostAcc1002 at hAcc
+  rw [List.any_eq_true] at hAcc
+  rcases hAcc with ⟨acc, hMem, hTrue⟩
+  rw [List.mem_map] at hMem
+  rcases hMem with ⟨p, hpMem, rfl⟩
+  have hNext : p.1 b1 = true := hSound p hpMem b1 tail hTrue
+  unfold unionPostNextAllowed1002
+  rw [union_allowed_byte_iff_exists_branch]
+  refine ⟨fun n => p.1 (UInt8.ofNat n), ?_, ?_⟩
+  · exact List.mem_map.mpr ⟨p.1, List.mem_map.mpr ⟨p, hpMem, rfl⟩, rfl⟩
+  · simpa [UInt8.ofNat_toNat] using hNext
+
+/-- **Theorem 15b (`union_one_byte_literal_indexed_equiv_1002`, Issue #1002)**:
+    For every non-empty union whose branches all wait on the same remaining 1-byte `Literal(b0)`,
+    hoisting `post = state.advance_byte(b0)` ONCE and scanning `len1_tids` plus
+    `post.allowed_bytes()`-filtered second-byte sub-buckets via `literalOneByteIndexedAccept`
+    is 100% bit-identical to per-branch reference union scanning (`0-ULP`). -/
+theorem union_one_byte_literal_indexed_equiv_1002
+    (b0 : UInt8)
+    (branches : List ((UInt8 → Bool) × (List UInt8 → Bool)))
+    (hNonEmpty : branches ≠ [])
+    (hSound : ∀ p ∈ branches, ∀ b1 tail, p.2 (b1 :: tail) = true → p.1 b1 = true)
+    (bytes : List UInt8) :
+    literalOneByteIndexedAccept b0
+      (unionPostNextAllowed1002 (branches.map Prod.fst))
+      (unionPostAcc1002 (branches.map Prod.snd)) bytes =
+      unionOneByteLitRefAccept1002 b0 (branches.map Prod.snd) bytes := by
+  rw [literal_one_byte_second_byte_split_equiv_957 b0
+    (unionPostNextAllowed1002 (branches.map Prod.fst))
+    (unionPostAcc1002 (branches.map Prod.snd))
+    (union_one_byte_literal_next_sound_1002 branches hSound) bytes]
+  cases bytes with
+  | nil =>
+    simp [unionOneByteLitRefAccept1002, literalOneByteRefAccept]
+  | cons b rest =>
+    unfold unionOneByteLitRefAccept1002 unionPostAcc1002
+    by_cases hb : (b == b0) = true
+    · cases rest with
+      | nil =>
+        cases branches with
+        | nil => exact absurd rfl hNonEmpty
+        | cons hd tl => simp [literalOneByteRefAccept, hb]
+      | cons b1 tail =>
+        simp [literalOneByteRefAccept, hb]
+    · simp [literalOneByteRefAccept, hb]
+
+/-- **Theorem 15c (`union_one_byte_literal_unique_equiv_1002`, Issue #1002)**:
+    Because the shared `#1002` indexed predicate is pointwise equal to the reference union
+    predicate on every token's byte sequence, the unique forced token predicate (`hUnique`,
+    `#952`) and masked argmax (`forced_token_unique_equivalence`) are preserved identically. -/
+theorem union_one_byte_literal_unique_equiv_1002
+    (b0 : UInt8)
+    (branches : List ((UInt8 → Bool) × (List UInt8 → Bool)))
+    (hNonEmpty : branches ≠ [])
+    (hSound : ∀ p ∈ branches, ∀ b1 tail, p.2 (b1 :: tail) = true → p.1 b1 = true)
+    (vocab : Nat → List UInt8)
+    (nVocab tForced : Nat) (logits : Nat → Int)
+    (hBound : tForced < nVocab)
+    (hUniqueRef : ∀ t, unionOneByteLitRefAccept1002 b0 (branches.map Prod.snd) (vocab t) = true ↔ t = tForced) :
+    ∃ v, maskedArgmaxAux
+      (fun t => literalOneByteIndexedAccept b0
+        (unionPostNextAllowed1002 (branches.map Prod.fst))
+        (unionPostAcc1002 (branches.map Prod.snd)) (vocab t))
+      logits nVocab = some (tForced, v) := by
+  apply forced_token_unique_equivalence nVocab tForced _ logits hBound
+  intro t
+  rw [union_one_byte_literal_indexed_equiv_1002 b0 branches hNonEmpty hSound (vocab t)]
+  exact hUniqueRef t
+
 end LeanSonic.Proofs.GrammarBitset
