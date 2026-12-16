@@ -1162,6 +1162,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.DiskRestoreSplitEquiv.nvmePrefixCache1022Fns ++
         LeanSonic.Proofs.servingCachedTokens1031Fns ++
         LeanSonic.Proofs.gdnCkptAnchor1023Fns ++
+        LeanSonic.Proofs.qwen4PrefixZeroUlp1032Fns ++
         LeanSonic.Proofs.PtxKernelSafety.launchContract1029Fns))
   IO.FS.writeFile perfLawsJsonPath LeanSonic.Core.PerfBound.emitPerfLawsSsotJson
   IO.println s!"[leansonic-gen] Verified proofs OK -> emitted {rsPath}, {cuhPath}, {cfgRsPath}, {cfgMdPath}, {featRsPath}, {skuRsPath}, {niRsPath}, {archMdPath}, {emitKernelPath}, {lowIrRsPath}, and {perfLawsJsonPath}"

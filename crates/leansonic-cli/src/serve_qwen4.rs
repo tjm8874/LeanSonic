@@ -401,9 +401,24 @@ impl Q4SlotCacheManager {
             self.last_loop_passes = cur_loops;
         }
 
-        // First check if any IdleCached slot has a strict-prefix match (exact or respelled)
-        // WITHOUT evicting yet. Try checkpoint recovery only if no full-slot strict hit exists.
-        let has_strict_hit = self.slots.has_strict_prefix_hit_respelled(prompt, dec);
+        let max_b_pf = gpu.prefill_max_b() as u64;
+        // First check if any IdleCached slot has a `0-ULP`-eligible strict-prefix match (exact or
+        // respelled) WITHOUT evicting yet (Issue #1032: Lean-verified `can_reuse_qwen4_prefix_zero_ulp_1032_ir`
+        // rejects post-decode GEMV contamination, non-64-aligned WY splits, and short tails,
+        // routing multi-turn follow-ups & resends cleanly to 64-aligned `ExactFp32` checkpoints).
+        let has_strict_hit = self.slots.has_strict_prefix_hit_respelled_filtered(
+            prompt,
+            dec,
+            |slot_id, eff_len, reuse_len| {
+                leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                    eff_len as u64,
+                    reuse_len as u64,
+                    max_b_pf,
+                    true,
+                    gpu.slot_has_decode_tokens(slot_id),
+                )
+            },
+        );
         if !has_strict_hit {
             // Issue #787: Observe recurring interior edits before any slot eviction occurs.
             // Append-only strict-prefix requests never enter this branch (`0%` overhead).
@@ -414,8 +429,20 @@ impl Q4SlotCacheManager {
             );
             let ckpt_restore = if let Some((slot_id, ckpt, eff)) = self
                 .slots
-                .find_and_acquire_checkpoint_slot_respelled(prompt, &mut self.gdn_store, dec)
-            {
+                .find_and_acquire_checkpoint_slot_respelled_filtered(
+                    prompt,
+                    &mut self.gdn_store,
+                    dec,
+                    |eff_len, ckpt_pos, ckpt_mode| {
+                        leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                            eff_len as u64,
+                            ckpt_pos as u64,
+                            max_b_pf,
+                            ckpt_mode == GdnRestQuantMode::ExactFp32,
+                            false,
+                        )
+                    },
+                ) {
                 let expected_pos = ckpt.prompt_end_pos;
                 let res = gpu.restore_slot_prompt_end_checkpoint(slot_id, ckpt);
                 Some((slot_id, expected_pos, res, eff))
@@ -450,28 +477,42 @@ impl Q4SlotCacheManager {
                     .slots
                     .find_active_checkpoint_source(prompt, &self.gdn_store)
                 {
-                    if let Some((dst_slot, evicted)) =
-                        self.slots.acquire_destination_slot_for_clone(target_pos)
-                    {
-                        self.handle_evicted_slot(gpu, dst_slot, evicted, cur_loops);
-                        let clone_res = self
-                            .gdn_store
-                            .get_for_slot(src_slot, prompt, target_pos)
-                            .map(|ckpt| {
-                                gpu.clone_slot_prefix_from_checkpoint(src_slot, dst_slot, ckpt)
-                            });
-                        if let Some(Ok(restored_pos)) = clone_res {
-                            if restored_pos == target_pos {
-                                self.active_prefix_clones += 1;
-                                self.record_slot_anchor_on_acquire(dst_slot, false);
-                                return Ok((dst_slot, restored_pos, None));
+                    let clone_eligible = self
+                        .gdn_store
+                        .get_for_slot(src_slot, prompt, target_pos)
+                        .is_some_and(|ckpt| {
+                            leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                                prompt.len() as u64,
+                                ckpt.prompt_end_pos as u64,
+                                max_b_pf,
+                                ckpt.mode == GdnRestQuantMode::ExactFp32,
+                                false,
+                            )
+                        });
+                    if clone_eligible {
+                        if let Some((dst_slot, evicted)) =
+                            self.slots.acquire_destination_slot_for_clone(target_pos)
+                        {
+                            self.handle_evicted_slot(gpu, dst_slot, evicted, cur_loops);
+                            let clone_res = self
+                                .gdn_store
+                                .get_for_slot(src_slot, prompt, target_pos)
+                                .map(|ckpt| {
+                                    gpu.clone_slot_prefix_from_checkpoint(src_slot, dst_slot, ckpt)
+                                });
+                            if let Some(Ok(restored_pos)) = clone_res {
+                                if restored_pos == target_pos {
+                                    self.active_prefix_clones += 1;
+                                    self.record_slot_anchor_on_acquire(dst_slot, false);
+                                    return Ok((dst_slot, restored_pos, None));
+                                }
                             }
+                            // Fail-closed: reset destination slot if clone failed.
+                            self.gdn_store.purge_slot(dst_slot);
+                            gpu.reset_slot(dst_slot)?;
+                            self.record_slot_anchor_on_acquire(dst_slot, false);
+                            return Ok((dst_slot, 0, None));
                         }
-                        // Fail-closed: reset destination slot if clone failed.
-                        self.gdn_store.purge_slot(dst_slot);
-                        gpu.reset_slot(dst_slot)?;
-                        self.record_slot_anchor_on_acquire(dst_slot, false);
-                        return Ok((dst_slot, 0, None));
                     }
                 }
             }
@@ -484,7 +525,16 @@ impl Q4SlotCacheManager {
         let slot = acq.slot_id;
 
         if acq.reuse_len > 0 {
-            if gpu.slot_pos(slot) == acq.reuse_len {
+            let eff_len = eff_sticky.as_ref().map_or(prompt.len(), Vec::len);
+            let live_zero_ulp_ok =
+                leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                    eff_len as u64,
+                    acq.reuse_len as u64,
+                    max_b_pf,
+                    true,
+                    gpu.slot_has_decode_tokens(slot),
+                );
+            if live_zero_ulp_ok && gpu.slot_pos(slot) == acq.reuse_len {
                 // Issue #694: Fail-closed DFlash 2 ring alignment audit on live StickySlot reuse
                 // (including cancelled chunked prefill checkpoints).
                 let _ = gpu.audit_dflash2_slot_alignment(slot);
@@ -496,7 +546,7 @@ impl Q4SlotCacheManager {
                 self.record_slot_anchor_on_acquire(slot, eff_sticky.is_none());
                 return Ok((slot, acq.reuse_len, eff_sticky));
             }
-            // Defensive fail-closed if GPU slot pos ever diverges from table metadata.
+            // Issue #1032 fail-closed: any non-0-ULP live prefix path falls back to cold recompute.
             self.gdn_store.purge_slot(slot);
             gpu.reset_slot(slot)?;
             self.record_slot_anchor_on_acquire(slot, false);
@@ -527,23 +577,34 @@ impl Q4SlotCacheManager {
         // alternating eviction (`#812`).
         if let Some((entry, eff_park)) = incoming_parked {
             let expected_len = entry.tokens.len();
-            match gpu.restore_slot_snapshot(slot, &entry.snapshot, self.gdn_mode) {
-                Ok(restored_pos) if restored_pos == expected_len => {
-                    self.park_restores += 1;
-                    if eff_park.is_some() {
-                        self.respell_hits += 1;
-                    }
-                    let leansonic_core::sticky_slot::ParkedPromptEntry { snapshot, .. } = entry;
-                    #[cfg(test)]
-                    if self.enable_spare_kv_reuse {
+            let eff_len = eff_park.as_ref().map_or(prompt.len(), Vec::len);
+            let park_zero_ulp_ok =
+                leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                    eff_len as u64,
+                    expected_len as u64,
+                    max_b_pf,
+                    self.gdn_mode == GdnRestQuantMode::ExactFp32,
+                    false,
+                );
+            if park_zero_ulp_ok {
+                match gpu.restore_slot_snapshot(slot, &entry.snapshot, self.gdn_mode) {
+                    Ok(restored_pos) if restored_pos == expected_len => {
+                        self.park_restores += 1;
+                        if eff_park.is_some() {
+                            self.respell_hits += 1;
+                        }
+                        let leansonic_core::sticky_slot::ParkedPromptEntry { snapshot, .. } = entry;
+                        #[cfg(test)]
+                        if self.enable_spare_kv_reuse {
+                            self.park_pool.recycle_kv_buf(snapshot.kv_bytes);
+                        }
+                        #[cfg(not(test))]
                         self.park_pool.recycle_kv_buf(snapshot.kv_bytes);
+                        self.record_slot_anchor_on_acquire(slot, false);
+                        return Ok((slot, restored_pos, eff_park));
                     }
-                    #[cfg(not(test))]
-                    self.park_pool.recycle_kv_buf(snapshot.kv_bytes);
-                    self.record_slot_anchor_on_acquire(slot, false);
-                    return Ok((slot, restored_pos, eff_park));
+                    _ => {}
                 }
-                _ => {}
             }
         }
 
@@ -560,17 +621,28 @@ impl Q4SlotCacheManager {
                     |_| true,
                 )
             {
-                match gpu.restore_slot_snapshot(slot, &snap, self.gdn_mode) {
-                    Ok(restored_pos) if restored_pos == expected_len => {
-                        self.park_restores += 1;
-                        self.disk_park_restores += 1;
-                        if eff_disk.is_some() {
-                            self.respell_hits += 1;
+                let eff_len = eff_disk.as_ref().map_or(prompt.len(), Vec::len);
+                let disk_zero_ulp_ok =
+                    leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                        eff_len as u64,
+                        expected_len as u64,
+                        max_b_pf,
+                        self.gdn_mode == GdnRestQuantMode::ExactFp32,
+                        false,
+                    );
+                if disk_zero_ulp_ok {
+                    match gpu.restore_slot_snapshot(slot, &snap, self.gdn_mode) {
+                        Ok(restored_pos) if restored_pos == expected_len => {
+                            self.park_restores += 1;
+                            self.disk_park_restores += 1;
+                            if eff_disk.is_some() {
+                                self.respell_hits += 1;
+                            }
+                            self.record_slot_anchor_on_acquire(slot, false);
+                            return Ok((slot, restored_pos, eff_disk));
                         }
-                        self.record_slot_anchor_on_acquire(slot, false);
-                        return Ok((slot, restored_pos, eff_disk));
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
         }
@@ -593,13 +665,32 @@ impl Q4SlotCacheManager {
             .get(slot)
             .copied()
             .unwrap_or(false);
+        // Issue #1032: Prefer draining the zero-extra-pass 64-aligned `ExactFp32` in-prefill
+        // snapshot (`K_64 = ((N - 32) / 64) * 64`). It preserves `0-ULP` bit-exact parity across
+        // both follow-up turns and exact resends without paying a second D2H or a second prefill.
+        if prompt.len() >= Self::PROMPT_END_MIN_TOKENS {
+            if let Ok(Some(snap_pos)) = gpu.save_slot_aligned64_checkpoint_with_anchor(
+                slot,
+                prompt,
+                &mut self.gdn_store,
+                is_anchor,
+            ) {
+                if let Some(flag) = self.slot_next_prompt_end_is_anchor.get_mut(slot) {
+                    *flag = false;
+                }
+                self.slots
+                    .register_active_immutable_prefix(slot, prompt[..snap_pos].to_vec());
+                return;
+            }
+        }
         if prompt.len() >= Self::PROMPT_END_MIN_TOKENS
+            && (prompt.len() & 63) == 0
             && gpu.slot_pos(slot) == prompt.len()
             && gpu
                 .save_slot_prompt_end_checkpoint_with_anchor(
                     slot,
                     prompt,
-                    self.gdn_mode,
+                    GdnRestQuantMode::ExactFp32,
                     &mut self.gdn_store,
                     is_anchor,
                 )

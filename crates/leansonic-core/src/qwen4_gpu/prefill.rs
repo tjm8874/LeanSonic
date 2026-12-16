@@ -42,6 +42,7 @@ impl Qwen4GpuEngine {
         ragged: Option<&RaggedWaveRuntime<'_>>,
     ) -> Result<Vec<u32>, String> {
         let _nvtx_pf = crate::nvtx_range!("Qwen4::Prefill");
+        self.ctx.bind_current()?;
         self.wait_pending_gdn_commit()?;
         if tokens.is_empty() {
             return Err("forward_prefill called with empty token slice".to_string());
@@ -227,6 +228,40 @@ impl Qwen4GpuEngine {
             .saturating_sub(crate::qwen4_dflash2::Q4_DF2_WINDOW);
         let mut chunk_tok_off = 0usize;
         let mut last_next = 0u32;
+
+        // Issue #1032: Zero-extra-pass 64-aligned ExactFp32 in-prefill snapshot plan.
+        let pf_start_pos_all = self.pos;
+        let pf_prev1_before = self.ple_prev1;
+        let pf_end_pos_all = pf_start_pos_all + tokens.len();
+        let align64_target_pos = if ragged.is_none()
+            && !loop_on
+            && self.bounded_kv.is_none()
+            && (pf_start_pos_all & 63) == 0
+        {
+            let k64 = crate::generated_low_ir::qwen4_aligned_snap_pos_1032_ir(pf_end_pos_all as u64)
+                as usize;
+            if k64 > pf_start_pos_all && k64 < pf_end_pos_all {
+                if self.ensure_align64_snap().unwrap_or(false) {
+                    k64
+                } else {
+                    0
+                }
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let mut gdn_layer_idx_map = [None::<usize>; Q4_LAYERS];
+        {
+            let mut gi = 0usize;
+            for (li, ly) in self.layers.iter().enumerate() {
+                if matches!(ly.attn, AttnLayerGpu::Gdn { .. }) {
+                    gdn_layer_idx_map[li] = Some(gi);
+                    gi += 1;
+                }
+            }
+        }
 
         let gather_ple_slot = |sharded: &crate::safetensors::ShardedSafeTensors,
                                ple_l1: &PleGpu,
@@ -482,6 +517,21 @@ impl Qwen4GpuEngine {
             let b = chunk.len();
             let b_i32 = b as i32;
             let start_pos = self.pos as i32;
+            let chunk_start_u = self.pos;
+            let chunk_end_u = chunk_start_u + b;
+            let in_chunk_snap_local = if align64_target_pos > chunk_start_u
+                && align64_target_pos < chunk_end_u
+                && ((align64_target_pos - chunk_start_u) & 63) == 0
+                && b >= 32
+                && self.align64_snap.is_some()
+            {
+                Some(align64_target_pos - chunk_start_u)
+            } else {
+                None
+            };
+            let end_of_chunk_snap = align64_target_pos == chunk_end_u
+                && align64_target_pos > chunk_start_u
+                && self.align64_snap.is_some();
             let is_last_chunk = chunk_idx + 1 == total_chunks;
             let buf_idx = chunk_idx & 1;
             let df2_tail = if ragged.is_some() {
@@ -1425,6 +1475,21 @@ impl Qwen4GpuEngine {
                             ];
                             self.launch(self.fns.pf_ple_conv_step2, 32, b as u32, 256, &mut a2)?;
                         }
+                        if let (Some(local_snap), Some(snap)) =
+                            (in_chunk_snap_local, self.align64_snap.as_ref())
+                        {
+                            let mut kg = pf_ple_key;
+                            let mut ch = snap.ple_conv_hist4.ptr;
+                            let mut sp = start_pos;
+                            let mut bb = local_snap as i32;
+                            let mut a3s: [*mut c_void; 4] = [
+                                (&mut kg as *mut CUdeviceptr).cast(),
+                                (&mut ch as *mut CUdeviceptr).cast(),
+                                (&mut sp as *mut i32).cast(),
+                                (&mut bb as *mut i32).cast(),
+                            ];
+                            self.launch(self.fns.pf_ple_conv_commit, 32, 1, 256, &mut a3s)?;
+                        }
                         {
                             let mut kg = pf_ple_key;
                             let mut ch = ple.conv_hist4.ptr;
@@ -1446,6 +1511,16 @@ impl Qwen4GpuEngine {
                     && self.pf_layer_w8[l]
                         .as_ref()
                         .is_some_and(|w| w.mlp_hc.is_some());
+                let snap_gdn = match (
+                    in_chunk_snap_local,
+                    self.align64_snap.as_ref(),
+                    gdn_layer_idx_map[l],
+                ) {
+                    (Some(local_snap), Some(snap), Some(gi)) if p == 0 => {
+                        Some((local_snap, snap.gdn_conv[gi].ptr, snap.gdn_ssm[gi].ptr))
+                    }
+                    _ => None,
+                };
                 let branch_is_bf16 = self.prefill_attn_layer_chunk(
                     l,
                     p,
@@ -1468,6 +1543,7 @@ impl Qwen4GpuEngine {
                     pf_branch,
                     want_branch_bf16,
                     ragged,
+                    snap_gdn,
                 )?;
 
                 // MLP HC norm + mix (folding attention branch)
@@ -2686,6 +2762,84 @@ impl Qwen4GpuEngine {
                     pf_qkv,
                     pf_hc_bf16_mode,
                 );
+            }
+            if end_of_chunk_snap {
+                if let Some(snap) = self.align64_snap.as_ref() {
+                    let mut gi = 0usize;
+                    for layer in &self.layers {
+                        if let Some(ple) = &layer.ple {
+                            unsafe {
+                                check_cu(
+                                    (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                                        snap.ple_conv_hist4.ptr,
+                                        ple.conv_hist4.ptr,
+                                        ple.conv_hist4.byte_len,
+                                        self.ctx.compute_stream,
+                                    ),
+                                    "DtoD(align64_snap_ple_end)",
+                                )?;
+                            }
+                        }
+                        if let AttnLayerGpu::Gdn {
+                            conv_state,
+                            ssm_state,
+                            ..
+                        } = &layer.attn
+                        {
+                            unsafe {
+                                check_cu(
+                                    (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                                        snap.gdn_conv[gi].ptr,
+                                        conv_state.ptr,
+                                        conv_state.byte_len,
+                                        self.ctx.compute_stream,
+                                    ),
+                                    "DtoD(align64_snap_gdn_conv_end)",
+                                )?;
+                                check_cu(
+                                    (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                                        snap.gdn_ssm[gi].ptr,
+                                        ssm_state.ptr,
+                                        ssm_state.byte_len,
+                                        self.ctx.compute_stream,
+                                    ),
+                                    "DtoD(align64_snap_gdn_ssm_end)",
+                                )?;
+                            }
+                            gi += 1;
+                        }
+                    }
+                }
+            }
+            if in_chunk_snap_local.is_some() || end_of_chunk_snap {
+                let rel = align64_target_pos - pf_start_pos_all;
+                let snap_p1 = tokens[rel - 1] as i64;
+                let snap_p2 = if rel >= 2 {
+                    tokens[rel - 2] as i64
+                } else {
+                    pf_prev1_before
+                };
+                let (df2_ctx_end, df2_lo) = self
+                    .dflash2
+                    .as_ref()
+                    .map(|d| {
+                        let (_, lo) = d.cur_seq_state();
+                        (align64_target_pos, lo.min(align64_target_pos))
+                    })
+                    .unwrap_or((align64_target_pos, align64_target_pos));
+                let mtp_pos = self
+                    .mtp
+                    .as_ref()
+                    .map_or(0, |m| m.committed_pos.min(align64_target_pos));
+                self.align64_snap_meta = Some(Q4Align64SnapMeta {
+                    slot: self.active_slot,
+                    pos: align64_target_pos,
+                    ple_prev1: snap_p1,
+                    ple_prev2: snap_p2,
+                    df2_ctx_end,
+                    df2_lo,
+                    mtp_pos,
+                });
             }
             let chunk_start_pos = start_pos as usize;
             self.pos += b;

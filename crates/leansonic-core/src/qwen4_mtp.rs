@@ -6314,6 +6314,8 @@ impl Qwen4GpuEngine {
         cur_tok: u32,
         max_k: usize,
     ) -> Result<(Vec<u32>, usize, usize, bool), String> {
+        self.ctx.bind_current()?;
+        self.has_decode_tokens = true;
         let cap = max_k.min(Q4_VERIFY_MAX_B - 1);
         if cap == 0 {
             let t = self.forward_token(cur_tok, true)?;
@@ -7045,6 +7047,8 @@ impl Qwen4GpuEngine {
         max_k: usize,
         grammar: &mut crate::grammar::CompiledGrammar,
     ) -> Result<(Vec<u32>, usize, usize, usize), String> {
+        self.ctx.bind_current()?;
+        self.has_decode_tokens = true;
         let cap = max_k.min(Q4_VERIFY_MAX_B - 1).min(7);
         if cap == 0 {
             let bs = grammar.allow_bitset().clone();

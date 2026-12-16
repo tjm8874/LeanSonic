@@ -2733,12 +2733,14 @@ impl Qwen4GpuEngine {
             let (p1_new, p2_new) = ple_hist_after[si][kk - 1];
             let dst_hc = if sl == 0 {
                 self.pos += kk;
+                self.has_decode_tokens = true;
                 self.ple_prev1 = p1_new;
                 self.ple_prev2 = p2_new;
                 self.d_hc.ptr
             } else {
                 let st = &mut self.extra_slots[sl - 1];
                 st.pos += kk;
+                st.has_decode_tokens = true;
                 st.ple_prev1 = p1_new;
                 st.ple_prev2 = p2_new;
                 st.d_hc.ptr

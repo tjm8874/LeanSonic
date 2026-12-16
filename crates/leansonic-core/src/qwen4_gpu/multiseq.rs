@@ -187,6 +187,7 @@ impl Qwen4GpuEngine {
             }
             self.extra_slots.push(Q4SlotState {
                 pos: 0,
+                has_decode_tokens: false,
                 ple_prev1: Q4_PLE_EOS_ID,
                 ple_prev2: Q4_PLE_EOS_ID,
                 ple_conv_hist4: DeviceBuf::alloc_zeroed(&self.ctx, 4 * 8192 * 4)?,
@@ -309,6 +310,7 @@ impl Qwen4GpuEngine {
         self.suffix_cursors.swap_with_slot0(slot);
         let s = &mut self.extra_slots[slot - 1];
         core::mem::swap(&mut self.pos, &mut s.pos);
+        core::mem::swap(&mut self.has_decode_tokens, &mut s.has_decode_tokens);
         core::mem::swap(&mut self.ple_prev1, &mut s.ple_prev1);
         core::mem::swap(&mut self.ple_prev2, &mut s.ple_prev2);
         core::mem::swap(&mut self.d_hc, &mut s.d_hc);
@@ -416,6 +418,7 @@ impl Qwen4GpuEngine {
                 self.num_slots()
             ));
         }
+        self.ctx.bind_current()?;
         self.wait_pending_gdn_commit()?;
         self.materialize_and_detach_slot_shared_prefix(slot)?;
         if let Some(df2) = &mut self.dflash2 {
@@ -438,6 +441,7 @@ impl Qwen4GpuEngine {
                 self.num_slots()
             ));
         }
+        self.ctx.bind_current()?;
         self.sync_pending_gdn_commit()?;
         self.detach_slot_shared_prefix(slot)?;
         if let Some(df2) = &mut self.dflash2 {
@@ -549,6 +553,7 @@ impl Qwen4GpuEngine {
                 self.ple_prev1 = s0;
                 let p = self.pos;
                 self.pos += 1;
+                self.has_decode_tokens = true;
                 (s0, s1, s2, p)
             } else {
                 let st = &mut self.extra_slots[sl - 1];
@@ -559,6 +564,7 @@ impl Qwen4GpuEngine {
                 st.ple_prev1 = s0;
                 let p = st.pos;
                 st.pos += 1;
+                st.has_decode_tokens = true;
                 (s0, s1, s2, p)
             };
             if cur_pos >= self.max_ctx {
@@ -2421,6 +2427,7 @@ impl Qwen4GpuEngine {
         }
 
         self.pos = target_pos;
+        self.has_decode_tokens = false;
         self.ple_prev1 = ple_prev1;
         self.ple_prev2 = ple_prev2;
         self.logits_dirty.set(false);
