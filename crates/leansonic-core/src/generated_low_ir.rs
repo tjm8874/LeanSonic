@@ -280,3 +280,107 @@ pub const fn is_superseded_tail_snapshot_966_ir(same_identity: bool, e_len: u64,
 pub const fn select_vmm_compression_type_967_ir(single_gpu: bool, handle_types: u64, dev_supported: bool, env_opt: bool) -> u64 {
     (if (((single_gpu && ((handle_types) == (0u64))) && dev_supported) && env_opt) { 1u64 } else { 0u64 })
 }
+
+/// Lean #979 LowRustIR: returns true iff min_match > 0, consensus_cap > 0, and min_match < n.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn copy_consensus_valid_input_979_ir(n: u64, min_match: u64, consensus_cap: u64) -> bool {
+    ((((0u64) < (min_match)) && ((0u64) < (consensus_cap))) && ((min_match) < (n)))
+}
+
+/// Lean #979 LowRustIR: lower bound of backward candidate scan (full history when min_match >= 10, else 8192-token window).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn copy_consensus_min_end_979_ir(n: u64, min_match: u64) -> u64 {
+    (if ((10u64) <= (min_match)) { min_match } else { ({ let _a = min_match; let _b = ((n).saturating_sub(1u64)).saturating_sub(8192u64); if _a >= _b { _a } else { _b } }) })
+}
+
+/// Lean #979 LowRustIR: loop guard for backward candidate scan (proves n_hits < 6 and min_end <= end_pos < n).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn copy_consensus_scan_continue_979_ir(has_more: bool, end_pos: u64, min_end: u64, n: u64, n_hits: u64) -> bool {
+    (((has_more && ((n_hits) < (6u64))) && ((min_end) <= (end_pos))) && ((end_pos) < (n)))
+}
+
+/// Lean #979 LowRustIR: capacity guard before writing hits[n_hits] (n_hits < 6).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn copy_consensus_can_push_hit_979_ir(n_hits: u64) -> bool {
+    ((n_hits) < (6u64))
+}
+
+/// Lean #979 LowRustIR: loop guard for backward match extension (m < 32, m < end_pos, m < n).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn copy_consensus_extend_continue_979_ir(m: u64, end_pos: u64, n: u64) -> bool {
+    ((((m) < (32u64)) && ((m) < (end_pos))) && ((m) < (n)))
+}
+
+/// Lean #979 LowRustIR: loop guard for longest-match selection (i < n_hits <= 6).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn copy_consensus_best_continue_979_ir(i: u64, n_hits: u64) -> bool {
+    (((i) < (n_hits)) && ((n_hits) <= (6u64)))
+}
+
+/// Lean #979 LowRustIR: strict improvement check (best_m < cand_m) preserving first longest on ties.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn copy_consensus_better_hit_979_ir(cand_m: u64, best_m: u64) -> bool {
+    ((best_m) < (cand_m))
+}
+
+/// Lean #979 LowRustIR: loop guard for pairwise consensus agreement (i < n_hits <= 6).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn copy_consensus_agree_continue_979_ir(i: u64, n_hits: u64) -> bool {
+    (((i) < (n_hits)) && ((n_hits) <= (6u64)))
+}
+
+/// Lean #979 LowRustIR: consensus draft length selector from hit count, longest match, and pairwise agreement.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn copy_consensus_take_len_979_ir(n_hits: u64, best_m: u64, max_agree: u64, second_m: u64, single_cap: u64, consensus_cap: u64) -> u64 {
+    (if ((n_hits) == (0u64)) { 0u64 } else { (if ((n_hits) == (1u64)) { (if ((10u64) <= (best_m)) { single_cap } else { (if ((7u64) <= (best_m)) { ({ let _a = single_cap; let _b = 5u64; if _a <= _b { _a } else { _b } }) } else { 0u64 }) }) } else { (if ((10u64) <= (max_agree)) { ({ let _a = max_agree; let _b = consensus_cap; if _a <= _b { _a } else { _b } }) } else { (if ((3u64) <= (max_agree)) { ({ let _a = max_agree; let _b = ({ let _a = single_cap; let _b = 7u64; if _a >= _b { _a } else { _b } }); if _a <= _b { _a } else { _b } }) } else { (if ((((second_m).saturating_add(2u64)) <= (best_m)) && ((8u64) <= (best_m))) { ({ let _a = single_cap; let _b = 5u64; if _a <= _b { _a } else { _b } }) } else { 0u64 }) }) }) }) })
+}
+
+/// Lean #979 LowRustIR: loop guard for cyclic output emission (i < take_len and best_end < n).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn copy_consensus_emit_continue_979_ir(i: u64, take_len: u64, best_end: u64, n: u64) -> bool {
+    (((i) < (take_len)) && ((best_end) < (n)))
+}
+
+/// Lean #979 LowRustIR: true iff output offset i reads directly from history (i < n - best_end) without overflow.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn copy_consensus_is_direct_read_979_ir(i: u64, best_end: u64, n: u64) -> bool {
+    ((i) < ((n).saturating_sub(best_end)))
+}
+
+/// Lean #979 LowRustIR: cyclic output reuse index i - (n - best_end) (proved strictly < i when wrapping).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn copy_consensus_cyclic_reuse_idx_979_ir(i: u64, best_end: u64, n: u64) -> u64 {
+    (i).saturating_sub((n).saturating_sub(best_end))
+}
+
+/// Lean #979 LowRustIR: cyclic continuation index end_pos + off % (n - end_pos) when end_pos < n, else 0.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn copy_consensus_cont_idx_979_ir(end_pos: u64, off: u64, n: u64) -> u64 {
+    (if ((end_pos) < (n)) { (end_pos).saturating_add((match (off).checked_rem((n).saturating_sub(end_pos)) { Some(v) => v, None => 0u64 })) } else { 0u64 })
+}

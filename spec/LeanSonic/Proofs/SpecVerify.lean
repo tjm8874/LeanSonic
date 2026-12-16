@@ -25,6 +25,7 @@
   and the Strata contributors); this proof is original to LeanSonic. See `CREDITS.md`.
 -/
 import LeanSonic.Axioms
+import LeanSonic.Core.LowRustIR
 
 namespace LeanSonic.Proofs
 
@@ -1741,5 +1742,530 @@ theorem spec_curvek_bucket_tables_valid_928 :
     q4SuffixMatchLenCap928 = 64 ∧
     q4SuffixMaxDelta928 = 32 := by
   decide
+
+-- ============================================================================
+-- Issue #979: `SuffixDrafter::copy_consensus` Candidate Scan, Selection &
+-- Cyclic Continuation Guards (`LowRustIR` SSOT + Safety Proofs)
+-- ============================================================================
+
+def copyConsensusMaxHits979 : Nat := 6
+def copyConsensusMaxMatch979 : Nat := 32
+def copyConsensusScanWindow979 : Nat := 8192
+
+def copyConsensusValidInput979 (n minMatch consensusCap : Nat) : Bool :=
+  decide (0 < minMatch) && decide (0 < consensusCap) && decide (minMatch < n)
+
+def copyConsensusMinEnd979 (n minMatch : Nat) : Nat :=
+  if 10 ≤ minMatch then minMatch
+  else Nat.max minMatch ((n - 1) - copyConsensusScanWindow979)
+
+def copyConsensusScanContinue979 (hasMore : Bool) (endPos minEnd n nHits : Nat) : Bool :=
+  hasMore && decide (nHits < copyConsensusMaxHits979) && decide (minEnd ≤ endPos) && decide (endPos < n)
+
+def copyConsensusCanPushHit979 (nHits : Nat) : Bool :=
+  decide (nHits < copyConsensusMaxHits979)
+
+def copyConsensusExtendContinue979 (m endPos n : Nat) : Bool :=
+  decide (m < copyConsensusMaxMatch979) && decide (m < endPos) && decide (m < n)
+
+def copyConsensusBestContinue979 (i nHits : Nat) : Bool :=
+  decide (i < nHits) && decide (nHits ≤ copyConsensusMaxHits979)
+
+def copyConsensusBetterHit979 (candM bestM : Nat) : Bool :=
+  decide (bestM < candM)
+
+def copyConsensusAgreeContinue979 (i nHits : Nat) : Bool :=
+  decide (i < nHits) && decide (nHits ≤ copyConsensusMaxHits979)
+
+def copyConsensusTakeLen979
+    (nHits bestM maxAgree secondM singleCap consensusCap : Nat) : Nat :=
+  if nHits = 0 then 0
+  else if nHits = 1 then
+    if 10 ≤ bestM then singleCap
+    else if 7 ≤ bestM then Nat.min singleCap 5
+    else 0
+  else
+    if 10 ≤ maxAgree then Nat.min maxAgree consensusCap
+    else if 3 ≤ maxAgree then Nat.min maxAgree (Nat.max singleCap 7)
+    else if LeanSonic.Core.HardwareAxioms.satAdd64 secondM 2 ≤ bestM ∧ 8 ≤ bestM then
+      Nat.min singleCap 5
+    else 0
+
+def copyConsensusEmitContinue979 (i takeLen bestEnd n : Nat) : Bool :=
+  decide (i < takeLen) && decide (bestEnd < n)
+
+def copyConsensusIsDirectRead979 (i bestEnd n : Nat) : Bool :=
+  decide (i < n - bestEnd)
+
+def copyConsensusCyclicReuseIdx979 (i bestEnd n : Nat) : Nat :=
+  i - (n - bestEnd)
+
+def copyConsensusContIdx979 (endPos off n : Nat) : Nat :=
+  if endPos < n then endPos + off % (n - endPos) else 0
+
+/-- Pure candidate append model with hard cap `6` (`#979`). -/
+def copyConsensusPushHit979 (hits : List (Nat × Nat)) (endPos m : Nat) : List (Nat × Nat) :=
+  if hits.length < copyConsensusMaxHits979 then hits ++ [(endPos, m)] else hits
+
+/-- Pure longest-match selection fold (`#979`): strictly longer match (`best.2 < h.2`) wins,
+    preserving earlier (most recent) candidate on ties. -/
+def copyConsensusSelectBest979 : List (Nat × Nat) → Nat × Nat → Nat × Nat
+  | [], best => best
+  | h :: rest, best =>
+      let nextBest := if best.2 < h.2 then h else best
+      copyConsensusSelectBest979 rest nextBest
+
+/-- Pure recursive cyclic output emission model (`#979`): reads `atTok (bestEnd + i)` while
+    `i < n - bestEnd`, otherwise reuses already-emitted `out[i - (n - bestEnd)]`. -/
+def copyConsensusEmitToken979 (atTok : Nat → Nat) (bestEnd n : Nat) : Nat → Nat
+  | i =>
+      if hEnd : bestEnd < n then
+        if hDir : i < n - bestEnd then
+          atTok (bestEnd + i)
+        else
+          have hDec : i - (n - bestEnd) < i := by omega
+          copyConsensusEmitToken979 atTok bestEnd n (i - (n - bestEnd))
+      else
+        0
+termination_by i => i
+
+/-- **Theorem (`copy_consensus_scan_guard_bounds_979`, Issue #979)**:
+    Whenever the backward scan continuation guard holds, `nHits < 6` (safe write to 6-slot
+    `hits[n_hits]`) and `minEnd ≤ endPos < n` (valid cyclic span `n - endPos > 0`). -/
+theorem copy_consensus_scan_guard_bounds_979
+    (hasMore : Bool) (endPos minEnd n nHits : Nat)
+    (h : copyConsensusScanContinue979 hasMore endPos minEnd n nHits = true) :
+    nHits < copyConsensusMaxHits979 ∧ minEnd ≤ endPos ∧ endPos < n := by
+  simp only [copyConsensusScanContinue979, Bool.and_eq_true, decide_eq_true_eq] at h
+  exact ⟨h.1.1.2, h.1.2, h.2⟩
+
+/-- **Theorem (`copy_consensus_extend_guard_bounds_979`, Issue #979)**:
+    Whenever the backward match-extension guard holds, `m < 32` and `m + 1 ≤ endPos` and
+    `m + 1 ≤ n` (so backward offsets `endPos - m - 1 < endPos` and `n - m - 1 < n` never underflow). -/
+theorem copy_consensus_extend_guard_bounds_979
+    (m endPos n : Nat)
+    (h : copyConsensusExtendContinue979 m endPos n = true) :
+    m < copyConsensusMaxMatch979 ∧ m + 1 ≤ endPos ∧ m + 1 ≤ n := by
+  simp only [copyConsensusExtendContinue979, Bool.and_eq_true, decide_eq_true_eq] at h
+  omega
+
+/-- **Theorem (`copy_consensus_push_hit_cap_979`, Issue #979)**:
+    Appending a candidate hit preserves the hard 6-element capacity bound and increments
+    length by exactly 1 whenever `hits.length < 6`. -/
+theorem copy_consensus_push_hit_cap_979
+    (hits : List (Nat × Nat)) (endPos m : Nat)
+    (hLen : hits.length ≤ copyConsensusMaxHits979) :
+    (copyConsensusPushHit979 hits endPos m).length ≤ copyConsensusMaxHits979 ∧
+    (hits.length < copyConsensusMaxHits979 →
+      (copyConsensusPushHit979 hits endPos m).length = hits.length + 1) := by
+  unfold copyConsensusPushHit979
+  by_cases hLt : hits.length < copyConsensusMaxHits979
+  · simp [hLt]
+    omega
+  · simp [hLt]
+    omega
+
+/-- **Theorem (`copy_consensus_best_and_agree_bounds_979`, Issue #979)**:
+    Both longest-match selection and pairwise consensus loop guards imply `i < nHits` and
+    `i < 6` (zero out-of-bounds reads on the 6-element `hits` array). -/
+theorem copy_consensus_best_and_agree_bounds_979
+    (i nHits : Nat)
+    (h : copyConsensusBestContinue979 i nHits = true) :
+    i < nHits ∧ i < copyConsensusMaxHits979 ∧ copyConsensusAgreeContinue979 i nHits = true := by
+  simp only [copyConsensusBestContinue979, copyConsensusAgreeContinue979,
+    Bool.and_eq_true, decide_eq_true_eq] at *
+  exact ⟨h.1, Nat.lt_of_lt_of_le h.1 h.2, h⟩
+
+private theorem copy_consensus_select_best_ge_init_979
+    (rest : List (Nat × Nat)) (init : Nat × Nat) :
+    init.2 ≤ (copyConsensusSelectBest979 rest init).2 ∧
+    (∀ p ∈ rest, p.2 ≤ (copyConsensusSelectBest979 rest init).2) := by
+  induction rest generalizing init with
+  | nil =>
+      exact ⟨Nat.le_refl _, fun _ hp => nomatch hp⟩
+  | cons h tl ih =>
+      unfold copyConsensusSelectBest979
+      let nextBest := if init.2 < h.2 then h else init
+      have hSpec := ih nextBest
+      have hInitLe : init.2 ≤ nextBest.2 := by
+        dsimp [nextBest]
+        by_cases hCmp : init.2 < h.2
+        · simp [hCmp]; omega
+        · simp [hCmp]
+      have hHeadLe : h.2 ≤ nextBest.2 := by
+        dsimp [nextBest]
+        by_cases hCmp : init.2 < h.2
+        · simp [hCmp]
+        · simp [hCmp]; omega
+      refine ⟨Nat.le_trans hInitLe hSpec.1, ?_⟩
+      intro p hp
+      cases hp with
+      | head => exact Nat.le_trans hHeadLe hSpec.1
+      | tail _ hMem => exact hSpec.2 p hMem
+
+/-- **Theorem (`copy_consensus_select_best_ge_all_979`, Issue #979)**:
+    The selected longest-match candidate has match length at least as large as every
+    candidate in `h :: rest`. -/
+theorem copy_consensus_select_best_ge_all_979
+    (h : Nat × Nat) (rest : List (Nat × Nat)) :
+    ∀ p ∈ h :: rest, p.2 ≤ (copyConsensusSelectBest979 rest h).2 := by
+  have hAux := copy_consensus_select_best_ge_init_979 rest h
+  intro p hp
+  cases hp with
+  | head => exact hAux.1
+  | tail _ hMem => exact hAux.2 p hMem
+
+/-- **Theorem (`copy_consensus_cont_idx_in_bounds_979`, Issue #979)**:
+    Whenever `endPos < n`, the cyclic continuation index `endPos + (off % (n - endPos))`
+    satisfies `endPos ≤ idx < n` (positive modulus, zero OOB). -/
+theorem copy_consensus_cont_idx_in_bounds_979
+    (endPos off n : Nat) (hEnd : endPos < n) :
+    endPos ≤ copyConsensusContIdx979 endPos off n ∧
+    copyConsensusContIdx979 endPos off n < n := by
+  unfold copyConsensusContIdx979
+  simp only [hEnd, ↓reduceIte]
+  have hSpan : 0 < n - endPos := Nat.sub_pos_of_lt hEnd
+  have hMod : off % (n - endPos) < n - endPos := Nat.mod_lt off hSpan
+  omega
+
+/-- **Theorem (`copy_consensus_cyclic_reuse_strictly_lt_979`, Issue #979)**:
+    Whenever `bestEnd < n` and emission wraps past history (`isDirectRead = false`),
+    the output-reuse index satisfies `i - (n - bestEnd) < i` (strictly reads an already
+    emitted element of `out`). -/
+theorem copy_consensus_cyclic_reuse_strictly_lt_979
+    (i bestEnd n : Nat)
+    (hEnd : bestEnd < n)
+    (hWrap : copyConsensusIsDirectRead979 i bestEnd n = false) :
+    copyConsensusCyclicReuseIdx979 i bestEnd n < i := by
+  simp only [copyConsensusIsDirectRead979, decide_eq_false_iff_not] at hWrap
+  unfold copyConsensusCyclicReuseIdx979
+  omega
+
+/-- **Theorem (`copy_consensus_cyclic_reuse_equiv_mod_979`, Issue #979)**:
+    For every `bestEnd < n` and output offset `i`, recursive cyclic output reuse emits the
+    exact same token as direct periodic indexing `atTok (bestEnd + i % (n - bestEnd))`. -/
+theorem copy_consensus_cyclic_reuse_equiv_mod_979
+    (atTok : Nat → Nat) (bestEnd n : Nat) (hEnd : bestEnd < n) :
+    ∀ i, copyConsensusEmitToken979 atTok bestEnd n i =
+      atTok (copyConsensusContIdx979 bestEnd i n) := by
+  intro i
+  induction i using Nat.strongRecOn with
+  | ind i ih =>
+      unfold copyConsensusEmitToken979 copyConsensusContIdx979
+      simp only [hEnd, ↓reduceDIte, ↓reduceIte]
+      by_cases hDir : i < n - bestEnd
+      · simp only [hDir, ↓reduceDIte, Nat.mod_eq_of_lt hDir]
+      · simp only [hDir, ↓reduceDIte]
+        have hSubLt : i - (n - bestEnd) < i := by omega
+        have hRec := ih (i - (n - bestEnd)) hSubLt
+        unfold copyConsensusContIdx979 at hRec
+        simp only [hEnd, ↓reduceIte] at hRec
+        rw [hRec]
+        have hModEq : (i - (n - bestEnd)) % (n - bestEnd) = i % (n - bestEnd) := by
+          rw [← Nat.add_mod_right (i - (n - bestEnd)) (n - bestEnd),
+              Nat.sub_add_cancel (Nat.le_of_not_lt hDir)]
+        rw [hModEq]
+
+-- LowRustIR descriptors for `copy_consensus` (#979)
+
+def irCopyConsensusValidInput979Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .and (.and (.lt (.lit 0) (.var "min_match")) (.lt (.lit 0) (.var "consensus_cap")))
+       (.lt (.var "min_match") (.var "n"))
+
+def irCopyConsensusValidInput979Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "copy_consensus_valid_input_979_ir"
+    doc := "Lean #979 LowRustIR: returns true iff min_match > 0, consensus_cap > 0, and min_match < n."
+    params := [("n", .u64), ("min_match", .u64), ("consensus_cap", .u64)]
+    body := .retBool irCopyConsensusValidInput979Expr }
+
+def irCopyConsensusMinEnd979Expr : LeanSonic.Core.LowRustIR.U64Expr :=
+  .ite (.le (.lit 10) (.var "min_match"))
+       (.var "min_match")
+       (.max (.var "min_match") (.satSub (.satSub (.var "n") (.lit 1)) (.lit 8192)))
+
+def irCopyConsensusMinEnd979Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "copy_consensus_min_end_979_ir"
+    doc := "Lean #979 LowRustIR: lower bound of backward candidate scan (full history when min_match >= 10, else 8192-token window)."
+    params := [("n", .u64), ("min_match", .u64)]
+    body := .retU64 irCopyConsensusMinEnd979Expr }
+
+def irCopyConsensusScanContinue979Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .and (.and (.and (.var "has_more") (.lt (.var "n_hits") (.lit 6)))
+             (.le (.var "min_end") (.var "end_pos")))
+       (.lt (.var "end_pos") (.var "n"))
+
+def irCopyConsensusScanContinue979Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "copy_consensus_scan_continue_979_ir"
+    doc := "Lean #979 LowRustIR: loop guard for backward candidate scan (proves n_hits < 6 and min_end <= end_pos < n)."
+    params := [("has_more", .bool), ("end_pos", .u64), ("min_end", .u64), ("n", .u64), ("n_hits", .u64)]
+    body := .retBool irCopyConsensusScanContinue979Expr }
+
+def irCopyConsensusCanPushHit979Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .lt (.var "n_hits") (.lit 6)
+
+def irCopyConsensusCanPushHit979Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "copy_consensus_can_push_hit_979_ir"
+    doc := "Lean #979 LowRustIR: capacity guard before writing hits[n_hits] (n_hits < 6)."
+    params := [("n_hits", .u64)]
+    body := .retBool irCopyConsensusCanPushHit979Expr }
+
+def irCopyConsensusExtendContinue979Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .and (.and (.lt (.var "m") (.lit 32)) (.lt (.var "m") (.var "end_pos")))
+       (.lt (.var "m") (.var "n"))
+
+def irCopyConsensusExtendContinue979Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "copy_consensus_extend_continue_979_ir"
+    doc := "Lean #979 LowRustIR: loop guard for backward match extension (m < 32, m < end_pos, m < n)."
+    params := [("m", .u64), ("end_pos", .u64), ("n", .u64)]
+    body := .retBool irCopyConsensusExtendContinue979Expr }
+
+def irCopyConsensusBestContinue979Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .and (.lt (.var "i") (.var "n_hits")) (.le (.var "n_hits") (.lit 6))
+
+def irCopyConsensusBestContinue979Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "copy_consensus_best_continue_979_ir"
+    doc := "Lean #979 LowRustIR: loop guard for longest-match selection (i < n_hits <= 6)."
+    params := [("i", .u64), ("n_hits", .u64)]
+    body := .retBool irCopyConsensusBestContinue979Expr }
+
+def irCopyConsensusBetterHit979Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .lt (.var "best_m") (.var "cand_m")
+
+def irCopyConsensusBetterHit979Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "copy_consensus_better_hit_979_ir"
+    doc := "Lean #979 LowRustIR: strict improvement check (best_m < cand_m) preserving first longest on ties."
+    params := [("cand_m", .u64), ("best_m", .u64)]
+    body := .retBool irCopyConsensusBetterHit979Expr }
+
+def irCopyConsensusAgreeContinue979Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .and (.lt (.var "i") (.var "n_hits")) (.le (.var "n_hits") (.lit 6))
+
+def irCopyConsensusAgreeContinue979Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "copy_consensus_agree_continue_979_ir"
+    doc := "Lean #979 LowRustIR: loop guard for pairwise consensus agreement (i < n_hits <= 6)."
+    params := [("i", .u64), ("n_hits", .u64)]
+    body := .retBool irCopyConsensusAgreeContinue979Expr }
+
+def irCopyConsensusTakeLen979Expr : LeanSonic.Core.LowRustIR.U64Expr :=
+  .ite (.eq (.var "n_hits") (.lit 0))
+    (.lit 0)
+    (.ite (.eq (.var "n_hits") (.lit 1))
+      (.ite (.le (.lit 10) (.var "best_m"))
+        (.var "single_cap")
+        (.ite (.le (.lit 7) (.var "best_m")) (.min (.var "single_cap") (.lit 5)) (.lit 0)))
+      (.ite (.le (.lit 10) (.var "max_agree"))
+        (.min (.var "max_agree") (.var "consensus_cap"))
+        (.ite (.le (.lit 3) (.var "max_agree"))
+          (.min (.var "max_agree") (.max (.var "single_cap") (.lit 7)))
+          (.ite (.and (.le (.satAdd (.var "second_m") (.lit 2)) (.var "best_m"))
+                      (.le (.lit 8) (.var "best_m")))
+            (.min (.var "single_cap") (.lit 5))
+            (.lit 0)))))
+
+def irCopyConsensusTakeLen979Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "copy_consensus_take_len_979_ir"
+    doc := "Lean #979 LowRustIR: consensus draft length selector from hit count, longest match, and pairwise agreement."
+    params :=
+      [ ("n_hits", .u64), ("best_m", .u64), ("max_agree", .u64)
+      , ("second_m", .u64), ("single_cap", .u64), ("consensus_cap", .u64) ]
+    body := .retU64 irCopyConsensusTakeLen979Expr }
+
+def irCopyConsensusEmitContinue979Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .and (.lt (.var "i") (.var "take_len")) (.lt (.var "best_end") (.var "n"))
+
+def irCopyConsensusEmitContinue979Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "copy_consensus_emit_continue_979_ir"
+    doc := "Lean #979 LowRustIR: loop guard for cyclic output emission (i < take_len and best_end < n)."
+    params := [("i", .u64), ("take_len", .u64), ("best_end", .u64), ("n", .u64)]
+    body := .retBool irCopyConsensusEmitContinue979Expr }
+
+def irCopyConsensusIsDirectRead979Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .lt (.var "i") (.satSub (.var "n") (.var "best_end"))
+
+def irCopyConsensusIsDirectRead979Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "copy_consensus_is_direct_read_979_ir"
+    doc := "Lean #979 LowRustIR: true iff output offset i reads directly from history (i < n - best_end) without overflow."
+    params := [("i", .u64), ("best_end", .u64), ("n", .u64)]
+    body := .retBool irCopyConsensusIsDirectRead979Expr }
+
+def irCopyConsensusCyclicReuseIdx979Expr : LeanSonic.Core.LowRustIR.U64Expr :=
+  .satSub (.var "i") (.satSub (.var "n") (.var "best_end"))
+
+def irCopyConsensusCyclicReuseIdx979Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "copy_consensus_cyclic_reuse_idx_979_ir"
+    doc := "Lean #979 LowRustIR: cyclic output reuse index i - (n - best_end) (proved strictly < i when wrapping)."
+    params := [("i", .u64), ("best_end", .u64), ("n", .u64)]
+    body := .retU64 irCopyConsensusCyclicReuseIdx979Expr }
+
+def irCopyConsensusContIdx979Expr : LeanSonic.Core.LowRustIR.U64Expr :=
+  .ite (.lt (.var "end_pos") (.var "n"))
+    (.satAdd (.var "end_pos") (.mod (.var "off") (.satSub (.var "n") (.var "end_pos"))))
+    (.lit 0)
+
+def irCopyConsensusContIdx979Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "copy_consensus_cont_idx_979_ir"
+    doc := "Lean #979 LowRustIR: cyclic continuation index end_pos + off % (n - end_pos) when end_pos < n, else 0."
+    params := [("end_pos", .u64), ("off", .u64), ("n", .u64)]
+    body := .retU64 irCopyConsensusContIdx979Expr }
+
+def copyConsensusLowRustIr979Fns : List LeanSonic.Core.LowRustIR.FnDecl :=
+  [ irCopyConsensusValidInput979Fn
+  , irCopyConsensusMinEnd979Fn
+  , irCopyConsensusScanContinue979Fn
+  , irCopyConsensusCanPushHit979Fn
+  , irCopyConsensusExtendContinue979Fn
+  , irCopyConsensusBestContinue979Fn
+  , irCopyConsensusBetterHit979Fn
+  , irCopyConsensusAgreeContinue979Fn
+  , irCopyConsensusTakeLen979Fn
+  , irCopyConsensusEmitContinue979Fn
+  , irCopyConsensusIsDirectRead979Fn
+  , irCopyConsensusCyclicReuseIdx979Fn
+  , irCopyConsensusContIdx979Fn ]
+
+/-- **Universal `LowRustIR` Equivalence (`ir_copy_consensus_guards_exact_979`, Issue #979)**:
+    The 12 non-wrapping `#979` `copy_consensus` guard/length/index functions emitted by
+    `LowRustIR` match their Lean 4 specifications identically across all inputs. -/
+theorem ir_copy_consensus_guards_exact_979
+    (hasMore : Bool) (n minMatch consensusCap endPos minEnd nHits m i takeLen bestEnd : Nat)
+    (candM bestM maxAgree secondM singleCap : Nat) :
+    let env : LeanSonic.Core.LowRustIR.Env :=
+      { u64Val := fun s =>
+          match s with
+          | "n" => n
+          | "min_match" => minMatch
+          | "consensus_cap" => consensusCap
+          | "end_pos" => endPos
+          | "min_end" => minEnd
+          | "n_hits" => nHits
+          | "m" => m
+          | "i" => i
+          | "take_len" => takeLen
+          | "best_end" => bestEnd
+          | "cand_m" => candM
+          | "best_m" => bestM
+          | "max_agree" => maxAgree
+          | "second_m" => secondM
+          | "single_cap" => singleCap
+          | _ => 0
+        boolVal := fun s => match s with | "has_more" => hasMore | _ => false }
+    LeanSonic.Core.LowRustIR.evalBool env irCopyConsensusValidInput979Expr =
+      copyConsensusValidInput979 n minMatch consensusCap ∧
+    LeanSonic.Core.LowRustIR.evalU64 env irCopyConsensusMinEnd979Expr =
+      copyConsensusMinEnd979 n minMatch ∧
+    LeanSonic.Core.LowRustIR.evalBool env irCopyConsensusScanContinue979Expr =
+      copyConsensusScanContinue979 hasMore endPos minEnd n nHits ∧
+    LeanSonic.Core.LowRustIR.evalBool env irCopyConsensusCanPushHit979Expr =
+      copyConsensusCanPushHit979 nHits ∧
+    LeanSonic.Core.LowRustIR.evalBool env irCopyConsensusExtendContinue979Expr =
+      copyConsensusExtendContinue979 m endPos n ∧
+    LeanSonic.Core.LowRustIR.evalBool env irCopyConsensusBestContinue979Expr =
+      copyConsensusBestContinue979 i nHits ∧
+    LeanSonic.Core.LowRustIR.evalBool env irCopyConsensusBetterHit979Expr =
+      copyConsensusBetterHit979 candM bestM ∧
+    LeanSonic.Core.LowRustIR.evalBool env irCopyConsensusAgreeContinue979Expr =
+      copyConsensusAgreeContinue979 i nHits ∧
+    LeanSonic.Core.LowRustIR.evalU64 env irCopyConsensusTakeLen979Expr =
+      copyConsensusTakeLen979 nHits bestM maxAgree secondM singleCap consensusCap ∧
+    LeanSonic.Core.LowRustIR.evalBool env irCopyConsensusEmitContinue979Expr =
+      copyConsensusEmitContinue979 i takeLen bestEnd n ∧
+    LeanSonic.Core.LowRustIR.evalBool env irCopyConsensusIsDirectRead979Expr =
+      copyConsensusIsDirectRead979 i bestEnd n ∧
+    LeanSonic.Core.LowRustIR.evalU64 env irCopyConsensusCyclicReuseIdx979Expr =
+      copyConsensusCyclicReuseIdx979 i bestEnd n := by
+  have hMin0 : Nat.min (2 ^ 64 - 1) 0 = 0 := by decide
+  have hMin1 : Nat.min (2 ^ 64 - 1) 1 = 1 := by decide
+  have hMin2 : Nat.min (2 ^ 64 - 1) 2 = 2 := by decide
+  have hMin3 : Nat.min (2 ^ 64 - 1) 3 = 3 := by decide
+  have hMin5 : Nat.min (2 ^ 64 - 1) 5 = 5 := by decide
+  have hMin6 : Nat.min (2 ^ 64 - 1) 6 = 6 := by decide
+  have hMin7 : Nat.min (2 ^ 64 - 1) 7 = 7 := by decide
+  have hMin8 : Nat.min (2 ^ 64 - 1) 8 = 8 := by decide
+  have hMin10 : Nat.min (2 ^ 64 - 1) 10 = 10 := by decide
+  have hMin32 : Nat.min (2 ^ 64 - 1) 32 = 32 := by decide
+  have hMin8192 : Nat.min (2 ^ 64 - 1) 8192 = 8192 := by decide
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · simp [irCopyConsensusValidInput979Expr, copyConsensusValidInput979,
+      LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool,
+      LeanSonic.Core.HardwareAxioms.u64MaxNat, hMin0]
+  · unfold copyConsensusMinEnd979 copyConsensusScanWindow979
+    simp only [irCopyConsensusMinEnd979Expr,
+      LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool,
+      LeanSonic.Core.HardwareAxioms.u64MaxNat, hMin1, hMin10, hMin8192]
+    by_cases h10 : 10 ≤ minMatch <;> simp [h10]
+  · simp only [irCopyConsensusScanContinue979Expr, copyConsensusScanContinue979,
+      copyConsensusMaxHits979, LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool,
+      LeanSonic.Core.HardwareAxioms.u64MaxNat, hMin6]; rfl
+  · simp only [irCopyConsensusCanPushHit979Expr, copyConsensusCanPushHit979,
+      copyConsensusMaxHits979, LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool,
+      LeanSonic.Core.HardwareAxioms.u64MaxNat, hMin6]; rfl
+  · simp only [irCopyConsensusExtendContinue979Expr, copyConsensusExtendContinue979,
+      copyConsensusMaxMatch979, LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool,
+      LeanSonic.Core.HardwareAxioms.u64MaxNat, hMin32]; rfl
+  · simp only [irCopyConsensusBestContinue979Expr, copyConsensusBestContinue979,
+      copyConsensusMaxHits979, LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool,
+      LeanSonic.Core.HardwareAxioms.u64MaxNat, hMin6]; rfl
+  · simp [irCopyConsensusBetterHit979Expr, copyConsensusBetterHit979,
+      LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool]
+  · simp only [irCopyConsensusAgreeContinue979Expr, copyConsensusAgreeContinue979,
+      copyConsensusMaxHits979, LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool,
+      LeanSonic.Core.HardwareAxioms.u64MaxNat, hMin6]; rfl
+  · simp only [irCopyConsensusTakeLen979Expr, copyConsensusTakeLen979,
+      LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool,
+      LeanSonic.Core.HardwareAxioms.u64MaxNat,
+      hMin0, hMin1, hMin2, hMin3, hMin5, hMin7, hMin8, hMin10]
+    by_cases h0 : nHits = 0
+    · simp [h0]
+    · by_cases h1 : nHits = 1
+      · simp only [h1, ↓reduceIte, decide_true]
+        by_cases hb10 : 10 ≤ bestM
+        · simp [hb10]
+        · by_cases hb7 : 7 ≤ bestM <;> simp [hb10, hb7]
+      · simp only [h0, h1, ↓reduceIte, decide_false]
+        by_cases ha10 : 10 ≤ maxAgree
+        · simp [ha10]
+        · by_cases ha3 : 3 ≤ maxAgree
+          · simp [ha10, ha3]
+          · by_cases hs : LeanSonic.Core.HardwareAxioms.satAdd64 secondM 2 ≤ bestM
+            · by_cases hb8 : 8 ≤ bestM <;> simp [ha10, ha3, hs, hb8]
+            · simp [ha10, ha3, hs]
+  · simp [irCopyConsensusEmitContinue979Expr, copyConsensusEmitContinue979,
+      LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool]
+  · simp [irCopyConsensusIsDirectRead979Expr, copyConsensusIsDirectRead979,
+      LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool]
+  · simp [irCopyConsensusCyclicReuseIdx979Expr, copyConsensusCyclicReuseIdx979,
+      LeanSonic.Core.LowRustIR.evalU64]
+
+/-- **Universal `LowRustIR` Equivalence (`ir_copy_consensus_cont_idx_exact_979`, Issue #979)**:
+    For every valid `u64` history length `n ≤ u64MaxNat`, the emitted
+    `copy_consensus_cont_idx_979_ir` matches `copyConsensusContIdx979` with zero saturation. -/
+theorem ir_copy_consensus_cont_idx_exact_979
+    (endPos off n : Nat) (hN : n ≤ LeanSonic.Core.HardwareAxioms.u64MaxNat) :
+    let env : LeanSonic.Core.LowRustIR.Env :=
+      { u64Val := fun s =>
+          match s with
+          | "end_pos" => endPos
+          | "off" => off
+          | "n" => n
+          | _ => 0
+        boolVal := fun _ => false }
+    LeanSonic.Core.LowRustIR.evalU64 env irCopyConsensusContIdx979Expr =
+      copyConsensusContIdx979 endPos off n := by
+  have hMin0 : Nat.min (2 ^ 64 - 1) 0 = 0 := by decide
+  simp only [irCopyConsensusContIdx979Expr, copyConsensusContIdx979,
+    LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool,
+    LeanSonic.Core.HardwareAxioms.u64MaxNat, hMin0]
+  by_cases hE : endPos < n
+  · have hNe : (n - endPos == 0) = false := by
+      simp [beq_eq_false_iff_ne]
+      omega
+    have hModLt : off % (n - endPos) < n - endPos := Nat.mod_lt off (by omega)
+    have hSumLe : endPos + off % (n - endPos) ≤ 2 ^ 64 - 1 := by
+      unfold LeanSonic.Core.HardwareAxioms.u64MaxNat at hN
+      omega
+    simp only [hE, decide_true, ↓reduceIte, hNe, Bool.false_eq_true,
+      LeanSonic.Core.HardwareAxioms.satAdd64, LeanSonic.Core.HardwareAxioms.u64MaxNat]
+    exact Nat.min_eq_right hSumLe
+  · simp [hE]
 
 end LeanSonic.Proofs

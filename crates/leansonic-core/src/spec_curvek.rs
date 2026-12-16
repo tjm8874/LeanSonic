@@ -608,11 +608,17 @@ impl SuffixDrafter {
         Vec::new()
     }
 
-    /// Multi-occurrence suffix consensus copy (`#524`):
+    /// Multi-occurrence suffix consensus copy (`#524`, `#979`):
     /// Inspects up to the 6 latest occurrences of the `min_match`-token suffix, selects the
     /// longest backward match, and—when `>= 2` occurrences exist—truncates the continuation right
     /// at the first divergent variable slot (`0` wasted over-draft tokens & `0` rollback on
     /// incrementing IDs/numbers, while unlocking up to `consensus_cap` on invariant spans!).
+    ///
+    /// All loop bounds, hit-capacity checks, consensus length rules, and cyclic output-reuse
+    /// indices are driven by Lean 4 `LowRustIR` (`copy_consensus_scan_guard_bounds_979`,
+    /// `copy_consensus_extend_guard_bounds_979`, `copy_consensus_best_and_agree_bounds_979`,
+    /// `copy_consensus_cont_idx_in_bounds_979`, `copy_consensus_cyclic_reuse_strictly_lt_979`,
+    /// `copy_consensus_cyclic_reuse_equiv_mod_979`).
     pub fn copy_consensus(
         history: &[u32],
         next_tok: u32,
@@ -621,83 +627,125 @@ impl SuffixDrafter {
         consensus_cap: usize,
     ) -> Vec<u32> {
         let n = history.len() + 1;
-        if min_match == 0 || consensus_cap == 0 || n <= min_match {
+        if !crate::generated_low_ir::copy_consensus_valid_input_979_ir(
+            n as u64,
+            min_match as u64,
+            consensus_cap as u64,
+        ) {
             return Vec::new();
         }
         let at = |i: usize| if i + 1 == n { next_tok } else { history[i] };
-        let scan_win = if min_match >= 10 { usize::MAX } else { 8192 };
-        let min_end = n.saturating_sub(1).saturating_sub(scan_win).max(min_match);
+        let min_end =
+            crate::generated_low_ir::copy_consensus_min_end_979_ir(n as u64, min_match as u64)
+                as usize;
         let mut hits = [(0usize, 0usize); 6];
         let mut n_hits = 0usize;
-        for end in (min_end..n).rev() {
+        let mut end = n - 1;
+        let mut has_more = true;
+        while crate::generated_low_ir::copy_consensus_scan_continue_979_ir(
+            has_more,
+            end as u64,
+            min_end as u64,
+            n as u64,
+            n_hits as u64,
+        ) {
             if (1..=min_match).all(|j| at(end - j) == at(n - j)) {
                 let mut m = min_match;
-                while m < 32 && m < end && m < n && at(end - m - 1) == at(n - m - 1) {
+                while crate::generated_low_ir::copy_consensus_extend_continue_979_ir(
+                    m as u64, end as u64, n as u64,
+                ) && at(end - m - 1) == at(n - m - 1)
+                {
                     m += 1;
                 }
-                hits[n_hits] = (end, m);
-                n_hits += 1;
-                if n_hits == hits.len() {
-                    break;
+                if crate::generated_low_ir::copy_consensus_can_push_hit_979_ir(n_hits as u64) {
+                    hits[n_hits] = (end, m);
+                    n_hits += 1;
                 }
+            }
+            if end == min_end {
+                has_more = false;
+            } else {
+                end -= 1;
             }
         }
         if n_hits == 0 {
             return Vec::new();
         }
-        let cont = |end: usize, off: usize| -> u32 {
-            let span = n - end;
-            at(end + (off % span))
+        let cont = |end_pos: usize, off: usize| -> u32 {
+            let idx = crate::generated_low_ir::copy_consensus_cont_idx_979_ir(
+                end_pos as u64,
+                off as u64,
+                n as u64,
+            ) as usize;
+            at(idx)
         };
         let mut best_idx = 0usize;
-        for i in 1..n_hits {
-            if hits[i].1 > hits[best_idx].1 {
-                best_idx = i;
+        let mut bi = 1usize;
+        while crate::generated_low_ir::copy_consensus_best_continue_979_ir(bi as u64, n_hits as u64)
+        {
+            if crate::generated_low_ir::copy_consensus_better_hit_979_ir(
+                hits[bi].1 as u64,
+                hits[best_idx].1 as u64,
+            ) {
+                best_idx = bi;
             }
+            bi += 1;
         }
         let (best_end, best_m) = hits[best_idx];
-        let take_len = if n_hits == 1 {
-            if best_m >= 10 {
-                single_cap
-            } else if best_m >= 7 {
-                single_cap.min(5)
-            } else {
-                return Vec::new();
-            }
-        } else {
-            let mut max_agree = 0usize;
-            let mut second_m = 0usize;
-            for (i, &(other_end, other_m)) in hits[..n_hits].iter().enumerate() {
-                if i == best_idx {
-                    continue;
+        let mut max_agree = 0usize;
+        let mut second_m = 0usize;
+        if n_hits >= 2 {
+            let mut oi = 0usize;
+            while crate::generated_low_ir::copy_consensus_agree_continue_979_ir(
+                oi as u64,
+                n_hits as u64,
+            ) {
+                if oi != best_idx {
+                    let (other_end, other_m) = hits[oi];
+                    second_m = second_m.max(other_m);
+                    let ag = (0..consensus_cap)
+                        .take_while(|&k| cont(best_end, k) == cont(other_end, k))
+                        .count();
+                    max_agree = max_agree.max(ag);
                 }
-                second_m = second_m.max(other_m);
-                let ag = (0..consensus_cap)
-                    .take_while(|&k| cont(best_end, k) == cont(other_end, k))
-                    .count();
-                max_agree = max_agree.max(ag);
+                oi += 1;
             }
-            if max_agree >= 10 {
-                max_agree.min(consensus_cap)
-            } else if max_agree >= 3 {
-                max_agree.min(single_cap.max(7))
-            } else if best_m >= second_m + 2 && best_m >= 8 {
-                single_cap.min(5)
-            } else {
-                return Vec::new();
-            }
-        };
+        }
+        let take_len = crate::generated_low_ir::copy_consensus_take_len_979_ir(
+            n_hits as u64,
+            best_m as u64,
+            max_agree as u64,
+            second_m as u64,
+            single_cap as u64,
+            consensus_cap as u64,
+        ) as usize;
         if take_len == 0 {
             return Vec::new();
         }
         let mut out = Vec::with_capacity(take_len);
-        for i in 0..take_len {
-            let t = if best_end + i < n {
+        let mut i = 0usize;
+        while crate::generated_low_ir::copy_consensus_emit_continue_979_ir(
+            i as u64,
+            take_len as u64,
+            best_end as u64,
+            n as u64,
+        ) {
+            let t = if crate::generated_low_ir::copy_consensus_is_direct_read_979_ir(
+                i as u64,
+                best_end as u64,
+                n as u64,
+            ) {
                 at(best_end + i)
             } else {
-                out[i - (n - best_end)]
+                let reuse = crate::generated_low_ir::copy_consensus_cyclic_reuse_idx_979_ir(
+                    i as u64,
+                    best_end as u64,
+                    n as u64,
+                ) as usize;
+                out[reuse]
             };
             out.push(t);
+            i += 1;
         }
         out
     }
@@ -1147,6 +1195,215 @@ mod tests {
         h_long.push(72);
         h_long.extend_from_slice(&[1, 2, 3]);
         assert_eq!(SuffixDrafter::copy_consensus(&h_long, 4, 4, 5, 15), span);
+    }
+
+    /// Pure reference oracle mirroring the Lean 4 specification (`SpecVerify.lean`, `#979`)
+    /// with configurable `max_hits` and `cyclic_shift` (0 = exact oracle; ±1 = planted mutant).
+    fn lean_copy_consensus_oracle_979(
+        history: &[u32],
+        next_tok: u32,
+        min_match: usize,
+        single_cap: usize,
+        consensus_cap: usize,
+        max_hits: usize,
+        cyclic_shift: isize,
+    ) -> Vec<u32> {
+        let n = history.len() + 1;
+        if min_match == 0 || consensus_cap == 0 || n <= min_match {
+            return Vec::new();
+        }
+        let at = |i: usize| if i + 1 == n { next_tok } else { history[i] };
+        let min_end = if min_match >= 10 {
+            min_match
+        } else {
+            min_match.max((n - 1).saturating_sub(8192))
+        };
+        let mut hits: Vec<(usize, usize)> = Vec::new();
+        for end in (min_end..n).rev() {
+            if hits.len() >= max_hits {
+                break;
+            }
+            if (1..=min_match).all(|j| at(end - j) == at(n - j)) {
+                let mut m = min_match;
+                while m < 32 && m < end && m < n && at(end - m - 1) == at(n - m - 1) {
+                    m += 1;
+                }
+                hits.push((end, m));
+            }
+        }
+        if hits.is_empty() {
+            return Vec::new();
+        }
+        let cont = |end: usize, off: usize| at(end + (off % (n - end)));
+        let mut best_idx = 0usize;
+        for i in 1..hits.len() {
+            if hits[i].1 > hits[best_idx].1 {
+                best_idx = i;
+            }
+        }
+        let (best_end, best_m) = hits[best_idx];
+        let take_len = if hits.len() == 1 {
+            if best_m >= 10 {
+                single_cap
+            } else if best_m >= 7 {
+                single_cap.min(5)
+            } else {
+                0
+            }
+        } else {
+            let mut max_agree = 0usize;
+            let mut second_m = 0usize;
+            for (i, &(oe, om)) in hits.iter().enumerate() {
+                if i == best_idx {
+                    continue;
+                }
+                second_m = second_m.max(om);
+                let ag = (0..consensus_cap)
+                    .take_while(|&k| cont(best_end, k) == cont(oe, k))
+                    .count();
+                max_agree = max_agree.max(ag);
+            }
+            if max_agree >= 10 {
+                max_agree.min(consensus_cap)
+            } else if max_agree >= 3 {
+                max_agree.min(single_cap.max(7))
+            } else if best_m >= second_m.saturating_add(2) && best_m >= 8 {
+                single_cap.min(5)
+            } else {
+                0
+            }
+        };
+        let mut out = Vec::with_capacity(take_len);
+        for i in 0..take_len {
+            let t = if i < n - best_end {
+                at(best_end + i)
+            } else {
+                let base = (i - (n - best_end)) as isize + cyclic_shift;
+                if base < 0 || (base as usize) >= out.len() {
+                    u32::MAX
+                } else {
+                    out[base as usize]
+                }
+            };
+            out.push(t);
+        }
+        out
+    }
+
+    #[test]
+    fn copy_consensus_lean_oracle_parity_and_mutants_979() {
+        // 1. 0 candidates, cap=0, min_match=0
+        let h0 = [1, 2, 3, 4, 5, 6];
+        for (mm, sc, cc) in [(4, 5, 15), (0, 5, 15), (4, 5, 0), (4, 0, 15)] {
+            assert_eq!(
+                SuffixDrafter::copy_consensus(&h0, 7, mm, sc, cc),
+                lean_copy_consensus_oracle_979(&h0, 7, mm, sc, cc, 6, 0)
+            );
+        }
+
+        // 2. 1 candidate (best_m = 6 -> empty, best_m = 7 -> min(single_cap, 5), best_m = 10 -> single_cap)
+        let h1_short = [1, 2, 3, 4, 5, 6, 99, 1, 2, 3, 4, 5];
+        assert_eq!(
+            SuffixDrafter::copy_consensus(&h1_short, 6, 4, 8, 15),
+            lean_copy_consensus_oracle_979(&h1_short, 6, 4, 8, 15, 6, 0)
+        );
+        let h1_mid = [
+            1, 2, 3, 4, 5, 6, 7, 91, 92, 93, 94, 95, 96, 1, 2, 3, 4, 5, 6,
+        ];
+        assert_eq!(
+            SuffixDrafter::copy_consensus(&h1_mid, 7, 4, 8, 15),
+            vec![91, 92, 93, 94, 95]
+        );
+        let h1_long = [
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 50, 51, 52, 53, 54, 55, 56, 1, 2, 3, 4, 5, 6, 7, 8, 9,
+        ];
+        assert_eq!(
+            SuffixDrafter::copy_consensus(&h1_long, 10, 4, 7, 15),
+            vec![50, 51, 52, 53, 54, 55, 56]
+        );
+
+        // 3. Longest-match tie-break: two equal-length matches -> most recent (`best_idx = 0`) wins!
+        let mut h_tie = Vec::new();
+        h_tie.extend_from_slice(&[88, 1, 2, 3, 4, 101, 102, 103, 900]);
+        h_tie.extend_from_slice(&[77, 1, 2, 3, 4, 101, 102, 103, 901]);
+        h_tie.extend_from_slice(&[66, 1, 2, 3]);
+        assert_eq!(
+            SuffixDrafter::copy_consensus(&h_tie, 4, 4, 5, 15),
+            vec![101, 102, 103]
+        );
+        assert_eq!(
+            SuffixDrafter::copy_consensus(&h_tie, 4, 4, 5, 15),
+            lean_copy_consensus_oracle_979(&h_tie, 4, 4, 5, 15, 6, 0)
+        );
+
+        // 4. Period-1 cyclic reuse (`best_end = n - 1`, `span = 1`): repeating single token `7`
+        let h_per1 = vec![7u32; 12];
+        let got_per1 = SuffixDrafter::copy_consensus(&h_per1, 7, 4, 5, 12);
+        assert_eq!(got_per1, vec![7u32; 12]);
+        assert_eq!(
+            got_per1,
+            lean_copy_consensus_oracle_979(&h_per1, 7, 4, 5, 12, 6, 0)
+        );
+
+        // 5. Multi-token cyclic reuse (span = 3, `[10, 20, 30]` repeating past history end)
+        // AND planted-fault kill for cyclic reuse index ±1 shift!
+        let mut h_cyc = Vec::new();
+        for _ in 0..4 {
+            h_cyc.extend_from_slice(&[10, 20, 30]);
+        }
+        h_cyc.extend_from_slice(&[10, 20]); // next_tok = 30 -> ends with [10,20,30], best_end = n-3
+        let got_cyc = SuffixDrafter::copy_consensus(&h_cyc, 30, 4, 5, 12);
+        let oracle_cyc = lean_copy_consensus_oracle_979(&h_cyc, 30, 4, 5, 12, 6, 0);
+        assert_eq!(got_cyc, oracle_cyc);
+        assert_eq!(
+            got_cyc,
+            vec![10, 20, 30, 10, 20, 30, 10, 20, 30, 10, 20, 30]
+        );
+        // Kill cyclic index -1 and +1 mutants!
+        assert_ne!(
+            got_cyc,
+            lean_copy_consensus_oracle_979(&h_cyc, 30, 4, 5, 12, 6, -1),
+            "cyclic reuse -1 mutant must be killed"
+        );
+        assert_ne!(
+            got_cyc,
+            lean_copy_consensus_oracle_979(&h_cyc, 30, 4, 5, 12, 6, 1),
+            "cyclic reuse +1 mutant must be killed"
+        );
+
+        // 6. 6 vs 7 candidates: oldest (7th) candidate has a longer match (m=10) & longer agreement,
+        // while the 6 latest candidates have m=4 and agree on 3 tokens `[50, 51, 52]`.
+        // Exact cap=6 ignores the 7th; cap=7 (mutant) picks the 7th; cap=5 (mutant) loses 6th!
+        let mut h_7 = Vec::new();
+        // 7th (oldest) candidate: matches 10 tokens `[100..109]` + 12-token continuation `[60..71]`
+        h_7.extend_from_slice(&[100, 101, 102, 103, 104, 105, 106, 107, 108, 109]);
+        h_7.extend_from_slice(&[60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71]);
+        // 6th candidate (6th most recent): agrees with 5th..1st on 5 tokens `[50,51,52,53,54]`
+        h_7.extend_from_slice(&[200, 106, 107, 108, 109, 50, 51, 52, 53, 54, 801]);
+        // 5th..1st candidates (5 most recent): only agree on 3 tokens `[50,51,52]` with each other,
+        // except 1st & 6th agree on 5 tokens `[50,51,52,53,54]`!
+        for k in 0..4u32 {
+            h_7.extend_from_slice(&[201 + k, 106, 107, 108, 109, 50, 51, 52, 900 + k, 999]);
+        }
+        // 1st (most recent) candidate: matches `[50, 51, 52, 53, 54]` with 6th candidate!
+        h_7.extend_from_slice(&[210, 106, 107, 108, 109, 50, 51, 52, 53, 54, 802]);
+        // Query tail matching `[100..109]` (next_tok = 109)
+        h_7.extend_from_slice(&[100, 101, 102, 103, 104, 105, 106, 107, 108]);
+        let got_7 = SuffixDrafter::copy_consensus(&h_7, 109, 4, 5, 15);
+        let oracle_6 = lean_copy_consensus_oracle_979(&h_7, 109, 4, 5, 15, 6, 0);
+        assert_eq!(got_7, oracle_6);
+        assert_eq!(got_7, vec![50, 51, 52, 53, 54]);
+        // Kill max_hits = 5 (-1 mutant) and max_hits = 7 (+1 mutant)!
+        assert_ne!(
+            got_7,
+            lean_copy_consensus_oracle_979(&h_7, 109, 4, 5, 15, 5, 0),
+            "6-hit cap -1 mutant (cap=5) must be killed"
+        );
+        assert_ne!(
+            got_7,
+            lean_copy_consensus_oracle_979(&h_7, 109, 4, 5, 15, 7, 0),
+            "6-hit cap +1 mutant (cap=7) must be killed"
+        );
     }
 
     #[test]
