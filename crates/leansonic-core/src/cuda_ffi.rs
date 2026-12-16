@@ -2592,29 +2592,103 @@ impl CapturedGraphExec {
     }
 }
 
-/// Programmatic dependent launch (`PDL`): kernel may be scheduled while its stream predecessor drains.
-pub(crate) fn launch_pdl_3d(
+/// Host-to-PTX CUDA kernel launch contract (`#1029`, Lean 4 SSOT:
+/// `PtxKernelSafety.lean::validateCudaLaunchContract` -> `generated_low_ir::validate_cuda_launch_contract`).
+///
+/// Verified via a few `#[inline] const fn` integer checks (zero heap allocation, zero GPU sync)
+/// strictly before any `unsafe` CUDA Driver `cuLaunchKernel*` FFI call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CudaLaunchContract {
+    pub grid_x: u32,
+    pub grid_y: u32,
+    pub grid_z: u32,
+    pub block_x: u32,
+    pub static_smem_bytes: u32,
+    pub dynamic_smem_bytes: u32,
+    pub opt_in_max_smem: bool,
+    pub min_bar_threads: u32,
+}
+
+impl CudaLaunchContract {
+    #[inline]
+    pub const fn new(
+        grid: (u32, u32, u32),
+        block_x: u32,
+        static_smem_bytes: u32,
+        dynamic_smem_bytes: u32,
+        opt_in_max_smem: bool,
+        min_bar_threads: u32,
+    ) -> Self {
+        Self {
+            grid_x: grid.0,
+            grid_y: grid.1,
+            grid_z: grid.2,
+            block_x,
+            static_smem_bytes,
+            dynamic_smem_bytes,
+            opt_in_max_smem,
+            min_bar_threads,
+        }
+    }
+
+    /// Evaluates the Lean 4 SSOT overflow-free, panic-free launch contract predicate (`#1029`).
+    #[inline]
+    pub const fn is_valid(&self) -> bool {
+        crate::generated_low_ir::validate_cuda_launch_contract(
+            self.grid_x as u64,
+            self.grid_y as u64,
+            self.grid_z as u64,
+            self.block_x as u64,
+            self.static_smem_bytes as u64,
+            self.dynamic_smem_bytes as u64,
+            self.opt_in_max_smem,
+            self.min_bar_threads as u64,
+        )
+    }
+
+    /// Fail-closed pre-FFI check returning a diagnostic error on any contract violation (`#1029`).
+    #[inline]
+    pub fn verify(&self, tag: &str) -> Result<(), String> {
+        if self.is_valid() {
+            Ok(())
+        } else {
+            Err(format!(
+                "CUDA LaunchContract rejected ({tag}): grid=({},{},{}), block_x={}, static_smem={}, dyn_smem={}, opt_in_max_smem={}, min_bar_threads={}",
+                self.grid_x,
+                self.grid_y,
+                self.grid_z,
+                self.block_x,
+                self.static_smem_bytes,
+                self.dynamic_smem_bytes,
+                self.opt_in_max_smem,
+                self.min_bar_threads
+            ))
+        }
+    }
+}
+
+/// Programmatic dependent launch (`PDL`) gated by Lean 4 [`CudaLaunchContract`] (`#1029`).
+pub(crate) fn launch_pdl_3d_with_contract(
     ctx: &CudaContextHandle,
     stream: CUstream,
     func: CUfunction,
-    grid: (u32, u32, u32),
-    block: u32,
-    shared_mem_bytes: u32,
+    contract: CudaLaunchContract,
     params: &mut [*mut c_void],
 ) -> Result<(), String> {
+    contract.verify("launch_pdl_3d")?;
     let launch_ex = ctx
         .api
         .cuLaunchKernelEx
         .ok_or_else(|| "cuLaunchKernelEx unavailable".to_string())?;
     let mut attr = CUlaunchAttribute::programmatic_stream_serialization();
     let cfg = CUlaunchConfig {
-        gridDimX: grid.0,
-        gridDimY: grid.1,
-        gridDimZ: grid.2,
-        blockDimX: block,
+        gridDimX: contract.grid_x,
+        gridDimY: contract.grid_y,
+        gridDimZ: contract.grid_z,
+        blockDimX: contract.block_x,
         blockDimY: 1,
         blockDimZ: 1,
-        sharedMemBytes: shared_mem_bytes,
+        sharedMemBytes: contract.dynamic_smem_bytes,
         _pad0: 0,
         hStream: stream,
         attrs: &mut attr,
@@ -2624,9 +2698,31 @@ pub(crate) fn launch_pdl_3d(
     unsafe {
         check_cu(
             launch_ex(&cfg, func, params.as_mut_ptr(), core::ptr::null_mut()),
-            &format!("cuLaunchKernelEx(grid={grid:?}, block={block}, smem={shared_mem_bytes})"),
+            &format!(
+                "cuLaunchKernelEx(grid=({},{},{}), block={}, smem={})",
+                contract.grid_x,
+                contract.grid_y,
+                contract.grid_z,
+                contract.block_x,
+                contract.dynamic_smem_bytes
+            ),
         )
     }
+}
+
+/// Programmatic dependent launch (`PDL`): kernel may be scheduled while its stream predecessor drains.
+/// Always validates `grid`, warp-aligned `block`, and `shared_mem_bytes <= 64 KiB` via Lean 4 SSOT (`#1029`).
+pub(crate) fn launch_pdl_3d(
+    ctx: &CudaContextHandle,
+    stream: CUstream,
+    func: CUfunction,
+    grid: (u32, u32, u32),
+    block: u32,
+    shared_mem_bytes: u32,
+    params: &mut [*mut c_void],
+) -> Result<(), String> {
+    let contract = CudaLaunchContract::new(grid, block, 0, shared_mem_bytes, false, 0);
+    launch_pdl_3d_with_contract(ctx, stream, func, contract, params)
 }
 
 /// Shared Planar `Q8_64` GPU weight buffer (`codes [rows, cols] i8` + `scales [rows, cols / 64] f32`,
@@ -3501,5 +3597,82 @@ mod context_tests {
         let (free_end, _) = ctx.mem_info()?;
         assert_eq!(free_0.saturating_sub(free_end), 0, "0 B VRAM leak");
         Ok(())
+    }
+
+    #[test]
+    fn cuda_launch_contract_lean_ssot_boundaries_and_red_green_1029() {
+        use crate::generated_low_ir::validate_cuda_launch_contract;
+
+        // Independent exact u128 oracle matching Lean `validateCudaLaunchContract`
+        let oracle = |c: CudaLaunchContract| -> bool {
+            let cap: u128 = if c.opt_in_max_smem { 101_376 } else { 65_536 };
+            c.grid_x > 0
+                && c.grid_y > 0
+                && c.grid_y <= 65_535
+                && c.grid_z > 0
+                && c.grid_z <= 65_535
+                && c.block_x > 0
+                && c.block_x <= 1024
+                && c.block_x.is_multiple_of(32)
+                && c.min_bar_threads <= c.block_x
+                && (c.static_smem_bytes as u128) + (c.dynamic_smem_bytes as u128) <= cap
+        };
+
+        // 1. Differential parity across all critical boundaries (0, 31, 32, 1024, 1025, 65536, 65537,
+        //    101376, 101377, u32::MAX wrap-inducing pairs)
+        let boundary_cases: [CudaLaunchContract; 16] = [
+            CudaLaunchContract::new((1, 1, 1), 32, 0, 0, false, 0),
+            CudaLaunchContract::new((1, 65_535, 65_535), 1024, 0, 65_536, false, 1024),
+            CudaLaunchContract::new((1, 1, 1), 128, 32_768, 32_768, false, 128),
+            CudaLaunchContract::new((1, 1, 1), 128, 0, 101_376, true, 128),
+            // Rejections:
+            CudaLaunchContract::new((0, 1, 1), 128, 0, 0, false, 0),
+            CudaLaunchContract::new((1, 0, 1), 128, 0, 0, false, 0),
+            CudaLaunchContract::new((1, 65_536, 1), 128, 0, 0, false, 0),
+            CudaLaunchContract::new((1, 1, 0), 128, 0, 0, false, 0),
+            CudaLaunchContract::new((1, 1, 65_536), 128, 0, 0, false, 0),
+            CudaLaunchContract::new((1, 1, 1), 0, 0, 0, false, 0),
+            CudaLaunchContract::new((1, 1, 1), 31, 0, 0, false, 0),
+            CudaLaunchContract::new((1, 1, 1), 1025, 0, 0, false, 0),
+            // Gate 5 Red->Green targets:
+            // (a) > 64 KiB dyn SMEM without opt-in (`65536 + 16`)
+            CudaLaunchContract::new((1, 1, 1), 128, 0, 65_536 + 16, false, 0),
+            // (b) > 99 KiB dyn SMEM even with opt-in (`101376 + 1`)
+            CudaLaunchContract::new((1, 1, 1), 128, 0, 101_377, true, 0),
+            // (c) `blockX < ptx_min_bar_sync_threads` (deadlock hazard)
+            CudaLaunchContract::new((1, 1, 1), 128, 0, 0, false, 256),
+            // (d) `u32` wrap-inducing SMEM pair (`static=16, dyn=u32::MAX` -> wrapping_add == 15 <= 65536!)
+            CudaLaunchContract::new((1, 1, 1), 128, 16, u32::MAX, true, 0),
+        ];
+
+        for (idx, c) in boundary_cases.iter().enumerate() {
+            let want = oracle(*c);
+            assert_eq!(
+                c.is_valid(),
+                want,
+                "case {idx}: CudaLaunchContract mismatch"
+            );
+            assert_eq!(
+                validate_cuda_launch_contract(
+                    c.grid_x as u64,
+                    c.grid_y as u64,
+                    c.grid_z as u64,
+                    c.block_x as u64,
+                    c.static_smem_bytes as u64,
+                    c.dynamic_smem_bytes as u64,
+                    c.opt_in_max_smem,
+                    c.min_bar_threads as u64,
+                ),
+                want,
+                "case {idx}: LowRustIR mismatch"
+            );
+            assert_eq!(c.verify("unit_test_1029").is_ok(), want);
+        }
+
+        // Verify naive wrapping_add would have been fooled by case 15 while Lean SSOT catches it
+        assert!(16u32.wrapping_add(u32::MAX) <= 65_536);
+        assert!(boundary_cases[15].verify("wrap_test").is_err());
+        assert!(boundary_cases[12].verify("no_optin_smem").is_err());
+        assert!(boundary_cases[14].verify("bar_sync_deadlock").is_err());
     }
 }

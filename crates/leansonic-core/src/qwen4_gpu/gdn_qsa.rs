@@ -128,12 +128,14 @@ impl Qwen4GpuEngine {
             (&mut d1 as *mut i32).cast(),
             (&mut po as *mut i32).cast(),
         ];
+        let opt_in_max_smem = ((packed >> 48) & 1) != 0;
         self.launch_pdl_dyn(
             self.fns.pf_nvfp4_streamk_gemm,
             gx,
             1,
             bx,
             dyn_smem,
+            opt_in_max_smem,
             &mut args,
         )
     }

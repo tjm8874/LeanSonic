@@ -1735,6 +1735,7 @@ impl Qwen4GpuEngine {
                         (b as u32).div_ceil(64),
                         256,
                         51_712,
+                        false,
                         &mut args,
                     )?;
                     self.pf_launch_w8a8_streamk(
@@ -1813,6 +1814,7 @@ impl Qwen4GpuEngine {
                                 (b as u32).div_ceil(64),
                                 256,
                                 51_712,
+                                false,
                                 &mut args,
                             )?;
                             if let Some(pf_ref) = self.pf_scratch.as_ref() {
@@ -2208,6 +2210,7 @@ impl Qwen4GpuEngine {
                                     1,
                                     512,
                                     55_296,
+                                    false,
                                     &mut args,
                                 )?;
                             }

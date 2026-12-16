@@ -19,6 +19,8 @@
      predicates.
 -/
 
+import LeanSonic.Core.LowRustIR
+
 namespace LeanSonic.Proofs.PtxKernelSafety
 
 -- ============================================================================
@@ -696,5 +698,162 @@ theorem mutation_ptx_wait_group_exceeds_stages_rejected_951
   intro hValid
   dsimp only [validAsyncPipeline] at hValid
   omega
+
+-- ============================================================================
+-- Issue #1029: Rust FFI <-> PTX Kernel Launch Contract SSOT (cuda-oxide style)
+-- ============================================================================
+
+/-- Hardware CUDA `gridDim.y` / `gridDim.z` ceiling (`2^16 - 1 = 65,535`). -/
+def cudaMaxGridYZ1029 : Nat := 65535
+
+/-- Host-to-PTX kernel launch contract parameters (`#1029`). -/
+structure LaunchContractSpec where
+  gridX : Nat
+  gridY : Nat
+  gridZ : Nat
+  blockX : Nat
+  staticSmemBytes : Nat
+  dynamicSmemBytes : Nat
+  optInMaxSmem : Bool
+  minBarThreads : Nat
+  deriving Repr, DecidableEq
+
+/-- Effective SMEM ceiling for a launch contract: `64 KiB` carveout-safe default, or
+    `101,376 B` (`99 KiB`) when `optInMaxSmem = true`. -/
+def launchContractSmemCeiling1029 (optInMaxSmem : Bool) : Nat :=
+  if optInMaxSmem then sm120MaxOptinSmemBytes else sm120CarveoutSafeSmemBytes
+
+/-- Total, overflow-free, panic-free launch-contract validation predicate (`#1029`).
+    Uses chained remaining-capacity subtraction (`static <= cap && dynamic <= cap - static`)
+    so `u32`/`u64` addition wrap-around is structurally impossible. -/
+def validateCudaLaunchContract (c : LaunchContractSpec) : Bool :=
+  let smemCap := launchContractSmemCeiling1029 c.optInMaxSmem
+  decide (0 < c.gridX) &&
+  decide (0 < c.gridY) &&
+  decide (c.gridY ≤ cudaMaxGridYZ1029) &&
+  decide (0 < c.gridZ) &&
+  decide (c.gridZ ≤ cudaMaxGridYZ1029) &&
+  decide (0 < c.blockX) &&
+  decide (c.blockX ≤ ptxMaxCtaThreads) &&
+  decide (c.blockX % ptxWarpSize = 0) &&
+  decide (c.minBarThreads ≤ c.blockX) &&
+  decide (c.staticSmemBytes ≤ smemCap) &&
+  decide (c.dynamicSmemBytes ≤ smemCap - c.staticSmemBytes)
+
+/-- **Theorem 1 (`launch_contract_no_smem_overflow`, Issue #1029)**:
+    Whenever `validateCudaLaunchContract c = true`, the exact unbounded `Nat` sum
+    `staticSmemBytes + dynamicSmemBytes` fits inside the active SMEM ceiling (and therefore
+    cannot wrap `u32` or `u64`). -/
+theorem launch_contract_no_smem_overflow (c : LaunchContractSpec)
+    (hOk : validateCudaLaunchContract c = true) :
+    c.staticSmemBytes + c.dynamicSmemBytes ≤ launchContractSmemCeiling1029 c.optInMaxSmem ∧
+    c.staticSmemBytes + c.dynamicSmemBytes ≤ sm120MaxOptinSmemBytes ∧
+    c.staticSmemBytes + c.dynamicSmemBytes < 2 ^ 32 := by
+  unfold validateCudaLaunchContract at hOk
+  unfold launchContractSmemCeiling1029 sm120MaxOptinSmemBytes sm120CarveoutSafeSmemBytes at hOk ⊢
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hOk
+  cases hOpt : c.optInMaxSmem <;> simp only [hOpt, Bool.false_eq_true, ↓reduceIte] at hOk ⊢ <;> omega
+
+/-- **Theorem 2 (`launch_contract_bar_sync_deadlock_free`, Issue #1029)**:
+    Whenever `validateCudaLaunchContract c = true`, the CTA block geometry is nonzero,
+    warp-aligned (`blockX % 32 = 0`), bounded (`≤ 1024`), covers `minBarThreads ≤ blockX`,
+    and all grid dimensions are nonzero and within `gridY, gridZ ≤ 65535`. -/
+theorem launch_contract_bar_sync_deadlock_free (c : LaunchContractSpec)
+    (hOk : validateCudaLaunchContract c = true) :
+    0 < c.blockX ∧
+    c.blockX ≤ ptxMaxCtaThreads ∧
+    c.blockX % 32 = 0 ∧
+    c.minBarThreads ≤ c.blockX ∧
+    0 < c.gridX ∧
+    0 < c.gridY ∧ c.gridY ≤ cudaMaxGridYZ1029 ∧
+    0 < c.gridZ ∧ c.gridZ ≤ cudaMaxGridYZ1029 := by
+  unfold validateCudaLaunchContract ptxWarpSize at hOk
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hOk
+  omega
+
+/-- **Theorem 3 (`launch_contract_boundary_rejections_1029`, Issue #1029)**:
+    Boundary counterexamples proving fail-closed rejection of:
+    1. `> 64 KiB` dynamic SMEM without opt-in (`65536 + 16`),
+    2. `> 99 KiB` dynamic SMEM even with opt-in (`101376 + 1`),
+    3. non-warp-aligned `blockX = 31` and oversized `blockX = 1056`,
+    4. `blockX < minBarThreads` (`128 < 256` deadlock risk),
+    5. `u32::MAX` wrap-inducing SMEM sum (`static = 16, dyn = 2^32 - 1`),
+    6. zero grid dimension (`gridX = 0`). -/
+theorem launch_contract_boundary_rejections_1029 :
+    validateCudaLaunchContract ⟨1, 1, 1, 128, 0, 65552, false, 0⟩ = false ∧
+    validateCudaLaunchContract ⟨1, 1, 1, 128, 0, 101377, true, 0⟩ = false ∧
+    validateCudaLaunchContract ⟨1, 1, 1, 31, 0, 0, false, 0⟩ = false ∧
+    validateCudaLaunchContract ⟨1, 1, 1, 1056, 0, 0, false, 0⟩ = false ∧
+    validateCudaLaunchContract ⟨1, 1, 1, 128, 0, 0, false, 256⟩ = false ∧
+    validateCudaLaunchContract ⟨1, 1, 1, 128, 16, 4294967295, true, 0⟩ = false ∧
+    validateCudaLaunchContract ⟨0, 1, 1, 128, 0, 0, false, 0⟩ = false := by
+  decide
+
+-- Layer 2 LowRustIR Declaration (`validate_cuda_launch_contract`, #1029)
+def irValidateCudaLaunchContract1029Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .letU64 "smem_cap"
+    (.ite (.var "opt_in_max_smem") (.lit sm120MaxOptinSmemBytes) (.lit sm120CarveoutSafeSmemBytes))
+    (.and
+      (.and
+        (.and
+          (.and
+            (.and
+              (.and
+                (.and
+                  (.and
+                    (.and
+                      (.and
+                        (.lt (.lit 0) (.var "grid_x"))
+                        (.lt (.lit 0) (.var "grid_y")))
+                      (.le (.var "grid_y") (.lit cudaMaxGridYZ1029)))
+                    (.lt (.lit 0) (.var "grid_z")))
+                  (.le (.var "grid_z") (.lit cudaMaxGridYZ1029)))
+                (.lt (.lit 0) (.var "block_x")))
+              (.le (.var "block_x") (.lit ptxMaxCtaThreads)))
+            (.eq (.mod (.var "block_x") (.lit ptxWarpSize)) (.lit 0)))
+          (.le (.var "min_bar_threads") (.var "block_x")))
+        (.le (.var "static_smem_bytes") (.var "smem_cap")))
+      (.le (.var "dynamic_smem_bytes") (.satSub (.var "smem_cap") (.var "static_smem_bytes"))))
+
+def irValidateCudaLaunchContract1029Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "validate_cuda_launch_contract"
+    doc := "Exact #1029 Rust FFI <-> PTX kernel launch contract verifier (overflow-free, panic-free, warp/barrier/SMEM checked)."
+    params :=
+      [ ("grid_x", .u64), ("grid_y", .u64), ("grid_z", .u64), ("block_x", .u64)
+      , ("static_smem_bytes", .u64), ("dynamic_smem_bytes", .u64)
+      , ("opt_in_max_smem", .bool), ("min_bar_threads", .u64) ]
+    body := .retBool irValidateCudaLaunchContract1029Expr }
+
+def launchContract1029Fns : List LeanSonic.Core.LowRustIR.FnDecl :=
+  [ irValidateCudaLaunchContract1029Fn ]
+
+/-- Universal LowRustIR equivalence for `validate_cuda_launch_contract` (`#1029`). -/
+theorem ir_validate_cuda_launch_contract_1029_exact
+    (gridX gridY gridZ blockX staticSmemBytes dynamicSmemBytes minBarThreads : Nat)
+    (optInMaxSmem : Bool) :
+    let env : LeanSonic.Core.LowRustIR.Env :=
+      { u64Val := fun s =>
+          match s with
+          | "grid_x" => gridX | "grid_y" => gridY | "grid_z" => gridZ
+          | "block_x" => blockX | "static_smem_bytes" => staticSmemBytes
+          | "dynamic_smem_bytes" => dynamicSmemBytes | "min_bar_threads" => minBarThreads
+          | _ => 0
+        boolVal := fun s =>
+          match s with
+          | "opt_in_max_smem" => optInMaxSmem | _ => false }
+    LeanSonic.Core.LowRustIR.evalBool env irValidateCudaLaunchContract1029Expr =
+      validateCudaLaunchContract
+        ⟨gridX, gridY, gridZ, blockX, staticSmemBytes, dynamicSmemBytes, optInMaxSmem, minBarThreads⟩ := by
+  simp only [irValidateCudaLaunchContract1029Expr, validateCudaLaunchContract,
+    launchContractSmemCeiling1029, LeanSonic.Core.LowRustIR.evalBool,
+    LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.Env.bindU64]
+  have h0 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 0 = 0 := by decide
+  have hYz : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat cudaMaxGridYZ1029 = cudaMaxGridYZ1029 := by decide
+  have hBlk : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat ptxMaxCtaThreads = ptxMaxCtaThreads := by decide
+  have hWarp : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat ptxWarpSize = ptxWarpSize := by decide
+  have hSmem0 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat sm120CarveoutSafeSmemBytes = sm120CarveoutSafeSmemBytes := by decide
+  have hSmem1 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat sm120MaxOptinSmemBytes = sm120MaxOptinSmemBytes := by decide
+  have hWarpNe : (ptxWarpSize == 0) = false := by decide
+  cases optInMaxSmem <;> simp [h0, hYz, hBlk, hWarp, hSmem0, hSmem1, hWarpNe]
 
 end LeanSonic.Proofs.PtxKernelSafety
