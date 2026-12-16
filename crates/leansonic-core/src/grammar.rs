@@ -1195,6 +1195,27 @@ impl GrammarState {
         )
     }
 
+    /// Returns the `#987` pre-classification mode (`0` = outside string, `1` = inside unescaped
+    /// string, `2` = inside string immediately after `\`) when the active top frame is
+    /// `Frame::AnyJsonObj { depth >= 1, .. }`.
+    #[inline]
+    pub fn any_json_obj_mode(&self) -> Option<usize> {
+        match self.stack.last() {
+            Some(Frame::AnyJsonObj {
+                depth,
+                in_str,
+                escaped,
+            }) if *depth >= 1 => Some(if !*in_str {
+                0
+            } else if !*escaped {
+                1
+            } else {
+                2
+            }),
+            _ => None,
+        }
+    }
+
     /// Advance the grammar by a single byte `b`. Returns `None` if `b` violates the grammar.
     pub fn advance_byte(&self, b: u8) -> Option<Self> {
         let mut next = self.clone();
@@ -1688,6 +1709,60 @@ pub struct StringBodyCloseGroup {
     pub tids: Vec<u32>,
 }
 
+/// Relative brace-depth classification of a non-empty token starting in `Frame::AnyJsonObj` (`#987`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnyJsonObjTokenClass987 {
+    /// Hits an invalid unescaped control byte (`< 0x20`) inside a string before relative depth
+    /// ever drops below `0` — rejected for every starting `depth >= 1`.
+    Invalid,
+    /// Never drops below relative depth `0` (or hits `-1` strictly on the final byte) with zero
+    /// invalid control bytes — unconditionally valid for every starting `depth >= 1` and every parent.
+    AlwaysAllowed,
+    /// Drops to relative depth `-1` strictly before the final byte: remaining bytes may depend on
+    /// starting `depth` or the parent frame, so this token is re-evaluated at mask-build time.
+    NeedsRecheck,
+}
+
+#[inline]
+fn classify_any_json_obj_token_987(
+    bytes: &[u8],
+    mut in_str: bool,
+    mut escaped: bool,
+) -> AnyJsonObjTokenClass987 {
+    let mut rel_depth: usize = 0;
+    let len = bytes.len();
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            } else if b < 0x20 {
+                return AnyJsonObjTokenClass987::Invalid;
+            }
+        } else {
+            match b {
+                b'"' => in_str = true,
+                b'{' => rel_depth += 1,
+                b'}' => {
+                    if rel_depth == 0 {
+                        return if i + 1 == len {
+                            AnyJsonObjTokenClass987::AlwaysAllowed
+                        } else {
+                            AnyJsonObjTokenClass987::NeedsRecheck
+                        };
+                    }
+                    rel_depth -= 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    AnyJsonObjTokenClass987::AlwaysAllowed
+}
+
 /// Shared read-only vocabulary byte table + first-byte bucket index (`#942`, `#957`, `#968`).
 /// Constructed once per server/tokenizer (`Arc`-shared) so per-request `CompiledGrammar`
 /// instantiation avoids re-indexing 248K vocabulary tokens on every guided request.
@@ -1713,6 +1788,12 @@ pub struct SharedGrammarVocab {
     /// Non-empty post-quote suffix groups for `Frame::StringBody { escaped: true }` (`#986`),
     /// bucketed by `suf[0]` with `suf_start = pos + 1` (accounting for the stripped leading escape byte).
     pub string_body_escaped_close_groups: Arc<Vec<Vec<StringBodyCloseGroup>>>,
+    /// Pre-classified unconditional allow masks for `Frame::AnyJsonObj { depth >= 1 }` (`#987`),
+    /// indexed by start mode: `0` = outside string, `1` = inside unescaped string, `2` = escaped.
+    pub any_json_obj_always_masks: Arc<[AllowBitset; 3]>,
+    /// Token IDs that drop to relative brace depth `-1` strictly before their last byte (`#987`)
+    /// and must be re-evaluated against the actual `(depth, parent)` on cache miss.
+    pub any_json_obj_recheck_tids: Arc<[Vec<u32>; 3]>,
     pub second_byte_index: Arc<Vec<Option<SecondByteBucket>>>,
 }
 
@@ -1727,9 +1808,29 @@ impl SharedGrammarVocab {
         let mut suffix_map: HashMap<Vec<u8>, (u32, u32, Vec<u32>)> = HashMap::new();
         let mut string_body_escaped_always_mask = AllowBitset::new_empty(vocab_bytes.len());
         let mut escaped_suffix_map: HashMap<Vec<u8>, (u32, u32, Vec<u32>)> = HashMap::new();
+        let mut any_json_obj_always_masks = [
+            AllowBitset::new_empty(vocab_bytes.len()),
+            AllowBitset::new_empty(vocab_bytes.len()),
+            AllowBitset::new_empty(vocab_bytes.len()),
+        ];
+        let mut any_json_obj_recheck_tids: [Vec<u32>; 3] = [Vec::new(), Vec::new(), Vec::new()];
         for (tid, bytes) in vocab_bytes.iter().enumerate() {
             if let Some(&b0) = bytes.first() {
                 first_byte_buckets[b0 as usize].push(tid as u32);
+                for (mode_idx, (in_str, escaped)) in [(false, false), (true, false), (true, true)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    match classify_any_json_obj_token_987(bytes, in_str, escaped) {
+                        AnyJsonObjTokenClass987::Invalid => {}
+                        AnyJsonObjTokenClass987::AlwaysAllowed => {
+                            any_json_obj_always_masks[mode_idx].allow(tid);
+                        }
+                        AnyJsonObjTokenClass987::NeedsRecheck => {
+                            any_json_obj_recheck_tids[mode_idx].push(tid as u32);
+                        }
+                    }
+                }
                 if matches!(b0, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') {
                     let tail = &bytes[1..];
                     if tail.is_empty() {
@@ -1829,8 +1930,34 @@ impl SharedGrammarVocab {
             string_body_close_groups: Arc::new(string_body_close_groups),
             string_body_escaped_always_mask: Arc::new(string_body_escaped_always_mask),
             string_body_escaped_close_groups: Arc::new(string_body_escaped_close_groups),
+            any_json_obj_always_masks: Arc::new(any_json_obj_always_masks),
+            any_json_obj_recheck_tids: Arc::new(any_json_obj_recheck_tids),
             second_byte_index: Arc::new(second_byte_index),
         }
+    }
+
+    /// Total host heap bytes used by the `Arc`-shared `#987` `AnyJsonObj` 3-mode index.
+    pub fn any_json_obj_index_bytes(&self) -> usize {
+        let mask_bytes: usize = self
+            .any_json_obj_always_masks
+            .iter()
+            .map(AllowBitset::byte_len)
+            .sum();
+        let recheck_bytes: usize = self
+            .any_json_obj_recheck_tids
+            .iter()
+            .map(|v| v.len() * std::mem::size_of::<u32>())
+            .sum();
+        mask_bytes + recheck_bytes
+    }
+
+    /// Count of recheck token IDs per start mode `[out_of_str, in_str, in_str_escaped]` (`#987`).
+    pub fn any_json_obj_recheck_counts(&self) -> [usize; 3] {
+        [
+            self.any_json_obj_recheck_tids[0].len(),
+            self.any_json_obj_recheck_tids[1].len(),
+            self.any_json_obj_recheck_tids[2].len(),
+        ]
     }
 
     /// Total host heap bytes used by the `Arc`-shared `#986` `StringBody { escaped: true }` index.
@@ -1956,6 +2083,12 @@ pub struct CompiledGrammar {
     /// `#988` `Union` all-`StringBody` mode: `0` = legacy Arm A, `1` = per-branch OR Arm B,
     /// `2` = default shared single-evaluation Arm C (`0 B` extra memory).
     union_string_body_mode_988: u8,
+    /// Pre-classified 3-mode allow masks for `Frame::AnyJsonObj { depth >= 1 }` (`#987`).
+    any_json_obj_always_masks: Arc<[AllowBitset; 3]>,
+    /// Per-mode exception token IDs requiring `(depth, parent)` re-evaluation (`#987`).
+    any_json_obj_recheck_tids: Arc<[Vec<u32>; 3]>,
+    /// `#987` toggle for ABBA ablation (`true` = 3-mode relative-depth fast path, `false` = legacy).
+    any_json_obj_fast_enabled_987: bool,
     /// Second-byte CSR sub-index for high-fanout first-byte buckets (`#957`, `Arc`-shared).
     second_byte_index: Arc<Vec<Option<SecondByteBucket>>>,
     eos_token_ids: Vec<u32>,
@@ -2006,6 +2139,9 @@ impl CompiledGrammar {
             string_body_escaped_close_groups: Arc::clone(&vocab.string_body_escaped_close_groups),
             string_body_escaped_enabled_986: true,
             union_string_body_mode_988: 2,
+            any_json_obj_always_masks: Arc::clone(&vocab.any_json_obj_always_masks),
+            any_json_obj_recheck_tids: Arc::clone(&vocab.any_json_obj_recheck_tids),
+            any_json_obj_fast_enabled_987: true,
             second_byte_index: Arc::clone(&vocab.second_byte_index),
             eos_token_ids,
             control_token_transitions: Vec::new(),
@@ -2058,6 +2194,9 @@ impl CompiledGrammar {
             string_body_escaped_close_groups: Arc::clone(&self.string_body_escaped_close_groups),
             string_body_escaped_enabled_986: self.string_body_escaped_enabled_986,
             union_string_body_mode_988: self.union_string_body_mode_988,
+            any_json_obj_always_masks: Arc::clone(&self.any_json_obj_always_masks),
+            any_json_obj_recheck_tids: Arc::clone(&self.any_json_obj_recheck_tids),
+            any_json_obj_fast_enabled_987: self.any_json_obj_fast_enabled_987,
             second_byte_index: Arc::clone(&self.second_byte_index),
             eos_token_ids: self.eos_token_ids.clone(),
             control_token_transitions: self.control_token_transitions.clone(),
@@ -2109,6 +2248,62 @@ impl CompiledGrammar {
     /// `1` = per-branch mask OR Arm B, `2` = default shared single evaluation Arm C).
     pub fn set_union_string_body_mode_988(&mut self, mode: u8) {
         self.union_string_body_mode_988 = mode.min(2);
+    }
+
+    /// Enable/disable `#987` `Frame::AnyJsonObj` 3-mode relative-depth fast mask for ABBA ablation.
+    pub fn set_any_json_obj_fast_987(&mut self, enabled: bool) {
+        self.any_json_obj_fast_enabled_987 = enabled;
+    }
+
+    /// Zero-allocation exact re-evaluation of a single exception token against an active
+    /// `Frame::AnyJsonObj { depth >= 1, .. }` state (`#987`). Clones `state` ONLY if `depth`
+    /// actually reaches `0` strictly before the final byte so parent continuation must be checked.
+    #[inline]
+    fn can_accept_any_json_obj_bytes(state: &GrammarState, bytes: &[u8]) -> bool {
+        let Some(&Frame::AnyJsonObj {
+            mut depth,
+            mut in_str,
+            mut escaped,
+        }) = state.stack.last()
+        else {
+            return state.can_accept_bytes(bytes);
+        };
+        if depth == 0 {
+            return state.can_accept_bytes(bytes);
+        }
+        let len = bytes.len();
+        for (i, &b) in bytes.iter().enumerate() {
+            if in_str {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_str = false;
+                } else if b < 0x20 {
+                    return false;
+                }
+            } else {
+                match b {
+                    b'"' => in_str = true,
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            if i + 1 == len {
+                                return true;
+                            }
+                            let mut next = state.clone();
+                            next.stack.pop();
+                            next.normalize();
+                            return next.can_accept_bytes(&bytes[i + 1..]);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        true
     }
 
     /// Build `AllowBitset` via `#968` Arm C / `#988` Arm C shared post-quote suffix grouping.
@@ -2285,6 +2480,25 @@ impl CompiledGrammar {
                             }
                         }
                     }
+                }
+            }
+            bs
+        } else if self.any_json_obj_fast_enabled_987 && state.any_json_obj_mode().is_some() {
+            // Issue #987 (`any_json_obj_fast_mask_equiv_987`):
+            // Clone the pre-classified unconditional mask for the active `(in_str, escaped)` mode
+            // and re-evaluate ONLY the small exception list of tokens that drop relative brace
+            // depth to `-1` strictly before their final byte.
+            let mode = state.any_json_obj_mode().unwrap();
+            let mut bs = self.any_json_obj_always_masks[mode].clone();
+            if state.is_accepting() {
+                for &eos in &self.eos_token_ids {
+                    bs.allow(eos as usize);
+                }
+            }
+            for &tid in &self.any_json_obj_recheck_tids[mode] {
+                let bytes = &self.vocab_bytes[tid as usize];
+                if Self::can_accept_any_json_obj_bytes(state, bytes) {
+                    bs.allow(tid as usize);
                 }
             }
             bs
@@ -2519,6 +2733,11 @@ impl CompiledGrammar {
             && self.string_body_escaped_always_mask.count_allowed() > 1
         {
             return None;
+        }
+        if let Some(mode) = state.any_json_obj_mode() {
+            if self.any_json_obj_always_masks[mode].count_allowed() > 1 {
+                return None;
+            }
         }
         if let Some(Frame::Literal { bytes: lit, pos }) = state.stack.last() {
             let rem = &lit[*pos..];
@@ -4251,6 +4470,147 @@ mod tests {
         assert!(
             !st_esc_union.is_union_all_unescaped_string_body(),
             "escaped=true union must NOT enter #988 unescaped fast path"
+        );
+    }
+
+    #[test]
+    fn any_json_obj_relative_depth_fast_mask_0ulp_987() {
+        let vocab: Vec<Vec<u8>> = vec![
+            b"".to_vec(),               // 0: empty (must be rejected)
+            b"a".to_vec(),              // 1: plain ASCII
+            b"\"".to_vec(),             // 2: quote toggling in_str
+            b"\\".to_vec(),             // 3: backslash
+            b"\\\\".to_vec(),           // 4: double backslash
+            b"\\\\\"".to_vec(),         // 5: double backslash + quote (leaves string!)
+            b"\\\"}".to_vec(),          // 6: escaped quote + `}` (stays in string if in_str)
+            b"{".to_vec(),              // 7: open brace (+1)
+            b"}".to_vec(),              // 8: close brace on LAST byte (always allowed for d>=1!)
+            b"{}".to_vec(),             // 9: balanced +1/-1 (rel_depth=0)
+            b"}}".to_vec(), // 10: -1 before last byte (rejected at root d=1, allowed d>=2!)
+            b"}]".to_vec(), // 11: close obj + close array (allowed at arr d=1 & root d>=2, rejected at root d=1!)
+            b"}, ".to_vec(), // 12: close obj + `, ` (allowed at arr d=1 & root d>=2, rejected at root d=1!)
+            b"}, {".to_vec(), // 13: close obj + next array item
+            b"\"}".to_vec(), // 14: close str + close obj on LAST byte (always allowed from in_str!)
+            b"\"}]".to_vec(), // 15: close str + close obj + `]` (recheck from in_str!)
+            b"\"\x01".to_vec(), // 16: close str + ctrl byte (valid outside str, invalid if starts outside str!)
+            b"\x01".to_vec(), // 17: ctrl byte (allowed out_of_str & in_str_esc, rejected in_str_unesc!)
+            b"\n".to_vec(), // 18: newline (allowed out_of_str & in_str_esc, rejected in_str_unesc!)
+            b"\"}\x01".to_vec(), // 19: quote + `}` + ctrl byte
+            b"}\"".to_vec(), // 20: close obj + quote (recheck!)
+            b"}\"\x01".to_vec(), // 21: close obj + quote + ctrl byte (invalid at d>=2, rejected at root d=1!)
+            b"n\"}".to_vec(),    // 22: escaped byte + close str + close obj on LAST byte
+            b"n\"}]".to_vec(), // 23: escaped byte + close str + close obj + `]` (recheck from esc!)
+            b"\"{\"a\": 1}\"".to_vec(), // 24: braces inside string literal
+            vec![0xE3, 0x81],  // 25: split UTF-8 bytes (>= 0x20)
+        ];
+        let shared = SharedGrammarVocab::from_vocab_bytes(vocab.clone());
+        assert!(shared.any_json_obj_index_bytes() < 256 * 1024);
+
+        let verify_state = |st: &GrammarState, expect_mode: Option<usize>, label: &str| {
+            assert_eq!(st.any_json_obj_mode(), expect_mode, "{label} mode mismatch");
+            let mut ref_mask = AllowBitset::new_empty(vocab.len());
+            for (tid, bytes) in vocab.iter().enumerate() {
+                if !bytes.is_empty() && st.advance_bytes(bytes).is_some() {
+                    ref_mask.allow(tid);
+                }
+            }
+            for enabled in [false, true] {
+                let mut cg = CompiledGrammar::with_shared_vocab(st.clone(), &shared, vec![0], 32);
+                cg.set_any_json_obj_fast_987(enabled);
+                let got = cg.allow_bitset_for_state(st, false).clone();
+                assert_eq!(
+                    got.as_u32_slice(),
+                    ref_mask.as_u32_slice(),
+                    "{label} enabled={enabled} bitset mismatch"
+                );
+                assert_eq!(got.count_allowed(), ref_mask.count_allowed());
+                assert_eq!(cg.unique_allowed_token_in_state(st, false), None);
+            }
+        };
+
+        // 1. Top-level AnyJsonObject at depths 1, 2, 3, 8 across all 3 modes
+        let root = GrammarState::from_json_schema(JsonSchema::AnyJsonObject);
+        verify_state(&root.advance_bytes(b"{").unwrap(), Some(0), "root_d1_out");
+        verify_state(
+            &root.advance_bytes(b"{\"k\": \"").unwrap(),
+            Some(1),
+            "root_d1_str",
+        );
+        verify_state(
+            &root.advance_bytes(b"{\"k\": \"\\").unwrap(),
+            Some(2),
+            "root_d1_esc",
+        );
+        verify_state(
+            &root.advance_bytes(b"{\"a\":{").unwrap(),
+            Some(0),
+            "root_d2_out",
+        );
+        verify_state(
+            &root.advance_bytes(b"{\"a\":{\"k\":\"").unwrap(),
+            Some(1),
+            "root_d2_str",
+        );
+        verify_state(
+            &root.advance_bytes(b"{\"a\":{\"k\":\"\\").unwrap(),
+            Some(2),
+            "root_d2_esc",
+        );
+        verify_state(
+            &root.advance_bytes(b"{\"a\":{\"b\":{").unwrap(),
+            Some(0),
+            "root_d3_out",
+        );
+        verify_state(
+            &root
+                .advance_bytes(b"{\"1\":{\"2\":{\"3\":{\"4\":{\"5\":{\"6\":{\"7\":{")
+                .unwrap(),
+            Some(0),
+            "root_d8_out",
+        );
+
+        // 2. AnyJsonObject inside an array (`[{...}]`) where `}]` and `}, {` are valid at depth=1!
+        let arr_schema =
+            JsonSchema::from_json_str(r#"{"type":"array","items":{"type":"object"}}"#).unwrap();
+        let arr = GrammarState::from_json_schema(arr_schema);
+        let arr_d1 = arr.advance_bytes(b"[{").unwrap();
+        let arr_d2 = arr.advance_bytes(b"[{\"x\":{").unwrap();
+        verify_state(&arr_d1, Some(0), "arr_d1_out");
+        verify_state(
+            &arr_d1.advance_bytes(b"\"a\": \"").unwrap(),
+            Some(1),
+            "arr_d1_str",
+        );
+        verify_state(
+            &arr_d1.advance_bytes(b"\"a\": \"\\").unwrap(),
+            Some(2),
+            "arr_d1_esc",
+        );
+        verify_state(&arr_d2, Some(0), "arr_d2_out");
+        // Confirm `}]` (tid 11) is allowed in arr_d1 and rejected in root_d1
+        let root_d1 = root.advance_bytes(b"{").unwrap();
+        assert!(arr_d1.advance_bytes(&vocab[11]).is_some());
+        assert!(root_d1.advance_bytes(&vocab[11]).is_none());
+
+        // 3. Non-strict object (`additionalProperties: true`) entering AnyJsonObj
+        let ns_schema = JsonSchema::from_json_str(
+            r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":true}"#,
+        )
+        .unwrap();
+        let ns_st = GrammarState::from_json_schema(ns_schema)
+            .advance_bytes(b"{\"id\": \"x\",")
+            .unwrap();
+        verify_state(&ns_st, Some(0), "nonstrict_extra_d1_out");
+
+        // 4. Tiny vocab #952 unique_allowed_token_in_state invariant
+        let tiny_vocab = vec![b"\x01".to_vec(), b"a".to_vec()];
+        let tiny_shared = SharedGrammarVocab::from_vocab_bytes(tiny_vocab);
+        let st_d1_str = root.advance_bytes(b"{\"k\": \"").unwrap();
+        let cg_tiny =
+            CompiledGrammar::with_shared_vocab(st_d1_str.clone(), &tiny_shared, vec![], 8);
+        assert_eq!(
+            cg_tiny.unique_allowed_token_in_state(&st_d1_str, false),
+            Some(1)
         );
     }
 }

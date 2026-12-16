@@ -1348,4 +1348,200 @@ theorem union_allowed_string_body_equiv_988
   simp only [unionAllowed, List.any_map]
   rfl
 
+-- ============================================================================
+-- 14. `Frame::AnyJsonObj` Relative Brace-Depth 3-Mode Fast Mask (#987)
+-- ============================================================================
+
+/-- Relative brace-depth classification of a non-empty token for `Frame::AnyJsonObj` (`#987`). -/
+inductive AnyJsonObjClass987 where
+  | invalid
+  | alwaysAllowed
+  | needsRecheck
+  deriving DecidableEq, Repr
+
+/-- Exact byte-by-byte reference acceptance of `Frame::AnyJsonObj { depth, in_str, escaped }`
+    starting at `depth ≥ 1`, delegating remaining bytes to `accParent` when `depth` reaches `0`
+    (`#987`). Matches `GrammarState::advance_byte` in `crates/leansonic-core/src/grammar.rs`. -/
+def anyJsonObjRefAcceptAux987
+    (accParent : List UInt8 → Bool) :
+    Nat → Bool → Bool → List UInt8 → Bool
+  | _, _, _, [] => true
+  | depth, inStr, escaped, b :: rest =>
+      if inStr then
+        if escaped then
+          anyJsonObjRefAcceptAux987 accParent depth true false rest
+        else if b == 92 then
+          anyJsonObjRefAcceptAux987 accParent depth true true rest
+        else if b == 34 then
+          anyJsonObjRefAcceptAux987 accParent depth false false rest
+        else if b.toNat < 32 then
+          false
+        else
+          anyJsonObjRefAcceptAux987 accParent depth true false rest
+      else
+        if b == 34 then
+          anyJsonObjRefAcceptAux987 accParent depth true false rest
+        else if b == 123 then
+          anyJsonObjRefAcceptAux987 accParent (depth + 1) false false rest
+        else if b == 125 then
+          if depth ≤ 1 then
+            accParent rest
+          else
+            anyJsonObjRefAcceptAux987 accParent (depth - 1) false false rest
+        else
+          anyJsonObjRefAcceptAux987 accParent depth false false rest
+
+/-- Relative-depth pre-classifier starting at `relDepth : Nat = 0` (`#987`).
+    Stops at the FIRST position where an outside-string `}` would drop relative depth to `-1`:
+    - On the last byte (`rest = []`): returns `.alwaysAllowed` (valid for `depth = 1` AND `depth ≥ 2`).
+    - Strictly before the last byte (`rest ≠ []`): returns `.needsRecheck`. -/
+def classifyAnyJsonObjAux987 : Nat → Bool → Bool → List UInt8 → AnyJsonObjClass987
+  | _, _, _, [] => .alwaysAllowed
+  | relDepth, inStr, escaped, b :: rest =>
+      if inStr then
+        if escaped then
+          classifyAnyJsonObjAux987 relDepth true false rest
+        else if b == 92 then
+          classifyAnyJsonObjAux987 relDepth true true rest
+        else if b == 34 then
+          classifyAnyJsonObjAux987 relDepth false false rest
+        else if b.toNat < 32 then
+          .invalid
+        else
+          classifyAnyJsonObjAux987 relDepth true false rest
+      else
+        if b == 34 then
+          classifyAnyJsonObjAux987 relDepth true false rest
+        else if b == 123 then
+          classifyAnyJsonObjAux987 (relDepth + 1) false false rest
+        else if b == 125 then
+          match relDepth with
+          | 0 =>
+              match rest with
+              | [] => .alwaysAllowed
+              | _ :: _ => .needsRecheck
+          | k + 1 =>
+              classifyAnyJsonObjAux987 k false false rest
+        else
+          classifyAnyJsonObjAux987 relDepth false false rest
+
+/-- Fast 3-mode mask acceptance (`#987`): statically decides `.alwaysAllowed` and `.invalid`,
+    and re-evaluates ONLY `.needsRecheck` tokens against the actual `(d, accParent)`. -/
+def anyJsonObjFastAccept987
+    (accParent : List UInt8 → Bool) (d : Nat) (inStr escaped : Bool) (bytes : List UInt8) : Bool :=
+  match classifyAnyJsonObjAux987 0 inStr escaped bytes with
+  | .alwaysAllowed => true
+  | .invalid => false
+  | .needsRecheck => anyJsonObjRefAcceptAux987 accParent d inStr escaped bytes
+
+/-- **Theorem 14a (`classify_any_json_obj_sound_987`, Issue #987)**:
+    For every starting depth `d ≥ 1`, relative offset `rel : Nat`, mode `(inStr, escaped)`,
+    and parent continuation with `accParent [] = true`, `.alwaysAllowed` guarantees reference
+    acceptance `= true` and `.invalid` guarantees reference acceptance `= false` at depth `d + rel`. -/
+theorem classify_any_json_obj_sound_987
+    (accParent : List UInt8 → Bool)
+    (hParentEmpty : accParent [] = true)
+    (d : Nat) (hd : 1 ≤ d)
+    (rel : Nat) (inStr escaped : Bool) (bytes : List UInt8) :
+    match classifyAnyJsonObjAux987 rel inStr escaped bytes with
+    | .alwaysAllowed => anyJsonObjRefAcceptAux987 accParent (d + rel) inStr escaped bytes = true
+    | .invalid => anyJsonObjRefAcceptAux987 accParent (d + rel) inStr escaped bytes = false
+    | .needsRecheck => True := by
+  induction bytes generalizing rel inStr escaped with
+  | nil =>
+    simp [classifyAnyJsonObjAux987, anyJsonObjRefAcceptAux987]
+  | cons b rest ih =>
+    unfold classifyAnyJsonObjAux987 anyJsonObjRefAcceptAux987
+    cases inStr with
+    | true =>
+      cases escaped with
+      | true =>
+        simpa using ih rel true false
+      | false =>
+        by_cases hBs : (b == 92) = true
+        · simpa [hBs] using ih rel true true
+        · by_cases hQ : (b == 34) = true
+          · simpa [hBs, hQ] using ih rel false false
+          · by_cases hCtrl : b.toNat < 32
+            · simp [hBs, hQ, hCtrl]
+            · simpa [hBs, hQ, hCtrl] using ih rel true false
+    | false =>
+      by_cases hQ : (b == 34) = true
+      · simpa [hQ] using ih rel true false
+      · by_cases hL : (b == 123) = true
+        · have hAdd : d + (rel + 1) = d + rel + 1 := by omega
+          simpa [hQ, hL, hAdd] using ih (rel + 1) false false
+        · by_cases hR : (b == 125) = true
+          · cases rel with
+            | zero =>
+              cases rest with
+              | nil =>
+                simp only [hQ, hL, hR, ↓reduceIte, Nat.add_zero]
+                by_cases hd1 : d ≤ 1
+                · simp [hd1, hParentEmpty]
+                · simp [hd1, anyJsonObjRefAcceptAux987]
+              | cons r rs =>
+                simp [hQ, hL, hR]
+            | succ k =>
+              have hNotLe : ¬ (d + (k + 1) ≤ 1) := by omega
+              have hSub : d + (k + 1) - 1 = d + k := by omega
+              simpa [hQ, hL, hR, hNotLe, hSub] using ih k false false
+          · simpa [hQ, hL, hR] using ih rel false false
+
+/-- **Theorem 14b (`any_json_obj_fast_mask_equiv_987`, Issue #987)**:
+    For every starting depth `d ≥ 1`, mode `(inStr, escaped)`, and byte sequence `bytes`,
+    the 3-mode relative-depth fast mask (`anyJsonObjFastAccept987`) is 100% bit-identical
+    to full byte-by-byte reference scanning (`0-ULP`). -/
+theorem any_json_obj_fast_mask_equiv_987
+    (accParent : List UInt8 → Bool)
+    (hParentEmpty : accParent [] = true)
+    (d : Nat) (hd : 1 ≤ d)
+    (inStr escaped : Bool) (bytes : List UInt8) :
+    anyJsonObjFastAccept987 accParent d inStr escaped bytes =
+      anyJsonObjRefAcceptAux987 accParent d inStr escaped bytes := by
+  have hSound := classify_any_json_obj_sound_987 accParent hParentEmpty d hd 0 inStr escaped bytes
+  unfold anyJsonObjFastAccept987
+  cases hCls : classifyAnyJsonObjAux987 0 inStr escaped bytes with
+  | alwaysAllowed =>
+    rw [hCls] at hSound
+    simpa [Nat.add_zero] using hSound.symm
+  | invalid =>
+    rw [hCls] at hSound
+    simpa [Nat.add_zero] using hSound.symm
+  | needsRecheck =>
+    rfl
+
+/-- **Theorem 14c (`any_json_obj_parent_reach_depth_cond_987`, Issue #987)**:
+    Parent-frame reachability law by starting depth:
+    1. Any token classified `.alwaysAllowed` accepts identically across ALL parents `p₁, p₂`
+       with `p₁ [] = true ∧ p₂ [] = true` and ALL starting depths `d₁, d₂ ≥ 1`.
+    2. Outside a string, a closing brace `}` reaches `accParent rest` directly when `depth = 1`,
+       whereas at `depth = k + 2` (`≥ 2`) it stays inside `AnyJsonObj` at depth `k + 1` without
+       popping to the parent frame. -/
+theorem any_json_obj_parent_reach_depth_cond_987
+    (p₁ p₂ : List UInt8 → Bool)
+    (hp₁ : p₁ [] = true) (hp₂ : p₂ [] = true)
+    (d₁ d₂ : Nat) (hd₁ : 1 ≤ d₁) (hd₂ : 1 ≤ d₂)
+    (inStr escaped : Bool) (bytes : List UInt8) :
+    (classifyAnyJsonObjAux987 0 inStr escaped bytes = .alwaysAllowed →
+      anyJsonObjRefAcceptAux987 p₁ d₁ inStr escaped bytes =
+        anyJsonObjRefAcceptAux987 p₂ d₂ inStr escaped bytes) ∧
+    (∀ rest, anyJsonObjRefAcceptAux987 p₁ 1 false false (125 :: rest) = p₁ rest) ∧
+    (∀ k rest,
+      anyJsonObjRefAcceptAux987 p₁ (k + 2) false false (125 :: rest) =
+        anyJsonObjRefAcceptAux987 p₁ (k + 1) false false rest) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro hCls
+    have h1 := classify_any_json_obj_sound_987 p₁ hp₁ d₁ hd₁ 0 inStr escaped bytes
+    have h2 := classify_any_json_obj_sound_987 p₂ hp₂ d₂ hd₂ 0 inStr escaped bytes
+    rw [hCls] at h1 h2
+    simp only [Nat.add_zero] at h1 h2
+    rw [h1, h2]
+  · intro rest
+    simp [anyJsonObjRefAcceptAux987]
+  · intro k rest
+    have hNotLe : ¬ (k + 2 ≤ 1) := by omega
+    have hSub : k + 2 - 1 = k + 1 := by omega
+    simp [anyJsonObjRefAcceptAux987, hNotLe, hSub]
+
 end LeanSonic.Proofs.GrammarBitset
