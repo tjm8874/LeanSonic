@@ -3570,6 +3570,8 @@ impl Qwen4GpuEngine {
         split_m: usize,
         guided: GuidedVerifyInput<'_>,
     ) -> Result<(Vec<u32>, usize, bool), String> {
+        // Order solo reads after asynchronous batched GDN and PLE writes.
+        self.wait_pending_gdn_commit()?;
         if drafts.is_empty() {
             let t = self.forward_token(cur_tok, true)?;
             return Ok((vec![t], 0, false));
@@ -6488,6 +6490,8 @@ impl Qwen4GpuEngine {
     ) -> Result<(Vec<u32>, usize, usize, bool), String> {
         self.ctx.bind_current()?;
         self.has_decode_tokens = true;
+        // Order solo reads after asynchronous batched GDN and PLE writes.
+        self.wait_pending_gdn_commit()?;
         let cap = max_k.min(Q4_VERIFY_MAX_B - 1);
         if cap == 0 {
             let t = self.forward_token(cur_tok, true)?;
@@ -7265,6 +7269,8 @@ impl Qwen4GpuEngine {
     ) -> Result<(Vec<u32>, usize, usize, usize), String> {
         self.ctx.bind_current()?;
         self.has_decode_tokens = true;
+        // Order solo reads after asynchronous batched GDN and PLE writes.
+        self.wait_pending_gdn_commit()?;
         let cap = max_k.min(Q4_VERIFY_MAX_B - 1).min(7);
         if cap == 0 {
             let bs = grammar.allow_bitset().clone();
@@ -7350,6 +7356,8 @@ impl Qwen4GpuEngine {
                 self.num_slots()
             ));
         }
+        // Order solo reads after asynchronous batched GDN and PLE writes.
+        self.wait_pending_gdn_commit()?;
         self.materialize_and_detach_slot_shared_prefix(slot)?;
         if let Some(df2) = &mut self.dflash2 {
             let _ = df2.select_seq(slot);
