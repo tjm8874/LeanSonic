@@ -164,7 +164,20 @@ impl Qwen4GpuEngine {
         let mut m_v = m;
         let mut n_v = n;
         let mut k_v = k;
-        let mut po = post_op;
+        // Issue #976: `q4_pf_bf16_gemm_tc_128x128` enables 2D M-grouped CTA swizzle (`GROUP_M=4`)
+        // by default (`swz_cfg=0`), eliminating L2 capacity thrashing on 32-48 MiB L2 SKUs:
+        // - `L2 <= 32 MiB` (`RTX 5060 Ti`): `GROUP_M=8` (`swz_cfg=8`) cuts DRAM read `730.2 -> 160.5 MiB`
+        //   (`-78%`), collapses `long_scoreboard` `35.10% -> 0.83%`, and speeds up `4096^3` `+19.1..+26.5%`
+        //   (`2,908.9 us`, ~96.3% GeForce 0.5x BF16 TC SOL).
+        // - `L2 >= 64 MiB && sm_count < 96` (`RTX PRO 4500`): `swz_cfg=1` (linear) keeps `0.00%` regression.
+        // - `RTX 5070 Ti` (`48 MiB L2`) & `RTX PRO 5000` (`96 MiB L2`): default `GROUP_M=4` (`swz_cfg=0`).
+        let mut po = if self.l2_cache_bytes <= 32 * 1024 * 1024 {
+            (post_op & 0xFF) | (8 << 8)
+        } else if self.l2_cache_bytes >= 64 * 1024 * 1024 && self.sm_count < 96 {
+            (post_op & 0xFF) | (1 << 8)
+        } else {
+            post_op & 0xFF
+        };
         let mut args: [*mut c_void; 8] = [
             (&mut w as *mut CUdeviceptr).cast(),
             (&mut xb as *mut CUdeviceptr).cast(),

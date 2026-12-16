@@ -1956,4 +1956,186 @@ theorem q4_shared_prefill_bcast_unique_cover_and_owner_readonly_884
       · simp [h0, h32, h42] at hIdx ⊢; omega
       · simp [h0, h32, h42] at hIdx ⊢; omega
 
+-- ============================================================================
+-- Phase 32 (Issue #976): 2D M-Grouped CTA Swizzle Bijection for
+-- `q4_pf_bf16_gemm_tc_128x128` (Eliminates 32 MiB L2 Thrashing on RTX 5060 Ti)
+-- ============================================================================
+
+/-- 2D M-grouped CTA swizzle forward map for `q4_pf_bf16_gemm_tc_128x128` (`#976`):
+    maps linear CTA index `lin ∈ [0, gy * gx)` to `(tileM, tileN) ∈ [0, gy) × [0, gx)`
+    by sweeping vertical strips of height `min(groupM, gy - firstM)` along M before
+    stepping along N, keeping each `w_bf16` N-tile resident in Blackwell's 32 MiB L2. -/
+def ctaSwizzleGroupM976 (gx gy groupM lin : Nat) : Nat × Nat :=
+  let groupCtas := groupM * gx
+  let groupId := lin / groupCtas
+  let firstM := groupId * groupM
+  let curGm := if firstM < gy then min groupM (gy - firstM) else 1
+  let inGroup := lin % groupCtas
+  (firstM + inGroup % curGm, inGroup / curGm)
+
+/-- Exact inverse map of `ctaSwizzleGroupM976`: recovers the unique linear CTA index
+    `lin ∈ [0, gy * gx)` from any tile coordinate `(tm, tn) ∈ [0, gy) × [0, gx)`. -/
+def ctaUnswizzleGroupM976 (gx gy groupM tm tn : Nat) : Nat :=
+  let groupId := tm / groupM
+  let firstM := groupId * groupM
+  let curGm := if firstM < gy then min groupM (gy - firstM) else 1
+  let remM := if firstM ≤ tm then tm - firstM else 0
+  groupId * (groupM * gx) + (tn * curGm + remM)
+
+/-- **Theorem (`cta_swizzle_group_m_bijection_976`, Issue #976)**:
+    For every grid `(gx, gy)` with `0 < gx` and every positive `groupM ≥ 1` (including
+    partial tail strips where `gy % groupM ≠ 0`):
+    1. Every linear CTA `lin < gy * gx` maps strictly in bounds `(tm < gy ∧ tn < gx)` and
+       round-trips exactly (`ctaUnswizzleGroupM976 ... tm tn = lin`).
+    2. Every output tile `(tm, tn)` with `tm < gy` and `tn < gx` has a unique linear CTA
+       `lin = ctaUnswizzleGroupM976 ... tm tn < gy * gx` that maps back to `(tm, tn)`.
+    Hence `q4_pf_bf16_gemm_tc_128x128` visits every `128×128` output tile exactly once with
+    identical per-tile K-reduction order (`0-ULP` bitwise identical output). -/
+theorem cta_swizzle_group_m_bijection_976
+    (gx gy groupM : Nat) (hgx : 0 < gx) (hgm : 0 < groupM) :
+    (∀ lin, lin < gy * gx →
+      let p := ctaSwizzleGroupM976 gx gy groupM lin
+      p.1 < gy ∧ p.2 < gx ∧ ctaUnswizzleGroupM976 gx gy groupM p.1 p.2 = lin) ∧
+    (∀ tm tn, tm < gy → tn < gx →
+      let lin := ctaUnswizzleGroupM976 gx gy groupM tm tn
+      lin < gy * gx ∧ ctaSwizzleGroupM976 gx gy groupM lin = (tm, tn)) := by
+  have hGcPos : 0 < groupM * gx := Nat.mul_pos hgm hgx
+  constructor
+  · intro lin hLin
+    dsimp only [ctaSwizzleGroupM976]
+    let groupCtas := groupM * gx
+    let groupId := lin / groupCtas
+    let firstM := groupId * groupM
+    let inGroup := lin % groupCtas
+    have hDivMod : groupId * groupCtas + inGroup = lin := by
+      have h := Nat.div_add_mod lin groupCtas
+      rw [Nat.mul_comm] at h
+      exact h
+    have hFirstMul : firstM * gx = groupId * groupCtas := by
+      dsimp only [firstM, groupCtas]
+      rw [Nat.mul_assoc]
+    have hFirstLt : firstM < gy := by
+      exact Nat.lt_of_not_ge fun hLe => by
+        have hMul : gy * gx ≤ firstM * gx := Nat.mul_le_mul_right gx hLe
+        omega
+    have hCurGmEq : (if firstM < gy then min groupM (gy - firstM) else 1) =
+        min groupM (gy - firstM) := ite_eq_left_of_eq_true _ _ (eq_true hFirstLt)
+    change (firstM + inGroup % (if firstM < gy then min groupM (gy - firstM) else 1) < gy ∧
+      inGroup / (if firstM < gy then min groupM (gy - firstM) else 1) < gx ∧
+      ctaUnswizzleGroupM976 gx gy groupM
+        (firstM + inGroup % (if firstM < gy then min groupM (gy - firstM) else 1))
+        (inGroup / (if firstM < gy then min groupM (gy - firstM) else 1)) = lin)
+    rw [hCurGmEq]
+    let curGm := min groupM (gy - firstM)
+    have hCurPos : 0 < curGm := by
+      dsimp only [curGm]
+      omega
+    have hCurLeGm : curGm ≤ groupM := Nat.min_le_left _ _
+    have hCurLeRem : curGm ≤ gy - firstM := Nat.min_le_right _ _
+    have hInLtGc : inGroup < groupM * gx := Nat.mod_lt lin hGcPos
+    have hInLtRem : inGroup < (gy - firstM) * gx := by
+      have h1 : firstM * gx + inGroup < gy * gx := by omega
+      have h2 : gy * gx = firstM * gx + (gy - firstM) * gx := by
+        rw [← Nat.add_mul, Nat.add_sub_of_le (Nat.le_of_lt hFirstLt)]
+      omega
+    have hInLtCur : inGroup < curGm * gx := by
+      dsimp only [curGm]
+      by_cases hMin : groupM ≤ gy - firstM
+      · rw [Nat.min_eq_left hMin]; exact hInLtGc
+      · rw [Nat.min_eq_right (Nat.le_of_not_le hMin)]; exact hInLtRem
+    have hModLtCur : inGroup % curGm < curGm := Nat.mod_lt inGroup hCurPos
+    have hTmLt : firstM + inGroup % curGm < gy := by omega
+    have hTnLt : inGroup / curGm < gx := Nat.div_lt_of_lt_mul hInLtCur
+    refine ⟨hTmLt, hTnLt, ?_⟩
+    dsimp only [ctaUnswizzleGroupM976]
+    have hModLtGm : inGroup % curGm < groupM := Nat.lt_of_lt_of_le hModLtCur hCurLeGm
+    have hTmDiv : (firstM + inGroup % curGm) / groupM = groupId := by
+      rw [Nat.add_comm, Nat.add_mul_div_right _ _ hgm, Nat.div_eq_of_lt hModLtGm, Nat.zero_add]
+    change ((firstM + inGroup % curGm) / groupM * groupCtas +
+      (inGroup / curGm *
+        (if (firstM + inGroup % curGm) / groupM * groupM < gy then
+          min groupM (gy - (firstM + inGroup % curGm) / groupM * groupM) else 1) +
+        (if (firstM + inGroup % curGm) / groupM * groupM ≤ firstM + inGroup % curGm then
+          firstM + inGroup % curGm - (firstM + inGroup % curGm) / groupM * groupM else 0)) = lin)
+    rw [hTmDiv]
+    have hFirstLeTm : firstM ≤ firstM + inGroup % curGm := Nat.le_add_right _ _
+    rw [ite_eq_left_of_eq_true _ _ (eq_true hFirstLt), ite_eq_left_of_eq_true _ _ (eq_true hFirstLeTm)]
+    have hSub : firstM + inGroup % curGm - firstM = inGroup % curGm := Nat.add_sub_cancel_left _ _
+    rw [hSub]
+    have hInRec : inGroup / curGm * curGm + inGroup % curGm = inGroup := by
+      have h := Nat.div_add_mod inGroup curGm
+      rw [Nat.mul_comm] at h
+      exact h
+    change groupId * groupCtas + (inGroup / curGm * curGm + inGroup % curGm) = lin
+    rw [hInRec]
+    exact hDivMod
+  · intro tm tn hTm hTn
+    dsimp only [ctaUnswizzleGroupM976]
+    let groupId := tm / groupM
+    let firstM := groupId * groupM
+    have hDivModTm : firstM + tm % groupM = tm := by
+      have h := Nat.div_add_mod tm groupM
+      rw [Nat.mul_comm] at h
+      exact h
+    have hFirstLeTm : firstM ≤ tm := by omega
+    have hFirstLt : firstM < gy := Nat.lt_of_le_of_lt hFirstLeTm hTm
+    change (groupId * (groupM * gx) +
+      (tn * (if firstM < gy then min groupM (gy - firstM) else 1) +
+        (if firstM ≤ tm then tm - firstM else 0)) < gy * gx ∧
+      ctaSwizzleGroupM976 gx gy groupM (groupId * (groupM * gx) +
+        (tn * (if firstM < gy then min groupM (gy - firstM) else 1) +
+          (if firstM ≤ tm then tm - firstM else 0))) = (tm, tn))
+    rw [ite_eq_left_of_eq_true _ _ (eq_true hFirstLt), ite_eq_left_of_eq_true _ _ (eq_true hFirstLeTm)]
+    let curGm := min groupM (gy - firstM)
+    have hRemEq : tm - firstM = tm % groupM := by omega
+    rw [hRemEq]
+    have hRemLtGm : tm % groupM < groupM := Nat.mod_lt tm hgm
+    have hRemLtGap : tm % groupM < gy - firstM := by omega
+    have hRemLtCur : tm % groupM < curGm := by
+      dsimp only [curGm]
+      omega
+    have hCurPos : 0 < curGm := Nat.lt_of_le_of_lt (Nat.zero_le _) hRemLtCur
+    have hCurLeGm : curGm ≤ groupM := Nat.min_le_left _ _
+    have hCurLeGap : curGm ≤ gy - firstM := Nat.min_le_right _ _
+    let inGroup := tn * curGm + tm % groupM
+    have hInLtCurGx : inGroup < curGm * gx := by
+      have hStep : (tn + 1) * curGm ≤ gx * curGm := Nat.mul_le_mul_right curGm hTn
+      have hStep2 : tn * curGm + curGm ≤ curGm * gx := by
+        rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm gx curGm] at hStep
+        exact hStep
+      omega
+    have hInLtGc : inGroup < groupM * gx :=
+      Nat.lt_of_lt_of_le hInLtCurGx (Nat.mul_le_mul_right gx hCurLeGm)
+    have hInLtGapGx : inGroup < (gy - firstM) * gx :=
+      Nat.lt_of_lt_of_le hInLtCurGx (Nat.mul_le_mul_right gx hCurLeGap)
+    have hFirstMul : firstM * gx = groupId * (groupM * gx) := by
+      dsimp only [firstM]; rw [Nat.mul_assoc]
+    have hLinLt : groupId * (groupM * gx) + inGroup < gy * gx := by
+      have h2 : gy * gx = firstM * gx + (gy - firstM) * gx := by
+        rw [← Nat.add_mul, Nat.add_sub_of_le (Nat.le_of_lt hFirstLt)]
+      omega
+    refine ⟨hLinLt, ?_⟩
+    dsimp only [ctaSwizzleGroupM976]
+    have hLinDiv : (groupId * (groupM * gx) + inGroup) / (groupM * gx) = groupId := by
+      rw [Nat.add_comm, Nat.add_mul_div_right _ _ hGcPos, Nat.div_eq_of_lt hInLtGc, Nat.zero_add]
+    have hLinMod : (groupId * (groupM * gx) + inGroup) % (groupM * gx) = inGroup := by
+      rw [Nat.add_comm, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hInLtGc]
+    change ((groupId * (groupM * gx) + inGroup) / (groupM * gx) * groupM +
+      (groupId * (groupM * gx) + inGroup) % (groupM * gx) %
+        (if (groupId * (groupM * gx) + inGroup) / (groupM * gx) * groupM < gy then
+          min groupM (gy - (groupId * (groupM * gx) + inGroup) / (groupM * gx) * groupM) else 1),
+      (groupId * (groupM * gx) + inGroup) % (groupM * gx) /
+        (if (groupId * (groupM * gx) + inGroup) / (groupM * gx) * groupM < gy then
+          min groupM (gy - (groupId * (groupM * gx) + inGroup) / (groupM * gx) * groupM) else 1)) =
+      (tm, tn)
+    rw [hLinDiv, hLinMod, ite_eq_left_of_eq_true _ _ (eq_true hFirstLt)]
+    have hInMod : inGroup % curGm = tm % groupM := by
+      dsimp only [inGroup]
+      rw [Nat.add_comm, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hRemLtCur]
+    have hInDiv : inGroup / curGm = tn := by
+      dsimp only [inGroup]
+      rw [Nat.add_comm, Nat.add_mul_div_right _ _ hCurPos, Nat.div_eq_of_lt hRemLtCur, Nat.zero_add]
+    change (firstM + inGroup % curGm, inGroup / curGm) = (tm, tn)
+    rw [hInMod, hInDiv, hDivModTm]
+
 end LeanSonic.Proofs.Qwen4Dflash2Qsa
