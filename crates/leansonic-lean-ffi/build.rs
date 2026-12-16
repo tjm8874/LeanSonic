@@ -23,6 +23,8 @@ fn main() {
     println!("cargo:rerun-if-changed=../../spec/LeanSonic/Core/PerfBound.lean");
     println!("cargo:rerun-if-changed=../../spec/LeanSonic/Core/PlanIR.lean");
     println!("cargo:rerun-if-changed=../../spec/LeanSonic/Policy/ModelAndServingPolicy.lean");
+    println!("cargo:rerun-if-changed=../../spec/LeanSonic/Proofs/V3Foundation/CoreDefs.lean");
+    println!("cargo:rerun-if-changed=../../spec/LeanSonic/Proofs/V3Foundation/PlanDefs.lean");
     println!("cargo:rerun-if-changed=../../spec/LeanSonic/Proofs/V3Foundation.lean");
     println!("cargo:rerun-if-changed=../../spec/LeanSonic/Export/PlanFfi.lean");
 
@@ -67,6 +69,14 @@ fn main() {
             (
                 "ModelAndServingPolicy",
                 ir_dir.join("Policy/ModelAndServingPolicy.c"),
+            ),
+            (
+                "V3Foundation_CoreDefs",
+                ir_dir.join("Proofs/V3Foundation/CoreDefs.c"),
+            ),
+            (
+                "V3Foundation_PlanDefs",
+                ir_dir.join("Proofs/V3Foundation/PlanDefs.c"),
             ),
             ("V3Foundation", ir_dir.join("Proofs/V3Foundation.c")),
             ("PlanFfi", ir_dir.join("Export/PlanFfi.c")),

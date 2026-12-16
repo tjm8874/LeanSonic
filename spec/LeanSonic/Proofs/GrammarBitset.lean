@@ -477,26 +477,26 @@ theorem walk_forced_drafts_lengths_and_bound_942 {S : Type}
       simp only [hZero, Bool.false_eq_true, ↓reduceIte]
       cases hF : forcedSpan s with
       | some pair =>
-        cases pair with
-        | mk span sNext =>
-          dsimp only
-          by_cases hEmp : span.isEmpty = true
-          · simp [hEmp]
-          · simp only [hEmp, Bool.false_eq_true, ↓reduceIte]
-            by_cases hTrunc : (span.take maxWindow).length < span.length
-            · simp only [hTrunc, ↓reduceIte]
+        rcases pair with ⟨span, sNext⟩
+        dsimp only
+        by_cases hEmp : span.isEmpty = true
+        · simp [hEmp]
+        · simp only [hEmp, Bool.false_eq_true, ↓reduceIte]
+          by_cases hTrunc : (span.take maxWindow).length < span.length
+          · simp only [hTrunc, ↓reduceIte]
+            simp only [List.length_replicate, List.length_take]
+            exact ⟨trivial, Nat.min_le_left _ _⟩
+          · simp only [hTrunc, ↓reduceIte]
+            by_cases hPre : listStartsWith942 span (drafts.drop draftIdx) = true
+            · simp only [hPre, ↓reduceIte, List.length_append, List.length_replicate]
+              have ⟨hEq, hLe⟩ :=
+                ih sNext (draftIdx + span.length) (maxWindow - (span.take maxWindow).length)
+              have hTakeLe : (span.take maxWindow).length ≤ maxWindow := by
+                rw [List.length_take]; exact Nat.min_le_left _ _
+              exact ⟨by omega, by omega⟩
+            · simp only [hPre, Bool.false_eq_true, ↓reduceIte]
               simp only [List.length_replicate, List.length_take]
               exact ⟨trivial, Nat.min_le_left _ _⟩
-            · simp only [hTrunc, ↓reduceIte]
-              by_cases hPre : listStartsWith942 span (drafts.drop draftIdx) = true
-              · simp only [hPre, ↓reduceIte, List.length_append, List.length_replicate]
-                have ⟨hEq, hLe⟩ := ih sNext (draftIdx + span.length) (maxWindow - (span.take maxWindow).length)
-                have hTakeLe : (span.take maxWindow).length ≤ maxWindow := by
-                  rw [List.length_take]; exact Nat.min_le_left _ _
-                exact ⟨by omega, by omega⟩
-              · simp only [hPre, Bool.false_eq_true, ↓reduceIte]
-                simp only [List.length_replicate, List.length_take]
-                exact ⟨trivial, Nat.min_le_left _ _⟩
       | none =>
         dsimp only
         cases hGet : drafts[draftIdx]? with
