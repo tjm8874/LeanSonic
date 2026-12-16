@@ -1279,10 +1279,16 @@ impl Qwen4GpuEngine {
                 (&mut sv as *mut i32).cast(),
                 (&mut fv as *mut i32).cast(),
             ];
+            let _contract = fns.pf_unpack_bq_to_i8.build_contract(
+                ((cols / 128) as u32, rows.div_ceil(8) as u32, 1),
+                256,
+                0,
+                false,
+            )?;
             unsafe {
                 check_cu(
                     (ctx.api.cuLaunchKernel)(
-                        fns.pf_unpack_bq_to_i8,
+                        fns.pf_unpack_bq_to_i8.func,
                         (cols / 128) as u32,
                         rows.div_ceil(8) as u32,
                         1,
@@ -1348,10 +1354,16 @@ impl Qwen4GpuEngine {
                     (&mut cv as *mut i32).cast(),
                     (&mut sv as *mut i32).cast(),
                 ];
+                let _contract = fns.pf_quant_bf16_to_e4m3.build_contract(
+                    ((cols / 128) as u32, rows.div_ceil(8) as u32, 1),
+                    256,
+                    0,
+                    false,
+                )?;
                 unsafe {
                     check_cu(
                         (ctx.api.cuLaunchKernel)(
-                            fns.pf_quant_bf16_to_e4m3,
+                            fns.pf_quant_bf16_to_e4m3.func,
                             (cols / 128) as u32,
                             rows.div_ceil(8) as u32,
                             1,
@@ -1482,10 +1494,13 @@ impl Qwen4GpuEngine {
                 } else {
                     rows as u32
                 };
+                let _contract =
+                    fns.pf_quant_nvfp4_1term
+                        .build_contract((gx, 1, 1), 128, 0, false)?;
                 unsafe {
                     check_cu(
                         (ctx.api.cuLaunchKernel)(
-                            fns.pf_quant_nvfp4_1term,
+                            fns.pf_quant_nvfp4_1term.func,
                             gx,
                             1,
                             1,
@@ -1559,10 +1574,16 @@ impl Qwen4GpuEngine {
                     (&mut cl as *mut i32).cast(),
                     (&mut bf as *mut i32).cast(),
                 ];
+                let _contract = fns.pf_quant_nvfp4_1term.build_contract(
+                    (tot_rows as u32, 1, 1),
+                    128,
+                    0,
+                    false,
+                )?;
                 unsafe {
                     check_cu(
                         (ctx.api.cuLaunchKernel)(
-                            fns.pf_quant_nvfp4_1term,
+                            fns.pf_quant_nvfp4_1term.func,
                             tot_rows as u32,
                             1,
                             1,

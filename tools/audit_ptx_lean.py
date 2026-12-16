@@ -559,6 +559,145 @@ def validate_ptx_launch_contract(
     return errs
 
 
+RE_RUST_LAUNCH_DECL = re.compile(
+    r'KernelLaunchDecl::new\(\s*"([A-Za-z0-9_]+)"\s*,\s*([0-9_]+)\s*,\s*([0-9_]+)\s*\)'
+)
+RE_RUST_LOAD_Q4 = re.compile(r'\b(?:load|get)\(\s*"(q4_[A-Za-z0-9_]+)"\s*\)')
+
+
+def parse_rust_launch_decls(path: Path) -> tuple[dict[str, dict[str, int]], list[str]]:
+    """Parse Rust host `KernelLaunchDecl::new(entry, static_smem, min_bar)` declarations (#1040)."""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    m_arr = re.search(
+        r"pub\s+const\s+QWEN4_KERNEL_LAUNCH_DECLS\s*:\s*&\[KernelLaunchDecl\]\s*=\s*&\[(.*?)\];",
+        text,
+        re.DOTALL,
+    )
+    body = m_arr.group(1) if m_arr else text.split("#[cfg(test)]", 1)[0]
+    decls: dict[str, dict[str, int]] = {}
+    violations: list[str] = []
+    prev_entry: str | None = None
+    for m in RE_RUST_LAUNCH_DECL.finditer(body):
+        entry = m.group(1)
+        static_smem = int(m.group(2).replace("_", ""))
+        min_bar = int(m.group(3).replace("_", ""))
+        if entry in decls:
+            violations.append(f"{path.name}: duplicate KernelLaunchDecl for `{entry}`")
+        if prev_entry is not None and entry <= prev_entry:
+            violations.append(
+                f"{path.name}: KernelLaunchDecl table not strictly sorted (`{prev_entry}` -> `{entry}`)"
+            )
+        prev_entry = entry
+        decls[entry] = {
+            "static_smem_bytes": static_smem,
+            "min_bar_threads": min_bar,
+        }
+    if not decls:
+        violations.append(f"{path.name}: no KernelLaunchDecl entries parsed")
+    return decls, violations
+
+
+def audit_ptx_launch_decls(
+    label: str,
+    ptx_meta: dict[str, dict[str, int]],
+    decls: dict[str, dict[str, int]],
+    *,
+    check_extra_decls: bool = False,
+) -> list[str]:
+    """Cross-audit PTX `.entry` metadata against host launch declarations (#1040).
+
+    Explicitly distinguishes unregistered entries (missing from `decls`, fail-closed)
+    from entries with verified `(0, 0)` resource requirements.
+    """
+    violations: list[str] = []
+    for entry, pm in sorted(ptx_meta.items()):
+        if entry not in decls:
+            violations.append(
+                f"{label}::{entry}: unregistered in host launch_registry "
+                f"(PTX static_smem={pm['static_smem_bytes']}, min_bar={pm['min_bar_threads']}; "
+                "cannot default to 0, 0)"
+            )
+            continue
+        dm = decls[entry]
+        if dm["static_smem_bytes"] != pm["static_smem_bytes"]:
+            violations.append(
+                f"{label}::{entry}: static_smem_bytes drift: host declares {dm['static_smem_bytes']} B "
+                f"vs PTX {pm['static_smem_bytes']} B"
+            )
+        if dm["min_bar_threads"] != pm["min_bar_threads"]:
+            violations.append(
+                f"{label}::{entry}: min_bar_threads drift: host declares {dm['min_bar_threads']} "
+                f"vs PTX {pm['min_bar_threads']}"
+            )
+    if check_extra_decls:
+        for entry in sorted(set(decls) - set(ptx_meta)):
+            violations.append(f"{label}::{entry}: stale host launch_registry entry not present in PTX")
+    return violations
+
+
+def audit_qwen4_rust_launch_wiring(root: Path) -> list[str]:
+    """CPU Gate 2 audit of Qwen4 Rust launch_registry wiring and CUDA bar.sync bounds (#1040)."""
+    q4_dir = root / "crates" / "leansonic-core" / "src" / "qwen4_gpu"
+    reg_path = q4_dir / "launch_registry.rs"
+    if not reg_path.is_file():
+        return [f"missing Qwen4 host launch registry: {reg_path.relative_to(root).as_posix()}"]
+    decls, violations = parse_rust_launch_decls(reg_path)
+
+    # 1. Every `load("q4_...")` / `get("q4_...")` in Qwen4 must be explicitly registered
+    for fname in ("mod.rs", "bounded_kv.rs", "cert_head.rs"):
+        p = q4_dir / fname
+        if not p.is_file():
+            continue
+        src = p.read_text(encoding="utf-8", errors="replace")
+        for m in RE_RUST_LOAD_Q4.finditer(src):
+            entry = m.group(1)
+            if entry not in decls:
+                violations.append(
+                    f"qwen4_gpu/{fname}: loaded kernel `{entry}` is unregistered in launch_registry.rs"
+                )
+
+    # 2. Forbid hardcoded `(static_smem=0, ..., min_bar=0)` bypasses in Qwen4 launch helpers
+    for fname in ("mod.rs", "decode.rs"):
+        p = q4_dir / fname
+        if not p.is_file():
+            continue
+        src = p.read_text(encoding="utf-8", errors="replace")
+        if "CudaLaunchContract::new(" in src:
+            violations.append(
+                f"qwen4_gpu/{fname}: direct CudaLaunchContract::new(...) bypass forbidden; use VerifiedCuFunction::build_contract"
+            )
+
+    # 3. Cross-check `qwen4_sm120` TU CUDA source `bar.sync` thread requirements against host declarations
+    kernels_dir = root / "kernels"
+    for cu_path in sorted(kernels_dir.rglob("*")):
+        if not cu_path.is_file() or cu_path.suffix not in {".cu", ".cuh"}:
+            continue
+        if cu_path.name == "qwen4_dflash2_sm120.cu":
+            continue
+        if "qwen4" not in cu_path.name and "q4" not in cu_path.name:
+            continue
+        src = strip_comments(cu_path.read_text(encoding="utf-8", errors="replace"))
+        for kname, body in split_kernel_bodies(src):
+            if not kname.startswith("q4_"):
+                continue
+            if kname not in decls:
+                violations.append(
+                    f"{cu_path.relative_to(root).as_posix()}::{kname}: CUDA kernel unregistered in launch_registry.rs"
+                )
+                continue
+            cu_min_bar = 0
+            for m in RE_BAR_SYNC.finditer(body):
+                cnt = int(m.group(2))
+                if cnt > cu_min_bar:
+                    cu_min_bar = cnt
+            if decls[kname]["min_bar_threads"] < cu_min_bar:
+                violations.append(
+                    f"{cu_path.relative_to(root).as_posix()}::{kname}: host min_bar_threads="
+                    f"{decls[kname]['min_bar_threads']} < CUDA bar.sync {cu_min_bar}"
+                )
+    return violations
+
+
 def audit_source_text(label: str, raw_src: str) -> list[str]:
     """Audit CUDA/PTX source text and return a list of safety violation strings."""
     if is_ptx_source(label, raw_src):
@@ -852,7 +991,8 @@ def run_self_test() -> int:
         f"[PASS] Expanded PTX + MAP self-test: 1 clean + {len(ptx_mutations)} planted-fault PTX mutations verified (100% kill rate)."
     )
 
-    # Issue #1029: PTX LaunchContract metadata extraction & host/PTX drift detection self-test
+    # Issue #1029 / #1040: PTX LaunchContract metadata extraction, host-decl cross-audit,
+    # and unregistered vs verified-zero drift detection self-test
     contract_ptx = """
     .version 8.7
     .target sm_120a
@@ -861,14 +1001,64 @@ def run_self_test() -> int:
         bar.sync 1, 256;
         ret;
     }
+    .visible .entry verified_zero_kernel() {
+        ret;
+    }
     """
     meta = extract_ptx_launch_metadata(contract_ptx)
     if meta.get("contract_kernel") != {"static_smem_bytes": 32768, "min_bar_threads": 256}:
         print(f"[FAIL] #1029 PTX launch metadata extraction mismatch: {meta}", file=sys.stderr)
         return 1
+    if meta.get("verified_zero_kernel") != {"static_smem_bytes": 0, "min_bar_threads": 0}:
+        print(f"[FAIL] #1040 verified_zero_kernel metadata extraction mismatch: {meta}", file=sys.stderr)
+        return 1
     if validate_ptx_launch_contract("contract_kernel", meta, (4, 1, 1), 256, 32768, False):
         print("[FAIL] #1029 clean LaunchContract unexpectedly rejected", file=sys.stderr)
         return 1
+    if validate_ptx_launch_contract("verified_zero_kernel", meta, (4, 1, 1), 128, 0, False):
+        print("[FAIL] #1040 verified zero LaunchContract unexpectedly rejected", file=sys.stderr)
+        return 1
+    if not validate_ptx_launch_contract("unregistered_kernel", meta, (4, 1, 1), 256, 0, False):
+        print("[FAIL] #1040 unregistered kernel was NOT rejected!", file=sys.stderr)
+        return 1
+
+    # Host-decl vs PTX cross-audit (#1040): distinguish unregistered vs verified (0, 0) vs stale (0, 0)
+    clean_decls = {
+        "contract_kernel": {"static_smem_bytes": 32768, "min_bar_threads": 256},
+        "verified_zero_kernel": {"static_smem_bytes": 0, "min_bar_threads": 0},
+    }
+    if audit_ptx_launch_decls("self_test.ptx", meta, clean_decls, check_extra_decls=True):
+        print("[FAIL] #1040 clean PTX vs host decl cross-audit rejected", file=sys.stderr)
+        return 1
+    decl_faults = [
+        ("unregistered_entry", {"verified_zero_kernel": {"static_smem_bytes": 0, "min_bar_threads": 0}}),
+        (
+            "stale_zero_decl",
+            {
+                "contract_kernel": {"static_smem_bytes": 0, "min_bar_threads": 0},
+                "verified_zero_kernel": {"static_smem_bytes": 0, "min_bar_threads": 0},
+            },
+        ),
+        (
+            "underdeclared_smem",
+            {
+                "contract_kernel": {"static_smem_bytes": 16384, "min_bar_threads": 256},
+                "verified_zero_kernel": {"static_smem_bytes": 0, "min_bar_threads": 0},
+            },
+        ),
+        (
+            "underdeclared_bar",
+            {
+                "contract_kernel": {"static_smem_bytes": 32768, "min_bar_threads": 128},
+                "verified_zero_kernel": {"static_smem_bytes": 0, "min_bar_threads": 0},
+            },
+        ),
+    ]
+    for label, bad_decls in decl_faults:
+        if not audit_ptx_launch_decls("self_test.ptx", meta, bad_decls):
+            print(f"[FAIL] #1040 host/PTX declaration drift `{label}` was NOT caught!", file=sys.stderr)
+            return 1
+
     bad_contracts = [
         ("bar_sync_underflow", (4, 1, 1), 128, 0, False),
         ("no_optin_smem_overflow", (4, 1, 1), 256, 32768 + 16, False),
@@ -882,7 +1072,7 @@ def run_self_test() -> int:
             print(f"[FAIL] #1029 LaunchContract drift `{label}` was NOT caught!", file=sys.stderr)
             return 1
     print(
-        f"[PASS] LaunchContract PTX cross-audit self-test (#1029): 1 clean + {len(bad_contracts)} host/PTX drift faults verified."
+        f"[PASS] LaunchContract PTX cross-audit self-test (#1029, #1040): 2 clean + {len(bad_contracts)} contract + {len(decl_faults)} decl-drift faults verified."
     )
     return 0
 
@@ -891,6 +1081,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="LeanSonic PTX-level Lean 4 kernel safety auditor (#698, #951)")
     parser.add_argument("--self-test", action="store_true", help="Run mutation-killing self-test suite")
     parser.add_argument("--ptx", action="append", type=Path, default=[], help="Audit compiled .ptx file(s) from nvcc --ptx (#951)")
+    parser.add_argument(
+        "--launch-decls",
+        type=Path,
+        default=None,
+        help="Optional Rust launch_registry.rs file to cross-audit against --ptx entries (#1040)",
+    )
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1], help="Repository root")
     args = parser.parse_args()
 
@@ -901,12 +1097,31 @@ def main() -> int:
 
     if args.ptx:
         ptx_violations: list[str] = []
+        default_q4_reg = args.root / "crates" / "leansonic-core" / "src" / "qwen4_gpu" / "launch_registry.rs"
         for ptx_path in args.ptx:
             if not ptx_path.is_file():
                 print(f"[FAIL] PTX file not found: {ptx_path}", file=sys.stderr)
                 return 1
             text = ptx_path.read_text(encoding="utf-8", errors="replace")
             ptx_violations.extend(audit_ptx_text(ptx_path.name, text))
+            ptx_meta = extract_ptx_launch_metadata(text)
+            decl_path = args.launch_decls
+            if decl_path is None and any(k.startswith("q4_") for k in ptx_meta) and default_q4_reg.is_file():
+                decl_path = default_q4_reg
+            if decl_path is not None:
+                if not decl_path.is_file():
+                    ptx_violations.append(f"launch declarations file not found: {decl_path}")
+                else:
+                    decls, parse_errs = parse_rust_launch_decls(decl_path)
+                    ptx_violations.extend(parse_errs)
+                    ptx_violations.extend(
+                        audit_ptx_launch_decls(
+                            ptx_path.name,
+                            ptx_meta,
+                            decls,
+                            check_extra_decls=(decl_path == default_q4_reg),
+                        )
+                    )
         if ptx_violations:
             print(f"[FAIL] Expanded PTX Lean audit found {len(ptx_violations)} violation(s):", file=sys.stderr)
             for v in ptx_violations:
@@ -929,6 +1144,9 @@ def main() -> int:
         rel = path.relative_to(args.root).as_posix()
         text = path.read_text(encoding="utf-8", errors="replace")
         all_violations.extend(audit_source_text(rel, text))
+
+    # Issue #1040: verify Qwen4 Rust host launch registry wiring & bar.sync bounds on every CPU Gate 2 run
+    all_violations.extend(audit_qwen4_rust_launch_wiring(args.root))
 
     if all_violations:
         print(f"[FAIL] PTX Lean kernel safety audit found {len(all_violations)} violation(s):", file=sys.stderr)

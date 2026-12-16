@@ -299,10 +299,16 @@ impl Qwen4GpuEngine {
                 (&mut p_tbl as *mut CUdeviceptr).cast(),
                 (&mut n_dst_i as *mut i32).cast(),
             ];
+            let _contract = self.fns.ms_bcast_small_regions_884.build_contract(
+                (8, 42, n_groups),
+                256,
+                0,
+                false,
+            )?;
             unsafe {
                 check_cu(
                     (self.ctx.api.cuLaunchKernel)(
-                        self.fns.ms_bcast_small_regions_884,
+                        self.fns.ms_bcast_small_regions_884.func,
                         8,
                         42,
                         n_groups,
@@ -350,10 +356,16 @@ impl Qwen4GpuEngine {
                     }
                 }
             } else {
+                let _contract = self.fns.ms_bcast_ssm_regions_884.build_contract(
+                    (64, 30, n_groups),
+                    256,
+                    0,
+                    false,
+                )?;
                 unsafe {
                     check_cu(
                         (self.ctx.api.cuLaunchKernel)(
-                            self.fns.ms_bcast_ssm_regions_884,
+                            self.fns.ms_bcast_ssm_regions_884.func,
                             64,
                             30,
                             n_groups,

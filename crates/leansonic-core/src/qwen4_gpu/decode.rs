@@ -10,25 +10,18 @@ impl Qwen4GpuEngine {
     pub(crate) fn launch_on_stream(
         &self,
         stream: crate::cuda_ffi::CUstream,
-        func: CUfunction,
+        func: crate::cuda_ffi::VerifiedCuFunction,
         gx: u32,
         gy: u32,
         bx: u32,
         args: &mut [*mut c_void],
     ) -> Result<(), String> {
         let loc = core::panic::Location::caller();
-        let max_yz = crate::generated_spec::CUDA_MAX_GRID_YZ;
-        if gy > max_yz {
-            return Err(format!(
-                "CUDA grid.y ceiling exceeded at {}:{} (gx={gx}, gy={gy}, max_yz={max_yz})",
-                loc.file(),
-                loc.line()
-            ));
-        }
+        let _contract = func.build_contract((gx, gy, 1), bx, 0, false)?;
         unsafe {
             check_cu(
                 (self.ctx.api.cuLaunchKernel)(
-                    func,
+                    func.func,
                     gx,
                     gy,
                     1,
@@ -53,30 +46,16 @@ impl Qwen4GpuEngine {
     pub(crate) fn launch_pdl_on_stream(
         &self,
         stream: crate::cuda_ffi::CUstream,
-        func: CUfunction,
+        func: crate::cuda_ffi::VerifiedCuFunction,
         gx: u32,
         gy: u32,
         bx: u32,
         args: &mut [*mut c_void],
     ) -> Result<(), String> {
         if self.ctx.api.cuLaunchKernelEx.is_some() {
-            let max_yz = crate::generated_spec::CUDA_MAX_GRID_YZ;
-            if gy > max_yz {
-                let loc = core::panic::Location::caller();
-                return Err(format!(
-                    "CUDA grid.y ceiling exceeded at {}:{} (gx={gx}, gy={gy}, max_yz={max_yz})",
-                    loc.file(),
-                    loc.line()
-                ));
-            }
-            return crate::cuda_ffi::launch_pdl_3d(
-                &self.ctx,
-                stream,
-                func,
-                (gx, gy, 1),
-                bx,
-                0,
-                args,
+            let contract = func.build_contract((gx, gy, 1), bx, 0, false)?;
+            return crate::cuda_ffi::launch_pdl_3d_with_contract(
+                &self.ctx, stream, func.func, contract, args,
             );
         }
         self.launch_on_stream(stream, func, gx, gy, bx, args)

@@ -2592,6 +2592,57 @@ impl CapturedGraphExec {
     }
 }
 
+/// Host-side per-kernel PTX resource declaration (`#1040`), cross-audited by Gate 2
+/// (`tools/audit_ptx_lean.py`) against compiled PTX `.entry` metadata so runtime
+/// [`CudaLaunchContract`] checks never default to `(0, 0)` for unregistered entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KernelLaunchDecl {
+    pub entry: &'static str,
+    pub static_smem_bytes: u32,
+    pub min_bar_threads: u32,
+}
+
+impl KernelLaunchDecl {
+    #[inline]
+    pub const fn new(entry: &'static str, static_smem_bytes: u32, min_bar_threads: u32) -> Self {
+        Self {
+            entry,
+            static_smem_bytes,
+            min_bar_threads,
+        }
+    }
+}
+
+/// Verified CUDA kernel handle binding a loaded [`CUfunction`] to its PTX-audited
+/// [`KernelLaunchDecl`] (`#1040`, zero extra lookup on the hot launch path).
+#[derive(Debug, Clone, Copy)]
+pub struct VerifiedCuFunction {
+    pub func: CUfunction,
+    pub decl: KernelLaunchDecl,
+}
+
+impl VerifiedCuFunction {
+    /// Build and verify the Lean 4 SSOT [`CudaLaunchContract`] for this kernel handle
+    /// using the shared [`CudaLaunchContract::build_for_entry`] constructor (`#1040`).
+    #[inline]
+    pub fn build_contract(
+        self,
+        grid: (u32, u32, u32),
+        block_x: u32,
+        dynamic_smem_bytes: u32,
+        opt_in_max_smem: bool,
+    ) -> Result<CudaLaunchContract, String> {
+        CudaLaunchContract::build_for_entry(
+            self.decl.entry,
+            Some(self.decl),
+            grid,
+            block_x,
+            dynamic_smem_bytes,
+            opt_in_max_smem,
+        )
+    }
+}
+
 /// Host-to-PTX CUDA kernel launch contract (`#1029`, Lean 4 SSOT:
 /// `PtxKernelSafety.lean::validateCudaLaunchContract` -> `generated_low_ir::validate_cuda_launch_contract`).
 ///
@@ -2629,6 +2680,37 @@ impl CudaLaunchContract {
             opt_in_max_smem,
             min_bar_threads,
         }
+    }
+
+    /// Shared host-to-PTX launch contract builder (`#1040`).
+    ///
+    /// Explicitly distinguishes an **unregistered** kernel (`decl = None`, fail-closed `Err`)
+    /// from a kernel with **verified zero** PTX resource requirements
+    /// (`Some(KernelLaunchDecl { static_smem_bytes: 0, min_bar_threads: 0, .. })`).
+    #[inline]
+    pub fn build_for_entry(
+        entry: &str,
+        decl: Option<KernelLaunchDecl>,
+        grid: (u32, u32, u32),
+        block_x: u32,
+        dynamic_smem_bytes: u32,
+        opt_in_max_smem: bool,
+    ) -> Result<Self, String> {
+        let d = decl.ok_or_else(|| {
+            format!(
+                "CUDA LaunchContract rejected ({entry}): unregistered kernel entry (missing PTX static_smem_bytes/min_bar_threads declaration)"
+            )
+        })?;
+        let contract = Self::new(
+            grid,
+            block_x,
+            d.static_smem_bytes,
+            dynamic_smem_bytes,
+            opt_in_max_smem,
+            d.min_bar_threads,
+        );
+        contract.verify(entry)?;
+        Ok(contract)
     }
 
     /// Evaluates the Lean 4 SSOT overflow-free, panic-free launch contract predicate (`#1029`).

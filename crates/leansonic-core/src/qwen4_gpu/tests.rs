@@ -96,7 +96,7 @@ fn q4_qsa_select_top512_radix_cuda_graph_0ulp_ties() {
         unsafe {
             check_cu(
                 (ctx.api.cuLaunchKernel)(
-                    fns.qsa_select_top512_radix,
+                    fns.qsa_select_top512_radix.func,
                     1,
                     1,
                     1,
@@ -250,7 +250,7 @@ fn q4_pf_embed_hc4_65537_rows_0ulp_parity() {
         unsafe {
             check_cu(
                 (ctx.api.cuLaunchKernel)(
-                    fns.pf_embed_hc4,
+                    fns.pf_embed_hc4.func,
                     (Q4_D / 256) as u32,
                     step as u32,
                     1,
@@ -289,7 +289,7 @@ fn q4_pf_embed_hc4_65537_rows_0ulp_parity() {
         unsafe {
             check_cu(
                 (ctx.api.cuLaunchKernel)(
-                    fns.pf_embed_hc4,
+                    fns.pf_embed_hc4.func,
                     (Q4_D / 256) as u32,
                     step as u32,
                     1,
@@ -379,7 +379,7 @@ fn q4_mask_logits_allow_bitset_c4_0ulp_parity() {
     unsafe {
         check_cu(
             (ctx.api.cuLaunchKernel)(
-                fns.mask_logits_allow_bitset,
+                fns.mask_logits_allow_bitset.func,
                 (Q4_VOCAB / 256) as u32,
                 ROWS as u32,
                 1,
@@ -580,13 +580,13 @@ fn q4_bq_kernels_0ulp_solo_verify_and_prefill_tc() {
                 ];
                 let (qfn, q_gx, q_bx) = if fmt == Q4DenseFmt::Fp8 {
                     (
-                        fns.pf_fp8_quant_act,
+                        fns.pf_fp8_quant_act.func,
                         ((cols / 128) as u32).div_ceil(8),
                         256u32,
                     )
                 } else {
                     (
-                        fns.bq_i8_quant_act_w8,
+                        fns.bq_i8_quant_act_w8.func,
                         ((cols / 128) as u32).div_ceil(8),
                         256u32,
                     )
@@ -613,9 +613,9 @@ fn q4_bq_kernels_0ulp_solo_verify_and_prefill_tc() {
             }
 
             let gemv_fn = if rows <= 640 {
-                fns.bq_gemv_small_b8
+                fns.bq_gemv_small_b8.func
             } else {
-                fns.bq_gemv_b8
+                fns.bq_gemv_b8.func
             };
             let gx_gemv = if rows <= 640 {
                 (rows as u32).div_ceil(2)
@@ -753,7 +753,7 @@ fn q4_bq_kernels_0ulp_solo_verify_and_prefill_tc() {
                 unsafe {
                     check_cu(
                         (ctx.api.cuLaunchKernel)(
-                            fns.vf_bq_gemm_tc_m16,
+                            fns.vf_bq_gemm_tc_m16.func,
                             (rows / 8) as u32,
                             1,
                             1,
@@ -804,14 +804,14 @@ fn q4_bq_kernels_0ulp_solo_verify_and_prefill_tc() {
             // Prefill Tensor Core `128x64` (`M = 131`) & `128x128` (`M = 131`)
             for &(tc_fn, bn_tile, bm_tile, bx, dst_ptr) in &[
                 (
-                    fns.pf_bq_gemm_tc_64x128,
+                    fns.pf_bq_gemm_tc_64x128.func,
                     64usize,
                     128u32,
                     256u32,
                     d_y_tc64.ptr,
                 ),
                 (
-                    fns.pf_bq_gemm_tc_128x128,
+                    fns.pf_bq_gemm_tc_128x128.func,
                     128usize,
                     128u32,
                     256u32,
@@ -1025,7 +1025,7 @@ fn q4_bq_kernels_0ulp_solo_verify_and_prefill_tc() {
             unsafe {
                 check_cu(
                     (ctx.api.cuLaunchKernel)(
-                        fns.pf_q8_quant_act,
+                        fns.pf_q8_quant_act.func,
                         (Q4_HC_D / 128) as u32,
                         b_hc as u32,
                         1,
@@ -1072,7 +1072,7 @@ fn q4_bq_kernels_0ulp_solo_verify_and_prefill_tc() {
             unsafe {
                 check_cu(
                     (ctx.api.cuLaunchKernel)(
-                        fns.bq_hc_down_inj_b8,
+                        fns.bq_hc_down_inj_b8.func,
                         258,
                         1,
                         1,
@@ -1105,7 +1105,7 @@ fn q4_bq_kernels_0ulp_solo_verify_and_prefill_tc() {
             unsafe {
                 check_cu(
                     (ctx.api.cuLaunchKernel)(
-                        fns.bq_hc_up_mix4_b8,
+                        fns.bq_hc_up_mix4_b8.func,
                         512,
                         1,
                         1,
@@ -1160,7 +1160,7 @@ fn q4_bq_kernels_0ulp_solo_verify_and_prefill_tc() {
             unsafe {
                 check_cu(
                     (ctx.api.cuLaunchKernel)(
-                        fns.bq_hc_down_inj_b8,
+                        fns.bq_hc_down_inj_b8.func,
                         258,
                         (b_hc as u32).div_ceil(8),
                         1,
@@ -1194,7 +1194,7 @@ fn q4_bq_kernels_0ulp_solo_verify_and_prefill_tc() {
             unsafe {
                 check_cu(
                     (ctx.api.cuLaunchKernel)(
-                        fns.bq_hc_up_mix4_b8,
+                        fns.bq_hc_up_mix4_b8.func,
                         512,
                         1,
                         1,
@@ -1229,7 +1229,7 @@ fn q4_bq_kernels_0ulp_solo_verify_and_prefill_tc() {
             unsafe {
                 check_cu(
                     (ctx.api.cuLaunchKernel)(
-                        fns.pf_hc_up_mix4_bq_tc,
+                        fns.pf_hc_up_mix4_bq_tc.func,
                         32,
                         (b_hc as u32).div_ceil(64),
                         1,
@@ -1375,7 +1375,7 @@ fn q4_cert_head_exact_0ulp_forbid_and_sanitizer() {
         ];
         unsafe {
             let _ = (ctx.api.cuLaunchKernel)(
-                ch_fns.calibrate,
+                ch_fns.calibrate.func,
                 1,
                 1,
                 1,
@@ -1456,7 +1456,7 @@ fn q4_cert_head_exact_0ulp_forbid_and_sanitizer() {
             unsafe {
                 check_cu(
                     (ctx.api.cuLaunchKernel)(
-                        fns.bf16_gemv_b8,
+                        fns.bf16_gemv_b8.func,
                         (Q4_VOCAB as u32).div_ceil(16),
                         (m as u32).div_ceil(8),
                         1,
@@ -1495,7 +1495,7 @@ fn q4_cert_head_exact_0ulp_forbid_and_sanitizer() {
             unsafe {
                 check_cu(
                     (ctx.api.cuLaunchKernel)(
-                        fns.argmax_vocab,
+                        fns.argmax_vocab.func,
                         1,
                         m as u32,
                         1,
@@ -1650,7 +1650,7 @@ fn q4_cert_head_masked_0ulp_edge_cases_806() {
         unsafe {
             check_cu(
                 (ctx.api.cuLaunchKernel)(
-                    fns.bf16_gemv_b8,
+                    fns.bf16_gemv_b8.func,
                     (Q4_VOCAB as u32).div_ceil(16),
                     1,
                     1,
@@ -1676,7 +1676,7 @@ fn q4_cert_head_masked_0ulp_edge_cases_806() {
             unsafe {
                 check_cu(
                     (ctx.api.cuLaunchKernel)(
-                        fns.mask_logits_allow_bitset,
+                        fns.mask_logits_allow_bitset.func,
                         (Q4_VOCAB / 256) as u32,
                         1,
                         1,
@@ -1712,7 +1712,7 @@ fn q4_cert_head_masked_0ulp_edge_cases_806() {
             unsafe {
                 check_cu(
                     (ctx.api.cuLaunchKernel)(
-                        fns.argmax_vocab,
+                        fns.argmax_vocab.func,
                         1,
                         1,
                         1,
@@ -2116,7 +2116,7 @@ fn q4_mtp_proxy_top1_prob_forbid_and_tiebreak_exact() {
         unsafe {
             check_cu(
                 (ctx.api.cuLaunchKernel)(
-                    fns.mtp_proxy_top1_prob,
+                    fns.mtp_proxy_top1_prob.func,
                     1,
                     1,
                     1,
@@ -2251,7 +2251,7 @@ fn q4_vf_fp8_hc_16cta_split_inj_0ulp_batch_invariance() {
         unsafe {
             check_cu(
                 (ctx.api.cuLaunchKernel)(
-                    fns.pf_fp8_quant_act,
+                    fns.pf_fp8_quant_act.func,
                     8,
                     b as u32,
                     1,
@@ -2268,7 +2268,7 @@ fn q4_vf_fp8_hc_16cta_split_inj_0ulp_batch_invariance() {
             .unwrap();
             check_cu(
                 (ctx.api.cuLaunchKernel)(
-                    fns.vf_fp8_hc_down_inj_b8,
+                    fns.vf_fp8_hc_down_inj_b8.func,
                     272,
                     1,
                     1,
@@ -2285,7 +2285,7 @@ fn q4_vf_fp8_hc_16cta_split_inj_0ulp_batch_invariance() {
             .unwrap();
             check_cu(
                 (ctx.api.cuLaunchKernel)(
-                    fns.vf_fp8_hc_up_mix4_b8,
+                    fns.vf_fp8_hc_up_mix4_b8.func,
                     (Q4_D / 8) as u32,
                     1,
                     1,
@@ -2423,7 +2423,7 @@ fn q4_pf_qsa_select_top512_fast_device_meta_0ulp_ties_742() {
     unsafe {
         check_cu(
             (ctx.api.cuLaunchKernel)(
-                fns.pf_qsa_select_top512_fast,
+                fns.pf_qsa_select_top512_fast.func,
                 1,
                 1,
                 1,
@@ -2593,7 +2593,7 @@ fn q4_gdn_decode_step_sm121_0ulp_parity_742() {
     };
 
     launch_one(
-        fns.gdn_decode_step,
+        fns.gdn_decode_step.func,
         1024,
         d_cs_ref.ptr,
         d_ss_ref.ptr,
@@ -2602,7 +2602,7 @@ fn q4_gdn_decode_step_sm121_0ulp_parity_742() {
         d_xsc_ref.ptr,
     );
     launch_one(
-        fns.gdn_decode_step_sm121,
+        fns.gdn_decode_step_sm121.func,
         64,
         d_cs_121.ptr,
         d_ss_121.ptr,
@@ -2719,7 +2719,7 @@ fn q4_ms_gdn_verify_8col_m32_0ulp_parity_742() {
         unsafe {
             check_cu(
                 (ctx.api.cuLaunchKernel)(
-                    fns.ms_gdn_verify_8col,
+                    fns.ms_gdn_verify_8col.func,
                     64,
                     1,
                     1,
@@ -2907,7 +2907,7 @@ fn q4_pf_qsa_select_top512_fast_bitonic_2pass_0ulp_748() {
             ];
             check_cu(
                 (ctx.api.cuLaunchKernel)(
-                    fns.pf_qsa_select_top512_fast,
+                    fns.pf_qsa_select_top512_fast.func,
                     1,
                     2,
                     1,
@@ -3010,7 +3010,7 @@ fn q4_pf_qsa_score_blocks_tc_bm32_0ulp_748() {
         unsafe {
             check_cu(
                 (ctx.api.cuLaunchKernel)(
-                    fns.pf_qsa_score_blocks_tc,
+                    fns.pf_qsa_score_blocks_tc.func,
                     gx,
                     b.div_ceil(32) as u32,
                     1,
@@ -3344,7 +3344,7 @@ fn q4_ms_gdn_wy_ragged_0ulp_755() {
             ];
             check_cu(
                 (ctx.api.cuLaunchKernel)(
-                    fns.ms_gdn_conv_norm_ragged,
+                    fns.ms_gdn_conv_norm_ragged.func,
                     32,
                     plan.tile16_meta.len() as u32,
                     1,
@@ -3389,9 +3389,9 @@ fn q4_ms_gdn_wy_ragged_0ulp_755() {
             check_cu(
                 (ctx.api.cuLaunchKernel)(
                     if use_fp8 {
-                        fns.ms_gdn_wy_ragged_prep_fp8
+                        fns.ms_gdn_wy_ragged_prep_fp8.func
                     } else {
-                        fns.ms_gdn_wy_ragged_prep
+                        fns.ms_gdn_wy_ragged_prep.func
                     },
                     32,
                     n_chunks as u32,
@@ -3416,7 +3416,7 @@ fn q4_ms_gdn_wy_ragged_0ulp_755() {
             ];
             check_cu(
                 (ctx.api.cuLaunchKernel)(
-                    fns.ms_gdn_conv_commit_ragged,
+                    fns.ms_gdn_conv_commit_ragged.func,
                     32,
                     c as u32,
                     1,
@@ -3452,9 +3452,9 @@ fn q4_ms_gdn_wy_ragged_0ulp_755() {
             check_cu(
                 (ctx.api.cuLaunchKernel)(
                     if use_fp8 {
-                        fns.ms_gdn_wy_ragged_rec_fp8
+                        fns.ms_gdn_wy_ragged_rec_fp8.func
                     } else {
-                        fns.ms_gdn_wy_ragged_rec
+                        fns.ms_gdn_wy_ragged_rec.func
                     },
                     96,
                     c as u32,
@@ -3516,7 +3516,7 @@ fn q4_ms_gdn_wy_ragged_0ulp_755() {
                 ];
                 check_cu(
                     (ctx.api.cuLaunchKernel)(
-                        fns.pf_gdn_conv_norm,
+                        fns.pf_gdn_conv_norm.func,
                         32,
                         (sb as u32).div_ceil(16),
                         1,
@@ -3557,9 +3557,9 @@ fn q4_ms_gdn_wy_ragged_0ulp_755() {
                 check_cu(
                     (ctx.api.cuLaunchKernel)(
                         if use_fp8 {
-                            fns.pf_gdn_wy_prep_vconv_chunk64_fp8
+                            fns.pf_gdn_wy_prep_vconv_chunk64_fp8.func
                         } else {
-                            fns.pf_gdn_wy_prep_vconv_chunk64
+                            fns.pf_gdn_wy_prep_vconv_chunk64.func
                         },
                         32,
                         nc_s as u32,
@@ -3586,7 +3586,7 @@ fn q4_ms_gdn_wy_ragged_0ulp_755() {
                 ];
                 check_cu(
                     (ctx.api.cuLaunchKernel)(
-                        fns.pf_gdn_conv_commit,
+                        fns.pf_gdn_conv_commit.func,
                         32,
                         1,
                         1,
@@ -3620,9 +3620,9 @@ fn q4_ms_gdn_wy_ragged_0ulp_755() {
                 check_cu(
                     (ctx.api.cuLaunchKernel)(
                         if use_fp8 {
-                            fns.pf_gdn_wy_scan_128cta_chunk64_fp8
+                            fns.pf_gdn_wy_scan_128cta_chunk64_fp8.func
                         } else {
-                            fns.pf_gdn_wy_scan_128cta_chunk64
+                            fns.pf_gdn_wy_scan_128cta_chunk64.func
                         },
                         96,
                         1,

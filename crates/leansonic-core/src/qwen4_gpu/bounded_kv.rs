@@ -8,19 +8,21 @@ use core::ffi::c_void;
 use std::sync::Arc;
 
 use crate::bounded_kv_merge::{BoundedKvMode, BoundedMergeFrame};
-use crate::cuda_ffi::{check_cu, CUdeviceptr, CUfunction, CudaContextHandle, DeviceBuf};
+use crate::cuda_ffi::{
+    check_cu, CUdeviceptr, CUfunction, CudaContextHandle, DeviceBuf, VerifiedCuFunction,
+};
 
-use super::{AttnLayerGpu, Qwen4GpuEngine, Q4_LAYERS};
+use super::{launch_registry, AttnLayerGpu, Qwen4GpuEngine, Q4_LAYERS};
 
 /// Optional CUDA kernel handles for `#871` bounded-KV merging on Qwen4.
 pub(super) struct Q4BoundedKvFns {
-    pub(super) prep_summary_fp32: CUfunction,
-    pub(super) assign_cosine: CUfunction,
-    pub(super) apply_merge: CUfunction,
-    pub(super) shift_stage: CUfunction,
-    pub(super) shift_commit: CUfunction,
-    pub(super) qsa_attn_decode_bias: CUfunction,
-    pub(super) pf_qsa_flash_attn_bias: CUfunction,
+    pub(super) prep_summary_fp32: VerifiedCuFunction,
+    pub(super) assign_cosine: VerifiedCuFunction,
+    pub(super) apply_merge: VerifiedCuFunction,
+    pub(super) shift_stage: VerifiedCuFunction,
+    pub(super) shift_commit: VerifiedCuFunction,
+    pub(super) qsa_attn_decode_bias: VerifiedCuFunction,
+    pub(super) pf_qsa_flash_attn_bias: VerifiedCuFunction,
 }
 
 impl Q4BoundedKvFns {
@@ -28,12 +30,13 @@ impl Q4BoundedKvFns {
         ctx: &CudaContextHandle,
         module: crate::cuda_ffi::CUmodule,
     ) -> Option<Self> {
-        let load = |name: &str| -> Option<CUfunction> {
+        let load = |name: &'static str| -> Option<VerifiedCuFunction> {
+            let decl = launch_registry::lookup_qwen4_kernel_decl(name)?;
             let c = std::ffi::CString::new(name).ok()?;
             let mut f: CUfunction = core::ptr::null_mut();
             let rc = unsafe { (ctx.api.cuModuleGetFunction)(&mut f, module, c.as_ptr()) };
             if rc == 0 && !f.is_null() {
-                Some(f)
+                Some(VerifiedCuFunction { func: f, decl })
             } else {
                 None
             }
@@ -560,6 +563,8 @@ mod gpu_tests {
         let module = load_q4_module(&ctx).expect("load qwen4 module");
         let fns = Q4BoundedKvFns::try_load(&ctx, module).expect("load q4_bkv_* fns");
         let reduce_fn = {
+            let decl = launch_registry::lookup_qwen4_kernel_decl("q4_qsa_attn_reduce")
+                .expect("q4_qsa_attn_reduce decl");
             let c = std::ffi::CString::new("q4_qsa_attn_reduce").unwrap();
             let mut f: CUfunction = core::ptr::null_mut();
             unsafe {
@@ -569,7 +574,7 @@ mod gpu_tests {
                 )
                 .unwrap();
             }
-            f
+            VerifiedCuFunction { func: f, decl }
         };
 
         let frame = BoundedMergeFrame {
@@ -629,25 +634,29 @@ mod gpu_tests {
         let d_stg_k = DeviceBuf::alloc_zeroed(&ctx, 2 * frame.recent_window * 256 * 4).unwrap();
         let d_stg_v = DeviceBuf::alloc_zeroed(&ctx, 2 * frame.recent_window * 256 * 4).unwrap();
 
-        let launch = |f: CUfunction, gx: u32, gy: u32, bx: u32, args: &mut [*mut c_void]| unsafe {
-            check_cu(
-                (ctx.api.cuLaunchKernel)(
-                    f,
-                    gx,
-                    gy,
-                    1,
-                    bx,
-                    1,
-                    1,
-                    0,
-                    ctx.compute_stream,
-                    args.as_mut_ptr(),
-                    core::ptr::null_mut(),
-                ),
-                "launch q4 bkv test",
-            )
-            .unwrap();
-        };
+        let launch =
+            |f: VerifiedCuFunction, gx: u32, gy: u32, bx: u32, args: &mut [*mut c_void]| {
+                let _contract = f.build_contract((gx, gy, 1), bx, 0, false).unwrap();
+                unsafe {
+                    check_cu(
+                        (ctx.api.cuLaunchKernel)(
+                            f.func,
+                            gx,
+                            gy,
+                            1,
+                            bx,
+                            1,
+                            1,
+                            0,
+                            ctx.compute_stream,
+                            args.as_mut_ptr(),
+                            core::ptr::null_mut(),
+                        ),
+                        "launch q4 bkv test",
+                    )
+                    .unwrap();
+                }
+            };
 
         let mut kc = d_k.ptr;
         let mut vc = d_v.ptr;
