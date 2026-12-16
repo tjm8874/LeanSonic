@@ -1279,4 +1279,196 @@ theorem ir_is_superseded_tail_snapshot_966_exact
   simp only [hPow2, hMin0, beq_self_eq_true, ↓reduceIte, Bool.or_assoc, Bool.and_assoc]
   rfl
 
+-- ============================================================================
+-- Issue #1023: Pre-Tool-Call Turn Anchor Preservation in GdnPromptEndStore
+-- ============================================================================
+
+/-- Overwrite eligibility predicate for `GdnPromptEndStore::save_for_slot_with_anchor` (`#1023`).
+    Allows overwriting an existing entry on the same slot iff:
+    - exact `(prefix_hash, prompt_end_pos)` match (`exactMatch = true`), OR
+    - same 512-token bucket AND either the existing entry is NOT a turn anchor (`!existingIsAnchor`)
+      or the incoming entry is itself a new turn anchor (`incomingIsAnchor`). -/
+def canOverwriteGdnCkpt1023
+    (sameSlot sameBucket exactMatch existingIsAnchor incomingIsAnchor : Bool) : Bool :=
+  sameSlot && (exactMatch || (sameBucket && (!existingIsAnchor || incomingIsAnchor)))
+
+/-- Theorem 1 (`#1023`): A non-anchor tool-turn save in the same 512-token bucket NEVER
+    overwrites an active `is_anchor` checkpoint at a distinct position. -/
+theorem non_anchor_never_overwrites_anchor_same_bucket_1023 (sameSlot : Bool) :
+    canOverwriteGdnCkpt1023 sameSlot true false true false = false := by
+  cases sameSlot <;> decide
+
+/-- Theorem 2 (`#1023`): Exact-position updates and non-anchor same-bucket overwrites remain
+    permitted on the same slot (preserving bounded checkpoint count per session). -/
+theorem exact_match_and_non_anchor_overwrite_allowed_1023
+    (sameBucket existingIsAnchor incomingIsAnchor : Bool) :
+    canOverwriteGdnCkpt1023 true sameBucket true existingIsAnchor incomingIsAnchor = true ∧
+    canOverwriteGdnCkpt1023 true true false false incomingIsAnchor = true := by
+  cases sameBucket <;> cases existingIsAnchor <;> cases incomingIsAnchor <;> decide
+
+/-- Pairwise eviction victim comparator (`#1023`): returns `true` iff candidate
+    `(candIsAnchor, candTick)` is a strictly preferred eviction victim over `(bestIsAnchor, bestTick)`:
+    non-anchors are ALWAYS evicted before anchors, with oldest `last_used` tie-breaking inside
+    each tier. -/
+def gdnCkptVictimBetter1023
+    (candIsAnchor bestIsAnchor : Bool) (candTick bestTick : Nat) : Bool :=
+  (!candIsAnchor && bestIsAnchor) ||
+  ((candIsAnchor == bestIsAnchor) && decide (candTick < bestTick))
+
+/-- Entry metadata abstraction for anchor-aware LRU victim selection (`#1023`). -/
+structure GdnCkptMeta1023 where
+  isAnchor : Bool
+  lastUsed : Nat
+  deriving DecidableEq, Repr
+
+/-- Fold helper selecting the winning `(idx, meta)` victim across a non-empty list. -/
+def selectGdnCkptVictimAux1023 :
+    Nat → Nat → GdnCkptMeta1023 → List GdnCkptMeta1023 → Nat × GdnCkptMeta1023
+  | _, bestIdx, bestMeta, [] => (bestIdx, bestMeta)
+  | curIdx, bestIdx, bestMeta, x :: xs =>
+      if gdnCkptVictimBetter1023 x.isAnchor bestMeta.isAnchor x.lastUsed bestMeta.lastUsed then
+        selectGdnCkptVictimAux1023 (curIdx + 1) curIdx x xs
+      else
+        selectGdnCkptVictimAux1023 (curIdx + 1) bestIdx bestMeta xs
+
+/-- Anchor-aware LRU victim selector over `entries` (`#1023`). -/
+def selectGdnCkptVictim1023 : List GdnCkptMeta1023 → Option (Nat × GdnCkptMeta1023)
+  | [] => none
+  | x :: xs => some (selectGdnCkptVictimAux1023 1 0 x xs)
+
+private theorem selectGdnCkptVictimAux_preserves_non_anchor_1023
+    (curIdx bestIdx : Nat) (bestMeta : GdnCkptMeta1023) (xs : List GdnCkptMeta1023)
+    (hNon : bestMeta.isAnchor = false ∨ ∃ y ∈ xs, y.isAnchor = false) :
+    (selectGdnCkptVictimAux1023 curIdx bestIdx bestMeta xs).2.isAnchor = false := by
+  induction xs generalizing curIdx bestIdx bestMeta with
+  | nil =>
+      rcases hNon with hB | ⟨_, hMem, _⟩
+      · exact hB
+      · cases hMem
+  | cons x rest ih =>
+      unfold selectGdnCkptVictimAux1023
+      by_cases hCmp :
+          gdnCkptVictimBetter1023 x.isAnchor bestMeta.isAnchor x.lastUsed bestMeta.lastUsed = true
+      · simp only [hCmp, ↓reduceIte]
+        apply ih
+        rcases hNon with hB | ⟨y, hMem, hY⟩
+        · have hXFalse : x.isAnchor = false := by
+            unfold gdnCkptVictimBetter1023 at hCmp
+            cases hx : x.isAnchor <;> simp [hx, hB] at hCmp
+            rfl
+          exact Or.inl hXFalse
+        · rcases List.mem_cons.mp hMem with rfl | hInRest
+          · exact Or.inl hY
+          · exact Or.inr ⟨y, hInRest, hY⟩
+      · simp only [hCmp, Bool.false_eq_true, ↓reduceIte]
+        apply ih
+        rcases hNon with hB | ⟨y, hMem, hY⟩
+        · exact Or.inl hB
+        · rcases List.mem_cons.mp hMem with rfl | hInRest
+          · have hBFalse : bestMeta.isAnchor = false := by
+              unfold gdnCkptVictimBetter1023 at hCmp
+              cases hb : bestMeta.isAnchor <;> simp [hb, hY] at hCmp
+              rfl
+            exact Or.inl hBFalse
+          · exact Or.inr ⟨y, hInRest, hY⟩
+
+/-- Theorem 3 (`#1023`): Whenever at least one non-anchor entry exists in `GdnPromptEndStore`,
+    anchor-aware LRU eviction ALWAYS selects a non-anchor victim and preserves every
+    `is_anchor = true` turn anchor checkpoint. -/
+theorem anchor_preserved_on_eviction_when_non_anchor_exists_1023
+    (entries : List GdnCkptMeta1023) (y : GdnCkptMeta1023)
+    (hMem : y ∈ entries) (hNon : y.isAnchor = false) :
+    ∃ idx victim,
+      selectGdnCkptVictim1023 entries = some (idx, victim) ∧
+      victim.isAnchor = false := by
+  cases entries with
+  | nil => cases hMem
+  | cons x xs =>
+      refine ⟨(selectGdnCkptVictimAux1023 1 0 x xs).1, (selectGdnCkptVictimAux1023 1 0 x xs).2, rfl, ?_⟩
+      apply selectGdnCkptVictimAux_preserves_non_anchor_1023
+      rcases List.mem_cons.mp hMem with rfl | hInRest
+      · exact Or.inl hNon
+      · exact Or.inr ⟨y, hInRest, hNon⟩
+
+/-- Turn-anchor assignment rule (`#1023`): any non-strict-live-continuation request (cold prefill,
+    checkpoint restore, active clone, respelled prefix, or park restore) starts a new exact
+    continuation chain (`is_anchor = true`); strict live `IdleCached` continuations (tool-call
+    chains) keep the existing anchor undisturbed (`is_anchor = false`). -/
+def shouldMarkPromptEndAnchor1023 (isStrictLiveContinuation : Bool) : Bool :=
+  !isStrictLiveContinuation
+
+-- Layer 2 LowRustIR Declarations (`#1023`)
+def irGdnCkptCanOverwrite1023Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .and (.var "same_slot")
+    (.or (.var "exact_match")
+      (.and (.var "same_bucket")
+        (.or (.not (.var "existing_is_anchor")) (.var "incoming_is_anchor"))))
+
+def irGdnCkptCanOverwrite1023Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "gdn_ckpt_can_overwrite_1023_ir"
+    doc := "Exact #1023 GdnPromptEndStore overwrite-eligibility guard protecting same-bucket turn anchors."
+    params :=
+      [ ("same_slot", .bool), ("same_bucket", .bool), ("exact_match", .bool)
+      , ("existing_is_anchor", .bool), ("incoming_is_anchor", .bool) ]
+    body := .retBool irGdnCkptCanOverwrite1023Expr }
+
+def irGdnCkptVictimBetter1023Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .or (.and (.not (.var "cand_is_anchor")) (.var "best_is_anchor"))
+    (.and (.or (.and (.var "cand_is_anchor") (.var "best_is_anchor"))
+               (.and (.not (.var "cand_is_anchor")) (.not (.var "best_is_anchor"))))
+      (.lt (.var "cand_tick") (.var "best_tick")))
+
+def irGdnCkptVictimBetter1023Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "gdn_ckpt_victim_better_1023_ir"
+    doc := "Exact #1023 anchor-aware LRU victim comparator (evicts non-anchors before anchors, oldest first)."
+    params :=
+      [ ("cand_is_anchor", .bool), ("best_is_anchor", .bool)
+      , ("cand_tick", .u64), ("best_tick", .u64) ]
+    body := .retBool irGdnCkptVictimBetter1023Expr }
+
+def irGdnCkptShouldMarkAnchor1023Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .not (.var "is_strict_live_continuation")
+
+def irGdnCkptShouldMarkAnchor1023Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "gdn_ckpt_should_mark_anchor_1023_ir"
+    doc := "Exact #1023 turn-anchor assignment predicate: true iff request is not a strict live IdleCached continuation."
+    params := [("is_strict_live_continuation", .bool)]
+    body := .retBool irGdnCkptShouldMarkAnchor1023Expr }
+
+def gdnCkptAnchor1023Fns : List LeanSonic.Core.LowRustIR.FnDecl :=
+  [ irGdnCkptCanOverwrite1023Fn
+  , irGdnCkptVictimBetter1023Fn
+  , irGdnCkptShouldMarkAnchor1023Fn ]
+
+/-- Universal LowRustIR equivalence for `#1023` turn-anchor guards & comparator. -/
+theorem ir_gdn_ckpt_anchor_1023_exact
+    (sameSlot sameBucket exactMatch existingIsAnchor incomingIsAnchor
+     candIsAnchor bestIsAnchor isStrictLive : Bool)
+    (candTick bestTick : Nat) :
+    let env : LeanSonic.Core.LowRustIR.Env :=
+      { u64Val := fun s =>
+          match s with
+          | "cand_tick" => candTick | "best_tick" => bestTick | _ => 0
+        boolVal := fun s =>
+          match s with
+          | "same_slot" => sameSlot | "same_bucket" => sameBucket
+          | "exact_match" => exactMatch | "existing_is_anchor" => existingIsAnchor
+          | "incoming_is_anchor" => incomingIsAnchor | "cand_is_anchor" => candIsAnchor
+          | "best_is_anchor" => bestIsAnchor
+          | "is_strict_live_continuation" => isStrictLive | _ => false }
+    LeanSonic.Core.LowRustIR.evalBool env irGdnCkptCanOverwrite1023Expr =
+      canOverwriteGdnCkpt1023 sameSlot sameBucket exactMatch existingIsAnchor incomingIsAnchor ∧
+    LeanSonic.Core.LowRustIR.evalBool env irGdnCkptVictimBetter1023Expr =
+      gdnCkptVictimBetter1023 candIsAnchor bestIsAnchor candTick bestTick ∧
+    LeanSonic.Core.LowRustIR.evalBool env irGdnCkptShouldMarkAnchor1023Expr =
+      shouldMarkPromptEndAnchor1023 isStrictLive := by
+  refine ⟨?_, ?_, ?_⟩
+  · simp [irGdnCkptCanOverwrite1023Expr, canOverwriteGdnCkpt1023,
+      LeanSonic.Core.LowRustIR.evalBool]
+  · cases candIsAnchor <;> cases bestIsAnchor <;>
+      simp [irGdnCkptVictimBetter1023Expr, gdnCkptVictimBetter1023,
+        LeanSonic.Core.LowRustIR.evalBool, LeanSonic.Core.LowRustIR.evalU64]
+  · simp [irGdnCkptShouldMarkAnchor1023Expr, shouldMarkPromptEndAnchor1023,
+      LeanSonic.Core.LowRustIR.evalBool]
+
 end LeanSonic.Proofs

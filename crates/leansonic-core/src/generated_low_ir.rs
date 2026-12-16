@@ -1096,3 +1096,27 @@ pub const fn nvme_partition_chunk_len_1022_ir(total_chunks: u64, workers: u64, w
 pub const fn serving_finalize_cached_tokens_1031_ir(prompt_len: u64, reuse_len: u64, slot_pos: u64) -> u64 {
     (if (((slot_pos) == (reuse_len)) && ((reuse_len) <= (prompt_len))) { reuse_len } else { 0u64 })
 }
+
+/// Exact #1023 GdnPromptEndStore overwrite-eligibility guard protecting same-bucket turn anchors.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn gdn_ckpt_can_overwrite_1023_ir(same_slot: bool, same_bucket: bool, exact_match: bool, existing_is_anchor: bool, incoming_is_anchor: bool) -> bool {
+    (same_slot && (exact_match || (same_bucket && ((!(existing_is_anchor)) || incoming_is_anchor))))
+}
+
+/// Exact #1023 anchor-aware LRU victim comparator (evicts non-anchors before anchors, oldest first).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn gdn_ckpt_victim_better_1023_ir(cand_is_anchor: bool, best_is_anchor: bool, cand_tick: u64, best_tick: u64) -> bool {
+    (((!(cand_is_anchor)) && best_is_anchor) || (((cand_is_anchor && best_is_anchor) || ((!(cand_is_anchor)) && (!(best_is_anchor)))) && ((cand_tick) < (best_tick))))
+}
+
+/// Exact #1023 turn-anchor assignment predicate: true iff request is not a strict live IdleCached continuation.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn gdn_ckpt_should_mark_anchor_1023_ir(is_strict_live_continuation: bool) -> bool {
+    (!(is_strict_live_continuation))
+}

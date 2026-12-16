@@ -2449,7 +2449,26 @@ impl Qwen4GpuEngine {
         mode: crate::sticky_slot::GdnRestQuantMode,
         store: &mut crate::sticky_slot::GdnPromptEndStore,
     ) -> Result<(), String> {
-        self.save_slot_checkpoint_with_bucket(slot, prompt, prompt.len() / 512, mode, store)
+        self.save_slot_prompt_end_checkpoint_with_anchor(slot, prompt, mode, store, false)
+    }
+
+    /// Captures a slot-bound prompt-end non-KV checkpoint with explicit `#1023` turn-anchor flag.
+    pub fn save_slot_prompt_end_checkpoint_with_anchor(
+        &mut self,
+        slot: usize,
+        prompt: &[u32],
+        mode: crate::sticky_slot::GdnRestQuantMode,
+        store: &mut crate::sticky_slot::GdnPromptEndStore,
+        is_anchor: bool,
+    ) -> Result<(), String> {
+        self.save_slot_checkpoint_with_bucket(
+            slot,
+            prompt,
+            prompt.len() / 512,
+            mode,
+            store,
+            is_anchor,
+        )
     }
 
     /// Captures a slot-bound interior edit-boundary checkpoint into `store` (`Issue #787`),
@@ -2464,7 +2483,7 @@ impl Qwen4GpuEngine {
         store: &mut crate::sticky_slot::GdnPromptEndStore,
     ) -> Result<(), String> {
         let bucket = (prefix.len() / 512) | (1usize << (usize::BITS - 1));
-        self.save_slot_checkpoint_with_bucket(slot, prefix, bucket, mode, store)
+        self.save_slot_checkpoint_with_bucket(slot, prefix, bucket, mode, store, false)
     }
 
     fn save_slot_checkpoint_with_bucket(
@@ -2474,6 +2493,7 @@ impl Qwen4GpuEngine {
         bucket: usize,
         mode: crate::sticky_slot::GdnRestQuantMode,
         store: &mut crate::sticky_slot::GdnPromptEndStore,
+        is_anchor: bool,
     ) -> Result<(), String> {
         if slot >= self.num_slots() || prompt.is_empty() {
             return Ok(());
@@ -2507,7 +2527,7 @@ impl Qwen4GpuEngine {
         }
         let (ssm_blob, conv_f32, n_rows, cols, extra) = res?;
         let hash = crate::sticky_slot::prefix_token_hash(prompt);
-        store.save_for_slot(
+        store.save_for_slot_with_anchor(
             slot,
             bucket,
             hash,
@@ -2518,6 +2538,7 @@ impl Qwen4GpuEngine {
             n_rows,
             cols,
             extra,
+            is_anchor,
         );
         Ok(())
     }

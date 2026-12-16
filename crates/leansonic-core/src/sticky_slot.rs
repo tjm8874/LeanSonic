@@ -2654,6 +2654,9 @@ pub struct GdnPromptEndCheckpoint {
     pub n_rows: usize,
     pub cols: usize,
     pub extra_non_kv: Vec<u8>,
+    /// Marks a pre-tool-call turn anchor checkpoint (`#1023`): protected from same-bucket
+    /// overwrites by non-anchor tool-call turns and evicted only after all non-anchor entries.
+    pub is_anchor: bool,
     last_used: u64,
 }
 
@@ -2904,6 +2907,7 @@ impl GdnPromptEndStore {
 
     /// Saves a pre-packed slot-bound prompt-end checkpoint with bucket-overwrite and bounded
     /// LRU eviction (`entries.len() <= max_entries`, `#668` Track 3).
+    /// Backward-compatible wrapper calling [`Self::save_for_slot_with_anchor`] with `is_anchor = false`.
     #[allow(clippy::too_many_arguments)]
     pub fn save_for_slot(
         &mut self,
@@ -2918,18 +2922,72 @@ impl GdnPromptEndStore {
         cols: usize,
         extra_non_kv: Vec<u8>,
     ) {
+        self.save_for_slot_with_anchor(
+            slot_id,
+            turn_bucket,
+            prefix_hash,
+            prompt_end_pos,
+            mode,
+            ssm_blob,
+            conv_f32,
+            n_rows,
+            cols,
+            extra_non_kv,
+            false,
+        );
+    }
+
+    /// Saves a pre-packed slot-bound prompt-end checkpoint with `#1023` turn-anchor protection:
+    /// - When `is_anchor == true`, clears any previous `is_anchor` marker on `slot_id` so the new
+    ///   turn becomes the slot's active pre-tool-call anchor.
+    /// - Same-512-token-bucket overwrites are gated by Lean 4 `gdn_ckpt_can_overwrite_1023_ir`:
+    ///   a non-anchor tool-call turn NEVER clobbers an active `is_anchor` checkpoint at a distinct
+    ///   position in the same bucket.
+    /// - Bounded eviction (`entries.len() >= max_entries`) uses Lean 4 `gdn_ckpt_victim_better_1023_ir`
+    ///   to evict non-anchor entries first (oldest `last_used`), falling back to global LRU only
+    ///   when every stored checkpoint is an anchor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_for_slot_with_anchor(
+        &mut self,
+        slot_id: usize,
+        turn_bucket: usize,
+        prefix_hash: u64,
+        prompt_end_pos: usize,
+        mode: GdnRestQuantMode,
+        ssm_blob: Vec<u8>,
+        conv_f32: Vec<f32>,
+        n_rows: usize,
+        cols: usize,
+        extra_non_kv: Vec<u8>,
+        is_anchor: bool,
+    ) {
         self.tick = self.tick.saturating_add(1);
-        // Overwrite existing entry for the same `(slot_id, turn_bucket)` or exact `(slot_id, hash, pos)`
-        // so one long multi-turn session never accumulates unbounded landmarks (`tessera#2007`).
+        if is_anchor {
+            for e in &mut self.entries {
+                if e.slot_id == slot_id {
+                    e.is_anchor = false;
+                }
+            }
+        }
+        // Overwrite existing entry only when permitted by Lean 4 `gdn_ckpt_can_overwrite_1023_ir`
+        // (`#1023`: never clobber an active `is_anchor` checkpoint with a distinct non-anchor save).
         if let Some(e) = self.entries.iter_mut().find(|e| {
-            e.slot_id == slot_id
-                && (e.turn_bucket == turn_bucket
-                    || (e.prefix_hash == prefix_hash && e.prompt_end_pos == prompt_end_pos))
+            let same_slot = e.slot_id == slot_id;
+            let same_bucket = e.turn_bucket == turn_bucket;
+            let exact_match = e.prefix_hash == prefix_hash && e.prompt_end_pos == prompt_end_pos;
+            crate::generated_low_ir::gdn_ckpt_can_overwrite_1023_ir(
+                same_slot,
+                same_bucket,
+                exact_match,
+                e.is_anchor,
+                is_anchor,
+            )
         }) {
             e.turn_bucket = turn_bucket;
             e.prefix_hash = prefix_hash;
             e.prompt_end_pos = prompt_end_pos;
             e.mode = mode;
+            e.is_anchor = e.is_anchor || is_anchor;
             let old_ssm = std::mem::replace(&mut e.ssm_blob, ssm_blob);
             let old_conv = std::mem::replace(&mut e.conv_f32, conv_f32);
             let old_extra = std::mem::replace(&mut e.extra_non_kv, extra_non_kv);
@@ -2951,17 +3009,23 @@ impl GdnPromptEndStore {
             return;
         }
         let mut destroyed_bytes: usize = 0;
-        if self.entries.len() >= self.max_entries {
-            if let Some((ev_idx, _)) = self
-                .entries
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, e)| e.last_used)
-            {
-                let evicted = self.entries.swap_remove(ev_idx);
-                destroyed_bytes = destroyed_bytes.saturating_add(evicted.allocated_bytes());
-                drop(evicted);
+        if self.entries.len() >= self.max_entries && !self.entries.is_empty() {
+            let mut ev_idx = 0usize;
+            for idx in 1..self.entries.len() {
+                let cand = &self.entries[idx];
+                let best = &self.entries[ev_idx];
+                if crate::generated_low_ir::gdn_ckpt_victim_better_1023_ir(
+                    cand.is_anchor,
+                    best.is_anchor,
+                    cand.last_used,
+                    best.last_used,
+                ) {
+                    ev_idx = idx;
+                }
             }
+            let evicted = self.entries.swap_remove(ev_idx);
+            destroyed_bytes = destroyed_bytes.saturating_add(evicted.allocated_bytes());
+            drop(evicted);
         }
         self.entries.push(GdnPromptEndCheckpoint {
             slot_id,
@@ -2974,6 +3038,7 @@ impl GdnPromptEndStore {
             n_rows,
             cols,
             extra_non_kv,
+            is_anchor,
             last_used: self.tick,
         });
         self.maybe_trim_heap(destroyed_bytes);
@@ -3158,6 +3223,7 @@ impl GdnPromptEndStore {
             n_rows,
             cols,
             extra_non_kv: Vec::new(),
+            is_anchor: false,
             last_used: self.tick,
         });
         Ok(())
@@ -4541,5 +4607,158 @@ mod statetier_nvfp4_tests {
             .restore_longest_prefix("q4", "int8", &query_a3)
             .expect("Session A Turn 2 must be parked");
         assert_eq!(hit_a.tokens, turn2_a);
+    }
+
+    #[test]
+    fn red_green_1023_pre_tool_call_anchor_survives_same_bucket_and_long_tool_chain() {
+        use super::{prefix_token_hash, StickySlotTable};
+        use crate::generated_low_ir::{
+            gdn_ckpt_can_overwrite_1023_ir, gdn_ckpt_should_mark_anchor_1023_ir,
+            gdn_ckpt_victim_better_1023_ir,
+        };
+
+        let mut table = StickySlotTable::new(2);
+        let mut store = GdnPromptEndStore::new(8);
+
+        // 1. Same-512-token-bucket protection:
+        //    Turn 0 (cold -> is_anchor=true) at pos = 17,000 (bucket 33).
+        let anchor_prompt: Vec<u32> = (1..=17_000u32).collect();
+        let acq0 = table.acquire(&anchor_prompt).unwrap();
+        let slot = acq0.slot_id;
+        assert!(gdn_ckpt_should_mark_anchor_1023_ir(false));
+        store.save_for_slot_with_anchor(
+            slot,
+            anchor_prompt.len() / 512,
+            prefix_token_hash(&anchor_prompt),
+            anchor_prompt.len(),
+            GdnRestQuantMode::ExactFp32,
+            vec![1u8; 16],
+            vec![1.0f32; 4],
+            1,
+            4,
+            Vec::new(),
+            true,
+        );
+        let mut cur_hist = anchor_prompt.clone();
+        cur_hist.extend(100_000..100_050u32);
+        table.release_cached(slot, cur_hist.clone());
+
+        // Tool turn 1 (+200 tokens -> pos = 17,200, STILL bucket 33, strict continuation -> is_anchor=false!)
+        let mut tool1 = cur_hist.clone();
+        tool1.extend(100_050..100_200u32);
+        let acq1 = table.acquire(&tool1).unwrap();
+        assert_eq!(acq1.reuse_len, cur_hist.len());
+        assert!(!gdn_ckpt_should_mark_anchor_1023_ir(true));
+        store.save_for_slot_with_anchor(
+            slot,
+            tool1.len() / 512,
+            prefix_token_hash(&tool1),
+            tool1.len(),
+            GdnRestQuantMode::ExactFp32,
+            vec![2u8; 16],
+            vec![2.0f32; 4],
+            1,
+            4,
+            Vec::new(),
+            false,
+        );
+        cur_hist = tool1;
+        cur_hist.extend(100_200..100_250u32);
+        table.release_cached(slot, cur_hist.clone());
+
+        // User turn stripping `<think>` back to anchor_prompt (pos = 17,000) MUST still hit!
+        let mut next_user = anchor_prompt.clone();
+        next_user.extend(900_000..900_020u32);
+        let (hit_slot, hit_pos) = {
+            let (s, ckpt) = table
+                .find_and_acquire_checkpoint_slot(&next_user, &mut store)
+                .expect("same-bucket tool turn must not clobber pre-tool-call anchor at 17,000");
+            assert!(ckpt.is_anchor);
+            (s, ckpt.prompt_end_pos)
+        };
+        assert_eq!(hit_slot, slot);
+        assert_eq!(hit_pos, 17_000);
+        table.release_cached(hit_slot, cur_hist.clone());
+
+        // 2. 12 consecutive tool-call turns (> max_entries = 8) across distinct 512-token buckets:
+        //    anchor at 17,000 MUST survive non-anchor-first LRU eviction!
+        for step in 2..=13usize {
+            let mut t_prompt = cur_hist.clone();
+            let base = 200_000u32 + (step as u32) * 1000;
+            t_prompt.extend(base..(base + 600));
+            let acq = table.acquire(&t_prompt).unwrap();
+            assert_eq!(acq.slot_id, slot);
+            assert_eq!(acq.reuse_len, cur_hist.len());
+            store.save_for_slot_with_anchor(
+                slot,
+                t_prompt.len() / 512,
+                prefix_token_hash(&t_prompt),
+                t_prompt.len(),
+                GdnRestQuantMode::ExactFp32,
+                vec![step as u8; 16],
+                vec![step as f32; 4],
+                1,
+                4,
+                Vec::new(),
+                false,
+            );
+            cur_hist = t_prompt;
+            cur_hist.push(base + 999);
+            table.release_cached(slot, cur_hist.clone());
+        }
+        assert!(store.len() <= store.max_entries());
+
+        // Post-tool-chain user turn stripping `<think>` back to 17,000 MUST still hit anchor!
+        let (hit_slot2, hit_pos2) = {
+            let (s, ckpt) = table
+                .find_and_acquire_checkpoint_slot(&next_user, &mut store)
+                .expect("12+ tool-call turns must not evict Turn-0 pre-tool-call anchor");
+            assert!(ckpt.is_anchor);
+            (s, ckpt.prompt_end_pos)
+        };
+        assert_eq!(hit_slot2, slot);
+        assert_eq!(hit_pos2, 17_000);
+
+        // 3. Lean LowRustIR contract & all-anchors fallback check:
+        assert!(!gdn_ckpt_can_overwrite_1023_ir(
+            true, true, false, true, false
+        ));
+        assert!(gdn_ckpt_can_overwrite_1023_ir(
+            true, true, true, true, false
+        ));
+        assert!(gdn_ckpt_can_overwrite_1023_ir(
+            true, true, false, false, false
+        ));
+        assert!(gdn_ckpt_can_overwrite_1023_ir(
+            true, true, false, true, true
+        ));
+        assert!(gdn_ckpt_victim_better_1023_ir(false, true, 999, 1));
+        assert!(!gdn_ckpt_victim_better_1023_ir(true, false, 1, 999));
+        assert!(gdn_ckpt_victim_better_1023_ir(true, true, 1, 2));
+        assert!(!gdn_ckpt_victim_better_1023_ir(true, true, 2, 1));
+
+        // All-anchors fallback (capacity = 2, 3 distinct slots all anchors -> evicts oldest anchor)
+        let mut tiny = GdnPromptEndStore::new(2);
+        for s_id in 0..3usize {
+            let p: Vec<u32> = (1..=(600 + s_id as u32)).collect();
+            tiny.save_for_slot_with_anchor(
+                s_id,
+                p.len() / 512,
+                prefix_token_hash(&p),
+                p.len(),
+                GdnRestQuantMode::ExactFp32,
+                vec![0u8; 8],
+                vec![0.0f32; 2],
+                1,
+                2,
+                Vec::new(),
+                true,
+            );
+        }
+        assert_eq!(tiny.len(), 2);
+        let probe: Vec<u32> = (1..=610u32).collect();
+        assert!(tiny.get_for_slot(0, &probe, 600).is_none());
+        assert!(tiny.get_for_slot(1, &probe, 601).is_some());
+        assert!(tiny.get_for_slot(2, &probe, 602).is_some());
     }
 }
