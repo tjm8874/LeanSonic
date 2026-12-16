@@ -439,6 +439,103 @@ def irNvmePartitionChunkLen1022Expr : LeanSonic.Core.LowRustIR.U64Expr :=
       (.ite (.lt (.var "worker_idx") (.mod (.var "total_chunks") (.var "workers")))
         (.lit 1) (.lit 0)))
 
+-- ============================================================================
+-- Issue #1041: NVMe Reused-Segment Deletion Guard (Same-Key Replace & Eviction)
+-- ============================================================================
+
+/-- Exact remaining references on a content-addressed segment when an existing manifest
+    releases `releaseCount` references while an incoming `store_prefix` holds `newRefs`
+    references to that segment (`#1041`). -/
+def nvmeSegmentRemainingRefs1041 (oldRefs newRefs releaseCount : Nat) : Nat :=
+  (oldRefs - releaseCount) + newRefs
+
+/-- Overflow-free deletion predicate for NVMe segment GC during manifest eviction and
+    same-key manifest replacement (`#1041`). A segment may be unlinked from disk iff
+    releasing `releaseCount` extinguishes all `oldRefs` AND the incoming manifest holds
+    zero references (`newRefs = 0`). -/
+def nvmeSegmentCanDelete1041 (oldRefs newRefs releaseCount : Nat) : Bool :=
+  decide (oldRefs ≤ releaseCount) && decide (newRefs = 0)
+
+/-- **Theorem (`nvme_segment_can_delete_iff_zero_remaining_1041`, Issue #1041)**:
+    `nvmeSegmentCanDelete1041` returns `true` iff `nvmeSegmentRemainingRefs1041 = 0`. -/
+theorem nvme_segment_can_delete_iff_zero_remaining_1041
+    (oldRefs newRefs releaseCount : Nat) :
+    nvmeSegmentCanDelete1041 oldRefs newRefs releaseCount = true ↔
+      nvmeSegmentRemainingRefs1041 oldRefs newRefs releaseCount = 0 := by
+  unfold nvmeSegmentCanDelete1041 nvmeSegmentRemainingRefs1041
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  omega
+
+/-- **Theorem (`nvme_segment_reused_never_deleted_1041`, Issue #1041)**:
+    Whenever the incoming `store_prefix` manifest references a segment (`0 < newRefs`),
+    both same-key replacement and LRU budget eviction MUST keep the segment file alive
+    (`nvmeSegmentCanDelete1041 = false`) and preserve at least `newRefs > 0` post-store
+    references. -/
+theorem nvme_segment_reused_never_deleted_1041
+    (oldRefs newRefs releaseCount : Nat)
+    (hNew : 0 < newRefs) :
+    nvmeSegmentCanDelete1041 oldRefs newRefs releaseCount = false ∧
+    newRefs ≤ nvmeSegmentRemainingRefs1041 oldRefs newRefs releaseCount ∧
+    0 < nvmeSegmentRemainingRefs1041 oldRefs newRefs releaseCount := by
+  unfold nvmeSegmentCanDelete1041 nvmeSegmentRemainingRefs1041
+  have hNe : ¬ (newRefs = 0) := by omega
+  simp only [Bool.and_eq_false_iff, decide_eq_false_iff_not]
+  exact ⟨Or.inr hNe, by omega, by omega⟩
+
+/-- **Theorem (`nvme_segment_remaining_refs_exact_1041`, Issue #1041)**:
+    Under the manifest-accounting invariant `releaseCount ≤ oldRefs`, remaining references
+    satisfy the exact unbounded `Nat` conservation law `remaining + releaseCount = oldRefs + newRefs`. -/
+theorem nvme_segment_remaining_refs_exact_1041
+    (oldRefs newRefs releaseCount : Nat)
+    (hRel : releaseCount ≤ oldRefs) :
+    nvmeSegmentRemainingRefs1041 oldRefs newRefs releaseCount + releaseCount =
+      oldRefs + newRefs := by
+  unfold nvmeSegmentRemainingRefs1041
+  omega
+
+/-- **Theorem (`nvme_segment_store_cases_1041`, Issue #1041)**:
+    Concrete witness for `#1041` covering:
+    1. Same-key re-store / eviction reusing segment `A` (`old=1, new=1, rel=1`) -> keep (`false`),
+    2. Evicting unreferenced segment `B` (`old=1, new=0, rel=1`) -> delete (`true`),
+    3. Shared segment still held by another manifest (`old=2, new=0, rel=1`) -> keep (`false`),
+    4. Unpinned mutation (`old=1, new=0, rel=1` when `new` was dropped before release) -> deletes (`true`). -/
+theorem nvme_segment_store_cases_1041 :
+    nvmeSegmentCanDelete1041 1 1 1 = false ∧
+    nvmeSegmentCanDelete1041 1 0 1 = true ∧
+    nvmeSegmentCanDelete1041 2 0 1 = false ∧
+    nvmeSegmentCanDelete1041 2 1 2 = false := by
+  decide
+
+-- Layer 2 LowRustIR Declaration (`nvme_segment_can_delete_1041`, #1041)
+def irNvmeSegmentCanDelete1041Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .and
+    (.le (.var "old_refs") (.var "release_count"))
+    (.eq (.var "new_refs") (.lit 0))
+
+def irNvmeSegmentCanDelete1041Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "nvme_segment_can_delete_1041"
+    doc := "Exact #1041 overflow-free NVMe reused-segment deletion guard for manifest eviction and same-key replacement."
+    params := [("old_refs", .u64), ("new_refs", .u64), ("release_count", .u64)]
+    body := .retBool irNvmeSegmentCanDelete1041Expr }
+
+/-- Universal LowRustIR equivalence for `nvme_segment_can_delete_1041` (`#1041`). -/
+theorem ir_nvme_segment_can_delete_1041_exact
+    (oldRefs newRefs releaseCount : Nat) :
+    let env : LeanSonic.Core.LowRustIR.Env :=
+      { u64Val := fun s =>
+          match s with
+          | "old_refs" => oldRefs
+          | "new_refs" => newRefs
+          | "release_count" => releaseCount
+          | _ => 0
+        boolVal := fun _ => false }
+    LeanSonic.Core.LowRustIR.evalBool env irNvmeSegmentCanDelete1041Expr =
+      nvmeSegmentCanDelete1041 oldRefs newRefs releaseCount := by
+  simp only [irNvmeSegmentCanDelete1041Expr, nvmeSegmentCanDelete1041,
+    LeanSonic.Core.LowRustIR.evalBool, LeanSonic.Core.LowRustIR.evalU64]
+  have h0 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 0 = 0 := by decide
+  simp [h0]
+
 def irNvmePartitionChunkLen1022Fn : LeanSonic.Core.LowRustIR.FnDecl :=
   { name := "nvme_partition_chunk_len_1022_ir"
     doc := "Exact #1022 static contiguous SHA-256 chunk range length per worker."
@@ -459,7 +556,8 @@ def nvmePrefixCache1022Fns : List LeanSonic.Core.LowRustIR.FnDecl :=
   , irNvmeEvictCellBytesValid1022Fn
   , irNvmeLruWritePossible1022Fn
   , irNvmeDropSupersededAllowed1022Fn
-  , irNvmePartitionChunkLen1022Fn ]
+  , irNvmePartitionChunkLen1022Fn
+  , irNvmeSegmentCanDelete1041Fn ]
 
 /-- Universal LowRustIR equivalence for the `#1022` NVMe prefix-cache FS, budget & RAM gates. -/
 theorem ir_nvme_prefix_cache_1022_budget_exact

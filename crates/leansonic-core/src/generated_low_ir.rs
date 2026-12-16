@@ -1089,6 +1089,14 @@ pub const fn nvme_partition_chunk_len_1022_ir(total_chunks: u64, workers: u64, w
     (if ((workers) == (0u64)) { 0u64 } else { ((match (total_chunks).checked_div(workers) { Some(v) => v, None => 0u64 })).saturating_add((if ((worker_idx) < ((match (total_chunks).checked_rem(workers) { Some(v) => v, None => 0u64 }))) { 1u64 } else { 0u64 })) })
 }
 
+/// Exact #1041 overflow-free NVMe reused-segment deletion guard for manifest eviction and same-key replacement.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nvme_segment_can_delete_1041(old_refs: u64, new_refs: u64, release_count: u64) -> bool {
+    (((old_refs) <= (release_count)) && ((new_refs) == (0u64)))
+}
+
 /// Exact #1031 fail-closed cached_tokens finalizer: returns reuse_len iff slot_pos == reuse_len && reuse_len <= prompt_len, else 0.
 #[inline]
 #[rustfmt::skip]

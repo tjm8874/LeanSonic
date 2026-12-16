@@ -561,9 +561,17 @@ impl NvmePrefixCache {
             }
         }
 
-        // Evict oldest manifests before writing new segments so disk budget is never exceeded.
+        let mut new_ref_counts: HashMap<String, usize> = HashMap::new();
+        for seg in &seg_refs {
+            *new_ref_counts.entry(seg.sha256.clone()).or_insert(0) += 1;
+        }
+
+        // Evict oldest manifests before writing new segments so disk budget is never exceeded,
+        // pinning `new_ref_counts` via Lean 4 SSOT (`nvme_segment_can_delete_1041`, `#1041`)
+        // so reused segments are never unlinked before the new manifest commits.
         while self.total_disk_bytes.saturating_add(bytes_written_new) > self.disk_budget_bytes {
-            if !self.evict_oldest_manifest() {
+            if !self.evict_oldest_manifest_pinned(&new_ref_counts) {
+                self.release_unreferenced_pins(&new_ref_counts);
                 return Ok(None);
             }
         }
@@ -572,17 +580,27 @@ impl NvmePrefixCache {
         for (sha, chunk) in new_segs {
             let final_path = self.segment_path(&sha);
             let tmp_path = self.segments_dir.join(format!("{sha}.seg.tmp"));
-            let mut f = fs::File::create(&tmp_path).map_err(|e| format!("create seg tmp: {e}"))?;
-            f.write_all(chunk).map_err(|e| format!("write seg: {e}"))?;
-            f.sync_all().map_err(|e| format!("sync seg: {e}"))?;
-            fs::rename(&tmp_path, &final_path).map_err(|e| format!("rename seg: {e}"))?;
+            let write_res = (|| -> Result<(), String> {
+                let mut f =
+                    fs::File::create(&tmp_path).map_err(|e| format!("create seg tmp: {e}"))?;
+                f.write_all(chunk).map_err(|e| format!("write seg: {e}"))?;
+                f.sync_all().map_err(|e| format!("sync seg: {e}"))?;
+                fs::rename(&tmp_path, &final_path).map_err(|e| format!("rename seg: {e}"))?;
+                Ok(())
+            })();
+            if let Err(e) = write_res {
+                let _ = fs::remove_file(&tmp_path);
+                self.release_unreferenced_pins(&new_ref_counts);
+                return Err(e);
+            }
             self.live_segments.insert(sha, chunk.len());
             self.total_disk_bytes = self.total_disk_bytes.saturating_add(chunk.len());
         }
 
-        // If replacing an existing manifest for the same chain_hash, decrement old refcounts first.
+        // If replacing an existing manifest for the same chain_hash, decrement old refcounts
+        // while keeping every segment referenced by `new_ref_counts` alive (`#1041`).
         if let Some(old) = self.manifests.remove(&chain_hash) {
-            self.decrement_manifest_refs(&old);
+            self.decrement_manifest_refs_with_pins(&old, &new_ref_counts);
         }
 
         self.tick += 1;
@@ -687,22 +705,49 @@ impl NvmePrefixCache {
         Some((combined, recurrent_bytes))
     }
 
-    fn decrement_manifest_refs(&mut self, manifest: &PrefixManifest) {
+    fn decrement_manifest_refs_with_pins(
+        &mut self,
+        manifest: &PrefixManifest,
+        pinned_new_refs: &HashMap<String, usize>,
+    ) {
         for seg in &manifest.segments {
-            if let Some(rc) = self.seg_refcounts.get_mut(&seg.sha256) {
-                *rc = rc.saturating_sub(1);
-                if *rc == 0 {
+            let old_refs = self.seg_refcounts.get(&seg.sha256).copied().unwrap_or(0);
+            let new_refs = pinned_new_refs.get(&seg.sha256).copied().unwrap_or(0);
+            let release = 1usize;
+            if old_refs > 0 {
+                let rem = old_refs.saturating_sub(release);
+                if rem == 0 {
                     self.seg_refcounts.remove(&seg.sha256);
-                    if let Some(len) = self.live_segments.remove(&seg.sha256) {
-                        let _ = fs::remove_file(self.segment_path(&seg.sha256));
-                        self.total_disk_bytes = self.total_disk_bytes.saturating_sub(len);
-                    }
+                } else {
+                    self.seg_refcounts.insert(seg.sha256.clone(), rem);
+                }
+            }
+            if crate::generated_low_ir::nvme_segment_can_delete_1041(
+                old_refs as u64,
+                new_refs as u64,
+                release as u64,
+            ) {
+                if let Some(len) = self.live_segments.remove(&seg.sha256) {
+                    let _ = fs::remove_file(self.segment_path(&seg.sha256));
+                    self.total_disk_bytes = self.total_disk_bytes.saturating_sub(len);
                 }
             }
         }
     }
 
-    fn evict_oldest_manifest(&mut self) -> bool {
+    fn release_unreferenced_pins(&mut self, pinned_new_refs: &HashMap<String, usize>) {
+        for sha in pinned_new_refs.keys() {
+            let cur_refs = self.seg_refcounts.get(sha).copied().unwrap_or(0);
+            if crate::generated_low_ir::nvme_segment_can_delete_1041(cur_refs as u64, 0, 0) {
+                if let Some(len) = self.live_segments.remove(sha) {
+                    let _ = fs::remove_file(self.segment_path(sha));
+                    self.total_disk_bytes = self.total_disk_bytes.saturating_sub(len);
+                }
+            }
+        }
+    }
+
+    fn evict_oldest_manifest_pinned(&mut self, pinned_new_refs: &HashMap<String, usize>) -> bool {
         let victim = self
             .manifests
             .values()
@@ -713,12 +758,17 @@ impl NvmePrefixCache {
         };
         if let Some(m) = self.manifests.remove(&victim_hash) {
             let _ = fs::remove_file(self.manifest_path(&victim_hash));
-            self.decrement_manifest_refs(&m);
+            self.decrement_manifest_refs_with_pins(&m, pinned_new_refs);
             self.gc_evictions += 1;
             true
         } else {
             false
         }
+    }
+
+    fn evict_oldest_manifest(&mut self) -> bool {
+        let empty = HashMap::new();
+        self.evict_oldest_manifest_pinned(&empty)
     }
 
     fn gc_to_budget(&mut self) {
@@ -3973,5 +4023,154 @@ mod streaming_evict_tests {
         );
 
         let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn red_green_1041_reused_segments_survive_replace_and_eviction() {
+        use crate::generated_low_ir::nvme_segment_can_delete_1041;
+
+        // 1. Differential parity against Lean's exact `(oldRefs, newRefs, releaseCount)` refcount model
+        for old_refs in 0u64..=6 {
+            for new_refs in 0u64..=4 {
+                for rel in 0u64..=6 {
+                    let lean_rem = old_refs.saturating_sub(rel) + new_refs;
+                    assert_eq!(
+                        nvme_segment_can_delete_1041(old_refs, new_refs, rel),
+                        lean_rem == 0,
+                        "Lean model mismatch for old={old_refs}, new={new_refs}, rel={rel}"
+                    );
+                }
+            }
+        }
+        assert!(!nvme_segment_can_delete_1041(u64::MAX, 1, u64::MAX));
+        assert!(nvme_segment_can_delete_1041(u64::MAX, 0, u64::MAX));
+
+        // 2. Mutation-killing check: releasing old refs BEFORE securing new_refs (`new_refs = 0`)
+        //    erroneously marks a reused segment (`old=1, new=1, rel=1`) as deletable!
+        assert!(
+            nvme_segment_can_delete_1041(1, 0, 1),
+            "unpinned release-before-acquire mutation would delete reused segment"
+        );
+        assert!(
+            !nvme_segment_can_delete_1041(1, 1, 1),
+            "Lean SSOT guard must preserve reused segment when new_refs > 0"
+        );
+
+        // 3. Exact 3 reproduction cases from Issue #1041:
+        let scope = PrefixCacheScope::new("m", "q", 1);
+        let seg_a = vec![1u8; 4096];
+        let seg_b = vec![2u8; 4096];
+        let seg_c = vec![3u8; 4096];
+        let mut ab = Vec::with_capacity(8192);
+        ab.extend_from_slice(&seg_a);
+        ab.extend_from_slice(&seg_b);
+        let mut ac = Vec::with_capacity(8192);
+        ac.extend_from_slice(&seg_a);
+        ac.extend_from_slice(&seg_c);
+
+        struct Case1041<'a> {
+            tag: &'a str,
+            budget: usize,
+            tok2: &'a [u32],
+            kv2: &'a [u8],
+            want_reused: usize,
+            want_disk_after: usize,
+        }
+        let cases = [
+            Case1041 {
+                tag: "same_key_replace_8k",
+                budget: 8192,
+                tok2: &[1],
+                kv2: &ab,
+                want_reused: 8192,
+                want_disk_after: 8192,
+            },
+            Case1041 {
+                tag: "evict_reused_seg_8k",
+                budget: 8192,
+                tok2: &[2],
+                kv2: &ac,
+                want_reused: 4096,
+                want_disk_after: 8192,
+            },
+            Case1041 {
+                tag: "no_evict_reused_seg_12k",
+                budget: 12288,
+                tok2: &[2],
+                kv2: &ac,
+                want_reused: 4096,
+                want_disk_after: 12288,
+            },
+        ];
+
+        for Case1041 {
+            tag,
+            budget,
+            tok2,
+            kv2,
+            want_reused,
+            want_disk_after,
+        } in cases
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "leansonic_nvme_prefix_1041_{tag}_{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            {
+                let mut cache = NvmePrefixCache::open_with_segment_size(&dir, budget, 1, 4096)
+                    .expect("open cache");
+                let r1 = cache
+                    .store_prefix(&scope, &[1], &ab, &[])
+                    .expect("store 1")
+                    .expect("receipt 1");
+                assert_eq!(r1.bytes_written_new, 8192);
+                let got1 = cache
+                    .restore_longest_prefix(&scope, &[1])
+                    .expect("restore 1")
+                    .expect("must restore 1");
+                assert_eq!(got1.kv_bytes, ab);
+
+                let r2 = cache
+                    .store_prefix(&scope, tok2, kv2, &[])
+                    .expect("store 2")
+                    .expect("receipt 2");
+                assert_eq!(r2.bytes_deduplicated, want_reused, "{tag}: reused bytes");
+                assert_eq!(
+                    cache.total_disk_bytes(),
+                    want_disk_after,
+                    "{tag}: total_disk_bytes after store 2"
+                );
+
+                let got2 = cache
+                    .restore_longest_prefix(&scope, tok2)
+                    .expect("restore 2 immediate")
+                    .unwrap_or_else(|| {
+                        panic!("{tag}: immediate restore_longest_prefix returned None (reused segment deleted!)")
+                    });
+                assert_eq!(got2.kv_bytes, kv2, "{tag}: immediate restore bytes");
+                assert!(got2.recurrent_bytes.is_empty());
+            }
+
+            // Reopen from disk and verify exact durability
+            {
+                let mut reopened = NvmePrefixCache::open_with_segment_size(&dir, budget, 1, 4096)
+                    .expect("reopen cache");
+                assert_eq!(
+                    reopened.total_disk_bytes(),
+                    want_disk_after,
+                    "{tag}: reopened total_disk_bytes"
+                );
+                let got_reopen = reopened
+                    .restore_longest_prefix(&scope, tok2)
+                    .expect("restore 2 reopen")
+                    .unwrap_or_else(|| {
+                        panic!("{tag}: reopened restore_longest_prefix returned None!")
+                    });
+                assert_eq!(got_reopen.kv_bytes, kv2, "{tag}: reopened restore bytes");
+                assert!(got_reopen.recurrent_bytes.is_empty());
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }
