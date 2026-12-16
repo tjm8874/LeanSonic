@@ -1235,4 +1235,117 @@ theorem string_body_escaped_suffix_state_equiv_986
   unfold stringBodyEscapedGroupedAccept986
   rw [h1, h2]
 
+-- ============================================================================
+-- 13. `anyOf` / `Union` All-`StringBody { escaped: false }` Shared Mask (#988)
+-- ============================================================================
+
+/-- Union first-byte allow predicate across post-quote parent branches (`#988`). -/
+def unionParentAllowed988 (parentAllows : List (UInt8 → Bool)) (b : UInt8) : Bool :=
+  parentAllows.any (fun a => a b)
+
+/-- Union suffix acceptance across post-quote parent branches (`#988`). -/
+def unionParentAccept988 (parentAccs : List (List UInt8 → Bool)) (suf : List UInt8) : Bool :=
+  parentAccs.any (fun p => p suf)
+
+/-- Soundness lifts cleanly across `Frame::Union`: if every parent branch's `allowed_bytes`
+    over-approximates its non-empty accepted suffixes, their bitwise OR over-approximates
+    the union of accepted suffixes (`#988`). -/
+theorem union_parent_allowed_sound_988
+    (parents : List ((UInt8 → Bool) × (List UInt8 → Bool)))
+    (hSound : ∀ p ∈ parents, ∀ b0 tail, p.2 (b0 :: tail) = true → p.1 b0 = true)
+    (b0 : UInt8) (tail : List UInt8)
+    (hAcc : unionParentAccept988 (parents.map Prod.snd) (b0 :: tail) = true) :
+    unionParentAllowed988 (parents.map Prod.fst) b0 = true := by
+  unfold unionParentAccept988 at hAcc
+  unfold unionParentAllowed988
+  simp only [List.any_eq_true, List.mem_map] at hAcc ⊢
+  rcases hAcc with ⟨f, ⟨p, hp, rfl⟩, hpf⟩
+  exact ⟨p.1, ⟨p, hp, rfl⟩, hSound p hp b0 tail hpf⟩
+
+/-- **Theorem 13a (`union_string_body_grouped_accept_equiv_988`, Issue #988)**:
+    When a non-empty `Frame::Union` has EVERY active branch in `Frame::StringBody { escaped: false }`,
+    evaluating `#968`'s shared pre-classified mask and post-quote suffix groups ONCE against the
+    union parent `(unionParentAllowed988, unionParentAccept988)` is 100% bit-identical to taking
+    the bitwise OR (`List.any`) of per-branch byte-by-byte acceptance (`0-ULP`, `0 B` extra RAM). -/
+theorem union_string_body_grouped_accept_equiv_988
+    (parents : List ((UInt8 → Bool) × (List UInt8 → Bool)))
+    (hNonEmpty : parents ≠ [])
+    (hSound : ∀ p ∈ parents, ∀ b0 tail, p.2 (b0 :: tail) = true → p.1 b0 = true)
+    (bytes : List UInt8) :
+    stringBodyGroupedAccept968
+      (unionParentAllowed988 (parents.map Prod.fst))
+      (unionParentAccept988 (parents.map Prod.snd))
+      bytes =
+    (parents.map (fun p => stringBodyRefAccept968 p.2)).any (fun f => f bytes) := by
+  have hMapEq :
+      (parents.map (fun p => stringBodyRefAccept968 p.2)).any (fun f => f bytes) =
+      parents.any (fun p => stringBodyGroupedAccept968 p.1 p.2 bytes) := by
+    clear hNonEmpty
+    induction parents with
+    | nil => rfl
+    | cons p ps ih =>
+      have hHead := string_body_grouped_accept_equiv_968 p.1 p.2 (hSound p (by simp)) bytes
+      have hTail := ih (by intro q hq; exact hSound q (by simp [hq]))
+      simp only [List.map_cons, List.any_cons, ← hHead, hTail]
+  rw [hMapEq]
+  unfold stringBodyGroupedAccept968
+  cases hCls : classifyStringBodyToken968 bytes with
+  | invalidPreClose =>
+    clear hNonEmpty hSound hMapEq
+    induction parents with
+    | nil => rfl
+    | cons p ps ih =>
+      rw [List.any_cons, Bool.false_or]
+      exact ih
+  | stayInString esc =>
+    cases parents with
+    | nil => contradiction
+    | cons p ps => simp
+  | closeWithSuffix suf =>
+    cases suf with
+    | nil =>
+      cases parents with
+      | nil => contradiction
+      | cons p ps => simp
+    | cons b0 tail =>
+      have hRhs :
+          parents.any (fun p => p.1 b0 && p.2 (b0 :: tail)) =
+          unionParentAccept988 (parents.map Prod.snd) (b0 :: tail) := by
+        unfold unionParentAccept988
+        clear hNonEmpty hMapEq
+        induction parents with
+        | nil => rfl
+        | cons p ps ih =>
+          have hPS := hSound p (by simp) b0 tail
+          have hTail := ih (by intro q hq; exact hSound q (by simp [hq]))
+          simp only [List.map_cons, List.any_cons]
+          rw [hTail]
+          cases hAcc : p.2 (b0 :: tail) with
+          | false => simp
+          | true => simp [hPS hAcc]
+      rw [hRhs]
+      cases hU : unionParentAccept988 (parents.map Prod.snd) (b0 :: tail) with
+      | false => simp [hU]
+      | true =>
+        have hAllow := union_parent_allowed_sound_988 parents hSound b0 tail hU
+        simp [hU, hAllow]
+
+/-- **Theorem 13b (`union_allowed_string_body_equiv_988`, Issue #988)**:
+    Connects Theorem 5a (`unionAllowed`) directly to `#968` post-quote suffix grouping over
+    vocabulary token IDs `tokBytes : Nat → List UInt8`: every token ID `t` allowed by at least
+    one branch of the union is accepted iff the single shared `#988` check accepts `tokBytes t`. -/
+theorem union_allowed_string_body_equiv_988
+    (parents : List ((UInt8 → Bool) × (List UInt8 → Bool)))
+    (hNonEmpty : parents ≠ [])
+    (hSound : ∀ p ∈ parents, ∀ b0 tail, p.2 (b0 :: tail) = true → p.1 b0 = true)
+    (tokBytes : Nat → List UInt8) (t : Nat) :
+    unionAllowed (parents.map (fun p tid => stringBodyRefAccept968 p.2 (tokBytes tid))) t =
+      stringBodyGroupedAccept968
+        (unionParentAllowed988 (parents.map Prod.fst))
+        (unionParentAccept988 (parents.map Prod.snd))
+        (tokBytes t) := by
+  rw [union_string_body_grouped_accept_equiv_988 parents hNonEmpty hSound (tokBytes t)]
+  simp only [unionAllowed, List.any_map]
+  rfl
+
 end LeanSonic.Proofs.GrammarBitset

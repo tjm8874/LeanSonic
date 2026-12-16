@@ -1183,6 +1183,18 @@ impl GrammarState {
         matches!(self.stack.last(), Some(Frame::StringBody { escaped: true }))
     }
 
+    /// True when the state is a non-empty top-level `Frame::Union` whose normalized branches ALL
+    /// sit in `Frame::StringBody { escaped: false }` (`#988` mask-only shared suffix fast path).
+    #[inline]
+    pub fn is_union_all_unescaped_string_body(&self) -> bool {
+        matches!(
+            self.stack.as_slice(),
+            [Frame::Union(branches)]
+                if !branches.is_empty()
+                    && branches.iter().all(GrammarState::is_unescaped_string_body)
+        )
+    }
+
     /// Advance the grammar by a single byte `b`. Returns `None` if `b` violates the grammar.
     pub fn advance_byte(&self, b: u8) -> Option<Self> {
         let mut next = self.clone();
@@ -1941,6 +1953,9 @@ pub struct CompiledGrammar {
     string_body_escaped_close_groups: Arc<Vec<Vec<StringBodyCloseGroup>>>,
     /// `#986` toggle for ABBA ablation (`true` = 1-byte-stripped fast path, `false` = legacy scan).
     string_body_escaped_enabled_986: bool,
+    /// `#988` `Union` all-`StringBody` mode: `0` = legacy Arm A, `1` = per-branch OR Arm B,
+    /// `2` = default shared single-evaluation Arm C (`0 B` extra memory).
+    union_string_body_mode_988: u8,
     /// Second-byte CSR sub-index for high-fanout first-byte buckets (`#957`, `Arc`-shared).
     second_byte_index: Arc<Vec<Option<SecondByteBucket>>>,
     eos_token_ids: Vec<u32>,
@@ -1990,6 +2005,7 @@ impl CompiledGrammar {
             string_body_escaped_always_mask: Arc::clone(&vocab.string_body_escaped_always_mask),
             string_body_escaped_close_groups: Arc::clone(&vocab.string_body_escaped_close_groups),
             string_body_escaped_enabled_986: true,
+            union_string_body_mode_988: 2,
             second_byte_index: Arc::clone(&vocab.second_byte_index),
             eos_token_ids,
             control_token_transitions: Vec::new(),
@@ -2041,6 +2057,7 @@ impl CompiledGrammar {
             string_body_escaped_always_mask: Arc::clone(&self.string_body_escaped_always_mask),
             string_body_escaped_close_groups: Arc::clone(&self.string_body_escaped_close_groups),
             string_body_escaped_enabled_986: self.string_body_escaped_enabled_986,
+            union_string_body_mode_988: self.union_string_body_mode_988,
             second_byte_index: Arc::clone(&self.second_byte_index),
             eos_token_ids: self.eos_token_ids.clone(),
             control_token_transitions: self.control_token_transitions.clone(),
@@ -2086,6 +2103,50 @@ impl CompiledGrammar {
     /// Enable/disable `#986` `StringBody { escaped: true }` 1-byte-stripped fast path for ABBA ablation.
     pub fn set_string_body_escaped_986(&mut self, enabled: bool) {
         self.string_body_escaped_enabled_986 = enabled;
+    }
+
+    /// Select `#988` `Union` all-`StringBody` evaluation mode for ABBA ablation (`0` = legacy Arm A,
+    /// `1` = per-branch mask OR Arm B, `2` = default shared single evaluation Arm C).
+    pub fn set_union_string_body_mode_988(&mut self, mode: u8) {
+        self.union_string_body_mode_988 = mode.min(2);
+    }
+
+    /// Build `AllowBitset` via `#968` Arm C / `#988` Arm C shared post-quote suffix grouping.
+    /// Valid for any single-branch `is_unescaped_string_body()` state AND any non-empty
+    /// `is_union_all_unescaped_string_body()` state (`union_string_body_grouped_accept_equiv_988`).
+    fn build_unescaped_string_body_mask_c(&self, state: &GrammarState) -> AllowBitset {
+        let mut bs = (*self.string_body_always_mask).clone();
+        if state.is_accepting() {
+            for &eos in &self.eos_token_ids {
+                bs.allow(eos as usize);
+            }
+        }
+        if let Some(parent) = state.advance_byte(b'"') {
+            let parent_allowed = parent.allowed_bytes();
+            for (wi, &word) in parent_allowed.iter().enumerate() {
+                let mut w = word;
+                while w != 0 {
+                    let bit = w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    let b0 = (wi << 6) + bit;
+                    for grp in &self.string_body_close_groups[b0] {
+                        let suf = &self.vocab_bytes[grp.rep_tid as usize][grp.suf_start as usize..];
+                        let suf_ok = match parent.stack.as_slice() {
+                            [Frame::Union(p_branches)] => {
+                                p_branches.iter().any(|br| br.can_accept_bytes(suf))
+                            }
+                            _ => parent.can_accept_bytes(suf),
+                        };
+                        if suf_ok {
+                            for &tid in &grp.tids {
+                                bs.allow(tid as usize);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        bs
     }
 
     /// Return the packed `uint32_t` allow-bitset for an arbitrary `(state, awaiting)` snapshot,
@@ -2161,34 +2222,35 @@ impl CompiledGrammar {
                     // Start from `string_body_always_mask` (`safe ∪ stay ∪ empty_close`), close `"`
                     // ONCE to obtain the normalized parent state, filter suffix groups by
                     // `parent.allowed_bytes()`, and evaluate each distinct post-quote suffix ONCE.
-                    let mut bs = (*self.string_body_always_mask).clone();
+                    self.build_unescaped_string_body_mask_c(state)
+                }
+            }
+        } else if state.is_union_all_unescaped_string_body() && self.union_string_body_mode_988 != 0
+        {
+            // Issue #988 (`union_string_body_grouped_accept_equiv_988`):
+            // All branches in top-level `Frame::Union` sit in `Frame::StringBody { escaped: false }`.
+            // Arm B (`1`): build per-branch `#968` masks and bitwise-OR them.
+            // Arm C (`2`, default): share `#968` index ONCE across the whole union (`0 B` extra RAM).
+            if self.union_string_body_mode_988 == 1 {
+                if let [Frame::Union(branches)] = state.stack.as_slice() {
+                    let mut bs = AllowBitset::new_empty(n_vocab);
                     if state.is_accepting() {
                         for &eos in &self.eos_token_ids {
                             bs.allow(eos as usize);
                         }
                     }
-                    if let Some(parent) = state.advance_byte(b'"') {
-                        let parent_allowed = parent.allowed_bytes();
-                        for (wi, &word) in parent_allowed.iter().enumerate() {
-                            let mut w = word;
-                            while w != 0 {
-                                let bit = w.trailing_zeros() as usize;
-                                w &= w - 1;
-                                let b0 = (wi << 6) + bit;
-                                for grp in &self.string_body_close_groups[b0] {
-                                    let suf = &self.vocab_bytes[grp.rep_tid as usize]
-                                        [grp.suf_start as usize..];
-                                    if parent.can_accept_bytes(suf) {
-                                        for &tid in &grp.tids {
-                                            bs.allow(tid as usize);
-                                        }
-                                    }
-                                }
-                            }
+                    for br in branches {
+                        let br_bs = self.build_unescaped_string_body_mask_c(br);
+                        for (dst, &src) in bs.words.iter_mut().zip(br_bs.words.iter()) {
+                            *dst |= src;
                         }
                     }
                     bs
+                } else {
+                    unreachable!("guarded by is_union_all_unescaped_string_body")
                 }
+            } else {
+                self.build_unescaped_string_body_mask_c(state)
             }
         } else if state.is_escaped_string_body() && self.string_body_escaped_enabled_986 {
             // Issue #986 (`string_body_escaped_grouped_accept_equiv_986`):
@@ -2446,6 +2508,11 @@ impl CompiledGrammar {
             };
         }
         if state.is_unescaped_string_body() && self.string_body_safe_mask.count_allowed() > 1 {
+            return None;
+        }
+        if state.is_union_all_unescaped_string_body()
+            && self.string_body_safe_mask.count_allowed() > 1
+        {
             return None;
         }
         if state.is_escaped_string_body()
@@ -4023,6 +4090,167 @@ mod tests {
         assert_eq!(
             cg_tiny.unique_allowed_token_in_state(&st_a_esc, false),
             Some(1)
+        );
+    }
+
+    #[test]
+    fn union_all_string_body_fast_mask_0ulp_988() {
+        let vocab: Vec<Vec<u8>> = vec![
+            b"".to_vec(),                       // 0: empty
+            b"a".to_vec(),                      // 1: safe ASCII
+            b"Street ".to_vec(),                // 2: safe multi-byte
+            b"\\n".to_vec(),                    // 3: valid escape stay-in-string
+            b"\\".to_vec(),                     // 4: trailing backslash stay-in-string
+            b"\\u0041".to_vec(),                // 5: invalid escape
+            b"\x07".to_vec(),                   // 6: invalid ctrl byte
+            b"\"".to_vec(),                     // 7: bare closing quote
+            b"foo\"".to_vec(),                  // 8: text + closing quote
+            b"\", \"".to_vec(),                 // 9: close + `, "` (valid for all branches!)
+            b"\", \"zip".to_vec(),              // 10: close + partial key branch 0
+            b"\", \"zip\": \"".to_vec(),        // 11: close + full key branch 0
+            b"\", \"country".to_vec(),          // 12: close + partial key branch 1 ONLY
+            b"\", \"country\": \"".to_vec(),    // 13: close + full key branch 1 ONLY
+            b"\", \"customs\": \"".to_vec(),    // 14: close + full key branch 3 ONLY
+            b"\", \"region7\": \"".to_vec(),    // 15: close + full key branch 7 ONLY
+            b"\", \"invalid\": \"".to_vec(),    // 16: close + key matching NO branch
+            b"\"}".to_vec(), // 17: close + `}` (valid only when no more required keys)
+            b"bar\", \"country\": \"".to_vec(), // 18: duplicate suffix of tid 13
+            b"123".to_vec(), // 19: digits (for mixed string|integer control)
+            b"null".to_vec(), // 20: null (for mixed string|null control)
+        ];
+        let shared = SharedGrammarVocab::from_vocab_bytes(vocab.clone());
+
+        let verify_union = |st: &GrammarState, expect_fast: bool, label: &str| {
+            assert_eq!(
+                st.is_union_all_unescaped_string_body(),
+                expect_fast,
+                "{label}: is_union_all_unescaped_string_body mismatch"
+            );
+            assert!(
+                !st.is_unescaped_string_body(),
+                "{label}: single-branch predicate must stay untouched for Union"
+            );
+            let mut ref_mask = AllowBitset::new_empty(vocab.len());
+            for (tid, bytes) in vocab.iter().enumerate() {
+                if !bytes.is_empty() && st.advance_bytes(bytes).is_some() {
+                    ref_mask.allow(tid);
+                }
+            }
+            for mode in [0u8, 1, 2] {
+                let mut cg = CompiledGrammar::with_shared_vocab(st.clone(), &shared, vec![0], 32);
+                cg.set_union_string_body_mode_988(mode);
+                let got = cg.allow_bitset_for_state(st, false).clone();
+                assert_eq!(
+                    got.as_u32_slice(),
+                    ref_mask.as_u32_slice(),
+                    "{label} mode={mode} bitset mismatch"
+                );
+                assert_eq!(got.count_allowed(), ref_mask.count_allowed());
+                assert_eq!(cg.unique_allowed_token_in_state(st, false), None);
+            }
+        };
+
+        // 1. 2-branch anyOf sharing first string key "address", diverging on "zip" vs "country"
+        let s2 = JsonSchema::from_json_str(
+            r#"{"anyOf":[
+                {"type":"object","properties":{"address":{"type":"string"},"zip":{"type":"string"}},"required":["address","zip"],"additionalProperties":false},
+                {"type":"object","properties":{"address":{"type":"string"},"country":{"type":"string"}},"required":["address","country"],"additionalProperties":false}
+            ]}"#,
+        )
+        .unwrap();
+        let st2 = GrammarState::from_json_schema(s2)
+            .advance_bytes(b"{\"address\": \"123 Main ")
+            .unwrap();
+        verify_union(&st2, true, "union_2branch");
+        // Verify branch-1-only key (`", "country": "`) is allowed (no branch-0-only drop bug!)
+        assert!(st2.advance_bytes(&vocab[13]).is_some());
+        assert!(st2.advance_bytes(&vocab[16]).is_none());
+
+        // 2. 4-branch and 8-branch anyOf
+        let make_n_branch = |n: usize| {
+            let branches: Vec<String> = (0..n)
+                .map(|i| {
+                    let k = match i {
+                        0 => "zip".to_string(),
+                        1 => "country".to_string(),
+                        3 => "customs".to_string(),
+                        7 => "region7".to_string(),
+                        _ => format!("k{i}"),
+                    };
+                    format!(
+                        r#"{{"type":"object","properties":{{"address":{{"type":"string"}},"{k}":{{"type":"string"}}}},"required":["address","{k}"],"additionalProperties":false}}"#
+                    )
+                })
+                .collect();
+            JsonSchema::from_json_str(&format!(r#"{{"anyOf":[{}]}}"#, branches.join(","))).unwrap()
+        };
+        let st4 = GrammarState::from_json_schema(make_n_branch(4))
+            .advance_bytes(b"{\"address\": \"")
+            .unwrap();
+        verify_union(&st4, true, "union_4branch");
+        let st8 = GrammarState::from_json_schema(make_n_branch(8))
+            .advance_bytes(b"{\"address\": \"")
+            .unwrap();
+        verify_union(&st8, true, "union_8branch");
+
+        // 3. Collapse-to-single-parent union: two real `anyOf` branches with distinct `ObjectFields`
+        // schemas (`a: string` vs `a: string|integer`) remain a 2-branch `Union` while inside `"a"`,
+        // then BOTH normalize to the exact same single `[Literal("}")]` parent upon closing `"`!
+        let s_collapse = JsonSchema::from_json_str(
+            r#"{"anyOf":[
+                {"type":"object","properties":{"a":{"type":"string"}},"required":["a"],"additionalProperties":false},
+                {"type":"object","properties":{"a":{"anyOf":[{"type":"string"},{"type":"integer"}]}},"required":["a"],"additionalProperties":false}
+            ]}"#,
+        )
+        .unwrap();
+        let st_collapse = GrammarState::from_json_schema(s_collapse)
+            .advance_bytes(b"{\"a\": \"")
+            .unwrap();
+        assert!(matches!(
+            st_collapse.stack.as_slice(),
+            [Frame::Union(bs)] if bs.len() == 2
+        ));
+        assert!(!matches!(
+            st_collapse.advance_byte(b'"').unwrap().stack.as_slice(),
+            [Frame::Union(_)]
+        ));
+        verify_union(&st_collapse, true, "union_collapse_to_single_parent");
+
+        // Also check close-brace-or-continue union (`}` vs `, "zip": `)
+        let s_close_or_cont = JsonSchema::from_json_str(
+            r#"{"anyOf":[
+                {"type":"object","properties":{"address":{"type":"string"}},"required":["address"],"additionalProperties":false},
+                {"type":"object","properties":{"address":{"type":"string"},"zip":{"type":"string"}},"required":["address","zip"],"additionalProperties":false}
+            ]}"#,
+        )
+        .unwrap();
+        let st_close_brace = GrammarState::from_json_schema(s_close_or_cont)
+            .advance_bytes(b"{\"address\": \"")
+            .unwrap();
+        verify_union(&st_close_brace, true, "union_close_or_continue");
+
+        // 4. Alternating distinct-parent Union states in the SAME CompiledGrammar LRU cache
+        let mut cg_lru = CompiledGrammar::with_shared_vocab(st2.clone(), &shared, vec![0], 16);
+        let m2_first = cg_lru.allow_bitset_for_state(&st2, false).clone();
+        let m4_first = cg_lru.allow_bitset_for_state(&st4, false).clone();
+        let m8_first = cg_lru.allow_bitset_for_state(&st8, false).clone();
+        let m2_again = cg_lru.allow_bitset_for_state(&st2, false).clone();
+        let m4_again = cg_lru.allow_bitset_for_state(&st4, false).clone();
+        assert_eq!(m2_first.as_u32_slice(), m2_again.as_u32_slice());
+        assert_eq!(m4_first.as_u32_slice(), m4_again.as_u32_slice());
+        assert_ne!(m2_first.as_u32_slice(), m4_first.as_u32_slice());
+        assert_ne!(m4_first.as_u32_slice(), m8_first.as_u32_slice());
+
+        // 5. Mixed-type controls MUST NOT enter union-all-StringBody fast path
+        let s_mixed =
+            JsonSchema::from_json_str(r#"{"anyOf":[{"type":"string"},{"type":"integer"}]}"#)
+                .unwrap();
+        let st_mixed = GrammarState::from_json_schema(s_mixed);
+        verify_union(&st_mixed, false, "mixed_string_or_int");
+        let st_esc_union = st2.advance_byte(b'\\').unwrap();
+        assert!(
+            !st_esc_union.is_union_all_unescaped_string_body(),
+            "escaped=true union must NOT enter #988 unescaped fast path"
         );
     }
 }
