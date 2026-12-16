@@ -1175,6 +1175,14 @@ impl GrammarState {
         )
     }
 
+    /// True when the active top frame is an escaped JSON string body (`Frame::StringBody { escaped: true }`),
+    /// where any of the 8 valid JSON escape bytes (`"`, `\`, `/`, `b`, `f`, `n`, `r`, `t`) transitions
+    /// to `Frame::StringBody { escaped: false }` (`#986` 1-byte-stripped pre-classified mask fast path).
+    #[inline]
+    pub fn is_escaped_string_body(&self) -> bool {
+        matches!(self.stack.last(), Some(Frame::StringBody { escaped: true }))
+    }
+
     /// Advance the grammar by a single byte `b`. Returns `None` if `b` violates the grammar.
     pub fn advance_byte(&self, b: u8) -> Option<Self> {
         let mut next = self.clone();
@@ -1686,6 +1694,13 @@ pub struct SharedGrammarVocab {
     pub string_body_close_tids: Arc<Vec<u32>>,
     pub string_body_always_mask: Arc<AllowBitset>,
     pub string_body_close_groups: Arc<Vec<Vec<StringBodyCloseGroup>>>,
+    /// Pre-classified unconditional allow mask for `Frame::StringBody { escaped: true }` (`#986`):
+    /// non-empty tokens starting with one of the 8 valid JSON escape bytes whose tail either stays
+    /// in string or closes right at token end.
+    pub string_body_escaped_always_mask: Arc<AllowBitset>,
+    /// Non-empty post-quote suffix groups for `Frame::StringBody { escaped: true }` (`#986`),
+    /// bucketed by `suf[0]` with `suf_start = pos + 1` (accounting for the stripped leading escape byte).
+    pub string_body_escaped_close_groups: Arc<Vec<Vec<StringBodyCloseGroup>>>,
     pub second_byte_index: Arc<Vec<Option<SecondByteBucket>>>,
 }
 
@@ -1698,9 +1713,36 @@ impl SharedGrammarVocab {
         let mut string_body_close_tids = Vec::new();
         let mut string_body_always_mask = AllowBitset::new_empty(vocab_bytes.len());
         let mut suffix_map: HashMap<Vec<u8>, (u32, u32, Vec<u32>)> = HashMap::new();
+        let mut string_body_escaped_always_mask = AllowBitset::new_empty(vocab_bytes.len());
+        let mut escaped_suffix_map: HashMap<Vec<u8>, (u32, u32, Vec<u32>)> = HashMap::new();
         for (tid, bytes) in vocab_bytes.iter().enumerate() {
             if let Some(&b0) = bytes.first() {
                 first_byte_buckets[b0 as usize].push(tid as u32);
+                if matches!(b0, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') {
+                    let tail = &bytes[1..];
+                    if tail.is_empty() {
+                        string_body_escaped_always_mask.allow(tid);
+                    } else {
+                        match classify_string_body_token_968(tail) {
+                            StringBodyTokenClass968::InvalidPreClose => {}
+                            StringBodyTokenClass968::StayInString => {
+                                string_body_escaped_always_mask.allow(tid);
+                            }
+                            StringBodyTokenClass968::CloseAt(pos) => {
+                                let suf = &tail[pos..];
+                                if suf.is_empty() {
+                                    string_body_escaped_always_mask.allow(tid);
+                                } else {
+                                    let entry =
+                                        escaped_suffix_map.entry(suf.to_vec()).or_insert_with(
+                                            || (tid as u32, (pos + 1) as u32, Vec::new()),
+                                        );
+                                    entry.2.push(tid as u32);
+                                }
+                            }
+                        }
+                    }
+                }
                 if b0 >= 0x20 {
                     if bytes.iter().all(|&b| b >= 0x20 && b != b'"' && b != b'\\') {
                         string_body_safe_mask.allow(tid);
@@ -1743,6 +1785,19 @@ impl SharedGrammarVocab {
         for bucket in &mut string_body_close_groups {
             bucket.sort_by_key(|g| g.rep_tid);
         }
+        let mut string_body_escaped_close_groups: Vec<Vec<StringBodyCloseGroup>> =
+            vec![Vec::new(); 256];
+        for (suf, (rep_tid, suf_start, tids)) in escaped_suffix_map {
+            let b0 = suf[0] as usize;
+            string_body_escaped_close_groups[b0].push(StringBodyCloseGroup {
+                rep_tid,
+                suf_start,
+                tids,
+            });
+        }
+        for bucket in &mut string_body_escaped_close_groups {
+            bucket.sort_by_key(|g| g.rep_tid);
+        }
         let mut second_byte_index: Vec<Option<SecondByteBucket>> = vec![None; 256];
         for (b0, bucket) in first_byte_buckets.iter().enumerate() {
             if !bucket.is_empty()
@@ -1760,8 +1815,31 @@ impl SharedGrammarVocab {
             string_body_close_tids: Arc::new(string_body_close_tids),
             string_body_always_mask: Arc::new(string_body_always_mask),
             string_body_close_groups: Arc::new(string_body_close_groups),
+            string_body_escaped_always_mask: Arc::new(string_body_escaped_always_mask),
+            string_body_escaped_close_groups: Arc::new(string_body_escaped_close_groups),
             second_byte_index: Arc::new(second_byte_index),
         }
+    }
+
+    /// Total host heap bytes used by the `Arc`-shared `#986` `StringBody { escaped: true }` index.
+    pub fn string_body_escaped_index_bytes(&self) -> usize {
+        let group_bytes: usize = self
+            .string_body_escaped_close_groups
+            .iter()
+            .map(|b| {
+                b.len() * std::mem::size_of::<StringBodyCloseGroup>()
+                    + b.iter().map(|g| g.tids.len() * 4).sum::<usize>()
+            })
+            .sum();
+        self.string_body_escaped_always_mask.byte_len() + group_bytes
+    }
+
+    /// Count of distinct non-empty post-quote suffix groups for `escaped=true` (`#986`).
+    pub fn string_body_escaped_close_group_count(&self) -> usize {
+        self.string_body_escaped_close_groups
+            .iter()
+            .map(Vec::len)
+            .sum()
     }
 
     /// Total host heap bytes used by the `Arc`-shared second-byte CSR index (`#957`).
@@ -1857,6 +1935,12 @@ pub struct CompiledGrammar {
     string_body_close_groups: Arc<Vec<Vec<StringBodyCloseGroup>>>,
     /// `#968` evaluation mode: `0` = legacy Arm A, `1` = pre-classified Arm B, `2` = default Arm C.
     string_body_mode_968: u8,
+    /// Pre-classified unconditional allow mask for `Frame::StringBody { escaped: true }` (`#986`).
+    string_body_escaped_always_mask: Arc<AllowBitset>,
+    /// Non-empty post-quote suffix groups for `Frame::StringBody { escaped: true }` (`#986`).
+    string_body_escaped_close_groups: Arc<Vec<Vec<StringBodyCloseGroup>>>,
+    /// `#986` toggle for ABBA ablation (`true` = 1-byte-stripped fast path, `false` = legacy scan).
+    string_body_escaped_enabled_986: bool,
     /// Second-byte CSR sub-index for high-fanout first-byte buckets (`#957`, `Arc`-shared).
     second_byte_index: Arc<Vec<Option<SecondByteBucket>>>,
     eos_token_ids: Vec<u32>,
@@ -1903,6 +1987,9 @@ impl CompiledGrammar {
             string_body_always_mask: Arc::clone(&vocab.string_body_always_mask),
             string_body_close_groups: Arc::clone(&vocab.string_body_close_groups),
             string_body_mode_968: 2,
+            string_body_escaped_always_mask: Arc::clone(&vocab.string_body_escaped_always_mask),
+            string_body_escaped_close_groups: Arc::clone(&vocab.string_body_escaped_close_groups),
+            string_body_escaped_enabled_986: true,
             second_byte_index: Arc::clone(&vocab.second_byte_index),
             eos_token_ids,
             control_token_transitions: Vec::new(),
@@ -1951,6 +2038,9 @@ impl CompiledGrammar {
             string_body_always_mask: Arc::clone(&self.string_body_always_mask),
             string_body_close_groups: Arc::clone(&self.string_body_close_groups),
             string_body_mode_968: self.string_body_mode_968,
+            string_body_escaped_always_mask: Arc::clone(&self.string_body_escaped_always_mask),
+            string_body_escaped_close_groups: Arc::clone(&self.string_body_escaped_close_groups),
+            string_body_escaped_enabled_986: self.string_body_escaped_enabled_986,
             second_byte_index: Arc::clone(&self.second_byte_index),
             eos_token_ids: self.eos_token_ids.clone(),
             control_token_transitions: self.control_token_transitions.clone(),
@@ -1991,6 +2081,11 @@ impl CompiledGrammar {
     /// `1` = pre-classified Arm B, `2` = default post-quote suffix grouping Arm C).
     pub fn set_string_body_mode_968(&mut self, mode: u8) {
         self.string_body_mode_968 = mode.min(2);
+    }
+
+    /// Enable/disable `#986` `StringBody { escaped: true }` 1-byte-stripped fast path for ABBA ablation.
+    pub fn set_string_body_escaped_986(&mut self, enabled: bool) {
+        self.string_body_escaped_enabled_986 = enabled;
     }
 
     /// Return the packed `uint32_t` allow-bitset for an arbitrary `(state, awaiting)` snapshot,
@@ -2095,6 +2190,42 @@ impl CompiledGrammar {
                     bs
                 }
             }
+        } else if state.is_escaped_string_body() && self.string_body_escaped_enabled_986 {
+            // Issue #986 (`string_body_escaped_grouped_accept_equiv_986`):
+            // Start from `string_body_escaped_always_mask`, consume a valid 1-byte escape (`b'n'`)
+            // to clear `escaped = true -> false` and THEN `b'"'` ONCE to reach the parent state
+            // (never `advance_byte(b'"')` directly!), then evaluate each distinct non-empty
+            // post-quote suffix group filtered by `parent.allowed_bytes()`.
+            let mut bs = (*self.string_body_escaped_always_mask).clone();
+            if state.is_accepting() {
+                for &eos in &self.eos_token_ids {
+                    bs.allow(eos as usize);
+                }
+            }
+            if let Some(parent) = state
+                .advance_byte(b'n')
+                .and_then(|unesc| unesc.advance_byte(b'"'))
+            {
+                let parent_allowed = parent.allowed_bytes();
+                for (wi, &word) in parent_allowed.iter().enumerate() {
+                    let mut w = word;
+                    while w != 0 {
+                        let bit = w.trailing_zeros() as usize;
+                        w &= w - 1;
+                        let b0 = (wi << 6) + bit;
+                        for grp in &self.string_body_escaped_close_groups[b0] {
+                            let suf =
+                                &self.vocab_bytes[grp.rep_tid as usize][grp.suf_start as usize..];
+                            if parent.can_accept_bytes(suf) {
+                                for &tid in &grp.tids {
+                                    bs.allow(tid as usize);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            bs
         } else if let Some(Frame::Literal { bytes: lit, pos }) = state.stack.last() {
             // Issue #957 (`literal_one_byte_second_byte_split_equiv_957` &
             // `literal_prefix_shared_next_state_equiv_957`): hoist post-literal state `S'` and
@@ -2315,6 +2446,11 @@ impl CompiledGrammar {
             };
         }
         if state.is_unescaped_string_body() && self.string_body_safe_mask.count_allowed() > 1 {
+            return None;
+        }
+        if state.is_escaped_string_body()
+            && self.string_body_escaped_always_mask.count_allowed() > 1
+        {
             return None;
         }
         if let Some(Frame::Literal { bytes: lit, pos }) = state.stack.last() {
@@ -3801,5 +3937,92 @@ mod tests {
         let st_u = GrammarState::from_json_schema(union_schema);
         assert!(!st_u.is_unescaped_string_body());
         verify_state_all_modes(&st_u, "union_root");
+    }
+
+    #[test]
+    fn string_body_escaped_strip_grouping_0ulp_986() {
+        let vocab: Vec<Vec<u8>> = vec![
+            b"".to_vec(),               // 0: empty (must be rejected!)
+            b"\"".to_vec(),             // 1: escaped quote -> StayInString (NOT close!)
+            b"\\".to_vec(),             // 2: escaped backslash -> StayInString
+            b"/".to_vec(),              // 3: escaped slash -> StayInString
+            b"b".to_vec(),              // 4: \b
+            b"f".to_vec(),              // 5: \f
+            b"n".to_vec(),              // 6: \n
+            b"r".to_vec(),              // 7: \r
+            b"t".to_vec(),              // 8: \t
+            b"u".to_vec(),              // 9: unsupported \u -> invalid
+            b"u0041".to_vec(),          // 10: unsupported \u0041 -> invalid
+            b"x".to_vec(),              // 11: invalid escape
+            b"\"\"".to_vec(),           // 12: escaped quote + closing quote -> empty close
+            b"\\\"".to_vec(),           // 13: escaped backslash + closing quote -> empty close
+            b"n\"".to_vec(),            // 14: \n + closing quote -> empty close
+            b"n\", \"".to_vec(),        // 15: \n + close + `, "`
+            b"t\", \"".to_vec(),        // 16: \t + close + `, "` (same suffix as 15!)
+            b"\"\", \"".to_vec(),       // 17: \" + close + `, "` (same suffix as 15!)
+            b"\\\", \"".to_vec(),       // 18: \\ + close + `, "` (same suffix as 15!)
+            b"n\"}".to_vec(),           // 19: \n + close + `}`
+            b"r\"}".to_vec(),           // 20: \r + close + `}` (duplicate suffix)
+            b"n\"], \"".to_vec(),       // 21: \n + close + `], "`
+            b"n\\".to_vec(),            // 22: \n + trailing backslash (StayInString, escaped=true)
+            b"n\\\\".to_vec(),          // 23: \n + double backslash (StayInString, escaped=false)
+            b"n\\n\"".to_vec(),         // 24: \n + \n + close -> empty close
+            b"n\\u0041\"".to_vec(),     // 25: \n + invalid \u -> InvalidPreClose
+            b"n\x01\"".to_vec(),        // 26: \n + ctrl byte -> InvalidPreClose
+            b"n\"bad".to_vec(),         // 27: \n + close + invalid parent suffix
+            b"n\", \"b\": \"".to_vec(), // 28: \n + close + next key
+            b"n".to_vec(),              // 29: duplicate byte string for `n` (distinct ID)
+            vec![b'n', 0xE3, 0x81],     // 30: \n + partial UTF-8 bytes (>= 0x20)
+        ];
+        let shared = SharedGrammarVocab::from_vocab_bytes(vocab.clone());
+        assert!(shared.string_body_escaped_index_bytes() < 128 * 1024);
+        assert!(shared.string_body_escaped_close_group_count() >= 4);
+
+        let schema = JsonSchema::from_json_str(
+            r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"array","items":{"type":"string"}},"c":{"type":"string"}},"required":["a","b","c"]}"#,
+        )
+        .unwrap();
+
+        let verify_escaped = |st: &GrammarState, label: &str| {
+            assert!(st.is_escaped_string_body(), "{label} must be escaped");
+            let mut ref_mask = AllowBitset::new_empty(vocab.len());
+            for (tid, bytes) in vocab.iter().enumerate() {
+                if !bytes.is_empty() && st.can_accept_bytes(bytes) {
+                    ref_mask.allow(tid);
+                }
+            }
+            for enabled in [false, true] {
+                let mut cg = CompiledGrammar::with_shared_vocab(st.clone(), &shared, vec![0], 32);
+                cg.set_string_body_escaped_986(enabled);
+                let got = cg.allow_bitset_for_state(st, false).clone();
+                assert_eq!(
+                    got.as_u32_slice(),
+                    ref_mask.as_u32_slice(),
+                    "{label} enabled={enabled} bitset mismatch"
+                );
+                assert_eq!(got.count_allowed(), ref_mask.count_allowed());
+                assert_eq!(cg.unique_allowed_token_in_state(st, false), None);
+            }
+        };
+
+        let st_a_esc = GrammarState::from_json_schema(schema)
+            .advance_bytes(b"{\"a\": \"foo\\")
+            .unwrap();
+        verify_escaped(&st_a_esc, "mid_obj_a_escaped");
+
+        let st_arr_esc = st_a_esc.advance_bytes(b"n\", \"b\": [\"bar\\").unwrap();
+        verify_escaped(&st_arr_esc, "array_item_b_escaped");
+
+        let st_c_esc = st_arr_esc.advance_bytes(b"t\"], \"c\": \"baz\\").unwrap();
+        verify_escaped(&st_c_esc, "final_obj_c_escaped");
+
+        // Verify #952 forced unique-token invariant when only 1 token matches in escaped=true
+        let tiny_vocab = vec![b"x".to_vec(), b"n".to_vec()];
+        let tiny_shared = SharedGrammarVocab::from_vocab_bytes(tiny_vocab);
+        let cg_tiny = CompiledGrammar::with_shared_vocab(st_a_esc.clone(), &tiny_shared, vec![], 8);
+        assert_eq!(
+            cg_tiny.unique_allowed_token_in_state(&st_a_esc, false),
+            Some(1)
+        );
     }
 }

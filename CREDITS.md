@@ -1199,3 +1199,15 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   equivalence proofs (`few_allowed_extract_mem_iff_969`, `few_allowed_sparse_argmax_equiv_969`) in
   `spec/LeanSonic/Proofs/GrammarBitset.lean` were authored completely from scratch for LeanSonic;
   zero external code was copied.
+
+## JSON Escaped `StringBody` 1-Byte-Stripped Suffix Grouping (`#986`)
+
+- **Clean-room inspiration:** *XGrammar* (`arXiv:2411.15100`, `Apache-2.0 License`, context-independent
+  precomputation and PR `#1065` parent-state transition; `#1190` delimiter-boundary regression reference)
+  and *SGLang* PR `#50071` (`Apache-2.0 License`, speculative grammar state restoration comparison).
+  The 1-byte-stripped `StringBody { escaped: true }` classifier, `31.20 KiB` `Arc`-shared
+  `string_body_escaped_always_mask` / `string_body_escaped_close_groups` tables in
+  `crates/leansonic-core/src/grammar.rs`, and the formal equivalence proofs
+  (`string_body_escaped_grouped_accept_equiv_986`, `string_body_escaped_suffix_state_equiv_986`) in
+  `spec/LeanSonic/Proofs/GrammarBitset.lean` were authored completely from scratch for LeanSonic;
+  zero external code was copied.

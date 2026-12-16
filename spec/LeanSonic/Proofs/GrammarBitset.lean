@@ -1166,4 +1166,73 @@ theorem few_allowed_sparse_argmax_equiv_969
   · intro xs ys
     rw [argmaxList969_append, argmaxList969_acc_shift]
 
+-- ============================================================================
+-- 12. Escaped `StringBody { escaped: true }` 1-Byte-Stripped Suffix Grouping (#986)
+-- ============================================================================
+
+/-- Reference acceptance for `Frame::StringBody { escaped: true }` (`#986`):
+    empty tokens are rejected; non-empty tokens start in `esc = true`. -/
+def stringBodyEscapedRefAccept986 (accParent : List UInt8 → Bool) : List UInt8 → Bool
+  | [] => false
+  | b :: rest => stringBodyRefAcceptAux968 accParent true (b :: rest)
+
+/-- 1-byte-stripped classification for `Frame::StringBody { escaped: true }` (`#986`):
+    rejects empty tokens and invalid first escape bytes; strips the first byte and
+    classifies the remaining tail via unescaped `classifyStringBodyAux968 false tail`
+    (with empty tail treated as `stayInString false`, matching offset `+1` on `CloseAt`). -/
+def classifyEscapedStringBodyToken986 : List UInt8 → StringBodyClass968
+  | [] => .invalidPreClose
+  | b0 :: tail =>
+      if isValidJsonEscapeByte968 b0 then
+        classifyStringBodyAux968 false tail
+      else
+        .invalidPreClose
+
+/-- Indexed acceptance for `Frame::StringBody { escaped: true }` (`#986`). -/
+def stringBodyEscapedGroupedAccept986
+    (parentAllowed : UInt8 → Bool) (accParent : List UInt8 → Bool) (bytes : List UInt8) : Bool :=
+  match classifyEscapedStringBodyToken986 bytes with
+  | .invalidPreClose => false
+  | .stayInString _ => true
+  | .closeWithSuffix [] => true
+  | .closeWithSuffix (b0 :: tail) => parentAllowed b0 && accParent (b0 :: tail)
+
+/-- **Theorem 12a (`string_body_escaped_grouped_accept_equiv_986`, Issue #986)**:
+    Specializing `classify_aux_matches_ref_968` to `esc = true` proves that stripping the
+    leading valid JSON escape byte (with offset `+1` for post-quote suffixes), rejecting
+    empty tokens, and filtering non-empty post-quote suffix groups by `parentAllowed` is
+    100% bit-identical to full byte-by-byte scanning (`0-ULP`). -/
+theorem string_body_escaped_grouped_accept_equiv_986
+    (parentAllowed : UInt8 → Bool) (accParent : List UInt8 → Bool)
+    (hSound : ∀ b0 tail, accParent (b0 :: tail) = true → parentAllowed b0 = true)
+    (bytes : List UInt8) :
+    stringBodyEscapedGroupedAccept986 parentAllowed accParent bytes =
+      stringBodyEscapedRefAccept986 accParent bytes := by
+  cases bytes with
+  | nil => rfl
+  | cons b0 tail =>
+    unfold stringBodyEscapedGroupedAccept986 classifyEscapedStringBodyToken986
+      stringBodyEscapedRefAccept986
+    have hAux := classify_aux_matches_ref_968 parentAllowed accParent hSound true (b0 :: tail)
+    simpa only [classifyStringBodyAux968] using hAux
+
+/-- **Theorem 12b (`string_body_escaped_suffix_state_equiv_986`, Issue #986)**:
+    Any two non-empty tokens `b₁ :: tail₁`, `b₂ :: tail₂` starting with valid JSON escape
+    bytes (`isValidJsonEscapeByte968`) that close with the same post-quote suffix `suf`
+    have identical acceptance under every parent state `accParent`, independent of which
+    of the 8 valid escape bytes they begin with (justifying single parent derivation via
+    `advance_byte(b'n').and_then(|s| s.advance_byte(b'"'))`). -/
+theorem string_body_escaped_suffix_state_equiv_986
+    (parentAllowed : UInt8 → Bool) (accParent : List UInt8 → Bool)
+    (hSound : ∀ b0 tail, accParent (b0 :: tail) = true → parentAllowed b0 = true)
+    (bytes₁ bytes₂ suf : List UInt8)
+    (h1 : classifyEscapedStringBodyToken986 bytes₁ = .closeWithSuffix suf)
+    (h2 : classifyEscapedStringBodyToken986 bytes₂ = .closeWithSuffix suf) :
+    stringBodyEscapedRefAccept986 accParent bytes₁ =
+      stringBodyEscapedRefAccept986 accParent bytes₂ := by
+  rw [← string_body_escaped_grouped_accept_equiv_986 parentAllowed accParent hSound bytes₁,
+      ← string_body_escaped_grouped_accept_equiv_986 parentAllowed accParent hSound bytes₂]
+  unfold stringBodyEscapedGroupedAccept986
+  rw [h1, h2]
+
 end LeanSonic.Proofs.GrammarBitset
