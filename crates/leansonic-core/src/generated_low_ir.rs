@@ -696,3 +696,147 @@ pub const fn draft_temp_accepted_clamped_1008_ir(accepted: u64, drafted: u64) ->
 pub const fn coupled_verify_subkey_1008_ir(slot: u64) -> u64 {
     slot
 }
+
+/// Lean #1007 LowRustIR: clamp draft length k to CURVEK_MAX_K (16).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn curvek_clamp_k_1007_ir(k: u64) -> u64 {
+    ({ let _a = k; let _b = 16u64; if _a <= _b { _a } else { _b } })
+}
+
+/// Lean #1007 LowRustIR: clamp active slot count b >= 1.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn curvek_clamp_b_1007_ir(b: u64) -> u64 {
+    ({ let _a = b; let _b = 1u64; if _a >= _b { _a } else { _b } })
+}
+
+/// Lean #1007 LowRustIR: clamp MoE expert count >= 16.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn curvek_clamp_experts_1007_ir(e: u64) -> u64 {
+    ({ let _a = e; let _b = 16u64; if _a >= _b { _a } else { _b } })
+}
+
+/// Lean #1007 LowRustIR: Qwen4-35B-A3B default MoE expert count (256).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn curvek_cost_default_experts_1007_ir() -> u64 {
+    256u64
+}
+
+/// Lean #1007 LowRustIR: default MoE active top-k experts (8).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn curvek_cost_default_top_k_1007_ir() -> u64 {
+    8u64
+}
+
+/// Lean #1007 LowRustIR: strict bounded loop guard idx < limit.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn curvek_idx_lt_1007_ir(idx: u64, limit: u64) -> bool {
+    ((idx) < (limit))
+}
+
+/// Lean #1007 LowRustIR: inclusive bounded loop guard idx <= limit.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn curvek_idx_le_1007_ir(idx: u64, limit: u64) -> bool {
+    ((idx) <= (limit))
+}
+
+/// Lean #1007 LowRustIR: CUDA Graph bucket snap guard bk <= b.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn curvek_snap_bucket_fits_1007_ir(bk: u64, b: u64) -> bool {
+    ((bk) <= (b))
+}
+
+/// Lean #1007 LowRustIR: TAPS parent index clamp min(parent, i - 1) < i.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn taps_parent_idx_clamped_1007_ir(parent: u64, i: u64) -> u64 {
+    ({ let _a = parent; let _b = (i).saturating_sub(1u64); if _a <= _b { _a } else { _b } })
+}
+
+/// Lean #1007 LowRustIR: TAPS verify bucket guard 0 < bk <= max_budget.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn taps_bucket_valid_1007_ir(bk: u64, max_budget: u64) -> bool {
+    (((bk) != (0u64)) && ((bk) <= (max_budget)))
+}
+
+/// Lean #1007 LowRustIR: CurveKController periodic re-probe interval (12).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn curvek_ctrl_probe_interval_1007_ir() -> u64 {
+    12u64
+}
+
+/// Lean #1007 LowRustIR: CurveKController re-probe trigger guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn curvek_ctrl_should_probe_1007_ir(probe_interval: u64, zero_streak: u64) -> bool {
+    (((probe_interval) != (0u64)) && ((probe_interval) <= (zero_streak)))
+}
+
+/// Lean #1007 LowRustIR: SuffixDrafter::draft_from_history N-gram schedule [4, 3, 2].
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn suffix_short_gram_1007_ir(idx: u64) -> u64 {
+    (if ((idx) == (0u64)) { 4u64 } else { (if ((idx) == (1u64)) { 3u64 } else { 2u64 }) })
+}
+
+/// Lean #1007 LowRustIR: SuffixDrafter::draft_from_history N-gram count (3).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn suffix_short_num_grams_1007_ir() -> u64 {
+    3u64
+}
+
+/// Lean #1007 LowRustIR: SuffixDrafter::draft_from_history search window (2048).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn suffix_short_search_win_1007_ir() -> u64 {
+    2048u64
+}
+
+/// Lean #1007 LowRustIR: reverse suffix scan guard pos >= start_min + gram.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn suffix_short_pos_continue_1007_ir(pos: u64, start_min: u64, gram: u64) -> bool {
+    (((start_min).saturating_add(gram)) <= (pos))
+}
+
+/// Lean #1007 LowRustIR: default ForesparkConfig max_per_slot_k (7).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn forespark_default_max_k_1007_ir() -> u64 {
+    7u64
+}
+
+/// Lean #1007 LowRustIR: FORESPARK next-bucket cover guard b >= rows.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn forespark_bucket_covers_1007_ir(b: u64, rows: u64) -> bool {
+    ((rows) <= (b))
+}

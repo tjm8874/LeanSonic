@@ -105,23 +105,18 @@ def emitRustSpec : String :=
     , "pub const VRAM_ADMISSION_DEFAULT_RESERVE_MIB: usize = " ++ toString defaultVramReserveMiB ++ ";"
     , "pub const VRAM_ADMISSION_VMM_GRANULE_BYTES: usize = " ++ toString vmmCowGranuleBytes ++ ";"
     , ""
-    , "/// SSOT CurveK / TAPS / FORESPARK / Q4SlotSuffixBank constants (`Issue #928`)."
+    , "/// SSOT CurveK / TAPS / FORESPARK / Q4SlotSuffixBank constants (`Issue #928`, `#1007`)."
     , "pub const CURVEK_MAX_K_SSOT: usize = " ++ toString curveKMaxK928 ++ ";"
     , "#[rustfmt::skip]"
-    , "pub const CURVEK_DEFAULT_BUCKETS_SSOT: [usize; " ++ toString curveKDefaultBuckets928.length ++ "] ="
-    , "    [" ++ renderNatList curveKDefaultBuckets928 ++ "];"
+    , "pub const CURVEK_DEFAULT_BUCKETS_SSOT: &[usize] = &[" ++ renderNatList curveKDefaultBuckets928 ++ "];"
     , "#[rustfmt::skip]"
-    , "pub const CURVEK_DFLASH2_BUCKETS_SSOT: [usize; " ++ toString curveKDflash2Buckets928.length ++ "] ="
-    , "    [" ++ renderNatList curveKDflash2Buckets928 ++ "];"
+    , "pub const CURVEK_DFLASH2_BUCKETS_SSOT: &[usize] = &[" ++ renderNatList curveKDflash2Buckets928 ++ "];"
     , "#[rustfmt::skip]"
-    , "pub const TAPS_GRAPH_BUCKETS_C1_SSOT: [usize; " ++ toString tapsGraphBucketsC1928.length ++ "] ="
-    , "    [" ++ renderNatList tapsGraphBucketsC1928 ++ "];"
+    , "pub const TAPS_GRAPH_BUCKETS_C1_SSOT: &[usize] = &[" ++ renderNatList tapsGraphBucketsC1928 ++ "];"
     , "#[rustfmt::skip]"
-    , "pub const TAPS_GRAPH_BUCKETS_MS_SSOT: [usize; " ++ toString tapsGraphBucketsMs928.length ++ "] ="
-    , "    [" ++ renderNatList tapsGraphBucketsMs928 ++ "];"
+    , "pub const TAPS_GRAPH_BUCKETS_MS_SSOT: &[usize] = &[" ++ renderNatList tapsGraphBucketsMs928 ++ "];"
     , "#[rustfmt::skip]"
-    , "pub const FORESPARK_DEFAULT_BUCKETS_SSOT: [usize; " ++ toString foresparkDefaultBuckets928.length ++ "] ="
-    , "    [" ++ renderNatList foresparkDefaultBuckets928 ++ "];"
+    , "pub const FORESPARK_DEFAULT_BUCKETS_SSOT: &[usize] = &[" ++ renderNatList foresparkDefaultBuckets928 ++ "];"
     , "pub const Q4_SUFFIX_BANK_SLOTS_SSOT: usize = " ++ toString q4SuffixBankSlots928 ++ ";"
     , "pub const Q4_SUFFIX_MATCH_LEN_CAP_SSOT: usize = " ++ toString q4SuffixMatchLenCap928 ++ ";"
     , "pub const Q4_SUFFIX_MAX_DELTA_SSOT: usize = " ++ toString q4SuffixMaxDelta928 ++ ";"
@@ -1143,7 +1138,8 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.specSamplingLowRustIr995Fns ++
         LeanSonic.Proofs.shortlistSupportLowRustIr998Fns ++
         LeanSonic.Proofs.suffixCopyRunLongCtxLowRustIr999Fns ++
-        LeanSonic.Proofs.specSamplingRemainingLowRustIr1008Fns))
+        LeanSonic.Proofs.specSamplingRemainingLowRustIr1008Fns ++
+        LeanSonic.Proofs.specCurveKLowRustIr1007Fns))
   IO.FS.writeFile perfLawsJsonPath LeanSonic.Core.PerfBound.emitPerfLawsSsotJson
   IO.println s!"[leansonic-gen] Verified proofs OK -> emitted {rsPath}, {cuhPath}, {cfgRsPath}, {cfgMdPath}, {featRsPath}, {skuRsPath}, {niRsPath}, {archMdPath}, {emitKernelPath}, {lowIrRsPath}, and {perfLawsJsonPath}"
   return 0
