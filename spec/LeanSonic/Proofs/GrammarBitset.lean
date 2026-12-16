@@ -1642,4 +1642,156 @@ theorem union_one_byte_literal_unique_equiv_1002
   rw [union_one_byte_literal_indexed_equiv_1002 b0 branches hNonEmpty hSound (vocab t)]
   exact hUniqueRef t
 
+-- ============================================================================
+-- 16. Issue #1018: `anyOf` / `Union` Shared Multi-Byte `Literal` (`|R| >= 2`)
+-- ============================================================================
+
+/-- Reference per-branch union acceptance when every branch begins with the same shared
+    multi-byte literal prefix `rem` (`|rem| >= 2`, either an identical full remaining literal
+    or a shared common prefix such as `", \""` / `" \""` before diverging keys), followed by
+    its own post-`rem` continuation `accNext` (`#1018`). -/
+def unionMultiByteLitRefAccept1018
+    (rem : List UInt8) (branchAccs : List (List UInt8 → Bool)) (bytes : List UInt8) : Bool :=
+  branchAccs.any (fun acc => literalPrefixRefAccept rem acc bytes)
+
+/-- Second-byte indexed acceptance for a shared multi-byte literal `b0 :: b1 :: tailRem`
+    (`|rem| >= 2`, `#1018`): accepts every length-1 token `[b0]` unconditionally (`len1_tids`)
+    and evaluates only length-`>= 2` tokens with `bytes[0] = b0 ∧ bytes[1] = b1` via the
+    hoisted direct prefix + consistent single-branch crossing check. -/
+def unionMultiByteLitIndexedAccept1018
+    (b0 b1 : UInt8) (tailRem : List UInt8)
+    (nextAllowed : UInt8 → Bool) (postAcc : List UInt8 → Bool)
+    (bytes : List UInt8) : Bool :=
+  match bytes with
+  | [] => false
+  | [c0] => c0 == b0
+  | c0 :: c1 :: rest =>
+    if (c0 == b0) && (c1 == b1) then
+      literalPrefixGuardedAccept (b0 :: b1 :: tailRem) nextAllowed postAcc (c0 :: c1 :: rest)
+    else
+      false
+
+/-- **Theorem 16a (`union_multi_byte_literal_direct_equiv_1018`, Issue #1018)**:
+    For every non-empty union whose branches all share the same remaining literal `rem`,
+    direct prefix comparison for `|t| <= |rem|` plus single hoisted consistent-branch crossing
+    check (`unionPostNextAllowed1002`, `unionPostAcc1002`) for `|t| > |rem|` is 100% bit-identical
+    to per-branch reference union scanning (`0-ULP`). -/
+theorem union_multi_byte_literal_direct_equiv_1018
+    (rem : List UInt8)
+    (branches : List ((UInt8 → Bool) × (List UInt8 → Bool)))
+    (hNonEmpty : branches ≠ [])
+    (hSound : ∀ p ∈ branches, ∀ b1 tail, p.2 (b1 :: tail) = true → p.1 b1 = true)
+    (bytes : List UInt8) :
+    literalPrefixGuardedAccept rem
+      (unionPostNextAllowed1002 (branches.map Prod.fst))
+      (unionPostAcc1002 (branches.map Prod.snd)) bytes =
+      unionMultiByteLitRefAccept1018 rem (branches.map Prod.snd) bytes := by
+  rw [literal_prefix_shared_next_state_equiv_957 rem
+    (unionPostNextAllowed1002 (branches.map Prod.fst))
+    (unionPostAcc1002 (branches.map Prod.snd))
+    (union_one_byte_literal_next_sound_1002 branches hSound) bytes]
+  unfold unionMultiByteLitRefAccept1018 literalPrefixRefAccept unionPostAcc1002
+  by_cases hEmp : bytes.isEmpty = true
+  · simp [hEmp]
+  · by_cases hLt : bytes.length < rem.length
+    · cases branches with
+      | nil => exact absurd rfl hNonEmpty
+      | cons hd tl => simp [hEmp, hLt]
+    · by_cases hEq : (bytes.length == rem.length) = true
+      · cases branches with
+        | nil => exact absurd rfl hNonEmpty
+        | cons hd tl => simp [hEmp, hLt, hEq]
+      · simp only [hEmp, hLt, hEq, Bool.false_eq_true, ↓reduceIte]
+        cases hPref : (bytes.take rem.length == rem) with
+        | false => simp
+        | true => simp
+
+/-- **Theorem 16b (`union_multi_byte_literal_indexed_equiv_1018`, Issue #1018)**:
+    Restricting length-`>= 2` candidates to the existing `SecondByteBucket` slice for `R[1]`
+    while unconditionally accepting `len1_tids` (`[R[0]]`) is 100% bit-identical to both direct
+    prefix comparison and per-branch reference union scanning (`0-ULP`, `0 B` extra host index). -/
+theorem union_multi_byte_literal_indexed_equiv_1018
+    (b0 b1 : UInt8) (tailRem : List UInt8)
+    (branches : List ((UInt8 → Bool) × (List UInt8 → Bool)))
+    (hNonEmpty : branches ≠ [])
+    (hSound : ∀ p ∈ branches, ∀ bn tail, p.2 (bn :: tail) = true → p.1 bn = true)
+    (bytes : List UInt8) :
+    unionMultiByteLitIndexedAccept1018 b0 b1 tailRem
+      (unionPostNextAllowed1002 (branches.map Prod.fst))
+      (unionPostAcc1002 (branches.map Prod.snd)) bytes =
+      unionMultiByteLitRefAccept1018 (b0 :: b1 :: tailRem) (branches.map Prod.snd) bytes := by
+  rw [← union_multi_byte_literal_direct_equiv_1018 (b0 :: b1 :: tailRem) branches hNonEmpty hSound bytes]
+  cases bytes with
+  | nil => rfl
+  | cons c0 rest =>
+    cases rest with
+    | nil =>
+      have hLt : 1 < tailRem.length + 1 + 1 := by omega
+      unfold unionMultiByteLitIndexedAccept1018 literalPrefixGuardedAccept
+      by_cases h0 : c0 = b0
+      · simp [h0, hLt]
+      · have hc0 : (c0 == b0) = false := beq_eq_false_iff_ne.mpr h0
+        have hb0 : (b0 == c0) = false := beq_eq_false_iff_ne.mpr (Ne.symm h0)
+        simp [hc0, hb0, hLt]
+    | cons c1 rest2 =>
+      by_cases h0 : c0 = b0
+      · by_cases h1 : c1 = b1
+        · simp [unionMultiByteLitIndexedAccept1018, h0, h1]
+        · have hc1 : (c1 == b1) = false := beq_eq_false_iff_ne.mpr h1
+          have hb1 : (b1 == c1) = false := beq_eq_false_iff_ne.mpr (Ne.symm h1)
+          simp only [unionMultiByteLitIndexedAccept1018, literalPrefixGuardedAccept,
+            h0, hc1, beq_self_eq_true, Bool.true_and, Bool.false_eq_true, ↓reduceIte,
+            List.isEmpty_cons, List.length_cons, List.take_succ_cons]
+          by_cases hLt : rest2.length + 1 + 1 < tailRem.length + 1 + 1
+          · simp [hLt, hb1]
+          · by_cases hEq : (rest2.length + 1 + 1 == tailRem.length + 1 + 1) = true
+            · simp [hLt, hEq, hc1]
+            · simp only [hLt, hEq, Bool.false_eq_true, ↓reduceIte]
+              split <;> simp [hc1]
+      · have hc0 : (c0 == b0) = false := beq_eq_false_iff_ne.mpr h0
+        have hb0 : (b0 == c0) = false := beq_eq_false_iff_ne.mpr (Ne.symm h0)
+        simp only [unionMultiByteLitIndexedAccept1018, literalPrefixGuardedAccept,
+          hc0, Bool.false_and, Bool.false_eq_true, ↓reduceIte,
+          List.isEmpty_cons, List.length_cons, List.take_succ_cons]
+        by_cases hLt : rest2.length + 1 + 1 < tailRem.length + 1 + 1
+        · simp [hLt, hb0]
+        · by_cases hEq : (rest2.length + 1 + 1 == tailRem.length + 1 + 1) = true
+          · simp [hLt, hEq, hc0]
+          · simp only [hLt, hEq, Bool.false_eq_true, ↓reduceIte]
+            split <;> simp [hc0]
+
+/-- **Theorem 16c (`union_multi_byte_literal_unique_equiv_1018`, Issue #1018)**:
+    Both direct (`Arm B`) and second-byte indexed (`Arm C`) `#1018` predicates preserve the
+    unique forced token predicate (`hUnique`, `#952`) and masked argmax identically. -/
+theorem union_multi_byte_literal_unique_equiv_1018
+    (b0 b1 : UInt8) (tailRem : List UInt8)
+    (branches : List ((UInt8 → Bool) × (List UInt8 → Bool)))
+    (hNonEmpty : branches ≠ [])
+    (hSound : ∀ p ∈ branches, ∀ bn tail, p.2 (bn :: tail) = true → p.1 bn = true)
+    (vocab : Nat → List UInt8)
+    (nVocab tForced : Nat) (logits : Nat → Int)
+    (hBound : tForced < nVocab)
+    (hUniqueRef : ∀ t,
+      unionMultiByteLitRefAccept1018 (b0 :: b1 :: tailRem) (branches.map Prod.snd) (vocab t) = true ↔
+        t = tForced) :
+    (∃ v, maskedArgmaxAux
+      (fun t => literalPrefixGuardedAccept (b0 :: b1 :: tailRem)
+        (unionPostNextAllowed1002 (branches.map Prod.fst))
+        (unionPostAcc1002 (branches.map Prod.snd)) (vocab t))
+      logits nVocab = some (tForced, v)) ∧
+    (∃ v, maskedArgmaxAux
+      (fun t => unionMultiByteLitIndexedAccept1018 b0 b1 tailRem
+        (unionPostNextAllowed1002 (branches.map Prod.fst))
+        (unionPostAcc1002 (branches.map Prod.snd)) (vocab t))
+      logits nVocab = some (tForced, v)) := by
+  refine ⟨?_, ?_⟩
+  · apply forced_token_unique_equivalence nVocab tForced _ logits hBound
+    intro t
+    rw [union_multi_byte_literal_direct_equiv_1018 (b0 :: b1 :: tailRem) branches hNonEmpty hSound (vocab t)]
+    exact hUniqueRef t
+  · apply forced_token_unique_equivalence nVocab tForced _ logits hBound
+    intro t
+    rw [union_multi_byte_literal_indexed_equiv_1018 b0 b1 tailRem branches hNonEmpty hSound (vocab t)]
+    exact hUniqueRef t
+
 end LeanSonic.Proofs.GrammarBitset
