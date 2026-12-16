@@ -1,0 +1,187 @@
+{
+  "schema_version": "1.3",
+  "release": "v3.3.0",
+  "date_utc": "2026-12-16",
+  "hardware": {
+    "workstation": {
+      "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+      "arch": "sm_120a",
+      "sms": 110,
+      "l2_mib": 96,
+      "power_limit_w": 300,
+      "driver": "595.112.07"
+    },
+    "consumer_16gb": {
+      "gpu": "NVIDIA GeForce RTX 5070 Ti 16GB",
+      "arch": "sm_120a",
+      "sms": 70,
+      "power_limit_w": 300,
+      "driver": "595.99.02",
+      "desktop_vram_overhead_mib": 583
+    }
+  },
+  "leansonic": {
+    "version": "v3.3.0",
+    "base_sha": "f1425a7",
+    "profile": "PresetB-Q6Q8",
+    "lean4_theorems": 4963,
+    "lean4_modules": 56,
+    "critical_domain_constants_pct": 96.0,
+    "critical_domain_functions_loc_pct": 66.4,
+    "critical_domain_decisions_pct": 64.1,
+    "critical_domain_loops_pct": 49.1,
+    "sorry_count": 0,
+    "custom_axioms": 0
+  },
+  "basalt": {
+    "version": "v0.8.0",
+    "build_sha": "bb70ebecd4",
+    "pack": "Qwen4-35B-A3B-NVFP4.basalt (34.38 GB, --ple-io ram, --drafter dflash2)"
+  },
+  "pro5000_n5_median_tok_s": {
+    "prefill_16k_nvfp4": {
+      "ls_0ulp": 26922.9,
+      "ls_0ulp_cold": 27116.7,
+      "ls_auto": 29193.4,
+      "ls_auto_cold": 29283.3,
+      "bs": 27928.3
+    },
+    "prefill_64k_nvfp4": {
+      "ls_0ulp": 25609.2,
+      "ls_0ulp_cold": 25769.0,
+      "ls_auto": 27676.6,
+      "ls_auto_cold": 27769.2,
+      "bs": 26980.9
+    },
+    "prefill_16k_int8": {
+      "ls_0ulp": 26501.4,
+      "ls_0ulp_cold": 26574.5,
+      "ls_auto": 28570.5,
+      "ls_auto_cold": 28577.3,
+      "bs": 26853.5
+    },
+    "prefill_64k_int8": {
+      "ls_0ulp": 25192.3,
+      "ls_0ulp_cold": 25325.9,
+      "ls_auto": 27113.2,
+      "ls_auto_cold": 27182.0,
+      "bs": 24711.1
+    },
+    "c1_solo_nvfp4": {
+      "conv": { "ls": 307.1, "bs": 275.8 },
+      "struct": { "ls": 306.4, "bs": 275.5 },
+      "prose": { "ls": 307.6, "bs": 275.9 }
+    },
+    "c1_solo_int8": {
+      "conv": { "ls": 306.5, "bs": 271.9 },
+      "struct": { "ls": 304.9, "bs": 271.5 },
+      "prose": { "ls": 306.2, "bs": 272.0 }
+    },
+    "c1_dflash2_int8": {
+      "struct": { "ls": 1028.6, "ls_k7": 1032.3, "ls_accept_pct": 94.0, "bs": 1073.2, "bs_accept_pct": 97.4 },
+      "prose": { "ls": 356.0, "ls_k7": 364.0, "ls_accept_pct": 57.8, "bs": 431.9, "bs_accept_pct": 53.4 },
+      "conv": { "ls": 357.9, "ls_k7": 367.6, "ls_accept_pct": 52.1, "bs": 513.2, "bs_accept_pct": 66.5 }
+    },
+    "c1_dflash2_nvfp4": {
+      "struct": { "ls": 983.5, "ls_k7": 985.3, "ls_accept_pct": 86.6, "bs": 1051.1, "bs_accept_pct": 96.1 },
+      "prose": { "ls": 371.5, "ls_k7": 362.1, "ls_accept_pct": 46.7, "bs": 449.3, "bs_accept_pct": 56.9 },
+      "conv": { "ls": 416.0, "ls_k7": 407.6, "ls_accept_pct": 55.9, "bs": 481.1, "bs_accept_pct": 58.8 }
+    },
+    "batched_dflash2_struct_gen256": {
+      "c16_int8": {
+        "ls_pc0_decode": 4944.0,
+        "ls_pc0_e2e": 3302.7,
+        "ls_pc6_decode": 4958.2,
+        "ls_pc6_e2e": 4798.8,
+        "ls_pc6_prefill_ms": 27.3,
+        "ls_accept_pct": 93.2,
+        "bs_pc0": 4082.2,
+        "bs_pc6": 4600.5
+      },
+      "c32_int8": {
+        "ls_pc0_decode": 6353.4,
+        "ls_pc0_e2e": 3876.7,
+        "ls_pc6_decode": 6341.2,
+        "ls_pc6_e2e": 6199.4,
+        "ls_pc6_prefill_ms": 29.5,
+        "ls_accept_pct": 93.2,
+        "bs_pc0": 4563.6,
+        "bs_pc6": 5266.3
+      },
+      "c16_nvfp4": {
+        "ls_pc0_decode": 4865.7,
+        "ls_pc0_e2e": 3247.0,
+        "ls_pc6_decode": 4869.9,
+        "ls_pc6_e2e": 4713.6,
+        "ls_pc6_prefill_ms": 27.9,
+        "ls_accept_pct": 92.8,
+        "bs_pc0": 3978.4,
+        "bs_pc6": 4653.2
+      },
+      "c32_nvfp4": {
+        "ls_pc0_decode": 6268.2,
+        "ls_pc0_e2e": 3816.9,
+        "ls_pc6_decode": 6245.4,
+        "ls_pc6_e2e": 6105.2,
+        "ls_pc6_prefill_ms": 30.0,
+        "ls_accept_pct": 92.8,
+        "bs_pc0": 4447.3,
+        "bs_pc6": 5341.6
+      }
+    }
+  },
+  "rtx5070ti_16gb_head_to_head_tok_s": {
+    "leansonic_official_nvfp4": {
+      "vram_layout": "26/40 VRAM + 14/40 HostPinned (583 MiB active desktop)",
+      "prefill_16k_0ulp": 10166.7,
+      "prefill_16k_auto": 10195.0,
+      "prefill_16k_auto_cold": 10252.0,
+      "decode_16k_16tok": 140.1,
+      "solo_prose": 190.9,
+      "solo_struct": 170.4,
+      "solo_conv": 173.0,
+      "dflash2_struct": 214.6,
+      "dflash2_prose": 175.9,
+      "dflash2_conv": 148.7,
+      "multiseq_c4_shared_prompt": 497.9
+    },
+    "leansonic_flist_3bpw_zero_spill": {
+      "vram_layout": "40/40 VRAM Zero-Spill (583 MiB active desktop)",
+      "prefill_16k_0ulp": 11499.2,
+      "decode_16k_16tok": 179.3,
+      "solo_conv": 177.5,
+      "solo_struct": 176.1,
+      "solo_prose": 173.7,
+      "dflash2_struct": 499.4,
+      "dflash2_prose": 219.0,
+      "dflash2_conv": 200.0,
+      "multiseq_c4": 510.5
+    },
+    "basalt_v080_nvfp4_kv": {
+      "prefill_16k_engine": 21812.9,
+      "prefill_16k_wall": 18809.3,
+      "solo_conv": 192.4,
+      "solo_struct": 194.9,
+      "solo_prose": 196.6,
+      "dflash2_struct": 786.1,
+      "dflash2_prose": 311.4,
+      "dflash2_conv": 369.3
+    },
+    "basalt_v080_int8_kv": {
+      "prefill_16k_engine": 20220.7,
+      "prefill_16k_wall": 17530.8,
+      "solo_conv": 190.7,
+      "solo_struct": 192.8,
+      "solo_prose": 194.3,
+      "dflash2_struct": 801.1,
+      "dflash2_prose": 315.4,
+      "dflash2_conv": 346.3
+    }
+  },
+  "parity_and_gates": {
+    "c1_solo_eq_dflash2_0ulp": true,
+    "multiseq_check_pass_c16_c32_pc6": true,
+    "memcheck_padding_65536_errors": 0,
+    "hygiene_zero_pii_uuid_paths": true
+  }
+}
