@@ -853,4 +853,156 @@ theorem guided_overlap_host_buffer_sync_before_drop_958 (L : GuidedMaskHostLifet
     L.tLastH2DAsync < L.tDropMasks :=
   Nat.lt_trans L.hOrderSync L.hOrderDrop
 
+-- ============================================================================
+-- 10. Unescaped JSON StringBody Pre-Classification & Post-Quote Suffix Grouping (#968)
+-- ============================================================================
+
+/-- Valid byte immediately following `\` inside `Frame::StringBody { escaped: true }`
+    (`grammar.rs:1216`: `"`, `\`, `/`, `b`, `f`, `n`, `r`, `t`). -/
+def isValidJsonEscapeByte968 (b : UInt8) : Bool :=
+  b == 34 || b == 92 || b == 47 || b == 98 || b == 102 || b == 110 || b == 114 || b == 116
+
+/-- Static vocabulary classification of a token starting from `Frame::StringBody { escaped: false }`
+    (`#968`, clean-room adaptation inspired by `XGrammar PR #1065`). -/
+inductive StringBodyClass968 where
+  | invalidPreClose
+  | stayInString (endEscaped : Bool)
+  | closeWithSuffix (suffix : List UInt8)
+  deriving DecidableEq, Repr
+
+/-- Single-pass scanner mirroring `Frame::StringBody` byte transitions (`grammar.rs:1214-1230`). -/
+def classifyStringBodyAux968 : Bool → List UInt8 → StringBodyClass968
+  | esc, [] => .stayInString esc
+  | true, b :: rest =>
+    if isValidJsonEscapeByte968 b then
+      classifyStringBodyAux968 false rest
+    else
+      .invalidPreClose
+  | false, b :: rest =>
+    if b == 34 then
+      .closeWithSuffix rest
+    else if b == 92 then
+      classifyStringBodyAux968 true rest
+    else if 32 ≤ b.toNat then
+      classifyStringBodyAux968 false rest
+    else
+      .invalidPreClose
+
+/-- Top-level static classifier for non-empty tokens from `Frame::StringBody { escaped: false }`. -/
+def classifyStringBodyToken968 : List UInt8 → StringBodyClass968
+  | [] => .invalidPreClose
+  | b :: rest => classifyStringBodyAux968 false (b :: rest)
+
+/-- Reference byte-by-byte acceptance of `bytes` from `Frame::StringBody { escaped }` whose
+    post-closing-quote parent state accepts byte suffixes according to `accParent` (`#968`). -/
+def stringBodyRefAcceptAux968 (accParent : List UInt8 → Bool) : Bool → List UInt8 → Bool
+  | _, [] => true
+  | true, b :: rest =>
+    if isValidJsonEscapeByte968 b then
+      stringBodyRefAcceptAux968 accParent false rest
+    else
+      false
+  | false, b :: rest =>
+    if b == 34 then
+      match rest with
+      | [] => true
+      | _ => accParent rest
+    else if b == 92 then
+      stringBodyRefAcceptAux968 accParent true rest
+    else if 32 ≤ b.toNat then
+      stringBodyRefAcceptAux968 accParent false rest
+    else
+      false
+
+def stringBodyRefAccept968 (accParent : List UInt8 → Bool) : List UInt8 → Bool
+  | [] => false
+  | b :: rest => stringBodyRefAcceptAux968 accParent false (b :: rest)
+
+/-- Indexed acceptance using pre-classified `StringBodyClass968` + sound first-byte filter
+    `parentAllowed` (`parent.allowed_bytes()`) on non-empty post-quote suffixes (`#968`). -/
+def stringBodyGroupedAccept968
+    (parentAllowed : UInt8 → Bool) (accParent : List UInt8 → Bool) (bytes : List UInt8) : Bool :=
+  match classifyStringBodyToken968 bytes with
+  | .invalidPreClose => false
+  | .stayInString _ => true
+  | .closeWithSuffix [] => true
+  | .closeWithSuffix (b0 :: tail) => parentAllowed b0 && accParent (b0 :: tail)
+
+private theorem classify_aux_matches_ref_968
+    (parentAllowed : UInt8 → Bool) (accParent : List UInt8 → Bool)
+    (hSound : ∀ b0 tail, accParent (b0 :: tail) = true → parentAllowed b0 = true) :
+    ∀ esc bytes,
+      (match classifyStringBodyAux968 esc bytes with
+       | .invalidPreClose => false
+       | .stayInString _ => true
+       | .closeWithSuffix [] => true
+       | .closeWithSuffix (b0 :: tail) => parentAllowed b0 && accParent (b0 :: tail)) =
+        stringBodyRefAcceptAux968 accParent esc bytes := by
+  intro esc bytes
+  induction bytes generalizing esc with
+  | nil =>
+    simp [classifyStringBodyAux968, stringBodyRefAcceptAux968]
+  | cons b rest ih =>
+    cases esc with
+    | true =>
+      simp only [classifyStringBodyAux968, stringBodyRefAcceptAux968]
+      cases hEsc : isValidJsonEscapeByte968 b
+      · simp
+      · simp only [↓reduceIte]
+        exact ih false
+    | false =>
+      simp only [classifyStringBodyAux968, stringBodyRefAcceptAux968]
+      by_cases hQuote : b == 34
+      · simp only [hQuote, ↓reduceIte]
+        cases rest with
+        | nil => rfl
+        | cons b0 tail =>
+          cases hAcc : accParent (b0 :: tail)
+          · simp [hAcc]
+          · have hPa : parentAllowed b0 = true := hSound b0 tail hAcc
+            simp [hPa, hAcc]
+      · simp only [hQuote, Bool.false_eq_true, ↓reduceIte]
+        by_cases hSlash : b == 92
+        · simp only [hSlash, ↓reduceIte]
+          exact ih true
+        · simp only [hSlash, Bool.false_eq_true, ↓reduceIte]
+          by_cases hGe : 32 ≤ b.toNat
+          · simp only [hGe, ↓reduceIte]
+            exact ih false
+          · simp [hGe]
+
+/-- **Theorem 10a (`string_body_grouped_accept_equiv_968`, Issue #968)**:
+    For every parent state (`accParent`), sound first-byte mask (`parentAllowed`), and token
+    `bytes`, pre-classifying invalid/stay/empty-close tokens and evaluating non-empty post-quote
+    suffixes via `parentAllowed b0 && accParent (b0 :: tail)` is 100% bit-identical to
+    byte-by-byte `StringBody` scanning (`0-ULP`). -/
+theorem string_body_grouped_accept_equiv_968
+    (parentAllowed : UInt8 → Bool) (accParent : List UInt8 → Bool)
+    (hSound : ∀ b0 tail, accParent (b0 :: tail) = true → parentAllowed b0 = true)
+    (bytes : List UInt8) :
+    stringBodyGroupedAccept968 parentAllowed accParent bytes =
+      stringBodyRefAccept968 accParent bytes := by
+  cases bytes with
+  | nil => rfl
+  | cons b rest =>
+    exact classify_aux_matches_ref_968 parentAllowed accParent hSound false (b :: rest)
+
+/-- **Theorem 10b (`string_body_post_quote_suffix_state_equiv_968`, Issue #968)**:
+    Any two tokens `bytes₁`, `bytes₂` that validly close an unescaped `StringBody` with the
+    same post-quote suffix `suf` have identical acceptance under every parent state `accParent`,
+    independent of their pre-quote string prefixes; therefore grouping distinct token IDs by
+    post-quote suffix preserves the exact allowed ID set (including duplicate byte IDs,
+    `count_allowed`, and `hUnique`). -/
+theorem string_body_post_quote_suffix_state_equiv_968
+    (parentAllowed : UInt8 → Bool) (accParent : List UInt8 → Bool)
+    (hSound : ∀ b0 tail, accParent (b0 :: tail) = true → parentAllowed b0 = true)
+    (bytes₁ bytes₂ suf : List UInt8)
+    (h1 : classifyStringBodyToken968 bytes₁ = .closeWithSuffix suf)
+    (h2 : classifyStringBodyToken968 bytes₂ = .closeWithSuffix suf) :
+    stringBodyRefAccept968 accParent bytes₁ = stringBodyRefAccept968 accParent bytes₂ := by
+  rw [← string_body_grouped_accept_equiv_968 parentAllowed accParent hSound bytes₁,
+      ← string_body_grouped_accept_equiv_968 parentAllowed accParent hSound bytes₂]
+  unfold stringBodyGroupedAccept968
+  rw [h1, h2]
+
 end LeanSonic.Proofs.GrammarBitset
