@@ -1250,3 +1250,16 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   `any_json_obj_fast_mask_equiv_987`, `any_json_obj_parent_reach_depth_cond_987`) in
   `spec/LeanSonic/Proofs/GrammarBitset.lean` were authored completely from scratch for LeanSonic;
   zero external code was copied.
+
+## Mixed `anyOf` (`StringBody` + `Literal`/`LiteralUnion`) Complement-Filtered CPU Mask (`#1033`)
+
+- **Clean-room inspiration:** *XGrammar* (`arXiv:2411.15100`, `Apache-2.0 License`, accepted/uncertain
+  token partitioning; `#1138` enum/escape boundary reference), *DOMINO* (`arXiv:2403.06988`,
+  token-boundary constrained decoding), *Basalt* (`MIT License`, `#2039` finite-choice mask concepts),
+  *Strata* (`MIT License`, `#3800` speculative row mask concepts), *vLLM* (`Apache-2.0 License`), and
+  *SGLang* (`Apache-2.0 License`). The `union_mixed_unescaped_string_body_and_literals` complement
+  fast path in `crates/leansonic-core/src/grammar.rs` (`F ∨ (¬F ∧ firstAllowed ∧ R) = F ∨ R`, zero
+  extra persistent RAM/VRAM) and the formal proofs (`union_mixed_complement_accept_equiv_1033`,
+  `union_mixed_complement_argmax_equiv_1033`, `union_mixed_premature_close_counterexample_1033`) in
+  `spec/LeanSonic/Proofs/GrammarBitset.lean` were authored completely from scratch for LeanSonic;
+  zero external code was copied.

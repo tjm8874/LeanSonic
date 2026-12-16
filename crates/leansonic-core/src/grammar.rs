@@ -1257,6 +1257,40 @@ impl GrammarState {
         Some((branches.as_slice(), prefix))
     }
 
+    /// If `self` is a normalized, non-accepting top-level `Frame::Union(branches)` containing
+    /// **exactly one** unescaped `Frame::StringBody { escaped: false }` branch (`free_idx`) and
+    /// **one or more** remaining branches whose active top frame is `Frame::Literal` or
+    /// `Frame::LiteralUnion`, returns `Some((free_idx, branches))` (`#1033`).
+    #[inline]
+    pub fn union_mixed_unescaped_string_body_and_literals(
+        &self,
+    ) -> Option<(usize, &[GrammarState])> {
+        if self.is_accepting() {
+            return None;
+        }
+        let [Frame::Union(branches)] = self.stack.as_slice() else {
+            return None;
+        };
+        if branches.len() < 2 {
+            return None;
+        }
+        let mut free_idx: Option<usize> = None;
+        for (i, br) in branches.iter().enumerate() {
+            if br.is_unescaped_string_body() {
+                if free_idx.is_some() {
+                    return None;
+                }
+                free_idx = Some(i);
+            } else if !matches!(
+                br.stack.last(),
+                Some(Frame::Literal { .. } | Frame::LiteralUnion { .. })
+            ) {
+                return None;
+            }
+        }
+        Some((free_idx?, branches.as_slice()))
+    }
+
     /// Returns the `#987` pre-classification mode (`0` = outside string, `1` = inside unescaped
     /// string, `2` = inside string immediately after `\`) when the active top frame is
     /// `Frame::AnyJsonObj { depth >= 1, .. }`.
@@ -2152,6 +2186,9 @@ pub struct CompiledGrammar {
     /// `1` = direct prefix comparison only Arm B, `2` = default direct prefix + existing
     /// `SecondByteBucket` index Arm C (`0 B` extra memory).
     union_multi_byte_literal_mode_1018: u8,
+    /// `#1033` `Union` mixed 1 unescaped `StringBody` + 1+ `Literal`/`LiteralUnion` complement
+    /// re-evaluation toggle (`true` = default complement fast path, `false` = legacy general scan).
+    union_mixed_string_body_enabled_1033: bool,
     /// Pre-classified 3-mode allow masks for `Frame::AnyJsonObj { depth >= 1 }` (`#987`).
     any_json_obj_always_masks: Arc<[AllowBitset; 3]>,
     /// Per-mode exception token IDs requiring `(depth, parent)` re-evaluation (`#987`).
@@ -2210,6 +2247,7 @@ impl CompiledGrammar {
             union_string_body_mode_988: 2,
             union_one_byte_literal_mode_1002: 2,
             union_multi_byte_literal_mode_1018: 2,
+            union_mixed_string_body_enabled_1033: true,
             any_json_obj_always_masks: Arc::clone(&vocab.any_json_obj_always_masks),
             any_json_obj_recheck_tids: Arc::clone(&vocab.any_json_obj_recheck_tids),
             any_json_obj_fast_enabled_987: true,
@@ -2267,6 +2305,7 @@ impl CompiledGrammar {
             union_string_body_mode_988: self.union_string_body_mode_988,
             union_one_byte_literal_mode_1002: self.union_one_byte_literal_mode_1002,
             union_multi_byte_literal_mode_1018: self.union_multi_byte_literal_mode_1018,
+            union_mixed_string_body_enabled_1033: self.union_mixed_string_body_enabled_1033,
             any_json_obj_always_masks: Arc::clone(&self.any_json_obj_always_masks),
             any_json_obj_recheck_tids: Arc::clone(&self.any_json_obj_recheck_tids),
             any_json_obj_fast_enabled_987: self.any_json_obj_fast_enabled_987,
@@ -2334,6 +2373,12 @@ impl CompiledGrammar {
     /// + existing `SecondByteBucket` index Arm C).
     pub fn set_union_multi_byte_literal_mode_1018(&mut self, mode: u8) {
         self.union_multi_byte_literal_mode_1018 = mode.min(2);
+    }
+
+    /// Toggle `#1033` mixed `Union` (1 unescaped `StringBody` + `Literal`/`LiteralUnion`)
+    /// complement-filtered mask fast path (`true` = fast path, `false` = legacy scan).
+    pub fn set_union_mixed_string_body_enabled_1033(&mut self, enabled: bool) {
+        self.union_mixed_string_body_enabled_1033 = enabled;
     }
 
     /// Shared `#1018` enumerator for a normalized, non-accepting `Frame::Union(branches)` whose
@@ -2919,6 +2964,59 @@ impl CompiledGrammar {
                                 bs.allow(tid as usize);
                             }
                         }
+                    }
+                }
+            }
+            bs
+        } else if let Some((free_idx, branches)) = self
+            .union_mixed_string_body_enabled_1033
+            .then(|| state.union_mixed_unescaped_string_body_and_literals())
+            .flatten()
+        {
+            // Issue #1033 (`union_mixed_complement_accept_equiv_1033`):
+            // Normalized non-accepting `Frame::Union` with exactly 1 unescaped `StringBody` branch
+            // and 1+ `Literal`/`LiteralUnion` branches: compute free-text mask `F` via `#968`
+            // `build_unescaped_string_body_mask_c`, then re-evaluate ONLY `!F` non-padding non-empty
+            // token IDs whose first byte is in `OR(rem.allowed_bytes())` via `can_accept_bytes`.
+            let mut bs = self.build_unescaped_string_body_mask_c(&branches[free_idx]);
+            let mut rem_allowed = [0u64; 4];
+            for (bi, br) in branches.iter().enumerate() {
+                if bi != free_idx {
+                    let bm = br.allowed_bytes();
+                    for k in 0..4 {
+                        rem_allowed[k] |= bm[k];
+                    }
+                }
+            }
+            let n_words = bs.words.len();
+            let tail_rem = n_vocab & 31;
+            let tail_mask = if tail_rem == 0 {
+                u32::MAX
+            } else {
+                (1u32 << tail_rem) - 1
+            };
+            for wi in 0..n_words {
+                let mut neg = !bs.words[wi];
+                if wi + 1 == n_words {
+                    neg &= tail_mask;
+                }
+                while neg != 0 {
+                    let bit = neg.trailing_zeros() as usize;
+                    neg &= neg - 1;
+                    let tid = (wi << 5) + bit;
+                    let bytes = &self.vocab_bytes[tid];
+                    let Some(&b0) = bytes.first() else {
+                        continue;
+                    };
+                    if ((rem_allowed[(b0 >> 6) as usize] >> (b0 & 63)) & 1) == 0 {
+                        continue;
+                    }
+                    if branches
+                        .iter()
+                        .enumerate()
+                        .any(|(bi, br)| bi != free_idx && br.can_accept_bytes(bytes))
+                    {
+                        bs.allow(tid);
                     }
                 }
             }
@@ -5424,5 +5522,198 @@ mod tests {
             .advance_bytes(b"{\"")
             .unwrap();
         verify_multi(&st_diff, None, "diff_key_control");
+    }
+
+    #[test]
+    fn union_mixed_string_body_complement_0ulp_1033() {
+        let make_schema = |reversed: bool, extra_branches: usize| -> JsonSchema {
+            let mut branches = Vec::new();
+            let free = r#"{"type":"object","properties":{"mode":{"type":"string"}},"required":["mode"],"additionalProperties":false}"#.to_string();
+            let sea_air = r#"{"type":"object","properties":{"mode":{"enum":["SEA","AIR"]},"port":{"type":"string"}},"required":["mode","port"],"additionalProperties":false}"#.to_string();
+            if reversed {
+                branches.push(sea_air);
+                branches.push(free);
+            } else {
+                branches.push(free);
+                branches.push(sea_air);
+            }
+            let extra_specs = [
+                ("RAIL", "station"),
+                ("ROAD", "depot"),
+                ("PIPE", "valve"),
+                ("DRONE", "pad"),
+                ("BARGE", "dock"),
+                ("COURIER", "hub"),
+            ];
+            for (tag, key) in extra_specs.iter().take(extra_branches) {
+                branches.push(format!(
+                    r#"{{"type":"object","properties":{{"mode":{{"enum":["{tag}"]}},"{key}":{{"type":"string"}}}},"required":["mode","{key}"],"additionalProperties":false}}"#
+                ));
+            }
+            JsonSchema::from_json_str(&format!(r#"{{"anyOf":[{}]}}"#, branches.join(","))).unwrap()
+        };
+
+        // Rich synthetic vocab exercising:
+        // - empty & EOS tokens, control bytes (<0x20),
+        // - duplicate token IDs with identical bytes,
+        // - quote-crossing tokens (`SEA",`, `AIR",`, `X",`, `",`, `"}`, `SEA"}`, `SEA", "port": "`),
+        // - escape sequences (`\n`, `\"`, `\x`, `\\"`),
+        // - tail word padding (`n_vocab % 32 != 0`).
+        let vocab: Vec<Vec<u8>> = vec![
+            b"".to_vec(),                        // 0: empty (EOS)
+            b"S".to_vec(),                       // 1
+            b"SE".to_vec(),                      // 2
+            b"SEA".to_vec(),                     // 3
+            b"SEA\"".to_vec(),                   // 4
+            b"SEA\",".to_vec(), // 5: rejected by free-text (`}`), accepted by enum!
+            b"SEA\",".to_vec(), // 6: duplicate ID of #5
+            b"SEA\"}".to_vec(), // 7: accepted by free-text, rejected by enum
+            b"SEA\", \"port\": \"".to_vec(), // 8: crossing into enum's next key
+            b"AIR\",".to_vec(), // 9: accepted by enum only
+            b"X\",".to_vec(),   // 10: counterexample — rejected by BOTH free-text & enum!
+            b"X\"}".to_vec(),   // 11: accepted by free-text only
+            b"\",".to_vec(),    // 12: accepted after SEA/AIR by enum only
+            b"\"}".to_vec(),    // 13: accepted by free-text only
+            b"\"".to_vec(),     // 14
+            b"\\n".to_vec(),    // 15: valid escape in free-text
+            b"\\\"".to_vec(),   // 16: escaped quote
+            b"\\x".to_vec(),    // 17: invalid escape
+            b"\\\\\"".to_vec(), // 18: escaped backslash then closing quote
+            b"\\\\\",".to_vec(), // 19: rejected by both
+            b"\\\\\"}".to_vec(), // 20: accepted by free-text
+            b"\x01".to_vec(),   // 21: control byte
+            b"A".to_vec(),      // 22
+            b"AI".to_vec(),     // 23
+            b"AIR".to_vec(),    // 24
+            b"R".to_vec(),      // 25
+            b"RAIL\",".to_vec(), // 26: 3rd+ branch enum crossing
+            b"RAIL\", \"station\": \"".to_vec(), // 27
+            b"hello".to_vec(),  // 28
+            b"hello\"}".to_vec(), // 29
+            b"hello\",".to_vec(), // 30
+            b"E".to_vec(),      // 31
+            b"EA\",".to_vec(),  // 32: word 1 bit 0 (tests multi-word & non-32-aligned tail!)
+            b"EA\"}".to_vec(),  // 33: word 1 bit 1
+            b"A\",".to_vec(),   // 34: word 1 bit 2 (accepted after "SE" by enum only!)
+            b"IR\",".to_vec(),  // 35: word 1 bit 3 (accepted after "A" by enum only!)
+        ];
+        assert_ne!(vocab.len() % 32, 0);
+        let shared = SharedGrammarVocab::from_vocab_bytes(vocab.clone());
+
+        let assert_exact_parity = |state: &GrammarState, expect_trigger: bool, tag: &str| {
+            assert_eq!(
+                state
+                    .union_mixed_unescaped_string_body_and_literals()
+                    .is_some(),
+                expect_trigger,
+                "{tag}: unexpected trigger status"
+            );
+            let mut cg_ref =
+                CompiledGrammar::with_shared_vocab(state.clone(), &shared, vec![0], 32);
+            cg_ref.set_union_mixed_string_body_enabled_1033(false);
+            let mut cg_fast =
+                CompiledGrammar::with_shared_vocab(state.clone(), &shared, vec![0], 32);
+            cg_fast.set_union_mixed_string_body_enabled_1033(true);
+
+            let bs_ref = cg_ref.allow_bitset_for_state(state, false).clone();
+            let bs_fast = cg_fast.allow_bitset_for_state(state, false).clone();
+            assert_eq!(
+                bs_fast.as_u32_slice(),
+                bs_ref.as_u32_slice(),
+                "{tag}: bitset words mismatch"
+            );
+            assert_eq!(
+                bs_fast.count_allowed(),
+                bs_ref.count_allowed(),
+                "{tag}: count_allowed mismatch"
+            );
+            assert_eq!(
+                cg_fast.unique_allowed_token_in_state(state, false),
+                cg_ref.unique_allowed_token_in_state(state, false),
+                "{tag}: hUnique mismatch"
+            );
+            // Independent brute-force `advance_bytes` oracle over every non-empty token
+            for (tid, bytes) in vocab.iter().enumerate() {
+                let oracle_ok = if bytes.is_empty() {
+                    state.is_accepting() && tid == 0
+                } else {
+                    state.advance_bytes(bytes).is_some()
+                };
+                assert_eq!(
+                    bs_fast.is_allowed(tid),
+                    oracle_ok,
+                    "{tag}: tid={tid} ({:?}) oracle mismatch",
+                    String::from_utf8_lossy(bytes)
+                );
+            }
+        };
+
+        for reversed in [false, true] {
+            for extra in [0usize, 2, 6] {
+                let root = GrammarState::from_json_schema(make_schema(reversed, extra));
+                for (suffix, expect_trig) in [
+                    (b"{\"mode\": \"".as_slice(), true),
+                    (b"{\"mode\": \"S".as_slice(), true),
+                    (b"{\"mode\": \"SE".as_slice(), true),
+                    (b"{\"mode\": \"SEA".as_slice(), true),
+                    (b"{\"mode\": \"A".as_slice(), true),
+                    // After `\` we enter escaped StringBody -> must NOT trigger #1033
+                    (b"{\"mode\": \"\\".as_slice(), false),
+                    // After `X`, enum branch is pruned -> single StringBody, not Union
+                    (b"{\"mode\": \"X".as_slice(), false),
+                ] {
+                    let st = root.advance_bytes(suffix).unwrap();
+                    assert_exact_parity(
+                        &st,
+                        expect_trig,
+                        &format!(
+                            "rev={reversed}_extra={extra}_{}",
+                            String::from_utf8_lossy(suffix)
+                        ),
+                    );
+                }
+
+                // Explicit counterexample checks + state transition preservation (enum branch NOT dropped!):
+                let st_empty = root.advance_bytes(b"{\"mode\": \"").unwrap();
+                let mut cg =
+                    CompiledGrammar::with_shared_vocab(st_empty.clone(), &shared, vec![0], 32);
+                cg.set_union_mixed_string_body_enabled_1033(true);
+                let bs_empty = cg.allow_bitset().clone();
+                assert!(bs_empty.is_allowed(5), "SEA\", must be allowed");
+                assert!(bs_empty.is_allowed(6), "duplicate SEA\", must be allowed");
+                assert!(!bs_empty.is_allowed(10), "X\", must be rejected");
+
+                // Speculative rollback / resume: advance into SEA (tid 3), reject X", (tid 10), then accept ", (tid 12)
+                let snap = cg.state().clone();
+                assert!(cg.advance_token(3)); // "SEA"
+                let bs_sea = cg.allow_bitset().clone();
+                assert!(bs_sea.is_allowed(12), "\", must be allowed after SEA");
+                assert!(!bs_sea.is_allowed(10), "X\", must be rejected after SEA");
+                assert!(!cg.advance_token(10)); // "X\"," rejected without corrupting state
+                assert!(cg.advance_token(12)); // "\","
+                assert!(cg
+                    .state()
+                    .advance_bytes(b" \"port\": \"NRT\"}")
+                    .expect("enum tail")
+                    .is_accepting());
+                // Rollback to snap and take free-text branch instead ("hello\"}" = tid 29)
+                let mut cg_rb = CompiledGrammar::with_shared_vocab(snap, &shared, vec![0], 32);
+                assert!(cg_rb.advance_token(29));
+                assert!(cg_rb.is_accepting());
+            }
+        }
+
+        // Non-trigger control: 2 unescaped StringBody branches (handled by #988, NOT #1033)
+        let s_two_free = JsonSchema::from_json_str(
+            r#"{"anyOf":[
+                {"type":"object","properties":{"mode":{"type":"string"}},"required":["mode"],"additionalProperties":false},
+                {"type":"object","properties":{"mode":{"type":"string"},"port":{"type":"string"}},"required":["mode","port"],"additionalProperties":false}
+            ]}"#,
+        )
+        .unwrap();
+        let st_two_free = GrammarState::from_json_schema(s_two_free)
+            .advance_bytes(b"{\"mode\": \"")
+            .unwrap();
+        assert_exact_parity(&st_two_free, false, "two_free_988_control");
     }
 }
