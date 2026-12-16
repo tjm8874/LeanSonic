@@ -162,11 +162,17 @@ impl SseProtocolGuard {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenAiPromptTokensDetails {
+    pub cached_tokens: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenAiUsage {
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
     pub total_tokens: usize,
+    pub prompt_tokens_details: Option<OpenAiPromptTokensDetails>,
 }
 
 impl OpenAiUsage {
@@ -175,6 +181,58 @@ impl OpenAiUsage {
             prompt_tokens,
             completion_tokens,
             total_tokens: prompt_tokens + completion_tokens,
+            prompt_tokens_details: None,
+        }
+    }
+
+    /// Constructs OpenAI `usage` with verified `prompt_tokens_details.cached_tokens` (`#1031`).
+    /// Enforces `0 <= cached_tokens <= prompt_tokens` and `total_tokens = prompt_tokens + completion_tokens`.
+    pub fn with_cached_tokens(
+        prompt_tokens: usize,
+        completion_tokens: usize,
+        cached_tokens: usize,
+    ) -> Self {
+        let clamped_cached = cached_tokens.min(prompt_tokens);
+        Self {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens: prompt_tokens + completion_tokens,
+            prompt_tokens_details: Some(OpenAiPromptTokensDetails {
+                cached_tokens: clamped_cached,
+            }),
+        }
+    }
+
+    /// Fail-closed Lean 4 SSOT finalizer for actually skipped prompt tokens (`#1031`):
+    /// returns `reuse_len` iff `slot_pos == reuse_len && reuse_len <= prompt_len`, else `0`.
+    #[inline]
+    pub const fn finalize_cached_prompt_tokens(
+        prompt_len: usize,
+        reuse_len: usize,
+        slot_pos: usize,
+    ) -> usize {
+        crate::generated_low_ir::serving_finalize_cached_tokens_1031_ir(
+            prompt_len as u64,
+            reuse_len as u64,
+            slot_pos as u64,
+        ) as usize
+    }
+
+    /// Formats the JSON object for the OpenAI `"usage"` field (shared by non-streaming JSON
+    /// and `stream_options.include_usage=true` SSE frames so both stay byte-identical; `#1031`).
+    pub fn to_json_object(&self) -> String {
+        match self.prompt_tokens_details {
+            Some(details) => format!(
+                "{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}}}}",
+                self.prompt_tokens,
+                self.completion_tokens,
+                self.total_tokens,
+                details.cached_tokens
+            ),
+            None => format!(
+                "{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}",
+                self.prompt_tokens, self.completion_tokens, self.total_tokens
+            ),
         }
     }
 }

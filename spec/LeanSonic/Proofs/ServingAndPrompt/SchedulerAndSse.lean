@@ -5,6 +5,7 @@
 
 import LeanSonic.Axioms
 import LeanSonic.Proofs.Inkling2Mini
+import LeanSonic.Core.LowRustIR
 
 namespace LeanSonic.Proofs
 
@@ -1192,5 +1193,70 @@ theorem prepared_prompt_ids_single_encode_and_ctx_bound_752
   refine ⟨by simp, ?_⟩
   intro hOver
   simp [Nat.not_le.mpr hOver]
+
+/-! ## 24. Verified Prompt Cached-Token Accounting (`usage.prompt_tokens_details.cached_tokens`, #1031) -/
+
+/-- Fail-closed finalization of actually skipped prompt tokens (`#1031`):
+    reports `reuseLen` ONLY when the GPU slot position matches `reuseLen` (`slotPos = reuseLen`)
+    and `reuseLen ≤ promptLen` after any respelling / length re-validation; otherwise `0`. -/
+def finalizeCachedTokens1031 (promptLen reuseLen slotPos : Nat) : Nat :=
+  if slotPos = reuseLen ∧ reuseLen ≤ promptLen then reuseLen else 0
+
+/-- **Theorem (`cached_prompt_tokens_invariants_1031`, Issue #1031)**:
+    1. Always bounded: `finalizeCachedTokens1031 promptLen reuseLen slotPos ≤ promptLen`.
+    2. Exact accounting partition: `cached + (promptLen - cached) = promptLen`.
+    3. Fail-closed on slot-position mismatch (`slotPos ≠ reuseLen → 0`) and overflow
+       (`promptLen < reuseLen → 0`).
+    4. Cold-prefill identity (`reuseLen = 0 → 0`) and verified-reuse identity
+       (`slotPos = reuseLen ∧ reuseLen ≤ promptLen → reuseLen`). -/
+theorem cached_prompt_tokens_invariants_1031 (promptLen reuseLen slotPos : Nat) :
+    let cached := finalizeCachedTokens1031 promptLen reuseLen slotPos
+    cached ≤ promptLen ∧
+    cached + (promptLen - cached) = promptLen ∧
+    (slotPos ≠ reuseLen → cached = 0) ∧
+    (promptLen < reuseLen → cached = 0) ∧
+    finalizeCachedTokens1031 promptLen 0 slotPos = 0 ∧
+    (slotPos = reuseLen ∧ reuseLen ≤ promptLen → cached = reuseLen) := by
+  dsimp only [finalizeCachedTokens1031]
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  · split <;> omega
+  · split <;> omega
+  · intro hNe; split
+    · next h => exact False.elim (hNe h.1)
+    · rfl
+  · intro hGt; split
+    · next h => omega
+    · rfl
+  · split <;> omega
+  · intro hOk; simp [hOk]
+
+def irServingFinalizeCachedTokens1031Expr : LeanSonic.Core.LowRustIR.U64Expr :=
+  .ite (.and (.eq (.var "slot_pos") (.var "reuse_len")) (.le (.var "reuse_len") (.var "prompt_len")))
+    (.var "reuse_len")
+    (.lit 0)
+
+def irServingFinalizeCachedTokens1031Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "serving_finalize_cached_tokens_1031_ir"
+    doc := "Exact #1031 fail-closed cached_tokens finalizer: returns reuse_len iff slot_pos == reuse_len && reuse_len <= prompt_len, else 0."
+    params := [("prompt_len", .u64), ("reuse_len", .u64), ("slot_pos", .u64)]
+    body := .retU64 irServingFinalizeCachedTokens1031Expr }
+
+def servingCachedTokens1031Fns : List LeanSonic.Core.LowRustIR.FnDecl :=
+  [ irServingFinalizeCachedTokens1031Fn ]
+
+theorem ir_serving_finalize_cached_tokens_1031_exact (promptLen reuseLen slotPos : Nat) :
+    let env : LeanSonic.Core.LowRustIR.Env :=
+      { u64Val := fun s =>
+          match s with
+          | "prompt_len" => promptLen
+          | "reuse_len" => reuseLen
+          | "slot_pos" => slotPos
+          | _ => 0
+        boolVal := fun _ => false }
+    LeanSonic.Core.LowRustIR.evalU64 env irServingFinalizeCachedTokens1031Expr =
+      finalizeCachedTokens1031 promptLen reuseLen slotPos := by
+  simp [irServingFinalizeCachedTokens1031Expr, finalizeCachedTokens1031,
+    LeanSonic.Core.HardwareAxioms.u64MaxNat, LeanSonic.Core.LowRustIR.evalU64,
+    LeanSonic.Core.LowRustIR.evalBool]
 
 end LeanSonic.Proofs

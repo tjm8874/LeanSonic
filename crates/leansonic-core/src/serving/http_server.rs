@@ -143,12 +143,10 @@ pub(crate) fn build_terminal_sse_burst(
         } else {
             "text_completion"
         };
+        let usage_json = out.usage.to_json_object();
         burst.push_str(&format!(
-            "data: {{\"id\":\"{req_id}\",\"object\":\"{obj}\",\"created\":{created},\"model\":\"{}\",\"choices\":[],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}\n\n",
-            out.model,
-            out.usage.prompt_tokens,
-            out.usage.completion_tokens,
-            out.usage.total_tokens
+            "data: {{\"id\":\"{req_id}\",\"object\":\"{obj}\",\"created\":{created},\"model\":\"{}\",\"choices\":[],\"usage\":{usage_json}}}\n\n",
+            out.model
         ));
     }
 
@@ -756,25 +754,20 @@ fn handle_http_connection(
                     )
                 };
                 let fin_str = out.finish_reason.as_openai_str();
+                let usage_json = out.usage.to_json_object();
                 let resp = if is_chat {
                     format!(
                         "{{\"id\":\"{req_id}\",\"object\":\"chat.completion\",\"created\":{created},\"model\":\"{}\",\
                          \"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{escaped_text}\"{reasoning_kv}{tool_calls_kv}}},\"finish_reason\":\"{fin_str}\"}}],\
-                         \"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
-                        out.model,
-                        out.usage.prompt_tokens,
-                        out.usage.completion_tokens,
-                        out.usage.total_tokens
+                         \"usage\":{usage_json}}}",
+                        out.model
                     )
                 } else {
                     format!(
                         "{{\"id\":\"{req_id}\",\"object\":\"text_completion\",\"created\":{created},\"model\":\"{}\",\
                          \"choices\":[{{\"index\":0,\"text\":\"{escaped_text}\",\"finish_reason\":\"{fin_str}\"}}],\
-                         \"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
-                        out.model,
-                        out.usage.prompt_tokens,
-                        out.usage.completion_tokens,
-                        out.usage.total_tokens
+                         \"usage\":{usage_json}}}",
+                        out.model
                     )
                 };
                 write_json_response(&mut stream, "200 OK", &resp);
@@ -1991,6 +1984,222 @@ mod salt_http_tests {
                 ("verbose".to_string(), "true".to_string()),
             ],
             "client-edited tool call arguments must fail closed to canonical rendering"
+        );
+
+        shutdown.store(true, Ordering::Release);
+        let _ = TcpStream::connect(addr);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn cached_tokens_usage_json_sse_parity_omission_and_concurrency_1031() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        // 1. Unit checks on `OpenAiUsage` invariants & Lean 4 SSOT finalizer
+        let u_none = OpenAiUsage::new(1427, 3);
+        assert_eq!(u_none.prompt_tokens_details, None);
+        assert_eq!(
+            u_none.to_json_object(),
+            "{\"prompt_tokens\":1427,\"completion_tokens\":3,\"total_tokens\":1430}"
+        );
+        let u_cold = OpenAiUsage::with_cached_tokens(1427, 3, 0);
+        assert_eq!(
+            u_cold.to_json_object(),
+            "{\"prompt_tokens\":1427,\"completion_tokens\":3,\"total_tokens\":1430,\"prompt_tokens_details\":{\"cached_tokens\":0}}"
+        );
+        let u_warm = OpenAiUsage::with_cached_tokens(1429, 3, 1403);
+        assert_eq!(
+            u_warm.to_json_object(),
+            "{\"prompt_tokens\":1429,\"completion_tokens\":3,\"total_tokens\":1432,\"prompt_tokens_details\":{\"cached_tokens\":1403}}"
+        );
+        // Clamp safety: cached_tokens never exceeds prompt_tokens
+        let u_clamped = OpenAiUsage::with_cached_tokens(100, 5, 999);
+        assert_eq!(u_clamped.prompt_tokens_details.unwrap().cached_tokens, 100);
+        assert_eq!(u_clamped.total_tokens, 105);
+
+        // Lean 4 SSOT fail-closed finalizer: mismatch or overflow -> 0
+        assert_eq!(
+            OpenAiUsage::finalize_cached_prompt_tokens(1429, 1403, 1403),
+            1403
+        );
+        assert_eq!(
+            OpenAiUsage::finalize_cached_prompt_tokens(1429, 1403, 1402),
+            0
+        );
+        assert_eq!(
+            OpenAiUsage::finalize_cached_prompt_tokens(1400, 1403, 1403),
+            0
+        );
+        assert_eq!(OpenAiUsage::finalize_cached_prompt_tokens(1429, 0, 0), 0);
+
+        // 2. Live HTTP server test: non-stream JSON == SSE (include_usage=true),
+        //    SSE (include_usage=false) omits usage frame & preserves order,
+        //    unsupported backend omits `prompt_tokens_details`, and concurrent requests
+        //    never cross-contaminate `cached_tokens`.
+        struct MockCachedBackend;
+        impl ServingBackend for MockCachedBackend {
+            fn backend_label(&self) -> String {
+                "cached-tokens-1031".to_string()
+            }
+            fn model_ids(&self) -> Vec<String> {
+                vec!["qwen4-35b-a3b".to_string()]
+            }
+            fn generate(
+                &self,
+                _req: &GenerationRequest,
+                _slot_id: usize,
+                _on_delta: &mut dyn FnMut(&str),
+            ) -> Result<GenerationOutput, String> {
+                unreachable!()
+            }
+            fn generate_prepared_stream_cancellable(
+                &self,
+                req: &GenerationRequest,
+                _slot_id: usize,
+                _cancel: Arc<AtomicBool>,
+                _prepared_prompt_ids: Option<Vec<u32>>,
+                on_event: &mut dyn FnMut(StreamDelta<'_>),
+            ) -> Result<GenerationOutput, String> {
+                // Simulate distinct latencies to stress concurrent request isolation
+                if req.prompt.contains("SESSION_A") {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                on_event(StreamDelta::Visible("193"));
+                let usage = if req.prompt.contains("UNSUPPORTED_BACKEND") {
+                    OpenAiUsage::new(100, 3)
+                } else if req.prompt.contains("SESSION_A") {
+                    OpenAiUsage::with_cached_tokens(1429, 3, 1403)
+                } else if req.prompt.contains("SESSION_B") {
+                    OpenAiUsage::with_cached_tokens(512, 3, 256)
+                } else {
+                    OpenAiUsage::with_cached_tokens(1400, 3, 0)
+                };
+                Ok(GenerationOutput {
+                    model: "qwen4-35b-a3b".to_string(),
+                    text: "193".to_string(),
+                    reasoning_content: String::new(),
+                    token_ids: vec![193],
+                    step_logit_bits: Vec::new(),
+                    prefill_chunks_executed: 1,
+                    finish_reason: FinishReason::Stop,
+                    usage,
+                    elapsed_ms: 1.0,
+                })
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+        let addr = listener.local_addr().unwrap();
+        let backend: Arc<dyn ServingBackend> = Arc::new(MockCachedBackend);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let sh_srv = Arc::clone(&shutdown);
+        let handle = std::thread::spawn(move || {
+            let _ = serve_openai_http_with_listener_and_backend(
+                listener,
+                "qwen4-35b-a3b".to_string(),
+                backend,
+                sh_srv,
+            );
+        });
+
+        let post_json = |path: &str, body: &str| -> String {
+            let mut s = TcpStream::connect(addr).expect("connect");
+            let req = format!(
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            resp
+        };
+
+        // 2a. Non-streaming JSON vs SSE (include_usage=true) parity on warm, cold, and unsupported
+        let expected_usage_warm =
+            "\"usage\":{\"prompt_tokens\":1429,\"completion_tokens\":3,\"total_tokens\":1432,\"prompt_tokens_details\":{\"cached_tokens\":1403}}";
+        let expected_usage_cold =
+            "\"usage\":{\"prompt_tokens\":1400,\"completion_tokens\":3,\"total_tokens\":1403,\"prompt_tokens_details\":{\"cached_tokens\":0}}";
+        let expected_usage_unsup =
+            "\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":3,\"total_tokens\":103}";
+
+        for (tag, expected_usage) in [
+            ("SESSION_A", expected_usage_warm),
+            ("COLD_TURN", expected_usage_cold),
+            ("UNSUPPORTED_BACKEND", expected_usage_unsup),
+        ] {
+            let body_json = format!(
+                "{{\"model\":\"qwen4-35b-a3b\",\"messages\":[{{\"role\":\"user\",\"content\":\"{tag}\"}}],\"max_tokens\":8,\"stream\":false}}"
+            );
+            let resp_json = post_json("/v1/chat/completions", &body_json);
+            assert!(resp_json.starts_with("HTTP/1.1 200 OK"), "{resp_json}");
+            assert!(
+                resp_json.contains(expected_usage),
+                "{tag} JSON missing expected usage {expected_usage}: {resp_json}"
+            );
+
+            let body_sse = format!(
+                "{{\"model\":\"qwen4-35b-a3b\",\"messages\":[{{\"role\":\"user\",\"content\":\"{tag}\"}}],\"max_tokens\":8,\"stream\":true,\"stream_options\":{{\"include_usage\":true}}}}"
+            );
+            let resp_sse = post_json("/v1/chat/completions", &body_sse);
+            assert!(resp_sse.starts_with("HTTP/1.1 200 OK"), "{resp_sse}");
+            assert!(
+                resp_sse.contains(expected_usage),
+                "{tag} SSE include_usage=true missing expected usage {expected_usage}: {resp_sse}"
+            );
+            let pos_fin = resp_sse.find("\"finish_reason\":\"stop\"").unwrap();
+            let pos_usage = resp_sse.find(expected_usage).unwrap();
+            let pos_done = resp_sse.find("data: [DONE]").unwrap();
+            assert!(
+                pos_fin < pos_usage && pos_usage < pos_done,
+                "{tag} SSE frame order violated: {resp_sse}"
+            );
+            if tag == "UNSUPPORTED_BACKEND" {
+                assert!(!resp_json.contains("prompt_tokens_details"));
+                assert!(!resp_sse.contains("prompt_tokens_details"));
+            }
+        }
+
+        // 2b. SSE without include_usage MUST omit usage chunk and keep finish -> [DONE] order
+        let body_sse_no_usage =
+            "{\"model\":\"qwen4-35b-a3b\",\"messages\":[{\"role\":\"user\",\"content\":\"SESSION_A\"}],\"max_tokens\":8,\"stream\":true}";
+        let resp_no_usage = post_json("/v1/chat/completions", body_sse_no_usage);
+        assert!(resp_no_usage.starts_with("HTTP/1.1 200 OK"));
+        assert!(!resp_no_usage.contains("\"usage\""));
+        assert!(!resp_no_usage.contains("prompt_tokens_details"));
+        assert!(
+            resp_no_usage.find("\"finish_reason\":\"stop\"").unwrap()
+                < resp_no_usage.find("data: [DONE]").unwrap()
+        );
+
+        // 2c. Concurrent requests with different cached_tokens MUST NOT mix usage across streams
+        let h_a = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let body = "{\"model\":\"qwen4-35b-a3b\",\"messages\":[{\"role\":\"user\",\"content\":\"SESSION_A\"}],\"max_tokens\":8,\"stream\":true,\"stream_options\":{\"include_usage\":true}}";
+            let req = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            s.write_all(req.as_bytes()).unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            out
+        });
+        let h_b = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let body = "{\"model\":\"qwen4-35b-a3b\",\"messages\":[{\"role\":\"user\",\"content\":\"SESSION_B\"}],\"max_tokens\":8,\"stream\":false}";
+            let req = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            s.write_all(req.as_bytes()).unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            out
+        });
+        let resp_a = h_a.join().unwrap();
+        let resp_b = h_b.join().unwrap();
+        assert!(
+            resp_a.contains("\"cached_tokens\":1403") && !resp_a.contains("\"cached_tokens\":256"),
+            "concurrent stream A leaked B's cached_tokens: {resp_a}"
+        );
+        assert!(
+            resp_b.contains("\"cached_tokens\":256") && !resp_b.contains("\"cached_tokens\":1403"),
+            "concurrent JSON B leaked A's cached_tokens: {resp_b}"
         );
 
         shutdown.store(true, Ordering::Release);
