@@ -6,6 +6,9 @@ on:
     tags: ["v*"]
   pull_request:
     branches: ["main"]
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+  merge_group:
+    branches: ["main"]
 
 permissions:
   contents: read
@@ -24,17 +27,23 @@ jobs:
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_BASE_REF: ${{ github.base_ref }}
           PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          MG_BASE: ${{ github.event.merge_group.base_sha }}
+          MG_HEAD: ${{ github.event.merge_group.head_sha }}
         run: |
           python3 ci/check_immutable_core.py --self-test
           python3 ci/check_supply_chain_pins.py --self-test
           python3 ci/check_supply_chain_pins.py
+          LIVE_BASE="origin/${PR_BASE_REF:-main}"
           if [ -n "$PR_BASE" ] && [ -n "$PR_HEAD" ]; then
             if echo "$PR_LABELS" | grep -q '"human-core-override"'; then
-              python3 ci/check_immutable_core.py --base "$PR_BASE" --head "$PR_HEAD" --human-override
+              python3 ci/check_immutable_core.py --base "$PR_BASE" --head "$PR_HEAD" --live-base "$LIVE_BASE" --human-override
             else
-              python3 ci/check_immutable_core.py --base "$PR_BASE" --head "$PR_HEAD"
+              python3 ci/check_immutable_core.py --base "$PR_BASE" --head "$PR_HEAD" --live-base "$LIVE_BASE"
             fi
+          elif [ -n "$MG_BASE" ] && [ -n "$MG_HEAD" ]; then
+            python3 ci/check_immutable_core.py --base "$MG_BASE" --head "$MG_HEAD" --live-base "$LIVE_BASE"
           fi
 
       - name: Cache Lean 4 elan toolchain

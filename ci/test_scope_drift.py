@@ -270,6 +270,97 @@ def test_extracted_l1_qualified_by_file_and_type_876() -> None:
         ], matched
 
 
+def test_unused_ssot_binding_rejected_and_real_delegation_verified_1015() -> None:
+    """Issue #1015: Unused bindings (`let _cap = FOO_SSOT;`, `let _ = FOO_SSOT;`, bare path stmt)
+    MUST NOT inflate L2 function wiring, while genuine live SSOT usage and verified return/state
+    delegation (`Self::new()` / `*self = Self::new()`) MUST track the callee's real SSOT status."""
+    with tempfile.TemporaryDirectory() as td:
+        repo = Path(td)
+        (repo / "spec" / "LeanSonic").mkdir(parents=True)
+        (repo / "src").mkdir(parents=True)
+        (repo / "spec" / "LeanSonic" / "Emit.lean").write_text(
+            "def FOO_LIMIT_SSOT : Nat := 64\ntheorem foo_limit_ok : FOO_LIMIT_SSOT = 64 := rfl\n",
+            encoding="utf-8",
+        )
+        (repo / "src" / "generated_spec.rs").write_text(
+            "// AUTO-GENERATED from LeanSonic\npub const FOO_LIMIT_SSOT: usize = 64;\n",
+            encoding="utf-8",
+        )
+        cfg = repo / "lean_coverage.toml"
+        cfg.write_text(
+            '[coverage]\n'
+            'spec_dir = "spec"\n'
+            'critical_globs = ["src/generated_*.rs", "src/curve.rs"]\n'
+            'generated_globs = ["src/generated_*.rs"]\n'
+            'exclude_globs = ["target/**"]\n',
+            encoding="utf-8",
+        )
+
+        # Case A: 3 genuinely connected (`new` live use + `default` & `reset` delegating to `new`)
+        #         + 4 adversarial non-connected (unused `_cap`, wildcard `_`, bare path, dead binding + unverified delegate)
+        (repo / "src" / "curve.rs").write_text(
+            "pub struct Curve { pub cap: usize }\n"
+            "impl Default for Curve {\n"
+            "    fn default() -> Self { Self::new() }\n"
+            "}\n"
+            "impl Curve {\n"
+            "    pub fn new() -> Self {\n"
+            "        let cap = crate::generated_spec::FOO_LIMIT_SSOT;\n"
+            "        Self { cap }\n"
+            "    }\n"
+            "    pub fn reset(&mut self) { *self = Self::new(); }\n"
+            "    pub fn plain_helper() -> Self { Self { cap: 7 } }\n"
+            "    pub fn dead_underscore_only() -> usize {\n"
+            "        let _cap = crate::generated_spec::FOO_LIMIT_SSOT;\n"
+            "        7\n"
+            "    }\n"
+            "    pub fn dead_wildcard_only() -> usize {\n"
+            "        let _ = crate::generated_spec::FOO_LIMIT_SSOT;\n"
+            "        7\n"
+            "    }\n"
+            "    pub fn dead_bare_stmt_only() -> usize {\n"
+            "        crate::generated_spec::FOO_LIMIT_SSOT;\n"
+            "        7\n"
+            "    }\n"
+            "    pub fn dead_binding_plus_unverified_delegate() -> Self {\n"
+            "        let _cap = crate::generated_spec::FOO_LIMIT_SSOT;\n"
+            "        Self::plain_helper()\n"
+            "    }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        rc, rep = _run_measure(repo, "--config", str(cfg))
+        assert rc == 0 and rep["status"] == "PASS", rep
+        cf = rep["critical_domain"]["functions"]
+        # Exactly 3 L2 functions (`new`, `default`, `reset`); all 5 others (`plain_helper` + 4 dead-binding decoys) MUST stay unverified!
+        assert cf["total"] == 8, cf
+        assert cf["l2_ssot_wired"] == 3, cf
+        assert cf["unverified"] == 5, cf
+
+        # Case B: Break `new()` so it no longer uses `FOO_LIMIT_SSOT` (even with a dead `_cap` left in `default()`):
+        #         `new`, `default`, and `reset` MUST ALL drop to `unverified` (`l2_ssot_wired == 0`)!
+        (repo / "src" / "curve.rs").write_text(
+            "pub struct Curve { pub cap: usize }\n"
+            "impl Default for Curve {\n"
+            "    fn default() -> Self {\n"
+            "        let _cap = crate::generated_spec::FOO_LIMIT_SSOT;\n"
+            "        Self::new()\n"
+            "    }\n"
+            "}\n"
+            "impl Curve {\n"
+            "    pub fn new() -> Self { Self { cap: 7 } }\n"
+            "    pub fn reset(&mut self) { *self = Self::new(); }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        rc2, rep2 = _run_measure(repo, "--config", str(cfg))
+        assert rc2 == 0 and rep2["status"] == "PASS", rep2
+        cf2 = rep2["critical_domain"]["functions"]
+        assert cf2["total"] == 3, cf2
+        assert cf2["l2_ssot_wired"] == 0, cf2
+        assert cf2["unverified"] == 3, cf2
+
+
 def main() -> int:
     test_clean_and_equivalent_glob_pass()
     test_narrow_critical_globs_fails_ratchet()
@@ -278,7 +369,8 @@ def main() -> int:
     test_equal_count_critical_swap_fails_ratchet()
     test_legacy_baseline_without_scope_fails_closed()
     test_extracted_l1_qualified_by_file_and_type_876()
-    print("[PASS] Scope-drift & qualified-L1 tests: 7/7 scenarios verified (clean, equiv-glob, narrow, exclude, reclassify, swap, legacy fail-closed, #876 qualified L1).")
+    test_unused_ssot_binding_rejected_and_real_delegation_verified_1015()
+    print("[PASS] Scope-drift, qualified-L1 & unused-binding tests: 8/8 scenarios verified (clean, equiv-glob, narrow, exclude, reclassify, swap, legacy fail-closed, #876 qualified L1, #1015 unused-binding/delegation).")
     return 0
 
 
