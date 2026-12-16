@@ -349,6 +349,18 @@ pub fn truncated_distribution(logits: &[f32], cfg: SamplingConfig) -> Vec<(u32, 
             } else {
                 keep.max(1)
             };
+            // Issue #1030: `lower_cum` above certified `keep` (the approximate cutoff). If exact
+            // dyadic evaluation changed the keep count while dropped finite tail candidates remain,
+            // that certificate no longer covers `exact_keep` (`hCert` mismatch), so recompute on
+            // the full vocabulary (`force_all = 1`).
+            if crate::generated_low_ir::sampling_exact_keep_needs_tail_recheck_1030_ir(
+                dropped_tail,
+                exact_keep as u64,
+                keep as u64,
+            ) {
+                force_all = 1;
+                continue;
+            }
             cands.truncate(exact_keep.max(1));
         } else if crate::generated_low_ir::sampling_prefilter_needs_recompute_1020_ir(
             dropped_tail,
@@ -2449,5 +2461,82 @@ mod tests {
         assert_eq!(greedy_res.emitted, res.emitted);
         assert_eq!(greedy_res.accepted_node_idx, res.accepted_node_idx);
         assert_eq!(greedy_res.accepted_drafts, res.accepted_drafts);
+    }
+
+    #[test]
+    fn red_green_1030_exact_keep_shrink_rechecks_dropped_tail_against_oracle() {
+        use crate::generated_low_ir::sampling_exact_keep_needs_tail_recheck_1030_ir;
+
+        let cfg = SamplingConfig {
+            temperature: 1.0,
+            top_p: 0.5,
+            top_k: 0,
+            ..SamplingConfig::default()
+        };
+        let cases: [(&str, f32, usize); 5] = [
+            ("tail -30 (dropped, shrinks 34->33)", -30.0f32, 34),
+            ("tail -25 (dropped, shrinks 34->33)", -25.0f32, 34),
+            ("tail -21 (dropped, shrinks 34->33)", -21.0f32, 34),
+            ("tail -20 (kept, exact 34)", -20.0f32, 34),
+            ("tail -inf (non-finite, exact 33)", f32::NEG_INFINITY, 33),
+        ];
+        for (label, tail, expected_len) in cases {
+            let mut xs = vec![0.0f32];
+            xs.extend([-0.2117f32; 65]);
+            xs.extend([-1.6565689f32, -16.188393f32, tail]);
+            let want = independent_full_nucleus_oracle(&xs, cfg);
+            let got = truncated_distribution(&xs, cfg);
+            assert_eq!(
+                want.len(),
+                expected_len,
+                "{label}: oracle expected {expected_len}"
+            );
+            assert_eq!(
+                got.len(),
+                want.len(),
+                "{label}: got {} candidates vs oracle {}",
+                got.len(),
+                want.len()
+            );
+            for (a, b) in got.iter().zip(want.iter()) {
+                assert_eq!(a.0, b.0, "{label}: token ID mismatch");
+                assert!(
+                    (a.1 - b.1).abs() <= 1e-15,
+                    "{label}: prob mismatch {} vs {}",
+                    a.1,
+                    b.1
+                );
+            }
+            if tail == -21.0f32 {
+                let last = got.last().copied().unwrap();
+                assert_eq!(last.0, 33, "ID 33 must be retained at tail=-21");
+                assert!(
+                    (last.1 - 0.029209209912833423).abs() <= 1e-15,
+                    "ID 33 probability mismatch: {}",
+                    last.1
+                );
+            }
+        }
+
+        // Lean LowRustIR guard boundary & mutant detection:
+        // Without recheck when exact_keep shrinks 34->33 with dropped_tail=1, the filtered-only
+        // distribution drops ID 33 (33 != 34), whereas the Lean guard flags recomputation.
+        assert!(sampling_exact_keep_needs_tail_recheck_1030_ir(1, 33, 34));
+        assert!(!sampling_exact_keep_needs_tail_recheck_1030_ir(1, 34, 34));
+        assert!(!sampling_exact_keep_needs_tail_recheck_1030_ir(0, 33, 34));
+        let mut filtered_only = vec![0.0f32];
+        filtered_only.extend([-0.2117f32; 65]);
+        filtered_only.extend([-1.6565689f32, -16.188393f32]);
+        let mut with_m21 = filtered_only.clone();
+        with_m21.push(-21.0f32);
+        let mutant_no_recheck = truncated_distribution(&filtered_only, cfg);
+        let full_oracle = independent_full_nucleus_oracle(&with_m21, cfg);
+        assert_eq!(mutant_no_recheck.len(), 33);
+        assert_eq!(full_oracle.len(), 34);
+        assert_ne!(
+            mutant_no_recheck.len(),
+            full_oracle.len(),
+            "omitting tail recheck on shrink must be caught against the -21 full oracle"
+        );
     }
 }

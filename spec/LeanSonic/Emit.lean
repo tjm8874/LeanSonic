@@ -1141,7 +1141,8 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.specSamplingRemainingLowRustIr1008Fns ++
         LeanSonic.Proofs.specCurveKLowRustIr1007Fns ++
         LeanSonic.Proofs.specSamplingTopP1013Fns ++
-        LeanSonic.Proofs.specSampling1020And1021Fns))
+        LeanSonic.Proofs.specSampling1020And1021Fns ++
+        LeanSonic.Proofs.specSampling1030Fns))
   IO.FS.writeFile perfLawsJsonPath LeanSonic.Core.PerfBound.emitPerfLawsSsotJson
   IO.println s!"[leansonic-gen] Verified proofs OK -> emitted {rsPath}, {cuhPath}, {cfgRsPath}, {cfgMdPath}, {featRsPath}, {skuRsPath}, {niRsPath}, {archMdPath}, {emitKernelPath}, {lowIrRsPath}, and {perfLawsJsonPath}"
   return 0
