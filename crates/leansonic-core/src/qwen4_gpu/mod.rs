@@ -21,7 +21,7 @@ use std::time::Instant;
 use crate::cuda_ffi::{
     check_cu, compile_cuda_to_ptx_nvrtc, CUdeviceptr, CUevent, CUfunction, CUmodule,
     CapturedGraphExec, CudaContextHandle, DeviceArenaPlan, DeviceBuf, PinnedHostBuf,
-    DEVICE_ARENA_DEFAULT_ALIGN,
+    VerifiedCuFunction, DEVICE_ARENA_DEFAULT_ALIGN,
 };
 use crate::safetensors::ShardedSafeTensors;
 
@@ -33,6 +33,7 @@ pub mod cert_rounding;
 mod decode;
 pub mod dense_quant;
 mod gdn_qsa;
+pub mod launch_registry;
 #[path = "../qwen4_mtp.rs"]
 mod mtp;
 mod multiseq;
@@ -134,233 +135,233 @@ enum DenseWeight {
 
 struct Q4Kernels {
     _module: CUmodule,
-    embed_hc4: CUfunction,
-    bf16_gemv: CUfunction,
-    bf16_gemv_small: CUfunction,
-    q8_gemv: CUfunction,
-    hc_norm4: CUfunction,
+    embed_hc4: VerifiedCuFunction,
+    bf16_gemv: VerifiedCuFunction,
+    bf16_gemv_small: VerifiedCuFunction,
+    q8_gemv: VerifiedCuFunction,
+    hc_norm4: VerifiedCuFunction,
     #[allow(dead_code)]
-    hc_mix4: CUfunction,
-    ple_gate_conv: CUfunction,
-    gdn_decode_step: CUfunction,
-    gdn_decode_step_sm121: CUfunction,
-    qsa_norm_rope_kv_write: CUfunction,
-    qsa_attn_decode: CUfunction,
-    qsa_attn_decode_nvfp4_tc: CUfunction,
-    qsa_attn_verify_dense_2q: CUfunction,
-    qsa_attn_reduce: CUfunction,
-    qsa_attn_reduce_s32_f32: CUfunction,
-    qsa_attn_reduce_s32_i8: CUfunction,
-    lm_head_certified_bf16: CUfunction,
-    lm_head_certified_q8: CUfunction,
-    moe_router_top8: CUfunction,
-    moe_bf16_up_swiglu: CUfunction,
-    moe_bf16_down_reduce: CUfunction,
-    moe_fp8_up_swiglu: CUfunction,
-    moe_fp8_down_reduce: CUfunction,
-    flist_quant_act: CUfunction,
-    moe_flist_up_swiglu: CUfunction,
-    moe_flist_down_reduce: CUfunction,
-    shared_swiglu: CUfunction,
-    argmax_vocab: CUfunction,
+    hc_mix4: VerifiedCuFunction,
+    ple_gate_conv: VerifiedCuFunction,
+    gdn_decode_step: VerifiedCuFunction,
+    gdn_decode_step_sm121: VerifiedCuFunction,
+    qsa_norm_rope_kv_write: VerifiedCuFunction,
+    qsa_attn_decode: VerifiedCuFunction,
+    qsa_attn_decode_nvfp4_tc: VerifiedCuFunction,
+    qsa_attn_verify_dense_2q: VerifiedCuFunction,
+    qsa_attn_reduce: VerifiedCuFunction,
+    qsa_attn_reduce_s32_f32: VerifiedCuFunction,
+    qsa_attn_reduce_s32_i8: VerifiedCuFunction,
+    lm_head_certified_bf16: VerifiedCuFunction,
+    lm_head_certified_q8: VerifiedCuFunction,
+    moe_router_top8: VerifiedCuFunction,
+    moe_bf16_up_swiglu: VerifiedCuFunction,
+    moe_bf16_down_reduce: VerifiedCuFunction,
+    moe_fp8_up_swiglu: VerifiedCuFunction,
+    moe_fp8_down_reduce: VerifiedCuFunction,
+    flist_quant_act: VerifiedCuFunction,
+    moe_flist_up_swiglu: VerifiedCuFunction,
+    moe_flist_down_reduce: VerifiedCuFunction,
+    shared_swiglu: VerifiedCuFunction,
+    argmax_vocab: VerifiedCuFunction,
     // Phase 2 (v2.4.2) Batched Blackwell Tensor Core Prefill kernels
-    pf_embed_hc4: CUfunction,
-    pf_bf16_gemm_tc: CUfunction,
-    pf_q8_gemm_tc: CUfunction,
-    pf_hc_norm4: CUfunction,
+    pf_embed_hc4: VerifiedCuFunction,
+    pf_bf16_gemm_tc: VerifiedCuFunction,
+    pf_q8_gemm_tc: VerifiedCuFunction,
+    pf_hc_norm4: VerifiedCuFunction,
     #[allow(dead_code)]
-    pf_hc_mix4: CUfunction,
-    pf_ple_gate_conv: CUfunction,
-    pf_gdn_conv_norm: CUfunction,
-    pf_gdn_out_norm: CUfunction,
-    pf_qsa_norm_rope_kv_write: CUfunction,
-    pf_qsa_flash_attn: CUfunction,
-    pf_qsa_flash_attn_2q: CUfunction,
-    pf_qsa_flash_attn_nvfp4: CUfunction,
-    pf_moe_router_top8: CUfunction,
-    pf_shared_swiglu: CUfunction,
-    pf_moe_group_sort: CUfunction,
-    pf_moe_sort_hist: CUfunction,
-    pf_moe_sort_scan: CUfunction,
-    pf_moe_sort_scatter: CUfunction,
-    _pf_moe_reduce8_shared: CUfunction,
-    pf_moe_fp8_up_grouped: CUfunction,
-    pf_moe_fp8_down_grouped: CUfunction,
-    pf_moe_bf16_up_swiglu: CUfunction,
-    pf_moe_bf16_down_reduce: CUfunction,
-    pf_flist_quant_act: CUfunction,
+    pf_hc_mix4: VerifiedCuFunction,
+    pf_ple_gate_conv: VerifiedCuFunction,
+    pf_gdn_conv_norm: VerifiedCuFunction,
+    pf_gdn_out_norm: VerifiedCuFunction,
+    pf_qsa_norm_rope_kv_write: VerifiedCuFunction,
+    pf_qsa_flash_attn: VerifiedCuFunction,
+    pf_qsa_flash_attn_2q: VerifiedCuFunction,
+    pf_qsa_flash_attn_nvfp4: VerifiedCuFunction,
+    pf_moe_router_top8: VerifiedCuFunction,
+    pf_shared_swiglu: VerifiedCuFunction,
+    pf_moe_group_sort: VerifiedCuFunction,
+    pf_moe_sort_hist: VerifiedCuFunction,
+    pf_moe_sort_scan: VerifiedCuFunction,
+    pf_moe_sort_scatter: VerifiedCuFunction,
+    _pf_moe_reduce8_shared: VerifiedCuFunction,
+    pf_moe_fp8_up_grouped: VerifiedCuFunction,
+    pf_moe_fp8_down_grouped: VerifiedCuFunction,
+    pf_moe_bf16_up_swiglu: VerifiedCuFunction,
+    pf_moe_bf16_down_reduce: VerifiedCuFunction,
+    pf_flist_quant_act: VerifiedCuFunction,
     // Phase 3 (v2.4.3) Multi-Slot C = 1..=4 weight-sharing decode GEMV
-    bf16_gemv_c4: CUfunction,
-    bf16_gemv_small_c4: CUfunction,
-    q8_gemv_c4: CUfunction,
+    bf16_gemv_c4: VerifiedCuFunction,
+    bf16_gemv_small_c4: VerifiedCuFunction,
+    q8_gemv_c4: VerifiedCuFunction,
     // Issue #491 (v2.5.1) Decode kernel fusion + 8-col Value-tile GDN verify
-    bf16_gemv_small_pair: CUfunction,
-    shared_gate_up_swiglu: CUfunction,
-    gdn_verify_8col: CUfunction,
+    bf16_gemv_small_pair: VerifiedCuFunction,
+    shared_gate_up_swiglu: VerifiedCuFunction,
+    gdn_verify_8col: VerifiedCuFunction,
     // Phase 4 (v2.5.2) Qwen4 built-in MTP drafter kernels
-    mtp_rmsnorm: CUfunction,
-    mtp_fuse_hc: CUfunction,
-    mtp_embed_f32: CUfunction,
-    mtp_proxy_top1_prob: CUfunction,
+    mtp_rmsnorm: VerifiedCuFunction,
+    mtp_fuse_hc: VerifiedCuFunction,
+    mtp_embed_f32: VerifiedCuFunction,
+    mtp_proxy_top1_prob: VerifiedCuFunction,
     // Phase 5 (v2.5.3) Native ModelOpt NVFP4 MoE kernels
-    moe_nvfp4_up_swiglu: CUfunction,
-    moe_nvfp4_down_reduce: CUfunction,
-    pf_moe_nvfp4_up_grouped: CUfunction,
-    pf_moe_nvfp4_down_grouped: CUfunction,
+    moe_nvfp4_up_swiglu: VerifiedCuFunction,
+    moe_nvfp4_down_reduce: VerifiedCuFunction,
+    pf_moe_nvfp4_up_grouped: VerifiedCuFunction,
+    pf_moe_nvfp4_down_grouped: VerifiedCuFunction,
     // Phase 6 (v2.5.4) Blackwell Hardware Tensor Core Roofline Prefill kernels
-    pf_f32_to_bf16_vec: CUfunction,
-    pf_bf16_gemm_tc_128: CUfunction,
-    pf_bf16_gemm_tc_128x128: CUfunction,
-    pf_bf16_small_n: CUfunction,
-    pf_ple_conv_step2: CUfunction,
-    pf_ple_conv_commit: CUfunction,
-    pf_gdn_conv_commit: CUfunction,
-    pf_quant_act_fp8_blk128: CUfunction,
-    pf_moe_flist_up_grouped_tc: CUfunction,
-    pf_moe_flist_up_grouped_tc_2m: CUfunction,
-    pf_moe_flist_down_grouped_tc: CUfunction,
+    pf_f32_to_bf16_vec: VerifiedCuFunction,
+    pf_bf16_gemm_tc_128: VerifiedCuFunction,
+    pf_bf16_gemm_tc_128x128: VerifiedCuFunction,
+    pf_bf16_small_n: VerifiedCuFunction,
+    pf_ple_conv_step2: VerifiedCuFunction,
+    pf_ple_conv_commit: VerifiedCuFunction,
+    pf_gdn_conv_commit: VerifiedCuFunction,
+    pf_quant_act_fp8_blk128: VerifiedCuFunction,
+    pf_moe_flist_up_grouped_tc: VerifiedCuFunction,
+    pf_moe_flist_up_grouped_tc_2m: VerifiedCuFunction,
+    pf_moe_flist_down_grouped_tc: VerifiedCuFunction,
     // QSA Sparse Indexer (`indexer_budget = 2048` / Top-512 4-token blocks <= 100 KiB SMEM)
-    qsa_idx_prep_decode: CUfunction,
-    pf_qsa_idx_prep: CUfunction,
-    pf_qsa_idx_ring_commit: CUfunction,
-    qsa_score_blocks_decode: CUfunction,
-    pf_qsa_score_blocks_tc: CUfunction,
+    qsa_idx_prep_decode: VerifiedCuFunction,
+    pf_qsa_idx_prep: VerifiedCuFunction,
+    pf_qsa_idx_ring_commit: VerifiedCuFunction,
+    qsa_score_blocks_decode: VerifiedCuFunction,
+    pf_qsa_score_blocks_tc: VerifiedCuFunction,
     #[allow(dead_code)]
-    qsa_select_top512_radix: CUfunction,
-    pf_q8_quant_act: CUfunction,
-    pf_q8_gemm_tc_128: CUfunction,
-    pf_gdn_wy_prep_chunk64: CUfunction,
-    pf_gdn_wy_scan_128cta_b128: CUfunction,
-    pf_hc_up_mix4_tc: CUfunction,
-    bf16_gemv_b8: CUfunction,
-    bf16_gemv_small_b8: CUfunction,
-    bf16_gemv_small_pair_b8: CUfunction,
-    shared_gate_up_swiglu_b8: CUfunction,
-    q8_gemv_b8: CUfunction,
-    vf_moe_fp8_up_grouped: CUfunction,
-    vf_moe_fp8_down_grouped: CUfunction,
-    vf_moe_nvfp4_up_grouped: CUfunction,
-    vf_moe_nvfp4_down_grouped: CUfunction,
-    vf_moe_flist_up_grouped: CUfunction,
-    vf_moe_flist_down_grouped: CUfunction,
-    vf_moe_reduce8_shared: CUfunction,
-    vf_qsa_idx_prep: CUfunction,
-    vf_qsa_idx_ring_commit: CUfunction,
-    vf_qsa_score_blocks: CUfunction,
-    hc_up_mix4_b8: CUfunction,
-    mask_logits_allow_bitset: CUfunction,
-    cert_head_few_allowed_bf16: CUfunction,
+    qsa_select_top512_radix: VerifiedCuFunction,
+    pf_q8_quant_act: VerifiedCuFunction,
+    pf_q8_gemm_tc_128: VerifiedCuFunction,
+    pf_gdn_wy_prep_chunk64: VerifiedCuFunction,
+    pf_gdn_wy_scan_128cta_b128: VerifiedCuFunction,
+    pf_hc_up_mix4_tc: VerifiedCuFunction,
+    bf16_gemv_b8: VerifiedCuFunction,
+    bf16_gemv_small_b8: VerifiedCuFunction,
+    bf16_gemv_small_pair_b8: VerifiedCuFunction,
+    shared_gate_up_swiglu_b8: VerifiedCuFunction,
+    q8_gemv_b8: VerifiedCuFunction,
+    vf_moe_fp8_up_grouped: VerifiedCuFunction,
+    vf_moe_fp8_down_grouped: VerifiedCuFunction,
+    vf_moe_nvfp4_up_grouped: VerifiedCuFunction,
+    vf_moe_nvfp4_down_grouped: VerifiedCuFunction,
+    vf_moe_flist_up_grouped: VerifiedCuFunction,
+    vf_moe_flist_down_grouped: VerifiedCuFunction,
+    vf_moe_reduce8_shared: VerifiedCuFunction,
+    vf_qsa_idx_prep: VerifiedCuFunction,
+    vf_qsa_idx_ring_commit: VerifiedCuFunction,
+    vf_qsa_score_blocks: VerifiedCuFunction,
+    hc_up_mix4_b8: VerifiedCuFunction,
+    mask_logits_allow_bitset: VerifiedCuFunction,
+    cert_head_few_allowed_bf16: VerifiedCuFunction,
     // Phase 8 (v2.8.0 / Issue #510) Layer-Selective Planar Block-128 Quantized Dense/Shared/HC Kernels
-    pf_fp8_quant_act: CUfunction,
-    bq_i8_quant_act_w8: CUfunction,
-    bq_gemv_b8: CUfunction,
-    bq_gemv_1r_b8: CUfunction,
-    bq_gemv_multi4_b1: CUfunction,
-    bq_gemv_multi4_b8: CUfunction,
-    bq_gemv_small_b8: CUfunction,
-    bq_shared_gate_up_swiglu_b8: CUfunction,
-    bq_hc_down_inj_b8: CUfunction,
-    bq_hc_up_mix4_b8: CUfunction,
-    vf_fp8_hc_down_inj_b8: CUfunction,
-    vf_fp8_hc_up_mix4_b8: CUfunction,
-    vf_fp8_hc_low_reduce_quant: CUfunction,
-    vf_fp8_hc_up_mix4_b64: CUfunction,
-    vf_bq_gemm_tc_m16: CUfunction,
-    vf_bq_gemm_multi4_tc_m16: CUfunction,
-    vf_bq_gemm_multi4_tc_b8: CUfunction,
-    vf_bq_gemm_multi4_tc_bn32_b8: CUfunction,
-    rb_conv_qsa_all: CUfunction,
-    rb_gdn_ssm_all: CUfunction,
-    gdn_rest_quant_i8_vaxis: CUfunction,
-    gdn_rest_dequant_i8_vaxis: CUfunction,
-    vf_ple_gate_conv_batch: CUfunction,
-    sample_top64_part: CUfunction,
-    sample_top64_exact: CUfunction,
+    pf_fp8_quant_act: VerifiedCuFunction,
+    bq_i8_quant_act_w8: VerifiedCuFunction,
+    bq_gemv_b8: VerifiedCuFunction,
+    bq_gemv_1r_b8: VerifiedCuFunction,
+    bq_gemv_multi4_b1: VerifiedCuFunction,
+    bq_gemv_multi4_b8: VerifiedCuFunction,
+    bq_gemv_small_b8: VerifiedCuFunction,
+    bq_shared_gate_up_swiglu_b8: VerifiedCuFunction,
+    bq_hc_down_inj_b8: VerifiedCuFunction,
+    bq_hc_up_mix4_b8: VerifiedCuFunction,
+    vf_fp8_hc_down_inj_b8: VerifiedCuFunction,
+    vf_fp8_hc_up_mix4_b8: VerifiedCuFunction,
+    vf_fp8_hc_low_reduce_quant: VerifiedCuFunction,
+    vf_fp8_hc_up_mix4_b64: VerifiedCuFunction,
+    vf_bq_gemm_tc_m16: VerifiedCuFunction,
+    vf_bq_gemm_multi4_tc_m16: VerifiedCuFunction,
+    vf_bq_gemm_multi4_tc_b8: VerifiedCuFunction,
+    vf_bq_gemm_multi4_tc_bn32_b8: VerifiedCuFunction,
+    rb_conv_qsa_all: VerifiedCuFunction,
+    rb_gdn_ssm_all: VerifiedCuFunction,
+    gdn_rest_quant_i8_vaxis: VerifiedCuFunction,
+    gdn_rest_dequant_i8_vaxis: VerifiedCuFunction,
+    vf_ple_gate_conv_batch: VerifiedCuFunction,
+    sample_top64_part: VerifiedCuFunction,
+    sample_top64_exact: VerifiedCuFunction,
     #[allow(dead_code)]
-    pf_bq_gemm_tc_128x128: CUfunction,
-    pf_bq_gemm_tc_64x128: CUfunction,
-    pf_hc_up_mix4_bq_tc: CUfunction,
+    pf_bq_gemm_tc_128x128: VerifiedCuFunction,
+    pf_bq_gemm_tc_64x128: VerifiedCuFunction,
+    pf_hc_up_mix4_bq_tc: VerifiedCuFunction,
     // Phase 9 (v2.9.0 / Issue #516) Native SM120a 2-Term `mxf4nvf4.block_scale` MoE Prefill
-    pf_quant_nvfp4_2term: CUfunction,
-    pf_moe_nvfp4_up_mxf4: CUfunction,
-    pf_moe_nvfp4_down_mxf4: CUfunction,
+    pf_quant_nvfp4_2term: VerifiedCuFunction,
+    pf_moe_nvfp4_up_mxf4: VerifiedCuFunction,
+    pf_moe_nvfp4_down_mxf4: VerifiedCuFunction,
     #[allow(dead_code)]
-    vf_moe_nvfp4_up_mxf4_n8: CUfunction,
+    vf_moe_nvfp4_up_mxf4_n8: VerifiedCuFunction,
     #[allow(dead_code)]
-    vf_moe_nvfp4_down_mxf4_n8: CUfunction,
+    vf_moe_nvfp4_down_mxf4_n8: VerifiedCuFunction,
     // Phase 10 (v2.10.0 / Issue #524) Batched Multi-Slot C = 2..=32 Pointer-Table Decode Kernels
-    ms_ple_gate_conv: CUfunction,
-    ms_gdn_decode_step: CUfunction,
-    ms_qsa_norm_rope_kv_write: CUfunction,
-    ms_qsa_idx_prep_decode: CUfunction,
-    ms_qsa_score_blocks_decode: CUfunction,
-    ms_qsa_attn_decode: CUfunction,
-    ms_qsa_attn_decode_nvfp4_tc: CUfunction,
-    ms_qsa_attn_decode_prefix: CUfunction,
+    ms_ple_gate_conv: VerifiedCuFunction,
+    ms_gdn_decode_step: VerifiedCuFunction,
+    ms_qsa_norm_rope_kv_write: VerifiedCuFunction,
+    ms_qsa_idx_prep_decode: VerifiedCuFunction,
+    ms_qsa_score_blocks_decode: VerifiedCuFunction,
+    ms_qsa_attn_decode: VerifiedCuFunction,
+    ms_qsa_attn_decode_nvfp4_tc: VerifiedCuFunction,
+    ms_qsa_attn_decode_prefix: VerifiedCuFunction,
     // Phase 11 (v2.11.0 / Issue #522) Native Looped-Qwen4-35B-A3B (`T = 2, 3`) Kernels
-    loop_fold_branch: CUfunction,
-    loop_rmsnorm_entry: CUfunction,
-    loop_rmsnorm: CUfunction,
-    loop_lowrank_a: CUfunction,
-    loop_entry_finalize: CUfunction,
-    loop_mixer_finalize: CUfunction,
+    loop_fold_branch: VerifiedCuFunction,
+    loop_rmsnorm_entry: VerifiedCuFunction,
+    loop_rmsnorm: VerifiedCuFunction,
+    loop_lowrank_a: VerifiedCuFunction,
+    loop_entry_finalize: VerifiedCuFunction,
+    loop_mixer_finalize: VerifiedCuFunction,
     // Phase 12 (v2.12.0 / Issue #530) 28K+ tok/s W8A8 Stream-K + W4A4 NVFP4 + PDL Prefill Suite
-    pf_unpack_bq_to_i8: CUfunction,
-    pf_quant_bf16_to_e4m3: CUfunction,
-    pf_fp8_streamk_gemm: CUfunction,
-    pf_w8a8_streamk_gemm: CUfunction,
-    pf_nvfp4_streamk_gemm: CUfunction,
-    pf_swiglu_quant_nvfp4_512: CUfunction,
-    pf_shared_gate_up_swiglu_w8a8: CUfunction,
-    pf_bf16_inproj_ab_tc: CUfunction,
-    pf_moe_router_top8_shgate: CUfunction,
-    pf_hc_norm4_fused_inj: CUfunction,
-    pf_hc_low_reduce4_quant: CUfunction,
-    pf_hc_up_mix4_w8a8: CUfunction,
-    pf_hc_up_mix4_fp8: CUfunction,
-    pf_quant_nvfp4_1term: CUfunction,
-    pf_moe_nvfp4_up_w4a4_bm64: CUfunction,
-    pf_moe_nvfp4_down_w4a4_bm64: CUfunction,
-    pf_qsa_flash_attn_2q_sparse: CUfunction,
-    pf_qsa_flash_attn_2q_sparse_i8: CUfunction,
-    pf_qsa_flash_attn_2q_sparse_fp4: CUfunction,
-    pf_qsa_flash_attn_2q_pdl: CUfunction,
-    pf_qsa_select_top512_fast: CUfunction,
-    pf_gdn_wy_prep_vconv_chunk64: CUfunction,
-    pf_gdn_wy_scan_128cta_chunk64: CUfunction,
-    pf_gdn_wy_prep_vconv_chunk64_fp8: CUfunction,
-    pf_gdn_wy_scan_128cta_chunk64_fp8: CUfunction,
-    pf_gdn_out_norm_vec: CUfunction,
+    pf_unpack_bq_to_i8: VerifiedCuFunction,
+    pf_quant_bf16_to_e4m3: VerifiedCuFunction,
+    pf_fp8_streamk_gemm: VerifiedCuFunction,
+    pf_w8a8_streamk_gemm: VerifiedCuFunction,
+    pf_nvfp4_streamk_gemm: VerifiedCuFunction,
+    pf_swiglu_quant_nvfp4_512: VerifiedCuFunction,
+    pf_shared_gate_up_swiglu_w8a8: VerifiedCuFunction,
+    pf_bf16_inproj_ab_tc: VerifiedCuFunction,
+    pf_moe_router_top8_shgate: VerifiedCuFunction,
+    pf_hc_norm4_fused_inj: VerifiedCuFunction,
+    pf_hc_low_reduce4_quant: VerifiedCuFunction,
+    pf_hc_up_mix4_w8a8: VerifiedCuFunction,
+    pf_hc_up_mix4_fp8: VerifiedCuFunction,
+    pf_quant_nvfp4_1term: VerifiedCuFunction,
+    pf_moe_nvfp4_up_w4a4_bm64: VerifiedCuFunction,
+    pf_moe_nvfp4_down_w4a4_bm64: VerifiedCuFunction,
+    pf_qsa_flash_attn_2q_sparse: VerifiedCuFunction,
+    pf_qsa_flash_attn_2q_sparse_i8: VerifiedCuFunction,
+    pf_qsa_flash_attn_2q_sparse_fp4: VerifiedCuFunction,
+    pf_qsa_flash_attn_2q_pdl: VerifiedCuFunction,
+    pf_qsa_select_top512_fast: VerifiedCuFunction,
+    pf_gdn_wy_prep_vconv_chunk64: VerifiedCuFunction,
+    pf_gdn_wy_scan_128cta_chunk64: VerifiedCuFunction,
+    pf_gdn_wy_prep_vconv_chunk64_fp8: VerifiedCuFunction,
+    pf_gdn_wy_scan_128cta_chunk64_fp8: VerifiedCuFunction,
+    pf_gdn_out_norm_vec: VerifiedCuFunction,
     // Phase 13 (Issue #531): Multi-Slot Wide-Batch Speculative Verify & Commit (`C=2..32, B<=256`)
-    ms_ple_gate_conv_verify: CUfunction,
-    ms_ple_gate_conv_commit: CUfunction,
-    ms_gdn_conv_norm_verify: CUfunction,
-    ms_gdn_verify_8col: CUfunction,
-    ms_gdn_conv_commit_all: CUfunction,
-    ms_gdn_ssm_commit_all: CUfunction,
-    ms_gdn_ssm_commit_all_persist: CUfunction,
-    ms_qsa_norm_rope_kv_write_m: CUfunction,
-    ms_qsa_attn_decode_m: CUfunction,
-    ms_qsa_attn_decode_m_nvfp4_tc: CUfunction,
-    ms_qsa_attn_decode_m_prefix: CUfunction,
-    ms_qsa_attn_decode_m_nvfp4_tc_prefix: CUfunction,
-    ms_qsa_attn_verify_dense_2q: CUfunction,
-    ms_qsa_attn_verify_dense_4q_prefix: CUfunction,
-    ms_qsa_idx_prep_m: CUfunction,
-    ms_qsa_idx_ring_commit_all: CUfunction,
-    ms_qsa_score_blocks_m: CUfunction,
-    ms_qsa_score_blocks_prefix_m: CUfunction,
+    ms_ple_gate_conv_verify: VerifiedCuFunction,
+    ms_ple_gate_conv_commit: VerifiedCuFunction,
+    ms_gdn_conv_norm_verify: VerifiedCuFunction,
+    ms_gdn_verify_8col: VerifiedCuFunction,
+    ms_gdn_conv_commit_all: VerifiedCuFunction,
+    ms_gdn_ssm_commit_all: VerifiedCuFunction,
+    ms_gdn_ssm_commit_all_persist: VerifiedCuFunction,
+    ms_qsa_norm_rope_kv_write_m: VerifiedCuFunction,
+    ms_qsa_attn_decode_m: VerifiedCuFunction,
+    ms_qsa_attn_decode_m_nvfp4_tc: VerifiedCuFunction,
+    ms_qsa_attn_decode_m_prefix: VerifiedCuFunction,
+    ms_qsa_attn_decode_m_nvfp4_tc_prefix: VerifiedCuFunction,
+    ms_qsa_attn_verify_dense_2q: VerifiedCuFunction,
+    ms_qsa_attn_verify_dense_4q_prefix: VerifiedCuFunction,
+    ms_qsa_idx_prep_m: VerifiedCuFunction,
+    ms_qsa_idx_ring_commit_all: VerifiedCuFunction,
+    ms_qsa_score_blocks_m: VerifiedCuFunction,
+    ms_qsa_score_blocks_prefix_m: VerifiedCuFunction,
     // Phase 14 (Issue #755): Ragged Multi-Slot (`C = 2..32`) Batched Prefill & Vectorized WY GDN
-    ms_gdn_conv_norm_ragged: CUfunction,
-    ms_gdn_conv_commit_ragged: CUfunction,
-    ms_ragged_gather_tail: CUfunction,
-    ms_gdn_wy_ragged_prep: CUfunction,
-    ms_gdn_wy_ragged_rec: CUfunction,
-    ms_gdn_wy_ragged_prep_fp8: CUfunction,
-    ms_gdn_wy_ragged_rec_fp8: CUfunction,
+    ms_gdn_conv_norm_ragged: VerifiedCuFunction,
+    ms_gdn_conv_commit_ragged: VerifiedCuFunction,
+    ms_ragged_gather_tail: VerifiedCuFunction,
+    ms_gdn_wy_ragged_prep: VerifiedCuFunction,
+    ms_gdn_wy_ragged_rec: VerifiedCuFunction,
+    ms_gdn_wy_ragged_prep_fp8: VerifiedCuFunction,
+    ms_gdn_wy_ragged_rec_fp8: VerifiedCuFunction,
     // Issue #884: Fused Shared-Prefill Recurrent State Broadcast (`0 B` extra VRAM)
-    ms_bcast_small_regions_884: CUfunction,
-    ms_bcast_ssm_regions_884: CUfunction,
+    ms_bcast_small_regions_884: VerifiedCuFunction,
+    ms_bcast_ssm_regions_884: VerifiedCuFunction,
 }
 
 unsafe impl Send for Q4Kernels {}
@@ -376,7 +377,10 @@ impl Q4Kernels {
                 "cuModuleLoadData(qwen4_sm120)",
             )?;
         }
-        let load = |name: &str| -> Result<CUfunction, String> {
+        let load = |name: &'static str| -> Result<VerifiedCuFunction, String> {
+            let decl = launch_registry::lookup_qwen4_kernel_decl(name).ok_or_else(|| {
+                format!("unregistered Qwen4 kernel launch declaration for `{name}` (#1040)")
+            })?;
             let c = CString::new(name).unwrap();
             let mut f: CUfunction = core::ptr::null_mut();
             unsafe {
@@ -385,7 +389,7 @@ impl Q4Kernels {
                     name,
                 )?;
             }
-            Ok(f)
+            Ok(VerifiedCuFunction { func: f, decl })
         };
         Ok(Self {
             _module: module,
@@ -430,7 +434,7 @@ impl Q4Kernels {
             pf_qsa_flash_attn_2q: {
                 let f = load("q4_pf_qsa_flash_attn_2q")?;
                 unsafe {
-                    let _ = (ctx.api.cuFuncSetAttribute)(f, 9, 100);
+                    let _ = (ctx.api.cuFuncSetAttribute)(f.func, 9, 100);
                 }
                 f
             },
@@ -462,7 +466,7 @@ impl Q4Kernels {
             pf_moe_nvfp4_up_grouped: {
                 let f = load("q4_pf_moe_nvfp4_up_grouped")?;
                 unsafe {
-                    let _ = (ctx.api.cuFuncSetAttribute)(f, 9, 100);
+                    let _ = (ctx.api.cuFuncSetAttribute)(f.func, 9, 100);
                 }
                 f
             },
@@ -472,7 +476,7 @@ impl Q4Kernels {
             pf_bf16_gemm_tc_128x128: {
                 let f = load("q4_pf_bf16_gemm_tc_128x128")?;
                 unsafe {
-                    let _ = (ctx.api.cuFuncSetAttribute)(f, 9, 100);
+                    let _ = (ctx.api.cuFuncSetAttribute)(f.func, 9, 100);
                 }
                 f
             },
@@ -492,7 +496,7 @@ impl Q4Kernels {
             qsa_select_top512_radix: {
                 let f = load("q4_qsa_select_top512_radix")?;
                 unsafe {
-                    let _ = (ctx.api.cuFuncSetAttribute)(f, 8, 40_960);
+                    let _ = (ctx.api.cuFuncSetAttribute)(f.func, 8, 40_960);
                 }
                 f
             },
@@ -547,7 +551,7 @@ impl Q4Kernels {
             pf_bq_gemm_tc_128x128: {
                 let f = load("q4_pf_bq_gemm_tc_128x128")?;
                 unsafe {
-                    let _ = (ctx.api.cuFuncSetAttribute)(f, 9, 100);
+                    let _ = (ctx.api.cuFuncSetAttribute)(f.func, 9, 100);
                 }
                 f
             },
@@ -577,21 +581,21 @@ impl Q4Kernels {
             pf_fp8_streamk_gemm: {
                 let f = load("q4_pf_fp8_streamk_gemm")?;
                 unsafe {
-                    let _ = (ctx.api.cuFuncSetAttribute)(f, 8, 67_584);
+                    let _ = (ctx.api.cuFuncSetAttribute)(f.func, 8, 67_584);
                 }
                 f
             },
             pf_w8a8_streamk_gemm: {
                 let f = load("q4_pf_w8a8_streamk_gemm")?;
                 unsafe {
-                    let _ = (ctx.api.cuFuncSetAttribute)(f, 8, 67_584);
+                    let _ = (ctx.api.cuFuncSetAttribute)(f.func, 8, 67_584);
                 }
                 f
             },
             pf_nvfp4_streamk_gemm: {
                 let f = load("q4_pf_nvfp4_streamk_gemm")?;
                 unsafe {
-                    let _ = (ctx.api.cuFuncSetAttribute)(f, 8, 55_296);
+                    let _ = (ctx.api.cuFuncSetAttribute)(f.func, 8, 55_296);
                 }
                 f
             },
@@ -599,7 +603,7 @@ impl Q4Kernels {
             pf_shared_gate_up_swiglu_w8a8: {
                 let f = load("q4_pf_shared_gate_up_swiglu_w8a8")?;
                 unsafe {
-                    let _ = (ctx.api.cuFuncSetAttribute)(f, 8, 51_712);
+                    let _ = (ctx.api.cuFuncSetAttribute)(f.func, 8, 51_712);
                 }
                 f
             },
@@ -610,14 +614,14 @@ impl Q4Kernels {
             pf_hc_up_mix4_w8a8: {
                 let f = load("q4_pf_hc_up_mix4_w8a8")?;
                 unsafe {
-                    let _ = (ctx.api.cuFuncSetAttribute)(f, 9, 100);
+                    let _ = (ctx.api.cuFuncSetAttribute)(f.func, 9, 100);
                 }
                 f
             },
             pf_hc_up_mix4_fp8: {
                 let f = load("q4_pf_hc_up_mix4_fp8")?;
                 unsafe {
-                    let _ = (ctx.api.cuFuncSetAttribute)(f, 9, 100);
+                    let _ = (ctx.api.cuFuncSetAttribute)(f.func, 9, 100);
                 }
                 f
             },
@@ -625,42 +629,42 @@ impl Q4Kernels {
             pf_moe_nvfp4_up_w4a4_bm64: {
                 let f = load("q4_pf_moe_nvfp4_up_w4a4_bm64")?;
                 unsafe {
-                    let _ = (ctx.api.cuFuncSetAttribute)(f, 8, 55_296);
+                    let _ = (ctx.api.cuFuncSetAttribute)(f.func, 8, 55_296);
                 }
                 f
             },
             pf_moe_nvfp4_down_w4a4_bm64: {
                 let f = load("q4_pf_moe_nvfp4_down_w4a4_bm64")?;
                 unsafe {
-                    let _ = (ctx.api.cuFuncSetAttribute)(f, 9, 100);
+                    let _ = (ctx.api.cuFuncSetAttribute)(f.func, 9, 100);
                 }
                 f
             },
             pf_qsa_flash_attn_2q_sparse: {
                 let f = load("q4_pf_qsa_flash_attn_2q_sparse")?;
                 unsafe {
-                    let _ = (ctx.api.cuFuncSetAttribute)(f, 9, 100);
+                    let _ = (ctx.api.cuFuncSetAttribute)(f.func, 9, 100);
                 }
                 f
             },
             pf_qsa_flash_attn_2q_sparse_i8: {
                 let f = load("q4_pf_qsa_flash_attn_2q_sparse_i8")?;
                 unsafe {
-                    let _ = (ctx.api.cuFuncSetAttribute)(f, 9, 100);
+                    let _ = (ctx.api.cuFuncSetAttribute)(f.func, 9, 100);
                 }
                 f
             },
             pf_qsa_flash_attn_2q_sparse_fp4: {
                 let f = load("q4_pf_qsa_flash_attn_2q_sparse_fp4")?;
                 unsafe {
-                    let _ = (ctx.api.cuFuncSetAttribute)(f, 9, 65);
+                    let _ = (ctx.api.cuFuncSetAttribute)(f.func, 9, 65);
                 }
                 f
             },
             pf_qsa_flash_attn_2q_pdl: {
                 let f = load("q4_pf_qsa_flash_attn_2q_pdl")?;
                 unsafe {
-                    let _ = (ctx.api.cuFuncSetAttribute)(f, 9, 100);
+                    let _ = (ctx.api.cuFuncSetAttribute)(f.func, 9, 100);
                 }
                 f
             },
@@ -668,14 +672,14 @@ impl Q4Kernels {
             pf_gdn_wy_prep_vconv_chunk64: {
                 let f = load("q4_pf_gdn_wy_prep_vconv_chunk64")?;
                 unsafe {
-                    let _ = (ctx.api.cuFuncSetAttribute)(f, 9, 100);
+                    let _ = (ctx.api.cuFuncSetAttribute)(f.func, 9, 100);
                 }
                 f
             },
             pf_gdn_wy_prep_vconv_chunk64_fp8: {
                 let f = load("q4_pf_gdn_wy_prep_vconv_chunk64_fp8")?;
                 unsafe {
-                    let _ = (ctx.api.cuFuncSetAttribute)(f, 9, 100);
+                    let _ = (ctx.api.cuFuncSetAttribute)(f.func, 9, 100);
                 }
                 f
             },
@@ -706,7 +710,7 @@ impl Q4Kernels {
             ms_gdn_wy_ragged_prep: {
                 let f = load("q4_ms_gdn_wy_ragged_prep")?;
                 unsafe {
-                    let _ = (ctx.api.cuFuncSetAttribute)(f, 9, 100);
+                    let _ = (ctx.api.cuFuncSetAttribute)(f.func, 9, 100);
                 }
                 f
             },
@@ -714,7 +718,7 @@ impl Q4Kernels {
             ms_gdn_wy_ragged_prep_fp8: {
                 let f = load("q4_ms_gdn_wy_ragged_prep_fp8")?;
                 unsafe {
-                    let _ = (ctx.api.cuFuncSetAttribute)(f, 9, 100);
+                    let _ = (ctx.api.cuFuncSetAttribute)(f.func, 9, 100);
                 }
                 f
             },
@@ -2281,7 +2285,7 @@ impl Qwen4GpuEngine {
     #[track_caller]
     pub(super) fn launch(
         &self,
-        func: CUfunction,
+        func: VerifiedCuFunction,
         gx: u32,
         gy: u32,
         bx: u32,
@@ -2293,19 +2297,18 @@ impl Qwen4GpuEngine {
     #[track_caller]
     pub(super) fn launch_pdl(
         &self,
-        func: CUfunction,
+        func: VerifiedCuFunction,
         gx: u32,
         gy: u32,
         bx: u32,
         args: &mut [*mut c_void],
     ) -> Result<(), String> {
         if self.ctx.api.cuLaunchKernelEx.is_some() {
-            let contract =
-                crate::cuda_ffi::CudaLaunchContract::new((gx, gy, 1), bx, 0, 0, false, 0);
+            let contract = func.build_contract((gx, gy, 1), bx, 0, false)?;
             return crate::cuda_ffi::launch_pdl_3d_with_contract(
                 &self.ctx,
                 self.ctx.compute_stream,
-                func,
+                func.func,
                 contract,
                 args,
             );
@@ -2316,7 +2319,7 @@ impl Qwen4GpuEngine {
     #[track_caller]
     pub(super) fn launch_pdl_3d(
         &self,
-        func: CUfunction,
+        func: VerifiedCuFunction,
         gx: u32,
         gy: u32,
         gz: u32,
@@ -2324,12 +2327,11 @@ impl Qwen4GpuEngine {
         args: &mut [*mut c_void],
     ) -> Result<(), String> {
         if self.ctx.api.cuLaunchKernelEx.is_some() {
-            let contract =
-                crate::cuda_ffi::CudaLaunchContract::new((gx, gy, gz), bx, 0, 0, false, 0);
+            let contract = func.build_contract((gx, gy, gz), bx, 0, false)?;
             return crate::cuda_ffi::launch_pdl_3d_with_contract(
                 &self.ctx,
                 self.ctx.compute_stream,
-                func,
+                func.func,
                 contract,
                 args,
             );
@@ -2341,7 +2343,7 @@ impl Qwen4GpuEngine {
     #[track_caller]
     pub(super) fn launch_pdl_dyn(
         &self,
-        func: CUfunction,
+        func: VerifiedCuFunction,
         gx: u32,
         gy: u32,
         bx: u32,
@@ -2350,18 +2352,11 @@ impl Qwen4GpuEngine {
         args: &mut [*mut c_void],
     ) -> Result<(), String> {
         if self.ctx.api.cuLaunchKernelEx.is_some() {
-            let contract = crate::cuda_ffi::CudaLaunchContract::new(
-                (gx, gy, 1),
-                bx,
-                0,
-                dyn_smem_bytes,
-                opt_in_max_smem,
-                0,
-            );
+            let contract = func.build_contract((gx, gy, 1), bx, dyn_smem_bytes, opt_in_max_smem)?;
             return crate::cuda_ffi::launch_pdl_3d_with_contract(
                 &self.ctx,
                 self.ctx.compute_stream,
-                func,
+                func.func,
                 contract,
                 args,
             );
@@ -2373,7 +2368,7 @@ impl Qwen4GpuEngine {
     #[track_caller]
     pub(super) fn launch_dyn(
         &self,
-        func: CUfunction,
+        func: VerifiedCuFunction,
         gx: u32,
         gy: u32,
         bx: u32,
@@ -2382,19 +2377,11 @@ impl Qwen4GpuEngine {
         args: &mut [*mut c_void],
     ) -> Result<(), String> {
         let loc = core::panic::Location::caller();
-        let contract = crate::cuda_ffi::CudaLaunchContract::new(
-            (gx, gy, 1),
-            bx,
-            0,
-            dyn_smem_bytes,
-            opt_in_max_smem,
-            0,
-        );
-        contract.verify(&format!("qwen4_dyn @ {}:{}", loc.file(), loc.line()))?;
+        let _contract = func.build_contract((gx, gy, 1), bx, dyn_smem_bytes, opt_in_max_smem)?;
         unsafe {
             check_cu(
                 (self.ctx.api.cuLaunchKernel)(
-                    func,
+                    func.func,
                     gx,
                     gy,
                     1,
@@ -2418,7 +2405,7 @@ impl Qwen4GpuEngine {
     #[track_caller]
     pub(super) fn launch_3d(
         &self,
-        func: CUfunction,
+        func: VerifiedCuFunction,
         gx: u32,
         gy: u32,
         gz: u32,
@@ -2426,12 +2413,11 @@ impl Qwen4GpuEngine {
         args: &mut [*mut c_void],
     ) -> Result<(), String> {
         let loc = core::panic::Location::caller();
-        let contract = crate::cuda_ffi::CudaLaunchContract::new((gx, gy, gz), bx, 0, 0, false, 0);
-        contract.verify(&format!("qwen4_3d @ {}:{}", loc.file(), loc.line()))?;
+        let _contract = func.build_contract((gx, gy, gz), bx, 0, false)?;
         unsafe {
             check_cu(
                 (self.ctx.api.cuLaunchKernel)(
-                    func,
+                    func.func,
                     gx,
                     gy,
                     gz,

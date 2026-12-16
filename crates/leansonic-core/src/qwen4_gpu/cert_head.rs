@@ -9,10 +9,11 @@ use core::ffi::{c_uint, c_void};
 use std::ffi::CString;
 use std::sync::Arc;
 
+use super::launch_registry;
 use crate::certified_head::{build_pow2_channel_scales, f32_slice_bytes};
 use crate::cuda_ffi::{
     check_cu, CUdeviceptr, CUfunction, CUlaunchAttribute, CUlaunchConfig, CUmodule, CUstream,
-    CudaContextHandle, DeviceBuf,
+    CudaContextHandle, DeviceBuf, VerifiedCuFunction,
 };
 
 use super::{Q4_D, Q4_VOCAB};
@@ -25,31 +26,36 @@ const Q4_CH_TOPK_VERIFY_CTAS: usize = 16;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Q4CertHeadFns {
-    pub calibrate: CUfunction,
-    pub prep_act: CUfunction,
-    pub proxy_scan: CUfunction,
-    pub proxy_scan_m64: CUfunction,
-    pub seed_cutoff: CUfunction,
-    pub prune_ballot: CUfunction,
-    pub exact_verify: CUfunction,
-    pub proxy_scan_rowmask: CUfunction,
-    pub proxy_scan_m64_rowmask: CUfunction,
-    pub seed_cutoff_rowmask: CUfunction,
-    pub prune_ballot_rowmask: CUfunction,
-    pub exact_verify_rowmask: CUfunction,
-    pub proxy_scan_masked: CUfunction,
-    pub seed_cutoff_masked: CUfunction,
-    pub prune_ballot_masked: CUfunction,
-    pub exact_verify_masked: CUfunction,
-    pub topk_seed_cutoff: CUfunction,
-    pub prune_ballot_topk: CUfunction,
-    pub exact_verify_topk: CUfunction,
+    pub calibrate: VerifiedCuFunction,
+    pub prep_act: VerifiedCuFunction,
+    pub proxy_scan: VerifiedCuFunction,
+    pub proxy_scan_m64: VerifiedCuFunction,
+    pub seed_cutoff: VerifiedCuFunction,
+    pub prune_ballot: VerifiedCuFunction,
+    pub exact_verify: VerifiedCuFunction,
+    pub proxy_scan_rowmask: VerifiedCuFunction,
+    pub proxy_scan_m64_rowmask: VerifiedCuFunction,
+    pub seed_cutoff_rowmask: VerifiedCuFunction,
+    pub prune_ballot_rowmask: VerifiedCuFunction,
+    pub exact_verify_rowmask: VerifiedCuFunction,
+    pub proxy_scan_masked: VerifiedCuFunction,
+    pub seed_cutoff_masked: VerifiedCuFunction,
+    pub prune_ballot_masked: VerifiedCuFunction,
+    pub exact_verify_masked: VerifiedCuFunction,
+    pub topk_seed_cutoff: VerifiedCuFunction,
+    pub prune_ballot_topk: VerifiedCuFunction,
+    pub exact_verify_topk: VerifiedCuFunction,
 }
 
 impl Q4CertHeadFns {
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn load(ctx: &CudaContextHandle, module: CUmodule) -> Result<Self, String> {
-        let get = |name: &str| -> Result<CUfunction, String> {
+        let get = |name: &'static str| -> Result<VerifiedCuFunction, String> {
+            let decl = launch_registry::lookup_qwen4_kernel_decl(name).ok_or_else(|| {
+                format!(
+                    "unregistered Qwen4 CertHead kernel launch declaration for `{name}` (#1040)"
+                )
+            })?;
             let cstr = CString::new(name).unwrap();
             let mut f: CUfunction = core::ptr::null_mut();
             unsafe {
@@ -58,7 +64,7 @@ impl Q4CertHeadFns {
                     name,
                 )?;
             }
-            Ok(f)
+            Ok(VerifiedCuFunction { func: f, decl })
         };
         Ok(Self {
             calibrate: get("q4_cert_head_calibrate_nvfp4")?,
@@ -1257,12 +1263,13 @@ impl Q4CertHeadGpu {
         ctx: &CudaContextHandle,
         stream: CUstream,
         pdl: bool,
-        func: CUfunction,
+        func: VerifiedCuFunction,
         grid: (u32, u32),
         block: u32,
         params: &mut [*mut c_void],
         op_name: &str,
     ) -> Result<(), String> {
+        let _contract = func.build_contract((grid.0, grid.1, 1), block, 0, false)?;
         if pdl {
             if let Some(launch_ex) = ctx.api.cuLaunchKernelEx {
                 let mut attr = CUlaunchAttribute::programmatic_stream_serialization();
@@ -1280,15 +1287,16 @@ impl Q4CertHeadGpu {
                     numAttrs: 1,
                     _pad1: 0,
                 };
-                let rc =
-                    unsafe { launch_ex(&cfg, func, params.as_mut_ptr(), core::ptr::null_mut()) };
+                let rc = unsafe {
+                    launch_ex(&cfg, func.func, params.as_mut_ptr(), core::ptr::null_mut())
+                };
                 return check_cu(rc, op_name);
             }
         }
         unsafe {
             check_cu(
                 (ctx.api.cuLaunchKernel)(
-                    func,
+                    func.func,
                     grid.0,
                     grid.1,
                     1,

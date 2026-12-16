@@ -2518,10 +2518,14 @@ impl Qwen4GpuEngine {
                 (&mut ck as *mut CUdeviceptr).cast(),
                 (&mut mm as *mut i32).cast(),
             ];
+            let _contract =
+                self.fns
+                    .ms_ple_gate_conv_commit
+                    .build_contract((4, c as u32, 1), 256, 0, false)?;
             unsafe {
                 check_cu(
                     (self.ctx.api.cuLaunchKernel)(
-                        self.fns.ms_ple_gate_conv_commit,
+                        self.fns.ms_ple_gate_conv_commit.func,
                         4,
                         c as u32,
                         1,
@@ -2552,10 +2556,16 @@ impl Qwen4GpuEngine {
                 (&mut mm as *mut i32).cast(),
                 (&mut bs as *mut i32).cast(),
             ];
+            let _contract = self.fns.ms_qsa_idx_ring_commit_all.build_contract(
+                (1, c as u32, 10),
+                128,
+                0,
+                false,
+            )?;
             unsafe {
                 check_cu(
                     (self.ctx.api.cuLaunchKernel)(
-                        self.fns.ms_qsa_idx_ring_commit_all,
+                        self.fns.ms_qsa_idx_ring_commit_all.func,
                         1,
                         c as u32,
                         10,
@@ -2586,10 +2596,16 @@ impl Qwen4GpuEngine {
                 (&mut mm as *mut i32).cast(),
                 (&mut bs as *mut i32).cast(),
             ];
+            let _contract = self.fns.ms_gdn_conv_commit_all.build_contract(
+                (64, c as u32, 30),
+                128,
+                0,
+                false,
+            )?;
             unsafe {
                 check_cu(
                     (self.ctx.api.cuLaunchKernel)(
-                        self.fns.ms_gdn_conv_commit_all,
+                        self.fns.ms_gdn_conv_commit_all.func,
                         64,
                         c as u32,
                         30,
@@ -2634,10 +2650,16 @@ impl Qwen4GpuEngine {
                     (&mut bs as *mut i32).cast(),
                     (&mut cc as *mut i32).cast(),
                 ];
+                let _contract = self.fns.ms_gdn_ssm_commit_all_persist.build_contract(
+                    (grid_x, 1, 1),
+                    256,
+                    0,
+                    false,
+                )?;
                 unsafe {
                     check_cu(
                         (self.ctx.api.cuLaunchKernel)(
-                            self.fns.ms_gdn_ssm_commit_all_persist,
+                            self.fns.ms_gdn_ssm_commit_all_persist.func,
                             grid_x,
                             1,
                             1,
@@ -2663,10 +2685,16 @@ impl Qwen4GpuEngine {
                     (&mut mm as *mut i32).cast(),
                     (&mut bs as *mut i32).cast(),
                 ];
+                let _contract = self.fns.ms_gdn_ssm_commit_all.build_contract(
+                    (32, c as u32, 30),
+                    256,
+                    0,
+                    false,
+                )?;
                 unsafe {
                     check_cu(
                         (self.ctx.api.cuLaunchKernel)(
-                            self.fns.ms_gdn_ssm_commit_all,
+                            self.fns.ms_gdn_ssm_commit_all.func,
                             32,
                             c as u32,
                             30,

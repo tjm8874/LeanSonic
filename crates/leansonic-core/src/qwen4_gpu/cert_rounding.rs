@@ -316,7 +316,7 @@ impl Qwen4GpuEngine {
     /// `#870`: Template-specialized 32-split QSA reduce (`q4_qsa_attn_reduce_s32_{f32,i8}`),
     /// gated by `LEANSONIC_Q4_REDUCE_SPEC` (default enabled).
     #[inline]
-    pub(crate) fn qsa_reduce_s32_fn(&self, fuse_i8: bool) -> crate::cuda_ffi::CUfunction {
+    pub(crate) fn qsa_reduce_s32_fn(&self, fuse_i8: bool) -> crate::cuda_ffi::VerifiedCuFunction {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let spec = *ENABLED.get_or_init(|| {
             std::env::var("LEANSONIC_Q4_REDUCE_SPEC")
@@ -707,7 +707,7 @@ mod tests {
             unsafe {
                 check_cu(
                     (ctx.api.cuLaunchKernel)(
-                        fns.lm_head_certified_bf16,
+                        fns.lm_head_certified_bf16.func,
                         (rows as u32).div_ceil(8),
                         m,
                         1,
@@ -849,7 +849,7 @@ mod tests {
             unsafe {
                 check_cu(
                     (ctx.api.cuLaunchKernel)(
-                        fns.lm_head_certified_q8,
+                        fns.lm_head_certified_q8.func,
                         (rows as u32).div_ceil(8),
                         m,
                         1,
@@ -1045,7 +1045,7 @@ mod tests {
             unsafe {
                 check_cu(
                     (ctx.api.cuLaunchKernel)(
-                        fns.qsa_attn_decode,
+                        fns.qsa_attn_decode.func,
                         2,
                         n_splits,
                         1,
@@ -1062,7 +1062,7 @@ mod tests {
                 .unwrap();
                 check_cu(
                     (ctx.api.cuLaunchKernel)(
-                        fns.qsa_attn_reduce,
+                        fns.qsa_attn_reduce.func,
                         16,
                         1,
                         1,
@@ -1187,7 +1187,7 @@ mod tests {
                     ];
                     check_cu(
                         (ctx.api.cuLaunchKernel)(
-                            fns.pf_qsa_flash_attn,
+                            fns.pf_qsa_flash_attn.func,
                             2,
                             (b_pf as u32).div_ceil(4),
                             1,
@@ -1222,7 +1222,7 @@ mod tests {
                     ];
                     check_cu(
                         (ctx.api.cuLaunchKernel)(
-                            fns.pf_qsa_flash_attn_2q_pdl,
+                            fns.pf_qsa_flash_attn_2q_pdl.func,
                             2,
                             (b_pf as u32).div_ceil(4),
                             1,
