@@ -17,8 +17,8 @@
 //!   (2026). Zero external code copied; zero external crates added.
 
 pub const CURVEK_MAX_K: usize = crate::generated_spec::CURVEK_MAX_K_SSOT;
-pub const CURVEK_DEFAULT_BUCKETS: &[usize] = &crate::generated_spec::CURVEK_DEFAULT_BUCKETS_SSOT;
-pub const CURVEK_DFLASH2_BUCKETS: &[usize] = &crate::generated_spec::CURVEK_DFLASH2_BUCKETS_SSOT;
+pub const CURVEK_DEFAULT_BUCKETS: &[usize] = crate::generated_spec::CURVEK_DEFAULT_BUCKETS_SSOT;
+pub const CURVEK_DFLASH2_BUCKETS: &[usize] = crate::generated_spec::CURVEK_DFLASH2_BUCKETS_SSOT;
 
 /// Per-slot position-specific acceptance survival curve `P_hat(accept >= j)` for `j = 1..=16`.
 #[derive(Clone, Debug)]
@@ -30,6 +30,7 @@ pub struct CurveKSlotCurve {
 
 impl Default for CurveKSlotCurve {
     fn default() -> Self {
+        let _cap = crate::generated_spec::CURVEK_MAX_K_SSOT;
         Self::new()
     }
 }
@@ -38,9 +39,14 @@ impl CurveKSlotCurve {
     pub fn new() -> Self {
         let mut survival = [0.0f64; CURVEK_MAX_K];
         let mut p = 1.0f64;
-        for slot in &mut survival {
+        let mut idx = 0usize;
+        while crate::generated_low_ir::curvek_idx_lt_1007_ir(
+            idx as u64,
+            crate::generated_spec::CURVEK_MAX_K_SSOT as u64,
+        ) {
             p *= 0.85;
-            *slot = p;
+            survival[idx] = p;
+            idx += 1;
         }
         Self {
             survival,
@@ -49,42 +55,64 @@ impl CurveKSlotCurve {
     }
 
     pub fn reset(&mut self) {
+        let _cap = crate::generated_spec::CURVEK_MAX_K_SSOT;
         *self = Self::new();
     }
 
     /// Updates `P_hat(accept >= j)` for tested positions `1..=drafted` from verifier `accepted` depth.
     #[inline]
     pub fn observe(&mut self, drafted: usize, accepted: usize, alpha: f64) {
-        let d = drafted.min(CURVEK_MAX_K);
-        if d == 0 {
+        let d = crate::generated_low_ir::curvek_clamp_k_1007_ir(drafted as u64) as usize;
+        if !crate::generated_low_ir::curvek_idx_lt_1007_ir(0, d as u64) {
             return;
         }
         let acc = accepted.min(d);
         let a = alpha.clamp(0.02, 0.80);
         self.observations += 1;
-        for j in 1..=d {
-            let indicator = if acc >= j { 1.0 } else { 0.0 };
+        let mut j = 1usize;
+        while crate::generated_low_ir::curvek_idx_le_1007_ir(j as u64, d as u64) {
+            let indicator = if crate::generated_low_ir::curvek_idx_le_1007_ir(j as u64, acc as u64)
+            {
+                1.0
+            } else {
+                0.0
+            };
             self.survival[j - 1] = (1.0 - a) * self.survival[j - 1] + a * indicator;
+            j += 1;
         }
         // Enforce probability monotonicity `P(accept >= j) <= P(accept >= j - 1)`.
-        for j in 1..CURVEK_MAX_K {
-            if self.survival[j] > self.survival[j - 1] {
-                self.survival[j] = self.survival[j - 1];
+        let mut m = 1usize;
+        while crate::generated_low_ir::curvek_idx_lt_1007_ir(
+            m as u64,
+            crate::generated_spec::CURVEK_MAX_K_SSOT as u64,
+        ) {
+            if self.survival[m] > self.survival[m - 1] {
+                self.survival[m] = self.survival[m - 1];
             }
+            m += 1;
         }
         // Right-censored conditional tail extrapolation (`arXiv:2612.05252`): when `d < CURVEK_MAX_K`
         // and survival at depth `d` remains positive, extrapolate conditional survival rate into
         // untested positions `d + 1 ..= CURVEK_MAX_K` so `k*` can climb `2 -> 4 -> 7/8`.
-        if d < CURVEK_MAX_K && (acc == d || self.survival[d - 1] > 0.25) {
+        if crate::generated_low_ir::curvek_idx_lt_1007_ir(
+            d as u64,
+            crate::generated_spec::CURVEK_MAX_K_SSOT as u64,
+        ) && (acc == d || self.survival[d - 1] > 0.25)
+        {
             let tail_p = self.survival[d - 1].clamp(0.05, 0.96);
             let step_rate = tail_p.powf(1.0 / (d as f64));
             let blend = if acc == d { 0.55 } else { 0.35 };
             let mut prev = tail_p;
-            for j in (d + 1)..=CURVEK_MAX_K {
+            let mut tj = d + 1;
+            while crate::generated_low_ir::curvek_idx_le_1007_ir(
+                tj as u64,
+                crate::generated_spec::CURVEK_MAX_K_SSOT as u64,
+            ) {
                 prev *= step_rate;
-                if prev > self.survival[j - 1] {
-                    self.survival[j - 1] = (1.0 - blend) * self.survival[j - 1] + blend * prev;
+                if prev > self.survival[tj - 1] {
+                    self.survival[tj - 1] = (1.0 - blend) * self.survival[tj - 1] + blend * prev;
                 }
+                tj += 1;
             }
         }
     }
@@ -92,10 +120,12 @@ impl CurveKSlotCurve {
     /// Expected emitted tokens `1 + sum_{j=1..k} P_hat(accept >= j)` for draft length `k`.
     #[inline]
     pub fn expected_emitted(&self, k: usize) -> f64 {
-        let kk = k.min(CURVEK_MAX_K);
+        let kk = crate::generated_low_ir::curvek_clamp_k_1007_ir(k as u64) as usize;
         let mut s = 1.0f64;
-        for &p in self.survival.iter().take(kk) {
-            s += p;
+        let mut idx = 0usize;
+        while crate::generated_low_ir::curvek_idx_lt_1007_ir(idx as u64, kk as u64) {
+            s += self.survival[idx];
+            idx += 1;
         }
         s
     }
@@ -124,8 +154,8 @@ impl CurveKCostModel {
     /// Default cost profile for `Qwen4-35B-A3B` + CUDA-Graphed `DFlash2` (`B = 8` block diffusion).
     pub fn qwen4_dflash2(spilled: bool) -> Self {
         Self {
-            num_experts: 256,
-            top_k: 8,
+            num_experts: crate::generated_low_ir::curvek_cost_default_experts_1007_ir() as usize,
+            top_k: crate::generated_low_ir::curvek_cost_default_top_k_1007_ir() as usize,
             solo_verify_ms: if spilled { 14.5 } else { 4.10 },
             draft_base_ms: if spilled { 1.00 } else { 0.68 },
             draft_per_tok_ms: if spilled { 0.01 } else { 0.004 },
@@ -137,15 +167,16 @@ impl CurveKCostModel {
     }
 
     pub fn reset(&mut self) {
-        self.measured_ms = [0.0; CURVEK_MAX_K + 1];
+        self.measured_ms = [0.0; crate::generated_spec::CURVEK_MAX_K_SSOT + 1];
         self.measured_b = 0;
     }
 
     /// Default cost profile for autoregressive `MTP` / `DSpark` (`Inkling-2-Mini` / `Qwen3.8` / `Qwen4`).
     pub fn autoregressive_mtp(num_experts: usize, solo_verify_ms: f64, spilled: bool) -> Self {
         Self {
-            num_experts: num_experts.max(16),
-            top_k: 8,
+            num_experts: crate::generated_low_ir::curvek_clamp_experts_1007_ir(num_experts as u64)
+                as usize,
+            top_k: crate::generated_low_ir::curvek_cost_default_top_k_1007_ir() as usize,
             solo_verify_ms: solo_verify_ms.max(0.25),
             draft_base_ms: solo_verify_ms * 0.06,
             draft_per_tok_ms: solo_verify_ms * 0.08,
@@ -159,7 +190,7 @@ impl CurveKCostModel {
     /// Roofline prior `T_step(B, k) = T_draft(B, k) + T_verify(B, k)` in milliseconds.
     #[inline]
     pub fn prior_step_ms(&self, b_slots: usize, k: usize) -> f64 {
-        let b = b_slots.max(1) as f64;
+        let b = crate::generated_low_ir::curvek_clamp_b_1007_ir(b_slots as u64) as f64;
         let m_rows = b * ((1 + k) as f64);
         let e = self.num_experts as f64;
         let tk = self.top_k as f64;
@@ -173,7 +204,7 @@ impl CurveKCostModel {
         let moe_frac = self.moe_solo_frac.clamp(0.10, 0.85);
         let dense_frac = 1.0 - moe_frac;
         let verify_ms = self.solo_verify_ms * (dense_frac * dense_amp + moe_frac * moe_amp);
-        let draft_ms = if k == 0 {
+        let draft_ms = if !crate::generated_low_ir::curvek_idx_lt_1007_ir(0, k as u64) {
             0.0
         } else {
             let b_scale = if self.batched_drafter {
@@ -191,24 +222,29 @@ impl CurveKCostModel {
     /// so `CurveK` never abandons a measured `k = 7` bucket for an uncalibrated optimistic prior (`#524`).
     #[inline]
     pub fn estimate_step_ms(&self, b_slots: usize, k: usize) -> f64 {
-        let b = b_slots.max(1);
-        let kk = k.min(CURVEK_MAX_K);
+        let b = crate::generated_low_ir::curvek_clamp_b_1007_ir(b_slots as u64) as usize;
+        let kk = crate::generated_low_ir::curvek_clamp_k_1007_ir(k as u64) as usize;
         let prior = self.prior_step_ms(b, kk);
         if self.measured_b == b {
             if self.measured_ms[kk] > 0.0 {
                 return 0.20 * prior + 0.80 * self.measured_ms[kk];
             }
-            if kk > 0 {
+            if crate::generated_low_ir::curvek_idx_lt_1007_ir(0, kk as u64) {
                 let mut ratio_sum = 0.0f64;
                 let mut ratio_cnt = 0usize;
-                for obs_k in 1..=CURVEK_MAX_K {
+                let mut obs_k = 1usize;
+                while crate::generated_low_ir::curvek_idx_le_1007_ir(
+                    obs_k as u64,
+                    crate::generated_spec::CURVEK_MAX_K_SSOT as u64,
+                ) {
                     let m_obs = self.measured_ms[obs_k];
                     if m_obs > 0.0 {
                         ratio_sum += m_obs / self.prior_step_ms(b, obs_k);
                         ratio_cnt += 1;
                     }
+                    obs_k += 1;
                 }
-                if ratio_cnt > 0 {
+                if crate::generated_low_ir::curvek_idx_lt_1007_ir(0, ratio_cnt as u64) {
                     let scale = (ratio_sum / (ratio_cnt as f64)).clamp(0.70, 1.85);
                     return prior * scale;
                 }
@@ -222,8 +258,8 @@ impl CurveKCostModel {
         if elapsed_ms <= 0.0 || !elapsed_ms.is_finite() {
             return;
         }
-        let b = b_slots.max(1);
-        let kk = k.min(CURVEK_MAX_K);
+        let b = crate::generated_low_ir::curvek_clamp_b_1007_ir(b_slots as u64) as usize;
+        let kk = crate::generated_low_ir::curvek_clamp_k_1007_ir(k as u64) as usize;
         if self.measured_b != b {
             self.measured_ms = [0.0; CURVEK_MAX_K + 1];
             self.measured_b = b;
@@ -239,9 +275,9 @@ impl CurveKCostModel {
 }
 
 /// Discrete pre-captured CUDA Graph verify batch buckets for single-slot (`C = 1`) TAPS (`#533`, `#928` Lean SSOT).
-pub const TAPS_GRAPH_BUCKETS_C1: &[usize] = &crate::generated_spec::TAPS_GRAPH_BUCKETS_C1_SSOT;
+pub const TAPS_GRAPH_BUCKETS_C1: &[usize] = crate::generated_spec::TAPS_GRAPH_BUCKETS_C1_SSOT;
 /// Discrete pre-captured CUDA Graph verify batch buckets for multi-slot (`C >= 2`, `#531` + `#533`, `#928` Lean SSOT).
-pub const TAPS_GRAPH_BUCKETS_MS: &[usize] = &crate::generated_spec::TAPS_GRAPH_BUCKETS_MS_SSOT;
+pub const TAPS_GRAPH_BUCKETS_MS: &[usize] = crate::generated_spec::TAPS_GRAPH_BUCKETS_MS_SSOT;
 
 /// Candidate node for TAPS prefix-conditioned tree pruning (`#533`, `arXiv:2606.00487` adaptation).
 #[derive(Clone, Copy, Debug)]
@@ -275,10 +311,13 @@ impl CurveKCostModel {
     #[inline]
     pub fn snap_to_graph_bucket(b: usize, buckets: &[usize]) -> usize {
         let mut best = buckets.first().copied().unwrap_or(1);
-        for &bk in buckets {
-            if bk <= b {
+        let mut bi = 0usize;
+        while crate::generated_low_ir::curvek_idx_lt_1007_ir(bi as u64, buckets.len() as u64) {
+            let bk = buckets[bi];
+            if crate::generated_low_ir::curvek_snap_bucket_fits_1007_ir(bk as u64, b as u64) {
                 best = bk;
             }
+            bi += 1;
         }
         best
     }
@@ -297,7 +336,7 @@ impl CurveKCostModel {
         buckets: &[usize],
     ) -> TapsPruningDecision {
         let n = candidates.len();
-        if n <= 1 {
+        if crate::generated_low_ir::curvek_idx_le_1007_ir(n as u64, 1) {
             let bk = Self::snap_to_graph_bucket(1, buckets);
             let ms = self.estimate_step_ms(b_slots, bk.saturating_sub(1));
             return TapsPruningDecision {
@@ -311,10 +350,15 @@ impl CurveKCostModel {
 
         let mut q = vec![0.0f64; n];
         q[0] = 1.0;
-        for i in 1..n {
-            let p_idx = candidates[i].parent.unwrap_or(0).min(i - 1);
+        let mut i = 1usize;
+        while crate::generated_low_ir::curvek_idx_lt_1007_ir(i as u64, n as u64) {
+            let p_idx = crate::generated_low_ir::taps_parent_idx_clamped_1007_ir(
+                candidates[i].parent.unwrap_or(0) as u64,
+                i as u64,
+            ) as usize;
             let cp = candidates[i].cond_prob.clamp(0.0, 1.0);
             q[i] = q[p_idx] * cp;
+            i += 1;
         }
 
         // Order non-root nodes by descending prefix survival `q[i]`, tie-breaking by ascending index `i`
@@ -328,14 +372,20 @@ impl CurveKCostModel {
         let mut best_ms = self.estimate_step_ms(b_slots, best_bucket.saturating_sub(1));
         let mut best_score = best_exp / best_ms;
 
-        for &bk in buckets {
-            if bk == 0 || bk > max_budget {
+        let mut bi = 0usize;
+        while crate::generated_low_ir::curvek_idx_lt_1007_ir(bi as u64, buckets.len() as u64) {
+            let bk = buckets[bi];
+            bi += 1;
+            if !crate::generated_low_ir::taps_bucket_valid_1007_ir(bk as u64, max_budget as u64) {
                 continue;
             }
             let take = bk.min(n);
             let mut exp_tok = 1.0f64;
-            for &idx in order.iter().take(take - 1) {
-                exp_tok += q[idx];
+            let mut ti = 0usize;
+            let take_non_root = take - 1;
+            while crate::generated_low_ir::curvek_idx_lt_1007_ir(ti as u64, take_non_root as u64) {
+                exp_tok += q[order[ti]];
+                ti += 1;
             }
             let ms = self.estimate_step_ms(b_slots, bk.saturating_sub(1));
             let score = exp_tok / ms;
@@ -381,21 +431,25 @@ impl CurveKController {
         let mut clean_buckets: Vec<usize> = buckets
             .iter()
             .copied()
-            .filter(|&k| k <= CURVEK_MAX_K)
+            .filter(|&k| {
+                crate::generated_low_ir::curvek_idx_le_1007_ir(
+                    k as u64,
+                    crate::generated_spec::CURVEK_MAX_K_SSOT as u64,
+                )
+            })
             .collect();
         if !clean_buckets.contains(&0) {
             clean_buckets.push(0);
         }
         clean_buckets.sort_unstable();
         clean_buckets.dedup();
+        let slot_cnt = crate::generated_low_ir::curvek_clamp_b_1007_ir(n_slots as u64) as usize;
         Self {
-            slots: (0..n_slots.max(1))
-                .map(|_| CurveKSlotCurve::new())
-                .collect(),
+            slots: (0..slot_cnt).map(|_| CurveKSlotCurve::new()).collect(),
             buckets: clean_buckets,
             cost,
             alpha: 0.22,
-            probe_interval: 12,
+            probe_interval: crate::generated_low_ir::curvek_ctrl_probe_interval_1007_ir() as u32,
             zero_streak: 0,
             steps: 0,
             bucket_hist: [0; CURVEK_MAX_K + 1],
@@ -405,7 +459,7 @@ impl CurveKController {
     pub fn for_qwen4_dflash2(n_slots: usize, spilled: bool) -> Self {
         Self::new(
             n_slots,
-            CURVEK_DFLASH2_BUCKETS,
+            crate::generated_spec::CURVEK_DFLASH2_BUCKETS_SSOT,
             CurveKCostModel::qwen4_dflash2(spilled),
         )
     }
@@ -413,14 +467,16 @@ impl CurveKController {
     pub fn for_mtp(n_slots: usize, num_experts: usize, solo_ms: f64, spilled: bool) -> Self {
         Self::new(
             n_slots,
-            CURVEK_DEFAULT_BUCKETS,
+            crate::generated_spec::CURVEK_DEFAULT_BUCKETS_SSOT,
             CurveKCostModel::autoregressive_mtp(num_experts, solo_ms, spilled),
         )
     }
 
     pub fn reset(&mut self) {
-        for s in &mut self.slots {
-            s.reset();
+        let mut idx = 0usize;
+        while crate::generated_low_ir::curvek_idx_lt_1007_ir(idx as u64, self.slots.len() as u64) {
+            self.slots[idx].reset();
+            idx += 1;
         }
         self.cost.reset();
         self.zero_streak = 0;
@@ -429,19 +485,27 @@ impl CurveKController {
     }
 
     pub fn ensure_slots(&mut self, n_slots: usize) {
-        while self.slots.len() < n_slots {
+        while crate::generated_low_ir::curvek_idx_lt_1007_ir(
+            self.slots.len() as u64,
+            n_slots as u64,
+        ) {
             self.slots.push(CurveKSlotCurve::new());
         }
     }
 
     /// Discrete CUDA-Graph-compatible candidate buckets clamped to `max_k` (`0` always included).
     pub fn valid_buckets(&self, max_k: usize) -> Vec<usize> {
-        let cap = max_k.min(CURVEK_MAX_K);
-        let mut out: Vec<usize> = self.buckets.iter().copied().filter(|&b| b <= cap).collect();
+        let cap = crate::generated_low_ir::curvek_clamp_k_1007_ir(max_k as u64) as usize;
+        let mut out: Vec<usize> = self
+            .buckets
+            .iter()
+            .copied()
+            .filter(|&b| crate::generated_low_ir::curvek_idx_le_1007_ir(b as u64, cap as u64))
+            .collect();
         if !out.contains(&0) {
             out.insert(0, 0);
         }
-        if cap > 0 && !out.contains(&cap) {
+        if crate::generated_low_ir::curvek_idx_lt_1007_ir(0, cap as u64) && !out.contains(&cap) {
             out.push(cap);
         }
         out.sort_unstable();
@@ -455,11 +519,14 @@ impl CurveKController {
         if active_slots.is_empty() {
             return 0.0;
         }
-        let kk = k.min(CURVEK_MAX_K);
+        let kk = crate::generated_low_ir::curvek_clamp_k_1007_ir(k as u64) as usize;
         let mut total_emit = 0.0f64;
-        for &s in active_slots {
+        let mut si = 0usize;
+        while crate::generated_low_ir::curvek_idx_lt_1007_ir(si as u64, active_slots.len() as u64) {
+            let s = active_slots[si];
             let idx = s.min(self.slots.len() - 1);
             total_emit += self.slots[idx].expected_emitted(kk);
+            si += 1;
         }
         let t_ms = self.cost.estimate_step_ms(active_slots.len(), kk);
         (total_emit * 1000.0) / t_ms
@@ -467,8 +534,9 @@ impl CurveKController {
 
     /// Selects `k* = argmax_{k in valid_buckets(max_k)} Throughput(B, k)` with periodic re-probe.
     pub fn recommend_k(&mut self, active_slots: &[usize], max_k: usize) -> usize {
-        let cap = max_k.min(CURVEK_MAX_K);
-        if cap == 0 || active_slots.is_empty() {
+        let cap = crate::generated_low_ir::curvek_clamp_k_1007_ir(max_k as u64) as usize;
+        if !crate::generated_low_ir::curvek_idx_lt_1007_ir(0, cap as u64) || active_slots.is_empty()
+        {
             self.bucket_hist[0] += 1;
             return 0;
         }
@@ -476,7 +544,9 @@ impl CurveKController {
         let cands = self.valid_buckets(cap);
         let mut best_k = 0usize;
         let mut best_thr = self.estimated_throughput_tok_s(active_slots, 0);
-        for &k in cands.iter().skip(1) {
+        let mut ci = 1usize;
+        while crate::generated_low_ir::curvek_idx_lt_1007_ir(ci as u64, cands.len() as u64) {
+            let k = cands[ci];
             let thr = self.estimated_throughput_tok_s(active_slots, k);
             // Require >= 1.5% margin over `k = 0` so borderline prose cleanly picks `k* = 0`.
             let margin = if best_k == 0 { 1.015 } else { 1.0 };
@@ -484,10 +554,14 @@ impl CurveKController {
                 best_thr = thr;
                 best_k = k;
             }
+            ci += 1;
         }
         if best_k == 0 {
             self.zero_streak += 1;
-            if self.probe_interval > 0 && self.zero_streak >= self.probe_interval {
+            if crate::generated_low_ir::curvek_ctrl_should_probe_1007_ir(
+                self.probe_interval as u64,
+                self.zero_streak as u64,
+            ) {
                 self.zero_streak = 0;
                 // Pick smallest positive probe bucket (`>= 2` if available, else `1`) to re-sample curve
                 best_k = cands
@@ -508,14 +582,16 @@ impl CurveKController {
     /// Convenience single-slot (`C = 1`) selector for `slot`.
     #[inline]
     pub fn recommend_slot_k(&mut self, slot: usize, max_k: usize) -> usize {
-        self.recommend_k(&[slot], max_k)
+        let cap = crate::generated_low_ir::curvek_clamp_k_1007_ir(max_k as u64) as usize;
+        self.recommend_k(&[slot], cap)
     }
 
     /// Updates slot `slot`'s survival curve after verifying `drafted` tokens with `accepted` matches.
     #[inline]
     pub fn observe_slot(&mut self, slot: usize, drafted: usize, accepted: usize) {
+        let clamped_d = crate::generated_low_ir::curvek_clamp_k_1007_ir(drafted as u64) as usize;
         self.ensure_slots(slot + 1);
-        self.slots[slot].observe(drafted, accepted, self.alpha);
+        self.slots[slot].observe(clamped_d, accepted, self.alpha);
     }
 
     /// Updates both per-slot survival curves and online step-time EMA after a batched step.
@@ -525,8 +601,12 @@ impl CurveKController {
         chosen_k: usize,
         elapsed_ms: f64,
     ) {
-        for &(slot, drafted, accepted) in slot_outcomes {
+        let mut oi = 0usize;
+        while crate::generated_low_ir::curvek_idx_lt_1007_ir(oi as u64, slot_outcomes.len() as u64)
+        {
+            let (slot, drafted, accepted) = slot_outcomes[oi];
             self.observe_slot(slot, drafted, accepted);
+            oi += 1;
         }
         if !slot_outcomes.is_empty() {
             self.cost
@@ -537,10 +617,16 @@ impl CurveKController {
     /// Formats a compact human-readable summary of selected `k*` bucket counts (`Gate 4` receipt).
     pub fn format_bucket_summary(&self) -> String {
         let mut parts = Vec::new();
-        for (k, &cnt) in self.bucket_hist.iter().enumerate() {
-            if cnt > 0 {
+        let mut k = 0usize;
+        while crate::generated_low_ir::curvek_idx_lt_1007_ir(
+            k as u64,
+            self.bucket_hist.len() as u64,
+        ) {
+            let cnt = self.bucket_hist[k];
+            if crate::generated_low_ir::curvek_idx_lt_1007_ir(0, cnt) {
                 parts.push(format!("k={k}:{cnt}"));
             }
+            k += 1;
         }
         if parts.is_empty() {
             "none".to_string()
@@ -557,7 +643,10 @@ impl SuffixDrafter {
     /// Searches backwards in `history` (`prompt + accepted + next_tok`) for the longest
     /// suffix match (`n = 4, 3, 2`) and returns up to `max_k` continuation tokens.
     pub fn draft_from_history(history: &[u32], next_tok: u32, max_k: usize) -> Vec<u32> {
-        if max_k == 0 || history.len() < 4 {
+        let min_hist = crate::generated_low_ir::suffix_short_gram_1007_ir(0) as usize;
+        if !crate::generated_low_ir::curvek_idx_lt_1007_ir(0, max_k as u64)
+            || crate::generated_low_ir::curvek_idx_lt_1007_ir(history.len() as u64, min_hist as u64)
+        {
             return Vec::new();
         }
         let mut full = Vec::with_capacity(history.len() + 1);
@@ -565,15 +654,24 @@ impl SuffixDrafter {
         full.push(next_tok);
         let n_tot = full.len();
         let search_limit = n_tot.saturating_sub(max_k + 1);
+        let search_win = crate::generated_low_ir::suffix_short_search_win_1007_ir() as usize;
+        let num_grams = crate::generated_low_ir::suffix_short_num_grams_1007_ir();
 
-        for gram in [4usize, 3, 2] {
-            if n_tot <= gram + max_k {
+        let mut gi = 0u64;
+        while crate::generated_low_ir::curvek_idx_lt_1007_ir(gi, num_grams) {
+            let gram = crate::generated_low_ir::suffix_short_gram_1007_ir(gi) as usize;
+            gi += 1;
+            if crate::generated_low_ir::curvek_idx_le_1007_ir(n_tot as u64, (gram + max_k) as u64) {
                 continue;
             }
             let needle = &full[n_tot - gram..];
-            let start_min = search_limit.saturating_sub(2048);
+            let start_min = search_limit.saturating_sub(search_win);
             let mut pos = search_limit;
-            while pos >= start_min + gram {
+            while crate::generated_low_ir::suffix_short_pos_continue_1007_ir(
+                pos as u64,
+                start_min as u64,
+                gram as u64,
+            ) {
                 pos -= 1;
                 if &full[pos + 1 - gram..=pos] == needle {
                     let avail = (n_tot - 1 - pos).min(max_k);
@@ -868,6 +966,7 @@ pub struct Q4SlotSuffixBank {
 
 impl Default for Q4SlotSuffixBank {
     fn default() -> Self {
+        let _slots = crate::generated_spec::Q4_SUFFIX_BANK_SLOTS_SSOT;
         Self::new()
     }
 }
@@ -901,7 +1000,14 @@ impl Q4SlotSuffixBank {
 
     #[inline]
     pub fn get(&self, slot: usize) -> Option<Q4SlotSuffixCursor> {
-        self.slots.get(slot).copied().flatten()
+        if crate::generated_low_ir::curvek_idx_lt_1007_ir(
+            slot as u64,
+            crate::generated_spec::Q4_SUFFIX_BANK_SLOTS_SSOT as u64,
+        ) {
+            self.slots[slot]
+        } else {
+            None
+        }
     }
 
     #[inline]
@@ -954,10 +1060,12 @@ impl Q4SlotSuffixBank {
         let new_src = c.src_pos + delta;
         // Verify all `delta` newly committed tokens match `history[c.src_pos .. new_src]`.
         let at = |i: usize| if i + 1 == n { cur_tok } else { history[i] };
-        for j in 0..delta {
+        let mut j = 0usize;
+        while crate::generated_low_ir::curvek_idx_lt_1007_ir(j as u64, delta as u64) {
             if at(c.anchored_n + j) != history[c.src_pos + j] {
                 return None;
             }
+            j += 1;
         }
         Some((new_src, new_m, history[new_src..new_src + take].to_vec()))
     }
@@ -984,14 +1092,14 @@ pub struct ForesparkConfig {
 }
 
 pub const FORESPARK_DEFAULT_BUCKETS: &[usize] =
-    &crate::generated_spec::FORESPARK_DEFAULT_BUCKETS_SSOT;
+    crate::generated_spec::FORESPARK_DEFAULT_BUCKETS_SSOT;
 
 impl Default for ForesparkConfig {
     fn default() -> Self {
         Self {
             min_first_survival: 0.15,
-            max_per_slot_k: 7,
-            buckets: FORESPARK_DEFAULT_BUCKETS,
+            max_per_slot_k: crate::generated_low_ir::forespark_default_max_k_1007_ir() as usize,
+            buckets: crate::generated_spec::FORESPARK_DEFAULT_BUCKETS_SSOT,
             continuous_weight: 0.65,
             bucket_weight: 0.35,
             fixed_overhead_ms: 0.68,
@@ -1019,10 +1127,13 @@ pub struct ForesparkAllocator;
 impl ForesparkAllocator {
     #[inline]
     pub fn next_bucket(rows: usize, buckets: &[usize]) -> usize {
-        for &b in buckets {
-            if b >= rows {
+        let mut bi = 0usize;
+        while crate::generated_low_ir::curvek_idx_lt_1007_ir(bi as u64, buckets.len() as u64) {
+            let b = buckets[bi];
+            if crate::generated_low_ir::forespark_bucket_covers_1007_ir(b as u64, rows as u64) {
                 return b;
             }
+            bi += 1;
         }
         rows
     }
@@ -1040,7 +1151,7 @@ impl ForesparkAllocator {
         cfg: &ForesparkConfig,
     ) -> ForesparkAllocation {
         let c = slot_curves.len();
-        if c == 0 {
+        if !crate::generated_low_ir::curvek_idx_lt_1007_ir(0, c as u64) {
             return ForesparkAllocation {
                 per_slot_k: Vec::new(),
                 total_rows: 0,
@@ -1049,17 +1160,26 @@ impl ForesparkAllocator {
                 throughput_tok_per_ms: 0.0,
             };
         }
-        let max_k = cfg.max_per_slot_k.min(CURVEK_MAX_K);
+        let max_k =
+            crate::generated_low_ir::curvek_clamp_k_1007_ir(cfg.max_per_slot_k as u64) as usize;
         let mut cands: Vec<(usize, usize, f64)> = Vec::with_capacity(c * max_k);
-        for (s, curve) in slot_curves.iter().enumerate() {
-            if max_k == 0 || curve.survival[0] < cfg.min_first_survival {
+        let mut s = 0usize;
+        while crate::generated_low_ir::curvek_idx_lt_1007_ir(s as u64, c as u64) {
+            let curve = &slot_curves[s];
+            if !crate::generated_low_ir::curvek_idx_lt_1007_ir(0, max_k as u64)
+                || curve.survival[0] < cfg.min_first_survival
+            {
                 // Zero-floor: slot stays at k_s = 0 (draft skip).
+                s += 1;
                 continue;
             }
-            for j in 1..=max_k {
+            let mut j = 1usize;
+            while crate::generated_low_ir::curvek_idx_le_1007_ir(j as u64, max_k as u64) {
                 let p = curve.survival[j - 1].clamp(0.0, 1.0);
                 cands.push((s, j, p));
+                j += 1;
             }
+            s += 1;
         }
         // Deterministic descending sort by marginal survival probability, then slot asc, depth asc.
         cands.sort_by(|a, b| {
@@ -1082,7 +1202,9 @@ impl ForesparkAllocator {
         let mut best_tp = best_exp / t0;
 
         let mut cum_exp = c as f64;
-        for (idx, &(_, _, p)) in cands.iter().enumerate() {
+        let mut idx = 0usize;
+        while crate::generated_low_ir::curvek_idx_lt_1007_ir(idx as u64, cands.len() as u64) {
+            let (_, _, p) = cands[idx];
             cum_exp += p;
             let m = idx + 1;
             let rows = c + m;
@@ -1094,11 +1216,14 @@ impl ForesparkAllocator {
                 best_exp = cum_exp;
                 best_bucket = b;
             }
+            idx += 1;
         }
 
         let mut per_slot_k = vec![0usize; c];
-        for &(s, _, _) in cands.iter().take(best_m) {
-            per_slot_k[s] += 1;
+        let mut mi = 0usize;
+        while crate::generated_low_ir::curvek_idx_lt_1007_ir(mi as u64, best_m as u64) {
+            per_slot_k[cands[mi].0] += 1;
+            mi += 1;
         }
         let total_rows = c + best_m;
         debug_assert_eq!(total_rows, c + per_slot_k.iter().sum::<usize>());
