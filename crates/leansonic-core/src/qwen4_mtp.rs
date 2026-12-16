@@ -6105,6 +6105,42 @@ impl Qwen4GpuEngine {
             } else {
                 -1
             };
+            // Issue #969: When all non-forced rows in a resident greedy BF16-head verify window
+            // (`b <= 8`) have 2..=64 allowed token IDs, evaluate only those exact BF16 rows in 1
+            // zero-alloc kernel launch (`0-ULP` FMA order, `finish_aux(true)` for #953 `read_logits`).
+            if self.sampling_temp == 0.0
+                && !self.certified_rounding
+                && self.spilled_layers == 0
+                && b <= 8
+                && self.slot_masks.guided_few_allowed_mode_969 != 0
+            {
+                if let DenseWeight::Bf16(w_buf) = &self.lm_head {
+                    if let Some((mut plan, n_rows)) = build_guided_few_allowed_plan_969(
+                        row_masks,
+                        b,
+                        forbid_id,
+                        GUIDED_FEW_ALLOWED_MAX_T_969,
+                    ) {
+                        let mut w_ptr = w_buf.ptr;
+                        let mut x_ptr = pf_x;
+                        let mut am_ptr = argmax_b;
+                        let mut f_args: [*mut c_void; 4] = [
+                            (&mut w_ptr as *mut CUdeviceptr).cast(),
+                            (&mut x_ptr as *mut CUdeviceptr).cast(),
+                            (&mut am_ptr as *mut CUdeviceptr).cast(),
+                            (&mut plan as *mut Q4FewAllowedPlan969).cast(),
+                        ];
+                        self.launch(
+                            self.fns.cert_head_few_allowed_bf16,
+                            n_rows as u32,
+                            1,
+                            256,
+                            &mut f_args,
+                        )?;
+                        return finish_aux(true);
+                    }
+                }
+            }
             if guided_verify_uses_cert_head_953(
                 non_forced,
                 self.certified_rounding,
@@ -7532,6 +7568,82 @@ pub(crate) fn guided_verify_uses_cert_head_953(
     non_forced == 0 || (non_forced <= 3 && !certified_rounding && has_cert_head && is_bf16_lm_head)
 }
 
+/// Maximum allowed token IDs per non-forced row for `#969` direct sparse BF16 LM-head evaluation.
+pub(crate) const GUIDED_FEW_ALLOWED_MAX_T_969: usize = 64;
+
+/// By-value CUDA kernel parameter struct matching `Q4FewAllowedPlan969` in
+/// `kernels/include/qwen4/05_spec_verify_and_mask.cuh` (exact `2,076 B`, `align 4`, `0` padding).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Q4FewAllowedPlan969 {
+    pub(crate) ids: [u32; 512],
+    pub(crate) row_off: [u16; 9],
+    pub(crate) row_idx: [u8; 8],
+    pub(crate) _pad: [u8; 2],
+}
+
+/// Extract ascending eligible token IDs (excluding `forbid_id`) for every non-forced row in a
+/// guided verify window (`b <= 8`, `#969`).
+/// Returns `Some((plan, n_rows))` **iff** `n_rows >= 1` AND **every** non-forced row has
+/// `2 <= count <= max_per_row`; otherwise returns `None` (fail closed to existing head path).
+pub(crate) fn build_guided_few_allowed_plan_969(
+    row_masks: &[Option<crate::grammar::AllowBitset>],
+    b: usize,
+    forbid_id: i32,
+    max_per_row: usize,
+) -> Option<(Q4FewAllowedPlan969, usize)> {
+    if b == 0 || b > 8 || !(2..=GUIDED_FEW_ALLOWED_MAX_T_969).contains(&max_per_row) {
+        return None;
+    }
+    let mut plan = Q4FewAllowedPlan969 {
+        ids: [0u32; 512],
+        row_off: [0u16; 9],
+        row_idx: [0u8; 8],
+        _pad: [0u8; 2],
+    };
+    let mut n_rows = 0usize;
+    let mut cursor = 0usize;
+    for (j, m_opt) in row_masks.iter().enumerate().take(b) {
+        let Some(bs) = m_opt else { continue };
+        let start = cursor;
+        let words = bs.as_u32_slice();
+        let n_vocab = bs.n_vocab();
+        let mut count = 0usize;
+        for (wi, &word) in words.iter().enumerate() {
+            let mut w = word;
+            while w != 0 {
+                let bit = w.trailing_zeros() as usize;
+                w &= w - 1;
+                let tid = (wi << 5) + bit;
+                if tid >= n_vocab {
+                    break;
+                }
+                if tid as i32 == forbid_id {
+                    continue;
+                }
+                count += 1;
+                if count > max_per_row || cursor >= 512 {
+                    return None;
+                }
+                plan.ids[cursor] = tid as u32;
+                cursor += 1;
+            }
+        }
+        if count < 2 {
+            return None;
+        }
+        plan.row_idx[n_rows] = j as u8;
+        plan.row_off[n_rows] = start as u16;
+        n_rows += 1;
+        plan.row_off[n_rows] = cursor as u16;
+    }
+    if n_rows == 0 {
+        None
+    } else {
+        Some((plan, n_rows))
+    }
+}
+
 #[cfg(test)]
 mod tests_788 {
     use super::*;
@@ -7839,5 +7951,69 @@ mod tests_788 {
                 rc.as_ref().map(|b| b.as_u32_slice())
             );
         }
+    }
+
+    #[test]
+    fn guided_few_allowed_plan_extraction_and_abi_969() {
+        use crate::grammar::AllowBitset;
+
+        // 1. Exact C ABI layout matching `Q4FewAllowedPlan969` in `05_spec_verify_and_mask.cuh`
+        assert_eq!(core::mem::size_of::<Q4FewAllowedPlan969>(), 2076);
+        assert_eq!(core::mem::align_of::<Q4FewAllowedPlan969>(), 4);
+        assert_eq!(core::mem::offset_of!(Q4FewAllowedPlan969, ids), 0);
+        assert_eq!(core::mem::offset_of!(Q4FewAllowedPlan969, row_off), 2048);
+        assert_eq!(core::mem::offset_of!(Q4FewAllowedPlan969, row_idx), 2066);
+
+        let make_bs = |ids: &[usize]| {
+            let mut bs = AllowBitset::new_empty(Q4_VOCAB);
+            for &id in ids {
+                bs.allow(id);
+            }
+            bs
+        };
+
+        // 2. Boundary counts: 0 -> None, 1 -> None, 2 -> Some, 64 -> Some, 65 -> None
+        assert!(build_guided_few_allowed_plan_969(&[Some(make_bs(&[]))], 1, -1, 64).is_none());
+        assert!(build_guided_few_allowed_plan_969(&[Some(make_bs(&[42]))], 1, -1, 64).is_none());
+        let (p2, n2) =
+            build_guided_few_allowed_plan_969(&[Some(make_bs(&[1000, 7]))], 1, -1, 64).unwrap();
+        assert_eq!(n2, 1);
+        assert_eq!(p2.row_idx[0], 0);
+        assert_eq!(&p2.ids[0..2], &[7, 1000]); // strictly ascending!
+
+        // 3. forbid_id reduces count 2 -> 1 -> MUST fail closed to None
+        assert!(
+            build_guided_few_allowed_plan_969(&[Some(make_bs(&[7, 1000]))], 1, 7, 64).is_none()
+        );
+        // forbid_id reduces count 3 -> 2 -> Some with forbid_id omitted
+        let (pf, nf) =
+            build_guided_few_allowed_plan_969(&[Some(make_bs(&[7, 1000, 248_000]))], 1, 1000, 64)
+                .unwrap();
+        assert_eq!(nf, 1);
+        assert_eq!(&pf.ids[0..2], &[7, 248_000]);
+
+        // 4. Exact T=64 passes, T+1=65 rejects, mixed forced (None) + non-forced preserves original row_idx
+        let ids64: Vec<usize> = (0..64).map(|k| k * 37 + 3).collect();
+        let ids65: Vec<usize> = (0..65).map(|k| k * 37 + 3).collect();
+        let masks_ok = vec![
+            None,
+            Some(make_bs(&ids64)),
+            None,
+            Some(make_bs(&[5, 9, 13])),
+        ];
+        let (pm, nm) = build_guided_few_allowed_plan_969(&masks_ok, 4, -1, 64).unwrap();
+        assert_eq!(nm, 2);
+        assert_eq!(pm.row_idx[0], 1);
+        assert_eq!(pm.row_idx[1], 3);
+        assert_eq!((pm.row_off[0], pm.row_off[1], pm.row_off[2]), (0, 64, 67));
+        assert_eq!(&pm.ids[64..67], &[5, 9, 13]);
+
+        let masks_over = vec![Some(make_bs(&[5, 9])), Some(make_bs(&ids65))];
+        assert!(build_guided_few_allowed_plan_969(&masks_over, 2, -1, 64).is_none());
+
+        // 5. All-forced (`n_rows == 0`) or `b > 8` fails closed to None
+        assert!(build_guided_few_allowed_plan_969(&[None, None], 2, -1, 64).is_none());
+        let nine = vec![Some(make_bs(&[1, 2])); 9];
+        assert!(build_guided_few_allowed_plan_969(&nine, 9, -1, 64).is_none());
     }
 }

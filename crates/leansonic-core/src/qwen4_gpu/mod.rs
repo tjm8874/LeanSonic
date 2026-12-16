@@ -249,6 +249,7 @@ struct Q4Kernels {
     vf_qsa_score_blocks: CUfunction,
     hc_up_mix4_b8: CUfunction,
     mask_logits_allow_bitset: CUfunction,
+    cert_head_few_allowed_bf16: CUfunction,
     // Phase 8 (v2.8.0 / Issue #510) Layer-Selective Planar Block-128 Quantized Dense/Shared/HC Kernels
     pf_fp8_quant_act: CUfunction,
     bq_i8_quant_act_w8: CUfunction,
@@ -517,6 +518,7 @@ impl Q4Kernels {
             vf_qsa_score_blocks: load("q4_vf_qsa_score_blocks")?,
             hc_up_mix4_b8: load("q4_hc_up_mix4_b8")?,
             mask_logits_allow_bitset: load("q4_mask_logits_allow_bitset")?,
+            cert_head_few_allowed_bf16: load("q4_cert_head_few_allowed_bf16")?,
             pf_fp8_quant_act: load("q4_pf_fp8_quant_act")?,
             bq_i8_quant_act_w8: load("q4_bq_i8_quant_act_w8")?,
             bq_gemv_b8: load("q4_bq_gemv_b8")?,

@@ -4686,5 +4686,75 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_sample_top64_exact(
     q4_pdl_trigger();
 }
 
+// ============================================================================
+// Issue #969: Guided Few-Allowed Direct BF16 LM-Head Argmax (`0-ULP`)
+// ============================================================================
+// Parameter pack passed by value (exact 2,076 B <= 4,096 B CUDA param buffer, 0 B extra VRAM,
+// 0 per-window H2D memcpy, 0 new CUDA Graph captures).
+// Every non-forced row in a guided verify window (b <= 8) with 2..64 allowed IDs executes 1 CTA
+// (256 threads = 8 warps), reusing `q4_cert_head::eval_exact_row_warp` for bit-exact FMA &
+// `warp_sum` order matching `q4_bf16_gemv` / `q4_argmax_vocab` (including ±0, NaN, ties, -inf).
+struct Q4FewAllowedPlan969 {
+    uint32_t ids[512];    // offset 0..2048    (up to 8 rows x 64 allowed token IDs)
+    uint16_t row_off[9];  // offset 2048..2066 (CSR offsets into ids[0..512])
+    uint8_t  row_idx[8];  // offset 2066..2074 (original window row index j in 0..7)
+    uint8_t  _pad[2];     // offset 2074..2076 (explicit 4-byte alignment)
+};
+
+extern "C" __global__ void __launch_bounds__(256, 2) q4_cert_head_few_allowed_bf16(
+    const uint16_t* __restrict__ w_bf16,
+    const float* __restrict__ pf_x,
+    int32_t* __restrict__ argmax_b,
+    Q4FewAllowedPlan969 plan) {
+    q4_pdl_wait();
+    const int cta = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int row = static_cast<int>(plan.row_idx[cta]);
+
+    __shared__ float4 sm_x4[512];     // 8,192 B
+    __shared__ uint64_t sm_best[8];   //    64 B (Total = 8,256 B -> 6 CTAs/SM inside 64 KiB)
+
+    const float4* x4 = reinterpret_cast<const float4*>(pf_x + static_cast<size_t>(row) * kQ4D);
+    sm_x4[tid] = x4[tid];
+    sm_x4[tid + 256] = x4[tid + 256];
+    __syncthreads();
+
+    const int beg = static_cast<int>(plan.row_off[cta]);
+    const int end = static_cast<int>(plan.row_off[cta + 1]);
+    uint64_t best_key = 0ULL;
+    for (int k = beg + warp_id; k < end; k += 8) {
+        const int32_t v = static_cast<int32_t>(plan.ids[k]);
+        const float score = q4_cert_head::eval_exact_row_warp(w_bf16, v, sm_x4, lane);
+        if (lane == 0) {
+            // Normalize -0.0f to +0.0f so ±0 ties break strictly by smaller token ID, matching q4_argmax_vocab!
+            const float s_norm = (score == 0.0f) ? 0.0f : score;
+            const uint64_t key = q4_cert_head::pack_lex_key_gt_neginf(s_norm, v);
+            if (key > best_key) {
+                best_key = key;
+            }
+        }
+    }
+    if (lane == 0) {
+        sm_best[warp_id] = best_key;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        uint64_t g_best = 0ULL;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            const uint64_t wk = sm_best[w];
+            if (wk > g_best) {
+                g_best = wk;
+            }
+        }
+        argmax_b[row] = q4_cert_head::unpack_lex_id(g_best);
+    }
+    q4_pdl_trigger();
+}
+
+
 
 
