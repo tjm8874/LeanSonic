@@ -1174,3 +1174,15 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   (`string_body_grouped_accept_equiv_968`, `string_body_post_quote_suffix_state_equiv_968`) in
   `spec/LeanSonic/Proofs/GrammarBitset.lean` were authored completely from scratch for LeanSonic;
   zero external code was copied.
+
+## Single-GPU VMM Generic L2-ROP Lossless Compression (`#967`)
+
+- **Clean-room inspiration:** *Basalt* Issue `#2804` (`MIT License`, `jesdga95/basalt`, referencing
+  Blackwell L2-ROP hardware compression findings in `blackwellsmatter.com` note `#006`).
+  The Lean 4 SSOT fail-closed selector (`selectVmmCompressionType967`, `select_vmm_compression_type_967_ir`,
+  `vmm_compression_fail_closed_967`, `vmm_compression_granularity_conservation_967`,
+  `vmm_compression_abi_offset_967`) in `spec/LeanSonic/Proofs/VramAdmission.lean` and the dynamic
+  CUDA Driver API `CU_DEVICE_ATTRIBUTE_GENERIC_COMPRESSION_SUPPORTED` (`107`) /
+  `cuMemGetAllocationPropertiesFromHandle` / opt-in `LEANSONIC_VMM_COMP_GENERIC` wiring in
+  `crates/leansonic-core/src/cuda_ffi.rs` were authored completely from scratch for LeanSonic;
+  zero external code was copied.

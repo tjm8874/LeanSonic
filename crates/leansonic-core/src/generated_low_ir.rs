@@ -272,3 +272,11 @@ pub const fn plan_q4_bq_multi4_v320_packed_ir(tot_rows: u64, cols: u64, b: u64, 
 pub const fn is_superseded_tail_snapshot_966_ir(same_identity: bool, e_len: u64, c_len: u64, lcp_len: u64, e_deepest_shared_ckpt: u64, c_covers_shared_ckpt: bool) -> bool {
     (if (((((!(same_identity)) || ((e_len) == (0u64))) || ((lcp_len) == (0u64))) || ((e_len) < (lcp_len))) || ((c_len) < (lcp_len))) { false } else { (if (((e_len) < (c_len)) && ((lcp_len) == (e_len))) { true } else { ({ let tail_diff: u64 = (e_len).saturating_sub(lcp_len); (((((tail_diff) <= (((e_len) >> 2u32))) && ((0u64) < (e_deepest_shared_ckpt))) && ((e_deepest_shared_ckpt) <= (lcp_len))) && c_covers_shared_ckpt) }) }) })
 }
+
+/// Lean #967 LowRustIR: fail-closed selector returning CU_MEM_ALLOCATION_COMP_GENERIC (1) iff single-GPU, zero export handle_types, device supported (attr 107), and opt-in enabled; otherwise 0.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn select_vmm_compression_type_967_ir(single_gpu: bool, handle_types: u64, dev_supported: bool, env_opt: bool) -> u64 {
+    (if (((single_gpu && ((handle_types) == (0u64))) && dev_supported) && env_opt) { 1u64 } else { 0u64 })
+}
