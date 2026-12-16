@@ -399,16 +399,42 @@ impl StickySlotTable {
         prompt: &[u32],
         dec: Option<&dyn TokenByteDecoder>,
     ) -> bool {
-        if self.has_strict_prefix_hit(prompt) {
-            return true;
+        self.has_strict_prefix_hit_respelled_filtered(prompt, dec, |_, _, _| true)
+    }
+
+    /// Issue `#1032`: Like [`Self::has_strict_prefix_hit_respelled`], filtering live `IdleCached`
+    /// candidates by `allow_live(slot_id, eff_prompt_len, reuse_len)`.
+    pub fn has_strict_prefix_hit_respelled_filtered(
+        &self,
+        prompt: &[u32],
+        dec: Option<&dyn TokenByteDecoder>,
+        allow_live: impl Fn(usize, usize, usize) -> bool,
+    ) -> bool {
+        if prompt.len() > 1 {
+            for (slot_id, st) in self.slots.iter().enumerate() {
+                if let StickySlotState::IdleCached { tokens, .. } = st {
+                    if !tokens.is_empty()
+                        && tokens.len() < prompt.len()
+                        && prompt.starts_with(tokens.as_slice())
+                        && allow_live(slot_id, prompt.len(), tokens.len())
+                    {
+                        return true;
+                    }
+                }
+            }
         }
         let Some(dec) = dec else {
             return false;
         };
-        self.slots.iter().any(|st| match st {
+        self.slots.iter().enumerate().any(|(slot_id, st)| match st {
             StickySlotState::IdleCached { tokens, .. } => {
                 let m = reconcile_respelled_prefix(tokens, prompt, dec);
-                !tokens.is_empty() && m.held_end == tokens.len() && m.prompt_end < prompt.len()
+                if !tokens.is_empty() && m.held_end == tokens.len() && m.prompt_end < prompt.len() {
+                    let eff_len = tokens.len() + (prompt.len() - m.prompt_end);
+                    allow_live(slot_id, eff_len, tokens.len())
+                } else {
+                    false
+                }
             }
             _ => false,
         })
@@ -619,6 +645,20 @@ impl StickySlotTable {
         store: &'a mut GdnPromptEndStore,
         dec: Option<&dyn TokenByteDecoder>,
     ) -> Option<(usize, &'a GdnPromptEndCheckpoint, Option<Vec<u32>>)> {
+        self.find_and_acquire_checkpoint_slot_respelled_filtered(prompt, store, dec, |_, _, _| true)
+    }
+
+    /// Issue `#1032`: Like [`Self::find_and_acquire_checkpoint_slot_respelled`], additionally
+    /// filtering candidate checkpoints by `allow_ckpt(eff_prompt_len, ckpt_pos, ckpt_mode)` so
+    /// non-`0-ULP` checkpoints (e.g. `RestingInt8ValueAxis` or non-64-aligned splits) are skipped
+    /// and fail closed cleanly.
+    pub fn find_and_acquire_checkpoint_slot_respelled_filtered<'a>(
+        &mut self,
+        prompt: &[u32],
+        store: &'a mut GdnPromptEndStore,
+        dec: Option<&dyn TokenByteDecoder>,
+        allow_ckpt: impl Fn(usize, usize, GdnRestQuantMode) -> bool,
+    ) -> Option<(usize, &'a GdnPromptEndCheckpoint, Option<Vec<u32>>)> {
         if prompt.len() <= 1 {
             return None;
         }
@@ -630,7 +670,12 @@ impl StickySlotTable {
                 if lcp == 0 {
                     continue;
                 }
-                if let Some(pos) = store.peek_longest_pos_for_slot(id, prompt, lcp) {
+                if let Some(pos) = store.peek_longest_pos_for_slot_filtered(
+                    id,
+                    prompt,
+                    lcp,
+                    |ckpt_pos, ckpt_mode| allow_ckpt(prompt.len(), ckpt_pos, ckpt_mode),
+                ) {
                     if best_exact.is_none_or(|(_, best_pos)| pos > best_pos) {
                         best_exact = Some((id, pos));
                     }
@@ -650,7 +695,7 @@ impl StickySlotTable {
         let dec = dec?;
         // Respelling path: find longest checkpoint `pos <= m.held_end` whose held prefix
         // `tokens[..pos]` reconciles byte-identically (with 1:1 control tokens) to a strict
-        // prefix `prompt[..prompt_end]`.
+        // prefix `prompt[..prompt_end]` AND satisfies `allow_ckpt(eff_len, pos, mode)`.
         let mut best_respell: Option<(usize, usize, u64, usize)> = None; // (slot_id, pos, hash, prompt_end)
         for (id, st) in self.slots.iter().enumerate() {
             if let StickySlotState::IdleCached { tokens, .. } = st {
@@ -658,7 +703,21 @@ impl StickySlotTable {
                 if m.held_end == 0 {
                     continue;
                 }
-                if let Some(pos) = store.peek_longest_pos_for_slot_by_held(id, tokens, m.held_end) {
+                if let Some(pos) = store.peek_longest_pos_for_slot_by_held_filtered(
+                    id,
+                    tokens,
+                    m.held_end,
+                    |ckpt_pos, ckpt_mode| {
+                        let held_prefix = &tokens[..ckpt_pos];
+                        let m_pos = reconcile_respelled_prefix(held_prefix, prompt, dec);
+                        if m_pos.held_end == ckpt_pos && m_pos.prompt_end < prompt.len() {
+                            let eff_len = ckpt_pos + (prompt.len() - m_pos.prompt_end);
+                            allow_ckpt(eff_len, ckpt_pos, ckpt_mode)
+                        } else {
+                            false
+                        }
+                    },
+                ) {
                     if best_respell.is_some_and(|(_, best_pos, _, _)| pos <= best_pos) {
                         continue;
                     }
@@ -3069,6 +3128,18 @@ impl GdnPromptEndStore {
         prompt: &[u32],
         max_pos: usize,
     ) -> Option<usize> {
+        self.peek_longest_pos_for_slot_filtered(slot_id, prompt, max_pos, |_, _| true)
+    }
+
+    /// Issue `#1032`: Filtered variant of [`Self::peek_longest_pos_for_slot`] checking
+    /// `allow_ckpt(prompt_end_pos, mode)` before accepting a candidate checkpoint.
+    pub fn peek_longest_pos_for_slot_filtered(
+        &self,
+        slot_id: usize,
+        prompt: &[u32],
+        max_pos: usize,
+        allow_ckpt: impl Fn(usize, GdnRestQuantMode) -> bool,
+    ) -> Option<usize> {
         let cap = max_pos.min(prompt.len().saturating_sub(1));
         if cap == 0 {
             return None;
@@ -3079,6 +3150,7 @@ impl GdnPromptEndStore {
                 && e.prompt_end_pos > 0
                 && e.prompt_end_pos <= cap
                 && best_pos.is_none_or(|b| e.prompt_end_pos > b)
+                && allow_ckpt(e.prompt_end_pos, e.mode)
                 && prefix_token_hash(&prompt[..e.prompt_end_pos]) == e.prefix_hash
             {
                 best_pos = Some(e.prompt_end_pos);
@@ -3096,6 +3168,22 @@ impl GdnPromptEndStore {
         held_tokens: &[u32],
         max_held_pos: usize,
     ) -> Option<usize> {
+        self.peek_longest_pos_for_slot_by_held_filtered(
+            slot_id,
+            held_tokens,
+            max_held_pos,
+            |_, _| true,
+        )
+    }
+
+    /// Issue `#1032`: Filtered variant of [`Self::peek_longest_pos_for_slot_by_held`].
+    pub fn peek_longest_pos_for_slot_by_held_filtered(
+        &self,
+        slot_id: usize,
+        held_tokens: &[u32],
+        max_held_pos: usize,
+        allow_ckpt: impl Fn(usize, GdnRestQuantMode) -> bool,
+    ) -> Option<usize> {
         let cap = max_held_pos.min(held_tokens.len());
         if cap == 0 {
             return None;
@@ -3106,6 +3194,7 @@ impl GdnPromptEndStore {
                 && e.prompt_end_pos > 0
                 && e.prompt_end_pos <= cap
                 && best_pos.is_none_or(|b| e.prompt_end_pos > b)
+                && allow_ckpt(e.prompt_end_pos, e.mode)
                 && prefix_token_hash(&held_tokens[..e.prompt_end_pos]) == e.prefix_hash
             {
                 best_pos = Some(e.prompt_end_pos);

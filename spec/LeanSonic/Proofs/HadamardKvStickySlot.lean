@@ -1471,4 +1471,224 @@ theorem ir_gdn_ckpt_anchor_1023_exact
   · simp [irGdnCkptShouldMarkAnchor1023Expr, shouldMarkPromptEndAnchor1023,
       LeanSonic.Core.LowRustIR.evalBool]
 
+-- ============================================================================
+-- Issue #1032: Qwen4 0-ULP Prefix Reuse Eligibility & 64-Aligned In-Prefill Snapshot
+-- ============================================================================
+
+/-- Minimum prompt length (`512` tokens, Marconi cost-aware floor `#672`) before capturing a
+    64-aligned `ExactFp32` GDN/Conv/PLE snapshot during prefill (`#1032`). -/
+def qwen4AlignedSnapMinTokens1032 : Nat := 512
+
+/-- Chunkwise-64 WY GDN alignment stride (`64` tokens, `#530`/`#1032`). -/
+def qwen4WyChunkStride1032 : Nat := 64
+
+/-- Batched prefill WY-64 / W8A8 activation threshold (`32` tokens, `#1032`). -/
+def qwen4WyPrefillMinBatch1032 : Nat := 32
+
+/-- Exact 64-aligned in-prefill snapshot boundary `K_64(N)` (`#1032`):
+    returns `0` when `N < 512`, otherwise `((N - 32) / 64) * 64`.
+    Guarantees `K_64 % 64 = 0`, `64 ≤ K_64`, and tail `N - K_64 ∈ [32, 95]`. -/
+def qwen4AlignedSnapPos1032 (promptLen : Nat) : Nat :=
+  if promptLen < qwen4AlignedSnapMinTokens1032 then
+    0
+  else
+    ((promptLen - qwen4WyPrefillMinBatch1032) / qwen4WyChunkStride1032) * qwen4WyChunkStride1032
+
+/-- Exact length of the final `forward_prefill_impl` chunk for `len` tokens under outer chunk
+    limit `maxB` (`len % maxB`, or `maxB` when `maxB ∣ len` and `len > 0`). -/
+def qwen4LastChunkLen1032 (len maxB : Nat) : Nat :=
+  if maxB = 0 then
+    len
+  else
+    let r := len % maxB
+    if r = 0 then maxB else r
+
+/-- Exact `0-ULP` Qwen4 prefix-reuse eligibility predicate (`#1032`):
+    authorizes skipping `prompt[0..reuseLen)` iff the restored/live state is mathematically
+    guaranteed to execute the exact same WY-64 chunk boundaries and `b ≥ 32` vs `3 ≤ b < 32`
+    prefill regime as cold monolithic `forward_prefill(prompt[0..promptLen))`, with zero
+    `RestingInt8ValueAxis` drift and zero post-decode `forward_token` GEMV contamination.
+    Any path returning `false` MUST fail-closed to cold recompute (`reuse_len = 0`). -/
+def canReuseQwen4PrefixZeroUlp1032
+    (promptLen reuseLen maxB : Nat) (isExactFp32 hasDecodeTokens : Bool) : Bool :=
+  if !isExactFp32 || hasDecodeTokens || reuseLen = 0 || promptLen ≤ reuseLen then
+    false
+  else
+    let suffix := promptLen - reuseLen
+    if promptLen < qwen4WyPrefillMinBatch1032 then
+      decide (3 ≤ reuseLen) && decide (3 ≤ suffix)
+    else
+      decide (qwen4WyChunkStride1032 ≤ reuseLen) &&
+      decide (reuseLen % qwen4WyChunkStride1032 = 0) &&
+      decide (qwen4WyChunkStride1032 ≤ maxB) &&
+      decide (maxB % qwen4WyChunkStride1032 = 0) &&
+      (decide (reuseLen % maxB = 0) ||
+        (decide (qwen4WyPrefillMinBatch1032 ≤ qwen4LastChunkLen1032 promptLen maxB) &&
+         decide (qwen4WyPrefillMinBatch1032 ≤ qwen4LastChunkLen1032 suffix maxB)))
+
+/-- Theorem 1 (`#1032`): For every `promptLen ≥ 512`, `K = qwen4AlignedSnapPos1032 promptLen`
+    is a non-zero multiple of `64` (and hence `4`, aligning QSA 4-token index blocks too),
+    forms a strict prefix `K < promptLen`, and leaves a tail `promptLen - K ∈ [32, 95]`. -/
+theorem qwen4_aligned_snap_pos_bounds_1032 (promptLen : Nat) (hge : 512 ≤ promptLen) :
+    let k := qwen4AlignedSnapPos1032 promptLen
+    k % 64 = 0 ∧ k % 4 = 0 ∧ 64 ≤ k ∧ k + 32 ≤ promptLen ∧ promptLen ≤ k + 95 := by
+  dsimp only [qwen4AlignedSnapPos1032, qwen4AlignedSnapMinTokens1032,
+    qwen4WyPrefillMinBatch1032, qwen4WyChunkStride1032]
+  have hnot : ¬ promptLen < 512 := by omega
+  simp only [hnot, ↓reduceIte]
+  omega
+
+/-- Theorem 2 (`#1032`): Every authorized `0-ULP` prefix reuse strictly preserves the Lean
+    strict-prefix bound `0 < reuseLen ∧ reuseLen < promptLen`, requires `ExactFp32`, and
+    rejects post-decode `forward_token` contamination (`hasDecodeTokens = false`). -/
+theorem can_reuse_qwen4_zero_ulp_sound_1032
+    (promptLen reuseLen maxB : Nat) (isExactFp32 hasDecodeTokens : Bool)
+    (h : canReuseQwen4PrefixZeroUlp1032 promptLen reuseLen maxB isExactFp32 hasDecodeTokens = true) :
+    0 < reuseLen ∧ reuseLen < promptLen ∧ isExactFp32 = true ∧ hasDecodeTokens = false := by
+  unfold canReuseQwen4PrefixZeroUlp1032 at h
+  cases isExactFp32 <;> cases hasDecodeTokens <;> simp at h
+  split at h
+  · exact ⟨by omega, by omega, rfl, rfl⟩
+  · exact ⟨by omega, by omega, rfl, rfl⟩
+
+/-- Theorem 3 (`#1032`): For any `promptLen ≥ 32`, non-64-aligned splits (`reuseLen % 64 ≠ 0`)
+    and `RestingInt8ValueAxis` / post-decode paths are unconditionally rejected (fail-closed). -/
+theorem can_reuse_qwen4_zero_ulp_rejects_unaligned_1032
+    (promptLen reuseLen maxB : Nat) (isExactFp32 hasDecodeTokens : Bool)
+    (hge : 32 ≤ promptLen) (hun : reuseLen % 64 ≠ 0) :
+    canReuseQwen4PrefixZeroUlp1032 promptLen reuseLen maxB isExactFp32 hasDecodeTokens = false := by
+  unfold canReuseQwen4PrefixZeroUlp1032 qwen4WyPrefillMinBatch1032 qwen4WyChunkStride1032
+  by_cases hguard : (!isExactFp32 || hasDecodeTokens || decide (reuseLen = 0) || decide (promptLen ≤ reuseLen)) = true
+  · simp [hguard]
+  · have hnotlt : ¬ promptLen < 32 := by omega
+    simp [hguard, hnotlt, hun]
+
+/-- Theorem 4 (`#1032`): For any `promptLen ≥ 512` and 64-aligned `maxB ≥ 64` whose final
+    monolithic chunk has `≥ 32` tokens, restoring an `ExactFp32` in-prefill snapshot at
+    `K = qwen4AlignedSnapPos1032 promptLen` (whether resend or follow-up `extLen ≥ promptLen`
+    with `qwen4LastChunkLen1032 (extLen - K) maxB ≥ 32`) is authorized as `0-ULP`. -/
+theorem can_reuse_qwen4_zero_ulp_accepts_aligned_snap_1032
+    (promptLen extLen suffixLen maxB : Nat)
+    (hge : 512 ≤ promptLen) (hext : promptLen ≤ extLen)
+    (hSufEq : qwen4AlignedSnapPos1032 promptLen + suffixLen = extLen)
+    (hmaxB : 64 ≤ maxB) (hmaxB64 : maxB % 64 = 0)
+    (hFullTail : 32 ≤ qwen4LastChunkLen1032 extLen maxB)
+    (hSufTail : 32 ≤ qwen4LastChunkLen1032 suffixLen maxB) :
+    canReuseQwen4PrefixZeroUlp1032
+      extLen (qwen4AlignedSnapPos1032 promptLen) maxB true false = true := by
+  have hb := qwen4_aligned_snap_pos_bounds_1032 promptLen hge
+  rcases hb with ⟨hk64, _, hkge64, hk32, _⟩
+  unfold canReuseQwen4PrefixZeroUlp1032 qwen4WyPrefillMinBatch1032 qwen4WyChunkStride1032
+  have hne0 : qwen4AlignedSnapPos1032 promptLen ≠ 0 := by omega
+  have hnotle : ¬ extLen ≤ qwen4AlignedSnapPos1032 promptLen := by omega
+  have hnotlt32 : ¬ extLen < 32 := by omega
+  have hsub : extLen - qwen4AlignedSnapPos1032 promptLen = suffixLen := by omega
+  simp [hne0, hnotle, hnotlt32, hkge64, hk64, hmaxB, hmaxB64, hFullTail, hsub, hSufTail]
+
+-- Layer 2 LowRustIR Declarations (`#1032`)
+def irQwen4AlignedSnapPos1032Expr : LeanSonic.Core.LowRustIR.U64Expr :=
+  .ite (.lt (.var "prompt_len") (.lit 512))
+    (.lit 0)
+    (.satMul (.div (.satSub (.var "prompt_len") (.lit 32)) (.lit 64)) (.lit 64))
+
+def irQwen4AlignedSnapPos1032Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "qwen4_aligned_snap_pos_1032_ir"
+    doc := "Exact #1032 64-aligned in-prefill snapshot boundary K_64(N) = ((N - 32) / 64) * 64 for N >= 512 (0 otherwise)."
+    params := [("prompt_len", .u64)]
+    body := .retU64 irQwen4AlignedSnapPos1032Expr }
+
+def irQwen4LastChunkLen1032Expr (lenExpr maxBExpr : LeanSonic.Core.LowRustIR.U64Expr) :
+    LeanSonic.Core.LowRustIR.U64Expr :=
+  .ite (.eq maxBExpr (.lit 0))
+    lenExpr
+    (.letU64 "rem" (.mod lenExpr maxBExpr)
+      (.ite (.eq (.var "rem") (.lit 0)) maxBExpr (.var "rem")))
+
+def irCanReuseQwen4PrefixZeroUlp1032Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .ite
+    (.or (.not (.var "is_exact_fp32"))
+      (.or (.var "has_decode_tokens")
+        (.or (.eq (.var "reuse_len") (.lit 0))
+          (.le (.var "prompt_len") (.var "reuse_len")))))
+    (.lit false)
+    (.letU64 "suffix" (.satSub (.var "prompt_len") (.var "reuse_len"))
+      (.ite (.lt (.var "prompt_len") (.lit 32))
+        (.and (.le (.lit 3) (.var "reuse_len")) (.le (.lit 3) (.var "suffix")))
+        (.and (.le (.lit 64) (.var "reuse_len"))
+          (.and (.eq (.mod (.var "reuse_len") (.lit 64)) (.lit 0))
+            (.and (.le (.lit 64) (.var "max_b"))
+              (.and (.eq (.mod (.var "max_b") (.lit 64)) (.lit 0))
+                (.or (.eq (.mod (.var "reuse_len") (.var "max_b")) (.lit 0))
+                  (.and
+                    (.le (.lit 32) (irQwen4LastChunkLen1032Expr (.var "prompt_len") (.var "max_b")))
+                    (.le (.lit 32) (irQwen4LastChunkLen1032Expr (.var "suffix") (.var "max_b")))))))))))
+
+def irCanReuseQwen4PrefixZeroUlp1032Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "can_reuse_qwen4_prefix_zero_ulp_1032_ir"
+    doc := "Exact #1032 fail-closed 0-ULP Qwen4 prefix reuse eligibility guard (WY-64 + ExactFp32 + no decode GEMV)."
+    params :=
+      [ ("prompt_len", .u64), ("reuse_len", .u64), ("max_b", .u64)
+      , ("is_exact_fp32", .bool), ("has_decode_tokens", .bool) ]
+    body := .retBool irCanReuseQwen4PrefixZeroUlp1032Expr }
+
+def qwen4PrefixZeroUlp1032Fns : List LeanSonic.Core.LowRustIR.FnDecl :=
+  [ irQwen4AlignedSnapPos1032Fn
+  , irCanReuseQwen4PrefixZeroUlp1032Fn ]
+
+/-- Universal LowRustIR equivalence for `#1032` 64-aligned snapshot & 0-ULP prefix reuse guards. -/
+theorem ir_qwen4_prefix_zero_ulp_1032_exact
+    (promptLen reuseLen maxB : Nat) (isExactFp32 hasDecodeTokens : Bool)
+    (hPl : promptLen ≤ LeanSonic.Core.HardwareAxioms.u64MaxNat) :
+    let env : LeanSonic.Core.LowRustIR.Env :=
+      { u64Val := fun s =>
+          match s with
+          | "prompt_len" => promptLen | "reuse_len" => reuseLen
+          | "max_b" => maxB | _ => 0
+        boolVal := fun s =>
+          match s with
+          | "is_exact_fp32" => isExactFp32
+          | "has_decode_tokens" => hasDecodeTokens | _ => false }
+    LeanSonic.Core.LowRustIR.evalU64 env irQwen4AlignedSnapPos1032Expr =
+      qwen4AlignedSnapPos1032 promptLen ∧
+    LeanSonic.Core.LowRustIR.evalBool env irCanReuseQwen4PrefixZeroUlp1032Expr =
+      canReuseQwen4PrefixZeroUlp1032 promptLen reuseLen maxB isExactFp32 hasDecodeTokens := by
+  refine ⟨?_, ?_⟩
+  · unfold irQwen4AlignedSnapPos1032Expr qwen4AlignedSnapPos1032
+      qwen4AlignedSnapMinTokens1032 qwen4WyPrefillMinBatch1032 qwen4WyChunkStride1032
+    simp only [LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool,
+      LeanSonic.Core.HardwareAxioms.satMul64]
+    have hMin512 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 512 = 512 := by decide
+    have hMin32 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 32 = 32 := by decide
+    have hMin64 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 64 = 64 := by decide
+    have hMin0 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 0 = 0 := by decide
+    rw [hMin512, hMin32, hMin64, hMin0]
+    by_cases hlt : promptLen < 512
+    · simp [hlt]
+    · simp only [hlt, decide_false, Bool.false_eq_true, ↓reduceIte, beq_iff_eq,
+        show (64 : Nat) ≠ 0 by decide]
+      exact Nat.min_eq_right (by omega)
+  · unfold irCanReuseQwen4PrefixZeroUlp1032Expr irQwen4LastChunkLen1032Expr
+      canReuseQwen4PrefixZeroUlp1032 qwen4LastChunkLen1032
+      qwen4WyPrefillMinBatch1032 qwen4WyChunkStride1032
+    simp only [LeanSonic.Core.LowRustIR.evalBool, LeanSonic.Core.LowRustIR.evalU64,
+      LeanSonic.Core.LowRustIR.Env.bindU64]
+    have hMin0 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 0 = 0 := by decide
+    have hMin3 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 3 = 3 := by decide
+    have hMin32 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 32 = 32 := by decide
+    have hMin64 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 64 = 64 := by decide
+    rw [hMin0, hMin3, hMin32, hMin64]
+    cases isExactFp32 <;> cases hasDecodeTokens
+    · simp
+    · simp
+    · by_cases hre0 : reuseLen = 0
+      · simp [hre0]
+      · by_cases hle : promptLen ≤ reuseLen
+        · simp [hre0, hle]
+        · by_cases hlt32 : promptLen < 32
+          · simp [hre0, hle, hlt32]
+          · by_cases hmb0 : maxB = 0
+            · simp [hre0, hle, hlt32, hmb0]
+            · simp [hre0, hle, hlt32, hmb0, Bool.and_assoc]
+    · simp
+
 end LeanSonic.Proofs

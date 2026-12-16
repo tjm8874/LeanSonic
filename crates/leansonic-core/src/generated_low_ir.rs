@@ -1129,6 +1129,22 @@ pub const fn gdn_ckpt_should_mark_anchor_1023_ir(is_strict_live_continuation: bo
     (!(is_strict_live_continuation))
 }
 
+/// Exact #1032 64-aligned in-prefill snapshot boundary K_64(N) = ((N - 32) / 64) * 64 for N >= 512 (0 otherwise).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn qwen4_aligned_snap_pos_1032_ir(prompt_len: u64) -> u64 {
+    (if ((prompt_len) < (512u64)) { 0u64 } else { ((match ((prompt_len).saturating_sub(32u64)).checked_div(64u64) { Some(v) => v, None => 0u64 })).saturating_mul(64u64) })
+}
+
+/// Exact #1032 fail-closed 0-ULP Qwen4 prefix reuse eligibility guard (WY-64 + ExactFp32 + no decode GEMV).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn can_reuse_qwen4_prefix_zero_ulp_1032_ir(prompt_len: u64, reuse_len: u64, max_b: u64, is_exact_fp32: bool, has_decode_tokens: bool) -> bool {
+    (if ((!(is_exact_fp32)) || (has_decode_tokens || (((reuse_len) == (0u64)) || ((prompt_len) <= (reuse_len))))) { false } else { ({ let suffix: u64 = (prompt_len).saturating_sub(reuse_len); (if ((prompt_len) < (32u64)) { (((3u64) <= (reuse_len)) && ((3u64) <= (suffix))) } else { (((64u64) <= (reuse_len)) && ((((match (reuse_len).checked_rem(64u64) { Some(v) => v, None => 0u64 })) == (0u64)) && (((64u64) <= (max_b)) && ((((match (max_b).checked_rem(64u64) { Some(v) => v, None => 0u64 })) == (0u64)) && ((((match (reuse_len).checked_rem(max_b) { Some(v) => v, None => 0u64 })) == (0u64)) || (((32u64) <= ((if ((max_b) == (0u64)) { prompt_len } else { ({ let rem: u64 = (match (prompt_len).checked_rem(max_b) { Some(v) => v, None => 0u64 }); (if ((rem) == (0u64)) { max_b } else { rem }) }) }))) && ((32u64) <= ((if ((max_b) == (0u64)) { suffix } else { ({ let rem: u64 = (match (suffix).checked_rem(max_b) { Some(v) => v, None => 0u64 }); (if ((rem) == (0u64)) { max_b } else { rem }) }) }))))))))) }) }) })
+}
+
 /// Exact #1029 Rust FFI <-> PTX kernel launch contract verifier (overflow-free, panic-free, warp/barrier/SMEM checked).
 #[inline]
 #[rustfmt::skip]

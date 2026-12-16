@@ -541,6 +541,7 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                 .unwrap_or(4096)
                 .max(prompt_ids.len() + max_tokens + 64);
             let mut gpu = Qwen4GpuEngine::load_from_dir(dir, max_ctx)?;
+            gpu.ctx.bind_current()?;
             gpu.set_loop_passes_for_thinking(!thinking_off)?;
             gpu.set_forbid_thinking(thinking_off);
             gpu.set_sampling(temp, top_p, seed);
@@ -764,6 +765,7 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                 true,
                 spec_k > 0 || drafter_path.is_some(),
             )?;
+            gpu.ctx.bind_current()?;
             gpu.set_loop_passes_for_thinking(!thinking_off)?;
             let want_dmtp = drafter_path
                 .as_deref()
@@ -1096,6 +1098,7 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
         messages: Vec::new(),
         message_tool_calls: Vec::new(),
         message_tool_call_ids: Vec::new(),
+        message_reasoning: Vec::new(),
         max_tokens: if max_tokens == 0 {
             SERVE_DEFAULT_MAX_NEW_TOKENS
         } else {
@@ -2390,6 +2393,7 @@ impl ServingBackend for QwenGpuServingBackend {
             .map_err(|_| "GPU engine mutex poisoned".to_string())?;
         let (gpu, mtp_opt, dmtp_opt, slots) = &mut *guard;
         let prev_loop = gpu.loop_active();
+        gpu.ctx.bind_current()?;
         gpu.set_loop_passes_for_thinking(!thinking_off)?;
         let loop_changed = prev_loop != gpu.loop_active();
         let acq =
@@ -2772,6 +2776,7 @@ impl ServingBackend for Qwen4GpuServingBackend {
                 gpu.max_ctx
             ));
         }
+        gpu.ctx.bind_current()?;
         gpu.set_loop_passes_for_thinking(!thinking_off)?;
         gpu.set_forbid_thinking(thinking_off);
         gpu.set_sampling(req.temperature, req.top_p, req.seed);
@@ -3533,6 +3538,7 @@ fn verify_prompt_vs_serve_parity() -> Result<(), String> {
         messages: Vec::new(),
         message_tool_calls: Vec::new(),
         message_tool_call_ids: Vec::new(),
+        message_reasoning: Vec::new(),
         max_tokens: 8,
         stream: false,
         reasoning_effort: None,

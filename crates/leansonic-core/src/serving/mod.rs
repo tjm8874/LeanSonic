@@ -1210,12 +1210,14 @@ impl WrittenToolCallCache {
     }
 }
 
-/// Borrowed multi-turn chat entry carrying optional structured `tool_calls` (`#802`).
+/// Borrowed multi-turn chat entry carrying optional structured `tool_calls` (`#802`) and
+/// optional historical assistant `reasoning_content` (`#1032`, official `encoding_qwen4.py#L427`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChatTurnRef<'a> {
     pub role: &'a str,
     pub content: &'a str,
     pub tool_calls: &'a [ChatToolCall],
+    pub reasoning_content: &'a str,
 }
 
 #[derive(Debug, Clone)]
@@ -1232,6 +1234,9 @@ pub struct GenerationRequest {
     /// Parallel per-message optional OpenAI `"tool_call_id"` strings (`#930`).
     /// When non-empty, `message_tool_call_ids.len() == messages.len()`.
     pub message_tool_call_ids: Vec<Option<String>>,
+    /// Parallel per-message optional `"reasoning_content"` / `"reasoning"` strings on assistant
+    /// history turns (`#1032`). When non-empty, `message_reasoning.len() == messages.len()`.
+    pub message_reasoning: Vec<String>,
     pub max_tokens: usize,
     pub stream: bool,
     pub reasoning_effort: Option<String>,
@@ -1257,13 +1262,15 @@ impl GenerationRequest {
             .is_some_and(crate::qwen_bpe::is_qwen_thinking_disabled_effort)
     }
 
-    /// Returns structured chat turns preserving assistant `tool_calls` even when `content: null` (`#802`).
+    /// Returns structured chat turns preserving assistant `tool_calls` (`#802`) and optional
+    /// historical `reasoning_content` (`#1032`).
     pub fn structured_turns(&self) -> Vec<ChatTurnRef<'_>> {
         if self.messages.is_empty() {
             return vec![ChatTurnRef {
                 role: "user",
                 content: self.prompt.as_str(),
                 tool_calls: &[],
+                reasoning_content: "",
             }];
         }
         self.messages
@@ -1275,10 +1282,16 @@ impl GenerationRequest {
                     .get(idx)
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
+                let rc = self
+                    .message_reasoning
+                    .get(idx)
+                    .map(String::as_str)
+                    .unwrap_or("");
                 ChatTurnRef {
                     role: role.as_str(),
                     content: content.as_str(),
                     tool_calls: tc,
+                    reasoning_content: rc,
                 }
             })
             .collect()
@@ -2393,6 +2406,7 @@ pub fn parse_openai_generation_request(
             messages: Vec::new(),
             message_tool_calls: Vec::new(),
             message_tool_call_ids: Vec::new(),
+            message_reasoning: Vec::new(),
             max_tokens,
             stream,
             reasoning_effort,
@@ -2417,8 +2431,10 @@ pub fn parse_openai_generation_request(
     let mut messages = Vec::new();
     let mut message_tool_calls = Vec::new();
     let mut message_tool_call_ids = Vec::new();
+    let mut message_reasoning = Vec::new();
     let mut any_tool_calls = false;
     let mut any_tool_call_ids = false;
+    let mut any_reasoning = false;
     while cursor < msgs_slice.len() {
         let rest = &msgs_slice[cursor..];
         let trimmed = rest.trim_start();
@@ -2438,8 +2454,15 @@ pub fn parse_openai_generation_request(
                 let content_opt = extract_top_level_json_string(obj, "content");
                 let tool_calls = parse_message_tool_calls(obj)?;
                 let tool_call_id = extract_top_level_json_string(obj, "tool_call_id");
-                if content_opt.is_some() || !tool_calls.is_empty() {
+                let reasoning_opt = if role.trim().eq_ignore_ascii_case("assistant") {
+                    extract_top_level_json_string(obj, "reasoning_content")
+                        .or_else(|| extract_top_level_json_string(obj, "reasoning"))
+                } else {
+                    None
+                };
+                if content_opt.is_some() || !tool_calls.is_empty() || reasoning_opt.is_some() {
                     let content = content_opt.unwrap_or_default();
+                    let reasoning = reasoning_opt.unwrap_or_default();
                     if !content.is_empty() {
                         parts.push(content.clone());
                     } else if !tool_calls.is_empty() {
@@ -2458,9 +2481,13 @@ pub fn parse_openai_generation_request(
                     if tool_call_id.is_some() {
                         any_tool_call_ids = true;
                     }
+                    if !reasoning.trim().is_empty() {
+                        any_reasoning = true;
+                    }
                     messages.push((role, content));
                     message_tool_calls.push(tool_calls);
                     message_tool_call_ids.push(tool_call_id);
+                    message_reasoning.push(reasoning);
                 }
                 cursor += obj.len();
                 continue;
@@ -2486,6 +2513,9 @@ pub fn parse_openai_generation_request(
     if !any_tool_call_ids {
         message_tool_call_ids.clear();
     }
+    if !any_reasoning {
+        message_reasoning.clear();
+    }
 
     Ok(GenerationRequest {
         model,
@@ -2493,6 +2523,7 @@ pub fn parse_openai_generation_request(
         messages,
         message_tool_calls,
         message_tool_call_ids,
+        message_reasoning,
         max_tokens,
         stream,
         reasoning_effort,

@@ -742,6 +742,7 @@ impl Qwen4GpuEngine {
         pf_branch: CUdeviceptr,
         want_branch_bf16: bool,
         ragged: Option<&RaggedWaveRuntime<'_>>,
+        snap_gdn: Option<(usize, CUdeviceptr, CUdeviceptr)>,
     ) -> Result<bool, String> {
         let _nvtx = match &self.layers[l].attn {
             AttnLayerGpu::Gdn { .. } => crate::nvtx_range!("Qwen4::Prefill::L{:02}::GDN", l),
@@ -1173,9 +1174,6 @@ impl Qwen4GpuEngine {
                     let mut al = a_log.ptr;
                     let mut db = dt_bias.ptr;
                     let mut bb = gdn_b_flag;
-                    let mut nc = n_chunks as i32;
-                    let mut ss = ss_ptr;
-                    let mut ro = pf_attn_raw;
                     let mut a_prep: [*mut c_void; 16] = [
                         (&mut qn as *mut CUdeviceptr).cast(),
                         (&mut qr as *mut CUdeviceptr).cast(),
@@ -1207,6 +1205,24 @@ impl Qwen4GpuEngine {
                         &mut a_prep,
                     )?;
                     let _ = self.fns.pf_gdn_wy_prep_chunk64;
+                    if let Some((local_snap, snap_conv, _)) = snap_gdn {
+                        let mut qi = pf_qkv;
+                        let mut cs_snap = snap_conv;
+                        let mut sp2 = start_pos;
+                        let mut bb_snap =
+                            (local_snap as i32) | if gdn_bf16_io { 0x4000_0000 } else { 0 };
+                        let mut sm_null: CUdeviceptr = 0;
+                        let mut snap_null: CUdeviceptr = 0;
+                        let mut a_cm_snap: [*mut c_void; 6] = [
+                            (&mut qi as *mut CUdeviceptr).cast(),
+                            (&mut cs_snap as *mut CUdeviceptr).cast(),
+                            (&mut sp2 as *mut i32).cast(),
+                            (&mut bb_snap as *mut i32).cast(),
+                            (&mut sm_null as *mut CUdeviceptr).cast(),
+                            (&mut snap_null as *mut CUdeviceptr).cast(),
+                        ];
+                        self.launch(self.fns.pf_gdn_conv_commit, 32, 1, 256, &mut a_cm_snap)?;
+                    }
                     {
                         let mut qi = pf_qkv;
                         let mut cs2 = cs_ptr;
@@ -1224,45 +1240,20 @@ impl Qwen4GpuEngine {
                         ];
                         self.launch(self.fns.pf_gdn_conv_commit, 32, 1, 256, &mut a_cm)?;
                     }
-                    let mut a_scan: [*mut c_void; 10] = [
-                        (&mut wy_u as *mut CUdeviceptr).cast(),
-                        (&mut wy_w as *mut CUdeviceptr).cast(),
-                        (&mut wy_qd as *mut CUdeviceptr).cast(),
-                        (&mut wy_ket as *mut CUdeviceptr).cast(),
-                        (&mut wy_m as *mut CUdeviceptr).cast(),
-                        (&mut wy_gend as *mut CUdeviceptr).cast(),
-                        (&mut bb as *mut i32).cast(),
-                        (&mut nc as *mut i32).cast(),
-                        (&mut ss as *mut CUdeviceptr).cast(),
-                        (&mut ro as *mut CUdeviceptr).cast(),
-                    ];
-                    if use_wy_fp8 {
-                        self.launch_pdl(
-                            self.fns.pf_gdn_wy_scan_128cta_chunk64_fp8,
-                            96,
-                            1,
-                            192,
-                            &mut a_scan,
-                        )?;
-                    } else {
-                        // Lean v3.1.0 LowRustIR (`plan_q4_gdn_wy_scan_v310_packed_ir`):
-                        // Selects 128-CTA 2-CTAs/SM (`q4_pf_gdn_wy_scan_128cta_b128`, 0-ULP) iff
-                        // `waves_128 < waves_96` (collapsing `2->1` wave on 64..95 SMs such as
-                        // RTX PRO 4500 82 SMs / RTX 5070 Ti 70 SMs; `3->2` on RTX 5060 Ti 36 SMs),
-                        // while preserving `96x192` (`64 KiB` L1 intact) on `sm_count >= 96`.
-                        let packed = crate::generated_low_ir::plan_q4_gdn_wy_scan_v310_packed_ir(
-                            self.sm_count as u64,
-                        );
-                        let gx = (packed & 0xFFFF) as u32;
-                        let bx = ((packed >> 16) & 0xFFFF) as u32;
-                        let kid = ((packed >> 32) & 0xFF) as u8;
-                        let scan_fn = if kid == 1 {
-                            self.fns.pf_gdn_wy_scan_128cta_b128
-                        } else {
-                            self.fns.pf_gdn_wy_scan_128cta_chunk64
-                        };
-                        self.launch_pdl(scan_fn, gx, 1, bx, &mut a_scan)?;
-                    }
+                    self.launch_wy_scan_with_align64_snap(
+                        use_wy_fp8,
+                        gdn_b_flag,
+                        n_chunks,
+                        wy_u,
+                        wy_w,
+                        wy_qd,
+                        wy_ket,
+                        wy_m,
+                        wy_gend,
+                        ss_ptr,
+                        pf_attn_raw,
+                        snap_gdn,
+                    )?;
                 } else {
                     {
                         let mut qi = pf_qkv;

@@ -25,7 +25,9 @@ use crate::cuda_ffi::{
 };
 use crate::safetensors::ShardedSafeTensors;
 
+mod align64_snap_1032;
 mod bcast_884;
+use align64_snap_1032::{Q4Align64SnapGpu, Q4Align64SnapMeta};
 mod bevy_scheduler;
 mod bounded_kv;
 pub(crate) mod cert_head;
@@ -1124,6 +1126,7 @@ unsafe impl Sync for Q4MsVerifySnap {}
 /// Slot 0 lives in the engine's primary layer buffers; slots `1..C` live in `extra_slots`.
 struct Q4SlotState {
     pos: usize,
+    has_decode_tokens: bool,
     ple_prev1: i64,
     ple_prev2: i64,
     ple_conv_hist4: DeviceBuf,      // F32 [4, 8192]
@@ -1253,6 +1256,9 @@ pub struct Qwen4GpuEngine {
     pub(crate) kv_mode: i32,
     pub max_ctx: usize,
     pub pos: usize,
+    pub(super) has_decode_tokens: bool,
+    align64_snap: Option<Q4Align64SnapGpu>,
+    align64_snap_meta: Option<Q4Align64SnapMeta>,
     pub resident_layers: usize,
     pub spilled_layers: usize,
     pub is_flist: bool,
@@ -1397,6 +1403,13 @@ impl Qwen4GpuEngine {
         self.logits_dirty_allow_bitset.set(false);
         self.has_multilingual_tok.set(false);
         self.spec_windows = 0;
+        self.has_decode_tokens = false;
+        if self
+            .align64_snap_meta
+            .is_some_and(|m| m.slot == self.active_slot)
+        {
+            self.align64_snap_meta = None;
+        }
         self.mtp_tree_fires = 0;
         self.mtp_tree_rescues = 0;
         self.suffix_copy_streak = 0;
@@ -2142,9 +2155,31 @@ impl Qwen4GpuEngine {
     }
 
     /// Upload a packed `uint32_t` vocabulary `AllowBitset` (`Grammar` / `tool_choice`, `Issue #498`).
+    /// Binds this engine's CUDA primary context to the calling OS thread (`cuCtxSetCurrent`, `#1032`).
+    /// Prevents `CUDA_ERROR_INVALID_CONTEXT` (201) when a fresh HTTP worker thread hits a strict
+    /// prefix reuse or checkpoint path without calling `reset_slot`.
+    #[inline]
+    pub fn bind_current(&self) -> Result<(), String> {
+        self.ctx.bind_current()
+    }
+
+    /// Returns `true` if `slot` has executed at least one decode step (`forward_token` /
+    /// `spec_decode_step` / multi-slot decode) since its last reset or checkpoint restore (`#1032`).
+    #[inline]
+    pub fn slot_has_decode_tokens(&self, slot: usize) -> bool {
+        if slot == 0 {
+            self.has_decode_tokens
+        } else {
+            self.extra_slots
+                .get(slot - 1)
+                .is_none_or(|s| s.has_decode_tokens)
+        }
+    }
+
     /// Reuses a persistent `31,040 B` device buffer so dynamic per-token bitset updates preserve
     /// captured CUDA Graphs and incur `0 B` VRAM growth across arbitrarily many decode cycles.
     pub fn set_allow_bitset(&mut self, bitset: &crate::grammar::AllowBitset) -> Result<(), String> {
+        self.ctx.bind_current()?;
         if bitset.n_vocab() != Q4_VOCAB {
             return Err(format!(
                 "AllowBitset vocab {} != Q4_VOCAB {Q4_VOCAB}",
@@ -3350,6 +3385,7 @@ impl Qwen4GpuEngine {
     /// Lazily materializes `d_logits` from `d_last_logits_x` (`0-ULP` exact) when Certified Head
     /// bypassed dense `lm_head` evaluation during intermediate greedy decode/verify steps (`#506`).
     pub fn read_logits(&self) -> Result<Vec<f32>, String> {
+        self.ctx.bind_current()?;
         if self.logits_dirty.get() {
             self.lm_head_launch(self.d_last_logits_x.ptr, self.d_logits.ptr, 1)?;
             if self.logits_dirty_allow_bitset.get() {
@@ -3411,6 +3447,7 @@ impl Qwen4GpuEngine {
         &self,
         mode: crate::sticky_slot::GdnRestQuantMode,
     ) -> Result<(Vec<u8>, f64), String> {
+        self.ctx.bind_current()?;
         let t0 = std::time::Instant::now();
         let n_rows_per_layer: usize = 32 * 128; // 4096 value rows per GDN layer
         let cols: usize = 128;
@@ -3497,6 +3534,7 @@ impl Qwen4GpuEngine {
         blob: &[u8],
         mode: crate::sticky_slot::GdnRestQuantMode,
     ) -> Result<f64, String> {
+        self.ctx.bind_current()?;
         let n_rows_per_layer: usize = 32 * 128;
         let cols: usize = 128;
         let gdn_layers = self
