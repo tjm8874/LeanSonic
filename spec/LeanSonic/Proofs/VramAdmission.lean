@@ -1345,6 +1345,216 @@ private theorem perm_sum_eq {l1 l2 : List Nat} (h : List.Perm l1 l2) :
   | swap x y l => simp; omega
   | trans _ _ ih1 ih2 => exact ih1.trans ih2
 
+private def vmmEntryAligned (sz : Nat) : Prop :=
+  0 < sz ∧ sz % vmmCowGranuleBytes = 0
+
+private theorem vmm_seen_cons_invariants (seen : List (Nat × Nat)) (h sz : Nat)
+    (hNodup : (seen.map Prod.fst).Nodup)
+    (hSeenAligned : vmmAllAligned seen)
+    (hSeenCons : vmmHandleSizesConsistent seen)
+    (hAlHd : vmmEntryAligned sz)
+    (hNotIn : h ∉ seen.map Prod.fst) :
+    (((h, sz) :: seen).map Prod.fst).Nodup ∧
+    vmmAllAligned ((h, sz) :: seen) ∧
+    vmmHandleSizesConsistent ((h, sz) :: seen) := by
+  refine ⟨by simp only [List.map_cons, List.nodup_cons]; exact ⟨hNotIn, hNodup⟩, ?_, ?_⟩
+  · intro p hp
+    simp only [List.mem_cons] at hp
+    rcases hp with rfl | hpS
+    · exact hAlHd
+    · exact hSeenAligned p hpS
+  · intro p1 hp1 p2 hp2 hEqH
+    simp only [List.mem_cons] at hp1 hp2
+    rcases hp1 with rfl | h1 <;> rcases hp2 with rfl | h2
+    · rfl
+    · exfalso; exact hNotIn (List.mem_map.mpr ⟨p2, h2, hEqH.symm⟩)
+    · exfalso; exact hNotIn (List.mem_map.mpr ⟨p1, h1, hEqH⟩)
+    · exact hSeenCons p1 h1 p2 h2 hEqH
+
+private theorem vmmBuildUniqueMapAux_cons_some_lift {maxU64 logical h prev : Nat}
+    {tl seen seen' : List (Nat × Nat)} {log' : Nat}
+    (hAlHd : vmmEntryAligned prev)
+    (hPrevMem : (h, prev) ∈ seen)
+    (hRec : vmmAllAligned (tl ++ seen) ∧ vmmHandleSizesConsistent (tl ++ seen) ∧
+      (seen'.map Prod.fst).Nodup ∧ (∀ p, p ∈ seen' ↔ p ∈ tl ∨ p ∈ seen) ∧
+      log' = Nat.min (Nat.min (logical + prev) maxU64 + (tl.map Prod.snd).sum) maxU64) :
+    vmmAllAligned ((h, prev) :: tl ++ seen) ∧
+    vmmHandleSizesConsistent ((h, prev) :: tl ++ seen) ∧
+    (seen'.map Prod.fst).Nodup ∧
+    (∀ p, p ∈ seen' ↔ p ∈ (h, prev) :: tl ∨ p ∈ seen) ∧
+    log' = Nat.min (logical + (((h, prev) :: tl).map Prod.snd).sum) maxU64 := by
+  rcases hRec with ⟨hAlTl, hConsTl, hNd', hMem', hLogEq⟩
+  refine ⟨?_, ?_, hNd', ?_, ?_⟩
+  · intro p hp
+    simp only [List.cons_append, List.mem_cons] at hp
+    rcases hp with rfl | hpRest
+    · exact hAlHd
+    · exact hAlTl p hpRest
+  · intro p1 hp1 p2 hp2 hEqH
+    simp only [List.cons_append, List.mem_cons] at hp1 hp2
+    have hp1' : p1 ∈ tl ++ seen := by
+      rcases hp1 with rfl | h1
+      · exact List.mem_append_right tl hPrevMem
+      · exact h1
+    have hp2' : p2 ∈ tl ++ seen := by
+      rcases hp2 with rfl | h2
+      · exact List.mem_append_right tl hPrevMem
+      · exact h2
+    exact hConsTl p1 hp1' p2 hp2' hEqH
+  · intro p
+    rw [hMem']
+    simp only [List.mem_cons]
+    constructor
+    · rintro (hT | hS)
+      · exact Or.inl (Or.inr hT)
+      · exact Or.inr hS
+    · rintro ((rfl | hT) | hS)
+      · exact Or.inr hPrevMem
+      · exact Or.inl hT
+      · exact Or.inr hS
+  · simp only [List.map_cons, List.sum_cons]
+    rw [hLogEq, nat_min_add_min]
+    have hAssoc : logical + prev + (tl.map Prod.snd).sum = logical + (prev + (tl.map Prod.snd).sum) := by omega
+    rw [hAssoc]
+
+private theorem vmmBuildUniqueMapAux_cons_none_lift {maxU64 logical h sz : Nat}
+    {tl seen seen' : List (Nat × Nat)} {log' : Nat}
+    (hRec : vmmAllAligned (tl ++ (h, sz) :: seen) ∧ vmmHandleSizesConsistent (tl ++ (h, sz) :: seen) ∧
+      (seen'.map Prod.fst).Nodup ∧ (∀ p, p ∈ seen' ↔ p ∈ tl ∨ p ∈ (h, sz) :: seen) ∧
+      log' = Nat.min (Nat.min (logical + sz) maxU64 + (tl.map Prod.snd).sum) maxU64) :
+    vmmAllAligned ((h, sz) :: tl ++ seen) ∧
+    vmmHandleSizesConsistent ((h, sz) :: tl ++ seen) ∧
+    (seen'.map Prod.fst).Nodup ∧
+    (∀ p, p ∈ seen' ↔ p ∈ (h, sz) :: tl ∨ p ∈ seen) ∧
+    log' = Nat.min (logical + (((h, sz) :: tl).map Prod.snd).sum) maxU64 := by
+  rcases hRec with ⟨hAlTl, hConsTl, hNd', hMem', hLogEq⟩
+  have lift : ∀ p, p ∈ (h, sz) :: tl ++ seen → p ∈ tl ++ (h, sz) :: seen := by
+    intro p hp
+    simp only [List.cons_append, List.mem_cons, List.mem_append] at hp ⊢
+    rcases hp with rfl | hT | hS
+    · exact Or.inr (Or.inl rfl)
+    · exact Or.inl hT
+    · exact Or.inr (Or.inr hS)
+  refine ⟨fun p hp => hAlTl p (lift p hp), fun p1 hp1 p2 hp2 hEqH => hConsTl p1 (lift p1 hp1) p2 (lift p2 hp2) hEqH,
+    hNd', ?_, ?_⟩
+  · intro p
+    rw [hMem']
+    simp only [List.mem_cons]
+    constructor
+    · rintro (hT | rfl | hS)
+      · exact Or.inl (Or.inr hT)
+      · exact Or.inl (Or.inl rfl)
+      · exact Or.inr hS
+    · rintro ((rfl | hT) | hS)
+      · exact Or.inr (Or.inl rfl)
+      · exact Or.inl hT
+      · exact Or.inr (Or.inr hS)
+  · simp only [List.map_cons, List.sum_cons]
+    rw [hLogEq, nat_min_add_min]
+    have hAssoc : logical + sz + (tl.map Prod.snd).sum = logical + (sz + (tl.map Prod.snd).sum) := by omega
+    rw [hAssoc]
+
+private theorem vmmBuildUniqueMapAux_sound (maxU64 : Nat)
+    (entries seen : List (Nat × Nat)) (logical : Nat)
+    (hLogLe : logical ≤ maxU64)
+    (hNodup : (seen.map Prod.fst).Nodup)
+    (hSeenAligned : vmmAllAligned seen)
+    (hSeenCons : vmmHandleSizesConsistent seen) :
+    ∀ seen' log',
+      vmmBuildUniqueMapAux maxU64 entries seen logical = .ok (seen', log') →
+      vmmAllAligned (entries ++ seen) ∧
+      vmmHandleSizesConsistent (entries ++ seen) ∧
+      (seen'.map Prod.fst).Nodup ∧
+      (∀ p, p ∈ seen' ↔ p ∈ entries ∨ p ∈ seen) ∧
+      log' = Nat.min (logical + (entries.map Prod.snd).sum) maxU64 := by
+  induction entries generalizing seen logical with
+  | nil =>
+      intro seen' log' hOk
+      simp only [vmmBuildUniqueMapAux, Except.ok.injEq, Prod.mk.injEq] at hOk
+      rcases hOk with ⟨rfl, rfl⟩
+      refine ⟨hSeenAligned, hSeenCons, hNodup, by simp, ?_⟩
+      simp only [List.map_nil, List.sum_nil, Nat.add_zero, Nat.min_def, hLogLe, ↓reduceIte]
+  | cons hd tl ih =>
+      rcases hd with ⟨h, sz⟩
+      intro seen' log' hOk
+      unfold vmmBuildUniqueMapAux at hOk
+      by_cases hBad : (sz == 0 || sz % vmmCowGranuleBytes != 0) = true
+      · simp [hBad] at hOk
+      simp only [hBad, Bool.false_eq_true, ↓reduceIte] at hOk
+      have hAlHd : 0 < sz ∧ sz % vmmCowGranuleBytes = 0 := by
+        have hNotOr : ¬ (sz == 0 || sz % vmmCowGranuleBytes != 0) = true := hBad
+        simp only [Bool.or_eq_true, beq_iff_eq, bne_iff_ne, ne_eq, not_or] at hNotOr
+        omega
+      have hLog'Le : Nat.min (logical + sz) maxU64 ≤ maxU64 := Nat.min_le_right _ _
+      cases hLook : vmmLookupHandle seen h with
+      | some prev =>
+          simp only [hLook] at hOk
+          by_cases hNe : prev ≠ sz
+          · have hbeq : (prev == sz) = false := beq_false_of_ne hNe
+            simp [hbeq] at hOk
+          have hEq : prev = sz := by omega
+          subst hEq
+          simp only [beq_self_eq_true, ↓reduceIte] at hOk
+          have hPrevMem : (h, prev) ∈ seen := (vmmLookupHandle_some_iff seen hNodup h prev).mp hLook
+          have hRec := ih seen (Nat.min (logical + prev) maxU64) hLog'Le hNodup hSeenAligned hSeenCons seen' log' hOk
+          exact vmmBuildUniqueMapAux_cons_some_lift hAlHd hPrevMem hRec
+      | none =>
+          simp only [hLook] at hOk
+          have hNotIn : h ∉ seen.map Prod.fst := (vmmLookupHandle_none_iff seen h).mp hLook
+          rcases vmm_seen_cons_invariants seen h sz hNodup hSeenAligned hSeenCons hAlHd hNotIn with ⟨hNdNew, hAlNew, hConsNew⟩
+          have hRec := ih ((h, sz) :: seen) (Nat.min (logical + sz) maxU64) hLog'Le hNdNew hAlNew hConsNew seen' log' hOk
+          exact vmmBuildUniqueMapAux_cons_none_lift hRec
+
+private theorem vmmBuildUniqueMapAux_complete (maxU64 : Nat)
+    (entries seen : List (Nat × Nat)) (logical : Nat)
+    (hLogLe : logical ≤ maxU64)
+    (hNodup : (seen.map Prod.fst).Nodup)
+    (hSeenAligned : vmmAllAligned seen)
+    (hSeenCons : vmmHandleSizesConsistent seen) :
+    vmmAllAligned (entries ++ seen) →
+    vmmHandleSizesConsistent (entries ++ seen) →
+    ∃ seen' log', vmmBuildUniqueMapAux maxU64 entries seen logical = .ok (seen', log') := by
+  induction entries generalizing seen logical with
+  | nil =>
+      intro _ _
+      exact ⟨seen, logical, rfl⟩
+  | cons hd tl ih =>
+      rcases hd with ⟨h, sz⟩
+      intro hAlAll hConsAll
+      have hAlHd : 0 < sz ∧ sz % vmmCowGranuleBytes = 0 := hAlAll (h, sz) (List.mem_cons_self ..)
+      have hNotBad : (sz == 0 || sz % vmmCowGranuleBytes != 0) = false := by
+        have h1 : (sz == 0) = false := beq_false_of_ne (by omega)
+        have h2 : (sz % vmmCowGranuleBytes != 0) = false := by simp [hAlHd.2]
+        simp [h1, h2]
+      unfold vmmBuildUniqueMapAux
+      simp only [hNotBad, Bool.false_eq_true, ↓reduceIte]
+      have hLog'Le : Nat.min (logical + sz) maxU64 ≤ maxU64 := Nat.min_le_right _ _
+      cases hLook : vmmLookupHandle seen h with
+      | some prev =>
+          have hPrevMem : (h, prev) ∈ seen := (vmmLookupHandle_some_iff seen hNodup h prev).mp hLook
+          have hPrevEq : prev = sz :=
+            hConsAll (h, prev) (List.mem_cons_of_mem _ (List.mem_append_right tl hPrevMem))
+              (h, sz) (List.mem_cons_self ..) rfl
+          subst hPrevEq
+          simp only [beq_self_eq_true, ↓reduceIte]
+          apply ih seen (Nat.min (logical + prev) maxU64) hLog'Le hNodup hSeenAligned hSeenCons
+          · intro p hp; exact hAlAll p (List.mem_cons_of_mem _ hp)
+          · intro p1 hp1 p2 hp2 hEqH
+            exact hConsAll p1 (List.mem_cons_of_mem _ hp1) p2 (List.mem_cons_of_mem _ hp2) hEqH
+      | none =>
+          have hNotIn : h ∉ seen.map Prod.fst := (vmmLookupHandle_none_iff seen h).mp hLook
+          rcases vmm_seen_cons_invariants seen h sz hNodup hSeenAligned hSeenCons hAlHd hNotIn with ⟨hNdNew, hAlNew, hConsNew⟩
+          have lift : ∀ p, p ∈ tl ++ (h, sz) :: seen → p ∈ (h, sz) :: tl ++ seen := by
+            intro p hp
+            simp only [List.cons_append, List.mem_cons, List.mem_append] at hp ⊢
+            rcases hp with hT | rfl | hS
+            · exact Or.inr (Or.inl hT)
+            · exact Or.inl rfl
+            · exact Or.inr (Or.inr hS)
+          exact ih ((h, sz) :: seen) (Nat.min (logical + sz) maxU64) hLog'Le hNdNew hAlNew hConsNew
+            (fun p hp => hAlAll p (lift p hp))
+            (fun p1 hp1 p2 hp2 hEqH => hConsAll p1 (lift p1 hp1) p2 (lift p2 hp2) hEqH)
+
 private theorem vmmBuildUniqueMapAux_spec (maxU64 : Nat)
     (entries seen : List (Nat × Nat)) (logical : Nat)
     (hLogLe : logical ≤ maxU64)
@@ -1360,192 +1570,9 @@ private theorem vmmBuildUniqueMapAux_spec (maxU64 : Nat)
       log' = Nat.min (logical + (entries.map Prod.snd).sum) maxU64) ∧
     (vmmAllAligned (entries ++ seen) →
       vmmHandleSizesConsistent (entries ++ seen) →
-      ∃ seen' log', vmmBuildUniqueMapAux maxU64 entries seen logical = .ok (seen', log')) := by
-  induction entries generalizing seen logical with
-  | nil =>
-      refine ⟨?_, ?_⟩
-      · intro seen' log' hOk
-        simp only [vmmBuildUniqueMapAux, Except.ok.injEq, Prod.mk.injEq] at hOk
-        rcases hOk with ⟨rfl, rfl⟩
-        refine ⟨hSeenAligned, hSeenCons, hNodup, by simp, ?_⟩
-        simp only [List.map_nil, List.sum_nil, Nat.add_zero, Nat.min_def, hLogLe, ↓reduceIte]
-      · intro _ _
-        exact ⟨seen, logical, rfl⟩
-  | cons hd tl ih =>
-      rcases hd with ⟨h, sz⟩
-      constructor
-      · intro seen' log' hOk
-        unfold vmmBuildUniqueMapAux at hOk
-        by_cases hBad : (sz == 0 || sz % vmmCowGranuleBytes != 0) = true
-        · simp [hBad] at hOk
-        · simp only [hBad, Bool.false_eq_true, ↓reduceIte] at hOk
-          have hAlHd : 0 < sz ∧ sz % vmmCowGranuleBytes = 0 := by
-            have hNotOr : ¬ (sz == 0 || sz % vmmCowGranuleBytes != 0) = true := hBad
-            simp only [Bool.or_eq_true, beq_iff_eq, bne_iff_ne, ne_eq, not_or] at hNotOr
-            omega
-          have hLog'Le : Nat.min (logical + sz) maxU64 ≤ maxU64 := Nat.min_le_right _ _
-          cases hLook : vmmLookupHandle seen h with
-          | some prev =>
-              simp only [hLook] at hOk
-              by_cases hEq : prev = sz
-              · subst hEq
-                simp only [beq_self_eq_true, ↓reduceIte] at hOk
-                have hPrevMem : (h, prev) ∈ seen := (vmmLookupHandle_some_iff seen hNodup h prev).mp hLook
-                have hRec := (ih seen (Nat.min (logical + prev) maxU64) hLog'Le hNodup hSeenAligned hSeenCons).1
-                  seen' log' hOk
-                rcases hRec with ⟨hAlTl, hConsTl, hNd', hMem', hLogEq⟩
-                refine ⟨?_, ?_, hNd', ?_, ?_⟩
-                · intro p hp
-                  simp only [List.cons_append, List.mem_cons] at hp
-                  rcases hp with rfl | hpRest
-                  · exact hAlHd
-                  · exact hAlTl p hpRest
-                · intro p1 hp1 p2 hp2 hEqH
-                  simp only [List.cons_append, List.mem_cons] at hp1 hp2
-                  have hp1' : p1 ∈ tl ++ seen := by
-                    rcases hp1 with rfl | h1
-                    · exact List.mem_append_right tl hPrevMem
-                    · exact h1
-                  have hp2' : p2 ∈ tl ++ seen := by
-                    rcases hp2 with rfl | h2
-                    · exact List.mem_append_right tl hPrevMem
-                    · exact h2
-                  exact hConsTl p1 hp1' p2 hp2' hEqH
-                · intro p
-                  rw [hMem']
-                  simp only [List.mem_cons]
-                  constructor
-                  · rintro (hT | hS)
-                    · exact Or.inl (Or.inr hT)
-                    · exact Or.inr hS
-                  · rintro ((rfl | hT) | hS)
-                    · exact Or.inr hPrevMem
-                    · exact Or.inl hT
-                    · exact Or.inr hS
-                · simp only [List.map_cons, List.sum_cons]
-                  rw [hLogEq, nat_min_add_min]
-                  have hAssoc : logical + prev + (tl.map Prod.snd).sum = logical + (prev + (tl.map Prod.snd).sum) := by omega
-                  rw [hAssoc]
-              · have hbeq : (prev == sz) = false := beq_false_of_ne hEq
-                simp [hbeq] at hOk
-          | none =>
-              simp only [hLook] at hOk
-              have hNotIn : h ∉ seen.map Prod.fst := (vmmLookupHandle_none_iff seen h).mp hLook
-              have hNdNew : (((h, sz) :: seen).map Prod.fst).Nodup := by
-                simp only [List.map_cons, List.nodup_cons]
-                exact ⟨hNotIn, hNodup⟩
-              have hAlNew : vmmAllAligned ((h, sz) :: seen) := by
-                intro p hp
-                simp only [List.mem_cons] at hp
-                rcases hp with rfl | hpS
-                · exact hAlHd
-                · exact hSeenAligned p hpS
-              have hConsNew : vmmHandleSizesConsistent ((h, sz) :: seen) := by
-                intro p1 hp1 p2 hp2 hEqH
-                simp only [List.mem_cons] at hp1 hp2
-                rcases hp1 with rfl | h1 <;> rcases hp2 with rfl | h2
-                · rfl
-                · exfalso; exact hNotIn (List.mem_map.mpr ⟨p2, h2, hEqH.symm⟩)
-                · exfalso; exact hNotIn (List.mem_map.mpr ⟨p1, h1, hEqH⟩)
-                · exact hSeenCons p1 h1 p2 h2 hEqH
-              have hRec := (ih ((h, sz) :: seen) (Nat.min (logical + sz) maxU64) hLog'Le hNdNew hAlNew hConsNew).1
-                seen' log' hOk
-              rcases hRec with ⟨hAlTl, hConsTl, hNd', hMem', hLogEq⟩
-              refine ⟨?_, ?_, hNd', ?_, ?_⟩
-              · intro p hp
-                simp only [List.cons_append, List.mem_cons] at hp
-                rcases hp with rfl | hpRest
-                · exact hAlHd
-                · exact hAlTl p (by
-                    rw [List.mem_append] at hpRest ⊢
-                    rcases hpRest with hT | hS
-                    · exact Or.inl hT
-                    · exact Or.inr (List.mem_cons_of_mem _ hS))
-              · intro p1 hp1 p2 hp2 hEqH
-                have lift : ∀ p, p ∈ (h, sz) :: tl ++ seen → p ∈ tl ++ (h, sz) :: seen := by
-                  intro p hp
-                  simp only [List.cons_append, List.mem_cons, List.mem_append] at hp ⊢
-                  rcases hp with rfl | hT | hS
-                  · exact Or.inr (Or.inl rfl)
-                  · exact Or.inl hT
-                  · exact Or.inr (Or.inr hS)
-                exact hConsTl p1 (lift p1 hp1) p2 (lift p2 hp2) hEqH
-              · intro p
-                rw [hMem']
-                simp only [List.mem_cons]
-                constructor
-                · rintro (hT | rfl | hS)
-                  · exact Or.inl (Or.inr hT)
-                  · exact Or.inl (Or.inl rfl)
-                  · exact Or.inr hS
-                · rintro ((rfl | hT) | hS)
-                  · exact Or.inr (Or.inl rfl)
-                  · exact Or.inl hT
-                  · exact Or.inr (Or.inr hS)
-              · simp only [List.map_cons, List.sum_cons]
-                rw [hLogEq, nat_min_add_min]
-                have hAssoc : logical + sz + (tl.map Prod.snd).sum = logical + (sz + (tl.map Prod.snd).sum) := by omega
-                rw [hAssoc]
-      · intro hAlAll hConsAll
-        have hAlHd : 0 < sz ∧ sz % vmmCowGranuleBytes = 0 :=
-          hAlAll (h, sz) (List.mem_cons_self ..)
-        have hNotBad : (sz == 0 || sz % vmmCowGranuleBytes != 0) = false := by
-          have h1 : (sz == 0) = false := beq_false_of_ne (by omega)
-          have h2 : (sz % vmmCowGranuleBytes != 0) = false := by simp [hAlHd.2]
-          simp [h1, h2]
-        unfold vmmBuildUniqueMapAux
-        simp only [hNotBad, Bool.false_eq_true, ↓reduceIte]
-        have hLog'Le : Nat.min (logical + sz) maxU64 ≤ maxU64 := Nat.min_le_right _ _
-        cases hLook : vmmLookupHandle seen h with
-        | some prev =>
-            have hPrevMem : (h, prev) ∈ seen := (vmmLookupHandle_some_iff seen hNodup h prev).mp hLook
-            have hPrevEq : prev = sz := by
-              have h1 := hConsAll (h, prev) (List.mem_cons_of_mem _ (List.mem_append_right tl hPrevMem))
-                (h, sz) (List.mem_cons_self ..) rfl
-              exact h1
-            subst hPrevEq
-            simp only [beq_self_eq_true, ↓reduceIte]
-            apply (ih seen (Nat.min (logical + prev) maxU64) hLog'Le hNodup hSeenAligned hSeenCons).2
-            · intro p hp; exact hAlAll p (List.mem_cons_of_mem _ hp)
-            · intro p1 hp1 p2 hp2 hEqH
-              exact hConsAll p1 (List.mem_cons_of_mem _ hp1) p2 (List.mem_cons_of_mem _ hp2) hEqH
-        | none =>
-            have hNotIn : h ∉ seen.map Prod.fst := (vmmLookupHandle_none_iff seen h).mp hLook
-            have hNdNew : (((h, sz) :: seen).map Prod.fst).Nodup := by
-              simp only [List.map_cons, List.nodup_cons]
-              exact ⟨hNotIn, hNodup⟩
-            have hAlNew : vmmAllAligned ((h, sz) :: seen) := by
-              intro p hp
-              simp only [List.mem_cons] at hp
-              rcases hp with rfl | hpS
-              · exact hAlHd
-              · exact hSeenAligned p hpS
-            have hConsNew : vmmHandleSizesConsistent ((h, sz) :: seen) := by
-              intro p1 hp1 p2 hp2 hEqH
-              simp only [List.mem_cons] at hp1 hp2
-              rcases hp1 with rfl | h1 <;> rcases hp2 with rfl | h2
-              · rfl
-              · exfalso; exact hNotIn (List.mem_map.mpr ⟨p2, h2, hEqH.symm⟩)
-              · exfalso; exact hNotIn (List.mem_map.mpr ⟨p1, h1, hEqH⟩)
-              · exact hSeenCons p1 h1 p2 h2 hEqH
-            apply (ih ((h, sz) :: seen) (Nat.min (logical + sz) maxU64) hLog'Le hNdNew hAlNew hConsNew).2
-            · intro p hp
-              have hp' : p ∈ (h, sz) :: tl ++ seen := by
-                simp only [List.cons_append, List.mem_cons, List.mem_append] at hp ⊢
-                rcases hp with hT | rfl | hS
-                · exact Or.inr (Or.inl hT)
-                · exact Or.inl rfl
-                · exact Or.inr (Or.inr hS)
-              exact hAlAll p hp'
-            · intro p1 hp1 p2 hp2 hEqH
-              have lift : ∀ p, p ∈ tl ++ (h, sz) :: seen → p ∈ (h, sz) :: tl ++ seen := by
-                intro p hp
-                simp only [List.cons_append, List.mem_cons, List.mem_append] at hp ⊢
-                rcases hp with hT | rfl | hS
-                · exact Or.inr (Or.inl hT)
-                · exact Or.inl rfl
-                · exact Or.inr (Or.inr hS)
-              exact hConsAll p1 (lift p1 hp1) p2 (lift p2 hp2) hEqH
+      ∃ seen' log', vmmBuildUniqueMapAux maxU64 entries seen logical = .ok (seen', log')) :=
+  ⟨vmmBuildUniqueMapAux_sound maxU64 entries seen logical hLogLe hNodup hSeenAligned hSeenCons,
+   vmmBuildUniqueMapAux_complete maxU64 entries seen logical hLogLe hNodup hSeenAligned hSeenCons⟩
 
 /-- **Theorem 27 (`vmm_audit_rejects_conflicting_handle_sizes_877`, Issue #877)**:
     If ANY two mappings share a VMM handle `h` with distinct sizes `sz1 ≠ sz2`,

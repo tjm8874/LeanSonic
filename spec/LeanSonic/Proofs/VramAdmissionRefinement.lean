@@ -531,23 +531,18 @@ theorem rust_grow_kv_step_preserves_budget_fail_closed
         injection hStep with hEq hDem
         subst hEq; subst hDem
         simp only [Bool.and_eq_true, decide_eq_true_eq] at hCond
-        have hWithin : withinBudget
-            { s with
-              residentLayers := s.residentLayers - rustCeilDiv
-                (rustSaturatingSub
-                  (rustSaturatingAdd (rustVramStateUsedBytes s) (rustSaturatingMul delta s.kvBytesPerToken))
-                  s.budgetBytes)
-                s.bytesPerExpertLayer
-              kvCapTokens := rustSaturatingAdd s.kvCapTokens delta } := by
-          have hWB := rust_vram_state_within_budget_refines_nat
-            { s with
-              residentLayers := s.residentLayers - rustCeilDiv
-                (rustSaturatingSub
-                  (rustSaturatingAdd (rustVramStateUsedBytes s) (rustSaturatingMul delta s.kvBytesPerToken))
-                  s.budgetBytes)
-                s.bytesPerExpertLayer
-              kvCapTokens := rustSaturatingAdd s.kvCapTokens delta } hPhys
-          exact hWB.mp (by unfold rustVramStateWithinBudget; simpa using hNextLe)
+        let need := rustCeilDiv
+          (rustSaturatingSub
+            (rustSaturatingAdd (rustVramStateUsedBytes s) (rustSaturatingMul delta s.kvBytesPerToken))
+            s.budgetBytes)
+          s.bytesPerExpertLayer
+        let sNext : VramState :=
+          { s with
+            residentLayers := s.residentLayers - need
+            kvCapTokens := rustSaturatingAdd s.kvCapTokens delta }
+        have hWithin : withinBudget sNext :=
+          (rust_vram_state_within_budget_refines_nat sNext hPhys).mp
+            (by unfold rustVramStateWithinBudget; simpa [sNext, need] using hNextLe)
         exact ⟨hWithin, Nat.sub_add_cancel hCond.2⟩
       · cases hStep
     · cases hStep

@@ -43,6 +43,7 @@ import LeanSonic.Proofs.VramAdmissionRefinement
 import LeanSonic.Proofs.GrammarBitset
 import LeanSonic.Proofs.CrossSkuPortability
 import LeanSonic.Proofs.Qwen4Dflash2Qsa
+import LeanSonic.Proofs.Qwen4Dflash2Qsa.PrefillAndSwizzle
 import LeanSonic.Proofs.Qwen4LoopedAdapter
 import LeanSonic.Proofs.PtxKernelSafety
 import LeanSonic.Proofs.BitExactKernelEquiv

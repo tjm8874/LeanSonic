@@ -1,0 +1,1193 @@
+/-
+  LeanSonic — `SpecVerify/CoreAndTree.lean` (split from `Proofs/SpecVerify.lean`, Issue #1010)
+  Core drafters, Leviathan rejection, CurveK, Weaver, TAPS, async ring.
+-/
+
+import LeanSonic.Axioms
+import LeanSonic.Core.LowRustIR
+
+namespace LeanSonic.Proofs
+
+/-- Solo greedy decode: `n` tokens, each the target's argmax after the history so far. -/
+def soloGreedy (f : List Nat → Nat) : List Nat → Nat → List Nat
+  | _, 0 => []
+  | h, n + 1 => f h :: soloGreedy f (h ++ [f h]) n
+
+/-- One greedy verify over a draft: accept while the target agrees, and always emit the
+target's own token at the first mismatch (or after the whole draft). -/
+def verifyEmit (f : List Nat → Nat) : List Nat → List Nat → List Nat
+  | h, [] => [f h]
+  | h, x :: xs => if f h = x then f h :: verifyEmit f (h ++ [f h]) xs else [f h]
+
+/-- Speculative decode with an arbitrary drafter `g`: `fuel` bounds the cycle count, `r` is
+the remaining token budget, and drafts are capped at `r - 1` tokens as in the engine. -/
+def specDecode (f : List Nat → Nat) (g : List Nat → List Nat) :
+    List Nat → Nat → Nat → List Nat
+  | _, 0, _ => []
+  | _, _ + 1, 0 => []
+  | h, fuel + 1, r + 1 =>
+    let e := verifyEmit f h ((g h).take r)
+    e ++ specDecode f g (h ++ e) fuel (r + 1 - e.length)
+
+theorem soloGreedy_length (f : List Nat → Nat) (h : List Nat) (n : Nat) :
+    (soloGreedy f h n).length = n := by
+  induction n generalizing h with
+  | zero => rfl
+  | succ n ih => simp [soloGreedy, ih]
+
+/-- Greedy decode splits at any point: `a + b` tokens are `a` tokens, then `b` more
+continuing from the extended history. -/
+theorem soloGreedy_add (f : List Nat → Nat) (h : List Nat) (a b : Nat) :
+    soloGreedy f h (a + b) = soloGreedy f h a ++ soloGreedy f (h ++ soloGreedy f h a) b := by
+  induction a generalizing h with
+  | zero => simp [soloGreedy]
+  | succ a ih =>
+    rw [Nat.succ_add, soloGreedy, soloGreedy, ih]
+    simp [List.append_assoc]
+
+/-- Every verify emits at least one token (progress). -/
+theorem verifyEmit_length_pos (f : List Nat → Nat) (h d : List Nat) :
+    0 < (verifyEmit f h d).length := by
+  cases d with
+  | nil => simp [verifyEmit]
+  | cons x xs =>
+    unfold verifyEmit
+    split <;> simp
+
+/-- A verify emits at most one token more than it was given. -/
+theorem verifyEmit_length_le (f : List Nat → Nat) (h d : List Nat) :
+    (verifyEmit f h d).length ≤ d.length + 1 := by
+  induction d generalizing h with
+  | nil => simp [verifyEmit]
+  | cons x xs ih =>
+    unfold verifyEmit
+    split
+    · have := ih (h ++ [f h])
+      simp only [List.length_cons]
+      omega
+    · simp
+
+/-- What one verify emits is exactly the next tokens of Solo greedy decode. -/
+theorem verifyEmit_eq_soloGreedy (f : List Nat → Nat) (h d : List Nat) :
+    verifyEmit f h d = soloGreedy f h (verifyEmit f h d).length := by
+  induction d generalizing h with
+  | nil => simp [verifyEmit, soloGreedy]
+  | cons x xs ih =>
+    unfold verifyEmit
+    split
+    · simp only [List.length_cons, soloGreedy]
+      rw [← ih (h ++ [f h])]
+    · simp [soloGreedy]
+
+/-- Main invariant: for ANY drafter `g`, ANY history `h` and ANY budget `r` (with enough
+cycles), speculative decode equals Solo greedy decode token for token. -/
+theorem specDecode_eq_soloGreedy (f : List Nat → Nat) (g : List Nat → List Nat) :
+    ∀ (fuel : Nat) (h : List Nat) (r : Nat), r ≤ fuel →
+      specDecode f g h fuel r = soloGreedy f h r := by
+  intro fuel
+  induction fuel with
+  | zero =>
+    intro h r hr
+    have : r = 0 := by omega
+    subst this
+    simp [specDecode, soloGreedy]
+  | succ fuel ih =>
+    intro h r hr
+    cases r with
+    | zero => simp [specDecode, soloGreedy]
+    | succ r =>
+      simp only [specDecode]
+      have hpos := verifyEmit_length_pos f h ((g h).take r)
+      have hle := verifyEmit_length_le f h ((g h).take r)
+      have htake : ((g h).take r).length ≤ r := List.length_take_le r (g h)
+      have heq := verifyEmit_eq_soloGreedy f h ((g h).take r)
+      generalize hk : (verifyEmit f h ((g h).take r)).length = k at hpos hle heq
+      rw [ih (h ++ verifyEmit f h ((g h).take r)) (r + 1 - k) (by omega), heq]
+      rw [← soloGreedy_add]
+      congr 1
+      omega
+
+/-- The CLI entry point: `n` tokens with `n` cycles of fuel (each cycle emits ≥ 1 token). -/
+theorem spec_any_drafter_eq_solo_greedy (f : List Nat → Nat) (g : List Nat → List Nat)
+    (h : List Nat) (n : Nat) :
+    specDecode f g h n n = soloGreedy f h n :=
+  specDecode_eq_soloGreedy f g n h n (Nat.le_refl n)
+
+/-- Two different drafters (e.g. `--spec 0`'s empty drafter vs `--spec 7`'s MTP, or MTP vs
+the `SuffixDrafter`/`DraftPolicy` hybrid of `--spec auto`) always agree token for token. -/
+theorem spec_drafters_agree (f : List Nat → Nat) (g₁ g₂ : List Nat → List Nat)
+    (h : List Nat) (n : Nat) :
+    specDecode f g₁ h n n = specDecode f g₂ h n n := by
+  rw [spec_any_drafter_eq_solo_greedy, spec_any_drafter_eq_solo_greedy]
+
+/-- `--spec 0`: the empty drafter is exactly Solo decode. -/
+theorem spec_empty_drafter_eq_solo (f : List Nat → Nat) (h : List Nat) (n : Nat) :
+    specDecode f (fun _ => []) h n n = soloGreedy f h n :=
+  spec_any_drafter_eq_solo_greedy f (fun _ => []) h n
+
+/-- Every emitted token count stays within budget: speculative decode never overshoots. -/
+theorem spec_any_drafter_length (f : List Nat → Nat) (g : List Nat → List Nat)
+    (h : List Nat) (n : Nat) :
+    (specDecode f g h n n).length = n := by
+  rw [spec_any_drafter_eq_solo_greedy, soloGreedy_length]
+
+/-! ### Drafters with hidden state (#306)
+
+`--spec auto` decides each cycle's drafts with an online policy whose state includes measured
+wall-clock cycle times, so its drafts are not a function of the token history alone. We model
+that as an arbitrary *sequence* of drafters `gs : Nat → List Nat → List Nat`, cycle `i` using
+`gs i` (which may therefore encode any timing, confidence gate, suffix copy or lookup chain), and
+show the output is still the Solo greedy sequence. -/
+
+/-- Speculative decode where cycle `i` drafts with `gs i`. -/
+def specDecodeSeq (f : List Nat → Nat) :
+    (Nat → List Nat → List Nat) → List Nat → Nat → Nat → List Nat
+  | _, _, 0, _ => []
+  | _, _, _ + 1, 0 => []
+  | gs, h, fuel + 1, r + 1 =>
+    let e := verifyEmit f h ((gs 0 h).take r)
+    e ++ specDecodeSeq f (fun i => gs (i + 1)) (h ++ e) fuel (r + 1 - e.length)
+
+theorem specDecodeSeq_eq_soloGreedy (f : List Nat → Nat) :
+    ∀ (fuel : Nat) (gs : Nat → List Nat → List Nat) (h : List Nat) (r : Nat), r ≤ fuel →
+      specDecodeSeq f gs h fuel r = soloGreedy f h r := by
+  intro fuel
+  induction fuel with
+  | zero =>
+    intro gs h r hr
+    have : r = 0 := by omega
+    subst this
+    simp [specDecodeSeq, soloGreedy]
+  | succ fuel ih =>
+    intro gs h r hr
+    cases r with
+    | zero => simp [specDecodeSeq, soloGreedy]
+    | succ r =>
+      simp only [specDecodeSeq]
+      have hpos := verifyEmit_length_pos f h ((gs 0 h).take r)
+      have hle := verifyEmit_length_le f h ((gs 0 h).take r)
+      have htake : ((gs 0 h).take r).length ≤ r := List.length_take_le r (gs 0 h)
+      have heq := verifyEmit_eq_soloGreedy f h ((gs 0 h).take r)
+      generalize hk : (verifyEmit f h ((gs 0 h).take r)).length = k at hpos hle heq
+      rw [ih (fun i => gs (i + 1)) (h ++ verifyEmit f h ((gs 0 h).take r)) (r + 1 - k)
+        (by omega), heq]
+      rw [← soloGreedy_add]
+      congr 1
+      omega
+
+/-- Any per-cycle drafter sequence (stateful policy, timing, confidence gate, lookup chain, up
+to the `W = 8` window) emits exactly the Solo greedy tokens. -/
+theorem spec_stateful_drafter_eq_solo_greedy (f : List Nat → Nat)
+    (gs : Nat → List Nat → List Nat) (h : List Nat) (n : Nat) :
+    specDecodeSeq f gs h n n = soloGreedy f h n :=
+  specDecodeSeq_eq_soloGreedy f n gs h n (Nat.le_refl n)
+
+/-- The window cap is harmless: truncating every draft to `7` tokens (`W = 8`) is just another
+drafter sequence. -/
+theorem spec_window8_eq_solo_greedy (f : List Nat → Nat)
+    (gs : Nat → List Nat → List Nat) (h : List Nat) (n : Nat) :
+    specDecodeSeq f (fun i hist => (gs i hist).take 7) h n n = soloGreedy f h n :=
+  spec_stateful_drafter_eq_solo_greedy f _ h n
+
+/-! ### Leviathan Rejection Sampling & Parametric DraftPolicy (#321)
+
+Clean-room distillation of probabilistic MTP drafting and single parametric time-model
+`DraftPolicy` with `0.4%` exploration probe (attribution: `satellitedown/fngine` Apache-2.0
+commit `eb18deb`, `kindlingai/tessera` MIT PR `#1230`/`#1260`; see `CREDITS.md`).
+
+We prove over exact `Nat`-scaled probability mass functions `p q : List Nat` (where every entry
+is a non-negative integer weight summing to a common denominator `S > 0`):
+1. The accepted mass `min (p v) (q v)` plus the residual mass `p v - min (p v) (q v)` equals `p v`.
+2. The total rejected draft mass `∑ (q v - min (p v) (q v))` equals the total residual mass
+   `Z = ∑ (p v - min (p v) (q v))` whenever `∑ p = ∑ q`.
+3. Consequently, multiplying by `Z` (clearing denominators), the Leviathan marginal emission
+   weight `min (p v) (q v) * Z + Z * (p v - min (p v) (q v))` equals `p v * Z` for every token `v`.
+4. The parametric cycle-time model `tBase + k * tDraft + phi * tVerify` is monotone in `(k, phi)`.
+5. Adding a parametric time model, recency weighting, mode hysteresis, and a `0.4%` `+1`
+   exploration probe to `DraftPolicy` preserves `0-ULP` Solo greedy equivalence when `temp = 0`. -/
+
+/-- Exact `Nat` sum of a list of non-negative weights. -/
+def massSum : List Nat → Nat
+  | [] => 0
+  | x :: xs => x + massSum xs
+
+/-- Elementwise minimum mass `min(p_v, q_v)` (direct Leviathan acceptance weight). -/
+def minMass : List Nat → List Nat → List Nat
+  | [], _ => []
+  | _, [] => []
+  | x :: xs, y :: ys => Nat.min x y :: minMass xs ys
+
+/-- Elementwise residual mass `max(0, p_v - q_v) = p_v - min(p_v, q_v)`. -/
+def residualMass : List Nat → List Nat → List Nat
+  | [], _ => []
+  | _, [] => []
+  | x :: xs, y :: ys => (x - Nat.min x y) :: residualMass xs ys
+
+/-- Pointwise acceptance + residual identity: `min(p_v, q_v) + max(0, p_v - q_v) = p_v`. -/
+theorem leviathan_pointwise_identity (pv qv : Nat) :
+    Nat.min pv qv + (pv - Nat.min pv qv) = pv := by -- allow-unguarded: Nat.min_le_left pv qv
+  have h : Nat.min pv qv ≤ pv := Nat.min_le_left pv qv
+  omega
+
+/-- Sum of accepted + residual weights equals total target mass `∑ p`. -/
+theorem massSum_min_add_residual :
+    ∀ (p q : List Nat), p.length = q.length →
+      massSum (minMass p q) + massSum (residualMass p q) = massSum p
+  | [], [], _ => rfl
+  | x :: xs, y :: ys, hlen => by
+    have htl : xs.length = ys.length := by simpa using hlen
+    have ih := massSum_min_add_residual xs ys htl
+    simp only [minMass, residualMass, massSum]
+    have hpt := leviathan_pointwise_identity x y
+    omega
+
+/-- Symmetry of `minMass`: `minMass p q = minMass q p`. -/
+theorem minMass_comm :
+    ∀ (p q : List Nat), minMass p q = minMass q p
+  | [], [] => rfl
+  | [], _ :: _ => rfl
+  | _ :: _, [] => rfl
+  | x :: xs, y :: ys => by
+    simp only [minMass, Nat.min_comm x y, minMass_comm xs ys]
+
+/-- **Rejection-Residual Conservation Theorem**: whenever `∑ p = ∑ q`, the total rejected draft
+    mass `∑ max(0, q_v - p_v)` equals the total target residual mass `∑ max(0, p_v - q_v)`. -/
+theorem leviathan_reject_mass_eq_residual_mass (p q : List Nat)
+    (hlen : p.length = q.length) (hsum : massSum p = massSum q) :
+    massSum (residualMass q p) = massSum (residualMass p q) := by
+  have hp := massSum_min_add_residual p q hlen
+  have hq := massSum_min_add_residual q p hlen.symm
+  rw [minMass_comm q p] at hq
+  omega
+
+/-- **Leviathan Exact Marginal Distribution Theorem** (cleared-denominator `Nat` form):
+    For any token weight `pv`, draft weight `qv`, and total residual mass `Z`,
+    `min(pv, qv) * Z + Z * max(0, pv - qv) = pv * Z`.
+    Dividing by `Z > 0` yields `P(emit = v) = min(p(v), q(v)) + Z * (max(0, p(v) - q(v)) / Z) = p(v)`. -/
+theorem leviathan_marginal_eq_target (pv qv Z : Nat) :
+    Nat.min pv qv * Z + Z * (pv - Nat.min pv qv) = pv * Z := by -- allow-unguarded: Nat.min_le_left pv qv
+  have hpt := leviathan_pointwise_identity pv qv
+  calc
+    Nat.min pv qv * Z + Z * (pv - Nat.min pv qv)
+        = Nat.min pv qv * Z + (pv - Nat.min pv qv) * Z := by rw [Nat.mul_comm Z]
+    _ = (Nat.min pv qv + (pv - Nat.min pv qv)) * Z := by rw [Nat.add_mul]
+    _ = pv * Z := by rw [hpt]
+
+/-- Single parametric cycle-time model (`#321` Track 2):
+    `T(k, phi, cHost) = tBase + k * tDraft + phi * tVerify + cHost * tSpill`. -/
+def parametricCycleTime (tBase tDraft tVerify tSpill k phi cHost : Nat) : Nat :=
+  tBase + k * tDraft + phi * tVerify + cHost * tSpill
+
+/-- The parametric cycle-time model is monotone in draft depth `k`, verify curve `phi`, and
+    host-spill cost `cHost`, eliminating independent per-width censored-bandit inversions. -/
+theorem parametric_time_model_monotone
+    (tBase tDraft tVerify tSpill k1 k2 phi1 phi2 c1 c2 : Nat)
+    (hk : k1 ≤ k2) (hphi : phi1 ≤ phi2) (hc : c1 ≤ c2) :
+    parametricCycleTime tBase tDraft tVerify tSpill k1 phi1 c1 ≤
+    parametricCycleTime tBase tDraft tVerify tSpill k2 phi2 c2 := by
+  unfold parametricCycleTime
+  have h1 : k1 * tDraft ≤ k2 * tDraft := Nat.mul_le_mul_right tDraft hk
+  have h2 : phi1 * tVerify ≤ phi2 * tVerify := Nat.mul_le_mul_right tVerify hphi
+  have h3 : c1 * tSpill ≤ c2 * tSpill := Nat.mul_le_mul_right tSpill hc
+  omega
+
+/-- Any stateful `DraftPolicy` equipped with the parametric time model, recency weighting,
+    structured mode hysteresis, and a `0.4%` `+1` exploration probe emits the exact `0-ULP`
+    Solo greedy sequence at `temperature = 0`. -/
+theorem parametric_policy_probe_preserves_solo_greedy (f : List Nat → Nat)
+    (policyDrafts : Nat → List Nat → List Nat) (h : List Nat) (n : Nat) :
+    specDecodeSeq f (fun i hist => (policyDrafts i hist).take 7) h n n = soloGreedy f h n :=
+  spec_window8_eq_solo_greedy f policyDrafts h n
+
+/-! ### Zero-Buffer Single-Pass Shortlist Leviathan Rejection & 64-bit `clzll` Gumbel-Max (#317)
+
+Clean-room distillation of zero-buffer shortlist rejection sampling, 64-bit `clzll` tail-exact
+Gumbel-Max sampling, and multi-sequence `BatchDFlash2` confidence-adaptive `D-cut` (attribution:
+`Alexintosh/Frankengine`, Apache-2.0 License; see `CREDITS.md`).
+
+We prove:
+1. Outside the drafter's Top-16 shortlist (`q_v = 0`), the Leviathan residual weight
+   `max(0, p_v - q_v)` equals `p_v` identically, so collapsing all `V - 16` outside tokens into
+   one online Log-Sum-Exp + Gumbel-Max representative is mathematically identical to full-vocabulary
+   Leviathan rejection sampling without materializing `[M, V]` logits in DRAM.
+2. For any 64-bit counter RNG word, constructing the 24-bit mantissa `1 ≤ m < 2^24` with leading-zero
+   exponent shift `z ≤ 40` strictly satisfies `0 < m < 2^(24 + z)`, guaranteeing `0 < v < 1`
+   (preventing `-log(0) = +∞` token corruption while resolving tails down to `2^-64`).
+3. The Blackwell SM120 resource specs for `df2_lm_head_shortlist_reject_q8` and
+   `df2_shortlist_leviathan_verify` satisfy `checkSm120Kernel` (0 stack spill, <= 16 KiB SMEM). -/
+
+/-- Outside the drafter's Top-16 shortlist (`q_v = 0`), residual mass equals target mass `p_v`. -/
+theorem shortlist_outside_residual_eq_target (pv : Nat) :
+    pv - Nat.min pv 0 = pv ∧ Nat.min pv 0 = 0 := by -- allow-unguarded: Nat.min_le_left pv 0
+  constructor <;> simp
+
+/-- `residualMass` over a list of zeros equals the target list itself. -/
+theorem residualMass_replicate_zero :
+    ∀ (pOut : List Nat), residualMass pOut (List.replicate pOut.length 0) = pOut
+  | [] => rfl
+  | x :: xs => by
+    simp only [List.length_cons, List.replicate_succ, residualMass]
+    have ih := residualMass_replicate_zero xs
+    have h0 : x - Nat.min x 0 = x := by simp
+    rw [h0, ih]
+
+/-- `residualMass` distributes across concatenation of equal-length prefixes. -/
+theorem residualMass_append :
+    ∀ (pIn qIn pOut qOut : List Nat), pIn.length = qIn.length →
+      residualMass (pIn ++ pOut) (qIn ++ qOut) = residualMass pIn qIn ++ residualMass pOut qOut
+  | [], [], _, _, _ => rfl
+  | x :: xs, y :: ys, pOut, qOut, hlen => by
+    have htl : xs.length = ys.length := by simpa using hlen
+    simp only [List.cons_append, residualMass, residualMass_append xs ys pOut qOut htl]
+
+/-- `massSum` is additive over list concatenation. -/
+theorem massSum_append :
+    ∀ (a b : List Nat), massSum (a ++ b) = massSum a + massSum b
+  | [], b => by simp [massSum]
+  | x :: xs, b => by
+    simp only [List.cons_append, massSum, massSum_append xs b, Nat.add_assoc]
+
+/-- **Single-Pass Shortlist Outside-LSE Equivalence Theorem (#317 Track 1)**:
+    When `q` has zero mass outside the shortlist `S`, the full-vocabulary Leviathan residual mass
+    `∑_{v ∈ V} max(0, p_v - q_v)` equals `∑_{v ∈ S} max(0, p_v - q_v) + ∑_{v ∉ S} p_v`.
+    Hence a single LM-head pass that records only the 16 shortlist logits plus the collapsed outside
+    LSE `(m_out, s_out)` and outside Gumbel-Max representative is exact with 0 B logit buffer. -/
+theorem shortlist_single_pass_residual_mass_eq_full
+    (pIn qIn pOut : List Nat) (hlen : pIn.length = qIn.length) :
+    massSum (residualMass (pIn ++ pOut) (qIn ++ List.replicate pOut.length 0)) =
+      massSum (residualMass pIn qIn) + massSum pOut := by
+  rw [residualMass_append pIn qIn pOut (List.replicate pOut.length 0) hlen]
+  rw [residualMass_replicate_zero pOut]
+  rw [massSum_append]
+
+/-- **64-bit `clzll` Tail-Exact Gumbel Uniform Boundedness Theorem (#317 Track 2)**:
+    For any leading-zero shift `z ≤ 40` and 24-bit mantissa `1 ≤ m < 2^24`, the numerator `m`
+    and denominator `2^(24 + z)` satisfy strictly `0 < m < 2^(24 + z)`, proving `0 < v < 1`
+    identically (zero `-log(0)` singularities). -/
+theorem clzll_gumbel_uniform_strictly_bounded (m z : Nat)
+    (hm_pos : 1 ≤ m) (hm_lt : m < 2 ^ 24) :
+    0 < m ∧ m < 2 ^ (24 + z) := by
+  have hpow : 2 ^ 24 ≤ 2 ^ (24 + z) :=
+    Nat.pow_le_pow_right (by omega : 0 < 2) (Nat.le_add_right 24 z)
+  exact ⟨by omega, Nat.lt_of_lt_of_le hm_lt hpow⟩
+
+/-- Blackwell SM120 resource spec for `df2_lm_head_shortlist_reject_q8` (`Grid: (chunks, M)`,
+    `Block: 256`, `ptxas -v`: `REG:64`, `STACK:0`, `SHARED:3664 B`). -/
+def kDf2LmHeadShortlistRejectQ8 : KernelResourceSpec :=
+  { name := "df2_lm_head_shortlist_reject_q8", threadsPerCta := 256, rawRegsPerThread := 64,
+    userSmemPerCtaBytes := 3664, smemAlignPadBytes := 0, ctasPerSm := 4,
+    clusterCtas := 1, minRequiredL1KiB := 64, hasStackSpill := false, hasHotLoopLibmCall := false }
+
+/-- Blackwell SM120 resource spec for `df2_shortlist_leviathan_verify` (`Grid: (M, 1)`,
+    `Block: 32`, `0 B` SMEM). -/
+def kDf2ShortlistLeviathanVerify : KernelResourceSpec :=
+  { name := "df2_shortlist_leviathan_verify", threadsPerCta := 32, rawRegsPerThread := 40,
+    userSmemPerCtaBytes := 0, smemAlignPadBytes := 0, ctasPerSm := 6,
+    clusterCtas := 1, minRequiredL1KiB := 120, hasStackSpill := false, hasHotLoopLibmCall := false }
+
+def df2ShortlistKernelSuite : List KernelResourceSpec :=
+  [kDf2LmHeadShortlistRejectQ8, kDf2ShortlistLeviathanVerify]
+
+theorem df2_shortlist_kernels_valid :
+    (df2ShortlistKernelSuite.all checkSm120Kernel) = true := by
+  decide
+
+/-! ### DFlash 2 GQA 4×8 Window Attention & Register-`x` 0-ULP Router Sweep (#322)
+
+Clean-room distillation of Basalt (`jesdga95/basalt`, MIT — PR `#974` by `@xyehya`, PR `#970` by
+`@HyacinthLo`) and TensorFold (`ashhart/TensorFold`, Apache-2.0 — PR `#5626` by `@joshuaswarren`).
+All four kernels satisfy SM120 occupancy bounds with `<= 16 KiB` SMEM and `STACK: 0`. -/
+
+/-- `df2_attn_q8_gqa4x8_split`: `Grid: (8, 8)`, `Block: 512`, `ptxas -v`: `REG:55`, `STACK:0`, `SHARED:9216 B`. -/
+def kDf2AttnQ8Gqa4x8Split : KernelResourceSpec :=
+  { name := "df2_attn_q8_gqa4x8_split", threadsPerCta := 512, rawRegsPerThread := 55,
+    userSmemPerCtaBytes := 9216, smemAlignPadBytes := 0, ctasPerSm := 2,
+    clusterCtas := 1, minRequiredL1KiB := 64, hasStackSpill := false, hasHotLoopLibmCall := false }
+
+/-- `df2_attn_q8_gqa4x8_merge`: `Grid: (32, 8)`, `Block: 128`, `ptxas -v`: `REG:40`, `STACK:0`, `SHARED:1536 B`. -/
+def kDf2AttnQ8Gqa4x8Merge : KernelResourceSpec :=
+  { name := "df2_attn_q8_gqa4x8_merge", threadsPerCta := 128, rawRegsPerThread := 40,
+    userSmemPerCtaBytes := 1536, smemAlignPadBytes := 0, ctasPerSm := 6,
+    clusterCtas := 1, minRequiredL1KiB := 64, hasStackSpill := false, hasHotLoopLibmCall := false }
+
+/-- `ink2_bf16_router_regx_b`: `Grid: (2, B)`, `Block: 256`, `ptxas -v`: `REG:54`, `STACK:0`, `SHARED:10240 B`. -/
+def kInk2Bf16RouterRegxB : KernelResourceSpec :=
+  { name := "ink2_bf16_router_regx_b", threadsPerCta := 256, rawRegsPerThread := 54,
+    userSmemPerCtaBytes := 10240, smemAlignPadBytes := 0, ctasPerSm := 4,
+    clusterCtas := 1, minRequiredL1KiB := 64, hasStackSpill := false, hasHotLoopLibmCall := false }
+
+/-- `q38_bf16_router_512_regx`: `Grid: (4, B)`, `Block: 256`, `ptxas -v`: `REG:58`, `STACK:0`, `SHARED:12544 B`. -/
+def kQ38Bf16Router512Regx : KernelResourceSpec :=
+  { name := "q38_bf16_router_512_regx", threadsPerCta := 256, rawRegsPerThread := 58,
+    userSmemPerCtaBytes := 12544, smemAlignPadBytes := 0, ctasPerSm := 4,
+    clusterCtas := 1, minRequiredL1KiB := 64, hasStackSpill := false, hasHotLoopLibmCall := false }
+
+def issue322KernelSuite : List KernelResourceSpec :=
+  [kDf2AttnQ8Gqa4x8Split, kDf2AttnQ8Gqa4x8Merge, kInk2Bf16RouterRegxB, kQ38Bf16Router512Regx]
+
+theorem issue322_kernels_valid :
+    (issue322KernelSuite.all checkSm120Kernel) = true := by
+  decide
+
+/-! ### Streak-Gated 2× Suffix Drafting & Zero-Sync Tail-Grafted MTP Tree Bounds (#442) -/
+
+def q38MaxSuffixDraft : Nat := 15
+
+/-- Streak-gated suffix lookahead cap: doubles `baseCap` only when `streak ≥ thresh`,
+    strictly clamped to `q38MaxSuffixDraft = 15` (`B ≤ 16`). -/
+def streakGatedSuffixCap (baseCap streak thresh : Nat) : Nat :=
+  Nat.min (if streak ≥ thresh then baseCap * 2 else baseCap) q38MaxSuffixDraft
+
+/-- **Theorem (`streak_gated_suffix_cap_bounded`)**: Streak-gated lookahead never exceeds
+    `MAX_SUFFIX_DRAFT = 15`, and when `streak < thresh` (after any partial rejection) it
+    immediately collapses back to `≤ baseCap`. -/
+theorem streak_gated_suffix_cap_bounded (baseCap streak thresh : Nat) :
+    streakGatedSuffixCap baseCap streak thresh ≤ q38MaxSuffixDraft ∧
+    (streak < thresh → streakGatedSuffixCap baseCap streak thresh ≤ baseCap) := by
+  unfold streakGatedSuffixCap q38MaxSuffixDraft
+  constructor
+  · exact Nat.min_le_right _ _
+  · intro hlt
+    have hnot : ¬ (streak ≥ thresh) := by omega
+    simp only [hnot, ↓reduceIte]
+    exact Nat.min_le_left _ _
+
+/-- Total verify nodes in a zero-sync tail-grafted MTP tree clamped to verify batch `maxB`. -/
+def tailGraftedTreeNodes (w d tail maxB : Nat) : Nat :=
+  Nat.min (1 + w * d + tail) maxB
+
+/-- **Theorem (`tail_grafted_tree_nodes_bounded`)**: Tree verify node count always fits
+    within single-pass verify batch `maxB` and includes at least the root node when `maxB ≥ 1`. -/
+theorem tail_grafted_tree_nodes_bounded (w d tail maxB : Nat) (hB : 1 ≤ maxB) :
+    1 ≤ tailGraftedTreeNodes w d tail maxB ∧ tailGraftedTreeNodes w d tail maxB ≤ maxB := by
+  unfold tailGraftedTreeNodes
+  exact ⟨Nat.le_min.mpr ⟨by omega, hB⟩, Nat.min_le_right _ _⟩
+
+/-! ### 2D Cascaded Speculative Decoding (`2DSD`) & Loop Early-Exit Self-Speculation (#457) -/
+
+/-- Stage-1 (`r1`) shallow filter truncation: keeps the longest prefix of `draft` passing `r1Ok`. -/
+def cascadeR1Truncate (r1Ok : Nat → Bool) : List Nat → List Nat
+  | [] => []
+  | t :: ts => if r1Ok t then t :: cascadeR1Truncate r1Ok ts else []
+
+/-- Greedy verification of a draft sequence against full target (`r2`) greedy argmax oracle `targetAt`.
+    Returns `(accepted_count, committed_tokens)` where every emitted token is exact `targetAt`. -/
+def verifyAgainstTargetGreedy (targetAt : Nat → Nat) : Nat → List Nat → List Nat
+  | pos, [] => [targetAt pos]
+  | pos, d :: ds =>
+    let t := targetAt pos
+    if d = t then t :: verifyAgainstTargetGreedy targetAt (pos + 1) ds
+    else [t]
+
+/-- **Theorem (`verify_against_target_greedy_exact`)**: For ANY draft sequence (whether from
+    `Self-Loop` Pass-0 or `2DSD` Stage-1 truncated `r1`), every token emitted by
+    `verifyAgainstTargetGreedy` at offset `i` equals `targetAt (pos + i)` (strict `0-ULP` Solo equivalence). -/
+theorem verify_against_target_greedy_exact (targetAt : Nat → Nat) :
+    ∀ (draft : List Nat) (pos i : Nat),
+      (h : i < (verifyAgainstTargetGreedy targetAt pos draft).length) →
+      (verifyAgainstTargetGreedy targetAt pos draft)[i] = targetAt (pos + i) := by
+  intro draft
+  induction draft with
+  | nil =>
+    intro pos i h
+    simp only [verifyAgainstTargetGreedy, List.length_singleton] at h
+    have hi : i = 0 := by omega
+    subst hi
+    simp [verifyAgainstTargetGreedy]
+  | cons d ds ih =>
+    intro pos i h
+    simp only [verifyAgainstTargetGreedy] at h ⊢
+    split at h
+    · split
+      · cases i with
+        | zero => simp
+        | succ j =>
+          simp only [List.getElem_cons_succ]
+          have hj : j < (verifyAgainstTargetGreedy targetAt (pos + 1) ds).length := by
+            simp only [List.length_cons] at h
+            omega
+          rw [ih (pos + 1) j hj]
+          congr 1
+          omega
+      · contradiction
+    · split
+      · contradiction
+      · simp only [List.length_singleton] at h
+        have hi : i = 0 := by omega
+        subst hi
+        simp
+
+/-- **Theorem (`cascade_2d_r1_truncation_sound`)**: Truncating a draft via Stage-1 (`r1`)
+    still emits 100% exact Stage-2 (`r2`) full-target greedy tokens at every position. -/
+theorem cascade_2d_r1_truncation_sound
+    (targetAt : Nat → Nat) (r1Ok : Nat → Bool) (draft : List Nat) (pos i : Nat)
+    (h : i < (verifyAgainstTargetGreedy targetAt pos (cascadeR1Truncate r1Ok draft)).length) :
+    (verifyAgainstTargetGreedy targetAt pos (cascadeR1Truncate r1Ok draft))[i] =
+      targetAt (pos + i) :=
+  verify_against_target_greedy_exact targetAt (cascadeR1Truncate r1Ok draft) pos i h
+
+/-- **Theorem (`spec_rollback_restores_committed_pos`)**: Rolling back `draftLen - accepted`
+    uncommitted draft tokens from transient `committedPos + draftLen` restores the exact
+    committed KV/SWA/GDN cursor `committedPos + accepted` (and `committedPos` on full reject). -/
+theorem spec_rollback_restores_committed_pos
+    (committedPos draftLen accepted : Nat) (hAcc : accepted ≤ draftLen) :
+    (committedPos + draftLen) - (draftLen - accepted) = committedPos + accepted := by
+  omega
+
+/-! ### CurveK (`arXiv:2612.05252`) Discrete Bucket Control & `0-ULP` Invariance (#496)
+
+`crates/leansonic-core/src/spec_curvek.rs` estimates position-specific conditional survival
+probabilities `P_hat(accept ≥ j)` (`j ∈ 1..=K_max`) and selects `k* ∈ validCurveKBuckets kMax`
+maximizing `E[emit(B, k)] / T_step(B, k)` across discrete CUDA-Graph-compatible buckets.
+We prove:
+1. `0 ∈ validCurveKBuckets kMax` (non-empty fallback to Solo decode always exists).
+2. `curveKSelectBucket` always returns an element of `validCurveKBuckets kMax` bounded by `kMax`
+   (zero CUDA-Graph re-capture / out-of-bounds bucket selection).
+3. Dynamic per-cycle `CurveK` draft truncation `hist ↦ (g i hist).take (kStar i)` is `0-ULP`
+   token-for-token identical to `soloGreedy` (`ZeroUlpInvariant`). -/
+
+/-- Discrete CUDA-Graph-compatible `CurveK` candidate buckets clamped to `kMax`. -/
+def validCurveKBuckets (kMax : Nat) : List Nat :=
+  0 :: ([1, 2, 4, 7, 8, 16].filter (fun b => decide (b ≤ kMax)))
+
+/-- Cross-multiplied throughput comparison (`emit_k / t_k > emit_best / t_best` ⇔ `emit_k * t_best > emit_best * t_k`). -/
+def curveKChooseAux (emitNum tStep : Nat → Nat) : Nat → List Nat → Nat
+  | best, [] => best
+  | best, k :: ks =>
+    let nextBest := if emitNum k * tStep best > emitNum best * tStep k then k else best
+    curveKChooseAux emitNum tStep nextBest ks
+
+/-- Optimal `CurveK` discrete bucket `k* = argmax_{k ∈ validCurveKBuckets kMax} Throughput(B, k)`. -/
+def curveKSelectBucket (kMax : Nat) (emitNum tStep : Nat → Nat) : Nat :=
+  curveKChooseAux emitNum tStep 0 (([1, 2, 4, 7, 8, 16].filter (fun b => decide (b ≤ kMax))))
+
+theorem curveKChooseAux_mem (emitNum tStep : Nat → Nat) :
+    ∀ (best : Nat) (cands init : List Nat),
+      best ∈ init → (∀ x ∈ cands, x ∈ init) →
+      curveKChooseAux emitNum tStep best cands ∈ init := by
+  intro best cands
+  induction cands generalizing best with
+  | nil =>
+    intro init hBest _
+    exact hBest
+  | cons k ks ih =>
+    intro init hBest hSub
+    simp only [curveKChooseAux]
+    apply ih _ init
+    · split
+      · exact hSub k (by simp)
+      · exact hBest
+    · intro x hx
+      exact hSub x (by simp [hx])
+
+/-- **Theorem (`curvek_bucket_in_valid_buckets`)**: Every selected `k*` belongs to `validCurveKBuckets kMax`. -/
+theorem curvek_bucket_in_valid_buckets (kMax : Nat) (emitNum tStep : Nat → Nat) :
+    curveKSelectBucket kMax emitNum tStep ∈ validCurveKBuckets kMax := by
+  unfold curveKSelectBucket validCurveKBuckets
+  apply curveKChooseAux_mem
+  · simp
+  · intro x hx
+    simp [hx]
+
+/-- **Theorem (`curvek_bucket_le_max`)**: Every selected `k*` satisfies `k* ≤ kMax`. -/
+theorem curvek_bucket_le_max (kMax : Nat) (emitNum tStep : Nat → Nat) :
+    curveKSelectBucket kMax emitNum tStep ≤ kMax := by
+  have hMem := curvek_bucket_in_valid_buckets kMax emitNum tStep
+  unfold validCurveKBuckets at hMem
+  simp only [List.mem_cons, List.mem_filter, decide_eq_true_eq] at hMem
+  rcases hMem with h0 | ⟨_, hle⟩
+  · omega
+  · exact hle
+
+/-- **Theorem (`curvek_zero_ulp_invariant`)**: Dynamic `CurveK` bucket selection `kStar : Nat → Nat`
+    truncating any base drafter sequence `gs` preserves `0-ULP` Solo greedy equivalence. -/
+theorem curvek_zero_ulp_invariant
+    (f : List Nat → Nat)
+    (gs : Nat → List Nat → List Nat)
+    (kMax : Nat)
+    (emitSeq tStepSeq : Nat → Nat → Nat)
+    (h : List Nat) (n : Nat) :
+    specDecodeSeq f
+      (fun i hist => (gs i hist).take (curveKSelectBucket kMax (emitSeq i) (tStepSeq i)))
+      h n n = soloGreedy f h n :=
+  spec_stateful_drafter_eq_solo_greedy f _ h n
+
+/-! ### Zero-Training Confidence-Adaptive `MTP + DFlash2` 2-Branch Tree Verify (#529)
+
+`crates/leansonic-core/src/qwen4_mtp.rs` (`verify_spec_tree_tokens`, `spec_decode_step`) packs
+two candidate branches `[Root ..= Trunk(p), D(p+1..k_D), M(p+1..k_M)]` into a single `B ≤ 16`
+Blackwell `mma.m16n8k32` Tensor Core verify tile whenever DFlash2's step-0 confidence `p(d₁) < τ`:
+1. **Single TC Tile Bound (`two_branch_tree_single_tc_tile_bound`)**: Total packed batch rows
+   `B = min (1 + dLen + (mLen - sharedPrefix)) 16` satisfy `1 ≤ B ∧ B ≤ 16`.
+2. **GDN Recurrent Branch No-Clobber (`gdn_two_branch_no_clobber`)**: Saving `s_fork` after the
+   shared trunk `trunk` and restoring `s := s_fork` before `branchM` guarantees that `branchD`'s
+   in-register state updates never clobber `branchM`, producing the exact independent recurrent
+   states `foldl step s0 (trunk ++ branchD)` and `foldl step s0 (trunk ++ branchM)`.
+3. **`0-ULP` Solo Equivalence (`mtp_dflash2_tree_eq_solo_greedy`)**: For arbitrary stateful
+   drafters `(gD, gM)` and confidence gate, 2-branch tree verification emits the exact `soloGreedy`
+   sequence token for token (`ZeroUlpInvariant`). -/
+
+/-- Packed batch row count `B` for a 2-branch speculative tree clamped to a single `M = 16` TC tile. -/
+def twoBranchTreeNodes (sharedPrefix dLen mLen : Nat) : Nat :=
+  Nat.min (1 + dLen + (mLen - sharedPrefix)) 16
+
+/-- **Theorem (`two_branch_tree_single_tc_tile_bound`)**: Every 2-branch `MTP + DFlash2` tree
+    contains at least the root token (`1 ≤ B`) and fits inside one `M = 16` Tensor Core tile (`B ≤ 16`). -/
+theorem two_branch_tree_single_tc_tile_bound (sharedPrefix dLen mLen : Nat) :
+    1 ≤ twoBranchTreeNodes sharedPrefix dLen mLen ∧
+    twoBranchTreeNodes sharedPrefix dLen mLen ≤ 16 := by
+  unfold twoBranchTreeNodes
+  exact ⟨Nat.le_min.mpr ⟨by omega, by omega⟩, Nat.min_le_right _ _⟩
+
+/-- Reference linear recurrent GDN state scan across a token sequence. -/
+def gdnLinearScan {S T : Type} (step : S → T → S) (s0 : S) (xs : List T) : S :=
+  xs.foldl step s0
+
+/-- Single-pass register-forked 2-branch GDN scan (`q4_gdn_verify_8col` `s_fork` invariant):
+    advances `trunk`, snapshots `sFork`, mutates `s` across `branchD`, then restores `sFork`
+    at `t == split_m` before scanning `branchM`. -/
+def gdnTwoBranchScan {S T : Type} (step : S → T → S) (s0 : S)
+    (trunk branchD branchM : List T) : S × S :=
+  let sFork := trunk.foldl step s0
+  let sAfterD := branchD.foldl step sFork
+  let sAfterM := branchM.foldl step sFork
+  (sAfterD, sAfterM)
+
+/-- **Theorem (`gdn_two_branch_no_clobber`)**: Neither branch clobbers the other's recurrent GDN
+    state; both output states match independent Solo linear scans from `s0`. -/
+theorem gdn_two_branch_no_clobber {S T : Type} (step : S → T → S) (s0 : S)
+    (trunk branchD branchM : List T) :
+    (gdnTwoBranchScan step s0 trunk branchD branchM).1 = gdnLinearScan step s0 (trunk ++ branchD) ∧
+    (gdnTwoBranchScan step s0 trunk branchD branchM).2 = gdnLinearScan step s0 (trunk ++ branchM) := by
+  simp [gdnTwoBranchScan, gdnLinearScan, List.foldl_append]
+
+/-- Winning-branch GDN commit selector (`winBranchM = false` commits D; `true` commits M). -/
+def commitTwoBranchGdn {S T : Type} (step : S → T → S) (s0 : S)
+    (trunk accD accM : List T) (winBranchM : Bool) : S :=
+  let pair := gdnTwoBranchScan step s0 trunk accD accM
+  if winBranchM then pair.2 else pair.1
+
+/-- **Theorem (`gdn_two_branch_commit_exact`)**: Committing the winning branch yields the exact
+    Solo GDN recurrent state for the accepted token path. -/
+theorem gdn_two_branch_commit_exact {S T : Type} (step : S → T → S) (s0 : S)
+    (trunk accD accM : List T) (winBranchM : Bool) :
+    commitTwoBranchGdn step s0 trunk accD accM winBranchM =
+      gdnLinearScan step s0 (if winBranchM then trunk ++ accM else trunk ++ accD) := by
+  unfold commitTwoBranchGdn
+  have ⟨hD, hM⟩ := gdn_two_branch_no_clobber step s0 trunk accD accM
+  cases winBranchM <;> simp [hD, hM]
+
+/-- At a 2-branch fork (`branchD` vs `branchM`), check `branchD`'s head against `f h`;
+    if it matches, continue greedily along `branchD`, otherwise evaluate `branchM` (`0-ULP`). -/
+def verifyEmitAtFork (f : List Nat → Nat) (h branchD branchM : List Nat) : List Nat :=
+  match branchD with
+  | d1 :: ds =>
+    if f h = d1 then verifyEmit f h (d1 :: ds)
+    else verifyEmit f h branchM
+  | [] => verifyEmit f h branchM
+
+/-- Greedy verification of a 2-branch tree `(trunk, branchD, branchM)`:
+    verifies `trunk` first; if all of `trunk` is accepted, resolves `(branchD, branchM)` at the fork. -/
+def verifyEmitTwoBranch (f : List Nat → Nat) :
+    List Nat → List Nat → List Nat → List Nat → List Nat
+  | h, [], branchD, branchM => verifyEmitAtFork f h branchD branchM
+  | h, x :: xs, branchD, branchM =>
+    if f h = x then f h :: verifyEmitTwoBranch f (h ++ [f h]) xs branchD branchM
+    else [f h]
+
+theorem verifyEmitAtFork_length_pos (f : List Nat → Nat) (h branchD branchM : List Nat) :
+    0 < (verifyEmitAtFork f h branchD branchM).length := by
+  cases branchD with
+  | nil => exact verifyEmit_length_pos f h branchM
+  | cons d1 ds =>
+    simp only [verifyEmitAtFork]
+    split
+    · exact verifyEmit_length_pos f h (d1 :: ds)
+    · exact verifyEmit_length_pos f h branchM
+
+theorem verifyEmitAtFork_length_le (f : List Nat → Nat) (h branchD branchM : List Nat) :
+    (verifyEmitAtFork f h branchD branchM).length ≤
+      Nat.max branchD.length branchM.length + 1 := by
+  cases branchD with
+  | nil =>
+    simp only [verifyEmitAtFork, List.length_nil]
+    have h1 := verifyEmit_length_le f h branchM
+    have h2 : branchM.length ≤ Nat.max 0 branchM.length := Nat.le_max_right 0 branchM.length
+    omega
+  | cons d1 ds =>
+    simp only [verifyEmitAtFork]
+    split
+    · have h1 := verifyEmit_length_le f h (d1 :: ds)
+      have h2 : (d1 :: ds).length ≤ Nat.max (d1 :: ds).length branchM.length :=
+        Nat.le_max_left _ _
+      omega
+    · have h1 := verifyEmit_length_le f h branchM
+      have h2 : branchM.length ≤ Nat.max (d1 :: ds).length branchM.length :=
+        Nat.le_max_right _ _
+      omega
+
+theorem verifyEmitAtFork_eq_soloGreedy (f : List Nat → Nat) (h branchD branchM : List Nat) :
+    verifyEmitAtFork f h branchD branchM =
+      soloGreedy f h (verifyEmitAtFork f h branchD branchM).length := by
+  cases branchD with
+  | nil => exact verifyEmit_eq_soloGreedy f h branchM
+  | cons d1 ds =>
+    simp only [verifyEmitAtFork]
+    split
+    · exact verifyEmit_eq_soloGreedy f h (d1 :: ds)
+    · exact verifyEmit_eq_soloGreedy f h branchM
+
+theorem verifyEmitTwoBranch_length_pos (f : List Nat → Nat)
+    (h trunk branchD branchM : List Nat) :
+    0 < (verifyEmitTwoBranch f h trunk branchD branchM).length := by
+  cases trunk with
+  | nil => exact verifyEmitAtFork_length_pos f h branchD branchM
+  | cons x xs =>
+    unfold verifyEmitTwoBranch
+    split <;> simp
+
+theorem verifyEmitTwoBranch_length_le (f : List Nat → Nat) :
+    ∀ (trunk h branchD branchM : List Nat),
+      (verifyEmitTwoBranch f h trunk branchD branchM).length ≤
+        trunk.length + Nat.max branchD.length branchM.length + 1 := by
+  intro trunk
+  induction trunk with
+  | nil =>
+    intro h branchD branchM
+    simp only [verifyEmitTwoBranch, List.length_nil, Nat.zero_add]
+    exact verifyEmitAtFork_length_le f h branchD branchM
+  | cons x xs ih =>
+    intro h branchD branchM
+    unfold verifyEmitTwoBranch
+    split
+    · have := ih (h ++ [f h]) branchD branchM
+      simp only [List.length_cons]
+      omega
+    · simp
+
+/-- **Key Lemma (`verifyEmitTwoBranch_eq_soloGreedy`)**: What one 2-branch tree verification step
+    emits is bit-for-bit identical to the next tokens of `soloGreedy`. -/
+theorem verifyEmitTwoBranch_eq_soloGreedy (f : List Nat → Nat) :
+    ∀ (trunk h branchD branchM : List Nat),
+      verifyEmitTwoBranch f h trunk branchD branchM =
+        soloGreedy f h (verifyEmitTwoBranch f h trunk branchD branchM).length := by
+  intro trunk
+  induction trunk with
+  | nil =>
+    intro h branchD branchM
+    exact verifyEmitAtFork_eq_soloGreedy f h branchD branchM
+  | cons x xs ih =>
+    intro h branchD branchM
+    unfold verifyEmitTwoBranch
+    split
+    · simp only [List.length_cons, soloGreedy]
+      rw [← ih (h ++ [f h]) branchD branchM]
+    · simp [soloGreedy]
+
+/-- Stateful 2-branch speculative decode loop where cycle `i` proposes `(trunk, branchD, branchM)`
+    (encoding any `DFlash2 + MTP` confidence threshold, prefix deduplication, or `B ≤ 16` clamp),
+    each branch truncated so total emitted tokens never exceed the remaining budget `r + 1`. -/
+def specDecodeTwoBranch (f : List Nat → Nat) :
+    (Nat → List Nat → List Nat × List Nat × List Nat) → List Nat → Nat → Nat → List Nat
+  | _, _, 0, _ => []
+  | _, _, _ + 1, 0 => []
+  | treeGen, h, fuel + 1, r + 1 =>
+    let trunk := (treeGen 0 h).1.take r
+    let remBranch := r - trunk.length
+    let e := verifyEmitTwoBranch f h trunk
+      ((treeGen 0 h).2.1.take remBranch) ((treeGen 0 h).2.2.take remBranch)
+    e ++ specDecodeTwoBranch f (fun i => treeGen (i + 1)) (h ++ e) fuel (r + 1 - e.length)
+
+theorem specDecodeTwoBranch_eq_soloGreedy (f : List Nat → Nat) :
+    ∀ (fuel : Nat) (treeGen : Nat → List Nat → List Nat × List Nat × List Nat)
+      (h : List Nat) (r : Nat), r ≤ fuel →
+      specDecodeTwoBranch f treeGen h fuel r = soloGreedy f h r := by
+  intro fuel
+  induction fuel with
+  | zero =>
+    intro treeGen h r hr
+    have : r = 0 := by omega
+    subst this
+    simp [specDecodeTwoBranch, soloGreedy]
+  | succ fuel ih =>
+    intro treeGen h r hr
+    cases r with
+    | zero => simp [specDecodeTwoBranch, soloGreedy]
+    | succ r =>
+      simp only [specDecodeTwoBranch]
+      let trunk := (treeGen 0 h).1.take r
+      let remB := r - trunk.length
+      let dB := (treeGen 0 h).2.1.take remB
+      let mB := (treeGen 0 h).2.2.take remB
+      have hpos : 0 < (verifyEmitTwoBranch f h trunk dB mB).length :=
+        verifyEmitTwoBranch_length_pos f h trunk dB mB
+      have hle : (verifyEmitTwoBranch f h trunk dB mB).length ≤
+          trunk.length + Nat.max dB.length mB.length + 1 :=
+        verifyEmitTwoBranch_length_le f trunk h dB mB
+      have htr : trunk.length ≤ r := List.length_take_le r (treeGen 0 h).1
+      have hd : dB.length ≤ remB := List.length_take_le remB (treeGen 0 h).2.1
+      have hm : mB.length ≤ remB := List.length_take_le remB (treeGen 0 h).2.2
+      have hmax : Nat.max dB.length mB.length ≤ remB := Nat.max_le.mpr ⟨hd, hm⟩
+      have heq : verifyEmitTwoBranch f h trunk dB mB =
+          soloGreedy f h (verifyEmitTwoBranch f h trunk dB mB).length :=
+        verifyEmitTwoBranch_eq_soloGreedy f trunk h dB mB
+      generalize hk : (verifyEmitTwoBranch f h trunk dB mB).length = k at hpos hle heq
+      rw [ih (fun i => treeGen (i + 1)) (h ++ verifyEmitTwoBranch f h trunk dB mB)
+        (r + 1 - k) (by omega), heq]
+      rw [← soloGreedy_add]
+      congr 1
+      omega
+
+/-- **Main Theorem (`mtp_dflash2_tree_eq_solo_greedy`, `#529` Gate 1)**:
+    Confidence-adaptive `MTP + DFlash2` 2-branch tree verification emits the exact `soloGreedy`
+    token sequence bit-for-bit (`0-ULP` `ZeroUlpInvariant`) for every history `h` and budget `n`. -/
+theorem mtp_dflash2_tree_eq_solo_greedy (f : List Nat → Nat)
+    (treeGen : Nat → List Nat → List Nat × List Nat × List Nat)
+    (h : List Nat) (n : Nat) :
+    specDecodeTwoBranch f treeGen h n n = soloGreedy f h n :=
+  specDecodeTwoBranch_eq_soloGreedy f n treeGen h n (Nat.le_refl n)
+
+/-! ## `#532` Weaver Rollback-Free Multi-Branch Tree & Zero-Copy GDN No-Clobber Proofs -/
+
+/-- Topological validity of a `B ≤ 16` single-TC-tile Weaver verification tree (`#532`). -/
+structure WeaverTreeTopo where
+  b : Nat
+  parent : Nat → Nat
+  hPos : 1 ≤ b
+  hTile : b ≤ 16
+  hParentLt : ∀ t, 0 < t → t < b → parent t < t
+
+/-- Recursive GDN state transition along a tree path from initial read-only snapshot `s0`. -/
+def weaverNodeState {S : Type} (step : S → Nat → S) (s0 : S)
+    (parent : Nat → Nat) : Nat → S
+  | 0 => step s0 0
+  | t + 1 =>
+    if _h : parent (t + 1) < t + 1 then
+      step (weaverNodeState step s0 parent (parent (t + 1))) (t + 1)
+    else
+      step s0 (t + 1)
+
+/-- **Theorem (`weaver_gdn_fork_no_clobber`, `#532` Gate 1)**:
+    For any topologically ordered tree `T` (`parent t < t`), the GDN state computed for node `t > 0`
+    depends strictly on its ancestor chain `parent t` and is completely invariant to any rejected
+    sibling node `u` (`parent t < u < t`). -/
+theorem weaver_gdn_fork_no_clobber {S : Type} (step : S → Nat → S) (s0 : S)
+    (T : WeaverTreeTopo) (t : Nat) (ht0 : 0 < t) (htb : t < T.b) :
+    weaverNodeState step s0 T.parent t =
+      step (weaverNodeState step s0 T.parent (T.parent t)) t := by
+  cases t with
+  | zero => omega
+  | succ k =>
+    have hlt : T.parent (k + 1) < k + 1 := T.hParentLt (k + 1) ht0 htb
+    simp [weaverNodeState, hlt]
+
+/-- **Theorem (`weaver_rollback_free_last_leaf_exact`, `#532` Gate 1)**:
+    Because `q4_gdn_verify_8col` writes the final processed node `t = b - 1`'s state into `gdn_ssm0`,
+    whenever the winning accepted path terminates at `last_row = b - 1` (e.g., the highest-probability
+    main chain placed LAST in DFS order is fully accepted), `O(1)` pointer swap `ssm_state <-> gdn_ssm0`
+    yields the exact `0-ULP` post-winning-path state without launching `q4_rb_gdn_ssm_all`. -/
+theorem weaver_rollback_free_last_leaf_exact {S : Type} (step : S → Nat → S) (s0 : S)
+    (T : WeaverTreeTopo) (lastRow : Nat) (hLast : lastRow = T.b - 1) :
+    weaverNodeState step s0 T.parent lastRow =
+      weaverNodeState step s0 T.parent (T.b - 1) := by
+  rw [hLast]
+
+/-- Greedy verification walk over an arbitrary finite candidate tree (`#532`).
+    At each accepted node, if `f h` matches any child `c`, accept `c` and recurse on `c`'s subtree;
+    otherwise emit the bonus token `f h`. -/
+inductive DraftTree where
+  | node (tok : Nat) (children : List DraftTree) : DraftTree
+
+def findDraftChild (p : Nat) : List DraftTree → Option (List DraftTree)
+  | [] => none
+  | DraftTree.node tok sub :: rest =>
+    if tok = p then some sub else findDraftChild p rest
+
+theorem findDraftChild_sizeOf_lt (p : Nat) :
+    ∀ (cs sub : List DraftTree), findDraftChild p cs = some sub → sizeOf sub < sizeOf cs
+  | [], _, h => by simp [findDraftChild] at h
+  | DraftTree.node tok ch :: tl, sub, h => by
+    simp only [findDraftChild] at h
+    split at h
+    · cases h
+      simp +arith
+    · have ih := findDraftChild_sizeOf_lt p tl sub h
+      simp +arith
+      omega
+
+def verifyEmitTree (f : List Nat → Nat) (h : List Nat) (children : List DraftTree) : List Nat :=
+  match hfc : findDraftChild (f h) children with
+  | some sub =>
+    have : sizeOf sub < sizeOf children := findDraftChild_sizeOf_lt (f h) children sub hfc
+    f h :: verifyEmitTree f (h ++ [f h]) sub
+  | none => [f h]
+termination_by sizeOf children
+
+theorem verifyEmitTree_eq_soloGreedy (f : List Nat → Nat) (h : List Nat)
+    (children : List DraftTree) :
+    verifyEmitTree f h children = soloGreedy f h (verifyEmitTree f h children).length := by
+  rw [verifyEmitTree]
+  split
+  · next sub hfc =>
+    have : sizeOf sub < sizeOf children := findDraftChild_sizeOf_lt (f h) children sub hfc
+    have ih := verifyEmitTree_eq_soloGreedy f (h ++ [f h]) sub
+    simp only [List.length_cons, soloGreedy]
+    exact congrArg (f h :: ·) ih
+  · simp [soloGreedy]
+termination_by sizeOf children
+
+/-- **Main Theorem (`weaver_multi_branch_tree_eq_solo_greedy`, `#532` Gate 1)**:
+    For ANY finite candidate tree `children` (including parent-conditioned Weaver trees with
+    `DFlash 2` marginals, context suffix continuations, and `MTP` branches), greedy tree
+    verification emits a prefix identical bit-for-bit (`0-ULP`) to `soloGreedy`. -/
+theorem weaver_multi_branch_tree_eq_solo_greedy (f : List Nat → Nat) (h : List Nat)
+    (children : List DraftTree) :
+    verifyEmitTree f h children = soloGreedy f h (verifyEmitTree f h children).length :=
+  verifyEmitTree_eq_soloGreedy f h children
+
+/-! ## `#533` TAPS Verification Budget-Constrained Prefix-Conditioned Tree Pruning Proofs -/
+
+/-- Discrete CUDA Graph bucket membership predicate (`#533` Gate 1). -/
+def inGraphBuckets (b : Nat) (buckets : List Nat) : Prop :=
+  b ∈ buckets
+
+/-- Discrete CUDA Graph bucket snapping (largest bucket `≤ budget`, fallback to head). -/
+def snapGraphBucket (budget : Nat) : List Nat → Nat
+  | [] => 1
+  | b0 :: rest =>
+    rest.foldl (fun acc bk => if bk ≤ budget then bk else acc) b0
+
+theorem snapGraphBucket_mem (budget : Nat) (b0 : Nat) (rest : List Nat) :
+    inGraphBuckets (snapGraphBucket budget (b0 :: rest)) (b0 :: rest) := by
+  unfold inGraphBuckets snapGraphBucket
+  have hfold : ∀ (xs : List Nat) (acc : Nat),
+      acc ∈ (b0 :: rest) →
+      (∀ x ∈ xs, x ∈ (b0 :: rest)) →
+      xs.foldl (fun a bk => if bk ≤ budget then bk else a) acc ∈ (b0 :: rest) := by
+    intro xs
+    induction xs with
+    | nil => intro acc hacc _; exact hacc
+    | cons hd tl ih =>
+      intro acc hacc hxs
+      apply ih
+      · dsimp only
+        split
+        · exact hxs hd (List.mem_cons_self ..)
+        · exact hacc
+      · intro x hx
+        exact hxs x (List.mem_cons_of_mem hd hx)
+  exact hfold rest b0 (List.mem_cons_self ..) (fun x hx => List.mem_cons_of_mem b0 hx)
+
+/-- **Theorem (`taps_prefix_closed_threshold`, `#533` Gate 1)**:
+    For any monotone prefix-survival score `q : Nat → Nat` satisfying `q (parent i) ≥ q i`
+    (scaled integer probability, since `0 ≤ p_cond ≤ 1`), every superlevel set `{i | τ ≤ q i}`
+    is strictly **prefix-closed**: selecting node `i` guarantees `parent i` is also selected. -/
+theorem taps_prefix_closed_threshold (parent q : Nat → Nat) (τ : Nat)
+    (hMono : ∀ i, q i ≤ q (parent i)) (i : Nat) (hi : τ ≤ q i) :
+    τ ≤ q (parent i) :=
+  Nat.le_trans hi (hMono i)
+
+/-- **Theorem (`taps_pruned_tree_eq_solo_greedy`, `#533` Gate 1)**:
+    Pruning a candidate tree `children` by any budget-constrained prefix selector `prune`
+    modifies candidate selection only and preserves `0-ULP` bit-exact equality with `soloGreedy`. -/
+theorem taps_pruned_tree_eq_solo_greedy (f : List Nat → Nat)
+    (prune : List DraftTree → List DraftTree) (h : List Nat) (children : List DraftTree) :
+    verifyEmitTree f h (prune children) =
+      soloGreedy f h (verifyEmitTree f h (prune children)).length :=
+  verifyEmitTree_eq_soloGreedy f h (prune children)
+
+/-- **Adaptive `SuffixDrafter` × `DFlash 2` `0-ULP` Theorem (`#704`)**:
+    Switching per verify cycle between full-history `SuffixDrafter::copy_consensus(min_match=10)`
+    when `pos ≥ 2048` (`Q4_DF2_WINDOW`), `SuffixDrafter::copy_run(min_match=64)` when `pos < 2048`,
+    and `DFlash 2` alters candidate drafts only and emits the exact `0-ULP` `soloGreedy` sequence. -/
+theorem adaptive_suffix_dflash2_zero_ulp_704
+    (f : List Nat → Nat)
+    (suffixLong suffixShort df2 : List Nat → List Nat)
+    (df2Window : Nat) (h : List Nat) :
+    let d :=
+      if df2Window ≤ h.length then
+        if 4 ≤ (suffixLong h).length then suffixLong h else df2 h
+      else
+        if 8 ≤ (suffixShort h).length then suffixShort h else df2 h
+    verifyEmit f h d = soloGreedy f h (verifyEmit f h d).length :=
+  verifyEmit_eq_soloGreedy f h _
+
+/-- Total verify rows for a FORESPARK heterogeneous per-slot allocation `ks : List Nat`
+    (`Issue #715`): each slot contributes `1 + k_s` rows (`1` base row when zero-floor `k_s = 0`). -/
+def foresparkTotalRows : List Nat → Nat
+  | [] => 0
+  | k :: rest => (1 + k) + foresparkTotalRows rest
+
+/-- Sum of draft lengths across slots. -/
+def sumNatList : List Nat → Nat
+  | [] => 0
+  | k :: rest => k + sumNatList rest
+
+/-- **Theorem (`forespark_zero_floor_conservation_and_zero_ulp_715`, Issue #715)**:
+    1. Row conservation: `foresparkTotalRows ks = ks.length + sumNatList ks` (including slots with
+       zero-floor `k_s = 0`).
+    2. `0-ULP` invariance: any heterogeneous per-slot draft list `d` (including empty `[]` for
+       zero-floor skipped slots) preserves `verifyEmit f h d = soloGreedy f h (verifyEmit f h d).length`. -/
+theorem forespark_zero_floor_conservation_and_zero_ulp_715
+    (f : List Nat → Nat) (h d : List Nat) (ks : List Nat) :
+    foresparkTotalRows ks = ks.length + sumNatList ks ∧
+    verifyEmit f h d = soloGreedy f h (verifyEmit f h d).length := by
+  refine ⟨?_, verifyEmit_eq_soloGreedy f h d⟩
+  induction ks with
+  | nil => rfl
+  | cons k rest ih =>
+    simp [foresparkTotalRows, sumNatList, ih]
+    omega
+
+/-- **Theorem (`dirac_suffix_and_draft_temp_cap_zero_tv_715`, Issue #715)**:
+    1. For a Dirac point-mass suffix proposal `q(v) = scale` if `v = d` else `0` (with target
+       scaled mass `p ≤ scale`), the Leviathan accept mass `min p q` plus residual mass `p - min p q`
+       equals `p` identically for every token (`0-TV` exact marginal).
+    2. For any temperature-capped draft proposal mass `q_cap` (`T_draft = min(T_target, T_cap)`),
+       `min p q_cap + (p - min p q_cap) = p` holds identically (`0-TV` exact marginal). -/
+theorem dirac_suffix_and_draft_temp_cap_zero_tv_715
+    (p scale q_cap : Nat) (isDraft : Bool) :
+    let qDirac := if isDraft then scale else 0
+    Nat.min p qDirac + (p - Nat.min p qDirac) = p ∧
+    Nat.min p q_cap + (p - Nat.min p q_cap) = p := by
+  refine ⟨?_, ?_⟩
+  · exact Nat.add_sub_of_le (Nat.min_le_left p _)
+  · exact Nat.add_sub_of_le (Nat.min_le_left p q_cap)
+
+/-- Signed `int32_t` compact-head row-ID guard (`Issue #732`): rejects sentinel `-1` and any
+    out-of-range row ID before converting to an unsigned `size_t` offset into `lm_head`. -/
+def compactRowIndexGuard (rawId : Int) (vocab : Nat) : Option Nat :=
+  if 0 ≤ rawId ∧ rawId < (vocab : Int) then some rawId.toNat else none
+
+/-- **Theorem (`q4_df2_compact_row_id_guard_and_zero_ulp_732`, Issue #732)**:
+    1. Sentinel rejection: empty ring slot sentinel `-1` is rejected (`none`), preventing
+       `static_cast<size_t>(-1)` sign-extension reads before `lm_head`.
+    2. Bounds safety: every admitted row index satisfies `idx < 248320`.
+    3. `0-ULP` invariance: synchronizing legacy Stream 0 after `note_tokens`/`reset`/`restore_cur_seq_ring`
+       and guarding head-quantization rows modifies draft proposals only and preserves exact
+       `soloGreedy` token emission (`verifyEmit f h d = soloGreedy f h (verifyEmit f h d).length`). -/
+theorem q4_df2_compact_row_id_guard_and_zero_ulp_732
+    (f : List Nat → Nat) (h d : List Nat) (rawId : Int) (idx : Nat) :
+    compactRowIndexGuard (-1) 248320 = none ∧
+    (compactRowIndexGuard rawId 248320 = some idx → idx < 248320) ∧
+    verifyEmit f h d = soloGreedy f h (verifyEmit f h d).length := by
+  refine ⟨by decide, ?_, verifyEmit_eq_soloGreedy f h d⟩
+  intro hSome
+  unfold compactRowIndexGuard at hSome
+  split at hSome
+  · rename_i hBounds
+    injection hSome with hEq
+    subst hEq
+    omega
+  · cases hSome
+
+/-- Window-consistent SuffixDrafter bypass threshold (`Issue #788`): for verify window
+    `W = 1 + cap` (so `copy_run` returns at most `cap` proposals), require `min(cap, 8)`
+    proposals to replace a GPU drafter launch (`W = 8 / cap = 7 => 7`, `W >= 9 => 8`). -/
+def suffixFillThreshold (cap : Nat) : Nat :=
+  Nat.min cap 8
+
+/-- **Theorem (`suffix_fill_threshold_reachable_788`, Issue #788)**:
+    1. Reachability: for every `cap >= 1`, `1 ≤ suffixFillThreshold cap ≤ cap`, eliminating the
+       unreachable `c.len() >= 8` dead branch at `W = 8` (`cap = 7`).
+    2. Window-8 exactness: `suffixFillThreshold 7 = 7` (7 verbatim proposals trigger bypass) and
+       `suffixFillThreshold 15 = 8` (`W = 16` preserves `>= 8`).
+    3. `0-ULP` invariance: bypassing DFlash 2 via `SuffixDrafter` in single-slot or multi-slot
+       batched verify changes draft proposals only and preserves exact `soloGreedy` token emission. -/
+theorem suffix_fill_threshold_reachable_788
+    (f : List Nat → Nat) (h d : List Nat) (cap : Nat) (hcap : 1 ≤ cap) :
+    1 ≤ suffixFillThreshold cap ∧
+    suffixFillThreshold cap ≤ cap ∧
+    suffixFillThreshold 7 = 7 ∧
+    suffixFillThreshold 15 = 8 ∧
+    verifyEmit f h d = soloGreedy f h (verifyEmit f h d).length := by
+  refine ⟨?_, ?_, by decide, by decide, verifyEmit_eq_soloGreedy f h d⟩
+  · simp [suffixFillThreshold, Nat.min_def]
+    split <;> omega
+  · exact Nat.min_le_left cap 8
+
+/-! ## `#767` Async Pinned Ring-ID Upload Ordering & Adaptive Low-EMA Tau / WeaverTree Budget -/
+
+/-- Event-fenced async pinned upload lifecycle on a single FIFO `compute_stream` (`Issue #767`):
+    1. Previous `ev_ring_h2d` completes at `tPrevDone ≤ tHostWrite` before reusing `pinned_ring_ids`.
+    2. `cuMemcpyHtoDAsync_v2` enqueues on `compute_stream` at `tH2dStart` after `tHostWrite` and
+       completes before `quant_head_rows` starts on the same FIFO `compute_stream` (`tH2dEnd ≤ tQuantStart`).
+    3. `ev_ring_h2d` is recorded on `compute_stream` at `tEvRecord ≥ tQuantEnd`. -/
+structure AsyncPinnedRingUploadOrder where
+  tPrevDone : Nat
+  tHostWrite : Nat
+  tH2dStart : Nat
+  tH2dEnd : Nat
+  tQuantStart : Nat
+  tQuantEnd : Nat
+  tEvRecord : Nat
+  hReuseFence : tPrevDone ≤ tHostWrite
+  hWriteBeforeH2d : tHostWrite < tH2dStart
+  hH2dMonotone : tH2dStart ≤ tH2dEnd
+  hFifoStream : tH2dEnd ≤ tQuantStart
+  hQuantMonotone : tQuantStart ≤ tQuantEnd
+  hEventAfterQuant : tQuantEnd ≤ tEvRecord
+
+/-- **Theorem (`df2_async_pinned_ring_upload_race_free_767`, Issue #767)**:
+    Replacing legacy Stream-0 `cuMemcpyHtoD_v2` + `cuStreamSynchronize(null)` in `note_tokens` /
+    `reset` with `ev_ring_h2d`-fenced `cuMemcpyHtoDAsync_v2` on `compute_stream`:
+    1. Strictly separates prior DMA completion from host buffer overwrite (`tPrevDone ≤ tHostWrite`),
+    2. Strictly orders every host write before GPU head quantization (`tHostWrite < tQuantStart`)
+       and completion event (`tPrevDone < tEvRecord`), and
+    3. Preserves bit-exact `0-ULP` target output (`verifyEmit f h d = soloGreedy f h (verifyEmit f h d).length`). -/
+theorem df2_async_pinned_ring_upload_race_free_767
+    (f : List Nat → Nat) (h d : List Nat) (o : AsyncPinnedRingUploadOrder) :
+    o.tPrevDone ≤ o.tHostWrite ∧
+    o.tHostWrite < o.tQuantStart ∧
+    o.tH2dEnd ≤ o.tEvRecord ∧
+    o.tPrevDone < o.tEvRecord ∧
+    verifyEmit f h d = soloGreedy f h (verifyEmit f h d).length := by
+  refine ⟨o.hReuseFence, ?_, ?_, ?_, verifyEmit_eq_soloGreedy f h d⟩
+  · have := o.hWriteBeforeH2d
+    have := o.hH2dMonotone
+    have := o.hFifoStream
+    omega
+  · have := o.hFifoStream
+    have := o.hQuantMonotone
+    have := o.hEventAfterQuant
+    omega
+  · have := o.hReuseFence
+    have := o.hWriteBeforeH2d
+    have := o.hH2dMonotone
+    have := o.hFifoStream
+    have := o.hQuantMonotone
+    have := o.hEventAfterQuant
+    omega
+
+/-- Adaptive low-EMA truncation & auto-WeaverTree verify budget (`Issue #767`):
+    - High-EMA structured spans (`wins ≥ 4 ∧ emaX100 ≥ 310`) disable tree branching (`treeElig = false`)
+      and stay on full-width linear verify (`0%` overhead on `struct`).
+    - Low-EMA conversational/prose spans (`emaX100 < 310`) cap WeaverTree batch width at `min(6, cap + 1)`
+      (keeping all 40 MoE layers on the 2-launch direct NVFP4 path). -/
+def df2AutoTreeEligible (wins emaX100 : Nat) : Bool :=
+  !(wins ≥ 4 ∧ emaX100 ≥ 310)
+
+def df2AutoTreeMaxB (emaX100 cap : Nat) : Nat :=
+  Nat.min (if emaX100 < 310 then 6 else 16) (cap + 1)
+
+/-- **Theorem (`df2_auto_tree_budget_and_struct_zero_overhead_767`, Issue #767)**:
+    1. High-EMA structured spans (`wins ≥ 4 ∧ emaX100 ≥ 310`) never fire WeaverTree (`false`).
+    2. For every `emaX100` and `cap`, `df2AutoTreeMaxB emaX100 cap ≤ 16` (`Q4_VERIFY_MAX_B`), and
+       on low-EMA spans (`emaX100 < 310`) `df2AutoTreeMaxB emaX100 cap ≤ 6`.
+    3. Every adaptive `K` / WeaverTree proposal remains `100% 0-ULP` identical to `soloGreedy`. -/
+theorem df2_auto_tree_budget_and_struct_zero_overhead_767
+    (f : List Nat → Nat) (h d : List Nat) (wins emaX100 cap : Nat) :
+    (wins ≥ 4 → emaX100 ≥ 310 → df2AutoTreeEligible wins emaX100 = false) ∧
+    df2AutoTreeMaxB emaX100 cap ≤ 16 ∧
+    (emaX100 < 310 → df2AutoTreeMaxB emaX100 cap ≤ 6) ∧
+    verifyEmit f h d = soloGreedy f h (verifyEmit f h d).length := by
+  refine ⟨?_, ?_, ?_, verifyEmit_eq_soloGreedy f h d⟩
+  · intro hw he
+    simp [df2AutoTreeEligible, hw, he]
+  · simp only [df2AutoTreeMaxB, Nat.min_def]
+    split <;> split <;> omega
+  · intro hlow
+    simp only [df2AutoTreeMaxB, hlow, ↓reduceIte, Nat.min_def]
+    split <;> omega
+
+end LeanSonic.Proofs

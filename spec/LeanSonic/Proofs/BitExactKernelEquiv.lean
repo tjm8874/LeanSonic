@@ -286,7 +286,7 @@ theorem le64_encode_decode_roundtrip (x : BitVec 64) :
     ext i hi
     by_cases h32 : i < 32
     · simp only [BitVec.getElem_and, BitVec.getElem_shiftLeft, BitVec.getElem_zero, h32,
-                 decide_true, Bool.not_true, Bool.false_and]
+        decide_true, Bool.not_true, Bool.false_and]
     · have hg : (x.setWidth 32).getLsbD i = false := getLsbD_ge_false _ (by omega)
       simp only [BitVec.getElem_and, BitVec.getElem_setWidth, BitVec.getElem_zero, hg, Bool.and_false]
   have hAdd := BitVec.add_eq_or_of_and_eq_zero _ _ hDisj

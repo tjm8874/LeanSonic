@@ -581,9 +581,9 @@ theorem respell_preserves_byte_identity_and_strict_prefix
     (hHeldLe : heldEnd ≤ held.length)
     (hStrictPrompt : promptEnd < prompt.length)
     (hBytesEq : decodeTokensBytes dec (held.take heldEnd) =
-                decodeTokensBytes dec (prompt.take promptEnd))
+      decodeTokensBytes dec (prompt.take promptEnd))
     (hSpecialEq : (held.take heldEnd).filter isSpecial =
-                  (prompt.take promptEnd).filter isSpecial) :
+      (prompt.take promptEnd).filter isSpecial) :
     let eff := respellEffectivePrompt held prompt heldEnd promptEnd
     decodeTokensBytes dec eff = decodeTokensBytes dec prompt ∧
     eff.filter isSpecial = prompt.filter isSpecial ∧

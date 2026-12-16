@@ -321,15 +321,15 @@ def zipfusionSwar4HighBytes (positioned4 : BitVec 32) (baseEven : BitVec 8) : Bi
   let bHalf := ((baseEven >>> 1).zeroExtend 32) * 0x01010101#32
   positioned4 + bHalf
 
-theorem zipfusion_swar4_no_carry_exact (positioned4 : BitVec 32) (baseEven : BitVec 8)
+private theorem zipfusion_swar4_no_carry_bounds (positioned4 : BitVec 32) (baseEven : BitVec 8)
     (hMask : positioned4 &&& 0x78787878#32 = 0#32)
     (hMaxBase : baseEven <= 240#8) :
-    let out := zipfusionSwar4HighBytes positioned4 baseEven
-    out.truncate 8 = positioned4.truncate 8 + (baseEven >>> 1) ∧
-    (out >>> 8).truncate 8 = (positioned4 >>> 8).truncate 8 + (baseEven >>> 1) ∧
-    (out >>> 16).truncate 8 = (positioned4 >>> 16).truncate 8 + (baseEven >>> 1) ∧
-    (out >>> 24).truncate 8 = (positioned4 >>> 24).truncate 8 + (baseEven >>> 1) := by
-  dsimp [zipfusionSwar4HighBytes]
+    positioned4.toNat % 256 + baseEven.toNat / 2 < 256 ∧
+    (positioned4.toNat / 256) % 256 + baseEven.toNat / 2 < 256 ∧
+    (positioned4.toNat / 65536) % 256 + baseEven.toNat / 2 < 256 ∧
+    (positioned4.toNat / 16777216) % 256 + baseEven.toNat / 2 < 256 ∧
+    (positioned4 + (baseEven >>> 1).zeroExtend 32 * 0x01010101#32).toNat =
+      positioned4.toNat + (baseEven.toNat / 2) * 16843009 := by
   have hAnd0 : positioned4.toNat &&& 0x78787878 = 0 := by
     have := congrArg BitVec.toNat hMask
     simpa [BitVec.toNat_and] using this
@@ -369,6 +369,8 @@ theorem zipfusion_swar4_no_carry_exact (positioned4 : BitVec 32) (baseEven : Bit
     hNoCarry _ _ (Nat.mod_lt _ (by decide)) hb2 (by omega)
   have hB3 : (positioned4.toNat / 16777216) % 256 + baseEven.toNat / 2 < 256 :=
     hNoCarry _ _ (Nat.mod_lt _ (by decide)) hb3 (by omega)
+  refine ⟨hB0, hB1, hB2, hB3, ?_⟩
+  have hpLt : positioned4.toNat < 2 ^ 32 := positioned4.isLt
   have hDecompSum : positioned4.toNat + (baseEven.toNat / 2) * 16843009 =
       (positioned4.toNat % 256 + baseEven.toNat / 2) +
       256 * ((positioned4.toNat / 256) % 256 + baseEven.toNat / 2) +
@@ -381,20 +383,40 @@ theorem zipfusion_swar4_no_carry_exact (positioned4 : BitVec 32) (baseEven : Bit
         16777216 * ((positioned4.toNat / 16777216) % 256) := by omega
     omega
   have hSumLt : positioned4.toNat + (baseEven.toNat / 2) * 16843009 < 4294967296 := by omega
-  have hOut : (positioned4 + (baseEven >>> 1).zeroExtend 32 * 0x01010101#32).toNat =
-      positioned4.toNat + (baseEven.toNat / 2) * 16843009 := by
-    rw [BitVec.toNat_add, BitVec.toNat_mul, BitVec.toNat_setWidth, BitVec.toNat_ushiftRight,
-      Nat.shiftRight_eq_div_pow]
-    have h1 : (baseEven.toNat / 2 ^ 1) % 2 ^ 32 = baseEven.toNat / 2 := by omega
-    rw [h1]
-    have h2 : (baseEven.toNat / 2 * (0x01010101#32).toNat) % 2 ^ 32 =
-        (baseEven.toNat / 2) * 16843009 := by
-      have : (0x01010101#32).toNat = 16843009 := by decide
-      rw [this]; omega
-    rw [h2]
-    change (positioned4.toNat + (baseEven.toNat / 2) * 16843009) % 4294967296 =
-      positioned4.toNat + (baseEven.toNat / 2) * 16843009
-    exact Nat.mod_eq_of_lt hSumLt
+  rw [BitVec.toNat_add, BitVec.toNat_mul, BitVec.toNat_setWidth, BitVec.toNat_ushiftRight,
+    Nat.shiftRight_eq_div_pow]
+  have h1 : (baseEven.toNat / 2 ^ 1) % 2 ^ 32 = baseEven.toNat / 2 := by omega
+  have h2 : (baseEven.toNat / 2 * (0x01010101#32).toNat) % 2 ^ 32 =
+      (baseEven.toNat / 2) * 16843009 := by
+    have : (0x01010101#32).toNat = 16843009 := by decide
+    rw [this]; omega
+  rw [h1, h2]
+  change (positioned4.toNat + (baseEven.toNat / 2) * 16843009) % 4294967296 =
+    positioned4.toNat + (baseEven.toNat / 2) * 16843009
+  exact Nat.mod_eq_of_lt hSumLt
+
+theorem zipfusion_swar4_no_carry_exact (positioned4 : BitVec 32) (baseEven : BitVec 8)
+    (hMask : positioned4 &&& 0x78787878#32 = 0#32)
+    (hMaxBase : baseEven <= 240#8) :
+    let out := zipfusionSwar4HighBytes positioned4 baseEven
+    out.truncate 8 = positioned4.truncate 8 + (baseEven >>> 1) ∧
+    (out >>> 8).truncate 8 = (positioned4 >>> 8).truncate 8 + (baseEven >>> 1) ∧
+    (out >>> 16).truncate 8 = (positioned4 >>> 16).truncate 8 + (baseEven >>> 1) ∧
+    (out >>> 24).truncate 8 = (positioned4 >>> 24).truncate 8 + (baseEven >>> 1) := by
+  dsimp [zipfusionSwar4HighBytes]
+  have hpLt : positioned4.toNat < 2 ^ 32 := positioned4.isLt
+  have hDecompSum : positioned4.toNat + (baseEven.toNat / 2) * 16843009 =
+      (positioned4.toNat % 256 + baseEven.toNat / 2) +
+      256 * ((positioned4.toNat / 256) % 256 + baseEven.toNat / 2) +
+      65536 * ((positioned4.toNat / 65536) % 256 + baseEven.toNat / 2) +
+      16777216 * ((positioned4.toNat / 16777216) % 256 + baseEven.toNat / 2) := by
+    have hD : positioned4.toNat =
+        positioned4.toNat % 256 +
+        256 * ((positioned4.toNat / 256) % 256) +
+        65536 * ((positioned4.toNat / 65536) % 256) +
+        16777216 * ((positioned4.toNat / 16777216) % 256) := by omega
+    omega
+  have ⟨hB0, hB1, hB2, hB3, hOut⟩ := zipfusion_swar4_no_carry_bounds positioned4 baseEven hMask hMaxBase
   have h2_1 : (2 : Nat) ^ 1 = 2 := rfl
   have h2_8 : (2 : Nat) ^ 8 = 256 := rfl
   have h2_16 : (2 : Nat) ^ 16 = 65536 := by decide
@@ -402,31 +424,23 @@ theorem zipfusion_swar4_no_carry_exact (positioned4 : BitVec 32) (baseEven : Bit
   have hByteExtract : ∀ a0 a1 a2 a3 : Nat,
       a0 < 256 → a1 < 256 → a2 < 256 → a3 < 256 →
       let w := a0 + 256 * a1 + 65536 * a2 + 16777216 * a3
-      w % 256 = a0 % 256 ∧
-      (w / 256) % 256 = a1 % 256 ∧
-      (w / 65536) % 256 = a2 % 256 ∧
-      (w / 16777216) % 256 = a3 % 256 := by
-    intro a0 a1 a2 a3 _ _ _ _
-    dsimp only
-    omega
+      w % 256 = a0 % 256 ∧ (w / 256) % 256 = a1 % 256 ∧
+      (w / 65536) % 256 = a2 % 256 ∧ (w / 16777216) % 256 = a3 % 256 := by
+    intro a0 a1 a2 a3 _ _ _ _; dsimp only; omega
   have ⟨hE0, hE1, hE2, hE3⟩ := hByteExtract _ _ _ _ hB0 hB1 hB2 hB3
   refine ⟨?_, ?_, ?_, ?_⟩
   · apply BitVec.eq_of_toNat_eq
     simp only [BitVec.toNat_setWidth, BitVec.toNat_add, BitVec.toNat_ushiftRight,
-      Nat.shiftRight_eq_div_pow, hOut, hDecompSum, h2_1, h2_8]
-    exact hE0
+      Nat.shiftRight_eq_div_pow, hOut, hDecompSum, h2_1, h2_8]; exact hE0
   · apply BitVec.eq_of_toNat_eq
     simp only [BitVec.toNat_setWidth, BitVec.toNat_add, BitVec.toNat_ushiftRight,
-      Nat.shiftRight_eq_div_pow, hOut, hDecompSum, h2_1, h2_8]
-    exact hE1
+      Nat.shiftRight_eq_div_pow, hOut, hDecompSum, h2_1, h2_8]; exact hE1
   · apply BitVec.eq_of_toNat_eq
     simp only [BitVec.toNat_setWidth, BitVec.toNat_add, BitVec.toNat_ushiftRight,
-      Nat.shiftRight_eq_div_pow, hOut, hDecompSum, h2_1, h2_8, h2_16]
-    exact hE2
+      Nat.shiftRight_eq_div_pow, hOut, hDecompSum, h2_1, h2_8, h2_16]; exact hE2
   · apply BitVec.eq_of_toNat_eq
     simp only [BitVec.toNat_setWidth, BitVec.toNat_add, BitVec.toNat_ushiftRight,
-      Nat.shiftRight_eq_div_pow, hOut, hDecompSum, h2_1, h2_8, h2_24]
-    exact hE3
+      Nat.shiftRight_eq_div_pow, hOut, hDecompSum, h2_1, h2_8, h2_24]; exact hE3
 
 -- ============================================================================
 -- 5. `CVSA` (`arXiv:2611.10634`) Exact Coverage Partition & Error Identity
@@ -495,18 +509,12 @@ def z24DecodeF32Bits (sm8 code4 baseM1 : BitVec 8) : BitVec 32 :=
   OR a normal `BF16` number with `exp(x) ∈ [baseExp, baseExp + 14]` (`1 <= baseExp <= 240`),
   `z24DecodeF32Bits` reproduces `(x.zeroExtend 32) <<< 16` across ALL 32 IEEE-754 bits!
 -/
-theorem z24_bf16_to_f32_lossless_0ulp (x : BitVec 16) (baseExp : BitVec 8)
-    (hMinBase : 1#8 <= baseExp)
-    (hMaxBase : baseExp <= 240#8)
-    (hValid : (bf16Exp x == 0#8 && (x &&& 0x007F#16) == 0#16) ||
-              (baseExp <= bf16Exp x && bf16Exp x <= baseExp + 14#8)) :
-    z24DecodeF32Bits (z24SignMant8 x) (z24Code4 x (baseExp - 1#8)) (baseExp - 1#8)
-      = (x.zeroExtend 32) <<< 16 := by
+private theorem z24_bf16_assemble_f32 (x : BitVec 16) (exp32 : BitVec 32)
+    (hE : exp32.toNat = (x.toNat / 128) % 256) :
+    ((((z24SignMant8 x).zeroExtend 32 &&& 0x80#32) <<< 24) |||
+      (exp32 <<< 23) |||
+      (((z24SignMant8 x).zeroExtend 32 &&& 0x7F#32) <<< 16)) = (x.zeroExtend 32) <<< 16 := by
   have hxLt : x.toNat < 65536 := x.isLt
-  have hMinN : 1 ≤ baseExp.toNat := by simpa [BitVec.le_def] using hMinBase
-  have hMaxN : baseExp.toNat ≤ 240 := by simpa [BitVec.le_def] using hMaxBase
-  have hExpN : (bf16Exp x).toNat = (x.toNat / 128) % 256 := by
-    simp [bf16Exp, BitVec.toNat_setWidth, BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
   have hSm : (z24SignMant8 x).toNat = (x.toNat / 32768) * 128 + x.toNat % 128 := by
     unfold z24SignMant8
     rw [BitVec.toNat_or, BitVec.toNat_and, BitVec.toNat_and, BitVec.toNat_setWidth,
@@ -520,75 +528,71 @@ theorem z24_bf16_to_f32_lossless_0ulp (x : BitVec 16) (baseExp : BitVec 8)
   have hSmSign : ((z24SignMant8 x).zeroExtend 32 &&& 0x80#32).toNat = (x.toNat / 32768) * 128 := by
     rw [BitVec.toNat_and, BitVec.toNat_setWidth, hSm,
       Nat.mod_eq_of_lt (by omega : (x.toNat / 32768) * 128 + x.toNat % 128 < 2 ^ 32)]
-    rw [show (0x80#32).toNat = 2 ^ 7 from rfl, nat_and_two_pow]
-    omega
+    rw [show (0x80#32).toNat = 2 ^ 7 from rfl, nat_and_two_pow]; omega
   have hSmMant : ((z24SignMant8 x).zeroExtend 32 &&& 0x7F#32).toNat = x.toNat % 128 := by
     rw [BitVec.toNat_and, BitVec.toNat_setWidth, hSm,
       Nat.mod_eq_of_lt (by omega : (x.toNat / 32768) * 128 + x.toNat % 128 < 2 ^ 32)]
-    rw [show (0x7F#32).toNat = 2 ^ 7 - 1 from rfl, nat_and_two_pow_sub_one]
+    rw [show (0x7F#32).toNat = 2 ^ 7 - 1 from rfl, nat_and_two_pow_sub_one]; omega
+  apply BitVec.eq_of_toNat_eq
+  rw [BitVec.toNat_or, BitVec.toNat_or, BitVec.toNat_shiftLeft, BitVec.toNat_shiftLeft,
+    BitVec.toNat_shiftLeft, BitVec.toNat_shiftLeft, BitVec.toNat_setWidth,
+    hSmSign, hSmMant, hE, Nat.shiftLeft_eq, Nat.shiftLeft_eq, Nat.shiftLeft_eq, Nat.shiftLeft_eq]
+  have h2_31 : (2 : Nat) ^ 31 = 2147483648 := by decide
+  have h2_32 : (2 : Nat) ^ 32 = 4294967296 := by decide
+  have h2_24 : (2 : Nat) ^ 24 = 16777216 := by decide
+  have h2_23 : (2 : Nat) ^ 23 = 8388608 := by decide
+  have h2_16 : (2 : Nat) ^ 16 = 65536 := by decide
+  rw [h2_32, h2_24, h2_23, h2_16]
+  have hs1 : ((x.toNat / 32768) * 128 * 16777216) % 4294967296 = (x.toNat / 32768) * 2147483648 := by
+    rw [Nat.mul_assoc]; exact Nat.mod_eq_of_lt (by omega)
+  have hs2 : ((x.toNat / 128) % 256 * 8388608) % 4294967296 = ((x.toNat / 128) % 256) * 8388608 :=
+    Nat.mod_eq_of_lt (by omega)
+  have hs3 : (x.toNat % 128 * 65536) % 4294967296 = (x.toNat % 128) * 65536 :=
+    Nat.mod_eq_of_lt (by omega)
+  have hsR : (x.toNat % 4294967296 * 65536) % 4294967296 = x.toNat * 65536 := by
+    rw [Nat.mod_eq_of_lt (by omega : x.toNat < 4294967296)]; exact Nat.mod_eq_of_lt (by omega)
+  rw [hs1, hs2, hs3, hsR]
+  have hOr1 : (x.toNat / 32768) * 2147483648 ||| ((x.toNat / 128) % 256) * 8388608 =
+      ((x.toNat / 32768) * 256 + (x.toNat / 128) % 256) * 8388608 := by
+    have h := nat_mul_pow_or_eq_add (x.toNat / 32768) (((x.toNat / 128) % 256) * 8388608) 31
+      (by rw [h2_31]; omega)
+    rw [h2_31] at h; rw [h, Nat.add_mul, Nat.mul_assoc]
+  rw [hOr1]
+  have hOr2 := nat_mul_pow_or_eq_add
+    ((x.toNat / 32768) * 256 + (x.toNat / 128) % 256) ((x.toNat % 128) * 65536) 23
+    (by rw [h2_23]; omega)
+  rw [h2_23] at hOr2; rw [hOr2]
+  have hDecomp : x.toNat = (x.toNat / 32768) * 32768 + ((x.toNat / 128) % 256) * 128 + x.toNat % 128 := by
     omega
+  calc ((x.toNat / 32768) * 256 + (x.toNat / 128) % 256) * 8388608 + (x.toNat % 128) * 65536
+      = ((x.toNat / 32768) * 32768 + ((x.toNat / 128) % 256) * 128 + x.toNat % 128) * 65536 := by
+        rw [Nat.add_mul, Nat.add_mul, Nat.add_mul, Nat.mul_assoc, Nat.mul_assoc, Nat.mul_assoc]
+    _ = x.toNat * 65536 := by rw [← hDecomp]
+
+theorem z24_bf16_to_f32_lossless_0ulp (x : BitVec 16) (baseExp : BitVec 8)
+    (hMinBase : 1#8 <= baseExp)
+    (hMaxBase : baseExp <= 240#8)
+    (hValid : (bf16Exp x == 0#8 && (x &&& 0x007F#16) == 0#16) ||
+              (baseExp <= bf16Exp x && bf16Exp x <= baseExp + 14#8)) :
+    z24DecodeF32Bits (z24SignMant8 x) (z24Code4 x (baseExp - 1#8)) (baseExp - 1#8)
+      = (x.zeroExtend 32) <<< 16 := by
+  have hMinN : 1 ≤ baseExp.toNat := by simpa [BitVec.le_def] using hMinBase
+  have hMaxN : baseExp.toNat ≤ 240 := by simpa [BitVec.le_def] using hMaxBase
+  have hExpN : (bf16Exp x).toNat = (x.toNat / 128) % 256 := by
+    simp [bf16Exp, BitVec.toNat_setWidth, BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
   have hBaseM1 : (baseExp - 1#8).toNat = baseExp.toNat - 1 := by
     rw [BitVec.toNat_sub, show (1#8).toNat = 1 from rfl]; omega
-  -- Helper: final bit-assembly once exp32.toNat = (bf16Exp x).toNat is known
-  have hAssemble : ∀ (exp32 : BitVec 32), exp32.toNat = (x.toNat / 128) % 256 →
-      ((((z24SignMant8 x).zeroExtend 32 &&& 0x80#32) <<< 24) |||
-        (exp32 <<< 23) |||
-        (((z24SignMant8 x).zeroExtend 32 &&& 0x7F#32) <<< 16)) = (x.zeroExtend 32) <<< 16 := by
-    intro exp32 hE
-    apply BitVec.eq_of_toNat_eq
-    rw [BitVec.toNat_or, BitVec.toNat_or, BitVec.toNat_shiftLeft, BitVec.toNat_shiftLeft,
-      BitVec.toNat_shiftLeft, BitVec.toNat_shiftLeft, BitVec.toNat_setWidth,
-      hSmSign, hSmMant, hE, Nat.shiftLeft_eq, Nat.shiftLeft_eq, Nat.shiftLeft_eq, Nat.shiftLeft_eq]
-    have h2_31 : (2 : Nat) ^ 31 = 2147483648 := by decide
-    have h2_32 : (2 : Nat) ^ 32 = 4294967296 := by decide
-    have h2_24 : (2 : Nat) ^ 24 = 16777216 := by decide
-    have h2_23 : (2 : Nat) ^ 23 = 8388608 := by decide
-    have h2_16 : (2 : Nat) ^ 16 = 65536 := by decide
-    rw [h2_32, h2_24, h2_23, h2_16]
-    have hs1 : ((x.toNat / 32768) * 128 * 16777216) % 4294967296 = (x.toNat / 32768) * 2147483648 := by
-      have : (x.toNat / 32768) * 128 * 16777216 = (x.toNat / 32768) * 2147483648 := by
-        rw [Nat.mul_assoc]
-      rw [this]
-      exact Nat.mod_eq_of_lt (by omega)
-    have hs2 : ((x.toNat / 128) % 256 * 8388608) % 4294967296 = ((x.toNat / 128) % 256) * 8388608 :=
-      Nat.mod_eq_of_lt (by omega)
-    have hs3 : (x.toNat % 128 * 65536) % 4294967296 = (x.toNat % 128) * 65536 :=
-      Nat.mod_eq_of_lt (by omega)
-    have hsR : (x.toNat % 4294967296 * 65536) % 4294967296 = x.toNat * 65536 := by
-      rw [Nat.mod_eq_of_lt (by omega : x.toNat < 4294967296)]
-      exact Nat.mod_eq_of_lt (by omega)
-    rw [hs1, hs2, hs3, hsR]
-    have hOr1 : (x.toNat / 32768) * 2147483648 ||| ((x.toNat / 128) % 256) * 8388608 =
-        ((x.toNat / 32768) * 256 + (x.toNat / 128) % 256) * 8388608 := by
-      have h := nat_mul_pow_or_eq_add (x.toNat / 32768) (((x.toNat / 128) % 256) * 8388608) 31
-        (by rw [h2_31]; omega)
-      rw [h2_31] at h
-      rw [h, Nat.add_mul, Nat.mul_assoc]
-    rw [hOr1]
-    have hOr2 := nat_mul_pow_or_eq_add
-      ((x.toNat / 32768) * 256 + (x.toNat / 128) % 256) ((x.toNat % 128) * 65536) 23
-      (by rw [h2_23]; omega)
-    rw [h2_23] at hOr2
-    rw [hOr2]
-    have hDecomp : x.toNat = (x.toNat / 32768) * 32768 + ((x.toNat / 128) % 256) * 128 + x.toNat % 128 := by
-      omega
-    calc ((x.toNat / 32768) * 256 + (x.toNat / 128) % 256) * 8388608 + (x.toNat % 128) * 65536
-        = ((x.toNat / 32768) * 32768 + ((x.toNat / 128) % 256) * 128 + x.toNat % 128) * 65536 := by
-          rw [Nat.add_mul, Nat.add_mul, Nat.add_mul, Nat.mul_assoc, Nat.mul_assoc, Nat.mul_assoc]
-      _ = x.toNat * 65536 := by rw [← hDecomp]
   unfold z24DecodeF32Bits z24Code4
   dsimp only
   simp only [Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hValid
   rcases hValid with ⟨hE0, _hM0⟩ | ⟨hLo, hHi⟩
-  · -- Signed zero case: bf16Exp x = 0#8
-    have hE0N : (x.toNat / 128) % 256 = 0 := by rw [← hExpN, hE0]; rfl
+  · have hE0N : (x.toNat / 128) % 256 = 0 := by rw [← hExpN, hE0]; rfl
     simp only [hE0, beq_self_eq_true, ↓reduceIte]
     have hZero32 : (0#8).zeroExtend 32 = 0#32 := rfl
     rw [hZero32]
     simp only [beq_self_eq_true, ↓reduceIte]
-    exact hAssemble 0#32 (by simpa using hE0N.symm)
-  · -- Normal BF16 case: baseExp ≤ bf16Exp x ≤ baseExp + 14#8
-    have hLoN : baseExp.toNat ≤ (x.toNat / 128) % 256 := by
+    exact z24_bf16_assemble_f32 x 0#32 (by simpa using hE0N.symm)
+  · have hLoN : baseExp.toNat ≤ (x.toNat / 128) % 256 := by
       rw [← hExpN]; exact BitVec.le_def.mp hLo
     have hHiN : (x.toNat / 128) % 256 ≤ baseExp.toNat + 14 := by
       have h := BitVec.le_def.mp hHi
@@ -612,7 +616,7 @@ theorem z24_bf16_to_f32_lossless_0ulp (x : BitVec 16) (baseExp : BitVec 8)
       rw [BitVec.toNat_setWidth, hCodeN, show (0#32).toNat = 0 from rfl] at this
       omega
     simp only [hC32Ne0, Bool.false_eq_true, ↓reduceIte]
-    apply hAssemble
+    apply z24_bf16_assemble_f32
     rw [BitVec.toNat_add, BitVec.toNat_setWidth, BitVec.toNat_setWidth, hBaseM1, hCodeN]
     omega
 
