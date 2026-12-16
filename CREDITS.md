@@ -182,6 +182,13 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     `None`, `+420`, `1.50`, pretty JSON) strictly through `PromptSegment::UntrustedText` with
     `PrefixTokenCache` non-aliasing and Lean 4 formal proofs
     (`ServingAndPrompt.lean::written_call_*_943`); zero external code copied.
+  - Pre-tool-call turn-anchor checkpoint preservation across tool chains & same-bucket turns
+    (`jesdga95/basalt` commit `c9dfe786c9` / `#2885` MIT, `Niko1221/Strata#9980` MIT —
+    Issue `#1023`): clean-room `is_anchor` protection in `GdnPromptEndStore` and
+    `Q4SlotCacheManager` preventing same-512-token-bucket overwrites and global LRU eviction
+    of a slot's turn-end anchor across multi-turn tool loops, backed by Lean 4 SSOT proofs and
+    `LowRustIR` (`HadamardKvStickySlot.lean::non_anchor_never_overwrites_anchor_same_bucket_1023`,
+    `anchor_preserved_on_eviction_when_non_anchor_exists_1023`); zero external code copied.
   - QSA Verify hardware `cvt.rn.f16x2.e2m1x2` `--kv nvfp4` unpack, 2-query zero-SMEM dense shared
     KV sweep, and multi-query shared `idx_block_k_fp16` block scorer (`jesdga95/basalt`
     `631600e40a` / `9e0ab9b197` / `641cb6f0d2` / `PR #2179`, MIT License — Issue `#693`):

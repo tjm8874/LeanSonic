@@ -122,6 +122,9 @@ pub(crate) struct Q4SlotCacheManager {
     pub disk_park_restores: u64,
     pub disk_park_yields: u64,
     pub single_flight_enabled: bool,
+    /// Per-slot flag indicating whether the next `save_prompt_end` starts a new turn-anchor chain
+    /// (`#1023`: true for cold/checkpoint/park/respelled starts, false for strict live continuations).
+    slot_next_prompt_end_is_anchor: Vec<bool>,
     #[cfg(test)]
     pub enable_spare_kv_reuse: bool,
     #[cfg(test)]
@@ -163,6 +166,7 @@ impl Q4SlotCacheManager {
             disk_park_restores: 0,
             disk_park_yields: 0,
             single_flight_enabled,
+            slot_next_prompt_end_is_anchor: vec![true; n_slots.max(1)],
             #[cfg(test)]
             enable_spare_kv_reuse: true,
             #[cfg(test)]
@@ -365,6 +369,15 @@ impl Q4SlotCacheManager {
         Ok((slot, reuse_len))
     }
 
+    #[inline]
+    fn record_slot_anchor_on_acquire(&mut self, slot: usize, is_strict_live_continuation: bool) {
+        if let Some(flag) = self.slot_next_prompt_end_is_anchor.get_mut(slot) {
+            *flag = leansonic_core::generated_low_ir::gdn_ckpt_should_mark_anchor_1023_ir(
+                is_strict_live_continuation,
+            );
+        }
+    }
+
     /// Like [`Self::acquire_and_prepare`], additionally recovering non-canonical BPE respelling
     /// splits (`#682`) across all 3 layers (`StickySlotTable`, `GdnPromptEndStore`, `PromptParkPool`)
     /// when `dec` is provided.
@@ -416,12 +429,14 @@ impl Q4SlotCacheManager {
                         if eff.is_some() {
                             self.respell_hits += 1;
                         }
+                        self.record_slot_anchor_on_acquire(slot_id, false);
                         return Ok((slot_id, restored_pos, eff));
                     }
                     _ => {
                         // Fail-closed: reset slot & purge stale checkpoints on mismatch.
                         self.gdn_store.purge_slot(slot_id);
                         gpu.reset_slot(slot_id)?;
+                        self.record_slot_anchor_on_acquire(slot_id, false);
                         return Ok((slot_id, 0, None));
                     }
                 }
@@ -448,12 +463,14 @@ impl Q4SlotCacheManager {
                         if let Some(Ok(restored_pos)) = clone_res {
                             if restored_pos == target_pos {
                                 self.active_prefix_clones += 1;
+                                self.record_slot_anchor_on_acquire(dst_slot, false);
                                 return Ok((dst_slot, restored_pos, None));
                             }
                         }
                         // Fail-closed: reset destination slot if clone failed.
                         self.gdn_store.purge_slot(dst_slot);
                         gpu.reset_slot(dst_slot)?;
+                        self.record_slot_anchor_on_acquire(dst_slot, false);
                         return Ok((dst_slot, 0, None));
                     }
                 }
@@ -474,11 +491,15 @@ impl Q4SlotCacheManager {
                 if eff_sticky.is_some() {
                     self.respell_hits += 1;
                 }
+                // Issue #1023: Exact token-for-token live `IdleCached` continuation preserves
+                // the slot's existing pre-tool-call turn anchor; respelled starts mark a new anchor.
+                self.record_slot_anchor_on_acquire(slot, eff_sticky.is_none());
                 return Ok((slot, acq.reuse_len, eff_sticky));
             }
             // Defensive fail-closed if GPU slot pos ever diverges from table metadata.
             self.gdn_store.purge_slot(slot);
             gpu.reset_slot(slot)?;
+            self.record_slot_anchor_on_acquire(slot, false);
             return Ok((slot, 0, None));
         }
 
@@ -519,6 +540,7 @@ impl Q4SlotCacheManager {
                     }
                     #[cfg(not(test))]
                     self.park_pool.recycle_kv_buf(snapshot.kv_bytes);
+                    self.record_slot_anchor_on_acquire(slot, false);
                     return Ok((slot, restored_pos, eff_park));
                 }
                 _ => {}
@@ -545,6 +567,7 @@ impl Q4SlotCacheManager {
                         if eff_disk.is_some() {
                             self.respell_hits += 1;
                         }
+                        self.record_slot_anchor_on_acquire(slot, false);
                         return Ok((slot, restored_pos, eff_disk));
                     }
                     _ => {}
@@ -553,6 +576,7 @@ impl Q4SlotCacheManager {
         }
 
         gpu.reset_slot(slot)?;
+        self.record_slot_anchor_on_acquire(slot, false);
         Ok((slot, 0, None))
     }
 
@@ -564,12 +588,26 @@ impl Q4SlotCacheManager {
     pub const PROMPT_END_MIN_TOKENS: usize = 512;
 
     pub fn save_prompt_end(&mut self, gpu: &mut Qwen4GpuEngine, slot: usize, prompt: &[u32]) {
+        let is_anchor = self
+            .slot_next_prompt_end_is_anchor
+            .get(slot)
+            .copied()
+            .unwrap_or(false);
         if prompt.len() >= Self::PROMPT_END_MIN_TOKENS
             && gpu.slot_pos(slot) == prompt.len()
             && gpu
-                .save_slot_prompt_end_checkpoint(slot, prompt, self.gdn_mode, &mut self.gdn_store)
+                .save_slot_prompt_end_checkpoint_with_anchor(
+                    slot,
+                    prompt,
+                    self.gdn_mode,
+                    &mut self.gdn_store,
+                    is_anchor,
+                )
                 .is_ok()
         {
+            if let Some(flag) = self.slot_next_prompt_end_is_anchor.get_mut(slot) {
+                *flag = false;
+            }
             self.slots
                 .register_active_immutable_prefix(slot, prompt.to_vec());
         }
