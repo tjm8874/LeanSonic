@@ -968,3 +968,11 @@ pub const fn tree_step_next_node_1021_ir(cur_node: u64, hit_child: u64, accepted
 pub const fn tree_step_next_drafts_1021_ir(accepted_drafts: u64, accepted_slot_plus1: u64) -> u64 {
     (if ((0u64) < (accepted_slot_plus1)) { (accepted_drafts).saturating_add(1u64) } else { accepted_drafts })
 }
+
+/// Exact #1030 guard: true iff dropped_tail > 0 and exact_keep != approx_keep, requiring full recompute.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_exact_keep_needs_tail_recheck_1030_ir(dropped_tail: u64, exact_keep: u64, approx_keep: u64) -> bool {
+    (((0u64) < (dropped_tail)) && ((exact_keep) != (approx_keep)))
+}

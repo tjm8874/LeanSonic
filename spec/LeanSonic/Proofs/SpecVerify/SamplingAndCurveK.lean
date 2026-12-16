@@ -1683,4 +1683,159 @@ theorem ir_sampling_1020_1021_exact
       LeanSonic.Core.HardwareAxioms.u64MaxNat, LeanSonic.Core.LowRustIR.evalU64,
       LeanSonic.Core.LowRustIR.evalBool]
 
+-- ============================================================================
+-- Issue #1030: Final Exact-Keep Tail-Exclusion Certificate Alignment
+-- ============================================================================
+
+/-- Exact #1030 guard: when dropped tail candidates remain (`droppedTail > 0`) and exact dyadic
+    re-evaluation changes the keep count (`exactKeep ≠ approxKeep`), the prefilter lower bound
+    computed at `approxKeep` no longer certifies `hCert` at `exactKeep`, so full recompute is
+    required. -/
+def samplingExactKeepNeedsTailRecheck1030 (droppedTail exactKeep approxKeep : Nat) : Bool :=
+  decide (0 < droppedTail) && decide (exactKeep ≠ approxKeep)
+
+def irSamplingExactKeepNeedsTailRecheck1030Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .and (.lt (.lit 0) (.var "dropped_tail"))
+       (.not (.eq (.var "exact_keep") (.var "approx_keep")))
+
+def irSamplingExactKeepNeedsTailRecheck1030Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "sampling_exact_keep_needs_tail_recheck_1030_ir"
+    doc := "Exact #1030 guard: true iff dropped_tail > 0 and exact_keep != approx_keep, requiring full recompute."
+    params := [("dropped_tail", .u64), ("exact_keep", .u64), ("approx_keep", .u64)]
+    body := .retBool irSamplingExactKeepNeedsTailRecheck1030Expr }
+
+def specSampling1030Fns : List LeanSonic.Core.LowRustIR.FnDecl :=
+  [ irSamplingExactKeepNeedsTailRecheck1030Fn ]
+
+/-- Theorem 1 (`#1030`): Soundness of aligning the prefilter lower-bound certificate with the
+    final exact keep count. Whenever `samplingExactKeepNeedsTailRecheck1030` is `false`
+    (either no finite tail was dropped, or `exactKeep = approxKeep` so `hApproxCert` applies
+    verbatim at `exactKeep`), the prefiltered exact keep count equals the full-vocabulary
+    exact keep count and preserves the exact kept slice. -/
+theorem nucleusKeepCount_certified_by_approx_and_tail_recheck_1030
+    (wsKept wsTail : List Nat) (pNum denom tailMassUpper droppedTail approxKeep : Nat)
+    (hne : wsKept ≠ [])
+    (hTailBound : wsTail.sum ≤ tailMassUpper)
+    (hNoTail : droppedTail = 0 → wsTail = [])
+    (hApproxCert :
+      droppedTail = 0 ∨
+      nucleusPrefixMass wsKept approxKeep * denom ≥ pNum * (wsKept.sum + tailMassUpper))
+    (hNoRecheck :
+      samplingExactKeepNeedsTailRecheck1030
+        droppedTail (nucleusKeepCount wsKept wsKept.sum pNum denom) approxKeep = false) :
+    let wsFull := wsKept ++ wsTail
+    let exactKeep := nucleusKeepCount wsKept wsKept.sum pNum denom
+    nucleusKeepCount wsFull wsFull.sum pNum denom = exactKeep ∧
+    wsFull.take exactKeep = wsKept.take exactKeep := by
+  intro wsFull exactKeep
+  by_cases hDrop : droppedTail = 0
+  · have hNil : wsTail = [] := hNoTail hDrop
+    have hFullEq : wsFull = wsKept := by simp [wsFull, hNil]
+    simp [hFullEq, exactKeep]
+  · have hDropPos : 0 < droppedTail := Nat.pos_of_ne_zero hDrop
+    have hEqKeep : exactKeep = approxKeep := by
+      unfold samplingExactKeepNeedsTailRecheck1030 at hNoRecheck
+      have hDecPos : decide (0 < droppedTail) = true := decide_eq_true hDropPos
+      simp only [hDecPos, Bool.true_and, decide_eq_false_iff_not, Classical.not_not] at hNoRecheck
+      exact hNoRecheck
+    have hCert :
+        nucleusPrefixMass wsKept exactKeep * denom ≥ pNum * (wsKept.sum + tailMassUpper) := by
+      rcases hApproxCert with h0 | hC
+      · exact False.elim (hDrop h0)
+      · rwa [hEqKeep]
+    exact nucleusKeepCount_prefilter_invariant_1013 wsKept wsTail pNum denom tailMassUpper
+      hne hTailBound hCert
+
+/-- Helper for the `#1030` 2^-81 scaled witness list (`1 + 65 + 2 = 68` kept weights). -/
+def nucleus1030FilteredWeights : List Nat :=
+  [2417851639229258349412352] ++
+  List.replicate 65 1956543480781817195266048 ++
+  [461307933075352340922368, 225372049806750496]
+
+private theorem nucleus1030_filtered_sum :
+    nucleus1030FilteredWeights.sum =
+      2417851639229258349412352 + 65 * 1956543480781817195266048 +
+      461307933075352340922368 + 225372049806750496 := by
+  unfold nucleus1030FilteredWeights
+  rw [List.sum_append, List.sum_append, list_sum_replicate_nat]
+  simp only [List.sum_cons, List.sum_nil]
+  omega
+
+private theorem nucleus1030_filtered_take (j : Nat) (hj1 : 1 ≤ j) (hj66 : j ≤ 66) :
+    nucleusPrefixMass nucleus1030FilteredWeights j =
+      2417851639229258349412352 + (j - 1) * 1956543480781817195266048 := by
+  unfold nucleusPrefixMass nucleus1030FilteredWeights
+  have h1 : ([2417851639229258349412352] ++ List.replicate 65 1956543480781817195266048).length = 66 := by
+    simp
+  rw [List.take_append_of_le_length (by omega)]
+  cases j with
+  | zero => omega
+  | succ k =>
+      simp only [List.cons_append, List.nil_append, List.take_succ_cons, List.take_replicate,
+        List.sum_cons, list_sum_replicate_nat, Nat.add_sub_cancel]
+      have hMin : min k 65 = k := Nat.min_eq_left (by omega)
+      rw [hMin]
+
+/-- Theorem 2 (`#1030`): Concrete 2^-81 witness proving that checking `hCert` at the approximate
+    keep count `34` is insufficient when exact dyadic evaluation shrinks the filtered keep count
+    to `33`: full vocabulary requires `34`, `34` clears `allW.sum`, `33` does NOT, and the
+    `#1030` guard flags recomputation (`true`). -/
+theorem nucleus_keep_count_1030_shrink_34_to_33_witness :
+    let filtered := nucleus1030FilteredWeights
+    let allW := filtered ++ [1833350616018171]
+    nucleusKeepCount filtered filtered.sum 1 2 = 33 ∧
+    nucleusKeepCount allW allW.sum 1 2 = 34 ∧
+    nucleusPrefixMass filtered 34 * 2 ≥ allW.sum ∧
+    ¬ (nucleusPrefixMass filtered 33 * 2 ≥ allW.sum) ∧
+    samplingExactKeepNeedsTailRecheck1030 1 33 34 = true := by
+  intro filtered allW
+  have hLenF : filtered.length = 68 := by simp [filtered, nucleus1030FilteredWeights]
+  have hSumF : filtered.sum =
+      2417851639229258349412352 + 65 * 1956543480781817195266048 +
+      461307933075352340922368 + 225372049806750496 := nucleus1030_filtered_sum
+  have hSumAll : allW.sum = filtered.sum + 1833350616018171 := by simp [allW]
+  have hPm33 : nucleusPrefixMass filtered 33 =
+      2417851639229258349412352 + 32 * 1956543480781817195266048 :=
+    nucleus1030_filtered_take 33 (by omega) (by omega)
+  have hPm34 : nucleusPrefixMass filtered 34 =
+      2417851639229258349412352 + 33 * 1956543480781817195266048 :=
+    nucleus1030_filtered_take 34 (by omega) (by omega)
+  have hFNe : filtered ≠ [] := by intro h; rw [h] at hLenF; simp at hLenF
+  have hAllNe : allW ≠ [] := by intro h; exact hFNe (List.append_eq_nil_iff.mp h).1
+  have hK33 : nucleusKeepCount filtered filtered.sum 1 2 = 33 := by
+    have hSat := nucleusKeepCount_satisfies_cutoff_1013 filtered filtered.sum 1 2 hFNe
+    refine nucleusKeepCount_unique_1013 filtered filtered.sum 1 2 _ 33 hSat
+      ⟨by omega, by omega, ?_, Or.inl (by omega)⟩
+    intro j hj1 hjlt
+    rw [nucleus1030_filtered_take j hj1 (by omega)]
+    omega
+  have hK34 : nucleusKeepCount allW allW.sum 1 2 = 34 := by
+    have hSat := nucleusKeepCount_satisfies_cutoff_1013 allW allW.sum 1 2 hAllNe
+    have hLenA : allW.length = 69 := by simp [allW, hLenF]
+    have hPmAll : ∀ j, j ≤ 66 → nucleusPrefixMass allW j = nucleusPrefixMass filtered j := by
+      intro j hj
+      simp only [nucleusPrefixMass, allW, List.take_append_of_le_length (by omega : j ≤ filtered.length)]
+    refine nucleusKeepCount_unique_1013 allW allW.sum 1 2 _ 34 hSat
+      ⟨by omega, by omega, ?_, Or.inl (by rw [hPmAll 34 (by omega)]; omega)⟩
+    intro j hj1 hjlt
+    rw [hPmAll j (by omega), nucleus1030_filtered_take j hj1 (by omega)]
+    omega
+  refine ⟨hK33, hK34, by omega, by omega, by decide⟩
+
+/-- Theorem 3 (`#1030`): `LowRustIR` equivalence for `sampling_exact_keep_needs_tail_recheck_1030_ir`. -/
+theorem ir_sampling_1030_exact (droppedTail exactKeep approxKeep : Nat) :
+    let env : LeanSonic.Core.LowRustIR.Env :=
+      { u64Val := fun s =>
+          match s with
+          | "dropped_tail" => droppedTail
+          | "exact_keep" => exactKeep
+          | "approx_keep" => approxKeep
+          | _ => 0
+        boolVal := fun _ => false }
+    LeanSonic.Core.LowRustIR.evalBool env irSamplingExactKeepNeedsTailRecheck1030Expr =
+      samplingExactKeepNeedsTailRecheck1030 droppedTail exactKeep approxKeep := by
+  simp [irSamplingExactKeepNeedsTailRecheck1030Expr, samplingExactKeepNeedsTailRecheck1030,
+    LeanSonic.Core.HardwareAxioms.u64MaxNat, LeanSonic.Core.LowRustIR.evalU64,
+    LeanSonic.Core.LowRustIR.evalBool]
+
 end LeanSonic.Proofs
