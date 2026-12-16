@@ -44,6 +44,11 @@ use crate::multiseq::f32_slice_sha256;
 use crate::{is_qwen_thinking_disabled_effort, write_utf8_prefix, QwenChannelDecoder};
 
 enum Q4Event {
+    /// Request-scoped finalized prompt & actually skipped cached token count (`#1031`).
+    PromptMeta {
+        prompt_tokens: usize,
+        cached_tokens: usize,
+    },
     Token(u32),
     Done(bool),
     Error(String),
@@ -997,6 +1002,27 @@ fn qwen4_scheduler(
                         }
                         None => job.prompt,
                     };
+                    // Issue #1031: Finalize actually skipped prompt tokens after restore & length
+                    // re-validation using pure CPU slot metadata (zero GPU sync). Fail-closed on
+                    // any position/length mismatch so `cached_tokens` matches the exact skipped prefix.
+                    let cached_tokens = OpenAiUsage::finalize_cached_prompt_tokens(
+                        eff_prompt.len(),
+                        reuse_len,
+                        gpu.slot_pos(slot),
+                    );
+                    if reuse_len > 0 && cached_tokens == 0 {
+                        cache.gdn_store.purge_slot(slot);
+                        if let Err(e) = gpu.reset_slot(slot) {
+                            let _ = job.events.send(Q4Event::Error(e));
+                            cache.release_error(slot);
+                            continue;
+                        }
+                        reuse_len = 0;
+                    }
+                    let _ = job.events.send(Q4Event::PromptMeta {
+                        prompt_tokens: eff_prompt.len(),
+                        cached_tokens,
+                    });
                     let interior_ckpt_pos = cache.recommended_interior_ckpt(&eff_prompt, reuse_len);
                     pending.push(Q4PendingPrefill {
                         slot,
@@ -1706,6 +1732,8 @@ impl ServingBackend for Qwen4BatchServingBackend {
         let mut vis_cursor = 0usize;
         let mut think_cursor = 0usize;
         let mut generated = Vec::with_capacity(max_new);
+        let mut eff_prompt_len = prompt_len;
+        let mut cached_tokens = 0usize;
         let mut hit_stop = false;
         let poll_interval = Duration::from_millis(200);
         let keepalive_interval = Duration::from_secs(10);
@@ -1735,6 +1763,13 @@ impl ServingBackend for Qwen4BatchServingBackend {
                 Err(RecvTimeoutError::Disconnected) => break,
             };
             match ev {
+                Q4Event::PromptMeta {
+                    prompt_tokens: p_len,
+                    cached_tokens: c_toks,
+                } => {
+                    eff_prompt_len = p_len;
+                    cached_tokens = c_toks.min(p_len);
+                }
                 Q4Event::Token(tok_id) => {
                     generated.push(tok_id);
                     let _ch =
@@ -1798,7 +1833,7 @@ impl ServingBackend for Qwen4BatchServingBackend {
             FinishReason::Length
         };
         let chunk_div = self.yield_cfg.chunk_rows.max(1);
-        let usage = OpenAiUsage::new(prompt_len, generated.len());
+        let usage = OpenAiUsage::with_cached_tokens(eff_prompt_len, generated.len(), cached_tokens);
         let visible_text = String::from_utf8_lossy(&dec.text_bytes).into_owned();
         Ok(GenerationOutput {
             model: "qwen4-35b-a3b".to_string(),
@@ -1806,7 +1841,9 @@ impl ServingBackend for Qwen4BatchServingBackend {
             reasoning_content: String::from_utf8_lossy(&dec.reasoning_bytes).into_owned(),
             token_ids: generated.into_iter().map(|t| t as usize).collect(),
             step_logit_bits: Vec::new(),
-            prefill_chunks_executed: prompt_len.div_ceil(chunk_div),
+            prefill_chunks_executed: eff_prompt_len
+                .saturating_sub(cached_tokens)
+                .div_ceil(chunk_div),
             finish_reason,
             usage,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
@@ -2346,11 +2383,15 @@ pub fn cmd_bench_single_flight(args: &[String]) -> Result<(), String> {
             // Wait until slot 0 emits its first token (enters Active decode) so followers 1..C-1
             // specifically exercise live Active-slot immutable prefix cloning!
             if let Some(rx0) = rxs[0].as_ref() {
-                let first = rx0
-                    .recv()
-                    .map_err(|_| "slot 0 channel closed".to_string())?;
-                if let Q4Event::Error(e) = first {
-                    return Err(format!("slot 0 error: {e}"));
+                loop {
+                    let first = rx0
+                        .recv()
+                        .map_err(|_| "slot 0 channel closed".to_string())?;
+                    match first {
+                        Q4Event::PromptMeta { .. } => continue,
+                        Q4Event::Error(e) => return Err(format!("slot 0 error: {e}")),
+                        _ => break,
+                    }
                 }
             }
         }
@@ -2399,6 +2440,7 @@ pub fn cmd_bench_single_flight(args: &[String]) -> Result<(), String> {
                 let mut ttft: Option<f64> = None;
                 while let Ok(ev) = ev_rx.recv() {
                     match ev {
+                        Q4Event::PromptMeta { .. } => {}
                         Q4Event::Token(t) => {
                             if ttft.is_none() {
                                 ttft = Some(t0.elapsed().as_secs_f64() * 1e3);
@@ -6989,5 +7031,152 @@ mod qwen4_668_tests {
         assert_eq!(restored.1.kv_bytes, seed_s3.kv_bytes);
         assert_eq!(restored.1.recurrent_bytes, seed_s3.recurrent_bytes);
         let _ = std::fs::remove_dir_all(&disk_dir);
+    }
+
+    #[test]
+    fn qwen4_cached_tokens_finalization_checkpoint_switch_failure_and_concurrent_channels_1031() {
+        use leansonic_core::sticky_slot::{
+            prefix_token_hash, GdnPromptEndStore, GdnRestQuantMode, StickySlotTable,
+        };
+
+        // 1. Strict prefix reuse, checkpoint restore, session switch, position mismatch &
+        //    respelled max_ctx overflow fallback (all verified without extra GPU sync).
+        let mut table = StickySlotTable::new(2);
+        let mut gdn_store = GdnPromptEndStore::new(8);
+
+        // Turn 1 (cold): prompt length 600, no prior cache -> cached_tokens = 0
+        let turn1: Vec<u32> = (1..=600u32).collect();
+        let acq1 = table.acquire(&turn1).expect("slot 0");
+        assert_eq!(acq1.reuse_len, 0);
+        let cached1 = OpenAiUsage::finalize_cached_prompt_tokens(turn1.len(), acq1.reuse_len, 0);
+        assert_eq!(cached1, 0);
+        // Save prompt-end checkpoint at 600 and complete turn 1 with 10 generated tokens
+        gdn_store.save_for_slot(
+            acq1.slot_id,
+            turn1.len() / 512,
+            prefix_token_hash(&turn1),
+            turn1.len(),
+            GdnRestQuantMode::ExactFp32,
+            vec![1u8; 16],
+            vec![2.0f32; 4],
+            1,
+            4,
+            Vec::new(),
+        );
+        let mut hist1 = turn1.clone();
+        hist1.extend(9000..9010u32);
+        table.release_cached(acq1.slot_id, hist1.clone());
+
+        // Turn 2a (strict prefix match extending turn 1): reuse_len = 610 == slot_pos
+        let mut turn2_strict = hist1.clone();
+        turn2_strict.extend(9100..9120u32);
+        let acq2 = table.acquire(&turn2_strict).expect("strict slot");
+        assert_eq!(acq2.reuse_len, 610);
+        let cached2 =
+            OpenAiUsage::finalize_cached_prompt_tokens(turn2_strict.len(), acq2.reuse_len, 610);
+        assert_eq!(cached2, 610);
+        assert!(cached2 <= turn2_strict.len());
+        table.release_cached(acq2.slot_id, hist1.clone());
+
+        // Turn 2b (checkpoint restore after `<think>` strip diverging at 600):
+        let mut turn2_ckpt = turn1.clone();
+        turn2_ckpt.extend(9500..9530u32);
+        let (ckpt_slot, ckpt_pos) = {
+            let (slot, ckpt) = table
+                .find_and_acquire_checkpoint_slot(&turn2_ckpt, &mut gdn_store)
+                .expect("checkpoint hit at 600");
+            (slot, ckpt.prompt_end_pos)
+        };
+        assert_eq!(ckpt_pos, 600);
+        let cached_ckpt =
+            OpenAiUsage::finalize_cached_prompt_tokens(turn2_ckpt.len(), ckpt_pos, ckpt_pos);
+        assert_eq!(cached_ckpt, 600);
+        // Position-mismatch failure (GPU slot_pos diverged from restored_pos) MUST fail closed to 0
+        assert_eq!(
+            OpenAiUsage::finalize_cached_prompt_tokens(turn2_ckpt.len(), ckpt_pos, ckpt_pos - 1),
+            0
+        );
+        table.release_cached(ckpt_slot, hist1);
+
+        // Turn 3 (switch to unrelated session): cached_tokens = 0
+        let other_sess: Vec<u32> = (50_000..50_700u32).collect();
+        let acq_other = table.acquire(&other_sess).expect("other session slot");
+        assert_eq!(acq_other.reuse_len, 0);
+        assert_eq!(
+            OpenAiUsage::finalize_cached_prompt_tokens(other_sess.len(), acq_other.reuse_len, 0),
+            0
+        );
+
+        // Respelling length re-validation overflow (eff_len >= max_ctx -> None -> cold reset, 0)
+        assert_eq!(clamp_respelled_max_new(8192, 16, 8192), None);
+        assert_eq!(OpenAiUsage::finalize_cached_prompt_tokens(8192, 0, 0), 0);
+        // Respelling within max_ctx preserves cached_tokens aligned to eff_len
+        assert_eq!(clamp_respelled_max_new(8180, 16, 8192), Some(12));
+        let u_respelled = OpenAiUsage::with_cached_tokens(
+            8180,
+            12,
+            OpenAiUsage::finalize_cached_prompt_tokens(8180, 8100, 8100),
+        );
+        assert_eq!(u_respelled.prompt_tokens, 8180);
+        assert_eq!(u_respelled.completion_tokens, 12);
+        assert_eq!(u_respelled.total_tokens, 8192);
+        assert_eq!(
+            u_respelled.prompt_tokens_details.unwrap().cached_tokens,
+            8100
+        );
+
+        // 2. Concurrent Q4Event request channels: verify per-request PromptMeta isolation &
+        //    exact output token-ID invariance under interleaved sends.
+        let (tx_a, rx_a) = mpsc::channel::<Q4Event>();
+        let (tx_b, rx_b) = mpsc::channel::<Q4Event>();
+        tx_a.send(Q4Event::PromptMeta {
+            prompt_tokens: 1429,
+            cached_tokens: 1403,
+        })
+        .unwrap();
+        tx_b.send(Q4Event::PromptMeta {
+            prompt_tokens: 900,
+            cached_tokens: 0,
+        })
+        .unwrap();
+        tx_b.send(Q4Event::Token(42)).unwrap();
+        tx_a.send(Q4Event::Token(193)).unwrap();
+        tx_a.send(Q4Event::Token(194)).unwrap();
+        tx_b.send(Q4Event::Done(true)).unwrap();
+        tx_a.send(Q4Event::Done(true)).unwrap();
+
+        let drain = |rx: mpsc::Receiver<Q4Event>| -> (OpenAiUsage, Vec<u32>) {
+            let mut p_len = 0usize;
+            let mut c_toks = 0usize;
+            let mut toks = Vec::new();
+            for ev in rx {
+                match ev {
+                    Q4Event::PromptMeta {
+                        prompt_tokens,
+                        cached_tokens,
+                    } => {
+                        p_len = prompt_tokens;
+                        c_toks = cached_tokens.min(prompt_tokens);
+                    }
+                    Q4Event::Token(t) => toks.push(t),
+                    Q4Event::Done(_) => break,
+                    Q4Event::Error(e) => panic!("unexpected error: {e}"),
+                }
+            }
+            (
+                OpenAiUsage::with_cached_tokens(p_len, toks.len(), c_toks),
+                toks,
+            )
+        };
+        let (ua, ta) = drain(rx_a);
+        let (ub, tb) = drain(rx_b);
+        assert_eq!(ta, vec![193, 194]);
+        assert_eq!(tb, vec![42]);
+        assert_eq!(ua.prompt_tokens, 1429);
+        assert_eq!(ua.total_tokens, 1431);
+        assert_eq!(ua.prompt_tokens_details.unwrap().cached_tokens, 1403);
+        assert_eq!(ub.prompt_tokens, 900);
+        assert_eq!(ub.total_tokens, 901);
+        assert_eq!(ub.prompt_tokens_details.unwrap().cached_tokens, 0);
     }
 }

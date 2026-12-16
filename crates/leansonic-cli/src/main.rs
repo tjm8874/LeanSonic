@@ -2787,6 +2787,18 @@ impl ServingBackend for Qwen4GpuServingBackend {
             }
             None => prompt_ids,
         };
+        // Issue #1031: Finalize actually skipped prompt tokens after restore & length re-validation
+        // using pure CPU slot metadata (zero extra GPU sync). Fail-closed to cold prefill on mismatch.
+        let cached_tokens = OpenAiUsage::finalize_cached_prompt_tokens(
+            prompt_ids.len(),
+            reuse_len,
+            gpu.slot_pos(slot_id),
+        );
+        if reuse_len > 0 && cached_tokens == 0 {
+            cache.gdn_store.purge_slot(slot_id);
+            gpu.reset_slot(slot_id)?;
+            reuse_len = 0;
+        }
         // Issue #694: Fail-closed DFlash 2 ring alignment audit after solo prefix reuse.
         let _ = gpu.audit_dflash2_slot_alignment(slot_id);
         let eff_script_filter = req.script_filter.unwrap_or(self.script_filter);
@@ -2963,7 +2975,8 @@ impl ServingBackend for Qwen4GpuServingBackend {
         } else {
             FinishReason::Length
         };
-        let usage = OpenAiUsage::new(prompt_ids.len(), generated.len());
+        let usage =
+            OpenAiUsage::with_cached_tokens(prompt_ids.len(), generated.len(), cached_tokens);
         Ok(GenerationOutput {
             model: "qwen4-35b-a3b".to_string(),
             text: String::from_utf8_lossy(&dec.text_bytes).into_owned(),
