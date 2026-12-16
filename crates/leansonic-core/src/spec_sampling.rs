@@ -70,11 +70,15 @@ pub fn truncated_distribution(logits: &[f32], cfg: SamplingConfig) -> Vec<(u32, 
     if cfg.is_greedy() {
         let mut best_id = 0u32;
         let mut best_v = f32::NEG_INFINITY;
-        for (i, &v) in logits.iter().enumerate() {
+        let mut i = 0usize;
+        while crate::generated_low_ir::sampling_index_continue_995_ir(i as u64, logits.len() as u64)
+        {
+            let v = logits[i];
             if v > best_v {
                 best_v = v;
                 best_id = i as u32;
             }
+            i += 1;
         }
         return vec![(best_id, 1.0)];
     }
@@ -92,13 +96,16 @@ pub fn truncated_distribution(logits: &[f32], cfg: SamplingConfig) -> Vec<(u32, 
     // (`(l - max_l) / T < -20.0` has relative weight `< 2e-9`), then apply exact `top_k` & `top_p`.
     let cutoff = max_l - 20.0 * cfg.temperature;
     let mut cands: Vec<(u32, f64)> = Vec::with_capacity(256);
-    for (i, &v) in logits.iter().enumerate() {
+    let mut i = 0usize;
+    while crate::generated_low_ir::sampling_index_continue_995_ir(i as u64, logits.len() as u64) {
+        let v = logits[i];
         if v >= cutoff {
             let w = (((v - max_l) as f64) * inv_t).exp();
             if w > 0.0 {
                 cands.push((i as u32, w));
             }
         }
+        i += 1;
     }
     if cands.is_empty() {
         return vec![(0, 1.0)];
@@ -107,7 +114,10 @@ pub fn truncated_distribution(logits: &[f32], cfg: SamplingConfig) -> Vec<(u32, 
     // Sort descending by weight (tie-break by ascending token ID for deterministic 0-ULP order).
     cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-    if cfg.top_k > 0 && cands.len() > cfg.top_k {
+    if crate::generated_low_ir::sampling_should_truncate_topk_995_ir(
+        cfg.top_k as u64,
+        cands.len() as u64,
+    ) {
         cands.truncate(cfg.top_k);
     }
 
@@ -120,9 +130,12 @@ pub fn truncated_distribution(logits: &[f32], cfg: SamplingConfig) -> Vec<(u32, 
     let top_p = (cfg.top_p as f64).clamp(1e-6, 1.0);
     if top_p < 1.0 {
         let mut cum = 0.0;
-        let mut keep = 0;
-        for &(_, w) in &cands {
-            cum += w / sum_all;
+        let mut keep = 0usize;
+        while crate::generated_low_ir::sampling_index_continue_995_ir(
+            keep as u64,
+            cands.len() as u64,
+        ) {
+            cum += cands[keep].1 / sum_all;
             keep += 1;
             if cum >= top_p {
                 break;
@@ -133,8 +146,10 @@ pub fn truncated_distribution(logits: &[f32], cfg: SamplingConfig) -> Vec<(u32, 
 
     let sum_kept: f64 = cands.iter().map(|&(_, w)| w).sum();
     let inv_sum = 1.0 / sum_kept;
-    for (_, w) in &mut cands {
-        *w *= inv_sum;
+    let mut k = 0usize;
+    while crate::generated_low_ir::sampling_index_continue_995_ir(k as u64, cands.len() as u64) {
+        cands[k].1 *= inv_sum;
+        k += 1;
     }
     cands
 }
@@ -143,11 +158,14 @@ pub fn truncated_distribution(logits: &[f32], cfg: SamplingConfig) -> Vec<(u32, 
 pub fn sample_from_sparse(dist: &[(u32, f64)], u: f64) -> (u32, f64) {
     debug_assert!(!dist.is_empty());
     let mut cdf = 0.0;
-    for &(tok, p) in dist {
+    let mut i = 0usize;
+    while crate::generated_low_ir::sampling_index_continue_995_ir(i as u64, dist.len() as u64) {
+        let (tok, p) = dist[i];
         cdf += p;
         if u <= cdf {
             return (tok, p);
         }
+        i += 1;
     }
     *dist.last().unwrap()
 }
@@ -183,27 +201,32 @@ pub fn leviathan_verify_step(
     // Residual distribution `max(0, p(v) - q(v))` only has non-zero mass on `target_p`'s support.
     let mut res: Vec<(u32, f64)> = Vec::with_capacity(target_p.len());
     let mut z = 0.0;
-    for &(tok, p) in target_p {
+    let mut i = 0usize;
+    while crate::generated_low_ir::sampling_index_continue_995_ir(i as u64, target_p.len() as u64) {
+        let (tok, p) = target_p[i];
         let q = sparse_prob(draft_q, tok);
         let diff = p - q;
         if diff > 0.0 {
             res.push((tok, diff));
             z += diff;
         }
+        i += 1;
     }
     if z <= 0.0 {
         // Distributions are numerically identical; sample directly from `target_p`.
         return (false, sample_from_sparse(target_p, u_resample).0);
     }
     let inv_z = 1.0 / z;
-    for (_, w) in &mut res {
-        *w *= inv_z;
+    let mut r = 0usize;
+    while crate::generated_low_ir::sampling_index_continue_995_ir(r as u64, res.len() as u64) {
+        res[r].1 *= inv_z;
+        r += 1;
     }
     (false, sample_from_sparse(&res, u_resample).0)
 }
 
-/// Shortlist support size (`K_sup = 16`) for zero-buffer single-pass rejection sampling (#317).
-pub const SHORTLIST_K_SUP: usize = 16;
+/// Shortlist support size (`K_sup = 16`) for zero-buffer single-pass rejection sampling (#317, #995 SSOT).
+pub const SHORTLIST_K_SUP: usize = crate::generated_spec::SHORTLIST_NORM_K_SUP_SSOT;
 
 /// Counter-based SplitMix64 64-bit hash for deterministic GPU/CPU Gumbel-Max sampling (#317, #907).
 ///
@@ -224,8 +247,8 @@ pub fn splitmix64_counter(seed: u64, step: u64, row: u32, vocab_id: u32) -> u64 
 /// resolving rare-token probability ratios down to `e^-44`.
 #[inline]
 pub fn clzll_uniform_f32(k: u64) -> f32 {
-    let k1 = if k == 0 { 1u64 } else { k };
-    let z = k1.leading_zeros().min(40);
+    let k1 = crate::generated_low_ir::clzll_sanitize_word_995_ir(k);
+    let z = crate::generated_low_ir::clzll_shift_cap_995_ir(k1.leading_zeros() as u64) as u32;
     let m = (((k1 << z) >> 40) as u32) | 1u32;
     debug_assert!((1..(1u32 << 24)).contains(&m));
     let exp_bits = (127u32 - (24 + z)) << 23;
@@ -291,7 +314,12 @@ pub fn shortlist_single_pass_scan(
     let mut best_gumbel = f64::NEG_INFINITY;
     let mut best_tok = u32::MAX;
 
-    for (vid_usize, &z) in logits.iter().enumerate() {
+    let mut vid_usize = 0usize;
+    while crate::generated_low_ir::sampling_index_continue_995_ir(
+        vid_usize as u64,
+        logits.len() as u64,
+    ) {
+        let z = logits[vid_usize];
         let vid = vid_usize as u32;
         if let Some(j) = shortlist_find_support_slot_ssot(support_ids, k_sup, vid) {
             support_logits[j] = z;
@@ -318,6 +346,7 @@ pub fn shortlist_single_pass_scan(
                 best_tok = vid;
             }
         }
+        vid_usize += 1;
     }
 
     let best_key = if best_tok == u32::MAX {
@@ -357,34 +386,38 @@ pub fn shortlist_leviathan_verify(
     u_accept: f64,
     u_resample: f64,
 ) -> (bool, u32) {
-    use crate::generated_spec::{
-        shortlist_common_ref_scaled_delta_ssot, SHORTLIST_NORM_K_SUP_SSOT,
-    };
+    use crate::generated_spec::shortlist_common_ref_scaled_delta_ssot;
 
-    let k_sup = support_ids
-        .len()
-        .min(support_q.len())
-        .min(SHORTLIST_NORM_K_SUP_SSOT);
+    let k_sup = crate::generated_low_ir::shortlist_effective_k_sup_995_ir(
+        support_ids.len() as u64,
+        support_q.len() as u64,
+    ) as usize;
     let greedy = !temperature.is_finite() || temperature <= 0.0;
     if greedy {
         let mut best_v = summary.best_key;
         let mut best_id = summary.best_tok;
-        for (j, &id) in support_ids.iter().enumerate().take(k_sup) {
+        let mut j = 0usize;
+        while crate::generated_low_ir::shortlist_loop_continue_995_ir(j as u64, k_sup as u64) {
+            let id = support_ids[j];
             let v = summary.support_logits[j];
             if v > best_v || (v == best_v && id < best_id) {
                 best_v = v;
                 best_id = id;
             }
+            j += 1;
         }
         let draft_tok = support_ids.get(draft_idx).copied().unwrap_or(u32::MAX);
         return (best_id == draft_tok, best_id);
     }
 
     let mut m_all = summary.m_out;
-    for &z in summary.support_logits.iter().take(k_sup) {
+    let mut j = 0usize;
+    while crate::generated_low_ir::shortlist_loop_continue_995_ir(j as u64, k_sup as u64) {
+        let z = summary.support_logits[j];
         if z > m_all {
             m_all = z;
         }
+        j += 1;
     }
     let out_w = if summary.m_out.is_finite() && summary.s_out > 0.0 {
         (summary.s_out as f64)
@@ -394,22 +427,21 @@ pub fn shortlist_leviathan_verify(
     };
     let mut sup_w = [0.0f64; SHORTLIST_K_SUP];
     let mut z_total = out_w;
-    for (slot_w, &z) in sup_w
-        .iter_mut()
-        .zip(summary.support_logits.iter())
-        .take(k_sup)
-    {
+    let mut j = 0usize;
+    while crate::generated_low_ir::shortlist_loop_continue_995_ir(j as u64, k_sup as u64) {
+        let z = summary.support_logits[j];
         if z.is_finite() {
             let w = shortlist_common_ref_scaled_delta_ssot(z, m_all, temperature).exp();
-            *slot_w = w;
+            sup_w[j] = w;
             z_total += w;
         }
+        j += 1;
     }
     if z_total <= 0.0 || !z_total.is_finite() {
         return (false, summary.best_tok);
     }
     let inv_z = 1.0 / z_total;
-    if draft_idx < k_sup {
+    if crate::generated_low_ir::shortlist_draft_in_support_995_ir(draft_idx as u64, k_sup as u64) {
         let p_d = sup_w[draft_idx] * inv_z;
         let q_d = support_q[draft_idx];
         if q_d > 0.0 && u_accept * q_d < p_d {
@@ -420,13 +452,15 @@ pub fn shortlist_leviathan_verify(
     // 17-way residual resampling: 16 shortlist residuals + 1 collapsed outside mass `p_out`.
     let mut res_w = [0.0f64; SHORTLIST_K_SUP + 1];
     let mut res_sum = 0.0;
-    for j in 0..k_sup {
+    let mut j = 0usize;
+    while crate::generated_low_ir::shortlist_loop_continue_995_ir(j as u64, k_sup as u64) {
         let p_j = sup_w[j] * inv_z;
         let diff = p_j - support_q[j];
         if diff > 0.0 {
             res_w[j] = diff;
             res_sum += diff;
         }
+        j += 1;
     }
     let p_out = out_w * inv_z;
     if p_out > 0.0 && summary.best_tok != u32::MAX {
@@ -444,11 +478,13 @@ pub fn shortlist_leviathan_verify(
 
     let thresh = u_resample * res_sum;
     let mut cdf = 0.0;
-    for j in 0..k_sup {
+    let mut j = 0usize;
+    while crate::generated_low_ir::shortlist_loop_continue_995_ir(j as u64, k_sup as u64) {
         cdf += res_w[j];
         if res_w[j] > 0.0 && thresh <= cdf {
             return (false, support_ids[j]);
         }
+        j += 1;
     }
     if res_w[SHORTLIST_K_SUP] > 0.0 {
         return (false, summary.best_tok);
@@ -509,7 +545,8 @@ impl TailGraftedTree {
         tail: &[(u32, f64)],
         cfg: TailGraftedTreeConfig,
     ) -> Self {
-        let cap = cfg.max_verify_batch.max(1);
+        let cap =
+            crate::generated_low_ir::tree_verify_cap_995_ir(cfg.max_verify_batch as u64) as usize;
         let mut nodes = Vec::with_capacity(cap);
         nodes.push(TreeNode {
             token: root_token,
@@ -519,42 +556,63 @@ impl TailGraftedTree {
         });
 
         let mut primary_leaf = 0usize;
-        let width = cfg.root_width.min(branches.len());
-        for (b_idx, branch) in branches.iter().take(width).enumerate() {
+        let width = crate::generated_low_ir::tree_root_width_995_ir(
+            cfg.root_width as u64,
+            branches.len() as u64,
+        ) as usize;
+        let mut b_idx = 0usize;
+        while crate::generated_low_ir::sampling_index_continue_995_ir(b_idx as u64, width as u64) {
+            let branch = branches[b_idx];
             let mut parent = 0usize;
-            for (d, &(tok, q)) in branch.iter().take(cfg.branch_depth).enumerate() {
-                if nodes.len() >= cap {
-                    break;
-                }
+            let mut d = 0usize;
+            while crate::generated_low_ir::tree_branch_step_continue_995_ir(
+                d as u64,
+                branch.len() as u64,
+                cfg.branch_depth as u64,
+                nodes.len() as u64,
+                cap as u64,
+            ) {
+                let (tok, q) = branch[d];
                 let idx = nodes.len();
                 nodes.push(TreeNode {
                     token: tok,
                     parent: Some(parent),
                     draft_prob: q.clamp(1e-9, 1.0),
-                    depth: d + 1,
+                    depth: crate::generated_low_ir::tree_child_depth_995_ir(0, d as u64) as usize,
                 });
                 parent = idx;
                 if b_idx == 0 {
                     primary_leaf = idx;
                 }
+                d += 1;
             }
+            b_idx += 1;
         }
 
         // Graft linear tail onto the primary branch's leaf while within verify batch `cap`.
         let mut parent = primary_leaf;
         let base_depth = nodes[parent].depth;
-        for (offset, &(tok, q)) in tail.iter().take(cfg.tail_len).enumerate() {
-            if nodes.len() >= cap {
-                break;
-            }
+        let mut offset = 0usize;
+        while crate::generated_low_ir::tree_branch_step_continue_995_ir(
+            offset as u64,
+            tail.len() as u64,
+            cfg.tail_len as u64,
+            nodes.len() as u64,
+            cap as u64,
+        ) {
+            let (tok, q) = tail[offset];
             let idx = nodes.len();
             nodes.push(TreeNode {
                 token: tok,
                 parent: Some(parent),
                 draft_prob: q.clamp(1e-9, 1.0),
-                depth: base_depth + 1 + offset,
+                depth: crate::generated_low_ir::tree_child_depth_995_ir(
+                    base_depth as u64,
+                    offset as u64,
+                ) as usize,
             });
             parent = idx;
+            offset += 1;
         }
 
         Self { nodes }
@@ -609,7 +667,10 @@ pub fn verify_exact_tree_traversal(
     let mut accepted_drafts = 0usize;
     let mut subkey = 0u64;
 
-    loop {
+    while crate::generated_low_ir::tree_traversal_active_995_ir(
+        cur_node as u64,
+        tree.nodes.len() as u64,
+    ) {
         let target_dist = truncated_distribution(target_logits_per_node[cur_node], cfg);
         let children = tree.children_of(cur_node);
 
@@ -650,7 +711,12 @@ pub fn verify_exact_tree_traversal(
         // probability, `P(emit = t) = p(t)` identically for every token `t` (0.00% distortion).
         let mut p_rem = target_dist;
         let mut accepted_child: Option<usize> = None;
-        for &child_idx in &children {
+        let mut ci = 0usize;
+        while crate::generated_low_ir::sampling_index_continue_995_ir(
+            ci as u64,
+            children.len() as u64,
+        ) {
+            let child_idx = children[ci];
             let d_tok = tree.nodes[child_idx].token;
             let p_d = sparse_prob(&p_rem, d_tok).clamp(0.0, 1.0);
             let u_acc = counter_uniform_f64(cfg.seed, step_seed, subkey);
@@ -661,18 +727,29 @@ pub fn verify_exact_tree_traversal(
             }
             // Condition `p_rem` on `X != d_tok` and renormalize.
             let mut z = 0.0f64;
-            for (t, p) in &mut p_rem {
-                if *t == d_tok {
-                    *p = 0.0;
+            let mut pi = 0usize;
+            while crate::generated_low_ir::sampling_index_continue_995_ir(
+                pi as u64,
+                p_rem.len() as u64,
+            ) {
+                if p_rem[pi].0 == d_tok {
+                    p_rem[pi].1 = 0.0;
                 }
-                z += *p;
+                z += p_rem[pi].1;
+                pi += 1;
             }
             if z > 0.0 {
                 let inv_z = 1.0 / z;
-                for (_, p) in &mut p_rem {
-                    *p *= inv_z;
+                let mut ri = 0usize;
+                while crate::generated_low_ir::sampling_index_continue_995_ir(
+                    ri as u64,
+                    p_rem.len() as u64,
+                ) {
+                    p_rem[ri].1 *= inv_z;
+                    ri += 1;
                 }
             }
+            ci += 1;
         }
 
         if let Some(hit_child) = accepted_child {
@@ -689,6 +766,11 @@ pub fn verify_exact_tree_traversal(
                 accepted_drafts,
             };
         }
+    }
+    TreeVerifyResult {
+        emitted,
+        accepted_node_idx: cur_node,
+        accepted_drafts,
     }
 }
 
@@ -1397,5 +1479,52 @@ mod tests {
             );
             assert_eq!(r1, r64);
         }
+    }
+
+    #[test]
+    fn spec_sampling_lean_ssot_parity_and_mutants_995() {
+        use crate::generated_low_ir::*;
+        use crate::generated_spec::SHORTLIST_NORM_K_SUP_SSOT;
+
+        // 1. Constant SSOT parity
+        assert_eq!(SHORTLIST_K_SUP, SHORTLIST_NORM_K_SUP_SSOT);
+        assert_eq!(SHORTLIST_K_SUP, 16);
+
+        // 2. Shortlist effective k_sup and loop/draft guards (kill ±1 ceiling mutants)
+        assert_eq!(shortlist_effective_k_sup_995_ir(32, 20), 16);
+        assert_eq!(shortlist_effective_k_sup_995_ir(10, 20), 10);
+        assert_eq!(shortlist_effective_k_sup_995_ir(20, 7), 7);
+        assert!(shortlist_loop_continue_995_ir(15, 16));
+        assert!(!shortlist_loop_continue_995_ir(16, 16));
+        assert!(!shortlist_loop_continue_995_ir(0, 17)); // mutant k_sup=17 killed!
+        assert!(shortlist_draft_in_support_995_ir(15, 16));
+        assert!(!shortlist_draft_in_support_995_ir(16, 16));
+        assert!(!shortlist_draft_in_support_995_ir(0, 17));
+
+        // 3. Top-k truncation & slice bounds (kill top_k=0 and top_k==cand_len mutants)
+        assert!(!sampling_should_truncate_topk_995_ir(0, 10));
+        assert!(!sampling_should_truncate_topk_995_ir(10, 10));
+        assert!(sampling_should_truncate_topk_995_ir(9, 10));
+        assert!(sampling_index_continue_995_ir(0, 1));
+        assert!(!sampling_index_continue_995_ir(1, 1));
+
+        // 4. TailGraftedTree capacity, root width, step guard, child depth & traversal guard
+        assert_eq!(tree_verify_cap_995_ir(0), 1);
+        assert_eq!(tree_verify_cap_995_ir(8), 8);
+        assert_eq!(tree_root_width_995_ir(4, 2), 2);
+        assert!(tree_branch_step_continue_995_ir(1, 3, 2, 7, 8));
+        assert!(!tree_branch_step_continue_995_ir(2, 3, 2, 7, 8)); // depth bound
+        assert!(!tree_branch_step_continue_995_ir(1, 3, 2, 8, 8)); // cap bound
+        assert_eq!(tree_child_depth_995_ir(2, 0), 3);
+        assert_eq!(tree_child_depth_995_ir(2, 3), 6);
+        assert!(tree_traversal_active_995_ir(0, 1));
+        assert!(!tree_traversal_active_995_ir(1, 1));
+
+        // 5. clzll word sanitizer & shift cap (kill k=0 singularity and z>40 mutants)
+        assert_eq!(clzll_sanitize_word_995_ir(0), 1);
+        assert_eq!(clzll_sanitize_word_995_ir(42), 42);
+        assert_eq!(clzll_shift_cap_995_ir(63), 40);
+        assert_eq!(clzll_shift_cap_995_ir(12), 12);
+        assert!(clzll_uniform_f32(0) > 0.0 && clzll_uniform_f32(0) < 1.0);
     }
 }

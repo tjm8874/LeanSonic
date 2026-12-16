@@ -2268,4 +2268,353 @@ theorem ir_copy_consensus_cont_idx_exact_979
     exact Nat.min_eq_right hSumLe
   · simp [hE]
 
+-- ============================================================================
+-- Issue #995: `spec_sampling.rs` Loop Guards, Shortlist K_sup, Tree Bounds &
+-- `clzll` Sanitizers (`LowRustIR` SSOT Closure for Critical Domain)
+-- ============================================================================
+
+/-- Shortlist support ceiling (`K_sup = 16`, Issue #317 / #900 / #995). -/
+def shortlistKSup995 : Nat := 16
+
+/-- Bounded slice iteration guard (`idx < len`, Issue #995). -/
+def samplingIndexContinue995 (idx len : Nat) : Bool :=
+  decide (idx < len)
+
+/-- `top_k` truncation trigger (`0 < topK ∧ topK < candLen`, Issue #995). -/
+def samplingShouldTruncateTopK995 (topK candLen : Nat) : Bool :=
+  decide (0 < topK ∧ topK < candLen)
+
+/-- Effective shortlist support size clamped to `min(idsLen, min(qLen, 16))` (`#995`). -/
+def shortlistEffectiveKSup995 (idsLen qLen : Nat) : Nat :=
+  Nat.min idsLen (Nat.min qLen shortlistKSup995)
+
+/-- Shortlist support loop guard (`j < kSup ∧ kSup ≤ 16`, proving `j < 16`, `#995`). -/
+def shortlistLoopContinue995 (j kSup : Nat) : Bool :=
+  decide (j < kSup) && decide (kSup ≤ shortlistKSup995)
+
+/-- Draft index membership check in active shortlist support (`draftIdx < kSup ∧ kSup ≤ 16`, `#995`). -/
+def shortlistDraftInSupport995 (draftIdx kSup : Nat) : Bool :=
+  decide (draftIdx < kSup) && decide (kSup ≤ shortlistKSup995)
+
+/-- Minimum-1 verify batch capacity for `TailGraftedTree::build` (`max(maxVerifyBatch, 1)`, `#995`). -/
+def treeVerifyCap995 (maxVerifyBatch : Nat) : Nat :=
+  Nat.max maxVerifyBatch 1
+
+/-- Effective root branching width (`min(rootWidth, branchesLen)`, `#995`). -/
+def treeRootWidth995 (rootWidth branchesLen : Nat) : Nat :=
+  Nat.min rootWidth branchesLen
+
+/-- Combined branch/tail node-append guard (`d < branchLen ∧ d < branchDepth ∧ nodesLen < cap`, `#995`). -/
+def treeBranchStepContinue995 (d branchLen branchDepth nodesLen cap : Nat) : Bool :=
+  decide (d < branchLen) && decide (d < branchDepth) && decide (nodesLen < cap)
+
+/-- Child node depth calculation (`satAdd64 (satAdd64 baseDepth 1) offset`, `#995`). -/
+def treeChildDepth995 (baseDepth offset : Nat) : Nat :=
+  LeanSonic.Core.HardwareAxioms.satAdd64 (LeanSonic.Core.HardwareAxioms.satAdd64 baseDepth 1) offset
+
+/-- Tree traversal active-node invariant (`curNode < nodesLen`, `#995`). -/
+def treeTraversalActive995 (curNode nodesLen : Nat) : Bool :=
+  decide (curNode < nodesLen)
+
+/-- Zero-word sanitizer for `clzll_uniform_f32` (`if k = 0 then 1 else k`, `#995`). -/
+def clzllSanitizeWord995 (k : Nat) : Nat :=
+  if k == 0 then 1 else k
+
+/-- Leading-zero shift cap for `clzll_uniform_f32` (`min(lz, 40)`, `#995`). -/
+def clzllShiftCap995 (lz : Nat) : Nat :=
+  Nat.min lz 40
+
+/-- **Theorem (`sampling_index_and_topk_bounds_995`, Issue #995)**:
+    Loop continuation guarantees `idx < len`, and `top_k` truncation only fires when
+    `0 < topK < candLen` (preserving non-empty candidate vector). -/
+theorem sampling_index_and_topk_bounds_995 (idx len topK candLen : Nat) :
+    (samplingIndexContinue995 idx len = true → idx < len) ∧
+    (samplingShouldTruncateTopK995 topK candLen = true → 0 < topK ∧ topK < candLen) := by
+  constructor
+  · intro h; simp only [samplingIndexContinue995, decide_eq_true_eq] at h; exact h
+  · intro h; simp only [samplingShouldTruncateTopK995, decide_eq_true_eq] at h; exact h
+
+/-- **Theorem (`shortlist_effective_k_sup_bounds_995`, Issue #995)**:
+    `shortlistEffectiveKSup995` is simultaneously bounded by `16`, `idsLen`, and `qLen`. -/
+theorem shortlist_effective_k_sup_bounds_995 (idsLen qLen : Nat) :
+    shortlistEffectiveKSup995 idsLen qLen ≤ 16 ∧
+    shortlistEffectiveKSup995 idsLen qLen ≤ idsLen ∧
+    shortlistEffectiveKSup995 idsLen qLen ≤ qLen := by
+  unfold shortlistEffectiveKSup995 shortlistKSup995
+  refine ⟨Nat.le_trans (Nat.min_le_right _ _) (Nat.min_le_right _ _),
+          Nat.min_le_left _ _,
+          Nat.le_trans (Nat.min_le_right _ _) (Nat.min_le_left _ _)⟩
+
+/-- **Theorem (`shortlist_loop_and_draft_bounds_995`, Issue #995)**:
+    Both `shortlistLoopContinue995` and `shortlistDraftInSupport995` strictly prove
+    fixed-array bounds `< 16` (`SHORTLIST_K_SUP`) as well as `< kSup`. -/
+theorem shortlist_loop_and_draft_bounds_995 (j draftIdx kSup : Nat) :
+    (shortlistLoopContinue995 j kSup = true → j < kSup ∧ j < 16) ∧
+    (shortlistDraftInSupport995 draftIdx kSup = true → draftIdx < kSup ∧ draftIdx < 16) := by
+  constructor
+  · intro h
+    unfold shortlistLoopContinue995 shortlistKSup995 at h
+    rcases (Bool.and_eq_true _ _).mp h with ⟨h1, h2⟩
+    rw [decide_eq_true_eq] at h1 h2
+    omega
+  · intro h
+    unfold shortlistDraftInSupport995 shortlistKSup995 at h
+    rcases (Bool.and_eq_true _ _).mp h with ⟨h1, h2⟩
+    rw [decide_eq_true_eq] at h1 h2
+    omega
+
+/-- **Theorem (`tree_build_cap_and_depth_bounds_995`, Issue #995)**:
+    `TailGraftedTree::build` always has capacity `≥ 1`, root width `≤ min(rootWidth, branchesLen)`,
+    every appended node preserves `nodesLen + 1 ≤ cap`, and child depth strictly exceeds `baseDepth`
+    whenever `baseDepth + 1 + offset ≤ u64MaxNat`. -/
+theorem tree_build_cap_and_depth_bounds_995
+    (maxVerifyBatch rootWidth branchesLen d branchLen branchDepth nodesLen cap baseDepth offset : Nat) :
+    1 ≤ treeVerifyCap995 maxVerifyBatch ∧
+    treeRootWidth995 rootWidth branchesLen ≤ rootWidth ∧
+    treeRootWidth995 rootWidth branchesLen ≤ branchesLen ∧
+    (treeBranchStepContinue995 d branchLen branchDepth nodesLen cap = true →
+      d < branchLen ∧ d < branchDepth ∧ nodesLen + 1 ≤ cap) ∧
+    (baseDepth + 1 + offset ≤ LeanSonic.Core.HardwareAxioms.u64MaxNat →
+      baseDepth < treeChildDepth995 baseDepth offset) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · exact Nat.le_max_right maxVerifyBatch 1
+  · exact Nat.min_le_left rootWidth branchesLen
+  · exact Nat.min_le_right rootWidth branchesLen
+  · intro h
+    simp [treeBranchStepContinue995] at h
+    omega
+  · intro hBound
+    unfold LeanSonic.Core.HardwareAxioms.u64MaxNat at hBound
+    unfold treeChildDepth995 LeanSonic.Core.HardwareAxioms.satAdd64
+      LeanSonic.Core.HardwareAxioms.u64MaxNat
+    simp only [Nat.min_def]
+    split <;> split <;> omega
+
+/-- **Theorem (`clzll_sanitize_and_shift_bounds_995`, Issue #995)**:
+    `clzllSanitizeWord995 k ≥ 1` for all `k` (eliminating `k = 0`) and `clzllShiftCap995 lz ≤ 40`. -/
+theorem clzll_sanitize_and_shift_bounds_995 (k lz : Nat) :
+    1 ≤ clzllSanitizeWord995 k ∧ clzllShiftCap995 lz ≤ 40 := by
+  constructor
+  · unfold clzllSanitizeWord995
+    cases k with
+    | zero => simp
+    | succ m => simp
+  · exact Nat.min_le_right lz 40
+
+-- LowRustIR descriptors for `spec_sampling.rs` (#995)
+
+def irSamplingIndexContinue995Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .lt (.var "idx") (.var "len")
+
+def irSamplingIndexContinue995Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "sampling_index_continue_995_ir"
+    doc := "Lean #995 LowRustIR: bounded slice scan guard (idx < len)."
+    params := [("idx", .u64), ("len", .u64)]
+    body := .retBool irSamplingIndexContinue995Expr }
+
+def irSamplingShouldTruncateTopK995Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .and (.lt (.lit 0) (.var "top_k")) (.lt (.var "top_k") (.var "cand_len"))
+
+def irSamplingShouldTruncateTopK995Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "sampling_should_truncate_topk_995_ir"
+    doc := "Lean #995 LowRustIR: true iff 0 < top_k < cand_len."
+    params := [("top_k", .u64), ("cand_len", .u64)]
+    body := .retBool irSamplingShouldTruncateTopK995Expr }
+
+def irShortlistEffectiveKSup995Expr : LeanSonic.Core.LowRustIR.U64Expr :=
+  .min (.var "ids_len") (.min (.var "q_len") (.lit 16))
+
+def irShortlistEffectiveKSup995Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "shortlist_effective_k_sup_995_ir"
+    doc := "Lean #995 LowRustIR: effective shortlist support size min(ids_len, min(q_len, 16))."
+    params := [("ids_len", .u64), ("q_len", .u64)]
+    body := .retU64 irShortlistEffectiveKSup995Expr }
+
+def irShortlistLoopContinue995Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .and (.lt (.var "j") (.var "k_sup")) (.le (.var "k_sup") (.lit 16))
+
+def irShortlistLoopContinue995Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "shortlist_loop_continue_995_ir"
+    doc := "Lean #995 LowRustIR: shortlist support loop guard (j < k_sup <= 16)."
+    params := [("j", .u64), ("k_sup", .u64)]
+    body := .retBool irShortlistLoopContinue995Expr }
+
+def irShortlistDraftInSupport995Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .and (.lt (.var "draft_idx") (.var "k_sup")) (.le (.var "k_sup") (.lit 16))
+
+def irShortlistDraftInSupport995Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "shortlist_draft_in_support_995_ir"
+    doc := "Lean #995 LowRustIR: draft token membership guard (draft_idx < k_sup <= 16)."
+    params := [("draft_idx", .u64), ("k_sup", .u64)]
+    body := .retBool irShortlistDraftInSupport995Expr }
+
+def irTreeVerifyCap995Expr : LeanSonic.Core.LowRustIR.U64Expr :=
+  .max (.var "max_verify_batch") (.lit 1)
+
+def irTreeVerifyCap995Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "tree_verify_cap_995_ir"
+    doc := "Lean #995 LowRustIR: TailGraftedTree capacity max(max_verify_batch, 1)."
+    params := [("max_verify_batch", .u64)]
+    body := .retU64 irTreeVerifyCap995Expr }
+
+def irTreeRootWidth995Expr : LeanSonic.Core.LowRustIR.U64Expr :=
+  .min (.var "root_width") (.var "branches_len")
+
+def irTreeRootWidth995Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "tree_root_width_995_ir"
+    doc := "Lean #995 LowRustIR: effective root branch width min(root_width, branches_len)."
+    params := [("root_width", .u64), ("branches_len", .u64)]
+    body := .retU64 irTreeRootWidth995Expr }
+
+def irTreeBranchStepContinue995Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .and (.and (.lt (.var "d") (.var "branch_len")) (.lt (.var "d") (.var "branch_depth")))
+       (.lt (.var "nodes_len") (.var "cap"))
+
+def irTreeBranchStepContinue995Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "tree_branch_step_continue_995_ir"
+    doc := "Lean #995 LowRustIR: branch/tail append guard (d < branch_len, d < branch_depth, nodes_len < cap)."
+    params := [("d", .u64), ("branch_len", .u64), ("branch_depth", .u64), ("nodes_len", .u64), ("cap", .u64)]
+    body := .retBool irTreeBranchStepContinue995Expr }
+
+def irTreeChildDepth995Expr : LeanSonic.Core.LowRustIR.U64Expr :=
+  .satAdd (.satAdd (.var "base_depth") (.lit 1)) (.var "offset")
+
+def irTreeChildDepth995Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "tree_child_depth_995_ir"
+    doc := "Lean #995 LowRustIR: saturating child depth (base_depth + 1 + offset)."
+    params := [("base_depth", .u64), ("offset", .u64)]
+    body := .retU64 irTreeChildDepth995Expr }
+
+def irTreeTraversalActive995Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .lt (.var "cur_node") (.var "nodes_len")
+
+def irTreeTraversalActive995Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "tree_traversal_active_995_ir"
+    doc := "Lean #995 LowRustIR: exact tree traversal active-node guard (cur_node < nodes_len)."
+    params := [("cur_node", .u64), ("nodes_len", .u64)]
+    body := .retBool irTreeTraversalActive995Expr }
+
+def irClzllSanitizeWord995Expr : LeanSonic.Core.LowRustIR.U64Expr :=
+  .ite (.eq (.var "k") (.lit 0)) (.lit 1) (.var "k")
+
+def irClzllSanitizeWord995Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "clzll_sanitize_word_995_ir"
+    doc := "Lean #995 LowRustIR: maps zero RNG word to 1 for strictly positive clzll uniform."
+    params := [("k", .u64)]
+    body := .retU64 irClzllSanitizeWord995Expr }
+
+def irClzllShiftCap995Expr : LeanSonic.Core.LowRustIR.U64Expr :=
+  .min (.var "lz") (.lit 40)
+
+def irClzllShiftCap995Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "clzll_shift_cap_995_ir"
+    doc := "Lean #995 LowRustIR: clamps leading-zero shift to <= 40."
+    params := [("lz", .u64)]
+    body := .retU64 irClzllShiftCap995Expr }
+
+def specSamplingLowRustIr995Fns : List LeanSonic.Core.LowRustIR.FnDecl :=
+  [ irSamplingIndexContinue995Fn
+  , irSamplingShouldTruncateTopK995Fn
+  , irShortlistEffectiveKSup995Fn
+  , irShortlistLoopContinue995Fn
+  , irShortlistDraftInSupport995Fn
+  , irTreeVerifyCap995Fn
+  , irTreeRootWidth995Fn
+  , irTreeBranchStepContinue995Fn
+  , irTreeChildDepth995Fn
+  , irTreeTraversalActive995Fn
+  , irClzllSanitizeWord995Fn
+  , irClzllShiftCap995Fn ]
+
+/-- **Universal `LowRustIR` Equivalence (`ir_spec_sampling_guards_exact_995`, Issue #995)**:
+    All 12 emitted `spec_sampling.rs` `LowRustIR` guard/bound functions match their Lean 4
+    specifications identically across all natural-number inputs. -/
+theorem ir_spec_sampling_guards_exact_995
+    (idx len topK candLen idsLen qLen j kSup draftIdx maxVerifyBatch rootWidth branchesLen : Nat)
+    (d branchLen branchDepth nodesLen cap baseDepth offset curNode k lz : Nat) :
+    let env : LeanSonic.Core.LowRustIR.Env :=
+      { u64Val := fun s =>
+          match s with
+          | "idx" => idx
+          | "len" => len
+          | "top_k" => topK
+          | "cand_len" => candLen
+          | "ids_len" => idsLen
+          | "q_len" => qLen
+          | "j" => j
+          | "k_sup" => kSup
+          | "draft_idx" => draftIdx
+          | "max_verify_batch" => maxVerifyBatch
+          | "root_width" => rootWidth
+          | "branches_len" => branchesLen
+          | "d" => d
+          | "branch_len" => branchLen
+          | "branch_depth" => branchDepth
+          | "nodes_len" => nodesLen
+          | "cap" => cap
+          | "base_depth" => baseDepth
+          | "offset" => offset
+          | "cur_node" => curNode
+          | "k" => k
+          | "lz" => lz
+          | _ => 0
+        boolVal := fun _ => false }
+    LeanSonic.Core.LowRustIR.evalBool env irSamplingIndexContinue995Expr =
+      samplingIndexContinue995 idx len ∧
+    LeanSonic.Core.LowRustIR.evalBool env irSamplingShouldTruncateTopK995Expr =
+      samplingShouldTruncateTopK995 topK candLen ∧
+    LeanSonic.Core.LowRustIR.evalU64 env irShortlistEffectiveKSup995Expr =
+      shortlistEffectiveKSup995 idsLen qLen ∧
+    LeanSonic.Core.LowRustIR.evalBool env irShortlistLoopContinue995Expr =
+      shortlistLoopContinue995 j kSup ∧
+    LeanSonic.Core.LowRustIR.evalBool env irShortlistDraftInSupport995Expr =
+      shortlistDraftInSupport995 draftIdx kSup ∧
+    LeanSonic.Core.LowRustIR.evalU64 env irTreeVerifyCap995Expr =
+      treeVerifyCap995 maxVerifyBatch ∧
+    LeanSonic.Core.LowRustIR.evalU64 env irTreeRootWidth995Expr =
+      treeRootWidth995 rootWidth branchesLen ∧
+    LeanSonic.Core.LowRustIR.evalBool env irTreeBranchStepContinue995Expr =
+      treeBranchStepContinue995 d branchLen branchDepth nodesLen cap ∧
+    LeanSonic.Core.LowRustIR.evalU64 env irTreeChildDepth995Expr =
+      treeChildDepth995 baseDepth offset ∧
+    LeanSonic.Core.LowRustIR.evalBool env irTreeTraversalActive995Expr =
+      treeTraversalActive995 curNode nodesLen ∧
+    LeanSonic.Core.LowRustIR.evalU64 env irClzllSanitizeWord995Expr =
+      clzllSanitizeWord995 k ∧
+    LeanSonic.Core.LowRustIR.evalU64 env irClzllShiftCap995Expr =
+      clzllShiftCap995 lz := by
+  have hMin0 : Nat.min (2 ^ 64 - 1) 0 = 0 := by decide
+  have hMin1 : Nat.min (2 ^ 64 - 1) 1 = 1 := by decide
+  have hMin16 : Nat.min (2 ^ 64 - 1) 16 = 16 := by decide
+  have hMin40 : Nat.min (2 ^ 64 - 1) 40 = 40 := by decide
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · simp [irSamplingIndexContinue995Expr, samplingIndexContinue995,
+      LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool]
+  · simp [irSamplingShouldTruncateTopK995Expr, samplingShouldTruncateTopK995,
+      LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool,
+      LeanSonic.Core.HardwareAxioms.u64MaxNat, hMin0]
+  · simp [irShortlistEffectiveKSup995Expr, shortlistEffectiveKSup995, shortlistKSup995,
+      LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.HardwareAxioms.u64MaxNat, hMin16]
+  · simp only [irShortlistLoopContinue995Expr, shortlistLoopContinue995, shortlistKSup995,
+      LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool,
+      LeanSonic.Core.HardwareAxioms.u64MaxNat, hMin16]; rfl
+  · simp only [irShortlistDraftInSupport995Expr, shortlistDraftInSupport995, shortlistKSup995,
+      LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool,
+      LeanSonic.Core.HardwareAxioms.u64MaxNat, hMin16]; rfl
+  · simp [irTreeVerifyCap995Expr, treeVerifyCap995,
+      LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.HardwareAxioms.u64MaxNat, hMin1]
+  · simp [irTreeRootWidth995Expr, treeRootWidth995, LeanSonic.Core.LowRustIR.evalU64]
+  · simp only [irTreeBranchStepContinue995Expr, treeBranchStepContinue995,
+      LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool]
+  · simp [irTreeChildDepth995Expr, treeChildDepth995,
+      LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.HardwareAxioms.u64MaxNat, hMin1]
+  · simp [irTreeTraversalActive995Expr, treeTraversalActive995,
+      LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool]
+  · simp only [irClzllSanitizeWord995Expr, clzllSanitizeWord995,
+      LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool,
+      LeanSonic.Core.HardwareAxioms.u64MaxNat, hMin0, hMin1]
+    cases k <;> rfl
+  · simp [irClzllShiftCap995Expr, clzllShiftCap995,
+      LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.HardwareAxioms.u64MaxNat, hMin40]
+
 end LeanSonic.Proofs
