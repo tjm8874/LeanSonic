@@ -24,7 +24,7 @@ use core::ffi::c_void;
 
 use crate::cuda_ffi::check_cu;
 
-use super::mtp::{Q4VerifySnap, Q4_VERIFY_MAX_B};
+use super::mtp::{Q4VerifySnap, Q4_VERIFY_MAX_B, VERIFY_FORWARD_WORDS};
 use super::*;
 
 /// Maximum distinct branch-point SSM fork slots supported in `q4_gdn_verify_8col` registers.
@@ -1108,8 +1108,7 @@ impl Qwen4GpuEngine {
         let ple_host = unsafe { core::slice::from_raw_parts_mut(h_ple_ptr, b * Q4_D) };
         let h_mt_ptr = self.verify_snap.as_ref().unwrap().h_meta_toks.host_ptr as *mut i32;
         let d_metas_base = self.verify_snap.as_ref().unwrap().d_metas_packed.ptr;
-        let h_mt_slice =
-            unsafe { core::slice::from_raw_parts_mut(h_mt_ptr, 128 + Q4_VERIFY_MAX_B + 4) };
+        let h_mt_slice = unsafe { core::slice::from_raw_parts_mut(h_mt_ptr, VERIFY_FORWARD_WORDS) };
 
         let init_p1: i64 = self.ple_prev1;
         let init_p2: i64 = self.ple_prev2;
@@ -1379,16 +1378,17 @@ impl Qwen4GpuEngine {
             .set(used_cert_head && self.forbid_thinking);
         self.logits_dirty_allow_bitset.set(false);
 
-        // Upload `last_row` at `[35]` and `win_path[0..16]` at `[85..101]` (`64 B` async HtoD).
+        // Only device offsets alias forward metadata. Preserve the host source until readback.
         unsafe {
-            core::ptr::write_volatile(h_mt_ptr.add(35), last_row as i32);
+            let commit = h_mt_ptr.add(VERIFY_FORWARD_WORDS);
+            core::ptr::write_volatile(commit, last_row as i32);
             for (j, &r) in win_path.iter().enumerate() {
-                core::ptr::write_volatile(h_mt_ptr.add(85 + j), r);
+                core::ptr::write_volatile(commit.add(1 + j), r);
             }
             check_cu(
                 (self.ctx.api.cuMemcpyHtoDAsync_v2)(
                     d_metas_base + 35 * 4,
-                    h_mt_ptr.add(35).cast(),
+                    commit.cast(),
                     4,
                     self.ctx.compute_stream,
                 ),
@@ -1397,7 +1397,7 @@ impl Qwen4GpuEngine {
             check_cu(
                 (self.ctx.api.cuMemcpyHtoDAsync_v2)(
                     d_metas_base + 85 * 4,
-                    h_mt_ptr.add(85).cast(),
+                    commit.add(1).cast(),
                     Q4_VERIFY_MAX_B * 4,
                     self.ctx.compute_stream,
                 ),

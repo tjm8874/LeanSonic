@@ -18,6 +18,13 @@ use crate::weights::f32_to_e4m3_pos;
 
 pub const Q4_VERIFY_MAX_B: usize = crate::generated_spec::Q4_VERIFY_MAX_B_SSOT;
 
+// Forward metadata and token IDs can be rewritten before the previous rollback
+// finishes reading the host. Both commit paths run after the verify readback
+// on the same compute stream, so they can share their own pinned region.
+pub(super) const VERIFY_FORWARD_WORDS: usize = 128 + Q4_VERIFY_MAX_B + 4;
+const VERIFY_COMMIT_WORDS: usize = 1 + Q4_VERIFY_MAX_B; // Weaver row + path, or 4 tree words
+const _: () = assert!(VERIFY_COMMIT_WORDS >= 4);
+
 pub(super) const MTP_COMMIT_CHUNK: usize = 64;
 const MTP_COMMIT_BUF_CAP: usize = 4096;
 
@@ -72,7 +79,7 @@ pub(super) struct Q4VerifySnap {
     alt_idx_block_k: Vec<DeviceBuf>, // 10 x FP16 [16, 128] (`40 KiB` total for Branch M `#529` & Weaver tree `#532`)
     pub(crate) d_rb_meta: DeviceBuf, // `[240]` u64 (`1,920 B`)
     d_rb_gdn: [DeviceBuf; 2],        // Per-parity `[30 * 6]` u64 (`1,440 B` x 2)
-    pub(crate) h_meta_toks: PinnedHostBuf, // Pinned `[128]` metas + `[20]` tok_ids (`592 B`, 0 sync HtoD!)
+    pub(crate) h_meta_toks: PinnedHostBuf, // Disjoint forward and commit upload regions.
     pub(crate) h_preds_pinned: PinnedHostBuf, // Pinned `[16]` I32 argmax download (`64 B`, 0 sync DtoH!)
     pub(crate) d_metas_packed: DeviceBuf, // Contiguous `[128]` I32 (`512 B`: `[16, 2]` + `[split_parent..last_row]` + `[tree_mode, parent, anc_lo, anc_hi, win_path, fork_slots]`)
     d_qsa_split_out_b: DeviceBuf,         // `[16, 32, 16, 256]` F32 (`8.0 MiB`)
@@ -218,7 +225,8 @@ impl Q4VerifySnap {
         ];
         // The next verify may overwrite the forward metadata before the asynchronous
         // rollback transfer consumes its four words. Keep disjoint pinned regions.
-        let h_meta_toks = PinnedHostBuf::alloc_zeroed(ctx, (128 + Q4_VERIFY_MAX_B + 8) * 4)?;
+        let h_meta_toks =
+            PinnedHostBuf::alloc_zeroed(ctx, (VERIFY_FORWARD_WORDS + VERIFY_COMMIT_WORDS) * 4)?;
         let h_preds_pinned = PinnedHostBuf::alloc_zeroed(ctx, Q4_VERIFY_MAX_B * 4)?;
         let d_metas_packed = DeviceBuf::alloc_zeroed(ctx, 128 * 4)?;
         let max_blocks = (max_ctx >> 2) + 16;
@@ -3655,8 +3663,7 @@ impl Qwen4GpuEngine {
         let ple_host = unsafe { core::slice::from_raw_parts_mut(h_ple_ptr, b * Q4_D) };
         let h_mt_ptr = self.verify_snap.as_ref().unwrap().h_meta_toks.host_ptr as *mut i32;
         let d_metas_base = self.verify_snap.as_ref().unwrap().d_metas_packed.ptr;
-        let h_mt_slice =
-            unsafe { core::slice::from_raw_parts_mut(h_mt_ptr, 128 + Q4_VERIFY_MAX_B + 4) };
+        let h_mt_slice = unsafe { core::slice::from_raw_parts_mut(h_mt_ptr, VERIFY_FORWARD_WORDS) };
         let has_ssd = self.layers[1]
             .ple
             .as_ref()
@@ -4313,7 +4320,7 @@ impl Qwen4GpuEngine {
             }
         } else {
             unsafe {
-                let h_rb = h_mt_ptr.add(128 + Q4_VERIFY_MAX_B + 4);
+                let h_rb = h_mt_ptr.add(VERIFY_FORWARD_WORDS);
                 core::ptr::write_volatile(h_rb, eff_parent as i32);
                 core::ptr::write_volatile(h_rb.add(1), eff_split_m as i32);
                 core::ptr::write_volatile(h_rb.add(2), i32::from(win_m));
@@ -6496,6 +6503,7 @@ impl Qwen4GpuEngine {
         //    prose/chat stay neutral at `0-ULP`.
         let greedy =
             self.sampling_temp == 0.0 && !self.allow_bitset_active && self.active_slot == 0;
+        let adaptive_greedy = greedy && self.dflash2.as_ref().is_some_and(|df| !df.fixed_k);
         let suffix_burst_on = std::env::var("LEANSONIC_SUFFIX_BURST").ok().as_deref() != Some("0");
         let exact_copy = if suffix_burst_on && self.dflash2.is_some() {
             if self.suffix_copy_cooldown > 0 {
@@ -6520,7 +6528,7 @@ impl Qwen4GpuEngine {
                     .and_then(|c| c.anchored_n.checked_sub(c.src_pos))
                     .unwrap_or(usize::MAX);
                 if crate::generated_low_ir::dflash2_decline_suffix_ir(
-                    greedy && self.dflash2.as_ref().is_some_and(|d| d.gate.ema_acc >= 3.1),
+                    adaptive_greedy && self.dflash2.as_ref().is_some_and(|d| d.gate.ema_acc >= 3.1),
                     match_len as u64,
                     burst.len() as u64,
                     self.suffix_copy_streak as u64,
@@ -6653,7 +6661,7 @@ impl Qwen4GpuEngine {
                 (self.draft_dflash2_with_step0(cur_tok, k_rec)?, Vec::new())
             };
             let mut df2_drafts = df2_drafts;
-            if greedy && cap >= 5 {
+            if adaptive_greedy && cap >= 5 {
                 let raw = &self.dflash2.as_ref().unwrap().last_raw_marginals;
                 adjust_json_draft(cur_tok, history, &mut df2_drafts, raw);
             }
@@ -6668,7 +6676,9 @@ impl Qwen4GpuEngine {
             let alt0_strong = self.pctree.enabled && alt_step0.is_some_and(|(_, cf)| cf >= 0.26);
             let can_tree = tree_elig && (p_d1 < tree_tau || alt0_strong);
 
-            if greedy && can_tree && d_df2 == 0 && cap >= 2 {
+            // A shifted runner-up chain is an alternative source, like a suffix.
+            // Keep it out of the controller's primary-chain acceptance statistics.
+            if adaptive_greedy && can_tree && d_df2 == 0 && cap >= 2 {
                 if let (Some((alt, p)), Some((next, _)), Some(df)) =
                     (alt_step0, alt_step1, self.dflash2.as_ref())
                 {
