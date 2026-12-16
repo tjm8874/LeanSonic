@@ -1163,3 +1163,14 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   the `LowRustIR` emitted helper in `crates/leansonic-core/src/generated_low_ir.rs`, and the
   `PromptParkPool` / `StreamingDiskParkStore` / `Q4SlotCacheManager` reclamation logic were
   authored completely from scratch for LeanSonic; zero external code was copied.
+
+## JSON StringBody Pre-Classification & Post-Quote Suffix Grouping (`#968`)
+
+- **Clean-room inspiration:** *XGrammar* PR `#1065` (`Apache-2.0 License`, `mlc-ai/xgrammar`,
+  grouping post-closing-quote token suffixes to eliminate redundant grammar mask re-evaluation),
+  with boundary-regression references *XGrammar* `#1189` and *Basalt* `#2777` (`MIT License`).
+  The static `classify_string_body_token_968` classifier, `StringBodyCloseGroup` first-byte-indexed
+  suffix table in `crates/leansonic-core/src/grammar.rs`, and the formal equivalence theorems
+  (`string_body_grouped_accept_equiv_968`, `string_body_post_quote_suffix_state_equiv_968`) in
+  `spec/LeanSonic/Proofs/GrammarBitset.lean` were authored completely from scratch for LeanSonic;
+  zero external code was copied.
