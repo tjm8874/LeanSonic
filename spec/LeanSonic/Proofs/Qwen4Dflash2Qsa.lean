@@ -2138,4 +2138,75 @@ theorem cta_swizzle_group_m_bijection_976
     change (firstM + inGroup % curGm, inGroup / curGm) = (tm, tn)
     rw [hInMod, hInDiv, hDivModTm]
 
+-- ============================================================================
+-- 17. Issue #1001: `q4_df2_gemm_sk` Coalesced `float4` Weight-Scale Load (`w_sc64`)
+-- ============================================================================
+
+/-- Alignment and group-count guard for `q4_df2_gemm_sk` `float4` (`LDG.E.128`) coalescing
+    of `w_sc64` scales (`Issue #1001` Arm C). -/
+def q4Df2Ws4Guard1001 (baseByteAddr cols64 c0_64 slice64 : Nat) : Prop :=
+  0 < slice64 ∧
+  slice64 % 4 = 0 ∧
+  cols64 % 4 = 0 ∧
+  c0_64 % 4 = 0 ∧
+  baseByteAddr % 16 = 0
+
+/-- 4-element `float4` scale vector fetch at 4-aligned group base `(g / 4) * 4`, selecting
+    component `g % 4` (`0 -> .x, 1 -> .y, 2 -> .z, 3 -> .w`, `#1001` Arm C). -/
+def q4Df2Ws4Extract1001 {α : Type} (ws : Nat → α) (rowBase g : Nat) : α :=
+  let base := (g / 4) * 4
+  match g % 4 with
+  | 0 => ws (rowBase + base)
+  | 1 => ws (rowBase + (base + 1))
+  | 2 => ws (rowBase + (base + 2))
+  | _ => ws (rowBase + (base + 3))
+
+/-- **Theorem 17a (`q4_df2_ws4_lane_group_aligned_and_in_bounds_1001`, Issue #1001)**:
+    Under `q4Df2Ws4Guard1001`, every 4-aligned group `ng < slice64` (`ng % 4 = 0`) and every
+    row `lane < 16` issues a `16`-byte-aligned `float4` load whose 4 scalar lanes
+    `ng, ng + 1, ng + 2, ng + 3` all lie strictly inside `[0, slice64)` (and inside `[0, cols64)`
+    whenever `c0_64 + slice64 ≤ cols64`). -/
+theorem q4_df2_ws4_lane_group_aligned_and_in_bounds_1001
+    (baseByteAddr cols64 c0_64 slice64 lane ng : Nat)
+    (hGuard : q4Df2Ws4Guard1001 baseByteAddr cols64 c0_64 slice64)
+    (hSliceLe : c0_64 + slice64 ≤ cols64)
+    (hNgLt : ng < slice64)
+    (hNgMod : ng % 4 = 0) :
+    (baseByteAddr + (lane * cols64 + ng) * 4) % 16 = 0 ∧
+    ng + 3 < slice64 ∧
+    c0_64 + (ng + 3) < cols64 := by
+  rcases hGuard with ⟨_hPos, hS4, hC4, _hC0, hBase⟩
+  have hMul4 : (lane * cols64) % 4 = 0 := by
+    rw [Nat.mul_mod, hC4]
+    simp
+  refine ⟨?_, ?_, ?_⟩
+  · omega
+  · omega
+  · omega
+
+/-- **Theorem 17b (`q4_df2_ws4_extract_equiv_scalar_1001`, Issue #1001)**:
+    For every group index `g`, extracting lane `g % 4` from the `float4` loaded at `(g / 4) * 4`
+    returns the bit-identical scale `ws (rowBase + g)` as scalar loading (`0-ULP`). -/
+theorem q4_df2_ws4_extract_equiv_scalar_1001
+    {α : Type} (ws : Nat → α) (rowBase g : Nat) :
+    q4Df2Ws4Extract1001 ws rowBase g = ws (rowBase + g) := by
+  unfold q4Df2Ws4Extract1001
+  dsimp only
+  have hMod : g % 4 = 0 ∨ g % 4 = 1 ∨ g % 4 = 2 ∨ g % 4 = 3 := by omega
+  rcases hMod with h0 | h1 | h2 | h3
+  · simp only [h0]; congr 1; omega
+  · simp only [h1]; congr 1; omega
+  · simp only [h2]; congr 1; omega
+  · simp only [h3]; congr 1; omega
+
+/-- **Theorem 17c (`q4_df2_w_lane_xor_bijection_1001`, Issue #1001)**:
+    For completeness of the `#1001` Arm B static model, `c4 = h + 2 * (j ^ ((r / 2) % 2))`
+    is a bijection on `0..3` for every row `r` (pairing `(h, j) ∈ {0, 1} × {0, 1}`). -/
+theorem q4_df2_w_lane_xor_bijection_1001 (r : Nat) :
+    ∀ c4 < 4, ∃ h < 2, ∃ j < 2,
+      h + 2 * (j ^^^ ((r / 2) % 2)) = c4 ∧
+      ∀ h' < 2, ∀ j' < 2, h' + 2 * (j' ^^^ ((r / 2) % 2)) = c4 → h' = h ∧ j' = j := by
+  have hBit : (r / 2) % 2 = 0 ∨ (r / 2) % 2 = 1 := by omega
+  rcases hBit with hb | hb <;> rw [hb] <;> decide
+
 end LeanSonic.Proofs.Qwen4Dflash2Qsa
