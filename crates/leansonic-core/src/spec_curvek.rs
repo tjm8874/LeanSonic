@@ -584,26 +584,43 @@ impl SuffixDrafter {
         Vec::new()
     }
 
-    /// Context copy for a neural drafter's round (`#177`).
+    /// Context copy for a neural drafter's round (`#177`, `#999`).
+    ///
+    /// Reverse scan bounds (`min_match <= end < n`) and cyclic output-reuse indexing
+    /// (`i - (n - end) < i`) are driven by Lean 4 `LowRustIR` (`suffix_rev_end_in_bounds_999`,
+    /// `suffix_cyclic_out_idx_strictly_lt_999`).
     pub fn copy_run(history: &[u32], next_tok: u32, min_match: usize, max_k: usize) -> Vec<u32> {
+        use crate::generated_low_ir::{
+            suffix_cyclic_out_idx_999_ir, suffix_emit_step_continue_999_ir,
+            suffix_reuse_from_history_999_ir, suffix_rev_end_continue_999_ir,
+        };
         let n = history.len() + 1;
         if min_match == 0 || max_k == 0 || n <= min_match {
             return Vec::new();
         }
         let at = |i: usize| if i + 1 == n { next_tok } else { history[i] };
-        for end in (min_match..n).rev() {
+        let mut end = n - 1;
+        while suffix_rev_end_continue_999_ir(end as u64, min_match as u64) {
             if (1..=min_match).all(|j| at(end - j) == at(n - j)) {
                 let mut out = Vec::with_capacity(max_k);
-                for i in 0..max_k {
-                    let t = if end + i < n {
+                let mut i = 0usize;
+                while suffix_emit_step_continue_999_ir(i as u64, max_k as u64) {
+                    let t = if suffix_reuse_from_history_999_ir(end as u64, i as u64, n as u64) {
                         at(end + i)
                     } else {
-                        out[i - (n - end)]
+                        let out_idx =
+                            suffix_cyclic_out_idx_999_ir(end as u64, i as u64, n as u64) as usize;
+                        out[out_idx]
                     };
                     out.push(t);
+                    i += 1;
                 }
                 return out;
             }
+            if end == min_match {
+                break;
+            }
+            end -= 1;
         }
         Vec::new()
     }
@@ -769,37 +786,57 @@ impl SuffixDrafter {
         ) as usize
     }
 
-    /// Zero-allocation long-context N-gram suffix drafter (`[8, 6, 4]` full history + `[3, 2]` trailing `4096`).
+    /// Zero-allocation long-context N-gram suffix drafter (`[8, 6, 4]` full history + `3`-gram
+    /// trailing `4096` + `2`-gram trailing `2048`; `#999`).
+    ///
+    /// All gram schedules, window lower bounds (`suffix_window_min_end_bounds_999`), reverse scan
+    /// guards (`suffix_rev_end_in_bounds_999`), and cyclic output-reuse indices
+    /// (`suffix_cyclic_out_idx_strictly_lt_999`) are generated from Lean 4 `LowRustIR`.
     pub fn draft_long_context(history: &[u32], next_tok: u32, max_k: usize) -> Vec<u32> {
+        use crate::generated_low_ir::{
+            draft_long_ctx_gram_999_ir, draft_long_ctx_win_999_ir, suffix_cyclic_out_idx_999_ir,
+            suffix_emit_step_continue_999_ir, suffix_gram_loop_continue_999_ir,
+            suffix_reuse_from_history_999_ir, suffix_rev_end_continue_999_ir,
+            suffix_window_min_end_999_ir,
+        };
         let n = history.len() + 1;
         if max_k == 0 || n < 5 {
             return Vec::new();
         }
         let at = |i: usize| if i + 1 == n { next_tok } else { history[i] };
-        for &(gram, win) in &[
-            (8usize, usize::MAX),
-            (6, usize::MAX),
-            (4, usize::MAX),
-            (3, 4096),
-            (2, 2048),
-        ] {
+        let mut g_idx = 0u64;
+        while suffix_gram_loop_continue_999_ir(g_idx) {
+            let gram = draft_long_ctx_gram_999_ir(g_idx) as usize;
+            let win = draft_long_ctx_win_999_ir(g_idx);
+            g_idx += 1;
             if n <= gram {
                 continue;
             }
-            let min_end = n.saturating_sub(1).saturating_sub(win).max(gram);
-            for end in (min_end..n).rev() {
+            let min_end = suffix_window_min_end_999_ir(n as u64, gram as u64, win) as usize;
+            let mut end = n - 1;
+            while suffix_rev_end_continue_999_ir(end as u64, min_end as u64) {
                 if (1..=gram).all(|j| at(end - j) == at(n - j)) {
                     let mut out = Vec::with_capacity(max_k);
-                    for i in 0..max_k {
-                        let t = if end + i < n {
+                    let mut i = 0usize;
+                    while suffix_emit_step_continue_999_ir(i as u64, max_k as u64) {
+                        let t = if suffix_reuse_from_history_999_ir(end as u64, i as u64, n as u64)
+                        {
                             at(end + i)
                         } else {
-                            out[i - (n - end)]
+                            let out_idx =
+                                suffix_cyclic_out_idx_999_ir(end as u64, i as u64, n as u64)
+                                    as usize;
+                            out[out_idx]
                         };
                         out.push(t);
+                        i += 1;
                     }
                     return out;
                 }
+                if end == min_end {
+                    break;
+                }
+                end -= 1;
             }
         }
         Vec::new()
@@ -1514,5 +1551,121 @@ mod tests {
         assert!(bank.get(5).is_none(), "slot 5 must be cleared after reset");
         let c0 = bank.get(0).expect("slot 0 cursor must remain intact");
         assert_eq!((c0.src_pos, c0.match_len, c0.anchored_n), (10, 12, 40));
+    }
+
+    #[test]
+    fn copy_run_lean_ssot_cyclic_and_mutants_999() {
+        use crate::generated_low_ir::{
+            suffix_cyclic_out_idx_999_ir, suffix_reuse_from_history_999_ir,
+            suffix_window_min_end_999_ir,
+        };
+
+        // Period-1 cyclic wraparound: history = [7, 7], next = 7 => match at end=2 (n=3),
+        // n - end = 1 => every continuation token wraps out[i - 1] = 7.
+        assert_eq!(SuffixDrafter::copy_run(&[7, 7], 7, 2, 6), vec![7; 6]);
+
+        // Period-2 cyclic wraparound: history = [10, 20, 10], next = 20 => n=4, match at end=2,
+        // n - end = 2 => continues [10, 20, 10, 20, 10, 20].
+        assert_eq!(
+            SuffixDrafter::copy_run(&[10, 20, 10], 20, 2, 6),
+            vec![10, 20, 10, 20, 10, 20]
+        );
+
+        // Full-history match beyond 2048 tokens (Issue #999 reproduction):
+        // L=2050 and L=2051 both find [1, 2] at index 0 -> returns [3, 8, 8].
+        for &len in &[2050usize, 2051usize] {
+            let mut h = vec![8u32; len];
+            h[0] = 1;
+            h[1] = 2;
+            h[2] = 3;
+            h[len - 1] = 1;
+            assert_eq!(SuffixDrafter::copy_run(&h, 2, 2, 3), vec![3, 8, 8]);
+        }
+
+        // Mutant-killing check: shifting cyclic reuse index by ±1 breaks period-2 sequence!
+        let end = 2u64;
+        let n = 4u64;
+        assert!(suffix_reuse_from_history_999_ir(end, 1, n));
+        assert!(!suffix_reuse_from_history_999_ir(end, 2, n));
+        assert_eq!(suffix_cyclic_out_idx_999_ir(end, 2, n), 0);
+        assert_eq!(suffix_cyclic_out_idx_999_ir(end, 3, n), 1);
+        assert_ne!(suffix_cyclic_out_idx_999_ir(end, 3, n), 0); // -1 mutant killed
+        assert_ne!(suffix_cyclic_out_idx_999_ir(end, 3, n), 2); // +1 mutant killed
+        assert_eq!(suffix_window_min_end_999_ir(4, 2, u64::MAX), 2);
+    }
+
+    #[test]
+    fn draft_long_context_lean_ssot_window_cyclic_and_mutants_999() {
+        use crate::generated_low_ir::{
+            draft_long_ctx_gram_999_ir, draft_long_ctx_win_999_ir, suffix_window_min_end_999_ir,
+        };
+
+        // 1. Exact 2-gram trailing-2048 window boundary from Issue #999:
+        //    L=2050 (n=2051): min_end = max(2, 2050 - 2048) = 2 -> matches [1,2] -> [3,8,8].
+        //    L=2051 (n=2052): min_end = max(2, 2051 - 2048) = 3 -> [1,2] out of window -> [].
+        let mut h_in = vec![8u32; 2050];
+        h_in[0] = 1;
+        h_in[1] = 2;
+        h_in[2] = 3;
+        h_in[2049] = 1;
+        assert_eq!(
+            SuffixDrafter::draft_long_context(&h_in, 2, 3),
+            vec![3, 8, 8]
+        );
+        let mut h_out = vec![8u32; 2051];
+        h_out[0] = 1;
+        h_out[1] = 2;
+        h_out[2] = 3;
+        h_out[2050] = 1;
+        assert_eq!(
+            SuffixDrafter::draft_long_context(&h_out, 2, 3),
+            Vec::<u32>::new()
+        );
+
+        // 2. Exact 3-gram trailing-4096 window boundary:
+        //    L=4099 (n=4100): min_end = max(3, 4099 - 4096) = 3 -> matches [1,2,3] -> [4,9,9].
+        //    L=4100 (n=4101): min_end = max(3, 4100 - 4096) = 4 -> [1,2,3] out of window -> [].
+        let mut h3_in = vec![9u32; 4099];
+        h3_in[0] = 1;
+        h3_in[1] = 2;
+        h3_in[2] = 3;
+        h3_in[3] = 4;
+        h3_in[4097] = 1;
+        h3_in[4098] = 2;
+        assert_eq!(
+            SuffixDrafter::draft_long_context(&h3_in, 3, 3),
+            vec![4, 9, 9]
+        );
+        let mut h3_out = vec![9u32; 4100];
+        h3_out[0] = 1;
+        h3_out[1] = 2;
+        h3_out[2] = 3;
+        h3_out[3] = 4;
+        h3_out[4098] = 1;
+        h3_out[4099] = 2;
+        assert_eq!(
+            SuffixDrafter::draft_long_context(&h3_out, 3, 3),
+            Vec::<u32>::new()
+        );
+
+        // 3. Period-1 and period-2 cyclic wraparound inside `draft_long_context` (n >= 5)
+        assert_eq!(
+            SuffixDrafter::draft_long_context(&[5, 5, 5, 5], 5, 5),
+            vec![5; 5]
+        );
+        assert_eq!(
+            SuffixDrafter::draft_long_context(&[99, 10, 20, 10], 20, 6),
+            vec![10, 20, 10, 20, 10, 20]
+        );
+
+        // 4. Mutant-killing schedule & min_end boundary assertions
+        assert_eq!(draft_long_ctx_gram_999_ir(3), 3);
+        assert_eq!(draft_long_ctx_win_999_ir(3), 4096);
+        assert_eq!(draft_long_ctx_gram_999_ir(4), 2);
+        assert_eq!(draft_long_ctx_win_999_ir(4), 2048);
+        assert_eq!(suffix_window_min_end_999_ir(2051, 2, 2048), 2);
+        assert_eq!(suffix_window_min_end_999_ir(2052, 2, 2048), 3);
+        assert_ne!(suffix_window_min_end_999_ir(2051, 2, 2048), 3); // +1 min_end mutant killed
+        assert_ne!(suffix_window_min_end_999_ir(2052, 2, 2048), 2); // -1 min_end mutant killed
     }
 }
