@@ -888,3 +888,83 @@ pub const fn sampling_prefilter_needs_recompute_1013_ir(dropped_tail: u64, top_p
 pub const fn sampling_positive_finite_f64_bits_1013_ir(bits: u64, max_finite_bits: u64) -> bool {
     (((0u64) < (bits)) && ((bits) <= (max_finite_bits)))
 }
+
+/// Exact #1020 recompute guard: handles both top_p < 1 boundary and top_p = 1 full positive retention.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_prefilter_needs_recompute_1020_ir(dropped_tail: u64, top_p_active: u64, lower_cum_bits: u64, top_p_bits: u64) -> bool {
+    (((0u64) < (dropped_tail)) && (((top_p_active) == (0u64)) || ((lower_cum_bits) < (top_p_bits))))
+}
+
+/// Exact #1020 guard triggering common-integer-unit dyadic nucleus comparison whenever f64 rounding straddles top_p.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_nucleus_band_uncertain_1020_ir(keep_count: u64, prev_high_bits: u64, cur_low_bits: u64, top_p_bits: u64, cands_len: u64) -> bool {
+    ((((1u64) < (keep_count)) && ((top_p_bits) <= (prev_high_bits))) || (((keep_count) < (cands_len)) && ((cur_low_bits) < (top_p_bits))))
+}
+
+/// Exact #1020 initial force_all flag (1 when top_p=1 and top_k=0 so all positive weights are kept in one pass).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_initial_force_all_1020_ir(top_p_bits: u64, one_bits: u64, top_k: u64) -> u64 {
+    (if ((top_p_bits) < (one_bits)) { 0u64 } else { (if ((top_k) == (0u64)) { 1u64 } else { 0u64 }) })
+}
+
+/// Exact #1021 guard: true iff current tree node has at least one child.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tree_has_children_1021_ir(children_len: u64) -> bool {
+    ((0u64) < (children_len))
+}
+
+/// Exact #1021 guard: true iff candidate token equals target/draft token.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tree_child_token_matches_1021_ir(child_tok: u64, target_tok: u64) -> bool {
+    ((child_tok) == (target_tok))
+}
+
+/// Exact #1021 bit-ordered non-negative f64 sibling acceptance guard (`u_acc < p_d`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tree_stochastic_accept_1021_ir(u_bits: u64, p_bits: u64) -> bool {
+    ((u_bits) < (p_bits))
+}
+
+/// Exact #1021 guard: true iff a child sibling slot was accepted.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tree_step_accepted_1021_ir(accepted_slot_plus1: u64) -> bool {
+    ((0u64) < (accepted_slot_plus1))
+}
+
+/// Exact #1021 accepted child slot index (`accepted_slot_plus1 - 1`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tree_step_child_slot_1021_ir(accepted_slot_plus1: u64) -> u64 {
+    (accepted_slot_plus1).saturating_sub(1u64)
+}
+
+/// Exact #1021 next tree cursor node transition (advances to accepted hit_child).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tree_step_next_node_1021_ir(cur_node: u64, hit_child: u64, accepted_slot_plus1: u64) -> u64 {
+    (if ((0u64) < (accepted_slot_plus1)) { hit_child } else { cur_node })
+}
+
+/// Exact #1021 accepted draft counter transition.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tree_step_next_drafts_1021_ir(accepted_drafts: u64, accepted_slot_plus1: u64) -> u64 {
+    (if ((0u64) < (accepted_slot_plus1)) { (accepted_drafts).saturating_add(1u64) } else { accepted_drafts })
+}

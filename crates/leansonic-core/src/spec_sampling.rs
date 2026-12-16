@@ -62,6 +62,111 @@ pub fn counter_uniform_f64(seed: u64, step: u64, subkey: u64) -> f64 {
     (mantissa as f64) * (1.0 / ((1u64 << 53) as f64))
 }
 
+/// Exact common-integer-unit dyadic nucleus (`top_p`) keep count (`#1020`).
+///
+/// Every positive finite `f64` weight `w_i = m_i * 2^{e_i}` (`<= 1.0`, `e_i ∈ [-1074, -52]`)
+/// is scaled losslessly into common integer units `2^{min_e}` in a stack-allocated 1,280-bit
+/// accumulator (`[u64; 20]`, zero heap allocations), matching Lean's `nucleusKeepCount` with
+/// zero floating-point absorption or rounding error.
+fn exact_dyadic_nucleus_keep_count_1020(cands: &[(u32, f64)], top_p: f64) -> usize {
+    let limbs = 20usize;
+    let decompose = |x: f64| -> (u64, i32) {
+        let bits = x.to_bits();
+        let exp_bits = ((bits >> 52) & 0x7ff) as i32;
+        let is_norm = i32::from(exp_bits != 0);
+        let mant = ((is_norm as u64) << 52) | (bits & ((1u64 << 52) - 1));
+        let exp = exp_bits * is_norm - 1074 - is_norm;
+        (mant, exp)
+    };
+    let add_shifted = |acc: &mut [u64; 20], val: u64, shift: usize| {
+        let word = shift >> 6;
+        let bit = shift & 63;
+        let lo = val << bit;
+        let hi = val.checked_shr((64 - bit) as u32).unwrap_or(0);
+        let mut carry = lo as u128;
+        let mut idx = word;
+        while crate::generated_low_ir::sampling_index_continue_995_ir(idx as u64, limbs as u64) {
+            let add_hi = if crate::generated_low_ir::tree_child_token_matches_1021_ir(
+                idx as u64,
+                (word + 1) as u64,
+            ) {
+                hi as u128
+            } else {
+                0u128
+            };
+            let s = (acc[idx] as u128) + carry + add_hi;
+            acc[idx] = s as u64;
+            carry = s >> 64;
+            idx += 1;
+        }
+    };
+
+    let mut min_exp = i32::MAX;
+    let mut i = 0usize;
+    while crate::generated_low_ir::sampling_index_continue_995_ir(i as u64, cands.len() as u64) {
+        let (_, e) = decompose(cands[i].1);
+        min_exp = min_exp.min(e);
+        i += 1;
+    }
+
+    let mut total = [0u64; 20];
+    let mut j = 0usize;
+    while crate::generated_low_ir::sampling_index_continue_995_ir(j as u64, cands.len() as u64) {
+        let (m, e) = decompose(cands[j].1);
+        add_shifted(&mut total, m, (e - min_exp) as usize);
+        j += 1;
+    }
+
+    let (p_m_raw, p_e_raw) = decompose(top_p);
+    let tz = p_m_raw.trailing_zeros();
+    let p_m = p_m_raw >> tz;
+    let p_e = p_e_raw + (tz as i32);
+    let denom_shift = (-p_e).max(0) as usize;
+    let num_shift = p_e.max(0) as usize;
+
+    // target = total * p_m * 2^{num_shift}
+    let mut target = [0u64; 20];
+    let mut carry = 0u128;
+    let mut li = 0usize;
+    while crate::generated_low_ir::sampling_index_continue_995_ir(li as u64, limbs as u64) {
+        let prod = (total[li] as u128) * (p_m as u128) + carry;
+        target[li] = prod as u64;
+        carry = prod >> 64;
+        li += 1;
+    }
+    if crate::generated_low_ir::tree_has_children_1021_ir(num_shift as u64) {
+        let mut shifted = [0u64; 20];
+        let mut si = 0usize;
+        while crate::generated_low_ir::sampling_index_continue_995_ir(si as u64, limbs as u64) {
+            add_shifted(&mut shifted, target[si], si * 64 + num_shift);
+            si += 1;
+        }
+        target = shifted;
+    }
+
+    let mut lhs = [0u64; 20];
+    let mut k = 0usize;
+    while crate::generated_low_ir::sampling_index_continue_995_ir(k as u64, cands.len() as u64) {
+        let (m, e) = decompose(cands[k].1);
+        add_shifted(&mut lhs, m, (e - min_exp) as usize + denom_shift);
+        k += 1;
+        // Exact lexicographical limb comparison `lhs >= target`
+        let mut ge = true;
+        let mut ci = limbs;
+        while crate::generated_low_ir::tree_has_children_1021_ir(ci as u64) {
+            ci -= 1;
+            if !crate::generated_low_ir::tree_child_token_matches_1021_ir(lhs[ci], target[ci]) {
+                ge = crate::generated_low_ir::sampling_nucleus_stop_1013_ir(lhs[ci], target[ci]);
+                break;
+            }
+        }
+        if crate::generated_low_ir::tree_has_children_1021_ir(u64::from(ge)) {
+            return k;
+        }
+    }
+    cands.len().max(1)
+}
+
 /// Computes the exact temperature-scaled, `top_k` & `top_p` truncated probability distribution
 /// over `logits`, returned as normalized `(token_id, prob)` pairs sorted by descending probability.
 ///
@@ -108,7 +213,12 @@ pub fn truncated_distribution(logits: &[f32], cfg: SamplingConfig) -> Vec<(u32, 
     let cutoff_ord = cutoff_bits ^ ((((cutoff_bits as i64) >> 63) as u64) | (1u64 << 63));
     let top_p = (cfg.top_p as f64).clamp(1e-6, 1.0);
     let top_p_bits = top_p.to_bits();
-    let mut force_all = 0u64;
+    let one_bits = 1.0_f64.to_bits();
+    let mut force_all = crate::generated_low_ir::sampling_initial_force_all_1020_ir(
+        top_p_bits,
+        one_bits,
+        cfg.top_k as u64,
+    );
     let mut cands: Vec<(u32, f64)> = Vec::with_capacity(256);
 
     while crate::generated_low_ir::sampling_index_continue_995_ir(force_all, 2) {
@@ -156,7 +266,26 @@ pub fn truncated_distribution(logits: &[f32], cfg: SamplingConfig) -> Vec<(u32, 
             cands.truncate(cfg.top_k);
         }
 
-        let sum_all: f64 = cands.iter().map(|&(_, w)| w).sum();
+        // Ascending Neumaier summation prevents small tail weights from being absorbed (#1020).
+        let mut sum_acc = 0.0f64;
+        let mut sum_comp = 0.0f64;
+        let mut si = cands.len();
+        while crate::generated_low_ir::tree_has_children_1021_ir(si as u64) {
+            si -= 1;
+            let w = cands[si].1;
+            let t = sum_acc + w;
+            let diff = if crate::generated_low_ir::sampling_nucleus_stop_1013_ir(
+                sum_acc.to_bits(),
+                w.to_bits(),
+            ) {
+                (sum_acc - t) + w
+            } else {
+                (w - t) + sum_acc
+            };
+            sum_comp += diff;
+            sum_acc = t;
+        }
+        let sum_all = sum_acc + sum_comp;
         if !crate::generated_low_ir::sampling_positive_finite_f64_bits_1013_ir(
             sum_all.to_bits(),
             f64::MAX.to_bits(),
@@ -164,15 +293,26 @@ pub fn truncated_distribution(logits: &[f32], cfg: SamplingConfig) -> Vec<(u32, 
             return vec![(cands[0].0, 1.0)];
         }
 
+        let dropped_tail = crate::generated_low_ir::sampling_prefilter_tail_count_1013_ir(
+            cfg.top_k as u64,
+            pre_topk_len,
+            dropped_finite,
+        );
+        let top_p_active =
+            crate::generated_low_ir::sampling_nucleus_active_1013_ir(top_p_bits, one_bits);
+
         // Apply nucleus `top_p` truncation (always keeping at least the top-1 token) and
-        // check the Lean-certified tail-exclusion mass bound (`#1013`).
-        if crate::generated_low_ir::sampling_nucleus_active_1013_ir(top_p_bits, 1.0_f64.to_bits()) {
-            let mut prefix_mass = 0.0;
+        // check both the Lean-certified tail-exclusion bound (#1013) and rounding-band
+        // uncertainty (#1020 -> exact common-integer-unit dyadic fallback).
+        if crate::generated_low_ir::sampling_nucleus_active_1013_ir(top_p_bits, one_bits) {
+            let mut prefix_mass = 0.0f64;
+            let mut prev_prefix = 0.0f64;
             let mut keep = 0usize;
             while crate::generated_low_ir::sampling_index_continue_995_ir(
                 keep as u64,
                 cands.len() as u64,
             ) {
+                prev_prefix = prefix_mass;
                 prefix_mass += cands[keep].1;
                 keep += 1;
                 let cum = prefix_mass / sum_all;
@@ -181,29 +321,66 @@ pub fn truncated_distribution(logits: &[f32], cfg: SamplingConfig) -> Vec<(u32, 
                     break;
                 }
             }
-            let dropped_tail = crate::generated_low_ir::sampling_prefilter_tail_count_1013_ir(
-                cfg.top_k as u64,
-                pre_topk_len,
-                dropped_finite,
-            );
+            let err_rad = ((cands.len() as f64) * 4.0 + 16.0) * f64::EPSILON * sum_all;
+            let sum_lo = (sum_all - err_rad).max(f64::MIN_POSITIVE);
+            let sum_hi = sum_all + err_rad;
             let tail_upper_safe = (dropped_tail as f64) * (-20.0_f64).exp() * (1.0 + 1e-12)
                 + 64.0 * f64::EPSILON * sum_all;
-            let lower_cum = prefix_mass / (sum_all + tail_upper_safe);
-            if crate::generated_low_ir::sampling_prefilter_needs_recompute_1013_ir(
+            let lower_cum = (prefix_mass - err_rad).max(0.0) / (sum_hi + tail_upper_safe);
+            if crate::generated_low_ir::sampling_prefilter_needs_recompute_1020_ir(
                 dropped_tail,
-                1,
+                u64::from(top_p_active),
                 lower_cum.to_bits(),
                 top_p_bits,
             ) {
                 force_all = 1;
                 continue;
             }
-            cands.truncate(keep.max(1));
+            let prev_high = ((prev_prefix + err_rad) / sum_lo).min(1.0);
+            let cur_low = (prefix_mass - err_rad).max(0.0) / sum_hi;
+            let exact_keep = if crate::generated_low_ir::sampling_nucleus_band_uncertain_1020_ir(
+                keep as u64,
+                prev_high.to_bits(),
+                cur_low.to_bits(),
+                top_p_bits,
+                cands.len() as u64,
+            ) {
+                exact_dyadic_nucleus_keep_count_1020(&cands, top_p)
+            } else {
+                keep.max(1)
+            };
+            cands.truncate(exact_keep.max(1));
+        } else if crate::generated_low_ir::sampling_prefilter_needs_recompute_1020_ir(
+            dropped_tail,
+            0,
+            0,
+            top_p_bits,
+        ) {
+            force_all = 1;
+            continue;
         }
         break;
     }
 
-    let sum_kept: f64 = cands.iter().map(|&(_, w)| w).sum();
+    let mut sum_kept_acc = 0.0f64;
+    let mut sum_kept_comp = 0.0f64;
+    let mut ki = cands.len();
+    while crate::generated_low_ir::tree_has_children_1021_ir(ki as u64) {
+        ki -= 1;
+        let w = cands[ki].1;
+        let t = sum_kept_acc + w;
+        let diff = if crate::generated_low_ir::sampling_nucleus_stop_1013_ir(
+            sum_kept_acc.to_bits(),
+            w.to_bits(),
+        ) {
+            (sum_kept_acc - t) + w
+        } else {
+            (w - t) + sum_kept_acc
+        };
+        sum_kept_comp += diff;
+        sum_kept_acc = t;
+    }
+    let sum_kept = sum_kept_acc + sum_kept_comp;
     let inv_sum = 1.0 / sum_kept;
     let mut k = 0usize;
     while crate::generated_low_ir::sampling_index_continue_995_ir(k as u64, cands.len() as u64) {
@@ -777,7 +954,7 @@ pub fn verify_exact_tree_traversal(
         let target_dist = truncated_distribution(target_logits_per_node[cur_node], cfg);
         let children = tree.children_of(cur_node);
 
-        if children.is_empty() {
+        if !crate::generated_low_ir::tree_has_children_1021_ir(children.len() as u64) {
             // Reached a verified leaf: emit exact bonus token from target distribution.
             let u = counter_uniform_f64(cfg.seed, step_seed, subkey);
             let (bonus, _) = sample_from_sparse(&target_dist, u);
@@ -789,15 +966,40 @@ pub fn verify_exact_tree_traversal(
             };
         }
 
-        if cfg.is_greedy() {
+        if crate::generated_low_ir::sampling_is_greedy_bits_1008_ir(
+            u64::from(cfg.temperature.is_finite()),
+            u64::from(cfg.temperature > 0.0),
+        ) {
             let target_tok = target_dist[0].0;
-            if let Some(&hit_child) = children
-                .iter()
-                .find(|&&c| tree.nodes[c].token == target_tok)
-            {
-                emitted.push(target_tok);
-                accepted_drafts += 1;
-                cur_node = hit_child;
+            let mut greedy_slot_plus1 = 0u64;
+            let mut gi = 0usize;
+            while crate::generated_low_ir::sampling_index_continue_995_ir(
+                gi as u64,
+                children.len() as u64,
+            ) {
+                if crate::generated_low_ir::tree_child_token_matches_1021_ir(
+                    tree.nodes[children[gi]].token as u64,
+                    target_tok as u64,
+                ) {
+                    greedy_slot_plus1 = (gi + 1) as u64;
+                    break;
+                }
+                gi += 1;
+            }
+            if crate::generated_low_ir::tree_step_accepted_1021_ir(greedy_slot_plus1) {
+                let slot = crate::generated_low_ir::tree_step_child_slot_1021_ir(greedy_slot_plus1)
+                    as usize;
+                let hit_child = children[slot];
+                emitted.push(tree.nodes[hit_child].token);
+                accepted_drafts = crate::generated_low_ir::tree_step_next_drafts_1021_ir(
+                    accepted_drafts as u64,
+                    greedy_slot_plus1,
+                ) as usize;
+                cur_node = crate::generated_low_ir::tree_step_next_node_1021_ir(
+                    cur_node as u64,
+                    hit_child as u64,
+                    greedy_slot_plus1,
+                ) as usize;
                 continue;
             }
             emitted.push(target_tok);
@@ -813,7 +1015,7 @@ pub fn verify_exact_tree_traversal(
         // `X != d_tok` (zero `p_rem(d_tok)` and renormalize). By the chain rule of conditional
         // probability, `P(emit = t) = p(t)` identically for every token `t` (0.00% distortion).
         let mut p_rem = target_dist;
-        let mut accepted_child: Option<usize> = None;
+        let mut accepted_slot_plus1 = 0u64;
         let mut ci = 0usize;
         while crate::generated_low_ir::sampling_index_continue_995_ir(
             ci as u64,
@@ -824,8 +1026,11 @@ pub fn verify_exact_tree_traversal(
             let p_d = sparse_prob(&p_rem, d_tok).clamp(0.0, 1.0);
             let u_acc = counter_uniform_f64(cfg.seed, step_seed, subkey);
             subkey += 1;
-            if u_acc < p_d {
-                accepted_child = Some(child_idx);
+            if crate::generated_low_ir::tree_stochastic_accept_1021_ir(
+                u_acc.to_bits(),
+                p_d.to_bits(),
+            ) {
+                accepted_slot_plus1 = (ci + 1) as u64;
                 break;
             }
             // Condition `p_rem` on `X != d_tok` and renormalize.
@@ -835,13 +1040,19 @@ pub fn verify_exact_tree_traversal(
                 pi as u64,
                 p_rem.len() as u64,
             ) {
-                if p_rem[pi].0 == d_tok {
+                if crate::generated_low_ir::tree_child_token_matches_1021_ir(
+                    p_rem[pi].0 as u64,
+                    d_tok as u64,
+                ) {
                     p_rem[pi].1 = 0.0;
                 }
                 z += p_rem[pi].1;
                 pi += 1;
             }
-            if z > 0.0 {
+            if crate::generated_low_ir::sampling_positive_finite_f64_bits_1013_ir(
+                z.to_bits(),
+                f64::MAX.to_bits(),
+            ) {
                 let inv_z = 1.0 / z;
                 let mut ri = 0usize;
                 while crate::generated_low_ir::sampling_index_continue_995_ir(
@@ -855,10 +1066,20 @@ pub fn verify_exact_tree_traversal(
             ci += 1;
         }
 
-        if let Some(hit_child) = accepted_child {
+        if crate::generated_low_ir::tree_step_accepted_1021_ir(accepted_slot_plus1) {
+            let slot =
+                crate::generated_low_ir::tree_step_child_slot_1021_ir(accepted_slot_plus1) as usize;
+            let hit_child = children[slot];
             emitted.push(tree.nodes[hit_child].token);
-            accepted_drafts += 1;
-            cur_node = hit_child;
+            accepted_drafts = crate::generated_low_ir::tree_step_next_drafts_1021_ir(
+                accepted_drafts as u64,
+                accepted_slot_plus1,
+            ) as usize;
+            cur_node = crate::generated_low_ir::tree_step_next_node_1021_ir(
+                cur_node as u64,
+                hit_child as u64,
+                accepted_slot_plus1,
+            ) as usize;
         } else {
             let u_res = counter_uniform_f64(cfg.seed, step_seed, subkey);
             let (tok, _) = sample_from_sparse(&p_rem, u_res);
@@ -1799,8 +2020,65 @@ mod tests {
         assert!(!shortlist_q_slot_in_bounds_998_ir(0, 0));
     }
 
-    /// Independent full-candidate nucleus oracle (no -20*T pre-filtering) for Gate 3 `#1013`.
+    /// Independent exact-rational full-candidate nucleus oracle (no -20*T pre-filtering,
+    /// arbitrary-precision base-2^32 Vec summation independent of `[u64; 20]` runtime) for `#1013` / `#1020`.
     fn independent_full_nucleus_oracle(logits: &[f32], cfg: SamplingConfig) -> Vec<(u32, f64)> {
+        fn add_shl_u32(acc: &mut Vec<u32>, val: u64, shift: usize) {
+            let word = shift / 32;
+            let bit = shift % 32;
+            let v = (val as u128) << bit;
+            let need = word + 4;
+            if acc.len() < need {
+                acc.resize(need, 0);
+            }
+            let mut carry = v;
+            let mut i = word;
+            while carry > 0 {
+                if i >= acc.len() {
+                    acc.push(0);
+                }
+                let s = (acc[i] as u128) + (carry & 0xffff_ffff);
+                acc[i] = s as u32;
+                carry = (carry >> 32) + (s >> 32);
+                i += 1;
+            }
+        }
+        fn mul_u64_u32(a: &[u32], m: u64) -> Vec<u32> {
+            let mut out = Vec::with_capacity(a.len() + 2);
+            let mut carry = 0u128;
+            for &limb in a {
+                let p = (limb as u128) * (m as u128) + carry;
+                out.push(p as u32);
+                carry = p >> 32;
+            }
+            while carry > 0 {
+                out.push(carry as u32);
+                carry >>= 32;
+            }
+            out
+        }
+        fn ge_u32(a: &[u32], b: &[u32]) -> bool {
+            let n = a.len().max(b.len());
+            for i in (0..n).rev() {
+                let av = *a.get(i).unwrap_or(&0);
+                let bv = *b.get(i).unwrap_or(&0);
+                if av != bv {
+                    return av > bv;
+                }
+            }
+            true
+        }
+        fn f64_dyadic(x: f64) -> (u64, i32) {
+            let b = x.to_bits();
+            let e = ((b >> 52) & 0x7ff) as i32;
+            let f = b & ((1u64 << 52) - 1);
+            if e == 0 {
+                (f, -1074)
+            } else {
+                ((1u64 << 52) | f, e - 1075)
+            }
+        }
+
         let max_l = logits
             .iter()
             .copied()
@@ -1821,21 +2099,43 @@ mod tests {
         if cfg.top_k > 0 && cfg.top_k < cands.len() {
             cands.truncate(cfg.top_k);
         }
-        let sum_all: f64 = cands.iter().map(|&(_, w)| w).sum();
         let top_p = (cfg.top_p as f64).clamp(1e-6, 1.0);
-        if top_p < 1.0 {
-            let mut prefix = 0.0;
-            let mut keep = 0usize;
+        if top_p < 1.0 && !cands.is_empty() {
+            let min_e = cands.iter().map(|&(_, w)| f64_dyadic(w).1).min().unwrap();
+            let mut total = Vec::new();
             for &(_, w) in &cands {
-                prefix += w;
-                keep += 1;
-                if prefix / sum_all >= top_p {
+                let (m, e) = f64_dyadic(w);
+                add_shl_u32(&mut total, m, (e - min_e) as usize);
+            }
+            let (pm_raw, pe_raw) = f64_dyadic(top_p);
+            let tz = pm_raw.trailing_zeros();
+            let pm = pm_raw >> tz;
+            let pe = pe_raw + (tz as i32);
+            let denom_shift = (-pe).max(0) as usize;
+            let rhs = mul_u64_u32(&total, pm);
+            let mut lhs = Vec::new();
+            let mut keep = cands.len();
+            for (idx, &(_, w)) in cands.iter().enumerate() {
+                let (m, e) = f64_dyadic(w);
+                add_shl_u32(&mut lhs, m, (e - min_e) as usize + denom_shift);
+                if ge_u32(&lhs, &rhs) {
+                    keep = idx + 1;
                     break;
                 }
             }
             cands.truncate(keep.max(1));
         }
-        let sum_kept: f64 = cands.iter().map(|&(_, w)| w).sum();
+        let (mut sum_acc, mut sum_c) = (0.0f64, 0.0f64);
+        for &(_, w) in cands.iter().rev() {
+            let t = sum_acc + w;
+            sum_c += if sum_acc.abs() >= w.abs() {
+                (sum_acc - t) + w
+            } else {
+                (w - t) + sum_acc
+            };
+            sum_acc = t;
+        }
+        let sum_kept = sum_acc + sum_c;
         for (_, w) in &mut cands {
             *w /= sum_kept;
         }
@@ -1976,5 +2276,178 @@ mod tests {
             oracle_m21.len(),
             "always-prefilter mutant must fail parity against full oracle on [0, 0, -21]"
         );
+    }
+
+    #[test]
+    fn red_green_1020_exact_dyadic_sum_6_plus_1024_m36_and_top_p_one_248k_retention() {
+        // 1. Exact Issue #1020 Case A: 6 * 0.0 + 1024 * (-36.0), T=1, top_k=0, top_p=0.5.
+        //    Lean `nucleus_keep_count_1020_six_plus_1024_tail_eq_4` proves exact keep = 4.
+        let mut logits_a = vec![0.0f32; 6];
+        logits_a.extend(std::iter::repeat_n(-36.0f32, 1024));
+        let cfg_a = SamplingConfig {
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 0.5,
+            ..SamplingConfig::default()
+        };
+        let got_a = truncated_distribution(&logits_a, cfg_a);
+        let want_a = independent_full_nucleus_oracle(&logits_a, cfg_a);
+        assert_eq!(
+            got_a.len(),
+            4,
+            "exact dyadic nucleus must keep 4 candidates (matching Lean)"
+        );
+        assert_eq!(
+            want_a.len(),
+            4,
+            "independent exact oracle must keep 4 candidates"
+        );
+        assert_eq!(
+            got_a,
+            vec![(0, 0.25), (1, 0.25), (2, 0.25), (3, 0.25)],
+            "exact 4-way 0.25 distribution expected"
+        );
+        assert_eq!(got_a, want_a);
+
+        // Coupled verification over 10,000 steps (seed=42): IDs 0..=3 MUST all appear (~2500 each)
+        let mut counts = [0usize; 4];
+        for step in 0..10_000u64 {
+            let (acc, tok) =
+                coupled_draft_temp_verify_step(&logits_a, &logits_a, cfg_a, 1.0, 42, step);
+            assert!(acc);
+            assert!((tok as usize) < 4, "unexpected token {tok}");
+            counts[tok as usize] += 1;
+        }
+        for (id, &cnt) in counts.iter().enumerate() {
+            assert!(
+                cnt > 2200 && cnt < 2800,
+                "token {id} count {cnt} out of balanced 25% band (counts={counts:?})"
+            );
+        }
+
+        // 2. Exact Issue #1020 Case B: 0.0 + 248,319 * (-20.01f32), T=1, top_k=0, top_p=1.0.
+        //    All 248,320 positive post-top_k candidates must be retained with matching probabilities.
+        let mut logits_b = Vec::with_capacity(248_320);
+        logits_b.push(0.0f32);
+        logits_b.extend(std::iter::repeat_n(-20.01f32, 248_319));
+        let cfg_b = SamplingConfig {
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 1.0,
+            ..SamplingConfig::default()
+        };
+        let got_b = truncated_distribution(&logits_b, cfg_b);
+        let want_b = independent_full_nucleus_oracle(&logits_b, cfg_b);
+        assert_eq!(
+            got_b.len(),
+            248_320,
+            "top_p=1.0 must retain all 248,320 positive weights"
+        );
+        assert_eq!(got_b.len(), want_b.len());
+        assert_eq!(got_b[0].0, 0);
+        assert!((got_b[0].1 - want_b[0].1).abs() <= 1e-15);
+        assert_eq!(got_b[248_319].0, 248_319);
+        assert!((got_b[248_319].1 - want_b[248_319].1).abs() <= 1e-22);
+
+        // 3. top_p=1.0 with top_k=50 when prefilter keeps only 1 candidate -> recomputes and keeps 50
+        let mut logits_c = vec![0.0f32];
+        logits_c.extend(std::iter::repeat_n(-20.01f32, 100));
+        let cfg_c = SamplingConfig {
+            temperature: 1.0,
+            top_k: 50,
+            top_p: 1.0,
+            ..SamplingConfig::default()
+        };
+        let got_c = truncated_distribution(&logits_c, cfg_c);
+        let want_c = independent_full_nucleus_oracle(&logits_c, cfg_c);
+        assert_eq!(got_c.len(), 50);
+        assert_eq!(got_c.len(), want_c.len());
+        for (a, b) in got_c.iter().zip(want_c.iter()) {
+            assert_eq!(a.0, b.0);
+            assert!((a.1 - b.1).abs() <= 1e-15);
+        }
+    }
+
+    #[test]
+    fn red_green_1021_tree_traversal_accept_second_sibling_matches_lean_and_kills_children0_mutant()
+    {
+        use crate::generated_low_ir::{
+            tree_step_accepted_1021_ir, tree_step_child_slot_1021_ir,
+            tree_step_next_drafts_1021_ir, tree_step_next_node_1021_ir,
+        };
+
+        // Exact Issue #1021 witness:
+        // Root token 2, two depth-1 branches [(0, 0.5)] (node 1) and [(1, 0.5)] (node 2).
+        // Distinct target logits per node:
+        //   node 0 (root):  [0, 2, 0] -> top_k=1 selects token 1 (matches 2nd child, node 2!)
+        //   node 1 (child0): [2, 0, 0] -> top_k=1 selects token 0
+        //   node 2 (child1): [0, 0, 2] -> top_k=1 selects token 2
+        let b0 = [(0u32, 0.5)];
+        let b1 = [(1u32, 0.5)];
+        let tree = TailGraftedTree::build(
+            2,
+            &[&b0[..], &b1[..]],
+            &[],
+            TailGraftedTreeConfig {
+                root_width: 2,
+                branch_depth: 1,
+                tail_len: 0,
+                max_verify_batch: 3,
+            },
+        );
+        assert_eq!(tree.nodes.len(), 3);
+        let root_children = tree.children_of(0);
+        assert_eq!(root_children, &[1, 2]);
+        assert_eq!(tree.nodes[1].token, 0);
+        assert_eq!(tree.nodes[2].token, 1);
+
+        let l0 = [0.0f32, 2.0, 0.0];
+        let l1 = [2.0f32, 0.0, 0.0];
+        let l2 = [0.0f32, 0.0, 2.0];
+        let per_node: [&[f32]; 3] = [&l0, &l1, &l2];
+        let cfg = SamplingConfig {
+            temperature: 1.0,
+            top_k: 1,
+            top_p: 1.0,
+            seed: 42,
+        };
+        let res = verify_exact_tree_traversal(&tree, &per_node, cfg, 0);
+
+        // Matches Lean `treeVerifyStep_1021_second_sibling_witness`:
+        assert_eq!(res.emitted, vec![1, 2]);
+        assert_eq!(res.accepted_node_idx, 2);
+        assert_eq!(res.accepted_drafts, 1);
+
+        // Verify Lean LowRustIR transition binds emitted source == next cursor node (node 2, NOT children[0]=1)
+        let accepted_slot_plus1 = 2u64; // 2nd child (slot = 1)
+        assert!(tree_step_accepted_1021_ir(accepted_slot_plus1));
+        let slot = tree_step_child_slot_1021_ir(accepted_slot_plus1) as usize;
+        assert_eq!(slot, 1);
+        let hit_child = root_children[slot];
+        assert_eq!(hit_child, 2);
+        let next_node = tree_step_next_node_1021_ir(0, hit_child as u64, accepted_slot_plus1);
+        let next_drafts = tree_step_next_drafts_1021_ir(0, accepted_slot_plus1);
+        assert_eq!(next_node, 2);
+        assert_eq!(next_drafts, 1);
+
+        // Mutant detection: moving to `children[0]` (node 1) would emit `[1, 0]` & end at node 1 != res!
+        let mutant_node = root_children[0];
+        let mutant_bonus = truncated_distribution(per_node[mutant_node], cfg)[0].0;
+        let mutant_emitted = vec![tree.nodes[hit_child].token, mutant_bonus];
+        assert_eq!(mutant_emitted, vec![1, 0]);
+        assert_ne!(mutant_emitted, res.emitted);
+        assert_ne!(mutant_node, res.accepted_node_idx);
+
+        // Greedy parity check on the exact same tree & distinct child logits
+        let greedy_cfg = SamplingConfig {
+            temperature: 0.0,
+            top_k: 1,
+            top_p: 1.0,
+            seed: 42,
+        };
+        let greedy_res = verify_exact_tree_traversal(&tree, &per_node, greedy_cfg, 0);
+        assert_eq!(greedy_res.emitted, res.emitted);
+        assert_eq!(greedy_res.accepted_node_idx, res.accepted_node_idx);
+        assert_eq!(greedy_res.accepted_drafts, res.accepted_drafts);
     }
 }

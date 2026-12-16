@@ -1372,4 +1372,315 @@ theorem ir_sampling_topp_prefilter_1013_exact
       LeanSonic.Core.HardwareAxioms.u64MaxNat, LeanSonic.Core.LowRustIR.evalU64,
       LeanSonic.Core.LowRustIR.evalBool]
 
+-- ============================================================================
+-- Issue #1020: Exact Dyadic-Rational Nucleus Cutoff & `top_p = 1.0` Full Support
+-- ============================================================================
+
+/-- Updated #1020 prefilter recompute predicate: recompute when `droppedTail > 0` AND
+    either `top_p = 1.0` (`topPActive = 0`, all post-`top_k` positive weights must be retained)
+    or the tail-mass lower bound does not clear `top_p` (`lowerCumBits < topPBits`). -/
+def samplingPrefilterNeedsRecompute1020 (droppedTail topPActive lowerCumBits topPBits : Nat) : Bool :=
+  decide (0 < droppedTail) && (decide (topPActive = 0) || decide (lowerCumBits < topPBits))
+
+def irSamplingPrefilterNeedsRecompute1020Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .and (.lt (.lit 0) (.var "dropped_tail"))
+       (.or (.eq (.var "top_p_active") (.lit 0)) (.lt (.var "lower_cum_bits") (.var "top_p_bits")))
+
+def irSamplingPrefilterNeedsRecompute1020Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "sampling_prefilter_needs_recompute_1020_ir"
+    doc := "Exact #1020 recompute guard: handles both top_p < 1 boundary and top_p = 1 full positive retention."
+    params := [("dropped_tail", .u64), ("top_p_active", .u64), ("lower_cum_bits", .u64), ("top_p_bits", .u64)]
+    body := .retBool irSamplingPrefilterNeedsRecompute1020Expr }
+
+/-- Exact #1020 rounding-band straddle guard: returns true iff `[lowBits, highBits]` cannot
+    certify both `prevHighBits < topPBits` and `curLowBits >= topPBits` (triggering exact
+    common-integer-unit dyadic comparison matching Lean `nucleusKeepCount`). -/
+def samplingNucleusBandUncertain1020 (keepCount prevHighBits curLowBits topPBits candsLen : Nat) : Bool :=
+  (decide (1 < keepCount) && decide (topPBits ≤ prevHighBits)) ||
+  (decide (keepCount < candsLen) && decide (curLowBits < topPBits))
+
+def irSamplingNucleusBandUncertain1020Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .or (.and (.lt (.lit 1) (.var "keep_count")) (.le (.var "top_p_bits") (.var "prev_high_bits")))
+      (.and (.lt (.var "keep_count") (.var "cands_len")) (.lt (.var "cur_low_bits") (.var "top_p_bits")))
+
+def irSamplingNucleusBandUncertain1020Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "sampling_nucleus_band_uncertain_1020_ir"
+    doc := "Exact #1020 guard triggering common-integer-unit dyadic nucleus comparison whenever f64 rounding straddles top_p."
+    params := [("keep_count", .u64), ("prev_high_bits", .u64), ("cur_low_bits", .u64), ("top_p_bits", .u64), ("cands_len", .u64)]
+    body := .retBool irSamplingNucleusBandUncertain1020Expr }
+
+/-- Exact #1020 initial pass selector: skip prefilter immediately when `top_p = 1.0` and `top_k = 0`. -/
+def samplingInitialForceAll1020 (topPBits oneBits topK : Nat) : Nat :=
+  if topPBits < oneBits then 0 else if topK = 0 then 1 else 0
+
+def irSamplingInitialForceAll1020Expr : LeanSonic.Core.LowRustIR.U64Expr :=
+  .ite (.lt (.var "top_p_bits") (.var "one_bits")) (.lit 0)
+    (.ite (.eq (.var "top_k") (.lit 0)) (.lit 1) (.lit 0))
+
+def irSamplingInitialForceAll1020Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "sampling_initial_force_all_1020_ir"
+    doc := "Exact #1020 initial force_all flag (1 when top_p=1 and top_k=0 so all positive weights are kept in one pass)."
+    params := [("top_p_bits", .u64), ("one_bits", .u64), ("top_k", .u64)]
+    body := .retU64 irSamplingInitialForceAll1020Expr }
+
+private theorem list_sum_replicate_nat (n x : Nat) : (List.replicate n x).sum = n * x := by
+  induction n with
+  | zero => simp
+  | succ k ih =>
+      simp only [List.replicate_succ, List.sum_cons, ih, Nat.succ_mul]
+      omega
+
+/-- Exact #1020 witness theorem: `6` weights of `1.0` + `1024` weights of `exp(-36)`
+    at `top_p = 1/2` MUST keep `4` candidates (never `3` from descending f64 absorption). -/
+theorem nucleus_keep_count_1020_six_plus_1024_tail_eq_4 :
+    let w0 := 5070602400912917605986812821504
+    let wt := 1176137803200537
+    let ws := List.replicate 6 w0 ++ List.replicate 1024 wt
+    nucleusKeepCount ws ws.sum 1 2 = 4 := by
+  intro w0 wt ws
+  have hSum : ws.sum = 6 * w0 + 1024 * wt := by
+    dsimp only [ws]; rw [List.sum_append, list_sum_replicate_nat, list_sum_replicate_nat]
+  have hLen : ws.length = 6 + 1024 := by
+    dsimp only [ws]; rw [List.length_append, List.length_replicate, List.length_replicate]
+  have hNe : ws ≠ [] := by
+    intro hNil; have : ws.length = 0 := by simp [hNil]
+    omega
+  have hSat := nucleusKeepCount_satisfies_cutoff_1013 ws ws.sum 1 2 hNe
+  have h4 : nucleusSatisfiesCutoff ws ws.sum 1 2 4 := by
+    refine ⟨by omega, by omega, ?_, Or.inl ?_⟩
+    · intro j hj1 hjlt
+      have hTake : ws.take j = List.replicate j w0 := by
+        dsimp only [ws]
+        rw [List.take_append_of_le_length (by rw [List.length_replicate]; omega),
+            List.take_replicate, Nat.min_eq_left (by omega : j ≤ 6)]
+      rw [nucleusPrefixMass, hTake, list_sum_replicate_nat, hSum]
+      dsimp only [w0, wt]; omega
+    · have hTake4 : ws.take 4 = List.replicate 4 w0 := by
+        dsimp only [ws]
+        rw [List.take_append_of_le_length (by rw [List.length_replicate]; omega),
+            List.take_replicate, Nat.min_eq_left (by omega : 4 ≤ 6)]
+      rw [nucleusPrefixMass, hTake4, list_sum_replicate_nat, hSum]
+      dsimp only [w0, wt]; omega
+  exact nucleusKeepCount_unique_1013 ws ws.sum 1 2 _ 4 hSat h4
+
+/-- When `pNum = denom` (`top_p = 1.0`) and every weight in `ws` is strictly positive (`> 0`),
+    the unique exact nucleus cutoff keeps ALL `ws.length` candidates (`#1020`). -/
+theorem nucleus_keep_count_top_p_one_keeps_all_1020 (ws : List Nat) (denom : Nat)
+    (hne : ws ≠ []) (hDen : 0 < denom) (hPos : ∀ w, w ∈ ws → 0 < w) :
+    nucleusKeepCount ws ws.sum denom denom = ws.length := by
+  have hSat := nucleusKeepCount_satisfies_cutoff_1013 ws ws.sum denom denom hne
+  have hAll : nucleusSatisfiesCutoff ws ws.sum denom denom ws.length := by
+    refine ⟨?_, Nat.le_refl _, ?_, Or.inr rfl⟩
+    · cases ws with
+      | nil => exact False.elim (hne rfl)
+      | cons _ _ => simp
+    · intro j hj1 hjlt
+      have hSplit : ws = ws.take j ++ ws.drop j := (List.take_append_drop j ws).symm
+      have hDropNe : ws.drop j ≠ [] := by
+        intro hNil
+        have hLen : (ws.drop j).length = 0 := by simp [hNil]
+        simp only [List.length_drop] at hLen; omega
+      have hDropPos : 0 < (ws.drop j).sum := by
+        cases hD : ws.drop j with
+        | nil => exact False.elim (hDropNe hD)
+        | cons x xs =>
+            have hxMem : x ∈ ws := by
+              rw [hSplit]; exact List.mem_append_right _ (by rw [hD]; exact List.mem_cons_self ..)
+            have hxPos := hPos x hxMem
+            simp; omega
+      have hSumEq : ws.sum = nucleusPrefixMass ws j + (ws.drop j).sum := by
+        unfold nucleusPrefixMass; rw [← List.sum_append, List.take_append_drop]
+      rw [hSumEq, Nat.mul_comm denom, Nat.add_mul]
+      have hMulPos : 0 < (ws.drop j).sum * denom := Nat.mul_pos hDropPos hDen
+      omega
+  exact nucleusKeepCount_unique_1013 ws ws.sum denom denom _ ws.length hSat hAll
+
+-- ============================================================================
+-- Issue #1021: Exact Tree Sampling Child-Acceptance & Cursor Transition SSOT
+-- ============================================================================
+
+/-- Formal tree-verify single-step result (`#1021`): tracks emitted token, the exact source node
+    of that token (if accepted from a child), next cursor node, and updated accepted draft count. -/
+structure TreeStepOut1021 where
+  emittedToken : Nat
+  acceptedChild : Option Nat
+  nextNode : Nat
+  nextDrafts : Nat
+  deriving DecidableEq, Repr
+
+/-- Pure Lean transition for one depth of `verify_exact_tree_traversal` (`#1021`).
+    When child slot `some ci` (`ci < children.length`) is accepted, the emitted token is read
+    from `children[ci]` AND `nextNode` advances to the EXACT SAME `children[ci]`. -/
+def treeVerifyStep1021 (nodeToken : Nat → Nat) (curNode : Nat) (children : List Nat)
+    (acceptedSlot : Option Nat) (fallbackToken : Nat) (acceptedDrafts : Nat) : TreeStepOut1021 :=
+  match acceptedSlot with
+  | some ci =>
+      match children[ci]? with
+      | some hitChild =>
+          { emittedToken := nodeToken hitChild
+            acceptedChild := some hitChild
+            nextNode := hitChild
+            nextDrafts := acceptedDrafts + 1 }
+      | none =>
+          { emittedToken := fallbackToken
+            acceptedChild := none
+            nextNode := curNode
+            nextDrafts := acceptedDrafts }
+  | none =>
+      { emittedToken := fallbackToken
+        acceptedChild := none
+        nextNode := curNode
+        nextDrafts := acceptedDrafts }
+
+/-- Theorem (`#1021`): Whenever a valid sibling slot `ci < children.length` is accepted,
+    the adopted child is a direct child of `curNode` (`hitChild ∈ children`), the emitted token
+    is read from `hitChild`, `nextNode = hitChild` (same source and destination node), and
+    `nextDrafts = acceptedDrafts + 1`. -/
+theorem treeVerifyStep_child_membership_and_same_source_1021
+    (nodeToken : Nat → Nat) (curNode ci fallbackToken acceptedDrafts : Nat)
+    (children : List Nat) (hCi : ci < children.length) :
+    let out := treeVerifyStep1021 nodeToken curNode children (some ci) fallbackToken acceptedDrafts
+    let hitChild := children[ci]
+    hitChild ∈ children ∧
+    out.acceptedChild = some hitChild ∧
+    out.nextNode = hitChild ∧
+    out.emittedToken = nodeToken out.nextNode ∧
+    out.nextDrafts = acceptedDrafts + 1 := by
+  have hGet : children[ci]? = some children[ci] := List.getElem?_eq_getElem hCi
+  simp [treeVerifyStep1021, hGet]
+
+/-- Concrete witness (`#1021`): Root `2` with children `[1, 2]` (tokens `0`, `1`).
+    Accepting the 2nd child (`slot = 1`) moves to node `2` (NOT `children[0] = 1`),
+    emitting `[1, 2]` with `accepted_node_idx = 2, accepted_drafts = 1`. -/
+theorem treeVerifyStep_1021_second_sibling_witness :
+    let nodeTok := fun n => if n = 1 then 0 else if n = 2 then 1 else 2
+    let step1 := treeVerifyStep1021 nodeTok 0 [1, 2] (some 1) 0 0
+    let step2 := treeVerifyStep1021 nodeTok step1.nextNode [] none 2 step1.nextDrafts
+    [step1.emittedToken, step2.emittedToken] = [1, 2] ∧
+    step2.nextNode = 2 ∧ step2.nextDrafts = 1 ∧ step1.nextNode ≠ 1 := by
+  decide
+
+-- LowRustIR guards & transition selectors for `verify_exact_tree_traversal` (#1021)
+def treeHasChildren1021 (childrenLen : Nat) : Bool := decide (0 < childrenLen)
+def irTreeHasChildren1021Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .lt (.lit 0) (.var "children_len")
+def irTreeHasChildren1021Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "tree_has_children_1021_ir"
+    doc := "Exact #1021 guard: true iff current tree node has at least one child."
+    params := [("children_len", .u64)]
+    body := .retBool irTreeHasChildren1021Expr }
+
+def treeChildTokenMatches1021 (childTok targetTok : Nat) : Bool := decide (childTok = targetTok)
+def irTreeChildTokenMatches1021Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .eq (.var "child_tok") (.var "target_tok")
+def irTreeChildTokenMatches1021Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "tree_child_token_matches_1021_ir"
+    doc := "Exact #1021 guard: true iff candidate token equals target/draft token."
+    params := [("child_tok", .u64), ("target_tok", .u64)]
+    body := .retBool irTreeChildTokenMatches1021Expr }
+
+def treeStochasticAccept1021 (uBits pBits : Nat) : Bool := decide (uBits < pBits)
+def irTreeStochasticAccept1021Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .lt (.var "u_bits") (.var "p_bits")
+def irTreeStochasticAccept1021Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "tree_stochastic_accept_1021_ir"
+    doc := "Exact #1021 bit-ordered non-negative f64 sibling acceptance guard (`u_acc < p_d`)."
+    params := [("u_bits", .u64), ("p_bits", .u64)]
+    body := .retBool irTreeStochasticAccept1021Expr }
+
+def treeStepAccepted1021 (acceptedSlotPlus1 : Nat) : Bool := decide (0 < acceptedSlotPlus1)
+def irTreeStepAccepted1021Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .lt (.lit 0) (.var "accepted_slot_plus1")
+def irTreeStepAccepted1021Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "tree_step_accepted_1021_ir"
+    doc := "Exact #1021 guard: true iff a child sibling slot was accepted."
+    params := [("accepted_slot_plus1", .u64)]
+    body := .retBool irTreeStepAccepted1021Expr }
+
+def treeStepChildSlot1021 (acceptedSlotPlus1 : Nat) : Nat := acceptedSlotPlus1 - 1
+def irTreeStepChildSlot1021Expr : LeanSonic.Core.LowRustIR.U64Expr :=
+  .satSub (.var "accepted_slot_plus1") (.lit 1)
+def irTreeStepChildSlot1021Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "tree_step_child_slot_1021_ir"
+    doc := "Exact #1021 accepted child slot index (`accepted_slot_plus1 - 1`)."
+    params := [("accepted_slot_plus1", .u64)]
+    body := .retU64 irTreeStepChildSlot1021Expr }
+
+def treeStepNextNode1021 (curNode hitChild acceptedSlotPlus1 : Nat) : Nat :=
+  if 0 < acceptedSlotPlus1 then hitChild else curNode
+def irTreeStepNextNode1021Expr : LeanSonic.Core.LowRustIR.U64Expr :=
+  .ite (.lt (.lit 0) (.var "accepted_slot_plus1")) (.var "hit_child") (.var "cur_node")
+def irTreeStepNextNode1021Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "tree_step_next_node_1021_ir"
+    doc := "Exact #1021 next tree cursor node transition (advances to accepted hit_child)."
+    params := [("cur_node", .u64), ("hit_child", .u64), ("accepted_slot_plus1", .u64)]
+    body := .retU64 irTreeStepNextNode1021Expr }
+
+def treeStepNextDrafts1021 (acceptedDrafts acceptedSlotPlus1 : Nat) : Nat :=
+  if 0 < acceptedSlotPlus1 then LeanSonic.Core.HardwareAxioms.satAdd64 acceptedDrafts 1 else acceptedDrafts
+def irTreeStepNextDrafts1021Expr : LeanSonic.Core.LowRustIR.U64Expr :=
+  .ite (.lt (.lit 0) (.var "accepted_slot_plus1")) (.satAdd (.var "accepted_drafts") (.lit 1)) (.var "accepted_drafts")
+def irTreeStepNextDrafts1021Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "tree_step_next_drafts_1021_ir"
+    doc := "Exact #1021 accepted draft counter transition."
+    params := [("accepted_drafts", .u64), ("accepted_slot_plus1", .u64)]
+    body := .retU64 irTreeStepNextDrafts1021Expr }
+
+def specSampling1020And1021Fns : List LeanSonic.Core.LowRustIR.FnDecl :=
+  [ irSamplingPrefilterNeedsRecompute1020Fn
+  , irSamplingNucleusBandUncertain1020Fn
+  , irSamplingInitialForceAll1020Fn
+  , irTreeHasChildren1021Fn
+  , irTreeChildTokenMatches1021Fn
+  , irTreeStochasticAccept1021Fn
+  , irTreeStepAccepted1021Fn
+  , irTreeStepChildSlot1021Fn
+  , irTreeStepNextNode1021Fn
+  , irTreeStepNextDrafts1021Fn ]
+
+theorem ir_sampling_1020_1021_exact
+    (droppedTail topPActive lowerCumBits topPBits oneBits topK keepCount prevHighBits curLowBits
+     candsLen childrenLen childTok targetTok uBits pBits acceptedSlotPlus1 curNode hitChild acceptedDrafts : Nat) :
+    let env : LeanSonic.Core.LowRustIR.Env :=
+      { u64Val := fun s =>
+          match s with
+          | "dropped_tail" => droppedTail | "top_p_active" => topPActive
+          | "lower_cum_bits" => lowerCumBits | "top_p_bits" => topPBits
+          | "one_bits" => oneBits | "top_k" => topK
+          | "keep_count" => keepCount | "prev_high_bits" => prevHighBits
+          | "cur_low_bits" => curLowBits | "cands_len" => candsLen
+          | "children_len" => childrenLen | "child_tok" => childTok | "target_tok" => targetTok
+          | "u_bits" => uBits | "p_bits" => pBits
+          | "accepted_slot_plus1" => acceptedSlotPlus1 | "cur_node" => curNode
+          | "hit_child" => hitChild | "accepted_drafts" => acceptedDrafts | _ => 0
+        boolVal := fun _ => false }
+    LeanSonic.Core.LowRustIR.evalBool env irSamplingPrefilterNeedsRecompute1020Expr =
+      samplingPrefilterNeedsRecompute1020 droppedTail topPActive lowerCumBits topPBits ∧
+    LeanSonic.Core.LowRustIR.evalBool env irSamplingNucleusBandUncertain1020Expr =
+      samplingNucleusBandUncertain1020 keepCount prevHighBits curLowBits topPBits candsLen ∧
+    LeanSonic.Core.LowRustIR.evalU64 env irSamplingInitialForceAll1020Expr =
+      samplingInitialForceAll1020 topPBits oneBits topK ∧
+    LeanSonic.Core.LowRustIR.evalBool env irTreeHasChildren1021Expr = treeHasChildren1021 childrenLen ∧
+    LeanSonic.Core.LowRustIR.evalBool env irTreeChildTokenMatches1021Expr = treeChildTokenMatches1021 childTok targetTok ∧
+    LeanSonic.Core.LowRustIR.evalBool env irTreeStochasticAccept1021Expr = treeStochasticAccept1021 uBits pBits ∧
+    LeanSonic.Core.LowRustIR.evalBool env irTreeStepAccepted1021Expr = treeStepAccepted1021 acceptedSlotPlus1 ∧
+    LeanSonic.Core.LowRustIR.evalU64 env irTreeStepChildSlot1021Expr = treeStepChildSlot1021 acceptedSlotPlus1 ∧
+    LeanSonic.Core.LowRustIR.evalU64 env irTreeStepNextNode1021Expr =
+      treeStepNextNode1021 curNode hitChild acceptedSlotPlus1 ∧
+    LeanSonic.Core.LowRustIR.evalU64 env irTreeStepNextDrafts1021Expr =
+      treeStepNextDrafts1021 acceptedDrafts acceptedSlotPlus1 := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;>
+    simp [irSamplingPrefilterNeedsRecompute1020Expr, samplingPrefilterNeedsRecompute1020,
+      irSamplingNucleusBandUncertain1020Expr, samplingNucleusBandUncertain1020,
+      irSamplingInitialForceAll1020Expr, samplingInitialForceAll1020,
+      irTreeHasChildren1021Expr, treeHasChildren1021,
+      irTreeChildTokenMatches1021Expr, treeChildTokenMatches1021,
+      irTreeStochasticAccept1021Expr, treeStochasticAccept1021,
+      irTreeStepAccepted1021Expr, treeStepAccepted1021,
+      irTreeStepChildSlot1021Expr, treeStepChildSlot1021,
+      irTreeStepNextNode1021Expr, treeStepNextNode1021,
+      irTreeStepNextDrafts1021Expr, treeStepNextDrafts1021,
+      LeanSonic.Core.HardwareAxioms.u64MaxNat, LeanSonic.Core.LowRustIR.evalU64,
+      LeanSonic.Core.LowRustIR.evalBool]
+
 end LeanSonic.Proofs
