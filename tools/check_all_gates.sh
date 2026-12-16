@@ -17,10 +17,14 @@ python3 ci/check_immutable_core.py --self-test
 python3 ci/check_supply_chain_pins.py --self-test
 python3 ci/check_supply_chain_pins.py
 if [[ -n "$BASE_REF" ]]; then
+  LIVE_BASE_ARGS=()
+  if git rev-parse --verify origin/main >/dev/null 2>&1; then
+    LIVE_BASE_ARGS=(--live-base origin/main)
+  fi
   if [[ "${HUMAN_CORE_OVERRIDE:-0}" == "1" ]]; then
-    python3 ci/check_immutable_core.py --base "$BASE_REF" --head HEAD --human-override
+    python3 ci/check_immutable_core.py --base "$BASE_REF" --head HEAD "${LIVE_BASE_ARGS[@]}" --human-override
   else
-    python3 ci/check_immutable_core.py --base "$BASE_REF" --head HEAD
+    python3 ci/check_immutable_core.py --base "$BASE_REF" --head HEAD "${LIVE_BASE_ARGS[@]}"
   fi
 fi
 

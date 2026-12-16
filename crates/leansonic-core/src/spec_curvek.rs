@@ -30,7 +30,6 @@ pub struct CurveKSlotCurve {
 
 impl Default for CurveKSlotCurve {
     fn default() -> Self {
-        let _cap = crate::generated_spec::CURVEK_MAX_K_SSOT;
         Self::new()
     }
 }
@@ -55,7 +54,6 @@ impl CurveKSlotCurve {
     }
 
     pub fn reset(&mut self) {
-        let _cap = crate::generated_spec::CURVEK_MAX_K_SSOT;
         *self = Self::new();
     }
 
@@ -966,7 +964,6 @@ pub struct Q4SlotSuffixBank {
 
 impl Default for Q4SlotSuffixBank {
     fn default() -> Self {
-        let _slots = crate::generated_spec::Q4_SUFFIX_BANK_SLOTS_SSOT;
         Self::new()
     }
 }

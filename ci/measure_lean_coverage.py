@@ -171,6 +171,7 @@ class FuncRecord:
     body_idents: list[str]
     doc: str
     owner_type: str = ""
+    delegated_callee: tuple[str, str] | None = None
     classification: str = "unverified"
     matched_symbols: list[str] = field(default_factory=list)
     matched_theorems: list[str] = field(default_factory=list)
@@ -760,6 +761,85 @@ def _enclosing_rust_impl_type(pos: int, impl_spans: list[tuple[int, int, str]]) 
     return best_type
 
 
+RUST_LET_STMT_RE = re.compile(
+    r"(?:^|[;\n{}])[ \t]*let[ \t]+(?:mut[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*(?::[^=;]+)?=[ \t]*([^;{}]+);"
+)
+RUST_BARE_PATH_STMT_RE = re.compile(
+    r"(?:^|[;\n{}])[ \t]*(?:[A-Za-z_][A-Za-z0-9_]*::)*[A-Za-z_][A-Za-z0-9_]*[ \t]*;"
+)
+RUST_DELEGATE_SELF_ASSOC_RE = re.compile(
+    r"^(?:return[ \t]+|\*self[ \t]*=[ \t]*)?Self::([A-Za-z_][A-Za-z0-9_]*)[ \t]*\([^;{}]*\)[ \t]*;?$"
+)
+RUST_DELEGATE_SELF_METHOD_RE = re.compile(
+    r"^(?:return[ \t]+)?self\.([A-Za-z_][A-Za-z0-9_]*)[ \t]*\([^;{}]*\)[ \t]*;?$"
+)
+RUST_DELEGATE_TYPE_ASSOC_RE = re.compile(
+    r"^(?:return[ \t]+|\*self[ \t]*=[ \t]*)?([A-Z][A-Za-z0-9_]*)::([A-Za-z_][A-Za-z0-9_]*)[ \t]*\([^;{}]*\)[ \t]*;?$"
+)
+RUST_DELEGATE_FREE_FN_RE = re.compile(
+    r"^(?:return[ \t]+)?([a-z_][A-Za-z0-9_]*)[ \t]*\([^;{}]*\)[ \t]*;?$"
+)
+
+
+def _strip_rust_unused_bindings(body: str) -> str:
+    """Remove unused `let` bindings and bare discarded path statements from a masked Rust body (#1015).
+
+    Prevents dead references such as `let _cap = crate::generated_spec::FOO;` or
+    `let _ = crate::generated_spec::FOO;` from falsely inflating `l2_ssot_wired`.
+    Live bindings whose variable is read later in `body` are preserved intact.
+    """
+    out = list(body)
+    for m in RUST_LET_STMT_RE.finditer(body):
+        var = m.group(1)
+        rhs = m.group(2)
+        if var == "_":
+            is_dead = "&mut" not in rhs and "self." not in rhs
+        else:
+            uses = len(re.findall(rf"\b{re.escape(var)}\b", body))
+            is_dead = uses <= 1 and "&mut" not in rhs and "self." not in rhs
+        if is_dead:
+            start = m.start()
+            if body[start] in ";\n{}":
+                start += 1
+            for k in range(start, m.end()):
+                if out[k] != "\n":
+                    out[k] = " "
+    cleaned = "".join(out)
+    out2 = list(cleaned)
+    for m in RUST_BARE_PATH_STMT_RE.finditer(cleaned):
+        start = m.start()
+        if cleaned[start] in ";\n{}":
+            start += 1
+        stmt = cleaned[start : m.end()].strip()
+        if stmt in ("break;", "continue;", "return;"):
+            continue
+        for k in range(start, m.end()):
+            if out2[k] != "\n":
+                out2[k] = " "
+    return "".join(out2)
+
+
+def _extract_rust_delegated_callee(clean_body: str, owner_type: str) -> tuple[str, str] | None:
+    """If `clean_body` is a thin delegator whose entire return value or `*self = ...` state is
+    produced by a single call, return `(target_owner_type, target_fn_name)` (#1015)."""
+    s = " ".join(clean_body.split())
+    if not s:
+        return None
+    m = RUST_DELEGATE_SELF_ASSOC_RE.fullmatch(s)
+    if m and owner_type:
+        return (owner_type, m.group(1))
+    m = RUST_DELEGATE_SELF_METHOD_RE.fullmatch(s)
+    if m and owner_type:
+        return (owner_type, m.group(1))
+    m = RUST_DELEGATE_TYPE_ASSOC_RE.fullmatch(s)
+    if m:
+        return (m.group(1), m.group(2))
+    m = RUST_DELEGATE_FREE_FN_RE.fullmatch(s)
+    if m and m.group(1) not in ("return", "if", "while", "for", "match", "loop"):
+        return ("", m.group(1))
+    return None
+
+
 def parse_rust_file(
     rel_path: str, text: str, is_generated: bool
 ) -> tuple[list[ConstRecord], list[FuncRecord], list[DecisionRecord]]:
@@ -817,6 +897,7 @@ def parse_rust_file(
         start_line = _offset_to_line(offs, m.start(1))
         end_line = _offset_to_line(offs, end_brace)
         body = masked[brace_idx + 1 : end_brace]
+        clean_body = _strip_rust_unused_bindings(body)
         funcs.append(
             FuncRecord(
                 file=rel_path,
@@ -826,9 +907,10 @@ def parse_rust_file(
                 end_line=end_line,
                 loc=max(1, end_line - start_line + 1),
                 is_generated=is_generated,
-                body_idents=_extract_idents(body),
+                body_idents=_extract_idents(clean_body),
                 doc=_nearby_doc(raw_lines, start_line),
                 owner_type=owner_type,
+                delegated_callee=_extract_rust_delegated_callee(clean_body, owner_type),
             )
         )
         fn_spans.append((brace_idx, end_brace, name, owner_type))
@@ -1754,6 +1836,30 @@ def measure_repository(
             f.classification = "l3_theorem_anchored"
             f.matched_theorems = thm_hits
         fn_class_by_key[(f.file, f.owner_type, f.name)] = (f.classification, thm_hits)
+
+    # Bounded fixed-point delegation check (#1015): thin delegators whose return value or
+    # `*self = ...` state is determined directly by a same-file L1/L2 target inherit L2,
+    # while unused bindings never count as SSOT wiring.
+    for _ in range(4):
+        progressed = False
+        for f in all_funcs:
+            if f.classification in ("l1_generated_or_extracted", "l2_ssot_wired"):
+                continue
+            if f.delegated_callee is None:
+                continue
+            tgt_owner, tgt_name = f.delegated_callee
+            tgt_cls, _ = fn_class_by_key.get((f.file, tgt_owner, tgt_name), ("unverified", []))
+            if tgt_cls in ("l1_generated_or_extracted", "l2_ssot_wired"):
+                f.classification = "l2_ssot_wired"
+                qual = f"{tgt_owner}::{tgt_name}" if tgt_owner else tgt_name
+                f.matched_symbols = [f"delegates:{qual}"]
+                fn_class_by_key[(f.file, f.owner_type, f.name)] = (
+                    f.classification,
+                    f.matched_theorems,
+                )
+                progressed = True
+        if not progressed:
+            break
 
     # Classify decisions & loops
     for d in all_decisions:
