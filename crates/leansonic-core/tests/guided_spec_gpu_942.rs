@@ -1159,3 +1159,387 @@ fn gpu_qwen4_guided_verify_graph_mask_overlap_958() {
         &ng_tc,
     );
 }
+
+#[test]
+#[ignore = "Requires Blackwell GPU + Qwen4-35B-A3B NVFP4 + DFlash2 weights (Issue #1033)"]
+fn gpu_qwen4_mixed_anyof_0ulp_and_abba_1033() {
+    use leansonic_core::grammar::GrammarState;
+    use leansonic_core::qwen4_gpu::{Qwen4GpuEngine, Q4_VOCAB};
+    use leansonic_core::qwen_bpe::{QwenBpeTokenizer, QWEN_TOK_ENDOFTEXT, QWEN_TOK_IM_END};
+    use std::path::Path;
+    use std::time::Instant;
+
+    let weights_dir = std::env::var("Q4_TEST_WEIGHTS_DIR")
+        .expect("set Q4_TEST_WEIGHTS_DIR to Qwen4-35B-A3B NVFP4 directory");
+    let df2_dir = std::env::var("Q4_TEST_DFLASH2_DIR")
+        .expect("set Q4_TEST_DFLASH2_DIR to Qwen4 DFlash2 directory");
+    let tok_path = std::env::var("Q4_TEST_TOKENIZER_PATH")
+        .unwrap_or_else(|_| format!("{weights_dir}/tokenizer.json"));
+    let san_only = std::env::var("Q4_SAN_ONLY").ok().as_deref() == Some("1");
+
+    let tok = QwenBpeTokenizer::load_from_file(Path::new(&tok_path)).expect("load tokenizer");
+    let vocab_bytes: Vec<Vec<u8>> = (0..Q4_VOCAB as u32)
+        .map(|id| {
+            if tok.is_special_token(id) {
+                Vec::new()
+            } else {
+                tok.decode_token_bytes(id).to_vec()
+            }
+        })
+        .collect();
+    let shared_vocab = SharedGrammarVocab::from_vocab_bytes(vocab_bytes.clone());
+
+    let make_mixed_schema = |n_branches: usize| -> JsonSchema {
+        let mut branches = vec![
+            r#"{"type":"object","properties":{"mode":{"type":"string"}},"required":["mode"],"additionalProperties":false}"#.to_string(),
+            r#"{"type":"object","properties":{"mode":{"enum":["SEA","AIR"]},"port":{"type":"string"}},"required":["mode","port"],"additionalProperties":false}"#.to_string(),
+        ];
+        let extras = [
+            ("RAIL", "station"),
+            ("ROAD", "depot"),
+            ("PIPE", "valve"),
+            ("DRONE", "pad"),
+            ("BARGE", "dock"),
+            ("COURIER", "hub"),
+        ];
+        for (tag, key) in extras.iter().take(n_branches.saturating_sub(2)) {
+            branches.push(format!(
+                r#"{{"type":"object","properties":{{"mode":{{"enum":["{tag}"]}},"{key}":{{"type":"string"}}}},"required":["mode","{key}"],"additionalProperties":false}}"#
+            ));
+        }
+        JsonSchema::from_json_str(&format!(r#"{{"anyOf":[{}]}}"#, branches.join(","))).unwrap()
+    };
+
+    let median = |vals: &[f64]| -> f64 {
+        let mut s = vals.to_vec();
+        s.sort_by(|a, b| a.total_cmp(b));
+        let n = s.len();
+        if n == 0 {
+            0.0
+        } else if n % 2 == 1 {
+            s[n / 2]
+        } else {
+            0.5 * (s[n / 2 - 1] + s[n / 2])
+        }
+    };
+
+    // 1. Real 248,320-ID exhaustive parity + cold-mask latency across 4 states x {2,4,8} branches
+    println!("=== [#1033] Real 248,320-ID Vocab Parity & Cold-Mask Latency ===");
+    for &nb in &[2usize, 4, 8] {
+        let root = GrammarState::from_json_schema(make_mixed_schema(nb));
+        for &(label, pfx) in &[
+            ("empty", b"{\"mode\": \"".as_slice()),
+            ("S", b"{\"mode\": \"S".as_slice()),
+            ("SE", b"{\"mode\": \"SE".as_slice()),
+            ("SEA", b"{\"mode\": \"SEA".as_slice()),
+        ] {
+            let st = root.advance_bytes(pfx).expect("advance prefix");
+            assert!(
+                st.union_mixed_unescaped_string_body_and_literals()
+                    .is_some(),
+                "nb={nb} {label} must trigger #1033"
+            );
+            let mut a_us = Vec::new();
+            let mut b_us = Vec::new();
+            let mut bs_a_out = None;
+            let mut bs_b_out = None;
+            let trials = if san_only { 1 } else { 5 };
+            for _ in 0..trials {
+                let mut cg_a = CompiledGrammar::with_shared_vocab(
+                    st.clone(),
+                    &shared_vocab,
+                    vec![QWEN_TOK_IM_END, QWEN_TOK_ENDOFTEXT],
+                    16,
+                );
+                cg_a.set_union_mixed_string_body_enabled_1033(false);
+                let ta = Instant::now();
+                let bsa = cg_a.allow_bitset_for_state(&st, false).clone();
+                a_us.push(ta.elapsed().as_secs_f64() * 1e6);
+                bs_a_out = Some(bsa);
+
+                let mut cg_b = CompiledGrammar::with_shared_vocab(
+                    st.clone(),
+                    &shared_vocab,
+                    vec![QWEN_TOK_IM_END, QWEN_TOK_ENDOFTEXT],
+                    16,
+                );
+                cg_b.set_union_mixed_string_body_enabled_1033(true);
+                let tb = Instant::now();
+                let bsb = cg_b.allow_bitset_for_state(&st, false).clone();
+                b_us.push(tb.elapsed().as_secs_f64() * 1e6);
+                bs_b_out = Some(bsb);
+            }
+            let bsa = bs_a_out.unwrap();
+            let bsb = bs_b_out.unwrap();
+            assert_eq!(
+                bsa.as_u32_slice(),
+                bsb.as_u32_slice(),
+                "nb={nb} {label} bitset mismatch"
+            );
+            assert_eq!(
+                bsa.count_allowed(),
+                bsb.count_allowed(),
+                "nb={nb} {label} count mismatch"
+            );
+            // Full brute-force advance_bytes oracle on 2-branch all 4 states
+            if nb == 2 {
+                for (tid, bytes) in vocab_bytes.iter().enumerate() {
+                    let want = !bytes.is_empty() && st.advance_bytes(bytes).is_some();
+                    assert_eq!(
+                        bsb.is_allowed(tid),
+                        want,
+                        "nb={nb} {label} tid={tid} oracle mismatch"
+                    );
+                }
+            }
+            let ma = median(&a_us);
+            let mb = median(&b_us);
+            let red = (1.0 - mb / ma.max(1e-9)) * 100.0;
+            println!(
+                "  nb={nb} state={label:<5} allowed={:<6} A={:>9.1} us  B={:>7.1} us  delta={:+.2}% ({:.1}x)",
+                bsb.count_allowed(),
+                ma,
+                mb,
+                -red,
+                ma / mb.max(1e-9)
+            );
+        }
+    }
+
+    // 2. Real Blackwell GPU Natural Generation + 0-ULP + ABBA
+    let mut gpu = Qwen4GpuEngine::load_from_dir(Path::new(&weights_dir), 4096).expect("load gpu");
+    gpu.init_slots(2).expect("init slots");
+    assert!(
+        gpu.load_dflash2(Some(Path::new(&df2_dir)))
+            .expect("load dflash2"),
+        "DFlash2 must load"
+    );
+
+    let percentile_95 = |vals: &[f64]| -> f64 {
+        if vals.is_empty() {
+            return 0.0;
+        }
+        let mut s = vals.to_vec();
+        s.sort_by(|a, b| a.total_cmp(b));
+        let idx = (((s.len() as f64) * 0.95).ceil() as usize)
+            .saturating_sub(1)
+            .min(s.len() - 1);
+        s[idx]
+    };
+
+    let run_one = |gpu: &mut Qwen4GpuEngine,
+                   rf: &ResponseFormat,
+                   prompt_ids: &[u32],
+                   enabled_1033: bool,
+                   spec_cap: usize|
+     -> (Vec<u32>, f64, f64, f64, usize, usize, Vec<f32>) {
+        gpu.reset_slot(0).unwrap();
+        gpu.set_forbid_thinking(true);
+        let mut g = CompiledGrammar::from_response_format_shared(
+            rf,
+            &shared_vocab,
+            vec![QWEN_TOK_IM_END, QWEN_TOK_ENDOFTEXT],
+            512,
+        )
+        .expect("compile grammar");
+        g.set_union_mixed_string_body_enabled_1033(enabled_1033);
+        let bs0 = g.allow_bitset().clone();
+        gpu.set_allow_bitset(&bs0).unwrap();
+        let t_pf = Instant::now();
+        let mut cur = gpu.prefill_slot(0, prompt_ids).unwrap();
+        let ttft_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
+        let mut mixed_hits = 0usize;
+        if g.state()
+            .union_mixed_unescaped_string_body_and_literals()
+            .is_some()
+        {
+            mixed_hits += 1;
+        }
+        g.advance_token(cur);
+        if g.state()
+            .union_mixed_unescaped_string_body_and_literals()
+            .is_some()
+        {
+            mixed_hits += 1;
+        }
+        let mut hist = prompt_ids.to_vec();
+        let mut out = vec![cur];
+        let mut itls = Vec::new();
+        let t0 = Instant::now();
+        let max_new = 256usize;
+        while out.len() < max_new && cur != QWEN_TOK_IM_END && cur != QWEN_TOK_ENDOFTEXT {
+            let ts = Instant::now();
+            let emitted = if spec_cap == 0 {
+                let bs = g.allow_bitset().clone();
+                gpu.set_allow_bitset(&bs).unwrap();
+                let nt = gpu.forward_token(cur, true).unwrap();
+                g.advance_token(nt);
+                vec![nt]
+            } else {
+                let rem = (max_new - out.len()).min(spec_cap);
+                let (em, _, _, _) = gpu
+                    .spec_decode_step_guided(&hist, cur, rem, &mut g)
+                    .unwrap();
+                em
+            };
+            let dt = ts.elapsed().as_secs_f64() * 1000.0 / (emitted.len().max(1) as f64);
+            for _ in 0..emitted.len() {
+                itls.push(dt);
+            }
+            for nt in emitted {
+                hist.push(cur);
+                out.push(nt);
+                cur = nt;
+                if g.state()
+                    .union_mixed_unescaped_string_body_and_literals()
+                    .is_some()
+                {
+                    mixed_hits += 1;
+                }
+                if out.len() >= max_new || cur == QWEN_TOK_IM_END || cur == QWEN_TOK_ENDOFTEXT {
+                    break;
+                }
+            }
+        }
+        let e2e_s = t_pf.elapsed().as_secs_f64().max(1e-9);
+        let tps = (out.len() as f64) / e2e_s;
+        let _dec_s = t0.elapsed().as_secs_f64();
+        let logits = gpu.read_logits().unwrap();
+        (
+            out,
+            tps,
+            percentile_95(&itls),
+            ttft_ms,
+            mixed_hits,
+            g.cache_misses as usize,
+            logits,
+        )
+    };
+
+    let workloads: [(&str, usize, &str); 5] = [
+        (
+            "2br_SEA_port",
+            2,
+            "Return a JSON object for sea freight to port Yokohama. Use mode \"SEA\" and port \"Yokohama\". Output JSON only.",
+        ),
+        (
+            "2br_AIR_port",
+            2,
+            "Return a JSON object for air freight to port Narita. Use mode \"AIR\" and port \"Narita\". Output JSON only.",
+        ),
+        (
+            "2br_FREE_only",
+            2,
+            "Return a JSON object for walking courier mode \"WALK\" with no extra fields. Output JSON only.",
+        ),
+        (
+            "4br_SEA_port",
+            4,
+            "Return a JSON object for sea freight to port Yokohama. Use mode \"SEA\" and port \"Yokohama\". Output JSON only.",
+        ),
+        (
+            "8br_SEA_port",
+            8,
+            "Return a JSON object for sea freight to port Yokohama. Use mode \"SEA\" and port \"Yokohama\". Output JSON only.",
+        ),
+    ];
+
+    println!("=== [#1033] Blackwell GPU Natural Mixed anyOf 0-ULP & ABBA ===");
+    for &(wname, nb, prompt_text) in &workloads {
+        let rf = ResponseFormat::JsonSchema {
+            name: wname.to_string(),
+            schema: make_mixed_schema(nb),
+        };
+        let pids = tok.encode_qwen4_chat_turns(&[("user", prompt_text)], "off");
+
+        // 4-way 0-ULP parity (spec=0 A/B == spec=7 A/B) + final logits bit-exact!
+        let (t_s0a, _, _, _, mh_a, cm_a, lg_s0a) = run_one(&mut gpu, &rf, &pids, false, 0);
+        let (t_s0b, _, _, _, _, _, lg_s0b) = run_one(&mut gpu, &rf, &pids, true, 0);
+        let (t_s7a, _, _, _, _, _, lg_s7a) = run_one(&mut gpu, &rf, &pids, false, 7);
+        let (t_s7b, _, _, _, mh_b, cm_b, lg_s7b) = run_one(&mut gpu, &rf, &pids, true, 7);
+        assert_eq!(t_s0a, t_s0b, "{wname}: spec=0 A!=B");
+        assert_eq!(t_s0a, t_s7a, "{wname}: spec=0!=spec=7 A");
+        assert_eq!(t_s7a, t_s7b, "{wname}: spec=7 A!=B");
+        assert_eq!(lg_s0a.len(), lg_s0b.len());
+        for i in 0..lg_s0a.len() {
+            assert_eq!(
+                lg_s0a[i].to_bits(),
+                lg_s0b[i].to_bits(),
+                "{wname}: spec=0 logits drift @{i}"
+            );
+            assert_eq!(
+                lg_s7a[i].to_bits(),
+                lg_s7b[i].to_bits(),
+                "{wname}: spec=7 logits drift @{i}"
+            );
+        }
+        let decoded_bytes: Vec<u8> = t_s7b
+            .iter()
+            .filter(|&&id| !tok.is_special_token(id))
+            .flat_map(|&id| tok.decode_token_bytes(id).iter().copied())
+            .collect();
+        let decoded = String::from_utf8_lossy(&decoded_bytes).into_owned();
+        println!(
+            "  [{wname}] 0-ULP PASS len={} mixed_states={}/{} cache_misses={}/{} out={:?}",
+            t_s7b.len(),
+            mh_a,
+            mh_b,
+            cm_a,
+            cm_b,
+            decoded
+        );
+        if san_only {
+            continue;
+        }
+        // Warmup + 10-pair ABBA on spec=7
+        let _ = run_one(&mut gpu, &rf, &pids, false, 7);
+        let _ = run_one(&mut gpu, &rf, &pids, true, 7);
+        let mut a_tps = Vec::with_capacity(10);
+        let mut b_tps = Vec::with_capacity(10);
+        let mut a_itl = Vec::with_capacity(10);
+        let mut b_itl = Vec::with_capacity(10);
+        let mut a_ttft = Vec::with_capacity(10);
+        let mut b_ttft = Vec::with_capacity(10);
+        let mut diffs = Vec::with_capacity(10);
+        let mut wins = 0usize;
+        for _ in 0..10 {
+            let (ta1, va1, ia1, fa1, _, _, _) = run_one(&mut gpu, &rf, &pids, false, 7);
+            let (tb1, vb1, ib1, fb1, _, _, _) = run_one(&mut gpu, &rf, &pids, true, 7);
+            let (tb2, vb2, ib2, fb2, _, _, _) = run_one(&mut gpu, &rf, &pids, true, 7);
+            let (ta2, va2, ia2, fa2, _, _, _) = run_one(&mut gpu, &rf, &pids, false, 7);
+            assert_eq!(ta1, t_s7a);
+            assert_eq!(tb1, t_s7a);
+            assert_eq!(tb2, t_s7a);
+            assert_eq!(ta2, t_s7a);
+            let pa = 0.5 * (va1 + va2);
+            let pb = 0.5 * (vb1 + vb2);
+            a_tps.push(pa);
+            b_tps.push(pb);
+            a_itl.push(0.5 * (ia1 + ia2));
+            b_itl.push(0.5 * (ib1 + ib2));
+            a_ttft.push(0.5 * (fa1 + fa2));
+            b_ttft.push(0.5 * (fb1 + fb2));
+            let d = (pb - pa) / pa.max(1e-9) * 100.0;
+            diffs.push(d);
+            if pb > pa {
+                wins += 1;
+            }
+        }
+        let ma = median(&a_tps);
+        let mb = median(&b_tps);
+        let mean_d = diffs.iter().sum::<f64>() / diffs.len() as f64;
+        let var_d =
+            diffs.iter().map(|x| (x - mean_d).powi(2)).sum::<f64>() / ((diffs.len() - 1) as f64);
+        let half_ci = 2.262 * (var_d / diffs.len() as f64).sqrt();
+        println!(
+            "    ABBA10 {wname:<15}: A={ma:.2} -> B={mb:.2} tok/s (med {:+.2}%, 95%CI [{:+.2}%, {:+.2}%], wins={wins}/10) | p95_itl {:.2}->{:.2} ms | ttft {:.2}->{:.2} ms",
+            (mb - ma) / ma.max(1e-9) * 100.0,
+            mean_d - half_ci,
+            mean_d + half_ci,
+            median(&a_itl),
+            median(&b_itl),
+            median(&a_ttft),
+            median(&b_ttft),
+        );
+    }
+}

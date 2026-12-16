@@ -1866,4 +1866,126 @@ theorem identical_window_one_bit_or_forced_rejects_1019
     cases hSome'
     exact hNe (hBitEq v hv)
 
+-- ============================================================================
+-- 18. Issue #1033: Mixed `Union` (1 Unescaped `StringBody` + `Literal`/`LiteralUnion`)
+--     Complement-Filtered CPU Mask Equivalence (`F ∨ (¬F ∧ firstAllowed ∧ R) = F ∨ R`)
+-- ============================================================================
+
+/-- Reference byte-level union acceptance for a non-accepting `Frame::Union` combining
+    one unescaped `StringBody` branch (`accFree`) with 1+ literal/enum branches (`remAccs`)
+    (`#1033`). Empty tokens are disallowed since the union is non-accepting. -/
+def unionMixedRefAccept1033
+    (accFree : List UInt8 → Bool)
+    (remAccs : List (List UInt8 → Bool)) : List UInt8 → Bool
+  | [] => false
+  | b0 :: tail => accFree (b0 :: tail) || remAccs.any (fun acc => acc (b0 :: tail))
+
+/-- OR of per-branch sound first-byte masks over all non-free-text branches (`#1033`). -/
+def unionMixedRemAllowedFirst1033
+    (remAllowed : List (UInt8 → Bool)) (b0 : UInt8) : Bool :=
+  remAllowed.any (fun allow => allow b0)
+
+/-- `#1033` complement-filtered acceptance: evaluate the single unescaped `StringBody` branch
+    via `#968` `stringBodyGroupedAccept968` (`F`), and ONLY when `F = false` check non-empty
+    tokens whose first byte passes `unionMixedRemAllowedFirst1033` against the remaining
+    branches (`remBranches`). -/
+def unionMixedComplementAccept1033
+    (parentAllowedFree : UInt8 → Bool)
+    (accParentFree : List UInt8 → Bool)
+    (remBranches : List ((UInt8 → Bool) × (List UInt8 → Bool)))
+    (bytes : List UInt8) : Bool :=
+  let f := stringBodyGroupedAccept968 parentAllowedFree accParentFree bytes
+  if f then
+    true
+  else
+    match bytes with
+    | [] => false
+    | b0 :: tail =>
+      unionMixedRemAllowedFirst1033 (remBranches.map Prod.fst) b0 &&
+      (remBranches.map Prod.snd).any (fun acc => acc (b0 :: tail))
+
+private theorem rem_any_implies_allowed_first_1033
+    (remBranches : List ((UInt8 → Bool) × (List UInt8 → Bool)))
+    (hSound : ∀ p ∈ remBranches, ∀ b0 tail, p.2 (b0 :: tail) = true → p.1 b0 = true)
+    (b0 : UInt8) (tail : List UInt8)
+    (hAcc : (remBranches.map Prod.snd).any (fun acc => acc (b0 :: tail)) = true) :
+    unionMixedRemAllowedFirst1033 (remBranches.map Prod.fst) b0 = true := by
+  unfold unionMixedRemAllowedFirst1033
+  rw [List.any_eq_true] at hAcc ⊢
+  rcases hAcc with ⟨acc, hMem, hTrue⟩
+  rw [List.mem_map] at hMem
+  rcases hMem with ⟨p, hpMem, rfl⟩
+  exact ⟨p.1, List.mem_map.mpr ⟨p, hpMem, rfl⟩, hSound p hpMem b0 tail hTrue⟩
+
+/-- **Theorem 18a (`union_mixed_complement_accept_equiv_1033`, Issue #1033)**:
+    For any unescaped `StringBody` branch with sound `parentAllowedFree` and any list of
+    remaining `Literal`/`LiteralUnion` branches with sound first-byte masks `hRemSound`,
+    computing `F` once via `#968` and testing only `¬F` tokens passing `remAllowedFirst(b0)`
+    is 100% bit-identical to evaluating the full union reference (`F ∨ (¬F ∧ R) = F ∨ R`,
+    `0-ULP`). -/
+theorem union_mixed_complement_accept_equiv_1033
+    (parentAllowedFree : UInt8 → Bool)
+    (accParentFree : List UInt8 → Bool)
+    (hFreeSound : ∀ b0 tail, accParentFree (b0 :: tail) = true → parentAllowedFree b0 = true)
+    (remBranches : List ((UInt8 → Bool) × (List UInt8 → Bool)))
+    (hRemSound : ∀ p ∈ remBranches, ∀ b0 tail, p.2 (b0 :: tail) = true → p.1 b0 = true)
+    (bytes : List UInt8) :
+    unionMixedComplementAccept1033 parentAllowedFree accParentFree remBranches bytes =
+      unionMixedRefAccept1033 (stringBodyRefAccept968 accParentFree) (remBranches.map Prod.snd) bytes := by
+  unfold unionMixedComplementAccept1033
+  rw [string_body_grouped_accept_equiv_968 parentAllowedFree accParentFree hFreeSound bytes]
+  cases bytes with
+  | nil =>
+    simp [stringBodyRefAccept968, unionMixedRefAccept1033]
+  | cons b0 tail =>
+    simp only [unionMixedRefAccept1033]
+    cases hF : stringBodyRefAccept968 accParentFree (b0 :: tail)
+    · simp only [Bool.false_eq_true, ↓reduceIte, Bool.false_or]
+      cases hR : (remBranches.map Prod.snd).any (fun acc => acc (b0 :: tail))
+      · simp
+      · have hFirst := rem_any_implies_allowed_first_1033 remBranches hRemSound b0 tail hR
+        simp [hFirst]
+    · simp
+
+/-- **Theorem 18b (`union_mixed_complement_argmax_equiv_1033`, Issue #1033)**:
+    Replacing the general union scan with `unionMixedComplementAccept1033` preserves
+    `maskedArgmaxAux` identically for every vocabulary (including duplicate token IDs and
+    arbitrary branch orderings) and every logit vector (`0-ULP`). -/
+theorem union_mixed_complement_argmax_equiv_1033
+    (parentAllowedFree : UInt8 → Bool)
+    (accParentFree : List UInt8 → Bool)
+    (hFreeSound : ∀ b0 tail, accParentFree (b0 :: tail) = true → parentAllowedFree b0 = true)
+    (remBranches : List ((UInt8 → Bool) × (List UInt8 → Bool)))
+    (hRemSound : ∀ p ∈ remBranches, ∀ b0 tail, p.2 (b0 :: tail) = true → p.1 b0 = true)
+    (vocab : Nat → List UInt8) (logits : Nat → Int) (nVocab : Nat) :
+    maskedArgmaxAux
+      (fun t => unionMixedComplementAccept1033 parentAllowedFree accParentFree remBranches (vocab t))
+      logits nVocab =
+    maskedArgmaxAux
+      (fun t => unionMixedRefAccept1033 (stringBodyRefAccept968 accParentFree) (remBranches.map Prod.snd) (vocab t))
+      logits nVocab := by
+  apply maskedArgmaxAux_congr_1019
+  intro v _
+  exact union_mixed_complement_accept_equiv_1033
+    parentAllowedFree accParentFree hFreeSound remBranches hRemSound (vocab v)
+
+/-- **Theorem 18c (`union_mixed_premature_close_counterexample_1033`, Issue #1033)**:
+    Formal witness showing why naively relaxing `#988` `all -> any` (closing `"` on all
+    branches before checking the token's full bytes) is unsound:
+    - After `"SEA"`, token `X",` is rejected by free-text (`,` fails `}`) and by enum (`X` fails `"`),
+      so true union acceptance is `false`, whereas closing `"` first would accept `,` via enum (`true`).
+    - At empty prefix, token `SEA",` is rejected by free-text (`,` fails `}`) but accepted by enum,
+      so true union acceptance is `true`, whereas dropping enum at `"` would reject it (`false`). -/
+theorem union_mixed_premature_close_counterexample_1033 :
+    let accFreeClose : List UInt8 → Bool := fun suf => suf == [125] -- `}`
+    let accEnumSeaComma : List UInt8 → Bool := fun bs => bs == [83, 69, 65, 34, 44] -- `SEA",`
+    let accEnumAfterSea : List UInt8 → Bool := fun bs => bs == [34, 44] -- `",`
+    -- At empty prefix: `SEA",` is rejected by free-text (`false`) but accepted by union (`true`)
+    stringBodyRefAccept968 accFreeClose [83, 69, 65, 34, 44] = false ∧
+    unionMixedRefAccept1033 (stringBodyRefAccept968 accFreeClose) [accEnumSeaComma] [83, 69, 65, 34, 44] = true ∧
+    -- After `SEA`: `X",` is rejected by both free-text and enum (`false`), whereas naive union-parent `[44]` accepts `,` (`true`)
+    unionMixedRefAccept1033 (stringBodyRefAccept968 accFreeClose) [accEnumAfterSea] [88, 34, 44] = false ∧
+    stringBodyRefAccept968 (fun suf => suf == [125] || suf == [44]) [88, 34, 44] = true := by
+  decide
+
 end LeanSonic.Proofs.GrammarBitset
