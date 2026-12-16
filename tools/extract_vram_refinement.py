@@ -50,6 +50,10 @@ TARGET_FUNCTION_BINDINGS: tuple[tuple[str, str, str], ...] = (
     (SOURCE_REL_PATH, "VramState", "within_budget"),
     (SOURCE_REL_PATH, "", "ceil_div"),
     (SOURCE_REL_PATH, "", "grow_kv_step"),
+    (SOURCE_REL_PATH, "VramBudgetLedger", "new"),
+    (SOURCE_REL_PATH, "VramBudgetLedger", "budget_bytes"),
+    (SOURCE_REL_PATH, "VramBudgetLedger", "committed_bytes"),
+    (SOURCE_REL_PATH, "VramBudgetLedger", "remaining_bytes"),
     (SOURCE_REL_PATH, "VramBudgetLedger", "try_reserve"),
     (SOURCE_REL_PATH, "VramBudgetLedger", "release"),
 )
@@ -213,6 +217,16 @@ def validate_extracted_functions(src: str) -> tuple[dict[str, str], str]:
                     "if next.used_bytes() <= s.budget_bytes",
                 ),
             )
+        elif name == "new":
+            _require_clauses(name, body, ("budget_bytes,", "committed_bytes: 0"))
+        elif name == "budget_bytes":
+            _require_clauses(name, body, ("self.budget_bytes",))
+        elif name == "committed_bytes":
+            _require_clauses(name, body, ("self.committed_bytes",))
+        elif name == "remaining_bytes":
+            if body.count(".saturating_sub(") != 1:
+                raise ValueError("`remaining_bytes` expected 1 `.saturating_sub(` call")
+            _require_clauses(name, body, ("self.budget_bytes.saturating_sub(self.committed_bytes)",))
         elif name == "try_reserve":
             if ".saturating_add(" in body:
                 raise ValueError(
@@ -259,7 +273,7 @@ def u64MaxNat : Nat := 18446744073709551615
 /-- Exact `2^64` modulus (`u64MaxNat + 1`). -/
 def u64Mod : Nat := 18446744073709551616
 
-/-- SHA-256 of the extracted Rust `vram_admission.rs` function slices (14 functions). -/
+/-- SHA-256 of the extracted Rust `vram_admission.rs` function slices (18 functions). -/
 def extractedRustSourceSha256 : String :=
   "{source_sha256}"
 
@@ -419,6 +433,22 @@ def rustGrowKvStep (s : VramState) (deltaTokens : Nat) : GrowResult :=
     else
       .contextLimitReached s.kvCapTokens
 
+/-- Lowered Rust `VramBudgetLedger::new` (`committedBytes = 0`, #1006). -/
+def rustLedgerNew (budgetBytes : Nat) : VramLedger :=
+  {{ budgetBytes := budgetBytes, committedBytes := 0 }}
+
+/-- Lowered Rust `VramBudgetLedger::budget_bytes` (#1006). -/
+def rustLedgerBudgetBytes (l : VramLedger) : Nat :=
+  l.budgetBytes
+
+/-- Lowered Rust `VramBudgetLedger::committed_bytes` (#1006). -/
+def rustLedgerCommittedBytes (l : VramLedger) : Nat :=
+  l.committedBytes
+
+/-- Lowered Rust `VramBudgetLedger::remaining_bytes` (`saturating_sub`, #1006). -/
+def rustLedgerRemainingBytes (l : VramLedger) : Nat :=
+  rustSaturatingSub l.budgetBytes l.committedBytes
+
 /-- Lowered Rust `VramBudgetLedger::try_reserve` (checked addition preventing `usize::MAX` saturation over-reserve, #761). -/
 def rustLedgerTryReserve (l : VramLedger) (bytes : Nat) : Option VramLedger :=
   match rustCheckedAdd l.committedBytes bytes with
@@ -451,6 +481,10 @@ abbrev used_bytes := rustVramStateUsedBytes
 abbrev within_budget := rustVramStateWithinBudget
 abbrev ceil_div := rustCeilDiv
 abbrev grow_kv_step := rustGrowKvStep
+abbrev new := rustLedgerNew
+abbrev budget_bytes := rustLedgerBudgetBytes
+abbrev committed_bytes := rustLedgerCommittedBytes
+abbrev remaining_bytes := rustLedgerRemainingBytes
 abbrev try_reserve := rustLedgerTryReserve
 abbrev release := rustLedgerRelease
 
@@ -459,9 +493,9 @@ end LeanSonic.Generated.VramAdmissionRustModel
 
 
 def run_self_test(rust_src: str) -> int:
-    # 1. Clean production source must succeed across all 14 functions
+    # 1. Clean production source must succeed across all 18 functions
     bodies, sha = validate_extracted_functions(rust_src)
-    assert len(bodies) == len(TARGET_FUNCTIONS) == 14 and len(sha) == 64
+    assert len(bodies) == len(TARGET_FUNCTIONS) == 18 and len(sha) == 64
 
     # 2. Negative test (#637 Gate 1): mutating one `saturating_mul` to `wrapping_mul` MUST fail
     mutated = rust_src.replace(".saturating_mul(n_seqs)", ".wrapping_mul(n_seqs)", 1)
@@ -519,7 +553,7 @@ def run_self_test(rust_src: str) -> int:
 
     print(
         "[PASS] vram_admission refinement extractor self-test: "
-        "14 functions clean + planted `wrapping_mul`, `try_reserve` saturating_add, "
+        "18 functions clean + planted `wrapping_mul`, `try_reserve` saturating_add, "
         "and 3 `memory_plan_fits` strict-inequality relaxations rejected."
     )
     return 0
@@ -554,12 +588,12 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 1
-        print(f"[PASS] vram_admission Rust->Lean refinement model synced (14 fns, sha256={sha[:16]}...).")
+        print(f"[PASS] vram_admission Rust->Lean refinement model synced (18 fns, sha256={sha[:16]}...).")
         return 0
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(rendered, encoding="utf-8")
-    print(f"[INFO] Wrote {out_path} (14 fns, source sha256={sha[:16]}...)")
+    print(f"[INFO] Wrote {out_path} (18 fns, source sha256={sha[:16]}...)")
     return 0
 
 

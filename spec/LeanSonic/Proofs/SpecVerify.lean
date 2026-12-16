@@ -2894,4 +2894,239 @@ theorem ir_suffix_copy_run_guards_999_exact (n gram win endPos minEnd i maxK : N
     rw [hSat]
   · simp [irSuffixCyclicOutIdx999Expr, suffixCyclicOutIdx999, LeanSonic.Core.LowRustIR.evalU64]
 
+-- ============================================================================
+-- Issue #1008: `spec_sampling.rs` Remaining Functions & Branch Guards LowRustIR SSOT
+-- ============================================================================
+
+def samplingDefaultSeed1008 : Nat := 42
+def samplingDefaultTopK1008 : Nat := 0
+def treeCfgDefaultRootWidth1008 : Nat := 2
+def treeCfgDefaultBranchDepth1008 : Nat := 2
+def treeCfgDefaultTailLen1008 : Nat := 3
+def treeCfgDefaultMaxVerifyBatch1008 : Nat := 8
+def diracSuffixSupportLen1008 : Nat := 1
+def draftTempDefaultConfPct1008 : Nat := 50
+def draftTempDefaultAlphaPct1008 : Nat := 20
+
+def samplingIsGreedyBits1008 (isFinite tempPos : Nat) : Bool :=
+  decide (isFinite = 0) || decide (tempPos = 0)
+
+def sparseProbIdMatches1008 (id tok : Nat) : Bool :=
+  decide (id = tok)
+
+def clzllGumbelUsesLog1p1008 (vLtHalf : Nat) : Bool :=
+  !decide (vLtHalf = 0)
+
+def treeNodeHasParent1008 (hasParent parentIdx targetIdx : Nat) : Bool :=
+  (!decide (hasParent = 0)) && decide (parentIdx = targetIdx)
+
+def draftTempCapDisabled1008 (capPos targetFinite targetPos : Nat) : Bool :=
+  decide (capPos = 0) || decide (targetFinite = 0) || decide (targetPos = 0)
+
+def draftTempObserveValid1008 (drafted : Nat) : Bool :=
+  !decide (drafted = 0)
+
+def draftTempAcceptedClamped1008 (accepted drafted : Nat) : Nat :=
+  Nat.min accepted drafted
+
+def coupledVerifySubkey1008 (slot : Nat) : Nat :=
+  slot
+
+def irSamplingDefaultSeed1008Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "sampling_default_seed_1008_ir"
+    doc := "Lean #1008 LowRustIR: default deterministic SplitMix64 sampling seed (42)."
+    params := []
+    body := .retU64 (.lit samplingDefaultSeed1008) }
+
+def irSamplingDefaultTopK1008Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "sampling_default_top_k_1008_ir"
+    doc := "Lean #1008 LowRustIR: default SamplingConfig top_k (0 = disabled)."
+    params := []
+    body := .retU64 (.lit samplingDefaultTopK1008) }
+
+def irSamplingIsGreedyBits1008Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .or (.eq (.var "is_finite") (.lit 0)) (.eq (.var "temp_pos") (.lit 0))
+
+def irSamplingIsGreedyBits1008Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "sampling_is_greedy_bits_1008_ir"
+    doc := "Lean #1008 LowRustIR: greedy predicate (!temperature.is_finite() || temperature <= 0.0)."
+    params := [("is_finite", .u64), ("temp_pos", .u64)]
+    body := .retBool irSamplingIsGreedyBits1008Expr }
+
+def irSparseProbIdMatches1008Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .eq (.var "id") (.var "tok")
+
+def irSparseProbIdMatches1008Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "sparse_prob_id_matches_1008_ir"
+    doc := "Lean #1008 LowRustIR: sparse distribution token-ID match guard."
+    params := [("id", .u64), ("tok", .u64)]
+    body := .retBool irSparseProbIdMatches1008Expr }
+
+def irClzllGumbelUsesLog1p1008Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .not (.eq (.var "v_lt_half") (.lit 0))
+
+def irClzllGumbelUsesLog1p1008Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "clzll_gumbel_uses_log1p_1008_ir"
+    doc := "Lean #1008 LowRustIR: tail-exact Gumbel branch selector (-log1p(-v) when v < 0.5)."
+    params := [("v_lt_half", .u64)]
+    body := .retBool irClzllGumbelUsesLog1p1008Expr }
+
+def irTreeCfgDefaultRootWidth1008Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "tree_cfg_default_root_width_1008_ir"
+    doc := "Lean #1008 LowRustIR: default TailGraftedTreeConfig root_width (2)."
+    params := []
+    body := .retU64 (.lit treeCfgDefaultRootWidth1008) }
+
+def irTreeCfgDefaultBranchDepth1008Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "tree_cfg_default_branch_depth_1008_ir"
+    doc := "Lean #1008 LowRustIR: default TailGraftedTreeConfig branch_depth (2)."
+    params := []
+    body := .retU64 (.lit treeCfgDefaultBranchDepth1008) }
+
+def irTreeCfgDefaultTailLen1008Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "tree_cfg_default_tail_len_1008_ir"
+    doc := "Lean #1008 LowRustIR: default TailGraftedTreeConfig tail_len (3)."
+    params := []
+    body := .retU64 (.lit treeCfgDefaultTailLen1008) }
+
+def irTreeCfgDefaultMaxVerifyBatch1008Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "tree_cfg_default_max_verify_batch_1008_ir"
+    doc := "Lean #1008 LowRustIR: default TailGraftedTreeConfig max_verify_batch (8)."
+    params := []
+    body := .retU64 (.lit treeCfgDefaultMaxVerifyBatch1008) }
+
+def irTreeNodeHasParent1008Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .and (.not (.eq (.var "has_parent") (.lit 0))) (.eq (.var "parent_idx") (.var "target_idx"))
+
+def irTreeNodeHasParent1008Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "tree_node_has_parent_1008_ir"
+    doc := "Lean #1008 LowRustIR: TailGraftedTree::children_of parent-index match predicate."
+    params := [("has_parent", .u64), ("parent_idx", .u64), ("target_idx", .u64)]
+    body := .retBool irTreeNodeHasParent1008Expr }
+
+def irDiracSuffixSupportLen1008Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "dirac_suffix_support_len_1008_ir"
+    doc := "Lean #1008 LowRustIR: Dirac point-mass suffix distribution support cardinality (1)."
+    params := []
+    body := .retU64 (.lit diracSuffixSupportLen1008) }
+
+def irDraftTempDefaultConfPct1008Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "draft_temp_default_conf_pct_1008_ir"
+    doc := "Lean #1008 LowRustIR: default DraftTempCapController ema_conf percent (50 -> 0.5)."
+    params := []
+    body := .retU64 (.lit draftTempDefaultConfPct1008) }
+
+def irDraftTempDefaultAlphaPct1008Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "draft_temp_default_alpha_pct_1008_ir"
+    doc := "Lean #1008 LowRustIR: default DraftTempCapController alpha percent (20 -> 0.2)."
+    params := []
+    body := .retU64 (.lit draftTempDefaultAlphaPct1008) }
+
+def irDraftTempCapDisabled1008Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .or
+    (.or (.eq (.var "cap_pos") (.lit 0)) (.eq (.var "target_finite") (.lit 0)))
+    (.eq (.var "target_pos") (.lit 0))
+
+def irDraftTempCapDisabled1008Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "draft_temp_cap_disabled_1008_ir"
+    doc := "Lean #1008 LowRustIR: DraftTempCapController bypass guard (disabled/non-positive temp)."
+    params := [("cap_pos", .u64), ("target_finite", .u64), ("target_pos", .u64)]
+    body := .retBool irDraftTempCapDisabled1008Expr }
+
+def irDraftTempObserveValid1008Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .not (.eq (.var "drafted") (.lit 0))
+
+def irDraftTempObserveValid1008Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "draft_temp_observe_valid_1008_ir"
+    doc := "Lean #1008 LowRustIR: DraftTempCapController::observe_acceptance non-zero drafted guard."
+    params := [("drafted", .u64)]
+    body := .retBool irDraftTempObserveValid1008Expr }
+
+def irDraftTempAcceptedClamped1008Expr : LeanSonic.Core.LowRustIR.U64Expr :=
+  .min (.var "accepted") (.var "drafted")
+
+def irDraftTempAcceptedClamped1008Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "draft_temp_accepted_clamped_1008_ir"
+    doc := "Lean #1008 LowRustIR: bounded acceptance numerator min(accepted, drafted) <= drafted."
+    params := [("accepted", .u64), ("drafted", .u64)]
+    body := .retU64 irDraftTempAcceptedClamped1008Expr }
+
+def irCoupledVerifySubkey1008Expr : LeanSonic.Core.LowRustIR.U64Expr :=
+  .var "slot"
+
+def irCoupledVerifySubkey1008Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "coupled_verify_subkey_1008_ir"
+    doc := "Lean #1008 LowRustIR: distinct counter-RNG subkey slot (0=draft, 1=accept, 2=resample)."
+    params := [("slot", .u64)]
+    body := .retU64 irCoupledVerifySubkey1008Expr }
+
+def specSamplingRemainingLowRustIr1008Fns : List LeanSonic.Core.LowRustIR.FnDecl :=
+  [ irSamplingDefaultSeed1008Fn
+  , irSamplingDefaultTopK1008Fn
+  , irSamplingIsGreedyBits1008Fn
+  , irSparseProbIdMatches1008Fn
+  , irClzllGumbelUsesLog1p1008Fn
+  , irTreeCfgDefaultRootWidth1008Fn
+  , irTreeCfgDefaultBranchDepth1008Fn
+  , irTreeCfgDefaultTailLen1008Fn
+  , irTreeCfgDefaultMaxVerifyBatch1008Fn
+  , irTreeNodeHasParent1008Fn
+  , irDiracSuffixSupportLen1008Fn
+  , irDraftTempDefaultConfPct1008Fn
+  , irDraftTempDefaultAlphaPct1008Fn
+  , irDraftTempCapDisabled1008Fn
+  , irDraftTempObserveValid1008Fn
+  , irDraftTempAcceptedClamped1008Fn
+  , irCoupledVerifySubkey1008Fn ]
+
+theorem ir_spec_sampling_remaining_guards_1008_exact
+    (isFinite tempPos id tok vLtHalf hasParent parentIdx targetIdx
+      capPos targetFinite targetPos drafted accepted slot : Nat) :
+    let env : LeanSonic.Core.LowRustIR.Env :=
+      { u64Val := fun s =>
+          match s with
+          | "is_finite" => isFinite | "temp_pos" => tempPos | "id" => id | "tok" => tok
+          | "v_lt_half" => vLtHalf | "has_parent" => hasParent | "parent_idx" => parentIdx
+          | "target_idx" => targetIdx | "cap_pos" => capPos | "target_finite" => targetFinite
+          | "target_pos" => targetPos | "drafted" => drafted | "accepted" => accepted
+          | "slot" => slot | _ => 0
+        boolVal := fun _ => false }
+    LeanSonic.Core.LowRustIR.evalBool env irSamplingIsGreedyBits1008Expr =
+      samplingIsGreedyBits1008 isFinite tempPos ∧
+    LeanSonic.Core.LowRustIR.evalBool env irSparseProbIdMatches1008Expr =
+      sparseProbIdMatches1008 id tok ∧
+    LeanSonic.Core.LowRustIR.evalBool env irClzllGumbelUsesLog1p1008Expr =
+      clzllGumbelUsesLog1p1008 vLtHalf ∧
+    LeanSonic.Core.LowRustIR.evalBool env irTreeNodeHasParent1008Expr =
+      treeNodeHasParent1008 hasParent parentIdx targetIdx ∧
+    LeanSonic.Core.LowRustIR.evalBool env irDraftTempCapDisabled1008Expr =
+      draftTempCapDisabled1008 capPos targetFinite targetPos ∧
+    LeanSonic.Core.LowRustIR.evalBool env irDraftTempObserveValid1008Expr =
+      draftTempObserveValid1008 drafted ∧
+    LeanSonic.Core.LowRustIR.evalU64 env irDraftTempAcceptedClamped1008Expr =
+      draftTempAcceptedClamped1008 accepted drafted ∧
+    LeanSonic.Core.LowRustIR.evalU64 env irCoupledVerifySubkey1008Expr =
+      coupledVerifySubkey1008 slot := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;>
+    simp [irSamplingIsGreedyBits1008Expr, samplingIsGreedyBits1008,
+      irSparseProbIdMatches1008Expr, sparseProbIdMatches1008,
+      irClzllGumbelUsesLog1p1008Expr, clzllGumbelUsesLog1p1008,
+      irTreeNodeHasParent1008Expr, treeNodeHasParent1008,
+      irDraftTempCapDisabled1008Expr, draftTempCapDisabled1008,
+      irDraftTempObserveValid1008Expr, draftTempObserveValid1008,
+      irDraftTempAcceptedClamped1008Expr, draftTempAcceptedClamped1008,
+      irCoupledVerifySubkey1008Expr, coupledVerifySubkey1008,
+      LeanSonic.Core.LowRustIR.evalBool, LeanSonic.Core.LowRustIR.evalU64]
+
+theorem spec_sampling_defaults_and_bounds_1008 (accepted drafted : Nat) :
+    1 + treeCfgDefaultRootWidth1008 * treeCfgDefaultBranchDepth1008 + treeCfgDefaultTailLen1008 =
+      treeCfgDefaultMaxVerifyBatch1008 ∧
+    draftTempAcceptedClamped1008 accepted drafted ≤ drafted ∧
+    draftTempDefaultConfPct1008 ≤ 100 ∧
+    draftTempDefaultAlphaPct1008 ≤ 100 ∧
+    coupledVerifySubkey1008 0 ≠ coupledVerifySubkey1008 1 ∧
+    coupledVerifySubkey1008 1 ≠ coupledVerifySubkey1008 2 ∧
+    coupledVerifySubkey1008 0 ≠ coupledVerifySubkey1008 2 := by
+  refine ⟨by decide, Nat.min_le_right _ _, by decide, by decide, by decide, by decide, by decide⟩
+
 end LeanSonic.Proofs

@@ -740,4 +740,38 @@ theorem rust_ledger_release_exact_and_preserves_budget (l : VramLedger) (bytes :
   dsimp only
   omega
 
+/-- **Theorem 24 (`rust_ledger_new_and_getters_exact_1006`, Issue #1006)**:
+    `VramBudgetLedger::new(budget)` initializes `committedBytes = 0`, preserves `budget_bytes = budget`,
+    yields `remaining_bytes = budget`, and satisfies the ledger budget invariant `committed ≤ budget`. -/
+theorem rust_ledger_new_and_getters_exact_1006 (budget : Nat) :
+    let l := rustLedgerNew budget
+    rustLedgerBudgetBytes l = budget ∧
+    rustLedgerCommittedBytes l = 0 ∧
+    rustLedgerRemainingBytes l = budget ∧
+    l.committedBytes ≤ l.budgetBytes := by
+  simp [rustLedgerNew, rustLedgerBudgetBytes, rustLedgerCommittedBytes,
+    rustLedgerRemainingBytes, rustSaturatingSub]
+
+/-- **Theorem 25 (`rust_ledger_remaining_bytes_exact_1006`, Issue #1006)**:
+    Whenever `l.committedBytes ≤ l.budgetBytes`, `committed + remaining_bytes = budget`;
+    otherwise `remaining_bytes` saturates fail-closed at `0`. -/
+theorem rust_ledger_remaining_bytes_exact_1006 (l : VramLedger) :
+    (l.committedBytes ≤ l.budgetBytes →
+      rustLedgerCommittedBytes l + rustLedgerRemainingBytes l = rustLedgerBudgetBytes l) ∧
+    (l.budgetBytes ≤ l.committedBytes → rustLedgerRemainingBytes l = 0) := by
+  unfold rustLedgerCommittedBytes rustLedgerRemainingBytes rustLedgerBudgetBytes rustSaturatingSub
+  constructor <;> intro h <;> omega
+
+/-- **Theorem 26 (`rust_ledger_try_reserve_decreases_remaining_1006`, Issue #1006)**:
+    Every accepted `try_reserve(bytes)` leaves `budget_bytes` unchanged and reduces
+    `remaining_bytes` by exact `bytes` without underflow. -/
+theorem rust_ledger_try_reserve_decreases_remaining_1006
+    (l l' : VramLedger) (bytes : Nat)
+    (hOk : rustLedgerTryReserve l bytes = some l') :
+    rustLedgerBudgetBytes l' = rustLedgerBudgetBytes l ∧
+    rustLedgerRemainingBytes l' + bytes = rustLedgerRemainingBytes l := by
+  have ⟨hBud, hCom, hLe⟩ := rust_ledger_try_reserve_sound l l' bytes hOk
+  unfold rustLedgerBudgetBytes rustLedgerRemainingBytes rustSaturatingSub at *
+  omega
+
 end LeanSonic.Proofs.VramAdmissionRefinement
