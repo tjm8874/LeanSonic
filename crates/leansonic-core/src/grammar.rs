@@ -1195,6 +1195,32 @@ impl GrammarState {
         )
     }
 
+    /// If `self` is a normalized, non-accepting single-frame non-empty `Frame::Union(branches)`
+    /// whose branches ALL have top frame `Frame::Literal { bytes, pos }` with **exactly 1
+    /// remaining byte** equal to the SAME `b0`, returns `Some(b0)` (`#1002`).
+    #[inline]
+    pub fn union_shared_one_byte_literal(&self) -> Option<u8> {
+        if self.is_accepting() {
+            return None;
+        }
+        let [Frame::Union(branches)] = self.stack.as_slice() else {
+            return None;
+        };
+        let first = branches.first()?;
+        let b0 = match first.stack.last() {
+            Some(Frame::Literal { bytes, pos }) if bytes.len() == *pos + 1 => bytes[*pos],
+            _ => return None,
+        };
+        for br in &branches[1..] {
+            match br.stack.last() {
+                Some(Frame::Literal { bytes, pos })
+                    if bytes.len() == *pos + 1 && bytes[*pos] == b0 => {}
+                _ => return None,
+            }
+        }
+        Some(b0)
+    }
+
     /// Returns the `#987` pre-classification mode (`0` = outside string, `1` = inside unescaped
     /// string, `2` = inside string immediately after `\`) when the active top frame is
     /// `Frame::AnyJsonObj { depth >= 1, .. }`.
@@ -2083,6 +2109,9 @@ pub struct CompiledGrammar {
     /// `#988` `Union` all-`StringBody` mode: `0` = legacy Arm A, `1` = per-branch OR Arm B,
     /// `2` = default shared single-evaluation Arm C (`0 B` extra memory).
     union_string_body_mode_988: u8,
+    /// `#1002` `Union` shared 1-byte `Literal` mode: `0` = legacy Arm A, `1` = per-branch `#957`
+    /// OR Arm B, `2` = default shared single-`advance_byte` Arm C (`0 B` extra memory).
+    union_one_byte_literal_mode_1002: u8,
     /// Pre-classified 3-mode allow masks for `Frame::AnyJsonObj { depth >= 1 }` (`#987`).
     any_json_obj_always_masks: Arc<[AllowBitset; 3]>,
     /// Per-mode exception token IDs requiring `(depth, parent)` re-evaluation (`#987`).
@@ -2139,6 +2168,7 @@ impl CompiledGrammar {
             string_body_escaped_close_groups: Arc::clone(&vocab.string_body_escaped_close_groups),
             string_body_escaped_enabled_986: true,
             union_string_body_mode_988: 2,
+            union_one_byte_literal_mode_1002: 2,
             any_json_obj_always_masks: Arc::clone(&vocab.any_json_obj_always_masks),
             any_json_obj_recheck_tids: Arc::clone(&vocab.any_json_obj_recheck_tids),
             any_json_obj_fast_enabled_987: true,
@@ -2194,6 +2224,7 @@ impl CompiledGrammar {
             string_body_escaped_close_groups: Arc::clone(&self.string_body_escaped_close_groups),
             string_body_escaped_enabled_986: self.string_body_escaped_enabled_986,
             union_string_body_mode_988: self.union_string_body_mode_988,
+            union_one_byte_literal_mode_1002: self.union_one_byte_literal_mode_1002,
             any_json_obj_always_masks: Arc::clone(&self.any_json_obj_always_masks),
             any_json_obj_recheck_tids: Arc::clone(&self.any_json_obj_recheck_tids),
             any_json_obj_fast_enabled_987: self.any_json_obj_fast_enabled_987,
@@ -2248,6 +2279,97 @@ impl CompiledGrammar {
     /// `1` = per-branch mask OR Arm B, `2` = default shared single evaluation Arm C).
     pub fn set_union_string_body_mode_988(&mut self, mode: u8) {
         self.union_string_body_mode_988 = mode.min(2);
+    }
+
+    /// Select `#1002` `Union` shared 1-byte `Literal` evaluation mode for ABBA ablation (`0` = legacy
+    /// Arm A, `1` = per-branch `#957` OR Arm B, `2` = default shared single-`advance_byte` Arm C).
+    pub fn set_union_one_byte_literal_mode_1002(&mut self, mode: u8) {
+        self.union_one_byte_literal_mode_1002 = mode.min(2);
+    }
+
+    /// Zero-clone check whether `post` (obtained from `state.advance_byte(b0)`) accepts the ENTIRE
+    /// remaining slice `rest` along one consistent surviving branch (`#1002`). Never switches
+    /// branches mid-token and handles both collapsed single-branch and multi-branch `Union` states.
+    #[inline]
+    fn can_accept_post_union_bytes(post: &GrammarState, rest: &[u8]) -> bool {
+        if rest.is_empty() {
+            return true;
+        }
+        match post.stack.as_slice() {
+            [Frame::Union(post_branches)] => post_branches
+                .iter()
+                .any(|br| Self::can_accept_post_union_bytes(br, rest)),
+            _ => post.can_accept_bytes(rest),
+        }
+    }
+
+    /// Shared `#1002` Arm C enumeration of all token IDs allowed in a `Union` whose branches all
+    /// wait on the same remaining 1-byte `Literal(b0)` with an existing `SecondByteBucket`.
+    /// Calls `on_allowed(tid)` for each accepted token ID (preserving duplicate-byte token IDs)
+    /// and exits immediately if `on_allowed` returns `false` (used by `hUnique`).
+    fn visit_union_one_byte_literal_allowed(
+        &self,
+        post: &GrammarState,
+        sb: &SecondByteBucket,
+        mut on_allowed: impl FnMut(u32) -> bool,
+    ) {
+        for &tid in &sb.len1_tids {
+            if !on_allowed(tid) {
+                return;
+            }
+        }
+        if let [Frame::Union(post_branches)] = post.stack.as_slice() {
+            let mut next_allowed = [0u64; 4];
+            let mut br_allowed: Vec<[u64; 4]> = Vec::with_capacity(post_branches.len());
+            for br in post_branches {
+                let m = br.allowed_bytes();
+                for i in 0..4 {
+                    next_allowed[i] |= m[i];
+                }
+                br_allowed.push(m);
+            }
+            let mut active: Vec<&GrammarState> = Vec::with_capacity(post_branches.len());
+            for (wi, &word) in next_allowed.iter().enumerate() {
+                let mut w = word;
+                while w != 0 {
+                    let bit = w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    let b1 = ((wi << 6) + bit) as u8;
+                    active.clear();
+                    for (br, bm) in post_branches.iter().zip(br_allowed.iter()) {
+                        if ((bm[wi] >> bit) & 1) != 0 {
+                            active.push(br);
+                        }
+                    }
+                    for &tid in sb.slice_for_second_byte(b1) {
+                        let bytes = &self.vocab_bytes[tid as usize];
+                        if active
+                            .iter()
+                            .any(|br| Self::can_accept_post_union_bytes(br, &bytes[1..]))
+                            && !on_allowed(tid)
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+        } else {
+            let next_allowed = post.allowed_bytes();
+            for (wi, &word) in next_allowed.iter().enumerate() {
+                let mut w = word;
+                while w != 0 {
+                    let bit = w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    let b1 = ((wi << 6) + bit) as u8;
+                    for &tid in sb.slice_for_second_byte(b1) {
+                        let bytes = &self.vocab_bytes[tid as usize];
+                        if post.can_accept_bytes(&bytes[1..]) && !on_allowed(tid) {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Enable/disable `#987` `Frame::AnyJsonObj` 3-mode relative-depth fast mask for ABBA ablation.
@@ -2502,6 +2624,58 @@ impl CompiledGrammar {
                 }
             }
             bs
+        } else if let Some((b0, sb, post_opt)) = (self.union_one_byte_literal_mode_1002 != 0)
+            .then(|| state.union_shared_one_byte_literal())
+            .flatten()
+            .and_then(|b0| {
+                let sb = self.second_byte_index[b0 as usize].as_ref()?;
+                if self.union_one_byte_literal_mode_1002 == 1 {
+                    Some((b0, sb, None))
+                } else {
+                    let post = state.advance_byte(b0)?;
+                    Some((b0, sb, Some(post)))
+                }
+            })
+        {
+            // Issue #1002 (`union_one_byte_literal_indexed_equiv_1002`):
+            // All branches in top-level non-accepting `Frame::Union` wait on the exact same
+            // remaining 1-byte `Literal(b0)` with an existing `SecondByteBucket` (`0 B` extra RAM).
+            // Arm B (`1`): run per-branch `#957` evaluation and OR into `bs`.
+            // Arm C (`2`, default): compute `post = state.advance_byte(b0)` ONCE, enumerate
+            // `post.allowed_bytes()` second bytes ONCE, and check consistent whole-tail branch acceptance.
+            let _ = b0;
+            let mut bs = AllowBitset::new_empty(n_vocab);
+            if let Some(post) = post_opt {
+                self.visit_union_one_byte_literal_allowed(&post, sb, |tid| {
+                    bs.allow(tid as usize);
+                    true
+                });
+            } else if let [Frame::Union(branches)] = state.stack.as_slice() {
+                for &tid in &sb.len1_tids {
+                    bs.allow(tid as usize);
+                }
+                for br in branches {
+                    let mut br_next = br.clone();
+                    br_next.stack.pop();
+                    br_next.normalize();
+                    let next_allowed = br_next.allowed_bytes();
+                    for (wi, &word) in next_allowed.iter().enumerate() {
+                        let mut w = word;
+                        while w != 0 {
+                            let bit = w.trailing_zeros() as usize;
+                            w &= w - 1;
+                            let b1 = ((wi << 6) + bit) as u8;
+                            for &tid in sb.slice_for_second_byte(b1) {
+                                let bytes = &self.vocab_bytes[tid as usize];
+                                if br_next.can_accept_bytes(&bytes[1..]) {
+                                    bs.allow(tid as usize);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            bs
         } else if let Some(Frame::Literal { bytes: lit, pos }) = state.stack.last() {
             // Issue #957 (`literal_one_byte_second_byte_split_equiv_957` &
             // `literal_prefix_shared_next_state_equiv_957`): hoist post-literal state `S'` and
@@ -2737,6 +2911,69 @@ impl CompiledGrammar {
         if let Some(mode) = state.any_json_obj_mode() {
             if self.any_json_obj_always_masks[mode].count_allowed() > 1 {
                 return None;
+            }
+        }
+        if self.union_one_byte_literal_mode_1002 != 0 {
+            if let Some(b0) = state.union_shared_one_byte_literal() {
+                if let Some(sb) = &self.second_byte_index[b0 as usize] {
+                    if self.union_one_byte_literal_mode_1002 == 1 {
+                        if let [Frame::Union(branches)] = state.stack.as_slice() {
+                            let mut found: Option<u32> = None;
+                            let mut record = |tid: u32| -> bool {
+                                if let Some(prev) = found {
+                                    if prev != tid {
+                                        return false;
+                                    }
+                                } else {
+                                    found = Some(tid);
+                                }
+                                true
+                            };
+                            for &tid in &sb.len1_tids {
+                                if !record(tid) {
+                                    return None;
+                                }
+                            }
+                            for br in branches {
+                                let mut br_next = br.clone();
+                                br_next.stack.pop();
+                                br_next.normalize();
+                                let next_allowed = br_next.allowed_bytes();
+                                for (wi, &word) in next_allowed.iter().enumerate() {
+                                    let mut w = word;
+                                    while w != 0 {
+                                        let bit = w.trailing_zeros() as usize;
+                                        w &= w - 1;
+                                        let b1 = ((wi << 6) + bit) as u8;
+                                        for &tid in sb.slice_for_second_byte(b1) {
+                                            let bytes = &self.vocab_bytes[tid as usize];
+                                            if br_next.can_accept_bytes(&bytes[1..]) && !record(tid)
+                                            {
+                                                return None;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            return found;
+                        }
+                    } else if let Some(post) = state.advance_byte(b0) {
+                        let mut found: Option<u32> = None;
+                        let mut multiple = false;
+                        self.visit_union_one_byte_literal_allowed(&post, sb, |tid| {
+                            if let Some(prev) = found {
+                                if prev != tid {
+                                    multiple = true;
+                                    return false;
+                                }
+                            } else {
+                                found = Some(tid);
+                            }
+                            true
+                        });
+                        return if multiple { None } else { found };
+                    }
+                }
             }
         }
         if let Some(Frame::Literal { bytes: lit, pos }) = state.stack.last() {
@@ -4471,6 +4708,150 @@ mod tests {
             !st_esc_union.is_union_all_unescaped_string_body(),
             "escaped=true union must NOT enter #988 unescaped fast path"
         );
+    }
+
+    #[test]
+    fn union_shared_one_byte_literal_fast_mask_0ulp_1002() {
+        let vocab: Vec<Vec<u8>> = vec![
+            b"".to_vec(),                            // 0: empty
+            b" ".to_vec(),                           // 1: bare space
+            b" ".to_vec(),                           // 2: duplicate bare space ID (must preserve!)
+            b" \"".to_vec(),                         // 3: space + quote
+            b" \"123 Main".to_vec(),                 // 4: space + quote + string body
+            b" \"a\", \"zip\": \"1\"".to_vec(),      // 5: branch 0 only
+            b" \"a\", \"country\": \"JP\"".to_vec(), // 6: branch 1 only
+            b" \"a\", \"region7\": \"X\"".to_vec(),  // 7: branch 7 only
+            b" \"a\", \"bad\": \"X\"".to_vec(),      // 8: invalid key
+            b" 42".to_vec(),                         // 9: integer branch
+            b" null".to_vec(),                       // 10: null branch
+            b" true".to_vec(),                       // 11: bool branch
+            b" false".to_vec(),                      // 12: bool branch
+            b" trull".to_vec(),                      // 13: cross-branch hop trap (`t` vs `null`)
+            b" \"bad\x07\"".to_vec(),                // 14: invalid ctrl byte after quote
+            b"\"".to_vec(),                          // 15: wrong first byte
+            b"a".to_vec(),                           // 16: wrong first byte
+            b" \"a\"}".to_vec(),                     // 17: close-brace after string
+        ];
+        let shared = SharedGrammarVocab::from_vocab_bytes(vocab.clone());
+
+        let verify_lit_union = |st: &GrammarState, expect_b0: Option<u8>, label: &str| {
+            assert_eq!(
+                st.union_shared_one_byte_literal(),
+                expect_b0,
+                "{label}: union_shared_one_byte_literal mismatch"
+            );
+            let mut ref_mask = AllowBitset::new_empty(vocab.len());
+            let mut ref_unique: Option<u32> = None;
+            let mut ref_multi = false;
+            for (tid, bytes) in vocab.iter().enumerate() {
+                if !bytes.is_empty() && st.advance_bytes(bytes).is_some() {
+                    ref_mask.allow(tid);
+                    if ref_unique.is_some() {
+                        ref_multi = true;
+                    } else {
+                        ref_unique = Some(tid as u32);
+                    }
+                }
+            }
+            let want_unique = if ref_multi { None } else { ref_unique };
+            for mode in [0u8, 1, 2] {
+                let mut cg = CompiledGrammar::with_shared_vocab(st.clone(), &shared, vec![0], 32);
+                cg.set_union_one_byte_literal_mode_1002(mode);
+                let got = cg.allow_bitset_for_state(st, false).clone();
+                assert_eq!(
+                    got.as_u32_slice(),
+                    ref_mask.as_u32_slice(),
+                    "{label} mode={mode} bitset mismatch"
+                );
+                assert_eq!(got.count_allowed(), ref_mask.count_allowed());
+                assert_eq!(
+                    cg.unique_allowed_token_in_state(st, false),
+                    want_unique,
+                    "{label} mode={mode} hUnique mismatch"
+                );
+            }
+        };
+
+        // 1. 2-branch, 4-branch, 8-branch shipping anyOf paused right after `{"address":`
+        let make_n_branch = |n: usize| {
+            let branches: Vec<String> = (0..n)
+                .map(|i| {
+                    let k = match i {
+                        0 => "zip".to_string(),
+                        1 => "country".to_string(),
+                        7 => "region7".to_string(),
+                        _ => format!("k{i}"),
+                    };
+                    format!(
+                        r#"{{"type":"object","properties":{{"address":{{"type":"string"}},"{k}":{{"type":"string"}}}},"required":["address","{k}"],"additionalProperties":false}}"#
+                    )
+                })
+                .collect();
+            JsonSchema::from_json_str(&format!(r#"{{"anyOf":[{}]}}"#, branches.join(","))).unwrap()
+        };
+        for (n, label) in [(2, "2branch"), (4, "4branch"), (8, "8branch")] {
+            let st = GrammarState::from_json_schema(make_n_branch(n))
+                .advance_bytes(b"{\"address\":")
+                .unwrap();
+            verify_lit_union(&st, Some(b' '), label);
+        }
+
+        // 2. Divergent value types after shared `: ` (`string` vs `integer` vs `null` vs `boolean`)
+        let s_types = JsonSchema::from_json_str(
+            r#"{"anyOf":[
+                {"type":"object","properties":{"v":{"type":"string"},"a":{"type":"integer"}},"required":["v","a"],"additionalProperties":false},
+                {"type":"object","properties":{"v":{"type":"integer"},"b":{"type":"integer"}},"required":["v","b"],"additionalProperties":false},
+                {"type":"object","properties":{"v":{"type":"null"},"c":{"type":"integer"}},"required":["v","c"],"additionalProperties":false},
+                {"type":"object","properties":{"v":{"type":"boolean"},"d":{"type":"integer"}},"required":["v","d"],"additionalProperties":false}
+            ]}"#,
+        )
+        .unwrap();
+        let st_types = GrammarState::from_json_schema(s_types)
+            .advance_bytes(b"{\"v\":")
+            .unwrap();
+        verify_lit_union(&st_types, Some(b' '), "mixed_post_types");
+
+        // 3. Collapse-to-single-parent after consuming shared `b' '`
+        let s_collapse = JsonSchema::from_json_str(
+            r#"{"anyOf":[
+                {"type":"object","properties":{"a":{"type":"string"}},"required":["a"],"additionalProperties":false},
+                {"type":"object","properties":{"a":{"anyOf":[{"type":"string"},{"type":"integer"}]}},"required":["a"],"additionalProperties":false}
+            ]}"#,
+        )
+        .unwrap();
+        let st_col = GrammarState::from_json_schema(s_collapse)
+            .advance_bytes(b"{\"a\":")
+            .unwrap();
+        verify_lit_union(&st_col, Some(b' '), "collapse_after_space");
+
+        // 4. Strictly unique allowed token (`hUnique == Some(1)`) when only 1 token ID matches
+        let vocab_uniq: Vec<Vec<u8>> = vec![b"".to_vec(), b" ".to_vec(), b"x".to_vec()];
+        let shared_uniq = SharedGrammarVocab::from_vocab_bytes(vocab_uniq);
+        let st2 = GrammarState::from_json_schema(make_n_branch(2))
+            .advance_bytes(b"{\"address\":")
+            .unwrap();
+        for mode in [0u8, 1, 2] {
+            let mut cg = CompiledGrammar::with_shared_vocab(st2.clone(), &shared_uniq, vec![0], 16);
+            cg.set_union_one_byte_literal_mode_1002(mode);
+            assert_eq!(cg.unique_allowed_token_in_state(&st2, false), Some(1));
+        }
+
+        // 5. Non-trigger controls: rem.len() > 1 (`{"address"`), different key names (`{"`)
+        let st_rem2 = GrammarState::from_json_schema(make_n_branch(2))
+            .advance_bytes(b"{\"address\"")
+            .unwrap();
+        verify_lit_union(&st_rem2, None, "rem_len_2_control");
+        let s_diff_key = JsonSchema::from_json_str(
+            r#"{"anyOf":[
+                {"type":"object","properties":{"alpha":{"type":"string"}},"required":["alpha"],"additionalProperties":false},
+                {"type":"object","properties":{"beta":{"type":"string"}},"required":["beta"],"additionalProperties":false}
+            ]}"#,
+        )
+        .unwrap();
+        let st_diff = GrammarState::from_json_schema(s_diff_key)
+            .advance_bytes(b"{\"")
+            .unwrap();
+        verify_lit_union(&st_diff, None, "diff_first_byte_control");
     }
 
     #[test]
