@@ -560,3 +560,139 @@ pub const fn suffix_reuse_from_history_999_ir(end_pos: u64, i: u64, n: u64) -> b
 pub const fn suffix_cyclic_out_idx_999_ir(end_pos: u64, i: u64, n: u64) -> u64 {
     (i).saturating_sub((n).saturating_sub(end_pos))
 }
+
+/// Lean #1008 LowRustIR: default deterministic SplitMix64 sampling seed (42).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_default_seed_1008_ir() -> u64 {
+    42u64
+}
+
+/// Lean #1008 LowRustIR: default SamplingConfig top_k (0 = disabled).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_default_top_k_1008_ir() -> u64 {
+    0u64
+}
+
+/// Lean #1008 LowRustIR: greedy predicate (!temperature.is_finite() || temperature <= 0.0).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_is_greedy_bits_1008_ir(is_finite: u64, temp_pos: u64) -> bool {
+    (((is_finite) == (0u64)) || ((temp_pos) == (0u64)))
+}
+
+/// Lean #1008 LowRustIR: sparse distribution token-ID match guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sparse_prob_id_matches_1008_ir(id: u64, tok: u64) -> bool {
+    ((id) == (tok))
+}
+
+/// Lean #1008 LowRustIR: tail-exact Gumbel branch selector (-log1p(-v) when v < 0.5).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn clzll_gumbel_uses_log1p_1008_ir(v_lt_half: u64) -> bool {
+    ((v_lt_half) != (0u64))
+}
+
+/// Lean #1008 LowRustIR: default TailGraftedTreeConfig root_width (2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tree_cfg_default_root_width_1008_ir() -> u64 {
+    2u64
+}
+
+/// Lean #1008 LowRustIR: default TailGraftedTreeConfig branch_depth (2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tree_cfg_default_branch_depth_1008_ir() -> u64 {
+    2u64
+}
+
+/// Lean #1008 LowRustIR: default TailGraftedTreeConfig tail_len (3).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tree_cfg_default_tail_len_1008_ir() -> u64 {
+    3u64
+}
+
+/// Lean #1008 LowRustIR: default TailGraftedTreeConfig max_verify_batch (8).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tree_cfg_default_max_verify_batch_1008_ir() -> u64 {
+    8u64
+}
+
+/// Lean #1008 LowRustIR: TailGraftedTree::children_of parent-index match predicate.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tree_node_has_parent_1008_ir(has_parent: u64, parent_idx: u64, target_idx: u64) -> bool {
+    (((has_parent) != (0u64)) && ((parent_idx) == (target_idx)))
+}
+
+/// Lean #1008 LowRustIR: Dirac point-mass suffix distribution support cardinality (1).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dirac_suffix_support_len_1008_ir() -> u64 {
+    1u64
+}
+
+/// Lean #1008 LowRustIR: default DraftTempCapController ema_conf percent (50 -> 0.5).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn draft_temp_default_conf_pct_1008_ir() -> u64 {
+    50u64
+}
+
+/// Lean #1008 LowRustIR: default DraftTempCapController alpha percent (20 -> 0.2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn draft_temp_default_alpha_pct_1008_ir() -> u64 {
+    20u64
+}
+
+/// Lean #1008 LowRustIR: DraftTempCapController bypass guard (disabled/non-positive temp).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn draft_temp_cap_disabled_1008_ir(cap_pos: u64, target_finite: u64, target_pos: u64) -> bool {
+    ((((cap_pos) == (0u64)) || ((target_finite) == (0u64))) || ((target_pos) == (0u64)))
+}
+
+/// Lean #1008 LowRustIR: DraftTempCapController::observe_acceptance non-zero drafted guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn draft_temp_observe_valid_1008_ir(drafted: u64) -> bool {
+    ((drafted) != (0u64))
+}
+
+/// Lean #1008 LowRustIR: bounded acceptance numerator min(accepted, drafted) <= drafted.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn draft_temp_accepted_clamped_1008_ir(accepted: u64, drafted: u64) -> u64 {
+    ({ let _a = accepted; let _b = drafted; if _a <= _b { _a } else { _b } })
+}
+
+/// Lean #1008 LowRustIR: distinct counter-RNG subkey slot (0=draft, 1=accept, 2=resample).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn coupled_verify_subkey_1008_ir(slot: u64) -> u64 {
+    slot
+}

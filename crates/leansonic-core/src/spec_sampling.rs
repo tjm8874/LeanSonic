@@ -29,9 +29,9 @@ impl Default for SamplingConfig {
     fn default() -> Self {
         Self {
             temperature: 0.0,
-            top_k: 0,
+            top_k: crate::generated_low_ir::sampling_default_top_k_1008_ir() as usize,
             top_p: 1.0,
-            seed: 42,
+            seed: crate::generated_low_ir::sampling_default_seed_1008_ir(),
         }
     }
 }
@@ -39,7 +39,10 @@ impl Default for SamplingConfig {
 impl SamplingConfig {
     #[inline]
     pub fn is_greedy(&self) -> bool {
-        !self.temperature.is_finite() || self.temperature <= 0.0
+        crate::generated_low_ir::sampling_is_greedy_bits_1008_ir(
+            u64::from(self.temperature.is_finite()),
+            u64::from(self.temperature > 0.0),
+        )
     }
 }
 
@@ -174,7 +177,13 @@ pub fn sample_from_sparse(dist: &[(u32, f64)], u: f64) -> (u32, f64) {
 #[inline]
 pub fn sparse_prob(dist: &[(u32, f64)], tok: u32) -> f64 {
     dist.iter()
-        .find_map(|&(id, p)| if id == tok { Some(p) } else { None })
+        .find_map(|&(id, p)| {
+            if crate::generated_low_ir::sparse_prob_id_matches_1008_ir(id as u64, tok as u64) {
+                Some(p)
+            } else {
+                None
+            }
+        })
         .unwrap_or(0.0)
 }
 
@@ -262,7 +271,7 @@ pub fn clzll_uniform_f32(k: u64) -> f32 {
 #[inline]
 pub fn clzll_gumbel_f32(k: u64) -> f32 {
     let v = clzll_uniform_f32(k);
-    let e = if v < 0.5f32 {
+    let e = if crate::generated_low_ir::clzll_gumbel_uses_log1p_1008_ir(u64::from(v < 0.5f32)) {
         -((-v).ln_1p())
     } else {
         -(1.0f32 - v).ln()
@@ -537,10 +546,11 @@ pub struct TailGraftedTreeConfig {
 impl Default for TailGraftedTreeConfig {
     fn default() -> Self {
         Self {
-            root_width: 2,
-            branch_depth: 2,
-            tail_len: 3,
-            max_verify_batch: 8,
+            root_width: crate::generated_low_ir::tree_cfg_default_root_width_1008_ir() as usize,
+            branch_depth: crate::generated_low_ir::tree_cfg_default_branch_depth_1008_ir() as usize,
+            tail_len: crate::generated_low_ir::tree_cfg_default_tail_len_1008_ir() as usize,
+            max_verify_batch: crate::generated_low_ir::tree_cfg_default_max_verify_batch_1008_ir()
+                as usize,
         }
     }
 }
@@ -653,7 +663,15 @@ impl TailGraftedTree {
             .iter()
             .enumerate()
             .filter_map(|(i, n)| {
-                if n.parent == Some(node_idx) {
+                let (has_parent, parent_idx) = match n.parent {
+                    Some(p) => (1u64, p as u64),
+                    None => (0u64, 0u64),
+                };
+                if crate::generated_low_ir::tree_node_has_parent_1008_ir(
+                    has_parent,
+                    parent_idx,
+                    node_idx as u64,
+                ) {
                     Some(i)
                 } else {
                     None
@@ -818,7 +836,14 @@ pub fn dirac_suffix_verify_step(
     u_resample: f64,
 ) -> (bool, u32) {
     let dirac_q = [(draft_tok, 1.0f64)];
-    leviathan_verify_step(target_p, &dirac_q, draft_tok, u_accept, u_resample)
+    let sup_len = crate::generated_low_ir::dirac_suffix_support_len_1008_ir() as usize;
+    leviathan_verify_step(
+        target_p,
+        &dirac_q[..sup_len],
+        draft_tok,
+        u_accept,
+        u_resample,
+    )
 }
 
 /// Issue #715 (`kindlingai/tessera#2850` & `ashhart/TensorFold#7467` clean-room design):
@@ -840,8 +865,10 @@ impl Default for DraftTempCapController {
     fn default() -> Self {
         Self {
             base_cap: 0.0,
-            ema_conf: 0.5,
-            alpha: 0.2,
+            ema_conf: (crate::generated_low_ir::draft_temp_default_conf_pct_1008_ir() as f32)
+                * 0.01f32,
+            alpha: (crate::generated_low_ir::draft_temp_default_alpha_pct_1008_ir() as f32)
+                * 0.01f32,
         }
     }
 }
@@ -850,7 +877,10 @@ impl DraftTempCapController {
     pub fn new(base_cap: f32) -> Self {
         Self {
             base_cap,
-            ..Self::default()
+            ema_conf: (crate::generated_low_ir::draft_temp_default_conf_pct_1008_ir() as f32)
+                * 0.01f32,
+            alpha: (crate::generated_low_ir::draft_temp_default_alpha_pct_1008_ir() as f32)
+                * 0.01f32,
         }
     }
 
@@ -859,7 +889,11 @@ impl DraftTempCapController {
     /// streams); on low-confidence high-entropy streams, `T_cap -> base_cap`.
     #[inline]
     pub fn effective_draft_temp(&self, target_temp: f32) -> f32 {
-        if self.base_cap <= 0.0 || !target_temp.is_finite() || target_temp <= 0.0 {
+        if crate::generated_low_ir::draft_temp_cap_disabled_1008_ir(
+            u64::from(self.base_cap > 0.0),
+            u64::from(target_temp.is_finite()),
+            u64::from(target_temp > 0.0),
+        ) {
             return target_temp;
         }
         let c = self.ema_conf.clamp(0.0, 1.0);
@@ -870,10 +904,14 @@ impl DraftTempCapController {
     /// Updates `ema_conf` from a speculative cycle `(drafted, accepted)`.
     #[inline]
     pub fn observe_acceptance(&mut self, drafted: usize, accepted: usize) {
-        if drafted == 0 {
+        if !crate::generated_low_ir::draft_temp_observe_valid_1008_ir(drafted as u64) {
             return;
         }
-        let rate = (accepted.min(drafted) as f32) / (drafted as f32);
+        let clamped = crate::generated_low_ir::draft_temp_accepted_clamped_1008_ir(
+            accepted as u64,
+            drafted as u64,
+        );
+        let rate = (clamped as f32) / (drafted as f32);
         let a = self.alpha.clamp(0.01, 1.0);
         self.ema_conf = ((1.0 - a) * self.ema_conf + a * rate).clamp(0.0, 1.0);
     }
@@ -893,7 +931,10 @@ pub fn coupled_draft_temp_verify_step(
     step: u64,
 ) -> (bool, u32) {
     let target_p = truncated_distribution(target_logits, target_cfg);
-    if target_cfg.is_greedy() {
+    if crate::generated_low_ir::sampling_is_greedy_bits_1008_ir(
+        u64::from(target_cfg.temperature.is_finite()),
+        u64::from(target_cfg.temperature > 0.0),
+    ) {
         let draft_q = truncated_distribution(draft_logits, target_cfg);
         let draft_tok = draft_q[0].0;
         let target_tok = target_p[0].0;
@@ -904,9 +945,21 @@ pub fn coupled_draft_temp_verify_step(
         ..target_cfg
     };
     let draft_q = truncated_distribution(draft_logits, draft_cfg);
-    let u_draft = counter_uniform_f64(seed, step, 0);
-    let u_accept = counter_uniform_f64(seed, step, 1);
-    let u_resample = counter_uniform_f64(seed, step, 2);
+    let u_draft = counter_uniform_f64(
+        seed,
+        step,
+        crate::generated_low_ir::coupled_verify_subkey_1008_ir(0),
+    );
+    let u_accept = counter_uniform_f64(
+        seed,
+        step,
+        crate::generated_low_ir::coupled_verify_subkey_1008_ir(1),
+    );
+    let u_resample = counter_uniform_f64(
+        seed,
+        step,
+        crate::generated_low_ir::coupled_verify_subkey_1008_ir(2),
+    );
     let (draft_tok, _) = sample_from_sparse(&draft_q, u_draft);
     leviathan_verify_step(&target_p, &draft_q, draft_tok, u_accept, u_resample)
 }
