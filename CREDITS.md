@@ -1186,3 +1186,16 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   `cuMemGetAllocationPropertiesFromHandle` / opt-in `LEANSONIC_VMM_COMP_GENERIC` wiring in
   `crates/leansonic-core/src/cuda_ffi.rs` were authored completely from scratch for LeanSonic;
   zero external code was copied.
+
+## Guided Few-Allowed Direct Sparse BF16 LM-Head (`#969`)
+
+- **Clean-room inspiration:** *Tessera* PR `#253` & `#291` (`Apache-2.0 License`, `kindlingai/tessera`,
+  direct sparse candidate evaluation when grammar-allowed token count is small), with mask/fallback
+  references *Strata* `#3800` (`MIT License`), *vLLM* `#65731` (`Apache-2.0 License`), *SGLang*
+  `#54810` (`Apache-2.0 License`), and *NanoSpec* (`arXiv:2605.26444`). The zero-allocation by-value
+  `Q4FewAllowedPlan969` kernel `q4_cert_head_few_allowed_bf16` in
+  `kernels/include/qwen4/05_spec_verify_and_mask.cuh` (reusing `eval_exact_row_warp` with `±0`
+  normalization), Rust extraction/dispatch in `crates/leansonic-core/src/qwen4_mtp.rs`, and formal
+  equivalence proofs (`few_allowed_extract_mem_iff_969`, `few_allowed_sparse_argmax_equiv_969`) in
+  `spec/LeanSonic/Proofs/GrammarBitset.lean` were authored completely from scratch for LeanSonic;
+  zero external code was copied.

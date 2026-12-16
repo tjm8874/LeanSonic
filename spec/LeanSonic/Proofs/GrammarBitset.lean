@@ -1005,4 +1005,165 @@ theorem string_body_post_quote_suffix_state_equiv_968
   unfold stringBodyGroupedAccept968
   rw [h1, h2]
 
+-- ============================================================================
+-- 11. Guided Few-Allowed Direct Sparse BF16 LM-Head Equivalence (#969)
+-- ============================================================================
+
+/-- Extract eligible token IDs from `0 .. n-1` where `allowed v = true` and `v ≠ forbidId`
+    in ascending order (modeling `build_guided_few_allowed_plan_969`, `#969`). -/
+def extractEligible969 (allowed : Nat → Bool) (forbidId : Option Nat) : Nat → List Nat
+  | 0 => []
+  | k + 1 =>
+    let rest := extractEligible969 allowed forbidId k
+    if allowed k && (forbidId != some k) then rest ++ [k] else rest
+
+/-- Fold `betterCandidate` over an explicit candidate token list `xs` (`#969`). -/
+def argmaxList969 (logits : Nat → Int) : List Nat → Option (Nat × Int) → Option (Nat × Int)
+  | [], acc => acc
+  | tok :: rest, acc => argmaxList969 logits rest (betterCandidate acc tok (some (logits tok)))
+
+/-- Strict lexicographic preference: `p2` beats `p1` iff higher logit or equal logit with smaller ID (`#969`). -/
+def beats969 (p1 p2 : Nat × Int) : Bool :=
+  decide (p2.2 > p1.2 ∨ (p2.2 = p1.2 ∧ p2.1 < p1.1))
+
+/-- Lexicographic maximum of two `(tok, logit)` pairs (`#969`). -/
+def pairMax969 (p1 p2 : Nat × Int) : Nat × Int :=
+  if beats969 p1 p2 then p2 else p1
+
+/-- Binary merge of two optional `(tok, logit)` maxima using `pairMax969` (`#969`). -/
+def mergeMax969 : Option (Nat × Int) → Option (Nat × Int) → Option (Nat × Int)
+  | none, b => b
+  | a, none => a
+  | some p1, some p2 => some (pairMax969 p1 p2)
+
+private theorem beats969_trans {a b c : Nat × Int}
+    (h1 : beats969 a b = true) (h2 : beats969 b c = true) : beats969 a c = true := by
+  simp only [beats969, decide_eq_true_eq] at h1 h2 ⊢
+  omega
+
+private theorem beats969_asymm {a b : Nat × Int}
+    (h1 : beats969 a b = true) (h2 : beats969 b a = true) : False := by
+  simp only [beats969, decide_eq_true_eq] at h1 h2
+  omega
+
+private theorem beats969_not_trans {a b c : Nat × Int}
+    (h1 : beats969 a b = false) (h2 : beats969 b c = false) : beats969 a c = false := by
+  simp only [beats969, decide_eq_false_iff_not] at h1 h2 ⊢
+  omega
+
+private theorem pairMax969_assoc (p1 p2 p3 : Nat × Int) :
+    pairMax969 (pairMax969 p1 p2) p3 = pairMax969 p1 (pairMax969 p2 p3) := by
+  unfold pairMax969
+  cases h12 : beats969 p1 p2 <;> cases h23 : beats969 p2 p3
+  · simp [beats969_not_trans h12 h23, h12]
+  · simp
+  · simp [h12, h23]
+  · simp [h23, beats969_trans h12 h23]
+
+private theorem mergeMax969_assoc (a b c : Option (Nat × Int)) :
+    mergeMax969 (mergeMax969 a b) c = mergeMax969 a (mergeMax969 b c) := by
+  cases a <;> cases b <;> cases c <;> try rfl
+  simp only [mergeMax969, pairMax969_assoc]
+
+private theorem argmaxList969_append (logits : Nat → Int) (xs ys : List Nat) (acc : Option (Nat × Int)) :
+    argmaxList969 logits (xs ++ ys) acc = argmaxList969 logits ys (argmaxList969 logits xs acc) := by
+  induction xs generalizing acc with
+  | nil => rfl
+  | cons x rest ih =>
+    simp only [List.cons_append, argmaxList969]
+    exact ih _
+
+private theorem betterCandidate_eq_mergeMax969 (acc : Option (Nat × Int)) (tok : Nat) (v : Int) :
+    betterCandidate acc tok (some v) = mergeMax969 acc (some (tok, v)) := by
+  cases acc with
+  | none => rfl
+  | some p =>
+    rcases p with ⟨bt, bv⟩
+    simp only [betterCandidate, mergeMax969, pairMax969, beats969]
+    by_cases h1 : v > bv
+    · simp [h1]
+    · by_cases h2 : v = bv ∧ tok < bt
+      · simp [h2]
+      · simp [h1, h2]
+
+private theorem argmaxList969_acc_shift (logits : Nat → Int) (xs : List Nat) (acc : Option (Nat × Int)) :
+    argmaxList969 logits xs acc = mergeMax969 acc (argmaxList969 logits xs none) := by
+  induction xs generalizing acc with
+  | nil =>
+    cases acc <;> rfl
+  | cons x rest ih =>
+    simp only [argmaxList969]
+    rw [ih (betterCandidate acc x (some (logits x))),
+        ih (betterCandidate none x (some (logits x))),
+        betterCandidate_eq_mergeMax969, betterCandidate_eq_mergeMax969]
+    exact mergeMax969_assoc acc (some (x, logits x)) (argmaxList969 logits rest none)
+
+/-- **Theorem 11a (`few_allowed_extract_mem_iff_969`, Issue #969)**:
+    `extractEligible969 allowed forbidId n` enumerates the exact set of tokens `v < n`
+    with `allowed v = true` and `forbidId ≠ some v`. -/
+theorem few_allowed_extract_mem_iff_969
+    (allowed : Nat → Bool) (forbidId : Option Nat) (n v : Nat) :
+    v ∈ extractEligible969 allowed forbidId n ↔
+      v < n ∧ allowed v = true ∧ forbidId ≠ some v := by
+  induction n with
+  | zero =>
+    simp [extractEligible969]
+  | succ k ih =>
+    simp only [extractEligible969]
+    by_cases hOk : (allowed k && (forbidId != some k)) = true
+    · simp only [hOk, ↓reduceIte, List.mem_append, List.mem_singleton, ih]
+      have ⟨hAk, hFk⟩ := Bool.and_eq_true _ _ |>.mp hOk
+      have hNe : forbidId ≠ some k := by
+        intro hEq; rw [hEq] at hFk; simp at hFk
+      constructor
+      · rintro (⟨hlt, ha, hf⟩ | hEq)
+        · exact ⟨Nat.lt_succ_of_lt hlt, ha, hf⟩
+        · subst hEq
+          exact ⟨Nat.lt_succ_self v, hAk, hNe⟩
+      · rintro ⟨hlt, ha, hf⟩
+        by_cases hEq : v = k
+        · right; exact hEq
+        · left; exact ⟨by omega, ha, hf⟩
+    · simp only [hOk, Bool.false_eq_true, ↓reduceIte, ih]
+      constructor
+      · rintro ⟨hlt, ha, hf⟩
+        exact ⟨Nat.lt_succ_of_lt hlt, ha, hf⟩
+      · rintro ⟨hlt, ha, hf⟩
+        have hNe : v ≠ k := by
+          intro hEq; subst hEq
+          have hBne : (forbidId != some v) = true := by
+            cases forbidId with
+            | none => rfl
+            | some f =>
+              have hFne : f ≠ v := fun h => hf (congrArg some h)
+              simp [bne, hFne]
+          have : (allowed v && (forbidId != some v)) = true := by simp [ha, hBne]
+          exact hOk this
+        exact ⟨by omega, ha, hf⟩
+
+/-- **Theorem 11b (`few_allowed_sparse_argmax_equiv_969`, Issue #969)**:
+    Evaluating `argmaxList969` over ONLY the extracted eligible IDs `extractEligible969`
+    produces the **exact same `(tok, logit)` maximum** as full-vocabulary `maskedArgmaxAux`
+    over `0 .. n-1`, and partitioning the extracted list into arbitrary warp subsets (`xs ++ ys`
+    or strided lanes) with `mergeMax969` is strictly associative (`0-ULP`). -/
+theorem few_allowed_sparse_argmax_equiv_969
+    (allowed : Nat → Bool) (forbidId : Option Nat) (logits : Nat → Int) (n : Nat) :
+    argmaxList969 logits (extractEligible969 allowed forbidId n) none =
+      maskedArgmaxAux (fun v => allowed v && (forbidId != some v)) logits n ∧
+    (∀ xs ys,
+      argmaxList969 logits (xs ++ ys) none =
+        mergeMax969 (argmaxList969 logits xs none) (argmaxList969 logits ys none)) := by
+  constructor
+  · induction n with
+    | zero => rfl
+    | succ k ih =>
+      simp only [extractEligible969, maskedArgmaxAux]
+      cases hOk : (allowed k && (forbidId != some k)) with
+      | false =>
+        simp [applyBitsetMask, betterCandidate, ih]
+      | true =>
+        simp only [↓reduceIte, applyBitsetMask, argmaxList969_append, ih, argmaxList969]
+  · intro xs ys
+    rw [argmaxList969_append, argmaxList969_acc_shift]
+
 end LeanSonic.Proofs.GrammarBitset

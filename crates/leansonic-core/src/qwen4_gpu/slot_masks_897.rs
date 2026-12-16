@@ -52,6 +52,9 @@ pub(super) struct Q4SlotMaskBank {
     /// `0` = Arm A (eager before verify), `1` = Arm B (deferred before replay),
     /// `2` = Arm C (default: replay existing 40-layer Graph first, then build masks on CPU).
     pub(crate) guided_verify_overlap_mode_958: u8,
+    /// Guided few-allowed direct BF16 LM-head mode (`#969`):
+    /// `0` = disabled (Arm A baseline), `1` = enabled (default: T <= 64 direct sparse eval).
+    pub(crate) guided_few_allowed_mode_969: u8,
 }
 
 impl Q4SlotMaskBank {
@@ -66,6 +69,7 @@ impl Q4SlotMaskBank {
             mixed_think_mode_924: 2,
             partial_suffix_mode_923: 1,
             guided_verify_overlap_mode_958: 2,
+            guided_few_allowed_mode_969: 1,
         }
     }
 }
@@ -100,6 +104,11 @@ pub(super) enum SuffixLmHeadAction<'a> {
 }
 
 impl Qwen4GpuEngine {
+    /// Select `#969` guided few-allowed direct BF16 LM-head mode (`0` = disabled baseline, `1` = enabled).
+    pub fn set_guided_few_allowed_mode_969(&mut self, mode: u8) {
+        self.slot_masks.guided_few_allowed_mode_969 = mode.min(1);
+    }
+
     /// Sets per-slot `<think>` opener suppression (`#897`) without affecting any peer slot `j != slot`.
     pub fn set_slot_forbid_thinking(&mut self, slot: usize, forbid: bool) {
         if slot >= MAX_MASK_SLOTS_897 {
