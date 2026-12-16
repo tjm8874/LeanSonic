@@ -1223,3 +1223,17 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   (`union_parent_allowed_sound_988`, `union_string_body_grouped_accept_equiv_988`,
   `union_allowed_string_body_equiv_988`) in `spec/LeanSonic/Proofs/GrammarBitset.lean` were authored
   completely from scratch for LeanSonic; zero external code was copied.
+
+## `Frame::AnyJsonObj` Relative Brace-Depth 3-Mode Fast Mask (`#987`)
+
+- **Clean-room inspiration:** *Basalt* `#2528` (`MIT License`, self-loop bulk token allowance),
+  *XGrammar* (`arXiv:2411.15100`, `Apache-2.0 License`, context-independent pre-classification vs
+  runtime re-evaluation; `#1189` multi-delimiter boundary regression reference), *DOMINO*
+  (`arXiv:2403.06988`, token-boundary grammar state tracking), and *Strata* `#9244` (`MIT License`,
+  per-verify-row mask layout comparison). The relative brace-depth 3-mode pre-classifier
+  (`classify_any_json_obj_token_987`, `91.55 KiB` `Arc`-shared `any_json_obj_always_masks` +
+  `any_json_obj_recheck_tids`, zero-allocation `can_accept_any_json_obj_bytes`) in
+  `crates/leansonic-core/src/grammar.rs` and the formal proofs (`classify_any_json_obj_sound_987`,
+  `any_json_obj_fast_mask_equiv_987`, `any_json_obj_parent_reach_depth_cond_987`) in
+  `spec/LeanSonic/Proofs/GrammarBitset.lean` were authored completely from scratch for LeanSonic;
+  zero external code was copied.
