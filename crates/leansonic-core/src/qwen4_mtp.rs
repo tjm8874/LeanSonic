@@ -6141,6 +6141,47 @@ impl Qwen4GpuEngine {
                     }
                 }
             }
+            // Issue #1019: When all `b` rows (`2 <= b <= 8`, including bonus row) share the exact
+            // same wide `AllowBitset` (and `> 1` allowed after `forbid_id`), upload the common
+            // bitset ONCE to `d_allow_bitset` and evaluate all `b` rows in one multi-row masked
+            // `CertHead` launch (`0 B` extra VRAM, `finish_aux(true)` for `#953` `read_logits`).
+            if self.sampling_temp == 0.0
+                && !self.certified_rounding
+                && self.spilled_layers == 0
+                && self.slot_masks.guided_identical_window_mode_1019 != 0
+            {
+                if let (Some(ch), DenseWeight::Bf16(w_buf)) = (&self.cert_head, &self.lm_head) {
+                    if let Some(common_bs) = match_guided_identical_window_mask_1019(
+                        row_masks,
+                        b,
+                        forbid_id,
+                        self.slot_masks.guided_identical_window_mode_1019,
+                    ) {
+                        unsafe {
+                            check_cu(
+                                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                                    db.ptr,
+                                    common_bs.as_u32_slice().as_ptr().cast(),
+                                    common_bs.byte_len(),
+                                    self.ctx.compute_stream,
+                                ),
+                                "cuMemcpyHtoDAsync(guided_identical_window_bitset_1019)",
+                            )?;
+                        }
+                        ch.enqueue_greedy_masked(
+                            &self.ctx,
+                            self.ctx.compute_stream,
+                            w_buf.ptr,
+                            pf_x,
+                            b,
+                            argmax_b,
+                            db.ptr,
+                            forbid_id,
+                        )?;
+                        return finish_aux(true);
+                    }
+                }
+            }
             if guided_verify_uses_cert_head_953(
                 non_forced,
                 self.certified_rounding,
@@ -7644,6 +7685,59 @@ pub(crate) fn build_guided_few_allowed_plan_969(
     }
 }
 
+/// Check whether a guided verify window (`2 <= b <= 8`) has ALL `b` rows (including bonus row)
+/// non-forced (`Some(bs)`), vocabulary length `Q4_VOCAB`, bit-identical `as_u32_slice()`,
+/// and strictly more than 1 eligible token after excluding `forbid_id` (`#1019`).
+/// `mode`: `0` = off (Arm A), `1` = `2..=3` (Arm B), `2` = `4..=8` (Arm C), `3` = `2..=8` (Arm D).
+pub(crate) fn match_guided_identical_window_mask_1019(
+    row_masks: &[Option<crate::grammar::AllowBitset>],
+    b: usize,
+    forbid_id: i32,
+    mode: u8,
+) -> Option<&crate::grammar::AllowBitset> {
+    let width_ok = match mode {
+        1 => (2..=3).contains(&b),
+        2 => (4..=8).contains(&b),
+        3 => (2..=8).contains(&b),
+        _ => false,
+    };
+    if !width_ok || row_masks.len() != b {
+        return None;
+    }
+    let first = row_masks[0].as_ref()?;
+    let expected_words = Q4_VOCAB / 32;
+    if first.n_vocab() != Q4_VOCAB || first.as_u32_slice().len() != expected_words {
+        return None;
+    }
+    let first_words = first.as_u32_slice();
+    let mut elig = 0u32;
+    for (wi, &word) in first_words.iter().enumerate() {
+        let mut w = word;
+        if forbid_id >= 0 {
+            let fid = forbid_id as usize;
+            if (fid >> 5) == wi {
+                w &= !(1u32 << (fid & 31));
+            }
+        }
+        if w != 0 {
+            elig += w.count_ones();
+            if elig >= 2 {
+                break;
+            }
+        }
+    }
+    if elig < 2 {
+        return None;
+    }
+    for m_opt in &row_masks[1..b] {
+        let bs = m_opt.as_ref()?;
+        if bs.n_vocab() != Q4_VOCAB || bs.as_u32_slice() != first_words {
+            return None;
+        }
+    }
+    Some(first)
+}
+
 #[cfg(test)]
 mod tests_788 {
     use super::*;
@@ -8015,5 +8109,92 @@ mod tests_788 {
         assert!(build_guided_few_allowed_plan_969(&[None, None], 2, -1, 64).is_none());
         let nine = vec![Some(make_bs(&[1, 2])); 9];
         assert!(build_guided_few_allowed_plan_969(&nine, 9, -1, 64).is_none());
+    }
+
+    #[test]
+    fn guided_identical_window_mask_matcher_1019() {
+        use crate::grammar::AllowBitset;
+
+        let mut base = AllowBitset::new_empty(Q4_VOCAB);
+        for id in [0usize, 17, 1023, 123_456, Q4_VOCAB - 1] {
+            base.allow(id);
+        }
+        // 1. All 7 widths `b = 2..=8` match under mode 3 (Arm D), split cleanly between B (2..=3) & C (4..=8)
+        for b in 2..=8 {
+            let rows = vec![Some(base.clone()); b];
+            assert!(match_guided_identical_window_mask_1019(&rows, b, -1, 0).is_none());
+            assert_eq!(
+                match_guided_identical_window_mask_1019(&rows, b, -1, 1).is_some(),
+                (2..=3).contains(&b)
+            );
+            assert_eq!(
+                match_guided_identical_window_mask_1019(&rows, b, -1, 2).is_some(),
+                (4..=8).contains(&b)
+            );
+            assert!(match_guided_identical_window_mask_1019(&rows, b, -1, 3).is_some());
+        }
+        // b = 1 and b = 9 rejected
+        assert!(match_guided_identical_window_mask_1019(&[Some(base.clone())], 1, -1, 3).is_none());
+        let rows9 = vec![Some(base.clone()); 9];
+        assert!(match_guided_identical_window_mask_1019(&rows9, 9, -1, 3).is_none());
+
+        // 2. Single-bit difference in ANY row (including bonus row) MUST reject
+        for b in [2usize, 4, 8] {
+            for flip_row in 1..b {
+                for bit_id in [0usize, 31, 32, 123_455, Q4_VOCAB - 2, Q4_VOCAB - 1] {
+                    let mut rows = vec![Some(base.clone()); b];
+                    let mut mod_bs = base.clone();
+                    if mod_bs.is_allowed(bit_id) {
+                        mod_bs.disallow(bit_id);
+                    } else {
+                        mod_bs.allow(bit_id);
+                    }
+                    rows[flip_row] = Some(mod_bs);
+                    assert!(
+                        match_guided_identical_window_mask_1019(&rows, b, -1, 3).is_none(),
+                        "1-bit diff at row={flip_row} bit={bit_id} must reject"
+                    );
+                }
+            }
+            // Mixed forced row (`None`) at ANY position MUST reject
+            for none_row in 0..b {
+                let mut rows = vec![Some(base.clone()); b];
+                rows[none_row] = None;
+                assert!(match_guided_identical_window_mask_1019(&rows, b, -1, 3).is_none());
+            }
+        }
+
+        // 3. Empty set, 1 allowed, and 2 allowed with 1 forbidden -> MUST reject
+        let empty = AllowBitset::new_empty(Q4_VOCAB);
+        assert!(match_guided_identical_window_mask_1019(
+            &[Some(empty.clone()), Some(empty)],
+            2,
+            -1,
+            3
+        )
+        .is_none());
+        let mut one = AllowBitset::new_empty(Q4_VOCAB);
+        one.allow(42);
+        assert!(
+            match_guided_identical_window_mask_1019(&[Some(one.clone()), Some(one)], 2, -1, 3)
+                .is_none()
+        );
+        let mut two = AllowBitset::new_empty(Q4_VOCAB);
+        two.allow(42);
+        two.allow(99);
+        assert!(match_guided_identical_window_mask_1019(
+            &[Some(two.clone()), Some(two.clone())],
+            2,
+            42,
+            3
+        )
+        .is_none());
+        assert!(match_guided_identical_window_mask_1019(
+            &[Some(two.clone()), Some(two)],
+            2,
+            100,
+            3
+        )
+        .is_some());
     }
 }
