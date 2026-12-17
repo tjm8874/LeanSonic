@@ -1,0 +1,190 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900" viewBox="0 0 1600 900">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#070c18"/>
+      <stop offset="50%" stop-color="#0d1528"/>
+      <stop offset="100%" stop-color="#091020"/>
+    </linearGradient>
+    <linearGradient id="lsGreen" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="lsCyan" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0284c7"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="lsPurple" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#7c3aed"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <linearGradient id="lsGold" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#d97706"/>
+      <stop offset="100%" stop-color="#fde047"/>
+    </linearGradient>
+    <linearGradient id="bsOrange" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#c2410c"/>
+      <stop offset="100%" stop-color="#fb923c"/>
+    </linearGradient>
+    <style>
+      .sans { font-family: "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Noto Sans JP", -apple-system, BlinkMacSystemFont, sans-serif; }
+      .mono { font-family: "SF Mono", "Menlo", "Monaco", monospace; }
+      .title { font-size: 27px; font-weight: 800; fill: #f8fafc; }
+      .sub { font-size: 13.5px; fill: #94a3b8; }
+      .badge { font-size: 13px; font-weight: 800; fill: #06281e; }
+      .kpiLabel { font-size: 12.5px; font-weight: 700; fill: #cbd5e1; }
+      .kpiVal { font-size: 23.5px; font-weight: 800; fill: #f8fafc; }
+      .kpiSub { font-size: 12px; fill: #cbd5e1; }
+      .secTitle { font-size: 17px; font-weight: 800; fill: #f8fafc; }
+      .rowLabel { font-size: 13.5px; font-weight: 700; fill: #e2e8f0; }
+      .valWin { font-size: 13px; font-weight: 800; fill: #6ee7b7; }
+      .valPurp { font-size: 13px; font-weight: 800; fill: #e9d5ff; }
+      .valCyan { font-size: 13px; font-weight: 800; fill: #7dd3fc; }
+      .valBs { font-size: 12.5px; font-weight: 700; fill: #fdba74; }
+      .noteTitle { font-size: 13.5px; font-weight: 800; fill: #fde047; }
+      .noteText { font-size: 12px; fill: #cbd5e1; }
+      .foot { font-size: 11.5px; fill: #94a3b8; }
+    </style>
+  </defs>
+
+  <rect width="1600" height="900" fill="url(#bg)"/>
+
+  <!-- Top Header Banner -->
+  <rect x="24" y="18" width="1552" height="82" rx="14" fill="#111b31" stroke="#26395c" stroke-width="1.6"/>
+  <rect x="42" y="30" width="234" height="28" rx="14" fill="url(#lsGreen)"/>
+  <text x="159" y="49" text-anchor="middle" class="sans badge">RTX PRO 5000 72GB • v3.4.0</text>
+  <text x="292" y="53" class="sans title">LeanSonic v3.4.0 vs Basalt v0.8.0 — C=1 DFlash 2 逆転 ＆ 21/24 セル勝利 ★</text>
+  <text x="44" y="84" class="sans sub">Qwen4-35B-A3B NVFP4 (+ DFlash 2) • 2026-12-17 同一実機 N=5 中央値 • 全点 0-ULP • Lean 4 5,721 定理（79 モジュール・sorry 0）・Basalt v0.8.0 (bb70ebecd4)</text>
+
+  <!-- 4 Hero KPI Cards -->
+  <rect x="24" y="114" width="376" height="104" rx="12" fill="#131f38" stroke="#10b981" stroke-width="1.8"/>
+  <text x="42" y="139" class="sans kpiLabel" fill="#6ee7b7">C=1 DFlash 2 完全逆転（PR #1054 ★）</text>
+  <text x="42" y="176" class="sans kpiVal" fill="#34d399">1,148.5 <tspan font-size="14" fill="#cbd5e1">INT8</tspan> / 1,136.5 <tspan font-size="14" fill="#cbd5e1">FP4</tspan></text>
+  <text x="42" y="203" class="sans kpiSub">Basalt 比 +7.0% / +8.1% • prose INT8 452.7 (+4.8%)</text>
+
+  <rect x="416" y="114" width="376" height="104" rx="12" fill="#131f38" stroke="#a855f7" stroke-width="1.8"/>
+  <text x="434" y="139" class="sans kpiLabel" fill="#d8b4fe">C=32 並列 DFlash 2 新記録（全 8 勝 ★）</text>
+  <text x="434" y="176" class="sans kpiVal" fill="#c084fc">6,558 <tspan font-size="14" fill="#cbd5e1">dec</tspan> / 6,403 <tspan font-size="14" fill="#cbd5e1">E2E</tspan></text>
+  <text x="434" y="203" class="sans kpiSub">Basalt pc=6 比 +19.9% E2E • pc=0 6,642 (+49.3%)</text>
+
+  <rect x="808" y="114" width="376" height="104" rx="12" fill="#131f38" stroke="#38bdf8" stroke-width="1.6"/>
+  <text x="826" y="139" class="sans kpiLabel" fill="#7dd3fc">Solo 全 6 勝 ＆ Prefill 全 4 勝 ★</text>
+  <text x="826" y="176" class="sans kpiVal" fill="#38bdf8">306.6 <tspan font-size="14" fill="#cbd5e1">Solo</tspan> • 29,207 <tspan font-size="14" fill="#cbd5e1">16K</tspan></text>
+  <text x="826" y="203" class="sans kpiSub">Solo +11.1〜12.5% • 64K 27,719 (+2.7〜9.7%)</text>
+
+  <rect x="1200" y="114" width="376" height="104" rx="12" fill="#131f38" stroke="#f59e0b" stroke-width="1.6"/>
+  <text x="1218" y="139" class="sans kpiLabel" fill="#fde047">Lean 4 形式検証 ＆ JSON 文法（専売 ★）</text>
+  <text x="1218" y="176" class="sans kpiVal" fill="#fde047">5,721 <tspan font-size="14" fill="#cbd5e1">定理</tspan> • 100% <tspan font-size="14" fill="#cbd5e1">SSOT</tspan></text>
+  <text x="1218" y="203" class="sans kpiSub">Critical Domain 定数/関数/ループ 100% • JSON +504%</text>
+
+  <!-- Legend Strip -->
+  <rect x="30" y="229" width="18" height="12" rx="3" fill="url(#lsGreen)"/>
+  <text x="55" y="239" class="sans noteText" font-weight="700" fill="#6ee7b7">LeanSonic v3.4.0（逆転・優位）</text>
+  <rect x="275" y="229" width="18" height="12" rx="3" fill="url(#lsPurple)"/>
+  <text x="300" y="239" class="sans noteText" font-weight="700" fill="#e9d5ff">LeanSonic v3.4.0（高並列 C=16/32）</text>
+  <rect x="550" y="229" width="18" height="12" rx="3" fill="url(#lsCyan)"/>
+  <text x="575" y="239" class="sans noteText" font-weight="700" fill="#7dd3fc">LeanSonic v3.4.0（Prefill auto）</text>
+  <rect x="802" y="229" width="18" height="12" rx="3" fill="url(#bsOrange)"/>
+  <text x="827" y="239" class="sans noteText" font-weight="700" fill="#fdba74">Basalt v0.8.0（bb70ebecd4・同一実機）</text>
+
+  <!-- LEFT PANEL: Single-Stream DFlash 2 Reversal + Solo + Prefill -->
+  <rect x="24" y="252" width="768" height="608" rx="14" fill="#111b31" stroke="#10b981" stroke-width="1.6"/>
+  <text x="44" y="284" class="sans secTitle" fill="#34d399">1. 単発 C=1（DFlash 2 逆転 ＆ Solo）＆ Cold Prefill（tok/s）</text>
+
+  <!-- Row 1: DF2 struct INT8 -->
+  <text x="44" y="318" class="sans rowLabel">C=1 DFlash 2 struct（INT8 KV）— v3.3.0 比 +11.7%・逆転勝利 ★</text>
+  <rect x="44" y="327" width="380" height="18" rx="5" fill="url(#lsGreen)"/>
+  <text x="434" y="341" class="sans valWin">1,148.5（auto, 100% 受理 / +7.0% ★）</text>
+  <rect x="44" y="349" width="355" height="16" rx="4" fill="url(#bsOrange)"/>
+  <text x="409" y="362" class="sans valBs">1,073.2（Basalt v0.8.0）</text>
+
+  <!-- Row 2: DF2 struct NVFP4 -->
+  <text x="44" y="396" class="sans rowLabel">C=1 DFlash 2 struct（NVFP4 KV）— v3.3.0 比 +15.3%・逆転勝利 ★</text>
+  <rect x="44" y="405" width="376" height="18" rx="5" fill="url(#lsGreen)"/>
+  <text x="430" y="419" class="sans valWin">1,136.5（k=7 / 1,135 auto, +8.1% ★）</text>
+  <rect x="44" y="427" width="348" height="16" rx="4" fill="url(#bsOrange)"/>
+  <text x="402" y="440" class="sans valBs">1,051.1（Basalt v0.8.0）</text>
+
+  <!-- Row 3: DF2 prose INT8 -->
+  <text x="44" y="474" class="sans rowLabel">C=1 DFlash 2 prose（INT8 KV）— v3.3.0 比 +27.2%・逆転勝利 ★</text>
+  <rect x="44" y="483" width="340" height="18" rx="5" fill="url(#lsGreen)"/>
+  <text x="394" y="497" class="sans valWin">452.7（auto / 450.7 k=7, +4.8% ★）</text>
+  <rect x="44" y="505" width="324" height="16" rx="4" fill="url(#bsOrange)"/>
+  <text x="378" y="518" class="sans valBs">431.9（Basalt v0.8.0）</text>
+
+  <!-- Row 4: C=1 Solo -->
+  <text x="44" y="552" class="sans rowLabel">C=1 Solo Decode（NVFP4 / INT8 KV）— 全 6 セル勝利 ★</text>
+  <rect x="44" y="561" width="340" height="18" rx="5" fill="url(#lsGreen)"/>
+  <text x="394" y="575" class="sans valWin">306.6 NVFP4 / 306.0 INT8（+11.1〜12.5% ★）</text>
+  <rect x="44" y="583" width="306" height="16" rx="4" fill="url(#bsOrange)"/>
+  <text x="360" y="596" class="sans valBs">275.9 NVFP4 / 272.0 INT8（Basalt v0.8.0）</text>
+
+  <!-- Row 5: 16K Cold Prefill -->
+  <text x="44" y="630" class="sans rowLabel">16K Cold Prefill（NVFP4 / INT8, 16,676 tok）— auto 全勝 ★</text>
+  <rect x="44" y="639" width="345" height="18" rx="5" fill="url(#lsCyan)"/>
+  <text x="399" y="653" class="sans valCyan">29,207 FP4 (+4.6%) / 28,428 INT8 (+5.9%) ★</text>
+  <rect x="44" y="661" width="330" height="16" rx="4" fill="url(#bsOrange)"/>
+  <text x="384" y="674" class="sans valBs">27,928 FP4 / 26,854 INT8（Basalt v0.8.0）</text>
+
+  <!-- Row 6: 64K Cold Prefill -->
+  <text x="44" y="708" class="sans rowLabel">64K Cold Prefill（NVFP4 / INT8, 65,828 tok）— INT8 既定＆auto 双方勝 ★</text>
+  <rect x="44" y="717" width="328" height="18" rx="5" fill="url(#lsCyan)"/>
+  <text x="382" y="731" class="sans valCyan">27,719 FP4 (+2.7%) / 27,107 INT8 (+9.7%) ★</text>
+  <rect x="44" y="739" width="319" height="16" rx="4" fill="url(#bsOrange)"/>
+  <text x="373" y="752" class="sans valBs">26,981 FP4 / 24,711 INT8（Basalt v0.8.0）</text>
+
+  <!-- Left Bottom Note -->
+  <rect x="44" y="772" width="728" height="72" rx="10" fill="#0d1526" stroke="#10b981" stroke-width="1.1"/>
+  <text x="60" y="796" class="sans noteTitle" fill="#6ee7b7">★ Astra PR #1054 の決定的ブレイクスルー（0-ULP・STACK: 0・memcheck 0 errors）</text>
+  <text x="60" y="818" class="sans noteText">• 同一ルーティング専門家重みの共有読込 ＋ MoE 残差 1 回融合 ＋ JSON 句読点分割修復 ＋ Lean 証明済み</text>
+  <text x="60" y="836" class="sans noteText">  dflash2_decline_suffix_ir により、Basalt 最後の砦だった C=1 DFlash 2 struct/prose を一気に逆転。</text>
+
+  <!-- RIGHT PANEL: C=32 / C=16 Batched + Fair Note + v3.4.0 Highlights -->
+  <rect x="808" y="252" width="768" height="608" rx="14" fill="#111b31" stroke="#a855f7" stroke-width="1.6"/>
+  <text x="828" y="284" class="sans secTitle" fill="#c084fc">2. 高並列 C=32 / C=16 DFlash 2（全 8 セル圧勝）＆ 公平注記</text>
+
+  <!-- Row 1: C=32 NVFP4 -->
+  <text x="828" y="318" class="sans rowLabel">C=32 NVFP4 KV — pc=6 E2E +19.9%（dec +22.8%）＆ pc=0 +49.3% ★</text>
+  <rect x="828" y="327" width="365" height="18" rx="5" fill="url(#lsPurple)"/>
+  <text x="1203" y="341" class="sans valPurp">6,558 dec / 6,403 E2E（pc=6, +19.9% ★）</text>
+  <rect x="828" y="349" width="370" height="16" rx="4" fill="url(#lsCyan)"/>
+  <text x="1208" y="362" class="sans valCyan">6,642 dec（pc=0: BS 比 +49.3% ★）</text>
+  <rect x="828" y="369" width="298" height="15" rx="4" fill="url(#bsOrange)"/>
+  <text x="1136" y="381" class="sans valBs">5,342（BS pc=6）• pc=0: 4,447</text>
+
+  <!-- Row 2: C=32 INT8 -->
+  <text x="828" y="414" class="sans rowLabel">C=32 INT8 KV — pc=6 E2E +19.3%（dec +22.1%）＆ pc=0 +42.6% ★</text>
+  <rect x="828" y="423" width="358" height="18" rx="5" fill="url(#lsPurple)"/>
+  <text x="1196" y="437" class="sans valPurp">6,430 dec / 6,283 E2E（pc=6, +19.3% ★）</text>
+  <rect x="828" y="445" width="363" height="16" rx="4" fill="url(#lsCyan)"/>
+  <text x="1201" y="458" class="sans valCyan">6,510 dec（pc=0: BS 比 +42.6% ★）</text>
+  <rect x="828" y="465" width="293" height="15" rx="4" fill="url(#bsOrange)"/>
+  <text x="1131" y="477" class="sans valBs">5,266（BS pc=6）• pc=0: 4,564</text>
+
+  <!-- Row 3: C=16 NVFP4 & INT8 -->
+  <text x="828" y="510" class="sans rowLabel">C=16 NVFP4 / INT8 KV — pc=6 E2E +5.5% / +4.5%（pc=0 +28.7% / +22.6%）★</text>
+  <rect x="828" y="519" width="283" height="18" rx="5" fill="url(#lsPurple)"/>
+  <text x="1121" y="533" class="sans valPurp">5,086 FP4 / 4,973 INT8 dec（E2E 4,910 / 4,806 ★）</text>
+  <rect x="828" y="541" width="259" height="16" rx="4" fill="url(#bsOrange)"/>
+  <text x="1097" y="554" class="sans valBs">4,653 FP4 / 4,601 INT8（BS pc=6 • pc=0: 3,978 / 4,082）</text>
+
+  <!-- Fair Note Box -->
+  <rect x="828" y="576" width="728" height="114" rx="10" fill="#181f36" stroke="#f59e0b" stroke-width="1.3"/>
+  <text x="846" y="601" class="sans noteTitle">公平比較注記（Basalt v0.8.0 が先行するセルも明記）</text>
+  <text x="846" y="625" class="sans noteText">• C=1 DFlash 2 の残り 3 セルは Basalt v0.8.0 先行：prose NVFP4（<tspan fill="#fdba74" font-weight="800">449.3</tspan> vs LS 400.0、差を 20.9%→12.3% へ圧縮）、</text>
+  <text x="846" y="645" class="sans noteText">  conv NVFP4（<tspan fill="#fdba74" font-weight="800">481.1</tspan> vs LS 459.0, -4.6%）、conv INT8（<tspan fill="#fdba74" font-weight="800">513.2</tspan> vs LS 422.2）。</text>
+  <text x="846" y="665" class="sans noteText">• 既定 0-ULP 16K/64K NVFP4 Prefill は Basalt 先行（27,928 / 26,981 vs LS 26,972 / 25,711；auto は LS 全勝）。</text>
+  <text x="846" y="682" class="sans noteText" fill="#94a3b8">• 総合（PRO 5000 全 24 セル）：LeanSonic v3.4.0 が <tspan fill="#6ee7b7" font-weight="800">21 / 24 セル勝利</tspan>（v3.3.0 の 18/24 から +3 逆転）。</text>
+
+  <!-- v3.4.0 Exclusive Engineering Box -->
+  <rect x="828" y="704" width="728" height="140" rx="10" fill="#0d1526" stroke="#38bdf8" stroke-width="1.2"/>
+  <text x="846" y="728" class="sans noteTitle" fill="#38bdf8">v3.4.0（26 PR）Lean 4 形式検証 ＆ 独自進化ハイライト</text>
+  <text x="846" y="752" class="sans noteText">• <tspan fill="#fde047" font-weight="800">Lean 4 5,721 定理（79 モジュール・sorry 0・モジュラリティ警告 0）</tspan>：Critical Domain 定数・関数・ループ <tspan fill="#6ee7b7" font-weight="800">100.0%</tspan>、</text>
+  <text x="846" y="772" class="sans noteText">  分岐 <tspan fill="#6ee7b7" font-weight="800">93.8% Lean ガード / 98.2% 検証済</tspan>、未検証マジック <tspan fill="#6ee7b7" font-weight="800">0</tspan>、独立 2 重カーネル（leanchecker + con-ron）通過。</text>
+  <text x="846" y="794" class="sans noteText">• <tspan fill="#7dd3fc" font-weight="800">JSON 文法制約（#1002〜#1033）</tspan>：8 分岐 anyOf <tspan fill="#6ee7b7" font-weight="800">+504%</tspan>・長文 CertHead +3.68%（追加 VRAM 0 B）。</text>
+  <text x="846" y="816" class="sans noteText">• <tspan fill="#e9d5ff" font-weight="800">本番ハードニング（#1022〜#1061）</tspan>：LaunchContract PTX 監査・0-ULP K64 プレフィックス再利用・アンカー保護・</text>
+  <text x="846" y="834" class="sans noteText">  cached_tokens API・NVMe 原子的ロールバックをすべて Lean 4 SSOT で証明済み。</text>
+
+  <!-- Footer -->
+  <text x="24" y="882" class="sans foot">LeanSonic v3.4.0 (d47e388, MIT) vs Basalt v0.8.0 (bb70ebecd4, MIT) • NVIDIA RTX PRO 5000 72GB Blackwell (sm_120a, 110 SMs, 300 W) • github.com/tjm8874/LeanSonic</text>
+  <text x="1576" y="882" text-anchor="end" class="mono foot">2026-12-17 UTC • 100% 0-ULP</text>
+</svg>
