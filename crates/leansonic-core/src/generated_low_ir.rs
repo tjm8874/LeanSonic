@@ -1201,6 +1201,22 @@ pub const fn should_prefer_longer_idle_ckpt_1046_ir(prompt_len: u64, live_len: u
     (ckpt_is_exact_fp32 && (ckpt_zero_ulp_ok && (((0u64) < (live_len)) && (((0u64) < (delta)) && ((((live_len).saturating_add(delta)) <= (ckpt_pos)) && (((ckpt_pos) < (prompt_len)) && (((ckpt_pos) <= (ckpt_lcp)) && ((ckpt_pos) <= (ckpt_slot_pos)))))))))
 }
 
+/// Exact #1045 guard deciding whether a cold single-flight leader with bimodal ExactFp32 follower depths (k1, k2) should arm Stage 2 at k2.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn can_enable_two_stage_single_flight_1045_ir(leader_len: u64, k1: u64, k2: u64, distinct_depths: u64, deep_followers: u64, min_gap: u64, is_exact_fp32: bool, k1_zero_ulp_ok: bool, k2_zero_ulp_ok: bool) -> bool {
+    (is_exact_fp32 && (k1_zero_ulp_ok && (k2_zero_ulp_ok && (((distinct_depths) == (2u64)) && (((2u64) <= (deep_followers)) && (((0u64) < (min_gap)) && (((512u64) <= (k1)) && ((((k1).saturating_add(min_gap)) <= (k2)) && ((k2) < (leader_len))))))))))
+}
+
+/// Exact #1045 pre-slot Stage 2 wait guard verifying leader generation, armed boundary, exact prefix match, no cancel, no re-wait, and cursor < target_k2 < len.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn should_keep_waiting_stage2_1045_ir(leader_cursor: u64, target_k2: u64, leader_len: u64, follower_len: u64, leader_gen: u64, expected_gen: u64, stage2_armed: bool, prefix_exact_match: bool, leader_cancelled: bool, stage2_done: bool) -> bool {
+    (stage2_armed && (prefix_exact_match && ((!(leader_cancelled)) && ((!(stage2_done)) && (((leader_gen) == (expected_gen)) && (((leader_cursor) < (target_k2)) && (((target_k2) < (leader_len)) && ((target_k2) < (follower_len)))))))))
+}
+
 /// Exact #1029 Rust FFI <-> PTX kernel launch contract verifier (overflow-free, panic-free, warp/barrier/SMEM checked).
 #[inline]
 #[rustfmt::skip]

@@ -371,6 +371,88 @@ pub fn select_single_flight_shared_pos_group_1058(
     0
 }
 
+/// Issue `#1045`: Plans two-stage cold single-flight publication `(k1, k2)` for a same-round
+/// bimodal follower group joining a cold leader (`cursor == 0`).
+///
+/// Given `(follower_len, lcp)` for each cold follower matching the leader:
+/// - Computes each follower's `#1058`-aligned pairwise boundary `k_i`.
+/// - Enables Stage 2 ONLY when there are **exactly 2** distinct aligned depths `raw_k1 < raw_k2`,
+///   at least `2` deep followers, `k2 - k1 >= min_gap` (default `4,096`), `is_exact_fp32`, and
+///   both `k1` (validated across ALL followers for safe fallback) and `k2` (validated across deep
+///   followers) satisfy `#1032` `0-ULP` and Lean 4 `can_enable_two_stage_single_flight_1045_ir`.
+pub fn plan_two_stage_single_flight_1045(
+    leader_len: usize,
+    follower_entries: &[(usize, usize)],
+    max_b: usize,
+    min_gap: usize,
+    is_exact_fp32: bool,
+) -> Option<(usize, usize)> {
+    if !is_exact_fp32 || min_gap == 0 || follower_entries.len() < 3 {
+        return None;
+    }
+    let mut aligned: Vec<(usize, usize)> = Vec::with_capacity(follower_entries.len());
+    let mut distinct: Vec<usize> = Vec::new();
+    for &(flen, lcp) in follower_entries {
+        let k = crate::generated_low_ir::select_single_flight_shared_pos_pair_1058_ir(
+            leader_len as u64,
+            flen as u64,
+            lcp as u64,
+            max_b as u64,
+            is_exact_fp32,
+        ) as usize;
+        if k < COLD_PREFIX_SHARE_MIN_TOKENS {
+            continue;
+        }
+        aligned.push((flen, k));
+        if !distinct.contains(&k) {
+            distinct.push(k);
+        }
+    }
+    if distinct.len() != 2 {
+        return None;
+    }
+    distinct.sort_unstable();
+    let raw_k1 = distinct[0];
+    let raw_k2 = distinct[1];
+    let all_lens: Vec<usize> = aligned.iter().map(|&(flen, _)| flen).collect();
+    let deep_lens: Vec<usize> = aligned
+        .iter()
+        .filter(|&&(_, k)| k == raw_k2)
+        .map(|&(flen, _)| flen)
+        .collect();
+    let k1 = select_single_flight_shared_pos_group_1058(
+        leader_len,
+        &all_lens,
+        raw_k1,
+        max_b,
+        is_exact_fp32,
+    );
+    let k2 = select_single_flight_shared_pos_group_1058(
+        leader_len,
+        &deep_lens,
+        raw_k2,
+        max_b,
+        is_exact_fp32,
+    );
+    let k1_ok = k1 >= COLD_PREFIX_SHARE_MIN_TOKENS;
+    let k2_ok = k2 >= COLD_PREFIX_SHARE_MIN_TOKENS;
+    if crate::generated_low_ir::can_enable_two_stage_single_flight_1045_ir(
+        leader_len as u64,
+        k1 as u64,
+        k2 as u64,
+        distinct.len() as u64,
+        deep_lens.len() as u64,
+        min_gap as u64,
+        is_exact_fp32,
+        k1_ok,
+        k2_ok,
+    ) {
+        Some((k1, k2))
+    } else {
+        None
+    }
+}
+
 /// Published immutable prefix metadata for an `Active` slot whose `[0..immutable_prefix_len)`
 /// QSA KV pages and checkpoint are strictly read-only while the slot decodes (`#829`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5325,5 +5407,116 @@ mod statetier_nvfp4_tests {
         assert!(tiny.get_for_slot(0, &probe, 600).is_none());
         assert!(tiny.get_for_slot(1, &probe, 601).is_some());
         assert!(tiny.get_for_slot(2, &probe, 602).is_some());
+    }
+
+    #[test]
+    fn red_green_1045_two_stage_bimodal_plan_and_wait_guard() {
+        use super::plan_two_stage_single_flight_1045;
+        use crate::generated_low_ir::{
+            can_enable_two_stage_single_flight_1045_ir, should_keep_waiting_stage2_1045_ir,
+        };
+
+        // 1. Concrete C=8 bimodal workload from #1045: 7 long (32768+128), 1 short (4096+128).
+        // Regardless of arrival position of the short follower in the same admission round,
+        // planner returns Some((4096, 32768)), cutting total prefill 205,824 -> 33,792 (-83.58%).
+        for short_idx in 0..7usize {
+            let mut entries = vec![(32_896usize, 32_768usize); 7];
+            entries[short_idx] = (4_224, 4_096);
+            assert_eq!(
+                plan_two_stage_single_flight_1045(32_896, &entries, 18_432, 4_096, true),
+                Some((4_096, 32_768)),
+                "short_idx={short_idx} must plan bimodal (4096, 32768)"
+            );
+        }
+
+        // 2. Concrete C=16 bimodal (15 long, 1 short).
+        let mut c16 = vec![(32_896usize, 32_768usize); 15];
+        c16[0] = (4_224, 4_096);
+        assert_eq!(
+            plan_two_stage_single_flight_1045(32_896, &c16, 18_432, 4_096, true),
+            Some((4_096, 32_768))
+        );
+
+        // 3. Unaligned bimodal (4109 vs 32805) snaps via #1058 to 0-ULP (4096, 32768).
+        let unaligned = vec![
+            (4_237, 4_109),
+            (32_933, 32_805),
+            (32_933, 32_805),
+            (32_933, 32_805),
+        ];
+        assert_eq!(
+            plan_two_stage_single_flight_1045(32_933, &unaligned, 18_432, 4_096, true),
+            Some((4_096, 32_768))
+        );
+
+        // 4. Rejects uniform (1 depth), trimodal (3 depths), <2 deep followers, narrow gap,
+        //    non-ExactFp32, or disabled (min_gap == 0).
+        let uniform = vec![(32_896, 32_768); 7];
+        assert_eq!(
+            plan_two_stage_single_flight_1045(32_896, &uniform, 18_432, 4_096, true),
+            None
+        );
+        let trimodal = vec![
+            (4_224, 4_096),
+            (16_512, 16_384),
+            (32_896, 32_768),
+            (32_896, 32_768),
+        ];
+        assert_eq!(
+            plan_two_stage_single_flight_1045(32_896, &trimodal, 18_432, 4_096, true),
+            None
+        );
+        let one_deep = vec![(4_224, 4_096), (4_224, 4_096), (32_896, 32_768)];
+        assert_eq!(
+            plan_two_stage_single_flight_1045(32_896, &one_deep, 18_432, 4_096, true),
+            None
+        );
+        let narrow_gap = vec![(4_224, 4_096), (8_000, 7_872), (8_000, 7_872)];
+        assert_eq!(
+            plan_two_stage_single_flight_1045(8_000, &narrow_gap, 18_432, 4_096, true),
+            None
+        );
+        let bimodal_ok = vec![(4_224, 4_096), (32_896, 32_768), (32_896, 32_768)];
+        assert_eq!(
+            plan_two_stage_single_flight_1045(32_896, &bimodal_ok, 18_432, 4_096, false),
+            None
+        );
+        assert_eq!(
+            plan_two_stage_single_flight_1045(32_896, &bimodal_ok, 18_432, 0, true),
+            None
+        );
+
+        // 5. Lean LowRustIR wait guard: holds ONLY while same gen, armed, exact match, not cancelled,
+        //    not stage2_done, and cursor < k2 < lens; wakes immediately on every hazard!
+        assert!(can_enable_two_stage_single_flight_1045_ir(
+            32_896, 4_096, 32_768, 2, 6, 4_096, true, true, true
+        ));
+        assert!(should_keep_waiting_stage2_1045_ir(
+            4_096, 32_768, 32_896, 32_896, 7, 7, true, true, false, false
+        ));
+        // Leader generation changed (slot reused by another request) -> immediate wake!
+        assert!(!should_keep_waiting_stage2_1045_ir(
+            4_096, 32_768, 32_896, 32_896, 8, 7, true, true, false, false
+        ));
+        // Stage 2 disarmed (save succeeded OR save failed) -> immediate wake!
+        assert!(!should_keep_waiting_stage2_1045_ir(
+            4_096, 32_768, 32_896, 32_896, 7, 7, false, true, false, false
+        ));
+        // Prefix mismatch -> immediate wake!
+        assert!(!should_keep_waiting_stage2_1045_ir(
+            4_096, 32_768, 32_896, 32_896, 7, 7, true, false, false, false
+        ));
+        // Leader cancelled -> immediate wake!
+        assert!(!should_keep_waiting_stage2_1045_ir(
+            4_096, 32_768, 32_896, 32_896, 7, 7, true, true, true, false
+        ));
+        // Already waited once (stage2_done = true) -> zero re-wait!
+        assert!(!should_keep_waiting_stage2_1045_ir(
+            4_096, 32_768, 32_896, 32_896, 7, 7, true, true, false, true
+        ));
+        // Cursor reached k2 -> immediate wake!
+        assert!(!should_keep_waiting_stage2_1045_ir(
+            32_768, 32_768, 32_896, 32_896, 7, 7, true, true, false, false
+        ));
     }
 }
