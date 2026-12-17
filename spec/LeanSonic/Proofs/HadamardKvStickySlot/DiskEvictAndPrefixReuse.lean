@@ -909,4 +909,80 @@ theorem ir_gdn_ckpt_anchor_1057_exact
       LeanSonic.Core.LowRustIR.evalBool, LeanSonic.Core.LowRustIR.evalU64,
       hb, beq_false_of_ne hb]
 
+-- ============================================================================
+-- Issue #1059: Pre-Read 0-ULP Eligibility Filter for NVMe Disk Restore
+-- ============================================================================
+
+/-- Pre-read vs post-read restore outcome abstraction (`#1059`): evaluating the
+    `#1032` `0-ULP` reuse predicate (`allow`) immediately after selecting `best`
+    and resolving `eff_len` (post-BPE-respelling) yields the EXACT same restore
+    result as reading the NVMe payload first and discarding it afterwards. -/
+def diskRestoreWithPreFilter1059 {α : Type} (allow : Bool) (readOutcome : Option α) : Option α :=
+  if allow then readOutcome else none
+
+def diskRestoreWithPostFilter1059 {α : Type} (allow : Bool) (readOutcome : Option α) : Option α :=
+  match readOutcome with
+  | some x => if allow then some x else none
+  | none => none
+
+/-- State/IO accounting record for a single `StreamingDiskParkStore` restore attempt (`#1059`). -/
+structure DiskRestoreIoEffect1059 where
+  payloadReadBytes : Nat
+  openReadRetainedDelta : Nat
+  lruPromoted : Bool
+  entryDeleted : Bool
+  deriving DecidableEq, Repr
+
+/-- Pre-read gated I/O effect: when `allow = false`, performs `0` bytes of NVMe read,
+    `0` `open_read_retained_bytes` delta, `false` LRU promotion, and `false` deletion. -/
+def gatedDiskRestoreIo1059 (allow : Bool) (entryTotalBytes : Nat) (corrupt : Bool) :
+    DiskRestoreIoEffect1059 :=
+  if allow then
+    { payloadReadBytes := entryTotalBytes
+      openReadRetainedDelta := entryTotalBytes
+      lruPromoted := !corrupt
+      entryDeleted := corrupt }
+  else
+    { payloadReadBytes := 0
+      openReadRetainedDelta := 0
+      lruPromoted := false
+      entryDeleted := false }
+
+/-- Theorem 1 (`#1059`): Pre-read filtering with `canReuseQwen4PrefixZeroUlp1032` is
+    observationally identical in restore outcome to post-read filtering for EVERY
+    input and read outcome (hit, miss, or integrity failure). -/
+theorem nvme_pre_read_filter_outcome_equiv_1059 {α : Type}
+    (effLen reuseLen maxB : Nat) (isExactFp32 : Bool) (readOutcome : Option α) :
+    let allow := canReuseQwen4PrefixZeroUlp1032 effLen reuseLen maxB isExactFp32 false
+    diskRestoreWithPreFilter1059 allow readOutcome =
+      diskRestoreWithPostFilter1059 allow readOutcome := by
+  cases readOutcome <;>
+    cases canReuseQwen4PrefixZeroUlp1032 effLen reuseLen maxB isExactFp32 false <;>
+    simp [diskRestoreWithPreFilter1059, diskRestoreWithPostFilter1059]
+
+/-- Theorem 2 (`#1059`): Whenever `canReuseQwen4PrefixZeroUlp1032` rejects a selected
+    candidate (`= false`), pre-read filtering performs `0` bytes of NVMe payload I/O,
+    reserves `0` bytes of `open_read_retained_bytes`, does NOT promote LRU, and does
+    NOT delete the parked entry. -/
+theorem nvme_pre_read_reject_zero_io_and_state_preserved_1059
+    (effLen reuseLen maxB entryTotalBytes : Nat) (isExactFp32 corrupt : Bool)
+    (hRej : canReuseQwen4PrefixZeroUlp1032 effLen reuseLen maxB isExactFp32 false = false) :
+    let io := gatedDiskRestoreIo1059
+      (canReuseQwen4PrefixZeroUlp1032 effLen reuseLen maxB isExactFp32 false)
+      entryTotalBytes corrupt
+    io.payloadReadBytes = 0 ∧
+    io.openReadRetainedDelta = 0 ∧
+    io.lruPromoted = false ∧
+    io.entryDeleted = false := by
+  simp [gatedDiskRestoreIo1059, hRej]
+
+/-- Theorem 3 (`#1059`): Post-respelling `effLen` MUST be passed to the pre-read filter
+    rather than raw `prompt.len()`: for `K = 65,600`, `maxB = 4,096`, `ExactFp32`,
+    `effLen = 65,631` (tail `31 < 32`) is rejected while `rawLen = 65,632` (tail `32`)
+    would falsely pass. -/
+theorem nvme_pre_read_respell_eff_len_boundary_1059 :
+    canReuseQwen4PrefixZeroUlp1032 65631 65600 4096 true false = false ∧
+    canReuseQwen4PrefixZeroUlp1032 65632 65600 4096 true false = true := by
+  decide
+
 end LeanSonic.Proofs
