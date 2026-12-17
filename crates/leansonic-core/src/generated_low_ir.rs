@@ -1673,6 +1673,38 @@ pub const fn episodic_tools_can_close_tag_1095_ir(str_state: u64) -> bool {
     ((str_state) == (0u64))
 }
 
+/// SSOT #1093 guard deciding whether an ephemeral SALT reservation must release its budget now.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn salt_ephemeral_should_release_1093_ir(is_named: bool, phase: u64, reserved_tokens: u64) -> bool {
+    ((!(is_named)) && (((0u64) < (reserved_tokens)) && ((phase) != (4u64))))
+}
+
+/// SSOT #1093 guard separating Life Table completion learning (Success=1 only) from Failure/Cancel budget release.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn salt_ephemeral_should_observe_life_table_1093_ir(outcome: u64) -> bool {
+    ((outcome) == (1u64))
+}
+
+/// SSOT #1093 idempotent reservation phase transition to Released (4) on Success/Failure/Cancel.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn salt_ephemeral_next_phase_1093_ir(phase: u64, outcome: u64) -> u64 {
+    (if ((phase) == (4u64)) { 4u64 } else { (if (((outcome) == (1u64)) || (((outcome) == (2u64)) || ((outcome) == (3u64)))) { 4u64 } else { phase }) })
+}
+
+/// SSOT #1093 overflow-free used_budget decrement gated by should_release.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn salt_ephemeral_post_release_used_1093_ir(used_budget: u64, reserved_tokens: u64, should_release: bool) -> u64 {
+    (if should_release { (used_budget).saturating_sub(reserved_tokens) } else { used_budget })
+}
+
 /// Exact #1029 Rust FFI <-> PTX kernel launch contract verifier (overflow-free, panic-free, warp/barrier/SMEM checked).
 #[inline]
 #[rustfmt::skip]

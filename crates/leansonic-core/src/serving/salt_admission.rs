@@ -13,7 +13,9 @@
 //! 4. `salt_retry_after_positive`: every HTTP 429 carries `Retry-After >= 1` second.
 
 use crate::generated_low_ir::{
-    salt_can_admit_new_ir, salt_clamp_new_budget_ir, salt_should_use_prior_ir,
+    salt_can_admit_new_ir, salt_clamp_new_budget_ir, salt_ephemeral_next_phase_1093_ir,
+    salt_ephemeral_post_release_used_1093_ir, salt_ephemeral_should_observe_life_table_1093_ir,
+    salt_ephemeral_should_release_1093_ir, salt_should_use_prior_ir,
 };
 use crate::generated_spec::{
     SALT_IDLE_TTL_SECS_SSOT, SALT_MAX_RETRY_AFTER_SECS_SSOT, SALT_MIN_LIFE_TABLE_SAMPLES_SSOT,
@@ -301,13 +303,38 @@ impl SaltAdmissionController {
 
     /// Release an ephemeral (session-less) request reservation upon turn completion.
     pub fn release_ephemeral(&self, reserved_budget_tokens: usize, peak_kv_tokens: usize) {
-        if self.policy == AdmissionPolicy::Off || reserved_budget_tokens == 0 {
+        self.release_ephemeral_with_outcome(
+            reserved_budget_tokens,
+            SaltEphemeralOutcome::Success,
+            peak_kv_tokens,
+        );
+    }
+
+    /// Issue `#1093`: Release an ephemeral (session-less) reservation under a Lean 4 SSOT
+    /// terminal outcome (`Success`, `Failure`, or `Cancel`), separating budget release from
+    /// Life Table successful-completion observation.
+    pub fn release_ephemeral_with_outcome(
+        &self,
+        reserved_budget_tokens: usize,
+        outcome: SaltEphemeralOutcome,
+        peak_kv_tokens: usize,
+    ) {
+        if self.policy == AdmissionPolicy::Off {
+            return;
+        }
+        if !salt_ephemeral_should_release_1093_ir(false, 0, reserved_budget_tokens as u64) {
             return;
         }
         let mut st = self.inner.lock().unwrap();
-        st.used_budget_tokens = st.used_budget_tokens.saturating_sub(reserved_budget_tokens);
-        st.life_table.observe_completion(peak_kv_tokens.max(1), 1.0);
-        st.completed_sessions += 1;
+        st.used_budget_tokens = salt_ephemeral_post_release_used_1093_ir(
+            st.used_budget_tokens as u64,
+            reserved_budget_tokens as u64,
+            true,
+        ) as usize;
+        if salt_ephemeral_should_observe_life_table_1093_ir(outcome as u64) {
+            st.life_table.observe_completion(peak_kv_tokens.max(1), 1.0);
+            st.completed_sessions += 1;
+        }
     }
 
     /// Update observed KV tokens for an active session (e.g., after generation completes a turn).
@@ -356,6 +383,84 @@ impl SaltAdmissionController {
             life_table_mean_tokens: st.life_table.mean_tokens(),
             life_table_budget_tokens: st.life_table.session_budget_tokens(),
         }
+    }
+}
+
+/// Lean 4 SSOT terminal outcome for an ephemeral (session-less) SALT reservation (`#1093`).
+#[repr(u64)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaltEphemeralOutcome {
+    /// Request completed normally: release budget and observe completion in the Life Table.
+    Success = 1,
+    /// Generation or pre-validation failed: release budget without polluting Life Table stats.
+    Failure = 2,
+    /// Request was cancelled or dropped early: release budget without polluting Life Table stats.
+    Cancel = 3,
+}
+
+/// RAII scope guard enforcing single-release Lean 4 SSOT conservation for ephemeral SALT
+/// reservations across every normal return, error return, disconnect, and unwind (`#1093`).
+pub struct SaltEphemeralReservationGuard<'a> {
+    salt: &'a SaltAdmissionController,
+    is_named: bool,
+    reserved_budget_tokens: usize,
+    phase: u64,
+}
+
+impl<'a> SaltEphemeralReservationGuard<'a> {
+    #[inline]
+    pub fn new(
+        salt: &'a SaltAdmissionController,
+        is_named: bool,
+        reserved_budget_tokens: usize,
+    ) -> Self {
+        Self {
+            salt,
+            is_named,
+            reserved_budget_tokens,
+            phase: 0,
+        }
+    }
+
+    /// Release this guard's own ephemeral reservation at most once under Lean 4 SSOT guards.
+    /// Returns `true` iff a budget release was executed; repeated calls or named sessions are
+    /// guaranteed no-ops (`salt_ephemeral_single_release_conservation_1093`).
+    #[inline]
+    pub fn release_with_outcome(
+        &mut self,
+        outcome: SaltEphemeralOutcome,
+        peak_kv_tokens: usize,
+    ) -> bool {
+        if salt_ephemeral_should_release_1093_ir(
+            self.is_named,
+            self.phase,
+            self.reserved_budget_tokens as u64,
+        ) {
+            self.phase = salt_ephemeral_next_phase_1093_ir(self.phase, outcome as u64);
+            self.salt.release_ephemeral_with_outcome(
+                self.reserved_budget_tokens,
+                outcome,
+                peak_kv_tokens,
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub fn is_released(&self) -> bool {
+        !salt_ephemeral_should_release_1093_ir(
+            self.is_named,
+            self.phase,
+            self.reserved_budget_tokens as u64,
+        )
+    }
+}
+
+impl Drop for SaltEphemeralReservationGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.release_with_outcome(SaltEphemeralOutcome::Cancel, 0);
     }
 }
 
@@ -620,5 +725,180 @@ mod tests {
             } if used_budget_tokens == usize::MAX && capacity_tokens == usize::MAX
         ));
         assert_eq!(ctrl.stats().used_budget_tokens, usize::MAX);
+    }
+
+    /// Issue `#1093`: Differential Lean-oracle parity, delete-release & double-release mutation
+    /// kills, named-session non-interference, and concurrent request reservation accounting.
+    #[test]
+    fn red_green_1093_salt_ephemeral_release_guard_differential_mutations_and_concurrency() {
+        // 1. Differential sequence parity against Lean `SaltReleaseGuard1093` mathematical oracle.
+        let lean_oracle = |is_named: bool, my_res: usize, seq: &[SaltEphemeralOutcome]| {
+            let mut phase = 0u64;
+            let mut used = my_res;
+            let mut obs = 0u64;
+            for &out in seq {
+                let should = !is_named && my_res > 0 && phase != 4;
+                if should {
+                    phase = 4;
+                    used = used.saturating_sub(my_res);
+                    if out == SaltEphemeralOutcome::Success {
+                        obs += 1;
+                    }
+                }
+            }
+            (used, obs, phase)
+        };
+
+        let sequences: [&[SaltEphemeralOutcome]; 6] = [
+            &[SaltEphemeralOutcome::Success],
+            &[SaltEphemeralOutcome::Failure],
+            &[SaltEphemeralOutcome::Cancel],
+            &[SaltEphemeralOutcome::Success, SaltEphemeralOutcome::Success],
+            &[SaltEphemeralOutcome::Failure, SaltEphemeralOutcome::Cancel],
+            &[SaltEphemeralOutcome::Cancel, SaltEphemeralOutcome::Success],
+        ];
+        for seq in sequences {
+            for is_named in [false, true] {
+                let ctrl = SaltAdmissionController::new(AdmissionPolicy::Salt, 16);
+                let sid = if is_named { Some("named-s") } else { None };
+                let res = match ctrl.try_admit(sid, 8) {
+                    SaltAdmissionOutcome::Admitted {
+                        reserved_budget_tokens,
+                        ..
+                    } => reserved_budget_tokens,
+                    other => panic!("unexpected admission outcome: {other:?}"),
+                };
+                assert_eq!(res, 8);
+                {
+                    let mut guard = SaltEphemeralReservationGuard::new(&ctrl, is_named, res);
+                    for &out in seq {
+                        let _ = guard.release_with_outcome(out, 8);
+                    }
+                }
+                let (want_used, want_obs, _) = lean_oracle(is_named, res, seq);
+                let st = ctrl.stats();
+                assert_eq!(st.used_budget_tokens, want_used);
+                assert_eq!(st.completed_sessions, want_obs);
+                assert_eq!(st.active_sessions, if is_named { 1 } else { 0 });
+            }
+        }
+
+        // 2. Mutation kill A (deleted release): omitting release leaks 8/8 and causes false 429;
+        //    with RAII guard drop on early return, budget returns to 0 and second request admits.
+        {
+            let leaked = SaltAdmissionController::new(AdmissionPolicy::Salt, 8);
+            assert!(matches!(
+                leaked.try_admit(None, 8),
+                SaltAdmissionOutcome::Admitted { .. }
+            ));
+            // Mutant deletes release -> next request hits false 429 with 0 active sessions!
+            assert!(matches!(
+                leaked.try_admit(None, 8),
+                SaltAdmissionOutcome::Rejected429 {
+                    active_sessions: 0,
+                    used_budget_tokens: 8,
+                    ..
+                }
+            ));
+
+            let guarded = SaltAdmissionController::new(AdmissionPolicy::Salt, 8);
+            {
+                let SaltAdmissionOutcome::Admitted {
+                    reserved_budget_tokens,
+                    ..
+                } = guarded.try_admit(None, 8)
+                else {
+                    panic!("must admit");
+                };
+                let _guard =
+                    SaltEphemeralReservationGuard::new(&guarded, false, reserved_budget_tokens);
+                // Simulated early return without explicit release -> Drop releases!
+            }
+            assert_eq!(guarded.stats().used_budget_tokens, 0);
+            assert_eq!(guarded.stats().completed_sessions, 0);
+            assert!(matches!(
+                guarded.try_admit(None, 8),
+                SaltAdmissionOutcome::Admitted { .. }
+            ));
+        }
+
+        // 3. Mutation kill B (double release): a second release on the same guard must NOT steal
+        //    a concurrent second request's budget!
+        {
+            let ctrl = SaltAdmissionController::new(AdmissionPolicy::Salt, 16);
+            let r1 = match ctrl.try_admit(None, 8) {
+                SaltAdmissionOutcome::Admitted {
+                    reserved_budget_tokens,
+                    ..
+                } => reserved_budget_tokens,
+                _ => panic!("r1 must admit"),
+            };
+            let mut g1 = SaltEphemeralReservationGuard::new(&ctrl, false, r1);
+            let r2 = match ctrl.try_admit(None, 8) {
+                SaltAdmissionOutcome::Admitted {
+                    reserved_budget_tokens,
+                    ..
+                } => reserved_budget_tokens,
+                _ => panic!("r2 must admit"),
+            };
+            let _g2 = SaltEphemeralReservationGuard::new(&ctrl, false, r2);
+            assert_eq!(ctrl.stats().used_budget_tokens, 16);
+
+            assert!(g1.release_with_outcome(SaltEphemeralOutcome::Failure, 0));
+            assert_eq!(ctrl.stats().used_budget_tokens, 8);
+            // Second release on g1 MUST be rejected (no-op) so g2's 8 tokens remain intact!
+            assert!(!g1.release_with_outcome(SaltEphemeralOutcome::Failure, 0));
+            assert_eq!(ctrl.stats().used_budget_tokens, 8);
+            drop(g1);
+            assert_eq!(ctrl.stats().used_budget_tokens, 8);
+            drop(_g2);
+            assert_eq!(ctrl.stats().used_budget_tokens, 0);
+        }
+
+        // 4. Multi-threaded concurrent ephemeral (success/failure/cancel) + named session safety.
+        {
+            use std::sync::Arc;
+            let ctrl = Arc::new(SaltAdmissionController::new(AdmissionPolicy::Salt, 128));
+            assert!(matches!(
+                ctrl.try_admit(Some("persist-named"), 16),
+                SaltAdmissionOutcome::Admitted { .. }
+            ));
+            let mut handles = Vec::new();
+            for tid in 0..8usize {
+                let c = Arc::clone(&ctrl);
+                handles.push(std::thread::spawn(move || {
+                    for iter in 0..16usize {
+                        if let SaltAdmissionOutcome::Admitted {
+                            reserved_budget_tokens,
+                            ..
+                        } = c.try_admit(None, 8)
+                        {
+                            let mut g = SaltEphemeralReservationGuard::new(
+                                &c,
+                                false,
+                                reserved_budget_tokens,
+                            );
+                            match (tid + iter) % 3 {
+                                0 => {
+                                    g.release_with_outcome(SaltEphemeralOutcome::Success, 8);
+                                }
+                                1 => {
+                                    g.release_with_outcome(SaltEphemeralOutcome::Failure, 0);
+                                }
+                                _ => {
+                                    // Drop -> Cancel release
+                                }
+                            }
+                        }
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+            let st = ctrl.stats();
+            assert_eq!(st.active_sessions, 1);
+            assert_eq!(st.used_budget_tokens, 16);
+        }
     }
 }
