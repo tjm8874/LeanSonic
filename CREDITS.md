@@ -1276,3 +1276,18 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   `exact_pos_or_cold_preserves_base_anchor_1057`, `gdn_ckpt_should_mark_anchor_with_restore_1057_ir`)
   in `spec/LeanSonic/Proofs/HadamardKvStickySlot/DiskEvictAndPrefixReuse.lean` were authored
   completely from scratch for LeanSonic; zero external code was copied.
+
+## Pre-Read `0-ULP` Eligibility Filter for NVMe Disk Prefix Restore (`#1059`)
+
+- **Clean-room inspiration:** *Strata* (`Niko1221/Strata`, PR `#8512`, `MIT License`, restore-range
+  validation), *Basalt* (`jesdga95/basalt`, PR `#1519`, `MIT License`, parked conversation + BPE
+  respelling restore), *vLLM* (`PR #74489`, `Apache-2.0 License`, effective-length re-validation),
+  *SGLang* (`PR #58682`, `Apache-2.0 License`, unused L3 transfer & read-budget avoidance), and
+  *CacheGen* (`arXiv:2310.07240`, KV transfer cost analysis). The post-selection pre-read filter
+  (`restore_longest_prefix_respelled_matching_with_post_filter`, `pre_read_rejects`,
+  `pre_read_avoided_bytes`) in `crates/leansonic-core/src/nvme_prefix_cache.rs`, serving wiring in
+  `crates/leansonic-cli/src/serve_qwen4.rs`, and formal Lean 4 theorems
+  (`nvme_pre_read_filter_outcome_equiv_1059`, `nvme_pre_read_reject_zero_io_and_state_preserved_1059`,
+  `nvme_pre_read_respell_eff_len_boundary_1059`) in
+  `spec/LeanSonic/Proofs/HadamardKvStickySlot/DiskEvictAndPrefixReuse.lean` were authored
+  completely from scratch for LeanSonic; zero external code was copied.

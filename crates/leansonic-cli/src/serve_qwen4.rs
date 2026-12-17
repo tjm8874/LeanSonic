@@ -132,6 +132,8 @@ pub(crate) struct Q4SlotCacheManager {
     pub enable_spare_kv_reuse: bool,
     #[cfg(test)]
     pub recp01_strategy: leansonic_core::qwen4_gpu::Q4Recp01Fp32Strategy,
+    #[cfg(test)]
+    pub enable_disk_pre_read_filter_1059: bool,
 }
 
 impl Q4SlotCacheManager {
@@ -175,6 +177,8 @@ impl Q4SlotCacheManager {
             enable_spare_kv_reuse: true,
             #[cfg(test)]
             recp01_strategy: leansonic_core::qwen4_gpu::Q4Recp01Fp32Strategy::DirectUninit,
+            #[cfg(test)]
+            enable_disk_pre_read_filter_1059: true,
         }
     }
 
@@ -681,10 +685,15 @@ impl Q4SlotCacheManager {
             }
         }
 
-        // Step 3b — StreamingDiskEvictor fallback restore (`#846`, 0-ULP SHA-256 verified).
+        // Step 3b — StreamingDiskEvictor fallback restore (`#846` + `#1059` pre-read `0-ULP` filter).
         if let Some(ref mut disk) = self.disk_park {
+            let gdn_is_exact_fp32 = self.gdn_mode == GdnRestQuantMode::ExactFp32;
+            #[cfg(test)]
+            let use_pre_filter_1059 = self.enable_disk_pre_read_filter_1059;
+            #[cfg(not(test))]
+            let use_pre_filter_1059 = true;
             if let Ok(Some((expected_len, snap, eff_disk))) = disk
-                .restore_longest_prefix_respelled_matching(
+                .restore_longest_prefix_respelled_matching_with_post_filter(
                     &self.model_key,
                     &self.quant_mode,
                     prompt,
@@ -692,6 +701,16 @@ impl Q4SlotCacheManager {
                     cur_loops,
                     dec,
                     |_| true,
+                    |reuse_len, eff_len| {
+                        !use_pre_filter_1059
+                            || leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                                eff_len as u64,
+                                reuse_len as u64,
+                                max_b_pf,
+                                gdn_is_exact_fp32,
+                                false,
+                            )
+                    },
                 )
             {
                 let eff_len = eff_disk.as_ref().map_or(prompt.len(), Vec::len);
@@ -700,7 +719,7 @@ impl Q4SlotCacheManager {
                         eff_len as u64,
                         expected_len as u64,
                         max_b_pf,
-                        self.gdn_mode == GdnRestQuantMode::ExactFp32,
+                        gdn_is_exact_fp32,
                         false,
                     );
                 if disk_zero_ulp_ok {
@@ -7494,5 +7513,238 @@ mod qwen4_668_tests {
             anchor_4,
             "advancing to a new 512-token bucket must promote cleanly to is_anchor=true"
         );
+    }
+
+    /// Issue `#1059`: Real Blackwell GPU + local ext4 NVMe ABBA 6-cycle benchmark comparing
+    /// Arm A (post-read `#1032` reject) vs Arm B (`#1059` pre-read `#1032` filter) across:
+    /// 1. Rejected unaligned `65,537` ExactFp32 (Warm & Cold OS cache)
+    /// 2. Rejected default `65,536` RestingInt8 (Warm & Cold OS cache)
+    /// 3. Valid control `65,536` ExactFp32 (Warm OS cache, non-regression check)
+    ///
+    /// Verifies `0-ULP` token & logits SHA-256 parity vs cold solo and `0 B` wasted I/O on Arm B.
+    #[test]
+    #[ignore = "requires Blackwell GPU + local ext4 NVMe + Q4_TEST_WEIGHTS_DIR"]
+    fn bench_disk_pre_read_filter_abba_1059() {
+        use leansonic_core::sticky_slot::{GdnRestQuantMode, PromptParkMode};
+        use std::path::Path;
+        use std::time::Instant;
+
+        let dir = std::env::var("Q4_TEST_WEIGHTS_DIR").expect("Q4_TEST_WEIGHTS_DIR");
+        let disk_dir = std::env::var("Q4_1059_DISK_DIR")
+            .unwrap_or_else(|_| "/tmp/leansonic_disk_park_1059".to_string());
+        let rounds: usize = std::env::var("Q4_1059_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let _ = std::fs::remove_dir_all(&disk_dir);
+
+        let max_ctx = 66_048usize;
+        let mut gpu = Qwen4GpuEngine::load_from_dir(Path::new(&dir), max_ctx).expect("load Q4");
+        gpu.init_slots(1).expect("init_slots(1)");
+        let kv_is_nvfp4 = gpu.kv_is_nvfp4();
+        let kv_label = gpu.kv_mode_label().to_string();
+        eprintln!(
+            "[#1059] Loaded Q4 kv={kv_label} max_ctx={max_ctx} max_b={} rounds={rounds}",
+            gpu.prefill_max_b()
+        );
+
+        let suffix_128: Vec<u32> = (0..128).map(|i| 500 + i as u32).collect();
+        let med = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|x, y| x.total_cmp(y));
+            v[v.len() / 2]
+        };
+
+        let cases: &[(&str, usize, GdnRestQuantMode, bool)] = &[
+            (
+                "rej_65537_fp32_warm",
+                65_537,
+                GdnRestQuantMode::ExactFp32,
+                false,
+            ),
+            (
+                "rej_65537_fp32_cold",
+                65_537,
+                GdnRestQuantMode::ExactFp32,
+                true,
+            ),
+            (
+                "rej_65536_int8_warm",
+                65_536,
+                GdnRestQuantMode::RestingInt8ValueAxis,
+                false,
+            ),
+            (
+                "rej_65536_int8_cold",
+                65_536,
+                GdnRestQuantMode::RestingInt8ValueAxis,
+                true,
+            ),
+            (
+                "valid_65536_fp32_warm",
+                65_536,
+                GdnRestQuantMode::ExactFp32,
+                false,
+            ),
+        ];
+
+        for &(label, plen, gdn_mode, drop_cache) in cases {
+            let p_a: Vec<u32> = (0..plen)
+                .map(|i| 1000 + ((i * 37 + 11) % 30000) as u32)
+                .collect();
+            let p_b: Vec<u32> = (0..plen)
+                .map(|i| 2000 + ((i * 53 + 29) % 30000) as u32)
+                .collect();
+            let mut p_a_ext = p_a.clone();
+            p_a_ext.extend_from_slice(&suffix_128);
+
+            // Cold solo ground-truth token0 & logits SHA-256 for `p_a_ext`.
+            gpu.reset_slot(0).unwrap();
+            let ref_tok0 = gpu.prefill_slot_chunk(0, &p_a_ext, true).unwrap();
+            let ref_logits_sha = f32_slice_sha256(&gpu.read_logits().unwrap());
+
+            // Pre-compute snapshots A and B once per case.
+            gpu.reset_slot(0).unwrap();
+            let _ = gpu.prefill_slot_chunk(0, &p_a, false).unwrap();
+            let seed_a = gpu.park_slot_snapshot(0, gdn_mode).unwrap();
+            gpu.reset_slot(0).unwrap();
+            let _ = gpu.prefill_slot_chunk(0, &p_b, false).unwrap();
+            let seed_b = gpu.park_slot_snapshot(0, gdn_mode).unwrap();
+
+            let _ = std::fs::remove_dir_all(&disk_dir);
+            let mut mgr = Q4SlotCacheManager::new(1, 256 * 1024 * 1024, kv_is_nvfp4, &kv_label);
+            mgr.gdn_mode = gdn_mode;
+            mgr.park_mode = PromptParkMode::Auto;
+            mgr.attach_streaming_disk_park(&disk_dir, 16 * 1024 * 1024 * 1024, false)
+                .unwrap();
+
+            // Seed conversation A onto NVMe disk by evicting A with B, leaving B live in slot 0.
+            gpu.restore_slot_snapshot(0, &seed_a, gdn_mode).unwrap();
+            mgr.release_completed(&gpu, 0, p_a.clone());
+            let (_sb, _rb, _) = mgr
+                .acquire_and_prepare_respelled(&mut gpu, &p_b, None)
+                .unwrap();
+            assert_eq!(mgr.disk_park.as_ref().unwrap().len(), 1);
+
+            let mut run_arm = |pre_filter: bool| -> (f64, usize, u64, u64, u64, u64) {
+                // Ensure B is live in slot 0 and A is parked on NVMe (only A on disk).
+                gpu.restore_slot_snapshot(0, &seed_b, gdn_mode).unwrap();
+                mgr.slots.release_cached(0, p_b.clone());
+                mgr.gdn_store.purge_slot(0);
+                mgr.park_pool.clear();
+                mgr.enable_disk_pre_read_filter_1059 = pre_filter;
+                if drop_cache {
+                    mgr.disk_park.as_ref().unwrap().drop_all_page_caches();
+                }
+                let restores_before = mgr.disk_park.as_ref().unwrap().restores;
+                let pre_rej_before = mgr.disk_park.as_ref().unwrap().pre_read_rejects;
+                let avoided_before = mgr.disk_park.as_ref().unwrap().pre_read_avoided_bytes;
+                let disk_gpu_before = mgr.disk_park_restores;
+
+                let t0 = Instant::now();
+                let (slot, reused, _) = mgr
+                    .acquire_and_prepare_respelled(&mut gpu, &p_a_ext, None)
+                    .unwrap();
+                let tok0 = gpu
+                    .prefill_slot_chunk(slot, &p_a_ext[reused..], true)
+                    .unwrap();
+                let ttft_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+                let got_sha = f32_slice_sha256(&gpu.read_logits().unwrap());
+                assert_eq!(tok0, ref_tok0, "{label}: token0 mismatch vs cold solo");
+                assert_eq!(
+                    got_sha, ref_logits_sha,
+                    "{label}: 0-ULP logits SHA-256 mismatch vs cold solo"
+                );
+                let d_restores = mgr.disk_park.as_ref().unwrap().restores - restores_before;
+                let d_pre_rej = mgr.disk_park.as_ref().unwrap().pre_read_rejects - pre_rej_before;
+                let d_avoided =
+                    mgr.disk_park.as_ref().unwrap().pre_read_avoided_bytes - avoided_before;
+                let d_gpu_res = mgr.disk_park_restores - disk_gpu_before;
+
+                // Cleanly restore disk state to just A (evict B from disk if parked during acquire)
+                if mgr.disk_park.as_ref().unwrap().len() > 1 {
+                    let _ = std::fs::remove_dir_all(&disk_dir);
+                    mgr.attach_streaming_disk_park(&disk_dir, 16 * 1024 * 1024 * 1024, false)
+                        .unwrap();
+                    gpu.restore_slot_snapshot(0, &seed_a, gdn_mode).unwrap();
+                    mgr.release_completed(&gpu, 0, p_a.clone());
+                    let _ = mgr
+                        .acquire_and_prepare_respelled(&mut gpu, &p_b, None)
+                        .unwrap();
+                } else {
+                    mgr.slots.release_cached(slot, p_b.clone());
+                }
+                (ttft_ms, reused, d_restores, d_pre_rej, d_avoided, d_gpu_res)
+            };
+
+            // Warmup pair
+            let _ = run_arm(false);
+            let _ = run_arm(true);
+
+            let mut a_ms = Vec::new();
+            let mut b_ms = Vec::new();
+            let mut wins = 0usize;
+            let mut a_rest_tot = 0u64;
+            let mut b_rest_tot = 0u64;
+            let mut b_rej_tot = 0u64;
+            let mut b_avoid_tot = 0u64;
+            let mut a_gpu_tot = 0u64;
+            let mut b_gpu_tot = 0u64;
+            for r in 0..rounds {
+                let (ra, rb) = if r % 2 == 0 {
+                    let ra = run_arm(false);
+                    let rb = run_arm(true);
+                    (ra, rb)
+                } else {
+                    let rb = run_arm(true);
+                    let ra = run_arm(false);
+                    (ra, rb)
+                };
+                a_ms.push(ra.0);
+                b_ms.push(rb.0);
+                a_rest_tot += ra.2;
+                b_rest_tot += rb.2;
+                b_rej_tot += rb.3;
+                b_avoid_tot += rb.4;
+                a_gpu_tot += ra.5;
+                b_gpu_tot += rb.5;
+                if rb.0 < ra.0 {
+                    wins += 1;
+                }
+            }
+            let ma = med(&mut a_ms);
+            let mb = med(&mut b_ms);
+            let delta_pct = (mb - ma) / ma * 100.0;
+            eprintln!(
+                "[#1059 ABBA] {label:22}: A_med={ma:8.2}ms B_med={mb:8.2}ms delta={delta_pct:+6.2}% wins={wins}/{rounds} | A_disk_reads={a_rest_tot} A_gpu_res={a_gpu_tot} | B_disk_reads={b_rest_tot} B_gpu_res={b_gpu_tot} B_pre_rej={b_rej_tot} B_avoided_MiB={:.1}",
+                b_avoid_tot as f64 / (1024.0 * 1024.0)
+            );
+            if label.starts_with("rej_") {
+                assert_eq!(
+                    a_rest_tot, rounds as u64,
+                    "{label}: Arm A must have wasted disk reads"
+                );
+                assert_eq!(a_gpu_tot, 0, "{label}: Arm A must have 0 GPU restores");
+                assert_eq!(b_rest_tot, 0, "{label}: Arm B must perform 0 disk reads");
+                assert_eq!(
+                    b_rej_tot, rounds as u64,
+                    "{label}: Arm B must pre-reject every trial"
+                );
+            } else {
+                assert_eq!(
+                    a_gpu_tot, rounds as u64,
+                    "{label}: Arm A valid control must restore"
+                );
+                assert_eq!(
+                    b_gpu_tot, rounds as u64,
+                    "{label}: Arm B valid control must restore"
+                );
+                assert_eq!(
+                    b_rej_tot, 0,
+                    "{label}: valid control must have 0 pre-rejects"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&disk_dir);
     }
 }

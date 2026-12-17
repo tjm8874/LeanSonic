@@ -2438,6 +2438,10 @@ pub struct StreamingDiskParkStore {
     pub total_yields: u64,
     /// Number of superseded entries reclaimed before LRU disk eviction (`#966`).
     pub superseded_drops: u64,
+    /// Number of selected NVMe restore candidates rejected before file open / SHA-256 (`#1059`).
+    pub pre_read_rejects: u64,
+    /// Cumulative NVMe payload bytes avoided via pre-read rejection (`#1059`).
+    pub pre_read_avoided_bytes: u64,
 }
 
 impl StreamingDiskParkStore {
@@ -2472,6 +2476,8 @@ impl StreamingDiskParkStore {
             aborts: 0,
             total_yields: 0,
             superseded_drops: 0,
+            pre_read_rejects: 0,
+            pre_read_avoided_bytes: 0,
         })
     }
 
@@ -2776,7 +2782,47 @@ impl StreamingDiskParkStore {
         loop_adapter_sha: &str,
         loop_passes: u32,
         dec: Option<&dyn crate::sticky_slot::TokenByteDecoder>,
+        filter: impl FnMut(&StreamedDiskParkEntry) -> bool,
+    ) -> Result<
+        Option<(
+            usize,
+            crate::sticky_slot::ParkedPromptSnapshot,
+            Option<Vec<u32>>,
+        )>,
+        String,
+    > {
+        self.restore_longest_prefix_respelled_matching_with_post_filter(
+            model_sha,
+            quant_mode,
+            prompt,
+            loop_adapter_sha,
+            loop_passes,
+            dec,
+            filter,
+            |_, _| true,
+        )
+    }
+
+    /// Issue `#1059`: Like [`Self::restore_longest_prefix_respelled_matching`], additionally
+    /// evaluating `allow_selected(reuse_len, eff_len)` **after** the longest matching candidate
+    /// and its post-BPE-respelling effective prompt length (`eff_len`) are determined, and
+    /// **before** `open_read_retained_bytes` reservation, file open, payload allocation, NVMe read,
+    /// SHA-256 verification, or LRU promotion.
+    ///
+    /// When `allow_selected` returns `false`, records telemetry (`pre_read_rejects`,
+    /// `pre_read_avoided_bytes`) and returns `Ok(None)` without switching to a shorter candidate,
+    /// deleting the entry, or mutating LRU/budget state.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn restore_longest_prefix_respelled_matching_with_post_filter(
+        &mut self,
+        model_sha: &str,
+        quant_mode: &str,
+        prompt: &[u32],
+        loop_adapter_sha: &str,
+        loop_passes: u32,
+        dec: Option<&dyn crate::sticky_slot::TokenByteDecoder>,
         mut filter: impl FnMut(&StreamedDiskParkEntry) -> bool,
+        mut allow_selected: impl FnMut(usize, usize) -> bool,
     ) -> Result<
         Option<(
             usize,
@@ -2817,6 +2863,14 @@ impl StreamingDiskParkStore {
         let Some((idx, reuse_len, eff)) = best else {
             return Ok(None);
         };
+        let eff_len = eff.as_ref().map_or(prompt.len(), Vec::len);
+        if !allow_selected(reuse_len, eff_len) {
+            self.pre_read_rejects = self.pre_read_rejects.saturating_add(1);
+            self.pre_read_avoided_bytes = self
+                .pre_read_avoided_bytes
+                .saturating_add(self.entries[idx].total_bytes as u64);
+            return Ok(None);
+        }
         let sid = self.entries[idx].session_id;
         let kv_len = self.entries[idx].kv_bytes_len;
         let rec_len = self.entries[idx].rec_bytes_len;
@@ -4362,6 +4416,243 @@ mod streaming_evict_tests {
             .expect("restore 2")
             .expect("must restore key2");
         assert_eq!(got2.kv_bytes, ab);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn red_green_1059_pre_read_filter_avoids_io_preserves_entry_and_matches_post_filter() {
+        use crate::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir;
+        use crate::sticky_slot::{PromptParkKey, TokenByteDecoder};
+
+        struct ToyRespellDecoder;
+        impl TokenByteDecoder for ToyRespellDecoder {
+            fn token_bytes(&self, tok: u32) -> &[u8] {
+                match tok {
+                    1 => b"a",
+                    2 => b"b",
+                    3 => b"ab",
+                    4 => b"c",
+                    _ => b"x",
+                }
+            }
+            fn is_special_token(&self, _id: u32) -> bool {
+                false
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "leansonic_nvme_pre_read_1059_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let mut store =
+            StreamingDiskParkStore::open_checked(&dir, 64 * 1024 * 1024, 1024 * 1024, 100, true)
+                .expect("open streaming disk park store");
+
+        let mk_key = |toks: &[u32]| PromptParkKey::from_tokens_with_loop("q4", "fp16", toks, "", 1);
+        let payload_kv = vec![0x5Au8; 16_384];
+        let payload_rec = vec![0xA5u8; 4_096];
+        let payload_total = payload_kv.len() + payload_rec.len();
+
+        let park_entry = |st: &mut StreamingDiskParkStore, toks: Vec<u32>| {
+            let mut full = Vec::with_capacity(payload_total);
+            full.extend_from_slice(&payload_kv);
+            full.extend_from_slice(&payload_rec);
+            let k = mk_key(&toks);
+            st.stream_park_byte_stream(
+                k,
+                toks,
+                payload_kv.len(),
+                payload_rec.len(),
+                |off, dst| {
+                    dst.copy_from_slice(&full[off..off + dst.len()]);
+                    Ok(())
+                },
+                |_| Ok(()),
+            )
+            .expect("park entry")
+        };
+
+        // 1. Shorter valid 64-aligned entry (32,768) + longer unaligned entry (65,537) sharing prefix
+        //    (32,768 < 75% of 65,537 so #966 keeps both), plus a separate valid 65,536 entry.
+        let mut p_32768: Vec<u32> = vec![10u32; 32_768];
+        p_32768[0] = 1;
+        let mut p_65537 = p_32768.clone();
+        p_65537.extend(std::iter::repeat_n(11u32, 32_769));
+        let mut p_65536: Vec<u32> = vec![20u32; 65_536];
+        p_65536[0] = 2;
+        park_entry(&mut store, p_65537.clone());
+        park_entry(&mut store, p_32768.clone());
+        park_entry(&mut store, p_65536.clone());
+        assert_eq!(store.len(), 3);
+
+        // Prompt extending 65,537 by +128 tokens: best candidate is 65,537 (unaligned -> rejected by #1032).
+        let mut q_unaligned = p_65537.clone();
+        q_unaligned.extend(std::iter::repeat_n(4u32, 128));
+        let hit_unaligned = store
+            .restore_longest_prefix_respelled_matching_with_post_filter(
+                "q4",
+                "fp16",
+                &q_unaligned,
+                "",
+                1,
+                None,
+                |_| true,
+                |reuse_len, eff_len| {
+                    can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                        eff_len as u64,
+                        reuse_len as u64,
+                        4096,
+                        true,
+                        false,
+                    )
+                },
+            )
+            .expect("pre-read reject must return Ok(None)");
+        assert!(
+            hit_unaligned.is_none(),
+            "#1059: unaligned 65,537 must be rejected without falling back to shorter 32,768"
+        );
+        assert_eq!(store.pre_read_rejects, 1);
+        assert_eq!(store.pre_read_avoided_bytes, payload_total as u64);
+        assert_eq!(store.restores, 0);
+        assert_eq!(store.budget_state().open_read_retained_bytes, 0);
+        assert_eq!(store.last_restore_timings().total_ms, 0.0);
+        assert_eq!(store.len(), 3, "rejected entry must NOT be deleted");
+
+        // 2. INT8 resting GDN mode rejects valid 65,536 entry with 0 I/O and preserves entry for later ExactFp32!
+        let mut q_aligned = p_65536.clone();
+        q_aligned.extend(std::iter::repeat_n(99u32, 128));
+        let hit_int8 = store
+            .restore_longest_prefix_respelled_matching_with_post_filter(
+                "q4",
+                "fp16",
+                &q_aligned,
+                "",
+                1,
+                None,
+                |_| true,
+                |reuse_len, eff_len| {
+                    can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                        eff_len as u64,
+                        reuse_len as u64,
+                        4096,
+                        false,
+                        false,
+                    )
+                },
+            )
+            .expect("int8 reject");
+        assert!(hit_int8.is_none());
+        assert_eq!(store.pre_read_rejects, 2);
+        assert_eq!(store.pre_read_avoided_bytes, (2 * payload_total) as u64);
+        assert_eq!(store.restores, 0);
+        assert_eq!(store.last_restore_timings().total_ms, 0.0);
+
+        // Retrying the SAME 65,536 entry with ExactFp32 MUST still succeed bit-exact!
+        let hit_fp32 = store
+            .restore_longest_prefix_respelled_matching_with_post_filter(
+                "q4",
+                "fp16",
+                &q_aligned,
+                "",
+                1,
+                None,
+                |_| true,
+                |reuse_len, eff_len| {
+                    can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                        eff_len as u64,
+                        reuse_len as u64,
+                        4096,
+                        true,
+                        false,
+                    )
+                },
+            )
+            .expect("exact fp32 restore")
+            .expect("preserved 65,536 entry must restore when eligible");
+        assert_eq!(hit_fp32.0, 65_536);
+        assert_eq!(hit_fp32.1.kv_bytes, payload_kv);
+        assert_eq!(hit_fp32.1.recurrent_bytes, payload_rec);
+        assert_eq!(store.restores, 1);
+
+        // 3. BPE respelling boundary (K = 65,600, raw prompt.len() = 65,632, respelled eff_len = 65,631 -> tail 31 < 32):
+        //    Held ends with single token `3` ("ab"); incoming prompt splits it into `1, 2` ("a", "b")
+        //    followed by 31 tail tokens (`4`), so raw prompt.len() = 65,632 (+1 token) while eff_len = 65,631!
+        let mut p_respell = vec![10u32; 65_599];
+        p_respell.push(3); // "ab" at index 65,599 -> len = 65,600
+        park_entry(&mut store, p_respell);
+        let mut q_respell = vec![10u32; 65_599];
+        q_respell.push(1); // "a"
+        q_respell.push(2); // "b"
+        q_respell.extend(std::iter::repeat_n(4u32, 31));
+        assert_eq!(q_respell.len(), 65_632);
+        let dec = ToyRespellDecoder;
+        let hit_respell = store
+            .restore_longest_prefix_respelled_matching_with_post_filter(
+                "q4",
+                "fp16",
+                &q_respell,
+                "",
+                1,
+                Some(&dec),
+                |_| true,
+                |reuse_len, eff_len| {
+                    assert_eq!(reuse_len, 65_600);
+                    assert_eq!(
+                        eff_len, 65_631,
+                        "must pass post-respell eff_len, not raw len"
+                    );
+                    can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                        eff_len as u64,
+                        reuse_len as u64,
+                        4096,
+                        true,
+                        false,
+                    )
+                },
+            )
+            .expect("respell boundary reject");
+        assert!(hit_respell.is_none());
+        assert_eq!(store.pre_read_rejects, 3);
+        assert_eq!(store.restores, 1);
+
+        // 4. Accepted candidate with corrupted on-disk payload MUST still fail closed via SHA-256 and purge!
+        let mut q_respell_ok = vec![10u32; 65_599];
+        q_respell_ok.push(1);
+        q_respell_ok.push(2);
+        q_respell_ok.extend(std::iter::repeat_n(4u32, 32)); // eff_len = 65,632 (tail 32 -> eligible)
+        let bad_sid = store.entries.last().unwrap().session_id;
+        let bad_path = dir.join(format!("sess_{bad_sid:016x}.evict.bin"));
+        let mut bytes = fs::read(&bad_path).expect("read evict bin");
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xFF;
+        fs::write(&bad_path, &bytes).expect("corrupt evict bin");
+        let hit_corrupt = store
+            .restore_longest_prefix_respelled_matching_with_post_filter(
+                "q4",
+                "fp16",
+                &q_respell_ok,
+                "",
+                1,
+                Some(&dec),
+                |_| true,
+                |reuse_len, eff_len| {
+                    can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                        eff_len as u64,
+                        reuse_len as u64,
+                        4096,
+                        true,
+                        false,
+                    )
+                },
+            )
+            .expect("corrupt accepted entry must fail closed to Ok(None)");
+        assert!(hit_corrupt.is_none());
+        assert_eq!(store.restores, 1);
+        assert_eq!(store.len(), 3, "corrupted accepted entry must be purged");
 
         let _ = fs::remove_dir_all(&dir);
     }
