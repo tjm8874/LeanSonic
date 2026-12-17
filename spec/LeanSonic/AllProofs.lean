@@ -31,6 +31,8 @@ import LeanSonic.Proofs.CpuAvxMoe
 import LeanSonic.Proofs.HadamardKvStickySlot
 import LeanSonic.Proofs.FlistQuant
 import LeanSonic.Proofs.ElasticSlotBorrow
+import LeanSonic.Proofs.WeaverTree
+import LeanSonic.Proofs.BevyScheduler
 import LeanSonic.Proofs.EngramPrefetch
 import LeanSonic.Proofs.BasinKv
 import LeanSonic.Proofs.Qwen38LoopedAdapter

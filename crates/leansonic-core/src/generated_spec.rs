@@ -109,6 +109,56 @@ pub const NVME_MAX_PIPELINED_SHA256_IN_FLIGHT_SSOT: usize = 6;
 pub const NVME_MAX_EXTRA_SHA256_VERIFY_WORKERS_SSOT: usize = 3;
 pub const NVME_MIN_PARALLEL_SHA256_CHUNKS_SSOT: usize = 4;
 
+/// SSOT WeaverTree & PCTree verification constants (`WeaverTree.lean`, Issue `#1056`).
+pub const WEAVER_MAX_FORK_SLOTS_SSOT: usize = 4;
+pub const WEAVER_FORK_SLOT_NONE_SSOT: u32 = 15;
+pub const PCTREE_BRANCH_TAU_MIN_PCT_SSOT: u32 = 10;
+pub const PCTREE_BRANCH_TAU_MAX_PCT_SSOT: u32 = 95;
+pub const PCTREE_BRANCH_TAU_DEFAULT_PCT_SSOT: u32 = 55;
+pub const PCTREE_MAX_DEPTH_MIN_SSOT: u32 = 2;
+pub const PCTREE_MAX_DEPTH_MAX_SSOT: u32 = 15;
+pub const PCTREE_MAX_DEPTH_DEFAULT_SSOT: u32 = 7;
+pub const PCTREE_MAX_B_MIN_SSOT: usize = 3;
+
+/// SSOT Bevy runahead MoE expert cache constants (`BevyScheduler.lean`, Issue `#1056`).
+pub const Q4_NUM_EXPERTS_SSOT: usize = 256;
+pub const Q4_TOP_K_SSOT: usize = 8;
+pub const BEVY_HIT_DECAY_PERIOD_SSOT: u64 = 256;
+pub const BEVY_HIT_WEIGHT_SSOT: u64 = 2;
+pub const BEVY_MAX_SLOT_HITS_SSOT: u16 = 32;
+pub const BEVY_SHARED_STAGE_MAX_SLOTS_SSOT: usize = 64;
+pub const BEVY_HEADROOM_MIB_SSOT: usize = 64;
+pub const BEVY_BUDGET_NUM_SSOT: usize = 80;
+pub const BEVY_BUDGET_DEN_SSOT: usize = 100;
+pub const Q4_NVFP4_GU_STRIDE_SSOT: usize = 1048576;
+pub const Q4_NVFP4_GUSC_STRIDE_SSOT: usize = 131072;
+pub const Q4_NVFP4_GUSC2_STRIDE_SSOT: usize = 8;
+pub const Q4_NVFP4_DN_STRIDE_SSOT: usize = 524288;
+pub const Q4_NVFP4_DNSC_STRIDE_SSOT: usize = 65536;
+pub const Q4_NVFP4_DNSC2_STRIDE_SSOT: usize = 4;
+pub const Q4_NVFP4_EXPERT_BYTES_SSOT: usize = 1769484;
+
+/// SSOT decode-boundary VRAM resize state machine (`ElasticSlotBorrow.lean`, Issue `#1056`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum BPauseState {
+    Running = 0,
+    Pausing = 1,
+    Resizing = 2,
+}
+
+impl BPauseState {
+    /// Deterministic single-step progress matching Lean `bpauseNext`.
+    #[inline]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Running => Self::Pausing,
+            Self::Pausing => Self::Resizing,
+            Self::Resizing => Self::Running,
+        }
+    }
+}
+
 /// Hardware CUDA `gridDim.y` / `gridDim.z` ceiling (`2^16 - 1 = 65,535`, Issue `#497`).
 pub const CUDA_MAX_GRID_YZ: u32 = 65535;
 

@@ -23,12 +23,20 @@
 use core::ffi::c_void;
 
 use crate::cuda_ffi::check_cu;
+use crate::generated_low_ir::{
+    weaver_clamp_branch_tau_pct_ir, weaver_clamp_max_b_ir, weaver_clamp_max_depth_ir,
+    weaver_pack_anc_nibble_ir, weaver_set_fork_nibble_ir, weaver_validate_topo_node_ir,
+};
+use crate::generated_spec::{
+    PCTREE_BRANCH_TAU_DEFAULT_PCT_SSOT, PCTREE_MAX_DEPTH_DEFAULT_SSOT, Q4_VERIFY_MAX_B_SSOT,
+    SPEC_VERIFY_WINDOW, WEAVER_FORK_SLOT_NONE_SSOT, WEAVER_MAX_FORK_SLOTS_SSOT,
+};
 
 use super::mtp::{Q4VerifySnap, Q4_VERIFY_MAX_B, VERIFY_FORWARD_WORDS};
 use super::*;
 
-/// Maximum distinct branch-point SSM fork slots supported in `q4_gdn_verify_8col` registers.
-pub const WEAVER_MAX_FORK_SLOTS: usize = 4;
+/// Maximum distinct branch-point SSM fork slots supported in `q4_gdn_verify_8col` registers (Lean SSOT).
+pub const WEAVER_MAX_FORK_SLOTS: usize = WEAVER_MAX_FORK_SLOTS_SSOT;
 
 /// Opt-in PCTree (`#804`, `arXiv:2608.02123`) parent-conditioned draft tree policy configuration
 /// and runtime audit counters (host-only, `0` verification kernel changes, `0-ULP`).
@@ -58,8 +66,8 @@ impl Default for PcTreeConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            branch_tau_pct: 55,
-            max_depth: 7,
+            branch_tau_pct: PCTREE_BRANCH_TAU_DEFAULT_PCT_SSOT,
+            max_depth: PCTREE_MAX_DEPTH_DEFAULT_SSOT,
             max_b_override: None,
             build_us_sum: 0.0,
             windows: 0,
@@ -75,24 +83,26 @@ impl PcTreeConfig {
         let enabled = std::env::var("LEANSONIC_PCTREE")
             .ok()
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-        let branch_tau_pct = std::env::var("LEANSONIC_PCTREE_BRANCH_TAU_PCT")
-            .ok()
-            .and_then(|v| v.parse::<u32>().ok())
-            .unwrap_or(55)
-            .clamp(10, 95);
-        let max_depth = std::env::var("LEANSONIC_PCTREE_MAX_DEPTH")
-            .ok()
-            .and_then(|v| v.parse::<u32>().ok())
-            .unwrap_or(7)
-            .clamp(2, 15);
+        let branch_tau_pct = weaver_clamp_branch_tau_pct_ir(
+            std::env::var("LEANSONIC_PCTREE_BRANCH_TAU_PCT")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(PCTREE_BRANCH_TAU_DEFAULT_PCT_SSOT) as u64,
+        ) as u32;
+        let max_depth = weaver_clamp_max_depth_ir(
+            std::env::var("LEANSONIC_PCTREE_MAX_DEPTH")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(PCTREE_MAX_DEPTH_DEFAULT_SSOT) as u64,
+        ) as u32;
         let max_b_override = std::env::var("LEANSONIC_PCTREE_MAX_B")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .map(|b| {
-                b.clamp(
-                    3,
-                    crate::generated_spec::SPEC_VERIFY_WINDOW.min(Q4_VERIFY_MAX_B),
-                )
+                weaver_clamp_max_b_ir(
+                    b as u64,
+                    SPEC_VERIFY_WINDOW.min(Q4_VERIFY_MAX_B_SSOT) as u64,
+                ) as usize
             });
         Self {
             enabled,
@@ -112,7 +122,7 @@ impl PcTreeConfig {
     }
 
     pub fn branch_tau(&self) -> f32 {
-        (self.branch_tau_pct.clamp(10, 95) as f32) * 0.01
+        (weaver_clamp_branch_tau_pct_ir(self.branch_tau_pct as u64) as f32) * 0.01
     }
 }
 
@@ -567,8 +577,30 @@ impl WeaverTreePlan {
         alt_nodes: usize,
     ) -> Option<Self> {
         let b = tokens.len();
-        if !(2..=Q4_VERIFY_MAX_B).contains(&b) {
+        if !(2..=Q4_VERIFY_MAX_B_SSOT).contains(&b) {
             return None;
+        }
+        // Issue #1056: Fail-closed topological & depth validation via Lean 4 LowRustIR BEFORE
+        // indexing `chain[d]` or casting `parent[node] as usize` (eliminates OOB/negative-wrap panic).
+        for t in 0..b {
+            let par = parent[t];
+            let par_nonneg = par >= 0;
+            let par_u = if par_nonneg { par as usize } else { 0 };
+            let par_depth = if par_nonneg && par_u < b {
+                depth[par_u]
+            } else {
+                0
+            };
+            if !weaver_validate_topo_node_ir(
+                t as u64,
+                b as u64,
+                par_u as u64,
+                depth[t] as u64,
+                par_depth as u64,
+                par_nonneg,
+            ) {
+                return None;
+            }
         }
         let mut anc_lo = [0u32; Q4_VERIFY_MAX_B];
         let mut anc_hi = [0u32; Q4_VERIFY_MAX_B];
@@ -584,23 +616,23 @@ impl WeaverTreePlan {
                 node = parent[node] as usize;
                 d -= 1;
             }
-            let mut lo = 0u32;
-            let mut hi = 0u32;
+            let mut lo = 0u64;
+            let mut hi = 0u64;
             for (j, &r) in chain.iter().enumerate().take(depth[t] + 1) {
                 if j < 8 {
-                    lo |= (r as u32 & 0xF) << (j * 4);
+                    lo = weaver_pack_anc_nibble_ir(lo, j as u64, r as u64);
                 } else {
-                    hi |= (r as u32 & 0xF) << ((j - 8) * 4);
+                    hi = weaver_pack_anc_nibble_ir(hi, (j - 8) as u64, r as u64);
                 }
             }
-            anc_lo[t] = lo;
-            anc_hi[t] = hi;
+            anc_lo[t] = lo as u32;
+            anc_hi[t] = hi as u32;
         }
-        let mut node_fork_slot = [0xFu32; Q4_VERIFY_MAX_B];
+        let mut node_fork_slot = [WEAVER_FORK_SLOT_NONE_SSOT; Q4_VERIFY_MAX_B];
         let mut next_fork_slot = 0u32;
         for (t, &par) in parent.iter().enumerate().take(b).skip(1) {
             let p = par as usize;
-            if p != t - 1 && node_fork_slot[p] == 0xF {
+            if p != t - 1 && node_fork_slot[p] == WEAVER_FORK_SLOT_NONE_SSOT {
                 if (next_fork_slot as usize) >= WEAVER_MAX_FORK_SLOTS {
                     return None;
                 }
@@ -614,12 +646,14 @@ impl WeaverTreePlan {
         let mut fork_load_hi = 0xFFFF_FFFFu32;
         for t in 0..b {
             let fs = node_fork_slot[t];
-            if fs < 4 {
+            if (fs as usize) < WEAVER_MAX_FORK_SLOTS {
                 if t < 8 {
-                    fork_save_lo = (fork_save_lo & !(0xFu32 << (t * 4))) | (fs << (t * 4));
+                    fork_save_lo =
+                        weaver_set_fork_nibble_ir(fork_save_lo as u64, t as u64, fs as u64) as u32;
                 } else {
                     fork_save_hi =
-                        (fork_save_hi & !(0xFu32 << ((t - 8) * 4))) | (fs << ((t - 8) * 4));
+                        weaver_set_fork_nibble_ir(fork_save_hi as u64, (t - 8) as u64, fs as u64)
+                            as u32;
                 }
             }
             if t > 0 {
@@ -627,10 +661,15 @@ impl WeaverTreePlan {
                 if p != t - 1 {
                     let fl = node_fork_slot[p];
                     if t < 8 {
-                        fork_load_lo = (fork_load_lo & !(0xFu32 << (t * 4))) | (fl << (t * 4));
+                        fork_load_lo =
+                            weaver_set_fork_nibble_ir(fork_load_lo as u64, t as u64, fl as u64)
+                                as u32;
                     } else {
-                        fork_load_hi =
-                            (fork_load_hi & !(0xFu32 << ((t - 8) * 4))) | (fl << ((t - 8) * 4));
+                        fork_load_hi = weaver_set_fork_nibble_ir(
+                            fork_load_hi as u64,
+                            (t - 8) as u64,
+                            fl as u64,
+                        ) as u32;
                     }
                 }
             }
@@ -1578,5 +1617,63 @@ mod tests {
         assert!(
             WeaverTreePlan::build_pctree(10, &[], None, None, &[], &[], 6, 7, 0.65, 7).is_none()
         );
+    }
+
+    #[test]
+    fn red_green_1056_pack_plan_fail_closed_and_nibble_parity() {
+        // Hazard 1: malformed `depth[t] >= b` (or >= 16) MUST fail closed `None` (never OOB panic!).
+        let mut parent = [-1i32; Q4_VERIFY_MAX_B];
+        let mut depth = [0usize; Q4_VERIFY_MAX_B];
+        parent[0] = -1;
+        parent[1] = 0;
+        depth[1] = 20; // Previously panicked `index out of bounds: the len is 16 but the index is 20`!
+        assert!(
+            WeaverTreePlan::pack_plan(vec![10, 20], parent, depth, 0).is_none(),
+            "depth[t] >= b must return None instead of panicking"
+        );
+
+        // Hazard 2: negative `parent[t]` for `t > 0` MUST fail closed `None` (never wrap to usize::MAX!).
+        let mut bad_par = [-1i32; Q4_VERIFY_MAX_B];
+        let mut ok_depth = [0usize; Q4_VERIFY_MAX_B];
+        bad_par[0] = -1;
+        bad_par[1] = -2;
+        ok_depth[1] = 1;
+        assert!(
+            WeaverTreePlan::pack_plan(vec![10, 20], bad_par, ok_depth, 0).is_none(),
+            "negative parent[t] for t > 0 must return None"
+        );
+
+        // Hazard 3: non-topological parent (`parent[1] >= 1`) or bad root (`parent[0] >= 0`) -> None.
+        let mut cycle_par = [-1i32; Q4_VERIFY_MAX_B];
+        cycle_par[0] = -1;
+        cycle_par[1] = 1;
+        assert!(WeaverTreePlan::pack_plan(vec![10, 20], cycle_par, ok_depth, 0).is_none());
+        let bad_root = [0i32; Q4_VERIFY_MAX_B];
+        assert!(WeaverTreePlan::pack_plan(vec![10, 20], bad_root, ok_depth, 0).is_none());
+
+        // Valid branching tree (0 -> 1, 0 -> 2 -> 3): bit-exact anc_lo and fork_save/load nibbles!
+        let mut valid_par = [-1i32; Q4_VERIFY_MAX_B];
+        let mut valid_dep = [0usize; Q4_VERIFY_MAX_B];
+        valid_par[0] = -1;
+        valid_par[1] = 0;
+        valid_dep[1] = 1;
+        valid_par[2] = 0;
+        valid_dep[2] = 1;
+        valid_par[3] = 2;
+        valid_dep[3] = 2;
+        let plan = WeaverTreePlan::pack_plan(vec![10, 99, 20, 30], valid_par, valid_dep, 1)
+            .expect("valid tree packs cleanly");
+        // Node 3 chain is [0, 2, 3] -> nibbles 0 | (2 << 4) | (3 << 8) = 0x320.
+        assert_eq!(plan.anc_lo[3], 0x320);
+        // Node 0 forks at node 2 (parent 0 != 2 - 1), so slot 0 saved at t=0 and loaded at t=2.
+        assert_eq!(plan.fork_save_lo & 0xF, 0);
+        assert_eq!((plan.fork_load_lo >> 8) & 0xF, 0);
+        // LowRustIR clamp bounds check.
+        assert_eq!(weaver_clamp_branch_tau_pct_ir(0), 10);
+        assert_eq!(weaver_clamp_branch_tau_pct_ir(100), 95);
+        assert_eq!(weaver_clamp_max_depth_ir(1), 2);
+        assert_eq!(weaver_clamp_max_depth_ir(99), 15);
+        assert_eq!(weaver_clamp_max_b_ir(1, 16), 3);
+        assert_eq!(weaver_clamp_max_b_ir(32, 16), 16);
     }
 }

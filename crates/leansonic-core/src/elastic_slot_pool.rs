@@ -19,6 +19,11 @@
 //! Attribution (clean-room design): Niko1221/Strata (MIT, PR #7180), jesdga95/basalt (MIT, PR #1047).
 //! No code was copied. See `CREDITS.md`.
 
+use crate::generated_low_ir::{
+    elastic_can_borrow_ir, elastic_can_ext_reserve_ir, elastic_can_release_ir,
+    elastic_pool_params_valid_ir,
+};
+
 /// Exclusive ownership tag for each fixed-size physical VRAM slab in the shared pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlabOwner {
@@ -110,8 +115,14 @@ impl ElasticSlotPool {
         }
         let pool_bytes = v_budget - base;
         let num_slabs = pool_bytes / slab_bytes;
-        let min_slabs = v_expert_min.div_ceil(slab_bytes);
-        if num_slabs < min_slabs {
+        if !elastic_pool_params_valid_ir(
+            v_budget as u64,
+            v_fixed as u64,
+            v_slot0 as u64,
+            v_expert_min as u64,
+            slab_bytes as u64,
+            max_slots as u64,
+        ) {
             return Err("pool slab count below v_expert_min floor".into());
         }
 
@@ -239,7 +250,16 @@ impl ElasticSlotPool {
         let needed = kv_slabs.saturating_add(rec_slabs);
         let b_req = needed.saturating_mul(self.slab_bytes);
         let avail_bytes = self.v_expert_available();
-        if avail_bytes < self.v_expert_min.saturating_add(b_req) {
+        if !elastic_can_borrow_ir(
+            slot_id as u64,
+            self.max_slots as u64,
+            avail_bytes as u64,
+            self.v_expert_min as u64,
+            b_req as u64,
+            stream_epoch,
+            self.completed_stream_epoch,
+            true,
+        ) {
             self.total_queued += 1;
             let borrowable = avail_bytes.saturating_sub(self.v_expert_min) / self.slab_bytes;
             return Ok(AcquireOutcome::QueuedFloorReached {
@@ -321,7 +341,13 @@ impl ElasticSlotPool {
                     slab_ids,
                     acquired_epoch,
                 } => {
-                    if completed_epoch < acquired_epoch {
+                    if !elastic_can_release_ir(
+                        slot_id as u64,
+                        self.max_slots as u64,
+                        completed_epoch,
+                        acquired_epoch,
+                        true,
+                    ) {
                         self.slots[slot_id] = VirtualSlotState::ActiveBorrowed {
                             slab_ids,
                             acquired_epoch,
@@ -382,7 +408,13 @@ impl ElasticSlotPool {
             let delta = target_slabs - current_ext_slabs;
             let b_req = delta.saturating_mul(self.slab_bytes);
             let avail = self.v_expert_available();
-            if avail < self.v_expert_min.saturating_add(b_req) {
+            if !elastic_can_ext_reserve_ir(
+                avail as u64,
+                self.v_expert_min as u64,
+                b_req as u64,
+                completed_epoch,
+                self.completed_stream_epoch,
+            ) {
                 let max_extra_mib = avail.saturating_sub(self.v_expert_min) / (1024 * 1024);
                 return Err(format!(
                     "requested external reserve exceeds safe V_min floor (max additional: {max_extra_mib} MiB)"
@@ -484,14 +516,8 @@ impl ElasticSlotPool {
 // (Apache-2.0, commit `c56083f`). See `CREDITS.md`.
 // ============================================================================
 
-/// Lean-verified `BPAUSE` state machine (`Running -> Pausing -> Resizing -> Running`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum BPauseState {
-    Running = 0,
-    Pausing = 1,
-    Resizing = 2,
-}
+/// Lean-verified SSOT `BPAUSE` state machine (`Running -> Pausing -> Resizing -> Running`).
+pub use crate::generated_spec::BPauseState;
 
 /// Receipt returned by a completed cooperative VRAM resize (`POST /v1/vram`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -853,5 +879,79 @@ mod tests {
         assert_eq!(batch.kv_blocks, solo.kv_blocks);
         assert_eq!(batch.gdn_conv_state, solo.gdn_conv_state);
         assert_eq!(batch.drafter_ring, solo.drafter_ring);
+    }
+
+    #[test]
+    fn red_green_1056_elastic_slot_pool_low_ir_and_bpause_ssot() {
+        // Lean SSOT closed enum BPauseState 3-step cycle matches `bpauseNext`.
+        assert_eq!(BPauseState::Running.next(), BPauseState::Pausing);
+        assert_eq!(BPauseState::Pausing.next(), BPauseState::Resizing);
+        assert_eq!(BPauseState::Resizing.next(), BPauseState::Running);
+
+        // LowRustIR parameter & admission guards match ElasticSlotPool semantics bit-for-bit.
+        let mib = 1024 * 1024u64;
+        assert!(elastic_pool_params_valid_ir(
+            16384 * mib,
+            10000 * mib,
+            256 * mib,
+            2048 * mib,
+            64 * mib,
+            8
+        ));
+        assert!(!elastic_pool_params_valid_ir(
+            16384 * mib,
+            10000 * mib,
+            256 * mib,
+            2048 * mib,
+            0,
+            8
+        ));
+        assert!(elastic_can_borrow_ir(
+            1,
+            8,
+            4096 * mib,
+            2048 * mib,
+            512 * mib,
+            10,
+            5,
+            true
+        ));
+        assert!(!elastic_can_borrow_ir(
+            0,
+            8,
+            4096 * mib,
+            2048 * mib,
+            512 * mib,
+            10,
+            5,
+            true
+        ));
+        assert!(!elastic_can_borrow_ir(
+            1,
+            8,
+            2100 * mib,
+            2048 * mib,
+            512 * mib,
+            10,
+            5,
+            true
+        ));
+        assert!(elastic_can_ext_reserve_ir(
+            4096 * mib,
+            2048 * mib,
+            1024 * mib,
+            12,
+            10
+        ));
+        assert!(!elastic_can_ext_reserve_ir(
+            4096 * mib,
+            2048 * mib,
+            1024 * mib,
+            9,
+            10
+        ));
+        assert!(elastic_can_release_ir(1, 8, 15, 10, true));
+        assert!(!elastic_can_release_ir(1, 8, 9, 10, true));
+        assert!(!elastic_can_release_ir(1, 8, 15, 10, false));
     }
 }

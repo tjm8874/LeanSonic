@@ -22,26 +22,32 @@ use std::time::Instant;
 use crate::cuda_ffi::{
     check_cu, CUdeviceptr, CUevent, CudaContextHandle, DeviceBuf, PinnedHostBuf,
 };
+use crate::generated_low_ir::{
+    bevy_clamp_cap_slots_ir, bevy_lru_victim_score_ir, bevy_top8_slice_valid_ir,
+    bevy_valid_expert_id_ir, bevy_wave_fits_ir,
+};
+use crate::generated_spec::{
+    BEVY_BUDGET_DEN_SSOT, BEVY_BUDGET_NUM_SSOT, BEVY_HEADROOM_MIB_SSOT, BEVY_HIT_DECAY_PERIOD_SSOT,
+    BEVY_MAX_SLOT_HITS_SSOT, BEVY_SHARED_STAGE_MAX_SLOTS_SSOT, Q4_NUM_EXPERTS_SSOT,
+    Q4_NVFP4_DNSC2_STRIDE_SSOT, Q4_NVFP4_DNSC_STRIDE_SSOT, Q4_NVFP4_DN_STRIDE_SSOT,
+    Q4_NVFP4_EXPERT_BYTES_SSOT, Q4_NVFP4_GUSC2_STRIDE_SSOT, Q4_NVFP4_GUSC_STRIDE_SSOT,
+    Q4_NVFP4_GU_STRIDE_SSOT,
+};
 
 use super::spilled::TierBuf;
 use super::*;
 
-/// Number of routed MoE experts per layer in `Qwen4-35B-A3B`.
-pub const Q4_NUM_EXPERTS: usize = 256;
+/// Number of routed MoE experts per layer in `Qwen4-35B-A3B` (Lean SSOT).
+pub const Q4_NUM_EXPERTS: usize = Q4_NUM_EXPERTS_SSOT;
 
-/// Byte strides of one `Qwen4-35B-A3B NVFP4` MoE expert across its 6 contiguous tensors.
-pub const Q4_NVFP4_GU_STRIDE: usize = (2 * Q4_MOE_FF) * (Q4_D / 2); // 1,048,576 B (1.0 MiB)
-pub const Q4_NVFP4_GUSC_STRIDE: usize = (2 * Q4_MOE_FF) * (Q4_D / 16); // 131,072 B (128 KiB)
-pub const Q4_NVFP4_GUSC2_STRIDE: usize = 8; // 8 B (2 x F32: gate_sc2 + up_sc2)
-pub const Q4_NVFP4_DN_STRIDE: usize = Q4_D * (Q4_MOE_FF / 2); // 524,288 B (512 KiB)
-pub const Q4_NVFP4_DNSC_STRIDE: usize = Q4_D * (Q4_MOE_FF / 16); // 65,536 B (64 KiB)
-pub const Q4_NVFP4_DNSC2_STRIDE: usize = 4; // 4 B (1 x F32)
-pub const Q4_NVFP4_EXPERT_BYTES: usize = Q4_NVFP4_GU_STRIDE
-    + Q4_NVFP4_GUSC_STRIDE
-    + Q4_NVFP4_GUSC2_STRIDE
-    + Q4_NVFP4_DN_STRIDE
-    + Q4_NVFP4_DNSC_STRIDE
-    + Q4_NVFP4_DNSC2_STRIDE; // 1,769,480 B (~1.69 MiB)
+/// Byte strides of one `Qwen4-35B-A3B NVFP4` MoE expert across its 6 contiguous tensors (Lean SSOT).
+pub const Q4_NVFP4_GU_STRIDE: usize = Q4_NVFP4_GU_STRIDE_SSOT; // 1,048,576 B (1.0 MiB)
+pub const Q4_NVFP4_GUSC_STRIDE: usize = Q4_NVFP4_GUSC_STRIDE_SSOT; // 131,072 B (128 KiB)
+pub const Q4_NVFP4_GUSC2_STRIDE: usize = Q4_NVFP4_GUSC2_STRIDE_SSOT; // 8 B (2 x F32)
+pub const Q4_NVFP4_DN_STRIDE: usize = Q4_NVFP4_DN_STRIDE_SSOT; // 524,288 B (512 KiB)
+pub const Q4_NVFP4_DNSC_STRIDE: usize = Q4_NVFP4_DNSC_STRIDE_SSOT; // 65,536 B (64 KiB)
+pub const Q4_NVFP4_DNSC2_STRIDE: usize = Q4_NVFP4_DNSC2_STRIDE_SSOT; // 4 B (1 x F32)
+pub const Q4_NVFP4_EXPERT_BYTES: usize = Q4_NVFP4_EXPERT_BYTES_SSOT; // 1,769,484 B (~1.69 MiB)
 
 pub type WaveSlotAssignment = (Vec<(usize, usize)>, Vec<i32>, usize, usize);
 
@@ -63,7 +69,7 @@ pub struct BevyLayerCache {
 
 impl BevyLayerCache {
     pub fn alloc(ctx: &Arc<CudaContextHandle>, cap_slots: usize) -> Result<Self, String> {
-        let cap = cap_slots.clamp(Q4_TOP_K, Q4_NUM_EXPERTS);
+        let cap = bevy_clamp_cap_slots_ir(cap_slots as u64) as usize;
         Ok(Self {
             cap_slots: cap,
             gate_up: DeviceBuf::alloc_zeroed(ctx, cap * Q4_NVFP4_GU_STRIDE)?,
@@ -85,11 +91,13 @@ impl BevyLayerCache {
         let mut seen = [false; Q4_NUM_EXPERTS];
         let mut miss = 0usize;
         for &e in req {
-            let eu = e as usize;
-            if eu < Q4_NUM_EXPERTS && !seen[eu] {
-                seen[eu] = true;
-                if self.slot_of_expert[eu] < 0 {
-                    miss += 1;
+            if bevy_valid_expert_id_ir(e >= 0, e as u64) {
+                let eu = e as usize;
+                if !seen[eu] {
+                    seen[eu] = true;
+                    if self.slot_of_expert[eu] < 0 {
+                        miss += 1;
+                    }
                 }
             }
         }
@@ -106,16 +114,16 @@ impl BevyLayerCache {
         let mut pinned = [false; Q4_NUM_EXPERTS];
         let mut unique_needed: Vec<usize> = Vec::with_capacity(wave_ids.len());
         for &e in wave_ids {
-            let eu = e as usize;
-            if eu >= Q4_NUM_EXPERTS {
-                return Err(format!("Bevy invalid expert id {eu}"));
+            if !bevy_valid_expert_id_ir(e >= 0, e as u64) {
+                return Err(format!("Bevy invalid expert id {e}"));
             }
+            let eu = e as usize;
             if !pinned[eu] {
                 pinned[eu] = true;
                 unique_needed.push(eu);
             }
         }
-        if unique_needed.len() > self.cap_slots {
+        if !bevy_wave_fits_ir(unique_needed.len() as u64, 0, self.cap_slots as u64) {
             return Err(format!(
                 "Bevy wave unique experts {} > cap_slots {}",
                 unique_needed.len(),
@@ -123,7 +131,7 @@ impl BevyLayerCache {
             ));
         }
 
-        if cur_tick.is_multiple_of(256) {
+        if cur_tick.is_multiple_of(BEVY_HIT_DECAY_PERIOD_SSOT) {
             for h in &mut self.slot_hits {
                 *h >>= 1;
             }
@@ -135,7 +143,9 @@ impl BevyLayerCache {
             if sl >= 0 {
                 let su = sl as usize;
                 self.slot_last_tick[su] = cur_tick;
-                self.slot_hits[su] = self.slot_hits[su].saturating_add(1).min(32);
+                self.slot_hits[su] = self.slot_hits[su]
+                    .saturating_add(1)
+                    .min(BEVY_MAX_SLOT_HITS_SSOT);
                 hits += 1;
             } else {
                 missing.push(eu);
@@ -154,8 +164,10 @@ impl BevyLayerCache {
                     break;
                 }
                 if !pinned[occ as usize] {
-                    let score =
-                        self.slot_last_tick[sl].saturating_add((self.slot_hits[sl] as u64) * 2);
+                    let score = bevy_lru_victim_score_ir(
+                        self.slot_last_tick[sl],
+                        self.slot_hits[sl] as u64,
+                    );
                     if score < best_score {
                         best_score = score;
                         best_slot = Some(sl);
@@ -191,9 +203,88 @@ pub struct BevyWave {
     pub missing: usize,
 }
 
+/// Fail-closed ready-first micro-wave planner (`#1056`): validates `top8_ids.len() >= c * Q4_TOP_K`
+/// and every expert ID in `[0, Q4_NUM_EXPERTS)` via Lean 4 `LowRustIR` (consistent with
+/// [`BevyLayerCache::assign_wave_slots`]) before packing waves within `cap_slots`.
+pub fn plan_ready_first_waves_checked(
+    slot_of_expert: &[i16; Q4_NUM_EXPERTS],
+    cap_slots: usize,
+    top8_ids: &[i32],
+    c: usize,
+) -> Result<Vec<BevyWave>, String> {
+    if !bevy_top8_slice_valid_ir(top8_ids.len() as u64, c as u64) {
+        return Err(format!(
+            "Bevy top8_ids len {} < c * Q4_TOP_K ({})",
+            top8_ids.len(),
+            c.saturating_mul(Q4_TOP_K)
+        ));
+    }
+    let eff_cap = bevy_clamp_cap_slots_ir(cap_slots as u64) as usize;
+    for &e in &top8_ids[..c * Q4_TOP_K] {
+        if !bevy_valid_expert_id_ir(e >= 0, e as u64) {
+            return Err(format!("Bevy invalid expert id {e}"));
+        }
+    }
+    let max_seqs_per_wave = (eff_cap / Q4_TOP_K).max(1);
+    let mut waves = Vec::with_capacity(c.div_ceil(max_seqs_per_wave));
+    let mut start = 0usize;
+    while start < c {
+        let mut seen = [false; Q4_NUM_EXPERTS];
+        let mut uniq = 0usize;
+        let mut end = start;
+        while end < c {
+            let mut add = 0usize;
+            for k in 0..Q4_TOP_K {
+                let eu = top8_ids[end * Q4_TOP_K + k] as usize;
+                if !seen[eu] {
+                    add += 1;
+                }
+            }
+            if end > start && !bevy_wave_fits_ir(uniq as u64, add as u64, eff_cap as u64) {
+                break;
+            }
+            for k in 0..Q4_TOP_K {
+                let eu = top8_ids[end * Q4_TOP_K + k] as usize;
+                if !seen[eu] {
+                    seen[eu] = true;
+                    uniq += 1;
+                }
+            }
+            end += 1;
+        }
+        let mut miss_seen = [false; Q4_NUM_EXPERTS];
+        let mut miss = 0usize;
+        for &e in &top8_ids[start * Q4_TOP_K..end * Q4_TOP_K] {
+            let eu = e as usize;
+            if !miss_seen[eu] {
+                miss_seen[eu] = true;
+                if slot_of_expert[eu] < 0 {
+                    miss += 1;
+                }
+            }
+        }
+        waves.push(BevyWave {
+            start,
+            len: end - start,
+            missing: miss,
+        });
+        start = end;
+    }
+    waves.sort_by_key(|w| (w.missing > 0, w.missing, w.start));
+    Ok(waves)
+}
+
 /// Plans ready-first contiguous micro-waves for `c` sequences so every wave's unique experts
 /// fit inside `cap_slots` (`>= Q4_TOP_K = 8`, guaranteeing deadlock-free progress!).
 pub fn plan_ready_first_waves(cache: &BevyLayerCache, top8_ids: &[i32], c: usize) -> Vec<BevyWave> {
+    if !bevy_top8_slice_valid_ir(top8_ids.len() as u64, c as u64) {
+        return Vec::new();
+    }
+    if let Ok(waves) =
+        plan_ready_first_waves_checked(&cache.slot_of_expert, cache.cap_slots, top8_ids, c)
+    {
+        return waves;
+    }
     let max_seqs_per_wave = (cache.cap_slots / Q4_TOP_K).max(1);
     let mut waves = Vec::with_capacity(c.div_ceil(max_seqs_per_wave));
     let mut start = 0usize;
@@ -205,18 +296,18 @@ pub fn plan_ready_first_waves(cache: &BevyLayerCache, top8_ids: &[i32], c: usize
         while end < c {
             let mut add = 0usize;
             for k in 0..Q4_TOP_K {
-                let eu = top8_ids[end * Q4_TOP_K + k] as usize;
-                if eu < Q4_NUM_EXPERTS && !seen[eu] {
+                let e = top8_ids[end * Q4_TOP_K + k];
+                if bevy_valid_expert_id_ir(e >= 0, e as u64) && !seen[e as usize] {
                     add += 1;
                 }
             }
-            if end > start && uniq + add > cache.cap_slots {
+            if end > start && !bevy_wave_fits_ir(uniq as u64, add as u64, cache.cap_slots as u64) {
                 break;
             }
             for k in 0..Q4_TOP_K {
-                let eu = top8_ids[end * Q4_TOP_K + k] as usize;
-                if eu < Q4_NUM_EXPERTS && !seen[eu] {
-                    seen[eu] = true;
+                let e = top8_ids[end * Q4_TOP_K + k];
+                if bevy_valid_expert_id_ir(e >= 0, e as u64) && !seen[e as usize] {
+                    seen[e as usize] = true;
                     uniq += 1;
                 }
             }
@@ -310,9 +401,9 @@ impl BevyExpertCache {
             free_vram_hw
         };
 
-        // Leave at least `64 MiB` headroom for KV cache / scratch; use up to `80%` of remaining free VRAM.
-        let avail = effective_free.saturating_sub(64 * 1024 * 1024);
-        let cache_budget = (avail * 80) / 100;
+        // Leave at least `64 MiB` headroom for KV cache / scratch; use up to `80%` of remaining free VRAM (Lean SSOT).
+        let avail = effective_free.saturating_sub(BEVY_HEADROOM_MIB_SSOT * 1024 * 1024);
+        let cache_budget = (avail * BEVY_BUDGET_NUM_SSOT) / BEVY_BUDGET_DEN_SSOT;
         let per_layer_bytes = cache_budget / spilled_nvfp4_indices.len();
 
         let mut layer_caches: Vec<Option<BevyLayerCache>> =
@@ -320,7 +411,7 @@ impl BevyExpertCache {
         let mut shared_stage: Option<BevyLayerCache> = None;
         let mode_desc = if per_layer_bytes >= Q4_TOP_K * Q4_NVFP4_EXPERT_BYTES {
             let cap_slots =
-                (per_layer_bytes / Q4_NVFP4_EXPERT_BYTES).clamp(Q4_TOP_K, Q4_NUM_EXPERTS);
+                bevy_clamp_cap_slots_ir((per_layer_bytes / Q4_NVFP4_EXPERT_BYTES) as u64) as usize;
             for &li in &spilled_nvfp4_indices {
                 layer_caches[li] = Some(BevyLayerCache::alloc(ctx, cap_slots)?);
             }
@@ -335,7 +426,8 @@ impl BevyExpertCache {
             if cache_budget < Q4_TOP_K * Q4_NVFP4_EXPERT_BYTES {
                 return Ok(None);
             }
-            let shared_slots = (cache_budget / Q4_NVFP4_EXPERT_BYTES).clamp(Q4_TOP_K, 64);
+            let shared_slots = (cache_budget / Q4_NVFP4_EXPERT_BYTES)
+                .clamp(Q4_TOP_K, BEVY_SHARED_STAGE_MAX_SLOTS_SSOT);
             shared_stage = Some(BevyLayerCache::alloc(ctx, shared_slots)?);
             let total_mib = (shared_slots * Q4_NVFP4_EXPERT_BYTES) as f64 / (1024.0 * 1024.0);
             format!(
@@ -851,5 +943,77 @@ mod tests {
         assert_eq!(miss0, 8);
         assert_eq!(miss1, 0);
         assert!(cap_slots >= Q4_TOP_K);
+    }
+
+    #[test]
+    fn red_green_1056_bevy_ssot_invalid_expert_and_short_slice_parity() {
+        // 1. Exact tensor stride sum matches Lean SSOT (caught 4-byte comment discrepancy!).
+        assert_eq!(
+            Q4_NVFP4_EXPERT_BYTES,
+            Q4_NVFP4_GU_STRIDE
+                + Q4_NVFP4_GUSC_STRIDE
+                + Q4_NVFP4_GUSC2_STRIDE
+                + Q4_NVFP4_DN_STRIDE
+                + Q4_NVFP4_DNSC_STRIDE
+                + Q4_NVFP4_DNSC2_STRIDE
+        );
+        assert_eq!(Q4_NVFP4_EXPERT_BYTES, 1_769_484);
+
+        // 2. Concrete hazard: negative expert ID & short top8_ids slice fail closed consistently!
+        let mut slot_of_expert = [-1i16; Q4_NUM_EXPERTS];
+        for (sl, slot) in slot_of_expert.iter_mut().take(8).enumerate() {
+            *slot = sl as i16;
+        }
+        let short_slice = [0i32; 4];
+        assert!(
+            plan_ready_first_waves_checked(&slot_of_expert, 16, &short_slice, 1).is_err(),
+            "short top8_ids slice must fail closed without panicking"
+        );
+        let mut bad_neg = [0i32; 8];
+        bad_neg[3] = -1;
+        assert!(
+            plan_ready_first_waves_checked(&slot_of_expert, 16, &bad_neg, 1).is_err(),
+            "negative expert ID must be rejected consistently with assign_wave_slots"
+        );
+        let mut bad_oob = [0i32; 8];
+        bad_oob[5] = Q4_NUM_EXPERTS as i32;
+        assert!(
+            plan_ready_first_waves_checked(&slot_of_expert, 16, &bad_oob, 1).is_err(),
+            "OOB expert ID must be rejected"
+        );
+
+        // 3. Valid C=2 ready-first ordering: seq 1 (READY, 0 misses) precedes seq 0 (STALLED, 8 misses).
+        let mut valid_c2 = [0i32; 16];
+        for k in 0..8 {
+            valid_c2[k] = (10 + k) as i32;
+            valid_c2[8 + k] = k as i32;
+        }
+        let waves = plan_ready_first_waves_checked(&slot_of_expert, 8, &valid_c2, 2)
+            .expect("valid C=2 plans cleanly");
+        assert_eq!(waves.len(), 2);
+        assert_eq!(
+            waves[0],
+            BevyWave {
+                start: 1,
+                len: 1,
+                missing: 0
+            }
+        );
+        assert_eq!(
+            waves[1],
+            BevyWave {
+                start: 0,
+                len: 1,
+                missing: 8
+            }
+        );
+
+        // 4. LowRustIR clamp & LRU victim score exact checks.
+        assert_eq!(bevy_clamp_cap_slots_ir(1), Q4_TOP_K as u64);
+        assert_eq!(bevy_clamp_cap_slots_ir(999), Q4_NUM_EXPERTS as u64);
+        assert_eq!(bevy_lru_victim_score_ir(100, 12), 124);
+        assert!(bevy_valid_expert_id_ir(true, 255));
+        assert!(!bevy_valid_expert_id_ir(true, 256));
+        assert!(!bevy_valid_expert_id_ir(false, 0));
     }
 }

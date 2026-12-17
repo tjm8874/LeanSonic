@@ -9,6 +9,8 @@
   jesdga95/basalt (MIT, PR #1047). No code was copied. See `CREDITS.md`.
 -/
 
+import LeanSonic.Core.LowRustIR
+
 namespace LeanSonic.Proofs
 
 /-- Exclusive physical slab ownership: a slab belongs to at most one owner at any instant. -/
@@ -137,5 +139,228 @@ theorem solo_to_batch_migration_vram_conserved
     (hBudget : vFixed + vExt + vExpert + vSolo ≤ vBudget) :
     vFixed + vExt + vExpert + (vSolo + 0) ≤ vBudget := by
   omega
+
+-- ============================================================================
+-- Issue #1056: Wired LowRustIR Guards & BPauseState SSOT for `elastic_slot_pool.rs`
+-- ============================================================================
+
+/-- Pool construction parameter guard (`#1056`): enforces `slabBytes > 0`, `maxSlots > 0`,
+    `vFixed + vSlot0 + vExpertMin ≤ vBudget`, and `numSlabs ≥ ceilDiv(vExpertMin, slabBytes)`. -/
+def elasticPoolParamsValid
+    (vBudget vFixed vSlot0 vExpertMin slabBytes maxSlots : Nat) : Bool :=
+  decide (0 < slabBytes) &&
+    decide (0 < maxSlots) &&
+    decide (vFixed + vSlot0 + vExpertMin ≤ vBudget) &&
+    decide (LeanSonic.Core.HardwareAxioms.ceilDivTotal vExpertMin slabBytes ≤
+      (vBudget - (vFixed + vSlot0)) / slabBytes)
+
+/-- Borrow admission guard (`#1056`): enforces `0 < slotId < maxSlots`, `ReservedVirtual`,
+    monotonic stream epoch barrier, and `vExpertMin + bReq ≤ availBytes`. -/
+def elasticCanBorrow
+    (slotId maxSlots availBytes vExpertMin bReq streamEpoch completedEpoch : Nat)
+    (isReservedVirtual : Bool) : Bool :=
+  isReservedVirtual &&
+    decide (0 < slotId) &&
+    decide (slotId < maxSlots) &&
+    decide (completedEpoch ≤ streamEpoch) &&
+    decide (vExpertMin + bReq ≤ availBytes)
+
+/-- Cooperative external VRAM reservation admission guard (`#1056`, `POST /v1/vram`). -/
+def elasticCanExtReserve
+    (availBytes vExpertMin bReq completedEpoch currentEpoch : Nat) : Bool :=
+  decide (currentEpoch ≤ completedEpoch) &&
+    decide (vExpertMin + bReq ≤ availBytes)
+
+/-- Slot release epoch guard (`#1056`): enforces `0 < slotId < maxSlots`, `ActiveBorrowed`,
+    and `acquiredEpoch ≤ completedEpoch`. -/
+def elasticCanRelease
+    (slotId maxSlots completedEpoch acquiredEpoch : Nat)
+    (isActiveBorrowed : Bool) : Bool :=
+  isActiveBorrowed &&
+    decide (0 < slotId) &&
+    decide (slotId < maxSlots) &&
+    decide (acquiredEpoch ≤ completedEpoch)
+
+/-- Theorem (`#1056`): Whenever `elasticCanBorrow = true`, borrowing `bReq` bytes strictly
+    conserves total VRAM (`≤ vBudget`) and preserves the `vExpertMin` residency floor. -/
+theorem elastic_can_borrow_preserves_conservation_and_floor
+    (vFixed vSlots vBudget slotId maxSlots availBytes vExpertMin bReq streamEpoch completedEpoch : Nat)
+    (isReservedVirtual : Bool)
+    (hBudget : vFixed + availBytes + vSlots ≤ vBudget)
+    (hOk : elasticCanBorrow slotId maxSlots availBytes vExpertMin bReq streamEpoch completedEpoch isReservedVirtual = true) :
+    0 < slotId ∧ slotId < maxSlots ∧ completedEpoch ≤ streamEpoch ∧
+    bReq ≤ availBytes ∧ vExpertMin + bReq ≤ availBytes ∧
+    vFixed + vSlots + vExpertMin + bReq ≤ vBudget := by
+  unfold elasticCanBorrow at hOk
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hOk
+  rcases hOk with ⟨⟨⟨⟨_, hPos⟩, hLt⟩, hEp⟩, hFloor⟩
+  exact ⟨hPos, hLt, hEp, by omega, hFloor, by omega⟩
+
+/-- Theorem (`#1056`): Rollback-free refusal — if `availBytes < vExpertMin + bReq`,
+    `elasticCanBorrow` returns `false` without mutating any slab or breaching `vExpertMin`. -/
+theorem elastic_can_borrow_refuses_floor_breach
+    (slotId maxSlots availBytes vExpertMin bReq streamEpoch completedEpoch : Nat)
+    (isReservedVirtual : Bool)
+    (hShort : availBytes < vExpertMin + bReq) :
+    elasticCanBorrow slotId maxSlots availBytes vExpertMin bReq streamEpoch completedEpoch isReservedVirtual = false := by
+  unfold elasticCanBorrow
+  have hNot : ¬ vExpertMin + bReq ≤ availBytes := by omega
+  simp [hNot]
+
+/-- Theorem (`#1056`): Whenever `elasticCanRelease = true`, releasing `bRel` bytes preserves
+    epoch monotonicity (`acquiredEpoch ≤ completedEpoch`) and VRAM conservation. -/
+theorem elastic_can_release_preserves_epoch_and_budget
+    (vFixed vExpert vSlots vBudget vExpertMin bRel slotId maxSlots completedEpoch acquiredEpoch : Nat)
+    (isActiveBorrowed : Bool)
+    (hBudget : vFixed + vExpert + vSlots ≤ vBudget)
+    (hSlots : bRel ≤ vSlots)
+    (hFloor : vExpertMin ≤ vExpert)
+    (hOk : elasticCanRelease slotId maxSlots completedEpoch acquiredEpoch isActiveBorrowed = true) :
+    0 < slotId ∧ slotId < maxSlots ∧ acquiredEpoch ≤ completedEpoch ∧
+    vFixed + (vExpert + bRel) + (vSlots - bRel) ≤ vBudget ∧
+    vExpertMin ≤ vExpert + bRel := by
+  unfold elasticCanRelease at hOk
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hOk
+  rcases hOk with ⟨⟨⟨_, hPos⟩, hLt⟩, hEp⟩
+  exact ⟨hPos, hLt, hEp, by omega, by omega⟩
+
+def irElasticPoolParamsValidExpr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .and (.lt (.lit 0) (.var "slab_bytes"))
+    (.and (.lt (.lit 0) (.var "max_slots"))
+      (.and (.le (.satAdd (.satAdd (.var "v_fixed") (.var "v_slot0")) (.var "v_expert_min")) (.var "v_budget"))
+        (.le (.ceilDiv (.var "v_expert_min") (.var "slab_bytes"))
+          (.div (.satSub (.var "v_budget") (.satAdd (.var "v_fixed") (.var "v_slot0"))) (.var "slab_bytes")))))
+
+def irElasticCanBorrowExpr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .and (.var "is_reserved_virtual")
+    (.and (.lt (.lit 0) (.var "slot_id"))
+      (.and (.lt (.var "slot_id") (.var "max_slots"))
+        (.and (.le (.var "completed_epoch") (.var "stream_epoch"))
+          (.le (.satAdd (.var "v_expert_min") (.var "b_req")) (.var "avail_bytes")))))
+
+def irElasticCanExtReserveExpr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .and (.le (.var "current_epoch") (.var "completed_epoch"))
+    (.le (.satAdd (.var "v_expert_min") (.var "b_req")) (.var "avail_bytes"))
+
+def irElasticCanReleaseExpr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .and (.var "is_active_borrowed")
+    (.and (.lt (.lit 0) (.var "slot_id"))
+      (.and (.lt (.var "slot_id") (.var "max_slots"))
+        (.le (.var "acquired_epoch") (.var "completed_epoch"))))
+
+def elasticSlotBorrow1056Fns : List LeanSonic.Core.LowRustIR.FnDecl :=
+  [ { name := "elastic_pool_params_valid_ir"
+      doc := "SSOT #1056 pool construction validator for ElasticSlotPool::new."
+      params :=
+        [ ("v_budget", .u64), ("v_fixed", .u64), ("v_slot0", .u64)
+        , ("v_expert_min", .u64), ("slab_bytes", .u64), ("max_slots", .u64) ]
+      body := .retBool irElasticPoolParamsValidExpr }
+  , { name := "elastic_can_borrow_ir"
+      doc := "SSOT #1056 borrow admission guard enforcing slot range, ReservedVirtual, stream epoch, and v_expert_min floor."
+      params :=
+        [ ("slot_id", .u64), ("max_slots", .u64), ("avail_bytes", .u64)
+        , ("v_expert_min", .u64), ("b_req", .u64), ("stream_epoch", .u64)
+        , ("completed_epoch", .u64), ("is_reserved_virtual", .bool) ]
+      body := .retBool irElasticCanBorrowExpr }
+  , { name := "elastic_can_ext_reserve_ir"
+      doc := "SSOT #1056 external reservation admission guard enforcing epoch barrier and v_expert_min floor."
+      params :=
+        [ ("avail_bytes", .u64), ("v_expert_min", .u64), ("b_req", .u64)
+        , ("completed_epoch", .u64), ("current_epoch", .u64) ]
+      body := .retBool irElasticCanExtReserveExpr }
+  , { name := "elastic_can_release_ir"
+      doc := "SSOT #1056 slot release guard enforcing slot range, ActiveBorrowed, and completed_epoch >= acquired_epoch."
+      params :=
+        [ ("slot_id", .u64), ("max_slots", .u64)
+        , ("completed_epoch", .u64), ("acquired_epoch", .u64)
+        , ("is_active_borrowed", .bool) ]
+      body := .retBool irElasticCanReleaseExpr } ]
+
+/-- Universal LowRustIR equivalence for `elastic_pool_params_valid_ir` (`#1056`). -/
+theorem ir_elastic_pool_params_valid_exact
+    (vBudget vFixed vSlot0 vExpertMin slabBytes maxSlots : Nat)
+    (hNoOv : vFixed + vSlot0 + vExpertMin ≤ LeanSonic.Core.HardwareAxioms.u64MaxNat) :
+    let env : LeanSonic.Core.LowRustIR.Env :=
+      { u64Val := fun s =>
+          match s with
+          | "v_budget" => vBudget | "v_fixed" => vFixed | "v_slot0" => vSlot0
+          | "v_expert_min" => vExpertMin | "slab_bytes" => slabBytes
+          | "max_slots" => maxSlots | _ => 0
+        boolVal := fun _ => false }
+    LeanSonic.Core.LowRustIR.evalBool env irElasticPoolParamsValidExpr =
+      elasticPoolParamsValid vBudget vFixed vSlot0 vExpertMin slabBytes maxSlots := by
+  have hMin0 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 0 = 0 := by decide
+  have hBase : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat (vFixed + vSlot0) = vFixed + vSlot0 :=
+    Nat.min_eq_right (by omega)
+  have hTot : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat (vFixed + vSlot0 + vExpertMin) =
+      vFixed + vSlot0 + vExpertMin := Nat.min_eq_right hNoOv
+  by_cases hSlab : slabBytes = 0
+  · subst hSlab
+    simp [irElasticPoolParamsValidExpr, elasticPoolParamsValid,
+      LeanSonic.Core.LowRustIR.evalBool, LeanSonic.Core.LowRustIR.evalU64, hMin0]
+  · have hBeq : (slabBytes == 0) = false := beq_false_of_ne hSlab
+    unfold irElasticPoolParamsValidExpr elasticPoolParamsValid
+    simp only [LeanSonic.Core.LowRustIR.evalBool, LeanSonic.Core.LowRustIR.evalU64,
+      LeanSonic.Core.HardwareAxioms.satAdd64, hMin0, hBase, hTot, hBeq,
+      Bool.false_eq_true, ↓reduceIte, Bool.and_assoc]
+
+/-- Universal LowRustIR equivalence for `elastic_can_borrow_ir` (`#1056`). -/
+theorem ir_elastic_can_borrow_exact
+    (slotId maxSlots availBytes vExpertMin bReq streamEpoch completedEpoch : Nat)
+    (isReservedVirtual : Bool)
+    (hNoOv : vExpertMin + bReq ≤ LeanSonic.Core.HardwareAxioms.u64MaxNat) :
+    let env : LeanSonic.Core.LowRustIR.Env :=
+      { u64Val := fun s =>
+          match s with
+          | "slot_id" => slotId | "max_slots" => maxSlots | "avail_bytes" => availBytes
+          | "v_expert_min" => vExpertMin | "b_req" => bReq
+          | "stream_epoch" => streamEpoch | "completed_epoch" => completedEpoch | _ => 0
+        boolVal := fun s =>
+          match s with
+          | "is_reserved_virtual" => isReservedVirtual | _ => false }
+    LeanSonic.Core.LowRustIR.evalBool env irElasticCanBorrowExpr =
+      elasticCanBorrow slotId maxSlots availBytes vExpertMin bReq streamEpoch completedEpoch isReservedVirtual := by
+  have hMin0 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 0 = 0 := by decide
+  have hAdd : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat (vExpertMin + bReq) = vExpertMin + bReq :=
+    Nat.min_eq_right hNoOv
+  unfold irElasticCanBorrowExpr elasticCanBorrow
+  simp only [LeanSonic.Core.LowRustIR.evalBool, LeanSonic.Core.LowRustIR.evalU64,
+    LeanSonic.Core.HardwareAxioms.satAdd64, hMin0, hAdd, Bool.and_assoc]
+
+/-- Universal LowRustIR equivalence for `elastic_can_ext_reserve_ir` (`#1056`). -/
+theorem ir_elastic_can_ext_reserve_exact
+    (availBytes vExpertMin bReq completedEpoch currentEpoch : Nat)
+    (hNoOv : vExpertMin + bReq ≤ LeanSonic.Core.HardwareAxioms.u64MaxNat) :
+    let env : LeanSonic.Core.LowRustIR.Env :=
+      { u64Val := fun s =>
+          match s with
+          | "avail_bytes" => availBytes | "v_expert_min" => vExpertMin | "b_req" => bReq
+          | "completed_epoch" => completedEpoch | "current_epoch" => currentEpoch | _ => 0
+        boolVal := fun _ => false }
+    LeanSonic.Core.LowRustIR.evalBool env irElasticCanExtReserveExpr =
+      elasticCanExtReserve availBytes vExpertMin bReq completedEpoch currentEpoch := by
+  have hAdd : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat (vExpertMin + bReq) = vExpertMin + bReq :=
+    Nat.min_eq_right hNoOv
+  unfold irElasticCanExtReserveExpr elasticCanExtReserve
+  simp only [LeanSonic.Core.LowRustIR.evalBool, LeanSonic.Core.LowRustIR.evalU64,
+    LeanSonic.Core.HardwareAxioms.satAdd64, hAdd]
+
+/-- Universal LowRustIR equivalence for `elastic_can_release_ir` (`#1056`). -/
+theorem ir_elastic_can_release_exact
+    (slotId maxSlots completedEpoch acquiredEpoch : Nat)
+    (isActiveBorrowed : Bool) :
+    let env : LeanSonic.Core.LowRustIR.Env :=
+      { u64Val := fun s =>
+          match s with
+          | "slot_id" => slotId | "max_slots" => maxSlots
+          | "completed_epoch" => completedEpoch | "acquired_epoch" => acquiredEpoch | _ => 0
+        boolVal := fun s =>
+          match s with
+          | "is_active_borrowed" => isActiveBorrowed | _ => false }
+    LeanSonic.Core.LowRustIR.evalBool env irElasticCanReleaseExpr =
+      elasticCanRelease slotId maxSlots completedEpoch acquiredEpoch isActiveBorrowed := by
+  have hMin0 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 0 = 0 := by decide
+  unfold irElasticCanReleaseExpr elasticCanRelease
+  simp only [LeanSonic.Core.LowRustIR.evalBool, LeanSonic.Core.LowRustIR.evalU64, hMin0, Bool.and_assoc]
 
 end LeanSonic.Proofs
