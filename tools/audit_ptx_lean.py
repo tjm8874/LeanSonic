@@ -507,7 +507,7 @@ def audit_ptx_text(label: str, raw_src: str) -> list[str]:
         # 6. Barrier-phase SMEM write non-conflict (MAP) check (#951)
         violations.extend(audit_ptx_barrier_phase_writes(loc, raw_body, shared_sizes))
 
-        # 7. Inter-CTA output-tile partition disjointness & %ctaid derivation check (#1092)
+        # 7. Inter-CTA output-tile partition disjointness & %ctaid->st.global stride check (#1092, #1107)
         for m in RE_PTX_OUTPUT_TILE_PARTITION.finditer(raw_body):
             grid_tiles = int(m.group(1))
             tile_elems = int(m.group(2))
@@ -519,13 +519,244 @@ def audit_ptx_text(label: str, raw_src: str) -> list[str]:
                     loc, grid_tiles, tile_elems, total_elems, stride_elems, allow_tail
                 )
             )
-            if grid_tiles > 1 and RE_PTX_ST_GLOBAL.search(body) and not RE_PTX_CTAID.search(body):
-                violations.append(
-                    f"{loc}: multi-CTA st.global output-block revisit hazard: "
-                    f"@output_tile_partition grid={grid_tiles} issues st.global without %ctaid.[xyz] block-index derivation"
+            if grid_tiles > 1:
+                violations.extend(
+                    audit_ptx_output_tile_stores_1107(
+                        loc, body, grid_tiles, tile_elems, stride_elems
+                    )
                 )
 
     return violations
+
+
+RE_PTX_ST_GLOBAL_DETAIL = re.compile(
+    r"\bst\.global(?:\.(?:weak|relaxed|release|wb|cg|cs|wt|L1::\w+|L2::\w+))*"
+    r"(?:\.(v2|v4))?\.(b8|b16|b32|b64|u8|u16|u32|u64|s8|s16|s32|s64|f16|bf16|f32|f64)"
+    r"\s*\[\s*([^\]]+)\]"
+)
+RE_PTX_INT_IMM = re.compile(r"^[+-]?(?:0[xX][0-9a-fA-F]+|\d+)[uU]?$")
+RE_PTX_CTAID_OP = re.compile(r"^%ctaid\.([xyz])$")
+RE_PTX_REG_OP = re.compile(r"^%[A-Za-z_][A-Za-z0-9_$.]*$")
+RE_PTX_ADDR_BASE = re.compile(r"^\s*(%[A-Za-z_][A-Za-z0-9_$.]*)(?:\s*([+-])\s*(?:0[xX][0-9a-fA-F]+|\d+))?\s*$")
+
+
+def _ptx_parse_int(tok: str) -> int | None:
+    tok = tok.strip()
+    if not RE_PTX_INT_IMM.match(tok):
+        return None
+    if tok.endswith(("u", "U")):
+        tok = tok[:-1]
+    try:
+        return int(tok, 0)
+    except ValueError:
+        return None
+
+
+def _ptx_scalar_type_bytes(ty: str) -> int:
+    if ty in ("b8", "u8", "s8"):
+        return 1
+    if ty in ("b16", "u16", "s16", "f16", "bf16"):
+        return 2
+    if ty in ("b32", "u32", "s32", "f32"):
+        return 4
+    if ty in ("b64", "u64", "s64", "f64"):
+        return 8
+    return 0
+
+
+def _affine_add(
+    a: tuple[dict[str, int], int | None] | None,
+    b: tuple[dict[str, int], int | None] | None,
+    sign: int = 1,
+) -> tuple[dict[str, int], int | None] | None:
+    if a is None or b is None:
+        return None
+    ca, ka = a
+    cb, kb = b
+    out = dict(ca)
+    for ax, v in cb.items():
+        nv = out.get(ax, 0) + sign * v
+        if nv == 0:
+            out.pop(ax, None)
+        else:
+            out[ax] = nv
+    k = (ka + sign * kb) if (ka is not None and kb is not None) else None
+    return (out, k)
+
+
+def _affine_mul(
+    a: tuple[dict[str, int], int | None] | None,
+    b: tuple[dict[str, int], int | None] | None,
+) -> tuple[dict[str, int], int | None] | None:
+    if a is None or b is None:
+        return None
+    ca, ka = a
+    cb, kb = b
+    if not ca and ka is not None:
+        if ka == 0:
+            return ({}, 0)
+        out = {ax: v * ka for ax, v in cb.items() if v * ka != 0}
+        return (out, kb * ka if kb is not None else None)
+    if not cb and kb is not None:
+        if kb == 0:
+            return ({}, 0)
+        out = {ax: v * kb for ax, v in ca.items() if v * kb != 0}
+        return (out, ka * kb if ka is not None else None)
+    if not ca and not cb:
+        return ({}, None)
+    return None
+
+
+def _affine_eval_operand(
+    tok: str, env: dict[str, tuple[dict[str, int], int | None] | None]
+) -> tuple[dict[str, int], int | None] | None:
+    tok = tok.strip()
+    m_cta = RE_PTX_CTAID_OP.match(tok)
+    if m_cta:
+        return ({m_cta.group(1): 1}, None)
+    imm = _ptx_parse_int(tok)
+    if imm is not None:
+        return ({}, imm)
+    if RE_PTX_REG_OP.match(tok):
+        return env.get(tok, ({}, None))
+    return ({}, None)
+
+
+def audit_ptx_output_tile_stores_1107(
+    loc: str,
+    body: str,
+    grid_tiles: int,
+    tile_elems: int,
+    stride_elems: int,
+) -> list[str]:
+    """Symbolically tracks affine `%ctaid.{x,y,z}` address derivation to every `st.global`
+    inside a multi-CTA `@output_tile_partition` entry (`#1107`).
+
+    Distinguishes:
+    - Verified disjoint store matching declared `stride_elems * elem_bytes`
+    - Definite revisit / stride mismatch (`%ctaid` discarded, multiplied by 0, or wrong stride)
+    - Explicit `unverified` when address derivation is non-affine / dynamic / unknown.
+    """
+    errs: list[str] = []
+    env: dict[str, tuple[dict[str, int], int | None] | None] = {}
+    saw_st_global = False
+
+    for raw_stmt in body.split(";"):
+        stmt = raw_stmt.strip()
+        if not stmt:
+            continue
+        # Strip leading labels (`L0:`) and optional predicates (`@%p0` / `@!%p0`).
+        while True:
+            ml = re.match(r"^[A-Za-z_$][A-Za-z0-9_$]*:\s*", stmt)
+            if not ml:
+                break
+            stmt = stmt[ml.end() :].strip()
+        mp = re.match(r"^@!?%[A-Za-z0-9_$.]+\s+", stmt)
+        if mp:
+            stmt = stmt[mp.end() :].strip()
+        if not stmt or stmt.startswith("."):
+            continue
+
+        # Check `st.global` stores against current affine `%ctaid` environment.
+        mst = RE_PTX_ST_GLOBAL_DETAIL.search(stmt)
+        if mst:
+            saw_st_global = True
+            _vec, sty, addr_expr = mst.group(1), mst.group(2), mst.group(3).strip()
+            elem_bytes = _ptx_scalar_type_bytes(sty)
+            expected_byte_stride = stride_elems * elem_bytes
+            m_base = RE_PTX_ADDR_BASE.match(addr_expr)
+            if not m_base or elem_bytes <= 0:
+                errs.append(
+                    f"{loc}: output_tile_partition unverified st.global address expression [{addr_expr}] "
+                    f"(cannot determine %ctaid byte stride against declared {expected_byte_stride} B)"
+                )
+                continue
+            base_reg = m_base.group(1)
+            if base_reg not in env:
+                errs.append(
+                    f"{loc}: output_tile_partition unverified st.global base register [{addr_expr}] "
+                    f"(register `{base_reg}` has no tracked %ctaid derivation; declared stride={expected_byte_stride} B)"
+                )
+                continue
+            expr = env[base_reg]
+            if expr is None:
+                errs.append(
+                    f"{loc}: output_tile_partition unverified st.global address derivation at [{addr_expr}] "
+                    f"(non-affine/dynamic %ctaid expression; cannot verify declared stride={expected_byte_stride} B)"
+                )
+                continue
+            coeffs, _ = expr
+            nonzero = {ax: abs(c) for ax, c in coeffs.items() if c != 0}
+            if not nonzero:
+                errs.append(
+                    f"{loc}: multi-CTA st.global output-block revisit hazard at [{addr_expr}]: "
+                    f"@output_tile_partition grid={grid_tiles} tile={tile_elems} stride={stride_elems} "
+                    f"has effective %ctaid byte stride 0 B (declared {expected_byte_stride} B)"
+                )
+            elif not any(c == expected_byte_stride for c in nonzero.values()):
+                got_desc = ", ".join(f"%ctaid.{ax}*{c}B" for ax, c in sorted(nonzero.items()))
+                errs.append(
+                    f"{loc}: multi-CTA st.global stride mismatch at [{addr_expr}]: "
+                    f"derived ({got_desc}) != declared {expected_byte_stride} B "
+                    f"(stride={stride_elems} elems * {elem_bytes} B)"
+                )
+            continue
+
+        # Parse generic PTX instruction: `<opcode> <op0>, <op1>, ...`
+        parts = stmt.split(None, 1)
+        if len(parts) < 2:
+            continue
+        opcode, rest = parts[0], parts[1]
+        ops = [o.strip() for o in rest.split(",")]
+        dst = ops[0]
+        if not RE_PTX_REG_OP.match(dst):
+            continue
+
+        if opcode.startswith("ld.param."):
+            env[dst] = ({}, None)
+        elif opcode.startswith("mov.") and len(ops) >= 2:
+            env[dst] = _affine_eval_operand(ops[1], env)
+        elif opcode.startswith("cvt.") and len(ops) >= 2:
+            env[dst] = _affine_eval_operand(ops[1], env)
+        elif opcode.startswith("add.") and len(ops) >= 3:
+            env[dst] = _affine_add(
+                _affine_eval_operand(ops[1], env), _affine_eval_operand(ops[2], env), 1
+            )
+        elif opcode.startswith("sub.") and len(ops) >= 3:
+            env[dst] = _affine_add(
+                _affine_eval_operand(ops[1], env), _affine_eval_operand(ops[2], env), -1
+            )
+        elif opcode.startswith("mul.") and len(ops) >= 3:
+            env[dst] = _affine_mul(
+                _affine_eval_operand(ops[1], env), _affine_eval_operand(ops[2], env)
+            )
+        elif opcode.startswith("mad.") and len(ops) >= 4:
+            prod = _affine_mul(
+                _affine_eval_operand(ops[1], env), _affine_eval_operand(ops[2], env)
+            )
+            env[dst] = _affine_add(prod, _affine_eval_operand(ops[3], env), 1)
+        elif opcode.startswith("shl.") and len(ops) >= 3:
+            a = _affine_eval_operand(ops[1], env)
+            sh = _affine_eval_operand(ops[2], env)
+            if sh is not None and not sh[0] and sh[1] is not None and 0 <= sh[1] <= 63:
+                env[dst] = _affine_mul(a, ({}, 1 << sh[1]))
+            elif a is not None and not a[0]:
+                env[dst] = ({}, None)
+            else:
+                env[dst] = None
+        else:
+            # Any other opcode: if it depends on `%ctaid` or an unverified value, mark unverified.
+            src_exprs = [_affine_eval_operand(op, env) for op in ops[1:]]
+            if any(e is None or bool(e[0]) for e in src_exprs):
+                env[dst] = None
+            else:
+                env[dst] = ({}, None)
+
+    if not saw_st_global and RE_PTX_ST_GLOBAL.search(body):
+        errs.append(
+            f"{loc}: output_tile_partition unverified st.global instruction format (could not parse store address/type)"
+        )
+    return errs
 
 
 def validate_ptx_output_tile_partition(
@@ -1247,31 +1478,66 @@ def run_self_test() -> int:
 
     print("[PASS] Qwen4 include header bar.sync cross-audit self-test (#1050): clean + 2x CUDA drift + 2x host drift verified.")
 
-    # Issue #1092: Inter-CTA output-tile non-overlap & DeviceBuf DMA range self-test (LePallas/Aegis/Kani)
-    clean_tile_ptx = """
-    .version 8.7
-    .target sm_120a
-    .visible .entry clean_tiled_store() {
-        // @output_tile_partition grid=4 tile=64 total=256 stride=64 tail=false
-        mov.u32 %r0, %ctaid.x;
-        st.global.f32 [%rd0], %f0;
-        ret;
-    }
-    """
-    v_tile_clean = audit_source_text("clean_tile.ptx", clean_tile_ptx)
-    if v_tile_clean:
-        print(f"[FAIL] #1092 clean output_tile_partition PTX rejected: {v_tile_clean}", file=sys.stderr)
-        return 1
+    # Issue #1092 + #1107: Inter-CTA output-tile non-overlap, %ctaid->st.global stride flow, & DeviceBuf DMA self-test
+    clean_tile_ptx_cases = [
+        (
+            "clean_tile_mul_wide.ptx",
+            """
+            .version 8.7
+            .target sm_120a
+            .visible .entry clean_tiled_store(.param .u64 out) {
+                // @output_tile_partition grid=4 tile=64 total=256 stride=64 tail=false
+                .reg .b32 %r0;
+                .reg .b64 %rd<3>;
+                ld.param.u64 %rd0, [out];
+                mov.u32 %r0, %ctaid.x;
+                mul.wide.u32 %rd1, %r0, 256;
+                add.u64 %rd2, %rd0, %rd1;
+                st.global.f32 [%rd2], %f0;
+                ret;
+            }
+            """,
+        ),
+        (
+            "clean_tile_shl_u32.ptx",
+            """
+            .version 8.7
+            .target sm_120a
+            .address_size 64
+            .visible .entry clean_tiled_u32(.param .u64 out) {
+                // @output_tile_partition grid=4 tile=64 total=256 stride=64 tail=false
+                .reg .b32 %r<3>;
+                .reg .b64 %rd<3>;
+                ld.param.u64 %rd0, [out];
+                mov.u32 %r0, %ctaid.x;
+                mul.lo.u32 %r1, %r0, 64;
+                shl.b32 %r2, %r1, 2;
+                cvt.u64.u32 %rd1, %r2;
+                add.u64 %rd2, %rd0, %rd1;
+                st.global.u32 [%rd2], 1;
+                ret;
+            }
+            """,
+        ),
+    ]
+    for cname, csrc in clean_tile_ptx_cases:
+        v_tile_clean = audit_source_text(cname, csrc)
+        if v_tile_clean:
+            print(f"[FAIL] #1092/#1107 clean output_tile_partition PTX `{cname}` rejected: {v_tile_clean}", file=sys.stderr)
+            return 1
     tile_ptx_mutations = [
         (
             "adjacent_tile_1elem_overlap.ptx",
             """
             .version 8.7
             .target sm_120a
-            .visible .entry bad_overlap() {
+            .visible .entry bad_overlap(.param .u64 out) {
                 // @output_tile_partition grid=4 tile=64 total=512 stride=63 tail=false
+                ld.param.u64 %rd0, [out];
                 mov.u32 %r0, %ctaid.x;
-                st.global.f32 [%rd0], %f0;
+                mul.wide.u32 %rd1, %r0, 252;
+                add.u64 %rd2, %rd0, %rd1;
+                st.global.f32 [%rd2], %f0;
                 ret;
             }
             """,
@@ -1281,8 +1547,9 @@ def run_self_test() -> int:
             f"""
             .version 8.7
             .target sm_120a
-            .visible .entry bad_wrap() {{
+            .visible .entry bad_wrap(.param .u64 out) {{
                 // @output_tile_partition grid={(1 << 32) + 1} tile=64 total={U64_MAX} stride={1 << 32} tail=true
+                ld.param.u64 %rd0, [out];
                 mov.u32 %r0, %ctaid.x;
                 st.global.f32 [%rd0], %f0;
                 ret;
@@ -1294,10 +1561,13 @@ def run_self_test() -> int:
             """
             .version 8.7
             .target sm_120a
-            .visible .entry bad_tail() {
+            .visible .entry bad_tail(.param .u64 out) {
                 // @output_tile_partition grid=4 tile=64 total=255 stride=64 tail=false
+                ld.param.u64 %rd0, [out];
                 mov.u32 %r0, %ctaid.x;
-                st.global.f32 [%rd0], %f0;
+                mul.wide.u32 %rd1, %r0, 256;
+                add.u64 %rd2, %rd0, %rd1;
+                st.global.f32 [%rd2], %f0;
                 ret;
             }
             """,
@@ -1307,17 +1577,98 @@ def run_self_test() -> int:
             """
             .version 8.7
             .target sm_120a
-            .visible .entry bad_no_ctaid() {
+            .visible .entry bad_no_ctaid(.param .u64 out) {
                 // @output_tile_partition grid=4 tile=64 total=256 stride=64 tail=false
+                ld.param.u64 %rd0, [out];
                 st.global.f32 [%rd0], %f0;
+                ret;
+            }
+            """,
+        ),
+        (
+            "discarded_ctaid_revisit_1107.ptx",
+            """
+            .version 8.7
+            .target sm_120a
+            .address_size 64
+            .visible .entry bad_discard_ctaid(.param .u64 out) {
+                // @output_tile_partition grid=4 tile=64 total=256 stride=64 tail=false
+                .reg .b32 %r0;
+                .reg .b64 %rd<2>;
+                ld.param.u64 %rd0, [out];
+                mov.u32 %r0, %ctaid.x;
+                st.global.u32 [%rd0], 1;
+                ret;
+            }
+            """,
+        ),
+        (
+            "zero_mul_ctaid_revisit_1107.ptx",
+            """
+            .version 8.7
+            .target sm_120a
+            .address_size 64
+            .visible .entry bad_zero_mul(.param .u64 out) {
+                // @output_tile_partition grid=4 tile=64 total=256 stride=64 tail=false
+                .reg .b32 %r0;
+                .reg .b64 %rd<3>;
+                ld.param.u64 %rd0, [out];
+                mov.u32 %r0, %ctaid.x;
+                mul.wide.u32 %rd1, %r0, 0;
+                add.u64 %rd2, %rd0, %rd1;
+                st.global.u32 [%rd2], 1;
+                ret;
+            }
+            """,
+        ),
+        (
+            "wrong_stride_ctaid_1107.ptx",
+            """
+            .version 8.7
+            .target sm_120a
+            .address_size 64
+            .visible .entry bad_wrong_stride(.param .u64 out) {
+                // @output_tile_partition grid=4 tile=64 total=256 stride=64 tail=false
+                .reg .b32 %r0;
+                .reg .b64 %rd<3>;
+                ld.param.u64 %rd0, [out];
+                mov.u32 %r0, %ctaid.x;
+                mul.wide.u32 %rd1, %r0, 128;
+                add.u64 %rd2, %rd0, %rd1;
+                st.global.u32 [%rd2], 1;
+                ret;
+            }
+            """,
+        ),
+        (
+            "unverified_dynamic_stride_1107.ptx",
+            """
+            .version 8.7
+            .target sm_120a
+            .address_size 64
+            .visible .entry bad_unverified_dyn(.param .u64 out, .param .u32 dyn_s) {
+                // @output_tile_partition grid=4 tile=64 total=256 stride=64 tail=false
+                .reg .b32 %r<3>;
+                .reg .b64 %rd<3>;
+                ld.param.u64 %rd0, [out];
+                ld.param.u32 %r1, [dyn_s];
+                mov.u32 %r0, %ctaid.x;
+                mul.lo.u32 %r2, %r0, %r1;
+                cvt.u64.u32 %rd1, %r2;
+                add.u64 %rd2, %rd0, %rd1;
+                st.global.u32 [%rd2], 1;
                 ret;
             }
             """,
         ),
     ]
     for name, src in tile_ptx_mutations:
-        if not audit_source_text(name, src):
-            print(f"[FAIL] #1092 output-tile mutation `{name}` was NOT caught!", file=sys.stderr)
+        res = audit_source_text(name, src)
+        if not res:
+            print(f"[FAIL] #1092/#1107 output-tile mutation `{name}` was NOT caught!", file=sys.stderr)
+            return 1
+        if name == "unverified_dynamic_stride_1107.ptx" and not any("unverified" in v for v in res):
+            print(f"[FAIL] #1107 dynamic stride must be classified as `unverified`, got {res}", file=sys.stderr)
             return 1
     if validate_device_copy_range_py("clean_dma", 0x1000, 1024, 512, 512):
         print("[FAIL] #1092 clean DMA range unexpectedly rejected", file=sys.stderr)
@@ -1332,7 +1683,7 @@ def run_self_test() -> int:
             print(f"[FAIL] #1092 DMA mutation `{label}` was NOT caught!", file=sys.stderr)
             return 1
     print(
-        f"[PASS] Output-tile & DeviceBuf DMA self-test (#1092): 2 clean + {len(tile_ptx_mutations)} PTX tile + {len(dma_mutations)} DMA mutations verified (100% kill rate)."
+        f"[PASS] Output-tile & DeviceBuf DMA self-test (#1092, #1107): {len(clean_tile_ptx_cases) + 1} clean + {len(tile_ptx_mutations)} PTX tile + {len(dma_mutations)} DMA mutations verified (100% kill rate)."
     )
     return 0
 
