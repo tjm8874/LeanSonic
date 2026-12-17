@@ -787,21 +787,63 @@ impl StickySlotTable {
     }
 
     /// Acquires a slot for `prompt` with optional BPE respelling reconciliation (`#682`).
-    ///
-    /// Returns `(acquisition, evicted, effective_prompt)`:
-    /// - `effective_prompt` is `Some(eff)` when a non-canonical BPE respelling match recovered
-    ///   an `IdleCached` slot (`eff = [held_tokens, &prompt[prompt_end..]].concat()`), and `None`
-    ///   for exact-ID hits or cold acquisitions.
+    /// Backward-compatible wrapper calling [`Self::acquire_with_eviction_info_respelled_filtered`]
+    /// with an unconditional acceptance predicate (`|_, _, _| true`).
     pub fn acquire_with_eviction_info_respelled(
         &mut self,
         prompt: &[u32],
         dec: Option<&dyn TokenByteDecoder>,
     ) -> Option<(SlotAcquisition, Option<EvictedSlot>, Option<Vec<u32>>)> {
-        if self.has_strict_prefix_hit(prompt) {
-            return self
-                .acquire_with_eviction_info(prompt)
-                .map(|(acq, ev)| (acq, ev, None));
+        self.acquire_with_eviction_info_respelled_filtered(prompt, dec, |_, _, _| true)
+    }
+
+    /// Issue `#1084`: Acquires a slot for `prompt` filtering `IdleCached` live strict-prefix
+    /// candidates by `allow_live(slot_id, eff_len, reuse_len)` BEFORE choosing the longest match
+    /// (via Lean 4 `LowRustIR` `idle_candidate_better_1084_ir`).
+    ///
+    /// - Exact-ID matches take priority over BPE respelling matches.
+    /// - An ineligible longer candidate (`B = 16,448`) NEVER hides a shorter eligible candidate
+    ///   (`A = 16,384`), NEVER mutates unselected slots, and NEVER falsely increments `cache_hits`
+    ///   or `reused_tokens`.
+    /// - When no eligible live `IdleCached` candidate exists, falls back cleanly to a cold
+    ///   acquisition (`Free` slot first, else lowest-cost victim eviction with `reuse_len = 0`).
+    pub fn acquire_with_eviction_info_respelled_filtered(
+        &mut self,
+        prompt: &[u32],
+        dec: Option<&dyn TokenByteDecoder>,
+        allow_live: impl Fn(usize, usize, usize) -> bool,
+    ) -> Option<(SlotAcquisition, Option<EvictedSlot>, Option<Vec<u32>>)> {
+        // Phase 1: Exact-ID eligible strict-prefix scan (deterministic first-slot tie-break).
+        if prompt.len() > 1 {
+            let mut best_exact: Option<(usize, usize)> = None;
+            for (id, st) in self.slots.iter().enumerate() {
+                if let StickySlotState::IdleCached { tokens, .. } = st {
+                    let n = tokens.len();
+                    if n > 0 && n < prompt.len() && prompt[..n] == tokens[..] {
+                        let eligible = allow_live(id, prompt.len(), n);
+                        let (has_best, best_len) = match best_exact {
+                            Some((_, bn)) => (true, bn as u64),
+                            None => (false, 0u64),
+                        };
+                        if crate::generated_low_ir::idle_candidate_better_1084_ir(
+                            eligible, n as u64, has_best, best_len,
+                        ) {
+                            best_exact = Some((id, n));
+                        }
+                    }
+                }
+            }
+            if let Some((slot_id, reuse_len)) = best_exact {
+                self.slots[slot_id] = StickySlotState::Active;
+                self.active_prefixes[slot_id] = None;
+                self.total_acquisitions += 1;
+                self.cache_hits += 1;
+                self.reused_tokens += reuse_len as u64;
+                return Some((SlotAcquisition { slot_id, reuse_len }, None, None));
+            }
         }
+
+        // Phase 2: BPE respelling eligible strict-prefix scan (only when no eligible exact-ID hit).
         if let Some(dec) = dec {
             let mut best_respell: Option<(usize, usize, usize)> = None; // (slot_id, held_len, prompt_end)
             for (id, st) in self.slots.iter().enumerate() {
@@ -810,11 +852,21 @@ impl StickySlotTable {
                         continue;
                     }
                     let m = reconcile_respelled_prefix(tokens, prompt, dec);
-                    if m.held_end == tokens.len()
-                        && m.prompt_end < prompt.len()
-                        && best_respell.is_none_or(|(_, best_n, _)| tokens.len() > best_n)
-                    {
-                        best_respell = Some((id, tokens.len(), m.prompt_end));
+                    if m.held_end == tokens.len() && m.prompt_end < prompt.len() {
+                        let eff_len = tokens.len() + (prompt.len() - m.prompt_end);
+                        let eligible = allow_live(id, eff_len, tokens.len());
+                        let (has_best, best_len) = match best_respell {
+                            Some((_, bn, _)) => (true, bn as u64),
+                            None => (false, 0u64),
+                        };
+                        if crate::generated_low_ir::idle_candidate_better_1084_ir(
+                            eligible,
+                            tokens.len() as u64,
+                            has_best,
+                            best_len,
+                        ) {
+                            best_respell = Some((id, tokens.len(), m.prompt_end));
+                        }
                     }
                 }
             }
@@ -836,8 +888,71 @@ impl StickySlotTable {
                 return Some((SlotAcquisition { slot_id, reuse_len }, None, Some(eff)));
             }
         }
-        self.acquire_with_eviction_info(prompt)
+
+        // Phase 3: No eligible live prefix hit -> cold acquisition without fake hit stats.
+        self.acquire_cold_with_eviction_info()
             .map(|(acq, ev)| (acq, ev, None))
+    }
+
+    /// Acquires a cold slot (`Free` first, else lowest-cost `IdleCached` victim) with `reuse_len = 0`
+    /// and without touching `cache_hits` or `reused_tokens` (`#1084`).
+    pub fn acquire_cold_with_eviction_info(
+        &mut self,
+    ) -> Option<(SlotAcquisition, Option<EvictedSlot>)> {
+        if let Some(slot_id) = self
+            .slots
+            .iter()
+            .position(|s| matches!(s, StickySlotState::Free))
+        {
+            self.slots[slot_id] = StickySlotState::Active;
+            self.active_prefixes[slot_id] = None;
+            self.total_acquisitions += 1;
+            return Some((
+                SlotAcquisition {
+                    slot_id,
+                    reuse_len: 0,
+                },
+                None,
+            ));
+        }
+
+        let victim = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(id, st)| match st {
+                StickySlotState::IdleCached { tokens, last_used } => {
+                    Some((id, self.eviction_key(id, tokens.len(), *last_used)))
+                }
+                _ => None,
+            })
+            .min_by_key(|&(_, key)| key);
+
+        if let Some((slot_id, _)) = victim {
+            let prev = std::mem::replace(&mut self.slots[slot_id], StickySlotState::Active);
+            self.active_prefixes[slot_id] = None;
+            self.total_acquisitions += 1;
+            let evicted = match prev {
+                StickySlotState::IdleCached { tokens, last_used } => {
+                    let should_park = tokens.len() >= self.policy.min_park_tokens;
+                    Some(EvictedSlot {
+                        slot_id,
+                        tokens,
+                        last_used,
+                        should_park,
+                    })
+                }
+                _ => None,
+            };
+            return Some((
+                SlotAcquisition {
+                    slot_id,
+                    reuse_len: 0,
+                },
+                evicted,
+            ));
+        }
+        None
     }
 
     /// Acquires a slot for `prompt`, preferring:
@@ -5261,6 +5376,151 @@ mod statetier_nvfp4_tests {
             Some(16_384),
             "alternating 25K -> 16K edit (> 4,096 apart) must converge monotonically to 16,384"
         );
+    }
+
+    #[test]
+    fn red_green_1084_idle_multi_select_filters_before_longest_and_preserves_unselected() {
+        use super::StickySlotTable;
+        use crate::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir;
+
+        let max_b: u64 = 18_432;
+        let q16464: Vec<u32> = (0..16_464u32).map(|i| 1000 + (i % 30_000)).collect();
+        let q16576: Vec<u32> = (0..16_576u32).map(|i| 1000 + (i % 30_000)).collect();
+
+        // Case 1 & 1b: Q=16,464, A=16,384 (suffix 80, eligible), B=16,448 (suffix 16 < 64, ineligible)
+        // Tested in BOTH slot orders: (A=0, B=1) and (B=0, A=1).
+        for &(slot_a, slot_b) in &[(0usize, 1usize), (1usize, 0usize)] {
+            let mut tbl = StickySlotTable::new(2);
+            let s0 = tbl.acquire(&q16464[..16_384]).unwrap().slot_id;
+            let s1 = tbl.acquire(&q16464[..16_448]).unwrap().slot_id;
+            assert_eq!((s0, s1), (0, 1));
+            tbl.release_cached(slot_a, q16464[..16_384].to_vec());
+            tbl.release_cached(slot_b, q16464[..16_448].to_vec());
+
+            let (acq, ev, eff) = tbl
+                .acquire_with_eviction_info_respelled_filtered(
+                    &q16464,
+                    None,
+                    |_sid, eff_len, reuse_len| {
+                        can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                            eff_len as u64,
+                            reuse_len as u64,
+                            max_b,
+                            true,
+                            false,
+                        )
+                    },
+                )
+                .unwrap();
+            assert_eq!(acq.slot_id, slot_a);
+            assert_eq!(acq.reuse_len, 16_384);
+            assert!(ev.is_none());
+            assert!(eff.is_none());
+            assert_eq!(tbl.cache_hits, 1);
+            assert_eq!(tbl.reused_tokens, 16_384);
+            // Unselected slot B remains IdleCached untouched!
+            assert!(matches!(
+                &tbl.slots[slot_b],
+                super::StickySlotState::IdleCached { tokens, .. } if tokens.len() == 16_448
+            ));
+        }
+
+        // Case 2: Q=16,576, A=16,384 (no decode), B=16,448 (has decode -> ineligible)
+        {
+            let mut tbl = StickySlotTable::new(2);
+            let _ = tbl.acquire(&q16576[..16_384]).unwrap();
+            let _ = tbl.acquire(&q16576[..16_448]).unwrap();
+            tbl.release_cached(0, q16576[..16_384].to_vec());
+            tbl.release_cached(1, q16576[..16_448].to_vec());
+
+            let (acq, _, _) = tbl
+                .acquire_with_eviction_info_respelled_filtered(
+                    &q16576,
+                    None,
+                    |sid, eff_len, reuse_len| {
+                        can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                            eff_len as u64,
+                            reuse_len as u64,
+                            max_b,
+                            true,
+                            sid == 1, // Slot 1 (B) has decode tokens
+                        )
+                    },
+                )
+                .unwrap();
+            assert_eq!((acq.slot_id, acq.reuse_len), (0, 16_384));
+            assert!(matches!(
+                &tbl.slots[1],
+                super::StickySlotState::IdleCached { tokens, .. } if tokens.len() == 16_448
+            ));
+        }
+
+        // Case 3 (control): Q=16,576, BOTH eligible -> picks longest B=16,448
+        {
+            let mut tbl = StickySlotTable::new(2);
+            let _ = tbl.acquire(&q16576[..16_384]).unwrap();
+            let _ = tbl.acquire(&q16576[..16_448]).unwrap();
+            tbl.release_cached(0, q16576[..16_384].to_vec());
+            tbl.release_cached(1, q16576[..16_448].to_vec());
+            let (acq, _, _) = tbl
+                .acquire_with_eviction_info_respelled_filtered(
+                    &q16576,
+                    None,
+                    |_sid, eff_len, reuse_len| {
+                        can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                            eff_len as u64,
+                            reuse_len as u64,
+                            max_b,
+                            true,
+                            false,
+                        )
+                    },
+                )
+                .unwrap();
+            assert_eq!((acq.slot_id, acq.reuse_len), (1, 16_448));
+        }
+
+        // Case 4: Equal-length tie — Slot 0 ineligible, Slot 1 eligible -> picks Slot 1;
+        // both eligible -> deterministic first-slot Slot 0.
+        {
+            let mut tbl = StickySlotTable::new(2);
+            let _ = tbl.acquire(&q16464[..16_384]).unwrap();
+            let _ = tbl.acquire(&q16464[..16_384]).unwrap();
+            tbl.release_cached(0, q16464[..16_384].to_vec());
+            tbl.release_cached(1, q16464[..16_384].to_vec());
+            let (acq, _, _) = tbl
+                .acquire_with_eviction_info_respelled_filtered(&q16464, None, |sid, _, _| sid == 1)
+                .unwrap();
+            assert_eq!((acq.slot_id, acq.reuse_len), (1, 16_384));
+        }
+
+        // Case 5: All ineligible -> cold acquisition (reuse_len=0, cache_hits=0, reused_tokens=0)
+        {
+            let mut tbl = StickySlotTable::new(3);
+            let _ = tbl.acquire(&q16464[..16_448]).unwrap();
+            let _ = tbl.acquire(&q16464[..16_448]).unwrap();
+            tbl.release_cached(0, q16464[..16_448].to_vec());
+            tbl.release_cached(1, q16464[..16_448].to_vec());
+            let (acq, ev, _) = tbl
+                .acquire_with_eviction_info_respelled_filtered(
+                    &q16464,
+                    None,
+                    |_sid, eff_len, reuse_len| {
+                        can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                            eff_len as u64,
+                            reuse_len as u64,
+                            max_b,
+                            true,
+                            false,
+                        )
+                    },
+                )
+                .unwrap();
+            assert_eq!((acq.slot_id, acq.reuse_len), (2, 0));
+            assert!(ev.is_none());
+            assert_eq!(tbl.cache_hits, 0);
+            assert_eq!(tbl.reused_tokens, 0);
+        }
     }
 
     #[test]

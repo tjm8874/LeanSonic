@@ -1377,3 +1377,15 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   formal theorems + 8 `LowRustIR` guards), and clean-room wiring in
   `crates/leansonic-core/src/sticky_slot.rs` and `crates/leansonic-core/src/qwen4_gpu/multiseq.rs`
   were authored completely from scratch for LeanSonic; zero external code was copied.
+
+## Multi-IdleCached Eligibility-Before-Longest Selection (`#1084`)
+
+- **Clean-room inspiration:** *Basalt* (`jesdga95/basalt`, PR `#1725`, `MIT License`), *Strata*
+  (`Niko1221/Strata`, PR `#9153`, `MIT License`), *vLLM* (`PR #72614`, `Apache-2.0 License`),
+  *SGLang* (`PR #57671`, `Apache-2.0 License`), and *Marconi* (`arXiv:2411.19379`) — filtering
+  recurrent/hybrid prefix candidates for eligibility before selecting the longest match rather
+  than falling back to cold prefill when the longest candidate is ineligible. LeanSonic's Lean 4
+  proofs (`spec/LeanSonic/Proofs/HadamardKvStickySlot/IdleMultiSelect1084.lean`, 6 formal theorems
+  + `idle_candidate_better_1084_ir`), `StickySlotTable::acquire_with_eviction_info_respelled_filtered`,
+  and `serve_qwen4.rs` wiring were authored completely from scratch for LeanSonic; zero external
+  code was copied.

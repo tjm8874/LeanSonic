@@ -1297,6 +1297,14 @@ pub const fn edit_tracker_can_recommend_1082_ir(hits: u64, target_ckpt: u64, reu
     (((2u64) <= (hits)) && (((reuse_len) < (target_ckpt)) && ((target_ckpt) < (prompt_len))))
 }
 
+/// SSOT #1084 eligibility-before-longest IdleCached candidate comparator (strict first-slot tie-break).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn idle_candidate_better_1084_ir(cand_eligible: bool, cand_len: u64, has_best: bool, best_len: u64) -> bool {
+    (cand_eligible && ((!(has_best)) || ((best_len) < (cand_len))))
+}
+
 /// SSOT #1056/#1077 overflow-free pool construction validator for ElasticSlotPool::new.
 #[inline]
 #[rustfmt::skip]

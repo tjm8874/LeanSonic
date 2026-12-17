@@ -13,3 +13,4 @@ import LeanSonic.Proofs.HadamardKvStickySlot.TwoStageSingleFlight1045
 import LeanSonic.Proofs.HadamardKvStickySlot.PreEvictZeroUlp1067
 import LeanSonic.Proofs.HadamardKvStickySlot.BimodalLeaderSwap1075
 import LeanSonic.Proofs.HadamardKvStickySlot.FrontAnchorEdit1082
+import LeanSonic.Proofs.HadamardKvStickySlot.IdleMultiSelect1084
