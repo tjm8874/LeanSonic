@@ -227,20 +227,24 @@ theorem elastic_can_release_preserves_epoch_and_budget
 def irElasticPoolParamsValidExpr : LeanSonic.Core.LowRustIR.BoolExpr :=
   .and (.lt (.lit 0) (.var "slab_bytes"))
     (.and (.lt (.lit 0) (.var "max_slots"))
-      (.and (.le (.satAdd (.satAdd (.var "v_fixed") (.var "v_slot0")) (.var "v_expert_min")) (.var "v_budget"))
-        (.le (.ceilDiv (.var "v_expert_min") (.var "slab_bytes"))
-          (.div (.satSub (.var "v_budget") (.satAdd (.var "v_fixed") (.var "v_slot0"))) (.var "slab_bytes")))))
+      (.and (.le (.var "v_fixed") (.var "v_budget"))
+        (.and (.le (.var "v_slot0") (.satSub (.var "v_budget") (.var "v_fixed")))
+          (.and (.le (.var "v_expert_min") (.satSub (.satSub (.var "v_budget") (.var "v_fixed")) (.var "v_slot0")))
+            (.le (.ceilDiv (.var "v_expert_min") (.var "slab_bytes"))
+              (.div (.satSub (.satSub (.var "v_budget") (.var "v_fixed")) (.var "v_slot0")) (.var "slab_bytes")))))))
 
 def irElasticCanBorrowExpr : LeanSonic.Core.LowRustIR.BoolExpr :=
   .and (.var "is_reserved_virtual")
     (.and (.lt (.lit 0) (.var "slot_id"))
       (.and (.lt (.var "slot_id") (.var "max_slots"))
         (.and (.le (.var "completed_epoch") (.var "stream_epoch"))
-          (.le (.satAdd (.var "v_expert_min") (.var "b_req")) (.var "avail_bytes")))))
+          (.and (.le (.var "v_expert_min") (.var "avail_bytes"))
+            (.le (.var "b_req") (.satSub (.var "avail_bytes") (.var "v_expert_min")))))))
 
 def irElasticCanExtReserveExpr : LeanSonic.Core.LowRustIR.BoolExpr :=
   .and (.le (.var "current_epoch") (.var "completed_epoch"))
-    (.le (.satAdd (.var "v_expert_min") (.var "b_req")) (.var "avail_bytes"))
+    (.and (.le (.var "v_expert_min") (.var "avail_bytes"))
+      (.le (.var "b_req") (.satSub (.var "avail_bytes") (.var "v_expert_min"))))
 
 def irElasticCanReleaseExpr : LeanSonic.Core.LowRustIR.BoolExpr :=
   .and (.var "is_active_borrowed")
@@ -248,22 +252,174 @@ def irElasticCanReleaseExpr : LeanSonic.Core.LowRustIR.BoolExpr :=
       (.and (.lt (.var "slot_id") (.var "max_slots"))
         (.le (.var "acquired_epoch") (.var "completed_epoch"))))
 
+-- ============================================================================
+-- Issue #1076: Single-Source Lean 4 BPAUSE Transition Machine (Request / Barrier
+-- / Decode Shutdown) + Packed LowRustIR Emitter
+-- ============================================================================
+
+/-- Events processed by `BPauseController` (`#1076`). -/
+inductive BPauseEvent where
+  | request
+  | barrier
+  | setDecodeInactive
+  | setDecodeActive
+  deriving DecidableEq, Repr
+
+/-- Complete logical state of `BPauseController` (`#1076`). -/
+structure BPauseMachineState where
+  state        : BPauseState
+  decodeActive : Bool
+  hasPending   : Bool
+  hasResult    : Bool
+  deriving DecidableEq, Repr
+
+/-- Canonical numeric encoding for `BPauseState` (`0=Running, 1=Pausing, 2=Resizing`). -/
+def bpauseStateCode : BPauseState → Nat
+  | .running  => 0
+  | .pausing  => 1
+  | .resizing => 2
+
+/-- Canonical numeric encoding for `BPauseEvent` (`0=Request, 1=Barrier, 2=Inactive, 3=Active`). -/
+def bpauseEventCode : BPauseEvent → Nat
+  | .request           => 0
+  | .barrier           => 1
+  | .setDecodeInactive => 2
+  | .setDecodeActive   => 3
+
+/-- Single-source `BPauseController` action code (`#1076`):
+    `0=NoOp`, `1=ApplyImmediate`, `2=EnqueueWait`, `3=DrainAndNotify`. -/
+def bpauseActionCode (ev : BPauseEvent) (decodeActive hasPending : Bool) : Nat :=
+  match ev with
+  | .request           => if decodeActive then 2 else 1
+  | .barrier           => if hasPending then 3 else 0
+  | .setDecodeInactive => if hasPending then 3 else 0
+  | .setDecodeActive   => 0
+
+/-- Single-source `BPauseController` state transition (`#1076`):
+    On `setDecodeInactive` (`set_decode_active(false)`), drains any pending request immediately
+    (`Pausing -> Resizing -> Running`, `hasPending'=false`, `hasResult'=true`) so no waiter
+    arriving after the last `decode_step_barrier()` can ever deadlock. -/
+def bpauseStep (s : BPauseMachineState) (ev : BPauseEvent) : BPauseMachineState :=
+  match ev with
+  | .request =>
+    if s.decodeActive then
+      { state := bpauseNext .running, decodeActive := true, hasPending := true, hasResult := false }
+    else
+      { state := bpauseNext (bpauseNext (bpauseNext .running)), decodeActive := false, hasPending := false, hasResult := true }
+  | .barrier =>
+    if s.hasPending then
+      { state := bpauseNext (bpauseNext .pausing), decodeActive := s.decodeActive, hasPending := false, hasResult := true }
+    else
+      s
+  | .setDecodeInactive =>
+    if s.hasPending then
+      { state := bpauseNext (bpauseNext .pausing), decodeActive := false, hasPending := false, hasResult := true }
+    else
+      { s with decodeActive := false }
+  | .setDecodeActive =>
+    { s with decodeActive := true }
+
+/-- Wait-loop predicate (`#1076`): waiter blocks iff `last_result` is still `None`. -/
+def bpauseShouldWait (hasResult : Bool) : Bool := !hasResult
+
+/-- Fast-path atomic lock predicate for `decode_step_barrier` (`#1076`). -/
+def bpauseNeedsBarrierLock (pauseRequested : Bool) : Bool := pauseRequested
+
+/-- Packed transition word: `nextState | (nextActive << 4) | (nextPending << 8) | (nextResult << 12) | (action << 16)`. -/
+def bpausePackOutcome (nextState : Nat) (nextActive nextPending nextResult : Bool) (action : Nat) : Nat :=
+  let m := LeanSonic.Core.HardwareAxioms.u64MaxNat + 1
+  Nat.lor
+    (Nat.lor
+      (Nat.lor
+        (Nat.lor nextState (((if nextActive then 1 else 0) * 2 ^ 4) % m))
+        (((if nextPending then 1 else 0) * 2 ^ 8) % m))
+      (((if nextResult then 1 else 0) * 2 ^ 12) % m))
+    ((action * 2 ^ 16) % m)
+
+/-- Packed `BPauseController` transition specification over numeric state/event codes (`#1076`). -/
+def bpauseStepPackedSpec
+    (stateCode : Nat) (decodeActive hasPending hasResult : Bool) (eventCode : Nat) : Nat :=
+  if eventCode == 0 then
+    if decodeActive then
+      bpausePackOutcome 1 true true false 2
+    else
+      bpausePackOutcome 0 false false true 1
+  else if eventCode == 1 then
+    if hasPending then
+      bpausePackOutcome 0 decodeActive false true 3
+    else
+      bpausePackOutcome stateCode decodeActive false hasResult 0
+  else if eventCode == 2 then
+    if hasPending then
+      bpausePackOutcome 0 false false true 3
+    else
+      bpausePackOutcome stateCode false false hasResult 0
+  else if eventCode == 3 then
+    bpausePackOutcome stateCode true hasPending hasResult 0
+  else
+    bpausePackOutcome stateCode decodeActive hasPending hasResult 0
+
+def irBPauseStepPackedExpr : LeanSonic.Core.LowRustIR.U64Expr :=
+  .letU64 "ns"
+    (.ite (.eq (.var "event_code") (.lit 0))
+      (.ite (.var "decode_active") (.lit 1) (.lit 0))
+      (.ite (.or (.eq (.var "event_code") (.lit 1)) (.eq (.var "event_code") (.lit 2)))
+        (.ite (.var "has_pending") (.lit 0) (.var "state_code"))
+        (.var "state_code")))
+    (.letU64 "na"
+      (.ite (.eq (.var "event_code") (.lit 2))
+        (.lit 0)
+        (.ite (.eq (.var "event_code") (.lit 3))
+          (.lit 1)
+          (.ite (.var "decode_active") (.lit 1) (.lit 0))))
+      (.letU64 "np"
+        (.ite (.eq (.var "event_code") (.lit 0))
+          (.ite (.var "decode_active") (.lit 1) (.lit 0))
+          (.ite (.or (.eq (.var "event_code") (.lit 1)) (.eq (.var "event_code") (.lit 2)))
+            (.lit 0)
+            (.ite (.var "has_pending") (.lit 1) (.lit 0))))
+        (.letU64 "nr"
+          (.ite (.eq (.var "event_code") (.lit 0))
+            (.ite (.var "decode_active") (.lit 0) (.lit 1))
+            (.ite (.or (.eq (.var "event_code") (.lit 1)) (.eq (.var "event_code") (.lit 2)))
+              (.ite (.var "has_pending") (.lit 1) (.ite (.var "has_result") (.lit 1) (.lit 0)))
+              (.ite (.var "has_result") (.lit 1) (.lit 0))))
+          (.letU64 "act"
+            (.ite (.eq (.var "event_code") (.lit 0))
+              (.ite (.var "decode_active") (.lit 2) (.lit 1))
+              (.ite (.or (.eq (.var "event_code") (.lit 1)) (.eq (.var "event_code") (.lit 2)))
+                (.ite (.var "has_pending") (.lit 3) (.lit 0))
+                (.lit 0)))
+            (.bitOr
+              (.bitOr
+                (.bitOr
+                  (.bitOr (.var "ns") (.shl (.var "na") 4))
+                  (.shl (.var "np") 8))
+                (.shl (.var "nr") 12))
+              (.shl (.var "act") 16))))))
+
+def irBPauseShouldWaitExpr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .not (.var "has_result")
+
+def irBPauseNeedsBarrierLockExpr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .var "pause_requested"
+
 def elasticSlotBorrow1056Fns : List LeanSonic.Core.LowRustIR.FnDecl :=
   [ { name := "elastic_pool_params_valid_ir"
-      doc := "SSOT #1056 pool construction validator for ElasticSlotPool::new."
+      doc := "SSOT #1056/#1077 overflow-free pool construction validator for ElasticSlotPool::new."
       params :=
         [ ("v_budget", .u64), ("v_fixed", .u64), ("v_slot0", .u64)
         , ("v_expert_min", .u64), ("slab_bytes", .u64), ("max_slots", .u64) ]
       body := .retBool irElasticPoolParamsValidExpr }
   , { name := "elastic_can_borrow_ir"
-      doc := "SSOT #1056 borrow admission guard enforcing slot range, ReservedVirtual, stream epoch, and v_expert_min floor."
+      doc := "SSOT #1056/#1077 overflow-free borrow admission guard enforcing slot range, ReservedVirtual, stream epoch, and v_expert_min floor."
       params :=
         [ ("slot_id", .u64), ("max_slots", .u64), ("avail_bytes", .u64)
         , ("v_expert_min", .u64), ("b_req", .u64), ("stream_epoch", .u64)
         , ("completed_epoch", .u64), ("is_reserved_virtual", .bool) ]
       body := .retBool irElasticCanBorrowExpr }
   , { name := "elastic_can_ext_reserve_ir"
-      doc := "SSOT #1056 external reservation admission guard enforcing epoch barrier and v_expert_min floor."
+      doc := "SSOT #1056/#1077 overflow-free external reservation admission guard enforcing epoch barrier and v_expert_min floor."
       params :=
         [ ("avail_bytes", .u64), ("v_expert_min", .u64), ("b_req", .u64)
         , ("completed_epoch", .u64), ("current_epoch", .u64) ]
@@ -274,12 +430,27 @@ def elasticSlotBorrow1056Fns : List LeanSonic.Core.LowRustIR.FnDecl :=
         [ ("slot_id", .u64), ("max_slots", .u64)
         , ("completed_epoch", .u64), ("acquired_epoch", .u64)
         , ("is_active_borrowed", .bool) ]
-      body := .retBool irElasticCanReleaseExpr } ]
+      body := .retBool irElasticCanReleaseExpr }
+  , { name := "bpause_step_packed_ir"
+      doc := "SSOT #1076 BPAUSE transition & action encoder (request/barrier/shutdown drain) returning packed next state and action code."
+      params :=
+        [ ("state_code", .u64), ("decode_active", .bool)
+        , ("has_pending", .bool), ("has_result", .bool)
+        , ("event_code", .u64) ]
+      body := .retU64 irBPauseStepPackedExpr }
+  , { name := "bpause_should_wait_ir"
+      doc := "SSOT #1076 BPAUSE condvar wait-loop guard (blocks iff last_result is None)."
+      params := [ ("has_result", .bool) ]
+      body := .retBool irBPauseShouldWaitExpr }
+  , { name := "bpause_needs_barrier_lock_ir"
+      doc := "SSOT #1076 BPAUSE decode_step_barrier fast-path atomic check."
+      params := [ ("pause_requested", .bool) ]
+      body := .retBool irBPauseNeedsBarrierLockExpr } ]
 
-/-- Universal LowRustIR equivalence for `elastic_pool_params_valid_ir` (`#1056`). -/
+/-- Unconditional LowRustIR equivalence for `elastic_pool_params_valid_ir` (`#1056`, `#1077`):
+    holds for ALL `Nat` (including `u64::MAX` overflow boundaries) with ZERO `hNoOv` precondition! -/
 theorem ir_elastic_pool_params_valid_exact
-    (vBudget vFixed vSlot0 vExpertMin slabBytes maxSlots : Nat)
-    (hNoOv : vFixed + vSlot0 + vExpertMin ≤ LeanSonic.Core.HardwareAxioms.u64MaxNat) :
+    (vBudget vFixed vSlot0 vExpertMin slabBytes maxSlots : Nat) :
     let env : LeanSonic.Core.LowRustIR.Env :=
       { u64Val := fun s =>
           match s with
@@ -290,10 +461,23 @@ theorem ir_elastic_pool_params_valid_exact
     LeanSonic.Core.LowRustIR.evalBool env irElasticPoolParamsValidExpr =
       elasticPoolParamsValid vBudget vFixed vSlot0 vExpertMin slabBytes maxSlots := by
   have hMin0 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 0 = 0 := by decide
-  have hBase : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat (vFixed + vSlot0) = vFixed + vSlot0 :=
-    Nat.min_eq_right (by omega)
-  have hTot : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat (vFixed + vSlot0 + vExpertMin) =
-      vFixed + vSlot0 + vExpertMin := Nat.min_eq_right hNoOv
+  have hSub : vBudget - vFixed - vSlot0 = vBudget - (vFixed + vSlot0) := by omega
+  have hCond :
+      (decide (vFixed ≤ vBudget) &&
+        (decide (vSlot0 ≤ vBudget - vFixed) &&
+          decide (vExpertMin ≤ vBudget - vFixed - vSlot0))) =
+      decide (vFixed + vSlot0 + vExpertMin ≤ vBudget) := by
+    by_cases h : vFixed + vSlot0 + vExpertMin ≤ vBudget
+    · have h1 : vFixed ≤ vBudget := by omega
+      have h2 : vSlot0 ≤ vBudget - vFixed := by omega
+      have h3 : vExpertMin ≤ vBudget - vFixed - vSlot0 := by omega
+      simp [h, h1, h2, h3]
+    · by_cases h1 : vFixed ≤ vBudget
+      · by_cases h2 : vSlot0 ≤ vBudget - vFixed
+        · have h3 : ¬ vExpertMin ≤ vBudget - vFixed - vSlot0 := by omega
+          simp [h, h1, h2, h3]
+        · simp [h, h1, h2]
+      · simp [h, h1]
   by_cases hSlab : slabBytes = 0
   · subst hSlab
     simp [irElasticPoolParamsValidExpr, elasticPoolParamsValid,
@@ -301,14 +485,22 @@ theorem ir_elastic_pool_params_valid_exact
   · have hBeq : (slabBytes == 0) = false := beq_false_of_ne hSlab
     unfold irElasticPoolParamsValidExpr elasticPoolParamsValid
     simp only [LeanSonic.Core.LowRustIR.evalBool, LeanSonic.Core.LowRustIR.evalU64,
-      LeanSonic.Core.HardwareAxioms.satAdd64, hMin0, hBase, hTot, hBeq,
-      Bool.false_eq_true, ↓reduceIte, Bool.and_assoc]
+      hMin0, hBeq, Bool.false_eq_true, ↓reduceIte, Bool.and_assoc]
+    rw [hSub, ← Bool.and_assoc (decide (vFixed ≤ vBudget)),
+        ← Bool.and_assoc (decide (vFixed ≤ vBudget) && decide (vSlot0 ≤ vBudget - vFixed))]
+    have hAssoc :
+        ((decide (vFixed ≤ vBudget) && decide (vSlot0 ≤ vBudget - vFixed)) &&
+          decide (vExpertMin ≤ vBudget - (vFixed + vSlot0))) =
+        decide (vFixed + vSlot0 + vExpertMin ≤ vBudget) := by
+      rw [Bool.and_assoc, ← hSub]
+      exact hCond
+    rw [hAssoc]
 
-/-- Universal LowRustIR equivalence for `elastic_can_borrow_ir` (`#1056`). -/
+/-- Unconditional LowRustIR equivalence for `elastic_can_borrow_ir` (`#1056`, `#1077`):
+    holds for ALL `Nat` (including `u64::MAX` overflow boundaries) with ZERO `hNoOv` precondition! -/
 theorem ir_elastic_can_borrow_exact
     (slotId maxSlots availBytes vExpertMin bReq streamEpoch completedEpoch : Nat)
-    (isReservedVirtual : Bool)
-    (hNoOv : vExpertMin + bReq ≤ LeanSonic.Core.HardwareAxioms.u64MaxNat) :
+    (isReservedVirtual : Bool) :
     let env : LeanSonic.Core.LowRustIR.Env :=
       { u64Val := fun s =>
           match s with
@@ -321,16 +513,25 @@ theorem ir_elastic_can_borrow_exact
     LeanSonic.Core.LowRustIR.evalBool env irElasticCanBorrowExpr =
       elasticCanBorrow slotId maxSlots availBytes vExpertMin bReq streamEpoch completedEpoch isReservedVirtual := by
   have hMin0 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 0 = 0 := by decide
-  have hAdd : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat (vExpertMin + bReq) = vExpertMin + bReq :=
-    Nat.min_eq_right hNoOv
+  have hFloor :
+      (decide (vExpertMin ≤ availBytes) && decide (bReq ≤ availBytes - vExpertMin)) =
+      decide (vExpertMin + bReq ≤ availBytes) := by
+    by_cases h : vExpertMin + bReq ≤ availBytes
+    · have h1 : vExpertMin ≤ availBytes := by omega
+      have h2 : bReq ≤ availBytes - vExpertMin := by omega
+      simp [h, h1, h2]
+    · by_cases h1 : vExpertMin ≤ availBytes
+      · have h2 : ¬ bReq ≤ availBytes - vExpertMin := by omega
+        simp [h, h1, h2]
+      · simp [h, h1]
   unfold irElasticCanBorrowExpr elasticCanBorrow
   simp only [LeanSonic.Core.LowRustIR.evalBool, LeanSonic.Core.LowRustIR.evalU64,
-    LeanSonic.Core.HardwareAxioms.satAdd64, hMin0, hAdd, Bool.and_assoc]
+    hMin0, hFloor, Bool.and_assoc]
 
-/-- Universal LowRustIR equivalence for `elastic_can_ext_reserve_ir` (`#1056`). -/
+/-- Unconditional LowRustIR equivalence for `elastic_can_ext_reserve_ir` (`#1056`, `#1077`):
+    holds for ALL `Nat` (including `u64::MAX` overflow boundaries) with ZERO `hNoOv` precondition! -/
 theorem ir_elastic_can_ext_reserve_exact
-    (availBytes vExpertMin bReq completedEpoch currentEpoch : Nat)
-    (hNoOv : vExpertMin + bReq ≤ LeanSonic.Core.HardwareAxioms.u64MaxNat) :
+    (availBytes vExpertMin bReq completedEpoch currentEpoch : Nat) :
     let env : LeanSonic.Core.LowRustIR.Env :=
       { u64Val := fun s =>
           match s with
@@ -339,11 +540,19 @@ theorem ir_elastic_can_ext_reserve_exact
         boolVal := fun _ => false }
     LeanSonic.Core.LowRustIR.evalBool env irElasticCanExtReserveExpr =
       elasticCanExtReserve availBytes vExpertMin bReq completedEpoch currentEpoch := by
-  have hAdd : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat (vExpertMin + bReq) = vExpertMin + bReq :=
-    Nat.min_eq_right hNoOv
+  have hFloor :
+      (decide (vExpertMin ≤ availBytes) && decide (bReq ≤ availBytes - vExpertMin)) =
+      decide (vExpertMin + bReq ≤ availBytes) := by
+    by_cases h : vExpertMin + bReq ≤ availBytes
+    · have h1 : vExpertMin ≤ availBytes := by omega
+      have h2 : bReq ≤ availBytes - vExpertMin := by omega
+      simp [h, h1, h2]
+    · by_cases h1 : vExpertMin ≤ availBytes
+      · have h2 : ¬ bReq ≤ availBytes - vExpertMin := by omega
+        simp [h, h1, h2]
+      · simp [h, h1]
   unfold irElasticCanExtReserveExpr elasticCanExtReserve
-  simp only [LeanSonic.Core.LowRustIR.evalBool, LeanSonic.Core.LowRustIR.evalU64,
-    LeanSonic.Core.HardwareAxioms.satAdd64, hAdd]
+  simp only [LeanSonic.Core.LowRustIR.evalBool, LeanSonic.Core.LowRustIR.evalU64, hFloor]
 
 /-- Universal LowRustIR equivalence for `elastic_can_release_ir` (`#1056`). -/
 theorem ir_elastic_can_release_exact
@@ -362,5 +571,133 @@ theorem ir_elastic_can_release_exact
   have hMin0 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 0 = 0 := by decide
   unfold irElasticCanReleaseExpr elasticCanRelease
   simp only [LeanSonic.Core.LowRustIR.evalBool, LeanSonic.Core.LowRustIR.evalU64, hMin0, Bool.and_assoc]
+
+/-- Concrete `#1077` `u64::MAX` boundary theorem: both `M = u64::MAX` and `M - 1` reject
+    floor-breaching borrow/external-reserve and overflowing constructor inputs, while `b_req = M - 1`
+    with `avail = M, v_expert_min = 1` leaves exact floor `1` and succeeds. -/
+theorem elastic_u64_max_boundary_rejects_overflow_1077 :
+    let m := LeanSonic.Core.HardwareAxioms.u64MaxNat
+    let m1 := 18446744073709551614
+    elasticPoolParamsValid m m 1 0 1 2 = false ∧
+    elasticCanBorrow 1 2 m 1 m 1 0 true = false ∧
+    elasticCanBorrow 1 2 m1 1 m1 1 0 true = false ∧
+    elasticCanBorrow 1 2 m 1 m1 1 0 true = true ∧
+    elasticCanExtReserve m 1 m 1 0 = false ∧
+    elasticCanExtReserve m1 1 m1 1 0 = false ∧
+    elasticCanExtReserve m 1 m1 1 0 = true := by
+  decide
+
+/-- Issue `#1076`: Decode shutdown (`setDecodeInactive`) drains any pending resize request
+    exactly once (`state = running`, `hasPending = false`, `hasResult = true`, `bpauseShouldWait = false`),
+    and any subsequent barrier or duplicate shutdown is a strict no-op (`action = 0`). -/
+theorem bpause_shutdown_drains_pending_exactly_once_1076 :
+    let s0 : BPauseMachineState :=
+      { state := .pausing, decodeActive := true, hasPending := true, hasResult := false }
+    let s1 := bpauseStep s0 .setDecodeInactive
+    s1 = { state := .running, decodeActive := false, hasPending := false, hasResult := true } ∧
+    bpauseActionCode .setDecodeInactive s0.decodeActive s0.hasPending = 3 ∧
+    bpauseShouldWait s1.hasResult = false ∧
+    bpauseStep s1 .barrier = s1 ∧
+    bpauseStep s1 .setDecodeInactive = s1 ∧
+    bpauseActionCode .barrier s1.decodeActive s1.hasPending = 0 ∧
+    bpauseActionCode .setDecodeInactive s1.decodeActive s1.hasPending = 0 := by
+  decide
+
+/-- Issue `#1076`: Post-shutdown requests (`decodeActive = false`) and active request+barrier
+    cycles both complete deterministically with `state = running`, `hasPending = false`,
+    `hasResult = true` and `bpauseShouldWait = false`. -/
+theorem bpause_post_shutdown_and_barrier_complete_1076 :
+    let idle : BPauseMachineState :=
+      { state := .running, decodeActive := false, hasPending := false, hasResult := false }
+    let afterIdle := bpauseStep idle .request
+    let active : BPauseMachineState :=
+      { state := .running, decodeActive := true, hasPending := false, hasResult := false }
+    let pending := bpauseStep active .request
+    let afterBarrier := bpauseStep pending .barrier
+    afterIdle = { state := .running, decodeActive := false, hasPending := false, hasResult := true } ∧
+    bpauseActionCode .request idle.decodeActive idle.hasPending = 1 ∧
+    pending = { state := .pausing, decodeActive := true, hasPending := true, hasResult := false } ∧
+    bpauseShouldWait pending.hasResult = true ∧
+    afterBarrier = { state := .running, decodeActive := true, hasPending := false, hasResult := true } ∧
+    bpauseShouldWait afterBarrier.hasResult = false := by
+  decide
+
+/-- Universal LowRustIR equivalence for `bpause_step_packed_ir` (`#1076`). -/
+theorem ir_bpause_step_packed_exact_1076
+    (stateCode : Nat) (decodeActive hasPending hasResult : Bool) (eventCode : Nat) :
+    let env : LeanSonic.Core.LowRustIR.Env :=
+      { u64Val := fun s =>
+          match s with
+          | "state_code" => stateCode | "event_code" => eventCode | _ => 0
+        boolVal := fun s =>
+          match s with
+          | "decode_active" => decodeActive
+          | "has_pending" => hasPending
+          | "has_result" => hasResult
+          | _ => false }
+    LeanSonic.Core.LowRustIR.evalU64 env irBPauseStepPackedExpr =
+      bpauseStepPackedSpec stateCode decodeActive hasPending hasResult eventCode := by
+  have hL0 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 0 = 0 := by decide
+  have hL1 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 1 = 1 := by decide
+  have hL2 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 2 = 2 := by decide
+  have hL3 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 3 = 3 := by decide
+  by_cases h0 : eventCode = 0
+  · subst h0
+    cases decodeActive <;> cases hasPending <;> cases hasResult <;>
+      simp [irBPauseStepPackedExpr, bpauseStepPackedSpec, bpausePackOutcome,
+        LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool,
+        LeanSonic.Core.LowRustIR.Env.bindU64, hL0, hL1, hL2, hL3]
+  · by_cases h1 : eventCode = 1
+    · subst h1
+      cases decodeActive <;> cases hasPending <;> cases hasResult <;>
+        simp [irBPauseStepPackedExpr, bpauseStepPackedSpec, bpausePackOutcome,
+          LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool,
+          LeanSonic.Core.LowRustIR.Env.bindU64, hL0, hL1, hL2, hL3]
+    · by_cases h2 : eventCode = 2
+      · subst h2
+        cases decodeActive <;> cases hasPending <;> cases hasResult <;>
+          simp [irBPauseStepPackedExpr, bpauseStepPackedSpec, bpausePackOutcome,
+            LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool,
+            LeanSonic.Core.LowRustIR.Env.bindU64, hL0, hL1, hL2, hL3]
+      · by_cases h3 : eventCode = 3
+        · subst h3
+          cases decodeActive <;> cases hasPending <;> cases hasResult <;>
+            simp [irBPauseStepPackedExpr, bpauseStepPackedSpec, bpausePackOutcome,
+              LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool,
+              LeanSonic.Core.LowRustIR.Env.bindU64, hL0, hL1, hL2, hL3]
+        · have hb0 : (eventCode == 0) = false := beq_false_of_ne h0
+          have hb1 : (eventCode == 1) = false := beq_false_of_ne h1
+          have hb2 : (eventCode == 2) = false := beq_false_of_ne h2
+          have hb3 : (eventCode == 3) = false := beq_false_of_ne h3
+          cases decodeActive <;> cases hasPending <;> cases hasResult <;>
+            simp [irBPauseStepPackedExpr, bpauseStepPackedSpec, bpausePackOutcome,
+              LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool,
+              LeanSonic.Core.LowRustIR.Env.bindU64, hL0, hL1, hL2, hL3,
+              h0, h1, h2, h3, hb0, hb1, hb2, hb3]
+
+/-- Universal LowRustIR equivalence for `bpause_should_wait_ir` and `bpause_needs_barrier_lock_ir` (`#1076`). -/
+theorem ir_bpause_wait_and_lock_guards_exact_1076
+    (hasResult pauseRequested : Bool) :
+    let env : LeanSonic.Core.LowRustIR.Env :=
+      { u64Val := fun _ => 0
+        boolVal := fun s =>
+          match s with
+          | "has_result" => hasResult
+          | "pause_requested" => pauseRequested
+          | _ => false }
+    LeanSonic.Core.LowRustIR.evalBool env irBPauseShouldWaitExpr = bpauseShouldWait hasResult ∧
+    LeanSonic.Core.LowRustIR.evalBool env irBPauseNeedsBarrierLockExpr = bpauseNeedsBarrierLock pauseRequested := by
+  cases hasResult <;> cases pauseRequested <;> decide
+
+/-- Exact correspondence between `bpauseStep` and `bpauseStepPackedSpec` for all states and events (`#1076`). -/
+theorem bpause_step_matches_packed_spec_1076
+    (st : BPauseState) (decodeActive hasPending hasResult : Bool) (ev : BPauseEvent) :
+    let s : BPauseMachineState :=
+      { state := st, decodeActive := decodeActive, hasPending := hasPending, hasResult := hasResult }
+    let s' := bpauseStep s ev
+    bpauseStepPackedSpec (bpauseStateCode st) decodeActive hasPending hasResult (bpauseEventCode ev) =
+      bpausePackOutcome (bpauseStateCode s'.state) s'.decodeActive s'.hasPending s'.hasResult
+        (bpauseActionCode ev decodeActive hasPending) := by
+  cases st <;> cases decodeActive <;> cases hasPending <;> cases hasResult <;> cases ev <;> decide
 
 end LeanSonic.Proofs

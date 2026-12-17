@@ -1233,28 +1233,28 @@ pub const fn should_swap_bimodal_leader_1075_ir(batch_len: u64, free_slots: u64,
     (is_exact_fp32 && (all_cold_idle && (old_head_is_shallow && (all_deep_ok && (((4u64) <= (batch_len)) && (((batch_len) <= (16u64)) && (((batch_len) <= (free_slots)) && (((0u64) < (min_gap)) && (((512u64) <= (k1_old)) && (((k1_new) == (k1_old)) && ((((k1_new).saturating_add(min_gap)) <= (k2_new)) && (((deep_count).saturating_add(2u64)) == (batch_len)))))))))))))
 }
 
-/// SSOT #1056 pool construction validator for ElasticSlotPool::new.
+/// SSOT #1056/#1077 overflow-free pool construction validator for ElasticSlotPool::new.
 #[inline]
 #[rustfmt::skip]
 #[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
 pub const fn elastic_pool_params_valid_ir(v_budget: u64, v_fixed: u64, v_slot0: u64, v_expert_min: u64, slab_bytes: u64, max_slots: u64) -> bool {
-    (((0u64) < (slab_bytes)) && (((0u64) < (max_slots)) && (((((v_fixed).saturating_add(v_slot0)).saturating_add(v_expert_min)) <= (v_budget)) && ((({ let _d = slab_bytes; if _d == 0u64 { 0u64 } else { (v_expert_min).div_ceil(_d) } })) <= ((match ((v_budget).saturating_sub((v_fixed).saturating_add(v_slot0))).checked_div(slab_bytes) { Some(v) => v, None => 0u64 }))))))
+    (((0u64) < (slab_bytes)) && (((0u64) < (max_slots)) && (((v_fixed) <= (v_budget)) && (((v_slot0) <= ((v_budget).saturating_sub(v_fixed))) && (((v_expert_min) <= (((v_budget).saturating_sub(v_fixed)).saturating_sub(v_slot0))) && ((({ let _d = slab_bytes; if _d == 0u64 { 0u64 } else { (v_expert_min).div_ceil(_d) } })) <= ((match (((v_budget).saturating_sub(v_fixed)).saturating_sub(v_slot0)).checked_div(slab_bytes) { Some(v) => v, None => 0u64 }))))))))
 }
 
-/// SSOT #1056 borrow admission guard enforcing slot range, ReservedVirtual, stream epoch, and v_expert_min floor.
+/// SSOT #1056/#1077 overflow-free borrow admission guard enforcing slot range, ReservedVirtual, stream epoch, and v_expert_min floor.
 #[inline]
 #[rustfmt::skip]
 #[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
 pub const fn elastic_can_borrow_ir(slot_id: u64, max_slots: u64, avail_bytes: u64, v_expert_min: u64, b_req: u64, stream_epoch: u64, completed_epoch: u64, is_reserved_virtual: bool) -> bool {
-    (is_reserved_virtual && (((0u64) < (slot_id)) && (((slot_id) < (max_slots)) && (((completed_epoch) <= (stream_epoch)) && (((v_expert_min).saturating_add(b_req)) <= (avail_bytes))))))
+    (is_reserved_virtual && (((0u64) < (slot_id)) && (((slot_id) < (max_slots)) && (((completed_epoch) <= (stream_epoch)) && (((v_expert_min) <= (avail_bytes)) && ((b_req) <= ((avail_bytes).saturating_sub(v_expert_min))))))))
 }
 
-/// SSOT #1056 external reservation admission guard enforcing epoch barrier and v_expert_min floor.
+/// SSOT #1056/#1077 overflow-free external reservation admission guard enforcing epoch barrier and v_expert_min floor.
 #[inline]
 #[rustfmt::skip]
 #[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
 pub const fn elastic_can_ext_reserve_ir(avail_bytes: u64, v_expert_min: u64, b_req: u64, completed_epoch: u64, current_epoch: u64) -> bool {
-    (((current_epoch) <= (completed_epoch)) && (((v_expert_min).saturating_add(b_req)) <= (avail_bytes)))
+    (((current_epoch) <= (completed_epoch)) && (((v_expert_min) <= (avail_bytes)) && ((b_req) <= ((avail_bytes).saturating_sub(v_expert_min)))))
 }
 
 /// SSOT #1056 slot release guard enforcing slot range, ActiveBorrowed, and completed_epoch >= acquired_epoch.
@@ -1263,6 +1263,30 @@ pub const fn elastic_can_ext_reserve_ir(avail_bytes: u64, v_expert_min: u64, b_r
 #[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
 pub const fn elastic_can_release_ir(slot_id: u64, max_slots: u64, completed_epoch: u64, acquired_epoch: u64, is_active_borrowed: bool) -> bool {
     (is_active_borrowed && (((0u64) < (slot_id)) && (((slot_id) < (max_slots)) && ((acquired_epoch) <= (completed_epoch)))))
+}
+
+/// SSOT #1076 BPAUSE transition & action encoder (request/barrier/shutdown drain) returning packed next state and action code.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn bpause_step_packed_ir(state_code: u64, decode_active: bool, has_pending: bool, has_result: bool, event_code: u64) -> u64 {
+    ({ let ns: u64 = (if ((event_code) == (0u64)) { (if decode_active { 1u64 } else { 0u64 }) } else { (if (((event_code) == (1u64)) || ((event_code) == (2u64))) { (if has_pending { 0u64 } else { state_code }) } else { state_code }) }); ({ let na: u64 = (if ((event_code) == (2u64)) { 0u64 } else { (if ((event_code) == (3u64)) { 1u64 } else { (if decode_active { 1u64 } else { 0u64 }) }) }); ({ let np: u64 = (if ((event_code) == (0u64)) { (if decode_active { 1u64 } else { 0u64 }) } else { (if (((event_code) == (1u64)) || ((event_code) == (2u64))) { 0u64 } else { (if has_pending { 1u64 } else { 0u64 }) }) }); ({ let nr: u64 = (if ((event_code) == (0u64)) { (if decode_active { 0u64 } else { 1u64 }) } else { (if (((event_code) == (1u64)) || ((event_code) == (2u64))) { (if has_pending { 1u64 } else { (if has_result { 1u64 } else { 0u64 }) }) } else { (if has_result { 1u64 } else { 0u64 }) }) }); ({ let act: u64 = (if ((event_code) == (0u64)) { (if decode_active { 2u64 } else { 1u64 }) } else { (if (((event_code) == (1u64)) || ((event_code) == (2u64))) { (if has_pending { 3u64 } else { 0u64 }) } else { 0u64 }) }); ((((((((ns) | (((na) << 4u32)))) | (((np) << 8u32)))) | (((nr) << 12u32)))) | (((act) << 16u32))) }) }) }) }) })
+}
+
+/// SSOT #1076 BPAUSE condvar wait-loop guard (blocks iff last_result is None).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn bpause_should_wait_ir(has_result: bool) -> bool {
+    (!(has_result))
+}
+
+/// SSOT #1076 BPAUSE decode_step_barrier fast-path atomic check.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn bpause_needs_barrier_lock_ir(pause_requested: bool) -> bool {
+    pause_requested
 }
 
 /// SSOT #1056 PCTree branch_tau_pct clamp to [10, 95].

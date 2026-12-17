@@ -20,6 +20,7 @@
 //! No code was copied. See `CREDITS.md`.
 
 use crate::generated_low_ir::{
+    bpause_needs_barrier_lock_ir, bpause_should_wait_ir, bpause_step_packed_ir,
     elastic_can_borrow_ir, elastic_can_ext_reserve_ir, elastic_can_release_ir,
     elastic_pool_params_valid_ir,
 };
@@ -106,15 +107,6 @@ impl ElasticSlotPool {
         slab_bytes: usize,
         max_slots: usize,
     ) -> Result<Self, String> {
-        if slab_bytes == 0 || max_slots == 0 {
-            return Err("slab_bytes and max_slots must be > 0".into());
-        }
-        let base = v_fixed.saturating_add(v_slot0);
-        if base.saturating_add(v_expert_min) > v_budget {
-            return Err("v_fixed + v_slot0 + v_expert_min exceeds v_budget".into());
-        }
-        let pool_bytes = v_budget - base;
-        let num_slabs = pool_bytes / slab_bytes;
         if !elastic_pool_params_valid_ir(
             v_budget as u64,
             v_fixed as u64,
@@ -123,8 +115,13 @@ impl ElasticSlotPool {
             slab_bytes as u64,
             max_slots as u64,
         ) {
-            return Err("pool slab count below v_expert_min floor".into());
+            return Err(
+                "invalid ElasticSlotPool parameters: non-positive slab/slots, budget overflow, or slab count below v_expert_min floor"
+                    .into(),
+            );
         }
+        let pool_bytes = v_budget - v_fixed - v_slot0;
+        let num_slabs = pool_bytes / slab_bytes;
 
         let mut slots = Vec::with_capacity(max_slots);
         slots.push(VirtualSlotState::PermanentResident);
@@ -247,9 +244,23 @@ impl ElasticSlotPool {
         if stream_epoch < self.completed_stream_epoch {
             return Err("stream_epoch precedes completed barrier".into());
         }
-        let needed = kv_slabs.saturating_add(rec_slabs);
-        let b_req = needed.saturating_mul(self.slab_bytes);
         let avail_bytes = self.v_expert_available();
+        let Some(needed) = kv_slabs.checked_add(rec_slabs) else {
+            self.total_queued += 1;
+            let borrowable = avail_bytes.saturating_sub(self.v_expert_min) / self.slab_bytes;
+            return Ok(AcquireOutcome::QueuedFloorReached {
+                available_borrowable_slabs: borrowable,
+                requested_slabs: usize::MAX,
+            });
+        };
+        let Some(b_req) = needed.checked_mul(self.slab_bytes) else {
+            self.total_queued += 1;
+            let borrowable = avail_bytes.saturating_sub(self.v_expert_min) / self.slab_bytes;
+            return Ok(AcquireOutcome::QueuedFloorReached {
+                available_borrowable_slabs: borrowable,
+                requested_slabs: needed,
+            });
+        };
         if !elastic_can_borrow_ir(
             slot_id as u64,
             self.max_slots as u64,
@@ -406,8 +417,13 @@ impl ElasticSlotPool {
 
         if target_slabs > current_ext_slabs {
             let delta = target_slabs - current_ext_slabs;
-            let b_req = delta.saturating_mul(self.slab_bytes);
             let avail = self.v_expert_available();
+            let Some(b_req) = delta.checked_mul(self.slab_bytes) else {
+                let max_extra_mib = avail.saturating_sub(self.v_expert_min) / (1024 * 1024);
+                return Err(format!(
+                    "requested external reserve overflows byte budget (max additional: {max_extra_mib} MiB)"
+                ));
+            };
             if !elastic_can_ext_reserve_ir(
                 avail as u64,
                 self.v_expert_min as u64,
@@ -548,13 +564,22 @@ struct BPauseInner {
     pool: ElasticSlotPool,
 }
 
+#[inline]
+const fn bpause_state_code(st: BPauseState) -> u64 {
+    match st {
+        BPauseState::Running => 0,
+        BPauseState::Pausing => 1,
+        BPauseState::Resizing => 2,
+    }
+}
+
 impl BPauseController {
     pub fn new(pool: ElasticSlotPool) -> Self {
         let expert_cache_mib = pool.v_expert_available() / (1024 * 1024);
         Self {
             pause_requested: std::sync::atomic::AtomicBool::new(false),
             inner: std::sync::Mutex::new(BPauseInner {
-                state: BPauseState::Running,
+                state: BPauseState::Resizing.next(),
                 decode_active: false,
                 pending_reserve_mib: None,
                 last_result: None,
@@ -568,10 +593,56 @@ impl BPauseController {
         }
     }
 
+    fn apply_resize_locked(
+        g: &mut BPauseInner,
+        target_mib: usize,
+        t0: std::time::Instant,
+    ) -> Result<VramResizeReceipt, String> {
+        g.state = BPauseState::Pausing.next();
+        g.epoch += 1;
+        let ep = g.epoch;
+        let res = g
+            .pool
+            .set_external_reserve_bytes(target_mib.saturating_mul(1024 * 1024), ep)
+            .map(|(res_b, exp_b)| {
+                g.reserved_mib = res_b / (1024 * 1024);
+                g.expert_cache_mib = exp_b / (1024 * 1024);
+                g.resize_count += 1;
+                VramResizeReceipt {
+                    reserved_mib: g.reserved_mib,
+                    expert_cache_mib: g.expert_cache_mib,
+                    pause_latency_us: t0.elapsed().as_micros() as u64,
+                    resize_count: g.resize_count,
+                }
+            });
+        g.state = g.state.next();
+        res
+    }
+
     /// Mark whether a decode loop is currently actively executing token steps.
+    /// Issue `#1076`: Driven by Lean 4 SSOT `bpause_step_packed_ir` — when transitioning to
+    /// `active = false`, any accepted pending resize request is drained and completed exactly once
+    /// before waking waiters so requests arriving after the final `decode_step_barrier()` never hang.
     pub fn set_decode_active(&self, active: bool) {
         let mut g = self.inner.lock().unwrap();
-        g.decode_active = active;
+        let ev = if active { 3u64 } else { 2u64 };
+        let packed = bpause_step_packed_ir(
+            bpause_state_code(g.state),
+            g.decode_active,
+            g.pending_reserve_mib.is_some(),
+            g.last_result.is_some(),
+            ev,
+        );
+        let action = (packed >> 16) & 0xF;
+        g.decode_active = ((packed >> 4) & 1) != 0;
+        if action == 3 {
+            if let Some(target_mib) = g.pending_reserve_mib.take() {
+                let res = Self::apply_resize_locked(&mut g, target_mib, std::time::Instant::now());
+                g.last_result = Some(res);
+                self.pause_requested
+                    .store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
         self.cv.notify_all();
     }
 
@@ -582,77 +653,61 @@ impl BPauseController {
     }
 
     /// Fast-path atomic check called at every token / speculative verify boundary (`~1 ns` when
-    /// idle). If a resize was requested, transitions `Running -> Pausing -> Resizing -> Running`
+    /// idle). Driven by Lean 4 SSOT `bpause_needs_barrier_lock_ir` + `bpause_step_packed_ir`:
+    /// if a resize was requested, transitions `Running -> Pausing -> Resizing -> Running`
     /// atomically without disturbing SSE connections, KV cache, or GDN/Conv recurrent state.
     #[inline]
     pub fn decode_step_barrier(&self) {
-        if !self
-            .pause_requested
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
+        if !bpause_needs_barrier_lock_ir(
+            self.pause_requested
+                .load(std::sync::atomic::Ordering::Acquire),
+        ) {
             return;
         }
         let mut g = self.inner.lock().unwrap();
-        if let Some(target_mib) = g.pending_reserve_mib.take() {
-            let t0 = std::time::Instant::now();
-            g.state = BPauseState::Resizing;
-            g.epoch += 1;
-            let ep = g.epoch;
-            let res = g
-                .pool
-                .set_external_reserve_bytes(target_mib.saturating_mul(1024 * 1024), ep)
-                .map(|(res_b, exp_b)| {
-                    g.reserved_mib = res_b / (1024 * 1024);
-                    g.expert_cache_mib = exp_b / (1024 * 1024);
-                    g.resize_count += 1;
-                    VramResizeReceipt {
-                        reserved_mib: g.reserved_mib,
-                        expert_cache_mib: g.expert_cache_mib,
-                        pause_latency_us: t0.elapsed().as_micros() as u64,
-                        resize_count: g.resize_count,
-                    }
-                });
-            g.last_result = Some(res);
-            g.state = BPauseState::Running;
-            self.pause_requested
-                .store(false, std::sync::atomic::Ordering::Release);
-            self.cv.notify_all();
+        let packed = bpause_step_packed_ir(
+            bpause_state_code(g.state),
+            g.decode_active,
+            g.pending_reserve_mib.is_some(),
+            g.last_result.is_some(),
+            1,
+        );
+        let action = (packed >> 16) & 0xF;
+        if action == 3 {
+            if let Some(target_mib) = g.pending_reserve_mib.take() {
+                let res = Self::apply_resize_locked(&mut g, target_mib, std::time::Instant::now());
+                g.last_result = Some(res);
+                self.pause_requested
+                    .store(false, std::sync::atomic::Ordering::Release);
+                self.cv.notify_all();
+            }
         }
     }
 
     /// Request cooperative external VRAM reservation (`reserve_mib`, `0` to release).
-    /// When a decode loop is active, triggers `BPAUSE` and waits for the next token boundary;
-    /// when idle, applies immediately.
+    /// Driven by Lean 4 SSOT `bpause_step_packed_ir` + `bpause_should_wait_ir`:
+    /// when a decode loop is active, triggers `BPAUSE` and waits for either the next token
+    /// boundary or decode shutdown drain; when idle, applies immediately.
     pub fn request_reserve_mib(&self, reserve_mib: usize) -> Result<VramResizeReceipt, String> {
         let t0 = std::time::Instant::now();
         let mut g = self.inner.lock().unwrap();
-        if !g.decode_active {
-            g.state = BPauseState::Resizing;
-            g.epoch += 1;
-            let ep = g.epoch;
-            let res = g
-                .pool
-                .set_external_reserve_bytes(reserve_mib.saturating_mul(1024 * 1024), ep)
-                .map(|(res_b, exp_b)| {
-                    g.reserved_mib = res_b / (1024 * 1024);
-                    g.expert_cache_mib = exp_b / (1024 * 1024);
-                    g.resize_count += 1;
-                    VramResizeReceipt {
-                        reserved_mib: g.reserved_mib,
-                        expert_cache_mib: g.expert_cache_mib,
-                        pause_latency_us: t0.elapsed().as_micros() as u64,
-                        resize_count: g.resize_count,
-                    }
-                });
-            g.state = BPauseState::Running;
-            return res;
+        let packed = bpause_step_packed_ir(
+            bpause_state_code(g.state),
+            g.decode_active,
+            g.pending_reserve_mib.is_some(),
+            g.last_result.is_some(),
+            0,
+        );
+        let action = (packed >> 16) & 0xF;
+        if action == 1 {
+            return Self::apply_resize_locked(&mut g, reserve_mib, t0);
         }
-        g.state = BPauseState::Pausing;
+        g.state = BPauseState::Running.next();
         g.pending_reserve_mib = Some(reserve_mib);
         g.last_result = None;
         self.pause_requested
             .store(true, std::sync::atomic::Ordering::Release);
-        while g.last_result.is_none() {
+        while bpause_should_wait_ir(g.last_result.is_some()) {
             g = self.cv.wait(g).unwrap();
         }
         let mut res = g.last_result.take().unwrap();
@@ -953,5 +1008,245 @@ mod tests {
         assert!(elastic_can_release_ir(1, 8, 15, 10, true));
         assert!(!elastic_can_release_ir(1, 8, 9, 10, true));
         assert!(!elastic_can_release_ir(1, 8, 15, 10, false));
+    }
+
+    /// Issue `#1077` Red→Green boundary test: `u64::MAX` / `usize::MAX` saturating-add overflow
+    /// in `ElasticSlotPool::new`, `acquire_slot`, and `set_external_reserve_bytes` MUST reject
+    /// cleanly without panicking and without mutating slabs, available bytes, or completed epoch.
+    #[test]
+    fn red_green_1077_u64_max_overflow_boundary_and_state_invariance() {
+        let m = usize::MAX;
+        let m1 = m - 1;
+
+        // 1. Constructor must reject overflowing v_fixed + v_slot0 > v_budget at M = usize::MAX.
+        assert!(!elastic_pool_params_valid_ir(
+            m as u64, m as u64, 1, 0, 1, 2
+        ));
+        assert!(ElasticSlotPool::new(m, m, 1, 0, 1, 2).is_err());
+
+        // 2. Borrow & external reserve at both n = M - 1 and n = M (exact #1077 repro):
+        //    both must refuse cleanly without panicking, preserving slabs, avail, and epoch.
+        for n in [m1, m] {
+            assert!(!elastic_can_borrow_ir(
+                1, 2, n as u64, 1, n as u64, 1, 0, true
+            ));
+            assert!(!elastic_can_ext_reserve_ir(n as u64, 1, n as u64, 1, 0));
+
+            let mut pool_borrow = ElasticSlotPool::new(n, 0, 0, 1, n, 2).unwrap();
+            let slabs_before = pool_borrow.slabs.clone();
+            let avail_before = pool_borrow.v_expert_available();
+            let epoch_before = pool_borrow.completed_stream_epoch();
+            let out = pool_borrow.acquire_slot(1, 1, 0, 1).unwrap();
+            assert_eq!(
+                out,
+                AcquireOutcome::QueuedFloorReached {
+                    available_borrowable_slabs: 0,
+                    requested_slabs: 1,
+                }
+            );
+            assert_eq!(pool_borrow.slabs, slabs_before);
+            assert_eq!(pool_borrow.v_expert_available(), avail_before);
+            assert_eq!(pool_borrow.completed_stream_epoch(), epoch_before);
+            assert_eq!(pool_borrow.active_slot_count(), 1);
+            pool_borrow.assert_invariants();
+
+            let mut pool_ext = ElasticSlotPool::new(n, 0, 0, 1, n, 2).unwrap();
+            let slabs_ext_before = pool_ext.slabs.clone();
+            let avail_ext_before = pool_ext.v_expert_available();
+            let epoch_ext_before = pool_ext.completed_stream_epoch();
+            assert!(pool_ext.set_external_reserve_bytes(1, 1).is_err());
+            assert_eq!(pool_ext.slabs, slabs_ext_before);
+            assert_eq!(pool_ext.v_expert_available(), avail_ext_before);
+            assert_eq!(pool_ext.completed_stream_epoch(), epoch_ext_before);
+            pool_ext.assert_invariants();
+
+            // Overflowing slab-count multiplication / addition also fails closed without panic.
+            let out_ov = pool_borrow.acquire_slot(1, usize::MAX, 1, 1).unwrap();
+            assert!(matches!(out_ov, AcquireOutcome::QueuedFloorReached { .. }));
+            assert_eq!(pool_borrow.slabs, slabs_before);
+            assert_eq!(pool_borrow.completed_stream_epoch(), epoch_before);
+        }
+
+        // 3. Exact-floor-remaining case (b_req = avail - v_expert_min) MUST be accepted!
+        assert!(elastic_can_borrow_ir(
+            1,
+            2,
+            u64::MAX,
+            1,
+            u64::MAX - 1,
+            1,
+            0,
+            true
+        ));
+        assert!(elastic_can_ext_reserve_ir(u64::MAX, 1, u64::MAX - 1, 1, 0));
+
+        let mut exact_pool = ElasticSlotPool::new(3, 0, 0, 1, 1, 2).unwrap();
+        assert!(matches!(
+            exact_pool.acquire_slot(1, 2, 0, 1).unwrap(),
+            AcquireOutcome::Acquired { .. }
+        ));
+        assert_eq!(exact_pool.v_expert_available(), 1);
+        exact_pool.assert_invariants();
+        assert_eq!(exact_pool.release_slot(1, 2).unwrap(), 2);
+        let (res_b, exp_b) = exact_pool.set_external_reserve_bytes(2, 3).unwrap();
+        assert_eq!((res_b, exp_b), (2, 1));
+        exact_pool.assert_invariants();
+    }
+
+    /// Issue `#1076` Red→Green test: verifies Lean-generated `bpause_step_packed_ir` parity and
+    /// deterministic completion of requests arriving after the final `decode_step_barrier()` when
+    /// `set_decode_active(false)` runs (5/5 shutdown-drain, 5/5 barrier-control, post-shutdown
+    /// immediate apply, and shutdown-drain explicit error).
+    #[test]
+    fn red_green_1076_bpause_shutdown_drain_and_lean_transition_parity() {
+        use std::sync::{mpsc, Arc};
+        use std::time::{Duration, Instant};
+
+        let unpack = |w: u64| -> (u64, bool, bool, bool, u64) {
+            (
+                w & 0xF,
+                ((w >> 4) & 1) != 0,
+                ((w >> 8) & 1) != 0,
+                ((w >> 12) & 1) != 0,
+                (w >> 16) & 0xF,
+            )
+        };
+
+        // 1. Check Lean-generated transition table for the 3 core #1076 flows.
+        //    (a) Pending request drained by set_decode_active(false) (event=2):
+        let (ns, na, np, nr, act) = unpack(bpause_step_packed_ir(1, true, true, false, 2));
+        assert_eq!((ns, na, np, nr, act), (0, false, false, true, 3));
+        assert!(!bpause_should_wait_ir(nr));
+        //    (b) Duplicate barrier (event=1) or shutdown (event=2) after drain is strict NoOp (act=0):
+        assert_eq!(unpack(bpause_step_packed_ir(ns, na, np, nr, 1)).4, 0);
+        assert_eq!(unpack(bpause_step_packed_ir(ns, na, np, nr, 2)).4, 0);
+        //    (c) Post-shutdown request (event=0, decode_active=false) applies immediately (act=1):
+        assert_eq!(
+            unpack(bpause_step_packed_ir(0, false, false, false, 0)),
+            (0, false, false, true, 1)
+        );
+
+        let wait_until = |cond: &dyn Fn() -> bool, msg: &str| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !cond() {
+                assert!(Instant::now() < deadline, "timed out waiting for: {msg}");
+                std::thread::yield_now();
+            }
+        };
+
+        let mib = 1024 * 1024;
+        // 2. Scenario A (Shutdown drain — exact #1076 repro, 5 iterations):
+        //    request(256) -> barrier #1 -> request(0) enters Pausing with resize_count==1 ->
+        //    set_decode_active(false) (NO 2nd barrier!) -> MUST complete without hanging!
+        for iter in 0..5usize {
+            let pool = ElasticSlotPool::new(512 * mib, 0, 0, mib, mib, 2).unwrap();
+            let ctrl = Arc::new(BPauseController::new(pool));
+            ctrl.set_decode_active(true);
+
+            let (done_tx, done_rx) = mpsc::channel();
+            let ctrl_w = Arc::clone(&ctrl);
+            let worker = std::thread::spawn(move || {
+                let r1 = ctrl_w.request_reserve_mib(256).unwrap();
+                let r2 = ctrl_w.request_reserve_mib(0).unwrap();
+                done_tx.send((r1, r2)).unwrap();
+            });
+
+            // Wait deterministically for request #1 to enter Pausing, then execute final barrier.
+            wait_until(
+                &|| ctrl.status().0 == BPauseState::Pausing,
+                "iter req1 Pausing",
+            );
+            ctrl.decode_step_barrier();
+
+            // Wait deterministically for request #2 to enter Pausing after resize_count == 1.
+            wait_until(
+                &|| {
+                    let (st, _, _, cnt) = ctrl.status();
+                    st == BPauseState::Pausing && cnt == 1
+                },
+                "iter req2 Pausing with resize_count==1",
+            );
+            // Decode exits: NO further decode_step_barrier() is scheduled!
+            ctrl.set_decode_active(false);
+
+            let (r1, r2) = done_rx
+                .recv_timeout(Duration::from_millis(200))
+                .unwrap_or_else(|_| panic!("iter {iter}: #1076 deadlock on shutdown drain!"));
+            worker.join().unwrap();
+            assert_eq!(r1.reserved_mib, 256);
+            assert_eq!(r2.reserved_mib, 0);
+            let (st, res_mib, exp_mib, cnt) = ctrl.status();
+            assert_eq!(bpause_state_code(st), ns);
+            assert_eq!(
+                (st, res_mib, exp_mib, cnt),
+                (BPauseState::Running, 0, 512, 2)
+            );
+
+            // Post-shutdown request completes immediately in caller without any barrier.
+            let r3 = ctrl.request_reserve_mib(128).unwrap();
+            assert_eq!(
+                (r3.reserved_mib, r3.expert_cache_mib, r3.resize_count),
+                (128, 384, 3)
+            );
+            assert_eq!(ctrl.status(), (BPauseState::Running, 128, 384, 3));
+        }
+
+        // 3. Scenario B (Control — 2nd barrier before shutdown, 5 iterations):
+        for _ in 0..5usize {
+            let pool = ElasticSlotPool::new(512 * mib, 0, 0, mib, mib, 2).unwrap();
+            let ctrl = Arc::new(BPauseController::new(pool));
+            ctrl.set_decode_active(true);
+
+            let (done_tx, done_rx) = mpsc::channel();
+            let ctrl_w = Arc::clone(&ctrl);
+            let worker = std::thread::spawn(move || {
+                let r1 = ctrl_w.request_reserve_mib(256).unwrap();
+                let r2 = ctrl_w.request_reserve_mib(0).unwrap();
+                done_tx.send((r1, r2)).unwrap();
+            });
+
+            wait_until(
+                &|| ctrl.status().0 == BPauseState::Pausing,
+                "ctrl req1 Pausing",
+            );
+            ctrl.decode_step_barrier();
+            wait_until(
+                &|| {
+                    let (st, _, _, cnt) = ctrl.status();
+                    st == BPauseState::Pausing && cnt == 1
+                },
+                "ctrl req2 Pausing",
+            );
+            ctrl.decode_step_barrier();
+            ctrl.set_decode_active(false);
+
+            let (r1, r2) = done_rx.recv_timeout(Duration::from_millis(200)).unwrap();
+            worker.join().unwrap();
+            assert_eq!((r1.reserved_mib, r2.reserved_mib), (256, 0));
+            assert_eq!(ctrl.status(), (BPauseState::Running, 0, 512, 2));
+        }
+
+        // 4. Scenario C (Shutdown drain with explicit Err — floor breach): completes once cleanly.
+        let pool = ElasticSlotPool::new(512 * mib, 0, 0, 64 * mib, mib, 2).unwrap();
+        let ctrl = Arc::new(BPauseController::new(pool));
+        ctrl.set_decode_active(true);
+        let (err_tx, err_rx) = mpsc::channel();
+        let ctrl_w = Arc::clone(&ctrl);
+        let worker = std::thread::spawn(move || {
+            let res = ctrl_w.request_reserve_mib(512);
+            err_tx.send(res).unwrap();
+        });
+        wait_until(
+            &|| ctrl.status().0 == BPauseState::Pausing,
+            "err req Pausing",
+        );
+        ctrl.set_decode_active(false);
+        let res = err_rx.recv_timeout(Duration::from_millis(200)).unwrap();
+        worker.join().unwrap();
+        assert!(
+            res.is_err(),
+            "over-floor pending request must finish with explicit Err"
+        );
+        assert_eq!(ctrl.status(), (BPauseState::Running, 0, 512, 0));
     }
 }
