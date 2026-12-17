@@ -465,6 +465,7 @@ fn handle_http_connection(
             }
 
             let session_id = header_session_id.or_else(|| extract_json_session_id(&body));
+            let is_named_session = session_id.as_deref().is_some_and(|s| !s.is_empty());
             let prompt_tokens_est = tokenize_prompt(&req.prompt).len().max(1);
             let salt_reserved_ephemeral = match salt
                 .try_admit(session_id.as_deref(), prompt_tokens_est)
@@ -473,7 +474,7 @@ fn handle_http_connection(
                     reserved_budget_tokens,
                     ..
                 } => {
-                    if session_id.is_none() {
+                    if !is_named_session {
                         reserved_budget_tokens
                     } else {
                         0
@@ -498,6 +499,11 @@ fn handle_http_connection(
                     return;
                 }
             };
+            // Issue `#1093`: RAII scope guard backed by Lean 4 `salt_ephemeral_should_release_1093_ir`
+            // guarantees every early return, generation error, or client disconnect releases an
+            // unnamed request's reservation exactly once without interfering with named sessions.
+            let mut salt_ephemeral_guard =
+                SaltEphemeralReservationGuard::new(salt, is_named_session, salt_reserved_ephemeral);
 
             // Pre-stream request validation & single-pass BPE preparation (#654, #752): reject
             // `context_length_exceeded` and invalid inputs with HTTP 400 + OpenAI error JSON
@@ -507,9 +513,7 @@ fn handle_http_connection(
             let prepared_prompt_ids = match backend.prepare_request(&req) {
                 Ok(ids) => ids,
                 Err(pre_err) => {
-                    if salt_reserved_ephemeral > 0 {
-                        salt.release_ephemeral(salt_reserved_ephemeral, prompt_tokens_est);
-                    }
+                    salt_ephemeral_guard.release_with_outcome(SaltEphemeralOutcome::Failure, 0);
                     let payload = format!(
                         "{{\"error\":{{\"message\":\"{}\",\"type\":\"{}\",\"code\":\"{}\"}}}}",
                         json_escape(&pre_err.message),
@@ -522,9 +526,7 @@ fn handle_http_connection(
             };
 
             let Some(lease) = leases.try_acquire() else {
-                if salt_reserved_ephemeral > 0 {
-                    salt.release_ephemeral(salt_reserved_ephemeral, prompt_tokens_est);
-                }
+                salt_ephemeral_guard.release_with_outcome(SaltEphemeralOutcome::Cancel, 0);
                 write_json_response_with_extra_headers(
                     &mut stream,
                     "429 Too Many Requests",
@@ -684,8 +686,19 @@ fn handle_http_connection(
                         debug_assert!(guard.is_terminated());
                         let _ = stream.write_all(terminal_burst.as_bytes());
                         let _ = stream.flush();
+                        if is_named_session {
+                            if let Some(sid) = session_id.as_deref() {
+                                salt.record_turn_kv(sid, out.usage.total_tokens);
+                            }
+                        } else {
+                            salt_ephemeral_guard.release_with_outcome(
+                                SaltEphemeralOutcome::Success,
+                                out.usage.total_tokens,
+                            );
+                        }
                     }
                     Err(err_msg) if !write_failed => {
+                        salt_ephemeral_guard.release_with_outcome(SaltEphemeralOutcome::Failure, 0);
                         let err_frame = format!(
                             "data: {{\"error\":{{\"message\":\"{}\",\"type\":\"server_error\"}}}}\n\ndata: [DONE]\n\n",
                             json_escape(&err_msg)
@@ -693,7 +706,9 @@ fn handle_http_connection(
                         let _ = stream.write_all(err_frame.as_bytes());
                         let _ = stream.flush();
                     }
-                    _ => {}
+                    _ => {
+                        salt_ephemeral_guard.release_with_outcome(SaltEphemeralOutcome::Cancel, 0);
+                    }
                 }
             } else {
                 let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -708,14 +723,19 @@ fn handle_http_connection(
                 ) {
                     Ok(o) => {
                         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                            salt_ephemeral_guard
+                                .release_with_outcome(SaltEphemeralOutcome::Cancel, 0);
                             return;
                         }
                         o
                     }
                     Err(err_msg) => {
                         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                            salt_ephemeral_guard
+                                .release_with_outcome(SaltEphemeralOutcome::Cancel, 0);
                             return;
                         }
+                        salt_ephemeral_guard.release_with_outcome(SaltEphemeralOutcome::Failure, 0);
                         let status = if err_msg.contains("exceed") || err_msg.contains("empty") {
                             "400 Bad Request"
                         } else {
@@ -771,15 +791,18 @@ fn handle_http_connection(
                     )
                 };
                 write_json_response(&mut stream, "200 OK", &resp);
-                if let Some(sid) = session_id.as_deref() {
-                    salt.record_turn_kv(sid, out.usage.total_tokens);
-                } else if salt_reserved_ephemeral > 0 {
-                    salt.release_ephemeral(salt_reserved_ephemeral, out.usage.total_tokens);
+                if is_named_session {
+                    if let Some(sid) = session_id.as_deref() {
+                        salt.record_turn_kv(sid, out.usage.total_tokens);
+                    }
+                } else {
+                    salt_ephemeral_guard.release_with_outcome(
+                        SaltEphemeralOutcome::Success,
+                        out.usage.total_tokens,
+                    );
                 }
             }
-            if req.stream && salt_reserved_ephemeral > 0 {
-                salt.release_ephemeral(salt_reserved_ephemeral, prompt_tokens_est);
-            }
+            drop(salt_ephemeral_guard);
         }
         ("GET", "/v1/vram") => {
             let (st, reserved_mib, expert_cache_mib, resize_count) = vram_ctrl.status();
@@ -1052,6 +1075,101 @@ mod salt_http_tests {
         );
 
         // Clean shutdown.
+        shutdown.store(true, Ordering::Release);
+        let _ = TcpStream::connect(addr);
+        let _ = handle.join();
+    }
+
+    /// Issue `#1093`: Unnamed non-streaming request that passes pre-validation and fails during
+    /// `generate` must release its SALT ephemeral reservation cleanly (`500 -> 500`, `used = 0`
+    /// after each response, never triggering a false HTTP `429`), while preserving any concurrent
+    /// named session's reservation untouched.
+    #[test]
+    fn red_green_1093_http_salt_ephemeral_release_after_generate_failure() {
+        struct FailingGenerateBackend;
+        impl ServingBackend for FailingGenerateBackend {
+            fn backend_label(&self) -> String {
+                "failing-generate-1093".to_string()
+            }
+            fn model_ids(&self) -> Vec<String> {
+                vec!["inkling-2-mini".to_string()]
+            }
+            fn generate(
+                &self,
+                _req: &GenerationRequest,
+                _slot_id: usize,
+                _on_delta: &mut dyn FnMut(&str),
+            ) -> Result<GenerationOutput, String> {
+                Err("synthetic generate failure 1093".to_string())
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let salt = Arc::new(SaltAdmissionController::new(AdmissionPolicy::Salt, 8));
+        let salt_srv = Arc::clone(&salt);
+        let sh_srv = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || {
+            let _ = serve_openai_http_with_listener_backend_and_admission(
+                listener,
+                "inkling-2-mini".to_string(),
+                Arc::new(FailingGenerateBackend),
+                salt_srv,
+                sh_srv,
+            );
+        });
+
+        let body = "{\"model\":\"inkling-2-mini\",\"messages\":[{\"role\":\"user\",\"content\":\"one two three four five six seven eight\"}],\"max_tokens\":4,\"stream\":false}";
+        let req_unnamed = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+
+        let r1 = send_http(addr, &req_unnamed);
+        assert!(
+            r1.starts_with("HTTP/1.1 500 Internal Server Error"),
+            "first failing request must return 500: {r1}"
+        );
+        let st1 = salt.stats();
+        assert_eq!(
+            st1.used_budget_tokens, 0,
+            "reservation leaked after 1st 500"
+        );
+        assert_eq!(st1.active_sessions, 0);
+        assert_eq!(
+            st1.completed_sessions, 0,
+            "failure must not count as completed"
+        );
+
+        let r2 = send_http(addr, &req_unnamed);
+        assert!(
+            r2.starts_with("HTTP/1.1 500 Internal Server Error"),
+            "second failing request must return 500 (not false 429): {r2}"
+        );
+        let st2 = salt.stats();
+        assert_eq!(
+            st2.used_budget_tokens, 0,
+            "reservation leaked after 2nd 500"
+        );
+        assert_eq!(st2.active_sessions, 0);
+        assert_eq!(st2.rejected_429, 0);
+
+        // Named session non-interference: a named session failing in generate keeps its named
+        // reservation until explicitly completed or TTL-expired (never released by ephemeral guard).
+        let req_named = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Session-Id: keep-named\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let r_named = send_http(addr, &req_named);
+        assert!(
+            r_named.starts_with("HTTP/1.1 500 Internal Server Error"),
+            "named failing request must return 500: {r_named}"
+        );
+        let st_named = salt.stats();
+        assert_eq!(st_named.active_sessions, 1);
+        assert_eq!(st_named.used_budget_tokens, 8);
+
         shutdown.store(true, Ordering::Release);
         let _ = TcpStream::connect(addr);
         let _ = handle.join();
