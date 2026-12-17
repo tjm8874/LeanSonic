@@ -668,13 +668,19 @@ def audit_qwen4_rust_launch_wiring(root: Path) -> list[str]:
             )
 
     # 3. Cross-check `qwen4_sm120` TU CUDA source `bar.sync` thread requirements against host declarations
+    #    (#1050: include parent directory parts so `kernels/include/qwen4/*.cuh` headers are audited too!)
     kernels_dir = root / "kernels"
     for cu_path in sorted(kernels_dir.rglob("*")):
         if not cu_path.is_file() or cu_path.suffix not in {".cu", ".cuh"}:
             continue
         if cu_path.name == "qwen4_dflash2_sm120.cu":
             continue
-        if "qwen4" not in cu_path.name and "q4" not in cu_path.name:
+        rel_parts = cu_path.relative_to(kernels_dir).parts
+        if (
+            "qwen4" not in rel_parts
+            and "qwen4" not in cu_path.name
+            and "q4" not in cu_path.name
+        ):
             continue
         src = strip_comments(cu_path.read_text(encoding="utf-8", errors="replace"))
         for kname, body in split_kernel_bodies(src):
@@ -1074,6 +1080,78 @@ def run_self_test() -> int:
     print(
         f"[PASS] LaunchContract PTX cross-audit self-test (#1029, #1040): 2 clean + {len(bad_contracts)} contract + {len(decl_faults)} decl-drift faults verified."
     )
+
+    # Issue #1050: Verify `kernels/include/qwen4/*.cuh` headers (real filenames without `qwen4`/`q4`
+    # in basename) are audited against `launch_registry.rs` while keeping `qwen4_dflash2_sm120.cu`
+    # and non-Qwen4 headers excluded.
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="leansonic_ptx_1050_") as td:
+        tmp_root = Path(td)
+        reg_path = tmp_root / "crates" / "leansonic-core" / "src" / "qwen4_gpu" / "launch_registry.rs"
+        reg_path.parent.mkdir(parents=True, exist_ok=True)
+        q4_inc = tmp_root / "kernels" / "include" / "qwen4"
+        q4_inc.mkdir(parents=True, exist_ok=True)
+        h_dense = q4_inc / "06_dense_hc_quant.cuh"
+        h_pf = q4_inc / "08_prefill_28k_w8a8_w4a4.cuh"
+        h_df2 = tmp_root / "kernels" / "qwen4_dflash2_sm120.cu"
+        h_ink2 = tmp_root / "kernels" / "include" / "ink2" / "01_decode.cuh"
+        h_ink2.parent.mkdir(parents=True, exist_ok=True)
+
+        reg_clean = (
+            'pub const QWEN4_KERNEL_LAUNCH_DECLS: &[KernelLaunchDecl] = &[\n'
+            '    KernelLaunchDecl::new("q4_pf_qsa_flash_attn_2q_pdl", 0, 128),\n'
+            '    KernelLaunchDecl::new("q4_vf_bq_gemm_multi4_tc_m16", 0, 128),\n'
+            '];\n'
+        )
+        cu_dense_128 = (
+            'extern "C" __global__ void q4_vf_bq_gemm_multi4_tc_m16() {\n'
+            '    asm volatile("bar.sync %0, 128;" :: "r"(1) : "memory");\n'
+            '}\n'
+        )
+        cu_pf_128 = (
+            'extern "C" __global__ void q4_pf_qsa_flash_attn_2q_pdl() {\n'
+            '    asm volatile("bar.sync %0, 128;" :: "r"(1) : "memory");\n'
+            '}\n'
+        )
+        cu_df2_excluded = (
+            'extern "C" __global__ void q4_df2_excluded_kernel() {\n'
+            '    asm volatile("bar.sync %0, 256;" :: "r"(1) : "memory");\n'
+            '}\n'
+        )
+        cu_ink2_excluded = (
+            'extern "C" __global__ void ink2_other_kernel() {\n'
+            '    asm volatile("bar.sync %0, 256;" :: "r"(1) : "memory");\n'
+            '}\n'
+        )
+        reg_path.write_text(reg_clean, encoding="utf-8")
+        h_dense.write_text(cu_dense_128, encoding="utf-8")
+        h_pf.write_text(cu_pf_128, encoding="utf-8")
+        h_df2.write_text(cu_df2_excluded, encoding="utf-8")
+        h_ink2.write_text(cu_ink2_excluded, encoding="utf-8")
+
+        v_clean = audit_qwen4_rust_launch_wiring(tmp_root)
+        if v_clean:
+            print(f"[FAIL] #1050 clean qwen4 include self-test failed: {v_clean}", file=sys.stderr)
+            return 1
+
+        # Case 2 (#1050): Mutate bar.sync 128 -> 256 in both real-named headers -> must catch BOTH!
+        h_dense.write_text(cu_dense_128.replace("128;", "256;"), encoding="utf-8")
+        h_pf.write_text(cu_pf_128.replace("128;", "256;"), encoding="utf-8")
+        v_bar256 = audit_qwen4_rust_launch_wiring(tmp_root)
+        if len(v_bar256) != 2 or not any("q4_vf_bq_gemm_multi4_tc_m16" in s for s in v_bar256) or not any("q4_pf_qsa_flash_attn_2q_pdl" in s for s in v_bar256):
+            print(f"[FAIL] #1050 bar.sync 256 header drift not caught (got {v_bar256})", file=sys.stderr)
+            return 1
+
+        # Case 3 (#1050): Restore headers and lower host min_bar_threads 128 -> 0 -> must catch BOTH!
+        h_dense.write_text(cu_dense_128, encoding="utf-8")
+        h_pf.write_text(cu_pf_128, encoding="utf-8")
+        reg_path.write_text(reg_clean.replace(", 128)", ", 0)"), encoding="utf-8")
+        v_host0 = audit_qwen4_rust_launch_wiring(tmp_root)
+        if len(v_host0) != 2 or not any("q4_vf_bq_gemm_multi4_tc_m16" in s for s in v_host0) or not any("q4_pf_qsa_flash_attn_2q_pdl" in s for s in v_host0):
+            print(f"[FAIL] #1050 host min_bar_threads=0 drift not caught (got {v_host0})", file=sys.stderr)
+            return 1
+
+    print("[PASS] Qwen4 include header bar.sync cross-audit self-test (#1050): clean + 2x CUDA drift + 2x host drift verified.")
     return 0
 
 

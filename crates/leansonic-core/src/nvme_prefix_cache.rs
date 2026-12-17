@@ -590,20 +590,19 @@ impl NvmePrefixCache {
             })();
             if let Err(e) = write_res {
                 let _ = fs::remove_file(&tmp_path);
-                self.release_unreferenced_pins(&new_ref_counts);
+                self.rollback_aborted_store_1051(&new_ref_counts);
                 return Err(e);
             }
             self.live_segments.insert(sha, chunk.len());
             self.total_disk_bytes = self.total_disk_bytes.saturating_add(chunk.len());
         }
 
-        // If replacing an existing manifest for the same chain_hash, decrement old refcounts
-        // while keeping every segment referenced by `new_ref_counts` alive (`#1041`).
-        if let Some(old) = self.manifests.remove(&chain_hash) {
-            self.decrement_manifest_refs_with_pins(&old, &new_ref_counts);
-        }
-
-        self.tick += 1;
+        // Persist the new manifest atomically (tmp + rename) BEFORE mutating `self.manifests`
+        // or `self.seg_refcounts` (`#1051`). On any manifest write or rename error, roll back
+        // via Lean 4 SSOT (`nvme_segment_can_delete_on_store_outcome_1051`) so newly written
+        // unshared segments and disk usage return to `0`, while shared segments held by any
+        // already-committed manifest stay strictly intact.
+        let next_tick = self.tick + 1;
         let manifest = PrefixManifest {
             chain_hash: chain_hash.clone(),
             model_sha: scope.model_sha.clone(),
@@ -613,18 +612,41 @@ impl NvmePrefixCache {
             block_tokens: self.block_tokens,
             kv_byte_len: kv_bytes.len(),
             recurrent_byte_len: recurrent_bytes.len(),
-            last_access_tick: self.tick,
+            last_access_tick: next_tick,
             segments: seg_refs,
         };
-        for seg in &manifest.segments {
-            *self.seg_refcounts.entry(seg.sha256.clone()).or_insert(0) += 1;
-        }
         let m_path = self.manifest_path(&chain_hash);
         let m_tmp = self
             .manifests_dir
             .join(format!("{chain_hash}.manifest.tmp"));
-        fs::write(&m_tmp, manifest.to_text()).map_err(|e| format!("write manifest: {e}"))?;
-        fs::rename(&m_tmp, &m_path).map_err(|e| format!("rename manifest: {e}"))?;
+        let persist_res = (|| -> Result<(), String> {
+            fs::write(&m_tmp, manifest.to_text()).map_err(|e| format!("write manifest: {e}"))?;
+            fs::rename(&m_tmp, &m_path).map_err(|e| format!("rename manifest: {e}"))?;
+            Ok(())
+        })();
+        if let Err(e) = persist_res {
+            let _ = fs::remove_file(&m_tmp);
+            self.rollback_aborted_store_1051(&new_ref_counts);
+            return Err(e);
+        }
+
+        // Commit succeeded: update tick, release any replaced same-key manifest with `#1041` pins,
+        // and apply committed segment refcounts via Lean 4 SSOT (`nvme_segment_post_store_refs_1051`).
+        self.tick = next_tick;
+        if let Some(old) = self.manifests.remove(&chain_hash) {
+            self.decrement_manifest_refs_with_pins(&old, &new_ref_counts);
+        }
+        for (sha, &add) in &new_ref_counts {
+            let cur = self.seg_refcounts.get(sha).copied().unwrap_or(0);
+            if !crate::generated_low_ir::nvme_segment_can_delete_on_store_outcome_1051(
+                cur as u64, add as u64, true,
+            ) {
+                let post = crate::generated_low_ir::nvme_segment_post_store_refs_1051(
+                    cur as u64, add as u64, true,
+                ) as usize;
+                self.seg_refcounts.insert(sha.clone(), post);
+            }
+        }
         self.manifests.insert(chain_hash, manifest);
         self.gc_to_budget();
 
@@ -736,9 +758,21 @@ impl NvmePrefixCache {
     }
 
     fn release_unreferenced_pins(&mut self, pinned_new_refs: &HashMap<String, usize>) {
-        for sha in pinned_new_refs.keys() {
-            let cur_refs = self.seg_refcounts.get(sha).copied().unwrap_or(0);
-            if crate::generated_low_ir::nvme_segment_can_delete_1041(cur_refs as u64, 0, 0) {
+        self.rollback_aborted_store_1051(pinned_new_refs);
+    }
+
+    /// Rolls back newly written segments on an aborted `store_prefix` (`#1051`, Lean 4 SSOT):
+    /// deletes and frees budget for any segment whose committed refcount is `0`, while strictly
+    /// preserving shared segments still held by any committed manifest (`committed_refs > 0`).
+    fn rollback_aborted_store_1051(&mut self, pending_new_refs: &HashMap<String, usize>) {
+        for (sha, &new_refs) in pending_new_refs {
+            let committed_refs = self.seg_refcounts.get(sha).copied().unwrap_or(0);
+            if crate::generated_low_ir::nvme_segment_can_delete_on_store_outcome_1051(
+                committed_refs as u64,
+                new_refs as u64,
+                false,
+            ) {
+                self.seg_refcounts.remove(sha);
                 if let Some(len) = self.live_segments.remove(sha) {
                     let _ = fs::remove_file(self.segment_path(sha));
                     self.total_disk_bytes = self.total_disk_bytes.saturating_sub(len);
@@ -4172,5 +4206,163 @@ mod streaming_evict_tests {
             }
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn red_green_1051_manifest_write_and_rename_abort_rollback_preserves_budget_and_shared_segs() {
+        use crate::generated_low_ir::{
+            nvme_segment_can_delete_on_store_outcome_1051, nvme_segment_post_store_refs_1051,
+        };
+
+        // 1. Lean 4 LowRustIR oracle parity & mutation boundary checks (#1051):
+        for committed_refs in 0u64..=4 {
+            for pending_new in 0u64..=4 {
+                for committed in [false, true] {
+                    let want_post = if committed {
+                        committed_refs.saturating_add(pending_new)
+                    } else {
+                        committed_refs
+                    };
+                    let want_del = want_post == 0;
+                    assert_eq!(
+                        nvme_segment_post_store_refs_1051(committed_refs, pending_new, committed),
+                        want_post
+                    );
+                    assert_eq!(
+                        nvme_segment_can_delete_on_store_outcome_1051(
+                            committed_refs,
+                            pending_new,
+                            committed
+                        ),
+                        want_del
+                    );
+                }
+            }
+        }
+        // Mutant witness: unshared abort (0, 1, false) MUST delete; shared abort (1, 1, false) MUST keep!
+        assert!(nvme_segment_can_delete_on_store_outcome_1051(0, 1, false));
+        assert!(!nvme_segment_can_delete_on_store_outcome_1051(1, 1, false));
+        assert!(!nvme_segment_can_delete_on_store_outcome_1051(0, 1, true));
+
+        let scope = PrefixCacheScope::new("m", "q", 1);
+        let key1 = compute_block_hash_chain(&scope, &[1], 1)[0].clone();
+
+        // 2. Exact #1051 reproduction Cases A (`.manifest.tmp` write fail) & B (`.manifest` rename fail):
+        for (tag, blocker_name) in [
+            ("write_tmp_fail", format!("{key1}.manifest.tmp")),
+            ("rename_final_fail", format!("{key1}.manifest")),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "leansonic_nvme_prefix_1051_{tag}_{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let mut cache =
+                NvmePrefixCache::open_with_segment_size(&dir, 4096, 1, 4096).expect("open cache");
+            let blocker = dir.join("manifests").join(&blocker_name);
+            fs::create_dir_all(&blocker).expect("create blocker dir");
+
+            let err = cache
+                .store_prefix(&scope, &[1], &[1u8; 4096], &[])
+                .unwrap_err();
+            assert!(
+                err.contains("write manifest") || err.contains("rename manifest"),
+                "{tag}: unexpected err {err}"
+            );
+            assert_eq!(
+                cache.manifests.len(),
+                0,
+                "{tag}: failed store must leave 0 manifests"
+            );
+            assert_eq!(
+                cache.live_segments.len(),
+                0,
+                "{tag}: unshared aborted segment must be unlinked"
+            );
+            assert_eq!(
+                cache.total_disk_bytes(),
+                0,
+                "{tag}: disk usage must return to 0 after aborted manifest store"
+            );
+            assert!(
+                !dir.join("manifests")
+                    .join(format!("{key1}.manifest.tmp"))
+                    .is_file(),
+                "{tag}: stale .manifest.tmp file must not remain"
+            );
+
+            // Remove injected fault and verify subsequent stores [2] and [3] succeed and restore exact bytes!
+            fs::remove_dir(&blocker).expect("remove blocker dir");
+            for (tok, val) in [(2u32, 2u8), (3u32, 3u8)] {
+                let data = vec![val; 4096];
+                let receipt = cache
+                    .store_prefix(&scope, &[tok], &data, &[])
+                    .unwrap_or_else(|e| panic!("{tag}: store tok={tok} failed: {e}"))
+                    .unwrap_or_else(|| {
+                        panic!("{tag}: store tok={tok} returned Ok(None) (leaked budget!)")
+                    });
+                assert_eq!(receipt.bytes_written_new, 4096);
+                let restored = cache
+                    .restore_longest_prefix(&scope, &[tok])
+                    .expect("restore ok")
+                    .expect("must restore after recovery");
+                assert_eq!(restored.kv_bytes, data);
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 3. Shared-segment preservation on abort: manifest 1 commits `seg_a`; manifest 2 shares
+        //    `seg_a` + adds `seg_b` and aborts at rename -> `seg_b` reclaimed, `seg_a` strictly intact!
+        let dir = std::env::temp_dir().join(format!(
+            "leansonic_nvme_prefix_1051_shared_abort_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut cache =
+            NvmePrefixCache::open_with_segment_size(&dir, 8192, 1, 4096).expect("open shared");
+        let seg_a = vec![10u8; 4096];
+        let seg_b = vec![20u8; 4096];
+        let mut ab = Vec::with_capacity(8192);
+        ab.extend_from_slice(&seg_a);
+        ab.extend_from_slice(&seg_b);
+
+        cache
+            .store_prefix(&scope, &[1], &seg_a, &[])
+            .expect("commit 1")
+            .expect("receipt 1");
+        assert_eq!(cache.total_disk_bytes(), 4096);
+
+        let key2 = compute_block_hash_chain(&scope, &[2], 1)[0].clone();
+        let blocker2 = dir.join("manifests").join(format!("{key2}.manifest"));
+        fs::create_dir_all(&blocker2).expect("create rename blocker for key2");
+
+        assert!(cache.store_prefix(&scope, &[2], &ab, &[]).is_err());
+        assert_eq!(cache.manifests.len(), 1);
+        assert_eq!(cache.live_segments.len(), 1);
+        assert_eq!(cache.total_disk_bytes(), 4096);
+
+        // Existing committed manifest 1 sharing `seg_a` must still restore bit-exact!
+        let got1 = cache
+            .restore_longest_prefix(&scope, &[1])
+            .expect("restore 1")
+            .expect("shared seg_a must never be deleted on aborted store 2");
+        assert_eq!(got1.kv_bytes, seg_a);
+
+        // Removing blocker lets key2 commit cleanly using deduplicated `seg_a` + fresh `seg_b`.
+        fs::remove_dir(&blocker2).expect("remove blocker2");
+        let r2 = cache
+            .store_prefix(&scope, &[2], &ab, &[])
+            .expect("retry key2")
+            .expect("receipt key2");
+        assert_eq!(r2.bytes_deduplicated, 4096);
+        assert_eq!(r2.bytes_written_new, 4096);
+        assert_eq!(cache.total_disk_bytes(), 8192);
+        let got2 = cache
+            .restore_longest_prefix(&scope, &[2])
+            .expect("restore 2")
+            .expect("must restore key2");
+        assert_eq!(got2.kv_bytes, ab);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
