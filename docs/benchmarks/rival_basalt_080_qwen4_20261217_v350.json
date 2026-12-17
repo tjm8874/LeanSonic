@@ -1,0 +1,236 @@
+{
+  "schema_version": "1.5",
+  "release": "v3.5.0",
+  "date_utc": "2026-12-17",
+  "hardware": {
+    "workstation_pro5000": {
+      "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+      "arch": "sm_120a",
+      "sms": 110,
+      "l2_mib": 96,
+      "power_limit_w": 300,
+      "driver": "595.112.07"
+    },
+    "workstation_pro4500": {
+      "gpu": "NVIDIA RTX PRO 4500 32GB Blackwell",
+      "arch": "sm_120a",
+      "sms": 82,
+      "l2_mib": 64,
+      "driver": "595.112.07"
+    },
+    "consumer_16gb": {
+      "gpu": "NVIDIA GeForce RTX 5070 Ti 16GB",
+      "arch": "sm_120a",
+      "sms": 70,
+      "power_limit_w": 300,
+      "driver": "595.99.02",
+      "desktop_vram_overhead_mib": 583,
+      "measured_date_utc": "2026-12-16"
+    }
+  },
+  "leansonic": {
+    "version": "v3.5.0",
+    "base_sha": "8762712",
+    "profile": "PresetB-Q6Q8",
+    "prs_since_v340": 27,
+    "lean4_theorems": 6605,
+    "lean4_modules": 96,
+    "critical_domain_constants_pct": 100.0,
+    "critical_domain_functions_loc_pct": 100.0,
+    "critical_domain_decisions_guarded_pct": 95.4,
+    "critical_domain_decisions_verified_pct": 98.7,
+    "critical_domain_loops_pct": 100.0,
+    "critical_domain_unverified_magic": 0,
+    "sorry_count": 0,
+    "custom_axioms": 0,
+    "modularity_warnings": 0
+  },
+  "basalt": {
+    "version": "v0.8.0",
+    "build_sha": "bb70ebecd4",
+    "pack": "Qwen4-35B-A3B-NVFP4.basalt (34.38 GB, --ple-io ram, --drafter dflash2)"
+  },
+  "pro4500_int8_n5_median_tok_s": {
+    "note": "PR #1108 opt-in LEANSONIC_Q4_ADAPTIVE_Q6=1 vs default (0) vs Basalt v0.8.0 (bb70ebecd4) on same RTX PRO 4500 32GB Blackwell, INT8 KV, gen=256 (first warmup dropped).",
+    "c1_dflash2_int8": {
+      "struct": {
+        "ls_default": 827.1,
+        "ls_default_accept_pct": 100.0,
+        "ls_adaptive_q6": 878.6,
+        "ls_adaptive_q6_accept_pct": 95.2,
+        "bs": 826.3,
+        "bs_accept_pct": 97.4
+      },
+      "prose": {
+        "ls_default": 358.3,
+        "ls_default_accept_pct": 53.5,
+        "ls_adaptive_q6": 398.4,
+        "ls_adaptive_q6_accept_pct": 57.7,
+        "bs": 340.6,
+        "bs_accept_pct": 53.7
+      },
+      "conv": {
+        "ls_default": 336.2,
+        "ls_default_accept_pct": 53.2,
+        "ls_adaptive_q6": 387.4,
+        "ls_adaptive_q6_accept_pct": 62.8,
+        "bs": 396.6,
+        "bs_accept_pct": 63.1
+      }
+    },
+    "c1_solo_int8": {
+      "conv": { "ls_default": 244.0, "ls_adaptive_q6": 243.9, "bs": 213.2 },
+      "struct": { "ls_default": 243.5, "ls_adaptive_q6": 243.3, "bs": 212.9 },
+      "prose": { "ls_default": 244.3, "ls_adaptive_q6": 244.0, "bs": 213.0 }
+    }
+  },
+  "pro5000_n5_median_tok_s": {
+    "prefill_16k_nvfp4": {
+      "ls_0ulp": 27775.2,
+      "ls_0ulp_cold": 27698.2,
+      "ls_auto": 29760.2,
+      "ls_auto_cold": 29695.8,
+      "bs": 27928.3
+    },
+    "prefill_64k_nvfp4": {
+      "ls_0ulp": 26185.2,
+      "ls_0ulp_cold": 26242.7,
+      "ls_auto": 28089.3,
+      "ls_auto_cold": 28063.8,
+      "bs": 26980.9
+    },
+    "prefill_16k_int8": {
+      "ls_0ulp": 26465.8,
+      "ls_0ulp_cold": 26491.8,
+      "ls_auto": 28523.9,
+      "ls_auto_cold": 28452.4,
+      "bs": 26853.5
+    },
+    "prefill_64k_int8": {
+      "ls_0ulp": 25097.0,
+      "ls_0ulp_cold": 25208.2,
+      "ls_auto": 27087.2,
+      "ls_auto_cold": 27123.3,
+      "bs": 24711.1
+    },
+    "c1_solo_nvfp4": {
+      "conv": { "ls": 306.1, "bs": 275.8 },
+      "struct": { "ls": 304.3, "bs": 275.5 },
+      "prose": { "ls": 306.2, "bs": 275.9 }
+    },
+    "c1_solo_int8": {
+      "conv": { "ls": 304.3, "bs": 271.9 },
+      "struct": { "ls": 304.3, "bs": 271.5 },
+      "prose": { "ls": 305.3, "bs": 272.0 }
+    },
+    "c1_dflash2_int8": {
+      "struct": { "ls_auto": 1145.7, "ls_auto_accept_pct": 100.0, "ls_k7": 1099.1, "ls_k7_accept_pct": 95.2, "bs": 1073.2, "bs_accept_pct": 97.4 },
+      "prose": { "ls_auto": 452.9, "ls_auto_accept_pct": 53.5, "ls_k7": 450.9, "ls_k7_accept_pct": 60.9, "bs": 431.9, "bs_accept_pct": 53.4 },
+      "conv": { "ls_auto": 422.5, "ls_auto_accept_pct": 53.2, "ls_k7": 416.8, "ls_k7_accept_pct": 62.0, "bs": 513.2, "bs_accept_pct": 66.5 }
+    },
+    "c1_dflash2_nvfp4": {
+      "struct": { "ls_auto": 1101.4, "ls_auto_accept_pct": 96.5, "ls_k7": 1104.3, "ls_k7_accept_pct": 96.5, "bs": 1051.1, "bs_accept_pct": 96.1 },
+      "prose": { "ls_auto": 398.7, "ls_auto_accept_pct": 49.6, "ls_k7": 397.5, "ls_k7_accept_pct": 55.2, "bs": 449.3, "bs_accept_pct": 56.9 },
+      "conv": { "ls_auto": 434.1, "ls_auto_accept_pct": 53.8, "ls_k7": 433.6, "ls_k7_accept_pct": 62.5, "bs": 481.1, "bs_accept_pct": 58.8 }
+    },
+    "batched_dflash2_struct_gen256": {
+      "c16_int8": {
+        "ls_pc0_decode": 5007.7,
+        "ls_pc0_e2e": 3315.2,
+        "ls_pc6_decode": 5012.2,
+        "ls_pc6_e2e": 4846.9,
+        "ls_pc6_prefill_ms": 27.8,
+        "ls_accept_pct": 96.1,
+        "bs_pc0": 4082.2,
+        "bs_pc6": 4600.5
+      },
+      "c32_int8": {
+        "ls_pc0_decode": 6518.9,
+        "ls_pc0_e2e": 3913.0,
+        "ls_pc6_decode": 6486.6,
+        "ls_pc6_e2e": 6335.5,
+        "ls_pc6_prefill_ms": 30.0,
+        "ls_accept_pct": 96.1,
+        "bs_pc0": 4563.6,
+        "bs_pc6": 5266.3
+      },
+      "c16_nvfp4": {
+        "ls_pc0_decode": 4865.4,
+        "ls_pc0_e2e": 3253.1,
+        "ls_pc6_decode": 4869.5,
+        "ls_pc6_e2e": 4713.8,
+        "ls_pc6_prefill_ms": 27.7,
+        "ls_accept_pct": 93.2,
+        "bs_pc0": 3978.4,
+        "bs_pc6": 4653.2
+      },
+      "c32_nvfp4": {
+        "ls_pc0_decode": 6298.8,
+        "ls_pc0_e2e": 3836.2,
+        "ls_pc6_decode": 6278.3,
+        "ls_pc6_e2e": 6136.7,
+        "ls_pc6_prefill_ms": 29.7,
+        "ls_accept_pct": 93.2,
+        "bs_pc0": 4447.3,
+        "bs_pc6": 5341.6
+      }
+    }
+  },
+  "parity_verification": {
+    "verify_parity_all_4_invariants": true,
+    "multiseq_check_pass_int8": true,
+    "multiseq_check_pass_nvfp4": true,
+    "pro4500_adaptive_q6_sha256_exact_match": true,
+    "pro4500_adaptive_q6_memcheck_7_kernels_0_errors": true,
+    "ptx_lean_audit_1107_pass": true
+  },
+  "rtx5070ti_16gb_head_to_head_tok_s": {
+    "note": "Carried from same-hardware 2026-12-16 measurement (583 MiB active desktop VRAM).",
+    "leansonic_official_nvfp4": {
+      "vram_layout": "26/40 VRAM + 14/40 HostPinned (583 MiB active desktop)",
+      "prefill_16k_0ulp": 10166.7,
+      "prefill_16k_auto": 10195.0,
+      "prefill_16k_auto_cold": 10252.0,
+      "decode_16k_16tok": 140.1,
+      "solo_prose": 190.9,
+      "solo_struct": 170.4,
+      "solo_conv": 173.0,
+      "dflash2_struct": 214.6,
+      "dflash2_prose": 175.9,
+      "dflash2_conv": 148.7,
+      "multiseq_c4_shared_prompt": 497.9
+    },
+    "leansonic_flist_3bpw_zero_spill": {
+      "vram_layout": "40/40 VRAM Zero-Spill (583 MiB active desktop)",
+      "prefill_16k_0ulp": 11499.2,
+      "decode_16k_16tok": 179.3,
+      "solo_conv": 177.5,
+      "solo_struct": 176.1,
+      "solo_prose": 173.7,
+      "dflash2_struct": 499.4,
+      "dflash2_prose": 219.0,
+      "dflash2_conv": 200.0,
+      "multiseq_c4": 510.5
+    },
+    "basalt_v080_nvfp4_kv": {
+      "prefill_16k_engine": 21812.9,
+      "prefill_16k_wall": 18809.3,
+      "solo_conv": 192.4,
+      "solo_struct": 194.9,
+      "solo_prose": 196.6,
+      "dflash2_struct": 786.1,
+      "dflash2_prose": 311.4,
+      "dflash2_conv": 369.3
+    },
+    "basalt_v080_int8_kv": {
+      "prefill_16k_engine": 20220.7,
+      "prefill_16k_wall": 17530.8,
+      "solo_conv": 190.7,
+      "solo_struct": 192.8,
+      "solo_prose": 194.3,
+      "dflash2_struct": 801.1,
+      "dflash2_prose": 315.4,
+      "dflash2_conv": 346.3
+    }
+  }
+}
