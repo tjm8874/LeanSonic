@@ -1072,7 +1072,9 @@ impl Qwen4GpuEngine {
         } else {
             -1
         };
-        let shortlist_k = if self.has_multilingual_tok.get() {
+        let shortlist_k = if self.adaptive_q6 && self.sampling_temp == 0. && base_pos < 512 {
+            32usize
+        } else if self.has_multilingual_tok.get() {
             0usize
         } else if base_pos >= 512 {
             64usize
@@ -2791,6 +2793,16 @@ impl Qwen4GpuEngine {
     /// Draft up to `k` (`1..=7`) speculative tokens from `(self.d_hc, cur_tok, self.pos)` using Qwen4's
     /// CUDA-graphed teacher-forced 1-layer FP8 MTP head + `NVFP4` proxy confidence gating (`#524`).
     pub fn draft_mtp(&mut self, cur_tok: u32, k: usize) -> Result<Vec<u32>, String> {
+        self.draft_mtp_with_scores(cur_tok, k, None, 0.)
+    }
+
+    fn draft_mtp_with_scores(
+        &mut self,
+        cur_tok: u32,
+        k: usize,
+        mut scores: Option<&mut [f32; 7]>,
+        cutoff: f32,
+    ) -> Result<Vec<u32>, String> {
         let k = k.min(7);
         if k == 0 || self.mtp.is_none() || self.pos == 0 {
             return Ok(Vec::new());
@@ -2845,7 +2857,9 @@ impl Qwen4GpuEngine {
                 mtp.h_top1_out.host_ptr,
             )
         };
-        let shortlist_k = if self.has_multilingual_tok.get() {
+        let shortlist_k = if self.adaptive_q6 && self.sampling_temp == 0. && base_pos < 512 {
+            32usize
+        } else if self.has_multilingual_tok.get() {
             0usize
         } else if base_pos >= 512 {
             64usize
@@ -2871,6 +2885,11 @@ impl Qwen4GpuEngine {
             _ => (0.26f32, 0.42f32, 0.30f32),
         };
 
+        let (step0_tau, step_tau, cum_tau) = if scores.is_some() {
+            (0., 0., 0.)
+        } else {
+            (step0_tau, step_tau, cum_tau)
+        };
         let can_multi = !is_sampling
             && self.active_slot == 0
             && !self.graph_capture_failed
@@ -2879,7 +2898,9 @@ impl Qwen4GpuEngine {
             && !self.mtp.as_ref().unwrap().step_graph_failed
             && base_pos + k < self.max_ctx;
         if can_multi {
-            let n_init = if ema_acc >= 1.95 {
+            let n_init = if scores.is_some() {
+                1
+            } else if ema_acc >= 1.95 {
                 k.min(3)
             } else if ema_acc >= 1.40 {
                 k.min(2)
@@ -2962,13 +2983,20 @@ impl Qwen4GpuEngine {
                         }
                         tok = best_id as u32;
                         drafts.push(tok);
+                        if let Some(p) = scores.as_deref_mut() {
+                            p[drafts.len() - 1] = p_top1;
+                        }
                         cum_prob *= p_top1;
                         if s + 1 < k && (p_top1 < step_tau || cum_prob < cum_tau) {
                             stopped = true;
                             break;
                         }
                     }
-                    if stopped || n_init >= k || (n_init >= 3 && cum_prob < 0.36) {
+                    if stopped
+                        || (scores.is_some() && cum_prob < cutoff)
+                        || n_init >= k
+                        || (n_init >= 3 && cum_prob < 0.36)
+                    {
                         return Ok(drafts);
                     }
                     // Optional tail step(s) `n_init .. k` (extends to `k <= 7` on high-confidence JSON/code boilerplate!)
@@ -3028,6 +3056,9 @@ impl Qwen4GpuEngine {
                         }
                         tok = best_id as u32;
                         drafts.push(tok);
+                        if let Some(p) = scores.as_deref_mut() {
+                            p[drafts.len() - 1] = p_top1;
+                        }
                         cum_prob *= p_top1;
                         if step + 1 < k && (p_top1 < ext_step_tau || cum_prob < ext_cum_tau) {
                             break;
@@ -3205,6 +3236,9 @@ impl Qwen4GpuEngine {
                 }
                 tok = best_id as u32;
                 drafts.push(tok);
+                if let Some(p) = scores.as_deref_mut() {
+                    p[drafts.len() - 1] = p_top1;
+                }
                 cum_prob *= p_top1;
                 if step + 1 < k && (p_top1 < step_tau || cum_prob < cum_tau) {
                     break;
@@ -4668,7 +4702,8 @@ impl Qwen4GpuEngine {
         }
 
         // Shape-only dispatch: captured graphs are cached by verify width and parity.
-        let wide_cache = self.l2_cache_bytes >= 80 * 1024 * 1024;
+        // Process-constant so a cached graph cannot change its dispatch on replay.
+        let wide_cache = self.l2_cache_bytes >= 80 * 1024 * 1024 || self.adaptive_q6;
         let fast_b8 = self.use_sh_overlap && b == 8 && wide_cache;
         let parallel_idx = fast_b8 && !self.verify_sparse_active;
         let mut pending_join = false;
@@ -5450,7 +5485,7 @@ impl Qwen4GpuEngine {
                     ) if gb.fmt == ub.fmt
                 );
             let early_shared = sh_overlap_b8 && b <= 8 && wide_cache;
-            let paired = fast_b8 && sh_overlap_b8;
+            let paired = sh_overlap_b8 && (fast_b8 || (self.adaptive_q6 && (2..=7).contains(&b)));
             // Send the shared projections first. The router reads the same unmodified
             // activation and must not write into the side stream's quantization scratch.
             let launch_route = || -> Result<(), String> {
@@ -5668,7 +5703,7 @@ impl Qwen4GpuEngine {
                         (&mut fmt as *mut i32).cast(),
                         (&mut po as *mut i32).cast(),
                     ];
-                    let special = paired && bq.fmt != dense_quant::Q4DenseFmt::Fp8;
+                    let special = fast_b8 && paired && bq.fmt != dense_quant::Q4DenseFmt::Fp8;
                     self.launch_pdl_on_stream(
                         self.sh_stream,
                         if special {
@@ -5857,9 +5892,11 @@ impl Qwen4GpuEngine {
                         if paired {
                             let mut ids = pf_top8_ids;
                             let mut table = pf_exp_offsets;
-                            let mut args: [*mut c_void; 2] = [
+                            let mut live = (b * Q4_TOP_K) as i32;
+                            let mut args: [*mut c_void; 3] = [
                                 (&mut ids as *mut CUdeviceptr).cast(),
                                 (&mut table as *mut CUdeviceptr).cast(),
+                                (&mut live as *mut i32).cast(),
                             ];
                             self.launch_pdl(self.fns.reuse_plan, 1, 1, 64, &mut args)?;
                         }
@@ -5927,10 +5964,22 @@ impl Qwen4GpuEngine {
                                     (&mut plan as *mut CUdeviceptr).cast(),
                                     (&mut parts as *mut CUdeviceptr).cast(),
                                 ];
-                                self.launch_pdl(self.fns.down_fix6occ, 32, 64, 128, &mut args)?;
+                                self.launch_pdl(
+                                    self.fns.down_fix6occ,
+                                    32,
+                                    (b * Q4_TOP_K) as u32,
+                                    128,
+                                    &mut args,
+                                )?;
                                 // Scatter by original route rank before the deterministic sum.
                                 let mut ordered = [args[4], a2[4], a2[5], a2[2], a2[8]];
-                                self.launch_pdl(self.fns.down_ordered, 4, 8, 128, &mut ordered)?;
+                                self.launch_pdl(
+                                    self.fns.down_ordered,
+                                    4,
+                                    b as u32,
+                                    128,
+                                    &mut ordered,
+                                )?;
                             } else {
                                 self.launch_pdl(
                                     if split {
@@ -6531,6 +6580,7 @@ impl Qwen4GpuEngine {
         let greedy =
             self.sampling_temp == 0.0 && !self.allow_bitset_active && self.active_slot == 0;
         let adaptive_greedy = greedy && self.dflash2.as_ref().is_some_and(|df| !df.fixed_k);
+
         let suffix_burst_on = std::env::var("LEANSONIC_SUFFIX_BURST").ok().as_deref() != Some("0");
         let exact_copy = if suffix_burst_on && self.dflash2.is_some() {
             if self.suffix_copy_cooldown > 0 {
@@ -6601,6 +6651,90 @@ impl Qwen4GpuEngine {
                 mtp.ema_acc = 0.85 * mtp.ema_acc + 0.15 * (acc as f32);
             }
             return Ok((emitted, d, acc, true));
+        }
+
+        // Keep the existing exact-copy fast path ahead of timed drafting.
+        if adaptive_greedy
+            && self.adaptive_q6
+            && self.weaver_tree_enabled
+            && self.tree_spec_enabled
+            && self.tree_spec_tau.is_none()
+            && !self.pctree.enabled
+            && self.taps_budget_max.is_none()
+            && self.mtp.is_some()
+            && self.pos + 8 < self.max_ctx
+            && self.ctx.api.cuEventElapsedTime.is_some()
+        {
+            let mut ctrl = self
+                .online_spec
+                .take()
+                .unwrap_or_else(|| OnlineSpec::new(self.ctx.clone()));
+            let cfg = ctrl.feed.choose();
+            ctrl.mark(0)?;
+            let (_, _, a, c) = self.draft_dflash2_with_step0(cur_tok, cfg.k.min(cap))?;
+            let d = self.dflash2.as_ref().unwrap().last_raw_marginals.clone();
+            let side = a.into_iter().chain(c).collect::<Vec<_>>();
+            let Some(&(_, p)) = d.first() else {
+                return Err("missing DFlash2 candidate".to_string());
+            };
+
+            let call = p < cfg.mt;
+            if call {
+                ctrl.mark(1)?;
+            }
+            let mut pm = [0.; 7];
+            let m = if call {
+                let depth = if p < 0.40 { 1 } else { 2 };
+                self.draft_mtp_with_scores(cur_tok, depth.min(cap), Some(&mut pm), cfg.mc)?
+            } else {
+                Vec::new()
+            };
+            if call {
+                ctrl.mark(2)?;
+            }
+            let mp = m.into_iter().zip(pm).collect::<Vec<_>>();
+            let chains = [d, side, mp];
+            let (tokens, parents, depth, lens) = select_tree(
+                cur_tok,
+                &chains,
+                [cfg.dc, cfg.ac, cfg.mc],
+                cap,
+                cfg.width.min(cap + 1),
+            );
+            let n = tokens.len() - 1;
+            let main = depth[n];
+            let branch = n > main;
+            let (em, acc) = if n == 0 {
+                (vec![self.forward_token(cur_tok, true)?], 0)
+            } else if !branch {
+                self.verify_spec_tokens(cur_tok, &tokens[1..])?
+            } else {
+                let tree =
+                    crate::qwen4_gpu::WeaverTreePlan::pack_plan(tokens, parents, depth, n - main)
+                        .ok_or_else(|| "unsupported route tree".to_owned())?;
+                self.mtp_tree_fires += 1;
+                let (e, h, rescued, _) = self.verify_weaver_tree_tokens(&tree)?;
+                if rescued {
+                    self.mtp_tree_rescues += 1;
+                }
+                (e, h)
+            };
+            ctrl.mark(3)?;
+            let h = [0, 1, 2].map(|j| {
+                chains[j]
+                    .iter()
+                    .take(lens[j])
+                    .zip(&em)
+                    .take_while(|((id, _), s)| id == *s)
+                    .count()
+            });
+            debug_assert_eq!(h.into_iter().max().unwrap(), acc);
+            let unique = route_unique(&chains, lens);
+            let us = ctrl.elapsed(0, 3)?;
+            let mt = if call { ctrl.elapsed(1, 2)? } else { 0. };
+            ctrl.feed.update(n, h, unique, call, lens[1] > 0, us, mt);
+            self.online_spec = Some(ctrl);
+            return Ok((em, n, acc, false));
         }
 
         // 1. Native Qwen4 DFlash2 8-token block-diffusion drafter:
@@ -6702,7 +6836,6 @@ impl Qwen4GpuEngine {
             };
             let alt0_strong = self.pctree.enabled && alt_step0.is_some_and(|(_, cf)| cf >= 0.26);
             let can_tree = tree_elig && (p_d1 < tree_tau || alt0_strong);
-
             // A shifted runner-up chain is an alternative source, like a suffix.
             // Keep it out of the controller's primary-chain acceptance statistics.
             if adaptive_greedy && can_tree && d_df2 == 0 && cap >= 2 {
@@ -8536,4 +8669,364 @@ mod draft_spacing_tests {
         adjust_json_draft(2, &[], &mut d, &raw);
         assert_eq!(d, [13, 14, 15, 35607, 25]);
     }
+}
+
+// The engine owns one set of events. Its request reset clears only the feedback.
+pub(super) struct OnlineSpec {
+    feed: Feedback,
+    events: [usize; 4],
+    ctx: std::sync::Arc<CudaContextHandle>,
+}
+impl OnlineSpec {
+    fn new(ctx: std::sync::Arc<CudaContextHandle>) -> Self {
+        Self {
+            feed: Feedback::default(),
+            events: [0; 4],
+            ctx,
+        }
+    }
+    pub(super) fn reset(&mut self) {
+        self.feed = Feedback::default();
+    }
+    fn mark(&mut self, i: usize) -> Result<(), String> {
+        unsafe {
+            if self.events[i] == 0 {
+                let mut ev = std::ptr::null_mut();
+                check_cu(
+                    (self.ctx.api.cuEventCreate)(&mut ev, 0),
+                    "spec timing create",
+                )?;
+                self.events[i] = ev as usize;
+            }
+            check_cu(
+                (self.ctx.api.cuEventRecord)(
+                    self.events[i] as *mut c_void,
+                    self.ctx.compute_stream,
+                ),
+                "spec timing record",
+            )?;
+        }
+        Ok(())
+    }
+    fn elapsed(&self, a: usize, b: usize) -> Result<f32, String> {
+        let mut ms = 0.;
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuEventSynchronize)(self.events[b] as *mut c_void),
+                "spec timing wait",
+            )?;
+            let elapsed = self
+                .ctx
+                .api
+                .cuEventElapsedTime
+                .ok_or_else(|| "CUDA event timing unavailable".to_owned())?;
+            check_cu(
+                elapsed(
+                    &mut ms,
+                    self.events[a] as *mut c_void,
+                    self.events[b] as *mut c_void,
+                ),
+                "spec timing elapsed",
+            )?;
+        }
+        Ok(ms * 1000.)
+    }
+}
+impl Drop for OnlineSpec {
+    fn drop(&mut self) {
+        for &ev in &self.events {
+            if ev != 0 {
+                unsafe {
+                    let _ = (self.ctx.api.cuEventDestroy_v2)(ev as *mut c_void);
+                }
+            }
+        }
+    }
+}
+// All times in microseconds. A new controller is constructed for each request.
+#[derive(Clone, Copy)]
+struct Feedback {
+    steps: f32,
+    us: f32,
+    tokens: f32,
+    rows: f32,
+    accepts: f32,
+    cost: f32,
+    m: f32,
+    a: f32,
+    idle: usize,
+}
+impl Default for Feedback {
+    fn default() -> Self {
+        Self {
+            steps: 6.,
+            us: 7. * 6800.,
+            tokens: 15.,
+            rows: 18.,
+            accepts: 9.,
+            cost: 510.,
+            m: 2500.,
+            a: 600.,
+            idle: 0,
+        }
+    }
+}
+#[derive(Clone, Copy)]
+struct Action {
+    // Call MTP below mt. dc/ac/mc gate cumulative mass on the primary,
+    // alternate and MTP chains, respectively. Width includes the anchor.
+    mt: f32,
+    dc: f32,
+    ac: f32,
+    mc: f32,
+    width: usize,
+    k: usize,
+}
+impl Feedback {
+    fn choose(&self) -> Action {
+        let cold = self.m < 0.;
+        let hit = self.accepts / self.rows.max(1.);
+        let width = if hit < 0.35 {
+            4
+        } else if cold && hit <= 0.56 {
+            7
+        } else {
+            8
+        };
+        let mut dc: f32 = if cold {
+            0.44
+        } else if hit < 0.44 {
+            0.25
+        } else {
+            0.34
+        };
+        let mut ac: f32 = if self.a < 0. {
+            0.36
+        } else if cold {
+            0.24
+        } else {
+            0.18
+        };
+        let mut mc: f32 = if cold { 0.30 } else { 0.26 };
+        let mut mt: f32 = if cold && self.idle < 7 { 0. } else { 0.8 };
+        // Amortized fixed cost in microseconds per emitted token.
+        let tax = 5000. * self.steps / self.tokens;
+        if (2650.0..2900.0).contains(&tax) && hit >= 0.42 {
+            dc = dc.min(0.22);
+            mt = mt.max(0.60);
+            ac = ac.min(0.20);
+            mc = mc.min(0.18);
+        }
+        if tax < 2650. && hit >= 0.54 {
+            dc = 0.40;
+            mt = mt.max(0.15);
+            ac = 0.28;
+            mc = 0.26;
+        }
+        Action {
+            mt,
+            dc,
+            ac,
+            mc,
+            width,
+            k: 7,
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn update(
+        &mut self,
+        n: usize,
+        h: [usize; 3],
+        unique: [usize; 3],
+        call: bool,
+        side: bool,
+        us: f32,
+        mtp: f32,
+    ) {
+        let span = 3.0;
+        // Avoid changing a decision on small timing differences.
+        let rate = ((self.us / self.tokens) / 500.).round() * 500.;
+        let price = (self.cost / 250.).round().max(1.) * 250.;
+        let mtp = if call {
+            (mtp.clamp(200., 900.) / 200.).round() * 200.
+        } else {
+            0.
+        };
+        let acc = *h.iter().max().unwrap();
+        // Credit only the extra accepted prefix. Charge only nonshared rows.
+        let value = |j: usize| {
+            let extra = h[j].saturating_sub(h[(j + 1) % 3].max(h[(j + 2) % 3]));
+            (extra as f32) * rate - price * (unique[j] as f32)
+        };
+        if call {
+            self.m =
+                (self.m * (1. - 1. / span) + value(2) - mtp.clamp(80., 900.)).clamp(-3200., 7500.);
+            self.idle = 0;
+        } else {
+            self.idle += 1;
+        }
+        if side {
+            self.a = (self.a * 0.91 + value(1)).clamp(-3500., 5600.);
+        }
+        let keep = 0.93;
+        self.steps = self.steps * keep + 1.;
+        self.us = self.us * keep + us.clamp(3800., 11000.);
+        self.tokens = self.tokens * keep + (acc + 1) as f32;
+        self.rows = self.rows * keep + n as f32;
+        self.accepts = self.accepts * keep + acc as f32;
+        if n >= 2 {
+            let sample = ((us - mtp - 5800.) / (n - 1) as f32).clamp(300., 800.);
+            self.cost = self.cost * 0.94 + sample * 0.06;
+        }
+    }
+}
+fn route_unique(chains: &[Vec<(u32, f32)>; 3], lens: [usize; 3]) -> [usize; 3] {
+    std::array::from_fn(|j| {
+        let common = (0..3)
+            .filter(|&k| j != k)
+            .map(|k| {
+                chains[j]
+                    .iter()
+                    .zip(&chains[k])
+                    .take(lens[k])
+                    .take_while(|(a, b)| a.0 == b.0)
+                    .count()
+            })
+            .max()
+            .unwrap_or(0);
+        lens[j].saturating_sub(common)
+    })
+}
+// Insert shared prefixes only once. The highest-scoring route is emitted last.
+#[derive(Default)]
+struct SelectNode {
+    tok: u32,
+    children: Vec<usize>,
+}
+fn select_dfs(
+    nodes: &[SelectNode],
+    node: usize,
+    from: i32,
+    level: usize,
+    out: &mut Vec<u32>,
+    parent: &mut [i32; Q4_VERIFY_MAX_B],
+    depth: &mut [usize; Q4_VERIFY_MAX_B],
+) {
+    let idx = out.len();
+    parent[idx] = from;
+    depth[idx] = level;
+    out.push(nodes[node].tok);
+    for &c in nodes[node].children.iter().rev() {
+        select_dfs(nodes, c, idx as i32, level + 1, out, parent, depth);
+    }
+}
+fn select_tree(
+    root: u32,
+    chains: &[Vec<(u32, f32)>; 3],
+    cutoff: [f32; 3],
+    cap: usize,
+    width: usize,
+) -> (
+    Vec<u32>,
+    [i32; Q4_VERIFY_MAX_B],
+    [usize; Q4_VERIFY_MAX_B],
+    [usize; 3],
+) {
+    let width = width.clamp(1, Q4_VERIFY_MAX_B);
+    let mut nodes = Vec::with_capacity(width);
+    nodes.push(SelectNode {
+        tok: root,
+        children: Vec::new(),
+    });
+    let mut opts = Vec::with_capacity(16);
+    for (h, chain) in chains.iter().enumerate() {
+        if h == 1
+            && chains[2]
+                .first()
+                .zip(chains[0].first())
+                .is_some_and(|(m, d)| m.0 == d.0)
+        {
+            continue;
+        }
+        let mut prob = 1.0;
+        for (j, &(tok, cf)) in chain.iter().take(cap).enumerate() {
+            if !cf.is_finite() {
+                break;
+            }
+            prob *= cf.clamp(0., 1.);
+            let cutoff = if h == 0 && j == 0 {
+                cutoff[h].min(0.26)
+            } else {
+                cutoff[h]
+            };
+            if prob < cutoff {
+                break;
+            }
+            opts.push((prob, h, j, tok));
+        }
+    }
+    opts.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut cursor = [0usize; 3];
+    let mut lens = [0usize; 3];
+    for (_, h, j, tok) in opts {
+        let prev = cursor[h];
+        let idx = if let Some(&old) = nodes[prev]
+            .children
+            .iter()
+            .find(|&&ix| nodes[ix].tok == tok)
+        {
+            old
+        } else {
+            if nodes.len() >= width {
+                break;
+            }
+            let new = nodes.len();
+            nodes.push(SelectNode {
+                tok,
+                children: Vec::new(),
+            });
+            nodes[prev].children.push(new);
+            new
+        };
+        lens[h] = j + 1;
+        cursor[h] = idx;
+    }
+    let mut tokens = Vec::with_capacity(nodes.len());
+    let mut parent = [-1; Q4_VERIFY_MAX_B];
+    let mut depth = [0usize; Q4_VERIFY_MAX_B];
+    select_dfs(&nodes, 0, -1, 0, &mut tokens, &mut parent, &mut depth);
+    (tokens, parent, depth, lens)
+}
+
+#[test]
+fn adaptive_q6_deduplicates_prefixes_and_bounds_tree_width() {
+    let chains = [
+        vec![(1, 0.7), (2, 0.8), (3, 0.7)],
+        vec![(4, 0.4)],
+        vec![(1, 0.9), (5, 0.5)],
+    ];
+    let (t, p, d, l) = select_tree(9, &chains, [0.1; 3], 7, 8);
+    assert_eq!(l, [3, 0, 2]);
+    assert_eq!(route_unique(&chains, l), [2, 0, 1]);
+    assert_eq!(t.iter().filter(|&&id| id == 1).count(), 1);
+    assert!(WeaverTreePlan::pack_plan(t, p, d, 1).is_some());
+    for w in 1..=8 {
+        let (t, _, d, _) = select_tree(9, &chains, [0.1; 3], 2, w);
+        assert!(t.len() <= w && d.iter().all(|&x| x <= 2));
+    }
+    let invalid = [vec![(1, f32::NAN)], vec![], vec![]];
+    assert_eq!(select_tree(9, &invalid, [0.; 3], 7, 8).0, vec![9]);
+}
+#[test]
+fn adaptive_q6_backs_off_then_retries_unprofitable_mtp() {
+    let mut feed = Feedback::default();
+    for _ in 0..6 {
+        feed.update(6, [0; 3], [2; 3], true, true, 8000., 800.);
+    }
+    assert_eq!(feed.choose().mt, 0.);
+    assert_eq!(feed.choose().width, 4);
+    for _ in 0..7 {
+        feed.update(3, [0; 3], [1, 2, 0], false, true, 6000., 0.);
+    }
+    assert!(feed.choose().mt > 0.);
 }

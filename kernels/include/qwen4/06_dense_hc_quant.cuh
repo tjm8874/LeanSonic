@@ -3792,3 +3792,240 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_reuse_shared(
     }
     q4_pdl_trigger();
 }
+
+// Each 8x128 tile occupies 768 bytes plus eight FP16 row scales in the trailing plane.
+// A lane needs 8 words of B fragments, in (kk, low/high half) order.
+// hi4 and lo2 are packed in MMA order, still six bits per weight.
+namespace q4_shared_q6 {
+struct Raw {
+    uint4 h;
+    uint2 l;
+    uint32_t scales;
+};
+__device__ __forceinline__ Raw fetch(const uint8_t *p, const uint32_t *scale, int tile, int lane) {
+    const uint8_t *v = p + tile * 768;
+    const uint4 *h = reinterpret_cast<const uint4 *>(v) + lane;
+    const uint2 *l = reinterpret_cast<const uint2 *>(v + 512) + lane;
+    Raw r;
+    r.h = q4_ld_stream_u4(h);
+    r.l = q4_ld_stream_u2(l);
+    r.scales = __ldg(scale + tile * 4 + (lane & 3));
+    return r;
+}
+template <bool Fused = false> __device__ __forceinline__ int2 dot(const Raw &r, const uint32_t *x) {
+    auto read_x = [](const uint32_t *p) {
+        if constexpr (Fused)
+            return *p;
+        else
+            return __ldg(p);
+    };
+    const uint4 b0 = q4_bq::unpack_w16_tc(q4_bq::kFmtQ6, make_uint4(r.h.x, r.h.y, r.l.x, 0));
+    const uint4 b1 = q4_bq::unpack_w16_tc(q4_bq::kFmtQ6, make_uint4(r.h.z, r.h.w, r.l.y, 0));
+    int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+    q4_mma_m16n8k32_s8(d0, d1, d2, d3, read_x(x), 0u, read_x(x + 4), 0u, b0.x, b0.y);
+    q4_mma_m16n8k32_s8(d0, d1, d2, d3, read_x(x + 8), 0u, read_x(x + 12), 0u, b0.z, b0.w);
+    q4_mma_m16n8k32_s8(d0, d1, d2, d3, read_x(x + 16), 0u, read_x(x + 20), 0u, b1.x, b1.y);
+    q4_mma_m16n8k32_s8(d0, d1, d2, d3, read_x(x + 24), 0u, read_x(x + 28), 0u, b1.z, b1.w);
+    return make_int2(d0, d1);
+}
+__device__ __forceinline__ float2 factors(uint32_t s, float x) {
+    return make_float2(f16_to_f32(s & 65535u) * x, f16_to_f32(s >> 16) * x);
+}
+__device__ __forceinline__ float2 step(float2 acc, int2 s, float2 f) {
+    return make_float2(fmaf(float(s.x), f.x, acc.x), fmaf(float(s.y), f.y, acc.y));
+}
+} // namespace q4_shared_q6
+
+template <int WARPS, int D, bool Fused = false>
+__device__ __forceinline__ void
+q4_shared_q6_input_core(const void *wm0, float *y0, int rows0, const void *wm1, float *y1, int rows1,
+                        const void *wm2, float *y2, int rows2, const void *wm3, float *y3, int rows3,
+                        const int32_t *xq_pre, const float *xsc_pre, int B) {
+    using namespace q4_shared_q6;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int gid = lane >> 2, sub = lane & 3;
+    int bn = (blockIdx.x * WARPS + warp) * 8;
+    const void *ptr = wm0;
+    float *y = y0;
+    int rows = rows0;
+    if (bn >= rows0 + rows1 + rows2) {
+        bn -= rows0 + rows1 + rows2;
+        ptr = wm3;
+        y = y3;
+        rows = rows3;
+    } else if (bn >= rows0 + rows1) {
+        bn -= rows0 + rows1;
+        ptr = wm2;
+        y = y2;
+        rows = rows2;
+    } else if (bn >= rows0) {
+        bn -= rows0;
+        ptr = wm1;
+        y = y1;
+        rows = rows1;
+    }
+    const bool live = bn < rows;
+    const uint8_t *p = static_cast<const uint8_t *>(ptr);
+    const uint32_t *sc = live ? reinterpret_cast<const uint32_t *>(p + rows * 1536) : nullptr;
+    const int t = bn * 2;
+    Raw q[D];
+    if (live) {
+#pragma unroll
+        for (int j = 0; j < D; ++j)
+            q[j] = fetch(p, sc, t + j, lane);
+    }
+    q4_pdl_wait();
+    // Only the solo kernel materializes one activation in shared memory.
+    if constexpr (Fused) {
+        __shared__ int4 qx[128];
+        __shared__ float sx[16];
+        for (int i = warp; i < 16; i += WARPS)
+            q4_bq::quant_x128_warp_i8(reinterpret_cast<const float *>(xq_pre), i, lane,
+                                      reinterpret_cast<int32_t *>(qx), sx);
+        __syncthreads();
+        xq_pre = reinterpret_cast<const int32_t *>(qx);
+        xsc_pre = sx;
+    }
+    float2 sum = make_float2(0.f, 0.f);
+    if (live) {
+        int gm = gid < B ? gid : B - 1;
+        const uint32_t *x = reinterpret_cast<const uint32_t *>(xq_pre) + gm * 512 + sub;
+#pragma unroll 1
+        for (int cb = 0; cb < 16; cb++) {
+            Raw r = q[0];
+#pragma unroll
+            for (int j = 1; j < D; j++)
+                q[j - 1] = q[j];
+            if (cb + D < 16)
+                q[D - 1] = fetch(p, sc, t + cb + D, lane);
+            float2 f = factors(r.scales, Fused ? xsc_pre[cb] : __ldg(xsc_pre + gm * 16 + cb));
+            sum = step(sum, dot<Fused>(r, x + cb * 32), f);
+        }
+    }
+    q4_pdl_trigger();
+    if (live && gid < B)
+        *reinterpret_cast<float2 *>(y + gid * rows + bn + sub * 2) = sum;
+}
+
+template <int NW>
+__device__ __forceinline__ void q4_shared_q6_output_core(const void *wm, const int32_t *xq, const float *xs,
+                                                         float *y, int B, int op) {
+    using namespace q4_shared_q6;
+    using namespace q4_bq;
+    const int lane = threadIdx.x & 31, kw = threadIdx.x >> 5;
+    const int gid = lane >> 2, sub = lane & 3, gm = gid < B ? gid : B - 1;
+    const uint8_t *p = static_cast<const uint8_t *>(wm);
+    const uint32_t *scales = reinterpret_cast<const uint32_t *>(p + 2048 * 3072);
+    const int t = blockIdx.x * 32;
+    Raw cur = fetch(p, scales, t + kw, lane);
+    q4_pdl_wait();
+    const uint32_t *x = reinterpret_cast<const uint32_t *>(xq) + gm * 1024 + sub;
+    float2 sum = make_float2(0.f, 0.f);
+    // Ping-pong so warp 0 reduces K blocks in their original order.
+    __shared__ int2 parts[2][NW - 1][32];
+    __shared__ float2 fac[2][NW - 1][32];
+#pragma unroll 1
+    for (int j = 0; j < 32 / NW; j++) {
+        const int cb = j * NW + kw, st = j & 1;
+        Raw r = cur;
+        if (cb + NW < 32)
+            cur = fetch(p, scales, t + cb + NW, lane);
+        float2 f = factors(r.scales, __ldg(xs + gm * 32 + cb));
+        int2 v = dot(r, x + cb * 32);
+        if (kw > 0) {
+            parts[st][kw - 1][lane] = v;
+            fac[st][kw - 1][lane] = f;
+        } else
+            sum = step(sum, v, f);
+        __syncthreads();
+        if (kw == 0) {
+#pragma unroll
+            for (int k = 0; k < NW - 1; k++)
+                sum = step(sum, parts[st][k][lane], fac[st][k][lane]);
+        }
+    }
+    q4_pdl_trigger();
+    if (kw == 0 && gid < B)
+        *reinterpret_cast<float2 *>(y + gid * 2048 + blockIdx.x * 8 + sub * 2) =
+            make_float2(apply_post_op(sum.x, op), apply_post_op(sum.y, op));
+}
+
+extern "C" __global__ void __launch_bounds__(128, 4) q4_share_input(
+    const void *__restrict__ wm0, const void *__restrict__ wa0, const uint16_t *__restrict__ ws0,
+    float *__restrict__ y0, int rows0, const void *__restrict__ wm1, const void *__restrict__ wa1,
+    const uint16_t *__restrict__ ws1, float *__restrict__ y1, int rows1, const void *__restrict__ wm2,
+    const void *__restrict__ wa2, const uint16_t *__restrict__ ws2, float *__restrict__ y2, int rows2,
+    const void *__restrict__ wm3, const void *__restrict__ wa3, const uint16_t *__restrict__ ws3,
+    float *__restrict__ y3, int rows3, const float *x_f32_unused, const int32_t *xq_pre, const float *xsc_pre,
+    int cols, int B, int fmt) {
+    q4_shared_q6_input_core<4, 2>(wm0, y0, rows0, wm1, y1, rows1, wm2, y2, rows2, wm3, y3, rows3, xq_pre,
+                                  xsc_pre, B);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2)
+    q4_share_output(const void *__restrict__ w_main, const void *__restrict__ w_aux,
+                    const uint16_t *__restrict__ w_sc_f16, const float *x_f32_unused, const int32_t *xq_pre,
+                    const float *xsc_pre, float *__restrict__ y, int rows, int cols, int B, int fmt,
+                    int post_op) {
+    q4_shared_q6_output_core<8>(w_main, xq_pre, xsc_pre, y, B, post_op);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 4)
+    q4_share_one(const void *__restrict__ w_main, const void *__restrict__ w_aux,
+                 const uint16_t *__restrict__ w_sc_f16, const float *x_f32_unused, const int32_t *xq_pre,
+                 const float *xsc_pre, float *__restrict__ y, int rows, int cols, int B, int fmt,
+                 int post_op) {
+    const int m = blockIdx.y * 8;
+    q4_shared_q6_input_core<4, 2>(w_main, y + m * rows, rows, nullptr, nullptr, 0, nullptr, nullptr, 0,
+                                  nullptr, nullptr, 0, xq_pre + m * 512, xsc_pre + m * 16, min(B - m, 8));
+}
+extern "C" __global__ void __launch_bounds__(128, 4)
+    q4_share_b1(const void *__restrict__ wm0, const void *__restrict__ wa0, const uint16_t *__restrict__ ws0,
+                float *__restrict__ y0, int rows0, const void *__restrict__ wm1, const void *__restrict__ wa1,
+                const uint16_t *__restrict__ ws1, float *__restrict__ y1, int rows1,
+                const void *__restrict__ wm2, const void *__restrict__ wa2, const uint16_t *__restrict__ ws2,
+                float *__restrict__ y2, int rows2, const void *__restrict__ wm3, const void *__restrict__ wa3,
+                const uint16_t *__restrict__ ws3, float *__restrict__ y3, int rows3,
+                const float *x_f32_unused, const int32_t *xq_pre, const float *xsc_pre, int cols, int B,
+                int fmt) {
+    q4_shared_q6_input_core<4, 2, true>(wm0, y0, rows0, wm1, y1, rows1, wm2, y2, rows2, wm3, y3, rows3,
+                                        reinterpret_cast<const int32_t *>(x_f32_unused), nullptr, 1);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4)
+    q4_share_unpack(const void *h, const void *l, const uint16_t *sc, uint8_t *out, uint16_t *os, int rows,
+                    int cols, int stride, int fmt) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, sub = lane & 3, r = lane >> 2;
+    const int n = cols / 128, t = blockIdx.x * 8 + warp, row = (t / n) * 8 + r, cb = t % n;
+    if (row >= rows)
+        return;
+    const auto w = q4_shared_q6::fetch((const uint8_t *)h, (const uint32_t *)sc, t, lane);
+    uint4 u = q4_bq::unpack_w16_tc(q4_bq::kFmtQ6, make_uint4(w.h.x, w.h.y, w.l.x, 0));
+    uint4 v = q4_bq::unpack_w16_tc(q4_bq::kFmtQ6, make_uint4(w.h.z, w.h.w, w.l.y, 0));
+    __shared__ uint32_t sm[8][8][36];
+    uint32_t *p = sm[warp][r] + sub;
+    p[0] = u.x;
+    p[4] = u.y;
+    p[8] = u.z;
+    p[12] = u.w;
+    p[16] = v.x;
+    p[20] = v.y;
+    p[24] = v.z;
+    p[28] = v.w;
+    __syncwarp();
+    if (os && sub == 0)
+        os[row * stride + cb] = sc[t * 8 + r];
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        const int rr = t / n * 8 + j;
+        reinterpret_cast<uint32_t *>(out + rr * cols + cb * 128)[lane] = sm[warp][j][lane];
+    }
+}
+extern "C" __global__ void __launch_bounds__(256, 2)
+    q4_share_many(const void *__restrict__ w_main, const void *__restrict__ w_aux,
+                  const uint16_t *__restrict__ w_sc_f16, const float *x_f32_unused, const int32_t *xq_pre,
+                  const float *xsc_pre, float *__restrict__ y, int rows, int cols, int B, int fmt,
+                  int post_op) {
+    q4_shared_q6_output_core<8>(w_main, xq_pre + blockIdx.y * 8192, xsc_pre + blockIdx.y * 256,
+                                y + blockIdx.y * 16384, min(8, B - int(blockIdx.y) * 8), post_op);
+}

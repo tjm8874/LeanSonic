@@ -199,6 +199,35 @@ impl Qwen4GpuEngine {
                     (&mut fmt as *mut i32).cast(),
                     (&mut po as *mut i32).cast(),
                 ];
+                if bq.shared_q6 {
+                    if xq == 0 {
+                        (xq, xs) = self.share_quant_one(stream, x, cols, 1)?;
+                        args[4] = (&mut xq as *mut CUdeviceptr).cast();
+                        args[5] = (&mut xs as *mut CUdeviceptr).cast();
+                    }
+                    let gy = 1;
+                    if cols == 2048 && post_op == 0 && rows % 32 == 0 {
+                        return self.launch_pdl_on_stream(
+                            stream,
+                            self.fns.share_one,
+                            rows as u32 / 32,
+                            gy,
+                            128,
+                            &mut args,
+                        );
+                    }
+                    if cols == 4096 && rows == 2048 {
+                        return self.launch_pdl_on_stream(
+                            stream,
+                            self.fns.share_output,
+                            256,
+                            gy,
+                            256,
+                            &mut args,
+                        );
+                    }
+                    return Err("unsupported shared Q6 shape".into());
+                }
                 if rows <= 640 && cols >= 2048 {
                     self.launch_pdl_on_stream(
                         stream,
@@ -1405,6 +1434,36 @@ impl Qwen4GpuEngine {
         let gx = (plan & 0xFFFF) as u32;
         let bx = ((plan >> 16) & 0xFFFF) as u32;
         let kid = (plan >> 32) & 0xFF;
+        if t0.0.shared_q6
+            || t1.0.shared_q6
+            || t2.is_some_and(|a| a.0.shared_q6)
+            || t3.is_some_and(|a| a.0.shared_q6)
+        {
+            if !t0.0.shared_q6
+                || !t1.0.shared_q6
+                || t2.is_some_and(|a| !a.0.shared_q6)
+                || t3.is_some_and(|a| !a.0.shared_q6)
+                || cols != 2048
+                || !tot_rows.is_multiple_of(32)
+            {
+                return Err("mixed shared Q6 group".into());
+            }
+            if b == 1 && xq_pre == 0 {
+                return self.launch_pdl(self.fns.share_b1, tot_rows / 32, 1, 128, &mut args);
+            }
+            if b > 8 {
+                for (a, y, n) in [Some(t0), Some(t1), t2, t3].into_iter().flatten() {
+                    self.gemv_bq_launch(a, x_f32, xq_pre, xsc_pre, y, n, cols, b, 0)?;
+                }
+                return Ok(());
+            }
+            if xq_pre == 0 {
+                (xq, xs) = self.share_quant_one(self.ctx.compute_stream, x_f32, cols, b)?;
+                args[21] = (&mut xq as *mut CUdeviceptr).cast();
+                args[22] = (&mut xs as *mut CUdeviceptr).cast();
+            }
+            return self.launch_pdl(self.fns.share_input, tot_rows / 32, 1, 128, &mut args);
+        }
         match kid {
             1 => return self.launch_pdl(self.fns.bq_gemv_multi4_b1, gx, 1, bx, &mut args),
             2 => {

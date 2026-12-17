@@ -317,6 +317,42 @@ impl Qwen4GpuEngine {
         let qsa_kv_cap = bkv_cfg.map_or(max_ctx, |(_, cap)| cap);
         let max_idx_blocks_qsa = (qsa_kv_cap >> 2) + 16;
         let idx_block_k_bytes = max_idx_blocks_qsa * 128 * 2;
+        // Decide once, before any graph capture or device upload. Never keep a
+        // second copy for verification. Unsupported opt-ins fail at load time.
+        let shared_q6 = std::env::var("LEANSONIC_Q4_ADAPTIVE_Q6").as_deref() == Ok("1");
+        let mut share_plan = DeviceArenaPlan::new(DEVICE_ARENA_DEFAULT_ALIGN)?;
+        let mut share_ids = BTreeMap::new();
+        if shared_q6 {
+            if kv_mode != 1
+                || !ctx.device_name.contains("PRO 4500")
+                || ctx.compute_capability() != Some((12, 0))
+                || ctx.device_attr(crate::cuda_ffi::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
+                    != Some(82)
+                || ctx.device_attr(crate::cuda_ffi::CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE)
+                    != Some(64 * 1024 * 1024)
+            {
+                return Err("adaptive Q6 requires PRO 4500 / INT8 KV".into());
+            }
+            for (name, q) in bq_cache.iter() {
+                if q.fmt != dense_quant::Q4DenseFmt::Q6
+                    || !(name.contains(".linear_attn.") || name.contains(".self_attn."))
+                {
+                    continue;
+                }
+                let input = q.cols == 2048 && matches!(q.rows, 512 | 640 | 4096 | 8192);
+                let output = q.cols == 4096 && q.rows == 2048;
+                if input || output {
+                    share_ids.insert(
+                        name.clone(),
+                        share_plan.reserve(q.rows * (q.cols / 128) * 98)?,
+                    );
+                }
+            }
+            if share_ids.len() != 140 {
+                return Err(format!("unexpected Q6 plane count {}", share_ids.len()));
+            }
+        }
+        let mut share_arena = share_plan.build_zeroed(&ctx)?;
         let mut qsa_idx_plan = DeviceArenaPlan::new(DEVICE_ARENA_DEFAULT_ALIGN)?;
         let mut qsa_idx_ids = Vec::with_capacity(Q4_LAYERS / 4);
         let mut qsa_idx_proj_ids: [Option<crate::cuda_ffi::ArenaSliceId>; Q4_LAYERS] =
@@ -339,6 +375,9 @@ impl Qwen4GpuEngine {
             }
             let idx_proj_name =
                 format!("model.language_model.layers.{l}.self_attn.indexer.index_qk_proj.weight");
+            if share_ids.contains_key(&idx_proj_name) {
+                continue;
+            }
             if let Some(q) = bq_cache.get(&idx_proj_name) {
                 if q.main.len() > crate::cuda_ffi::CUDA_DRIVER_SUBALLOC_MAX_BYTES
                     && !q
@@ -642,17 +681,42 @@ impl Qwen4GpuEngine {
                 ples.push(None);
             }
 
+            let mut load_attn = |pool: &mut DeviceArenaPool,
+                                 st: &ShardedSafeTensors,
+                                 name: &str,
+                                 use_q8: bool,
+                                 cache: &BTreeMap<String, QuantizedPlaneHost>|
+             -> Result<DenseWeight, String> {
+                if let Some(id) = share_ids.remove(name) {
+                    let q = &cache[name];
+
+                    let packed = dense_quant::reorder_q6(q);
+                    let owner = std::sync::Arc::new(share_arena.take(id));
+                    owner.copy_from_host_bytes(&packed)?;
+                    let n = q.main.len() + q.aux.len();
+                    let main = DeviceBuf::subslice(&owner, 0, n)?;
+                    let scales_f16 = DeviceBuf::subslice(&owner, n, q.scales_f16.len() * 2)?;
+                    return Ok(DenseWeight::BlockQuant(BlockQuantGpu {
+                        shared_q6: true,
+                        fmt: q.fmt,
+                        main,
+                        aux: None,
+                        scales_f16,
+                    }));
+                }
+                load_dense_profiled(pool, st, name, use_q8, cache)
+            };
             if l % 4 != 3 {
                 let ap = format!("{lp}.linear_attn");
                 attns.push(AttnLayerGpu::Gdn {
-                    in_proj_qkv: load_dense_profiled(
+                    in_proj_qkv: load_attn(
                         &mut static_pool,
                         &sharded,
                         &format!("{ap}.in_proj_qkv.weight"),
                         use_q8_dense,
                         &bq_cache,
                     )?,
-                    in_proj_z: load_dense_profiled(
+                    in_proj_z: load_attn(
                         &mut static_pool,
                         &sharded,
                         &format!("{ap}.in_proj_z.weight"),
@@ -681,7 +745,7 @@ impl Qwen4GpuEngine {
                         &sharded,
                         &format!("{ap}.norm.weight"),
                     )?,
-                    out_proj: load_dense_profiled(
+                    out_proj: load_attn(
                         &mut static_pool,
                         &sharded,
                         &format!("{ap}.out_proj.weight"),
@@ -737,6 +801,7 @@ impl Qwen4GpuEngine {
                                 };
                                 let scales_f16 = static_pool.from_host_bytes(sc_bytes)?;
                                 DenseWeight::BlockQuant(BlockQuantGpu {
+                                    shared_q6: false,
                                     fmt: q.fmt,
                                     main,
                                     aux,
@@ -754,7 +819,7 @@ impl Qwen4GpuEngine {
                                 }
                             }
                         } else {
-                            load_dense_profiled(
+                            load_attn(
                                 &mut static_pool,
                                 &sharded,
                                 &idx_proj_name,
@@ -780,21 +845,21 @@ impl Qwen4GpuEngine {
                     };
                 let _max_idx_blocks = (max_ctx >> 2) + 16;
                 attns.push(AttnLayerGpu::Qsa {
-                    q_proj: load_dense_profiled(
+                    q_proj: load_attn(
                         &mut static_pool,
                         &sharded,
                         &format!("{sp}.q_proj.weight"),
                         use_q8_dense,
                         &bq_cache,
                     )?,
-                    k_proj: load_dense_profiled(
+                    k_proj: load_attn(
                         &mut static_pool,
                         &sharded,
                         &format!("{sp}.k_proj.weight"),
                         use_q8_dense,
                         &bq_cache,
                     )?,
-                    v_proj: load_dense_profiled(
+                    v_proj: load_attn(
                         &mut static_pool,
                         &sharded,
                         &format!("{sp}.v_proj.weight"),
@@ -811,7 +876,7 @@ impl Qwen4GpuEngine {
                         &sharded,
                         &format!("{sp}.k_norm.weight"),
                     )?,
-                    o_proj: load_dense_profiled(
+                    o_proj: load_attn(
                         &mut static_pool,
                         &sharded,
                         &format!("{sp}.o_proj.weight"),
@@ -1221,6 +1286,9 @@ impl Qwen4GpuEngine {
             }
         }
 
+        if !share_ids.is_empty() {
+            return Err("unused Q6 planes".into());
+        }
         let (raw_free_after, _) = ctx.mem_info()?;
         let used_after_moe = raw_total_vram.saturating_sub(raw_free_after);
         let free_after = vram_budget_override.map_or(raw_free_after, |b| {
@@ -1253,6 +1321,11 @@ impl Qwen4GpuEngine {
             && force_q8_dense.is_none()
             && ctx.compute_capability().is_some_and(|(maj, _)| maj >= 12)
             && std::env::var("LEANSONIC_Q4_PF_FP8").ok().as_deref() != Some("0");
+        if shared_q6 && (!want_pf_fp8 || prefill_dense_nvfp4.is_enabled()) {
+            return Err(
+                "adaptive Q6 requires resident FP8 prefill without spill or NVFP4 prefill".into(),
+            );
+        }
         let launch_unpack = |bq: &dense_quant::BlockQuantGpu,
                              dst_i8: CUdeviceptr,
                              dst_sc: CUdeviceptr,
@@ -1279,18 +1352,22 @@ impl Qwen4GpuEngine {
                 (&mut sv as *mut i32).cast(),
                 (&mut fv as *mut i32).cast(),
             ];
-            let _contract = fns.pf_unpack_bq_to_i8.build_contract(
-                ((cols / 128) as u32, rows.div_ceil(8) as u32, 1),
-                256,
-                0,
-                false,
-            )?;
+            let (kernel, gx, gy) = if bq.shared_q6 {
+                (fns.share_unpack, (rows * cols / 8192) as u32, 1)
+            } else {
+                (
+                    fns.pf_unpack_bq_to_i8,
+                    (cols / 128) as u32,
+                    rows.div_ceil(8) as u32,
+                )
+            };
+            let _contract = kernel.build_contract((gx, gy, 1), 256, 0, false)?;
             unsafe {
                 check_cu(
                     (ctx.api.cuLaunchKernel)(
-                        fns.pf_unpack_bq_to_i8.func,
-                        (cols / 128) as u32,
-                        rows.div_ceil(8) as u32,
+                        kernel.func,
+                        gx,
+                        gy,
                         1,
                         256,
                         1,
@@ -1634,6 +1711,15 @@ impl Qwen4GpuEngine {
                     pf_qsa_ids[l] = Some(pf_qsa_plan.reserve((8192 + 512 + 512 + n3) * Q4_D)?);
                 }
             }
+            let mut pf_scale_ids = [None; Q4_LAYERS];
+            if shared_q6 && want_pf_fp8 && pf_qsa_ids.iter().flatten().count() == 10 {
+                // 10 * 19.25 MiB rounded to 194 MiB. Ten 128 KiB scale planes fit the tail.
+                for (l, id) in pf_qsa_ids.iter().enumerate() {
+                    if id.is_some() {
+                        pf_scale_ids[l] = Some(pf_qsa_plan.reserve(Q4_D * 32 * 2)?);
+                    }
+                }
+            }
             let mut pf_qsa_arena = pf_qsa_plan.build_zeroed(&ctx)?;
             for (l, layer) in layers.iter().enumerate() {
                 let lp = format!("model.language_model.layers.{l}");
@@ -1761,7 +1847,11 @@ impl Qwen4GpuEngine {
                                     16,
                                 )?;
                                 let oi = static_pool.alloc_zeroed(Q4_D * 4096)?;
-                                let os = static_pool.alloc_zeroed(Q4_D * 32 * 2)?;
+                                let os = if let Some(id) = pf_scale_ids[l].take() {
+                                    pf_qsa_arena.take(id)
+                                } else {
+                                    static_pool.alloc_zeroed(Q4_D * 32 * 2)?
+                                };
                                 quant_sharded_e4m3(&k_out, oi.ptr, os.ptr, Q4_D, 4096, 32)?;
                                 Some(Q4LayerPfW8 {
                                     is_fp8: true,
@@ -1845,7 +1935,11 @@ impl Qwen4GpuEngine {
                                     )?;
                                 }
                                 let oi = static_pool.alloc_zeroed(Q4_D * 4096)?;
-                                let os = static_pool.alloc_zeroed(Q4_D * 32 * 2)?;
+                                let os = if let Some(id) = pf_scale_ids[l].take() {
+                                    pf_qsa_arena.take(id)
+                                } else {
+                                    static_pool.alloc_zeroed(Q4_D * 32 * 2)?
+                                };
                                 quant_sharded_e4m3(&k_o, oi.ptr, os.ptr, Q4_D, 4096, 32)?;
                                 Some(Q4LayerPfW8 {
                                     is_fp8: true,
@@ -1995,6 +2089,12 @@ impl Qwen4GpuEngine {
                 pf_layer_w8.push(None);
                 pf_layer_nvfp4.push(None);
             }
+        }
+        if shared_q6
+            && (pf_layer_w8.iter().flatten().filter(|w| w.is_fp8).count() != Q4_LAYERS
+                || pf_layer_nvfp4.iter().any(Option::is_some))
+        {
+            return Err("adaptive Q6 requires resident FP8 prefill for every layer".into());
         }
         // Pack all single-token decode scratch buffers into one exact contiguous arena (`#772`).
         let mut dec_plan = DeviceArenaPlan::new(DEVICE_ARENA_DEFAULT_ALIGN)?;
@@ -2363,6 +2463,8 @@ impl Qwen4GpuEngine {
             pctree: weaver_tree::PcTreeConfig::from_env(),
             taps_budget_max: None,
             tree_spec_tau: None,
+            adaptive_q6: shared_q6,
+            online_spec: None,
             spec_windows: 0,
             mtp_tree_fires: 0,
             mtp_tree_rescues: 0,

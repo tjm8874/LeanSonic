@@ -39,9 +39,21 @@ impl Qwen4GpuEngine {
             (&mut fv as *mut i32).cast(),
         ];
         self.launch_pdl(
-            self.fns.pf_unpack_bq_to_i8,
-            (cols / 128) as u32,
-            rows.div_ceil(8) as u32,
+            if bq.shared_q6 {
+                self.fns.share_unpack
+            } else {
+                self.fns.pf_unpack_bq_to_i8
+            },
+            if bq.shared_q6 {
+                (rows * cols / 1024 / 8) as u32
+            } else {
+                (cols / 128) as u32
+            },
+            if bq.shared_q6 {
+                1
+            } else {
+                rows.div_ceil(8) as u32
+            },
             256,
             &mut args,
         )
@@ -498,16 +510,26 @@ impl Qwen4GpuEngine {
                             self.pf_unpack_bq_scratch(
                                 bq,
                                 pf.unpack_w_i8.ptr,
-                                0,
+                                if bq.shared_q6 { pf.unpack_w_sc.ptr } else { 0 },
                                 n as usize,
                                 k as usize,
                             )?;
-                            (pf.unpack_w_i8.ptr, bq.scales_f16.ptr)
+                            (
+                                pf.unpack_w_i8.ptr,
+                                if bq.shared_q6 {
+                                    pf.unpack_w_sc.ptr
+                                } else {
+                                    bq.scales_f16.ptr
+                                },
+                            )
                         };
                         return self.pf_launch_w8a8_streamk(
                             wi_ptr, ws_ptr, xq_ptr, xs_ptr, y, 0, 0, 0, m, k, n, 0, 0, 0, 1,
                             post_op,
                         );
+                    }
+                    if bq.shared_q6 {
+                        return self.gemv_bq_launch(bq, x, xq_ptr, xs_ptr, y, n, k, m, post_op);
                     }
                     let mut wm = bq.main.ptr;
                     let mut wa = bq.aux.as_ref().map_or(0, |buf| buf.ptr);

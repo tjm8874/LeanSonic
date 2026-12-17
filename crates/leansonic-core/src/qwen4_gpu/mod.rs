@@ -217,6 +217,12 @@ struct Q4Kernels {
     front_short: VerifiedCuFunction,
     front_gdn: VerifiedCuFunction,
     moe_combine: VerifiedCuFunction,
+    share_b1: VerifiedCuFunction,
+    share_one: VerifiedCuFunction,
+    share_unpack: VerifiedCuFunction,
+    share_many: VerifiedCuFunction,
+    share_input: VerifiedCuFunction,
+    share_output: VerifiedCuFunction,
     moe_up_early: VerifiedCuFunction,
     moe_down_only: VerifiedCuFunction,
     pf_moe_nvfp4_up_grouped: VerifiedCuFunction,
@@ -485,6 +491,12 @@ impl Q4Kernels {
             front_short: load("q4_front_short")?,
             front_gdn: load("q4_front_gdn")?,
             moe_combine: load("q4_moe_combine")?,
+            share_b1: load("q4_share_b1")?,
+            share_one: load("q4_share_one")?,
+            share_unpack: load("q4_share_unpack")?,
+            share_many: load("q4_share_many")?,
+            share_input: load("q4_share_input")?,
+            share_output: load("q4_share_output")?,
             moe_up_early: load("q4_moe_up_early")?,
             moe_down_only: load("q4_moe_down_only")?,
             pf_moe_nvfp4_up_grouped: {
@@ -1316,6 +1328,8 @@ pub struct Qwen4GpuEngine {
     pub pctree: weaver_tree::PcTreeConfig,
     pub taps_budget_max: Option<usize>,
     pub tree_spec_tau: Option<f32>,
+    adaptive_q6: bool,
+    online_spec: Option<mtp::OnlineSpec>,
     pub spec_windows: usize,
     pub mtp_tree_fires: usize,
     pub mtp_tree_rescues: usize,
@@ -1424,6 +1438,9 @@ impl Qwen4GpuEngine {
         self.logits_dirty_forbid.set(false);
         self.logits_dirty_allow_bitset.set(false);
         self.has_multilingual_tok.set(false);
+        if let Some(ctrl) = self.online_spec.as_mut() {
+            ctrl.reset();
+        }
         self.spec_windows = 0;
         self.has_decode_tokens = false;
         if self
@@ -2531,6 +2548,35 @@ impl Qwen4GpuEngine {
         }
     }
 
+    fn share_quant_one(
+        &self,
+        stream: crate::cuda_ffi::CUstream,
+        mut x: CUdeviceptr,
+        mut cols: i32,
+        b: i32,
+    ) -> Result<(CUdeviceptr, CUdeviceptr), String> {
+        if b != 1 || x == 0 || !matches!(cols, 2048 | 4096) {
+            return Err("unsupported shared Q6 activation".into());
+        }
+        let mut q = self.d_flist_xq.ptr;
+        let mut s = self.d_flist_xsc.ptr;
+        let mut args: [*mut c_void; 4] = [
+            (&mut x as *mut CUdeviceptr).cast(),
+            (&mut q as *mut CUdeviceptr).cast(),
+            (&mut s as *mut CUdeviceptr).cast(),
+            (&mut cols as *mut i32).cast(),
+        ];
+        self.launch_pdl_on_stream(
+            stream,
+            self.fns.bq_i8_quant_act_w8,
+            cols as u32 / 1024,
+            1,
+            256,
+            &mut args,
+        )?;
+        Ok((q, s))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn gemv_bq_launch(
         &self,
@@ -2571,6 +2617,39 @@ impl Qwen4GpuEngine {
             (&mut fmt as *mut i32).cast(),
             (&mut po as *mut i32).cast(),
         ];
+        if bq.shared_q6 {
+            if xq == 0 {
+                (xq, xs) = self.share_quant_one(self.ctx.compute_stream, x_f32, cols, b)?;
+                args[4] = (&mut xq as *mut CUdeviceptr).cast();
+                args[5] = (&mut xs as *mut CUdeviceptr).cast();
+            }
+            let gy = (b as u32).div_ceil(8);
+            if cols == 2048 && post_op == 0 && rows % 32 == 0 {
+                return self.launch_pdl_on_stream(
+                    self.ctx.compute_stream,
+                    self.fns.share_one,
+                    rows as u32 / 32,
+                    gy,
+                    128,
+                    &mut args,
+                );
+            }
+            if cols == 4096 && rows == 2048 {
+                return self.launch_pdl_on_stream(
+                    self.ctx.compute_stream,
+                    if gy == 1 {
+                        self.fns.share_output
+                    } else {
+                        self.fns.share_many
+                    },
+                    256,
+                    gy,
+                    256,
+                    &mut args,
+                );
+            }
+            return Err("unsupported shared Q6 shape".into());
+        }
         let pf64_ctas = (rows as u32 / 64).saturating_mul((b as u32).div_ceil(128));
         if b >= 96
             && pf64_ctas >= 32

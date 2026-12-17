@@ -361,6 +361,8 @@ pub struct QuantizedPlaneHost {
 
 /// GPU-resident Planar Block-128 quantized matrix.
 pub struct BlockQuantGpu {
+    /// MMA-ordered 8x128 tiles and trailing scales in one allocation. No planar aux.
+    pub(super) shared_q6: bool,
     pub fmt: Q4DenseFmt,
     pub main: DeviceBuf,
     pub aux: Option<DeviceBuf>,
@@ -380,6 +382,7 @@ impl BlockQuantGpu {
         };
         let scales_f16 = DeviceBuf::from_host_bytes(ctx, sc_bytes)?;
         Ok(Self {
+            shared_q6: false,
             fmt: h.fmt,
             main,
             aux,
@@ -402,6 +405,7 @@ impl BlockQuantGpu {
         };
         let scales_f16 = pool.from_host_bytes(sc_bytes)?;
         Ok(Self {
+            shared_q6: false,
             fmt: h.fmt,
             main,
             aux,
@@ -1007,4 +1011,88 @@ pub fn load_or_build_quant_cache(
     }
 
     Ok((built, false))
+}
+
+// Exact bit permutation. Every 8x128 tile contains 32 lanes x (16+8) bytes.
+// Output row pairs for the accumulator are consecutive in the scale array.
+pub(super) fn reorder_q6(h: &QuantizedPlaneHost) -> Vec<u8> {
+    assert_eq!(h.rows % 8, 0);
+    assert_eq!(h.cols % 128, 0);
+    let nc = h.cols / 128;
+    let tiles = h.rows / 8 * nc;
+    assert_eq!(h.main.len(), tiles * 512);
+    assert_eq!(h.aux.len(), tiles * 256);
+    assert_eq!(h.scales_f16.len(), tiles * 8);
+    let mut dst = vec![0u8; tiles * 784];
+    let load =
+        |bytes: &[u8], off: usize| u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+    for tile in 0..tiles {
+        let first = (tile / nc) * 8 * nc + tile % nc;
+        for row in 0..8 {
+            let bi = first + row * nc;
+            let sc = tiles * 768 + 16 * tile + 2 * row;
+            dst[sc..sc + 2].copy_from_slice(&h.scales_f16[bi].to_le_bytes());
+            for sub in 0..4 {
+                let lane = row * 4 + sub;
+                let hi = tile * 768 + lane * 16;
+                let lo = tile * 768 + 512 + lane * 8;
+                for pair in 0..2 {
+                    let mut z = 0u32;
+                    for half in 0..2 {
+                        let kk = pair * 2 + half;
+                        let high_at = bi * 64 + kk * 16 + (sub / 2) * 4;
+                        let g0 = load(&h.main, high_at);
+                        let g1 = load(&h.main, high_at + 8);
+                        let shift = if sub % 2 == 0 { 4 } else { 0 };
+                        let packed =
+                            (((g0 >> shift) & 0x0f0f0f0f) << 4) | ((g1 >> shift) & 0x0f0f0f0f);
+                        dst[hi + kk * 4..hi + kk * 4 + 4].copy_from_slice(&packed.to_le_bytes());
+                        let low_at = bi * 32 + kk * 8;
+                        for part in 0..2 {
+                            let src = load(&h.aux, low_at + part * 4);
+                            z |= ((src >> (2 * sub)) & 0x03030303) << (4 * half + 2 * part);
+                        }
+                    }
+                    dst[lo + pair * 4..lo + pair * 4 + 4].copy_from_slice(&z.to_le_bytes());
+                }
+            }
+        }
+    }
+    dst
+}
+
+#[test]
+fn shared_q6_preserves_payload_and_tile_scales() {
+    let h = QuantizedPlaneHost {
+        fmt: Q4DenseFmt::Q6,
+        rows: 16,
+        cols: 256,
+        main: (0..2048).map(|i| (i * 73 + i / 256) as u8).collect(),
+        aux: (0..1024).map(|i| (i * 13 + i / 256) as u8).collect(),
+        scales_f16: (0..32).map(|i| i * 101).collect(),
+    };
+    let packed = reorder_q6(&h);
+    assert_eq!(
+        packed.len(),
+        h.main.len() + h.aux.len() + 2 * h.scales_f16.len()
+    );
+    for block in 0..32 {
+        let tile = block / 16 * 2 + block % 2;
+        let row = block / 2 % 8;
+        let sc = 4 * 768 + tile * 16 + row * 2;
+        assert_eq!(&packed[sc..sc + 2], &h.scales_f16[block].to_le_bytes());
+        for k in 0..128 {
+            let lane = row * 4 + k / 4 % 4;
+            let j = k / 32;
+            let hi = h.main[64 * block + 16 * j + k % 4 + 4 * (k / 8 % 2) + 8 * (k / 16 % 2)];
+            let lo = h.aux[32 * block + 8 * j + k % 4 + 4 * (k / 16 % 2)];
+            let x = packed[768 * tile + lane * 16 + j * 4 + k % 4];
+            let y = packed[768 * tile + 512 + lane * 8 + j / 2 * 4 + k % 4];
+            assert_eq!(
+                (x >> (4 - 4 * (k / 16 % 2))) & 15,
+                (hi >> (4 - 4 * (k / 4 % 2))) & 15
+            );
+            assert_eq!((y >> (2 * (k / 16 % 4))) & 3, (lo >> (2 * (k / 4 % 4))) & 3);
+        }
+    }
 }
