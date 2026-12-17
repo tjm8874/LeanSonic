@@ -1353,6 +1353,62 @@ pub const fn should_take_parked_ram_entry_1098_ir(entry_pure_prefill: bool, entr
     (entry_pure_prefill && (entry_gdn_exact_fp32 && (current_gdn_exact_fp32 && (loop_matches && zero_ulp_1032_ok))))
 }
 
+/// SSOT #1106 3-state NVMe unlink classifier (0=Completed, 1=TmpOnlyRemains, 2=FinalRemains).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nvme_unlink_classify_outcome_1106_ir(final_deleted: bool, tmp_deleted: bool) -> u64 {
+    (if (!(final_deleted)) { 2u64 } else { (if (!(tmp_deleted)) { 1u64 } else { 0u64 }) })
+}
+
+/// SSOT #1106 retry-queue membership predicate (true iff outcome_tag != Completed).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nvme_unlink_needs_retry_1106_ir(outcome_tag: u64) -> bool {
+    ((outcome_tag) != (0u64))
+}
+
+/// SSOT #1106 single-shot reclaimable bytes (0 while FinalRemains or already_reclaimed).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nvme_unlink_reclaimable_bytes_1106_ir(outcome_tag: u64, accounted_bytes: u64, already_reclaimed: bool) -> u64 {
+    (if ((!(already_reclaimed)) && ((outcome_tag) <= (1u64))) { accounted_bytes } else { 0u64 })
+}
+
+/// SSOT #1106 monotonic latch for tombstone bytes_reclaimed state.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nvme_unlink_next_reclaimed_1106_ir(outcome_tag: u64, already_reclaimed: bool) -> bool {
+    (already_reclaimed || ((outcome_tag) <= (1u64)))
+}
+
+/// SSOT #1106 fail-closed guard forbidding restoration of corrupted NVMe entries.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nvme_corrupt_requeue_restorable_1106_ir(_outcome_tag: u64) -> bool {
+    false
+}
+
+/// SSOT #1106/#1097 tight-swap scope identity match guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nvme_tight_swap_scope_matches_1106_ir(model_eq: bool, quant_eq: bool, adapter_eq: bool, loop_eq: bool) -> bool {
+    (model_eq && (quant_eq && (adapter_eq && loop_eq)))
+}
+
+/// SSOT #1106/#1097 tight-swap strict exact-prefix match guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nvme_tight_swap_exact_prefix_1106_ir(held_len: u64, prompt_len: u64, prefix_eq: bool) -> bool {
+    (((held_len) < (prompt_len)) && prefix_eq)
+}
+
 /// SSOT #1056/#1077 overflow-free pool construction validator for ElasticSlotPool::new.
 #[inline]
 #[rustfmt::skip]
