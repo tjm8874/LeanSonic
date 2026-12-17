@@ -3909,7 +3909,9 @@ q4_shared_q6_input_core(const void *wm0, float *y0, int rows0, const void *wm1, 
 
 template <int NW>
 __device__ __forceinline__ void q4_shared_q6_output_core(const void *wm, const int32_t *xq, const float *xs,
-                                                         float *y, int B, int op) {
+                                                         float *y, int B, int op,
+                                                         int2 parts[2][NW - 1][32],
+                                                         float2 fac[2][NW - 1][32]) {
     using namespace q4_shared_q6;
     using namespace q4_bq;
     const int lane = threadIdx.x & 31, kw = threadIdx.x >> 5;
@@ -3922,8 +3924,6 @@ __device__ __forceinline__ void q4_shared_q6_output_core(const void *wm, const i
     const uint32_t *x = reinterpret_cast<const uint32_t *>(xq) + gm * 1024 + sub;
     float2 sum = make_float2(0.f, 0.f);
     // Ping-pong so warp 0 reduces K blocks in their original order.
-    __shared__ int2 parts[2][NW - 1][32];
-    __shared__ float2 fac[2][NW - 1][32];
 #pragma unroll 1
     for (int j = 0; j < 32 / NW; j++) {
         const int cb = j * NW + kw, st = j & 1;
@@ -3967,7 +3967,10 @@ extern "C" __global__ void __launch_bounds__(256, 2)
                     const uint16_t *__restrict__ w_sc_f16, const float *x_f32_unused, const int32_t *xq_pre,
                     const float *xsc_pre, float *__restrict__ y, int rows, int cols, int B, int fmt,
                     int post_op) {
-    q4_shared_q6_output_core<8>(w_main, xq_pre, xsc_pre, y, B, post_op);
+    // Declare scratch per entry point so PTX exposes the launch contract.
+    __shared__ int2 parts[2][7][32];
+    __shared__ float2 fac[2][7][32];
+    q4_shared_q6_output_core<8>(w_main, xq_pre, xsc_pre, y, B, post_op, parts, fac);
 }
 
 extern "C" __global__ void __launch_bounds__(128, 4)
@@ -4026,6 +4029,9 @@ extern "C" __global__ void __launch_bounds__(256, 2)
                   const uint16_t *__restrict__ w_sc_f16, const float *x_f32_unused, const int32_t *xq_pre,
                   const float *xsc_pre, float *__restrict__ y, int rows, int cols, int B, int fmt,
                   int post_op) {
+    // Declare scratch per entry point so PTX exposes the launch contract.
+    __shared__ int2 parts[2][7][32];
+    __shared__ float2 fac[2][7][32];
     q4_shared_q6_output_core<8>(w_main, xq_pre + blockIdx.y * 8192, xsc_pre + blockIdx.y * 256,
-                                y + blockIdx.y * 16384, min(8, B - int(blockIdx.y) * 8), post_op);
+                                y + blockIdx.y * 16384, min(8, B - int(blockIdx.y) * 8), post_op, parts, fac);
 }
