@@ -1513,6 +1513,54 @@ pub const fn should_trim_heap_ir(destroyed_bytes: u64) -> bool {
     ((8388608u64) <= (destroyed_bytes))
 }
 
+/// SSOT #1083 overflow-free record bounds check (off + 56 + payload_len <= file_len).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn episodic_record_bounds_valid_ir(off: u64, payload_len: u64, file_len: u64) -> bool {
+    (((56u64) <= (file_len)) && (((off) <= ((file_len).saturating_sub(56u64))) && ((payload_len) <= (((file_len).saturating_sub(56u64)).saturating_sub(off)))))
+}
+
+/// SSOT #1083 strict 256-bit (4 x u64) session isolation check.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn episodic_session_matches_ir(a0: u64, a1: u64, a2: u64, a3: u64, b0: u64, b1: u64, b2: u64, b3: u64) -> bool {
+    (((a0) == (b0)) && (((a1) == (b1)) && (((a2) == (b2)) && ((a3) == (b3)))))
+}
+
+/// SSOT #1083 budget-gated MMR activation predicate (mmr_enabled && top_k >= 8).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn episodic_mmr_gate_active_ir(top_k: u64, mmr_enabled: bool) -> bool {
+    (mmr_enabled && ((8u64) <= (top_k)))
+}
+
+/// SSOT #1083 budget-gated MMR early-stop check (gate && selected >= 6 && gain < threshold).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn episodic_mmr_should_stop_ir(selected_len: u64, top_k: u64, gain_bp: u64, threshold_bp: u64, mmr_enabled: bool) -> bool {
+    ((mmr_enabled && ((8u64) <= (top_k))) && (((6u64) <= (selected_len)) && ((gain_bp) < (threshold_bp))))
+}
+
+/// SSOT #1083 fixed-point basis-point MMR gain satSub(lam*rel/10000, (10000-lam)*sim/10000).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn episodic_mmr_gain_bp_ir(norm_rel_bp: u64, max_sim_bp: u64, lambda_bp: u64) -> u64 {
+    ({ let lam: u64 = ({ let _a = lambda_bp; let _b = 10000u64; if _a <= _b { _a } else { _b } }); ({ let rel: u64 = ({ let _a = norm_rel_bp; let _b = 10000u64; if _a <= _b { _a } else { _b } }); ({ let sim: u64 = ({ let _a = max_sim_bp; let _b = 10000u64; if _a <= _b { _a } else { _b } }); ({ let pos: u64 = (match ((lam).saturating_mul(rel)).checked_div(10000u64) { Some(v) => v, None => 0u64 }); ({ let pen: u64 = (match (((10000u64).saturating_sub(lam)).saturating_mul(sim)).checked_div(10000u64) { Some(v) => v, None => 0u64 }); (pos).saturating_sub(pen) }) }) }) }) })
+}
+
+/// SSOT #1083 overflow-free atomic chunk hard-max check (cur_len + add_len <= 2 * max_chars).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn episodic_chunk_fits_hard_max_ir(cur_len: u64, add_len: u64, max_chars: u64) -> bool {
+    (((cur_len) <= ((max_chars).saturating_mul(2u64))) && ((add_len) <= (((max_chars).saturating_mul(2u64)).saturating_sub(cur_len))))
+}
+
 /// Exact #1029 Rust FFI <-> PTX kernel launch contract verifier (overflow-free, panic-free, warp/barrier/SMEM checked).
 #[inline]
 #[rustfmt::skip]

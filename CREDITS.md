@@ -1356,3 +1356,13 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   (`should_swap_cold_bimodal_leader_1075` in `crates/leansonic-core/src/sticky_slot.rs`), and
   pre-slot `incoming.swap(0, 1)` scheduler wiring in `crates/leansonic-cli/src/serve_qwen4.rs`
   were authored completely from scratch for LeanSonic; zero external code was copied.
+
+## Episodic Recall Atomic `<tools>` JSON Chunking & Budget-Gated MMR (`#1083`)
+
+- **Clean-room inspiration:** *Tessera* (`kindlingai/tessera`, PR `#3526`, `MIT License` —
+  budget-gated MMR stopping for `top_k >= 8` after `>= 6` chunks, atomic `<tools>...</tools>`
+  JSON function-schema chunking, and Turn-1 overflow system/tool preamble recall). LeanSonic's
+  Lean 4 SSOT proofs (`spec/LeanSonic/Proofs/ServingAndPrompt/EpisodicRecall1083.lean`, 7 formal
+  theorems + 6 `LowRustIR` guards) and clean-room Rust implementation in
+  `crates/leansonic-core/src/episodic_recall.rs` (`0 B` payload LRU preserved) were authored
+  completely from scratch for LeanSonic; zero external code was copied.

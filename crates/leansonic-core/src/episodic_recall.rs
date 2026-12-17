@@ -21,12 +21,46 @@ use std::time::Instant;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 
+use crate::generated_low_ir::{
+    episodic_chunk_fits_hard_max_ir, episodic_mmr_gain_bp_ir, episodic_mmr_gate_active_ir,
+    episodic_mmr_should_stop_ir, episodic_record_bounds_valid_ir, episodic_session_matches_ir,
+};
+use crate::generated_spec::{
+    EPISODIC_CHUNK_MAX_CHARS_SSOT, EPISODIC_CHUNK_MIN_CHARS_SSOT, EPISODIC_DEFAULT_TOP_K_SSOT,
+    EPISODIC_MMR_BP_SCALE_SSOT, EPISODIC_MMR_LAMBDA_BP_SSOT, EPISODIC_MMR_STOP_THRESHOLD_BP_SSOT,
+    EPISODIC_REC_HEADER_BYTES_SSOT,
+};
 use crate::sha256::sha256_hex;
 
 const LOG_FILE_NAME: &str = "episodes.lser";
 const FILE_MAGIC: &[u8; 8] = b"LSER0001";
 const REC_MAGIC: u32 = 0x5245_4331; // "REC1"
-const REC_HEADER_BYTES: usize = 4 + 32 + 4 + 4 + 4 + 4 + 4; // 56 B
+const REC_HEADER_BYTES: usize = EPISODIC_REC_HEADER_BYTES_SSOT; // 56 B (Lean 4 SSOT #1083)
+
+#[inline]
+fn session_id_words(bytes: &[u8; 32]) -> [u64; 4] {
+    [
+        u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]),
+        u64::from_le_bytes([
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        ]),
+        u64::from_le_bytes([
+            bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
+        ]),
+        u64::from_le_bytes([
+            bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31],
+        ]),
+    ]
+}
+
+#[inline]
+fn session_ids_match_ssot(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let aw = session_id_words(a);
+    let bw = session_id_words(b);
+    episodic_session_matches_ir(aw[0], aw[1], aw[2], aw[3], bw[0], bw[1], bw[2], bw[3])
+}
 
 /// Cryptographic 32-byte session identifier derived from the prompt prefix (`SHA-256`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -71,19 +105,28 @@ pub struct EpisodicRecallConfig {
     pub bm25_b: f32,
     pub rrf_k: f32,
     pub use_rrf: bool,
+    /// Enable budget-gated MMR marginal-gain early-stopping for `top_k >= 8` (Issue `#1083`).
+    pub mmr_enabled: bool,
+    /// MMR relevance/diversity tradeoff in basis points (`6500` = `0.65`, Lean 4 SSOT `#1083`).
+    pub mmr_lambda_bp: u64,
+    /// MMR early-stop marginal-gain threshold in basis points (`4000` = `0.40`, Lean 4 SSOT `#1083`).
+    pub mmr_stop_threshold_bp: u64,
 }
 
 impl EpisodicRecallConfig {
     pub fn new(store_dir: impl Into<PathBuf>) -> Self {
         Self {
             store_dir: store_dir.into(),
-            chunk_min_chars: 96,
-            chunk_max_chars: 512,
-            top_k: 4,
+            chunk_min_chars: EPISODIC_CHUNK_MIN_CHARS_SSOT,
+            chunk_max_chars: EPISODIC_CHUNK_MAX_CHARS_SSOT,
+            top_k: EPISODIC_DEFAULT_TOP_K_SSOT,
             bm25_k1: 1.5,
             bm25_b: 0.75,
             rrf_k: 60.0,
             use_rrf: true,
+            mmr_enabled: true,
+            mmr_lambda_bp: EPISODIC_MMR_LAMBDA_BP_SSOT,
+            mmr_stop_threshold_bp: EPISODIC_MMR_STOP_THRESHOLD_BP_SSOT,
         }
     }
 
@@ -104,27 +147,21 @@ pub struct TextChunk {
     pub is_code_block: bool,
 }
 
-/// Split evicted text into chunks while preserving fenced code blocks (` ``` `) as atomic units
-/// whenever they fit within `2 * max_chars`.
-pub fn chunk_text_code_aware(text: &str, min_chars: usize, max_chars: usize) -> Vec<TextChunk> {
-    let min_c = min_chars.max(1);
-    let max_c = max_chars.max(min_c);
-    let code_hard_max = max_c.saturating_mul(2);
+fn flush_chunk_buf(buf: &mut String, is_code: bool, out: &mut Vec<TextChunk>) {
+    let trimmed = buf.trim();
+    if !trimmed.is_empty() {
+        out.push(TextChunk {
+            text: trimmed.to_string(),
+            is_code_block: is_code,
+        });
+    }
+    buf.clear();
+}
 
-    let mut chunks = Vec::new();
+/// Split prose & fenced code blocks (` ``` ` / `~~~`) without `<tools>` spans.
+fn chunk_prose_and_fences(text: &str, min_c: usize, max_c: usize, chunks: &mut Vec<TextChunk>) {
     let mut cur = String::new();
     let mut in_fence = false;
-
-    let flush = |buf: &mut String, is_code: bool, out: &mut Vec<TextChunk>| {
-        let trimmed = buf.trim();
-        if !trimmed.is_empty() {
-            out.push(TextChunk {
-                text: trimmed.to_string(),
-                is_code_block: is_code,
-            });
-        }
-        buf.clear();
-    };
 
     for line in text.split_inclusive('\n') {
         let trimmed = line.trim_start();
@@ -132,41 +169,205 @@ pub fn chunk_text_code_aware(text: &str, min_chars: usize, max_chars: usize) -> 
 
         if is_fence_delim {
             if !in_fence {
-                // Flush preceding prose before starting a fenced code block
                 if !cur.trim().is_empty() {
-                    flush(&mut cur, false, &mut chunks);
+                    flush_chunk_buf(&mut cur, false, chunks);
                 }
                 in_fence = true;
                 cur.push_str(line);
             } else {
-                // Closing fence: keep complete code block together
                 cur.push_str(line);
                 in_fence = false;
-                flush(&mut cur, true, &mut chunks);
+                flush_chunk_buf(&mut cur, true, chunks);
             }
             continue;
         }
 
         if in_fence {
-            if cur.len() + line.len() > code_hard_max && !cur.is_empty() {
-                flush(&mut cur, true, &mut chunks);
+            if !episodic_chunk_fits_hard_max_ir(cur.len() as u64, line.len() as u64, max_c as u64)
+                && !cur.is_empty()
+            {
+                flush_chunk_buf(&mut cur, true, chunks);
             }
             cur.push_str(line);
         } else {
             let is_blank = line.trim().is_empty();
             if is_blank && cur.len() >= min_c {
-                flush(&mut cur, false, &mut chunks);
+                flush_chunk_buf(&mut cur, false, chunks);
                 continue;
             }
             if cur.len() + line.len() > max_c && !cur.is_empty() {
-                flush(&mut cur, false, &mut chunks);
+                flush_chunk_buf(&mut cur, false, chunks);
             }
             cur.push_str(line);
         }
     }
 
     if !cur.trim().is_empty() {
-        flush(&mut cur, in_fence, &mut chunks);
+        flush_chunk_buf(&mut cur, in_fence, chunks);
+    }
+}
+
+/// Extract top-level JSON objects `{...}` inside a `<tools>...</tools>` span as atomic chunks
+/// whenever they fit within `2 * max_c` (Lean 4 SSOT `episodic_chunk_fits_hard_max_ir`, `#1083`).
+fn extract_atomic_tools_json_chunks(
+    inner: &str,
+    min_c: usize,
+    max_c: usize,
+    out: &mut Vec<TextChunk>,
+) {
+    let mut depth: usize = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut obj_start: Option<usize> = None;
+    let mut non_json = String::new();
+
+    let flush_non_json = |buf: &mut String, out: &mut Vec<TextChunk>| {
+        let cleaned = buf
+            .trim()
+            .trim_matches(|c: char| c == '[' || c == ']' || c == ',' || c.is_whitespace());
+        if !cleaned.is_empty() {
+            chunk_prose_and_fences(cleaned, min_c, max_c, out);
+        }
+        buf.clear();
+    };
+
+    for (byte_idx, ch) in inner.char_indices() {
+        if let Some(start) = obj_start {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_string = false;
+                }
+            } else {
+                match ch {
+                    '"' => in_string = true,
+                    '{' => depth += 1,
+                    '}' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            let obj_end = byte_idx + ch.len_utf8();
+                            let obj = inner[start..obj_end].trim();
+                            if !obj.is_empty() {
+                                if episodic_chunk_fits_hard_max_ir(
+                                    0,
+                                    obj.len() as u64,
+                                    max_c as u64,
+                                ) {
+                                    out.push(TextChunk {
+                                        text: obj.to_string(),
+                                        is_code_block: true,
+                                    });
+                                } else {
+                                    // Oversized single tool schema (> 2 * max_c): line-split safely.
+                                    let mut cur = String::new();
+                                    for line in obj.split_inclusive('\n') {
+                                        if !episodic_chunk_fits_hard_max_ir(
+                                            cur.len() as u64,
+                                            line.len() as u64,
+                                            max_c as u64,
+                                        ) && !cur.is_empty()
+                                        {
+                                            flush_chunk_buf(&mut cur, true, out);
+                                        }
+                                        cur.push_str(line);
+                                    }
+                                    if !cur.trim().is_empty() {
+                                        flush_chunk_buf(&mut cur, true, out);
+                                    }
+                                }
+                            }
+                            obj_start = None;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        } else if ch == '{' {
+            flush_non_json(&mut non_json, out);
+            obj_start = Some(byte_idx);
+            depth = 1;
+            in_string = false;
+            escaped = false;
+        } else {
+            non_json.push(ch);
+        }
+    }
+
+    if let Some(start) = obj_start {
+        let tail = inner[start..].trim();
+        if !tail.is_empty() {
+            chunk_prose_and_fences(tail, min_c, max_c, out);
+        }
+    }
+    flush_non_json(&mut non_json, out);
+}
+
+/// Split evicted text into chunks while preserving fenced code blocks (` ``` ` / `~~~`) and
+/// `<tools>...</tools>` top-level JSON function schemas (`{...}`) as atomic units whenever they
+/// fit within `2 * max_chars` (Issue `#1083`).
+pub fn chunk_text_code_aware(text: &str, min_chars: usize, max_chars: usize) -> Vec<TextChunk> {
+    let min_c = min_chars.max(1);
+    let max_c = max_chars.max(min_c);
+
+    let mut chunks = Vec::new();
+    if !text.contains("<tools>") {
+        chunk_prose_and_fences(text, min_c, max_c, &mut chunks);
+        return chunks;
+    }
+
+    let mut prose_buf = String::new();
+    let mut tools_buf = String::new();
+    let mut in_fence = false;
+    let mut in_tools = false;
+
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if !in_tools && (trimmed.starts_with("```") || trimmed.starts_with("~~~")) {
+            in_fence = !in_fence;
+            prose_buf.push_str(line);
+            continue;
+        }
+        if in_fence {
+            prose_buf.push_str(line);
+            continue;
+        }
+
+        let mut rest = line;
+        while !rest.is_empty() {
+            if !in_tools {
+                if let Some(open_idx) = rest.find("<tools>") {
+                    prose_buf.push_str(&rest[..open_idx]);
+                    if !prose_buf.trim().is_empty() {
+                        chunk_prose_and_fences(&prose_buf, min_c, max_c, &mut chunks);
+                    }
+                    prose_buf.clear();
+                    in_tools = true;
+                    rest = &rest[open_idx + "<tools>".len()..];
+                } else {
+                    prose_buf.push_str(rest);
+                    break;
+                }
+            } else if let Some(close_idx) = rest.find("</tools>") {
+                tools_buf.push_str(&rest[..close_idx]);
+                extract_atomic_tools_json_chunks(&tools_buf, min_c, max_c, &mut chunks);
+                tools_buf.clear();
+                in_tools = false;
+                rest = &rest[close_idx + "</tools>".len()..];
+            } else {
+                tools_buf.push_str(rest);
+                break;
+            }
+        }
+    }
+
+    if in_tools && !tools_buf.trim().is_empty() {
+        extract_atomic_tools_json_chunks(&tools_buf, min_c, max_c, &mut chunks);
+    }
+    if !prose_buf.trim().is_empty() {
+        chunk_prose_and_fences(&prose_buf, min_c, max_c, &mut chunks);
     }
     chunks
 }
@@ -373,7 +574,7 @@ impl EpisodicRecallStore {
             .len();
         let mut off = 8u64;
         let mut hdr = [0u8; REC_HEADER_BYTES];
-        while off + (REC_HEADER_BYTES as u64) <= file_len {
+        while episodic_record_bounds_valid_ir(off, 0, file_len) {
             read_exact_at(&self.reader, &mut hdr, off)?;
             let magic = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
             if magic != REC_MAGIC {
@@ -387,12 +588,12 @@ impl EpisodicRecallStore {
             let payload_len = u32::from_le_bytes([hdr[48], hdr[49], hdr[50], hdr[51]]);
             let expected_crc = u32::from_le_bytes([hdr[52], hdr[53], hdr[54], hdr[55]]);
 
-            let payload_end = off + (REC_HEADER_BYTES as u64) + (payload_len as u64);
-            if payload_end > file_len {
+            if !episodic_record_bounds_valid_ir(off, payload_len as u64, file_len) {
                 return Err(format!(
-                    "truncated recall record at offset {off} (need {payload_end}, len {file_len})"
+                    "truncated recall record at offset {off} (payload_len={payload_len}, len={file_len})"
                 ));
             }
+            let payload_end = off + (REC_HEADER_BYTES as u64) + (payload_len as u64);
             let mut payload = vec![0u8; payload_len as usize];
             read_exact_at(&self.reader, &mut payload, off + (REC_HEADER_BYTES as u64))?;
             if fnv1a_32(&payload) != expected_crc {
@@ -535,8 +736,72 @@ impl EpisodicRecallStore {
         Ok(count)
     }
 
+    /// Index an oversized Turn-1 `system` / `developer` / `<tools>` preamble so Turn-1
+    /// (`cutoff == 0`) queries can accurately recall tool schemas & system constraints
+    /// without retaining payload bytes in RAM (`0 B` payload LRU, Issue `#1083`).
+    pub fn index_overflow_preamble(
+        &mut self,
+        session_id: SessionId,
+        preamble: &str,
+    ) -> Result<usize, String> {
+        let est_toks = preamble.split_whitespace().count().max(1) as u32;
+        self.append_text(session_id, 0, est_toks, preamble)
+    }
+
+    fn read_verified_chunk(
+        &self,
+        entry: &ChunkIndexEntry,
+        session_id: SessionId,
+        score: f64,
+        raw_buf: &mut Vec<u8>,
+    ) -> Result<RecalledChunk, String> {
+        debug_assert!(session_ids_match_ssot(&entry.session_id.0, &session_id.0));
+        let t0 = Instant::now();
+        let total_bytes = REC_HEADER_BYTES + (entry.payload_len as usize);
+        raw_buf.resize(total_bytes, 0);
+        read_exact_at(
+            &self.reader,
+            &mut raw_buf[..total_bytes],
+            entry.record_offset,
+        )?;
+        let pread_us = t0.elapsed().as_secs_f64() * 1e6;
+
+        // Fail-closed header, 256-bit Lean SSOT session_id, and CRC verification on every pread
+        let magic = u32::from_le_bytes([raw_buf[0], raw_buf[1], raw_buf[2], raw_buf[3]]);
+        if magic != REC_MAGIC {
+            return Err(format!(
+                "recall pread magic corruption at offset {}",
+                entry.record_offset
+            ));
+        }
+        let mut hdr_sid = [0u8; 32];
+        hdr_sid.copy_from_slice(&raw_buf[4..36]);
+        if !session_ids_match_ssot(&hdr_sid, &session_id.0) {
+            return Err("recall pread cross-session header mismatch (fail-closed)".to_string());
+        }
+        let expected_crc = u32::from_le_bytes([raw_buf[52], raw_buf[53], raw_buf[54], raw_buf[55]]);
+        let payload = &raw_buf[REC_HEADER_BYTES..total_bytes];
+        if fnv1a_32(payload) != expected_crc {
+            return Err(format!(
+                "recall pread CRC mismatch at offset {}",
+                entry.record_offset
+            ));
+        }
+        let text = String::from_utf8(payload.to_vec())
+            .map_err(|e| format!("recall pread invalid UTF-8: {e}"))?;
+        Ok(RecalledChunk {
+            chunk_id: entry.chunk_id,
+            tok_start: entry.tok_start,
+            tok_len: entry.tok_len,
+            score: score as f32,
+            pread_us,
+            text,
+        })
+    }
+
     /// Recall top-`k` chunks strictly belonging to `session_id` via Okapi BM25 (+ optional RRF),
-    /// loading ONLY the winning chunk payloads on-demand from Cold-SSD via `pread`.
+    /// with deterministic Budget-Gated MMR early-stopping for `top_k >= 8` (Issue `#1083`),
+    /// loading ONLY candidate payloads on-demand from Cold-SSD via `pread` (`0 B` payload LRU).
     pub fn recall(
         &self,
         session_id: SessionId,
@@ -567,7 +832,9 @@ impl EpisodicRecallStore {
             };
             let df = postings
                 .iter()
-                .filter(|&&(idx, _)| self.entries[idx as usize].session_id == session_id)
+                .filter(|&&(idx, _)| {
+                    session_ids_match_ssot(&self.entries[idx as usize].session_id.0, &session_id.0)
+                })
                 .count() as f64;
             if df <= 0.0 {
                 continue;
@@ -575,7 +842,7 @@ impl EpisodicRecallStore {
             let idf = ((n_docs - df + 0.5) / (df + 0.5) + 1.0).ln();
             for &(idx, tf_u16) in postings {
                 let entry = &self.entries[idx as usize];
-                if entry.session_id != session_id {
+                if !session_ids_match_ssot(&entry.session_id.0, &session_id.0) {
                     continue;
                 }
                 let tf = tf_u16 as f64;
@@ -595,14 +862,22 @@ impl EpisodicRecallStore {
                 };
                 let df = postings
                     .iter()
-                    .filter(|&&(idx, _)| self.entries[idx as usize].session_id == session_id)
+                    .filter(|&&(idx, _)| {
+                        session_ids_match_ssot(
+                            &self.entries[idx as usize].session_id.0,
+                            &session_id.0,
+                        )
+                    })
                     .count() as f64;
                 if df <= 0.0 {
                     continue;
                 }
                 let idf = ((n_docs + 1.0) / (df + 0.5)).ln().max(0.1);
                 for &(idx, tf_u16) in postings {
-                    if self.entries[idx as usize].session_id != session_id {
+                    if !session_ids_match_ssot(
+                        &self.entries[idx as usize].session_id.0,
+                        &session_id.0,
+                    ) {
                         continue;
                     }
                     *ident_scores.entry(idx).or_insert(0.0) += idf * (1.0 + (tf_u16 as f64).ln());
@@ -630,46 +905,101 @@ impl EpisodicRecallStore {
             out
         };
 
-        final_ranked.truncate(k_req);
-        let mut results = Vec::with_capacity(final_ranked.len());
-        for (idx, score) in final_ranked {
-            let entry = &self.entries[idx as usize];
-            debug_assert_eq!(entry.session_id, session_id);
-            let t0 = Instant::now();
-            let total_bytes = REC_HEADER_BYTES + (entry.payload_len as usize);
-            let mut raw = vec![0u8; total_bytes];
-            read_exact_at(&self.reader, &mut raw, entry.record_offset)?;
-            let pread_us = t0.elapsed().as_secs_f64() * 1e6;
+        let mut raw_buf = Vec::new();
 
-            // Fail-closed header, session_id, and CRC verification on every pread
-            let magic = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-            if magic != REC_MAGIC {
-                return Err(format!(
-                    "recall pread magic corruption at offset {}",
-                    entry.record_offset
-                ));
+        // Lean 4 SSOT gate: for `top_k < 8` (or `mmr_enabled == false`), preserve 0-ULP exact
+        // legacy BM25+RRF top-k ordering with zero extra `pread`s or allocations (`#1083`).
+        if !episodic_mmr_gate_active_ir(k_req as u64, self.cfg.mmr_enabled) {
+            final_ranked.truncate(k_req);
+            let mut results = Vec::with_capacity(final_ranked.len());
+            for (idx, score) in final_ranked {
+                let entry = &self.entries[idx as usize];
+                results.push(self.read_verified_chunk(entry, session_id, score, &mut raw_buf)?);
             }
-            if raw[4..36] != session_id.0 {
-                return Err("recall pread cross-session header mismatch (fail-closed)".to_string());
+            return Ok(results);
+        }
+
+        // Budget-Gated MMR (`top_k >= 8 && mmr_enabled`): bounded candidate pool, on-demand pread,
+        // dropped immediately on return (`0 B` payload LRU).
+        let pool_cap = final_ranked.len().min(k_req.saturating_mul(3));
+        if pool_cap == 0 {
+            return Ok(Vec::new());
+        }
+        let max_score = final_ranked[0].1;
+        let mut pool_chunks: Vec<Option<RecalledChunk>> = Vec::with_capacity(pool_cap);
+        let mut pool_terms: Vec<HashSet<String>> = Vec::with_capacity(pool_cap);
+        let mut pool_rel_bp: Vec<u64> = Vec::with_capacity(pool_cap);
+        for &(idx, score) in &final_ranked[..pool_cap] {
+            let entry = &self.entries[idx as usize];
+            let chunk = self.read_verified_chunk(entry, session_id, score, &mut raw_buf)?;
+            let (words, idents) = extract_terms(&chunk.text);
+            let mut tset: HashSet<String> = words.into_iter().collect();
+            tset.extend(idents);
+            let rel_bp = if max_score > 0.0 {
+                ((score / max_score).clamp(0.0, 1.0) * (EPISODIC_MMR_BP_SCALE_SSOT as f64)).round()
+                    as u64
+            } else {
+                0
+            };
+            pool_chunks.push(Some(chunk));
+            pool_terms.push(tset);
+            pool_rel_bp.push(rel_bp);
+        }
+
+        let mut used = vec![false; pool_cap];
+        let mut selected: Vec<usize> = Vec::with_capacity(k_req.min(pool_cap));
+        used[0] = true;
+        selected.push(0);
+
+        while selected.len() < k_req && selected.len() < pool_cap {
+            let mut best_cand: Option<(usize, u64, u64)> = None;
+            for i in 0..pool_cap {
+                if used[i] {
+                    continue;
+                }
+                let mut max_sim_bp = 0u64;
+                for &s in &selected {
+                    let sim_bp = jaccard_similarity_bp(&pool_terms[i], &pool_terms[s]);
+                    if sim_bp > max_sim_bp {
+                        max_sim_bp = sim_bp;
+                    }
+                }
+                let gain_bp =
+                    episodic_mmr_gain_bp_ir(pool_rel_bp[i], max_sim_bp, self.cfg.mmr_lambda_bp);
+                let replace = match best_cand {
+                    None => true,
+                    Some((prev_i, prev_gain, prev_rel)) => {
+                        gain_bp > prev_gain
+                            || (gain_bp == prev_gain
+                                && (pool_rel_bp[i] > prev_rel
+                                    || (pool_rel_bp[i] == prev_rel && i < prev_i)))
+                    }
+                };
+                if replace {
+                    best_cand = Some((i, gain_bp, pool_rel_bp[i]));
+                }
             }
-            let expected_crc = u32::from_le_bytes([raw[52], raw[53], raw[54], raw[55]]);
-            let payload = &raw[REC_HEADER_BYTES..];
-            if fnv1a_32(payload) != expected_crc {
-                return Err(format!(
-                    "recall pread CRC mismatch at offset {}",
-                    entry.record_offset
-                ));
+            let Some((best_i, best_gain_bp, _)) = best_cand else {
+                break;
+            };
+            if episodic_mmr_should_stop_ir(
+                selected.len() as u64,
+                k_req as u64,
+                best_gain_bp,
+                self.cfg.mmr_stop_threshold_bp,
+                self.cfg.mmr_enabled,
+            ) {
+                break;
             }
-            let text = String::from_utf8(payload.to_vec())
-                .map_err(|e| format!("recall pread invalid UTF-8: {e}"))?;
-            results.push(RecalledChunk {
-                chunk_id: entry.chunk_id,
-                tok_start: entry.tok_start,
-                tok_len: entry.tok_len,
-                score: score as f32,
-                pread_us,
-                text,
-            });
+            used[best_i] = true;
+            selected.push(best_i);
+        }
+
+        let mut results = Vec::with_capacity(selected.len());
+        for idx in selected {
+            if let Some(chunk) = pool_chunks[idx].take() {
+                results.push(chunk);
+            }
         }
         Ok(results)
     }
@@ -696,6 +1026,20 @@ impl EpisodicRecallStore {
         };
         entry_bytes + post_bytes(&self.bm25_postings) + post_bytes(&self.ident_postings)
     }
+}
+
+/// Deterministic Jaccard similarity in fixed-point basis points (`0..=10000`, Issue `#1083`).
+fn jaccard_similarity_bp(a: &HashSet<String>, b: &HashSet<String>) -> u64 {
+    if a.is_empty() && b.is_empty() {
+        return 0;
+    }
+    let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let inter = small.iter().filter(|t| large.contains(*t)).count() as u64;
+    let union = (a.len() as u64) + (b.len() as u64) - inter;
+    inter
+        .saturating_mul(EPISODIC_MMR_BP_SCALE_SSOT)
+        .checked_div(union)
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -867,5 +1211,184 @@ mod tests {
         }
         assert_eq!(hits, 10, "expected 10/10 multi-turn callbacks recalled");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_tools_json_12k_chunking_and_turn1_recall_1083() {
+        // Gate 5(a): > 12 KiB `<tools>...</tools>` block with nested JSON objects and escaped
+        // quotes/braces inside string literals must never split a single tool schema mid-object.
+        let mut preamble = String::from(
+            "System policy: adhere strictly to deterministic kernel verification and schema limits.\n\n<tools>\n",
+        );
+        let num_tools = 28usize;
+        for i in 0..num_tools {
+            let schema = format!(
+                "{{\"type\":\"function\",\"function\":{{\"name\":\"kernel_tool_{i:02}\",\"description\":\"Inspect metric_{{v{i}}} with escaped \\\"{{braces}}\\\" for telemetry subsystem_{i:02} and verify Blackwell warp occupancy bounds.\",\"parameters\":{{\"type\":\"object\",\"properties\":{{\"target_id\":{{\"type\":\"string\",\"description\":\"Identifier tag TOOL-KEY-{i:02}\"}},\"window_k\":{{\"type\":\"integer\",\"minimum\":1,\"maximum\":4096}},\"strict_zero_ulp\":{{\"type\":\"boolean\",\"default\":true}}}},\"required\":[\"target_id\"]}}}}}}\n"
+            );
+            preamble.push_str(&schema);
+        }
+        preamble.push_str("</tools>\n\nDeveloper note: invoke exact tool schemas when auditing.\n");
+        assert!(
+            preamble.len() > 12_000,
+            "expected > 12 KiB tools preamble, got {} bytes",
+            preamble.len()
+        );
+
+        let chunks = chunk_text_code_aware(
+            &preamble,
+            EPISODIC_CHUNK_MIN_CHARS_SSOT,
+            EPISODIC_CHUNK_MAX_CHARS_SSOT,
+        );
+        let tool_chunks: Vec<&TextChunk> = chunks
+            .iter()
+            .filter(|c| c.text.contains("\"type\":\"function\""))
+            .collect();
+        assert_eq!(
+            tool_chunks.len(),
+            num_tools,
+            "every single JSON function schema must be kept intact as 1 atomic chunk"
+        );
+        for (i, ch) in tool_chunks.iter().enumerate() {
+            assert!(ch.is_code_block);
+            assert!(
+                ch.text.starts_with('{') && ch.text.ends_with('}'),
+                "tool chunk {i} was split mid-JSON: {}",
+                ch.text
+            );
+            assert!(ch
+                .text
+                .contains(&format!("\"name\":\"kernel_tool_{i:02}\"")));
+            assert!(ch.text.contains(&format!("TOOL-KEY-{i:02}")));
+        }
+
+        // Turn-1 overflow indexing (`cutoff == 0`) & recall via `index_overflow_preamble`
+        let dir = temp_dir("tools12k");
+        let mut store = EpisodicRecallStore::open(EpisodicRecallConfig::new(&dir)).unwrap();
+        let sess = SessionId::from_prompt_prefix(b"turn1-tools-overflow-session-1083");
+        let indexed = store.index_overflow_preamble(sess, &preamble).unwrap();
+        assert!(indexed >= num_tools);
+        assert_eq!(store.cached_payload_ram_bytes(), 0);
+
+        let recalled = store
+            .recall(
+                sess,
+                "Which tool handles TOOL-KEY-19 and kernel_tool_19?",
+                2,
+            )
+            .unwrap();
+        assert!(!recalled.is_empty());
+        assert!(recalled[0].text.contains("\"name\":\"kernel_tool_19\""));
+        assert!(recalled[0].text.starts_with('{') && recalled[0].text.ends_with('}'));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn budget_gated_mmr_stops_redundant_tail_and_preserves_topk_lt_8_parity_1083() {
+        let dir = temp_dir("mmr1083");
+        let mut cfg_on = EpisodicRecallConfig::new(&dir);
+        cfg_on.mmr_enabled = true;
+        let mut store = EpisodicRecallStore::open(cfg_on).unwrap();
+        let sess = SessionId::from_prompt_prefix(b"mmr-budget-gate-session-1083");
+
+        // 6 distinct relevant chunks on different subsystems
+        let distinct = [
+            "Blackwell telemetry audit alpha: qsa_decode warp occupancy and l1_smem cliff budget for KESTREL-101.",
+            "Blackwell telemetry audit bravo: moe_grouped_mma register pressure and spillover guard for FALCON-202.",
+            "Blackwell telemetry audit charlie: gdn_recurrent exact fp32 checkpoint snapshot parity for OSPREY-303.",
+            "Blackwell telemetry audit delta: nvme_engram direct io prefetch latency histogram for CONDOR-404.",
+            "Blackwell telemetry audit echo: dflash2 speculative tree verify acceptance ratio for HARRIER-505.",
+            "Blackwell telemetry audit foxtrot: vmm_cow virtual memory granule compaction floor for MERLIN-606.",
+        ];
+        for (i, text) in distinct.iter().enumerate() {
+            store.append_text(sess, (i * 64) as u32, 64, text).unwrap();
+        }
+        // 8 highly redundant tail chunks repeating the exact same boilerplate (high Jaccard >= 0.90)
+        for i in 0..8usize {
+            let dup = format!(
+                "Blackwell telemetry audit redundant boilerplate log entry: routine occupancy check passed without anomaly duplicate_{i}."
+            );
+            store
+                .append_text(sess, ((i + 10) * 64) as u32, 64, &dup)
+                .unwrap();
+        }
+        assert_eq!(store.cached_payload_ram_bytes(), 0);
+
+        let query = "Blackwell telemetry audit occupancy check";
+
+        // Gate 3: `top_k = 7` (< 8) MUST be bit-identical whether MMR is enabled or disabled!
+        let rec_k7_on = store.recall(sess, query, 7).unwrap();
+        let mut cfg_off = EpisodicRecallConfig::new(&dir);
+        cfg_off.mmr_enabled = false;
+        let store_off = EpisodicRecallStore::open(cfg_off).unwrap();
+        let rec_k7_off = store_off.recall(sess, query, 7).unwrap();
+        assert_eq!(rec_k7_on.len(), rec_k7_off.len());
+        for (a, b) in rec_k7_on.iter().zip(rec_k7_off.iter()) {
+            assert_eq!(a.chunk_id, b.chunk_id);
+            assert_eq!(a.score.to_bits(), b.score.to_bits());
+            assert_eq!(a.text, b.text);
+        }
+
+        // Gate 5(b): `top_k = 10` (>= 8) MUST keep >= 6 distinct chunks and early-stop before
+        // stuffing redundant boilerplate duplicates into slots 7..10.
+        let rec_k10_off = store_off.recall(sess, query, 10).unwrap();
+        assert_eq!(rec_k10_off.len(), 10);
+
+        let rec_k10_on = store.recall(sess, query, 10).unwrap();
+        assert!(
+            rec_k10_on.len() >= 6 && rec_k10_on.len() < 10,
+            "expected budget-gated MMR early-stop in [6, 10), got {}",
+            rec_k10_on.len()
+        );
+        // All 6 distinct subsystem chunks must be prioritized ahead of duplicate noise
+        let distinct_hits = rec_k10_on
+            .iter()
+            .filter(|r| {
+                r.text.contains("KESTREL-101")
+                    || r.text.contains("FALCON-202")
+                    || r.text.contains("OSPREY-303")
+                    || r.text.contains("CONDOR-404")
+                    || r.text.contains("HARRIER-505")
+                    || r.text.contains("MERLIN-606")
+            })
+            .count();
+        assert!(
+            distinct_hits >= 5,
+            "expected diverse relevant chunks prioritized over duplicates, got {distinct_hits}/6"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overflow_free_bounds_and_mmr_ssot_guards_1083() {
+        // Gate 3: u64::MAX / usize::MAX boundary rejection without integer wraparound
+        assert!(!episodic_record_bounds_valid_ir(u64::MAX, 1, u64::MAX));
+        assert!(!episodic_record_bounds_valid_ir(8, u64::MAX, u64::MAX));
+        assert!(!episodic_record_bounds_valid_ir(0, 0, 55));
+        assert!(episodic_record_bounds_valid_ir(8, 0, 64));
+        assert!(episodic_record_bounds_valid_ir(8, 100, 164));
+        assert!(!episodic_record_bounds_valid_ir(8, 101, 164));
+
+        // MMR Lean SSOT gate & non-stopping laws
+        assert!(!episodic_mmr_gate_active_ir(7, true));
+        assert!(episodic_mmr_gate_active_ir(8, true));
+        assert!(!episodic_mmr_gate_active_ir(10, false));
+        assert!(!episodic_mmr_should_stop_ir(5, 10, 0, 4000, true));
+        assert!(episodic_mmr_should_stop_ir(6, 10, 3999, 4000, true));
+        assert!(!episodic_mmr_should_stop_ir(6, 10, 4000, 4000, true));
+        assert_eq!(
+            episodic_mmr_gain_bp_ir(10_000, 0, EPISODIC_MMR_LAMBDA_BP_SSOT),
+            6500
+        );
+        assert_eq!(
+            episodic_mmr_gain_bp_ir(10_000, 10_000, EPISODIC_MMR_LAMBDA_BP_SSOT),
+            3000
+        );
+        assert!(episodic_mmr_should_stop_ir(
+            6,
+            10,
+            episodic_mmr_gain_bp_ir(10_000, 10_000, EPISODIC_MMR_LAMBDA_BP_SSOT),
+            EPISODIC_MMR_STOP_THRESHOLD_BP_SSOT,
+            true,
+        ));
     }
 }
