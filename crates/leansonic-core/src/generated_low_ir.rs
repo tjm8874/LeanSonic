@@ -1305,6 +1305,14 @@ pub const fn idle_candidate_better_1084_ir(cand_eligible: bool, cand_len: u64, h
     (cand_eligible && ((!(has_best)) || ((best_len) < (cand_len))))
 }
 
+/// SSOT #1085 Free-only active-vs-idle checkpoint comparison guard (d >= s + delta, d <= imm/lcp/gpu_pos < N, vmm_policy_ok).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn should_prefer_active_ckpt_over_idle_1085_ir(prompt_len: u64, idle_ckpt_pos: u64, active_ckpt_pos: u64, active_imm_len: u64, active_lcp: u64, active_gpu_pos: u64, min_delta: u64, single_flight_enabled: bool, has_free_slot: bool, active_exact_fp32: bool, active_zero_ulp_ok: bool, vmm_policy_ok: bool) -> bool {
+    (single_flight_enabled && (has_free_slot && (active_exact_fp32 && (active_zero_ulp_ok && (vmm_policy_ok && (((0u64) < (idle_ckpt_pos)) && (((0u64) < (active_ckpt_pos)) && (((active_ckpt_pos) < (prompt_len)) && (((active_ckpt_pos) <= (active_imm_len)) && (((active_ckpt_pos) <= (active_lcp)) && (((active_ckpt_pos) <= (active_gpu_pos)) && (((idle_ckpt_pos) <= (active_ckpt_pos)) && ((min_delta) <= ((active_ckpt_pos).saturating_sub(idle_ckpt_pos)))))))))))))))
+}
+
 /// SSOT #1056/#1077 overflow-free pool construction validator for ElasticSlotPool::new.
 #[inline]
 #[rustfmt::skip]

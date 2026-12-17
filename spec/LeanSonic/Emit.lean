@@ -1381,6 +1381,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.bimodalLeaderSwap1075Fns ++
         LeanSonic.Proofs.FrontAnchorEdit1082.frontAnchorEdit1082Fns ++
         LeanSonic.Proofs.IdleMultiSelect1084.idleMultiSelect1084Fns ++
+        LeanSonic.Proofs.ActiveVsIdleCkpt1085.activeVsIdleCkpt1085Fns ++
         LeanSonic.Proofs.elasticSlotBorrow1056Fns ++
         LeanSonic.Proofs.WeaverTree.weaverTree1056Fns ++
         LeanSonic.Proofs.BevyScheduler.bevyScheduler1056Fns ++
