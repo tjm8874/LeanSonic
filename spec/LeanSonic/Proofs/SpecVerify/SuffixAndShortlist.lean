@@ -1059,4 +1059,38 @@ theorem ir_copy_consensus_cont_idx_exact_979
     exact Nat.min_eq_right hSumLe
   · simp [hE]
 
+/-- Prefer the neural drafter only on a short, nearby match before a copy streak starts.
+    Rust supplies the acceptance decision and uses u64::MAX for an unknown anchor. -/
+def irDflash2DeclineSuffixExpr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .and (.var "high_acceptance")
+    (.and (.lt (.var "match_len") (.lit 32))
+      (.and (.le (.lit 4) (.var "burst_len"))
+        (.and (.eq (.var "copy_streak") (.lit 0)) (.le (.var "distance") (.lit 256)))))
+
+def irDflash2DeclineSuffixFn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "dflash2_decline_suffix_ir"
+    doc := "Keep distant, unlocated, long or consecutive copies when selecting DFlash2 drafts."
+    params := [("high_acceptance", .bool), ("match_len", .u64), ("burst_len", .u64),
+               ("copy_streak", .u64), ("distance", .u64)]
+    body := .retBool irDflash2DeclineSuffixExpr }
+
+/-- Exact selection criterion for all lengths, streaks and anchor distances. -/
+theorem ir_dflash2_decline_suffix_exact
+    (highAcceptance : Bool) (matchLen burstLen copyStreak distance : Nat) :
+    let env : LeanSonic.Core.LowRustIR.Env :=
+      { u64Val := fun s =>
+          if s == "match_len" then matchLen
+          else if s == "burst_len" then burstLen
+          else if s == "copy_streak" then copyStreak
+          else if s == "distance" then distance
+          else 0
+        boolVal := fun s => if s == "high_acceptance" then highAcceptance else false }
+    LeanSonic.Core.LowRustIR.evalBool env irDflash2DeclineSuffixExpr = true ↔
+      highAcceptance = true ∧ matchLen < 32 ∧ 4 ≤ burstLen ∧ copyStreak = 0 ∧ distance ≤ 256 := by
+  have h32 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 32 = 32 := by decide
+  have h4 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 4 = 4 := by decide
+  have h256 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 256 = 256 := by decide
+  simp [irDflash2DeclineSuffixExpr, LeanSonic.Core.LowRustIR.evalBool,
+    LeanSonic.Core.LowRustIR.evalU64, h32, h4, h256]
+
 end LeanSonic.Proofs

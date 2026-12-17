@@ -21,7 +21,69 @@ pub(crate) fn pf_hc_bq_md_flags(md_is_bf16: bool, md_is_flist_fp8: bool, loop_on
     }
 }
 
+/// The Down kernel writes block-32 FP8 only when given a scale buffer.
+/// Keep that pointer and the format consumed before PLE in sync.
+#[inline]
+fn pf_down_storage(
+    down: CUdeviceptr,
+    b: usize,
+    loop_on: bool,
+    next_hc_fuses_norm: bool,
+    fallback_flags: i32,
+) -> (CUdeviceptr, i32) {
+    if !loop_on && b >= 32 && next_hc_fuses_norm {
+        (down + (b * Q4_TOP_K * Q4_D) as u64, 0x800)
+    } else {
+        (0, fallback_flags)
+    }
+}
+
 impl Qwen4GpuEngine {
+    // Fold the pending MoE output exactly once. Keep the same rounding, layout and
+    // packed MoE formats as prefill, without computing RMS, mixing or new gates.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn fold_before_ple(
+        &self,
+        mut state: CUdeviceptr,
+        mut branch: CUdeviceptr,
+        mut down: CUdeviceptr,
+        mut shared: CUdeviceptr,
+        mut gate: CUdeviceptr,
+        mut inj: CUdeviceptr,
+        mut flags: i32,
+        mut rows: i32,
+    ) -> Result<(), String> {
+        debug_assert!(rows > 0 && inj != 0 && (branch != 0 || down != 0));
+        let mut null: CUdeviceptr = 0;
+        let empty = (&mut null as *mut CUdeviceptr).cast();
+        let mut fmt = -1i32;
+        let mut args: [*mut c_void; 16] = [
+            (&mut state as *mut CUdeviceptr).cast(),
+            (&mut branch as *mut CUdeviceptr).cast(),
+            (&mut down as *mut CUdeviceptr).cast(),
+            (&mut shared as *mut CUdeviceptr).cast(),
+            (&mut gate as *mut CUdeviceptr).cast(),
+            (&mut inj as *mut CUdeviceptr).cast(),
+            empty,
+            empty,
+            empty,
+            empty,
+            empty,
+            empty,
+            empty,
+            (&mut fmt as *mut i32).cast(),
+            (&mut flags as *mut i32).cast(),
+            (&mut rows as *mut i32).cast(),
+        ];
+        self.launch(
+            self.fns.pf_hc_norm4_fused_inj,
+            (rows as u32).div_ceil(4),
+            1,
+            256,
+            &mut args,
+        )
+    }
+
     /// Batched Blackwell Tensor Core Prefill (`B <= 256` chunks) across all 40 layers.
     /// Amortizes dense weights by `B`, keeps GDN `ssm_state` 100% register-resident across `B`,
     /// and groups Official FP8 MoE experts across tokens. Returns greedy next token when
@@ -1203,6 +1265,7 @@ impl Qwen4GpuEngine {
 
             let mut has_prev_branch = false;
             let mut prev_moe_fused = false;
+            let mut prev_md_flags = 0;
             let mut prev_sh_out_bf16 = false;
             let schedule =
                 crate::qwen4_loop::build_q4_loop_schedule(if loop_on { active_passes } else { 1 });
@@ -1243,98 +1306,29 @@ impl Qwen4GpuEngine {
                         p, pf_hc, lp_anchor, lp_m_prev, lp_cat, lp_s_hat, lp_rms_a, lp_mid128, b,
                     )?;
                 }
-                {
-                    let _nvtx_hc = crate::nvtx_range!("Qwen4::Prefill::L{:02}::HC_Attn", l);
-                    let (br_ptr, md_ptr, so_ptr, sg_ptr) = if prev_moe_fused {
+                let fold_here = has_prev_branch && self.layers[l].ple.is_some();
+                if fold_here {
+                    let (br, md, so, sg) = if prev_moe_fused {
                         (0, pf_moe_down_out, pf_sh_out, pf_sh_gate)
-                    } else if has_prev_branch {
+                    } else {
                         (pf_branch, 0, 0, 0)
-                    } else {
-                        (0, 0, 0, 0)
                     };
-                    let ij_ptr = if has_prev_branch { pf_hc_inj } else { 0 };
-                    let attn_x_qfmt = if let Some(w8) = &self.pf_layer_w8[l] {
-                        if w8.is_fp8 {
-                            3
-                        } else {
-                            0
-                        }
+                    let shared_fmt = if b >= 32 && prev_moe_fused && prev_sh_out_bf16 {
+                        0x200
                     } else {
-                        match &self.layers[l].attn {
-                            AttnLayerGpu::Gdn {
-                                in_proj_qkv: DenseWeight::BlockQuant(bq),
-                                ..
-                            }
-                            | AttnLayerGpu::Qsa {
-                                q_proj: DenseWeight::BlockQuant(bq),
-                                ..
-                            } => {
-                                if bq.fmt == dense_quant::Q4DenseFmt::Fp8 {
-                                    3
-                                } else {
-                                    0
-                                }
-                            }
-                            AttnLayerGpu::Gdn {
-                                in_proj_qkv: DenseWeight::Q8 { .. },
-                                ..
-                            }
-                            | AttnLayerGpu::Qsa {
-                                q_proj: DenseWeight::Q8 { .. },
-                                ..
-                            } => 0,
-                            _ => -1,
-                        }
+                        0
                     };
-                    let df2_taps_attn = p == 0 && self.dflash2.is_some() && df2_tail.is_some();
-                    let (need_attn_x_f32, need_attn_x_bf16) = if b >= 32 {
-                        if let Some(w8) = &self.pf_layer_w8[l] {
-                            match &self.layers[l].attn {
-                                AttnLayerGpu::Gdn { .. } => (df2_taps_attn, true),
-                                AttnLayerGpu::Qsa { index_qk_proj, .. } => (
-                                    df2_taps_attn
-                                        || (index_qk_proj.is_some() && w8.attn_in_n.3 == 0),
-                                    false,
-                                ),
-                            }
-                        } else {
-                            (true, true)
-                        }
-                    } else {
-                        (true, true)
-                    };
-                    run_pf_hc(
-                        self,
-                        &self.layers[l].attn_hc,
-                        self.pf_layer_w8[l]
-                            .as_ref()
-                            .and_then(|w| w.attn_hc.as_ref().map(|h| (w.is_fp8, h))),
-                        br_ptr,
-                        md_ptr,
-                        so_ptr,
-                        sg_ptr,
-                        ij_ptr,
-                        attn_x_qfmt,
-                        need_attn_x_f32,
-                        need_attn_x_bf16,
-                        prev_moe_fused && prev_sh_out_bf16,
+                    self.fold_before_ple(
+                        pf_hc,
+                        br,
+                        md,
+                        so,
+                        sg,
+                        pf_hc_inj,
+                        pf_hc_flag | prev_md_flags | shared_fmt,
+                        b_i32,
                     )?;
-                    if p == 0 {
-                        if let (Some(df2), Some((src_r0, cap_rows))) = (&self.dflash2, df2_tail) {
-                            df2.maybe_record_layer_tap_mode(
-                                l,
-                                false,
-                                pf_hc,
-                                pf_hc_norm,
-                                pf_x,
-                                src_r0,
-                                cap_rows,
-                                pf_hc_bf16_mode,
-                            )?;
-                        }
-                    }
                 }
-
                 // Layer 1 PLE/Engram 2D token-parallel injection (0 WAR race, 45x faster!)
                 if let Some(ple) = &self.layers[l].ple {
                     let _nvtx_ple = crate::nvtx_range!("Qwen4::Prefill::L{:02}::Engram_PLE", l);
@@ -1366,7 +1360,7 @@ impl Qwen4GpuEngine {
                         }
                         chunk0_ple_uploaded = true;
                     }
-                    // Stage `pf_ple_emb` BF16 into dead `pf_qkv` so `pf_x_bf16` (`== pf_x`) stays intact!
+                    // Stage PLE before the attention input is materialized.
                     if b >= 32 {
                         let mut src = pf_ple_emb;
                         let mut dst = pf_qkv;
@@ -1502,6 +1496,104 @@ impl Qwen4GpuEngine {
                                 (&mut bb as *mut i32).cast(),
                             ];
                             self.launch(self.fns.pf_ple_conv_commit, 32, 1, 256, &mut a3)?;
+                        }
+                    }
+                }
+
+                {
+                    let _nvtx_hc = crate::nvtx_range!("Qwen4::Prefill::L{:02}::HC_Attn", l);
+                    let (br_ptr, md_ptr, so_ptr, sg_ptr) = if fold_here {
+                        (0, 0, 0, 0)
+                    } else if prev_moe_fused {
+                        (0, pf_moe_down_out, pf_sh_out, pf_sh_gate)
+                    } else if has_prev_branch {
+                        (pf_branch, 0, 0, 0)
+                    } else {
+                        (0, 0, 0, 0)
+                    };
+                    let ij_ptr = if has_prev_branch && !fold_here {
+                        pf_hc_inj
+                    } else {
+                        0
+                    };
+                    let attn_x_qfmt = if let Some(w8) = &self.pf_layer_w8[l] {
+                        if w8.is_fp8 {
+                            3
+                        } else {
+                            0
+                        }
+                    } else {
+                        match &self.layers[l].attn {
+                            AttnLayerGpu::Gdn {
+                                in_proj_qkv: DenseWeight::BlockQuant(bq),
+                                ..
+                            }
+                            | AttnLayerGpu::Qsa {
+                                q_proj: DenseWeight::BlockQuant(bq),
+                                ..
+                            } => {
+                                if bq.fmt == dense_quant::Q4DenseFmt::Fp8 {
+                                    3
+                                } else {
+                                    0
+                                }
+                            }
+                            AttnLayerGpu::Gdn {
+                                in_proj_qkv: DenseWeight::Q8 { .. },
+                                ..
+                            }
+                            | AttnLayerGpu::Qsa {
+                                q_proj: DenseWeight::Q8 { .. },
+                                ..
+                            } => 0,
+                            _ => -1,
+                        }
+                    };
+                    let df2_taps_attn = p == 0 && self.dflash2.is_some() && df2_tail.is_some();
+                    let (need_attn_x_f32, need_attn_x_bf16) = if b >= 32 {
+                        if let Some(w8) = &self.pf_layer_w8[l] {
+                            match &self.layers[l].attn {
+                                AttnLayerGpu::Gdn { .. } => (df2_taps_attn, true),
+                                AttnLayerGpu::Qsa { index_qk_proj, .. } => (
+                                    df2_taps_attn
+                                        || (index_qk_proj.is_some() && w8.attn_in_n.3 == 0),
+                                    false,
+                                ),
+                            }
+                        } else {
+                            (true, true)
+                        }
+                    } else {
+                        (true, true)
+                    };
+                    run_pf_hc(
+                        self,
+                        &self.layers[l].attn_hc,
+                        self.pf_layer_w8[l]
+                            .as_ref()
+                            .and_then(|w| w.attn_hc.as_ref().map(|h| (w.is_fp8, h))),
+                        br_ptr,
+                        md_ptr,
+                        so_ptr,
+                        sg_ptr,
+                        ij_ptr,
+                        attn_x_qfmt,
+                        need_attn_x_f32,
+                        need_attn_x_bf16,
+                        prev_moe_fused && prev_sh_out_bf16,
+                    )?;
+                    if p == 0 {
+                        if let (Some(df2), Some((src_r0, cap_rows))) = (&self.dflash2, df2_tail) {
+                            df2.maybe_record_layer_tap_mode(
+                                l,
+                                false,
+                                pf_hc,
+                                pf_hc_norm,
+                                pf_x,
+                                src_r0,
+                                cap_rows,
+                                pf_hc_bf16_mode,
+                            )?;
                         }
                     }
                 }
@@ -2019,6 +2111,7 @@ impl Qwen4GpuEngine {
                 let nvfp4_down_slots = nvfp4_max_u128;
 
                 // Batched / Grouped Blackwell Tensor Core MoE (Official FP8 / NVFP4 / BF16 / FLIST-v2)
+                prev_md_flags = 0;
                 match &self.layers[l].moe {
                     MoeWeightsGpu::Fp8 {
                         gate_up,
@@ -2330,7 +2423,6 @@ impl Qwen4GpuEngine {
                                 st.wait_dn_ready(cur_slot)?;
                             }
                             {
-                                let md_use_fp8 = !loop_on && b >= 32 && next_hc_fuses_norm;
                                 let (mut dn, mut dnsc, mut dnsc2) = if let (Some(st), Some(_)) =
                                     (spilled_stager.as_ref(), staged_slot)
                                 {
@@ -2346,11 +2438,14 @@ impl Qwen4GpuEngine {
                                 let mut et = pf_exp_tok_idx;
                                 let mut es = pf_exp_slot_idx;
                                 let mut bo = pf_moe_down_out;
-                                let mut bsc = if md_use_fp8 {
-                                    pf_moe_down_out + (b * Q4_TOP_K * Q4_D) as u64
-                                } else {
-                                    0
-                                };
+                                let (mut bsc, flags) = pf_down_storage(
+                                    pf_moe_down_out,
+                                    b,
+                                    loop_on,
+                                    next_hc_fuses_norm,
+                                    0x100,
+                                );
+                                prev_md_flags = flags;
                                 let mut args: [*mut c_void; 13] = [
                                     (&mut dn as *mut CUdeviceptr).cast(),
                                     (&mut dnsc as *mut CUdeviceptr).cast(),
@@ -2617,7 +2712,6 @@ impl Qwen4GpuEngine {
                             )?;
                         }
                         {
-                            let flist_md_fp8 = !loop_on && b >= 32 && next_hc_fuses_norm;
                             let mut wc = w2_codes.dev_ptr();
                             let mut wu = w2_u8_scales.dev_ptr();
                             let mut wr = w2_row_scales.dev_ptr();
@@ -2631,11 +2725,9 @@ impl Qwen4GpuEngine {
                             let mut et = pf_exp_tok_idx;
                             let mut es = pf_exp_slot_idx;
                             let mut bo = pf_moe_down_out;
-                            let mut bsc = if flist_md_fp8 {
-                                pf_moe_down_out + (b * Q4_TOP_K * Q4_D) as u64
-                            } else {
-                                0
-                            };
+                            let (mut bsc, flags) =
+                                pf_down_storage(pf_moe_down_out, b, loop_on, next_hc_fuses_norm, 0);
+                            prev_md_flags = flags;
                             let mut args: [*mut c_void; 14] = [
                                 (&mut wc as *mut CUdeviceptr).cast(),
                                 (&mut wu as *mut CUdeviceptr).cast(),
@@ -3035,6 +3127,24 @@ impl Qwen4GpuEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ple_fold_reads_the_format_emitted_by_down() {
+        let down = 4096;
+        // MXF4 writes BF16, Flist writes FP32 when no FP8 scales are requested.
+        for fallback in [0x100, 0] {
+            for (b, loop_on, fused) in [(31, false, true), (32, true, true), (32, false, false)] {
+                assert_eq!(
+                    pf_down_storage(down, b, loop_on, fused, fallback),
+                    (0, fallback)
+                );
+            }
+            assert_eq!(
+                pf_down_storage(down, 32, false, true, fallback),
+                (down + 32 * 8 * 2048, 0x800)
+            );
+        }
+    }
 
     /// Issue `#768` Real Red->Green regression test for the `BlockQuant` HC `md_flags` bug:
     /// on 16 GB `Official NVFP4` (where `pf_layer_w8` is `None`), `pf_moe_nvfp4_down_w4a4_bm64`

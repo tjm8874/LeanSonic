@@ -208,6 +208,17 @@ struct Q4Kernels {
     // Phase 5 (v2.5.3) Native ModelOpt NVFP4 MoE kernels
     moe_nvfp4_up_swiglu: VerifiedCuFunction,
     moe_nvfp4_down_reduce: VerifiedCuFunction,
+    reuse_plan: VerifiedCuFunction,
+    reuse_pair: VerifiedCuFunction,
+    reuse_shared: VerifiedCuFunction,
+    down_fix6occ: VerifiedCuFunction,
+    down_ordered: VerifiedCuFunction,
+    hc_norm4_join: VerifiedCuFunction,
+    front_short: VerifiedCuFunction,
+    front_gdn: VerifiedCuFunction,
+    moe_combine: VerifiedCuFunction,
+    moe_up_early: VerifiedCuFunction,
+    moe_down_only: VerifiedCuFunction,
     pf_moe_nvfp4_up_grouped: VerifiedCuFunction,
     pf_moe_nvfp4_down_grouped: VerifiedCuFunction,
     // Phase 6 (v2.5.4) Blackwell Hardware Tensor Core Roofline Prefill kernels
@@ -465,6 +476,17 @@ impl Q4Kernels {
             mtp_proxy_top1_prob: load("q4_mtp_proxy_top1_prob")?,
             moe_nvfp4_up_swiglu: load("q4_moe_nvfp4_up_swiglu")?,
             moe_nvfp4_down_reduce: load("q4_moe_nvfp4_down_reduce")?,
+            reuse_plan: load("q4_reuse_plan")?,
+            reuse_pair: load("q4_reuse_pair")?,
+            reuse_shared: load("q4_reuse_shared")?,
+            down_fix6occ: load("q4_down_fix6occ")?,
+            down_ordered: load("q4_down_ordered")?,
+            hc_norm4_join: load("q4_hc_norm4_join")?,
+            front_short: load("q4_front_short")?,
+            front_gdn: load("q4_front_gdn")?,
+            moe_combine: load("q4_moe_combine")?,
+            moe_up_early: load("q4_moe_up_early")?,
+            moe_down_only: load("q4_moe_down_only")?,
             pf_moe_nvfp4_up_grouped: {
                 let f = load("q4_pf_moe_nvfp4_up_grouped")?;
                 unsafe {

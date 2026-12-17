@@ -857,11 +857,10 @@ impl Qwen4GpuEngine {
         let mut gi = 0usize;
         let mut qi = 0usize;
         for l in 0..Q4_LAYERS {
-            run_hc_c4(&self.layers[l].attn_hc, l > 0)?;
-            if let Some(df2) = &self.dflash2 {
-                df2.maybe_record_layer_tap(l, false, pf_hc, pf_hc_norm, pf_x, 0, c)?;
+            let fold_here = l > 0 && self.layers[l].ple.is_some();
+            if fold_here {
+                self.fold_before_ple(pf_hc, pf_branch, 0, 0, 0, pf_hc_inj, 0, c as i32)?;
             }
-
             // Layer 1 PLE
             if let Some(ple) = &self.layers[l].ple {
                 self.gemv_b8(
@@ -907,6 +906,11 @@ impl Qwen4GpuEngine {
                     ];
                     self.launch(self.fns.ms_ple_gate_conv, 4, c as u32, 256, &mut a)?;
                 }
+            }
+
+            run_hc_c4(&self.layers[l].attn_hc, l > 0 && !fold_here)?;
+            if let Some(df2) = &self.dflash2 {
+                df2.maybe_record_layer_tap(l, false, pf_hc, pf_hc_norm, pf_x, 0, c)?;
             }
 
             // Attention

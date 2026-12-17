@@ -2138,7 +2138,8 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_shared_gate_up_swiglu(
 // Grid: `(32 * 8 = 256, 1)` (32 heads x 8 value tiles of 16 rows), Block: `256` (8 warps = 2 rows/warp).
 // Fits in `1` single GPU wave across all Blackwell SKUs (PRO 5000 440, PRO 4500 328, RTX 5070 Ti 280 CTAs/wave)
 // with `8.75 KiB` SMEM (`4 CTAs/SM`), `0` inner-loop global `v` loads, and a `no_spare` linear fast path (zero `s_fork` regs).
-extern "C" __global__ void __launch_bounds__(256, 4) q4_gdn_verify_8col(
+template<bool EightRows>
+__device__ __forceinline__ void q4_gdn_verify_8col_impl(
     const float* qkv_norm,                 // [B, 8192] (post conv+silu+L2norm)
     const float* a_raw,                    // [B, 32]
     const float* b_raw,                    // [B, 32]
@@ -2147,8 +2148,9 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_gdn_verify_8col(
     const float* ssm_in,                   // [32, 128, 128] optional snapshot source (nullptr -> ssm_state)
     float* ssm_state,                      // [32, 128, 128]
     float* __restrict__ raw_out,           // [B, 4096] or nullptr during rollback
-    int B,
+    int rows,
     const int* step_meta) {
+    const int B = EightRows ? 8 : rows;
     const int hv = blockIdx.x >> 3;        // 0..31
     const int tile = blockIdx.x & 7;       // 0..7 (16 rows per tile)
     const int hk = hv >> 1;                // 0..15
@@ -2202,6 +2204,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_gdn_verify_8col(
             }
             __syncthreads();
 
+            #pragma unroll (EightRows ? 8 : 1)
             for (int j = 0; j < cnt; ++j) {
                 const int t = t0 + j;
                 const float4 kv = s_k[j][lane];
@@ -2283,6 +2286,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_gdn_verify_8col(
             }
             __syncthreads();
 
+            #pragma unroll (EightRows ? 8 : 1)
             for (int j = 0; j < cnt; ++j) {
                 const int t = t0 + j;
                 if (tree_mode != 0) {
@@ -2331,6 +2335,34 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_gdn_verify_8col(
         reinterpret_cast<float4*>(S_dst)[lane] = s;
     }
     q4_pdl_trigger();
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4) q4_gdn_verify_8col(
+    const float* qkv_norm,                 // [B, 8192] (post conv+silu+L2norm)
+    const float* a_raw,                    // [B, 32]
+    const float* b_raw,                    // [B, 32]
+    const uint16_t* __restrict__ a_log,    // [32]
+    const uint16_t* __restrict__ dt_bias,  // [32]
+    const float* ssm_in,                   // [32, 128, 128] optional snapshot source (nullptr -> ssm_state)
+    float* ssm_state,                      // [32, 128, 128]
+    float* __restrict__ raw_out,           // [B, 4096] or nullptr during rollback
+    int B,
+    const int* step_meta) {
+    q4_gdn_verify_8col_impl<false>(qkv_norm, a_raw, b_raw, a_log, dt_bias, ssm_in, ssm_state, raw_out, B, step_meta);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4) q4_front_gdn(
+    const float* qkv_norm,                 // [B, 8192] (post conv+silu+L2norm)
+    const float* a_raw,                    // [B, 32]
+    const float* b_raw,                    // [B, 32]
+    const uint16_t* __restrict__ a_log,    // [32]
+    const uint16_t* __restrict__ dt_bias,  // [32]
+    const float* ssm_in,                   // [32, 128, 128] optional snapshot source (nullptr -> ssm_state)
+    float* ssm_state,                      // [32, 128, 128]
+    float* __restrict__ raw_out,           // [B, 4096] or nullptr during rollback
+    int B,
+    const int* step_meta) {
+    q4_gdn_verify_8col_impl<true>(qkv_norm, a_raw, b_raw, a_log, dt_bias, ssm_in, ssm_state, raw_out, B, step_meta);
 }
 
 // =================================================================================================
@@ -2968,7 +3000,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_ms_qsa_attn_verify_dense
     const size_t sl = static_cast<size_t>(bt0_i / m_per_slot);
     const int pos0 = step_metas[bt0 * 2 + 1];
     const int pos1 = step_metas[bt1 * 2 + 1];
-    q4_qsa_attn_decode_dense_2q_body(
+    q4_qsa_attn_decode_dense_2q_body<false>(
         q_4096 + bt0 * 4096u,
         q_4096 + bt1 * 4096u,
         reinterpret_cast<const void*>(kc_ptrs[sl]),

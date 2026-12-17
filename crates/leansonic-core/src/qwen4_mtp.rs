@@ -18,6 +18,13 @@ use crate::weights::f32_to_e4m3_pos;
 
 pub const Q4_VERIFY_MAX_B: usize = crate::generated_spec::Q4_VERIFY_MAX_B_SSOT;
 
+// Forward metadata and token IDs can be rewritten before the previous rollback
+// finishes reading the host. Both commit paths run after the verify readback
+// on the same compute stream, so they can share their own pinned region.
+pub(super) const VERIFY_FORWARD_WORDS: usize = 128 + Q4_VERIFY_MAX_B + 4;
+const VERIFY_COMMIT_WORDS: usize = 1 + Q4_VERIFY_MAX_B; // Weaver row + path, or 4 tree words
+const _: () = assert!(VERIFY_COMMIT_WORDS >= 4);
+
 pub(super) const MTP_COMMIT_CHUNK: usize = 64;
 const MTP_COMMIT_BUF_CAP: usize = 4096;
 
@@ -72,7 +79,7 @@ pub(super) struct Q4VerifySnap {
     alt_idx_block_k: Vec<DeviceBuf>, // 10 x FP16 [16, 128] (`40 KiB` total for Branch M `#529` & Weaver tree `#532`)
     pub(crate) d_rb_meta: DeviceBuf, // `[240]` u64 (`1,920 B`)
     d_rb_gdn: [DeviceBuf; 2],        // Per-parity `[30 * 6]` u64 (`1,440 B` x 2)
-    pub(crate) h_meta_toks: PinnedHostBuf, // Pinned `[128]` metas + `[20]` tok_ids (`592 B`, 0 sync HtoD!)
+    pub(crate) h_meta_toks: PinnedHostBuf, // Disjoint forward and commit upload regions.
     pub(crate) h_preds_pinned: PinnedHostBuf, // Pinned `[16]` I32 argmax download (`64 B`, 0 sync DtoH!)
     pub(crate) d_metas_packed: DeviceBuf, // Contiguous `[128]` I32 (`512 B`: `[16, 2]` + `[split_parent..last_row]` + `[tree_mode, parent, anc_lo, anc_hi, win_path, fork_slots]`)
     d_qsa_split_out_b: DeviceBuf,         // `[16, 32, 16, 256]` F32 (`8.0 MiB`)
@@ -216,7 +223,10 @@ impl Q4VerifySnap {
             DeviceBuf::from_host_bytes(ctx, u64_bytes(&rb_gdn0_host))?,
             DeviceBuf::from_host_bytes(ctx, u64_bytes(&rb_gdn1_host))?,
         ];
-        let h_meta_toks = PinnedHostBuf::alloc_zeroed(ctx, (128 + Q4_VERIFY_MAX_B + 4) * 4)?;
+        // The next verify may overwrite the forward metadata before the asynchronous
+        // rollback transfer consumes its four words. Keep disjoint pinned regions.
+        let h_meta_toks =
+            PinnedHostBuf::alloc_zeroed(ctx, (VERIFY_FORWARD_WORDS + VERIFY_COMMIT_WORDS) * 4)?;
         let h_preds_pinned = PinnedHostBuf::alloc_zeroed(ctx, Q4_VERIFY_MAX_B * 4)?;
         let d_metas_packed = DeviceBuf::alloc_zeroed(ctx, 128 * 4)?;
         let max_blocks = (max_ctx >> 2) + 16;
@@ -3326,6 +3336,16 @@ impl Qwen4GpuEngine {
         cols: i32,
         b: i32,
     ) -> Result<(CUdeviceptr, CUdeviceptr), String> {
+        self.verify_xq_on(self.ctx.compute_stream, x, cols, b)
+    }
+
+    fn verify_xq_on(
+        &self,
+        stream: crate::cuda_ffi::CUstream,
+        x: CUdeviceptr,
+        cols: i32,
+        b: i32,
+    ) -> Result<(CUdeviceptr, CUdeviceptr), String> {
         let pf = self.pf_scratch.as_ref().ok_or("missing pf_scratch")?;
         if pf.x_q8_src.get() != x || pf.x_quant_fmt.get() != 0 {
             let mut xi = x;
@@ -3338,7 +3358,8 @@ impl Qwen4GpuEngine {
                 (&mut xs as *mut CUdeviceptr).cast(),
                 (&mut c as *mut i32).cast(),
             ];
-            self.launch_pdl(
+            self.launch_pdl_on_stream(
+                stream,
                 self.fns.bq_i8_quant_act_w8,
                 ((cols as u32) / 128).div_ceil(8),
                 b as u32,
@@ -3549,6 +3570,8 @@ impl Qwen4GpuEngine {
         split_m: usize,
         guided: GuidedVerifyInput<'_>,
     ) -> Result<(Vec<u32>, usize, bool), String> {
+        // Order solo reads after asynchronous batched GDN and PLE writes.
+        self.wait_pending_gdn_commit()?;
         if drafts.is_empty() {
             let t = self.forward_token(cur_tok, true)?;
             return Ok((vec![t], 0, false));
@@ -3642,8 +3665,7 @@ impl Qwen4GpuEngine {
         let ple_host = unsafe { core::slice::from_raw_parts_mut(h_ple_ptr, b * Q4_D) };
         let h_mt_ptr = self.verify_snap.as_ref().unwrap().h_meta_toks.host_ptr as *mut i32;
         let d_metas_base = self.verify_snap.as_ref().unwrap().d_metas_packed.ptr;
-        let h_mt_slice =
-            unsafe { core::slice::from_raw_parts_mut(h_mt_ptr, 128 + Q4_VERIFY_MAX_B + 4) };
+        let h_mt_slice = unsafe { core::slice::from_raw_parts_mut(h_mt_ptr, VERIFY_FORWARD_WORDS) };
         let has_ssd = self.layers[1]
             .ple
             .as_ref()
@@ -4300,7 +4322,7 @@ impl Qwen4GpuEngine {
             }
         } else {
             unsafe {
-                let h_rb = h_mt_ptr.add(32);
+                let h_rb = h_mt_ptr.add(VERIFY_FORWARD_WORDS);
                 core::ptr::write_volatile(h_rb, eff_parent as i32);
                 core::ptr::write_volatile(h_rb.add(1), eff_split_m as i32);
                 core::ptr::write_volatile(h_rb.add(2), i32::from(win_m));
@@ -4622,7 +4644,12 @@ impl Qwen4GpuEngine {
             self.launch_pf_embed_hc4_rows(pf_tok_ids, pf_hc, b)?;
         }
 
-        let run_hc_b = |hc: &HyperConnGpu, fold: bool| -> Result<(), String> {
+        // Shape-only dispatch: captured graphs are cached by verify width and parity.
+        let wide_cache = self.l2_cache_bytes >= 80 * 1024 * 1024;
+        let fast_b8 = self.use_sh_overlap && b == 8 && wide_cache;
+        let parallel_idx = fast_b8 && !self.verify_sparse_active;
+        let mut pending_join = false;
+        let run_hc_b = |hc: &HyperConnGpu, fold: bool, join: bool| -> Result<(), String> {
             let (fuse_q, is_fp8) = match &hc.mix_down {
                 DenseWeight::BlockQuant(bq) => (true, bq.fmt == dense_quant::Q4DenseFmt::Fp8),
                 _ => (false, false),
@@ -4645,7 +4672,18 @@ impl Qwen4GpuEngine {
                 (&mut xqo as *mut CUdeviceptr).cast(),
                 (&mut xsco as *mut CUdeviceptr).cast(),
             ];
-            self.launch_pdl(self.fns.hc_norm4, 4, b as u32, 256, &mut a_norm)?;
+            if join {
+                debug_assert!(fold);
+                let mut sh = pf_sh_out;
+                let mut sg = pf_sh_gate;
+                let mut args = [std::ptr::null_mut(); 10];
+                args[..8].copy_from_slice(&a_norm);
+                args[8] = (&mut sh as *mut CUdeviceptr).cast();
+                args[9] = (&mut sg as *mut CUdeviceptr).cast();
+                self.launch_pdl(self.fns.hc_norm4_join, 4, b as u32, 256, &mut args)?;
+            } else {
+                self.launch_pdl(self.fns.hc_norm4, 4, b as u32, 256, &mut a_norm)?;
+            }
             if let Some(pf_ref) = self.pf_scratch.as_ref() {
                 if fuse_q {
                     pf_ref.x_q8_src.set(pf_hc_norm);
@@ -4734,14 +4772,10 @@ impl Qwen4GpuEngine {
         let mut df2_aux_forked = false;
 
         for l in l_start..l_end {
-            run_hc_b(&self.layers[l].attn_hc, l > 0)?;
-            if let Some(df2) = &self.dflash2 {
-                df2.maybe_record_layer_tap(l, false, pf_hc, pf_hc_norm, pf_x, 0, b)?;
-                if df2.maybe_fork_aux_c1(l, false, b)? {
-                    df2_aux_forked = true;
-                }
+            let fold_here = l > 0 && self.layers[l].ple.is_some();
+            if fold_here {
+                self.fold_before_ple(pf_hc, pf_branch, 0, 0, 0, pf_hc_inj, 0, b as i32)?;
             }
-
             if let Some(ple) = &self.layers[l].ple {
                 self.gemv_b8(
                     ple.key_proj.ptr,
@@ -4789,6 +4823,15 @@ impl Qwen4GpuEngine {
                         (&mut zc as *mut i32).cast(),
                     ];
                     self.launch_pdl(self.fns.vf_ple_gate_conv_batch, 4, 1, 256, &mut a_ple)?;
+                }
+            }
+
+            run_hc_b(&self.layers[l].attn_hc, l > 0 && !fold_here, pending_join)?;
+            pending_join = false;
+            if let Some(df2) = &self.dflash2 {
+                df2.maybe_record_layer_tap(l, false, pf_hc, pf_hc_norm, pf_x, 0, b)?;
+                if df2.maybe_fork_aux_c1(l, false, b)? {
+                    df2_aux_forked = true;
                 }
             }
 
@@ -4924,7 +4967,18 @@ impl Qwen4GpuEngine {
                             (&mut bb as *mut i32).cast(),
                             (&mut sm as *mut CUdeviceptr).cast(),
                         ];
-                        self.launch_pdl(self.fns.gdn_verify_8col, 256, 1, 256, &mut av)?;
+
+                        self.launch_pdl(
+                            if fast_b8 {
+                                self.fns.front_gdn
+                            } else {
+                                self.fns.gdn_verify_8col
+                            },
+                            256,
+                            1,
+                            256,
+                            &mut av,
+                        )?;
                     }
                     {
                         let mut ro = pf_attn_raw;
@@ -5129,6 +5183,7 @@ impl Qwen4GpuEngine {
                         )?;
                     }
                     // 2. Batched Position-Independent QSA Sparse Indexer (`4` launches instead of `3 * b` = `24`!)
+                    let mut split_idx = false;
                     let mut sel_batch_ptr: CUdeviceptr = 0;
                     if let (Some(_), Some(iqn), Some(ikn)) = (index_qk_proj, idx_q_norm, idx_k_norm)
                     {
@@ -5156,7 +5211,20 @@ impl Qwen4GpuEngine {
                             (&mut ibk as *mut CUdeviceptr).cast(),
                             (&mut alt_ibk as *mut CUdeviceptr).cast(),
                         ];
-                        self.launch_pdl(self.fns.vf_qsa_idx_prep, 5, b as u32, 128, &mut ia)?;
+                        if parallel_idx {
+                            self.sh_fork()?;
+                            split_idx = true;
+                            self.launch_pdl_on_stream(
+                                self.sh_stream,
+                                self.fns.vf_qsa_idx_prep,
+                                5,
+                                b as u32,
+                                128,
+                                &mut ia,
+                            )?;
+                        } else {
+                            self.launch_pdl(self.fns.vf_qsa_idx_prep, 5, b as u32, 128, &mut ia)?;
+                        }
 
                         let mut bb = b_i32;
                         let mut rsnap = vsnap.qsa_idx_ring0[qi].ptr;
@@ -5167,7 +5235,19 @@ impl Qwen4GpuEngine {
                             (&mut bb as *mut i32).cast(),
                             (&mut rsnap as *mut CUdeviceptr).cast(),
                         ];
-                        self.launch_pdl(self.fns.vf_qsa_idx_ring_commit, 1, 1, 128, &mut ca)?;
+                        if split_idx {
+                            self.launch_pdl_on_stream(
+                                self.sh_stream,
+                                self.fns.vf_qsa_idx_ring_commit,
+                                1,
+                                1,
+                                128,
+                                &mut ca,
+                            )?;
+                            self.sh_record_join()?;
+                        } else {
+                            self.launch_pdl(self.fns.vf_qsa_idx_ring_commit, 1, 1, 128, &mut ca)?;
+                        }
 
                         if self.verify_sparse_active {
                             let mut mstride = max_blocks as i32;
@@ -5243,7 +5323,11 @@ impl Qwen4GpuEngine {
                             )?;
                         } else if !self.verify_sparse_active && b >= 2 && b.is_multiple_of(2) {
                             self.launch_pdl_3d(
-                                self.fns.qsa_attn_verify_dense_2q,
+                                if fast_b8 && ki8 == 1 {
+                                    self.fns.front_short
+                                } else {
+                                    self.fns.qsa_attn_verify_dense_2q
+                                },
                                 2,
                                 32,
                                 (b / 2) as u32,
@@ -5315,11 +5399,14 @@ impl Qwen4GpuEngine {
                         pf_ref.x_q8_src.set(0);
                         pf_ref.x_quant_fmt.set(-1);
                     }
+                    if split_idx {
+                        self.sh_wait_join()?;
+                    }
                     qi += 1;
                 }
             }
 
-            run_hc_b(&self.layers[l].mlp_hc, true)?;
+            run_hc_b(&self.layers[l].mlp_hc, true, false)?;
             if let Some(df2) = &self.dflash2 {
                 df2.maybe_record_layer_tap(l, true, pf_hc, pf_hc_norm, pf_x, 0, b)?;
                 if df2.maybe_fork_aux_c1(l, true, b)? {
@@ -5327,56 +5414,6 @@ impl Qwen4GpuEngine {
                 }
             }
             let layer = &self.layers[l];
-            self.gemv_small_pair_b8(
-                layer.router_gate.ptr,
-                layer.shared_gate.ptr,
-                pf_x,
-                pf_router_logits,
-                pf_sh_gate,
-                Q4_EXP as i32,
-                1,
-                Q4_D as i32,
-                b_i32,
-                0,
-                0,
-            )?;
-            {
-                let fuse_r_i8 = b > 1
-                    && matches!(
-                        &layer.shared_gate_proj,
-                        DenseWeight::Q8 { .. }
-                            | DenseWeight::BlockQuant(dense_quant::BlockQuantGpu {
-                                fmt: dense_quant::Q4DenseFmt::Q8
-                                    | dense_quant::Q4DenseFmt::Q6
-                                    | dense_quant::Q4DenseFmt::Q4,
-                                ..
-                            })
-                    );
-                let mut rl = pf_router_logits;
-                let mut ids = pf_top8_ids;
-                let mut ws = pf_top8_w;
-                let mut xf = if fuse_r_i8 { pf_x } else { 0 };
-                let mut xq = if fuse_r_i8 { pf_flist_xq } else { 0 };
-                let mut xs = if fuse_r_i8 { pf_flist_xsc } else { 0 };
-                let mut ar: [*mut c_void; 6] = [
-                    (&mut rl as *mut CUdeviceptr).cast(),
-                    (&mut ids as *mut CUdeviceptr).cast(),
-                    (&mut ws as *mut CUdeviceptr).cast(),
-                    (&mut xf as *mut CUdeviceptr).cast(),
-                    (&mut xq as *mut CUdeviceptr).cast(),
-                    (&mut xs as *mut CUdeviceptr).cast(),
-                ];
-                self.launch_pdl(self.fns.pf_moe_router_top8, b as u32, 1, 256, &mut ar)?;
-                if fuse_r_i8 {
-                    if let Some(pf_ref) = self.pf_scratch.as_ref() {
-                        pf_ref.x_q8_src.set(pf_x);
-                        pf_ref.x_quant_fmt.set(0);
-                    }
-                }
-                if !layer.moe.is_resident() && matches!(&layer.moe, MoeWeightsGpu::Nvfp4 { .. }) {
-                    self.prefetch_bevy_router_async(l, pf_top8_ids, b)?;
-                }
-            }
             let sh_overlap_b8 = self.use_sh_overlap
                 && b <= 16
                 && !self.use_mxf4_moe_decode
@@ -5389,6 +5426,68 @@ impl Qwen4GpuEngine {
                         DenseWeight::BlockQuant(_),
                     ) if gb.fmt == ub.fmt
                 );
+            let early_shared = sh_overlap_b8 && b <= 8 && wide_cache;
+            let paired = fast_b8 && sh_overlap_b8;
+            // Send the shared projections first. The router reads the same unmodified
+            // activation and must not write into the side stream's quantization scratch.
+            let launch_route = || -> Result<(), String> {
+                self.gemv_small_pair_b8(
+                    layer.router_gate.ptr,
+                    layer.shared_gate.ptr,
+                    pf_x,
+                    pf_router_logits,
+                    pf_sh_gate,
+                    Q4_EXP as i32,
+                    1,
+                    Q4_D as i32,
+                    b_i32,
+                    0,
+                    0,
+                )?;
+                {
+                    let fuse_r_i8 = !early_shared
+                        && b > 1
+                        && matches!(
+                            &layer.shared_gate_proj,
+                            DenseWeight::Q8 { .. }
+                                | DenseWeight::BlockQuant(dense_quant::BlockQuantGpu {
+                                    fmt: dense_quant::Q4DenseFmt::Q8
+                                        | dense_quant::Q4DenseFmt::Q6
+                                        | dense_quant::Q4DenseFmt::Q4,
+                                    ..
+                                })
+                        );
+                    let mut rl = pf_router_logits;
+                    let mut ids = pf_top8_ids;
+                    let mut ws = pf_top8_w;
+                    let mut xf = if fuse_r_i8 { pf_x } else { 0 };
+                    let mut xq = if fuse_r_i8 { pf_flist_xq } else { 0 };
+                    let mut xs = if fuse_r_i8 { pf_flist_xsc } else { 0 };
+                    let mut ar: [*mut c_void; 6] = [
+                        (&mut rl as *mut CUdeviceptr).cast(),
+                        (&mut ids as *mut CUdeviceptr).cast(),
+                        (&mut ws as *mut CUdeviceptr).cast(),
+                        (&mut xf as *mut CUdeviceptr).cast(),
+                        (&mut xq as *mut CUdeviceptr).cast(),
+                        (&mut xs as *mut CUdeviceptr).cast(),
+                    ];
+                    self.launch_pdl(self.fns.pf_moe_router_top8, b as u32, 1, 256, &mut ar)?;
+                    if fuse_r_i8 {
+                        if let Some(pf_ref) = self.pf_scratch.as_ref() {
+                            pf_ref.x_q8_src.set(pf_x);
+                            pf_ref.x_quant_fmt.set(0);
+                        }
+                    }
+                    if !layer.moe.is_resident() && matches!(&layer.moe, MoeWeightsGpu::Nvfp4 { .. })
+                    {
+                        self.prefetch_bevy_router_async(l, pf_top8_ids, b)?;
+                    }
+                }
+                Ok(())
+            };
+            if !early_shared {
+                launch_route()?;
+            }
             let mut sh_forked = false;
             match (&layer.shared_gate_proj, &layer.shared_up_proj) {
                 (DenseWeight::Bf16(gb), DenseWeight::Bf16(ub)) => {
@@ -5417,13 +5516,24 @@ impl Qwen4GpuEngine {
                     )?;
                 }
                 (DenseWeight::BlockQuant(gb), DenseWeight::BlockQuant(ub)) if gb.fmt == ub.fmt => {
+                    let quant_side = paired && gb.fmt != dense_quant::Q4DenseFmt::Fp8;
+                    if quant_side {
+                        self.sh_fork()?;
+                    }
                     let (mut xq, mut xs) = if b > 1 && gb.fmt != dense_quant::Q4DenseFmt::Fp8 {
-                        self.ensure_verify_xq_i8(pf_x, Q4_D as i32, b_i32)?
+                        let stream = if quant_side {
+                            self.sh_stream
+                        } else {
+                            self.ctx.compute_stream
+                        };
+                        self.verify_xq_on(stream, pf_x, Q4_D as i32, b_i32)?
                     } else {
                         (0, 0)
                     };
                     let sh_exec_stream = if sh_overlap_b8 {
-                        self.sh_fork()?;
+                        if !quant_side {
+                            self.sh_fork()?;
+                        }
                         sh_forked = true;
                         self.sh_stream
                     } else {
@@ -5535,10 +5645,19 @@ impl Qwen4GpuEngine {
                         (&mut fmt as *mut i32).cast(),
                         (&mut po as *mut i32).cast(),
                     ];
+                    let special = paired && bq.fmt != dense_quant::Q4DenseFmt::Fp8;
                     self.launch_pdl_on_stream(
                         self.sh_stream,
-                        self.fns.bq_gemv_1r_b8,
-                        (Q4_D as u32).div_ceil(8),
+                        if special {
+                            self.fns.reuse_shared
+                        } else {
+                            self.fns.bq_gemv_1r_b8
+                        },
+                        if special {
+                            self.sm_count
+                        } else {
+                            (Q4_D as u32).div_ceil(8)
+                        },
                         (b as u32).div_ceil(8),
                         256,
                         &mut args,
@@ -5558,6 +5677,9 @@ impl Qwen4GpuEngine {
             }
 
             // Active-Expert-Grouped `0-ULP` Verify MoE (`Fp8`, `Nvfp4`, `Flist`, `Bf16`)
+            if early_shared {
+                launch_route()?;
+            }
             match &layer.moe {
                 MoeWeightsGpu::Fp8 {
                     gate_up,
@@ -5705,19 +5827,25 @@ impl Qwen4GpuEngine {
                             pf_branch,
                             b,
                         )?;
-                    } else if b
-                        <= if self.l2_cache_bytes >= 80 * 1024 * 1024 {
-                            8
-                        } else {
-                            6
+                    } else if b <= if wide_cache { 8 } else { 6 } {
+                        let split = early_shared && sh_forked;
+                        // The 64 entries fit in the existing expert-offset buffer, unused
+                        // by this direct path. Only equal expert IDs share a weight load.
+                        if paired {
+                            let mut ids = pf_top8_ids;
+                            let mut table = pf_exp_offsets;
+                            let mut args: [*mut c_void; 2] = [
+                                (&mut ids as *mut CUdeviceptr).cast(),
+                                (&mut table as *mut CUdeviceptr).cast(),
+                            ];
+                            self.launch_pdl(self.fns.reuse_plan, 1, 1, 64, &mut args)?;
                         }
-                    {
                         {
                             let mut gu = gate_up.dev_ptr();
                             let mut gus = gate_up_sc.dev_ptr();
                             let mut gus2 = gate_up_sc2.dev_ptr();
                             let mut x = pf_x;
-                            let mut ids = pf_top8_ids;
+                            let mut ids = if paired { pf_exp_offsets } else { pf_top8_ids };
                             let mut mid = pf_moe_mid;
                             let mut a1: [*mut c_void; 6] = [
                                 (&mut gu as *mut CUdeviceptr).cast(),
@@ -5727,8 +5855,15 @@ impl Qwen4GpuEngine {
                                 (&mut ids as *mut CUdeviceptr).cast(),
                                 (&mut mid as *mut CUdeviceptr).cast(),
                             ];
+                            let kernel = if paired {
+                                self.fns.reuse_pair
+                            } else if split {
+                                self.fns.moe_up_early
+                            } else {
+                                self.fns.moe_nvfp4_up_swiglu
+                            };
                             self.launch_pdl(
-                                self.fns.moe_nvfp4_up_swiglu,
+                                kernel,
                                 (Q4_MOE_FF / 16) as u32,
                                 (b * Q4_TOP_K) as u32,
                                 256,
@@ -5756,16 +5891,55 @@ impl Qwen4GpuEngine {
                                 (&mut sg as *mut CUdeviceptr).cast(),
                                 (&mut bo as *mut CUdeviceptr).cast(),
                             ];
-                            if sh_forked {
+                            if sh_forked && !split {
                                 self.sh_wait_join()?;
                             }
-                            self.launch_pdl(
-                                self.fns.moe_nvfp4_down_reduce,
-                                (Q4_D / 16) as u32,
-                                b as u32,
-                                128,
-                                &mut a2,
-                            )?;
+                            if paired {
+                                let mut parts = pf_moe_down_out;
+                                let mut plan = pf_exp_offsets;
+                                let mut args = [
+                                    a2[0],
+                                    a2[1],
+                                    a2[3],
+                                    (&mut plan as *mut CUdeviceptr).cast(),
+                                    (&mut parts as *mut CUdeviceptr).cast(),
+                                ];
+                                self.launch_pdl(self.fns.down_fix6occ, 32, 64, 128, &mut args)?;
+                                // Scatter by original route rank before the deterministic sum.
+                                let mut ordered = [args[4], a2[4], a2[5], a2[2], a2[8]];
+                                self.launch_pdl(self.fns.down_ordered, 4, 8, 128, &mut ordered)?;
+                            } else {
+                                self.launch_pdl(
+                                    if split {
+                                        self.fns.moe_down_only
+                                    } else {
+                                        self.fns.moe_nvfp4_down_reduce
+                                    },
+                                    (Q4_D / 16) as u32,
+                                    b as u32,
+                                    128,
+                                    &mut a2,
+                                )?;
+                            }
+                            if split {
+                                self.sh_wait_join()?;
+                                if l + 1 < l_end && self.layers[l + 1].ple.is_none() {
+                                    pending_join = true;
+                                } else {
+                                    let mut add: [*mut c_void; 3] = [
+                                        (&mut so as *mut CUdeviceptr).cast(),
+                                        (&mut sg as *mut CUdeviceptr).cast(),
+                                        (&mut bo as *mut CUdeviceptr).cast(),
+                                    ];
+                                    self.launch_pdl(
+                                        self.fns.moe_combine,
+                                        (Q4_D / 512) as u32,
+                                        b as u32,
+                                        128,
+                                        &mut add,
+                                    )?;
+                                }
+                            }
                         }
                     } else {
                         {
@@ -6082,7 +6256,7 @@ impl Qwen4GpuEngine {
             return Ok(false);
         }
         // Final HC + Certified `NVFP4` Proxy / Weight-Sharing LM Head + Argmax / Sampling -> Mapped Pinned Host (`0` DtoH!)
-        run_hc_b(&self.final_hc, true)?;
+        run_hc_b(&self.final_hc, true, pending_join)?;
         let finish_aux = |used_cert: bool| -> Result<bool, String> {
             if df2_aux_forked {
                 if let Some(df2) = &self.dflash2 {
@@ -6316,6 +6490,8 @@ impl Qwen4GpuEngine {
     ) -> Result<(Vec<u32>, usize, usize, bool), String> {
         self.ctx.bind_current()?;
         self.has_decode_tokens = true;
+        // Order solo reads after asynchronous batched GDN and PLE writes.
+        self.wait_pending_gdn_commit()?;
         let cap = max_k.min(Q4_VERIFY_MAX_B - 1);
         if cap == 0 {
             let t = self.forward_token(cur_tok, true)?;
@@ -6329,6 +6505,9 @@ impl Qwen4GpuEngine {
         //    on verified verbatim spans (code_edit / multiturn_refactor / rag_extract), while
         //    gating via `min_match >= 8`, divergence truncation, and reject cooldown so novel
         //    prose/chat stay neutral at `0-ULP`.
+        let greedy =
+            self.sampling_temp == 0.0 && !self.allow_bitset_active && self.active_slot == 0;
+        let adaptive_greedy = greedy && self.dflash2.as_ref().is_some_and(|df| !df.fixed_k);
         let suffix_burst_on = std::env::var("LEANSONIC_SUFFIX_BURST").ok().as_deref() != Some("0");
         let exact_copy = if suffix_burst_on && self.dflash2.is_some() {
             if self.suffix_copy_cooldown > 0 {
@@ -6338,7 +6517,7 @@ impl Qwen4GpuEngine {
             } else {
                 let min_m = if self.suffix_copy_streak >= 1 { 6 } else { 8 };
                 let max_burst = effective_suffix_burst_cap_774(cap, self.max_ctx, self.pos);
-                let (_match_len, burst) = copy_adaptive_burst_912(
+                let (match_len, burst) = copy_adaptive_burst_912(
                     &mut self.suffix_cursors,
                     0,
                     history,
@@ -6346,7 +6525,22 @@ impl Qwen4GpuEngine {
                     min_m,
                     max_burst,
                 );
-                if burst.len() >= 4 {
+                // Preserve long-range verbatim copies and successful cursor runs.
+                let distance = self
+                    .suffix_cursors
+                    .get(0)
+                    .and_then(|c| c.anchored_n.checked_sub(c.src_pos))
+                    .unwrap_or(usize::MAX);
+                if crate::generated_low_ir::dflash2_decline_suffix_ir(
+                    adaptive_greedy && self.dflash2.as_ref().is_some_and(|d| d.gate.ema_acc >= 3.1),
+                    match_len as u64,
+                    burst.len() as u64,
+                    self.suffix_copy_streak as u64,
+                    distance as u64,
+                ) {
+                    self.suffix_cursors.clear_slot(0);
+                    Vec::new()
+                } else if burst.len() >= 4 {
                     burst
                 } else {
                     Vec::new()
@@ -6470,6 +6664,11 @@ impl Qwen4GpuEngine {
                 let _nvtx = crate::nvtx_range!("Qwen4::Spec::DFlash2_Draft");
                 (self.draft_dflash2_with_step0(cur_tok, k_rec)?, Vec::new())
             };
+            let mut df2_drafts = df2_drafts;
+            if adaptive_greedy && cap >= 5 {
+                let raw = &self.dflash2.as_ref().unwrap().last_raw_marginals;
+                adjust_json_draft(cur_tok, history, &mut df2_drafts, raw);
+            }
             let d_df2 = df2_drafts.len();
             let p_d1 = raw_step0.map_or(0.0, |(_, cf)| cf);
             let tree_tau = if self.pctree.enabled {
@@ -6480,6 +6679,27 @@ impl Qwen4GpuEngine {
             };
             let alt0_strong = self.pctree.enabled && alt_step0.is_some_and(|(_, cf)| cf >= 0.26);
             let can_tree = tree_elig && (p_d1 < tree_tau || alt0_strong);
+
+            // A shifted runner-up chain is an alternative source, like a suffix.
+            // Keep it out of the controller's primary-chain acceptance statistics.
+            if adaptive_greedy && can_tree && d_df2 == 0 && cap >= 2 {
+                if let (Some((alt, p)), Some((next, _)), Some(df)) =
+                    (alt_step0, alt_step1, self.dflash2.as_ref())
+                {
+                    let raw = &df.last_raw_marginals;
+                    if p >= 0.30
+                        && raw.len() >= 3
+                        && raw[0].0 != alt
+                        && raw[1].0 == alt
+                        && raw[2].0 == next
+                    {
+                        let count = cap.min(3).min(raw.len() - 1);
+                        let proposal: Vec<u32> = raw[1..=count].iter().map(|p| p.0).collect();
+                        let (tokens, accepted) = self.verify_spec_tokens(cur_tok, &proposal)?;
+                        return Ok((tokens, count, accepted, false));
+                    }
+                }
+            }
 
             // Fire teacher-forced MTP ONLY when DFlash2 step-0 confidence is ultra-low (`d_df2 == 0`
             // or `p_d1 < 0.22`); on `0.22 <= p_d1 < tree_tau` windows, graft DFlash2's FREE `0.000 ms`
@@ -7049,6 +7269,8 @@ impl Qwen4GpuEngine {
     ) -> Result<(Vec<u32>, usize, usize, usize), String> {
         self.ctx.bind_current()?;
         self.has_decode_tokens = true;
+        // Order solo reads after asynchronous batched GDN and PLE writes.
+        self.wait_pending_gdn_commit()?;
         let cap = max_k.min(Q4_VERIFY_MAX_B - 1).min(7);
         if cap == 0 {
             let bs = grammar.allow_bitset().clone();
@@ -7134,6 +7356,8 @@ impl Qwen4GpuEngine {
                 self.num_slots()
             ));
         }
+        // Order solo reads after asynchronous batched GDN and PLE writes.
+        self.wait_pending_gdn_commit()?;
         self.materialize_and_detach_slot_shared_prefix(slot)?;
         if let Some(df2) = &mut self.dflash2 {
             let _ = df2.select_seq(slot);
@@ -8197,5 +8421,96 @@ mod tests_788 {
             3
         )
         .is_some());
+    }
+}
+
+// Qwen4 tokenizer punctuation only. Repair a whitespace split after an opening
+// array, or combine two punctuation pieces after a confident prefix. These
+// are *drafts*: no token enters the history without target verification.
+fn adjust_json_draft(cur: u32, history: &[u32], draft: &mut Vec<u32>, raw: &[(u32, f32)]) {
+    const ARRAY: u32 = 58; // [
+    const NEWLINE: u32 = 198;
+    const SPACE: u32 = 220;
+    const QUOTE_AFTER_SPACE: u32 = 328;
+    const KEY_AFTER_SPACE: u32 = 5046; // ' {"'
+    const KEY_OPEN: u32 = 4754; // '{"'
+    const KEY_END: u32 = 763; // '":'
+    if cur == ARRAY && raw.len() >= 5 && raw[0].0 == NEWLINE && raw[0].1 >= 0.5 {
+        let key = if raw[1].0 == SPACE && raw[2].0 == QUOTE_AFTER_SPACE {
+            Some(3)
+        } else if raw[1].0 == KEY_OPEN {
+            Some(2)
+        } else {
+            None
+        };
+        if let Some(k) = key {
+            if raw[k].1 > 0.70 && raw[k + 1].0 == KEY_END {
+                draft.clear();
+                draft.extend([NEWLINE, SPACE, KEY_AFTER_SPACE, raw[k].0, KEY_END]);
+                return;
+            }
+        }
+    }
+    if draft.len() < 5 || raw.len() < draft.len() {
+        return;
+    }
+    let Some(j) =
+        (3..draft.len() - 1).find(|&j| raw[j].1 < 0.70 && raw[..j].iter().all(|p| p.1 > 0.95))
+    else {
+        return;
+    };
+    // A compact JSON record boundary can be a single token. Only propose the
+    // compact form if the recent prefix has no space-prefixed delimiters.
+    if draft[j] == 2069
+        && draft[j + 1] == KEY_AFTER_SPACE
+        && !history[history.len().saturating_sub(24)..]
+            .iter()
+            .any(|&t| matches!(t, QUOTE_AFTER_SPACE | KEY_AFTER_SPACE | 313 | 498))
+    {
+        draft[j] = 35607; // '},{"'
+        draft.remove(j + 1);
+    }
+}
+
+#[cfg(test)]
+mod draft_spacing_tests {
+    use super::adjust_json_draft;
+    #[test]
+    fn indentation_keeps_the_predicted_key_and_limits_width() {
+        let mut draft = vec![198, 220];
+        adjust_json_draft(
+            58,
+            &[],
+            &mut draft,
+            &[(198, 0.8), (220, 0.8), (328, 0.4), (42, 0.9), (763, 0.6)],
+        );
+        assert_eq!(draft, [198, 220, 5046, 42, 763]);
+        let mut d = vec![198, 4754, 7];
+        adjust_json_draft(
+            58,
+            &[],
+            &mut d,
+            &[(198, 0.8), (4754, 0.7), (7, 0.9), (763, 0.8), (123, 0.5)],
+        );
+        assert_eq!(d, [198, 220, 5046, 7, 763]);
+    }
+    #[test]
+    fn preserve_spacing_unless_compact_and_confident() {
+        let raw = [
+            (13, 0.99),
+            (14, 0.99),
+            (15, 0.98),
+            (2069, 0.65),
+            (5046, 0.7),
+            (25, 0.99),
+        ];
+        let mut d: Vec<_> = raw.iter().map(|p| p.0).collect();
+        let orig = d.clone();
+        adjust_json_draft(2, &[328], &mut d, &raw);
+        assert_eq!(d, orig);
+        adjust_json_draft(2, &[], &mut d, &raw[..3]);
+        assert_eq!(d, orig);
+        adjust_json_draft(2, &[], &mut d, &raw);
+        assert_eq!(d, [13, 14, 15, 35607, 25]);
     }
 }

@@ -385,6 +385,14 @@ pub const fn copy_consensus_cont_idx_979_ir(end_pos: u64, off: u64, n: u64) -> u
     (if ((end_pos) < (n)) { (end_pos).saturating_add((match (off).checked_rem((n).saturating_sub(end_pos)) { Some(v) => v, None => 0u64 })) } else { 0u64 })
 }
 
+/// Keep distant, unlocated, long or consecutive copies when selecting DFlash2 drafts.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dflash2_decline_suffix_ir(high_acceptance: bool, match_len: u64, burst_len: u64, copy_streak: u64, distance: u64) -> bool {
+    (high_acceptance && (((match_len) < (32u64)) && (((4u64) <= (burst_len)) && (((copy_streak) == (0u64)) && ((distance) <= (256u64))))))
+}
+
 /// Lean #995 LowRustIR: bounded slice scan guard (idx < len).
 #[inline]
 #[rustfmt::skip]

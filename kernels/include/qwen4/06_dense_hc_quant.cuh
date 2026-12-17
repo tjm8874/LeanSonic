@@ -3747,3 +3747,48 @@ extern "C" __global__ void __launch_bounds__(128, 2) q4_pf_hc_up_mix4_bq_tc(
     }
 }
 
+// Shared expert Down for eight 512-wide rows. A fixed grid lets the routed
+// expert kernels run concurrently. Each warp reuses a weight tile across rows.
+extern "C" __global__ void __launch_bounds__(256, 4) q4_reuse_shared(
+    const void* __restrict__ w_main,
+    const void* __restrict__ w_aux,
+    const uint16_t* __restrict__ w_sc_f16,
+    const float* x_f32,
+    const int32_t* xq_pre,
+    const float* xsc_pre,
+    float* __restrict__ y,
+    int rows,
+    int cols,
+    int B,
+    int fmt,
+    int post_op) {
+
+    using namespace q4_bq;
+    __shared__ int32_t q[1024];
+    __shared__ float sc[32];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nwarps = blockDim.x >> 5;
+    q4_pdl_wait();
+    for (int j = warp; j < 32; j += nwarps)
+        quant_x128_warp_i8(x_f32 + (j >> 2) * 512, j & 3, lane, q + (j >> 2) * 128, sc + (j >> 2) * 4);
+    __syncthreads();
+    for (int r = blockIdx.x * nwarps + warp; r < 2048; r += gridDim.x * nwarps) {
+        const uint4 w0 = load_w16_tc(fmt, w_main, w_aux, r, 512, lane >> 3, lane & 7);
+        const float sw = (lane & 7) == 0 ? f16_to_f32(w_sc_f16[r * 4 + (lane >> 3)]) : 0.0f;
+        float ws[4];
+        #pragma unroll
+        for (int k = 0; k < 4; k++) ws[k] = __shfl_sync(0xffffffffu, sw, k * 8);
+        float acc = 0;
+        #pragma unroll
+        for (int u = 0; u < 8; u++) {
+            const int4 x16 = reinterpret_cast<const int4*>(q + 128 * u)[lane];
+            const float d = static_cast<float>(subtile8_sum_i32(dp4a_x4(w0, x16)));
+            #pragma unroll
+            for (int k = 0; k < 4; k++) {
+                const float a = __shfl_sync(0xffffffffu, d, k * 8);
+                if (lane == u) acc = fmaf(a, ws[k] * sc[u * 4 + k], acc);
+            }
+        }
+        if (lane < 8) y[lane * 2048 + r] = acc;
+    }
+    q4_pdl_trigger();
+}
