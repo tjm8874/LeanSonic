@@ -195,6 +195,14 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     clean-room `LaunchContractSpec` and overflow-free `validate_cuda_launch_contract` Lean 4
     `LowRustIR` guard wired into `cuda_ffi.rs` / `qwen4_gpu/mod.rs` plus PTX metadata cross-audit
     in `tools/audit_ptx_lean.py`; zero external code copied.
+  - Inter-CTA output-tile disjointness (no output-block revisit) & panic-free `DeviceBuf` DMA
+    range Lean 4 SSOT (**LePallas**, Tianle Liu et al., `arXiv:2612.14168`, CC BY 4.0;
+    **Aegis / EasyProver**, Debargha Ganguly et al., `arXiv:2610.38174`, CC BY 4.0;
+    **Kani**, `model-checking/kani`, Apache-2.0 License & `arXiv:2607.01504` — Issue `#1092`):
+    clean-room `PtxOutputTileDma1092.lean` (`validate_output_tile_partition` &
+    `validate_device_copy_range` `LowRustIR` guards), panic-free `DeviceBuf` DMA wiring in
+    `cuda_ffi.rs`, and PTX `@output_tile_partition` + `%ctaid` static audit in
+    `tools/audit_ptx_lean.py`; zero external code copied.
   - QSA Verify hardware `cvt.rn.f16x2.e2m1x2` `--kv nvfp4` unpack, 2-query zero-SMEM dense shared
     KV sweep, and multi-query shared `idx_block_k_fp16` block scorer (`jesdga95/basalt`
     `631600e40a` / `9e0ab9b197` / `641cb6f0d2` / `PR #2179`, MIT License — Issue `#693`):

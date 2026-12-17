@@ -1713,6 +1713,22 @@ pub const fn validate_cuda_launch_contract(grid_x: u64, grid_y: u64, grid_z: u64
     ({ let smem_cap: u64 = (if opt_in_max_smem { 101376u64 } else { 65536u64 }); ((((((((((((0u64) < (grid_x)) && ((0u64) < (grid_y))) && ((grid_y) <= (65535u64))) && ((0u64) < (grid_z))) && ((grid_z) <= (65535u64))) && ((0u64) < (block_x))) && ((block_x) <= (1024u64))) && (((match (block_x).checked_rem(32u64) { Some(v) => v, None => 0u64 })) == (0u64))) && ((min_bar_threads) <= (block_x))) && ((static_smem_bytes) <= (smem_cap))) && ((dynamic_smem_bytes) <= ((smem_cap).saturating_sub(static_smem_bytes)))) })
 }
 
+/// SSOT #1092 overflow-free CTA output-tile non-overlap (no output-block revisit) & bounds contract.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn validate_output_tile_partition(grid_tiles: u64, tile_elems: u64, total_elems: u64, stride_elems: u64, allow_guarded_tail: bool) -> bool {
+    ({ let last_tile: u64 = (grid_tiles).saturating_sub(1u64); (((0u64) < (grid_tiles)) && (((0u64) < (tile_elems)) && (((tile_elems) <= (stride_elems)) && (((0u64) < (total_elems)) && (((last_tile) <= ((match ((18446744073709551615u64).saturating_sub(tile_elems)).checked_div(stride_elems) { Some(v) => v, None => 0u64 }))) && ((allow_guarded_tail && ((last_tile) <= ((match ((total_elems).saturating_sub(1u64)).checked_div(stride_elems) { Some(v) => v, None => 0u64 })))) || ((!(allow_guarded_tail)) && (((tile_elems) <= (total_elems)) && ((last_tile) <= ((match ((total_elems).saturating_sub(tile_elems)).checked_div(stride_elems) { Some(v) => v, None => 0u64 }))))))))))) })
+}
+
+/// SSOT #1092 overflow-free & panic-free Host<->Device DMA range contract (offset+copy<=buf && base+offset+copy<=u64::MAX).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn validate_device_copy_range(base_ptr: u64, buf_byte_len: u64, offset_bytes: u64, copy_bytes: u64) -> bool {
+    (((offset_bytes) <= (buf_byte_len)) && (((copy_bytes) <= ((buf_byte_len).saturating_sub(offset_bytes))) && (((offset_bytes) <= ((18446744073709551615u64).saturating_sub(base_ptr))) && ((copy_bytes) <= (((18446744073709551615u64).saturating_sub(base_ptr)).saturating_sub(offset_bytes))))))
+}
+
 /// Lean SSOT 4 KiB O_DIRECT downward offset alignment (`#563`, Round 2).
 #[inline]
 #[rustfmt::skip]
