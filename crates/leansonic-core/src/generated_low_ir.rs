@@ -1161,6 +1161,14 @@ pub const fn gdn_ckpt_should_mark_anchor_with_restore_1057_ir(base_is_anchor: bo
     (base_is_anchor && (!((restored_from_ckpt && (restored_is_anchor && (((new_bucket) == (restored_bucket)) && ((new_pos) != (restored_pos))))))))
 }
 
+/// Exact #1064 anchor-preservation guard: demotes same-bucket distinct-pos saves whenever the target (slot, bucket) still holds an active pre-branch anchor, even after restoring a non-anchor intermediate checkpoint.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn gdn_ckpt_should_mark_anchor_with_bucket_1064_ir(base_is_anchor: bool, restored_from_ckpt: bool, restored_is_anchor: bool, has_existing_bucket_anchor: bool, restored_bucket: u64, restored_pos: u64, existing_bucket_anchor_pos: u64, new_bucket: u64, new_pos: u64) -> bool {
+    ((base_is_anchor && (!((restored_from_ckpt && (restored_is_anchor && (((new_bucket) == (restored_bucket)) && ((new_pos) != (restored_pos)))))))) && (!((restored_from_ckpt && (has_existing_bucket_anchor && ((new_pos) != (existing_bucket_anchor_pos)))))))
+}
+
 /// Exact #1032 64-aligned in-prefill snapshot boundary K_64(N) = ((N - 32) / 64) * 64 for N >= 512 (0 otherwise).
 #[inline]
 #[rustfmt::skip]
