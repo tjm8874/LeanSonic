@@ -34,7 +34,7 @@ use leansonic_core::serving::{
 #[cfg(test)]
 use leansonic_core::sticky_slot::prompt_park_exceeds_total_budget;
 use leansonic_core::sticky_slot::{
-    decide_prompt_park_route, resolve_prompt_park_budget_bytes,
+    decide_prompt_park_route, plan_two_stage_single_flight_1045, resolve_prompt_park_budget_bytes,
     select_single_flight_shared_pos_group_1058, should_coalesce_cold_follower, EditBoundaryTracker,
     EvictedSlot, GdnPromptEndStore, GdnRestQuantMode, PromptParkKey, PromptParkMode,
     PromptParkPool, PromptParkRoute, StickySlotTable, TokenByteDecoder,
@@ -157,6 +157,9 @@ pub(crate) struct Q4SlotCacheManager {
     pub disk_park_yields: u64,
     pub single_flight_enabled: bool,
     pub single_flight_mode: SingleFlightPosMode,
+    /// Minimum token gap (`#1045`, default `4,096`; `0` disables) between shallow `k1` and deep
+    /// `k2` cold single-flight boundaries before arming a second `ExactFp32` publication point.
+    pub two_stage_single_flight_min_gap: usize,
     /// Minimum token advantage `Δ` (`#1046`, default `4,096`; `0` disables) before preferring
     /// another `IdleCached` slot's `ExactFp32` checkpoint over a shorter exact-ID live strict hit.
     pub idle_ckpt_prefer_delta: usize,
@@ -190,6 +193,11 @@ impl Q4SlotCacheManager {
             .as_deref()
             != Some("0");
         let single_flight_mode = SingleFlightPosMode::from_env();
+        let two_stage_single_flight_min_gap =
+            std::env::var("LEANSONIC_SINGLE_FLIGHT_TWO_STAGE_MIN_GAP")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(4096);
         let idle_ckpt_prefer_delta = std::env::var("LEANSONIC_IDLE_CKPT_PREFER_DELTA")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
@@ -217,6 +225,7 @@ impl Q4SlotCacheManager {
             disk_park_yields: 0,
             single_flight_enabled,
             single_flight_mode,
+            two_stage_single_flight_min_gap,
             idle_ckpt_prefer_delta,
             slot_next_prompt_end_is_anchor: vec![true; n_slots.max(1)],
             slot_restored_ckpt_anchor: vec![None; n_slots.max(1)],
@@ -1078,7 +1087,16 @@ impl Q4SlotCacheManager {
     }
 }
 
+struct Q4WaitingFollower {
+    job: Q4Job,
+    /// Issue `#1045`: `(leader_gen, target_k2)` while waiting for a bimodal leader's Stage 2 save.
+    wait_stage2: Option<(u64, usize)>,
+    /// Once released from Stage 2 (or after leader cancel/disarm), never re-wait for Stage 2.
+    stage2_done: bool,
+}
+
 struct Q4PendingPrefill {
+    leader_gen: u64,
     slot: usize,
     prompt: Vec<u32>,
     cursor: usize,
@@ -1086,8 +1104,10 @@ struct Q4PendingPrefill {
     completed_chunks: usize,
     interior_ckpt_pos: Option<usize>,
     share_ckpt_pos: Option<usize>,
+    share_ckpt_pos_stage2: Option<usize>,
     share_ckpt_exact_fp32: bool,
     share_follower_lens: Vec<usize>,
+    share_stage2_follower_lens: Vec<usize>,
     wait_rounds: usize,
     max_new: usize,
     starts_in_thinking: bool,
@@ -1102,12 +1122,14 @@ struct Q4PendingPrefill {
 impl Q4PendingPrefill {
     #[inline]
     fn next_ckpt_pos(&self) -> Option<usize> {
-        match (self.interior_ckpt_pos, self.share_ckpt_pos) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
+        let mut best = self.interior_ckpt_pos;
+        for cand in [self.share_ckpt_pos, self.share_ckpt_pos_stage2]
+            .into_iter()
+            .flatten()
+        {
+            best = Some(best.map_or(cand, |cur| cur.min(cand)));
         }
+        best
     }
 }
 
@@ -1331,14 +1353,15 @@ fn qwen4_scheduler(
     cache.disk_park = disk_park;
     let mut active: Vec<Q4Active> = Vec::new();
     let mut pending: Vec<Q4PendingPrefill> = Vec::new();
-    let mut waiting_followers: Vec<Q4Job> = Vec::new();
+    let mut waiting_followers: Vec<Q4WaitingFollower> = Vec::new();
+    let mut next_leader_gen: u64 = 1;
     let mut spec_mode = BatchSpecMode::Shared;
     let chunk_size = yield_cfg.chunk_rows.max(1);
 
     loop {
         // Issue #714 + #829: Purge cancelled pending/active slots and disconnected pre-slot
         // followers BEFORE admission so a cancelled leader is immediately replaced on the same tick.
-        waiting_followers.retain(|j| !j.cancel.load(Ordering::Relaxed));
+        waiting_followers.retain(|wf| !wf.job.cancel.load(Ordering::Relaxed));
 
         let mut live_pending = Vec::with_capacity(pending.len());
         for p in pending.drain(..) {
@@ -1394,20 +1417,66 @@ fn qwen4_scheduler(
             }
         }
 
-        // Issue #829 (Single-Flight Cold-Prefix Coalescing & Pre-Slot Follower Queue):
+        // Issue #829 + #1058 + #1045 (Single-Flight Cold-Prefix Coalescing & Pre-Slot Queue):
         // Re-evaluate `waiting_followers` first (for immediate wakeup/promotion), then `incoming`.
-        let mut candidates: Vec<Q4Job> =
+        let mut candidates: Vec<Q4WaitingFollower> =
             Vec::with_capacity(waiting_followers.len() + incoming.len());
         candidates.append(&mut waiting_followers);
-        candidates.append(&mut incoming);
+        candidates.extend(incoming.into_iter().map(|job| Q4WaitingFollower {
+            job,
+            wait_stage2: None,
+            stage2_done: false,
+        }));
 
-        for job in candidates {
-            if job.cancel.load(Ordering::Relaxed) {
+        // Same-round cold followers matching a cold pending leader (resolved after admitting any
+        // new leaders in this round so bimodal #1045 detection is order-independent within a batch).
+        let mut round_cold_followers: Vec<(Q4WaitingFollower, u64, usize)> = Vec::new();
+        let mut round_retry_now: Vec<Q4WaitingFollower> = Vec::new();
+
+        for mut wf in candidates {
+            if wf.job.cancel.load(Ordering::Relaxed) {
                 continue;
             }
-            if cache.single_flight_enabled && job.prompt.len() >= COLD_PREFIX_SHARE_MIN_TOKENS {
+            // Issue #1045: Pre-slot Stage 2 wait check — guarded by Lean 4 LowRustIR
+            // `should_keep_waiting_stage2_1045_ir` (leader_gen match, armed, exact IDs, no cancel,
+            // no re-wait, cursor < k2 < lens). Holds 0 reserved GPU slots while waiting.
+            if let Some((exp_gen, target_k2)) = wf.wait_stage2 {
+                let keep_waiting = pending.iter().any(|leader| {
+                    if leader.leader_gen != exp_gen {
+                        return false;
+                    }
+                    let armed = leader.share_ckpt_pos_stage2 == Some(target_k2);
+                    let prefix_ok = leader.prompt.len() > target_k2
+                        && wf.job.prompt.len() > target_k2
+                        && leader.prompt[..target_k2] == wf.job.prompt[..target_k2];
+                    leansonic_core::generated_low_ir::should_keep_waiting_stage2_1045_ir(
+                        leader.cursor as u64,
+                        target_k2 as u64,
+                        leader.prompt.len() as u64,
+                        wf.job.prompt.len() as u64,
+                        leader.leader_gen,
+                        exp_gen,
+                        armed,
+                        prefix_ok,
+                        leader.cancel.load(Ordering::Relaxed),
+                        wf.stage2_done,
+                    )
+                });
+                if keep_waiting {
+                    waiting_followers.push(wf);
+                    continue;
+                }
+                wf.wait_stage2 = None;
+                wf.stage2_done = true;
+            }
+
+            if !wf.stage2_done
+                && cache.single_flight_enabled
+                && wf.job.prompt.len() >= COLD_PREFIX_SHARE_MIN_TOKENS
+            {
                 if cache.single_flight_mode == SingleFlightPosMode::LegacyUnaligned {
-                    let existing_reuse = cache.peek_best_reuse_len(&job.prompt, Some(tok.as_ref()));
+                    let existing_reuse =
+                        cache.peek_best_reuse_len(&wf.job.prompt, Some(tok.as_ref()));
                     if existing_reuse == 0 {
                         let mut best_leader: Option<(usize, usize)> = None;
                         for (idx, leader) in pending.iter().enumerate() {
@@ -1415,12 +1484,12 @@ fn qwen4_scheduler(
                                 .prompt
                                 .len()
                                 .saturating_sub(1)
-                                .min(job.prompt.len().saturating_sub(1));
+                                .min(wf.job.prompt.len().saturating_sub(1));
                             let lcp =
-                                StickySlotTable::common_prefix_len(&leader.prompt, &job.prompt)
+                                StickySlotTable::common_prefix_len(&leader.prompt, &wf.job.prompt)
                                     .min(max_strict);
                             if should_coalesce_cold_follower(
-                                job.prompt.len(),
+                                wf.job.prompt.len(),
                                 existing_reuse,
                                 lcp,
                                 COLD_PREFIX_SHARE_MIN_TOKENS,
@@ -1435,26 +1504,25 @@ fn qwen4_scheduler(
                             lp.share_ckpt_pos =
                                 Some(lp.share_ckpt_pos.map_or(lcp, |old| old.min(lcp)));
                             lp.share_ckpt_exact_fp32 = false;
-                            waiting_followers.push(job);
+                            waiting_followers.push(wf);
                             continue;
                         }
                     }
                 } else {
-                    // Issue #1058: Pre-wait 0-ULP-aligned shared prefix boundary selection.
+                    // Issue #1058 + #1045: Pre-wait 0-ULP-aligned shared prefix boundary selection.
                     // Requires cold leader (cursor == 0, no other edit boundary), positive
-                    // checkpoint budget, and ExactFp32 share mode passing #1032 for BOTH the
-                    // leader and EVERY waiting follower attached to that leader.
+                    // checkpoint budget, and ExactFp32 share mode passing #1032.
                     let cur_max_b = gpu.prefill_max_b();
                     let existing_reuse = cache.peek_best_zero_ulp_reuse_len(
-                        &job.prompt,
+                        &wf.job.prompt,
                         cur_max_b as u64,
                         Some(tok.as_ref()),
                     );
                     let share_is_fp32 =
                         cache.single_flight_share_gdn_mode() == GdnRestQuantMode::ExactFp32;
                     if existing_reuse == 0 && share_is_fp32 && cache.gdn_store.max_entries() > 0 {
-                        let mut best_leader: Option<(usize, usize)> = None;
-                        for (idx, leader) in pending.iter().enumerate() {
+                        let mut best_leader: Option<(u64, usize, usize)> = None;
+                        for leader in &pending {
                             if leader.cursor != 0 || leader.interior_ckpt_pos.is_some() {
                                 continue;
                             }
@@ -1462,57 +1530,40 @@ fn qwen4_scheduler(
                                 .prompt
                                 .len()
                                 .saturating_sub(1)
-                                .min(job.prompt.len().saturating_sub(1));
+                                .min(wf.job.prompt.len().saturating_sub(1));
                             let lcp =
-                                StickySlotTable::common_prefix_len(&leader.prompt, &job.prompt)
+                                StickySlotTable::common_prefix_len(&leader.prompt, &wf.job.prompt)
                                     .min(max_strict);
                             if lcp < COLD_PREFIX_SHARE_MIN_TOKENS {
                                 continue;
                             }
-                            let k = if let Some(old_k) = leader.share_ckpt_pos {
-                                let upper_h = old_k.min(lcp);
-                                let mut lens =
-                                    Vec::with_capacity(leader.share_follower_lens.len() + 1);
-                                lens.extend_from_slice(&leader.share_follower_lens);
-                                lens.push(job.prompt.len());
-                                select_single_flight_shared_pos_group_1058(
-                                    leader.prompt.len(),
-                                    &lens,
-                                    upper_h,
-                                    cur_max_b,
-                                    true,
-                                )
-                            } else {
+                            let pair_k =
                                 leansonic_core::generated_low_ir::select_single_flight_shared_pos_pair_1058_ir(
                                     leader.prompt.len() as u64,
-                                    job.prompt.len() as u64,
+                                    wf.job.prompt.len() as u64,
                                     lcp as u64,
                                     cur_max_b as u64,
                                     true,
-                                ) as usize
-                            };
-                            if k >= COLD_PREFIX_SHARE_MIN_TOKENS
-                                && leader.cursor < k
-                                && best_leader.is_none_or(|(_, best_k)| k > best_k)
+                                ) as usize;
+                            if pair_k >= COLD_PREFIX_SHARE_MIN_TOKENS
+                                && leader.cursor < pair_k
+                                && best_leader.is_none_or(|(_, best_k, _)| pair_k > best_k)
                             {
-                                best_leader = Some((idx, k));
+                                best_leader = Some((leader.leader_gen, pair_k, lcp));
                             }
                         }
-                        if let Some((leader_idx, k)) = best_leader {
-                            let lp = &mut pending[leader_idx];
-                            lp.share_ckpt_pos = Some(k);
-                            lp.share_ckpt_exact_fp32 = true;
-                            lp.share_follower_lens.push(job.prompt.len());
-                            waiting_followers.push(job);
+                        if let Some((leader_gen, _, lcp)) = best_leader {
+                            round_cold_followers.push((wf, leader_gen, lcp));
                             continue;
                         }
                     }
                 }
             }
             if !cache.slots.has_available() {
-                waiting_followers.push(job);
+                waiting_followers.push(wf);
                 continue;
             }
+            let job = wf.job;
             match cache.acquire_and_prepare_respelled(&mut gpu, &job.prompt, Some(tok.as_ref())) {
                 Ok((slot, mut reuse_len, eff_opt)) => {
                     let mut job_max_new = job.max_new;
@@ -1559,7 +1610,10 @@ fn qwen4_scheduler(
                         cached_tokens,
                     });
                     let interior_ckpt_pos = cache.recommended_interior_ckpt(&eff_prompt, reuse_len);
+                    let leader_gen = next_leader_gen;
+                    next_leader_gen = next_leader_gen.wrapping_add(1).max(1);
                     pending.push(Q4PendingPrefill {
+                        leader_gen,
                         slot,
                         prompt: eff_prompt,
                         cursor: reuse_len,
@@ -1567,8 +1621,192 @@ fn qwen4_scheduler(
                         completed_chunks: reuse_len / chunk_size,
                         interior_ckpt_pos,
                         share_ckpt_pos: None,
+                        share_ckpt_pos_stage2: None,
                         share_ckpt_exact_fp32: false,
                         share_follower_lens: Vec::new(),
+                        share_stage2_follower_lens: Vec::new(),
+                        wait_rounds: 0,
+                        max_new: job_max_new,
+                        starts_in_thinking: job.starts_in_thinking,
+                        forbid_thinking: job.forbid_thinking,
+                        static_allow_bitset: job.static_allow_bitset,
+                        grammar: job.grammar,
+                        reasoning_budget_tokens: job.reasoning_budget_tokens,
+                        cancel: job.cancel,
+                        events: job.events,
+                    });
+                }
+                Err(e) => {
+                    let _ = job.events.send(Q4Event::Error(e));
+                }
+            }
+        }
+
+        // Resolve same-round cold followers per leader (`#1045` bimodal 2-stage + `#1058` 1-stage).
+        if !round_cold_followers.is_empty() {
+            let cur_max_b = gpu.prefill_max_b();
+            let mut leader_gens: Vec<u64> = Vec::new();
+            for &(_, lg, _) in &round_cold_followers {
+                if !leader_gens.contains(&lg) {
+                    leader_gens.push(lg);
+                }
+            }
+            for lg in leader_gens {
+                let mut group: Vec<(Q4WaitingFollower, usize)> = Vec::new();
+                let mut rest: Vec<(Q4WaitingFollower, u64, usize)> = Vec::new();
+                for (wf, f_lg, lcp) in round_cold_followers.drain(..) {
+                    if f_lg == lg {
+                        group.push((wf, lcp));
+                    } else {
+                        rest.push((wf, f_lg, lcp));
+                    }
+                }
+                round_cold_followers = rest;
+
+                let Some(lp) = pending.iter_mut().find(|p| p.leader_gen == lg) else {
+                    for (wf, _) in group {
+                        round_retry_now.push(wf);
+                    }
+                    continue;
+                };
+
+                // Issue #1045: Try bimodal 2-stage plan when leader has no scheduled share points yet.
+                if cache.two_stage_single_flight_min_gap > 0
+                    && lp.share_ckpt_pos.is_none()
+                    && lp.share_ckpt_pos_stage2.is_none()
+                {
+                    let entries: Vec<(usize, usize)> = group
+                        .iter()
+                        .map(|(wf, lcp)| (wf.job.prompt.len(), *lcp))
+                        .collect();
+                    if let Some((k1, k2)) = plan_two_stage_single_flight_1045(
+                        lp.prompt.len(),
+                        &entries,
+                        cur_max_b,
+                        cache.two_stage_single_flight_min_gap,
+                        true,
+                    ) {
+                        lp.share_ckpt_pos = Some(k1);
+                        lp.share_ckpt_pos_stage2 = Some(k2);
+                        lp.share_ckpt_exact_fp32 = true;
+                        lp.share_follower_lens.clear();
+                        lp.share_stage2_follower_lens.clear();
+                        for (mut wf, lcp) in group {
+                            lp.share_follower_lens.push(wf.job.prompt.len());
+                            if lcp >= k2
+                                && wf.job.prompt.len() > k2
+                                && lp.prompt.len() > k2
+                                && lp.prompt[..k2] == wf.job.prompt[..k2]
+                            {
+                                lp.share_stage2_follower_lens.push(wf.job.prompt.len());
+                                wf.wait_stage2 = Some((lp.leader_gen, k2));
+                            } else {
+                                wf.wait_stage2 = None;
+                            }
+                            waiting_followers.push(wf);
+                        }
+                        continue;
+                    }
+                }
+
+                // Fallback: exact `#1058` single-stage boundary selection (preserves 100% `#1058` behavior).
+                for (wf, lcp) in group {
+                    let k = if let Some(old_k) = lp.share_ckpt_pos {
+                        let upper_h = old_k.min(lcp);
+                        let mut lens = Vec::with_capacity(lp.share_follower_lens.len() + 1);
+                        lens.extend_from_slice(&lp.share_follower_lens);
+                        lens.push(wf.job.prompt.len());
+                        select_single_flight_shared_pos_group_1058(
+                            lp.prompt.len(),
+                            &lens,
+                            upper_h,
+                            cur_max_b,
+                            true,
+                        )
+                    } else {
+                        leansonic_core::generated_low_ir::select_single_flight_shared_pos_pair_1058_ir(
+                            lp.prompt.len() as u64,
+                            wf.job.prompt.len() as u64,
+                            lcp as u64,
+                            cur_max_b as u64,
+                            true,
+                        ) as usize
+                    };
+                    if k >= COLD_PREFIX_SHARE_MIN_TOKENS && lp.cursor < k {
+                        lp.share_ckpt_pos = Some(k);
+                        lp.share_ckpt_exact_fp32 = true;
+                        lp.share_follower_lens.push(wf.job.prompt.len());
+                        waiting_followers.push(wf);
+                    } else {
+                        round_retry_now.push(wf);
+                    }
+                }
+            }
+        }
+        // Any follower that could not safely join an existing group falls back immediately.
+        for wf in round_retry_now {
+            if !cache.slots.has_available() {
+                waiting_followers.push(wf);
+                continue;
+            }
+            let job = wf.job;
+            match cache.acquire_and_prepare_respelled(&mut gpu, &job.prompt, Some(tok.as_ref())) {
+                Ok((slot, mut reuse_len, eff_opt)) => {
+                    let mut job_max_new = job.max_new;
+                    let eff_prompt = match eff_opt {
+                        Some(eff) => {
+                            if let Some(clamped) =
+                                clamp_respelled_max_new(eff.len(), job_max_new, gpu.max_ctx)
+                            {
+                                job_max_new = clamped;
+                                eff
+                            } else {
+                                cache.gdn_store.purge_slot(slot);
+                                if let Err(e) = gpu.reset_slot(slot) {
+                                    let _ = job.events.send(Q4Event::Error(e));
+                                    cache.release_error(slot);
+                                    continue;
+                                }
+                                reuse_len = 0;
+                                job.prompt
+                            }
+                        }
+                        None => job.prompt,
+                    };
+                    let cached_tokens = OpenAiUsage::finalize_cached_prompt_tokens(
+                        eff_prompt.len(),
+                        reuse_len,
+                        gpu.slot_pos(slot),
+                    );
+                    if reuse_len > 0 && cached_tokens == 0 {
+                        cache.gdn_store.purge_slot(slot);
+                        if let Err(e) = gpu.reset_slot(slot) {
+                            let _ = job.events.send(Q4Event::Error(e));
+                            cache.release_error(slot);
+                            continue;
+                        }
+                        reuse_len = 0;
+                    }
+                    let _ = job.events.send(Q4Event::PromptMeta {
+                        prompt_tokens: eff_prompt.len(),
+                        cached_tokens,
+                    });
+                    let interior_ckpt_pos = cache.recommended_interior_ckpt(&eff_prompt, reuse_len);
+                    let leader_gen = next_leader_gen;
+                    next_leader_gen = next_leader_gen.wrapping_add(1).max(1);
+                    pending.push(Q4PendingPrefill {
+                        leader_gen,
+                        slot,
+                        prompt: eff_prompt,
+                        cursor: reuse_len,
+                        has_yielded: false,
+                        completed_chunks: reuse_len / chunk_size,
+                        interior_ckpt_pos,
+                        share_ckpt_pos: None,
+                        share_ckpt_pos_stage2: None,
+                        share_ckpt_exact_fp32: false,
+                        share_follower_lens: Vec::new(),
+                        share_stage2_follower_lens: Vec::new(),
                         wait_rounds: 0,
                         max_new: job_max_new,
                         starts_in_thinking: job.starts_in_thinking,
@@ -1797,20 +2035,27 @@ fn qwen4_scheduler(
                 }
             }
             p.wait_rounds = 0;
-            // Issue #1058: Re-validate any scheduled single-flight boundary against current
-            // `prefill_max_b` and live (non-cancelled) `waiting_followers` before splitting.
+            // Issue #1058 + #1045: Re-validate any scheduled single-flight boundaries (Stage 1 &
+            // Stage 2) against current `prefill_max_b` and live (non-cancelled) `waiting_followers`.
             if cache.single_flight_mode != SingleFlightPosMode::LegacyUnaligned {
+                let cur_max_b = gpu.prefill_max_b();
                 if let Some(cp) = p.share_ckpt_pos {
-                    let cur_max_b = gpu.prefill_max_b();
                     let live_lens: Vec<usize> = waiting_followers
                         .iter()
-                        .filter(|wf| wf.prompt.len() > cp && wf.prompt[..cp] == p.prompt[..cp])
-                        .map(|wf| wf.prompt.len())
+                        .filter(|wf| {
+                            !wf.job.cancel.load(Ordering::Relaxed)
+                                && wf.job.prompt.len() > cp
+                                && wf.job.prompt[..cp] == p.prompt[..cp]
+                                && (p.share_ckpt_pos_stage2.is_none() || wf.wait_stage2.is_none())
+                        })
+                        .map(|wf| wf.job.prompt.len())
                         .collect();
                     if live_lens.is_empty() {
                         p.share_ckpt_pos = None;
-                        p.share_ckpt_exact_fp32 = false;
                         p.share_follower_lens.clear();
+                        if p.share_ckpt_pos_stage2.is_none() {
+                            p.share_ckpt_exact_fp32 = false;
+                        }
                     } else {
                         let valid_now =
                             leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
@@ -1841,9 +2086,47 @@ fn qwen4_scheduler(
                                 p.share_follower_lens = live_lens;
                             } else {
                                 p.share_ckpt_pos = None;
-                                p.share_ckpt_exact_fp32 = false;
                                 p.share_follower_lens.clear();
+                                if p.share_ckpt_pos_stage2.is_none() {
+                                    p.share_ckpt_exact_fp32 = false;
+                                }
                             }
+                        }
+                    }
+                }
+                if let Some(cp2) = p.share_ckpt_pos_stage2 {
+                    let s2_lens: Vec<usize> = waiting_followers
+                        .iter()
+                        .filter(|wf| {
+                            !wf.job.cancel.load(Ordering::Relaxed)
+                                && wf.wait_stage2 == Some((p.leader_gen, cp2))
+                                && wf.job.prompt.len() > cp2
+                                && wf.job.prompt[..cp2] == p.prompt[..cp2]
+                        })
+                        .map(|wf| wf.job.prompt.len())
+                        .collect();
+                    let s2_valid = !s2_lens.is_empty()
+                        && p.cursor < cp2
+                        && leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                            p.prompt.len() as u64,
+                            cp2 as u64,
+                            cur_max_b as u64,
+                            p.share_ckpt_exact_fp32,
+                            false,
+                        ) && s2_lens.iter().all(|&fl| {
+                        leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                            fl as u64,
+                            cp2 as u64,
+                            cur_max_b as u64,
+                            p.share_ckpt_exact_fp32,
+                            false,
+                        )
+                    });
+                    if !s2_valid {
+                        p.share_ckpt_pos_stage2 = None;
+                        p.share_stage2_follower_lens.clear();
+                        if p.share_ckpt_pos.is_none() {
+                            p.share_ckpt_exact_fp32 = false;
                         }
                     }
                 }
@@ -1883,8 +2166,9 @@ fn qwen4_scheduler(
                     let mut paused_for_share = false;
                     if let Some(cp) = next_ckpt {
                         if p.cursor == cp && !is_last {
-                            let is_share_cp = p.share_ckpt_pos == Some(cp);
-                            if is_share_cp && p.share_ckpt_exact_fp32 {
+                            let is_share_cp1 = p.share_ckpt_pos == Some(cp);
+                            let is_share_cp2 = p.share_ckpt_pos_stage2 == Some(cp);
+                            if (is_share_cp1 || is_share_cp2) && p.share_ckpt_exact_fp32 {
                                 cache.save_interior_checkpoint_with_mode(
                                     &mut gpu,
                                     p.slot,
@@ -1897,10 +2181,22 @@ fn qwen4_scheduler(
                             if p.interior_ckpt_pos == Some(cp) {
                                 p.interior_ckpt_pos = None;
                             }
-                            if is_share_cp {
+                            if is_share_cp1 {
                                 p.share_ckpt_pos = None;
-                                p.share_ckpt_exact_fp32 = false;
                                 p.share_follower_lens.clear();
+                                if p.share_ckpt_pos_stage2.is_none() {
+                                    p.share_ckpt_exact_fp32 = false;
+                                }
+                                paused_for_share = true;
+                            }
+                            if is_share_cp2 {
+                                // Unconditionally disarm Stage 2 even if host checkpoint save failed
+                                // so waiting deep followers wake immediately and never re-wait (#1045).
+                                p.share_ckpt_pos_stage2 = None;
+                                p.share_stage2_follower_lens.clear();
+                                if p.share_ckpt_pos.is_none() {
+                                    p.share_ckpt_exact_fp32 = false;
+                                }
                                 paused_for_share = true;
                             }
                         }
@@ -2661,6 +2957,10 @@ pub fn cmd_bench_single_flight(args: &[String]) -> Result<(), String> {
     let mut weights_dir: Option<String> = None;
     let mut n_slots: usize = 8;
     let mut prefix_len: usize = 32_768;
+    let mut short_prefix_len: Option<usize> = None;
+    let mut short_slots: usize = 0;
+    let mut short_first = false;
+    let mut barrier_same_round = false;
     let mut suffix_len: usize = 128;
     let mut gen_tokens: usize = 16;
     let mut single_flight = true;
@@ -2693,6 +2993,25 @@ pub fn cmd_bench_single_flight(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|_| "invalid --prefix-len")?;
             }
+            "--short-prefix-len" => {
+                i += 1;
+                short_prefix_len = Some(
+                    args.get(i)
+                        .ok_or("missing --short-prefix-len")?
+                        .parse()
+                        .map_err(|_| "invalid --short-prefix-len")?,
+                );
+            }
+            "--short-slots" => {
+                i += 1;
+                short_slots = args
+                    .get(i)
+                    .ok_or("missing --short-slots")?
+                    .parse()
+                    .map_err(|_| "invalid --short-slots")?;
+            }
+            "--short-first" => short_first = true,
+            "--barrier" => barrier_same_round = true,
             "--suffix-len" => {
                 i += 1;
                 suffix_len = args
@@ -2743,13 +3062,25 @@ pub fn cmd_bench_single_flight(args: &[String]) -> Result<(), String> {
         .collect();
     let prompts: Vec<Vec<u32>> = (0..n_slots)
         .map(|s| {
-            let mut v = Vec::with_capacity(prefix_len + suffix_len);
+            let is_short = short_prefix_len.is_some()
+                && short_slots > 0
+                && if short_first {
+                    s < short_slots
+                } else {
+                    s >= n_slots.saturating_sub(short_slots)
+                };
+            let p_len = if is_short {
+                short_prefix_len.unwrap_or(prefix_len).min(prefix_len)
+            } else {
+                prefix_len
+            };
+            let mut v = Vec::with_capacity(p_len + suffix_len);
             if non_shared {
-                for k in 0..prefix_len {
+                for k in 0..p_len {
                     v.push(1000 + ((k + s * 997) as u32 % 40_000));
                 }
             } else {
-                v.extend_from_slice(&shared_prefix);
+                v.extend_from_slice(&shared_prefix[..p_len]);
             }
             if !(stagger_after_first && s == 0) {
                 for k in 0..suffix_len {
@@ -2959,24 +3290,44 @@ pub fn cmd_bench_single_flight(args: &[String]) -> Result<(), String> {
     let yield_cfg = PrefillYieldConfig::default();
     let stats_bg = Arc::clone(&yield_stats);
     let tok_bg = Arc::clone(&tok);
-    let sched_handle = thread::spawn(move || {
-        let _ = qwen4_scheduler(
-            gpu,
-            tok_bg,
-            rx,
-            n_slots,
-            yield_cfg,
-            0,
-            PromptParkMode::Auto,
-            None,
-            stats_bg,
-        );
-    });
 
-    let t_burst = Instant::now();
     let mut rxs: Vec<Option<Receiver<Q4Event>>> = Vec::with_capacity(n_slots);
     let mut cancels: Vec<Arc<AtomicBool>> = Vec::with_capacity(n_slots);
     let mut launch_times: Vec<Instant> = Vec::with_capacity(n_slots);
+
+    // Issue #1045: When `--barrier` is set (and not staggering), enqueue ALL prompts into `tx`
+    // BEFORE spawning `qwen4_scheduler` so every request enters the exact same admission round.
+    let mut sched_handle_opt = None;
+    let spawn_sched = |gpu_in: Qwen4GpuEngine,
+                       tok_in: Arc<QwenBpeTokenizer>,
+                       rx_in: Receiver<Q4Job>,
+                       stats_in: Arc<Mutex<PrefillYieldStats>>| {
+        thread::spawn(move || {
+            let _ = qwen4_scheduler(
+                gpu_in,
+                tok_in,
+                rx_in,
+                n_slots,
+                yield_cfg,
+                0,
+                PromptParkMode::Auto,
+                None,
+                stats_in,
+            );
+        })
+    };
+    let mut gpu_opt = Some(gpu);
+    let mut rx_opt = Some(rx);
+    if !barrier_same_round || stagger_after_first {
+        sched_handle_opt = Some(spawn_sched(
+            gpu_opt.take().unwrap(),
+            Arc::clone(&tok_bg),
+            rx_opt.take().unwrap(),
+            Arc::clone(&stats_bg),
+        ));
+    }
+
+    let t_burst = Instant::now();
 
     for (s, prompt) in prompts.iter().enumerate() {
         if stagger_after_first && s == 1 {
@@ -3013,6 +3364,15 @@ pub fn cmd_bench_single_flight(args: &[String]) -> Result<(), String> {
         rxs.push(Some(ev_rx));
         cancels.push(cancel);
     }
+    if sched_handle_opt.is_none() {
+        sched_handle_opt = Some(spawn_sched(
+            gpu_opt.take().unwrap(),
+            tok_bg,
+            rx_opt.take().unwrap(),
+            stats_bg,
+        ));
+    }
+    let sched_handle = sched_handle_opt.unwrap();
 
     if test_cancel && n_slots >= 3 {
         // Cancel Follower 1 immediately (before slot acquisition) and Leader 0 after 15ms
@@ -9231,6 +9591,463 @@ mod qwen4_668_tests {
                 last_meta.2.1,
             );
             let _ = &mut tok_b;
+        }
+    }
+
+    /// Real Blackwell GPU 6-cycle interleaved ABBA benchmark & `0-ULP` verifier for Issue `#1045`
+    /// (Two-Stage Cold Single-Flight Publication for Bimodal LCP Groups: Arm A `min_gap=0` vs
+    /// Arm B `min_gap=4096`).
+    #[test]
+    #[ignore = "requires physical Blackwell GPU and Q4_TEST_WEIGHTS_DIR"]
+    fn bench_two_stage_single_flight_1045_abba() {
+        use std::path::Path;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let dir_str = std::env::var("Q4_TEST_WEIGHTS_DIR").expect("Q4_TEST_WEIGHTS_DIR");
+        let dir = Path::new(&dir_str);
+        let tok_path = if dir.join("tokenizer.json").exists() {
+            dir.join("tokenizer.json")
+        } else {
+            dir.join("tokenizer-compat").join("tokenizer.json")
+        };
+        let tok = Arc::new(QwenBpeTokenizer::load_from_file(&tok_path).expect("load tokenizer"));
+        let rounds: usize = std::env::var("Q4_1045_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let gen_tokens: usize = std::env::var("Q4_1045_GEN")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(128);
+        let only_filter = std::env::var("Q4_1045_ONLY").ok();
+        let max_ctx: usize = 40_960;
+
+        let mut gpu = Qwen4GpuEngine::load_from_dir(dir, max_ctx).expect("load qwen4");
+        let max_slots = 16usize;
+        gpu.init_slots(max_slots).expect("init 16 slots");
+        let max_b = gpu.prefill_max_b();
+        let kv_label = gpu.kv_mode_label().to_string();
+        let vmm_on = std::env::var("LEANSONIC_VMM_COW_KV").ok().as_deref() != Some("0");
+        eprintln!(
+            "[#1045] GPU ready: kv={kv_label} vmm={vmm_on} max_b={max_b} max_ctx={max_ctx} gen={gen_tokens} rounds={rounds}"
+        );
+
+        let med = |v: &mut [f64]| -> f64 {
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let n = v.len();
+            if n == 0 {
+                0.0
+            } else if n % 2 == 1 {
+                v[n / 2]
+            } else {
+                0.5 * (v[n / 2 - 1] + v[n / 2])
+            }
+        };
+        let p95 = |v: &mut [f64]| -> f64 {
+            if v.is_empty() {
+                return 0.0;
+            }
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let idx = ((v.len() * 95).div_ceil(100))
+                .saturating_sub(1)
+                .min(v.len() - 1);
+            v[idx]
+        };
+
+        let make_1045_bimodal = |c: usize, short_first: bool| -> (Vec<Vec<u32>>, Vec<bool>) {
+            let p_long: Vec<u32> = (0..32_768usize)
+                .map(|i| 1000 + (i as u32 % 30_000))
+                .collect();
+            let mk_tail = |offset: usize| -> Vec<u32> {
+                (0..128usize)
+                    .map(|i| 1000 + ((i + offset) as u32 % 30_000))
+                    .collect()
+            };
+            let mut prompts = Vec::with_capacity(c);
+            let mut is_short = Vec::with_capacity(c);
+            let short_pos = if short_first { 0 } else { 1 };
+            let mut long_idx = 0usize;
+            for s in 0..c {
+                if s == short_pos {
+                    let mut v = p_long[..4_096].to_vec();
+                    v.extend_from_slice(&mk_tail(888));
+                    prompts.push(v);
+                    is_short.push(true);
+                } else {
+                    let off = if long_idx == 0 { 555 } else { 949 + long_idx };
+                    long_idx += 1;
+                    let mut v = p_long.clone();
+                    v.extend_from_slice(&mk_tail(off));
+                    prompts.push(v);
+                    is_short.push(false);
+                }
+            }
+            (prompts, is_short)
+        };
+
+        // Real-text shared source document (bimodal 4K short vs 16K long + distinct questions).
+        let src_text = std::fs::read_to_string("crates/leansonic-core/src/sticky_slot.rs")
+            .unwrap_or_else(|_| "fn main() { println!(\"hello\"); }\n".repeat(4000));
+        let mut real_base = tok.encode(&src_text);
+        while real_base.len() < 16_500 {
+            let ext = real_base.clone();
+            real_base.extend_from_slice(&ext);
+        }
+        let real_long_p = real_base[..16_384].to_vec();
+        let real_short_p = real_base[..4_096].to_vec();
+        let mut real_bimodal_prompts = Vec::with_capacity(8);
+        let mut real_bimodal_short = Vec::with_capacity(8);
+        for s in 0..8usize {
+            let q = format!(
+                "\nQuestion #{s}: Summarize invariant {s} and explain how boundary checks prevent drift."
+            );
+            let mut q_ids = tok.encode(&q);
+            while q_ids.len() < 128 {
+                q_ids.push(1000 + ((s * 31 + q_ids.len()) as u32 % 20_000));
+            }
+            q_ids.truncate(128);
+            if s == 1 {
+                let mut v = real_short_p.clone();
+                v.extend_from_slice(&q_ids);
+                real_bimodal_prompts.push(v);
+                real_bimodal_short.push(true);
+            } else {
+                let mut v = real_long_p.clone();
+                v.extend_from_slice(&q_ids);
+                real_bimodal_prompts.push(v);
+                real_bimodal_short.push(false);
+            }
+        }
+
+        let (c8_long_first, c8_lf_short) = make_1045_bimodal(8, false);
+        let (c16_long_first, c16_lf_short) = make_1045_bimodal(16, false);
+        let (c8_short_first, c8_sf_short) = make_1045_bimodal(8, true);
+        let c8_uniform: Vec<Vec<u32>> = (0..8usize)
+            .map(|s| {
+                let mut v: Vec<u32> = (0..32_768usize)
+                    .map(|i| 1000 + (i as u32 % 30_000))
+                    .collect();
+                for i in 0..128usize {
+                    v.push(1000 + ((i + 555 + s * 17) as u32 % 30_000));
+                }
+                v
+            })
+            .collect();
+        let c8_non_shared: Vec<Vec<u32>> = (0..8usize)
+            .map(|s| {
+                (0..8_320usize)
+                    .map(|i| 2000 + ((i + s * 1999) as u32 % 30_000))
+                    .collect()
+            })
+            .collect();
+        let c1_solo = vec![c8_long_first[0].clone()];
+
+        type Workload1045 = (&'static str, Vec<Vec<u32>>, Vec<bool>, bool);
+        let workloads: Vec<Workload1045> = vec![
+            ("c8_bimodal_long_first", c8_long_first, c8_lf_short, false),
+            (
+                "c16_bimodal_long_first",
+                c16_long_first,
+                c16_lf_short,
+                false,
+            ),
+            (
+                "c8_real_doc_bimodal",
+                real_bimodal_prompts,
+                real_bimodal_short,
+                false,
+            ),
+            ("c8_bimodal_short_first", c8_short_first, c8_sf_short, false),
+            ("c8_uniform_32k", c8_uniform, vec![false; 8], false),
+            ("c8_non_shared_8k", c8_non_shared, vec![false; 8], false),
+            ("c1_solo_32k", c1_solo, vec![false; 1], false),
+            (
+                "c8_bimodal_cancel",
+                make_1045_bimodal(8, false).0,
+                make_1045_bimodal(8, false).1,
+                true,
+            ),
+        ];
+
+        struct RunMetrics {
+            ttft_p50: f64,
+            ttft_p95: f64,
+            short_ttft_p95: f64,
+            short_itl_p95: f64,
+            total_ms: f64,
+            prefill_rows: usize,
+            clones: u64,
+            ckpts: u64,
+            gdn_mib: f64,
+            vram_used_mib: f64,
+        }
+
+        let run_once = |gpu_opt: &mut Option<Qwen4GpuEngine>,
+                        prompts: &[Vec<u32>],
+                        is_short: &[bool],
+                        min_gap: usize,
+                        cancel_test: bool,
+                        refs: &[Vec<u32>]|
+         -> RunMetrics {
+            let mut g = gpu_opt.take().expect("gpu present");
+            let n_slots = prompts.len().max(2);
+            for s in 0..max_slots {
+                g.reset_slot(s).expect("reset cold");
+            }
+            std::env::set_var("LEANSONIC_SINGLE_FLIGHT_PREFIX", "1");
+            std::env::set_var("LEANSONIC_SINGLE_FLIGHT_MODE", "pos_fp32");
+            std::env::set_var(
+                "LEANSONIC_SINGLE_FLIGHT_TWO_STAGE_MIN_GAP",
+                min_gap.to_string(),
+            );
+
+            let (tx, rx) = mpsc::channel::<Q4Job>();
+            let yield_stats = Arc::new(Mutex::new(PrefillYieldStats::default()));
+            let yield_cfg = PrefillYieldConfig::default();
+            let stats_bg = Arc::clone(&yield_stats);
+            let tok_bg = Arc::clone(&tok);
+
+            // Deterministic same-round barrier: enqueue ALL prompts before spawning scheduler!
+            let mut rxs = Vec::with_capacity(prompts.len());
+            let mut cancels = Vec::with_capacity(prompts.len());
+            for p in prompts {
+                let (ev_tx, ev_rx) = mpsc::channel();
+                let cancel = Arc::new(AtomicBool::new(false));
+                tx.send(Q4Job {
+                    prompt: p.clone(),
+                    max_new: gen_tokens,
+                    starts_in_thinking: false,
+                    forbid_thinking: false,
+                    static_allow_bitset: None,
+                    grammar: None,
+                    reasoning_budget_tokens: None,
+                    cancel: Arc::clone(&cancel),
+                    events: ev_tx,
+                })
+                .expect("send job");
+                rxs.push(ev_rx);
+                cancels.push(cancel);
+            }
+            drop(tx);
+
+            let (free_before, total_vram) = g.ctx.mem_info().unwrap_or((0, 0));
+            let t_burst = Instant::now();
+            let sched_handle = thread::spawn(move || {
+                qwen4_scheduler(
+                    g,
+                    tok_bg,
+                    rx,
+                    n_slots,
+                    yield_cfg,
+                    0,
+                    PromptParkMode::Auto,
+                    None,
+                    stats_bg,
+                )
+            });
+
+            if cancel_test && prompts.len() >= 4 {
+                // Cancel 1 deep follower immediately + leader after 15ms to prove zero deadlock.
+                cancels[2].store(true, Ordering::Relaxed);
+                thread::sleep(Duration::from_millis(15));
+                cancels[0].store(true, Ordering::Relaxed);
+            }
+
+            let mut collectors = Vec::new();
+            for (s, ev_rx) in rxs.into_iter().enumerate() {
+                let t0 = t_burst;
+                collectors.push(thread::spawn(
+                    move || -> (usize, f64, f64, usize, Vec<u32>) {
+                        let mut toks = Vec::new();
+                        let mut ttft: Option<f64> = None;
+                        let mut prev_tok: Option<Instant> = None;
+                        let mut itls: Vec<f64> = Vec::new();
+                        let mut cached = 0usize;
+                        while let Ok(ev) = ev_rx.recv() {
+                            match ev {
+                                Q4Event::PromptMeta { cached_tokens, .. } => cached = cached_tokens,
+                                Q4Event::Token(t) => {
+                                    let now = Instant::now();
+                                    if ttft.is_none() {
+                                        ttft = Some(t0.elapsed().as_secs_f64() * 1e3);
+                                    } else if let Some(prev) = prev_tok {
+                                        itls.push(now.duration_since(prev).as_secs_f64() * 1e3);
+                                    }
+                                    prev_tok = Some(now);
+                                    toks.push(t);
+                                }
+                                Q4Event::Done(_) => break,
+                                Q4Event::Error(e) => panic!("slot {s} error: {e}"),
+                            }
+                        }
+                        itls.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                        let itl_p95 = if itls.is_empty() {
+                            0.0
+                        } else {
+                            itls[((itls.len() * 95).div_ceil(100))
+                                .saturating_sub(1)
+                                .min(itls.len() - 1)]
+                        };
+                        (s, ttft.unwrap_or(0.0), itl_p95, cached, toks)
+                    },
+                ));
+            }
+
+            let mut all_ttft = Vec::new();
+            let mut short_ttft = Vec::new();
+            let mut short_itl = Vec::new();
+            let mut total_prefill_rows = 0usize;
+            let mut survivors = 0usize;
+            for h in collectors {
+                let (s, ttft, itl95, cached, toks) = h.join().expect("collector");
+                if cancel_test && (s == 0 || s == 2) {
+                    continue;
+                }
+                survivors += 1;
+                all_ttft.push(ttft);
+                if is_short[s] {
+                    short_ttft.push(ttft);
+                    short_itl.push(itl95);
+                }
+                total_prefill_rows += prompts[s].len().saturating_sub(cached);
+                if !refs.is_empty() {
+                    assert_eq!(
+                        toks, refs[s],
+                        "slot {s} min_gap={min_gap}: 0-ULP token mismatch vs cold solo!"
+                    );
+                }
+            }
+            let total_ms = t_burst.elapsed().as_secs_f64() * 1e3;
+            let (g_back, cache_back) = sched_handle.join().expect("scheduler");
+            let (free_after, _) = g_back.ctx.mem_info().unwrap_or((free_before, total_vram));
+            let vram_used_mib = total_vram.saturating_sub(free_after) as f64 / (1024.0 * 1024.0);
+            if cancel_test {
+                assert_eq!(
+                    survivors,
+                    prompts.len() - 2,
+                    "all non-cancelled survivors must finish"
+                );
+            }
+            let gdn_mib = cache_back.gdn_store.total_allocated_bytes() as f64 / (1024.0 * 1024.0);
+            let clones = cache_back.active_prefix_clones;
+            let ckpts = cache_back.interior_ckpts_saved;
+            *gpu_opt = Some(g_back);
+            RunMetrics {
+                ttft_p50: med(&mut all_ttft),
+                ttft_p95: p95(&mut all_ttft),
+                short_ttft_p95: p95(&mut short_ttft),
+                short_itl_p95: p95(&mut short_itl),
+                total_ms,
+                prefill_rows: total_prefill_rows,
+                clones,
+                ckpts,
+                gdn_mib,
+                vram_used_mib,
+            }
+        };
+
+        let mut gpu_opt = Some(gpu);
+        for (label, prompts, is_short, cancel_test) in &workloads {
+            if let Some(ref f) = only_filter {
+                if !label.contains(f.as_str()) {
+                    continue;
+                }
+            }
+            // Cold solo 0-ULP reference for every slot in this workload.
+            let mut refs: Vec<Vec<u32>> = Vec::with_capacity(prompts.len());
+            {
+                let g = gpu_opt.as_mut().unwrap();
+                for p in prompts {
+                    g.reset_slot(0).expect("reset solo");
+                    let mut cur = g.prefill_slot_chunk(0, p, true).expect("solo prefill");
+                    let mut out = vec![cur];
+                    for _ in 1..gen_tokens {
+                        cur = g.forward_batch_decode_slots(&[0], &[cur]).expect("dec")[0];
+                        out.push(cur);
+                    }
+                    refs.push(out);
+                }
+            }
+
+            if *cancel_test {
+                let m = run_once(&mut gpu_opt, prompts, is_short, 4096, true, &refs);
+                eprintln!(
+                    "[#1045 CANCEL kv={kv_label} vmm={vmm_on}] {label:24} | PASS (survivors=6/6 0-ULP, total={:.1}ms, rows={}, ckpts={}, gdn={:.1}MiB)",
+                    m.total_ms, m.prefill_rows, m.ckpts, m.gdn_mib
+                );
+                continue;
+            }
+
+            let mut a_p95 = Vec::with_capacity(rounds);
+            let mut b_p95 = Vec::with_capacity(rounds);
+            let mut a_tot = Vec::with_capacity(rounds);
+            let mut b_tot = Vec::with_capacity(rounds);
+            let mut a_st = Vec::with_capacity(rounds);
+            let mut b_st = Vec::with_capacity(rounds);
+            let mut a_sitl = Vec::with_capacity(rounds);
+            let mut b_sitl = Vec::with_capacity(rounds);
+            let mut wins_p95 = 0usize;
+            let mut wins_tot = 0usize;
+            let mut last_a: Option<RunMetrics> = None;
+            let mut last_b: Option<RunMetrics> = None;
+
+            for r in 0..rounds {
+                let (ma, mb) = if r % 2 == 0 {
+                    let a = run_once(&mut gpu_opt, prompts, is_short, 0, false, &refs);
+                    let b = run_once(&mut gpu_opt, prompts, is_short, 4096, false, &refs);
+                    (a, b)
+                } else {
+                    let b = run_once(&mut gpu_opt, prompts, is_short, 4096, false, &refs);
+                    let a = run_once(&mut gpu_opt, prompts, is_short, 0, false, &refs);
+                    (a, b)
+                };
+                if mb.ttft_p95 < ma.ttft_p95 {
+                    wins_p95 += 1;
+                }
+                if mb.total_ms < ma.total_ms {
+                    wins_tot += 1;
+                }
+                a_p95.push(ma.ttft_p95);
+                b_p95.push(mb.ttft_p95);
+                a_tot.push(ma.total_ms);
+                b_tot.push(mb.total_ms);
+                a_st.push(ma.short_ttft_p95);
+                b_st.push(mb.short_ttft_p95);
+                a_sitl.push(ma.short_itl_p95);
+                b_sitl.push(mb.short_itl_p95);
+                last_a = Some(ma);
+                last_b = Some(mb);
+            }
+            let ap = med(&mut a_p95);
+            let bp = med(&mut b_p95);
+            let at = med(&mut a_tot);
+            let bt = med(&mut b_tot);
+            let ast = med(&mut a_st);
+            let bst = med(&mut b_st);
+            let asitl = med(&mut a_sitl);
+            let bsitl = med(&mut b_sitl);
+            let la = last_a.unwrap();
+            let lb = last_b.unwrap();
+            eprintln!(
+                "[#1045 ABBA kv={kv_label} vmm={vmm_on}] {label:24} | p95: {ap:7.1}->{bp:7.1}ms ({:+.1}%, {wins_p95}/{rounds}) | tot: {at:7.1}->{bt:7.1}ms ({:+.1}%, {wins_tot}/{rounds}) | short_ttft: {ast:5.1}->{bst:5.1}ms | short_itl: {asitl:4.2}->{bsitl:4.2}ms | rows: {}->{} | clones: {}->{} | ckpts: {}->{} | gdn: {:.1}->{:.1}MiB | vram: {:.0}->{:.0}MiB | p50: {:.1}->{:.1}ms",
+                (bp - ap) / ap.max(1e-6) * 100.0,
+                (bt - at) / at.max(1e-6) * 100.0,
+                la.prefill_rows,
+                lb.prefill_rows,
+                la.clones,
+                lb.clones,
+                la.ckpts,
+                lb.ckpts,
+                la.gdn_mib,
+                lb.gdn_mib,
+                la.vram_used_mib,
+                lb.vram_used_mib,
+                la.ttft_p50,
+                lb.ttft_p50,
+            );
         }
     }
 }

@@ -1318,3 +1318,16 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   `crates/leansonic-core/src/sticky_slot.rs`), and serving wiring in
   `crates/leansonic-cli/src/serve_qwen4.rs` were authored completely from scratch for LeanSonic;
   zero external code was copied.
+
+## Two-Stage Cold Single-Flight Publication for Bimodal LCP Groups (`#1045`)
+
+- **Clean-room inspiration:** *Basalt* (`jesdga95/basalt`, PR `#2553`, `MIT License`, waiting on
+  longer pending prefix beyond an earlier published boundary), *SGLang* (`sgl-project/sglang`,
+  Issues `#48963` / `#53511`, `Apache-2.0 License`, per-admission-round prefix overlap planning),
+  *RadixAttention* (`arXiv:2312.07104`), and *Marconi* (`arXiv:2411.19379`). LeanSonic's bounded
+  two-stage publication proofs (`canEnableTwoStageSingleFlight1045`, `shouldKeepWaitingStage21045`,
+  and 7 formal Lean 4 theorems + `LowRustIR` in
+  `spec/LeanSonic/Proofs/HadamardKvStickySlot/TwoStageSingleFlight1045.lean`), bimodal planner
+  (`plan_two_stage_single_flight_1045` in `crates/leansonic-core/src/sticky_slot.rs`), and
+  generation-guarded scheduler wiring in `crates/leansonic-cli/src/serve_qwen4.rs` were authored
+  completely from scratch for LeanSonic; zero external code was copied.
