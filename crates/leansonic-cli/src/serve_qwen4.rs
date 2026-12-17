@@ -181,6 +181,17 @@ pub(crate) struct Q4SlotCacheManager {
     /// position + decode history BEFORE picking the longest match (default `true`; toggled to
     /// `false` in unit/ABBA tests to compare against legacy unfiltered longest-first selection).
     pub idle_multi_filter_1084_enabled: bool,
+    /// Issue `#1085`: Minimum token advantage `Δ` (default `4,096`; `0` disables) before cloning
+    /// an already-published `Active` slot's `ExactFp32` checkpoint into a genuine `Free` slot
+    /// instead of restoring a shorter `IdleCached` checkpoint when live hit == 0.
+    /// Default-active when `VMM=OFF` (`+0 MiB` peak VRAM); opt-in under `VMM=ON` via
+    /// `active_vs_idle_allow_vmm_1085` (since populating a 3rd VMM slot adds `+60 MiB > +16 MiB`).
+    pub active_vs_idle_ckpt_delta_1085: usize,
+    /// Issue `#1085`: Explicit opt-in to enable Active-vs-Idle switching under `VMM=ON`
+    /// (default `false` per `#1085` `<= +16 MiB` peak VRAM default-on rule).
+    pub active_vs_idle_allow_vmm_1085: bool,
+    /// Issue `#1085`: Count of successful `Active`-over-`IdleCached` checkpoint switches.
+    pub active_vs_idle_switches_1085: u64,
     /// Per-slot flag indicating whether the next `save_prompt_end` starts a new turn-anchor chain
     /// (`#1023`: true for cold/checkpoint/park/respelled starts, false for strict live continuations).
     slot_next_prompt_end_is_anchor: Vec<bool>,
@@ -262,6 +273,9 @@ impl Q4SlotCacheManager {
             bimodal_leader_swap_eval_ns_1075: 0,
             idle_ckpt_prefer_delta,
             idle_multi_filter_1084_enabled,
+            active_vs_idle_ckpt_delta_1085: 4096,
+            active_vs_idle_allow_vmm_1085: false,
+            active_vs_idle_switches_1085: 0,
             slot_next_prompt_end_is_anchor: vec![true; n_slots.max(1)],
             slot_restored_ckpt_anchor: vec![None; n_slots.max(1)],
             #[cfg(test)]
@@ -790,6 +804,118 @@ impl Q4SlotCacheManager {
                 &mut self.edit_tracker,
                 EDIT_DEFAULT_CHUNK_ALIGN,
             );
+            // Issue #1085: When live hit == 0, single-flight is enabled, and a genuine `Free`
+            // destination slot `C` exists, compare any exact-ID `IdleCached` checkpoint `s`
+            // against an already-published `Active` `ExactFp32` checkpoint `d >= s + Δ` BEFORE
+            // acquiring `IdleCached` `A`. Never evicts `A`, never rewinds `A`, never moves `B`.
+            if self.single_flight_enabled
+                && self.active_vs_idle_ckpt_delta_1085 > 0
+                && self.slots.free_slot_count() > 0
+            {
+                let idle_cand = self.slots.peek_best_idle_checkpoint_candidate_filtered(
+                    prompt,
+                    &self.gdn_store,
+                    |slot_id, pos, mode| {
+                        pos <= gpu.slot_pos(slot_id)
+                            && leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                                prompt.len() as u64,
+                                pos as u64,
+                                max_b_pf,
+                                mode == GdnRestQuantMode::ExactFp32,
+                                false,
+                            )
+                    },
+                );
+                if let Some((_, idle_s, _)) = idle_cand {
+                    let active_cand = self
+                        .slots
+                        .find_active_checkpoint_source_details_filtered(
+                            prompt,
+                            &self.gdn_store,
+                            |src_slot, pos, mode| {
+                                mode == GdnRestQuantMode::ExactFp32
+                                    && pos <= gpu.slot_pos(src_slot)
+                                    && leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                                        prompt.len() as u64,
+                                        pos as u64,
+                                        max_b_pf,
+                                        true,
+                                        false,
+                                    )
+                            },
+                        );
+                    if let Some((src_slot, active_d, imm_len, lcp)) = active_cand {
+                        let vmm_policy_ok =
+                            !gpu.vmm_cow_enabled() || self.active_vs_idle_allow_vmm_1085;
+                        let prefer_active =
+                            leansonic_core::generated_low_ir::should_prefer_active_ckpt_over_idle_1085_ir(
+                                prompt.len() as u64,
+                                idle_s as u64,
+                                active_d as u64,
+                                imm_len as u64,
+                                lcp as u64,
+                                gpu.slot_pos(src_slot) as u64,
+                                self.active_vs_idle_ckpt_delta_1085 as u64,
+                                self.single_flight_enabled,
+                                self.slots.free_slot_count() > 0,
+                                true,
+                                true,
+                                vmm_policy_ok,
+                            );
+                        if prefer_active {
+                            // Re-verify `src_slot`'s published range & ExactFp32 checkpoint before
+                            // acquiring `Free`-only destination `C`.
+                            let still_valid = active_d
+                                <= self.slots.active_immutable_prefix_len(src_slot)
+                                && active_d <= gpu.slot_pos(src_slot)
+                                && self
+                                    .gdn_store
+                                    .get_for_slot(src_slot, prompt, active_d)
+                                    .is_some_and(|ckpt| {
+                                        ckpt.mode == GdnRestQuantMode::ExactFp32
+                                            && ckpt.prompt_end_pos == active_d
+                                            && leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                                                prompt.len() as u64,
+                                                ckpt.prompt_end_pos as u64,
+                                                max_b_pf,
+                                                true,
+                                                false,
+                                            )
+                                    });
+                            if still_valid {
+                                if let Some(dst_slot) =
+                                    self.slots.acquire_free_destination_slot_for_clone()
+                                {
+                                    let clone_res = self
+                                        .gdn_store
+                                        .get_for_slot(src_slot, prompt, active_d)
+                                        .map(|ckpt| {
+                                            gpu.clone_slot_prefix_from_checkpoint(
+                                                src_slot, dst_slot, ckpt,
+                                            )
+                                        });
+                                    if let Some(Ok(restored_pos)) = clone_res {
+                                        if restored_pos == active_d {
+                                            self.slots.record_clone_reuse_hit(restored_pos);
+                                            self.active_prefix_clones += 1;
+                                            self.active_vs_idle_switches_1085 += 1;
+                                            self.record_slot_anchor_on_acquire(
+                                                dst_slot, false, None,
+                                            );
+                                            return Ok((dst_slot, restored_pos, None));
+                                        }
+                                    }
+                                    // Fail-closed: reset ONLY destination `C` to cold; `A` and `B` untouched.
+                                    self.gdn_store.purge_slot(dst_slot);
+                                    gpu.reset_slot(dst_slot)?;
+                                    self.record_slot_anchor_on_acquire(dst_slot, false, None);
+                                    return Ok((dst_slot, 0, None));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let ckpt_restore = if let Some((slot_id, ckpt, eff)) = self
                 .slots
                 .find_and_acquire_checkpoint_slot_respelled_filtered(
@@ -11698,6 +11824,527 @@ mod qwen4_668_tests {
                 assert_eq!(
                     last_b.2, 0,
                     "{label}: all-ineligible must not falsely increment cache_hits"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires physical Blackwell GPU and Q4_TEST_WEIGHTS_DIR"]
+    fn bench_active_vs_idle_ckpt_1085_abba() {
+        use leansonic_core::qwen4_gpu::Qwen4GpuEngine;
+        use leansonic_core::sticky_slot::GdnRestQuantMode;
+        use std::path::PathBuf;
+        use std::time::Instant;
+
+        let weights_dir = match std::env::var("Q4_TEST_WEIGHTS_DIR") {
+            Ok(v) if !v.is_empty() => PathBuf::from(v),
+            _ => panic!("Set Q4_TEST_WEIGHTS_DIR to Qwen4-35B-A3B NVFP4 directory"),
+        };
+        let rounds: usize = std::env::var("Q4_1085_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let gen_tokens: usize = std::env::var("Q4_1085_GEN")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(128);
+        let max_ctx: usize = 32_768;
+
+        let mut gpu = Qwen4GpuEngine::load_from_dir(&weights_dir, max_ctx).expect("load qwen4");
+        gpu.init_slots(8).expect("init 8 slots");
+        let max_b = gpu.prefill_max_b();
+        let kv_label = gpu.kv_mode_label().to_string();
+        let vmm_on = std::env::var("LEANSONIC_VMM_COW_KV").ok().as_deref() == Some("1");
+        eprintln!(
+            "[#1085] GPU ready: kv={kv_label} vmm={vmm_on} max_b={max_b} max_ctx={max_ctx} gen={gen_tokens} rounds={rounds}"
+        );
+
+        let vram_used_mib = |g: &Qwen4GpuEngine| -> f64 {
+            let (free, total) = g.ctx.mem_info().unwrap_or((0, 0));
+            total.saturating_sub(free) as f64 / (1024.0 * 1024.0)
+        };
+
+        let med = |v: &mut [f64]| -> f64 {
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let n = v.len();
+            if n % 2 == 1 {
+                v[n / 2]
+            } else {
+                0.5 * (v[n / 2 - 1] + v[n / 2])
+            }
+        };
+
+        let p95 = |v: &mut [f64]| -> f64 {
+            if v.is_empty() {
+                return 0.0;
+            }
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let idx = ((v.len() * 95).div_ceil(100))
+                .saturating_sub(1)
+                .min(v.len() - 1);
+            v[idx]
+        };
+
+        let run_solo = |gpu: &mut Qwen4GpuEngine, prompt: &[u32]| -> (Vec<u32>, String) {
+            gpu.reset_slot(0).expect("reset solo");
+            let mut tok = gpu
+                .prefill_slot_chunk(0, prompt, true)
+                .expect("solo prefill");
+            let sha0 = f32_slice_sha256(&gpu.read_logits().expect("solo logits"));
+            let mut toks = vec![tok];
+            for _ in 1..gen_tokens {
+                tok = gpu
+                    .forward_batch_decode_slots(&[0], &[tok])
+                    .expect("solo dec")[0];
+                toks.push(tok);
+            }
+            (toks, sha0)
+        };
+
+        // Q[i] = 1000 + i % 30000, N = 20,571
+        let q: Vec<u32> = (0..20_571usize)
+            .map(|i| 1000u32 + (i as u32 % 30_000))
+            .collect();
+        let (ref_q_toks, ref_q_sha) = run_solo(&mut gpu, &q);
+
+        // Build A's prompt (prefix s + 64 unique tokens, first token guaranteed != Q[s]) and A revisit
+        let make_diverged = |prefix_len: usize, tag: u32, corrupt_last_prefix: bool| -> Vec<u32> {
+            let mut v = q[..prefix_len].to_vec();
+            if corrupt_last_prefix && prefix_len > 0 {
+                v[prefix_len - 1] = v[prefix_len - 1].wrapping_add(777);
+            }
+            for i in 0..64usize {
+                let mut t = 4000u32 + tag * 1000 + (i as u32);
+                if i == 0 && prefix_len < q.len() && t == q[prefix_len] {
+                    t += 1;
+                }
+                v.push(t);
+            }
+            v
+        };
+
+        // Scenarios: (label, n_slots, s_idle, d_active, delta_b, a_present, b_published, b_int8, corrupt_d1)
+        type Scenario1085 = (
+            &'static str,
+            usize,
+            usize,
+            usize,
+            usize,
+            bool,
+            bool,
+            bool,
+            bool,
+        );
+        let scenarios: &[Scenario1085] = &[
+            (
+                "primary_3slot_d4k",
+                3,
+                2048,
+                20_480,
+                4096,
+                true,
+                true,
+                false,
+                false,
+            ),
+            (
+                "primary_3slot_d8k",
+                3,
+                2048,
+                20_480,
+                8192,
+                true,
+                true,
+                false,
+                false,
+            ),
+            (
+                "primary_8slot_d4k",
+                8,
+                2048,
+                20_480,
+                4096,
+                true,
+                true,
+                false,
+                false,
+            ),
+            (
+                "ctrl_a_absent_3slot",
+                3,
+                0,
+                20_480,
+                4096,
+                false,
+                true,
+                false,
+                false,
+            ),
+            (
+                "neg_1id_mismatch_d1",
+                3,
+                2048,
+                20_480,
+                4096,
+                true,
+                true,
+                false,
+                true,
+            ),
+            (
+                "neg_b_unpublished",
+                3,
+                2048,
+                20_480,
+                4096,
+                true,
+                false,
+                false,
+                false,
+            ),
+            (
+                "neg_b_int8_ckpt",
+                3,
+                2048,
+                20_480,
+                4096,
+                true,
+                true,
+                true,
+                false,
+            ),
+            (
+                "neg_no_free_2slot",
+                2,
+                2048,
+                20_480,
+                4096,
+                true,
+                true,
+                false,
+                false,
+            ),
+            (
+                "neg_short_diff_2k",
+                3,
+                16_384,
+                18_432,
+                4096,
+                true,
+                true,
+                false,
+                false,
+            ),
+        ];
+
+        let only_primary = std::env::var("Q4_1085_ONLY_PRIMARY").ok().as_deref() == Some("1");
+        for &(
+            label,
+            n_slots,
+            s_idle,
+            d_active,
+            delta_b,
+            a_present,
+            b_published,
+            b_int8,
+            corrupt_d1,
+        ) in scenarios
+        {
+            if only_primary && label != "primary_3slot_d4k" {
+                continue;
+            }
+            let a_prompt = if a_present {
+                make_diverged(s_idle, 1, false)
+            } else {
+                Vec::new()
+            };
+            let mut a_revisit = a_prompt.clone();
+            if a_present {
+                for i in 0..80usize {
+                    a_revisit.push(8000u32 + (i as u32));
+                }
+            }
+            let b_prompt = make_diverged(d_active, 2, corrupt_d1);
+
+            let (ref_a_rev_toks, ref_a_rev_sha) = if a_present {
+                run_solo(&mut gpu, &a_revisit)
+            } else {
+                (Vec::new(), String::new())
+            };
+            // B reference: prefill b_prompt + 4 pre-Q decode steps + gen_tokens concurrent decode steps
+            gpu.reset_slot(0).expect("reset b ref");
+            let mut b_ref_cur = gpu
+                .prefill_slot_chunk(0, &b_prompt, true)
+                .expect("b ref pf");
+            let mut ref_b_all = vec![b_ref_cur];
+            for _ in 1..(4 + gen_tokens) {
+                b_ref_cur = gpu
+                    .forward_batch_decode_slots(&[0], &[b_ref_cur])
+                    .expect("b ref dec")[0];
+                ref_b_all.push(b_ref_cur);
+            }
+
+            let run_arm = |gpu: &mut Qwen4GpuEngine,
+                           delta: usize|
+             -> (f64, f64, f64, f64, usize, usize, u64, usize) {
+                let mut mgr = Q4SlotCacheManager::new(n_slots, 0, gpu.kv_is_nvfp4(), &kv_label);
+                mgr.active_vs_idle_ckpt_delta_1085 = delta;
+                mgr.active_vs_idle_allow_vmm_1085 = vmm_on;
+                for s in 0..n_slots {
+                    gpu.reset_slot(s).expect("reset");
+                }
+
+                // 1) Setup Slot 0 = A (IdleCached with checkpoint at s_idle + diverged 64-tok tail)
+                let slot_a = if a_present {
+                    let (sa, _, _) = mgr
+                        .acquire_and_prepare_respelled(gpu, &a_prompt, None)
+                        .unwrap();
+                    let _ = gpu
+                        .prefill_slot_chunk(sa, &a_prompt[..s_idle], false)
+                        .unwrap();
+                    mgr.save_interior_checkpoint_with_mode(
+                        gpu,
+                        sa,
+                        &a_prompt[..s_idle],
+                        GdnRestQuantMode::ExactFp32,
+                    );
+                    let _ = gpu
+                        .prefill_slot_chunk(sa, &a_prompt[s_idle..], true)
+                        .unwrap();
+                    Some(sa)
+                } else {
+                    None
+                };
+
+                // 2) Setup Slot B (Active with checkpoint at d_active + diverged 64-tok tail + 4 decode steps)
+                let (slot_b, reuse_b, _) = mgr
+                    .acquire_and_prepare_respelled(gpu, &b_prompt, None)
+                    .unwrap();
+                let _ = gpu
+                    .prefill_slot_chunk(slot_b, &b_prompt[reuse_b..d_active], false)
+                    .unwrap();
+                assert_eq!(
+                    gpu.slot_pos(slot_b),
+                    d_active,
+                    "{label}: Slot B pos must equal d_active before saving checkpoint"
+                );
+                let b_mode = if b_int8 {
+                    GdnRestQuantMode::RestingInt8ValueAxis
+                } else {
+                    GdnRestQuantMode::ExactFp32
+                };
+                if b_published {
+                    mgr.save_interior_checkpoint_with_mode(
+                        gpu,
+                        slot_b,
+                        &b_prompt[..d_active],
+                        b_mode,
+                    );
+                    assert_eq!(
+                        mgr.slots.active_immutable_prefix_len(slot_b),
+                        d_active,
+                        "{label}: Slot B immutable prefix must be published at d_active"
+                    );
+                } else {
+                    gpu.save_slot_interior_checkpoint(
+                        slot_b,
+                        &b_prompt[..d_active],
+                        b_mode,
+                        &mut mgr.gdn_store,
+                    )
+                    .unwrap();
+                }
+                let mut b_cur = gpu
+                    .prefill_slot_chunk(slot_b, &b_prompt[d_active..], true)
+                    .unwrap();
+                let mut b_got = vec![b_cur];
+                for _ in 1..4usize {
+                    b_cur = gpu.forward_batch_decode_slots(&[slot_b], &[b_cur]).unwrap()[0];
+                    b_got.push(b_cur);
+                }
+                if let Some(sa) = slot_a {
+                    mgr.release_completed(gpu, sa, a_prompt.clone());
+                }
+                let ckpts_before = mgr.gdn_store.len();
+                let mut peak_vram = vram_used_mib(gpu);
+
+                // 3) Measure Q acquire + prefill TTFT (while B is Active & decoding!)
+                let t_q0 = Instant::now();
+                let (slot_q, reuse_q, _) =
+                    mgr.acquire_and_prepare_respelled(gpu, &q, None).unwrap();
+                let mut q_cur = gpu.prefill_slot_chunk(slot_q, &q[reuse_q..], true).unwrap();
+                let q_ttft_ms = t_q0.elapsed().as_secs_f64() * 1e3;
+                peak_vram = peak_vram.max(vram_used_mib(gpu));
+                let sha_q = f32_slice_sha256(&gpu.read_logits().unwrap());
+                assert_eq!(
+                    sha_q, ref_q_sha,
+                    "{label} delta={delta}: Q logits 0-ULP mismatch (slot_q={slot_q} reuse={reuse_q})"
+                );
+
+                // 4) Run concurrent 2-slot batch decode (slot_b + slot_q) to verify CoW write isolation
+                //    and measure B's decode ITL p95 + full 128-token 0-ULP for BOTH B and Q!
+                let mut q_got = vec![q_cur];
+                let mut b_itls = Vec::with_capacity(gen_tokens);
+                for step in 1..gen_tokens {
+                    let td0 = Instant::now();
+                    let nexts = gpu
+                        .forward_batch_decode_slots(&[slot_b, slot_q], &[b_cur, q_cur])
+                        .unwrap();
+                    b_itls.push(td0.elapsed().as_secs_f64() * 1e3);
+                    b_cur = nexts[0];
+                    q_cur = nexts[1];
+                    b_got.push(b_cur);
+                    q_got.push(q_cur);
+                    if step == 1 {
+                        peak_vram = peak_vram.max(vram_used_mib(gpu));
+                    }
+                }
+                // One extra B decode step so b_got matches ref_b_all length (4 + gen_tokens - 1 -> +1)
+                b_cur = gpu.forward_batch_decode_slots(&[slot_b], &[b_cur]).unwrap()[0];
+                b_got.push(b_cur);
+                assert_eq!(
+                    q_got, ref_q_toks,
+                    "{label} delta={delta}: Q tokens mismatch!"
+                );
+                assert_eq!(
+                    b_got, ref_b_all,
+                    "{label} delta={delta}: concurrent Active B tokens corrupted!"
+                );
+                let b_itl_p95 = p95(&mut b_itls);
+                let ckpts_after = mgr.gdn_store.len();
+                assert_eq!(
+                    ckpts_after, ckpts_before,
+                    "{label}: must add 0 extra host checkpoints"
+                );
+
+                // Release Q so we can revisit A's original conversation right after Q!
+                let mut q_hist = q.clone();
+                q_hist.extend_from_slice(&q_got[..q_got.len().saturating_sub(1)]);
+                mgr.release_completed(gpu, slot_q, q_hist);
+
+                let a_rev_ttft_ms = if a_present {
+                    let t_a0 = Instant::now();
+                    let (sa2, ra2, _) = mgr
+                        .acquire_and_prepare_respelled(gpu, &a_revisit, None)
+                        .unwrap();
+                    let mut a_cur = gpu
+                        .prefill_slot_chunk(sa2, &a_revisit[ra2..], true)
+                        .unwrap();
+                    let dt = t_a0.elapsed().as_secs_f64() * 1e3;
+                    let sha_a = f32_slice_sha256(&gpu.read_logits().unwrap());
+                    assert_eq!(
+                        sha_a, ref_a_rev_sha,
+                        "{label} delta={delta}: A revisit logits 0-ULP mismatch (sa2={sa2} ra2={ra2})"
+                    );
+                    let mut a_got = vec![a_cur];
+                    for _ in 1..gen_tokens {
+                        a_cur = gpu.forward_batch_decode_slots(&[sa2], &[a_cur]).unwrap()[0];
+                        a_got.push(a_cur);
+                    }
+                    assert_eq!(
+                        a_got, ref_a_rev_toks,
+                        "{label} delta={delta}: A revisit tokens mismatch!"
+                    );
+                    dt
+                } else {
+                    0.0
+                };
+
+                (
+                    q_ttft_ms,
+                    b_itl_p95,
+                    q_ttft_ms + a_rev_ttft_ms,
+                    peak_vram,
+                    slot_q,
+                    reuse_q,
+                    mgr.active_vs_idle_switches_1085,
+                    ckpts_after.saturating_sub(ckpts_before),
+                )
+            };
+
+            // Warmup both arms
+            let _ = run_arm(&mut gpu, 0);
+            let _ = run_arm(&mut gpu, delta_b);
+
+            let mut a_q = Vec::with_capacity(rounds);
+            let mut b_q = Vec::with_capacity(rounds);
+            let mut a_itl = Vec::with_capacity(rounds);
+            let mut b_itl = Vec::with_capacity(rounds);
+            let mut a_tot = Vec::with_capacity(rounds);
+            let mut b_tot = Vec::with_capacity(rounds);
+            let mut a_vram = Vec::with_capacity(rounds);
+            let mut b_vram = Vec::with_capacity(rounds);
+            let mut wins = 0usize;
+            let mut last_a = (0usize, 0usize, 0u64);
+            let mut last_b = (0usize, 0usize, 0u64);
+
+            for r in 0..rounds {
+                let (ma, mb) = if r % 2 == 0 {
+                    let a = run_arm(&mut gpu, 0);
+                    let b = run_arm(&mut gpu, delta_b);
+                    (a, b)
+                } else {
+                    let b = run_arm(&mut gpu, delta_b);
+                    let a = run_arm(&mut gpu, 0);
+                    (a, b)
+                };
+                if mb.0 < ma.0 {
+                    wins += 1;
+                }
+                a_q.push(ma.0);
+                b_q.push(mb.0);
+                a_itl.push(ma.1);
+                b_itl.push(mb.1);
+                a_tot.push(ma.2);
+                b_tot.push(mb.2);
+                a_vram.push(ma.3);
+                b_vram.push(mb.3);
+                last_a = (ma.4, ma.5, ma.6);
+                last_b = (mb.4, mb.5, mb.6);
+            }
+
+            let aq = med(&mut a_q);
+            let bq = med(&mut b_q);
+            let ai = med(&mut a_itl);
+            let bi = med(&mut b_itl);
+            let at = med(&mut a_tot);
+            let bt = med(&mut b_tot);
+            let av = med(&mut a_vram);
+            let bv = med(&mut b_vram);
+            let qpct = (bq - aq) / aq.max(1e-6) * 100.0;
+            let ipct = (bi - ai) / ai.max(1e-6) * 100.0;
+            let tpct = (bt - at) / at.max(1e-6) * 100.0;
+            eprintln!(
+                "[#1085 ABBA kv={kv_label} vmm={vmm_on}] {label:22} | slot: {}->{} | reuse: {:5}->{:5} | rows: {:5}->{:5} | sw: {}->{} | Q_TTFT: {aq:6.2}->{bq:6.2}ms ({qpct:+6.1}%, {wins}/{rounds}) | B_ITLp95: {ai:5.2}->{bi:5.2}ms ({ipct:+.1}%) | tot+A: {at:6.2}->{bt:6.2}ms ({tpct:+6.1}%) | peak_vram: {av:.0}->{bv:.0}MiB ({:+.0}MiB)",
+                last_a.0,
+                last_b.0,
+                last_a.1,
+                last_b.1,
+                q.len().saturating_sub(last_a.1),
+                q.len().saturating_sub(last_b.1),
+                last_a.2,
+                last_b.2,
+                bv - av,
+            );
+            if label.starts_with("primary_") {
+                assert_eq!(last_b.1, 20_480, "{label}: expected 20,480 reuse under B");
+                assert_eq!(last_b.2, 1, "{label}: expected 1 active-vs-idle switch");
+                assert!(
+                    qpct <= -15.0,
+                    "{label}: expected >= 15% Q TTFT reduction, got {qpct:+.1}%"
+                );
+                if rounds >= 6 {
+                    assert!(
+                        wins >= 5,
+                        "{label}: expected >= 5/6 wins, got {wins}/{rounds}"
+                    );
+                }
+            } else if label.starts_with("neg_") {
+                assert_eq!(last_b.2, 0, "{label}: negative case must NEVER switch!");
+                assert_eq!(
+                    last_b.1, last_a.1,
+                    "{label}: negative case must preserve legacy reuse!"
                 );
             }
         }

@@ -1295,6 +1295,73 @@ impl StickySlotTable {
         best
     }
 
+    /// Issue `#1085`: Side-effect-free variant of [`Self::find_active_checkpoint_source_filtered`]
+    /// returning `(src_slot, pos, imm_len, lcp)` so callers can verify both `imm_len` and real
+    /// token `lcp` against Lean 4 `should_prefer_active_ckpt_over_idle_1085_ir` before acquiring
+    /// a `Free`-only destination slot.
+    pub fn find_active_checkpoint_source_details_filtered(
+        &self,
+        prompt: &[u32],
+        store: &GdnPromptEndStore,
+        allow_ckpt: impl Fn(usize, usize, GdnRestQuantMode) -> bool,
+    ) -> Option<(usize, usize, usize, usize)> {
+        if prompt.len() <= 1 {
+            return None;
+        }
+        let max_strict = prompt.len() - 1;
+        let mut best: Option<(usize, usize, usize, usize)> = None;
+        for (id, st) in self.slots.iter().enumerate() {
+            if !matches!(st, StickySlotState::Active) {
+                continue;
+            }
+            let Some(ap) = &self.active_prefixes[id] else {
+                continue;
+            };
+            let imm = ap.immutable_prefix_len.min(ap.tokens.len());
+            if imm == 0 {
+                continue;
+            }
+            let lcp = Self::common_prefix_len(&ap.tokens[..imm], prompt).min(max_strict);
+            if lcp == 0 {
+                continue;
+            }
+            if let Some(pos) =
+                store.peek_longest_pos_for_slot_filtered(id, prompt, lcp, |ckpt_pos, ckpt_mode| {
+                    allow_ckpt(id, ckpt_pos, ckpt_mode)
+                })
+            {
+                if pos <= imm && best.is_none_or(|(_, best_pos, _, _)| pos > best_pos) {
+                    best = Some((id, pos, imm, lcp));
+                }
+            }
+        }
+        best
+    }
+
+    /// Issue `#1085`: Acquires ONLY a genuine `StickySlotState::Free` slot as a clone destination
+    /// (returns `None` when no `Free` slot exists — NEVER evicts `IdleCached`, NEVER touches
+    /// `Active`). Leaves `cache_hits` and `reused_tokens` unchanged so the caller credits reuse
+    /// via [`Self::record_clone_reuse_hit`] strictly after the GPU clone succeeds.
+    pub fn acquire_free_destination_slot_for_clone(&mut self) -> Option<usize> {
+        let slot_id = self
+            .slots
+            .iter()
+            .position(|s| matches!(s, StickySlotState::Free))?;
+        self.slots[slot_id] = StickySlotState::Active;
+        self.active_prefixes[slot_id] = None;
+        self.total_acquisitions += 1;
+        Some(slot_id)
+    }
+
+    /// Issue `#1085`: Credits `cache_hits` and `reused_tokens` after a `Free`-only clone succeeds.
+    #[inline]
+    pub fn record_clone_reuse_hit(&mut self, reused_tokens: usize) {
+        if reused_tokens > 0 {
+            self.cache_hits += 1;
+            self.reused_tokens += reused_tokens as u64;
+        }
+    }
+
     /// Acquires a `Free` slot or cost-aware-evicted `IdleCached` slot as a fresh destination slot
     /// (never selects an `Active` slot — used for `#829` active-prefix cloning where `dst != src`).
     pub fn acquire_destination_slot_for_clone(
@@ -5521,6 +5588,163 @@ mod statetier_nvfp4_tests {
             assert_eq!(tbl.cache_hits, 0);
             assert_eq!(tbl.reused_tokens, 0);
         }
+    }
+
+    #[test]
+    fn red_green_1085_active_vs_idle_ckpt_free_only_isolation_and_bounds() {
+        use super::{prefix_token_hash, GdnPromptEndStore, GdnRestQuantMode, StickySlotTable};
+        use crate::generated_low_ir::{
+            can_reuse_qwen4_prefix_zero_ulp_1032_ir, should_prefer_active_ckpt_over_idle_1085_ir,
+        };
+
+        let max_b: u64 = 18_432;
+        let delta: u64 = 4096;
+
+        // Exhaustive 1,152-condition boundary matrix matching Issue #1085 spec:
+        // s={2048,4096,16384}, d={4096,8192,16384,20480}, N=max(s,d)+{16,91,128},
+        // B mode={ExactFp32, INT8}, d-1 mismatch={false,true}, Free={false,true},
+        // published={false,true}, single_flight={false,true}.
+        let mut switchable_count = 0usize;
+        let mut total_cases = 0usize;
+        for &s in &[2048u64, 4096, 16_384] {
+            for &d in &[4096u64, 8192, 16_384, 20_480] {
+                for &tail in &[16u64, 91, 128] {
+                    let n = s.max(d) + tail;
+                    for &fp32 in &[true, false] {
+                        for &mismatch_d_minus_1 in &[false, true] {
+                            for &has_free in &[true, false] {
+                                for &published in &[true, false] {
+                                    for &sf in &[true, false] {
+                                        total_cases += 1;
+                                        let imm = if published { d } else { 0 };
+                                        let lcp = if mismatch_d_minus_1 { d - 1 } else { d };
+                                        let active_zero_ulp =
+                                            can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                                                n, d, max_b, fp32, false,
+                                            );
+                                        let idle_zero_ulp = can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                                            n, s, max_b, true, false,
+                                        );
+                                        let prefer = should_prefer_active_ckpt_over_idle_1085_ir(
+                                            n,
+                                            s,
+                                            d,
+                                            imm,
+                                            lcp,
+                                            d + 64,
+                                            delta,
+                                            sf,
+                                            has_free,
+                                            fp32,
+                                            active_zero_ulp,
+                                            true,
+                                        );
+                                        assert!(!should_prefer_active_ckpt_over_idle_1085_ir(
+                                            n,
+                                            s,
+                                            d,
+                                            imm,
+                                            lcp,
+                                            d + 64,
+                                            delta,
+                                            sf,
+                                            has_free,
+                                            fp32,
+                                            active_zero_ulp,
+                                            false,
+                                        ));
+                                        // Must NEVER fire if Free=false, sf=false, !fp32, !published,
+                                        // mismatch, or d < s + delta!
+                                        if !has_free
+                                            || !sf
+                                            || !fp32
+                                            || !published
+                                            || mismatch_d_minus_1
+                                            || !active_zero_ulp
+                                            || d < s + delta
+                                        {
+                                            assert!(!prefer);
+                                        } else {
+                                            assert!(prefer);
+                                            if idle_zero_ulp {
+                                                switchable_count += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(total_cases, 1152);
+        assert_eq!(
+            switchable_count, 14,
+            "expected exact 14 both-eligible switchable boundary cases across 1,152 matrix"
+        );
+
+        // Slot isolation test: A (slot 0, IdleCached ckpt 2048), B (slot 1, Active published ckpt
+        // 20480), C (slot 2, Free). Acquiring Free-only destination must select C=2, keep A=0
+        // IdleCached and B=1 Active untouched, and return None when no Free slot exists.
+        let q: Vec<u32> = (0..20_571u32).map(|i| 1000 + (i % 30_000)).collect();
+        let mut a_hist = q[..2048].to_vec();
+        a_hist.extend((0..64u32).map(|i| 50_000 + i));
+        let mut tbl = StickySlotTable::new(3);
+        let mut store = GdnPromptEndStore::new(12);
+        let sa = tbl.acquire(&a_hist).unwrap().slot_id;
+        let sb = tbl.acquire(&q[..20_480]).unwrap().slot_id;
+        assert_eq!((sa, sb), (0, 1));
+        store.save_for_slot(
+            sa,
+            2048 / 512,
+            prefix_token_hash(&q[..2048]),
+            2048,
+            GdnRestQuantMode::ExactFp32,
+            vec![1u8; 16],
+            vec![1.0; 4],
+            1,
+            4,
+            Vec::new(),
+        );
+        tbl.release_cached(sa, a_hist.clone());
+        store.save_for_slot(
+            sb,
+            (20_480 / 512) | (1usize << (usize::BITS - 1)),
+            prefix_token_hash(&q[..20_480]),
+            20_480,
+            GdnRestQuantMode::ExactFp32,
+            vec![2u8; 16],
+            vec![2.0; 4],
+            1,
+            4,
+            Vec::new(),
+        );
+        tbl.register_active_immutable_prefix(sb, q[..20_480].to_vec());
+
+        let (src, d, imm, lcp) = tbl
+            .find_active_checkpoint_source_details_filtered(&q, &store, |_, _, m| {
+                m == GdnRestQuantMode::ExactFp32
+            })
+            .expect("must find Active B published ckpt");
+        assert_eq!((src, d, imm, lcp), (1, 20_480, 20_480, 20_480));
+        let dst = tbl
+            .acquire_free_destination_slot_for_clone()
+            .expect("must acquire Free slot C=2");
+        assert_eq!(dst, 2);
+        assert_eq!(tbl.cache_hits, 0, "must not credit reuse before GPU clone");
+        assert!(matches!(
+            &tbl.slots[0],
+            super::StickySlotState::IdleCached { tokens, .. } if tokens == &a_hist
+        ));
+        assert!(matches!(&tbl.slots[1], super::StickySlotState::Active));
+        assert_eq!(tbl.active_immutable_prefix_len(1), 20_480);
+        // No Free slots left -> returns None without evicting A!
+        assert_eq!(tbl.acquire_free_destination_slot_for_clone(), None);
+        assert!(matches!(
+            &tbl.slots[0],
+            super::StickySlotState::IdleCached { .. }
+        ));
     }
 
     #[test]

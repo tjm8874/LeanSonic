@@ -1389,3 +1389,15 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   + `idle_candidate_better_1084_ir`), `StickySlotTable::acquire_with_eviction_info_respelled_filtered`,
   and `serve_qwen4.rs` wiring were authored completely from scratch for LeanSonic; zero external
   code was copied.
+
+## Active Published Checkpoint vs Shorter IdleCached Checkpoint Comparison (`#1085`)
+
+- **Clean-room inspiration:** *Basalt* (`jesdga95/basalt`, PR `#1725`, `MIT License`), *Strata*
+  (`Niko1221/Strata`, PR `#9153`, `MIT License`), *HiState* (`arXiv:2610.41508`), and *Marconi*
+  (`arXiv:2411.19379`) — comparing an existing shorter idle checkpoint against a longer already-
+  published checkpoint on another slot before restoring, separating KV sharing range from recurrent
+  state acquisition cost while keeping LeanSonic's `#1032` `0-ULP` boundary contract. LeanSonic's
+  Lean 4 proofs (`spec/LeanSonic/Proofs/HadamardKvStickySlot/ActiveVsIdleCkpt1085.lean`, 5 formal
+  theorems + `should_prefer_active_ckpt_over_idle_1085_ir`), Free-only destination clone wiring in
+  `sticky_slot.rs` and `serve_qwen4.rs` were authored completely from scratch for LeanSonic; zero
+  external code was copied.

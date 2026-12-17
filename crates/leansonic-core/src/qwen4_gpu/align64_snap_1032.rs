@@ -387,4 +387,18 @@ impl Qwen4GpuEngine {
             self.launch_pdl(scan_fn, scan_gx, 1, scan_bx, &mut a_scan)
         }
     }
+
+    /// Issue `#1085`: Returns `true` when QSA KV slots use CUDA VMM Copy-on-Write lazy physical
+    /// granules (`LEANSONIC_VMM_COW_KV != 0`), or `false` when all slot KV buffers are statically
+    /// pre-allocated.
+    #[inline]
+    pub fn vmm_cow_enabled(&self) -> bool {
+        self.layers
+            .iter()
+            .any(|l| matches!(&l.attn, AttnLayerGpu::Qsa { k_cache, .. } if k_cache.is_vmm_cow()))
+            || self
+                .extra_slots
+                .iter()
+                .any(|s| s.qsa_k.iter().any(|b| b.is_vmm_cow()))
+    }
 }
