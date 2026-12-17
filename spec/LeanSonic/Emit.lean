@@ -1231,6 +1231,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.gdnCkptAnchor1023Fns ++
         LeanSonic.Proofs.gdnCkptAnchor1057Fns ++
         LeanSonic.Proofs.qwen4PrefixZeroUlp1032Fns ++
+        LeanSonic.Proofs.singleFlightAligned1058Fns ++
         LeanSonic.Proofs.PtxKernelSafety.launchContract1029Fns ++
         LeanSonic.Proofs.engramSsdLowRustIrR2Fns ++
         LeanSonic.Proofs.BasinKv.basinKvLowRustIrR2Fns ++

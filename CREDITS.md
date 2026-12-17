@@ -1291,3 +1291,16 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   `nvme_pre_read_respell_eff_len_boundary_1059`) in
   `spec/LeanSonic/Proofs/HadamardKvStickySlot/DiskEvictAndPrefixReuse.lean` were authored
   completely from scratch for LeanSonic; zero external code was copied.
+
+## Cold Single-Flight `0-ULP` Aligned Shared Prefix Boundary Selection (`#1058`)
+
+- **Clean-room inspiration:** *Basalt* (`jesdga95/basalt`, PR `#2553`, `MIT License`, in-flight
+  waiting guard), *vLLM* (`PR #72969` & `PR #74486`, `Apache-2.0 License`, `64`-aligned intermediate
+  chunk boundary selection), *SGLang* (`PR #51944`, `Apache-2.0 License`, pre-divergence split
+  position), and *Marconi* (`arXiv:2411.19379`, hybrid recurrent state checkpoint cost). LeanSonic's
+  `O(1)` 4-probe globally optimal selector (`selectSingleFlightSharedPosPair1058`,
+  `select_single_flight_shared_pos_pair_1058_ir`, and 5 formal soundness/optimality/LowRustIR
+  theorems in `spec/LeanSonic/Proofs/HadamardKvStickySlot/SingleFlightAligned1058.lean`), multi-follower
+  group selector (`select_single_flight_shared_pos_group_1058` in `crates/leansonic-core/src/sticky_slot.rs`),
+  and scheduler admission/revalidation wiring in `crates/leansonic-cli/src/serve_qwen4.rs` were
+  authored completely from scratch for LeanSonic; zero external code was copied.

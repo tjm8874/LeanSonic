@@ -285,6 +285,92 @@ pub fn should_coalesce_cold_follower(
         && leader_lcp < prompt_len
 }
 
+/// Issue `#1058`: Selects the largest `0-ULP`-valid `64`-aligned single-flight shared prefix
+/// boundary `K` (`512 <= K <= upper_h`, `K % 64 == 0`, `K < len` for leader + every follower)
+/// passing Lean 4 `#1032` (`can_reuse_qwen4_prefix_zero_ulp_1032_ir`) for `leader_len` and EVERY
+/// length in `follower_lens` under `(max_b, is_exact_fp32)`, or `0` if none exists.
+///
+/// For a single follower (`follower_lens.len() == 1`), delegates directly to the Lean 4 `LowRustIR`
+/// provably-optimal `O(1)` 4-probe selector `select_single_flight_shared_pos_pair_1058_ir`.
+/// For multi-follower groups (`>= 2`), descends from `(upper_h / 64) * 64` (jumping straight to
+/// `(upper_h / max_b) * max_b` if any member has `last_chunk(len, max_b) < 32`), checking
+/// `can_reuse_qwen4_prefix_zero_ulp_1032_ir` on every participant.
+pub fn select_single_flight_shared_pos_group_1058(
+    leader_len: usize,
+    follower_lens: &[usize],
+    upper_h: usize,
+    max_b: usize,
+    is_exact_fp32: bool,
+) -> usize {
+    if !is_exact_fp32
+        || follower_lens.is_empty()
+        || max_b < 64
+        || !max_b.is_multiple_of(64)
+        || leader_len <= COLD_PREFIX_SHARE_MIN_TOKENS
+    {
+        return 0;
+    }
+    if follower_lens.len() == 1 {
+        return crate::generated_low_ir::select_single_flight_shared_pos_pair_1058_ir(
+            leader_len as u64,
+            follower_lens[0] as u64,
+            upper_h as u64,
+            max_b as u64,
+            is_exact_fp32,
+        ) as usize;
+    }
+    let mut h = upper_h.min(leader_len.saturating_sub(1));
+    for &fl in follower_lens {
+        if fl <= COLD_PREFIX_SHARE_MIN_TOKENS {
+            return 0;
+        }
+        h = h.min(fl.saturating_sub(1));
+    }
+    if h < COLD_PREFIX_SHARE_MIN_TOKENS {
+        return 0;
+    }
+    let mb = max_b as u64;
+    let all_ok = |k: usize| -> bool {
+        if k < COLD_PREFIX_SHARE_MIN_TOKENS {
+            return false;
+        }
+        let ku = k as u64;
+        if !crate::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+            leader_len as u64,
+            ku,
+            mb,
+            true,
+            false,
+        ) {
+            return false;
+        }
+        follower_lens.iter().all(|&fl| {
+            crate::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                fl as u64, ku, mb, true, false,
+            )
+        })
+    };
+    let last_chunk_lt32 = |len: usize| -> bool {
+        let rem = len % max_b;
+        rem != 0 && rem < 32
+    };
+    if last_chunk_lt32(leader_len) || follower_lens.iter().any(|&fl| last_chunk_lt32(fl)) {
+        let km = (h / max_b) * max_b;
+        return if all_ok(km) { km } else { 0 };
+    }
+    let mut k = (h / 64) * 64;
+    while k >= COLD_PREFIX_SHARE_MIN_TOKENS {
+        if all_ok(k) {
+            return k;
+        }
+        if k < 64 {
+            break;
+        }
+        k -= 64;
+    }
+    0
+}
+
 /// Published immutable prefix metadata for an `Active` slot whose `[0..immutable_prefix_len)`
 /// QSA KV pages and checkpoint are strictly read-only while the slot decodes (`#829`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -791,6 +877,18 @@ impl StickySlotTable {
         prompt: &[u32],
         store: &GdnPromptEndStore,
     ) -> Option<(usize, usize)> {
+        self.find_active_checkpoint_source_filtered(prompt, store, |_, _| true)
+    }
+
+    /// Issue `#1058`: Filtered variant of [`Self::find_active_checkpoint_source`] that evaluates
+    /// `allow_ckpt(pos, mode)` before accepting a candidate active checkpoint, ensuring both
+    /// pre-wait admission peeks and clone-time lookup skip non-`0-ULP` checkpoints cleanly.
+    pub fn find_active_checkpoint_source_filtered(
+        &self,
+        prompt: &[u32],
+        store: &GdnPromptEndStore,
+        allow_ckpt: impl Fn(usize, GdnRestQuantMode) -> bool,
+    ) -> Option<(usize, usize)> {
         if prompt.len() <= 1 {
             return None;
         }
@@ -811,7 +909,9 @@ impl StickySlotTable {
             if lcp == 0 {
                 continue;
             }
-            if let Some(pos) = store.peek_longest_pos_for_slot(id, prompt, lcp) {
+            if let Some(pos) =
+                store.peek_longest_pos_for_slot_filtered(id, prompt, lcp, &allow_ckpt)
+            {
                 if pos <= imm && best.is_none_or(|(_, best_pos)| pos > best_pos) {
                     best = Some((id, pos));
                 }
@@ -919,6 +1019,17 @@ impl StickySlotTable {
         prompt: &[u32],
         store: &GdnPromptEndStore,
     ) -> usize {
+        self.peek_idle_checkpoint_reuse_len_filtered(prompt, store, |_, _| true)
+    }
+
+    /// Issue `#1058`: Filtered variant of [`Self::peek_idle_checkpoint_reuse_len`] checking
+    /// `allow_ckpt(pos, mode)` so unqualified checkpoints never mask single-flight coalescing.
+    pub fn peek_idle_checkpoint_reuse_len_filtered(
+        &self,
+        prompt: &[u32],
+        store: &GdnPromptEndStore,
+        allow_ckpt: impl Fn(usize, GdnRestQuantMode) -> bool,
+    ) -> usize {
         if prompt.len() <= 1 {
             return 0;
         }
@@ -928,7 +1039,9 @@ impl StickySlotTable {
             if let StickySlotState::IdleCached { tokens, .. } = st {
                 let lcp = Self::common_prefix_len(tokens, prompt).min(max_strict);
                 if lcp > best {
-                    if let Some(pos) = store.peek_longest_pos_for_slot(id, prompt, lcp) {
+                    if let Some(pos) =
+                        store.peek_longest_pos_for_slot_filtered(id, prompt, lcp, &allow_ckpt)
+                    {
                         best = best.max(pos);
                     }
                 }
@@ -1399,6 +1512,130 @@ mod tests {
         tbl.release_cached(0, p0);
         assert_eq!(tbl.active_immutable_prefix_len(0), 0);
         assert_eq!(tbl.find_active_checkpoint_source(&p1, &store), None);
+    }
+
+    #[test]
+    fn red_green_1058_single_flight_aligned_pos_matches_oracle_all_25600_cases() {
+        use crate::generated_low_ir::{
+            can_reuse_qwen4_prefix_zero_ulp_1032_ir, select_single_flight_shared_pos_pair_1058_ir,
+        };
+
+        // Concrete C=8 identical 32,768 case from #1058: H=32,767 fails #1032, K=32,704 passes!
+        assert!(!can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+            32_768, 32_767, 4096, true, false
+        ));
+        assert_eq!(
+            select_single_flight_shared_pos_pair_1058_ir(32_768, 32_768, 32_768, 4096, true),
+            32_704
+        );
+        assert_eq!(
+            select_single_flight_shared_pos_group_1058(32_768, &[32_768; 7], 32_767, 4096, true),
+            32_704
+        );
+        // Non-FP32 mode returns 0 so followers never stall on an unusable INT8 checkpoint.
+        assert_eq!(
+            select_single_flight_shared_pos_pair_1058_ir(32_768, 32_768, 32_768, 4096, false),
+            0
+        );
+        assert_eq!(
+            select_single_flight_shared_pos_group_1058(32_768, &[32_768; 7], 32_767, 4096, false),
+            0
+        );
+
+        // Exact #1058 25,600-case exhaustive matrix vs ascending brute-force oracle:
+        // L = 32,768..=32,831 (64), suffix_l in 10 values, suffix_f in 10 values, max_b in 4 values.
+        let suffixes = [0usize, 1, 16, 31, 32, 33, 63, 64, 95, 128];
+        let max_bs = [4096usize, 8192, 16384, 32768];
+        let mut raw_h_pass = 0usize;
+        let mut max_mult64_pass = 0usize;
+        let mut ir_pass = 0usize;
+        for l in 32_768usize..=32_831 {
+            for &sl in &suffixes {
+                let leader_len = l + sl;
+                for &sf in &suffixes {
+                    let follower_len = l + sf;
+                    let h = l.min(leader_len - 1).min(follower_len - 1);
+                    let k64 = (h / 64) * 64;
+                    for &mb in &max_bs {
+                        let mbu = mb as u64;
+                        let both = |k: usize| -> bool {
+                            k >= COLD_PREFIX_SHARE_MIN_TOKENS
+                                && can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                                    leader_len as u64,
+                                    k as u64,
+                                    mbu,
+                                    true,
+                                    false,
+                                )
+                                && can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                                    follower_len as u64,
+                                    k as u64,
+                                    mbu,
+                                    true,
+                                    false,
+                                )
+                        };
+                        if both(h) {
+                            raw_h_pass += 1;
+                        }
+                        if both(k64) {
+                            max_mult64_pass += 1;
+                        }
+                        let got_ir = select_single_flight_shared_pos_pair_1058_ir(
+                            leader_len as u64,
+                            follower_len as u64,
+                            l as u64,
+                            mbu,
+                            true,
+                        ) as usize;
+                        // Exhaustive brute-force descending reference over all 64-multiples >= 512:
+                        let mut oracle = 0usize;
+                        let mut cand = k64;
+                        while cand >= COLD_PREFIX_SHARE_MIN_TOKENS {
+                            if both(cand) {
+                                oracle = cand;
+                                break;
+                            }
+                            cand -= 64;
+                        }
+                        assert_eq!(
+                            got_ir, oracle,
+                            "mismatch L={l} leader={leader_len} follower={follower_len} max_b={mb}"
+                        );
+                        if got_ir > 0 {
+                            ir_pass += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(raw_h_pass, 400);
+        assert_eq!(max_mult64_pass, 25_576);
+        assert_eq!(ir_pass, 25_594);
+
+        // Multi-follower shrinking re-checks every existing follower against the smaller K.
+        // Leader=32,800 (rem=32), F1=32,805 (rem=37), F2=32,769 (rem=1 < 32 under max_b=4096!):
+        // F2 forces K to be a multiple of max_b=4096 -> K=28,672 (or 32,768 if upper_h>=32,768).
+        assert_eq!(
+            select_single_flight_shared_pos_group_1058(
+                32_800,
+                &[32_805, 32_769],
+                32_768,
+                4096,
+                true
+            ),
+            32_768
+        );
+        assert_eq!(
+            select_single_flight_shared_pos_group_1058(
+                32_800,
+                &[32_805, 32_769],
+                32_760,
+                4096,
+                true
+            ),
+            28_672
+        );
     }
 
     #[test]
@@ -2943,6 +3180,14 @@ impl GdnPromptEndStore {
     #[inline]
     pub fn max_entries(&self) -> usize {
         self.max_entries
+    }
+
+    /// Total host heap bytes currently retained across all stored checkpoints (`#1058`).
+    #[inline]
+    pub fn total_allocated_bytes(&self) -> usize {
+        self.entries
+            .iter()
+            .fold(0usize, |acc, e| acc.saturating_add(e.allocated_bytes()))
     }
 
     /// Purges all checkpoints bound to `slot_id` (Track 3 orphan landmark prevention, `#668`).

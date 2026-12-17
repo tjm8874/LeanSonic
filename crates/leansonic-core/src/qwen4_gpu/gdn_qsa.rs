@@ -1693,7 +1693,10 @@ impl Qwen4GpuEngine {
                             DenseWeight::Bf16(_) => -1i32,
                         }
                     };
-                    let nvfp4_ragged_use_tc = rw.plan.slot_meta.iter().all(|sm| sm.len >= 512);
+                    // Issue #1058 + #1032: Align NVFP4 QSA TC prefill threshold (`>= 32`) with
+                    // single-slot `gdn_qsa.rs` and Lean 4 `#1032` (`qwen4WyPrefillMinBatch1032 = 32`)
+                    // so `32..511`-token cached/single-flight suffixes match cold solo at `0-ULP`.
+                    let nvfp4_ragged_use_tc = rw.plan.slot_meta.iter().all(|sm| sm.len >= 32);
                     let (can_fuse_o_q, oq_base, osc_base) = if is_bf16_o {
                         (false, 0, 0)
                     } else {
@@ -2452,8 +2455,7 @@ impl Qwen4GpuEngine {
                             .pf_scratch
                             .as_ref()
                             .filter(|pf_ref| {
-                                (self.kv_mode != 2 || b >= 512)
-                                    && o_qfmt >= 0
+                                o_qfmt >= 0
                                     && b >= 32
                                     && b * 4096 <= pf_ref.flist_xq.byte_len
                                     && b * 32 * 4 <= pf_ref.flist_xsc.byte_len
@@ -2466,9 +2468,7 @@ impl Qwen4GpuEngine {
                             .and_then(|nv| nv.attn_out.as_ref());
                         let use_o_nv = pf_o_nv.is_some()
                             && self.pf_scratch.as_ref().is_some_and(|pf_ref| {
-                                (self.kv_mode != 2 || b >= 512)
-                                    && b >= 32
-                                    && b * 4096 * 2 <= pf_ref.x_bf16.byte_len
+                                b >= 32 && b * 4096 * 2 <= pf_ref.x_bf16.byte_len
                             });
                         if can_fuse_o_q || use_o_nv {
                             let mut ao_null: CUdeviceptr = 0;
