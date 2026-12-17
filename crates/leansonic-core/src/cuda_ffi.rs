@@ -1593,18 +1593,26 @@ impl DeviceBuf {
         self.copy_from_host_at(0, src)
     }
 
+    /// Issue `#1092`: Panic-free, overflow-free Host⇄Device DMA address and bounds check backed
+    /// by Lean 4 SSOT `generated_low_ir::validate_device_copy_range`.
+    #[inline]
+    pub fn checked_dma_ptr(
+        &self,
+        offset: usize,
+        copy_bytes: usize,
+        op: &str,
+    ) -> Result<CUdeviceptr, String> {
+        validate_device_copy_range_checked(self.ptr, self.byte_len, offset, copy_bytes, op)
+    }
+
     pub fn copy_from_host_at(&self, offset: usize, src: &[u8]) -> Result<(), String> {
-        assert!(offset.saturating_add(src.len()) <= self.byte_len);
+        let dst_ptr = self.checked_dma_ptr(offset, src.len(), "DeviceBuf::copy_from_host_at")?;
         if src.is_empty() {
             return Ok(());
         }
         unsafe {
             check_cu(
-                (self.ctx.api.cuMemcpyHtoD_v2)(
-                    self.ptr + (offset as u64),
-                    src.as_ptr().cast(),
-                    src.len(),
-                ),
+                (self.ctx.api.cuMemcpyHtoD_v2)(dst_ptr, src.as_ptr().cast(), src.len()),
                 "cuMemcpyHtoD_v2",
             )
         }
@@ -1627,24 +1635,58 @@ impl DeviceBuf {
 
     pub fn copy_to_host_f32(&self, dst: &mut [f32]) -> Result<(), String> {
         let bytes = core::mem::size_of_val(dst);
-        assert!(bytes <= self.byte_len);
+        let src_ptr = self.checked_dma_ptr(0, bytes, "DeviceBuf::copy_to_host_f32")?;
+        if bytes == 0 {
+            return Ok(());
+        }
         unsafe {
             check_cu(
-                (self.ctx.api.cuMemcpyDtoH_v2)(dst.as_mut_ptr().cast(), self.ptr, bytes),
+                (self.ctx.api.cuMemcpyDtoH_v2)(dst.as_mut_ptr().cast(), src_ptr, bytes),
                 "cuMemcpyDtoH_v2",
             )
         }
     }
 
     pub fn copy_to_host_bytes(&self, dst: &mut [u8]) -> Result<(), String> {
-        assert!(dst.len() <= self.byte_len);
+        let src_ptr = self.checked_dma_ptr(0, dst.len(), "DeviceBuf::copy_to_host_bytes")?;
+        if dst.is_empty() {
+            return Ok(());
+        }
         unsafe {
             check_cu(
-                (self.ctx.api.cuMemcpyDtoH_v2)(dst.as_mut_ptr().cast(), self.ptr, dst.len()),
+                (self.ctx.api.cuMemcpyDtoH_v2)(dst.as_mut_ptr().cast(), src_ptr, dst.len()),
                 "cuMemcpyDtoH_v2",
             )
         }
     }
+}
+
+/// Issue `#1092`: Pure, panic-free Host⇄Device DMA range validator backed by Lean 4 SSOT
+/// `PtxOutputTileDma1092.lean::validateDeviceCopyRange` ->
+/// `generated_low_ir::validate_device_copy_range`. Returns `Ok(base_ptr + offset_bytes)` iff
+/// `offset + copy <= buf_byte_len` and `base_ptr + offset + copy <= u64::MAX`.
+#[inline]
+pub fn validate_device_copy_range_checked(
+    base_ptr: CUdeviceptr,
+    buf_byte_len: usize,
+    offset_bytes: usize,
+    copy_bytes: usize,
+    op: &str,
+) -> Result<CUdeviceptr, String> {
+    let ok = crate::generated_low_ir::validate_device_copy_range(
+        base_ptr,
+        buf_byte_len as u64,
+        offset_bytes as u64,
+        copy_bytes as u64,
+    );
+    if !ok {
+        return Err(format!(
+            "{op} DMA range rejected (base_ptr=0x{base_ptr:x}, buf_byte_len={buf_byte_len}, offset_bytes={offset_bytes}, copy_bytes={copy_bytes})"
+        ));
+    }
+    base_ptr.checked_add(offset_bytes as u64).ok_or_else(|| {
+        format!("{op} DMA pointer overflow (base_ptr=0x{base_ptr:x}, offset_bytes={offset_bytes})")
+    })
 }
 
 impl Drop for DeviceBuf {
@@ -2747,6 +2789,36 @@ impl CudaLaunchContract {
             ))
         }
     }
+
+    /// Issue `#1092`: Fail-closed inter-CTA output-tile disjointness & bounds verification
+    /// backed by Lean 4 SSOT `generated_low_ir::validate_output_tile_partition`.
+    /// Verifies both the base launch contract and that `grid_x` output tiles of size `tile_elems`
+    /// with step `stride_elems` never revisit/overlap any output block or wrap `u64`.
+    #[inline]
+    pub fn verify_output_tile_partition(
+        &self,
+        tag: &str,
+        tile_elems: u64,
+        total_elems: u64,
+        stride_elems: u64,
+        allow_guarded_tail: bool,
+    ) -> Result<(), String> {
+        self.verify(tag)?;
+        if crate::generated_low_ir::validate_output_tile_partition(
+            self.grid_x as u64,
+            tile_elems,
+            total_elems,
+            stride_elems,
+            allow_guarded_tail,
+        ) {
+            Ok(())
+        } else {
+            Err(format!(
+                "CUDA OutputTilePartition rejected ({tag}): grid_tiles={}, tile_elems={tile_elems}, total_elems={total_elems}, stride_elems={stride_elems}, allow_guarded_tail={allow_guarded_tail}",
+                self.grid_x
+            ))
+        }
+    }
 }
 
 /// Programmatic dependent launch (`PDL`) gated by Lean 4 [`CudaLaunchContract`] (`#1029`).
@@ -3756,5 +3828,101 @@ mod context_tests {
         assert!(boundary_cases[15].verify("wrap_test").is_err());
         assert!(boundary_cases[12].verify("no_optin_smem").is_err());
         assert!(boundary_cases[14].verify("bar_sync_deadlock").is_err());
+    }
+
+    #[test]
+    fn red_green_1092_output_tile_partition_and_panic_free_dma_range_contracts() {
+        use crate::generated_low_ir::{validate_device_copy_range, validate_output_tile_partition};
+
+        // 1. Exact u128 oracle parity for `validate_output_tile_partition` (no output-block revisit).
+        let tile_oracle = |grid: u64, tile: u64, total: u64, stride: u64, tail: bool| -> bool {
+            if grid == 0 || tile == 0 || stride < tile || total == 0 {
+                return false;
+            }
+            let last_start = (grid as u128 - 1) * (stride as u128);
+            let last_end = last_start + (tile as u128);
+            if last_end > u64::MAX as u128 {
+                return false;
+            }
+            if tail {
+                last_start < (total as u128)
+            } else {
+                last_end <= (total as u128)
+            }
+        };
+
+        let tile_cases: [(u64, u64, u64, u64, bool); 12] = [
+            // Clean tight & strided & guarded-tail partitions:
+            (4, 64, 256, 64, false),
+            (4, 64, 512, 128, false),
+            (4, 64, 255, 64, true),
+            (1, 1, 1, 1, false),
+            // Rejections:
+            (4, 64, 512, 63, false), // 1-elem adjacent tile overlap!
+            (4, 64, 512, 63, true),  // 1-elem overlap even with tail guard
+            (4, 64, 255, 64, false), // strict-mode tail OOB by 1 elem
+            (5, 64, 256, 64, true),  // empty 5th tile starts at total=256
+            (0, 64, 256, 64, false), // zero grid
+            (4, 0, 256, 64, false),  // zero tile
+            ((1u64 << 32) + 1, 64, u64::MAX, 1u64 << 32, true), // u64::MAX mul wrap!
+            (2, u64::MAX, u64::MAX, u64::MAX, true), // u64::MAX end wrap!
+        ];
+        for (idx, &(g, t, tot, s, tail)) in tile_cases.iter().enumerate() {
+            let want = tile_oracle(g, t, tot, s, tail);
+            assert_eq!(
+                validate_output_tile_partition(g, t, tot, s, tail),
+                want,
+                "tile case {idx}: ({g}, {t}, {tot}, {s}, {tail})"
+            );
+        }
+
+        // CudaLaunchContract::verify_output_tile_partition wiring:
+        let base = CudaLaunchContract::new((4, 1, 1), 128, 0, 0, false, 0);
+        assert!(base
+            .verify_output_tile_partition("clean_tight", 64, 256, 64, false)
+            .is_ok());
+        assert!(base
+            .verify_output_tile_partition("overlap_1elem", 64, 512, 63, false)
+            .is_err());
+        assert!(base
+            .verify_output_tile_partition("tail_oob_strict", 64, 255, 64, false)
+            .is_err());
+        assert!(base
+            .verify_output_tile_partition("tail_ok_guarded", 64, 255, 64, true)
+            .is_ok());
+
+        // 2. Exact u128 oracle parity & panic-freedom for `validate_device_copy_range_checked`.
+        let dma_oracle = |base: u64, buf: u64, off: u64, copy: u64| -> bool {
+            let off_u = off as u128;
+            let copy_u = copy as u128;
+            let base_u = base as u128;
+            off_u + copy_u <= (buf as u128) && base_u + off_u + copy_u <= (u64::MAX as u128)
+        };
+        let dma_cases: [(u64, usize, usize, usize); 10] = [
+            (0x1000, 1024, 0, 1024),
+            (0x1000, 1024, 512, 512),
+            (0x1000, 1024, 1024, 0),
+            (0x1000, 0, 0, 0),
+            // Rejections (MUST return Err without panicking!):
+            (0x1000, 1024, 0, 1025),             // 1-byte DMA overflow
+            (0x1000, 1024, 1024, 1),             // offset == len, copy == 1
+            (0x1000, 1024, usize::MAX, 1),       // offset + copy usize/u64 wrap
+            (0x1000, usize::MAX, usize::MAX, 1), // buf == usize::MAX wrap
+            (u64::MAX - 8, 1024, 16, 1),         // base_ptr + offset u64 wrap
+            (u64::MAX - 8, 1024, 4, 8),          // base_ptr + offset + copy u64 wrap
+        ];
+        for (idx, &(ptr, buf_len, off, copy)) in dma_cases.iter().enumerate() {
+            let want = dma_oracle(ptr, buf_len as u64, off as u64, copy as u64);
+            assert_eq!(
+                validate_device_copy_range(ptr, buf_len as u64, off as u64, copy as u64),
+                want,
+                "dma IR case {idx}"
+            );
+            let res = validate_device_copy_range_checked(ptr, buf_len, off, copy, "unit_1092");
+            assert_eq!(res.is_ok(), want, "dma checked case {idx}: {res:?}");
+            if want {
+                assert_eq!(res.unwrap(), ptr + off as u64);
+            }
+        }
     }
 }

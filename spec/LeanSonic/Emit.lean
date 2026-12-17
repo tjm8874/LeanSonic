@@ -1389,6 +1389,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.EpisodicRecall1083.episodicRecall1083Fns ++
         LeanSonic.Proofs.SaltReleaseGuard1093.saltReleaseGuard1093Fns ++
         LeanSonic.Proofs.PtxKernelSafety.launchContract1029Fns ++
+        LeanSonic.Proofs.PtxOutputTileDma1092.ptxOutputTileDma1092Fns ++
         LeanSonic.Proofs.engramSsdLowRustIrR2Fns ++
         LeanSonic.Proofs.BasinKv.basinKvLowRustIrR2Fns ++
         LeanSonic.Proofs.specRound2GuardLowRustIrFns))

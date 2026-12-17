@@ -71,6 +71,13 @@ RE_PTX_CP_ASYNC_SYM = re.compile(
 RE_PTX_PHASE_BARRIER = re.compile(r'\b(?:bar\.sync|barrier\.sync|mbarrier\.try_wait)\b')
 RE_PTX_MAP_WRITER_TAG = re.compile(r'//\s*@map_writer\s*=\s*([A-Za-z0-9_]+)')
 RE_PTX_STAGE_HINT = re.compile(r'//\s*@ptx_stages\s*=\s*(\d+)')
+RE_PTX_OUTPUT_TILE_PARTITION = re.compile(
+    r'//\s*@output_tile_partition\s+grid\s*=\s*(\d+)\s+tile\s*=\s*(\d+)\s+'
+    r'total\s*=\s*(\d+)\s+stride\s*=\s*(\d+)(?:\s+tail\s*=\s*(true|false))?'
+)
+RE_PTX_ST_GLOBAL = re.compile(r'\bst(?:\.[a-z0-9]+)*\.global\b')
+RE_PTX_CTAID = re.compile(r'%ctaid\.[xyz]\b')
+U64_MAX = (1 << 64) - 1
 RE_STAGE_ARRAY = re.compile(r'uint4\s+s[A-Za-z0-9_]*\[(\d+)\]')
 
 PTX_SCALAR_BYTES = {
@@ -500,7 +507,94 @@ def audit_ptx_text(label: str, raw_src: str) -> list[str]:
         # 6. Barrier-phase SMEM write non-conflict (MAP) check (#951)
         violations.extend(audit_ptx_barrier_phase_writes(loc, raw_body, shared_sizes))
 
+        # 7. Inter-CTA output-tile partition disjointness & %ctaid derivation check (#1092)
+        for m in RE_PTX_OUTPUT_TILE_PARTITION.finditer(raw_body):
+            grid_tiles = int(m.group(1))
+            tile_elems = int(m.group(2))
+            total_elems = int(m.group(3))
+            stride_elems = int(m.group(4))
+            allow_tail = m.group(5) == "true"
+            violations.extend(
+                validate_ptx_output_tile_partition(
+                    loc, grid_tiles, tile_elems, total_elems, stride_elems, allow_tail
+                )
+            )
+            if grid_tiles > 1 and RE_PTX_ST_GLOBAL.search(body) and not RE_PTX_CTAID.search(body):
+                violations.append(
+                    f"{loc}: multi-CTA st.global output-block revisit hazard: "
+                    f"@output_tile_partition grid={grid_tiles} issues st.global without %ctaid.[xyz] block-index derivation"
+                )
+
     return violations
+
+
+def validate_ptx_output_tile_partition(
+    loc: str,
+    grid_tiles: int,
+    tile_elems: int,
+    total_elems: int,
+    stride_elems: int,
+    allow_guarded_tail: bool,
+) -> list[str]:
+    """Mirror of Lean 4 `PtxOutputTileDma1092.lean::validateOutputTilePartition` (#1092)."""
+    errs: list[str] = []
+    if grid_tiles <= 0:
+        errs.append(f"{loc}: output_tile_partition invalid grid_tiles={grid_tiles} (must be > 0)")
+        return errs
+    if tile_elems <= 0:
+        errs.append(f"{loc}: output_tile_partition invalid tile_elems={tile_elems} (must be > 0)")
+        return errs
+    if stride_elems < tile_elems:
+        errs.append(
+            f"{loc}: output_tile_partition overlap (output-block revisit): "
+            f"stride_elems={stride_elems} < tile_elems={tile_elems}"
+        )
+        return errs
+    if total_elems <= 0:
+        errs.append(f"{loc}: output_tile_partition invalid total_elems={total_elems} (must be > 0)")
+        return errs
+    last_tile = grid_tiles - 1
+    if tile_elems > U64_MAX or last_tile > (U64_MAX - tile_elems) // stride_elems:
+        errs.append(
+            f"{loc}: output_tile_partition u64 offset wraparound: "
+            f"({grid_tiles}-1)*{stride_elems}+{tile_elems} > u64::MAX"
+        )
+        return errs
+    if allow_guarded_tail:
+        if last_tile > (total_elems - 1) // stride_elems:
+            errs.append(
+                f"{loc}: output_tile_partition empty tail CTA: "
+                f"({grid_tiles}-1)*{stride_elems} >= total_elems={total_elems}"
+            )
+    else:
+        if tile_elems > total_elems or last_tile > (total_elems - tile_elems) // stride_elems:
+            errs.append(
+                f"{loc}: output_tile_partition strict tail OOB: "
+                f"({grid_tiles}-1)*{stride_elems}+{tile_elems} > total_elems={total_elems}"
+            )
+    return errs
+
+
+def validate_device_copy_range_py(
+    loc: str, base_ptr: int, buf_byte_len: int, offset_bytes: int, copy_bytes: int
+) -> list[str]:
+    """Mirror of Lean 4 `PtxOutputTileDma1092.lean::validateDeviceCopyRange` (#1092)."""
+    if (
+        base_ptr < 0
+        or buf_byte_len < 0
+        or offset_bytes < 0
+        or copy_bytes < 0
+        or offset_bytes > buf_byte_len
+        or copy_bytes > buf_byte_len - offset_bytes
+        or base_ptr > U64_MAX
+        or offset_bytes > U64_MAX - base_ptr
+        or copy_bytes > (U64_MAX - base_ptr) - offset_bytes
+    ):
+        return [
+            f"{loc}: invalid DeviceBuf DMA range (base=0x{base_ptr:x}, buf={buf_byte_len}, "
+            f"off={offset_bytes}, copy={copy_bytes})"
+        ]
+    return []
 
 
 def extract_ptx_launch_metadata(raw_src: str) -> dict[str, dict[str, int]]:
@@ -1152,6 +1246,94 @@ def run_self_test() -> int:
             return 1
 
     print("[PASS] Qwen4 include header bar.sync cross-audit self-test (#1050): clean + 2x CUDA drift + 2x host drift verified.")
+
+    # Issue #1092: Inter-CTA output-tile non-overlap & DeviceBuf DMA range self-test (LePallas/Aegis/Kani)
+    clean_tile_ptx = """
+    .version 8.7
+    .target sm_120a
+    .visible .entry clean_tiled_store() {
+        // @output_tile_partition grid=4 tile=64 total=256 stride=64 tail=false
+        mov.u32 %r0, %ctaid.x;
+        st.global.f32 [%rd0], %f0;
+        ret;
+    }
+    """
+    v_tile_clean = audit_source_text("clean_tile.ptx", clean_tile_ptx)
+    if v_tile_clean:
+        print(f"[FAIL] #1092 clean output_tile_partition PTX rejected: {v_tile_clean}", file=sys.stderr)
+        return 1
+    tile_ptx_mutations = [
+        (
+            "adjacent_tile_1elem_overlap.ptx",
+            """
+            .version 8.7
+            .target sm_120a
+            .visible .entry bad_overlap() {
+                // @output_tile_partition grid=4 tile=64 total=512 stride=63 tail=false
+                mov.u32 %r0, %ctaid.x;
+                st.global.f32 [%rd0], %f0;
+                ret;
+            }
+            """,
+        ),
+        (
+            "u64_wrap_output_tile.ptx",
+            f"""
+            .version 8.7
+            .target sm_120a
+            .visible .entry bad_wrap() {{
+                // @output_tile_partition grid={(1 << 32) + 1} tile=64 total={U64_MAX} stride={1 << 32} tail=true
+                mov.u32 %r0, %ctaid.x;
+                st.global.f32 [%rd0], %f0;
+                ret;
+            }}
+            """,
+        ),
+        (
+            "strict_tail_oob_1elem.ptx",
+            """
+            .version 8.7
+            .target sm_120a
+            .visible .entry bad_tail() {
+                // @output_tile_partition grid=4 tile=64 total=255 stride=64 tail=false
+                mov.u32 %r0, %ctaid.x;
+                st.global.f32 [%rd0], %f0;
+                ret;
+            }
+            """,
+        ),
+        (
+            "missing_ctaid_output_block_revisit.ptx",
+            """
+            .version 8.7
+            .target sm_120a
+            .visible .entry bad_no_ctaid() {
+                // @output_tile_partition grid=4 tile=64 total=256 stride=64 tail=false
+                st.global.f32 [%rd0], %f0;
+                ret;
+            }
+            """,
+        ),
+    ]
+    for name, src in tile_ptx_mutations:
+        if not audit_source_text(name, src):
+            print(f"[FAIL] #1092 output-tile mutation `{name}` was NOT caught!", file=sys.stderr)
+            return 1
+    if validate_device_copy_range_py("clean_dma", 0x1000, 1024, 512, 512):
+        print("[FAIL] #1092 clean DMA range unexpectedly rejected", file=sys.stderr)
+        return 1
+    dma_mutations = [
+        ("dma_1byte_overflow", 0x1000, 1024, 0, 1025),
+        ("dma_u64_offset_wrap", 0x1000, 1024, U64_MAX, 1),
+        ("dma_u64_base_ptr_wrap", U64_MAX - 8, 1024, 16, 1),
+    ]
+    for label, bp, blen, off, cpy in dma_mutations:
+        if not validate_device_copy_range_py(label, bp, blen, off, cpy):
+            print(f"[FAIL] #1092 DMA mutation `{label}` was NOT caught!", file=sys.stderr)
+            return 1
+    print(
+        f"[PASS] Output-tile & DeviceBuf DMA self-test (#1092): 2 clean + {len(tile_ptx_mutations)} PTX tile + {len(dma_mutations)} DMA mutations verified (100% kill rate)."
+    )
     return 0
 
 

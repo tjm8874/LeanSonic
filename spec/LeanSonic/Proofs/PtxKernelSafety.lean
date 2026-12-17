@@ -20,6 +20,7 @@
 -/
 
 import LeanSonic.Core.LowRustIR
+import LeanSonic.Proofs.PtxOutputTileDma1092
 
 namespace LeanSonic.Proofs.PtxKernelSafety
 
