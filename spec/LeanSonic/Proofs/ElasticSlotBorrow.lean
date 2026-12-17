@@ -257,15 +257,16 @@ def irElasticCanReleaseExpr : LeanSonic.Core.LowRustIR.BoolExpr :=
 -- / Decode Shutdown) + Packed LowRustIR Emitter
 -- ============================================================================
 
-/-- Events processed by `BPauseController` (`#1076`). -/
+/-- Events processed by `BPauseController` (`#1076`, `#1086`). -/
 inductive BPauseEvent where
   | request
   | barrier
   | setDecodeInactive
   | setDecodeActive
+  | claimResult
   deriving DecidableEq, Repr
 
-/-- Complete logical state of `BPauseController` (`#1076`). -/
+/-- Complete logical state of `BPauseController` (`#1076`, `#1086`). -/
 structure BPauseMachineState where
   state        : BPauseState
   decodeActive : Bool
@@ -279,33 +280,42 @@ def bpauseStateCode : BPauseState → Nat
   | .pausing  => 1
   | .resizing => 2
 
-/-- Canonical numeric encoding for `BPauseEvent` (`0=Request, 1=Barrier, 2=Inactive, 3=Active`). -/
+/-- Canonical numeric encoding for `BPauseEvent`
+    (`0=Request, 1=Barrier, 2=Inactive, 3=Active, 4=ClaimResult`). -/
 def bpauseEventCode : BPauseEvent → Nat
   | .request           => 0
   | .barrier           => 1
   | .setDecodeInactive => 2
   | .setDecodeActive   => 3
+  | .claimResult       => 4
 
-/-- Single-source `BPauseController` action code (`#1076`):
-    `0=NoOp`, `1=ApplyImmediate`, `2=EnqueueWait`, `3=DrainAndNotify`. -/
-def bpauseActionCode (ev : BPauseEvent) (decodeActive hasPending : Bool) : Nat :=
+/-- Single-source `BPauseController` action code (`#1076`, `#1086`):
+    `0=NoOp`, `1=ApplyImmediate`, `2=EnqueueWait`, `3=DrainAndNotify`,
+    `4=RejectBusy` (in-flight `hasPending || hasResult`), `5=ClaimResult`. -/
+def bpauseActionCode (ev : BPauseEvent) (decodeActive hasPending hasResult : Bool) : Nat :=
   match ev with
-  | .request           => if decodeActive then 2 else 1
+  | .request           => if hasPending || hasResult then 4 else if decodeActive then 2 else 1
   | .barrier           => if hasPending then 3 else 0
   | .setDecodeInactive => if hasPending then 3 else 0
   | .setDecodeActive   => 0
+  | .claimResult       => if hasResult then 5 else 0
 
-/-- Single-source `BPauseController` state transition (`#1076`):
-    On `setDecodeInactive` (`set_decode_active(false)`), drains any pending request immediately
-    (`Pausing -> Resizing -> Running`, `hasPending'=false`, `hasResult'=true`) so no waiter
-    arriving after the last `decode_step_barrier()` can ever deadlock. -/
+/-- Single-source `BPauseController` state transition (`#1076`, `#1086`):
+    - Enforces single in-flight lifecycle from admission (`hasPending=true`) through result claim
+      (`claimResult`: `hasResult: true -> false`). While `hasPending || hasResult`, any concurrent
+      `.request` is rejected with `RejectBusy` (`4`) and leaves the entire state untouched!
+    - On `setDecodeInactive` (`set_decode_active(false)`), drains any pending request immediately
+      (`Pausing -> Resizing -> Running`, `hasPending'=false`, `hasResult'=true`) so no waiter
+      arriving after the last `decode_step_barrier()` can ever deadlock. -/
 def bpauseStep (s : BPauseMachineState) (ev : BPauseEvent) : BPauseMachineState :=
   match ev with
   | .request =>
-    if s.decodeActive then
+    if s.hasPending || s.hasResult then
+      s
+    else if s.decodeActive then
       { state := bpauseNext .running, decodeActive := true, hasPending := true, hasResult := false }
     else
-      { state := bpauseNext (bpauseNext (bpauseNext .running)), decodeActive := false, hasPending := false, hasResult := true }
+      { state := bpauseNext (bpauseNext (bpauseNext .running)), decodeActive := false, hasPending := false, hasResult := false }
   | .barrier =>
     if s.hasPending then
       { state := bpauseNext (bpauseNext .pausing), decodeActive := s.decodeActive, hasPending := false, hasResult := true }
@@ -318,6 +328,11 @@ def bpauseStep (s : BPauseMachineState) (ev : BPauseEvent) : BPauseMachineState 
       { s with decodeActive := false }
   | .setDecodeActive =>
     { s with decodeActive := true }
+  | .claimResult =>
+    if s.hasResult then
+      { s with hasResult := false }
+    else
+      s
 
 /-- Wait-loop predicate (`#1076`): waiter blocks iff `last_result` is still `None`. -/
 def bpauseShouldWait (hasResult : Bool) : Bool := !hasResult
@@ -336,14 +351,16 @@ def bpausePackOutcome (nextState : Nat) (nextActive nextPending nextResult : Boo
       (((if nextResult then 1 else 0) * 2 ^ 12) % m))
     ((action * 2 ^ 16) % m)
 
-/-- Packed `BPauseController` transition specification over numeric state/event codes (`#1076`). -/
+/-- Packed `BPauseController` transition specification over numeric state/event codes (`#1076`, `#1086`). -/
 def bpauseStepPackedSpec
     (stateCode : Nat) (decodeActive hasPending hasResult : Bool) (eventCode : Nat) : Nat :=
   if eventCode == 0 then
-    if decodeActive then
+    if hasPending || hasResult then
+      bpausePackOutcome stateCode decodeActive hasPending hasResult 4
+    else if decodeActive then
       bpausePackOutcome 1 true true false 2
     else
-      bpausePackOutcome 0 false false true 1
+      bpausePackOutcome 0 false false false 1
   else if eventCode == 1 then
     if hasPending then
       bpausePackOutcome 0 decodeActive false true 3
@@ -356,13 +373,19 @@ def bpauseStepPackedSpec
       bpausePackOutcome stateCode false false hasResult 0
   else if eventCode == 3 then
     bpausePackOutcome stateCode true hasPending hasResult 0
+  else if eventCode == 4 then
+    if hasResult then
+      bpausePackOutcome stateCode decodeActive hasPending false 5
+    else
+      bpausePackOutcome stateCode decodeActive hasPending false 0
   else
     bpausePackOutcome stateCode decodeActive hasPending hasResult 0
 
 def irBPauseStepPackedExpr : LeanSonic.Core.LowRustIR.U64Expr :=
+  let busy : LeanSonic.Core.LowRustIR.BoolExpr := .or (.var "has_pending") (.var "has_result")
   .letU64 "ns"
     (.ite (.eq (.var "event_code") (.lit 0))
-      (.ite (.var "decode_active") (.lit 1) (.lit 0))
+      (.ite busy (.var "state_code") (.ite (.var "decode_active") (.lit 1) (.lit 0)))
       (.ite (.or (.eq (.var "event_code") (.lit 1)) (.eq (.var "event_code") (.lit 2)))
         (.ite (.var "has_pending") (.lit 0) (.var "state_code"))
         (.var "state_code")))
@@ -374,22 +397,27 @@ def irBPauseStepPackedExpr : LeanSonic.Core.LowRustIR.U64Expr :=
           (.ite (.var "decode_active") (.lit 1) (.lit 0))))
       (.letU64 "np"
         (.ite (.eq (.var "event_code") (.lit 0))
-          (.ite (.var "decode_active") (.lit 1) (.lit 0))
+          (.ite busy (.ite (.var "has_pending") (.lit 1) (.lit 0))
+            (.ite (.var "decode_active") (.lit 1) (.lit 0)))
           (.ite (.or (.eq (.var "event_code") (.lit 1)) (.eq (.var "event_code") (.lit 2)))
             (.lit 0)
             (.ite (.var "has_pending") (.lit 1) (.lit 0))))
         (.letU64 "nr"
           (.ite (.eq (.var "event_code") (.lit 0))
-            (.ite (.var "decode_active") (.lit 0) (.lit 1))
+            (.ite busy (.ite (.var "has_result") (.lit 1) (.lit 0)) (.lit 0))
             (.ite (.or (.eq (.var "event_code") (.lit 1)) (.eq (.var "event_code") (.lit 2)))
               (.ite (.var "has_pending") (.lit 1) (.ite (.var "has_result") (.lit 1) (.lit 0)))
-              (.ite (.var "has_result") (.lit 1) (.lit 0))))
+              (.ite (.eq (.var "event_code") (.lit 4))
+                (.lit 0)
+                (.ite (.var "has_result") (.lit 1) (.lit 0)))))
           (.letU64 "act"
             (.ite (.eq (.var "event_code") (.lit 0))
-              (.ite (.var "decode_active") (.lit 2) (.lit 1))
+              (.ite busy (.lit 4) (.ite (.var "decode_active") (.lit 2) (.lit 1)))
               (.ite (.or (.eq (.var "event_code") (.lit 1)) (.eq (.var "event_code") (.lit 2)))
                 (.ite (.var "has_pending") (.lit 3) (.lit 0))
-                (.lit 0)))
+                (.ite (.eq (.var "event_code") (.lit 4))
+                  (.ite (.var "has_result") (.lit 5) (.lit 0))
+                  (.lit 0))))
             (.bitOr
               (.bitOr
                 (.bitOr
@@ -595,17 +623,17 @@ theorem bpause_shutdown_drains_pending_exactly_once_1076 :
       { state := .pausing, decodeActive := true, hasPending := true, hasResult := false }
     let s1 := bpauseStep s0 .setDecodeInactive
     s1 = { state := .running, decodeActive := false, hasPending := false, hasResult := true } ∧
-    bpauseActionCode .setDecodeInactive s0.decodeActive s0.hasPending = 3 ∧
+    bpauseActionCode .setDecodeInactive s0.decodeActive s0.hasPending s0.hasResult = 3 ∧
     bpauseShouldWait s1.hasResult = false ∧
     bpauseStep s1 .barrier = s1 ∧
     bpauseStep s1 .setDecodeInactive = s1 ∧
-    bpauseActionCode .barrier s1.decodeActive s1.hasPending = 0 ∧
-    bpauseActionCode .setDecodeInactive s1.decodeActive s1.hasPending = 0 := by
+    bpauseActionCode .barrier s1.decodeActive s1.hasPending s1.hasResult = 0 ∧
+    bpauseActionCode .setDecodeInactive s1.decodeActive s1.hasPending s1.hasResult = 0 := by
   decide
 
-/-- Issue `#1076`: Post-shutdown requests (`decodeActive = false`) and active request+barrier
-    cycles both complete deterministically with `state = running`, `hasPending = false`,
-    `hasResult = true` and `bpauseShouldWait = false`. -/
+/-- Issue `#1076` / `#1086`: Post-shutdown requests (`decodeActive = false`, idle) apply
+    immediately without leaving unclaimed results, and active request -> barrier -> claimResult
+    completes cleanly and reopens admission for the next sequential request. -/
 theorem bpause_post_shutdown_and_barrier_complete_1076 :
     let idle : BPauseMachineState :=
       { state := .running, decodeActive := false, hasPending := false, hasResult := false }
@@ -614,15 +642,32 @@ theorem bpause_post_shutdown_and_barrier_complete_1076 :
       { state := .running, decodeActive := true, hasPending := false, hasResult := false }
     let pending := bpauseStep active .request
     let afterBarrier := bpauseStep pending .barrier
-    afterIdle = { state := .running, decodeActive := false, hasPending := false, hasResult := true } ∧
-    bpauseActionCode .request idle.decodeActive idle.hasPending = 1 ∧
+    let afterClaim := bpauseStep afterBarrier .claimResult
+    afterIdle = { state := .running, decodeActive := false, hasPending := false, hasResult := false } ∧
+    bpauseActionCode .request idle.decodeActive idle.hasPending idle.hasResult = 1 ∧
     pending = { state := .pausing, decodeActive := true, hasPending := true, hasResult := false } ∧
     bpauseShouldWait pending.hasResult = true ∧
     afterBarrier = { state := .running, decodeActive := true, hasPending := false, hasResult := true } ∧
-    bpauseShouldWait afterBarrier.hasResult = false := by
+    bpauseShouldWait afterBarrier.hasResult = false ∧
+    afterClaim = { state := .running, decodeActive := true, hasPending := false, hasResult := false } ∧
+    bpauseActionCode .claimResult afterBarrier.decodeActive afterBarrier.hasPending afterBarrier.hasResult = 5 := by
   decide
 
-/-- Universal LowRustIR equivalence for `bpause_step_packed_ir` (`#1076`). -/
+/-- Issue `#1086`: Single in-flight request exclusivity — whenever a request is either pending
+    (`hasPending = true`) OR completed-but-unclaimed (`hasResult = true`), any overlapping
+    `.request` is explicitly rejected (`action = 4 = RejectBusy`) and leaves the entire
+    `BPauseMachineState` completely unchanged (zero result swap, zero lost wakeup). -/
+theorem bpause_concurrent_request_rejected_while_pending_or_unclaimed_1086
+    (st : BPauseState) (decodeActive hasPending hasResult : Bool)
+    (hBusy : hasPending = true ∨ hasResult = true) :
+    let s : BPauseMachineState :=
+      { state := st, decodeActive := decodeActive, hasPending := hasPending, hasResult := hasResult }
+    bpauseStep s .request = s ∧
+    bpauseActionCode .request decodeActive hasPending hasResult = 4 := by
+  cases st <;> cases decodeActive <;> cases hasPending <;> cases hasResult <;>
+    simp [bpauseStep, bpauseActionCode] at hBusy ⊢
+
+/-- Universal LowRustIR equivalence for `bpause_step_packed_ir` (`#1076`, `#1086`). -/
 theorem ir_bpause_step_packed_exact_1076
     (stateCode : Nat) (decodeActive hasPending hasResult : Bool) (eventCode : Nat) :
     let env : LeanSonic.Core.LowRustIR.Env :=
@@ -641,12 +686,14 @@ theorem ir_bpause_step_packed_exact_1076
   have hL1 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 1 = 1 := by decide
   have hL2 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 2 = 2 := by decide
   have hL3 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 3 = 3 := by decide
+  have hL4 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 4 = 4 := by decide
+  have hL5 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 5 = 5 := by decide
   by_cases h0 : eventCode = 0
   · subst h0
     cases decodeActive <;> cases hasPending <;> cases hasResult <;>
       simp [irBPauseStepPackedExpr, bpauseStepPackedSpec, bpausePackOutcome,
         LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool,
-        LeanSonic.Core.LowRustIR.Env.bindU64, hL0, hL1, hL2, hL3]
+        LeanSonic.Core.LowRustIR.Env.bindU64, hL0, hL1, hL2, hL3, hL4]
   · by_cases h1 : eventCode = 1
     · subst h1
       cases decodeActive <;> cases hasPending <;> cases hasResult <;>
@@ -664,16 +711,23 @@ theorem ir_bpause_step_packed_exact_1076
           cases decodeActive <;> cases hasPending <;> cases hasResult <;>
             simp [irBPauseStepPackedExpr, bpauseStepPackedSpec, bpausePackOutcome,
               LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool,
-              LeanSonic.Core.LowRustIR.Env.bindU64, hL0, hL1, hL2, hL3]
-        · have hb0 : (eventCode == 0) = false := beq_false_of_ne h0
-          have hb1 : (eventCode == 1) = false := beq_false_of_ne h1
-          have hb2 : (eventCode == 2) = false := beq_false_of_ne h2
-          have hb3 : (eventCode == 3) = false := beq_false_of_ne h3
-          cases decodeActive <;> cases hasPending <;> cases hasResult <;>
-            simp [irBPauseStepPackedExpr, bpauseStepPackedSpec, bpausePackOutcome,
-              LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool,
-              LeanSonic.Core.LowRustIR.Env.bindU64, hL0, hL1, hL2, hL3,
-              h0, h1, h2, h3, hb0, hb1, hb2, hb3]
+              LeanSonic.Core.LowRustIR.Env.bindU64, hL0, hL1, hL2, hL3, hL4]
+        · by_cases h4 : eventCode = 4
+          · subst h4
+            cases decodeActive <;> cases hasPending <;> cases hasResult <;>
+              simp [irBPauseStepPackedExpr, bpauseStepPackedSpec, bpausePackOutcome,
+                LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool,
+                LeanSonic.Core.LowRustIR.Env.bindU64, hL0, hL1, hL2, hL3, hL4, hL5]
+          · have hb0 : (eventCode == 0) = false := beq_false_of_ne h0
+            have hb1 : (eventCode == 1) = false := beq_false_of_ne h1
+            have hb2 : (eventCode == 2) = false := beq_false_of_ne h2
+            have hb3 : (eventCode == 3) = false := beq_false_of_ne h3
+            have hb4 : (eventCode == 4) = false := beq_false_of_ne h4
+            cases decodeActive <;> cases hasPending <;> cases hasResult <;>
+              simp [irBPauseStepPackedExpr, bpauseStepPackedSpec, bpausePackOutcome,
+                LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool,
+                LeanSonic.Core.LowRustIR.Env.bindU64, hL0, hL1, hL2, hL3, hL4,
+                h0, h1, h2, h3, h4, hb0, hb1, hb2, hb3, hb4]
 
 /-- Universal LowRustIR equivalence for `bpause_should_wait_ir` and `bpause_needs_barrier_lock_ir` (`#1076`). -/
 theorem ir_bpause_wait_and_lock_guards_exact_1076
@@ -689,7 +743,7 @@ theorem ir_bpause_wait_and_lock_guards_exact_1076
     LeanSonic.Core.LowRustIR.evalBool env irBPauseNeedsBarrierLockExpr = bpauseNeedsBarrierLock pauseRequested := by
   cases hasResult <;> cases pauseRequested <;> decide
 
-/-- Exact correspondence between `bpauseStep` and `bpauseStepPackedSpec` for all states and events (`#1076`). -/
+/-- Exact correspondence between `bpauseStep` and `bpauseStepPackedSpec` for all states and events (`#1076`, `#1086`). -/
 theorem bpause_step_matches_packed_spec_1076
     (st : BPauseState) (decodeActive hasPending hasResult : Bool) (ev : BPauseEvent) :
     let s : BPauseMachineState :=
@@ -697,7 +751,7 @@ theorem bpause_step_matches_packed_spec_1076
     let s' := bpauseStep s ev
     bpauseStepPackedSpec (bpauseStateCode st) decodeActive hasPending hasResult (bpauseEventCode ev) =
       bpausePackOutcome (bpauseStateCode s'.state) s'.decodeActive s'.hasPending s'.hasResult
-        (bpauseActionCode ev decodeActive hasPending) := by
+        (bpauseActionCode ev decodeActive hasPending hasResult) := by
   cases st <;> cases decodeActive <;> cases hasPending <;> cases hasResult <;> cases ev <;> decide
 
 end LeanSonic.Proofs
