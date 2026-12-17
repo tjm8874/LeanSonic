@@ -1226,6 +1226,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.specSampling1020And1021Fns ++
         LeanSonic.Proofs.specSampling1030Fns ++
         LeanSonic.Proofs.DiskRestoreSplitEquiv.nvmePrefixCache1022Fns ++
+        LeanSonic.Proofs.DiskRestoreSplitEquiv.nvmePrefixCache1051Fns ++
         LeanSonic.Proofs.servingCachedTokens1031Fns ++
         LeanSonic.Proofs.gdnCkptAnchor1023Fns ++
         LeanSonic.Proofs.qwen4PrefixZeroUlp1032Fns ++

@@ -680,4 +680,125 @@ theorem ir_nvme_prefix_cache_1022_lifecycle_exact
     simp only [h0, h1]
     by_cases hw : workers = 0 <;> simp [hw]
 
+-- ============================================================================
+-- Issue #1051: NVMe Manifest Commit vs Abort Segment Refcount Rollback SSOT
+-- ============================================================================
+
+/-- Post-store committed reference count for a segment under explicit manifest commit vs abort
+    (`#1051`): only a committed manifest (`committed = true`) adds `pendingNewRefs`; an aborted
+    manifest write or rename (`committed = false`) preserves `committedRefs` verbatim. -/
+def nvmeSegmentPostStoreRefs1051 (committedRefs pendingNewRefs : Nat) (committed : Bool) : Nat :=
+  if committed then
+    LeanSonic.Core.HardwareAxioms.satAdd64 committedRefs pendingNewRefs
+  else
+    committedRefs
+
+/-- Deletion predicate on manifest store outcome (`#1051`): a segment may be unlinked from disk
+    iff its post-store committed reference count is `0`. On abort (`committed = false`), newly
+    written unshared segments (`committedRefs = 0`) are reclaimed, while shared segments held by
+    any existing committed manifest (`0 < committedRefs`) are strictly preserved. -/
+def nvmeSegmentCanDeleteOnStoreOutcome1051
+    (committedRefs pendingNewRefs : Nat) (committed : Bool) : Bool :=
+  if committed then
+    decide (committedRefs = 0) && decide (pendingNewRefs = 0)
+  else
+    decide (committedRefs = 0)
+
+/-- **Theorem (`nvme_store_abort_releases_unshared_and_preserves_shared_1051`, Issue #1051)**:
+    When manifest write or rename aborts (`committed = false`):
+    1. Post-store refcount returns exactly to `committedRefs` (`pendingNewRefs` never leaks).
+    2. Unshared newly written segments (`committedRefs = 0`) MUST be deleted (`true`).
+    3. Shared segments still referenced by committed manifests (`0 < committedRefs`) MUST NOT be
+       deleted (`false`). -/
+theorem nvme_store_abort_releases_unshared_and_preserves_shared_1051
+    (committedRefs pendingNewRefs : Nat) :
+    nvmeSegmentPostStoreRefs1051 committedRefs pendingNewRefs false = committedRefs ∧
+    (committedRefs = 0 →
+      nvmeSegmentCanDeleteOnStoreOutcome1051 committedRefs pendingNewRefs false = true) ∧
+    (0 < committedRefs →
+      nvmeSegmentCanDeleteOnStoreOutcome1051 committedRefs pendingNewRefs false = false) := by
+  unfold nvmeSegmentPostStoreRefs1051 nvmeSegmentCanDeleteOnStoreOutcome1051
+  refine ⟨rfl, ?_, ?_⟩
+  · intro h0
+    simp [h0]
+  · intro hPos
+    have hNe : committedRefs ≠ 0 := by omega
+    simp [hNe]
+
+/-- **Theorem (`nvme_store_commit_retains_new_refs_1051`, Issue #1051)**:
+    When a manifest commits (`committed = true`) holding `0 < pendingNewRefs`, every referenced
+    segment stays live (`canDelete = false`) with exact sum `committedRefs + pendingNewRefs`
+    whenever `committedRefs + pendingNewRefs ≤ u64MaxNat`. -/
+theorem nvme_store_commit_retains_new_refs_1051
+    (committedRefs pendingNewRefs : Nat)
+    (hNew : 0 < pendingNewRefs)
+    (hNoOv : committedRefs + pendingNewRefs ≤ LeanSonic.Core.HardwareAxioms.u64MaxNat) :
+    nvmeSegmentPostStoreRefs1051 committedRefs pendingNewRefs true =
+      committedRefs + pendingNewRefs ∧
+    0 < nvmeSegmentPostStoreRefs1051 committedRefs pendingNewRefs true ∧
+    nvmeSegmentCanDeleteOnStoreOutcome1051 committedRefs pendingNewRefs true = false := by
+  unfold nvmeSegmentPostStoreRefs1051 nvmeSegmentCanDeleteOnStoreOutcome1051
+    LeanSonic.Core.HardwareAxioms.satAdd64
+  have hMin : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat (committedRefs + pendingNewRefs) =
+      committedRefs + pendingNewRefs := Nat.min_eq_right hNoOv
+  have hNe : pendingNewRefs ≠ 0 := by omega
+  refine ⟨by simp [hMin], by simp [hMin]; omega, by simp [hNe]⟩
+
+/-- **Theorem (`nvme_store_outcome_can_delete_iff_zero_refs_1051`, Issue #1051)**:
+    `nvmeSegmentCanDeleteOnStoreOutcome1051` returns `true` iff `nvmeSegmentPostStoreRefs1051 = 0`. -/
+theorem nvme_store_outcome_can_delete_iff_zero_refs_1051
+    (committedRefs pendingNewRefs : Nat) (committed : Bool) :
+    nvmeSegmentCanDeleteOnStoreOutcome1051 committedRefs pendingNewRefs committed = true ↔
+      nvmeSegmentPostStoreRefs1051 committedRefs pendingNewRefs committed = 0 := by
+  cases committed <;>
+    unfold nvmeSegmentCanDeleteOnStoreOutcome1051 nvmeSegmentPostStoreRefs1051
+      LeanSonic.Core.HardwareAxioms.satAdd64 LeanSonic.Core.HardwareAxioms.u64MaxNat
+  · simp
+  · simp only [↓reduceIte, Bool.and_eq_true, decide_eq_true_eq, Nat.min_def]
+    split <;> constructor <;> intro h <;> omega
+
+def irNvmeSegmentPostStoreRefs1051Expr : LeanSonic.Core.LowRustIR.U64Expr :=
+  .ite (.var "committed")
+    (.satAdd (.var "committed_refs") (.var "pending_new_refs"))
+    (.var "committed_refs")
+
+def irNvmeSegmentCanDeleteOnStoreOutcome1051Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .ite (.var "committed")
+    (.and (.eq (.var "committed_refs") (.lit 0)) (.eq (.var "pending_new_refs") (.lit 0)))
+    (.eq (.var "committed_refs") (.lit 0))
+
+def nvmePrefixCache1051Fns : List LeanSonic.Core.LowRustIR.FnDecl :=
+  [ { name := "nvme_segment_post_store_refs_1051"
+      doc := "Lean SSOT post-store NVMe segment refcount distinguishing committed vs aborted manifest (`#1051`)."
+      params := [("committed_refs", .u64), ("pending_new_refs", .u64), ("committed", .bool)]
+      body := .retU64 irNvmeSegmentPostStoreRefs1051Expr }
+  , { name := "nvme_segment_can_delete_on_store_outcome_1051"
+      doc := "Lean SSOT segment deletion guard on NVMe manifest commit/abort: reclaims unshared segments on abort while preserving shared committed segments (`#1051`)."
+      params := [("committed_refs", .u64), ("pending_new_refs", .u64), ("committed", .bool)]
+      body := .retBool irNvmeSegmentCanDeleteOnStoreOutcome1051Expr }
+  ]
+
+/-- Universal LowRustIR equivalence for `#1051` manifest commit/abort segment refcount guards. -/
+theorem ir_nvme_store_outcome_1051_exact
+    (committedRefs pendingNewRefs : Nat) (committed : Bool) :
+    let env : LeanSonic.Core.LowRustIR.Env :=
+      { u64Val := fun s =>
+          match s with
+          | "committed_refs" => committedRefs
+          | "pending_new_refs" => pendingNewRefs
+          | _ => 0
+        boolVal := fun s =>
+          match s with
+          | "committed" => committed
+          | _ => false }
+    LeanSonic.Core.LowRustIR.evalU64 env irNvmeSegmentPostStoreRefs1051Expr =
+      nvmeSegmentPostStoreRefs1051 committedRefs pendingNewRefs committed ∧
+    LeanSonic.Core.LowRustIR.evalBool env irNvmeSegmentCanDeleteOnStoreOutcome1051Expr =
+      nvmeSegmentCanDeleteOnStoreOutcome1051 committedRefs pendingNewRefs committed := by
+  cases committed <;>
+    simp [irNvmeSegmentPostStoreRefs1051Expr, nvmeSegmentPostStoreRefs1051,
+      irNvmeSegmentCanDeleteOnStoreOutcome1051Expr, nvmeSegmentCanDeleteOnStoreOutcome1051,
+      LeanSonic.Core.HardwareAxioms.u64MaxNat,
+      LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool]
+
 end LeanSonic.Proofs.DiskRestoreSplitEquiv

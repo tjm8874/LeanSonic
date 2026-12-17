@@ -4367,6 +4367,41 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod engram_ssd_source_cli_tests_850 {
+    use std::sync::Mutex;
+
+    /// Process-wide lock serializing CLI tests that read or mutate `LEANSONIC_*` environment
+    /// variables (`Issue #1052`), preventing parallel `--test-threads > 1` interference between
+    /// `LEANSONIC_TOP_K`, `LEANSONIC_CERT_HEAD_TOPK`, and `LEANSONIC_PROMPT_PARK_DISK_GIB`.
+    static CLI_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct CliEnvGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        saved: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl CliEnvGuard {
+        fn acquire(keys: &[&'static str]) -> Self {
+            let lock = CLI_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut saved = Vec::with_capacity(keys.len());
+            for &k in keys {
+                saved.push((k, std::env::var(k).ok()));
+                std::env::remove_var(k);
+            }
+            Self { _lock: lock, saved }
+        }
+    }
+
+    impl Drop for CliEnvGuard {
+        fn drop(&mut self) {
+            for (k, prev) in self.saved.drain(..) {
+                match prev {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
     #[test]
     fn cli_engram_ssd_source_validation_rejects_empty_and_preserves_valid_850() {
         use leansonic_core::engram_ssd::validate_engram_ssd_source_value;
@@ -4386,6 +4421,11 @@ mod engram_ssd_source_cli_tests_850 {
 
     #[test]
     fn serve_prompt_park_mode_and_disk_dir_fail_closed_846() {
+        let _env_guard = CliEnvGuard::acquire(&[
+            "LEANSONIC_PROMPT_PARK_DISK_GIB",
+            "LEANSONIC_TOP_K",
+            "LEANSONIC_CERT_HEAD_TOPK",
+        ]);
         let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| (*x).to_string()).collect() };
         // Invalid --prompt-park-mode fails closed immediately
         let err = super::cmd_serve(&s(&["--prompt-park-mode", "bogus"])).unwrap_err();
@@ -4561,10 +4601,11 @@ mod engram_ssd_source_cli_tests_850 {
         assert!(resolve_sampling_top_k_value(Some("65")).is_err());
 
         // 3. Direct subcommand CLI parsing (`cmd_prompt`, `cmd_bench`, `cmd_serve`)
-        let prev_top_k = std::env::var("LEANSONIC_TOP_K").ok();
-        let prev_cert_topk = std::env::var("LEANSONIC_CERT_HEAD_TOPK").ok();
-        std::env::remove_var("LEANSONIC_TOP_K");
-        std::env::remove_var("LEANSONIC_CERT_HEAD_TOPK");
+        let _env_guard = CliEnvGuard::acquire(&[
+            "LEANSONIC_TOP_K",
+            "LEANSONIC_CERT_HEAD_TOPK",
+            "LEANSONIC_PROMPT_PARK_DISK_GIB",
+        ]);
 
         let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| (*x).to_string()).collect() };
         // Out-of-range --top-k fails closed with range error (NOT unrecognized flag!)
@@ -4637,14 +4678,5 @@ mod engram_ssd_source_cli_tests_850 {
             !ok_s.contains("unrecognized") && !ok_s.contains("--top-k"),
             "cmd_serve should accept --top-k=16 and reach weights check, got: {ok_s}"
         );
-
-        match prev_top_k {
-            Some(v) => std::env::set_var("LEANSONIC_TOP_K", v),
-            None => std::env::remove_var("LEANSONIC_TOP_K"),
-        }
-        match prev_cert_topk {
-            Some(v) => std::env::set_var("LEANSONIC_CERT_HEAD_TOPK", v),
-            None => std::env::remove_var("LEANSONIC_CERT_HEAD_TOPK"),
-        }
     }
 }
