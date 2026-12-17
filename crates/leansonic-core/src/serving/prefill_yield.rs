@@ -12,24 +12,33 @@
 //!   chunks so active decode slots run `decode_windows_per_yield` decode rounds, slashing `p99`
 //!   ITL while preserving `0-ULP` exact parity for GDN / QSA / PLE / DFlash 2 state.
 
+use crate::generated_low_ir::{
+    alone_prefill_slice_len_ir, can_fold_prefill_delta_ir, can_fold_short_within_budget_ir,
+    can_pass_yielded_long_ir, next_prefill_slice_len_ir, salt_overload_window_boost_ir,
+    short_fold_round_budget_ir, should_fold_short_prompt_ir, should_prioritize_long_prefill_ir,
+    should_yield_prefill_ir,
+};
+use crate::generated_spec::{
+    DEFAULT_PREFILL_ALONE_CHUNK_ROWS_SSOT, DEFAULT_PREFILL_ALONE_MIN_TAIL_SSOT,
+    DEFAULT_PREFILL_YIELD_CHUNK_SSOT, DEFAULT_PREFILL_YIELD_MIN_CHUNKS_SSOT,
+    DEFAULT_SHORT_FOLD_MIXED_BUDGET_TOKS_SSOT, SHORT_FOLD_MAX_LONG_WAIT_ROUNDS_SSOT,
+    SHORT_PROMPT_FOLD_MAX_TOKS_SSOT,
+};
 use crate::serving::SaltAdmissionController;
 
-/// Default chunk size (`8192` rows) for interleaved chunked prefill yielding (`#596`).
-pub const DEFAULT_PREFILL_YIELD_CHUNK: usize = 8192;
+/// Default chunk size (`8192` rows) for interleaved chunked prefill yielding (`#596`, `#1081` Lean SSOT).
+pub const DEFAULT_PREFILL_YIELD_CHUNK: usize = DEFAULT_PREFILL_YIELD_CHUNK_SSOT;
 
 /// Minimum prompt size in chunks (`2` chunks = `16,384` tokens at default `8192`) above which
-/// conditional chunked prefill yielding activates when other slots are actively decoding.
-pub const DEFAULT_PREFILL_YIELD_MIN_CHUNKS: usize = 2;
+/// conditional chunked prefill yielding activates when other slots are actively decoding (`#1081` Lean SSOT).
+pub const DEFAULT_PREFILL_YIELD_MIN_CHUNKS: usize = DEFAULT_PREFILL_YIELD_MIN_CHUNKS_SSOT;
 
 /// Default large-chunk preemption boundary (`65,536` rows) for a lone long prompt when no other
-/// decode slot is active (`Issue #773`, `basalt#2331` clean-room design).
-pub const DEFAULT_PREFILL_ALONE_CHUNK_ROWS: usize = 65536;
+/// decode slot is active (`Issue #773`, `#1081` Lean SSOT).
+pub const DEFAULT_PREFILL_ALONE_CHUNK_ROWS: usize = DEFAULT_PREFILL_ALONE_CHUNK_ROWS_SSOT;
 
-/// Minimum preserved tail (`16,384` rows) for lone long-prompt chunked preemption (`Issue #773`):
-/// prompts with `rem <= alone_chunk_rows + alone_min_tail` (`<= 81,920` at defaults) execute
-/// monolithically (`0%` Cold Prefill overhead for `<= 64K`), and split tails stay `>= 16,384`
-/// to preserve wide-kernel `0-ULP` parity.
-pub const DEFAULT_PREFILL_ALONE_MIN_TAIL: usize = 16384;
+/// Minimum preserved tail (`16,384` rows) for lone long-prompt chunked preemption (`Issue #773`, `#1081` Lean SSOT).
+pub const DEFAULT_PREFILL_ALONE_MIN_TAIL: usize = DEFAULT_PREFILL_ALONE_MIN_TAIL_SSOT;
 
 /// Configuration for conditional multi-slot chunked prefill yielding (`#596`, `#773`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,47 +125,35 @@ impl PrefillYieldConfig {
 /// Returns `true` iff a prompt of `prompt_len` tokens should execute in `chunk_rows` slices and
 /// yield between chunks given `active_decode_slots` currently decoding slots.
 ///
-/// Matches Lean 4 theorem `prefill_yield_solo_or_short_unchunked`.
+/// Matches Lean 4 `should_yield_prefill_ir` (`#1081`).
 #[inline]
 pub const fn should_yield_prefill(
     active_decode_slots: usize,
     prompt_len: usize,
     cfg: PrefillYieldConfig,
 ) -> bool {
-    cfg.chunk_rows > 0
-        && active_decode_slots > 0
-        && prompt_len > cfg.chunk_rows.saturating_mul(cfg.min_prompt_chunks)
+    should_yield_prefill_ir(
+        active_decode_slots as u64,
+        prompt_len as u64,
+        cfg.chunk_rows as u64,
+        cfg.min_prompt_chunks as u64,
+    )
 }
 
 /// Computes the next slice length for a lone prompt (`active_decode_slots == 0`) with `rem`
 /// tokens remaining, preserving at least `min_tail` tokens in the final tail whenever split
-/// (`Issue #773`, Lean 4 `alone_chunk_preserves_min_tail`).
+/// (`Issue #773`, `#1081` Lean 4 `alone_prefill_slice_len_ir`).
 #[inline]
 pub const fn alone_prefill_slice_len(
     rem: usize,
     alone_chunk_rows: usize,
     min_tail: usize,
 ) -> usize {
-    if rem == 0 {
-        return 0;
-    }
-    if alone_chunk_rows > 0 && rem > alone_chunk_rows.saturating_add(min_tail) {
-        alone_chunk_rows
-    } else {
-        rem
-    }
+    alone_prefill_slice_len_ir(rem as u64, alone_chunk_rows as u64, min_tail as u64) as usize
 }
 
 /// Computes the exact number of tokens to prefill in the next step for a prompt of `prompt_len`
-/// tokens currently at `cursor`.
-///
-/// Guarantees (proven in Lean 4 `ServingAndPrompt.lean`):
-/// - `cursor >= prompt_len` => `0`
-/// - `cursor < prompt_len` => `1 <= step <= prompt_len - cursor` (strict progress & termination)
-/// - `active_decode_slots == 0 && rem <= alone_chunk_rows + alone_min_tail` (e.g. `<= 81,920`,
-///   covering `64K` Cold Prefill) or `chunk_rows == 0` => `step == rem` (`0%` Cold Prefill overhead!)
-/// - `active_decode_slots == 0 && rem > alone_chunk_rows + alone_min_tail` => `step == alone_chunk_rows`
-///   (`65,536` rows), leaving a tail `>= alone_min_tail` (`16,384`) to preserve `0-ULP` parity.
+/// tokens currently at `cursor` (`#1081` Lean 4 `next_prefill_slice_len_ir`).
 #[inline]
 pub const fn next_prefill_slice_len(
     active_decode_slots: usize,
@@ -164,36 +161,21 @@ pub const fn next_prefill_slice_len(
     cursor: usize,
     cfg: PrefillYieldConfig,
 ) -> usize {
-    if cursor >= prompt_len {
-        return 0;
-    }
-    let rem = prompt_len - cursor;
-    if should_yield_prefill(active_decode_slots, prompt_len, cfg) {
-        if cfg.chunk_rows < rem {
-            cfg.chunk_rows
-        } else {
-            rem
-        }
-    } else if cfg.chunk_rows > 0 && active_decode_slots == 0 && cfg.alone_chunk_rows > 0 {
-        alone_prefill_slice_len(rem, cfg.alone_chunk_rows, cfg.alone_min_tail)
-    } else {
-        rem
-    }
+    next_prefill_slice_len_ir(
+        active_decode_slots as u64,
+        prompt_len as u64,
+        cursor as u64,
+        cfg.chunk_rows as u64,
+        cfg.min_prompt_chunks as u64,
+        cfg.alone_chunk_rows as u64,
+        cfg.alone_min_tail as u64,
+    ) as usize
 }
 
-/// Overflow-free Half-Length Pass predicate (`Issue #773`, `basalt#2330` clean-room design,
-/// Lean 4 `yielded_pass_acyclic_progress`):
-/// returns `true` iff a candidate prompt of original total length `cand_orig_len` satisfies
-/// `2 * cand_orig_len < yielded_orig_len` and may pass a yielded prompt of original length
-/// `yielded_orig_len`.
-///
-/// Uses subtraction (`cand < yielded - cand`) to prevent `2 * cand` `usize` overflow, and compares
-/// **original total prompt lengths** (not remaining lengths) so the pass order forms a strict DAG.
+/// Overflow-free Half-Length Pass predicate (`Issue #773`, `#1081` Lean 4 `can_pass_yielded_long_ir`).
 #[inline]
 pub const fn can_pass_yielded_long(cand_orig_len: usize, yielded_orig_len: usize) -> bool {
-    cand_orig_len > 0
-        && cand_orig_len < yielded_orig_len
-        && cand_orig_len < yielded_orig_len - cand_orig_len
+    can_pass_yielded_long_ir(cand_orig_len as u64, yielded_orig_len as u64)
 }
 
 /// Lightweight scheduler metadata for a pending prefill entry (`Issue #773`, `#801`).
@@ -290,33 +272,27 @@ pub fn yielded_reinsert_index(pending: &[PendingPrefillMeta], yielded_orig_len: 
         .unwrap_or(pending.len())
 }
 
-/// Maximum prompt length (tokens) eligible for Short-Prompt Folding (`Issue #651` Track 2):
-/// queued short prompts `<= 512` tokens are admitted together before starting the decode wave so
-/// `C = 16 / 32` short-generation waves immediately reach full slot occupancy (`>= 15.6/16`, `>= 31.2/32`).
-pub const SHORT_PROMPT_FOLD_MAX_TOKS: usize = 512;
+/// Maximum prompt length (tokens) eligible for Short-Prompt Folding (`Issue #651`, `#1081` Lean SSOT).
+pub const SHORT_PROMPT_FOLD_MAX_TOKS: usize = SHORT_PROMPT_FOLD_MAX_TOKS_SSOT;
 
 /// Default per-round token budget (`B = 2048`) for Short-Prompt Folding during mixed workloads
-/// (`active_decode_slots > 0` or a long prompt waiting in `pending`; Issue `#681`).
-/// Short-only simultaneous bursts (`active_decode_slots == 0 && !has_long_pending`) remain
-/// uncapped so `C = 16 / 32` cold bursts preserve full slot occupancy.
-pub const DEFAULT_SHORT_FOLD_MIXED_BUDGET_TOKS: usize = 2048;
+/// (`active_decode_slots > 0` or a long prompt waiting in `pending`; Issue `#681`, `#1081` Lean SSOT).
+pub const DEFAULT_SHORT_FOLD_MIXED_BUDGET_TOKS: usize = DEFAULT_SHORT_FOLD_MIXED_BUDGET_TOKS_SSOT;
 
 /// Maximum consecutive short-prompt folding rounds allowed while a long prompt is waiting in
-/// `pending` (`3` -> guaranteed long-prompt slice progress within `<= 4` rounds; Issue `#681`).
-pub const SHORT_FOLD_MAX_LONG_WAIT_ROUNDS: usize = 3;
+/// `pending` (`3` -> guaranteed long-prompt slice progress within `<= 4` rounds; Issue `#681`, `#1081` Lean SSOT).
+pub const SHORT_FOLD_MAX_LONG_WAIT_ROUNDS: usize = SHORT_FOLD_MAX_LONG_WAIT_ROUNDS_SSOT;
 
-/// Returns `true` iff a fresh pending prefill (`cursor == 0`) qualifies for Short-Prompt Folding.
-/// Matches Lean 4 theorem `q4_short_prompt_folding_slot_bounds`.
+/// Returns `true` iff a fresh pending prefill (`cursor == 0`) qualifies for Short-Prompt Folding
+/// (`#1081` Lean 4 `should_fold_short_prompt_ir`).
 #[inline]
 pub const fn should_fold_short_prompt(prompt_len: usize, cursor: usize) -> bool {
-    cursor == 0 && prompt_len > 0 && prompt_len <= SHORT_PROMPT_FOLD_MAX_TOKS
+    should_fold_short_prompt_ir(prompt_len as u64, cursor as u64)
 }
 
-/// Returns `true` iff an unyielded pending prefill (fresh `cursor == 0` OR prefix-cache restored
-/// `cursor = reuse_len > 0`) has a short remaining suffix `1 <= rem <= SHORT_PROMPT_FOLD_MAX_TOKS`
-/// (`512`) and no interior checkpoint strictly inside `(cursor, prompt_len)` (`Issue #801`,
-/// clean-room `basalt#2429`/`#2434` adaptation, proved in
-/// `ServingAndPrompt.lean::cached_prefix_ragged_fold_and_yielded_sep_801`).
+/// Returns `true` iff an unyielded pending prefill has a short remaining suffix `1 <= rem <= 512`
+/// and no interior checkpoint strictly inside `(cursor, prompt_len)` (`Issue #801`, `#1081` Lean 4
+/// `can_fold_prefill_delta_ir`).
 #[inline]
 pub const fn can_fold_prefill_delta(
     prompt_len: usize,
@@ -324,67 +300,56 @@ pub const fn can_fold_prefill_delta(
     has_yielded: bool,
     interior_ckpt_pos: Option<usize>,
 ) -> bool {
-    if has_yielded || cursor >= prompt_len {
-        return false;
-    }
-    let rem = prompt_len - cursor;
-    if rem == 0 || rem > SHORT_PROMPT_FOLD_MAX_TOKS {
-        return false;
-    }
-    match interior_ckpt_pos {
-        Some(cp) => cp <= cursor || cp >= prompt_len,
-        None => true,
-    }
+    let (has_cp, cp) = match interior_ckpt_pos {
+        Some(v) => (true, v as u64),
+        None => (false, 0u64),
+    };
+    can_fold_prefill_delta_ir(prompt_len as u64, cursor as u64, has_yielded, has_cp, cp)
 }
 
 /// Returns `true` iff the scheduler must prioritize the oldest pending long prompt ahead of
-/// queued short prompts to prevent starvation (`<= max_long_wait_rounds + 1` rounds; Issue `#681`).
-/// Matches Lean 4 theorem `short_fold_mixed_budget_and_long_fairness_681`.
+/// queued short prompts (`#681`, `#1081` Lean 4 `should_prioritize_long_prefill_ir`).
 #[inline]
 pub const fn should_prioritize_long_prefill(
     has_long_pending: bool,
     long_wait_rounds: usize,
     max_long_wait_rounds: usize,
 ) -> bool {
-    has_long_pending && long_wait_rounds >= max_long_wait_rounds
+    should_prioritize_long_prefill_ir(
+        has_long_pending,
+        long_wait_rounds as u64,
+        max_long_wait_rounds as u64,
+    )
 }
 
-/// Effective per-round short-prompt folding token budget (`Issue #681`):
-/// - Short-only simultaneous start (`active_decode_slots == 0 && !has_long_pending`): `usize::MAX`
-///   (preserves `#651` `C = 16 / 32` burst throughput).
-/// - Mixed workload (`active_decode_slots > 0 || has_long_pending`): capped to `mixed_budget_toks`.
+/// Effective per-round short-prompt folding token budget (`Issue #681`, `#1081` Lean 4 `short_fold_round_budget_ir`).
 #[inline]
 pub const fn short_fold_round_budget(
     active_decode_slots: usize,
     has_long_pending: bool,
     mixed_budget_toks: usize,
 ) -> usize {
-    if active_decode_slots == 0 && !has_long_pending {
-        usize::MAX
-    } else {
-        mixed_budget_toks
-    }
+    short_fold_round_budget_ir(
+        active_decode_slots as u64,
+        has_long_pending,
+        mixed_budget_toks as u64,
+    ) as usize
 }
 
 /// Returns `true` iff a short prompt with `rem_tokens` remaining can be folded into the current
-/// round given `folded_tokens` already processed and `round_budget` (`Issue #681`).
-/// Always admits the first short prompt (`folded_tokens == 0`) when `round_budget > 0`.
+/// round given `folded_tokens` already processed and `round_budget` (`#681`, `#1081` overflow-free
+/// Lean 4 `can_fold_short_within_budget_ir`).
 #[inline]
 pub const fn can_fold_short_within_budget(
     folded_tokens: usize,
     rem_tokens: usize,
     round_budget: usize,
 ) -> bool {
-    if round_budget == 0 || rem_tokens == 0 {
-        return false;
-    }
-    folded_tokens == 0 || folded_tokens.saturating_add(rem_tokens) <= round_budget
+    can_fold_short_within_budget_ir(folded_tokens as u64, rem_tokens as u64, round_budget as u64)
 }
 
 /// Integrates with SALT (`#588`) to select how many decode windows to execute between prefill
-/// chunks. Under high active session pressure, runs at least `cfg.decode_windows_per_yield`
-/// windows (and up to 2 windows when SALT is actively enforcing budget under overload) so
-/// admitted sessions preserve smooth streaming ITL.
+/// chunks (`#1081` overflow-free Lean 4 `salt_overload_window_boost_ir`).
 #[inline]
 pub fn salt_recommended_decode_windows(
     salt: Option<&SaltAdmissionController>,
@@ -396,10 +361,11 @@ pub fn salt_recommended_decode_windows(
         return base;
     };
     let st = ctrl.stats();
-    if st.capacity_tokens > 0
-        && active_decode_slots > 0
-        && st.used_budget_tokens.saturating_mul(10) >= st.capacity_tokens.saturating_mul(8)
-    {
+    if salt_overload_window_boost_ir(
+        st.capacity_tokens as u64,
+        active_decode_slots as u64,
+        st.used_budget_tokens as u64,
+    ) {
         base.max(2)
     } else {
         base
@@ -833,5 +799,63 @@ mod tests {
             select_next_pending_prefill(&q_yielded_head, SHORT_FOLD_MAX_LONG_WAIT_ROUNDS),
             Some((0, false))
         );
+    }
+
+    /// Issue `#1081` Red→Green differential & overflow boundary test for `prefill_yield.rs` Lean SSOT.
+    #[test]
+    fn red_green_1081_prefill_yield_lean_ssot_boundaries_and_overflow() {
+        let cfg = PrefillYieldConfig::default();
+        let boundary = cfg.alone_chunk_rows + cfg.alone_min_tail; // 81,920
+                                                                  // Boundary around alone_chunk + min_tail ± 1:
+        assert_eq!(
+            alone_prefill_slice_len(boundary - 1, cfg.alone_chunk_rows, cfg.alone_min_tail),
+            boundary - 1
+        );
+        assert_eq!(
+            alone_prefill_slice_len(boundary, cfg.alone_chunk_rows, cfg.alone_min_tail),
+            boundary
+        );
+        assert_eq!(
+            alone_prefill_slice_len(boundary + 1, cfg.alone_chunk_rows, cfg.alone_min_tail),
+            cfg.alone_chunk_rows
+        );
+        assert_eq!(
+            alone_prefill_slice_len(0, cfg.alone_chunk_rows, cfg.alone_min_tail),
+            0
+        );
+
+        // Overflow-free u64::MAX boundary for alone_prefill_slice_len, can_fold_short_within_budget,
+        // can_pass_yielded_long, and 80% SALT overload boost:
+        assert_eq!(
+            alone_prefill_slice_len(usize::MAX, usize::MAX - 10, 20),
+            usize::MAX
+        );
+        assert!(!can_fold_short_within_budget(usize::MAX, 1, usize::MAX));
+        assert!(can_fold_short_within_budget(usize::MAX - 1, 1, usize::MAX));
+        assert!(!can_pass_yielded_long(usize::MAX, usize::MAX));
+        assert!(!can_pass_yielded_long(usize::MAX / 2 + 1, usize::MAX));
+        assert!(can_pass_yielded_long(usize::MAX / 2, usize::MAX));
+
+        // 80% overload boost at u64::MAX (old saturating_mul(10) >= saturating_mul(8) falsely returned true for 50%!):
+        assert!(!salt_overload_window_boost_ir(u64::MAX, 1, u64::MAX / 2));
+        assert!(!salt_overload_window_boost_ir(
+            u64::MAX,
+            1,
+            u64::MAX - (u64::MAX / 5) - 1
+        ));
+        assert!(salt_overload_window_boost_ir(
+            u64::MAX,
+            1,
+            u64::MAX - (u64::MAX / 5)
+        ));
+        for cap in 1u64..=200 {
+            for used in 0u64..=cap {
+                assert_eq!(
+                    salt_overload_window_boost_ir(cap, 1, used),
+                    used * 10 >= cap * 8,
+                    "cap={cap} used={used}"
+                );
+            }
+        }
     }
 }

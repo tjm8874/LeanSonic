@@ -12,38 +12,28 @@
 //! 3. `salt_policy_off_is_identity`: `--admission-policy off` is an exact no-op identity.
 //! 4. `salt_retry_after_positive`: every HTTP 429 carries `Retry-After >= 1` second.
 
+use crate::generated_low_ir::{
+    salt_can_admit_new_ir, salt_clamp_new_budget_ir, salt_should_use_prior_ir,
+};
+use crate::generated_spec::{
+    SALT_IDLE_TTL_SECS_SSOT, SALT_MAX_RETRY_AFTER_SECS_SSOT, SALT_MIN_LIFE_TABLE_SAMPLES_SSOT,
+    SALT_MIN_RETRY_AFTER_SECS_SSOT,
+};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// CLI / server session admission policy (`--admission-policy <off|salt>`, `#588`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum AdmissionPolicy {
-    /// Legacy unbounded admission (default, 100% backward-compatible identity).
-    #[default]
-    Off,
-    /// SALT: Online Life-Table budget + first-turn fail-fast HTTP 429 + admitted-turn continuity.
-    Salt,
-}
+/// Lean 4 SSOT closed enum for `--admission-policy <off|salt>` (`#588`, `#1081`).
+pub use crate::generated_spec::AdmissionPolicy;
 
-impl AdmissionPolicy {
-    pub fn parse(raw: &str) -> Result<Self, String> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "off" | "none" | "false" | "0" => Ok(Self::Off),
-            "salt" | "on" | "true" | "1" => Ok(Self::Salt),
-            other => Err(format!(
-                "invalid --admission-policy `{other}` (expected `off` or `salt`)"
-            )),
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Salt => "salt",
-        }
-    }
-}
+/// SSOT SALT idle session TTL in seconds (`300`, `#1081`).
+pub const SALT_IDLE_TTL_SECS: u64 = SALT_IDLE_TTL_SECS_SSOT;
+/// SSOT SALT minimum Retry-After header seconds (`1`, `#1081`).
+pub const SALT_MIN_RETRY_AFTER_SECS: u64 = SALT_MIN_RETRY_AFTER_SECS_SSOT;
+/// SSOT SALT maximum Retry-After header seconds (`30`, `#1081`).
+pub const SALT_MAX_RETRY_AFTER_SECS: u64 = SALT_MAX_RETRY_AFTER_SECS_SSOT;
+/// SSOT SALT minimum completed samples before leaving prior (`4`, `#1081`).
+pub const SALT_MIN_LIFE_TABLE_SAMPLES: u64 = SALT_MIN_LIFE_TABLE_SAMPLES_SSOT;
 
 /// Tuning-free online Life Table tracking session peak KV token footprints (Welford's algorithm).
 #[derive(Debug, Clone)]
@@ -94,7 +84,7 @@ impl OnlineLifeTable {
 
     /// Expected per-session KV budget `ceil(mean + z * sigma)` (tuning-free).
     pub fn session_budget_tokens(&self) -> usize {
-        if self.count < 4 {
+        if salt_should_use_prior_ir(self.count) {
             return self.prior_budget_tokens;
         }
         let variance = self.m2_tokens / ((self.count - 1) as f64);
@@ -114,7 +104,7 @@ impl OnlineLifeTable {
     pub fn estimated_retry_after_secs(&self, excess_tokens: usize, budget_tokens: usize) -> u64 {
         let ratio = (excess_tokens as f64 / budget_tokens.max(1) as f64).clamp(0.25, 8.0);
         let secs = (self.ewma_duration_secs * 0.25 * ratio).ceil() as u64;
-        secs.clamp(1, 30)
+        secs.clamp(SALT_MIN_RETRY_AFTER_SECS, SALT_MAX_RETRY_AFTER_SECS)
     }
 }
 
@@ -182,7 +172,7 @@ impl SaltAdmissionController {
         Self {
             policy,
             capacity_tokens: cap,
-            idle_ttl: Duration::from_secs(300),
+            idle_ttl: Duration::from_secs(SALT_IDLE_TTL_SECS),
             inner: Mutex::new(SaltInner {
                 life_table: OnlineLifeTable::new(cap),
                 sessions: HashMap::new(),
@@ -261,11 +251,17 @@ impl SaltAdmissionController {
         }
 
         let lt_budget = st.life_table.session_budget_tokens();
-        let new_budget = lt_budget
-            .max(prompt_tokens.max(1))
-            .min(self.capacity_tokens);
+        let new_budget = salt_clamp_new_budget_ir(
+            lt_budget as u64,
+            prompt_tokens as u64,
+            self.capacity_tokens as u64,
+        ) as usize;
 
-        if st.used_budget_tokens.saturating_add(new_budget) <= self.capacity_tokens {
+        if salt_can_admit_new_ir(
+            st.used_budget_tokens as u64,
+            new_budget as u64,
+            self.capacity_tokens as u64,
+        ) {
             st.used_budget_tokens += new_budget;
             st.admitted_new += 1;
             if let Some(sid) = session_id.filter(|s| !s.is_empty()) {
@@ -578,5 +574,51 @@ mod tests {
             (salt_hit_rate - 1.0).abs() < 1e-9,
             "SALT must preserve 100% prefix-cache hit rate for admitted sessions, got {salt_hit_rate:.2}"
         );
+    }
+
+    /// Issue `#1081` Red→Green overflow & boundary test for `salt_admission.rs` Lean SSOT.
+    #[test]
+    fn red_green_1081_salt_admission_overflow_free_u64_max_and_enum_ssot() {
+        assert_eq!(AdmissionPolicy::parse("off").unwrap(), AdmissionPolicy::Off);
+        assert_eq!(
+            AdmissionPolicy::parse("salt").unwrap(),
+            AdmissionPolicy::Salt
+        );
+        assert_eq!(AdmissionPolicy::Off.as_str(), "off");
+        assert_eq!(AdmissionPolicy::Salt.as_str(), "salt");
+        assert_eq!(SALT_IDLE_TTL_SECS, 300);
+        assert_eq!(SALT_MIN_LIFE_TABLE_SAMPLES, 4);
+
+        // u64::MAX / usize::MAX overflow boundary: used + new overflows usize::MAX -> MUST reject
+        // instead of passing saturating_add <= usize::MAX and panicking on `+=`!
+        assert!(!salt_can_admit_new_ir(u64::MAX, 1, u64::MAX));
+        assert!(!salt_can_admit_new_ir(u64::MAX - 5, 6, u64::MAX));
+        assert!(salt_can_admit_new_ir(u64::MAX - 5, 5, u64::MAX));
+        assert!(salt_can_admit_new_ir(0, u64::MAX, u64::MAX));
+        assert_eq!(salt_clamp_new_budget_ir(0, 0, 100), 1);
+        assert_eq!(salt_clamp_new_budget_ir(200, 50, 100), 100);
+
+        let ctrl = SaltAdmissionController::new(AdmissionPolicy::Salt, usize::MAX);
+        // Admit 1 session consuming entire usize::MAX budget:
+        let r1 = ctrl.try_admit(Some("s1"), usize::MAX);
+        assert_eq!(
+            r1,
+            SaltAdmissionOutcome::Admitted {
+                is_continuation: false,
+                reserved_budget_tokens: usize::MAX,
+            }
+        );
+        // Second new session at cap == used == usize::MAX MUST fail-fast 429 (zero panic!):
+        let r2 = ctrl.try_admit(Some("s2"), 1);
+        assert!(matches!(
+            r2,
+            SaltAdmissionOutcome::Rejected429 {
+                retry_after_secs: 1..=30,
+                used_budget_tokens,
+                capacity_tokens,
+                ..
+            } if used_budget_tokens == usize::MAX && capacity_tokens == usize::MAX
+        ));
+        assert_eq!(ctrl.stats().used_budget_tokens, usize::MAX);
     }
 }

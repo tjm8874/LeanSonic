@@ -159,6 +159,51 @@ impl BPauseState {
     }
 }
 
+/// SSOT constants for `serving/prefill_yield.rs`, `serving/salt_admission.rs`, and `host_ram.rs` (Issue `#1081`).
+pub const DEFAULT_PREFILL_YIELD_CHUNK_SSOT: usize = 8192;
+pub const DEFAULT_PREFILL_YIELD_MIN_CHUNKS_SSOT: usize = 2;
+pub const DEFAULT_PREFILL_ALONE_CHUNK_ROWS_SSOT: usize = 65536;
+pub const DEFAULT_PREFILL_ALONE_MIN_TAIL_SSOT: usize = 16384;
+pub const SHORT_PROMPT_FOLD_MAX_TOKS_SSOT: usize = 512;
+pub const DEFAULT_SHORT_FOLD_MIXED_BUDGET_TOKS_SSOT: usize = 2048;
+pub const SHORT_FOLD_MAX_LONG_WAIT_ROUNDS_SSOT: usize = 3;
+pub const SALT_IDLE_TTL_SECS_SSOT: u64 = 300;
+pub const SALT_MIN_RETRY_AFTER_SECS_SSOT: u64 = 1;
+pub const SALT_MAX_RETRY_AFTER_SECS_SSOT: u64 = 30;
+pub const SALT_MIN_LIFE_TABLE_SAMPLES_SSOT: u64 = 4;
+pub const CGROUP_V1_UNLIMITED_THRESHOLD_SSOT: u64 = 1152921504606846976;
+pub const HEAP_TRIM_MIN_DESTROYED_BYTES_SSOT: usize = 8388608;
+
+/// SSOT CLI / server session admission policy (`--admission-policy <off|salt>`, `#588`, `#1081`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum AdmissionPolicy {
+    /// Legacy unbounded admission (default, 100% backward-compatible identity).
+    #[default]
+    Off = 0,
+    /// SALT: Online Life-Table budget + first-turn fail-fast HTTP 429 + admitted-turn continuity.
+    Salt = 1,
+}
+
+impl AdmissionPolicy {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "false" | "0" => Ok(Self::Off),
+            "salt" | "on" | "true" | "1" => Ok(Self::Salt),
+            other => Err(format!(
+                "invalid --admission-policy `{other}` (expected `off` or `salt`)"
+            )),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Salt => "salt",
+        }
+    }
+}
+
 /// Hardware CUDA `gridDim.y` / `gridDim.z` ceiling (`2^16 - 1 = 65,535`, Issue `#497`).
 pub const CUDA_MAX_GRID_YZ: u32 = 65535;
 
