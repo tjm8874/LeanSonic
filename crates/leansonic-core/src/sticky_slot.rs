@@ -1152,27 +1152,45 @@ impl StickySlotTable {
         prompt: &[u32],
         dec: Option<&dyn TokenByteDecoder>,
     ) -> usize {
+        self.peek_idle_strict_reuse_len_filtered(prompt, dec, |_, _, _| true)
+    }
+
+    /// Issue `#1070`: Filtered read-only peek returning the longest `IdleCached` strict-prefix
+    /// reuse length (exact or BPE-respelled) passing `allow_live(slot_id, eff_len, reuse_len)`.
+    /// Matches [`Self::has_strict_prefix_hit_respelled_filtered`] 1-to-1 (`> 0` iff acquire hits).
+    pub fn peek_idle_strict_reuse_len_filtered(
+        &self,
+        prompt: &[u32],
+        dec: Option<&dyn TokenByteDecoder>,
+        allow_live: impl Fn(usize, usize, usize) -> bool,
+    ) -> usize {
         let mut best = 0usize;
-        for st in &self.slots {
-            if let StickySlotState::IdleCached { tokens, .. } = st {
-                let n = tokens.len();
-                if n > best && n < prompt.len() && prompt[..n] == tokens[..] {
-                    best = n;
+        if prompt.len() > 1 {
+            for (slot_id, st) in self.slots.iter().enumerate() {
+                if let StickySlotState::IdleCached { tokens, .. } = st {
+                    let n = tokens.len();
+                    if n > best
+                        && n < prompt.len()
+                        && prompt.starts_with(tokens.as_slice())
+                        && allow_live(slot_id, prompt.len(), n)
+                    {
+                        best = n;
+                    }
                 }
             }
         }
-        if best > 0 {
-            return best;
-        }
         if let Some(dec) = dec {
-            for st in &self.slots {
+            for (slot_id, st) in self.slots.iter().enumerate() {
                 if let StickySlotState::IdleCached { tokens, .. } = st {
                     if tokens.is_empty() {
                         continue;
                     }
                     let m = reconcile_respelled_prefix(tokens, prompt, dec);
                     if m.held_end == tokens.len() && m.prompt_end < prompt.len() {
-                        best = best.max(tokens.len());
+                        let eff_len = tokens.len() + (prompt.len() - m.prompt_end);
+                        if tokens.len() > best && allow_live(slot_id, eff_len, tokens.len()) {
+                            best = tokens.len();
+                        }
                     }
                 }
             }

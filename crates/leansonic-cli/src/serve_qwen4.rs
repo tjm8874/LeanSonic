@@ -301,14 +301,16 @@ impl Q4SlotCacheManager {
         best
     }
 
-    /// Issue `#1058`: `#1032`-qualified variant of [`Self::peek_best_reuse_len`] that verifies
-    /// `can_reuse_qwen4_prefix_zero_ulp_1032_ir` on checkpoint, active-clone, and disk candidates
-    /// so non-`0-ULP` checkpoints never wake followers prematurely or mask single-flight coalescing.
+    /// Issue `#1058` + `#1070`: `#1032`-qualified variant of [`Self::peek_best_reuse_len`] that
+    /// verifies `can_reuse_qwen4_prefix_zero_ulp_1032_ir` using each slot's effective (respelled)
+    /// length and `slot_has_decode(slot_id)` on live `IdleCached` hits, as well as on checkpoint,
+    /// active-clone, and disk candidates, matching acquire-time eligibility 1-to-1.
     pub fn peek_best_zero_ulp_reuse_len(
         &self,
         prompt: &[u32],
         max_b: u64,
         dec: Option<&dyn TokenByteDecoder>,
+        slot_has_decode: impl Fn(usize) -> bool,
     ) -> usize {
         let plen = prompt.len() as u64;
         let allow_ckpt = |pos: usize, mode: GdnRestQuantMode| -> bool {
@@ -320,19 +322,19 @@ impl Q4SlotCacheManager {
                 false,
             )
         };
-        let mut best = 0usize;
-        let strict_pos = self.slots.peek_idle_strict_reuse_len(prompt, dec);
-        if strict_pos > 0
-            && leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
-                plen,
-                strict_pos as u64,
-                max_b,
-                true,
-                false,
-            )
-        {
-            best = best.max(strict_pos);
-        }
+        let mut best = self.slots.peek_idle_strict_reuse_len_filtered(
+            prompt,
+            dec,
+            |slot_id, eff_len, reuse_len| {
+                leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                    eff_len as u64,
+                    reuse_len as u64,
+                    max_b,
+                    true,
+                    slot_has_decode(slot_id),
+                )
+            },
+        );
         best = best.max(self.slots.peek_idle_checkpoint_reuse_len_filtered(
             prompt,
             &self.gdn_store,
@@ -1517,6 +1519,7 @@ fn qwen4_scheduler(
                         &wf.job.prompt,
                         cur_max_b as u64,
                         Some(tok.as_ref()),
+                        |slot_id| gpu.slot_has_decode_tokens(slot_id),
                     );
                     let share_is_fp32 =
                         cache.single_flight_share_gdn_mode() == GdnRestQuantMode::ExactFp32;
@@ -8741,7 +8744,10 @@ mod qwen4_668_tests {
             Vec::new(),
         );
         assert_eq!(mgr.peek_best_reuse_len(&p, None), 32_767);
-        assert_eq!(mgr.peek_best_zero_ulp_reuse_len(&p, 4096, None), 0);
+        assert_eq!(
+            mgr.peek_best_zero_ulp_reuse_len(&p, 4096, None, |_| false),
+            0
+        );
 
         // Save 64-aligned 32,704 ExactFp32 -> 0-ULP peek cleanly selects 32,704!
         mgr.gdn_store.save_for_slot(
@@ -8756,7 +8762,83 @@ mod qwen4_668_tests {
             4,
             Vec::new(),
         );
-        assert_eq!(mgr.peek_best_zero_ulp_reuse_len(&p, 4096, None), 32_704);
+        assert_eq!(
+            mgr.peek_best_zero_ulp_reuse_len(&p, 4096, None, |_| false),
+            32_704
+        );
+
+        // Issue #1070 Drift-Audit 5-case regression matrix:
+        // Pre-wait `peek_best_zero_ulp_reuse_len` MUST match acquire-time
+        // `has_strict_prefix_hit_respelled_filtered` across BPE respelling effective lengths
+        // and slot decode history (`0=>"x", 1=>"a", 2=>"b", 3=>"ab"`).
+        struct MiniRespellDec;
+        impl leansonic_core::sticky_slot::TokenByteDecoder for MiniRespellDec {
+            fn token_bytes(&self, id: u32) -> &[u8] {
+                match id {
+                    0 => b"x",
+                    1 => b"a",
+                    2 => b"b",
+                    3 => b"ab",
+                    _ => b"",
+                }
+            }
+            fn is_special_token(&self, _id: u32) -> bool {
+                false
+            }
+        }
+        let dec = MiniRespellDec;
+        type Case1070 = (&'static [u32], &'static [u32], usize, bool, usize, bool);
+        let cases: &[Case1070] = &[
+            // (held_tail, prompt_repl, prompt_len, has_decode, expected_peek, expected_acquire)
+            (&[3], &[1, 2], 1056, false, 0, false), // eff_len 1055 -> suffix 31 < 32
+            (&[1, 2], &[3], 1055, false, 1024, true), // eff_len 1056 -> suffix 32 >= 32
+            (&[3], &[3], 1056, true, 0, false),     // decode history rejects reuse
+            (&[3], &[3], 1056, false, 1024, true),  // exact match, no decode -> valid
+            (&[3], &[1, 2], 1057, false, 1024, true), // eff_len 1056 -> suffix 32 >= 32
+        ];
+        for &(held_tail, prompt_repl, prompt_len, has_decode, exp_peek, exp_acq) in cases {
+            let mut m = Q4SlotCacheManager::new(4, 0, true, "nvfp4");
+            let prefix_zeros = 1024 - held_tail.len();
+            let mut held = vec![0u32; prefix_zeros];
+            held.extend_from_slice(held_tail);
+            assert_eq!(held.len(), 1024);
+
+            let mut prompt = vec![0u32; prefix_zeros];
+            prompt.extend_from_slice(prompt_repl);
+            prompt.resize(prompt_len, 0);
+
+            let a = m.slots.acquire(&held).expect("acquire slot");
+            m.slots.release_cached(a.slot_id, held);
+
+            let peek_len =
+                m.peek_best_zero_ulp_reuse_len(&prompt, 4096, Some(&dec), |_| has_decode);
+            let acq_ok = m.slots.has_strict_prefix_hit_respelled_filtered(
+                &prompt,
+                Some(&dec),
+                |_slot_id, eff_len, reuse_len| {
+                    leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                        eff_len as u64,
+                        reuse_len as u64,
+                        4096,
+                        true,
+                        has_decode,
+                    )
+                },
+            );
+            assert_eq!(
+                peek_len, exp_peek,
+                "case {held_tail:?}->{prompt_repl:?} len={prompt_len} dec={has_decode}"
+            );
+            assert_eq!(
+                acq_ok, exp_acq,
+                "case {held_tail:?}->{prompt_repl:?} len={prompt_len} dec={has_decode}"
+            );
+            assert_eq!(
+                peek_len > 0,
+                acq_ok,
+                "peek > 0 MUST match acquire eligibility"
+            );
+        }
     }
 
     /// Issue `#1058`: Real Blackwell GPU ABBA 6-cycle benchmark across Arm A (legacy unaligned),
