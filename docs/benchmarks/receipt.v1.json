@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
-  "theorem_count": 6508,
-  "module_count": 94,
+  "theorem_count": 6541,
+  "module_count": 95,
   "emit_kernel_theorem_count": 57,
   "locked_theorem_count": 240,
   "theorem_locks_sha256": "bbc7944f0d52246f4cd1aedb66a70142f647044c4c9ba317cdd1c757b6304dbd",
