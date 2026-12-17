@@ -2925,6 +2925,28 @@ impl StreamingDiskParkStore {
         loop_adapter_sha: &str,
         loop_passes: u32,
     ) -> usize {
+        self.peek_longest_prefix_len_filtered(
+            model_sha,
+            quant_mode,
+            prompt,
+            loop_adapter_sha,
+            loop_passes,
+            |_| true,
+        )
+    }
+
+    /// Issue `#1113`: Read-only filtered variant of [`Self::peek_longest_prefix_len`] allowing
+    /// callers to align pre-wait peek provenance (`e.pure_prefill_verified`) with restore-time
+    /// eligibility without mutating LRU/budget state or allocating.
+    pub fn peek_longest_prefix_len_filtered(
+        &self,
+        model_sha: &str,
+        quant_mode: &str,
+        prompt: &[u32],
+        loop_adapter_sha: &str,
+        loop_passes: u32,
+        mut filter: impl FnMut(&StreamedDiskParkEntry) -> bool,
+    ) -> usize {
         self.entries
             .iter()
             .filter(|e| {
@@ -2932,6 +2954,7 @@ impl StreamingDiskParkStore {
                     && e.key.quant_mode == quant_mode
                     && e.key.loop_adapter_sha == loop_adapter_sha
                     && e.key.loop_passes == loop_passes
+                    && filter(e)
                     && e.tokens.len() < prompt.len()
                     && prompt.starts_with(&e.tokens)
             })
