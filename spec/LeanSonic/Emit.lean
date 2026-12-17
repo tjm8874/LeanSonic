@@ -247,6 +247,40 @@ def emitRustSpec : String :=
     , "pub const EPISODIC_MMR_STOP_THRESHOLD_BP_SSOT: u64 = " ++ toString LeanSonic.Proofs.EpisodicRecall1083.episodicMmrStopThresholdBp1083 ++ ";"
     , "pub const EPISODIC_MMR_BP_SCALE_SSOT: u64 = " ++ toString LeanSonic.Proofs.EpisodicRecall1083.episodicMmrBpScale1083 ++ ";"
     , ""
+    , "/// SSOT constants and closed role enum for Front Interior Anchor & EditBoundaryTracker (`sticky_slot.rs`, Issue `#1082`)."
+    , "pub const EDIT_MIN_DIV_POS_SSOT: usize = " ++ toString LeanSonic.Proofs.FrontAnchorEdit1082.editMinDivPos1082 ++ ";"
+    , "pub const EDIT_DEFAULT_CHUNK_ALIGN_SSOT: usize = " ++ toString LeanSonic.Proofs.FrontAnchorEdit1082.editDefaultChunkAlign1082 ++ ";"
+    , "pub const EDIT_TRACKER_MAX_ENTRIES_SSOT: usize = " ++ toString LeanSonic.Proofs.FrontAnchorEdit1082.editTrackerMaxEntries1082 ++ ";"
+    , ""
+    , "/// Closed 3-role checkpoint protection enum (`GdnPromptEndStore`, `#1023`, `#1082`)."
+    , "#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]"
+    , "#[repr(u8)]"
+    , "pub enum GdnCheckpointRole {"
+    , "    /// Standard unprotected turn-end checkpoint (evicted first by LRU)."
+    , "    #[default]"
+    , "    TurnEnd = 0,"
+    , "    /// Pre-tool-call turn anchor (`#1023`, at most 1 per slot, never clears `FrontInteriorAnchor`)."
+    , "    TurnAnchor = 1,"
+    , "    /// Front interior edit-boundary anchor (`#1082`, at most 1 per slot, protected across >= 8 turns)."
+    , "    FrontInteriorAnchor = 2,"
+    , "}"
+    , ""
+    , "impl GdnCheckpointRole {"
+    , "    #[inline]"
+    , "    pub const fn as_u64(self) -> u64 {"
+    , "        self as u64"
+    , "    }"
+    , ""
+    , "    #[inline]"
+    , "    pub const fn from_u64(code: u64) -> Self {"
+    , "        match code {"
+    , "            1 => Self::TurnAnchor,"
+    , "            2 => Self::FrontInteriorAnchor,"
+    , "            _ => Self::TurnEnd,"
+    , "        }"
+    , "    }"
+    , "}"
+    , ""
     , "/// SSOT CLI / server session admission policy (`--admission-policy <off|salt>`, `#588`, `#1081`)."
     , "#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]"
     , "#[repr(u8)]"
@@ -1345,6 +1379,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.twoStageSingleFlight1045Fns ++
         LeanSonic.Proofs.preEvictZeroUlp1067Fns ++
         LeanSonic.Proofs.bimodalLeaderSwap1075Fns ++
+        LeanSonic.Proofs.FrontAnchorEdit1082.frontAnchorEdit1082Fns ++
         LeanSonic.Proofs.elasticSlotBorrow1056Fns ++
         LeanSonic.Proofs.WeaverTree.weaverTree1056Fns ++
         LeanSonic.Proofs.BevyScheduler.bevyScheduler1056Fns ++

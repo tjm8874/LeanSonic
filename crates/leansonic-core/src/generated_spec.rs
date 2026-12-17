@@ -185,6 +185,40 @@ pub const EPISODIC_MMR_LAMBDA_BP_SSOT: u64 = 6500;
 pub const EPISODIC_MMR_STOP_THRESHOLD_BP_SSOT: u64 = 4000;
 pub const EPISODIC_MMR_BP_SCALE_SSOT: u64 = 10000;
 
+/// SSOT constants and closed role enum for Front Interior Anchor & EditBoundaryTracker (`sticky_slot.rs`, Issue `#1082`).
+pub const EDIT_MIN_DIV_POS_SSOT: usize = 512;
+pub const EDIT_DEFAULT_CHUNK_ALIGN_SSOT: usize = 4096;
+pub const EDIT_TRACKER_MAX_ENTRIES_SSOT: usize = 64;
+
+/// Closed 3-role checkpoint protection enum (`GdnPromptEndStore`, `#1023`, `#1082`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum GdnCheckpointRole {
+    /// Standard unprotected turn-end checkpoint (evicted first by LRU).
+    #[default]
+    TurnEnd = 0,
+    /// Pre-tool-call turn anchor (`#1023`, at most 1 per slot, never clears `FrontInteriorAnchor`).
+    TurnAnchor = 1,
+    /// Front interior edit-boundary anchor (`#1082`, at most 1 per slot, protected across >= 8 turns).
+    FrontInteriorAnchor = 2,
+}
+
+impl GdnCheckpointRole {
+    #[inline]
+    pub const fn as_u64(self) -> u64 {
+        self as u64
+    }
+
+    #[inline]
+    pub const fn from_u64(code: u64) -> Self {
+        match code {
+            1 => Self::TurnAnchor,
+            2 => Self::FrontInteriorAnchor,
+            _ => Self::TurnEnd,
+        }
+    }
+}
+
 /// SSOT CLI / server session admission policy (`--admission-policy <off|salt>`, `#588`, `#1081`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
