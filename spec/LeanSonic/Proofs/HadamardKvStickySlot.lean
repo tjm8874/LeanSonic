@@ -16,3 +16,5 @@ import LeanSonic.Proofs.HadamardKvStickySlot.FrontAnchorEdit1082
 import LeanSonic.Proofs.HadamardKvStickySlot.IdleMultiSelect1084
 import LeanSonic.Proofs.HadamardKvStickySlot.ActiveVsIdleCkpt1085
 import LeanSonic.Proofs.HadamardKvStickySlot.DiskPopBeforePark1097
+import LeanSonic.Proofs.HadamardKvStickySlot.RamPreTakeGuard1098
+import LeanSonic.Proofs.HadamardKvStickySlot.NvmeUnlinkRetry1106

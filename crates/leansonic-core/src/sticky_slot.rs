@@ -3079,6 +3079,11 @@ pub struct ParkedPromptEntry {
     pub tokens: Vec<u32>,
     pub snapshot: ParkedPromptSnapshot,
     pub last_used: u64,
+    /// Issue `#1098`: `true` iff this snapshot was captured from a verified pure-prefill slot
+    /// (`!slot_has_decode_tokens`) without post-decode GEMV contamination.
+    pub pure_prefill_verified: bool,
+    /// Issue `#1098`: `true` iff this snapshot's GDN state was captured in `ExactFp32`.
+    pub gdn_exact_fp32: bool,
 }
 
 /// Bounded LRU Host-RAM Prompt/Recurrent State Parking Pool (Issue #398).
@@ -3108,6 +3113,10 @@ pub struct PromptParkPool {
     /// Number of superseded (strict-prefix or `<= 25%` checkpoint-covered tail-rewritten)
     /// entries reclaimed before LRU eviction (`#966`).
     pub superseded_drops: u64,
+    /// Issue `#1098`: Number of matched parked RAM entries preserved (NOT popped) because the
+    /// caller's pre-take eligibility guard (e.g. `#1032` short suffix / mode / purity) rejected
+    /// reuse for the current prompt alone.
+    pub pre_take_rejects_1098: u64,
 }
 
 /// Longest common token prefix length (`#966`).
@@ -3158,6 +3167,7 @@ impl PromptParkPool {
             spare_kv_reuses: 0,
             heap_trims: 0,
             superseded_drops: 0,
+            pre_take_rejects_1098: 0,
         }
     }
 
@@ -3351,16 +3361,17 @@ impl PromptParkPool {
         dropped
     }
 
-    /// Parks `(key, tokens, snapshot)` into the bounded LRU pool, reclaiming any superseded
-    /// strict-prefix or `<= 25%` checkpoint-covered tail-rewritten snapshots (`#966`) and
-    /// releasing any spare recycled buffer BEFORE evicting unrelated entries.
-    /// Returns `false` if `snapshot.resident_bytes() > budget_bytes`.
-    pub fn park_with_checkpoints(
+    /// Parks `(key, tokens, snapshot)` with explicit pure-prefill & `ExactFp32` provenance (`#1098`),
+    /// reclaiming any superseded snapshots (`#966`) and spare recycled buffer BEFORE evicting
+    /// unrelated entries. Returns `false` if `snapshot.resident_bytes() > budget_bytes`.
+    pub fn park_with_checkpoints_and_provenance(
         &mut self,
         key: PromptParkKey,
         tokens: Vec<u32>,
         snapshot: ParkedPromptSnapshot,
         checkpoints: &[usize],
+        pure_prefill_verified: bool,
+        gdn_exact_fp32: bool,
     ) -> bool {
         let entry_bytes = snapshot.resident_bytes();
         if entry_bytes == 0 || entry_bytes > self.budget_bytes {
@@ -3422,6 +3433,8 @@ impl PromptParkPool {
             tokens,
             snapshot,
             last_used: self.tick,
+            pure_prefill_verified,
+            gdn_exact_fp32,
         });
         if self.spare_kv_bytes() > self.spare_kv_cap_limit() {
             if let Some(b) = self.spare_kv_buf.take() {
@@ -3434,6 +3447,20 @@ impl PromptParkPool {
         // trim Linux glibc `[heap]` at most once per `park()` call (`destroyed_bytes >= 8 MiB`).
         self.maybe_trim_heap(destroyed_bytes);
         true
+    }
+
+    /// Parks `(key, tokens, snapshot)` into the bounded LRU pool, reclaiming any superseded
+    /// strict-prefix or `<= 25%` checkpoint-covered tail-rewritten snapshots (`#966`) and
+    /// releasing any spare recycled buffer BEFORE evicting unrelated entries.
+    /// Returns `false` if `snapshot.resident_bytes() > budget_bytes`.
+    pub fn park_with_checkpoints(
+        &mut self,
+        key: PromptParkKey,
+        tokens: Vec<u32>,
+        snapshot: ParkedPromptSnapshot,
+        checkpoints: &[usize],
+    ) -> bool {
+        self.park_with_checkpoints_and_provenance(key, tokens, snapshot, checkpoints, false, false)
     }
 
     /// Parks `(key, tokens, snapshot)` into the bounded LRU pool, releasing any superseded
@@ -3546,19 +3573,25 @@ impl PromptParkPool {
             .map(|(entry, eff)| (entry.clone(), eff))
     }
 
-    /// Issue #728 (`Pop-Before-Park`, `HadamardKvStickySlot.lean::host_park_pop_before_park_ping_pong`):
-    /// Zero-copy ownership pop (`swap_remove`, `0 B` clone) of the longest strict-prefix parked
-    /// snapshot matching `(model_sha, quant_mode)` and optional `expected_loop_passes`.
-    /// Immediately releases `entry.snapshot.byte_len()` from `used_bytes` so a subsequent
-    /// `park(evicted)` of another conversation `B` succeeds whenever `max(size(A), size(B)) <= budget`
-    /// without evicting `A` or failing under `size(A) + size(B) > budget`.
-    pub fn take_longest_prefix_respelled_matching(
+    /// Issue `#1098` + `#728`: Separates selection (exact token-ID prefix first, else BPE-respelled
+    /// longest strict prefix) from destructive ownership pop (`swap_remove`).
+    ///
+    /// Computes the effective prompt length (`prompt.len()` for exact match, or
+    /// `entry.tokens.len() + (prompt.len() - prompt_end)` for BPE respelling) and invokes
+    /// `allow_selected(&entry, eff_len)` **BEFORE** mutating the pool or allocating `eff`.
+    /// - If `allow_selected` returns `false`: increments `pre_take_rejects_1098` and returns `None`
+    ///   with `entries` order, LRU `last_used`, `used_bytes`, `restores`, and `spare_kv_buf`
+    ///   completely unchanged (verified in `RamPreTakeGuard1098.lean`).
+    /// - If `allow_selected` returns `true`: pops via `swap_remove`, subtracts `resident_bytes()`,
+    ///   increments `restores`, and builds `eff` only when respelled (preserving `#728` order).
+    pub fn take_longest_prefix_respelled_matching_if(
         &mut self,
         model_sha: &str,
         quant_mode: &str,
         expected_loop_passes: Option<u32>,
         prompt: &[u32],
         dec: Option<&dyn TokenByteDecoder>,
+        allow_selected: impl Fn(&ParkedPromptEntry, usize) -> bool,
     ) -> Option<(ParkedPromptEntry, Option<Vec<u32>>)> {
         let loop_ok =
             |e: &ParkedPromptEntry| expected_loop_passes.is_none_or(|lp| e.key.loop_passes == lp);
@@ -3576,40 +3609,79 @@ impl PromptParkPool {
                 best_exact = Some((idx, n));
             }
         }
-        if let Some((idx, _)) = best_exact {
-            let entry = self.entries.swap_remove(idx);
-            self.used_bytes = self
-                .used_bytes
-                .saturating_sub(entry.snapshot.resident_bytes());
-            self.restores += 1;
-            return Some((entry, None));
-        }
-
-        let dec = dec?;
-        let mut best_respell: Option<(usize, usize, usize)> = None;
-        for (idx, e) in self.entries.iter().enumerate() {
-            let n = e.tokens.len();
-            if e.key.model_sha == model_sha && e.key.quant_mode == quant_mode && loop_ok(e) && n > 0
-            {
-                let m = reconcile_respelled_prefix(&e.tokens, prompt, dec);
-                if m.held_end == n
-                    && m.prompt_end < prompt.len()
-                    && best_respell.is_none_or(|(_, best_n, _)| n > best_n)
+        let selected: Option<(usize, Option<usize>)> = if let Some((idx, _)) = best_exact {
+            Some((idx, None))
+        } else if let Some(dec) = dec {
+            let mut best_respell: Option<(usize, usize, usize)> = None;
+            for (idx, e) in self.entries.iter().enumerate() {
+                let n = e.tokens.len();
+                if e.key.model_sha == model_sha
+                    && e.key.quant_mode == quant_mode
+                    && loop_ok(e)
+                    && n > 0
                 {
-                    best_respell = Some((idx, n, m.prompt_end));
+                    let m = reconcile_respelled_prefix(&e.tokens, prompt, dec);
+                    if m.held_end == n
+                        && m.prompt_end < prompt.len()
+                        && best_respell.is_none_or(|(_, best_n, _)| n > best_n)
+                    {
+                        best_respell = Some((idx, n, m.prompt_end));
+                    }
                 }
             }
+            best_respell.map(|(idx, _, prompt_end)| (idx, Some(prompt_end)))
+        } else {
+            None
+        };
+
+        let (idx, respell_prompt_end) = selected?;
+        let eff_len = match respell_prompt_end {
+            None => prompt.len(),
+            Some(prompt_end) => self.entries[idx]
+                .tokens
+                .len()
+                .saturating_add(prompt.len().saturating_sub(prompt_end)),
+        };
+        if !allow_selected(&self.entries[idx], eff_len) {
+            self.pre_take_rejects_1098 = self.pre_take_rejects_1098.saturating_add(1);
+            return None;
         }
-        let (idx, _, prompt_end) = best_respell?;
         let entry = self.entries.swap_remove(idx);
         self.used_bytes = self
             .used_bytes
             .saturating_sub(entry.snapshot.resident_bytes());
         self.restores += 1;
-        let mut eff = Vec::with_capacity(entry.tokens.len() + (prompt.len() - prompt_end));
-        eff.extend_from_slice(&entry.tokens);
-        eff.extend_from_slice(&prompt[prompt_end..]);
-        Some((entry, Some(eff)))
+        let eff = respell_prompt_end.map(|prompt_end| {
+            let mut v = Vec::with_capacity(entry.tokens.len() + (prompt.len() - prompt_end));
+            v.extend_from_slice(&entry.tokens);
+            v.extend_from_slice(&prompt[prompt_end..]);
+            v
+        });
+        Some((entry, eff))
+    }
+
+    /// Issue #728 (`Pop-Before-Park`, `HadamardKvStickySlot.lean::host_park_pop_before_park_ping_pong`):
+    /// Zero-copy ownership pop (`swap_remove`, `0 B` clone) of the longest strict-prefix parked
+    /// snapshot matching `(model_sha, quant_mode)` and optional `expected_loop_passes`.
+    /// Immediately releases `entry.snapshot.byte_len()` from `used_bytes` so a subsequent
+    /// `park(evicted)` of another conversation `B` succeeds whenever `max(size(A), size(B)) <= budget`
+    /// without evicting `A` or failing under `size(A) + size(B) > budget`.
+    pub fn take_longest_prefix_respelled_matching(
+        &mut self,
+        model_sha: &str,
+        quant_mode: &str,
+        expected_loop_passes: Option<u32>,
+        prompt: &[u32],
+        dec: Option<&dyn TokenByteDecoder>,
+    ) -> Option<(ParkedPromptEntry, Option<Vec<u32>>)> {
+        self.take_longest_prefix_respelled_matching_if(
+            model_sha,
+            quant_mode,
+            expected_loop_passes,
+            prompt,
+            dec,
+            |_, _| true,
+        )
     }
 
     pub fn take_longest_prefix_respelled(
@@ -6793,5 +6865,351 @@ mod statetier_nvfp4_tests {
             assert_eq!(got_a.role(), GdnCheckpointRole::TurnEnd);
             assert_eq!(got_a.ssm_blob, vec![0xAA; 16]);
         }
+    }
+
+    #[test]
+    fn red_green_1098_ram_pre_take_guard_6048_matrix_and_invariants() {
+        use super::{ParkedPromptSnapshot, PromptParkKey, PromptParkPool, TokenByteDecoder};
+        use crate::generated_low_ir::{
+            can_reuse_qwen4_prefix_zero_ulp_1032_ir, should_take_parked_ram_entry_1098_ir,
+        };
+
+        // 1. Exhaustive 6,048-case matrix from Issue #1098:
+        //    K in {16384,18432,32768,62464,65536,65600}, max_b in {4096,8192,18432,32768},
+        //    first_add in 1..=63, second_add in {64,128,192,256}.
+        let mut reject_then_accept = 0usize;
+        let mut accept_first = 0usize;
+        let mut total = 0usize;
+        for &k in &[16_384u64, 18_432, 32_768, 62_464, 65_536, 65_600] {
+            for &max_b in &[4_096u64, 8_192, 18_432, 32_768] {
+                for first_add in 1u64..=63 {
+                    for &second_add in &[64u64, 128, 192, 256] {
+                        total += 1;
+                        let ok1 = should_take_parked_ram_entry_1098_ir(
+                            true,
+                            true,
+                            true,
+                            true,
+                            can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                                k + first_add,
+                                k,
+                                max_b,
+                                true,
+                                false,
+                            ),
+                        );
+                        let ok2 = should_take_parked_ram_entry_1098_ir(
+                            true,
+                            true,
+                            true,
+                            true,
+                            can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                                k + second_add,
+                                k,
+                                max_b,
+                                true,
+                                false,
+                            ),
+                        );
+                        assert!(
+                            ok2,
+                            "second_add={second_add} must be eligible for k={k}, max_b={max_b}"
+                        );
+                        if ok1 {
+                            accept_first += 1;
+                        } else {
+                            reject_then_accept += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(total, 6_048);
+        assert_eq!(reject_then_accept, 1_860);
+        assert_eq!(accept_first, 4_188);
+
+        // 2. Exact rejection state invariance & revisit recovery (exact ID + spare + LRU order).
+        let snap = |sz: usize| ParkedPromptSnapshot {
+            kv_bytes: vec![0xAA; sz],
+            recurrent_bytes: vec![0xBB; 64],
+        };
+        let mut pool = PromptParkPool::new(8192);
+        let p_toks: Vec<u32> = (1..=65_536u32).collect();
+        let q_toks: Vec<u32> = (200_000..202_048u32).collect();
+        let key_p = PromptParkKey::from_tokens_with_loop("q4", "fp16", &p_toks, "", 1);
+        let key_q = PromptParkKey::from_tokens_with_loop("q4", "fp16", &q_toks, "", 1);
+        assert!(pool.park_with_checkpoints_and_provenance(
+            key_p.clone(),
+            p_toks.clone(),
+            snap(1024),
+            &[],
+            true,
+            true,
+        ));
+        assert!(pool.park_with_checkpoints_and_provenance(
+            key_q.clone(),
+            q_toks.clone(),
+            snap(1024),
+            &[],
+            true,
+            true,
+        ));
+        pool.recycle_kv_buf(Vec::with_capacity(512));
+
+        let used_before = pool.used_bytes();
+        let spare_before = pool.spare_kv_bytes();
+        let order_before: Vec<(usize, u64)> = pool
+            .entries
+            .iter()
+            .map(|e| (e.tokens.len(), e.last_used))
+            .collect();
+
+        let mut p_plus_16 = p_toks.clone();
+        p_plus_16.extend(900_000..900_016u32);
+        let max_b = 18_432u64;
+        let rej = pool.take_longest_prefix_respelled_matching_if(
+            "q4",
+            "fp16",
+            Some(1),
+            &p_plus_16,
+            None,
+            |e, eff_len| {
+                should_take_parked_ram_entry_1098_ir(
+                    e.pure_prefill_verified,
+                    e.gdn_exact_fp32,
+                    true,
+                    true,
+                    can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                        eff_len as u64,
+                        e.tokens.len() as u64,
+                        max_b,
+                        true,
+                        !e.pure_prefill_verified,
+                    ),
+                )
+            },
+        );
+        assert!(rej.is_none(), "P+16 must be rejected before swap_remove");
+        assert_eq!(pool.pre_take_rejects_1098, 1);
+        assert_eq!(pool.restores, 0, "restores must stay 0 on pre-take reject");
+        assert_eq!(pool.used_bytes(), used_before);
+        assert_eq!(pool.spare_kv_bytes(), spare_before);
+        let order_after: Vec<(usize, u64)> = pool
+            .entries
+            .iter()
+            .map(|e| (e.tokens.len(), e.last_used))
+            .collect();
+        assert_eq!(
+            order_after, order_before,
+            "entries order & LRU must be invariant"
+        );
+
+        // Now P+128 must succeed and pop P cleanly!
+        let mut p_plus_128 = p_toks.clone();
+        p_plus_128.extend(910_000..910_128u32);
+        let hit = pool.take_longest_prefix_respelled_matching_if(
+            "q4",
+            "fp16",
+            Some(1),
+            &p_plus_128,
+            None,
+            |e, eff_len| {
+                should_take_parked_ram_entry_1098_ir(
+                    e.pure_prefill_verified,
+                    e.gdn_exact_fp32,
+                    true,
+                    true,
+                    can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                        eff_len as u64,
+                        e.tokens.len() as u64,
+                        max_b,
+                        true,
+                        !e.pure_prefill_verified,
+                    ),
+                )
+            },
+        );
+        let (entry, eff) = hit.expect("P+128 must recover preserved P");
+        assert_eq!(entry.tokens.len(), 65_536);
+        assert!(eff.is_none());
+        assert_eq!(pool.restores, 1);
+        assert_eq!(pool.pre_take_rejects_1098, 1);
+        assert_eq!(pool.len(), 1);
+
+        // 3. BPE respelling path: computes eff_len = held_len + (prompt.len - prompt_end) BEFORE pop!
+        struct TinyDec;
+        impl TokenByteDecoder for TinyDec {
+            fn token_bytes(&self, id: u32) -> &[u8] {
+                match id {
+                    1 => b"a",
+                    2 => b"b",
+                    3 => b"ab",
+                    _ => b"x",
+                }
+            }
+            fn is_special_token(&self, _id: u32) -> bool {
+                false
+            }
+        }
+        let mut rp = PromptParkPool::new(4096);
+        let mut held = vec![1u32; 65_534];
+        held.push(1);
+        held.push(2); // ends with "a","b" (len = 65_536)
+        let key_r = PromptParkKey::from_tokens_with_loop("q4", "fp16", &held, "", 1);
+        assert!(rp.park_with_checkpoints_and_provenance(
+            key_r,
+            held.clone(),
+            snap(512),
+            &[],
+            true,
+            true,
+        ));
+        // Respelled prompt merges trailing (1,2) -> (3) ("ab"), plus 16 new tokens -> eff_len = 65536 + 16 -> REJECT!
+        let mut resp_short = vec![1u32; 65_534];
+        resp_short.push(3);
+        resp_short.extend(std::iter::repeat_n(99u32, 16));
+        assert!(rp
+            .take_longest_prefix_respelled_matching_if(
+                "q4",
+                "fp16",
+                Some(1),
+                &resp_short,
+                Some(&TinyDec),
+                |e, eff_len| {
+                    assert_eq!(eff_len, 65_536 + 16);
+                    should_take_parked_ram_entry_1098_ir(
+                        e.pure_prefill_verified,
+                        e.gdn_exact_fp32,
+                        true,
+                        true,
+                        can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                            eff_len as u64,
+                            e.tokens.len() as u64,
+                            max_b,
+                            true,
+                            !e.pure_prefill_verified,
+                        ),
+                    )
+                },
+            )
+            .is_none());
+        assert_eq!(rp.len(), 1);
+        assert_eq!(rp.restores, 0);
+        assert_eq!(rp.pre_take_rejects_1098, 1);
+
+        // Respelled prompt with 32 new tokens -> eff_len = 65536 + 32 -> ACCEPT!
+        let mut resp_ok = vec![1u32; 65_534];
+        resp_ok.push(3);
+        resp_ok.extend(std::iter::repeat_n(99u32, 32));
+        let (re, re_eff) = rp
+            .take_longest_prefix_respelled_matching_if(
+                "q4",
+                "fp16",
+                Some(1),
+                &resp_ok,
+                Some(&TinyDec),
+                |e, eff_len| {
+                    assert_eq!(eff_len, 65_536 + 32);
+                    should_take_parked_ram_entry_1098_ir(
+                        e.pure_prefill_verified,
+                        e.gdn_exact_fp32,
+                        true,
+                        true,
+                        can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                            eff_len as u64,
+                            e.tokens.len() as u64,
+                            max_b,
+                            true,
+                            !e.pure_prefill_verified,
+                        ),
+                    )
+                },
+            )
+            .expect("respelled +32 must restore preserved entry");
+        assert_eq!(re.tokens.len(), 65_536);
+        assert_eq!(re_eff.unwrap().len(), 65_536 + 32);
+        assert_eq!(rp.restores, 1);
+
+        // 4. Provenance discipline: legacy `park()` (unknown), decode-mixed, and RestingInt8 rejected.
+        for (pure, fp32, label) in [
+            (false, true, "decode_mixed"),
+            (true, false, "resting_int8"),
+            (false, false, "legacy_unknown"),
+        ] {
+            let mut bad_pool = PromptParkPool::new(4096);
+            assert!(bad_pool.park_with_checkpoints_and_provenance(
+                key_p.clone(),
+                p_toks.clone(),
+                snap(512),
+                &[],
+                pure,
+                fp32,
+            ));
+            let res = bad_pool.take_longest_prefix_respelled_matching_if(
+                "q4",
+                "fp16",
+                Some(1),
+                &p_plus_128,
+                None,
+                |e, eff_len| {
+                    should_take_parked_ram_entry_1098_ir(
+                        e.pure_prefill_verified,
+                        e.gdn_exact_fp32,
+                        true,
+                        true,
+                        can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                            eff_len as u64,
+                            e.tokens.len() as u64,
+                            max_b,
+                            true,
+                            !e.pure_prefill_verified,
+                        ),
+                    )
+                },
+            );
+            assert!(res.is_none(), "{label} entry must never be salvaged");
+            assert_eq!(bad_pool.restores, 0);
+        }
+
+        // 5. Tight-budget #728 preservation + normal LRU eviction when preserved entry exceeds budget.
+        let mut tight = PromptParkPool::new(1500); // each snap(1024) = 1088 B: 1088 <= 1500 < 2176
+        assert!(tight.park_with_checkpoints_and_provenance(
+            key_p.clone(),
+            p_toks.clone(),
+            snap(1024),
+            &[],
+            true,
+            true,
+        ));
+        // Reject P+16 -> P stays; then park Q (1088 B) -> normal LRU evicts P!
+        assert!(tight
+            .take_longest_prefix_respelled_matching_if(
+                "q4",
+                "fp16",
+                Some(1),
+                &p_plus_16,
+                None,
+                |e, eff_len| can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                    eff_len as u64,
+                    e.tokens.len() as u64,
+                    max_b,
+                    e.gdn_exact_fp32,
+                    !e.pure_prefill_verified,
+                ),
+            )
+            .is_none());
+        assert!(tight.park_with_checkpoints_and_provenance(
+            key_q,
+            q_toks,
+            snap(1024),
+            &[],
+            true,
+            true,
+        ));
+        assert_eq!(
+            tight.evictions, 1,
+            "preserved entry must not block normal LRU eviction"
+        );
+        assert!(tight.used_bytes() <= tight.budget_bytes());
     }
 }

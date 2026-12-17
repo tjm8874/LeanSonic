@@ -2394,34 +2394,62 @@ impl StreamingDiskEvictor {
         self.states.remove(&session_id);
     }
 
-    /// Issue `#1097`: Checked variant of [`Self::remove_session`] that propagates filesystem
-    /// unlink errors (ignoring `ErrorKind::NotFound`) instead of silently dropping them, so
-    /// tight-budget pop-before-park stops `Y`'s write if `X`'s disk space cannot be reclaimed.
-    pub fn remove_session_checked(&mut self, session_id: u64) -> Result<(), String> {
+    /// Issue `#1106`: Classifies unlink of `(final_p, tmp_p)` via Lean 4 SSOT
+    /// `nvme_unlink_classify_outcome_1106_ir` into `0 = Completed`, `1 = TmpOnlyRemains`, or
+    /// `2 = FinalRemains`. Always attempts both paths so a failing `tmp_p` never hides whether
+    /// `final_p` was already deleted.
+    pub fn remove_session_classified_1106(&mut self, session_id: u64) -> (u64, Option<String>) {
         let final_p = self.final_path(session_id);
-        match fs::remove_file(&final_p) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(format!(
+        let final_res = fs::remove_file(&final_p);
+        let final_deleted = final_res
+            .as_ref()
+            .map_or_else(|e| e.kind() == std::io::ErrorKind::NotFound, |()| true);
+        let tmp_p = self.tmp_path(session_id);
+        let tmp_res = fs::remove_file(&tmp_p);
+        let tmp_deleted = tmp_res
+            .as_ref()
+            .map_or_else(|e| e.kind() == std::io::ErrorKind::NotFound, |()| true);
+        let outcome = crate::generated_low_ir::nvme_unlink_classify_outcome_1106_ir(
+            final_deleted,
+            tmp_deleted,
+        );
+        if !crate::generated_low_ir::nvme_unlink_needs_retry_1106_ir(outcome) {
+            self.states.remove(&session_id);
+            return (outcome, None);
+        }
+        let err = final_res
+            .err()
+            .filter(|e| e.kind() != std::io::ErrorKind::NotFound)
+            .map(|e| {
+                format!(
                     "failed to unlink committed NVMe snapshot {}: {e}",
                     final_p.display()
-                ));
-            }
+                )
+            })
+            .or_else(|| {
+                tmp_res
+                    .err()
+                    .filter(|e| e.kind() != std::io::ErrorKind::NotFound)
+                    .map(|e| {
+                        format!(
+                            "failed to unlink temp NVMe snapshot {}: {e}",
+                            tmp_p.display()
+                        )
+                    })
+            })
+            .unwrap_or_else(|| "NVMe unlink incomplete".to_string());
+        (outcome, Some(err))
+    }
+
+    /// Issue `#1097` / `#1106`: Checked variant of [`Self::remove_session`] delegating to
+    /// [`Self::remove_session_classified_1106`].
+    pub fn remove_session_checked(&mut self, session_id: u64) -> Result<(), String> {
+        let (outcome, err) = self.remove_session_classified_1106(session_id);
+        if crate::generated_low_ir::nvme_unlink_needs_retry_1106_ir(outcome) {
+            Err(err.unwrap_or_else(|| "NVMe unlink incomplete".to_string()))
+        } else {
+            Ok(())
         }
-        let tmp_p = self.tmp_path(session_id);
-        match fs::remove_file(&tmp_p) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(format!(
-                    "failed to unlink temp NVMe snapshot {}: {e}",
-                    tmp_p.display()
-                ));
-            }
-        }
-        self.states.remove(&session_id);
-        Ok(())
     }
 }
 
@@ -2471,6 +2499,19 @@ pub enum DiskRestoreStrategy {
     DirectSplitRead,
 }
 
+/// Non-restorable unlink-retry tombstone tracked by `StreamingDiskParkStore` (`#1106`).
+///
+/// Created when a corrupt or unlinked snapshot fails filesystem deletion (`FinalRemains` or
+/// `TmpOnlyRemains`). Never re-added to restorable `entries`; retried via Lean 4 SSOT
+/// `nvme_unlink_reclaimable_bytes_1106_ir` / `nvme_unlink_needs_retry_1106_ir` so disk capacity is
+/// recovered cleanly once the file disappears with zero undercounting and zero double-free.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingUnlinkTombstone1106 {
+    pub session_id: u64,
+    pub accounted_bytes: usize,
+    pub bytes_reclaimed: bool,
+}
+
 /// Serving-layer prefix-indexed NVMe prompt parking store backed by `StreamingDiskEvictor` (`#846`).
 ///
 /// Enforces:
@@ -2485,6 +2526,8 @@ pub struct StreamingDiskParkStore {
     next_session_id: u64,
     tick: u64,
     entries: Vec<StreamedDiskParkEntry>,
+    /// Issue `#1106`: Non-restorable unlink retry tombstones for corrupt/failed deletions.
+    pending_unlinks_1106: Vec<PendingUnlinkTombstone1106>,
     pub parks: u64,
     pub restores: u64,
     pub evictions: u64,
@@ -2530,6 +2573,7 @@ impl StreamingDiskParkStore {
             next_session_id: 1,
             tick: 0,
             entries: Vec::new(),
+            pending_unlinks_1106: Vec::new(),
             parks: 0,
             restores: 0,
             evictions: 0,
@@ -2631,8 +2675,43 @@ impl StreamingDiskParkStore {
         self.entries.is_empty()
     }
 
+    /// Issue `#1106`: Number of non-restorable unlink-retry tombstones currently tracked.
+    #[inline]
+    pub fn pending_unlink_count_1106(&self) -> usize {
+        self.pending_unlinks_1106.len()
+    }
+
+    /// Issue `#1106`: Retries all pending non-restorable unlink tombstones using Lean 4 SSOT
+    /// guards (`nvme_unlink_reclaimable_bytes_1106_ir`, `nvme_unlink_next_reclaimed_1106_ir`,
+    /// `nvme_unlink_needs_retry_1106_ir`). Returns total bytes reclaimed in this pass.
+    pub fn reclaim_pending_unlinks_1106(&mut self) -> usize {
+        let mut reclaimed_total = 0usize;
+        let mut remaining = Vec::with_capacity(self.pending_unlinks_1106.len());
+        let pending = std::mem::take(&mut self.pending_unlinks_1106);
+        for mut tomb in pending {
+            let (outcome, _) = self.evictor.remove_session_classified_1106(tomb.session_id);
+            let reclaim = crate::generated_low_ir::nvme_unlink_reclaimable_bytes_1106_ir(
+                outcome,
+                tomb.accounted_bytes as u64,
+                tomb.bytes_reclaimed,
+            ) as usize;
+            self.budget.total_disk_bytes = self.budget.total_disk_bytes.saturating_sub(reclaim);
+            reclaimed_total = reclaimed_total.saturating_add(reclaim);
+            tomb.bytes_reclaimed = crate::generated_low_ir::nvme_unlink_next_reclaimed_1106_ir(
+                outcome,
+                tomb.bytes_reclaimed,
+            );
+            if crate::generated_low_ir::nvme_unlink_needs_retry_1106_ir(outcome) {
+                remaining.push(tomb);
+            }
+        }
+        self.pending_unlinks_1106 = remaining;
+        reclaimed_total
+    }
+
     /// Evicts oldest committed entries until `budget.can_admit_new_write(needed_bytes)` is satisfied.
     fn evict_lru_for_write(&mut self, needed_bytes: usize) -> bool {
+        let _ = self.reclaim_pending_unlinks_1106();
         if !crate::generated_low_ir::nvme_lru_write_possible_1022_ir(
             needed_bytes as u64,
             self.budget.disk_budget_bytes as u64,
@@ -3051,31 +3130,40 @@ impl StreamingDiskParkStore {
         ) {
             return Ok(DiskTightSwapOutcome1097::NotEligible);
         }
-        if entry_ref.key.model_sha != model_sha
-            || entry_ref.key.quant_mode != quant_mode
-            || entry_ref.key.loop_adapter_sha != loop_adapter_sha
-            || entry_ref.key.loop_passes != loop_passes
-        {
+        if !crate::generated_low_ir::nvme_tight_swap_scope_matches_1106_ir(
+            entry_ref.key.model_sha == model_sha,
+            entry_ref.key.quant_mode == quant_mode,
+            entry_ref.key.loop_adapter_sha == loop_adapter_sha,
+            entry_ref.key.loop_passes == loop_passes,
+        ) {
             return Ok(DiskTightSwapOutcome1097::NotEligible);
         }
-        let matched: Option<(usize, Option<Vec<u32>>)> = if entry_ref.tokens.len() < prompt.len()
-            && prompt.starts_with(&entry_ref.tokens)
-        {
-            Some((entry_ref.tokens.len(), None))
-        } else if let Some(d) = dec {
-            let m = crate::sticky_slot::reconcile_respelled_prefix(&entry_ref.tokens, prompt, d);
-            if m.held_end == entry_ref.tokens.len() && m.prompt_end < prompt.len() {
-                let mut eff =
-                    Vec::with_capacity(entry_ref.tokens.len() + (prompt.len() - m.prompt_end));
-                eff.extend_from_slice(&entry_ref.tokens);
-                eff.extend_from_slice(&prompt[m.prompt_end..]);
-                Some((entry_ref.tokens.len(), Some(eff)))
+        let matched: Option<(usize, Option<Vec<u32>>)> =
+            if crate::generated_low_ir::nvme_tight_swap_exact_prefix_1106_ir(
+                entry_ref.tokens.len() as u64,
+                prompt.len() as u64,
+                prompt.starts_with(&entry_ref.tokens),
+            ) {
+                Some((entry_ref.tokens.len(), None))
             } else {
-                None
-            }
-        } else {
-            None
-        };
+                dec.and_then(|d| {
+                    let m = crate::sticky_slot::reconcile_respelled_prefix(
+                        &entry_ref.tokens,
+                        prompt,
+                        d,
+                    );
+                    (m.held_end == entry_ref.tokens.len() && m.prompt_end < prompt.len()).then(
+                        || {
+                            let mut eff = Vec::with_capacity(
+                                entry_ref.tokens.len() + (prompt.len() - m.prompt_end),
+                            );
+                            eff.extend_from_slice(&entry_ref.tokens);
+                            eff.extend_from_slice(&prompt[m.prompt_end..]);
+                            (entry_ref.tokens.len(), Some(eff))
+                        },
+                    )
+                })
+            };
         let Some((reuse_len, eff)) = matched else {
             return Ok(DiskTightSwapOutcome1097::NotEligible);
         };
@@ -3115,72 +3203,86 @@ impl StreamingDiskParkStore {
             .restore_stream_bytes_into_pair(sid, kv_len, rec_len);
         let tm = self.evictor.last_restore_timings();
 
-        let unlink_x = |this: &mut Self| -> Result<(), String> {
-            if this.inject_next_unlink_error_1097 {
-                this.inject_next_unlink_error_1097 = false;
-                return Err("injected unlink failure (EACCES) for #1097 test".to_string());
-            }
-            this.evictor.remove_session_checked(sid)
+        let (outcome, uerr) = if std::mem::replace(&mut self.inject_next_unlink_error_1097, false) {
+            (
+                crate::generated_low_ir::nvme_unlink_classify_outcome_1106_ir(false, true),
+                Some("injected unlink failure (EACCES) for #1097/#1106 test".to_string()),
+            )
+        } else {
+            self.evictor.remove_session_classified_1106(sid)
         };
+        self.budget.open_read_retained_bytes =
+            self.budget.open_read_retained_bytes.saturating_sub(x_bytes);
+        let reclaim = crate::generated_low_ir::nvme_unlink_reclaimable_bytes_1106_ir(
+            outcome,
+            x_bytes as u64,
+            false,
+        ) as usize;
+        let still_accounted = x_bytes.saturating_sub(reclaim);
+        let needs_retry = crate::generated_low_ir::nvme_unlink_needs_retry_1106_ir(outcome);
+        let bytes_reclaimed =
+            crate::generated_low_ir::nvme_unlink_next_reclaimed_1106_ir(outcome, false);
 
         match read_res {
             Ok(Some((kv_bytes, recurrent_bytes))) => {
-                // Step C: File handle is now closed; unlink X and check error before freeing budget!
-                match unlink_x(self) {
-                    Ok(()) => {
-                        self.budget.open_read_retained_bytes =
-                            self.budget.open_read_retained_bytes.saturating_sub(x_bytes);
-                        self.tick = self.tick.saturating_add(1);
-                        self.restores = self.restores.saturating_add(1);
-                        self.tight_swap_prereads_1097 =
-                            self.tight_swap_prereads_1097.saturating_add(1);
-                        Ok(DiskTightSwapOutcome1097::Ready {
-                            expected_len: reuse_len,
-                            snapshot: crate::sticky_slot::ParkedPromptSnapshot {
-                                kv_bytes,
-                                recurrent_bytes,
-                            },
-                            eff_prompt: eff,
-                            read_ms: tm.read_ms,
-                            sha_ms: tm.sha_ms,
-                            total_ms: tm.total_ms,
-                        })
-                    }
-                    Err(uerr) => {
-                        // Fail-closed rollback: release open_read (zero leak), retain x_bytes in
-                        // total_disk_bytes (capacity NOT freed), restore entry_x, and stop Y write!
-                        self.budget.open_read_retained_bytes =
-                            self.budget.open_read_retained_bytes.saturating_sub(x_bytes);
-                        self.budget.total_disk_bytes =
-                            self.budget.total_disk_bytes.saturating_add(x_bytes);
-                        self.entries.push(entry_x);
-                        self.tight_swap_unlink_errors_1097 =
-                            self.tight_swap_unlink_errors_1097.saturating_add(1);
-                        Err(uerr)
-                    }
+                if !crate::generated_low_ir::nvme_unlink_needs_retry_1106_ir(outcome) {
+                    self.tick = self.tick.saturating_add(1);
+                    self.restores = self.restores.saturating_add(1);
+                    self.tight_swap_prereads_1097 = self.tight_swap_prereads_1097.saturating_add(1);
+                    return Ok(DiskTightSwapOutcome1097::Ready {
+                        expected_len: reuse_len,
+                        snapshot: crate::sticky_slot::ParkedPromptSnapshot {
+                            kv_bytes,
+                            recurrent_bytes,
+                        },
+                        eff_prompt: eff,
+                        read_ms: tm.read_ms,
+                        sha_ms: tm.sha_ms,
+                        total_ms: tm.total_ms,
+                    });
                 }
+                self.budget.total_disk_bytes =
+                    self.budget.total_disk_bytes.saturating_add(still_accounted);
+                if crate::generated_low_ir::nvme_unlink_next_reclaimed_1106_ir(outcome, false) {
+                    self.pending_unlinks_1106.push(PendingUnlinkTombstone1106 {
+                        session_id: sid,
+                        accounted_bytes: x_bytes,
+                        bytes_reclaimed: true,
+                    });
+                } else {
+                    self.entries.push(entry_x);
+                }
+                self.tight_swap_unlink_errors_1097 =
+                    self.tight_swap_unlink_errors_1097.saturating_add(1);
+                Err(uerr.unwrap_or_else(|| "NVMe unlink failed".to_string()))
             }
             Ok(None) | Err(_) => {
-                // Corrupt or missing X: NEVER restore corrupted bytes! Attempt checked unlink.
-                match unlink_x(self) {
-                    Ok(()) => {
-                        self.budget.open_read_retained_bytes =
-                            self.budget.open_read_retained_bytes.saturating_sub(x_bytes);
-                        Ok(DiskTightSwapOutcome1097::CorruptPurged)
-                    }
-                    Err(uerr) => {
-                        // Disk space still occupied, zero open_read leak, corrupt entry NOT re-added.
-                        self.budget.open_read_retained_bytes =
-                            self.budget.open_read_retained_bytes.saturating_sub(x_bytes);
-                        self.budget.total_disk_bytes =
-                            self.budget.total_disk_bytes.saturating_add(x_bytes);
-                        self.tight_swap_unlink_errors_1097 =
-                            self.tight_swap_unlink_errors_1097.saturating_add(1);
-                        Err(uerr)
-                    }
+                // Corrupt or missing X: NEVER restore corrupted bytes (`nvme_corrupt_requeue_restorable_1106_ir == false`).
+                self.budget.total_disk_bytes =
+                    self.budget.total_disk_bytes.saturating_add(still_accounted);
+                if !needs_retry {
+                    return Ok(DiskTightSwapOutcome1097::CorruptPurged);
                 }
+                debug_assert!(
+                    !crate::generated_low_ir::nvme_corrupt_requeue_restorable_1106_ir(outcome)
+                );
+                self.pending_unlinks_1106.push(PendingUnlinkTombstone1106 {
+                    session_id: sid,
+                    accounted_bytes: x_bytes,
+                    bytes_reclaimed,
+                });
+                self.tight_swap_unlink_errors_1097 =
+                    self.tight_swap_unlink_errors_1097.saturating_add(1);
+                Err(uerr.unwrap_or_else(|| "NVMe corrupt unlink failed".to_string()))
             }
         }
+    }
+
+    /// Returns the filesystem path of the first parked `.tmp` file (for `#1106` tests).
+    pub fn first_entry_tmp_path_1106(&self) -> Option<PathBuf> {
+        self.entries
+            .first()
+            .map(|e| self.evictor.tmp_path(e.session_id))
     }
 
     /// Returns the filesystem path of the first parked `.evict.bin` file (for `#1097` tests).
@@ -5153,6 +5255,181 @@ mod streaming_evict_tests {
         assert!(!st_unlink_err.budget_state().can_admit_new_write(y_tot));
         assert_eq!(st_unlink_err.len(), 1);
         assert_eq!(st_unlink_err.tight_swap_unlink_errors_1097, 1);
+
+        // 3. Issue #1106 Gate 3: Corrupt X + unlink failure (FinalRemains & TmpOnlyRemains) ->
+        //    non-restorable tombstone retry + Lean == Rust parity + 3 planted-fault mutation kills!
+        // 3a. Repro 1 (FinalRemains via injected unlink error): corrupt X -> unlink fails ->
+        //     entries=0, open_read=0, total_disk=x_tot (NO undercount!), pending=1;
+        //     manual delete of X -> 2 consecutive same-size stores SUCCEED!
+        let mut st_1106_final = seed_x(x_tot + y_tot - 1, true);
+        let p_final_bad = st_1106_final.first_entry_file_path().unwrap();
+        let mut raw_f = fs::read(&p_final_bad).unwrap();
+        let last_f = raw_f.len() - 1;
+        raw_f[last_f] ^= 0xFF;
+        fs::write(&p_final_bad, &raw_f).unwrap();
+        st_1106_final.inject_next_unlink_error_1097 = true;
+        let err_1106_f = st_1106_final.try_take_for_tight_swap_1097(
+            "q4",
+            "fp16",
+            &x_q,
+            "",
+            1,
+            None,
+            y_tot,
+            Some(1usize << 32),
+            |_, _| true,
+        );
+        assert!(err_1106_f.is_err());
+        assert_eq!(
+            st_1106_final.len(),
+            0,
+            "corrupt entry must NEVER be restorable"
+        );
+        assert_eq!(st_1106_final.budget_state().open_read_retained_bytes, 0);
+        assert_eq!(
+            st_1106_final.budget_state().total_disk_bytes,
+            x_tot,
+            "FinalRemains must NOT undercount while main file still exists"
+        );
+        assert_eq!(st_1106_final.pending_unlink_count_1106(), 1);
+        assert!(!st_1106_final.budget_state().can_admit_new_write(y_tot));
+        // Now delete the main file manually and store 2 consecutive same-size snapshots -> BOTH SUCCEED!
+        fs::remove_file(&p_final_bad).unwrap();
+        for k_idx in 0..2u32 {
+            let k_toks: Vec<u32> = (0..65_536u32)
+                .map(|i| 400_000 + k_idx * 100_000 + i)
+                .collect();
+            let k_key = PromptParkKey::from_tokens_with_loop("q4", "fp16", &k_toks, "", 1);
+            let buf = vec![(0x30 + k_idx) as u8; y_tot];
+            st_1106_final
+                .stream_park_byte_stream_with_checkpoints_and_purity(
+                    k_key,
+                    k_toks,
+                    x_kv.len(),
+                    x_rec.len(),
+                    &[],
+                    true,
+                    |off, dst| {
+                        dst.copy_from_slice(&buf[off..off + dst.len()]);
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                )
+                .expect("post-unlink store must succeed after #1106 tombstone reclaim");
+            assert_eq!(st_1106_final.pending_unlink_count_1106(), 0);
+            assert_eq!(st_1106_final.budget_state().total_disk_bytes, y_tot);
+        }
+
+        // 3b. Repro 2 (ZERO fault injection — real empty dir at tmp_path -> TmpOnlyRemains -> Completed):
+        let mut st_1106_tmp = seed_x(x_tot + y_tot - 1, true);
+        let p_tmp_main = st_1106_tmp.first_entry_file_path().unwrap();
+        let p_tmp_dir = st_1106_tmp.first_entry_tmp_path_1106().unwrap();
+        let mut raw_t = fs::read(&p_tmp_main).unwrap();
+        let last_t = raw_t.len() - 1;
+        raw_t[last_t] ^= 0xFF;
+        fs::write(&p_tmp_main, &raw_t).unwrap();
+        fs::create_dir(&p_tmp_dir).unwrap();
+        let err_1106_t = st_1106_tmp.try_take_for_tight_swap_1097(
+            "q4",
+            "fp16",
+            &x_q,
+            "",
+            1,
+            None,
+            y_tot,
+            Some(1usize << 32),
+            |_, _| true,
+        );
+        assert!(err_1106_t.is_err());
+        assert!(
+            !p_tmp_main.exists(),
+            "main file already deleted on TmpOnlyRemains"
+        );
+        assert_eq!(st_1106_tmp.len(), 0);
+        assert_eq!(st_1106_tmp.budget_state().open_read_retained_bytes, 0);
+        assert_eq!(
+            st_1106_tmp.budget_state().total_disk_bytes,
+            0,
+            "TmpOnlyRemains reclaims main-file bytes ONCE"
+        );
+        assert_eq!(st_1106_tmp.pending_unlink_count_1106(), 1);
+        // Remove blocking empty directory; store 2 consecutive snapshots -> NO double-free!
+        fs::remove_dir(&p_tmp_dir).unwrap();
+        for k_idx in 0..2u32 {
+            let k_toks: Vec<u32> = (0..65_536u32)
+                .map(|i| 700_000 + k_idx * 100_000 + i)
+                .collect();
+            let k_key = PromptParkKey::from_tokens_with_loop("q4", "fp16", &k_toks, "", 1);
+            let buf = vec![(0x70 + k_idx) as u8; y_tot];
+            st_1106_tmp
+                .stream_park_byte_stream_with_checkpoints_and_purity(
+                    k_key,
+                    k_toks,
+                    x_kv.len(),
+                    x_rec.len(),
+                    &[],
+                    true,
+                    |off, dst| {
+                        dst.copy_from_slice(&buf[off..off + dst.len()]);
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                )
+                .expect("store after removing tmp dir must succeed");
+            assert_eq!(st_1106_tmp.pending_unlink_count_1106(), 0);
+            assert_eq!(st_1106_tmp.budget_state().total_disk_bytes, y_tot);
+        }
+
+        // 3c. Exhaustive Lean == Rust differential parity + 3 planted-fault mutation kills (#1106):
+        use crate::generated_low_ir::{
+            nvme_corrupt_requeue_restorable_1106_ir, nvme_unlink_classify_outcome_1106_ir,
+            nvme_unlink_needs_retry_1106_ir, nvme_unlink_next_reclaimed_1106_ir,
+            nvme_unlink_reclaimable_bytes_1106_ir,
+        };
+        for final_del in [false, true] {
+            for tmp_del in [false, true] {
+                let tag = nvme_unlink_classify_outcome_1106_ir(final_del, tmp_del);
+                let expected_tag = if !final_del {
+                    2
+                } else if !tmp_del {
+                    1
+                } else {
+                    0
+                };
+                assert_eq!(tag, expected_tag);
+                assert_eq!(nvme_unlink_needs_retry_1106_ir(tag), expected_tag != 0);
+                assert!(!nvme_corrupt_requeue_restorable_1106_ir(tag));
+                for already_rec in [false, true] {
+                    let rec = nvme_unlink_reclaimable_bytes_1106_ir(tag, x_tot as u64, already_rec);
+                    let expected_rec = if !already_rec && expected_tag <= 1 {
+                        x_tot as u64
+                    } else {
+                        0
+                    };
+                    assert_eq!(rec, expected_rec);
+                    assert_eq!(
+                        nvme_unlink_next_reclaimed_1106_ir(tag, already_rec),
+                        already_rec || expected_tag <= 1
+                    );
+                }
+            }
+        }
+        // Mutant 1 (drop retry target on FinalRemains) -> killed:
+        assert!(nvme_unlink_needs_retry_1106_ir(2));
+        // Mutant 2 (premature release while FinalRemains) -> killed:
+        assert_eq!(
+            nvme_unlink_reclaimable_bytes_1106_ir(2, x_tot as u64, false),
+            0
+        );
+        // Mutant 3 (double-free on TmpOnlyRemains -> Completed) -> killed:
+        assert_eq!(
+            nvme_unlink_reclaimable_bytes_1106_ir(0, x_tot as u64, true),
+            0
+        );
+        assert_eq!(
+            nvme_unlink_reclaimable_bytes_1106_ir(1, x_tot as u64, true),
+            0
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
