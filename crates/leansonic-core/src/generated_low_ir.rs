@@ -1217,6 +1217,126 @@ pub const fn should_keep_waiting_stage2_1045_ir(leader_cursor: u64, target_k2: u
     (stage2_armed && (prefix_exact_match && ((!(leader_cancelled)) && ((!(stage2_done)) && (((leader_gen) == (expected_gen)) && (((leader_cursor) < (target_k2)) && (((target_k2) < (leader_len)) && ((target_k2) < (follower_len)))))))))
 }
 
+/// SSOT #1056 pool construction validator for ElasticSlotPool::new.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn elastic_pool_params_valid_ir(v_budget: u64, v_fixed: u64, v_slot0: u64, v_expert_min: u64, slab_bytes: u64, max_slots: u64) -> bool {
+    (((0u64) < (slab_bytes)) && (((0u64) < (max_slots)) && (((((v_fixed).saturating_add(v_slot0)).saturating_add(v_expert_min)) <= (v_budget)) && ((({ let _d = slab_bytes; if _d == 0u64 { 0u64 } else { (v_expert_min).div_ceil(_d) } })) <= ((match ((v_budget).saturating_sub((v_fixed).saturating_add(v_slot0))).checked_div(slab_bytes) { Some(v) => v, None => 0u64 }))))))
+}
+
+/// SSOT #1056 borrow admission guard enforcing slot range, ReservedVirtual, stream epoch, and v_expert_min floor.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn elastic_can_borrow_ir(slot_id: u64, max_slots: u64, avail_bytes: u64, v_expert_min: u64, b_req: u64, stream_epoch: u64, completed_epoch: u64, is_reserved_virtual: bool) -> bool {
+    (is_reserved_virtual && (((0u64) < (slot_id)) && (((slot_id) < (max_slots)) && (((completed_epoch) <= (stream_epoch)) && (((v_expert_min).saturating_add(b_req)) <= (avail_bytes))))))
+}
+
+/// SSOT #1056 external reservation admission guard enforcing epoch barrier and v_expert_min floor.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn elastic_can_ext_reserve_ir(avail_bytes: u64, v_expert_min: u64, b_req: u64, completed_epoch: u64, current_epoch: u64) -> bool {
+    (((current_epoch) <= (completed_epoch)) && (((v_expert_min).saturating_add(b_req)) <= (avail_bytes)))
+}
+
+/// SSOT #1056 slot release guard enforcing slot range, ActiveBorrowed, and completed_epoch >= acquired_epoch.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn elastic_can_release_ir(slot_id: u64, max_slots: u64, completed_epoch: u64, acquired_epoch: u64, is_active_borrowed: bool) -> bool {
+    (is_active_borrowed && (((0u64) < (slot_id)) && (((slot_id) < (max_slots)) && ((acquired_epoch) <= (completed_epoch)))))
+}
+
+/// SSOT #1056 PCTree branch_tau_pct clamp to [10, 95].
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn weaver_clamp_branch_tau_pct_ir(pct: u64) -> u64 {
+    ({ let _a = 95u64; let _b = ({ let _a = 10u64; let _b = pct; if _a >= _b { _a } else { _b } }); if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1056 PCTree max_depth clamp to [2, 15].
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn weaver_clamp_max_depth_ir(depth: u64) -> u64 {
+    ({ let _a = 15u64; let _b = ({ let _a = 2u64; let _b = depth; if _a >= _b { _a } else { _b } }); if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1056 PCTree max_b clamp to [3, min(cap, 16)].
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn weaver_clamp_max_b_ir(b: u64, cap: u64) -> u64 {
+    ({ let _a = ({ let _a = cap; let _b = 16u64; if _a <= _b { _a } else { _b } }); let _b = ({ let _a = 3u64; let _b = b; if _a >= _b { _a } else { _b } }); if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1056 fail-closed topological node validator for WeaverTreePlan::pack_plan.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn weaver_validate_topo_node_ir(t: u64, b: u64, parent_u: u64, depth_t: u64, parent_depth: u64, parent_nonneg: bool) -> bool {
+    (((2u64) <= (b)) && (((b) <= (16u64)) && (((t) < (b)) && (((depth_t) < (b)) && (if ((t) == (0u64)) { ((!(parent_nonneg)) && ((depth_t) == (0u64))) } else { (parent_nonneg && (((parent_u) < (t)) && ((depth_t) == ((parent_depth).saturating_add(1u64))))) })))))
+}
+
+/// SSOT #1056 4-bit ancestor row nibble inserter for anc_lo/anc_hi.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn weaver_pack_anc_nibble_ir(word: u64, nibble_idx: u64, row: u64) -> u64 {
+    ((word) | (({ let _s = (nibble_idx).saturating_mul(4u64); if _s < 64u64 { (((row) & (15u64))) << (_s as u32) } else { 0u64 } })))
+}
+
+/// SSOT #1056 4-bit fork save/load nibble setter (32-bit word mask).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn weaver_set_fork_nibble_ir(word: u64, nibble_idx: u64, val: u64) -> u64 {
+    ({ let shift: u64 = (nibble_idx).saturating_mul(4u64); ((((word) & (((4294967295u64) ^ (({ let _s = shift; if _s < 64u64 { (15u64) << (_s as u32) } else { 0u64 } })))))) | (({ let _s = shift; if _s < 64u64 { (((val) & (15u64))) << (_s as u32) } else { 0u64 } }))) })
+}
+
+/// SSOT #1056 Bevy per-layer cache capacity clamp to [Q4_TOP_K=8, Q4_NUM_EXPERTS=256].
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn bevy_clamp_cap_slots_ir(cap_slots: u64) -> u64 {
+    ({ let _a = 256u64; let _b = ({ let _a = 8u64; let _b = cap_slots; if _a >= _b { _a } else { _b } }); if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1056 frequency-biased LRU score: last_tick.saturating_add(hits * 2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn bevy_lru_victim_score_ir(last_tick: u64, hits: u64) -> u64 {
+    (last_tick).saturating_add((hits).saturating_mul(2u64))
+}
+
+/// SSOT #1056 expert ID validator rejecting negative or >= Q4_NUM_EXPERTS IDs.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn bevy_valid_expert_id_ir(is_nonneg: bool, eu: u64) -> bool {
+    (is_nonneg && ((eu) < (256u64)))
+}
+
+/// SSOT #1056 wave-fit predicate verifying uniq + add <= cap_slots.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn bevy_wave_fits_ir(uniq: u64, add: u64, cap_slots: u64) -> bool {
+    (((uniq).saturating_add(add)) <= (cap_slots))
+}
+
+/// SSOT #1056 slice length guard verifying c * Q4_TOP_K <= top8_len.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn bevy_top8_slice_valid_ir(top8_len: u64, c: u64) -> bool {
+    (((c).saturating_mul(8u64)) <= (top8_len))
+}
+
 /// Exact #1029 Rust FFI <-> PTX kernel launch contract verifier (overflow-free, panic-free, warp/barrier/SMEM checked).
 #[inline]
 #[rustfmt::skip]

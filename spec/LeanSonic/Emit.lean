@@ -24,6 +24,9 @@ import LeanSonic.Proofs.Qwen38MixedExperts
 import LeanSonic.Proofs.Qwen38GdnWy
 import LeanSonic.Proofs.CpuAvxMoe
 import LeanSonic.Proofs.HadamardKvStickySlot
+import LeanSonic.Proofs.ElasticSlotBorrow
+import LeanSonic.Proofs.WeaverTree
+import LeanSonic.Proofs.BevyScheduler
 import LeanSonic.Proofs.DiskRestoreSplitEquiv
 import LeanSonic.Proofs.PtxKernelSafety
 import LeanSonic.ConfigSchema
@@ -167,6 +170,56 @@ def emitRustSpec : String :=
     , "pub const NVME_MAX_PIPELINED_SHA256_IN_FLIGHT_SSOT: usize = " ++ toString LeanSonic.Proofs.DiskRestoreSplitEquiv.nvmeMaxPipelinedSha256InFlight1022 ++ ";"
     , "pub const NVME_MAX_EXTRA_SHA256_VERIFY_WORKERS_SSOT: usize = " ++ toString LeanSonic.Proofs.DiskRestoreSplitEquiv.nvmeMaxExtraSha256VerifyWorkers1022 ++ ";"
     , "pub const NVME_MIN_PARALLEL_SHA256_CHUNKS_SSOT: usize = " ++ toString LeanSonic.Proofs.DiskRestoreSplitEquiv.nvmeMinParallelSha256Chunks1022 ++ ";"
+    , ""
+    , "/// SSOT WeaverTree & PCTree verification constants (`WeaverTree.lean`, Issue `#1056`)."
+    , "pub const WEAVER_MAX_FORK_SLOTS_SSOT: usize = " ++ toString LeanSonic.Proofs.WeaverTree.weaverMaxForkSlots1056 ++ ";"
+    , "pub const WEAVER_FORK_SLOT_NONE_SSOT: u32 = " ++ toString LeanSonic.Proofs.WeaverTree.weaverForkSlotNone1056 ++ ";"
+    , "pub const PCTREE_BRANCH_TAU_MIN_PCT_SSOT: u32 = " ++ toString LeanSonic.Proofs.WeaverTree.pctreeBranchTauMinPct1056 ++ ";"
+    , "pub const PCTREE_BRANCH_TAU_MAX_PCT_SSOT: u32 = " ++ toString LeanSonic.Proofs.WeaverTree.pctreeBranchTauMaxPct1056 ++ ";"
+    , "pub const PCTREE_BRANCH_TAU_DEFAULT_PCT_SSOT: u32 = " ++ toString LeanSonic.Proofs.WeaverTree.pctreeBranchTauDefaultPct1056 ++ ";"
+    , "pub const PCTREE_MAX_DEPTH_MIN_SSOT: u32 = " ++ toString LeanSonic.Proofs.WeaverTree.pctreeMaxDepthMin1056 ++ ";"
+    , "pub const PCTREE_MAX_DEPTH_MAX_SSOT: u32 = " ++ toString LeanSonic.Proofs.WeaverTree.pctreeMaxDepthMax1056 ++ ";"
+    , "pub const PCTREE_MAX_DEPTH_DEFAULT_SSOT: u32 = " ++ toString LeanSonic.Proofs.WeaverTree.pctreeMaxDepthDefault1056 ++ ";"
+    , "pub const PCTREE_MAX_B_MIN_SSOT: usize = " ++ toString LeanSonic.Proofs.WeaverTree.pctreeMaxBMin1056 ++ ";"
+    , ""
+    , "/// SSOT Bevy runahead MoE expert cache constants (`BevyScheduler.lean`, Issue `#1056`)."
+    , "pub const Q4_NUM_EXPERTS_SSOT: usize = " ++ toString LeanSonic.Proofs.BevyScheduler.q4NumExperts1056 ++ ";"
+    , "pub const Q4_TOP_K_SSOT: usize = " ++ toString LeanSonic.Proofs.BevyScheduler.q4TopK1056 ++ ";"
+    , "pub const BEVY_HIT_DECAY_PERIOD_SSOT: u64 = " ++ toString LeanSonic.Proofs.BevyScheduler.bevyHitDecayPeriod1056 ++ ";"
+    , "pub const BEVY_HIT_WEIGHT_SSOT: u64 = " ++ toString LeanSonic.Proofs.BevyScheduler.bevyHitWeight1056 ++ ";"
+    , "pub const BEVY_MAX_SLOT_HITS_SSOT: u16 = " ++ toString LeanSonic.Proofs.BevyScheduler.bevyMaxSlotHits1056 ++ ";"
+    , "pub const BEVY_SHARED_STAGE_MAX_SLOTS_SSOT: usize = " ++ toString LeanSonic.Proofs.BevyScheduler.bevySharedStageMaxSlots1056 ++ ";"
+    , "pub const BEVY_HEADROOM_MIB_SSOT: usize = " ++ toString LeanSonic.Proofs.BevyScheduler.bevyHeadroomMiB1056 ++ ";"
+    , "pub const BEVY_BUDGET_NUM_SSOT: usize = " ++ toString LeanSonic.Proofs.BevyScheduler.bevyBudgetNum1056 ++ ";"
+    , "pub const BEVY_BUDGET_DEN_SSOT: usize = " ++ toString LeanSonic.Proofs.BevyScheduler.bevyBudgetDen1056 ++ ";"
+    , "pub const Q4_NVFP4_GU_STRIDE_SSOT: usize = " ++ toString LeanSonic.Proofs.BevyScheduler.q4Nvfp4GuStride1056 ++ ";"
+    , "pub const Q4_NVFP4_GUSC_STRIDE_SSOT: usize = " ++ toString LeanSonic.Proofs.BevyScheduler.q4Nvfp4GuscStride1056 ++ ";"
+    , "pub const Q4_NVFP4_GUSC2_STRIDE_SSOT: usize = " ++ toString LeanSonic.Proofs.BevyScheduler.q4Nvfp4Gusc2Stride1056 ++ ";"
+    , "pub const Q4_NVFP4_DN_STRIDE_SSOT: usize = " ++ toString LeanSonic.Proofs.BevyScheduler.q4Nvfp4DnStride1056 ++ ";"
+    , "pub const Q4_NVFP4_DNSC_STRIDE_SSOT: usize = " ++ toString LeanSonic.Proofs.BevyScheduler.q4Nvfp4DnscStride1056 ++ ";"
+    , "pub const Q4_NVFP4_DNSC2_STRIDE_SSOT: usize = " ++ toString LeanSonic.Proofs.BevyScheduler.q4Nvfp4Dnsc2Stride1056 ++ ";"
+    , "pub const Q4_NVFP4_EXPERT_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.BevyScheduler.q4Nvfp4ExpertBytes1056 ++ ";"
+    , ""
+    , "/// SSOT decode-boundary VRAM resize state machine (`ElasticSlotBorrow.lean`, Issue `#1056`)."
+    , "#[derive(Clone, Copy, Debug, PartialEq, Eq)]"
+    , "#[repr(u8)]"
+    , "pub enum BPauseState {"
+    , "    Running = 0,"
+    , "    Pausing = 1,"
+    , "    Resizing = 2,"
+    , "}"
+    , ""
+    , "impl BPauseState {"
+    , "    /// Deterministic single-step progress matching Lean `bpauseNext`."
+    , "    #[inline]"
+    , "    pub const fn next(self) -> Self {"
+    , "        match self {"
+    , "            Self::Running => Self::Pausing,"
+    , "            Self::Pausing => Self::Resizing,"
+    , "            Self::Resizing => Self::Running,"
+    , "        }"
+    , "    }"
+    , "}"
     , ""
     , "/// Hardware CUDA `gridDim.y` / `gridDim.z` ceiling (`2^16 - 1 = 65,535`, Issue `#497`)."
     , "pub const CUDA_MAX_GRID_YZ: u32 = " ++ toString cudaMaxGridYZ ++ ";"
@@ -1234,6 +1287,9 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.singleFlightAligned1058Fns ++
         LeanSonic.Proofs.idleCkptCostSelect1046Fns ++
         LeanSonic.Proofs.twoStageSingleFlight1045Fns ++
+        LeanSonic.Proofs.elasticSlotBorrow1056Fns ++
+        LeanSonic.Proofs.WeaverTree.weaverTree1056Fns ++
+        LeanSonic.Proofs.BevyScheduler.bevyScheduler1056Fns ++
         LeanSonic.Proofs.PtxKernelSafety.launchContract1029Fns ++
         LeanSonic.Proofs.engramSsdLowRustIrR2Fns ++
         LeanSonic.Proofs.BasinKv.basinKvLowRustIrR2Fns ++
