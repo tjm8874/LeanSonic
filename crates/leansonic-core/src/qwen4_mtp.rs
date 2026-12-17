@@ -28,6 +28,34 @@ const _: () = assert!(VERIFY_COMMIT_WORDS >= 4);
 pub(super) const MTP_COMMIT_CHUNK: usize = 64;
 const MTP_COMMIT_BUF_CAP: usize = 4096;
 
+// Bits 20..=26 identify the captured head grid. Mask the -1 sentinel too,
+// otherwise it fills those bits and all shortlist sizes share the same graph.
+fn mtp_graph_key(forbid_id: i32, shortlist_k: usize, sparse: bool, sampling: bool) -> i32 {
+    const TOKEN_MASK: i32 = (1 << 20) - 1;
+    const _: () = assert!(Q4_VOCAB <= TOKEN_MASK as usize);
+    debug_assert!(shortlist_k < 128);
+    (forbid_id & TOKEN_MASK)
+        | ((shortlist_k as i32) << 20)
+        | (i32::from(sampling) << 27)
+        | (i32::from(sparse) << 30)
+}
+
+#[test]
+fn mtp_graph_key_separates_shortlist_and_replay_modes() {
+    let mut keys = std::collections::HashSet::new();
+    for forbid_id in [-1, 0, (Q4_VOCAB - 1) as i32] {
+        for k in [0, 32, 48, 64, 100] {
+            for sparse in [false, true] {
+                for sampling in [false, true] {
+                    let key = mtp_graph_key(forbid_id, k, sparse, sampling);
+                    assert_ne!(key, i32::MIN);
+                    assert!(keys.insert(key), "duplicate MTP graph key {key:#x}");
+                }
+            }
+        }
+    }
+}
+
 pub(super) struct Q4MtpDrafter {
     pre_fc_norm_emb: DeviceBuf,        // BF16 [2048]
     pre_fc_norm_hid: DeviceBuf,        // BF16 [8192]
@@ -1057,9 +1085,7 @@ impl Qwen4GpuEngine {
             self.decode_graph_logits = [None, None];
             self.decode_graph_nologits = [None, None];
         }
-        let graph_key = (forbid_id & 0x07FF_FFFF)
-            | ((shortlist_k as i32) << 20)
-            | if want_mtp_sparse { 0x4000_0000 } else { 0 };
+        let graph_key = mtp_graph_key(forbid_id, shortlist_k, want_mtp_sparse, false);
         if self.mtp.as_ref().unwrap().multi_graph_key != graph_key {
             let mtp = self.mtp.as_mut().unwrap();
             mtp.multi_graphs = core::array::from_fn(|_| None);
@@ -2834,10 +2860,7 @@ impl Qwen4GpuEngine {
         }
         self.last_mtp_q_pmfs.clear();
         let is_sampling = self.sampling_temp > 0.0;
-        let graph_key = (forbid_id & 0x07FF_FFFF)
-            | ((shortlist_k as i32) << 20)
-            | if want_mtp_sparse { 0x4000_0000 } else { 0 }
-            | if is_sampling { 0x0800_0000 } else { 0 };
+        let graph_key = mtp_graph_key(forbid_id, shortlist_k, want_mtp_sparse, is_sampling);
         let (step0_tau, step_tau, cum_tau) = match (env_step_tau, env_cum_tau) {
             (Some(st), Some(ct)) => (st, st, ct),
             _ if is_sampling && ema_acc >= 1.85 => (0.18f32, 0.24f32, 0.12f32),
