@@ -1331,3 +1331,15 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   (`plan_two_stage_single_flight_1045` in `crates/leansonic-core/src/sticky_slot.rs`), and
   generation-guarded scheduler wiring in `crates/leansonic-cli/src/serve_qwen4.rs` were authored
   completely from scratch for LeanSonic; zero external code was copied.
+
+## Pre-Eviction `#1032` `0-ULP` Unrestorable Auto-Park Filter (`#1067`)
+
+- **Clean-room inspiration:** *Strata* (`Niko1221/Strata`, PR `#9888`, `MIT License`), *Basalt*
+  (`jesdga95/basalt`, PR `#2759`, `MIT License`), *vLLM* (`RFC #73445` / `PR #73447`, `Apache-2.0
+  License`), *SGLang* (`PR #54325`, `Apache-2.0 License`), *Marconi* (`arXiv:2411.19379`), and
+  *SARIA* (`arXiv:2610.31169`, selective SSD persistence). LeanSonic's universal unrestorability
+  proofs (`canAutoParkZeroUlp1067`, `pre_evict_1067_false_implies_unrestorable_forall`, and
+  `can_auto_park_zero_ulp_1067_ir` in
+  `spec/LeanSonic/Proofs/HadamardKvStickySlot/PreEvictZeroUlp1067.lean`) and pre-D2H eviction
+  wiring in `crates/leansonic-cli/src/serve_qwen4.rs` were authored completely from scratch for
+  LeanSonic; zero external code was copied.

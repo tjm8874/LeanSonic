@@ -1287,6 +1287,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.singleFlightAligned1058Fns ++
         LeanSonic.Proofs.idleCkptCostSelect1046Fns ++
         LeanSonic.Proofs.twoStageSingleFlight1045Fns ++
+        LeanSonic.Proofs.preEvictZeroUlp1067Fns ++
         LeanSonic.Proofs.elasticSlotBorrow1056Fns ++
         LeanSonic.Proofs.WeaverTree.weaverTree1056Fns ++
         LeanSonic.Proofs.BevyScheduler.bevyScheduler1056Fns ++
