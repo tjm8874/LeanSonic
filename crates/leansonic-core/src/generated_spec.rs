@@ -174,6 +174,17 @@ pub const SALT_MIN_LIFE_TABLE_SAMPLES_SSOT: u64 = 4;
 pub const CGROUP_V1_UNLIMITED_THRESHOLD_SSOT: u64 = 1152921504606846976;
 pub const HEAP_TRIM_MIN_DESTROYED_BYTES_SSOT: usize = 8388608;
 
+/// SSOT constants for Cold-SSD Episodic Recall & Budget-Gated MMR (`episodic_recall.rs`, Issue `#1083`).
+pub const EPISODIC_REC_HEADER_BYTES_SSOT: usize = 56;
+pub const EPISODIC_CHUNK_MIN_CHARS_SSOT: usize = 96;
+pub const EPISODIC_CHUNK_MAX_CHARS_SSOT: usize = 512;
+pub const EPISODIC_DEFAULT_TOP_K_SSOT: usize = 4;
+pub const EPISODIC_MMR_MIN_TOP_K_SSOT: usize = 8;
+pub const EPISODIC_MMR_MIN_KEEP_SSOT: usize = 6;
+pub const EPISODIC_MMR_LAMBDA_BP_SSOT: u64 = 6500;
+pub const EPISODIC_MMR_STOP_THRESHOLD_BP_SSOT: u64 = 4000;
+pub const EPISODIC_MMR_BP_SCALE_SSOT: u64 = 10000;
+
 /// SSOT CLI / server session admission policy (`--admission-policy <off|salt>`, `#588`, `#1081`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]

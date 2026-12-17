@@ -236,6 +236,17 @@ def emitRustSpec : String :=
     , "pub const CGROUP_V1_UNLIMITED_THRESHOLD_SSOT: u64 = " ++ toString LeanSonic.Proofs.ServingAndPrompt1081.cgroupV1UnlimitedThreshold1081 ++ ";"
     , "pub const HEAP_TRIM_MIN_DESTROYED_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingAndPrompt1081.heapTrimMinDestroyedBytes1081 ++ ";"
     , ""
+    , "/// SSOT constants for Cold-SSD Episodic Recall & Budget-Gated MMR (`episodic_recall.rs`, Issue `#1083`)."
+    , "pub const EPISODIC_REC_HEADER_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.EpisodicRecall1083.episodicRecHeaderBytes1083 ++ ";"
+    , "pub const EPISODIC_CHUNK_MIN_CHARS_SSOT: usize = " ++ toString LeanSonic.Proofs.EpisodicRecall1083.episodicChunkMinChars1083 ++ ";"
+    , "pub const EPISODIC_CHUNK_MAX_CHARS_SSOT: usize = " ++ toString LeanSonic.Proofs.EpisodicRecall1083.episodicChunkMaxChars1083 ++ ";"
+    , "pub const EPISODIC_DEFAULT_TOP_K_SSOT: usize = " ++ toString LeanSonic.Proofs.EpisodicRecall1083.episodicDefaultTopK1083 ++ ";"
+    , "pub const EPISODIC_MMR_MIN_TOP_K_SSOT: usize = " ++ toString LeanSonic.Proofs.EpisodicRecall1083.episodicMmrMinTopK1083 ++ ";"
+    , "pub const EPISODIC_MMR_MIN_KEEP_SSOT: usize = " ++ toString LeanSonic.Proofs.EpisodicRecall1083.episodicMmrMinKeep1083 ++ ";"
+    , "pub const EPISODIC_MMR_LAMBDA_BP_SSOT: u64 = " ++ toString LeanSonic.Proofs.EpisodicRecall1083.episodicMmrLambdaBp1083 ++ ";"
+    , "pub const EPISODIC_MMR_STOP_THRESHOLD_BP_SSOT: u64 = " ++ toString LeanSonic.Proofs.EpisodicRecall1083.episodicMmrStopThresholdBp1083 ++ ";"
+    , "pub const EPISODIC_MMR_BP_SCALE_SSOT: u64 = " ++ toString LeanSonic.Proofs.EpisodicRecall1083.episodicMmrBpScale1083 ++ ";"
+    , ""
     , "/// SSOT CLI / server session admission policy (`--admission-policy <off|salt>`, `#588`, `#1081`)."
     , "#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]"
     , "#[repr(u8)]"
@@ -1338,6 +1349,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.WeaverTree.weaverTree1056Fns ++
         LeanSonic.Proofs.BevyScheduler.bevyScheduler1056Fns ++
         LeanSonic.Proofs.ServingAndPrompt1081.prefillYieldSaltHostRam1081Fns ++
+        LeanSonic.Proofs.EpisodicRecall1083.episodicRecall1083Fns ++
         LeanSonic.Proofs.PtxKernelSafety.launchContract1029Fns ++
         LeanSonic.Proofs.engramSsdLowRustIrR2Fns ++
         LeanSonic.Proofs.BasinKv.basinKvLowRustIrR2Fns ++
