@@ -122,12 +122,7 @@ impl Qwen4GpuEngine {
     pub fn init_slots(&mut self, n_slots: usize) -> Result<(), String> {
         // Issue #664 Track 2: Drain any in-flight async GDN commit before modifying slot state.
         self.sync_pending_gdn_commit()?;
-        if self.adaptive_q6 && n_slots > 1 {
-            return Err("adaptive Q6 supports one decode slot".into());
-        }
-        if !(1..=32).contains(&n_slots) {
-            return Err(format!("Qwen4 init_slots supports 1..=32, got {n_slots}"));
-        }
+        self.validate_decode_slots(n_slots)?;
         if n_slots >= 2
             && self
                 .ctx
