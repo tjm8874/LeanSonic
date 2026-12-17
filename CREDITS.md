@@ -1343,3 +1343,16 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   `spec/LeanSonic/Proofs/HadamardKvStickySlot/PreEvictZeroUlp1067.lean`) and pre-D2H eviction
   wiring in `crates/leansonic-cli/src/serve_qwen4.rs` were authored completely from scratch for
   LeanSonic; zero external code was copied.
+
+## Cold Bimodal Admission Leader Swap (`candidates[0]` vs `[1]`, `#1075`)
+
+- **Clean-room inspiration:** *vLLM* (`PR #72311`, `Apache-2.0 License`, pending-queue prefix
+  grouping & head fairness), *PEEK* (`arXiv:2607.02525`), *LLM Query Scheduling with Prefix Reuse
+  and Latency Constraints* (`arXiv:2502.04677`), *SGLang* (`#48963`, `PR #54883`, `Apache-2.0
+  License`), *Basalt* (`PR #2553`, `MIT License`), and *Strata* (`PR #6196`, `MIT License`).
+  LeanSonic's bounded 2-candidate cold leader swap proofs (`shouldSwapBimodalLeader1075`,
+  `should_swap_bimodal_leader_1075_ir`, and 5 formal Lean 4 theorems in
+  `spec/LeanSonic/Proofs/HadamardKvStickySlot/BimodalLeaderSwap1075.lean`), linear-scan helper
+  (`should_swap_cold_bimodal_leader_1075` in `crates/leansonic-core/src/sticky_slot.rs`), and
+  pre-slot `incoming.swap(0, 1)` scheduler wiring in `crates/leansonic-cli/src/serve_qwen4.rs`
+  were authored completely from scratch for LeanSonic; zero external code was copied.

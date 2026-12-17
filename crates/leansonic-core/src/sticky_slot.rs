@@ -453,6 +453,175 @@ pub fn plan_two_stage_single_flight_1045(
     }
 }
 
+/// Issue `#1075`: Pre-slot bimodal cold leader swap decision (`O(C)` linear scan against
+/// `prompts[0]` and `prompts[1]` only; zero `O(C^2)` table, zero token cloning).
+///
+/// Returns `true` ONLY when swapping `prompts[0]` and `prompts[1]` before slot acquisition:
+/// 1. `4 <= C <= 16`, `free_slots >= C`, `is_exact_fp32`, `min_gap > 0`, `max_b >= 64 && max_b % 64 == 0`.
+/// 2. Under initial head `prompts[0]`, all `C - 1` followers share the exact same `#1058`-aligned
+///    pairwise boundary `k1_old >= 512` (confirmed by group `#1058` validation).
+/// 3. Under candidate leader `prompts[1]`, all `C - 1` pairs are `#1058`-valid, existing `#1045`
+///    `plan_two_stage_single_flight_1045` plans `(k1_new, k2_new)` with `k1_new == k1_old`,
+///    original head `prompts[0]` is strictly on the shallow side (verified by the exact Stage 2
+///    dispatch predicate so `prompts[0]` never waits for `k2_new`), AND all `C - 2` remaining
+///    followers plus `prompts[1]` satisfy Stage 2 deep dispatch and `#1032` `0-ULP` at `k2_new`.
+/// 4. Final gate is proven in Lean 4 `should_swap_bimodal_leader_1075_ir` (permutation preservation,
+///    `k1` preservation, strict prefill-row reduction `(C - 2) * (k2_new - k1_new) > 0`).
+pub fn should_swap_cold_bimodal_leader_1075(
+    prompts: &[&[u32]],
+    free_slots: usize,
+    max_b: usize,
+    min_gap: usize,
+    is_exact_fp32: bool,
+) -> bool {
+    let batch_len = prompts.len();
+    if !is_exact_fp32
+        || min_gap == 0
+        || !(4..=16).contains(&batch_len)
+        || free_slots < batch_len
+        || max_b < 64
+        || !max_b.is_multiple_of(64)
+    {
+        return false;
+    }
+
+    // Pass 1: Linear scan against initial head `prompts[0]`.
+    // Require ALL `C - 1` followers to yield the exact same `#1058`-aligned `k1_raw >= 512`.
+    let p0 = prompts[0];
+    if p0.len() <= COLD_PREFIX_SHARE_MIN_TOKENS {
+        return false;
+    }
+    let mut k1_raw_opt: Option<usize> = None;
+    let mut old_follower_lens: Vec<usize> = Vec::with_capacity(batch_len - 1);
+    for &pi in &prompts[1..] {
+        if pi.len() <= COLD_PREFIX_SHARE_MIN_TOKENS {
+            return false;
+        }
+        let max_strict = p0.len().saturating_sub(1).min(pi.len().saturating_sub(1));
+        let lcp = StickySlotTable::common_prefix_len(p0, pi).min(max_strict);
+        if lcp < COLD_PREFIX_SHARE_MIN_TOKENS {
+            return false;
+        }
+        let pair_k = crate::generated_low_ir::select_single_flight_shared_pos_pair_1058_ir(
+            p0.len() as u64,
+            pi.len() as u64,
+            lcp as u64,
+            max_b as u64,
+            true,
+        ) as usize;
+        if pair_k < COLD_PREFIX_SHARE_MIN_TOKENS {
+            return false;
+        }
+        match k1_raw_opt {
+            None => k1_raw_opt = Some(pair_k),
+            Some(prev) if prev == pair_k => {}
+            Some(_) => return false,
+        }
+        old_follower_lens.push(pi.len());
+    }
+    let Some(k1_raw) = k1_raw_opt else {
+        return false;
+    };
+    let k1_old = select_single_flight_shared_pos_group_1058(
+        p0.len(),
+        &old_follower_lens,
+        k1_raw,
+        max_b,
+        true,
+    );
+    if k1_old < COLD_PREFIX_SHARE_MIN_TOKENS {
+        return false;
+    }
+
+    // Pass 2: Linear scan against candidate leader `prompts[1]`.
+    // Require ALL `C - 1` pairs to be `#1058`-valid and plan bimodal `(k1_new, k2_new)` via `#1045`.
+    let p1 = prompts[1];
+    let mut entries: Vec<(usize, usize)> = Vec::with_capacity(batch_len - 1);
+    for (idx, &pi) in prompts.iter().enumerate() {
+        if idx == 1 {
+            continue;
+        }
+        let max_strict = p1.len().saturating_sub(1).min(pi.len().saturating_sub(1));
+        let lcp = StickySlotTable::common_prefix_len(p1, pi).min(max_strict);
+        if lcp < COLD_PREFIX_SHARE_MIN_TOKENS {
+            return false;
+        }
+        let pair_k = crate::generated_low_ir::select_single_flight_shared_pos_pair_1058_ir(
+            p1.len() as u64,
+            pi.len() as u64,
+            lcp as u64,
+            max_b as u64,
+            true,
+        ) as usize;
+        if pair_k < COLD_PREFIX_SHARE_MIN_TOKENS {
+            return false;
+        }
+        entries.push((pi.len(), lcp));
+    }
+
+    let Some((k1_new, k2_new)) =
+        plan_two_stage_single_flight_1045(p1.len(), &entries, max_b, min_gap, true)
+    else {
+        return false;
+    };
+
+    // Confirm original head `prompts[0]` (`entries[0]`) is strictly on the shallow side
+    // using the exact Stage 2 dispatch predicate so it releases immediately at `k1_new`.
+    let lcp_p0 = entries[0].1;
+    let old_head_waits_stage2 =
+        lcp_p0 >= k2_new && p0.len() > k2_new && p1.len() > k2_new && p1[..k2_new] == p0[..k2_new];
+    let old_head_is_shallow = !old_head_waits_stage2
+        && lcp_p0 >= k1_new
+        && p0.len() > k1_new
+        && p1.len() > k1_new
+        && p1[..k1_new] == p0[..k1_new];
+
+    // Confirm `p1` and ALL remaining `C - 2` followers (`prompts[2..C]`, i.e., `entries[1..]`)
+    // dispatch to Stage 2 AND pass `#1032` `0-ULP` at `k2_new`.
+    let mut deep_count = 0usize;
+    let mut all_deep_ok = crate::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+        p1.len() as u64,
+        k2_new as u64,
+        max_b as u64,
+        true,
+        false,
+    );
+    if all_deep_ok {
+        for (entry_idx, &(flen, lcp)) in entries.iter().enumerate().skip(1) {
+            let pi = prompts[entry_idx + 1];
+            let dispatches_deep =
+                lcp >= k2_new && flen > k2_new && p1.len() > k2_new && p1[..k2_new] == pi[..k2_new];
+            let zero_ulp_ok = crate::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                flen as u64,
+                k2_new as u64,
+                max_b as u64,
+                true,
+                false,
+            );
+            if dispatches_deep && zero_ulp_ok {
+                deep_count += 1;
+            } else {
+                all_deep_ok = false;
+                break;
+            }
+        }
+    }
+
+    crate::generated_low_ir::should_swap_bimodal_leader_1075_ir(
+        batch_len as u64,
+        free_slots as u64,
+        k1_old as u64,
+        k1_new as u64,
+        k2_new as u64,
+        deep_count as u64,
+        min_gap as u64,
+        true,
+        true,
+        old_head_is_shallow,
+        all_deep_ok,
+    )
+}
+
 /// Published immutable prefix metadata for an `Active` slot whose `[0..immutable_prefix_len)`
 /// QSA KV pages and checkpoint are strictly read-only while the slot decodes (`#829`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -547,6 +716,15 @@ impl StickySlotTable {
         self.slots
             .iter()
             .any(|s| !matches!(s, StickySlotState::Active))
+    }
+
+    /// Returns the exact count of currently `Free` slots (`#1075`: excludes `IdleCached` and
+    /// `Active` slots so cold single-flight leader selection never fires on warm/occupied tables).
+    pub fn free_slot_count(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|s| matches!(s, StickySlotState::Free))
+            .count()
     }
 
     /// Returns `true` if any `IdleCached` slot is an exact strict prefix of `prompt` (`#668`).
@@ -1236,9 +1414,20 @@ impl StickySlotTable {
     }
 
     /// Longest common prefix length between two token slices (`#668`).
+    /// Uses 64-token chunk comparison so `memcmp`/SIMD accelerates 32K+ LCP scans in both
+    /// debug and release builds while preserving exact token-by-token semantics.
     #[inline]
     pub fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
-        a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+        const CHUNK: usize = 64;
+        let n = a.len().min(b.len());
+        let mut i = 0usize;
+        while i + CHUNK <= n && a[i..i + CHUNK] == b[i..i + CHUNK] {
+            i += CHUNK;
+        }
+        while i < n && a[i] == b[i] {
+            i += 1;
+        }
+        i
     }
 
     /// Issue #787: Observes whether `prompt` diverges from any `IdleCached` slot at an interior
@@ -5536,5 +5725,250 @@ mod statetier_nvfp4_tests {
         assert!(!should_keep_waiting_stage2_1045_ir(
             32_768, 32_768, 32_896, 32_896, 7, 7, true, true, false, false
         ));
+    }
+
+    /// Issue `#1075` Red→Green exhaustive CPU verification:
+    /// 1. All `8! = 40,320` permutations of `C=8` bimodal (`1×4K+128` vs `7×32K+128`):
+    ///    exactly `5,040` short-first permutations swap -> `40,320/40,320` achieve `33,792` rows.
+    /// 2. All `8! = 40,320` permutations of adversarial long-tail shallow branch (`4K+30K = 34,096`
+    ///    vs `7×32K+128`): simple length-sort keeps the `34,096`-tok shallow branch at head,
+    ///    whereas `#1075` swaps all `5,040` head-shallow orders (`235,696 -> 63,664` rows).
+    /// 3. Negative guards: narrow gap (`4096/6144`), unaligned `max_b = 18,431`, `C = 3` (all `3! = 6`),
+    ///    `free_slots < C`, `is_exact_fp32 = false`, and `min_gap = 0` all produce `0` swaps.
+    #[test]
+    fn red_green_1075_bimodal_leader_swap_all_40320_perms_and_counterexample() {
+        use super::{
+            plan_two_stage_single_flight_1045, select_single_flight_shared_pos_group_1058,
+            should_swap_cold_bimodal_leader_1075, StickySlotTable,
+        };
+
+        fn next_perm(a: &mut [usize]) -> bool {
+            let n = a.len();
+            if n < 2 {
+                return false;
+            }
+            let mut i = n - 2;
+            while a[i] >= a[i + 1] {
+                if i == 0 {
+                    return false;
+                }
+                i -= 1;
+            }
+            let mut j = n - 1;
+            while a[j] <= a[i] {
+                j -= 1;
+            }
+            a.swap(i, j);
+            a[i + 1..].reverse();
+            true
+        }
+
+        let simulate_prefill_rows = |order: &[&[u32]], max_b: usize, min_gap: usize| -> usize {
+            let leader = order[0];
+            let entries: Vec<(usize, usize)> = order[1..]
+                .iter()
+                .map(|&p| {
+                    let ms = leader
+                        .len()
+                        .saturating_sub(1)
+                        .min(p.len().saturating_sub(1));
+                    (
+                        p.len(),
+                        StickySlotTable::common_prefix_len(leader, p).min(ms),
+                    )
+                })
+                .collect();
+            if let Some((k1, k2)) =
+                plan_two_stage_single_flight_1045(leader.len(), &entries, max_b, min_gap, true)
+            {
+                let mut rows = leader.len();
+                for (&p, &(_, lcp)) in order[1..].iter().zip(entries.iter()) {
+                    let reuse = if lcp >= k2
+                        && p.len() > k2
+                        && leader.len() > k2
+                        && leader[..k2] == p[..k2]
+                    {
+                        k2
+                    } else {
+                        k1
+                    };
+                    rows += p.len() - reuse;
+                }
+                rows
+            } else {
+                let lens: Vec<usize> = entries.iter().map(|&(l, _)| l).collect();
+                let min_lcp = entries.iter().map(|&(_, lcp)| lcp).min().unwrap_or(0);
+                let k1 = select_single_flight_shared_pos_group_1058(
+                    leader.len(),
+                    &lens,
+                    min_lcp,
+                    max_b,
+                    true,
+                );
+                let mut rows = leader.len();
+                for &p in &order[1..] {
+                    rows += p.len() - k1;
+                }
+                rows
+            }
+        };
+
+        let p_long: Vec<u32> = (0..32_768usize)
+            .map(|i| 1000 + (i as u32 % 30_000))
+            .collect();
+        let mk_tail = |len: usize, off: usize| -> Vec<u32> {
+            (0..len)
+                .map(|i| 1000 + ((i + off) as u32 % 30_000))
+                .collect()
+        };
+
+        // 1. Standard C=8 bimodal (4096+128 vs 7x 32768+128) across all 8! = 40,320 permutations.
+        let mut std_prompts: Vec<Vec<u32>> = Vec::with_capacity(8);
+        {
+            let mut short = p_long[..4_096].to_vec();
+            short.extend_from_slice(&mk_tail(128, 888));
+            std_prompts.push(short);
+            for k in 0..7usize {
+                let mut long = p_long.clone();
+                long.extend_from_slice(&mk_tail(128, 555 + k * 13));
+                std_prompts.push(long);
+            }
+        }
+        let mut perm: Vec<usize> = (0..8).collect();
+        let mut total_perms = 0usize;
+        let mut swaps = 0usize;
+        let mut ref_buf: Vec<&[u32]> = Vec::with_capacity(8);
+        loop {
+            total_perms += 1;
+            ref_buf.clear();
+            for &idx in &perm {
+                ref_buf.push(std_prompts[idx].as_slice());
+            }
+            let swapped = should_swap_cold_bimodal_leader_1075(&ref_buf, 8, 18_432, 4_096, true);
+            assert_eq!(
+                swapped,
+                perm[0] == 0,
+                "must swap iff short branch is at head"
+            );
+            if swapped {
+                swaps += 1;
+                assert_eq!(simulate_prefill_rows(&ref_buf, 18_432, 4_096), 205_824);
+                ref_buf.swap(0, 1);
+            }
+            assert_eq!(simulate_prefill_rows(&ref_buf, 18_432, 4_096), 33_792);
+            if !next_perm(&mut perm) {
+                break;
+            }
+        }
+        assert_eq!(total_perms, 40_320);
+        assert_eq!(swaps, 5_040);
+
+        // 2. Adversarial long-tail shallow branch (4096+30000 = 34,096 tok > 32,896 tok):
+        //    length-sort fails, `#1075` swaps all 5,040 shallow-head permutations (235,696 -> 63,664).
+        let mut adv_prompts = std_prompts.clone();
+        {
+            let mut shallow_longest = p_long[..4_096].to_vec();
+            shallow_longest.extend_from_slice(&mk_tail(30_000, 888));
+            assert_eq!(shallow_longest.len(), 34_096);
+            adv_prompts[0] = shallow_longest;
+        }
+        let mut perm_adv: Vec<usize> = (0..8).collect();
+        let mut swaps_adv = 0usize;
+        loop {
+            ref_buf.clear();
+            for &idx in &perm_adv {
+                ref_buf.push(adv_prompts[idx].as_slice());
+            }
+            let swapped = should_swap_cold_bimodal_leader_1075(&ref_buf, 8, 18_432, 4_096, true);
+            assert_eq!(swapped, perm_adv[0] == 0);
+            if swapped {
+                swaps_adv += 1;
+                assert_eq!(simulate_prefill_rows(&ref_buf, 18_432, 4_096), 235_696);
+                ref_buf.swap(0, 1);
+            }
+            assert_eq!(simulate_prefill_rows(&ref_buf, 18_432, 4_096), 63_664);
+            if !next_perm(&mut perm_adv) {
+                break;
+            }
+        }
+        assert_eq!(swaps_adv, 5_040);
+
+        // 3. Narrow gap (4096 vs 6144 -> gap 2048 < 4096) & unaligned max_b=18,431: 0/40,320 swaps.
+        let mut narrow_prompts: Vec<Vec<u32>> = Vec::with_capacity(8);
+        {
+            let mut s = p_long[..4_096].to_vec();
+            s.extend_from_slice(&mk_tail(128, 888));
+            narrow_prompts.push(s);
+            for k in 0..7usize {
+                let mut l = p_long[..6_144].to_vec();
+                l.extend_from_slice(&mk_tail(128, 555 + k * 13));
+                narrow_prompts.push(l);
+            }
+        }
+        let mut perm_neg: Vec<usize> = (0..8).collect();
+        loop {
+            ref_buf.clear();
+            for &idx in &perm_neg {
+                ref_buf.push(narrow_prompts[idx].as_slice());
+            }
+            assert!(!should_swap_cold_bimodal_leader_1075(
+                &ref_buf, 8, 18_432, 4_096, true
+            ));
+            ref_buf.clear();
+            for &idx in &perm_neg {
+                ref_buf.push(std_prompts[idx].as_slice());
+            }
+            assert!(!should_swap_cold_bimodal_leader_1075(
+                &ref_buf, 8, 18_431, 4_096, true
+            ));
+            if !next_perm(&mut perm_neg) {
+                break;
+            }
+        }
+
+        // 4. C=3 (all 6 perms), free_slots < C, non-FP32, min_gap=0, and StickySlotTable::free_slot_count.
+        let mut perm3: Vec<usize> = (0..3).collect();
+        loop {
+            let p3 = [
+                std_prompts[perm3[0]].as_slice(),
+                std_prompts[perm3[1]].as_slice(),
+                std_prompts[perm3[2]].as_slice(),
+            ];
+            assert!(!should_swap_cold_bimodal_leader_1075(
+                &p3, 8, 18_432, 4_096, true
+            ));
+            if !next_perm(&mut perm3) {
+                break;
+            }
+        }
+        let short_first_refs: Vec<&[u32]> = std_prompts.iter().map(|v| v.as_slice()).collect();
+        assert!(!should_swap_cold_bimodal_leader_1075(
+            &short_first_refs,
+            7,
+            18_432,
+            4_096,
+            true
+        ));
+        assert!(!should_swap_cold_bimodal_leader_1075(
+            &short_first_refs,
+            8,
+            18_432,
+            4_096,
+            false
+        ));
+        assert!(!should_swap_cold_bimodal_leader_1075(
+            &short_first_refs,
+            8,
+            18_432,
+            0,
+            true
+        ));
+        let mut tbl = StickySlotTable::new(4);
+        assert_eq!(tbl.free_slot_count(), 4);
+        let acq = tbl.acquire(&std_prompts[0]).unwrap();
+        assert_eq!(tbl.free_slot_count(), 3);
+        tbl.release_cached(acq.slot_id, std_prompts[0].clone());
+        assert_eq!(tbl.free_slot_count(), 3);
+        assert!(tbl.has_available());
     }
 }
