@@ -1641,6 +1641,22 @@ pub const fn episodic_chunk_fits_hard_max_ir(cur_len: u64, add_len: u64, max_cha
     (((cur_len) <= ((max_chars).saturating_mul(2u64))) && ((add_len) <= (((max_chars).saturating_mul(2u64)).saturating_sub(cur_len))))
 }
 
+/// SSOT #1095 shared JSON string/escape state transition for <tools>...</tools> scanning and extraction.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn episodic_tools_json_string_next_state_1095_ir(in_obj: bool, str_state: u64, ch_code: u64) -> u64 {
+    (if (!(in_obj)) { 0u64 } else { (if ((str_state) == (2u64)) { 1u64 } else { (if ((str_state) == (1u64)) { (if ((ch_code) == (92u64)) { 2u64 } else { (if ((ch_code) == (34u64)) { 0u64 } else { 1u64 }) }) } else { (if ((ch_code) == (34u64)) { 1u64 } else { 0u64 }) }) }) })
+}
+
+/// SSOT #1095 guard allowing outer </tools> tag recognition only outside JSON strings.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn episodic_tools_can_close_tag_1095_ir(str_state: u64) -> bool {
+    ((str_state) == (0u64))
+}
+
 /// Exact #1029 Rust FFI <-> PTX kernel launch contract verifier (overflow-free, panic-free, warp/barrier/SMEM checked).
 #[inline]
 #[rustfmt::skip]

@@ -24,6 +24,7 @@ use std::os::unix::fs::FileExt;
 use crate::generated_low_ir::{
     episodic_chunk_fits_hard_max_ir, episodic_mmr_gain_bp_ir, episodic_mmr_gate_active_ir,
     episodic_mmr_should_stop_ir, episodic_record_bounds_valid_ir, episodic_session_matches_ir,
+    episodic_tools_can_close_tag_1095_ir, episodic_tools_json_string_next_state_1095_ir,
 };
 use crate::generated_spec::{
     EPISODIC_CHUNK_MAX_CHARS_SSOT, EPISODIC_CHUNK_MIN_CHARS_SSOT, EPISODIC_DEFAULT_TOP_K_SSOT,
@@ -207,6 +208,37 @@ fn chunk_prose_and_fences(text: &str, min_c: usize, max_c: usize, chunks: &mut V
     }
 }
 
+/// Shared Lean 4 SSOT JSON object depth + string/escape state step used by both outer
+/// `<tools>...</tools>` closing-tag recognition and top-level JSON schema extraction (`#1095`).
+#[inline]
+fn step_tools_json_scanner_1095(depth: &mut usize, str_state: &mut u64, ch: char) {
+    if *depth == 0 {
+        if ch == '{' {
+            *depth = 1;
+            *str_state = 0;
+        }
+        return;
+    }
+    let outside_before = episodic_tools_can_close_tag_1095_ir(*str_state);
+    if outside_before {
+        match ch {
+            '{' => *depth += 1,
+            '}' => {
+                *depth = depth.saturating_sub(1);
+                if *depth == 0 {
+                    *str_state = 0;
+                }
+            }
+            _ => {
+                *str_state =
+                    episodic_tools_json_string_next_state_1095_ir(true, *str_state, ch as u64);
+            }
+        }
+    } else {
+        *str_state = episodic_tools_json_string_next_state_1095_ir(true, *str_state, ch as u64);
+    }
+}
+
 /// Extract top-level JSON objects `{...}` inside a `<tools>...</tools>` span as atomic chunks
 /// whenever they fit within `2 * max_c` (Lean 4 SSOT `episodic_chunk_fits_hard_max_ir`, `#1083`).
 fn extract_atomic_tools_json_chunks(
@@ -216,8 +248,7 @@ fn extract_atomic_tools_json_chunks(
     out: &mut Vec<TextChunk>,
 ) {
     let mut depth: usize = 0;
-    let mut in_string = false;
-    let mut escaped = false;
+    let mut str_state: u64 = 0;
     let mut obj_start: Option<usize> = None;
     let mut non_json = String::new();
 
@@ -233,64 +264,43 @@ fn extract_atomic_tools_json_chunks(
 
     for (byte_idx, ch) in inner.char_indices() {
         if let Some(start) = obj_start {
-            if in_string {
-                if escaped {
-                    escaped = false;
-                } else if ch == '\\' {
-                    escaped = true;
-                } else if ch == '"' {
-                    in_string = false;
-                }
-            } else {
-                match ch {
-                    '"' => in_string = true,
-                    '{' => depth += 1,
-                    '}' => {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            let obj_end = byte_idx + ch.len_utf8();
-                            let obj = inner[start..obj_end].trim();
-                            if !obj.is_empty() {
-                                if episodic_chunk_fits_hard_max_ir(
-                                    0,
-                                    obj.len() as u64,
-                                    max_c as u64,
-                                ) {
-                                    out.push(TextChunk {
-                                        text: obj.to_string(),
-                                        is_code_block: true,
-                                    });
-                                } else {
-                                    // Oversized single tool schema (> 2 * max_c): line-split safely.
-                                    let mut cur = String::new();
-                                    for line in obj.split_inclusive('\n') {
-                                        if !episodic_chunk_fits_hard_max_ir(
-                                            cur.len() as u64,
-                                            line.len() as u64,
-                                            max_c as u64,
-                                        ) && !cur.is_empty()
-                                        {
-                                            flush_chunk_buf(&mut cur, true, out);
-                                        }
-                                        cur.push_str(line);
-                                    }
-                                    if !cur.trim().is_empty() {
-                                        flush_chunk_buf(&mut cur, true, out);
-                                    }
-                                }
+            step_tools_json_scanner_1095(&mut depth, &mut str_state, ch);
+            if depth == 0 {
+                let obj_end = byte_idx + ch.len_utf8();
+                let obj = inner[start..obj_end].trim();
+                if !obj.is_empty() {
+                    if episodic_chunk_fits_hard_max_ir(0, obj.len() as u64, max_c as u64) {
+                        out.push(TextChunk {
+                            text: obj.to_string(),
+                            is_code_block: true,
+                        });
+                    } else {
+                        // Oversized single tool schema (> 2 * max_c): line-split safely.
+                        let mut cur = String::new();
+                        for line in obj.split_inclusive('\n') {
+                            if !episodic_chunk_fits_hard_max_ir(
+                                cur.len() as u64,
+                                line.len() as u64,
+                                max_c as u64,
+                            ) && !cur.is_empty()
+                            {
+                                flush_chunk_buf(&mut cur, true, out);
                             }
-                            obj_start = None;
+                            cur.push_str(line);
+                        }
+                        if !cur.trim().is_empty() {
+                            flush_chunk_buf(&mut cur, true, out);
                         }
                     }
-                    _ => {}
                 }
+                obj_start = None;
+                str_state = 0;
             }
         } else if ch == '{' {
             flush_non_json(&mut non_json, out);
             obj_start = Some(byte_idx);
             depth = 1;
-            in_string = false;
-            escaped = false;
+            str_state = 0;
         } else {
             non_json.push(ch);
         }
@@ -307,7 +317,7 @@ fn extract_atomic_tools_json_chunks(
 
 /// Split evicted text into chunks while preserving fenced code blocks (` ``` ` / `~~~`) and
 /// `<tools>...</tools>` top-level JSON function schemas (`{...}`) as atomic units whenever they
-/// fit within `2 * max_chars` (Issue `#1083`).
+/// fit within `2 * max_chars` (Issues `#1083`, `#1095`).
 pub fn chunk_text_code_aware(text: &str, min_chars: usize, max_chars: usize) -> Vec<TextChunk> {
     let min_c = min_chars.max(1);
     let max_c = max_chars.max(min_c);
@@ -322,6 +332,8 @@ pub fn chunk_text_code_aware(text: &str, min_chars: usize, max_chars: usize) -> 
     let mut tools_buf = String::new();
     let mut in_fence = false;
     let mut in_tools = false;
+    let mut tools_obj_depth: usize = 0;
+    let mut tools_str_state: u64 = 0;
 
     for line in text.split_inclusive('\n') {
         let trimmed = line.trim_start();
@@ -345,20 +357,39 @@ pub fn chunk_text_code_aware(text: &str, min_chars: usize, max_chars: usize) -> 
                     }
                     prose_buf.clear();
                     in_tools = true;
+                    tools_obj_depth = 0;
+                    tools_str_state = 0;
                     rest = &rest[open_idx + "<tools>".len()..];
                 } else {
                     prose_buf.push_str(rest);
                     break;
                 }
-            } else if let Some(close_idx) = rest.find("</tools>") {
-                tools_buf.push_str(&rest[..close_idx]);
-                extract_atomic_tools_json_chunks(&tools_buf, min_c, max_c, &mut chunks);
-                tools_buf.clear();
-                in_tools = false;
-                rest = &rest[close_idx + "</tools>".len()..];
             } else {
-                tools_buf.push_str(rest);
-                break;
+                // Issue `#1095`: Track JSON string/escape state identically to
+                // `extract_atomic_tools_json_chunks` so literal `</tools>` inside a JSON string
+                // value never splits a valid tool schema.
+                let mut close_idx: Option<usize> = None;
+                for (byte_idx, ch) in rest.char_indices() {
+                    if episodic_tools_can_close_tag_1095_ir(tools_str_state)
+                        && rest[byte_idx..].starts_with("</tools>")
+                    {
+                        close_idx = Some(byte_idx);
+                        break;
+                    }
+                    step_tools_json_scanner_1095(&mut tools_obj_depth, &mut tools_str_state, ch);
+                }
+                if let Some(cidx) = close_idx {
+                    tools_buf.push_str(&rest[..cidx]);
+                    extract_atomic_tools_json_chunks(&tools_buf, min_c, max_c, &mut chunks);
+                    tools_buf.clear();
+                    in_tools = false;
+                    tools_obj_depth = 0;
+                    tools_str_state = 0;
+                    rest = &rest[cidx + "</tools>".len()..];
+                } else {
+                    tools_buf.push_str(rest);
+                    break;
+                }
             }
         }
     }
@@ -1279,6 +1310,66 @@ mod tests {
         assert!(!recalled.is_empty());
         assert!(recalled[0].text.contains("\"name\":\"kernel_tool_19\""));
         assert!(recalled[0].text.starts_with('{') && recalled[0].text.ends_with('}'));
+
+        // Issue `#1095`: Literal `</tools>` and escaped `<\/tools>` inside JSON string values
+        // must both stay intact as a single atomic code-block chunk, including multi-tool blocks
+        // and disk save -> reopen persistence roundtrips.
+        let literal_json = r#"{"name":"foo","description":"use </tools> here"}"#;
+        let escaped_json = r#"{"name":"foo","description":"use <\/tools> here"}"#;
+        assert_eq!(literal_json.len(), 48);
+        assert_eq!(escaped_json.len(), 49);
+
+        for (label, json) in [("literal", literal_json), ("escaped", escaped_json)] {
+            let wrapped = format!("<tools>\n{json}\n</tools>");
+            let got = chunk_text_code_aware(&wrapped, 96, 512);
+            assert_eq!(
+                got.len(),
+                1,
+                "{label}: expected 1 atomic chunk, got {got:?}"
+            );
+            assert!(got[0].is_code_block, "{label}: expected code block");
+            assert_eq!(got[0].text, json, "{label}: JSON content mismatch");
+        }
+
+        // Multiple tool definitions side-by-side (literal `</tools>`, escaped quote `\"</tools>\"`,
+        // escaped trailing backslash `\\`, and `<\/tools>`) + disk save & reopen verification.
+        let multi_tools = [
+            r#"{"name":"tool_literal_tag","description":"use </tools> here TAG-LIT-1095"}"#,
+            r#"{"name":"tool_escaped_quote","description":"say \"</tools>\" safely TAG-QUOT-1095"}"#,
+            r#"{"name":"tool_trailing_bs","path":"C:\\tools\\","note":"</tools> TAG-BS-1095"}"#,
+            r#"{"name":"tool_escaped_slash","description":"use <\/tools> here TAG-ESC-1095"}"#,
+        ];
+        let multi_block = format!("<tools>\n{}\n</tools>\n", multi_tools.join("\n"));
+        let multi_chunks = chunk_text_code_aware(&multi_block, 96, 512);
+        assert_eq!(multi_chunks.len(), multi_tools.len());
+        for (got, expected) in multi_chunks.iter().zip(multi_tools.iter()) {
+            assert!(got.is_code_block);
+            assert_eq!(got.text, *expected);
+        }
+
+        let sess_1095 = SessionId::from_prompt_prefix(b"tools-close-tag-reopen-1095");
+        let n_1095 = store
+            .index_overflow_preamble(sess_1095, &multi_block)
+            .unwrap();
+        assert_eq!(n_1095, multi_tools.len());
+        drop(store);
+
+        // Reopen persisted store from disk and verify every definition survived intact.
+        let reopened = EpisodicRecallStore::open(EpisodicRecallConfig::new(&dir)).unwrap();
+        assert_eq!(reopened.cached_payload_ram_bytes(), 0);
+        for (query, expected) in [
+            ("tool_literal_tag TAG-LIT-1095", multi_tools[0]),
+            ("tool_escaped_quote TAG-QUOT-1095", multi_tools[1]),
+            ("tool_trailing_bs TAG-BS-1095", multi_tools[2]),
+            ("tool_escaped_slash TAG-ESC-1095", multi_tools[3]),
+        ] {
+            let hits = reopened.recall(sess_1095, query, 2).unwrap();
+            assert!(!hits.is_empty(), "missing reopened recall for {query}");
+            assert_eq!(
+                hits[0].text, expected,
+                "reopened definition corrupted for {query}"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

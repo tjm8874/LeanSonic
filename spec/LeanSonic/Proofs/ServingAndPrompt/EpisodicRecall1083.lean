@@ -33,6 +33,13 @@ def episodicMmrLambdaBp1083 : Nat := 6500
 def episodicMmrStopThresholdBp1083 : Nat := 4000
 def episodicMmrBpScale1083 : Nat := 10000
 
+-- Closed JSON string/escape states for `<tools>...</tools>` scanner (`#1095`)
+def episodicToolsStrOutside1095 : Nat := 0
+def episodicToolsStrIn1095 : Nat := 1
+def episodicToolsStrEscaped1095 : Nat := 2
+def episodicAsciiQuote1095 : Nat := 34
+def episodicAsciiBackslash1095 : Nat := 92
+
 -- ============================================================================
 -- 2. Pure Mathematical Specifications (`Nat`)
 -- ============================================================================
@@ -65,6 +72,29 @@ def episodicMmrGainBpSpec (normRelBp maxSimBp lambdaBp : Nat) : Nat :=
 def episodicChunkFitsHardMaxSpec (curLen addLen maxChars : Nat) : Bool :=
   let hardMax := satMul64 maxChars 2
   decide (curLen ≤ hardMax) && decide (addLen ≤ hardMax - curLen)
+
+/-- Issue `#1095`: Shared JSON string/escape state transition used by both the outer
+    `<tools>...</tools>` tag scanner and top-level JSON object extraction. -/
+def episodicToolsJsonStringNextState1095Spec (inObj : Bool) (strState chCode : Nat) : Nat :=
+  if !inObj then
+    episodicToolsStrOutside1095
+  else if strState == episodicToolsStrEscaped1095 then
+    episodicToolsStrIn1095
+  else if strState == episodicToolsStrIn1095 then
+    if chCode == episodicAsciiBackslash1095 then
+      episodicToolsStrEscaped1095
+    else if chCode == episodicAsciiQuote1095 then
+      episodicToolsStrOutside1095
+    else
+      episodicToolsStrIn1095
+  else if chCode == episodicAsciiQuote1095 then
+    episodicToolsStrIn1095
+  else
+    episodicToolsStrOutside1095
+
+/-- Issue `#1095`: Outer `</tools>` closing tag may be recognized iff outside any JSON string. -/
+def episodicToolsCanCloseTag1095Spec (strState : Nat) : Bool :=
+  decide (strState = episodicToolsStrOutside1095)
 
 -- ============================================================================
 -- 3. Constructive Mathematical Theorems
@@ -183,6 +213,48 @@ theorem episodic_chunk_fits_hard_max_overflow_free_1083 (curLen addLen maxChars 
   simp only [Bool.and_eq_true, decide_eq_true_eq]
   constructor <;> intro h <;> omega
 
+/-- Issue `#1095`: Outer `</tools>` closing tag safety — while inside a JSON string
+    (`strState ∈ {1, 2}`), closing tags are never recognized, non-quote characters (such as
+    `</tools>`) and escaped quotes `\"` keep the scanner inside the string, and `\\"` exits
+    cleanly so the real outer `</tools>` tag closes the block. -/
+theorem episodic_tools_json_close_tag_safety_1095 (inObj : Bool) (strState chCode : Nat) :
+    episodicToolsJsonStringNextState1095Spec inObj strState chCode ≤ episodicToolsStrEscaped1095 ∧
+    episodicToolsCanCloseTag1095Spec episodicToolsStrOutside1095 = true ∧
+    episodicToolsCanCloseTag1095Spec episodicToolsStrIn1095 = false ∧
+    episodicToolsCanCloseTag1095Spec episodicToolsStrEscaped1095 = false ∧
+    (chCode ≠ episodicAsciiQuote1095 →
+      episodicToolsCanCloseTag1095Spec
+        (episodicToolsJsonStringNextState1095Spec true episodicToolsStrIn1095 chCode) = false) ∧
+    episodicToolsCanCloseTag1095Spec
+      (episodicToolsJsonStringNextState1095Spec true
+        (episodicToolsJsonStringNextState1095Spec true episodicToolsStrIn1095 episodicAsciiBackslash1095)
+        episodicAsciiQuote1095) = false ∧
+    episodicToolsCanCloseTag1095Spec
+      (episodicToolsJsonStringNextState1095Spec true
+        (episodicToolsJsonStringNextState1095Spec true
+          (episodicToolsJsonStringNextState1095Spec true episodicToolsStrIn1095 episodicAsciiBackslash1095)
+          episodicAsciiBackslash1095)
+        episodicAsciiQuote1095) = true := by
+  refine ⟨?_, by decide, by decide, by decide, ?_, by decide, by decide⟩
+  · unfold episodicToolsJsonStringNextState1095Spec episodicToolsStrOutside1095
+      episodicToolsStrIn1095 episodicToolsStrEscaped1095
+    cases inObj <;> simp only [Bool.not_true, Bool.not_false, Bool.false_eq_true, ↓reduceIte]
+    · decide
+    · split
+      · decide
+      · split
+        · split
+          · decide
+          · split <;> decide
+        · split <;> decide
+  · intro hNeQuote
+    unfold episodicToolsCanCloseTag1095Spec episodicToolsJsonStringNextState1095Spec
+      episodicToolsStrOutside1095 episodicToolsStrIn1095 episodicToolsStrEscaped1095
+      episodicAsciiQuote1095 episodicAsciiBackslash1095 at *
+    by_cases hBs : chCode = 92
+    · simp [hBs]
+    · simp [hBs, hNeQuote]
+
 -- ============================================================================
 -- 4. LowRustIR Expressions & Function Declarations
 -- ============================================================================
@@ -222,6 +294,24 @@ def irEpisodicChunkFitsHardMaxExpr : BoolExpr :=
     (.le (.var "add_len")
       (.satSub (.satMul (.var "max_chars") (.lit 2)) (.var "cur_len")))
 
+def irEpisodicToolsJsonStringNextState1095Expr : U64Expr :=
+  .ite (.not (.var "in_obj"))
+    (.lit episodicToolsStrOutside1095)
+    (.ite (.eq (.var "str_state") (.lit episodicToolsStrEscaped1095))
+      (.lit episodicToolsStrIn1095)
+      (.ite (.eq (.var "str_state") (.lit episodicToolsStrIn1095))
+        (.ite (.eq (.var "ch_code") (.lit episodicAsciiBackslash1095))
+          (.lit episodicToolsStrEscaped1095)
+          (.ite (.eq (.var "ch_code") (.lit episodicAsciiQuote1095))
+            (.lit episodicToolsStrOutside1095)
+            (.lit episodicToolsStrIn1095)))
+        (.ite (.eq (.var "ch_code") (.lit episodicAsciiQuote1095))
+          (.lit episodicToolsStrIn1095)
+          (.lit episodicToolsStrOutside1095))))
+
+def irEpisodicToolsCanCloseTag1095Expr : BoolExpr :=
+  .eq (.var "str_state") (.lit episodicToolsStrOutside1095)
+
 def episodicRecall1083Fns : List FnDecl :=
   [ { name := "episodic_record_bounds_valid_ir"
       doc := "SSOT #1083 overflow-free record bounds check (off + 56 + payload_len <= file_len)."
@@ -250,7 +340,15 @@ def episodicRecall1083Fns : List FnDecl :=
   , { name := "episodic_chunk_fits_hard_max_ir"
       doc := "SSOT #1083 overflow-free atomic chunk hard-max check (cur_len + add_len <= 2 * max_chars)."
       params := [ ("cur_len", .u64), ("add_len", .u64), ("max_chars", .u64) ]
-      body := .retBool irEpisodicChunkFitsHardMaxExpr } ]
+      body := .retBool irEpisodicChunkFitsHardMaxExpr }
+  , { name := "episodic_tools_json_string_next_state_1095_ir"
+      doc := "SSOT #1095 shared JSON string/escape state transition for <tools>...</tools> scanning and extraction."
+      params := [ ("in_obj", .bool), ("str_state", .u64), ("ch_code", .u64) ]
+      body := .retU64 irEpisodicToolsJsonStringNextState1095Expr }
+  , { name := "episodic_tools_can_close_tag_1095_ir"
+      doc := "SSOT #1095 guard allowing outer </tools> tag recognition only outside JSON strings."
+      params := [ ("str_state", .u64) ]
+      body := .retBool irEpisodicToolsCanCloseTag1095Expr } ]
 
 -- ============================================================================
 -- 5. Universal LowRustIR Equivalence Theorems
@@ -354,5 +452,39 @@ theorem ir_episodic_mmr_gain_bp_exact_1083 (normRelBp maxSimBp lambdaBp : Nat) :
   have hNe0 : episodicMmrBpScale1083 ≠ 0 := by decide
   unfold irEpisodicMmrGainBpExpr episodicMmrGainBpSpec
   simp [evalU64, Env.bindU64, hL10k, hSat1, hSat2, hNe0]
+
+/-- Universal LowRustIR equivalence for `<tools>` JSON string/escape scanner guards (`#1095`). -/
+theorem ir_episodic_tools_json_tag_1095_exact (inObj : Bool) (strState chCode : Nat) :
+    let env : Env :=
+      { u64Val := fun s =>
+          match s with
+          | "str_state" => strState
+          | "ch_code" => chCode
+          | _ => 0
+        boolVal := fun s =>
+          match s with
+          | "in_obj" => inObj
+          | _ => false }
+    evalU64 env irEpisodicToolsJsonStringNextState1095Expr =
+      episodicToolsJsonStringNextState1095Spec inObj strState chCode ∧
+    evalBool env irEpisodicToolsCanCloseTag1095Expr =
+      episodicToolsCanCloseTag1095Spec strState := by
+  have hL0 : Nat.min u64MaxNat episodicToolsStrOutside1095 = episodicToolsStrOutside1095 := by decide
+  have hL1 : Nat.min u64MaxNat episodicToolsStrIn1095 = episodicToolsStrIn1095 := by decide
+  have hL2 : Nat.min u64MaxNat episodicToolsStrEscaped1095 = episodicToolsStrEscaped1095 := by decide
+  have hLq : Nat.min u64MaxNat episodicAsciiQuote1095 = episodicAsciiQuote1095 := by decide
+  have hLb : Nat.min u64MaxNat episodicAsciiBackslash1095 = episodicAsciiBackslash1095 := by decide
+  refine ⟨?_, ?_⟩
+  · unfold irEpisodicToolsJsonStringNextState1095Expr episodicToolsJsonStringNextState1095Spec
+    simp only [evalU64, evalBool, hL0, hL1, hL2, hLq, hLb]
+    cases inObj
+    · simp
+    · by_cases h2 : strState = episodicToolsStrEscaped1095 <;>
+        by_cases h1 : strState = episodicToolsStrIn1095 <;>
+        by_cases hb : chCode = episodicAsciiBackslash1095 <;>
+        by_cases hq : chCode = episodicAsciiQuote1095 <;>
+        simp [h2, h1, hb, hq]
+  · unfold irEpisodicToolsCanCloseTag1095Expr episodicToolsCanCloseTag1095Spec
+    simp [evalBool, evalU64, hL0]
 
 end LeanSonic.Proofs.EpisodicRecall1083
