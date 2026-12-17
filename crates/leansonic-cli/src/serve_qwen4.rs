@@ -35,10 +35,10 @@ use leansonic_core::serving::{
 use leansonic_core::sticky_slot::prompt_park_exceeds_total_budget;
 use leansonic_core::sticky_slot::{
     decide_prompt_park_route, plan_two_stage_single_flight_1045, resolve_prompt_park_budget_bytes,
-    select_single_flight_shared_pos_group_1058, should_coalesce_cold_follower, EditBoundaryTracker,
-    EvictedSlot, GdnPromptEndStore, GdnRestQuantMode, PromptParkKey, PromptParkMode,
-    PromptParkPool, PromptParkRoute, StickySlotTable, TokenByteDecoder,
-    COLD_PREFIX_SHARE_MIN_TOKENS, EDIT_DEFAULT_CHUNK_ALIGN,
+    select_single_flight_shared_pos_group_1058, should_coalesce_cold_follower,
+    should_swap_cold_bimodal_leader_1075, EditBoundaryTracker, EvictedSlot, GdnPromptEndStore,
+    GdnRestQuantMode, PromptParkKey, PromptParkMode, PromptParkPool, PromptParkRoute,
+    StickySlotTable, TokenByteDecoder, COLD_PREFIX_SHARE_MIN_TOKENS, EDIT_DEFAULT_CHUNK_ALIGN,
 };
 
 use crate::multiseq::f32_slice_sha256;
@@ -164,6 +164,16 @@ pub(crate) struct Q4SlotCacheManager {
     /// Minimum token gap (`#1045`, default `4,096`; `0` disables) between shallow `k1` and deep
     /// `k2` cold single-flight boundaries before arming a second `ExactFp32` publication point.
     pub two_stage_single_flight_min_gap: usize,
+    /// Issue `#1075`: Pre-slot bimodal cold leader swap (`LEANSONIC_SINGLE_FLIGHT_BIMODAL_LEADER_SWAP`,
+    /// default `true`; `"0"` disables). Swaps `incoming[0]` and `incoming[1]` before slot acquisition
+    /// only when the initial head is the sole shallow branch in a same-round cold bimodal batch.
+    pub bimodal_leader_swap_1075_enabled: bool,
+    /// Issue `#1075`: Count of pre-slot bimodal leader swaps performed by the scheduler.
+    pub bimodal_leader_swaps_1075: u64,
+    /// Issue `#1075`: Count of same-round cold candidate batches evaluated for leader swap.
+    pub bimodal_leader_swap_evals_1075: u64,
+    /// Issue `#1075`: Cumulative CPU nanoseconds spent evaluating pre-slot bimodal leader swaps.
+    pub bimodal_leader_swap_eval_ns_1075: u64,
     /// Minimum token advantage `Δ` (`#1046`, default `4,096`; `0` disables) before preferring
     /// another `IdleCached` slot's `ExactFp32` checkpoint over a shorter exact-ID live strict hit.
     pub idle_ckpt_prefer_delta: usize,
@@ -181,6 +191,8 @@ pub(crate) struct Q4SlotCacheManager {
     pub enable_disk_pre_read_filter_1059: bool,
     #[cfg(test)]
     pub enable_auto_park_filter_1067: bool,
+    #[cfg(test)]
+    pub peak_vram_used_bytes: usize,
 }
 
 impl Q4SlotCacheManager {
@@ -204,6 +216,11 @@ impl Q4SlotCacheManager {
                 .ok()
                 .and_then(|s| s.trim().parse::<usize>().ok())
                 .unwrap_or(4096);
+        let bimodal_leader_swap_1075_enabled =
+            std::env::var("LEANSONIC_SINGLE_FLIGHT_BIMODAL_LEADER_SWAP")
+                .ok()
+                .as_deref()
+                != Some("0");
         let idle_ckpt_prefer_delta = std::env::var("LEANSONIC_IDLE_CKPT_PREFER_DELTA")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
@@ -234,6 +251,10 @@ impl Q4SlotCacheManager {
             single_flight_enabled,
             single_flight_mode,
             two_stage_single_flight_min_gap,
+            bimodal_leader_swap_1075_enabled,
+            bimodal_leader_swaps_1075: 0,
+            bimodal_leader_swap_evals_1075: 0,
+            bimodal_leader_swap_eval_ns_1075: 0,
             idle_ckpt_prefer_delta,
             slot_next_prompt_end_is_anchor: vec![true; n_slots.max(1)],
             slot_restored_ckpt_anchor: vec![None; n_slots.max(1)],
@@ -245,6 +266,8 @@ impl Q4SlotCacheManager {
             enable_disk_pre_read_filter_1059: true,
             #[cfg(test)]
             enable_auto_park_filter_1067: true,
+            #[cfg(test)]
+            peak_vram_used_bytes: 0,
         }
     }
 
@@ -1458,6 +1481,58 @@ fn qwen4_scheduler(
             }
         }
 
+        // Issue #1075: Pre-slot bimodal cold leader swap (zero added wait, strictly before any
+        // slot acquire or PromptMeta event). Fires ONLY for a completely cold idle batch of
+        // 4..=16 requests fitting in Free slots with zero cancellations, zero warm 0-ULP cache
+        // hits, zero interior edit boundaries, ExactFp32 share, and #1045 two-stage enabled.
+        if cache.bimodal_leader_swap_1075_enabled
+            && cache.single_flight_enabled
+            && cache.single_flight_mode != SingleFlightPosMode::LegacyUnaligned
+            && cache.two_stage_single_flight_min_gap > 0
+            && cache.single_flight_share_gdn_mode() == GdnRestQuantMode::ExactFp32
+            && cache.gdn_store.max_entries() > 0
+            && active.is_empty()
+            && pending.is_empty()
+            && waiting_followers.is_empty()
+            && (4..=16).contains(&incoming.len())
+        {
+            let free_slots = cache.slots.free_slot_count();
+            if free_slots >= incoming.len() {
+                let t_eval = Instant::now();
+                let cur_max_b = gpu.prefill_max_b();
+                let all_clean_cold = incoming.iter().all(|j| {
+                    !j.cancel.load(Ordering::Relaxed)
+                        && cache.peek_best_zero_ulp_reuse_len(
+                            &j.prompt,
+                            cur_max_b as u64,
+                            Some(tok.as_ref()),
+                            |slot_id| gpu.slot_has_decode_tokens(slot_id),
+                        ) == 0
+                        && cache.recommended_interior_ckpt(&j.prompt, 0).is_none()
+                });
+                if all_clean_cold {
+                    let prompt_refs: Vec<&[u32]> =
+                        incoming.iter().map(|j| j.prompt.as_slice()).collect();
+                    cache.bimodal_leader_swap_evals_1075 =
+                        cache.bimodal_leader_swap_evals_1075.saturating_add(1);
+                    if should_swap_cold_bimodal_leader_1075(
+                        &prompt_refs,
+                        free_slots,
+                        cur_max_b,
+                        cache.two_stage_single_flight_min_gap,
+                        true,
+                    ) {
+                        incoming.swap(0, 1);
+                        cache.bimodal_leader_swaps_1075 =
+                            cache.bimodal_leader_swaps_1075.saturating_add(1);
+                    }
+                }
+                cache.bimodal_leader_swap_eval_ns_1075 = cache
+                    .bimodal_leader_swap_eval_ns_1075
+                    .saturating_add(t_eval.elapsed().as_nanos() as u64);
+            }
+        }
+
         // Issue #829 + #1058 + #1045 (Single-Flight Cold-Prefix Coalescing & Pre-Slot Queue):
         // Re-evaluate `waiting_followers` first (for immediate wakeup/promotion), then `incoming`.
         let mut candidates: Vec<Q4WaitingFollower> =
@@ -2505,6 +2580,10 @@ fn qwen4_scheduler(
                     }
                 }
             }
+        }
+        #[cfg(test)]
+        if let Ok((free, total)) = gpu.ctx.mem_info() {
+            cache.peak_vram_used_bytes = cache.peak_vram_used_bytes.max(total.saturating_sub(free));
         }
     }
 }
@@ -10612,5 +10691,591 @@ mod qwen4_668_tests {
             );
         }
         let _ = std::fs::remove_dir_all(&disk_dir);
+    }
+
+    /// Real Blackwell GPU 6-cycle interleaved ABBA benchmark & `0-ULP` verifier for Issue `#1075`
+    /// (Pre-Slot Bimodal Cold Leader Swap: Arm A `swap=0` vs Arm B `swap=1`, both `#1045` ON).
+    #[test]
+    #[ignore = "requires physical Blackwell GPU and Q4_TEST_WEIGHTS_DIR"]
+    fn bench_bimodal_leader_swap_1075_abba() {
+        use std::path::Path;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let dir_str = std::env::var("Q4_TEST_WEIGHTS_DIR").expect("Q4_TEST_WEIGHTS_DIR");
+        let dir = Path::new(&dir_str);
+        let tok_path = if dir.join("tokenizer.json").exists() {
+            dir.join("tokenizer.json")
+        } else {
+            dir.join("tokenizer-compat").join("tokenizer.json")
+        };
+        let tok = Arc::new(QwenBpeTokenizer::load_from_file(&tok_path).expect("load tokenizer"));
+        let rounds: usize = std::env::var("Q4_1075_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let gen_tokens: usize = std::env::var("Q4_1075_GEN")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(128);
+        let only_filter = std::env::var("Q4_1075_ONLY").ok();
+        let max_ctx: usize = 40_960;
+
+        let mut gpu = Qwen4GpuEngine::load_from_dir(dir, max_ctx).expect("load qwen4");
+        let max_slots = 16usize;
+        gpu.init_slots(max_slots).expect("init 16 slots");
+        let max_b = gpu.prefill_max_b();
+        let kv_label = gpu.kv_mode_label().to_string();
+        let vmm_on = std::env::var("LEANSONIC_VMM_COW_KV").ok().as_deref() != Some("0");
+        eprintln!(
+            "[#1075] GPU ready: kv={kv_label} vmm={vmm_on} max_b={max_b} max_ctx={max_ctx} gen={gen_tokens} rounds={rounds}"
+        );
+
+        let med = |v: &mut [f64]| -> f64 {
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let n = v.len();
+            if n == 0 {
+                0.0
+            } else if n % 2 == 1 {
+                v[n / 2]
+            } else {
+                0.5 * (v[n / 2 - 1] + v[n / 2])
+            }
+        };
+        let p95 = |v: &mut [f64]| -> f64 {
+            if v.is_empty() {
+                return 0.0;
+            }
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let idx = ((v.len() * 95).div_ceil(100))
+                .saturating_sub(1)
+                .min(v.len() - 1);
+            v[idx]
+        };
+
+        let p_long: Vec<u32> = (0..32_768usize)
+            .map(|i| 1000 + (i as u32 % 30_000))
+            .collect();
+        let mk_tail = |len: usize, offset: usize| -> Vec<u32> {
+            (0..len)
+                .map(|i| 1000 + ((i + offset) as u32 % 30_000))
+                .collect()
+        };
+
+        let make_bimodal = |c: usize, short_first: bool, short_tail_len: usize| -> Vec<Vec<u32>> {
+            let mut prompts = Vec::with_capacity(c);
+            let short_pos = if short_first { 0 } else { 1 };
+            let mut long_idx = 0usize;
+            for s in 0..c {
+                if s == short_pos {
+                    let mut v = p_long[..4_096].to_vec();
+                    v.extend_from_slice(&mk_tail(short_tail_len, 888));
+                    prompts.push(v);
+                } else {
+                    let off = if long_idx == 0 { 555 } else { 949 + long_idx };
+                    long_idx += 1;
+                    let mut v = p_long.clone();
+                    v.extend_from_slice(&mk_tail(128, off));
+                    prompts.push(v);
+                }
+            }
+            prompts
+        };
+
+        // Real-text shared source document (4K head + 7x 16K long).
+        let src_text = std::fs::read_to_string("crates/leansonic-core/src/sticky_slot.rs")
+            .unwrap_or_else(|_| "fn main() { println!(\"hello\"); }\n".repeat(4000));
+        let mut real_base = tok.encode(&src_text);
+        while real_base.len() < 16_500 {
+            let ext = real_base.clone();
+            real_base.extend_from_slice(&ext);
+        }
+        let real_long_p = real_base[..16_384].to_vec();
+        let real_short_p = real_base[..4_096].to_vec();
+        let mut real_short_first = Vec::with_capacity(8);
+        for s in 0..8usize {
+            let q = format!(
+                "\nQuestion #{s}: Summarize invariant {s} and explain how boundary checks prevent drift."
+            );
+            let mut q_ids = tok.encode(&q);
+            while q_ids.len() < 128 {
+                q_ids.push(1000 + ((s * 31 + q_ids.len()) as u32 % 20_000));
+            }
+            q_ids.truncate(128);
+            let mut v = if s == 0 {
+                real_short_p.clone()
+            } else {
+                real_long_p.clone()
+            };
+            v.extend_from_slice(&q_ids);
+            real_short_first.push(v);
+        }
+
+        let c8_short_first = make_bimodal(8, true, 128);
+        let c16_short_first = make_bimodal(16, true, 128);
+        let c8_long_tail_ce = make_bimodal(8, true, 30_000);
+        let c8_long_first = make_bimodal(8, false, 128);
+        let c8_uniform: Vec<Vec<u32>> = (0..8usize)
+            .map(|s| {
+                let mut v = p_long.clone();
+                v.extend_from_slice(&mk_tail(128, 555 + s * 17));
+                v
+            })
+            .collect();
+        let c8_non_shared: Vec<Vec<u32>> = (0..8usize)
+            .map(|s| {
+                (0..8_320usize)
+                    .map(|i| 2000 + ((i + s * 1999) as u32 % 30_000))
+                    .collect()
+            })
+            .collect();
+        let c1_solo = vec![c8_long_first[0].clone()];
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Mode1075 {
+            SameRound,
+            Staggered20ms,
+            WarmHead,
+            CancelSwappedLeader,
+        }
+
+        let workloads: Vec<(&'static str, Vec<Vec<u32>>, Mode1075)> = vec![
+            (
+                "c8_short_first",
+                c8_short_first.clone(),
+                Mode1075::SameRound,
+            ),
+            ("c16_short_first", c16_short_first, Mode1075::SameRound),
+            (
+                "c8_real_doc_short_first",
+                real_short_first,
+                Mode1075::SameRound,
+            ),
+            (
+                "c8_long_tail_counterexample",
+                c8_long_tail_ce,
+                Mode1075::SameRound,
+            ),
+            ("c8_long_first_ctrl", c8_long_first, Mode1075::SameRound),
+            ("c8_uniform_32k_ctrl", c8_uniform, Mode1075::SameRound),
+            ("c8_non_shared_8k_ctrl", c8_non_shared, Mode1075::SameRound),
+            ("c1_solo_32k_ctrl", c1_solo, Mode1075::SameRound),
+            (
+                "c8_staggered_ctrl",
+                c8_short_first.clone(),
+                Mode1075::Staggered20ms,
+            ),
+            (
+                "c8_warm_head_ctrl",
+                c8_short_first.clone(),
+                Mode1075::WarmHead,
+            ),
+            (
+                "c8_short_first_cancel",
+                c8_short_first,
+                Mode1075::CancelSwappedLeader,
+            ),
+        ];
+
+        struct RunMetrics1075 {
+            ttft_p50: f64,
+            ttft_p95: f64,
+            head_ttft: f64,
+            head_itl_p95: f64,
+            total_ms: f64,
+            prefill_rows: usize,
+            clones: u64,
+            ckpts: u64,
+            swaps: u64,
+            evals: u64,
+            eval_us: f64,
+            gdn_mib: f64,
+            peak_vram_mib: f64,
+        }
+
+        let run_once = |gpu_opt: &mut Option<Qwen4GpuEngine>,
+                        prompts: &[Vec<u32>],
+                        swap_on: bool,
+                        mode: Mode1075,
+                        refs: &[Vec<u32>]|
+         -> RunMetrics1075 {
+            let mut g = gpu_opt.take().expect("gpu present");
+            let n_slots = prompts.len().max(2);
+            for s in 0..max_slots {
+                g.reset_slot(s).expect("reset cold");
+            }
+            std::env::set_var("LEANSONIC_SINGLE_FLIGHT_PREFIX", "1");
+            std::env::set_var("LEANSONIC_SINGLE_FLIGHT_MODE", "pos_fp32");
+            std::env::set_var("LEANSONIC_SINGLE_FLIGHT_TWO_STAGE_MIN_GAP", "4096");
+            std::env::set_var(
+                "LEANSONIC_SINGLE_FLIGHT_BIMODAL_LEADER_SWAP",
+                if swap_on { "1" } else { "0" },
+            );
+
+            let (tx, rx) = mpsc::channel::<Q4Job>();
+            let yield_stats = Arc::new(Mutex::new(PrefillYieldStats::default()));
+            let yield_cfg = PrefillYieldConfig::default();
+            let stats_bg = Arc::clone(&yield_stats);
+            let tok_bg = Arc::clone(&tok);
+
+            let mk_job =
+                |p: &[u32], max_new: usize| -> (Q4Job, mpsc::Receiver<Q4Event>, Arc<AtomicBool>) {
+                    let (ev_tx, ev_rx) = mpsc::channel();
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    let job = Q4Job {
+                        prompt: p.to_vec(),
+                        max_new,
+                        starts_in_thinking: false,
+                        forbid_thinking: false,
+                        static_allow_bitset: None,
+                        grammar: None,
+                        reasoning_budget_tokens: None,
+                        cancel: Arc::clone(&cancel),
+                        events: ev_tx,
+                    };
+                    (job, ev_rx, cancel)
+                };
+
+            let (sched_handle, t_burst, rxs, cancels) = match mode {
+                Mode1075::SameRound | Mode1075::CancelSwappedLeader => {
+                    let mut rxs = Vec::with_capacity(prompts.len());
+                    let mut cancels = Vec::with_capacity(prompts.len());
+                    for p in prompts {
+                        let (job, ev_rx, cancel) = mk_job(p, gen_tokens);
+                        tx.send(job).expect("send job");
+                        rxs.push(ev_rx);
+                        cancels.push(cancel);
+                    }
+                    drop(tx);
+                    let t_burst = Instant::now();
+                    let h = thread::spawn(move || {
+                        qwen4_scheduler(
+                            g,
+                            tok_bg,
+                            rx,
+                            n_slots,
+                            yield_cfg,
+                            0,
+                            PromptParkMode::Auto,
+                            None,
+                            stats_bg,
+                        )
+                    });
+                    (h, t_burst, rxs, cancels)
+                }
+                Mode1075::Staggered20ms => {
+                    let h = thread::spawn(move || {
+                        qwen4_scheduler(
+                            g,
+                            tok_bg,
+                            rx,
+                            n_slots,
+                            yield_cfg,
+                            0,
+                            PromptParkMode::Auto,
+                            None,
+                            stats_bg,
+                        )
+                    });
+                    let mut rxs = Vec::with_capacity(prompts.len());
+                    let mut cancels = Vec::with_capacity(prompts.len());
+                    let t_burst = Instant::now();
+                    let (j0, rx0, c0) = mk_job(&prompts[0], gen_tokens);
+                    tx.send(j0).expect("send head");
+                    rxs.push(rx0);
+                    cancels.push(c0);
+                    thread::sleep(Duration::from_millis(20));
+                    for p in &prompts[1..] {
+                        let (job, ev_rx, cancel) = mk_job(p, gen_tokens);
+                        tx.send(job).expect("send staggered");
+                        rxs.push(ev_rx);
+                        cancels.push(cancel);
+                    }
+                    drop(tx);
+                    (h, t_burst, rxs, cancels)
+                }
+                Mode1075::WarmHead => {
+                    let h = thread::spawn(move || {
+                        qwen4_scheduler(
+                            g,
+                            tok_bg,
+                            rx,
+                            n_slots,
+                            yield_cfg,
+                            0,
+                            PromptParkMode::Auto,
+                            None,
+                            stats_bg,
+                        )
+                    });
+                    // Prime 1 IdleCached slot with the 4096-token shared prefix before the burst.
+                    let (warm_job, warm_rx, _) = mk_job(&prompts[0][..4_096], 1);
+                    tx.send(warm_job).expect("send warm primer");
+                    while let Ok(ev) = warm_rx.recv() {
+                        if matches!(ev, Q4Event::Done(_) | Q4Event::Error(_)) {
+                            break;
+                        }
+                    }
+                    let mut rxs = Vec::with_capacity(prompts.len());
+                    let mut cancels = Vec::with_capacity(prompts.len());
+                    let t_burst = Instant::now();
+                    for p in prompts {
+                        let (job, ev_rx, cancel) = mk_job(p, gen_tokens);
+                        tx.send(job).expect("send burst after warm");
+                        rxs.push(ev_rx);
+                        cancels.push(cancel);
+                    }
+                    drop(tx);
+                    (h, t_burst, rxs, cancels)
+                }
+            };
+
+            if mode == Mode1075::CancelSwappedLeader && prompts.len() >= 4 {
+                // Allow same-round admission + #1075 swap to complete (~56us), then cancel
+                // waiting deep follower #3 and swapped-in leader #1 mid-prefill.
+                thread::sleep(Duration::from_millis(20));
+                cancels[3].store(true, Ordering::Relaxed);
+                thread::sleep(Duration::from_millis(10));
+                cancels[1].store(true, Ordering::Relaxed);
+            }
+
+            let mut collectors = Vec::new();
+            for (s, ev_rx) in rxs.into_iter().enumerate() {
+                let t0 = t_burst;
+                collectors.push(thread::spawn(
+                    move || -> (usize, f64, f64, usize, usize, usize, Vec<u32>) {
+                        let mut toks = Vec::new();
+                        let mut ttft: Option<f64> = None;
+                        let mut prev_tok: Option<Instant> = None;
+                        let mut itls: Vec<f64> = Vec::new();
+                        let mut cached = 0usize;
+                        let mut meta_cnt = 0usize;
+                        let mut done_cnt = 0usize;
+                        while let Ok(ev) = ev_rx.recv() {
+                            match ev {
+                                Q4Event::PromptMeta { cached_tokens, .. } => {
+                                    cached = cached_tokens;
+                                    meta_cnt += 1;
+                                }
+                                Q4Event::Token(t) => {
+                                    let now = Instant::now();
+                                    if ttft.is_none() {
+                                        ttft = Some(t0.elapsed().as_secs_f64() * 1e3);
+                                    } else if let Some(prev) = prev_tok {
+                                        itls.push(now.duration_since(prev).as_secs_f64() * 1e3);
+                                    }
+                                    prev_tok = Some(now);
+                                    toks.push(t);
+                                }
+                                Q4Event::Done(_) => done_cnt += 1,
+                                Q4Event::Error(e) => panic!("slot {s} error: {e}"),
+                            }
+                        }
+                        itls.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                        let itl_p95 = if itls.is_empty() {
+                            0.0
+                        } else {
+                            itls[((itls.len() * 95).div_ceil(100))
+                                .saturating_sub(1)
+                                .min(itls.len() - 1)]
+                        };
+                        (
+                            s,
+                            ttft.unwrap_or(0.0),
+                            itl_p95,
+                            cached,
+                            meta_cnt,
+                            done_cnt,
+                            toks,
+                        )
+                    },
+                ));
+            }
+
+            let mut all_ttft = Vec::new();
+            let mut head_ttft = 0.0;
+            let mut head_itl_p95 = 0.0;
+            let mut total_prefill_rows = 0usize;
+            let mut survivors = 0usize;
+            for h in collectors {
+                let (s, ttft, itl95, cached, meta_cnt, done_cnt, toks) =
+                    h.join().expect("collector");
+                if mode == Mode1075::CancelSwappedLeader && (s == 1 || s == 3) {
+                    continue;
+                }
+                assert_eq!(meta_cnt, 1, "slot {s}: must emit exactly 1 PromptMeta");
+                assert_eq!(done_cnt, 1, "slot {s}: must emit exactly 1 Done");
+                survivors += 1;
+                all_ttft.push(ttft);
+                if s == 0 {
+                    head_ttft = ttft;
+                    head_itl_p95 = itl95;
+                }
+                total_prefill_rows += prompts[s].len().saturating_sub(cached);
+                if !refs.is_empty() {
+                    assert_eq!(
+                        toks, refs[s],
+                        "slot {s} swap_on={swap_on}: 0-ULP token mismatch vs cold solo!"
+                    );
+                }
+            }
+            let total_ms = t_burst.elapsed().as_secs_f64() * 1e3;
+            let (g_back, cache_back) = sched_handle.join().expect("scheduler");
+            let peak_vram_mib = cache_back.peak_vram_used_bytes as f64 / (1024.0 * 1024.0);
+            if mode == Mode1075::CancelSwappedLeader {
+                assert_eq!(
+                    survivors,
+                    prompts.len() - 2,
+                    "all non-cancelled survivors (including original head) must finish 0-ULP"
+                );
+                assert_eq!(
+                    cache_back.bimodal_leader_swaps_1075, 1,
+                    "swapped leader must have been elected exactly once"
+                );
+            }
+            let gdn_mib = cache_back.gdn_store.total_allocated_bytes() as f64 / (1024.0 * 1024.0);
+            let clones = cache_back.active_prefix_clones;
+            let ckpts = cache_back.interior_ckpts_saved;
+            let swaps = cache_back.bimodal_leader_swaps_1075;
+            let evals = cache_back.bimodal_leader_swap_evals_1075;
+            let eval_us = cache_back.bimodal_leader_swap_eval_ns_1075 as f64 / 1e3;
+            *gpu_opt = Some(g_back);
+            RunMetrics1075 {
+                ttft_p50: med(&mut all_ttft),
+                ttft_p95: p95(&mut all_ttft),
+                head_ttft,
+                head_itl_p95,
+                total_ms,
+                prefill_rows: total_prefill_rows,
+                clones,
+                ckpts,
+                swaps,
+                evals,
+                eval_us,
+                gdn_mib,
+                peak_vram_mib,
+            }
+        };
+
+        let mut gpu_opt = Some(gpu);
+        for (label, prompts, mode) in &workloads {
+            if let Some(ref f) = only_filter {
+                if !label.contains(f.as_str()) {
+                    continue;
+                }
+            }
+            // Cold solo 0-ULP reference for every request in this workload.
+            let mut refs: Vec<Vec<u32>> = Vec::with_capacity(prompts.len());
+            {
+                let g = gpu_opt.as_mut().unwrap();
+                for p in prompts {
+                    g.reset_slot(0).expect("reset solo");
+                    let mut cur = g.prefill_slot_chunk(0, p, true).expect("solo prefill");
+                    let mut out = vec![cur];
+                    for _ in 1..gen_tokens {
+                        cur = g.forward_batch_decode_slots(&[0], &[cur]).expect("dec")[0];
+                        out.push(cur);
+                    }
+                    refs.push(out);
+                }
+            }
+
+            if *mode == Mode1075::CancelSwappedLeader {
+                let m = run_once(&mut gpu_opt, prompts, true, *mode, &refs);
+                eprintln!(
+                    "[#1075 CANCEL kv={kv_label} vmm={vmm_on}] {label:28} | PASS (survivors=6/6 0-ULP, swaps={}, total={:.1}ms, rows={}, ckpts={}, gdn={:.1}MiB, peak_vram={:.0}MiB)",
+                    m.swaps, m.total_ms, m.prefill_rows, m.ckpts, m.gdn_mib, m.peak_vram_mib
+                );
+                continue;
+            }
+
+            // Warmup pair before timed ABBA cycles when rounds > 1.
+            if rounds > 1 {
+                let _ = run_once(&mut gpu_opt, prompts, false, *mode, &refs);
+                let _ = run_once(&mut gpu_opt, prompts, true, *mode, &refs);
+            }
+
+            let mut a_p95 = Vec::with_capacity(rounds);
+            let mut b_p95 = Vec::with_capacity(rounds);
+            let mut a_tot = Vec::with_capacity(rounds);
+            let mut b_tot = Vec::with_capacity(rounds);
+            let mut a_ht = Vec::with_capacity(rounds);
+            let mut b_ht = Vec::with_capacity(rounds);
+            let mut a_hitl = Vec::with_capacity(rounds);
+            let mut b_hitl = Vec::with_capacity(rounds);
+            let mut a_vram = Vec::with_capacity(rounds);
+            let mut b_vram = Vec::with_capacity(rounds);
+            let mut b_eval_us = Vec::with_capacity(rounds);
+            let mut wins_p95 = 0usize;
+            let mut wins_tot = 0usize;
+            let mut last_a: Option<RunMetrics1075> = None;
+            let mut last_b: Option<RunMetrics1075> = None;
+
+            for r in 0..rounds {
+                let (ma, mb) = if r % 2 == 0 {
+                    let a = run_once(&mut gpu_opt, prompts, false, *mode, &refs);
+                    let b = run_once(&mut gpu_opt, prompts, true, *mode, &refs);
+                    (a, b)
+                } else {
+                    let b = run_once(&mut gpu_opt, prompts, true, *mode, &refs);
+                    let a = run_once(&mut gpu_opt, prompts, false, *mode, &refs);
+                    (a, b)
+                };
+                if mb.ttft_p95 < ma.ttft_p95 {
+                    wins_p95 += 1;
+                }
+                if mb.total_ms < ma.total_ms {
+                    wins_tot += 1;
+                }
+                a_p95.push(ma.ttft_p95);
+                b_p95.push(mb.ttft_p95);
+                a_tot.push(ma.total_ms);
+                b_tot.push(mb.total_ms);
+                a_ht.push(ma.head_ttft);
+                b_ht.push(mb.head_ttft);
+                a_hitl.push(ma.head_itl_p95);
+                b_hitl.push(mb.head_itl_p95);
+                a_vram.push(ma.peak_vram_mib);
+                b_vram.push(mb.peak_vram_mib);
+                b_eval_us.push(mb.eval_us);
+                last_a = Some(ma);
+                last_b = Some(mb);
+            }
+            let ap = med(&mut a_p95);
+            let bp = med(&mut b_p95);
+            let at = med(&mut a_tot);
+            let bt = med(&mut b_tot);
+            let aht = med(&mut a_ht);
+            let bht = med(&mut b_ht);
+            let ahitl = med(&mut a_hitl);
+            let bhitl = med(&mut b_hitl);
+            let av = med(&mut a_vram);
+            let bv = med(&mut b_vram);
+            let beval = med(&mut b_eval_us);
+            let la = last_a.unwrap();
+            let lb = last_b.unwrap();
+            eprintln!(
+                "[#1075 ABBA kv={kv_label} vmm={vmm_on}] {label:28} | p95: {ap:7.1}->{bp:7.1}ms ({:+.1}%, {wins_p95}/{rounds}) | tot: {at:7.1}->{bt:7.1}ms ({:+.1}%, {wins_tot}/{rounds}) | head_ttft: {aht:5.1}->{bht:5.1}ms ({:+.1}%) | head_itl: {ahitl:5.2}->{bhitl:5.2}ms ({:+.1}%) | rows: {}->{} | clones: {}->{} | ckpts: {}->{} | swaps: {}/{} | eval_cpu: {beval:5.1}us | gdn: {:.1}->{:.1}MiB | peak_vram: {av:.0}->{bv:.0}MiB ({:+.0}MiB) | p50: {:.1}->{:.1}ms",
+                (bp - ap) / ap.max(1e-6) * 100.0,
+                (bt - at) / at.max(1e-6) * 100.0,
+                (bht - aht) / aht.max(1e-6) * 100.0,
+                (bhitl - ahitl) / ahitl.max(1e-6) * 100.0,
+                la.prefill_rows,
+                lb.prefill_rows,
+                la.clones,
+                lb.clones,
+                la.ckpts,
+                lb.ckpts,
+                lb.swaps,
+                lb.evals,
+                la.gdn_mib,
+                lb.gdn_mib,
+                bv - av,
+                la.ttft_p50,
+                lb.ttft_p50,
+            );
+        }
     }
 }

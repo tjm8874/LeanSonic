@@ -1225,6 +1225,14 @@ pub const fn can_auto_park_zero_ulp_1067_ir(held_len: u64, is_exact_fp32: bool) 
     (((held_len) < (64u64)) || (is_exact_fp32 && (((match (held_len).checked_rem(64u64) { Some(v) => v, None => 0u64 })) == (0u64))))
 }
 
+/// Exact #1075 cold bimodal admission leader-swap guard verifying 4<=C<=16, Free>=C, k1 preserved, old head shallow, all C-2 deep followers #1032-valid, and k2 >= k1 + min_gap.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn should_swap_bimodal_leader_1075_ir(batch_len: u64, free_slots: u64, k1_old: u64, k1_new: u64, k2_new: u64, deep_count: u64, min_gap: u64, is_exact_fp32: bool, all_cold_idle: bool, old_head_is_shallow: bool, all_deep_ok: bool) -> bool {
+    (is_exact_fp32 && (all_cold_idle && (old_head_is_shallow && (all_deep_ok && (((4u64) <= (batch_len)) && (((batch_len) <= (16u64)) && (((batch_len) <= (free_slots)) && (((0u64) < (min_gap)) && (((512u64) <= (k1_old)) && (((k1_new) == (k1_old)) && ((((k1_new).saturating_add(min_gap)) <= (k2_new)) && (((deep_count).saturating_add(2u64)) == (batch_len)))))))))))))
+}
+
 /// SSOT #1056 pool construction validator for ElasticSlotPool::new.
 #[inline]
 #[rustfmt::skip]
