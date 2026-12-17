@@ -1634,23 +1634,32 @@ impl EngramSsdStore {
         if shards.is_empty() {
             return Err("EngramSsdStore requires at least one shard".to_string());
         }
+        let first_fp8 = shards[0].is_fp8;
         let row_bytes = shards[0].row_bytes;
-        if !crate::generated_low_ir::engram_row_bytes_valid_r2_ir(row_bytes as u64) {
-            return Err(format!(
-                "EngramSsdStore invalid row_bytes={row_bytes} (expected 1..={})",
-                crate::generated_spec::ENGRAM_SSD_MAX_ROW_BYTES_SSOT
-            ));
+        // Validate every shard's format-specific expected row_bytes (Lean 4 LowRustIR SSOT)
+        // and uniform `(is_fp8, row_bytes)` BEFORE opening any shard file (`#1061`).
+        for (idx, s) in shards.iter().enumerate() {
+            let expected_rb =
+                crate::generated_low_ir::engram_shard_expected_row_bytes_r2_ir(s.is_fp8) as usize;
+            if !crate::generated_low_ir::engram_row_bytes_valid_r2_ir(s.row_bytes as u64)
+                || s.row_bytes != expected_rb
+            {
+                return Err(format!(
+                    "EngramSsdStore shard {idx} invalid row_bytes={} for is_fp8={} (expected {expected_rb})",
+                    s.row_bytes, s.is_fp8
+                ));
+            }
+            if s.is_fp8 != first_fp8 || s.row_bytes != row_bytes {
+                return Err(format!(
+                    "EngramSsdStore shard {idx} mixed format (is_fp8={}, row_bytes={}) != shard 0 (is_fp8={}, row_bytes={})",
+                    s.is_fp8, s.row_bytes, first_fp8, row_bytes
+                ));
+            }
         }
         let mut path_to_file: HashMap<PathBuf, usize> = HashMap::new();
         let mut files: Vec<OpenShardFile> = Vec::new();
         let mut shard_to_file = Vec::with_capacity(shards.len());
         for s in &shards {
-            if s.row_bytes != row_bytes {
-                return Err(format!(
-                    "EngramSsdStore mixed row_bytes: {} vs {row_bytes}",
-                    s.row_bytes
-                ));
-            }
             let fidx = if let Some(&existing) = path_to_file.get(&s.path) {
                 existing
             } else {
@@ -3358,6 +3367,77 @@ mod tests {
         assert_eq!(store.misses.load(Ordering::Relaxed), 1);
 
         drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn engram_ssd_1061_open_rejects_short_row_bytes_for_format_and_decodes_valid() {
+        let dir = std::env::temp_dir().join(format!(
+            "leansonic_engram_1061_row_bytes_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let shard_path = dir.join("shard0.bin");
+        std::fs::write(&shard_path, vec![0u8; 4096]).unwrap();
+
+        // Short row_bytes for format (`BF16` 128 B, `FP8` 127 B) MUST be rejected by BOTH
+        // `validate_engram_shard_specs` AND `EngramSsdStore::open` BEFORE opening any file.
+        for (is_fp8, row_bytes) in [(false, 128usize), (true, 127usize)] {
+            let spec = EngramShardSpec {
+                path: shard_path.clone(),
+                tensor_file_offset: 0,
+                tensor_byte_len: row_bytes as u64,
+                row_bytes,
+                is_fp8,
+            };
+            assert!(
+                validate_engram_shard_specs(std::slice::from_ref(&spec), 1, 1).is_err(),
+                "validate_engram_shard_specs must reject is_fp8={is_fp8} row_bytes={row_bytes}"
+            );
+            assert!(
+                EngramSsdStore::open(vec![spec], 1).is_err(),
+                "EngramSsdStore::open must reject is_fp8={is_fp8} row_bytes={row_bytes}"
+            );
+
+            // Also verify validation fires BEFORE attempting to open the path.
+            let missing_spec = EngramShardSpec {
+                path: dir.join("nonexistent_should_not_open.bin"),
+                tensor_file_offset: 0,
+                tensor_byte_len: row_bytes as u64,
+                row_bytes,
+                is_fp8,
+            };
+            let err = EngramSsdStore::open(vec![missing_spec], 1)
+                .err()
+                .expect("invalid format/row_bytes must fail before file open");
+            assert!(
+                err.contains("invalid row_bytes"),
+                "expected row_bytes validation error before file open, got: {err}"
+            );
+        }
+
+        // Valid format-matched specs (`BF16` 256 B, `FP8` 128 B) MUST open and decode cleanly.
+        for (is_fp8, row_bytes) in [(false, 256usize), (true, 128usize)] {
+            let spec = EngramShardSpec {
+                path: shard_path.clone(),
+                tensor_file_offset: 0,
+                tensor_byte_len: row_bytes as u64,
+                row_bytes,
+                is_fp8,
+            };
+            validate_engram_shard_specs(std::slice::from_ref(&spec), 1, 1).unwrap();
+            let store = EngramSsdStore::open(vec![spec], 1).unwrap();
+            let mut out = [f32::NAN; 128];
+            store
+                .gather_verify_window_f32(&[(0, 0)], &[0.0; 256], &mut out)
+                .unwrap();
+            assert!(
+                out.iter().all(|&v| v == 0.0),
+                "decoded zero row must be 0.0 for is_fp8={is_fp8} row_bytes={row_bytes}"
+            );
+            drop(store);
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

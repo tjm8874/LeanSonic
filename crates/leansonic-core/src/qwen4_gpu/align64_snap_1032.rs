@@ -123,6 +123,24 @@ impl Qwen4GpuEngine {
         Ok(true)
     }
 
+    /// Issue `#1057`: Returns the pending 64-aligned in-prefill snapshot position for `slot`
+    /// when `save_slot_aligned64_checkpoint_with_anchor` would capture it, without performing D2H.
+    #[inline]
+    pub fn pending_aligned64_snap_pos(&self, slot: usize, prompt_len: usize) -> Option<usize> {
+        let meta = self.align64_snap_meta?;
+        if self.align64_snap.is_some()
+            && meta.slot == slot
+            && meta.pos >= 64
+            && (meta.pos & 63) == 0
+            && meta.pos < prompt_len
+            && slot < self.num_slots()
+        {
+            Some(meta.pos)
+        } else {
+            None
+        }
+    }
+
     /// Issue `#1032`: Drains the zero-extra-pass GPU-resident 64-aligned `ExactFp32` snapshot
     /// captured during prefill at `K_64 = ((N - 32) / 64) * 64` into `GdnPromptEndStore`.
     /// Returns `Ok(Some(snap_pos))` when saved, or `Ok(None)` when no fresh aligned snapshot

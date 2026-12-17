@@ -560,7 +560,10 @@ pub struct BasinKvHostSlot {
 }
 
 impl BasinKvHostSlot {
-    pub fn new(cfg: BasinKvConfig, n_kv: usize, head_dim: usize, rope_dim: usize) -> Self {
+    pub fn new(mut cfg: BasinKvConfig, n_kv: usize, head_dim: usize, rope_dim: usize) -> Self {
+        // Normalize `block_size` to `>= 1` at construction so allocation, append, selection,
+        // and working-set materialization all agree with Lean's `Nat.max blockSize 1` (`#1060`).
+        cfg.block_size = cfg.block_size.max(1);
         Self {
             cfg,
             n_kv,
@@ -1380,5 +1383,28 @@ mod round2_ssot_tests {
         assert_eq!(q38.sparse_blocks(), 44);
         assert_eq!(q38.working_set_tokens(), 1920);
         assert_eq!(q38.active_gpu_tokens(1_048_576), 1920);
+    }
+
+    #[test]
+    fn basin_zero_append() {
+        for b in [1, 0] {
+            let mut cfg = BasinKvConfig::ink2_default(true);
+            cfg.block_size = b;
+            assert_eq!(cfg.working_set_tokens(), 2048);
+            let mut slot = BasinKvHostSlot::new(cfg, 1, 128, 64);
+            assert_eq!(slot.cfg.block_size, 1);
+            slot.append_f16_rows(&[0; 128], &[0; 128], 1).unwrap();
+            assert_eq!(slot.total_tokens, 1);
+
+            let mut out = Vec::new();
+            slot.select_top_k_blocks(&[vec![0.0f32; 128]], slot.total_tokens, &mut out);
+            assert!(out.is_empty());
+
+            let mut k_gpu = vec![0u16; 128];
+            let mut v_gpu = vec![0u16; 128];
+            let eff =
+                slot.materialize_working_set_f16(&out, slot.total_tokens, &mut k_gpu, &mut v_gpu);
+            assert_eq!(eff, 1);
+        }
     }
 }

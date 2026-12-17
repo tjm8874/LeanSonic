@@ -125,6 +125,9 @@ pub(crate) struct Q4SlotCacheManager {
     /// Per-slot flag indicating whether the next `save_prompt_end` starts a new turn-anchor chain
     /// (`#1023`: true for cold/checkpoint/park/respelled starts, false for strict live continuations).
     slot_next_prompt_end_is_anchor: Vec<bool>,
+    /// Per-slot restored checkpoint context `(restored_pos, restored_bucket, restored_is_anchor)`
+    /// (`#1057`): preserves a restored pre-branch turn anchor across same-bucket retries.
+    slot_restored_ckpt_anchor: Vec<Option<(usize, usize, bool)>>,
     #[cfg(test)]
     pub enable_spare_kv_reuse: bool,
     #[cfg(test)]
@@ -167,6 +170,7 @@ impl Q4SlotCacheManager {
             disk_park_yields: 0,
             single_flight_enabled,
             slot_next_prompt_end_is_anchor: vec![true; n_slots.max(1)],
+            slot_restored_ckpt_anchor: vec![None; n_slots.max(1)],
             #[cfg(test)]
             enable_spare_kv_reuse: true,
             #[cfg(test)]
@@ -247,6 +251,9 @@ impl Q4SlotCacheManager {
                 .gdn_store
                 .checkpoint_lens_for_slot(ev.slot_id, &ev.tokens);
             self.gdn_store.purge_slot(ev.slot_id);
+            if let Some(restored) = self.slot_restored_ckpt_anchor.get_mut(ev.slot_id) {
+                *restored = None;
+            }
             let can_park_any = self.park_pool.budget_bytes() > 0 || self.disk_park.is_some();
             if ev.should_park && can_park_any && gpu.slot_pos(ev.slot_id) == ev.tokens.len() {
                 let lb = gpu.park_slot_snapshot_lower_bound_bytes(ev.slot_id);
@@ -351,6 +358,9 @@ impl Q4SlotCacheManager {
             }
         } else {
             self.gdn_store.purge_slot(slot);
+            if let Some(restored) = self.slot_restored_ckpt_anchor.get_mut(slot) {
+                *restored = None;
+            }
         }
     }
 
@@ -370,11 +380,56 @@ impl Q4SlotCacheManager {
     }
 
     #[inline]
-    fn record_slot_anchor_on_acquire(&mut self, slot: usize, is_strict_live_continuation: bool) {
+    fn record_slot_anchor_on_acquire(
+        &mut self,
+        slot: usize,
+        is_strict_live_continuation: bool,
+        restored_ckpt: Option<(usize, usize, bool)>,
+    ) {
         if let Some(flag) = self.slot_next_prompt_end_is_anchor.get_mut(slot) {
             *flag = leansonic_core::generated_low_ir::gdn_ckpt_should_mark_anchor_1023_ir(
                 is_strict_live_continuation,
             );
+        }
+        if let Some(restored) = self.slot_restored_ckpt_anchor.get_mut(slot) {
+            *restored = restored_ckpt;
+        }
+    }
+
+    /// Issue `#1057`: Resolves the effective `is_anchor` flag for saving a checkpoint at
+    /// `(new_pos, new_bucket)` via Lean 4 `LowRustIR` (`gdn_ckpt_should_mark_anchor_with_restore_1057_ir`),
+    /// preserving a restored pre-branch anchor across same-bucket retries while still promoting
+    /// cleanly when advancing to a new `512`-token bucket.
+    #[inline]
+    fn resolve_prompt_end_is_anchor(&self, slot: usize, new_pos: usize, new_bucket: usize) -> bool {
+        let base_is_anchor = self
+            .slot_next_prompt_end_is_anchor
+            .get(slot)
+            .copied()
+            .unwrap_or(false);
+        let (restored_from_ckpt, restored_pos, restored_bucket, restored_is_anchor) =
+            match self.slot_restored_ckpt_anchor.get(slot).copied().flatten() {
+                Some((pos, bucket, is_anchor)) => (true, pos as u64, bucket as u64, is_anchor),
+                None => (false, 0, 0, false),
+            };
+        leansonic_core::generated_low_ir::gdn_ckpt_should_mark_anchor_with_restore_1057_ir(
+            base_is_anchor,
+            restored_from_ckpt,
+            restored_is_anchor,
+            restored_bucket,
+            restored_pos,
+            new_bucket as u64,
+            new_pos as u64,
+        )
+    }
+
+    #[inline]
+    fn clear_slot_anchor_after_save(&mut self, slot: usize) {
+        if let Some(flag) = self.slot_next_prompt_end_is_anchor.get_mut(slot) {
+            *flag = false;
+        }
+        if let Some(restored) = self.slot_restored_ckpt_anchor.get_mut(slot) {
+            *restored = None;
         }
     }
 
@@ -397,6 +452,9 @@ impl Q4SlotCacheManager {
             // idle cached slots & checkpoints so we never mix 1-pass and 2-pass states.
             for s in 0..self.slots.len() {
                 self.gdn_store.purge_slot(s);
+                if let Some(restored) = self.slot_restored_ckpt_anchor.get_mut(s) {
+                    *restored = None;
+                }
             }
             self.last_loop_passes = cur_loops;
         }
@@ -444,26 +502,41 @@ impl Q4SlotCacheManager {
                     },
                 ) {
                 let expected_pos = ckpt.prompt_end_pos;
+                let restored_bucket = ckpt.turn_bucket;
+                let restored_is_anchor = ckpt.is_anchor;
                 let res = gpu.restore_slot_prompt_end_checkpoint(slot_id, ckpt);
-                Some((slot_id, expected_pos, res, eff))
+                Some((
+                    slot_id,
+                    expected_pos,
+                    restored_bucket,
+                    restored_is_anchor,
+                    res,
+                    eff,
+                ))
             } else {
                 None
             };
-            if let Some((slot_id, expected_pos, res, eff)) = ckpt_restore {
+            if let Some((slot_id, expected_pos, restored_bucket, restored_is_anchor, res, eff)) =
+                ckpt_restore
+            {
                 match res {
                     Ok(restored_pos) if restored_pos == expected_pos => {
                         self.ckpt_restores += 1;
                         if eff.is_some() {
                             self.respell_hits += 1;
                         }
-                        self.record_slot_anchor_on_acquire(slot_id, false);
+                        self.record_slot_anchor_on_acquire(
+                            slot_id,
+                            false,
+                            Some((expected_pos, restored_bucket, restored_is_anchor)),
+                        );
                         return Ok((slot_id, restored_pos, eff));
                     }
                     _ => {
                         // Fail-closed: reset slot & purge stale checkpoints on mismatch.
                         self.gdn_store.purge_slot(slot_id);
                         gpu.reset_slot(slot_id)?;
-                        self.record_slot_anchor_on_acquire(slot_id, false);
+                        self.record_slot_anchor_on_acquire(slot_id, false, None);
                         return Ok((slot_id, 0, None));
                     }
                 }
@@ -503,14 +576,14 @@ impl Q4SlotCacheManager {
                             if let Some(Ok(restored_pos)) = clone_res {
                                 if restored_pos == target_pos {
                                     self.active_prefix_clones += 1;
-                                    self.record_slot_anchor_on_acquire(dst_slot, false);
+                                    self.record_slot_anchor_on_acquire(dst_slot, false, None);
                                     return Ok((dst_slot, restored_pos, None));
                                 }
                             }
                             // Fail-closed: reset destination slot if clone failed.
                             self.gdn_store.purge_slot(dst_slot);
                             gpu.reset_slot(dst_slot)?;
-                            self.record_slot_anchor_on_acquire(dst_slot, false);
+                            self.record_slot_anchor_on_acquire(dst_slot, false, None);
                             return Ok((dst_slot, 0, None));
                         }
                     }
@@ -543,13 +616,13 @@ impl Q4SlotCacheManager {
                 }
                 // Issue #1023: Exact token-for-token live `IdleCached` continuation preserves
                 // the slot's existing pre-tool-call turn anchor; respelled starts mark a new anchor.
-                self.record_slot_anchor_on_acquire(slot, eff_sticky.is_none());
+                self.record_slot_anchor_on_acquire(slot, eff_sticky.is_none(), None);
                 return Ok((slot, acq.reuse_len, eff_sticky));
             }
             // Issue #1032 fail-closed: any non-0-ULP live prefix path falls back to cold recompute.
             self.gdn_store.purge_slot(slot);
             gpu.reset_slot(slot)?;
-            self.record_slot_anchor_on_acquire(slot, false);
+            self.record_slot_anchor_on_acquire(slot, false, None);
             return Ok((slot, 0, None));
         }
 
@@ -600,7 +673,7 @@ impl Q4SlotCacheManager {
                         }
                         #[cfg(not(test))]
                         self.park_pool.recycle_kv_buf(snapshot.kv_bytes);
-                        self.record_slot_anchor_on_acquire(slot, false);
+                        self.record_slot_anchor_on_acquire(slot, false, None);
                         return Ok((slot, restored_pos, eff_park));
                     }
                     _ => {}
@@ -638,7 +711,7 @@ impl Q4SlotCacheManager {
                             if eff_disk.is_some() {
                                 self.respell_hits += 1;
                             }
-                            self.record_slot_anchor_on_acquire(slot, false);
+                            self.record_slot_anchor_on_acquire(slot, false, None);
                             return Ok((slot, restored_pos, eff_disk));
                         }
                         _ => {}
@@ -648,7 +721,7 @@ impl Q4SlotCacheManager {
         }
 
         gpu.reset_slot(slot)?;
-        self.record_slot_anchor_on_acquire(slot, false);
+        self.record_slot_anchor_on_acquire(slot, false, None);
         Ok((slot, 0, None))
     }
 
@@ -660,33 +733,33 @@ impl Q4SlotCacheManager {
     pub const PROMPT_END_MIN_TOKENS: usize = 512;
 
     pub fn save_prompt_end(&mut self, gpu: &mut Qwen4GpuEngine, slot: usize, prompt: &[u32]) {
-        let is_anchor = self
-            .slot_next_prompt_end_is_anchor
-            .get(slot)
-            .copied()
-            .unwrap_or(false);
         // Issue #1032: Prefer draining the zero-extra-pass 64-aligned `ExactFp32` in-prefill
         // snapshot (`K_64 = ((N - 32) / 64) * 64`). It preserves `0-ULP` bit-exact parity across
         // both follow-up turns and exact resends without paying a second D2H or a second prefill.
         if prompt.len() >= Self::PROMPT_END_MIN_TOKENS {
-            if let Ok(Some(snap_pos)) = gpu.save_slot_aligned64_checkpoint_with_anchor(
-                slot,
-                prompt,
-                &mut self.gdn_store,
-                is_anchor,
-            ) {
-                if let Some(flag) = self.slot_next_prompt_end_is_anchor.get_mut(slot) {
-                    *flag = false;
+            if let Some(pending_pos) = gpu.pending_aligned64_snap_pos(slot, prompt.len()) {
+                let is_anchor =
+                    self.resolve_prompt_end_is_anchor(slot, pending_pos, pending_pos / 512);
+                if let Ok(Some(snap_pos)) = gpu.save_slot_aligned64_checkpoint_with_anchor(
+                    slot,
+                    prompt,
+                    &mut self.gdn_store,
+                    is_anchor,
+                ) {
+                    self.clear_slot_anchor_after_save(slot);
+                    self.slots
+                        .register_active_immutable_prefix(slot, prompt[..snap_pos].to_vec());
+                    return;
                 }
-                self.slots
-                    .register_active_immutable_prefix(slot, prompt[..snap_pos].to_vec());
-                return;
             }
         }
         if prompt.len() >= Self::PROMPT_END_MIN_TOKENS
             && (prompt.len() & 63) == 0
             && gpu.slot_pos(slot) == prompt.len()
-            && gpu
+        {
+            let is_anchor =
+                self.resolve_prompt_end_is_anchor(slot, prompt.len(), prompt.len() / 512);
+            if gpu
                 .save_slot_prompt_end_checkpoint_with_anchor(
                     slot,
                     prompt,
@@ -695,12 +768,11 @@ impl Q4SlotCacheManager {
                     is_anchor,
                 )
                 .is_ok()
-        {
-            if let Some(flag) = self.slot_next_prompt_end_is_anchor.get_mut(slot) {
-                *flag = false;
+            {
+                self.clear_slot_anchor_after_save(slot);
+                self.slots
+                    .register_active_immutable_prefix(slot, prompt.to_vec());
             }
-            self.slots
-                .register_active_immutable_prefix(slot, prompt.to_vec());
         }
     }
 
@@ -7307,5 +7379,120 @@ mod qwen4_668_tests {
         assert_eq!(ub.prompt_tokens, 900);
         assert_eq!(ub.total_tokens, 901);
         assert_eq!(ub.prompt_tokens_details.unwrap().cached_tokens, 0);
+    }
+
+    #[test]
+    fn red_green_1057_restored_pre_branch_anchor_survives_same_bucket_retries() {
+        use leansonic_core::generated_low_ir::qwen4_aligned_snap_pos_1032_ir;
+        use leansonic_core::sticky_slot::{prefix_token_hash, GdnRestQuantMode};
+
+        let mut mgr = Q4SlotCacheManager::new(2, 0, false, "nvfp4");
+
+        // Turn 1: cold start with 17,000 tokens -> aligned64 checkpoint at K_64 = 16,960 (bucket 33).
+        let turn1: Vec<u32> = (1..=17_000u32).collect();
+        let k64_1 = qwen4_aligned_snap_pos_1032_ir(turn1.len() as u64) as usize;
+        assert_eq!(k64_1, 16_960);
+        assert_eq!(k64_1 / 512, 33);
+
+        let acq1 = mgr.slots.acquire(&turn1).expect("slot 0");
+        let slot = acq1.slot_id;
+        mgr.record_slot_anchor_on_acquire(slot, false, None);
+        let anchor_1 = mgr.resolve_prompt_end_is_anchor(slot, k64_1, k64_1 / 512);
+        assert!(anchor_1, "cold Turn 1 must mark pre-branch anchor");
+        mgr.gdn_store.save_for_slot_with_anchor(
+            slot,
+            k64_1 / 512,
+            prefix_token_hash(&turn1[..k64_1]),
+            k64_1,
+            GdnRestQuantMode::ExactFp32,
+            vec![1u8; 16],
+            vec![1.0f32; 4],
+            1,
+            4,
+            Vec::new(),
+            anchor_1,
+        );
+        mgr.clear_slot_anchor_after_save(slot);
+        let mut hist1 = turn1.clone();
+        hist1.extend(500_000..500_020u32);
+        mgr.slots.release_cached(slot, hist1);
+
+        // Turn 2: same-bucket retry with a different trailing suffix (17,152 tokens -> K_64 = 17,088,
+        // STILL bucket 33). Restores pre-branch anchor at 16,960 and saves 17,088.
+        let mut turn2 = turn1[..16_960].to_vec();
+        turn2.extend(600_000..600_192u32);
+        assert_eq!(turn2.len(), 17_152);
+        let k64_2 = qwen4_aligned_snap_pos_1032_ir(turn2.len() as u64) as usize;
+        assert_eq!(k64_2, 17_088);
+        assert_eq!(k64_2 / 512, 33);
+
+        let (s2, pos2, bkt2, was_anchor2) = {
+            let (s, ckpt) = mgr
+                .slots
+                .find_and_acquire_checkpoint_slot(&turn2, &mut mgr.gdn_store)
+                .expect("Turn 2 must hit Turn 1 anchor at 16,960");
+            (s, ckpt.prompt_end_pos, ckpt.turn_bucket, ckpt.is_anchor)
+        };
+        assert_eq!(s2, slot);
+        assert_eq!(pos2, 16_960);
+        assert_eq!(bkt2, 33);
+        assert!(was_anchor2);
+
+        mgr.record_slot_anchor_on_acquire(s2, false, Some((pos2, bkt2, was_anchor2)));
+        let anchor_2 = mgr.resolve_prompt_end_is_anchor(s2, k64_2, k64_2 / 512);
+        assert!(
+            !anchor_2,
+            "#1057: same-bucket retry after restoring pre-branch anchor must save as non-anchor"
+        );
+        mgr.gdn_store.save_for_slot_with_anchor(
+            s2,
+            k64_2 / 512,
+            prefix_token_hash(&turn2[..k64_2]),
+            k64_2,
+            GdnRestQuantMode::ExactFp32,
+            vec![2u8; 16],
+            vec![2.0f32; 4],
+            1,
+            4,
+            Vec::new(),
+            anchor_2,
+        );
+        mgr.clear_slot_anchor_after_save(s2);
+        let mut hist2 = turn2.clone();
+        hist2.extend(610_000..610_020u32);
+        mgr.slots.release_cached(s2, hist2);
+
+        // Turn 3: third retry branching near 16,960 (17,000 tokens with distinct trailing suffix).
+        // Pre-fix main clobbered 16,960 with 17,088 and fell back to cached_tokens = 0; post-fix
+        // MUST still hit the preserved pre-branch anchor at 16,960!
+        let mut turn3 = turn1[..16_960].to_vec();
+        turn3.extend(700_000..700_040u32);
+        assert_eq!(turn3.len(), 17_000);
+        let (s3, pos3, bkt3, was_anchor3) = {
+            let (s, ckpt) = mgr
+                .slots
+                .find_and_acquire_checkpoint_slot(&turn3, &mut mgr.gdn_store)
+                .expect("#1057: Turn 3 retry must still hit preserved pre-branch anchor at 16,960");
+            (s, ckpt.prompt_end_pos, ckpt.turn_bucket, ckpt.is_anchor)
+        };
+        assert_eq!(s3, slot);
+        assert_eq!(pos3, 16_960);
+        assert_eq!(bkt3, 33);
+        assert!(
+            was_anchor3,
+            "preserved pre-branch anchor must retain is_anchor=true"
+        );
+
+        // Turn 4: advancing past bucket 33 into bucket 34 (17,472 -> K_64 = 17,408, bucket 34)
+        // MUST promote cleanly to `is_anchor = true`!
+        mgr.record_slot_anchor_on_acquire(s3, false, Some((pos3, bkt3, was_anchor3)));
+        let k64_4 = qwen4_aligned_snap_pos_1032_ir(17_472) as usize;
+        assert_eq!(k64_4, 17_408);
+        assert_eq!(k64_4 / 512, 34);
+        let anchor_4 = mgr.resolve_prompt_end_is_anchor(s3, k64_4, k64_4 / 512);
+        assert!(
+            anchor_4,
+            "advancing to a new 512-token bucket must promote cleanly to is_anchor=true"
+        );
     }
 }
