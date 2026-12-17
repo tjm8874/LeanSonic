@@ -157,6 +157,9 @@ pub(crate) struct Q4SlotCacheManager {
     pub disk_park_yields: u64,
     pub single_flight_enabled: bool,
     pub single_flight_mode: SingleFlightPosMode,
+    /// Minimum token advantage `Δ` (`#1046`, default `4,096`; `0` disables) before preferring
+    /// another `IdleCached` slot's `ExactFp32` checkpoint over a shorter exact-ID live strict hit.
+    pub idle_ckpt_prefer_delta: usize,
     /// Per-slot flag indicating whether the next `save_prompt_end` starts a new turn-anchor chain
     /// (`#1023`: true for cold/checkpoint/park/respelled starts, false for strict live continuations).
     slot_next_prompt_end_is_anchor: Vec<bool>,
@@ -187,6 +190,10 @@ impl Q4SlotCacheManager {
             .as_deref()
             != Some("0");
         let single_flight_mode = SingleFlightPosMode::from_env();
+        let idle_ckpt_prefer_delta = std::env::var("LEANSONIC_IDLE_CKPT_PREFER_DELTA")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(4096);
         Self {
             slots: StickySlotTable::new(n_slots),
             park_pool: PromptParkPool::new(park_budget_bytes),
@@ -210,6 +217,7 @@ impl Q4SlotCacheManager {
             disk_park_yields: 0,
             single_flight_enabled,
             single_flight_mode,
+            idle_ckpt_prefer_delta,
             slot_next_prompt_end_is_anchor: vec![true; n_slots.max(1)],
             slot_restored_ckpt_anchor: vec![None; n_slots.max(1)],
             #[cfg(test)]
@@ -605,6 +613,93 @@ impl Q4SlotCacheManager {
                 )
             },
         );
+        // Issue #1046: When an exact-ID `IdleCached` live strict-prefix match (`live_s > 0`) exists
+        // alongside another `IdleCached` slot's `ExactFp32` checkpoint at `ckpt_pos >= live_s + Δ`,
+        // verify `(slot, ckpt_pos, lcp, gpu.slot_pos, ExactFp32, #1032)` side-effect-free via Lean 4
+        // `should_prefer_longer_idle_ckpt_1046_ir` and acquire ONLY that slot when preferred.
+        if has_strict_hit && self.idle_ckpt_prefer_delta > 0 {
+            let live_s = self.slots.peek_exact_idle_strict_reuse_len_filtered(
+                prompt,
+                |slot_id, eff_len, reuse_len| {
+                    leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                        eff_len as u64,
+                        reuse_len as u64,
+                        max_b_pf,
+                        true,
+                        gpu.slot_has_decode_tokens(slot_id),
+                    )
+                },
+            );
+            if live_s > 0 && prompt.len() > live_s.saturating_add(self.idle_ckpt_prefer_delta) {
+                if let Some((cand_slot, ckpt_pos, lcp)) =
+                    self.slots.peek_best_idle_checkpoint_candidate_filtered(
+                        prompt,
+                        &self.gdn_store,
+                        |slot_id, pos, mode| {
+                            mode == GdnRestQuantMode::ExactFp32
+                                && pos <= gpu.slot_pos(slot_id)
+                                && leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                                    prompt.len() as u64,
+                                    pos as u64,
+                                    max_b_pf,
+                                    true,
+                                    false,
+                                )
+                        },
+                    )
+                {
+                    let prefer_ckpt =
+                        leansonic_core::generated_low_ir::should_prefer_longer_idle_ckpt_1046_ir(
+                            prompt.len() as u64,
+                            live_s as u64,
+                            ckpt_pos as u64,
+                            gpu.slot_pos(cand_slot) as u64,
+                            lcp as u64,
+                            self.idle_ckpt_prefer_delta as u64,
+                            true,
+                            true,
+                        );
+                    if prefer_ckpt {
+                        let ckpt_restore = self
+                            .slots
+                            .acquire_specific_idle_checkpoint_slot(
+                                cand_slot,
+                                prompt,
+                                ckpt_pos,
+                                &mut self.gdn_store,
+                            )
+                            .map(|ckpt| {
+                                let expected_pos = ckpt.prompt_end_pos;
+                                let restored_bucket = ckpt.turn_bucket;
+                                let restored_is_anchor = ckpt.is_anchor;
+                                let res = gpu.restore_slot_prompt_end_checkpoint(cand_slot, ckpt);
+                                (expected_pos, restored_bucket, restored_is_anchor, res)
+                            });
+                        if let Some((expected_pos, restored_bucket, restored_is_anchor, res)) =
+                            ckpt_restore
+                        {
+                            match res {
+                                Ok(restored_pos) if restored_pos == expected_pos => {
+                                    self.ckpt_restores += 1;
+                                    self.record_slot_anchor_on_acquire(
+                                        cand_slot,
+                                        false,
+                                        Some((expected_pos, restored_bucket, restored_is_anchor)),
+                                    );
+                                    return Ok((cand_slot, restored_pos, None));
+                                }
+                                _ => {
+                                    self.gdn_store.purge_slot(cand_slot);
+                                    gpu.reset_slot(cand_slot)?;
+                                    self.record_slot_anchor_on_acquire(cand_slot, false, None);
+                                    return Ok((cand_slot, 0, None));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if !has_strict_hit {
             // Issue #787: Observe recurring interior edits before any slot eviction occurs.
             // Append-only strict-prefix requests never enter this branch (`0%` overhead).
@@ -8806,5 +8901,336 @@ mod qwen4_668_tests {
             c_res.total_ms
         );
         let _ = gpu;
+    }
+
+    /// Issue `#1046`: Real Blackwell GPU ABBA 6-cycle benchmark comparing Arm A (`Δ=0`, legacy),
+    /// Arm B (`Δ=4,096`), and Arm C (`Δ=8,192`) on competing `IdleCached` live strict prefix vs
+    /// another slot's longer `ExactFp32` GDN checkpoint, including 2-turn alternating roundtrip
+    /// non-regression, unselected Slot A isolation, and `0-ULP` logits + 128-tok parity vs solo.
+    #[test]
+    #[ignore = "requires Blackwell GPU + Q4_TEST_WEIGHTS_DIR"]
+    fn bench_idle_ckpt_cost_select_1046_abba() {
+        use std::path::Path;
+        use std::time::Instant;
+
+        let dir_str = std::env::var("Q4_TEST_WEIGHTS_DIR").expect("Q4_TEST_WEIGHTS_DIR");
+        let dir = Path::new(&dir_str);
+        let rounds: usize = std::env::var("Q4_1046_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let gen_tokens: usize = std::env::var("Q4_1046_GEN")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(128);
+        let max_ctx: usize = 32_768;
+
+        let mut gpu = Qwen4GpuEngine::load_from_dir(dir, max_ctx).expect("load qwen4");
+        gpu.init_slots(2).expect("init 2 slots");
+        let max_b = gpu.prefill_max_b();
+        let kv_label = gpu.kv_mode_label().to_string();
+        eprintln!(
+            "[#1046] GPU ready: kv={kv_label} max_b={max_b} max_ctx={max_ctx} gen={gen_tokens} rounds={rounds}"
+        );
+
+        let mk_seq = |len: usize, seed: usize| -> Vec<u32> {
+            (0..len)
+                .map(|i| 1000 + ((i + seed) as u32 % 30_000))
+                .collect()
+        };
+
+        let med = |v: &mut [f64]| -> f64 {
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let n = v.len();
+            if n % 2 == 1 {
+                v[n / 2]
+            } else {
+                0.5 * (v[n / 2 - 1] + v[n / 2])
+            }
+        };
+
+        let run_solo = |gpu: &mut Qwen4GpuEngine, p: &[u32]| -> (Vec<u32>, String) {
+            gpu.reset_slot(0).expect("reset solo");
+            let mut cur = gpu.prefill_slot_chunk(0, p, true).expect("solo prefill");
+            let sha = f32_slice_sha256(&gpu.read_logits().expect("logits"));
+            let mut out = vec![cur];
+            for _ in 1..gen_tokens {
+                cur = gpu.forward_batch_decode_slots(&[0], &[cur]).expect("dec")[0];
+                out.push(cur);
+            }
+            (out, sha)
+        };
+
+        // Scenarios: (label, q_len, s_live, d_ckpt, tail_b_len, corrupt_d, int8_ckpt, check_roundtrip)
+        let scenarios = [
+            (
+                "primary_20571_s2k_d20k",
+                20_571,
+                2048,
+                20_480,
+                128,
+                false,
+                false,
+                true,
+            ),
+            (
+                "tool_branch_16512_s4k_d16k",
+                16_512,
+                4096,
+                16_384,
+                128,
+                false,
+                false,
+                true,
+            ),
+            (
+                "short_diff_s16k_d18k",
+                18_560,
+                16_384,
+                18_432,
+                128,
+                false,
+                false,
+                false,
+            ),
+            (
+                "mismatch_1id_d20k",
+                20_571,
+                2048,
+                20_480,
+                128,
+                true,
+                false,
+                false,
+            ),
+            (
+                "int8_ckpt_d20k",
+                20_571,
+                2048,
+                20_480,
+                128,
+                false,
+                true,
+                false,
+            ),
+            ("single_match_s2k", 20_571, 2048, 0, 0, false, false, false),
+        ];
+
+        for (label, q_len, s_live, d_ckpt, tail_b_len, corrupt_d, int8_ckpt, check_rt) in scenarios
+        {
+            let q = mk_seq(q_len, 0);
+            let tok_a = q[..s_live].to_vec();
+            let mut tok_b = if d_ckpt > 0 {
+                let mut v = q[..d_ckpt].to_vec();
+                if corrupt_d {
+                    v[d_ckpt - 1] += 1;
+                }
+                for i in 0..tail_b_len {
+                    v.push(1000 + ((999 + i) as u32 % 30_000));
+                }
+                v
+            } else {
+                Vec::new()
+            };
+            let mut tok_b_turn2 = tok_b.clone();
+            if !tok_b_turn2.is_empty() {
+                for i in 0..64usize {
+                    tok_b_turn2.push(2000 + ((333 + i) as u32 % 30_000));
+                }
+            }
+            let mut tok_a_followup = tok_a.clone();
+            for i in 0..64usize {
+                tok_a_followup.push(3000 + ((777 + i) as u32 % 30_000));
+            }
+
+            let (ref_q_toks, ref_q_sha) = run_solo(&mut gpu, &q);
+            let (ref_a_toks, ref_a_sha) = run_solo(&mut gpu, &tok_a_followup);
+            let ref_b2_sha = if check_rt {
+                run_solo(&mut gpu, &tok_b_turn2).1
+            } else {
+                String::new()
+            };
+
+            let run_arm = |gpu: &mut Qwen4GpuEngine, delta: usize| -> (f64, f64, usize, usize) {
+                let mut mgr = Q4SlotCacheManager::new(2, 0, gpu.kv_is_nvfp4(), &kv_label);
+                mgr.idle_ckpt_prefer_delta = delta;
+                gpu.reset_slot(0).expect("reset 0");
+                gpu.reset_slot(1).expect("reset 1");
+
+                // Prepare Slot 0 = IdleCached A (prefill only, no decode tokens so live strict-prefix passes #1032).
+                let (s0, r0, _) = mgr
+                    .acquire_and_prepare_respelled(gpu, &tok_a, None)
+                    .unwrap();
+                assert_eq!((s0, r0), (0, 0));
+                let _ = gpu.prefill_slot_chunk(0, &tok_a, true).unwrap();
+
+                // Prepare Slot 1 = IdleCached B with checkpoint at `d_ckpt` while Slot 0 is still Active.
+                if d_ckpt > 0 {
+                    let (s1, r1, _) = mgr
+                        .acquire_and_prepare_respelled(gpu, &tok_b, None)
+                        .unwrap();
+                    assert_eq!((s1, r1), (1, 0));
+                    let _ = gpu.prefill_slot_chunk(1, &tok_b[..d_ckpt], false).unwrap();
+                    let ckpt_mode = if int8_ckpt {
+                        GdnRestQuantMode::RestingInt8ValueAxis
+                    } else {
+                        GdnRestQuantMode::ExactFp32
+                    };
+                    gpu.save_slot_interior_checkpoint(
+                        1,
+                        &tok_b[..d_ckpt],
+                        ckpt_mode,
+                        &mut mgr.gdn_store,
+                    )
+                    .unwrap();
+                    let _ = gpu.prefill_slot_chunk(1, &tok_b[d_ckpt..], true).unwrap();
+                    mgr.release_completed(gpu, 1, tok_b.clone());
+                }
+                mgr.release_completed(gpu, 0, tok_a.clone());
+
+                // Turn 1: Measure TTFT for `Q`.
+                let t0 = Instant::now();
+                let (chosen_slot, reuse_len, _) =
+                    mgr.acquire_and_prepare_respelled(gpu, &q, None).unwrap();
+                let mut cur = gpu
+                    .prefill_slot_chunk(chosen_slot, &q[reuse_len..], true)
+                    .unwrap();
+                let ttft_ms = t0.elapsed().as_secs_f64() * 1e3;
+                let sha_q = f32_slice_sha256(&gpu.read_logits().unwrap());
+                assert_eq!(
+                    sha_q, ref_q_sha,
+                    "{label} delta={delta}: Turn 1 Q logits 0-ULP mismatch (slot={chosen_slot} reuse={reuse_len})"
+                );
+                let mut got_q = vec![cur];
+                for _ in 1..gen_tokens {
+                    cur = gpu
+                        .forward_batch_decode_slots(&[chosen_slot], &[cur])
+                        .unwrap()[0];
+                    got_q.push(cur);
+                }
+                assert_eq!(
+                    got_q, ref_q_toks,
+                    "{label} delta={delta}: Turn 1 Q token mismatch"
+                );
+                let mut hist_q = q.clone();
+                hist_q.extend_from_slice(&got_q[..got_q.len().saturating_sub(1)]);
+                assert_eq!(
+                    hist_q.len(),
+                    gpu.slot_pos(chosen_slot),
+                    "{label}: hist_q len must match gpu.slot_pos so IdleCached + checkpoints are preserved"
+                );
+                mgr.release_completed(gpu, chosen_slot, hist_q);
+
+                // If we switched to Slot 1 (B), verify unselected Slot 0 (A) is 100% intact 0-ULP!
+                if chosen_slot == 1 {
+                    let (sa, ra, _) = mgr
+                        .acquire_and_prepare_respelled(gpu, &tok_a_followup, None)
+                        .unwrap();
+                    assert_eq!((sa, ra), (0, s_live));
+                    let mut ca = gpu
+                        .prefill_slot_chunk(sa, &tok_a_followup[ra..], true)
+                        .unwrap();
+                    let sha_a = f32_slice_sha256(&gpu.read_logits().unwrap());
+                    assert_eq!(
+                        sha_a, ref_a_sha,
+                        "{label}: unselected Slot A logits mismatch!"
+                    );
+                    let mut got_a = vec![ca];
+                    for _ in 1..gen_tokens {
+                        ca = gpu.forward_batch_decode_slots(&[sa], &[ca]).unwrap()[0];
+                        got_a.push(ca);
+                    }
+                    assert_eq!(
+                        got_a, ref_a_toks,
+                        "{label}: unselected Slot A token mismatch!"
+                    );
+                    let mut hist_a = tok_a_followup.clone();
+                    hist_a.extend_from_slice(&got_a[..got_a.len().saturating_sub(1)]);
+                    assert_eq!(hist_a.len(), gpu.slot_pos(sa));
+                    mgr.release_completed(gpu, sa, hist_a);
+                }
+
+                // Turn 2 alternating roundtrip: immediately return to B's old conversation!
+                let mut rt_ms = ttft_ms;
+                if check_rt {
+                    let t1 = Instant::now();
+                    let (sb, rb, _) = mgr
+                        .acquire_and_prepare_respelled(gpu, &tok_b_turn2, None)
+                        .unwrap();
+                    let _ = gpu
+                        .prefill_slot_chunk(sb, &tok_b_turn2[rb..], true)
+                        .unwrap();
+                    rt_ms += t1.elapsed().as_secs_f64() * 1e3;
+                    let sha_b2 = f32_slice_sha256(&gpu.read_logits().unwrap());
+                    assert_eq!(
+                        sha_b2, ref_b2_sha,
+                        "{label}: Turn 2 B roundtrip 0-ULP mismatch!"
+                    );
+                }
+                (ttft_ms, rt_ms, chosen_slot, reuse_len)
+            };
+
+            let mut a_ttft = Vec::with_capacity(rounds);
+            let mut b_ttft = Vec::with_capacity(rounds);
+            let mut c_ttft = Vec::with_capacity(rounds);
+            let mut a_rt = Vec::with_capacity(rounds);
+            let mut b_rt = Vec::with_capacity(rounds);
+            let mut c_rt = Vec::with_capacity(rounds);
+            let mut wins_b = 0usize;
+            let mut wins_c = 0usize;
+            let mut last_meta = ((0usize, 0usize), (0usize, 0usize), (0usize, 0usize));
+
+            for r in 0..rounds {
+                let order = match r % 3 {
+                    0 => [0usize, 4096, 8192],
+                    1 => [4096, 8192, 0],
+                    _ => [8192, 0, 4096],
+                };
+                let mut ra = (0.0, 0.0, 0, 0);
+                let mut rb = (0.0, 0.0, 0, 0);
+                let mut rc = (0.0, 0.0, 0, 0);
+                for d in order {
+                    let res = run_arm(&mut gpu, d);
+                    match d {
+                        0 => ra = res,
+                        4096 => rb = res,
+                        _ => rc = res,
+                    }
+                }
+                if rb.0 < ra.0 {
+                    wins_b += 1;
+                }
+                if rc.0 < ra.0 {
+                    wins_c += 1;
+                }
+                a_ttft.push(ra.0);
+                b_ttft.push(rb.0);
+                c_ttft.push(rc.0);
+                a_rt.push(ra.1);
+                b_rt.push(rb.1);
+                c_rt.push(rc.1);
+                last_meta = ((ra.2, ra.3), (rb.2, rb.3), (rc.2, rc.3));
+            }
+            let ma = med(&mut a_ttft);
+            let mb = med(&mut b_ttft);
+            let mc = med(&mut c_ttft);
+            let rta = med(&mut a_rt);
+            let rtb = med(&mut b_rt);
+            let rtc = med(&mut c_rt);
+            eprintln!(
+                "[#1046 ABBA kv={kv_label}] {label:26} | A(d=0): ttft={ma:6.2}ms rt2={rta:6.2}ms s={} r={} | B(d=4096): ttft={mb:6.2}ms ({:+.1}%, {wins_b}/{rounds}) rt2={rtb:6.2}ms ({:+.1}%) s={} r={} | C(d=8192): ttft={mc:6.2}ms ({:+.1}%, {wins_c}/{rounds}) rt2={rtc:6.2}ms ({:+.1}%) s={} r={}",
+                last_meta.0.0,
+                last_meta.0.1,
+                (mb - ma) / ma * 100.0,
+                (rtb - rta) / rta * 100.0,
+                last_meta.1.0,
+                last_meta.1.1,
+                (mc - ma) / ma * 100.0,
+                (rtc - rta) / rta * 100.0,
+                last_meta.2.0,
+                last_meta.2.1,
+            );
+            let _ = &mut tok_b;
+        }
     }
 }

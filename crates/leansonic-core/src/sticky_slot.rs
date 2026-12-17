@@ -978,6 +978,91 @@ impl StickySlotTable {
         None
     }
 
+    /// Issue `#1046`: Side-effect-free peek returning the longest `IdleCached` exact-ID strict-prefix
+    /// length (`0 < tokens.len() < prompt.len()`, `prompt.starts_with(tokens)`) accepted by
+    /// `allow_live(slot_id, prompt.len(), tokens.len())`. Does not consider BPE respelling or mutate state.
+    pub fn peek_exact_idle_strict_reuse_len_filtered(
+        &self,
+        prompt: &[u32],
+        allow_live: impl Fn(usize, usize, usize) -> bool,
+    ) -> usize {
+        if prompt.len() <= 1 {
+            return 0;
+        }
+        let mut best = 0usize;
+        for (slot_id, st) in self.slots.iter().enumerate() {
+            if let StickySlotState::IdleCached { tokens, .. } = st {
+                let n = tokens.len();
+                if n > best
+                    && n < prompt.len()
+                    && prompt.starts_with(tokens.as_slice())
+                    && allow_live(slot_id, prompt.len(), n)
+                {
+                    best = n;
+                }
+            }
+        }
+        best
+    }
+
+    /// Issue `#1046`: Side-effect-free peek returning `(slot_id, ckpt_pos, lcp)` for the longest
+    /// `IdleCached` slot checkpoint passing `allow_ckpt(slot_id, ckpt_pos, ckpt_mode)` and verified
+    /// against real token LCP (`ckpt_pos <= lcp < prompt.len()`) and prefix hash. Mutates nothing.
+    pub fn peek_best_idle_checkpoint_candidate_filtered(
+        &self,
+        prompt: &[u32],
+        store: &GdnPromptEndStore,
+        allow_ckpt: impl Fn(usize, usize, GdnRestQuantMode) -> bool,
+    ) -> Option<(usize, usize, usize)> {
+        if prompt.len() <= 1 {
+            return None;
+        }
+        let max_strict = prompt.len() - 1;
+        let mut best: Option<(usize, usize, usize)> = None;
+        for (id, st) in self.slots.iter().enumerate() {
+            if let StickySlotState::IdleCached { tokens, .. } = st {
+                let lcp = Self::common_prefix_len(tokens, prompt).min(max_strict);
+                if lcp == 0 {
+                    continue;
+                }
+                if let Some(pos) = store.peek_longest_pos_for_slot_filtered(
+                    id,
+                    prompt,
+                    lcp,
+                    |ckpt_pos, ckpt_mode| allow_ckpt(id, ckpt_pos, ckpt_mode),
+                ) {
+                    if best.is_none_or(|(_, best_pos, _)| pos > best_pos) {
+                        best = Some((id, pos, lcp));
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    /// Issue `#1046`: Acquires specifically `slot_id` (must currently be `IdleCached`) to restore
+    /// its verified `GdnPromptEndCheckpoint` at `target_pos`, leaving all other slots untouched.
+    pub fn acquire_specific_idle_checkpoint_slot<'a>(
+        &mut self,
+        slot_id: usize,
+        prompt: &[u32],
+        target_pos: usize,
+        store: &'a mut GdnPromptEndStore,
+    ) -> Option<&'a GdnPromptEndCheckpoint> {
+        if slot_id >= self.slots.len()
+            || !matches!(self.slots[slot_id], StickySlotState::IdleCached { .. })
+        {
+            return None;
+        }
+        let ckpt = store.get_for_slot(slot_id, prompt, target_pos)?;
+        self.slots[slot_id] = StickySlotState::Active;
+        self.active_prefixes[slot_id] = None;
+        self.total_acquisitions += 1;
+        self.cache_hits += 1;
+        self.reused_tokens += ckpt.prompt_end_pos as u64;
+        Some(ckpt)
+    }
+
     /// Read-only peek returning the longest `IdleCached` strict-prefix reuse length (exact or
     /// respelled) without mutating slot state (`#829`).
     pub fn peek_idle_strict_reuse_len(
@@ -1636,6 +1721,143 @@ mod tests {
             ),
             28_672
         );
+    }
+
+    #[test]
+    fn red_green_1046_idle_ckpt_cost_select_192_matrix_and_isolation() {
+        use crate::generated_low_ir::{
+            can_reuse_qwen4_prefix_zero_ulp_1032_ir, should_prefer_longer_idle_ckpt_1046_ir,
+        };
+
+        // Exact #1046 192-condition matrix:
+        // s in [512, 2048, 4096, 8192, 16384, 20480] (6)
+        // d in [4096, 8192, 16384, 20480] (4)
+        // mismatch_at_d_minus_1 in [false, true] (2)
+        // mode in [ExactFp32, RestingInt8] (2)
+        // slot_order in [(0,1), (1,0)] (2) => 6 * 4 * 2 * 2 * 2 = 192 cases!
+        let s_vals = [512usize, 2048, 4096, 8192, 16_384, 20_480];
+        let d_vals = [4096usize, 8192, 16_384, 20_480];
+        let q: Vec<u32> = (0..20_571usize)
+            .map(|i| 1000 + (i as u32 % 30_000))
+            .collect();
+        let delta = 4096usize;
+        let max_b = 18_432u64;
+
+        let mut switched_to_b = 0usize;
+        let mut kept_a = 0usize;
+
+        for &s in &s_vals {
+            for &d in &d_vals {
+                for &corrupt_last in &[false, true] {
+                    for &mode in &[
+                        GdnRestQuantMode::ExactFp32,
+                        GdnRestQuantMode::RestingInt8ValueAxis,
+                    ] {
+                        for &(slot_a, slot_b) in &[(0usize, 1usize), (1usize, 0usize)] {
+                            let mut tbl = StickySlotTable::new(2);
+                            let mut store = GdnPromptEndStore::new(8);
+                            let tok_a = q[..s].to_vec();
+                            let mut tok_b = q[..d].to_vec();
+                            if corrupt_last {
+                                tok_b[d - 1] += 1;
+                            }
+                            for i in 0..128usize {
+                                tok_b.push(1000 + ((999 + i) as u32 % 30_000));
+                            }
+                            // Place A and B in exact order into IdleCached.
+                            let _ = tbl.acquire(&tok_a);
+                            let _ = tbl.acquire(&tok_b);
+                            tbl.release_cached(slot_a, tok_a.clone());
+                            tbl.release_cached(slot_b, tok_b.clone());
+                            store.save_for_slot(
+                                slot_b,
+                                d / 512,
+                                prefix_token_hash(&tok_b[..d]),
+                                d,
+                                mode,
+                                vec![7u8; 16],
+                                vec![1.0f32; 4],
+                                1,
+                                4,
+                                Vec::new(),
+                            );
+
+                            let live_s = tbl.peek_exact_idle_strict_reuse_len_filtered(
+                                &q,
+                                |_, eff_len, rlen| {
+                                    can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                                        eff_len as u64,
+                                        rlen as u64,
+                                        max_b,
+                                        true,
+                                        false,
+                                    )
+                                },
+                            );
+                            assert_eq!(live_s, s);
+                            let cand = tbl.peek_best_idle_checkpoint_candidate_filtered(
+                                &q,
+                                &store,
+                                |_, pos, m| {
+                                    m == GdnRestQuantMode::ExactFp32
+                                        && can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                                            q.len() as u64,
+                                            pos as u64,
+                                            max_b,
+                                            true,
+                                            false,
+                                        )
+                                },
+                            );
+                            let choose_b = cand.is_some_and(|(sid, pos, lcp)| {
+                                sid == slot_b
+                                    && should_prefer_longer_idle_ckpt_1046_ir(
+                                        q.len() as u64,
+                                        live_s as u64,
+                                        pos as u64,
+                                        tok_b.len() as u64,
+                                        lcp as u64,
+                                        delta as u64,
+                                        true,
+                                        true,
+                                    )
+                            });
+                            if choose_b {
+                                assert!(!corrupt_last, "1-ID mismatch MUST NEVER switch to B");
+                                assert_eq!(
+                                    mode,
+                                    GdnRestQuantMode::ExactFp32,
+                                    "INT8 checkpoint MUST NEVER switch to B"
+                                );
+                                assert!(d >= s + delta);
+                                // Acquiring B MUST leave unselected Slot A untouched in IdleCached!
+                                let ckpt = tbl
+                                    .acquire_specific_idle_checkpoint_slot(
+                                        slot_b, &q, d, &mut store,
+                                    )
+                                    .expect("acquire slot B");
+                                assert_eq!(ckpt.prompt_end_pos, d);
+                                assert_eq!(
+                                    tbl.peek_exact_idle_strict_reuse_len_filtered(&q, |_, _, _| {
+                                        true
+                                    }),
+                                    s,
+                                    "unselected Slot A must remain intact in IdleCached"
+                                );
+                                switched_to_b += 1;
+                            } else {
+                                kept_a += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            switched_to_b, 24,
+            "#1046: expected exactly 24 switches to B"
+        );
+        assert_eq!(kept_a, 168, "#1046: expected exactly 168 kept live A");
     }
 
     #[test]

@@ -1304,3 +1304,17 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   group selector (`select_single_flight_shared_pos_group_1058` in `crates/leansonic-core/src/sticky_slot.rs`),
   and scheduler admission/revalidation wiring in `crates/leansonic-cli/src/serve_qwen4.rs` were
   authored completely from scratch for LeanSonic; zero external code was copied.
+
+## Short `IdleCached` Live Prefix vs Longer `ExactFp32` Checkpoint Selection (`#1046`)
+
+- **Clean-room inspiration:** *Strata* (`Niko1221/Strata`, PR `#9153`, `MIT License`, resident
+  priority & restore-position verification), *vLLM* (`PR #68966` & `RFC #74727`, `Apache-2.0
+  License`, longest hybrid-aligned prefix selection), and *Marconi* (`arXiv:2411.19379`, hybrid
+  state restore vs recomputation cost tradeoff). LeanSonic's side-effect-free selector
+  (`shouldPreferLongerIdleCkpt1046`, `should_prefer_longer_idle_ckpt_1046_ir`, and 5 formal Lean 4
+  theorems in `spec/LeanSonic/Proofs/HadamardKvStickySlot/IdleCkptCostSelect1046.lean`),
+  targeted slot acquisition helpers (`peek_exact_idle_strict_reuse_len_filtered`,
+  `peek_best_idle_checkpoint_candidate_filtered`, `acquire_specific_idle_checkpoint_slot` in
+  `crates/leansonic-core/src/sticky_slot.rs`), and serving wiring in
+  `crates/leansonic-cli/src/serve_qwen4.rs` were authored completely from scratch for LeanSonic;
+  zero external code was copied.
