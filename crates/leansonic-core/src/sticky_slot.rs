@@ -4043,33 +4043,54 @@ impl GdnPromptEndStore {
                 e.is_front_anchor = false;
             }
         }
-        // Overwrite existing entry only when permitted by Lean 4 `gdn_ckpt_can_overwrite_role_1082_ir`
-        // (`#1023` + `#1082`: neither `TurnAnchor` nor `FrontInteriorAnchor` is clobbered by distinct
-        // same-bucket saves of a different role).
-        if let Some(e) = self.entries.iter_mut().find(|e| {
-            let same_slot = e.slot_id == slot_id;
-            let same_bucket = e.turn_bucket == turn_bucket;
-            let exact_match = e.prefix_hash == prefix_hash && e.prompt_end_pos == prompt_end_pos;
-            crate::generated_low_ir::gdn_ckpt_can_overwrite_role_1082_ir(
-                same_slot,
-                same_bucket,
-                exact_match,
-                e.role().as_u64(),
-                incoming_role_u64,
+        // Issue `#1094`: 2-pass target selection — search exact `(slot_id, prefix_hash,
+        // prompt_end_pos)` match FIRST across all entries so an earlier same-bucket `TurnEnd`
+        // entry can never clobber a different checkpoint or create duplicate keys. Only if no
+        // exact-key entry exists, search for a same-bucket overwrite target permitted by Lean 4
+        // `gdn_ckpt_can_overwrite_role_1082_ir` (`#1023` + `#1082`).
+        let exact_idx = self.entries.iter().position(|e| {
+            crate::generated_low_ir::gdn_ckpt_is_exact_key_1094_ir(
+                e.slot_id as u64,
+                slot_id as u64,
+                e.prefix_hash,
+                prefix_hash,
+                e.prompt_end_pos as u64,
+                prompt_end_pos as u64,
             )
-        }) {
-            let exact_match = e.prefix_hash == prefix_hash && e.prompt_end_pos == prompt_end_pos;
+        });
+        let target_idx = exact_idx.or_else(|| {
+            self.entries.iter().position(|e| {
+                crate::generated_low_ir::gdn_ckpt_can_overwrite_role_1082_ir(
+                    e.slot_id == slot_id,
+                    e.turn_bucket == turn_bucket,
+                    false,
+                    e.role().as_u64(),
+                    incoming_role_u64,
+                )
+            })
+        });
+        if let Some(idx) = target_idx {
+            let exact_match = exact_idx.is_some();
+            let e = &mut self.entries[idx];
+            let prev_role_u64 = e.role().as_u64();
             let next_role = if exact_match {
                 GdnCheckpointRole::from_u64(
                     crate::generated_low_ir::gdn_ckpt_merge_exact_role_1082_ir(
-                        e.role().as_u64(),
+                        prev_role_u64,
                         incoming_role_u64,
                     ),
                 )
             } else {
                 role
             };
-            e.turn_bucket = turn_bucket;
+            if !exact_match
+                || crate::generated_low_ir::gdn_ckpt_should_update_bucket_on_exact_1094_ir(
+                    prev_role_u64,
+                    incoming_role_u64,
+                )
+            {
+                e.turn_bucket = turn_bucket;
+            }
             e.prefix_hash = prefix_hash;
             e.prompt_end_pos = prompt_end_pos;
             e.mode = mode;
@@ -6668,5 +6689,109 @@ mod statetier_nvfp4_tests {
         tbl.release_cached(acq.slot_id, std_prompts[0].clone());
         assert_eq!(tbl.free_slot_count(), 3);
         assert!(tbl.has_available());
+    }
+
+    #[test]
+    fn red_green_1094_gdn_save_exact_key_priority_over_same_bucket_both_orders() {
+        use super::{prefix_token_hash, GdnCheckpointRole};
+        let tokens: Vec<u32> = (1..=17_000u32).collect();
+        let pos_a = 16_448usize;
+        let pos_b = 16_384usize;
+        let hash_a = prefix_token_hash(&tokens[..pos_a]);
+        let hash_b = prefix_token_hash(&tokens[..pos_b]);
+        assert_ne!(hash_a, hash_b);
+
+        let bucket_32 = pos_a / 512;
+        assert_eq!(bucket_32, 32);
+        assert_eq!(pos_b / 512, 32);
+        let front_bucket_b = bucket_32 | (1usize << (usize::BITS - 1));
+
+        for order in ["A_B_Bprime", "B_A_Bprime"] {
+            let mut store = GdnPromptEndStore::new(8);
+            let save_a = |st: &mut GdnPromptEndStore| {
+                st.save_for_slot_with_role(
+                    0,
+                    bucket_32,
+                    hash_a,
+                    pos_a,
+                    GdnRestQuantMode::ExactFp32,
+                    vec![0xAA; 16],
+                    vec![1.0],
+                    1,
+                    1,
+                    Vec::new(),
+                    GdnCheckpointRole::TurnEnd,
+                );
+            };
+            let save_b = |st: &mut GdnPromptEndStore| {
+                st.save_for_slot_with_role(
+                    0,
+                    front_bucket_b,
+                    hash_b,
+                    pos_b,
+                    GdnRestQuantMode::ExactFp32,
+                    vec![0xBB; 16],
+                    vec![2.0],
+                    1,
+                    1,
+                    Vec::new(),
+                    GdnCheckpointRole::FrontInteriorAnchor,
+                );
+            };
+            if order == "A_B_Bprime" {
+                save_a(&mut store);
+                save_b(&mut store);
+            } else {
+                save_b(&mut store);
+                save_a(&mut store);
+            }
+            // Re-save B' with same (slot=0, pos=16384, hash=hash_b) as TurnEnd in bucket 32:
+            store.save_for_slot_with_role(
+                0,
+                bucket_32,
+                hash_b,
+                pos_b,
+                GdnRestQuantMode::ExactFp32,
+                vec![0xCC; 16],
+                vec![3.0],
+                1,
+                1,
+                Vec::new(),
+                GdnCheckpointRole::TurnEnd,
+            );
+
+            assert_eq!(store.len(), 2, "{order}: expected 2 unique checkpoints");
+            let mut lens = store.checkpoint_lens_for_slot(0, &tokens);
+            lens.sort_unstable();
+            assert_eq!(
+                lens,
+                vec![pos_b, pos_a],
+                "{order}: both A (16448) and B (16384) must survive without duplicates"
+            );
+
+            let got_b = store
+                .get_for_slot_by_hash(0, hash_b, pos_b)
+                .expect("B must exist");
+            assert_eq!(
+                got_b.role(),
+                GdnCheckpointRole::FrontInteriorAnchor,
+                "{order}: B must retain FrontInteriorAnchor role after TurnEnd exact-key re-save"
+            );
+            assert_eq!(
+                got_b.turn_bucket, front_bucket_b,
+                "{order}: B must retain its FrontInteriorAnchor high-bit bucket"
+            );
+            assert_eq!(
+                got_b.ssm_blob,
+                vec![0xCC; 16],
+                "{order}: B payload must be refreshed in place"
+            );
+
+            let got_a = store
+                .get_for_slot_by_hash(0, hash_a, pos_a)
+                .expect("A must survive untouched");
+            assert_eq!(got_a.role(), GdnCheckpointRole::TurnEnd);
+            assert_eq!(got_a.ssm_blob, vec![0xAA; 16]);
+        }
     }
 }
