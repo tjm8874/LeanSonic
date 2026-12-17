@@ -1345,6 +1345,14 @@ pub const fn host_ram_admits_disk_preread_1097_ir(avail_host_bytes: u64, x_bytes
     (((x_bytes) <= (avail_host_bytes)) && ((headroom_bytes) <= ((avail_host_bytes).saturating_sub(x_bytes))))
 }
 
+/// SSOT #1098 pre-take guard evaluated before PromptParkPool swap_remove (provenance + ExactFp32 + loop + #1032).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn should_take_parked_ram_entry_1098_ir(entry_pure_prefill: bool, entry_gdn_exact_fp32: bool, current_gdn_exact_fp32: bool, loop_matches: bool, zero_ulp_1032_ok: bool) -> bool {
+    (entry_pure_prefill && (entry_gdn_exact_fp32 && (current_gdn_exact_fp32 && (loop_matches && zero_ulp_1032_ok))))
+}
+
 /// SSOT #1056/#1077 overflow-free pool construction validator for ElasticSlotPool::new.
 #[inline]
 #[rustfmt::skip]

@@ -1423,3 +1423,16 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   zero-VRAM `exact_stream_park_bytes`, `try_take_for_tight_swap_1097`, and `serve_qwen4.rs`
   tight-swap wiring were authored completely from scratch for LeanSonic; zero external code was
   copied.
+
+## PromptParkPool Pre-Take `#1032` Guard & Non-Destructive Rejection (`#1098`)
+
+- **Clean-room inspiration:** *Strata* (`Niko1221/Strata`, PR `#9550`, `MIT License` — separating
+  temporary restore rejection from corrupt entry purging), *Basalt* (`jesdga95/basalt`, PR `#1862`,
+  `MIT License` — preserving reusable per-branch history across non-reusable turns), *SGLang*
+  (`#45400`, `Apache-2.0 License`), *Marconi* (`arXiv:2411.19379`), and *HiState*
+  (`arXiv:2610.41508`). LeanSonic's Lean 4 SSOT formal specification and `LowRustIR` guard
+  (`spec/LeanSonic/Proofs/HadamardKvStickySlot/RamPreTakeGuard1098.lean`:
+  `should_take_parked_ram_entry_1098_ir`, rejection state invariance, `#728` acceptance capacity
+  conservation, and fail-closed provenance/mode discipline), `ParkedPromptEntry` provenance fields,
+  `PromptParkPool::take_longest_prefix_respelled_matching_if`, and `serve_qwen4.rs` wiring were
+  authored completely from scratch for LeanSonic; zero external code was copied.

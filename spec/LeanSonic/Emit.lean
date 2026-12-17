@@ -1383,6 +1383,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.IdleMultiSelect1084.idleMultiSelect1084Fns ++
         LeanSonic.Proofs.ActiveVsIdleCkpt1085.activeVsIdleCkpt1085Fns ++
         LeanSonic.Proofs.DiskPopBeforePark1097.diskPopBeforePark1097Fns ++
+        LeanSonic.Proofs.RamPreTakeGuard1098.ramPreTakeGuard1098Fns ++
         LeanSonic.Proofs.elasticSlotBorrow1056Fns ++
         LeanSonic.Proofs.WeaverTree.weaverTree1056Fns ++
         LeanSonic.Proofs.BevyScheduler.bevyScheduler1056Fns ++
