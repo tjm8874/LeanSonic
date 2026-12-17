@@ -3,22 +3,29 @@
 //! Shared across model loading (`qwen38_gpu`) and serving state caches (`PromptParkPool`)
 //! so default memory budgets never exceed container cgroup limits or host `MemAvailable`.
 
+use crate::generated_low_ir::{
+    cgroup_avail_bytes_ir, cgroup_v1_limit_is_bounded_ir, effective_host_ram_bytes_ir,
+    should_trim_heap_ir,
+};
+use crate::generated_spec::{
+    CGROUP_V1_UNLIMITED_THRESHOLD_SSOT, HEAP_TRIM_MIN_DESTROYED_BYTES_SSOT,
+};
 use std::path::Path;
 
-/// Linux cgroup v1 "unlimited" sentinel threshold (`>= 1 EiB` treated as unlimited; #664).
-const CGROUP_V1_UNLIMITED_THRESHOLD: u64 = 1u64 << 60;
+/// Linux cgroup v1 "unlimited" sentinel threshold (`>= 1 EiB` treated as unlimited; `#664`, `#1081` Lean SSOT).
+pub const CGROUP_V1_UNLIMITED_THRESHOLD: u64 = CGROUP_V1_UNLIMITED_THRESHOLD_SSOT;
 
 /// Combine `/proc/meminfo` `MemAvailable` with an optional Linux cgroup v2/v1 available limit
-/// (`min(mem_avail, cgroup_avail)` when both are known; #664).
+/// (`min(mem_avail, cgroup_avail)` when both are known; `#664`, `#1081` Lean SSOT).
 pub fn effective_host_ram_bytes(mem_avail: usize, cgroup_avail: Option<usize>) -> usize {
-    match cgroup_avail {
-        Some(cg) if mem_avail > 0 => mem_avail.min(cg),
-        Some(cg) => cg,
-        None => mem_avail,
-    }
+    let (has_cg, cg) = match cgroup_avail {
+        Some(v) => (true, v as u64),
+        None => (false, 0u64),
+    };
+    effective_host_ram_bytes_ir(mem_avail as u64, has_cg, cg) as usize
 }
 
-/// Parse cgroup v2 `memory.max` and `memory.current` text into remaining available bytes (#664).
+/// Parse cgroup v2 `memory.max` and `memory.current` text into remaining available bytes (`#664`, `#1081`).
 /// Returns `None` if `memory.max` is `"max"` or unparseable.
 pub fn parse_cgroup_v2_available(max_txt: &str, current_txt: &str) -> Option<usize> {
     let max_s = max_txt.trim();
@@ -27,18 +34,18 @@ pub fn parse_cgroup_v2_available(max_txt: &str, current_txt: &str) -> Option<usi
     }
     let limit = max_s.parse::<u64>().ok()?;
     let current = current_txt.trim().parse::<u64>().unwrap_or(0);
-    Some(limit.saturating_sub(current).min(usize::MAX as u64) as usize)
+    Some(cgroup_avail_bytes_ir(limit, current).min(usize::MAX as u64) as usize)
 }
 
 /// Parse cgroup v1 `memory.limit_in_bytes` and `memory.usage_in_bytes` text into remaining
-/// available bytes (#664). Returns `None` if the limit is unset / sentinel unlimited (`>= 1 EiB`).
+/// available bytes (`#664`, `#1081`). Returns `None` if the limit is unset / sentinel unlimited (`>= 1 EiB`).
 pub fn parse_cgroup_v1_available(limit_txt: &str, usage_txt: &str) -> Option<usize> {
     let limit = limit_txt.trim().parse::<u64>().ok()?;
-    if limit >= CGROUP_V1_UNLIMITED_THRESHOLD {
+    if !cgroup_v1_limit_is_bounded_ir(limit) {
         return None;
     }
     let usage = usage_txt.trim().parse::<u64>().unwrap_or(0);
-    Some(limit.saturating_sub(usage).min(usize::MAX as u64) as usize)
+    Some(cgroup_avail_bytes_ir(limit, usage).min(usize::MAX as u64) as usize)
 }
 
 /// Read cgroup v2 (or v1 fallback) available memory bytes from a cgroup root directory
@@ -120,16 +127,14 @@ pub fn available_host_ram_bytes() -> usize {
 }
 
 /// Minimum destroyed host buffer size (`8 MiB`) required before invoking Linux `glibc`
-/// `malloc_trim(0)` (`#830`, mirrored in `HadamardKvStickySlot.lean::heapTrimMinDestroyedBytes`).
-pub const HEAP_TRIM_MIN_DESTROYED_BYTES: usize = 8 * 1024 * 1024;
+/// `malloc_trim(0)` (`#830`, `#1081` Lean SSOT).
+pub const HEAP_TRIM_MIN_DESTROYED_BYTES: usize = HEAP_TRIM_MIN_DESTROYED_BYTES_SSOT;
 
 /// Pure threshold predicate deciding whether a single aggregated eviction/drop destroyed
-/// enough host memory (`>= 8 MiB`) to warrant trimming the Linux `glibc` heap (`#830`).
-///
-/// Guarantees `should_trim_heap(0) == false`, preserving `#812` zero-overhead recycling.
+/// enough host memory (`>= 8 MiB`) to warrant trimming the Linux `glibc` heap (`#830`, `#1081` Lean SSOT).
 #[inline]
 pub const fn should_trim_heap(destroyed_bytes: usize) -> bool {
-    destroyed_bytes >= HEAP_TRIM_MIN_DESTROYED_BYTES
+    should_trim_heap_ir(destroyed_bytes as u64)
 }
 
 /// Reclaim freed arena pages from Linux `glibc` `[heap]` back to the OS (`#830`).
@@ -216,5 +221,33 @@ Rss:                1024 kB
             Some(512 * 1024)
         );
         assert_eq!(parse_proc_smaps_heap_rss_bytes(""), None);
+    }
+
+    /// Issue `#1081` Red→Green boundary test for `host_ram.rs` Lean SSOT (`1 EiB ± 1`, cgroup min, heap trim).
+    #[test]
+    fn red_green_1081_host_ram_lean_ssot_boundaries() {
+        assert_eq!(CGROUP_V1_UNLIMITED_THRESHOLD, 1u64 << 60);
+        assert_eq!(HEAP_TRIM_MIN_DESTROYED_BYTES, 8 * 1024 * 1024);
+
+        let below = (CGROUP_V1_UNLIMITED_THRESHOLD - 1).to_string();
+        let exact = CGROUP_V1_UNLIMITED_THRESHOLD.to_string();
+        let above = (CGROUP_V1_UNLIMITED_THRESHOLD + 1).to_string();
+        assert_eq!(
+            parse_cgroup_v1_available(&below, "0"),
+            Some((CGROUP_V1_UNLIMITED_THRESHOLD - 1) as usize)
+        );
+        assert_eq!(parse_cgroup_v1_available(&exact, "0"), None);
+        assert_eq!(parse_cgroup_v1_available(&above, "0"), None);
+        assert_eq!(parse_cgroup_v2_available("1000", "1500"), Some(0));
+        assert_eq!(parse_cgroup_v2_available("max", "0"), None);
+
+        assert_eq!(effective_host_ram_bytes(1000, Some(600)), 600);
+        assert_eq!(effective_host_ram_bytes(400, Some(600)), 400);
+        assert_eq!(effective_host_ram_bytes(0, Some(600)), 600);
+        assert_eq!(effective_host_ram_bytes(1000, None), 1000);
+        assert_eq!(
+            effective_host_ram_bytes(usize::MAX, Some(usize::MAX)),
+            usize::MAX
+        );
     }
 }

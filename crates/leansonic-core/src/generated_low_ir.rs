@@ -1377,6 +1377,142 @@ pub const fn bevy_top8_slice_valid_ir(top8_len: u64, c: u64) -> bool {
     (((c).saturating_mul(8u64)) <= (top8_len))
 }
 
+/// SSOT #1081 conditional chunked prefill yield gate (serving/prefill_yield.rs).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn should_yield_prefill_ir(active_decode_slots: u64, prompt_len: u64, chunk_rows: u64, min_prompt_chunks: u64) -> bool {
+    (((0u64) < (chunk_rows)) && (((0u64) < (active_decode_slots)) && (((chunk_rows).saturating_mul(min_prompt_chunks)) < (prompt_len))))
+}
+
+/// SSOT #1081 overflow-free lone-prompt chunked slice length preserving alone_min_tail.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn alone_prefill_slice_len_ir(rem: u64, alone_chunk_rows: u64, min_tail: u64) -> u64 {
+    (if ((rem) == (0u64)) { 0u64 } else { (if (((0u64) < (alone_chunk_rows)) && (((alone_chunk_rows) < (rem)) && ((min_tail) < ((rem).saturating_sub(alone_chunk_rows))))) { alone_chunk_rows } else { rem }) })
+}
+
+/// SSOT #1081 next prefill slice length with strict progress and lone-tail preservation.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn next_prefill_slice_len_ir(active_decode_slots: u64, prompt_len: u64, cursor: u64, chunk_rows: u64, min_prompt_chunks: u64, alone_chunk_rows: u64, alone_min_tail: u64) -> u64 {
+    (if ((prompt_len) <= (cursor)) { 0u64 } else { ({ let rem: u64 = (prompt_len).saturating_sub(cursor); (if (((0u64) < (chunk_rows)) && (((0u64) < (active_decode_slots)) && (((chunk_rows).saturating_mul(min_prompt_chunks)) < (prompt_len)))) { ({ let _a = chunk_rows; let _b = rem; if _a <= _b { _a } else { _b } }) } else { (if (((0u64) < (chunk_rows)) && (((active_decode_slots) == (0u64)) && ((0u64) < (alone_chunk_rows)))) { (if (((alone_chunk_rows) < (rem)) && ((alone_min_tail) < ((rem).saturating_sub(alone_chunk_rows)))) { alone_chunk_rows } else { rem }) } else { rem }) }) }) })
+}
+
+/// SSOT #1081 overflow-free half-length pass DAG predicate (2 * cand < yielded).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn can_pass_yielded_long_ir(cand_orig_len: u64, yielded_orig_len: u64) -> bool {
+    (((0u64) < (cand_orig_len)) && (((cand_orig_len) < (yielded_orig_len)) && ((cand_orig_len) < ((yielded_orig_len).saturating_sub(cand_orig_len)))))
+}
+
+/// SSOT #1081 fresh short-prompt folding eligibility (cursor==0 && 1..=512).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn should_fold_short_prompt_ir(prompt_len: u64, cursor: u64) -> bool {
+    (((cursor) == (0u64)) && (((0u64) < (prompt_len)) && ((prompt_len) <= (512u64))))
+}
+
+/// SSOT #1081 ragged delta folding guard (unyielded, 1..=512 rem, no interior ckpt strictly inside).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn can_fold_prefill_delta_ir(prompt_len: u64, cursor: u64, has_yielded: bool, has_interior_ckpt: bool, interior_ckpt_pos: u64) -> bool {
+    ((!(has_yielded)) && (((cursor) < (prompt_len)) && ((((prompt_len).saturating_sub(cursor)) <= (512u64)) && ((!(has_interior_ckpt)) || (((interior_ckpt_pos) <= (cursor)) || ((prompt_len) <= (interior_ckpt_pos)))))))
+}
+
+/// SSOT #1081 starvation ceiling guard prioritizing waited long prompt.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn should_prioritize_long_prefill_ir(has_long_pending: bool, long_wait_rounds: u64, max_long_wait_rounds: u64) -> bool {
+    (has_long_pending && ((max_long_wait_rounds) <= (long_wait_rounds)))
+}
+
+/// SSOT #1081 per-round short-prompt folding token budget (u64::MAX for short-only burst).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn short_fold_round_budget_ir(active_decode_slots: u64, has_long_pending: bool, mixed_budget_toks: u64) -> u64 {
+    (if (((active_decode_slots) == (0u64)) && (!(has_long_pending))) { 18446744073709551615u64 } else { mixed_budget_toks })
+}
+
+/// SSOT #1081 overflow-free short-prompt round budget check.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn can_fold_short_within_budget_ir(folded_tokens: u64, rem_tokens: u64, round_budget: u64) -> bool {
+    (((0u64) < (round_budget)) && (((0u64) < (rem_tokens)) && (((folded_tokens) == (0u64)) || (((rem_tokens) <= (round_budget)) && ((folded_tokens) <= ((round_budget).saturating_sub(rem_tokens)))))))
+}
+
+/// SSOT #1081 overflow-free 80% SALT utilization boost check (used >= cap - cap/5).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn salt_overload_window_boost_ir(capacity_tokens: u64, active_decode_slots: u64, used_budget_tokens: u64) -> bool {
+    (((0u64) < (capacity_tokens)) && (((0u64) < (active_decode_slots)) && (((capacity_tokens).saturating_sub((match (capacity_tokens).checked_div(5u64) { Some(v) => v, None => 0u64 }))) <= (used_budget_tokens))))
+}
+
+/// SSOT #1081 SALT new session budget clamp min(max(lt, max(prompt, 1)), cap).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn salt_clamp_new_budget_ir(lt_budget: u64, prompt_tokens: u64, capacity_tokens: u64) -> u64 {
+    ({ let _a = ({ let _a = lt_budget; let _b = ({ let _a = prompt_tokens; let _b = 1u64; if _a >= _b { _a } else { _b } }); if _a >= _b { _a } else { _b } }); let _b = capacity_tokens; if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1081 unconditional overflow-free SALT budget admission guard (new <= cap && used <= cap - new).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn salt_can_admit_new_ir(used_budget: u64, new_budget: u64, capacity_tokens: u64) -> bool {
+    (((new_budget) <= (capacity_tokens)) && ((used_budget) <= ((capacity_tokens).saturating_sub(new_budget))))
+}
+
+/// SSOT #1081 OnlineLifeTable prior fallback gate (sample_count < 4).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn salt_should_use_prior_ir(sample_count: u64) -> bool {
+    ((sample_count) < (4u64))
+}
+
+/// SSOT #1081 host MemAvailable + cgroup min-cap combiner (host_ram.rs).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn effective_host_ram_bytes_ir(mem_avail: u64, has_cgroup: bool, cgroup_avail: u64) -> u64 {
+    (if has_cgroup { (if ((0u64) < (mem_avail)) { ({ let _a = mem_avail; let _b = cgroup_avail; if _a <= _b { _a } else { _b } }) } else { cgroup_avail }) } else { mem_avail })
+}
+
+/// SSOT #1081 Linux cgroup v1 < 1 EiB sentinel check.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cgroup_v1_limit_is_bounded_ir(limit: u64) -> bool {
+    ((limit) < (1152921504606846976u64))
+}
+
+/// SSOT #1081 cgroup remaining bytes limit.saturating_sub(usage).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cgroup_avail_bytes_ir(limit: u64, usage: u64) -> u64 {
+    (limit).saturating_sub(usage)
+}
+
+/// SSOT #1081 glibc malloc_trim(0) 8 MiB threshold predicate.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn should_trim_heap_ir(destroyed_bytes: u64) -> bool {
+    ((8388608u64) <= (destroyed_bytes))
+}
+
 /// Exact #1029 Rust FFI <-> PTX kernel launch contract verifier (overflow-free, panic-free, warp/barrier/SMEM checked).
 #[inline]
 #[rustfmt::skip]
