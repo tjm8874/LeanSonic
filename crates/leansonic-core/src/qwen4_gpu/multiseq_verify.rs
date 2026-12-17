@@ -3139,12 +3139,15 @@ impl Qwen4GpuEngine {
             }
             debug_assert_eq!(cursor, kv_exact_bytes + rec_exact_bytes);
 
+            let pure_prefill_verified = !self.slot_has_decode_tokens(0);
             let api_d2h = self.ctx.api.cuMemcpyDtoH_v2;
-            store.stream_park_byte_stream(
+            store.stream_park_byte_stream_with_checkpoints_and_purity(
                 key,
                 tokens,
                 kv_exact_bytes,
                 rec_exact_bytes,
+                &[],
+                pure_prefill_verified,
                 |mut stream_off, dst| {
                     let mut dst_off = 0usize;
                     let mut seg_idx = seg_starts

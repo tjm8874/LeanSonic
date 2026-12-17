@@ -1329,6 +1329,22 @@ pub const fn should_prefer_active_ckpt_over_idle_1085_ir(prompt_len: u64, idle_c
     (single_flight_enabled && (has_free_slot && (active_exact_fp32 && (active_zero_ulp_ok && (vmm_policy_ok && (((0u64) < (idle_ckpt_pos)) && (((0u64) < (active_ckpt_pos)) && (((active_ckpt_pos) < (prompt_len)) && (((active_ckpt_pos) <= (active_imm_len)) && (((active_ckpt_pos) <= (active_lcp)) && (((active_ckpt_pos) <= (active_gpu_pos)) && (((idle_ckpt_pos) <= (active_ckpt_pos)) && ((min_delta) <= ((active_ckpt_pos).saturating_sub(idle_ckpt_pos)))))))))))))))
 }
 
+/// SSOT #1097 tight-budget NVMe pop-before-park trigger (single pure-prefill X, idle I/O, max(x,y)<=D<x+y).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn should_disk_pop_before_park_1097_ir(x_bytes: u64, y_bytes: u64, disk_budget: u64, disk_entries_len: u64, queued_write_bytes: u64, open_read_bytes: u64, ram_hit: bool, route_is_stream_disk: bool, x_pure_prefill: bool) -> bool {
+    ((!(ram_hit)) && (route_is_stream_disk && (x_pure_prefill && (((disk_entries_len) == (1u64)) && (((queued_write_bytes) == (0u64)) && (((open_read_bytes) == (0u64)) && (((0u64) < (x_bytes)) && (((0u64) < (y_bytes)) && (((x_bytes) <= (disk_budget)) && (((y_bytes) <= (disk_budget)) && (((disk_budget).saturating_sub(x_bytes)) < (y_bytes))))))))))))
+}
+
+/// SSOT #1097 overflow-free host RAM headroom guard (x_bytes + headroom_bytes <= avail_host_bytes).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn host_ram_admits_disk_preread_1097_ir(avail_host_bytes: u64, x_bytes: u64, headroom_bytes: u64) -> bool {
+    (((x_bytes) <= (avail_host_bytes)) && ((headroom_bytes) <= ((avail_host_bytes).saturating_sub(x_bytes))))
+}
+
 /// SSOT #1056/#1077 overflow-free pool construction validator for ElasticSlotPool::new.
 #[inline]
 #[rustfmt::skip]
