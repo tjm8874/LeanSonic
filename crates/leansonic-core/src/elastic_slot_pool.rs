@@ -686,8 +686,11 @@ impl BPauseController {
 
     /// Request cooperative external VRAM reservation (`reserve_mib`, `0` to release).
     /// Driven by Lean 4 SSOT `bpause_step_packed_ir` + `bpause_should_wait_ir`:
-    /// when a decode loop is active, triggers `BPAUSE` and waits for either the next token
-    /// boundary or decode shutdown drain; when idle, applies immediately.
+    /// - Issue `#1086`: Enforces single in-flight lifecycle from admission through result claim;
+    ///   if another request is pending or has an unclaimed result (`action == 4`), returns an
+    ///   explicit `Err` immediately without mutating pending state or stealing/overwriting results.
+    /// - When a decode loop is active, triggers `BPAUSE` and waits for either the next token
+    ///   boundary or decode shutdown drain; when idle, applies immediately.
     pub fn request_reserve_mib(&self, reserve_mib: usize) -> Result<VramResizeReceipt, String> {
         let t0 = std::time::Instant::now();
         let mut g = self.inner.lock().unwrap();
@@ -699,6 +702,12 @@ impl BPauseController {
             0,
         );
         let action = (packed >> 16) & 0xF;
+        if action == 4 {
+            return Err(
+                "BPAUSE resize request already in flight; retry after current request completes"
+                    .into(),
+            );
+        }
         if action == 1 {
             return Self::apply_resize_locked(&mut g, reserve_mib, t0);
         }
@@ -710,6 +719,14 @@ impl BPauseController {
         while bpause_should_wait_ir(g.last_result.is_some()) {
             g = self.cv.wait(g).unwrap();
         }
+        let claim_packed = bpause_step_packed_ir(
+            bpause_state_code(g.state),
+            g.decode_active,
+            g.pending_reserve_mib.is_some(),
+            g.last_result.is_some(),
+            4,
+        );
+        debug_assert_eq!((claim_packed >> 16) & 0xF, 5);
         let mut res = g.last_result.take().unwrap();
         if let Ok(ref mut r) = res {
             r.pause_latency_us = t0.elapsed().as_micros() as u64;
@@ -1123,7 +1140,7 @@ mod tests {
         //    (c) Post-shutdown request (event=0, decode_active=false) applies immediately (act=1):
         assert_eq!(
             unpack(bpause_step_packed_ir(0, false, false, false, 0)),
-            (0, false, false, true, 1)
+            (0, false, false, false, 1)
         );
 
         let wait_until = |cond: &dyn Fn() -> bool, msg: &str| {
@@ -1248,5 +1265,177 @@ mod tests {
             "over-floor pending request must finish with explicit Err"
         );
         assert_eq!(ctrl.status(), (BPauseState::Running, 0, 512, 0));
+    }
+
+    /// Issue `#1086` Red→Green regression test (100% deterministic, zero sleep reliance):
+    /// Verifies that overlapping `request_reserve_mib` calls — both while a request is pending
+    /// (`hasPending = true`) AND while its completed result is unclaimed (`hasResult = true`) —
+    /// explicitly reject the 2nd caller (`Err`) without overwriting or swapping the 1st caller's
+    /// result and without hanging, across both `decode_step_barrier()` and `set_decode_active(false)`.
+    #[test]
+    fn red_green_1086_bpause_concurrent_requests_reject_busy_without_swap_or_hang() {
+        use std::sync::{mpsc, Arc};
+        use std::time::{Duration, Instant};
+
+        let mib = 1024 * 1024;
+        let wait_until = |cond: &dyn Fn() -> bool, msg: &str| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !cond() {
+                assert!(Instant::now() < deadline, "timed out waiting for: {msg}");
+                std::thread::yield_now();
+            }
+        };
+
+        // 1. Lean LowRustIR contract: ANY state with has_pending=true OR has_result=true
+        //    must reject event=0 with action=4 (RejectBusy) and leave all state bits unchanged.
+        for st in 0..=2u64 {
+            for active in [false, true] {
+                for (hp, hr) in [(true, false), (false, true), (true, true)] {
+                    let w = bpause_step_packed_ir(st, active, hp, hr, 0);
+                    assert_eq!(w & 0xF, st);
+                    assert_eq!(((w >> 4) & 1) != 0, active);
+                    assert_eq!(((w >> 8) & 1) != 0, hp);
+                    assert_eq!(((w >> 12) & 1) != 0, hr);
+                    assert_eq!((w >> 16) & 0xF, 4, "must emit RejectBusy (4)");
+                }
+            }
+        }
+
+        // 2. Overlapping 2nd request while 1st is PENDING (`hasPending = true`):
+        //    test BOTH shutdown-drain (`set_decode_active(false)`) AND barrier (`decode_step_barrier()`),
+        //    10 deterministic iterations each.
+        for use_shutdown in [true, false] {
+            for iter in 0..10usize {
+                let pool = ElasticSlotPool::new(512 * mib, 0, 0, mib, mib, 2).unwrap();
+                let ctrl = Arc::new(BPauseController::new(pool));
+                ctrl.set_decode_active(true);
+
+                let (tx_a, rx_a) = mpsc::channel();
+                let ctrl_a = Arc::clone(&ctrl);
+                let th_a = std::thread::spawn(move || {
+                    let res = ctrl_a.request_reserve_mib(128);
+                    tx_a.send(res).unwrap();
+                });
+
+                // Deterministic handoff: wait until A is parked in Pausing with pending=Some(128).
+                wait_until(
+                    &|| ctrl.status().0 == BPauseState::Pausing,
+                    "A enters Pausing",
+                );
+
+                // Thread B arrives while A is pending -> MUST immediately receive Err (RejectBusy)
+                // without overwriting A's 128 MiB request!
+                let res_b = ctrl.request_reserve_mib(256);
+                assert!(
+                    res_b.is_err(),
+                    "use_shutdown={use_shutdown} iter={iter}: overlapping B must be rejected"
+                );
+
+                // Complete A via either shutdown drain or decode_step_barrier.
+                if use_shutdown {
+                    ctrl.set_decode_active(false);
+                } else {
+                    ctrl.decode_step_barrier();
+                }
+
+                let res_a = rx_a
+                    .recv_timeout(Duration::from_millis(500))
+                    .unwrap_or_else(|_| panic!("iter={iter}: A hung!"))
+                    .expect("A must succeed with its own 128 MiB reservation");
+                th_a.join().unwrap();
+
+                assert_eq!(
+                    res_a.reserved_mib, 128,
+                    "A must receive 128 MiB, NOT B's 256"
+                );
+                assert_eq!(res_a.resize_count, 1);
+                assert_eq!(ctrl.status(), (BPauseState::Running, 128, 384, 1));
+            }
+        }
+
+        // 3. Overlapping 2nd request while 1st result is COMPLETED BUT UNCLAIMED
+        //    (`hasPending = false, hasResult = true`): test BOTH barrier & shutdown states!
+        for decode_still_active in [true, false] {
+            let pool = ElasticSlotPool::new(512 * mib, 0, 0, mib, mib, 2).unwrap();
+            let ctrl = BPauseController::new(pool);
+            {
+                let mut g = ctrl.inner.lock().unwrap();
+                g.decode_active = decode_still_active;
+                g.state = BPauseState::Running;
+                g.pending_reserve_mib = None;
+                g.last_result = Some(Ok(VramResizeReceipt {
+                    reserved_mib: 128,
+                    expert_cache_mib: 384,
+                    pause_latency_us: 10,
+                    resize_count: 1,
+                }));
+                g.reserved_mib = 128;
+                g.expert_cache_mib = 384;
+                g.resize_count = 1;
+            }
+            // Overlapping caller B MUST be rejected while A's result is still unclaimed!
+            let res_b = ctrl.request_reserve_mib(256);
+            assert!(
+                res_b.is_err(),
+                "decode_active={decode_still_active}: B must be rejected while result unclaimed"
+            );
+            // A's unclaimed result MUST remain intact and undamaged!
+            let claimed = {
+                let mut g = ctrl.inner.lock().unwrap();
+                let w = bpause_step_packed_ir(
+                    bpause_state_code(g.state),
+                    g.decode_active,
+                    g.pending_reserve_mib.is_some(),
+                    g.last_result.is_some(),
+                    4,
+                );
+                assert_eq!((w >> 16) & 0xF, 5);
+                g.last_result.take().expect("A result must remain intact")
+            }
+            .unwrap();
+            assert_eq!((claimed.reserved_mib, claimed.resize_count), (128, 1));
+            assert_eq!(ctrl.status(), (BPauseState::Running, 128, 384, 1));
+        }
+
+        // 4. Control (sequential after claim): A completes & claims -> B succeeds with 256 MiB!
+        for _ in 0..10usize {
+            let pool = ElasticSlotPool::new(512 * mib, 0, 0, mib, mib, 2).unwrap();
+            let ctrl = Arc::new(BPauseController::new(pool));
+            ctrl.set_decode_active(true);
+
+            let (tx_a, rx_a) = mpsc::channel();
+            let ctrl_a = Arc::clone(&ctrl);
+            let th_a =
+                std::thread::spawn(move || tx_a.send(ctrl_a.request_reserve_mib(128)).unwrap());
+            wait_until(
+                &|| ctrl.status().0 == BPauseState::Pausing,
+                "ctrl A Pausing",
+            );
+            ctrl.decode_step_barrier();
+            let ra = rx_a
+                .recv_timeout(Duration::from_millis(500))
+                .unwrap()
+                .unwrap();
+            th_a.join().unwrap();
+            assert_eq!((ra.reserved_mib, ra.resize_count), (128, 1));
+
+            let (tx_b, rx_b) = mpsc::channel();
+            let ctrl_b = Arc::clone(&ctrl);
+            let th_b =
+                std::thread::spawn(move || tx_b.send(ctrl_b.request_reserve_mib(256)).unwrap());
+            wait_until(
+                &|| ctrl.status().0 == BPauseState::Pausing,
+                "ctrl B Pausing",
+            );
+            ctrl.decode_step_barrier();
+            let rb = rx_b
+                .recv_timeout(Duration::from_millis(500))
+                .unwrap()
+                .unwrap();
+            th_b.join().unwrap();
+            assert_eq!((rb.reserved_mib, rb.resize_count), (256, 2));
+            ctrl.set_decode_active(false);
+            assert_eq!(ctrl.status(), (BPauseState::Running, 256, 256, 2));
+        }
     }
 }
