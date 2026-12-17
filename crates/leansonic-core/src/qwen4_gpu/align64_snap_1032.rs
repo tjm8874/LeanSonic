@@ -401,4 +401,87 @@ impl Qwen4GpuEngine {
                 .iter()
                 .any(|s| s.qsa_k.iter().any(|b| b.is_vmm_cow()))
     }
+
+    /// Issue `#1097`: Exact byte length that [`Self::stream_park_slot_to_disk`] will write for
+    /// `slot` under `mode` (`kv_exact_bytes + rec_exact_bytes`, `0 B` GPU allocation, zero D2H).
+    /// Returns `None` if `slot` is out of range, `dflash2` is attached (dynamic ring length), or
+    /// any size calculation overflows.
+    pub fn exact_stream_park_bytes(
+        &self,
+        slot: usize,
+        mode: crate::sticky_slot::GdnRestQuantMode,
+    ) -> Option<usize> {
+        if slot >= self.num_slots() || self.dflash2.is_some() {
+            return None;
+        }
+        let pos = self.slot_pos(slot);
+        let sc_row_bytes = match self.kv_mode {
+            2 => 2 * 8 * 2,
+            1 => 4,
+            _ => 0,
+        };
+        let sc_slice_bytes = pos.checked_mul(sc_row_bytes)?;
+        let mut qsa_layers = 0usize;
+        let mut scale_slices = 0usize;
+        let mut gdn_layers = 0usize;
+        let mut total_conv_f32 = 0usize;
+        let mut ple_extra_bytes = 0usize;
+        let mut qsa_ring_extra_bytes = 0usize;
+        for layer in &self.layers {
+            match &layer.attn {
+                AttnLayerGpu::Qsa {
+                    k_scales,
+                    v_scales,
+                    idx_raw_k_ring,
+                    ..
+                } => {
+                    qsa_layers += 1;
+                    if sc_slice_bytes > 0 {
+                        if k_scales.is_some() {
+                            scale_slices += 1;
+                        }
+                        if v_scales.is_some() {
+                            scale_slices += 1;
+                        }
+                    }
+                    qsa_ring_extra_bytes = qsa_ring_extra_bytes
+                        .checked_add(8)?
+                        .checked_add(idx_raw_k_ring.byte_len)?;
+                }
+                AttnLayerGpu::Gdn { conv_state, .. } => {
+                    gdn_layers += 1;
+                    total_conv_f32 = total_conv_f32.checked_add(conv_state.byte_len / 4)?;
+                }
+            }
+            if let Some(ple) = &layer.ple {
+                ple_extra_bytes = ple_extra_bytes
+                    .checked_add(8)?
+                    .checked_add(ple.conv_hist4.byte_len)?;
+            }
+        }
+        let kv_exact_bytes = crate::sticky_slot::qwen4_park_kv_exact_bytes(
+            pos,
+            qsa_layers,
+            scale_slices,
+            self.kv_mode as u32,
+        )?;
+        let layer_ssm_bytes = mode.compressed_bytes(32 * 128, 128);
+        let ssm_bytes = gdn_layers.checked_mul(layer_ssm_bytes)?;
+        // `Q4CKPT01` header (8) + 6*u64 (48) + hc_len(8) + d_hc + ple_cnt(4) + ple + qsa_cnt(4) + qsa_ring
+        let extra_len = 8usize
+            .checked_add(6 * 8)?
+            .checked_add(8)?
+            .checked_add(self.d_hc.byte_len)?
+            .checked_add(4)?
+            .checked_add(ple_extra_bytes)?
+            .checked_add(4)?
+            .checked_add(qsa_ring_extra_bytes)?;
+        let rec_exact_bytes = crate::sticky_slot::qwen4_park_rec_exact_bytes(
+            ssm_bytes,
+            total_conv_f32,
+            extra_len,
+            0,
+        )?;
+        kv_exact_bytes.checked_add(rec_exact_bytes)
+    }
 }

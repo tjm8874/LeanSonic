@@ -2393,6 +2393,36 @@ impl StreamingDiskEvictor {
         let _ = fs::remove_file(self.tmp_path(session_id));
         self.states.remove(&session_id);
     }
+
+    /// Issue `#1097`: Checked variant of [`Self::remove_session`] that propagates filesystem
+    /// unlink errors (ignoring `ErrorKind::NotFound`) instead of silently dropping them, so
+    /// tight-budget pop-before-park stops `Y`'s write if `X`'s disk space cannot be reclaimed.
+    pub fn remove_session_checked(&mut self, session_id: u64) -> Result<(), String> {
+        let final_p = self.final_path(session_id);
+        match fs::remove_file(&final_p) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "failed to unlink committed NVMe snapshot {}: {e}",
+                    final_p.display()
+                ));
+            }
+        }
+        let tmp_p = self.tmp_path(session_id);
+        match fs::remove_file(&tmp_p) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "failed to unlink temp NVMe snapshot {}: {e}",
+                    tmp_p.display()
+                ));
+            }
+        }
+        self.states.remove(&session_id);
+        Ok(())
+    }
 }
 
 /// Prefix-indexed metadata record for a session stored on NVMe by `StreamingDiskParkStore` (`#846`).
@@ -2406,6 +2436,30 @@ pub struct StreamedDiskParkEntry {
     pub total_bytes: usize,
     pub payload_sha256: String,
     pub last_used_tick: u64,
+    /// Issue `#1097`: Whether this snapshot was verified at save time to contain pure prefill
+    /// state with zero decode tokens mixed in (`!gpu.slot_has_decode_tokens(slot)`).
+    pub pure_prefill_verified: bool,
+}
+
+/// Issue `#1097`: Outcome of attempting a tight-budget NVMe Pop-Before-Park pre-read of `X`
+/// before stream-parking `Y` (`max(x, y) <= D < x + y`).
+pub enum DiskTightSwapOutcome1097 {
+    /// Condition not met (e.g. generous disk budget `x + y <= D`, `y > D`, mismatch, `#1059`
+    /// ineligible, insufficient host RAM, or multi-entry/busy I/O) — fall back to legacy path.
+    NotEligible,
+    /// `X` was corrupted/missing on disk and cleanly purged; do NOT restore corrupted data.
+    CorruptPurged,
+    /// `X` was verified in host memory (size + SHA-256 + EOF), its file handle was closed, and
+    /// its backing `.evict.bin` was unlinked cleanly (freeing `x_bytes` so `Y` can park without
+    /// evicting `X`). Caller MUST stream-park `Y` BEFORE restoring `snapshot` onto GPU!
+    Ready {
+        expected_len: usize,
+        snapshot: crate::sticky_slot::ParkedPromptSnapshot,
+        eff_prompt: Option<Vec<u32>>,
+        read_ms: f64,
+        sha_ms: f64,
+        total_ms: f64,
+    },
 }
 
 /// Host-buffer read strategy for `StreamingDiskParkStore` disk restore (`#862`).
@@ -2442,6 +2496,12 @@ pub struct StreamingDiskParkStore {
     pub pre_read_rejects: u64,
     /// Cumulative NVMe payload bytes avoided via pre-read rejection (`#1059`).
     pub pre_read_avoided_bytes: u64,
+    /// Issue `#1097`: Number of tight-budget Pop-Before-Park pre-reads completed cleanly.
+    pub tight_swap_prereads_1097: u64,
+    /// Issue `#1097`: Number of tight-budget swaps aborted because unlinking `X` failed.
+    pub tight_swap_unlink_errors_1097: u64,
+    /// Test-only fault injector to deterministically verify unlink-failure rollback (`#1097`).
+    pub inject_next_unlink_error_1097: bool,
 }
 
 impl StreamingDiskParkStore {
@@ -2478,6 +2538,9 @@ impl StreamingDiskParkStore {
             superseded_drops: 0,
             pre_read_rejects: 0,
             pre_read_avoided_bytes: 0,
+            tight_swap_prereads_1097: 0,
+            tight_swap_unlink_errors_1097: 0,
+            inject_next_unlink_error_1097: false,
         })
     }
 
@@ -2660,6 +2723,32 @@ impl StreamingDiskParkStore {
         read_chunk: impl FnMut(usize, &mut [u8]) -> Result<(), String>,
         on_yield: impl FnMut(StreamingEvictProgress) -> Result<(), String>,
     ) -> Result<StreamingEvictReceipt, String> {
+        self.stream_park_byte_stream_with_checkpoints_and_purity(
+            key,
+            tokens,
+            kv_bytes_len,
+            rec_bytes_len,
+            incoming_checkpoints,
+            false,
+            read_chunk,
+            on_yield,
+        )
+    }
+
+    /// Streams `(kv_bytes || rec_bytes)` directly to NVMe in `<= 32 MiB` bounded chunks under
+    /// `#830` budget accounting, `#966` superseded reclaim, and `#1097` pure-prefill provenance.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_park_byte_stream_with_checkpoints_and_purity(
+        &mut self,
+        key: crate::sticky_slot::PromptParkKey,
+        tokens: Vec<u32>,
+        kv_bytes_len: usize,
+        rec_bytes_len: usize,
+        incoming_checkpoints: &[usize],
+        pure_prefill_verified: bool,
+        read_chunk: impl FnMut(usize, &mut [u8]) -> Result<(), String>,
+        on_yield: impl FnMut(StreamingEvictProgress) -> Result<(), String>,
+    ) -> Result<StreamingEvictReceipt, String> {
         let total_bytes = kv_bytes_len
             .checked_add(rec_bytes_len)
             .ok_or_else(|| "streaming disk park total_bytes overflow".to_string())?;
@@ -2715,6 +2804,7 @@ impl StreamingDiskParkStore {
                     total_bytes,
                     payload_sha256: receipt.payload_sha256.clone(),
                     last_used_tick: self.tick,
+                    pure_prefill_verified,
                 });
                 Ok(receipt)
             }
@@ -2920,6 +3010,190 @@ impl StreamingDiskParkStore {
             },
             eff,
         )))
+    }
+
+    /// Issue `#1097`: Tight-budget NVMe Pop-Before-Park pre-read of single resident snapshot `X`
+    /// BEFORE writing outgoing `Y` (`max(x, y) <= D < x + y`).
+    ///
+    /// Preserves `#830`/`#1022` capacity conservation via atomic ownership transfer
+    /// (`total_disk_bytes -> open_read_retained_bytes`, counted once, never doubled), verifies
+    /// size + SHA-256 + EOF directly into the final destination `(kv_bytes, recurrent_bytes)`
+    /// via `DirectSplitRead`, closes the file handle, and runs `remove_session_checked`.
+    /// On unlink error, rolls back accounting (`open_read = 0`, `total_disk = x_bytes`) and
+    /// returns `Err(...)` so caller MUST stop `Y`'s write.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_take_for_tight_swap_1097(
+        &mut self,
+        model_sha: &str,
+        quant_mode: &str,
+        prompt: &[u32],
+        loop_adapter_sha: &str,
+        loop_passes: u32,
+        dec: Option<&dyn crate::sticky_slot::TokenByteDecoder>,
+        y_bytes: usize,
+        avail_host_bytes_override: Option<usize>,
+        allow_selected: impl Fn(usize, usize) -> bool,
+    ) -> Result<DiskTightSwapOutcome1097, String> {
+        let Some(entry_ref) = self.entries.first() else {
+            return Ok(DiskTightSwapOutcome1097::NotEligible);
+        };
+        let x_bytes = entry_ref.total_bytes;
+        if !crate::generated_low_ir::should_disk_pop_before_park_1097_ir(
+            x_bytes as u64,
+            y_bytes as u64,
+            self.budget.disk_budget_bytes as u64,
+            self.entries.len() as u64,
+            self.budget.queued_write_bytes as u64,
+            self.budget.open_read_retained_bytes as u64,
+            false,
+            true,
+            entry_ref.pure_prefill_verified,
+        ) {
+            return Ok(DiskTightSwapOutcome1097::NotEligible);
+        }
+        if entry_ref.key.model_sha != model_sha
+            || entry_ref.key.quant_mode != quant_mode
+            || entry_ref.key.loop_adapter_sha != loop_adapter_sha
+            || entry_ref.key.loop_passes != loop_passes
+        {
+            return Ok(DiskTightSwapOutcome1097::NotEligible);
+        }
+        let matched: Option<(usize, Option<Vec<u32>>)> = if entry_ref.tokens.len() < prompt.len()
+            && prompt.starts_with(&entry_ref.tokens)
+        {
+            Some((entry_ref.tokens.len(), None))
+        } else if let Some(d) = dec {
+            let m = crate::sticky_slot::reconcile_respelled_prefix(&entry_ref.tokens, prompt, d);
+            if m.held_end == entry_ref.tokens.len() && m.prompt_end < prompt.len() {
+                let mut eff =
+                    Vec::with_capacity(entry_ref.tokens.len() + (prompt.len() - m.prompt_end));
+                eff.extend_from_slice(&entry_ref.tokens);
+                eff.extend_from_slice(&prompt[m.prompt_end..]);
+                Some((entry_ref.tokens.len(), Some(eff)))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let Some((reuse_len, eff)) = matched else {
+            return Ok(DiskTightSwapOutcome1097::NotEligible);
+        };
+        let eff_len = eff.as_ref().map_or(prompt.len(), Vec::len);
+        if !allow_selected(reuse_len, eff_len) {
+            self.pre_read_rejects = self.pre_read_rejects.saturating_add(1);
+            self.pre_read_avoided_bytes =
+                self.pre_read_avoided_bytes.saturating_add(x_bytes as u64);
+            return Ok(DiskTightSwapOutcome1097::NotEligible);
+        }
+        // Probe host RAM only after all cheap O(1) tight-budget + prefix + #1032 gates pass
+        // so generous-budget (`D >= x + y`) paths perform zero `/proc` syscalls.
+        let avail_host_bytes =
+            avail_host_bytes_override.unwrap_or_else(crate::host_ram::available_host_ram_bytes);
+        const HOST_HEADROOM_1097: u64 = 64 * 1024 * 1024;
+        if !crate::generated_low_ir::host_ram_admits_disk_preread_1097_ir(
+            avail_host_bytes as u64,
+            x_bytes as u64,
+            HOST_HEADROOM_1097,
+        ) {
+            return Ok(DiskTightSwapOutcome1097::NotEligible);
+        }
+
+        // Step A (Ownership Transfer): move `x_bytes` from `total_disk_bytes` to
+        // `open_read_retained_bytes` atomically — counted ONCE, never doubled or prematurely freed.
+        let entry_x = self.entries.remove(0);
+        let sid = entry_x.session_id;
+        let kv_len = entry_x.kv_bytes_len;
+        let rec_len = entry_x.rec_bytes_len;
+        self.budget.total_disk_bytes = self.budget.total_disk_bytes.saturating_sub(x_bytes);
+        self.budget.open_read_retained_bytes =
+            self.budget.open_read_retained_bytes.saturating_add(x_bytes);
+
+        // Step B: DirectSplitRead into final `(kv_bytes, recurrent_bytes)` + SHA-256 + EOF + close.
+        let read_res = self
+            .evictor
+            .restore_stream_bytes_into_pair(sid, kv_len, rec_len);
+        let tm = self.evictor.last_restore_timings();
+
+        let unlink_x = |this: &mut Self| -> Result<(), String> {
+            if this.inject_next_unlink_error_1097 {
+                this.inject_next_unlink_error_1097 = false;
+                return Err("injected unlink failure (EACCES) for #1097 test".to_string());
+            }
+            this.evictor.remove_session_checked(sid)
+        };
+
+        match read_res {
+            Ok(Some((kv_bytes, recurrent_bytes))) => {
+                // Step C: File handle is now closed; unlink X and check error before freeing budget!
+                match unlink_x(self) {
+                    Ok(()) => {
+                        self.budget.open_read_retained_bytes =
+                            self.budget.open_read_retained_bytes.saturating_sub(x_bytes);
+                        self.tick = self.tick.saturating_add(1);
+                        self.restores = self.restores.saturating_add(1);
+                        self.tight_swap_prereads_1097 =
+                            self.tight_swap_prereads_1097.saturating_add(1);
+                        Ok(DiskTightSwapOutcome1097::Ready {
+                            expected_len: reuse_len,
+                            snapshot: crate::sticky_slot::ParkedPromptSnapshot {
+                                kv_bytes,
+                                recurrent_bytes,
+                            },
+                            eff_prompt: eff,
+                            read_ms: tm.read_ms,
+                            sha_ms: tm.sha_ms,
+                            total_ms: tm.total_ms,
+                        })
+                    }
+                    Err(uerr) => {
+                        // Fail-closed rollback: release open_read (zero leak), retain x_bytes in
+                        // total_disk_bytes (capacity NOT freed), restore entry_x, and stop Y write!
+                        self.budget.open_read_retained_bytes =
+                            self.budget.open_read_retained_bytes.saturating_sub(x_bytes);
+                        self.budget.total_disk_bytes =
+                            self.budget.total_disk_bytes.saturating_add(x_bytes);
+                        self.entries.push(entry_x);
+                        self.tight_swap_unlink_errors_1097 =
+                            self.tight_swap_unlink_errors_1097.saturating_add(1);
+                        Err(uerr)
+                    }
+                }
+            }
+            Ok(None) | Err(_) => {
+                // Corrupt or missing X: NEVER restore corrupted bytes! Attempt checked unlink.
+                match unlink_x(self) {
+                    Ok(()) => {
+                        self.budget.open_read_retained_bytes =
+                            self.budget.open_read_retained_bytes.saturating_sub(x_bytes);
+                        Ok(DiskTightSwapOutcome1097::CorruptPurged)
+                    }
+                    Err(uerr) => {
+                        // Disk space still occupied, zero open_read leak, corrupt entry NOT re-added.
+                        self.budget.open_read_retained_bytes =
+                            self.budget.open_read_retained_bytes.saturating_sub(x_bytes);
+                        self.budget.total_disk_bytes =
+                            self.budget.total_disk_bytes.saturating_add(x_bytes);
+                        self.tight_swap_unlink_errors_1097 =
+                            self.tight_swap_unlink_errors_1097.saturating_add(1);
+                        Err(uerr)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns the filesystem path of the first parked `.evict.bin` file (for `#1097` tests).
+    pub fn first_entry_file_path(&self) -> Option<PathBuf> {
+        self.entries
+            .first()
+            .map(|e| self.evictor.final_path(e.session_id))
+    }
+
+    /// Returns the `total_bytes` of the first parked entry if present (`#1097`).
+    #[inline]
+    pub fn first_entry_total_bytes(&self) -> Option<usize> {
+        self.entries.first().map(|e| e.total_bytes)
     }
 }
 
@@ -4653,6 +4927,232 @@ mod streaming_evict_tests {
         assert!(hit_corrupt.is_none());
         assert_eq!(store.restores, 1);
         assert_eq!(store.len(), 3, "corrupted accepted entry must be purged");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Issue `#1097`: Exhaustive 49,664-case `max(x, y) <= D < x + y` oracle check + exact
+    /// boundary (`D == x + y`, `D == x + y - 1`, `y > D`, decode-mixed, insufficient host RAM),
+    /// corruption fail-closed purge, and unlink-failure rollback (0 reservation leak, stops Y).
+    #[test]
+    fn red_green_1097_disk_pop_before_park_49664_matrix_and_fault_injection() {
+        use crate::generated_low_ir::should_disk_pop_before_park_1097_ir;
+        use crate::sticky_slot::PromptParkKey;
+
+        // 1. Exhaustive 49,664-case grid (`x, y in 1..=32`, `D in x..=64`): exact 11,440 triggers
+        //    matching `max(x, y) <= D && D < x + y`!
+        let mut total = 0usize;
+        let mut triggered = 0usize;
+        for x in 1u64..=32 {
+            for y in 1u64..=32 {
+                for d in x..=64 {
+                    total += 1;
+                    let got =
+                        should_disk_pop_before_park_1097_ir(x, y, d, 1, 0, 0, false, true, true);
+                    let want = x.max(y) <= d && d < x + y;
+                    assert_eq!(got, want, "mismatch at x={x} y={y} d={d}");
+                    if got {
+                        triggered += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(total, 49_664);
+        assert_eq!(triggered, 11_440);
+
+        // 2. End-to-end file-level tight swap, exact fit, 1-byte short, corrupt X, unlink refusal.
+        let dir =
+            std::env::temp_dir().join(format!("leansonic_tight_swap_1097_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let x_kv: Vec<u8> = (0..1024 * 1024).map(|i| ((i * 31) & 0xFF) as u8).collect();
+        let x_rec: Vec<u8> = (0..384 * 1024).map(|i| ((i * 17) & 0xFF) as u8).collect();
+        let x_tot = x_kv.len() + x_rec.len(); // 1,441,792 B
+        let y_tot = x_tot;
+        let x_toks: Vec<u32> = (1..=65_536u32).collect();
+        let mut x_q = x_toks.clone();
+        x_q.extend(0..128u32);
+        let y_toks: Vec<u32> = (100_001..=165_536u32).collect();
+
+        let seed_x = |budget: usize, pure: bool| -> StreamingDiskParkStore {
+            let _ = fs::remove_dir_all(&dir);
+            let mut st = StreamingDiskParkStore::open_checked(&dir, budget, 256 * 1024, 100, true)
+                .expect("open store");
+            let key_x = PromptParkKey::from_tokens_with_loop("q4", "fp16", &x_toks, "", 1);
+            let mut full = Vec::with_capacity(x_tot);
+            full.extend_from_slice(&x_kv);
+            full.extend_from_slice(&x_rec);
+            st.stream_park_byte_stream_with_checkpoints_and_purity(
+                key_x,
+                x_toks.clone(),
+                x_kv.len(),
+                x_rec.len(),
+                &[],
+                pure,
+                |off, dst| {
+                    dst.copy_from_slice(&full[off..off + dst.len()]);
+                    Ok(())
+                },
+                |_| Ok(()),
+            )
+            .expect("park X");
+            st
+        };
+
+        // 2a. Exact fit `D == x + y` -> NotEligible (legacy keeps X without evicting).
+        let mut st_fit = seed_x(x_tot + y_tot, true);
+        let out_fit = st_fit
+            .try_take_for_tight_swap_1097(
+                "q4",
+                "fp16",
+                &x_q,
+                "",
+                1,
+                None,
+                y_tot,
+                Some(1usize << 32),
+                |_, _| true,
+            )
+            .expect("fit");
+        assert!(matches!(out_fit, DiskTightSwapOutcome1097::NotEligible));
+        assert_eq!(st_fit.budget_state().total_disk_bytes, x_tot);
+        assert_eq!(st_fit.budget_state().open_read_retained_bytes, 0);
+
+        // 2b. Decode-mixed X (`pure = false`) -> NotEligible (must not reuse decode-tainted X).
+        let mut st_impure = seed_x(x_tot + y_tot - 1, false);
+        let out_impure = st_impure
+            .try_take_for_tight_swap_1097(
+                "q4",
+                "fp16",
+                &x_q,
+                "",
+                1,
+                None,
+                y_tot,
+                Some(1usize << 32),
+                |_, _| true,
+            )
+            .expect("impure");
+        assert!(matches!(out_impure, DiskTightSwapOutcome1097::NotEligible));
+
+        // 2b'. Insufficient host RAM headroom -> NotEligible (fail-closed, X untouched).
+        let mut st_low_ram = seed_x(x_tot + y_tot - 1, true);
+        let out_low_ram = st_low_ram
+            .try_take_for_tight_swap_1097(
+                "q4",
+                "fp16",
+                &x_q,
+                "",
+                1,
+                None,
+                y_tot,
+                Some(x_tot),
+                |_, _| true,
+            )
+            .expect("low ram");
+        assert!(matches!(out_low_ram, DiskTightSwapOutcome1097::NotEligible));
+        assert_eq!(st_low_ram.budget_state().total_disk_bytes, x_tot);
+
+        // 2c. 1-byte short `D == x + y - 1` -> Ready, X bit-exact, budget freed to 0, then Y parks!
+        let mut st_tight = seed_x(x_tot + y_tot - 1, true);
+        let out_tight = st_tight
+            .try_take_for_tight_swap_1097(
+                "q4",
+                "fp16",
+                &x_q,
+                "",
+                1,
+                None,
+                y_tot,
+                Some(1usize << 32),
+                |_, _| true,
+            )
+            .expect("tight");
+        let DiskTightSwapOutcome1097::Ready {
+            expected_len,
+            snapshot,
+            ..
+        } = out_tight
+        else {
+            panic!("expected Ready on 1B-short tight swap");
+        };
+        assert_eq!(expected_len, 65_536);
+        assert_eq!(snapshot.kv_bytes, x_kv);
+        assert_eq!(snapshot.recurrent_bytes, x_rec);
+        assert_eq!(st_tight.budget_state().total_disk_bytes, 0);
+        assert_eq!(st_tight.budget_state().open_read_retained_bytes, 0);
+        assert_eq!(st_tight.budget_state().queued_write_bytes, 0);
+        // Now Y parks cleanly without evicting anything!
+        let key_y = PromptParkKey::from_tokens_with_loop("q4", "fp16", &y_toks, "", 1);
+        let y_buf = vec![0x5Au8; y_tot];
+        st_tight
+            .stream_park_byte_stream_with_checkpoints_and_purity(
+                key_y,
+                y_toks.clone(),
+                x_kv.len(),
+                x_rec.len(),
+                &[],
+                true,
+                |off, dst| {
+                    dst.copy_from_slice(&y_buf[off..off + dst.len()]);
+                    Ok(())
+                },
+                |_| Ok(()),
+            )
+            .expect("park Y after pop X");
+        assert_eq!(st_tight.evictions, 0);
+        assert_eq!(st_tight.budget_state().total_disk_bytes, y_tot);
+        assert_eq!(st_tight.len(), 1);
+
+        // 2d. Corrupted X -> CorruptPurged, NEVER restores corrupted data, 0 leaked reservations.
+        let mut st_corrupt = seed_x(x_tot + y_tot - 1, true);
+        let p_bad = st_corrupt.first_entry_file_path().unwrap();
+        let mut raw = fs::read(&p_bad).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0xFF;
+        fs::write(&p_bad, &raw).unwrap();
+        let out_corrupt = st_corrupt
+            .try_take_for_tight_swap_1097(
+                "q4",
+                "fp16",
+                &x_q,
+                "",
+                1,
+                None,
+                y_tot,
+                Some(1usize << 32),
+                |_, _| true,
+            )
+            .expect("corrupt handled fail-closed");
+        assert!(matches!(
+            out_corrupt,
+            DiskTightSwapOutcome1097::CorruptPurged
+        ));
+        assert_eq!(st_corrupt.budget_state().open_read_retained_bytes, 0);
+        assert_eq!(st_corrupt.budget_state().total_disk_bytes, 0);
+        assert!(st_corrupt.is_empty());
+
+        // 2e. Unlink failure -> returns Err, open_read == 0, total_disk == x_tot, X preserved,
+        //     and `can_admit_new_write(y_tot) == false` stops Y write!
+        let mut st_unlink_err = seed_x(x_tot + y_tot - 1, true);
+        st_unlink_err.inject_next_unlink_error_1097 = true;
+        let res_err = st_unlink_err.try_take_for_tight_swap_1097(
+            "q4",
+            "fp16",
+            &x_q,
+            "",
+            1,
+            None,
+            y_tot,
+            Some(1usize << 32),
+            |_, _| true,
+        );
+        assert!(res_err.is_err(), "unlink failure must propagate Err");
+        assert_eq!(st_unlink_err.budget_state().open_read_retained_bytes, 0);
+        assert_eq!(st_unlink_err.budget_state().queued_write_bytes, 0);
+        assert_eq!(st_unlink_err.budget_state().total_disk_bytes, x_tot);
+        assert!(!st_unlink_err.budget_state().can_admit_new_write(y_tot));
+        assert_eq!(st_unlink_err.len(), 1);
+        assert_eq!(st_unlink_err.tight_swap_unlink_errors_1097, 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

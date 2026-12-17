@@ -1409,3 +1409,17 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   theorems + `should_prefer_active_ckpt_over_idle_1085_ir`), Free-only destination clone wiring in
   `sticky_slot.rs` and `serve_qwen4.rs` were authored completely from scratch for LeanSonic; zero
   external code was copied.
+
+## Tight-Budget NVMe Disk-Tier Pop-Before-Park Swap (`#1097`)
+
+- **Clean-room inspiration:** *vLLM* (`RFC #66782` / `PR #74198`, `Apache-2.0 License` — KV storage
+  capacity-aware swap & read-before-evict ordering), *SGLang* (`PR #42488`, `Apache-2.0 License`),
+  *Basalt* (`jesdga95/basalt`, `#2581`, `MIT License` — strict disk budget accounting across
+  in-flight reads and queued writes), and *Strata* (`Niko1221/Strata`, `PR #9550`, `MIT License`).
+  LeanSonic's Lean 4 SSOT formal specification and `LowRustIR` guards
+  (`spec/LeanSonic/Proofs/HadamardKvStickySlot/DiskPopBeforePark1097.lean`:
+  `should_disk_pop_before_park_1097_ir`, `host_ram_admits_disk_preread_1097_ir`, `#830`/`#1022`
+  disk-budget conservation, GPU overwrite order, and fail-closed unlink rollback proofs), exact
+  zero-VRAM `exact_stream_park_bytes`, `try_take_for_tight_swap_1097`, and `serve_qwen4.rs`
+  tight-swap wiring were authored completely from scratch for LeanSonic; zero external code was
+  copied.

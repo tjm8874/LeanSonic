@@ -1,0 +1,102 @@
+{
+  "issue": 1097,
+  "date": "2026-12-17",
+  "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+  "arch": "sm_120a",
+  "storage": "local ext4 NVMe SSD",
+  "model": "Qwen4-35B-A3B NVFP4 PresetB-Q6Q8",
+  "kv_mode": "fp16",
+  "gdn_mode": "ExactFp32",
+  "max_ctx": 66048,
+  "max_b": 18432,
+  "gen_tokens": 32,
+  "abba_rounds": 12,
+  "snapshot_x_bytes": 1451151576,
+  "snapshot_y_bytes": 1451151576,
+  "tight_budget_bytes": 2147483648,
+  "zero_ulp_pass": true,
+  "memcheck_errors": 0,
+  "extra_gpu_buffer_bytes": 0,
+  "scenarios": [
+    {
+      "label": "primary_2gib_warm",
+      "budget_bytes": 2147483648,
+      "reuse_a": 0,
+      "reuse_b": 65536,
+      "rows_a": 65664,
+      "rows_b": 128,
+      "tight_hits_a": 0,
+      "tight_hits_b": 1,
+      "x_ttft_a_ms": 3476.02,
+      "x_ttft_b_ms": 1371.24,
+      "x_ttft_delta_pct": -60.6,
+      "abba_wins": 12,
+      "two_turn_a_ms": 4072.27,
+      "two_turn_b_ms": 1962.28,
+      "two_turn_delta_pct": -51.8,
+      "phases_b_ms": {
+        "read": 441.6,
+        "sha": 11.3,
+        "evict_y": 750.2,
+        "h2d": 72.7
+      },
+      "peak_vram_a_mib": 29379,
+      "peak_vram_b_mib": 29379,
+      "peak_vram_delta_mib": 0,
+      "rss_hwm_mib": 25931
+    },
+    {
+      "label": "primary_2gib_cold",
+      "budget_bytes": 2147483648,
+      "reuse_a": 0,
+      "reuse_b": 65536,
+      "rows_a": 65664,
+      "rows_b": 128,
+      "tight_hits_a": 0,
+      "tight_hits_b": 1,
+      "x_ttft_a_ms": 5190.58,
+      "x_ttft_b_ms": 2849.74,
+      "x_ttft_delta_pct": -45.1,
+      "abba_wins": 12,
+      "phases_b_ms": {
+        "read": 380.7,
+        "sha": 10.8,
+        "evict_y": 2284.2,
+        "h2d": 72.5
+      },
+      "peak_vram_a_mib": 29379,
+      "peak_vram_b_mib": 29379,
+      "peak_vram_delta_mib": 0
+    },
+    {
+      "label": "ctrl_16gib_warm",
+      "budget_bytes": 17179869184,
+      "reuse_a": 65536,
+      "reuse_b": 65536,
+      "rows_a": 128,
+      "rows_b": 128,
+      "tight_hits_a": 0,
+      "tight_hits_b": 0,
+      "x_ttft_a_ms": 1298.63,
+      "x_ttft_b_ms": 1305.49,
+      "x_ttft_delta_pct": 0.5,
+      "peak_vram_delta_mib": 0,
+      "rss_hwm_mib": 25932
+    },
+    {
+      "label": "concurrent_slot1_decode_itl_p95",
+      "itl_p95_a_ms": 5.13,
+      "itl_p95_b_ms": 5.12,
+      "itl_p95_delta_pct": -0.1
+    }
+  ],
+  "gpu_boundaries_and_faults": {
+    "exact_fit_x_plus_y_bypass": "PASS",
+    "one_byte_short_x_plus_y_minus_1_hit": "PASS",
+    "y_gt_budget_bypass": "PASS",
+    "ineligible_1032_plus16_zero_read": "PASS",
+    "corrupt_x_purged_no_leak": "PASS",
+    "unlink_refused_stops_y_write_no_leak": "PASS",
+    "mismatch_z_zero_read": "PASS"
+  }
+}
