@@ -95,6 +95,70 @@ def editTrackerPostInsertLen1082 (curLen maxEntries : Nat) : Nat :=
   if maxEntries ≤ curLen then (curLen - 1) + 1 else curLen + 1
 
 -- ============================================================================
+-- 2b. Issue `#1094`: 2-Pass Exact-Key-First Overwrite Priority & Key Uniqueness
+-- ============================================================================
+
+def gdnCkptIsExactKey1094Spec
+    (eSlot incSlot eHash incHash ePos incPos : Nat) : Bool :=
+  decide (eSlot = incSlot) && decide (eHash = incHash) && decide (ePos = incPos)
+
+def gdnCkptShouldUpdateBucketOnExact1094Spec (existingRole incomingRole : Nat) : Bool :=
+  !(decide (existingRole = ckptRoleFrontInteriorAnchor1082) &&
+    decide (incomingRole ≠ ckptRoleFrontInteriorAnchor1082))
+
+structure CkptEntry1094 where
+  slotId : Nat
+  turnBucket : Nat
+  prefixHash : Nat
+  promptEndPos : Nat
+  role : Nat
+  deriving Repr, DecidableEq
+
+def exactKeyMatch1094 (a b : CkptEntry1094) : Bool :=
+  gdnCkptIsExactKey1094Spec a.slotId b.slotId a.prefixHash b.prefixHash a.promptEndPos b.promptEndPos
+
+def bucketOverwriteMatch1094 (e inc : CkptEntry1094) : Bool :=
+  gdnCkptCanOverwriteRole1082Spec
+    (decide (e.slotId = inc.slotId))
+    (decide (e.turnBucket = inc.turnBucket))
+    false
+    e.role
+    inc.role
+
+/-- 2-pass overwrite target selector (`#1094`): search exact `(slotId, prefixHash, promptEndPos)`
+    match FIRST across the entire table; ONLY if absent search for a same-bucket overwrite target. -/
+def selectOverwriteIdx1094 (entries : List CkptEntry1094) (inc : CkptEntry1094) : Option Nat :=
+  match entries.findIdx? (fun e => exactKeyMatch1094 e inc) with
+  | some idx => some idx
+  | none => entries.findIdx? (fun e => bucketOverwriteMatch1094 e inc)
+
+def updatedEntry1094 (old inc : CkptEntry1094) (isExact : Bool) : CkptEntry1094 :=
+  let nextRole :=
+    if isExact then gdnCkptMergeExactRole1082Spec old.role inc.role else inc.role
+  let nextBucket :=
+    if !isExact || gdnCkptShouldUpdateBucketOnExact1094Spec old.role inc.role then
+      inc.turnBucket
+    else
+      old.turnBucket
+  { slotId := inc.slotId
+    turnBucket := nextBucket
+    prefixHash := inc.prefixHash
+    promptEndPos := inc.promptEndPos
+    role := nextRole }
+
+def applySave1094 (entries : List CkptEntry1094) (inc : CkptEntry1094) : List CkptEntry1094 :=
+  match entries.findIdx? (fun e => exactKeyMatch1094 e inc) with
+  | some idx => entries.set idx (updatedEntry1094 (entries.getD idx inc) inc true)
+  | none =>
+    match entries.findIdx? (fun e => bucketOverwriteMatch1094 e inc) with
+    | some idx => entries.set idx (updatedEntry1094 (entries.getD idx inc) inc false)
+    | none => entries ++ [inc]
+
+def keysUnique1094 (entries : List CkptEntry1094) : Prop :=
+  ∀ i j (hi : i < entries.length) (hj : j < entries.length),
+    exactKeyMatch1094 entries[i] entries[j] = true → i = j
+
+-- ============================================================================
 -- 3. Constructive Mathematical Theorems
 -- ============================================================================
 
@@ -197,6 +261,132 @@ theorem edit_tracker_bounded_capacity_1082 (curLen maxEntries : Nat)
   unfold editTrackerPostInsertLen1082
   split <;> omega
 
+private theorem exactKeyMatch1094_iff (a b : CkptEntry1094) :
+    exactKeyMatch1094 a b = true ↔
+      (a.slotId = b.slotId ∧ a.prefixHash = b.prefixHash ∧ a.promptEndPos = b.promptEndPos) := by
+  unfold exactKeyMatch1094 gdnCkptIsExactKey1094Spec
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  constructor
+  · rintro ⟨⟨h1, h2⟩, h3⟩; exact ⟨h1, h2, h3⟩
+  · rintro ⟨h1, h2, h3⟩; exact ⟨⟨h1, h2⟩, h3⟩
+
+private theorem updatedEntry1094_keys (old inc : CkptEntry1094) (isExact : Bool) :
+    (updatedEntry1094 old inc isExact).slotId = inc.slotId ∧
+    (updatedEntry1094 old inc isExact).prefixHash = inc.prefixHash ∧
+    (updatedEntry1094 old inc isExact).promptEndPos = inc.promptEndPos :=
+  ⟨rfl, rfl, rfl⟩
+
+/-- Issue `#1094`: Exact-key selection priority — whenever an entry with the same
+    `(slotId, prefixHash, promptEndPos)` exists anywhere in `entries`, `selectOverwriteIdx1094`
+    ALWAYS selects an exact-key match and NEVER clobbers an earlier same-bucket entry. -/
+theorem gdn_ckpt_exact_key_priority_over_bucket_1094
+    (entries : List CkptEntry1094) (inc : CkptEntry1094)
+    (k : Nat) (hk : k < entries.length) (hMatch : exactKeyMatch1094 entries[k] inc = true) :
+    ∃ idx, selectOverwriteIdx1094 entries inc = some idx ∧
+      ∃ (hIdx : idx < entries.length), exactKeyMatch1094 entries[idx] inc = true := by
+  cases hFind : entries.findIdx? (fun e => exactKeyMatch1094 e inc) with
+  | none =>
+    have hFalse := List.findIdx?_eq_none_iff.mp hFind entries[k] (List.getElem_mem hk)
+    rw [hMatch] at hFalse
+    cases hFalse
+  | some idx =>
+    rcases List.findIdx?_eq_some_iff_getElem.mp hFind with ⟨hIdxLt, hIdxMatch, _⟩
+    refine ⟨idx, ?_, hIdxLt, hIdxMatch⟩
+    unfold selectOverwriteIdx1094
+    rw [hFind]
+
+private theorem keysUnique_set_inc_1094
+    (entries : List CkptEntry1094) (inc v : CkptEntry1094) (idx : Nat)
+    (hUniq : keysUnique1094 entries)
+    (hKeysV : v.slotId = inc.slotId ∧ v.prefixHash = inc.prefixHash ∧ v.promptEndPos = inc.promptEndPos)
+    (hNoOther : ∀ m (hm : m < entries.length), m ≠ idx → exactKeyMatch1094 entries[m] inc = false) :
+    keysUnique1094 (entries.set idx v) := by
+  intro i j hi hj hEq
+  rw [List.length_set] at hi hj
+  by_cases h1 : idx = i <;> by_cases h2 : idx = j
+  · omega
+  · have hNe : j ≠ idx := fun h => h2 h.symm
+    subst h1
+    rw [List.getElem_set_self, List.getElem_set_ne h2] at hEq
+    have hBad : exactKeyMatch1094 entries[j] inc = true := by
+      rw [exactKeyMatch1094_iff] at hEq ⊢
+      exact ⟨hEq.1.symm.trans hKeysV.1, hEq.2.1.symm.trans hKeysV.2.1, hEq.2.2.symm.trans hKeysV.2.2⟩
+    rw [hNoOther j hj hNe] at hBad
+    cases hBad
+  · have hNe : i ≠ idx := fun h => h1 h.symm
+    subst h2
+    rw [List.getElem_set_ne h1, List.getElem_set_self] at hEq
+    have hBad : exactKeyMatch1094 entries[i] inc = true := by
+      rw [exactKeyMatch1094_iff] at hEq ⊢
+      exact ⟨hEq.1.trans hKeysV.1, hEq.2.1.trans hKeysV.2.1, hEq.2.2.trans hKeysV.2.2⟩
+    rw [hNoOther i hi hNe] at hBad
+    cases hBad
+  · rw [List.getElem_set_ne h1, List.getElem_set_ne h2] at hEq
+    exact hUniq i j hi hj hEq
+
+/-- Issue `#1094`: Key uniqueness preservation — 2-pass `applySave1094` preserves uniqueness of
+    `(slotId, prefixHash, promptEndPos)` keys across every exact-match, bucket-overwrite, and
+    fresh-insert path. -/
+theorem gdn_ckpt_save_preserves_key_uniqueness_1094
+    (entries : List CkptEntry1094) (inc : CkptEntry1094)
+    (hUniq : keysUnique1094 entries) :
+    keysUnique1094 (applySave1094 entries inc) := by
+  unfold applySave1094
+  cases hExact : entries.findIdx? (fun e => exactKeyMatch1094 e inc) with
+  | some idx =>
+    rcases List.findIdx?_eq_some_iff_getElem.mp hExact with ⟨hIdxLt, hIdxMatch, _⟩
+    refine keysUnique_set_inc_1094 entries inc _ idx hUniq (updatedEntry1094_keys _ _ _) ?_
+    intro m hm hNe
+    cases hVal : exactKeyMatch1094 entries[m] inc with
+    | false => rfl
+    | true =>
+      have hSame : exactKeyMatch1094 entries[m] entries[idx] = true := by
+        rw [exactKeyMatch1094_iff] at hVal ⊢
+        have hIdxK := (exactKeyMatch1094_iff _ _).mp hIdxMatch
+        exact ⟨hVal.1.trans hIdxK.1.symm, hVal.2.1.trans hIdxK.2.1.symm, hVal.2.2.trans hIdxK.2.2.symm⟩
+      exact absurd (hUniq m idx hm hIdxLt hSame) hNe
+  | none =>
+    have hNoExact : ∀ m (hm : m < entries.length), exactKeyMatch1094 entries[m] inc = false :=
+      fun m hm => List.findIdx?_eq_none_iff.mp hExact entries[m] (List.getElem_mem hm)
+    cases hBuck : entries.findIdx? (fun e => bucketOverwriteMatch1094 e inc) with
+    | some idx =>
+      exact keysUnique_set_inc_1094 entries inc _ idx hUniq (updatedEntry1094_keys _ _ _)
+        (fun m hm _ => hNoExact m hm)
+    | none =>
+      intro i j hi hj hEq
+      rw [List.length_append, List.length_singleton] at hi hj
+      by_cases hiLt : i < entries.length <;> by_cases hjLt : j < entries.length
+      · rw [List.getElem_append_left hiLt, List.getElem_append_left hjLt] at hEq
+        exact hUniq i j hiLt hjLt hEq
+      · have hjEq : j = entries.length := by omega
+        subst hjEq
+        rw [List.getElem_append_left hiLt, List.getElem_append_right (Nat.le_refl _)] at hEq
+        simp only [Nat.sub_self, List.getElem_singleton] at hEq
+        rw [hNoExact i hiLt] at hEq
+        cases hEq
+      · have hiEq : i = entries.length := by omega
+        subst hiEq
+        rw [List.getElem_append_right (Nat.le_refl _), List.getElem_append_left hjLt] at hEq
+        simp only [Nat.sub_self, List.getElem_singleton] at hEq
+        have hBad : exactKeyMatch1094 entries[j] inc = true := by
+          rw [exactKeyMatch1094_iff] at hEq ⊢
+          exact ⟨hEq.1.symm, hEq.2.1.symm, hEq.2.2.symm⟩
+        rw [hNoExact j hjLt] at hBad
+        cases hBad
+      · omega
+
+/-- Issue `#1094`: Concrete order-invariance witness for both `A → B → B'` and `B → A → B'` —
+    in both save orders, `A` (pos `16448`, `TurnEnd`, bucket `32`) survives untouched and `B`
+    (pos `16384`, `FrontInteriorAnchor`, bucket `32 | HIGH_BIT`) merges with `B'` (`TurnEnd`,
+    bucket `32`) into a single `FrontInteriorAnchor` retaining its anchor bucket. -/
+theorem gdn_ckpt_order_invariance_witness_1094 :
+    let eA : CkptEntry1094 := ⟨0, 32, 1001, 16448, ckptRoleTurnEnd1082⟩
+    let eB : CkptEntry1094 := ⟨0, 1000032, 2002, 16384, ckptRoleFrontInteriorAnchor1082⟩
+    let eB' : CkptEntry1094 := ⟨0, 32, 2002, 16384, ckptRoleTurnEnd1082⟩
+    applySave1094 [eA, eB] eB' = [eA, eB] ∧
+    applySave1094 [eB, eA] eB' = [eB, eA] := by
+  decide
+
 -- ============================================================================
 -- 4. LowRustIR Expressions & Function Declarations
 -- ============================================================================
@@ -261,6 +451,16 @@ def irEditTrackerCanRecommend1082Expr : BoolExpr :=
     (.and (.lt (.var "reuse_len") (.var "target_ckpt"))
       (.lt (.var "target_ckpt") (.var "prompt_len")))
 
+def irGdnCkptIsExactKey1094Expr : BoolExpr :=
+  .and (.eq (.var "e_slot") (.var "inc_slot"))
+    (.and (.eq (.var "e_hash") (.var "inc_hash"))
+      (.eq (.var "e_pos") (.var "inc_pos")))
+
+def irGdnCkptShouldUpdateBucketOnExact1094Expr : BoolExpr :=
+  .not
+    (.and (.eq (.var "existing_role") (.lit ckptRoleFrontInteriorAnchor1082))
+      (.not (.eq (.var "incoming_role") (.lit ckptRoleFrontInteriorAnchor1082))))
+
 def frontAnchorEdit1082Fns : List FnDecl :=
   [ { name := "gdn_ckpt_should_clear_role_1082_ir"
       doc := "SSOT #1082 per-slot role clearing guard (TurnAnchor and FrontInteriorAnchor never clear each other)."
@@ -297,7 +497,17 @@ def frontAnchorEdit1082Fns : List FnDecl :=
       doc := "SSOT #1082 recommendation guard (hits >= 2 && reuse_len < target_ckpt < prompt_len)."
       params :=
         [ ("hits", .u64), ("target_ckpt", .u64), ("reuse_len", .u64), ("prompt_len", .u64) ]
-      body := .retBool irEditTrackerCanRecommend1082Expr } ]
+      body := .retBool irEditTrackerCanRecommend1082Expr }
+  , { name := "gdn_ckpt_is_exact_key_1094_ir"
+      doc := "SSOT #1094 Pass-1 exact-key predicate (slot_id, prefix_hash, prompt_end_pos) checked before any bucket overwrite."
+      params :=
+        [ ("e_slot", .u64), ("inc_slot", .u64), ("e_hash", .u64), ("inc_hash", .u64)
+        , ("e_pos", .u64), ("inc_pos", .u64) ]
+      body := .retBool irGdnCkptIsExactKey1094Expr }
+  , { name := "gdn_ckpt_should_update_bucket_on_exact_1094_ir"
+      doc := "SSOT #1094 bucket preservation guard keeping FrontInteriorAnchor high-bit bucket on exact-key TurnEnd merges."
+      params := [ ("existing_role", .u64), ("incoming_role", .u64) ]
+      body := .retBool irGdnCkptShouldUpdateBucketOnExact1094Expr } ]
 
 -- ============================================================================
 -- 5. Universal LowRustIR Equivalence Theorems
@@ -411,5 +621,32 @@ theorem ir_edit_tracker_exact_1082
     simp [evalU64, hL1]
   · unfold irEditTrackerCanRecommend1082Expr editTrackerCanRecommend1082Spec
     simp [evalBool, evalU64, hL2, Bool.and_assoc]
+
+/-- Universal LowRustIR equivalence for `#1094` exact-key & bucket-preservation guards. -/
+theorem ir_gdn_ckpt_exact_key_1094_exact
+    (eSlot incSlot eHash incHash ePos incPos existingRole incomingRole : Nat) :
+    let env : Env :=
+      { u64Val := fun s =>
+          match s with
+          | "e_slot" => eSlot
+          | "inc_slot" => incSlot
+          | "e_hash" => eHash
+          | "inc_hash" => incHash
+          | "e_pos" => ePos
+          | "inc_pos" => incPos
+          | "existing_role" => existingRole
+          | "incoming_role" => incomingRole
+          | _ => 0
+        boolVal := fun _ => false }
+    evalBool env irGdnCkptIsExactKey1094Expr =
+      gdnCkptIsExactKey1094Spec eSlot incSlot eHash incHash ePos incPos ∧
+    evalBool env irGdnCkptShouldUpdateBucketOnExact1094Expr =
+      gdnCkptShouldUpdateBucketOnExact1094Spec existingRole incomingRole := by
+  have hL2 : Nat.min u64MaxNat ckptRoleFrontInteriorAnchor1082 = ckptRoleFrontInteriorAnchor1082 := by decide
+  refine ⟨?_, ?_⟩
+  · unfold irGdnCkptIsExactKey1094Expr gdnCkptIsExactKey1094Spec
+    simp [evalBool, evalU64, Bool.and_assoc]
+  · unfold irGdnCkptShouldUpdateBucketOnExact1094Expr gdnCkptShouldUpdateBucketOnExact1094Spec
+    simp [evalBool, evalU64, hL2]
 
 end LeanSonic.Proofs.FrontAnchorEdit1082

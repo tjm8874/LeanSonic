@@ -1297,6 +1297,22 @@ pub const fn edit_tracker_can_recommend_1082_ir(hits: u64, target_ckpt: u64, reu
     (((2u64) <= (hits)) && (((reuse_len) < (target_ckpt)) && ((target_ckpt) < (prompt_len))))
 }
 
+/// SSOT #1094 Pass-1 exact-key predicate (slot_id, prefix_hash, prompt_end_pos) checked before any bucket overwrite.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn gdn_ckpt_is_exact_key_1094_ir(e_slot: u64, inc_slot: u64, e_hash: u64, inc_hash: u64, e_pos: u64, inc_pos: u64) -> bool {
+    (((e_slot) == (inc_slot)) && (((e_hash) == (inc_hash)) && ((e_pos) == (inc_pos))))
+}
+
+/// SSOT #1094 bucket preservation guard keeping FrontInteriorAnchor high-bit bucket on exact-key TurnEnd merges.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn gdn_ckpt_should_update_bucket_on_exact_1094_ir(existing_role: u64, incoming_role: u64) -> bool {
+    (!((((existing_role) == (2u64)) && ((incoming_role) != (2u64)))))
+}
+
 /// SSOT #1084 eligibility-before-longest IdleCached candidate comparator (strict first-slot tie-break).
 #[inline]
 #[rustfmt::skip]
