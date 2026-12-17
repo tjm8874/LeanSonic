@@ -10,3 +10,4 @@ import LeanSonic.Proofs.HadamardKvStickySlot.DiskEvictAndPrefixReuse
 import LeanSonic.Proofs.HadamardKvStickySlot.SingleFlightAligned1058
 import LeanSonic.Proofs.HadamardKvStickySlot.IdleCkptCostSelect1046
 import LeanSonic.Proofs.HadamardKvStickySlot.TwoStageSingleFlight1045
+import LeanSonic.Proofs.HadamardKvStickySlot.PreEvictZeroUlp1067

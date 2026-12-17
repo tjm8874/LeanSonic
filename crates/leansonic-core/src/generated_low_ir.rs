@@ -1217,6 +1217,14 @@ pub const fn should_keep_waiting_stage2_1045_ir(leader_cursor: u64, target_k2: u
     (stage2_armed && (prefix_exact_match && ((!(leader_cancelled)) && ((!(stage2_done)) && (((leader_gen) == (expected_gen)) && (((leader_cursor) < (target_k2)) && (((target_k2) < (leader_len)) && ((target_k2) < (follower_len)))))))))
 }
 
+/// Exact #1067 pre-eviction Auto-park filter: returns false iff held_len >= 64 && (!is_exact_fp32 || held_len % 64 != 0), proven unrestorable by #1032 for every future prompt.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn can_auto_park_zero_ulp_1067_ir(held_len: u64, is_exact_fp32: bool) -> bool {
+    (((held_len) < (64u64)) || (is_exact_fp32 && (((match (held_len).checked_rem(64u64) { Some(v) => v, None => 0u64 })) == (0u64))))
+}
+
 /// SSOT #1056 pool construction validator for ElasticSlotPool::new.
 #[inline]
 #[rustfmt::skip]

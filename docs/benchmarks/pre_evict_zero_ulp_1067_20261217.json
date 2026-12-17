@@ -1,0 +1,38 @@
+{
+  "issue": 1067,
+  "date": "2026-12-17",
+  "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+  "arch": "sm_120a",
+  "storage": "local ext4 NVMe",
+  "model": "Qwen4-35B-A3B Official NVFP4 (PresetB-Q6Q8, 40/40 VRAM)",
+  "kv_mode": "fp16",
+  "max_ctx": 66048,
+  "max_b": 18432,
+  "rounds": 12,
+  "gen_tokens": 32,
+  "zero_ulp_parity": true,
+  "memcheck_errors": 0,
+  "exhaustive_cpu_checked": 1383424,
+  "exhaustive_cpu_skipped": 1143296,
+  "exhaustive_cpu_false_skips": 0,
+  "lean_theorems_total": 6062,
+  "lean_modules": 85,
+  "workloads": [
+    {"name": "disk_write_only_65537_fp32", "a_ms": 3580.09, "b_ms": 2783.52, "pct": -22.25, "wins": "12/12", "reuse_a": 0, "reuse_b": 0, "auto_ev_a": 1, "auto_ev_b": 0, "vram_a_mib": 29507, "vram_b_mib": 29507},
+    {"name": "disk_natural_65537_fp32", "a_ms": 3666.20, "b_ms": 2879.68, "pct": -21.45, "wins": "12/12", "reuse_a": 0, "reuse_b": 0, "auto_ev_a": 1, "auto_ev_b": 0, "vram_a_mib": 29507, "vram_b_mib": 29507},
+    {"name": "disk_write_only_65536_int8", "a_ms": 3704.59, "b_ms": 2893.75, "pct": -21.89, "wins": "12/12", "reuse_a": 0, "reuse_b": 0, "auto_ev_a": 1, "auto_ev_b": 0, "vram_a_mib": 29507, "vram_b_mib": 29507},
+    {"name": "disk_natural_65536_int8", "a_ms": 3684.48, "b_ms": 2899.49, "pct": -21.31, "wins": "12/12", "reuse_a": 0, "reuse_b": 0, "auto_ev_a": 1, "auto_ev_b": 0, "vram_a_mib": 29507, "vram_b_mib": 29507},
+    {"name": "disk_valid_65536_fp32", "control": true, "a_ms": 1159.70, "b_ms": 1152.98, "pct": -0.58, "reuse_a": 65536, "reuse_b": 65536, "auto_ev_a": 1, "auto_ev_b": 1, "vram_a_mib": 29507, "vram_b_mib": 29507},
+    {"name": "ram_rej_65537_fp32", "a_ms": 3168.40, "b_ms": 2893.37, "pct": -8.68, "wins": "12/12", "auto_ev_a": 1, "auto_ev_b": 0, "vram_a_mib": 29507, "vram_b_mib": 29507},
+    {"name": "ram_rej_65536_int8", "a_ms": 3179.35, "b_ms": 2910.14, "pct": -8.47, "wins": "12/12", "auto_ev_a": 1, "auto_ev_b": 0, "vram_a_mib": 29507, "vram_b_mib": 29507},
+    {"name": "ram_valid_65536_fp32", "control": true, "a_ms": 3188.57, "b_ms": 3188.58, "pct": 0.00, "auto_ev_a": 1, "auto_ev_b": 1, "vram_a_mib": 29507, "vram_b_mib": 29507}
+  ],
+  "c4_foreground_3dec_1evict_65537": {
+    "p95_itl_a_ms": 7.10,
+    "p95_itl_b_ms": 7.09,
+    "p95_itl_pct": 0.0,
+    "dec_tps_a": 100.5,
+    "dec_tps_b": 432.3,
+    "dec_tps_pct": 330.2
+  }
+}
