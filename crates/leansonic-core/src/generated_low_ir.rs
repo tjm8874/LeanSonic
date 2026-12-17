@@ -1153,6 +1153,14 @@ pub const fn gdn_ckpt_should_mark_anchor_1023_ir(is_strict_live_continuation: bo
     (!(is_strict_live_continuation))
 }
 
+/// Exact #1057 anchor-preservation guard: demotes same-bucket distinct-pos retries after anchor restore so the pre-branch anchor is never clobbered.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn gdn_ckpt_should_mark_anchor_with_restore_1057_ir(base_is_anchor: bool, restored_from_ckpt: bool, restored_is_anchor: bool, restored_bucket: u64, restored_pos: u64, new_bucket: u64, new_pos: u64) -> bool {
+    (base_is_anchor && (!((restored_from_ckpt && (restored_is_anchor && (((new_bucket) == (restored_bucket)) && ((new_pos) != (restored_pos))))))))
+}
+
 /// Exact #1032 64-aligned in-prefill snapshot boundary K_64(N) = ((N - 32) / 64) * 64 for N >= 512 (0 otherwise).
 #[inline]
 #[rustfmt::skip]

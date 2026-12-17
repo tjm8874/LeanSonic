@@ -797,4 +797,116 @@ theorem ir_qwen4_prefix_zero_ulp_1032_exact
             · simp [hre0, hle, hlt32, hmb0, Bool.and_assoc]
     · simp
 
+-- ============================================================================
+-- Issue #1057: Preserve Restored Pre-Branch Anchor Across Same-Bucket Retries
+-- ============================================================================
+
+/-- Effective turn-anchor flag when saving a new checkpoint at `(newBucket, newPos)` on a slot
+    whose base `#1023` anchor flag is `baseIsAnchor` and which optionally restored a checkpoint
+    `(restoredFromCkpt, restoredIsAnchor, restoredBucket, restoredPos)` from `GdnPromptEndStore`
+    (`#1057`, clean-room audit triggered by Strata `#10029`, MIT License).
+
+    When a same-bucket retry (`newBucket == restoredBucket ∧ newPos != restoredPos`) restored an
+    active pre-branch turn anchor (`restoredFromCkpt && restoredIsAnchor`), save the retry as a
+    non-anchor (`false`) so `GdnPromptEndStore::save_for_slot_with_anchor` preserves the restored
+    pre-branch anchor intact across repeated retries. Advancing to a distinct bucket or cold starts
+    still promote cleanly to `true`. -/
+def shouldMarkPromptEndAnchorWithRestore1057
+    (baseIsAnchor restoredFromCkpt restoredIsAnchor : Bool)
+    (restoredBucket restoredPos newBucket newPos : Nat) : Bool :=
+  baseIsAnchor &&
+    !(restoredFromCkpt && restoredIsAnchor &&
+      (newBucket == restoredBucket) && !(newPos == restoredPos))
+
+/-- Theorem 1 (`#1057`): Any same-bucket retry at a distinct position (`newPos ≠ restoredPos`)
+    that restored an active pre-branch anchor (`is_anchor = true`) is saved as a non-anchor and
+    NEVER overwrites the restored pre-branch anchor in `GdnPromptEndStore`. -/
+theorem restored_anchor_preserved_same_bucket_retry_1057
+    (baseIsAnchor : Bool) (restoredBucket restoredPos newPos : Nat)
+    (hNe : newPos ≠ restoredPos) :
+    let eff :=
+      shouldMarkPromptEndAnchorWithRestore1057
+        baseIsAnchor true true restoredBucket restoredPos restoredBucket newPos
+    eff = false ∧
+    canOverwriteGdnCkpt1023 true true false true eff = false := by
+  have hBeqFalse : (newPos == restoredPos) = false := beq_false_of_ne hNe
+  cases baseIsAnchor <;>
+    simp [shouldMarkPromptEndAnchorWithRestore1057, canOverwriteGdnCkpt1023, hBeqFalse]
+
+/-- Theorem 2 (`#1057`): Advancing past the restored `512`-token bucket (`newBucket ≠ restoredBucket`)
+    promotes the new turn cleanly to `is_anchor = true` when `baseIsAnchor = true`. -/
+theorem new_bucket_advancement_promotes_anchor_1057
+    (restoredIsAnchor : Bool) (restoredBucket restoredPos newBucket newPos : Nat)
+    (hNe : newBucket ≠ restoredBucket) :
+    shouldMarkPromptEndAnchorWithRestore1057
+      true true restoredIsAnchor restoredBucket restoredPos newBucket newPos = true := by
+  have hBeqFalse : (newBucket == restoredBucket) = false := beq_false_of_ne hNe
+  cases restoredIsAnchor <;> simp [shouldMarkPromptEndAnchorWithRestore1057, hBeqFalse]
+
+/-- Theorem 3 (`#1057`): Cold starts (`restoredFromCkpt = false`) and exact-position re-saves
+    (`newPos = restoredPos`) preserve the base `#1023` anchor decision verbatim. -/
+theorem exact_pos_or_cold_preserves_base_anchor_1057
+    (baseIsAnchor restoredIsAnchor : Bool) (restoredBucket restoredPos newBucket newPos : Nat) :
+    shouldMarkPromptEndAnchorWithRestore1057
+      baseIsAnchor false restoredIsAnchor restoredBucket restoredPos newBucket newPos =
+        baseIsAnchor ∧
+    shouldMarkPromptEndAnchorWithRestore1057
+      baseIsAnchor true restoredIsAnchor restoredBucket restoredPos newBucket restoredPos =
+        baseIsAnchor := by
+  cases baseIsAnchor <;> cases restoredIsAnchor <;>
+    simp [shouldMarkPromptEndAnchorWithRestore1057]
+
+-- Layer 2 LowRustIR Declaration (`#1057`)
+def irGdnCkptShouldMarkAnchorWithRestore1057Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .and (.var "base_is_anchor")
+    (.not
+      (.and (.var "restored_from_ckpt")
+        (.and (.var "restored_is_anchor")
+          (.and (.eq (.var "new_bucket") (.var "restored_bucket"))
+            (.not (.eq (.var "new_pos") (.var "restored_pos")))))))
+
+def irGdnCkptShouldMarkAnchorWithRestore1057Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "gdn_ckpt_should_mark_anchor_with_restore_1057_ir"
+    doc := "Exact #1057 anchor-preservation guard: demotes same-bucket distinct-pos retries after anchor restore so the pre-branch anchor is never clobbered."
+    params :=
+      [ ("base_is_anchor", .bool), ("restored_from_ckpt", .bool), ("restored_is_anchor", .bool)
+      , ("restored_bucket", .u64), ("restored_pos", .u64)
+      , ("new_bucket", .u64), ("new_pos", .u64) ]
+    body := .retBool irGdnCkptShouldMarkAnchorWithRestore1057Expr }
+
+def gdnCkptAnchor1057Fns : List LeanSonic.Core.LowRustIR.FnDecl :=
+  [ irGdnCkptShouldMarkAnchorWithRestore1057Fn ]
+
+/-- Universal LowRustIR equivalence for `#1057` restored-anchor preservation guard. -/
+theorem ir_gdn_ckpt_anchor_1057_exact
+    (baseIsAnchor restoredFromCkpt restoredIsAnchor : Bool)
+    (restoredBucket restoredPos newBucket newPos : Nat) :
+    let env : LeanSonic.Core.LowRustIR.Env :=
+      { u64Val := fun s =>
+          match s with
+          | "restored_bucket" => restoredBucket | "restored_pos" => restoredPos
+          | "new_bucket" => newBucket | "new_pos" => newPos | _ => 0
+        boolVal := fun s =>
+          match s with
+          | "base_is_anchor" => baseIsAnchor
+          | "restored_from_ckpt" => restoredFromCkpt
+          | "restored_is_anchor" => restoredIsAnchor | _ => false }
+    LeanSonic.Core.LowRustIR.evalBool env irGdnCkptShouldMarkAnchorWithRestore1057Expr =
+      shouldMarkPromptEndAnchorWithRestore1057
+        baseIsAnchor restoredFromCkpt restoredIsAnchor
+        restoredBucket restoredPos newBucket newPos := by
+  by_cases hb : newBucket = restoredBucket
+  · by_cases hp : newPos = restoredPos
+    · simp [irGdnCkptShouldMarkAnchorWithRestore1057Expr,
+        shouldMarkPromptEndAnchorWithRestore1057,
+        LeanSonic.Core.LowRustIR.evalBool, LeanSonic.Core.LowRustIR.evalU64, hb, hp]
+    · simp [irGdnCkptShouldMarkAnchorWithRestore1057Expr,
+        shouldMarkPromptEndAnchorWithRestore1057,
+        LeanSonic.Core.LowRustIR.evalBool, LeanSonic.Core.LowRustIR.evalU64,
+        hb, hp, beq_false_of_ne hp]
+  · simp [irGdnCkptShouldMarkAnchorWithRestore1057Expr,
+      shouldMarkPromptEndAnchorWithRestore1057,
+      LeanSonic.Core.LowRustIR.evalBool, LeanSonic.Core.LowRustIR.evalU64,
+      hb, beq_false_of_ne hb]
+
 end LeanSonic.Proofs

@@ -1263,3 +1263,16 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   `union_mixed_complement_argmax_equiv_1033`, `union_mixed_premature_close_counterexample_1033`) in
   `spec/LeanSonic/Proofs/GrammarBitset.lean` were authored completely from scratch for LeanSonic;
   zero external code was copied.
+
+## Restored Pre-Branch Anchor Preservation Across Same-Bucket Retries (`#1057`)
+
+- **Clean-room inspiration:** *Strata* (`Niko1221/Strata`, PR `#10029`, `MIT License` — preserving a
+  restored checkpoint when a trailing effort/retry turn resumes at the checkpoint boundary). The
+  per-slot restored-checkpoint context (`slot_restored_ckpt_anchor` / `resolve_prompt_end_is_anchor`)
+  in `crates/leansonic-cli/src/serve_qwen4.rs`, `pending_aligned64_snap_pos` in
+  `crates/leansonic-core/src/qwen4_gpu/align64_snap_1032.rs`, and the formal Lean 4 specification,
+  proofs, and `LowRustIR` guard (`shouldMarkPromptEndAnchorWithRestore1057`,
+  `restored_anchor_preserved_same_bucket_retry_1057`, `new_bucket_advancement_promotes_anchor_1057`,
+  `exact_pos_or_cold_preserves_base_anchor_1057`, `gdn_ckpt_should_mark_anchor_with_restore_1057_ir`)
+  in `spec/LeanSonic/Proofs/HadamardKvStickySlot/DiskEvictAndPrefixReuse.lean` were authored
+  completely from scratch for LeanSonic; zero external code was copied.

@@ -8,7 +8,7 @@ LeanSonic は、NVIDIA Blackwell GPU（`sm_120a` / `sm_121a`）向けに構築�
 
 ## 最新 Blackwell 実測ベンチマーク（`v3.3.0`, `sm_120a`）
 
-`compute-sanitizer --padding 65536`（`0 errors`）・`5,706` 本の Lean 4 定理（`79` モジュール・`0 sorry`・独自公理 `0`・モジュラリティ警告 `0`・Critical Domain 定数/関数/ループ `100.0%`・分岐 `93.7%` Lean ガード / `98.2%` 検証済 / マジック `0`・忠実度変異 `50/50` 撃墜）・**`0-ULP` 貪欲/Top-K 一致**（`Solo == MTP == DFlash2 == C=1..32 pc=6 == DMTP == --engram-ssd == JSON Grammar`）および `RTX PRO 5000 72 GB` ＋ 実機 `RTX 5070 Ti 16 GB` 双方の同一実機直接対決レシート（**`Basalt v0.8.0 bb70ebecd4`** 対比 [`v3.3.0` 対決](./docs/benchmarks/rival_basalt_080_qwen4_20261216.md)、`2026-12-16`）で検証済みです。
+`compute-sanitizer --padding 65536`（`0 errors`）・`5,721` 本の Lean 4 定理（`79` モジュール・`0 sorry`・独自公理 `0`・モジュラリティ警告 `0`・Critical Domain 定数/関数/ループ `100.0%`・分岐 `93.7%` Lean ガード / `98.2%` 検証済 / マジック `0`・忠実度変異 `50/50` 撃墜）・**`0-ULP` 貪欲/Top-K 一致**（`Solo == MTP == DFlash2 == C=1..32 pc=6 == DMTP == --engram-ssd == JSON Grammar`）および `RTX PRO 5000 72 GB` ＋ 実機 `RTX 5070 Ti 16 GB` 双方の同一実機直接対決レシート（**`Basalt v0.8.0 bb70ebecd4`** 対比 [`v3.3.0` 対決](./docs/benchmarks/rival_basalt_080_qwen4_20261216.md)、`2026-12-16`）で検証済みです。
 *用語凡例：* **NVFP4**＝Blackwell 4-bit FP4 重み/KV · **DFlash2**＝5 層ブロック拡散投機ドラフター · **DMTP**＝`Qwen3.8` ブロック拡散ドラフター（追加頭 VRAM `0 B`） · **Engram SSD**＝`O_DIRECT`/`io_uring` NVMe 配置 · **0-ULP**＝単独デコードとのビット完全一致。
 
 ### 1. ワークステーション帯（`NVIDIA RTX PRO 5000 72 GB` / `32 GB` Blackwell）
@@ -22,7 +22,7 @@ LeanSonic は、NVIDIA Blackwell GPU（`sm_120a` / `sm_121a`）向けに構築�
 | **`Qwen3.8-Flash-Next` (`3.5 bpw`)** | **`40.0 GiB`** | `8,080 tok/s` | `161.5 tok/s` | `432` (`MTP`) · **`336.0`** (`#845` `DMTP` JSON `+18.3%`) | — | `256K+`（`NVFP4` KV） |
 
 - **公平比較注記（`2026-12-16`・`Qwen4-35B-A3B NVFP4` vs `Basalt v0.8.0 bb70ebecd4`）**:
-  - **LeanSonic 優位項目（`RTX PRO 5000 72 GB`）**: **`C=16/32` 並列 `DFlash2`（`pc=0` / `pc=6` 全 8 セル完全逆転勝利）**（`C=32 INT8` **`6,341` dec / `6,199` E2E** vs `5,266` [**`+17.7%` E2E / `+20.4%` dec**]、`C=32 NVFP4` **`6,245` dec / `6,105` E2E** vs `5,342` [**`+14.3%` E2E / `+16.9%` dec**]、`C=16` **`4,958`/`4,870` dec** [**`+4.3%`/`+1.3%` E2E**]）、**`C=1` Solo（全 6 セル勝利）**（`307.1 / 306.4 / 307.6` `NVFP4`・`306.5 / 304.9 / 306.2` `INT8` vs `275.5–275.9` / `271.5–272.0`、**`+11.2%〜+12.7%`**）、**Cold Prefill（`auto` 全 4 勝）**（`16K NVFP4` **`29,193`** [`+4.5%`]、`64K NVFP4` **`27,677`** [`+2.6%`]、`16K INT8` **`28,571`** [`+6.4%`]、`64K INT8` **`27,113`** [`+9.7%`・既定 `25,192` `+1.9%`]）、**構造化 JSON 文法制約（`#968`〜`#988`、`anyOf` `3.40×` `+240.4%`、`AnyJsonObj` `+61.7%`、追加 VRAM `0 B`）**、**有界 KV 統合（`#871`）/ VMM CoW（`#808`）/ 原版 `BF16` Engram SSD（`#838`）/ `Qwen3.8` DMTP（`#845`）**、および **`5,706` 本の Lean 4 定理（`79` モジュール・Critical Domain 定数/関数/ループ `100.0%`・分岐 `93.7%` ガード・モジュラリティ警告 `0`）**。
+  - **LeanSonic 優位項目（`RTX PRO 5000 72 GB`）**: **`C=16/32` 並列 `DFlash2`（`pc=0` / `pc=6` 全 8 セル完全逆転勝利）**（`C=32 INT8` **`6,341` dec / `6,199` E2E** vs `5,266` [**`+17.7%` E2E / `+20.4%` dec**]、`C=32 NVFP4` **`6,245` dec / `6,105` E2E** vs `5,342` [**`+14.3%` E2E / `+16.9%` dec**]、`C=16` **`4,958`/`4,870` dec** [**`+4.3%`/`+1.3%` E2E**]）、**`C=1` Solo（全 6 セル勝利）**（`307.1 / 306.4 / 307.6` `NVFP4`・`306.5 / 304.9 / 306.2` `INT8` vs `275.5–275.9` / `271.5–272.0`、**`+11.2%〜+12.7%`**）、**Cold Prefill（`auto` 全 4 勝）**（`16K NVFP4` **`29,193`** [`+4.5%`]、`64K NVFP4` **`27,677`** [`+2.6%`]、`16K INT8` **`28,571`** [`+6.4%`]、`64K INT8` **`27,113`** [`+9.7%`・既定 `25,192` `+1.9%`]）、**構造化 JSON 文法制約（`#968`〜`#988`、`anyOf` `3.40×` `+240.4%`、`AnyJsonObj` `+61.7%`、追加 VRAM `0 B`）**、**有界 KV 統合（`#871`）/ VMM CoW（`#808`）/ 原版 `BF16` Engram SSD（`#838`）/ `Qwen3.8` DMTP（`#845`）**、および **`5,721` 本の Lean 4 定理（`79` モジュール・Critical Domain 定数/関数/ループ `100.0%`・分岐 `93.7%` ガード・モジュラリティ警告 `0`）**。
   - **`Basalt v0.8.0` 優位項目**: 短文 `C=1` `DFlash2`（`struct` `1,073.2 INT8` / `1,051.1 NVFP4` vs `1,032.3` / `985.3`、`prose` `449.3` / `431.9`、`conv` `513.2` / `481.1`）、既定モード `16K/64K NVFP4` Prefill（`27,928` / `26,981` vs `26,923` / `25,609`）、および 16 GB 単発 Prefill（`21,813` eng / `18,809` wall）・Solo（`192〜197`）・`DFlash2`（`801.1` `struct`）。
 - **再現手順 ＆ 詳細レシート**: **[1 コマンド再現 (`tools/repro_headline.sh`)](./docs/benchmarks/README.md)** · [**直接対決 vs `Basalt v0.8.0`（`PRO 5000`＋`5070 Ti 16 GB`）**](./docs/benchmarks/rival_basalt_080_qwen4_20261216.md)（[比較図](./docs/benchmarks/rival_basalt_080_qwen4_20261216.ja.svg)）· [**`v3.2.0` SOL マップ**](./docs/benchmarks/qwen4_sol_map_v320_20261215.md) · [**`pc=6` `#770`**](./docs/benchmarks/multiseq_prefix_cache_pc6_20261214.md) · [**TC QSA `#870`**](./docs/benchmarks/nvfp4_tc_qsa_decode_870_20261214.md) · [**KV 統合 `#871`**](./docs/benchmarks/bounded_kv_merge_recall_871_20261214.md)。
 
@@ -49,7 +49,7 @@ LeanSonic は、NVIDIA Blackwell GPU（`sm_120a` / `sm_121a`）向けに構築�
 
 ## なぜ `LeanSonic` なのか？
 
-1. **Blackwell（`sm_120`）の「性能の崖」と潜在バグを Lean 4 で構造排除**: `64 KiB → 100 KiB` の離散 SMEM カーブアウト境界超過による L1 キャッシュ激減（`64 → 28 KiB`）、`union Smem` 生存期間エイリアス、レジスタスピル（`STACK > 0`）、`O_DIRECT` 境界超過、ループ層で増幅する `1-ULP` 誤差を **Lean 4 形式仕様（`spec/`・`5,706` 定理・`0 sorry`・独自公理 `0`）** で事前証明し、Rust / CUDA ヘッダを一方向生成します。
+1. **Blackwell（`sm_120`）の「性能の崖」と潜在バグを Lean 4 で構造排除**: `64 KiB → 100 KiB` の離散 SMEM カーブアウト境界超過による L1 キャッシュ激減（`64 → 28 KiB`）、`union Smem` 生存期間エイリアス、レジスタスピル（`STACK > 0`）、`O_DIRECT` 境界超過、ループ層で増幅する `1-ULP` 誤差を **Lean 4 形式仕様（`spec/`・`5,721` 定理・`0 sorry`・独自公理 `0`）** で事前証明し、Rust / CUDA ヘッダを一方向生成します。
 2. **人間レビュー不要の自律改善ループ（Immutable Trust Core）**: 凍結信頼コア（`Gate 0`: `Axioms.lean`・`ci/`・`.github/`・`CODEOWNERS`）を物理分離し、AI エージェントによるテスト改ざん（Reward Hacking）やモデル間干渉（`ChangeImpactAndNonInterference.lean`）を機械的にブロックしたまま **`Issue → PR → 5 段階ゲート → マージ → Release`** を自律運用します。
 3. **サードパーティ依存ゼロの純 Rust 構成**: `leansonic-core`・`leansonic-tuner`・`leansonic-cli` はすべて Rust 標準ライブラリのみで実装されており、高速ビルドとゼロオーバーヘッド NVTX v3 計装（`--features nvtx`）を備えます。
 
@@ -143,7 +143,7 @@ VRAM 容量別の推奨構成・テキスト専用軽量パック作成（`pytho
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ 第1層: Lean 4 形式仕様・不変条件証明・定数コード生成 (`spec/`)               │
-│  • 79 モジュール計 5,706 定理（`0 sorry`・独自公理 `0`）                     │
+│  • 79 モジュール計 5,721 定理（`0 sorry`・独自公理 `0`）                     │
 │  • SM120 Carveout・BasinKV・StateTier・O_DIRECT 整列・`0-ULP` 非干渉証明     │
 │  • `lake exe leansonic-gen ..` により `generated_*.rs`・`.cuh`・設計書を生成 │
 └──────────────────────────────────────┬───────────────────────────────────────┘

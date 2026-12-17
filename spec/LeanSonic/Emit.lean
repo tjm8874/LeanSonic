@@ -1229,6 +1229,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.DiskRestoreSplitEquiv.nvmePrefixCache1051Fns ++
         LeanSonic.Proofs.servingCachedTokens1031Fns ++
         LeanSonic.Proofs.gdnCkptAnchor1023Fns ++
+        LeanSonic.Proofs.gdnCkptAnchor1057Fns ++
         LeanSonic.Proofs.qwen4PrefixZeroUlp1032Fns ++
         LeanSonic.Proofs.PtxKernelSafety.launchContract1029Fns ++
         LeanSonic.Proofs.engramSsdLowRustIrR2Fns ++
