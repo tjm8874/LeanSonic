@@ -217,6 +217,12 @@ struct Q4Kernels {
     front_short: VerifiedCuFunction,
     front_gdn: VerifiedCuFunction,
     moe_combine: VerifiedCuFunction,
+    share_b1: VerifiedCuFunction,
+    share_one: VerifiedCuFunction,
+    share_unpack: VerifiedCuFunction,
+    share_many: VerifiedCuFunction,
+    share_input: VerifiedCuFunction,
+    share_output: VerifiedCuFunction,
     moe_up_early: VerifiedCuFunction,
     moe_down_only: VerifiedCuFunction,
     pf_moe_nvfp4_up_grouped: VerifiedCuFunction,
@@ -485,6 +491,12 @@ impl Q4Kernels {
             front_short: load("q4_front_short")?,
             front_gdn: load("q4_front_gdn")?,
             moe_combine: load("q4_moe_combine")?,
+            share_b1: load("q4_share_b1")?,
+            share_one: load("q4_share_one")?,
+            share_unpack: load("q4_share_unpack")?,
+            share_many: load("q4_share_many")?,
+            share_input: load("q4_share_input")?,
+            share_output: load("q4_share_output")?,
             moe_up_early: load("q4_moe_up_early")?,
             moe_down_only: load("q4_moe_down_only")?,
             pf_moe_nvfp4_up_grouped: {
@@ -1316,6 +1328,8 @@ pub struct Qwen4GpuEngine {
     pub pctree: weaver_tree::PcTreeConfig,
     pub taps_budget_max: Option<usize>,
     pub tree_spec_tau: Option<f32>,
+    adaptive_q6: bool,
+    online_spec: Option<mtp::OnlineSpec>,
     pub spec_windows: usize,
     pub mtp_tree_fires: usize,
     pub mtp_tree_rescues: usize,
@@ -1424,6 +1438,9 @@ impl Qwen4GpuEngine {
         self.logits_dirty_forbid.set(false);
         self.logits_dirty_allow_bitset.set(false);
         self.has_multilingual_tok.set(false);
+        if let Some(ctrl) = self.online_spec.as_mut() {
+            ctrl.reset();
+        }
         self.spec_windows = 0;
         self.has_decode_tokens = false;
         if self
@@ -2525,126 +2542,6 @@ impl Qwen4GpuEngine {
                 self.fns.bf16_gemv,
                 (rows as u32).div_ceil(8),
                 1,
-                256,
-                &mut args,
-            )
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn gemv_bq_launch(
-        &self,
-        bq: &dense_quant::BlockQuantGpu,
-        x_f32: CUdeviceptr,
-        xq_pre: CUdeviceptr,
-        xsc_pre: CUdeviceptr,
-        y: CUdeviceptr,
-        rows: i32,
-        cols: i32,
-        b: i32,
-        post_op: i32,
-    ) -> Result<(), String> {
-        let mut wm = bq.main.ptr;
-        let mut wa = bq.aux.as_ref().map_or(0, |buf| buf.ptr);
-        let mut ws = bq.scales_f16.ptr;
-        let mut xf = x_f32;
-        let mut xq = xq_pre;
-        let mut xs = xsc_pre;
-        let mut yo = y;
-        let mut r = rows;
-        let mut c = cols;
-        let mut bb = b;
-        let mut fmt = bq.fmt.as_kernel_fmt().unwrap_or(0);
-        check_gemv_bq_prequant_invariant(b, fmt, xq_pre, xsc_pre)?;
-        let mut po = post_op;
-        let mut args: [*mut c_void; 12] = [
-            (&mut wm as *mut CUdeviceptr).cast(),
-            (&mut wa as *mut CUdeviceptr).cast(),
-            (&mut ws as *mut CUdeviceptr).cast(),
-            (&mut xf as *mut CUdeviceptr).cast(),
-            (&mut xq as *mut CUdeviceptr).cast(),
-            (&mut xs as *mut CUdeviceptr).cast(),
-            (&mut yo as *mut CUdeviceptr).cast(),
-            (&mut r as *mut i32).cast(),
-            (&mut c as *mut i32).cast(),
-            (&mut bb as *mut i32).cast(),
-            (&mut fmt as *mut i32).cast(),
-            (&mut po as *mut i32).cast(),
-        ];
-        let pf64_ctas = (rows as u32 / 64).saturating_mul((b as u32).div_ceil(128));
-        if b >= 96
-            && pf64_ctas >= 32
-            && fmt != 3
-            && xq_pre != 0
-            && post_op == 0
-            && (rows & 63) == 0
-            && (cols & 127) == 0
-        {
-            let mut yf = y;
-            let mut yb_null: CUdeviceptr = 0;
-            let mut mv = b;
-            let mut nv = rows;
-            let mut kv = cols;
-            let mut fv = fmt;
-            let mut po_i = post_op;
-            let mut tc_args: [*mut c_void; 12] = [
-                (&mut wm as *mut CUdeviceptr).cast(),
-                (&mut wa as *mut CUdeviceptr).cast(),
-                (&mut ws as *mut CUdeviceptr).cast(),
-                (&mut xq as *mut CUdeviceptr).cast(),
-                (&mut xs as *mut CUdeviceptr).cast(),
-                (&mut yf as *mut CUdeviceptr).cast(),
-                (&mut yb_null as *mut CUdeviceptr).cast(),
-                (&mut mv as *mut i32).cast(),
-                (&mut nv as *mut i32).cast(),
-                (&mut kv as *mut i32).cast(),
-                (&mut fv as *mut i32).cast(),
-                (&mut po_i as *mut i32).cast(),
-            ];
-            return self.launch_pdl(
-                self.fns.pf_bq_gemm_tc_64x128,
-                (rows as u32) / 64,
-                (b as u32).div_ceil(128),
-                256,
-                &mut tc_args,
-            );
-        }
-        if (b >= 6 || (b >= 2 && (cols >= 4096 || rows >= 2048)))
-            && fmt != 3
-            && xq_pre != 0
-            && (rows & 7) == 0
-            && (cols & 127) == 0
-        {
-            return self.launch_pdl(
-                self.fns.vf_bq_gemm_tc_m16,
-                (rows as u32) / 8,
-                (b as u32).div_ceil(16),
-                128,
-                &mut args,
-            );
-        }
-        let gy = (b as u32).div_ceil(8);
-        if rows <= 640 && cols >= 2048 {
-            self.launch_pdl(
-                self.fns.bq_gemv_small_b8,
-                (rows as u32).div_ceil(2),
-                gy,
-                256,
-                &mut args,
-            )
-        } else if rows <= 4096 && cols <= 4096 {
-            self.launch_pdl(
-                self.fns.bq_gemv_1r_b8,
-                (rows as u32).div_ceil(8),
-                gy,
-                256,
-                &mut args,
-            )
-        } else {
-            self.launch_pdl(
-                self.fns.bq_gemv_b8,
-                (rows as u32).div_ceil(16),
-                gy,
                 256,
                 &mut args,
             )

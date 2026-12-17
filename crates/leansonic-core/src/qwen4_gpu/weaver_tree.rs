@@ -570,7 +570,7 @@ impl WeaverTreePlan {
     /// Packs ancestor chains (`anc_lo`/`anc_hi`) and `s_fork[0..3]` register save/load nibbles
     /// for a validated rollback-free topological tree (`parent[0] = -1`, `0 <= parent[t] < t`,
     /// `main_leaf == tokens.len() - 1`).
-    fn pack_plan(
+    pub(super) fn pack_plan(
         tokens: Vec<u32>,
         parent: [i32; Q4_VERIFY_MAX_B],
         depth: [usize; Q4_VERIFY_MAX_B],

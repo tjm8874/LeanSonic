@@ -378,4 +378,53 @@ theorem q4_qsa_2q_sparse_union_bounds (len0 len1 u1_uniq i pref i_lb : Nat)
     len0 + u1_uniq ≤ 1026 ∧ i + pref < 1026 ∧ (pref < u1_uniq → i_lb + pref < 1026) := by
   omega
 
+namespace SharedQ6
+
+-- Units are bytes. A tile covers 8 rows of 128 weights.
+def legacy (tiles : Nat) := 8 * tiles * (64 + 32 + 2)
+def packed (tiles : Nat) := tiles * 768 + tiles * 16
+
+theorem sameBytes (tiles : Nat) : legacy tiles = packed tiles := by
+  unfold legacy packed
+  omega
+
+-- 256-byte aligned starts require no gaps on the selected shapes.
+theorem aligned (m : Nat) : packed (16*m) % 256 = 0 := by
+  unfold packed
+  omega
+
+def inputTiles := (40*8192 + 30*4096 + 20*512 + 10*640) / 8 * 16
+def outputTiles := 40*2048/8*32
+
+theorem counts : packed inputTiles = 732569600 ∧ packed outputTiles = 256901120 ∧
+    packed (inputTiles + outputTiles) = 989470720 ∧
+    legacy (inputTiles + outputTiles) = 989470720 := by decide
+
+
+-- One warp loads a full tile, then stores 32 words for each of the 8 rows.
+-- Every original column is reconstructed from its source sublane and store index.
+theorem store (k : Nat) (hk : k < 128) :
+    k / 4 % 4 < 4 ∧ k / 16 < 8 ∧
+    k / 4 % 4 + 4 * (k / 16) = k / 4 ∧
+    (k / 4 % 4 + 4 * (k / 16)) * 4 + k % 4 = k := by omega
+
+theorem tileIndex (rowTile colBlock : Nat) (hb : colBlock < 16) :
+    (rowTile*16 + colBlock) / 16 = rowTile ∧
+    (rowTile*16 + colBlock) % 16 = colBlock := by omega
+
+
+-- QSA with the indexer. Ten 9856 x 2048 FP8 projection matrices,
+-- one FP16 scale per 128 output weights, rounded in 2 MiB units.
+def blockBytes := 2 * 1024 * 1024
+def slots (n : Nat) := (n + blockBytes - 1) / blockBytes
+def fp8Inputs := 10 * (8192+512+512+640) * 2048
+def fp8OutputScales := 10 * 2048 * (4096 / 128) * 2
+theorem fit : slots fp8Inputs = 97 ∧
+    fp8OutputScales = 1310720 ∧
+    slots (fp8Inputs + fp8OutputScales) = 97 ∧
+    97 * blockBytes - (fp8Inputs + fp8OutputScales) = 262144 := by decide
+end SharedQ6
+
+
+
 end LeanSonic.Proofs.Qwen4Dflash2Qsa

@@ -517,11 +517,12 @@ extern "C" __global__ void q4_moe_combine(const float* __restrict__ shared,
 // B=8 verify: sort the 64 (token, top-k rank) slots by expert, breaking ties by slot.
 // Pair adjacent occurrences of each expert. Bits 0..7 hold the expert, 8..15 the
 // original slot, and 16..23 its partner (64 for an unpaired occurrence).
-extern "C" __global__ void q4_reuse_plan(const int* ids, int* plan) {
+extern "C" __global__ void q4_reuse_plan(const int* ids, int* plan, int live) {
     __shared__ int keys[64];
     q4_pdl_wait();
     const int i = threadIdx.x;
-    const int e = ids[i];
+    // Keep all 64 lanes through the barrier. Inactive keys sort after expert 255.
+    const int e = i < live ? ids[i] : 256;
     keys[i] = e;
     __syncthreads();
     int rank = 0, before = 0, prev = -1, next = 64;
@@ -536,7 +537,7 @@ extern "C" __global__ void q4_reuse_plan(const int* ids, int* plan) {
         if (other == e && j > i) next = min(next, j);
     }
     const int mate = (before & 1) ? prev : next;
-    plan[rank + before] = e | (i << 8) | (mate << 16);
+    if (i < live) plan[rank + before] = e | (i << 8) | (mate << 16);
     q4_pdl_trigger();
 }
 

@@ -199,6 +199,10 @@ impl Qwen4GpuEngine {
                     (&mut fmt as *mut i32).cast(),
                     (&mut po as *mut i32).cast(),
                 ];
+                if bq.shared_q6 {
+                    return self
+                        .launch_shared_q6(stream, x, xq, xs, rows, cols, 1, post_op, &mut args);
+                }
                 if rows <= 640 && cols >= 2048 {
                     self.launch_pdl_on_stream(
                         stream,
@@ -1405,6 +1409,36 @@ impl Qwen4GpuEngine {
         let gx = (plan & 0xFFFF) as u32;
         let bx = ((plan >> 16) & 0xFFFF) as u32;
         let kid = (plan >> 32) & 0xFF;
+        if t0.0.shared_q6
+            || t1.0.shared_q6
+            || t2.is_some_and(|a| a.0.shared_q6)
+            || t3.is_some_and(|a| a.0.shared_q6)
+        {
+            if !t0.0.shared_q6
+                || !t1.0.shared_q6
+                || t2.is_some_and(|a| !a.0.shared_q6)
+                || t3.is_some_and(|a| !a.0.shared_q6)
+                || cols != 2048
+                || !tot_rows.is_multiple_of(32)
+            {
+                return Err("mixed shared Q6 group".into());
+            }
+            if b == 1 && xq_pre == 0 {
+                return self.launch_pdl(self.fns.share_b1, tot_rows / 32, 1, 128, &mut args);
+            }
+            if b > 8 {
+                for (a, y, n) in [Some(t0), Some(t1), t2, t3].into_iter().flatten() {
+                    self.gemv_bq_launch(a, x_f32, xq_pre, xsc_pre, y, n, cols, b, 0)?;
+                }
+                return Ok(());
+            }
+            if xq_pre == 0 {
+                (xq, xs) = self.share_quant_one(self.ctx.compute_stream, x_f32, cols, b)?;
+                args[21] = (&mut xq as *mut CUdeviceptr).cast();
+                args[22] = (&mut xs as *mut CUdeviceptr).cast();
+            }
+            return self.launch_pdl(self.fns.share_input, tot_rows / 32, 1, 128, &mut args);
+        }
         match kid {
             1 => return self.launch_pdl(self.fns.bq_gemv_multi4_b1, gx, 1, bx, &mut args),
             2 => {
@@ -1452,5 +1486,225 @@ impl Qwen4GpuEngine {
             256,
             &mut args,
         )
+    }
+}
+
+impl Qwen4GpuEngine {
+    pub(super) fn validate_decode_slots(&self, n_slots: usize) -> Result<(), String> {
+        if self.adaptive_q6 && n_slots > 1 {
+            return Err("adaptive Q6 supports one decode slot".into());
+        }
+        if !(1..=32).contains(&n_slots) {
+            return Err(format!("Qwen4 init_slots supports 1..=32, got {n_slots}"));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_shared_q6(
+        &self,
+        stream: crate::cuda_ffi::CUstream,
+        x_f32: CUdeviceptr,
+        mut xq: CUdeviceptr,
+        mut xs: CUdeviceptr,
+        rows: i32,
+        cols: i32,
+        b: i32,
+        post_op: i32,
+        args: &mut [*mut c_void; 12],
+    ) -> Result<(), String> {
+        if xq == 0 {
+            (xq, xs) = self.share_quant_one(stream, x_f32, cols, b)?;
+        }
+        args[4] = (&mut xq as *mut CUdeviceptr).cast();
+        args[5] = (&mut xs as *mut CUdeviceptr).cast();
+        let gy = (b as u32).div_ceil(8);
+        if cols == 2048 && post_op == 0 && rows % 32 == 0 {
+            return self.launch_pdl_on_stream(
+                stream,
+                self.fns.share_one,
+                rows as u32 / 32,
+                gy,
+                128,
+                args,
+            );
+        }
+        if cols == 4096 && rows == 2048 {
+            return self.launch_pdl_on_stream(
+                stream,
+                if gy == 1 {
+                    self.fns.share_output
+                } else {
+                    self.fns.share_many
+                },
+                256,
+                gy,
+                256,
+                args,
+            );
+        }
+        Err("unsupported shared Q6 shape".into())
+    }
+
+    fn share_quant_one(
+        &self,
+        stream: crate::cuda_ffi::CUstream,
+        mut x: CUdeviceptr,
+        mut cols: i32,
+        b: i32,
+    ) -> Result<(CUdeviceptr, CUdeviceptr), String> {
+        if b != 1 || x == 0 || !matches!(cols, 2048 | 4096) {
+            return Err("unsupported shared Q6 activation".into());
+        }
+        let mut q = self.d_flist_xq.ptr;
+        let mut s = self.d_flist_xsc.ptr;
+        let mut args: [*mut c_void; 4] = [
+            (&mut x as *mut CUdeviceptr).cast(),
+            (&mut q as *mut CUdeviceptr).cast(),
+            (&mut s as *mut CUdeviceptr).cast(),
+            (&mut cols as *mut i32).cast(),
+        ];
+        self.launch_pdl_on_stream(
+            stream,
+            self.fns.bq_i8_quant_act_w8,
+            cols as u32 / 1024,
+            1,
+            256,
+            &mut args,
+        )?;
+        Ok((q, s))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn gemv_bq_launch(
+        &self,
+        bq: &dense_quant::BlockQuantGpu,
+        x_f32: CUdeviceptr,
+        xq_pre: CUdeviceptr,
+        xsc_pre: CUdeviceptr,
+        y: CUdeviceptr,
+        rows: i32,
+        cols: i32,
+        b: i32,
+        post_op: i32,
+    ) -> Result<(), String> {
+        let mut wm = bq.main.ptr;
+        let mut wa = bq.aux.as_ref().map_or(0, |buf| buf.ptr);
+        let mut ws = bq.scales_f16.ptr;
+        let mut xf = x_f32;
+        let mut xq = xq_pre;
+        let mut xs = xsc_pre;
+        let mut yo = y;
+        let mut r = rows;
+        let mut c = cols;
+        let mut bb = b;
+        let mut fmt = bq.fmt.as_kernel_fmt().unwrap_or(0);
+        check_gemv_bq_prequant_invariant(b, fmt, xq_pre, xsc_pre)?;
+        let mut po = post_op;
+        let mut args: [*mut c_void; 12] = [
+            (&mut wm as *mut CUdeviceptr).cast(),
+            (&mut wa as *mut CUdeviceptr).cast(),
+            (&mut ws as *mut CUdeviceptr).cast(),
+            (&mut xf as *mut CUdeviceptr).cast(),
+            (&mut xq as *mut CUdeviceptr).cast(),
+            (&mut xs as *mut CUdeviceptr).cast(),
+            (&mut yo as *mut CUdeviceptr).cast(),
+            (&mut r as *mut i32).cast(),
+            (&mut c as *mut i32).cast(),
+            (&mut bb as *mut i32).cast(),
+            (&mut fmt as *mut i32).cast(),
+            (&mut po as *mut i32).cast(),
+        ];
+        if bq.shared_q6 {
+            return self.launch_shared_q6(
+                self.ctx.compute_stream,
+                x_f32,
+                xq,
+                xs,
+                rows,
+                cols,
+                b,
+                post_op,
+                &mut args,
+            );
+        }
+        let pf64_ctas = (rows as u32 / 64).saturating_mul((b as u32).div_ceil(128));
+        if b >= 96
+            && pf64_ctas >= 32
+            && fmt != 3
+            && xq_pre != 0
+            && post_op == 0
+            && (rows & 63) == 0
+            && (cols & 127) == 0
+        {
+            let mut yf = y;
+            let mut yb_null: CUdeviceptr = 0;
+            let mut mv = b;
+            let mut nv = rows;
+            let mut kv = cols;
+            let mut fv = fmt;
+            let mut po_i = post_op;
+            let mut tc_args: [*mut c_void; 12] = [
+                (&mut wm as *mut CUdeviceptr).cast(),
+                (&mut wa as *mut CUdeviceptr).cast(),
+                (&mut ws as *mut CUdeviceptr).cast(),
+                (&mut xq as *mut CUdeviceptr).cast(),
+                (&mut xs as *mut CUdeviceptr).cast(),
+                (&mut yf as *mut CUdeviceptr).cast(),
+                (&mut yb_null as *mut CUdeviceptr).cast(),
+                (&mut mv as *mut i32).cast(),
+                (&mut nv as *mut i32).cast(),
+                (&mut kv as *mut i32).cast(),
+                (&mut fv as *mut i32).cast(),
+                (&mut po_i as *mut i32).cast(),
+            ];
+            return self.launch_pdl(
+                self.fns.pf_bq_gemm_tc_64x128,
+                (rows as u32) / 64,
+                (b as u32).div_ceil(128),
+                256,
+                &mut tc_args,
+            );
+        }
+        if (b >= 6 || (b >= 2 && (cols >= 4096 || rows >= 2048)))
+            && fmt != 3
+            && xq_pre != 0
+            && (rows & 7) == 0
+            && (cols & 127) == 0
+        {
+            return self.launch_pdl(
+                self.fns.vf_bq_gemm_tc_m16,
+                (rows as u32) / 8,
+                (b as u32).div_ceil(16),
+                128,
+                &mut args,
+            );
+        }
+        let gy = (b as u32).div_ceil(8);
+        if rows <= 640 && cols >= 2048 {
+            self.launch_pdl(
+                self.fns.bq_gemv_small_b8,
+                (rows as u32).div_ceil(2),
+                gy,
+                256,
+                &mut args,
+            )
+        } else if rows <= 4096 && cols <= 4096 {
+            self.launch_pdl(
+                self.fns.bq_gemv_1r_b8,
+                (rows as u32).div_ceil(8),
+                gy,
+                256,
+                &mut args,
+            )
+        } else {
+            self.launch_pdl(
+                self.fns.bq_gemv_b8,
+                (rows as u32).div_ceil(16),
+                gy,
+                256,
+                &mut args,
+            )
+        }
     }
 }
