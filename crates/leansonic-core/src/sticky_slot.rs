@@ -2964,6 +2964,15 @@ impl GdnPromptEndStore {
         removed
     }
 
+    /// Issue `#1064`: Returns the `prompt_end_pos` of an existing live `is_anchor` checkpoint
+    /// stored on `(slot_id, turn_bucket)`, if any.
+    pub fn existing_bucket_anchor_pos(&self, slot_id: usize, turn_bucket: usize) -> Option<usize> {
+        self.entries
+            .iter()
+            .find(|e| e.slot_id == slot_id && e.turn_bucket == turn_bucket && e.is_anchor)
+            .map(|e| e.prompt_end_pos)
+    }
+
     /// Saves a pre-packed slot-bound prompt-end checkpoint with bucket-overwrite and bounded
     /// LRU eviction (`entries.len() <= max_entries`, `#668` Track 3).
     /// Backward-compatible wrapper calling [`Self::save_for_slot_with_anchor`] with `is_anchor = false`.

@@ -400,10 +400,11 @@ impl Q4SlotCacheManager {
         }
     }
 
-    /// Issue `#1057`: Resolves the effective `is_anchor` flag for saving a checkpoint at
-    /// `(new_pos, new_bucket)` via Lean 4 `LowRustIR` (`gdn_ckpt_should_mark_anchor_with_restore_1057_ir`),
-    /// preserving a restored pre-branch anchor across same-bucket retries while still promoting
-    /// cleanly when advancing to a new `512`-token bucket.
+    /// Issue `#1057` + `#1064`: Resolves the effective `is_anchor` flag for saving a checkpoint at
+    /// `(new_pos, new_bucket)` via Lean 4 `LowRustIR` (`gdn_ckpt_should_mark_anchor_with_bucket_1064_ir`),
+    /// preserving any active pre-branch anchor in `(slot, new_bucket)` even when the current turn
+    /// resumed from a non-anchor intermediate checkpoint, while still promoting cleanly when
+    /// advancing to a new `512`-token bucket.
     #[inline]
     fn resolve_prompt_end_is_anchor(&self, slot: usize, new_pos: usize, new_bucket: usize) -> bool {
         let base_is_anchor = self
@@ -416,12 +417,19 @@ impl Q4SlotCacheManager {
                 Some((pos, bucket, is_anchor)) => (true, pos as u64, bucket as u64, is_anchor),
                 None => (false, 0, 0, false),
             };
-        leansonic_core::generated_low_ir::gdn_ckpt_should_mark_anchor_with_restore_1057_ir(
+        let (has_existing_bucket_anchor, existing_bucket_anchor_pos) =
+            match self.gdn_store.existing_bucket_anchor_pos(slot, new_bucket) {
+                Some(pos) => (true, pos as u64),
+                None => (false, 0),
+            };
+        leansonic_core::generated_low_ir::gdn_ckpt_should_mark_anchor_with_bucket_1064_ir(
             base_is_anchor,
             restored_from_ckpt,
             restored_is_anchor,
+            has_existing_bucket_anchor,
             restored_bucket,
             restored_pos,
+            existing_bucket_anchor_pos,
             new_bucket as u64,
             new_pos as u64,
         )
@@ -7512,6 +7520,208 @@ mod qwen4_668_tests {
         assert!(
             anchor_4,
             "advancing to a new 512-token bucket must promote cleanly to is_anchor=true"
+        );
+    }
+
+    /// Issue `#1064` (Drift-Audit follow-up to `#1057`):
+    /// Exact 4-turn reproduction where Turn 3 restores the non-anchor intermediate checkpoint
+    /// (`17,088`, bucket 33) and saves `17,152` (still bucket 33). The pre-branch anchor at
+    /// `16,960` MUST survive so Turn 4 restores `16,960`, and advancing to bucket 34 (`17,408`)
+    /// MUST switch cleanly to the new anchor.
+    #[test]
+    fn red_green_1057_1064_intermediate_non_anchor_restore_preserves_bucket_anchor() {
+        use leansonic_core::generated_low_ir::{
+            can_reuse_qwen4_prefix_zero_ulp_1032_ir, qwen4_aligned_snap_pos_1032_ir,
+        };
+        use leansonic_core::sticky_slot::{prefix_token_hash, GdnRestQuantMode};
+
+        let mut mgr = Q4SlotCacheManager::new(2, 0, false, "nvfp4");
+        let max_b: u64 = 512;
+
+        // Turn 1: 17,000 tokens -> saves K_64 = 16,960 (bucket 33, is_anchor = true).
+        let turn1: Vec<u32> = (1..=17_000u32).collect();
+        let k64_1 = qwen4_aligned_snap_pos_1032_ir(turn1.len() as u64) as usize;
+        assert_eq!(k64_1, 16_960);
+        let acq1 = mgr.slots.acquire(&turn1).expect("slot 0");
+        let slot = acq1.slot_id;
+        mgr.record_slot_anchor_on_acquire(slot, false, None);
+        let anchor_1 = mgr.resolve_prompt_end_is_anchor(slot, k64_1, k64_1 / 512);
+        assert!(anchor_1, "Turn 1 cold start must mark 16,960 as anchor");
+        mgr.gdn_store.save_for_slot_with_anchor(
+            slot,
+            k64_1 / 512,
+            prefix_token_hash(&turn1[..k64_1]),
+            k64_1,
+            GdnRestQuantMode::ExactFp32,
+            vec![1u8; 16],
+            vec![1.0f32; 4],
+            1,
+            4,
+            Vec::new(),
+            anchor_1,
+        );
+        mgr.clear_slot_anchor_after_save(slot);
+        let mut hist1 = turn1.clone();
+        hist1.extend(500_000..500_020u32);
+        mgr.slots.release_cached(slot, hist1);
+
+        // Turn 2: 17,152 tokens sharing 16,960 -> restores 16,960 (anchor=true),
+        // saves 17,088 (bucket 33, anchor=false).
+        let mut turn2 = turn1[..16_960].to_vec();
+        turn2.extend(600_000..600_192u32);
+        assert_eq!(turn2.len(), 17_152);
+        let k64_2 = qwen4_aligned_snap_pos_1032_ir(turn2.len() as u64) as usize;
+        assert_eq!(k64_2, 17_088);
+        let (s2, pos2, bkt2, was_anchor2) = {
+            let (s, ckpt, _) = mgr
+                .slots
+                .find_and_acquire_checkpoint_slot_respelled_filtered(
+                    &turn2,
+                    &mut mgr.gdn_store,
+                    None,
+                    |eff_len, ckpt_pos, ckpt_mode| {
+                        can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                            eff_len as u64,
+                            ckpt_pos as u64,
+                            max_b,
+                            ckpt_mode == GdnRestQuantMode::ExactFp32,
+                            false,
+                        )
+                    },
+                )
+                .expect("Turn 2 must hit anchor at 16,960");
+            (s, ckpt.prompt_end_pos, ckpt.turn_bucket, ckpt.is_anchor)
+        };
+        assert_eq!((s2, pos2, bkt2, was_anchor2), (slot, 16_960, 33, true));
+        mgr.record_slot_anchor_on_acquire(s2, false, Some((pos2, bkt2, was_anchor2)));
+        let anchor_2 = mgr.resolve_prompt_end_is_anchor(s2, k64_2, k64_2 / 512);
+        assert!(!anchor_2, "Turn 2 must save 17,088 as non-anchor");
+        mgr.gdn_store.save_for_slot_with_anchor(
+            s2,
+            k64_2 / 512,
+            prefix_token_hash(&turn2[..k64_2]),
+            k64_2,
+            GdnRestQuantMode::ExactFp32,
+            vec![2u8; 16],
+            vec![2.0f32; 4],
+            1,
+            4,
+            Vec::new(),
+            anchor_2,
+        );
+        mgr.clear_slot_anchor_after_save(s2);
+        let mut hist2 = turn2.clone();
+        hist2.extend(610_000..610_020u32);
+        mgr.slots.release_cached(s2, hist2);
+
+        // Turn 3: 17,216 tokens sharing 17,088 -> restores 17,088 (anchor=false),
+        // saves 17,152 (bucket 33). MUST stay anchor=false because 16,960 anchor still
+        // lives in (slot, bucket 33)!
+        let mut turn3 = turn2[..17_088].to_vec();
+        turn3.extend(700_000..700_128u32);
+        assert_eq!(turn3.len(), 17_216);
+        let k64_3 = qwen4_aligned_snap_pos_1032_ir(turn3.len() as u64) as usize;
+        assert_eq!(k64_3, 17_152);
+        let (s3, pos3, bkt3, was_anchor3) = {
+            let (s, ckpt, _) = mgr
+                .slots
+                .find_and_acquire_checkpoint_slot_respelled_filtered(
+                    &turn3,
+                    &mut mgr.gdn_store,
+                    None,
+                    |eff_len, ckpt_pos, ckpt_mode| {
+                        can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                            eff_len as u64,
+                            ckpt_pos as u64,
+                            max_b,
+                            ckpt_mode == GdnRestQuantMode::ExactFp32,
+                            false,
+                        )
+                    },
+                )
+                .expect("Turn 3 must hit intermediate checkpoint at 17,088");
+            (s, ckpt.prompt_end_pos, ckpt.turn_bucket, ckpt.is_anchor)
+        };
+        assert_eq!((s3, pos3, bkt3, was_anchor3), (slot, 17_088, 33, false));
+        mgr.record_slot_anchor_on_acquire(s3, false, Some((pos3, bkt3, was_anchor3)));
+        let anchor_3 = mgr.resolve_prompt_end_is_anchor(s3, k64_3, k64_3 / 512);
+        assert!(
+            !anchor_3,
+            "#1064: saving 17,152 after restoring non-anchor 17,088 must NOT clobber 16,960 anchor in bucket 33"
+        );
+        mgr.gdn_store.save_for_slot_with_anchor(
+            s3,
+            k64_3 / 512,
+            prefix_token_hash(&turn3[..k64_3]),
+            k64_3,
+            GdnRestQuantMode::ExactFp32,
+            vec![3u8; 16],
+            vec![3.0f32; 4],
+            1,
+            4,
+            Vec::new(),
+            anchor_3,
+        );
+        mgr.clear_slot_anchor_after_save(s3);
+        let mut hist3 = turn3.clone();
+        hist3.extend(710_000..710_020u32);
+        mgr.slots.release_cached(s3, hist3);
+
+        // Turn 4: 17,000 tokens branching back to 16,960 -> MUST still restore 16,960 anchor!
+        let mut turn4 = turn1[..16_960].to_vec();
+        turn4.extend(800_000..800_040u32);
+        assert_eq!(turn4.len(), 17_000);
+        let (s4, pos4, bkt4, was_anchor4) = {
+            let (s, ckpt, _) = mgr
+                .slots
+                .find_and_acquire_checkpoint_slot_respelled_filtered(
+                    &turn4,
+                    &mut mgr.gdn_store,
+                    None,
+                    |eff_len, ckpt_pos, ckpt_mode| {
+                        can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                            eff_len as u64,
+                            ckpt_pos as u64,
+                            max_b,
+                            ckpt_mode == GdnRestQuantMode::ExactFp32,
+                            false,
+                        )
+                    },
+                )
+                .expect("#1064: Turn 4 must still restore preserved pre-branch anchor at 16,960");
+            (s, ckpt.prompt_end_pos, ckpt.turn_bucket, ckpt.is_anchor)
+        };
+        assert_eq!((s4, pos4, bkt4, was_anchor4), (slot, 16_960, 33, true));
+
+        // Turn 5: advancing into bucket 34 (17,472 -> K_64 = 17,408, bucket 34) MUST promote cleanly
+        // to the new active anchor!
+        mgr.record_slot_anchor_on_acquire(s4, false, Some((pos4, bkt4, was_anchor4)));
+        let k64_5 = qwen4_aligned_snap_pos_1032_ir(17_472) as usize;
+        assert_eq!(k64_5, 17_408);
+        assert_eq!(k64_5 / 512, 34);
+        let anchor_5 = mgr.resolve_prompt_end_is_anchor(s4, k64_5, k64_5 / 512);
+        assert!(
+            anchor_5,
+            "#1064: advancing into new bucket 34 must switch to new anchor"
+        );
+        let turn5: Vec<u32> = (1..=17_472u32).collect();
+        mgr.gdn_store.save_for_slot_with_anchor(
+            s4,
+            k64_5 / 512,
+            prefix_token_hash(&turn5[..k64_5]),
+            k64_5,
+            GdnRestQuantMode::ExactFp32,
+            vec![5u8; 16],
+            vec![5.0f32; 4],
+            1,
+            4,
+            Vec::new(),
+            anchor_5,
+        );
+        assert_eq!(mgr.gdn_store.existing_bucket_anchor_pos(s4, 33), None);
+        assert_eq!(
+            mgr.gdn_store.existing_bucket_anchor_pos(s4, 34),
+            Some(17_408)
         );
     }
 
