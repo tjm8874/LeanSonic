@@ -34,9 +34,10 @@ use leansonic_core::serving::{
 #[cfg(test)]
 use leansonic_core::sticky_slot::prompt_park_exceeds_total_budget;
 use leansonic_core::sticky_slot::{
-    decide_prompt_park_route, resolve_prompt_park_budget_bytes, should_coalesce_cold_follower,
-    EditBoundaryTracker, EvictedSlot, GdnPromptEndStore, GdnRestQuantMode, PromptParkKey,
-    PromptParkMode, PromptParkPool, PromptParkRoute, StickySlotTable, TokenByteDecoder,
+    decide_prompt_park_route, resolve_prompt_park_budget_bytes,
+    select_single_flight_shared_pos_group_1058, should_coalesce_cold_follower, EditBoundaryTracker,
+    EvictedSlot, GdnPromptEndStore, GdnRestQuantMode, PromptParkKey, PromptParkMode,
+    PromptParkPool, PromptParkRoute, StickySlotTable, TokenByteDecoder,
     COLD_PREFIX_SHARE_MIN_TOKENS, EDIT_DEFAULT_CHUNK_ALIGN,
 };
 
@@ -101,12 +102,45 @@ pub(crate) fn clamp_respelled_max_new(
 /// Unified Qwen4 serving slot cache manager connecting `StickySlotTable`, `PromptParkPool`,
 /// and `GdnPromptEndStore` with `<think>`-strip branch recovery and orphan landmark purging
 /// (Issue #668 Tracks 1–3).
+/// Cold single-flight shared prefix boundary mode (`#1058`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SingleFlightPosMode {
+    /// Legacy `#829` raw `H = min(lcp, len_a - 1, len_b - 1)` (Arm A baseline for ABBA).
+    LegacyUnaligned,
+    /// `#1058` Arm B: pre-wait `0-ULP`-aligned `K` selection using existing `gdn_mode`.
+    AlignedPosOnly,
+    /// `#1058` Arm C: pre-wait `0-ULP`-aligned `K` selection + `ExactFp32` for the shared
+    /// single-flight interior checkpoint when `LEANSONIC_GDN_REST_QUANT` was not explicitly
+    /// pinned to compressed INT8 (default).
+    AlignedPosAndExactFp32,
+}
+
+impl SingleFlightPosMode {
+    pub fn from_env() -> Self {
+        match std::env::var("LEANSONIC_SINGLE_FLIGHT_MODE")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some(s) if s.eq_ignore_ascii_case("legacy") || s.eq_ignore_ascii_case("a") => {
+                Self::LegacyUnaligned
+            }
+            Some(s) if s.eq_ignore_ascii_case("pos") || s.eq_ignore_ascii_case("b") => {
+                Self::AlignedPosOnly
+            }
+            _ => Self::AlignedPosAndExactFp32,
+        }
+    }
+}
+
 pub(crate) struct Q4SlotCacheManager {
     pub slots: StickySlotTable,
     pub park_pool: PromptParkPool,
     pub gdn_store: GdnPromptEndStore,
     pub edit_tracker: EditBoundaryTracker,
     pub gdn_mode: GdnRestQuantMode,
+    /// Whether `LEANSONIC_GDN_REST_QUANT` was explicitly specified by the user (`#1058`).
+    pub gdn_mode_explicit: bool,
     pub model_key: String,
     pub quant_mode: String,
     pub last_loop_passes: u32,
@@ -122,6 +156,7 @@ pub(crate) struct Q4SlotCacheManager {
     pub disk_park_restores: u64,
     pub disk_park_yields: u64,
     pub single_flight_enabled: bool,
+    pub single_flight_mode: SingleFlightPosMode,
     /// Per-slot flag indicating whether the next `save_prompt_end` starts a new turn-anchor chain
     /// (`#1023`: true for cold/checkpoint/park/respelled starts, false for strict live continuations).
     slot_next_prompt_end_is_anchor: Vec<bool>,
@@ -144,18 +179,21 @@ impl Q4SlotCacheManager {
         kv_label: &str,
     ) -> Self {
         let env_val = std::env::var("LEANSONIC_GDN_REST_QUANT").ok();
+        let gdn_mode_explicit = env_val.as_deref().is_some_and(|s| !s.trim().is_empty());
         let gdn_mode = GdnRestQuantMode::resolve_for_kv(env_val.as_deref(), kv_is_nvfp4);
         let max_ckpt_entries = n_slots.saturating_mul(4).max(8);
         let single_flight_enabled = std::env::var("LEANSONIC_SINGLE_FLIGHT_PREFIX")
             .ok()
             .as_deref()
             != Some("0");
+        let single_flight_mode = SingleFlightPosMode::from_env();
         Self {
             slots: StickySlotTable::new(n_slots),
             park_pool: PromptParkPool::new(park_budget_bytes),
             gdn_store: GdnPromptEndStore::new(max_ckpt_entries),
             edit_tracker: EditBoundaryTracker::default(),
             gdn_mode,
+            gdn_mode_explicit,
             model_key: "qwen4-35b-a3b".to_string(),
             quant_mode: kv_label.to_string(),
             last_loop_passes: 1,
@@ -171,6 +209,7 @@ impl Q4SlotCacheManager {
             disk_park_restores: 0,
             disk_park_yields: 0,
             single_flight_enabled,
+            single_flight_mode,
             slot_next_prompt_end_is_anchor: vec![true; n_slots.max(1)],
             slot_restored_ckpt_anchor: vec![None; n_slots.max(1)],
             #[cfg(test)]
@@ -201,6 +240,22 @@ impl Q4SlotCacheManager {
         Ok(())
     }
 
+    /// Effective GDN checkpoint precision for `#1058` single-flight shared prefix publication.
+    /// Honors explicit `LEANSONIC_GDN_REST_QUANT` overrides (never overriding user-forced INT8),
+    /// while allowing Arm C (`AlignedPosAndExactFp32`) to publish the single shared boundary in
+    /// `ExactFp32` so `#1032` `0-ULP` cloning succeeds under default FP16/INT8 KV as well.
+    #[inline]
+    pub fn single_flight_share_gdn_mode(&self) -> GdnRestQuantMode {
+        if self.gdn_mode == GdnRestQuantMode::ExactFp32
+            || (self.single_flight_mode == SingleFlightPosMode::AlignedPosAndExactFp32
+                && !self.gdn_mode_explicit)
+        {
+            GdnRestQuantMode::ExactFp32
+        } else {
+            self.gdn_mode
+        }
+    }
+
     /// Read-only peek returning the longest immediately reusable prefix across `IdleCached`
     /// slots, `IdleCached` checkpoints, and (when enabled) live `Active` immutable prefixes (`#829`).
     pub fn peek_best_reuse_len(&self, prompt: &[u32], dec: Option<&dyn TokenByteDecoder>) -> usize {
@@ -225,6 +280,67 @@ impl Q4SlotCacheManager {
                 "",
                 self.last_loop_passes,
             ));
+        }
+        best
+    }
+
+    /// Issue `#1058`: `#1032`-qualified variant of [`Self::peek_best_reuse_len`] that verifies
+    /// `can_reuse_qwen4_prefix_zero_ulp_1032_ir` on checkpoint, active-clone, and disk candidates
+    /// so non-`0-ULP` checkpoints never wake followers prematurely or mask single-flight coalescing.
+    pub fn peek_best_zero_ulp_reuse_len(
+        &self,
+        prompt: &[u32],
+        max_b: u64,
+        dec: Option<&dyn TokenByteDecoder>,
+    ) -> usize {
+        let plen = prompt.len() as u64;
+        let allow_ckpt = |pos: usize, mode: GdnRestQuantMode| -> bool {
+            leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                plen,
+                pos as u64,
+                max_b,
+                mode == GdnRestQuantMode::ExactFp32,
+                false,
+            )
+        };
+        let mut best = 0usize;
+        let strict_pos = self.slots.peek_idle_strict_reuse_len(prompt, dec);
+        if strict_pos > 0
+            && leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                plen,
+                strict_pos as u64,
+                max_b,
+                true,
+                false,
+            )
+        {
+            best = best.max(strict_pos);
+        }
+        best = best.max(self.slots.peek_idle_checkpoint_reuse_len_filtered(
+            prompt,
+            &self.gdn_store,
+            allow_ckpt,
+        ));
+        if self.single_flight_enabled {
+            if let Some((_, pos)) = self.slots.find_active_checkpoint_source_filtered(
+                prompt,
+                &self.gdn_store,
+                allow_ckpt,
+            ) {
+                best = best.max(pos);
+            }
+        }
+        if let Some(ref disk) = self.disk_park {
+            let disk_pos = disk.peek_longest_prefix_len(
+                &self.model_key,
+                &self.quant_mode,
+                prompt,
+                "",
+                self.last_loop_passes,
+            );
+            if disk_pos > 0 && allow_ckpt(disk_pos, self.gdn_mode) {
+                best = best.max(disk_pos);
+            }
         }
         best
     }
@@ -560,7 +676,15 @@ impl Q4SlotCacheManager {
             if self.single_flight_enabled {
                 if let Some((src_slot, target_pos)) = self
                     .slots
-                    .find_active_checkpoint_source(prompt, &self.gdn_store)
+                    .find_active_checkpoint_source_filtered(prompt, &self.gdn_store, |pos, mode| {
+                        leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                            prompt.len() as u64,
+                            pos as u64,
+                            max_b_pf,
+                            mode == GdnRestQuantMode::ExactFp32,
+                            false,
+                        )
+                    })
                 {
                     let clone_eligible = self
                         .gdn_store
@@ -819,10 +943,23 @@ impl Q4SlotCacheManager {
         slot: usize,
         prefix: &[u32],
     ) {
+        self.save_interior_checkpoint_with_mode(gpu, slot, prefix, self.gdn_mode);
+    }
+
+    /// Issue `#1058`: Captures an interior checkpoint using an explicit `GdnRestQuantMode`
+    /// (allowing single-flight shared checkpoints to use `ExactFp32` under Arm C while keeping
+    /// general resting checkpoints on `self.gdn_mode`).
+    pub fn save_interior_checkpoint_with_mode(
+        &mut self,
+        gpu: &mut Qwen4GpuEngine,
+        slot: usize,
+        prefix: &[u32],
+        mode: GdnRestQuantMode,
+    ) {
         if prefix.len() >= Self::PROMPT_END_MIN_TOKENS
             && gpu.slot_pos(slot) == prefix.len()
             && gpu
-                .save_slot_interior_checkpoint(slot, prefix, self.gdn_mode, &mut self.gdn_store)
+                .save_slot_interior_checkpoint(slot, prefix, mode, &mut self.gdn_store)
                 .is_ok()
         {
             self.interior_ckpts_saved += 1;
@@ -854,6 +991,8 @@ struct Q4PendingPrefill {
     completed_chunks: usize,
     interior_ckpt_pos: Option<usize>,
     share_ckpt_pos: Option<usize>,
+    share_ckpt_exact_fp32: bool,
+    share_follower_lens: Vec<usize>,
     wait_rounds: usize,
     max_new: usize,
     starts_in_thinking: bool,
@@ -1036,7 +1175,7 @@ impl Qwen4BatchServingBackend {
         let grammar_vocab =
             leansonic_core::grammar::SharedGrammarVocab::from_vocab_bytes(vocab_bytes);
         thread::spawn(move || {
-            qwen4_scheduler(
+            let _ = qwen4_scheduler(
                 gpu,
                 tok_bg,
                 rx,
@@ -1046,7 +1185,7 @@ impl Qwen4BatchServingBackend {
                 park_mode,
                 disk_park,
                 stats_bg,
-            )
+            );
         });
         Ok(Arc::new(Self {
             jobs: Mutex::new(tx),
@@ -1086,7 +1225,7 @@ fn qwen4_scheduler(
     park_mode: PromptParkMode,
     disk_park: Option<StreamingDiskParkStore>,
     yield_stats: Arc<Mutex<PrefillYieldStats>>,
-) {
+) -> (Qwen4GpuEngine, Q4SlotCacheManager) {
     let mut cache = Q4SlotCacheManager::new(
         n_slots,
         park_budget_bytes,
@@ -1150,7 +1289,7 @@ fn qwen4_scheduler(
         if active.is_empty() && pending.is_empty() && waiting_followers.is_empty() {
             match rx.recv() {
                 Ok(j) => incoming.push(j),
-                Err(_) => return,
+                Err(_) => return (gpu, cache),
             }
         }
         while incoming.len() < 256 {
@@ -1172,33 +1311,106 @@ fn qwen4_scheduler(
                 continue;
             }
             if cache.single_flight_enabled && job.prompt.len() >= COLD_PREFIX_SHARE_MIN_TOKENS {
-                let existing_reuse = cache.peek_best_reuse_len(&job.prompt, Some(tok.as_ref()));
-                if existing_reuse == 0 {
-                    let mut best_leader: Option<(usize, usize)> = None;
-                    for (idx, leader) in pending.iter().enumerate() {
-                        let max_strict = leader
-                            .prompt
-                            .len()
-                            .saturating_sub(1)
-                            .min(job.prompt.len().saturating_sub(1));
-                        let lcp = StickySlotTable::common_prefix_len(&leader.prompt, &job.prompt)
-                            .min(max_strict);
-                        if should_coalesce_cold_follower(
-                            job.prompt.len(),
-                            existing_reuse,
-                            lcp,
-                            COLD_PREFIX_SHARE_MIN_TOKENS,
-                        ) && leader.cursor < lcp
-                            && best_leader.is_none_or(|(_, best_l)| lcp > best_l)
-                        {
-                            best_leader = Some((idx, lcp));
+                if cache.single_flight_mode == SingleFlightPosMode::LegacyUnaligned {
+                    let existing_reuse = cache.peek_best_reuse_len(&job.prompt, Some(tok.as_ref()));
+                    if existing_reuse == 0 {
+                        let mut best_leader: Option<(usize, usize)> = None;
+                        for (idx, leader) in pending.iter().enumerate() {
+                            let max_strict = leader
+                                .prompt
+                                .len()
+                                .saturating_sub(1)
+                                .min(job.prompt.len().saturating_sub(1));
+                            let lcp =
+                                StickySlotTable::common_prefix_len(&leader.prompt, &job.prompt)
+                                    .min(max_strict);
+                            if should_coalesce_cold_follower(
+                                job.prompt.len(),
+                                existing_reuse,
+                                lcp,
+                                COLD_PREFIX_SHARE_MIN_TOKENS,
+                            ) && leader.cursor < lcp
+                                && best_leader.is_none_or(|(_, best_l)| lcp > best_l)
+                            {
+                                best_leader = Some((idx, lcp));
+                            }
+                        }
+                        if let Some((leader_idx, lcp)) = best_leader {
+                            let lp = &mut pending[leader_idx];
+                            lp.share_ckpt_pos =
+                                Some(lp.share_ckpt_pos.map_or(lcp, |old| old.min(lcp)));
+                            lp.share_ckpt_exact_fp32 = false;
+                            waiting_followers.push(job);
+                            continue;
                         }
                     }
-                    if let Some((leader_idx, lcp)) = best_leader {
-                        let lp = &mut pending[leader_idx];
-                        lp.share_ckpt_pos = Some(lp.share_ckpt_pos.map_or(lcp, |old| old.min(lcp)));
-                        waiting_followers.push(job);
-                        continue;
+                } else {
+                    // Issue #1058: Pre-wait 0-ULP-aligned shared prefix boundary selection.
+                    // Requires cold leader (cursor == 0, no other edit boundary), positive
+                    // checkpoint budget, and ExactFp32 share mode passing #1032 for BOTH the
+                    // leader and EVERY waiting follower attached to that leader.
+                    let cur_max_b = gpu.prefill_max_b();
+                    let existing_reuse = cache.peek_best_zero_ulp_reuse_len(
+                        &job.prompt,
+                        cur_max_b as u64,
+                        Some(tok.as_ref()),
+                    );
+                    let share_is_fp32 =
+                        cache.single_flight_share_gdn_mode() == GdnRestQuantMode::ExactFp32;
+                    if existing_reuse == 0 && share_is_fp32 && cache.gdn_store.max_entries() > 0 {
+                        let mut best_leader: Option<(usize, usize)> = None;
+                        for (idx, leader) in pending.iter().enumerate() {
+                            if leader.cursor != 0 || leader.interior_ckpt_pos.is_some() {
+                                continue;
+                            }
+                            let max_strict = leader
+                                .prompt
+                                .len()
+                                .saturating_sub(1)
+                                .min(job.prompt.len().saturating_sub(1));
+                            let lcp =
+                                StickySlotTable::common_prefix_len(&leader.prompt, &job.prompt)
+                                    .min(max_strict);
+                            if lcp < COLD_PREFIX_SHARE_MIN_TOKENS {
+                                continue;
+                            }
+                            let k = if let Some(old_k) = leader.share_ckpt_pos {
+                                let upper_h = old_k.min(lcp);
+                                let mut lens =
+                                    Vec::with_capacity(leader.share_follower_lens.len() + 1);
+                                lens.extend_from_slice(&leader.share_follower_lens);
+                                lens.push(job.prompt.len());
+                                select_single_flight_shared_pos_group_1058(
+                                    leader.prompt.len(),
+                                    &lens,
+                                    upper_h,
+                                    cur_max_b,
+                                    true,
+                                )
+                            } else {
+                                leansonic_core::generated_low_ir::select_single_flight_shared_pos_pair_1058_ir(
+                                    leader.prompt.len() as u64,
+                                    job.prompt.len() as u64,
+                                    lcp as u64,
+                                    cur_max_b as u64,
+                                    true,
+                                ) as usize
+                            };
+                            if k >= COLD_PREFIX_SHARE_MIN_TOKENS
+                                && leader.cursor < k
+                                && best_leader.is_none_or(|(_, best_k)| k > best_k)
+                            {
+                                best_leader = Some((idx, k));
+                            }
+                        }
+                        if let Some((leader_idx, k)) = best_leader {
+                            let lp = &mut pending[leader_idx];
+                            lp.share_ckpt_pos = Some(k);
+                            lp.share_ckpt_exact_fp32 = true;
+                            lp.share_follower_lens.push(job.prompt.len());
+                            waiting_followers.push(job);
+                            continue;
+                        }
                     }
                 }
             }
@@ -1260,6 +1472,8 @@ fn qwen4_scheduler(
                         completed_chunks: reuse_len / chunk_size,
                         interior_ckpt_pos,
                         share_ckpt_pos: None,
+                        share_ckpt_exact_fp32: false,
+                        share_follower_lens: Vec::new(),
                         wait_rounds: 0,
                         max_new: job_max_new,
                         starts_in_thinking: job.starts_in_thinking,
@@ -1488,6 +1702,57 @@ fn qwen4_scheduler(
                 }
             }
             p.wait_rounds = 0;
+            // Issue #1058: Re-validate any scheduled single-flight boundary against current
+            // `prefill_max_b` and live (non-cancelled) `waiting_followers` before splitting.
+            if cache.single_flight_mode != SingleFlightPosMode::LegacyUnaligned {
+                if let Some(cp) = p.share_ckpt_pos {
+                    let cur_max_b = gpu.prefill_max_b();
+                    let live_lens: Vec<usize> = waiting_followers
+                        .iter()
+                        .filter(|wf| wf.prompt.len() > cp && wf.prompt[..cp] == p.prompt[..cp])
+                        .map(|wf| wf.prompt.len())
+                        .collect();
+                    if live_lens.is_empty() {
+                        p.share_ckpt_pos = None;
+                        p.share_ckpt_exact_fp32 = false;
+                        p.share_follower_lens.clear();
+                    } else {
+                        let valid_now =
+                            leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                                p.prompt.len() as u64,
+                                cp as u64,
+                                cur_max_b as u64,
+                                p.share_ckpt_exact_fp32,
+                                false,
+                            ) && live_lens.iter().all(|&fl| {
+                                leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                                    fl as u64,
+                                    cp as u64,
+                                    cur_max_b as u64,
+                                    p.share_ckpt_exact_fp32,
+                                    false,
+                                )
+                            });
+                        if !valid_now {
+                            let new_k = select_single_flight_shared_pos_group_1058(
+                                p.prompt.len(),
+                                &live_lens,
+                                cp,
+                                cur_max_b,
+                                p.share_ckpt_exact_fp32,
+                            );
+                            if new_k > p.cursor {
+                                p.share_ckpt_pos = Some(new_k);
+                                p.share_follower_lens = live_lens;
+                            } else {
+                                p.share_ckpt_pos = None;
+                                p.share_ckpt_exact_fp32 = false;
+                                p.share_follower_lens.clear();
+                            }
+                        }
+                    }
+                }
+            }
             let step_len =
                 next_prefill_slice_len(active.len(), p.prompt.len(), p.cursor, yield_cfg);
             let raw_end = (p.cursor + step_len).min(p.prompt.len());
@@ -1523,12 +1788,24 @@ fn qwen4_scheduler(
                     let mut paused_for_share = false;
                     if let Some(cp) = next_ckpt {
                         if p.cursor == cp && !is_last {
-                            cache.save_interior_checkpoint(&mut gpu, p.slot, &p.prompt[..cp]);
+                            let is_share_cp = p.share_ckpt_pos == Some(cp);
+                            if is_share_cp && p.share_ckpt_exact_fp32 {
+                                cache.save_interior_checkpoint_with_mode(
+                                    &mut gpu,
+                                    p.slot,
+                                    &p.prompt[..cp],
+                                    GdnRestQuantMode::ExactFp32,
+                                );
+                            } else {
+                                cache.save_interior_checkpoint(&mut gpu, p.slot, &p.prompt[..cp]);
+                            }
                             if p.interior_ckpt_pos == Some(cp) {
                                 p.interior_ckpt_pos = None;
                             }
-                            if p.share_ckpt_pos == Some(cp) {
+                            if is_share_cp {
                                 p.share_ckpt_pos = None;
+                                p.share_ckpt_exact_fp32 = false;
+                                p.share_follower_lens.clear();
                                 paused_for_share = true;
                             }
                         }
@@ -2588,7 +2865,7 @@ pub fn cmd_bench_single_flight(args: &[String]) -> Result<(), String> {
     let stats_bg = Arc::clone(&yield_stats);
     let tok_bg = Arc::clone(&tok);
     let sched_handle = thread::spawn(move || {
-        qwen4_scheduler(
+        let _ = qwen4_scheduler(
             gpu,
             tok_bg,
             rx,
@@ -7956,5 +8233,578 @@ mod qwen4_668_tests {
             }
         }
         let _ = std::fs::remove_dir_all(&disk_dir);
+    }
+
+    #[test]
+    fn red_green_1058_peek_zero_ulp_and_share_mode_respect_explicit_int8_override() {
+        use leansonic_core::sticky_slot::{prefix_token_hash, GdnRestQuantMode};
+
+        // Default INT8 KV (not explicit): Arm B stays RestingInt8, Arm C upgrades share to ExactFp32.
+        let mut mgr_b = Q4SlotCacheManager::new(4, 0, false, "int8");
+        mgr_b.gdn_mode = GdnRestQuantMode::RestingInt8ValueAxis;
+        mgr_b.gdn_mode_explicit = false;
+        mgr_b.single_flight_mode = SingleFlightPosMode::AlignedPosOnly;
+        assert_eq!(
+            mgr_b.single_flight_share_gdn_mode(),
+            GdnRestQuantMode::RestingInt8ValueAxis
+        );
+
+        let mut mgr_c = Q4SlotCacheManager::new(4, 0, false, "int8");
+        mgr_c.gdn_mode = GdnRestQuantMode::RestingInt8ValueAxis;
+        mgr_c.gdn_mode_explicit = false;
+        mgr_c.single_flight_mode = SingleFlightPosMode::AlignedPosAndExactFp32;
+        assert_eq!(
+            mgr_c.single_flight_share_gdn_mode(),
+            GdnRestQuantMode::ExactFp32
+        );
+
+        // Explicit user INT8 override MUST be honored even under Arm C!
+        mgr_c.gdn_mode_explicit = true;
+        assert_eq!(
+            mgr_c.single_flight_share_gdn_mode(),
+            GdnRestQuantMode::RestingInt8ValueAxis
+        );
+
+        // Unqualified active checkpoint (unaligned 32,767 or RestingInt8) MUST NOT wake followers
+        // in `peek_best_zero_ulp_reuse_len`, whereas qualified 64-aligned ExactFp32 (32,704) MUST.
+        let mut mgr = Q4SlotCacheManager::new(4, 0, true, "nvfp4");
+        let p: Vec<u32> = (1..=32_768u32).collect();
+        let acq = mgr.slots.acquire(&p).expect("slot 0");
+        mgr.slots
+            .register_active_immutable_prefix(acq.slot_id, p[..32_767].to_vec());
+        // Save unaligned 32,767 ExactFp32 -> legacy peek sees 32,767, 0-ULP peek returns 0!
+        mgr.gdn_store.save_for_slot(
+            acq.slot_id,
+            usize::MAX - 1,
+            prefix_token_hash(&p[..32_767]),
+            32_767,
+            GdnRestQuantMode::ExactFp32,
+            vec![1u8; 16],
+            vec![1.0f32; 4],
+            1,
+            4,
+            Vec::new(),
+        );
+        assert_eq!(mgr.peek_best_reuse_len(&p, None), 32_767);
+        assert_eq!(mgr.peek_best_zero_ulp_reuse_len(&p, 4096, None), 0);
+
+        // Save 64-aligned 32,704 ExactFp32 -> 0-ULP peek cleanly selects 32,704!
+        mgr.gdn_store.save_for_slot(
+            acq.slot_id,
+            usize::MAX - 2,
+            prefix_token_hash(&p[..32_704]),
+            32_704,
+            GdnRestQuantMode::ExactFp32,
+            vec![2u8; 16],
+            vec![2.0f32; 4],
+            1,
+            4,
+            Vec::new(),
+        );
+        assert_eq!(mgr.peek_best_zero_ulp_reuse_len(&p, 4096, None), 32_704);
+    }
+
+    /// Issue `#1058`: Real Blackwell GPU ABBA 6-cycle benchmark across Arm A (legacy unaligned),
+    /// Arm B (aligned `K` only), Arm C (aligned `K` + `ExactFp32` single-flight share), and
+    /// Arm D (cold solo `0-ULP` reference).
+    #[test]
+    #[ignore = "requires Blackwell GPU + Q4_TEST_WEIGHTS_DIR"]
+    fn bench_single_flight_aligned_1058_abba() {
+        use std::path::Path;
+        use std::time::Instant;
+
+        let dir_str = std::env::var("Q4_TEST_WEIGHTS_DIR").expect("Q4_TEST_WEIGHTS_DIR");
+        let dir = Path::new(&dir_str);
+        let rounds: usize = std::env::var("Q4_1058_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let gen_tokens: usize = std::env::var("Q4_1058_GEN")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(128);
+        let max_ctx: usize = std::env::var("Q4_1058_MAX_CTX")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(40_960);
+        let n_slots: usize = 8;
+
+        let tok_path = if dir.join("tokenizer.json").exists() {
+            dir.join("tokenizer.json")
+        } else {
+            dir.join("tokenizer-compat").join("tokenizer.json")
+        };
+        let tok = Arc::new(QwenBpeTokenizer::load_from_file(&tok_path).expect("load tokenizer"));
+
+        // Build real tokenized code/RAG shared document (~16,419 non-64-aligned tokens) from repo source.
+        let src_text = std::fs::read_to_string("crates/leansonic-core/src/sticky_slot.rs")
+            .unwrap_or_else(|_| "fn main() { println!(\"hello\"); }\n".repeat(4000));
+        let mut raw_code_ids = tok.encode(&src_text);
+        while raw_code_ids.len() < 16_419 {
+            let chunk = raw_code_ids.clone();
+            raw_code_ids.extend_from_slice(&chunk);
+        }
+        raw_code_ids.truncate(16_419);
+
+        let base_seq: [u32; 16] = [
+            151644, 8948, 198, 2610, 525, 264, 10950, 17847, 13, 151645, 198, 151644, 872, 198,
+            3838, 374,
+        ];
+        let mk_shared = |len: usize| -> Vec<u32> {
+            (0..len)
+                .map(|k| base_seq[k % base_seq.len()] + ((k / 16) as u32 % 7))
+                .collect()
+        };
+
+        let make_prompts = |kind: &str| -> Vec<Vec<u32>> {
+            match kind {
+                "ident_32768" => {
+                    let p = mk_shared(32_768);
+                    vec![p; n_slots]
+                }
+                "unaligned_32805_128" => {
+                    let pre = mk_shared(32_805);
+                    (0..n_slots)
+                        .map(|s| {
+                            let mut v = pre.clone();
+                            for k in 0..128 {
+                                v.push(5000 + ((s * 257 + k * 13) as u32 % 30_000));
+                            }
+                            v
+                        })
+                        .collect()
+                }
+                "real_code_rag_16419" => {
+                    let questions = [
+                        "\nQuestion 1: Summarize the eviction key ordering in StickySlotTable.\nAnswer:",
+                        "\nQuestion 2: Explain how active immutable prefix cloning prevents data races.\nAnswer:",
+                        "\nQuestion 3: Describe how GdnPromptEndStore bounds host memory usage.\nAnswer:",
+                        "\nQuestion 4: List all failure modes rejected by the alignment guard.\nAnswer:",
+                        "\nQuestion 5: How does PromptParkPool avoid mutual eviction?\nAnswer:",
+                        "\nQuestion 6: Explain the difference between Free, Active, and IdleCached.\nAnswer:",
+                        "\nQuestion 7: What guarantees 0-ULP parity during checkpoint rewind?\nAnswer:",
+                        "\nQuestion 8: How does BPE respelling reconcile boundary tokens?\nAnswer:",
+                    ];
+                    (0..n_slots)
+                        .map(|s| {
+                            let mut v = raw_code_ids.clone();
+                            v.extend(tok.encode(questions[s % questions.len()]));
+                            v
+                        })
+                        .collect()
+                }
+                "aligned_32768_128" => {
+                    let pre = mk_shared(32_768);
+                    (0..n_slots)
+                        .map(|s| {
+                            let mut v = pre.clone();
+                            for k in 0..128 {
+                                v.push(7000 + ((s * 257 + k * 13) as u32 % 30_000));
+                            }
+                            v
+                        })
+                        .collect()
+                }
+                "non_shared_8192" => (0..n_slots)
+                    .map(|s| {
+                        (0..8192)
+                            .map(|k| 1000 + ((k + s * 997) as u32 % 40_000))
+                            .collect()
+                    })
+                    .collect(),
+                _ => unreachable!(),
+            }
+        };
+
+        let mut gpu = Qwen4GpuEngine::load_from_dir(dir, max_ctx).expect("load qwen4");
+        gpu.init_slots(n_slots).expect("init_slots");
+        let max_b = gpu.prefill_max_b();
+        let kv_label = gpu.kv_mode_label().to_string();
+        let default_gdn = GdnRestQuantMode::resolve_for_kv(
+            std::env::var("LEANSONIC_GDN_REST_QUANT").ok().as_deref(),
+            gpu.kv_is_nvfp4(),
+        );
+        eprintln!(
+            "[#1058] GPU ready: kv={kv_label} max_b={max_b} default_gdn={default_gdn:?} max_ctx={max_ctx} gen={gen_tokens} rounds={rounds}"
+        );
+
+        struct TrialRes {
+            ttft_p50: f64,
+            ttft_p95: f64,
+            total_ms: f64,
+            clones: u64,
+            ckpts_saved: u64,
+            ckpt_entries: usize,
+            ckpt_bytes: usize,
+            cached_sum: usize,
+            prefill_rows: usize,
+            vram_delta_mib: f64,
+            outputs: Vec<Vec<u32>>,
+        }
+
+        let run_trial = |gpu_in: Qwen4GpuEngine,
+                         prompts: &[Vec<u32>],
+                         sf_enabled: bool,
+                         sf_mode: &str,
+                         cancel_test: bool|
+         -> (Qwen4GpuEngine, TrialRes) {
+            let mut gpu = gpu_in;
+            for s in 0..n_slots {
+                gpu.reset_slot(s).expect("reset cold");
+            }
+            let (free_before, _) = gpu.ctx.mem_info().unwrap_or((0, 0));
+            std::env::set_var(
+                "LEANSONIC_SINGLE_FLIGHT_PREFIX",
+                if sf_enabled { "1" } else { "0" },
+            );
+            std::env::set_var("LEANSONIC_SINGLE_FLIGHT_MODE", sf_mode);
+
+            let (tx, rx) = mpsc::channel::<Q4Job>();
+            let yield_stats = Arc::new(Mutex::new(PrefillYieldStats::default()));
+            let yield_cfg = PrefillYieldConfig::default();
+            let stats_bg = Arc::clone(&yield_stats);
+            let tok_bg = Arc::clone(&tok);
+            let sched_handle = thread::spawn(move || {
+                qwen4_scheduler(
+                    gpu,
+                    tok_bg,
+                    rx,
+                    n_slots,
+                    yield_cfg,
+                    0,
+                    PromptParkMode::Auto,
+                    None,
+                    stats_bg,
+                )
+            });
+
+            let t_burst = Instant::now();
+            let mut rxs = Vec::with_capacity(prompts.len());
+            let mut cancels = Vec::with_capacity(prompts.len());
+            let mut launch_times = Vec::with_capacity(prompts.len());
+            for p in prompts {
+                let (ev_tx, ev_rx) = mpsc::channel();
+                let cancel = Arc::new(AtomicBool::new(false));
+                launch_times.push(Instant::now());
+                tx.send(Q4Job {
+                    prompt: p.clone(),
+                    max_new: gen_tokens,
+                    starts_in_thinking: false,
+                    forbid_thinking: false,
+                    static_allow_bitset: None,
+                    grammar: None,
+                    reasoning_budget_tokens: None,
+                    cancel: Arc::clone(&cancel),
+                    events: ev_tx,
+                })
+                .expect("send job");
+                rxs.push(ev_rx);
+                cancels.push(cancel);
+            }
+            if cancel_test && prompts.len() >= 3 {
+                cancels[1].store(true, Ordering::Relaxed);
+                thread::sleep(Duration::from_millis(15));
+                cancels[0].store(true, Ordering::Relaxed);
+            }
+
+            let mut collectors = Vec::new();
+            for (s, ev_rx) in rxs.into_iter().enumerate() {
+                let t0 = launch_times[s];
+                collectors.push(thread::spawn(move || -> (usize, f64, usize, Vec<u32>) {
+                    let mut toks = Vec::new();
+                    let mut ttft: Option<f64> = None;
+                    let mut cached = 0usize;
+                    while let Ok(ev) = ev_rx.recv() {
+                        match ev {
+                            Q4Event::PromptMeta { cached_tokens, .. } => cached = cached_tokens,
+                            Q4Event::Token(t) => {
+                                if ttft.is_none() {
+                                    ttft = Some(t0.elapsed().as_secs_f64() * 1e3);
+                                }
+                                toks.push(t);
+                            }
+                            Q4Event::Done(_) => break,
+                            Q4Event::Error(e) => panic!("slot {s} error: {e}"),
+                        }
+                    }
+                    (s, ttft.unwrap_or(0.0), cached, toks)
+                }));
+            }
+
+            let mut ttfts = Vec::new();
+            let mut outputs = vec![Vec::new(); prompts.len()];
+            let mut cached_sum = 0usize;
+            let mut prompt_sum = 0usize;
+            for h in collectors {
+                let (s, ttft, cached, toks) = h.join().expect("collector join");
+                let is_cancelled = cancel_test && prompts.len() >= 3 && (s == 0 || s == 1);
+                if !is_cancelled {
+                    ttfts.push(ttft);
+                    cached_sum += cached;
+                    prompt_sum += prompts[s].len();
+                }
+                outputs[s] = toks;
+            }
+            let total_ms = t_burst.elapsed().as_secs_f64() * 1e3;
+            drop(tx);
+            let (gpu, cache) = sched_handle.join().expect("sched join");
+            let (free_after, _) = gpu.ctx.mem_info().unwrap_or((0, 0));
+            let vram_delta_mib = free_before.saturating_sub(free_after) as f64 / (1024.0 * 1024.0);
+            ttfts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let ttft_p50 = ttfts.get(ttfts.len() / 2).copied().unwrap_or(0.0);
+            let ttft_p95 = ttfts
+                .get(((ttfts.len() * 95) / 100).min(ttfts.len().saturating_sub(1)))
+                .copied()
+                .unwrap_or(0.0);
+            (
+                gpu,
+                TrialRes {
+                    ttft_p50,
+                    ttft_p95,
+                    total_ms,
+                    clones: cache.active_prefix_clones,
+                    ckpts_saved: cache.interior_ckpts_saved,
+                    ckpt_entries: cache.gdn_store.len(),
+                    ckpt_bytes: cache.gdn_store.total_allocated_bytes(),
+                    cached_sum,
+                    prefill_rows: prompt_sum.saturating_sub(cached_sum),
+                    vram_delta_mib,
+                    outputs,
+                },
+            )
+        };
+
+        let med = |v: &mut [f64]| -> f64 {
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let n = v.len();
+            if n % 2 == 1 {
+                v[n / 2]
+            } else {
+                0.5 * (v[n / 2 - 1] + v[n / 2])
+            }
+        };
+
+        let workloads = [
+            "ident_32768",
+            "unaligned_32805_128",
+            "real_code_rag_16419",
+            "aligned_32768_128",
+            "non_shared_8192",
+        ];
+
+        for wl in workloads {
+            let prompts = make_prompts(wl);
+            // Arm D: Cold solo reference for every slot (`0-ULP` token oracle + logits SHA-256).
+            let mut ref_outputs: Vec<Vec<u32>> = Vec::with_capacity(prompts.len());
+            let mut ref_logits_sha: Vec<String> = Vec::with_capacity(prompts.len());
+            for (idx, p) in prompts.iter().enumerate() {
+                if wl == "ident_32768" && idx > 0 {
+                    ref_outputs.push(ref_outputs[0].clone());
+                    ref_logits_sha.push(ref_logits_sha[0].clone());
+                    continue;
+                }
+                gpu.reset_slot(0).expect("reset solo");
+                let mut cur = gpu.prefill_slot_chunk(0, p, true).expect("solo prefill");
+                ref_logits_sha.push(f32_slice_sha256(&gpu.read_logits().expect("logits")));
+                let mut out = Vec::with_capacity(gen_tokens);
+                let mut in_think = false;
+                for _ in 0..gen_tokens {
+                    if should_stop_qwen4_chat_token(cur, in_think) {
+                        break;
+                    }
+                    if cur == QWEN_TOK_THINK_OPEN {
+                        in_think = true;
+                    } else if cur == QWEN_TOK_THINK_CLOSE {
+                        in_think = false;
+                    }
+                    out.push(cur);
+                    if out.len() >= gen_tokens {
+                        break;
+                    }
+                    cur = gpu.forward_batch_decode_slots(&[0], &[cur]).expect("dec")[0];
+                }
+                ref_outputs.push(out);
+            }
+
+            // Verify 0-ULP prefill logits parity for the aligned split boundary directly on GPU!
+            if wl == "ident_32768" || wl == "unaligned_32805_128" || wl == "real_code_rag_16419" {
+                let lcp = StickySlotTable::common_prefix_len(&prompts[0], &prompts[1]);
+                let k_sel =
+                    leansonic_core::generated_low_ir::select_single_flight_shared_pos_pair_1058_ir(
+                        prompts[0].len() as u64,
+                        prompts[1].len() as u64,
+                        lcp as u64,
+                        max_b as u64,
+                        true,
+                    ) as usize;
+                gpu.reset_slot(0).expect("reset 0");
+                gpu.reset_slot(1).expect("reset 1");
+                let mut tmp_store = GdnPromptEndStore::new(4);
+                let _ = gpu
+                    .prefill_slot_chunk(0, &prompts[0][..k_sel], false)
+                    .expect("leader split prefill");
+                gpu.save_slot_interior_checkpoint(
+                    0,
+                    &prompts[0][..k_sel],
+                    GdnRestQuantMode::ExactFp32,
+                    &mut tmp_store,
+                )
+                .expect("save exact fp32 share");
+                let ckpt = tmp_store
+                    .get_for_slot(0, &prompts[1], k_sel)
+                    .expect("ckpt lookup")
+                    .clone();
+                let cloned = gpu
+                    .clone_slot_prefix_from_checkpoint(0, 1, &ckpt)
+                    .expect("clone slot 1");
+                assert_eq!(cloned, k_sel);
+                let _ = gpu
+                    .prefill_slot_chunk(0, &prompts[0][k_sel..], true)
+                    .expect("leader tail");
+                let sha0 = f32_slice_sha256(&gpu.read_logits().expect("logits0"));
+                let _ = gpu
+                    .prefill_slot_chunk(1, &prompts[1][k_sel..], true)
+                    .expect("follower tail");
+                let sha1 = f32_slice_sha256(&gpu.read_logits().expect("logits1"));
+                assert_eq!(
+                    sha0, ref_logits_sha[0],
+                    "{wl}: leader split at K={k_sel} MUST match cold solo logits 0-ULP"
+                );
+                assert_eq!(
+                    sha1, ref_logits_sha[1],
+                    "{wl}: follower clone at K={k_sel} MUST match cold solo logits 0-ULP"
+                );
+                eprintln!(
+                    "[#1058 0-ULP LOGITS] {wl:20} K={k_sel} leader=EXACT follower=EXACT sha={sha0}"
+                );
+            }
+
+            // Interleaved ABBA (Arm A vs Arm B vs Arm C).
+            let mut a_p95 = Vec::with_capacity(rounds);
+            let mut b_p95 = Vec::with_capacity(rounds);
+            let mut c_p95 = Vec::with_capacity(rounds);
+            let mut a_tot = Vec::with_capacity(rounds);
+            let mut b_tot = Vec::with_capacity(rounds);
+            let mut c_tot = Vec::with_capacity(rounds);
+            let mut wins_b_p95 = 0usize;
+            let mut wins_c_p95 = 0usize;
+            let mut wins_c_tot = 0usize;
+            let mut last_a: Option<TrialRes> = None;
+            let mut last_b: Option<TrialRes> = None;
+            let mut last_c: Option<TrialRes> = None;
+            let mut a_mismatch_slots = 0usize;
+
+            for r in 0..rounds {
+                let order: [&str; 3] = match r % 3 {
+                    0 => ["legacy", "pos", "pos_fp32"],
+                    1 => ["pos", "pos_fp32", "legacy"],
+                    _ => ["pos_fp32", "legacy", "pos"],
+                };
+                let mut ra: Option<TrialRes> = None;
+                let mut rb: Option<TrialRes> = None;
+                let mut rc: Option<TrialRes> = None;
+                for arm in order {
+                    let (g_out, res) = run_trial(gpu, &prompts, true, arm, false);
+                    gpu = g_out;
+                    match arm {
+                        "legacy" => {
+                            let mm = res
+                                .outputs
+                                .iter()
+                                .zip(ref_outputs.iter())
+                                .filter(|(got, r)| got != r)
+                                .count();
+                            a_mismatch_slots = a_mismatch_slots.max(mm);
+                            ra = Some(res);
+                        }
+                        "pos" => {
+                            for (s, (got, r)) in
+                                res.outputs.iter().zip(ref_outputs.iter()).enumerate()
+                            {
+                                assert_eq!(
+                                    got, r,
+                                    "{wl} Arm B slot {s} token mismatch vs cold solo!"
+                                );
+                            }
+                            rb = Some(res);
+                        }
+                        "pos_fp32" => {
+                            for (s, (got, r)) in
+                                res.outputs.iter().zip(ref_outputs.iter()).enumerate()
+                            {
+                                assert_eq!(
+                                    got, r,
+                                    "{wl} Arm C slot {s} token mismatch vs cold solo!"
+                                );
+                            }
+                            rc = Some(res);
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                let ra = ra.unwrap();
+                let rb = rb.unwrap();
+                let rc = rc.unwrap();
+                if rb.ttft_p95 < ra.ttft_p95 {
+                    wins_b_p95 += 1;
+                }
+                if rc.ttft_p95 < ra.ttft_p95 {
+                    wins_c_p95 += 1;
+                }
+                if rc.total_ms < ra.total_ms {
+                    wins_c_tot += 1;
+                }
+                a_p95.push(ra.ttft_p95);
+                b_p95.push(rb.ttft_p95);
+                c_p95.push(rc.ttft_p95);
+                a_tot.push(ra.total_ms);
+                b_tot.push(rb.total_ms);
+                c_tot.push(rc.total_ms);
+                last_a = Some(ra);
+                last_b = Some(rb);
+                last_c = Some(rc);
+            }
+            let ma_p95 = med(&mut a_p95);
+            let mb_p95 = med(&mut b_p95);
+            let mc_p95 = med(&mut c_p95);
+            let ma_tot = med(&mut a_tot);
+            let mb_tot = med(&mut b_tot);
+            let mc_tot = med(&mut c_tot);
+            let la = last_a.unwrap();
+            let lb = last_b.unwrap();
+            let lc = last_c.unwrap();
+            eprintln!(
+                "[#1058 ABBA kv={kv_label}] {wl:20} | A: p95={ma_p95:8.1}ms tot={ma_tot:8.1}ms clones={} pf_rows={} a_drift_slots={a_mismatch_slots} | B: p95={mb_p95:8.1}ms ({:+.1}%, {wins_b_p95}/{rounds}) tot={mb_tot:8.1}ms ({:+.1}%) clones={} pf_rows={} | C: p95={mc_p95:8.1}ms ({:+.1}%, {wins_c_p95}/{rounds}) tot={mc_tot:8.1}ms ({:+.1}%, {wins_c_tot}/{rounds}) clones={} pf_rows={} ckpt_MiB={:.1} vram_d={:.1}MiB",
+                la.clones,
+                la.prefill_rows,
+                (mb_p95 - ma_p95) / ma_p95 * 100.0,
+                (mb_tot - ma_tot) / ma_tot * 100.0,
+                lb.clones,
+                lb.prefill_rows,
+                (mc_p95 - ma_p95) / ma_p95 * 100.0,
+                (mc_tot - ma_tot) / ma_tot * 100.0,
+                lc.clones,
+                lc.prefill_rows,
+                lc.ckpt_bytes as f64 / (1024.0 * 1024.0),
+                lc.vram_delta_mib,
+            );
+            let _ = (la.ttft_p50, la.ckpts_saved, la.ckpt_entries, la.cached_sum);
+        }
+
+        // Leader + follower cancellation safety test (`0` stranded followers, exact parity on survivors).
+        let cancel_prompts = make_prompts("unaligned_32805_128")[..4].to_vec();
+        let (g_out, c_res) = run_trial(gpu, &cancel_prompts, true, "pos_fp32", true);
+        gpu = g_out;
+        assert!(
+            !c_res.outputs[2].is_empty() && !c_res.outputs[3].is_empty(),
+            "#1058 cancel test: surviving followers 2 & 3 MUST complete without stranding"
+        );
+        eprintln!(
+            "[#1058 CANCEL] kv={kv_label} survivors_completed=2/2 tok_lens=[{}, {}] tot={:.1}ms",
+            c_res.outputs[2].len(),
+            c_res.outputs[3].len(),
+            c_res.total_ms
+        );
+        let _ = gpu;
     }
 }

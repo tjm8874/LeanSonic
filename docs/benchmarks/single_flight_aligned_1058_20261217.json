@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-17",
+  "issue": 1058,
+  "title": "Cold Single-Flight 0-ULP Aligned Shared Prefix Boundary (K) ABBA Receipt",
+  "hardware": {
+    "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+    "arch": "sm_120a",
+    "sms": 110
+  },
+  "model": {
+    "name": "Qwen4-35B-A3B Official NVFP4",
+    "dense_hc": "PresetB-Q6Q8",
+    "max_ctx": 40960,
+    "max_b": 18432,
+    "gen_tokens": 128,
+    "slots": 8
+  },
+  "protocol": {
+    "design": "cyclic interleaved A / B / C (N=6 rounds) vs Arm D cold solo 0-ULP oracle",
+    "rounds": 6
+  },
+  "results_by_kv": {
+    "nvfp4": {
+      "ident_32768": { "arm_a_p95_ms": 10491.5, "arm_a_tot_ms": 11741.6, "arm_b_p95_ms": 1355.3, "arm_b_tot_ms": 2335.5, "arm_c_p95_ms": 1350.2, "arm_c_tot_ms": 2330.8, "delta_c_p95_pct": -87.1, "delta_c_tot_pct": -80.1, "wins_c": 6, "clones_a": 0, "clones_c": 7, "pf_rows_a": 262144, "pf_rows_c": 33216, "arm_a_drift_slots": 0, "zero_ulp_exact": true },
+      "unaligned_32805_128": { "arm_a_p95_ms": 11004.4, "arm_a_tot_ms": 12213.4, "arm_b_p95_ms": 1418.4, "arm_b_tot_ms": 2698.7, "arm_c_p95_ms": 1417.9, "arm_c_tot_ms": 2698.6, "delta_c_p95_pct": -87.1, "delta_c_tot_pct": -77.9, "wins_c": 6, "clones_a": 0, "clones_c": 7, "pf_rows_a": 263464, "pf_rows_c": 34088, "arm_a_drift_slots": 0, "zero_ulp_exact": true },
+      "real_code_rag_16419": { "arm_a_p95_ms": 5500.1, "arm_a_tot_ms": 6921.0, "arm_b_p95_ms": 726.0, "arm_b_tot_ms": 2215.6, "arm_c_p95_ms": 724.6, "arm_c_tot_ms": 2214.6, "delta_c_p95_pct": -86.8, "delta_c_tot_pct": -68.0, "wins_c": 6, "clones_a": 0, "clones_c": 7, "pf_rows_a": 131503, "pf_rows_c": 16815, "arm_a_drift_slots": 1, "zero_ulp_exact": true },
+      "aligned_32768_128": { "arm_a_p95_ms": 1402.0, "arm_a_tot_ms": 2776.3, "arm_b_p95_ms": 1404.4, "arm_b_tot_ms": 2779.7, "arm_c_p95_ms": 1402.6, "arm_c_tot_ms": 2778.0, "delta_c_p95_pct": 0.0, "delta_c_tot_pct": 0.1, "wins_c": 3, "clones_a": 7, "clones_c": 7, "pf_rows_a": 33792, "pf_rows_c": 33792, "arm_a_drift_slots": 0, "zero_ulp_exact": true },
+      "non_shared_8192": { "arm_a_p95_ms": 2682.4, "arm_a_tot_ms": 4051.7, "arm_b_p95_ms": 2679.3, "arm_b_tot_ms": 4050.0, "arm_c_p95_ms": 2679.5, "arm_c_tot_ms": 4051.5, "delta_c_p95_pct": -0.1, "delta_c_tot_pct": 0.0, "wins_c": 2, "clones_a": 0, "clones_c": 0, "pf_rows_a": 65536, "pf_rows_c": 65536, "arm_a_drift_slots": 0, "zero_ulp_exact": true }
+    },
+    "int8": {
+      "ident_32768": { "arm_a_p95_ms": 10625.0, "arm_a_tot_ms": 11900.7, "arm_b_p95_ms": 10673.3, "arm_b_tot_ms": 11948.5, "arm_c_p95_ms": 1385.8, "arm_c_tot_ms": 2396.4, "delta_c_p95_pct": -87.0, "delta_c_tot_pct": -79.9, "wins_c": 6, "clones_a": 0, "clones_c": 7, "pf_rows_a": 262144, "pf_rows_c": 33216, "arm_a_drift_slots": 0, "zero_ulp_exact": true },
+      "unaligned_32805_128": { "arm_a_p95_ms": 11202.5, "arm_a_tot_ms": 12405.7, "arm_b_p95_ms": 11179.4, "arm_b_tot_ms": 12382.3, "arm_c_p95_ms": 1451.8, "arm_c_tot_ms": 2740.3, "delta_c_p95_pct": -87.0, "delta_c_tot_pct": -77.9, "wins_c": 6, "clones_a": 0, "clones_c": 7, "pf_rows_a": 263464, "pf_rows_c": 34088, "arm_a_drift_slots": 0, "zero_ulp_exact": true },
+      "real_code_rag_16419": { "arm_a_p95_ms": 5579.9, "arm_a_tot_ms": 7024.1, "arm_b_p95_ms": 5561.8, "arm_b_tot_ms": 7016.2, "arm_c_p95_ms": 740.6, "arm_c_tot_ms": 2261.0, "delta_c_p95_pct": -86.7, "delta_c_tot_pct": -67.8, "wins_c": 6, "clones_a": 0, "clones_c": 7, "pf_rows_a": 131503, "pf_rows_c": 16815, "arm_a_drift_slots": 1, "zero_ulp_exact": true },
+      "aligned_32768_128": { "arm_a_p95_ms": 11144.8, "arm_a_tot_ms": 12366.0, "arm_b_p95_ms": 11118.7, "arm_b_tot_ms": 12340.2, "arm_c_p95_ms": 1441.5, "arm_c_tot_ms": 2861.6, "delta_c_p95_pct": -87.1, "delta_c_tot_pct": -76.9, "wins_c": 6, "clones_a": 0, "clones_c": 7, "pf_rows_a": 263168, "pf_rows_c": 33792, "arm_a_drift_slots": 0, "zero_ulp_exact": true },
+      "non_shared_8192": { "arm_a_p95_ms": 2733.4, "arm_a_tot_ms": 4055.2, "arm_b_p95_ms": 2732.5, "arm_b_tot_ms": 4051.5, "arm_c_p95_ms": 2733.7, "arm_c_tot_ms": 4052.6, "delta_c_p95_pct": 0.0, "delta_c_tot_pct": -0.1, "wins_c": 4, "clones_a": 0, "clones_c": 0, "pf_rows_a": 65536, "pf_rows_c": 65536, "arm_a_drift_slots": 0, "zero_ulp_exact": true }
+    },
+    "fp16": {
+      "ident_32768": { "arm_a_p95_ms": 11665.4, "arm_a_tot_ms": 12939.3, "arm_b_p95_ms": 11650.3, "arm_b_tot_ms": 12924.0, "arm_c_p95_ms": 1535.1, "arm_c_tot_ms": 2532.9, "delta_c_p95_pct": -86.8, "delta_c_tot_pct": -80.4, "wins_c": 6, "clones_a": 0, "clones_c": 7, "pf_rows_a": 262144, "pf_rows_c": 33216, "arm_a_drift_slots": 0, "zero_ulp_exact": true },
+      "unaligned_32805_128": { "arm_a_p95_ms": 11928.6, "arm_a_tot_ms": 13137.8, "arm_b_p95_ms": 11909.3, "arm_b_tot_ms": 13105.8, "arm_c_p95_ms": 1571.1, "arm_c_tot_ms": 2843.9, "delta_c_p95_pct": -86.8, "delta_c_tot_pct": -78.4, "wins_c": 6, "clones_a": 0, "clones_c": 7, "pf_rows_a": 263464, "pf_rows_c": 34088, "arm_a_drift_slots": 1, "zero_ulp_exact": true },
+      "real_code_rag_16419": { "arm_a_p95_ms": 5954.1, "arm_a_tot_ms": 7394.9, "arm_b_p95_ms": 5931.9, "arm_b_tot_ms": 7369.5, "arm_c_p95_ms": 806.6, "arm_c_tot_ms": 2307.8, "delta_c_p95_pct": -86.5, "delta_c_tot_pct": -68.8, "wins_c": 6, "clones_a": 0, "clones_c": 7, "pf_rows_a": 131503, "pf_rows_c": 16815, "arm_a_drift_slots": 1, "zero_ulp_exact": true },
+      "aligned_32768_128": { "arm_a_p95_ms": 11868.8, "arm_a_tot_ms": 13065.6, "arm_b_p95_ms": 11857.6, "arm_b_tot_ms": 13053.4, "arm_c_p95_ms": 1557.9, "arm_c_tot_ms": 2942.2, "delta_c_p95_pct": -86.9, "delta_c_tot_pct": -77.5, "wins_c": 6, "clones_a": 0, "clones_c": 7, "pf_rows_a": 263168, "pf_rows_c": 33792, "arm_a_drift_slots": 0, "zero_ulp_exact": true },
+      "non_shared_8192": { "arm_a_p95_ms": 2888.8, "arm_a_tot_ms": 4202.1, "arm_b_p95_ms": 2888.9, "arm_b_tot_ms": 4201.5, "arm_c_p95_ms": 2888.9, "arm_c_tot_ms": 4201.4, "delta_c_p95_pct": 0.0, "delta_c_tot_pct": 0.0, "wins_c": 5, "clones_a": 0, "clones_c": 0, "pf_rows_a": 65536, "pf_rows_c": 65536, "arm_a_drift_slots": 0, "zero_ulp_exact": true }
+    }
+  },
+  "decision": "KEEP_ARM_C_DEFAULT",
+  "lean_theorems_total": 5886,
+  "lean_modules_total": 80,
+  "memcheck_errors": 0,
+  "synccheck_errors": 0
+}
