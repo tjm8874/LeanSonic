@@ -3447,6 +3447,9 @@ impl PromptParkPool {
 /// metadata such as PLE/HC/QSA-idx-ring/drafter pointers) using `StateTier` (`ExactFp32` under
 /// `--kv nvfp4` for `0-ULP` restore, or `RestingInt8ValueAxis` under FP16/INT8 KV for `-74.2%` RAM),
 /// bound to `slot_id` and keyed by `(slot_id, prefix_hash, prompt_end_pos)` so multi-turn
+/// Closed 3-role checkpoint protection enum generated from Lean 4 SSOT (`#1023`, `#1082`).
+pub use crate::generated_spec::GdnCheckpointRole;
+
 /// `<think>`-stripped / retried prefixes recover in-place without cold prefill and without
 /// orphaned landmarks on slot eviction (`kindlingai/tessera#2007`).
 #[derive(Debug, Clone)]
@@ -3464,10 +3467,26 @@ pub struct GdnPromptEndCheckpoint {
     /// Marks a pre-tool-call turn anchor checkpoint (`#1023`): protected from same-bucket
     /// overwrites by non-anchor tool-call turns and evicted only after all non-anchor entries.
     pub is_anchor: bool,
+    /// Marks a front interior edit-boundary anchor (`#1082`): protected independently from
+    /// `is_anchor` (`TurnAnchor`) so subsequent turn-end/turn-anchor saves never clear or
+    /// prematurely evict the front interior checkpoint.
+    pub is_front_anchor: bool,
     last_used: u64,
 }
 
 impl GdnPromptEndCheckpoint {
+    /// Returns the Lean 4 SSOT checkpoint protection role (`#1082`).
+    #[inline]
+    pub const fn role(&self) -> GdnCheckpointRole {
+        if self.is_front_anchor {
+            GdnCheckpointRole::FrontInteriorAnchor
+        } else if self.is_anchor {
+            GdnCheckpointRole::TurnAnchor
+        } else {
+            GdnCheckpointRole::TurnEnd
+        }
+    }
+
     /// Total allocated host heap capacity in bytes owned by this checkpoint (`#830`).
     #[inline]
     pub fn allocated_bytes(&self) -> usize {
@@ -3495,31 +3514,30 @@ pub struct GdnPromptEndStore {
     pub heap_trims: u64,
 }
 
-/// Minimum interior divergence offset (`512` tokens) worth placing an interior checkpoint (`#787`).
-pub const EDIT_MIN_DIV_POS: usize = 512;
+/// Minimum interior divergence offset (`512` tokens, Lean 4 SSOT `#787`, `#1082`).
+pub const EDIT_MIN_DIV_POS: usize = crate::generated_spec::EDIT_MIN_DIV_POS_SSOT;
 
-/// Default chunk alignment for interior checkpoints (`4,096` tokens, `#787`).
-pub const EDIT_DEFAULT_CHUNK_ALIGN: usize = 4096;
+/// Default chunk alignment for interior checkpoints (`4,096` tokens, Lean 4 SSOT `#787`, `#1082`).
+pub const EDIT_DEFAULT_CHUNK_ALIGN: usize = crate::generated_spec::EDIT_DEFAULT_CHUNK_ALIGN_SSOT;
 
-/// Maximum bounded entries retained by [`EditBoundaryTracker`] (`64`, `#787`).
-pub const EDIT_TRACKER_MAX_ENTRIES: usize = 64;
+/// Maximum bounded entries retained by [`EditBoundaryTracker`] (`64`, Lean 4 SSOT `#787`, `#1082`).
+pub const EDIT_TRACKER_MAX_ENTRIES: usize = crate::generated_spec::EDIT_TRACKER_MAX_ENTRIES_SSOT;
 
 /// Computes the aligned interior checkpoint position `floor_aligned(div_pos, align)` (`Issue #787`,
-/// formally proved in `ServingAndPrompt.lean::interior_checkpoint_aligned_and_bounded_787`).
+/// Lean 4 `LowRustIR` SSOT `#1082`: `FrontAnchorEdit1082.lean::interior_checkpoint_pos_aligned_and_bounded_1082`).
 ///
 /// Aligns to `chunk_rows` whenever `div_pos >= chunk_rows && chunk_rows >= 512`, otherwise falls
 /// back to the `512`-token `GdnPromptEndStore` bucket stride. Returns `None` for `div_pos < 512`.
 #[inline]
 pub const fn interior_checkpoint_pos(div_pos: usize, chunk_rows: usize) -> Option<usize> {
-    if div_pos < EDIT_MIN_DIV_POS {
-        return None;
-    }
-    let align = if div_pos >= chunk_rows && chunk_rows >= EDIT_MIN_DIV_POS {
-        chunk_rows
+    let pos =
+        crate::generated_low_ir::interior_checkpoint_pos_1082_ir(div_pos as u64, chunk_rows as u64)
+            as usize;
+    if pos == 0 {
+        None
     } else {
-        EDIT_MIN_DIV_POS
-    };
-    Some((div_pos / align) * align)
+        Some(pos)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3577,7 +3595,11 @@ impl EditBoundaryTracker {
     }
 
     /// Observes an interior divergence at `div_pos` (`512 <= div_pos < prompt.len()`) and returns
-    /// `Some(aligned_pos)` once recurring edits (`hits >= 2` within `align_rows`) are confirmed.
+    /// `Some(aligned_pos)` once recurring or multi-offset front edits (`hits >= 2`) are confirmed.
+    ///
+    /// Issue `#1082`: Instead of resetting `hits = 1` when alternating front edits occur more than
+    /// `align_rows` apart (e.g., `16K` and `25K`), monotonically promotes the earliest common
+    /// stable front boundary `min(prev_target, cand_ckpt)` via Lean 4 `LowRustIR` guards.
     pub fn observe_divergence(
         &mut self,
         prompt: &[u32],
@@ -3590,7 +3612,6 @@ impl EditBoundaryTracker {
         }
         let cand_ckpt = interior_checkpoint_pos(div_pos, align_rows)?;
         let root_hash = prefix_token_hash(&prompt[..EDIT_MIN_DIV_POS]);
-        let window = align_rows.max(EDIT_MIN_DIV_POS);
         self.tick = self.tick.saturating_add(1);
 
         if let Some(e) = self
@@ -3599,20 +3620,22 @@ impl EditBoundaryTracker {
             .find(|e| e.prefix_root_hash == root_hash)
         {
             e.last_used = self.tick;
-            if e.last_div_pos.abs_diff(div_pos) <= window {
-                e.hits = e.hits.saturating_add(1);
-                e.last_div_pos = div_pos;
-                e.target_ckpt = e.target_ckpt.min(cand_ckpt);
-                return if e.hits >= 2 {
-                    Some(e.target_ckpt)
-                } else {
-                    None
-                };
-            }
+            e.hits = crate::generated_low_ir::edit_tracker_next_hits_1082_ir(e.hits as u64) as u32;
             e.last_div_pos = div_pos;
-            e.target_ckpt = cand_ckpt;
-            e.hits = 1;
-            return None;
+            e.target_ckpt = crate::generated_low_ir::edit_tracker_next_target_1082_ir(
+                e.target_ckpt as u64,
+                cand_ckpt as u64,
+            ) as usize;
+            return if crate::generated_low_ir::edit_tracker_can_recommend_1082_ir(
+                e.hits as u64,
+                e.target_ckpt as u64,
+                0,
+                prompt.len() as u64,
+            ) {
+                Some(e.target_ckpt)
+            } else {
+                None
+            };
         }
 
         if self.entries.len() >= self.max_entries {
@@ -3645,8 +3668,13 @@ impl EditBoundaryTracker {
         let e = self
             .entries
             .iter()
-            .find(|e| e.prefix_root_hash == root_hash && e.hits >= 2)?;
-        if e.target_ckpt > reuse_len && e.target_ckpt < prompt.len() {
+            .find(|e| e.prefix_root_hash == root_hash)?;
+        if crate::generated_low_ir::edit_tracker_can_recommend_1082_ir(
+            e.hits as u64,
+            e.target_ckpt as u64,
+            reuse_len as u64,
+            prompt.len() as u64,
+        ) {
             Some(e.target_ckpt)
         } else {
             None
@@ -3761,15 +3789,8 @@ impl GdnPromptEndStore {
         );
     }
 
-    /// Saves a pre-packed slot-bound prompt-end checkpoint with `#1023` turn-anchor protection:
-    /// - When `is_anchor == true`, clears any previous `is_anchor` marker on `slot_id` so the new
-    ///   turn becomes the slot's active pre-tool-call anchor.
-    /// - Same-512-token-bucket overwrites are gated by Lean 4 `gdn_ckpt_can_overwrite_1023_ir`:
-    ///   a non-anchor tool-call turn NEVER clobbers an active `is_anchor` checkpoint at a distinct
-    ///   position in the same bucket.
-    /// - Bounded eviction (`entries.len() >= max_entries`) uses Lean 4 `gdn_ckpt_victim_better_1023_ir`
-    ///   to evict non-anchor entries first (oldest `last_used`), falling back to global LRU only
-    ///   when every stored checkpoint is an anchor.
+    /// Saves a pre-packed slot-bound prompt-end checkpoint with `#1023` turn-anchor protection.
+    /// Delegates to [`Self::save_for_slot_with_role`] with `TurnAnchor` / `TurnEnd`.
     #[allow(clippy::too_many_arguments)]
     pub fn save_for_slot_with_anchor(
         &mut self,
@@ -3785,33 +3806,93 @@ impl GdnPromptEndStore {
         extra_non_kv: Vec<u8>,
         is_anchor: bool,
     ) {
+        let role = if is_anchor {
+            GdnCheckpointRole::TurnAnchor
+        } else {
+            GdnCheckpointRole::TurnEnd
+        };
+        self.save_for_slot_with_role(
+            slot_id,
+            turn_bucket,
+            prefix_hash,
+            prompt_end_pos,
+            mode,
+            ssm_blob,
+            conv_f32,
+            n_rows,
+            cols,
+            extra_non_kv,
+            role,
+        );
+    }
+
+    /// Saves a pre-packed slot-bound checkpoint with Lean 4 SSOT 3-role protection (`#1023`, `#1082`):
+    /// - Each slot independently protects up to 1 `FrontInteriorAnchor` and 1 `TurnAnchor`:
+    ///   saving a `TurnAnchor` clears only previous `TurnAnchor` markers on `slot_id` and NEVER
+    ///   clears `FrontInteriorAnchor` (gated by `gdn_ckpt_should_clear_role_1082_ir`).
+    /// - Same-bucket overwrite eligibility is gated by `gdn_ckpt_can_overwrite_role_1082_ir` and
+    ///   exact-match role promotion by `gdn_ckpt_merge_exact_role_1082_ir`.
+    /// - Bounded eviction (`entries.len() >= max_entries`) uses `gdn_ckpt_victim_better_role_1082_ir`
+    ///   to evict unprotected `TurnEnd` entries before either `TurnAnchor` or `FrontInteriorAnchor`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_for_slot_with_role(
+        &mut self,
+        slot_id: usize,
+        turn_bucket: usize,
+        prefix_hash: u64,
+        prompt_end_pos: usize,
+        mode: GdnRestQuantMode,
+        ssm_blob: Vec<u8>,
+        conv_f32: Vec<f32>,
+        n_rows: usize,
+        cols: usize,
+        extra_non_kv: Vec<u8>,
+        role: GdnCheckpointRole,
+    ) {
         self.tick = self.tick.saturating_add(1);
-        if is_anchor {
-            for e in &mut self.entries {
-                if e.slot_id == slot_id {
-                    e.is_anchor = false;
-                }
+        let incoming_role_u64 = role.as_u64();
+        for e in &mut self.entries {
+            if crate::generated_low_ir::gdn_ckpt_should_clear_role_1082_ir(
+                e.slot_id == slot_id,
+                e.role().as_u64(),
+                incoming_role_u64,
+            ) {
+                e.is_anchor = false;
+                e.is_front_anchor = false;
             }
         }
-        // Overwrite existing entry only when permitted by Lean 4 `gdn_ckpt_can_overwrite_1023_ir`
-        // (`#1023`: never clobber an active `is_anchor` checkpoint with a distinct non-anchor save).
+        // Overwrite existing entry only when permitted by Lean 4 `gdn_ckpt_can_overwrite_role_1082_ir`
+        // (`#1023` + `#1082`: neither `TurnAnchor` nor `FrontInteriorAnchor` is clobbered by distinct
+        // same-bucket saves of a different role).
         if let Some(e) = self.entries.iter_mut().find(|e| {
             let same_slot = e.slot_id == slot_id;
             let same_bucket = e.turn_bucket == turn_bucket;
             let exact_match = e.prefix_hash == prefix_hash && e.prompt_end_pos == prompt_end_pos;
-            crate::generated_low_ir::gdn_ckpt_can_overwrite_1023_ir(
+            crate::generated_low_ir::gdn_ckpt_can_overwrite_role_1082_ir(
                 same_slot,
                 same_bucket,
                 exact_match,
-                e.is_anchor,
-                is_anchor,
+                e.role().as_u64(),
+                incoming_role_u64,
             )
         }) {
+            let exact_match = e.prefix_hash == prefix_hash && e.prompt_end_pos == prompt_end_pos;
+            let next_role = if exact_match {
+                GdnCheckpointRole::from_u64(
+                    crate::generated_low_ir::gdn_ckpt_merge_exact_role_1082_ir(
+                        e.role().as_u64(),
+                        incoming_role_u64,
+                    ),
+                )
+            } else {
+                role
+            };
             e.turn_bucket = turn_bucket;
             e.prefix_hash = prefix_hash;
             e.prompt_end_pos = prompt_end_pos;
             e.mode = mode;
-            e.is_anchor = e.is_anchor || is_anchor;
+            e.is_anchor = matches!(next_role, GdnCheckpointRole::TurnAnchor);
+            e.is_front_anchor = matches!(next_role, GdnCheckpointRole::FrontInteriorAnchor);
             let old_ssm = std::mem::replace(&mut e.ssm_blob, ssm_blob);
             let old_conv = std::mem::replace(&mut e.conv_f32, conv_f32);
             let old_extra = std::mem::replace(&mut e.extra_non_kv, extra_non_kv);
@@ -3838,9 +3919,9 @@ impl GdnPromptEndStore {
             for idx in 1..self.entries.len() {
                 let cand = &self.entries[idx];
                 let best = &self.entries[ev_idx];
-                if crate::generated_low_ir::gdn_ckpt_victim_better_1023_ir(
-                    cand.is_anchor,
-                    best.is_anchor,
+                if crate::generated_low_ir::gdn_ckpt_victim_better_role_1082_ir(
+                    cand.role().as_u64(),
+                    best.role().as_u64(),
                     cand.last_used,
                     best.last_used,
                 ) {
@@ -3862,7 +3943,8 @@ impl GdnPromptEndStore {
             n_rows,
             cols,
             extra_non_kv,
-            is_anchor,
+            is_anchor: matches!(role, GdnCheckpointRole::TurnAnchor),
+            is_front_anchor: matches!(role, GdnCheckpointRole::FrontInteriorAnchor),
             last_used: self.tick,
         });
         self.maybe_trim_heap(destroyed_bytes);
@@ -4078,6 +4160,7 @@ impl GdnPromptEndStore {
             cols,
             extra_non_kv: Vec::new(),
             is_anchor: false,
+            is_front_anchor: false,
             last_used: self.tick,
         });
         Ok(())
@@ -5047,6 +5130,137 @@ mod statetier_nvfp4_tests {
             let _ = tracker.observe_divergence(&pr, 4808, EDIT_DEFAULT_CHUNK_ALIGN);
             assert!(tracker.len() <= EDIT_TRACKER_MAX_ENTRIES);
         }
+    }
+
+    #[test]
+    fn red_green_1082_front_interior_anchor_survives_ten_turns_of_turn_anchor_and_turn_end() {
+        use super::{prefix_token_hash, GdnCheckpointRole, GdnPromptEndStore, GdnRestQuantMode};
+        // Gate 5(a): Under the C=2 default (`max_entries = 8`), saving a `FrontInteriorAnchor`
+        // at 16K and then running 12 consecutive turns of `TurnEnd` + `TurnAnchor` saves on the
+        // same slot MUST keep the `FrontInteriorAnchor` intact and restorable.
+        let mut store = GdnPromptEndStore::new(8);
+        let base_prompt: Vec<u32> = (1u32..=40_000u32).collect();
+        let front_pos = 16_384usize;
+        let high_bit = 1usize << (usize::BITS - 1);
+
+        store.save_for_slot_with_role(
+            0,
+            (front_pos / 512) | high_bit,
+            prefix_token_hash(&base_prompt[..front_pos]),
+            front_pos,
+            GdnRestQuantMode::ExactFp32,
+            vec![0xAAu8; 32],
+            vec![1.0; 4],
+            1,
+            4,
+            Vec::new(),
+            GdnCheckpointRole::FrontInteriorAnchor,
+        );
+
+        // Simulate 12 subsequent turns with alternating TurnAnchor and TurnEnd saves in distinct
+        // buckets (exceeding `max_entries = 8` by > 2x).
+        for turn in 1..=12usize {
+            let pos = 18_000 + turn * 1_024;
+            let is_anchor = turn % 2 == 1;
+            store.save_for_slot_with_anchor(
+                0,
+                pos / 512,
+                prefix_token_hash(&base_prompt[..pos]),
+                pos,
+                GdnRestQuantMode::ExactFp32,
+                vec![turn as u8; 32],
+                vec![turn as f32; 4],
+                1,
+                4,
+                Vec::new(),
+                is_anchor,
+            );
+            // Also save a tool-call TurnEnd in a separate bucket
+            let tc_pos = pos + 512;
+            store.save_for_slot(
+                0,
+                tc_pos / 512,
+                prefix_token_hash(&base_prompt[..tc_pos]),
+                tc_pos,
+                GdnRestQuantMode::ExactFp32,
+                vec![(turn + 100) as u8; 32],
+                vec![0.0; 4],
+                1,
+                4,
+                Vec::new(),
+            );
+        }
+
+        // Front-edited prompt diverging right after 16,384 MUST still recover the FrontInteriorAnchor!
+        let mut edited = base_prompt[..32_000].to_vec();
+        edited[16_500] = 999_999;
+        assert_eq!(
+            store.peek_longest_pos_for_slot(0, &edited, 16_500),
+            Some(front_pos),
+            "FrontInteriorAnchor at 16,384 must survive >= 10 turns of TurnAnchor + TurnEnd saves"
+        );
+        let ckpt = store
+            .get_for_slot(0, &edited, front_pos)
+            .expect("FrontInteriorAnchor payload must remain retrievable");
+        assert_eq!(ckpt.role(), GdnCheckpointRole::FrontInteriorAnchor);
+        assert!(ckpt.is_front_anchor);
+        assert!(!ckpt.is_anchor);
+        assert_eq!(ckpt.ssm_blob, vec![0xAAu8; 32]);
+    }
+
+    #[test]
+    fn red_green_1082_multi_offset_16k_25k_alternating_edits_promote_front_boundary() {
+        use super::{EditBoundaryTracker, StickySlotTable, EDIT_DEFAULT_CHUNK_ALIGN};
+        // Gate 5(b): Alternating injected-block edits at 16K and 25K (|25K - 16K| > 4,096)
+        // must promote the earliest common stable front boundary (16,384) instead of resetting
+        // `hits = 1`, in EITHER edit order (16K->25K or 25K->16K), while append-only stays 0%.
+        let base: Vec<u32> = (1u32..=32_000u32).collect();
+        let make_edit = |offset: usize, salt: u32| -> Vec<u32> {
+            let mut v = base.clone();
+            for x in &mut v[offset..offset + 32] {
+                *x = x.wrapping_add(salt * 100_000 + 7);
+            }
+            v
+        };
+
+        // Append-only control: 0% overhead, tracker remains empty.
+        let mut slots = StickySlotTable::new(2);
+        let mut tracker = EditBoundaryTracker::default();
+        let s0 = slots.acquire(&base).unwrap().slot_id;
+        slots.release_cached(s0, base.clone());
+        let mut append = base.clone();
+        append.extend_from_slice(&[888_001, 888_002, 888_003]);
+        assert_eq!(
+            slots.observe_interior_edit(&append, &mut tracker, EDIT_DEFAULT_CHUNK_ALIGN),
+            None
+        );
+        assert!(tracker.is_empty());
+
+        // Order 1: 16.5K edit then 25K edit -> promotes 16,384 on 2nd interior edit!
+        let p_16k = make_edit(16_500, 1);
+        let p_25k = make_edit(25_000, 2);
+        assert_eq!(
+            slots.observe_interior_edit(&p_16k, &mut tracker, EDIT_DEFAULT_CHUNK_ALIGN),
+            None
+        );
+        assert_eq!(
+            slots.observe_interior_edit(&p_25k, &mut tracker, EDIT_DEFAULT_CHUNK_ALIGN),
+            Some(16_384),
+            "alternating 16K -> 25K edit (> 4,096 apart) must promote front boundary 16,384"
+        );
+        assert_eq!(tracker.recommended_ckpt(&p_25k, 0), Some(16_384));
+
+        // Order 2: 25K edit first, then 16.5K edit -> also promotes 16,384!
+        let mut tracker_rev = EditBoundaryTracker::default();
+        assert_eq!(
+            tracker_rev.observe_divergence(&p_25k, 25_000, EDIT_DEFAULT_CHUNK_ALIGN),
+            None
+        );
+        assert_eq!(
+            tracker_rev.observe_divergence(&p_16k, 16_500, EDIT_DEFAULT_CHUNK_ALIGN),
+            Some(16_384),
+            "alternating 25K -> 16K edit (> 4,096 apart) must converge monotonically to 16,384"
+        );
     }
 
     #[test]

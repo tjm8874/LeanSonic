@@ -1233,6 +1233,70 @@ pub const fn should_swap_bimodal_leader_1075_ir(batch_len: u64, free_slots: u64,
     (is_exact_fp32 && (all_cold_idle && (old_head_is_shallow && (all_deep_ok && (((4u64) <= (batch_len)) && (((batch_len) <= (16u64)) && (((batch_len) <= (free_slots)) && (((0u64) < (min_gap)) && (((512u64) <= (k1_old)) && (((k1_new) == (k1_old)) && ((((k1_new).saturating_add(min_gap)) <= (k2_new)) && (((deep_count).saturating_add(2u64)) == (batch_len)))))))))))))
 }
 
+/// SSOT #1082 per-slot role clearing guard (TurnAnchor and FrontInteriorAnchor never clear each other).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn gdn_ckpt_should_clear_role_1082_ir(same_slot: bool, existing_role: u64, incoming_role: u64) -> bool {
+    (same_slot && ((((incoming_role) == (1u64)) && ((existing_role) == (1u64))) || (((incoming_role) == (2u64)) && ((existing_role) == (2u64)))))
+}
+
+/// SSOT #1082 3-role bucket overwrite guard preserving both TurnAnchor and FrontInteriorAnchor.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn gdn_ckpt_can_overwrite_role_1082_ir(same_slot: bool, same_bucket: bool, exact_match: bool, existing_role: u64, incoming_role: u64) -> bool {
+    (same_slot && (exact_match || (same_bucket && (((existing_role) == (0u64)) || ((existing_role) == (incoming_role))))))
+}
+
+/// SSOT #1082 exact-match role promotion (FrontInteriorAnchor > TurnAnchor > TurnEnd).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn gdn_ckpt_merge_exact_role_1082_ir(existing_role: u64, incoming_role: u64) -> u64 {
+    (if (((existing_role) == (2u64)) || ((incoming_role) == (2u64))) { 2u64 } else { (if (((existing_role) == (1u64)) || ((incoming_role) == (1u64))) { 1u64 } else { 0u64 }) })
+}
+
+/// SSOT #1082 3-role LRU eviction comparator protecting TurnAnchor and FrontInteriorAnchor over TurnEnd.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn gdn_ckpt_victim_better_role_1082_ir(cand_role: u64, best_role: u64, cand_tick: u64, best_tick: u64) -> bool {
+    ((((cand_role) == (0u64)) && ((best_role) != (0u64))) || (((((cand_role) == (0u64)) && ((best_role) == (0u64))) || (((cand_role) != (0u64)) && ((best_role) != (0u64)))) && ((cand_tick) < (best_tick))))
+}
+
+/// SSOT #1082 aligned interior checkpoint offset (0 if div_pos < 512, else floor_aligned).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn interior_checkpoint_pos_1082_ir(div_pos: u64, chunk_rows: u64) -> u64 {
+    (if ((div_pos) < (512u64)) { 0u64 } else { ({ let align: u64 = (if (((chunk_rows) <= (div_pos)) && ((512u64) <= (chunk_rows))) { chunk_rows } else { 512u64 }); ((match (div_pos).checked_div(align) { Some(v) => v, None => 0u64 })).saturating_mul(align) }) })
+}
+
+/// SSOT #1082 monotonic front-boundary target min(prev_target, cand_ckpt) for multi-offset edits.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn edit_tracker_next_target_1082_ir(prev_target: u64, cand_ckpt: u64) -> u64 {
+    ({ let _a = prev_target; let _b = cand_ckpt; if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1082 saturating hit counter promotion across recurring/multi-offset interior edits.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn edit_tracker_next_hits_1082_ir(prev_hits: u64) -> u64 {
+    (prev_hits).saturating_add(1u64)
+}
+
+/// SSOT #1082 recommendation guard (hits >= 2 && reuse_len < target_ckpt < prompt_len).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn edit_tracker_can_recommend_1082_ir(hits: u64, target_ckpt: u64, reuse_len: u64, prompt_len: u64) -> bool {
+    (((2u64) <= (hits)) && (((reuse_len) < (target_ckpt)) && ((target_ckpt) < (prompt_len))))
+}
+
 /// SSOT #1056/#1077 overflow-free pool construction validator for ElasticSlotPool::new.
 #[inline]
 #[rustfmt::skip]

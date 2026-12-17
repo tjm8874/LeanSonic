@@ -1366,3 +1366,14 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   theorems + 6 `LowRustIR` guards) and clean-room Rust implementation in
   `crates/leansonic-core/src/episodic_recall.rs` (`0 B` payload LRU preserved) were authored
   completely from scratch for LeanSonic; zero external code was copied.
+
+## Front Interior Prefix Checkpoint Protection & Multi-Offset Edit Tracking (`#1082`)
+
+- **Clean-room inspiration:** *TensorFold* (`ashhart/TensorFold`, Issue `#10119`, `Apache-2.0
+  License` — problem report documenting repeated `80K+` full re-prefill when coding-agent
+  harnesses rewrite volatile front injected blocks). LeanSonic's 3-role `GdnCheckpointRole`
+  (`TurnEnd` / `TurnAnchor` / `FrontInteriorAnchor`) proofs, multi-offset monotonic front-boundary
+  promotion proofs (`spec/LeanSonic/Proofs/HadamardKvStickySlot/FrontAnchorEdit1082.lean`, 7
+  formal theorems + 8 `LowRustIR` guards), and clean-room wiring in
+  `crates/leansonic-core/src/sticky_slot.rs` and `crates/leansonic-core/src/qwen4_gpu/multiseq.rs`
+  were authored completely from scratch for LeanSonic; zero external code was copied.
