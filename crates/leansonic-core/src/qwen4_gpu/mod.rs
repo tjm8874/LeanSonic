@@ -283,6 +283,8 @@ struct Q4Kernels {
     bq_hc_up_mix4_b8: VerifiedCuFunction,
     vf_fp8_hc_down_inj_b8: VerifiedCuFunction,
     vf_fp8_hc_up_mix4_b8: VerifiedCuFunction,
+    vf_fp8_hc_dn_sm9k: VerifiedCuFunction,
+    vf_fp8_hc_up_sm7k: VerifiedCuFunction,
     vf_fp8_hc_low_reduce_quant: VerifiedCuFunction,
     vf_fp8_hc_up_mix4_b64: VerifiedCuFunction,
     vf_bq_gemm_tc_m16: VerifiedCuFunction,
@@ -571,6 +573,8 @@ impl Q4Kernels {
             bq_hc_up_mix4_b8: load("q4_bq_hc_up_mix4_b8")?,
             vf_fp8_hc_down_inj_b8: load("q4_vf_fp8_hc_down_inj_b8")?,
             vf_fp8_hc_up_mix4_b8: load("q4_vf_fp8_hc_up_mix4_b8")?,
+            vf_fp8_hc_dn_sm9k: load("q4_vf_fp8_hc_down_inj_sm9k_b8")?,
+            vf_fp8_hc_up_sm7k: load("q4_vf_fp8_hc_up_mix4_sm7k_b8")?,
             vf_fp8_hc_low_reduce_quant: load("q4_vf_fp8_hc_low_reduce_quant")?,
             vf_fp8_hc_up_mix4_b64: load("q4_vf_fp8_hc_up_mix4_b64")?,
             vf_bq_gemm_tc_m16: load("q4_vf_bq_gemm_tc_m16")?,
@@ -2782,7 +2786,12 @@ impl Qwen4GpuEngine {
                 (&mut bb as *mut i32).cast(),
             ];
             let gx_dn = 256u32 + if inj != 0 && hi != 0 { 16 } else { 0 };
-            self.launch_pdl(self.fns.vf_fp8_hc_down_inj_b8, gx_dn, gy16, 128, &mut a_dn)?;
+            let f_dn = if b <= 5 {
+                self.fns.vf_fp8_hc_dn_sm9k
+            } else {
+                self.fns.vf_fp8_hc_down_inj_b8
+            };
+            self.launch_pdl(f_dn, gx_dn, gy16, 128, &mut a_dn)?;
 
             if use_bm64 {
                 // Issue #730: Pre-reduce `hc_low [B, 8, 256]` ONCE into L2-hot `flist_xq`/`flist_xsc`
@@ -2850,7 +2859,11 @@ impl Qwen4GpuEngine {
                 (&mut bb_u as *mut i32).cast(),
             ];
             return self.launch_pdl(
-                self.fns.vf_fp8_hc_up_mix4_b8,
+                if b <= 8 {
+                    self.fns.vf_fp8_hc_up_sm7k
+                } else {
+                    self.fns.vf_fp8_hc_up_mix4_b8
+                },
                 (Q4_D / 8) as u32,
                 gy16,
                 128,

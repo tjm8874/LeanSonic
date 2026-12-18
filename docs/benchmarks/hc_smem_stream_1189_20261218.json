@@ -1,0 +1,52 @@
+{
+  "schema_version": "1.0",
+  "issue": 1189,
+  "date_utc": "2026-12-18",
+  "base_commit": "79e66c7",
+  "kernels": {
+    "q4_vf_fp8_hc_down_inj_sm9k_b8": {
+      "dispatch": "b <= 5",
+      "launch_bounds": [128, 7],
+      "registers": 72,
+      "smem_bytes": 9216,
+      "spills_bytes": 0
+    },
+    "q4_vf_fp8_hc_up_mix4_sm7k_b8": {
+      "dispatch": "b <= 8",
+      "launch_bounds": [128, 8],
+      "registers": 64,
+      "smem_bytes": 7104,
+      "spills_bytes": 0,
+      "weight_load": "ld.global.cs.v4.u32"
+    }
+  },
+  "abba_2x2_gen256": [
+    {"gpu": "PRO5000", "kv": "int8", "mode": "solo", "prompt": "conv", "base": 306.8, "cand": 309.1, "delta_pct": 0.75, "zero_ulp": true},
+    {"gpu": "PRO5000", "kv": "int8", "mode": "df2", "prompt": "conv", "base": 485.1, "cand": 488.0, "delta_pct": 0.60, "zero_ulp": true},
+    {"gpu": "PRO5000", "kv": "int8", "mode": "df2", "prompt": "prose", "base": 489.1, "cand": 491.9, "delta_pct": 0.57, "zero_ulp": true},
+    {"gpu": "PRO5000", "kv": "int8", "mode": "df2", "prompt": "struct", "base": 1140.9, "cand": 1140.0, "delta_pct": -0.08, "zero_ulp": true},
+    {"gpu": "PRO5000", "kv": "nvfp4", "mode": "solo", "prompt": "conv", "base": 307.2, "cand": 309.9, "delta_pct": 0.86, "zero_ulp": true},
+    {"gpu": "PRO5000", "kv": "nvfp4", "mode": "df2", "prompt": "conv", "base": 479.0, "cand": 482.1, "delta_pct": 0.66, "zero_ulp": true},
+    {"gpu": "PRO5000", "kv": "nvfp4", "mode": "df2", "prompt": "prose", "base": 450.6, "cand": 453.2, "delta_pct": 0.58, "zero_ulp": true},
+    {"gpu": "PRO5000", "kv": "nvfp4", "mode": "df2", "prompt": "struct", "base": 1141.1, "cand": 1140.2, "delta_pct": -0.08, "zero_ulp": true},
+    {"gpu": "PRO4500", "kv": "int8", "mode": "solo", "prompt": "conv", "base": 244.1, "cand": 244.8, "delta_pct": 0.27, "zero_ulp": true},
+    {"gpu": "PRO4500", "kv": "int8", "mode": "df2", "prompt": "conv", "base": 386.9, "cand": 387.9, "delta_pct": 0.28, "zero_ulp": true},
+    {"gpu": "PRO4500", "kv": "int8", "mode": "df2", "prompt": "prose", "base": 397.9, "cand": 398.9, "delta_pct": 0.28, "zero_ulp": true},
+    {"gpu": "PRO4500", "kv": "int8", "mode": "df2", "prompt": "struct", "base": 878.5, "cand": 878.6, "delta_pct": 0.01, "zero_ulp": true}
+  ],
+  "l2_cold_80layer_microbench_us": {
+    "pro5000_110sm": {
+      "down_inj": {"b1": [304.4, 263.4], "b2": [310.6, 263.4], "b4": [314.7, 275.7], "b5": [319.6, 296.1], "b6": [325.8, 316.7], "b8": [365.7, 368.9]},
+      "up_mix4": {"b1": [264.0, 260.3], "b2": [279.8, 272.7], "b4": [304.4, 303.4], "b5": [333.8, 320.7], "b6": [344.3, 334.1], "b8": [378.2, 371.9]}
+    },
+    "pro4500_82sm": {
+      "down_inj": {"b1": [341.5, 316.1], "b2": [343.5, 316.7], "b4": [345.5, 323.1], "b5": [347.6, 341.3], "b6": [349.6, 362.0], "b8": [374.2, 409.1]},
+      "up_mix4": {"b1": [304.6, 303.6], "b2": [304.4, 304.3], "b4": [336.9, 335.6], "b5": [361.6, 355.5], "b6": [374.0, 369.9], "b8": [422.0, 422.0]}
+    }
+  },
+  "memcheck_padding_65536_errors": {
+    "int8_df2_conv": 0,
+    "nvfp4_df2_struct": 0
+  },
+  "pro4500_spec7_q6_1_repeat3_determinism_sha": "df61ee2925db53dbcbc492a624c0625e89af3d6a75e5590c7a2ad41adf6024fd"
+}
