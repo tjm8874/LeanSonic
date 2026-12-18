@@ -1,0 +1,41 @@
+{
+  "issue": 1180,
+  "date": "2026-12-18",
+  "verdict": "KEEP_DEFAULT",
+  "env_toggle": "LEANSONIC_DF2_PREFILL_BATCH",
+  "lean_module": "spec/LeanSonic/Proofs/ServingAndPrompt/Df2PrefillKvBatch1180.lean",
+  "lean_theorem_count": 7377,
+  "lean_module_count": 116,
+  "direct_kv_bitexact_cases": "15/15",
+  "unsynced_wrap_sync_pass": true,
+  "memcheck_padding_65536_errors": 0,
+  "scratch_bytes": 23760896,
+  "measured_vram_delta_mib": 24.0,
+  "pro4500_32gb_standalone_abba_5x2": {
+    "512": { "base_ms": 42.42, "cand_ms": 40.41, "saved_ms": 2.0, "speedup_pct": 4.95, "wins": "5/5" },
+    "1024": { "base_ms": 65.74, "cand_ms": 62.94, "saved_ms": 2.8, "speedup_pct": 4.46, "wins": "5/5" },
+    "2048": { "base_ms": 118.73, "cand_ms": 113.45, "saved_ms": 5.28, "speedup_pct": 4.65, "wins": "5/5" },
+    "2304": { "base_ms": 146.91, "cand_ms": 141.31, "saved_ms": 5.6, "speedup_pct": 3.96, "wins": "5/5" },
+    "4096": { "base_ms": 232.72, "cand_ms": 227.15, "saved_ms": 5.57, "speedup_pct": 2.45, "wins": "5/5" },
+    "6144": { "base_ms": 348.92, "cand_ms": 343.33, "saved_ms": 5.6, "speedup_pct": 1.63, "wins": "5/5" },
+    "8176": { "base_ms": 467.53, "cand_ms": 462.06, "saved_ms": 5.47, "speedup_pct": 1.18, "wins": "5/5" }
+  },
+  "pro4500_32gb_combined_1179_1180_abba_5x2": {
+    "512": { "base_ms": 42.31, "cand_ms": 41.32, "saved_ms": 0.98, "speedup_pct": 2.38, "wins": "4/5" },
+    "1024": { "base_ms": 66.59, "cand_ms": 63.8, "saved_ms": 2.79, "speedup_pct": 4.37, "wins": "5/5" },
+    "2048": { "base_ms": 120.55, "cand_ms": 114.76, "saved_ms": 5.79, "speedup_pct": 5.04, "wins": "5/5" },
+    "2304": { "base_ms": 132.37, "cand_ms": 126.88, "saved_ms": 5.5, "speedup_pct": 4.33, "wins": "5/5", "vs_2048_off_pct": 15.79 },
+    "4096": { "base_ms": 222.35, "cand_ms": 217.29, "saved_ms": 5.06, "speedup_pct": 2.33, "wins": "5/5", "vs_2048_off_pct": 7.1 },
+    "6144": { "base_ms": 321.13, "cand_ms": 315.58, "saved_ms": 5.55, "speedup_pct": 1.76, "wins": "5/5", "vs_2048_off_pct": 10.56 },
+    "8176": { "base_ms": 424.22, "cand_ms": 418.5, "saved_ms": 5.71, "speedup_pct": 1.36, "wins": "5/5", "vs_2048_off_pct": 11.72 }
+  },
+  "cli_spec_auto_gen64": {
+    "2048_base_ms": [127.87, 120.58],
+    "2048_cand_ms": [122.11, 115.04],
+    "2048_decode_tok_s": [356.1, 356.2],
+    "4096_base_ms": [263.45, 223.74],
+    "4096_cand_ms": [258.57, 218.32],
+    "4096_decode_tok_s": [249.7, 249.7],
+    "zero_ulp_sha_match": true
+  }
+}

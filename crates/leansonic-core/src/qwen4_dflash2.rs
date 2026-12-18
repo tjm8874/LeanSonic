@@ -4354,8 +4354,12 @@ mod df2_ring_park_tests_694 {
             // Reference (unbatched)
             unsafe { std::env::set_var("LEANSONIC_DF2_PREFILL_BATCH", "0") };
             df2.reset();
-            df2.k_ring_all.copy_from_host_bytes_fenced(&zeros).expect("zero k");
-            df2.v_ring_all.copy_from_host_bytes_fenced(&zeros).expect("zero v");
+            df2.k_ring_all
+                .copy_from_host_bytes_fenced(&zeros)
+                .expect("zero k");
+            df2.v_ring_all
+                .copy_from_host_bytes_fenced(&zeros)
+                .expect("zero v");
             df2.ctx_end = ctx0;
             df2.lo = ctx0.saturating_sub(Q4_DF2_RING - Q4_DF2_BLOCK);
             df2.commit_tap_range(row_start, effective_n)
@@ -4369,8 +4373,12 @@ mod df2_ring_park_tests_694 {
             // Candidate (batched)
             unsafe { std::env::set_var("LEANSONIC_DF2_PREFILL_BATCH", "1") };
             df2.reset();
-            df2.k_ring_all.copy_from_host_bytes_fenced(&zeros).expect("zero k");
-            df2.v_ring_all.copy_from_host_bytes_fenced(&zeros).expect("zero v");
+            df2.k_ring_all
+                .copy_from_host_bytes_fenced(&zeros)
+                .expect("zero k");
+            df2.v_ring_all
+                .copy_from_host_bytes_fenced(&zeros)
+                .expect("zero v");
             df2.ctx_end = ctx0;
             df2.lo = ctx0.saturating_sub(Q4_DF2_RING - Q4_DF2_BLOCK);
             df2.commit_tap_range(row_start, effective_n)
