@@ -109,19 +109,46 @@ pub fn f64_dd_to_bf16_rn(hi: f64, lo: f64) -> (u16, bool) {
         return ((sign | 0x7F80u32) as u16, false);
     }
     if exp_bf16 <= 0 {
-        // Subnormal or underflow in binary32/BF16: apply single-rounding sticky adjustment.
-        let mut s_adj = s;
-        if e != 0.0 {
-            let s_bits = s.to_bits();
-            let same_sign = ((s_bits >> 63) == (e.to_bits() >> 63)) && e != 0.0;
-            let adj_bits = if same_sign {
-                s_bits.saturating_add(1)
-            } else {
-                s_bits.saturating_sub(1)
-            };
-            s_adj = f64::from_bits(adj_bits);
+        // Issue #1181: Single-rounded BF16 subnormal path directly from FP64 mantissa & sticky
+        // residual `e` (mirrors `01_helpers_and_decode.cuh` without intermediate `f32` double
+        // rounding). For `exp_bf16 < -7`, `|s| < 2^-134` and `|e| <= 0.5 ulp(s)` cannot reach
+        // the `2^-134` halfway midpoint, so the result is signed zero (`undecided_tie = false`).
+        if exp_bf16 < -7 {
+            return (sign as u16, false);
         }
-        return (f32_to_bf16_rn(s_adj as f32), false);
+        let shift = (45 + (1 - exp_bf16)) as u32; // 46..=53
+        let full = (1u64 << 52) | mant52;
+        let mut m7 = (full >> shift) as u32;
+        let rem = full & ((1u64 << shift) - 1u64);
+        let half = 1u64 << (shift - 1);
+        let lo_dir: i8 = if e == 0.0 {
+            0
+        } else if (e > 0.0 && s > 0.0) || (e < 0.0 && s < 0.0) {
+            1
+        } else {
+            -1
+        };
+        let mut round_up = false;
+        let mut undecided_tie = false;
+        if rem > half {
+            round_up = true;
+        } else if rem == half {
+            if lo_dir > 0 {
+                round_up = true;
+            } else if lo_dir < 0 {
+                round_up = false;
+            } else {
+                undecided_tie = true;
+                round_up = (m7 & 1u32) != 0;
+            }
+        }
+        if round_up {
+            m7 += 1;
+            if m7 == 128 {
+                return ((sign | (1u32 << 7)) as u16, undecided_tie);
+            }
+        }
+        return ((sign | m7) as u16, undecided_tie);
     }
     let top7 = ((mant52 >> 45) & 0x7Fu64) as u32;
     let rem45 = mant52 & ((1u64 << 45) - 1u64);
@@ -442,6 +469,159 @@ impl Qwen4GpuEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn certunda_bf16_subnormal_lattice_1181() {
+        // Reference legacy double-rounding subnormal path (pre-#1181) to prove red->green detection.
+        let legacy_f64_dd_to_bf16_rn = |hi: f64, lo: f64| -> (u16, bool) {
+            let (s, e) = two_sum_f64(hi, lo);
+            let bits = s.to_bits();
+            let exp_bf16 = (((bits >> 52) & 0x7FFu64) as i32) - 1023 + 127;
+            if exp_bf16 <= 0 {
+                let mut s_adj = s;
+                if e != 0.0 {
+                    let s_bits = s.to_bits();
+                    let same_sign = (s_bits >> 63) == (e.to_bits() >> 63);
+                    s_adj = f64::from_bits(if same_sign {
+                        s_bits.saturating_add(1)
+                    } else {
+                        s_bits.saturating_sub(1)
+                    });
+                }
+                return (f32_to_bf16_rn(s_adj as f32), false);
+            }
+            f64_dd_to_bf16_rn(hi, lo)
+        };
+
+        // Lean rneGrid(h = 2^17) oracle on the uniform 2^-151 integer lattice.
+        let rne_grid_oracle = |k: i64, d: i64| -> (u16, bool) {
+            let h = 1i64 << 17;
+            debug_assert!(d.abs() < h);
+            let mag = if d < 0 {
+                k
+            } else if d > 0 {
+                k + 1
+            } else if (k & 1) == 0 {
+                k
+            } else {
+                k + 1
+            };
+            (mag as u16, d == 0)
+        };
+
+        // 1. Exact #1181 counterexample: 2^-134 + 2^-151 -> 0x0001 (legacy returned 0x0000).
+        let ce_hi = f64::exp2(-134.0) + f64::exp2(-151.0);
+        assert_eq!(f64_dd_to_bf16_rn(ce_hi, 0.0), (0x0001u16, false));
+        assert_eq!(legacy_f64_dd_to_bf16_rn(ce_hi, 0.0), (0x0000u16, false));
+
+        // 2. Normal-input dot product counterexample: w=[2^-67, 2^-75], x=[2^-67, 2^-76].
+        let w = [
+            f32_to_bf16_rn(f32::exp2(-67.0)),
+            f32_to_bf16_rn(f32::exp2(-75.0)),
+        ];
+        let x = [f32::exp2(-67.0), f32::exp2(-76.0)];
+        assert_eq!(exact_dot_bf16_f64_dd_cpu(&w, &x), (0x0001u16, false));
+
+        // 3. Exhaustive 3,584-case lattice sweep: k in 0..=255, d in -3..=3, both signs.
+        let mut val_diffs = 0usize;
+        let mut tie_diffs = 0usize;
+        let mut legacy_sub_val_diffs = 0usize;
+        let mut legacy_sub_tie_diffs = 0usize;
+        let unit = f64::exp2(-151.0);
+        let mut cases = 0usize;
+        for k in 0i64..=255 {
+            for d in -3i64..=3 {
+                let mag_f64 = (((2 * k + 1) * (1i64 << 17) + d) as f64) * unit;
+                let (exp_mag, exp_tie) = rne_grid_oracle(k, d);
+                for neg in [false, true] {
+                    cases += 1;
+                    let hi = if neg { -mag_f64 } else { mag_f64 };
+                    let sign = if neg { 0x8000u16 } else { 0u16 };
+                    let expected = sign | exp_mag;
+                    let (got, got_tie) = f64_dd_to_bf16_rn(hi, 0.0);
+                    if got != expected {
+                        val_diffs += 1;
+                    }
+                    if got_tie != exp_tie {
+                        tie_diffs += 1;
+                    }
+                    if k <= 127 {
+                        let (l_got, l_tie) = legacy_f64_dd_to_bf16_rn(hi, 0.0);
+                        if l_got != expected {
+                            legacy_sub_val_diffs += 1;
+                        }
+                        if l_tie != exp_tie {
+                            legacy_sub_tie_diffs += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 3584);
+        assert_eq!(val_diffs, 0, "new subnormal path must have 0 value diffs");
+        assert_eq!(
+            tie_diffs, 0,
+            "new subnormal path must have 0 tie-flag diffs"
+        );
+        assert_eq!(
+            legacy_sub_val_diffs, 512,
+            "legacy f32 cast must fail 512 subnormal cases (k=0..127, d=±1,±2)"
+        );
+        assert_eq!(
+            legacy_sub_tie_diffs, 256,
+            "legacy f32 cast must miss all 256 subnormal exact ties (k=0..127, d=0)"
+        );
+
+        // 4. Carry into minimum normal (0x0080 / 0x8080), negative zero, and midpoint ±tiny lo.
+        let tiny = f64::exp2(-190.0);
+        for k in 0i64..=127 {
+            let mid = (((2 * k + 1) * (1i64 << 17)) as f64) * unit;
+            for neg in [false, true] {
+                let sign = if neg { 0x8000u16 } else { 0u16 };
+                let hi = if neg { -mid } else { mid };
+                let (b_away, t_away) = f64_dd_to_bf16_rn(hi, if neg { -tiny } else { tiny });
+                let (b_zero, t_zero) = f64_dd_to_bf16_rn(hi, if neg { tiny } else { -tiny });
+                assert_eq!(b_away, sign | ((k + 1) as u16));
+                assert!(!t_away);
+                assert_eq!(b_zero, sign | (k as u16));
+                assert!(!t_zero);
+            }
+        }
+        // Carry k=127 -> 0x0080 / 0x8080
+        let k127_mid = ((255i64 * (1i64 << 17)) as f64) * unit;
+        assert_eq!(f64_dd_to_bf16_rn(k127_mid, 0.0), (0x0080u16, true));
+        assert_eq!(f64_dd_to_bf16_rn(-k127_mid, 0.0), (0x8080u16, true));
+        assert_eq!(f64_dd_to_bf16_rn(k127_mid + unit, 0.0), (0x0080u16, false));
+        assert_eq!(f64_dd_to_bf16_rn(-k127_mid - unit, 0.0), (0x8080u16, false));
+        // Signed zero preservation (IEEE-754: -0.0 + -0.0 = -0.0, while -0.0 + +0.0 = +0.0)
+        assert_eq!(f64_dd_to_bf16_rn(-0.0, -0.0), (0x8000u16, false));
+        assert_eq!(f64_dd_to_bf16_rn(-0.0, 0.0), (0x0000u16, false));
+        assert_eq!(
+            f64_dd_to_bf16_rn(-f64::exp2(-135.0), 0.0),
+            (0x8000u16, false)
+        );
+        assert_eq!(
+            f64_dd_to_bf16_rn(-f64::exp2(-134.0), 0.0),
+            (0x8000u16, true)
+        );
+        assert_eq!(
+            f64_dd_to_bf16_rn(-f64::exp2(-134.0), tiny),
+            (0x8000u16, false)
+        );
+        assert_eq!(
+            f64_dd_to_bf16_rn(-f64::exp2(-134.0), -tiny),
+            (0x8001u16, false)
+        );
+        // Subnormal f64 input (exp64 == 0) underflows cleanly to signed zero.
+        assert_eq!(
+            f64_dd_to_bf16_rn(f64::from_bits(1), 0.0),
+            (0x0000u16, false)
+        );
+        assert_eq!(
+            f64_dd_to_bf16_rn(f64::from_bits((1u64 << 63) | 1), 0.0),
+            (0x8000u16, false)
+        );
+    }
 
     #[test]
     fn certunda_bf16_exact_midpoint_ties_and_ulp_boundaries() {
