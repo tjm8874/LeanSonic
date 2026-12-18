@@ -324,7 +324,7 @@ impl Qwen4GpuEngine {
         let mut share_ids = BTreeMap::new();
         if shared_q6 {
             if !matches!(kv_mode, 1 | 2)
-                || !ctx.compute_capability().is_some_and(|(maj, _)| maj >= 12)
+                || ctx.compute_capability().is_none_or(|(maj, _)| maj < 12)
             {
                 return Err("adaptive Q6 requires Blackwell sm_120+ and INT8/NVFP4 KV".into());
             }
