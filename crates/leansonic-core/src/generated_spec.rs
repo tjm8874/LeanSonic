@@ -262,6 +262,7 @@ pub const SALT_MIN_LIFE_TABLE_SAMPLES_SSOT: u64 = 4;
 pub const CGROUP_V1_UNLIMITED_THRESHOLD_SSOT: u64 = 1152921504606846976;
 pub const HEAP_TRIM_MIN_DESTROYED_BYTES_SSOT: usize = 8388608;
 pub const REASONING_HISTORY_CACHE_MAX_ENTRIES_SSOT: usize = 512;
+pub const DISK_EVICT_DEFAULT_MAX_IDLE_AGE_SSOT: u64 = 16;
 
 /// SSOT constants for Cold-SSD Episodic Recall & Budget-Gated MMR (`episodic_recall.rs`, Issue `#1083`).
 pub const EPISODIC_REC_HEADER_BYTES_SSOT: usize = 56;

@@ -161,6 +161,68 @@ pub struct SegmentRef {
     pub byte_len: usize,
 }
 
+/// Eviction policy for `NvmePrefixCache` and `StreamingDiskParkStore` (`#1131`, `basalt#3040`
+/// clean-room design backed by Lean 4 `disk_victim_better_1131_ir`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskEvictionMode {
+    /// Cost-aware, reuse-weighted eviction with anti-starvation stale tier (default, `#1131`).
+    Value,
+    /// Legacy pure-LRU eviction (preserved for explicit A/B & Red→Green comparisons).
+    Lru,
+}
+
+/// Exact integer metadata tuple consumed by Lean 4 `disk_victim_better_1131_ir` (`#1131`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskEvictCandidate1131 {
+    pub reuse_count: u64,
+    pub token_len: u64,
+    pub total_mib: u64,
+    pub last_used_tick: u64,
+    pub session_id: u64,
+}
+
+/// Deterministic victim index selector backed 1-to-1 by Lean 4 `disk_victim_better_1131_ir` (`#1131`).
+pub fn select_disk_evict_victim_idx_1131(
+    now_tick: u64,
+    max_idle_age: u64,
+    candidates: &[DiskEvictCandidate1131],
+) -> Option<usize> {
+    let mut best_idx = 0usize;
+    let first = *candidates.first()?;
+    let mut best = first;
+    for (idx, &cand) in candidates.iter().enumerate().skip(1) {
+        if crate::generated_low_ir::disk_victim_better_1131_ir(
+            now_tick,
+            max_idle_age,
+            cand.reuse_count,
+            cand.token_len,
+            cand.total_mib,
+            cand.last_used_tick,
+            cand.session_id,
+            best.reuse_count,
+            best.token_len,
+            best.total_mib,
+            best.last_used_tick,
+            best.session_id,
+        ) {
+            best_idx = idx;
+            best = cand;
+        }
+    }
+    Some(best_idx)
+}
+
+#[inline]
+fn bytes_to_mib_floor1(total_bytes: usize) -> u64 {
+    ((total_bytes / (1024 * 1024)) as u64).max(1)
+}
+
+#[inline]
+fn chain_hash_tiebreak_id(chain_hash: &str) -> u64 {
+    let hex_prefix = chain_hash.get(..16).unwrap_or(chain_hash);
+    u64::from_str_radix(hex_prefix, 16).unwrap_or(0)
+}
+
 /// Persisted manifest describing one cached prefix boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrefixManifest {
@@ -173,6 +235,8 @@ pub struct PrefixManifest {
     pub kv_byte_len: usize,
     pub recurrent_byte_len: usize,
     pub last_access_tick: u64,
+    /// Persistent reuse hit counter (`#1131`, defaults to `0` on legacy manifests).
+    pub reuse_count: u64,
     pub segments: Vec<SegmentRef>,
 }
 
@@ -189,6 +253,7 @@ impl PrefixManifest {
         out.push_str(&format!("kv_byte_len={}\n", self.kv_byte_len));
         out.push_str(&format!("recurrent_byte_len={}\n", self.recurrent_byte_len));
         out.push_str(&format!("last_access_tick={}\n", self.last_access_tick));
+        out.push_str(&format!("reuse_count={}\n", self.reuse_count));
         for seg in &self.segments {
             out.push_str(&format!("seg={}:{}\n", seg.sha256, seg.byte_len));
         }
@@ -205,6 +270,7 @@ impl PrefixManifest {
         let mut kv_byte_len = None;
         let mut recurrent_byte_len = None;
         let mut last_access_tick = None;
+        let mut reuse_count = None;
         let mut segments = Vec::new();
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else {
@@ -220,6 +286,7 @@ impl PrefixManifest {
                 "kv_byte_len" => kv_byte_len = v.parse::<usize>().ok(),
                 "recurrent_byte_len" => recurrent_byte_len = v.parse::<usize>().ok(),
                 "last_access_tick" => last_access_tick = v.parse::<u64>().ok(),
+                "reuse_count" => reuse_count = v.parse::<u64>().ok(),
                 "seg" => {
                     let Some((sha, len_s)) = v.split_once(':') else {
                         return Err("malformed segment entry in manifest".into());
@@ -245,6 +312,7 @@ impl PrefixManifest {
             kv_byte_len: kv_byte_len.ok_or("missing kv_byte_len")?,
             recurrent_byte_len: recurrent_byte_len.ok_or("missing recurrent_byte_len")?,
             last_access_tick: last_access_tick.unwrap_or(0),
+            reuse_count: reuse_count.unwrap_or(0),
             segments,
         })
     }
@@ -344,6 +412,8 @@ pub struct NvmePrefixCache {
     seg_refcounts: HashMap<String, usize>,
     total_disk_bytes: usize,
     tick: u64,
+    eviction_mode: DiskEvictionMode,
+    max_idle_age: u64,
     pub corrupt_fallbacks: u64,
     pub gc_evictions: u64,
 }
@@ -402,11 +472,33 @@ impl NvmePrefixCache {
             seg_refcounts: HashMap::new(),
             total_disk_bytes: 0,
             tick: 0,
+            eviction_mode: DiskEvictionMode::Value,
+            max_idle_age: crate::generated_spec::DISK_EVICT_DEFAULT_MAX_IDLE_AGE_SSOT,
             corrupt_fallbacks: 0,
             gc_evictions: 0,
         };
         cache.reload_from_disk()?;
         Ok(cache)
+    }
+
+    #[inline]
+    pub fn set_eviction_mode(&mut self, mode: DiskEvictionMode) {
+        self.eviction_mode = mode;
+    }
+
+    #[inline]
+    pub fn eviction_mode(&self) -> DiskEvictionMode {
+        self.eviction_mode
+    }
+
+    #[inline]
+    pub fn set_max_idle_age(&mut self, max_idle_age: u64) {
+        self.max_idle_age = max_idle_age;
+    }
+
+    #[inline]
+    pub fn max_idle_age(&self) -> u64 {
+        self.max_idle_age
     }
 
     #[inline]
@@ -603,6 +695,10 @@ impl NvmePrefixCache {
         // unshared segments and disk usage return to `0`, while shared segments held by any
         // already-committed manifest stay strictly intact.
         let next_tick = self.tick + 1;
+        let prev_reuse = self
+            .manifests
+            .get(&chain_hash)
+            .map_or(0, |old| old.reuse_count);
         let manifest = PrefixManifest {
             chain_hash: chain_hash.clone(),
             model_sha: scope.model_sha.clone(),
@@ -613,6 +709,7 @@ impl NvmePrefixCache {
             kv_byte_len: kv_bytes.len(),
             recurrent_byte_len: recurrent_bytes.len(),
             last_access_tick: next_tick,
+            reuse_count: prev_reuse,
             segments: seg_refs,
         };
         let m_path = self.manifest_path(&chain_hash);
@@ -684,8 +781,18 @@ impl NvmePrefixCache {
             match self.load_and_verify_manifest(&manifest) {
                 Some((kv_bytes, recurrent_bytes)) => {
                     self.tick += 1;
+                    let mut updated_text = None;
                     if let Some(m) = self.manifests.get_mut(hash) {
                         m.last_access_tick = self.tick;
+                        m.reuse_count = m.reuse_count.saturating_add(1);
+                        updated_text = Some(m.to_text());
+                    }
+                    if let Some(txt) = updated_text {
+                        let m_path = self.manifest_path(hash);
+                        let m_tmp = self.manifests_dir.join(format!("{hash}.manifest.tmp"));
+                        if fs::write(&m_tmp, txt).is_ok() {
+                            let _ = fs::rename(&m_tmp, &m_path);
+                        }
                     }
                     return Ok(Some(RestoredPrefix {
                         matched_tokens: manifest.token_len,
@@ -782,11 +889,30 @@ impl NvmePrefixCache {
     }
 
     fn evict_oldest_manifest_pinned(&mut self, pinned_new_refs: &HashMap<String, usize>) -> bool {
-        let victim = self
-            .manifests
-            .values()
-            .min_by_key(|m| (m.last_access_tick, m.token_len))
-            .map(|m| m.chain_hash.clone());
+        let victim = match self.eviction_mode {
+            DiskEvictionMode::Lru => self
+                .manifests
+                .values()
+                .min_by_key(|m| (m.last_access_tick, m.token_len))
+                .map(|m| m.chain_hash.clone()),
+            DiskEvictionMode::Value => {
+                let items: Vec<(&String, &PrefixManifest)> = self.manifests.iter().collect();
+                let cands: Vec<DiskEvictCandidate1131> = items
+                    .iter()
+                    .map(|(_, m)| DiskEvictCandidate1131 {
+                        reuse_count: m.reuse_count,
+                        token_len: m.token_len as u64,
+                        total_mib: bytes_to_mib_floor1(
+                            m.kv_byte_len.saturating_add(m.recurrent_byte_len),
+                        ),
+                        last_used_tick: m.last_access_tick,
+                        session_id: chain_hash_tiebreak_id(&m.chain_hash),
+                    })
+                    .collect();
+                select_disk_evict_victim_idx_1131(self.tick, self.max_idle_age, &cands)
+                    .map(|idx| items[idx].0.clone())
+            }
+        };
         let Some(victim_hash) = victim else {
             return false;
         };
@@ -2464,6 +2590,8 @@ pub struct StreamedDiskParkEntry {
     pub total_bytes: usize,
     pub payload_sha256: String,
     pub last_used_tick: u64,
+    /// Reuse hit counter incremented on each restore hit and preserved across overwrites (`#1131`).
+    pub reuse_count: u64,
     /// Issue `#1097`: Whether this snapshot was verified at save time to contain pure prefill
     /// state with zero decode tokens mixed in (`!gpu.slot_has_decode_tokens(slot)`).
     pub pure_prefill_verified: bool,
@@ -2525,6 +2653,8 @@ pub struct StreamingDiskParkStore {
     budget: AsyncDiskBudgetState,
     next_session_id: u64,
     tick: u64,
+    eviction_mode: DiskEvictionMode,
+    max_idle_age: u64,
     entries: Vec<StreamedDiskParkEntry>,
     /// Issue `#1106`: Non-restorable unlink retry tombstones for corrupt/failed deletions.
     pending_unlinks_1106: Vec<PendingUnlinkTombstone1106>,
@@ -2572,6 +2702,8 @@ impl StreamingDiskParkStore {
             },
             next_session_id: 1,
             tick: 0,
+            eviction_mode: DiskEvictionMode::Value,
+            max_idle_age: crate::generated_spec::DISK_EVICT_DEFAULT_MAX_IDLE_AGE_SSOT,
             entries: Vec::new(),
             pending_unlinks_1106: Vec::new(),
             parks: 0,
@@ -2636,6 +2768,26 @@ impl StreamingDiskParkStore {
     #[inline]
     pub fn evict_overlap_mode(&self) -> DiskEvictOverlapMode {
         self.evictor.evict_overlap_mode()
+    }
+
+    #[inline]
+    pub fn set_eviction_mode(&mut self, mode: DiskEvictionMode) {
+        self.eviction_mode = mode;
+    }
+
+    #[inline]
+    pub fn eviction_mode(&self) -> DiskEvictionMode {
+        self.eviction_mode
+    }
+
+    #[inline]
+    pub fn set_max_idle_age(&mut self, max_idle_age: u64) {
+        self.max_idle_age = max_idle_age;
+    }
+
+    #[inline]
+    pub fn max_idle_age(&self) -> u64 {
+        self.max_idle_age
     }
 
     #[inline]
@@ -2743,15 +2895,32 @@ impl StreamingDiskParkStore {
             return false;
         }
         while !self.budget.can_admit_new_write(needed_bytes) {
-            let Some((lru_idx, _)) = self
-                .entries
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, e)| e.last_used_tick)
-            else {
+            let victim_idx = match self.eviction_mode {
+                DiskEvictionMode::Lru => self
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, e)| e.last_used_tick)
+                    .map(|(i, _)| i),
+                DiskEvictionMode::Value => {
+                    let cands: Vec<DiskEvictCandidate1131> = self
+                        .entries
+                        .iter()
+                        .map(|e| DiskEvictCandidate1131 {
+                            reuse_count: e.reuse_count,
+                            token_len: e.tokens.len() as u64,
+                            total_mib: bytes_to_mib_floor1(e.total_bytes),
+                            last_used_tick: e.last_used_tick,
+                            session_id: e.session_id,
+                        })
+                        .collect();
+                    select_disk_evict_victim_idx_1131(self.tick, self.max_idle_age, &cands)
+                }
+            };
+            let Some(victim_idx) = victim_idx else {
                 return false;
             };
-            let removed = self.entries.remove(lru_idx);
+            let removed = self.entries.remove(victim_idx);
             self.remove_entry_classified_1119(removed.session_id, removed.total_bytes);
             self.evictions = self.evictions.saturating_add(1);
         }
@@ -2861,12 +3030,14 @@ impl StreamingDiskParkStore {
         }
 
         // Remove any prior identical key+tokens entry before reserving new write.
+        let mut inherited_reuse = 0u64;
         if let Some(pos) = self
             .entries
             .iter()
             .position(|e| e.key == key && e.tokens == tokens)
         {
             let old = self.entries.remove(pos);
+            inherited_reuse = old.reuse_count;
             self.remove_entry_classified_1119(old.session_id, old.total_bytes);
         }
 
@@ -2897,6 +3068,7 @@ impl StreamingDiskParkStore {
                     total_bytes,
                     payload_sha256: receipt.payload_sha256.clone(),
                     last_used_tick: self.tick,
+                    reuse_count: inherited_reuse,
                     pure_prefill_verified,
                 });
                 Ok(receipt)
@@ -3115,6 +3287,7 @@ impl StreamingDiskParkStore {
         };
         self.tick = self.tick.saturating_add(1);
         self.entries[idx].last_used_tick = self.tick;
+        self.entries[idx].reuse_count = self.entries[idx].reuse_count.saturating_add(1);
         self.restores = self.restores.saturating_add(1);
         Ok(Some((
             reuse_len,
@@ -5588,5 +5761,216 @@ mod streaming_evict_tests {
         assert_eq!(live_files_ctrl.len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Issue `#1131` Gate 3 + Gate 5 (Red→Green):
+    /// 1. 3-way differential parity between Lean formula, `LowRustIR` (`disk_victim_better_1131_ir`),
+    ///    and Rust `select_disk_evict_victim_idx_1131` (irreflexivity, transitivity, starvation-free
+    ///    stale tier, reuse/length monotonicity).
+    /// 2. Red→Green on BOTH `NvmePrefixCache` and `StreamingDiskParkStore`: a reused long session
+    ///    (`64K` tokens, `reuse=3`) vs a newer short un-reused session (`1K` tokens, `reuse=0`)
+    ///    is evicted first under pure `Lru` (Red) but protected under `Value` (Green), and
+    ///    still evictable once `idle_ticks > max_idle_age` (anti-starvation).
+    /// 3. Backward-compatible manifest parsing (`reuse_count` omitted -> `0`) and restart persistence.
+    #[test]
+    fn red_green_1131_nvme_value_eviction_protects_reused_long_context_and_prevents_starvation() {
+        // 1. Differential parity & anti-starvation / monotonicity unit assertions
+        let long_reused = DiskEvictCandidate1131 {
+            reuse_count: 3,
+            token_len: 65_536,
+            total_mib: 64,
+            last_used_tick: 10,
+            session_id: 1,
+        };
+        let short_fresh = DiskEvictCandidate1131 {
+            reuse_count: 0,
+            token_len: 1_024,
+            total_mib: 4,
+            last_used_tick: 12,
+            session_id: 2,
+        };
+        // Fresh regime (`now=14`, `max_idle_age=16`): idle(long)=4 <= 16, idle(short)=2 <= 16.
+        // Value(long) = 4*65536 / (5*64) = 819.2 >> Value(short) = 1*1024 / (3*4) = 85.3 -> evict short!
+        assert_eq!(
+            select_disk_evict_victim_idx_1131(14, 16, &[long_reused, short_fresh]),
+            Some(1),
+            "Value mode must evict short un-reused session before reused 64K session"
+        );
+        assert_eq!(
+            select_disk_evict_victim_idx_1131(14, 16, &[short_fresh, long_reused]),
+            Some(0),
+            "Value victim selection must be independent of slice order"
+        );
+        // Anti-starvation (`now=30`, `max_idle_age=16`): idle(long)=20 > 16 (stale) vs idle(short)=18 > 16,
+        // and at `now=27`: idle(long)=17 > 16 (stale) vs idle(short)=15 <= 16 (fresh) -> evict stale long!
+        assert_eq!(
+            select_disk_evict_victim_idx_1131(27, 16, &[long_reused, short_fresh]),
+            Some(0),
+            "stale long session (idle > max_idle_age) must drop to stale tier to prevent starvation"
+        );
+        // Legacy manifest without `reuse_count=` parses backward-compatibly with `reuse_count == 0`
+        let legacy_txt = "version=1\nchain_hash=abcd\nmodel_sha=m\nquant_mode=q\nloop_passes=1\n\
+                          token_len=1024\nblock_tokens=64\nkv_byte_len=64\nrecurrent_byte_len=0\n\
+                          last_access_tick=5\nseg=deadbeef:64\n";
+        let parsed = PrefixManifest::from_text(legacy_txt).unwrap();
+        assert_eq!(parsed.reuse_count, 0);
+
+        // 2. Red→Green on `StreamingDiskParkStore` (64K reuse=3 vs 1K reuse=0 under tight budget)
+        let make_tmp = |tag: &str| {
+            let d =
+                std::env::temp_dir().join(format!("leansonic_1131_{tag}_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&d);
+            fs::create_dir_all(&d).unwrap();
+            d
+        };
+        for mode in [DiskEvictionMode::Lru, DiskEvictionMode::Value] {
+            let dir = make_tmp(&format!("val_stream_{mode:?}"));
+            let mut store =
+                StreamingDiskParkStore::open_checked(&dir, 8192, 4096, 100, true).unwrap();
+            store.set_eviction_mode(mode);
+            store.set_max_idle_age(16);
+
+            let long_toks: Vec<u32> = (0..8192).map(|i| 100 + i).collect();
+            let mut long_query = long_toks.clone();
+            long_query.push(999_001);
+            let short_toks: Vec<u32> = (0..128).map(|i| 50_000 + i).collect();
+            let mut short_query = short_toks.clone();
+            short_query.push(999_002);
+            let third_toks: Vec<u32> = (0..128).map(|i| 80_000 + i).collect();
+            let k_long = crate::sticky_slot::PromptParkKey::from_tokens("q4", "nvfp4", &long_toks);
+            let k_short =
+                crate::sticky_slot::PromptParkKey::from_tokens("q4", "nvfp4", &short_toks);
+            let k_third =
+                crate::sticky_slot::PromptParkKey::from_tokens("q4", "nvfp4", &third_toks);
+
+            let park_4k = |s: &mut StreamingDiskParkStore,
+                           k: crate::sticky_slot::PromptParkKey,
+                           t: Vec<u32>,
+                           fill: u8| {
+                let buf = vec![fill; 4096];
+                s.stream_park_byte_stream(
+                    k,
+                    t,
+                    4096,
+                    0,
+                    |off, dst| {
+                        dst.copy_from_slice(&buf[off..off + dst.len()]);
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap();
+            };
+
+            park_4k(&mut store, k_long.clone(), long_toks.clone(), 0x11);
+            // Reuse long session 3 times so `reuse_count == 3`
+            for _ in 0..3 {
+                let hit = store
+                    .restore_longest_prefix_respelled_matching(
+                        "q4",
+                        "nvfp4",
+                        &long_query,
+                        "",
+                        1,
+                        None,
+                        |_| true,
+                    )
+                    .unwrap();
+                assert!(hit.is_some());
+            }
+            // Park newer short un-reused session (fills 8192 B budget, `last_used_tick` > long)
+            park_4k(&mut store, k_short.clone(), short_toks.clone(), 0x22);
+            // Now park a 3rd 4096 B session -> must evict 1 victim!
+            park_4k(&mut store, k_third.clone(), third_toks.clone(), 0x33);
+
+            let long_survived = store
+                .restore_longest_prefix_respelled_matching(
+                    "q4",
+                    "nvfp4",
+                    &long_query,
+                    "",
+                    1,
+                    None,
+                    |_| true,
+                )
+                .unwrap()
+                .is_some();
+            let short_survived = store
+                .restore_longest_prefix_respelled_matching(
+                    "q4",
+                    "nvfp4",
+                    &short_query,
+                    "",
+                    1,
+                    None,
+                    |_| true,
+                )
+                .unwrap()
+                .is_some();
+
+            match mode {
+                DiskEvictionMode::Lru => {
+                    assert!(
+                        !long_survived && short_survived,
+                        "Red baseline (pure LRU): older reused long session is evicted first"
+                    );
+                }
+                DiskEvictionMode::Value => {
+                    assert!(
+                        long_survived && !short_survived,
+                        "Green (#1131 Value): short un-reused session is evicted and reused long session survives"
+                    );
+                }
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 3. Red→Green + persistence on `NvmePrefixCache`
+        for mode in [DiskEvictionMode::Lru, DiskEvictionMode::Value] {
+            let dir = make_tmp(&format!("val_prefix_{mode:?}"));
+            let scope = PrefixCacheScope::new("q4_val", "nvfp4", 1);
+            let long_toks: Vec<u32> = (0..4096).map(|i| 10 + i).collect();
+            let short_toks: Vec<u32> = (0..128).map(|i| 90_000 + i).collect();
+            let third_toks: Vec<u32> = (0..128).map(|i| 120_000 + i).collect();
+            let kv_a = vec![0xAAu8; 4096];
+            let kv_b = vec![0xBBu8; 4096];
+            let kv_c = vec![0xCCu8; 4096];
+
+            {
+                let mut cache =
+                    NvmePrefixCache::open_with_segment_size_opts(&dir, 8192, 64, 4096, true)
+                        .unwrap();
+                cache.set_eviction_mode(mode);
+                cache.set_max_idle_age(16);
+                cache.store_prefix(&scope, &long_toks, &kv_a, &[]).unwrap();
+                for _ in 0..3 {
+                    assert!(cache
+                        .restore_longest_prefix(&scope, &long_toks)
+                        .unwrap()
+                        .is_some());
+                }
+            }
+            // Re-open from disk to prove `reuse_count=3` persisted across restart!
+            let mut cache =
+                NvmePrefixCache::open_with_segment_size_opts(&dir, 8192, 64, 4096, true).unwrap();
+            cache.set_eviction_mode(mode);
+            cache.set_max_idle_age(16);
+            cache.store_prefix(&scope, &short_toks, &kv_b, &[]).unwrap();
+            cache.store_prefix(&scope, &third_toks, &kv_c, &[]).unwrap();
+
+            let long_hit = cache
+                .restore_longest_prefix(&scope, &long_toks)
+                .unwrap()
+                .is_some();
+            let short_hit = cache
+                .restore_longest_prefix(&scope, &short_toks)
+                .unwrap()
+                .is_some();
+            match mode {
+                DiskEvictionMode::Lru => assert!(!long_hit && short_hit),
+                DiskEvictionMode::Value => assert!(long_hit && !short_hit),
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

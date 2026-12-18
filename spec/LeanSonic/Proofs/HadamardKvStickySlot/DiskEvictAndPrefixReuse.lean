@@ -1107,4 +1107,325 @@ theorem nvme_pre_read_respell_eff_len_boundary_1059 :
     canReuseQwen4PrefixZeroUlp1032 65632 65600 4096 true false = true := by
   decide
 
+-- ============================================================================
+-- Issue #1131: Cost-Aware, Reuse-Weighted NVMe Value Eviction (Lean 4 SSOT + LowRustIR)
+-- ============================================================================
+
+/-- Default anti-starvation max idle ticks before an NVMe entry drops to stale tier (`#1131`). -/
+def diskEvictDefaultMaxIdleAge1131 : Nat := 16
+
+/-- Bounded integer scaling caps guaranteeing exact overflow-free `u64` cross-multiplication:
+    `1025 * 1,048,576 * 65,537 * 65,536 = 4,615,274,779,984,896,000 < u64::MAX`. -/
+def diskEvictMaxReuseCap1131 : Nat := 1024
+def diskEvictMaxTokenCap1131 : Nat := 1048576
+def diskEvictMaxIdleCap1131 : Nat := 65536
+def diskEvictMaxMibCap1131 : Nat := 65536
+
+structure DiskValueMeta1131 where
+  reuseCount : Nat
+  tokenLen : Nat
+  totalMib : Nat
+  lastUsedTick : Nat
+  sessionId : Nat
+  deriving DecidableEq, Repr
+
+/-- Exact integer numerator `(1 + min(reuse, 1024)) * min(max(tokenLen, 1), 1048576)`. -/
+def diskValueNum1131 (reuseCount tokenLen : Nat) : Nat :=
+  (1 + Nat.min reuseCount diskEvictMaxReuseCap1131) *
+    Nat.min (Nat.max tokenLen 1) diskEvictMaxTokenCap1131
+
+/-- Exact integer denominator `(1 + min(idle, 65536)) * min(max(totalMib, 1), 65536)`. -/
+def diskValueDen1131 (idleTicks totalMib : Nat) : Nat :=
+  (1 + Nat.min idleTicks diskEvictMaxIdleCap1131) *
+    Nat.min (Nat.max totalMib 1) diskEvictMaxMibCap1131
+
+private theorem diskValueNum1131_pos_and_le (r t : Nat) :
+    1 ≤ diskValueNum1131 r t ∧ diskValueNum1131 r t ≤ 1025 * 1048576 := by
+  unfold diskValueNum1131 diskEvictMaxReuseCap1131 diskEvictMaxTokenCap1131
+  have hr : Nat.min r 1024 ≤ 1024 := Nat.min_le_right r 1024
+  have ht1 : 1 ≤ Nat.max t 1 := Nat.le_max_right t 1
+  have h1 : 1 ≤ 1 + Nat.min r 1024 := by omega
+  have h2 : 1 + Nat.min r 1024 ≤ 1025 := by omega
+  have h3 : 1 ≤ Nat.min (Nat.max t 1) 1048576 := Nat.le_min.mpr ⟨ht1, by decide⟩
+  have h4 : Nat.min (Nat.max t 1) 1048576 ≤ 1048576 := Nat.min_le_right _ _
+  exact ⟨Nat.mul_le_mul h1 h3, Nat.mul_le_mul h2 h4⟩
+
+private theorem diskValueDen1131_pos_and_le (i m : Nat) :
+    1 ≤ diskValueDen1131 i m ∧ diskValueDen1131 i m ≤ 65537 * 65536 := by
+  unfold diskValueDen1131 diskEvictMaxIdleCap1131 diskEvictMaxMibCap1131
+  have hi : Nat.min i 65536 ≤ 65536 := Nat.min_le_right i 65536
+  have hm1 : 1 ≤ Nat.max m 1 := Nat.le_max_right m 1
+  have h1 : 1 ≤ 1 + Nat.min i 65536 := by omega
+  have h2 : 1 + Nat.min i 65536 ≤ 65537 := by omega
+  have h3 : 1 ≤ Nat.min (Nat.max m 1) 65536 := Nat.le_min.mpr ⟨hm1, by decide⟩
+  have h4 : Nat.min (Nat.max m 1) 65536 ≤ 65536 := Nat.min_le_right _ _
+  exact ⟨Nat.mul_le_mul h1 h3, Nat.mul_le_mul h2 h4⟩
+
+private theorem diskValueCross_le_u64 (r t i m : Nat) :
+    diskValueNum1131 r t * diskValueDen1131 i m ≤ LeanSonic.Core.HardwareAxioms.u64MaxNat := by
+  have hn := (diskValueNum1131_pos_and_le r t).2
+  have hd := (diskValueDen1131_pos_and_le i m).2
+  have hmul : diskValueNum1131 r t * diskValueDen1131 i m ≤ (1025 * 1048576) * (65537 * 65536) :=
+    Nat.mul_le_mul hn hd
+  have hbound : (1025 * 1048576) * (65537 * 65536) ≤ LeanSonic.Core.HardwareAxioms.u64MaxNat := by
+    decide
+  exact Nat.le_trans hmul hbound
+
+/-- Exact integer Value-Eviction victim comparator (`true` iff `a` should be evicted BEFORE `b`):
+    1. Anti-starvation tier: stale (`idle > maxIdleAge`) is ALWAYS evicted before fresh (`idle ≤ maxIdleAge`).
+    2. Within same tier: strictly smaller value `num(a)/den(a) < num(b)/den(b)` via exact cross-multiplication
+       `num(a) * den(b) < num(b) * den(a)`.
+    3. Deterministic tie-break: older `lastUsedTick`, then shorter `tokenLen`, then smaller `sessionId`. -/
+def diskVictimBetter1131 (nowTick maxIdleAge : Nat) (a b : DiskValueMeta1131) : Bool :=
+  let idleA := nowTick - a.lastUsedTick
+  let idleB := nowTick - b.lastUsedTick
+  let staleA := decide (maxIdleAge < idleA)
+  let staleB := decide (maxIdleAge < idleB)
+  if staleA && !staleB then true
+  else if !staleA && staleB then false
+  else
+    let lhs := diskValueNum1131 a.reuseCount a.tokenLen * diskValueDen1131 idleB b.totalMib
+    let rhs := diskValueNum1131 b.reuseCount b.tokenLen * diskValueDen1131 idleA a.totalMib
+    if lhs < rhs then true
+    else if rhs < lhs then false
+    else if a.lastUsedTick < b.lastUsedTick then true
+    else if b.lastUsedTick < a.lastUsedTick then false
+    else if a.tokenLen < b.tokenLen then true
+    else if b.tokenLen < a.tokenLen then false
+    else decide (a.sessionId < b.sessionId)
+
+/-- **Theorem 1 (`disk_victim_better_irrefl_1131`, Issue #1131 — Strict Irreflexivity)**:
+    No entry is ever preferred over itself as an eviction victim. -/
+theorem disk_victim_better_irrefl_1131 (nowTick maxIdleAge : Nat) (a : DiskValueMeta1131) :
+    diskVictimBetter1131 nowTick maxIdleAge a a = false := by
+  unfold diskVictimBetter1131
+  cases h : decide (maxIdleAge < nowTick - a.lastUsedTick) <;> simp
+
+private theorem cross_mul_lt_trans {na nb nc da db dc : Nat}
+    (hda : 0 < da) (_hdb : 0 < db) (hdc : 0 < dc)
+    (h1 : na * db ≤ nb * da) (h2 : nb * dc ≤ nc * db)
+    (hStrict : na * db < nb * da ∨ nb * dc < nc * db) :
+    na * dc < nc * da := by
+  have h1' : na * db * dc ≤ nb * da * dc := Nat.mul_le_mul_right dc h1
+  have h2' : nb * dc * da ≤ nc * db * da := Nat.mul_le_mul_right da h2
+  have hMid : nb * da * dc = nb * dc * da := by
+    rw [Nat.mul_assoc, Nat.mul_comm da dc, ← Nat.mul_assoc]
+  have hL : na * dc * db = na * db * dc := by
+    rw [Nat.mul_assoc, Nat.mul_comm dc db, ← Nat.mul_assoc]
+  have hR : nc * da * db = nc * db * da := by
+    rw [Nat.mul_assoc, Nat.mul_comm da db, ← Nat.mul_assoc]
+  have hProdLt : na * dc * db < nc * da * db := by
+    rcases hStrict with hs1 | hs2
+    · have h1s : na * db * dc < nb * da * dc := Nat.mul_lt_mul_of_pos_right hs1 hdc
+      rw [hL, hR]; exact Nat.lt_of_lt_of_le (hMid ▸ h1s) h2'
+    · have h2s : nb * dc * da < nc * db * da := Nat.mul_lt_mul_of_pos_right hs2 hda
+      rw [hL, hR]; exact Nat.lt_of_le_of_lt (hMid ▸ h1') h2s
+  exact Nat.lt_of_mul_lt_mul_right hProdLt
+
+private theorem cross_mul_eq_trans {na nb nc da db dc : Nat}
+    (hdb : 0 < db)
+    (h1 : na * db = nb * da) (h2 : nb * dc = nc * db) :
+    na * dc = nc * da := by
+  have hProd : na * dc * db = nc * da * db := by
+    calc na * dc * db = na * db * dc := by rw [Nat.mul_assoc, Nat.mul_comm dc db, ← Nat.mul_assoc]
+      _ = nb * da * dc := by rw [h1]
+      _ = nb * dc * da := by rw [Nat.mul_assoc, Nat.mul_comm da dc, ← Nat.mul_assoc]
+      _ = nc * db * da := by rw [h2]
+      _ = nc * da * db := by rw [Nat.mul_assoc, Nat.mul_comm db da, ← Nat.mul_assoc]
+  exact Nat.eq_of_mul_eq_mul_right hdb hProd
+
+/-- **Theorem 2 (`disk_victim_better_trans_1131`, Issue #1131 — Strict Transitivity)**:
+    `diskVictimBetter1131` is strictly transitive across all entries, guaranteeing a deterministic
+    order-independent eviction victim regardless of vector insertion order. -/
+theorem disk_victim_better_trans_1131 (nowTick maxIdleAge : Nat)
+    (a b c : DiskValueMeta1131)
+    (hab : diskVictimBetter1131 nowTick maxIdleAge a b = true)
+    (hbc : diskVictimBetter1131 nowTick maxIdleAge b c = true) :
+    diskVictimBetter1131 nowTick maxIdleAge a c = true := by
+  unfold diskVictimBetter1131 at hab hbc ⊢
+  have hda : 0 < diskValueDen1131 (nowTick - a.lastUsedTick) a.totalMib :=
+    (diskValueDen1131_pos_and_le _ _).1
+  have hdb : 0 < diskValueDen1131 (nowTick - b.lastUsedTick) b.totalMib :=
+    (diskValueDen1131_pos_and_le _ _).1
+  have hdc : 0 < diskValueDen1131 (nowTick - c.lastUsedTick) c.totalMib :=
+    (diskValueDen1131_pos_and_le _ _).1
+  cases hsa : decide (maxIdleAge < nowTick - a.lastUsedTick) <;>
+  cases hsb : decide (maxIdleAge < nowTick - b.lastUsedTick) <;>
+  cases hsc : decide (maxIdleAge < nowTick - c.lastUsedTick) <;>
+    simp only [hsa, hsb, hsc, Bool.not_true, Bool.not_false, Bool.and_true, Bool.and_false,
+      ↓reduceIte, Bool.false_eq_true] at hab hbc ⊢
+  all_goals
+    split at hab
+    · split at hbc
+      · have hlt := cross_mul_lt_trans hda hdb hdc (Nat.le_of_lt ‹_›) (Nat.le_of_lt ‹_›) (Or.inl ‹_›)
+        simp [hlt]
+      · split at hbc
+        · cases hbc
+        · have heq : diskValueNum1131 b.reuseCount b.tokenLen * diskValueDen1131 (nowTick - c.lastUsedTick) c.totalMib =
+              diskValueNum1131 c.reuseCount c.tokenLen * diskValueDen1131 (nowTick - b.lastUsedTick) b.totalMib := by omega
+          have hlt := cross_mul_lt_trans hda hdb hdc (Nat.le_of_lt ‹_›) (Nat.le_of_eq heq) (Or.inl ‹_›)
+          simp [hlt]
+    · split at hab
+      · cases hab
+      · have heq1 : diskValueNum1131 a.reuseCount a.tokenLen * diskValueDen1131 (nowTick - b.lastUsedTick) b.totalMib =
+            diskValueNum1131 b.reuseCount b.tokenLen * diskValueDen1131 (nowTick - a.lastUsedTick) a.totalMib := by omega
+        split at hbc
+        · have hlt := cross_mul_lt_trans hda hdb hdc (Nat.le_of_eq heq1) (Nat.le_of_lt ‹_›) (Or.inr ‹_›)
+          simp [hlt]
+        · split at hbc
+          · cases hbc
+          · have heq2 : diskValueNum1131 b.reuseCount b.tokenLen * diskValueDen1131 (nowTick - c.lastUsedTick) c.totalMib =
+                diskValueNum1131 c.reuseCount c.tokenLen * diskValueDen1131 (nowTick - b.lastUsedTick) b.totalMib := by omega
+            have heq3 := cross_mul_eq_trans hdb heq1 heq2
+            have hnot1 : ¬(diskValueNum1131 a.reuseCount a.tokenLen * diskValueDen1131 (nowTick - c.lastUsedTick) c.totalMib <
+                diskValueNum1131 c.reuseCount c.tokenLen * diskValueDen1131 (nowTick - a.lastUsedTick) a.totalMib) := by omega
+            have hnot2 : ¬(diskValueNum1131 c.reuseCount c.tokenLen * diskValueDen1131 (nowTick - a.lastUsedTick) a.totalMib <
+                diskValueNum1131 a.reuseCount a.tokenLen * diskValueDen1131 (nowTick - c.lastUsedTick) c.totalMib) := by omega
+            simp only [hnot1, hnot2, ↓reduceIte]
+            split at hab <;> split at hbc <;> simp_all <;> try omega
+            all_goals
+              split at hab <;> split at hbc <;> simp_all <;> try omega
+              all_goals
+                split at hab <;> split at hbc <;> simp_all <;> omega
+
+/-- **Theorem 3 (`disk_victim_starvation_free_1131`, Issue #1131 — Starvation-Free Anti-Hogging)**:
+    Any stale entry (`nowTick - a.lastUsedTick > maxIdleAge`) is ALWAYS evicted before any fresh
+    entry (`nowTick - b.lastUsedTick ≤ maxIdleAge`), regardless of `reuseCount` or `tokenLen`. -/
+theorem disk_victim_starvation_free_1131 (nowTick maxIdleAge : Nat)
+    (a b : DiskValueMeta1131)
+    (hStaleA : a.lastUsedTick + maxIdleAge < nowTick)
+    (hFreshB : nowTick ≤ b.lastUsedTick + maxIdleAge) :
+    diskVictimBetter1131 nowTick maxIdleAge a b = true := by
+  unfold diskVictimBetter1131
+  have ha : decide (maxIdleAge < nowTick - a.lastUsedTick) = true := decide_eq_true (by omega)
+  have hb : decide (maxIdleAge < nowTick - b.lastUsedTick) = false := decide_eq_false (by omega)
+  simp [ha, hb]
+
+/-- **Theorem 4 (`disk_victim_value_monotone_1131`, Issue #1131 — Reuse & Context-Length Protection)**:
+    Under identical recency (`lastUsedTick`) and disk footprint (`totalMib`), an entry with
+    strictly lower `reuseCount` (within `≤ 1024`) or strictly shorter `tokenLen` (within `1..1048576`)
+    is strictly preferred as the eviction victim, protecting reused long-context sessions. -/
+theorem disk_victim_value_monotone_1131 (nowTick maxIdleAge : Nat)
+    (a b : DiskValueMeta1131)
+    (hTick : a.lastUsedTick = b.lastUsedTick)
+    (hMib : a.totalMib = b.totalMib)
+    (hVal : diskValueNum1131 a.reuseCount a.tokenLen < diskValueNum1131 b.reuseCount b.tokenLen) :
+    diskVictimBetter1131 nowTick maxIdleAge a b = true := by
+  unfold diskVictimBetter1131
+  have hdenPos : 0 < diskValueDen1131 (nowTick - b.lastUsedTick) b.totalMib :=
+    (diskValueDen1131_pos_and_le _ _).1
+  have hlt : diskValueNum1131 a.reuseCount a.tokenLen * diskValueDen1131 (nowTick - b.lastUsedTick) b.totalMib <
+      diskValueNum1131 b.reuseCount b.tokenLen * diskValueDen1131 (nowTick - b.lastUsedTick) b.totalMib :=
+    Nat.mul_lt_mul_of_pos_right hVal hdenPos
+  rw [hTick, hMib]
+  cases h : decide (maxIdleAge < nowTick - b.lastUsedTick) <;> simp [hlt]
+
+-- Layer 2 LowRustIR Declaration (`#1131`)
+def irDiskVictimBetter1131Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .letU64 "idle_a" (.satSub (.var "now_tick") (.var "a_last_tick")) <|
+  .letU64 "idle_b" (.satSub (.var "now_tick") (.var "b_last_tick")) <|
+  .letU64 "num_a" (.satMul (.satAdd (.lit 1) (.min (.var "a_reuse") (.lit 1024)))
+                           (.min (.max (.var "a_tokens") (.lit 1)) (.lit 1048576))) <|
+  .letU64 "den_a" (.satMul (.satAdd (.lit 1) (.min (.var "idle_a") (.lit 65536)))
+                           (.min (.max (.var "a_mib") (.lit 1)) (.lit 65536))) <|
+  .letU64 "num_b" (.satMul (.satAdd (.lit 1) (.min (.var "b_reuse") (.lit 1024)))
+                           (.min (.max (.var "b_tokens") (.lit 1)) (.lit 1048576))) <|
+  .letU64 "den_b" (.satMul (.satAdd (.lit 1) (.min (.var "idle_b") (.lit 65536)))
+                           (.min (.max (.var "b_mib") (.lit 1)) (.lit 65536))) <|
+  .letU64 "lhs" (.satMul (.var "num_a") (.var "den_b")) <|
+  .letU64 "rhs" (.satMul (.var "num_b") (.var "den_a")) <|
+  .ite (.and (.lt (.var "max_idle_age") (.var "idle_a")) (.le (.var "idle_b") (.var "max_idle_age")))
+    (.lit true)
+    (.ite (.and (.le (.var "idle_a") (.var "max_idle_age")) (.lt (.var "max_idle_age") (.var "idle_b")))
+      (.lit false)
+      (.ite (.lt (.var "lhs") (.var "rhs"))
+        (.lit true)
+        (.ite (.lt (.var "rhs") (.var "lhs"))
+          (.lit false)
+          (.ite (.lt (.var "a_last_tick") (.var "b_last_tick"))
+            (.lit true)
+            (.ite (.lt (.var "b_last_tick") (.var "a_last_tick"))
+              (.lit false)
+              (.ite (.lt (.var "a_tokens") (.var "b_tokens"))
+                (.lit true)
+                (.ite (.lt (.var "b_tokens") (.var "a_tokens"))
+                  (.lit false)
+                  (.lt (.var "a_session_id") (.var "b_session_id")))))))))
+
+def irDiskVictimBetter1131Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "disk_victim_better_1131_ir"
+    doc := "Exact #1131 overflow-free integer Value-Eviction victim comparator (anti-starvation tier + cross-multiplied reuse*tokens/(idle*mib) + deterministic tie-break)."
+    params :=
+      [ ("now_tick", .u64), ("max_idle_age", .u64)
+      , ("a_reuse", .u64), ("a_tokens", .u64), ("a_mib", .u64), ("a_last_tick", .u64), ("a_session_id", .u64)
+      , ("b_reuse", .u64), ("b_tokens", .u64), ("b_mib", .u64), ("b_last_tick", .u64), ("b_session_id", .u64) ]
+    body := .retBool irDiskVictimBetter1131Expr }
+
+def diskValueEvict1131Fns : List LeanSonic.Core.LowRustIR.FnDecl :=
+  [ irDiskVictimBetter1131Fn ]
+
+/-- **Theorem 5 (`ir_disk_victim_better_1131_exact`, Issue #1131 — Exact LowRustIR Parity)**:
+    `disk_victim_better_1131_ir` is 100% bit-for-bit equivalent to `diskVictimBetter1131`
+    with ZERO `u64` saturation across ALL inputs (`Nat` values). -/
+theorem ir_disk_victim_better_1131_exact (nowTick maxIdleAge : Nat) (a b : DiskValueMeta1131) :
+    let env : LeanSonic.Core.LowRustIR.Env :=
+      { u64Val := fun s =>
+          match s with
+          | "now_tick" => nowTick | "max_idle_age" => maxIdleAge
+          | "a_reuse" => a.reuseCount | "a_tokens" => a.tokenLen
+          | "a_mib" => a.totalMib | "a_last_tick" => a.lastUsedTick | "a_session_id" => a.sessionId
+          | "b_reuse" => b.reuseCount | "b_tokens" => b.tokenLen
+          | "b_mib" => b.totalMib | "b_last_tick" => b.lastUsedTick | "b_session_id" => b.sessionId
+          | _ => 0
+        boolVal := fun _ => false }
+    LeanSonic.Core.LowRustIR.evalBool env irDiskVictimBetter1131Expr =
+      diskVictimBetter1131 nowTick maxIdleAge a b := by
+  have h1 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 1 = 1 := by decide
+  have h1024 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 1024 = 1024 := by decide
+  have h65536 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 65536 = 65536 := by decide
+  have h1M : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 1048576 = 1048576 := by decide
+  have hAddR : ∀ x, LeanSonic.Core.HardwareAxioms.satAdd64 1 (Nat.min x 1024) = 1 + Nat.min x 1024 := by
+    intro x
+    unfold LeanSonic.Core.HardwareAxioms.satAdd64
+    have hx : Nat.min x 1024 ≤ 1024 := Nat.min_le_right x 1024
+    have hle : 1 + Nat.min x 1024 ≤ LeanSonic.Core.HardwareAxioms.u64MaxNat :=
+      Nat.le_trans (by omega : 1 + Nat.min x 1024 ≤ 1025) (by decide)
+    exact Nat.min_eq_right hle
+  have hAddI : ∀ x, LeanSonic.Core.HardwareAxioms.satAdd64 1 (Nat.min x 65536) = 1 + Nat.min x 65536 := by
+    intro x
+    unfold LeanSonic.Core.HardwareAxioms.satAdd64
+    have hx : Nat.min x 65536 ≤ 65536 := Nat.min_le_right x 65536
+    have hle : 1 + Nat.min x 65536 ≤ LeanSonic.Core.HardwareAxioms.u64MaxNat :=
+      Nat.le_trans (by omega : 1 + Nat.min x 65536 ≤ 65537) (by decide)
+    exact Nat.min_eq_right hle
+  have hMulNum : ∀ r t, LeanSonic.Core.HardwareAxioms.satMul64 (1 + Nat.min r 1024) (Nat.min (Nat.max t 1) 1048576) =
+      diskValueNum1131 r t := by
+    intro r t
+    unfold LeanSonic.Core.HardwareAxioms.satMul64
+    have hle : diskValueNum1131 r t ≤ LeanSonic.Core.HardwareAxioms.u64MaxNat :=
+      Nat.le_trans (diskValueNum1131_pos_and_le r t).2 (by decide)
+    exact Nat.min_eq_right hle
+  have hMulDen : ∀ i m, LeanSonic.Core.HardwareAxioms.satMul64 (1 + Nat.min i 65536) (Nat.min (Nat.max m 1) 65536) =
+      diskValueDen1131 i m := by
+    intro i m
+    unfold LeanSonic.Core.HardwareAxioms.satMul64
+    have hle : diskValueDen1131 i m ≤ LeanSonic.Core.HardwareAxioms.u64MaxNat :=
+      Nat.le_trans (diskValueDen1131_pos_and_le i m).2 (by decide)
+    exact Nat.min_eq_right hle
+  have hCrossAB : LeanSonic.Core.HardwareAxioms.satMul64
+      (diskValueNum1131 a.reuseCount a.tokenLen)
+      (diskValueDen1131 (nowTick - b.lastUsedTick) b.totalMib) =
+      diskValueNum1131 a.reuseCount a.tokenLen * diskValueDen1131 (nowTick - b.lastUsedTick) b.totalMib :=
+    Nat.min_eq_right (diskValueCross_le_u64 _ _ _ _)
+  have hCrossBA : LeanSonic.Core.HardwareAxioms.satMul64
+      (diskValueNum1131 b.reuseCount b.tokenLen)
+      (diskValueDen1131 (nowTick - a.lastUsedTick) a.totalMib) =
+      diskValueNum1131 b.reuseCount b.tokenLen * diskValueDen1131 (nowTick - a.lastUsedTick) a.totalMib :=
+    Nat.min_eq_right (diskValueCross_le_u64 _ _ _ _)
+  simp [irDiskVictimBetter1131Expr, diskVictimBetter1131,
+    LeanSonic.Core.LowRustIR.evalBool, LeanSonic.Core.LowRustIR.evalU64,
+    LeanSonic.Core.LowRustIR.Env.bindU64,
+    h1, h1024, h65536, h1M, hAddR, hAddI, hMulNum, hMulDen, hCrossAB, hCrossBA,
+    Nat.not_lt]
+
 end LeanSonic.Proofs

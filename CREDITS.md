@@ -189,6 +189,12 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     `(prev_msg_canonical_sig, stripped_content, canonical_sorted_tool_calls)` with client
     non-override, explicit opt-out respect, `UntrustedText` isolation, and Lean 4 `LowRustIR`
     proofs (`PrefixAndTokenizer.lean::reasoning_*_1130`); zero external code copied.
+  - Cost-aware, reuse-weighted NVMe disk eviction (`Value Eviction`) with persistent `reuse_count`
+    and anti-starvation stale tier (`jesdga95/basalt#3040` & `#3011` self-audit, `MIT License` —
+    Issue `#1131`): clean-room exact overflow-free integer cross-multiplication comparator
+    (`DiskEvictAndPrefixReuse.lean::disk_victim_better_1131_ir`) with Lean 4 irreflexivity,
+    transitivity, starvation-freedom, and reuse/length monotonicity proofs wired into
+    `NvmePrefixCache` and `StreamingDiskParkStore`; zero external code copied.
   - Pre-tool-call turn-anchor checkpoint preservation across tool chains & same-bucket turns
     (`jesdga95/basalt` commit `c9dfe786c9` / `#2885` MIT, `Niko1221/Strata#9980` MIT —
     Issue `#1023`): clean-room `is_anchor` protection in `GdnPromptEndStore` and

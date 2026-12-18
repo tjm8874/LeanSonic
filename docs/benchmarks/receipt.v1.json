@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "theorem_count": 6795,
+  "theorem_count": 6846,
   "module_count": 102,
   "emit_kernel_theorem_count": 57,
   "locked_theorem_count": 240,
@@ -261,6 +261,7 @@
     "CGROUP_V1_UNLIMITED_THRESHOLD_SSOT",
     "HEAP_TRIM_MIN_DESTROYED_BYTES_SSOT",
     "REASONING_HISTORY_CACHE_MAX_ENTRIES_SSOT",
+    "DISK_EVICT_DEFAULT_MAX_IDLE_AGE_SSOT",
     "EPISODIC_REC_HEADER_BYTES_SSOT",
     "EPISODIC_CHUNK_MIN_CHARS_SSOT",
     "EPISODIC_CHUNK_MAX_CHARS_SSOT",
