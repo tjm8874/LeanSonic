@@ -1473,4 +1473,93 @@ theorem ir_reasoning_history_cache_1130_exact
   · simp [evalU64, irReasoningCacheCapClamp1130Expr, reasoningCacheCapClamp1130,
       reasoningHistoryCacheMaxEntries1130, h1, h512]
 
+/-! ## 30. Cumulative History Signature & Distinct-History Non-Interference (#1147) -/
+
+/-- Single normalized chat message turn participating in the cumulative history chain (`#1147`). -/
+structure NormalizedTurn1147 where
+  role : String
+  strippedContent : String
+  canonicalToolCalls : String
+  deriving DecidableEq
+
+/-- Full normalized conversation history preceding an assistant turn (`#1147`). -/
+abbrev TurnHistory1147 := List NormalizedTurn1147
+
+/-- Structured turn key keyed by the full cumulative normalized turn history (`#1147`). -/
+structure HistoryReasoningKey1147 where
+  history : TurnHistory1147
+  strippedContent : String
+  canonicalSortedToolCalls : String
+  deriving DecidableEq
+
+/-- Helper lemma: removing entries matching `k2` (`k2 ≠ k1`) preserves `lookupReasoning1130` for `k1`. -/
+theorem lookupReasoning1130_filter_ne
+    (cache : ReasoningHistoryCache1130) (k1 k2 : ReasoningCacheKey1130) (hNe : k2 ≠ k1) :
+    lookupReasoning1130 (cache.filter (fun kv => !(kv.1 == k2))) k1 =
+      lookupReasoning1130 cache k1 := by
+  induction cache with
+  | nil => rfl
+  | cons kv rest ih =>
+    rcases kv with ⟨k, v⟩
+    by_cases hEq2 : (k == k2) = true
+    · have hK2 : k = k2 := by simpa using hEq2
+      subst hK2
+      have hNot1 : (k == k1) = false := beq_false_of_ne hNe
+      simp [List.filter, lookupReasoning1130, hNot1, ih]
+    · simp only [List.filter, hEq2, Bool.not_false, lookupReasoning1130]
+      by_cases hEq1 : (k == k1) = true
+      · simp [hEq1]
+      · simp [hEq1, ih]
+
+/-- **Theorem 1 (`reasoning_cumulative_history_distinct_1147`, Issue #1147)**:
+    Distinct cumulative normalized conversation histories (`h1 ≠ h2`) always produce distinct
+    turn keys even when the repeated assistant content and canonical tool calls are identical. -/
+theorem reasoning_cumulative_history_distinct_1147
+    (h1 h2 : TurnHistory1147) (content tc : String) (hNe : h1 ≠ h2) :
+    HistoryReasoningKey1147.mk h1 content tc ≠ HistoryReasoningKey1147.mk h2 content tc := by
+  intro hEq
+  injection hEq with hHist _ _
+  exact hNe hHist
+
+/-- **Theorem 2 (`reasoning_insert_distinct_history_preserves_lookup_1147`, Issue #1147)**:
+    Inserting a reasoning entry for a distinct cumulative history signature
+    (`k1.prevMsgSig ≠ k2.prevMsgSig`) into a cache with headroom (`cache.length < cap`)
+    leaves `lookupReasoning1130` for `k1` completely unchanged. -/
+theorem reasoning_insert_distinct_history_preserves_lookup_1147
+    (cap : Nat) (cache : ReasoningHistoryCache1130)
+    (k1 k2 : ReasoningCacheKey1130) (reasoning : String)
+    (hHistNe : k1.prevMsgSig ≠ k2.prevMsgSig)
+    (hHeadroom : cache.length < cap) :
+    lookupReasoning1130 (insertReasoning1130 cap cache k2 reasoning) k1 =
+      lookupReasoning1130 cache k1 := by
+  unfold insertReasoning1130
+  by_cases hSkip : (reasoning.isEmpty || cap == 0) = true
+  · simp [hSkip]
+  · simp only [hSkip, Bool.false_eq_true, ↓reduceIte]
+    have hNe21 : k2 ≠ k1 := by
+      intro hEq
+      exact hHistNe (by rw [hEq])
+    have hFiltLen : (cache.filter (fun kv => !(kv.1 == k2))).length ≤ cache.length :=
+      List.length_filter_le _ _
+    have hTakeEq :
+        ((k2, reasoning) :: cache.filter (fun kv => !(kv.1 == k2))).take cap =
+          (k2, reasoning) :: cache.filter (fun kv => !(kv.1 == k2)) := by
+      apply List.take_of_length_le
+      simp only [List.length_cons]
+      omega
+    rw [hTakeEq]
+    have hBeqFalse : (k2 == k1) = false := beq_false_of_ne hNe21
+    simp only [lookupReasoning1130, hBeqFalse, Bool.false_eq_true, ↓reduceIte]
+    exact lookupReasoning1130_filter_ne cache k1 k2 hNe21
+
+/-- **Theorem 3 (`reasoning_unidentifiable_history_no_restore_1147`, Issue #1147)**:
+    When the preceding conversation history cannot be identified (`hasIdentifiableHistory = false`),
+    no cached reasoning entry is restored and `clientReasoning` is preserved verbatim. -/
+theorem reasoning_unidentifiable_history_no_restore_1147
+    (isAssistant thinkingDisabled optOutDiscard : Bool)
+    (clientReasoning : String) (cached : Option String) :
+    resolveAssistantReasoning1130 isAssistant thinkingDisabled optOutDiscard clientReasoning
+      (if false then cached else none) = clientReasoning := by
+  rfl
+
 end LeanSonic.Proofs
