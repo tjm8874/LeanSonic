@@ -3976,3 +3976,227 @@ pub const fn inkling_channel_emit_target_1172_ir(channel: u64, tok_id: u64) -> u
 pub const fn qwen_should_recover_reasoning_tool_calls_1172_ir(text_has_tool_call: bool, text_is_blank: bool, reasoning_ends_with_close_tag: bool, parsed_reasoning_count: u64) -> bool {
     ((!(text_has_tool_call)) && (text_is_blank && (reasoning_ends_with_close_tag && ((0u64) < (parsed_reasoning_count)))))
 }
+
+/// Lean-verified CUDA per-thread stack clamp (0 -> 0 skip, non-zero -> max(n, 128 B); #1170).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cuda_stack_clamp_1170_ir(raw_bytes: u64) -> u64 {
+    (if ((raw_bytes) == (0u64)) { 0u64 } else { ({ let _a = raw_bytes; let _b = 128u64; if _a >= _b { _a } else { _b } }) })
+}
+
+/// Lean-verified non-zero power-of-two alignment check (`align > 0 && align & (align - 1) == 0`; #1170).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cuda_align_is_pow2_1170_ir(align: u64) -> bool {
+    (((0u64) < (align)) && ((((align) & ((align).saturating_sub(1u64)))) == (0u64)))
+}
+
+/// Lean-verified CUDA driver suballocation eligibility (`0 < bytes <= 1 MiB`; #1170).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cuda_suballoc_eligible_1170_ir(bytes: u64) -> bool {
+    (((0u64) < (bytes)) && ((bytes) <= (1048576u64)))
+}
+
+/// Lean-verified non-empty byte/element range predicate (`len > 0`; #1170).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cuda_range_non_empty_1170_ir(len: u64) -> bool {
+    ((0u64) < (len))
+}
+
+/// Lean-verified strict upper-bound loop/index guard (`idx < limit`; #1170).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cuda_idx_in_bounds_1170_ir(idx: u64, limit: u64) -> bool {
+    ((idx) < (limit))
+}
+
+/// Lean-verified zero-copy VMM CoW sole-owner RO->RW promotion guard (`#808`, `#1170`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cuda_vmm_sole_owner_promote_1170_ir(is_read_only: bool, strong_count: u64) -> bool {
+    (is_read_only && ((strong_count) == (1u64)))
+}
+
+/// Lean-verified VMM CoW partial-granule tail zeroing predicate (`copy_len < granule_size`; #1170).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cuda_vmm_needs_tail_zero_1170_ir(copy_len: u64, granule_size: u64) -> bool {
+    ((copy_len) < (granule_size))
+}
+
+/// Lean-verified VMM shared-prefix alignment & bounds predicate (`#808`, `#1170`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cuda_vmm_prefix_aligned_1170_ir(prefix_bytes: u64, granule_size: u64, total_bytes: u64) -> bool {
+    (((0u64) < (granule_size)) && (((prefix_bytes) <= (total_bytes)) && (((match (prefix_bytes).checked_rem(granule_size) { Some(v) => v, None => 0u64 })) == (0u64))))
+}
+
+/// Lean-verified DeviceArena slab rollover guard (`cur_used > 0 && cur_used + alloc_bytes > slab_cap`; #1170).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cuda_arena_needs_new_slab_1170_ir(cur_used: u64, alloc_bytes: u64, slab_cap: u64) -> bool {
+    (((0u64) < (cur_used)) && ((slab_cap) < ((cur_used).saturating_add(alloc_bytes))))
+}
+
+/// Lean-verified CUDA Driver API success code predicate (`rc == CUDA_SUCCESS`; #1170).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cuda_status_is_success_1170_ir(rc: u64) -> bool {
+    ((rc) == (0u64))
+}
+
+/// Lean-verified exact u64 equality guard for CUDA device/granule/offset contracts (#1170).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cuda_u64_eq_1170_ir(lhs: u64, rhs: u64) -> bool {
+    ((lhs) == (rhs))
+}
+
+/// Lean-verified inclusive u64 upper-bound guard for CUDA range/granule contracts (#1170).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cuda_u64_le_1170_ir(lhs: u64, rhs: u64) -> bool {
+    ((lhs) <= (rhs))
+}
+
+/// Lean-verified ChatML stop-token predicate (`#714`, `#1170`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn qwen4_should_stop_chat_token_1170_ir(tok: u64, in_thinking: bool) -> bool {
+    (((tok) == (248046u64)) || (((tok) == (248044u64)) && (!(in_thinking))))
+}
+
+/// Lean-verified respelled prompt context headroom check (`eff_len < max_ctx`; `#714`, `#1170`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn qwen4_can_clamp_respelled_max_new_1170_ir(eff_len: u64, max_ctx: u64) -> bool {
+    ((eff_len) < (max_ctx))
+}
+
+/// Lean-verified clamped `max_new = min(max_new, max_ctx - eff_len)` (`#714`, `#1170`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn qwen4_clamped_respelled_max_new_1170_ir(eff_len: u64, max_new: u64, max_ctx: u64) -> u64 {
+    ({ let _a = max_new; let _b = (max_ctx).saturating_sub(eff_len); if _a <= _b { _a } else { _b } })
+}
+
+/// Lean-verified guard requiring non-empty held history and `prompt_len > 1` (`#682`, `#1170`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sticky_respell_can_scan_1170_ir(held_len: u64, prompt_len: u64) -> bool {
+    (((0u64) < (held_len)) && ((1u64) < (prompt_len)))
+}
+
+/// Lean-verified dual-cursor loop invariant `i < held_len && j < prompt_len` (`#682`, `#1170`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sticky_respell_pair_in_bounds_1170_ir(i: u64, held_len: u64, j: u64, prompt_len: u64) -> bool {
+    (((i) < (held_len)) && ((j) < (prompt_len)))
+}
+
+/// Lean-verified token-boundary byte alignment check `hi_off == 0 && pj_off == 0` (`#682`, `#1170`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sticky_respell_aligned_boundary_1170_ir(hi_off: u64, pj_off: u64) -> bool {
+    (((hi_off) == (0u64)) && ((pj_off) == (0u64)))
+}
+
+/// Lean-verified bounded newline-bridge scan guard (`k < seq_len && k - start < 4 && !is_special`; `#802`, `#1170`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sticky_respell_nl_scan_continue_1170_ir(k: u64, seq_len: u64, start: u64, is_special: bool) -> bool {
+    (((k) < (seq_len)) && ((((k).saturating_sub(start)) < (4u64)) && (!(is_special))))
+}
+
+/// Lean-verified strict prefix bound `j <= max_strict` (`#682`, `#1170`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sticky_respell_strict_prefix_valid_1170_ir(j: u64, max_strict: u64) -> bool {
+    ((j) <= (max_strict))
+}
+
+/// Lean-verified strict prefix reuse bound `0 < reuse_len < prompt_len` (`#334`, `#1170`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sticky_slot_strict_reuse_valid_1170_ir(reuse_len: u64, prompt_len: u64) -> bool {
+    (((0u64) < (reuse_len)) && ((reuse_len) < (prompt_len)))
+}
+
+/// Lean-verified saturating byte-budget admission check (`used + add <= budget`; `#398`, `#1170`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sticky_slot_budget_can_fit_1170_ir(used_bytes: u64, add_bytes: u64, budget_bytes: u64) -> bool {
+    (((used_bytes).saturating_add(add_bytes)) <= (budget_bytes))
+}
+
+/// Lean-verified decode step completion check `emitted >= max_new` (`#1170`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn serve_q4_emitted_reached_limit_1170_ir(emitted: u64, max_new: u64) -> bool {
+    ((max_new) <= (emitted))
+}
+
+/// Lean-verified UTF-8 stream cursor pending check `cursor < buf_len` (`#1170`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn serve_q4_cursor_has_pending_1170_ir(cursor: u64, buf_len: u64) -> bool {
+    ((cursor) < (buf_len))
+}
+
+/// Lean-verified multi-slot shared-wave threshold `active_len >= 2` (`#669`, `#1170`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn serve_q4_slot_count_exceeds_solo_1170_ir(active_len: u64) -> bool {
+    ((2u64) <= (active_len))
+}
+
+/// Lean-verified non-empty length/count guard (`len > 0`; `#1170`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn serve_q4_len_non_zero_1170_ir(len: u64) -> bool {
+    ((0u64) < (len))
+}
+
+/// Lean-verified inclusive lower-bound comparison `lhs >= rhs` (`#1170`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn serve_q4_u64_ge_1170_ir(lhs: u64, rhs: u64) -> bool {
+    ((rhs) <= (lhs))
+}
+
+/// Lean-verified exact token/slot/position equality guard `lhs == rhs` (`#1170`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn serve_q4_u64_eq_1170_ir(lhs: u64, rhs: u64) -> bool {
+    ((lhs) == (rhs))
+}

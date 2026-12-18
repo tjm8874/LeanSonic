@@ -12,7 +12,26 @@ use std::ffi::CString;
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use crate::generated_low_ir::{
+    cuda_align_is_pow2_1170_ir, cuda_idx_in_bounds_1170_ir, cuda_range_non_empty_1170_ir,
+    cuda_stack_clamp_1170_ir, cuda_suballoc_eligible_1170_ir, cuda_u64_eq_1170_ir,
+    cuda_u64_le_1170_ir, cuda_vmm_needs_tail_zero_1170_ir, cuda_vmm_sole_owner_promote_1170_ir,
+};
 use crate::generated_sku_portability::BlackwellArch;
+use crate::generated_spec::{
+    CUDA_DRIVER_SUBALLOC_MAX_BYTES_SSOT, CUDA_SUCCESS_SSOT, CUDA_UPLOAD_STAGING_BYTES_SSOT,
+    CU_DEV_ATTR_CC_MAJOR_SSOT, CU_DEV_ATTR_CC_MINOR_SSOT, CU_DEV_ATTR_GENERIC_COMP_SUPPORTED_SSOT,
+    CU_DEV_ATTR_INTEGRATED_SSOT, CU_DEV_ATTR_L2_CACHE_SIZE_SSOT, CU_DEV_ATTR_MAX_REGS_PER_SM_SSOT,
+    CU_DEV_ATTR_MAX_SMEM_OPTIN_SSOT, CU_DEV_ATTR_MAX_SMEM_PER_SM_SSOT, CU_DEV_ATTR_SM_COUNT_SSOT,
+    CU_DEV_ATTR_VMM_SUPPORTED_SSOT, CU_EVENT_DISABLE_TIMING_SSOT, CU_LAUNCH_ATTR_PDL_SSOT,
+    CU_LIMIT_STACK_SIZE_SSOT, CU_MEMHOSTALLOC_DEVICEMAP_SSOT, CU_MEMHOSTALLOC_PORTABLE_SSOT,
+    CU_MEM_ACCESS_PROT_NONE_SSOT, CU_MEM_ACCESS_PROT_READWRITE_SSOT, CU_MEM_ACCESS_PROT_READ_SSOT,
+    CU_MEM_ALLOC_COMP_GENERIC_SSOT, CU_MEM_ALLOC_COMP_NONE_SSOT, CU_MEM_ALLOC_GRAN_MIN_SSOT,
+    CU_MEM_ALLOC_TYPE_PINNED_SSOT, CU_MEM_LOC_TYPE_DEVICE_SSOT, CU_STREAM_CAPTURE_MODE_GLOBAL_SSOT,
+    CU_STREAM_NON_BLOCKING_SSOT, DEFAULT_CUDA_STACK_BYTES_SSOT, DEVICE_ARENA_DEFAULT_ALIGN_SSOT,
+    DEVICE_ARENA_DEFAULT_SLAB_BYTES_SSOT, DEVICE_ARENA_PAGE_ALIGN_SSOT,
+    MIN_SAFE_CUDA_STACK_BYTES_SSOT,
+};
 
 pub type CUresult = c_int;
 pub type CUdevice = c_int;
@@ -27,35 +46,40 @@ pub type CUgraphExec = *mut c_void;
 /// CUDA Virtual Memory Management (VMM) physical allocation handle (`#808`).
 pub type CUmemGenericAllocationHandle = u64;
 
-pub const CUDA_SUCCESS: CUresult = 0;
-pub const CU_MEMHOSTALLOC_PORTABLE: c_uint = 0x01;
-pub const CU_MEMHOSTALLOC_DEVICEMAP: c_uint = 0x02;
-pub const CU_STREAM_NON_BLOCKING: c_uint = 0x01;
-pub const CU_EVENT_DISABLE_TIMING: c_uint = 0x02;
-pub const CU_STREAM_CAPTURE_MODE_GLOBAL: c_int = 0;
-pub const CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION: c_int = 6;
-pub const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
-pub const CU_DEVICE_ATTRIBUTE_INTEGRATED: c_int = 18;
-pub const CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE: c_int = 38;
-pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
-pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
-pub const CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR: c_int = 81;
-pub const CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR: c_int = 82;
-pub const CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN: c_int = 97;
+pub const CUDA_SUCCESS: CUresult = CUDA_SUCCESS_SSOT;
+pub const CU_MEMHOSTALLOC_PORTABLE: c_uint = CU_MEMHOSTALLOC_PORTABLE_SSOT;
+pub const CU_MEMHOSTALLOC_DEVICEMAP: c_uint = CU_MEMHOSTALLOC_DEVICEMAP_SSOT;
+pub const CU_STREAM_NON_BLOCKING: c_uint = CU_STREAM_NON_BLOCKING_SSOT;
+pub const CU_EVENT_DISABLE_TIMING: c_uint = CU_EVENT_DISABLE_TIMING_SSOT;
+pub const CU_STREAM_CAPTURE_MODE_GLOBAL: c_int = CU_STREAM_CAPTURE_MODE_GLOBAL_SSOT;
+pub const CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION: c_int = CU_LAUNCH_ATTR_PDL_SSOT;
+pub const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = CU_DEV_ATTR_SM_COUNT_SSOT;
+pub const CU_DEVICE_ATTRIBUTE_INTEGRATED: c_int = CU_DEV_ATTR_INTEGRATED_SSOT;
+pub const CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE: c_int = CU_DEV_ATTR_L2_CACHE_SIZE_SSOT;
+pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = CU_DEV_ATTR_CC_MAJOR_SSOT;
+pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = CU_DEV_ATTR_CC_MINOR_SSOT;
+pub const CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR: c_int =
+    CU_DEV_ATTR_MAX_SMEM_PER_SM_SSOT;
+pub const CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR: c_int =
+    CU_DEV_ATTR_MAX_REGS_PER_SM_SSOT;
+pub const CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN: c_int =
+    CU_DEV_ATTR_MAX_SMEM_OPTIN_SSOT;
 /// CUDA Driver API `CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED` (`102`, `#808`).
-pub const CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED: c_int = 102;
+pub const CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED: c_int =
+    CU_DEV_ATTR_VMM_SUPPORTED_SSOT;
 /// CUDA Driver API `CU_DEVICE_ATTRIBUTE_GENERIC_COMPRESSION_SUPPORTED` (`107`, verified in CUDA 13.0 `<cuda.h>`, `#967`).
-pub const CU_DEVICE_ATTRIBUTE_GENERIC_COMPRESSION_SUPPORTED: c_int = 107;
+pub const CU_DEVICE_ATTRIBUTE_GENERIC_COMPRESSION_SUPPORTED: c_int =
+    CU_DEV_ATTR_GENERIC_COMP_SUPPORTED_SSOT;
 /// CUDA Driver API `CU_MEM_ALLOCATION_COMP_NONE` (`0`, `#967`).
-pub const CU_MEM_ALLOCATION_COMP_NONE: u8 = 0;
+pub const CU_MEM_ALLOCATION_COMP_NONE: u8 = CU_MEM_ALLOC_COMP_NONE_SSOT;
 /// CUDA Driver API `CU_MEM_ALLOCATION_COMP_GENERIC` (`1`, hardware lossless L2-ROP compression, `#967`).
-pub const CU_MEM_ALLOCATION_COMP_GENERIC: u8 = 1;
-pub const CU_MEM_ALLOCATION_TYPE_PINNED: c_int = 1;
-pub const CU_MEM_LOCATION_TYPE_DEVICE: c_int = 1;
-pub const CU_MEM_ALLOC_GRANULARITY_MINIMUM: c_int = 0;
-pub const CU_MEM_ACCESS_FLAGS_PROT_NONE: c_int = 0;
-pub const CU_MEM_ACCESS_FLAGS_PROT_READ: c_int = 1;
-pub const CU_MEM_ACCESS_FLAGS_PROT_READWRITE: c_int = 3;
+pub const CU_MEM_ALLOCATION_COMP_GENERIC: u8 = CU_MEM_ALLOC_COMP_GENERIC_SSOT;
+pub const CU_MEM_ALLOCATION_TYPE_PINNED: c_int = CU_MEM_ALLOC_TYPE_PINNED_SSOT;
+pub const CU_MEM_LOCATION_TYPE_DEVICE: c_int = CU_MEM_LOC_TYPE_DEVICE_SSOT;
+pub const CU_MEM_ALLOC_GRANULARITY_MINIMUM: c_int = CU_MEM_ALLOC_GRAN_MIN_SSOT;
+pub const CU_MEM_ACCESS_FLAGS_PROT_NONE: c_int = CU_MEM_ACCESS_PROT_NONE_SSOT;
+pub const CU_MEM_ACCESS_FLAGS_PROT_READ: c_int = CU_MEM_ACCESS_PROT_READ_SSOT;
+pub const CU_MEM_ACCESS_FLAGS_PROT_READWRITE: c_int = CU_MEM_ACCESS_PROT_READWRITE_SSOT;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -90,12 +114,12 @@ pub struct CUmemAccessDesc {
     pub flags: c_int,
 }
 /// CUDA Driver API `CUlimit::CU_LIMIT_STACK_SIZE` (`0x00`, per-thread ABI call stack size).
-pub const CU_LIMIT_STACK_SIZE: c_int = 0x00;
+pub const CU_LIMIT_STACK_SIZE: c_int = CU_LIMIT_STACK_SIZE_SSOT;
 /// Default per-thread CUDA ABI stack limit (`256 B`, safe because all LeanSonic kernels enforce
 /// `LOCAL: 0` / `STACK: 0` and zero dynamic recursion; #655).
-pub const DEFAULT_CUDA_STACK_BYTES: usize = 256;
+pub const DEFAULT_CUDA_STACK_BYTES: usize = DEFAULT_CUDA_STACK_BYTES_SSOT;
 /// Hard safety floor for `CU_LIMIT_STACK_SIZE` (`128 B`; non-zero values `< 128` clamp up).
-pub const MIN_SAFE_CUDA_STACK_BYTES: usize = 128;
+pub const MIN_SAFE_CUDA_STACK_BYTES: usize = MIN_SAFE_CUDA_STACK_BYTES_SSOT;
 
 /// Parse `LEANSONIC_CUDA_STACK_BYTES` (`None`/empty -> `Some(256)`, `"0"`/`"off"`/`"false"` ->
 /// `None` [keep driver default 1024 B], `1..128` -> clamped to `Some(128)`, `>= 128` -> `Some(n)`).
@@ -110,8 +134,14 @@ pub fn parse_cuda_stack_limit_bytes(raw: Option<&str>) -> Option<usize> {
         return None;
     }
     match s.parse::<usize>() {
-        Ok(0) => None,
-        Ok(n) => Some(n.max(MIN_SAFE_CUDA_STACK_BYTES)),
+        Ok(n) => {
+            let clamped = cuda_stack_clamp_1170_ir(n as u64) as usize;
+            if cuda_range_non_empty_1170_ir(clamped as u64) {
+                Some(clamped)
+            } else {
+                None
+            }
+        }
         Err(_) => Some(DEFAULT_CUDA_STACK_BYTES),
     }
 }
@@ -972,7 +1002,10 @@ impl VmmBuffer {
             return Ok(false);
         }
         // Zero-copy fast path (`#808` Theorem 25): sole remaining owner promotes RO -> RW in place!
-        if Arc::strong_count(&entry.granule) == 1 {
+        if cuda_vmm_sole_owner_promote_1170_ir(
+            entry.read_only,
+            Arc::strong_count(&entry.granule) as u64,
+        ) {
             self.set_access_range(g, 1, CU_MEM_ACCESS_FLAGS_PROT_READWRITE)?;
             if let Some(ref mut e) = self.slots[g] {
                 e.read_only = false;
@@ -1035,7 +1068,7 @@ impl VmmBuffer {
                     set_fn(scratch_va, self.granule_size, &desc_rw, 1),
                     "cuMemSetAccess(cow_scratch)",
                 )?;
-                if copy_len < self.granule_size {
+                if cuda_vmm_needs_tail_zero_1170_ir(copy_len as u64, self.granule_size as u64) {
                     check_cu(
                         (self.ctx.api.cuMemsetD8_v2)(
                             scratch_va + copy_len as u64,
@@ -1049,7 +1082,7 @@ impl VmmBuffer {
                         "cuStreamSynchronize(cow_tail)",
                     )?;
                 }
-                if copy_len > 0 {
+                if cuda_range_non_empty_1170_ir(copy_len as u64) {
                     check_cu(
                         (self.ctx.api.cuMemcpyDtoDAsync_v2)(scratch_va, va, copy_len, stream),
                         "cuMemcpyDtoDAsync(cow_preserve)",
@@ -1090,27 +1123,30 @@ impl VmmBuffer {
     /// O(1) zero-CUDA-call fast path when the range is already backed RW.
     pub fn ensure_rw_range(&mut self, start_byte: usize, end_byte: usize) -> Result<(), String> {
         let clamped_end = end_byte.min(self.byte_len);
-        if start_byte >= clamped_end {
+        if !cuda_idx_in_bounds_1170_ir(start_byte as u64, clamped_end as u64) {
             return Ok(());
         }
         let g0 = start_byte / self.granule_size;
         let g1 = (clamped_end - 1) / self.granule_size;
         // Fast path: check if all granules in `[g0..=g1]` are already RW without touching CUDA.
         let mut all_rw = true;
-        for g in g0..=g1 {
-            if self.slots[g].as_ref().is_none_or(|m| m.read_only) {
+        let mut g_chk = g0;
+        while cuda_u64_le_1170_ir(g_chk as u64, g1 as u64) {
+            if self.slots[g_chk].as_ref().is_none_or(|m| m.read_only) {
                 all_rw = false;
                 break;
             }
+            g_chk += 1;
         }
         if all_rw {
             return Ok(());
         }
-        for g in g0..=g1 {
+        let mut g = g0;
+        while cuda_u64_le_1170_ir(g as u64, g1 as u64) {
             match &self.slots[g] {
                 Some(m) if !m.read_only => {}
                 Some(_) => {
-                    let preserve = if g == g0 {
+                    let preserve = if cuda_u64_eq_1170_ir(g as u64, g0 as u64) {
                         start_byte % self.granule_size
                     } else {
                         0
@@ -1121,6 +1157,7 @@ impl VmmBuffer {
                     self.map_new_rw_zeroed(g)?;
                 }
             }
+            g += 1;
         }
         Ok(())
     }
@@ -1135,7 +1172,7 @@ impl VmmBuffer {
         prefix_bytes: usize,
     ) -> Result<usize, String> {
         let stream = self.ctx.compute_stream;
-        if self.granule_size != src.granule_size {
+        if !cuda_u64_eq_1170_ir(self.granule_size as u64, src.granule_size as u64) {
             return Err("VmmBuffer::share_prefix_from granule_size mismatch".into());
         }
         let clamped = prefix_bytes.min(self.byte_len).min(src.byte_len);
@@ -1149,45 +1186,51 @@ impl VmmBuffer {
 
         // 1. Ensure `src` has granules `0..n_ro` backed and mark them `PROT_READ` in one batch.
         let mut need_src_ro = false;
-        for g in 0..n_ro {
+        let mut g = 0usize;
+        while cuda_idx_in_bounds_1170_ir(g as u64, n_ro as u64) {
             if src.slots[g].is_none() {
                 src.map_new_rw_zeroed(g)?;
             }
             if src.slots[g].as_ref().is_some_and(|m| !m.read_only) {
                 need_src_ro = true;
             }
+            g += 1;
         }
         if need_src_ro {
             src.set_access_range(0, n_ro, CU_MEM_ACCESS_FLAGS_PROT_READ)?;
-            for g in 0..n_ro {
-                if let Some(ref mut m) = src.slots[g] {
+            let mut g_ro = 0usize;
+            while cuda_idx_in_bounds_1170_ir(g_ro as u64, n_ro as u64) {
+                if let Some(ref mut m) = src.slots[g_ro] {
                     m.read_only = true;
                 }
+                g_ro += 1;
             }
         }
 
         // 2. Unmap any existing granules on `self` in `0..n_ro` and multi-map `src`'s handles.
-        for g in 0..n_ro {
-            self.unmap_granule(g)?;
-            let shared_gran = Arc::clone(&src.slots[g].as_ref().unwrap().granule);
-            let va = self.ptr + (g * self.granule_size) as u64;
+        let mut g_map = 0usize;
+        while cuda_idx_in_bounds_1170_ir(g_map as u64, n_ro as u64) {
+            self.unmap_granule(g_map)?;
+            let shared_gran = Arc::clone(&src.slots[g_map].as_ref().unwrap().granule);
+            let va = self.ptr + (g_map * self.granule_size) as u64;
             unsafe {
                 check_cu(
                     map_fn(va, self.granule_size, 0, shared_gran.handle(), 0),
                     "cuMemMap(share_ro)",
                 )?;
             }
-            self.slots[g] = Some(VmmMappedGranule {
+            self.slots[g_map] = Some(VmmMappedGranule {
                 granule: shared_gran,
                 read_only: true,
             });
+            g_map += 1;
         }
-        if n_ro > 0 {
+        if cuda_range_non_empty_1170_ir(n_ro as u64) {
             self.set_access_range(0, n_ro, CU_MEM_ACCESS_FLAGS_PROT_READ)?;
         }
 
         // 3. Copy partial boundary granule `[n_ro * G .. n_ro * G + rem)` into private RW.
-        let tail_start = if rem > 0 {
+        let tail_start = if cuda_range_non_empty_1170_ir(rem as u64) {
             let g_b = n_ro;
             if src.slots[g_b].is_none() {
                 src.map_new_rw_zeroed(g_b)?;
@@ -1215,8 +1258,10 @@ impl VmmBuffer {
         };
 
         // 4. Unmap any stale granules beyond `tail_start` to keep physical VRAM strictly minimal.
-        for g in tail_start..self.slots.len() {
-            self.unmap_granule(g)?;
+        let mut g_tail = tail_start;
+        while cuda_idx_in_bounds_1170_ir(g_tail as u64, self.slots.len() as u64) {
+            self.unmap_granule(g_tail)?;
+            g_tail += 1;
         }
         Ok(n_ro)
     }
@@ -1272,19 +1317,20 @@ impl VmmBuffer {
     /// (never faults on unmapped or `PROT_READ` granules).
     pub fn zero_mapped_rw_range(&self, start_byte: usize, end_byte: usize) -> Result<(), String> {
         let clamped_end = end_byte.min(self.byte_len);
-        if start_byte >= clamped_end {
+        if !cuda_idx_in_bounds_1170_ir(start_byte as u64, clamped_end as u64) {
             return Ok(());
         }
         let g0 = start_byte / self.granule_size;
         let g1 = (clamped_end - 1) / self.granule_size;
         let mut zeroed_any = false;
-        for g in g0..=g1 {
+        let mut g = g0;
+        while cuda_u64_le_1170_ir(g as u64, g1 as u64) {
             if self.slots[g].as_ref().is_some_and(|m| !m.read_only) {
                 let g_lo = g * self.granule_size;
                 let g_hi = g_lo + self.granule_size;
                 let lo = start_byte.max(g_lo);
                 let hi = clamped_end.min(g_hi);
-                if hi > lo {
+                if cuda_idx_in_bounds_1170_ir(lo as u64, hi as u64) {
                     unsafe {
                         check_cu(
                             (self.ctx.api.cuMemsetD8_v2)(self.ptr + lo as u64, 0, hi - lo),
@@ -1294,6 +1340,7 @@ impl VmmBuffer {
                     zeroed_any = true;
                 }
             }
+            g += 1;
         }
         if zeroed_any {
             unsafe {
@@ -1709,15 +1756,15 @@ pub const CUDA_PHYS_GRANULE_BYTES: usize = crate::generated_spec::VRAM_ADMISSION
 /// Empirical CUDA 13.x driver internal sub-allocator threshold (`1 MiB = 1,048,576 B`).
 /// Allocations `<= 1 MiB` already pack with `0 B` rounding waste in the driver; pooling only
 /// `> 1 MiB` non-2MiB-multiple allocations avoids introducing fixed-slab tail slack.
-pub const CUDA_DRIVER_SUBALLOC_MAX_BYTES: usize = 1024 * 1024;
+pub const CUDA_DRIVER_SUBALLOC_MAX_BYTES: usize = CUDA_DRIVER_SUBALLOC_MAX_BYTES_SSOT;
 /// Default sub-slice alignment inside [`DeviceArena`] / [`DeviceArenaPool`] (`256 B`):
 /// satisfies CUDA `cuMemAlloc_v2` alignment, Blackwell TMA `16 B` alignment, and FP8/NVFP4
 /// `128 B` alignment simultaneously.
-pub const DEVICE_ARENA_DEFAULT_ALIGN: usize = 256;
+pub const DEVICE_ARENA_DEFAULT_ALIGN: usize = DEVICE_ARENA_DEFAULT_ALIGN_SSOT;
 /// Optional 4 KiB page alignment for sub-slices requiring page-granule boundaries.
-pub const DEVICE_ARENA_PAGE_ALIGN: usize = 4096;
+pub const DEVICE_ARENA_PAGE_ALIGN: usize = DEVICE_ARENA_PAGE_ALIGN_SSOT;
 /// Default slab size for dynamic [`DeviceArenaPool`] (`4 MiB = 2 × 2 MiB` exact granules).
-pub const DEVICE_ARENA_DEFAULT_SLAB_BYTES: usize = 4 * 1024 * 1024;
+pub const DEVICE_ARENA_DEFAULT_SLAB_BYTES: usize = DEVICE_ARENA_DEFAULT_SLAB_BYTES_SSOT;
 
 /// Runtime toggle for contiguous `DeviceArena` VRAM sub-allocation (`#772`).
 /// Enabled by default; set `LEANSONIC_VRAM_ARENA=0` (or `false`) for pure A/B comparison.
@@ -1730,7 +1777,7 @@ pub fn vram_arena_enabled() -> bool {
 /// Checked alignment rounding `⌈n / align⌉ * align` for any non-zero power-of-two `align`.
 #[inline]
 pub const fn align_up(n: usize, align: usize) -> Option<usize> {
-    if align == 0 || !align.is_power_of_two() {
+    if !cuda_align_is_pow2_1170_ir(align as u64) {
         return None;
     }
     let mask = align - 1;
@@ -1743,7 +1790,7 @@ pub const fn align_up(n: usize, align: usize) -> Option<usize> {
 /// Physical VRAM footprint of a single `cuMemAlloc_v2(bytes)` call under `2 MiB` CUDA granules.
 #[inline]
 pub const fn cuda_granule_bytes(bytes: usize) -> usize {
-    if bytes == 0 {
+    if !cuda_range_non_empty_1170_ir(bytes as u64) {
         return 0;
     }
     bytes.div_ceil(CUDA_PHYS_GRANULE_BYTES) * CUDA_PHYS_GRANULE_BYTES
@@ -1754,9 +1801,9 @@ pub const fn cuda_granule_bytes(bytes: usize) -> usize {
 /// - `bytes > 1 MiB`: rounded up to `2 MiB` physical granules (`cuda_granule_bytes(bytes)`).
 #[inline]
 pub const fn cuda_driver_phys_bytes(bytes: usize) -> usize {
-    if bytes == 0 {
+    if !cuda_range_non_empty_1170_ir(bytes as u64) {
         0
-    } else if bytes <= CUDA_DRIVER_SUBALLOC_MAX_BYTES {
+    } else if cuda_suballoc_eligible_1170_ir(bytes as u64) {
         bytes
     } else {
         cuda_granule_bytes(bytes)
@@ -1806,7 +1853,7 @@ pub struct DeviceArenaPlan {
 impl DeviceArenaPlan {
     pub fn new(align: usize) -> Result<Self, String> {
         let default_align = align.max(DEVICE_ARENA_DEFAULT_ALIGN);
-        if !default_align.is_power_of_two() {
+        if !cuda_align_is_pow2_1170_ir(default_align as u64) {
             return Err(format!(
                 "DeviceArenaPlan alignment must be a power of two, got {default_align}"
             ));
@@ -1829,7 +1876,7 @@ impl DeviceArenaPlan {
         align: usize,
     ) -> Result<ArenaSliceId, String> {
         let eff_align = align.max(self.default_align);
-        if !eff_align.is_power_of_two() {
+        if !cuda_align_is_pow2_1170_ir(eff_align as u64) {
             return Err(format!(
                 "DeviceArenaPlan slice alignment must be a power of two, got {eff_align}"
             ));
@@ -1852,7 +1899,7 @@ impl DeviceArenaPlan {
             align: eff_align,
         });
         self.cursor = next_cursor;
-        if eff_align > self.max_align {
+        if cuda_idx_in_bounds_1170_ir(self.max_align as u64, eff_align as u64) {
             self.max_align = eff_align;
         }
         Ok(id)
@@ -1874,7 +1921,7 @@ impl DeviceArenaPlan {
     /// `> 1 MiB` `2 MiB`-granule rounding without pushing `<= 1 MiB` driver-suballocated slices
     /// across a `2 MiB` boundary).
     pub fn driver_savings_bytes(&self) -> usize {
-        if self.slices.len() <= 1 {
+        if cuda_u64_le_1170_ir(self.slices.len() as u64, 1) {
             return 0;
         }
         let indiv: usize = self
@@ -1882,11 +1929,13 @@ impl DeviceArenaPlan {
             .iter()
             .map(|s| cuda_driver_phys_bytes(s.byte_len))
             .fold(0usize, usize::saturating_add);
-        let extra_pad = if self.max_align > DEVICE_ARENA_DEFAULT_ALIGN {
-            self.max_align
-        } else {
-            0
-        };
+        let extra_pad =
+            if cuda_idx_in_bounds_1170_ir(DEVICE_ARENA_DEFAULT_ALIGN as u64, self.max_align as u64)
+            {
+                self.max_align
+            } else {
+                0
+            };
         let merged = cuda_driver_phys_bytes(self.cursor.saturating_add(extra_pad));
         indiv.saturating_sub(merged)
     }
@@ -1917,15 +1966,18 @@ impl DeviceArenaPlan {
         zeroed: bool,
         use_arena: bool,
     ) -> Result<DeviceArena, String> {
-        if !use_arena || self.slices.len() <= 1 {
+        if !use_arena || cuda_u64_le_1170_ir(self.slices.len() as u64, 1) {
             let mut bufs = Vec::with_capacity(self.slices.len());
-            for s in &self.slices {
+            let mut si = 0usize;
+            while cuda_idx_in_bounds_1170_ir(si as u64, self.slices.len() as u64) {
+                let s = &self.slices[si];
                 let b = if zeroed {
                     DeviceBuf::alloc_zeroed(ctx, s.byte_len)?
                 } else {
                     DeviceBuf::alloc_uninit(ctx, s.byte_len)?
                 };
                 bufs.push(Some(b));
+                si += 1;
             }
             return Ok(DeviceArena {
                 bufs,
@@ -1937,11 +1989,13 @@ impl DeviceArenaPlan {
         // Pad backing allocation by `max_align` when `max_align > 256` so we can guarantee
         // `base_align_pad + offset` is strictly aligned even if `cuMemAlloc_v2` only guarantees
         // `256 B` alignment on a given driver.
-        let extra_pad = if self.max_align > DEVICE_ARENA_DEFAULT_ALIGN {
-            self.max_align
-        } else {
-            0
-        };
+        let extra_pad =
+            if cuda_idx_in_bounds_1170_ir(DEVICE_ARENA_DEFAULT_ALIGN as u64, self.max_align as u64)
+            {
+                self.max_align
+            } else {
+                0
+            };
         let total_alloc = self.cursor.checked_add(extra_pad).ok_or_else(|| {
             format!(
                 "DeviceArena total_alloc overflow: {} + {extra_pad}",
@@ -1954,12 +2008,12 @@ impl DeviceArenaPlan {
             DeviceBuf::alloc_uninit(ctx, total_alloc)?
         });
         let base_rem = (backing.ptr as usize) & (self.max_align - 1);
-        let base_shift = if base_rem == 0 {
+        let base_shift = if cuda_u64_eq_1170_ir(base_rem as u64, 0) {
             0
         } else {
             self.max_align - base_rem
         };
-        if base_shift > extra_pad {
+        if !cuda_u64_le_1170_ir(base_shift as u64, extra_pad as u64) {
             return Err(format!(
                 "DeviceArena base pointer {:#x} could not be aligned to {}",
                 backing.ptr, self.max_align
@@ -1967,18 +2021,21 @@ impl DeviceArenaPlan {
         }
 
         let mut bufs = Vec::with_capacity(self.slices.len());
-        for s in &self.slices {
+        let mut si = 0usize;
+        while cuda_idx_in_bounds_1170_ir(si as u64, self.slices.len() as u64) {
+            let s = &self.slices[si];
             let off = base_shift
                 .checked_add(s.offset)
                 .ok_or_else(|| "DeviceArena shifted offset overflow".to_string())?;
             let sub = DeviceBuf::subslice(&backing, off, s.byte_len)?;
-            if (sub.ptr as usize) & (s.align - 1) != 0 {
+            if !cuda_u64_eq_1170_ir(((sub.ptr as usize) & (s.align - 1)) as u64, 0) {
                 return Err(format!(
                     "DeviceArena alignment invariant violated: ptr={:#x} align={}",
                     sub.ptr, s.align
                 ));
             }
             bufs.push(Some(sub));
+            si += 1;
         }
         Ok(DeviceArena {
             bufs,
@@ -2120,27 +2177,32 @@ impl DeviceArenaPool {
         align: usize,
     ) -> Result<DeviceBuf, String> {
         let eff_align = align.max(self.align);
-        if !eff_align.is_power_of_two() {
+        if !cuda_align_is_pow2_1170_ir(eff_align as u64) {
             return Err(format!(
                 "DeviceArenaPool alignment must be power-of-two, got {eff_align}"
             ));
         }
-        if self.should_bypass(byte_len) || eff_align > self.slab_bytes {
+        if self.should_bypass(byte_len)
+            || !cuda_u64_le_1170_ir(eff_align as u64, self.slab_bytes as u64)
+        {
             self.bypassed_allocs += 1;
             return DeviceBuf::alloc_zeroed(&self.ctx, byte_len);
         }
         let span = byte_len.max(16);
         // First-fit across existing slabs so small tensors (< 256 KiB scales/norms) backfill any
         // gaps left behind after larger 1.0–2.5 MiB tensors!
-        for slab in &mut self.slabs {
+        let mut slab_i = 0usize;
+        while cuda_idx_in_bounds_1170_ir(slab_i as u64, self.slabs.len() as u64) {
+            let slab = &mut self.slabs[slab_i];
             let base = slab.backing.ptr as usize;
             let abs_cur = base.checked_add(slab.cursor);
             let Some(abs_aligned) = abs_cur.and_then(|v| align_up(v, eff_align)) else {
+                slab_i += 1;
                 continue;
             };
             let off = abs_aligned - base;
             if let Some(end) = off.checked_add(span) {
-                if end <= slab.backing.byte_len {
+                if cuda_u64_le_1170_ir(end as u64, slab.backing.byte_len as u64) {
                     let sub = DeviceBuf::subslice(&slab.backing, off, byte_len)?;
                     slab.cursor = end;
                     self.pooled_allocs += 1;
@@ -2148,6 +2210,7 @@ impl DeviceArenaPool {
                     return Ok(sub);
                 }
             }
+            slab_i += 1;
         }
         // Allocate a fresh zero-initialized slab (1 `cuMemAlloc_v2` + 1 `cuMemsetD8_v2`).
         let backing = Arc::new(DeviceBuf::alloc_zeroed(&self.ctx, self.slab_bytes)?);
@@ -2158,7 +2221,7 @@ impl DeviceArenaPool {
         let end = off
             .checked_add(span)
             .ok_or_else(|| "DeviceArenaPool slab offset overflow".to_string())?;
-        if end > backing.byte_len {
+        if !cuda_u64_le_1170_ir(end as u64, backing.byte_len as u64) {
             // Alignment shift pushed a near-slab-size allocation over the slab edge; fallback.
             self.bypassed_allocs += 1;
             return DeviceBuf::alloc_zeroed(&self.ctx, byte_len);
@@ -2988,7 +3051,7 @@ pub(crate) fn upload_bf16_rows(
     rows: usize,
     cols: usize,
 ) -> Result<(), String> {
-    if rows == 0 || cols == 0 {
+    if !cuda_range_non_empty_1170_ir(rows as u64) || !cuda_range_non_empty_1170_ir(cols as u64) {
         return Ok(());
     }
     let scale_stride = (cols / 64) * 4;
@@ -2998,7 +3061,7 @@ pub(crate) fn upload_bf16_rows(
     } else {
         cols + scale_stride
     };
-    const STAGING_BYTES: usize = 32 * 1024 * 1024;
+    const STAGING_BYTES: usize = CUDA_UPLOAD_STAGING_BYTES_SSOT;
     let tile_rows = (STAGING_BYTES / bytes_per_row).clamp(1, rows);
     let mut codes = vec![0u8; tile_rows * cols];
     let mut scales = vec![0u8; tile_rows * scale_stride];
@@ -3012,7 +3075,8 @@ pub(crate) fn upload_bf16_rows(
     } else {
         Vec::new()
     };
-    for first in (0..rows).step_by(tile_rows) {
+    let mut first = 0usize;
+    while cuda_idx_in_bounds_1170_ir(first as u64, rows as u64) {
         let count = tile_rows.min(rows - first);
         let src_slice = &bf16_bytes[first * cols * 2..(first + count) * cols * 2];
         let tile_codes = &mut codes[..count * cols];
@@ -3031,6 +3095,7 @@ pub(crate) fn upload_bf16_rows(
             dst_c16.copy_from_host_at((row_offset + first) * cols, tile_c16)?;
             dst_s16.copy_from_host_at((row_offset + first) * q16_scale_stride, tile_s16)?;
         }
+        first += tile_rows;
     }
     Ok(())
 }
@@ -3057,7 +3122,7 @@ pub fn pack_q8_16_bf16_rows(
         let mut code_rest = codes;
         let mut scale_rest = scales_bf16_bytes;
         let mut row_start = 0usize;
-        while row_start < rows {
+        while cuda_idx_in_bounds_1170_ir(row_start as u64, rows as u64) {
             let chunk_rows = rows_per_thread.min(rows - row_start);
             let (c_chunk, c_tail) = code_rest.split_at_mut(chunk_rows * cols);
             let (s_chunk, s_tail) = scale_rest.split_at_mut(chunk_rows * cols16 * 2);
@@ -3067,11 +3132,13 @@ pub fn pack_q8_16_bf16_rows(
             row_start += chunk_rows;
 
             s.spawn(move || {
-                for r in 0..chunk_rows {
+                let mut r = 0usize;
+                while cuda_idx_in_bounds_1170_ir(r as u64, chunk_rows as u64) {
                     let w_row = &src_chunk[r * cols * 2..(r + 1) * cols * 2];
                     let dst_c = &mut c_chunk[r * cols..(r + 1) * cols];
                     let dst_s = &mut s_chunk[r * cols16 * 2..(r + 1) * cols16 * 2];
-                    for b in 0..cols16 {
+                    let mut b = 0usize;
+                    while cuda_idx_in_bounds_1170_ir(b as u64, cols16 as u64) {
                         let sub = &w_row[b * 32..(b + 1) * 32];
                         let mut amax = 0.0f32;
                         let mut fvals = [0.0f32; 16];
@@ -3095,7 +3162,9 @@ pub fn pack_q8_16_bf16_rows(
                             let q = (fv * inv).round_ties_even().clamp(-127.0, 127.0) as i8;
                             dst_c[b * 16 + i] = q as u8;
                         }
+                        b += 1;
                     }
+                    r += 1;
                 }
             });
         }
@@ -3119,7 +3188,7 @@ pub fn pack_q8_rows(bf16_bytes: &[u8], cols: usize, codes: &mut [u8], scales_byt
         let mut code_rest = codes;
         let mut scale_rest = scales_bytes;
         let mut row_start = 0usize;
-        while row_start < rows {
+        while cuda_idx_in_bounds_1170_ir(row_start as u64, rows as u64) {
             let chunk_rows = rows_per_thread.min(rows - row_start);
             let (c_chunk, c_tail) = code_rest.split_at_mut(chunk_rows * cols);
             let (s_chunk, s_tail) = scale_rest.split_at_mut(chunk_rows * cols64 * 4);
@@ -3129,11 +3198,13 @@ pub fn pack_q8_rows(bf16_bytes: &[u8], cols: usize, codes: &mut [u8], scales_byt
             row_start += chunk_rows;
 
             s.spawn(move || {
-                for r in 0..chunk_rows {
+                let mut r = 0usize;
+                while cuda_idx_in_bounds_1170_ir(r as u64, chunk_rows as u64) {
                     let w_row = &src_chunk[r * cols * 2..(r + 1) * cols * 2];
                     let dst_c = &mut c_chunk[r * cols..(r + 1) * cols];
                     let dst_s = &mut s_chunk[r * cols64 * 4..(r + 1) * cols64 * 4];
-                    for b in 0..cols64 {
+                    let mut b = 0usize;
+                    while cuda_idx_in_bounds_1170_ir(b as u64, cols64 as u64) {
                         let sub = &w_row[b * 128..(b + 1) * 128];
                         let mut amax = 0.0f32;
                         let mut fvals = [0.0f32; 64];
@@ -3152,7 +3223,9 @@ pub fn pack_q8_rows(bf16_bytes: &[u8], cols: usize, codes: &mut [u8], scales_byt
                             let q = (fv * inv).round().clamp(-127.0, 127.0) as i8;
                             dst_c[b * 64 + i] = q as u8;
                         }
+                        b += 1;
                     }
+                    r += 1;
                 }
             });
         }
@@ -3926,5 +3999,35 @@ mod context_tests {
                 assert_eq!(res.unwrap(), ptr + off as u64);
             }
         }
+    }
+
+    #[test]
+    fn red_green_1170_cuda_ffi_ssot_boundaries_and_arena_overflow() {
+        assert_eq!(parse_cuda_stack_limit_bytes(Some("0")), None);
+        assert_eq!(
+            parse_cuda_stack_limit_bytes(Some("1")),
+            Some(MIN_SAFE_CUDA_STACK_BYTES)
+        );
+        assert_eq!(
+            parse_cuda_stack_limit_bytes(Some("127")),
+            Some(MIN_SAFE_CUDA_STACK_BYTES)
+        );
+        assert_eq!(parse_cuda_stack_limit_bytes(Some("512")), Some(512));
+        assert_eq!(align_up(1, 0), None);
+        assert_eq!(align_up(1, 300), None);
+        assert_eq!(align_up(usize::MAX, 256), None);
+        assert_eq!(align_up(257, 256), Some(512));
+        assert_eq!(cuda_driver_phys_bytes(0), 0);
+        assert_eq!(
+            cuda_driver_phys_bytes(CUDA_DRIVER_SUBALLOC_MAX_BYTES),
+            CUDA_DRIVER_SUBALLOC_MAX_BYTES
+        );
+        assert_eq!(
+            cuda_driver_phys_bytes(CUDA_DRIVER_SUBALLOC_MAX_BYTES + 1),
+            CUDA_PHYS_GRANULE_BYTES
+        );
+        assert!(DeviceArenaPlan::new(300).is_err());
+        let mut plan = DeviceArenaPlan::new(256).unwrap();
+        assert!(plan.reserve_aligned(64, 300).is_err());
     }
 }

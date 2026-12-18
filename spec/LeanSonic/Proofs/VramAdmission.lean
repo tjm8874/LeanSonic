@@ -8,3 +8,4 @@
 import LeanSonic.Proofs.VramAdmission.CoreAndLedger
 import LeanSonic.Proofs.VramAdmission.ResidencyAndArena
 import LeanSonic.Proofs.VramAdmission.VmmAuditAndComp
+import LeanSonic.Proofs.VramAdmission.CudaFfiSsot1170
