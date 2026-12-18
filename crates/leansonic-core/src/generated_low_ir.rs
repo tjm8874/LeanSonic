@@ -4288,3 +4288,19 @@ pub const fn df2_commit_batch_count_1180_ir(rem: u64) -> u64 {
 pub const fn df2_commit_batch_allow_1180_ir(is_fc_q8: bool, has_batch_scr: bool, total_mib: u64, free_mib: u64, rem: u64) -> bool {
     ((is_fc_q8 && ((8u64) <= (rem))) && (has_batch_scr || (((20480u64) <= (total_mib)) && ((280u64) <= (free_mib)))))
 }
+
+/// Authorizes pure-prefill live IdleCached reuse aligned with #1179 tail-32 splits (K % 2048 == 0, 3 <= t < 32, M > 2048) (#1193).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn can_reuse_qwen4_live_split_1193_ir(prompt_len: u64, reuse_len: u64, max_b: u64, is_exact_fp32: bool, has_decode_tokens: bool) -> bool {
+    (is_exact_fp32 && ((!(has_decode_tokens)) && (((2048u64) < (max_b)) && ((((match (max_b).checked_rem(2048u64) { Some(v) => v, None => 0u64 })) == (0u64)) && (((2048u64) <= (reuse_len)) && ((((match (reuse_len).checked_rem(2048u64) { Some(v) => v, None => 0u64 })) == (0u64)) && (((reuse_len) < (prompt_len)) && ({ let suffix: u64 = (prompt_len).saturating_sub(reuse_len); (((3u64) <= (suffix)) && ((suffix) < (32u64))) }))))))))
+}
+
+/// Rejects live reuse crossing #1179 tail-32 boundary (M > 2048, 1 <= T % 2048 < 32, K % 2048 != 0, e.g. K=6080, T=6160) (#1193).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn is_qwen4_live_tail_split_mismatch_1193_ir(prompt_len: u64, reuse_len: u64, max_b: u64) -> bool {
+    (((2048u64) < (max_b)) && ((((match (max_b).checked_rem(2048u64) { Some(v) => v, None => 0u64 })) == (0u64)) && ({ let tr: u64 = (match (prompt_len).checked_rem(2048u64) { Some(v) => v, None => 0u64 }); (((1u64) <= (tr)) && (((tr) < (32u64)) && (((match (reuse_len).checked_rem(2048u64) { Some(v) => v, None => 0u64 })) != (0u64)))) })))
+}

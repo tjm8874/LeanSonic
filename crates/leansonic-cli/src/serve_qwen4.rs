@@ -228,6 +228,11 @@ pub(crate) struct Q4SlotCacheManager {
     /// Per-slot restored checkpoint context `(restored_pos, restored_bucket, restored_is_anchor)`
     /// (`#1057`): preserves a restored pre-branch turn anchor across same-bucket retries.
     slot_restored_ckpt_anchor: Vec<Option<(usize, usize, bool)>>,
+    /// Issue `#1193`: Creation-time `max_b` recorded ONLY for pure single-prefill `IdleCached`
+    /// slots starting from `pos == 0` with zero cancellation and zero decode tokens.
+    slot_live_split_1193_provenance_max_b: Vec<Option<usize>>,
+    /// Issue `#1193`: Active cold-from-zero `max_b` between `acquire` and `release_completed`.
+    slot_live_split_1193_cold_max_b: Vec<Option<usize>>,
     #[cfg(test)]
     pub enable_spare_kv_reuse: bool,
     #[cfg(test)]
@@ -343,6 +348,8 @@ impl Q4SlotCacheManager {
             ram_bypass_single_flight_hits_1112: 0,
             slot_next_prompt_end_is_anchor: vec![true; n_slots.max(1)],
             slot_restored_ckpt_anchor: vec![None; n_slots.max(1)],
+            slot_live_split_1193_provenance_max_b: vec![None; n_slots.max(1)],
+            slot_live_split_1193_cold_max_b: vec![None; n_slots.max(1)],
             #[cfg(test)]
             enable_spare_kv_reuse: true,
             #[cfg(test)]
@@ -448,16 +455,18 @@ impl Q4SlotCacheManager {
                 false,
             )
         };
+        let live_split_prov = &self.slot_live_split_1193_provenance_max_b;
         let mut best = self.slots.peek_idle_strict_reuse_len_filtered(
             prompt,
             dec,
             |slot_id, eff_len, reuse_len| {
-                leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
-                    eff_len as u64,
-                    reuse_len as u64,
+                let prov_max_b = live_split_prov.get(slot_id).copied().flatten();
+                Self::can_reuse_live_zero_ulp_1193(
+                    eff_len,
+                    reuse_len,
                     max_b,
-                    true,
                     slot_has_decode(slot_id),
+                    prov_max_b,
                 )
             },
         );
@@ -811,6 +820,49 @@ impl Q4SlotCacheManager {
     }
 
     #[inline]
+    fn can_reuse_live_zero_ulp_1193(
+        eff_len: usize,
+        reuse_len: usize,
+        max_b: u64,
+        has_decode_tokens: bool,
+        provenance_max_b: Option<usize>,
+    ) -> bool {
+        let base_ok = leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+            eff_len as u64,
+            reuse_len as u64,
+            max_b,
+            true,
+            has_decode_tokens,
+        )
+            && !leansonic_core::generated_low_ir::is_qwen4_live_tail_split_mismatch_1193_ir(
+                eff_len as u64,
+                reuse_len as u64,
+                max_b,
+            );
+        if base_ok {
+            return true;
+        }
+        provenance_max_b.is_some_and(|pm| pm as u64 == max_b)
+            && leansonic_core::generated_low_ir::can_reuse_qwen4_live_split_1193_ir(
+                eff_len as u64,
+                reuse_len as u64,
+                max_b,
+                true,
+                has_decode_tokens,
+            )
+    }
+
+    #[inline]
+    pub fn clear_live_split_1193_provenance(&mut self, slot: usize) {
+        if let Some(p) = self.slot_live_split_1193_provenance_max_b.get_mut(slot) {
+            *p = None;
+        }
+        if let Some(p) = self.slot_live_split_1193_cold_max_b.get_mut(slot) {
+            *p = None;
+        }
+    }
+
+    #[inline]
     fn record_slot_anchor_on_acquire(
         &mut self,
         slot: usize,
@@ -825,6 +877,7 @@ impl Q4SlotCacheManager {
         if let Some(restored) = self.slot_restored_ckpt_anchor.get_mut(slot) {
             *restored = restored_ckpt;
         }
+        self.clear_live_split_1193_provenance(slot);
     }
 
     /// Issue `#1057` + `#1064`: Resolves the effective `is_anchor` flag for saving a checkpoint at
@@ -894,6 +947,7 @@ impl Q4SlotCacheManager {
                 if let Some(restored) = self.slot_restored_ckpt_anchor.get_mut(s) {
                     *restored = None;
                 }
+                self.clear_live_split_1193_provenance(s);
             }
             self.last_loop_passes = cur_loops;
         }
@@ -909,33 +963,49 @@ impl Q4SlotCacheManager {
             eff_len: usize,
             reuse_len: usize,
             max_b_pf: u64,
+            prov_1193: &[Option<usize>],
         ) -> bool {
+            let prov_max_b = prov_1193.get(slot_id).copied().flatten();
             gpu.slot_pos(slot_id) == reuse_len
-                && leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
-                    eff_len as u64,
-                    reuse_len as u64,
+                && Q4SlotCacheManager::can_reuse_live_zero_ulp_1193(
+                    eff_len,
+                    reuse_len,
                     max_b_pf,
-                    true,
                     gpu.slot_has_decode_tokens(slot_id),
+                    prov_max_b,
                 )
         }
         // First check if any IdleCached slot has a `0-ULP`-eligible strict-prefix match (exact or
-        // respelled) WITHOUT evicting yet (Issue #1032 + #1084).
+        // respelled) WITHOUT evicting yet (Issue #1032 + #1084 + #1193).
         let has_strict_hit =
             self.slots
                 .has_strict_prefix_hit_respelled_filtered(prompt, dec, |sid, el, rl| {
-                    is_live_slot_eligible_1084(gpu, sid, el, rl, max_b_pf)
+                    is_live_slot_eligible_1084(
+                        gpu,
+                        sid,
+                        el,
+                        rl,
+                        max_b_pf,
+                        &self.slot_live_split_1193_provenance_max_b,
+                    )
                 });
         // Issue #1046: When an exact-ID `IdleCached` live strict-prefix match (`live_s > 0`) exists
         // alongside another `IdleCached` slot's `ExactFp32` checkpoint at `ckpt_pos >= live_s + Δ`,
         // verify `(slot, ckpt_pos, lcp, gpu.slot_pos, ExactFp32, #1032)` side-effect-free via Lean 4
         // `should_prefer_longer_idle_ckpt_1046_ir` and acquire ONLY that slot when preferred.
         if has_strict_hit && self.idle_ckpt_prefer_delta > 0 {
-            let live_s = self
-                .slots
-                .peek_exact_idle_strict_reuse_len_filtered(prompt, |sid, el, rl| {
-                    is_live_slot_eligible_1084(gpu, sid, el, rl, max_b_pf)
-                });
+            let live_s =
+                self.slots
+                    .peek_exact_idle_strict_reuse_len_filtered(prompt, |sid, el, rl| {
+                        is_live_slot_eligible_1084(
+                            gpu,
+                            sid,
+                            el,
+                            rl,
+                            max_b_pf,
+                            &self.slot_live_split_1193_provenance_max_b,
+                        )
+                    });
             if live_s > 0 && prompt.len() > live_s.saturating_add(self.idle_ckpt_prefer_delta) {
                 if let Some((cand_slot, ckpt_pos, lcp)) =
                     self.slots.peek_best_idle_checkpoint_candidate_filtered(
@@ -1265,7 +1335,14 @@ impl Q4SlotCacheManager {
         let (acq, evicted, eff_sticky) = if self.idle_multi_filter_1084_enabled {
             self.slots
                 .acquire_with_eviction_info_respelled_filtered(prompt, dec, |sid, el, rl| {
-                    is_live_slot_eligible_1084(gpu, sid, el, rl, max_b_pf)
+                    is_live_slot_eligible_1084(
+                        gpu,
+                        sid,
+                        el,
+                        rl,
+                        max_b_pf,
+                        &self.slot_live_split_1193_provenance_max_b,
+                    )
                 })
         } else {
             self.slots.acquire_with_eviction_info_respelled(prompt, dec)
@@ -1275,14 +1352,18 @@ impl Q4SlotCacheManager {
 
         if acq.reuse_len > 0 {
             let eff_len = eff_sticky.as_ref().map_or(prompt.len(), Vec::len);
-            let live_zero_ulp_ok =
-                leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
-                    eff_len as u64,
-                    acq.reuse_len as u64,
-                    max_b_pf,
-                    true,
-                    gpu.slot_has_decode_tokens(slot),
-                );
+            let prov_max_b = self
+                .slot_live_split_1193_provenance_max_b
+                .get(slot)
+                .copied()
+                .flatten();
+            let live_zero_ulp_ok = Self::can_reuse_live_zero_ulp_1193(
+                eff_len,
+                acq.reuse_len,
+                max_b_pf,
+                gpu.slot_has_decode_tokens(slot),
+                prov_max_b,
+            );
             if live_zero_ulp_ok && gpu.slot_pos(slot) == acq.reuse_len {
                 // Issue #694: Fail-closed DFlash 2 ring alignment audit on live StickySlot reuse
                 // (including cancelled chunked prefill checkpoints).
@@ -1299,6 +1380,11 @@ impl Q4SlotCacheManager {
             self.gdn_store.purge_slot(slot);
             gpu.reset_slot(slot)?;
             self.record_slot_anchor_on_acquire(slot, false, None);
+            if max_b_pf > 2048 && max_b_pf.is_multiple_of(2048) {
+                if let Some(c) = self.slot_live_split_1193_cold_max_b.get_mut(slot) {
+                    *c = Some(max_b_pf as usize);
+                }
+            }
             return Ok((slot, 0, None));
         }
 
@@ -1631,6 +1717,11 @@ impl Q4SlotCacheManager {
 
         gpu.reset_slot(slot)?;
         self.record_slot_anchor_on_acquire(slot, false, None);
+        if max_b_pf > 2048 && max_b_pf.is_multiple_of(2048) {
+            if let Some(c) = self.slot_live_split_1193_cold_max_b.get_mut(slot) {
+                *c = Some(max_b_pf as usize);
+            }
+        }
         Ok((slot, 0, None))
     }
 
@@ -1727,6 +1818,23 @@ impl Q4SlotCacheManager {
     }
 
     pub fn release_completed(&mut self, gpu: &Qwen4GpuEngine, slot: usize, hist: Vec<u32>) {
+        let cold_mb = self
+            .slot_live_split_1193_cold_max_b
+            .get_mut(slot)
+            .and_then(Option::take);
+        let cur_mb = gpu.prefill_max_b();
+        let prov = if !hist.is_empty()
+            && gpu.slot_pos(slot) == hist.len()
+            && !gpu.slot_has_decode_tokens(slot)
+            && hist.len().is_multiple_of(2048)
+        {
+            cold_mb.filter(|&mb| mb == cur_mb && mb > 2048 && mb.is_multiple_of(2048))
+        } else {
+            None
+        };
+        if let Some(p) = self.slot_live_split_1193_provenance_max_b.get_mut(slot) {
+            *p = prov;
+        }
         if !hist.is_empty() && gpu.slot_pos(slot) == hist.len() {
             self.slots.release_cached(slot, hist);
         } else {
@@ -1736,6 +1844,7 @@ impl Q4SlotCacheManager {
     }
 
     pub fn release_error(&mut self, slot: usize) {
+        self.clear_live_split_1193_provenance(slot);
         self.gdn_store.purge_slot(slot);
         self.slots.release_free(slot);
     }
@@ -2034,6 +2143,7 @@ fn qwen4_scheduler_with_cache(
         let mut live_pending = Vec::with_capacity(pending.len());
         for p in pending.drain(..) {
             if p.cancel.load(Ordering::Relaxed) {
+                cache.clear_live_split_1193_provenance(p.slot);
                 if serve_q4_len_non_zero_1170_ir(p.cursor as u64)
                     && serve_q4_u64_eq_1170_ir(gpu.slot_pos(p.slot) as u64, p.cursor as u64)
                 {
@@ -3099,6 +3209,7 @@ fn qwen4_scheduler_with_cache(
                         // fold their short suffixes together into one ragged wave!
                         if !(paused_for_share && active.is_empty()) {
                             p.has_yielded = true;
+                            cache.clear_live_split_1193_provenance(p.slot);
                         }
                         let rem_metas: Vec<PendingPrefillMeta> = pending
                             .iter()
@@ -19915,5 +20026,107 @@ mod qwen4_668_tests {
         }
 
         let _ = std::fs::remove_dir_all(&disk_dir);
+    }
+
+    #[test]
+    fn test_live_split_prefix_reuse_1193_guard() {
+        // Primary #1193 case: K=6144, t=16, T=6160 on M in {4096, 8192, 18432}
+        for m in [4096u64, 8192, 18432] {
+            // Unknown / cancelled provenance MUST NOT enable new #1193 split reuse.
+            assert!(!Q4SlotCacheManager::can_reuse_live_zero_ulp_1193(
+                6160, 6144, m, false, None
+            ));
+            // Mismatched creation-time max_b MUST stay fail-closed.
+            let other_m = if m == 4096 { 8192 } else { 4096 };
+            assert!(!Q4SlotCacheManager::can_reuse_live_zero_ulp_1193(
+                6160,
+                6144,
+                m,
+                false,
+                Some(other_m as usize)
+            ));
+            // Post-decode GEMV contamination MUST stay rejected.
+            assert!(!Q4SlotCacheManager::can_reuse_live_zero_ulp_1193(
+                6160,
+                6144,
+                m,
+                true,
+                Some(m as usize)
+            ));
+            // Matching pure-prefill provenance authorizes t in [3, 31] and rejects t in {1, 2}.
+            for t in [3usize, 16, 31] {
+                assert!(Q4SlotCacheManager::can_reuse_live_zero_ulp_1193(
+                    6144 + t,
+                    6144,
+                    m,
+                    false,
+                    Some(m as usize)
+                ));
+            }
+            for t in [1usize, 2] {
+                assert!(!Q4SlotCacheManager::can_reuse_live_zero_ulp_1193(
+                    6144 + t,
+                    6144,
+                    m,
+                    false,
+                    Some(m as usize)
+                ));
+            }
+            // Real #1032 bug (K=6080, t=80, T=6160): MUST be rejected even with provenance!
+            assert!(!Q4SlotCacheManager::can_reuse_live_zero_ulp_1193(
+                6160,
+                6080,
+                m,
+                false,
+                Some(m as usize)
+            ));
+            assert!(!Q4SlotCacheManager::can_reuse_live_zero_ulp_1193(
+                6160, 6080, m, false, None
+            ));
+        }
+        // M=2048: K=6144 (exact multiple of max_b=2048) is already authorized by #1032 (and 0-ULP=PASS
+        // on real GPU), while K=6080 remains rejected by #1032.
+        assert!(Q4SlotCacheManager::can_reuse_live_zero_ulp_1193(
+            6160, 6144, 2048, false, None
+        ));
+        assert!(!Q4SlotCacheManager::can_reuse_live_zero_ulp_1193(
+            6160,
+            6080,
+            2048,
+            false,
+            Some(2048)
+        ));
+        // Non-2048-aligned K with tail >= 32 (where T % 2048 == 0 or >= 32) keeps #1032 behavior.
+        assert!(Q4SlotCacheManager::can_reuse_live_zero_ulp_1193(
+            6176, 6080, 8192, false, None
+        ));
+        // Peek stage agreement: slot with matching provenance returns 6144 for T=6160 and 0 for K=6080.
+        let mut mgr = Q4SlotCacheManager::new(2, 0, false, "int8");
+        let seq_6160: Vec<u32> = (0..6160).map(|i| 1000 + (i % 30_000) as u32).collect();
+        mgr.slots.release_cached(0, seq_6160[..6144].to_vec());
+        mgr.slot_live_split_1193_provenance_max_b[0] = Some(8192);
+        assert_eq!(
+            mgr.peek_best_zero_ulp_reuse_len(&seq_6160, 8192, None, |_| false),
+            6144
+        );
+        assert_eq!(
+            mgr.peek_best_zero_ulp_reuse_len(&seq_6160, 4096, None, |_| false),
+            0
+        );
+        assert_eq!(
+            mgr.peek_best_zero_ulp_reuse_len(&seq_6160, 8192, None, |_| true),
+            0
+        );
+        mgr.clear_live_split_1193_provenance(0);
+        assert_eq!(
+            mgr.peek_best_zero_ulp_reuse_len(&seq_6160, 8192, None, |_| false),
+            0
+        );
+        mgr.slots.release_cached(1, seq_6160[..6080].to_vec());
+        mgr.slot_live_split_1193_provenance_max_b[1] = Some(8192);
+        assert_eq!(
+            mgr.peek_best_zero_ulp_reuse_len(&seq_6160, 8192, None, |_| false),
+            0
+        );
     }
 }
