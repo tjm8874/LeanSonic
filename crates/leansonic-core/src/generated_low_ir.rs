@@ -1497,6 +1497,14 @@ pub const fn should_take_parked_ram_entry_1098_ir(entry_pure_prefill: bool, entr
     (entry_pure_prefill && (entry_gdn_exact_fp32 && (current_gdn_exact_fp32 && (loop_matches && zero_ulp_1032_ok))))
 }
 
+/// SSOT #1132 exact-ID shorter-history fallback trigger: true iff longest exact RAM entry is pure ExactFp32 with matching loop and rejected solely by #1032 tail length.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn should_fallback_shorter_ram_exact_1132_ir(entry_pure_prefill: bool, entry_gdn_exact_fp32: bool, current_gdn_exact_fp32: bool, loop_matches: bool, zero_ulp_1032_ok: bool) -> bool {
+    (entry_pure_prefill && (entry_gdn_exact_fp32 && (current_gdn_exact_fp32 && (loop_matches && (!(zero_ulp_1032_ok))))))
+}
+
 /// SSOT #1106 3-state NVMe unlink classifier (0=Completed, 1=TmpOnlyRemains, 2=FinalRemains).
 #[inline]
 #[rustfmt::skip]
