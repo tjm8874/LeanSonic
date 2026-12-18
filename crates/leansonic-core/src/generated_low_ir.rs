@@ -3688,3 +3688,179 @@ pub const fn reasoning_cache_apply_eligible_1129_ir(entries_len: u64, msgs_len: 
 pub const fn render_should_emit_no_think_1129_ir(enable_thinking: bool) -> bool {
     (!(enable_thinking))
 }
+
+/// Lean SSOT #1153 (qwen4_dflash2): true iff length/count is strictly positive (0 < n).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn df2_nonzero_len_1153_ir(n: u64) -> bool {
+    ((0u64) < (n))
+}
+
+/// Lean SSOT #1153 (qwen4_dflash2): true iff idx < limit.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn df2_idx_in_bounds_1153_ir(idx: u64, limit: u64) -> bool {
+    ((idx) < (limit))
+}
+
+/// Lean SSOT #1153 (qwen4_dflash2): true iff val > limit.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn df2_exceeds_limit_1153_ir(val: u64, limit: u64) -> bool {
+    ((limit) < (val))
+}
+
+/// Lean SSOT #1153 (qwen4_dflash2): true iff val >= limit.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn df2_reached_limit_1153_ir(val: u64, limit: u64) -> bool {
+    ((limit) <= (val))
+}
+
+/// Lean SSOT #1153 (qwen4_dflash2): true iff val <= limit.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn df2_within_limit_1153_ir(val: u64, limit: u64) -> bool {
+    ((val) <= (limit))
+}
+
+/// Lean SSOT #1153 (qwen4_dflash2): true iff a == b.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn df2_dims_match_1153_ir(a: u64, b: u64) -> bool {
+    ((a) == (b))
+}
+
+/// Lean SSOT #1153 (flist_quant): true iff length/count is strictly positive (0 < n).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn flist_nonzero_len_1153_ir(n: u64) -> bool {
+    ((0u64) < (n))
+}
+
+/// Lean SSOT #1153 (flist_quant): true iff idx < limit.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn flist_idx_in_bounds_1153_ir(idx: u64, limit: u64) -> bool {
+    ((idx) < (limit))
+}
+
+/// Lean SSOT #1153 (flist_quant): true iff val > limit.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn flist_exceeds_limit_1153_ir(val: u64, limit: u64) -> bool {
+    ((limit) < (val))
+}
+
+/// Lean SSOT #1153 (flist_quant): true iff val >= limit.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn flist_reached_limit_1153_ir(val: u64, limit: u64) -> bool {
+    ((limit) <= (val))
+}
+
+/// Lean SSOT #1153 (flist_quant): true iff val <= limit.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn flist_within_limit_1153_ir(val: u64, limit: u64) -> bool {
+    ((val) <= (limit))
+}
+
+/// Lean SSOT #1153 (flist_quant): true iff a == b.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn flist_dims_match_1153_ir(a: u64, b: u64) -> bool {
+    ((a) == (b))
+}
+
+/// Lean SSOT #1153 (flist_quant): true iff half-bpw is within [4, 16].
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn flist_half_bpw_valid_1153_ir(hbpw: u64) -> bool {
+    (((4u64) <= (hbpw)) && ((hbpw) <= (16u64)))
+}
+
+/// Lean SSOT #1153 (grammar): true iff slice/stack/branch length is strictly positive (0 < n).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn grammar_nonzero_len_1153_ir(n: u64) -> bool {
+    ((0u64) < (n))
+}
+
+/// Lean SSOT #1153 (grammar): true iff idx < limit.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn grammar_idx_in_bounds_1153_ir(idx: u64, limit: u64) -> bool {
+    ((idx) < (limit))
+}
+
+/// Lean SSOT #1153 (grammar): true iff val > limit.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn grammar_exceeds_limit_1153_ir(val: u64, limit: u64) -> bool {
+    ((limit) < (val))
+}
+
+/// Lean SSOT #1153 (grammar): true iff val >= limit.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn grammar_reached_limit_1153_ir(val: u64, limit: u64) -> bool {
+    ((limit) <= (val))
+}
+
+/// Lean SSOT #1153 (grammar): true iff val <= limit.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn grammar_within_limit_1153_ir(val: u64, limit: u64) -> bool {
+    ((val) <= (limit))
+}
+
+/// Lean SSOT #1153 (grammar): true iff a == b.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn grammar_eq_u64_1153_ir(a: u64, b: u64) -> bool {
+    ((a) == (b))
+}
+
+/// Lean SSOT #1153 (grammar): true iff JSON Schema $ref recursion depth exceeds 32.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn grammar_ref_depth_exceeded_1153_ir(depth: u64) -> bool {
+    ((32u64) < (depth))
+}
+
+/// Lean SSOT #1153 (grammar): true iff bucket length >= 2048 for second-byte indexing.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn grammar_bucket_uses_second_byte_1153_ir(bucket_len: u64) -> bool {
+    ((2048u64) <= (bucket_len))
+}
+
+/// Lean SSOT #1153 (grammar): true iff JSON string byte >= 0x20 (not an unescaped control char).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn grammar_byte_is_printable_1153_ir(b: u64) -> bool {
+    ((32u64) <= (b))
+}

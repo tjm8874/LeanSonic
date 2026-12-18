@@ -24,21 +24,30 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
+use crate::generated_low_ir::{
+    flist_dims_match_1153_ir, flist_exceeds_limit_1153_ir, flist_idx_in_bounds_1153_ir,
+    flist_nonzero_len_1153_ir, flist_reached_limit_1153_ir,
+};
+use crate::generated_spec::{
+    FLIST_BLOCK_SSOT, FLIST_DAMP_RATIO_PCT_SSOT, FLIST_MAX_HALF_BPW_SSOT, FLIST_MAX_SAMPLES_SSOT,
+    FLIST_MAX_SHIFT_SSOT, FLIST_MIN_EXPERT_SAMPLES_SSOT, FLIST_MIN_HALF_BPW_SSOT,
+    FLIST_QWEN4_16GB_MAX_MOE_BYTES_SSOT, FLIST_WEYL_MULT_SSOT,
+};
 use crate::safetensors::MappedSafeTensors;
 
 /// FWHT block size (`128 = 2^7`, divides `Inkling-2-Mini` `D = 2304` and `FF = 1152` exactly).
-pub const FLIST_BLOCK: usize = 128;
+pub const FLIST_BLOCK: usize = FLIST_BLOCK_SSOT;
 
 /// Weyl golden-angle 32-bit odd multiplier (`gcd(0x61C88647, 2^32) = 1`).
-pub const FLIST_WEYL_MULT: u32 = 0x61C8_8647u32;
+pub const FLIST_WEYL_MULT: u32 = FLIST_WEYL_MULT_SSOT;
 
 /// Maximum Shifter exponent (`span <= 3`: shift in `0..=3`, `flist_shifter_s32_no_overflow`).
-pub const FLIST_MAX_SHIFT: u8 = 3;
+pub const FLIST_MAX_SHIFT: u8 = FLIST_MAX_SHIFT_SSOT;
 
 /// Valid `0.5 bpw` ladder rungs (`half_bpw` = `2 * bpw`):
 /// `4 -> 2.0 bpw`, ..., `10 -> 5.0 bpw`, `12 -> 6.0 bpw`, ..., `16 -> 8.0 bpw` (lossless FWHT-128 INT8).
-pub const FLIST_MIN_HALF_BPW: u8 = 4;
-pub const FLIST_MAX_HALF_BPW: u8 = 16;
+pub const FLIST_MIN_HALF_BPW: u8 = FLIST_MIN_HALF_BPW_SSOT;
+pub const FLIST_MAX_HALF_BPW: u8 = FLIST_MAX_HALF_BPW_SSOT;
 
 /// Canonical 256-entry symmetric Gaussian `INT8` codebook (`[-127, 127]`).
 ///
@@ -124,10 +133,10 @@ pub fn weyl_state_to_i8(state: u16, lut: &[i8; 256]) -> i8 {
 /// energy-preserving (`||H_128 x||_2 == ||x||_2`, `FlistQuant.lean::fwht_butterfly_energy_preserved`).
 pub fn fwht_128_inplace(x: &mut [f32; FLIST_BLOCK]) {
     let mut len = 1usize;
-    while len < FLIST_BLOCK {
+    while len < FLIST_BLOCK_SSOT {
         let step = len * 2;
         let mut i = 0;
-        while i < FLIST_BLOCK {
+        while i < FLIST_BLOCK_SSOT {
             for j in 0..len {
                 let a = x[i + j];
                 let b = x[i + j + len];
@@ -216,7 +225,7 @@ pub struct FlistGroupHessian {
 impl FlistGroupHessian {
     /// Minimum routed calibration samples required before trusting a per-expert Hessian
     /// instead of falling back to the layer-level Hessian or identity (cold-expert guard).
-    pub const MIN_EXPERT_SAMPLES: usize = 16;
+    pub const MIN_EXPERT_SAMPLES: usize = FLIST_MIN_EXPERT_SAMPLES_SSOT;
 
     /// Computes a damped reverse-Cholesky `FlistGroupHessian` from `[n_samples, cols]` FP32
     /// activations (`cols = n_groups * 128`). Applies `FWHT-128` per group, forms
@@ -229,7 +238,7 @@ impl FlistGroupHessian {
         damp_ratio: f64,
         min_samples: usize,
     ) -> Option<Self> {
-        if n_samples < min_samples
+        if flist_idx_in_bounds_1153_ir(n_samples as u64, min_samples as u64)
             || cols == 0
             || !cols.is_multiple_of(FLIST_BLOCK)
             || x_f32.len() < n_samples * cols
@@ -258,17 +267,17 @@ impl FlistGroupHessian {
             h_mat.fill(0.0);
             for s in 0..n_samples {
                 let xr = &rot[s * FLIST_BLOCK..(s + 1) * FLIST_BLOCK];
-                for i in 0..FLIST_BLOCK {
+                for i in 0..FLIST_BLOCK_SSOT {
                     let xi = xr[i] as f64;
                     let row_off = i * FLIST_BLOCK;
-                    for j in i..FLIST_BLOCK {
+                    for j in i..FLIST_BLOCK_SSOT {
                         h_mat[row_off + j] += xi * (xr[j] as f64);
                     }
                 }
             }
             let mut trace = 0.0f64;
-            for i in 0..FLIST_BLOCK {
-                for j in i..FLIST_BLOCK {
+            for i in 0..FLIST_BLOCK_SSOT {
+                for j in i..FLIST_BLOCK_SSOT {
                     let v = h_mat[i * FLIST_BLOCK + j] * inv_n;
                     h_mat[i * FLIST_BLOCK + j] = v;
                     h_mat[j * FLIST_BLOCK + i] = v;
@@ -282,12 +291,12 @@ impl FlistGroupHessian {
             let mut factored = false;
             let mut lambda = base_lambda;
             for _attempt in 0..4 {
-                for a in 0..FLIST_BLOCK {
+                for a in 0..FLIST_BLOCK_SSOT {
                     let ra = FLIST_BLOCK - 1 - a;
-                    for b in 0..FLIST_BLOCK {
+                    for b in 0..FLIST_BLOCK_SSOT {
                         let rb = FLIST_BLOCK - 1 - b;
                         let mut v = h_mat[ra * FLIST_BLOCK + rb];
-                        if a == b {
+                        if flist_dims_match_1153_ir(a as u64, b as u64) {
                             v += lambda;
                         }
                         a_rev[a * FLIST_BLOCK + b] = v;
@@ -306,7 +315,7 @@ impl FlistGroupHessian {
                 // Diagonal weight d_t = U[t, t]^2; conservative damped feedback
                 // F[t, j] = 0.25 * U[j, t] / U[t, t] clamped to [-0.25, 0.25] so multi-path
                 // trellis beams are never destabilized by greedy-path error divergence.
-                for t in 0..FLIST_BLOCK {
+                for t in 0..FLIST_BLOCK_SSOT {
                     let rt = FLIST_BLOCK - 1 - t;
                     let u_tt = l_rev[rt * FLIST_BLOCK + rt];
                     raw_d[g * FLIST_BLOCK + t] = (u_tt * u_tt).max(1e-12);
@@ -320,7 +329,7 @@ impl FlistGroupHessian {
                 }
             } else {
                 // Guaranteed strictly positive diagonal fallback (zero off-diagonal feedback).
-                for t in 0..FLIST_BLOCK {
+                for t in 0..FLIST_BLOCK_SSOT {
                     raw_d[g * FLIST_BLOCK + t] = (h_mat[t * FLIST_BLOCK + t] + lambda).max(1e-12);
                 }
             }
@@ -357,7 +366,7 @@ impl FlistGroupHessian {
 /// Returns `false` if any diagonal pivot is `<= 1e-18`.
 fn cholesky_lower_128(a: &[f64], l: &mut [f64]) -> bool {
     l.fill(0.0);
-    for i in 0..FLIST_BLOCK {
+    for i in 0..FLIST_BLOCK_SSOT {
         let i_off = i * FLIST_BLOCK;
         for j in 0..=i {
             let j_off = j * FLIST_BLOCK;
@@ -365,7 +374,7 @@ fn cholesky_lower_128(a: &[f64], l: &mut [f64]) -> bool {
             for k in 0..j {
                 sum -= l[i_off + k] * l[j_off + k];
             }
-            if i == j {
+            if flist_dims_match_1153_ir(i as u64, j as u64) {
                 if !sum.is_finite() || sum <= 1e-18 {
                     return false;
                 }
@@ -518,7 +527,7 @@ impl FlistCalibData {
             }
         }
         let total = indices.len();
-        if total == 0 {
+        if !flist_nonzero_len_1153_ir(total as u64) {
             return (Vec::new(), 0);
         }
         let stride = if total > max_samples && max_samples > 0 {
@@ -529,7 +538,9 @@ impl FlistCalibData {
         let mut out = Vec::with_capacity(total.min(max_samples.max(1)) * d);
         let mut count = 0usize;
         for &t in indices.iter().step_by(stride) {
-            if max_samples > 0 && count >= max_samples {
+            if flist_nonzero_len_1153_ir(max_samples as u64)
+                && flist_reached_limit_1153_ir(count as u64, max_samples as u64)
+            {
                 break;
             }
             let src = &layer.x_bf16[t * d..(t + 1) * d];
@@ -547,7 +558,7 @@ impl FlistCalibData {
             return (Vec::new(), 0);
         };
         let d = self.hidden_dim;
-        if layer.n_tokens == 0 {
+        if !flist_nonzero_len_1153_ir(layer.n_tokens as u64) {
             return (Vec::new(), 0);
         }
         let stride = if layer.n_tokens > max_samples && max_samples > 0 {
@@ -558,7 +569,9 @@ impl FlistCalibData {
         let mut out = Vec::with_capacity(layer.n_tokens.min(max_samples.max(1)) * d);
         let mut count = 0usize;
         for t in (0..layer.n_tokens).step_by(stride) {
-            if max_samples > 0 && count >= max_samples {
+            if flist_nonzero_len_1153_ir(max_samples as u64)
+                && flist_reached_limit_1153_ir(count as u64, max_samples as u64)
+            {
                 break;
             }
             let src = &layer.x_bf16[t * d..(t + 1) * d];
@@ -912,7 +925,7 @@ pub fn quantize_bf16_row_flist_ext(
 
     for g in 0..n_groups {
         let mut blk = [0.0f32; FLIST_BLOCK];
-        for j in 0..FLIST_BLOCK {
+        for j in 0..FLIST_BLOCK_SSOT {
             let v = f32::from_bits((bf16_row[g * FLIST_BLOCK + j] as u32) << 16);
             blk[j] = v;
             energy += (v as f64) * (v as f64);
@@ -984,7 +997,7 @@ pub fn quantize_bf16_row_flist_ext(
         for g in 0..n_groups {
             let mult = (1u32 << shifts[g]) as f64;
             let hd = hessian.map(|h| &h.h_diag[g * FLIST_BLOCK..(g + 1) * FLIST_BLOCK]);
-            for j in 0..FLIST_BLOCK {
+            for j in 0..FLIST_BLOCK_SSOT {
                 let q = (decoded_all[g][j] as f64) * mult;
                 let w_h = hd.map_or(1.0f64, |h| h[j] as f64);
                 num += w_h * (groups[g][j] as f64) * q;
@@ -996,7 +1009,7 @@ pub fn quantize_bf16_row_flist_ext(
         }
         final_mse = 0.0;
         for g in 0..n_groups {
-            if cd_step + 1 < cd_iters {
+            if flist_idx_in_bounds_1153_ir((cd_step + 1) as u64, cd_iters as u64) {
                 let eff = row_scale * ((1u32 << shifts[g]) as f32);
                 let hd = hessian.map(|h| &h.h_diag[g * FLIST_BLOCK..(g + 1) * FLIST_BLOCK]);
                 let lf = hessian.map(|h| {
@@ -1016,7 +1029,7 @@ pub fn quantize_bf16_row_flist_ext(
                 final_mse += mse_g;
             } else {
                 let eff = (row_scale as f64) * ((1u32 << shifts[g]) as f64);
-                for j in 0..FLIST_BLOCK {
+                for j in 0..FLIST_BLOCK_SSOT {
                     let d = (groups[g][j] as f64) - (decoded_all[g][j] as f64) * eff;
                     final_mse += d * d;
                 }
@@ -1063,7 +1076,7 @@ pub fn quantize_bf16_row_flist_u8_ext(
 
     for g in 0..n_groups {
         let mut blk = [0.0f32; FLIST_BLOCK];
-        for j in 0..FLIST_BLOCK {
+        for j in 0..FLIST_BLOCK_SSOT {
             let v = f32::from_bits((bf16_row[g * FLIST_BLOCK + j] as u32) << 16);
             blk[j] = v;
             energy += (v as f64) * (v as f64);
@@ -1129,7 +1142,7 @@ pub fn quantize_bf16_row_flist_u8_ext(
             let mut num = 0.0f64;
             let mut den = 0.0f64;
             let hd = hessian.map(|h| &h.h_diag[g * FLIST_BLOCK..(g + 1) * FLIST_BLOCK]);
-            for j in 0..FLIST_BLOCK {
+            for j in 0..FLIST_BLOCK_SSOT {
                 let q = decoded_all[g][j] as f64;
                 let w_h = hd.map_or(1.0f64, |h| h[j] as f64);
                 num += w_h * (groups[g][j] as f64) * q;
@@ -1156,7 +1169,7 @@ pub fn quantize_bf16_row_flist_u8_ext(
         final_mse = 0.0;
         for g in 0..n_groups {
             let eff = row_scale * (q_scales[g] as f32);
-            if cd_step + 1 < cd_iters {
+            if flist_idx_in_bounds_1153_ir((cd_step + 1) as u64, cd_iters as u64) {
                 let hd = hessian.map(|h| &h.h_diag[g * FLIST_BLOCK..(g + 1) * FLIST_BLOCK]);
                 let lf = hessian.map(|h| {
                     &h.ldlq_f[g * FLIST_BLOCK * FLIST_BLOCK..(g + 1) * FLIST_BLOCK * FLIST_BLOCK]
@@ -1175,7 +1188,7 @@ pub fn quantize_bf16_row_flist_u8_ext(
                 final_mse += mse_g;
             } else {
                 let eff_d = eff as f64;
-                for j in 0..FLIST_BLOCK {
+                for j in 0..FLIST_BLOCK_SSOT {
                     let d = (groups[g][j] as f64) - (decoded_all[g][j] as f64) * eff_d;
                     final_mse += d * d;
                 }
@@ -1198,7 +1211,7 @@ pub fn allocate_moe_half_bpw(
     max_rung: u8,
 ) -> Vec<u8> {
     let n = heats.len();
-    if n == 0 {
+    if !flist_nonzero_len_1153_ir(n as u64) {
         return Vec::new();
     }
     let lo = min_rung.clamp(FLIST_MIN_HALF_BPW, FLIST_MAX_HALF_BPW);
@@ -1206,7 +1219,7 @@ pub fn allocate_moe_half_bpw(
     let clamped = target_half_bpw.clamp(lo as f64, hi as f64);
     let base = clamped.floor() as u8;
     let mut alloc = vec![base; n];
-    if base >= hi {
+    if flist_reached_limit_1153_ir(base as u64, hi as u64) {
         return alloc;
     }
 
@@ -1220,20 +1233,25 @@ pub fn allocate_moe_half_bpw(
     // Upgrade top-heat experts by +0.5 bpw until exact budget is met; also spread ±0.5 bpw
     // between top-20% hottest and bottom-20% coldest when `lo < base < hi`.
     for &idx in &order {
-        if cur_sum >= target_sum {
+        if flist_reached_limit_1153_ir(cur_sum as u64, target_sum as u64) {
             break;
         }
-        if alloc[idx] < hi {
+        if flist_idx_in_bounds_1153_ir(alloc[idx] as u64, hi as u64) {
             alloc[idx] += 1;
             cur_sum += 1;
         }
     }
-    if base > lo && base < hi {
+    if flist_exceeds_limit_1153_ir(base as u64, lo as u64)
+        && flist_idx_in_bounds_1153_ir(base as u64, hi as u64)
+    {
         let swap_cnt = n / 6;
         for k in 0..swap_cnt {
             let hot = order[k];
             let cold = order[n - 1 - k];
-            if hot != cold && alloc[hot] < hi && alloc[cold] > lo {
+            if !flist_dims_match_1153_ir(hot as u64, cold as u64)
+                && flist_idx_in_bounds_1153_ir(alloc[hot] as u64, hi as u64)
+                && flist_exceeds_limit_1153_ir(alloc[cold] as u64, lo as u64)
+            {
                 alloc[hot] += 1;
                 alloc[cold] -= 1;
             }
@@ -1327,23 +1345,23 @@ impl Sha256 {
 
     pub fn update(&mut self, mut data: &[u8]) {
         self.total_len += data.len() as u64;
-        if self.buf_len > 0 {
+        if flist_nonzero_len_1153_ir(self.buf_len as u64) {
             let take = (64 - self.buf_len).min(data.len());
             self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
             self.buf_len += take;
             data = &data[take..];
-            if self.buf_len == 64 {
+            if flist_dims_match_1153_ir(self.buf_len as u64, 64) {
                 let blk = self.buf;
                 Self::compress(&mut self.state, &blk);
                 self.buf_len = 0;
             }
         }
-        while data.len() >= 64 {
+        while flist_reached_limit_1153_ir(data.len() as u64, 64) {
             let blk: &[u8; 64] = data[..64].try_into().unwrap();
             Self::compress(&mut self.state, blk);
             data = &data[64..];
         }
-        if !data.is_empty() {
+        if flist_nonzero_len_1153_ir(data.len() as u64) {
             self.buf[..data.len()].copy_from_slice(data);
             self.buf_len = data.len();
         }
@@ -1352,7 +1370,7 @@ impl Sha256 {
     pub fn finalize_hex(mut self) -> String {
         let bit_len = self.total_len * 8;
         self.update(&[0x80]);
-        if self.buf_len > 56 {
+        if flist_exceeds_limit_1153_ir(self.buf_len as u64, 56) {
             let zeros = [0u8; 64];
             self.update(&zeros[..64 - self.buf_len]);
         }
@@ -1438,7 +1456,7 @@ impl Default for FlistQuantConfig {
 
 /// Hard MoE byte ceiling for `Qwen4-35B-A3B` `16GB-JP-EN-Code` Zero-Spill on 16 GB GPUs
 /// (`11.65 GiB = 12,509,092,249 B`, proved in `flist_16gb_nonuniform_byte_conservation`, #622).
-pub const QWEN4_16GB_MAX_MOE_BYTES: usize = 12_509_092_249;
+pub const QWEN4_16GB_MAX_MOE_BYTES: usize = FLIST_QWEN4_16GB_MAX_MOE_BYTES_SSOT;
 
 /// Computes per-expert quantization sensitivity scores across `n_layers * n_exp` experts
 /// from `FlistCalibData` (empirical Hessian trace `Tr(H_{l,e}) = Σ ||x_t||_2^2` + routing hit
@@ -1458,7 +1476,10 @@ pub fn compute_calib_expert_sensitivity(
         let mut has_calib = false;
         if let Some(cd) = calib {
             if let Some(layer) = cd.layers.get(il) {
-                if layer.n_tokens > 0 && cd.hidden_dim > 0 && cd.top_k > 0 {
+                if flist_nonzero_len_1153_ir(layer.n_tokens as u64)
+                    && flist_nonzero_len_1153_ir(cd.hidden_dim as u64)
+                    && flist_nonzero_len_1153_ir(cd.top_k as u64)
+                {
                     has_calib = true;
                     let d = cd.hidden_dim;
                     let k = cd.top_k;
@@ -1472,7 +1493,7 @@ pub fn compute_calib_expert_sensitivity(
                         let ids_row = &layer.topk_ids[t * k..(t + 1) * k];
                         for &eid in ids_row {
                             let e = eid as usize;
-                            if e < n_exp {
+                            if flist_idx_in_bounds_1153_ir(e as u64, n_exp as u64) {
                                 hits[e] += 1;
                                 traces[e] += x_norm2;
                             }
@@ -1529,7 +1550,7 @@ pub fn compute_calib_expert_sensitivity(
 /// - Coldest `40%` experts            -> `2.5 bpw` (`half_bpw = 5`)
 pub fn allocate_16gb_jp_en_code_half_bpw(scores: &[f64]) -> Vec<u8> {
     let n = scores.len();
-    if n == 0 {
+    if !flist_nonzero_len_1153_ir(n as u64) {
         return Vec::new();
     }
     let mut alloc = vec![6u8; n];
@@ -1545,23 +1566,23 @@ pub fn allocate_16gb_jp_en_code_half_bpw(scores: &[f64]) -> Vec<u8> {
         alloc[idx] = 5;
     }
     for &idx in &order[..n_bpw4] {
-        if credit >= 2 {
+        if flist_reached_limit_1153_ir(credit as u64, 2) {
             alloc[idx] = 8;
             credit -= 2;
         }
     }
     for &idx in &order[n_bpw4..(n_bpw4 + n_bpw35).min(n - n_bpw25)] {
-        if credit >= 1 {
+        if flist_nonzero_len_1153_ir(credit as u64) {
             alloc[idx] = 7;
             credit -= 1;
         }
     }
-    if credit > 0 {
+    if flist_nonzero_len_1153_ir(credit as u64) {
         for &idx in &order {
-            if credit == 0 {
+            if !flist_nonzero_len_1153_ir(credit as u64) {
                 break;
             }
-            if alloc[idx] < 8 {
+            if flist_idx_in_bounds_1153_ir(alloc[idx] as u64, 8) {
                 alloc[idx] += 1;
                 credit -= 1;
             }
@@ -1579,7 +1600,7 @@ fn init_flist_gpu_quantizer(
     match device {
         FlistQuantDevice::Cpu => Ok(None),
         FlistQuantDevice::Cuda => {
-            if beam_width > 128 {
+            if flist_exceeds_limit_1153_ir(beam_width as u64, FLIST_BLOCK_SSOT as u64) {
                 return Err(format!(
                     "CUDA FLIST quantizer supports --beam <= 128 (got {beam_width}); use --device cpu"
                 ));
@@ -1593,7 +1614,7 @@ fn init_flist_gpu_quantizer(
             Ok(Some(gpu))
         }
         FlistQuantDevice::Auto => {
-            if beam_width > 128 {
+            if flist_exceeds_limit_1153_ir(beam_width as u64, FLIST_BLOCK_SSOT as u64) {
                 return Ok(None);
             }
             match crate::flist_quant_gpu::FlistGpuQuantizer::try_new(lut) {
@@ -1629,8 +1650,8 @@ fn build_layer_expert_hessians(
     w13_bf16_opt: Option<&[u16]>,
     n_threads: usize,
 ) -> (Vec<Option<FlistGroupHessian>>, usize, usize) {
-    const MAX_SAMPLES: usize = 128;
-    const DAMP_RATIO: f64 = 0.10;
+    const MAX_SAMPLES: usize = FLIST_MAX_SAMPLES_SSOT;
+    const DAMP_RATIO: f64 = FLIST_DAMP_RATIO_PCT_SSOT as f64 / 100.0;
     let d = calib.hidden_dim;
 
     // Layer-level fallback Hessian for w13 cold experts
@@ -1665,11 +1686,14 @@ fn build_layer_expert_hessians(
         for _ in 0..n_threads.max(1) {
             s.spawn(move || loop {
                 let e = next_ref.fetch_add(1, Ordering::Relaxed);
-                if e >= n_exp {
+                if flist_reached_limit_1153_ir(e as u64, n_exp as u64) {
                     break;
                 }
                 let (x_e, n_e) = calib.gather_expert_inputs_f32(il, e, MAX_SAMPLES);
-                let hess = if n_e >= FlistGroupHessian::MIN_EXPERT_SAMPLES {
+                let hess = if flist_reached_limit_1153_ir(
+                    n_e as u64,
+                    FlistGroupHessian::MIN_EXPERT_SAMPLES as u64,
+                ) {
                     let built = if let Some(w13_all) = w13_bf16_opt {
                         let w13_rows = 2 * cols;
                         let w13_e = &w13_all[e * w13_rows * d..(e + 1) * w13_rows * d];
@@ -1751,7 +1775,7 @@ pub fn quantize_inkling2_bf16_to_flist(
         }
     }
     shard_paths.sort();
-    if shard_paths.is_empty() {
+    if !flist_nonzero_len_1153_ir(shard_paths.len() as u64) {
         return Err(format!(
             "no .safetensors shards found in {}",
             input_dir.display()
@@ -1791,7 +1815,9 @@ pub fn quantize_inkling2_bf16_to_flist(
     let calib_data = match cfg.calib_path.as_ref() {
         Some(p) => {
             let cd = FlistCalibData::read_from_file(p)?;
-            if cd.hidden_dim != 2304 || cd.n_exp != 128 {
+            if !flist_dims_match_1153_ir(cd.hidden_dim as u64, 2304)
+                || !flist_dims_match_1153_ir(cd.n_exp as u64, FLIST_BLOCK_SSOT as u64)
+            {
                 return Err(format!(
                     "calibration file {} has hidden_dim={} n_exp={}, expected 2304 / 128 for Inkling-2-Mini",
                     p.display(),
@@ -1849,7 +1875,9 @@ pub fn quantize_inkling2_bf16_to_flist(
         let mean_h = (layer_slice.iter().sum::<f64>() / (n_exp as f64)).max(1e-6);
         let layer_boost = if (8..16).contains(&il) {
             1.60 // 4× looped middle cycle
-        } else if il == 0 || il + 1 == n_layers {
+        } else if !flist_nonzero_len_1153_ir(il as u64)
+            || flist_dims_match_1153_ir((il + 1) as u64, n_layers as u64)
+        {
             1.25 // entry / exit boundary layers
         } else {
             1.00 // 1× pass outer layers
@@ -1935,7 +1963,7 @@ pub fn quantize_inkling2_bf16_to_flist(
                     };
                     let (hs, warm, fb) =
                         build_layer_expert_hessians(cd, il, n_exp, cols, w13_opt, n_threads);
-                    if il == 0 || il + 1 == n_layers {
+                    if !flist_nonzero_len_1153_ir(il as u64) || flist_dims_match_1153_ir((il + 1) as u64, n_layers as u64) {
                         eprintln!(
                             "[flist-calib] L{il:02} {w_name}: per-expert Hessian warm={warm}/{n_exp} fallback={fb}"
                         );
@@ -1987,7 +2015,7 @@ pub fn quantize_inkling2_bf16_to_flist(
                     for _ in 0..n_threads {
                         s.spawn(move || loop {
                             let e = next_ref.fetch_add(1, Ordering::Relaxed);
-                            if e >= n_exp {
+                            if flist_reached_limit_1153_ir(e as u64, n_exp as u64) {
                                 break;
                             }
                             let half_bpw = alloc_ref[il * n_exp + e];
@@ -2056,7 +2084,7 @@ pub fn quantize_inkling2_bf16_to_flist(
 
             for e in 0..n_exp {
                 // 128-byte alignment per expert
-                while flat_codes.len() % 128 != 0 {
+                while flist_nonzero_len_1153_ir((flat_codes.len() % FLIST_BLOCK_SSOT) as u64) {
                     flat_codes.push(0);
                 }
                 offsets.push(flat_codes.len() as u64);
@@ -2069,7 +2097,7 @@ pub fn quantize_inkling2_bf16_to_flist(
                 total_mse += exp_mse[e];
                 total_energy += exp_energy[e];
             }
-            while flat_codes.len() % 128 != 0 {
+            while flist_nonzero_len_1153_ir((flat_codes.len() % FLIST_BLOCK_SSOT) as u64) {
                 flat_codes.push(0);
             }
             offsets.push(flat_codes.len() as u64);
@@ -2187,7 +2215,7 @@ pub fn quantize_inkling2_bf16_to_flist(
         header_entries.join(",")
     );
     let mut header_bytes = header_json.into_bytes();
-    while (8 + header_bytes.len()) % 128 != 0 {
+    while flist_nonzero_len_1153_ir(((8 + header_bytes.len()) % FLIST_BLOCK_SSOT) as u64) {
         header_bytes.push(b' ');
     }
 
@@ -2207,7 +2235,7 @@ pub fn quantize_inkling2_bf16_to_flist(
     let zeros128 = [0u8; 128];
     let mut written = 0usize;
     for (start, src) in write_plan {
-        if start > written {
+        if flist_exceeds_limit_1153_ir(start as u64, written as u64) {
             let pad = start - written;
             writer
                 .write_all(&zeros128[..pad])
@@ -2291,7 +2319,7 @@ fn write_safetensors_128b(
 
     let header_json = if meta_json.is_empty() {
         format!("{{{}}}", header_entries.join(","))
-    } else if header_entries.is_empty() {
+    } else if !flist_nonzero_len_1153_ir(header_entries.len() as u64) {
         format!("{{\"__metadata__\":{{{meta_json}}}}}")
     } else {
         format!(
@@ -2300,7 +2328,7 @@ fn write_safetensors_128b(
         )
     };
     let mut header_bytes = header_json.into_bytes();
-    while (8 + header_bytes.len()) % 128 != 0 {
+    while flist_nonzero_len_1153_ir(((8 + header_bytes.len()) % FLIST_BLOCK_SSOT) as u64) {
         header_bytes.push(b' ');
     }
 
@@ -2320,7 +2348,7 @@ fn write_safetensors_128b(
     let mut written = 0usize;
     for (i, &(_, _, _, data)) in entries.iter().enumerate() {
         let start = offsets[i];
-        if start > written {
+        if flist_exceeds_limit_1153_ir(start as u64, written as u64) {
             let pad = start - written;
             writer
                 .write_all(&zeros128[..pad])
@@ -2356,25 +2384,25 @@ fn parse_weight_map_json(json: &str) -> std::collections::BTreeMap<String, Strin
     let bytes = inner.as_bytes();
     let mut i = 0usize;
     let parse_str = |idx: &mut usize| -> Option<String> {
-        while *idx < bytes.len() && bytes[*idx] != b'"' {
+        while flist_idx_in_bounds_1153_ir(*idx as u64, bytes.len() as u64) && bytes[*idx] != b'"' {
             *idx += 1;
         }
-        if *idx >= bytes.len() {
+        if flist_reached_limit_1153_ir(*idx as u64, bytes.len() as u64) {
             return None;
         }
         *idx += 1;
         let start = *idx;
-        while *idx < bytes.len() && bytes[*idx] != b'"' {
+        while flist_idx_in_bounds_1153_ir(*idx as u64, bytes.len() as u64) && bytes[*idx] != b'"' {
             *idx += 1;
         }
-        if *idx >= bytes.len() {
+        if flist_reached_limit_1153_ir(*idx as u64, bytes.len() as u64) {
             return None;
         }
         let s = String::from_utf8_lossy(&bytes[start..*idx]).into_owned();
         *idx += 1;
         Some(s)
     };
-    while i < bytes.len() {
+    while flist_idx_in_bounds_1153_ir(i as u64, bytes.len() as u64) {
         let Some(k) = parse_str(&mut i) else {
             break;
         };
@@ -2402,7 +2430,7 @@ pub fn quantize_qwen38_bf16_to_flist(
     let bf16_index_str = fs::read_to_string(&bf16_index_path)
         .map_err(|e| format!("read {}: {e}", bf16_index_path.display()))?;
     let bf16_map = parse_weight_map_json(&bf16_index_str);
-    if bf16_map.is_empty() {
+    if !flist_nonzero_len_1153_ir(bf16_map.len() as u64) {
         return Err(format!("empty weight_map in {}", bf16_index_path.display()));
     }
 
@@ -2488,7 +2516,7 @@ pub fn quantize_qwen38_bf16_to_flist(
             let mean_h = (layer_slice.iter().sum::<f64>() / (n_exp as f64)).max(1e-6);
             let layer_boost = if il < 4 {
                 1.25
-            } else if il >= n_layers.saturating_sub(6) {
+            } else if flist_reached_limit_1153_ir(il as u64, n_layers.saturating_sub(6) as u64) {
                 1.30
             } else {
                 1.0
@@ -2497,7 +2525,7 @@ pub fn quantize_qwen38_bf16_to_flist(
                 *h = (*h / mean_h) * layer_boost;
             }
             // Keep cache small
-            if shard_cache.len() > 8 {
+            if flist_exceeds_limit_1153_ir(shard_cache.len() as u64, 8) {
                 shard_cache.clear();
             }
         }
@@ -2515,7 +2543,9 @@ pub fn quantize_qwen38_bf16_to_flist(
     let calib_data = match cfg.calib_path.as_ref() {
         Some(p) => {
             let cd = FlistCalibData::read_from_file(p)?;
-            if cd.hidden_dim != hidden || cd.n_exp != n_exp {
+            if !flist_dims_match_1153_ir(cd.hidden_dim as u64, hidden as u64)
+                || !flist_dims_match_1153_ir(cd.n_exp as u64, n_exp as u64)
+            {
                 return Err(format!(
                     "calibration file {} has hidden_dim={} n_exp={}, expected {hidden} / {n_exp}",
                     p.display(),
@@ -2640,7 +2670,7 @@ pub fn quantize_qwen38_bf16_to_flist(
                     };
                     let (hs, warm, fb) =
                         build_layer_expert_hessians(cd, il, n_exp, cols, w13_opt, n_threads);
-                    if il == 0 || il + 1 == n_layers {
+                    if !flist_nonzero_len_1153_ir(il as u64) || flist_dims_match_1153_ir((il + 1) as u64, n_layers as u64) {
                         eprintln!(
                             "[q38-flist-calib] L{il:02} {dst_w}: per-expert Hessian warm={warm}/{n_exp} fallback={fb}"
                         );
@@ -2691,7 +2721,7 @@ pub fn quantize_qwen38_bf16_to_flist(
                     for _ in 0..n_threads {
                         s.spawn(move || loop {
                             let e = next_ref.fetch_add(1, Ordering::Relaxed);
-                            if e >= n_exp {
+                            if flist_reached_limit_1153_ir(e as u64, n_exp as u64) {
                                 break;
                             }
                             let half_bpw = alloc_ref[il * n_exp + e];
@@ -2758,7 +2788,7 @@ pub fn quantize_qwen38_bf16_to_flist(
             let mut half_bpws = Vec::with_capacity(n_exp);
 
             for e in 0..n_exp {
-                while flat_codes.len() % 128 != 0 {
+                while flist_nonzero_len_1153_ir((flat_codes.len() % FLIST_BLOCK_SSOT) as u64) {
                     flat_codes.push(0);
                 }
                 offsets.push(flat_codes.len() as u64);
@@ -2771,7 +2801,7 @@ pub fn quantize_qwen38_bf16_to_flist(
                 layer_mse += exp_mse[e];
                 layer_eng += exp_energy[e];
             }
-            while flat_codes.len() % 128 != 0 {
+            while flist_nonzero_len_1153_ir((flat_codes.len() % FLIST_BLOCK_SSOT) as u64) {
                 flat_codes.push(0);
             }
             offsets.push(flat_codes.len() as u64);
@@ -2897,12 +2927,12 @@ pub fn quantize_qwen38_bf16_to_flist(
             .map(|s| s.to_string())
             .collect();
         keep_keys.sort();
-        if keep_keys.is_empty() {
+        if !flist_nonzero_len_1153_ir(keep_keys.len() as u64) {
             continue;
         }
         let out_name = format!("q38-base-{si:02}.safetensors");
         let out_path = output_dir.join(&out_name);
-        if keep_keys.len() == st.len() {
+        if flist_dims_match_1153_ir(keep_keys.len() as u64, st.len() as u64) {
             let _ = fs::remove_file(&out_path);
             if fs::hard_link(sp, &out_path).is_ok() {
                 for k in &keep_keys {

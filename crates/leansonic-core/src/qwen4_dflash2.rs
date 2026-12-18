@@ -29,39 +29,52 @@ use crate::cuda_ffi::{
     PinnedHostBuf, CU_EVENT_DISABLE_TIMING, CU_STREAM_NON_BLOCKING, DEVICE_ARENA_DEFAULT_ALIGN,
 };
 use crate::cuda_ffi::{launch_pdl_3d, repack_bf16_to_planar_q8_64_in_pool, PlanarQ8Gpu};
+use crate::generated_low_ir::{
+    df2_dims_match_1153_ir, df2_exceeds_limit_1153_ir, df2_idx_in_bounds_1153_ir,
+    df2_nonzero_len_1153_ir, df2_reached_limit_1153_ir, df2_within_limit_1153_ir,
+};
+use crate::generated_spec::{
+    Q4_DF2_BLOCK_SSOT, Q4_DF2_CHUNKS_SSOT, Q4_DF2_COMPACT_BASE_SSOT, Q4_DF2_COMPACT_EXTRA_SSOT,
+    Q4_DF2_COMPACT_SPECIAL_START_SSOT, Q4_DF2_DYN_SSOT, Q4_DF2_D_SSOT, Q4_DF2_FF_SSOT,
+    Q4_DF2_HEAD_Q4_BLOCKS_SSOT, Q4_DF2_KV_SSOT, Q4_DF2_LAYERS_SSOT, Q4_DF2_MASK_TOKEN_SSOT,
+    Q4_DF2_QKV_SSOT, Q4_DF2_Q_SSOT, Q4_DF2_RANK_SSOT, Q4_DF2_RING_SSOT, Q4_DF2_SK_CONV_SSOT,
+    Q4_DF2_SK_DOWN_SSOT, Q4_DF2_SK_FC_SSOT, Q4_DF2_SK_GU_SSOT, Q4_DF2_SK_QKV_SSOT,
+    Q4_DF2_SK_SEL_SSOT, Q4_DF2_SK_WO_SSOT, Q4_DF2_SOFTCAP_ZERO_SSOT, Q4_DF2_TAPS_SSOT,
+    Q4_DF2_VOCAB_SSOT, Q4_DF2_WINDOW_SSOT,
+};
 use crate::qwen4_gpu::cert_head::Q4CertHeadGpu;
 use crate::safetensors::MappedSafeTensors;
 
-pub const Q4_DF2_BLOCK: usize = 8;
-pub const Q4_DF2_LAYERS: usize = 5;
-pub const Q4_DF2_TAPS: usize = 5;
+pub const Q4_DF2_BLOCK: usize = Q4_DF2_BLOCK_SSOT;
+pub const Q4_DF2_LAYERS: usize = Q4_DF2_LAYERS_SSOT;
+pub const Q4_DF2_TAPS: usize = Q4_DF2_TAPS_SSOT;
 pub const Q4_DF2_TAP_LAYERS: [usize; Q4_DF2_TAPS] = [19, 23, 27, 31, 35];
-pub const Q4_DF2_D: usize = 2048;
-pub const Q4_DF2_Q: usize = 2048;
-pub const Q4_DF2_KV: usize = 256;
-pub const Q4_DF2_QKV: usize = Q4_DF2_Q + 2 * Q4_DF2_KV; // 2560
-pub const Q4_DF2_FF: usize = 6144;
-pub const Q4_DF2_DYN: usize = 512;
-pub const Q4_DF2_RANK: usize = 256;
-pub const Q4_DF2_VOCAB: usize = 248_320;
-pub const Q4_DF2_MASK_TOKEN: i32 = 248_077;
-pub const Q4_DF2_WINDOW: usize = 2048;
-pub const Q4_DF2_RING: usize = Q4_DF2_WINDOW + 64;
-const Q4_DF2_CHUNKS: usize = 32;
-const Q4_DF2_SOFTCAP: f32 = 0.0; // `final_logit_softcapping = null`
+pub const Q4_DF2_D: usize = Q4_DF2_D_SSOT;
+pub const Q4_DF2_Q: usize = Q4_DF2_Q_SSOT;
+pub const Q4_DF2_KV: usize = Q4_DF2_KV_SSOT;
+pub const Q4_DF2_QKV: usize = Q4_DF2_QKV_SSOT; // 2560
+pub const Q4_DF2_FF: usize = Q4_DF2_FF_SSOT;
+pub const Q4_DF2_DYN: usize = Q4_DF2_DYN_SSOT;
+pub const Q4_DF2_RANK: usize = Q4_DF2_RANK_SSOT;
+pub const Q4_DF2_VOCAB: usize = Q4_DF2_VOCAB_SSOT;
+pub const Q4_DF2_MASK_TOKEN: i32 = Q4_DF2_MASK_TOKEN_SSOT;
+pub const Q4_DF2_WINDOW: usize = Q4_DF2_WINDOW_SSOT;
+pub const Q4_DF2_RING: usize = Q4_DF2_RING_SSOT;
+const Q4_DF2_CHUNKS: usize = Q4_DF2_CHUNKS_SSOT;
+const Q4_DF2_SOFTCAP: f32 = Q4_DF2_SOFTCAP_ZERO_SSOT as f32; // `final_logit_softcapping = null`
 
 // Split-K factors satisfying `slice16 <= 64` (`% 4 == 0`) and `slice32 <= 32` (`% 2 == 0`) for `64`-row/CTA Tensor Cores:
-const SK_CONV: usize = 8; // 2048 / 16 / 8 = 16
-const SK_SEL: usize = 8; // 2048 / 16 / 8 = 16
-const SK_QKV: usize = 4; // 2048 / 16 / 4 = 32
-const SK_GU: usize = 2; // 2048 / 32 / 2 = 32
-const SK_WO: usize = 4; // 2048 / 32 / 4 = 16
-const SK_DOWN: usize = 6; // 6144 / 32 / 6 = 32
-const SK_FC: usize = 10; // 10240 / 16 / 10 = 64
-const HEAD_Q4_BLOCKS: usize = 880;
-const Q4_DF2_COMPACT_BASE: usize = 100_256; // Legacy Inkling-style base (disabled by default in favor of full 248,320 CertHead!)
-const Q4_DF2_COMPACT_SPECIAL_START: usize = 248_044;
-const Q4_DF2_COMPACT_EXTRA: usize = 1_848;
+const SK_CONV: usize = Q4_DF2_SK_CONV_SSOT; // 2048 / 16 / 8 = 16
+const SK_SEL: usize = Q4_DF2_SK_SEL_SSOT; // 2048 / 16 / 8 = 16
+const SK_QKV: usize = Q4_DF2_SK_QKV_SSOT; // 2048 / 16 / 4 = 32
+const SK_GU: usize = Q4_DF2_SK_GU_SSOT; // 2048 / 32 / 2 = 32
+const SK_WO: usize = Q4_DF2_SK_WO_SSOT; // 2048 / 32 / 4 = 16
+const SK_DOWN: usize = Q4_DF2_SK_DOWN_SSOT; // 6144 / 32 / 6 = 32
+const SK_FC: usize = Q4_DF2_SK_FC_SSOT; // 10240 / 16 / 10 = 64
+const HEAD_Q4_BLOCKS: usize = Q4_DF2_HEAD_Q4_BLOCKS_SSOT;
+const Q4_DF2_COMPACT_BASE: usize = Q4_DF2_COMPACT_BASE_SSOT; // Legacy Inkling-style base (disabled by default in favor of full 248,320 CertHead!)
+const Q4_DF2_COMPACT_SPECIAL_START: usize = Q4_DF2_COMPACT_SPECIAL_START_SSOT;
+const Q4_DF2_COMPACT_EXTRA: usize = Q4_DF2_COMPACT_EXTRA_SSOT;
 
 /// 2-bit Second-Chance (`CLOCK-2`) dynamic vocabulary ring (`Issue #613`).
 ///
@@ -445,12 +458,12 @@ impl AdaptiveProseGate {
     #[inline]
     pub fn recommend_k(&mut self, max_k: usize) -> usize {
         let cap = max_k.min(Q4_DF2_BLOCK - 1);
-        if cap <= 2 {
+        if df2_within_limit_1153_ir(cap as u64, 2) {
             return cap;
         }
-        if self.cooldown > 0 {
+        if df2_nonzero_len_1153_ir(self.cooldown as u64) {
             self.cooldown -= 1;
-            if self.cooldown == 0 {
+            if !df2_nonzero_len_1153_ir(self.cooldown as u64) {
                 // Periodic lightweight probe (`k = 3`) to detect transition back to structured span
                 return 3.min(cap);
             }
@@ -471,7 +484,7 @@ impl AdaptiveProseGate {
     /// Updates rolling EMA after verifying `drafted` tokens with `accepted` matches.
     #[inline]
     pub fn observe(&mut self, drafted: usize, accepted: usize) {
-        if drafted == 0 {
+        if !df2_nonzero_len_1153_ir(drafted as u64) {
             return;
         }
         self.windows += 1;
@@ -723,7 +736,7 @@ impl Qwen4DFlash2Drafter {
         let mut layers = Vec::with_capacity(Q4_DF2_LAYERS);
         let mut qkv_names = Vec::with_capacity(3 * Q4_DF2_LAYERS);
         let mut k_norms = Vec::with_capacity(Q4_DF2_LAYERS * 256);
-        for l in 0..Q4_DF2_LAYERS {
+        for l in 0..Q4_DF2_LAYERS_SSOT {
             let p = |s: &str| format!("layers.{l}.{s}");
             qkv_names.push(p("self_attn.q_proj.weight"));
             qkv_names.push(p("self_attn.k_proj.weight"));
@@ -908,7 +921,7 @@ impl Qwen4DFlash2Drafter {
                 // Issue `#768`: Unlock `64 MiB` L2-resident FR-Spec `65,536`-row Q4 head whenever
                 // `>= 384 MiB` VRAM is free (saves `+204 MiB` vs full `268 MiB` Q4 head on 16 GB
                 // Official NVFP4 and enables `4×` faster drafting on 16 GB FLIST 3.0 bpw).
-                if free_now >= (384usize << 20) {
+                if df2_reached_limit_1153_ir(free_now as u64, (384usize << 20) as u64) {
                     Some(65_536)
                 } else {
                     None
@@ -1073,7 +1086,7 @@ impl Qwen4DFlash2Drafter {
         n_rows: usize,
         use_q8: bool,
     ) -> Result<(), String> {
-        if n_rows == 0 {
+        if !df2_nonzero_len_1153_ir(n_rows as u64) {
             return Ok(());
         }
         let mut c_i32 = Q4_DF2_D as i32;
@@ -1189,7 +1202,7 @@ impl Qwen4DFlash2Drafter {
         let mut seen = vec![0u64; Q4_DF2_VOCAB.div_ceil(64)];
         let mut host_ids = vec![-1i32; cap];
         let mut valid_base = 0usize;
-        for tid in (0..base_target.min(Q4_DF2_VOCAB))
+        for tid in (0..base_target.min(Q4_DF2_VOCAB_SSOT))
             .chain(Q4_DF2_COMPACT_SPECIAL_START.min(Q4_DF2_VOCAB)..Q4_DF2_VOCAB)
         {
             let w = tid >> 6;
@@ -1203,7 +1216,11 @@ impl Qwen4DFlash2Drafter {
         let ids_bytes =
             unsafe { core::slice::from_raw_parts(host_ids.as_ptr().cast::<u8>(), cap * 4) };
         let ids = DeviceBuf::from_host_bytes(ctx, ids_bytes)?;
-        let row_bytes = if use_q8 { Q4_DF2_D } else { Q4_DF2_D / 2 };
+        let row_bytes = if use_q8 {
+            Q4_DF2_D_SSOT
+        } else {
+            Q4_DF2_D_SSOT / 2
+        };
         let codes_bytes = cap * row_bytes;
         let scales_bytes = cap * (Q4_DF2_D / 64) * 4;
         let needs_arena = (codes_bytes > crate::cuda_ffi::CUDA_DRIVER_SUBALLOC_MAX_BYTES
@@ -1272,7 +1289,7 @@ impl Qwen4DFlash2Drafter {
             return Ok(());
         };
         let extra_cap = cv.ring.len();
-        if extra_cap == 0 {
+        if !df2_nonzero_len_1153_ir(extra_cap as u64) {
             return Ok(());
         }
         let tail = if tokens.len() > 16_384 {
@@ -1283,7 +1300,7 @@ impl Qwen4DFlash2Drafter {
         let mut added: Vec<i32> = Vec::new();
         for &tok in tail {
             let t = tok as usize;
-            if t >= Q4_DF2_VOCAB {
+            if t >= Q4_DF2_VOCAB_SSOT {
                 continue;
             }
             let w = t >> 6;
@@ -1291,7 +1308,7 @@ impl Qwen4DFlash2Drafter {
             if (cv.seen[w] & b) != 0 {
                 // Re-hit on an existing dynamic ring entry: saturate 2-bit CLOCK-2 counter!
                 let sl = cv.tok_to_slot[t];
-                if sl != u16::MAX {
+                if !df2_dims_match_1153_ir(sl as u64, u16::MAX as u64) {
                     cv.ring.touch_slot(sl as usize);
                 }
             } else {
@@ -1299,10 +1316,10 @@ impl Qwen4DFlash2Drafter {
                 added.push(t as i32);
             }
         }
-        if added.is_empty() {
+        if !df2_nonzero_len_1153_ir(added.len() as u64) {
             return Ok(());
         }
-        if added.len() > extra_cap {
+        if df2_exceeds_limit_1153_ir(added.len() as u64, extra_cap as u64) {
             let drop_cnt = added.len() - extra_cap;
             for &ev in &added[..drop_cnt] {
                 let u = ev as usize;
@@ -1345,10 +1362,12 @@ impl Qwen4DFlash2Drafter {
             core::slice::from_raw_parts_mut(cv.pinned_ring_ids.host_ptr.cast::<i32>(), extra_cap)
         };
         let mut i = 0usize;
-        while i < dirty_slots.len() {
+        while df2_idx_in_bounds_1153_ir(i as u64, dirty_slots.len() as u64) {
             let start = dirty_slots[i];
             let mut end = start + 1;
-            while i + 1 < dirty_slots.len() && dirty_slots[i + 1] == end {
+            while df2_idx_in_bounds_1153_ir((i + 1) as u64, dirty_slots.len() as u64)
+                && dirty_slots[i + 1] == end
+            {
                 i += 1;
                 end += 1;
             }
@@ -1452,7 +1471,9 @@ impl Qwen4DFlash2Drafter {
         self.curvek.reset();
         self.seq_state.fill((0, 0));
         if let Some(cv) = &mut self.compact_vocab {
-            if cv.n > cv.base || cv.ring.cursor != 0 {
+            if df2_exceeds_limit_1153_ir(cv.n as u64, cv.base as u64)
+                || df2_nonzero_len_1153_ir(cv.ring.cursor as u64)
+            {
                 let clear_cnt = cv.cap - cv.base;
                 if cv.ring_h2d_pending {
                     unsafe {
@@ -1460,7 +1481,7 @@ impl Qwen4DFlash2Drafter {
                     }
                     cv.ring_h2d_pending = false;
                 }
-                if clear_cnt > 0 {
+                if df2_nonzero_len_1153_ir(clear_cnt as u64) {
                     let pinned_ids_mut = unsafe {
                         core::slice::from_raw_parts_mut(
                             cv.pinned_ring_ids.host_ptr.cast::<i32>(),
@@ -1499,19 +1520,19 @@ impl Qwen4DFlash2Drafter {
         self.aux_precomputed_batch_c = 0;
         self.gate.reset();
         self.seq_state[self.cur] = (0, 0);
-        if self.cur < self.curvek.slots.len() {
+        if df2_idx_in_bounds_1153_ir(self.cur as u64, self.curvek.slots.len() as u64) {
             self.curvek.slots[self.cur].reset();
         }
     }
 
     pub fn select_seq(&mut self, seq: usize) -> Result<(), String> {
-        if seq >= self.seq_state.len() {
+        if df2_reached_limit_1153_ir(seq as u64, self.seq_state.len() as u64) {
             return Err(format!(
                 "Qwen4 DFlash2 sequence {seq} >= {}",
                 self.seq_state.len()
             ));
         }
-        if seq != self.cur {
+        if !df2_dims_match_1153_ir(seq as u64, self.cur as u64) {
             self.aux_precomputed_rows = 0;
         }
         self.seq_state[self.cur] = (self.ctx_end, self.lo);
@@ -1547,7 +1568,7 @@ impl Qwen4DFlash2Drafter {
         let (eff_lo, start_slot, first_len, second_len) =
             df2_ring_active_segments(self.lo, self.ctx_end, Q4_DF2_RING, Q4_DF2_WINDOW);
         let n_rows = first_len + second_len;
-        if n_rows == 0 {
+        if !df2_nonzero_len_1153_ir(n_rows as u64) {
             return Ok(Vec::new());
         }
         let elem_bytes = if self.kv_bf16 { 2usize } else { 4usize };
@@ -1566,7 +1587,7 @@ impl Qwen4DFlash2Drafter {
                         slot_off: usize,
                         rows: usize|
          -> Result<(), String> {
-            if rows == 0 {
+            if !df2_nonzero_len_1153_ir(rows as u64) {
                 return Ok(());
             }
             let nbytes = rows * row_bytes;
@@ -1584,7 +1605,7 @@ impl Qwen4DFlash2Drafter {
             }
         };
 
-        for li in 0..Q4_DF2_LAYERS {
+        for li in 0..Q4_DF2_LAYERS_SSOT {
             let layer_off = self.ring_layer(li);
             let k_base = self.k_ring_all.ptr + layer_off;
             let v_base = self.v_ring_all.ptr + layer_off;
@@ -1619,7 +1640,7 @@ impl Qwen4DFlash2Drafter {
                         slot_off: usize,
                         rows: usize|
          -> Result<(), String> {
-            if rows == 0 {
+            if !df2_nonzero_len_1153_ir(rows as u64) {
                 return Ok(());
             }
             let nbytes = rows * row_bytes;
@@ -1638,7 +1659,7 @@ impl Qwen4DFlash2Drafter {
             Ok(())
         };
 
-        for li in 0..Q4_DF2_LAYERS {
+        for li in 0..Q4_DF2_LAYERS_SSOT {
             let layer_off = self.ring_layer(li);
             let k_base = self.k_ring_all.ptr + layer_off;
             let v_base = self.v_ring_all.ptr + layer_off;
@@ -1650,7 +1671,7 @@ impl Qwen4DFlash2Drafter {
         self.ctx_end = saved_end;
         self.lo = saved_lo;
         self.gate.reset();
-        if self.cur < self.seq_state.len() {
+        if df2_idx_in_bounds_1153_ir(self.cur as u64, self.seq_state.len() as u64) {
             self.seq_state[self.cur] = (self.ctx_end, self.lo);
         }
         Ok(true)
@@ -1672,7 +1693,7 @@ impl Qwen4DFlash2Drafter {
         self.lo = new_lo;
         self.aux_precomputed_rows = 0;
         self.gate.reset();
-        if self.cur < self.seq_state.len() {
+        if df2_idx_in_bounds_1153_ir(self.cur as u64, self.seq_state.len() as u64) {
             self.seq_state[self.cur] = (self.ctx_end, self.lo);
         }
     }
@@ -1695,7 +1716,7 @@ impl Qwen4DFlash2Drafter {
         src_seq: usize,
         dst_seqs: &[usize],
     ) -> Result<(), String> {
-        if src_seq >= self.seq_state.len() {
+        if df2_reached_limit_1153_ir(src_seq as u64, self.seq_state.len() as u64) {
             return Err(format!(
                 "broadcast_seq_ring_d2d: src_seq {src_seq} >= {}",
                 self.seq_state.len()
@@ -1712,21 +1733,21 @@ impl Qwen4DFlash2Drafter {
         let row_bytes = Q4_DF2_KV * elem_bytes;
 
         for &dst in dst_seqs {
-            if dst == src_seq {
+            if df2_dims_match_1153_ir(dst as u64, src_seq as u64) {
                 continue;
             }
-            if dst >= self.seq_state.len() {
+            if df2_reached_limit_1153_ir(dst as u64, self.seq_state.len() as u64) {
                 return Err(format!(
                     "broadcast_seq_ring_d2d: dst_seq {dst} >= {}",
                     self.seq_state.len()
                 ));
             }
-            if first_len + second_len > 0 {
-                for li in 0..Q4_DF2_LAYERS {
+            if df2_nonzero_len_1153_ir((first_len + second_len) as u64) {
+                for li in 0..Q4_DF2_LAYERS_SSOT {
                     let s_off = self.ring_layer_for(src_seq, li);
                     let d_off = self.ring_layer_for(dst, li);
                     for (slot_off, n_rows) in [(start_slot, first_len), (0usize, second_len)] {
-                        if n_rows == 0 {
+                        if !df2_nonzero_len_1153_ir(n_rows as u64) {
                             continue;
                         }
                         let byte_off = (slot_off * row_bytes) as u64;
@@ -1755,11 +1776,11 @@ impl Qwen4DFlash2Drafter {
                 }
             }
             self.seq_state[dst] = (src_end, eff_lo);
-            if dst == self.cur {
+            if df2_dims_match_1153_ir(dst as u64, self.cur as u64) {
                 self.ctx_end = src_end;
                 self.lo = eff_lo;
             }
-            if dst < self.curvek.slots.len() {
+            if df2_idx_in_bounds_1153_ir(dst as u64, self.curvek.slots.len() as u64) {
                 self.curvek.slots[dst].reset();
             }
         }
@@ -1795,7 +1816,7 @@ impl Qwen4DFlash2Drafter {
             nsplit as u64,
             min_wide_c,
         );
-        if packed == 0 {
+        if !df2_nonzero_len_1153_ir(packed) {
             return Err(format!(
                 "plan_df2_wide_gemm_929_packed_ir rejected invalid dims (rows={rows}, cols={cols}, c={c}, nsplit={nsplit})"
             ));
@@ -1855,7 +1876,7 @@ impl Qwen4DFlash2Drafter {
         rows: usize,
         hc_scaled_f16: bool,
     ) -> Result<(), String> {
-        if rows == 0 || tap_idx >= Q4_DF2_TAPS || dst_row0 + rows > self.tap_cap {
+        if rows == 0 || tap_idx >= Q4_DF2_TAPS_SSOT || dst_row0 + rows > self.tap_cap {
             return Ok(());
         }
         let mut hc = hc_post;
@@ -2190,7 +2211,7 @@ impl Qwen4DFlash2Drafter {
 
     /// Advances `ctx_end` by `skipped` positions that fall outside the trailing `2048`-token window.
     pub fn skip_prefix_positions(&mut self, skipped: usize) {
-        if skipped > 0 {
+        if df2_nonzero_len_1153_ir(skipped as u64) {
             self.ctx_end += skipped;
             self.lo = self.ctx_end;
         }
@@ -2206,18 +2227,23 @@ impl Qwen4DFlash2Drafter {
         count: usize,
     ) -> Result<(), String> {
         self.aux_precomputed_rows = 0;
-        if count == 0 || dst_row0 == src_row0 || src_row0 + count > self.tap_cap {
+        if !df2_nonzero_len_1153_ir(count as u64)
+            || df2_dims_match_1153_ir(dst_row0 as u64, src_row0 as u64)
+            || df2_exceeds_limit_1153_ir((src_row0 + count) as u64, self.tap_cap as u64)
+        {
             return Ok(());
         }
         let row_bytes = Q4_DF2_D * 4;
         let chunk_bytes = count * row_bytes;
         let overlaps = src_row0 < dst_row0 + count && dst_row0 < src_row0 + count;
         let stream = self.ctx.compute_stream;
-        for ti in 0..Q4_DF2_TAPS {
+        for ti in 0..Q4_DF2_TAPS_SSOT {
             let src = self.taps_buf.ptr + ((ti * self.tap_cap + src_row0) * row_bytes) as u64;
             let dst = self.taps_buf.ptr + ((ti * self.tap_cap + dst_row0) * row_bytes) as u64;
             unsafe {
-                if overlaps && chunk_bytes <= self.scr.x.byte_len {
+                if overlaps
+                    && df2_within_limit_1153_ir(chunk_bytes as u64, self.scr.x.byte_len as u64)
+                {
                     check_cu(
                         (self.ctx.api.cuMemcpyDtoDAsync_v2)(
                             self.scr.x.ptr,
@@ -2312,14 +2338,14 @@ impl Qwen4DFlash2Drafter {
     pub fn commit_tap_range(&mut self, row_start: usize, n_toks: usize) -> Result<(), String> {
         let precomp = self.aux_precomputed_rows;
         self.aux_precomputed_rows = 0;
-        if n_toks == 0 {
+        if !df2_nonzero_len_1153_ir(n_toks as u64) {
             return Ok(());
         }
         let stream = self.ctx.compute_stream;
         // Issue `#707` Track 1 fast path: `tap_quant -> fc -> hidden_norm -> wqkv` already
         // completed on `aux_stream` overlapped with target layers `36..39 + lm_head` (`0-ULP`).
         // Only the 1-kernel KV ring write (`qk_prep`) remains!
-        if row_start == 0 && n_toks <= Q4_DF2_BLOCK && precomp >= n_toks {
+        if row_start == 0 && n_toks <= Q4_DF2_BLOCK_SSOT && precomp >= n_toks {
             let kv_rows = Q4_DF2_LAYERS * 2 * Q4_DF2_KV;
             self.qk_prep(
                 stream,
@@ -2339,7 +2365,8 @@ impl Qwen4DFlash2Drafter {
                 .max(self.ctx_end.saturating_sub(Q4_DF2_RING - Q4_DF2_BLOCK));
             return Ok(());
         }
-        if row_start == 0 && n_toks <= Q4_DF2_BLOCK && !self.graph_failed && self.commit_warmed {
+        if row_start == 0 && n_toks <= Q4_DF2_BLOCK_SSOT && !self.graph_failed && self.commit_warmed
+        {
             let meta_vals: [i32; 4] = [0, self.ctx_end as i32, 0, 0];
             let sm_ptr = self.pinned_out.dev_ptr + (self.cur * 2048 + 96) as u64;
             unsafe {
@@ -2379,12 +2406,12 @@ impl Qwen4DFlash2Drafter {
         }
         let skip = n_toks.saturating_sub(Q4_DF2_WINDOW);
         let mut r0 = skip;
-        while r0 < n_toks {
+        while df2_idx_in_bounds_1153_ir(r0 as u64, n_toks as u64) {
             let m = (n_toks - r0).min(Q4_DF2_BLOCK);
             self.enqueue_commit_chunk(stream, row_start + r0, self.ctx_end + r0, m, 0)?;
             r0 += m;
         }
-        if skip > 0 {
+        if df2_nonzero_len_1153_ir(skip as u64) {
             self.lo = self.ctx_end + skip;
         }
         self.ctx_end += n_toks;
@@ -2405,7 +2432,7 @@ impl Qwen4DFlash2Drafter {
         let precomp_c = self.aux_precomputed_batch_c;
         self.aux_precomputed_batch_c = 0;
         let c = slots.len();
-        if c == 0 {
+        if !df2_nonzero_len_1153_ir(c as u64) {
             return Ok(());
         }
         let fc_q8 = match &self.fc {
@@ -2455,7 +2482,7 @@ impl Qwen4DFlash2Drafter {
         // Issue `#707` Track 1 fast path: `tap_quant -> fc_batch -> hidden_norm -> wqkv_batch`
         // already completed on `aux_stream` overlapped with target layers `36..39 + lm_head`.
         // Launch ONLY the 1-kernel batched KV ring commit (`qk_prep_commit_batch`, `0-ULP`)!
-        if precomp_c == c && m_per == Q4_DF2_BLOCK {
+        if precomp_c == c && m_per == Q4_DF2_BLOCK_SSOT {
             let rows_tot = c * Q4_DF2_BLOCK;
             let kv_rows = Q4_DF2_LAYERS * 2 * Q4_DF2_KV;
             let layer_stride = (Q4_DF2_RING * Q4_DF2_KV) as i64;
@@ -2892,7 +2919,7 @@ impl Qwen4DFlash2Drafter {
             )?;
         }
         let wqkv = Q8View::of(&self.wqkv_all, Q4_DF2_LAYERS * Q4_DF2_QKV);
-        for li in 0..Q4_DF2_LAYERS {
+        for li in 0..Q4_DF2_LAYERS_SSOT {
             let l = &self.layers[li];
             self.norm_dyn(stream, &l.attn_norm, &l.conv_a)?;
             self.conv2_quant(stream, &l.base_a)?;
@@ -2918,7 +2945,7 @@ impl Qwen4DFlash2Drafter {
                 let (mut pxq, mut pxs, mut kb) = (s.xq.ptr, s.xs.ptr, self.kv_bf16 as i32);
                 let mut ic = self.is_causal as i32;
                 let mut psm = step_meta_ptr;
-                if hi.saturating_sub(lo) > 512 {
+                if df2_exceeds_limit_1153_ir(hi.saturating_sub(lo) as u64, Q4_DF2_DYN_SSOT as u64) {
                     let mut psp = s.attn_split.ptr;
                     let mut a1 = args![pq, kr, vr, plo, phi, cap, kb, psp, psm, ic];
                     self.launch(stream, self.fns.attn_gqa8x8_split, (2, 16, 2), 512, &mut a1)?;
@@ -3084,7 +3111,7 @@ impl Qwen4DFlash2Drafter {
         use_shortlist: bool,
     ) -> Result<usize, String> {
         let n = max_k.min(Q4_DF2_BLOCK - 1);
-        if n == 0 || self.ctx_end == 0 {
+        if !df2_nonzero_len_1153_ir(n as u64) || !df2_nonzero_len_1153_ir(self.ctx_end as u64) {
             return Ok(0);
         }
         let stream = self.ctx.compute_stream;
@@ -3184,7 +3211,7 @@ impl Qwen4DFlash2Drafter {
     }
 
     pub(crate) fn read_draft_out_after_sync(&mut self, n: usize) -> Df2DraftOut {
-        if n == 0 {
+        if !df2_nonzero_len_1153_ir(n as u64) {
             return (Vec::new(), None, None, None);
         }
         let mut out = Vec::with_capacity(n);
@@ -3224,17 +3251,17 @@ impl Qwen4DFlash2Drafter {
                 // high-confidence structured spans stay full-width (`0.0%` tree fires).
                 (0.50f32, 0.50f32, 0.30f32)
             };
-            if (0..Q4_DF2_VOCAB as i32).contains(&id0) {
+            if (0..Q4_DF2_VOCAB_SSOT as i32).contains(&id0) {
                 raw_step0 = Some((id0 as u32, cf0));
             }
             if self.sampling_temp == 0.0 {
                 let alt_id = core::ptr::read_volatile(ids_ptr.add(28));
                 let alt_cf = f32::from_bits(core::ptr::read_volatile(ids_ptr.add(29)) as u32);
-                if (0..Q4_DF2_VOCAB as i32).contains(&alt_id) && alt_cf > 0.0 {
+                if (0..Q4_DF2_VOCAB_SSOT as i32).contains(&alt_id) && alt_cf > 0.0 {
                     alt_step0 = Some((alt_id as u32, alt_cf));
                     let alt1_id = core::ptr::read_volatile(ids_ptr.add(30));
                     let alt1_cf = f32::from_bits(core::ptr::read_volatile(ids_ptr.add(31)) as u32);
-                    if (0..Q4_DF2_VOCAB as i32).contains(&alt1_id) && alt1_cf > 0.0 {
+                    if (0..Q4_DF2_VOCAB_SSOT as i32).contains(&alt1_id) && alt1_cf > 0.0 {
                         alt_step1 = Some((alt1_id as u32, alt1_cf));
                     }
                 }
@@ -3242,7 +3269,7 @@ impl Qwen4DFlash2Drafter {
             for i in 0..n {
                 let id = core::ptr::read_volatile(ids_ptr.add(i));
                 let cf = core::ptr::read_volatile(conf_ptr.add(i));
-                if (0..Q4_DF2_VOCAB as i32).contains(&id) {
+                if (0..Q4_DF2_VOCAB_SSOT as i32).contains(&id) {
                     self.last_raw_marginals.push((id as u32, cf));
                 }
             }
@@ -3251,7 +3278,7 @@ impl Qwen4DFlash2Drafter {
                 let cf = core::ptr::read_volatile(conf_ptr.add(i));
                 cum *= cf;
                 let req_step = if i == 0 { eff_step0_tau } else { eff_tail_tau };
-                if !(0..Q4_DF2_VOCAB as i32).contains(&id)
+                if !(0..Q4_DF2_VOCAB_SSOT as i32).contains(&id)
                     || cf < req_step
                     || (i > 0 && cum < eff_tau)
                 {
@@ -3263,7 +3290,7 @@ impl Qwen4DFlash2Drafter {
                     for c in 0..16 {
                         let qid = core::ptr::read_volatile(q_row.add(c));
                         let qp = f32::from_bits(core::ptr::read_volatile(q_row.add(16 + c)) as u32);
-                        if (0..Q4_DF2_VOCAB as i32).contains(&qid) && qp > 0.0 {
+                        if (0..Q4_DF2_VOCAB_SSOT as i32).contains(&qid) && qp > 0.0 {
                             pmf.push((qid as u32, qp));
                         }
                     }
@@ -3295,7 +3322,7 @@ impl Qwen4DFlash2Drafter {
             max_k,
             use_shortlist,
         )?;
-        if n == 0 {
+        if !df2_nonzero_len_1153_ir(n as u64) {
             return Ok((Vec::new(), None, None, None));
         }
         let stream = self.ctx.compute_stream;
@@ -3316,7 +3343,7 @@ impl Qwen4DFlash2Drafter {
     ) -> Result<Vec<Vec<u32>>, String> {
         let c = slots.len();
         let n = max_k.min(Q4_DF2_BLOCK - 1);
-        if c == 0 || n == 0 {
+        if !df2_nonzero_len_1153_ir(c as u64) || !df2_nonzero_len_1153_ir(n as u64) {
             return Ok(vec![Vec::new(); c]);
         }
         // Save current seq_state for `self.cur` first so all `seq_state[sl]` are up-to-date.
@@ -3447,7 +3474,7 @@ impl Qwen4DFlash2Drafter {
 
             let wqkv = Q8View::of(&self.wqkv_all, Q4_DF2_LAYERS * Q4_DF2_QKV);
             let ring_seq_stride_elems = (Q4_DF2_LAYERS * Q4_DF2_RING * Q4_DF2_KV) as i64;
-            for li in 0..Q4_DF2_LAYERS {
+            for li in 0..Q4_DF2_LAYERS_SSOT {
                 let l = &self.layers[li];
                 // Attn norm + conv_a
                 {
@@ -3819,7 +3846,10 @@ pub const fn df2_ring_active_segments(
     ring_cap: usize,
     window_cap: usize,
 ) -> (usize, usize, usize, usize) {
-    if ring_cap == 0 || window_cap == 0 || ctx_end <= lo {
+    if !df2_nonzero_len_1153_ir(ring_cap as u64)
+        || !df2_nonzero_len_1153_ir(window_cap as u64)
+        || df2_within_limit_1153_ir(ctx_end as u64, lo as u64)
+    {
         return (ctx_end, 0, 0, 0);
     }
     let max_rows = if window_cap < ring_cap {
@@ -3843,14 +3873,14 @@ pub fn validate_df2_ring_blob(
     expected_pos: usize,
     expected_kv_bf16: bool,
 ) -> Option<(usize, usize, usize, usize, usize, usize)> {
-    if blob.len() < 32 || &blob[..8] != b"Q4DF2R01" {
+    if df2_idx_in_bounds_1153_ir(blob.len() as u64, 32) || &blob[..8] != b"Q4DF2R01" {
         return None;
     }
     let saved_end = u64::from_le_bytes(blob[8..16].try_into().ok()?) as usize;
     let saved_lo = u64::from_le_bytes(blob[16..24].try_into().ok()?) as usize;
     let kv_bf16_flag = blob[24];
     let n_layers = blob[25] as usize;
-    if saved_end != expected_pos
+    if !df2_dims_match_1153_ir(saved_end as u64, expected_pos as u64)
         || saved_lo > saved_end
         || saved_end - saved_lo > Q4_DF2_WINDOW
         || kv_bf16_flag != u8::from(expected_kv_bf16)
@@ -3860,7 +3890,7 @@ pub fn validate_df2_ring_blob(
     }
     let (eff_lo, start_slot, first_len, second_len) =
         df2_ring_active_segments(saved_lo, saved_end, Q4_DF2_RING, Q4_DF2_WINDOW);
-    if eff_lo != saved_lo {
+    if !df2_dims_match_1153_ir(eff_lo as u64, saved_lo as u64) {
         return None;
     }
     let n_rows = first_len + second_len;
@@ -3872,7 +3902,7 @@ pub fn validate_df2_ring_blob(
             .checked_mul(n_rows)?
             .checked_mul(row_bytes)?,
     )?;
-    if blob.len() != expected_len || n_rows == 0 {
+    if !df2_dims_match_1153_ir(blob.len() as u64, expected_len as u64) || n_rows == 0 {
         return None;
     }
     Some((
