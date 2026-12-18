@@ -4248,3 +4248,27 @@ pub const fn nvme_chunk_file_offset_1173_ir(c: u64, chunk_stride: u64) -> u64 {
 pub const fn nvme_footer_file_offset_1173_ir(payload_len: u64) -> u64 {
     (24u64).saturating_add(payload_len)
 }
+
+/// Conservative MiB upper bound for standard `Q4PrefillScratch` at width `b` (#1179).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_pf_std_scratch_mib_1179_ir(b: u64) -> u64 {
+    (32u64).saturating_add(({ let _d = 1024u64; if _d == 0u64 { 0u64 } else { ((b).saturating_mul(266u64)).div_ceil(_d) } }))
+}
+
+/// Resident 32 GiB C=1 prefill width (`8192`/`4096`/`2048`, or `0` outside tier) (#1179).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_pf_resident_32g_tier_b_1179_ir(total_mib: u64, free_mib: u64, old_scratch_mib: u64) -> u64 {
+    (if ((total_mib) < (20480u64)) { 0u64 } else { (if ((free_mib) < (6144u64)) { 0u64 } else { (if ((10240u64) <= (free_mib)) { 0u64 } else { ({ let avail: u64 = (free_mib).saturating_add(old_scratch_mib); (if ((5744u64) <= (avail)) { 8192u64 } else { (if ((4680u64) <= (avail)) { 4096u64 } else { 2048u64 }) }) }) }) }) })
+}
+
+/// First chunk length keeping `1..31` tails on the `b < 32` kernel path (#1179).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_pf_first_chunk_len_1179_ir(rem: u64, max_b: u64, keep_tail32: bool) -> u64 {
+    (if ((keep_tail32 && ((2048u64) < (max_b))) && ((2048u64) < (rem))) { ({ let r: u64 = (match (rem).checked_rem(2048u64) { Some(v) => v, None => 0u64 }); (if (((1u64) <= (r)) && ((r) < (32u64))) { ({ let _a = (rem).saturating_sub(r); let _b = max_b; if _a <= _b { _a } else { _b } }) } else { ({ let _a = rem; let _b = max_b; if _a <= _b { _a } else { _b } }) }) }) } else { ({ let _a = rem; let _b = max_b; if _a <= _b { _a } else { _b } }) })
+}

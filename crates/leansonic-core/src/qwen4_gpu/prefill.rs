@@ -168,24 +168,59 @@ impl Qwen4GpuEngine {
         let want_spilled_stage = !spilled_nvfp4_layers.is_empty()
             && tokens.len() >= 128
             && std::env::var("LEANSONIC_Q4_PF_STAGE").ok().as_deref() != Some("0");
-        let (_, raw_total_pf) = self.ctx.mem_info().unwrap_or((0, 0));
+        let (raw_free_pf, raw_total_pf) = self.ctx.mem_info().unwrap_or((0, 0));
         let budget_pf = std::env::var("LEANSONIC_VRAM_BUDGET_MIB")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .map(|mib| mib.saturating_mul(1024 * 1024));
         let eff_total_pf = budget_pf.map_or(raw_total_pf, |b| raw_total_pf.min(b));
+        let used_pf = raw_total_pf.saturating_sub(raw_free_pf);
+        let eff_free_pf =
+            budget_pf.map_or(raw_free_pf, |b| raw_free_pf.min(b.saturating_sub(used_pf)));
         let is_16gb_tier =
             self.spilled_layers > 0 || (eff_total_pf > 0 && eff_total_pf < (20usize << 30));
-        // Issue #725 / #768 fail-closed guard: drop & reallocate `pf_scratch` if runtime invariants
-        // changed OR if a 16 GB engine has a right-sized short/verify scratch (`max_b < req`)
-        // that cannot hold a larger prefill chunk cleanly.
+        let allow_32g_pf_expand = !is_16gb_tier
+            && !compact_16gb
+            && !is_flist_moe
+            && !self.loop_active()
+            && ragged.is_none()
+            && self.bounded_kv.is_none()
+            && self.extra_slots.is_empty()
+            && tokens.len() > 2048
+            && (self.pos & 15) == 0
+            && std::env::var("LEANSONIC_Q4_MAX_PF_BATCH").is_err()
+            && std::env::var("LEANSONIC_Q4_PF_CHUNK_32G").ok().as_deref() != Some("0");
+        let target_32g_b = if allow_32g_pf_expand {
+            let old_mib = self.pf_scratch.as_ref().map_or(0u64, |pf| {
+                crate::generated_low_ir::q4_pf_std_scratch_mib_1179_ir(pf.max_b as u64)
+            });
+            let tier_b = crate::generated_low_ir::q4_pf_resident_32g_tier_b_1179_ir(
+                (eff_total_pf / (1024 * 1024)) as u64,
+                (eff_free_pf / (1024 * 1024)) as u64,
+                old_mib,
+            ) as usize;
+            if tier_b > 2048 && self.pf_scratch.as_ref().is_none_or(|pf| tier_b > pf.max_b) {
+                Some(tier_b)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        // Issue #725 / #768 / #1179 fail-closed guard: drop & reallocate `pf_scratch` if runtime
+        // invariants changed, a 16 GB engine has a right-sized short/verify scratch (`max_b < req`),
+        // or a resident 32 GiB C=1 engine has >= 3.5 GiB reserve headroom after KV+drafter load.
         let need_scratch_realloc = self.pf_scratch.as_ref().is_some_and(|pf| {
             (pf.is_compact && !compact_16gb)
                 || (pf.is_nvfp4_compact && !nvfp4_compact_16gb)
                 || (pf.compact_wy_fp8 && !self.use_wy_fp8_prefill)
                 || (is_16gb_tier && ragged.is_none() && tokens.len() > pf.max_b && pf.max_b < 2048)
+                || target_32g_b.is_some_and(|tb| tb > pf.max_b)
         });
         if need_scratch_realloc {
+            if target_32g_b.is_some() {
+                self.ctx.sync_compute()?;
+            }
             self.pf_scratch = None;
         }
         if self.pf_scratch.is_none() {
@@ -203,16 +238,30 @@ impl Qwen4GpuEngine {
             let req_b_opt = if is_16gb_tier && ragged.is_none() {
                 Some(tokens.len())
             } else {
-                None
+                target_32g_b
             };
-            self.pf_scratch = Some(Q4PrefillScratch::alloc_with_options(
+            let alloc_res = Q4PrefillScratch::alloc_with_cap_override(
                 &self.ctx,
                 compact_16gb,
                 nvfp4_compact_16gb,
                 self.use_wy_fp8_prefill,
                 reserve_for_stage,
                 req_b_opt,
-            )?);
+                target_32g_b,
+            );
+            self.pf_scratch = Some(match (alloc_res, target_32g_b) {
+                (Ok(s), _) => s,
+                (Err(_), Some(_)) => Q4PrefillScratch::alloc_with_cap_override(
+                    &self.ctx,
+                    compact_16gb,
+                    nvfp4_compact_16gb,
+                    self.use_wy_fp8_prefill,
+                    reserve_for_stage,
+                    None,
+                    None,
+                )?,
+                (Err(e), None) => return Err(e),
+            });
         }
         let mut spilled_stager = if want_spilled_stage {
             Q4SpilledPrefillStager::try_alloc(&self.ctx)?
@@ -282,7 +331,34 @@ impl Qwen4GpuEngine {
             }
             out
         } else {
-            tokens.chunks(max_b).collect()
+            let keep_tail32 = !loop_on && max_b > 2048;
+            // Issue #1179 real-GPU boundary finding: on `pos0 % 16 != 0` (e.g. `pos0 = 1, 31`),
+            // chunks > 2048 can diverge from the 2048-split trajectory; fall back strictly to
+            // `eff_cap = 2048` whenever `ragged.is_none()` and `(self.pos & 15) != 0` (when the
+            // 32 GiB expansion toggle is active) so every path stays 100% 0-ULP identical.
+            let eff_max_b = if !is_16gb_tier
+                && max_b > 2048
+                && max_b <= 8192
+                && (self.pos & 15) != 0
+                && std::env::var("LEANSONIC_Q4_PF_CHUNK_32G").ok().as_deref() != Some("0")
+            {
+                2048
+            } else {
+                max_b
+            };
+            let mut out = Vec::new();
+            let mut rem = tokens;
+            while !rem.is_empty() {
+                let take = crate::generated_low_ir::q4_pf_first_chunk_len_1179_ir(
+                    rem.len() as u64,
+                    eff_max_b as u64,
+                    keep_tail32,
+                ) as usize;
+                debug_assert!(take > 0 && take <= rem.len() && take <= eff_max_b);
+                out.push(&rem[..take]);
+                rem = &rem[take..];
+            }
+            out
         };
         let total_chunks = chunks.len();
         let tail_start = tokens
@@ -3125,55 +3201,5 @@ impl Qwen4GpuEngine {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ple_fold_reads_the_format_emitted_by_down() {
-        let down = 4096;
-        // MXF4 writes BF16, Flist writes FP32 when no FP8 scales are requested.
-        for fallback in [0x100, 0] {
-            for (b, loop_on, fused) in [(31, false, true), (32, true, true), (32, false, false)] {
-                assert_eq!(
-                    pf_down_storage(down, b, loop_on, fused, fallback),
-                    (0, fallback)
-                );
-            }
-            assert_eq!(
-                pf_down_storage(down, 32, false, true, fallback),
-                (down + 32 * 8 * 2048, 0x800)
-            );
-        }
-    }
-
-    /// Issue `#768` Real Red->Green regression test for the `BlockQuant` HC `md_flags` bug:
-    /// on 16 GB `Official NVFP4` (where `pf_layer_w8` is `None`), `pf_moe_nvfp4_down_w4a4_bm64`
-    /// emits FP8 block-32 (`0x800`) whenever `!loop_on`. Passing `0x100` (BF16) corrupted
-    /// `struct`/`conv`/`16K` prefill outputs and collapsed `DFlash 2` acceptance.
-    #[test]
-    fn pf_hc_bq_md_flags_matches_fp8_down_output_768() {
-        assert_eq!(pf_hc_bq_md_flags(true, false, false), 0x800);
-        assert_eq!(pf_hc_bq_md_flags(true, false, true), 0x100);
-        assert_eq!(pf_hc_bq_md_flags(false, true, false), 0x800);
-        assert_eq!(pf_hc_bq_md_flags(false, true, true), 0x800);
-        assert_eq!(pf_hc_bq_md_flags(false, false, false), 0);
-    }
-
-    /// Issue `#768`: Verify `Q4SpilledPrefillStager` exact byte sizes stay strictly below
-    /// the `460 MiB` admission guard (`432.003 MiB` raw / `434 MiB` 2 MiB-granule rounded).
-    #[test]
-    fn q4_spilled_stager_bytes_within_admission_guard_768() {
-        use super::spilled::*;
-        let total = Q4_NVFP4_LAYER_GU_BYTES
-            + Q4_NVFP4_LAYER_GUSC_BYTES
-            + Q4_NVFP4_LAYER_GUSC2_BYTES
-            + Q4_NVFP4_LAYER_DN_BYTES
-            + Q4_NVFP4_LAYER_DNSC_BYTES
-            + Q4_NVFP4_LAYER_DNSC2_BYTES;
-        assert_eq!(total, 452_987_904);
-        let granule_2m = 2 * 1024 * 1024;
-        let rounded = total.div_ceil(granule_2m) * granule_2m;
-        assert_eq!(rounded, 434 * 1024 * 1024);
-        assert!(rounded <= Q4_PF_STAGE_MIN_FREE_BYTES);
-    }
-}
+#[path = "prefill_tests.rs"]
+mod tests;

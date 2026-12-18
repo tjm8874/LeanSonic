@@ -1,0 +1,55 @@
+{
+  "issue": 1179,
+  "date": "2026-12-18",
+  "verdict": "KEEP_DEFAULT",
+  "env_toggle": "LEANSONIC_Q4_PF_CHUNK_32G",
+  "lean_module": "spec/LeanSonic/Proofs/VramAdmission/PrefillChunkPlan1179.lean",
+  "lean_theorem_count": 7345,
+  "lean_module_count": 115,
+  "zero_ulp_matrix_pass": "188/188",
+  "memcheck_padding_65536_errors": 0,
+  "pro4500_32gb": {
+    "auto_expand": "2048->8192",
+    "used_mib_2048": 23755.2,
+    "used_mib_4096": 24283.2,
+    "used_mib_8192": 25335.2,
+    "free_mib_8192": 6791.6,
+    "abba_5x2_q6_0": {
+      "512_8192_pct": -0.31,
+      "2304_8192_pct": 12.96,
+      "4096_8192_pct": 6.63,
+      "6144_8192_pct": 10.52,
+      "8176_8192_pct": 11.94,
+      "2304_4096_pct": 12.95,
+      "4096_4096_pct": 6.62,
+      "6144_4096_pct": 4.29,
+      "8176_4096_pct": 6.7
+    },
+    "abba_5x2_q6_1": {
+      "512_8192_pct": -0.3,
+      "2304_8192_pct": 13.06,
+      "4096_8192_pct": 6.97,
+      "6144_8192_pct": 10.84,
+      "8176_8192_pct": 12.21,
+      "2304_4096_pct": 12.79,
+      "4096_4096_pct": 6.95,
+      "6144_4096_pct": 4.5,
+      "8176_4096_pct": 7.13
+    },
+    "cli_bench_spec0_gen32": {
+      "4096_base_ms": [231.26, 225.08, 225.85],
+      "4096_cand_ms": [251.21, 210.32, 211.1],
+      "4096_decode_tok_s": [225.3, 225.2],
+      "8064_base_ms": [458.07, 450.55, 451.5],
+      "8064_cand_ms": [451.44, 402.75, 403.47],
+      "8064_decode_tok_s": [224.5, 224.6],
+      "zero_ulp_sha_match": true
+    }
+  },
+  "pro5000_72gb": {
+    "auto_expand": "18432->18432",
+    "free_mib_default": 44885.0,
+    "boundary_zero_ulp": "PASS"
+  },
+  "related_bugfix_pr": 1184
+}

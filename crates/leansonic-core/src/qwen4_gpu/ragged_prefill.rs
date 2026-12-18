@@ -650,6 +650,26 @@ impl Q4PrefillScratch {
         reserve_extra_bytes: usize,
         req_b_opt: Option<usize>,
     ) -> Result<Self, String> {
+        Self::alloc_with_cap_override(
+            ctx,
+            compact_16gb,
+            nvfp4_compact_16gb,
+            use_wy_fp8,
+            reserve_extra_bytes,
+            req_b_opt,
+            None,
+        )
+    }
+
+    pub(crate) fn alloc_with_cap_override(
+        ctx: &Arc<CudaContextHandle>,
+        compact_16gb: bool,
+        nvfp4_compact_16gb: bool,
+        use_wy_fp8: bool,
+        reserve_extra_bytes: usize,
+        req_b_opt: Option<usize>,
+        resident_32g_cap_override: Option<usize>,
+    ) -> Result<Self, String> {
         let (raw_free, raw_total) = ctx.mem_info().unwrap_or((0, 0));
         let budget_bytes = std::env::var("LEANSONIC_VRAM_BUDGET_MIB")
             .ok()
@@ -708,7 +728,7 @@ impl Q4PrefillScratch {
         } else if free_vram >= 10 * gib {
             4096
         } else if free_vram >= 6 * gib {
-            2048
+            resident_32g_cap_override.map_or(2048, |c| c.clamp(2048, 8192))
         } else {
             1024
         };

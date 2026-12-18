@@ -1,0 +1,331 @@
+use super::*;
+
+#[test]
+fn ple_fold_reads_the_format_emitted_by_down() {
+    let down = 4096;
+    // MXF4 writes BF16, Flist writes FP32 when no FP8 scales are requested.
+    for fallback in [0x100, 0] {
+        for (b, loop_on, fused) in [(31, false, true), (32, true, true), (32, false, false)] {
+            assert_eq!(
+                pf_down_storage(down, b, loop_on, fused, fallback),
+                (0, fallback)
+            );
+        }
+        assert_eq!(
+            pf_down_storage(down, 32, false, true, fallback),
+            (down + 32 * 8 * 2048, 0x800)
+        );
+    }
+}
+
+/// Issue `#768` Real Red->Green regression test for the `BlockQuant` HC `md_flags` bug:
+/// on 16 GB `Official NVFP4` (where `pf_layer_w8` is `None`), `pf_moe_nvfp4_down_w4a4_bm64`
+/// emits FP8 block-32 (`0x800`) whenever `!loop_on`. Passing `0x100` (BF16) corrupted
+/// `struct`/`conv`/`16K` prefill outputs and collapsed `DFlash 2` acceptance.
+#[test]
+fn pf_hc_bq_md_flags_matches_fp8_down_output_768() {
+    assert_eq!(pf_hc_bq_md_flags(true, false, false), 0x800);
+    assert_eq!(pf_hc_bq_md_flags(true, false, true), 0x100);
+    assert_eq!(pf_hc_bq_md_flags(false, true, false), 0x800);
+    assert_eq!(pf_hc_bq_md_flags(false, true, true), 0x800);
+    assert_eq!(pf_hc_bq_md_flags(false, false, false), 0);
+}
+
+/// Issue `#768`: Verify `Q4SpilledPrefillStager` exact byte sizes stay strictly below
+/// the `460 MiB` admission guard (`432.003 MiB` raw / `434 MiB` 2 MiB-granule rounded).
+#[test]
+fn q4_spilled_stager_bytes_within_admission_guard_768() {
+    use super::spilled::*;
+    let total = Q4_NVFP4_LAYER_GU_BYTES
+        + Q4_NVFP4_LAYER_GUSC_BYTES
+        + Q4_NVFP4_LAYER_GUSC2_BYTES
+        + Q4_NVFP4_LAYER_DN_BYTES
+        + Q4_NVFP4_LAYER_DNSC_BYTES
+        + Q4_NVFP4_LAYER_DNSC2_BYTES;
+    assert_eq!(total, 452_987_904);
+    let granule_2m = 2 * 1024 * 1024;
+    let rounded = total.div_ceil(granule_2m) * granule_2m;
+    assert_eq!(rounded, 434 * 1024 * 1024);
+    assert!(rounded <= Q4_PF_STAGE_MIN_FREE_BYTES);
+}
+
+#[test]
+fn prefill_chunk_plan_1179_boundaries_and_vram_guards() {
+    use crate::generated_low_ir::{
+        q4_pf_first_chunk_len_1179_ir, q4_pf_resident_32g_tier_b_1179_ir,
+        q4_pf_std_scratch_mib_1179_ir,
+    };
+
+    // 1. Scratch MiB upper bounds strictly cover actual standard `Q4PrefillScratch` bytes.
+    for b in [2048usize, 4096, 8192] {
+        let actual_bytes = b * 96 * 1024
+            + b * 4
+            + b * Q4_HC_D * 4
+            + b * (8 * Q4_HC_LOW + 16) * 4
+            + 32 * Q4_HC_D * 4
+            + b * 4 * 4 * 2
+            + b * Q4_D * 4
+            + b * Q4_HC_D * 2
+            + b * Q4_D
+            + b * (Q4_D / 128) * 4
+            + 12288 * Q4_D
+            + 12288 * 32 * 2
+            + b * Q4_D * 4 * 2
+            + b * 32 * 4 * 2
+            + b * 512 * 4 * 2
+            + b * Q4_EXP * 4
+            + b * Q4_TOP_K * 4 * 4
+            + 16384 * 4
+            + b * Q4_TOP_K * Q4_D * 4
+            + b * Q4_HC_D
+            + b * (Q4_HC_D / 128) * 4
+            + b * Q4_D * 4
+            + b * 4;
+        let bound_mib = q4_pf_std_scratch_mib_1179_ir(b as u64) as usize;
+        let actual_mib = actual_bytes.div_ceil(1024 * 1024);
+        assert!(
+            bound_mib >= actual_mib,
+            "b={b}: bound {bound_mib} MiB < actual {actual_mib} MiB"
+        );
+    }
+
+    // 2. 16 GiB tier and outside-[6 GiB, 10 GiB) free band MUST return 0 (no change).
+    assert_eq!(q4_pf_resident_32g_tier_b_1179_ir(16_303, 7_500, 564), 0);
+    assert_eq!(q4_pf_resident_32g_tier_b_1179_ir(20_479, 8_000, 564), 0);
+    assert_eq!(q4_pf_resident_32g_tier_b_1179_ir(32_623, 6_143, 564), 0);
+    assert_eq!(q4_pf_resident_32g_tier_b_1179_ir(32_623, 10_240, 564), 0);
+    // 32 GiB resident band with plenty of headroom selects 8192; tight headroom steps down.
+    assert_eq!(q4_pf_resident_32g_tier_b_1179_ir(32_623, 6_500, 564), 8192);
+    assert_eq!(q4_pf_resident_32g_tier_b_1179_ir(32_623, 6_144, 564), 8192);
+    assert_eq!(q4_pf_resident_32g_tier_b_1179_ir(32_623, 6_144, 0), 8192);
+    assert_eq!(q4_pf_resident_32g_tier_b_1179_ir(32_623, 5_000, 564), 0);
+
+    // 3. Chunk plan coverage, VRAM cap, and tail 1..31 isolation across multiples of 2048.
+    let plan = |n: usize, max_b: usize, keep_tail: bool| -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut rem = n;
+        while rem > 0 {
+            let take = q4_pf_first_chunk_len_1179_ir(rem as u64, max_b as u64, keep_tail) as usize;
+            assert!(take > 0 && take <= rem && take <= max_b);
+            out.push(take);
+            rem -= take;
+        }
+        assert_eq!(out.iter().sum::<usize>(), n);
+        out
+    };
+    assert_eq!(plan(2047, 8192, true), vec![2047]);
+    assert_eq!(plan(2048, 8192, true), vec![2048]);
+    assert_eq!(plan(2049, 8192, true), vec![2048, 1]);
+    assert_eq!(plan(2050, 8192, true), vec![2048, 2]);
+    assert_eq!(plan(2079, 8192, true), vec![2048, 31]);
+    assert_eq!(plan(2080, 8192, true), vec![2080]);
+    assert_eq!(plan(2111, 8192, true), vec![2111]);
+    assert_eq!(plan(2112, 8192, true), vec![2112]);
+    assert_eq!(plan(4095, 8192, true), vec![4095]);
+    assert_eq!(plan(4096, 8192, true), vec![4096]);
+    assert_eq!(plan(4097, 8192, true), vec![4096, 1]);
+    assert_eq!(plan(4127, 8192, true), vec![4096, 31]);
+    assert_eq!(plan(4128, 8192, true), vec![4128]);
+    assert_eq!(plan(8192, 8192, true), vec![8192]);
+    assert_eq!(plan(8193, 8192, true), vec![8192, 1]);
+    assert_eq!(plan(10_241, 8192, true), vec![8192, 2048, 1]);
+    assert_eq!(plan(4097, 4096, true), vec![4096, 1]);
+    assert_eq!(plan(6145, 4096, true), vec![4096, 2048, 1]);
+    // Base `max_b = 2048` MUST remain identical to `chunks(2048)`.
+    for n in [1usize, 31, 32, 63, 64, 2047, 2048, 2049, 4097, 8193] {
+        let expected: Vec<usize> = (0..n)
+            .collect::<Vec<_>>()
+            .chunks(2048)
+            .map(|c| c.len())
+            .collect();
+        assert_eq!(plan(n, 2048, true), expected);
+    }
+}
+
+#[test]
+#[ignore = "requires RTX PRO 4500 32GB + Q4_TEST_WEIGHTS_DIR"]
+fn bench_prefill_chunk_32g_1179() {
+    use std::path::Path;
+    use std::time::Instant;
+
+    let dir = std::env::var("Q4_TEST_WEIGHTS_DIR").expect("Q4_TEST_WEIGHTS_DIR");
+    let max_ctx: usize = 10_752;
+    let mut gpu = Qwen4GpuEngine::load_from_dir(Path::new(&dir), max_ctx).expect("load Q4");
+    let auto_before = gpu.prefill_max_b();
+    let logits_sha = |g: &Qwen4GpuEngine| -> String {
+        let v = g.read_logits().expect("read_logits");
+        let mut b = Vec::with_capacity(v.len() * 4);
+        for x in v {
+            b.extend_from_slice(&x.to_le_bytes());
+        }
+        crate::sha256::sha256_hex(&b)
+    };
+    let make_synth = |n: usize| -> Vec<u32> {
+        (0..n)
+            .map(|i| 1000 + ((i * 37 + 11) % 30_000) as u32)
+            .collect()
+    };
+    // Verify automatic 32 GiB expansion triggers cleanly on > 2048 tokens before pinning `max_b` for ABBA.
+    let p_auto = make_synth(4096);
+    gpu.reset().unwrap();
+    let _ = gpu.forward_prefill(&p_auto, true).expect("auto pf");
+    let auto_after = gpu.prefill_max_b();
+    let (afree, atot) = gpu.ctx.mem_info().unwrap();
+    println!(
+        "[1179-AUTO-EXPAND] prefill_max_b: {auto_before} -> {auto_after} | used_mib={:.1} free_mib={:.1} total_mib={:.1}",
+        (atot - afree) as f64 / (1024.0 * 1024.0),
+        afree as f64 / (1024.0 * 1024.0),
+        atot as f64 / (1024.0 * 1024.0),
+    );
+    // Disable auto-expand during fixed-scratch A/B comparisons.
+    unsafe { std::env::set_var("LEANSONIC_Q4_PF_CHUNK_32G", "0") };
+    gpu.pf_scratch = None;
+    gpu.pf_scratch = Some(
+        Q4PrefillScratch::alloc_with_cap_override(
+            &gpu.ctx,
+            false,
+            false,
+            false,
+            0,
+            Some(8192),
+            Some(8192),
+        )
+        .expect("alloc shared 8192 scratch"),
+    );
+    let run_one = |g: &mut Qwen4GpuEngine,
+                   prefix: &[u32],
+                   prompt: &[u32],
+                   gen: usize,
+                   max_b: usize|
+     -> (String, Vec<u32>, String, f64) {
+        g.pf_scratch.as_mut().unwrap().max_b = max_b;
+        g.reset().unwrap();
+        if !prefix.is_empty() {
+            let _ = g.forward_prefill(prefix, false).expect("prefix pf");
+        }
+        let t0 = Instant::now();
+        let tok0 = g.forward_prefill(prompt, true).expect("main pf");
+        let pf_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let s0 = logits_sha(g);
+        let mut toks = Vec::with_capacity(gen);
+        let mut cur = tok0;
+        for step in 0..gen {
+            toks.push(cur);
+            if step + 1 < gen {
+                cur = g.forward_token(cur, true).expect("decode");
+            }
+        }
+        let s_end = logits_sha(g);
+        (s0, toks, s_end, pf_ms)
+    };
+
+    // 1. Exhaustive 0-ULP boundary matrix: pos0=0 across 23 lengths + pos0>0 non-zero starts + multi-turn!
+    let lens = [
+        2047usize, 2048, 2049, 2050, 2079, 2080, 2081, 2112, 2176, 2304, 3072, 4095, 4096, 4097,
+        4127, 4128, 6144, 8176, 8192, 8193, 8223, 8224, 10_241,
+    ];
+    let mut mismatch_cnt = 0usize;
+    for &n in &lens {
+        let p = make_synth(n);
+        let (a0, at, ae, _) = run_one(&mut gpu, &[], &p, 16, 2048);
+        for &cand in &[4096usize, 8192] {
+            let (b0, bt, be, _) = run_one(&mut gpu, &[], &p, 16, cand);
+            let ok = a0 == b0 && at == bt && ae == be;
+            if !ok {
+                mismatch_cnt += 1;
+            }
+            println!("[1179-BOUNDARY pos0=0 len={n} max_b={cand}] 0ULP={} (s0_eq={} tok_eq={} end_eq={})",
+                if ok { "PASS" } else { "FAIL" }, a0 == b0, at == bt, ae == be);
+        }
+    }
+    // Non-zero start positions (cache-restored continuation!) & multi-turn (`gen=64`)
+    // Re-enable auto policy so `pos0 % 16 != 0` exercises the 2048 fallback guard!
+    unsafe { std::env::set_var("LEANSONIC_Q4_PF_CHUNK_32G", "1") };
+    for &p0 in &[1usize, 2, 4, 8, 15, 16, 17, 31, 32, 64, 128, 2048] {
+        let pre = make_synth(p0);
+        for &n in &[2049usize, 2080, 4097, 6144] {
+            let (a0, at, ae, _) = run_one(&mut gpu, &pre, &make_synth(n), 64, 2048);
+            let (b0, bt, be, _) = run_one(&mut gpu, &pre, &make_synth(n), 64, 8192);
+            let ok = a0 == b0 && at == bt && ae == be;
+            if !ok {
+                mismatch_cnt += 1;
+            }
+            println!("[1179-NONZERO-POS pos0={p0} len={n} gen=64] 0ULP={} (s0_eq={} tok_eq={} end_eq={})",
+                if ok { "PASS" } else { "FAIL" }, a0 == b0, at == bt, ae == be);
+        }
+    }
+    unsafe { std::env::set_var("LEANSONIC_Q4_PF_CHUNK_32G", "0") };
+    // Print natural runtime VRAM delta for 2048 -> 4096 -> 8192
+    gpu.pf_scratch.as_mut().unwrap().max_b = 8192;
+    for &b in &[2048usize, 4096, 8192] {
+        gpu.pf_scratch = None;
+        gpu.pf_scratch = Some(
+            Q4PrefillScratch::alloc_with_cap_override(
+                &gpu.ctx,
+                false,
+                false,
+                false,
+                0,
+                Some(b),
+                Some(b),
+            )
+            .expect("alloc"),
+        );
+        let (free, total) = gpu.ctx.mem_info().unwrap();
+        println!(
+            "[1179-VRAM max_b={b}] used_mib={:.1} free_mib={:.1} total_mib={:.1}",
+            (total - free) as f64 / (1024.0 * 1024.0),
+            free as f64 / (1024.0 * 1024.0),
+            total as f64 / (1024.0 * 1024.0)
+        );
+    }
+    // 2. Interleaved ABBA (5 pairs x 2 = 10/arm) on synth 512 (control), 2304, 4096, 6144, 8176
+    // using identical 8192 scratch so allocation overhead is strictly outside timing.
+    for &n in &[512usize, 2304, 4096, 6144, 8176] {
+        let p = make_synth(n);
+        for (tag, cand_b) in [("A2048_vs_B8192", 8192usize), ("A2048_vs_C4096", 4096)] {
+            let time_with_cap = |g: &mut Qwen4GpuEngine, cap: usize| -> f64 {
+                g.pf_scratch.as_mut().unwrap().max_b = cap;
+                g.reset().unwrap();
+                let t0 = Instant::now();
+                let _ = g.forward_prefill(&p, true).expect("pf");
+                t0.elapsed().as_secs_f64() * 1e3
+            };
+            // Warmup both
+            let _ = time_with_cap(&mut gpu, 2048);
+            let _ = time_with_cap(&mut gpu, cand_b);
+            let mut a_v = Vec::new();
+            let mut b_v = Vec::new();
+            let mut wins = 0usize;
+            for r in 0..5 {
+                let (ta, tb) = if r % 2 == 0 {
+                    let a1 = time_with_cap(&mut gpu, 2048);
+                    let b1 = time_with_cap(&mut gpu, cand_b);
+                    let b2 = time_with_cap(&mut gpu, cand_b);
+                    let a2 = time_with_cap(&mut gpu, 2048);
+                    ((a1 + a2) * 0.5, (b1 + b2) * 0.5)
+                } else {
+                    let b1 = time_with_cap(&mut gpu, cand_b);
+                    let a1 = time_with_cap(&mut gpu, 2048);
+                    let a2 = time_with_cap(&mut gpu, 2048);
+                    let b2 = time_with_cap(&mut gpu, cand_b);
+                    ((a1 + a2) * 0.5, (b1 + b2) * 0.5)
+                };
+                if tb < ta {
+                    wins += 1;
+                }
+                a_v.push(ta);
+                b_v.push(tb);
+            }
+            let am = a_v.iter().sum::<f64>() / a_v.len() as f64;
+            let bm = b_v.iter().sum::<f64>() / b_v.len() as f64;
+            println!("[1179-ABBA len={n} {tag}] base={am:.2}ms cand={bm:.2}ms speedup={:+.2}% ({wins}/5)",
+                (am / bm - 1.0) * 100.0);
+        }
+    }
+    gpu.pf_scratch.as_mut().unwrap().max_b = 8192;
+    assert_eq!(
+        mismatch_cnt, 0,
+        "found {mismatch_cnt} 0-ULP boundary mismatches!"
+    );
+}
