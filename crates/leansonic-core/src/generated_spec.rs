@@ -332,6 +332,10 @@ pub const FLIST_DAMP_RATIO_PCT_SSOT: usize = 10;
 pub const GRAMMAR_MAX_JSON_SCHEMA_REF_DEPTH_SSOT: usize = 32;
 pub const GRAMMAR_SECOND_BYTE_INDEX_MIN_BUCKET_SSOT: usize = 2048;
 
+// Issue #1146: REAP Binary Direct-Slice Expert Pruning & Opt-In Dynamic Routing Cutoff
+pub const REAP_ROUTING_BPS_SCALE_SSOT: u64 = 10000;
+pub const REAP_DYNAMIC_PRUNE_DEFAULT_BPS_SSOT: u64 = 0;
+
 /// SSOT constants for Cold-SSD Episodic Recall & Budget-Gated MMR (`episodic_recall.rs`, Issue `#1083`).
 pub const EPISODIC_REC_HEADER_BYTES_SSOT: usize = 56;
 pub const EPISODIC_CHUNK_MIN_CHARS_SSOT: usize = 96;

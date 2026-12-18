@@ -62,6 +62,7 @@ pub mod qwen4_dflash2;
 pub mod qwen4_gpu;
 pub mod qwen4_loop;
 pub mod qwen_bpe;
+pub mod reap_prune;
 pub mod safetensors;
 pub mod serving;
 pub mod sha256;

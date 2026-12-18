@@ -397,6 +397,10 @@ def emitRustSpec : String :=
     , "pub const GRAMMAR_MAX_JSON_SCHEMA_REF_DEPTH_SSOT: usize = " ++ toString LeanSonic.Proofs.Dflash2FlistGrammarSsot1153.grammarMaxJsonSchemaRefDepth1153 ++ ";"
     , "pub const GRAMMAR_SECOND_BYTE_INDEX_MIN_BUCKET_SSOT: usize = " ++ toString LeanSonic.Proofs.Dflash2FlistGrammarSsot1153.grammarSecondByteIndexMinBucket1153 ++ ";"
     , ""
+    , "// Issue #1146: REAP Binary Direct-Slice Expert Pruning & Opt-In Dynamic Routing Cutoff"
+    , "pub const REAP_ROUTING_BPS_SCALE_SSOT: u64 = " ++ toString LeanSonic.Proofs.ReapExpertPruning1146.reapRoutingBpsScale1146 ++ ";"
+    , "pub const REAP_DYNAMIC_PRUNE_DEFAULT_BPS_SSOT: u64 = " ++ toString LeanSonic.Proofs.ReapExpertPruning1146.reapDynamicPruneDefaultBps1146 ++ ";"
+    , ""
     , "/// SSOT constants for Cold-SSD Episodic Recall & Budget-Gated MMR (`episodic_recall.rs`, Issue `#1083`)."
     , "pub const EPISODIC_REC_HEADER_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.EpisodicRecall1083.episodicRecHeaderBytes1083 ++ ";"
     , "pub const EPISODIC_CHUNK_MIN_CHARS_SSOT: usize = " ++ toString LeanSonic.Proofs.EpisodicRecall1083.episodicChunkMinChars1083 ++ ";"
@@ -1569,7 +1573,8 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.DiskOversizedParentGuard1150.diskOversizedParentGuard1150Fns ++
         LeanSonic.Proofs.DiskSameKeyReclaim1151.diskSameKeyReclaim1151Fns ++
         LeanSonic.Proofs.ServingBpePipelineSsot1129.servingBpePipelineSsot1129Fns ++
-        LeanSonic.Proofs.Dflash2FlistGrammarSsot1153.dflash2FlistGrammarSsot1153Fns))
+        LeanSonic.Proofs.Dflash2FlistGrammarSsot1153.dflash2FlistGrammarSsot1153Fns ++
+        LeanSonic.Proofs.ReapExpertPruning1146.reapExpertPruning1146Fns))
   IO.FS.writeFile perfLawsJsonPath LeanSonic.Core.PerfBound.emitPerfLawsSsotJson
   IO.println s!"[leansonic-gen] Verified proofs OK -> emitted {rsPath}, {cuhPath}, {cfgRsPath}, {cfgMdPath}, {featRsPath}, {skuRsPath}, {niRsPath}, {archMdPath}, {emitKernelPath}, {lowIrRsPath}, and {perfLawsJsonPath}"
   return 0

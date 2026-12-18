@@ -4274,6 +4274,13 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("reap-prune") => match cmd_reap_prune(&args[2..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("[ERROR] {e}");
+                ExitCode::FAILURE
+            }
+        },
         Some("collect-calib") => match cmd_collect_calib(&args[2..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -4363,6 +4370,77 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
     }
+}
+
+/// Offline REAP binary direct-slice expert pruning with 100% SHA-256 verification (`#1146`).
+fn cmd_reap_prune(args: &[String]) -> Result<(), String> {
+    let mut src: Option<String> = None;
+    let mut dst: Option<String> = None;
+    let mut num_experts: Option<usize> = None;
+    let mut top_k: usize = 8;
+    let mut keep_csv: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--src" => {
+                i += 1;
+                src = args.get(i).cloned();
+            }
+            "--dst" => {
+                i += 1;
+                dst = args.get(i).cloned();
+            }
+            "--num-experts" => {
+                i += 1;
+                num_experts = args.get(i).and_then(|s| s.parse::<usize>().ok());
+            }
+            "--top-k" => {
+                i += 1;
+                top_k = args
+                    .get(i)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .ok_or_else(|| "invalid --top-k".to_string())?;
+            }
+            "--keep-indices" => {
+                i += 1;
+                keep_csv = args.get(i).cloned();
+            }
+            other => return Err(format!("unrecognized reap-prune flag: {other}")),
+        }
+        i += 1;
+    }
+    let src = src.ok_or_else(|| "reap-prune requires --src <in.safetensors>".to_string())?;
+    let dst = dst.ok_or_else(|| "reap-prune requires --dst <out.safetensors>".to_string())?;
+    let num_experts =
+        num_experts.ok_or_else(|| "reap-prune requires --num-experts <E>".to_string())?;
+    let keep_csv =
+        keep_csv.ok_or_else(|| "reap-prune requires --keep-indices <csv>".to_string())?;
+    let mut keep_indices = Vec::new();
+    for part in keep_csv.split(',') {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() {
+            let idx = trimmed
+                .parse::<usize>()
+                .map_err(|_| format!("invalid expert index `{trimmed}` in --keep-indices"))?;
+            keep_indices.push(idx);
+        }
+    }
+    let plan = leansonic_core::reap_prune::ReapKeepPlan::new(num_experts, top_k, keep_indices)?;
+    let report = leansonic_core::reap_prune::prune_safetensors_binary_slice(&src, &dst, &plan)?;
+    println!(
+        "[REAP #1146] Pruned {} -> {} experts | sliced={} split_kept={} split_pruned={} verbatim={} | SHA-256 verified: {} expert slices + {} verbatim tensors (100% byte-identical) | bytes: {} -> {}",
+        report.num_experts_before,
+        report.num_experts_after,
+        report.stacked_tensors_sliced,
+        report.split_expert_tensors_kept,
+        report.split_expert_tensors_pruned,
+        report.verbatim_tensors_preserved,
+        report.verified_expert_slices_sha256,
+        report.verified_verbatim_tensors_sha256,
+        report.input_tensor_bytes,
+        report.output_tensor_bytes,
+    );
+    Ok(())
 }
 
 #[cfg(test)]

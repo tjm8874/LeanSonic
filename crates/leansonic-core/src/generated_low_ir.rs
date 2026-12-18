@@ -3864,3 +3864,27 @@ pub const fn grammar_bucket_uses_second_byte_1153_ir(bucket_len: u64) -> bool {
 pub const fn grammar_byte_is_printable_1153_ir(b: u64) -> bool {
     ((32u64) <= (b))
 }
+
+/// Lean SSOT #1146: validate REAP binary direct-slice expert pruning plan (0 < top_k <= kept_experts <= num_experts && stride_bytes > 0).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn reap_keep_plan_valid_1146_ir(num_experts: u64, kept_experts: u64, top_k: u64, stride_bytes: u64) -> bool {
+    (((((0u64) < (top_k)) && ((top_k) <= (kept_experts))) && ((kept_experts) <= (num_experts))) && ((0u64) < (stride_bytes)))
+}
+
+/// Lean SSOT #1146: opt-in dynamic routing cutoff active iff 0 < threshold_bps < 10000 (0 = OFF, 0-ULP default).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn reap_dynamic_prune_enabled_1146_ir(threshold_bps: u64) -> bool {
+    (((0u64) < (threshold_bps)) && ((threshold_bps) < (10000u64)))
+}
+
+/// Lean SSOT #1146: retain routed expert iff cutoff OFF, rank == 0 (top-1 guaranteed), or cumulative prior weight < threshold_bps.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn reap_dynamic_keep_expert_1146_ir(threshold_bps: u64, rank: u64, cum_weight_before_bps: u64) -> bool {
+    (((!((((0u64) < (threshold_bps)) && ((threshold_bps) < (10000u64))))) || ((rank) == (0u64))) || ((cum_weight_before_bps) < (threshold_bps)))
+}
