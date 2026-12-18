@@ -1,0 +1,66 @@
+{
+  "schema_version": "1.0",
+  "issue": 1173,
+  "date_utc": "2026-12-18",
+  "verdict": "KEEP_OPT_IN",
+  "default_mode": "PipelinedRead1Sha3",
+  "opt_in_env": "LEANSONIC_DISK_RESTORE_PIPELINE=parallel_pread_contig|parallel_pread_interleaved",
+  "reason_not_default": "Cold 64K FP16 passed strongly (-17.72%/-18.14%, 6/6) but clean warm 64K FP16 reached -8.32% (Arm B) and -7.20% (Arm C), below the >=10% warm adoption threshold; two secondary controls (8K cold C +10.26%, NVFP4 64K cold B +12.24%) exceeded +10% CPU ticks.",
+  "hardware": {
+    "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+    "arch": "sm_120a",
+    "sms": 110,
+    "driver": "595.112.07",
+    "fs": "local ext4 NVMe"
+  },
+  "lean4": {
+    "module": "spec/LeanSonic/Proofs/HadamardKvStickySlot/DiskRestoreParallelPread1173.lean",
+    "theorems_total": 7305,
+    "modules_total": 114,
+    "sorry": 0,
+    "custom_axioms": 0
+  },
+  "main_64k_fp16_6x20": {
+    "a_vs_b_contig_warm": { "ttft_med_a_ms": 374.81, "ttft_med_b_ms": 343.63, "delta_pct": -8.32, "wins": "6/6", "p95_delta_pct": -8.09, "restore_wall_delta_pct": -13.78, "cpu_ticks_delta_pct": 3.90, "ssd_mib_a": 0.0, "ssd_mib_b": 0.0 },
+    "a_vs_b_contig_cold": { "ttft_med_a_ms": 566.30, "ttft_med_b_ms": 465.94, "delta_pct": -17.72, "wins": "6/6", "p95_delta_pct": -20.34, "restore_wall_delta_pct": -23.33, "cpu_ticks_delta_pct": 4.99, "ssd_mib_a": 166071.6, "ssd_mib_b": 166071.6 },
+    "a_vs_c_interleaved_main_warm_unwarmed_a": { "ttft_med_a_ms": 412.30, "ttft_med_b_ms": 359.99, "delta_pct": -12.69, "wins": "6/6", "p95_delta_pct": -13.82, "restore_wall_delta_pct": -20.64, "cpu_ticks_delta_pct": 3.62, "ssd_mib_a": 1383.9, "ssd_mib_b": 0.0 },
+    "a_vs_c_interleaved_c_only_warm_clean": { "ttft_med_a_ms": 368.88, "ttft_med_b_ms": 342.30, "delta_pct": -7.20, "wins": "6/6", "p95_delta_pct": -7.91, "restore_wall_delta_pct": -12.50, "cpu_ticks_delta_pct": 4.34, "ssd_mib_a": 0.0, "ssd_mib_b": 0.0 },
+    "a_vs_c_interleaved_c_only_cold": { "ttft_med_a_ms": 569.57, "ttft_med_b_ms": 466.27, "delta_pct": -18.14, "wins": "6/6", "p95_delta_pct": -24.05, "restore_wall_delta_pct": -23.89, "cpu_ticks_delta_pct": 3.88, "ssd_mib_a": 166071.6, "ssd_mib_b": 166071.6 }
+  },
+  "controls_3x10": {
+    "2t_a4_vs_b2_warm": { "ttft_delta_pct": 37.15, "wins": "0/3", "cpu_ticks_delta_pct": -0.42 },
+    "2t_a4_vs_b2_cold": { "ttft_delta_pct": 8.04, "wins": "0/3", "cpu_ticks_delta_pct": -2.61 },
+    "copy_b_inc_vs_b_copy_warm": { "ttft_delta_pct": -0.07, "wins": "2/3", "cpu_ticks_delta_pct": 0.62 },
+    "copy_b_inc_vs_b_copy_cold": { "ttft_delta_pct": 0.59, "wins": "1/3", "cpu_ticks_delta_pct": 0.79 },
+    "8k_fp16_b_warm": { "ttft_delta_pct": -11.26, "wins": "3/3", "cpu_ticks_delta_pct": 5.43 },
+    "8k_fp16_b_cold": { "ttft_delta_pct": -17.70, "wins": "3/3", "cpu_ticks_delta_pct": 7.39 },
+    "8k_fp16_c_warm": { "ttft_delta_pct": -12.07, "wins": "3/3", "cpu_ticks_delta_pct": 7.29 },
+    "8k_fp16_c_cold": { "ttft_delta_pct": -18.62, "wins": "3/3", "cpu_ticks_delta_pct": 10.26 },
+    "64k_nvfp4_b_warm": { "ttft_delta_pct": -2.58, "wins": "3/3", "cpu_ticks_delta_pct": 8.90 },
+    "64k_nvfp4_b_cold": { "ttft_delta_pct": -14.89, "wins": "3/3", "cpu_ticks_delta_pct": 12.24 },
+    "64k_nvfp4_c_warm": { "ttft_delta_pct": -14.19, "wins": "3/3", "cpu_ticks_delta_pct": 8.21 },
+    "64k_nvfp4_c_cold": { "ttft_delta_pct": -20.70, "wins": "3/3", "cpu_ticks_delta_pct": 8.54 },
+    "disk2g_b_warm": { "ttft_delta_pct": -8.23, "wins": "3/3", "cpu_ticks_delta_pct": 2.93 },
+    "disk2g_b_cold": { "ttft_delta_pct": -8.52, "wins": "3/3", "cpu_ticks_delta_pct": 2.37 },
+    "disk2g_c_warm": { "ttft_delta_pct": -8.60, "wins": "3/3", "cpu_ticks_delta_pct": 2.55 },
+    "disk2g_c_cold": { "ttft_delta_pct": -8.66, "wins": "3/3", "cpu_ticks_delta_pct": 3.18 }
+  },
+  "concurrent_decode_itl": {
+    "a": { "ttft_med_ms": 388.89, "fg_itl_p95_ms": 4.309, "fg_decode_tok_s": 232.23 },
+    "b_contig": { "ttft_med_ms": 356.91, "fg_itl_p95_ms": 4.311, "fg_decode_tok_s": 232.48 },
+    "c_interleaved": { "ttft_med_ms": 358.21, "fg_itl_p95_ms": 4.310, "fg_decode_tok_s": 232.48 }
+  },
+  "multistore_contention": {
+    "a_ms": 881.44,
+    "b_contig_ms": 521.02,
+    "c_interleaved_ms": 519.00,
+    "exact_parity": true
+  },
+  "memory": {
+    "extra_gpu_buffer_bytes": 0,
+    "vram_delta_mib": 0.0,
+    "vm_hwm_kb": 25241316
+  },
+  "zero_ulp_32tok_pass": true,
+  "memcheck_padding_65536": "0 errors"
+}

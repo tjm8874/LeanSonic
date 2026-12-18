@@ -4200,3 +4200,51 @@ pub const fn serve_q4_u64_ge_1170_ir(lhs: u64, rhs: u64) -> bool {
 pub const fn serve_q4_u64_eq_1170_ir(lhs: u64, rhs: u64) -> bool {
     ((lhs) == (rhs))
 }
+
+/// Lean-verified opt-in eligibility guard for multi-threaded pread + immediate per-chunk SHA-256 NVMe restore (#1173).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nvme_should_use_parallel_pread_restore_1173_ir(mode_enabled: bool, verify_threads: u64, avail_cpus: u64, total_chunks: u64) -> bool {
+    (mode_enabled && (((2u64) <= (verify_threads)) && (((2u64) <= (avail_cpus)) && ((4u64) <= (total_chunks)))))
+}
+
+/// Lean-verified effective worker count (caller + <= 3 permits, capped at 4 and total_chunks; #1173).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nvme_parallel_pread_workers_1173_ir(verify_threads: u64, avail_cpus: u64, total_chunks: u64, extra_permits: u64) -> u64 {
+    ({ let _a = ({ let _a = ({ let _a = verify_threads; let _b = avail_cpus; if _a <= _b { _a } else { _b } }); let _b = ({ let _a = (1u64).saturating_add(extra_permits); let _b = 4u64; if _a <= _b { _a } else { _b } }); if _a <= _b { _a } else { _b } }); let _b = total_chunks; if _a <= _b { _a } else { _b } })
+}
+
+/// Lean-verified Arm B contiguous partition start `floor(j * n / w)` (#1173).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nvme_contig_chunk_start_1173_ir(j: u64, n: u64, w: u64) -> u64 {
+    (match ((j).saturating_mul(n)).checked_div(w) { Some(v) => v, None => 0u64 })
+}
+
+/// Lean-verified Arm B contiguous partition end `floor((j + 1) * n / w)` (#1173).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nvme_contig_chunk_end_1173_ir(j: u64, n: u64, w: u64) -> u64 {
+    (match (((j).saturating_add(1u64)).saturating_mul(n)).checked_div(w) { Some(v) => v, None => 0u64 })
+}
+
+/// Lean-verified checked chunk file offset `24 + c * chunk_stride` (#1173).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nvme_chunk_file_offset_1173_ir(c: u64, chunk_stride: u64) -> u64 {
+    (24u64).saturating_add((c).saturating_mul(chunk_stride))
+}
+
+/// Lean-verified 64-byte SHA-256 footer file offset `24 + payload_len` (#1173).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nvme_footer_file_offset_1173_ir(payload_len: u64) -> u64 {
+    (24u64).saturating_add(payload_len)
+}
