@@ -4272,3 +4272,19 @@ pub const fn q4_pf_resident_32g_tier_b_1179_ir(total_mib: u64, free_mib: u64, ol
 pub const fn q4_pf_first_chunk_len_1179_ir(rem: u64, max_b: u64, keep_tail32: bool) -> u64 {
     (if ((keep_tail32 && ((2048u64) < (max_b))) && ((2048u64) < (rem))) { ({ let r: u64 = (match (rem).checked_rem(2048u64) { Some(v) => v, None => 0u64 }); (if (((1u64) <= (r)) && ((r) < (32u64))) { ({ let _a = (rem).saturating_sub(r); let _b = max_b; if _a <= _b { _a } else { _b } }) } else { ({ let _a = rem; let _b = max_b; if _a <= _b { _a } else { _b } }) }) }) } else { ({ let _a = rem; let _b = max_b; if _a <= _b { _a } else { _b } }) })
 }
+
+/// Groups of 8 rows for one C=1 batched DFlash2 KV commit (0 if < 8, capped at 32) (#1180).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn df2_commit_batch_count_1180_ir(rem: u64) -> u64 {
+    ({ let _a = (match (rem).checked_div(8u64) { Some(v) => v, None => 0u64 }); let _b = 32u64; if _a <= _b { _a } else { _b } })
+}
+
+/// Admission gate for C=1 batched DFlash2 KV commit (+0 B on < 20 GiB without batch_scr) (#1180).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn df2_commit_batch_allow_1180_ir(is_fc_q8: bool, has_batch_scr: bool, total_mib: u64, free_mib: u64, rem: u64) -> bool {
+    ((is_fc_q8 && ((8u64) <= (rem))) && (has_batch_scr || (((20480u64) <= (total_mib)) && ((280u64) <= (free_mib)))))
+}

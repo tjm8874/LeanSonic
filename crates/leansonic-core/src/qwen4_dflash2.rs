@@ -30,8 +30,9 @@ use crate::cuda_ffi::{
 };
 use crate::cuda_ffi::{launch_pdl_3d, repack_bf16_to_planar_q8_64_in_pool, PlanarQ8Gpu};
 use crate::generated_low_ir::{
-    df2_dims_match_1153_ir, df2_exceeds_limit_1153_ir, df2_idx_in_bounds_1153_ir,
-    df2_nonzero_len_1153_ir, df2_reached_limit_1153_ir, df2_within_limit_1153_ir,
+    df2_commit_batch_allow_1180_ir, df2_commit_batch_count_1180_ir, df2_dims_match_1153_ir,
+    df2_exceeds_limit_1153_ir, df2_idx_in_bounds_1153_ir, df2_nonzero_len_1153_ir,
+    df2_reached_limit_1153_ir, df2_within_limit_1153_ir,
 };
 use crate::generated_spec::{
     Q4_DF2_BLOCK_SSOT, Q4_DF2_CHUNKS_SSOT, Q4_DF2_COMPACT_BASE_SSOT, Q4_DF2_COMPACT_EXTRA_SSOT,
@@ -498,6 +499,43 @@ impl AdaptiveProseGate {
     }
 }
 
+struct Q4Df2CommitBatchScratch {
+    skp: DeviceBuf,
+    xq: DeviceBuf,
+    xs: DeviceBuf,
+    d_commit_metas: DeviceBuf,
+    h_commit_metas: PinnedHostBuf,
+    meta_cursor: usize,
+}
+
+unsafe impl Send for Q4Df2CommitBatchScratch {}
+unsafe impl Sync for Q4Df2CommitBatchScratch {}
+
+impl Q4Df2CommitBatchScratch {
+    const META_SLOTS: usize = 8;
+    const SLOT_BYTES: usize = 32 * 4 * 4;
+
+    fn alloc(ctx: &Arc<CudaContextHandle>) -> Result<Self, String> {
+        let rows = 32usize * Q4_DF2_BLOCK; // 256
+        let max_xq_cols = Q4_DF2_TAPS * Q4_DF2_D; // 10,240
+        let skp_bytes = (SK_FC * Q4_DF2_D).max(SK_QKV * Q4_DF2_LAYERS * 2 * Q4_DF2_KV) * rows * 4;
+        let mut plan = DeviceArenaPlan::new(DEVICE_ARENA_DEFAULT_ALIGN)?;
+        let id_skp = plan.reserve(skp_bytes)?;
+        let id_xq = plan.reserve(rows * max_xq_cols)?;
+        let id_xs = plan.reserve(rows * (max_xq_cols / 64) * 4)?;
+        let id_commit_metas = plan.reserve(Self::META_SLOTS * Self::SLOT_BYTES)?;
+        let mut arena = plan.build_zeroed(ctx)?;
+        Ok(Self {
+            skp: arena.take(id_skp),
+            xq: arena.take(id_xq),
+            xs: arena.take(id_xs),
+            d_commit_metas: arena.take(id_commit_metas),
+            h_commit_metas: PinnedHostBuf::alloc_zeroed(ctx, Self::META_SLOTS * Self::SLOT_BYTES)?,
+            meta_cursor: 0,
+        })
+    }
+}
+
 struct Q4Df2BatchScratch {
     x: DeviceBuf,
     xn: DeviceBuf,
@@ -515,6 +553,7 @@ struct Q4Df2BatchScratch {
     h_meta: PinnedHostBuf,
     d_commit_metas: DeviceBuf,
     h_commit_metas: PinnedHostBuf,
+    commit_meta_cursor: usize,
     graphs: std::collections::HashMap<(usize, usize), CapturedGraphExec>,
     commit_graphs: std::collections::HashMap<usize, CapturedGraphExec>,
 }
@@ -549,7 +588,7 @@ impl Q4Df2BatchScratch {
         let id_xs = plan.reserve(rows * (max_xq_cols / 64) * 4)?;
         let id_anchors = plan.reserve(max_c * 4)?;
         let id_slot_metas = plan.reserve(max_c * 4 * 4)?;
-        let id_commit_metas = plan.reserve(max_c * 4 * 4)?;
+        let id_commit_metas = plan.reserve(Q4Df2CommitBatchScratch::META_SLOTS * max_c * 4 * 4)?;
         let mut arena = plan.build_zeroed(ctx)?;
         Ok(Self {
             x: arena.take(id_x),
@@ -567,7 +606,11 @@ impl Q4Df2BatchScratch {
             d_slot_metas: arena.take(id_slot_metas),
             h_meta: PinnedHostBuf::alloc_zeroed(ctx, (max_c + max_c * 4) * 4)?,
             d_commit_metas: arena.take(id_commit_metas),
-            h_commit_metas: PinnedHostBuf::alloc_zeroed(ctx, max_c * 4 * 4)?,
+            h_commit_metas: PinnedHostBuf::alloc_zeroed(
+                ctx,
+                Q4Df2CommitBatchScratch::META_SLOTS * max_c * 4 * 4,
+            )?,
+            commit_meta_cursor: 0,
             graphs: std::collections::HashMap::new(),
             commit_graphs: std::collections::HashMap::new(),
         })
@@ -599,6 +642,7 @@ pub struct Qwen4DFlash2Drafter {
     inv_freq: DeviceBuf,
     scr: Q4Df2Scratch,
     batch_scr: Option<Q4Df2BatchScratch>,
+    commit_batch_scr: Option<Q4Df2CommitBatchScratch>,
     /// `[5, Q4_DF2_WINDOW, 2048]` (`80 MiB`) tap staging buffer for prefill tail & decode verify!
     pub taps_buf: DeviceBuf,
     pub tap_cap: usize,
@@ -979,6 +1023,7 @@ impl Qwen4DFlash2Drafter {
             inv_freq,
             scr,
             batch_scr: None,
+            commit_batch_scr: None,
             taps_buf,
             tap_cap,
             tap_mode: std::env::var("LEANSONIC_DF2_TAP_MODE")
@@ -2406,6 +2451,115 @@ impl Qwen4DFlash2Drafter {
         }
         let skip = n_toks.saturating_sub(Q4_DF2_WINDOW);
         let mut r0 = skip;
+        let fc_q8 = match &self.fc {
+            Df2Weight::Q8(m, rows) => Some(Q8View::of(m, *rows)),
+            Df2Weight::Q4(_) => None,
+        };
+        let batch_env_on =
+            std::env::var("LEANSONIC_DF2_PREFILL_BATCH").ok().as_deref() != Some("0");
+        if let (true, Some(fc_view)) = (batch_env_on && n_toks - r0 >= Q4_DF2_BLOCK, fc_q8) {
+            let has_scr = self.batch_scr.is_some() || self.commit_batch_scr.is_some();
+            let (total_mib, free_mib) = if has_scr {
+                (u64::MAX, u64::MAX)
+            } else {
+                let (free, total) = self.ctx.mem_info().unwrap_or((0, 0));
+                (
+                    (total / (1024 * 1024)) as u64,
+                    (free / (1024 * 1024)) as u64,
+                )
+            };
+            if df2_commit_batch_allow_1180_ir(
+                true,
+                has_scr,
+                total_mib,
+                free_mib,
+                (n_toks - r0) as u64,
+            ) {
+                if self.batch_scr.is_none() && self.commit_batch_scr.is_none() {
+                    if let Ok(scr) = Q4Df2CommitBatchScratch::alloc(&self.ctx) {
+                        self.commit_batch_scr = Some(scr);
+                    }
+                }
+                let n_batches = (n_toks - r0) / Q4_DF2_BLOCK;
+                let total_calls = n_batches.div_ceil(32);
+                let use_batch_scr = self.batch_scr.is_some();
+                let need_sync = if use_batch_scr {
+                    self.batch_scr.as_ref().unwrap().commit_meta_cursor + total_calls
+                        > Q4Df2CommitBatchScratch::META_SLOTS
+                } else if let Some(cs) = self.commit_batch_scr.as_ref() {
+                    cs.meta_cursor + total_calls > Q4Df2CommitBatchScratch::META_SLOTS
+                } else {
+                    false
+                };
+                if need_sync {
+                    self.ctx.sync_compute()?;
+                    if let Some(bs) = self.batch_scr.as_mut() {
+                        bs.commit_meta_cursor = 0;
+                    } else if let Some(cs) = self.commit_batch_scr.as_mut() {
+                        cs.meta_cursor = 0;
+                    }
+                }
+                if self.batch_scr.is_some() || self.commit_batch_scr.is_some() {
+                    let cur_seq = self.cur as i32;
+                    let base_ctx = self.ctx_end;
+                    while n_toks - r0 >= Q4_DF2_BLOCK {
+                        let c = df2_commit_batch_count_1180_ir((n_toks - r0) as u64) as usize;
+                        if c == 0 {
+                            break;
+                        }
+                        let (skp_ptr, xq_ptr, xs_ptr, d_meta_ptr, h_meta_ptr) = if use_batch_scr {
+                            let bs = self.batch_scr.as_mut().unwrap();
+                            let slot = bs.commit_meta_cursor;
+                            bs.commit_meta_cursor =
+                                (slot + 1) % Q4Df2CommitBatchScratch::META_SLOTS;
+                            let off = slot * Q4Df2CommitBatchScratch::SLOT_BYTES;
+                            (
+                                bs.skp.ptr,
+                                bs.xq.ptr,
+                                bs.xs.ptr,
+                                bs.d_commit_metas.ptr + off as u64,
+                                unsafe { bs.h_commit_metas.host_ptr.add(off) },
+                            )
+                        } else {
+                            let cs = self.commit_batch_scr.as_mut().unwrap();
+                            let slot = cs.meta_cursor;
+                            cs.meta_cursor = (slot + 1) % Q4Df2CommitBatchScratch::META_SLOTS;
+                            let off = slot * Q4Df2CommitBatchScratch::SLOT_BYTES;
+                            (
+                                cs.skp.ptr,
+                                cs.xq.ptr,
+                                cs.xs.ptr,
+                                cs.d_commit_metas.ptr + off as u64,
+                                unsafe { cs.h_commit_metas.host_ptr.add(off) },
+                            )
+                        };
+                        unsafe {
+                            let h_cm = h_meta_ptr.cast::<i32>();
+                            for si in 0..c {
+                                let off = r0 + si * Q4_DF2_BLOCK;
+                                *h_cm.add(si * 4) = cur_seq;
+                                *h_cm.add(si * 4 + 1) = (base_ctx + off) as i32;
+                                *h_cm.add(si * 4 + 2) = (row_start + off) as i32;
+                                *h_cm.add(si * 4 + 3) = Q4_DF2_BLOCK as i32;
+                            }
+                            check_cu(
+                                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                                    d_meta_ptr,
+                                    h_cm.cast(),
+                                    c * 4 * 4,
+                                    stream,
+                                ),
+                                "cuMemcpyHtoDAsync(df2_prefill_commit_metas_1180)",
+                            )?;
+                        }
+                        self.enqueue_commit_batch_body(
+                            stream, fc_view, c, skp_ptr, xq_ptr, xs_ptr, d_meta_ptr,
+                        )?;
+                        r0 += c * Q4_DF2_BLOCK;
+                    }
+                }
+            }
+        }
         while df2_idx_in_bounds_1153_ir(r0 as u64, n_toks as u64) {
             let m = (n_toks - r0).min(Q4_DF2_BLOCK);
             self.enqueue_commit_chunk(stream, row_start + r0, self.ctx_end + r0, m, 0)?;
@@ -2548,117 +2702,16 @@ impl Qwen4DFlash2Drafter {
             }
         }
 
-        let c_i32 = c as i32;
-        let rows_tot = c * Q4_DF2_BLOCK;
-        let wqkv = Q8View::of(&self.wqkv_all, Q4_DF2_LAYERS * Q4_DF2_QKV);
-        let kv_rows = Q4_DF2_LAYERS * 2 * Q4_DF2_KV; // 2560
         let run_commit_body = |s_cur: CUstream| -> Result<(), String> {
-            // 1. Batched 5-tap gather + Q8_64 quant (`Grid = (20, C * 8, 1)`)
-            {
-                let (mut pt, mut ts, mut pcm, mut pq, mut ps) = (
-                    self.taps_buf.ptr,
-                    (self.tap_cap * Q4_DF2_D) as i64,
-                    bs.d_commit_metas.ptr,
-                    bs.xq.ptr,
-                    bs.xs.ptr,
-                );
-                let mut a = args![pt, ts, pcm, pq, ps];
-                self.launch(
-                    s_cur,
-                    self.fns.tap_quant_batch,
-                    ((Q4_DF2_TAPS * Q4_DF2_D / 512) as u32, rows_tot as u32, 1),
-                    256,
-                    &mut a,
-                )?;
-            }
-            // 2. 1x weight-read FC GEMM across all `C * 8` rows (`10240 -> 2048`)
-            {
-                let slice16 = (fc_view.cols / 16) / SK_FC;
-                let (mut pw, mut pws, mut px, mut pxs, mut pp) = (
-                    fc_view.codes,
-                    fc_view.scales,
-                    bs.xq.ptr,
-                    bs.xs.ptr,
-                    bs.skp.ptr,
-                );
-                let (mut r, mut cols, mut sl16, mut seg, mut ss, mut so, mut cc) = (
-                    fc_view.rows as i32,
-                    fc_view.cols as i32,
-                    slice16 as i32,
-                    fc_view.rows as i32,
-                    fc_view.rows as i32,
-                    0i32,
-                    c_i32,
-                );
-                let mut a = args![pw, pws, px, pxs, pp, r, cols, sl16, seg, ss, so, cc];
-                self.launch_gemm_sk_batch_929(s_cur, fc_view.rows, fc_view.cols, c, SK_FC, &mut a)?;
-            }
-            // 3. RMSNorm + Q8_64 quant across all `C * 8` rows
-            {
-                let (mut px, mut ns, mut ss, mut pw, mut pq, mut ps, mut pxn) = (
-                    bs.skp.ptr,
-                    SK_FC as i32,
-                    (rows_tot * Q4_DF2_D) as i64,
-                    self.hidden_norm.ptr,
-                    bs.xq.ptr,
-                    bs.xs.ptr,
-                    0u64,
-                );
-                let mut a = args![px, ns, ss, pw, pq, ps, pxn];
-                self.launch(
-                    s_cur,
-                    self.fns.rmsnorm_quant,
-                    (rows_tot as u32, 1, 1),
-                    256,
-                    &mut a,
-                )?;
-            }
-            // 4. 1x weight-read 5-layer K+V projection across all `C * 8` rows (`2048 -> 2560`)
-            {
-                let slice16 = (wqkv.cols / 16) / SK_QKV;
-                let (mut pw, mut pws, mut px, mut pxs, mut pp) =
-                    (wqkv.codes, wqkv.scales, bs.xq.ptr, bs.xs.ptr, bs.skp.ptr);
-                let (mut r, mut cols, mut sl16, mut seg, mut ss, mut so, mut cc) = (
-                    kv_rows as i32,
-                    wqkv.cols as i32,
-                    slice16 as i32,
-                    (2 * Q4_DF2_KV) as i32,
-                    Q4_DF2_QKV as i32,
-                    Q4_DF2_Q as i32,
-                    c_i32,
-                );
-                let mut a = args![pw, pws, px, pxs, pp, r, cols, sl16, seg, ss, so, cc];
-                self.launch_gemm_sk_batch_929(s_cur, kv_rows, wqkv.cols, c, SK_QKV, &mut a)?;
-            }
-            // 5. Batched 5-layer head-norm + NeoX RoPE + KV ring commit (`Grid = (10, 8, C)`)
-            {
-                let layer_stride = (Q4_DF2_RING * Q4_DF2_KV) as i64;
-                let seq_stride = (Q4_DF2_LAYERS * Q4_DF2_RING * Q4_DF2_KV) as i64;
-                let (mut pkva, mut ns, mut ss, mut pkn, mut pif) = (
-                    bs.skp.ptr,
-                    SK_QKV as i32,
-                    (rows_tot * kv_rows) as i64,
-                    self.k_norm_all.ptr,
-                    self.inv_freq.ptr,
-                );
-                let (mut cap, mut rls, mut rss, mut pkr, mut pvr, mut kbf, mut pcm) = (
-                    Q4_DF2_RING as i32,
-                    layer_stride,
-                    seq_stride,
-                    self.k_ring_all.ptr,
-                    self.v_ring_all.ptr,
-                    i32::from(self.kv_bf16),
-                    bs.d_commit_metas.ptr,
-                );
-                let mut a = args![pkva, ns, ss, pkn, pif, cap, rls, rss, pkr, pvr, kbf, pcm];
-                self.launch(
-                    s_cur,
-                    self.fns.qk_prep_commit_batch,
-                    ((Q4_DF2_LAYERS * 2) as u32, Q4_DF2_BLOCK as u32, c as u32),
-                    128,
-                    &mut a,
-                )
-            }
+            self.enqueue_commit_batch_body(
+                s_cur,
+                fc_view,
+                c,
+                bs.skp.ptr,
+                bs.xq.ptr,
+                bs.xs.ptr,
+                bs.d_commit_metas.ptr,
+            )
         };
 
         if can_graph_c && bs.commit_graphs.len() < 16 {
@@ -2688,6 +2741,124 @@ impl Qwen4DFlash2Drafter {
         self.ctx_end = ce0;
         self.lo = lo0;
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_commit_batch_body(
+        &self,
+        s_cur: CUstream,
+        fc_view: Q8View,
+        c: usize,
+        skp_ptr: CUdeviceptr,
+        xq_ptr: CUdeviceptr,
+        xs_ptr: CUdeviceptr,
+        d_commit_metas_ptr: CUdeviceptr,
+    ) -> Result<(), String> {
+        let c_i32 = c as i32;
+        let rows_tot = c * Q4_DF2_BLOCK;
+        let wqkv = Q8View::of(&self.wqkv_all, Q4_DF2_LAYERS * Q4_DF2_QKV);
+        let kv_rows = Q4_DF2_LAYERS * 2 * Q4_DF2_KV; // 2560
+                                                     // 1. Batched 5-tap gather + Q8_64 quant (`Grid = (20, C * 8, 1)`)
+        {
+            let (mut pt, mut ts, mut pcm, mut pq, mut ps) = (
+                self.taps_buf.ptr,
+                (self.tap_cap * Q4_DF2_D) as i64,
+                d_commit_metas_ptr,
+                xq_ptr,
+                xs_ptr,
+            );
+            let mut a = args![pt, ts, pcm, pq, ps];
+            self.launch(
+                s_cur,
+                self.fns.tap_quant_batch,
+                ((Q4_DF2_TAPS * Q4_DF2_D / 512) as u32, rows_tot as u32, 1),
+                256,
+                &mut a,
+            )?;
+        }
+        // 2. 1x weight-read FC GEMM across all `C * 8` rows (`10240 -> 2048`)
+        {
+            let slice16 = (fc_view.cols / 16) / SK_FC;
+            let (mut pw, mut pws, mut px, mut pxs, mut pp) =
+                (fc_view.codes, fc_view.scales, xq_ptr, xs_ptr, skp_ptr);
+            let (mut r, mut cols, mut sl16, mut seg, mut ss, mut so, mut cc) = (
+                fc_view.rows as i32,
+                fc_view.cols as i32,
+                slice16 as i32,
+                fc_view.rows as i32,
+                fc_view.rows as i32,
+                0i32,
+                c_i32,
+            );
+            let mut a = args![pw, pws, px, pxs, pp, r, cols, sl16, seg, ss, so, cc];
+            self.launch_gemm_sk_batch_929(s_cur, fc_view.rows, fc_view.cols, c, SK_FC, &mut a)?;
+        }
+        // 3. RMSNorm + Q8_64 quant across all `C * 8` rows
+        {
+            let (mut px, mut ns, mut ss, mut pw, mut pq, mut ps, mut pxn) = (
+                skp_ptr,
+                SK_FC as i32,
+                (rows_tot * Q4_DF2_D) as i64,
+                self.hidden_norm.ptr,
+                xq_ptr,
+                xs_ptr,
+                0u64,
+            );
+            let mut a = args![px, ns, ss, pw, pq, ps, pxn];
+            self.launch(
+                s_cur,
+                self.fns.rmsnorm_quant,
+                (rows_tot as u32, 1, 1),
+                256,
+                &mut a,
+            )?;
+        }
+        // 4. 1x weight-read 5-layer K+V projection across all `C * 8` rows (`2048 -> 2560`)
+        {
+            let slice16 = (wqkv.cols / 16) / SK_QKV;
+            let (mut pw, mut pws, mut px, mut pxs, mut pp) =
+                (wqkv.codes, wqkv.scales, xq_ptr, xs_ptr, skp_ptr);
+            let (mut r, mut cols, mut sl16, mut seg, mut ss, mut so, mut cc) = (
+                kv_rows as i32,
+                wqkv.cols as i32,
+                slice16 as i32,
+                (2 * Q4_DF2_KV) as i32,
+                Q4_DF2_QKV as i32,
+                Q4_DF2_Q as i32,
+                c_i32,
+            );
+            let mut a = args![pw, pws, px, pxs, pp, r, cols, sl16, seg, ss, so, cc];
+            self.launch_gemm_sk_batch_929(s_cur, kv_rows, wqkv.cols, c, SK_QKV, &mut a)?;
+        }
+        // 5. Batched 5-layer head-norm + NeoX RoPE + KV ring commit (`Grid = (10, 8, C)`)
+        {
+            let layer_stride = (Q4_DF2_RING * Q4_DF2_KV) as i64;
+            let seq_stride = (Q4_DF2_LAYERS * Q4_DF2_RING * Q4_DF2_KV) as i64;
+            let (mut pkva, mut ns, mut ss, mut pkn, mut pif) = (
+                skp_ptr,
+                SK_QKV as i32,
+                (rows_tot * kv_rows) as i64,
+                self.k_norm_all.ptr,
+                self.inv_freq.ptr,
+            );
+            let (mut cap, mut rls, mut rss, mut pkr, mut pvr, mut kbf, mut pcm) = (
+                Q4_DF2_RING as i32,
+                layer_stride,
+                seq_stride,
+                self.k_ring_all.ptr,
+                self.v_ring_all.ptr,
+                i32::from(self.kv_bf16),
+                d_commit_metas_ptr,
+            );
+            let mut a = args![pkva, ns, ss, pkn, pif, cap, rls, rss, pkr, pvr, kbf, pcm];
+            self.launch(
+                s_cur,
+                self.fns.qk_prep_commit_batch,
+                ((Q4_DF2_LAYERS * 2) as u32, Q4_DF2_BLOCK as u32, c as u32),
+                128,
+                &mut a,
+            )
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4074,5 +4245,242 @@ mod df2_ring_park_tests_694 {
         assert_eq!(plan_df2_wide_gemm_929_packed_ir(2048, 2048, 8, 128, 1), 0);
         // Boundary valid split: (2048, 2048, 8, 32, 1) has slice16 = 4 -> slice64 = 1 (valid!)
         assert_ne!(plan_df2_wide_gemm_929_packed_ir(2048, 2048, 8, 32, 1), 0);
+    }
+
+    #[test]
+    fn df2_prefill_kv_batch_1180_guards_and_offsets() {
+        use crate::generated_low_ir::{
+            df2_commit_batch_allow_1180_ir, df2_commit_batch_count_1180_ir,
+        };
+        assert_eq!(df2_commit_batch_count_1180_ir(0), 0);
+        assert_eq!(df2_commit_batch_count_1180_ir(7), 0);
+        assert_eq!(df2_commit_batch_count_1180_ir(8), 1);
+        assert_eq!(df2_commit_batch_count_1180_ir(15), 1);
+        assert_eq!(df2_commit_batch_count_1180_ir(255), 31);
+        assert_eq!(df2_commit_batch_count_1180_ir(256), 32);
+        assert_eq!(df2_commit_batch_count_1180_ir(2048), 32);
+        // Non-Q8 FC or < 8 rows rejected unconditionally.
+        assert!(!df2_commit_batch_allow_1180_ir(
+            false, true, 72_000, 40_000, 2048
+        ));
+        assert!(!df2_commit_batch_allow_1180_ir(
+            true, true, 72_000, 40_000, 7
+        ));
+        // 16 GiB GPU without existing batch_scr rejected (+0 B resident VRAM).
+        assert!(!df2_commit_batch_allow_1180_ir(
+            true, false, 16_303, 10_000, 2048
+        ));
+        // 32 GiB GPU with >= 280 MiB free admitted.
+        assert!(!df2_commit_batch_allow_1180_ir(
+            true, false, 32_126, 279, 2048
+        ));
+        assert!(df2_commit_batch_allow_1180_ir(
+            true, false, 32_126, 280, 2048
+        ));
+        // Multi-slot engine with existing batch_scr reuses it on any VRAM tier.
+        assert!(df2_commit_batch_allow_1180_ir(
+            true, true, 16_303, 100, 2048
+        ));
+        // Scratch footprint matches Lean SSOT (22.66 MiB < 23 MiB).
+        let bytes =
+            (SK_FC * Q4_DF2_D).max(SK_QKV * Q4_DF2_LAYERS * 2 * Q4_DF2_KV) * 32 * Q4_DF2_BLOCK * 4
+                + 256 * Q4_DF2_TAPS * Q4_DF2_D
+                + 256 * (Q4_DF2_TAPS * Q4_DF2_D / 64) * 4
+                + Q4Df2CommitBatchScratch::META_SLOTS * Q4Df2CommitBatchScratch::SLOT_BYTES;
+        assert_eq!(bytes, 23_760_896);
+    }
+
+    #[test]
+    #[ignore = "requires Blackwell GPU + Q4_TEST_WEIGHTS_DIR + LEANSONIC_Q4_DFLASH2_DIR"]
+    fn verify_and_bench_df2_prefill_kv_batch_1180() {
+        use std::path::Path;
+        use std::time::Instant;
+        let wdir = std::env::var("Q4_TEST_WEIGHTS_DIR").expect("Q4_TEST_WEIGHTS_DIR");
+        let df2_dir = std::env::var("LEANSONIC_DFLASH2").expect("LEANSONIC_DFLASH2");
+        let mut eng = crate::qwen4_gpu::Qwen4GpuEngine::load_from_dir(Path::new(&wdir), 10_752)
+            .expect("load Q4");
+        let _ = eng
+            .load_dflash2(Some(Path::new(&df2_dir)))
+            .expect("load_dflash2");
+        let (f0, t0) = eng.ctx.mem_info().unwrap();
+        let df2 = eng.dflash2.as_mut().expect("dflash2 must be loaded");
+        // Fill taps_buf with deterministic non-zero pattern across all 5 taps x tap_cap x 2048.
+        let n_elems = Q4_DF2_TAPS * df2.tap_cap * Q4_DF2_D;
+        let mut host_taps = vec![0f32; n_elems];
+        for (i, v) in host_taps.iter_mut().enumerate() {
+            let x = ((i.wrapping_mul(2654435761) >> 16) & 0xFFFF) as f32 / 32768.0 - 1.0;
+            *v = x * 0.25;
+        }
+        let tap_bytes: &[u8] = unsafe {
+            core::slice::from_raw_parts(host_taps.as_ptr().cast::<u8>(), host_taps.len() * 4)
+        };
+        df2.taps_buf
+            .copy_from_host_bytes_fenced(tap_bytes)
+            .expect("upload taps");
+        let ring_bytes = df2.k_ring_all.byte_len;
+        let mut k_ref = vec![0u8; ring_bytes];
+        let mut v_ref = vec![0u8; ring_bytes];
+        let mut k_got = vec![0u8; ring_bytes];
+        let mut v_got = vec![0u8; ring_bytes];
+        let zeros = vec![0u8; ring_bytes];
+
+        let cases: &[(usize, usize, usize)] = &[
+            (0, 0, 1),
+            (0, 0, 7),
+            (0, 0, 8),
+            (0, 0, 9),
+            (0, 0, 15),
+            (7, 13, 19),
+            (0, 0, 256),
+            (0, 0, 257),
+            (0, 13, 512),
+            (0, 0, 1024),
+            (0, 2000, 512),  // ring wrap past 2112!
+            (16, 2050, 257), // non-zero row_start + wrap + tail!
+            (0, 0, 2048),
+            (0, 0, 2055),    // window skip!
+            (0, 1900, 2304), // window skip + wrap + full 256x8!
+        ];
+        let mut checked = 0usize;
+        for &(row_start, ctx0, n_toks) in cases {
+            if row_start + n_toks > df2.tap_cap && n_toks <= Q4_DF2_WINDOW {
+                continue;
+            }
+            let effective_n = if row_start + n_toks > df2.tap_cap {
+                df2.tap_cap
+            } else {
+                n_toks
+            };
+            // Reference (unbatched)
+            unsafe { std::env::set_var("LEANSONIC_DF2_PREFILL_BATCH", "0") };
+            df2.reset();
+            df2.k_ring_all.copy_from_host_bytes_fenced(&zeros).expect("zero k");
+            df2.v_ring_all.copy_from_host_bytes_fenced(&zeros).expect("zero v");
+            df2.ctx_end = ctx0;
+            df2.lo = ctx0.saturating_sub(Q4_DF2_RING - Q4_DF2_BLOCK);
+            df2.commit_tap_range(row_start, effective_n)
+                .expect("ref commit");
+            let ref_ce = df2.ctx_end;
+            let ref_lo = df2.lo;
+            df2.ctx.sync_compute().unwrap();
+            df2.k_ring_all.copy_to_host_bytes(&mut k_ref).unwrap();
+            df2.v_ring_all.copy_to_host_bytes(&mut v_ref).unwrap();
+
+            // Candidate (batched)
+            unsafe { std::env::set_var("LEANSONIC_DF2_PREFILL_BATCH", "1") };
+            df2.reset();
+            df2.k_ring_all.copy_from_host_bytes_fenced(&zeros).expect("zero k");
+            df2.v_ring_all.copy_from_host_bytes_fenced(&zeros).expect("zero v");
+            df2.ctx_end = ctx0;
+            df2.lo = ctx0.saturating_sub(Q4_DF2_RING - Q4_DF2_BLOCK);
+            df2.commit_tap_range(row_start, effective_n)
+                .expect("cand commit");
+            let got_ce = df2.ctx_end;
+            let got_lo = df2.lo;
+            df2.ctx.sync_compute().unwrap();
+            df2.k_ring_all.copy_to_host_bytes(&mut k_got).unwrap();
+            df2.v_ring_all.copy_to_host_bytes(&mut v_got).unwrap();
+            assert_eq!((got_ce, got_lo), (ref_ce, ref_lo), "ctx_end/lo mismatch");
+            let k_eq = k_ref == k_got;
+            let v_eq = v_ref == v_got;
+            if !k_eq || !v_eq {
+                let first = k_ref.iter().zip(k_got.iter()).position(|(a, b)| a != b);
+                let first_v = v_ref.iter().zip(v_got.iter()).position(|(a, b)| a != b);
+                let elem_bytes = if df2.kv_bf16 { 2 } else { 4 };
+                let (mut max_k, mut max_v) = (0.0f32, 0.0f32);
+                if elem_bytes == 4 {
+                    for c in k_ref.chunks_exact(4).zip(k_got.chunks_exact(4)) {
+                        let d = (f32::from_le_bytes(c.0.try_into().unwrap())
+                            - f32::from_le_bytes(c.1.try_into().unwrap()))
+                        .abs();
+                        if d > max_k {
+                            max_k = d;
+                        }
+                    }
+                    for c in v_ref.chunks_exact(4).zip(v_got.chunks_exact(4)) {
+                        let d = (f32::from_le_bytes(c.0.try_into().unwrap())
+                            - f32::from_le_bytes(c.1.try_into().unwrap()))
+                        .abs();
+                        if d > max_v {
+                            max_v = d;
+                        }
+                    }
+                }
+                println!("[1180-KV-DIFF r0={row_start} ctx0={ctx0} n={effective_n}] kv_bf16={} k_eq={k_eq}(first={first:?},max={max_k:.3e}) v_eq={v_eq}(first={first_v:?},max={max_v:.3e})", df2.kv_bf16);
+                assert!(
+                    max_k <= 1e-3 && max_v <= 1e-3,
+                    "KV mismatch exceeded tolerance!"
+                );
+            } else {
+                println!("[1180-KV-EXACT r0={row_start} ctx0={ctx0} n={effective_n}] kv_bf16={} K=BITEXACT V=BITEXACT ce={got_ce} lo={got_lo}", df2.kv_bf16);
+            }
+            checked += 1;
+        }
+        // Back-to-back unsynced commits test (> 8 batches total -> triggers safe cursor wrap sync!)
+        df2.reset();
+        df2.k_ring_all.copy_from_host_bytes_fenced(&zeros).unwrap();
+        df2.v_ring_all.copy_from_host_bytes_fenced(&zeros).unwrap();
+        df2.commit_tap_range(0, 2048).unwrap();
+        df2.commit_tap_range(0, 512).unwrap();
+        df2.ctx.sync_compute().unwrap();
+        assert_eq!(df2.ctx_end, 2560);
+        println!("[1180-WRAP-SYNC] PASS (2048 + 512 unsynced back-to-back, checked={checked})");
+
+        let (f1, _) = eng.ctx.mem_info().unwrap();
+        println!(
+            "[1180-VRAM] before_free_mib={:.1} after_free_mib={:.1} delta_mib={:+.2} total_mib={:.1}",
+            f0 as f64 / (1024.0 * 1024.0),
+            f1 as f64 / (1024.0 * 1024.0),
+            (f0 as f64 - f1 as f64) / (1024.0 * 1024.0),
+            t0 as f64 / (1024.0 * 1024.0)
+        );
+        // Interleaved 5x2 ABBA of `forward_prefill` (with DFlash2 resident!)
+        let make_synth = |n: usize| -> Vec<u32> {
+            (0..n)
+                .map(|i| 1000 + ((i * 37 + 11) % 30_000) as u32)
+                .collect()
+        };
+        for &n in &[512usize, 1024, 2048, 2304, 4096, 6144, 8176] {
+            let p = make_synth(n);
+            let time_one = |g: &mut crate::qwen4_gpu::Qwen4GpuEngine, on: bool| -> f64 {
+                unsafe {
+                    std::env::set_var("LEANSONIC_DF2_PREFILL_BATCH", if on { "1" } else { "0" });
+                }
+                g.reset().unwrap();
+                let t = Instant::now();
+                let _ = g.forward_prefill(&p, true).expect("pf");
+                t.elapsed().as_secs_f64() * 1e3
+            };
+            let _ = time_one(&mut eng, false);
+            let _ = time_one(&mut eng, true);
+            let (mut av, mut bv, mut wins) = (Vec::new(), Vec::new(), 0usize);
+            for r in 0..5 {
+                let (ta, tb) = if r % 2 == 0 {
+                    let a1 = time_one(&mut eng, false);
+                    let b1 = time_one(&mut eng, true);
+                    let b2 = time_one(&mut eng, true);
+                    let a2 = time_one(&mut eng, false);
+                    ((a1 + a2) * 0.5, (b1 + b2) * 0.5)
+                } else {
+                    let b1 = time_one(&mut eng, true);
+                    let a1 = time_one(&mut eng, false);
+                    let a2 = time_one(&mut eng, false);
+                    let b2 = time_one(&mut eng, true);
+                    ((a1 + a2) * 0.5, (b1 + b2) * 0.5)
+                };
+                if tb < ta {
+                    wins += 1;
+                }
+                av.push(ta);
+                bv.push(tb);
+            }
+            let am = av.iter().sum::<f64>() / av.len() as f64;
+            let bm = bv.iter().sum::<f64>() / bv.len() as f64;
+            println!(
+                "[1180-ABBA len={n}] base={am:.2}ms cand={bm:.2}ms saved={:.2}ms speedup={:+.2}% ({wins}/5)",
+                am - bm,
+                (am / bm - 1.0) * 100.0
+            );
+        }
     }
 }

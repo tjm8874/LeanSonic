@@ -1274,7 +1274,7 @@ pub struct Qwen4GpuEngine {
     shared_prefix: Option<multiseq_verify::Q4SharedPrefixState>,
     model_dir: std::path::PathBuf,
     mtp: Option<mtp::Q4MtpDrafter>,
-    dflash2: Option<crate::qwen4_dflash2::Qwen4DFlash2Drafter>,
+    pub(crate) dflash2: Option<crate::qwen4_dflash2::Qwen4DFlash2Drafter>,
     verify_snap: Option<mtp::Q4VerifySnap>,
     pub(super) loop_adapter: Option<crate::qwen4_loop::Qwen4LoopAdapterGpu>,
     bkv_fns: Option<bounded_kv::Q4BoundedKvFns>,
