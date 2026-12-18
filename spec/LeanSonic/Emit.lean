@@ -327,6 +327,7 @@ def emitRustSpec : String :=
     , "pub const CGROUP_V1_UNLIMITED_THRESHOLD_SSOT: u64 = " ++ toString LeanSonic.Proofs.ServingAndPrompt1081.cgroupV1UnlimitedThreshold1081 ++ ";"
     , "pub const HEAP_TRIM_MIN_DESTROYED_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingAndPrompt1081.heapTrimMinDestroyedBytes1081 ++ ";"
     , "pub const REASONING_HISTORY_CACHE_MAX_ENTRIES_SSOT: usize = " ++ toString LeanSonic.Proofs.reasoningHistoryCacheMaxEntries1130 ++ ";"
+    , "pub const DISK_EVICT_DEFAULT_MAX_IDLE_AGE_SSOT: u64 = " ++ toString LeanSonic.Proofs.diskEvictDefaultMaxIdleAge1131 ++ ";"
     , ""
     , "/// SSOT constants for Cold-SSD Episodic Recall & Budget-Gated MMR (`episodic_recall.rs`, Issue `#1083`)."
     , "pub const EPISODIC_REC_HEADER_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.EpisodicRecall1083.episodicRecHeaderBytes1083 ++ ";"
@@ -1494,7 +1495,8 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.Qwen4MultiseqSsot1115.qwen4MultiseqSsot1115Fns ++
         LeanSonic.Proofs.Qwen4MtpSsot1116.qwen4MtpSsot1116Fns ++
         LeanSonic.Proofs.Qwen38Ssot1117.qwen38Ssot1117Fns ++
-        LeanSonic.Proofs.reasoningHistoryCache1130Fns))
+        LeanSonic.Proofs.reasoningHistoryCache1130Fns ++
+        LeanSonic.Proofs.diskValueEvict1131Fns))
   IO.FS.writeFile perfLawsJsonPath LeanSonic.Core.PerfBound.emitPerfLawsSsotJson
   IO.println s!"[leansonic-gen] Verified proofs OK -> emitted {rsPath}, {cuhPath}, {cfgRsPath}, {cfgMdPath}, {featRsPath}, {skuRsPath}, {niRsPath}, {archMdPath}, {emitKernelPath}, {lowIrRsPath}, and {perfLawsJsonPath}"
   return 0
