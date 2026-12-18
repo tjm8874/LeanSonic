@@ -39,6 +39,7 @@ import LeanSonic.Core.LowRustIR
 import LeanSonic.Core.PerfBound
 import LeanSonic.Proofs.V3Foundation
 import LeanSonic.Proofs.Qwen4MultiseqSsot1115
+import LeanSonic.Proofs.Qwen4MtpSsot1116
 
 open LeanSonic
 open LeanSonic.Proofs
@@ -116,6 +117,19 @@ def emitRustSpec : String :=
     , "/// SSOT CurveK / TAPS / FORESPARK / Q4SlotSuffixBank constants (`Issue #928`, `#1007`)."
     , "pub const CURVEK_MAX_K_SSOT: usize = " ++ toString curveKMaxK928 ++ ";"
     , "pub const Q4_VERIFY_MAX_B_SSOT: usize = " ++ toString q4VerifyMaxBR2 ++ ";"
+    , "pub const Q4_VERIFY_FORWARD_WORDS_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4MtpSsot1116.q4VerifyForwardWords1116 ++ ";"
+    , "pub const Q4_VERIFY_COMMIT_WORDS_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4MtpSsot1116.q4VerifyCommitWords1116 ++ ";"
+    , "pub const Q4_MTP_COMMIT_CHUNK_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4MtpSsot1116.q4MtpCommitChunk1116 ++ ";"
+    , "pub const Q4_MTP_COMMIT_BUF_CAP_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4MtpSsot1116.q4MtpCommitBufCap1116 ++ ";"
+    , "pub const Q4_MTP_GRAPH_KEY_TOKEN_MASK_SSOT: i32 = " ++ toString LeanSonic.Proofs.Qwen4MtpSsot1116.q4MtpGraphKeyTokenMask1116 ++ ";"
+    , "pub const Q4_GUIDED_FEW_ALLOWED_MAX_T_969_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4MtpSsot1116.q4GuidedFewAllowedMaxT969 ++ ";"
+    , "pub const Q4_JSON_TOK_ARRAY_SSOT: u32 = " ++ toString LeanSonic.Proofs.Qwen4MtpSsot1116.q4JsonTokArray1116 ++ ";"
+    , "pub const Q4_JSON_TOK_NEWLINE_SSOT: u32 = " ++ toString LeanSonic.Proofs.Qwen4MtpSsot1116.q4JsonTokNewline1116 ++ ";"
+    , "pub const Q4_JSON_TOK_SPACE_SSOT: u32 = " ++ toString LeanSonic.Proofs.Qwen4MtpSsot1116.q4JsonTokSpace1116 ++ ";"
+    , "pub const Q4_JSON_TOK_QUOTE_AFTER_SPACE_SSOT: u32 = " ++ toString LeanSonic.Proofs.Qwen4MtpSsot1116.q4JsonTokQuoteAfterSpace1116 ++ ";"
+    , "pub const Q4_JSON_TOK_KEY_AFTER_SPACE_SSOT: u32 = " ++ toString LeanSonic.Proofs.Qwen4MtpSsot1116.q4JsonTokKeyAfterSpace1116 ++ ";"
+    , "pub const Q4_JSON_TOK_KEY_OPEN_SSOT: u32 = " ++ toString LeanSonic.Proofs.Qwen4MtpSsot1116.q4JsonTokKeyOpen1116 ++ ";"
+    , "pub const Q4_JSON_TOK_KEY_END_SSOT: u32 = " ++ toString LeanSonic.Proofs.Qwen4MtpSsot1116.q4JsonTokKeyEnd1116 ++ ";"
     , "#[rustfmt::skip]"
     , "pub const CURVEK_DEFAULT_BUCKETS_SSOT: &[usize] = &[" ++ renderNatList curveKDefaultBuckets928 ++ "];"
     , "#[rustfmt::skip]"
@@ -1400,7 +1414,8 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.engramSsdLowRustIrR2Fns ++
         LeanSonic.Proofs.BasinKv.basinKvLowRustIrR2Fns ++
         LeanSonic.Proofs.specRound2GuardLowRustIrFns ++
-        LeanSonic.Proofs.Qwen4MultiseqSsot1115.qwen4MultiseqSsot1115Fns))
+        LeanSonic.Proofs.Qwen4MultiseqSsot1115.qwen4MultiseqSsot1115Fns ++
+        LeanSonic.Proofs.Qwen4MtpSsot1116.qwen4MtpSsot1116Fns))
   IO.FS.writeFile perfLawsJsonPath LeanSonic.Core.PerfBound.emitPerfLawsSsotJson
   IO.println s!"[leansonic-gen] Verified proofs OK -> emitted {rsPath}, {cuhPath}, {cfgRsPath}, {cfgMdPath}, {featRsPath}, {skuRsPath}, {niRsPath}, {archMdPath}, {emitKernelPath}, {lowIrRsPath}, and {perfLawsJsonPath}"
   return 0

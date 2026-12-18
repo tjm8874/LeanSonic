@@ -2456,3 +2456,315 @@ pub const fn ms_gdn_commit_pending_1115_ir(has_snap: bool, commit_pending: bool)
 pub const fn ms_gdn_commit_default_ctas_1115_ir() -> u64 {
     220u64
 }
+
+/// SSOT #1116: collision-free non-negative MTP CUDA-graph cache key.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mtp_graph_key_1116_ir(forbid_masked: u64, shortlist_k: u64, sparse: bool, sampling: bool) -> u64 {
+    ((((match (forbid_masked).checked_rem(1048576u64) { Some(v) => v, None => 0u64 })).saturating_add((1048576u64).saturating_mul((match (shortlist_k).checked_rem(128u64) { Some(v) => v, None => 0u64 })))).saturating_add((if sampling { 134217728u64 } else { 0u64 }))).saturating_add((if sparse { 1073741824u64 } else { 0u64 }))
+}
+
+/// SSOT #1116: MTP draft head shortlist_k selector (< 128).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mtp_shortlist_k_1116_ir(adaptive_q6: bool, temp_zero: bool, has_multilingual: bool, base_pos: u64) -> u64 {
+    (if ((adaptive_q6 && temp_zero) && ((base_pos) < (512u64))) { 32u64 } else { (if has_multilingual { 0u64 } else { (if ((512u64) <= (base_pos)) { 64u64 } else { 32u64 }) }) })
+}
+
+/// SSOT #1116: MTP sparse-indexer activation threshold (base_pos + 8 >= 2048).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mtp_want_sparse_1116_ir(base_pos: u64) -> bool {
+    ((2048u64) <= ((base_pos).saturating_add(8u64)))
+}
+
+/// SSOT #1116: CertHead proxy-logits shortlist mode flag encoding.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mtp_shortlist_mode_flag_1116_ir(shortlist_k: u64) -> u64 {
+    (if ((shortlist_k) == (32u64)) { 268435456u64 } else { (if ((shortlist_k) == (48u64)) { 1342177280u64 } else { (if ((shortlist_k) == (64u64)) { 805306368u64 } else { (if ((shortlist_k) == (100u64)) { 536870912u64 } else { 0u64 }) }) }) })
+}
+
+/// SSOT #1116: CertHead sampling emit flag encoding.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mtp_emit_flag_1116_ir(is_sampling: bool) -> u64 {
+    (if is_sampling { 134217728u64 } else { 0u64 })
+}
+
+/// SSOT #1116: wide L2 cache (>= 80 MiB) or adaptive_q6 verify dispatch gate.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mtp_wide_cache_1116_ir(l2_cache_bytes: u64, adaptive_q6: bool) -> bool {
+    (((83886080u64) <= (l2_cache_bytes)) || adaptive_q6)
+}
+
+/// SSOT #1116: fast B=8 shared-overlap verify path gate.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mtp_fast_b8_1116_ir(use_sh_overlap: bool, wide_cache: bool, b: u64) -> bool {
+    ((use_sh_overlap && ((b) == (8u64))) && wide_cache)
+}
+
+/// SSOT #1116: early shared-expert overlap gate for b <= 8.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mtp_early_shared_1116_ir(sh_overlap_b8: bool, wide_cache: bool, b: u64) -> bool {
+    ((sh_overlap_b8 && ((b) <= (8u64))) && wide_cache)
+}
+
+/// SSOT #1116: paired weight-reuse dispatch gate (guarantees b <= 8, live <= 64).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mtp_paired_1116_ir(sh_overlap_b8: bool, fast_b8: bool, adaptive_q6: bool, b: u64) -> bool {
+    (sh_overlap_b8 && (fast_b8 || ((adaptive_q6 && ((2u64) <= (b))) && ((b) <= (7u64)))))
+}
+
+/// SSOT #1116: direct MoE verify path upper width (8 on wide_cache, else 6).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mtp_direct_moe_max_b_1116_ir(wide_cache: bool) -> u64 {
+    (if wide_cache { 8u64 } else { 6u64 })
+}
+
+/// SSOT #1116: q4_reuse_plan live entry count b * top_k (<= 64 when paired).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mtp_reuse_plan_live_1116_ir(b: u64, top_k: u64) -> u64 {
+    (b).saturating_mul(top_k)
+}
+
+/// SSOT #1116: clamp draft count to Q4_VERIFY_MAX_B - 1 (15).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mtp_verify_clamp_dlen_1116_ir(drafts_len: u64) -> u64 {
+    ({ let _a = drafts_len; let _b = 15u64; if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1116: high-M suffix bucket warmup eligibility (0 spilled, >= 2 GiB free).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mtp_warmup_eligible_1116_ir(spilled_layers: u64, free_vram_bytes: u64) -> bool {
+    (((spilled_layers) == (0u64)) && ((2147483648u64) <= (free_vram_bytes)))
+}
+
+/// SSOT #1116: high-M suffix warmup upper bucket bound.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mtp_warmup_upper_1116_ir(suffix_max: u64, total_vram_bytes: u64, max_ctx: u64) -> u64 {
+    ({ let chunk_cap: u64 = (if ((total_vram_bytes) <= (19327352832u64)) { 128u64 } else { 256u64 }); ({ let _a = ({ let _a = ({ let _a = (suffix_max).saturating_add(1u64); let _b = chunk_cap; if _a <= _b { _a } else { _b } }); let _b = max_ctx; if _a <= _b { _a } else { _b } }); let _b = 256u64; if _a <= _b { _a } else { _b } }) })
+}
+
+/// SSOT #1116: MTP lazy commit buffer flush trigger (> MTP_COMMIT_CHUNK = 64).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mtp_pending_needs_flush_1116_ir(pending_len: u64, toks_len: u64) -> bool {
+    ((64u64) < ((pending_len).saturating_add(toks_len)))
+}
+
+/// SSOT #1116: adaptive Q6 Feedback verify width selection ({4, 7, 8}).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mtp_feedback_width_1116_ir(cold: bool, hit_lt_35: bool, hit_le_56: bool) -> u64 {
+    (if hit_lt_35 { 4u64 } else { (if (cold && hit_le_56) { 7u64 } else { 8u64 }) })
+}
+
+/// SSOT #1116: adaptive Q6 MTP backoff guard (cold && idle < 7).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mtp_feedback_backoff_active_1116_ir(cold: bool, idle: u64) -> bool {
+    (cold && ((idle) < (7u64)))
+}
+
+/// SSOT #1116: adaptive Q6 Feedback idle counter step (0 on call, else idle + 1).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mtp_feedback_next_idle_1116_ir(call: bool, idle: u64) -> u64 {
+    (if call { 0u64 } else { (idle).saturating_add(1u64) })
+}
+
+/// SSOT #1116: extra accepted prefix credit saturating sub max(h1, h2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mtp_feedback_extra_acc_1116_ir(hj: u64, h1: u64, h2: u64) -> u64 {
+    (hj).saturating_sub(({ let _a = h1; let _b = h2; if _a >= _b { _a } else { _b } }))
+}
+
+/// SSOT #1116: Feedback per-row cost update guard (n >= 2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mtp_feedback_cost_sample_ok_1116_ir(n: u64) -> bool {
+    ((2u64) <= (n))
+}
+
+/// SSOT #1116: route_unique non-shared token count saturating sub.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mtp_route_unique_len_1116_ir(len: u64, common: u64) -> u64 {
+    (len).saturating_sub(common)
+}
+
+/// SSOT #1116: select_tree width clamp to [1, Q4_VERIFY_MAX_B = 16].
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mtp_select_tree_clamp_width_1116_ir(width: u64) -> u64 {
+    ({ let _a = ({ let _a = width; let _b = 1u64; if _a >= _b { _a } else { _b } }); let _b = 16u64; if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1116: select_tree route-1 deduplication skip when MTP agrees with primary.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mtp_select_tree_skip_alt_1116_ir(h: u64, has_both: bool, same_first: bool) -> bool {
+    ((((h) == (1u64)) && has_both) && same_first)
+}
+
+/// SSOT #1116: select_tree node budget admission guard (nodes_len < width).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mtp_select_tree_can_add_node_1116_ir(nodes_len: u64, width: u64) -> bool {
+    ((nodes_len) < (width))
+}
+
+/// SSOT #1116: select_tree root-primary cutoff cap selector (h == 0 && j == 0).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mtp_select_tree_use_min_cutoff_1116_ir(h: u64, j: u64) -> bool {
+    (((h) == (0u64)) && ((j) == (0u64)))
+}
+
+/// SSOT #1116: SuffixDrafter bypass threshold min(cap, 8).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mtp_suffix_fill_threshold_1116_ir(cap: u64) -> u64 {
+    (if ((cap) < (8u64)) { cap } else { 8u64 })
+}
+
+/// SSOT #1116: DFlash2 window boundary check (pos >= 2048).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mtp_pos_ge_df2_window_1116_ir(pos: u64) -> bool {
+    ((2048u64) <= (pos))
+}
+
+/// SSOT #1116: try_batch_suffix_drafts argument shape validation.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mtp_batch_suffix_args_valid_1116_ir(k: u64, h_len: u64, cur_len: u64, pos_len: u64) -> bool {
+    (((((0u64) < (k)) && ((0u64) < (h_len))) && ((h_len) == (cur_len))) && ((h_len) == (pos_len)))
+}
+
+/// SSOT #1116: long-context suffix consensus threshold min(4, k).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mtp_batch_suffix_long_thresh_1116_ir(k: u64) -> u64 {
+    ({ let _a = 4u64; let _b = k; if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1116: copy_adaptive_burst_841_with_anchor preconditions.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mtp_adaptive_burst_args_valid_1116_ir(min_match: u64, max_burst_k: u64, n: u64) -> bool {
+    ((((2u64) <= (min_match)) && ((0u64) < (max_burst_k))) && ((min_match) < (n)))
+}
+
+/// SSOT #1116: >32K full-history suffix anchor scan eligibility.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mtp_adaptive_burst_allow_full_1116_ir(enabled: bool, hist_len: u64) -> bool {
+    (enabled && ((32768u64) <= (hist_len)))
+}
+
+/// SSOT #1116: try_batch_suffix_overlay_912 argument shape validation.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mtp_batch_overlay_args_valid_1116_ir(k: u64, c: u64, max_c: u64, cur_len: u64, slots_len: u64) -> bool {
+    ((((((0u64) < (k)) && ((0u64) < (c))) && ((c) <= (max_c))) && ((c) == (cur_len))) && ((c) == (slots_len)))
+}
+
+/// SSOT #1116: build_guided_row_masks_958 3-way row classifier (0=forced, 1=bonus, 2=unforced).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mtp_guided_row_kind_1116_ir(j: u64, d_len: u64, is_forced: bool) -> u64 {
+    (if (((j) < (d_len)) && is_forced) { 0u64 } else { (if ((j) == (d_len)) { 1u64 } else { 2u64 }) })
+}
+
+/// SSOT #1116: can_overlap_guided_verify_958 4-conjunction gate.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mtp_can_overlap_guided_verify_1116_ir(use_graph: bool, use_body_graph: bool, had_prefix: bool, overlap_enabled: bool) -> bool {
+    (((use_graph && use_body_graph) && had_prefix) && overlap_enabled)
+}
+
+/// SSOT #1116: guided_verify_uses_cert_head_953 SSOT decision.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mtp_guided_uses_cert_head_1116_ir(non_forced: u64, cert_round: bool, has_cert: bool, is_bf16: bool) -> bool {
+    (((non_forced) == (0u64)) || (((((non_forced) <= (3u64)) && (!(cert_round))) && has_cert) && is_bf16))
+}
+
+/// SSOT #1116: build_guided_few_allowed_plan_969 header validation (b <= 8, 2 <= max_per_row <= 64).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mtp_few_allowed_header_ok_1116_ir(b: u64, max_per_row: u64) -> bool {
+    (((((0u64) < (b)) && ((b) <= (8u64))) && ((2u64) <= (max_per_row))) && ((max_per_row) <= (64u64)))
+}
+
+/// SSOT #1116: Q4FewAllowedPlan969 per-row/512-slot overflow guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mtp_few_allowed_overflow_1116_ir(count: u64, max_per_row: u64, cursor: u64) -> bool {
+    (((max_per_row) < (count)) || ((512u64) <= (cursor)))
+}
+
+/// SSOT #1116: match_guided_identical_window_mask_1019 mode-width classifier.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mtp_identical_window_width_ok_1116_ir(mode: u64, b: u64) -> bool {
+    (if ((mode) == (1u64)) { (((2u64) <= (b)) && ((b) <= (3u64))) } else { (if ((mode) == (2u64)) { (((4u64) <= (b)) && ((b) <= (8u64))) } else { (if ((mode) == (3u64)) { (((2u64) <= (b)) && ((b) <= (8u64))) } else { false }) }) })
+}
+
+/// SSOT #1116: adjust_json_draft compact-boundary minimum length guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mtp_json_compact_eligible_1116_ir(draft_len: u64, raw_len: u64) -> bool {
+    (((5u64) <= (draft_len)) && ((draft_len) <= (raw_len)))
+}
