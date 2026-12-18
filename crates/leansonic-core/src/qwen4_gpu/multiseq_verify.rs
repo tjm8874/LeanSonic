@@ -7,6 +7,7 @@ use crate::cuda_ffi::{
 };
 
 use super::*;
+use crate::generated_low_ir as low_ir;
 
 /// Read-Only Zero-Copy Multi-Slot Shared Prefix state (`Issue #770`, `pc=6` parity).
 ///
@@ -36,13 +37,17 @@ pub(super) enum PrefixDetachAction {
 
 impl Q4SharedPrefixState {
     pub(super) fn new(owner_slot: usize, prefix_len: usize, slots: &[usize]) -> Option<Self> {
-        if prefix_len == 0 || slots.len() < 2 || owner_slot >= 64 {
+        if !low_ir::ms_shared_prefix_init_ok_1115_ir(
+            prefix_len as u64,
+            slots.len() as u64,
+            owner_slot as u64,
+        ) {
             return None;
         }
         let mut mask = 0u64;
         let mut has_owner = false;
         for &s in slots {
-            if s >= 64 {
+            if !low_ir::ms_shared_prefix_slot_valid_1115_ir(s as u64) {
                 return None;
             }
             mask |= 1u64 << s;
@@ -51,7 +56,7 @@ impl Q4SharedPrefixState {
             }
         }
         let rc = mask.count_ones() as usize;
-        if !has_owner || rc < 2 {
+        if !low_ir::ms_shared_prefix_final_ok_1115_ir(has_owner, rc as u64) {
             return None;
         }
         Some(Self {
@@ -64,12 +69,17 @@ impl Q4SharedPrefixState {
 
     #[inline]
     pub(super) fn is_attached(&self, slot: usize) -> bool {
-        slot < 64 && (self.attached_mask & (1u64 << slot)) != 0
+        low_ir::ms_shared_prefix_is_attached_1115_ir(slot as u64, self.attached_mask)
     }
 
     #[inline]
     pub(super) fn applies_to_slots(&self, slots: &[usize]) -> bool {
-        self.prefix_len > 0 && !slots.is_empty() && slots.iter().all(|&s| self.is_attached(s))
+        let all_attached = slots.iter().all(|&s| self.is_attached(s));
+        low_ir::ms_shared_prefix_applies_1115_ir(
+            self.prefix_len as u64,
+            slots.len() as u64,
+            all_attached,
+        )
     }
 
     /// Returns `Some(owner_slot)` iff `reset_mask` covers EVERY currently attached slot
@@ -77,11 +87,11 @@ impl Q4SharedPrefixState {
     /// non-owners before `owner_slot` releases the old prefix with zero QSA KV promotions (`#883`).
     #[inline]
     pub(super) fn full_replace_old_owner(&self, reset_mask: u64) -> Option<usize> {
-        if self.attached_mask != 0
-            && (self.attached_mask & !reset_mask) == 0
-            && self.owner_slot < 64
-            && (reset_mask & (1u64 << self.owner_slot)) != 0
-        {
+        if low_ir::ms_shared_prefix_full_replace_ok_1115_ir(
+            self.attached_mask,
+            reset_mask,
+            self.owner_slot as u64,
+        ) {
             Some(self.owner_slot)
         } else {
             None
@@ -89,25 +99,33 @@ impl Q4SharedPrefixState {
     }
 
     pub(super) fn detach(&mut self, slot: usize) -> PrefixDetachAction {
-        if !self.is_attached(slot) {
-            return PrefixDetachAction::NotAttached;
+        let attached = self.is_attached(slot);
+        let rc_after = if attached {
+            self.attached_mask &= !(1u64 << slot);
+            self.ref_count = self.attached_mask.count_ones() as usize;
+            self.ref_count
+        } else {
+            self.ref_count
+        };
+        match low_ir::ms_shared_prefix_detach_action_1115_ir(
+            attached,
+            rc_after as u64,
+            slot == self.owner_slot,
+        ) {
+            0 => PrefixDetachAction::NotAttached,
+            1 => PrefixDetachAction::ReleasedAll,
+            2 => {
+                let new_owner = self.attached_mask.trailing_zeros() as usize;
+                let old_owner = self.owner_slot;
+                self.owner_slot = new_owner;
+                PrefixDetachAction::PromoteOwner {
+                    old_owner,
+                    new_owner,
+                    prefix_len: self.prefix_len,
+                }
+            }
+            _ => PrefixDetachAction::DetachedKeepOwner,
         }
-        self.attached_mask &= !(1u64 << slot);
-        self.ref_count = self.attached_mask.count_ones() as usize;
-        if self.ref_count == 0 {
-            return PrefixDetachAction::ReleasedAll;
-        }
-        if slot == self.owner_slot {
-            let new_owner = self.attached_mask.trailing_zeros() as usize;
-            let old_owner = self.owner_slot;
-            self.owner_slot = new_owner;
-            return PrefixDetachAction::PromoteOwner {
-                old_owner,
-                new_owner,
-                prefix_len: self.prefix_len,
-            };
-        }
-        PrefixDetachAction::DetachedKeepOwner
     }
 }
 
@@ -127,7 +145,7 @@ fn gdn_commit_persist_ctas(_c: usize) -> u32 {
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
     });
-    ov.unwrap_or(220)
+    ov.unwrap_or(low_ir::ms_gdn_commit_default_ctas_1115_ir() as u32)
 }
 
 impl Qwen4GpuEngine {
@@ -602,8 +620,12 @@ impl Qwen4GpuEngine {
     /// Non-blocking GPU-side barrier: orders `compute_stream` after any in-flight async GDN/PLE
     /// commit on `commit_stream` (Issue #648). Zero-cost no-op when no commit is pending.
     pub(super) fn wait_pending_gdn_commit(&self) -> Result<(), String> {
-        if let Some(vsnap) = &self.ms_verify_snap {
-            if vsnap.commit_pending.get() {
+        let pending = self
+            .ms_verify_snap
+            .as_ref()
+            .is_some_and(|v| v.commit_pending.get());
+        if low_ir::ms_gdn_commit_pending_1115_ir(self.ms_verify_snap.is_some(), pending) {
+            if let Some(vsnap) = &self.ms_verify_snap {
                 unsafe {
                     check_cu(
                         (self.ctx.api.cuStreamWaitEvent)(
@@ -623,8 +645,12 @@ impl Qwen4GpuEngine {
     /// Host-blocking drain of any in-flight async GDN/PLE commit on `commit_stream` (used before
     /// default-stream `cuMemsetD8_v2` in `reset()` or `cuMemcpyDtoH_v2` in StateTier park/restore).
     pub(super) fn sync_pending_gdn_commit(&self) -> Result<(), String> {
-        if let Some(vsnap) = &self.ms_verify_snap {
-            if vsnap.commit_pending.get() {
+        let pending = self
+            .ms_verify_snap
+            .as_ref()
+            .is_some_and(|v| v.commit_pending.get());
+        if low_ir::ms_gdn_commit_pending_1115_ir(self.ms_verify_snap.is_some(), pending) {
+            if let Some(vsnap) = &self.ms_verify_snap {
                 unsafe {
                     check_cu(
                         (self.ctx.api.cuStreamSynchronize)(vsnap.commit_stream),
@@ -700,19 +726,23 @@ impl Qwen4GpuEngine {
     /// Sparse QSA `>= 2048` supported at `0-ULP`, `slots.len() * m <= 256`; Issue `#669` Track 2).
     pub fn can_verify_batch_slots(&self, slots: &[usize], m_per_slot: usize) -> bool {
         let c = slots.len();
-        if !(2..=32).contains(&c) || !(2..=8).contains(&m_per_slot) || c * m_per_slot > 256 {
+        if !low_ir::ms_verify_batch_shape_valid_1115_ir(c as u64, c as u64, m_per_slot as u64) {
             return false;
         }
         if self.dflash2.is_none() {
             return false;
         }
         slots.iter().all(|&sl| {
-            let p = if sl == 0 {
+            let p = if !low_ir::ms_slot_is_extra_1115_ir(sl as u64) {
                 self.pos
             } else {
                 self.extra_slots[sl - 1].pos
             };
-            p + m_per_slot < self.max_ctx
+            low_ir::ms_verify_slot_ctx_fits_1115_ir(
+                p as u64,
+                m_per_slot as u64,
+                self.max_ctx as u64,
+            )
         })
     }
 
@@ -720,9 +750,12 @@ impl Qwen4GpuEngine {
     /// solo speculative decoding (`DFlash 2` or `MTP`) instead of falling back to `M = 1` decode
     /// (Issue `#669` Track 1).
     pub fn can_solo_spec_decode(&self) -> bool {
-        (self.dflash2.is_some() || self.mtp.is_some())
-            && !self.allow_bitset_active
-            && !self.loop_active()
+        low_ir::ms_solo_spec_decode_eligible_1115_ir(
+            self.dflash2.is_some(),
+            self.mtp.is_some(),
+            self.allow_bitset_active,
+            self.loop_active(),
+        )
     }
 
     /// Unified `Solo -> Shared` demotion barrier (Issue `#669` Track 1, `kindlingai/tessera#2784`).
@@ -730,7 +763,7 @@ impl Qwen4GpuEngine {
     /// multi-slot shared execution (new admission, prefill completion, or slot resume).
     pub fn demote_solo_to_shared(&mut self) -> Result<(), String> {
         self.wait_pending_gdn_commit()?;
-        if self.ssm_parity != 0 {
+        if low_ir::ms_needs_canonical_ssm_parity_1115_ir(self.ssm_parity as u64) {
             self.ensure_canonical_ssm_parity()?;
         }
         if let Some(df2) = &mut self.dflash2 {
@@ -793,17 +826,16 @@ impl Qwen4GpuEngine {
         slot_tokens: &[&[u32]],
     ) -> Result<Vec<(Vec<u32>, usize)>, String> {
         let c = slots.len();
-        if !(2..=32).contains(&c) || slot_tokens.len() != c {
-            return Err(format!("verify_batch_slots: invalid c={c}"));
-        }
-        let m_per = slot_tokens[0].len();
-        if !(2..=8).contains(&m_per) || slot_tokens.iter().any(|t| t.len() != m_per) {
-            return Err(format!("verify_batch_slots: invalid m_per={m_per}"));
+        let m_per = slot_tokens.first().map_or(0, |t| t.len());
+        if !low_ir::ms_verify_batch_shape_valid_1115_ir(
+            c as u64,
+            slot_tokens.len() as u64,
+            m_per as u64,
+        ) || slot_tokens.iter().any(|t| t.len() != m_per)
+        {
+            return Err(format!("verify_batch_slots: invalid c={c} m_per={m_per}"));
         }
         let b = c * m_per;
-        if b > 256 {
-            return Err(format!("verify_batch_slots: B={b} > 256"));
-        }
         self.ensure_ms_verify_snap()?;
         // Order next verify's H2D & graph launch after any previous window's async GDN/PLE commit.
         self.wait_pending_gdn_commit()?;
@@ -2788,7 +2820,7 @@ impl Qwen4GpuEngine {
         k_draft: usize,
     ) -> Result<Vec<(Vec<u32>, usize, usize)>, String> {
         let c = slots.len();
-        let k = k_draft.clamp(1, 7);
+        let k = low_ir::ms_spec_clamp_k_draft_1115_ir(k_draft as u64) as usize;
         let m_per = 1 + k;
         if !self.can_verify_batch_slots(slots, m_per) {
             let next = self.forward_batch_decode_slots(slots, cur_toks)?;
@@ -2924,16 +2956,16 @@ impl Qwen4GpuEngine {
         tokens: Vec<u32>,
         on_yield: impl FnMut(crate::nvme_prefix_cache::StreamingEvictProgress) -> Result<(), String>,
     ) -> Result<crate::nvme_prefix_cache::StreamingEvictReceipt, String> {
-        if slot >= self.num_slots() {
+        if !low_ir::ms_slot_in_bounds_1115_ir(slot as u64, self.num_slots() as u64) {
             return Err(format!("slot {slot} out of range"));
         }
         self.ctx.bind_current()?;
         self.sync_pending_gdn_commit()?;
         self.ctx.sync_compute()?;
-        if self.ssm_parity != 0 {
+        if low_ir::ms_needs_canonical_ssm_parity_1115_ir(self.ssm_parity as u64) {
             self.ensure_canonical_ssm_parity()?;
         }
-        if slot != 0 {
+        if low_ir::ms_slot_is_extra_1115_ir(slot as u64) {
             if let Some(df2) = &mut self.dflash2 {
                 let _ = df2.select_seq(slot);
             }

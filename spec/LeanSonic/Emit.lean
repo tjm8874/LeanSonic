@@ -38,6 +38,7 @@ import LeanSonic.Proofs.SpecVerify
 import LeanSonic.Core.LowRustIR
 import LeanSonic.Core.PerfBound
 import LeanSonic.Proofs.V3Foundation
+import LeanSonic.Proofs.Qwen4MultiseqSsot1115
 
 open LeanSonic
 open LeanSonic.Proofs
@@ -1398,7 +1399,8 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.PtxOutputTileDma1092.ptxOutputTileDma1092Fns ++
         LeanSonic.Proofs.engramSsdLowRustIrR2Fns ++
         LeanSonic.Proofs.BasinKv.basinKvLowRustIrR2Fns ++
-        LeanSonic.Proofs.specRound2GuardLowRustIrFns))
+        LeanSonic.Proofs.specRound2GuardLowRustIrFns ++
+        LeanSonic.Proofs.Qwen4MultiseqSsot1115.qwen4MultiseqSsot1115Fns))
   IO.FS.writeFile perfLawsJsonPath LeanSonic.Core.PerfBound.emitPerfLawsSsotJson
   IO.println s!"[leansonic-gen] Verified proofs OK -> emitted {rsPath}, {cuhPath}, {cfgRsPath}, {cfgMdPath}, {featRsPath}, {skuRsPath}, {niRsPath}, {archMdPath}, {emitKernelPath}, {lowIrRsPath}, and {perfLawsJsonPath}"
   return 0

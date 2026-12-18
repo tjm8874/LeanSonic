@@ -63,4 +63,5 @@ import LeanSonic.Core.PerfBound
 import LeanSonic.Core.PlanIR
 import LeanSonic.Policy.ModelAndServingPolicy
 import LeanSonic.Proofs.V3Foundation
+import LeanSonic.Proofs.Qwen4MultiseqSsot1115
 import LeanSonic.Export.PlanFfi

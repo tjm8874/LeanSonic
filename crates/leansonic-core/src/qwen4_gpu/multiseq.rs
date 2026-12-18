@@ -4,6 +4,7 @@ use core::ffi::c_void;
 use crate::cuda_ffi::{check_cu, CUdeviceptr, DeviceBuf};
 
 use super::*;
+use crate::generated_low_ir as low_ir;
 
 impl Qwen4GpuEngine {
     #[allow(clippy::too_many_arguments)]
@@ -123,12 +124,9 @@ impl Qwen4GpuEngine {
         // Issue #664 Track 2: Drain any in-flight async GDN commit before modifying slot state.
         self.sync_pending_gdn_commit()?;
         self.validate_decode_slots(n_slots)?;
-        if n_slots >= 2
-            && self
-                .ctx
-                .compute_capability()
-                .is_some_and(|(maj, _)| maj == 12)
-            && std::env::var("LEANSONIC_Q4_TC_MOE").ok().as_deref() != Some("0")
+        if self.ctx.compute_capability().is_some_and(|(maj, _)| {
+            low_ir::ms_tc_moe_decode_eligible_1115_ir(n_slots as u64, maj as u64)
+        }) && std::env::var("LEANSONIC_Q4_TC_MOE").ok().as_deref() != Some("0")
         {
             self.use_mxf4_moe_decode = true;
         }
@@ -142,17 +140,11 @@ impl Qwen4GpuEngine {
             let mut qsa_vs = Vec::with_capacity(10);
             let mut qsa_idx_ring = Vec::with_capacity(10);
             let mut qsa_idx_blk = Vec::with_capacity(10);
-            let kv_bytes = match self.kv_mode {
-                2 => self.max_ctx * 2 * 128,
-                1 => self.max_ctx * 2 * 256,
-                _ => self.max_ctx * 2 * 256 * 2,
-            };
-            let kv_scale_bytes = match self.kv_mode {
-                2 => self.max_ctx * 2 * 8 * 2,
-                1 => self.max_ctx * 4,
-                _ => 0,
-            };
-            let max_idx_blocks = (self.max_ctx >> 2) + 16;
+            let kv_bytes =
+                self.max_ctx * (low_ir::ms_kv_row_bytes_1115_ir(self.kv_mode as u64) as usize);
+            let kv_scale_bytes = self.max_ctx
+                * (low_ir::ms_kv_scale_row_bytes_1115_ir(self.kv_mode as u64) as usize);
+            let max_idx_blocks = low_ir::ms_kv_idx_blocks_1115_ir(self.max_ctx as u64) as usize;
             let use_vmm_cow = std::env::var("LEANSONIC_VMM_COW_KV").ok().as_deref() != Some("0")
                 && self.ctx.vmm_granule_bytes().is_some();
             let alloc_kv = |bytes: usize| -> Result<DeviceBuf, String> {
@@ -290,20 +282,23 @@ impl Qwen4GpuEngine {
     }
 
     pub fn num_slots(&self) -> usize {
-        1 + self.extra_slots.len()
+        low_ir::ms_total_slots_1115_ir(self.extra_slots.len() as u64) as usize
     }
 
     pub(super) fn swap_slot_state(&mut self, slot: usize) {
-        if slot == 0 {
+        if !low_ir::ms_slot_is_extra_1115_ir(slot as u64) {
             return;
         }
-        if self.active_slot == 0 {
+        if !low_ir::ms_slot_is_extra_1115_ir(self.active_slot as u64) {
             let _ = self.flush_mtp_pending();
         }
-        if self.active_slot == 0 && self.ssm_parity != 0 {
+        if !low_ir::ms_slot_is_extra_1115_ir(self.active_slot as u64)
+            && low_ir::ms_needs_canonical_ssm_parity_1115_ir(self.ssm_parity as u64)
+        {
             let _ = self.ensure_canonical_ssm_parity();
         }
-        self.active_slot = if self.active_slot == 0 { slot } else { 0 };
+        self.active_slot =
+            low_ir::ms_next_active_slot_1115_ir(self.active_slot as u64, slot as u64) as usize;
         self.swap_slot_mask_state(slot);
         self.suffix_cursors.swap_with_slot0(slot);
         let s = &mut self.extra_slots[slot - 1];
@@ -379,7 +374,7 @@ impl Qwen4GpuEngine {
     /// Reset slot `slot` (`0..num_slots()`) without running prefill (used by interleaved
     /// chunked prefill yielding, Issue #596).
     pub fn reset_slot(&mut self, slot: usize) -> Result<(), String> {
-        if slot >= self.num_slots() {
+        if !low_ir::ms_slot_in_bounds_1115_ir(slot as u64, self.num_slots() as u64) {
             return Err(format!(
                 "slot {slot} out of range (num_slots={})",
                 self.num_slots()
@@ -410,7 +405,7 @@ impl Qwen4GpuEngine {
         tokens: &[u32],
         compute_last_logits: bool,
     ) -> Result<u32, String> {
-        if slot >= self.num_slots() {
+        if !low_ir::ms_slot_in_bounds_1115_ir(slot as u64, self.num_slots() as u64) {
             return Err(format!(
                 "slot {slot} out of range (num_slots={})",
                 self.num_slots()
@@ -433,7 +428,7 @@ impl Qwen4GpuEngine {
 
     /// Reset slot `slot` (`0..num_slots()`) and run Batched Blackwell TC Prefill on `tokens`.
     pub fn prefill_slot(&mut self, slot: usize, tokens: &[u32]) -> Result<u32, String> {
-        if slot >= self.num_slots() {
+        if !low_ir::ms_slot_in_bounds_1115_ir(slot as u64, self.num_slots() as u64) {
             return Err(format!(
                 "slot {slot} out of range (num_slots={})",
                 self.num_slots()
@@ -507,7 +502,14 @@ impl Qwen4GpuEngine {
             }
             return Ok(vec![res?]);
         }
-        if c > 32 || slots.iter().any(|&s| s >= self.num_slots()) {
+        if !low_ir::ms_decode_batch_valid_1115_ir(
+            c as u64,
+            slots.len() as u64,
+            self.num_slots() as u64,
+        ) || slots
+            .iter()
+            .any(|&s| !low_ir::ms_slot_in_bounds_1115_ir(s as u64, self.num_slots() as u64))
+        {
             return Err(format!(
                 "forward_batch_decode_slots: C={c}, num_slots={}",
                 self.num_slots()
@@ -2230,7 +2232,7 @@ impl Qwen4GpuEngine {
     /// Current committed token position `pos` for physical slot `slot` (`0..num_slots()`).
     #[inline]
     pub fn slot_pos(&self, slot: usize) -> usize {
-        if slot == 0 {
+        if !low_ir::ms_slot_is_extra_1115_ir(slot as u64) {
             self.pos
         } else {
             self.extra_slots.get(slot - 1).map_or(0, |s| s.pos)
@@ -2240,16 +2242,18 @@ impl Qwen4GpuEngine {
     /// Returns `true` when QSA KV cache uses Hadamard NVFP4 (`kv_mode == 2`).
     #[inline]
     pub fn kv_is_nvfp4(&self) -> bool {
-        self.kv_mode == 2
+        low_ir::ms_kv_is_nvfp4_1115_ir(self.kv_mode as u64)
     }
 
     /// Canonical KV mode label for `PromptParkKey` disambiguation.
     #[inline]
     pub fn kv_mode_label(&self) -> &'static str {
-        match self.kv_mode {
-            2 => "nvfp4",
-            1 => "int8",
-            _ => "fp16",
+        if low_ir::ms_kv_is_nvfp4_1115_ir(self.kv_mode as u64) {
+            "nvfp4"
+        } else if low_ir::ms_kv_scale_row_bytes_1115_ir(self.kv_mode as u64) > 0 {
+            "int8"
+        } else {
+            "fp16"
         }
     }
 
@@ -2606,16 +2610,8 @@ impl Qwen4GpuEngine {
         start_pos: usize,
         end_pos: usize,
     ) -> (usize, usize, usize, usize, usize, usize) {
-        let kv_row = match self.kv_mode {
-            2 => 2 * 128,
-            1 => 2 * 256,
-            _ => 2 * 256 * 2,
-        };
-        let sc_row = match self.kv_mode {
-            2 => 2 * 8 * 2,
-            1 => 4,
-            _ => 0,
-        };
+        let kv_row = low_ir::ms_kv_row_bytes_1115_ir(self.kv_mode as u64) as usize;
+        let sc_row = low_ir::ms_kv_scale_row_bytes_1115_ir(self.kv_mode as u64) as usize;
         (
             start_pos.saturating_mul(kv_row),
             end_pos.saturating_mul(kv_row),
@@ -2646,7 +2642,7 @@ impl Qwen4GpuEngine {
             {
                 k_cache.vmm_ensure_rw_range(ks0, ks1)?;
                 v_cache.vmm_ensure_rw_range(ks0, ks1)?;
-                if ss1 > ss0 {
+                if low_ir::ms_kv_has_scale_range_1115_ir(ss0 as u64, ss1 as u64) {
                     if let Some(ks) = k_scales {
                         ks.vmm_ensure_rw_range(ss0, ss1)?;
                     }
@@ -2668,7 +2664,7 @@ impl Qwen4GpuEngine {
         start_pos: usize,
         end_pos: usize,
     ) -> Result<(), String> {
-        if slot == 0 {
+        if !low_ir::ms_slot_is_extra_1115_ir(slot as u64) {
             return self.ensure_active_slot_kv_rw(start_pos, end_pos);
         }
         let (ks0, ks1, ss0, ss1, bs0, bs1) = self.kv_slice_byte_bounds(start_pos, end_pos);
@@ -3027,23 +3023,25 @@ impl Qwen4GpuEngine {
         spare: Option<Vec<u8>>,
         exact_bytes: usize,
     ) -> Result<(Vec<u8>, bool), String> {
-        const MIN_SLACK_BYTES: usize = 16 * 1024 * 1024;
+        const MIN_SLACK_BYTES: usize = low_ir::ms_kv_min_slack_bytes_1115_ir() as usize;
         if let Some(mut buf) = spare {
             buf.clear();
             let cap = buf.capacity();
-            if cap >= exact_bytes {
-                let max_cap = exact_bytes.saturating_add((exact_bytes / 8).max(MIN_SLACK_BYTES));
-                if cap <= max_cap {
-                    return Ok((buf, true));
-                }
-            } else if cap > 0 {
-                let max_grow = (cap / 4).max(MIN_SLACK_BYTES);
-                if exact_bytes - cap <= max_grow {
-                    buf.try_reserve_exact(exact_bytes).map_err(|e| {
-                        format!("Q4KVPK01 host buffer grow failed ({exact_bytes} B): {e}")
-                    })?;
-                    return Ok((buf, true));
-                }
+            if low_ir::ms_reusable_kv_buf_direct_ok_1115_ir(
+                cap as u64,
+                exact_bytes as u64,
+                MIN_SLACK_BYTES as u64,
+            ) {
+                return Ok((buf, true));
+            } else if low_ir::ms_reusable_kv_buf_grow_ok_1115_ir(
+                cap as u64,
+                exact_bytes as u64,
+                MIN_SLACK_BYTES as u64,
+            ) {
+                buf.try_reserve_exact(exact_bytes).map_err(|e| {
+                    format!("Q4KVPK01 host buffer grow failed ({exact_bytes} B): {e}")
+                })?;
+                return Ok((buf, true));
             }
             drop(buf);
         }
@@ -3378,11 +3376,11 @@ impl Qwen4GpuEngine {
         let Some(df2) = &mut self.dflash2 else {
             return true;
         };
-        if slot != 0 && df2.select_seq(slot).is_err() {
+        if low_ir::ms_slot_is_extra_1115_ir(slot as u64) && df2.select_seq(slot).is_err() {
             return false;
         }
         let ok = df2.audit_cur_seq_alignment(target_pos);
-        if slot != 0 {
+        if low_ir::ms_slot_is_extra_1115_ir(slot as u64) {
             let _ = df2.select_seq(0);
         }
         ok
@@ -3391,11 +3389,11 @@ impl Qwen4GpuEngine {
     /// Returns `(ctx_end, lo)` of `slot`'s DFlash 2 KV ring if DFlash 2 is loaded (`#694`).
     pub fn dflash2_slot_ring_state(&mut self, slot: usize) -> Option<(usize, usize)> {
         let df2 = self.dflash2.as_mut()?;
-        if slot != 0 && df2.select_seq(slot).is_err() {
+        if low_ir::ms_slot_is_extra_1115_ir(slot as u64) && df2.select_seq(slot).is_err() {
             return None;
         }
         let st = df2.cur_seq_state();
-        if slot != 0 {
+        if low_ir::ms_slot_is_extra_1115_ir(slot as u64) {
             let _ = df2.select_seq(0);
         }
         Some(st)
@@ -3447,109 +3445,5 @@ where
 }
 
 #[cfg(test)]
-mod park_d2h_uninit_tests_746 {
-    use super::append_uninit_exact_with;
-
-    #[test]
-    fn append_uninit_exact_edge_cases_and_fail_closed_746() {
-        // 1. Zero-length append is a no-op and never invokes `write_fn`.
-        let mut buf = Vec::with_capacity(8);
-        buf.extend_from_slice(b"HEAD");
-        let cap0 = buf.capacity();
-        let mut called = false;
-        append_uninit_exact_with(&mut buf, 0, |_, _| {
-            called = true;
-            Ok(())
-        })
-        .expect("zero-length append must succeed");
-        assert!(!called);
-        assert_eq!(buf.as_slice(), b"HEAD");
-        assert_eq!(buf.capacity(), cap0);
-
-        // 2. Checked addition overflow fails closed without mutating `buf`.
-        let err_ovf = append_uninit_exact_with(&mut buf, usize::MAX, |_, _| Ok(()))
-            .expect_err("overflow must fail");
-        assert!(err_ovf.contains("overflow"), "unexpected err: {err_ovf}");
-        assert_eq!(buf.as_slice(), b"HEAD");
-        assert_eq!(buf.capacity(), cap0);
-
-        // 3. Insufficient spare capacity fails closed without reallocating or invoking `write_fn`.
-        let mut called_cap = false;
-        let err_cap = append_uninit_exact_with(&mut buf, 5, |_, _| {
-            called_cap = true;
-            Ok(())
-        })
-        .expect_err("insufficient spare capacity must fail");
-        assert!(!called_cap);
-        assert!(
-            err_cap.contains("insufficient reserved capacity"),
-            "unexpected err: {err_cap}"
-        );
-        assert_eq!(buf.as_slice(), b"HEAD");
-        assert_eq!(buf.capacity(), cap0);
-
-        // 4. Simulated partial write + D2H error preserves old len & existing bytes (never exposes partial tail).
-        let err_d2h = append_uninit_exact_with(&mut buf, 4, |ptr, n| {
-            assert_eq!(n, 4);
-            // Simulate partial write of first 2 bytes before CUDA returns an error.
-            unsafe {
-                ptr.write(0xAA);
-                ptr.add(1).write(0xBB);
-            }
-            Err("simulated cuMemcpyDtoH error".to_string())
-        })
-        .expect_err("simulated D2H error must propagate");
-        assert!(err_d2h.contains("simulated cuMemcpyDtoH error"));
-        assert_eq!(buf.len(), 4);
-        assert_eq!(buf.as_slice(), b"HEAD");
-        assert_eq!(buf.capacity(), cap0);
-
-        // 5. Full write succeeds, exposes exact bytes, and performs zero reallocations.
-        append_uninit_exact_with(&mut buf, 4, |ptr, n| {
-            assert_eq!(n, 4);
-            unsafe {
-                std::ptr::copy_nonoverlapping(b"TAIL".as_ptr(), ptr, n);
-            }
-            Ok(())
-        })
-        .expect("exact-fit append must succeed");
-        assert_eq!(buf.as_slice(), b"HEADTAIL");
-        assert_eq!(buf.capacity(), cap0);
-    }
-
-    #[test]
-    fn prepare_reusable_kv_buf_exact_grow_shrink_and_mismatch_812() {
-        use super::Qwen4GpuEngine;
-        // 1. Exact fit reuses same allocation (0 realloc, cleared len == 0).
-        let mut b0 = Vec::with_capacity(64 * 1024);
-        b0.extend_from_slice(&[0x55; 1024]);
-        let ptr0 = b0.as_ptr();
-        let (out0, reused0) =
-            Qwen4GpuEngine::prepare_reusable_kv_buf(Some(b0), 64 * 1024).expect("exact reuse");
-        assert!(reused0);
-        assert_eq!(out0.len(), 0);
-        assert_eq!(out0.as_ptr(), ptr0);
-
-        // 2. Slight growth within cap/4 (or 16 MiB) reuses & reserves exact target capacity.
-        let b1 = Vec::with_capacity(64 * 1024);
-        let (out1, reused1) = Qwen4GpuEngine::prepare_reusable_kv_buf(Some(b1), 64 * 1024 + 4096)
-            .expect("slight grow reuse");
-        assert!(reused1);
-        assert_eq!(out1.len(), 0);
-        assert!(out1.capacity() >= 64 * 1024 + 4096);
-
-        // 3. Large mismatch (e.g. 64 MiB spare for 1 KiB snapshot) rejects reuse & allocates fresh.
-        let b2 = Vec::with_capacity(64 * 1024 * 1024);
-        let (out2, reused2) =
-            Qwen4GpuEngine::prepare_reusable_kv_buf(Some(b2), 1024).expect("mismatch fresh");
-        assert!(!reused2);
-        assert_eq!(out2.len(), 0);
-        assert_eq!(out2.capacity(), 1024);
-
-        // 4. First capture (`None`) allocates fresh exact capacity.
-        let (out3, reused3) =
-            Qwen4GpuEngine::prepare_reusable_kv_buf(None, 2048).expect("none fresh");
-        assert!(!reused3);
-        assert_eq!(out3.capacity(), 2048);
-    }
-}
+#[path = "multiseq_tests.rs"]
+mod park_d2h_uninit_tests_746;
