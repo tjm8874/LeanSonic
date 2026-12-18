@@ -6281,7 +6281,7 @@ mod statetier_nvfp4_tests {
         // glibc `[heap]` `brk` arena (`MALLOC_ARENA_MAX=1`, `MALLOC_MMAP_THRESHOLD_=33554432`,
         // `GLIBC_TUNABLES`) because Rust's `libtest` executes tests on a spawned worker thread
         // whose allocations would otherwise go to an anonymous per-thread `mmap` arena outside `[heap]`.
-        if std::env::var_os("LEANSONIC_TEST_830_CHILD").is_none() {
+        if std::env::var_os("TEST_830_GLIBC_HEAP_CHILD").is_none() {
             let exe = std::env::current_exe().expect("current_exe for #1135 child process");
             let out = std::process::Command::new(exe)
                 .args([
@@ -6290,7 +6290,7 @@ mod statetier_nvfp4_tests {
                     "--test-threads=1",
                     "--nocapture",
                 ])
-                .env("LEANSONIC_TEST_830_CHILD", "1")
+                .env("TEST_830_GLIBC_HEAP_CHILD", "1")
                 .env("MALLOC_ARENA_MAX", "1")
                 .env("MALLOC_MMAP_THRESHOLD_", "33554432")
                 .env(
