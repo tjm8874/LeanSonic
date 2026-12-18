@@ -1647,7 +1647,8 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.VramAdmission.CudaFfiSsot1170.cudaFfiSsot1170Fns ++
         LeanSonic.Proofs.StickySlotAndServeSsot1170.stickySlotAndServeSsot1170Fns ++
         LeanSonic.Proofs.DiskRestoreParallelPread1173.diskRestoreParallelPread1173Fns ++
-        LeanSonic.Proofs.VramAdmission.PrefillChunkPlan1179.prefillChunkPlan1179Fns))
+        LeanSonic.Proofs.VramAdmission.PrefillChunkPlan1179.prefillChunkPlan1179Fns ++
+        LeanSonic.Proofs.Df2PrefillKvBatch1180.df2PrefillKvBatch1180Fns))
   IO.FS.writeFile perfLawsJsonPath LeanSonic.Core.PerfBound.emitPerfLawsSsotJson
   IO.println s!"[leansonic-gen] Verified proofs OK -> emitted {rsPath}, {cuhPath}, {cfgRsPath}, {cfgMdPath}, {featRsPath}, {skuRsPath}, {niRsPath}, {archMdPath}, {emitKernelPath}, {lowIrRsPath}, and {perfLawsJsonPath}"
   return 0
