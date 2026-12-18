@@ -41,6 +41,7 @@ import LeanSonic.Proofs.V3Foundation
 import LeanSonic.Proofs.Qwen4MultiseqSsot1115
 import LeanSonic.Proofs.Qwen4MtpSsot1116
 import LeanSonic.Proofs.Qwen38Ssot1117
+import LeanSonic.Proofs.BytecodeSsot1198
 
 open LeanSonic
 open LeanSonic.Proofs
@@ -1649,7 +1650,8 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.DiskRestoreParallelPread1173.diskRestoreParallelPread1173Fns ++
         LeanSonic.Proofs.VramAdmission.PrefillChunkPlan1179.prefillChunkPlan1179Fns ++
         LeanSonic.Proofs.Df2PrefillKvBatch1180.df2PrefillKvBatch1180Fns ++
-        LeanSonic.Proofs.LiveSplitPrefixReuse1193.liveSplitPrefixReuse1193Fns))
+        LeanSonic.Proofs.LiveSplitPrefixReuse1193.liveSplitPrefixReuse1193Fns ++
+        LeanSonic.Proofs.BytecodeSsot1198.bytecodeSsot1198Fns))
   IO.FS.writeFile perfLawsJsonPath LeanSonic.Core.PerfBound.emitPerfLawsSsotJson
   IO.println s!"[leansonic-gen] Verified proofs OK -> emitted {rsPath}, {cuhPath}, {cfgRsPath}, {cfgMdPath}, {featRsPath}, {skuRsPath}, {niRsPath}, {archMdPath}, {emitKernelPath}, {lowIrRsPath}, and {perfLawsJsonPath}"
   return 0

@@ -35,10 +35,8 @@ pub enum ResidualTopology {
 
 impl ResidualTopology {
     pub fn num_branches(self) -> usize {
-        match self {
-            Self::SingleStream { .. } => 1,
-            Self::QuadGatedStream => 4,
-        }
+        let is_quad = matches!(self, Self::QuadGatedStream);
+        crate::generated_low_ir::bytecode_res_branches_1198_ir(is_quad) as usize
     }
 }
 
@@ -84,7 +82,7 @@ pub enum ScheduleError {
 impl VisitProgram {
     /// Validate invariants mirroring `LeanSonic.checkScheduleValid`.
     pub fn validate(&self) -> Result<(), ScheduleError> {
-        if self.visits.is_empty() {
+        if crate::generated_low_ir::bytecode_visits_empty_1198_ir(self.visits.len() as u64) {
             return Err(ScheduleError::EmptyVisits);
         }
         for (idx, op) in self.visits.iter().enumerate() {
@@ -96,13 +94,19 @@ impl VisitProgram {
                 op.top_k_experts as u64,
                 op.num_experts as u64,
             ) {
-                if op.visit_index != idx {
+                if crate::generated_low_ir::bytecode_visit_mismatch_1198_ir(
+                    op.visit_index as u64,
+                    idx as u64,
+                ) {
                     return Err(ScheduleError::NonContiguousVisit {
                         expected: idx,
                         got: op.visit_index,
                     });
                 }
-                if op.physical_layer_id >= self.physical_layers {
+                if crate::generated_low_ir::bytecode_layer_oob_1198_ir(
+                    op.physical_layer_id as u64,
+                    self.physical_layers as u64,
+                ) {
                     return Err(ScheduleError::OutOfBoundsPhysicalLayer {
                         visit: idx,
                         layer_id: op.physical_layer_id,
@@ -126,15 +130,10 @@ impl VisitProgram {
     pub fn inkling2_mini() -> Self {
         let mut visits = Vec::with_capacity(INKLING2_MINI_TOTAL_VISITS);
         for v in 0..INKLING2_MINI_TOTAL_VISITS {
-            let physical_layer_id = if v < 6 {
-                v
-            } else if v < 42 {
-                6 + ((v - 6) % 12)
-            } else {
-                18 + (v - 42)
-            };
+            let physical_layer_id =
+                crate::generated_low_ir::bytecode_ink2_phys_layer_1198_ir(v as u64) as usize;
             let gated_loop_blend = (18..42).contains(&v);
-            let mix = if v % 4 == 3 {
+            let mix = if crate::generated_low_ir::bytecode_is_full_attn_visit_1198_ir(v as u64) {
                 SequenceMixOp::FullAttention
             } else {
                 SequenceMixOp::SlidingWindow {
@@ -167,7 +166,7 @@ impl VisitProgram {
     pub fn qwen38_flash_next() -> Self {
         let mut visits = Vec::with_capacity(QWEN38_FLASH_NEXT_PHYSICAL_LAYERS);
         for v in 0..QWEN38_FLASH_NEXT_PHYSICAL_LAYERS {
-            let mix = if v % 4 == 3 {
+            let mix = if crate::generated_low_ir::bytecode_is_full_attn_visit_1198_ir(v as u64) {
                 SequenceMixOp::QwenSparse {
                     top_blocks: 64,
                     block_tokens: 64,

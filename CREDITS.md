@@ -1566,3 +1566,11 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   `certunda_bf16_subnormal_lattice_1181` Lean 4 proof and single-rounded subnormal branch in
   `crates/leansonic-core/src/qwen4_gpu/cert_rounding.rs` were authored from scratch; zero external
   code was copied.
+
+## Clean-Room `SESpec` + `AuXSpec` Pilot (`#1198`)
+
+- **Clean-room conceptual inspiration (zero external code copied):** *SESpec* (Yang et al.,
+  `arXiv:2506.09550`, idea citation only — bounded template candidate generation and formal
+  proof filtering) and *AuXSpec* (Wang et al., `arXiv:2611.21421`, executable-mirror parity
+  check concept only — no model training). LeanSonic's `spec/LeanSonic/Proofs/BytecodeSsot1198.lean`
+  and `tools/sespec_pilot_1198.py` were authored completely from scratch for LeanSonic.

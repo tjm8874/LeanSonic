@@ -66,4 +66,5 @@ import LeanSonic.Proofs.V3Foundation
 import LeanSonic.Proofs.Qwen4MultiseqSsot1115
 import LeanSonic.Proofs.Qwen4MtpSsot1116
 import LeanSonic.Proofs.Qwen38Ssot1117
+import LeanSonic.Proofs.BytecodeSsot1198
 import LeanSonic.Export.PlanFfi
