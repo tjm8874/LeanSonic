@@ -317,4 +317,58 @@ theorem ir_nvme_unlink_retry_1106_exact
   · cases prefixEq <;>
       simp [irNvmeTightSwapExactPrefix1106Expr, nvmeTightSwapExactPrefix1106Spec, evalBool, evalU64]
 
+-- ============================================================================
+-- 5. Issue `#1119` Normal LRU / Superseded / Overwrite Unlink Failure Guard
+-- ============================================================================
+
+/-- Issue `#1119`: Models normal LRU / superseded / overwrite eviction of a committed `xBytes`
+    snapshot using the exact same `#1106` classified unlink rules: bytes are subtracted from
+    `totalDiskBytes` ONLY when `nvmeUnlinkReclaimableBytes1106Spec` permits it, and any
+    uncompleted unlink (`FinalRemains` or `TmpOnlyRemains`) is queued in `pendingTombstone`. -/
+def applyLruEvictUnlink1119
+    (s : NvmeRetryStoreState1106) (xBytes : Nat) (finalDeleted tmpDeleted : Bool) :
+    NvmeRetryStoreState1106 :=
+  let tag := nvmeUnlinkClassifyOutcome1106Spec finalDeleted tmpDeleted
+  let reclaim := nvmeUnlinkReclaimableBytes1106Spec tag xBytes false
+  let nextRec := nvmeUnlinkNextReclaimed1106Spec tag false
+  let needsRetry := nvmeUnlinkNeedsRetry1106Spec tag
+  { s with
+    restorableCount := s.restorableCount - 1
+    totalDiskBytes := s.totalDiskBytes - reclaim
+    pendingTombstone :=
+      if needsRetry then some { accountedBytes := xBytes, bytesReclaimed := nextRec }
+      else none }
+
+/-- Theorem 5 (`#1119` Normal LRU Unlink Failure Preserves Budget & Reclaims Once):
+    When `X` (`xBytes ≤ budget < 2 * xBytes`) is evicted by LRU and `finalDeleted = false`
+    (e.g., `0555` directory permissions), `totalDiskBytes` remains `xBytes` (no premature
+    budget release), `pendingTombstone` holds `X` with `bytesReclaimed = false`, no new
+    `xBytes` write (`Y` / `Z2`) can be admitted while `X` remains on disk, and once retry
+    completes `(true, true)` `xBytes` is reclaimed EXACTLY ONCE so `Z` fits within `budget`. -/
+theorem nvme_lru_evict_unlink_failure_preserves_budget_and_reclaims_once_1119
+    (xBytes budget : Nat) (tmpDeleted : Bool)
+    (hFits : xBytes ≤ budget)
+    (hTight : budget < xBytes + xBytes) :
+    let s0 : NvmeRetryStoreState1106 :=
+      { restorableCount := 1, totalDiskBytes := xBytes, openReadBytes := 0
+      , diskBudget := budget, pendingTombstone := none }
+    let s1 := applyLruEvictUnlink1119 s0 xBytes false tmpDeleted
+    let s2 := retryPendingTombstone1106 s1 true true
+    let s3 := retryPendingTombstone1106 s2 true true
+    s1.restorableCount = 0 ∧
+    s1.totalDiskBytes = xBytes ∧
+    s1.pendingTombstone = some { accountedBytes := xBytes, bytesReclaimed := false } ∧
+    canAdmitStore1106 s1 xBytes = false ∧
+    s2.totalDiskBytes = 0 ∧
+    s2.pendingTombstone = none ∧
+    canAdmitStore1106 s2 xBytes = true ∧
+    s3 = s2 := by
+  cases tmpDeleted <;>
+    simp [applyLruEvictUnlink1119, retryPendingTombstone1106, canAdmitStore1106,
+      nvmeUnlinkClassifyOutcome1106Spec, nvmeUnlinkReclaimableBytes1106Spec,
+      nvmeUnlinkNextReclaimed1106Spec, nvmeUnlinkNeedsRetry1106Spec,
+      unlinkOutcomeCompleted1106, unlinkOutcomeTmpOnlyRemains1106,
+      unlinkOutcomeFinalRemains1106] <;>
+    omega
+
 end LeanSonic.Proofs.NvmeUnlinkRetry1106
