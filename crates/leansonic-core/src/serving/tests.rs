@@ -1812,7 +1812,11 @@ fn reasoning_history_cache_repeated_exchange_cumulative_sig_1130_1147() {
         "repeated user message at Turn 2 must have distinct cumulative history signature (#1147)"
     );
     assert!(cache.record_turn(&sig_t2, "OK", &[], "second", true, true));
-    assert_eq!(cache.len(), 2, "repeated exchange must occupy 2 distinct cache entries");
+    assert_eq!(
+        cache.len(),
+        2,
+        "repeated exchange must occupy 2 distinct cache entries"
+    );
 
     // Turn 3: `Next / OK / Next / OK / More` with omitted reasoning_content
     let t3_body = r#"{

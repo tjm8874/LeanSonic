@@ -1609,9 +1609,7 @@ impl ReasoningHistoryCache {
                 }
             }
             if !history_broken && !role.trim().is_empty() {
-                let prior = history_sig
-                    .as_deref()
-                    .unwrap_or(REASONING_HISTORY_ROOT_SIG);
+                let prior = history_sig.as_deref().unwrap_or(REASONING_HISTORY_ROOT_SIG);
                 history_sig = Some(canonical_history_step_sig(prior, role, content, tc));
             } else {
                 history_broken = true;
