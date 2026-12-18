@@ -1484,3 +1484,16 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   `evict_lru_for_write`, fail-closed abort on unlink failure without evicting unrelated `X`, and
   unique-billing proofs) and `StreamingDiskParkStore` wiring were authored completely from scratch
   for LeanSonic; zero external code was copied.
+
+## REAP Binary Direct-Slice Expert Pruning & Opt-In Dynamic Routing Cutoff (`#1146`)
+
+- **Clean-room conceptual inspiration:** Community MoE compression reports on zero-requantization
+  binary direct-slice expert pruning with 100% SHA-256 retained-slice byte verification
+  (`@rna4219`, REAP output-contribution slicing) and opt-in cumulative routing probability cutoff
+  (`@sudoingX`, default OFF for strict `0-ULP` non-interference). LeanSonic's Lean 4 SSOT formal
+  proofs (`spec/LeanSonic/Proofs/ServingAndPrompt/ReapExpertPruning1146.lean`:
+  `reap_keep_plan_valid_1146_ir`, `reap_dynamic_prune_enabled_1146_ir`,
+  `reap_dynamic_keep_expert_1146_ir`, byte conservation, disjoint slice bounds, and top-1
+  retention proofs), pure-Rust zero-dependency SafeTensors direct-slice engine & SHA-256 verifier
+  (`crates/leansonic-core/src/reap_prune.rs`), and CLI `reap-prune` subcommand were authored
+  completely from scratch for LeanSonic; zero external code was copied.

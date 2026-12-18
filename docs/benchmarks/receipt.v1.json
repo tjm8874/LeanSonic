@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
-  "theorem_count": 7191,
-  "module_count": 107,
+  "theorem_count": 7204,
+  "module_count": 108,
   "emit_kernel_theorem_count": 57,
   "locked_theorem_count": 240,
   "theorem_locks_sha256": "13e962ebaa3ef8edbd6736a3015751dd53433bc27418076a7ea7d1e82879012f",
@@ -326,6 +326,8 @@
     "FLIST_DAMP_RATIO_PCT_SSOT",
     "GRAMMAR_MAX_JSON_SCHEMA_REF_DEPTH_SSOT",
     "GRAMMAR_SECOND_BYTE_INDEX_MIN_BUCKET_SSOT",
+    "REAP_ROUTING_BPS_SCALE_SSOT",
+    "REAP_DYNAMIC_PRUNE_DEFAULT_BPS_SSOT",
     "EPISODIC_REC_HEADER_BYTES_SSOT",
     "EPISODIC_CHUNK_MIN_CHARS_SSOT",
     "EPISODIC_CHUNK_MAX_CHARS_SSOT",
