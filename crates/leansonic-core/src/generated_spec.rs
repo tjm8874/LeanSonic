@@ -264,6 +264,34 @@ pub const HEAP_TRIM_MIN_DESTROYED_BYTES_SSOT: usize = 8388608;
 pub const REASONING_HISTORY_CACHE_MAX_ENTRIES_SSOT: usize = 512;
 pub const DISK_EVICT_DEFAULT_MAX_IDLE_AGE_SSOT: u64 = 16;
 
+/// SSOT constants for `qwen_bpe.rs`, `serving/pipeline.rs`, and `serving/mod.rs` (Issue `#1129`).
+pub const QWEN_TOK_ENDOFTEXT_SSOT: u32 = 248044;
+pub const QWEN_TOK_IM_START_SSOT: u32 = 248045;
+pub const QWEN_TOK_IM_END_SSOT: u32 = 248046;
+pub const QWEN_TOK_TOOL_CALL_OPEN_SSOT: u32 = 248058;
+pub const QWEN_TOK_TOOL_CALL_CLOSE_SSOT: u32 = 248059;
+pub const QWEN_TOK_TOOL_RESP_OPEN_SSOT: u32 = 248066;
+pub const QWEN_TOK_TOOL_RESP_CLOSE_SSOT: u32 = 248067;
+pub const QWEN_TOK_THINK_OPEN_SSOT: u32 = 248068;
+pub const QWEN_TOK_THINK_CLOSE_SSOT: u32 = 248069;
+pub const BPE_LONG_PIECE_THRESHOLD_BYTES_SSOT: usize = 65;
+pub const BPE_LONG_PIECE_MAX_BYTES_SSOT: usize = 524288;
+pub const BPE_PIECE_CACHE_MIN_TEXT_BYTES_SSOT: usize = 4096;
+pub const BPE_PIECE_CACHE_MIN_PIECE_BYTES_SSOT: usize = 4;
+pub const BPE_PIECE_CACHE_MAX_PIECE_BYTES_SSOT: usize = 128;
+pub const BPE_PIECE_CACHE_SLOTS_SSOT: usize = 1024;
+pub const BPE_PIECE_CACHE_SLOTS_LARGE_SSOT: usize = 4096;
+pub const BPE_PIECE_CACHE_LARGE_TEXT_BYTES_SSOT: usize = 32768;
+pub const DEFAULT_PREFIX_CACHE_MAX_KEY_BYTES_SSOT: usize = 16777216;
+pub const GLUE_STAGE_COUNT_SSOT: usize = 6;
+pub const THINK_CLOSE_TAG_LEN_SSOT: usize = 8;
+pub const THINK_CLOSE_MAX_PENDING_LEN_SSOT: usize = 7;
+pub const SCRIPT_GUARD_UNLOCK_WINDOW_TOKENS_SSOT: usize = 16;
+pub const SCRIPT_KIND_COUNT_SSOT: usize = 12;
+pub const WRITTEN_TOOL_CALL_CACHE_MAX_ENTRIES_SSOT: usize = 4096;
+pub const SYNTHETIC_EOS_TOKEN_ID_SSOT: usize = 31;
+pub const SYNTHETIC_ENGINE_HIDDEN_DIM_SSOT: usize = 64;
+
 /// SSOT constants for Cold-SSD Episodic Recall & Budget-Gated MMR (`episodic_recall.rs`, Issue `#1083`).
 pub const EPISODIC_REC_HEADER_BYTES_SSOT: usize = 56;
 pub const EPISODIC_CHUNK_MIN_CHARS_SSOT: usize = 96;

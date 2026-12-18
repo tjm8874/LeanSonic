@@ -16,9 +16,27 @@ use std::time::Instant;
 
 use crate::bytecode::VisitProgram;
 use crate::engine::MinimalEngine;
+use crate::generated_low_ir::{
+    enable_thinking_forces_none_1129_ir, json_byte_eq_1129_ir, json_is_digit_1129_ir,
+    json_is_exp_1129_ir, json_is_sign_1129_ir, logit_mask_should_suppress_non_forced_1129_ir,
+    logit_mask_tid_in_bounds_1129_ir, msg_has_usable_payload_1129_ir,
+    parallel_tool_group_bijective_1129_ir, parallel_tool_is_candidate_assistant_1129_ir,
+    parallel_tool_run_matches_declared_1129_ir, parallel_tool_vecs_aligned_1129_ir,
+    reasoning_budget_can_keep_thinking_1129_ir, reasoning_cache_apply_eligible_1129_ir,
+    render_should_emit_no_think_1129_ir, request_exceeds_context_budget_1129_ir,
+    serving_idx_in_bounds_1129_ir, serving_len_non_empty_1129_ir,
+    should_run_parallel_tool_align_1129_ir, slot_decode_has_next_step_1129_ir,
+    slot_decode_is_eos_1129_ir, slot_logit_mask_active_1129_ir,
+    stream_include_usage_effective_1129_ir, tool_choice_close_ends_thinking_1129_ir,
+    tool_choice_is_satisfied_1129_ir, tool_choice_should_force_named_1129_ir,
+    tool_choice_should_force_required_1129_ir, written_cache_should_evict_1129_ir,
+    written_cache_tc_eligible_1129_ir, written_cache_triple_valid_1129_ir,
+};
 use crate::generated_spec::{
     DECODE_ROUNDS_PER_PREFILL_CHUNK, MAX_CONCURRENT_SLOTS, PREFILL_CHUNK_TOKENS,
     SERVE_DEFAULT_MAX_NEW_TOKENS, SERVE_MAX_HTTP_BODY_BYTES, SERVE_MAX_HTTP_STREAMS,
+    SYNTHETIC_ENGINE_HIDDEN_DIM_SSOT, SYNTHETIC_EOS_TOKEN_ID_SSOT,
+    WRITTEN_TOOL_CALL_CACHE_MAX_ENTRIES_SSOT,
 };
 
 const VOCAB_TABLE: [&str; 32] = [
@@ -56,8 +74,8 @@ const VOCAB_TABLE: [&str; 32] = [
     "<|eos|>",
 ];
 
-const EOS_TOKEN_ID: usize = 31;
-const ENGINE_HIDDEN_DIM: usize = 64;
+const EOS_TOKEN_ID: usize = SYNTHETIC_EOS_TOKEN_ID_SSOT;
+const ENGINE_HIDDEN_DIM: usize = SYNTHETIC_ENGINE_HIDDEN_DIM_SSOT;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FinishReason {
@@ -284,7 +302,7 @@ impl ReasoningBudgetGuard {
         let rem = limit.saturating_sub(self.emitted);
         let take = batch_len.min(rem);
         self.emitted += take;
-        if self.emitted >= limit {
+        if !reasoning_budget_can_keep_thinking_1129_ir(self.emitted as u64, limit as u64) {
             self.closed = true;
             (take, true)
         } else {
@@ -312,7 +330,7 @@ pub fn mask_logits_for_tool_choice_none(
         return;
     }
     for &tid in opener_token_ids {
-        if tid < logits.len() {
+        if logit_mask_tid_in_bounds_1129_ir(tid as u64, logits.len() as u64) {
             logits[tid] = f32::NEG_INFINITY;
         }
     }
@@ -321,7 +339,7 @@ pub fn mask_logits_for_tool_choice_none(
 /// Mask all token IDs EXCEPT `opener_token_ids` to `-inf` (`Issue #447`, `tool_choice: "required"`).
 /// Operates directly on vocabulary token IDs (control-token safe: avoids empty-byte text regexes).
 pub fn mask_logits_for_tool_choice_required(logits: &mut [f32], opener_token_ids: &[usize]) {
-    if opener_token_ids.is_empty() {
+    if !serving_len_non_empty_1129_ir(opener_token_ids.len() as u64) {
         return;
     }
     for (tid, val) in logits.iter_mut().enumerate() {
@@ -334,11 +352,11 @@ pub fn mask_logits_for_tool_choice_required(logits: &mut [f32], opener_token_ids
 /// Mask all token IDs EXCEPT `forced_token_id` to `-inf` (`Issue #447`, Forced Prefix Decoding
 /// for `tool_choice: {"type":"function","function":{"name":"..."}}`).
 pub fn mask_logits_for_forced_token(logits: &mut [f32], forced_token_id: usize) {
-    if forced_token_id >= logits.len() {
+    if !logit_mask_tid_in_bounds_1129_ir(forced_token_id as u64, logits.len() as u64) {
         return;
     }
     for (tid, val) in logits.iter_mut().enumerate() {
-        if tid != forced_token_id {
+        if logit_mask_should_suppress_non_forced_1129_ir(tid as u64, forced_token_id as u64) {
             *val = f32::NEG_INFINITY;
         }
     }
@@ -357,7 +375,7 @@ pub fn mask_logits_for_thinking_disabled(
         return;
     }
     for &tid in think_open_token_ids {
-        if tid < logits.len() {
+        if logit_mask_tid_in_bounds_1129_ir(tid as u64, logits.len() as u64) {
             logits[tid] = f32::NEG_INFINITY;
         }
     }
@@ -441,15 +459,23 @@ impl ToolChoiceEnforcer {
                 );
             }
             Some(ToolChoice::Required) => {
-                if !self.thinking_active && !self.required_triggered {
+                if tool_choice_should_force_required_1129_ir(
+                    self.thinking_active,
+                    self.required_triggered,
+                ) {
                     mask_logits_for_tool_choice_required(logits, &self.opener_token_ids);
                 }
             }
             Some(ToolChoice::NamedFunction(_)) => {
-                if !self.thinking_active {
-                    if let Some(&forced_tid) = self.forced_prefix_tokens.get(self.prefix_cursor) {
-                        mask_logits_for_forced_token(logits, forced_tid);
-                    }
+                if tool_choice_should_force_named_1129_ir(
+                    self.thinking_active,
+                    self.prefix_cursor as u64,
+                    self.forced_prefix_tokens.len() as u64,
+                ) {
+                    mask_logits_for_forced_token(
+                        logits,
+                        self.forced_prefix_tokens[self.prefix_cursor],
+                    );
                 }
             }
         }
@@ -458,7 +484,11 @@ impl ToolChoiceEnforcer {
     /// Advance enforcer state after `emitted_token_id` is chosen.
     pub fn observe_token(&mut self, emitted_token_id: usize) {
         if self.thinking_active {
-            if self.think_close_token_id == Some(emitted_token_id) {
+            if tool_choice_close_ends_thinking_1129_ir(
+                self.thinking_active,
+                self.think_close_token_id.is_some(),
+                self.think_close_token_id == Some(emitted_token_id),
+            ) {
                 self.thinking_active = false;
             }
             return;
@@ -478,13 +508,17 @@ impl ToolChoiceEnforcer {
 
     /// Returns `true` once a `Required` opener or full `NamedFunction` prefix has been emitted.
     pub fn is_satisfied(&self) -> bool {
-        match self.choice.as_ref() {
-            None | Some(ToolChoice::Auto) | Some(ToolChoice::None) => true,
-            Some(ToolChoice::Required) => self.required_triggered,
-            Some(ToolChoice::NamedFunction(_)) => {
-                self.prefix_cursor >= self.forced_prefix_tokens.len()
-            }
-        }
+        let kind: u64 = match self.choice.as_ref() {
+            None | Some(ToolChoice::Auto) | Some(ToolChoice::None) => 0,
+            Some(ToolChoice::Required) => 2,
+            Some(ToolChoice::NamedFunction(_)) => 3,
+        };
+        tool_choice_is_satisfied_1129_ir(
+            kind,
+            self.required_triggered,
+            self.prefix_cursor as u64,
+            self.forced_prefix_tokens.len() as u64,
+        )
     }
 }
 
@@ -538,7 +572,7 @@ pub fn render_qwen38_multiturn_bytes(
 ) -> Vec<u8> {
     let mut out = String::with_capacity(256 + turns.len() * 64);
     out.push_str("<|im_start|>system\nYou are a helpful assistant.");
-    if !enable_thinking {
+    if render_should_emit_no_think_1129_ir(enable_thinking) {
         out.push_str(" /no_think");
     }
     if let Some(tools) = tools_json {
@@ -559,7 +593,7 @@ pub fn render_qwen38_multiturn_bytes(
 
 /// Maximum bounded capacity for `WrittenToolCallCache` (`#943`, proved in
 /// `ServingAndPrompt.lean::written_call_cache_bounded_943`).
-pub const WRITTEN_TOOL_CALL_CACHE_MAX_ENTRIES: usize = 4096;
+pub const WRITTEN_TOOL_CALL_CACHE_MAX_ENTRIES: usize = WRITTEN_TOOL_CALL_CACHE_MAX_ENTRIES_SSOT;
 
 /// Structured OpenAI assistant `tool_calls[]` entry extracted from `"messages"` (`#802`, `#943`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -585,7 +619,7 @@ impl ChatToolCall {
     /// falls back to `canonical_val`.
     #[inline]
     pub fn resolved_param_text<'a>(&'a self, key: &str, canonical_val: &'a str) -> &'a str {
-        if self.written_params.is_empty() {
+        if !serving_len_non_empty_1129_ir(self.written_params.len() as u64) {
             return canonical_val;
         }
         self.written_params
@@ -913,44 +947,58 @@ pub fn is_valid_rfc8259_json(s: &str) -> bool {
 }
 
 fn is_canonical_json_number_str(s: &str) -> bool {
-    if s.is_empty() {
+    if !serving_len_non_empty_1129_ir(s.len() as u64) {
         return false;
     }
     let b = s.as_bytes();
     let mut i = 0usize;
-    if b[i] == b'-' {
+    if json_byte_eq_1129_ir(b[i] as u64, b'-' as u64) {
         i += 1;
-        if i >= b.len() {
+        if !serving_idx_in_bounds_1129_ir(i as u64, b.len() as u64) {
             return false;
         }
     }
-    if b[i] == b'0' {
+    if json_byte_eq_1129_ir(b[i] as u64, b'0' as u64) {
         i += 1;
-    } else if b[i].is_ascii_digit() {
-        while i < b.len() && b[i].is_ascii_digit() {
+    } else if json_is_digit_1129_ir(b[i] as u64) {
+        while serving_idx_in_bounds_1129_ir(i as u64, b.len() as u64)
+            && json_is_digit_1129_ir(b[i] as u64)
+        {
             i += 1;
         }
     } else {
         return false;
     }
-    if i < b.len() && b[i] == b'.' {
+    if serving_idx_in_bounds_1129_ir(i as u64, b.len() as u64)
+        && json_byte_eq_1129_ir(b[i] as u64, b'.' as u64)
+    {
         i += 1;
-        if i >= b.len() || !b[i].is_ascii_digit() {
+        if !serving_idx_in_bounds_1129_ir(i as u64, b.len() as u64)
+            || !json_is_digit_1129_ir(b[i] as u64)
+        {
             return false;
         }
-        while i < b.len() && b[i].is_ascii_digit() {
+        while serving_idx_in_bounds_1129_ir(i as u64, b.len() as u64)
+            && json_is_digit_1129_ir(b[i] as u64)
+        {
             i += 1;
         }
     }
-    if i < b.len() && matches!(b[i], b'e' | b'E') {
+    if serving_idx_in_bounds_1129_ir(i as u64, b.len() as u64) && json_is_exp_1129_ir(b[i] as u64) {
         i += 1;
-        if i < b.len() && matches!(b[i], b'+' | b'-') {
+        if serving_idx_in_bounds_1129_ir(i as u64, b.len() as u64)
+            && json_is_sign_1129_ir(b[i] as u64)
+        {
             i += 1;
         }
-        if i >= b.len() || !b[i].is_ascii_digit() {
+        if !serving_idx_in_bounds_1129_ir(i as u64, b.len() as u64)
+            || !json_is_digit_1129_ir(b[i] as u64)
+        {
             return false;
         }
-        while i < b.len() && b[i].is_ascii_digit() {
+        while serving_idx_in_bounds_1129_ir(i as u64, b.len() as u64)
+            && json_is_digit_1129_ir(b[i] as u64)
+        {
             i += 1;
         }
     }
@@ -989,7 +1037,7 @@ pub fn parse_qwen4_xml_tool_calls(text: &str) -> Vec<ParsedQwenToolCall> {
             continue;
         };
         let fn_name = after_fn[..fn_end].trim();
-        if fn_name.is_empty() {
+        if !serving_len_non_empty_1129_ir(fn_name.len() as u64) {
             continue;
         }
         let body_after_fn = &after_fn[fn_end + 1..];
@@ -1017,7 +1065,7 @@ pub fn parse_qwen4_xml_tool_calls(text: &str) -> Vec<ParsedQwenToolCall> {
             if let Some(stripped) = raw_val.strip_suffix('\n') {
                 raw_val = stripped;
             }
-            if !p_name.is_empty() {
+            if serving_len_non_empty_1129_ir(p_name.len() as u64) {
                 raw_params.push((p_name.to_string(), raw_val.to_string()));
             }
             p_cursor = &after_tag[p_close + "</parameter>".len()..];
@@ -1104,7 +1152,11 @@ impl WrittenToolCallCache {
         canonical_args: &str,
         written_params: Vec<(String, String)>,
     ) -> bool {
-        if call_id.is_empty() || fn_name.is_empty() || written_params.is_empty() {
+        if !written_cache_triple_valid_1129_ir(
+            call_id.len() as u64,
+            fn_name.len() as u64,
+            written_params.len() as u64,
+        ) {
             return false;
         }
         let key = WrittenCallKey {
@@ -1115,7 +1167,7 @@ impl WrittenToolCallCache {
         if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
             self.entries.remove(pos);
         }
-        if self.entries.len() >= self.max_entries {
+        if written_cache_should_evict_1129_ir(self.entries.len() as u64, self.max_entries as u64) {
             self.entries.remove(0);
         }
         self.entries.push((key, written_params));
@@ -1150,14 +1202,18 @@ impl WrittenToolCallCache {
         fn_name: &str,
         canonical_args: &str,
     ) -> Option<&[(String, String)]> {
-        if self.entries.is_empty() || call_id.is_empty() || fn_name.is_empty() {
+        if !written_cache_triple_valid_1129_ir(
+            self.entries.len() as u64,
+            call_id.len() as u64,
+            fn_name.len() as u64,
+        ) {
             return None;
         }
         if let Some(pos) = self.entries.iter().rposition(|(k, _)| {
             k.call_id == call_id && k.fn_name == fn_name && k.canonical_args == canonical_args
         }) {
             let last = self.entries.len() - 1;
-            if pos != last {
+            if serving_idx_in_bounds_1129_ir(pos as u64, last as u64) {
                 let entry = self.entries.remove(pos);
                 self.entries.push(entry);
             }
@@ -1172,12 +1228,16 @@ impl WrittenToolCallCache {
     /// Skips malformed recovered calls (`recovered_malformed == true`) and leaves unmatched calls
     /// fail-closed with canonical JSON rendering.
     pub fn apply_to_tool_calls(&mut self, calls: &mut [ChatToolCall]) -> usize {
-        if self.entries.is_empty() {
+        if !serving_len_non_empty_1129_ir(self.entries.len() as u64) {
             return 0;
         }
         let mut applied = 0usize;
         for tc in calls.iter_mut() {
-            if tc.recovered_malformed || tc.id.is_empty() || tc.parsed_params.is_empty() {
+            if !written_cache_tc_eligible_1129_ir(
+                tc.recovered_malformed,
+                tc.id.len() as u64,
+                tc.parsed_params.len() as u64,
+            ) {
                 continue;
             }
             let canon = canonicalize_tool_call_args(&tc.parsed_params);
@@ -1191,7 +1251,7 @@ impl WrittenToolCallCache {
 
     /// Attach exact-match written parameter overrides across all turns of a `ChatToolCall` matrix.
     pub fn apply_to_tool_calls_matrix(&mut self, matrix: &mut [Vec<ChatToolCall>]) -> usize {
-        if self.entries.is_empty() {
+        if !serving_len_non_empty_1129_ir(self.entries.len() as u64) {
             return 0;
         }
         let mut applied = 0usize;
@@ -1265,7 +1325,7 @@ fn strip_qwen4_tool_call_xml(text: &str) -> String {
 /// Canonicalize a slice of `(fn_name, canonical_args)` pairs independently of `tool_call.id`
 /// and JSON argument key ordering (`#1130`).
 fn canonical_sorted_tool_calls_sig(pairs: &[(String, String)]) -> String {
-    if pairs.is_empty() {
+    if !serving_len_non_empty_1129_ir(pairs.len() as u64) {
         return String::new();
     }
     let mut norm: Vec<(&str, &str)> = pairs
@@ -1275,7 +1335,7 @@ fn canonical_sorted_tool_calls_sig(pairs: &[(String, String)]) -> String {
     norm.sort_unstable();
     let mut buf = String::new();
     for (i, (n, a)) in norm.into_iter().enumerate() {
-        if i > 0 {
+        if serving_len_non_empty_1129_ir(i as u64) {
             buf.push('\x1e');
         }
         buf.push_str(n);
@@ -1417,7 +1477,7 @@ impl ReasoningHistoryCache {
         if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
             self.entries.remove(pos);
         }
-        if self.entries.len() >= self.max_entries {
+        if written_cache_should_evict_1129_ir(self.entries.len() as u64, self.max_entries as u64) {
             self.entries.remove(0);
         }
         self.entries.push((key, trimmed.to_string()));
@@ -1450,7 +1510,10 @@ impl ReasoningHistoryCache {
         req: &mut GenerationRequest,
         opt_out: &ReasoningOptOutFlags,
     ) -> usize {
-        if self.entries.is_empty() || req.messages.is_empty() {
+        if !reasoning_cache_apply_eligible_1129_ir(
+            self.entries.len() as u64,
+            req.messages.len() as u64,
+        ) {
             return 0;
         }
         let thinking_disabled = req.thinking_disabled();
@@ -1483,13 +1546,16 @@ impl ReasoningHistoryCache {
                 let key = Self::compute_key(&prev_sig, content, tc);
                 if let Some(pos) = self.entries.iter().rposition(|(k, _)| *k == key) {
                     let last = self.entries.len() - 1;
-                    if pos != last {
+                    if serving_idx_in_bounds_1129_ir(pos as u64, last as u64) {
                         let entry = self.entries.remove(pos);
                         self.entries.push(entry);
                     }
                     let restored = self.entries[last].1.clone();
                     self.hits += 1;
-                    if req.message_reasoning.len() < req.messages.len() {
+                    if serving_idx_in_bounds_1129_ir(
+                        req.message_reasoning.len() as u64,
+                        req.messages.len() as u64,
+                    ) {
                         req.message_reasoning
                             .resize(req.messages.len(), String::new());
                     }
@@ -1548,6 +1614,29 @@ pub struct GenerationRequest {
 }
 
 impl GenerationRequest {
+    /// Pre-stream context-length admission check backed by Lean 4
+    /// `request_exceeds_context_budget_1129_ir` (`#654` / `#1129`).
+    /// Returns `Err(PreStreamError::context_length_exceeded(..))` BEFORE HTTP 200 SSE headers
+    /// whenever `prompt_tokens + self.max_tokens > max_ctx` (including overflow saturation).
+    pub fn validate_context_budget(
+        &self,
+        prompt_tokens: usize,
+        max_ctx: usize,
+    ) -> Result<(), PreStreamError> {
+        if request_exceeds_context_budget_1129_ir(
+            prompt_tokens as u64,
+            self.max_tokens as u64,
+            max_ctx as u64,
+        ) {
+            return Err(PreStreamError::context_length_exceeded(
+                prompt_tokens,
+                self.max_tokens,
+                max_ctx,
+            ));
+        }
+        Ok(())
+    }
+
     /// Returns `true` when the request explicitly disabled thinking (`enable_thinking: false`
     /// or `reasoning_effort: "none" | "off" | "false" | "0" | "0.0"`), activating `#450` / `#497`
     /// thinking-opener token-ID suppression.
@@ -1560,7 +1649,7 @@ impl GenerationRequest {
     /// Returns structured chat turns preserving assistant `tool_calls` (`#802`) and optional
     /// historical `reasoning_content` (`#1032`).
     pub fn structured_turns(&self) -> Vec<ChatTurnRef<'_>> {
-        if self.messages.is_empty() {
+        if !serving_len_non_empty_1129_ir(self.messages.len() as u64) {
             return vec![ChatTurnRef {
                 role: "user",
                 content: self.prompt.as_str(),
@@ -1835,17 +1924,18 @@ where
     stage.enter(GlueStage::LoopSchedule);
 
     // Optional stateful logit masks wired through canonical `LogitMaskPipeline` (#478).
-    let mut tool_enforcer = if req.tool_choice.is_some() || req.thinking_disabled() {
-        Some(ToolChoiceEnforcer::new(
-            req.tool_choice.clone(),
-            Vec::new(),
-            req.thinking_disabled(),
-            None,
-            Vec::new(),
-        ))
-    } else {
-        None
-    };
+    let mut tool_enforcer =
+        if slot_logit_mask_active_1129_ir(req.tool_choice.is_some(), req.thinking_disabled()) {
+            Some(ToolChoiceEnforcer::new(
+                req.tool_choice.clone(),
+                Vec::new(),
+                req.thinking_disabled(),
+                None,
+                Vec::new(),
+            ))
+        } else {
+            None
+        };
     let mut compiled_grammar = match &req.response_format {
         Some(crate::grammar::ResponseFormat::JsonSchema { schema, .. }) => {
             let vocab_bytes: Vec<Vec<u8>> =
@@ -1903,7 +1993,10 @@ where
 
     let mut cur_hidden = last_hidden;
     for step_idx in 0..max_new {
-        let (tok_id, logit_bits) = if tool_enforcer.is_some() || compiled_grammar.is_some() {
+        let (tok_id, logit_bits) = if slot_logit_mask_active_1129_ir(
+            tool_enforcer.is_some(),
+            compiled_grammar.is_some(),
+        ) {
             let mut logits = project_vocab_logits(&cur_hidden);
             let mut pipe = LogitMaskPipeline {
                 tool_enforcer: tool_enforcer.as_ref(),
@@ -1932,7 +2025,7 @@ where
             tok_id,
         );
         step_logit_bits.push(logit_bits);
-        if tok_id == EOS_TOKEN_ID {
+        if slot_decode_is_eos_1129_ir(tok_id as u64, EOS_TOKEN_ID as u64) {
             finish_reason = FinishReason::Stop;
             break;
         }
@@ -1941,7 +2034,7 @@ where
         text.push_str(piece);
         on_token(tok_id, piece);
 
-        if step_idx + 1 < max_new {
+        if slot_decode_has_next_step_1129_ir(step_idx as u64, max_new as u64) {
             let next_in = embed_token(tok_id as u32 + 1000, prompt_tokens.len() + step_idx);
             let mut blended = vec![0.0f32; ENGINE_HIDDEN_DIM];
             for d in 0..ENGINE_HIDDEN_DIM {
@@ -2351,14 +2444,16 @@ fn parse_message_tool_calls(msg_obj: &str) -> Result<Vec<ChatToolCall>, &'static
         .ok_or("malformed `tool_calls` array in message")?;
     let mut cursor = 1usize;
     let mut calls = Vec::new();
-    while cursor < arr_slice.len() {
+    while serving_idx_in_bounds_1129_ir(cursor as u64, arr_slice.len() as u64) {
         let rem = &arr_slice[cursor..];
         let trimmed = rem.trim_start();
         cursor += rem.len() - trimmed.len();
-        if cursor >= arr_slice.len() || arr_slice.as_bytes()[cursor] == b']' {
+        if !serving_idx_in_bounds_1129_ir(cursor as u64, arr_slice.len() as u64)
+            || json_byte_eq_1129_ir(arr_slice.as_bytes()[cursor] as u64, b']' as u64)
+        {
             break;
         }
-        if arr_slice.as_bytes()[cursor] == b'{' {
+        if json_byte_eq_1129_ir(arr_slice.as_bytes()[cursor] as u64, b'{' as u64) {
             let tc_obj = extract_balanced_json_object(arr_slice, cursor)
                 .ok_or("malformed object inside `tool_calls`")?;
             let id = extract_top_level_json_string(tc_obj, "id").unwrap_or_default();
@@ -2371,20 +2466,21 @@ fn parse_message_tool_calls(msg_obj: &str) -> Result<Vec<ChatToolCall>, &'static
             let name = extract_top_level_json_string(fn_obj, "name")
                 .ok_or("missing `function.name` in `tool_calls` entry")?;
             let trimmed_name = name.trim();
-            if trimmed_name.is_empty() {
+            if !serving_len_non_empty_1129_ir(trimmed_name.len() as u64) {
                 return Err("empty `function.name` in `tool_calls` entry");
             }
             let raw_args =
                 if let Some(arg_start) = find_top_level_json_key_value_start(fn_obj, "arguments") {
                     let arg_rest = fn_obj[arg_start..].trim_start();
+                    let arg_b0 = arg_rest.as_bytes().first().copied().unwrap_or(0) as u64;
                     if arg_rest.starts_with("null") {
                         String::new()
-                    } else if arg_rest.starts_with('"') {
+                    } else if json_byte_eq_1129_ir(arg_b0, b'"' as u64) {
                         let q_idx = fn_obj.len() - arg_rest.len();
                         let (s, _) = parse_json_quoted_at(fn_obj, q_idx)
                             .ok_or("malformed string in `tool_calls.function.arguments`")?;
                         s
-                    } else if arg_rest.starts_with('{') {
+                    } else if json_byte_eq_1129_ir(arg_b0, b'{' as u64) {
                         let o_idx = fn_obj.len() - arg_rest.len();
                         extract_balanced_json_object(fn_obj, o_idx)
                             .ok_or("malformed object in `tool_calls.function.arguments`")?
@@ -2398,16 +2494,18 @@ fn parse_message_tool_calls(msg_obj: &str) -> Result<Vec<ChatToolCall>, &'static
                     String::new()
                 };
             let trimmed_args = raw_args.trim();
-            let (parsed_params, recovered_malformed) = if trimmed_args.is_empty() {
-                (Vec::new(), false)
-            } else if trimmed_args.starts_with('{') {
-                match parse_json_object_kv_pairs(trimmed_args) {
-                    Ok(pairs) => (pairs, false),
-                    Err(()) => (vec![("_raw".to_string(), trimmed_args.to_string())], true),
-                }
-            } else {
-                return Err("`tool_calls.function.arguments` must be a JSON object");
-            };
+            let trimmed_args_b0 = trimmed_args.as_bytes().first().copied().unwrap_or(0) as u64;
+            let (parsed_params, recovered_malformed) =
+                if !serving_len_non_empty_1129_ir(trimmed_args.len() as u64) {
+                    (Vec::new(), false)
+                } else if json_byte_eq_1129_ir(trimmed_args_b0, b'{' as u64) {
+                    match parse_json_object_kv_pairs(trimmed_args) {
+                        Ok(pairs) => (pairs, false),
+                        Err(()) => (vec![("_raw".to_string(), trimmed_args.to_string())], true),
+                    }
+                } else {
+                    return Err("`tool_calls.function.arguments` must be a JSON object");
+                };
             calls.push(ChatToolCall {
                 id,
                 name: trimmed_name.to_string(),
@@ -2427,7 +2525,9 @@ fn parse_message_tool_calls(msg_obj: &str) -> Result<Vec<ChatToolCall>, &'static
 /// Extract a balanced `{ ... }` JSON object slice starting at `start` (respecting quoted strings).
 fn extract_balanced_json_object(s: &str, start: usize) -> Option<&str> {
     let bytes = s.as_bytes();
-    if bytes.get(start) != Some(&b'{') {
+    if !serving_idx_in_bounds_1129_ir(start as u64, bytes.len() as u64)
+        || !json_byte_eq_1129_ir(bytes[start] as u64, b'{' as u64)
+    {
         return None;
     }
     let mut depth = 0usize;
@@ -2469,7 +2569,8 @@ pub fn parse_tool_choice_field(body: &str) -> Result<Option<ToolChoice>, &'stati
     if rest.starts_with("null") {
         return Ok(None);
     }
-    if rest.starts_with('"') {
+    let rest_b0 = rest.as_bytes().first().copied().unwrap_or(0) as u64;
+    if json_byte_eq_1129_ir(rest_b0, b'"' as u64) {
         let q_idx = body.len() - rest.len();
         let Some((s, _)) = parse_json_quoted_at(body, q_idx) else {
             return Err("malformed string in `tool_choice`");
@@ -2481,7 +2582,7 @@ pub fn parse_tool_choice_field(body: &str) -> Result<Option<ToolChoice>, &'stati
             _ => Err("invalid `tool_choice` string (expected \"none\", \"auto\", or \"required\")"),
         };
     }
-    if rest.starts_with('{') {
+    if json_byte_eq_1129_ir(rest_b0, b'{' as u64) {
         let obj_start = body.len() - rest.len();
         let Some(obj) = extract_balanced_json_object(body, obj_start) else {
             return Err("unterminated object in `tool_choice`");
@@ -2500,7 +2601,7 @@ pub fn parse_tool_choice_field(body: &str) -> Result<Option<ToolChoice>, &'stati
         let name = extract_top_level_json_string(fn_obj, "name")
             .ok_or("missing `tool_choice.function.name`")?;
         let trimmed = name.trim();
-        if trimmed.is_empty() {
+        if !serving_len_non_empty_1129_ir(trimmed.len() as u64) {
             return Err("empty `tool_choice.function.name`");
         }
         return Ok(Some(ToolChoice::NamedFunction(trimmed.to_string())));
@@ -2516,7 +2617,7 @@ where
 {
     let mut seen: Vec<&'a str> = Vec::new();
     for id in ids {
-        if id.is_empty() || seen.contains(&id) {
+        if !serving_len_non_empty_1129_ir(id.len() as u64) || seen.contains(&id) {
             return false;
         }
         seen.push(id);
@@ -2531,42 +2632,43 @@ fn align_parallel_tool_results_with_parts(
     mut parts: Option<&mut [String]>,
 ) -> usize {
     let n = messages.len();
-    if message_tool_calls.len() != n || message_tool_call_ids.len() != n {
+    let has_parts = parts.is_some();
+    let parts_len = parts.as_ref().map_or(0, |p| p.len());
+    if !parallel_tool_vecs_aligned_1129_ir(
+        n as u64,
+        message_tool_calls.len() as u64,
+        message_tool_call_ids.len() as u64,
+        has_parts,
+        parts_len as u64,
+    ) {
         return 0;
-    }
-    if let Some(ref p) = parts {
-        if p.len() != n {
-            return 0;
-        }
     }
 
     let mut aligned_groups = 0usize;
     let mut i = 0usize;
-    while i < n {
+    while serving_idx_in_bounds_1129_ir(i as u64, n as u64) {
         let is_assistant = messages[i].0.trim().eq_ignore_ascii_case("assistant");
         let declared = &message_tool_calls[i];
-        if !is_assistant || declared.len() < 2 {
+        if !parallel_tool_is_candidate_assistant_1129_ir(is_assistant, declared.len() as u64) {
             i += 1;
             continue;
         }
 
         let run_start = i + 1;
         let mut run_end = run_start;
-        while run_end < n && messages[run_end].0.trim().eq_ignore_ascii_case("tool") {
+        while serving_idx_in_bounds_1129_ir(run_end as u64, n as u64)
+            && messages[run_end].0.trim().eq_ignore_ascii_case("tool")
+        {
             run_end += 1;
         }
         let run_len = run_end - run_start;
-        if run_len != declared.len() {
+        if !parallel_tool_run_matches_declared_1129_ir(run_len as u64, declared.len() as u64) {
             i = run_end;
             continue;
         }
 
         let declared_ids: Vec<&str> = declared.iter().map(|tc| tc.id.as_str()).collect();
-        if !all_non_empty_distinct_930(declared_ids.iter().copied()) {
-            i = run_end;
-            continue;
-        }
-
+        let declared_distinct = all_non_empty_distinct_930(declared_ids.iter().copied());
         let mut resp_ids: Vec<&str> = Vec::with_capacity(run_len);
         let mut all_present = true;
         for id_opt in &message_tool_call_ids[run_start..run_end] {
@@ -2578,23 +2680,26 @@ fn align_parallel_tool_results_with_parts(
                 }
             }
         }
-        if !all_present || !all_non_empty_distinct_930(resp_ids.iter().copied()) {
-            i = run_end;
-            continue;
-        }
-
+        let resp_distinct = all_present && all_non_empty_distinct_930(resp_ids.iter().copied());
         let mut perm: Vec<usize> = Vec::with_capacity(run_len);
-        let mut bijective = true;
-        for &decl_id in &declared_ids {
-            match resp_ids.iter().position(|&rid| rid == decl_id) {
-                Some(pos) => perm.push(pos),
-                None => {
-                    bijective = false;
-                    break;
+        let mut bijective = declared_distinct && resp_distinct;
+        if bijective {
+            for &decl_id in &declared_ids {
+                match resp_ids.iter().position(|&rid| rid == decl_id) {
+                    Some(pos) => perm.push(pos),
+                    None => {
+                        bijective = false;
+                        break;
+                    }
                 }
             }
         }
-        if !bijective {
+        if !parallel_tool_group_bijective_1129_ir(
+            all_present,
+            declared_distinct,
+            resp_distinct,
+            bijective,
+        ) {
             i = run_end;
             continue;
         }
@@ -2654,16 +2759,20 @@ pub fn parse_openai_generation_request(
         .unwrap_or(SERVE_DEFAULT_MAX_NEW_TOKENS);
     let stream = extract_json_bool(body, "stream").unwrap_or(false);
     let enable_thinking = extract_json_bool(body, "enable_thinking");
-    let reasoning_effort = match enable_thinking {
-        Some(false) => Some("none".to_string()),
-        _ => extract_json_string(body, "reasoning_effort"),
+    let reasoning_effort = if enable_thinking_forces_none_1129_ir(
+        enable_thinking.is_some(),
+        enable_thinking.unwrap_or(true),
+    ) {
+        Some("none".to_string())
+    } else {
+        extract_json_string(body, "reasoning_effort")
     };
     let (include_usage, continuous_usage_stats) =
         if let Some(so_pos) = find_json_key_value_start(body, "stream_options") {
             let so_slice = &body[so_pos..];
             let inc = extract_json_bool(so_slice, "include_usage").unwrap_or(false);
             let cont = extract_json_bool(so_slice, "continuous_usage_stats").unwrap_or(false);
-            (inc || cont, cont)
+            (stream_include_usage_effective_1129_ir(inc, cont), cont)
         } else {
             (false, false)
         };
@@ -2730,19 +2839,19 @@ pub fn parse_openai_generation_request(
     let mut any_tool_calls = false;
     let mut any_tool_call_ids = false;
     let mut any_reasoning = false;
-    while cursor < msgs_slice.len() {
+    while serving_idx_in_bounds_1129_ir(cursor as u64, msgs_slice.len() as u64) {
         let rest = &msgs_slice[cursor..];
         let trimmed = rest.trim_start();
         let ws = rest.len() - trimmed.len();
         cursor += ws;
-        if cursor >= msgs_slice.len() {
+        if !serving_idx_in_bounds_1129_ir(cursor as u64, msgs_slice.len() as u64) {
             break;
         }
         let b0 = msgs_slice.as_bytes()[cursor];
-        if b0 == b']' {
+        if json_byte_eq_1129_ir(b0 as u64, b']' as u64) {
             break;
         }
-        if b0 == b'{' {
+        if json_byte_eq_1129_ir(b0 as u64, b'{' as u64) {
             if let Some(obj) = extract_balanced_json_object(msgs_slice, cursor) {
                 let role = extract_top_level_json_string(obj, "role")
                     .unwrap_or_else(|| "user".to_string());
@@ -2755,12 +2864,16 @@ pub fn parse_openai_generation_request(
                 } else {
                     None
                 };
-                if content_opt.is_some() || !tool_calls.is_empty() || reasoning_opt.is_some() {
+                if msg_has_usable_payload_1129_ir(
+                    content_opt.is_some(),
+                    !tool_calls.is_empty(),
+                    reasoning_opt.is_some(),
+                ) {
                     let content = content_opt.unwrap_or_default();
                     let reasoning = reasoning_opt.unwrap_or_default();
-                    if !content.is_empty() {
+                    if serving_len_non_empty_1129_ir(content.len() as u64) {
                         parts.push(content.clone());
-                    } else if !tool_calls.is_empty() {
+                    } else if serving_len_non_empty_1129_ir(tool_calls.len() as u64) {
                         let summary = tool_calls
                             .iter()
                             .map(|tc| format!("{}({})", tc.name, tc.arguments))
@@ -2770,13 +2883,13 @@ pub fn parse_openai_generation_request(
                     } else {
                         parts.push(String::new());
                     }
-                    if !tool_calls.is_empty() {
+                    if serving_len_non_empty_1129_ir(tool_calls.len() as u64) {
                         any_tool_calls = true;
                     }
                     if tool_call_id.is_some() {
                         any_tool_call_ids = true;
                     }
-                    if !reasoning.trim().is_empty() {
+                    if serving_len_non_empty_1129_ir(reasoning.trim().len() as u64) {
                         any_reasoning = true;
                     }
                     messages.push((role, content));
@@ -2791,10 +2904,10 @@ pub fn parse_openai_generation_request(
         cursor += 1;
     }
 
-    if messages.is_empty() {
+    if !serving_len_non_empty_1129_ir(messages.len() as u64) {
         return Err("no string `content` or `tool_calls` entries found in `messages`");
     }
-    if any_tool_calls && any_tool_call_ids {
+    if should_run_parallel_tool_align_1129_ir(any_tool_calls, any_tool_call_ids) {
         align_parallel_tool_results_with_parts(
             &mut messages,
             &mut message_tool_calls,
@@ -2802,13 +2915,13 @@ pub fn parse_openai_generation_request(
             Some(&mut parts),
         );
     }
-    if !any_tool_calls {
+    if !serving_len_non_empty_1129_ir(u64::from(any_tool_calls)) {
         message_tool_calls.clear();
     }
-    if !any_tool_call_ids {
+    if !serving_len_non_empty_1129_ir(u64::from(any_tool_call_ids)) {
         message_tool_call_ids.clear();
     }
-    if !any_reasoning {
+    if !serving_len_non_empty_1129_ir(u64::from(any_reasoning)) {
         message_reasoning.clear();
     }
 

@@ -9,6 +9,24 @@
 //! 5. `SpecVerify`: `Standard` / `SelfLoop` / `Cascade2D` (`#457`) + `ReplaySSM` (`#449`)
 //! 6. `LogitMask`: `enable_thinking: false` (`#450`) -> `tool_choice` (`#447`) -> `Grammar` (`#454`)
 
+use crate::generated_low_ir::{
+    glue_stage_can_enter_1129_ir, script_classify_codepoint_1129_ir,
+    script_guard_can_observe_hit_1129_ir, script_guard_fence_closes_1129_ir,
+    script_guard_inline_reset_newline_1129_ir, script_guard_is_fence_char_1129_ir,
+    script_guard_is_fence_run_1129_ir, script_guard_is_inline_toggle_1129_ir,
+    script_guard_mask_active_1129_ir, script_guard_should_commit_run_1129_ir,
+    script_guard_within_unlock_window_1129_ir, script_is_bmp_han_1129_ir,
+    script_is_ext_han_1129_ir, script_is_foreign_blocked_ja_1129_ir,
+    script_is_joyo_ext_han_1129_ir, think_close_is_quoted_literal_1129_ir,
+    think_close_needs_lookahead_1129_ir, think_finish_closes_tag_1129_ir,
+    think_has_full_close_len_1129_ir, think_has_pending_bytes_1129_ir,
+    think_has_trailing_visible_1129_ir, think_is_quote_delim_1129_ir,
+    think_prefix_keep_bound_1129_ir, think_quote_parity_next_1129_ir,
+    think_route_to_reasoning_1129_ir, think_single_quote_opens_1129_ir,
+};
+use crate::generated_spec::{
+    GLUE_STAGE_COUNT_SSOT, SCRIPT_GUARD_UNLOCK_WINDOW_TOKENS_SSOT, SCRIPT_KIND_COUNT_SSOT,
+};
 use crate::grammar::{AllowBitset, CompiledGrammar};
 use crate::serving::ToolChoiceEnforcer;
 
@@ -38,7 +56,7 @@ impl GlueStage {
 }
 
 /// Canonical stage order array (single source of truth for glue ordering).
-pub const CANONICAL_GLUE_STAGES: [GlueStage; 6] = [
+pub const CANONICAL_GLUE_STAGES: [GlueStage; GLUE_STAGE_COUNT_SSOT] = [
     GlueStage::RequestParse,
     GlueStage::PrefixRestore,
     GlueStage::VramAdmission,
@@ -69,15 +87,15 @@ impl GlueStageCursor {
         CANONICAL_GLUE_STAGES[self.idx]
     }
 
-    /// Advance cursor to `stage`, asserting monotonic canonical ordering.
+    /// Advance cursor to `stage`, asserting Lean-verified monotonic canonical ordering (`#1129`).
     #[inline]
     pub fn enter(&mut self, stage: GlueStage) {
         let target = CANONICAL_GLUE_STAGES
             .iter()
             .position(|&s| s == stage)
             .expect("valid GlueStage");
-        debug_assert!(
-            target >= self.idx,
+        assert!(
+            glue_stage_can_enter_1129_ir(self.idx as u64, target as u64),
             "GlueStage ordering violation: {:?} -> {:?}",
             CANONICAL_GLUE_STAGES[self.idx],
             stage
@@ -88,6 +106,25 @@ impl GlueStageCursor {
             self._nvtx_guard = None;
             self._nvtx_guard = Some(crate::nvtx::push_static(stage.nvtx_label()));
         }
+    }
+
+    /// Fallible checked stage transition backed by Lean 4 `glue_stage_can_enter_1129_ir` (`#1129`).
+    #[inline]
+    pub fn try_enter(&mut self, stage: GlueStage) -> Result<(), &'static str> {
+        let target = CANONICAL_GLUE_STAGES
+            .iter()
+            .position(|&s| s == stage)
+            .ok_or("invalid GlueStage")?;
+        if !glue_stage_can_enter_1129_ir(self.idx as u64, target as u64) {
+            return Err("GlueStage ordering violation");
+        }
+        self.idx = target;
+        #[cfg(feature = "nvtx")]
+        {
+            self._nvtx_guard = None;
+            self._nvtx_guard = Some(crate::nvtx::push_static(stage.nvtx_label()));
+        }
+        Ok(())
     }
 }
 
@@ -143,13 +180,13 @@ const THINK_CLOSE_TAG: &[u8] = b"</think>";
 
 #[inline]
 fn is_quote_delim(b: u8) -> bool {
-    matches!(b, b'"' | b'\'' | b'`')
+    think_is_quote_delim_1129_ir(b as u64)
 }
 
 /// Returns the length (`0..=7`) of the longest suffix of `buf` that is a proper prefix
 /// of `</think>` (ASCII case-insensitive).
 fn longest_think_close_prefix_suffix(buf: &[u8]) -> usize {
-    let max_k = buf.len().min(THINK_CLOSE_TAG.len() - 1);
+    let max_k = think_prefix_keep_bound_1129_ir(buf.len() as u64) as usize;
     for k in (1..=max_k).rev() {
         if buf[buf.len() - k..].eq_ignore_ascii_case(&THINK_CLOSE_TAG[..k]) {
             return k;
@@ -159,7 +196,7 @@ fn longest_think_close_prefix_suffix(buf: &[u8]) -> usize {
 }
 
 fn find_think_close_ascii_ci(buf: &[u8]) -> Option<usize> {
-    if buf.len() < THINK_CLOSE_TAG.len() {
+    if !think_has_full_close_len_1129_ir(buf.len() as u64) {
         return None;
     }
     buf.windows(THINK_CLOSE_TAG.len())
@@ -200,11 +237,8 @@ impl ThinkTagStreamParser {
 
     fn update_quote_parity_prefix(&mut self, len: usize) {
         for &b in &self.pending[..len] {
-            if b == b'`' {
-                self.backtick_open = !self.backtick_open;
-            } else if b == b'"' {
-                self.dquote_open = !self.dquote_open;
-            }
+            self.backtick_open = think_quote_parity_next_1129_ir(self.backtick_open, b == b'`');
+            self.dquote_open = think_quote_parity_next_1129_ir(self.dquote_open, b == b'"');
         }
     }
 
@@ -213,31 +247,27 @@ impl ThinkTagStreamParser {
             b'`' => {
                 let mut open = self.backtick_open;
                 for &b in prefix {
-                    if b == b'`' {
-                        open = !open;
-                    }
+                    open = think_quote_parity_next_1129_ir(open, b == b'`');
                 }
                 open
             }
             b'"' => {
                 let mut open = self.dquote_open;
                 for &b in prefix {
-                    if b == b'"' {
-                        open = !open;
-                    }
+                    open = think_quote_parity_next_1129_ir(open, b == b'"');
                 }
                 open
             }
             // Single quote `'` may be an apostrophe; treat it as an opening quote unless
             // immediately preceded by an alphanumeric/closer character.
             b'\'' => {
-                if prefix.len() >= 2 {
+                let has_before = prefix.len() >= 2;
+                let before_alnum_or_closer = has_before && {
                     let before_q = prefix[prefix.len() - 2];
-                    !(before_q.is_ascii_alphanumeric()
-                        || matches!(before_q, b')' | b']' | b'}' | b';'))
-                } else {
-                    true
-                }
+                    before_q.is_ascii_alphanumeric()
+                        || matches!(before_q, b')' | b']' | b'}' | b';')
+                };
+                think_single_quote_opens_1129_ir(has_before, before_alnum_or_closer)
             }
             _ => false,
         }
@@ -260,7 +290,7 @@ impl ThinkTagStreamParser {
 
     /// Handle an explicit special `</think>` token ID.
     pub fn push_think_close_token(&mut self, reasoning_out: &mut Vec<u8>) {
-        if !self.pending.is_empty() {
+        if think_has_pending_bytes_1129_ir(self.pending.len() as u64) {
             self.last_reasoning_byte = self.pending.last().copied();
             reasoning_out.extend_from_slice(&self.pending);
             self.pending.clear();
@@ -279,7 +309,7 @@ impl ThinkTagStreamParser {
         let v0 = visible_out.len();
         let mut closed_thinking = false;
 
-        if !self.in_thinking {
+        if !think_route_to_reasoning_1129_ir(self.in_thinking) {
             visible_out.extend_from_slice(bytes);
             return ThinkPushOutcome {
                 emitted_reasoning: 0,
@@ -291,7 +321,7 @@ impl ThinkTagStreamParser {
         self.pending.extend_from_slice(bytes);
         loop {
             if let Some(pos) = find_think_close_ascii_ci(&self.pending) {
-                let prev_byte = if pos > 0 {
+                let prev_byte = if think_has_pending_bytes_1129_ir(pos as u64) {
                     Some(self.pending[pos - 1])
                 } else {
                     self.last_reasoning_byte
@@ -302,37 +332,41 @@ impl ThinkTagStreamParser {
                     // as a quoted literal if `q` BEFORE `</think>` actually OPENED a quote/backtick
                     // span (odd parity). For `` `code`</think>`answer` ``, the backtick before
                     // `</think>` CLOSED `` `code` `` (even parity), so `</think>` is a genuine close!
-                    if self.is_inside_open_quote_at(&self.pending[..pos], q) {
-                        if after == self.pending.len() {
-                            // Wait 1 byte to distinguish quoted literal `"</think>"` from a real close.
-                            if pos > 0 {
-                                self.last_reasoning_byte = Some(self.pending[pos - 1]);
-                                self.update_quote_parity_prefix(pos);
-                                reasoning_out.extend_from_slice(&self.pending[..pos]);
-                                self.pending.drain(..pos);
-                            }
-                            break;
+                    let inside_open = self.is_inside_open_quote_at(&self.pending[..pos], q);
+                    if think_close_needs_lookahead_1129_ir(inside_open, after == self.pending.len())
+                    {
+                        // Wait 1 byte to distinguish quoted literal `"</think>"` from a real close.
+                        if think_has_pending_bytes_1129_ir(pos as u64) {
+                            self.last_reasoning_byte = Some(self.pending[pos - 1]);
+                            self.update_quote_parity_prefix(pos);
+                            reasoning_out.extend_from_slice(&self.pending[..pos]);
+                            self.pending.drain(..pos);
                         }
-                        if self.pending[after] == q {
-                            // Quoted literal `"</think>"` / `'</think>'` / `` `</think>` `` inside reasoning.
-                            let end = after + 1;
-                            self.last_reasoning_byte = Some(self.pending[end - 1]);
-                            self.update_quote_parity_prefix(end);
-                            reasoning_out.extend_from_slice(&self.pending[..end]);
-                            self.pending.drain(..end);
-                            continue;
-                        }
+                        break;
+                    }
+                    if think_close_is_quoted_literal_1129_ir(
+                        inside_open,
+                        after < self.pending.len(),
+                        after < self.pending.len() && self.pending[after] == q,
+                    ) {
+                        // Quoted literal `"</think>"` / `'</think>'` / `` `</think>` `` inside reasoning.
+                        let end = after + 1;
+                        self.last_reasoning_byte = Some(self.pending[end - 1]);
+                        self.update_quote_parity_prefix(end);
+                        reasoning_out.extend_from_slice(&self.pending[..end]);
+                        self.pending.drain(..end);
+                        continue;
                     }
                 }
                 // Genuine closing `</think>` tag (including sticky suffixes like ```` ```python ```` or `"answer"`).
-                if pos > 0 {
+                if think_has_pending_bytes_1129_ir(pos as u64) {
                     self.last_reasoning_byte = Some(self.pending[pos - 1]);
                     self.update_quote_parity_prefix(pos);
                     reasoning_out.extend_from_slice(&self.pending[..pos]);
                 }
                 self.in_thinking = false;
                 closed_thinking = true;
-                if after < self.pending.len() {
+                if think_has_trailing_visible_1129_ir(after as u64, self.pending.len() as u64) {
                     visible_out.extend_from_slice(&self.pending[after..]);
                 }
                 self.pending.clear();
@@ -341,7 +375,7 @@ impl ThinkTagStreamParser {
 
             let keep = longest_think_close_prefix_suffix(&self.pending);
             let emit_len = self.pending.len() - keep;
-            if emit_len > 0 {
+            if think_has_pending_bytes_1129_ir(emit_len as u64) {
                 self.last_reasoning_byte = Some(self.pending[emit_len - 1]);
                 self.update_quote_parity_prefix(emit_len);
                 reasoning_out.extend_from_slice(&self.pending[..emit_len]);
@@ -359,7 +393,10 @@ impl ThinkTagStreamParser {
 
     /// Flush any held partial-tag bytes at end-of-generation (zero dropped bytes).
     pub fn finish(&mut self, reasoning_out: &mut Vec<u8>, visible_out: &mut Vec<u8>) {
-        if self.in_thinking && self.pending.eq_ignore_ascii_case(THINK_CLOSE_TAG) {
+        if think_finish_closes_tag_1129_ir(
+            self.in_thinking,
+            self.pending.eq_ignore_ascii_case(THINK_CLOSE_TAG),
+        ) {
             self.in_thinking = false;
             self.pending.clear();
             return;
@@ -368,10 +405,10 @@ impl ThinkTagStreamParser {
     }
 
     fn flush_pending(&mut self, reasoning_out: &mut Vec<u8>, visible_out: &mut Vec<u8>) {
-        if self.pending.is_empty() {
+        if !think_has_pending_bytes_1129_ir(self.pending.len() as u64) {
             return;
         }
-        if self.in_thinking {
+        if think_route_to_reasoning_1129_ir(self.in_thinking) {
             self.last_reasoning_byte = self.pending.last().copied();
             reasoning_out.extend_from_slice(&self.pending);
         } else {
@@ -750,29 +787,19 @@ const JIS_JOYO_CJK_BITMAP: [u64; 328] = [
     0x0000000000000000,
 ];
 
-/// Returns `true` if `ch` is allowed in Japanese (`--script-filter ja`) prose.
+/// Returns `true` if `ch` is allowed in Japanese (`--script-filter ja`) prose (`#1129`).
 #[inline]
 pub fn is_allowed_japanese_char(ch: char) -> bool {
     let cp = ch as u32;
-    if (0x4E00..=0x9FFF).contains(&cp) {
+    if script_is_bmp_han_1129_ir(cp as u64) {
         let idx = (cp - 0x4E00) as usize;
         return ((JIS_JOYO_CJK_BITMAP[idx >> 6] >> (idx & 63)) & 1) != 0;
     }
-    if (0x3400..=0x4DBF).contains(&cp)
-        || (0xF900..=0xFAFF).contains(&cp)
-        || (0x20000..=0x2CEAF).contains(&cp)
-    {
-        return matches!(cp, 0x20B9F | 0x2123D); // 𠮟, 𡈽 (2010 Joyo)
+    if script_is_ext_han_1129_ir(cp as u64) {
+        return script_is_joyo_ext_han_1129_ir(cp as u64); // 𠮟, 𡈽 (2010 Joyo)
     }
     // Block non-Japanese foreign scripts (Hangul, Cyrillic, Arabic, Hebrew, Devanagari, Thai, etc.).
-    if (0x0400..=0x052F).contains(&cp) // Cyrillic
-        || (0x0590..=0x06FF).contains(&cp) // Hebrew / Arabic
-        || (0x0900..=0x0E7F).contains(&cp) // Indic / Thai
-        || (0x1100..=0x11FF).contains(&cp) // Hangul Jamo
-        || (0x3130..=0x318F).contains(&cp) // Hangul Compat Jamo
-        || (0xAC00..=0xD7AF).contains(&cp)
-    // Hangul Syllables
-    {
+    if script_is_foreign_blocked_ja_1129_ir(cp as u64) {
         return false;
     }
     true
@@ -789,7 +816,7 @@ pub fn contains_japanese_kana(text: &str) -> bool {
 /// Sliding-window size (in tokens) for `ScriptGuard` adaptive cross-script unlock (`#614`).
 /// If a disallowed script is requested twice within `16` tokens (even separated by ASCII,
 /// spaces, or punctuation), `ScriptGuard` permanently unlocks it for the remainder of the response.
-pub const SCRIPT_GUARD_UNLOCK_WINDOW_TOKENS: usize = 16;
+pub const SCRIPT_GUARD_UNLOCK_WINDOW_TOKENS: usize = SCRIPT_GUARD_UNLOCK_WINDOW_TOKENS_SSOT;
 
 /// Table-driven Unicode script classification for `ScriptGuard` (`#614`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -809,66 +836,26 @@ pub enum ScriptKind {
     Other = 11,
 }
 
-const SCRIPT_KIND_COUNT: usize = 12;
+const SCRIPT_KIND_COUNT: usize = SCRIPT_KIND_COUNT_SSOT;
 
-/// Classifies a Unicode scalar value into its canonical `ScriptKind` (`0` external deps).
-/// Punctuation, whitespace, digits, fullwidth symbols, and emoji classify as `ScriptKind::Neutral`.
+/// Classifies a Unicode scalar value into its canonical `ScriptKind` (`0` external deps,
+/// backed 1-to-1 by Lean 4 `script_classify_codepoint_1129_ir`, `#1129`).
 #[inline]
 pub fn classify_unicode_script(ch: char) -> ScriptKind {
-    let cp = ch as u32;
-    if ch.is_ascii_alphabetic()
-        || (0x00C0..=0x024F).contains(&cp)
-        || (0x1E00..=0x1EFF).contains(&cp)
-    {
-        return ScriptKind::Latin;
+    match script_classify_codepoint_1129_ir(ch as u32 as u64) {
+        0 => ScriptKind::Neutral,
+        1 => ScriptKind::Latin,
+        2 => ScriptKind::Kana,
+        3 => ScriptKind::Han,
+        4 => ScriptKind::Hangul,
+        5 => ScriptKind::Cyrillic,
+        6 => ScriptKind::Arabic,
+        7 => ScriptKind::Hebrew,
+        8 => ScriptKind::Greek,
+        9 => ScriptKind::Devanagari,
+        10 => ScriptKind::Thai,
+        _ => ScriptKind::Other,
     }
-    if (0x3040..=0x309F).contains(&cp)
-        || (0x30A0..=0x30FF).contains(&cp)
-        || (0xFF66..=0xFF9F).contains(&cp)
-    {
-        return ScriptKind::Kana;
-    }
-    if (0x4E00..=0x9FFF).contains(&cp)
-        || (0x3400..=0x4DBF).contains(&cp)
-        || (0xF900..=0xFAFF).contains(&cp)
-        || (0x20000..=0x2CEAF).contains(&cp)
-    {
-        return ScriptKind::Han;
-    }
-    if (0x1100..=0x11FF).contains(&cp)
-        || (0x3130..=0x318F).contains(&cp)
-        || (0xAC00..=0xD7AF).contains(&cp)
-    {
-        return ScriptKind::Hangul;
-    }
-    if (0x0400..=0x052F).contains(&cp) {
-        return ScriptKind::Cyrillic;
-    }
-    if (0x0600..=0x06FF).contains(&cp) || (0x0750..=0x077F).contains(&cp) {
-        return ScriptKind::Arabic;
-    }
-    if (0x0590..=0x05FF).contains(&cp) {
-        return ScriptKind::Hebrew;
-    }
-    if (0x0370..=0x03FF).contains(&cp) {
-        return ScriptKind::Greek;
-    }
-    if (0x0900..=0x097F).contains(&cp) {
-        return ScriptKind::Devanagari;
-    }
-    if (0x0E00..=0x0E7F).contains(&cp) {
-        return ScriptKind::Thai;
-    }
-    // ASCII digits/whitespace/punctuation, CJK punctuation, fullwidth forms, and emoji -> Neutral.
-    if cp <= 0x007F
-        || (0x2000..=0x27BF).contains(&cp)
-        || (0x3000..=0x303F).contains(&cp)
-        || (0xFF00..=0xFF65).contains(&cp)
-        || (0x1F000..=0x1FAFF).contains(&cp)
-    {
-        return ScriptKind::Neutral;
-    }
-    ScriptKind::Other
 }
 
 /// Deterministic `ScriptGuard` adaptive-unlock state machine (`Issue #585`, hardened `#614`).
@@ -922,10 +909,12 @@ impl ScriptGuardState {
     /// Returns `true` when filtering should be enforced on the next token's logits.
     #[inline]
     pub fn is_mask_active(&self) -> bool {
-        self.active_for_prompt
-            && !self.permanently_unlocked
-            && !self.in_fenced_code
-            && !self.in_inline_code
+        script_guard_mask_active_1129_ir(
+            self.active_for_prompt,
+            self.permanently_unlocked,
+            self.in_fenced_code,
+            self.in_inline_code,
+        )
     }
 
     #[inline]
@@ -948,7 +937,8 @@ impl ScriptGuardState {
     /// `SCRIPT_GUARD_UNLOCK_WINDOW_TOKENS` (`16`) tokens (even across neutral/ASCII tokens),
     /// permanently unlocks that script and returns `true`.
     pub fn observe_candidate_hit(&mut self, token_bytes: &[u8]) -> bool {
-        if !self.active_for_prompt || self.permanently_unlocked {
+        if !script_guard_can_observe_hit_1129_ir(self.active_for_prompt, self.permanently_unlocked)
+        {
             return false;
         }
         let Ok(s) = std::str::from_utf8(token_bytes) else {
@@ -962,7 +952,7 @@ impl ScriptGuardState {
             let kind = classify_unicode_script(ch);
             let idx = kind as usize;
             if let Some(prev) = self.last_hit_pos[idx] {
-                if self.pos.saturating_sub(prev) <= SCRIPT_GUARD_UNLOCK_WINDOW_TOKENS {
+                if script_guard_within_unlock_window_1129_ir(self.pos as u64, prev as u64) {
                     self.unlocked_scripts[idx] = true;
                     self.permanently_unlocked = true;
                     unlocked_now = true;
@@ -992,16 +982,21 @@ impl ScriptGuardState {
         let len = self.run_len;
         self.run_char = 0;
         self.run_len = 0;
-        if len >= 3 && (ch == b'`' || ch == b'~') {
+        if script_guard_is_fence_run_1129_ir(len as u64, ch as u64) {
             if !self.in_fenced_code {
                 self.in_fenced_code = true;
                 self.fence_char = ch;
                 self.in_inline_code = false;
-            } else if self.fence_char == ch {
+            } else if script_guard_fence_closes_1129_ir(
+                self.in_fenced_code,
+                self.fence_char as u64,
+                ch as u64,
+            ) {
                 self.in_fenced_code = false;
                 self.fence_char = 0;
             }
-        } else if ch == b'`' && !self.in_fenced_code && len % 2 == 1 {
+        } else if script_guard_is_inline_toggle_1129_ir(ch as u64, self.in_fenced_code, len as u64)
+        {
             self.in_inline_code = !self.in_inline_code;
         }
     }
@@ -1014,7 +1009,7 @@ impl ScriptGuardState {
         }
         let before = self.is_mask_active();
         for &b in bytes {
-            if b == b'`' || b == b'~' {
+            if script_guard_is_fence_char_1129_ir(b as u64) {
                 if self.run_char == b {
                     self.run_len += 1;
                 } else {
@@ -1024,18 +1019,18 @@ impl ScriptGuardState {
                 }
             } else {
                 self.flush_run();
-                if b == b'\n' && self.in_inline_code {
+                if script_guard_inline_reset_newline_1129_ir(b as u64, self.in_inline_code) {
                     // Unclosed inline backtick does not span across lines.
                     self.in_inline_code = false;
                 }
             }
         }
-        // Commit a 3+ fence immediately even if the token ended right after ` ``` `
-        // (e.g. ` ``` ` followed by `python\n` in the next token).
-        if self.run_len >= 3 {
-            self.flush_run();
-        } else if self.run_len == 1 && self.run_char == b'`' && !self.in_fenced_code {
-            // Single backtick token toggles inline code immediately when followed by code tokens.
+        // Commit a 3+ fence or single inline backtick immediately at token boundary (`#1129`).
+        if script_guard_should_commit_run_1129_ir(
+            self.run_len as u64,
+            self.run_char as u64,
+            self.in_fenced_code,
+        ) {
             self.flush_run();
         }
         self.is_mask_active() != before
@@ -1044,7 +1039,12 @@ impl ScriptGuardState {
     /// Apply `bitset` to `logits` in-place when active and locked; exact `0-ULP` identity when off/unlocked.
     #[inline]
     pub fn apply_to_logits(&self, logits: &mut [f32], bitset: &AllowBitset) {
-        if self.is_mask_active() {
+        if script_guard_mask_active_1129_ir(
+            self.active_for_prompt,
+            self.permanently_unlocked,
+            self.in_fenced_code,
+            self.in_inline_code,
+        ) {
             bitset.apply_to_logits(logits);
         }
     }
@@ -1457,5 +1457,113 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn red_green_1129_serving_bpe_pipeline_ssot_boundaries() {
+        use crate::generated_low_ir::{
+            glue_stage_can_enter_1129_ir, qwen4_is_control_token_1129_ir,
+            qwen_untrusted_token_allowed_1129_ir, request_exceeds_context_budget_1129_ir,
+            think_prefix_keep_bound_1129_ir,
+        };
+        use crate::qwen_bpe::{
+            encode_prompt_segments, is_qwen4_control_token, PrefixTokenCache, PromptSegment,
+            QWEN_TOK_ENDOFTEXT, QWEN_TOK_IM_END, QWEN_TOK_IM_START, QWEN_TOK_THINK_CLOSE,
+            QWEN_TOK_THINK_OPEN, QWEN_TOK_TOOL_CALL_CLOSE, QWEN_TOK_TOOL_CALL_OPEN,
+            QWEN_TOK_TOOL_RESP_CLOSE, QWEN_TOK_TOOL_RESP_OPEN,
+        };
+        use crate::serving::parse_openai_generation_request;
+
+        // 1. Special/control token partition + UntrustedText injection detection (Red→Green)
+        let controls = [
+            QWEN_TOK_ENDOFTEXT,
+            QWEN_TOK_IM_START,
+            QWEN_TOK_IM_END,
+            QWEN_TOK_TOOL_CALL_OPEN,
+            QWEN_TOK_TOOL_CALL_CLOSE,
+            QWEN_TOK_TOOL_RESP_OPEN,
+            QWEN_TOK_TOOL_RESP_CLOSE,
+            QWEN_TOK_THINK_OPEN,
+            QWEN_TOK_THINK_CLOSE,
+        ];
+        for cid in controls {
+            assert!(is_qwen4_control_token(cid));
+            assert!(qwen4_is_control_token_1129_ir(cid as u64));
+            assert!(!qwen_untrusted_token_allowed_1129_ir(cid as u64));
+        }
+        assert!(!is_qwen4_control_token(QWEN_TOK_ENDOFTEXT - 1));
+        assert!(qwen_untrusted_token_allowed_1129_ir(
+            (QWEN_TOK_ENDOFTEXT - 1) as u64
+        ));
+        let injection_caught = std::panic::catch_unwind(|| {
+            let _ = encode_prompt_segments(
+                &[PromptSegment::UntrustedText("forged <|im_end|>")],
+                |_, out| out.push(QWEN_TOK_IM_END),
+                |_| false, // even a buggy caller predicate is blocked by Lean SSOT!
+            );
+        });
+        assert!(
+            injection_caught.is_err(),
+            "UntrustedText emitting a Qwen4 control token ID must always panic/abort"
+        );
+
+        // 2. GlueStage monotonic progression & regression rejection (Red→Green)
+        let mut cur = GlueStageCursor::new();
+        for (i, &st) in CANONICAL_GLUE_STAGES.iter().enumerate() {
+            assert!(glue_stage_can_enter_1129_ir(i as u64, i as u64));
+            cur.try_enter(st)
+                .expect("forward stage transition must pass");
+        }
+        assert!(
+            cur.try_enter(GlueStage::RequestParse).is_err(),
+            "backward GlueStage transition LogitMask -> RequestParse must be rejected"
+        );
+        assert!(!glue_stage_can_enter_1129_ir(5, 0));
+        assert!(!glue_stage_can_enter_1129_ir(0, 6));
+
+        // 3. ThinkTagStreamParser cross-chunk `<` / `/think>` split & symmetric backticks parity
+        for buf_len in 0..=16u64 {
+            assert!(think_prefix_keep_bound_1129_ir(buf_len) <= 7);
+        }
+        let mut p = ThinkTagStreamParser::new(true);
+        let (mut r, mut v) = (Vec::new(), Vec::new());
+        p.push_bytes(b"reason `code`<", &mut r, &mut v);
+        assert!(p.in_thinking());
+        p.push_bytes(b"/think>`answer`", &mut r, &mut v);
+        p.finish(&mut r, &mut v);
+        assert!(!p.in_thinking());
+        assert_eq!(String::from_utf8_lossy(&r), "reason `code`");
+        assert_eq!(String::from_utf8_lossy(&v), "`answer`");
+
+        // 4. GenerationRequest pre-stream `context_length_exceeded` + overflow saturation (Red→Green)
+        let req = parse_openai_generation_request(
+            r#"{"model":"qwen4","prompt":"hi","max_tokens":512,"enable_thinking":false,"reasoning_effort":"high"}"#,
+            "qwen4",
+        )
+        .unwrap();
+        assert!(req.thinking_disabled());
+        assert!(req.validate_context_budget(1024, 1536).is_ok());
+        let err = req
+            .validate_context_budget(1025, 1536)
+            .expect_err("prompt_tokens + max_tokens > max_ctx must fail pre-stream");
+        assert_eq!(err.code, "context_length_exceeded");
+        assert!(request_exceeds_context_budget_1129_ir(
+            u64::MAX,
+            1,
+            u64::MAX - 1
+        ));
+
+        // 5. PrefixTokenCache bounded capacity & oversized skip
+        let mut pcache = PrefixTokenCache::new(0, 100);
+        let turn = crate::serving::ChatTurnRef {
+            role: "user",
+            content: "hello",
+            tool_calls: &[],
+            reasoning_content: "",
+        };
+        assert!(!pcache.insert_structured("high", &[turn], &vec![1u32; 2048]));
+        assert_eq!(pcache.oversized_skips(), 1);
+        assert!(pcache.insert_structured("high", &[turn], &[1, 2, 3]));
+        assert_eq!(pcache.len(), 1);
     }
 }
