@@ -23,6 +23,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_pf_unpack_bq_to_i8(
     int cols,
     int out_sc_stride,
     int fmt) {
+    q4_pdl_wait();
     using namespace q4_bq;
     const int cb = static_cast<int>(blockIdx.x);
     const int warp = static_cast<int>(threadIdx.x) >> 5;

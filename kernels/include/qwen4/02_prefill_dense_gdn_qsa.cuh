@@ -303,6 +303,7 @@ extern "C" __global__ void q4_pf_f32_to_bf16_vec(
     const float* __restrict__ src_f32,
     uint32_t* __restrict__ dst_bf16x2,
     int n_f4) {
+    q4_pdl_wait();
     const int idx = blockIdx.x * 256 + threadIdx.x;
     if (n_f4 >= 0) {
         if (idx >= n_f4) return;

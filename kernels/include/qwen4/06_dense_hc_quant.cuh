@@ -281,6 +281,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_pf_fp8_quant_act(
     uint32_t* __restrict__ x_e4m3_u32,
     float* __restrict__ x_sc,
     int cols) {
+    q4_pdl_wait();
     const int warp = static_cast<int>(threadIdx.x >> 5);
     const int lane = static_cast<int>(threadIdx.x & 31);
     const int cb = static_cast<int>(blockIdx.x) * 8 + warp;
@@ -3998,6 +3999,7 @@ extern "C" __global__ void __launch_bounds__(128, 4)
 extern "C" __global__ void __launch_bounds__(256, 4)
     q4_share_unpack(const void *h, const void *l, const uint16_t *sc, uint8_t *out, uint16_t *os, int rows,
                     int cols, int stride, int fmt) {
+    q4_pdl_wait();
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, sub = lane & 3, r = lane >> 2;
     const int n = cols / 128, t = blockIdx.x * 8 + warp, row = (t / n) * 8 + r, cb = t % n;
     if (row >= rows)
