@@ -1470,3 +1470,17 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   and `y = D` pass proofs), `StreamingDiskParkStore::can_fit_in_total_budget_1150`, and
   `serve_qwen4.rs` pre-`#966` two-tier guards were authored completely from scratch for LeanSonic;
   zero external code was copied.
+
+## NVMe Same-Key Same-Size Overwrite Pre-Eviction Reclaim (`#1151`)
+
+- **Clean-room inspiration:** *Basalt* (`jesdga95/basalt`, PR `#3040`, `MIT License` — capacity
+  headroom reservation and reuse-count inheritance across overwrite), *vLLM* (`PR #66708`,
+  `Apache-2.0 License` — existing-copy detection), *SGLang* (`#58987` / `PR #58997`, `Apache-2.0
+  License` — post-reclaim existence & headroom re-verification), and *Marconi*
+  (`arXiv:2411.19379`). LeanSonic never skips write/SHA-256 verification on apparent duplicate keys;
+  instead, its Lean 4 SSOT specification and `LowRustIR` guard
+  (`spec/LeanSonic/Proofs/HadamardKvStickySlot/DiskSameKeyReclaim1151.lean`:
+  `can_reclaim_same_key_overwrite_1151_ir`, physical `#1119`-confirmed reclaim before
+  `evict_lru_for_write`, fail-closed abort on unlink failure without evicting unrelated `X`, and
+  unique-billing proofs) and `StreamingDiskParkStore` wiring were authored completely from scratch
+  for LeanSonic; zero external code was copied.

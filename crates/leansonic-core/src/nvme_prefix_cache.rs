@@ -2675,6 +2675,17 @@ pub struct StreamingDiskParkStore {
     pub tight_swap_unlink_errors_1097: u64,
     /// Test-only fault injector to deterministically verify unlink-failure rollback (`#1097`).
     pub inject_next_unlink_error_1097: bool,
+    /// Issue `#1151`: When `true` (default), reclaims an identical-key/tokens/size pure-prefill
+    /// entry via `#1119` classified removal BEFORE `evict_lru_for_write` when that alone makes
+    /// the incoming overwrite fit without evicting unrelated entries.
+    pub enable_same_key_reclaim_1151: bool,
+    /// Issue `#1151`: Number of same-key same-size overwrites reclaimed before LRU/Value eviction.
+    pub same_key_reclaims_1151: u64,
+    /// Issue `#1151`: Number of same-key overwrites aborted fail-closed after physical unlink failure
+    /// so unrelated entries were not evicted.
+    pub same_key_unlink_aborts_1151: u64,
+    /// Test-only fault injector to deterministically verify `#1151` unlink-failure abort.
+    pub inject_next_same_key_unlink_error_1151: bool,
 }
 
 impl StreamingDiskParkStore {
@@ -2717,6 +2728,10 @@ impl StreamingDiskParkStore {
             tight_swap_prereads_1097: 0,
             tight_swap_unlink_errors_1097: 0,
             inject_next_unlink_error_1097: false,
+            enable_same_key_reclaim_1151: true,
+            same_key_reclaims_1151: 0,
+            same_key_unlink_aborts_1151: 0,
+            inject_next_same_key_unlink_error_1151: false,
         })
     }
 
@@ -2755,6 +2770,27 @@ impl StreamingDiskParkStore {
                 e.total_bytes,
             )
         })
+    }
+
+    /// Issue `#1151`: Snapshot of the entry whose first token matches `first_tok`
+    /// `(session_id, payload_sha256, last_used_tick, reuse_count, total_bytes, file_path)`.
+    pub fn entry_audit_meta_by_first_tok_1151(
+        &self,
+        first_tok: u32,
+    ) -> Option<(u64, String, u64, u64, usize, PathBuf)> {
+        self.entries
+            .iter()
+            .find(|e| e.tokens.first().copied() == Some(first_tok))
+            .map(|e| {
+                (
+                    e.session_id,
+                    e.payload_sha256.clone(),
+                    e.last_used_tick,
+                    e.reuse_count,
+                    e.total_bytes,
+                    self.evictor.final_path(e.session_id),
+                )
+            })
     }
 
     #[inline]
@@ -3062,6 +3098,62 @@ impl StreamingDiskParkStore {
         }
         // Issue #966: Reclaim superseded entries before evicting unrelated sessions.
         let _ = self.drop_superseded(&key, &tokens, incoming_checkpoints);
+
+        // Issue #1151: When an identical-key, identical-tokens, identical-size, pure-prefill
+        // entry `old_Y` remains after `#966` and reclaiming `old_Y` alone makes `new_Y` fit,
+        // physically remove `old_Y` via `#1119` classified unlink BEFORE `evict_lru_for_write`
+        // so unrelated entries `X` are never unnecessarily evicted.
+        let mut inherited_reuse = 0u64;
+        if self.enable_same_key_reclaim_1151 {
+            let _ = self.reclaim_pending_unlinks_1106();
+            if let Some(pos) = self
+                .entries
+                .iter()
+                .position(|e| e.key == key && e.tokens == tokens)
+            {
+                let old_bytes = self.entries[pos].total_bytes;
+                let both_pure = self.entries[pos].pure_prefill_verified && pure_prefill_verified;
+                if crate::generated_low_ir::can_reclaim_same_key_overwrite_1151_ir(
+                    self.budget.open_read_retained_bytes as u64,
+                    self.budget.queued_write_bytes as u64,
+                    self.pending_unlinks_1106.len() as u64,
+                    true,
+                    old_bytes == total_bytes,
+                    both_pure,
+                    self.budget.total_disk_bytes as u64,
+                    old_bytes as u64,
+                    total_bytes as u64,
+                    self.budget.disk_budget_bytes as u64,
+                ) {
+                    let old = self.entries.remove(pos);
+                    inherited_reuse = old.reuse_count;
+                    if self.inject_next_same_key_unlink_error_1151 {
+                        self.inject_next_same_key_unlink_error_1151 = false;
+                        self.pending_unlinks_1106.push(PendingUnlinkTombstone1106 {
+                            session_id: old.session_id,
+                            accounted_bytes: old.total_bytes,
+                            bytes_reclaimed: false,
+                        });
+                    } else {
+                        self.remove_entry_classified_1119(old.session_id, old.total_bytes);
+                    }
+                    // Verify actual `#1022` capacity AFTER physical unlink confirmation:
+                    // if unlink failed and space is still insufficient, abort WITHOUT evicting X.
+                    if !self.budget.can_admit_new_write(total_bytes) {
+                        self.same_key_unlink_aborts_1151 =
+                            self.same_key_unlink_aborts_1151.saturating_add(1);
+                        self.aborts = self.aborts.saturating_add(1);
+                        return Err(format!(
+                            "streaming disk park same-key reclaim unlink failed (#1151): aborting without evicting unrelated entries (need {total_bytes} B, accounted {} / {} B)",
+                            self.budget.accounted_bytes(),
+                            self.budget.disk_budget_bytes,
+                        ));
+                    }
+                    self.same_key_reclaims_1151 = self.same_key_reclaims_1151.saturating_add(1);
+                }
+            }
+        }
+
         if !self.evict_lru_for_write(total_bytes) {
             return Err(format!(
                 "streaming disk park budget exhausted: need {total_bytes} B, accounted {} / {} B",
@@ -3070,8 +3162,8 @@ impl StreamingDiskParkStore {
             ));
         }
 
-        // Remove any prior identical key+tokens entry before reserving new write.
-        let mut inherited_reuse = 0u64;
+        // Remove any prior identical key+tokens entry before reserving new write
+        // (no-op if `#1151` already reclaimed `old_Y` above, ensuring zero double-reclaim).
         if let Some(pos) = self
             .entries
             .iter()
@@ -6322,6 +6414,336 @@ mod streaming_evict_tests {
                 )
                 .unwrap();
             assert_eq!(store.superseded_drops, 1);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn red_green_1151_same_key_reclaim_and_all_controls() {
+        let make_tmp = |tag: &str| {
+            let p = std::env::temp_dir().join(format!(
+                "leansonic_1151_{tag}_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            p
+        };
+
+        let s = 8192usize;
+        let x_toks: Vec<u32> = (0..64).map(|i| 1000 + i).collect();
+        let y_toks: Vec<u32> = (0..64).map(|i| 31_000 + i).collect();
+        let kx =
+            crate::sticky_slot::PromptParkKey::from_tokens_with_loop("q4", "fp16", &x_toks, "", 1);
+        let ky =
+            crate::sticky_slot::PromptParkKey::from_tokens_with_loop("q4", "fp16", &y_toks, "", 1);
+        let px = vec![0x11u8; s];
+        let py1 = vec![0x22u8; s];
+        let py2 = vec![0x33u8; s];
+
+        // 1. Red→Green under both Value & LRU modes (`2s <= D < 3s`):
+        //    Arm A (`enable_same_key_reclaim_1151 = false`) evicts older unrelated `X` AND drops `old_Y`.
+        //    Arm B (`enable_same_key_reclaim_1151 = true`) reclaims `old_Y` first, preserving `X` verbatim!
+        for mode in [DiskEvictionMode::Value, DiskEvictionMode::Lru] {
+            for arm_b in [false, true] {
+                let dir = make_tmp(&format!("primary_{mode:?}_{arm_b}"));
+                let mut store =
+                    StreamingDiskParkStore::open_checked(&dir, 2 * s + 1024, 4096, 100, true)
+                        .unwrap();
+                store.set_eviction_mode(mode);
+                store.enable_same_key_reclaim_1151 = arm_b;
+
+                store
+                    .stream_park_byte_stream_with_checkpoints_and_purity(
+                        kx.clone(),
+                        x_toks.clone(),
+                        s,
+                        0,
+                        &[],
+                        true,
+                        |off, dst| {
+                            dst.copy_from_slice(&px[off..off + dst.len()]);
+                            Ok(())
+                        },
+                        |_| Ok(()),
+                    )
+                    .unwrap();
+                store
+                    .stream_park_byte_stream_with_checkpoints_and_purity(
+                        ky.clone(),
+                        y_toks.clone(),
+                        s,
+                        0,
+                        &[],
+                        true,
+                        |off, dst| {
+                            dst.copy_from_slice(&py1[off..off + dst.len()]);
+                            Ok(())
+                        },
+                        |_| Ok(()),
+                    )
+                    .unwrap();
+                // Simulate `Y.reuse_count = 3` to verify reuse inheritance!
+                store.entries[1].reuse_count = 3;
+                let x_before = store.entry_audit_meta_by_first_tok_1151(x_toks[0]).unwrap();
+
+                // Overwrite `Y` with fresh `py2` of identical size `s`
+                store
+                    .stream_park_byte_stream_with_checkpoints_and_purity(
+                        ky.clone(),
+                        y_toks.clone(),
+                        s,
+                        0,
+                        &[],
+                        true,
+                        |off, dst| {
+                            dst.copy_from_slice(&py2[off..off + dst.len()]);
+                            Ok(())
+                        },
+                        |_| Ok(()),
+                    )
+                    .unwrap();
+
+                if arm_b {
+                    assert_eq!(store.evictions, 0, "Arm B must NOT evict X");
+                    assert_eq!(store.same_key_reclaims_1151, 1);
+                    assert_eq!(store.len(), 2);
+                    let x_after = store.entry_audit_meta_by_first_tok_1151(x_toks[0]).unwrap();
+                    assert_eq!(
+                        x_after, x_before,
+                        "X file/hash/tick/reuse/size must be unchanged"
+                    );
+                    let y_after = store.entry_audit_meta_by_first_tok_1151(y_toks[0]).unwrap();
+                    assert_eq!(y_after.3, 3, "new_Y must inherit old_Y.reuse_count=3 once");
+                    assert_eq!(store.budget_state().total_disk_bytes, 2 * s);
+                } else {
+                    assert_eq!(store.evictions, 1, "Arm A evicts X unnecessarily");
+                    assert_eq!(store.len(), 1);
+                    assert!(store
+                        .entry_audit_meta_by_first_tok_1151(x_toks[0])
+                        .is_none());
+                }
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+
+        // 2. Boundary budgets: `D == 2s` and `D == 3s - 1` trigger `#1151`; `D == 3s` fits without `#1151`
+        for (budget, expect_reclaim) in [(2 * s, 1u64), (3 * s - 1, 1u64), (3 * s, 0u64)] {
+            let dir = make_tmp(&format!("bud_{budget}"));
+            let mut store =
+                StreamingDiskParkStore::open_checked(&dir, budget, 4096, 100, true).unwrap();
+            for (k, t, p) in [(&kx, &x_toks, &px), (&ky, &y_toks, &py1)] {
+                store
+                    .stream_park_byte_stream_with_checkpoints_and_purity(
+                        k.clone(),
+                        t.clone(),
+                        s,
+                        0,
+                        &[],
+                        true,
+                        |off, dst| {
+                            dst.copy_from_slice(&p[off..off + dst.len()]);
+                            Ok(())
+                        },
+                        |_| Ok(()),
+                    )
+                    .unwrap();
+            }
+            store
+                .stream_park_byte_stream_with_checkpoints_and_purity(
+                    ky.clone(),
+                    y_toks.clone(),
+                    s,
+                    0,
+                    &[],
+                    true,
+                    |off, dst| {
+                        dst.copy_from_slice(&py2[off..off + dst.len()]);
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap();
+            assert_eq!(store.same_key_reclaims_1151, expect_reclaim);
+            assert_eq!(store.evictions, 0);
+            assert_eq!(store.len(), 2);
+            assert_eq!(store.budget_state().total_disk_bytes, 2 * s);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 3. Controls: same key hash but DIFFERENT tokens, different loop_passes, and `old_Y` oldest
+        {
+            let dir = make_tmp("mismatch_ctrls");
+            let mut store =
+                StreamingDiskParkStore::open_checked(&dir, 2 * s + 512, 4096, 100, true).unwrap();
+            for (k, t, p) in [(&kx, &x_toks, &px), (&ky, &y_toks, &py1)] {
+                store
+                    .stream_park_byte_stream_with_checkpoints_and_purity(
+                        k.clone(),
+                        t.clone(),
+                        s,
+                        0,
+                        &[],
+                        true,
+                        |off, dst| {
+                            dst.copy_from_slice(&p[off..off + dst.len()]);
+                            Ok(())
+                        },
+                        |_| Ok(()),
+                    )
+                    .unwrap();
+            }
+            // Different loop_passes=2 -> MUST NOT match `old_Y` for `#1151`
+            let ky_loop2 = crate::sticky_slot::PromptParkKey::from_tokens_with_loop(
+                "q4", "fp16", &y_toks, "", 2,
+            );
+            store
+                .stream_park_byte_stream_with_checkpoints_and_purity(
+                    ky_loop2,
+                    y_toks.clone(),
+                    s,
+                    0,
+                    &[],
+                    true,
+                    |off, dst| {
+                        dst.copy_from_slice(&py2[off..off + dst.len()]);
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap();
+            assert_eq!(store.same_key_reclaims_1151, 0);
+            assert_eq!(store.evictions, 1);
+
+            // Same key struct (forced hash collision) with DIFFERENT actual token IDs -> MUST NOT match `#1151`
+            let mut fake_toks = y_toks.clone();
+            fake_toks[63] ^= 1;
+            store
+                .stream_park_byte_stream_with_checkpoints_and_purity(
+                    ky.clone(),
+                    fake_toks,
+                    s,
+                    0,
+                    &[],
+                    true,
+                    |off, dst| {
+                        dst.copy_from_slice(&py2[off..off + dst.len()]);
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap();
+            assert_eq!(store.same_key_reclaims_1151, 0);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 4. Fault injection: unlink failure aborts WITHOUT evicting `X`, tracks 1 tombstone,
+        //    zero double-reclaim; and short write / ENOSPC publishes 0 unverified `new_Y` while keeping `X`!
+        {
+            let dir = make_tmp("fault_unlink_and_enospc");
+            let mut store =
+                StreamingDiskParkStore::open_checked(&dir, 2 * s + 512, 4096, 100, true).unwrap();
+            for (k, t, p) in [(&kx, &x_toks, &px), (&ky, &y_toks, &py1)] {
+                store
+                    .stream_park_byte_stream_with_checkpoints_and_purity(
+                        k.clone(),
+                        t.clone(),
+                        s,
+                        0,
+                        &[],
+                        true,
+                        |off, dst| {
+                            dst.copy_from_slice(&p[off..off + dst.len()]);
+                            Ok(())
+                        },
+                        |_| Ok(()),
+                    )
+                    .unwrap();
+            }
+            let x_before = store.entry_audit_meta_by_first_tok_1151(x_toks[0]).unwrap();
+            let old_y_path = store
+                .entry_audit_meta_by_first_tok_1151(y_toks[0])
+                .unwrap()
+                .5;
+            store.inject_next_same_key_unlink_error_1151 = true;
+            let err = store
+                .stream_park_byte_stream_with_checkpoints_and_purity(
+                    ky.clone(),
+                    y_toks.clone(),
+                    s,
+                    0,
+                    &[],
+                    true,
+                    |off, dst| {
+                        dst.copy_from_slice(&py2[off..off + dst.len()]);
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap_err();
+            assert!(err.contains("#1151"), "unexpected err: {err}");
+            assert_eq!(store.same_key_unlink_aborts_1151, 1);
+            assert_eq!(store.evictions, 0, "unlink fail must NOT evict X");
+            assert_eq!(store.pending_unlink_count_1106(), 1);
+            assert_eq!(store.budget_state().total_disk_bytes, 2 * s);
+            assert_eq!(store.budget_state().queued_write_bytes, 0);
+            assert_eq!(
+                store.entry_audit_meta_by_first_tok_1151(x_toks[0]).unwrap(),
+                x_before
+            );
+
+            // Once the lingering file is removed, reclaim_pending_unlinks_1106 reclaims `s` EXACTLY once!
+            let _ = fs::remove_file(&old_y_path);
+            let reclaimed = store.reclaim_pending_unlinks_1106();
+            assert_eq!(reclaimed, s);
+            assert_eq!(store.pending_unlink_count_1106(), 0);
+            assert_eq!(store.budget_state().total_disk_bytes, s);
+            assert_eq!(
+                store.reclaim_pending_unlinks_1106(),
+                0,
+                "zero double-reclaim"
+            );
+
+            // Now re-park `old_Y` and simulate ENOSPC during `new_Y` streaming write:
+            store
+                .stream_park_byte_stream_with_checkpoints_and_purity(
+                    ky.clone(),
+                    y_toks.clone(),
+                    s,
+                    0,
+                    &[],
+                    true,
+                    |off, dst| {
+                        dst.copy_from_slice(&py1[off..off + dst.len()]);
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap();
+            let err_enospc = store
+                .stream_park_byte_stream_with_checkpoints_and_purity(
+                    ky.clone(),
+                    y_toks.clone(),
+                    s,
+                    0,
+                    &[],
+                    true,
+                    |_, _| Err("simulated ENOSPC".to_string()),
+                    |_| Ok(()),
+                )
+                .unwrap_err();
+            assert!(err_enospc.contains("ENOSPC"));
+            assert_eq!(store.len(), 1, "aborted new_Y must NOT be published");
+            assert_eq!(store.budget_state().queued_write_bytes, 0);
+            assert_eq!(store.budget_state().total_disk_bytes, s);
+            assert_eq!(
+                store.entry_audit_meta_by_first_tok_1151(x_toks[0]).unwrap(),
+                x_before
+            );
             let _ = fs::remove_dir_all(&dir);
         }
     }

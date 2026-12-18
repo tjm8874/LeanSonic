@@ -3169,6 +3169,14 @@ pub const fn can_proceed_disk_park_superseded_1150_ir(exact_bytes_known: bool, i
     ((exact_bytes_known && ((0u64) < (incoming_bytes))) && ((incoming_bytes) <= (disk_budget_bytes)))
 }
 
+/// Lean SSOT #1151: reclaim identical-key/tokens/size pure-prefill NVMe entry before evict_lru_for_write iff idle, zero pending unlinks, and reclaiming old_Y alone admits new_Y.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn can_reclaim_same_key_overwrite_1151_ir(open_read_bytes: u64, queued_write_bytes: u64, pending_unlinks: u64, same_key_and_tokens: bool, same_size: bool, both_pure: bool, total_disk_bytes: u64, old_entry_bytes: u64, new_write_bytes: u64, disk_budget_bytes: u64) -> bool {
+    ((((((((((((open_read_bytes) == (0u64)) && ((queued_write_bytes) == (0u64))) && ((pending_unlinks) == (0u64))) && same_key_and_tokens) && same_size) && both_pure) && ((0u64) < (new_write_bytes))) && ((old_entry_bytes) == (new_write_bytes))) && ((old_entry_bytes) <= (total_disk_bytes))) && ((total_disk_bytes) <= (disk_budget_bytes))) && (((disk_budget_bytes).saturating_sub(total_disk_bytes)) < (new_write_bytes)))
+}
+
 /// SSOT #1129 Qwen4 special/control token membership (`tid >= 248_044`).
 #[inline]
 #[rustfmt::skip]
