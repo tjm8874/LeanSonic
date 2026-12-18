@@ -1456,3 +1456,17 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   conservation, and fail-closed provenance/mode discipline), `ParkedPromptEntry` provenance fields,
   `PromptParkPool::take_longest_prefix_respelled_matching_if`, and `serve_qwen4.rs` wiring were
   authored completely from scratch for LeanSonic; zero external code was copied.
+
+## NVMe Oversized Incoming Snapshot Parent Protection (`#1150`)
+
+- **Clean-room inspiration:** *Basalt* (`jesdga95/basalt`, PR `#3040`, `MIT License` — pre-checking
+  single-snapshot budget & reclaimable headroom before mutating existing cache state), *Strata*
+  (`Niko1221/Strata`, PR `#9668`, `MIT License` — distinguishing reclaimable free-space shortage
+  from total capacity overflow), *SGLang* (`sgl-project/sglang`, PR `#58997`, `Apache-2.0 License` —
+  single-entry capacity ceiling guard), and *SARIA* (`arXiv:2610.31169`). LeanSonic's Lean 4 SSOT
+  specification and `LowRustIR` guard
+  (`spec/LeanSonic/Proofs/HadamardKvStickySlot/DiskOversizedParentGuard1150.lean`:
+  `can_proceed_disk_park_superseded_1150_ir`, `y > D` / unknown-size / zero-byte non-destructiveness
+  and `y = D` pass proofs), `StreamingDiskParkStore::can_fit_in_total_budget_1150`, and
+  `serve_qwen4.rs` pre-`#966` two-tier guards were authored completely from scratch for LeanSonic;
+  zero external code was copied.

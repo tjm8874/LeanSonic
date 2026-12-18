@@ -162,6 +162,9 @@ pub(crate) struct Q4SlotCacheManager {
     pub disk_park_evictions: u64,
     pub disk_park_restores: u64,
     pub disk_park_yields: u64,
+    /// Issue `#1150`: Evictions skipped before `#966` `drop_superseded` because exact stream-park
+    /// byte length exceeded total NVMe budget `D` (or could not be computed).
+    pub disk_park_oversized_skipped_1150: u64,
     pub single_flight_enabled: bool,
     pub single_flight_mode: SingleFlightPosMode,
     /// Minimum token gap (`#1045`, default `4,096`; `0` disables) between shallow `k1` and deep
@@ -239,6 +242,10 @@ pub(crate) struct Q4SlotCacheManager {
     pub enable_ram_exact_fallback_1132: bool,
     #[cfg(test)]
     pub enable_auto_park_decoded_filter_1113: bool,
+    /// Issue `#1150`: When `true` (default), rejects oversized (`y > D` or unknown-size) incoming
+    /// NVMe stream-park snapshots BEFORE calling `#966` `drop_superseded` on RAM & disk.
+    #[cfg(test)]
+    pub enable_disk_oversized_parent_guard_1150: bool,
     #[cfg(test)]
     pub peak_vram_used_bytes: usize,
 }
@@ -311,6 +318,7 @@ impl Q4SlotCacheManager {
             disk_park_evictions: 0,
             disk_park_restores: 0,
             disk_park_yields: 0,
+            disk_park_oversized_skipped_1150: 0,
             single_flight_enabled,
             single_flight_mode,
             two_stage_single_flight_min_gap,
@@ -346,6 +354,8 @@ impl Q4SlotCacheManager {
             enable_ram_exact_fallback_1132: true,
             #[cfg(test)]
             enable_auto_park_decoded_filter_1113: true,
+            #[cfg(test)]
+            enable_disk_oversized_parent_guard_1150: true,
             #[cfg(test)]
             peak_vram_used_bytes: 0,
         }
@@ -640,6 +650,25 @@ impl Q4SlotCacheManager {
                     }
                     PromptParkRoute::StreamDisk => {
                         if let Some(ref mut disk) = self.disk_park {
+                            let oversized_guard_1150_on = {
+                                #[cfg(test)]
+                                {
+                                    self.enable_disk_oversized_parent_guard_1150
+                                }
+                                #[cfg(not(test))]
+                                {
+                                    true
+                                }
+                            };
+                            if oversized_guard_1150_on {
+                                let exact_disk_bytes =
+                                    gpu.exact_stream_park_bytes(ev.slot_id, self.gdn_mode);
+                                if !disk.can_fit_in_total_budget_1150(exact_disk_bytes) {
+                                    self.disk_park_oversized_skipped_1150 += 1;
+                                    self.park_pre_rejected += 1;
+                                    return;
+                                }
+                            }
                             let key = PromptParkKey::from_tokens_with_loop(
                                 &self.model_key,
                                 &self.quant_mode,
@@ -715,19 +744,39 @@ impl Q4SlotCacheManager {
                                 self.slots.auto_parked_evictions += 1;
                             } else if self.park_mode == PromptParkMode::Auto {
                                 // Exact snapshot exceeded RAM budget: rescue via StreamingDiskEvictor (`#846`).
+                                // Issue #1150: Check exact NVMe total budget BEFORE `#966` `drop_superseded`.
                                 if let Some(ref mut disk) = self.disk_park {
-                                    let _ = disk.drop_superseded(&key, &ev.tokens, &ev_ckpts);
-                                    if let Ok(rcpt) = gpu.stream_park_slot_to_disk(
-                                        ev.slot_id,
-                                        self.gdn_mode,
-                                        disk,
-                                        key,
-                                        ev.tokens,
-                                        &mut on_yield,
-                                    ) {
-                                        self.disk_park_evictions += 1;
-                                        self.disk_park_yields += rcpt.yield_count as u64;
-                                        self.slots.auto_parked_evictions += 1;
+                                    let oversized_guard_1150_on = {
+                                        #[cfg(test)]
+                                        {
+                                            self.enable_disk_oversized_parent_guard_1150
+                                        }
+                                        #[cfg(not(test))]
+                                        {
+                                            true
+                                        }
+                                    };
+                                    let exact_disk_bytes =
+                                        gpu.exact_stream_park_bytes(ev.slot_id, self.gdn_mode);
+                                    if oversized_guard_1150_on
+                                        && !disk.can_fit_in_total_budget_1150(exact_disk_bytes)
+                                    {
+                                        self.disk_park_oversized_skipped_1150 += 1;
+                                        self.park_pre_rejected += 1;
+                                    } else {
+                                        let _ = disk.drop_superseded(&key, &ev.tokens, &ev_ckpts);
+                                        if let Ok(rcpt) = gpu.stream_park_slot_to_disk(
+                                            ev.slot_id,
+                                            self.gdn_mode,
+                                            disk,
+                                            key,
+                                            ev.tokens,
+                                            &mut on_yield,
+                                        ) {
+                                            self.disk_park_evictions += 1;
+                                            self.disk_park_yields += rcpt.yield_count as u64;
+                                            self.slots.auto_parked_evictions += 1;
+                                        }
                                     }
                                 }
                             }
@@ -16933,5 +16982,762 @@ mod qwen4_668_tests {
             g_opt = Some(g_back);
         }
         eprintln!("[#1112 MEMCHECK/SYNCCHECK HARNESS] PASSED 100% 0-ULP!");
+    }
+
+    /// Issue `#1150`: Real-GPU Blackwell ABBA benchmark & boundary/control verification for
+    /// NVMe oversized incoming snapshot parent protection (`y > D` preserves restorable parent `X`
+    /// before `#966` `drop_superseded` on both RAM and disk, while `y == D` passes unchanged).
+    #[test]
+    #[ignore]
+    fn bench_disk_oversized_parent_guard_1150_abba() {
+        use leansonic_core::nvme_prefix_cache::DiskEvictionMode;
+        use std::path::Path;
+        use std::time::Instant;
+
+        let dir = std::env::var("Q4_TEST_WEIGHTS_DIR")
+            .unwrap_or_else(|_| "/models/canonical/qwen4-35b-a3b-nvfp4-mtp1207".to_string());
+        if !Path::new(&dir).exists() {
+            eprintln!("skip #1150 bench: {dir} not found");
+            return;
+        }
+        let disk_dir = std::env::var("Q4_1150_DISK_DIR")
+            .unwrap_or_else(|_| "/tmp/leansonic_disk_park_1150".to_string());
+        let rounds: usize = std::env::var("Q4_1150_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(12);
+        let gen_tokens: usize = std::env::var("Q4_1150_GEN")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(32);
+        let only_filter = std::env::var("Q4_1150_ONLY").ok();
+        let _ = std::fs::remove_dir_all(&disk_dir);
+
+        let max_ctx = 66_048usize;
+        let mut gpu = Qwen4GpuEngine::load_from_dir(Path::new(&dir), max_ctx).expect("load Q4");
+        gpu.init_slots(1).expect("init_slots(1)");
+        let kv_is_nvfp4 = gpu.kv_is_nvfp4();
+        let kv_label = gpu.kv_mode_label().to_string();
+        let max_b = gpu.prefill_max_b();
+        eprintln!(
+            "[#1150] Loaded Q4 kv={kv_label} max_ctx={max_ctx} max_b={max_b} rounds={rounds} gen={gen_tokens}"
+        );
+
+        let read_rss_mib = || -> (f64, f64) {
+            let txt = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+            let mut cur = 0.0;
+            let mut hwm = 0.0;
+            for line in txt.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:") {
+                    if let Some(kb) = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse::<f64>().ok())
+                    {
+                        cur = kb / 1024.0;
+                    }
+                } else if let Some(rest) = line.strip_prefix("VmHWM:") {
+                    if let Some(kb) = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse::<f64>().ok())
+                    {
+                        hwm = kb / 1024.0;
+                    }
+                }
+            }
+            (cur, hwm)
+        };
+        let vram_used_mib = |g: &Qwen4GpuEngine| -> f64 {
+            let (free, tot) = g.ctx.mem_info().unwrap_or((0, 0));
+            tot.saturating_sub(free) as f64 / (1024.0 * 1024.0)
+        };
+        let med = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|x, y| x.total_cmp(y));
+            let n = v.len();
+            if n == 0 {
+                0.0
+            } else if n % 2 == 1 {
+                v[n / 2]
+            } else {
+                0.5 * (v[n / 2 - 1] + v[n / 2])
+            }
+        };
+        let p95 = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|x, y| x.total_cmp(y));
+            if v.is_empty() {
+                return 0.0;
+            }
+            let idx = ((v.len() as f64 * 0.95).ceil() as usize)
+                .saturating_sub(1)
+                .min(v.len() - 1);
+            v[idx]
+        };
+        let dir_actual_bytes = |p: &str| -> u64 {
+            std::fs::read_dir(p)
+                .map(|rd| {
+                    rd.filter_map(|e| e.ok())
+                        .filter_map(|e| e.metadata().ok())
+                        .filter(|m| m.is_file())
+                        .map(|m| m.len())
+                        .sum()
+                })
+                .unwrap_or(0)
+        };
+
+        // Issue #1150 exact token sequences:
+        // X = x_base (65,536), Y = X + [60000]*64 (65,600), T = X + [60100]*128 (65,664)
+        let x_base: Vec<u32> = (0..65_536usize)
+            .map(|i| 1_000 + ((i * 7 + 3) % 28_000) as u32)
+            .collect();
+        let mut y_ext = x_base.clone();
+        y_ext.extend(std::iter::repeat_n(60_000u32, 64));
+        let mut t_branch = x_base.clone();
+        t_branch.extend(std::iter::repeat_n(60_100u32, 128));
+
+        // 1 GiB fixed budget sequences: X_32k (32,768), Y_64k = X_32k + [60000]*32,768 (65,536),
+        // T_32k = X_32k + [60100]*128 (32,896)
+        let x_32k: Vec<u32> = x_base[..32_768].to_vec();
+        let mut y_64k = x_32k.clone();
+        y_64k.extend(std::iter::repeat_n(60_000u32, 32_768));
+        let mut t_32k = x_32k.clone();
+        t_32k.extend(std::iter::repeat_n(60_100u32, 128));
+
+        // Unrelated Y (65,600) differing from token 0
+        let y_unrelated: Vec<u32> = (0..65_600usize)
+            .map(|i| 31_000 + ((i * 11 + 5) % 28_000) as u32)
+            .collect();
+
+        let run_cold_ref = |g: &mut Qwen4GpuEngine, prompt: &[u32]| -> (Vec<u32>, Vec<String>) {
+            g.reset_slot(0).expect("reset 0");
+            let mut cur = g.prefill_slot_chunk(0, prompt, true).expect("cold prefill");
+            let mut ids = vec![cur];
+            let mut hashes = vec![f32_slice_sha256(&g.read_logits().unwrap())];
+            for _ in 1..gen_tokens {
+                cur = g
+                    .forward_batch_decode_slots(&[0], &[cur])
+                    .expect("cold dec")[0];
+                ids.push(cur);
+                hashes.push(f32_slice_sha256(&g.read_logits().unwrap()));
+            }
+            (ids, hashes)
+        };
+
+        let is_memcheck = only_filter.as_deref() == Some("memcheck");
+        let (ref_t_ids, ref_t_hashes) = run_cold_ref(&mut gpu, &t_branch);
+        let (ref_t32_ids, ref_t32_hashes) = if !is_memcheck {
+            run_cold_ref(&mut gpu, &t_32k)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let (ref_y_ids, ref_y_hashes) = if !is_memcheck {
+            let mut y_q = y_ext.clone();
+            y_q.extend(std::iter::repeat_n(60_200u32, 128));
+            run_cold_ref(&mut gpu, &y_q)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        eprintln!(
+            "[#1150] Cold 0-ULP oracles ready: T[0..4]={:?}",
+            &ref_t_ids[..4.min(ref_t_ids.len())]
+        );
+
+        // Pre-compute pure-prefill GPU snapshots & exact disk sizes once (no decode, no interior ckpts)
+        gpu.reset_slot(0).unwrap();
+        let _ = gpu.prefill_slot_chunk(0, &x_base, false).unwrap();
+        let x_bytes = gpu
+            .exact_stream_park_bytes(0, GdnRestQuantMode::ExactFp32)
+            .expect("exact bytes X");
+        let seed_x = gpu
+            .park_slot_snapshot(0, GdnRestQuantMode::ExactFp32)
+            .unwrap();
+
+        gpu.reset_slot(0).unwrap();
+        let _ = gpu.prefill_slot_chunk(0, &y_ext, false).unwrap();
+        let y_bytes = gpu
+            .exact_stream_park_bytes(0, GdnRestQuantMode::ExactFp32)
+            .expect("exact bytes Y");
+        let seed_y = gpu
+            .park_slot_snapshot(0, GdnRestQuantMode::ExactFp32)
+            .unwrap();
+
+        assert!(
+            x_bytes < y_bytes,
+            "expected x_bytes ({x_bytes}) < y_bytes ({y_bytes})"
+        );
+        eprintln!(
+            "[#1150] Exact stream-park sizes: X(65,536)={x_bytes} B, Y(65,600)={y_bytes} B, delta={} B",
+            y_bytes - x_bytes
+        );
+
+        let ram_256m = 256usize * 1024 * 1024;
+        let gib1 = 1024usize * 1024 * 1024;
+
+        let setup_state = |g: &mut Qwen4GpuEngine,
+                           budget: usize,
+                           arm_b: bool,
+                           x_toks: &[u32],
+                           x_snap: &leansonic_core::sticky_slot::ParkedPromptSnapshot,
+                           y_toks: &[u32],
+                           y_snap: &leansonic_core::sticky_slot::ParkedPromptSnapshot,
+                           mark_y_decoded: bool|
+         -> (Q4SlotCacheManager, (u64, String, u64, u64, usize), u64) {
+            let _ = std::fs::remove_dir_all(&disk_dir);
+            let mut mgr = Q4SlotCacheManager::new(1, ram_256m, kv_is_nvfp4, &kv_label);
+            mgr.gdn_mode = GdnRestQuantMode::ExactFp32;
+            mgr.park_mode = PromptParkMode::Auto;
+            mgr.enable_disk_oversized_parent_guard_1150 = arm_b;
+            mgr.attach_streaming_disk_park(&disk_dir, budget, false)
+                .expect("attach disk");
+            mgr.disk_park
+                .as_mut()
+                .unwrap()
+                .set_eviction_mode(DiskEvictionMode::Value);
+
+            // Step 1: Load pure-prefill X onto slot 0, release cached (no decode, no interior ckpts)
+            let (sx, _, _) = mgr.acquire_and_prepare_respelled(g, x_toks, None).unwrap();
+            assert_eq!(sx, 0);
+            g.restore_slot_snapshot(0, x_snap, GdnRestQuantMode::ExactFp32)
+                .unwrap();
+            mgr.release_completed(g, 0, x_toks.to_vec());
+
+            // Step 2: Acquire slot 0 for a temporary unrelated trigger so X is stream-parked to NVMe,
+            // then restore pure-prefill Y snapshot onto GPU slot 0 and release_completed(Y).
+            // Using a 64-token dummy trigger avoids `#966` during setup while parking X cleanly!
+            let dummy: Vec<u32> = (0..64usize).map(|i| 50_000 + i as u32).collect();
+            let (sd, _, _) = mgr.acquire_and_prepare_respelled(g, &dummy, None).unwrap();
+            assert_eq!(sd, 0);
+            assert_eq!(
+                mgr.disk_park.as_ref().unwrap().len(),
+                1,
+                "X must be parked on disk"
+            );
+            let x_meta = mgr
+                .disk_park
+                .as_ref()
+                .unwrap()
+                .first_entry_audit_meta_1150()
+                .expect("X meta");
+            let x_path = mgr
+                .disk_park
+                .as_ref()
+                .unwrap()
+                .first_entry_file_path()
+                .expect("X path");
+            let x_file_len = std::fs::metadata(&x_path).unwrap().len();
+
+            // Place pure-prefill Y on GPU slot 0 without touching disk X, and ensure no interior ckpt
+            let y_final_toks = if mark_y_decoded {
+                g.reset_slot(0).unwrap();
+                let mut dec_toks = y_toks[..y_toks.len() - 1].to_vec();
+                let last_tok = g.prefill_slot_chunk(0, &dec_toks, true).unwrap();
+                let _ = g.forward_batch_decode_slots(&[0], &[last_tok]).unwrap();
+                dec_toks.push(last_tok);
+                dec_toks
+            } else {
+                g.restore_slot_snapshot(0, y_snap, GdnRestQuantMode::ExactFp32)
+                    .unwrap();
+                y_toks.to_vec()
+            };
+            mgr.gdn_store.purge_slot(0);
+            mgr.release_completed(g, 0, y_final_toks);
+            assert_eq!(mgr.disk_park.as_ref().unwrap().len(), 1);
+            assert_eq!(mgr.gdn_store.len(), 0, "no extra GDN checkpoint on GPU");
+            (mgr, x_meta, x_file_len)
+        };
+
+        struct TurnMetrics1150 {
+            ttft_ms: f64,
+            dec_tps: f64,
+            reuse: usize,
+            rows: usize,
+            write_ms: f64,
+            read_ms: f64,
+            sha_ms: f64,
+            h2d_ms: f64,
+            prefill_ms: f64,
+            vram_mib: f64,
+            rss_mib: f64,
+            pool_spare_bytes: usize,
+            disk_file_bytes: u64,
+            accounted_bytes: usize,
+            pending_unlinks: usize,
+        }
+
+        let run_turn_verify = |g: &mut Qwen4GpuEngine,
+                               mgr: &mut Q4SlotCacheManager,
+                               prompt: &[u32],
+                               ref_ids: &[u32],
+                               ref_hashes: &[String]|
+         -> TurnMetrics1150 {
+            let t0 = Instant::now();
+            let t_acq0 = Instant::now();
+            let (slot, reuse, _) = mgr
+                .acquire_and_prepare_respelled(g, prompt, None)
+                .expect("acquire");
+            let acq_ms = t_acq0.elapsed().as_secs_f64() * 1e3;
+            let (write_ms, read_ms, sha_ms, h2d_ms) = if let Some(ref d) = mgr.disk_park {
+                let et = d.last_evict_timings();
+                let rt = d.last_restore_timings();
+                let w_ms = if d.parks > 1 { et.total_ms } else { 0.0 };
+                let r_ms = if reuse > 0 { rt.read_ms } else { 0.0 };
+                let s_ms = if reuse > 0 { rt.sha_ms } else { 0.0 };
+                let h_ms = if reuse > 0 {
+                    (acq_ms - rt.total_ms - w_ms).max(0.0)
+                } else {
+                    0.0
+                };
+                (w_ms, r_ms, s_ms, h_ms)
+            } else {
+                (0.0, 0.0, 0.0, 0.0)
+            };
+            let suffix = &prompt[reuse..];
+            let t_pf0 = Instant::now();
+            let mut cur = g.prefill_slot_chunk(slot, suffix, true).expect("prefill");
+            let prefill_ms = t_pf0.elapsed().as_secs_f64() * 1e3;
+            let ttft_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+            let mut ids = vec![cur];
+            let mut hashes = vec![f32_slice_sha256(&g.read_logits().unwrap())];
+            let t_dec0 = Instant::now();
+            for _ in 1..gen_tokens {
+                cur = g
+                    .forward_batch_decode_slots(&[slot], &[cur])
+                    .expect("decode")[0];
+                ids.push(cur);
+                hashes.push(f32_slice_sha256(&g.read_logits().unwrap()));
+            }
+            let dec_s = t_dec0.elapsed().as_secs_f64().max(1e-9);
+            let dec_tps = gen_tokens.saturating_sub(1) as f64 / dec_s;
+
+            if !ref_ids.is_empty() {
+                assert_eq!(ids, ref_ids, "0-ULP token ID mismatch");
+                assert_eq!(hashes, ref_hashes, "0-ULP logits SHA-256 mismatch");
+            }
+            let vram = vram_used_mib(g);
+            let (rss, _) = read_rss_mib();
+            let pool_spare = mgr.park_pool.used_bytes() + mgr.park_pool.spare_kv_bytes();
+            let st = mgr.disk_park.as_ref().unwrap().budget_state();
+            let pending = mgr.disk_park.as_ref().unwrap().pending_unlink_count_1106();
+            let file_bytes = dir_actual_bytes(&disk_dir);
+            mgr.release_completed(g, slot, prompt.to_vec());
+            TurnMetrics1150 {
+                ttft_ms,
+                dec_tps,
+                reuse,
+                rows: suffix.len(),
+                write_ms,
+                read_ms,
+                sha_ms,
+                h2d_ms,
+                prefill_ms,
+                vram_mib: vram,
+                rss_mib: rss,
+                pool_spare_bytes: pool_spare,
+                disk_file_bytes: file_bytes,
+                accounted_bytes: st.accounted_bytes(),
+                pending_unlinks: pending,
+            }
+        };
+
+        if is_memcheck {
+            // Fast deterministic memcheck harness exercising both oversized guard (B) and exact y=D pass
+            let (mut mgr, x_meta, x_flen) = setup_state(
+                &mut gpu, x_bytes, true, &x_base, &seed_x, &y_ext, &seed_y, false,
+            );
+            let m = run_turn_verify(&mut gpu, &mut mgr, &t_branch, &ref_t_ids, &ref_t_hashes);
+            assert_eq!(m.reuse, 65_536);
+            assert_eq!(m.rows, 128);
+            assert_eq!(mgr.disk_park_oversized_skipped_1150, 1);
+            assert_eq!(mgr.disk_park.as_ref().unwrap().superseded_drops, 0);
+            assert_eq!(mgr.disk_park.as_ref().unwrap().parks, 1);
+            assert_eq!(mgr.disk_park.as_ref().unwrap().restores, 1);
+            let _ = (x_meta, x_flen);
+            let _ = std::fs::remove_dir_all(&disk_dir);
+            eprintln!("[#1150 MEMCHECK HARNESS] PASSED 100% 0-ULP!");
+            return;
+        }
+
+        // === 1. Primary ABBA (N=12, Warm & Cold Page Cache Separated): D = x_bytes ===
+        for (label, cold_os) in [("primary_warm", false), ("primary_cold", true)] {
+            if let Some(ref f) = only_filter {
+                if f != label {
+                    continue;
+                }
+            }
+            // Warmup pair (not recorded)
+            for arm_b in [false, true] {
+                let (mut mgr, _, _) = setup_state(
+                    &mut gpu, x_bytes, arm_b, &x_base, &seed_x, &y_ext, &seed_y, false,
+                );
+                if cold_os {
+                    mgr.disk_park.as_ref().unwrap().drop_all_page_caches();
+                }
+                let _ = run_turn_verify(&mut gpu, &mut mgr, &t_branch, &ref_t_ids, &ref_t_hashes);
+            }
+
+            let mut a_ttft = Vec::new();
+            let mut b_ttft = Vec::new();
+            let mut a_dec = Vec::new();
+            let mut b_dec = Vec::new();
+            let mut a_vram = Vec::new();
+            let mut b_vram = Vec::new();
+            let mut a_rss = Vec::new();
+            let mut b_rss = Vec::new();
+            let mut b_write = Vec::new();
+            let mut b_read = Vec::new();
+            let mut b_sha = Vec::new();
+            let mut b_h2d = Vec::new();
+            let mut b_pf = Vec::new();
+            let mut a_pf = Vec::new();
+            let mut wins = 0usize;
+            let mut last_meta = (0usize, 0usize, 0usize, 0usize, 0u64, 0usize, 0usize, 0usize);
+
+            for r in 0..rounds {
+                let order = if r % 2 == 0 {
+                    [false, true]
+                } else {
+                    [true, false]
+                };
+                let mut ra = 0.0;
+                let mut rb = 0.0;
+                for arm_b in order {
+                    let (mut mgr, x_meta_before, x_flen_before) = setup_state(
+                        &mut gpu, x_bytes, arm_b, &x_base, &seed_x, &y_ext, &seed_y, false,
+                    );
+                    if cold_os {
+                        mgr.disk_park.as_ref().unwrap().drop_all_page_caches();
+                    }
+                    let m =
+                        run_turn_verify(&mut gpu, &mut mgr, &t_branch, &ref_t_ids, &ref_t_hashes);
+                    let disk = mgr.disk_park.as_ref().unwrap();
+                    let st = disk.budget_state();
+                    assert_eq!(st.open_read_retained_bytes, 0);
+                    assert_eq!(st.queued_write_bytes, 0);
+                    assert!(st.accounted_bytes() <= st.disk_budget_bytes);
+                    if arm_b {
+                        assert_eq!(m.reuse, 65_536, "{label}: B must restore X(65,536)");
+                        assert_eq!(m.rows, 128, "{label}: B must prefill 128 rows");
+                        assert_eq!(mgr.disk_park_oversized_skipped_1150, 1);
+                        assert_eq!(disk.parks, 1, "{label}: Y write count must be 0 (only X=1)");
+                        assert_eq!(disk.superseded_drops, 0, "{label}: X must not be dropped");
+                        assert_eq!(disk.evictions, 0, "{label}: X must not be evicted");
+                        assert_eq!(disk.restores, 1, "{label}: T must read X exactly once");
+                        let after_meta = disk.first_entry_audit_meta_1150().unwrap();
+                        assert_eq!(after_meta.0, x_meta_before.0, "X session_id unchanged");
+                        assert_eq!(after_meta.1, x_meta_before.1, "X hash unchanged");
+                        assert_eq!(after_meta.4, x_meta_before.4, "X total_bytes unchanged");
+                        assert_eq!(
+                            after_meta.3,
+                            x_meta_before.3 + 1,
+                            "X reuse incremented by T"
+                        );
+                        let x_path = disk.first_entry_file_path().unwrap();
+                        assert_eq!(std::fs::metadata(&x_path).unwrap().len(), x_flen_before);
+                        rb = m.ttft_ms;
+                        b_ttft.push(m.ttft_ms);
+                        b_dec.push(m.dec_tps);
+                        b_vram.push(m.vram_mib);
+                        b_rss.push(m.rss_mib);
+                        b_write.push(m.write_ms);
+                        b_read.push(m.read_ms);
+                        b_sha.push(m.sha_ms);
+                        b_h2d.push(m.h2d_ms);
+                        b_pf.push(m.prefill_ms);
+                        last_meta.1 = m.reuse;
+                        last_meta.3 = m.rows;
+                        last_meta.4 = m.disk_file_bytes;
+                        last_meta.5 = m.pool_spare_bytes;
+                        last_meta.6 = m.pending_unlinks;
+                        last_meta.7 = m.accounted_bytes;
+                    } else {
+                        assert_eq!(m.reuse, 0, "{label}: A loses X and falls back to cold");
+                        assert_eq!(m.rows, 65_664, "{label}: A must prefill 65,664 rows");
+                        assert_eq!(disk.parks, 1, "{label}: Y write fails in A too");
+                        assert_eq!(disk.superseded_drops, 1, "{label}: A drops X via #966");
+                        ra = m.ttft_ms;
+                        a_ttft.push(m.ttft_ms);
+                        a_dec.push(m.dec_tps);
+                        a_vram.push(m.vram_mib);
+                        a_rss.push(m.rss_mib);
+                        a_pf.push(m.prefill_ms);
+                        last_meta.0 = m.reuse;
+                        last_meta.2 = m.rows;
+                    }
+                }
+                if rb < ra {
+                    wins += 1;
+                }
+            }
+            let am = med(&mut a_ttft);
+            let bm = med(&mut b_ttft);
+            let ap95 = p95(&mut a_ttft);
+            let bp95 = p95(&mut b_ttft);
+            let pct = (bm - am) / am.max(1e-6) * 100.0;
+            let adm = med(&mut a_dec);
+            let bdm = med(&mut b_dec);
+            let dpct = (bdm - adm) / adm.max(1e-6) * 100.0;
+            let av = med(&mut a_vram);
+            let bv = med(&mut b_vram);
+            let ar = med(&mut a_rss);
+            let br = med(&mut b_rss);
+            let (_, hwm) = read_rss_mib();
+            eprintln!(
+                "[#1150 ABBA] {label:14} | reuse: {:5}->{:5} | rows: {:5}->{:5} | TTFT med: {am:7.2}->{bm:7.2}ms ({pct:+6.2}%, {wins}/{rounds}) p95: {ap95:7.2}->{bp95:7.2}ms | dec: {adm:.1}->{bdm:.1} ({dpct:+.2}%) | phases(B): w={:.1} r={:.1} sha={:.1} h2d={:.1} pf={:.1}ms (A pf={:.1}ms) | vram: {av:.0}->{bv:.0}MiB ({:+.0}) | rss: {ar:.0}->{br:.0}MiB (HWM {hwm:.0}) | pool+spare={}B file={}B acct={}B pend={}",
+                last_meta.0,
+                last_meta.1,
+                last_meta.2,
+                last_meta.3,
+                med(&mut b_write),
+                med(&mut b_read),
+                med(&mut b_sha),
+                med(&mut b_h2d),
+                med(&mut b_pf),
+                med(&mut a_pf),
+                bv - av,
+                last_meta.5,
+                last_meta.4,
+                last_meta.7,
+                last_meta.6,
+            );
+            if !cold_os {
+                assert!(
+                    pct <= -20.0,
+                    "{label}: expected >=20% TTFT reduction, got {pct:+.2}%"
+                );
+                if rounds >= 12 {
+                    assert!(
+                        wins >= 10,
+                        "{label}: expected >=10/12 wins, got {wins}/{rounds}"
+                    );
+                }
+            } else {
+                assert!(pct <= 2.0, "{label}: cold TTFT regression {pct:+.2}%");
+            }
+            assert!(dpct >= -2.0, "{label}: decode regression {dpct:+.2}%");
+            assert!(
+                bv - av <= 16.0,
+                "{label}: VRAM delta {:.1} > 16 MiB",
+                bv - av
+            );
+        }
+
+        // === 2. 1 GiB Fixed Budget Check (X = 32K, Y = 64K) ===
+        if only_filter.as_deref().is_none_or(|f| f == "1gib") {
+            gpu.reset_slot(0).unwrap();
+            let _ = gpu.prefill_slot_chunk(0, &x_32k, false).unwrap();
+            let x32_bytes = gpu
+                .exact_stream_park_bytes(0, GdnRestQuantMode::ExactFp32)
+                .unwrap();
+            let seed_x32 = gpu
+                .park_slot_snapshot(0, GdnRestQuantMode::ExactFp32)
+                .unwrap();
+            gpu.reset_slot(0).unwrap();
+            let _ = gpu.prefill_slot_chunk(0, &y_64k, false).unwrap();
+            let y64_bytes = gpu
+                .exact_stream_park_bytes(0, GdnRestQuantMode::ExactFp32)
+                .unwrap();
+            let seed_y64 = gpu
+                .park_slot_snapshot(0, GdnRestQuantMode::ExactFp32)
+                .unwrap();
+            assert!(
+                x32_bytes <= gib1 && gib1 < y64_bytes,
+                "1 GiB check requires x32 ({x32_bytes}) <= 1 GiB ({gib1}) < y64 ({y64_bytes})"
+            );
+            let mut a32 = Vec::new();
+            let mut b32 = Vec::new();
+            let mut wins32 = 0usize;
+            for r in 0..rounds {
+                let order = if r % 2 == 0 {
+                    [false, true]
+                } else {
+                    [true, false]
+                };
+                let (mut ra, mut rb) = (0.0, 0.0);
+                for arm_b in order {
+                    let (mut mgr, _, _) = setup_state(
+                        &mut gpu, gib1, arm_b, &x_32k, &seed_x32, &y_64k, &seed_y64, false,
+                    );
+                    let m =
+                        run_turn_verify(&mut gpu, &mut mgr, &t_32k, &ref_t32_ids, &ref_t32_hashes);
+                    if arm_b {
+                        assert_eq!(m.reuse, 32_768);
+                        assert_eq!(m.rows, 128);
+                        rb = m.ttft_ms;
+                        b32.push(m.ttft_ms);
+                    } else {
+                        assert_eq!(m.reuse, 0);
+                        assert_eq!(m.rows, 32_896);
+                        ra = m.ttft_ms;
+                        a32.push(m.ttft_ms);
+                    }
+                }
+                if rb < ra {
+                    wins32 += 1;
+                }
+            }
+            let am = med(&mut a32);
+            let bm = med(&mut b32);
+            let pct = (bm - am) / am.max(1e-6) * 100.0;
+            eprintln!(
+                "[#1150 1GiB] X32k={x32_bytes}B <= 1GiB < Y64k={y64_bytes}B | TTFT med: {am:.2}->{bm:.2}ms ({pct:+.2}%, {wins32}/{rounds}) | 0-ULP PASS"
+            );
+            assert!(pct <= -20.0);
+        }
+
+        // === 3. Controls & Boundaries (y-1, y, y+1, unrelated Y, tail rewrite w/ & w/o ckpt, #1113, corrupt) ===
+        if only_filter.as_deref().is_none_or(|f| f == "controls") {
+            let mut y_q = y_ext.clone();
+            y_q.extend(std::iter::repeat_n(60_200u32, 128));
+
+            // 3a. Exact boundary `D == y_bytes` ABBA control: MUST pass `#1150`, admit `Y`, zero regression!
+            let mut a_eq = Vec::new();
+            let mut b_eq = Vec::new();
+            let mut a_eq_dec = Vec::new();
+            let mut b_eq_dec = Vec::new();
+            for r in 0..rounds {
+                let order = if r % 2 == 0 {
+                    [false, true]
+                } else {
+                    [true, false]
+                };
+                for arm_b in order {
+                    let (mut mgr, _, _) = setup_state(
+                        &mut gpu, y_bytes, arm_b, &x_base, &seed_x, &y_ext, &seed_y, false,
+                    );
+                    let m = run_turn_verify(&mut gpu, &mut mgr, &y_q, &ref_y_ids, &ref_y_hashes);
+                    assert_eq!(
+                        m.reuse, 65_600,
+                        "D == y_bytes must admit Y and hit Y on revisit"
+                    );
+                    assert_eq!(m.rows, 128);
+                    assert_eq!(mgr.disk_park_oversized_skipped_1150, 0);
+                    if arm_b {
+                        b_eq.push(m.ttft_ms);
+                        b_eq_dec.push(m.dec_tps);
+                    } else {
+                        a_eq.push(m.ttft_ms);
+                        a_eq_dec.push(m.dec_tps);
+                    }
+                }
+            }
+            let ap95 = p95(&mut a_eq);
+            let bp95 = p95(&mut b_eq);
+            let p95_pct = (bp95 - ap95) / ap95.max(1e-6) * 100.0;
+            let adm = med(&mut a_eq_dec);
+            let bdm = med(&mut b_eq_dec);
+            let dpct = (bdm - adm) / adm.max(1e-6) * 100.0;
+            eprintln!(
+                "[#1150 CTRL y==D] TTFT p95: {ap95:.2}->{bp95:.2}ms ({p95_pct:+.2}%) | dec: {adm:.1}->{bdm:.1} ({dpct:+.2}%) | 0-ULP PASS"
+            );
+            assert!(p95_pct <= 2.0, "y==D control p95 regression {p95_pct:+.2}%");
+            assert!(dpct >= -2.0, "y==D control decode regression {dpct:+.2}%");
+
+            // 3b. `D == y_bytes - 1` (oversized by 1 byte -> preserves X) & `D == y_bytes + 1` (admits Y)
+            {
+                let (mut mgr_m1, _, _) = setup_state(
+                    &mut gpu,
+                    y_bytes - 1,
+                    true,
+                    &x_base,
+                    &seed_x,
+                    &y_ext,
+                    &seed_y,
+                    false,
+                );
+                let m =
+                    run_turn_verify(&mut gpu, &mut mgr_m1, &t_branch, &ref_t_ids, &ref_t_hashes);
+                assert_eq!(m.reuse, 65_536);
+                assert_eq!(mgr_m1.disk_park_oversized_skipped_1150, 1);
+
+                let (mut mgr_p1, _, _) = setup_state(
+                    &mut gpu,
+                    y_bytes + 1,
+                    true,
+                    &x_base,
+                    &seed_x,
+                    &y_ext,
+                    &seed_y,
+                    false,
+                );
+                let m2 = run_turn_verify(&mut gpu, &mut mgr_p1, &y_q, &ref_y_ids, &ref_y_hashes);
+                assert_eq!(m2.reuse, 65_600);
+                assert_eq!(mgr_p1.disk_park_oversized_skipped_1150, 0);
+            }
+
+            // 3c. Unrelated Y (`y > D` preserves X; `D == y_bytes` evicts X normally)
+            {
+                gpu.reset_slot(0).unwrap();
+                let _ = gpu.prefill_slot_chunk(0, &y_unrelated, false).unwrap();
+                let seed_u = gpu
+                    .park_slot_snapshot(0, GdnRestQuantMode::ExactFp32)
+                    .unwrap();
+                let (mut mgr_u, _, _) = setup_state(
+                    &mut gpu,
+                    x_bytes,
+                    true,
+                    &x_base,
+                    &seed_x,
+                    &y_unrelated,
+                    &seed_u,
+                    false,
+                );
+                let mu =
+                    run_turn_verify(&mut gpu, &mut mgr_u, &t_branch, &ref_t_ids, &ref_t_hashes);
+                assert_eq!(mu.reuse, 65_536);
+                assert_eq!(mgr_u.disk_park_oversized_skipped_1150, 1);
+            }
+
+            // 3d. `#1113` decoded Y control: skipped by `#1113` BEFORE `#1150`
+            {
+                let (mut mgr_dec, _, _) = setup_state(
+                    &mut gpu, x_bytes, true, &x_base, &seed_x, &y_ext, &seed_y, true,
+                );
+                let mdec =
+                    run_turn_verify(&mut gpu, &mut mgr_dec, &t_branch, &ref_t_ids, &ref_t_hashes);
+                assert_eq!(mdec.reuse, 65_536);
+                assert_eq!(mgr_dec.park_skipped_decoded_1113, 1);
+                assert_eq!(mgr_dec.disk_park_oversized_skipped_1150, 0);
+            }
+
+            // 3e. Corrupted X file control: Arm B preserves X on oversized Y, then corrupt X
+            //     falls back fail-closed to cold prefill with 100% 0-ULP!
+            {
+                let (mut mgr_c, _, _) = setup_state(
+                    &mut gpu, x_bytes, true, &x_base, &seed_x, &y_ext, &seed_y, false,
+                );
+                let path = mgr_c
+                    .disk_park
+                    .as_ref()
+                    .unwrap()
+                    .first_entry_file_path()
+                    .unwrap();
+                // Flip 1 byte in X's payload to simulate bit-rot
+                use std::io::{Read, Seek, SeekFrom, Write};
+                let mut f = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&path)
+                    .unwrap();
+                let mut b = [0u8; 1];
+                f.seek(SeekFrom::Start(4096)).unwrap();
+                f.read_exact(&mut b).unwrap();
+                b[0] ^= 0xFF;
+                f.seek(SeekFrom::Start(4096)).unwrap();
+                f.write_all(&b).unwrap();
+                drop(f);
+
+                let mc =
+                    run_turn_verify(&mut gpu, &mut mgr_c, &t_branch, &ref_t_ids, &ref_t_hashes);
+                assert_eq!(
+                    mc.reuse, 0,
+                    "corrupted X must fall back fail-closed to cold 0-ULP"
+                );
+                assert_eq!(mc.rows, 65_664);
+                assert_eq!(mgr_c.disk_park_oversized_skipped_1150, 1);
+            }
+            eprintln!("[#1150 CONTROLS] ALL 5 GPU boundary/control checks PASSED 100% 0-ULP!");
+        }
+        let _ = std::fs::remove_dir_all(&disk_dir);
     }
 }

@@ -3161,6 +3161,14 @@ pub const fn disk_victim_better_1131_ir(now_tick: u64, max_idle_age: u64, a_reus
     ({ let idle_a: u64 = (now_tick).saturating_sub(a_last_tick); ({ let idle_b: u64 = (now_tick).saturating_sub(b_last_tick); ({ let num_a: u64 = ((1u64).saturating_add(({ let _a = a_reuse; let _b = 1024u64; if _a <= _b { _a } else { _b } }))).saturating_mul(({ let _a = ({ let _a = a_tokens; let _b = 1u64; if _a >= _b { _a } else { _b } }); let _b = 1048576u64; if _a <= _b { _a } else { _b } })); ({ let den_a: u64 = ((1u64).saturating_add(({ let _a = idle_a; let _b = 65536u64; if _a <= _b { _a } else { _b } }))).saturating_mul(({ let _a = ({ let _a = a_mib; let _b = 1u64; if _a >= _b { _a } else { _b } }); let _b = 65536u64; if _a <= _b { _a } else { _b } })); ({ let num_b: u64 = ((1u64).saturating_add(({ let _a = b_reuse; let _b = 1024u64; if _a <= _b { _a } else { _b } }))).saturating_mul(({ let _a = ({ let _a = b_tokens; let _b = 1u64; if _a >= _b { _a } else { _b } }); let _b = 1048576u64; if _a <= _b { _a } else { _b } })); ({ let den_b: u64 = ((1u64).saturating_add(({ let _a = idle_b; let _b = 65536u64; if _a <= _b { _a } else { _b } }))).saturating_mul(({ let _a = ({ let _a = b_mib; let _b = 1u64; if _a >= _b { _a } else { _b } }); let _b = 65536u64; if _a <= _b { _a } else { _b } })); ({ let lhs: u64 = (num_a).saturating_mul(den_b); ({ let rhs: u64 = (num_b).saturating_mul(den_a); (if (((max_idle_age) < (idle_a)) && ((idle_b) <= (max_idle_age))) { true } else { (if (((idle_a) <= (max_idle_age)) && ((max_idle_age) < (idle_b))) { false } else { (if ((lhs) < (rhs)) { true } else { (if ((rhs) < (lhs)) { false } else { (if ((a_last_tick) < (b_last_tick)) { true } else { (if ((b_last_tick) < (a_last_tick)) { false } else { (if ((a_tokens) < (b_tokens)) { true } else { (if ((b_tokens) < (a_tokens)) { false } else { ((a_session_id) < (b_session_id)) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) })
 }
 
+/// Lean SSOT #1150: allow #966 drop_superseded + NVMe stream-park iff exact_bytes_known && 0 < incoming_bytes && incoming_bytes <= disk_budget_bytes.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn can_proceed_disk_park_superseded_1150_ir(exact_bytes_known: bool, incoming_bytes: u64, disk_budget_bytes: u64) -> bool {
+    ((exact_bytes_known && ((0u64) < (incoming_bytes))) && ((incoming_bytes) <= (disk_budget_bytes)))
+}
+
 /// SSOT #1129 Qwen4 special/control token membership (`tid >= 248_044`).
 #[inline]
 #[rustfmt::skip]
