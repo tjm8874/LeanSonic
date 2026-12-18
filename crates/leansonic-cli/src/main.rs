@@ -3892,6 +3892,18 @@ fn cmd_statetier_bench(args: &[String]) -> Result<(), String> {
 
 fn main() -> ExitCode {
     let raw_args: Vec<String> = env::args().collect();
+    // Subcommands with their own flag namespaces (`reap-prune` uses `--top-k` as MoE router
+    // active-expert count, NOT inference sampling top-k, `#1162`) MUST be dispatched BEFORE
+    // global inference flag parsing consumes those flags.
+    if raw_args.get(1).map(|s| s.as_str()) == Some("reap-prune") {
+        return match cmd_reap_prune(&raw_args[2..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("[ERROR] {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let is_dump_or_init = matches!(
         raw_args.get(1).map(|s| s.as_str()),
         Some("init-config" | "dump-config")
@@ -4381,31 +4393,46 @@ fn cmd_reap_prune(args: &[String]) -> Result<(), String> {
     let mut keep_csv: Option<String> = None;
     let mut i = 0usize;
     while i < args.len() {
-        match args[i].as_str() {
-            "--src" => {
-                i += 1;
-                src = args.get(i).cloned();
-            }
-            "--dst" => {
-                i += 1;
-                dst = args.get(i).cloned();
-            }
-            "--num-experts" => {
-                i += 1;
-                num_experts = args.get(i).and_then(|s| s.parse::<usize>().ok());
-            }
-            "--top-k" => {
-                i += 1;
-                top_k = args
-                    .get(i)
+        let arg = args[i].as_str();
+        if arg == "--src" {
+            i += 1;
+            src = args.get(i).cloned();
+        } else if let Some(v) = arg.strip_prefix("--src=") {
+            src = Some(v.to_string());
+        } else if arg == "--dst" {
+            i += 1;
+            dst = args.get(i).cloned();
+        } else if let Some(v) = arg.strip_prefix("--dst=") {
+            dst = Some(v.to_string());
+        } else if arg == "--num-experts" {
+            i += 1;
+            num_experts = Some(
+                args.get(i)
                     .and_then(|s| s.parse::<usize>().ok())
-                    .ok_or_else(|| "invalid --top-k".to_string())?;
-            }
-            "--keep-indices" => {
-                i += 1;
-                keep_csv = args.get(i).cloned();
-            }
-            other => return Err(format!("unrecognized reap-prune flag: {other}")),
+                    .ok_or_else(|| "invalid --num-experts".to_string())?,
+            );
+        } else if let Some(v) = arg.strip_prefix("--num-experts=") {
+            num_experts = Some(
+                v.parse::<usize>()
+                    .map_err(|_| "invalid --num-experts".to_string())?,
+            );
+        } else if arg == "--top-k" {
+            i += 1;
+            top_k = args
+                .get(i)
+                .and_then(|s| s.parse::<usize>().ok())
+                .ok_or_else(|| "invalid --top-k".to_string())?;
+        } else if let Some(v) = arg.strip_prefix("--top-k=") {
+            top_k = v
+                .parse::<usize>()
+                .map_err(|_| "invalid --top-k".to_string())?;
+        } else if arg == "--keep-indices" {
+            i += 1;
+            keep_csv = args.get(i).cloned();
+        } else if let Some(v) = arg.strip_prefix("--keep-indices=") {
+            keep_csv = Some(v.to_string());
+        } else {
+            return Err(format!("unrecognized reap-prune flag: {arg}"));
         }
         i += 1;
     }
