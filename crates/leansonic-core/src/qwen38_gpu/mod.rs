@@ -46,72 +46,76 @@ use crate::safetensors::ShardedSafeTensors;
 const CUDA_HEADER_SRC: &str = include_str!("../../../../kernels/include/leansonic_verified.cuh");
 const CUDA_QWEN38_SRC: &str = include_str!("../../../../kernels/qwen38_sm120.cu");
 
-pub const Q38_D: usize = 2560;
-pub const Q38_HC: usize = 4;
-pub const Q38_HC_D: usize = 10_240;
-pub const Q38_HC_LOW: usize = 320;
-pub const Q38_LAYERS: usize = 48;
-pub const Q38_VOCAB: usize = 248_320;
-pub const Q38_EXP: usize = 512;
-pub const Q38_TOP_K: usize = 10;
-pub const Q38_MOE_FF: usize = 640;
-pub const Q38_PLE_SHARDS: usize = 128;
-pub const Q38_PLE_SHARD_ROWS: i64 = 2_500_012;
-pub const Q38_PLE_EOS_ID: i64 = 248_044;
-pub const Q38_MAX_BATCH: usize = 64;
-pub const Q38_MAX_VERIFY_BATCH: usize = 16;
-const PLE_RING_SLOTS: usize = 256;
+pub const Q38_D: usize = crate::generated_spec::Q38_D_SSOT;
+pub const Q38_HC: usize = crate::generated_spec::Q38_HC_SSOT;
+pub const Q38_HC_D: usize = crate::generated_spec::Q38_HC_D_SSOT;
+pub const Q38_HC_LOW: usize = crate::generated_spec::Q38_HC_LOW_SSOT;
+pub const Q38_LAYERS: usize = crate::generated_spec::Q38_LAYERS_SSOT;
+pub const Q38_VOCAB: usize = crate::generated_spec::Q38_VOCAB_SSOT;
+pub const Q38_EXP: usize = crate::generated_spec::Q38_EXP_SSOT;
+pub const Q38_TOP_K: usize = crate::generated_spec::Q38_TOP_K_SSOT;
+pub const Q38_MOE_FF: usize = crate::generated_spec::Q38_MOE_FF_SSOT;
+pub const Q38_PLE_SHARDS: usize = crate::generated_spec::Q38_PLE_SHARDS_SSOT;
+pub const Q38_PLE_SHARD_ROWS: i64 = crate::generated_spec::Q38_PLE_SHARD_ROWS_SSOT;
+pub const Q38_PLE_EOS_ID: i64 = crate::generated_spec::Q38_PLE_EOS_ID_SSOT;
+pub const Q38_MAX_BATCH: usize = crate::generated_spec::Q38_MAX_BATCH_SSOT;
+pub const Q38_MAX_VERIFY_BATCH: usize = crate::generated_spec::Q38_MAX_VERIFY_BATCH_SSOT;
+const PLE_RING_SLOTS: usize = crate::generated_spec::Q38_PLE_RING_SLOTS_SSOT;
 
 // Uncompressed `1,500 MiB` `switch_mlp` layer slab fallback offsets
-const SW_W_BYTES: usize = 419_430_400; // 400 MiB
-const SW_SB_BYTES: usize = 52_428_800; //  50 MiB
-const SW_PROJ_BYTES: usize = SW_W_BYTES + 2 * SW_SB_BYTES; // 500 MiB
-const SW_LAYER_BYTES: usize = 3 * SW_PROJ_BYTES; // 1,500 MiB
+const SW_W_BYTES: usize = crate::generated_spec::Q38_SW_W_BYTES_SSOT; // 400 MiB
+const SW_SB_BYTES: usize = crate::generated_spec::Q38_SW_SB_BYTES_SSOT; //  50 MiB
+const SW_PROJ_BYTES: usize = crate::generated_spec::Q38_SW_PROJ_BYTES_SSOT; // 500 MiB
+const SW_LAYER_BYTES: usize = crate::generated_spec::Q38_SW_LAYER_BYTES_SSOT; // 1,500 MiB
 
-const OFF_GATE_W: usize = 0;
-const OFF_GATE_SC: usize = SW_W_BYTES;
-const OFF_GATE_BI: usize = SW_W_BYTES + SW_SB_BYTES;
-const OFF_UP_W: usize = SW_PROJ_BYTES;
-const OFF_UP_SC: usize = SW_PROJ_BYTES + SW_W_BYTES;
-const OFF_UP_BI: usize = SW_PROJ_BYTES + SW_W_BYTES + SW_SB_BYTES;
-const OFF_DOWN_W: usize = 2 * SW_PROJ_BYTES;
-const OFF_DOWN_SC: usize = 2 * SW_PROJ_BYTES + SW_W_BYTES;
-const OFF_DOWN_BI: usize = 2 * SW_PROJ_BYTES + SW_W_BYTES + SW_SB_BYTES;
+const OFF_GATE_W: usize = crate::generated_spec::Q38_OFF_GATE_W_SSOT;
+const OFF_GATE_SC: usize = crate::generated_spec::Q38_OFF_GATE_SC_SSOT;
+const OFF_GATE_BI: usize = crate::generated_spec::Q38_OFF_GATE_BI_SSOT;
+const OFF_UP_W: usize = crate::generated_spec::Q38_OFF_UP_W_SSOT;
+const OFF_UP_SC: usize = crate::generated_spec::Q38_OFF_UP_SC_SSOT;
+const OFF_UP_BI: usize = crate::generated_spec::Q38_OFF_UP_BI_SSOT;
+const OFF_DOWN_W: usize = crate::generated_spec::Q38_OFF_DOWN_W_SSOT;
+const OFF_DOWN_SC: usize = crate::generated_spec::Q38_OFF_DOWN_SC_SSOT;
+const OFF_DOWN_BI: usize = crate::generated_spec::Q38_OFF_DOWN_BI_SSOT;
 
 // `0-ULP` lossless `24-bit` (`Z24`: `50 MiB` `lo_u32` + `25 MiB` `hi_u32`) `1,425 MiB` `switch_mlp` slab
-const SW_GROUPS_PER_PROJ: usize = 26_214_400; // `512 * 640 * 80 == 512 * 2560 * 20`
-const SW_Z24_LO_BYTES: usize = SW_GROUPS_PER_PROJ * 2; // 50 MiB
-const SW_Z24_HI_BYTES: usize = SW_GROUPS_PER_PROJ; // 25 MiB
-const SW_Z24_PROJ_BYTES: usize = SW_W_BYTES + SW_Z24_LO_BYTES + SW_Z24_HI_BYTES; // 475 MiB
-const SW_Z24_LAYER_BYTES: usize = 3 * SW_Z24_PROJ_BYTES; // 1,425 MiB
+const SW_GROUPS_PER_PROJ: usize = crate::generated_spec::Q38_SW_GROUPS_PER_PROJ_SSOT; // `512 * 640 * 80 == 512 * 2560 * 20`
+const SW_Z24_LO_BYTES: usize = crate::generated_spec::Q38_SW_Z24_LO_BYTES_SSOT; // 50 MiB
+const SW_Z24_HI_BYTES: usize = crate::generated_spec::Q38_SW_Z24_HI_BYTES_SSOT; // 25 MiB
+const SW_Z24_PROJ_BYTES: usize = crate::generated_spec::Q38_SW_Z24_PROJ_BYTES_SSOT; // 475 MiB
+const SW_Z24_LAYER_BYTES: usize = crate::generated_spec::Q38_SW_Z24_LAYER_BYTES_SSOT; // 1,425 MiB
 
-const ZOFF_GATE_W: usize = 0;
-const ZOFF_GATE_LO: usize = SW_W_BYTES;
-const ZOFF_GATE_HI: usize = SW_W_BYTES + SW_Z24_LO_BYTES;
-const ZOFF_UP_W: usize = SW_Z24_PROJ_BYTES;
-const ZOFF_UP_LO: usize = SW_Z24_PROJ_BYTES + SW_W_BYTES;
-const ZOFF_UP_HI: usize = SW_Z24_PROJ_BYTES + SW_W_BYTES + SW_Z24_LO_BYTES;
-const ZOFF_DOWN_W: usize = 2 * SW_Z24_PROJ_BYTES;
-const ZOFF_DOWN_LO: usize = 2 * SW_Z24_PROJ_BYTES + SW_W_BYTES;
-const ZOFF_DOWN_HI: usize = 2 * SW_Z24_PROJ_BYTES + SW_W_BYTES + SW_Z24_LO_BYTES;
+const ZOFF_GATE_W: usize = crate::generated_spec::Q38_ZOFF_GATE_W_SSOT;
+const ZOFF_GATE_LO: usize = crate::generated_spec::Q38_ZOFF_GATE_LO_SSOT;
+const ZOFF_GATE_HI: usize = crate::generated_spec::Q38_ZOFF_GATE_HI_SSOT;
+const ZOFF_UP_W: usize = crate::generated_spec::Q38_ZOFF_UP_W_SSOT;
+const ZOFF_UP_LO: usize = crate::generated_spec::Q38_ZOFF_UP_LO_SSOT;
+const ZOFF_UP_HI: usize = crate::generated_spec::Q38_ZOFF_UP_HI_SSOT;
+const ZOFF_DOWN_W: usize = crate::generated_spec::Q38_ZOFF_DOWN_W_SSOT;
+const ZOFF_DOWN_LO: usize = crate::generated_spec::Q38_ZOFF_DOWN_LO_SSOT;
+const ZOFF_DOWN_HI: usize = crate::generated_spec::Q38_ZOFF_DOWN_HI_SSOT;
 
 // Byte offsets inside the `30,720,000`-byte (`29.30 MiB`) compact `Top-10` staging slab (`MmapCompact`)
-const EX_W_BYTES: usize = SW_W_BYTES / Q38_EXP; // 819,200 B
-const EX_SB_BYTES: usize = SW_SB_BYTES / Q38_EXP; // 102,400 B
-const COMPACT_W_BYTES: usize = Q38_TOP_K * EX_W_BYTES;
-const COMPACT_SB_BYTES: usize = Q38_TOP_K * EX_SB_BYTES;
-const COMPACT_PROJ_BYTES: usize = COMPACT_W_BYTES + 2 * COMPACT_SB_BYTES;
-const COMPACT_TOTAL_BYTES: usize = 3 * COMPACT_PROJ_BYTES;
+const EX_W_BYTES: usize = crate::generated_spec::Q38_EX_W_BYTES_SSOT; // 819,200 B
+const EX_SB_BYTES: usize = crate::generated_spec::Q38_EX_SB_BYTES_SSOT; // 102,400 B
+const COMPACT_W_BYTES: usize = crate::generated_spec::Q38_COMPACT_W_BYTES_SSOT;
+const COMPACT_SB_BYTES: usize = crate::generated_spec::Q38_COMPACT_SB_BYTES_SSOT;
+const COMPACT_PROJ_BYTES: usize = crate::generated_spec::Q38_COMPACT_PROJ_BYTES_SSOT;
+const COMPACT_TOTAL_BYTES: usize = crate::generated_spec::Q38_COMPACT_TOTAL_BYTES_SSOT;
 
-const COFF_GATE_W: usize = 0;
-const COFF_GATE_SC: usize = COMPACT_W_BYTES;
-const COFF_GATE_BI: usize = COMPACT_W_BYTES + COMPACT_SB_BYTES;
-const COFF_UP_W: usize = COMPACT_PROJ_BYTES;
-const COFF_UP_SC: usize = COMPACT_PROJ_BYTES + COMPACT_W_BYTES;
-const COFF_UP_BI: usize = COMPACT_PROJ_BYTES + COMPACT_W_BYTES + COMPACT_SB_BYTES;
-const COFF_DOWN_W: usize = 2 * COMPACT_PROJ_BYTES;
-const COFF_DOWN_SC: usize = 2 * COMPACT_PROJ_BYTES + COMPACT_W_BYTES;
-const COFF_DOWN_BI: usize = 2 * COMPACT_PROJ_BYTES + COMPACT_W_BYTES + COMPACT_SB_BYTES;
+const COFF_GATE_W: usize = crate::generated_spec::Q38_COFF_GATE_W_SSOT;
+const COFF_GATE_SC: usize = crate::generated_spec::Q38_COFF_GATE_SC_SSOT;
+const COFF_GATE_BI: usize = crate::generated_spec::Q38_COFF_GATE_BI_SSOT;
+const COFF_UP_W: usize = crate::generated_spec::Q38_COFF_UP_W_SSOT;
+const COFF_UP_SC: usize = crate::generated_spec::Q38_COFF_UP_SC_SSOT;
+const COFF_UP_BI: usize = crate::generated_spec::Q38_COFF_UP_BI_SSOT;
+const COFF_DOWN_W: usize = crate::generated_spec::Q38_COFF_DOWN_W_SSOT;
+const COFF_DOWN_SC: usize = crate::generated_spec::Q38_COFF_DOWN_SC_SSOT;
+const COFF_DOWN_BI: usize = crate::generated_spec::Q38_COFF_DOWN_BI_SSOT;
+const _: () = {
+    assert!(SW_PROJ_BYTES == SW_W_BYTES + 2 * SW_SB_BYTES);
+    assert!(COMPACT_PROJ_BYTES == COMPACT_W_BYTES + 2 * COMPACT_SB_BYTES);
+};
 
 macro_rules! kargs {
     ($($arg:ident),+ $(,)?) => {
@@ -1919,7 +1923,7 @@ impl VerifyCkptSlab {
     }
 }
 
-const GDN_VERIFY_REPLAY_FLOATS: usize = 8_288;
+const GDN_VERIFY_REPLAY_FLOATS: usize = crate::generated_spec::Q38_GDN_VERIFY_REPLAY_FLOATS_SSOT;
 
 struct Qwen38VerifyRowCkpt {
     cap_rows: usize,
@@ -1939,10 +1943,10 @@ enum BatchLogitMode {
     AllVerifyLogits,
 }
 
-const Q38_QSA_N_KV: usize = 2;
-const Q38_QSA_N_Q_HEAD: usize = 24;
-const Q38_QSA_HD: usize = 256;
-const Q38_QSA_ROPE_DIM: usize = 64;
+const Q38_QSA_N_KV: usize = crate::generated_spec::Q38_QSA_N_KV_SSOT;
+const Q38_QSA_N_Q_HEAD: usize = crate::generated_spec::Q38_QSA_N_Q_HEAD_SSOT;
+const Q38_QSA_HD: usize = crate::generated_spec::Q38_QSA_HD_SSOT;
+const Q38_QSA_ROPE_DIM: usize = crate::generated_spec::Q38_QSA_ROPE_DIM_SSOT;
 
 const Q38_BASIN_SLOTS_CAP: usize = Q38_LAYERS + crate::qwen38_loop_adapter::Q38_LOOP_CORE_LEN;
 
