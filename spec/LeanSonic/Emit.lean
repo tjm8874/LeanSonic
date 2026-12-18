@@ -401,6 +401,14 @@ def emitRustSpec : String :=
     , "pub const REAP_ROUTING_BPS_SCALE_SSOT: u64 = " ++ toString LeanSonic.Proofs.ReapExpertPruning1146.reapRoutingBpsScale1146 ++ ";"
     , "pub const REAP_DYNAMIC_PRUNE_DEFAULT_BPS_SSOT: u64 = " ++ toString LeanSonic.Proofs.ReapExpertPruning1146.reapDynamicPruneDefaultBps1146 ++ ";"
     , ""
+    , "// Issue #1171: HTTP Disconnect POLLRDHUP Probe & Slowloris Cumulative Ingress Bounds"
+    , "pub const HTTP_READ_TIMEOUT_SECS_SSOT: u64 = " ++ toString LeanSonic.Proofs.HttpDisconnectAndSlowloris1171.httpReadTimeoutSecs1171 ++ ";"
+    , "pub const HTTP_MAX_HEADER_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.HttpDisconnectAndSlowloris1171.httpMaxHeaderBytes1171 ++ ";"
+    , "pub const HTTP_MAX_HEADER_DURATION_MS_SSOT: u64 = " ++ toString LeanSonic.Proofs.HttpDisconnectAndSlowloris1171.httpMaxHeaderDurationMs1171 ++ ";"
+    , "pub const HTTP_MIN_BODY_RATE_BPS_SSOT: u64 = " ++ toString LeanSonic.Proofs.HttpDisconnectAndSlowloris1171.httpMinBodyRateBps1171 ++ ";"
+    , "pub const HTTP_BODY_RATE_GRACE_MS_SSOT: u64 = " ++ toString LeanSonic.Proofs.HttpDisconnectAndSlowloris1171.httpBodyRateGraceMs1171 ++ ";"
+    , "pub const HTTP_MAX_BODY_DURATION_MS_SSOT: u64 = " ++ toString LeanSonic.Proofs.HttpDisconnectAndSlowloris1171.httpMaxBodyDurationMs1171 ++ ";"
+    , ""
     , "/// SSOT constants for Cold-SSD Episodic Recall & Budget-Gated MMR (`episodic_recall.rs`, Issue `#1083`)."
     , "pub const EPISODIC_REC_HEADER_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.EpisodicRecall1083.episodicRecHeaderBytes1083 ++ ";"
     , "pub const EPISODIC_CHUNK_MIN_CHARS_SSOT: usize = " ++ toString LeanSonic.Proofs.EpisodicRecall1083.episodicChunkMinChars1083 ++ ";"
@@ -1575,7 +1583,8 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.DiskSameKeyVerifySkip1163.diskSameKeyVerifySkip1163Fns ++
         LeanSonic.Proofs.ServingBpePipelineSsot1129.servingBpePipelineSsot1129Fns ++
         LeanSonic.Proofs.Dflash2FlistGrammarSsot1153.dflash2FlistGrammarSsot1153Fns ++
-        LeanSonic.Proofs.ReapExpertPruning1146.reapExpertPruning1146Fns))
+        LeanSonic.Proofs.ReapExpertPruning1146.reapExpertPruning1146Fns ++
+        LeanSonic.Proofs.HttpDisconnectAndSlowloris1171.httpDisconnectAndSlowloris1171Fns))
   IO.FS.writeFile perfLawsJsonPath LeanSonic.Core.PerfBound.emitPerfLawsSsotJson
   IO.println s!"[leansonic-gen] Verified proofs OK -> emitted {rsPath}, {cuhPath}, {cfgRsPath}, {cfgMdPath}, {featRsPath}, {skuRsPath}, {niRsPath}, {archMdPath}, {emitKernelPath}, {lowIrRsPath}, and {perfLawsJsonPath}"
   return 0

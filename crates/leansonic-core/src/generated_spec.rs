@@ -336,6 +336,14 @@ pub const GRAMMAR_SECOND_BYTE_INDEX_MIN_BUCKET_SSOT: usize = 2048;
 pub const REAP_ROUTING_BPS_SCALE_SSOT: u64 = 10000;
 pub const REAP_DYNAMIC_PRUNE_DEFAULT_BPS_SSOT: u64 = 0;
 
+// Issue #1171: HTTP Disconnect POLLRDHUP Probe & Slowloris Cumulative Ingress Bounds
+pub const HTTP_READ_TIMEOUT_SECS_SSOT: u64 = 10;
+pub const HTTP_MAX_HEADER_BYTES_SSOT: usize = 16384;
+pub const HTTP_MAX_HEADER_DURATION_MS_SSOT: u64 = 10000;
+pub const HTTP_MIN_BODY_RATE_BPS_SSOT: u64 = 1024;
+pub const HTTP_BODY_RATE_GRACE_MS_SSOT: u64 = 2000;
+pub const HTTP_MAX_BODY_DURATION_MS_SSOT: u64 = 60000;
+
 /// SSOT constants for Cold-SSD Episodic Recall & Budget-Gated MMR (`episodic_recall.rs`, Issue `#1083`).
 pub const EPISODIC_REC_HEADER_BYTES_SSOT: usize = 56;
 pub const EPISODIC_CHUNK_MIN_CHARS_SSOT: usize = 96;

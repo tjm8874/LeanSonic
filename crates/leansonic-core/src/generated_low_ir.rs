@@ -3904,3 +3904,27 @@ pub const fn reap_dynamic_prune_enabled_1146_ir(threshold_bps: u64) -> bool {
 pub const fn reap_dynamic_keep_expert_1146_ir(threshold_bps: u64, rank: u64, cum_weight_before_bps: u64) -> bool {
     (((!((((0u64) < (threshold_bps)) && ((threshold_bps) < (10000u64))))) || ((rank) == (0u64))) || ((cum_weight_before_bps) < (threshold_bps)))
 }
+
+/// Lean SSOT #1171: detect TCP peer disconnect on EOF, fatal recv error, or POLLRDHUP/POLLHUP/POLLERR behind unread MSG_PEEK bytes without consuming unread bytes.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn is_peer_disconnected_probe_1171_ir(recv_eof: bool, recv_fatal_err: bool, recv_has_unread: bool, poll_rdhup: bool, poll_hup: bool, poll_err: bool) -> bool {
+    ((recv_eof || recv_fatal_err) || (recv_has_unread && ((poll_rdhup || poll_hup) || poll_err)))
+}
+
+/// Lean SSOT #1171: reject HTTP header read with 408 Request Timeout once cumulative elapsed_ms >= max_header_ms.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn http_header_deadline_exceeded_1171_ir(elapsed_ms: u64, max_header_ms: u64) -> bool {
+    ((max_header_ms) <= (elapsed_ms))
+}
+
+/// Lean SSOT #1171: reject Slowloris HTTP body ingress with 408 Request Timeout when cumulative elapsed_ms >= max_ms or post-grace rate < min_bps.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn http_ingress_budget_exceeded_1171_ir(elapsed_ms: u64, bytes_read: u64, max_ms: u64, grace_ms: u64, min_bps: u64) -> bool {
+    (((max_ms) <= (elapsed_ms)) || (((grace_ms) <= (elapsed_ms)) && (((bytes_read).saturating_mul(1000u64)) < ((elapsed_ms).saturating_mul(min_bps)))))
+}

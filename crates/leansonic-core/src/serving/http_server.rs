@@ -5,7 +5,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::*;
 
@@ -20,10 +20,158 @@ fn unix_timestamp_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Non-mutating peer disconnect probe (`Issue #809`): uses `MSG_PEEK | MSG_DONTWAIT` on Unix
-/// so `O_NONBLOCK` on the underlying `TcpStream` is NEVER mutated while the HTTP handler thread
-/// writes SSE chunks. Returns `true` on clean peer FIN (`recv == 0`) or fatal socket error
-/// (`ECONNRESET` / `EPIPE` / `ENOTCONN`), and `false` on `WouldBlock` / `Interrupted` / readable.
+/// Non-consuming OS half-close / hangup / error probe invoked ONLY when `MSG_PEEK` observes
+/// unread bytes (`rc > 0`) in the socket receive buffer (`#1171`).
+///
+/// - Linux: `poll(fd, POLLRDHUP, timeout=0)` reports `POLLRDHUP | POLLHUP | POLLERR` behind
+///   unread/pipelined bytes without consuming any byte.
+/// - macOS: `kqueue` `EVFILT_READ` (`EV_EOF`) reports peer FIN behind unread bytes, paired
+///   with `poll(0)` for `POLLHUP | POLLERR`, without consuming any byte.
+#[cfg(unix)]
+fn probe_peer_hangup_non_consuming_1171(fd: core::ffi::c_int) -> (bool, bool, bool) {
+    #[repr(C)]
+    struct PollFd {
+        fd: core::ffi::c_int,
+        events: i16,
+        revents: i16,
+    }
+    const POLLERR: i16 = 0x0008;
+    const POLLHUP: i16 = 0x0010;
+    #[cfg(target_os = "linux")]
+    const POLLRDHUP: i16 = 0x2000;
+    extern "C" {
+        fn poll(
+            fds: *mut PollFd,
+            nfds: core::ffi::c_ulong,
+            timeout: core::ffi::c_int,
+        ) -> core::ffi::c_int;
+    }
+
+    #[cfg(target_os = "linux")]
+    let (poll_rdhup, poll_hup, poll_err) = {
+        let mut pfd = PollFd {
+            fd,
+            events: POLLRDHUP,
+            revents: 0,
+        };
+        let prc = unsafe { poll(&mut pfd, 1, 0) };
+        if prc > 0 {
+            (
+                (pfd.revents & POLLRDHUP) != 0,
+                (pfd.revents & POLLHUP) != 0,
+                (pfd.revents & POLLERR) != 0,
+            )
+        } else {
+            (false, false, false)
+        }
+    };
+
+    #[cfg(target_os = "macos")]
+    let (poll_rdhup, poll_hup, poll_err) = {
+        let mut pfd = PollFd {
+            fd,
+            events: 0,
+            revents: 0,
+        };
+        let prc = unsafe { poll(&mut pfd, 1, 0) };
+        let (hup, err) = if prc > 0 {
+            ((pfd.revents & POLLHUP) != 0, (pfd.revents & POLLERR) != 0)
+        } else {
+            (false, false)
+        };
+        // macOS does not define `POLLRDHUP`; `kqueue` `EVFILT_READ` sets `EV_EOF` (0x8000)
+        // on peer TCP FIN even when unread bytes remain in the receive buffer.
+        #[repr(C)]
+        struct Kevent {
+            ident: usize,
+            filter: i16,
+            flags: u16,
+            fflags: u32,
+            data: isize,
+            udata: *mut core::ffi::c_void,
+        }
+        #[repr(C)]
+        struct Timespec {
+            tv_sec: i64,
+            tv_nsec: i64,
+        }
+        const EVFILT_READ: i16 = -1;
+        const EV_ADD: u16 = 0x0001;
+        const EV_ONESHOT: u16 = 0x0010;
+        const EV_EOF: u16 = 0x8000;
+        extern "C" {
+            fn kqueue() -> core::ffi::c_int;
+            fn kevent(
+                kq: core::ffi::c_int,
+                changelist: *const Kevent,
+                nchanges: core::ffi::c_int,
+                eventlist: *mut Kevent,
+                nevents: core::ffi::c_int,
+                timeout: *const Timespec,
+            ) -> core::ffi::c_int;
+            fn close(fd: core::ffi::c_int) -> core::ffi::c_int;
+        }
+        let mut ev_eof = false;
+        let kq = unsafe { kqueue() };
+        if kq >= 0 {
+            let change = Kevent {
+                ident: fd as usize,
+                filter: EVFILT_READ,
+                flags: EV_ADD | EV_ONESHOT,
+                fflags: 0,
+                data: 0,
+                udata: core::ptr::null_mut(),
+            };
+            let mut out = Kevent {
+                ident: 0,
+                filter: 0,
+                flags: 0,
+                fflags: 0,
+                data: 0,
+                udata: core::ptr::null_mut(),
+            };
+            let zero = Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            let n = unsafe { kevent(kq, &change, 1, &mut out, 1, &zero) };
+            if n > 0 && (out.flags & EV_EOF) != 0 {
+                ev_eof = true;
+            }
+            unsafe {
+                let _ = close(kq);
+            }
+        }
+        (ev_eof, hup, err)
+    };
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let (poll_rdhup, poll_hup, poll_err) = {
+        let mut pfd = PollFd {
+            fd,
+            events: 0,
+            revents: 0,
+        };
+        let prc = unsafe { poll(&mut pfd, 1, 0) };
+        if prc > 0 {
+            (
+                false,
+                (pfd.revents & POLLHUP) != 0,
+                (pfd.revents & POLLERR) != 0,
+            )
+        } else {
+            (false, false, false)
+        }
+    };
+
+    (poll_rdhup, poll_hup, poll_err)
+}
+
+/// Non-mutating peer disconnect probe (`Issue #809`, `#1171`): uses `MSG_PEEK | MSG_DONTWAIT`
+/// on Unix so `O_NONBLOCK` on the underlying `TcpStream` is NEVER mutated while the HTTP handler
+/// thread writes SSE chunks. When unread/pipelined bytes cause `recv == 1`, additionally probes
+/// `POLLRDHUP | POLLHUP | POLLERR` (Linux) / `EVFILT_READ EV_EOF` (macOS) via Lean 4 SSOT
+/// `is_peer_disconnected_probe_1171_ir` without consuming a single unread byte.
 #[cfg(unix)]
 fn is_tcp_peer_disconnected(stream: &TcpStream) -> bool {
     use std::os::unix::io::AsRawFd;
@@ -42,26 +190,40 @@ fn is_tcp_peer_disconnected(stream: &TcpStream) -> bool {
         ) -> isize;
     }
 
+    let fd = stream.as_raw_fd();
     let mut byte = 0u8;
     let rc = unsafe {
         recv(
-            stream.as_raw_fd(),
+            fd,
             (&mut byte as *mut u8).cast(),
             1,
             MSG_PEEK | MSG_DONTWAIT,
         )
     };
-    if rc == 0 {
-        return true;
-    }
-    if rc < 0 {
+    let recv_eof = rc == 0;
+    let recv_fatal_err = if rc < 0 {
         let kind = std::io::Error::last_os_error().kind();
-        return !matches!(
+        !matches!(
             kind,
             std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-        );
-    }
-    false
+        )
+    } else {
+        false
+    };
+    let recv_has_unread = rc > 0;
+    let (poll_rdhup, poll_hup, poll_err) = if recv_has_unread {
+        probe_peer_hangup_non_consuming_1171(fd)
+    } else {
+        (false, false, false)
+    };
+    crate::generated_low_ir::is_peer_disconnected_probe_1171_ir(
+        recv_eof,
+        recv_fatal_err,
+        recv_has_unread,
+        poll_rdhup,
+        poll_hup,
+        poll_err,
+    )
 }
 
 #[cfg(not(unix))]
@@ -183,28 +345,84 @@ fn write_json_response_with_extra_headers(
     let _ = stream.flush();
 }
 
-const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(10);
-const HTTP_MAX_HEADER_BYTES: usize = 16 * 1024;
+const HTTP_READ_TIMEOUT: Duration =
+    Duration::from_secs(crate::generated_spec::HTTP_READ_TIMEOUT_SECS_SSOT);
+const HTTP_MAX_HEADER_BYTES: usize = crate::generated_spec::HTTP_MAX_HEADER_BYTES_SSOT;
+const HTTP_MAX_HEADER_DURATION_MS: u64 = crate::generated_spec::HTTP_MAX_HEADER_DURATION_MS_SSOT;
+const HTTP_MIN_BODY_RATE_BPS: u64 = crate::generated_spec::HTTP_MIN_BODY_RATE_BPS_SSOT;
+const HTTP_BODY_RATE_GRACE_MS: u64 = crate::generated_spec::HTTP_BODY_RATE_GRACE_MS_SSOT;
+const HTTP_MAX_BODY_DURATION_MS: u64 = crate::generated_spec::HTTP_MAX_BODY_DURATION_MS_SSOT;
 
-fn read_bounded_http_line(
-    reader: &mut BufReader<impl Read>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HttpIngressLimits1171 {
+    max_header_ms: u64,
+    max_body_ms: u64,
+    body_grace_ms: u64,
+    min_body_rate_bps: u64,
+}
+
+impl Default for HttpIngressLimits1171 {
+    fn default() -> Self {
+        Self {
+            max_header_ms: HTTP_MAX_HEADER_DURATION_MS,
+            max_body_ms: HTTP_MAX_BODY_DURATION_MS,
+            body_grace_ms: HTTP_BODY_RATE_GRACE_MS,
+            min_body_rate_bps: HTTP_MIN_BODY_RATE_BPS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HttpLineReadErr1171 {
+    TooLarge,
+    TimedOut,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HttpBodyReadErr1171 {
+    Incomplete,
+    TimedOut,
+}
+
+fn read_bounded_http_line_with_deadline(
+    reader: &mut BufReader<TcpStream>,
     line: &mut String,
     remaining_budget: &mut usize,
-) -> Result<usize, bool> {
-    // Returns `Ok(n_bytes)` when within `remaining_budget`, `Ok(0)` on EOF/I/O error,
-    // or `Err(true)` if the header budget (`16 KiB`) was exceeded.
+    header_start: Instant,
+    max_header_ms: u64,
+) -> Result<usize, HttpLineReadErr1171> {
+    // Returns `Ok(n_bytes)` when within `remaining_budget` and cumulative `max_header_ms`,
+    // `Ok(0)` on clean EOF / non-timeout I/O error, `Err(TooLarge)` on > 16 KiB header,
+    // or `Err(TimedOut)` when cumulative Slowloris header deadline is exceeded (`#1171`).
     line.clear();
     loop {
+        let elapsed_ms = header_start.elapsed().as_millis() as u64;
+        if crate::generated_low_ir::http_header_deadline_exceeded_1171_ir(elapsed_ms, max_header_ms)
+        {
+            return Err(HttpLineReadErr1171::TimedOut);
+        }
+        let rem_ms = max_header_ms.saturating_sub(elapsed_ms).max(1);
+        let _ = reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_millis(rem_ms).min(HTTP_READ_TIMEOUT)));
         let available = match reader.fill_buf() {
             Ok([]) => return Ok(line.len()),
             Ok(buf) => buf,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(HttpLineReadErr1171::TimedOut);
+            }
             Err(_) => return Ok(0),
         };
         let nl_pos = available.iter().position(|&b| b == b'\n');
         let take_len = nl_pos.map_or(available.len(), |p| p + 1);
         if take_len > *remaining_budget {
             reader.consume(take_len);
-            return Err(true);
+            return Err(HttpLineReadErr1171::TooLarge);
         }
         *remaining_budget -= take_len;
         line.push_str(&String::from_utf8_lossy(&available[..take_len]));
@@ -214,6 +432,73 @@ fn read_bounded_http_line(
             return Ok(line.len());
         }
     }
+}
+
+/// Reads an HTTP body of exact `content_length` bytes while enforcing Lean 4 SSOT
+/// `http_ingress_budget_exceeded_1171_ir` (cumulative ceiling + post-grace min bytes/sec)
+/// so Slowloris trickle connections are rejected promptly with `408 Request Timeout` (`#1171`).
+fn read_http_body_bounded_1171(
+    reader: &mut BufReader<TcpStream>,
+    content_length: usize,
+    limits: HttpIngressLimits1171,
+) -> Result<Vec<u8>, HttpBodyReadErr1171> {
+    let mut body_bytes = vec![0u8; content_length];
+    if content_length == 0 {
+        return Ok(body_bytes);
+    }
+    let body_start = Instant::now();
+    let mut total_read = 0usize;
+    while total_read < content_length {
+        let elapsed_ms = body_start.elapsed().as_millis() as u64;
+        if crate::generated_low_ir::http_ingress_budget_exceeded_1171_ir(
+            elapsed_ms,
+            total_read as u64,
+            limits.max_body_ms,
+            limits.body_grace_ms,
+            limits.min_body_rate_bps,
+        ) {
+            return Err(HttpBodyReadErr1171::TimedOut);
+        }
+        let rem_cap_ms = limits.max_body_ms.saturating_sub(elapsed_ms).max(1);
+        let slice_ms =
+            rem_cap_ms
+                .min(HTTP_READ_TIMEOUT.as_millis() as u64)
+                .min(if limits.body_grace_ms > 0 {
+                    limits.body_grace_ms.max(50)
+                } else {
+                    500
+                });
+        let _ = reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_millis(slice_ms.max(1))));
+        match reader.read(&mut body_bytes[total_read..]) {
+            Ok(0) => return Err(HttpBodyReadErr1171::Incomplete),
+            Ok(n) => {
+                total_read += n;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                let after_ms = body_start.elapsed().as_millis() as u64;
+                if crate::generated_low_ir::http_ingress_budget_exceeded_1171_ir(
+                    after_ms,
+                    total_read as u64,
+                    limits.max_body_ms,
+                    limits.body_grace_ms,
+                    limits.min_body_rate_bps,
+                ) || after_ms >= HTTP_READ_TIMEOUT.as_millis() as u64
+                {
+                    return Err(HttpBodyReadErr1171::TimedOut);
+                }
+            }
+            Err(_) => return Err(HttpBodyReadErr1171::Incomplete),
+        }
+    }
+    Ok(body_bytes)
 }
 
 fn parse_reserve_mib(body: &str) -> Result<usize, &'static str> {
@@ -281,7 +566,7 @@ fn record_and_format_openai_tool_calls(
 
 #[allow(clippy::too_many_arguments)]
 fn handle_http_connection(
-    mut stream: TcpStream,
+    stream: TcpStream,
     leases: &SlotLeaseManager,
     vram_ctrl: &crate::elastic_slot_pool::BPauseController,
     salt: &SaltAdmissionController,
@@ -291,6 +576,33 @@ fn handle_http_connection(
     default_model: &str,
     backend: &dyn ServingBackend,
 ) {
+    handle_http_connection_with_limits(
+        stream,
+        leases,
+        vram_ctrl,
+        salt,
+        written_calls,
+        reasoning_cache,
+        req_seq,
+        default_model,
+        backend,
+        HttpIngressLimits1171::default(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_http_connection_with_limits(
+    mut stream: TcpStream,
+    leases: &SlotLeaseManager,
+    vram_ctrl: &crate::elastic_slot_pool::BPauseController,
+    salt: &SaltAdmissionController,
+    written_calls: &std::sync::Mutex<WrittenToolCallCache>,
+    reasoning_cache: &std::sync::Mutex<ReasoningHistoryCache>,
+    req_seq: &AtomicU64,
+    default_model: &str,
+    backend: &dyn ServingBackend,
+    ingress_limits: HttpIngressLimits1171,
+) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(HTTP_READ_TIMEOUT));
     let mut reader = BufReader::new(match stream.try_clone() {
@@ -298,16 +610,31 @@ fn handle_http_connection(
         Err(_) => return,
     });
 
+    let header_start = Instant::now();
     let mut header_budget = HTTP_MAX_HEADER_BYTES;
     let mut request_line = String::new();
-    match read_bounded_http_line(&mut reader, &mut request_line, &mut header_budget) {
+    match read_bounded_http_line_with_deadline(
+        &mut reader,
+        &mut request_line,
+        &mut header_budget,
+        header_start,
+        ingress_limits.max_header_ms,
+    ) {
         Ok(0) => return,
         Ok(_) => {}
-        Err(_) => {
+        Err(HttpLineReadErr1171::TooLarge) => {
             write_json_response(
                 &mut stream,
                 "431 Request Header Fields Too Large",
                 "{\"error\":{\"message\":\"HTTP request headers exceed 16 KiB limit\"}}",
+            );
+            return;
+        }
+        Err(HttpLineReadErr1171::TimedOut) => {
+            write_json_response(
+                &mut stream,
+                "408 Request Timeout",
+                "{\"error\":{\"message\":\"HTTP request header ingress deadline exceeded\"}}",
             );
             return;
         }
@@ -328,15 +655,29 @@ fn handle_http_connection(
     let mut header_session_id: Option<String> = None;
     let mut line = String::new();
     loop {
-        match read_bounded_http_line(&mut reader, &mut line, &mut header_budget) {
+        match read_bounded_http_line_with_deadline(
+            &mut reader,
+            &mut line,
+            &mut header_budget,
+            header_start,
+            ingress_limits.max_header_ms,
+        ) {
             Ok(0) => break,
             Ok(_) if line == "\r\n" || line == "\n" => break,
             Ok(_) => {}
-            Err(_) => {
+            Err(HttpLineReadErr1171::TooLarge) => {
                 write_json_response(
                     &mut stream,
                     "431 Request Header Fields Too Large",
                     "{\"error\":{\"message\":\"HTTP request headers exceed 16 KiB limit\"}}",
+                );
+                return;
+            }
+            Err(HttpLineReadErr1171::TimedOut) => {
+                write_json_response(
+                    &mut stream,
+                    "408 Request Timeout",
+                    "{\"error\":{\"message\":\"HTTP request header ingress deadline exceeded\"}}",
                 );
                 return;
             }
@@ -392,15 +733,26 @@ fn handle_http_connection(
         }
     }
 
-    let mut body_bytes = vec![0u8; content_length];
-    if content_length > 0 && reader.read_exact(&mut body_bytes).is_err() {
-        write_json_response(
-            &mut stream,
-            "400 Bad Request",
-            "{\"error\":{\"message\":\"incomplete HTTP request body\"}}",
-        );
-        return;
-    }
+    let body_bytes = match read_http_body_bounded_1171(&mut reader, content_length, ingress_limits)
+    {
+        Ok(b) => b,
+        Err(HttpBodyReadErr1171::TimedOut) => {
+            write_json_response(
+                &mut stream,
+                "408 Request Timeout",
+                "{\"error\":{\"message\":\"HTTP request body ingress deadline or minimum transfer rate exceeded\"}}",
+            );
+            return;
+        }
+        Err(HttpBodyReadErr1171::Incomplete) => {
+            write_json_response(
+                &mut stream,
+                "400 Bad Request",
+                "{\"error\":{\"message\":\"incomplete HTTP request body\"}}",
+            );
+            return;
+        }
+    };
     let body = String::from_utf8_lossy(&body_bytes);
 
     match (method, path) {
@@ -2474,5 +2826,214 @@ mod salt_http_tests {
         shutdown.store(true, Ordering::Release);
         let _ = TcpStream::connect(addr);
         let _ = handle.join();
+    }
+
+    #[test]
+    fn red_green_1171_disconnect_behind_unread_bytes_and_live_pipelining() {
+        use std::net::Shutdown;
+
+        // 1. Differential parity of Lean 4 SSOT `is_peer_disconnected_probe_1171_ir`
+        assert!(crate::generated_low_ir::is_peer_disconnected_probe_1171_ir(
+            false, false, true, true, false, false
+        ));
+        assert!(crate::generated_low_ir::is_peer_disconnected_probe_1171_ir(
+            false, false, true, false, true, false
+        ));
+        assert!(crate::generated_low_ir::is_peer_disconnected_probe_1171_ir(
+            false, false, true, false, false, true
+        ));
+        assert!(
+            !crate::generated_low_ir::is_peer_disconnected_probe_1171_ir(
+                false, false, true, false, false, false
+            )
+        );
+
+        // 2. Real TCP loopback socket with unread "trailing" bytes:
+        //    - while client stays connected (pipelined data): MUST return false
+        //    - after client calls shutdown(Write) / FIN: MUST return true, DisconnectMonitor
+        //      sets cancel=true, AND "trailing" remains 100% unconsumed in the receive buffer!
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+
+        client.write_all(b"trailing").unwrap();
+        client.flush().unwrap();
+        thread::sleep(Duration::from_millis(20));
+
+        assert!(
+            !is_tcp_peer_disconnected(&server),
+            "live pipelined client with unread bytes must NOT be flagged disconnected"
+        );
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mon = DisconnectMonitor::start(&server, Arc::clone(&cancel));
+        thread::sleep(Duration::from_millis(40));
+        assert!(!cancel.load(Ordering::Relaxed));
+
+        client.shutdown(Shutdown::Write).unwrap();
+        let wait_start = Instant::now();
+        while !cancel.load(Ordering::Relaxed) && wait_start.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            is_tcp_peer_disconnected(&server),
+            "peer FIN behind unread bytes MUST be detected without consuming buffer"
+        );
+        assert!(
+            cancel.load(Ordering::Relaxed),
+            "DisconnectMonitor MUST set cancel=true when peer closes behind unread bytes"
+        );
+        drop(mon);
+
+        // Verify "trailing" bytes were NEVER consumed by the disconnect probe
+        let mut buf = [0u8; 8];
+        server.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"trailing", "unread bytes must remain intact");
+    }
+
+    #[test]
+    fn red_green_1171_slowloris_header_and_body_drip_returns_408_without_slot_exhaustion() {
+        // 1. Differential parity of Lean 4 SSOT `http_ingress_budget_exceeded_1171_ir`
+        assert!(
+            !crate::generated_low_ir::http_ingress_budget_exceeded_1171_ir(
+                500, 10, 60_000, 2_000, 1024
+            )
+        );
+        assert!(
+            crate::generated_low_ir::http_ingress_budget_exceeded_1171_ir(
+                2_500, 100, 60_000, 2_000, 1024
+            )
+        );
+        assert!(
+            !crate::generated_low_ir::http_ingress_budget_exceeded_1171_ir(
+                2_500, 4_096, 60_000, 2_000, 1024
+            )
+        );
+        assert!(
+            crate::generated_low_ir::http_ingress_budget_exceeded_1171_ir(
+                60_000, 999_999, 60_000, 2_000, 1024
+            )
+        );
+
+        let test_limits = HttpIngressLimits1171 {
+            max_header_ms: 140,
+            max_body_ms: 500,
+            body_grace_ms: 80,
+            min_body_rate_bps: 1024,
+        };
+
+        let mk_vram_ctrl = || {
+            let mib = 1024 * 1024;
+            let pool = crate::elastic_slot_pool::ElasticSlotPool::new(
+                16 * 1024 * mib,
+                10 * 1024 * mib,
+                512 * mib,
+                2 * 1024 * mib,
+                64 * mib,
+                12,
+            )
+            .expect("default elastic slot pool invariants");
+            crate::elastic_slot_pool::BPauseController::new(pool)
+        };
+
+        // 2. Slowloris header drip -> 408 Request Timeout & 0 slots leased
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let leases = Arc::new(SlotLeaseManager::new());
+            let leases_srv = Arc::clone(&leases);
+            let srv = thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let vram_ctrl = mk_vram_ctrl();
+                let salt = SaltAdmissionController::new(AdmissionPolicy::Off, 1024);
+                let wc = std::sync::Mutex::new(WrittenToolCallCache::default());
+                let rc = std::sync::Mutex::new(ReasoningHistoryCache::default());
+                let seq = AtomicU64::new(1);
+                let backend = SyntheticServingBackend;
+                handle_http_connection_with_limits(
+                    stream,
+                    &leases_srv,
+                    &vram_ctrl,
+                    &salt,
+                    &wc,
+                    &rc,
+                    &seq,
+                    "qwen4-35b-a3b",
+                    &backend,
+                    test_limits,
+                );
+            });
+            let mut client = TcpStream::connect(addr).unwrap();
+            let _ = client.set_read_timeout(Some(Duration::from_secs(2)));
+            client
+                .write_all(b"POST /v1/chat/completions HTTP/1.1\r\n")
+                .unwrap();
+            for _ in 0..8 {
+                thread::sleep(Duration::from_millis(35));
+                if client.write_all(b"X-Slow: a\r\n").is_err() {
+                    break;
+                }
+            }
+            let mut resp = String::new();
+            let _ = client.read_to_string(&mut resp);
+            srv.join().unwrap();
+            assert!(
+                resp.starts_with("HTTP/1.1 408 Request Timeout"),
+                "expected 408 on slowloris header drip, got: {resp}"
+            );
+            assert_eq!(leases.active_count(), 0);
+        }
+
+        // 3. Slowloris body drip (1 byte every 35 ms -> ~28 B/s << 1024 B/s after 80 ms grace)
+        //    -> 408 Request Timeout & 0 slots leased!
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let leases = Arc::new(SlotLeaseManager::new());
+            let leases_srv = Arc::clone(&leases);
+            let srv = thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let vram_ctrl = mk_vram_ctrl();
+                let salt = SaltAdmissionController::new(AdmissionPolicy::Off, 1024);
+                let wc = std::sync::Mutex::new(WrittenToolCallCache::default());
+                let rc = std::sync::Mutex::new(ReasoningHistoryCache::default());
+                let seq = AtomicU64::new(1);
+                let backend = SyntheticServingBackend;
+                handle_http_connection_with_limits(
+                    stream,
+                    &leases_srv,
+                    &vram_ctrl,
+                    &salt,
+                    &wc,
+                    &rc,
+                    &seq,
+                    "qwen4-35b-a3b",
+                    &backend,
+                    test_limits,
+                );
+            });
+            let mut client = TcpStream::connect(addr).unwrap();
+            let _ = client.set_read_timeout(Some(Duration::from_secs(2)));
+            client
+                .write_all(
+                    b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4096\r\n\r\n",
+                )
+                .unwrap();
+            for _ in 0..10 {
+                thread::sleep(Duration::from_millis(35));
+                if client.write_all(b"{").is_err() {
+                    break;
+                }
+            }
+            let mut resp = String::new();
+            let _ = client.read_to_string(&mut resp);
+            srv.join().unwrap();
+            assert!(
+                resp.starts_with("HTTP/1.1 408 Request Timeout"),
+                "expected 408 on slowloris body drip, got: {resp}"
+            );
+            assert_eq!(leases.active_count(), 0);
+        }
     }
 }
