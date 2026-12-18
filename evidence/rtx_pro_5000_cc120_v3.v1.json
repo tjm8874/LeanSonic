@@ -48,8 +48,12 @@
         "CLUSTER_LAUNCH": 1,
         "nominalPeakDramGBps": 1344.1
       },
-      "contradicts": [
-        "spec/LeanSonic/Axioms.lean::sm120MaxCtasPerSm=32"
+      "contradicts": [],
+      "resolvedContradicts": [
+        {
+          "target": "spec/LeanSonic/Axioms.lean::sm120MaxCtasPerSm=32",
+          "resolvedBy": "Issue #1137 (sm120MaxCtasPerSm updated to 24 matching Driver API 13020 across all 4 Blackwell SKUs)"
+        }
       ]
     },
     {
@@ -112,9 +116,16 @@
           "sassLdgCount": 6
         }
       },
-      "contradicts": [
-        "spec/LeanSonic/Proofs/RooflineLaws.lean::q38Gemv2560R2DecodeSpec.xuConvertOps=0",
-        "spec/LeanSonic/Proofs/RooflineLaws.lean::q38Gemv2560R2DecodeSpec.minTheoreticalBytes=23731200"
+      "contradicts": [],
+      "resolvedContradicts": [
+        {
+          "target": "spec/LeanSonic/Proofs/RooflineLaws.lean::q38Gemv2560R2DecodeSpec.xuConvertOps=0",
+          "resolvedBy": "Issue #1139 (updated to NCU-verified smsp__inst_executed_pipe_xu.sum = 32960)"
+        },
+        {
+          "target": "spec/LeanSonic/Proofs/RooflineLaws.lean::q38Gemv2560R2DecodeSpec.minTheoreticalBytes=23731200",
+          "resolvedBy": "Issue #1139 (updated to exact 3-array storage 26368000 B)"
+        }
       ]
     },
     {

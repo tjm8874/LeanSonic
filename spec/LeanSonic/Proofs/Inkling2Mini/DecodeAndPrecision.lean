@@ -269,10 +269,10 @@ def kInk2MoeMxfp8VerifyDownPacked : KernelResourceSpec :=
 def kInk2RouterGemvTopk8 : KernelResourceSpec :=
   { name := "ink2_router_gemv_topk8"
     threadsPerCta := 32
-    rawRegsPerThread := 48          -- 1,536 regs/CTA; 32 CTAs = 49,152 <= 65,536 (32 warps/SM!)
-    userSmemPerCtaBytes := 64       -- 32 * (64 + 1,024) = 34,816 B <= 64 KiB carveout -> 64 KiB L1!
-    smemAlignPadBytes := 0
-    ctasPerSm := 32
+    rawRegsPerThread := 48          -- 1,536 regs/CTA; 24 CTAs = 36,864 <= 65,536 (ev_sass_ink2_1warp_3kernels_sm120a_cuda130, #1137)
+    userSmemPerCtaBytes := 64       -- 24 * (64 + 64 pad + 1,024 sys) = 27,648 B <= 32 KiB carveout -> 96 KiB L1 (>= 64 KiB)
+    smemAlignPadBytes := 64
+    ctasPerSm := 24
     clusterCtas := 1
     minRequiredL1KiB := 64
     hasStackSpill := false
@@ -985,14 +985,14 @@ theorem spilled_auto_residency_strictly_faster
 
 /-! ## Measured `ptxas -arch=sm_120a` `v0.11.0` 32GB+ Precision-Max `W_q8_16 × X_2term` Attention Suite (`#35` / `#235`) -/
 
-/-- Zero-barrier 1-warp 2-term `Q8_16` fallback activation quantizer (`32` threads, `22` regs, `0` B SMEM -> `32` CTAs/SM, `96` KiB L1). -/
+/-- Zero-barrier 1-warp 2-term `Q8_16` fallback activation quantizer (`32` threads, `22` regs, `0` B SMEM -> `24` CTAs/SM, `96` KiB L1; `ev_sass_ink2_1warp_3kernels_sm120a_cuda130`, `#1137`). -/
 def kInk2QuantQ8162tB : KernelResourceSpec :=
   { name := "ink2_quant_q8_16_2t_b"
     threadsPerCta := 32
-    rawRegsPerThread := 22          -- aligns to 24 -> 768 regs/CTA; 32 CTAs = 24,576 <= 65,536
-    userSmemPerCtaBytes := 0        -- 32 * 1,024 = 32,768 B <= 32 KiB carveout -> 96 KiB L1!
+    rawRegsPerThread := 22          -- aligns to 24 -> 768 regs/CTA; 24 CTAs = 18,432 <= 65,536
+    userSmemPerCtaBytes := 0        -- 24 * 1,024 = 24,576 B <= 32 KiB carveout -> 96 KiB L1!
     smemAlignPadBytes := 0
-    ctasPerSm := 32
+    ctasPerSm := 24
     clusterCtas := 1
     minRequiredL1KiB := 96
     hasStackSpill := false

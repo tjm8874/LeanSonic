@@ -361,6 +361,98 @@ def test_unused_ssot_binding_rejected_and_real_delegation_verified_1015() -> Non
         assert cf2["unverified"] == 3, cf2
 
 
+def test_prose_word_not_mistaken_for_l3_theorem_1120() -> None:
+    """Issue #1120: Generic prose words (`store`, `aligned`, `counts`, `fit`) MUST NOT match
+    bare short Lean theorem names or mark enclosing functions/loops as L3 `theorem_anchored`,
+    while explicit backticked/qualified citations (`SharedQ6.store`, `Emit.lean::foo_limit_ok`,
+    `` `foo_limit_ok` ``) MUST continue to count as L3."""
+    with tempfile.TemporaryDirectory() as td:
+        repo = Path(td)
+        (repo / "spec" / "LeanSonic").mkdir(parents=True)
+        (repo / "kernels").mkdir(parents=True)
+        (repo / "spec" / "LeanSonic" / "Emit.lean").write_text(
+            "namespace SharedQ6\n"
+            "theorem store : True := trivial\n"
+            "theorem aligned : True := trivial\n"
+            "theorem counts : True := trivial\n"
+            "theorem fit : True := trivial\n"
+            "end SharedQ6\n"
+            "theorem foo_limit_ok : True := trivial\n",
+            encoding="utf-8",
+        )
+        (repo / "kernels" / "sample.cuh").write_text(
+            "// BF16 output store width aligned counts fit for buffer\n"
+            "__global__ void prose_only_kernel(int n) {\n"
+            "    for (int i = 0; i < n; ++i) { if (i > 0) {} }\n"
+            "}\n"
+            "// Verified by `SharedQ6.store` and `Emit.lean::foo_limit_ok`\n"
+            "__global__ void explicit_cited_kernel(int n) {\n"
+            "    for (int i = 0; i < n; ++i) { if (i > 0) {} }\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        cfg = repo / "lean_coverage.toml"
+        cfg.write_text(
+            '[coverage]\n'
+            'spec_dir = "spec"\n'
+            'critical_globs = []\n'
+            'generated_globs = []\n'
+            'exclude_globs = ["target/**"]\n',
+            encoding="utf-8",
+        )
+        rc, rep = _run_measure(repo, "--config", str(cfg))
+        assert rc == 0 and rep["status"] == "PASS", rep
+        # Exactly 1 L3 function (`explicit_cited_kernel`), 1 unverified (`prose_only_kernel`)
+        assert rep["overall"]["functions"]["total"] == 2, rep["overall"]["functions"]
+        assert rep["overall"]["functions"]["l3_theorem_anchored"] == 1, rep["overall"]["functions"]
+        assert rep["overall"]["functions"]["unverified"] == 1, rep["overall"]["functions"]
+        # Decisions (2 per fn = 4 total: 1 loop + 1 branch each): ONLY explicit_cited_kernel's 2 are anchored
+        assert rep["overall"]["decisions"]["total"] == 4, rep["overall"]["decisions"]
+        assert rep["overall"]["decisions"]["theorem_anchored"] == 2, rep["overall"]["decisions"]
+        assert rep["overall"]["decisions"]["unverified"] == 2, rep["overall"]["decisions"]
+        assert rep["overall"]["decisions"]["loops"]["theorem_anchored"] == 1, rep["overall"]["decisions"]["loops"]
+
+        # Adding another unrelated short theorem (`buffer`, `width`) MUST NOT change any count
+        (repo / "spec" / "LeanSonic" / "Emit.lean").write_text(
+            "namespace SharedQ6\n"
+            "theorem store : True := trivial\n"
+            "theorem aligned : True := trivial\n"
+            "theorem counts : True := trivial\n"
+            "theorem fit : True := trivial\n"
+            "theorem buffer : True := trivial\n"
+            "theorem width : True := trivial\n"
+            "end SharedQ6\n"
+            "theorem foo_limit_ok : True := trivial\n",
+            encoding="utf-8",
+        )
+        rc2, rep2 = _run_measure(repo, "--config", str(cfg))
+        assert rc2 == 0 and rep2["overall"]["functions"] == rep["overall"]["functions"], (rep, rep2)
+        assert rep2["overall"]["decisions"] == rep["overall"]["decisions"], (rep, rep2)
+
+
+def test_cuda_audit_targets_ssot_wired_1122() -> None:
+    """Issue #1122: Local Gate 2b (`tools/check_all_gates.sh`) and CI workflows (`ci_gates.yml`,
+    `blackwell_self_hosted_gate.yml`) MUST stay aligned with `ci/cuda_audit_targets.json` and
+    run `tools/audit_ptx_lean.py`."""
+    manifest_path = ROOT / "ci" / "cuda_audit_targets.json"
+    assert manifest_path.is_file(), f"Missing SSOT manifest: {manifest_path}"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["ptx_and_sass_arches"] == ["sm_120a", "sm_121a"], manifest
+    assert set(manifest["ptx_and_sass_tus"]) >= {"inkling2_sm120", "qwen38_sm120", "qwen4_sm120"}, manifest
+
+    ci_gates = (ROOT / ".github" / "workflows" / "ci_gates.yml").read_text(encoding="utf-8")
+    assert "tools/audit_ptx_lean.py --self-test" in ci_gates, "ci_gates.yml must run audit_ptx_lean.py --self-test"
+    assert "python3 tools/audit_ptx_lean.py" in ci_gates, "ci_gates.yml must run audit_ptx_lean.py"
+
+    bw_gate = (ROOT / ".github" / "workflows" / "blackwell_self_hosted_gate.yml").read_text(encoding="utf-8")
+    assert "ci/cuda_audit_targets.json" in bw_gate, "blackwell_self_hosted_gate.yml must consume ci/cuda_audit_targets.json"
+    assert "tools/audit_ptx_lean.py --ptx" in bw_gate, "blackwell_self_hosted_gate.yml must run audit_ptx_lean.py --ptx"
+
+    local_gate = (ROOT / "tools" / "check_all_gates.sh").read_text(encoding="utf-8")
+    assert "ci/cuda_audit_targets.json" in local_gate, "tools/check_all_gates.sh must consume ci/cuda_audit_targets.json"
+    assert "tools/audit_ptx_lean.py --self-test" in local_gate, "tools/check_all_gates.sh must run audit_ptx_lean.py --self-test"
+
+
 def main() -> int:
     test_clean_and_equivalent_glob_pass()
     test_narrow_critical_globs_fails_ratchet()
@@ -370,7 +462,9 @@ def main() -> int:
     test_legacy_baseline_without_scope_fails_closed()
     test_extracted_l1_qualified_by_file_and_type_876()
     test_unused_ssot_binding_rejected_and_real_delegation_verified_1015()
-    print("[PASS] Scope-drift, qualified-L1 & unused-binding tests: 8/8 scenarios verified (clean, equiv-glob, narrow, exclude, reclassify, swap, legacy fail-closed, #876 qualified L1, #1015 unused-binding/delegation).")
+    test_prose_word_not_mistaken_for_l3_theorem_1120()
+    test_cuda_audit_targets_ssot_wired_1122()
+    print("[PASS] Scope-drift, qualified-L1, unused-binding, #1120 L3-doc & #1122 CUDA-audit-SSOT tests: 10/10 scenarios verified.")
     return 0
 
 

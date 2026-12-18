@@ -34,7 +34,10 @@ inductive MemoryTopology where
   | unifiedMemory
   deriving Repr, DecidableEq
 
-/-- Universal hardware profile parameterizing any NVIDIA Blackwell SKU. -/
+/-- Universal hardware profile parameterizing any NVIDIA Blackwell SKU.
+    Note on `isHalfRateGeForce` (#1139): refers strictly to plain FP8/FP16-acc-FP32 MMA
+    (`0.5x` on consumer GeForce vs Workstation PRO), NOT `hmma_src_bf16_dst_fp32` (NCU-verified
+    at `1,024 ops/SM/cyc` across all 4 measured SKUs) or block-scaled `mxf8f6f4`/`mxf4nvf4`. -/
 structure BlackwellSkuProfile where
   name : String
   arch : BlackwellArch
@@ -69,6 +72,7 @@ def skuPro4500_32GB : BlackwellSkuProfile :=
     smCount := 82, vramBytes := 32 * 1024 * 1024 * 1024, l2Bytes := 64 * 1024 * 1024
     isHalfRateGeForce := false, maxSmemPerSmKiB := 100, regsPerSm := 65536, maxWarpsPerSm := 48 }
 
+/-- D1 unqueried initial spec (no live Driver API Evidence bundle yet; #1139). -/
 def skuRtx5090_32GB : BlackwellSkuProfile :=
   { name := "RTX 5090 32GB"
     arch := .sm120a, topology := .discreteVram
@@ -87,6 +91,7 @@ def skuRtx5060Ti_16GB : BlackwellSkuProfile :=
     smCount := 36, vramBytes := 16 * 1024 * 1024 * 1024, l2Bytes := 32 * 1024 * 1024
     isHalfRateGeForce := true, maxSmemPerSmKiB := 100, regsPerSm := 65536, maxWarpsPerSm := 48 }
 
+/-- D1 unqueried initial spec for `sm_121a` GB10 unified memory (pending Driver API probe; #1139). -/
 def skuGb10_Unified : BlackwellSkuProfile :=
   { name := "GB10 Unified Memory (sm_121a)"
     arch := .sm121a, topology := .unifiedMemory
@@ -121,15 +126,15 @@ def checkBlackwellKernelOnSku (sku : BlackwellSkuProfile) (k : KernelResourceSpe
 abbrev ValidBlackwellKernel (sku : BlackwellSkuProfile) (k : KernelResourceSpec) : Prop :=
   checkBlackwellKernelOnSku sku k = true
 
-/-- Regression theorem (#536): `checkBlackwellKernelOnSku` enforces strict Blackwell
-    per-CTA thread (`<= 1024`) and per-SM CTA (`<= 32`) ceilings on `skuPro5000_72GB`. -/
+/-- Regression theorem (#536, #1137): `checkBlackwellKernelOnSku` enforces strict Blackwell
+    per-CTA thread (`<= 1024`) and Driver API 13020 per-SM CTA (`<= 24`) ceilings on `skuPro5000_72GB`. -/
 theorem blackwell_sku_strict_boundary_pass_and_overflow_rejected :
     let mk (threads ctas : Nat) : KernelResourceSpec :=
       ⟨"audit", threads, 8, 0, 0, ctas, 1, 0, false, false⟩
     checkBlackwellKernelOnSku skuPro5000_72GB (mk 1024 1) = true ∧
-    checkBlackwellKernelOnSku skuPro5000_72GB (mk 32 32) = true ∧
+    checkBlackwellKernelOnSku skuPro5000_72GB (mk 32 24) = true ∧
     checkBlackwellKernelOnSku skuPro5000_72GB (mk 1056 1) = false ∧
-    checkBlackwellKernelOnSku skuPro5000_72GB (mk 32 33) = false := by
+    checkBlackwellKernelOnSku skuPro5000_72GB (mk 32 25) = false := by
   decide
 
 /--

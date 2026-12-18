@@ -230,7 +230,11 @@ mod tests {
     fn qwen38_flash_next_schedule_matches_lean_spec() {
         let prog = VisitProgram::qwen38_flash_next();
         assert_eq!(prog.validate(), Ok(()));
-        assert_eq!(prog.visits.len(), 40);
+        assert_eq!(prog.visits.len(), 48);
+        assert_eq!(
+            QWEN38_FLASH_NEXT_PHYSICAL_LAYERS,
+            crate::generated_spec::Q38_LAYERS_SSOT
+        );
         assert!(prog.has_engram_host_table);
         assert!(prog
             .visits

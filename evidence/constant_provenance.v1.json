@@ -1,0 +1,281 @@
+{
+  "schema_version": "constant_provenance.v1",
+  "issue": 1140,
+  "description": "Machine-audited provenance registry classifying Lean 4 SSOT hardware, model, roofline, and tuning constants into E1 (Model/ABI), E2 (Physical Silicon Evidence), D1 (Vendor Doc / Unverified Estimate), and H1 (Empirical / Single-SKU Heuristic).",
+  "tiers": {
+    "E1_MODEL_ABI": "Exact model checkpoint geometry, IEEE-754, OS/ABI contract, or mathematical identity.",
+    "E2_SILICON_EVIDENCE": "Mechanically cross-checked against live hardware JSON receipts under evidence/*.v1.json.",
+    "D1_VENDOR_SPEC_UNVERIFIED": "Architectural / vendor-doc estimate or unqueried SKU profile without live silicon receipt.",
+    "H1_HEURISTIC": "Runtime empirical tuning parameter or single-SKU heuristic tracked for future parameterization."
+  },
+  "constants": [
+    {
+      "id": "axioms_sm120MaxCtasPerSm",
+      "tier": "E2_SILICON_EVIDENCE",
+      "lean_file": "spec/LeanSonic/Axioms.lean",
+      "lean_pattern": "def sm120MaxCtasPerSm : Nat := (\\d+)",
+      "evidence_file": "evidence/rtx_pro_5000_cc120_v3.v1.json",
+      "evidence_id": "ev_driver_attrs_pro5000_cc120_drv13020",
+      "evidence_expr": "values.MAX_BLOCKS_PER_MULTIPROCESSOR"
+    },
+    {
+      "id": "axioms_sm120MaxThreadsPerCta",
+      "tier": "E2_SILICON_EVIDENCE",
+      "lean_file": "spec/LeanSonic/Axioms.lean",
+      "lean_pattern": "def sm120MaxThreadsPerCta : Nat := (\\d+)",
+      "evidence_file": "evidence/rtx_pro_5000_cc120_v3.v1.json",
+      "evidence_id": "ev_driver_attrs_pro5000_cc120_drv13020",
+      "evidence_expr": "values.MAX_THREADS_PER_BLOCK"
+    },
+    {
+      "id": "axioms_sm120RegsPerSm",
+      "tier": "E2_SILICON_EVIDENCE",
+      "lean_file": "spec/LeanSonic/Axioms.lean",
+      "lean_pattern": "def sm120RegsPerSm : Nat := (\\d+)",
+      "evidence_file": "evidence/rtx_pro_5000_cc120_v3.v1.json",
+      "evidence_id": "ev_driver_attrs_pro5000_cc120_drv13020",
+      "evidence_expr": "values.MAX_REGISTERS_PER_MULTIPROCESSOR"
+    },
+    {
+      "id": "axioms_sm120SystemReservedSmemPerCtaBytes",
+      "tier": "E2_SILICON_EVIDENCE",
+      "lean_file": "spec/LeanSonic/Axioms.lean",
+      "lean_pattern": "def sm120SystemReservedSmemPerCtaBytes : Nat := (\\d+)",
+      "evidence_file": "evidence/rtx_pro_5000_cc120_v3.v1.json",
+      "evidence_id": "ev_driver_attrs_pro5000_cc120_drv13020",
+      "evidence_expr": "values.RESERVED_SHARED_MEMORY_PER_BLOCK"
+    },
+    {
+      "id": "hw_pro5000_smCount",
+      "tier": "E2_SILICON_EVIDENCE",
+      "lean_file": "spec/LeanSonic/Core/HardwareAxioms.lean",
+      "lean_block": "def rtxPro5000Cc120Drv13020",
+      "lean_pattern": "smCount := (\\d+)",
+      "evidence_file": "evidence/rtx_pro_5000_cc120_v3.v1.json",
+      "evidence_id": "ev_driver_attrs_pro5000_cc120_drv13020",
+      "evidence_expr": "values.MULTIPROCESSOR_COUNT"
+    },
+    {
+      "id": "hw_pro5000_l2CacheBytes",
+      "tier": "E2_SILICON_EVIDENCE",
+      "lean_file": "spec/LeanSonic/Core/HardwareAxioms.lean",
+      "lean_block": "def rtxPro5000Cc120Drv13020",
+      "lean_pattern": "l2CacheBytes := (\\d+)",
+      "evidence_file": "evidence/rtx_pro_5000_cc120_v3.v1.json",
+      "evidence_id": "ev_driver_attrs_pro5000_cc120_drv13020",
+      "evidence_expr": "values.L2_CACHE_SIZE"
+    },
+    {
+      "id": "hw_pro4500_smCount",
+      "tier": "E2_SILICON_EVIDENCE",
+      "lean_file": "spec/LeanSonic/Core/HardwareAxioms.lean",
+      "lean_block": "def rtxPro4500Cc120Drv13020",
+      "lean_pattern": "smCount := (\\d+)",
+      "evidence_file": "evidence/rtx_pro_5000_cc120_v3.v1.json",
+      "evidence_id": "ev_driver_attrs_pro4500_cc120_drv13020",
+      "evidence_expr": "values.MULTIPROCESSOR_COUNT"
+    },
+    {
+      "id": "hw_5070ti_smCount",
+      "tier": "E2_SILICON_EVIDENCE",
+      "lean_file": "spec/LeanSonic/Core/HardwareAxioms.lean",
+      "lean_block": "def rtx5070TiCc120Drv13020",
+      "lean_pattern": "smCount := (\\d+)",
+      "evidence_file": "evidence/blackwell_rtx_5070_ti_16gb_cc120_drv13020_20261215T155110.v1.json",
+      "evidence_id": "ev_driver_attrs_rtx_5070_ti_16gb_cc120_drv13020_20261215T155110",
+      "evidence_expr": "values.MULTIPROCESSOR_COUNT"
+    },
+    {
+      "id": "hw_5070ti_l2CacheBytes",
+      "tier": "E2_SILICON_EVIDENCE",
+      "lean_file": "spec/LeanSonic/Core/HardwareAxioms.lean",
+      "lean_block": "def rtx5070TiCc120Drv13020",
+      "lean_pattern": "l2CacheBytes := (\\d+)",
+      "evidence_file": "evidence/blackwell_rtx_5070_ti_16gb_cc120_drv13020_20261215T155110.v1.json",
+      "evidence_id": "ev_driver_attrs_rtx_5070_ti_16gb_cc120_drv13020_20261215T155110",
+      "evidence_expr": "values.L2_CACHE_SIZE"
+    },
+    {
+      "id": "hw_5060ti_smCount",
+      "tier": "E2_SILICON_EVIDENCE",
+      "lean_file": "spec/LeanSonic/Core/HardwareAxioms.lean",
+      "lean_block": "def rtx5060TiCc120Drv13020",
+      "lean_pattern": "smCount := (\\d+)",
+      "evidence_file": "evidence/blackwell_rtx_5060_ti_16gb_cc120_drv13020_20261215T155115.v1.json",
+      "evidence_id": "ev_driver_attrs_rtx_5060_ti_16gb_cc120_drv13020_20261215T155115",
+      "evidence_expr": "values.MULTIPROCESSOR_COUNT"
+    },
+    {
+      "id": "hw_5060ti_l2CacheBytes",
+      "tier": "E2_SILICON_EVIDENCE",
+      "lean_file": "spec/LeanSonic/Core/HardwareAxioms.lean",
+      "lean_block": "def rtx5060TiCc120Drv13020",
+      "lean_pattern": "l2CacheBytes := (\\d+)",
+      "evidence_file": "evidence/blackwell_rtx_5060_ti_16gb_cc120_drv13020_20261215T155115.v1.json",
+      "evidence_id": "ev_driver_attrs_rtx_5060_ti_16gb_cc120_drv13020_20261215T155115",
+      "evidence_expr": "values.L2_CACHE_SIZE"
+    },
+    {
+      "id": "perf_pro5000_sustainedBwMBps",
+      "tier": "E2_SILICON_EVIDENCE",
+      "lean_file": "spec/LeanSonic/Core/PerfBound.lean",
+      "lean_block": "def rtxPro5000RooflineV320",
+      "lean_pattern": "sustainedBwMBps := (\\d+)",
+      "evidence_file": "evidence/rtx_pro_5000_cc120_v3.v1.json",
+      "evidence_id": "ev_d2d_256mib_pro5000_20261214",
+      "evidence_expr": "round(values.medianGBps * 1000)"
+    },
+    {
+      "id": "perf_pro4500_sustainedBwMBps",
+      "tier": "E2_SILICON_EVIDENCE",
+      "lean_file": "spec/LeanSonic/Core/PerfBound.lean",
+      "lean_block": "def rtxPro4500RooflineV320",
+      "lean_pattern": "sustainedBwMBps := (\\d+)",
+      "evidence_file": "evidence/blackwell_rtx_pro_4500_32gb_cc120_drv13020_20261215T170007.v1.json",
+      "evidence_id": "ev_D2D_rtx_pro_4500_32gb_cc120_drv13020_20261215T170007_21",
+      "evidence_expr": "round(values.readPlusWriteGBps * 1000)"
+    },
+    {
+      "id": "perf_5070ti_sustainedBwMBps",
+      "tier": "E2_SILICON_EVIDENCE",
+      "lean_file": "spec/LeanSonic/Core/PerfBound.lean",
+      "lean_block": "def rtx5070TiRooflineV320",
+      "lean_pattern": "sustainedBwMBps := (\\d+)",
+      "evidence_file": "evidence/blackwell_rtx_5070_ti_16gb_cc120_drv13020_20261215T155110.v1.json",
+      "evidence_id": "ev_D2D_rtx_5070_ti_16gb_cc120_drv13020_20261215T155110_21",
+      "evidence_expr": "round(values.readPlusWriteGBps * 1000)"
+    },
+    {
+      "id": "perf_5060ti_sustainedBwMBps",
+      "tier": "E2_SILICON_EVIDENCE",
+      "lean_file": "spec/LeanSonic/Core/PerfBound.lean",
+      "lean_block": "def rtx5060TiRooflineV320",
+      "lean_pattern": "sustainedBwMBps := (\\d+)",
+      "evidence_file": "evidence/blackwell_rtx_5060_ti_16gb_cc120_drv13020_20261215T155115.v1.json",
+      "evidence_id": "ev_D2D_rtx_5060_ti_16gb_cc120_drv13020_20261215T155115_21",
+      "evidence_expr": "round(values.readPlusWriteGBps * 1000)"
+    },
+    {
+      "id": "roofline_pro5000_sustainedGddr7GBps",
+      "tier": "E2_SILICON_EVIDENCE",
+      "lean_file": "spec/LeanSonic/Proofs/RooflineLaws.lean",
+      "lean_block": "def rtxPro5000Sm120Hw",
+      "lean_pattern": "sustainedGddr7GBps := (\\d+)",
+      "evidence_file": "evidence/rtx_pro_5000_cc120_v3.v1.json",
+      "evidence_id": "ev_d2d_256mib_pro5000_20261214",
+      "evidence_expr": "round(values.medianGBps)"
+    },
+    {
+      "id": "roofline_pro5000_peakTensorFp16GOps",
+      "tier": "E2_SILICON_EVIDENCE",
+      "lean_file": "spec/LeanSonic/Proofs/RooflineLaws.lean",
+      "lean_block": "def rtxPro5000Sm120Hw",
+      "lean_pattern": "peakTensorFp16GOps := (\\d+)",
+      "evidence_file": "evidence/resources_blackwell_rtx_pro_5000_72gb_cc120_drv13020_20261215T171356.v1.json",
+      "evidence_id": "resources_pro5000_3090mhz",
+      "evidence_expr": "round(peaks.hmma_bf16 * maxSmMHz / 1000)"
+    },
+    {
+      "id": "roofline_q38Gemv2560R2_xuConvertOps",
+      "tier": "E2_SILICON_EVIDENCE",
+      "lean_file": "spec/LeanSonic/Proofs/RooflineLaws.lean",
+      "lean_block": "def q38Gemv2560R2DecodeSpec",
+      "lean_pattern": "xuConvertOps := (\\d+)",
+      "evidence_file": "evidence/rtx_pro_5000_cc120_v3.v1.json",
+      "evidence_id": "ev_ncu_q4_gemv_2560_pro5000_20261214",
+      "evidence_expr": "kernels.q38_q4_gemv_2560_r2.instPipeXuSum"
+    },
+    {
+      "id": "certhead_5070ti_sustainedGddr7GBps",
+      "tier": "E2_SILICON_EVIDENCE",
+      "lean_file": "spec/LeanSonic/Proofs/CertifiedHead.lean",
+      "lean_block": "def rtx5070TiSm120Hw",
+      "lean_pattern": "sustainedGddr7GBps := (\\d+)",
+      "evidence_file": "evidence/blackwell_rtx_5070_ti_16gb_cc120_drv13020_20261215T155110.v1.json",
+      "evidence_id": "ev_D2D_rtx_5070_ti_16gb_cc120_drv13020_20261215T155110_21",
+      "evidence_expr": "round(values.readPlusWriteGBps)"
+    },
+    {
+      "id": "certhead_5070ti_peakTensorFp16GOps",
+      "tier": "E2_SILICON_EVIDENCE",
+      "lean_file": "spec/LeanSonic/Proofs/CertifiedHead.lean",
+      "lean_block": "def rtx5070TiSm120Hw",
+      "lean_pattern": "peakTensorFp16GOps := (\\d+)",
+      "evidence_file": "evidence/resources_blackwell_rtx_5070_ti_16gb_cc120_drv13020_20261215T171342.v1.json",
+      "evidence_id": "resources_5070ti_3210mhz",
+      "evidence_expr": "round(peaks.hmma_bf16 * maxSmMHz / 1000)"
+    },
+    {
+      "id": "certhead_5060ti_sustainedGddr7GBps",
+      "tier": "E2_SILICON_EVIDENCE",
+      "lean_file": "spec/LeanSonic/Proofs/CertifiedHead.lean",
+      "lean_block": "def rtx5060TiSm120Hw",
+      "lean_pattern": "sustainedGddr7GBps := (\\d+)",
+      "evidence_file": "evidence/blackwell_rtx_5060_ti_16gb_cc120_drv13020_20261215T155115.v1.json",
+      "evidence_id": "ev_D2D_rtx_5060_ti_16gb_cc120_drv13020_20261215T155115_21",
+      "evidence_expr": "round(values.readPlusWriteGBps)"
+    },
+    {
+      "id": "certhead_5060ti_peakTensorFp16GOps",
+      "tier": "E2_SILICON_EVIDENCE",
+      "lean_file": "spec/LeanSonic/Proofs/CertifiedHead.lean",
+      "lean_block": "def rtx5060TiSm120Hw",
+      "lean_pattern": "peakTensorFp16GOps := (\\d+)",
+      "evidence_file": "evidence/resources_blackwell_rtx_5060_ti_16gb_cc120_drv13020_20261215T171347.v1.json",
+      "evidence_id": "resources_5060ti_3090mhz",
+      "evidence_expr": "round(peaks.hmma_bf16 * maxSmMHz / 1000)"
+    },
+    {
+      "id": "qwen38_schedule_physicalLayers",
+      "tier": "E1_MODEL_ABI",
+      "lean_file": "spec/LeanSonic/Proofs/Inkling2Mini/ScheduleAndEarlyCycles.lean",
+      "lean_block": "def qwen38FlashNextSchedule",
+      "lean_pattern": "physicalLayers := (\\d+)",
+      "expected_value": 48,
+      "rationale": "Real Qwen3.8-Flash-Next checkpoint geometry: 36 GDN + 12 QSA = 48 layers (#1138)."
+    },
+    {
+      "id": "qwen38_ssot_layers",
+      "tier": "E1_MODEL_ABI",
+      "lean_file": "spec/LeanSonic/Proofs/Qwen38Ssot1117.lean",
+      "lean_pattern": "def q38Layers1117 : Nat := (\\d+)",
+      "expected_value": 48,
+      "rationale": "Real Qwen3.8-Flash-Next checkpoint geometry: 36 GDN + 12 QSA = 48 layers."
+    },
+    {
+      "id": "roofline_gddr7LatencyNs",
+      "tier": "D1_VENDOR_SPEC_UNVERIFIED",
+      "lean_file": "spec/LeanSonic/Proofs/RooflineLaws.lean",
+      "lean_block": "def rtxPro5000Sm120Hw",
+      "lean_pattern": "gddr7LatencyNs := (\\d+)",
+      "expected_value": 380,
+      "rationale": "Architectural GDDR7 pointer-chase latency estimate pending direct microbenchmark receipt."
+    },
+    {
+      "id": "portability_skuGb10_Unified",
+      "tier": "D1_VENDOR_SPEC_UNVERIFIED",
+      "lean_file": "spec/LeanSonic/Proofs/CrossSkuPortability.lean",
+      "lean_block": "def skuGb10_Unified",
+      "lean_pattern": "smCount := (\\d+)",
+      "expected_value": 48,
+      "rationale": "GB10 sm_121a published spec; pending live Driver API probe JSON."
+    },
+    {
+      "id": "portability_skuRtx5090_32GB",
+      "tier": "D1_VENDOR_SPEC_UNVERIFIED",
+      "lean_file": "spec/LeanSonic/Proofs/CrossSkuPortability.lean",
+      "lean_block": "def skuRtx5090_32GB",
+      "lean_pattern": "smCount := (\\d+)",
+      "expected_value": 170,
+      "rationale": "RTX 5090 published spec; pending live Driver API probe JSON."
+    },
+    {
+      "id": "heuristic_msGdnCommitDefaultCtas1115Spec",
+      "tier": "H1_HEURISTIC",
+      "lean_file": "spec/LeanSonic/Proofs/Qwen4MultiseqSsot1115.lean",
+      "lean_pattern": "def msGdnCommitDefaultCtas1115Spec : Nat := (\\d+)",
+      "expected_value": 220,
+      "rationale": "Single-SKU heuristic (2 * 110 SMs on PRO 5000); candidate for SKU-parametric 2 * sm_count ABBA study."
+    }
+  ]
+}

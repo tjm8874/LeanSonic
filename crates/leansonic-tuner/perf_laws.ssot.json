@@ -44,7 +44,7 @@
       "sm_count": 82,
       "max_ctas_per_sm": 24,
       "fixed_launch_ns": 6600,
-      "sustained_bw_mbps": 741200,
+      "sustained_bw_mbps": 728209,
       "sustained_fp8_gflops": 265000,
       "default_sol_thresh_bps": 9200,
       "default_amdahl_floor_bps": 25

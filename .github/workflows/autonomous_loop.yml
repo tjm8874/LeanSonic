@@ -12,46 +12,26 @@ on:
         required: false
         type: string
 
-permissions:
-  contents: write
-  issues: write
-  pull-requests: write
+permissions: {}
 
 jobs:
   sanitize-optimization-issue:
     name: "Untrusted Issue -> Strict Structured Spec Artifact"
     if: github.event_name == 'issues' && github.event.label.name == 'autonomous-opt'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - name: Sanitize Issue into restricted schema (Prompt-Injection Strip)
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Sanitize Issue into restricted schema (Strict Structured Fields, #1123)
         env:
           ISSUE_NUM: ${{ github.event.issue.number }}
           ISSUE_BODY: ${{ github.event.issue.body }}
         run: |
-          python3 - <<'PY'
-          import json, os, re
-          body = os.environ.get("ISSUE_BODY", "")
-          allowed_targets = {
-              "kernels/attn_blocklist_tc.cu",
-              "kernels/moe_dual_regime.cu",
-              "kernels/loop_residual_blend.cu",
-              "crates/leansonic-core",
-              "crates/leansonic-tuner",
-              "spec/LeanSonic/Proofs",
-          }
-          found_target = next((t for t in allowed_targets if t in body), "crates/leansonic-core")
-          m = re.search(r"\b(\d+(?:\.\d+)?)\b", body)
-          min_gain = float(m.group(1)) if m else 1.0
-          spec = {
-              "issue": int(os.environ["ISSUE_NUM"]),
-              "mutable_target": found_target,
-              "min_abba_speedup_pct": min(max(min_gain, 0.0), 50.0),
-              "immutable_core_locked": True,
-          }
-          with open("sanitized_task.json", "w", encoding="utf-8") as f:
-              json.dump(spec, f, indent=2)
-          print(json.dumps(spec, indent=2))
-          PY
+          python3 ci/sanitize_opt_issue.py --self-test
+          python3 ci/sanitize_opt_issue.py --output sanitized_task.json
 
       - name: Upload sanitized task manifest for isolated Coding Agent
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -65,11 +45,42 @@ jobs:
       startsWith(github.ref, 'refs/tags/v') ||
       (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
     steps:
       - name: Checkout repository at target release tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ inputs.release_tag || github.ref_name }}
+
+      - name: "Gate 0/5 (#1124): Wait for & verify Gates 0-3 (`ci_gates.yml`) success for release commit"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+        run: |
+          TARGET_SHA="$(git rev-parse HEAD)"
+          echo "Verifying Gates 0-3 (ci_gates.yml) for ${RELEASE_TAG} (${TARGET_SHA})..."
+          python3 ci/check_immutable_core.py --self-test
+          python3 -c 'import json; d = json.load(open("docs/benchmarks/receipt.v1.json")); assert d.get("schema") or d.get("schema_version") or d.get("lean_theorems"), "invalid receipt.v1.json"'
+          for attempt in $(seq 1 120); do
+            RUN_STATE="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci_gates.yml/runs?head_sha=${TARGET_SHA}&per_page=10" \
+              --jq 'if (.workflow_runs | length) == 0 then "missing"
+                    elif ([.workflow_runs[] | select(.status == "completed" and .conclusion == "success")] | length) > 0 then "success"
+                    elif ([.workflow_runs[] | select(.status != "completed")] | length) > 0 then "pending"
+                    else (.workflow_runs[0].conclusion // "failed") end')"
+            echo "  [attempt ${attempt}/120] ci_gates.yml state for ${TARGET_SHA}: ${RUN_STATE}"
+            if [ "$RUN_STATE" = "success" ]; then
+              echo "[PASS] Gates 0-3 succeeded for ${TARGET_SHA}; proceeding with release build."
+              exit 0
+            elif [ "$RUN_STATE" != "pending" ] && [ "$RUN_STATE" != "missing" ]; then
+              echo "[FAIL] Gates 0-3 did not pass for ${TARGET_SHA} (state=${RUN_STATE}); refusing to publish release." >&2
+              exit 1
+            fi
+            sleep 15
+          done
+          echo "[FAIL] Timed out waiting for ci_gates.yml completion for ${TARGET_SHA}; refusing to publish release." >&2
+          exit 1
 
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -84,7 +95,7 @@ jobs:
           tar -czf leansonic-linux-x86_64.tar.gz -C target/release leansonic
           sha256sum leansonic-linux-x86_64.tar.gz > leansonic-linux-x86_64.tar.gz.sha256
 
-      - name: Publish or attach verified release binary
+      - name: Publish or attach verified release binary (fail-closed, no --clobber)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
@@ -94,10 +105,14 @@ jobs:
             exit 1
           fi
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            EXISTING="$(gh release view "${RELEASE_TAG}" --json assets --jq '.assets[].name')"
+            if echo "$EXISTING" | grep -Fxq "leansonic-linux-x86_64.tar.gz"; then
+              echo "[FAIL] Release ${RELEASE_TAG} already has leansonic-linux-x86_64.tar.gz; refusing silent overwrite (--clobber disabled, #1124)." >&2
+              exit 1
+            fi
             gh release upload "${RELEASE_TAG}" \
               leansonic-linux-x86_64.tar.gz \
-              leansonic-linux-x86_64.tar.gz.sha256 \
-              --clobber
+              leansonic-linux-x86_64.tar.gz.sha256
           else
             gh release create "${RELEASE_TAG}" \
               leansonic-linux-x86_64.tar.gz \

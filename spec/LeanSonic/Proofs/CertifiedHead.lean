@@ -581,16 +581,17 @@ theorem certified_head_proxy_gddr7_bound :
 -- 6. 16GB Consumer Blackwell Tiered `CertHead` VRAM Net-Saving & `0-ULP` Proofs (#329)
 -- ============================================================================
 
-/-- Reference SM120 Consumer `16GB` SKUs (`RTX 5070 Ti` `70 SM` & `RTX 5060 Ti` `36 SM`). -/
+/-- Reference SM120 Consumer `16GB` SKUs (`RTX 5070 Ti` `70 SM` & `RTX 5060 Ti` `36 SM`),
+    aligned with live D2D (`771` / `386 GB/s`) and NCU `resources_blackwell_*` Tensor peaks (#1139). -/
 def rtx5070TiSm120Hw : Sm120RooflineHw :=
   { smCount := 70
     peakGddr7GBps := 896
-    sustainedGddr7GBps := 805
+    sustainedGddr7GBps := 771
     sustainedL2GBps := 4100
     sustainedSmemGBps := 22400
-    peakTensorFp16GOps := 107000
-    peakTensorInt8GOps := 428000
-    peakTensorNvfp4GOps := 856000
+    peakTensorFp16GOps := 230093
+    peakTensorInt8GOps := 460186
+    peakTensorNvfp4GOps := 920371
     peakSimtFp32GOps := 22400
     peakXuConvertGOps := 2800
     gddr7LatencyNs := 380 }
@@ -598,12 +599,12 @@ def rtx5070TiSm120Hw : Sm120RooflineHw :=
 def rtx5060TiSm120Hw : Sm120RooflineHw :=
   { smCount := 36
     peakGddr7GBps := 448
-    sustainedGddr7GBps := 402
+    sustainedGddr7GBps := 386
     sustainedL2GBps := 2400
     sustainedSmemGBps := 11520
-    peakTensorFp16GOps := 55000
-    peakTensorInt8GOps := 220000
-    peakTensorNvfp4GOps := 440000
+    peakTensorFp16GOps := 113910
+    peakTensorInt8GOps := 227820
+    peakTensorNvfp4GOps := 455639
     peakSimtFp32GOps := 11520
     peakXuConvertGOps := 1440
     gddr7LatencyNs := 380 }

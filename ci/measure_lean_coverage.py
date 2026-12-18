@@ -415,7 +415,18 @@ def index_lean_spec(repo_root: Path, spec_dir: Path | None) -> LeanSpecIndex:
         for b in file_bindings:
             idx.extracted_bindings.add(b)
 
+        ns_stack: list[str] = []
         for _, line in strip_lean_comments(text):
+            ns_m = re.match(r"^\s*namespace\s+([A-Za-z_][A-Za-z0-9_.]*)\b", line)
+            if ns_m:
+                ns_stack.append(ns_m.group(1))
+                continue
+            end_m = re.match(r"^\s*end(?:\s+([A-Za-z_][A-Za-z0-9_.]*))?\b", line)
+            if end_m and ns_stack:
+                end_name = end_m.group(1)
+                if end_name is None or end_name == ns_stack[-1]:
+                    ns_stack.pop()
+                continue
             tm = LEAN_THEOREM_RE.match(line)
             if tm:
                 name = tm.group(1)
@@ -423,6 +434,11 @@ def index_lean_spec(repo_root: Path, spec_dir: Path | None) -> LeanSpecIndex:
                 idx.theorems.add(name)
                 idx.theorems.add(f"{mod_short}.{name}")
                 idx.theorems.add(f"{mod_prefix}.{name}")
+                if ns_stack:
+                    ns_full = ".".join(ns_stack)
+                    ns_last = ns_stack[-1].split(".")[-1]
+                    idx.theorems.add(f"{ns_last}.{name}")
+                    idx.theorems.add(f"{ns_full}.{name}")
                 continue
             dm = LEAN_DEF_RE.match(line)
             if dm:
@@ -438,26 +454,71 @@ def index_lean_spec(repo_root: Path, spec_dir: Path | None) -> LeanSpecIndex:
     return idx
 
 
-def find_verified_theorems_in_doc(doc: str, lean_index: LeanSpecIndex) -> list[str]:
-    """Return ONLY theorem names cited in `doc` that actually exist in `spec/**/*.lean`.
+EXPLICIT_LEAN_FILE_REF_RE = re.compile(
+    r"\b[A-Za-z_][A-Za-z0-9_.]*\.lean::([A-Za-z_][A-Za-z0-9_.']*)"
+)
+EXPLICIT_DIRECTIVE_REF_RE = re.compile(
+    r"(?:@lean(?:-theorem)?\s*[:=]?\s*|\b(?:theorem|lemma)\s+)`?([A-Za-z_][A-Za-z0-9_.']*)`?"
+)
+BACKTICK_IDENT_RE = re.compile(r"`([A-Za-z_][A-Za-z0-9_.']*)`")
+QUALIFIED_THEOREM_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_']*)+)\b")
+LEAN_CONTEXT_CUE_RE = re.compile(r"\b(?:Lean|theorem|lemma|proved|Mirrors|Verified|spec)\b", re.IGNORECASE)
 
-    Anti-gaming rule: fake or non-existent theorem identifiers are strictly ignored.
+
+def _is_non_generic_bare_theorem(name: str) -> bool:
+    """True iff an unqualified identifier is distinctive enough to cite a theorem inside backticks
+    without matching common English prose words like `store`, `aligned`, `counts`, `fit` (#1120)."""
+    return ("_" in name) or any(ch.isupper() for ch in name[1:]) or any(ch.isdigit() for ch in name)
+
+
+def find_verified_theorems_in_doc(doc: str, lean_index: LeanSpecIndex) -> list[str]:
+    """Return ONLY explicitly cited theorem names in `doc` that actually exist in `spec/**/*.lean`.
+
+    Anti-gaming & anti-false-positive rules (#1120):
+    1. Fake or non-existent theorem identifiers are strictly ignored.
+    2. Plain English prose words (e.g. `store`, `aligned`, `counts`, `fit`) NEVER match bare
+       short theorem names; theorems MUST be explicitly referenced via one of:
+       - `File.lean::theorem_name`
+       - Qualified Lean path `Namespace.theorem_name` / `Module.theorem_name` (exact index hit)
+       - `@lean: theorem_name` / `theorem <name>` / `lemma <name>`
+       - Standalone backticked identifier `` `theorem_name` `` that is qualified, distinctive
+         (snake_case / camelCase / digits), or immediately accompanied by a Lean citation cue.
     """
     if not doc or not lean_index.theorems:
         return []
     hits: list[str] = []
     seen: set[str] = set()
-    for m in THEOREM_CANDIDATE_RE.finditer(doc):
-        cand = m.group(0)
-        # Anti-gaming guard: candidate MUST exist in the compiled/scanned Lean theorem index!
+
+    def _record(cand: str) -> None:
         if cand in lean_index.theorems and cand not in seen:
             seen.add(cand)
             hits.append(cand)
-        elif "." in cand:
-            tail = cand.split(".")[-1]
-            if len(tail) >= 6 and tail in lean_index.short_theorems and tail not in seen:
-                seen.add(tail)
-                hits.append(tail)
+
+    # 1. Explicit `File.lean::theorem` references
+    for m in EXPLICIT_LEAN_FILE_REF_RE.finditer(doc):
+        _record(m.group(1))
+
+    # 2. Explicit `@lean:` / `theorem <name>` / `lemma <name>` directives
+    for m in EXPLICIT_DIRECTIVE_REF_RE.finditer(doc):
+        _record(m.group(1))
+
+    # 3. Standalone backticked identifiers (rejects `--recall-store` or `` `align`-aligned ``)
+    for m in BACKTICK_IDENT_RE.finditer(doc):
+        cand = m.group(1)
+        if cand not in lean_index.theorems:
+            continue
+        if "." in cand or _is_non_generic_bare_theorem(cand):
+            _record(cand)
+        else:
+            # Bare lowercase single word inside backticks (e.g. `store`): require explicit Lean cue nearby
+            ctx_start = max(0, m.start() - 48)
+            if LEAN_CONTEXT_CUE_RE.search(doc[ctx_start : m.start()]):
+                _record(cand)
+
+    # 4. Unquoted qualified Lean paths (`SharedQ6.store`, `SpecVerify.verify_...`)
+    for m in QUALIFIED_THEOREM_RE.finditer(doc):
+        _record(m.group(1))
+
     return hits
 
 

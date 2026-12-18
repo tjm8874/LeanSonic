@@ -71,26 +71,30 @@ def rtxPro5000RooflineV320 : CalibratedRooflineCeiling :=
     defaultAmdahlFloorBps := 25 }
 
 /-- NVIDIA RTX PRO 4500 32GB Blackwell (`82 SMs`, `24 CTAs/SM`, Driver API `13020`):
-    - Sustained DRAM ceiling calibrated from `ev_D2D_rtx_pro_4500_32gb_cc120_drv13020_20261215T170007_21` (`741.2 GB/s` mean / `728.2 GB/s` median -> `741,200 MB/s` ceiling)
-    - Sustained FP8 `mxf8f6f4` ceiling `265,000 GFLOP/s` (`200W` sustained). -/
+    - Sustained DRAM ceiling calibrated directly from `ev_D2D_rtx_pro_4500_32gb_cc120_drv13020_20261215T170007_21`
+      (`728.2094 GB/s` -> `728,209 MB/s`, aligned 1-to-1 with `Hypotheses.lean` and the cited Evidence JSON; Issue `#1139`).
+    - `fixedLaunchNs := 6600` and `sustainedFp8Gflops := 265000` are tracked as `D1` unmeasured estimates in
+      `evidence/constant_provenance.v1.json` until direct per-SKU Cold-L2 / FP8 probes are added. -/
 def rtxPro4500RooflineV320 : CalibratedRooflineCeiling :=
   { skuId := "rtx_pro_4500_32gb_cc120"
     evidenceId := "ev_D2D_rtx_pro_4500_32gb_cc120_drv13020_20261215T170007_21"
     smCount := rtxPro4500Cc120Drv13020.smCount
     maxCtasPerSm := rtxPro4500Cc120Drv13020.maxCtasPerSm
     fixedLaunchNs := 6600
-    sustainedBwMBps := 741200
+    sustainedBwMBps := 728209
     sustainedFp8Gflops := 265000
     defaultSolThreshBps := 9200
     defaultAmdahlFloorBps := 25 }
 
 /-- NVIDIA GeForce RTX 5070 Ti 16GB Blackwell (`70 SMs`, `24 CTAs/SM`, Driver API `13020`):
-    - Sustained DRAM ceiling calibrated from `ev_D2D_rtx_5070_ti_16gb_cc120_drv13020_20261215T155110_21` (`771,047 MB/s`). -/
+    - `smCount`/`maxCtasPerSm` sourced from `rtx5070TiCc120Drv13020` (`#1139`).
+    - Sustained DRAM ceiling calibrated from `ev_D2D_rtx_5070_ti_16gb_cc120_drv13020_20261215T155110_21` (`771,047 MB/s`).
+    - `fixedLaunchNs` / `sustainedFp8Gflops` tracked as `D1` estimates in `evidence/constant_provenance.v1.json`. -/
 def rtx5070TiRooflineV320 : CalibratedRooflineCeiling :=
   { skuId := "rtx_5070_ti_16gb_cc120"
     evidenceId := "ev_D2D_rtx_5070_ti_16gb_cc120_drv13020_20261215T155110_21"
-    smCount := 70
-    maxCtasPerSm := 24
+    smCount := rtx5070TiCc120Drv13020.smCount
+    maxCtasPerSm := rtx5070TiCc120Drv13020.maxCtasPerSm
     fixedLaunchNs := 6600
     sustainedBwMBps := 771047
     sustainedFp8Gflops := 240000
@@ -98,12 +102,14 @@ def rtx5070TiRooflineV320 : CalibratedRooflineCeiling :=
     defaultAmdahlFloorBps := 25 }
 
 /-- NVIDIA GeForce RTX 5060 Ti 16GB Blackwell (`36 SMs`, `24 CTAs/SM`, Driver API `13020`):
-    - Sustained DRAM ceiling calibrated from `ev_D2D_rtx_5060_ti_16gb_cc120_drv13020_20261215T155115_21` (`385,958 MB/s`). -/
+    - `smCount`/`maxCtasPerSm` sourced from `rtx5060TiCc120Drv13020` (`#1139`).
+    - Sustained DRAM ceiling calibrated from `ev_D2D_rtx_5060_ti_16gb_cc120_drv13020_20261215T155115_21` (`385,958 MB/s`).
+    - `fixedLaunchNs` / `sustainedFp8Gflops` tracked as `D1` estimates in `evidence/constant_provenance.v1.json`. -/
 def rtx5060TiRooflineV320 : CalibratedRooflineCeiling :=
   { skuId := "rtx_5060_ti_16gb_cc120"
     evidenceId := "ev_D2D_rtx_5060_ti_16gb_cc120_drv13020_20261215T155115_21"
-    smCount := 36
-    maxCtasPerSm := 24
+    smCount := rtx5060TiCc120Drv13020.smCount
+    maxCtasPerSm := rtx5060TiCc120Drv13020.maxCtasPerSm
     fixedLaunchNs := 6600
     sustainedBwMBps := 385958
     sustainedFp8Gflops := 130000

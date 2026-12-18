@@ -68,7 +68,7 @@ theorem planted_1536_threads_red_control :
     checkSm120KernelStrict plantedIllegal1536Threads = false := by decide
 
 /-- Planted Red-Control #2: `32` threads × `40` CTAs (`40` warps <= `48`) exceeds `sm_120`'s
-    `32 CTAs/SM` hardware limit and is rejected by both `checkSm120Kernel` and `checkSm120KernelStrict`. -/
+    `24 CTAs/SM` hardware limit (Driver API 13020, #1137) and is rejected by both `checkSm120Kernel` and `checkSm120KernelStrict`. -/
 def plantedIllegal40Ctas : KernelResourceSpec :=
   { name := "planted_illegal_40_ctas"
     threadsPerCta := 32

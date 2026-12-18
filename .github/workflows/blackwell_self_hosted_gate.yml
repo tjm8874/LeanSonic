@@ -23,13 +23,26 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - name: Compile Blackwell `sm_120a` cubins & enforce 0-spill / 0-CALL SASS gate
+      - name: Compile Blackwell `sm_120a` / `sm_121a` cubins & PTX; enforce SASS, UR & PTX Lean gates (#1122)
         run: |
           mkdir -p build_cubin
+          python3 tools/audit_ptx_lean.py --self-test
+          python3 tools/audit_ptx_lean.py
           for cu in kernels/*.cu; do
             base=$(basename "$cu" .cu)
-            nvcc -std=c++17 -O3 -arch=sm_120a -Xptxas="-v,-Werror" -cubin "$cu" -I. -o "build_cubin/${base}.cubin"
+            nvcc -std=c++17 -O3 -arch=sm_120a -Xptxas="-v,-Werror" -cubin "$cu" -I. -I kernels -I kernels/include -o "build_cubin/${base}.cubin"
             python3 ci/audit_sass.py --cubin "build_cubin/${base}.cubin"
+          done
+          ARCHES="$(python3 -c 'import json; print(" ".join(json.load(open("ci/cuda_audit_targets.json"))["ptx_and_sass_arches"]))')"
+          TUS="$(python3 -c 'import json; print(" ".join(json.load(open("ci/cuda_audit_targets.json"))["ptx_and_sass_tus"]))')"
+          for arch in $ARCHES; do
+            for tu in $TUS; do
+              nvcc -O3 -arch="$arch" -I kernels -I kernels/include -cubin "kernels/${tu}.cu" -o "build_cubin/${tu}_${arch}.cubin"
+              python3 ci/audit_sass.py --cubin "build_cubin/${tu}_${arch}.cubin"
+              python3 tools/audit_ldgsts_ur.py --cubin "build_cubin/${tu}_${arch}.cubin"
+              nvcc -O3 -arch="$arch" -I kernels -I kernels/include --ptx "kernels/${tu}.cu" -o "build_cubin/${tu}_${arch}.ptx"
+              python3 tools/audit_ptx_lean.py --ptx "build_cubin/${tu}_${arch}.ptx"
+            done
           done
 
       - name: Run 0-ULP Parity & ABBA Statistical Gate

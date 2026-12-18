@@ -34,7 +34,7 @@ theorem emit_sm120_max_warps_per_sm : sm120MaxWarpsPerSm = 48 := by decide
 theorem emit_sm120_tma_alignment_bytes : sm120TmaAlignmentBytes = 128 := by decide
 theorem emit_inkling2_mini_physical_layers : inkling2MiniSchedule.physicalLayers = 24 := by decide
 theorem emit_inkling2_mini_total_visits : inkling2MiniSchedule.visits.length = 48 := by decide
-theorem emit_qwen38_flash_next_physical_layers : qwen38FlashNextSchedule.physicalLayers = 40 := by decide
+theorem emit_qwen38_flash_next_physical_layers : qwen38FlashNextSchedule.physicalLayers = 48 := by decide
 theorem emit_max_concurrent_slots : phase1HybridPool.maxConcurrentSlots = 64 := by decide
 theorem emit_spec_verify_window : phase1HybridPool.specVerifyWindow = 16 := by decide
 theorem emit_max_batch_rows : phase1HybridPool.maxBatchRows = 64 := by decide

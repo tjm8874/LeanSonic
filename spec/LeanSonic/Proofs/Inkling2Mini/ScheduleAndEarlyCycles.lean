@@ -69,11 +69,12 @@ theorem inkling2_swa_visits_eq_36 :
 /-! ## 2. Qwen3.8-Flash-Next / Qwen4 Hybrid Macro-Schedule Compatibility -/
 
 /--
-  40-layer (`10 × [GDN, GDN, GDN, QSA]`) representative schedule with 4-branch
-  Gated Residual, `512` routed experts (`top-10`), and shared expert enabled.
+  48-layer (`12 × [GDN, GDN, GDN, QSA]` = `36 GDN + 12 QSA`, Issue `#1138`) ground-truth
+  Qwen3.8-Flash-Next schedule with 4-branch Gated Residual, `512` routed experts (`top-10`),
+  and shared expert enabled (unified with `Q38_LAYERS_SSOT = 48`).
 -/
 def qwen38FlashNextVisits : List VisitOp :=
-  (List.range 40).map fun v =>
+  (List.range 48).map fun v =>
     let mix :=
       if v % 4 == 3 then SequenceMixKind.qwenSparse 64 64
       else SequenceMixKind.gatedDeltaNet 4 32
@@ -87,7 +88,7 @@ def qwen38FlashNextVisits : List VisitOp :=
 
 def qwen38FlashNextSchedule : ModelScheduleSpec :=
   { modelName := "Qwen3.8-Flash-Next"
-    physicalLayers := 40
+    physicalLayers := 48
     visits := qwen38FlashNextVisits }
 
 theorem qwen38_schedule_valid : ValidModelSchedule qwen38FlashNextSchedule := by

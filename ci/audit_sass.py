@@ -21,9 +21,11 @@ import subprocess
 import sys
 
 FORBIDDEN_LIBM_RE = re.compile(r"\b(tanhf|expf|logf|powf)\s*\(")
+CLUSTER_DIMS_RE = re.compile(r"__cluster_dims__\s*\(\s*(\d+)\s*(?:,\s*(\d+)\s*(?:,\s*(\d+)\s*)?)?\)")
 STACK_SPILL_RE = re.compile(r"STACK:\s*(\d+)")
 CALL_SASS_RE = re.compile(r"\bCALL\.REL\.NOINC\b")
 SCALAR_LDG8_RE = re.compile(r"\bLDG\.E\.[US]8\b")
+LOCAL_SPILL_SASS_RE = re.compile(r"\b(?:STL|LDL)(?:\.[A-Z0-9]+)*\b")
 
 
 def audit_cuda_sources(kernels_dir: pathlib.Path) -> list[str]:
@@ -39,6 +41,14 @@ def audit_cuda_sources(kernels_dir: pathlib.Path) -> list[str]:
             errors.append(
                 f"{cu.name}: forbidden host/device libm `{m.group(1)}(...)` risks SASS CALL.REL.NOINC"
             )
+        for m in CLUSTER_DIMS_RE.finditer(text):
+            dx = int(m.group(1))
+            dy = int(m.group(2)) if m.group(2) else 1
+            dz = int(m.group(3)) if m.group(3) else 1
+            if dx * dy * dz > 2:
+                errors.append(
+                    f"{cu.name}: `__cluster_dims__({dx}, {dy}, {dz})` exceeds sm_120 max cluster size 2"
+                )
     return errors
 
 
@@ -52,14 +62,20 @@ def audit_sass_text(sass_text: str, res_text: str) -> list[str]:
         errors.append("SASS `CALL.REL.NOINC` detected in device code")
     if SCALAR_LDG8_RE.search(sass_text):
         errors.append("Unvectorized 8-bit scalar `LDG.E.[U/S]8` detected in SASS")
+    if LOCAL_SPILL_SASS_RE.search(sass_text):
+        errors.append("Local-memory spill instruction (`STL`/`LDL`) detected in SASS")
     return errors
 
 
 def run_self_test() -> int:
     clean_errs = audit_sass_text("  /*0010*/ LDG.E.128 R4, [R2];", "REG:120 STACK:0 SHARED:30720")
     assert not clean_errs, f"unexpected errors: {clean_errs}"
-    bad_errs = audit_sass_text("  CALL.REL.NOINC 0x0; LDG.E.S8 R1, [R2];", "REG:168 STACK:24")
-    assert len(bad_errs) == 3
+    bad_errs = audit_sass_text(
+        "  CALL.REL.NOINC 0x0; LDG.E.S8 R1, [R2]; STL.E [R4], R5;", "REG:168 STACK:24"
+    )
+    assert len(bad_errs) == 4, f"expected 4 SASS errors, got {bad_errs}"
+    m = CLUSTER_DIMS_RE.search("__cluster_dims__(4, 1, 1)")
+    assert m is not None and int(m.group(1)) > 2
     return 0
 
 
