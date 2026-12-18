@@ -985,6 +985,150 @@ pub const fn sampling_exact_keep_needs_tail_recheck_1030_ir(dropped_tail: u64, e
     (((0u64) < (dropped_tail)) && ((exact_keep) != (approx_keep)))
 }
 
+/// SSOT #1114: select spilled-MoE vs resident CurveK cost profile.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn curvek_uses_spilled_profile_1114_ir(spilled: bool) -> bool {
+    spilled
+}
+
+/// SSOT #1114: select sub-linear batched drafter scaling vs serial scaling.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn curvek_uses_batched_drafter_scaling_1114_ir(batched_drafter: bool) -> bool {
+    batched_drafter
+}
+
+/// SSOT #1114: require inserting Solo fallback bucket 0 when absent.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn curvek_needs_solo_bucket_zero_1114_ir(has_bucket_zero: bool) -> bool {
+    (!(has_bucket_zero))
+}
+
+/// SSOT #1114: accept suffix n-gram match iff all tokens match and required_len > 0.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn suffix_ngram_match_verified_1114_ir(all_equal: bool, required_len: u64) -> bool {
+    (all_equal && ((0u64) < (required_len)))
+}
+
+/// SSOT #1114: accept speculative draft token iff q_d > 0 and u_accept * q_d < p_d.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn leviathan_accept_draft_1114_ir(q_pos: bool, u_times_q_lt_p: bool) -> bool {
+    (q_pos && u_times_q_lt_p)
+}
+
+/// SSOT #1114: include positive residual mass (p - q > 0) in Leviathan resampling.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn leviathan_residual_mass_positive_1114_ir(diff_pos: bool) -> bool {
+    diff_pos
+}
+
+/// SSOT #1114: trigger deterministic target fallback when residual sum z <= 0.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn leviathan_residual_fallback_required_1114_ir(z_non_pos: bool) -> bool {
+    z_non_pos
+}
+
+/// SSOT #1114: dispatch greedy argmax path vs temperature/Gumbel path.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sampling_is_greedy_mode_1114_ir(greedy: bool) -> bool {
+    greedy
+}
+
+/// SSOT #1114: test whether candidate token equals the u32::MAX sentinel.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn shortlist_is_sentinel_tok_1114_ir(tok: u64, sentinel: u64) -> bool {
+    ((tok) == (sentinel))
+}
+
+/// SSOT #1114: test whether candidate token is valid (!= u32::MAX sentinel).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn shortlist_has_valid_tok_1114_ir(tok: u64, sentinel: u64) -> bool {
+    ((tok) != (sentinel))
+}
+
+/// SSOT #1114: deterministic argmax update with smallest token-ID tie-breaking.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn shortlist_strictly_better_tiebreak_1114_ir(v_gt: bool, v_eq: bool, id: u64, best_id: u64) -> bool {
+    (v_gt || (v_eq && ((id) < (best_id))))
+}
+
+/// SSOT #1114: update global shortlist max logit when z > m_all.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn shortlist_logit_updates_max_1114_ir(z_gt_max: bool) -> bool {
+    z_gt_max
+}
+
+/// SSOT #1114: include outside-shortlist mass iff m_out is finite and s_out > 0.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn shortlist_outside_mass_valid_1114_ir(m_out_finite: bool, s_out_pos: bool) -> bool {
+    (m_out_finite && s_out_pos)
+}
+
+/// SSOT #1114: include finite support logit in shortlist partition sum.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn shortlist_logit_is_finite_1114_ir(is_finite: bool) -> bool {
+    is_finite
+}
+
+/// SSOT #1114: fail-closed fallback when shortlist normalizer z_total <= 0 or non-finite.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn shortlist_z_total_invalid_1114_ir(z_non_pos: bool, z_finite: bool) -> bool {
+    (z_non_pos || (!(z_finite)))
+}
+
+/// SSOT #1114: include outside residual bucket iff p_out > 0 and best_tok != sentinel.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn shortlist_outside_residual_active_1114_ir(p_out_pos: bool, best_tok: u64, sentinel: u64) -> bool {
+    (p_out_pos && ((best_tok) != (sentinel)))
+}
+
+/// SSOT #1114: select residual CDF bucket iff bucket weight > 0 and thresh <= cdf.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn shortlist_cdf_bucket_selected_1114_ir(w_pos: bool, thresh_le_cdf: bool) -> bool {
+    (w_pos && thresh_le_cdf)
+}
+
+/// SSOT #1114: select collapsed outside bucket iff outside residual weight > 0.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn shortlist_outside_bucket_selected_1114_ir(w_pos: bool) -> bool {
+    w_pos
+}
+
 /// Exact #1022 volatile RAM-backed filesystem detector (tmpfs / ramfs).
 #[inline]
 #[rustfmt::skip]

@@ -172,11 +172,32 @@ impl CurveKCostModel {
         Self {
             num_experts: crate::generated_low_ir::curvek_cost_default_experts_1007_ir() as usize,
             top_k: crate::generated_low_ir::curvek_cost_default_top_k_1007_ir() as usize,
-            solo_verify_ms: if spilled { 14.5 } else { 4.10 },
-            draft_base_ms: if spilled { 1.00 } else { 0.68 },
-            draft_per_tok_ms: if spilled { 0.01 } else { 0.004 },
+            solo_verify_ms: if crate::generated_low_ir::curvek_uses_spilled_profile_1114_ir(spilled)
+            {
+                14.5
+            } else {
+                4.10
+            },
+            draft_base_ms: if crate::generated_low_ir::curvek_uses_spilled_profile_1114_ir(spilled)
+            {
+                1.00
+            } else {
+                0.68
+            },
+            draft_per_tok_ms: if crate::generated_low_ir::curvek_uses_spilled_profile_1114_ir(
+                spilled,
+            ) {
+                0.01
+            } else {
+                0.004
+            },
             batched_drafter: false,
-            moe_solo_frac: if spilled { 0.68 } else { 0.12 },
+            moe_solo_frac: if crate::generated_low_ir::curvek_uses_spilled_profile_1114_ir(spilled)
+            {
+                0.68
+            } else {
+                0.12
+            },
             measured_ms: [0.0; CURVEK_MAX_K + 1],
             measured_b: 0,
         }
@@ -197,7 +218,12 @@ impl CurveKCostModel {
             draft_base_ms: solo_verify_ms * 0.06,
             draft_per_tok_ms: solo_verify_ms * 0.08,
             batched_drafter: true,
-            moe_solo_frac: if spilled { 0.70 } else { 0.22 },
+            moe_solo_frac: if crate::generated_low_ir::curvek_uses_spilled_profile_1114_ir(spilled)
+            {
+                0.70
+            } else {
+                0.22
+            },
             measured_ms: [0.0; CURVEK_MAX_K + 1],
             measured_b: 0,
         }
@@ -223,7 +249,9 @@ impl CurveKCostModel {
         let draft_ms = if !crate::generated_low_ir::curvek_idx_lt_1007_ir(0, k as u64) {
             0.0
         } else {
-            let b_scale = if self.batched_drafter {
+            let b_scale = if crate::generated_low_ir::curvek_uses_batched_drafter_scaling_1114_ir(
+                self.batched_drafter,
+            ) {
                 1.0 + 0.12 * (b - 1.0)
             } else {
                 b
@@ -476,7 +504,9 @@ impl CurveKController {
                 )
             })
             .collect();
-        if !clean_buckets.contains(&0) {
+        if crate::generated_low_ir::curvek_needs_solo_bucket_zero_1114_ir(
+            clean_buckets.contains(&0),
+        ) {
             clean_buckets.push(0);
         }
         clean_buckets.sort_unstable();
@@ -540,7 +570,7 @@ impl CurveKController {
             .copied()
             .filter(|&b| crate::generated_low_ir::curvek_idx_le_1007_ir(b as u64, cap as u64))
             .collect();
-        if !out.contains(&0) {
+        if crate::generated_low_ir::curvek_needs_solo_bucket_zero_1114_ir(out.contains(&0)) {
             out.insert(0, 0);
         }
         if crate::generated_low_ir::curvek_idx_lt_1007_ir(0, cap as u64) && !out.contains(&cap) {
@@ -722,7 +752,10 @@ impl SuffixDrafter {
                 gram as u64,
             ) {
                 pos -= 1;
-                if &full[pos + 1 - gram..=pos] == needle {
+                if crate::generated_low_ir::suffix_ngram_match_verified_1114_ir(
+                    &full[pos + 1 - gram..=pos] == needle,
+                    gram as u64,
+                ) {
                     let avail = (n_tot - 1 - pos).min(max_k);
                     return full[pos + 1..pos + 1 + avail].to_vec();
                 }
@@ -757,7 +790,10 @@ impl SuffixDrafter {
         };
         let mut end = n - 1;
         while suffix_rev_end_continue_999_ir(end as u64, min_match as u64) {
-            if (1..=min_match).all(|j| at(end - j) == at(n - j)) {
+            if crate::generated_low_ir::suffix_ngram_match_verified_1114_ir(
+                (1..=min_match).all(|j| at(end - j) == at(n - j)),
+                min_match as u64,
+            ) {
                 let mut out = Vec::with_capacity(max_k);
                 let mut i = 0usize;
                 while suffix_emit_step_continue_999_ir(i as u64, max_k as u64) {
@@ -828,7 +864,10 @@ impl SuffixDrafter {
             n as u64,
             n_hits as u64,
         ) {
-            if (1..=min_match).all(|j| at(end - j) == at(n - j)) {
+            if crate::generated_low_ir::suffix_ngram_match_verified_1114_ir(
+                (1..=min_match).all(|j| at(end - j) == at(n - j)),
+                min_match as u64,
+            ) {
                 let mut m = min_match;
                 while crate::generated_low_ir::copy_consensus_extend_continue_979_ir(
                     m as u64, end as u64, n as u64,
@@ -985,7 +1024,10 @@ impl SuffixDrafter {
             let min_end = suffix_window_min_end_999_ir(n as u64, gram as u64, win) as usize;
             let mut end = n - 1;
             while suffix_rev_end_continue_999_ir(end as u64, min_end as u64) {
-                if (1..=gram).all(|j| at(end - j) == at(n - j)) {
+                if crate::generated_low_ir::suffix_ngram_match_verified_1114_ir(
+                    (1..=gram).all(|j| at(end - j) == at(n - j)),
+                    gram as u64,
+                ) {
                     let mut out = Vec::with_capacity(max_k);
                     let mut i = 0usize;
                     while suffix_emit_step_continue_999_ir(i as u64, max_k as u64) {
@@ -1473,7 +1515,10 @@ mod tests {
             if hits.len() >= max_hits {
                 break;
             }
-            if (1..=min_match).all(|j| at(end - j) == at(n - j)) {
+            if crate::generated_low_ir::suffix_ngram_match_verified_1114_ir(
+                (1..=min_match).all(|j| at(end - j) == at(n - j)),
+                min_match as u64,
+            ) {
                 let mut m = min_match;
                 while m < 32 && m < end && m < n && at(end - m - 1) == at(n - m - 1) {
                     m += 1;

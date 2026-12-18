@@ -464,7 +464,7 @@ pub fn leviathan_verify_step(
 ) -> (bool, u32) {
     let p_d = sparse_prob(target_p, draft_tok);
     let q_d = sparse_prob(draft_q, draft_tok);
-    if q_d > 0.0 && u_accept * q_d < p_d {
+    if crate::generated_low_ir::leviathan_accept_draft_1114_ir(q_d > 0.0, u_accept * q_d < p_d) {
         return (true, draft_tok);
     }
     // Residual distribution `max(0, p(v) - q(v))` only has non-zero mass on `target_p`'s support.
@@ -475,13 +475,13 @@ pub fn leviathan_verify_step(
         let (tok, p) = target_p[i];
         let q = sparse_prob(draft_q, tok);
         let diff = p - q;
-        if diff > 0.0 {
+        if crate::generated_low_ir::leviathan_residual_mass_positive_1114_ir(diff > 0.0) {
             res.push((tok, diff));
             z += diff;
         }
         i += 1;
     }
-    if z <= 0.0 {
+    if crate::generated_low_ir::leviathan_residual_fallback_required_1114_ir(z <= 0.0) {
         // Distributions are numerically identical; sample directly from `target_p`.
         return (false, sample_from_sparse(target_p, u_resample).0);
     }
@@ -597,7 +597,7 @@ pub fn shortlist_single_pass_scan(
         } else {
             (m_out, s_out) =
                 shortlist_scan_outside_lse_step_ssot(z, m_out, s_out, temperature, greedy);
-            let cand_gumbel = if greedy {
+            let cand_gumbel = if crate::generated_low_ir::sampling_is_greedy_mode_1114_ir(greedy) {
                 0.0
             } else {
                 clzll_gumbel_f32(splitmix64_counter(seed, step, row, vid)) as f64
@@ -620,9 +620,12 @@ pub fn shortlist_single_pass_scan(
         vid_usize += 1;
     }
 
-    let best_key = if best_tok == u32::MAX {
+    let best_key = if crate::generated_low_ir::shortlist_is_sentinel_tok_1114_ir(
+        best_tok as u64,
+        u32::MAX as u64,
+    ) {
         f32::NEG_INFINITY
-    } else if greedy {
+    } else if crate::generated_low_ir::sampling_is_greedy_mode_1114_ir(greedy) {
         best_logit
     } else {
         (shortlist_common_ref_scaled_delta_ssot(best_logit, m_out, temperature) + best_gumbel)
@@ -666,14 +669,19 @@ pub fn shortlist_leviathan_verify(
     let k_sup =
         crate::generated_low_ir::shortlist_support_len_998_ir(support_ids.len() as u64) as usize;
     let greedy = !temperature.is_finite() || temperature <= 0.0;
-    if greedy {
+    if crate::generated_low_ir::sampling_is_greedy_mode_1114_ir(greedy) {
         let mut best_v = summary.best_key;
         let mut best_id = summary.best_tok;
         let mut j = 0usize;
         while crate::generated_low_ir::shortlist_loop_continue_995_ir(j as u64, k_sup as u64) {
             let id = support_ids[j];
             let v = summary.support_logits[j];
-            if v > best_v || (v == best_v && id < best_id) {
+            if crate::generated_low_ir::shortlist_strictly_better_tiebreak_1114_ir(
+                v > best_v,
+                v == best_v,
+                id as u64,
+                best_id as u64,
+            ) {
                 best_v = v;
                 best_id = id;
             }
@@ -694,12 +702,15 @@ pub fn shortlist_leviathan_verify(
     let mut j = 0usize;
     while crate::generated_low_ir::shortlist_loop_continue_995_ir(j as u64, k_sup as u64) {
         let z = summary.support_logits[j];
-        if z > m_all {
+        if crate::generated_low_ir::shortlist_logit_updates_max_1114_ir(z > m_all) {
             m_all = z;
         }
         j += 1;
     }
-    let out_w = if summary.m_out.is_finite() && summary.s_out > 0.0 {
+    let out_w = if crate::generated_low_ir::shortlist_outside_mass_valid_1114_ir(
+        summary.m_out.is_finite(),
+        summary.s_out > 0.0,
+    ) {
         (summary.s_out as f64)
             * shortlist_common_ref_scaled_delta_ssot(summary.m_out, m_all, temperature).exp()
     } else {
@@ -710,14 +721,17 @@ pub fn shortlist_leviathan_verify(
     let mut j = 0usize;
     while crate::generated_low_ir::shortlist_loop_continue_995_ir(j as u64, k_sup as u64) {
         let z = summary.support_logits[j];
-        if z.is_finite() {
+        if crate::generated_low_ir::shortlist_logit_is_finite_1114_ir(z.is_finite()) {
             let w = shortlist_common_ref_scaled_delta_ssot(z, m_all, temperature).exp();
             sup_w[j] = w;
             z_total += w;
         }
         j += 1;
     }
-    if z_total <= 0.0 || !z_total.is_finite() {
+    if crate::generated_low_ir::shortlist_z_total_invalid_1114_ir(
+        z_total <= 0.0,
+        z_total.is_finite(),
+    ) {
         return (false, summary.best_tok);
     }
     let inv_z = 1.0 / z_total;
@@ -731,7 +745,8 @@ pub fn shortlist_leviathan_verify(
         } else {
             0.0
         };
-        if q_d > 0.0 && u_accept * q_d < p_d {
+        if crate::generated_low_ir::leviathan_accept_draft_1114_ir(q_d > 0.0, u_accept * q_d < p_d)
+        {
             return (true, support_ids[draft_idx]);
         }
     }
@@ -751,19 +766,26 @@ pub fn shortlist_leviathan_verify(
             0.0
         };
         let diff = p_j - q_j;
-        if diff > 0.0 {
+        if crate::generated_low_ir::leviathan_residual_mass_positive_1114_ir(diff > 0.0) {
             res_w[j] = diff;
             res_sum += diff;
         }
         j += 1;
     }
     let p_out = out_w * inv_z;
-    if p_out > 0.0 && summary.best_tok != u32::MAX {
+    if crate::generated_low_ir::shortlist_outside_residual_active_1114_ir(
+        p_out > 0.0,
+        summary.best_tok as u64,
+        u32::MAX as u64,
+    ) {
         res_w[SHORTLIST_K_SUP] = p_out;
         res_sum += p_out;
     }
-    if res_sum <= 0.0 {
-        let target_tok = if summary.best_tok != u32::MAX {
+    if crate::generated_low_ir::leviathan_residual_fallback_required_1114_ir(res_sum <= 0.0) {
+        let target_tok = if crate::generated_low_ir::shortlist_has_valid_tok_1114_ir(
+            summary.best_tok as u64,
+            u32::MAX as u64,
+        ) {
             summary.best_tok
         } else {
             support_ids.first().copied().unwrap_or(u32::MAX)
@@ -776,12 +798,17 @@ pub fn shortlist_leviathan_verify(
     let mut j = 0usize;
     while crate::generated_low_ir::shortlist_loop_continue_995_ir(j as u64, k_sup as u64) {
         cdf += res_w[j];
-        if res_w[j] > 0.0 && thresh <= cdf {
+        if crate::generated_low_ir::shortlist_cdf_bucket_selected_1114_ir(
+            res_w[j] > 0.0,
+            thresh <= cdf,
+        ) {
             return (false, support_ids[j]);
         }
         j += 1;
     }
-    if res_w[SHORTLIST_K_SUP] > 0.0 {
+    if crate::generated_low_ir::shortlist_outside_bucket_selected_1114_ir(
+        res_w[SHORTLIST_K_SUP] > 0.0,
+    ) {
         return (false, summary.best_tok);
     }
     (
