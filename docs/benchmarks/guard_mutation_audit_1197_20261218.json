@@ -1,0 +1,171 @@
+{
+  "groups": {
+    "1115": {
+      "effective_verified_guards": 19,
+      "equivalent_candidates": 16,
+      "equivalent_details": [
+        {
+          "detail": ">=->>@161",
+          "fn": "ms_reusable_kv_buf_direct_ok_1115_ir",
+          "id": "ms_reusable_kv_buf_direct_ok_1115_ir__cmp_flip__001",
+          "op": "cmp_flip"
+        },
+        {
+          "detail": "0->1@126",
+          "fn": "ms_reusable_kv_buf_direct_ok_1115_ir",
+          "id": "ms_reusable_kv_buf_direct_ok_1115_ir__const_pm1__006",
+          "op": "const_pm1"
+        },
+        {
+          "detail": ">=->>@125",
+          "fn": "ms_reusable_kv_buf_grow_ok_1115_ir",
+          "id": "ms_reusable_kv_buf_grow_ok_1115_ir__cmp_flip__001",
+          "op": "cmp_flip"
+        },
+        {
+          "detail": "0->1@90",
+          "fn": "ms_reusable_kv_buf_grow_ok_1115_ir",
+          "id": "ms_reusable_kv_buf_grow_ok_1115_ir__const_pm1__007",
+          "op": "const_pm1"
+        },
+        {
+          "detail": "<-><=@107",
+          "fn": "ms_shared_prefix_full_replace_ok_1115_ir",
+          "id": "ms_shared_prefix_full_replace_ok_1115_ir__cmp_flip__003",
+          "op": "cmp_flip"
+        },
+        {
+          "detail": "<-><=@155",
+          "fn": "ms_shared_prefix_full_replace_ok_1115_ir",
+          "id": "ms_shared_prefix_full_replace_ok_1115_ir__cmp_flip__004",
+          "op": "cmp_flip"
+        },
+        {
+          "detail": "64->65@110",
+          "fn": "ms_shared_prefix_full_replace_ok_1115_ir",
+          "id": "ms_shared_prefix_full_replace_ok_1115_ir__const_pm1__008",
+          "op": "const_pm1"
+        },
+        {
+          "detail": "64->65@157",
+          "fn": "ms_shared_prefix_full_replace_ok_1115_ir",
+          "id": "ms_shared_prefix_full_replace_ok_1115_ir__const_pm1__010",
+          "op": "const_pm1"
+        },
+        {
+          "detail": "0->1@202",
+          "fn": "ms_shared_prefix_full_replace_ok_1115_ir",
+          "id": "ms_shared_prefix_full_replace_ok_1115_ir__const_pm1__011",
+          "op": "const_pm1"
+        },
+        {
+          "detail": "<-><=@9",
+          "fn": "ms_shared_prefix_is_attached_1115_ir",
+          "id": "ms_shared_prefix_is_attached_1115_ir__cmp_flip__001",
+          "op": "cmp_flip"
+        },
+        {
+          "detail": "<-><=@51",
+          "fn": "ms_shared_prefix_is_attached_1115_ir",
+          "id": "ms_shared_prefix_is_attached_1115_ir__cmp_flip__002",
+          "op": "cmp_flip"
+        },
+        {
+          "detail": "64->65@12",
+          "fn": "ms_shared_prefix_is_attached_1115_ir",
+          "id": "ms_shared_prefix_is_attached_1115_ir__const_pm1__005",
+          "op": "const_pm1"
+        },
+        {
+          "detail": "64->65@53",
+          "fn": "ms_shared_prefix_is_attached_1115_ir",
+          "id": "ms_shared_prefix_is_attached_1115_ir__const_pm1__007",
+          "op": "const_pm1"
+        },
+        {
+          "detail": "0->1@92",
+          "fn": "ms_shared_prefix_is_attached_1115_ir",
+          "id": "ms_shared_prefix_is_attached_1115_ir__const_pm1__008",
+          "op": "const_pm1"
+        },
+        {
+          "detail": "256->257@153",
+          "fn": "ms_verify_batch_shape_valid_1115_ir",
+          "id": "ms_verify_batch_shape_valid_1115_ir__const_pm1__016",
+          "op": "const_pm1"
+        },
+        {
+          "detail": "drop_rhs",
+          "fn": "ms_verify_batch_shape_valid_1115_ir",
+          "id": "ms_verify_batch_shape_valid_1115_ir__conj_drop__017",
+          "op": "conj_drop"
+        }
+      ],
+      "killed_parity": 146,
+      "label": "Qwen4MultiseqSsot1115 (multiseq / multiseq_verify)",
+      "parity_survivors": 0,
+      "total_mutants": 162,
+      "unit_call_killed": 21,
+      "unit_call_literal_guards": 5,
+      "unit_call_mutants": 45,
+      "unit_call_survivors": 24,
+      "verified_guards": 19
+    },
+    "1116": {
+      "effective_verified_guards": 23,
+      "equivalent_candidates": 0,
+      "equivalent_details": [],
+      "killed_parity": 227,
+      "label": "Qwen4MtpSsot1116 (qwen4_mtp)",
+      "parity_survivors": 0,
+      "total_mutants": 227,
+      "unit_call_killed": 26,
+      "unit_call_literal_guards": 3,
+      "unit_call_mutants": 31,
+      "unit_call_survivors": 5,
+      "verified_guards": 23
+    },
+    "1129": {
+      "effective_verified_guards": 59,
+      "equivalent_candidates": 1,
+      "equivalent_details": [
+        {
+          "detail": "0->1@107",
+          "fn": "script_guard_is_inline_toggle_1129_ir",
+          "id": "script_guard_is_inline_toggle_1129_ir__const_pm1__007",
+          "op": "const_pm1"
+        }
+      ],
+      "killed_parity": 362,
+      "label": "ServingBpePipelineSsot1129 (qwen_bpe / serving)",
+      "parity_survivors": 0,
+      "total_mutants": 363,
+      "unit_call_killed": 5,
+      "unit_call_literal_guards": 1,
+      "unit_call_mutants": 7,
+      "unit_call_survivors": 2,
+      "verified_guards": 59
+    }
+  },
+  "issue": 1197,
+  "operators": [
+    "cmp_flip",
+    "const_pm1",
+    "conj_drop",
+    "bool_op_swap"
+  ],
+  "schema_version": "1.0",
+  "seed": "0x119720261218",
+  "totals": {
+    "effective_verified_guards": 101,
+    "equivalent_candidates": 17,
+    "killed_parity": 735,
+    "parity_survivors": 0,
+    "total_mutants": 752,
+    "unit_call_killed": 52,
+    "unit_call_literal_guards": 9,
+    "unit_call_mutants": 83,
+    "unit_call_survivors": 31,
+    "verified_guards": 101
+  }
+}
