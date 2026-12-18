@@ -323,15 +323,10 @@ impl Qwen4GpuEngine {
         let mut share_plan = DeviceArenaPlan::new(DEVICE_ARENA_DEFAULT_ALIGN)?;
         let mut share_ids = BTreeMap::new();
         if shared_q6 {
-            if kv_mode != 1
-                || !ctx.device_name.contains("PRO 4500")
-                || ctx.compute_capability() != Some((12, 0))
-                || ctx.device_attr(crate::cuda_ffi::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
-                    != Some(82)
-                || ctx.device_attr(crate::cuda_ffi::CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE)
-                    != Some(64 * 1024 * 1024)
+            if !matches!(kv_mode, 1 | 2)
+                || !ctx.compute_capability().is_some_and(|(maj, _)| maj >= 12)
             {
-                return Err("adaptive Q6 requires PRO 4500 / INT8 KV".into());
+                return Err("adaptive Q6 requires Blackwell sm_120+ and INT8/NVFP4 KV".into());
             }
             for (name, q) in bq_cache.iter() {
                 if q.fmt != dense_quant::Q4DenseFmt::Q6

@@ -1,0 +1,35 @@
+{
+  "issue": 1187,
+  "date": "2026-12-18",
+  "base_commit": "0e6bc4d",
+  "hardware": {
+    "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+    "arch": "sm_120a",
+    "sms": 110,
+    "l2_mib": 96,
+    "power_limit_w": 300
+  },
+  "model": "Qwen4-35B-A3B NVFP4 (PresetB-Q6Q8, DFlash2 + MTP 1207 resident, max_ctx=8192)",
+  "cells_n5_warm_median_tok_s": {
+    "int8": {
+      "conv": { "q6_0": 423.0, "q6_1_auto": 485.0, "q6_1_k7": 437.5, "delta_pct": 14.7, "acc_q6_0": 53.2, "acc_q6_1": 62.8, "win_q6_0": 112, "win_q6_1": 105, "basalt_v080": 511.9, "sha_match": true },
+      "prose": { "q6_0": 452.7, "q6_1_auto": 488.1, "q6_1_k7": 478.7, "delta_pct": 7.8, "acc_q6_0": 53.5, "acc_q6_1": 56.8, "win_q6_0": 104, "win_q6_1": 104, "basalt_v080": 430.9, "sha_match": true },
+      "struct": { "q6_0": 1152.5, "q6_1_auto": 1141.0, "q6_1_k7": 1148.5, "delta_pct": -1.0, "acc_q6_0": 100.0, "acc_q6_1": 95.2, "win_q6_0": 33, "win_q6_1": 35, "basalt_v080": 1069.6, "sha_match": true }
+    },
+    "nvfp4": {
+      "conv": { "q6_0": 434.1, "q6_1_auto": 479.4, "q6_1_k7": 454.6, "delta_pct": 10.4, "acc_q6_0": 53.8, "acc_q6_1": 62.7, "win_q6_0": 108, "win_q6_1": 107, "basalt_v080": 481.7, "sha_match": true },
+      "prose": { "q6_0": 398.7, "q6_1_auto": 450.5, "q6_1_k7": 419.0, "delta_pct": 13.0, "acc_q6_0": 49.6, "acc_q6_1": 55.1, "win_q6_0": 118, "win_q6_1": 114, "basalt_v080": 450.0, "sha_match": true },
+      "struct": { "q6_0": 1099.9, "q6_1_auto": 1140.6, "q6_1_k7": 1148.8, "delta_pct": 3.7, "acc_q6_0": 96.5, "acc_q6_1": 96.1, "win_q6_0": 34, "win_q6_1": 34, "basalt_v080": 1052.4, "sha_match": true }
+    }
+  },
+  "regression_checks": {
+    "solo_conv_int8_q6_1_tok_s": 306.2,
+    "solo_conv_int8_q6_0_tok_s": 305.0,
+    "prefill_16k_int8_q6_1_tok_s": 26769.8,
+    "prefill_16k_int8_q6_0_tok_s": 26541.7
+  },
+  "memcheck_padding_65536_errors": {
+    "int8_conv_gen32": 0,
+    "nvfp4_conv_gen32": 0
+  }
+}

@@ -79,6 +79,6 @@ leansonic dump-config --config leansonic.json
 
 ### Qwen4の単一スロットで検証幅を自動調整する
 
-RTX PRO 4500 BlackwellでQwen4-35B-A3Bを読み込む前に、`LEANSONIC_Q4_ADAPTIVE_Q6` を `1` に設定します。PresetB-Q6Q8、INT8 KV、単一スロットを使い、モデル全体をGPUに常駐させます。prefillのW8とFP8は有効のままにしてください。条件が合わない場合は読み込み時やスロットの初期化時にエラーになります。従来の構成に戻すには、環境変数を解除してモデルを読み込み直します。
+Blackwell `sm_120+` GPU（例: RTX PRO 4500 / RTX PRO 5000）でQwen4-35B-A3Bを読み込む前に、`LEANSONIC_Q4_ADAPTIVE_Q6` を `1` に設定します。PresetB-Q6Q8、INT8またはNVFP4 KV、単一スロットを使い、モデル全体をGPUに常駐させます。prefillのW8とFP8は有効のままにしてください。条件が合わない場合は読み込み時やスロットの初期化時にエラーになります。従来の構成に戻すには、環境変数を解除してモデルを読み込み直します。
 
 通常デコード、投機候補の検証、短いprefillで140個のQ6行列を共用し、長いprefillには引き続きFP8を使います。greedy生成で `--spec auto`、DFlash2、内蔵MTP、標準設定のWeaver Treeを使うと、直近のGPU処理時間と採択実績に応じてMTPの呼び出しと検証幅が変わります。生成する各トークンは従来どおり本体モデルが決定します。同じ入力でも処理時間によって検証回数が変動します。
