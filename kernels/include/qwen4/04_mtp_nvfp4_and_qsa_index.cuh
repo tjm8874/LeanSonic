@@ -2421,6 +2421,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_pf_qsa_idx_prep(
     const int warp = d >> 5;
     const int lane = d & 31;
     __shared__ float s_vec[128], s_red[4];
+    q4_pdl_wait();
 
     if (blk < 4) {
         if (idx_q_fp16 == nullptr) return;
