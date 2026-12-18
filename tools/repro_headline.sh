@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# 1-Command Headline Benchmark Reproduction Script (`tools/repro_headline.sh`, Issue #574).
-# Reproduces LeanSonic's headline Qwen4-35B-A3B NVFP4 Solo (~275 tok/s on RTX PRO 5000 72 GB;
-# ~60 tok/s on RTX 5070 Ti 16 GB) and 16K Prefill using the bundled deterministic prompt fixture.
+# 1-Command Headline Benchmark Reproduction Script (`tools/repro_headline.sh`, Issue #574, #1145).
+# Reproduces LeanSonic v3.5.0's headline Qwen4-35B-A3B NVFP4 Solo (~306 tok/s on RTX PRO 5000 72 GB;
+# ~244 tok/s on RTX PRO 4500 32 GB; ~191 tok/s on RTX 5070 Ti 16 GB) and 16K Prefill using the bundled deterministic prompt fixture.
 #
 # Usage:
 #   ./tools/repro_headline.sh <path/to/Qwen4-35B-A3B-NVFP4> [extra leansonic flags...]
@@ -45,6 +45,6 @@ echo "=== 2. Headline 16K Uncached Prefill (synth:16384, --spec 0, --gen 32, --r
   --tokens synth:16384 --spec 0 --gen 32 --repeat 2
 
 echo ""
-echo "=== Optional Basalt v0.7.1 Reference Build (commit f60662b97e) ==="
-echo "  git clone https://github.com/jesdga95/basalt.git && cd basalt && git checkout f60662b97e"
+echo "=== Optional Basalt v0.8.0 Reference Build (commit bb70ebecd4) ==="
+echo "  git clone https://github.com/jesdga95/basalt.git && cd basalt && git checkout bb70ebecd4"
 echo "  cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j"
