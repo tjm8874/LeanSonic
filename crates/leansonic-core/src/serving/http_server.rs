@@ -471,7 +471,7 @@ fn handle_http_connection(
                 }
             }
             let turn_prev_msg_sig = if is_chat {
-                Some(request_last_msg_sig(&req))
+                request_history_sig(&req)
             } else {
                 None
             };

@@ -1770,3 +1770,118 @@ fn reasoning_history_cache_bounds_invariance_opt_out_and_isolation_1130() {
         "different preceding turn must not cross-pollinate reasoning_content"
     );
 }
+
+#[test]
+fn reasoning_history_cache_repeated_exchange_cumulative_sig_1130_1147() {
+    // Issue #1147 regression: repeated identical user/assistant exchanges (`Next` / `OK` twice)
+    // in the same conversation MUST retain distinct cumulative history signatures so Turn 1
+    // restores `"first"` and Turn 2 restores `"second"` (2 distinct cache entries, never `second, second`).
+    let mut cache = ReasoningHistoryCache::default();
+
+    // Turn 1: `[user("Next")]` -> assistant `"OK"` with reasoning `"first"`
+    let t1_body = r#"{
+        "model": "qwen4-35b-a3b",
+        "messages": [
+            {"role": "user", "content": "Next"}
+        ],
+        "max_tokens": 16
+    }"#;
+    let req_t1 = parse_openai_generation_request(t1_body, "qwen4-35b-a3b").unwrap();
+    let sig_t1 = request_history_sig(&req_t1).expect("Turn 1 history identifiable");
+    assert_eq!(
+        sig_t1,
+        canonical_prev_msg_sig("user", "Next", &[]),
+        "single leading message must match 1-turn cumulative signature"
+    );
+    assert!(cache.record_turn(&sig_t1, "OK", &[], "first", true, true));
+
+    // Turn 2: `[user("Next"), assistant("OK"), user("Next")]` -> assistant `"OK"` with reasoning `"second"`
+    let t2_body = r#"{
+        "model": "qwen4-35b-a3b",
+        "messages": [
+            {"role": "user", "content": "Next"},
+            {"role": "assistant", "content": "OK"},
+            {"role": "user", "content": "Next"}
+        ],
+        "max_tokens": 16
+    }"#;
+    let req_t2 = parse_openai_generation_request(t2_body, "qwen4-35b-a3b").unwrap();
+    let sig_t2 = request_history_sig(&req_t2).expect("Turn 2 history identifiable");
+    assert_ne!(
+        sig_t1, sig_t2,
+        "repeated user message at Turn 2 must have distinct cumulative history signature (#1147)"
+    );
+    assert!(cache.record_turn(&sig_t2, "OK", &[], "second", true, true));
+    assert_eq!(cache.len(), 2, "repeated exchange must occupy 2 distinct cache entries");
+
+    // Turn 3: `Next / OK / Next / OK / More` with omitted reasoning_content
+    let t3_body = r#"{
+        "model": "qwen4-35b-a3b",
+        "messages": [
+            {"role": "user", "content": "Next"},
+            {"role": "assistant", "content": "OK"},
+            {"role": "user", "content": "Next"},
+            {"role": "assistant", "content": "OK"},
+            {"role": "user", "content": "More"}
+        ],
+        "max_tokens": 16
+    }"#;
+    let mut req_t3 = parse_openai_generation_request(t3_body, "qwen4-35b-a3b").unwrap();
+    let restored = cache.apply_to_request(&mut req_t3, &ReasoningOptOutFlags::default());
+    assert_eq!(restored, 2);
+    assert_eq!(req_t3.message_reasoning[1], "first");
+    assert_eq!(req_t3.message_reasoning[3], "second");
+
+    // Control case from #1147: distinct 2nd question (`Again`) also keeps 2 entries -> `first, second`
+    let mut ctrl_cache = ReasoningHistoryCache::default();
+    let ctrl_t1 = parse_openai_generation_request(t1_body, "qwen4-35b-a3b").unwrap();
+    let ctrl_sig1 = request_history_sig(&ctrl_t1).unwrap();
+    assert!(ctrl_cache.record_turn(&ctrl_sig1, "OK", &[], "first", true, true));
+
+    let ctrl_t2_body = r#"{
+        "model": "qwen4-35b-a3b",
+        "messages": [
+            {"role": "user", "content": "Next"},
+            {"role": "assistant", "content": "OK"},
+            {"role": "user", "content": "Again"}
+        ],
+        "max_tokens": 16
+    }"#;
+    let ctrl_t2 = parse_openai_generation_request(ctrl_t2_body, "qwen4-35b-a3b").unwrap();
+    let ctrl_sig2 = request_history_sig(&ctrl_t2).unwrap();
+    assert!(ctrl_cache.record_turn(&ctrl_sig2, "OK", &[], "second", true, true));
+    assert_eq!(ctrl_cache.len(), 2);
+
+    let ctrl_t3_body = r#"{
+        "model": "qwen4-35b-a3b",
+        "messages": [
+            {"role": "user", "content": "Next"},
+            {"role": "assistant", "content": "OK"},
+            {"role": "user", "content": "Again"},
+            {"role": "assistant", "content": "OK"},
+            {"role": "user", "content": "More"}
+        ],
+        "max_tokens": 16
+    }"#;
+    let mut ctrl_t3 = parse_openai_generation_request(ctrl_t3_body, "qwen4-35b-a3b").unwrap();
+    assert_eq!(
+        ctrl_cache.apply_to_request(&mut ctrl_t3, &ReasoningOptOutFlags::default()),
+        2
+    );
+    assert_eq!(ctrl_t3.message_reasoning[1], "first");
+    assert_eq!(ctrl_t3.message_reasoning[3], "second");
+
+    // Unidentifiable history control: leading assistant turn with no prior turn or blank role
+    // MUST withhold restoration rather than cross-pollinating.
+    let mut orphan_req = parse_openai_generation_request(
+        r#"{"model":"qwen4-35b-a3b","messages":[{"role":"assistant","content":"OK"},{"role":"user","content":"More"}],"max_tokens":16}"#,
+        "qwen4-35b-a3b",
+    )
+    .unwrap();
+    assert_eq!(
+        cache.apply_to_request(&mut orphan_req, &ReasoningOptOutFlags::default()),
+        0,
+        "orphan leading assistant turn with no preceding history must not restore"
+    );
+    assert!(!cache.record_turn("", "OK", &[], "orphan", true, true));
+}
