@@ -292,6 +292,46 @@ pub const WRITTEN_TOOL_CALL_CACHE_MAX_ENTRIES_SSOT: usize = 4096;
 pub const SYNTHETIC_EOS_TOKEN_ID_SSOT: usize = 31;
 pub const SYNTHETIC_ENGINE_HIDDEN_DIM_SSOT: usize = 64;
 
+// Issue #1153: Self-SSOT #6 (qwen4_dflash2.rs, flist_quant.rs, grammar.rs)
+pub const Q4_DF2_BLOCK_SSOT: usize = 8;
+pub const Q4_DF2_LAYERS_SSOT: usize = 5;
+pub const Q4_DF2_TAPS_SSOT: usize = 5;
+pub const Q4_DF2_D_SSOT: usize = 2048;
+pub const Q4_DF2_Q_SSOT: usize = 2048;
+pub const Q4_DF2_KV_SSOT: usize = 256;
+pub const Q4_DF2_QKV_SSOT: usize = 2560;
+pub const Q4_DF2_FF_SSOT: usize = 6144;
+pub const Q4_DF2_DYN_SSOT: usize = 512;
+pub const Q4_DF2_RANK_SSOT: usize = 256;
+pub const Q4_DF2_VOCAB_SSOT: usize = 248320;
+pub const Q4_DF2_MASK_TOKEN_SSOT: i32 = 248077;
+pub const Q4_DF2_WINDOW_SSOT: usize = 2048;
+pub const Q4_DF2_RING_SSOT: usize = 2112;
+pub const Q4_DF2_CHUNKS_SSOT: usize = 32;
+pub const Q4_DF2_SOFTCAP_ZERO_SSOT: usize = 0;
+pub const Q4_DF2_SK_CONV_SSOT: usize = 8;
+pub const Q4_DF2_SK_SEL_SSOT: usize = 8;
+pub const Q4_DF2_SK_QKV_SSOT: usize = 4;
+pub const Q4_DF2_SK_GU_SSOT: usize = 2;
+pub const Q4_DF2_SK_WO_SSOT: usize = 4;
+pub const Q4_DF2_SK_DOWN_SSOT: usize = 6;
+pub const Q4_DF2_SK_FC_SSOT: usize = 10;
+pub const Q4_DF2_HEAD_Q4_BLOCKS_SSOT: usize = 880;
+pub const Q4_DF2_COMPACT_BASE_SSOT: usize = 100256;
+pub const Q4_DF2_COMPACT_SPECIAL_START_SSOT: usize = 248044;
+pub const Q4_DF2_COMPACT_EXTRA_SSOT: usize = 1848;
+pub const FLIST_BLOCK_SSOT: usize = 128;
+pub const FLIST_WEYL_MULT_SSOT: u32 = 1640531527;
+pub const FLIST_MAX_SHIFT_SSOT: u8 = 3;
+pub const FLIST_MIN_HALF_BPW_SSOT: u8 = 4;
+pub const FLIST_MAX_HALF_BPW_SSOT: u8 = 16;
+pub const FLIST_MIN_EXPERT_SAMPLES_SSOT: usize = 16;
+pub const FLIST_QWEN4_16GB_MAX_MOE_BYTES_SSOT: usize = 12509092249;
+pub const FLIST_MAX_SAMPLES_SSOT: usize = 128;
+pub const FLIST_DAMP_RATIO_PCT_SSOT: usize = 10;
+pub const GRAMMAR_MAX_JSON_SCHEMA_REF_DEPTH_SSOT: usize = 32;
+pub const GRAMMAR_SECOND_BYTE_INDEX_MIN_BUCKET_SSOT: usize = 2048;
+
 /// SSOT constants for Cold-SSD Episodic Recall & Budget-Gated MMR (`episodic_recall.rs`, Issue `#1083`).
 pub const EPISODIC_REC_HEADER_BYTES_SSOT: usize = 56;
 pub const EPISODIC_CHUNK_MIN_CHARS_SSOT: usize = 96;

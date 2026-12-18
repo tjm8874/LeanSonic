@@ -19,6 +19,12 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+use crate::generated_low_ir::{
+    grammar_byte_is_printable_1153_ir, grammar_eq_u64_1153_ir, grammar_exceeds_limit_1153_ir,
+    grammar_idx_in_bounds_1153_ir, grammar_nonzero_len_1153_ir, grammar_reached_limit_1153_ir,
+    grammar_within_limit_1153_ir,
+};
+
 // ---------------------------------------------------------------------------
 // 1. Packed `uint32_t` Allow-Bitset (32x smaller than `f32[n_vocab]`)
 // ---------------------------------------------------------------------------
@@ -49,7 +55,7 @@ impl AllowBitset {
     pub fn new_all(n_vocab: usize) -> Self {
         let mut words = vec![u32::MAX; bitset_words(n_vocab)];
         let rem = n_vocab & 31;
-        if rem != 0 {
+        if grammar_nonzero_len_1153_ir(rem as u64) {
             if let Some(last) = words.last_mut() {
                 *last = (1u32 << rem) - 1;
             }
@@ -74,21 +80,21 @@ impl AllowBitset {
 
     #[inline]
     pub fn allow(&mut self, token_id: usize) {
-        if token_id < self.n_vocab {
+        if grammar_idx_in_bounds_1153_ir(token_id as u64, self.n_vocab as u64) {
             self.words[token_id >> 5] |= 1u32 << (token_id & 31);
         }
     }
 
     #[inline]
     pub fn disallow(&mut self, token_id: usize) {
-        if token_id < self.n_vocab {
+        if grammar_idx_in_bounds_1153_ir(token_id as u64, self.n_vocab as u64) {
             self.words[token_id >> 5] &= !(1u32 << (token_id & 31));
         }
     }
 
     #[inline]
     pub fn is_allowed(&self, token_id: usize) -> bool {
-        if token_id >= self.n_vocab {
+        if grammar_reached_limit_1153_ir(token_id as u64, self.n_vocab as u64) {
             return false;
         }
         ((self.words[token_id >> 5] >> (token_id & 31)) & 1u32) != 0
@@ -105,7 +111,7 @@ impl AllowBitset {
     pub fn unique_allowed_token(&self) -> Option<u32> {
         let mut found: Option<u32> = None;
         for (wi, &w) in self.words.iter().enumerate() {
-            if w == 0 {
+            if !grammar_nonzero_len_1153_ir(w as u64) {
                 continue;
             }
             if w.count_ones() > 1 || found.is_some() {
@@ -113,7 +119,7 @@ impl AllowBitset {
             }
             let bit = w.trailing_zeros() as usize;
             let tok = (wi << 5) + bit;
-            if tok < self.n_vocab {
+            if grammar_idx_in_bounds_1153_ir(tok as u64, self.n_vocab as u64) {
                 found = Some(tok as u32);
             }
         }
@@ -194,7 +200,7 @@ impl JVal {
             JVal::Arr(xs) => {
                 let mut out = String::from("[");
                 for (i, x) in xs.iter().enumerate() {
-                    if i > 0 {
+                    if grammar_nonzero_len_1153_ir(i as u64) {
                         out.push_str(", ");
                     }
                     out.push_str(&x.to_canonical_json());
@@ -205,7 +211,7 @@ impl JVal {
             JVal::Obj(kvs) => {
                 let mut out = String::from("{");
                 for (i, (k, v)) in kvs.iter().enumerate() {
-                    if i > 0 {
+                    if grammar_nonzero_len_1153_ir(i as u64) {
                         out.push_str(", ");
                     }
                     out.push_str(&encode_json_string(k));
@@ -264,7 +270,9 @@ impl<'a> JsonParser<'a> {
     }
 
     fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+        while grammar_idx_in_bounds_1153_ir(self.pos as u64, self.bytes.len() as u64)
+            && self.bytes[self.pos].is_ascii_whitespace()
+        {
             self.pos += 1;
         }
     }
@@ -315,14 +323,14 @@ impl<'a> JsonParser<'a> {
         }
         self.pos += 1;
         let mut out = String::new();
-        while self.pos < self.bytes.len() {
+        while grammar_idx_in_bounds_1153_ir(self.pos as u64, self.bytes.len() as u64) {
             let b = self.bytes[self.pos];
             self.pos += 1;
-            if b == b'"' {
+            if grammar_eq_u64_1153_ir(b as u64, b'"' as u64) {
                 return Ok(out);
             }
-            if b == b'\\' {
-                if self.pos >= self.bytes.len() {
+            if grammar_eq_u64_1153_ir(b as u64, b'\\' as u64) {
+                if grammar_reached_limit_1153_ir(self.pos as u64, self.bytes.len() as u64) {
                     return Err("unterminated JSON string escape".into());
                 }
                 let esc = self.bytes[self.pos];
@@ -432,7 +440,8 @@ impl<'a> JsonParser<'a> {
     }
 }
 
-const MAX_JSON_SCHEMA_REF_DEPTH: usize = 32;
+const MAX_JSON_SCHEMA_REF_DEPTH: usize =
+    crate::generated_spec::GRAMMAR_MAX_JSON_SCHEMA_REF_DEPTH_SSOT;
 
 /// Decode RFC 3986 percent-encoding (`%XX`) in a URI fragment identifier, failing closed on
 /// truncated escapes, non-hex digits, or invalid UTF-8 sequences (`Issue #817`).
@@ -440,9 +449,9 @@ fn percent_decode_uri_fragment(raw: &str) -> Result<String, String> {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
+    while grammar_idx_in_bounds_1153_ir(i as u64, bytes.len() as u64) {
+        if grammar_eq_u64_1153_ir(bytes[i] as u64, b'%' as u64) {
+            if grammar_reached_limit_1153_ir((i + 2) as u64, bytes.len() as u64) {
                 return Err(format!(
                     "truncated percent-encoding in `$ref` fragment `{raw}`"
                 ));
@@ -502,7 +511,7 @@ fn parse_local_json_pointer(ref_str: &str) -> Result<Vec<String>, String> {
             "unsupported external JSON Schema `$ref` `{ref_str}` (only local `#/...` pointers are allowed)"
         ));
     };
-    if frag_raw.is_empty() {
+    if !grammar_nonzero_len_1153_ir(frag_raw.len() as u64) {
         return Ok(Vec::new());
     }
     let decoded = percent_decode_uri_fragment(frag_raw)?;
@@ -521,7 +530,10 @@ fn parse_rfc6901_array_index(seg: &str) -> Result<usize, String> {
         return Ok(0);
     }
     let bytes = seg.as_bytes();
-    if bytes.is_empty() || bytes[0] == b'0' || !bytes.iter().all(|b| b.is_ascii_digit()) {
+    if !grammar_nonzero_len_1153_ir(bytes.len() as u64)
+        || bytes[0] == b'0'
+        || !bytes.iter().all(|b| b.is_ascii_digit())
+    {
         return Err(format!("invalid RFC 6901 array index `{seg}` in `$ref`"));
     }
     seg.parse::<usize>()
@@ -591,7 +603,10 @@ impl JsonSchema {
             let ref_str = ref_val
                 .as_str()
                 .ok_or_else(|| "JSON Schema `$ref` must be a string".to_string())?;
-            if depth >= MAX_JSON_SCHEMA_REF_DEPTH {
+            if grammar_reached_limit_1153_ir(
+                depth as u64,
+                crate::generated_spec::GRAMMAR_MAX_JSON_SCHEMA_REF_DEPTH_SSOT as u64,
+            ) {
                 return Err(format!(
                     "JSON Schema `$ref` resolution exceeded max depth ({MAX_JSON_SCHEMA_REF_DEPTH}) at `{ref_str}`"
                 ));
@@ -610,7 +625,7 @@ impl JsonSchema {
             return Ok(JsonSchema::Const(c.to_canonical_json()));
         }
         if let Some(JVal::Arr(variants)) = val.get("enum") {
-            if variants.is_empty() {
+            if !grammar_nonzero_len_1153_ir(variants.len() as u64) {
                 return Err("JSON Schema `enum` must be non-empty".into());
             }
             let lits = variants.iter().map(JVal::to_canonical_json).collect();
@@ -620,7 +635,7 @@ impl JsonSchema {
             let JVal::Arr(branches_raw) = union_val else {
                 return Err("JSON Schema `anyOf`/`oneOf` must be an array".into());
             };
-            if branches_raw.is_empty() {
+            if !grammar_nonzero_len_1153_ir(branches_raw.len() as u64) {
                 return Err("JSON Schema `anyOf`/`oneOf` must be non-empty".into());
             }
             let mut branches = Vec::with_capacity(branches_raw.len());
@@ -648,7 +663,7 @@ impl JsonSchema {
             });
         }
         if let Some(JVal::Arr(ty_arr)) = val.get("type") {
-            if ty_arr.is_empty() {
+            if !grammar_nonzero_len_1153_ir(ty_arr.len() as u64) {
                 return Err("JSON Schema `type` array must be non-empty".into());
             }
             let mut branches = Vec::with_capacity(ty_arr.len());
@@ -706,7 +721,7 @@ impl JsonSchema {
                     Some(JVal::Obj(_)) => true,
                     _ => !strict_mode,
                 };
-                if props.is_empty() {
+                if !grammar_nonzero_len_1153_ir(props.len() as u64) {
                     Ok(JsonSchema::AnyJsonObject)
                 } else {
                     Ok(JsonSchema::Object {
@@ -843,14 +858,14 @@ impl GrammarState {
     /// (e.g., prefix `"<tool_call>\n<function=get_weather>\n"`, suffix `"\n</tool_call>"`).
     pub fn from_wrapped_schema(prefix: &[u8], schema: JsonSchema, suffix: &[u8]) -> Self {
         let mut stack = Vec::new();
-        if !suffix.is_empty() {
+        if grammar_nonzero_len_1153_ir(suffix.len() as u64) {
             stack.push(Frame::Literal {
                 bytes: suffix.to_vec(),
                 pos: 0,
             });
         }
         stack.push(Frame::Schema(schema));
-        if !prefix.is_empty() {
+        if grammar_nonzero_len_1153_ir(prefix.len() as u64) {
             stack.push(Frame::Literal {
                 bytes: prefix.to_vec(),
                 pos: 0,
@@ -931,7 +946,7 @@ impl GrammarState {
     }
 
     fn push_flattened_branch(dst: &mut Vec<GrammarState>, gs: GrammarState) {
-        if gs.stack.len() == 1 {
+        if grammar_eq_u64_1153_ir(gs.stack.len() as u64, 1) {
             if let Some(Frame::Union(inner)) = gs.stack.first() {
                 for sub in inner.iter().cloned() {
                     Self::push_flattened_branch(dst, sub);
@@ -1030,7 +1045,7 @@ impl GrammarState {
                                 gs.normalize();
                                 Self::push_flattened_branch(&mut branch_states, gs);
                             }
-                            if branch_states.len() == 1 {
+                            if grammar_eq_u64_1153_ir(branch_states.len() as u64, 1) {
                                 *self = branch_states.pop().unwrap();
                             } else {
                                 self.stack.push(Frame::Union(branch_states));
@@ -1046,7 +1061,9 @@ impl GrammarState {
                     additional_properties,
                 } => {
                     // If next property is required, immediately push its literal key + value schema!
-                    if *idx < properties.len() && properties[*idx].2 {
+                    if grammar_idx_in_bounds_1153_ir(*idx as u64, properties.len() as u64)
+                        && properties[*idx].2
+                    {
                         let Some(Frame::ObjectFields {
                             properties,
                             idx,
@@ -1074,7 +1091,7 @@ impl GrammarState {
                             bytes: key_lit,
                             pos: 0,
                         });
-                    } else if *idx >= properties.len() {
+                    } else if grammar_reached_limit_1153_ir(*idx as u64, properties.len() as u64) {
                         let allow_extra = *additional_properties;
                         self.stack.pop();
                         if allow_extra {
@@ -1246,10 +1263,10 @@ impl GrammarState {
             };
             let max_l = prefix.len().min(rem.len());
             let mut l = 0usize;
-            while l < max_l && prefix[l] == rem[l] {
+            while grammar_idx_in_bounds_1153_ir(l as u64, max_l as u64) && prefix[l] == rem[l] {
                 l += 1;
             }
-            if l < 2 {
+            if grammar_idx_in_bounds_1153_ir(l as u64, 2) {
                 return None;
             }
             prefix = &prefix[..l];
@@ -1271,7 +1288,7 @@ impl GrammarState {
         let [Frame::Union(branches)] = self.stack.as_slice() else {
             return None;
         };
-        if branches.len() < 2 {
+        if grammar_idx_in_bounds_1153_ir(branches.len() as u64, 2) {
             return None;
         }
         let mut free_idx: Option<usize> = None;
@@ -1321,7 +1338,7 @@ impl GrammarState {
                 if bytes.get(pos).copied() != Some(b) {
                     return None;
                 }
-                if pos + 1 < bytes.len() {
+                if grammar_idx_in_bounds_1153_ir((pos + 1) as u64, bytes.len() as u64) {
                     next.stack.push(Frame::Literal {
                         bytes,
                         pos: pos + 1,
@@ -1333,13 +1350,13 @@ impl GrammarState {
                     .into_iter()
                     .filter(|a| a.get(pos).copied() == Some(b))
                     .collect();
-                if matching.is_empty() {
+                if !grammar_nonzero_len_1153_ir(matching.len() as u64) {
                     return None;
                 }
                 let exact_done = matching.iter().any(|a| a.len() == pos + 1);
                 let longer: Vec<Vec<u8>> =
                     matching.into_iter().filter(|a| a.len() > pos + 1).collect();
-                if !longer.is_empty() {
+                if grammar_nonzero_len_1153_ir(longer.len() as u64) {
                     next.stack.push(Frame::LiteralUnion {
                         alts: longer,
                         pos: pos + 1,
@@ -1355,18 +1372,18 @@ impl GrammarState {
                     } else {
                         return None;
                     }
-                } else if b == b'"' {
+                } else if grammar_eq_u64_1153_ir(b as u64, b'"' as u64) {
                     // Close string!
-                } else if b == b'\\' {
+                } else if grammar_eq_u64_1153_ir(b as u64, b'\\' as u64) {
                     next.stack.push(Frame::StringBody { escaped: true });
-                } else if b >= 0x20 {
+                } else if grammar_byte_is_printable_1153_ir(b as u64) {
                     next.stack.push(Frame::StringBody { escaped: false });
                 } else {
                     return None;
                 }
             }
             Frame::IntStart => {
-                if b == b'-' {
+                if grammar_eq_u64_1153_ir(b as u64, b'-' as u64) {
                     next.stack.push(Frame::IntFirstDigit);
                 } else if b.is_ascii_digit() {
                     next.stack.push(Frame::IntDigits);
@@ -1391,7 +1408,7 @@ impl GrammarState {
                 }
             }
             Frame::NumStart => {
-                if b == b'-' {
+                if grammar_eq_u64_1153_ir(b as u64, b'-' as u64) {
                     next.stack.push(Frame::NumFirstDigit);
                 } else if b.is_ascii_digit() {
                     next.stack.push(Frame::NumDigits);
@@ -1409,7 +1426,7 @@ impl GrammarState {
             Frame::NumDigits => {
                 if b.is_ascii_digit() {
                     next.stack.push(Frame::NumDigits);
-                } else if b == b'.' {
+                } else if grammar_eq_u64_1153_ir(b as u64, b'.' as u64) {
                     next.stack.push(Frame::NumFracFirst);
                 } else {
                     next.normalize();
@@ -1440,7 +1457,7 @@ impl GrammarState {
                 // Optional property at `idx`: either close `}` (or open additional properties when
                 // allowed and none of `idx..` are required) or emit this optional property!
                 let any_later_required = properties[idx..].iter().any(|(_, _, r)| *r);
-                if b == b'}' && !any_later_required {
+                if grammar_eq_u64_1153_ir(b as u64, b'}' as u64) && !any_later_required {
                     // Object closed!
                 } else if additional_properties && b == b',' && !any_later_required {
                     next.stack.push(Frame::AnyJsonObj {
@@ -1466,7 +1483,7 @@ impl GrammarState {
                         additional_properties,
                     });
                     next.stack.push(Frame::Schema(val_schema));
-                    if key_lit.len() > 1 {
+                    if grammar_exceeds_limit_1153_ir(key_lit.len() as u64, 1) {
                         next.stack.push(Frame::Literal {
                             bytes: key_lit,
                             pos: 1,
@@ -1475,7 +1492,7 @@ impl GrammarState {
                 }
             }
             Frame::ArrayNext { item, emitted_any } => {
-                if b == b']' {
+                if grammar_eq_u64_1153_ir(b as u64, b']' as u64) {
                     // Array closed!
                 } else if !emitted_any {
                     next.stack.push(Frame::ArrayNext {
@@ -1485,7 +1502,7 @@ impl GrammarState {
                     next.stack.push(Frame::Schema(item));
                     next.normalize();
                     return next.advance_byte(b);
-                } else if b == b',' {
+                } else if grammar_eq_u64_1153_ir(b as u64, b',' as u64) {
                     next.stack.push(Frame::ArrayNext {
                         item: item.clone(),
                         emitted_any: true,
@@ -1507,11 +1524,11 @@ impl GrammarState {
                 if in_str {
                     if escaped {
                         escaped = false;
-                    } else if b == b'\\' {
+                    } else if grammar_eq_u64_1153_ir(b as u64, b'\\' as u64) {
                         escaped = true;
-                    } else if b == b'"' {
+                    } else if grammar_eq_u64_1153_ir(b as u64, b'"' as u64) {
                         in_str = false;
-                    } else if b < 0x20 {
+                    } else if !grammar_byte_is_printable_1153_ir(b as u64) {
                         return None;
                     }
                 } else {
@@ -1520,7 +1537,7 @@ impl GrammarState {
                         b'{' => depth += 1,
                         b'}' => {
                             depth -= 1;
-                            if depth == 0 {
+                            if !grammar_nonzero_len_1153_ir(depth as u64) {
                                 next.normalize();
                                 return Some(next);
                             }
@@ -1541,10 +1558,10 @@ impl GrammarState {
                         Self::push_flattened_branch(&mut next_branches, nxt);
                     }
                 }
-                if next_branches.is_empty() {
+                if !grammar_nonzero_len_1153_ir(next_branches.len() as u64) {
                     return None;
                 }
-                if next_branches.len() == 1 {
+                if grammar_eq_u64_1153_ir(next_branches.len() as u64, 1) {
                     return Some(next_branches.pop().unwrap());
                 }
                 return Some(Self {
@@ -1570,19 +1587,19 @@ impl GrammarState {
     /// Eliminates deep `GrammarState` (`Vec<Frame>`) clones on the 99.9%+ rejected tokens in
     /// high-fanout first-byte buckets (such as `' '` with ~95K BPE tokens during `Frame::Literal`).
     pub fn can_accept_bytes(&self, bytes: &[u8]) -> bool {
-        if bytes.is_empty() {
+        if !grammar_nonzero_len_1153_ir(bytes.len() as u64) {
             return true;
         }
         match self.stack.last() {
             Some(Frame::Literal { bytes: lit, pos }) => {
                 let rem = &lit[*pos..];
-                if bytes.len() < rem.len() {
+                if grammar_idx_in_bounds_1153_ir(bytes.len() as u64, rem.len() as u64) {
                     return rem.starts_with(bytes);
                 }
                 if !bytes.starts_with(rem) {
                     return false;
                 }
-                if bytes.len() == rem.len() {
+                if grammar_eq_u64_1153_ir(bytes.len() as u64, rem.len() as u64) {
                     return true;
                 }
                 let mut next = self.clone();
@@ -1592,12 +1609,12 @@ impl GrammarState {
             }
             Some(Frame::StringBody { escaped: false }) => {
                 let mut idx = 0usize;
-                while idx < bytes.len() {
+                while grammar_idx_in_bounds_1153_ir(idx as u64, bytes.len() as u64) {
                     let b = bytes[idx];
-                    if b == b'"' || b == b'\\' {
+                    if grammar_eq_u64_1153_ir(b as u64, b'"' as u64) || b == b'\\' {
                         return self.advance_bytes(&bytes[idx..]).is_some();
                     }
-                    if b < 0x20 {
+                    if !grammar_byte_is_printable_1153_ir(b as u64) {
                         return false;
                     }
                     idx += 1;
@@ -1606,10 +1623,12 @@ impl GrammarState {
             }
             Some(Frame::IntDigits) => {
                 let mut idx = 0usize;
-                while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+                while grammar_idx_in_bounds_1153_ir(idx as u64, bytes.len() as u64)
+                    && bytes[idx].is_ascii_digit()
+                {
                     idx += 1;
                 }
-                if idx == bytes.len() {
+                if grammar_eq_u64_1153_ir(idx as u64, bytes.len() as u64) {
                     return true;
                 }
                 let mut next = self.clone();
@@ -1619,20 +1638,24 @@ impl GrammarState {
             }
             Some(Frame::NumDigits) => {
                 let mut idx = 0usize;
-                while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+                while grammar_idx_in_bounds_1153_ir(idx as u64, bytes.len() as u64)
+                    && bytes[idx].is_ascii_digit()
+                {
                     idx += 1;
                 }
-                if idx == bytes.len() {
+                if grammar_eq_u64_1153_ir(idx as u64, bytes.len() as u64) {
                     return true;
                 }
                 self.advance_bytes(&bytes[idx..]).is_some()
             }
             Some(Frame::NumFracDigits) => {
                 let mut idx = 0usize;
-                while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+                while grammar_idx_in_bounds_1153_ir(idx as u64, bytes.len() as u64)
+                    && bytes[idx].is_ascii_digit()
+                {
                     idx += 1;
                 }
-                if idx == bytes.len() {
+                if grammar_eq_u64_1153_ir(idx as u64, bytes.len() as u64) {
                     return true;
                 }
                 let mut next = self.clone();
@@ -1643,7 +1666,7 @@ impl GrammarState {
             Some(Frame::LiteralUnion { alts, pos }) => {
                 let matching_any = alts.iter().any(|a| {
                     let rem = &a[*pos..];
-                    if bytes.len() <= rem.len() {
+                    if grammar_within_limit_1153_ir(bytes.len() as u64, rem.len() as u64) {
                         rem.starts_with(bytes)
                     } else {
                         bytes.starts_with(rem)
@@ -1670,12 +1693,12 @@ impl GrammarState {
             }
             let mask = cur.allowed_bytes();
             let count: u32 = mask.iter().map(|w| w.count_ones()).sum();
-            if count != 1 {
+            if !grammar_eq_u64_1153_ir(count as u64, 1) {
                 break;
             }
             let mut forced_b = 0u8;
             for (wi, &w) in mask.iter().enumerate() {
-                if w != 0 {
+                if grammar_nonzero_len_1153_ir(w) {
                     forced_b = ((wi << 6) + w.trailing_zeros() as usize) as u8;
                     break;
                 }
@@ -1721,9 +1744,9 @@ impl SecondByteBucket {
         let mut total_ge2 = 0usize;
         for &tid in bucket {
             let bytes = &vocab_bytes[tid as usize];
-            if bytes.len() == 1 {
+            if grammar_eq_u64_1153_ir(bytes.len() as u64, 1) {
                 len1_tids.push(tid);
-            } else if bytes.len() >= 2 {
+            } else if grammar_reached_limit_1153_ir(bytes.len() as u64, 2) {
                 counts[bytes[1] as usize] += 1;
                 total_ge2 += 1;
             }
@@ -1736,7 +1759,7 @@ impl SecondByteBucket {
         let mut tids = vec![0u32; total_ge2];
         for &tid in bucket {
             let bytes = &vocab_bytes[tid as usize];
-            if bytes.len() >= 2 {
+            if grammar_reached_limit_1153_ir(bytes.len() as u64, 2) {
                 let b1 = bytes[1] as usize;
                 let pos = cursor[b1] as usize;
                 tids[pos] = tid;
@@ -1764,7 +1787,8 @@ impl SecondByteBucket {
 
 /// Minimum first-byte bucket size to build a `SecondByteBucket` CSR sub-index (`#957`).
 /// Always includes `b' '` (`0x20`) when non-empty; caps total shared host index well under `1 MiB`.
-const SECOND_BYTE_INDEX_MIN_BUCKET: usize = 2048;
+const SECOND_BYTE_INDEX_MIN_BUCKET: usize =
+    crate::generated_spec::GRAMMAR_SECOND_BYTE_INDEX_MIN_BUCKET_SSOT;
 
 /// Static vocabulary classification of a token with `b0 >= 0x20` starting from
 /// `Frame::StringBody { escaped: false }` (`#968`, matching `GrammarBitset.lean::classifyStringBodyToken968`).
@@ -1785,11 +1809,11 @@ fn classify_string_body_token_968(bytes: &[u8]) -> StringBodyTokenClass968 {
             } else {
                 return StringBodyTokenClass968::InvalidPreClose;
             }
-        } else if b == b'"' {
+        } else if grammar_eq_u64_1153_ir(b as u64, b'"' as u64) {
             return StringBodyTokenClass968::CloseAt(i + 1);
-        } else if b == b'\\' {
+        } else if grammar_eq_u64_1153_ir(b as u64, b'\\' as u64) {
             esc = true;
-        } else if b < 0x20 {
+        } else if !grammar_byte_is_printable_1153_ir(b as u64) {
             return StringBodyTokenClass968::InvalidPreClose;
         }
     }
@@ -1831,11 +1855,11 @@ fn classify_any_json_obj_token_987(
         if in_str {
             if escaped {
                 escaped = false;
-            } else if b == b'\\' {
+            } else if grammar_eq_u64_1153_ir(b as u64, b'\\' as u64) {
                 escaped = true;
-            } else if b == b'"' {
+            } else if grammar_eq_u64_1153_ir(b as u64, b'"' as u64) {
                 in_str = false;
-            } else if b < 0x20 {
+            } else if !grammar_byte_is_printable_1153_ir(b as u64) {
                 return AnyJsonObjTokenClass987::Invalid;
             }
         } else {
@@ -1843,8 +1867,8 @@ fn classify_any_json_obj_token_987(
                 b'"' => in_str = true,
                 b'{' => rel_depth += 1,
                 b'}' => {
-                    if rel_depth == 0 {
-                        return if i + 1 == len {
+                    if !grammar_nonzero_len_1153_ir(rel_depth as u64) {
+                        return if grammar_eq_u64_1153_ir((i + 1) as u64, len as u64) {
                             AnyJsonObjTokenClass987::AlwaysAllowed
                         } else {
                             AnyJsonObjTokenClass987::NeedsRecheck
@@ -1929,7 +1953,7 @@ impl SharedGrammarVocab {
                 }
                 if matches!(b0, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') {
                     let tail = &bytes[1..];
-                    if tail.is_empty() {
+                    if !grammar_nonzero_len_1153_ir(tail.len() as u64) {
                         string_body_escaped_always_mask.allow(tid);
                     } else {
                         match classify_string_body_token_968(tail) {
@@ -1939,7 +1963,7 @@ impl SharedGrammarVocab {
                             }
                             StringBodyTokenClass968::CloseAt(pos) => {
                                 let suf = &tail[pos..];
-                                if suf.is_empty() {
+                                if !grammar_nonzero_len_1153_ir(suf.len() as u64) {
                                     string_body_escaped_always_mask.allow(tid);
                                 } else {
                                     let entry =
@@ -1952,7 +1976,7 @@ impl SharedGrammarVocab {
                         }
                     }
                 }
-                if b0 >= 0x20 {
+                if grammar_byte_is_printable_1153_ir(b0 as u64) {
                     if bytes.iter().all(|&b| b >= 0x20 && b != b'"' && b != b'\\') {
                         string_body_safe_mask.allow(tid);
                         string_body_stay_mask.allow(tid);
@@ -1968,7 +1992,7 @@ impl SharedGrammarVocab {
                             StringBodyTokenClass968::CloseAt(pos) => {
                                 string_body_close_tids.push(tid as u32);
                                 let suf = &bytes[pos..];
-                                if suf.is_empty() {
+                                if !grammar_nonzero_len_1153_ir(suf.len() as u64) {
                                     string_body_always_mask.allow(tid);
                                 } else {
                                     let entry = suffix_map
@@ -2412,7 +2436,7 @@ impl CompiledGrammar {
                     match br_next.stack.last_mut() {
                         Some(Frame::Literal { bytes, pos }) => {
                             let new_pos = *pos + rem.len();
-                            if new_pos < bytes.len() {
+                            if grammar_idx_in_bounds_1153_ir(new_pos as u64, bytes.len() as u64) {
                                 *pos = new_pos;
                             } else {
                                 br_next.stack.pop();
@@ -2456,7 +2480,7 @@ impl CompiledGrammar {
                     let bytes = &self.vocab_bytes[tid as usize];
                     let ok = if bytes.len() < rem.len() {
                         rem.starts_with(bytes)
-                    } else if bytes.len() == rem.len() {
+                    } else if grammar_eq_u64_1153_ir(bytes.len() as u64, rem.len() as u64) {
                         bytes.as_slice() == rem
                     } else if bytes.starts_with(rem) {
                         check_crossing(&bytes[rem.len()..], &mut post_cache)
@@ -2475,7 +2499,7 @@ impl CompiledGrammar {
             let bytes = &self.vocab_bytes[tid as usize];
             let ok = if bytes.len() < rem.len() {
                 rem.starts_with(bytes)
-            } else if bytes.len() == rem.len() {
+            } else if grammar_eq_u64_1153_ir(bytes.len() as u64, rem.len() as u64) {
                 bytes.as_slice() == rem
             } else if bytes.starts_with(rem) {
                 check_crossing(&bytes[rem.len()..], &mut post_cache)
@@ -2493,7 +2517,7 @@ impl CompiledGrammar {
     /// branches mid-token and handles both collapsed single-branch and multi-branch `Union` states.
     #[inline]
     fn can_accept_post_union_bytes(post: &GrammarState, rest: &[u8]) -> bool {
-        if rest.is_empty() {
+        if !grammar_nonzero_len_1153_ir(rest.len() as u64) {
             return true;
         }
         match post.stack.as_slice() {
@@ -2532,7 +2556,7 @@ impl CompiledGrammar {
             let mut active: Vec<&GrammarState> = Vec::with_capacity(post_branches.len());
             for (wi, &word) in next_allowed.iter().enumerate() {
                 let mut w = word;
-                while w != 0 {
+                while grammar_nonzero_len_1153_ir(w) {
                     let bit = w.trailing_zeros() as usize;
                     w &= w - 1;
                     let b1 = ((wi << 6) + bit) as u8;
@@ -2558,7 +2582,7 @@ impl CompiledGrammar {
             let next_allowed = post.allowed_bytes();
             for (wi, &word) in next_allowed.iter().enumerate() {
                 let mut w = word;
-                while w != 0 {
+                while grammar_nonzero_len_1153_ir(w) {
                     let bit = w.trailing_zeros() as usize;
                     w &= w - 1;
                     let b1 = ((wi << 6) + bit) as u8;
@@ -2591,7 +2615,7 @@ impl CompiledGrammar {
         else {
             return state.can_accept_bytes(bytes);
         };
-        if depth == 0 {
+        if !grammar_nonzero_len_1153_ir(depth as u64) {
             return state.can_accept_bytes(bytes);
         }
         let len = bytes.len();
@@ -2599,11 +2623,11 @@ impl CompiledGrammar {
             if in_str {
                 if escaped {
                     escaped = false;
-                } else if b == b'\\' {
+                } else if grammar_eq_u64_1153_ir(b as u64, b'\\' as u64) {
                     escaped = true;
-                } else if b == b'"' {
+                } else if grammar_eq_u64_1153_ir(b as u64, b'"' as u64) {
                     in_str = false;
-                } else if b < 0x20 {
+                } else if !grammar_byte_is_printable_1153_ir(b as u64) {
                     return false;
                 }
             } else {
@@ -2612,8 +2636,8 @@ impl CompiledGrammar {
                     b'{' => depth += 1,
                     b'}' => {
                         depth -= 1;
-                        if depth == 0 {
-                            if i + 1 == len {
+                        if !grammar_nonzero_len_1153_ir(depth as u64) {
+                            if grammar_eq_u64_1153_ir((i + 1) as u64, len as u64) {
                                 return true;
                             }
                             let mut next = state.clone();
@@ -2643,7 +2667,7 @@ impl CompiledGrammar {
             let parent_allowed = parent.allowed_bytes();
             for (wi, &word) in parent_allowed.iter().enumerate() {
                 let mut w = word;
-                while w != 0 {
+                while grammar_nonzero_len_1153_ir(w) {
                     let bit = w.trailing_zeros() as usize;
                     w &= w - 1;
                     let b0 = (wi << 6) + bit;
@@ -2749,7 +2773,7 @@ impl CompiledGrammar {
             // All branches in top-level `Frame::Union` sit in `Frame::StringBody { escaped: false }`.
             // Arm B (`1`): build per-branch `#968` masks and bitwise-OR them.
             // Arm C (`2`, default): share `#968` index ONCE across the whole union (`0 B` extra RAM).
-            if self.union_string_body_mode_988 == 1 {
+            if grammar_eq_u64_1153_ir(self.union_string_body_mode_988 as u64, 1) {
                 if let [Frame::Union(branches)] = state.stack.as_slice() {
                     let mut bs = AllowBitset::new_empty(n_vocab);
                     if state.is_accepting() {
@@ -2789,7 +2813,7 @@ impl CompiledGrammar {
                 let parent_allowed = parent.allowed_bytes();
                 for (wi, &word) in parent_allowed.iter().enumerate() {
                     let mut w = word;
-                    while w != 0 {
+                    while grammar_nonzero_len_1153_ir(w) {
                         let bit = w.trailing_zeros() as usize;
                         w &= w - 1;
                         let b0 = (wi << 6) + bit;
@@ -2830,7 +2854,7 @@ impl CompiledGrammar {
             .flatten()
             .and_then(|b0| {
                 let sb = self.second_byte_index[b0 as usize].as_ref()?;
-                if self.union_one_byte_literal_mode_1002 == 1 {
+                if grammar_eq_u64_1153_ir(self.union_one_byte_literal_mode_1002 as u64, 1) {
                     Some((b0, sb, None))
                 } else {
                     let post = state.advance_byte(b0)?;
@@ -2862,7 +2886,7 @@ impl CompiledGrammar {
                     let next_allowed = br_next.allowed_bytes();
                     for (wi, &word) in next_allowed.iter().enumerate() {
                         let mut w = word;
-                        while w != 0 {
+                        while grammar_nonzero_len_1153_ir(w) {
                             let bit = w.trailing_zeros() as usize;
                             w &= w - 1;
                             let b1 = ((wi << 6) + bit) as u8;
@@ -2905,20 +2929,20 @@ impl CompiledGrammar {
             // `next_allowed = S'.allowed_bytes()` ONCE instead of cloning `GrammarState` per token!
             let mut bs = AllowBitset::new_empty(n_vocab);
             let rem = &lit[*pos..];
-            if !rem.is_empty() {
+            if grammar_nonzero_len_1153_ir(rem.len() as u64) {
                 let mut next_state = state.clone();
                 next_state.stack.pop();
                 next_state.normalize();
                 let next_allowed = next_state.allowed_bytes();
                 let b0 = rem[0];
-                if rem.len() == 1 {
+                if grammar_eq_u64_1153_ir(rem.len() as u64, 1) {
                     if let Some(sb) = &self.second_byte_index[b0 as usize] {
                         for &tid in &sb.len1_tids {
                             bs.allow(tid as usize);
                         }
                         for (wi, &word) in next_allowed.iter().enumerate() {
                             let mut w = word;
-                            while w != 0 {
+                            while grammar_nonzero_len_1153_ir(w) {
                                 let bit = w.trailing_zeros() as usize;
                                 w &= w - 1;
                                 let b1 = ((wi << 6) + bit) as u8;
@@ -2933,7 +2957,7 @@ impl CompiledGrammar {
                     } else {
                         for &tid in &self.first_byte_buckets[b0 as usize] {
                             let bytes = &self.vocab_bytes[tid as usize];
-                            if bytes.len() == 1 {
+                            if grammar_eq_u64_1153_ir(bytes.len() as u64, 1) {
                                 bs.allow(tid as usize);
                             } else {
                                 let b1 = bytes[1];
@@ -2948,11 +2972,11 @@ impl CompiledGrammar {
                 } else {
                     for &tid in &self.first_byte_buckets[b0 as usize] {
                         let bytes = &self.vocab_bytes[tid as usize];
-                        if bytes.len() < rem.len() {
+                        if grammar_idx_in_bounds_1153_ir(bytes.len() as u64, rem.len() as u64) {
                             if rem.starts_with(bytes) {
                                 bs.allow(tid as usize);
                             }
-                        } else if bytes.len() == rem.len() {
+                        } else if grammar_eq_u64_1153_ir(bytes.len() as u64, rem.len() as u64) {
                             if bytes.as_slice() == rem {
                                 bs.allow(tid as usize);
                             }
@@ -2981,7 +3005,7 @@ impl CompiledGrammar {
             let mut bs = self.build_unescaped_string_body_mask_c(&branches[free_idx]);
             let mut rem_allowed = [0u64; 4];
             for (bi, br) in branches.iter().enumerate() {
-                if bi != free_idx {
+                if !grammar_eq_u64_1153_ir(bi as u64, free_idx as u64) {
                     let bm = br.allowed_bytes();
                     for k in 0..4 {
                         rem_allowed[k] |= bm[k];
@@ -2997,10 +3021,10 @@ impl CompiledGrammar {
             };
             for wi in 0..n_words {
                 let mut neg = !bs.words[wi];
-                if wi + 1 == n_words {
+                if grammar_eq_u64_1153_ir((wi + 1) as u64, n_words as u64) {
                     neg &= tail_mask;
                 }
-                while neg != 0 {
+                while grammar_nonzero_len_1153_ir(neg as u64) {
                     let bit = neg.trailing_zeros() as usize;
                     neg &= neg - 1;
                     let tid = (wi << 5) + bit;
@@ -3031,7 +3055,7 @@ impl CompiledGrammar {
             let allowed_first = state.allowed_bytes();
             for (wi, &word) in allowed_first.iter().enumerate() {
                 let mut w = word;
-                while w != 0 {
+                while grammar_nonzero_len_1153_ir(w) {
                     let bit = w.trailing_zeros() as usize;
                     w &= w - 1;
                     let b0 = (wi << 6) + bit;
@@ -3068,7 +3092,7 @@ impl CompiledGrammar {
     }
 
     fn insert_cache(&mut self, key: u64, bs: AllowBitset) {
-        if self.cache.len() >= self.cache_cap {
+        if grammar_reached_limit_1153_ir(self.cache.len() as u64, self.cache_cap as u64) {
             if let Some((&oldest_k, _)) = self.cache.iter().min_by_key(|(_, (stamp, _))| *stamp) {
                 self.cache.remove(&oldest_k);
             }
@@ -3097,7 +3121,7 @@ impl CompiledGrammar {
         let Some(bytes) = self.vocab_bytes.get(token_id as usize) else {
             return false;
         };
-        if bytes.is_empty() {
+        if !grammar_nonzero_len_1153_ir(bytes.len() as u64) {
             return false;
         }
         let Some(next) = self.state.advance_bytes(bytes) else {
@@ -3116,7 +3140,7 @@ impl CompiledGrammar {
     pub fn forced_continuation(&mut self) -> Vec<u32> {
         let mut forced = Vec::new();
         if self.awaiting_control_opener {
-            if self.control_token_transitions.len() == 1 {
+            if grammar_eq_u64_1153_ir(self.control_token_transitions.len() as u64, 1) {
                 let (tid, target) = self.control_token_transitions[0].clone();
                 forced.push(tid);
                 self.state = target;
@@ -3126,11 +3150,11 @@ impl CompiledGrammar {
             }
         }
         let prefix = self.state.forced_prefix_bytes();
-        if prefix.is_empty() {
+        if !grammar_nonzero_len_1153_ir(prefix.len() as u64) {
             return forced;
         }
         let mut off = 0usize;
-        while off < prefix.len() {
+        while grammar_idx_in_bounds_1153_ir(off as u64, prefix.len() as u64) {
             let b0 = prefix[off];
             let rem = &prefix[off..];
             // Pick the longest vocabulary token that is an exact prefix of `rem`.
@@ -3189,15 +3213,15 @@ impl CompiledGrammar {
                 return None;
             }
         }
-        if self.union_one_byte_literal_mode_1002 != 0 {
+        if grammar_nonzero_len_1153_ir(self.union_one_byte_literal_mode_1002 as u64) {
             if let Some(b0) = state.union_shared_one_byte_literal() {
                 if let Some(sb) = &self.second_byte_index[b0 as usize] {
-                    if self.union_one_byte_literal_mode_1002 == 1 {
+                    if grammar_eq_u64_1153_ir(self.union_one_byte_literal_mode_1002 as u64, 1) {
                         if let [Frame::Union(branches)] = state.stack.as_slice() {
                             let mut found: Option<u32> = None;
                             let mut record = |tid: u32| -> bool {
                                 if let Some(prev) = found {
-                                    if prev != tid {
+                                    if !grammar_eq_u64_1153_ir(prev as u64, tid as u64) {
                                         return false;
                                     }
                                 } else {
@@ -3217,7 +3241,7 @@ impl CompiledGrammar {
                                 let next_allowed = br_next.allowed_bytes();
                                 for (wi, &word) in next_allowed.iter().enumerate() {
                                     let mut w = word;
-                                    while w != 0 {
+                                    while grammar_nonzero_len_1153_ir(w) {
                                         let bit = w.trailing_zeros() as usize;
                                         w &= w - 1;
                                         let b1 = ((wi << 6) + bit) as u8;
@@ -3238,7 +3262,7 @@ impl CompiledGrammar {
                         let mut multiple = false;
                         self.visit_union_one_byte_literal_allowed(&post, sb, |tid| {
                             if let Some(prev) = found {
-                                if prev != tid {
+                                if !grammar_eq_u64_1153_ir(prev as u64, tid as u64) {
                                     multiple = true;
                                     return false;
                                 }
@@ -3262,7 +3286,7 @@ impl CompiledGrammar {
                     self.union_multi_byte_literal_mode_1018 >= 2,
                     |tid| {
                         if let Some(prev) = found {
-                            if prev != tid {
+                            if !grammar_eq_u64_1153_ir(prev as u64, tid as u64) {
                                 multiple = true;
                                 return false;
                             }
@@ -3277,7 +3301,7 @@ impl CompiledGrammar {
         }
         if let Some(Frame::Literal { bytes: lit, pos }) = state.stack.last() {
             let rem = &lit[*pos..];
-            if rem.is_empty() {
+            if !grammar_nonzero_len_1153_ir(rem.len() as u64) {
                 return None;
             }
             let mut next_state = state.clone();
@@ -3288,7 +3312,7 @@ impl CompiledGrammar {
             let mut found: Option<u32> = None;
             let mut record = |tid: u32| -> bool {
                 if let Some(prev) = found {
-                    if prev != tid {
+                    if !grammar_eq_u64_1153_ir(prev as u64, tid as u64) {
                         return false;
                     }
                 } else {
@@ -3296,7 +3320,7 @@ impl CompiledGrammar {
                 }
                 true
             };
-            if rem.len() == 1 {
+            if grammar_eq_u64_1153_ir(rem.len() as u64, 1) {
                 if let Some(sb) = &self.second_byte_index[b0 as usize] {
                     for &tid in &sb.len1_tids {
                         if !record(tid) {
@@ -3305,7 +3329,7 @@ impl CompiledGrammar {
                     }
                     for (wi, &word) in next_allowed.iter().enumerate() {
                         let mut w = word;
-                        while w != 0 {
+                        while grammar_nonzero_len_1153_ir(w) {
                             let bit = w.trailing_zeros() as usize;
                             w &= w - 1;
                             let b1 = ((wi << 6) + bit) as u8;
@@ -3324,7 +3348,7 @@ impl CompiledGrammar {
                 let bytes = &self.vocab_bytes[tid as usize];
                 let ok = if bytes.len() < rem.len() {
                     rem.starts_with(bytes)
-                } else if bytes.len() == rem.len() {
+                } else if grammar_eq_u64_1153_ir(bytes.len() as u64, rem.len() as u64) {
                     bytes.as_slice() == rem
                 } else if bytes.starts_with(rem) {
                     let b_next = bytes[rem.len()];
@@ -3354,7 +3378,7 @@ impl CompiledGrammar {
         let allowed_first = state.allowed_bytes();
         for (wi, &word) in allowed_first.iter().enumerate() {
             let mut w = word;
-            while w != 0 {
+            while grammar_nonzero_len_1153_ir(w) {
                 let bit = w.trailing_zeros() as usize;
                 w &= w - 1;
                 let b0 = (wi << 6) + bit;
@@ -3362,7 +3386,7 @@ impl CompiledGrammar {
                     let bytes = &self.vocab_bytes[tid as usize];
                     if state.can_accept_bytes(bytes) {
                         if let Some(prev) = found {
-                            if prev != tid {
+                            if !grammar_eq_u64_1153_ir(prev as u64, tid as u64) {
                                 return None;
                             }
                         } else {
@@ -3429,17 +3453,19 @@ impl CompiledGrammar {
         let mut sim = self.clone_state_snapshot();
         let mut di = 0usize;
 
-        while plan.tokens.len() < max_window {
+        while grammar_idx_in_bounds_1153_ir(plan.tokens.len() as u64, max_window as u64) {
             let forced_span = sim.unique_forced_span();
-            if !forced_span.is_empty() {
+            if grammar_nonzero_len_1153_ir(forced_span.len() as u64) {
                 let rem = max_window - plan.tokens.len();
                 let take = forced_span.len().min(rem);
                 plan.tokens.extend_from_slice(&forced_span[..take]);
                 plan.is_forced.extend(std::iter::repeat_n(true, take));
-                if take < forced_span.len() {
+                if grammar_idx_in_bounds_1153_ir(take as u64, forced_span.len() as u64) {
                     break;
                 }
-                if di < draft_tokens.len() && draft_tokens[di..].starts_with(&forced_span) {
+                if grammar_idx_in_bounds_1153_ir(di as u64, draft_tokens.len() as u64)
+                    && draft_tokens[di..].starts_with(&forced_span)
+                {
                     di += forced_span.len();
                     continue;
                 }
@@ -3490,7 +3516,7 @@ impl CompiledGrammar {
             let Some(bytes) = self.vocab_bytes.get(tid as usize) else {
                 break;
             };
-            if bytes.is_empty() {
+            if !grammar_nonzero_len_1153_ir(bytes.len() as u64) {
                 break;
             }
             let Some(next) = cur_state.advance_bytes(bytes) else {
@@ -5715,5 +5741,77 @@ mod tests {
             .advance_bytes(b"{\"mode\": \"")
             .unwrap();
         assert_exact_parity(&st_two_free, false, "two_free_988_control");
+    }
+
+    #[test]
+    fn red_green_1153_dflash2_flist_grammar_ssot_guards() {
+        use crate::generated_low_ir::{
+            df2_dims_match_1153_ir, df2_exceeds_limit_1153_ir, df2_idx_in_bounds_1153_ir,
+            df2_nonzero_len_1153_ir, df2_reached_limit_1153_ir, df2_within_limit_1153_ir,
+            flist_dims_match_1153_ir, flist_exceeds_limit_1153_ir, flist_half_bpw_valid_1153_ir,
+            flist_idx_in_bounds_1153_ir, flist_nonzero_len_1153_ir, flist_reached_limit_1153_ir,
+            flist_within_limit_1153_ir, grammar_bucket_uses_second_byte_1153_ir,
+            grammar_byte_is_printable_1153_ir, grammar_eq_u64_1153_ir,
+            grammar_exceeds_limit_1153_ir, grammar_idx_in_bounds_1153_ir,
+            grammar_nonzero_len_1153_ir, grammar_reached_limit_1153_ir,
+            grammar_ref_depth_exceeded_1153_ir, grammar_within_limit_1153_ir,
+        };
+        use crate::generated_spec::{
+            FLIST_BLOCK_SSOT, FLIST_MAX_HALF_BPW_SSOT, FLIST_MIN_HALF_BPW_SSOT,
+            GRAMMAR_MAX_JSON_SCHEMA_REF_DEPTH_SSOT, GRAMMAR_SECOND_BYTE_INDEX_MIN_BUCKET_SSOT,
+            Q4_DF2_QKV_SSOT, Q4_DF2_RING_SSOT,
+        };
+
+        // 1. DFlash2 SSOT constants & boundary guards
+        assert_eq!(Q4_DF2_QKV_SSOT, 2560);
+        assert_eq!(Q4_DF2_RING_SSOT, 2112);
+        assert!(!df2_nonzero_len_1153_ir(0));
+        assert!(df2_nonzero_len_1153_ir(1));
+        assert!(df2_idx_in_bounds_1153_ir(7, 8));
+        assert!(!df2_idx_in_bounds_1153_ir(8, 8));
+        assert!(df2_exceeds_limit_1153_ir(9, 8));
+        assert!(!df2_exceeds_limit_1153_ir(8, 8));
+        assert!(df2_reached_limit_1153_ir(8, 8));
+        assert!(df2_within_limit_1153_ir(8, 8));
+        assert!(df2_dims_match_1153_ir(2048, 2048));
+
+        // 2. FLIST Quant SSOT constants & half-bpw boundary guards
+        assert_eq!(FLIST_BLOCK_SSOT, 128);
+        assert!(!flist_half_bpw_valid_1153_ir(
+            (FLIST_MIN_HALF_BPW_SSOT - 1) as u64
+        ));
+        assert!(flist_half_bpw_valid_1153_ir(FLIST_MIN_HALF_BPW_SSOT as u64));
+        assert!(flist_half_bpw_valid_1153_ir(FLIST_MAX_HALF_BPW_SSOT as u64));
+        assert!(!flist_half_bpw_valid_1153_ir(
+            (FLIST_MAX_HALF_BPW_SSOT + 1) as u64
+        ));
+        assert!(!flist_nonzero_len_1153_ir(0));
+        assert!(flist_idx_in_bounds_1153_ir(127, 128));
+        assert!(flist_exceeds_limit_1153_ir(129, 128));
+        assert!(flist_reached_limit_1153_ir(128, 128));
+        assert!(flist_within_limit_1153_ir(128, 128));
+        assert!(flist_dims_match_1153_ir(128, 128));
+
+        // 3. Grammar SSOT constants & depth/bucket/ASCII boundary guards
+        assert_eq!(
+            MAX_JSON_SCHEMA_REF_DEPTH,
+            GRAMMAR_MAX_JSON_SCHEMA_REF_DEPTH_SSOT
+        );
+        assert_eq!(
+            SECOND_BYTE_INDEX_MIN_BUCKET,
+            GRAMMAR_SECOND_BYTE_INDEX_MIN_BUCKET_SSOT
+        );
+        assert!(!grammar_ref_depth_exceeded_1153_ir(32));
+        assert!(grammar_ref_depth_exceeded_1153_ir(33));
+        assert!(!grammar_bucket_uses_second_byte_1153_ir(2047));
+        assert!(grammar_bucket_uses_second_byte_1153_ir(2048));
+        assert!(!grammar_byte_is_printable_1153_ir(0x1F));
+        assert!(grammar_byte_is_printable_1153_ir(0x20));
+        assert!(!grammar_nonzero_len_1153_ir(0));
+        assert!(grammar_idx_in_bounds_1153_ir(0, 1));
+        assert!(grammar_exceeds_limit_1153_ir(2, 1));
+        assert!(grammar_reached_limit_1153_ir(1, 1));
+        assert!(grammar_within_limit_1153_ir(1, 1));
+        assert!(grammar_eq_u64_1153_ir(42, 42));
     }
 }
