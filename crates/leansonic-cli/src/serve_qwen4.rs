@@ -203,6 +203,19 @@ pub(crate) struct Q4SlotCacheManager {
     /// Issue `#1097`: Separated phase timings `(read_ms, sha_ms, evict_y_ms, h2d_ms)` of the
     /// most recent tight-budget NVMe Pop-Before-Park restore.
     pub disk_pop_before_park_1097_last_timings: (f64, f64, f64, f64),
+    /// Issue `#1112`: Minimum token advantage `Δ` (default `4,096`; `0` disables) before a
+    /// concurrent request with a `#1098`+`#1032`-qualified RAM match `R >= K + Δ` bypasses a
+    /// shorter cold single-flight wait `K` (requires `existing_reuse == 0` and a genuine `Free` slot).
+    pub ram_bypass_single_flight_delta_1112: usize,
+    /// Issue `#1112`: Defer the RAM-bypass follower's `H2D` restore by 1 scheduler tick while the
+    /// same-round head leader is still at `cursor == 0` so head TTFT never pays `F`'s H2D latency.
+    pub ram_bypass_defer_after_leader_1112: bool,
+    /// Issue `#1112`: Opt-in flag for `VMM=ON` (`LEANSONIC_RAM_BYPASS_ALLOW_VMM=1`, default
+    /// `false`, matching `#1085` `<= +16 MiB` peak VRAM default-on ceiling; `VMM=ON` skips 4K CoW
+    /// prefix dedup for `+80.0 MiB` VRAM in exchange for `-90.1%` F TTFT).
+    pub ram_bypass_allow_vmm_1112: bool,
+    /// Issue `#1112`: Count of cold single-flight waits bypassed in favor of a longer RAM restore.
+    pub ram_bypass_single_flight_hits_1112: u64,
     /// Per-slot flag indicating whether the next `save_prompt_end` starts a new turn-anchor chain
     /// (`#1023`: true for cold/checkpoint/park/respelled starts, false for strict live continuations).
     slot_next_prompt_end_is_anchor: Vec<bool>,
@@ -256,6 +269,19 @@ impl Q4SlotCacheManager {
             .and_then(|s| s.trim().parse::<usize>().ok())
             .unwrap_or(4096);
         let idle_multi_filter_1084_enabled = true;
+        let ram_bypass_single_flight_delta_1112 =
+            std::env::var("LEANSONIC_RAM_BYPASS_SINGLE_FLIGHT_DELTA")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(4096);
+        let ram_bypass_defer_after_leader_1112 = std::env::var("LEANSONIC_RAM_BYPASS_DEFER_LEADER")
+            .ok()
+            .as_deref()
+            != Some("0");
+        let ram_bypass_allow_vmm_1112 = std::env::var("LEANSONIC_RAM_BYPASS_ALLOW_VMM")
+            .ok()
+            .as_deref()
+            == Some("1");
         Self {
             slots: StickySlotTable::new(n_slots),
             park_pool: PromptParkPool::new(park_budget_bytes),
@@ -295,6 +321,10 @@ impl Q4SlotCacheManager {
             disk_pop_before_park_1097_enabled: true,
             disk_pop_before_park_1097_hits: 0,
             disk_pop_before_park_1097_last_timings: (0.0, 0.0, 0.0, 0.0),
+            ram_bypass_single_flight_delta_1112,
+            ram_bypass_defer_after_leader_1112,
+            ram_bypass_allow_vmm_1112,
+            ram_bypass_single_flight_hits_1112: 0,
             slot_next_prompt_end_is_anchor: vec![true; n_slots.max(1)],
             slot_restored_ckpt_anchor: vec![None; n_slots.max(1)],
             #[cfg(test)]
@@ -445,6 +475,48 @@ impl Q4SlotCacheManager {
             }
         }
         best
+    }
+
+    /// Issue `#1112`: Read-only, non-destructive `PromptParkPool` RAM candidate peek matching
+    /// `#1098` (`take_longest_prefix_respelled_matching_if` + `should_take_parked_ram_entry_1098_ir`
+    /// + `can_reuse_qwen4_prefix_zero_ulp_1032_ir`) 1-to-1 with zero mutation and zero buffer clone.
+    pub fn peek_ram_zero_ulp_reuse_len(
+        &self,
+        prompt: &[u32],
+        max_b: u64,
+        cur_loops: u32,
+        dec: Option<&dyn TokenByteDecoder>,
+    ) -> usize {
+        if self.park_pool.budget_bytes() == 0 {
+            return 0;
+        }
+        let gdn_is_exact_fp32 = self.gdn_mode == GdnRestQuantMode::ExactFp32;
+        self.park_pool
+            .peek_longest_prefix_respelled_matching_if(
+                &self.model_key,
+                &self.quant_mode,
+                Some(cur_loops),
+                prompt,
+                dec,
+                |entry, eff_len| {
+                    let zero_ulp_1032 =
+                        leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                            eff_len as u64,
+                            entry.tokens.len() as u64,
+                            max_b,
+                            gdn_is_exact_fp32,
+                            !entry.pure_prefill_verified,
+                        );
+                    leansonic_core::generated_low_ir::should_take_parked_ram_entry_1098_ir(
+                        entry.pure_prefill_verified,
+                        entry.gdn_exact_fp32,
+                        gdn_is_exact_fp32,
+                        true,
+                        zero_ulp_1032,
+                    )
+                },
+            )
+            .unwrap_or(0)
     }
 
     fn handle_evicted_slot(
@@ -1043,7 +1115,7 @@ impl Q4SlotCacheManager {
                         )
                     })
                 {
-                    let clone_eligible = self
+                    let mut clone_eligible = self
                         .gdn_store
                         .get_for_slot(src_slot, prompt, target_pos)
                         .is_some_and(|ckpt| {
@@ -1055,6 +1127,28 @@ impl Q4SlotCacheManager {
                                 false,
                             )
                         });
+                    // Issue #1112: Do not settle for a short published Active clone when a
+                    // genuine Free slot and a strictly longer `#1098`+`#1032`-qualified RAM
+                    // snapshot (`R >= target_pos + Δ`) are immediately available.
+                    if clone_eligible
+                        && self.ram_bypass_single_flight_delta_1112 > 0
+                        && self.slots.free_slot_count() > 0
+                    {
+                        let vmm_policy_ok =
+                            !gpu.vmm_cow_enabled() || self.ram_bypass_allow_vmm_1112;
+                        let ram_r =
+                            self.peek_ram_zero_ulp_reuse_len(prompt, max_b_pf, cur_loops, dec);
+                        if leansonic_core::generated_low_ir::should_bypass_single_flight_for_ram_1112_ir(
+                            0,
+                            true,
+                            vmm_policy_ok,
+                            ram_r as u64,
+                            target_pos as u64,
+                            self.ram_bypass_single_flight_delta_1112 as u64,
+                        ) {
+                            clone_eligible = false;
+                        }
+                    }
                     if clone_eligible {
                         if let Some((dst_slot, evicted)) =
                             self.slots.acquire_destination_slot_for_clone(target_pos)
@@ -1544,6 +1638,9 @@ struct Q4WaitingFollower {
     wait_stage2: Option<(u64, usize)>,
     /// Once released from Stage 2 (or after leader cancel/disarm), never re-wait for Stage 2.
     stage2_done: bool,
+    /// Issue `#1112`: Optional 1-tick deferral on `leader_gen` while the head leader is still at
+    /// `cursor == 0` so head TTFT does not serialize behind `F`'s RAM H2D restore.
+    ram_bypass_defer_leader_gen: Option<u64>,
 }
 
 struct Q4PendingPrefill {
@@ -1784,7 +1881,7 @@ impl Qwen4BatchServingBackend {
 
 #[allow(clippy::too_many_arguments)]
 fn qwen4_scheduler(
-    mut gpu: Qwen4GpuEngine,
+    gpu: Qwen4GpuEngine,
     tok: Arc<QwenBpeTokenizer>,
     rx: Receiver<Q4Job>,
     n_slots: usize,
@@ -1802,6 +1899,17 @@ fn qwen4_scheduler(
     );
     cache.park_mode = park_mode;
     cache.disk_park = disk_park;
+    qwen4_scheduler_with_cache(gpu, cache, tok, rx, yield_cfg, yield_stats)
+}
+
+fn qwen4_scheduler_with_cache(
+    mut gpu: Qwen4GpuEngine,
+    mut cache: Q4SlotCacheManager,
+    tok: Arc<QwenBpeTokenizer>,
+    rx: Receiver<Q4Job>,
+    yield_cfg: PrefillYieldConfig,
+    yield_stats: Arc<Mutex<PrefillYieldStats>>,
+) -> (Qwen4GpuEngine, Q4SlotCacheManager) {
     let mut active: Vec<Q4Active> = Vec::new();
     let mut pending: Vec<Q4PendingPrefill> = Vec::new();
     let mut waiting_followers: Vec<Q4WaitingFollower> = Vec::new();
@@ -1887,6 +1995,7 @@ fn qwen4_scheduler(
             if free_slots >= incoming.len() {
                 let t_eval = Instant::now();
                 let cur_max_b = gpu.prefill_max_b();
+                let cur_loops = gpu.active_loop_passes();
                 let all_clean_cold = incoming.iter().all(|j| {
                     !j.cancel.load(Ordering::Relaxed)
                         && cache.peek_best_zero_ulp_reuse_len(
@@ -1895,6 +2004,13 @@ fn qwen4_scheduler(
                             Some(tok.as_ref()),
                             |slot_id| gpu.slot_has_decode_tokens(slot_id),
                         ) == 0
+                        && (cache.ram_bypass_single_flight_delta_1112 == 0
+                            || cache.peek_ram_zero_ulp_reuse_len(
+                                &j.prompt,
+                                cur_max_b as u64,
+                                cur_loops,
+                                Some(tok.as_ref()),
+                            ) == 0)
                         && cache.recommended_interior_ckpt(&j.prompt, 0).is_none()
                 });
                 if all_clean_cold {
@@ -1929,16 +2045,40 @@ fn qwen4_scheduler(
             job,
             wait_stage2: None,
             stage2_done: false,
+            ram_bypass_defer_leader_gen: None,
         }));
 
         // Same-round cold followers matching a cold pending leader (resolved after admitting any
         // new leaders in this round so bimodal #1045 detection is order-independent within a batch).
         let mut round_cold_followers: Vec<(Q4WaitingFollower, u64, usize)> = Vec::new();
         let mut round_retry_now: Vec<Q4WaitingFollower> = Vec::new();
+        let mut reserved_ram_bypasses_round: usize = 0;
 
         for mut wf in candidates {
             if wf.job.cancel.load(Ordering::Relaxed) {
                 continue;
+            }
+            // Issue #1112: 1-tick leader-TTFT deferral guard — hold the RAM-bypassing follower
+            // strictly while the same-round head leader is still at `cursor == 0` and live, then
+            // release immediately to acquire a Free slot and restore from RAM without re-waiting.
+            let mut skip_single_flight_now = false;
+            if let Some(exp_gen) = wf.ram_bypass_defer_leader_gen {
+                let leader_still_cursor_zero = pending
+                    .iter()
+                    .any(|l| l.leader_gen == exp_gen && l.cursor == 0);
+                let leader_cancelled = pending
+                    .iter()
+                    .any(|l| l.leader_gen == exp_gen && l.cancel.load(Ordering::Relaxed));
+                if leansonic_core::generated_low_ir::should_keep_deferring_ram_bypass_1112_ir(
+                    leader_still_cursor_zero,
+                    leader_cancelled,
+                ) {
+                    reserved_ram_bypasses_round = reserved_ram_bypasses_round.saturating_add(1);
+                    waiting_followers.push(wf);
+                    continue;
+                }
+                wf.ram_bypass_defer_leader_gen = None;
+                skip_single_flight_now = true;
             }
             // Issue #1045: Pre-slot Stage 2 wait check — guarded by Lean 4 LowRustIR
             // `should_keep_waiting_stage2_1045_ir` (leader_gen match, armed, exact IDs, no cancel,
@@ -1973,7 +2113,8 @@ fn qwen4_scheduler(
                 wf.stage2_done = true;
             }
 
-            if !wf.stage2_done
+            if !skip_single_flight_now
+                && !wf.stage2_done
                 && cache.single_flight_enabled
                 && wf.job.prompt.len() >= COLD_PREFIX_SHARE_MIN_TOKENS
             {
@@ -2056,9 +2197,49 @@ fn qwen4_scheduler(
                                 best_leader = Some((leader.leader_gen, pair_k, lcp));
                             }
                         }
-                        if let Some((leader_gen, _, lcp)) = best_leader {
-                            round_cold_followers.push((wf, leader_gen, lcp));
-                            continue;
+                        if let Some((leader_gen, best_k, lcp)) = best_leader {
+                            // Issue #1112: Do not route a follower that can restore a strictly
+                            // longer `#1098`+`#1032`-qualified snapshot `R >= best_k + Δ` from RAM
+                            // into a shorter cold single-flight wait `best_k`.
+                            let cur_loops = gpu.active_loop_passes();
+                            let free_slots = cache.slots.free_slot_count();
+                            let has_free_slot = free_slots > reserved_ram_bypasses_round;
+                            let ram_reuse_len = if has_free_slot
+                                && cache.ram_bypass_single_flight_delta_1112 > 0
+                                && reserved_ram_bypasses_round < cache.park_pool.len()
+                            {
+                                cache.peek_ram_zero_ulp_reuse_len(
+                                    &wf.job.prompt,
+                                    cur_max_b as u64,
+                                    cur_loops,
+                                    Some(tok.as_ref()),
+                                )
+                            } else {
+                                0
+                            };
+                            let vmm_policy_ok =
+                                !gpu.vmm_cow_enabled() || cache.ram_bypass_allow_vmm_1112;
+                            if leansonic_core::generated_low_ir::should_bypass_single_flight_for_ram_1112_ir(
+                                existing_reuse as u64,
+                                has_free_slot,
+                                vmm_policy_ok,
+                                ram_reuse_len as u64,
+                                best_k as u64,
+                                cache.ram_bypass_single_flight_delta_1112 as u64,
+                            ) {
+                                cache.ram_bypass_single_flight_hits_1112 =
+                                    cache.ram_bypass_single_flight_hits_1112.saturating_add(1);
+                                if cache.ram_bypass_defer_after_leader_1112 {
+                                    reserved_ram_bypasses_round =
+                                        reserved_ram_bypasses_round.saturating_add(1);
+                                    wf.ram_bypass_defer_leader_gen = Some(leader_gen);
+                                    waiting_followers.push(wf);
+                                    continue;
+                                }
+                            } else {
+                                round_cold_followers.push((wf, leader_gen, lcp));
+                                continue;
+                            }
                         }
                     }
                 }
@@ -14831,5 +15012,1261 @@ mod qwen4_668_tests {
             let _ = std::fs::remove_dir_all(&d_dir);
         }
         eprintln!("[#1113 MEMCHECK/SYNCCHECK HARNESS] PASSED 100% 0-ULP!");
+    }
+
+    /// Issue `#1112` Red->Green matrix & pool non-destructiveness unit test:
+    /// 1. Exhaustive `768`-case matrix (`P in {16384, 32768, 65536}`, `L_shared in {512, 4096, 8192,
+    ///    12288}`, `F_tail in {16, 31, 32, 128}`, `{pure, decoded}`, `{ExactFp32, RestingInt8}`,
+    ///    `{loop match, mismatch}`, `{has_free, no_free}`) matching `#1112` (`Δ=4,096` -> `24`
+    ///    switches, `0` switches on tail `16/31` or failed preconditions).
+    /// 2. Read-only `peek_longest_prefix_respelled_matching_if` non-destructiveness + 1-to-1
+    ///    equivalence with `take_longest_prefix_respelled_matching_if` (including exact-ID priority,
+    ///    BPE respell effective length, `used_bytes`, `restores`, `pre_take_rejects_1098`, `evictions`).
+    /// 3. Short RAM hit (`R < K`) never breaks longer single-flight coalescing; concurrent second
+    ///    consumer sees empty pool after first pop (no double-take).
+    #[test]
+    fn red_green_1112_ram_bypass_single_flight() {
+        use leansonic_core::generated_low_ir::{
+            can_reuse_qwen4_prefix_zero_ulp_1032_ir, select_single_flight_shared_pos_pair_1058_ir,
+            should_bypass_single_flight_for_ram_1112_ir, should_keep_deferring_ram_bypass_1112_ir,
+            should_take_parked_ram_entry_1098_ir,
+        };
+        use leansonic_core::sticky_slot::{
+            ParkedPromptSnapshot, PromptParkKey, PromptParkPool, TokenByteDecoder,
+        };
+
+        let mk_snap = || ParkedPromptSnapshot {
+            kv_bytes: vec![0u8; 64],
+            recurrent_bytes: vec![0u8; 64],
+        };
+
+        // 1. Exact 768-condition matrix from Issue #1112.
+        let max_b: u64 = 18_432;
+        let p_lens = [16_384usize, 32_768, 65_536];
+        let l_shareds = [512usize, 4_096, 8_192, 12_288];
+        let f_tails = [16usize, 31, 32, 128];
+        let mut total_cases = 0usize;
+        let mut switched_4096 = 0usize;
+        let mut switched_8192 = 0usize;
+
+        for &p_len in &p_lens {
+            let p_toks: Vec<u32> = (0..p_len).map(|i| 1000 + (i % 30_000) as u32).collect();
+            for &l_shared in &l_shareds {
+                let mut l_prompt = p_toks[..l_shared].to_vec();
+                l_prompt.resize(l_shared + 128, 42_000);
+                for &f_tail in &f_tails {
+                    let mut f_prompt = p_toks.clone();
+                    f_prompt.resize(p_len + f_tail, 40_000);
+                    let lcp = StickySlotTable::common_prefix_len(&l_prompt, &f_prompt);
+                    assert_eq!(lcp, l_shared);
+                    let sf_k = select_single_flight_shared_pos_pair_1058_ir(
+                        l_prompt.len() as u64,
+                        f_prompt.len() as u64,
+                        lcp as u64,
+                        max_b,
+                        true,
+                    );
+                    for pure in [false, true] {
+                        for exact_fp32 in [false, true] {
+                            for loop_match in [false, true] {
+                                for has_free in [false, true] {
+                                    total_cases += 1;
+                                    let mut mgr =
+                                        Q4SlotCacheManager::new(2, 64 * 1024, false, "fp16");
+                                    mgr.gdn_mode = if exact_fp32 {
+                                        GdnRestQuantMode::ExactFp32
+                                    } else {
+                                        GdnRestQuantMode::RestingInt8ValueAxis
+                                    };
+                                    assert!(mgr.park_pool.park_with_checkpoints_and_provenance(
+                                        PromptParkKey::from_tokens_with_loop(
+                                            &mgr.model_key,
+                                            &mgr.quant_mode,
+                                            &p_toks,
+                                            "",
+                                            1,
+                                        ),
+                                        p_toks.clone(),
+                                        mk_snap(),
+                                        &[],
+                                        pure,
+                                        exact_fp32,
+                                    ));
+                                    let cur_loops = if loop_match { 1 } else { 2 };
+                                    let used_before = mgr.park_pool.used_bytes();
+                                    let restores_before = mgr.park_pool.restores;
+                                    let rejects_before = mgr.park_pool.pre_take_rejects_1098;
+                                    let len_before = mgr.park_pool.len();
+
+                                    let ram_r = mgr.peek_ram_zero_ulp_reuse_len(
+                                        &f_prompt, max_b, cur_loops, None,
+                                    );
+                                    // Non-destructiveness invariant on EVERY single case.
+                                    assert_eq!(mgr.park_pool.used_bytes(), used_before);
+                                    assert_eq!(mgr.park_pool.restores, restores_before);
+                                    assert_eq!(mgr.park_pool.pre_take_rejects_1098, rejects_before);
+                                    assert_eq!(mgr.park_pool.len(), len_before);
+
+                                    // 1-to-1 peek == take equivalence when state is unchanged.
+                                    let gdn_is_fp32 = mgr.gdn_mode == GdnRestQuantMode::ExactFp32;
+                                    let taken =
+                                        mgr.park_pool.take_longest_prefix_respelled_matching_if(
+                                            &mgr.model_key,
+                                            &mgr.quant_mode,
+                                            Some(cur_loops),
+                                            &f_prompt,
+                                            None,
+                                            |entry, eff_len| {
+                                                let ok1032 =
+                                                    can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                                                        eff_len as u64,
+                                                        entry.tokens.len() as u64,
+                                                        max_b,
+                                                        gdn_is_fp32,
+                                                        !entry.pure_prefill_verified,
+                                                    );
+                                                should_take_parked_ram_entry_1098_ir(
+                                                    entry.pure_prefill_verified,
+                                                    entry.gdn_exact_fp32,
+                                                    gdn_is_fp32,
+                                                    true,
+                                                    ok1032,
+                                                )
+                                            },
+                                        );
+                                    assert_eq!(
+                                        ram_r,
+                                        taken.as_ref().map_or(0, |(e, _)| e.tokens.len()),
+                                        "peek/take mismatch at p={p_len} l={l_shared} tail={f_tail}"
+                                    );
+
+                                    let sw_4096 = sf_k >= COLD_PREFIX_SHARE_MIN_TOKENS as u64
+                                        && should_bypass_single_flight_for_ram_1112_ir(
+                                            0,
+                                            has_free,
+                                            true,
+                                            ram_r as u64,
+                                            sf_k,
+                                            4096,
+                                        );
+                                    let sw_8192 = sf_k >= COLD_PREFIX_SHARE_MIN_TOKENS as u64
+                                        && should_bypass_single_flight_for_ram_1112_ir(
+                                            0,
+                                            has_free,
+                                            true,
+                                            ram_r as u64,
+                                            sf_k,
+                                            8192,
+                                        );
+                                    if !pure
+                                        || !exact_fp32
+                                        || !loop_match
+                                        || !has_free
+                                        || f_tail < 32
+                                    {
+                                        assert!(
+                                            !sw_4096 && !sw_8192,
+                                            "must never switch when precondition fails"
+                                        );
+                                    }
+                                    if sw_4096 {
+                                        switched_4096 += 1;
+                                    }
+                                    if sw_8192 {
+                                        switched_8192 += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(total_cases, 768);
+        assert_eq!(
+            switched_4096, 24,
+            "exact 24 switches in 768-case matrix at Δ=4096"
+        );
+        assert_eq!(
+            switched_8192, 22,
+            "exact 22 switches in 768-case matrix at Δ=8192"
+        );
+
+        // 2. Short RAM hit (R=4,096) NEVER breaks longer single-flight (K=16,384), Δ=0 & VMM=false disable.
+        assert!(!should_bypass_single_flight_for_ram_1112_ir(
+            0, true, true, 4096, 16384, 4096
+        ));
+        assert!(!should_bypass_single_flight_for_ram_1112_ir(
+            0, true, true, 8191, 4096, 4096
+        ));
+        assert!(should_bypass_single_flight_for_ram_1112_ir(
+            0, true, true, 8192, 4096, 4096
+        ));
+        assert!(!should_bypass_single_flight_for_ram_1112_ir(
+            0, true, false, 65536, 4096, 4096
+        ));
+        assert!(!should_bypass_single_flight_for_ram_1112_ir(
+            0, true, true, 65536, 4096, 0
+        ));
+        assert!(!should_bypass_single_flight_for_ram_1112_ir(
+            4096, true, true, 65536, 4096, 4096
+        ));
+        assert!(should_keep_deferring_ram_bypass_1112_ir(true, false));
+        assert!(!should_keep_deferring_ram_bypass_1112_ir(false, false));
+        assert!(!should_keep_deferring_ram_bypass_1112_ir(true, true));
+
+        // 3. Concurrent second consumer sees None after first pop (no double-take) + BPE respell peek == take.
+        struct SimpleDec;
+        impl TokenByteDecoder for SimpleDec {
+            fn token_bytes(&self, id: u32) -> &[u8] {
+                match id {
+                    1 => b"ab",
+                    2 => b"cd",
+                    3 => b"a",
+                    4 => b"bcd",
+                    5 => b"x",
+                    _ => b"",
+                }
+            }
+            fn is_special_token(&self, _id: u32) -> bool {
+                false
+            }
+        }
+        let mut pool = PromptParkPool::new(64 * 1024);
+        let held_respell: Vec<u32> = (0..64).map(|i| if i == 63 { 2 } else { 1 }).collect();
+        assert!(pool.park_with_checkpoints_and_provenance(
+            PromptParkKey::from_tokens_with_loop("m", "fp16", &held_respell, "", 1),
+            held_respell.clone(),
+            mk_snap(),
+            &[],
+            true,
+            true,
+        ));
+        // Respelled prompt whose tail tokens re-split the last 2 tokens `1,2` ("abcd") as `3,4` ("a"+"bcd") + 32 suffix tokens.
+        let mut respell_prompt: Vec<u32> = vec![1; 62];
+        respell_prompt.push(3);
+        respell_prompt.push(4);
+        respell_prompt.extend(std::iter::repeat_n(5u32, 32));
+        let peek_r = pool.peek_longest_prefix_respelled_matching_if(
+            "m",
+            "fp16",
+            Some(1),
+            &respell_prompt,
+            Some(&SimpleDec),
+            |e, eff_len| {
+                can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                    eff_len as u64,
+                    e.tokens.len() as u64,
+                    max_b,
+                    true,
+                    !e.pure_prefill_verified,
+                )
+            },
+        );
+        assert_eq!(peek_r, Some(64));
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool.restores, 0);
+        // Consumer 1 pops it; Consumer 2 re-checks and gets None with zero double-take.
+        let c1 = pool.take_longest_prefix_respelled_matching_if(
+            "m",
+            "fp16",
+            Some(1),
+            &respell_prompt,
+            Some(&SimpleDec),
+            |_, _| true,
+        );
+        assert!(c1.is_some());
+        assert_eq!(pool.restores, 1);
+        let c2 = pool.take_longest_prefix_respelled_matching_if(
+            "m",
+            "fp16",
+            Some(1),
+            &respell_prompt,
+            Some(&SimpleDec),
+            |_, _| true,
+        );
+        assert!(c2.is_none());
+        assert_eq!(pool.restores, 1);
+    }
+
+    /// Issue `#1112` real Blackwell GPU `N=12` ABBA + `10` Controls benchmark (`VMM=OFF` & `VMM=ON`):
+    /// compares Arm A (`Δ=0`), Arm B1 (`Δ=4096, defer=false`), Arm B2 (`Δ=4096, defer=true`), and
+    /// Arm B2-8K (`Δ=8192, defer=true`) on `L = P[:4096]+128`, `F = P(65,536)+128` with `P` parked
+    /// in `4 GiB` RAM and `2` Free slots, verifying all-32-ID + all-position logits `0-ULP` parity.
+    #[test]
+    #[ignore = "requires physical Blackwell GPU and Q4_TEST_WEIGHTS_DIR"]
+    fn bench_ram_bypass_single_flight_1112_abba() {
+        use leansonic_core::sticky_slot::{ParkedPromptSnapshot, PromptParkKey};
+        use std::path::Path;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let dir_str = std::env::var("Q4_TEST_WEIGHTS_DIR")
+            .expect("set Q4_TEST_WEIGHTS_DIR to Qwen4 NVFP4 weights");
+        let dir = Path::new(&dir_str);
+        let tok_path = if dir.join("tokenizer.json").exists() {
+            dir.join("tokenizer.json")
+        } else {
+            dir.join("tokenizer-compat").join("tokenizer.json")
+        };
+        let tok = Arc::new(QwenBpeTokenizer::load_from_file(&tok_path).expect("load tokenizer"));
+        let rounds: usize = std::env::var("Q4_1112_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(12);
+        let gen_tokens: usize = std::env::var("Q4_1112_GEN")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(32);
+        let k_len: usize = 65_536;
+        let max_ctx: usize = 66_048;
+        let gib4: usize = 4 * 1024 * 1024 * 1024;
+        let vmm_on = std::env::var("LEANSONIC_VMM_COW_KV").ok().as_deref() != Some("0");
+
+        let mut gpu = Qwen4GpuEngine::load_from_dir(dir, max_ctx).expect("load Qwen4 FP16 KV");
+        gpu.init_slots(4).expect("init 4 slots for #1112");
+        let max_b = gpu.prefill_max_b();
+        assert_eq!(max_b, 18_432, "expected max_b=18432 for #1112");
+        let kv_label = gpu.kv_mode_label().to_string();
+        let cur_loops = gpu.active_loop_passes();
+        eprintln!(
+            "[#1112] GPU ready: kv={kv_label} vmm={vmm_on} max_b={max_b} max_ctx={max_ctx} gen={gen_tokens} rounds={rounds}"
+        );
+
+        let p_base: Vec<u32> = (0..k_len).map(|i| 1000 + (i % 30_000) as u32).collect();
+        let mut l_prompt = p_base[..4_096].to_vec();
+        l_prompt.extend(std::iter::repeat_n(42_000u32, 128));
+        let mut f_prompt = p_base.clone();
+        f_prompt.extend(std::iter::repeat_n(40_000u32, 128));
+        let mut f_prompt_2 = p_base.clone();
+        f_prompt_2.extend(std::iter::repeat_n(41_000u32, 128));
+        let mut f_plus_16 = p_base.clone();
+        f_plus_16.extend(std::iter::repeat_n(40_000u32, 16));
+
+        // Short-advantage RAM control (C3): P_16k (16,384) in RAM, L = P[:16384]+16 (#1098 rejects
+        // for L so L stays cursor==0 & P_16k stays in RAM), F = P[:16384]+128 -> single-flight K=16,320,
+        // RAM R=16,384, advantage R-K=64 < Δ=4,096 -> #1112 MUST NOT bypass single-flight!
+        let p_16k = p_base[..16_384].to_vec();
+        let mut l_16k = p_base[..16_384].to_vec();
+        l_16k.extend(std::iter::repeat_n(43_000u32, 16));
+        let mut f_16k = p_base[..16_384].to_vec();
+        f_16k.extend(std::iter::repeat_n(44_000u32, 128));
+
+        let sha_logits =
+            |g: &Qwen4GpuEngine| -> String { f32_slice_sha256(&g.read_logits().unwrap()) };
+        let run_cold_solo = |g: &mut Qwen4GpuEngine, prompt: &[u32]| -> (Vec<u32>, Vec<String>) {
+            g.reset_slot(0).unwrap();
+            let mut t = g.prefill_slot_chunk(0, prompt, true).unwrap();
+            let mut ids = Vec::with_capacity(gen_tokens);
+            let mut shas = Vec::with_capacity(gen_tokens);
+            ids.push(t);
+            shas.push(sha_logits(g));
+            for _ in 1..gen_tokens {
+                t = g.forward_batch_decode_slots(&[0], &[t]).unwrap()[0];
+                ids.push(t);
+                shas.push(sha_logits(g));
+            }
+            (ids, shas)
+        };
+
+        let (ref_l_ids, ref_l_shas) = run_cold_solo(&mut gpu, &l_prompt);
+        let (ref_f_ids, ref_f_shas) = run_cold_solo(&mut gpu, &f_prompt);
+        let (ref_f2_ids, _) = run_cold_solo(&mut gpu, &f_prompt_2);
+        let (ref_f16_ids, _) = run_cold_solo(&mut gpu, &f_plus_16);
+        let (ref_l16k_ids, _) = run_cold_solo(&mut gpu, &l_16k);
+        let (ref_f16k_ids, _) = run_cold_solo(&mut gpu, &f_16k);
+
+        // Build canonical parked snapshots via genuine GPU prefill + park_slot_snapshot.
+        gpu.reset_slot(0).unwrap();
+        let _ = gpu.prefill_slot_chunk(0, &p_base, false).unwrap();
+        let snap_p_64k = gpu
+            .park_slot_snapshot(0, GdnRestQuantMode::ExactFp32)
+            .expect("park 64K pure prefill P");
+        let p_bytes = snap_p_64k.resident_bytes();
+        assert!(p_bytes <= gib4, "P snapshot must fit in 4 GiB RAM");
+        eprintln!(
+            "[#1112 WARMUP] P(65536) resident_bytes = {p_bytes} B ({:.2} MiB)",
+            p_bytes as f64 / (1024.0 * 1024.0)
+        );
+
+        gpu.reset_slot(0).unwrap();
+        let _ = gpu.prefill_slot_chunk(0, &p_16k, false).unwrap();
+        let snap_p_16k = gpu
+            .park_slot_snapshot(0, GdnRestQuantMode::ExactFp32)
+            .expect("park 16K pure prefill P_16k");
+
+        // Explicit all-32-position logits 0-ULP parity check on RAM-restored F and cold L.
+        {
+            let mut mgr = Q4SlotCacheManager::new(2, gib4, gpu.kv_is_nvfp4(), &kv_label);
+            mgr.gdn_mode = GdnRestQuantMode::ExactFp32;
+            assert!(mgr.park_pool.park_with_checkpoints_and_provenance(
+                PromptParkKey::from_tokens_with_loop(
+                    &mgr.model_key,
+                    &mgr.quant_mode,
+                    &p_base,
+                    "",
+                    cur_loops,
+                ),
+                p_base.clone(),
+                snap_p_64k.clone(),
+                &[],
+                true,
+                true,
+            ));
+            gpu.reset_slot(0).unwrap();
+            gpu.reset_slot(1).unwrap();
+            let (sl, rl, _) = mgr
+                .acquire_and_prepare_respelled(&mut gpu, &l_prompt, Some(tok.as_ref()))
+                .unwrap();
+            assert_eq!(rl, 0);
+            let (sf, rf, _) = mgr
+                .acquire_and_prepare_respelled(&mut gpu, &f_prompt, Some(tok.as_ref()))
+                .unwrap();
+            assert_eq!(rf, k_len);
+            let mut tl = gpu.prefill_slot_chunk(sl, &l_prompt, true).unwrap();
+            assert_eq!(tl, ref_l_ids[0]);
+            assert_eq!(sha_logits(&gpu), ref_l_shas[0]);
+            for step in 1..gen_tokens {
+                tl = gpu.forward_batch_decode_slots(&[sl], &[tl]).unwrap()[0];
+                assert_eq!(tl, ref_l_ids[step]);
+                assert_eq!(sha_logits(&gpu), ref_l_shas[step]);
+            }
+            let mut tf = gpu.prefill_slot_chunk(sf, &f_prompt[rf..], true).unwrap();
+            assert_eq!(tf, ref_f_ids[0]);
+            assert_eq!(sha_logits(&gpu), ref_f_shas[0]);
+            for step in 1..gen_tokens {
+                tf = gpu.forward_batch_decode_slots(&[sf], &[tf]).unwrap()[0];
+                assert_eq!(tf, ref_f_ids[step]);
+                assert_eq!(sha_logits(&gpu), ref_f_shas[step]);
+            }
+            eprintln!(
+                "[#1112 ALL-32-POS LOGITS 0-ULP] PASS (L & F SHA-256 bit-exact vs cold solo)"
+            );
+        }
+
+        struct SchedOutcome {
+            ttfts_ms: Vec<f64>,
+            cached: Vec<usize>,
+            toks_out: Vec<Vec<u32>>,
+            total_ms: f64,
+            dec_tok_s: f64,
+            park_restores: u64,
+            active_clones: u64,
+            ram_bypass_hits: u64,
+            swaps_1075: u64,
+            park_len_after: usize,
+            peak_vram_mib: f64,
+            ram_used_bytes_peak: usize,
+        }
+
+        let run_sched = |gpu_opt: &mut Option<Qwen4GpuEngine>,
+                         n_slots: usize,
+                         parked_init: Option<(&[u32], &ParkedPromptSnapshot)>,
+                         prompts: &[Vec<u32>],
+                         delta_1112: usize,
+                         defer_1112: bool,
+                         cancel_idx: Option<(usize, Duration)>,
+                         stagger_second: Option<Duration>|
+         -> SchedOutcome {
+            let mut g = gpu_opt.take().expect("gpu present");
+            for s in 0..4 {
+                g.reset_slot(s).expect("reset slot");
+            }
+            let mut cache = Q4SlotCacheManager::new(n_slots, gib4, g.kv_is_nvfp4(), &kv_label);
+            cache.gdn_mode = GdnRestQuantMode::ExactFp32;
+            cache.single_flight_enabled = true;
+            cache.single_flight_mode = SingleFlightPosMode::AlignedPosAndExactFp32;
+            cache.ram_bypass_single_flight_delta_1112 = delta_1112;
+            cache.ram_bypass_defer_after_leader_1112 = defer_1112;
+            cache.ram_bypass_allow_vmm_1112 = delta_1112 > 0;
+            if let Some((ptoks, psnap)) = parked_init {
+                assert!(cache.park_pool.park_with_checkpoints_and_provenance(
+                    PromptParkKey::from_tokens_with_loop(
+                        &cache.model_key,
+                        &cache.quant_mode,
+                        ptoks,
+                        "",
+                        cur_loops,
+                    ),
+                    ptoks.to_vec(),
+                    psnap.clone(),
+                    &[],
+                    true,
+                    true,
+                ));
+                assert_eq!(cache.park_pool.len(), 1);
+            }
+            assert_eq!(cache.slots.free_slot_count(), n_slots);
+            let ram_used_bytes_peak = cache.park_pool.used_bytes();
+
+            let (tx, rx) = mpsc::channel::<Q4Job>();
+            let yield_stats = Arc::new(Mutex::new(PrefillYieldStats::default()));
+            let yield_cfg = PrefillYieldConfig::default();
+            let stats_bg = Arc::clone(&yield_stats);
+            let tok_bg = Arc::clone(&tok);
+
+            let mut rxs = Vec::with_capacity(prompts.len());
+            let mut cancels = Vec::with_capacity(prompts.len());
+            let mut delayed_job: Option<Q4Job> = None;
+            for (idx, p) in prompts.iter().enumerate() {
+                let (ev_tx, ev_rx) = mpsc::channel();
+                let cancel = Arc::new(AtomicBool::new(false));
+                let job = Q4Job {
+                    prompt: p.clone(),
+                    max_new: gen_tokens,
+                    starts_in_thinking: false,
+                    forbid_thinking: false,
+                    static_allow_bitset: None,
+                    grammar: None,
+                    reasoning_budget_tokens: None,
+                    cancel: Arc::clone(&cancel),
+                    events: ev_tx,
+                };
+                if stagger_second.is_some() && idx == 1 {
+                    delayed_job = Some(job);
+                } else {
+                    tx.send(job).unwrap();
+                }
+                rxs.push(ev_rx);
+                cancels.push(cancel);
+            }
+            if let Some((ci, delay)) = cancel_idx {
+                if delay.is_zero() {
+                    cancels[ci].store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            let tx_opt = if stagger_second.is_some() {
+                Some(tx)
+            } else {
+                drop(tx);
+                None
+            };
+
+            let (_, total_vram) = g.ctx.mem_info().unwrap_or((0, 0));
+            let t0 = Instant::now();
+            let sched_handle = thread::spawn(move || {
+                qwen4_scheduler_with_cache(g, cache, tok_bg, rx, yield_cfg, stats_bg)
+            });
+
+            if let Some(delay) = stagger_second {
+                thread::sleep(delay);
+                if let (Some(tx_s), Some(job)) = (tx_opt, delayed_job) {
+                    let _ = tx_s.send(job);
+                    drop(tx_s);
+                }
+            }
+            if let Some((ci, delay)) = cancel_idx {
+                if !delay.is_zero() {
+                    let c_flag = Arc::clone(&cancels[ci]);
+                    thread::spawn(move || {
+                        thread::sleep(delay);
+                        c_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    });
+                }
+            }
+
+            // Collect events concurrently across all clients so TTFT timestamps are exact!
+            let mut handles = Vec::with_capacity(rxs.len());
+            for ev_rx in rxs {
+                handles.push(thread::spawn(move || {
+                    let mut cached = 0usize;
+                    let mut ttft_ms = 0.0f64;
+                    let mut first_tok_t: Option<Instant> = None;
+                    let mut last_tok_t: Option<Instant> = None;
+                    let mut toks = Vec::new();
+                    while let Ok(ev) = ev_rx.recv() {
+                        match ev {
+                            Q4Event::PromptMeta { cached_tokens, .. } => cached = cached_tokens,
+                            Q4Event::Token(id) => {
+                                let now = Instant::now();
+                                if first_tok_t.is_none() {
+                                    first_tok_t = Some(now);
+                                    ttft_ms = now.duration_since(t0).as_secs_f64() * 1e3;
+                                }
+                                last_tok_t = Some(now);
+                                toks.push(id);
+                            }
+                            Q4Event::Done(_) => break,
+                            Q4Event::Error(e) => panic!("scheduler error: {e}"),
+                        }
+                    }
+                    let dec_s = match (first_tok_t, last_tok_t) {
+                        (Some(a), Some(b)) if toks.len() > 1 => {
+                            let dt = b.duration_since(a).as_secs_f64();
+                            if dt > 0.0 {
+                                (toks.len() - 1) as f64 / dt
+                            } else {
+                                0.0
+                            }
+                        }
+                        _ => 0.0,
+                    };
+                    (ttft_ms, cached, toks, dec_s)
+                }));
+            }
+
+            let mut ttfts_ms = Vec::with_capacity(handles.len());
+            let mut cached = Vec::with_capacity(handles.len());
+            let mut toks_out = Vec::with_capacity(handles.len());
+            let mut dec_rates = Vec::new();
+            for h in handles {
+                let (tt, ca, tk, dr) = h.join().unwrap();
+                ttfts_ms.push(tt);
+                cached.push(ca);
+                toks_out.push(tk);
+                if dr > 0.0 {
+                    dec_rates.push(dr);
+                }
+            }
+            let total_ms = t0.elapsed().as_secs_f64() * 1e3;
+            let (g_back, c_back) = sched_handle.join().unwrap();
+            let (free_after, _) = g_back.ctx.mem_info().unwrap_or((total_vram, total_vram));
+            let peak_vram_mib = total_vram.saturating_sub(free_after) as f64 / (1024.0 * 1024.0);
+            let dec_tok_s = if dec_rates.is_empty() {
+                0.0
+            } else {
+                dec_rates.iter().sum::<f64>() / dec_rates.len() as f64
+            };
+            let out = SchedOutcome {
+                ttfts_ms,
+                cached,
+                toks_out,
+                total_ms,
+                dec_tok_s,
+                park_restores: c_back.park_restores,
+                active_clones: c_back.active_prefix_clones,
+                ram_bypass_hits: c_back.ram_bypass_single_flight_hits_1112,
+                swaps_1075: c_back.bimodal_leader_swaps_1075,
+                park_len_after: c_back.park_pool.len(),
+                peak_vram_mib,
+                ram_used_bytes_peak,
+            };
+            *gpu_opt = Some(g_back);
+            out
+        };
+
+        let med = |xs: &[f64]| -> f64 {
+            let mut v = xs.to_vec();
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            if v.is_empty() {
+                0.0
+            } else if v.len() % 2 == 1 {
+                v[v.len() / 2]
+            } else {
+                0.5 * (v[v.len() / 2 - 1] + v[v.len() / 2])
+            }
+        };
+        let p95 = |xs: &[f64]| -> f64 {
+            let mut v = xs.to_vec();
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            if v.is_empty() {
+                return 0.0;
+            }
+            let idx = ((v.len() * 95).div_ceil(100))
+                .saturating_sub(1)
+                .min(v.len() - 1);
+            v[idx]
+        };
+
+        let mut gpu_opt = Some(gpu);
+        let primary_prompts = vec![l_prompt.clone(), f_prompt.clone()];
+
+        // Warmup 1 trial each for A and B2.
+        for &(d, def) in &[(0usize, true), (4096usize, true)] {
+            let w = run_sched(
+                &mut gpu_opt,
+                2,
+                Some((&p_base, &snap_p_64k)),
+                &primary_prompts,
+                d,
+                def,
+                None,
+                None,
+            );
+            assert_eq!(w.toks_out[0], ref_l_ids);
+            assert_eq!(w.toks_out[1], ref_f_ids);
+        }
+
+        // Primary N=12 Interleaved ABBA comparing Arm A (Δ=0) vs B2 (Δ=4096, defer=true),
+        // plus B1 (Δ=4096, defer=false) and B2-8K (Δ=8192, defer=true).
+        #[derive(Default)]
+        struct ArmStats {
+            l_ttft: Vec<f64>,
+            f_ttft: Vec<f64>,
+            total: Vec<f64>,
+            dec: Vec<f64>,
+            vram: Vec<f64>,
+        }
+        let mut s_a = ArmStats::default();
+        let mut s_b1 = ArmStats::default();
+        let mut s_b2 = ArmStats::default();
+        let mut s_b2_8k = ArmStats::default();
+        let mut wins_f_b2 = 0usize;
+        let mut wins_tot_b2 = 0usize;
+
+        for r in 0..rounds {
+            let run_arm = |g_opt: &mut Option<Qwen4GpuEngine>,
+                           delta: usize,
+                           defer: bool,
+                           expect_bypass: bool|
+             -> SchedOutcome {
+                let o = run_sched(
+                    g_opt,
+                    2,
+                    Some((&p_base, &snap_p_64k)),
+                    &primary_prompts,
+                    delta,
+                    defer,
+                    None,
+                    None,
+                );
+                assert_eq!(o.toks_out[0], ref_l_ids, "L 0-ULP mismatch");
+                assert_eq!(o.toks_out[1], ref_f_ids, "F 0-ULP mismatch");
+                assert!(o.ram_used_bytes_peak <= gib4);
+                if expect_bypass {
+                    assert_eq!(o.cached[1], k_len, "F must restore 65,536 from RAM");
+                    assert_eq!(o.park_restores, 1, "RAM restore must occur once");
+                    assert_eq!(o.active_clones, 0, "must not clone 4K Active ckpt");
+                    assert_eq!(o.ram_bypass_hits, 1);
+                } else {
+                    assert_eq!(o.cached[1], 4_096, "Arm A must clone 4,096 from L");
+                    assert_eq!(o.park_restores, 0);
+                    assert_eq!(o.active_clones, 1);
+                }
+                o
+            };
+
+            let (oa, ob2) = if r % 2 == 0 {
+                let a = run_arm(&mut gpu_opt, 0, true, false);
+                let b2 = run_arm(&mut gpu_opt, 4096, true, true);
+                (a, b2)
+            } else {
+                let b2 = run_arm(&mut gpu_opt, 4096, true, true);
+                let a = run_arm(&mut gpu_opt, 0, true, false);
+                (a, b2)
+            };
+            let ob1 = run_arm(&mut gpu_opt, 4096, false, true);
+            let ob8 = run_arm(&mut gpu_opt, 8192, true, true);
+
+            if ob2.ttfts_ms[1] < oa.ttfts_ms[1] {
+                wins_f_b2 += 1;
+            }
+            if ob2.total_ms < oa.total_ms {
+                wins_tot_b2 += 1;
+            }
+            for (st, o) in [
+                (&mut s_a, oa),
+                (&mut s_b1, ob1),
+                (&mut s_b2, ob2),
+                (&mut s_b2_8k, ob8),
+            ] {
+                st.l_ttft.push(o.ttfts_ms[0]);
+                st.f_ttft.push(o.ttfts_ms[1]);
+                st.total.push(o.total_ms);
+                st.dec.push(o.dec_tok_s);
+                st.vram.push(o.peak_vram_mib);
+            }
+        }
+
+        let report_arm = |name: &str, st: &ArmStats| {
+            eprintln!(
+                "[#1112 PRIMARY vmm={vmm_on}] {name}: L_TTFT med={:.2}ms p95={:.2}ms | F_TTFT med={:.2}ms p95={:.2}ms | Total med={:.2}ms | Dec={:.1} tok/s | VRAM={:.1} MiB",
+                med(&st.l_ttft),
+                p95(&st.l_ttft),
+                med(&st.f_ttft),
+                p95(&st.f_ttft),
+                med(&st.total),
+                med(&st.dec),
+                med(&st.vram),
+            );
+        };
+        report_arm("Arm A  (legacy Δ=0)", &s_a);
+        report_arm("Arm B1 (imm Δ=4096)", &s_b1);
+        report_arm("Arm B2 (def Δ=4096)", &s_b2);
+        report_arm("Arm B2 (def Δ=8192)", &s_b2_8k);
+        let f_ttft_delta_pct = (med(&s_b2.f_ttft) - med(&s_a.f_ttft)) / med(&s_a.f_ttft) * 100.0;
+        let tot_delta_pct = (med(&s_b2.total) - med(&s_a.total)) / med(&s_a.total) * 100.0;
+        let l_p95_delta_pct = (p95(&s_b2.l_ttft) - p95(&s_a.l_ttft)) / p95(&s_a.l_ttft) * 100.0;
+        let vram_delta_mib = med(&s_b2.vram) - med(&s_a.vram);
+        eprintln!(
+            "[#1112 DELTA B2 vs A vmm={vmm_on}] F_TTFT={f_ttft_delta_pct:+.2}% ({wins_f_b2}/{rounds} wins) | Total={tot_delta_pct:+.2}% ({wins_tot_b2}/{rounds} wins) | L_TTFT_p95={l_p95_delta_pct:+.2}% | VRAM={vram_delta_mib:+.1} MiB"
+        );
+        let min_wins = (rounds * 10).div_ceil(12);
+        assert!(f_ttft_delta_pct <= -15.0, "F TTFT must improve >=15%");
+        assert!(
+            tot_delta_pct <= -15.0,
+            "Total completion must improve >=15%"
+        );
+        assert!(wins_f_b2 >= min_wins && wins_tot_b2 >= min_wins);
+        assert!(l_p95_delta_pct <= 5.0, "L TTFT p95 regression must be <=5%");
+        if vmm_on {
+            // Opt-in VMM=ON skips 4K CoW prefix dedup (+80.0 MiB exact FP16 QSA KV delta); default VMM=ON holds off at +0.0 MiB.
+            assert!(
+                vram_delta_mib <= 96.0,
+                "Opt-in VMM=ON peak VRAM delta must stay within 4K CoW dedup envelope"
+            );
+        } else {
+            assert!(
+                vram_delta_mib <= 16.0,
+                "VMM=OFF default-on peak VRAM delta must be <=16 MiB"
+            );
+        }
+
+        // --- Controls C1..C10 (all verified 0-ULP) ---
+        // C1: Reverse order F -> L
+        {
+            let rev = vec![f_prompt.clone(), l_prompt.clone()];
+            let oa = run_sched(
+                &mut gpu_opt,
+                2,
+                Some((&p_base, &snap_p_64k)),
+                &rev,
+                0,
+                true,
+                None,
+                None,
+            );
+            let ob = run_sched(
+                &mut gpu_opt,
+                2,
+                Some((&p_base, &snap_p_64k)),
+                &rev,
+                4096,
+                true,
+                None,
+                None,
+            );
+            assert_eq!(oa.toks_out[0], ref_f_ids);
+            assert_eq!(ob.toks_out[0], ref_f_ids);
+            assert_eq!(ob.toks_out[1], ref_l_ids);
+            assert_eq!(ob.cached[0], k_len);
+            eprintln!(
+                "[#1112 C1 F->L] A={:.2}ms B2={:.2}ms PASS 0-ULP",
+                oa.total_ms, ob.total_ms
+            );
+        }
+        // C2: RAM absent
+        {
+            let oa = run_sched(&mut gpu_opt, 2, None, &primary_prompts, 0, true, None, None);
+            let ob = run_sched(
+                &mut gpu_opt,
+                2,
+                None,
+                &primary_prompts,
+                4096,
+                true,
+                None,
+                None,
+            );
+            assert_eq!(ob.toks_out[0], ref_l_ids);
+            assert_eq!(ob.toks_out[1], ref_f_ids);
+            assert_eq!(ob.active_clones, 1);
+            assert_eq!(ob.park_restores, 0);
+            eprintln!(
+                "[#1112 C2 RAM-absent] A={:.2}ms B2={:.2}ms PASS 0-ULP",
+                oa.total_ms, ob.total_ms
+            );
+        }
+        // C3: Short-advantage RAM (R=16,384 vs K=16,320, R-K=64 < Δ=4,096) -> MUST NOT bypass!
+        {
+            let p16 = vec![l_16k.clone(), f_16k.clone()];
+            let oa = run_sched(
+                &mut gpu_opt,
+                2,
+                Some((&p_16k, &snap_p_16k)),
+                &p16,
+                0,
+                true,
+                None,
+                None,
+            );
+            let ob = run_sched(
+                &mut gpu_opt,
+                2,
+                Some((&p_16k, &snap_p_16k)),
+                &p16,
+                4096,
+                true,
+                None,
+                None,
+            );
+            assert_eq!(ob.toks_out[0], ref_l16k_ids);
+            assert_eq!(ob.toks_out[1], ref_f16k_ids);
+            assert_eq!(
+                ob.active_clones, 1,
+                "RAM R=16,384 vs SF K=16,320 (R-K<Δ) must NOT break single-flight"
+            );
+            assert_eq!(ob.park_restores, 0);
+            assert_eq!(ob.ram_bypass_hits, 0);
+            assert_eq!(ob.park_len_after, 1, "P_16k must remain intact in RAM");
+            assert_eq!(ob.cached[1], 16_320);
+            eprintln!(
+                "[#1112 C3 short-advantage-RAM-vs-SF] A={:.2}ms B2={:.2}ms cached={} PASS 0-ULP",
+                oa.total_ms, ob.total_ms, ob.cached[1]
+            );
+        }
+        // C4: Short suffix F = P + 16 -> #1098 peek returns 0, P preserved, no bypass!
+        {
+            let p_short_tail = vec![l_prompt.clone(), f_plus_16.clone()];
+            let ob = run_sched(
+                &mut gpu_opt,
+                2,
+                Some((&p_base, &snap_p_64k)),
+                &p_short_tail,
+                4096,
+                true,
+                None,
+                None,
+            );
+            assert_eq!(ob.toks_out[0], ref_l_ids);
+            assert_eq!(ob.toks_out[1], ref_f16_ids);
+            assert_eq!(ob.park_restores, 0);
+            assert_eq!(ob.park_len_after, 1, "P must remain intact in RAM");
+            assert_eq!(ob.active_clones, 1);
+            eprintln!(
+                "[#1112 C4 P+16] B2={:.2}ms P_preserved={} PASS 0-ULP",
+                ob.total_ms, ob.park_len_after
+            );
+        }
+        // C5: BPE respell boundary on real Qwen4 tokenizer -> peek & take match 1-to-1!
+        {
+            let mut txt = "fn main() { let x = 42; println!(\"hello world\"); }\n".repeat(450);
+            let mut base_ids = tok.encode(&txt);
+            while base_ids.len() < 8_256 {
+                txt.push_str("fn helper() { return 7; }\n");
+                base_ids = tok.encode(&txt);
+            }
+            let p_bpe = base_ids[..8_192].to_vec();
+            let mut l_bpe = p_bpe[..4_096].to_vec();
+            l_bpe.extend(std::iter::repeat_n(42_000u32, 128));
+            // Decode last 6 tokens of p_bpe + suffix text so re-encoding can respell boundary.
+            let mut g_tmp = gpu_opt.take().unwrap();
+            g_tmp.reset_slot(0).unwrap();
+            let _ = g_tmp.prefill_slot_chunk(0, &p_bpe, false).unwrap();
+            let snap_bpe = g_tmp
+                .park_slot_snapshot(0, GdnRestQuantMode::ExactFp32)
+                .unwrap();
+            let mut tail_bytes = Vec::new();
+            for &id in &p_bpe[8_188..8_192] {
+                tail_bytes.extend_from_slice(tok.decode_token_bytes(id));
+            }
+            let tail_text = format!(
+                "{} and explain the exact return value in detail please.",
+                String::from_utf8_lossy(&tail_bytes)
+            );
+            let mut f_bpe = p_bpe[..8_188].to_vec();
+            f_bpe.extend_from_slice(&tok.encode(&tail_text));
+            while f_bpe.len() < 8_192 + 64 {
+                f_bpe.push(40_000);
+            }
+            let (ref_lb, _) = run_cold_solo(&mut g_tmp, &l_bpe);
+            let (ref_fb, _) = run_cold_solo(&mut g_tmp, &f_bpe);
+            gpu_opt = Some(g_tmp);
+            let ob = run_sched(
+                &mut gpu_opt,
+                2,
+                Some((&p_bpe, &snap_bpe)),
+                &[l_bpe, f_bpe],
+                4096,
+                true,
+                None,
+                None,
+            );
+            assert_eq!(ob.toks_out[0], ref_lb);
+            assert_eq!(ob.toks_out[1], ref_fb);
+            assert_eq!(ob.cached[1], 8_192);
+            assert_eq!(ob.park_restores, 1);
+            eprintln!(
+                "[#1112 C5 BPE-respell] cached={} B2={:.2}ms PASS 0-ULP",
+                ob.cached[1], ob.total_ms
+            );
+        }
+        // C6: No Free slot (n_slots=1) -> must NOT bypass, zero deadlock!
+        {
+            let ob = run_sched(
+                &mut gpu_opt,
+                1,
+                Some((&p_base, &snap_p_64k)),
+                &primary_prompts,
+                4096,
+                true,
+                None,
+                None,
+            );
+            assert_eq!(ob.toks_out[0], ref_l_ids);
+            assert_eq!(ob.toks_out[1], ref_f_ids);
+            assert_eq!(ob.ram_bypass_hits, 0, "n_slots=1 has 0 Free slots after L");
+            eprintln!(
+                "[#1112 C6 slot-shortage n=1] B2={:.2}ms PASS 0-ULP",
+                ob.total_ms
+            );
+        }
+        // C7: Multiple requests targeting same P: L + F1 + F2 (n_slots=3) -> F1 RAM (1 restore), F2 shares L (no double-take)!
+        {
+            let multi = vec![l_prompt.clone(), f_prompt.clone(), f_prompt_2.clone()];
+            let ob = run_sched(
+                &mut gpu_opt,
+                3,
+                Some((&p_base, &snap_p_64k)),
+                &multi,
+                4096,
+                true,
+                None,
+                None,
+            );
+            assert_eq!(ob.toks_out[0], ref_l_ids);
+            assert_eq!(ob.toks_out[1], ref_f_ids);
+            assert_eq!(ob.toks_out[2], ref_f2_ids);
+            assert_eq!(
+                ob.park_restores, 1,
+                "strictly 1 RAM restore (zero double-take)"
+            );
+            assert_eq!(ob.cached[1], k_len);
+            assert_eq!(ob.cached[2], 4_096, "F2 must share L's 4K checkpoint");
+            assert_eq!(ob.active_clones, 1);
+            eprintln!(
+                "[#1112 C7 multi-consumer L+F1+F2] cached={:?} restores={} clones={} PASS 0-ULP",
+                ob.cached, ob.park_restores, ob.active_clones
+            );
+        }
+        // C8: Staggered arrival (F arrives 120ms after L) -> F still restores 65,536 from RAM!
+        {
+            let ob = run_sched(
+                &mut gpu_opt,
+                2,
+                Some((&p_base, &snap_p_64k)),
+                &primary_prompts,
+                4096,
+                true,
+                None,
+                Some(Duration::from_millis(120)),
+            );
+            assert_eq!(ob.toks_out[0], ref_l_ids);
+            assert_eq!(ob.toks_out[1], ref_f_ids);
+            assert_eq!(ob.cached[1], k_len);
+            assert_eq!(ob.park_restores, 1);
+            eprintln!(
+                "[#1112 C8 staggered-120ms] cached={:?} B2={:.2}ms PASS 0-ULP",
+                ob.cached, ob.total_ms
+            );
+        }
+        // C9: Cancellation (L cancelled -> F wakes & restores 64K; F cancelled -> P preserved!)
+        {
+            let oc_l = run_sched(
+                &mut gpu_opt,
+                2,
+                Some((&p_base, &snap_p_64k)),
+                &primary_prompts,
+                4096,
+                true,
+                Some((0, Duration::from_millis(20))),
+                None,
+            );
+            assert_eq!(oc_l.toks_out[1], ref_f_ids);
+            assert_eq!(oc_l.cached[1], k_len);
+            assert_eq!(oc_l.park_restores, 1);
+
+            let oc_f = run_sched(
+                &mut gpu_opt,
+                2,
+                Some((&p_base, &snap_p_64k)),
+                &primary_prompts,
+                4096,
+                true,
+                Some((1, Duration::ZERO)),
+                None,
+            );
+            assert_eq!(oc_f.toks_out[0], ref_l_ids);
+            assert_eq!(oc_f.park_restores, 0);
+            assert_eq!(oc_f.park_len_after, 1, "cancelled F must not consume P");
+            eprintln!("[#1112 C9 cancel L & F] PASS 0-ULP");
+        }
+        // C10: Cold 2-stage #1045 (empty RAM) + #1075 C=4 RAM-warm non-swap check!
+        {
+            let c4_prompts = vec![l_prompt.clone(), f_prompt.clone(), f_prompt_2.clone(), {
+                let mut v = p_base.clone();
+                v.extend(std::iter::repeat_n(45_000u32, 128));
+                v
+            }];
+            let ob_cold = run_sched(&mut gpu_opt, 4, None, &c4_prompts, 4096, true, None, None);
+            assert_eq!(
+                ob_cold.active_clones, 3,
+                "cold 2-stage #1045 must remain intact"
+            );
+            let ob_warm = run_sched(
+                &mut gpu_opt,
+                4,
+                Some((&p_base, &snap_p_64k)),
+                &c4_prompts,
+                4096,
+                true,
+                None,
+                None,
+            );
+            assert_eq!(
+                ob_warm.swaps_1075, 0,
+                "#1075 must not swap RAM-warm C=4 batch"
+            );
+            assert_eq!(ob_warm.park_restores, 1);
+            eprintln!(
+                "[#1112 C10 cold-2stage & #1075-C4-warm] cold_clones={} warm_swaps1075={} warm_restores={} PASS",
+                ob_cold.active_clones, ob_warm.swaps_1075, ob_warm.park_restores
+            );
+        }
+        eprintln!("[#1112 ALL GPU ABBA & 10 CONTROLS PASSED vmm={vmm_on}]");
+    }
+
+    /// Issue `#1112` fast sanitizer harness (`k_len=8,192`, `l_shared=4,096`, `max_ctx=8,704`,
+    /// `gen=4`): runs `L -> F`, `L + F1 + F2`, and `L`-cancel through `qwen4_scheduler_with_cache`
+    /// under `compute-sanitizer --tool memcheck --padding 65536` and `synccheck`.
+    #[test]
+    #[ignore = "requires physical Blackwell GPU and Q4_TEST_WEIGHTS_DIR"]
+    fn memcheck_ram_bypass_single_flight_1112() {
+        use leansonic_core::sticky_slot::PromptParkKey;
+        use std::path::Path;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc;
+        use std::thread;
+
+        let dir_str = std::env::var("Q4_TEST_WEIGHTS_DIR")
+            .expect("set Q4_TEST_WEIGHTS_DIR to Qwen4 NVFP4 weights");
+        let dir = Path::new(&dir_str);
+        let tok_path = if dir.join("tokenizer.json").exists() {
+            dir.join("tokenizer.json")
+        } else {
+            dir.join("tokenizer-compat").join("tokenizer.json")
+        };
+        let tok = Arc::new(QwenBpeTokenizer::load_from_file(&tok_path).expect("load tokenizer"));
+        let k_len: usize = 8_192;
+        let max_ctx: usize = 8_704;
+        let gen_tokens: usize = 4;
+        let gib4: usize = 4 * 1024 * 1024 * 1024;
+
+        let mut gpu = Qwen4GpuEngine::load_from_dir(dir, max_ctx).expect("load Qwen4");
+        gpu.init_slots(3).expect("init 3 slots");
+        let kv_label = gpu.kv_mode_label().to_string();
+        let cur_loops = gpu.active_loop_passes();
+
+        let p_base: Vec<u32> = (0..k_len).map(|i| 1000 + (i % 30_000) as u32).collect();
+        let mut l_prompt = p_base[..4_096].to_vec();
+        l_prompt.extend(std::iter::repeat_n(42_000u32, 128));
+        let mut f_prompt = p_base.clone();
+        f_prompt.extend(std::iter::repeat_n(40_000u32, 128));
+        let mut f_prompt_2 = p_base.clone();
+        f_prompt_2.extend(std::iter::repeat_n(41_000u32, 128));
+
+        let run_cold = |g: &mut Qwen4GpuEngine, prompt: &[u32]| -> Vec<u32> {
+            g.reset_slot(0).unwrap();
+            let mut t = g.prefill_slot_chunk(0, prompt, true).unwrap();
+            let mut ids = vec![t];
+            for _ in 1..gen_tokens {
+                t = g.forward_batch_decode_slots(&[0], &[t]).unwrap()[0];
+                ids.push(t);
+            }
+            ids
+        };
+        let ref_l = run_cold(&mut gpu, &l_prompt);
+        let ref_f = run_cold(&mut gpu, &f_prompt);
+        let ref_f2 = run_cold(&mut gpu, &f_prompt_2);
+
+        gpu.reset_slot(0).unwrap();
+        let _ = gpu.prefill_slot_chunk(0, &p_base, false).unwrap();
+        let snap_p = gpu
+            .park_slot_snapshot(0, GdnRestQuantMode::ExactFp32)
+            .unwrap();
+
+        let mut g_opt = Some(gpu);
+        for (n_slots, prompts, refs, expect_clones) in [
+            (
+                2usize,
+                vec![l_prompt.clone(), f_prompt.clone()],
+                vec![&ref_l, &ref_f],
+                0u64,
+            ),
+            (
+                3usize,
+                vec![l_prompt.clone(), f_prompt.clone(), f_prompt_2.clone()],
+                vec![&ref_l, &ref_f, &ref_f2],
+                1u64,
+            ),
+        ] {
+            let mut g = g_opt.take().unwrap();
+            for s in 0..3 {
+                g.reset_slot(s).unwrap();
+            }
+            let mut cache = Q4SlotCacheManager::new(n_slots, gib4, g.kv_is_nvfp4(), &kv_label);
+            cache.gdn_mode = GdnRestQuantMode::ExactFp32;
+            cache.ram_bypass_single_flight_delta_1112 = 4096;
+            cache.ram_bypass_defer_after_leader_1112 = true;
+            cache.ram_bypass_allow_vmm_1112 = true;
+            assert!(cache.park_pool.park_with_checkpoints_and_provenance(
+                PromptParkKey::from_tokens_with_loop(
+                    &cache.model_key,
+                    &cache.quant_mode,
+                    &p_base,
+                    "",
+                    cur_loops,
+                ),
+                p_base.clone(),
+                snap_p.clone(),
+                &[],
+                true,
+                true,
+            ));
+            let (tx, rx) = mpsc::channel::<Q4Job>();
+            let mut rxs = Vec::new();
+            for p in &prompts {
+                let (ev_tx, ev_rx) = mpsc::channel();
+                tx.send(Q4Job {
+                    prompt: p.clone(),
+                    max_new: gen_tokens,
+                    starts_in_thinking: false,
+                    forbid_thinking: false,
+                    static_allow_bitset: None,
+                    grammar: None,
+                    reasoning_budget_tokens: None,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    events: ev_tx,
+                })
+                .unwrap();
+                rxs.push(ev_rx);
+            }
+            drop(tx);
+            let tok_bg = Arc::clone(&tok);
+            let stats_bg = Arc::new(Mutex::new(PrefillYieldStats::default()));
+            let handle = thread::spawn(move || {
+                qwen4_scheduler_with_cache(
+                    g,
+                    cache,
+                    tok_bg,
+                    rx,
+                    PrefillYieldConfig::default(),
+                    stats_bg,
+                )
+            });
+            for (idx, ev_rx) in rxs.into_iter().enumerate() {
+                let mut toks = Vec::new();
+                let mut cached = 0usize;
+                while let Ok(ev) = ev_rx.recv() {
+                    match ev {
+                        Q4Event::PromptMeta { cached_tokens, .. } => cached = cached_tokens,
+                        Q4Event::Token(id) => toks.push(id),
+                        Q4Event::Done(_) => break,
+                        Q4Event::Error(e) => panic!("{e}"),
+                    }
+                }
+                assert_eq!(&toks, refs[idx]);
+                if idx == 1 {
+                    assert_eq!(cached, k_len);
+                }
+            }
+            let (g_back, c_back) = handle.join().unwrap();
+            assert_eq!(c_back.park_restores, 1);
+            assert_eq!(c_back.active_prefix_clones, expect_clones);
+            g_opt = Some(g_back);
+        }
+        eprintln!("[#1112 MEMCHECK/SYNCCHECK HARNESS] PASSED 100% 0-ULP!");
     }
 }

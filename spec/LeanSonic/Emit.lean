@@ -1386,6 +1386,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.RamPreTakeGuard1098.ramPreTakeGuard1098Fns ++
         LeanSonic.Proofs.NvmeUnlinkRetry1106.nvmeUnlinkRetry1106Fns ++
         LeanSonic.Proofs.AutoParkPurityGuard1113.autoParkPurityGuard1113Fns ++
+        LeanSonic.Proofs.RamBypassSingleFlight1112.ramBypassSingleFlight1112Fns ++
         LeanSonic.Proofs.elasticSlotBorrow1056Fns ++
         LeanSonic.Proofs.WeaverTree.weaverTree1056Fns ++
         LeanSonic.Proofs.BevyScheduler.bevyScheduler1056Fns ++
