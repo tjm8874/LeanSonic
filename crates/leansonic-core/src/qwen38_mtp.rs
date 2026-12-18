@@ -35,6 +35,7 @@ use crate::cuda_ffi::{
     check_cu, CUdeviceptr, CUevent, CUfunction, CUmodule, CUstream, CudaContextHandle, DeviceBuf,
     PinnedHostBuf, CU_STREAM_NON_BLOCKING,
 };
+use crate::generated_low_ir as low_ir;
 use crate::qwen38_gpu::{
     Q38_D, Q38_EXP, Q38_HC, Q38_HC_D, Q38_HC_LOW, Q38_MOE_FF, Q38_TOP_K, Q38_VOCAB,
 };
@@ -179,15 +180,15 @@ fn load_hc(
 }
 
 /// Byte layout of one `switch_mlp` slab, supporting `0-ULP` Z24 (`1,425 MiB`) or BF16 (`1,500 MiB`).
-const SW_W: usize = Q38_EXP * Q38_MOE_FF * Q38_D / 2; // 400 MiB
-const SW_SB: usize = SW_W / 8; // 50 MiB
-const SW_PROJ: usize = SW_W + 2 * SW_SB;
-const SW_LAYER: usize = 3 * SW_PROJ;
-const SW_GROUPS: usize = 26_214_400;
-const SW_Z24_LO: usize = SW_GROUPS * 2; // 50 MiB
-const SW_Z24_HI: usize = SW_GROUPS; // 25 MiB
-const SW_Z24_PROJ: usize = SW_W + SW_Z24_LO + SW_Z24_HI; // 475 MiB
-const SW_Z24_LAYER: usize = 3 * SW_Z24_PROJ; // 1,425 MiB
+const SW_W: usize = crate::generated_spec::Q38_SW_W_BYTES_SSOT; // 400 MiB
+const SW_SB: usize = crate::generated_spec::Q38_SW_SB_BYTES_SSOT; // 50 MiB
+const SW_PROJ: usize = crate::generated_spec::Q38_SW_PROJ_BYTES_SSOT;
+const SW_LAYER: usize = crate::generated_spec::Q38_SW_LAYER_BYTES_SSOT;
+const SW_GROUPS: usize = crate::generated_spec::Q38_SW_GROUPS_PER_PROJ_SSOT;
+const SW_Z24_LO: usize = crate::generated_spec::Q38_SW_Z24_LO_BYTES_SSOT; // 50 MiB
+const SW_Z24_HI: usize = crate::generated_spec::Q38_SW_Z24_HI_BYTES_SSOT; // 25 MiB
+const SW_Z24_PROJ: usize = crate::generated_spec::Q38_SW_Z24_PROJ_BYTES_SSOT; // 475 MiB
+const SW_Z24_LAYER: usize = crate::generated_spec::Q38_SW_Z24_LAYER_BYTES_SSOT; // 1,425 MiB
 
 enum Slab {
     Vram(DeviceBuf),
@@ -250,7 +251,7 @@ struct MtpQsaFast {
     attn_reduce: CUfunction,
 }
 
-const MTP_QSA_SPLITS: usize = 66;
+const MTP_QSA_SPLITS: usize = crate::generated_spec::Q38_MTP_QSA_SPLITS_SSOT;
 
 struct MtpQsaScratch {
     sel_blocks: DeviceBuf,
@@ -261,11 +262,13 @@ struct MtpQsaScratch {
 
 impl MtpQsaScratch {
     fn alloc(ctx: &Arc<CudaContextHandle>) -> Result<Self, String> {
+        let ml_bytes = low_ir::q38_mtp_qsa_part_ml_bytes_1117_ir() as usize;
+        let o_bytes = low_ir::q38_mtp_qsa_part_o_bytes_1117_ir() as usize;
         Ok(Self {
             sel_blocks: DeviceBuf::alloc_zeroed(ctx, 512 * 4)?,
-            part_m: DeviceBuf::alloc_zeroed(ctx, 24 * MTP_QSA_SPLITS * 4)?,
-            part_l: DeviceBuf::alloc_zeroed(ctx, 24 * MTP_QSA_SPLITS * 4)?,
-            part_o: DeviceBuf::alloc_zeroed(ctx, 24 * MTP_QSA_SPLITS * 256 * 4)?,
+            part_m: DeviceBuf::alloc_zeroed(ctx, ml_bytes)?,
+            part_l: DeviceBuf::alloc_zeroed(ctx, ml_bytes)?,
+            part_o: DeviceBuf::alloc_zeroed(ctx, o_bytes)?,
         })
     }
 }
@@ -295,12 +298,13 @@ fn env_usize(name: &str, default: usize) -> usize {
 }
 
 /// Default VRAM for the drafter's hot-expert cache when its MoE is pinned.
-const DEFAULT_EXPERT_CACHE_MIB: usize = 128;
+const DEFAULT_EXPERT_CACHE_MIB: usize =
+    crate::generated_spec::Q38_MTP_DEFAULT_EXPERT_CACHE_MIB_SSOT;
 
 /// One expert's record in the drafter's pinned MoE slab (`[w | lo | hi]` of one projection).
-const MTP_EXPERT_RECORD: usize = (SW_W + SW_Z24_LO + SW_Z24_HI) / Q38_EXP; // 972,800 B
+const MTP_EXPERT_RECORD: usize = crate::generated_spec::Q38_MTP_EXPERT_RECORD_SSOT; // 972,800 B
 /// Pointer table of one projection (`512` record addresses).
-const MTP_TABLE_BYTES: usize = Q38_EXP * 8;
+const MTP_TABLE_BYTES: usize = crate::generated_spec::Q38_MTP_TABLE_BYTES_SSOT;
 
 /// VRAM cache of the drafter's most used MoE experts (#306) when its Z24 slab lives in pinned
 /// host memory: the MoE kernels read experts through a pointer table (record mode), whose
@@ -339,14 +343,17 @@ impl ExpertCache {
         pinned: &PinnedHostBuf,
         n_slots: usize,
     ) -> Result<Self, String> {
-        let slots = DeviceBuf::alloc_uninit(ctx, (3 * n_slots * MTP_EXPERT_RECORD).max(16))?;
+        let slots = DeviceBuf::alloc_uninit(
+            ctx,
+            low_ir::q38_mtp_expert_slots_alloc_bytes_1117_ir(n_slots as u64) as usize,
+        )?;
         let host_table: Vec<u64> = (0..3 * Q38_EXP)
             .map(|i| pinned.dev_ptr + (i * MTP_EXPERT_RECORD) as u64)
             .collect();
         let bytes: Vec<u8> = host_table.iter().flat_map(|a| a.to_ne_bytes()).collect();
         let mut copy_stream: CUstream = core::ptr::null_mut();
         let mut copied: CUevent = core::ptr::null_mut();
-        if n_slots > 0 {
+        if low_ir::q38_mtp_has_slots_1117_ir(n_slots as u64) {
             unsafe {
                 check_cu(
                     (ctx.api.cuStreamCreate)(&mut copy_stream, CU_STREAM_NON_BLOCKING),
@@ -376,7 +383,10 @@ impl ExpertCache {
             copy_stream,
             copied,
             pending: false,
-            admit_after: env_usize("LEANSONIC_Q38_MTP_CACHE_SEEN", 1).clamp(1, 255) as u8,
+            admit_after: low_ir::q38_mtp_admit_after_clamp_1117_ir(env_usize(
+                "LEANSONIC_Q38_MTP_CACHE_SEEN",
+                1,
+            ) as u64) as u8,
             admit_per_step: env_usize("LEANSONIC_Q38_MTP_CACHE_ADMIT", 2),
         })
     }
@@ -388,7 +398,10 @@ impl ExpertCache {
         self.clock += 1;
         let mut admitted = 0;
         for &e in ids {
-            let Some(e) = usize::try_from(e).ok().filter(|&e| e < Q38_EXP) else {
+            let Some(e) = usize::try_from(e)
+                .ok()
+                .filter(|&e| low_ir::q38_mtp_expert_id_valid_1117_ir(e as u64))
+            else {
                 continue;
             };
             self.lookups += 1;
@@ -398,10 +411,13 @@ impl ExpertCache {
                 continue;
             }
             self.seen[e] = self.seen[e].saturating_add(1);
-            if self.n_slots == 0
-                || self.seen[e] < self.admit_after
-                || admitted >= self.admit_per_step
-            {
+            if !low_ir::q38_mtp_expert_can_admit_1117_ir(
+                self.n_slots as u64,
+                self.seen[e] as u64,
+                self.admit_after as u64,
+                admitted as u64,
+                self.admit_per_step as u64,
+            ) {
                 continue;
             }
             // Least recently used slot (empty slots have `last_use == 0`).
@@ -462,7 +478,7 @@ impl ExpertCache {
     /// Publishes expert `e`'s three table entries (synchronous: no MoE kernel is in flight).
     fn write_table(&self, ctx: &CudaContextHandle, e: usize) -> Result<(), String> {
         for p in 0..3 {
-            let i = p * Q38_EXP + e;
+            let i = low_ir::q38_mtp_expert_table_idx_1117_ir(p as u64, e as u64) as usize;
             unsafe {
                 check_cu(
                     (ctx.api.cuMemcpyHtoD_v2)(
@@ -501,10 +517,16 @@ impl CompactHead {
     /// `ranked`: base rows (most frequent first); context tokens are added on top, up to `cap`.
     fn new(ctx: &Arc<CudaContextHandle>, ranked: &[u32], cap: usize) -> Result<Self, String> {
         let mut base_ids: Vec<i32> = Vec::with_capacity(ranked.len().min(cap));
-        let mut seen = vec![0u64; Q38_VOCAB.div_ceil(64)];
+        let mut seen = vec![0u64; low_ir::q38_mtp_compact_bitset_words_1117_ir() as usize];
         for &t in ranked {
             let t = t as usize;
-            if base_ids.len() >= cap || t >= Q38_VOCAB || seen[t / 64] & (1 << (t % 64)) != 0 {
+            let already = t < Q38_VOCAB && (seen[t / 64] & (1 << (t % 64)) != 0);
+            if !low_ir::q38_mtp_compact_base_add_ok_1117_ir(
+                base_ids.len() as u64,
+                cap as u64,
+                t as u64,
+                already,
+            ) {
                 continue;
             }
             seen[t / 64] |= 1 << (t % 64);
@@ -539,7 +561,12 @@ impl CompactHead {
 
     fn note(&mut self, tok: u32) {
         let t = tok as usize;
-        if t >= Q38_VOCAB || self.n + self.pending.len() >= self.cap {
+        if !low_ir::q38_mtp_compact_can_note_1117_ir(
+            t as u64,
+            self.n as u64,
+            self.pending.len() as u64,
+            self.cap as u64,
+        ) {
             return;
         }
         let (w, b) = (t / 64, 1u64 << (t % 64));
@@ -565,7 +592,7 @@ impl CompactHead {
                 (ctx.api.cuMemcpyHtoDAsync_v2)(
                     self.ids.ptr + (self.n * 4) as u64,
                     self.pending.as_ptr().cast(),
-                    self.pending.len() * 4,
+                    low_ir::q38_mtp_compact_flush_bytes_1117_ir(self.pending.len() as u64) as usize,
                     s,
                 ),
                 "HtoD(compact vocab rows)",
@@ -579,16 +606,16 @@ impl CompactHead {
 
 /// Base rows of the compact draft vocabulary (`0`: full head by default; see the README for why
 /// `--spec auto` keeps it off), and room for context tokens on top.
-const DEFAULT_COMPACT_BASE: usize = 0;
+const DEFAULT_COMPACT_BASE: usize = crate::generated_spec::Q38_MTP_DEFAULT_COMPACT_BASE_SSOT;
 /// Built-in draft ranking (#306 Step 2b): the 32,768 ids with the highest target softmax mass
 /// over the prompts in `data/qwen38_draft_vocab_prompts.txt` (`mtp_vocab_profile` test),
 /// little-endian `u32`, most probable first. It only picks which rows the drafter scores;
 /// acceptance stays target-greedy.
 pub(crate) static DRAFT_VOCAB_RANKING: &[u8] = include_bytes!("../data/qwen38_draft_vocab_32k.bin");
-const COMPACT_EXTRA: usize = 32_768;
+const COMPACT_EXTRA: usize = crate::generated_spec::Q38_MTP_COMPACT_EXTRA_SSOT;
 
 /// Rows per batched MTP KV warm-up launch.
-const MTP_WARM_ROWS: usize = 64;
+const MTP_WARM_ROWS: usize = crate::generated_spec::Q38_MTP_WARM_ROWS_SSOT;
 
 /// Scratch of the batched warm-up, `MTP_WARM_ROWS` rows (allocated on first use).
 struct RowScratch {
@@ -616,11 +643,16 @@ struct RowScratch {
 }
 
 impl RowScratch {
-    const TOK_PINNED_CAP: usize = 16_384;
-    const POS_PINNED_CAP: usize = 1_024;
+    const TOK_PINNED_CAP: usize = crate::generated_spec::Q38_MTP_TOK_PINNED_CAP_SSOT;
+    const POS_PINNED_CAP: usize = crate::generated_spec::Q38_MTP_POS_PINNED_CAP_SSOT;
 
     fn alloc_rows(ctx: &Arc<CudaContextHandle>, cap_rows: usize) -> Result<Self, String> {
-        let u = |floats: usize| DeviceBuf::alloc_uninit(ctx, cap_rows * floats * 4);
+        let u = |floats: usize| {
+            DeviceBuf::alloc_uninit(
+                ctx,
+                low_ir::q38_mtp_rows_f32_bytes_1117_ir(cap_rows as u64, floats as u64) as usize,
+            )
+        };
         Ok(Self {
             cap_rows,
             tok: u(1)?,
@@ -649,12 +681,10 @@ impl RowScratch {
     fn alloc(ctx: &Arc<CudaContextHandle>) -> Result<Self, String> {
         let mut last_err = String::new();
         let free_gib = ctx.mem_info().map_or(0, |(f, _)| f >> 30);
-        let caps: &[usize] = if free_gib >= 6 {
-            &[1024, 512, 256, 128, MTP_WARM_ROWS, 32, 16, 8]
-        } else if free_gib >= 3 {
-            &[256, 128, MTP_WARM_ROWS, 32, 16, 8]
-        } else {
-            &[MTP_WARM_ROWS, 32, 16, 8]
+        let caps: &[usize] = match low_ir::q38_mtp_warm_tier_1117_ir(free_gib as u64) {
+            0 => &[1024, 512, 256, 128, MTP_WARM_ROWS, 32, 16, 8],
+            1 => &[256, 128, MTP_WARM_ROWS, 32, 16, 8],
+            _ => &[MTP_WARM_ROWS, 32, 16, 8],
         };
         for &cap in caps {
             match Self::alloc_rows(ctx, cap) {
@@ -1243,10 +1273,12 @@ impl Qwen38MtpDrafter {
         }
         // Reserve `640 MiB` for wide prefill workspace (~475 MiB) + batched MTP warm-up
         // (`RowScratch(64)`, 20 MiB) + `verify checkpoints (K=8)` (80 MiB) + headroom.
-        const SPEC_VERIFY_RESERVE_BYTES: usize = 640 << 20;
+        const SPEC_VERIFY_RESERVE_BYTES: usize =
+            crate::generated_spec::Q38_MTP_SPEC_VERIFY_RESERVE_BYTES_SSOT;
+        let _ = SPEC_VERIFY_RESERVE_BYTES;
         let free_vram = self.ctx.mem_info().map_or(bytes, |(f, _)| f);
-        let budget = bytes.min(free_vram.saturating_sub(SPEC_VERIFY_RESERVE_BYTES));
-        let slots = (budget / (3 * MTP_EXPERT_RECORD)).min(Q38_EXP);
+        let slots =
+            low_ir::q38_mtp_expert_cache_slots_1117_ir(bytes as u64, free_vram as u64) as usize;
         self.ctx.sync_compute()?;
         self.expert_cache = Some(ExpertCache::new(&self.ctx, b, slots)?);
         Ok(())
@@ -1298,8 +1330,13 @@ impl Qwen38MtpDrafter {
             b.pos_pinned_off = 0;
         }
         if prev_pos > 0 {
-            let clear_rows = (prev_pos + 16).min(self.kv_cap);
-            let clear_blocks = (clear_rows / 4 + 4).min(self.idx_block_k.byte_len / (128 * 4));
+            let clear_rows =
+                low_ir::q38_mtp_reset_clear_rows_1117_ir(prev_pos as u64, self.kv_cap as u64)
+                    as usize;
+            let clear_blocks = low_ir::q38_mtp_reset_clear_blocks_1117_ir(
+                clear_rows as u64,
+                (self.idx_block_k.byte_len / (128 * 4)) as u64,
+            ) as usize;
             unsafe {
                 let _ = (self.ctx.api.cuMemsetD8_v2)(self.idx_raw_k.ptr, 0, clear_rows * 128 * 4);
                 let _ =
@@ -1310,17 +1347,23 @@ impl Qwen38MtpDrafter {
     }
 
     pub fn ensure_kv_capacity(&mut self, needed: usize) -> Result<(), String> {
-        if needed > self.max_ctx {
+        let cap_status = low_ir::q38_mtp_kv_cap_status_1117_ir(
+            needed as u64,
+            self.kv_cap as u64,
+            self.max_ctx as u64,
+        );
+        if cap_status == 0 {
             return Err(format!(
                 "MTP drafter requested {needed} tokens, exceeding max_ctx {}",
                 self.max_ctx
             ));
         }
-        if needed <= self.kv_cap {
+        if cap_status == 1 {
             return Ok(());
         }
-        let new_cap = ((needed + 2_048).next_multiple_of(4_096)).min(self.max_ctx);
-        let new_blocks = new_cap / 4 + 16;
+        let new_cap =
+            low_ir::q38_mtp_kv_new_cap_1117_ir(needed as u64, self.max_ctx as u64) as usize;
+        let new_blocks = low_ir::q38_mtp_kv_new_blocks_1117_ir(new_cap as u64) as usize;
         self.ctx.bind_current()?;
         self.ctx.sync_compute()?;
         let s = self.ctx.compute_stream;
@@ -1364,8 +1407,10 @@ impl Qwen38MtpDrafter {
         extra: usize,
     ) -> Result<(), String> {
         self.compact = None;
-        if base > 0 && self.fns.compact.is_some() {
-            let base = base.min(ranked.len());
+        if low_ir::q38_mtp_compact_enable_ok_1117_ir(base as u64, self.fns.compact.is_some()) {
+            let base =
+                low_ir::q38_mtp_compact_base_clamped_1117_ir(base as u64, ranked.len() as u64)
+                    as usize;
             self.compact = Some(CompactHead::new(&self.ctx, &ranked[..base], base + extra)?);
         }
         Ok(())
@@ -1401,7 +1446,10 @@ impl Qwen38MtpDrafter {
                 .map(u32::from_le_bytes)
                 .collect(),
         };
-        if ranked.iter().any(|&t| t as usize >= Q38_VOCAB) {
+        if ranked
+            .iter()
+            .any(|&t| !low_ir::q38_mtp_tok_in_vocab_1117_ir(t as u64))
+        {
             return Err("draft vocabulary ranking has an out-of-range id".into());
         }
         self.set_compact_vocab(&ranked, base, COMPACT_EXTRA)
@@ -1409,12 +1457,14 @@ impl Qwen38MtpDrafter {
 
     /// Rows of the compact draft vocabulary (`None`: full head).
     pub fn compact_vocab_rows(&self) -> Option<usize> {
-        self.compact.as_ref().map(|c| c.n + c.pending.len())
+        self.compact.as_ref().map(|c| {
+            low_ir::q38_mtp_compact_total_rows_1117_ir(c.n as u64, c.pending.len() as u64) as usize
+        })
     }
 
     /// Rewinds to `pos` (`<= position()`): later KV rows are simply rewritten.
     pub fn rewind(&mut self, pos: usize) {
-        self.pos = self.pos.min(pos);
+        self.pos = low_ir::q38_mtp_rewind_pos_1117_ir(self.pos as u64, pos as u64) as usize;
     }
 
     fn launch(
@@ -1456,34 +1506,32 @@ impl Qwen38MtpDrafter {
     ) -> Result<(), String> {
         let (mut w, mut sc, mut bi, mut px, mut py) = (m.w, m.sc, m.bi, x, y);
         let (mut rows, mut cols, mut md) = (m.rows, m.cols, mode);
-        let grid = ((m.rows as u32).div_ceil(8), 1);
-        if m.cols == Q38_D as i32 {
-            self.launch(
+        let grid = (low_ir::q38_mtp_q4_grid_x_1117_ir(m.rows as u64) as u32, 1);
+        match low_ir::q38_mtp_q4_dispatch_kind_1117_ir(m.cols as u64) {
+            0 => self.launch(
                 s,
                 self.fns.q4_2560,
                 grid,
                 256,
                 &mut kargs![w, sc, bi, px, py, rows, md],
                 "q38_q4_gemv_2560",
-            )
-        } else if m.cols == Q38_HC_D as i32 {
-            self.launch(
+            ),
+            1 => self.launch(
                 s,
                 self.fns.q4_10k,
                 grid,
                 256,
                 &mut kargs![w, sc, bi, px, py, rows, md],
                 "q38_q4_gemv_10k",
-            )
-        } else {
-            self.launch(
+            ),
+            _ => self.launch(
                 s,
                 self.fns.q4,
                 grid,
                 256,
                 &mut kargs![w, sc, bi, px, py, rows, cols, md],
                 "q38_q4_gemv",
-            )
+            ),
         }
     }
 
@@ -1504,7 +1552,7 @@ impl Qwen38MtpDrafter {
             (0u64, 0u64, 0u64, 0i32)
         };
         let (mut low, mut inj4) = (self.d_hc_low.ptr, self.d_hc_inj4.ptr);
-        let grid_di = if has_inj == 1 { 81u32 } else { 80u32 };
+        let grid_di = low_ir::q38_mtp_hc_pre_grid_di_1117_ir(has_inj == 1) as u32;
         self.launch(
             s,
             self.fns.hc_down_inj_10k,
@@ -1556,7 +1604,7 @@ impl Qwen38MtpDrafter {
     pub fn release_warm_scratch(&mut self) -> Result<(), String> {
         use crate::qwen38_gpu::Q38_MAX_VERIFY_BATCH;
         if let Some(cur) = &self.rows_scratch {
-            if cur.cap_rows > Q38_MAX_VERIFY_BATCH {
+            if low_ir::q38_mtp_warm_should_shrink_1117_ir(cur.cap_rows as u64) {
                 self.ctx.sync_compute()?;
                 self.rows_scratch = None;
                 self.rows_scratch = RowScratch::alloc_rows(&self.ctx, Q38_MAX_VERIFY_BATCH).ok();
@@ -1575,10 +1623,10 @@ impl Qwen38MtpDrafter {
     /// Pre-allocate batched warm-up scratch (`<= 19.5 MiB`) before wide prefill workspace
     /// allocation so `step_kv_only_rows` never falls back to token-by-token serial warm-up.
     pub fn reserve_warm_scratch(&mut self) {
-        let needs_wide = self
-            .rows_scratch
-            .as_ref()
-            .is_none_or(|s| s.cap_rows < MTP_WARM_ROWS);
+        let needs_wide = low_ir::q38_mtp_warm_needs_wide_1117_ir(
+            self.rows_scratch.is_some(),
+            self.rows_scratch.as_ref().map_or(0, |s| s.cap_rows as u64),
+        );
         if needs_wide && self.fns.rows.is_some() {
             let _ = self.ctx.sync_compute();
             self.rows_scratch = None;
@@ -1623,11 +1671,14 @@ impl Qwen38MtpDrafter {
             }
             Ok(())
         };
-        let Some(f) = self
-            .fns
-            .rows
-            .filter(|_| (embed.bi != 0 || self.fns.embed_q8.is_some()) && !toks.is_empty())
-        else {
+        let Some(f) = self.fns.rows.filter(|_| {
+            low_ir::q38_mtp_warm_rows_eligible_1117_ir(
+                true,
+                embed.bi,
+                self.fns.embed_q8.is_some(),
+                toks.len() as u64,
+            )
+        }) else {
             if self.pos == 0 && std::env::var("LEANSONIC_Q38_SPEC_DEBUG").as_deref() == Ok("1") {
                 eprintln!(
                     "[spec] mtp warm fallback: rows_fns={} embed_bi={} embed_q8={}",
@@ -1674,7 +1725,13 @@ impl Qwen38MtpDrafter {
         let pos = self.pos as i32;
         {
             let b = self.rows_scratch.as_mut().expect("warm-up scratch");
-            if b.tok_pinned_off + n > b.tok_pinned_cap || b.pos_pinned_off + 1 > b.pos_pinned_cap {
+            if low_ir::q38_mtp_pinned_needs_wrap_1117_ir(
+                b.tok_pinned_off as u64,
+                n as u64,
+                b.tok_pinned_cap as u64,
+                b.pos_pinned_off as u64,
+                b.pos_pinned_cap as u64,
+            ) {
                 self.ctx.sync_compute()?;
                 b.tok_pinned_off = 0;
                 b.pos_pinned_off = 0;
@@ -2280,7 +2337,10 @@ impl Qwen38MtpDrafter {
                 let draft = self.finish_draft(true)?;
                 // An unsure compact draft may belong outside the compact vocabulary: redo the
                 // head over the full vocabulary (same position).
-                if self.last_conf.is_nan() || self.last_conf >= fallback {
+                if low_ir::q38_mtp_compact_accept_draft_1117_ir(
+                    self.last_conf.is_nan(),
+                    self.last_conf >= fallback,
+                ) {
                     return Ok(draft);
                 }
                 // `step_impl` re-uploads `d_pos` every step, so only the host position rewinds.
@@ -2347,7 +2407,11 @@ impl Qwen38MtpDrafter {
             f32::NAN
         };
         self.pos += 1;
-        if self.expert_cache.as_ref().is_some_and(|c| c.n_slots > 0) {
+        if self
+            .expert_cache
+            .as_ref()
+            .is_some_and(|c| low_ir::q38_mtp_has_slots_1117_ir(c.n_slots as u64))
+        {
             let mut ids = [0i32; Q38_TOP_K];
             unsafe {
                 check_cu(
@@ -2399,7 +2463,8 @@ pub struct SpecStats {
 
 impl SpecStats {
     pub(crate) fn record_verify(&mut self, b: usize, ms: f64) {
-        let e = &mut self.verify_by_width[b.clamp(1, 8) - 1];
+        let e =
+            &mut self.verify_by_width[low_ir::q38_mtp_verify_bucket_idx_1117_ir(b as u64) as usize];
         e.0 += 1;
         e.1 += ms;
     }
@@ -2409,7 +2474,7 @@ impl SpecStats {
         self.verify_by_width
             .iter()
             .enumerate()
-            .filter(|(_, e)| e.0 > 0)
+            .filter(|(_, e)| low_ir::q38_mtp_verify_bucket_active_1117_ir(e.0 as u64))
             .map(|(i, e)| format!("{}:{}@{:.1}", i + 1, e.0, e.1 / e.0 as f64))
             .collect::<Vec<_>>()
             .join(" ")
@@ -2451,11 +2516,15 @@ pub fn spec_reserve_verify(
     adaptive: bool,
 ) -> Result<usize, String> {
     // `VerifyCkptSlab` keeps 16 MiB free per slab; keep >= 32 MiB headroom overall.
-    const MARGIN: usize = 32 << 20;
-    let k_max = k_max.clamp(1, crate::qwen38_gpu::Q38_MAX_VERIFY_BATCH - 1);
+    const MARGIN: usize = crate::generated_spec::Q38_MTP_SPEC_RESERVE_MARGIN_SSOT;
+    let k_max = low_ir::q38_mtp_spec_clamp_k_1117_ir(k_max as u64) as usize;
     // `LEANSONIC_Q38_SPEC_RESERVE=any`: keep `k_max` even when its rows only fit in host memory.
     let adaptive = adaptive && std::env::var("LEANSONIC_Q38_SPEC_RESERVE").as_deref() != Ok("any");
-    if eng.reserved_verify_rows() >= k_max && eng.verify_rows_in_vram() {
+    if low_ir::q38_mtp_reserve_already_ok_1117_ir(
+        eng.reserved_verify_rows() as u64,
+        k_max as u64,
+        eng.verify_rows_in_vram(),
+    ) {
         return Ok(k_max);
     }
     let debug = std::env::var("LEANSONIC_Q38_SPEC_DEBUG").as_deref() == Ok("1");
@@ -2475,10 +2544,21 @@ pub fn spec_reserve_verify(
         depths.extend([8, 3, 2, 1].into_iter().filter(|&k| k < k_max));
     }
     for &k in &depths {
-        if free(eng) < k * row + MARGIN {
+        if !low_ir::q38_mtp_reserve_fits_vram_1117_ir(
+            free(eng) as u64,
+            k as u64,
+            row as u64,
+            MARGIN as u64,
+        ) {
             eng.release_prefill_workspace()?;
         }
-        if free(eng) >= k * row + MARGIN && eng.reserve_verify_rows(k)? {
+        if low_ir::q38_mtp_reserve_fits_vram_1117_ir(
+            free(eng) as u64,
+            k as u64,
+            row as u64,
+            MARGIN as u64,
+        ) && eng.reserve_verify_rows(k)?
+        {
             if debug {
                 eprintln!(
                     "[spec] verify checkpoints for K={k} in VRAM ({} MiB free after)",
@@ -2490,7 +2570,7 @@ pub fn spec_reserve_verify(
         eng.release_verify_rows()?;
     }
     // Nothing fits in VRAM: mapped host memory (as before #306), one row for `auto`.
-    let k = if adaptive { 1 } else { k_max };
+    let k = low_ir::q38_mtp_reserve_fallback_k_1117_ir(adaptive, k_max as u64) as usize;
     eng.reserve_verify_rows(k)?;
     if debug {
         eprintln!("[spec] verify checkpoints for K={k} in host-mapped memory");
@@ -2565,7 +2645,7 @@ pub fn spec_prefill_prompt_with_early_token(
         // Rows whose next prompt token is known only write the drafter's KV (batched, #306);
         // the prompt's last row also drafts the first token.
         let start = c * width;
-        let kv_rows = chunk.len() - usize::from(is_last);
+        let kv_rows = low_ir::q38_mtp_prefill_kv_rows_1117_ir(chunk.len() as u64, is_last) as usize;
         if kv_rows > 0 {
             let next = &prompt[start + 1..start + 1 + kv_rows];
             if serial_warm {
@@ -2606,7 +2686,7 @@ pub fn spec_decode_tokens(
     mut on_token: impl FnMut(u32),
 ) -> Result<Vec<u32>, String> {
     use crate::qwen38_gpu::Q38_MAX_VERIFY_BATCH;
-    if !(1..Q38_MAX_VERIFY_BATCH).contains(&k) {
+    if !low_ir::q38_mtp_spec_k_valid_1117_ir(k as u64) {
         return Err(format!("spec k must be 1..={}", Q38_MAX_VERIFY_BATCH - 1));
     }
     if !eng.supports_batched_verify() {
@@ -2686,10 +2766,12 @@ pub fn spec_decode_tokens(
             break;
         }
         mtp.rewind(q0);
-        if a >= 2 {
-            mtp.step_kv_only_rows_with_engine(eng, row(eng, 0)?, &seq[1..=a], embed, lm_head)?;
-        } else if a == 1 {
-            mtp.step_kv_only(row(eng, 0)?, seq[1], embed, lm_head)?;
+        match low_ir::q38_mtp_extend_mode_1117_ir(a as u64) {
+            2 => {
+                mtp.step_kv_only_rows_with_engine(eng, row(eng, 0)?, &seq[1..=a], embed, lm_head)?
+            }
+            1 => mtp.step_kv_only(row(eng, 0)?, seq[1], embed, lm_head)?,
+            _ => {}
         }
         draft = mtp.step(row(eng, a)?, next, embed, lm_head)?;
         stats.extend_ms += t_extend.elapsed().as_secs_f64() * 1e3;
@@ -2724,7 +2806,7 @@ pub fn spec_decode_tokens_auto(
 ) -> Result<Vec<u32>, String> {
     use crate::qwen38_gpu::Q38_MAX_VERIFY_BATCH;
     use crate::qwen38_suffix_drafter::{suffix_tier, CycleDrafts, DraftPolicy, SuffixDrafter};
-    if !(1..Q38_MAX_VERIFY_BATCH).contains(&k_max) {
+    if !low_ir::q38_mtp_spec_k_valid_1117_ir(k_max as u64) {
         return Err(format!("spec k must be 1..={}", Q38_MAX_VERIFY_BATCH - 1));
     }
     if !eng.supports_batched_verify() {
@@ -2741,9 +2823,9 @@ pub fn spec_decode_tokens_auto(
     let mut policy = DraftPolicy::new(k_max);
     // Every verify stays within the checkpoint rows `spec_reserve_verify` placed (growing them
     // later re-allocates all rows, possibly into host memory), so `k_max` caps copied drafts too.
-    let window = k_max
-        .max(eng.reserved_verify_rows())
-        .min(Q38_MAX_VERIFY_BATCH - 1);
+    let window =
+        low_ir::q38_mtp_spec_window_1117_ir(k_max as u64, eng.reserved_verify_rows() as u64)
+            as usize;
     let mut cur = first_tok;
     // The drafter's first draft for `cur` and its confidence (`None`: the next cycle is a pure
     // suffix copy, so the drafter only wrote its KV row).
@@ -2971,7 +3053,7 @@ pub fn spec_decode_tokens_sampled(
         counter_uniform_f64, leviathan_verify_step, sample_from_sparse, truncated_distribution,
     };
 
-    if !(1..Q38_MAX_VERIFY_BATCH).contains(&k_max) {
+    if !low_ir::q38_mtp_spec_k_valid_1117_ir(k_max as u64) {
         return Err(format!("spec k must be 1..={}", Q38_MAX_VERIFY_BATCH - 1));
     }
     if !eng.supports_batched_verify() {
@@ -2985,9 +3067,9 @@ pub fn spec_decode_tokens_sampled(
             .ok_or_else(|| "speculative decode needs the batched verify path (Z24)".to_string())
     };
     let mut policy = DraftPolicy::new(k_max);
-    let window = k_max
-        .max(eng.reserved_verify_rows())
-        .min(Q38_MAX_VERIFY_BATCH - 1);
+    let window =
+        low_ir::q38_mtp_spec_window_1117_ir(k_max as u64, eng.reserved_verify_rows() as u64)
+            as usize;
     let mut cur = first_tok;
     let mut out = Vec::with_capacity(max_new_tokens + Q38_MAX_VERIFY_BATCH);
     let mut seq = Vec::with_capacity(Q38_MAX_VERIFY_BATCH);
@@ -3112,10 +3194,12 @@ pub fn spec_decode_tokens_sampled(
             break;
         }
         mtp.rewind(q0);
-        if a >= 2 {
-            mtp.step_kv_only_rows_with_engine(eng, row(eng, 0)?, &seq[1..=a], embed, lm_head)?;
-        } else if a == 1 {
-            mtp.step_kv_only(row(eng, 0)?, seq[1], embed, lm_head)?;
+        match low_ir::q38_mtp_extend_mode_1117_ir(a as u64) {
+            2 => {
+                mtp.step_kv_only_rows_with_engine(eng, row(eng, 0)?, &seq[1..=a], embed, lm_head)?
+            }
+            1 => mtp.step_kv_only(row(eng, 0)?, seq[1], embed, lm_head)?,
+            _ => {}
         }
         let _ = mtp.step(row(eng, a)?, next, embed, lm_head)?;
         let next_logits = mtp.read_logits()?;
@@ -3148,7 +3232,7 @@ pub fn spec_generate_streaming(
     stats: &mut SpecStats,
     on_token: impl FnMut(u32),
 ) -> Result<Vec<u32>, String> {
-    if prompt.is_empty() || max_new_tokens == 0 {
+    if !low_ir::q38_mtp_stream_can_run_1117_ir(prompt.len() as u64, max_new_tokens as u64) {
         return Ok(Vec::new());
     }
     let (cur, draft, prefill_ms) = spec_prefill_prompt(eng, mtp, refs, prompt, true)?;

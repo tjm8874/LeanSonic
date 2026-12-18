@@ -2768,3 +2768,355 @@ pub const fn mtp_identical_window_width_ok_1116_ir(mode: u64, b: u64) -> bool {
 pub const fn mtp_json_compact_eligible_1116_ir(draft_len: u64, raw_len: u64) -> bool {
     (((5u64) <= (draft_len)) && ((draft_len) <= (raw_len)))
 }
+
+/// SSOT #1117: Qwen3.8 MTP expert cache slot count bounded by 640 MiB verify headroom and 512 experts.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_expert_cache_slots_1117_ir(bytes: u64, free_vram: u64) -> u64 {
+    ({ let _a = (match (({ let _a = bytes; let _b = (free_vram).saturating_sub(671088640u64); if _a <= _b { _a } else { _b } })).checked_div(2918400u64) { Some(v) => v, None => 0u64 }); let _b = 512u64; if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1117: Qwen3.8 MTP expert cache VRAM allocation bytes (max(3 * 972800 * n_slots, 16)).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_expert_slots_alloc_bytes_1117_ir(n_slots: u64) -> u64 {
+    ({ let _a = (2918400u64).saturating_mul(n_slots); let _b = 16u64; if _a >= _b { _a } else { _b } })
+}
+
+/// SSOT #1117: clamp LEANSONIC_Q38_MTP_CACHE_SEEN into [1, 255].
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_admit_after_clamp_1117_ir(raw: u64) -> u64 {
+    ({ let _a = ({ let _a = raw; let _b = 1u64; if _a >= _b { _a } else { _b } }); let _b = 255u64; if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1117: check whether Qwen3.8 MTP expert cache has > 0 VRAM slots.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_has_slots_1117_ir(n_slots: u64) -> bool {
+    ((0u64) < (n_slots))
+}
+
+/// SSOT #1117: expert index bounds guard (< Q38_EXP = 512).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_expert_id_valid_1117_ir(e: u64) -> bool {
+    ((e) < (512u64))
+}
+
+/// SSOT #1117: repeat-visitor expert cache admission gate.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_expert_can_admit_1117_ir(n_slots: u64, seen: u64, admit_after: u64, admitted: u64, admit_per_step: u64) -> bool {
+    ((((0u64) < (n_slots)) && ((admit_after) <= (seen))) && ((admitted) < (admit_per_step)))
+}
+
+/// SSOT #1117: expert pointer-table flat index p * 512 + e.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_expert_table_idx_1117_ir(p: u64, e: u64) -> u64 {
+    ((p).saturating_mul(512u64)).saturating_add(e)
+}
+
+/// SSOT #1117: u64 bitset word count for Q38_VOCAB (248320 / 64 = 3880).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_compact_bitset_words_1117_ir() -> u64 {
+    3880u64
+}
+
+/// SSOT #1117: Qwen3.8 vocabulary bounds check (< 248320).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_tok_in_vocab_1117_ir(tok: u64) -> bool {
+    ((tok) < (248320u64))
+}
+
+/// SSOT #1117: CompactHead base-vocab insertion guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_compact_base_add_ok_1117_ir(base_len: u64, cap: u64, tok: u64, already_seen: bool) -> bool {
+    ((((base_len) < (cap)) && ((tok) < (248320u64))) && (!(already_seen)))
+}
+
+/// SSOT #1117: CompactHead dynamic context-token insertion guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_compact_can_note_1117_ir(tok: u64, n: u64, pending_len: u64, cap: u64) -> bool {
+    (((tok) < (248320u64)) && (((n).saturating_add(pending_len)) < (cap)))
+}
+
+/// SSOT #1117: CompactHead total active + pending rows.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_compact_total_rows_1117_ir(n: u64, pending_len: u64) -> u64 {
+    (n).saturating_add(pending_len)
+}
+
+/// SSOT #1117: CompactHead HtoD flush byte length (pending_len * 4).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_compact_flush_bytes_1117_ir(pending_len: u64) -> u64 {
+    (pending_len).saturating_mul(4u64)
+}
+
+/// SSOT #1117: compact draft head activation guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_compact_enable_ok_1117_ir(base: u64, has_compact_fn: bool) -> bool {
+    (((0u64) < (base)) && has_compact_fn)
+}
+
+/// SSOT #1117: clamp compact vocab base count to ranked slice length.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_compact_base_clamped_1117_ir(base: u64, ranked_len: u64) -> u64 {
+    ({ let _a = base; let _b = ranked_len; if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1117: compact vocab confidence gate (false => full-vocab fallback).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_compact_accept_draft_1117_ir(conf_is_nan: bool, conf_ge_fallback: bool) -> bool {
+    (conf_is_nan || conf_ge_fallback)
+}
+
+/// SSOT #1117: batched warm-up RowScratch F32 allocation bytes (cap_rows * floats * 4).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_rows_f32_bytes_1117_ir(cap_rows: u64, floats: u64) -> u64 {
+    ((cap_rows).saturating_mul(floats)).saturating_mul(4u64)
+}
+
+/// SSOT #1117: RowScratch free-VRAM tier (0 = >=6GiB, 1 = >=3GiB, 2 = <3GiB).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_warm_tier_1117_ir(free_gib: u64) -> u64 {
+    (if ((6u64) <= (free_gib)) { 0u64 } else { (if ((3u64) <= (free_gib)) { 1u64 } else { 2u64 }) })
+}
+
+/// SSOT #1117: shrink warm scratch down to Q38_MAX_VERIFY_BATCH (16) after prefill.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_warm_should_shrink_1117_ir(cap_rows: u64) -> bool {
+    ((16u64) < (cap_rows))
+}
+
+/// SSOT #1117: check whether wide warm-up scratch (< 64 rows) needs allocation.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_warm_needs_wide_1117_ir(has_scratch: bool, cap_rows: u64) -> bool {
+    ((!(has_scratch)) || ((cap_rows) < (64u64)))
+}
+
+/// SSOT #1117: batched step_kv_only_rows eligibility gate.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_warm_rows_eligible_1117_ir(has_rows_fn: bool, embed_bi: u64, has_embed_q8: bool, toks_len: u64) -> bool {
+    ((has_rows_fn && (((embed_bi) != (0u64)) || has_embed_q8)) && ((0u64) < (toks_len)))
+}
+
+/// SSOT #1117: pinned warm-up ring sync & wrap guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_pinned_needs_wrap_1117_ir(tok_off: u64, n: u64, tok_cap: u64, pos_off: u64, pos_cap: u64) -> bool {
+    (((tok_cap) < ((tok_off).saturating_add(n))) || ((pos_cap) < ((pos_off).saturating_add(1u64))))
+}
+
+/// SSOT #1117: MtpQsaScratch part_m/part_l byte size (24 * 66 * 4 = 6336).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_qsa_part_ml_bytes_1117_ir() -> u64 {
+    6336u64
+}
+
+/// SSOT #1117: MtpQsaScratch part_o byte size (24 * 66 * 256 * 4 = 1622016).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_qsa_part_o_bytes_1117_ir() -> u64 {
+    1622016u64
+}
+
+/// SSOT #1117: KV capacity status (0 = exceed max_ctx, 1 = fits kv_cap, 2 = grow).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_kv_cap_status_1117_ir(needed: u64, kv_cap: u64, max_ctx: u64) -> u64 {
+    (if ((max_ctx) < (needed)) { 0u64 } else { (if ((needed) <= (kv_cap)) { 1u64 } else { 2u64 }) })
+}
+
+/// SSOT #1117: aligned KV capacity growth bounded by max_ctx.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_kv_new_cap_1117_ir(needed: u64, max_ctx: u64) -> u64 {
+    ({ let _a = (({ let _d = 4096u64; if _d == 0u64 { 0u64 } else { ((needed).saturating_add(2048u64)).div_ceil(_d) } })).saturating_mul(4096u64); let _b = max_ctx; if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1117: QSA index block count for KV capacity (new_cap / 4 + 16).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_kv_new_blocks_1117_ir(new_cap: u64) -> u64 {
+    ((match (new_cap).checked_div(4u64) { Some(v) => v, None => 0u64 })).saturating_add(16u64)
+}
+
+/// SSOT #1117: index rows to zero on reset (min(prev_pos + 16, kv_cap)).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_reset_clear_rows_1117_ir(prev_pos: u64, kv_cap: u64) -> u64 {
+    ({ let _a = (prev_pos).saturating_add(16u64); let _b = kv_cap; if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1117: index blocks to zero on reset (min(clear_rows / 4 + 4, max_blocks)).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_reset_clear_blocks_1117_ir(clear_rows: u64, max_blocks: u64) -> u64 {
+    ({ let _a = ((match (clear_rows).checked_div(4u64) { Some(v) => v, None => 0u64 })).saturating_add(4u64); let _b = max_blocks; if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1117: monotonic MTP position rewind min(cur_pos, target_pos).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_rewind_pos_1117_ir(cur_pos: u64, target_pos: u64) -> u64 {
+    ({ let _a = cur_pos; let _b = target_pos; if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1117: Q4 GEMV grid_x = ceil_div(rows, 8).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_q4_grid_x_1117_ir(rows: u64) -> u64 {
+    ({ let _d = 8u64; if _d == 0u64 { 0u64 } else { (rows).div_ceil(_d) } })
+}
+
+/// SSOT #1117: Q4 GEMV specialization dispatch (0 = 2560, 1 = 10240, 2 = generic).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_q4_dispatch_kind_1117_ir(cols: u64) -> u64 {
+    (if ((cols) == (2560u64)) { 0u64 } else { (if ((cols) == (10240u64)) { 1u64 } else { 2u64 }) })
+}
+
+/// SSOT #1117: HC down+inject grid_x (81 with inject, 80 without).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_hc_pre_grid_di_1117_ir(has_inj: bool) -> u64 {
+    (if has_inj { 81u64 } else { 80u64 })
+}
+
+/// SSOT #1117: SpecStats verify_by_width index clamp(b, 1, 8) - 1 (< 8).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_verify_bucket_idx_1117_ir(b: u64) -> u64 {
+    (({ let _a = ({ let _a = b; let _b = 1u64; if _a >= _b { _a } else { _b } }); let _b = 8u64; if _a <= _b { _a } else { _b } })).saturating_sub(1u64)
+}
+
+/// SSOT #1117: SpecStats verify_summary non-empty bucket check.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_verify_bucket_active_1117_ir(cycles: u64) -> bool {
+    ((0u64) < (cycles))
+}
+
+/// SSOT #1117: speculative draft depth bounds check (1 <= k < Q38_MAX_VERIFY_BATCH).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_spec_k_valid_1117_ir(k: u64) -> bool {
+    (((1u64) <= (k)) && ((k) < (16u64)))
+}
+
+/// SSOT #1117: clamp speculative draft depth into [1, 15].
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_spec_clamp_k_1117_ir(k: u64) -> u64 {
+    ({ let _a = ({ let _a = k; let _b = 1u64; if _a >= _b { _a } else { _b } }); let _b = 15u64; if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1117: effective verify window min(max(k_max, reserved), 15).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_spec_window_1117_ir(k_max: u64, reserved: u64) -> u64 {
+    ({ let _a = ({ let _a = k_max; let _b = reserved; if _a >= _b { _a } else { _b } }); let _b = 15u64; if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1117: check whether VRAM verify checkpoints already satisfy k_max.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_reserve_already_ok_1117_ir(reserved: u64, k_max: u64, in_vram: bool) -> bool {
+    (((k_max) <= (reserved)) && in_vram)
+}
+
+/// SSOT #1117: verify checkpoint VRAM fit guard (k * row_bytes + margin <= free_vram).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_reserve_fits_vram_1117_ir(free_vram: u64, k: u64, row_bytes: u64, margin: u64) -> bool {
+    ((((k).saturating_mul(row_bytes)).saturating_add(margin)) <= (free_vram))
+}
+
+/// SSOT #1117: host-mapped verify checkpoint depth fallback (1 if adaptive, else k_max).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_reserve_fallback_k_1117_ir(adaptive: bool, k_max: u64) -> u64 {
+    (if adaptive { 1u64 } else { k_max })
+}
+
+/// SSOT #1117: prompt chunk KV-only row count (chunk_len - is_last).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_prefill_kv_rows_1117_ir(chunk_len: u64, is_last: bool) -> u64 {
+    (chunk_len).saturating_sub((if is_last { 1u64 } else { 0u64 }))
+}
+
+/// SSOT #1117: post-verify draft-extend mode (0 = none, 1 = single, 2 = batched).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_extend_mode_1117_ir(a: u64) -> u64 {
+    (if ((2u64) <= (a)) { 2u64 } else { (if ((a) == (1u64)) { 1u64 } else { 0u64 }) })
+}
+
+/// SSOT #1117: spec_generate_streaming non-empty prompt & token budget check.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_mtp_stream_can_run_1117_ir(prompt_len: u64, max_new_tokens: u64) -> bool {
+    (((0u64) < (prompt_len)) && ((0u64) < (max_new_tokens)))
+}
