@@ -6192,12 +6192,116 @@ mod statetier_nvfp4_tests {
         assert_eq!(gdn.len(), 1);
     }
 
+    /// Issue `#1135`: Explicit 3-way verdict separating genuinely observed reclamation from
+    /// unobserved allocations (e.g. worker-thread non-`[heap]` arena noise) and retained buffers.
+    #[derive(Debug, PartialEq, Eq)]
+    enum HeapReclaimVerdict1135 {
+        Reclaimed {
+            observed_growth_bytes: usize,
+            reclaimed_bytes: usize,
+        },
+        UnobservedAllocation {
+            baseline_bytes: usize,
+            loaded_bytes: usize,
+            min_expected_growth_bytes: usize,
+        },
+        NotReclaimed {
+            loaded_bytes: usize,
+            after_bytes: usize,
+            min_expected_reclaim_bytes: usize,
+        },
+    }
+
+    fn classify_heap_reclaim_1135(
+        baseline_bytes: usize,
+        loaded_bytes: usize,
+        after_bytes: usize,
+        min_expected_bytes: usize,
+    ) -> HeapReclaimVerdict1135 {
+        let observed_growth_bytes = loaded_bytes.saturating_sub(baseline_bytes);
+        if observed_growth_bytes < min_expected_bytes {
+            return HeapReclaimVerdict1135::UnobservedAllocation {
+                baseline_bytes,
+                loaded_bytes,
+                min_expected_growth_bytes: min_expected_bytes,
+            };
+        }
+        let reclaimed_bytes = loaded_bytes.saturating_sub(after_bytes);
+        if reclaimed_bytes < min_expected_bytes {
+            return HeapReclaimVerdict1135::NotReclaimed {
+                loaded_bytes,
+                after_bytes,
+                min_expected_reclaim_bytes: min_expected_bytes,
+            };
+        }
+        HeapReclaimVerdict1135::Reclaimed {
+            observed_growth_bytes,
+            reclaimed_bytes,
+        }
+    }
+
+    #[test]
+    fn heap_reclaim_verdict_classifier_distinguishes_unobserved_and_retained_1135() {
+        let min_24mib = 24 * 1024 * 1024usize;
+        // 1. Unobserved allocation (exact #1135 CI symptom: 364 KiB -> 364 KiB -> 364 KiB or 372 KiB)
+        // MUST NOT pass as `Reclaimed`.
+        assert_eq!(
+            classify_heap_reclaim_1135(364 * 1024, 364 * 1024, 364 * 1024, min_24mib),
+            HeapReclaimVerdict1135::UnobservedAllocation {
+                baseline_bytes: 364 * 1024,
+                loaded_bytes: 364 * 1024,
+                min_expected_growth_bytes: min_24mib,
+            }
+        );
+        // 2. Observed 36 MiB allocation, but buffers retained (planted leak mutant) -> `NotReclaimed`.
+        assert_eq!(
+            classify_heap_reclaim_1135(1024 * 1024, 37 * 1024 * 1024, 37 * 1024 * 1024, min_24mib,),
+            HeapReclaimVerdict1135::NotReclaimed {
+                loaded_bytes: 37 * 1024 * 1024,
+                after_bytes: 37 * 1024 * 1024,
+                min_expected_reclaim_bytes: min_24mib,
+            }
+        );
+        // 3. Observed 36 MiB allocation and full 36 MiB reclaimed -> `Reclaimed`.
+        assert_eq!(
+            classify_heap_reclaim_1135(1024 * 1024, 37 * 1024 * 1024, 1024 * 1024, min_24mib,),
+            HeapReclaimVerdict1135::Reclaimed {
+                observed_growth_bytes: 36 * 1024 * 1024,
+                reclaimed_bytes: 36 * 1024 * 1024,
+            }
+        );
+    }
+
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]
     fn linux_glibc_smaps_heap_rss_reclaimed_after_park_eviction_830() {
         use super::{ParkedPromptSnapshot, PromptParkKey, PromptParkPool};
+
+        // Issue `#1135`: Run inside a dedicated single-threaded subprocess so allocations execute
+        // on the main thread's glibc `sbrk` `[heap]` arena with zero cross-test noise.
+        if std::env::var_os("LEANSONIC_TEST_830_CHILD").is_none() {
+            let exe = std::env::current_exe().expect("current_exe for #1135 child process");
+            let out = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "sticky_slot::statetier_nvfp4_tests::linux_glibc_smaps_heap_rss_reclaimed_after_park_eviction_830",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env("LEANSONIC_TEST_830_CHILD", "1")
+                .output()
+                .expect("spawn dedicated #1135 RSS measurement child process");
+            assert!(
+                out.status.success(),
+                "dedicated #1135 child process failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+            return;
+        }
+
         // Raise glibc's dynamic `M_MMAP_THRESHOLD` via a single 16 MiB alloc+drop so subsequent
-        // 12 MiB allocations land in the `sbrk` `[heap]` arena (exact `basalt#2568` regime).
+        // 12 MiB allocations on the main thread land in the `sbrk` `[heap]` arena (exact `basalt#2568` regime).
         {
             let mut warmup = vec![0x5Au8; 16 * 1024 * 1024];
             for i in (0..warmup.len()).step_by(4096) {
@@ -6206,8 +6310,11 @@ mod statetier_nvfp4_tests {
             std::hint::black_box(&warmup);
         }
         let _ = crate::host_ram::release_free_heap_if_linux();
+        let rss_baseline = crate::host_ram::probe_proc_self_heap_rss_bytes()
+            .expect("Linux /proc/self/smaps [heap] RSS must be readable in child process");
 
         let sz = 12 * 1024 * 1024usize;
+        let min_observed_bytes = 24 * 1024 * 1024usize;
         let mut pool = PromptParkPool::new(40 * 1024 * 1024);
         for tag in 1u8..=3u8 {
             let toks = vec![tag as u32, tag as u32 + 100];
@@ -6225,18 +6332,34 @@ mod statetier_nvfp4_tests {
                 }
             ));
         }
-        let rss_before_clear = crate::host_ram::probe_proc_self_heap_rss_bytes();
-        // Keep one small live sentinel so `[heap]` stays non-empty and verify clear() reclaims the 36 MiB.
+        let rss_loaded = crate::host_ram::probe_proc_self_heap_rss_bytes()
+            .expect("Linux /proc/self/smaps [heap] RSS after 36 MiB park");
+
+        // Planted retention check (#1135): before `pool.clear()`, holding the 36 MiB buffers MUST
+        // register as `NotReclaimed` (proving BOTH >= 24 MiB growth was observed in `[heap]` AND
+        // a leak/retention mutant cannot pass!).
+        let retained_verdict =
+            classify_heap_reclaim_1135(rss_baseline, rss_loaded, rss_loaded, min_observed_bytes);
+        assert!(
+            matches!(retained_verdict, HeapReclaimVerdict1135::NotReclaimed { .. }),
+            "expected observed >= 24 MiB [heap] growth (NotReclaimed before clear), got {retained_verdict:?} (baseline={rss_baseline}, loaded={rss_loaded})"
+        );
+
+        // Now clear the pool and verify `malloc_trim(0)` strictly reclaims >= 24 MiB from `[heap]`.
         pool.clear();
         assert_eq!(pool.heap_trims, 1);
-        let rss_after_clear = crate::host_ram::probe_proc_self_heap_rss_bytes();
-        if let (Some(before), Some(after)) = (rss_before_clear, rss_after_clear) {
-            // Reclaiming 36 MiB from glibc `[heap]` must strictly reduce or keep `[heap]` RSS bounded.
-            assert!(
-                after <= before,
-                "expected [heap] RSS after clear()+malloc_trim(0) ({after}) <= before ({before})"
-            );
-        }
+        let rss_after_clear = crate::host_ram::probe_proc_self_heap_rss_bytes()
+            .expect("Linux /proc/self/smaps [heap] RSS after clear()");
+        let verdict = classify_heap_reclaim_1135(
+            rss_baseline,
+            rss_loaded,
+            rss_after_clear,
+            min_observed_bytes,
+        );
+        assert!(
+            matches!(verdict, HeapReclaimVerdict1135::Reclaimed { .. }),
+            "expected [heap] RSS reclaim >= 24 MiB after clear()+malloc_trim(0), got {verdict:?} (baseline={rss_baseline}, loaded={rss_loaded}, after={rss_after_clear})"
+        );
     }
 
     #[test]

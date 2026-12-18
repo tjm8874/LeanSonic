@@ -645,13 +645,14 @@ def audit_ptx_output_tile_stores_1107(
         stmt = raw_stmt.strip()
         if not stmt:
             continue
-        # Strip leading labels (`L0:`) and optional predicates (`@%p0` / `@!%p0`).
+        # Strip leading labels (`L0:`) and track optional predicates (`@%p0` / `@!%p0`, #1134).
         while True:
             ml = re.match(r"^[A-Za-z_$][A-Za-z0-9_$]*:\s*", stmt)
             if not ml:
                 break
             stmt = stmt[ml.end() :].strip()
         mp = re.match(r"^@!?%[A-Za-z0-9_$.]+\s+", stmt)
+        is_predicated = mp is not None
         if mp:
             stmt = stmt[mp.end() :].strip()
         if not stmt or stmt.startswith("."):
@@ -712,45 +713,74 @@ def audit_ptx_output_tile_stores_1107(
         if not RE_PTX_REG_OP.match(dst):
             continue
 
+        new_val: tuple[dict[str, int], int | None] | None
         if opcode.startswith("ld.param."):
-            env[dst] = ({}, None)
+            new_val = ({}, None)
         elif opcode.startswith("mov.") and len(ops) >= 2:
-            env[dst] = _affine_eval_operand(ops[1], env)
+            new_val = _affine_eval_operand(ops[1], env)
         elif opcode.startswith("cvt.") and len(ops) >= 2:
-            env[dst] = _affine_eval_operand(ops[1], env)
-        elif opcode.startswith("add.") and len(ops) >= 3:
-            env[dst] = _affine_add(
+            # Only preserve exact non-narrowing integer conversions (`cvt.{u,s}{32,64}.{u,s}{16,32,64}` where dst>=src).
+            src_val = _affine_eval_operand(ops[1], env)
+            m_cvt = re.match(r"^cvt\.([us])(16|32|64)\.([us])(16|32|64)$", opcode)
+            if m_cvt and int(m_cvt.group(2)) >= int(m_cvt.group(4)):
+                new_val = src_val
+            elif src_val is not None and not src_val[0]:
+                new_val = ({}, None)
+            else:
+                new_val = None
+        elif re.match(r"^add\.(?:[us](?:16|32|64))$", opcode) and len(ops) >= 3:
+            new_val = _affine_add(
                 _affine_eval_operand(ops[1], env), _affine_eval_operand(ops[2], env), 1
             )
-        elif opcode.startswith("sub.") and len(ops) >= 3:
-            env[dst] = _affine_add(
+        elif re.match(r"^sub\.(?:[us](?:16|32|64))$", opcode) and len(ops) >= 3:
+            new_val = _affine_add(
                 _affine_eval_operand(ops[1], env), _affine_eval_operand(ops[2], env), -1
             )
-        elif opcode.startswith("mul.") and len(ops) >= 3:
-            env[dst] = _affine_mul(
+        elif (
+            re.match(r"^(?:mul\.(?:lo|wide)|mul24\.lo)\.(?:[us](?:16|32|64))$", opcode)
+            and len(ops) >= 3
+        ):
+            # Issue #1134: only low/wide integer multiplies are affine; `mul.hi.*` / float `mul.*`
+            # extract high bits or approximate values and MUST NOT be treated as linear `%ctaid` strides.
+            new_val = _affine_mul(
                 _affine_eval_operand(ops[1], env), _affine_eval_operand(ops[2], env)
             )
-        elif opcode.startswith("mad.") and len(ops) >= 4:
+        elif (
+            re.match(r"^(?:mad\.(?:lo|wide)|mad24\.lo)\.(?:[us](?:16|32|64))$", opcode)
+            and len(ops) >= 4
+        ):
             prod = _affine_mul(
                 _affine_eval_operand(ops[1], env), _affine_eval_operand(ops[2], env)
             )
-            env[dst] = _affine_add(prod, _affine_eval_operand(ops[3], env), 1)
+            new_val = _affine_add(prod, _affine_eval_operand(ops[3], env), 1)
         elif opcode.startswith("shl.") and len(ops) >= 3:
             a = _affine_eval_operand(ops[1], env)
             sh = _affine_eval_operand(ops[2], env)
             if sh is not None and not sh[0] and sh[1] is not None and 0 <= sh[1] <= 63:
-                env[dst] = _affine_mul(a, ({}, 1 << sh[1]))
+                new_val = _affine_mul(a, ({}, 1 << sh[1]))
             elif a is not None and not a[0]:
-                env[dst] = ({}, None)
+                new_val = ({}, None)
+            else:
+                new_val = None
+        else:
+            # Any other opcode (including `mul.hi.*`, `mad.hi.*`, float ops): if it depends on `%ctaid`
+            # or an unverified value, mark unverified (`None`).
+            src_exprs = [_affine_eval_operand(op, env) for op in ops[1:]]
+            if any(e is None or bool(e[0]) for e in src_exprs):
+                new_val = None
+            else:
+                new_val = ({}, None)
+
+        # Issue #1134: Predicated writes (`@%p op dst, ...`) leave `dst` unchanged when the predicate is false.
+        # Join true-path (`new_val`) and false-path (`old_val`): unless both paths agree identically,
+        # the register's `%ctaid` stride cannot be guaranteed and MUST become `None` (`unverified`).
+        if is_predicated:
+            if dst in env and env[dst] == new_val:
+                env[dst] = env[dst]
             else:
                 env[dst] = None
         else:
-            # Any other opcode: if it depends on `%ctaid` or an unverified value, mark unverified.
-            src_exprs = [_affine_eval_operand(op, env) for op in ops[1:]]
-            if any(e is None or bool(e[0]) for e in src_exprs):
-                env[dst] = None
-            else:
-                env[dst] = ({}, None)
+            env[dst] = new_val
 
     if not saw_st_global and RE_PTX_ST_GLOBAL.search(body):
         errs.append(
@@ -1661,14 +1691,99 @@ def run_self_test() -> int:
             }
             """,
         ),
+        (
+            "predicated_add_ctaid_1134.ptx",
+            """
+            .version 8.7
+            .target sm_120a
+            .address_size 64
+            .visible .entry bad_pred_add(.param .u64 out) {
+                // @output_tile_partition grid=4 tile=64 total=256 stride=64 tail=false
+                .reg .pred %p;
+                .reg .b32 %r<2>;
+                .reg .b64 %rd<2>;
+                ld.param.u64 %rd0, [out];
+                mov.u32 %r0, %ctaid.x;
+                setp.eq.u32 %p, %r0, 0;
+                mul.wide.u32 %rd1, %r0, 256;
+                @%p add.u64 %rd0, %rd0, %rd1;
+                st.global.u32 [%rd0], %r0;
+                ret;
+            }
+            """,
+        ),
+        (
+            "mul_hi_ctaid_1134.ptx",
+            """
+            .version 8.7
+            .target sm_120a
+            .address_size 64
+            .visible .entry bad_mul_hi(.param .u64 out) {
+                // @output_tile_partition grid=4 tile=64 total=256 stride=64 tail=false
+                .reg .b32 %r<2>;
+                .reg .b64 %rd<2>;
+                ld.param.u64 %rd0, [out];
+                mov.u32 %r0, %ctaid.x;
+                mul.hi.u32 %r1, %r0, 256;
+                cvt.u64.u32 %rd1, %r1;
+                add.u64 %rd0, %rd0, %rd1;
+                st.global.u32 [%rd0], %r0;
+                ret;
+            }
+            """,
+        ),
+        (
+            "missing_add_ctaid_1134.ptx",
+            """
+            .version 8.7
+            .target sm_120a
+            .address_size 64
+            .visible .entry bad_no_add(.param .u64 out) {
+                // @output_tile_partition grid=4 tile=64 total=256 stride=64 tail=false
+                .reg .b32 %r<2>;
+                .reg .b64 %rd<2>;
+                ld.param.u64 %rd0, [out];
+                mov.u32 %r0, %ctaid.x;
+                mul.wide.u32 %rd1, %r0, 256;
+                st.global.u32 [%rd0], %r0;
+                ret;
+            }
+            """,
+        ),
     ]
+    clean_1134_ptx = """
+    .version 8.7
+    .target sm_120a
+    .address_size 64
+    .visible .entry clean_1134(.param .u64 out) {
+        // @output_tile_partition grid=4 tile=64 total=256 stride=64 tail=false
+        .reg .pred %p;
+        .reg .b32 %r<2>;
+        .reg .b64 %rd<2>;
+        ld.param.u64 %rd0, [out];
+        mov.u32 %r0, %ctaid.x;
+        setp.eq.u32 %p, %r0, 0;
+        mul.wide.u32 %rd1, %r0, 256;
+        add.u64 %rd0, %rd0, %rd1;
+        st.global.u32 [%rd0], %r0;
+        ret;
+    }
+    """
+    res_clean_1134 = audit_source_text("clean_1134.ptx", clean_1134_ptx)
+    if res_clean_1134:
+        print(f"[FAIL] #1134 clean tile case rejected: {res_clean_1134}", file=sys.stderr)
+        return 1
     for name, src in tile_ptx_mutations:
         res = audit_source_text(name, src)
         if not res:
-            print(f"[FAIL] #1092/#1107 output-tile mutation `{name}` was NOT caught!", file=sys.stderr)
+            print(f"[FAIL] #1092/#1107/#1134 output-tile mutation `{name}` was NOT caught!", file=sys.stderr)
             return 1
-        if name == "unverified_dynamic_stride_1107.ptx" and not any("unverified" in v for v in res):
-            print(f"[FAIL] #1107 dynamic stride must be classified as `unverified`, got {res}", file=sys.stderr)
+        if name in (
+            "unverified_dynamic_stride_1107.ptx",
+            "predicated_add_ctaid_1134.ptx",
+            "mul_hi_ctaid_1134.ptx",
+        ) and not any("unverified" in v for v in res):
+            print(f"[FAIL] #1107/#1134 mutation `{name}` must be classified as `unverified`, got {res}", file=sys.stderr)
             return 1
     if validate_device_copy_range_py("clean_dma", 0x1000, 1024, 512, 512):
         print("[FAIL] #1092 clean DMA range unexpectedly rejected", file=sys.stderr)
