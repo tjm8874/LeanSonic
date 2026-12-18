@@ -3573,26 +3573,19 @@ impl PromptParkPool {
             .map(|(entry, eff)| (entry.clone(), eff))
     }
 
-    /// Issue `#1098` + `#728`: Separates selection (exact token-ID prefix first, else BPE-respelled
-    /// longest strict prefix) from destructive ownership pop (`swap_remove`).
-    ///
-    /// Computes the effective prompt length (`prompt.len()` for exact match, or
-    /// `entry.tokens.len() + (prompt.len() - prompt_end)` for BPE respelling) and invokes
-    /// `allow_selected(&entry, eff_len)` **BEFORE** mutating the pool or allocating `eff`.
-    /// - If `allow_selected` returns `false`: increments `pre_take_rejects_1098` and returns `None`
-    ///   with `entries` order, LRU `last_used`, `used_bytes`, `restores`, and `spare_kv_buf`
-    ///   completely unchanged (verified in `RamPreTakeGuard1098.lean`).
-    /// - If `allow_selected` returns `true`: pops via `swap_remove`, subtracts `resident_bytes()`,
-    ///   increments `restores`, and builds `eff` only when respelled (preserving `#728` order).
-    pub fn take_longest_prefix_respelled_matching_if(
-        &mut self,
+    /// Issue `#1112`: Pure read-only candidate selection shared 1-to-1 between
+    /// [`Self::peek_longest_prefix_respelled_matching_if`] and
+    /// [`Self::take_longest_prefix_respelled_matching_if`]: exact-ID priority, first-seen
+    /// tie-breaking, BPE respell fallback + effective length, and `(model_sha, quant_mode,
+    /// loop_passes)` filtering with zero mutation and zero buffer clone.
+    fn select_longest_prefix_respelled_matching(
+        &self,
         model_sha: &str,
         quant_mode: &str,
         expected_loop_passes: Option<u32>,
         prompt: &[u32],
         dec: Option<&dyn TokenByteDecoder>,
-        allow_selected: impl Fn(&ParkedPromptEntry, usize) -> bool,
-    ) -> Option<(ParkedPromptEntry, Option<Vec<u32>>)> {
+    ) -> Option<(usize, Option<usize>, usize)> {
         let loop_ok =
             |e: &ParkedPromptEntry| expected_loop_passes.is_none_or(|lp| e.key.loop_passes == lp);
         let mut best_exact: Option<(usize, usize)> = None;
@@ -3633,7 +3626,6 @@ impl PromptParkPool {
         } else {
             None
         };
-
         let (idx, respell_prompt_end) = selected?;
         let eff_len = match respell_prompt_end {
             None => prompt.len(),
@@ -3642,6 +3634,61 @@ impl PromptParkPool {
                 .len()
                 .saturating_add(prompt.len().saturating_sub(prompt_end)),
         };
+        Some((idx, respell_prompt_end, eff_len))
+    }
+
+    /// Issue `#1112`: Read-only, non-destructive candidate peek matching
+    /// [`Self::take_longest_prefix_respelled_matching_if`] 1-to-1 without `swap_remove`,
+    /// LRU/stat mutation, or buffer clone.
+    pub fn peek_longest_prefix_respelled_matching_if(
+        &self,
+        model_sha: &str,
+        quant_mode: &str,
+        expected_loop_passes: Option<u32>,
+        prompt: &[u32],
+        dec: Option<&dyn TokenByteDecoder>,
+        allow_selected: impl Fn(&ParkedPromptEntry, usize) -> bool,
+    ) -> Option<usize> {
+        let (idx, _, eff_len) = self.select_longest_prefix_respelled_matching(
+            model_sha,
+            quant_mode,
+            expected_loop_passes,
+            prompt,
+            dec,
+        )?;
+        if !allow_selected(&self.entries[idx], eff_len) {
+            return None;
+        }
+        Some(self.entries[idx].tokens.len())
+    }
+
+    /// Issue `#1098` + `#728`: Separates selection (exact token-ID prefix first, else BPE-respelled
+    /// longest strict prefix) from destructive ownership pop (`swap_remove`).
+    ///
+    /// Computes the effective prompt length (`prompt.len()` for exact match, or
+    /// `entry.tokens.len() + (prompt.len() - prompt_end)` for BPE respelling) and invokes
+    /// `allow_selected(&entry, eff_len)` **BEFORE** mutating the pool or allocating `eff`.
+    /// - If `allow_selected` returns `false`: increments `pre_take_rejects_1098` and returns `None`
+    ///   with `entries` order, LRU `last_used`, `used_bytes`, `restores`, and `spare_kv_buf`
+    ///   completely unchanged (verified in `RamPreTakeGuard1098.lean`).
+    /// - If `allow_selected` returns `true`: pops via `swap_remove`, subtracts `resident_bytes()`,
+    ///   increments `restores`, and builds `eff` only when respelled (preserving `#728` order).
+    pub fn take_longest_prefix_respelled_matching_if(
+        &mut self,
+        model_sha: &str,
+        quant_mode: &str,
+        expected_loop_passes: Option<u32>,
+        prompt: &[u32],
+        dec: Option<&dyn TokenByteDecoder>,
+        allow_selected: impl Fn(&ParkedPromptEntry, usize) -> bool,
+    ) -> Option<(ParkedPromptEntry, Option<Vec<u32>>)> {
+        let (idx, respell_prompt_end, eff_len) = self.select_longest_prefix_respelled_matching(
+            model_sha,
+            quant_mode,
+            expected_loop_passes,
+            prompt,
+            dec,
+        )?;
         if !allow_selected(&self.entries[idx], eff_len) {
             self.pre_take_rejects_1098 = self.pre_take_rejects_1098.saturating_add(1);
             return None;

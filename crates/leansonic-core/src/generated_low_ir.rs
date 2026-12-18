@@ -1425,6 +1425,22 @@ pub const fn should_restore_nvme_entry_1113_ir(entry_pure_prefill: bool, current
     (entry_pure_prefill && (current_gdn_exact_fp32 && zero_ulp_1032_ok))
 }
 
+/// SSOT #1112 (RamBypassSingleFlight1112.lean): bypass shorter cold single-flight wait when no non-RAM hit exists, a genuine Free slot is available, vmm_policy_ok holds (default-ON on VMM=OFF; opt-in on VMM=ON), min_advantage_delta > 0, and #1098+#1032-qualified RAM reuse_len >= single_flight_pos + min_advantage_delta (overflow-free).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn should_bypass_single_flight_for_ram_1112_ir(existing_reuse: u64, has_free_slot: bool, vmm_policy_ok: bool, ram_reuse_len: u64, single_flight_pos: u64, min_advantage_delta: u64) -> bool {
+    (((existing_reuse) == (0u64)) && (has_free_slot && (vmm_policy_ok && (((0u64) < (min_advantage_delta)) && (((0u64) < (ram_reuse_len)) && (((single_flight_pos) <= (ram_reuse_len)) && ((min_advantage_delta) <= ((ram_reuse_len).saturating_sub(single_flight_pos)))))))))
+}
+
+/// SSOT #1112 (RamBypassSingleFlight1112.lean): keep a RAM-bypass follower deferred strictly while the same-round head leader is still at cursor == 0 and uncancelled, releasing immediately once the head finishes monolithic prefill / advances cursor > 0 or cancels.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn should_keep_deferring_ram_bypass_1112_ir(leader_still_at_cursor_zero: bool, leader_cancelled: bool) -> bool {
+    (leader_still_at_cursor_zero && (!(leader_cancelled)))
+}
+
 /// SSOT #1056/#1077 overflow-free pool construction validator for ElasticSlotPool::new.
 #[inline]
 #[rustfmt::skip]

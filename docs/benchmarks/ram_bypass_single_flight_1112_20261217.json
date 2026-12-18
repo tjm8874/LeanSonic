@@ -1,0 +1,123 @@
+{
+  "issue": 1112,
+  "date_utc": "2026-12-17",
+  "hardware": {
+    "gpu": "NVIDIA RTX PRO 5000 72GB Blackwell",
+    "arch": "sm_120a",
+    "sms": 110,
+    "driver": "595.112.07"
+  },
+  "config": {
+    "model": "Qwen4-35B-A3B Official NVFP4 PresetB-Q6Q8",
+    "kv": "fp16",
+    "gdn_mode": "ExactFp32",
+    "max_ctx": 66048,
+    "max_b": 18432,
+    "gen_tokens": 32,
+    "rounds": 12,
+    "protocol": "interleaved ABBA, rebuilt every trial",
+    "p_len": 65536,
+    "p_resident_bytes": 1451151576,
+    "ram_budget_bytes": 4294967296,
+    "default_delta": 4096,
+    "default_defer_after_leader": true,
+    "vmm_default_policy": "VMM=OFF default-ON; VMM=ON opt-in via LEANSONIC_RAM_BYPASS_ALLOW_VMM=1"
+  },
+  "lean_ssot": {
+    "module": "spec/LeanSonic/Proofs/HadamardKvStickySlot/RamBypassSingleFlight1112.lean",
+    "module_theorems": 8,
+    "repo_audited_theorems": 6648,
+    "repo_audited_modules": 98,
+    "emitted_ir": [
+      "should_bypass_single_flight_for_ram_1112_ir",
+      "should_keep_deferring_ram_bypass_1112_ir"
+    ],
+    "unit_matrix_cases": 768,
+    "unit_matrix_switches_d4096": 24,
+    "unit_matrix_switches_d8192": 22
+  },
+  "vmm_off_default_on": {
+    "arm_a_legacy": {
+      "l_ttft_med_ms": 198.27,
+      "l_ttft_p95_ms": 199.25,
+      "f_ttft_med_ms": 2981.30,
+      "f_ttft_p95_ms": 3006.24,
+      "total_med_ms": 3170.36,
+      "decode_tok_s": 87.3,
+      "peak_vram_mib": 33629.2,
+      "f_cached_tokens": 4096
+    },
+    "arm_b1_immediate_d4096": {
+      "l_ttft_med_ms": 278.02,
+      "l_ttft_p95_ms": 278.71,
+      "f_ttft_med_ms": 97.18,
+      "f_ttft_p95_ms": 97.53,
+      "total_med_ms": 473.43,
+      "decode_tok_s": 121.1,
+      "peak_vram_mib": 33629.2
+    },
+    "arm_b2_deferred_d4096": {
+      "l_ttft_med_ms": 163.09,
+      "l_ttft_p95_ms": 164.76,
+      "f_ttft_med_ms": 278.28,
+      "f_ttft_p95_ms": 286.20,
+      "total_med_ms": 473.60,
+      "decode_tok_s": 130.2,
+      "peak_vram_mib": 33629.2,
+      "f_cached_tokens": 65536,
+      "f_ttft_delta_pct": -90.67,
+      "total_delta_pct": -85.06,
+      "l_ttft_p95_delta_pct": -17.31,
+      "vram_delta_mib": 0.0,
+      "wins_f_ttft": "12/12",
+      "wins_total": "12/12"
+    },
+    "arm_b2_deferred_d8192": {
+      "l_ttft_med_ms": 163.20,
+      "l_ttft_p95_ms": 164.41,
+      "f_ttft_med_ms": 278.17,
+      "f_ttft_p95_ms": 279.40,
+      "total_med_ms": 473.80,
+      "decode_tok_s": 130.2,
+      "peak_vram_mib": 33629.2
+    },
+    "controls_passed": 10,
+    "zero_ulp_all_32_pos_logits": true
+  },
+  "vmm_on_opt_in": {
+    "arm_a_legacy": {
+      "l_ttft_med_ms": 200.75,
+      "l_ttft_p95_ms": 201.25,
+      "f_ttft_med_ms": 2989.61,
+      "f_ttft_p95_ms": 3014.92,
+      "total_med_ms": 3178.32,
+      "decode_tok_s": 87.4,
+      "peak_vram_mib": 30807.2
+    },
+    "arm_b2_deferred_d4096": {
+      "l_ttft_med_ms": 163.77,
+      "l_ttft_p95_ms": 165.63,
+      "f_ttft_med_ms": 299.86,
+      "f_ttft_p95_ms": 331.52,
+      "total_med_ms": 495.39,
+      "decode_tok_s": 127.1,
+      "peak_vram_mib": 30887.2,
+      "f_ttft_delta_pct": -89.97,
+      "total_delta_pct": -84.41,
+      "l_ttft_p95_delta_pct": -17.70,
+      "vram_delta_mib": 80.0,
+      "wins_f_ttft": "12/12",
+      "wins_total": "12/12"
+    },
+    "controls_passed": 10,
+    "zero_ulp_all_32_pos_logits": true
+  },
+  "sanitizers": {
+    "memcheck_vmm_off_padding_65536_errors": 0,
+    "memcheck_vmm_off_seconds": 119.35,
+    "memcheck_vmm_on_padding_65536_errors": 0,
+    "memcheck_vmm_on_seconds": 119.59,
+    "synccheck_errors": 0,
+    "synccheck_seconds": 38.89
+  }
+}
