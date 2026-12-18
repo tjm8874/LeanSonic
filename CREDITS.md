@@ -1514,3 +1514,16 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   accounting conservation, KV/recurrent boundary sensitivity, and `<= 32 MiB` multi-lane staging
   cap), `Sha256Incremental`, and `StreamingDiskEvictor::verify_existing_session_exact_1163` were
   authored completely from scratch for LeanSonic; zero external code was copied.
+
+## HTTP Disconnect `POLLRDHUP` Probe & Slowloris Cumulative Ingress Bounds (`#1171`)
+
+- **Clean-room inspiration:** *Basalt* (`jesdga95/basalt`, PR `#3146`, `MIT License` — detecting
+  client disconnect via `POLLRDHUP` behind unread `MSG_PEEK` bytes) and *TensorFold*
+  (`ashhart/TensorFold`, PR `#10284`, `Apache-2.0 License` — cumulative Slowloris header/body
+  ingress duration and rate bounds). LeanSonic's Lean 4 SSOT proofs & `LowRustIR` predicates
+  (`spec/LeanSonic/Proofs/ServingAndPrompt/HttpDisconnectAndSlowloris1171.lean`:
+  `is_peer_disconnected_probe_1171_ir`, `http_header_deadline_exceeded_1171_ir`,
+  `http_ingress_budget_exceeded_1171_ir`), non-consuming Linux `poll(POLLRDHUP)` / macOS
+  `kqueue(EVFILT_READ EV_EOF)` probe, and bounded `408 Request Timeout` ingress loops in
+  `crates/leansonic-core/src/serving/http_server.rs` were authored completely from scratch for
+  LeanSonic; zero external code was copied.
