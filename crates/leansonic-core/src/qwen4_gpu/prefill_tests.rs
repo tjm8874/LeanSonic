@@ -368,52 +368,56 @@ fn probe_live_split_prefix_reuse_1193() {
         crate::sha256::sha256_hex(&b)
     };
     let make_seq = |n: usize| -> Vec<u32> { (0..n).map(|i| 1000 + (i % 30_000) as u32).collect() };
-    let run_case =
-        |g: &mut Qwen4GpuEngine, m: usize, k: usize, t: usize, gen: usize| -> (String, Vec<u32>, String, f64, bool) {
-            let full = make_seq(k + t);
-            g.pf_scratch.as_mut().unwrap().max_b = m;
-            // Cold reference: [0 .. k+t]
-            g.reset_slot(0).unwrap();
-            let mut cur = g.prefill_slot_chunk(0, &full, true).expect("cold pf");
-            let cold_s0 = logits_sha(g);
-            let mut cold_toks = Vec::with_capacity(gen);
-            for step in 0..gen {
-                cold_toks.push(cur);
-                if step + 1 < gen {
-                    cur = g.forward_token(cur, true).expect("cold dec");
-                }
+    let run_case = |g: &mut Qwen4GpuEngine,
+                    m: usize,
+                    k: usize,
+                    t: usize,
+                    gen: usize|
+     -> (String, Vec<u32>, String, f64, bool) {
+        let full = make_seq(k + t);
+        g.pf_scratch.as_mut().unwrap().max_b = m;
+        // Cold reference: [0 .. k+t]
+        g.reset_slot(0).unwrap();
+        let mut cur = g.prefill_slot_chunk(0, &full, true).expect("cold pf");
+        let cold_s0 = logits_sha(g);
+        let mut cold_toks = Vec::with_capacity(gen);
+        for step in 0..gen {
+            cold_toks.push(cur);
+            if step + 1 < gen {
+                cur = g.forward_token(cur, true).expect("cold dec");
             }
-            let cold_se = logits_sha(g);
+        }
+        let cold_se = logits_sha(g);
 
-            // Split reuse: prefill [..k], release (no decode), resume [k..]
-            g.reset_slot(0).unwrap();
-            let _ = g.prefill_slot_chunk(0, &full[..k], false).expect("pfx pf");
-            assert_eq!(g.slot_pos(0), k);
-            assert!(!g.slot_has_decode_tokens(0));
-            let t0 = Instant::now();
-            let mut scur = g.prefill_slot_chunk(0, &full[k..], true).expect("sfx pf");
-            let _ = g.ctx.sync_compute();
-            let sfx_ms = t0.elapsed().as_secs_f64() * 1e3;
-            let sp_s0 = logits_sha(g);
-            let mut sp_toks = Vec::with_capacity(gen);
-            for step in 0..gen {
-                sp_toks.push(scur);
-                if step + 1 < gen {
-                    scur = g.forward_token(scur, true).expect("sp dec");
-                }
+        // Split reuse: prefill [..k], release (no decode), resume [k..]
+        g.reset_slot(0).unwrap();
+        let _ = g.prefill_slot_chunk(0, &full[..k], false).expect("pfx pf");
+        assert_eq!(g.slot_pos(0), k);
+        assert!(!g.slot_has_decode_tokens(0));
+        let t0 = Instant::now();
+        let mut scur = g.prefill_slot_chunk(0, &full[k..], true).expect("sfx pf");
+        let _ = g.ctx.sync_compute();
+        let sfx_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let sp_s0 = logits_sha(g);
+        let mut sp_toks = Vec::with_capacity(gen);
+        for step in 0..gen {
+            sp_toks.push(scur);
+            if step + 1 < gen {
+                scur = g.forward_token(scur, true).expect("sp dec");
             }
-            let sp_se = logits_sha(g);
-            let ok = cold_s0 == sp_s0 && cold_toks == sp_toks && cold_se == sp_se;
-            println!(
-                "[1193] M={m} K={k} t={t} T={} | 0ULP={} (s0={} tok={} se={}) sfx_ms={sfx_ms:.2}",
-                k + t,
-                if ok { "PASS" } else { "FAIL" },
-                cold_s0 == sp_s0,
-                cold_toks == sp_toks,
-                cold_se == sp_se
-            );
-            (sp_s0, sp_toks, sp_se, sfx_ms, ok)
-        };
+        }
+        let sp_se = logits_sha(g);
+        let ok = cold_s0 == sp_s0 && cold_toks == sp_toks && cold_se == sp_se;
+        println!(
+            "[1193] M={m} K={k} t={t} T={} | 0ULP={} (s0={} tok={} se={}) sfx_ms={sfx_ms:.2}",
+            k + t,
+            if ok { "PASS" } else { "FAIL" },
+            cold_s0 == sp_s0,
+            cold_toks == sp_toks,
+            cold_se == sp_se
+        );
+        (sp_s0, sp_toks, sp_se, sfx_ms, ok)
+    };
 
     let ms: Vec<usize> = std::env::var("Q4_1193_MS")
         .unwrap_or_else(|_| format!("{max_m}"))
@@ -435,7 +439,10 @@ fn probe_live_split_prefix_reuse_1193() {
             }
         }
         // K sweep at t=16 (2048 multiples and +/-64)
-        for k in [1984usize, 2048, 2112, 4032, 4096, 4160, 6080, 6144, 6208, 8128, 8192, 8256, 10176, 10240] {
+        for k in [
+            1984usize, 2048, 2112, 4032, 4096, 4160, 6080, 6144, 6208, 8128, 8192, 8256, 10176,
+            10240,
+        ] {
             if k + 16 <= max_ctx && !run_case(&mut gpu, m, k, 16, 32).4 {
                 bad += 1;
             }

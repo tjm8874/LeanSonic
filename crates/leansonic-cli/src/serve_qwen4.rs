@@ -833,11 +833,12 @@ impl Q4SlotCacheManager {
             max_b,
             true,
             has_decode_tokens,
-        ) && !leansonic_core::generated_low_ir::is_qwen4_live_tail_split_mismatch_1193_ir(
-            eff_len as u64,
-            reuse_len as u64,
-            max_b,
-        );
+        )
+            && !leansonic_core::generated_low_ir::is_qwen4_live_tail_split_mismatch_1193_ir(
+                eff_len as u64,
+                reuse_len as u64,
+                max_b,
+            );
         if base_ok {
             return true;
         }
@@ -993,18 +994,18 @@ impl Q4SlotCacheManager {
         // verify `(slot, ckpt_pos, lcp, gpu.slot_pos, ExactFp32, #1032)` side-effect-free via Lean 4
         // `should_prefer_longer_idle_ckpt_1046_ir` and acquire ONLY that slot when preferred.
         if has_strict_hit && self.idle_ckpt_prefer_delta > 0 {
-            let live_s = self
-                .slots
-                .peek_exact_idle_strict_reuse_len_filtered(prompt, |sid, el, rl| {
-                    is_live_slot_eligible_1084(
-                        gpu,
-                        sid,
-                        el,
-                        rl,
-                        max_b_pf,
-                        &self.slot_live_split_1193_provenance_max_b,
-                    )
-                });
+            let live_s =
+                self.slots
+                    .peek_exact_idle_strict_reuse_len_filtered(prompt, |sid, el, rl| {
+                        is_live_slot_eligible_1084(
+                            gpu,
+                            sid,
+                            el,
+                            rl,
+                            max_b_pf,
+                            &self.slot_live_split_1193_provenance_max_b,
+                        )
+                    });
             if live_s > 0 && prompt.len() > live_s.saturating_add(self.idle_ckpt_prefer_delta) {
                 if let Some((cand_slot, ckpt_pos, lcp)) =
                     self.slots.peek_best_idle_checkpoint_candidate_filtered(

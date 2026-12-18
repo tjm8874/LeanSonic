@@ -82,10 +82,10 @@ theorem can_reuse_qwen4_live_split_sound_1193
     isExactFp32 = true ∧ hasDecodeTokens = false ∧
       2048 < maxB ∧ maxB % 2048 = 0 ∧
       2048 ≤ reuseLen ∧ reuseLen % 2048 = 0 ∧
-      reuseLen < promptLen ∧ 3 ≤ promptLen - reuseLen ∧ promptLen - reuseLen < 32 := by
+      reuseLen < promptLen ∧ reuseLen + 3 ≤ promptLen ∧ promptLen < reuseLen + 32 := by
   unfold canReuseQwen4LiveSplit1193 q4LiveSplitBase1193 q4LiveSplitMinSuffix1193
     q4LiveSplitMaxSuffixExcl1193 q4PfBaseChunk1179 q4PfTail32Guard1179 at h
-  cases isExactFp32 <;> cases hasDecodeTokens <;> simp_all
+  cases isExactFp32 <;> cases hasDecodeTokens <;> simp_all <;> omega
 
 /-- **Theorem 3 (`live_split_1193_matches_gpu_matrix`, Issue #1193)**:
     Verifies concrete primary cases (`K = 6144, t = 16`), short-tail rejections (`t = 1, 2`),
