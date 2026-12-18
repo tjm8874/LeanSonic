@@ -20,3 +20,4 @@ import LeanSonic.Proofs.HadamardKvStickySlot.RamPreTakeGuard1098
 import LeanSonic.Proofs.HadamardKvStickySlot.NvmeUnlinkRetry1106
 import LeanSonic.Proofs.HadamardKvStickySlot.AutoParkPurityGuard1113
 import LeanSonic.Proofs.HadamardKvStickySlot.RamBypassSingleFlight1112
+import LeanSonic.Proofs.HadamardKvStickySlot.RamExactFallback1132

@@ -195,6 +195,13 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     (`DiskEvictAndPrefixReuse.lean::disk_victim_better_1131_ir`) with Lean 4 irreflexivity,
     transitivity, starvation-freedom, and reuse/length monotonicity proofs wired into
     `NvmePrefixCache` and `StreamingDiskParkStore`; zero external code copied.
+  - Exact-ID shorter-history RAM park fallback when longest `ExactFp32` snapshot fails `#1032`
+    tail-length eligibility (`Niko1221/Strata#9153` MIT, `jesdga95/basalt#1478` MIT,
+    `vllm-project/vllm#74489` Apache-2.0, `sgl-project/sglang#53070` Apache-2.0,
+    Marconi arXiv:2411.19379 / HiState arXiv:2610.41508 — Issue `#1132`): clean-room shared
+    `peek == take` fallback selector (`RamExactFallback1132.lean::should_fallback_shorter_ram_exact_1132_ir`)
+    restoring an intact shorter pure-prefill `ExactFp32` snapshot (KV + recurrent state together)
+    while leaving rejected longer snapshots untouched for subsequent turns; zero external code copied.
   - Pre-tool-call turn-anchor checkpoint preservation across tool chains & same-bucket turns
     (`jesdga95/basalt` commit `c9dfe786c9` / `#2885` MIT, `Niko1221/Strata#9980` MIT —
     Issue `#1023`): clean-room `is_anchor` protection in `GdnPromptEndStore` and

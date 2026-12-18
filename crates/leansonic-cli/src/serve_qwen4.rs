@@ -232,6 +232,11 @@ pub(crate) struct Q4SlotCacheManager {
     pub enable_auto_park_filter_1067: bool,
     #[cfg(test)]
     pub enable_ram_pre_take_filter_1098: bool,
+    /// Issue `#1132`: When `true` (default), allows exact-ID shorter-history fallback in
+    /// `PromptParkPool` when the longest pure `ExactFp32` exact match is rejected solely by
+    /// `#1032` tail length.
+    #[cfg(test)]
+    pub enable_ram_exact_fallback_1132: bool,
     #[cfg(test)]
     pub enable_auto_park_decoded_filter_1113: bool,
     #[cfg(test)]
@@ -337,6 +342,8 @@ impl Q4SlotCacheManager {
             enable_auto_park_filter_1067: true,
             #[cfg(test)]
             enable_ram_pre_take_filter_1098: true,
+            #[cfg(test)]
+            enable_ram_exact_fallback_1132: true,
             #[cfg(test)]
             enable_auto_park_decoded_filter_1113: true,
             #[cfg(test)]
@@ -477,9 +484,10 @@ impl Q4SlotCacheManager {
         best
     }
 
-    /// Issue `#1112`: Read-only, non-destructive `PromptParkPool` RAM candidate peek matching
-    /// `#1098` (`take_longest_prefix_respelled_matching_if` + `should_take_parked_ram_entry_1098_ir`
-    /// + `can_reuse_qwen4_prefix_zero_ulp_1032_ir`) 1-to-1 with zero mutation and zero buffer clone.
+    /// Issue `#1112` + `#1132`: Read-only, non-destructive `PromptParkPool` RAM candidate peek
+    /// matching `#1098` + `#1132` (`take_longest_prefix_respelled_matching_with_fallback_1132` +
+    /// `should_take_parked_ram_entry_1098_ir` + `should_fallback_shorter_ram_exact_1132_ir` +
+    /// `can_reuse_qwen4_prefix_zero_ulp_1032_ir`) 1-to-1 with zero mutation and zero buffer clone.
     pub fn peek_ram_zero_ulp_reuse_len(
         &self,
         prompt: &[u32],
@@ -491,8 +499,12 @@ impl Q4SlotCacheManager {
             return 0;
         }
         let gdn_is_exact_fp32 = self.gdn_mode == GdnRestQuantMode::ExactFp32;
+        #[cfg(test)]
+        let use_fallback_1132 = self.enable_ram_exact_fallback_1132;
+        #[cfg(not(test))]
+        let use_fallback_1132 = true;
         self.park_pool
-            .peek_longest_prefix_respelled_matching_if(
+            .peek_longest_prefix_respelled_matching_with_fallback_1132(
                 &self.model_key,
                 &self.quant_mode,
                 Some(cur_loops),
@@ -508,6 +520,26 @@ impl Q4SlotCacheManager {
                             !entry.pure_prefill_verified,
                         );
                     leansonic_core::generated_low_ir::should_take_parked_ram_entry_1098_ir(
+                        entry.pure_prefill_verified,
+                        entry.gdn_exact_fp32,
+                        gdn_is_exact_fp32,
+                        true,
+                        zero_ulp_1032,
+                    )
+                },
+                |entry, eff_len| {
+                    if !use_fallback_1132 {
+                        return false;
+                    }
+                    let zero_ulp_1032 =
+                        leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                            eff_len as u64,
+                            entry.tokens.len() as u64,
+                            max_b,
+                            gdn_is_exact_fp32,
+                            !entry.pure_prefill_verified,
+                        );
+                    leansonic_core::generated_low_ir::should_fallback_shorter_ram_exact_1132_ir(
                         entry.pure_prefill_verified,
                         entry.gdn_exact_fp32,
                         gdn_is_exact_fp32,
@@ -1231,30 +1263,55 @@ impl Q4SlotCacheManager {
             let use_pre_take_1098 = true;
             if use_pre_take_1098 {
                 let gdn_is_exact_fp32 = self.gdn_mode == GdnRestQuantMode::ExactFp32;
-                self.park_pool.take_longest_prefix_respelled_matching_if(
-                    &self.model_key,
-                    &self.quant_mode,
-                    Some(cur_loops),
-                    prompt,
-                    dec,
-                    |entry, eff_len| {
-                        let zero_ulp_1032 =
-                            leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
-                                eff_len as u64,
-                                entry.tokens.len() as u64,
-                                max_b_pf,
+                #[cfg(test)]
+                let use_fallback_1132 = self.enable_ram_exact_fallback_1132;
+                #[cfg(not(test))]
+                let use_fallback_1132 = true;
+                self.park_pool
+                    .take_longest_prefix_respelled_matching_with_fallback_1132(
+                        &self.model_key,
+                        &self.quant_mode,
+                        Some(cur_loops),
+                        prompt,
+                        dec,
+                        |entry, eff_len| {
+                            let zero_ulp_1032 =
+                                leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                                    eff_len as u64,
+                                    entry.tokens.len() as u64,
+                                    max_b_pf,
+                                    gdn_is_exact_fp32,
+                                    !entry.pure_prefill_verified,
+                                );
+                            leansonic_core::generated_low_ir::should_take_parked_ram_entry_1098_ir(
+                                entry.pure_prefill_verified,
+                                entry.gdn_exact_fp32,
                                 gdn_is_exact_fp32,
-                                !entry.pure_prefill_verified,
-                            );
-                        leansonic_core::generated_low_ir::should_take_parked_ram_entry_1098_ir(
-                            entry.pure_prefill_verified,
-                            entry.gdn_exact_fp32,
-                            gdn_is_exact_fp32,
-                            true,
-                            zero_ulp_1032,
-                        )
-                    },
-                )
+                                true,
+                                zero_ulp_1032,
+                            )
+                        },
+                        |entry, eff_len| {
+                            if !use_fallback_1132 {
+                                return false;
+                            }
+                            let zero_ulp_1032 =
+                                leansonic_core::generated_low_ir::can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                                    eff_len as u64,
+                                    entry.tokens.len() as u64,
+                                    max_b_pf,
+                                    gdn_is_exact_fp32,
+                                    !entry.pure_prefill_verified,
+                                );
+                            leansonic_core::generated_low_ir::should_fallback_shorter_ram_exact_1132_ir(
+                                entry.pure_prefill_verified,
+                                entry.gdn_exact_fp32,
+                                gdn_is_exact_fp32,
+                                true,
+                                zero_ulp_1032,
+                            )
+                        },
+                    )
             } else {
                 self.park_pool.take_longest_prefix_respelled_matching(
                     &self.model_key,
@@ -14061,6 +14118,614 @@ mod qwen4_668_tests {
             eprintln!(
                 "[#1098 BOUNDARIES] ALL 6 GPU boundary, respell, cancel, decode-purity & corrupt checks PASSED 100% 0-ULP!"
             );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires physical Blackwell GPU and Qwen4 weights via Q4_TEST_WEIGHTS_DIR"]
+    fn bench_ram_exact_fallback_1132_abba() {
+        let weights_dir = std::env::var("Q4_TEST_WEIGHTS_DIR")
+            .unwrap_or_else(|_| "/models/canonical/qwen4-35b-a3b-nvfp4-mtp1207".to_string());
+        let rounds: usize = std::env::var("Q4_1132_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(12);
+        let gen_tokens: usize = std::env::var("Q4_1132_GEN")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(32);
+        let only_filter = std::env::var("Q4_1132_ONLY").unwrap_or_default();
+        let should_run = |name: &str| -> bool {
+            only_filter.is_empty() || only_filter.split(',').any(|f| f.trim() == name)
+        };
+        let kv_mode = std::env::var("LEANSONIC_KV").unwrap_or_else(|_| "fp16".to_string());
+
+        let max_ctx = 66_048usize;
+        let mut gpu = leansonic_core::qwen4_gpu::Qwen4GpuEngine::load_from_dir(
+            std::path::Path::new(&weights_dir),
+            max_ctx,
+        )
+        .expect("load Qwen4 GPU engine for #1132");
+        gpu.init_slots(1).expect("init_slots(1)");
+        let max_b = gpu.prefill_max_b();
+        assert_eq!(max_b, 18_432, "expected max_b=18432 for #1132");
+        eprintln!(
+            "[#1132] Loaded Q4 kv={kv_mode} max_ctx={max_ctx} max_b={max_b} rounds={rounds} gen={gen_tokens}"
+        );
+
+        let k_len = 65_536usize;
+        let s_len = 45_056usize;
+        let s_bad_len = 47_104usize;
+        let p_base: Vec<u32> = (0..k_len)
+            .map(|i| 1_000 + ((i * 31 + 7) % 50_000) as u32)
+            .collect();
+        let s_base: Vec<u32> = p_base[..s_len].to_vec();
+        let s_bad_base: Vec<u32> = p_base[..s_bad_len].to_vec();
+        let x_512: Vec<u32> = (0..512usize).map(|i| 120_000 + i as u32).collect();
+        let y_512: Vec<u32> = (0..512usize).map(|i| 130_000 + i as u32).collect();
+        let z_512: Vec<u32> = (0..512usize).map(|i| 135_000 + i as u32).collect();
+
+        let make_ext = |base: &[u32], tag: u32, len: usize| -> Vec<u32> {
+            let mut v = Vec::with_capacity(base.len() + len);
+            v.extend_from_slice(base);
+            for i in 0..len {
+                v.push(tag + i as u32);
+            }
+            v
+        };
+        let t_p16 = make_ext(&p_base, 140_000, 16);
+        let p_plus_31 = make_ext(&p_base, 141_000, 31);
+        let p_plus_32 = make_ext(&p_base, 142_000, 32);
+        let p_plus_128 = make_ext(&p_base, 143_000, 128);
+        let s_branch_128 = make_ext(&s_base, 146_000, 128);
+
+        let logits_sha = |g: &leansonic_core::qwen4_gpu::Qwen4GpuEngine| -> String {
+            f32_slice_sha256(&g.read_logits().unwrap())
+        };
+        let cold_oracle = |g: &mut leansonic_core::qwen4_gpu::Qwen4GpuEngine,
+                           prompt: &[u32]|
+         -> (Vec<u32>, Vec<String>) {
+            g.reset_slot(0).unwrap();
+            let mut tok = g.prefill_slot_chunk(0, prompt, true).unwrap();
+            let mut ids = Vec::with_capacity(gen_tokens);
+            let mut shas = Vec::with_capacity(gen_tokens);
+            for step in 0..gen_tokens {
+                ids.push(tok);
+                shas.push(logits_sha(g));
+                if step + 1 < gen_tokens {
+                    tok = g.forward_batch_decode_slots(&[0], &[tok]).unwrap()[0];
+                }
+            }
+            (ids, shas)
+        };
+        let (ref_t_ids, ref_t_shas) = cold_oracle(&mut gpu, &t_p16);
+        let (ref_p128_ids, ref_p128_shas) = cold_oracle(&mut gpu, &p_plus_128);
+        let (ref_p31_ids, ref_p31_shas) = if should_run("controls") {
+            cold_oracle(&mut gpu, &p_plus_31)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let (ref_p32_ids, ref_p32_shas) = if should_run("controls") {
+            cold_oracle(&mut gpu, &p_plus_32)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let (ref_sbr_ids, ref_sbr_shas) = if should_run("s_branch") {
+            cold_oracle(&mut gpu, &s_branch_128)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        let read_rss_kib = || -> (usize, usize) {
+            let txt = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+            let mut rss = 0usize;
+            let mut hwm = 0usize;
+            for line in txt.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:") {
+                    rss = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                } else if let Some(rest) = line.strip_prefix("VmHWM:") {
+                    hwm = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                }
+            }
+            (rss, hwm)
+        };
+        let vram_used_mib = |g: &leansonic_core::qwen4_gpu::Qwen4GpuEngine| -> usize {
+            let (free, total) = g.ctx.mem_info().unwrap_or((0, 0));
+            total.saturating_sub(free) / (1024 * 1024)
+        };
+        let pct = |v: &mut [f64], p: f64| -> f64 {
+            v.sort_by(|a, b| a.total_cmp(b));
+            if v.is_empty() {
+                return 0.0;
+            }
+            if (p - 0.5).abs() < 1e-9 && v.len().is_multiple_of(2) {
+                return 0.5 * (v[v.len() / 2 - 1] + v[v.len() / 2]);
+            }
+            let idx = ((v.len() as f64 - 1.0) * p).round() as usize;
+            v[idx.min(v.len() - 1)]
+        };
+
+        let gib4: usize = 4 * 1024 * 1024 * 1024;
+
+        let setup_two = |g: &mut leansonic_core::qwen4_gpu::Qwen4GpuEngine,
+                         first_base: &[u32],
+                         second_base: Option<&[u32]>,
+                         arm_b: bool|
+         -> (Q4SlotCacheManager, usize, usize) {
+            let mut mgr = Q4SlotCacheManager::new(1, gib4, g.kv_is_nvfp4(), g.kv_mode_label());
+            mgr.gdn_mode = GdnRestQuantMode::ExactFp32;
+            mgr.park_mode = PromptParkMode::Auto;
+            mgr.enable_ram_pre_take_filter_1098 = true;
+            mgr.enable_ram_exact_fallback_1132 = arm_b;
+            g.reset_slot(0).unwrap();
+
+            // 1. first_base -> X(512)
+            let (s0, r0, _) = mgr
+                .acquire_and_prepare_respelled(g, first_base, None)
+                .unwrap();
+            assert_eq!(r0, 0);
+            let _ = g.prefill_slot_chunk(s0, first_base, false).unwrap();
+            mgr.release_completed(g, s0, first_base.to_vec());
+
+            let (sx, rx, _) = mgr.acquire_and_prepare_respelled(g, &x_512, None).unwrap();
+            assert_eq!(rx, 0);
+            let _ = g.prefill_slot_chunk(sx, &x_512, false).unwrap();
+            mgr.release_completed(g, sx, x_512.clone());
+            let first_bytes = mgr.park_pool.used_bytes();
+
+            let mut second_bytes = 0usize;
+            if let Some(sb) = second_base {
+                // 2. second_base -> Y(512)
+                let (ss, rs, _) = mgr.acquire_and_prepare_respelled(g, sb, None).unwrap();
+                assert_eq!(rs, 0);
+                let _ = g.prefill_slot_chunk(ss, sb, false).unwrap();
+                mgr.release_completed(g, ss, sb.to_vec());
+
+                let (sy, ry, _) = mgr.acquire_and_prepare_respelled(g, &y_512, None).unwrap();
+                assert_eq!(ry, 0);
+                let _ = g.prefill_slot_chunk(sy, &y_512, false).unwrap();
+                mgr.release_completed(g, sy, y_512.clone());
+                second_bytes = mgr.park_pool.used_bytes().saturating_sub(first_bytes);
+                assert_eq!(mgr.park_pool.len(), 2, "pool must hold both P and S");
+                assert_eq!(mgr.park_pool.restores, 0);
+                assert!(
+                    mgr.park_pool
+                        .entries()
+                        .iter()
+                        .all(|e| e.pure_prefill_verified && e.gdn_exact_fp32),
+                    "both entries must be pure ExactFp32"
+                );
+            } else {
+                assert_eq!(mgr.park_pool.len(), 1);
+                assert_eq!(mgr.park_pool.restores, 0);
+            }
+            (mgr, first_bytes, second_bytes)
+        };
+
+        let run_step_verify = |g: &mut leansonic_core::qwen4_gpu::Qwen4GpuEngine,
+                               mgr: &mut Q4SlotCacheManager,
+                               prompt: &[u32],
+                               dec: Option<&dyn leansonic_core::sticky_slot::TokenByteDecoder>,
+                               ref_ids: &[u32],
+                               ref_shas: &[String]|
+         -> (usize, usize, f64, f64, f64) {
+            let t0 = Instant::now();
+            let (slot, reuse, eff) = mgr.acquire_and_prepare_respelled(g, prompt, dec).unwrap();
+            let prep_ms = t0.elapsed().as_secs_f64() * 1e3;
+            let eff_slice: &[u32] = eff.as_deref().unwrap_or(prompt);
+            let rows = eff_slice.len().saturating_sub(reuse);
+            let mut tok = g
+                .prefill_slot_chunk(slot, &eff_slice[reuse..], true)
+                .unwrap();
+            let ttft_ms = t0.elapsed().as_secs_f64() * 1e3;
+            let td = Instant::now();
+            for step in 0..gen_tokens {
+                if !ref_ids.is_empty() {
+                    assert_eq!(tok, ref_ids[step], "0-ULP token mismatch at step {step}");
+                    assert_eq!(
+                        logits_sha(g),
+                        ref_shas[step],
+                        "0-ULP logits SHA mismatch at step {step}"
+                    );
+                }
+                if step + 1 < gen_tokens {
+                    tok = g.forward_batch_decode_slots(&[slot], &[tok]).unwrap()[0];
+                }
+            }
+            let dec_s = td.elapsed().as_secs_f64();
+            let dec_tps = (gen_tokens.saturating_sub(1)) as f64 / dec_s.max(1e-9);
+            mgr.release_completed(g, slot, eff_slice.to_vec());
+            (reuse, rows, prep_ms, ttft_ms, dec_tps)
+        };
+
+        let run_prefill_only = |g: &mut leansonic_core::qwen4_gpu::Qwen4GpuEngine,
+                                mgr: &mut Q4SlotCacheManager,
+                                prompt: &[u32]|
+         -> (usize, usize, f64) {
+            let t0 = Instant::now();
+            let (slot, reuse, eff) = mgr.acquire_and_prepare_respelled(g, prompt, None).unwrap();
+            let eff_slice: &[u32] = eff.as_deref().unwrap_or(prompt);
+            let rows = eff_slice.len().saturating_sub(reuse);
+            let _ = g
+                .prefill_slot_chunk(slot, &eff_slice[reuse..], false)
+                .unwrap();
+            let ms = t0.elapsed().as_secs_f64() * 1e3;
+            mgr.release_completed(g, slot, eff_slice.to_vec());
+            (reuse, rows, ms)
+        };
+
+        // 1. Primary #1132 ABBA (`N = 12` after warmup): (P, S) -> T=P+16 -> Z(512) -> P+128
+        if should_run("primary") {
+            let mut a_t = Vec::new();
+            let mut b_t = Vec::new();
+            let mut a_seq = Vec::new();
+            let mut b_seq = Vec::new();
+            let mut a_p128 = Vec::new();
+            let mut b_p128 = Vec::new();
+            let mut a_prep = Vec::new();
+            let mut b_prep = Vec::new();
+            let mut a_tps = Vec::new();
+            let mut b_tps = Vec::new();
+            let mut s_h2d_bytes = 0usize;
+            let mut peak_vram_a = 0usize;
+            let mut peak_vram_b = 0usize;
+            let mut max_pool_plus_spare_b = 0usize;
+            let mut max_rss_a = 0usize;
+            let mut max_rss_b = 0usize;
+            let mut wins = 0usize;
+
+            for r in 0..=rounds {
+                let order = if r % 2 == 0 {
+                    [false, true]
+                } else {
+                    [true, false]
+                };
+                let mut pair_a = 0.0f64;
+                let mut pair_b = 0.0f64;
+                for arm_b in order {
+                    let (mut mgr, _p_bytes, s_bytes) =
+                        setup_two(&mut gpu, &p_base, Some(&s_base), arm_b);
+                    s_h2d_bytes = s_bytes;
+                    // Verify #1112 peek == take 1-to-1 before take
+                    let peek_len = mgr.peek_ram_zero_ulp_reuse_len(&t_p16, max_b as u64, 1, None);
+                    assert_eq!(peek_len, if arm_b { s_len } else { 0 });
+
+                    let (rt, rowst, prep_ms, t_ms, t_tps) =
+                        run_step_verify(&mut gpu, &mut mgr, &t_p16, None, &ref_t_ids, &ref_t_shas);
+                    if arm_b {
+                        assert_eq!(rt, s_len, "B must rescue S=45056");
+                        assert_eq!(rowst, k_len + 16 - s_len);
+                        assert_eq!(mgr.park_pool.len(), 1, "B must keep P intact");
+                        assert_eq!(mgr.park_pool.entries()[0].tokens.len(), k_len);
+                        assert_eq!(mgr.park_pool.pre_take_fallback_rescues_1132, 1);
+                        assert_eq!(mgr.park_pool.pre_take_candidate_rejects_1132, 1);
+                        assert_eq!(mgr.park_pool.pre_take_rejects_1098, 0);
+                    } else {
+                        assert_eq!(rt, 0, "A must miss T=P+16");
+                        assert_eq!(rowst, k_len + 16);
+                        assert_eq!(mgr.park_pool.len(), 2, "A keeps both P and S");
+                        assert_eq!(mgr.park_pool.pre_take_rejects_1098, 1);
+                    }
+                    let ps_b = mgr.park_pool.used_bytes() + mgr.park_pool.spare_kv_bytes();
+                    if arm_b {
+                        max_pool_plus_spare_b = max_pool_plus_spare_b.max(ps_b);
+                    }
+                    assert!(ps_b <= gib4, "pool+spare must stay <= 4 GiB");
+
+                    // Z(512) -> P+128
+                    let (_, _, z_ms) = run_prefill_only(&mut gpu, &mut mgr, &z_512);
+                    let (rp128, rows128, _, p128_ms, _p128_tps) = run_step_verify(
+                        &mut gpu,
+                        &mut mgr,
+                        &p_plus_128,
+                        None,
+                        &ref_p128_ids,
+                        &ref_p128_shas,
+                    );
+                    assert_eq!(rp128, k_len, "both arms must preserve and restore P=65536");
+                    assert_eq!(rows128, 128);
+                    let seq_ms = t_ms + z_ms + p128_ms;
+
+                    let vm = vram_used_mib(&gpu);
+                    let (rss, _) = read_rss_kib();
+                    if arm_b {
+                        peak_vram_b = peak_vram_b.max(vm);
+                        max_rss_b = max_rss_b.max(rss);
+                        pair_b = t_ms;
+                        if r > 0 {
+                            b_t.push(t_ms);
+                            b_seq.push(seq_ms);
+                            b_p128.push(p128_ms);
+                            b_prep.push(prep_ms);
+                            b_tps.push(t_tps);
+                        }
+                    } else {
+                        peak_vram_a = peak_vram_a.max(vm);
+                        max_rss_a = max_rss_a.max(rss);
+                        pair_a = t_ms;
+                        if r > 0 {
+                            a_t.push(t_ms);
+                            a_seq.push(seq_ms);
+                            a_p128.push(p128_ms);
+                            a_prep.push(prep_ms);
+                            a_tps.push(t_tps);
+                        }
+                    }
+                }
+                if r > 0 && pair_b < pair_a {
+                    wins += 1;
+                }
+            }
+            let (_, hwm_kib) = read_rss_kib();
+            let med_at = pct(&mut a_t, 0.5);
+            let p95_at = pct(&mut a_t, 0.95);
+            let med_bt = pct(&mut b_t, 0.5);
+            let p95_bt = pct(&mut b_t, 0.95);
+            let med_as = pct(&mut a_seq, 0.5);
+            let med_bs = pct(&mut b_seq, 0.5);
+            let med_ap128 = pct(&mut a_p128, 0.5);
+            let med_bp128 = pct(&mut b_p128, 0.5);
+            let med_aprep = pct(&mut a_prep, 0.5);
+            let med_bprep = pct(&mut b_prep, 0.5);
+            let med_atps = pct(&mut a_tps, 0.5);
+            let med_btps = pct(&mut b_tps, 0.5);
+            eprintln!(
+                "[#1132 PRIMARY N={rounds}] T_TTFT med={med_at:.2}->{med_bt:.2}ms ({:+.2}%, p95={p95_at:.2}->{p95_bt:.2}ms, wins={wins}/{rounds}) | \
+                 H2D_prep={med_aprep:.2}->{med_bprep:.2}ms ({:.1}MiB) | Seq_total={med_as:.2}->{med_bs:.2}ms ({:+.2}%) | \
+                 P+128={med_ap128:.2}->{med_bp128:.2}ms | Dec={med_atps:.1}->{med_btps:.1}tok/s ({:+.2}%) | \
+                 VRAM={peak_vram_a}->{peak_vram_b}MiB | Pool+Spare={:.1}MiB | RSS={:.0}->{:.0}MiB HWM={:.0}MiB",
+                (med_bt - med_at) / med_at * 100.0,
+                s_h2d_bytes as f64 / (1024.0 * 1024.0),
+                (med_bs - med_as) / med_as * 100.0,
+                (med_btps - med_atps) / med_atps * 100.0,
+                max_pool_plus_spare_b as f64 / (1024.0 * 1024.0),
+                max_rss_a as f64 / 1024.0,
+                max_rss_b as f64 / 1024.0,
+                hwm_kib as f64 / 1024.0,
+            );
+        }
+
+        // 2. Separate-branch trade-off (`T=P+16` then `Z` then `S_branch=S+128`)
+        if should_run("s_branch") {
+            let mut a_tot = Vec::new();
+            let mut b_tot = Vec::new();
+            let mut a_sbr = Vec::new();
+            let mut b_sbr = Vec::new();
+            let br_rounds = rounds.min(6);
+            for r in 0..=br_rounds {
+                for arm_b in [false, true] {
+                    let (mut mgr, _, _) = setup_two(&mut gpu, &p_base, Some(&s_base), arm_b);
+                    let (_, _, _, t_ms, _) =
+                        run_step_verify(&mut gpu, &mut mgr, &t_p16, None, &ref_t_ids, &ref_t_shas);
+                    let (_, _, z_ms) = run_prefill_only(&mut gpu, &mut mgr, &z_512);
+                    let (rsbr, _, _, sbr_ms, _) = run_step_verify(
+                        &mut gpu,
+                        &mut mgr,
+                        &s_branch_128,
+                        None,
+                        &ref_sbr_ids,
+                        &ref_sbr_shas,
+                    );
+                    assert_eq!(rsbr, if arm_b { 0 } else { s_len });
+                    let tot = t_ms + z_ms + sbr_ms;
+                    if r > 0 {
+                        if arm_b {
+                            b_tot.push(tot);
+                            b_sbr.push(sbr_ms);
+                        } else {
+                            a_tot.push(tot);
+                            a_sbr.push(sbr_ms);
+                        }
+                    }
+                }
+            }
+            let ma = pct(&mut a_tot, 0.5);
+            let mb = pct(&mut b_tot, 0.5);
+            let msa = pct(&mut a_sbr, 0.5);
+            let msb = pct(&mut b_sbr, 0.5);
+            eprintln!(
+                "[#1132 S_BRANCH N={br_rounds}] T+Z+S_branch total={ma:.2}->{mb:.2}ms ({:+.2}%) | S_branch={msa:.2}->{msb:.2}ms",
+                (mb - ma) / ma * 100.0
+            );
+        }
+
+        // 3. Controls: P-only, normal hit P+128, both-rejected S=47104, reverse order,
+        //    tails 31/32/128, loop mismatch, decode-mixed P, BPE respell, #1112 concurrent peek
+        if should_run("controls") {
+            let ctrl_rounds = rounds.min(6);
+            // 3a. P-only all-reject control (A vs B)
+            let (mut ap_only, mut bp_only) = (Vec::new(), Vec::new());
+            for r in 0..=ctrl_rounds {
+                for arm_b in [false, true] {
+                    let (mut mgr, _, _) = setup_two(&mut gpu, &p_base, None, arm_b);
+                    let (rt, _, _, ms, _) =
+                        run_step_verify(&mut gpu, &mut mgr, &t_p16, None, &ref_t_ids, &ref_t_shas);
+                    assert_eq!(rt, 0);
+                    if r > 0 {
+                        if arm_b {
+                            bp_only.push(ms);
+                        } else {
+                            ap_only.push(ms);
+                        }
+                    }
+                }
+            }
+            // 3b. Normal longest hit P+128 control (A vs B, zero rescan)
+            let (mut anorm, mut bnorm) = (Vec::new(), Vec::new());
+            for r in 0..=ctrl_rounds {
+                for arm_b in [false, true] {
+                    let (mut mgr, _, _) = setup_two(&mut gpu, &p_base, Some(&s_base), arm_b);
+                    let (rp, _, _, ms, _) = run_step_verify(
+                        &mut gpu,
+                        &mut mgr,
+                        &p_plus_128,
+                        None,
+                        &ref_p128_ids,
+                        &ref_p128_shas,
+                    );
+                    assert_eq!(rp, k_len);
+                    assert_eq!(mgr.park_pool.pre_take_fallback_rescues_1132, 0);
+                    if r > 0 {
+                        if arm_b {
+                            bnorm.push(ms);
+                        } else {
+                            anorm.push(ms);
+                        }
+                    }
+                }
+            }
+            // 3c. Both rejected (P=65536 + S=47104 on T=P+16)
+            let (mut aboth, mut bboth) = (Vec::new(), Vec::new());
+            for r in 0..=ctrl_rounds {
+                for arm_b in [false, true] {
+                    let (mut mgr, _, _) = setup_two(&mut gpu, &p_base, Some(&s_bad_base), arm_b);
+                    assert_eq!(
+                        mgr.peek_ram_zero_ulp_reuse_len(&t_p16, max_b as u64, 1, None),
+                        0
+                    );
+                    let (rt, _, _, ms, _) =
+                        run_step_verify(&mut gpu, &mut mgr, &t_p16, None, &ref_t_ids, &ref_t_shas);
+                    assert_eq!(rt, 0);
+                    assert_eq!(mgr.park_pool.len(), 2);
+                    assert_eq!(mgr.park_pool.pre_take_rejects_1098, 1);
+                    if arm_b {
+                        assert_eq!(mgr.park_pool.pre_take_candidate_rejects_1132, 2);
+                        assert_eq!(mgr.park_pool.pre_take_fallback_rescues_1132, 0);
+                    }
+                    if r > 0 {
+                        if arm_b {
+                            bboth.push(ms);
+                        } else {
+                            aboth.push(ms);
+                        }
+                    }
+                }
+            }
+            eprintln!(
+                "[#1132 CONTROLS N={ctrl_rounds}] P-only p95={:.2}->{:.2}ms ({:+.2}%) | NormalHit p95={:.2}->{:.2}ms ({:+.2}%) | BothRej(47104) p95={:.2}->{:.2}ms ({:+.2}%)",
+                pct(&mut ap_only, 0.95), pct(&mut bp_only, 0.95),
+                (pct(&mut bp_only, 0.95) - pct(&mut ap_only, 0.95)) / pct(&mut ap_only, 0.95) * 100.0,
+                pct(&mut anorm, 0.95), pct(&mut bnorm, 0.95),
+                (pct(&mut bnorm, 0.95) - pct(&mut anorm, 0.95)) / pct(&mut anorm, 0.95) * 100.0,
+                pct(&mut aboth, 0.95), pct(&mut bboth, 0.95),
+                (pct(&mut bboth, 0.95) - pct(&mut aboth, 0.95)) / pct(&mut aboth, 0.95) * 100.0,
+            );
+
+            // 3d. Reverse order (S parked first, then P supersedes S via #966)
+            {
+                let mut mgr =
+                    Q4SlotCacheManager::new(1, gib4, gpu.kv_is_nvfp4(), gpu.kv_mode_label());
+                mgr.gdn_mode = GdnRestQuantMode::ExactFp32;
+                mgr.park_mode = PromptParkMode::Auto;
+                gpu.reset_slot(0).unwrap();
+                let _ = run_prefill_only(&mut gpu, &mut mgr, &s_base);
+                let _ = run_prefill_only(&mut gpu, &mut mgr, &x_512);
+                assert_eq!(mgr.park_pool.len(), 1);
+                let _ = run_prefill_only(&mut gpu, &mut mgr, &p_base);
+                let _ = run_prefill_only(&mut gpu, &mut mgr, &y_512);
+                assert_eq!(
+                    mgr.park_pool.len(),
+                    1,
+                    "reverse order: P supersedes S via #966"
+                );
+                assert_eq!(mgr.park_pool.entries()[0].tokens.len(), k_len);
+                let (rt, _, _) = run_prefill_only(&mut gpu, &mut mgr, &t_p16);
+                assert_eq!(rt, 0);
+            }
+            // 3e. Tails 31 (rescues S=45056) -> Z -> 32 (hits P=65536), both 0-ULP!
+            {
+                let (mut mgr, _, _) = setup_two(&mut gpu, &p_base, Some(&s_base), true);
+                let (r31, _, _, _, _) = run_step_verify(
+                    &mut gpu,
+                    &mut mgr,
+                    &p_plus_31,
+                    None,
+                    &ref_p31_ids,
+                    &ref_p31_shas,
+                );
+                assert_eq!(r31, s_len);
+                let _ = run_prefill_only(&mut gpu, &mut mgr, &z_512);
+                let (r32, _, _, _, _) = run_step_verify(
+                    &mut gpu,
+                    &mut mgr,
+                    &p_plus_32,
+                    None,
+                    &ref_p32_ids,
+                    &ref_p32_shas,
+                );
+                assert_eq!(r32, k_len);
+            }
+            // 3f. Loop mismatch & decode-mixed P controls
+            {
+                let (mut mgr, _, _) = setup_two(&mut gpu, &p_base, Some(&s_base), true);
+                assert_eq!(
+                    mgr.peek_ram_zero_ulp_reuse_len(&t_p16, max_b as u64, 2, None),
+                    0
+                );
+                // Re-park P with decode-mixed provenance (pure_prefill_verified=false) -> fallback MUST NOT fire!
+                let popped_p = mgr
+                    .park_pool
+                    .take_longest_prefix_respelled_matching(
+                        &mgr.model_key,
+                        &mgr.quant_mode,
+                        Some(1),
+                        &p_plus_128,
+                        None,
+                    )
+                    .unwrap()
+                    .0;
+                assert!(mgr.park_pool.park_with_checkpoints_and_provenance(
+                    popped_p.key,
+                    popped_p.tokens,
+                    popped_p.snapshot,
+                    &[],
+                    false,
+                    true,
+                ));
+                assert_eq!(
+                    mgr.peek_ram_zero_ulp_reuse_len(&t_p16, max_b as u64, 1, None),
+                    0
+                );
+                let (rt, _, _) = run_prefill_only(&mut gpu, &mut mgr, &t_p16);
+                assert_eq!(rt, 0);
+                assert_eq!(mgr.park_pool.pre_take_fallback_rescues_1132, 0);
+            }
+            // 3g. BPE respell control: exact-ID rejection does NOT fall through to BPE respell
+            {
+                struct MapDec(std::collections::HashMap<u32, Vec<u8>>);
+                impl leansonic_core::sticky_slot::TokenByteDecoder for MapDec {
+                    fn token_bytes(&self, id: u32) -> &[u8] {
+                        self.0.get(&id).map_or(&[], Vec::as_slice)
+                    }
+                    fn is_special_token(&self, _id: u32) -> bool {
+                        false
+                    }
+                }
+                let mut map = std::collections::HashMap::new();
+                for &id in &p_base {
+                    map.entry(id)
+                        .or_insert_with(|| format!("t{id}_").into_bytes());
+                }
+                for &id in &t_p16[k_len..] {
+                    map.entry(id)
+                        .or_insert_with(|| format!("e{id}_").into_bytes());
+                }
+                let dec = MapDec(map);
+                let (mgr, _, _) = setup_two(&mut gpu, &p_base, Some(&s_bad_base), true);
+                assert_eq!(
+                    mgr.peek_ram_zero_ulp_reuse_len(&t_p16, max_b as u64, 1, Some(&dec)),
+                    0
+                );
+            }
+            eprintln!("[#1132 CONTROLS] ALL boundary/reverse/loop/decode/BPE/#1112 checks PASSED 100% 0-ULP!");
         }
     }
 

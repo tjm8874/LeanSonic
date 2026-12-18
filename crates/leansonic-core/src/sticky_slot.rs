@@ -3115,8 +3115,19 @@ pub struct PromptParkPool {
     pub superseded_drops: u64,
     /// Issue `#1098`: Number of matched parked RAM entries preserved (NOT popped) because the
     /// caller's pre-take eligibility guard (e.g. `#1032` short suffix / mode / purity) rejected
-    /// reuse for the current prompt alone.
+    /// reuse for the current prompt alone (whole-request non-destructive miss).
     pub pre_take_rejects_1098: u64,
+    /// Issue `#1132`: Number of individual matched parked RAM candidates rejected by the pre-take
+    /// eligibility guard (counted per rejected candidate, including longest `P` rejected before
+    /// a shorter exact-ID fallback `S` rescues the request, and all rejected candidates on miss).
+    pub pre_take_candidate_rejects_1132: u64,
+    /// Issue `#1132`: Number of requests rescued by popping a shorter eligible exact-ID parked
+    /// snapshot `S` when the longest pure `ExactFp32` exact-ID snapshot `P` was rejected solely
+    /// by `#1032` tail-length eligibility (while leaving `P` untouched for subsequent turns).
+    pub pre_take_fallback_rescues_1132: u64,
+    /// Issue `#1132`: Number of fallback evaluations where `>= 2` exact-ID prefix candidates
+    /// coexisted in the RAM pool.
+    pub pre_take_multi_exact_on_fallback_1132: u64,
 }
 
 /// Longest common token prefix length (`#966`).
@@ -3152,6 +3163,15 @@ pub fn is_superseded_tail_snapshot_966(
     )
 }
 
+#[derive(Default)]
+struct RamSelectOutcome1132 {
+    selected: Option<(usize, Option<usize>, usize)>,
+    used_shorter_fallback: bool,
+    candidate_rejects: u64,
+    request_miss: bool,
+    multi_exact_seen: bool,
+}
+
 impl PromptParkPool {
     pub fn new(budget_bytes: usize) -> Self {
         Self {
@@ -3168,6 +3188,9 @@ impl PromptParkPool {
             heap_trims: 0,
             superseded_drops: 0,
             pre_take_rejects_1098: 0,
+            pre_take_candidate_rejects_1132: 0,
+            pre_take_fallback_rescues_1132: 0,
+            pre_take_multi_exact_on_fallback_1132: 0,
         }
     }
 
@@ -3187,6 +3210,11 @@ impl PromptParkPool {
     #[inline]
     pub fn used_bytes(&self) -> usize {
         self.used_bytes
+    }
+
+    #[inline]
+    pub fn entries(&self) -> &[ParkedPromptEntry] {
+        &self.entries
     }
 
     /// Returns `true` iff `entry_bytes` can fit inside the pool's total configured budget
@@ -3637,6 +3665,133 @@ impl PromptParkPool {
         Some((idx, respell_prompt_end, eff_len))
     }
 
+    /// Issue `#1132`: Pure read-only candidate selection with optional shorter exact-ID fallback,
+    /// shared 1-to-1 between [`Self::peek_longest_prefix_respelled_matching_with_fallback_1132`]
+    /// and [`Self::take_longest_prefix_respelled_matching_with_fallback_1132`].
+    ///
+    /// - Fast path: evaluates `allow_selected` on the longest candidate first with ZERO extra
+    ///   prefix scans when accepted.
+    /// - Fallback path (`#1132`): ONLY when the longest candidate was an exact-ID match
+    ///   (`respell_prompt_end.is_none()`) AND `allow_shorter_exact_fallback(&entry, eff_len)`
+    ///   returns `true` (certified by Lean 4 `should_fallback_shorter_ram_exact_1132_ir` as
+    ///   pure-prefill `ExactFp32` + matching loop + rejected solely by `#1032` tail length),
+    ///   scans remaining exact-ID strict-prefix candidates (`idx != longest_idx`), independently
+    ///   validates each via `allow_selected`, and selects the longest eligible one (first-seen
+    ///   tie-breaking). Never falls back to BPE respelling when an exact match existed.
+    #[allow(clippy::too_many_arguments)]
+    fn select_eligible_prefix_respelled_matching_1132(
+        &self,
+        model_sha: &str,
+        quant_mode: &str,
+        expected_loop_passes: Option<u32>,
+        prompt: &[u32],
+        dec: Option<&dyn TokenByteDecoder>,
+        allow_selected: impl Fn(&ParkedPromptEntry, usize) -> bool,
+        allow_shorter_exact_fallback: impl Fn(&ParkedPromptEntry, usize) -> bool,
+    ) -> RamSelectOutcome1132 {
+        let Some((idx, respell_prompt_end, eff_len)) = self
+            .select_longest_prefix_respelled_matching(
+                model_sha,
+                quant_mode,
+                expected_loop_passes,
+                prompt,
+                dec,
+            )
+        else {
+            return RamSelectOutcome1132::default();
+        };
+        if allow_selected(&self.entries[idx], eff_len) {
+            return RamSelectOutcome1132 {
+                selected: Some((idx, respell_prompt_end, eff_len)),
+                used_shorter_fallback: false,
+                candidate_rejects: 0,
+                request_miss: false,
+                multi_exact_seen: false,
+            };
+        }
+        if respell_prompt_end.is_none() && allow_shorter_exact_fallback(&self.entries[idx], eff_len)
+        {
+            let loop_ok = |e: &ParkedPromptEntry| {
+                expected_loop_passes.is_none_or(|lp| e.key.loop_passes == lp)
+            };
+            let mut best_fb: Option<(usize, usize)> = None;
+            let mut fb_rejects: u64 = 0;
+            let mut saw_other_exact = false;
+            for (cand_idx, e) in self.entries.iter().enumerate() {
+                if cand_idx == idx {
+                    continue;
+                }
+                let n = e.tokens.len();
+                if e.key.model_sha == model_sha
+                    && e.key.quant_mode == quant_mode
+                    && loop_ok(e)
+                    && n > 0
+                    && n < prompt.len()
+                    && prompt[..n] == e.tokens[..]
+                {
+                    saw_other_exact = true;
+                    if allow_selected(e, prompt.len()) {
+                        if best_fb.is_none_or(|(_, best_n)| n > best_n) {
+                            best_fb = Some((cand_idx, n));
+                        }
+                    } else {
+                        fb_rejects = fb_rejects.saturating_add(1);
+                    }
+                }
+            }
+            if let Some((fb_idx, _)) = best_fb {
+                return RamSelectOutcome1132 {
+                    selected: Some((fb_idx, None, prompt.len())),
+                    used_shorter_fallback: true,
+                    candidate_rejects: 1u64.saturating_add(fb_rejects),
+                    request_miss: false,
+                    multi_exact_seen: saw_other_exact,
+                };
+            }
+            return RamSelectOutcome1132 {
+                selected: None,
+                used_shorter_fallback: false,
+                candidate_rejects: 1u64.saturating_add(fb_rejects),
+                request_miss: true,
+                multi_exact_seen: saw_other_exact,
+            };
+        }
+        RamSelectOutcome1132 {
+            selected: None,
+            used_shorter_fallback: false,
+            candidate_rejects: 1,
+            request_miss: true,
+            multi_exact_seen: false,
+        }
+    }
+
+    /// Issue `#1112` + `#1132`: Read-only, non-destructive candidate peek matching
+    /// [`Self::take_longest_prefix_respelled_matching_with_fallback_1132`] 1-to-1 without
+    /// `swap_remove`, LRU/stat mutation, or buffer clone.
+    #[allow(clippy::too_many_arguments)]
+    pub fn peek_longest_prefix_respelled_matching_with_fallback_1132(
+        &self,
+        model_sha: &str,
+        quant_mode: &str,
+        expected_loop_passes: Option<u32>,
+        prompt: &[u32],
+        dec: Option<&dyn TokenByteDecoder>,
+        allow_selected: impl Fn(&ParkedPromptEntry, usize) -> bool,
+        allow_shorter_exact_fallback: impl Fn(&ParkedPromptEntry, usize) -> bool,
+    ) -> Option<usize> {
+        let out = self.select_eligible_prefix_respelled_matching_1132(
+            model_sha,
+            quant_mode,
+            expected_loop_passes,
+            prompt,
+            dec,
+            allow_selected,
+            allow_shorter_exact_fallback,
+        );
+        out.selected
+            .map(|(idx, _, _)| self.entries[idx].tokens.len())
+    }
+
     /// Issue `#1112`: Read-only, non-destructive candidate peek matching
     /// [`Self::take_longest_prefix_respelled_matching_if`] 1-to-1 without `swap_remove`,
     /// LRU/stat mutation, or buffer clone.
@@ -3649,17 +3804,78 @@ impl PromptParkPool {
         dec: Option<&dyn TokenByteDecoder>,
         allow_selected: impl Fn(&ParkedPromptEntry, usize) -> bool,
     ) -> Option<usize> {
-        let (idx, _, eff_len) = self.select_longest_prefix_respelled_matching(
+        self.peek_longest_prefix_respelled_matching_with_fallback_1132(
             model_sha,
             quant_mode,
             expected_loop_passes,
             prompt,
             dec,
-        )?;
-        if !allow_selected(&self.entries[idx], eff_len) {
-            return None;
+            allow_selected,
+            |_, _| false,
+        )
+    }
+
+    /// Issue `#1098` + `#728` + `#1132`: Like [`Self::take_longest_prefix_respelled_matching_if`],
+    /// additionally supporting Lean 4–verified shorter exact-ID fallback when the longest exact-ID
+    /// candidate fails `allow_selected` AND passes `allow_shorter_exact_fallback`
+    /// (`should_fallback_shorter_ram_exact_1132_ir`).
+    ///
+    /// - Pops ONLY the selected entry (`swap_remove`), leaving any rejected longer entry `P`
+    ///   (and its `last_used` LRU timestamp) completely untouched.
+    /// - Separately accounts for per-candidate rejections (`pre_take_candidate_rejects_1132`),
+    ///   whole-request misses (`pre_take_rejects_1098`), and shorter-history rescues
+    ///   (`pre_take_fallback_rescues_1132`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn take_longest_prefix_respelled_matching_with_fallback_1132(
+        &mut self,
+        model_sha: &str,
+        quant_mode: &str,
+        expected_loop_passes: Option<u32>,
+        prompt: &[u32],
+        dec: Option<&dyn TokenByteDecoder>,
+        allow_selected: impl Fn(&ParkedPromptEntry, usize) -> bool,
+        allow_shorter_exact_fallback: impl Fn(&ParkedPromptEntry, usize) -> bool,
+    ) -> Option<(ParkedPromptEntry, Option<Vec<u32>>)> {
+        let out = self.select_eligible_prefix_respelled_matching_1132(
+            model_sha,
+            quant_mode,
+            expected_loop_passes,
+            prompt,
+            dec,
+            allow_selected,
+            allow_shorter_exact_fallback,
+        );
+        if out.candidate_rejects > 0 {
+            self.pre_take_candidate_rejects_1132 = self
+                .pre_take_candidate_rejects_1132
+                .saturating_add(out.candidate_rejects);
         }
-        Some(self.entries[idx].tokens.len())
+        if out.multi_exact_seen {
+            self.pre_take_multi_exact_on_fallback_1132 =
+                self.pre_take_multi_exact_on_fallback_1132.saturating_add(1);
+        }
+        let Some((idx, respell_prompt_end, _eff_len)) = out.selected else {
+            if out.request_miss {
+                self.pre_take_rejects_1098 = self.pre_take_rejects_1098.saturating_add(1);
+            }
+            return None;
+        };
+        if out.used_shorter_fallback {
+            self.pre_take_fallback_rescues_1132 =
+                self.pre_take_fallback_rescues_1132.saturating_add(1);
+        }
+        let entry = self.entries.swap_remove(idx);
+        self.used_bytes = self
+            .used_bytes
+            .saturating_sub(entry.snapshot.resident_bytes());
+        self.restores += 1;
+        let eff = respell_prompt_end.map(|prompt_end| {
+            let mut v = Vec::with_capacity(entry.tokens.len() + (prompt.len() - prompt_end));
+            v.extend_from_slice(&entry.tokens);
+            v.extend_from_slice(&prompt[prompt_end..]);
+            v
+        });
+        Some((entry, eff))
     }
 
     /// Issue `#1098` + `#728`: Separates selection (exact token-ID prefix first, else BPE-respelled
@@ -3682,29 +3898,15 @@ impl PromptParkPool {
         dec: Option<&dyn TokenByteDecoder>,
         allow_selected: impl Fn(&ParkedPromptEntry, usize) -> bool,
     ) -> Option<(ParkedPromptEntry, Option<Vec<u32>>)> {
-        let (idx, respell_prompt_end, eff_len) = self.select_longest_prefix_respelled_matching(
+        self.take_longest_prefix_respelled_matching_with_fallback_1132(
             model_sha,
             quant_mode,
             expected_loop_passes,
             prompt,
             dec,
-        )?;
-        if !allow_selected(&self.entries[idx], eff_len) {
-            self.pre_take_rejects_1098 = self.pre_take_rejects_1098.saturating_add(1);
-            return None;
-        }
-        let entry = self.entries.swap_remove(idx);
-        self.used_bytes = self
-            .used_bytes
-            .saturating_sub(entry.snapshot.resident_bytes());
-        self.restores += 1;
-        let eff = respell_prompt_end.map(|prompt_end| {
-            let mut v = Vec::with_capacity(entry.tokens.len() + (prompt.len() - prompt_end));
-            v.extend_from_slice(&entry.tokens);
-            v.extend_from_slice(&prompt[prompt_end..]);
-            v
-        });
-        Some((entry, eff))
+            allow_selected,
+            |_, _| false,
+        )
     }
 
     /// Issue #728 (`Pop-Before-Park`, `HadamardKvStickySlot.lean::host_park_pop_before_park_ping_pong`):
@@ -7384,5 +7586,363 @@ mod statetier_nvfp4_tests {
             "preserved entry must not block normal LRU eviction"
         );
         assert!(tight.used_bytes() <= tight.budget_bytes());
+    }
+
+    #[test]
+    fn red_green_1132_ram_exact_fallback_peek_take_ownership_and_controls() {
+        use super::{ParkedPromptEntry, ParkedPromptSnapshot, PromptParkKey, PromptParkPool};
+        use crate::generated_low_ir::{
+            can_reuse_qwen4_prefix_zero_ulp_1032_ir, should_fallback_shorter_ram_exact_1132_ir,
+            should_take_parked_ram_entry_1098_ir,
+        };
+
+        let max_b: u64 = 18_432;
+        let p_toks: Vec<u32> = (0..65_536usize)
+            .map(|i| 1_000 + ((i * 31 + 7) % 50_000) as u32)
+            .collect();
+        let s_toks: Vec<u32> = p_toks[..45_056].to_vec();
+        let s_bad_toks: Vec<u32> = p_toks[..47_104].to_vec();
+        let mut p_plus_16 = p_toks.clone();
+        p_plus_16.extend((0..16u32).map(|i| 140_000 + i));
+        let mut p_plus_31 = p_toks.clone();
+        p_plus_31.extend((0..31u32).map(|i| 141_000 + i));
+        let mut p_plus_32 = p_toks.clone();
+        p_plus_32.extend((0..32u32).map(|i| 142_000 + i));
+        let mut p_plus_128 = p_toks.clone();
+        p_plus_128.extend((0..128u32).map(|i| 143_000 + i));
+
+        let snap = |bytes: usize| ParkedPromptSnapshot {
+            kv_bytes: vec![0xA5u8; bytes],
+            recurrent_bytes: vec![0x5Au8; 64],
+        };
+        let allow_fn = |entry: &ParkedPromptEntry, eff_len: usize| {
+            let zero_ulp = can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                eff_len as u64,
+                entry.tokens.len() as u64,
+                max_b,
+                true,
+                !entry.pure_prefill_verified,
+            );
+            should_take_parked_ram_entry_1098_ir(
+                entry.pure_prefill_verified,
+                entry.gdn_exact_fp32,
+                true,
+                true,
+                zero_ulp,
+            )
+        };
+        let fallback_fn = |entry: &ParkedPromptEntry, eff_len: usize| {
+            let zero_ulp = can_reuse_qwen4_prefix_zero_ulp_1032_ir(
+                eff_len as u64,
+                entry.tokens.len() as u64,
+                max_b,
+                true,
+                !entry.pure_prefill_verified,
+            );
+            should_fallback_shorter_ram_exact_1132_ir(
+                entry.pure_prefill_verified,
+                entry.gdn_exact_fp32,
+                true,
+                true,
+                zero_ulp,
+            )
+        };
+
+        // 1. Primary 2-entry scenario (P=65536 parked first, then S=45056):
+        //    Red baseline (fallback disabled) misses T=P+16; Green (#1132) rescues S=45056,
+        //    preserves P (content + LRU tick untouched), and P+128 then pops P directly!
+        let mut pool = PromptParkPool::new(16_384);
+        let key_p = PromptParkKey::from_tokens("q4", "fp16", &p_toks);
+        let key_s = PromptParkKey::from_tokens("q4", "fp16", &s_toks);
+        assert!(pool.park_with_checkpoints_and_provenance(
+            key_p.clone(),
+            p_toks.clone(),
+            snap(2048),
+            &[],
+            true,
+            true,
+        ));
+        assert!(pool.park_with_checkpoints_and_provenance(
+            key_s.clone(),
+            s_toks.clone(),
+            snap(1536),
+            &[],
+            true,
+            true,
+        ));
+        assert_eq!(pool.len(), 2);
+        let p_lru_before = pool.entries[0].last_used;
+        let used_before = pool.used_bytes();
+
+        // Red baseline (without #1132 fallback) sees None on peek
+        assert_eq!(
+            pool.peek_longest_prefix_respelled_matching_if(
+                "q4",
+                "fp16",
+                Some(1),
+                &p_plus_16,
+                None,
+                allow_fn,
+            ),
+            None
+        );
+        // Green (#1132): peek == 45056, zero mutation
+        assert_eq!(
+            pool.peek_longest_prefix_respelled_matching_with_fallback_1132(
+                "q4",
+                "fp16",
+                Some(1),
+                &p_plus_16,
+                None,
+                allow_fn,
+                fallback_fn,
+            ),
+            Some(45_056)
+        );
+        assert_eq!(pool.len(), 2);
+        assert_eq!(pool.used_bytes(), used_before);
+        assert_eq!(pool.restores, 0);
+
+        // Take on T=P+16 pops ONLY S (45056); P remains with identical LRU & bytes!
+        let (taken_s, eff_s) = pool
+            .take_longest_prefix_respelled_matching_with_fallback_1132(
+                "q4",
+                "fp16",
+                Some(1),
+                &p_plus_16,
+                None,
+                allow_fn,
+                fallback_fn,
+            )
+            .expect("must rescue S=45056");
+        assert!(eff_s.is_none());
+        assert_eq!(taken_s.tokens.len(), 45_056);
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool.entries[0].tokens.len(), 65_536);
+        assert_eq!(pool.entries[0].last_used, p_lru_before);
+        assert_eq!(pool.used_bytes(), 2048 + 64);
+        assert_eq!(pool.restores, 1);
+        assert_eq!(pool.pre_take_rejects_1098, 0);
+        assert_eq!(pool.pre_take_candidate_rejects_1132, 1);
+        assert_eq!(pool.pre_take_fallback_rescues_1132, 1);
+        assert_eq!(pool.pre_take_multi_exact_on_fallback_1132, 1);
+
+        // Subsequent P+128 pops P directly (no fallback, restores=2)
+        let (taken_p, _) = pool
+            .take_longest_prefix_respelled_matching_with_fallback_1132(
+                "q4",
+                "fp16",
+                Some(1),
+                &p_plus_128,
+                None,
+                allow_fn,
+                fallback_fn,
+            )
+            .expect("P must survive intact for P+128");
+        assert_eq!(taken_p.tokens.len(), 65_536);
+        assert_eq!(pool.len(), 0);
+        assert_eq!(pool.used_bytes(), 0);
+        assert_eq!(pool.restores, 2);
+        assert_eq!(pool.pre_take_fallback_rescues_1132, 1);
+
+        // 2. Boundary tails: P+31 rescues S=45056; P+32 takes P directly (fast path, 0 rejects)
+        let mut bpool = PromptParkPool::new(16_384);
+        assert!(bpool.park_with_checkpoints_and_provenance(
+            key_p.clone(),
+            p_toks.clone(),
+            snap(2048),
+            &[],
+            true,
+            true,
+        ));
+        assert!(bpool.park_with_checkpoints_and_provenance(
+            key_s.clone(),
+            s_toks.clone(),
+            snap(1536),
+            &[],
+            true,
+            true,
+        ));
+        assert_eq!(
+            bpool.peek_longest_prefix_respelled_matching_with_fallback_1132(
+                "q4",
+                "fp16",
+                Some(1),
+                &p_plus_32,
+                None,
+                allow_fn,
+                fallback_fn,
+            ),
+            Some(65_536)
+        );
+        let (t31, _) = bpool
+            .take_longest_prefix_respelled_matching_with_fallback_1132(
+                "q4",
+                "fp16",
+                Some(1),
+                &p_plus_31,
+                None,
+                allow_fn,
+                fallback_fn,
+            )
+            .expect("P+31 must rescue S=45056");
+        assert_eq!(t31.tokens.len(), 45_056);
+        let (t32, _) = bpool
+            .take_longest_prefix_respelled_matching_with_fallback_1132(
+                "q4",
+                "fp16",
+                Some(1),
+                &p_plus_32,
+                None,
+                allow_fn,
+                fallback_fn,
+            )
+            .expect("P+32 must pop P directly");
+        assert_eq!(t32.tokens.len(), 65_536);
+
+        // 3. All-rejected control (P=65536 + S=47104 on T=P+16): pool completely unchanged!
+        let mut all_rej = PromptParkPool::new(16_384);
+        let key_s_bad = PromptParkKey::from_tokens("q4", "fp16", &s_bad_toks);
+        assert!(all_rej.park_with_checkpoints_and_provenance(
+            key_p.clone(),
+            p_toks.clone(),
+            snap(2048),
+            &[],
+            true,
+            true,
+        ));
+        assert!(all_rej.park_with_checkpoints_and_provenance(
+            key_s_bad,
+            s_bad_toks.clone(),
+            snap(1536),
+            &[],
+            true,
+            true,
+        ));
+        let lru0 = all_rej.entries[0].last_used;
+        let lru1 = all_rej.entries[1].last_used;
+        let used_all = all_rej.used_bytes();
+        assert_eq!(
+            all_rej.peek_longest_prefix_respelled_matching_with_fallback_1132(
+                "q4",
+                "fp16",
+                Some(1),
+                &p_plus_16,
+                None,
+                allow_fn,
+                fallback_fn,
+            ),
+            None
+        );
+        assert!(all_rej
+            .take_longest_prefix_respelled_matching_with_fallback_1132(
+                "q4",
+                "fp16",
+                Some(1),
+                &p_plus_16,
+                None,
+                allow_fn,
+                fallback_fn,
+            )
+            .is_none());
+        assert_eq!(all_rej.len(), 2);
+        assert_eq!(all_rej.entries[0].last_used, lru0);
+        assert_eq!(all_rej.entries[1].last_used, lru1);
+        assert_eq!(all_rej.used_bytes(), used_all);
+        assert_eq!(all_rej.restores, 0);
+        assert_eq!(all_rej.pre_take_rejects_1098, 1);
+        assert_eq!(all_rej.pre_take_candidate_rejects_1132, 2);
+        assert_eq!(all_rej.pre_take_fallback_rescues_1132, 0);
+
+        // 4. Non-tail rejection control: decode-mixed P (pure_prefill_verified=false) must NOT
+        //    fall back to shorter pure S=45056!
+        let mut dec_pool = PromptParkPool::new(16_384);
+        assert!(dec_pool.park_with_checkpoints_and_provenance(
+            key_p.clone(),
+            p_toks.clone(),
+            snap(2048),
+            &[],
+            false, // decode-mixed!
+            true,
+        ));
+        assert!(dec_pool.park_with_checkpoints_and_provenance(
+            key_s.clone(),
+            s_toks.clone(),
+            snap(1536),
+            &[],
+            true,
+            true,
+        ));
+        assert_eq!(
+            dec_pool.peek_longest_prefix_respelled_matching_with_fallback_1132(
+                "q4",
+                "fp16",
+                Some(1),
+                &p_plus_16,
+                None,
+                allow_fn,
+                fallback_fn,
+            ),
+            None
+        );
+        assert!(dec_pool
+            .take_longest_prefix_respelled_matching_with_fallback_1132(
+                "q4",
+                "fp16",
+                Some(1),
+                &p_plus_16,
+                None,
+                allow_fn,
+                fallback_fn,
+            )
+            .is_none());
+        assert_eq!(dec_pool.pre_take_fallback_rescues_1132, 0);
+        assert_eq!(dec_pool.pre_take_rejects_1098, 1);
+        assert_eq!(dec_pool.pre_take_candidate_rejects_1132, 1);
+
+        // 5. Tight #728 budget: popping S frees S BEFORE parking Y so P survives with 0 evictions!
+        let mut tight728 = PromptParkPool::new(4096);
+        assert!(tight728.park_with_checkpoints_and_provenance(
+            key_p,
+            p_toks,
+            snap(2048),
+            &[],
+            true,
+            true,
+        ));
+        assert!(tight728.park_with_checkpoints_and_provenance(
+            key_s,
+            s_toks,
+            snap(1536),
+            &[],
+            true,
+            true,
+        ));
+        assert_eq!(tight728.used_bytes(), (2048 + 64) + (1536 + 64));
+        let (popped_s, _) = tight728
+            .take_longest_prefix_respelled_matching_with_fallback_1132(
+                "q4",
+                "fp16",
+                Some(1),
+                &p_plus_16,
+                None,
+                allow_fn,
+                fallback_fn,
+            )
+            .expect("must pop S before parking Y");
+        assert_eq!(popped_s.tokens.len(), 45_056);
+        let y_toks: Vec<u32> = (0..512u32).map(|i| 150_000 + i).collect();
+        let key_y = PromptParkKey::from_tokens("q4", "fp16", &y_toks);
+        assert!(tight728.park_with_checkpoints_and_provenance(
+            key_y,
+            y_toks,
+            snap(1536),
+            &[],
+            true,
+            true,
+        ));
+        assert_eq!(tight728.evictions, 0, "#728 pop-before-park preserved");
+        assert_eq!(tight728.len(), 2);
+        assert_eq!(tight728.entries[0].tokens.len(), 65_536);
     }
 }

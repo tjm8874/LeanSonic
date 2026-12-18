@@ -1478,6 +1478,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.ActiveVsIdleCkpt1085.activeVsIdleCkpt1085Fns ++
         LeanSonic.Proofs.DiskPopBeforePark1097.diskPopBeforePark1097Fns ++
         LeanSonic.Proofs.RamPreTakeGuard1098.ramPreTakeGuard1098Fns ++
+        LeanSonic.Proofs.RamExactFallback1132.ramExactFallback1132Fns ++
         LeanSonic.Proofs.NvmeUnlinkRetry1106.nvmeUnlinkRetry1106Fns ++
         LeanSonic.Proofs.AutoParkPurityGuard1113.autoParkPurityGuard1113Fns ++
         LeanSonic.Proofs.RamBypassSingleFlight1112.ramBypassSingleFlight1112Fns ++
