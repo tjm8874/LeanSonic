@@ -381,6 +381,7 @@ def check_release_docs_sync(
                     f"docs/benchmarks/statetier_nvfp4_kv_audit_570_20261207.json: missing `{key}` (#570)"
                 )
 
+    rival_v360_json = root / "docs" / "benchmarks" / "rival_basalt_080_qwen4_20261218.json"
     rival_v350_json = root / "docs" / "benchmarks" / "rival_basalt_080_qwen4_20261217_v350.json"
     rival_v340_json = root / "docs" / "benchmarks" / "rival_basalt_080_qwen4_20261217.json"
     rival_v330_json = root / "docs" / "benchmarks" / "rival_basalt_080_qwen4_20261216.json"
@@ -390,7 +391,27 @@ def check_release_docs_sync(
     rival_source_name = "docs/benchmarks/rival_basalt_qwen4_20261209.json"
     receipt_theorems: int | None = None
     required_headline_tokens: list[tuple[str, str]] = []
-    if rival_v350_json.is_file():
+    if rival_v360_json.is_file():
+        rival_source_name = "docs/benchmarks/rival_basalt_080_qwen4_20261218.json"
+        rdata = json.loads(rival_v360_json.read_text(encoding="utf-8"))
+        if isinstance(rdata.get("lean4_theorems"), int):
+            receipt_theorems = rdata["lean4_theorems"]
+        p5 = rdata.get("pro5000_72gb", {})
+        nv = p5.get("nvfp4", {})
+        i8 = p5.get("int8", {})
+        p45 = rdata.get("pro4500_32gb_int8", {})
+        for val, fmt, label in (
+            (nv.get("pf16k_auto", {}).get("ls"), "{:,.0f}", "PRO 5000 16K NVFP4 Prefill auto"),
+            (nv.get("solo_prose", {}).get("ls"), "{:,.1f}", "PRO 5000 C=1 Solo NVFP4 prose"),
+            (nv.get("df2_struct", {}).get("ls"), "{:,.1f}", "PRO 5000 C=1 DFlash2 struct NVFP4"),
+            (i8.get("df2_prose", {}).get("ls"), "{:,.1f}", "PRO 5000 C=1 DFlash2 prose INT8"),
+            (i8.get("c32", {}).get("pc6_dec"), "{:,.0f}", "PRO 5000 C=32 DFlash2 INT8 pc=6"),
+            (p45.get("df2_struct", {}).get("ls"), "{:,.1f}", "PRO 4500 C=1 DFlash2 struct INT8"),
+            (p45.get("df2_prose", {}).get("ls"), "{:,.1f}", "PRO 4500 C=1 DFlash2 prose INT8"),
+        ):
+            if val is not None:
+                required_headline_tokens.append((fmt.format(val), label))
+    elif rival_v350_json.is_file():
         rival_source_name = "docs/benchmarks/rival_basalt_080_qwen4_20261217_v350.json"
         rdata = json.loads(rival_v350_json.read_text(encoding="utf-8"))
         ls_meta = rdata.get("leansonic", {})
