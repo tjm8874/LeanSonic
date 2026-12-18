@@ -6,17 +6,32 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::io;
 use std::path::Path;
 
-use crate::generated_spec::QWEN4_CONTROL_TOKEN_IDS;
+use crate::generated_low_ir::{
+    bpe_piece_cache_slots_1129_ir, prefix_cache_clamp_budget_1129_ir,
+    prefix_cache_clamp_max_entries_1129_ir, prefix_cache_entry_oversized_1129_ir,
+    prefix_cache_needs_evict_1129_ir, qwen4_is_control_token_1129_ir,
+    qwen_untrusted_token_allowed_1129_ir,
+};
+use crate::generated_spec::{
+    BPE_LONG_PIECE_MAX_BYTES_SSOT, BPE_LONG_PIECE_THRESHOLD_BYTES_SSOT,
+    BPE_PIECE_CACHE_LARGE_TEXT_BYTES_SSOT, BPE_PIECE_CACHE_MAX_PIECE_BYTES_SSOT,
+    BPE_PIECE_CACHE_MIN_PIECE_BYTES_SSOT, BPE_PIECE_CACHE_MIN_TEXT_BYTES_SSOT,
+    BPE_PIECE_CACHE_SLOTS_LARGE_SSOT, BPE_PIECE_CACHE_SLOTS_SSOT,
+    DEFAULT_PREFIX_CACHE_MAX_KEY_BYTES_SSOT, QWEN4_CONTROL_TOKEN_IDS, QWEN_TOK_ENDOFTEXT_SSOT,
+    QWEN_TOK_IM_END_SSOT, QWEN_TOK_IM_START_SSOT, QWEN_TOK_THINK_CLOSE_SSOT,
+    QWEN_TOK_THINK_OPEN_SSOT, QWEN_TOK_TOOL_CALL_CLOSE_SSOT, QWEN_TOK_TOOL_CALL_OPEN_SSOT,
+    QWEN_TOK_TOOL_RESP_CLOSE_SSOT, QWEN_TOK_TOOL_RESP_OPEN_SSOT,
+};
 
-pub const QWEN_TOK_ENDOFTEXT: u32 = 248_044;
-pub const QWEN_TOK_IM_START: u32 = 248_045;
-pub const QWEN_TOK_IM_END: u32 = 248_046;
-pub const QWEN_TOK_TOOL_CALL_OPEN: u32 = 248_058;
-pub const QWEN_TOK_TOOL_CALL_CLOSE: u32 = 248_059;
-pub const QWEN_TOK_TOOL_RESP_OPEN: u32 = 248_066;
-pub const QWEN_TOK_TOOL_RESP_CLOSE: u32 = 248_067;
-pub const QWEN_TOK_THINK_OPEN: u32 = 248_068;
-pub const QWEN_TOK_THINK_CLOSE: u32 = 248_069;
+pub const QWEN_TOK_ENDOFTEXT: u32 = QWEN_TOK_ENDOFTEXT_SSOT;
+pub const QWEN_TOK_IM_START: u32 = QWEN_TOK_IM_START_SSOT;
+pub const QWEN_TOK_IM_END: u32 = QWEN_TOK_IM_END_SSOT;
+pub const QWEN_TOK_TOOL_CALL_OPEN: u32 = QWEN_TOK_TOOL_CALL_OPEN_SSOT;
+pub const QWEN_TOK_TOOL_CALL_CLOSE: u32 = QWEN_TOK_TOOL_CALL_CLOSE_SSOT;
+pub const QWEN_TOK_TOOL_RESP_OPEN: u32 = QWEN_TOK_TOOL_RESP_OPEN_SSOT;
+pub const QWEN_TOK_TOOL_RESP_CLOSE: u32 = QWEN_TOK_TOOL_RESP_CLOSE_SSOT;
+pub const QWEN_TOK_THINK_OPEN: u32 = QWEN_TOK_THINK_OPEN_SSOT;
+pub const QWEN_TOK_THINK_CLOSE: u32 = QWEN_TOK_THINK_CLOSE_SSOT;
 
 /// Type-level prompt segment mirroring `LeanSonic.Proofs.PromptSegment` (`Issue #497`).
 /// Structural control tokens (`Control`) are strictly separated from untrusted text
@@ -28,10 +43,11 @@ pub enum PromptSegment<'a> {
     UntrustedText(&'a str),
 }
 
-/// SSOT membership test backed by Lean-generated `QWEN4_CONTROL_TOKEN_IDS` (`248,044..=248,076`).
+/// SSOT membership test backed by Lean-generated `QWEN4_CONTROL_TOKEN_IDS` (`248,044..=248,076`)
+/// and `qwen4_is_control_token_1129_ir` (`#1129`).
 #[inline]
 pub fn is_qwen4_control_token(id: u32) -> bool {
-    QWEN4_CONTROL_TOKEN_IDS.binary_search(&id).is_ok() || id >= QWEN_TOK_ENDOFTEXT
+    QWEN4_CONTROL_TOKEN_IDS.binary_search(&id).is_ok() || qwen4_is_control_token_1129_ir(id as u64)
 }
 
 /// Appends the body segments of a single ChatML turn, safely framing `role: "tool"` with
@@ -135,7 +151,7 @@ where
                 encode_plain_into(s, &mut out);
                 for &tid in &out[start..] {
                     assert!(
-                        !is_control(tid),
+                        qwen_untrusted_token_allowed_1129_ir(tid as u64) && !is_control(tid),
                         "PromptSegment::UntrustedText emitted control token ID {tid}"
                     );
                 }
@@ -159,7 +175,7 @@ fn canonical_chat_role(role: &str) -> &'static str {
 /// round-batched neighbor-update BPE path (`#783`). Aligns with the `<= 64`-byte zero-allocation
 /// stack-buffer boundary (`> 64` bytes, empirically optimal across `64/128/256/512` B real-vocab
 /// sweep on Qwen4: accelerates both unsegmented CJK/English `+80–95%` and punctuated Japanese `+51%`).
-pub const BPE_LONG_PIECE_THRESHOLD_BYTES: usize = 65;
+pub const BPE_LONG_PIECE_THRESHOLD_BYTES: usize = BPE_LONG_PIECE_THRESHOLD_BYTES_SSOT;
 
 /// Reusable scratch buffers for [`QwenBpeTokenizer::encode_piece_neighbor_heap`] (`#783`).
 /// Allocated lazily only when an input contains a piece `>= BPE_LONG_PIECE_THRESHOLD_BYTES`,
@@ -176,31 +192,27 @@ struct BpeLongScratch {
 /// Upper bound on single-piece byte length for the heap neighbor-update scratch buffers (`#783`).
 /// Caps per-call working memory (`~12 B/byte` lists + heap) so concurrent `C=4` requests stay
 /// strictly bounded; pieces exceeding this cap fall back cleanly to the `Vec<u32>` scan path.
-pub const BPE_LONG_PIECE_MAX_BYTES: usize = 512 * 1024;
+pub const BPE_LONG_PIECE_MAX_BYTES: usize = BPE_LONG_PIECE_MAX_BYTES_SSOT;
 
 /// Minimum ordinary-text byte length to enable the per-call direct-mapped BPE piece cache (`#792`).
 /// Below `4 KiB`, encoding bypasses the cache completely (`0 B` allocation, `0%` short-prompt overhead).
-pub const BPE_PIECE_CACHE_MIN_TEXT_BYTES: usize = 4096;
+pub const BPE_PIECE_CACHE_MIN_TEXT_BYTES: usize = BPE_PIECE_CACHE_MIN_TEXT_BYTES_SSOT;
 
 /// Inclusive piece byte-length window `[4, 128]` eligible for per-call piece output-slice reuse (`#792`).
-pub const BPE_PIECE_CACHE_MIN_PIECE_BYTES: usize = 4;
-pub const BPE_PIECE_CACHE_MAX_PIECE_BYTES: usize = 128;
+pub const BPE_PIECE_CACHE_MIN_PIECE_BYTES: usize = BPE_PIECE_CACHE_MIN_PIECE_BYTES_SSOT;
+pub const BPE_PIECE_CACHE_MAX_PIECE_BYTES: usize = BPE_PIECE_CACHE_MAX_PIECE_BYTES_SSOT;
 
 /// Direct-mapped slot count (power of 2) for the per-call BPE piece cache (`#792`).
 /// Each slot is `24 B` (`&[u8]` + `u32` start + `u32` end): `1,024` slots = `24 KiB` (for
 /// `4..32 KiB` texts) and `4,096` slots = `96 KiB <= 128 KiB` (for `>= 32 KiB` texts, strictly
 /// per-call, zero shared locks, discarded on return).
-pub const BPE_PIECE_CACHE_SLOTS: usize = 1024;
-pub const BPE_PIECE_CACHE_SLOTS_LARGE: usize = 4096;
-pub const BPE_PIECE_CACHE_LARGE_TEXT_BYTES: usize = 32 * 1024;
+pub const BPE_PIECE_CACHE_SLOTS: usize = BPE_PIECE_CACHE_SLOTS_SSOT;
+pub const BPE_PIECE_CACHE_SLOTS_LARGE: usize = BPE_PIECE_CACHE_SLOTS_LARGE_SSOT;
+pub const BPE_PIECE_CACHE_LARGE_TEXT_BYTES: usize = BPE_PIECE_CACHE_LARGE_TEXT_BYTES_SSOT;
 
 #[inline]
 fn choose_bpe_piece_cache_slots(text_bytes: usize) -> usize {
-    if text_bytes >= BPE_PIECE_CACHE_LARGE_TEXT_BYTES {
-        BPE_PIECE_CACHE_SLOTS_LARGE
-    } else {
-        BPE_PIECE_CACHE_SLOTS
-    }
+    bpe_piece_cache_slots_1129_ir(text_bytes as u64) as usize
 }
 
 #[derive(Clone, Copy)]
@@ -4138,7 +4150,7 @@ mod tests {
 /// Stores exact `(effort, turns[0..k]) -> Vec<u32>` token prefixes strictly on ChatML turn
 /// boundaries (`<|im_end|>\n`), guaranteeing `100%` exact token-ID identity with full
 /// Default host-memory budget for retained structured turn keys in `PrefixTokenCache` (`16 MiB`, `#825`).
-pub const DEFAULT_PREFIX_CACHE_MAX_KEY_BYTES: usize = 16 * 1024 * 1024;
+pub const DEFAULT_PREFIX_CACHE_MAX_KEY_BYTES: usize = DEFAULT_PREFIX_CACHE_MAX_KEY_BYTES_SSOT;
 
 /// Bounded LRU multi-turn prefix token cache (`#628`, `#825`) supporting both plain and structured
 /// `assistant.tool_calls` histories while bounding resident host memory to
@@ -4383,8 +4395,8 @@ fn cached_turns_exact_match(
 impl PrefixTokenCache {
     pub fn new(max_entries: usize, max_cached_tokens: usize) -> Self {
         Self {
-            max_entries: max_entries.max(1),
-            max_cached_tokens: max_cached_tokens.max(1024),
+            max_entries: prefix_cache_clamp_max_entries_1129_ir(max_entries as u64) as usize,
+            max_cached_tokens: prefix_cache_clamp_budget_1129_ir(max_cached_tokens as u64) as usize,
             max_key_bytes: DEFAULT_PREFIX_CACHE_MAX_KEY_BYTES,
             total_tokens: 0,
             total_key_bytes: 0,
@@ -4396,7 +4408,7 @@ impl PrefixTokenCache {
     }
 
     pub fn with_max_key_bytes(mut self, max_key_bytes: usize) -> Self {
-        self.max_key_bytes = max_key_bytes.max(1024);
+        self.max_key_bytes = prefix_cache_clamp_budget_1129_ir(max_key_bytes as u64) as usize;
         self
     }
 
@@ -4498,9 +4510,13 @@ impl PrefixTokenCache {
         turns: &[crate::serving::ChatTurnRef<'_>],
         tokens: &[u32],
     ) -> bool {
-        if tokens.len() > self.max_cached_tokens
-            || estimate_structured_key_bytes(effort, turns) > self.max_key_bytes
-        {
+        let est_key_bytes = estimate_structured_key_bytes(effort, turns);
+        if prefix_cache_entry_oversized_1129_ir(
+            tokens.len() as u64,
+            self.max_cached_tokens as u64,
+            est_key_bytes as u64,
+            self.max_key_bytes as u64,
+        ) {
             self.oversized_skips += 1;
             return false;
         }
@@ -4524,17 +4540,25 @@ impl PrefixTokenCache {
             &owned_turns,
             owned_turns.capacity(),
         );
-        if key_bytes > self.max_key_bytes {
+        if prefix_cache_entry_oversized_1129_ir(
+            tokens.len() as u64,
+            self.max_cached_tokens as u64,
+            key_bytes as u64,
+            self.max_key_bytes as u64,
+        ) {
             self.oversized_skips += 1;
             return false;
         }
-        while self.entries.len() >= self.max_entries
-            || self.total_tokens + tokens.len() > self.max_cached_tokens
-            || self.total_key_bytes + key_bytes > self.max_key_bytes
-        {
-            if self.entries.is_empty() {
-                break;
-            }
+        while prefix_cache_needs_evict_1129_ir(
+            self.entries.len() as u64,
+            self.max_entries as u64,
+            self.total_tokens as u64,
+            tokens.len() as u64,
+            self.max_cached_tokens as u64,
+            self.total_key_bytes as u64,
+            key_bytes as u64,
+            self.max_key_bytes as u64,
+        ) {
             let evicted = self.entries.remove(0);
             self.total_tokens = self.total_tokens.saturating_sub(evicted.tokens.len());
             self.total_key_bytes = self.total_key_bytes.saturating_sub(evicted.key_bytes);

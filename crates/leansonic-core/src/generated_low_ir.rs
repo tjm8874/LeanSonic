@@ -3160,3 +3160,515 @@ pub const fn reasoning_cache_cap_clamp_1130_ir(requested: u64) -> u64 {
 pub const fn disk_victim_better_1131_ir(now_tick: u64, max_idle_age: u64, a_reuse: u64, a_tokens: u64, a_mib: u64, a_last_tick: u64, a_session_id: u64, b_reuse: u64, b_tokens: u64, b_mib: u64, b_last_tick: u64, b_session_id: u64) -> bool {
     ({ let idle_a: u64 = (now_tick).saturating_sub(a_last_tick); ({ let idle_b: u64 = (now_tick).saturating_sub(b_last_tick); ({ let num_a: u64 = ((1u64).saturating_add(({ let _a = a_reuse; let _b = 1024u64; if _a <= _b { _a } else { _b } }))).saturating_mul(({ let _a = ({ let _a = a_tokens; let _b = 1u64; if _a >= _b { _a } else { _b } }); let _b = 1048576u64; if _a <= _b { _a } else { _b } })); ({ let den_a: u64 = ((1u64).saturating_add(({ let _a = idle_a; let _b = 65536u64; if _a <= _b { _a } else { _b } }))).saturating_mul(({ let _a = ({ let _a = a_mib; let _b = 1u64; if _a >= _b { _a } else { _b } }); let _b = 65536u64; if _a <= _b { _a } else { _b } })); ({ let num_b: u64 = ((1u64).saturating_add(({ let _a = b_reuse; let _b = 1024u64; if _a <= _b { _a } else { _b } }))).saturating_mul(({ let _a = ({ let _a = b_tokens; let _b = 1u64; if _a >= _b { _a } else { _b } }); let _b = 1048576u64; if _a <= _b { _a } else { _b } })); ({ let den_b: u64 = ((1u64).saturating_add(({ let _a = idle_b; let _b = 65536u64; if _a <= _b { _a } else { _b } }))).saturating_mul(({ let _a = ({ let _a = b_mib; let _b = 1u64; if _a >= _b { _a } else { _b } }); let _b = 65536u64; if _a <= _b { _a } else { _b } })); ({ let lhs: u64 = (num_a).saturating_mul(den_b); ({ let rhs: u64 = (num_b).saturating_mul(den_a); (if (((max_idle_age) < (idle_a)) && ((idle_b) <= (max_idle_age))) { true } else { (if (((idle_a) <= (max_idle_age)) && ((max_idle_age) < (idle_b))) { false } else { (if ((lhs) < (rhs)) { true } else { (if ((rhs) < (lhs)) { false } else { (if ((a_last_tick) < (b_last_tick)) { true } else { (if ((b_last_tick) < (a_last_tick)) { false } else { (if ((a_tokens) < (b_tokens)) { true } else { (if ((b_tokens) < (a_tokens)) { false } else { ((a_session_id) < (b_session_id)) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) })
 }
+
+/// SSOT #1129 Qwen4 special/control token membership (`tid >= 248_044`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn qwen4_is_control_token_1129_ir(tid: u64) -> bool {
+    ((248044u64) <= (tid))
+}
+
+/// SSOT #1129 untrusted-text injection guard (`tid < 248_044`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn qwen_untrusted_token_allowed_1129_ir(tid: u64) -> bool {
+    ((tid) < (248044u64))
+}
+
+/// SSOT #1129 PrefixTokenCache oversized-entry guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn prefix_cache_entry_oversized_1129_ir(tokens_len: u64, max_cached_tokens: u64, key_bytes: u64, max_key_bytes: u64) -> bool {
+    (((max_cached_tokens) < (tokens_len)) || ((max_key_bytes) < (key_bytes)))
+}
+
+/// SSOT #1129 PrefixTokenCache bounded LRU eviction loop guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn prefix_cache_needs_evict_1129_ir(entries_len: u64, max_entries: u64, total_tokens: u64, add_tokens: u64, max_cached_tokens: u64, total_key_bytes: u64, add_key_bytes: u64, max_key_bytes: u64) -> bool {
+    (((0u64) < (entries_len)) && (((max_entries) <= (entries_len)) || (((max_cached_tokens) < ((total_tokens).saturating_add(add_tokens))) || ((max_key_bytes) < ((total_key_bytes).saturating_add(add_key_bytes))))))
+}
+
+/// SSOT #1129 per-call BPE piece-cache slot selector (`4096` if >= 32 KiB else `1024`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn bpe_piece_cache_slots_1129_ir(text_bytes: u64) -> u64 {
+    (if ((32768u64) <= (text_bytes)) { 4096u64 } else { 1024u64 })
+}
+
+/// SSOT #1129 PrefixTokenCache minimum max_entries floor (`>= 1`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn prefix_cache_clamp_max_entries_1129_ir(max_entries: u64) -> u64 {
+    ({ let _a = max_entries; let _b = 1u64; if _a >= _b { _a } else { _b } })
+}
+
+/// SSOT #1129 PrefixTokenCache minimum token/key-byte budget floor (`>= 1024`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn prefix_cache_clamp_budget_1129_ir(budget: u64) -> u64 {
+    ({ let _a = budget; let _b = 1024u64; if _a >= _b { _a } else { _b } })
+}
+
+/// SSOT #1129 GlueStage monotonic progression guard (`cur_idx <= target_idx < 6`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn glue_stage_can_enter_1129_ir(cur_idx: u64, target_idx: u64) -> bool {
+    (((cur_idx) <= (target_idx)) && ((target_idx) < (6u64)))
+}
+
+/// SSOT #1129 ThinkTagStreamParser quote-delimiter predicate (`"`, `'`, `` ` ``).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn think_is_quote_delim_1129_ir(b: u64) -> bool {
+    (((b) == (34u64)) || (((b) == (39u64)) || ((b) == (96u64))))
+}
+
+/// SSOT #1129 ThinkTagStreamParser max pending `</think>` prefix length (`min(buf_len, 7)`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn think_prefix_keep_bound_1129_ir(buf_len: u64) -> u64 {
+    ({ let _a = buf_len; let _b = 7u64; if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1129 ThinkTagStreamParser full `</think>` length guard (`buf_len >= 8`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn think_has_full_close_len_1129_ir(buf_len: u64) -> bool {
+    ((8u64) <= (buf_len))
+}
+
+/// SSOT #1129 ThinkTagStreamParser apostrophe vs opening single-quote guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn think_single_quote_opens_1129_ir(has_before: bool, before_is_alnum_or_closer: bool) -> bool {
+    ((!(has_before)) || (!(before_is_alnum_or_closer)))
+}
+
+/// SSOT #1129 ThinkTagStreamParser backtick/quote parity transition.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn think_quote_parity_next_1129_ir(open_now: bool, byte_matches_delim: bool) -> bool {
+    (if byte_matches_delim { (!(open_now)) } else { open_now })
+}
+
+/// SSOT #1129 ThinkTagStreamParser 1-byte lookahead guard when `</think>` ends pending inside open quote.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn think_close_needs_lookahead_1129_ir(inside_open_quote: bool, after_eq_pending_len: bool) -> bool {
+    (inside_open_quote && after_eq_pending_len)
+}
+
+/// SSOT #1129 ThinkTagStreamParser quoted literal `q</think>q` guard inside reasoning.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn think_close_is_quoted_literal_1129_ir(inside_open_quote: bool, after_lt_pending_len: bool, after_byte_eq_q: bool) -> bool {
+    (inside_open_quote && (after_lt_pending_len && after_byte_eq_q))
+}
+
+/// SSOT #1129 ThinkTagStreamParser end-of-stream bare `</think>` close guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn think_finish_closes_tag_1129_ir(in_thinking: bool, pending_eq_close_tag: bool) -> bool {
+    (in_thinking && pending_eq_close_tag)
+}
+
+/// SSOT #1129 ScriptGuardState logit-mask activation predicate.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn script_guard_mask_active_1129_ir(active_for_prompt: bool, permanently_unlocked: bool, in_fenced_code: bool, in_inline_code: bool) -> bool {
+    (active_for_prompt && ((!(permanently_unlocked)) && ((!(in_fenced_code)) && (!(in_inline_code)))))
+}
+
+/// SSOT #1129 ScriptGuardState 16-token adaptive unlock window predicate.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn script_guard_within_unlock_window_1129_ir(pos: u64, prev_pos: u64) -> bool {
+    (((pos).saturating_sub(prev_pos)) <= (16u64))
+}
+
+/// SSOT #1129 ScriptGuardState markdown fence delimiter check (`` ` `` or `~`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn script_guard_is_fence_char_1129_ir(b: u64) -> bool {
+    (((b) == (96u64)) || ((b) == (126u64)))
+}
+
+/// SSOT #1129 ScriptGuardState fenced code block toggle guard (`len >= 3` fence run).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn script_guard_is_fence_run_1129_ir(run_len: u64, ch: u64) -> bool {
+    (((3u64) <= (run_len)) && (((ch) == (96u64)) || ((ch) == (126u64))))
+}
+
+/// SSOT #1129 ScriptGuardState inline backtick parity toggle guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn script_guard_is_inline_toggle_1129_ir(ch: u64, in_fenced_code: bool, run_len: u64) -> bool {
+    (((ch) == (96u64)) && ((!(in_fenced_code)) && (((match (run_len).checked_rem(2u64) { Some(v) => v, None => 0u64 })) == (1u64))))
+}
+
+/// SSOT #1129 ScriptGuardState newline inline-code reset guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn script_guard_inline_reset_newline_1129_ir(b: u64, in_inline_code: bool) -> bool {
+    (((b) == (10u64)) && in_inline_code)
+}
+
+/// SSOT #1129 ScriptGuardState end-of-token fence/inline run commit guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn script_guard_should_commit_run_1129_ir(run_len: u64, run_char: u64, in_fenced_code: bool) -> bool {
+    (((3u64) <= (run_len)) || (((run_len) == (1u64)) && (((run_char) == (96u64)) && (!(in_fenced_code)))))
+}
+
+/// SSOT #1129 Unicode scalar `ScriptKind` classifier (`0..=11`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn script_classify_codepoint_1129_ir(cp: u64) -> u64 {
+    (if ((((65u64) <= (cp)) && ((cp) <= (90u64))) || ((((97u64) <= (cp)) && ((cp) <= (122u64))) || ((((192u64) <= (cp)) && ((cp) <= (591u64))) || (((7680u64) <= (cp)) && ((cp) <= (7935u64)))))) { 1u64 } else { (if ((((12352u64) <= (cp)) && ((cp) <= (12447u64))) || ((((12448u64) <= (cp)) && ((cp) <= (12543u64))) || (((65382u64) <= (cp)) && ((cp) <= (65439u64))))) { 2u64 } else { (if ((((19968u64) <= (cp)) && ((cp) <= (40959u64))) || ((((13312u64) <= (cp)) && ((cp) <= (19903u64))) || ((((63744u64) <= (cp)) && ((cp) <= (64255u64))) || (((131072u64) <= (cp)) && ((cp) <= (183983u64)))))) { 3u64 } else { (if ((((4352u64) <= (cp)) && ((cp) <= (4607u64))) || ((((12592u64) <= (cp)) && ((cp) <= (12687u64))) || (((44032u64) <= (cp)) && ((cp) <= (55215u64))))) { 4u64 } else { (if (((1024u64) <= (cp)) && ((cp) <= (1327u64))) { 5u64 } else { (if ((((1536u64) <= (cp)) && ((cp) <= (1791u64))) || (((1872u64) <= (cp)) && ((cp) <= (1919u64)))) { 6u64 } else { (if (((1424u64) <= (cp)) && ((cp) <= (1535u64))) { 7u64 } else { (if (((880u64) <= (cp)) && ((cp) <= (1023u64))) { 8u64 } else { (if (((2304u64) <= (cp)) && ((cp) <= (2431u64))) { 9u64 } else { (if (((3584u64) <= (cp)) && ((cp) <= (3711u64))) { 10u64 } else { (if (((cp) <= (127u64)) || ((((8192u64) <= (cp)) && ((cp) <= (10175u64))) || ((((12288u64) <= (cp)) && ((cp) <= (12351u64))) || ((((65280u64) <= (cp)) && ((cp) <= (65381u64))) || (((126976u64) <= (cp)) && ((cp) <= (129791u64))))))) { 0u64 } else { 11u64 }) }) }) }) }) }) }) }) }) }) })
+}
+
+/// SSOT #1129 PreStreamError `prompt_tokens + max_tokens > max_ctx` overflow-safe guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn request_exceeds_context_budget_1129_ir(prompt_tokens: u64, max_tokens: u64, max_ctx: u64) -> bool {
+    ((max_ctx) < ((prompt_tokens).saturating_add(max_tokens)))
+}
+
+/// SSOT #1129 `enable_thinking: false` overrides `reasoning_effort` to `"none"`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn enable_thinking_forces_none_1129_ir(has_enable_thinking: bool, enable_thinking_val: bool) -> bool {
+    (has_enable_thinking && (!(enable_thinking_val)))
+}
+
+/// SSOT #1129 OpenAI `stream_options` effective `include_usage` guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn stream_include_usage_effective_1129_ir(include_usage: bool, continuous_usage_stats: bool) -> bool {
+    (include_usage || continuous_usage_stats)
+}
+
+/// SSOT #1129 OpenAI message inclusion guard (content / tool_calls / reasoning).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn msg_has_usable_payload_1129_ir(has_content: bool, has_tool_calls: bool, has_reasoning: bool) -> bool {
+    (has_content || (has_tool_calls || has_reasoning))
+}
+
+/// SSOT #1129 parallel `tool_call_id` alignment activation guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn should_run_parallel_tool_align_1129_ir(any_tool_calls: bool, any_tool_call_ids: bool) -> bool {
+    (any_tool_calls && any_tool_call_ids)
+}
+
+/// SSOT #1129 parallel tool alignment slice length congruence guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn parallel_tool_vecs_aligned_1129_ir(n: u64, tcs_len: u64, ids_len: u64, has_parts: bool, parts_len: u64) -> bool {
+    (((tcs_len) == (n)) && (((ids_len) == (n)) && ((!(has_parts)) || ((parts_len) == (n)))))
+}
+
+/// SSOT #1129 parallel tool assistant turn eligibility (`is_assistant && declared_len >= 2`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn parallel_tool_is_candidate_assistant_1129_ir(is_assistant: bool, declared_len: u64) -> bool {
+    (is_assistant && ((2u64) <= (declared_len)))
+}
+
+/// SSOT #1129 contiguous tool response run length match guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn parallel_tool_run_matches_declared_1129_ir(run_len: u64, declared_len: u64) -> bool {
+    ((run_len) == (declared_len))
+}
+
+/// SSOT #1129 fail-closed parallel tool bijection guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn parallel_tool_group_bijective_1129_ir(all_present: bool, declared_distinct: bool, resp_distinct: bool, bijective: bool) -> bool {
+    (all_present && (declared_distinct && (resp_distinct && bijective)))
+}
+
+/// SSOT #1129 ToolChoice::Required logit-forcing trigger guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tool_choice_should_force_required_1129_ir(thinking_active: bool, required_triggered: bool) -> bool {
+    ((!(thinking_active)) && (!(required_triggered)))
+}
+
+/// SSOT #1129 ToolChoice::NamedFunction forced-prefix trigger guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tool_choice_should_force_named_1129_ir(thinking_active: bool, prefix_cursor: u64, prefix_len: u64) -> bool {
+    ((!(thinking_active)) && ((prefix_cursor) < (prefix_len)))
+}
+
+/// SSOT #1129 ToolChoiceEnforcer `</think>` completion transition guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tool_choice_close_ends_thinking_1129_ir(thinking_active: bool, has_close_id: bool, emitted_eq_close: bool) -> bool {
+    (thinking_active && (has_close_id && emitted_eq_close))
+}
+
+/// SSOT #1129 ToolChoiceEnforcer satisfaction predicate (`kind: 0=None/Auto, 2=Required, 3=Named`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tool_choice_is_satisfied_1129_ir(choice_kind: u64, required_triggered: bool, prefix_cursor: u64, prefix_len: u64) -> bool {
+    (if ((choice_kind) == (2u64)) { required_triggered } else { (if ((choice_kind) == (3u64)) { ((prefix_len) <= (prefix_cursor)) } else { true }) })
+}
+
+/// SSOT #1129 logit mask token-ID bounds check (`tid < logits.len()`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn logit_mask_tid_in_bounds_1129_ir(tid: u64, logits_len: u64) -> bool {
+    ((tid) < (logits_len))
+}
+
+/// SSOT #1129 forced-token mask predicate (`vid != forced_tid`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn logit_mask_should_suppress_non_forced_1129_ir(vid: u64, forced_tid: u64) -> bool {
+    ((vid) != (forced_tid))
+}
+
+/// SSOT #1129 slot decode logit-mask pipeline activation guard (`tool_enforcer || grammar`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn slot_logit_mask_active_1129_ir(has_tool_enforcer: bool, has_grammar: bool) -> bool {
+    (has_tool_enforcer || has_grammar)
+}
+
+/// SSOT #1129 slot decode EOS stop guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn slot_decode_is_eos_1129_ir(tok_id: u64, eos_id: u64) -> bool {
+    ((tok_id) == (eos_id))
+}
+
+/// SSOT #1129 slot decode next-step continuation guard (`step_idx + 1 < max_new`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn slot_decode_has_next_step_1129_ir(step_idx: u64, max_new: u64) -> bool {
+    (((step_idx).saturating_add(1u64)) < (max_new))
+}
+
+/// SSOT #1129 WrittenToolCallCache bounded eviction guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn written_cache_should_evict_1129_ir(entries_len: u64, cap: u64) -> bool {
+    (((0u64) < (entries_len)) && ((cap) <= (entries_len)))
+}
+
+/// SSOT #1129 ReasoningBudgetGuard continuation predicate (`used < budget`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn reasoning_budget_can_keep_thinking_1129_ir(used: u64, budget: u64) -> bool {
+    ((used) < (budget))
+}
+
+/// SSOT #1129 SSE keepalive interval bounds predicate (`min_ms <= interval_ms <= max_ms`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sse_keepalive_valid_1129_ir(interval_ms: u64, min_ms: u64, max_ms: u64) -> bool {
+    (((min_ms) <= (interval_ms)) && ((interval_ms) <= (max_ms)))
+}
+
+/// SSOT #1129 BMP CJK Unified Ideographs range predicate (`U+4E00..=U+9FFF`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn script_is_bmp_han_1129_ir(cp: u64) -> bool {
+    (((19968u64) <= (cp)) && ((cp) <= (40959u64)))
+}
+
+/// SSOT #1129 CJK Ext-A/Compat/Ext-B range predicate.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn script_is_ext_han_1129_ir(cp: u64) -> bool {
+    ((((13312u64) <= (cp)) && ((cp) <= (19903u64))) || ((((63744u64) <= (cp)) && ((cp) <= (64255u64))) || (((131072u64) <= (cp)) && ((cp) <= (183983u64)))))
+}
+
+/// SSOT #1129 2010 Joyo Ext-B exception codepoints (`U+20B9F`, `U+2123D`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn script_is_joyo_ext_han_1129_ir(cp: u64) -> bool {
+    (((cp) == (134047u64)) || ((cp) == (135741u64)))
+}
+
+/// SSOT #1129 foreign script block range for `--script-filter ja`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn script_is_foreign_blocked_ja_1129_ir(cp: u64) -> bool {
+    ((((1024u64) <= (cp)) && ((cp) <= (1327u64))) || ((((1424u64) <= (cp)) && ((cp) <= (1791u64))) || ((((2304u64) <= (cp)) && ((cp) <= (3711u64))) || ((((4352u64) <= (cp)) && ((cp) <= (4607u64))) || ((((12592u64) <= (cp)) && ((cp) <= (12687u64))) || (((44032u64) <= (cp)) && ((cp) <= (55215u64))))))))
+}
+
+/// SSOT #1129 ThinkTagStreamParser non-empty pending/emit buffer guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn think_has_pending_bytes_1129_ir(len: u64) -> bool {
+    ((0u64) < (len))
+}
+
+/// SSOT #1129 ThinkTagStreamParser channel routing guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn think_route_to_reasoning_1129_ir(in_thinking: bool) -> bool {
+    in_thinking
+}
+
+/// SSOT #1129 ThinkTagStreamParser sticky visible suffix guard (`after < pending_len`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn think_has_trailing_visible_1129_ir(after: u64, pending_len: u64) -> bool {
+    ((after) < (pending_len))
+}
+
+/// SSOT #1129 ScriptGuardState matching closing fence delimiter guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn script_guard_fence_closes_1129_ir(in_fenced_code: bool, fence_char: u64, ch: u64) -> bool {
+    (in_fenced_code && ((fence_char) == (ch)))
+}
+
+/// SSOT #1129 ScriptGuardState candidate hit observation guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn script_guard_can_observe_hit_1129_ir(active_for_prompt: bool, permanently_unlocked: bool) -> bool {
+    (active_for_prompt && (!(permanently_unlocked)))
+}
+
+/// SSOT #1129 RFC 8259 ASCII digit predicate (`0..=9`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn json_is_digit_1129_ir(b: u64) -> bool {
+    (((48u64) <= (b)) && ((b) <= (57u64)))
+}
+
+/// SSOT #1129 RFC 8259 exponent marker predicate (`e` | `E`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn json_is_exp_1129_ir(b: u64) -> bool {
+    (((b) == (101u64)) || ((b) == (69u64)))
+}
+
+/// SSOT #1129 RFC 8259 exponent sign predicate (`+` | `-`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn json_is_sign_1129_ir(b: u64) -> bool {
+    (((b) == (43u64)) || ((b) == (45u64)))
+}
+
+/// SSOT #1129 canonical JSON structural byte equality predicate.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn json_byte_eq_1129_ir(b: u64, target: u64) -> bool {
+    ((b) == (target))
+}
+
+/// SSOT #1129 serving non-empty slice/string/list guard (`0 < len`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn serving_len_non_empty_1129_ir(len: u64) -> bool {
+    ((0u64) < (len))
+}
+
+/// SSOT #1129 serving index bounds guard (`idx < len`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn serving_idx_in_bounds_1129_ir(idx: u64, len: u64) -> bool {
+    ((idx) < (len))
+}
+
+/// SSOT #1129 WrittenToolCallCache 3-field non-empty admission guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn written_cache_triple_valid_1129_ir(a_len: u64, b_len: u64, c_len: u64) -> bool {
+    (((0u64) < (a_len)) && (((0u64) < (b_len)) && ((0u64) < (c_len))))
+}
+
+/// SSOT #1129 WrittenToolCallCache tool-call override eligibility guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn written_cache_tc_eligible_1129_ir(recovered_malformed: bool, id_len: u64, params_len: u64) -> bool {
+    ((!(recovered_malformed)) && (((0u64) < (id_len)) && ((0u64) < (params_len))))
+}
+
+/// SSOT #1129 ReasoningHistoryCache non-empty request & cache guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn reasoning_cache_apply_eligible_1129_ir(entries_len: u64, msgs_len: u64) -> bool {
+    (((0u64) < (entries_len)) && ((0u64) < (msgs_len)))
+}
+
+/// SSOT #1129 Qwen3.8 ChatML `/no_think` emission guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn render_should_emit_no_think_1129_ir(enable_thinking: bool) -> bool {
+    (!(enable_thinking))
+}

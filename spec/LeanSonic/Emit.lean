@@ -329,6 +329,34 @@ def emitRustSpec : String :=
     , "pub const REASONING_HISTORY_CACHE_MAX_ENTRIES_SSOT: usize = " ++ toString LeanSonic.Proofs.reasoningHistoryCacheMaxEntries1130 ++ ";"
     , "pub const DISK_EVICT_DEFAULT_MAX_IDLE_AGE_SSOT: u64 = " ++ toString LeanSonic.Proofs.diskEvictDefaultMaxIdleAge1131 ++ ";"
     , ""
+    , "/// SSOT constants for `qwen_bpe.rs`, `serving/pipeline.rs`, and `serving/mod.rs` (Issue `#1129`)."
+    , "pub const QWEN_TOK_ENDOFTEXT_SSOT: u32 = " ++ toString LeanSonic.Proofs.ServingBpePipelineSsot1129.qwenTokEndOfText1129 ++ ";"
+    , "pub const QWEN_TOK_IM_START_SSOT: u32 = " ++ toString LeanSonic.Proofs.ServingBpePipelineSsot1129.qwenTokImStart1129 ++ ";"
+    , "pub const QWEN_TOK_IM_END_SSOT: u32 = " ++ toString LeanSonic.Proofs.ServingBpePipelineSsot1129.qwenTokImEnd1129 ++ ";"
+    , "pub const QWEN_TOK_TOOL_CALL_OPEN_SSOT: u32 = " ++ toString LeanSonic.Proofs.ServingBpePipelineSsot1129.qwenTokToolCallOpen1129 ++ ";"
+    , "pub const QWEN_TOK_TOOL_CALL_CLOSE_SSOT: u32 = " ++ toString LeanSonic.Proofs.ServingBpePipelineSsot1129.qwenTokToolCallClose1129 ++ ";"
+    , "pub const QWEN_TOK_TOOL_RESP_OPEN_SSOT: u32 = " ++ toString LeanSonic.Proofs.ServingBpePipelineSsot1129.qwenTokToolRespOpen1129 ++ ";"
+    , "pub const QWEN_TOK_TOOL_RESP_CLOSE_SSOT: u32 = " ++ toString LeanSonic.Proofs.ServingBpePipelineSsot1129.qwenTokToolRespClose1129 ++ ";"
+    , "pub const QWEN_TOK_THINK_OPEN_SSOT: u32 = " ++ toString LeanSonic.Proofs.ServingBpePipelineSsot1129.qwenTokThinkOpen1129 ++ ";"
+    , "pub const QWEN_TOK_THINK_CLOSE_SSOT: u32 = " ++ toString LeanSonic.Proofs.ServingBpePipelineSsot1129.qwenTokThinkClose1129 ++ ";"
+    , "pub const BPE_LONG_PIECE_THRESHOLD_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingBpePipelineSsot1129.bpeLongPieceThresholdBytes1129 ++ ";"
+    , "pub const BPE_LONG_PIECE_MAX_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingBpePipelineSsot1129.bpeLongPieceMaxBytes1129 ++ ";"
+    , "pub const BPE_PIECE_CACHE_MIN_TEXT_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingBpePipelineSsot1129.bpePieceCacheMinTextBytes1129 ++ ";"
+    , "pub const BPE_PIECE_CACHE_MIN_PIECE_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingBpePipelineSsot1129.bpePieceCacheMinPieceBytes1129 ++ ";"
+    , "pub const BPE_PIECE_CACHE_MAX_PIECE_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingBpePipelineSsot1129.bpePieceCacheMaxPieceBytes1129 ++ ";"
+    , "pub const BPE_PIECE_CACHE_SLOTS_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingBpePipelineSsot1129.bpePieceCacheSlots1129 ++ ";"
+    , "pub const BPE_PIECE_CACHE_SLOTS_LARGE_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingBpePipelineSsot1129.bpePieceCacheSlotsLarge1129 ++ ";"
+    , "pub const BPE_PIECE_CACHE_LARGE_TEXT_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingBpePipelineSsot1129.bpePieceCacheLargeTextBytes1129 ++ ";"
+    , "pub const DEFAULT_PREFIX_CACHE_MAX_KEY_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingBpePipelineSsot1129.defaultPrefixCacheMaxKeyBytes1129 ++ ";"
+    , "pub const GLUE_STAGE_COUNT_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingBpePipelineSsot1129.glueStageCount1129 ++ ";"
+    , "pub const THINK_CLOSE_TAG_LEN_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingBpePipelineSsot1129.thinkCloseTagLen1129 ++ ";"
+    , "pub const THINK_CLOSE_MAX_PENDING_LEN_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingBpePipelineSsot1129.thinkCloseMaxPendingLen1129 ++ ";"
+    , "pub const SCRIPT_GUARD_UNLOCK_WINDOW_TOKENS_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingBpePipelineSsot1129.scriptGuardUnlockWindowTokens1129 ++ ";"
+    , "pub const SCRIPT_KIND_COUNT_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingBpePipelineSsot1129.scriptKindCount1129 ++ ";"
+    , "pub const WRITTEN_TOOL_CALL_CACHE_MAX_ENTRIES_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingBpePipelineSsot1129.writtenToolCallCacheMaxEntries1129 ++ ";"
+    , "pub const SYNTHETIC_EOS_TOKEN_ID_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingBpePipelineSsot1129.syntheticEosTokenId1129 ++ ";"
+    , "pub const SYNTHETIC_ENGINE_HIDDEN_DIM_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingBpePipelineSsot1129.syntheticEngineHiddenDim1129 ++ ";"
+    , ""
     , "/// SSOT constants for Cold-SSD Episodic Recall & Budget-Gated MMR (`episodic_recall.rs`, Issue `#1083`)."
     , "pub const EPISODIC_REC_HEADER_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.EpisodicRecall1083.episodicRecHeaderBytes1083 ++ ";"
     , "pub const EPISODIC_CHUNK_MIN_CHARS_SSOT: usize = " ++ toString LeanSonic.Proofs.EpisodicRecall1083.episodicChunkMinChars1083 ++ ";"
@@ -1497,7 +1525,8 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.Qwen4MtpSsot1116.qwen4MtpSsot1116Fns ++
         LeanSonic.Proofs.Qwen38Ssot1117.qwen38Ssot1117Fns ++
         LeanSonic.Proofs.reasoningHistoryCache1130Fns ++
-        LeanSonic.Proofs.diskValueEvict1131Fns))
+        LeanSonic.Proofs.diskValueEvict1131Fns ++
+        LeanSonic.Proofs.ServingBpePipelineSsot1129.servingBpePipelineSsot1129Fns))
   IO.FS.writeFile perfLawsJsonPath LeanSonic.Core.PerfBound.emitPerfLawsSsotJson
   IO.println s!"[leansonic-gen] Verified proofs OK -> emitted {rsPath}, {cuhPath}, {cfgRsPath}, {cfgMdPath}, {featRsPath}, {skuRsPath}, {niRsPath}, {archMdPath}, {emitKernelPath}, {lowIrRsPath}, and {perfLawsJsonPath}"
   return 0
