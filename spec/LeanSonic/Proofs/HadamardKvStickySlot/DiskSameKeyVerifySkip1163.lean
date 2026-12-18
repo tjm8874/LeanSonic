@@ -13,10 +13,12 @@
      equality (`oldKvBytes = newKvBytes`, `oldRecBytes = newRecBytes`), committed session
      state, and bounded staging (`2 ≤ stagingBytes ≤ 32 MiB`).
   2. **Commit (`canCommitSameKeySkipWrite1163Spec`)**:
-     Requires ALL SIX runtime proofs — valid header (magic, session_id, total_bytes, file len),
+     Requires ALL SEVEN runtime proofs — valid header (magic, session_id, total_bytes, file len),
      100% full-byte equality across every chunk (NEVER hash-only), footer SHA-256 match,
-     registered `payload_sha256` match, strict EOF (0 trailing bytes), and unchanged pinned
-     inode/file identity (no concurrent unlink or swap).
+     registered `payload_sha256` match, strict EOF (0 trailing bytes), unchanged pinned
+     inode/file identity (no concurrent unlink or swap), AND kernel-verified inode content
+     stability (`contentStable`, proving zero in-place writes to the pinned inode across the
+     entire read window, `#1168`).
   3. **Accounting & Zero-Write Conservation (`postSameKeyVerifySkip1163`)**:
      On verified hit: `writtenBytes = 0`, `unlinks = 0`, `totalDiskBytes` unchanged
      (zero double-counting, `totalDiskBytes ≤ D`), `session_id` and `reuse_count` preserved.
@@ -54,17 +56,19 @@ def canAttemptSameKeyVerifySkip1163Spec
   decide (2 ≤ stagingBytes) &&
   decide (stagingBytes ≤ maxVerifySkipStagingBytes1163)
 
-/-- Pure commit guard (`#1163`): skipping the 1.45 GB NVMe rewrite is permitted ONLY when
+/-- Pure commit guard (`#1163`, `#1168`): skipping the 1.45 GB NVMe rewrite is permitted ONLY when
     header, full byte-for-byte payload equality, footer SHA-256, registered SHA-256,
-    strict EOF, and pinned inode/path identity ALL hold simultaneously. -/
+    strict EOF, pinned inode/path identity, AND kernel-verified inode content stability
+    (`contentStable`: zero in-place modification on the same inode during compare) ALL hold. -/
 def canCommitSameKeySkipWrite1163Spec
-    (headerValid allBytesMatched footerShaMatches registeredShaMatches strictEof inodeUnchanged : Bool) : Bool :=
+    (headerValid allBytesMatched footerShaMatches registeredShaMatches strictEof inodeUnchanged contentStable : Bool) : Bool :=
   headerValid &&
   allBytesMatched &&
   footerShaMatches &&
   registeredShaMatches &&
   strictEof &&
-  inodeUnchanged
+  inodeUnchanged &&
+  contentStable
 
 /-- Store accounting transition after `#1163` verify-skip compare.
     Returns `(newTotalDiskBytes, writtenBytes, unlinks, entryCount, preservedSid, preservedReuse, fallbackTo1151)`. -/
@@ -82,10 +86,10 @@ def postSameKeyVerifySkip1163
     skipping the overwrite writes `0 B`, performs `0` unlinks, preserves `entryCount`,
     `oldSid`, and `oldReuse`, never double-counts `totalDiskBytes`, and requires no `#1151` fallback. -/
 theorem same_key_verify_skip_zero_write_and_budget_preserved_1163
-    (headerValid allBytesMatched footerShaMatches registeredShaMatches strictEof inodeUnchanged : Bool)
+    (headerValid allBytesMatched footerShaMatches registeredShaMatches strictEof inodeUnchanged contentStable : Bool)
     (totalDiskBytes diskBudgetBytes entryCount oldSid oldReuse : Nat)
     (hCommit : canCommitSameKeySkipWrite1163Spec
-      headerValid allBytesMatched footerShaMatches registeredShaMatches strictEof inodeUnchanged = true)
+      headerValid allBytesMatched footerShaMatches registeredShaMatches strictEof inodeUnchanged contentStable = true)
     (hBudget : totalDiskBytes ≤ diskBudgetBytes) :
     let res := postSameKeyVerifySkip1163 true totalDiskBytes entryCount oldSid oldReuse
     res.1 = totalDiskBytes ∧
@@ -131,21 +135,23 @@ theorem same_key_verify_skip_requires_seekable_and_1151_guard_1163
   · simp [h2]
   · simp [h3]
 
-/-- **Theorem 4 (`same_key_verify_skip_requires_full_bytes_sha_eof_and_inode_1163`, Issue #1163)**:
+/-- **Theorem 4 (`same_key_verify_skip_requires_full_bytes_sha_eof_and_inode_1163`, Issue #1163 / #1168)**:
     Any failure in header validation, full byte-for-byte match (hash-only is insufficient!),
-    footer SHA-256, registered SHA-256, strict EOF, or pinned inode identity strictly rejects
-    commit and routes cleanly to `#1151` fallback without leaking reservations. -/
+    footer SHA-256, registered SHA-256, strict EOF, pinned inode identity, or inode content
+    stability (`contentStable = false`, e.g. same-inode in-place overwrite during compare or
+    unavailable kernel mutation watch) strictly rejects commit and routes cleanly to `#1151`
+    fallback without leaking reservations. -/
 theorem same_key_verify_skip_requires_full_bytes_sha_eof_and_inode_1163
-    (headerValid allBytesMatched footerShaMatches registeredShaMatches strictEof inodeUnchanged : Bool)
+    (headerValid allBytesMatched footerShaMatches registeredShaMatches strictEof inodeUnchanged contentStable : Bool)
     (totalDiskBytes entryCount oldSid oldReuse : Nat)
     (hFail : headerValid = false ∨ allBytesMatched = false ∨ footerShaMatches = false ∨
-      registeredShaMatches = false ∨ strictEof = false ∨ inodeUnchanged = false) :
+      registeredShaMatches = false ∨ strictEof = false ∨ inodeUnchanged = false ∨ contentStable = false) :
     canCommitSameKeySkipWrite1163Spec
-      headerValid allBytesMatched footerShaMatches registeredShaMatches strictEof inodeUnchanged = false ∧
+      headerValid allBytesMatched footerShaMatches registeredShaMatches strictEof inodeUnchanged contentStable = false ∧
     (postSameKeyVerifySkip1163 false totalDiskBytes entryCount oldSid oldReuse).2.2.2.2.2.2 = true := by
   refine ⟨?_, rfl⟩
   unfold canCommitSameKeySkipWrite1163Spec
-  rcases hFail with h | h | h | h | h | h <;> simp [h]
+  rcases hFail with h | h | h | h | h | h | h <;> simp [h]
 
 /-- **Theorem 5 (`same_key_verify_skip_split_staging_bounded_32mib_1163`, Issue #1163)**:
     Splitting `stagingBytes` across `lanes ≥ 1` parallel chunk-interleaved compare lanes
@@ -210,23 +216,26 @@ def irCanCommitSameKeySkipWrite1163Expr : BoolExpr :=
       (.and
         (.and
           (.and
-            (.var "header_valid")
-            (.var "all_bytes_matched"))
-          (.var "footer_sha_matches"))
-        (.var "registered_sha_matches"))
-      (.var "strict_eof"))
-    (.var "inode_unchanged")
+            (.and
+              (.var "header_valid")
+              (.var "all_bytes_matched"))
+            (.var "footer_sha_matches"))
+          (.var "registered_sha_matches"))
+        (.var "strict_eof"))
+      (.var "inode_unchanged"))
+    (.var "content_stable")
 
 def irCanCommitSameKeySkipWrite1163Fn : FnDecl :=
   { name := "can_commit_same_key_skip_write_1163_ir"
-    doc := "Lean SSOT #1163: commit zero-write NVMe reuse iff header, full payload bytes, footer SHA-256, registered SHA-256, strict EOF, and pinned inode identity all pass."
+    doc := "Lean SSOT #1163/#1168: commit zero-write NVMe reuse iff header, full payload bytes, footer SHA-256, registered SHA-256, strict EOF, pinned inode identity, and kernel-verified inode content stability all pass."
     params :=
       [ ("header_valid", .bool)
       , ("all_bytes_matched", .bool)
       , ("footer_sha_matches", .bool)
       , ("registered_sha_matches", .bool)
       , ("strict_eof", .bool)
-      , ("inode_unchanged", .bool) ]
+      , ("inode_unchanged", .bool)
+      , ("content_stable", .bool) ]
     body := .retBool irCanCommitSameKeySkipWrite1163Expr }
 
 def diskSameKeyVerifySkip1163Fns : List FnDecl :=
@@ -238,7 +247,7 @@ def diskSameKeyVerifySkip1163Fns : List FnDecl :=
 theorem ir_same_key_verify_skip_1163_exact
     (reclaim1151Ok seekableCallback oldSessionCommitted : Bool)
     (oldKvBytes newKvBytes oldRecBytes newRecBytes stagingBytes : Nat)
-    (headerValid allBytesMatched footerShaMatches registeredShaMatches strictEof inodeUnchanged : Bool) :
+    (headerValid allBytesMatched footerShaMatches registeredShaMatches strictEof inodeUnchanged contentStable : Bool) :
     let env : Env :=
       { u64Val := fun s =>
           if s == "old_kv_bytes" then oldKvBytes
@@ -257,6 +266,7 @@ theorem ir_same_key_verify_skip_1163_exact
           else if s == "registered_sha_matches" then registeredShaMatches
           else if s == "strict_eof" then strictEof
           else if s == "inode_unchanged" then inodeUnchanged
+          else if s == "content_stable" then contentStable
           else false }
     evalBool env irCanAttemptSameKeyVerifySkip1163Expr =
       canAttemptSameKeyVerifySkip1163Spec
@@ -264,7 +274,7 @@ theorem ir_same_key_verify_skip_1163_exact
         oldKvBytes newKvBytes oldRecBytes newRecBytes stagingBytes ∧
     evalBool env irCanCommitSameKeySkipWrite1163Expr =
       canCommitSameKeySkipWrite1163Spec
-        headerValid allBytesMatched footerShaMatches registeredShaMatches strictEof inodeUnchanged := by
+        headerValid allBytesMatched footerShaMatches registeredShaMatches strictEof inodeUnchanged contentStable := by
   have h2 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 2 = 2 := by decide
   have h32m : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat maxVerifySkipStagingBytes1163 = maxVerifySkipStagingBytes1163 := by decide
   simp [irCanAttemptSameKeyVerifySkip1163Expr, irCanCommitSameKeySkipWrite1163Expr,
