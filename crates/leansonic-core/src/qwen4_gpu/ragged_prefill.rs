@@ -800,7 +800,7 @@ impl Q4PrefillScratch {
             i25,
             i26,
         ) = (
-            p.reserve(b * 4)?,
+            p.reserve(b.max(768) * 4)?,
             p.reserve(hc_bytes)?,
             p.reserve(b.max(64) * (8 * Q4_HC_LOW + 16) * 4)?,
             p.reserve(32 * Q4_HC_D * 4)?,
@@ -884,8 +884,8 @@ impl Q4PrefillScratch {
                 PinnedHostBuf::alloc_zeroed(ctx, b * Q4_D * 4)?,
             ],
             h_tok_ids: [
-                PinnedHostBuf::alloc_zeroed(ctx, b * 4)?,
-                PinnedHostBuf::alloc_zeroed(ctx, b * 4)?,
+                PinnedHostBuf::alloc_zeroed(ctx, b.max(768) * 4)?,
+                PinnedHostBuf::alloc_zeroed(ctx, b.max(768) * 4)?,
             ],
             h2d_done: {
                 let mut ev0: CUevent = core::ptr::null_mut();
