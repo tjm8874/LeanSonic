@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::sha256::{
     sha256_ascii_hex_with_backend, sha256_hex, sha256_hex_with_backend, Sha256Backend,
+    Sha256Incremental,
 };
 
 /// Default token block granularity (`B = 1024` tokens) for `O(L / B)` block-hash chain indexing.
@@ -1214,7 +1215,7 @@ fn evict_fadvise_dontneed(file: &fs::File, offset: u64, len: usize) {
 #[cfg(not(target_os = "linux"))]
 fn evict_fadvise_dontneed(_file: &fs::File, _offset: u64, _len: usize) {}
 
-/// Per-phase timing breakdown for a completed streaming disk eviction (`#861`, `#919`).
+/// Per-phase timing breakdown for a completed streaming disk eviction (`#861`, `#919`, `#1163`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StreamingEvictTimings {
     pub d2h_read_ms: f64,
@@ -1223,6 +1224,35 @@ pub struct StreamingEvictTimings {
     pub join_wait_ms: f64,
     pub sync_rename_ms: f64,
     pub total_ms: f64,
+    /// Issue `#1163`: Time spent reading existing NVMe file during full-byte verify-skip compare.
+    pub old_read_ms: f64,
+    /// Issue `#1163`: Time spent performing full byte-for-byte comparison against existing NVMe file.
+    pub compare_ms: f64,
+    /// Issue `#1163`: `true` if full-byte verify-skip compare was attempted on this park call.
+    pub verify_skip_attempted: bool,
+    /// Issue `#1163`: `true` if 100% byte-identical match skipped the NVMe rewrite (`write_ms == 0`).
+    pub verify_skip_hit: bool,
+}
+
+/// Outcome of streaming full-byte verify-skip comparison against a pinned existing `.evict.bin` (`#1163`).
+pub(crate) enum VerifySkipOutcome1163 {
+    /// 100% full-byte match + header + footer SHA-256 + registered SHA-256 + strict EOF + unchanged inode.
+    Matched { receipt: StreamingEvictReceipt },
+    /// At least one byte differed between existing NVMe image and incoming GPU image.
+    Mismatch {
+        #[allow(dead_code)]
+        offset: usize,
+        timings: StreamingEvictTimings,
+    },
+    /// Existing NVMe file header/length/footer/SHA/EOF was missing or corrupt.
+    Corrupt { timings: StreamingEvictTimings },
+    /// Existing NVMe path was concurrently unlinked or swapped to a different inode mid-compare.
+    ConcurrentSwap { timings: StreamingEvictTimings },
+    /// Cooperative yield cancelled or D2H callback failed; `old_Y` left intact on disk.
+    CallbackError {
+        err: String,
+        timings: StreamingEvictTimings,
+    },
 }
 
 /// Write/SHA-256 execution strategy for `StreamingDiskEvictor::evict_stream_bytes` (`#919`).
@@ -1621,6 +1651,7 @@ impl StreamingDiskEvictor {
                 join_wait_ms: 0.0,
                 sync_rename_ms,
                 total_ms: t_total.elapsed().as_secs_f64() * 1e3,
+                ..Default::default()
             };
 
             Ok(StreamingEvictReceipt {
@@ -2003,6 +2034,7 @@ impl StreamingDiskEvictor {
                 join_wait_ms,
                 sync_rename_ms,
                 total_ms: t_total.elapsed().as_secs_f64() * 1e3,
+                ..Default::default()
             };
 
             Ok(StreamingEvictReceipt {
@@ -2026,6 +2058,728 @@ impl StreamingDiskEvictor {
                 self.states.insert(session_id, StreamingEvictState::Aborted);
                 Err(e)
             }
+        }
+    }
+
+    /// Issue `#1163`: Full-byte streaming comparison of an existing committed `.evict.bin`
+    /// (`session_id`) against a seekable incoming GPU byte stream (`read_chunk`) using ONLY
+    /// the existing `<= 32 MiB` `self.staging` buffer split into two disjoint `<= 16 MiB` halves.
+    ///
+    /// Never trusts hash alone: validates file length, 24-byte header, EVERY payload byte,
+    /// chunk-chained SHA-256 at exact original `self.staging_bytes` (`32 MiB`) boundaries
+    /// against both the 64-byte footer and `expected_payload_sha256`, strict EOF (0 trailing
+    /// bytes), and unchanged pinned `(dev, ino)` + `nlink > 0` before allowing skip-write reuse.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn verify_existing_session_exact_1163(
+        &mut self,
+        session_id: u64,
+        total_bytes: usize,
+        expected_payload_sha256: &str,
+        inject_concurrent_swap: bool,
+        read_chunk: &mut impl FnMut(usize, &mut [u8]) -> Result<(), String>,
+        on_yield: &mut impl FnMut(StreamingEvictProgress) -> Result<(), String>,
+    ) -> VerifySkipOutcome1163 {
+        let t_total = std::time::Instant::now();
+        let mut old_read_ms = 0.0f64;
+        let mut d2h_read_ms = 0.0f64;
+        let mut compare_ms = 0.0f64;
+        let mut sha_ms = 0.0f64;
+        let make_timings = |old_read_ms: f64,
+                            d2h_read_ms: f64,
+                            compare_ms: f64,
+                            sha_ms: f64,
+                            hit: bool|
+         -> StreamingEvictTimings {
+            StreamingEvictTimings {
+                d2h_read_ms,
+                write_ms: 0.0,
+                sha_ms,
+                join_wait_ms: 0.0,
+                sync_rename_ms: 0.0,
+                total_ms: t_total.elapsed().as_secs_f64() * 1e3,
+                old_read_ms,
+                compare_ms,
+                verify_skip_attempted: true,
+                verify_skip_hit: hit,
+            }
+        };
+
+        let chunk_cap = self.staging_bytes;
+        let half_cap = chunk_cap / 2;
+        if half_cap == 0 || chunk_cap > MAX_EVICT_STAGING_BYTES {
+            return VerifySkipOutcome1163::Corrupt {
+                timings: make_timings(old_read_ms, d2h_read_ms, compare_ms, sha_ms, false),
+            };
+        }
+        let Some(expected_file_len) = (total_bytes as u64)
+            .checked_add(24)
+            .and_then(|v| v.checked_add(64))
+        else {
+            return VerifySkipOutcome1163::Corrupt {
+                timings: make_timings(old_read_ms, d2h_read_ms, compare_ms, sha_ms, false),
+            };
+        };
+
+        let fin = self.final_path(session_id);
+        let t_open = std::time::Instant::now();
+        let Ok(mut file) = fs::File::open(&fin) else {
+            old_read_ms += t_open.elapsed().as_secs_f64() * 1e3;
+            return VerifySkipOutcome1163::Corrupt {
+                timings: make_timings(old_read_ms, d2h_read_ms, compare_ms, sha_ms, false),
+            };
+        };
+        let Ok(pinned_meta) = file.metadata() else {
+            old_read_ms += t_open.elapsed().as_secs_f64() * 1e3;
+            return VerifySkipOutcome1163::Corrupt {
+                timings: make_timings(old_read_ms, d2h_read_ms, compare_ms, sha_ms, false),
+            };
+        };
+        #[cfg(unix)]
+        let pinned_dev_ino = {
+            use std::os::unix::fs::MetadataExt;
+            (pinned_meta.dev(), pinned_meta.ino())
+        };
+        if pinned_meta.len() != expected_file_len {
+            old_read_ms += t_open.elapsed().as_secs_f64() * 1e3;
+            return VerifySkipOutcome1163::Corrupt {
+                timings: make_timings(old_read_ms, d2h_read_ms, compare_ms, sha_ms, false),
+            };
+        }
+
+        let mut hdr = [0u8; 24];
+        if file.read_exact(&mut hdr).is_err() {
+            old_read_ms += t_open.elapsed().as_secs_f64() * 1e3;
+            return VerifySkipOutcome1163::Corrupt {
+                timings: make_timings(old_read_ms, d2h_read_ms, compare_ms, sha_ms, false),
+            };
+        }
+        old_read_ms += t_open.elapsed().as_secs_f64() * 1e3;
+
+        let hdr_sid = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+        let hdr_total = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
+        let header_valid =
+            &hdr[0..8] == EVICT_MAGIC && hdr_sid == session_id && hdr_total == total_bytes as u64;
+        if !header_valid {
+            return VerifySkipOutcome1163::Corrupt {
+                timings: make_timings(old_read_ms, d2h_read_ms, compare_ms, sha_ms, false),
+            };
+        }
+
+        // Reuse existing `self.staging` (strictly <= 32 MiB, 0 B extra staging allocation).
+        // On Unix with >= 2 chunks and sufficient staging, run up to 8 chunk-interleaved compare
+        // lanes (`lanes * (stripe_disk + stripe_gpu) <= chunk_cap <= 32 MiB`) so `pread`, full
+        // `memcmp`, and `Sha256Incremental` run in parallel across distinct 32 MiB chunk boundaries
+        // while the main thread issues offset-based D2H `read_chunk` and `100 ms` cooperative yields.
+        let backend = self.sha256_backend;
+        let total_chunks = total_bytes.div_ceil(chunk_cap);
+        let mut hash_accum = Vec::with_capacity(total_chunks.saturating_mul(64));
+        let mut last_yield = std::time::Instant::now();
+        let mut yield_count = 0usize;
+
+        #[cfg(unix)]
+        let parallel_lanes = if total_chunks >= 2 && chunk_cap >= 16 * 1024 {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .clamp(1, 8)
+                .min(total_chunks)
+        } else {
+            1
+        };
+        #[cfg(not(unix))]
+        let parallel_lanes = 1usize;
+
+        #[cfg(unix)]
+        if parallel_lanes >= 2 {
+            use std::os::unix::fs::FileExt;
+            use std::sync::atomic::AtomicBool;
+            use std::sync::{Condvar, Mutex};
+
+            let stripe_cap = chunk_cap / (2 * parallel_lanes);
+            let needed_staging = 2 * parallel_lanes * stripe_cap;
+            if self.staging.len() < needed_staging {
+                self.staging.resize(needed_staging, 0u8);
+            }
+            let staging_slice = &mut self.staging[..needed_staging];
+
+            struct StripeJob1163 {
+                stream_off: usize,
+                len: usize,
+                start_chunk: bool,
+                finish_chunk: bool,
+            }
+            enum WorkerEvent1163 {
+                Ok(Option<[u8; 64]>),
+                Mismatch(usize),
+                Corrupt,
+            }
+            struct LaneState1163<'a> {
+                gpu_buf: Option<&'a mut [u8]>,
+                job: Option<StripeJob1163>,
+                event: Option<WorkerEvent1163>,
+                shutdown: bool,
+                old_read_ms: f64,
+                compare_ms: f64,
+                sha_ms: f64,
+            }
+
+            let mut disk_slices: Vec<&mut [u8]> = Vec::with_capacity(parallel_lanes);
+            let mut lane_locks: Vec<(Mutex<LaneState1163<'_>>, Condvar)> =
+                Vec::with_capacity(parallel_lanes);
+            let mut rem_slice = staging_slice;
+            for _ in 0..parallel_lanes {
+                let (pair, rest) = rem_slice.split_at_mut(2 * stripe_cap);
+                rem_slice = rest;
+                let (d_buf, g_buf) = pair.split_at_mut(stripe_cap);
+                disk_slices.push(d_buf);
+                lane_locks.push((
+                    Mutex::new(LaneState1163 {
+                        gpu_buf: Some(g_buf),
+                        job: None,
+                        event: None,
+                        shutdown: false,
+                        old_read_ms: 0.0,
+                        compare_ms: 0.0,
+                        sha_ms: 0.0,
+                    }),
+                    Condvar::new(),
+                ));
+            }
+
+            let abort_flag = AtomicBool::new(false);
+            let file_ref = &file;
+            let locks_ref = &lane_locks;
+            let abort_ref = &abort_flag;
+            let mut early_outcome: Option<VerifySkipOutcome1163> = None;
+
+            std::thread::scope(|s| {
+                for (lane_idx, disk_buf) in disk_slices.into_iter().enumerate() {
+                    s.spawn(move || {
+                        let (mtx, cv) = &locks_ref[lane_idx];
+                        let mut hasher = Sha256Incremental::new(backend);
+                        loop {
+                            let (job, gpu_buf) = {
+                                let mut g = mtx.lock().unwrap();
+                                while g.job.is_none() && !g.shutdown {
+                                    g = cv.wait(g).unwrap();
+                                }
+                                if g.shutdown {
+                                    break;
+                                }
+                                let job = g.job.take().unwrap();
+                                let gpu_buf = g.gpu_buf.take().unwrap();
+                                (job, gpu_buf)
+                            };
+
+                            let (ev, or_ms, cmp_ms, s_ms) = if abort_ref.load(Ordering::Relaxed) {
+                                (WorkerEvent1163::Ok(None), 0.0, 0.0, 0.0)
+                            } else {
+                                if job.start_chunk {
+                                    hasher = Sha256Incremental::new(backend);
+                                }
+                                let t_or = std::time::Instant::now();
+                                let read_ok = file_ref
+                                    .read_exact_at(
+                                        &mut disk_buf[..job.len],
+                                        24u64 + job.stream_off as u64,
+                                    )
+                                    .is_ok();
+                                let or_ms = t_or.elapsed().as_secs_f64() * 1e3;
+                                if !read_ok {
+                                    abort_ref.store(true, Ordering::Relaxed);
+                                    (WorkerEvent1163::Corrupt, or_ms, 0.0, 0.0)
+                                } else {
+                                    let t_cmp = std::time::Instant::now();
+                                    let eq = disk_buf[..job.len] == gpu_buf[..job.len];
+                                    let cmp_ms = t_cmp.elapsed().as_secs_f64() * 1e3;
+                                    if !eq {
+                                        abort_ref.store(true, Ordering::Relaxed);
+                                        (
+                                            WorkerEvent1163::Mismatch(job.stream_off),
+                                            or_ms,
+                                            cmp_ms,
+                                            0.0,
+                                        )
+                                    } else {
+                                        let t_s = std::time::Instant::now();
+                                        hasher.update(&disk_buf[..job.len]);
+                                        let hex = if job.finish_chunk {
+                                            let finished = std::mem::replace(
+                                                &mut hasher,
+                                                Sha256Incremental::new(backend),
+                                            );
+                                            Some(finished.finalize_ascii_hex())
+                                        } else {
+                                            None
+                                        };
+                                        let s_ms = t_s.elapsed().as_secs_f64() * 1e3;
+                                        (WorkerEvent1163::Ok(hex), or_ms, cmp_ms, s_ms)
+                                    }
+                                }
+                            };
+
+                            let mut g = mtx.lock().unwrap();
+                            g.old_read_ms += or_ms;
+                            g.compare_ms += cmp_ms;
+                            g.sha_ms += s_ms;
+                            g.gpu_buf = Some(gpu_buf);
+                            g.event = Some(ev);
+                            cv.notify_one();
+                        }
+                    });
+                }
+
+                // Drive waves of up to `parallel_lanes` distinct 32 MiB chunks simultaneously.
+                let mut wave_chunk = 0usize;
+                'waves: while wave_chunk < total_chunks {
+                    let active = (total_chunks - wave_chunk).min(parallel_lanes);
+                    let mut wave_digests: Vec<Option<[u8; 64]>> = vec![None; active];
+                    let max_stripes = chunk_cap.div_ceil(stripe_cap);
+                    let mut in_flight = vec![false; active];
+
+                    for stripe_idx in 0..max_stripes {
+                        let sub_off = stripe_idx * stripe_cap;
+                        for lane in 0..active {
+                            let c_idx = wave_chunk + lane;
+                            let c_base = c_idx * chunk_cap;
+                            let c_len = (total_bytes - c_base).min(chunk_cap);
+                            if sub_off >= c_len {
+                                continue;
+                            }
+                            let take = (c_len - sub_off).min(stripe_cap);
+                            let (mtx, cv) = &locks_ref[lane];
+
+                            // Reclaim lane buffer from previous stripe (if any) & check worker result.
+                            let gpu_buf = {
+                                let mut g = mtx.lock().unwrap();
+                                while g.gpu_buf.is_none() || (in_flight[lane] && g.event.is_none())
+                                {
+                                    g = cv.wait(g).unwrap();
+                                }
+                                if in_flight[lane] {
+                                    in_flight[lane] = false;
+                                    match g.event.take().unwrap() {
+                                        WorkerEvent1163::Ok(Some(hex)) => {
+                                            wave_digests[lane] = Some(hex);
+                                        }
+                                        WorkerEvent1163::Ok(None) => {}
+                                        WorkerEvent1163::Mismatch(off) => {
+                                            early_outcome = Some(VerifySkipOutcome1163::Mismatch {
+                                                offset: off,
+                                                timings: StreamingEvictTimings::default(),
+                                            });
+                                        }
+                                        WorkerEvent1163::Corrupt => {
+                                            early_outcome = Some(VerifySkipOutcome1163::Corrupt {
+                                                timings: StreamingEvictTimings::default(),
+                                            });
+                                        }
+                                    }
+                                }
+                                g.gpu_buf.take().unwrap()
+                            };
+
+                            if early_outcome.is_some() || abort_ref.load(Ordering::Relaxed) {
+                                let mut g = mtx.lock().unwrap();
+                                g.gpu_buf = Some(gpu_buf);
+                                break 'waves;
+                            }
+
+                            let t_d2h = std::time::Instant::now();
+                            let d2h_res = read_chunk(c_base + sub_off, &mut gpu_buf[..take]);
+                            d2h_read_ms += t_d2h.elapsed().as_secs_f64() * 1e3;
+                            if let Err(err) = d2h_res {
+                                abort_ref.store(true, Ordering::Relaxed);
+                                let mut g = mtx.lock().unwrap();
+                                g.gpu_buf = Some(gpu_buf);
+                                early_outcome = Some(VerifySkipOutcome1163::CallbackError {
+                                    err,
+                                    timings: StreamingEvictTimings::default(),
+                                });
+                                break 'waves;
+                            }
+
+                            let mut g = mtx.lock().unwrap();
+                            g.gpu_buf = Some(gpu_buf);
+                            g.job = Some(StripeJob1163 {
+                                stream_off: c_base + sub_off,
+                                len: take,
+                                start_chunk: stripe_idx == 0,
+                                finish_chunk: sub_off + take == c_len,
+                            });
+                            in_flight[lane] = true;
+                            cv.notify_one();
+                        }
+
+                        if last_yield.elapsed().as_millis() as u64 >= self.yield_interval_ms {
+                            yield_count += 1;
+                            if let Err(err) = on_yield(StreamingEvictProgress {
+                                session_id,
+                                chunks_written: 0,
+                                bytes_written: 0,
+                                total_bytes,
+                                cells_freed: 0,
+                                total_cells: total_chunks,
+                            }) {
+                                abort_ref.store(true, Ordering::Relaxed);
+                                early_outcome = Some(VerifySkipOutcome1163::CallbackError {
+                                    err,
+                                    timings: StreamingEvictTimings::default(),
+                                });
+                                break 'waves;
+                            }
+                            last_yield = std::time::Instant::now();
+                        }
+                    }
+
+                    // Drain all lanes in this wave in deterministic chunk order.
+                    for lane in 0..active {
+                        if !in_flight[lane] {
+                            continue;
+                        }
+                        let (mtx, cv) = &locks_ref[lane];
+                        let mut g = mtx.lock().unwrap();
+                        while g.event.is_none() {
+                            g = cv.wait(g).unwrap();
+                        }
+                        in_flight[lane] = false;
+                        match g.event.take().unwrap() {
+                            WorkerEvent1163::Ok(Some(hex)) => {
+                                wave_digests[lane] = Some(hex);
+                            }
+                            WorkerEvent1163::Ok(None) => {}
+                            WorkerEvent1163::Mismatch(off) => {
+                                if early_outcome.is_none() {
+                                    early_outcome = Some(VerifySkipOutcome1163::Mismatch {
+                                        offset: off,
+                                        timings: StreamingEvictTimings::default(),
+                                    });
+                                }
+                            }
+                            WorkerEvent1163::Corrupt => {
+                                if early_outcome.is_none() {
+                                    early_outcome = Some(VerifySkipOutcome1163::Corrupt {
+                                        timings: StreamingEvictTimings::default(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+
+                    if early_outcome.is_some() {
+                        break 'waves;
+                    }
+                    for digest in wave_digests {
+                        let Some(hex) = digest else {
+                            early_outcome = Some(VerifySkipOutcome1163::Corrupt {
+                                timings: StreamingEvictTimings::default(),
+                            });
+                            break 'waves;
+                        };
+                        hash_accum.extend_from_slice(&hex);
+                    }
+                    wave_chunk += active;
+                    if wave_chunk < total_chunks {
+                        yield_count += 1;
+                        if let Err(err) = on_yield(StreamingEvictProgress {
+                            session_id,
+                            chunks_written: 0,
+                            bytes_written: 0,
+                            total_bytes,
+                            cells_freed: 0,
+                            total_cells: total_chunks,
+                        }) {
+                            abort_ref.store(true, Ordering::Relaxed);
+                            early_outcome = Some(VerifySkipOutcome1163::CallbackError {
+                                err,
+                                timings: StreamingEvictTimings::default(),
+                            });
+                            break 'waves;
+                        }
+                        last_yield = std::time::Instant::now();
+                    }
+                }
+
+                // Wait for any in-flight workers, collect per-lane timings, and shut down cleanly.
+                for (mtx, cv) in locks_ref {
+                    let mut g = mtx.lock().unwrap();
+                    while g.gpu_buf.is_none() {
+                        g = cv.wait(g).unwrap();
+                    }
+                    if let Some(ev) = g.event.take() {
+                        if early_outcome.is_none() {
+                            match ev {
+                                WorkerEvent1163::Mismatch(off) => {
+                                    early_outcome = Some(VerifySkipOutcome1163::Mismatch {
+                                        offset: off,
+                                        timings: StreamingEvictTimings::default(),
+                                    });
+                                }
+                                WorkerEvent1163::Corrupt => {
+                                    early_outcome = Some(VerifySkipOutcome1163::Corrupt {
+                                        timings: StreamingEvictTimings::default(),
+                                    });
+                                }
+                                WorkerEvent1163::Ok(_) => {}
+                            }
+                        }
+                    }
+                    g.shutdown = true;
+                    cv.notify_one();
+                }
+            });
+
+            // Aggregate per-lane work as parallel-equivalent max across lanes (reflects wall contribution).
+            let mut max_or = 0.0f64;
+            let mut max_cmp = 0.0f64;
+            let mut max_sha = 0.0f64;
+            for (mtx, _) in &lane_locks {
+                let g = mtx.lock().unwrap();
+                max_or = max_or.max(g.old_read_ms);
+                max_cmp = max_cmp.max(g.compare_ms);
+                max_sha = max_sha.max(g.sha_ms);
+            }
+            old_read_ms += max_or;
+            compare_ms += max_cmp;
+            sha_ms += max_sha;
+
+            if let Some(out) = early_outcome {
+                let t = make_timings(old_read_ms, d2h_read_ms, compare_ms, sha_ms, false);
+                return match out {
+                    VerifySkipOutcome1163::Mismatch { offset, .. } => {
+                        VerifySkipOutcome1163::Mismatch { offset, timings: t }
+                    }
+                    VerifySkipOutcome1163::Corrupt { .. } => {
+                        VerifySkipOutcome1163::Corrupt { timings: t }
+                    }
+                    VerifySkipOutcome1163::CallbackError { err, .. } => {
+                        VerifySkipOutcome1163::CallbackError { err, timings: t }
+                    }
+                    other => other,
+                };
+            }
+            // Seek `file` to the exact start of the 64-byte footer (`24 + total_bytes`) for footer + EOF check.
+            use std::io::{Seek, SeekFrom};
+            if file
+                .seek(SeekFrom::Start(24u64 + total_bytes as u64))
+                .is_err()
+            {
+                return VerifySkipOutcome1163::Corrupt {
+                    timings: make_timings(old_read_ms, d2h_read_ms, compare_ms, sha_ms, false),
+                };
+            }
+        } else {
+            // Single-lane fallback (tiny payloads / single chunk / non-Unix).
+            let needed_staging = half_cap * 2;
+            if self.staging.len() < needed_staging {
+                self.staging.resize(needed_staging, 0u8);
+            }
+            let mut chunk_off = 0usize;
+            while chunk_off < total_bytes {
+                let chunk_len = (total_bytes - chunk_off).min(chunk_cap);
+                let mut chunk_hasher = Sha256Incremental::new(backend);
+                let mut sub_off = 0usize;
+                while sub_off < chunk_len {
+                    let take = (chunk_len - sub_off).min(half_cap);
+                    let (disk_half, gpu_half) =
+                        self.staging[..needed_staging].split_at_mut(half_cap);
+                    let disk_buf = &mut disk_half[..take];
+                    let gpu_buf = &mut gpu_half[..take];
+
+                    let t_or = std::time::Instant::now();
+                    let read_ok = file.read_exact(disk_buf).is_ok();
+                    old_read_ms += t_or.elapsed().as_secs_f64() * 1e3;
+                    if !read_ok {
+                        return VerifySkipOutcome1163::Corrupt {
+                            timings: make_timings(
+                                old_read_ms,
+                                d2h_read_ms,
+                                compare_ms,
+                                sha_ms,
+                                false,
+                            ),
+                        };
+                    }
+
+                    let t_d2h = std::time::Instant::now();
+                    if let Err(err) = read_chunk(chunk_off + sub_off, gpu_buf) {
+                        d2h_read_ms += t_d2h.elapsed().as_secs_f64() * 1e3;
+                        return VerifySkipOutcome1163::CallbackError {
+                            err,
+                            timings: make_timings(
+                                old_read_ms,
+                                d2h_read_ms,
+                                compare_ms,
+                                sha_ms,
+                                false,
+                            ),
+                        };
+                    }
+                    d2h_read_ms += t_d2h.elapsed().as_secs_f64() * 1e3;
+
+                    let t_cmp = std::time::Instant::now();
+                    let eq = disk_buf == gpu_buf;
+                    compare_ms += t_cmp.elapsed().as_secs_f64() * 1e3;
+                    if !eq {
+                        return VerifySkipOutcome1163::Mismatch {
+                            offset: chunk_off + sub_off,
+                            timings: make_timings(
+                                old_read_ms,
+                                d2h_read_ms,
+                                compare_ms,
+                                sha_ms,
+                                false,
+                            ),
+                        };
+                    }
+
+                    let t_sha = std::time::Instant::now();
+                    chunk_hasher.update(disk_buf);
+                    sha_ms += t_sha.elapsed().as_secs_f64() * 1e3;
+
+                    sub_off += take;
+                    if chunk_off + sub_off < total_bytes
+                        && last_yield.elapsed().as_millis() as u64 >= self.yield_interval_ms
+                    {
+                        yield_count += 1;
+                        if let Err(err) = on_yield(StreamingEvictProgress {
+                            session_id,
+                            chunks_written: 0,
+                            bytes_written: 0,
+                            total_bytes,
+                            cells_freed: 0,
+                            total_cells: total_chunks,
+                        }) {
+                            return VerifySkipOutcome1163::CallbackError {
+                                err,
+                                timings: make_timings(
+                                    old_read_ms,
+                                    d2h_read_ms,
+                                    compare_ms,
+                                    sha_ms,
+                                    false,
+                                ),
+                            };
+                        }
+                        last_yield = std::time::Instant::now();
+                    }
+                }
+
+                let t_sha_c = std::time::Instant::now();
+                let chunk_hex = chunk_hasher.finalize_ascii_hex();
+                hash_accum.extend_from_slice(&chunk_hex);
+                sha_ms += t_sha_c.elapsed().as_secs_f64() * 1e3;
+
+                chunk_off += chunk_len;
+                if chunk_off < total_bytes {
+                    yield_count += 1;
+                    if let Err(err) = on_yield(StreamingEvictProgress {
+                        session_id,
+                        chunks_written: 0,
+                        bytes_written: 0,
+                        total_bytes,
+                        cells_freed: 0,
+                        total_cells: total_chunks,
+                    }) {
+                        return VerifySkipOutcome1163::CallbackError {
+                            err,
+                            timings: make_timings(
+                                old_read_ms,
+                                d2h_read_ms,
+                                compare_ms,
+                                sha_ms,
+                                false,
+                            ),
+                        };
+                    }
+                    last_yield = std::time::Instant::now();
+                }
+            }
+        }
+
+        let t_foot = std::time::Instant::now();
+        let mut footer = [0u8; 64];
+        if file.read_exact(&mut footer).is_err() {
+            old_read_ms += t_foot.elapsed().as_secs_f64() * 1e3;
+            return VerifySkipOutcome1163::Corrupt {
+                timings: make_timings(old_read_ms, d2h_read_ms, compare_ms, sha_ms, false),
+            };
+        }
+        let mut trailing = [0u8; 1];
+        let strict_eof = matches!(file.read(&mut trailing), Ok(0));
+        old_read_ms += t_foot.elapsed().as_secs_f64() * 1e3;
+
+        let t_sha_f = std::time::Instant::now();
+        let payload_sha256 = sha256_hex_with_backend(&hash_accum, backend);
+        sha_ms += t_sha_f.elapsed().as_secs_f64() * 1e3;
+
+        let footer_sha_matches = footer.as_slice() == payload_sha256.as_bytes();
+        let registered_sha_matches = payload_sha256 == expected_payload_sha256;
+
+        let inode_unchanged = if inject_concurrent_swap {
+            false
+        } else {
+            let path_ok = match fs::metadata(&fin) {
+                Ok(cur_meta) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        (cur_meta.dev(), cur_meta.ino()) == pinned_dev_ino
+                            && cur_meta.len() == expected_file_len
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        cur_meta.len() == expected_file_len
+                    }
+                }
+                Err(_) => false,
+            };
+            let fd_ok = match file.metadata() {
+                Ok(fd_meta) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        fd_meta.nlink() > 0 && fd_meta.len() == expected_file_len
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        fd_meta.len() == expected_file_len
+                    }
+                }
+                Err(_) => false,
+            };
+            path_ok && fd_ok
+        };
+
+        if !inode_unchanged {
+            return VerifySkipOutcome1163::ConcurrentSwap {
+                timings: make_timings(old_read_ms, d2h_read_ms, compare_ms, sha_ms, false),
+            };
+        }
+        if !crate::generated_low_ir::can_commit_same_key_skip_write_1163_ir(
+            header_valid,
+            true,
+            footer_sha_matches,
+            registered_sha_matches,
+            strict_eof,
+            inode_unchanged,
+        ) {
+            return VerifySkipOutcome1163::Corrupt {
+                timings: make_timings(old_read_ms, d2h_read_ms, compare_ms, sha_ms, false),
+            };
+        }
+
+        let timings = make_timings(old_read_ms, d2h_read_ms, compare_ms, sha_ms, true);
+        self.last_evict_timings = timings;
+        VerifySkipOutcome1163::Matched {
+            receipt: StreamingEvictReceipt {
+                session_id,
+                total_bytes,
+                total_cells: total_chunks,
+                chunks_written: 0,
+                yield_count,
+                payload_sha256,
+            },
         }
     }
 
@@ -2686,6 +3440,26 @@ pub struct StreamingDiskParkStore {
     pub same_key_unlink_aborts_1151: u64,
     /// Test-only fault injector to deterministically verify `#1151` unlink-failure abort.
     pub inject_next_same_key_unlink_error_1151: bool,
+    /// Issue `#1163`: When `true` and a seekable offset-based callback overwrites an identical
+    /// pure-prefill entry under `#1151` conditions, stream-compare full bytes + chunk SHA-256
+    /// + EOF + pinned inode before unlinking `old_Y` and skip the 1.45 GB NVMe rewrite on 100% match.
+    pub enable_same_key_verify_skip_1163: bool,
+    /// Issue `#1163`: Number of full-byte verify-skip comparisons attempted.
+    pub same_key_verify_attempts_1163: u64,
+    /// Issue `#1163`: Number of 100% byte-identical verify-skip hits (`0 B` rewritten).
+    pub same_key_verify_hits_1163: u64,
+    /// Issue `#1163`: Number of verify-skip attempts aborted on byte mismatch (fell back to `#1151`).
+    pub same_key_verify_mismatches_1163: u64,
+    /// Issue `#1163`: Number of verify-skip attempts rejected due to corrupt/missing old file.
+    pub same_key_verify_corrupts_1163: u64,
+    /// Issue `#1163`: Number of verify-skip attempts rejected due to concurrent inode swap/unlink.
+    pub same_key_verify_swaps_1163: u64,
+    /// Issue `#1163`: Number of verify-skip attempts aborted due to cancel / D2H callback error.
+    pub same_key_verify_cancels_1163: u64,
+    /// Issue `#1163`: Cumulative NVMe file bytes (`24 + payload + 64`) avoided via verified skip-write.
+    pub same_key_verify_avoided_write_bytes_1163: u64,
+    /// Test-only fault injector simulating concurrent unlink/swap of `old_Y` during `#1163` compare.
+    pub inject_next_verify_skip_swap_1163: bool,
 }
 
 impl StreamingDiskParkStore {
@@ -2732,6 +3506,15 @@ impl StreamingDiskParkStore {
             same_key_reclaims_1151: 0,
             same_key_unlink_aborts_1151: 0,
             inject_next_same_key_unlink_error_1151: false,
+            enable_same_key_verify_skip_1163: true,
+            same_key_verify_attempts_1163: 0,
+            same_key_verify_hits_1163: 0,
+            same_key_verify_mismatches_1163: 0,
+            same_key_verify_corrupts_1163: 0,
+            same_key_verify_swaps_1163: 0,
+            same_key_verify_cancels_1163: 0,
+            same_key_verify_avoided_write_bytes_1163: 0,
+            inject_next_verify_skip_swap_1163: false,
         })
     }
 
@@ -3069,6 +3852,8 @@ impl StreamingDiskParkStore {
 
     /// Streams `(kv_bytes || rec_bytes)` directly to NVMe in `<= 32 MiB` bounded chunks under
     /// `#830` budget accounting, `#966` superseded reclaim, and `#1097` pure-prefill provenance.
+    ///
+    /// General `FnMut` callbacks are NEVER assumed rewindable (`seekable_callback = false`).
     #[allow(clippy::too_many_arguments)]
     pub fn stream_park_byte_stream_with_checkpoints_and_purity(
         &mut self,
@@ -3081,6 +3866,63 @@ impl StreamingDiskParkStore {
         read_chunk: impl FnMut(usize, &mut [u8]) -> Result<(), String>,
         on_yield: impl FnMut(StreamingEvictProgress) -> Result<(), String>,
     ) -> Result<StreamingEvictReceipt, String> {
+        self.stream_park_byte_stream_impl(
+            key,
+            tokens,
+            kv_bytes_len,
+            rec_bytes_len,
+            incoming_checkpoints,
+            pure_prefill_verified,
+            false,
+            read_chunk,
+            on_yield,
+        )
+    }
+
+    /// Issue `#1163`: Seekable / offset-based variant of [`Self::stream_park_byte_stream_with_checkpoints_and_purity`]
+    /// for callers whose `read_chunk(offset, dst)` can be safely re-read from offset `0` (such as
+    /// Qwen4 GPU `stream_park_slot_to_disk`). Enables Lean 4–verified full-byte skip-write reuse
+    /// when `self.enable_same_key_verify_skip_1163` is active and `#1151` conditions hold.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_park_seekable_byte_stream_with_checkpoints_and_purity(
+        &mut self,
+        key: crate::sticky_slot::PromptParkKey,
+        tokens: Vec<u32>,
+        kv_bytes_len: usize,
+        rec_bytes_len: usize,
+        incoming_checkpoints: &[usize],
+        pure_prefill_verified: bool,
+        read_chunk: impl FnMut(usize, &mut [u8]) -> Result<(), String>,
+        on_yield: impl FnMut(StreamingEvictProgress) -> Result<(), String>,
+    ) -> Result<StreamingEvictReceipt, String> {
+        self.stream_park_byte_stream_impl(
+            key,
+            tokens,
+            kv_bytes_len,
+            rec_bytes_len,
+            incoming_checkpoints,
+            pure_prefill_verified,
+            true,
+            read_chunk,
+            on_yield,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stream_park_byte_stream_impl(
+        &mut self,
+        key: crate::sticky_slot::PromptParkKey,
+        tokens: Vec<u32>,
+        kv_bytes_len: usize,
+        rec_bytes_len: usize,
+        incoming_checkpoints: &[usize],
+        pure_prefill_verified: bool,
+        seekable_callback: bool,
+        mut read_chunk: impl FnMut(usize, &mut [u8]) -> Result<(), String>,
+        mut on_yield: impl FnMut(StreamingEvictProgress) -> Result<(), String>,
+    ) -> Result<StreamingEvictReceipt, String> {
+        // Never leak stale `last_evict_timings` from a previous eviction call (`#1163`).
+        self.evictor.last_evict_timings = StreamingEvictTimings::default();
         let total_bytes = kv_bytes_len
             .checked_add(rec_bytes_len)
             .ok_or_else(|| "streaming disk park total_bytes overflow".to_string())?;
@@ -3099,11 +3941,9 @@ impl StreamingDiskParkStore {
         // Issue #966: Reclaim superseded entries before evicting unrelated sessions.
         let _ = self.drop_superseded(&key, &tokens, incoming_checkpoints);
 
-        // Issue #1151: When an identical-key, identical-tokens, identical-size, pure-prefill
-        // entry `old_Y` remains after `#966` and reclaiming `old_Y` alone makes `new_Y` fit,
-        // physically remove `old_Y` via `#1119` classified unlink BEFORE `evict_lru_for_write`
-        // so unrelated entries `X` are never unnecessarily evicted.
+        // Issue #1151 (+ #1163 verified skip-write reuse BEFORE removing `old_Y`):
         let mut inherited_reuse = 0u64;
+        let mut verify_prefix_timings: Option<StreamingEvictTimings> = None;
         if self.enable_same_key_reclaim_1151 {
             let _ = self.reclaim_pending_unlinks_1106();
             if let Some(pos) = self
@@ -3112,19 +3952,95 @@ impl StreamingDiskParkStore {
                 .position(|e| e.key == key && e.tokens == tokens)
             {
                 let old_bytes = self.entries[pos].total_bytes;
+                let old_kv_bytes = self.entries[pos].kv_bytes_len;
+                let old_rec_bytes = self.entries[pos].rec_bytes_len;
+                let old_sid = self.entries[pos].session_id;
                 let both_pure = self.entries[pos].pure_prefill_verified && pure_prefill_verified;
-                if crate::generated_low_ir::can_reclaim_same_key_overwrite_1151_ir(
-                    self.budget.open_read_retained_bytes as u64,
-                    self.budget.queued_write_bytes as u64,
-                    self.pending_unlinks_1106.len() as u64,
-                    true,
-                    old_bytes == total_bytes,
-                    both_pure,
-                    self.budget.total_disk_bytes as u64,
-                    old_bytes as u64,
-                    total_bytes as u64,
-                    self.budget.disk_budget_bytes as u64,
-                ) {
+                let reclaim_1151_ok =
+                    crate::generated_low_ir::can_reclaim_same_key_overwrite_1151_ir(
+                        self.budget.open_read_retained_bytes as u64,
+                        self.budget.queued_write_bytes as u64,
+                        self.pending_unlinks_1106.len() as u64,
+                        true,
+                        old_bytes == total_bytes,
+                        both_pure,
+                        self.budget.total_disk_bytes as u64,
+                        old_bytes as u64,
+                        total_bytes as u64,
+                        self.budget.disk_budget_bytes as u64,
+                    );
+
+                // Issue #1163: Right after `#1151` passes and BEFORE unlinking `old_Y`, attempt
+                // full-byte streaming comparison + chunk SHA-256 + EOF + pinned inode check when
+                // enabled and the callback is seekable.
+                if reclaim_1151_ok
+                    && self.enable_same_key_verify_skip_1163
+                    && crate::generated_low_ir::can_attempt_same_key_verify_skip_1163_ir(
+                        reclaim_1151_ok,
+                        seekable_callback,
+                        self.evictor.can_restore(old_sid),
+                        old_kv_bytes as u64,
+                        kv_bytes_len as u64,
+                        old_rec_bytes as u64,
+                        rec_bytes_len as u64,
+                        self.evictor.staging_bytes() as u64,
+                    )
+                {
+                    self.same_key_verify_attempts_1163 =
+                        self.same_key_verify_attempts_1163.saturating_add(1);
+                    let expected_sha = self.entries[pos].payload_sha256.clone();
+                    let inject_swap = self.inject_next_verify_skip_swap_1163;
+                    self.inject_next_verify_skip_swap_1163 = false;
+                    match self.evictor.verify_existing_session_exact_1163(
+                        old_sid,
+                        total_bytes,
+                        &expected_sha,
+                        inject_swap,
+                        &mut read_chunk,
+                        &mut on_yield,
+                    ) {
+                        VerifySkipOutcome1163::Matched { receipt } => {
+                            // 100% full-byte match: preserve old session_id, inode, reuse_count,
+                            // and total_disk_bytes (0 B written, 0 unlinks, 0 double-counting).
+                            self.tick = self.tick.saturating_add(1);
+                            self.entries[pos].last_used_tick = self.tick;
+                            self.parks = self.parks.saturating_add(1);
+                            self.total_yields =
+                                self.total_yields.saturating_add(receipt.yield_count as u64);
+                            self.same_key_verify_hits_1163 =
+                                self.same_key_verify_hits_1163.saturating_add(1);
+                            let avoided_file_bytes = (total_bytes as u64).saturating_add(24 + 64);
+                            self.same_key_verify_avoided_write_bytes_1163 = self
+                                .same_key_verify_avoided_write_bytes_1163
+                                .saturating_add(avoided_file_bytes);
+                            return Ok(receipt);
+                        }
+                        VerifySkipOutcome1163::Mismatch { timings, .. } => {
+                            self.same_key_verify_mismatches_1163 =
+                                self.same_key_verify_mismatches_1163.saturating_add(1);
+                            verify_prefix_timings = Some(timings);
+                        }
+                        VerifySkipOutcome1163::Corrupt { timings } => {
+                            self.same_key_verify_corrupts_1163 =
+                                self.same_key_verify_corrupts_1163.saturating_add(1);
+                            verify_prefix_timings = Some(timings);
+                        }
+                        VerifySkipOutcome1163::ConcurrentSwap { timings } => {
+                            self.same_key_verify_swaps_1163 =
+                                self.same_key_verify_swaps_1163.saturating_add(1);
+                            verify_prefix_timings = Some(timings);
+                        }
+                        VerifySkipOutcome1163::CallbackError { err, timings } => {
+                            self.same_key_verify_cancels_1163 =
+                                self.same_key_verify_cancels_1163.saturating_add(1);
+                            self.evictor.last_evict_timings = timings;
+                            self.aborts = self.aborts.saturating_add(1);
+                            return Err(err);
+                        }
+                    }
+                }
+
+                if reclaim_1151_ok {
                     let old = self.entries.remove(pos);
                     inherited_reuse = old.reuse_count;
                     if self.inject_next_same_key_unlink_error_1151 {
@@ -3140,6 +4056,9 @@ impl StreamingDiskParkStore {
                     // Verify actual `#1022` capacity AFTER physical unlink confirmation:
                     // if unlink failed and space is still insufficient, abort WITHOUT evicting X.
                     if !self.budget.can_admit_new_write(total_bytes) {
+                        if let Some(vt) = verify_prefix_timings {
+                            self.evictor.last_evict_timings = vt;
+                        }
                         self.same_key_unlink_aborts_1151 =
                             self.same_key_unlink_aborts_1151.saturating_add(1);
                         self.aborts = self.aborts.saturating_add(1);
@@ -3184,6 +4103,19 @@ impl StreamingDiskParkStore {
 
         // Always release queued write reservation regardless of success/abort.
         self.budget.queued_write_bytes = self.budget.queued_write_bytes.saturating_sub(total_bytes);
+
+        // Fold any `#1163` failed compare overhead into `last_evict_timings` so two-read
+        // mismatch cost is always visible and never underreported.
+        if let Some(vt) = verify_prefix_timings {
+            let cur = &mut self.evictor.last_evict_timings;
+            cur.old_read_ms += vt.old_read_ms;
+            cur.compare_ms += vt.compare_ms;
+            cur.d2h_read_ms += vt.d2h_read_ms;
+            cur.sha_ms += vt.sha_ms;
+            cur.total_ms += vt.total_ms;
+            cur.verify_skip_attempted = true;
+            cur.verify_skip_hit = false;
+        }
 
         match res {
             Ok(receipt) => {
@@ -6740,6 +7672,356 @@ mod streaming_evict_tests {
             assert_eq!(store.len(), 1, "aborted new_Y must NOT be published");
             assert_eq!(store.budget_state().queued_write_bytes, 0);
             assert_eq!(store.budget_state().total_disk_bytes, s);
+            assert_eq!(
+                store.entry_audit_meta_by_first_tok_1151(x_toks[0]).unwrap(),
+                x_before
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn red_green_1163_same_key_verify_skip_exact_boundaries_faults_and_non_seekable_safety() {
+        let mk_key = |toks: &[u32]| {
+            crate::sticky_slot::PromptParkKey::from_tokens_with_loop(
+                "m1163", "nvfp4_b", toks, "", 1,
+            )
+        };
+
+        // 1. Small boundary lengths (chunk=64 B, lengths 63/64/65/127/128/129/4097 B):
+        //    identical payload skips rewrite (same session_id + inode + reuse_count + 0 B written);
+        //    1-byte flips at KV tail, rec start, and final byte ALL reject skip & fall back to #1151.
+        for &len in &[
+            63usize, 64, 65, 127, 128, 129, 4097, 65535, 65536, 65537, 131073,
+        ] {
+            let kv_len = len / 2;
+            let rec_len = len - kv_len;
+            let dir = std::env::temp_dir()
+                .join(format!("leansonic_1163_len_{len}_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            let mut store = StreamingDiskParkStore::open_checked(
+                &dir,
+                2 * len + (len / 2).max(1),
+                64,
+                100,
+                true,
+            )
+            .unwrap();
+            store.enable_same_key_verify_skip_1163 = true;
+
+            let px: Vec<u8> = (0..len).map(|i| ((i * 7 + 1) & 0xFF) as u8).collect();
+            let py: Vec<u8> = (0..len).map(|i| ((i * 13 + 3) & 0xFF) as u8).collect();
+            let x_toks = vec![101u32, 102, 103];
+            let y_toks = vec![201u32, 202, 203];
+
+            store
+                .stream_park_seekable_byte_stream_with_checkpoints_and_purity(
+                    mk_key(&x_toks),
+                    x_toks.clone(),
+                    kv_len,
+                    rec_len,
+                    &[],
+                    true,
+                    |off, dst| {
+                        dst.copy_from_slice(&px[off..off + dst.len()]);
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap();
+            store
+                .stream_park_seekable_byte_stream_with_checkpoints_and_purity(
+                    mk_key(&y_toks),
+                    y_toks.clone(),
+                    kv_len,
+                    rec_len,
+                    &[],
+                    true,
+                    |off, dst| {
+                        dst.copy_from_slice(&py[off..off + dst.len()]);
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap();
+
+            let x_before = store.entry_audit_meta_by_first_tok_1151(x_toks[0]).unwrap();
+            let y_before = store.entry_audit_meta_by_first_tok_1151(y_toks[0]).unwrap();
+            #[cfg(unix)]
+            let y_ino_before = {
+                use std::os::unix::fs::MetadataExt;
+                fs::metadata(&y_before.5).unwrap().ino()
+            };
+
+            // Identical seekable overwrite MUST hit verify-skip (`0 B` written, same sid & inode!)
+            let mut max_yield_bytes = 0usize;
+            let rec_hit = store
+                .stream_park_seekable_byte_stream_with_checkpoints_and_purity(
+                    mk_key(&y_toks),
+                    y_toks.clone(),
+                    kv_len,
+                    rec_len,
+                    &[],
+                    true,
+                    |off, dst| {
+                        dst.copy_from_slice(&py[off..off + dst.len()]);
+                        Ok(())
+                    },
+                    |p| {
+                        max_yield_bytes = max_yield_bytes.max(p.bytes_written);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                rec_hit.session_id, y_before.0,
+                "session_id must stay identical"
+            );
+            assert_eq!(rec_hit.chunks_written, 0, "0 chunks written on hit");
+            assert_eq!(
+                max_yield_bytes, 0,
+                "compare progress must not report written bytes"
+            );
+            assert_eq!(store.same_key_verify_hits_1163, 1);
+            assert_eq!(store.same_key_reclaims_1151, 0);
+            assert_eq!(store.evictions, 0);
+            assert!(store.last_evict_timings().verify_skip_hit);
+            assert_eq!(store.last_evict_timings().write_ms, 0.0);
+            assert_eq!(store.last_evict_timings().sync_rename_ms, 0.0);
+            assert_eq!(store.budget_state().total_disk_bytes, 2 * len);
+            assert_eq!(store.budget_state().queued_write_bytes, 0);
+            assert_eq!(
+                store.entry_audit_meta_by_first_tok_1151(x_toks[0]).unwrap(),
+                x_before
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                assert_eq!(fs::metadata(&y_before.5).unwrap().ino(), y_ino_before);
+            }
+
+            // Flip final 1 B -> MUST reject skip, fall back to #1151, preserve X, store new bytes!
+            let mut py_tail = py.clone();
+            py_tail[len - 1] ^= 0x01;
+            let rec_miss = store
+                .stream_park_seekable_byte_stream_with_checkpoints_and_purity(
+                    mk_key(&y_toks),
+                    y_toks.clone(),
+                    kv_len,
+                    rec_len,
+                    &[],
+                    true,
+                    |off, dst| {
+                        dst.copy_from_slice(&py_tail[off..off + dst.len()]);
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap();
+            assert_ne!(
+                rec_miss.session_id, y_before.0,
+                "mismatch must write fresh session"
+            );
+            assert_eq!(store.same_key_verify_mismatches_1163, 1);
+            assert_eq!(store.same_key_reclaims_1151, 1);
+            assert_eq!(store.evictions, 0);
+            assert!(!store.last_evict_timings().verify_skip_hit);
+            assert!(store.last_evict_timings().verify_skip_attempted);
+            assert_eq!(
+                store.entry_audit_meta_by_first_tok_1151(x_toks[0]).unwrap(),
+                x_before
+            );
+            let restored = store
+                .evictor
+                .restore_stream_bytes(rec_miss.session_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(restored, py_tail, "stale old_Y must NEVER be adopted");
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 2. Boundary mismatch (same total_bytes, different kv/rec split), non-seekable guard,
+        //    corrupt old file, trailing byte, concurrent swap, mid-compare cancel, and unlink fail.
+        {
+            let len = 131_072usize; // 2 * 64 KiB chunks so multi-chunk yield + cancel execute
+            let dir =
+                std::env::temp_dir().join(format!("leansonic_1163_faults_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            let mut store =
+                StreamingDiskParkStore::open_checked(&dir, 2 * len + 4096, 65_536, 0, true)
+                    .unwrap();
+            store.enable_same_key_verify_skip_1163 = true;
+            let px = vec![0x11u8; len];
+            let py = vec![0x22u8; len];
+            let x_toks = vec![301u32, 302];
+            let y_toks = vec![401u32, 402];
+
+            store
+                .stream_park_seekable_byte_stream_with_checkpoints_and_purity(
+                    mk_key(&x_toks),
+                    x_toks.clone(),
+                    65_536,
+                    65_536,
+                    &[],
+                    true,
+                    |off, dst| {
+                        dst.copy_from_slice(&px[off..off + dst.len()]);
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap();
+            store
+                .stream_park_seekable_byte_stream_with_checkpoints_and_purity(
+                    mk_key(&y_toks),
+                    y_toks.clone(),
+                    65_536,
+                    65_536,
+                    &[],
+                    true,
+                    |off, dst| {
+                        dst.copy_from_slice(&py[off..off + dst.len()]);
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap();
+            let x_before = store.entry_audit_meta_by_first_tok_1151(x_toks[0]).unwrap();
+
+            // 2a. Non-seekable API MUST NOT attempt verify-skip (callback called strictly once per byte)
+            let mut non_seek_bytes = 0usize;
+            let _ = store
+                .stream_park_byte_stream_with_checkpoints_and_purity(
+                    mk_key(&y_toks),
+                    y_toks.clone(),
+                    65_536,
+                    65_536,
+                    &[],
+                    true,
+                    |off, dst| {
+                        non_seek_bytes += dst.len();
+                        dst.copy_from_slice(&py[off..off + dst.len()]);
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap();
+            assert_eq!(
+                non_seek_bytes, len,
+                "non-seekable callback must never be rewound"
+            );
+            assert_eq!(store.same_key_verify_attempts_1163, 0);
+
+            // 2b. Same total len (131072) but different (kv=60000, rec=71072) boundary -> Lean SSOT blocks skip
+            let _ = store
+                .stream_park_seekable_byte_stream_with_checkpoints_and_purity(
+                    mk_key(&y_toks),
+                    y_toks.clone(),
+                    60_000,
+                    71_072,
+                    &[],
+                    true,
+                    |off, dst| {
+                        dst.copy_from_slice(&py[off..off + dst.len()]);
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap();
+            assert_eq!(store.same_key_verify_attempts_1163, 0);
+
+            // 2c. Corrupt old file (append 1 trailing byte) -> rejected as corrupt, falls back to #1151
+            let y_meta = store.entry_audit_meta_by_first_tok_1151(y_toks[0]).unwrap();
+            let mut raw = fs::read(&y_meta.5).unwrap();
+            raw.push(0xFF);
+            fs::write(&y_meta.5, &raw).unwrap();
+            let _ = store
+                .stream_park_seekable_byte_stream_with_checkpoints_and_purity(
+                    mk_key(&y_toks),
+                    y_toks.clone(),
+                    60_000,
+                    71_072,
+                    &[],
+                    true,
+                    |off, dst| {
+                        dst.copy_from_slice(&py[off..off + dst.len()]);
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap();
+            assert_eq!(store.same_key_verify_corrupts_1163, 1);
+            assert_eq!(store.same_key_verify_hits_1163, 0);
+
+            // 2d. Concurrent inode swap injection -> rejected as swap, NOT a hit!
+            store.inject_next_verify_skip_swap_1163 = true;
+            let _ = store
+                .stream_park_seekable_byte_stream_with_checkpoints_and_purity(
+                    mk_key(&y_toks),
+                    y_toks.clone(),
+                    60_000,
+                    71_072,
+                    &[],
+                    true,
+                    |off, dst| {
+                        dst.copy_from_slice(&py[off..off + dst.len()]);
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap();
+            assert_eq!(store.same_key_verify_swaps_1163, 1);
+            assert_eq!(store.same_key_verify_hits_1163, 0);
+
+            // 2e. Mid-compare cancel via on_yield -> Err, old_Y stays intact, 0 leaked reservations
+            let y_before_cancel = store.entry_audit_meta_by_first_tok_1151(y_toks[0]).unwrap();
+            let cancel_err = store
+                .stream_park_seekable_byte_stream_with_checkpoints_and_purity(
+                    mk_key(&y_toks),
+                    y_toks.clone(),
+                    60_000,
+                    71_072,
+                    &[],
+                    true,
+                    |off, dst| {
+                        dst.copy_from_slice(&py[off..off + dst.len()]);
+                        Ok(())
+                    },
+                    |_| Err("cancelled mid-compare".to_string()),
+                )
+                .unwrap_err();
+            assert!(cancel_err.contains("cancelled"));
+            assert_eq!(store.same_key_verify_cancels_1163, 1);
+            assert_eq!(store.budget_state().queued_write_bytes, 0);
+            assert_eq!(store.budget_state().total_disk_bytes, 2 * len);
+            assert_eq!(
+                store.entry_audit_meta_by_first_tok_1151(y_toks[0]).unwrap(),
+                y_before_cancel,
+                "cancelled compare must leave old_Y untouched"
+            );
+
+            // 2f. Mismatch + unlink failure -> #1151 aborts fail-closed without evicting X!
+            let mut py_diff = py.clone();
+            py_diff[0] ^= 0x80;
+            store.inject_next_same_key_unlink_error_1151 = true;
+            let ul_err = store
+                .stream_park_seekable_byte_stream_with_checkpoints_and_purity(
+                    mk_key(&y_toks),
+                    y_toks.clone(),
+                    60_000,
+                    71_072,
+                    &[],
+                    true,
+                    |off, dst| {
+                        dst.copy_from_slice(&py_diff[off..off + dst.len()]);
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap_err();
+            assert!(ul_err.contains("#1151"));
+            assert_eq!(store.evictions, 0);
+            assert_eq!(store.budget_state().queued_write_bytes, 0);
             assert_eq!(
                 store.entry_audit_meta_by_first_tok_1151(x_toks[0]).unwrap(),
                 x_before

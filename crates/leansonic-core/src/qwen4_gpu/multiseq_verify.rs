@@ -3173,7 +3173,7 @@ impl Qwen4GpuEngine {
 
             let pure_prefill_verified = !self.slot_has_decode_tokens(0);
             let api_d2h = self.ctx.api.cuMemcpyDtoH_v2;
-            store.stream_park_byte_stream_with_checkpoints_and_purity(
+            store.stream_park_seekable_byte_stream_with_checkpoints_and_purity(
                 key,
                 tokens,
                 kv_exact_bytes,

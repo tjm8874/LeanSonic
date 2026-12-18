@@ -23,3 +23,4 @@ import LeanSonic.Proofs.HadamardKvStickySlot.RamBypassSingleFlight1112
 import LeanSonic.Proofs.HadamardKvStickySlot.RamExactFallback1132
 import LeanSonic.Proofs.HadamardKvStickySlot.DiskOversizedParentGuard1150
 import LeanSonic.Proofs.HadamardKvStickySlot.DiskSameKeyReclaim1151
+import LeanSonic.Proofs.HadamardKvStickySlot.DiskSameKeyVerifySkip1163

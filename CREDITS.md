@@ -1497,3 +1497,20 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   retention proofs), pure-Rust zero-dependency SafeTensors direct-slice engine & SHA-256 verifier
   (`crates/leansonic-core/src/reap_prune.rs`), and CLI `reap-prune` subcommand were authored
   completely from scratch for LeanSonic; zero external code was copied.
+
+## NVMe Same-Key Verified Full-Byte Skip-Write Reuse (`#1163`)
+
+- **Clean-room inspiration:** *Strata* (`Niko1221/Strata`, PR `#9608`, `MIT License` — existing-state
+  eviction skip decision), *Basalt* (`jesdga95/basalt`, PR `#1778`, `MIT License` — store placement),
+  *vLLM* (`vllm-project/vllm`, PR `#73995`, `Apache-2.0 License` — avoiding redundant block writes),
+  *SGLang* (`sgl-project/sglang`, `#58987` / PR `#58997`, `Apache-2.0 License` — re-verification and
+  zero-write accounting), *SARIA* (`arXiv:2610.31169`), and *HiState* (`arXiv:2610.41508`). Unlike
+  hash-only or metadata-only skip checks, LeanSonic requires **100% full-byte payload equality**
+  plus header, chunk-chained SHA-256 (footer & registered), strict EOF, and unchanged pinned
+  `(dev, ino)` across 8 chunk-interleaved compare lanes inside the existing `<= 32 MiB` staging
+  buffer (`0 B` extra allocation). Its Lean 4 SSOT proofs
+  (`spec/LeanSonic/Proofs/HadamardKvStickySlot/DiskSameKeyVerifySkip1163.lean`:
+  `can_attempt_same_key_verify_skip_1163_ir`, `can_commit_same_key_skip_write_1163_ir`, zero-write
+  accounting conservation, KV/recurrent boundary sensitivity, and `<= 32 MiB` multi-lane staging
+  cap), `Sha256Incremental`, and `StreamingDiskEvictor::verify_existing_session_exact_1163` were
+  authored completely from scratch for LeanSonic; zero external code was copied.
