@@ -1215,6 +1215,196 @@ fn evict_fadvise_dontneed(file: &fs::File, offset: u64, len: usize) {
 #[cfg(not(target_os = "linux"))]
 fn evict_fadvise_dontneed(_file: &fs::File, _offset: u64, _len: usize) {}
 
+/// Kernel-enforced non-blocking inode mutation watcher (`#1168`).
+///
+/// Proves that ZERO VFS mutations (`write`, `pwrite`, `ftruncate`, `chmod`, `unlink`, `rename`)
+/// occurred on the pinned `.evict.bin` inode across the entire `#1163` verify-skip read window,
+/// completely independent of coarse filesystem `mtime`/`ctime` clock granularity (e.g. Linux
+/// `CLOCK_REALTIME_COARSE` 4 ms ticks). Fails closed (`arm` returns `None`) if the OS lacks a
+/// kernel watcher or watch resources are exhausted, causing `#1163` to fall back to `#1151`.
+struct InodeMutationWatcher1168 {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    watch_fd: core::ffi::c_int,
+}
+
+#[cfg(target_os = "linux")]
+impl InodeMutationWatcher1168 {
+    fn arm_before_open(path: &Path) -> Option<Self> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        const IN_NONBLOCK: core::ffi::c_int = 0o4000;
+        const IN_CLOEXEC: core::ffi::c_int = 0o2000000;
+        // IN_MODIFY (0x2) | IN_ATTRIB (0x4) | IN_CLOSE_WRITE (0x8) | IN_DELETE_SELF (0x400) | IN_MOVE_SELF (0x800)
+        const IN_MASK: u32 = 0x0000_0002 | 0x0000_0004 | 0x0000_0008 | 0x0000_0400 | 0x0000_0800;
+        extern "C" {
+            fn inotify_init1(flags: core::ffi::c_int) -> core::ffi::c_int;
+            fn inotify_add_watch(
+                fd: core::ffi::c_int,
+                pathname: *const core::ffi::c_char,
+                mask: u32,
+            ) -> core::ffi::c_int;
+            fn close(fd: core::ffi::c_int) -> core::ffi::c_int;
+        }
+        let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
+        let ifd = unsafe { inotify_init1(IN_NONBLOCK | IN_CLOEXEC) };
+        if ifd < 0 {
+            return None;
+        }
+        let wd = unsafe { inotify_add_watch(ifd, cpath.as_ptr(), IN_MASK) };
+        if wd < 0 {
+            unsafe {
+                let _ = close(ifd);
+            }
+            return None;
+        }
+        Some(Self { watch_fd: ifd })
+    }
+
+    fn is_unmodified(&self) -> bool {
+        extern "C" {
+            fn read(fd: core::ffi::c_int, buf: *mut core::ffi::c_void, count: usize) -> isize;
+        }
+        let mut buf = [0u8; 256];
+        let n = unsafe { read(self.watch_fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 {
+            std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl InodeMutationWatcher1168 {
+    fn arm_fd(file: &fs::File) -> Option<Self> {
+        use std::os::unix::io::AsRawFd;
+        #[repr(C)]
+        struct Kevent {
+            ident: usize,
+            filter: i16,
+            flags: u16,
+            fflags: u32,
+            data: isize,
+            udata: *mut core::ffi::c_void,
+        }
+        #[repr(C)]
+        struct Timespec {
+            tv_sec: i64,
+            tv_nsec: i64,
+        }
+        const EVFILT_VNODE: i16 = -4;
+        const EV_ADD: u16 = 0x0001;
+        const EV_CLEAR: u16 = 0x0020;
+        const NOTE_DELETE: u32 = 0x0000_0001;
+        const NOTE_WRITE: u32 = 0x0000_0002;
+        const NOTE_EXTEND: u32 = 0x0000_0004;
+        const NOTE_ATTRIB: u32 = 0x0000_0008;
+        const NOTE_RENAME: u32 = 0x0000_0020;
+        const NOTE_REVOKE: u32 = 0x0000_0040;
+        extern "C" {
+            fn kqueue() -> core::ffi::c_int;
+            fn kevent(
+                kq: core::ffi::c_int,
+                changelist: *const Kevent,
+                nchanges: core::ffi::c_int,
+                eventlist: *mut Kevent,
+                nevents: core::ffi::c_int,
+                timeout: *const Timespec,
+            ) -> core::ffi::c_int;
+            fn close(fd: core::ffi::c_int) -> core::ffi::c_int;
+        }
+        let kq = unsafe { kqueue() };
+        if kq < 0 {
+            return None;
+        }
+        let change = Kevent {
+            ident: file.as_raw_fd() as usize,
+            filter: EVFILT_VNODE,
+            flags: EV_ADD | EV_CLEAR,
+            fflags: NOTE_DELETE
+                | NOTE_WRITE
+                | NOTE_EXTEND
+                | NOTE_ATTRIB
+                | NOTE_RENAME
+                | NOTE_REVOKE,
+            data: 0,
+            udata: core::ptr::null_mut(),
+        };
+        let zero = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let rc = unsafe { kevent(kq, &change, 1, core::ptr::null_mut(), 0, &zero) };
+        if rc < 0 {
+            unsafe {
+                let _ = close(kq);
+            }
+            return None;
+        }
+        Some(Self { watch_fd: kq })
+    }
+
+    fn is_unmodified(&self) -> bool {
+        #[repr(C)]
+        struct Kevent {
+            ident: usize,
+            filter: i16,
+            flags: u16,
+            fflags: u32,
+            data: isize,
+            udata: *mut core::ffi::c_void,
+        }
+        #[repr(C)]
+        struct Timespec {
+            tv_sec: i64,
+            tv_nsec: i64,
+        }
+        extern "C" {
+            fn kevent(
+                kq: core::ffi::c_int,
+                changelist: *const Kevent,
+                nchanges: core::ffi::c_int,
+                eventlist: *mut Kevent,
+                nevents: core::ffi::c_int,
+                timeout: *const Timespec,
+            ) -> core::ffi::c_int;
+        }
+        let mut out = Kevent {
+            ident: 0,
+            filter: 0,
+            flags: 0,
+            fflags: 0,
+            data: 0,
+            udata: core::ptr::null_mut(),
+        };
+        let zero = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let rc = unsafe { kevent(self.watch_fd, core::ptr::null(), 0, &mut out, 1, &zero) };
+        rc == 0
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for InodeMutationWatcher1168 {
+    fn drop(&mut self) {
+        extern "C" {
+            fn close(fd: core::ffi::c_int) -> core::ffi::c_int;
+        }
+        unsafe {
+            let _ = close(self.watch_fd);
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+impl InodeMutationWatcher1168 {
+    fn is_unmodified(&self) -> bool {
+        false
+    }
+}
+
 /// Per-phase timing breakdown for a completed streaming disk eviction (`#861`, `#919`, `#1163`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StreamingEvictTimings {
@@ -2122,12 +2312,36 @@ impl StreamingDiskEvictor {
 
         let fin = self.final_path(session_id);
         let t_open = std::time::Instant::now();
+        // Issue #1168: Arm kernel-enforced inode mutation watch BEFORE reading byte 0 so any
+        // same-inode in-place write during compare is deterministically rejected (fail-closed
+        // fallback to `#1151` if no kernel watcher is available).
+        #[cfg(target_os = "linux")]
+        let Some(inode_watcher) = InodeMutationWatcher1168::arm_before_open(&fin) else {
+            old_read_ms += t_open.elapsed().as_secs_f64() * 1e3;
+            return VerifySkipOutcome1163::ConcurrentSwap {
+                timings: make_timings(old_read_ms, d2h_read_ms, compare_ms, sha_ms, false),
+            };
+        };
         let Ok(mut file) = fs::File::open(&fin) else {
             old_read_ms += t_open.elapsed().as_secs_f64() * 1e3;
             return VerifySkipOutcome1163::Corrupt {
                 timings: make_timings(old_read_ms, d2h_read_ms, compare_ms, sha_ms, false),
             };
         };
+        #[cfg(target_os = "macos")]
+        let Some(inode_watcher) = InodeMutationWatcher1168::arm_fd(&file) else {
+            old_read_ms += t_open.elapsed().as_secs_f64() * 1e3;
+            return VerifySkipOutcome1163::ConcurrentSwap {
+                timings: make_timings(old_read_ms, d2h_read_ms, compare_ms, sha_ms, false),
+            };
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            old_read_ms += t_open.elapsed().as_secs_f64() * 1e3;
+            return VerifySkipOutcome1163::ConcurrentSwap {
+                timings: make_timings(old_read_ms, d2h_read_ms, compare_ms, sha_ms, false),
+            };
+        }
         let Ok(pinned_meta) = file.metadata() else {
             old_read_ms += t_open.elapsed().as_secs_f64() * 1e3;
             return VerifySkipOutcome1163::Corrupt {
@@ -2135,10 +2349,33 @@ impl StreamingDiskEvictor {
             };
         };
         #[cfg(unix)]
-        let pinned_dev_ino = {
+        let (pinned_dev_ino, pinned_timestamps) = {
             use std::os::unix::fs::MetadataExt;
-            (pinned_meta.dev(), pinned_meta.ino())
+            (
+                (pinned_meta.dev(), pinned_meta.ino()),
+                (
+                    pinned_meta.mtime(),
+                    pinned_meta.mtime_nsec(),
+                    pinned_meta.ctime(),
+                    pinned_meta.ctime_nsec(),
+                ),
+            )
         };
+        #[cfg(target_os = "linux")]
+        {
+            // Verify `inotify` attached to the exact opened inode before reading byte 0.
+            use std::os::unix::fs::MetadataExt;
+            let bound_ok = fs::metadata(&fin)
+                .map(|m| (m.dev(), m.ino()) == pinned_dev_ino)
+                .unwrap_or(false)
+                && inode_watcher.is_unmodified();
+            if !bound_ok {
+                old_read_ms += t_open.elapsed().as_secs_f64() * 1e3;
+                return VerifySkipOutcome1163::ConcurrentSwap {
+                    timings: make_timings(old_read_ms, d2h_read_ms, compare_ms, sha_ms, false),
+                };
+            }
+        }
         if pinned_meta.len() != expected_file_len {
             old_read_ms += t_open.elapsed().as_secs_f64() * 1e3;
             return VerifySkipOutcome1163::Corrupt {
@@ -2716,46 +2953,57 @@ impl StreamingDiskEvictor {
         let footer_sha_matches = footer.as_slice() == payload_sha256.as_bytes();
         let registered_sha_matches = payload_sha256 == expected_payload_sha256;
 
-        let inode_unchanged = if inject_concurrent_swap {
-            false
+        let (inode_unchanged, timestamps_unchanged) = if inject_concurrent_swap {
+            (false, false)
         } else {
-            let path_ok = match fs::metadata(&fin) {
+            let (path_ok, path_ts_ok) = match fs::metadata(&fin) {
                 Ok(cur_meta) => {
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::MetadataExt;
-                        (cur_meta.dev(), cur_meta.ino()) == pinned_dev_ino
-                            && cur_meta.len() == expected_file_len
+                        let id_ok = (cur_meta.dev(), cur_meta.ino()) == pinned_dev_ino
+                            && cur_meta.len() == expected_file_len;
+                        let ts_ok = (
+                            cur_meta.mtime(),
+                            cur_meta.mtime_nsec(),
+                            cur_meta.ctime(),
+                            cur_meta.ctime_nsec(),
+                        ) == pinned_timestamps;
+                        (id_ok, ts_ok)
                     }
                     #[cfg(not(unix))]
                     {
-                        cur_meta.len() == expected_file_len
+                        (cur_meta.len() == expected_file_len, false)
                     }
                 }
-                Err(_) => false,
+                Err(_) => (false, false),
             };
-            let fd_ok = match file.metadata() {
+            let (fd_ok, fd_ts_ok) = match file.metadata() {
                 Ok(fd_meta) => {
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::MetadataExt;
-                        fd_meta.nlink() > 0 && fd_meta.len() == expected_file_len
+                        let id_ok = fd_meta.nlink() > 0 && fd_meta.len() == expected_file_len;
+                        let ts_ok = (
+                            fd_meta.mtime(),
+                            fd_meta.mtime_nsec(),
+                            fd_meta.ctime(),
+                            fd_meta.ctime_nsec(),
+                        ) == pinned_timestamps;
+                        (id_ok, ts_ok)
                     }
                     #[cfg(not(unix))]
                     {
-                        fd_meta.len() == expected_file_len
+                        (fd_meta.len() == expected_file_len, false)
                     }
                 }
-                Err(_) => false,
+                Err(_) => (false, false),
             };
-            path_ok && fd_ok
+            (path_ok && fd_ok, path_ts_ok && fd_ts_ok)
         };
+        let content_stable =
+            !inject_concurrent_swap && timestamps_unchanged && inode_watcher.is_unmodified();
 
-        if !inode_unchanged {
-            return VerifySkipOutcome1163::ConcurrentSwap {
-                timings: make_timings(old_read_ms, d2h_read_ms, compare_ms, sha_ms, false),
-            };
-        }
         if !crate::generated_low_ir::can_commit_same_key_skip_write_1163_ir(
             header_valid,
             true,
@@ -2763,7 +3011,13 @@ impl StreamingDiskEvictor {
             registered_sha_matches,
             strict_eof,
             inode_unchanged,
+            content_stable,
         ) {
+            if !inode_unchanged || !content_stable {
+                return VerifySkipOutcome1163::ConcurrentSwap {
+                    timings: make_timings(old_read_ms, d2h_read_ms, compare_ms, sha_ms, false),
+                };
+            }
             return VerifySkipOutcome1163::Corrupt {
                 timings: make_timings(old_read_ms, d2h_read_ms, compare_ms, sha_ms, false),
             };
@@ -7843,12 +8097,13 @@ mod streaming_evict_tests {
         // 2. Boundary mismatch (same total_bytes, different kv/rec split), non-seekable guard,
         //    corrupt old file, trailing byte, concurrent swap, mid-compare cancel, and unlink fail.
         {
-            let len = 131_072usize; // 2 * 64 KiB chunks so multi-chunk yield + cancel execute
+            // 9 * 64 KiB = 589,824 B (> max 8 parallel lanes) so between-wave yield fires deterministically
+            let len = 9 * 65_536usize;
             let dir =
                 std::env::temp_dir().join(format!("leansonic_1163_faults_{}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             let mut store =
-                StreamingDiskParkStore::open_checked(&dir, 2 * len + 4096, 65_536, 0, true)
+                StreamingDiskParkStore::open_checked(&dir, 2 * len + 4096, 65_536, 100, true)
                     .unwrap();
             store.enable_same_key_verify_skip_1163 = true;
             let px = vec![0x11u8; len];
@@ -7860,8 +8115,8 @@ mod streaming_evict_tests {
                 .stream_park_seekable_byte_stream_with_checkpoints_and_purity(
                     mk_key(&x_toks),
                     x_toks.clone(),
-                    65_536,
-                    65_536,
+                    262_144,
+                    327_680,
                     &[],
                     true,
                     |off, dst| {
@@ -7875,8 +8130,8 @@ mod streaming_evict_tests {
                 .stream_park_seekable_byte_stream_with_checkpoints_and_purity(
                     mk_key(&y_toks),
                     y_toks.clone(),
-                    65_536,
-                    65_536,
+                    262_144,
+                    327_680,
                     &[],
                     true,
                     |off, dst| {
@@ -7894,8 +8149,8 @@ mod streaming_evict_tests {
                 .stream_park_byte_stream_with_checkpoints_and_purity(
                     mk_key(&y_toks),
                     y_toks.clone(),
-                    65_536,
-                    65_536,
+                    262_144,
+                    327_680,
                     &[],
                     true,
                     |off, dst| {
@@ -7912,13 +8167,13 @@ mod streaming_evict_tests {
             );
             assert_eq!(store.same_key_verify_attempts_1163, 0);
 
-            // 2b. Same total len (131072) but different (kv=60000, rec=71072) boundary -> Lean SSOT blocks skip
+            // 2b. Same total len (589,824) but different (kv=250,000, rec=339,824) boundary -> Lean SSOT blocks skip
             let _ = store
                 .stream_park_seekable_byte_stream_with_checkpoints_and_purity(
                     mk_key(&y_toks),
                     y_toks.clone(),
-                    60_000,
-                    71_072,
+                    250_000,
+                    339_824,
                     &[],
                     true,
                     |off, dst| {
@@ -7939,8 +8194,8 @@ mod streaming_evict_tests {
                 .stream_park_seekable_byte_stream_with_checkpoints_and_purity(
                     mk_key(&y_toks),
                     y_toks.clone(),
-                    60_000,
-                    71_072,
+                    250_000,
+                    339_824,
                     &[],
                     true,
                     |off, dst| {
@@ -7959,8 +8214,8 @@ mod streaming_evict_tests {
                 .stream_park_seekable_byte_stream_with_checkpoints_and_purity(
                     mk_key(&y_toks),
                     y_toks.clone(),
-                    60_000,
-                    71_072,
+                    250_000,
+                    339_824,
                     &[],
                     true,
                     |off, dst| {
@@ -7979,8 +8234,8 @@ mod streaming_evict_tests {
                 .stream_park_seekable_byte_stream_with_checkpoints_and_purity(
                     mk_key(&y_toks),
                     y_toks.clone(),
-                    60_000,
-                    71_072,
+                    250_000,
+                    339_824,
                     &[],
                     true,
                     |off, dst| {
@@ -8008,8 +8263,8 @@ mod streaming_evict_tests {
                 .stream_park_seekable_byte_stream_with_checkpoints_and_purity(
                     mk_key(&y_toks),
                     y_toks.clone(),
-                    60_000,
-                    71_072,
+                    250_000,
+                    339_824,
                     &[],
                     true,
                     |off, dst| {
@@ -8027,6 +8282,172 @@ mod streaming_evict_tests {
                 x_before
             );
             let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn red_green_1168_same_inode_in_place_mutation_during_compare_falls_back_and_restores_1163() {
+        use std::io::{Seek, SeekFrom};
+
+        // Exact `#1168` Gate 3 reproducer:
+        // budget = 327,680 B, staging = 16,384 B, yield = 100 ms;
+        // X and Y each have KV = 65,536 B + rec = 65,536 B (total = 131,072 B, all zeros), pure.
+        // 3 conditions × 5 trials each:
+        //   0: No mutation -> 5/5 verify-skip hit (0 chunks written), 5/5 restore OK
+        //   1: Mutate file offset 24 (already-read region) to `1u8` + `sync_data` at `off >= 8,192`
+        //      -> 0/5 verify-skip hit, 5/5 fallback write (8 chunks), 5/5 restore OK (clean zeros!)
+        //   2: Mutate file offsets 24 and 126,976 to `1u8` + `sync_data` at `off >= 8,192`
+        //      -> 0/5 verify-skip hit, 5/5 fallback write (8 chunks), 5/5 restore OK (clean zeros!)
+        let kv_len = 65_536usize;
+        let rec_len = 65_536usize;
+        let total = kv_len + rec_len;
+        let zeros = vec![0u8; total];
+        let x_toks = vec![1001u32, 1002, 1003, 1004];
+        let y_toks = vec![2001u32, 2002, 2003, 2004];
+        let mut y_query = y_toks.clone();
+        y_query.push(2005);
+
+        let mk_key = |toks: &[u32]| {
+            crate::sticky_slot::PromptParkKey::from_tokens_with_loop(
+                "m1168", "nvfp4_b", toks, "", 1,
+            )
+        };
+
+        for (case_name, mut_offsets) in [
+            ("unchanged", &[][..]),
+            ("mutate_off_24", &[24u64][..]),
+            ("mutate_off_24_and_126976", &[24u64, 126_976u64][..]),
+        ] {
+            let mut hits = 0usize;
+            let mut restores_ok = 0usize;
+            for trial in 0..5usize {
+                let dir = std::env::temp_dir().join(format!(
+                    "leansonic_1168_{case_name}_{trial}_{}",
+                    std::process::id()
+                ));
+                let _ = fs::remove_dir_all(&dir);
+                let mut store =
+                    StreamingDiskParkStore::open_checked(&dir, 327_680, 16_384, 100, true).unwrap();
+                store.enable_same_key_verify_skip_1163 = true;
+
+                // 1. Park X, then Y (all zeros, pure)
+                store
+                    .stream_park_seekable_byte_stream_with_checkpoints_and_purity(
+                        mk_key(&x_toks),
+                        x_toks.clone(),
+                        kv_len,
+                        rec_len,
+                        &[],
+                        true,
+                        |off, dst| {
+                            dst.copy_from_slice(&zeros[off..off + dst.len()]);
+                            Ok(())
+                        },
+                        |_| Ok(()),
+                    )
+                    .unwrap();
+                store
+                    .stream_park_seekable_byte_stream_with_checkpoints_and_purity(
+                        mk_key(&y_toks),
+                        y_toks.clone(),
+                        kv_len,
+                        rec_len,
+                        &[],
+                        true,
+                        |off, dst| {
+                            dst.copy_from_slice(&zeros[off..off + dst.len()]);
+                            Ok(())
+                        },
+                        |_| Ok(()),
+                    )
+                    .unwrap();
+
+                let old_y_path = store
+                    .entry_audit_meta_by_first_tok_1151(y_toks[0])
+                    .unwrap()
+                    .5;
+                let mut injected = false;
+                let receipt = store
+                    .stream_park_seekable_byte_stream_with_checkpoints_and_purity(
+                        mk_key(&y_toks),
+                        y_toks.clone(),
+                        kv_len,
+                        rec_len,
+                        &[],
+                        true,
+                        |off, dst| {
+                            if !mut_offsets.is_empty() && !injected && off >= 8_192 {
+                                injected = true;
+                                let mut w = fs::OpenOptions::new()
+                                    .write(true)
+                                    .open(&old_y_path)
+                                    .unwrap();
+                                for &pos in mut_offsets {
+                                    w.seek(SeekFrom::Start(pos)).unwrap();
+                                    w.write_all(&[1u8]).unwrap();
+                                }
+                                w.sync_data().unwrap();
+                            }
+                            dst.copy_from_slice(&zeros[off..off + dst.len()]);
+                            Ok(())
+                        },
+                        |_| Ok(()),
+                    )
+                    .unwrap();
+
+                if !mut_offsets.is_empty() {
+                    assert!(injected, "{case_name} trial {trial}: mutation must fire");
+                }
+                if store.same_key_verify_hits_1163 == 1 {
+                    hits += 1;
+                    assert_eq!(receipt.chunks_written, 0);
+                } else {
+                    assert_eq!(receipt.chunks_written, 8);
+                    assert_eq!(store.same_key_reclaims_1151, 1);
+                }
+
+                // 3. Immediately restore Y + 1 token -> MUST succeed and match all-zero fresh Y!
+                let restored = store
+                    .restore_longest_prefix_respelled_matching(
+                        "m1168",
+                        "nvfp4_b",
+                        &y_query,
+                        "",
+                        1,
+                        None,
+                        |_| true,
+                    )
+                    .unwrap();
+                if let Some((reuse, snap, _eff)) = restored {
+                    assert_eq!(reuse, y_toks.len());
+                    assert_eq!(snap.kv_bytes.len(), kv_len);
+                    assert_eq!(snap.recurrent_bytes.len(), rec_len);
+                    assert!(
+                        snap.kv_bytes.iter().all(|&b| b == 0),
+                        "{case_name} trial {trial}: restored KV contained stale corrupted byte"
+                    );
+                    assert!(
+                        snap.recurrent_bytes.iter().all(|&b| b == 0),
+                        "{case_name} trial {trial}: restored rec contained stale corrupted byte"
+                    );
+                    restores_ok += 1;
+                }
+                let _ = fs::remove_dir_all(&dir);
+            }
+
+            if mut_offsets.is_empty() {
+                assert_eq!(hits, 5, "{case_name}: unchanged must skip-reuse 5/5");
+                assert_eq!(restores_ok, 5, "{case_name}: restore must succeed 5/5");
+            } else {
+                assert_eq!(
+                    hits, 0,
+                    "{case_name}: same-inode in-place mutation must NEVER skip-reuse (got {hits}/5)"
+                );
+                assert_eq!(
+                    restores_ok, 5,
+                    "{case_name}: fallback rewrite must restore fresh Y 5/5 (got {restores_ok}/5)"
+                );
+            }
         }
     }
 }
