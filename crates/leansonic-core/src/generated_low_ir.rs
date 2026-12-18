@@ -2232,3 +2232,227 @@ pub const fn curvek_ord_gt_r2_ir(a_ord: u64, b_ord: u64) -> bool {
 pub const fn curvek_ord_le_r2_ir(a_ord: u64, b_ord: u64) -> bool {
     ((a_ord) <= (b_ord))
 }
+
+/// SSOT #1115: total physical Qwen4 slots = 1 + extra_slots.len().
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_total_slots_1115_ir(extra_slots: u64) -> u64 {
+    (1u64).saturating_add(extra_slots)
+}
+
+/// SSOT #1115: verify slot < num_slots before any slot state access.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_slot_in_bounds_1115_ir(slot: u64, num_slots: u64) -> bool {
+    ((slot) < (num_slots))
+}
+
+/// SSOT #1115: true iff slot refers to extra_slots[slot - 1] (slot > 0).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_slot_is_extra_1115_ir(slot: u64) -> bool {
+    ((0u64) < (slot))
+}
+
+/// SSOT #1115: active-slot swap involution (0 -> slot, nonzero -> 0).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_next_active_slot_1115_ir(active_slot: u64, slot: u64) -> u64 {
+    (if ((active_slot) == (0u64)) { slot } else { 0u64 })
+}
+
+/// SSOT #1115: QSA per-token KV row bytes (NVFP4=256, INT8=512, FP16=1024).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_kv_row_bytes_1115_ir(kv_mode: u64) -> u64 {
+    (if ((kv_mode) == (2u64)) { 256u64 } else { (if ((kv_mode) == (1u64)) { 512u64 } else { 1024u64 }) })
+}
+
+/// SSOT #1115: QSA per-token scale bytes (NVFP4=32, INT8=4, FP16=0).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_kv_scale_row_bytes_1115_ir(kv_mode: u64) -> u64 {
+    (if ((kv_mode) == (2u64)) { 32u64 } else { (if ((kv_mode) == (1u64)) { 4u64 } else { 0u64 }) })
+}
+
+/// SSOT #1115: sparse QSA index block count = (max_ctx >> 2) + 16.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_kv_idx_blocks_1115_ir(max_ctx: u64) -> u64 {
+    (((max_ctx) >> 2u32)).saturating_add(16u64)
+}
+
+/// SSOT #1115: true iff kv_mode == 2 (Hadamard NVFP4 KV).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_kv_is_nvfp4_1115_ir(kv_mode: u64) -> bool {
+    ((kv_mode) == (2u64))
+}
+
+/// SSOT #1115: true iff scale byte slice [ss0, ss1) is non-empty (ss0 < ss1).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_kv_has_scale_range_1115_ir(ss0: u64, ss1: u64) -> bool {
+    ((ss0) < (ss1))
+}
+
+/// SSOT #1115: reusable host KV buffer slack floor (16 MiB).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_kv_min_slack_bytes_1115_ir() -> u64 {
+    16777216u64
+}
+
+/// SSOT #1115: direct reuse of spare host KV buffer without realloc.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_reusable_kv_buf_direct_ok_1115_ir(cap: u64, exact_bytes: u64, min_slack: u64) -> bool {
+    ({ let max_cap: u64 = (exact_bytes).saturating_add(({ let _a = (match (exact_bytes).checked_div(8u64) { Some(v) => v, None => 0u64 }); let _b = min_slack; if _a >= _b { _a } else { _b } })); (((exact_bytes) <= (cap)) && ((cap) <= (max_cap))) })
+}
+
+/// SSOT #1115: bounded in-place grow of spare host KV buffer.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_reusable_kv_buf_grow_ok_1115_ir(cap: u64, exact_bytes: u64, min_slack: u64) -> bool {
+    ({ let max_grow: u64 = ({ let _a = (match (cap).checked_div(4u64) { Some(v) => v, None => 0u64 }); let _b = min_slack; if _a >= _b { _a } else { _b } }); (((0u64) < (cap)) && (((cap) < (exact_bytes)) && (((exact_bytes).saturating_sub(cap)) <= (max_grow)))) })
+}
+
+/// SSOT #1115: Blackwell sm_120+ multi-slot TC-MoE decode eligibility (n_slots >= 2 && cc == 12).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_tc_moe_decode_eligible_1115_ir(n_slots: u64, cc_major: u64) -> bool {
+    (((2u64) <= (n_slots)) && ((cc_major) == (12u64)))
+}
+
+/// SSOT #1115: multi-slot decode batch bounds (1 <= c <= 32 && slots_len == c && c <= max_slots).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_decode_batch_valid_1115_ir(c: u64, slots_len: u64, max_slots: u64) -> bool {
+    (((1u64) <= (c)) && (((c) <= (32u64)) && (((slots_len) == (c)) && ((c) <= (max_slots)))))
+}
+
+/// SSOT #1115: shift-safe 64-bit bitmask slot index check (slot < 64).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_shared_prefix_slot_valid_1115_ir(slot: u64) -> bool {
+    ((slot) < (64u64))
+}
+
+/// SSOT #1115: Q4SharedPrefixState initial validity (prefix_len > 0, slots >= 2, owner < 64).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_shared_prefix_init_ok_1115_ir(prefix_len: u64, slots_len: u64, owner_slot: u64) -> bool {
+    (((0u64) < (prefix_len)) && (((2u64) <= (slots_len)) && ((owner_slot) < (64u64))))
+}
+
+/// SSOT #1115: Q4SharedPrefixState finalized ownership check (has_owner && ref_count >= 2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_shared_prefix_final_ok_1115_ir(has_owner: bool, ref_count: u64) -> bool {
+    (has_owner && ((2u64) <= (ref_count)))
+}
+
+/// SSOT #1115: shift-safe bitmask attachment test (slot < 64 && ((mask >> slot) & 1) != 0).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_shared_prefix_is_attached_1115_ir(slot: u64, mask: u64) -> bool {
+    (((slot) < (64u64)) && ((((({ let _s = slot; if _s < 64u64 { (mask) >> (_s as u32) } else { 0u64 } })) & (1u64))) != (0u64)))
+}
+
+/// SSOT #1115: active shared prefix applicability for a non-empty attached slot batch.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_shared_prefix_applies_1115_ir(prefix_len: u64, slots_len: u64, all_attached: bool) -> bool {
+    (((0u64) < (prefix_len)) && (((0u64) < (slots_len)) && all_attached))
+}
+
+/// SSOT #1115: zero-promotion full replace check (reset_mask covers attached_mask and owner_slot).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_shared_prefix_full_replace_ok_1115_ir(attached_mask: u64, reset_mask: u64, owner_slot: u64) -> bool {
+    (((attached_mask) != (0u64)) && (((((attached_mask) & (reset_mask))) == (attached_mask)) && (((owner_slot) < (64u64)) && ((((({ let _s = owner_slot; if _s < 64u64 { (reset_mask) >> (_s as u32) } else { 0u64 } })) & (1u64))) != (0u64)))))
+}
+
+/// SSOT #1115: shared prefix detach transition tag (0=NotAttached, 1=ReleasedAll, 2=PromoteOwner, 3=KeepOwner).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_shared_prefix_detach_action_1115_ir(attached: bool, ref_count_after: u64, is_owner: bool) -> u64 {
+    (if (!(attached)) { 0u64 } else { (if ((ref_count_after) == (0u64)) { 1u64 } else { (if is_owner { 2u64 } else { 3u64 }) }) })
+}
+
+/// SSOT #1115: verify_batch_slots shape gate (2 <= c <= 32, 2 <= m_per <= 8, c * m_per <= 256).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_verify_batch_shape_valid_1115_ir(c: u64, slot_tokens_len: u64, m_per: u64) -> bool {
+    (((2u64) <= (c)) && (((c) <= (32u64)) && (((slot_tokens_len) == (c)) && (((2u64) <= (m_per)) && (((m_per) <= (8u64)) && (((c).saturating_mul(m_per)) <= (256u64)))))))
+}
+
+/// SSOT #1115: verify slot_pos + m_per < max_ctx before speculative verify write.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_verify_slot_ctx_fits_1115_ir(slot_pos: u64, m_per: u64, max_ctx: u64) -> bool {
+    (((slot_pos).saturating_add(m_per)) < (max_ctx))
+}
+
+/// SSOT #1115: C=1 solo speculative decode eligibility (drafter present, no bitset, no loop).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_solo_spec_decode_eligible_1115_ir(has_dflash2: bool, has_mtp: bool, allow_bitset_active: bool, loop_active: bool) -> bool {
+    ((has_dflash2 || has_mtp) && ((!(allow_bitset_active)) && (!(loop_active))))
+}
+
+/// SSOT #1115: true iff ssm_parity != 0 requires canonicalization before slot/mode transition.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_needs_canonical_ssm_parity_1115_ir(ssm_parity: u64) -> bool {
+    ((ssm_parity) != (0u64))
+}
+
+/// SSOT #1115: clamp speculative draft length k_draft into [1, 7] so m_per = 1 + k in [2, 8].
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_spec_clamp_k_draft_1115_ir(k_draft: u64) -> u64 {
+    ({ let _a = ({ let _a = k_draft; let _b = 1u64; if _a >= _b { _a } else { _b } }); let _b = 7u64; if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1115: true iff ms_verify_snap exists and an async GDN commit is pending.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_gdn_commit_pending_1115_ir(has_snap: bool, commit_pending: bool) -> bool {
+    (has_snap && commit_pending)
+}
+
+/// SSOT #1115: default persistent CTA count for async GDN commit (220 = 2 * 110 Blackwell SMs).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_gdn_commit_default_ctas_1115_ir() -> u64 {
+    220u64
+}
