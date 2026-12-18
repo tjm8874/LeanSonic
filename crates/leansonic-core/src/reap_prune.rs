@@ -14,9 +14,13 @@
 //!    routing weight reaches `threshold_bps / 10000` while unconditionally retaining top-1.
 
 use std::collections::BTreeMap;
-use std::fs::File;
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 
 use crate::generated_low_ir::{
     reap_dynamic_keep_expert_1146_ir, reap_dynamic_prune_enabled_1146_ir,
@@ -216,11 +220,112 @@ fn json_escape_key(s: &str) -> String {
     out
 }
 
-/// Offline pure-Rust binary direct-slice expert pruning of a SafeTensors shard (`#1146`).
+static REAP_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Rejects any `dst_path` that aliases `src_path` (identical path, relative/canonical alias,
+/// symlink to `src`, symlinked parent dir, or hardlink sharing the same `(dev, ino)`),
+/// before opening or truncating any output file (`#1161`).
+fn ensure_distinct_src_dst(src_path: &Path, dst_path: &Path) -> Result<(), String> {
+    if src_path == dst_path {
+        return Err(format!(
+            "REAP #1161: dst `{}` must not be the same file as src `{}`",
+            dst_path.display(),
+            src_path.display()
+        ));
+    }
+
+    let src_meta = fs::metadata(src_path)
+        .map_err(|e| format!("stat src safetensors {}: {e}", src_path.display()))?;
+    let src_canon = fs::canonicalize(src_path)
+        .map_err(|e| format!("canonicalize src safetensors {}: {e}", src_path.display()))?;
+
+    // If `dst_path` already exists (following symlinks), check both `(dev, ino)` (catches
+    // hardlinks and symlinks to hardlinks) and canonical path equality.
+    if let Ok(dst_meta) = fs::metadata(dst_path) {
+        #[cfg(unix)]
+        if src_meta.dev() == dst_meta.dev() && src_meta.ino() == dst_meta.ino() {
+            return Err(format!(
+                "REAP #1161: dst `{}` aliases src `{}` (same inode dev={} ino={}); refusing in-place overwrite",
+                dst_path.display(),
+                src_path.display(),
+                src_meta.dev(),
+                src_meta.ino()
+            ));
+        }
+        if let Ok(dst_canon) = fs::canonicalize(dst_path) {
+            if dst_canon == src_canon {
+                return Err(format!(
+                    "REAP #1161: dst `{}` resolves to src `{}`; refusing in-place overwrite",
+                    dst_path.display(),
+                    src_path.display()
+                ));
+            }
+        }
+    }
+
+    // Also resolve `dst_path`'s parent directory canonically to catch symlinked parent dirs
+    // or non-canonical relative paths pointing to `src_canon`.
+    if let Some(file_name) = dst_path.file_name() {
+        let parent = match dst_path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        if let Ok(parent_canon) = fs::canonicalize(parent) {
+            if parent_canon.join(file_name) == src_canon {
+                return Err(format!(
+                    "REAP #1161: dst `{}` resolves via parent dir to src `{}`; refusing in-place overwrite",
+                    dst_path.display(),
+                    src_path.display()
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Allocates a brand-new sibling temporary file next to `dst_path` via `O_CREAT | O_EXCL` so
+/// `dst_path` is never truncated or exposed until SHA-256 verification against `src_path` passes (`#1161`).
+fn create_reap_staging_file(dst_path: &Path) -> Result<(PathBuf, File), String> {
+    let parent = match dst_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let stem = dst_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("reap_out.safetensors");
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = REAP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".{stem}.reap-tmp-{pid}-{seq}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "create staging safetensors {}: {e}",
+                    tmp_path.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "failed to allocate unique staging file next to {}",
+        dst_path.display()
+    ))
+}
+
+/// Offline pure-Rust binary direct-slice expert pruning of a SafeTensors shard (`#1146`, `#1161`).
 ///
-/// Writes a valid SafeTensors shard to `dst_path` (zero dequantization/re-quantization) and
-/// runs a mandatory post-write **100% SHA-256 byte-identity audit** comparing every retained
-/// expert slice and every preserved non-expert / shared-expert tensor against `src_path`.
+/// Rejects any `dst_path` aliasing `src_path` (same path, symlink, or hardlink), writes to a
+/// sibling temporary file, verifies **100% SHA-256 byte identity** AND exact plan-matched tensor
+/// and slice verification counts against the untouched `src_path`, and only then atomically
+/// renames the verified staging file to `dst_path`.
 pub fn prune_safetensors_binary_slice(
     src_path: impl AsRef<Path>,
     dst_path: impl AsRef<Path>,
@@ -228,6 +333,7 @@ pub fn prune_safetensors_binary_slice(
 ) -> Result<ReapPruneReport, String> {
     let src_path = src_path.as_ref();
     let dst_path = dst_path.as_ref();
+    ensure_distinct_src_dst(src_path, dst_path)?;
     let src = MappedSafeTensors::open(src_path)
         .map_err(|e| format!("open src safetensors {}: {e}", src_path.display()))?;
 
@@ -318,21 +424,63 @@ pub fn prune_safetensors_binary_slice(
         header.push(' ');
     }
 
-    let mut f = File::create(dst_path)
-        .map_err(|e| format!("create dst safetensors {}: {e}", dst_path.display()))?;
-    f.write_all(&(header.len() as u64).to_le_bytes())
-        .and_then(|()| f.write_all(header.as_bytes()))
-        .map_err(|e| format!("write safetensors header: {e}"))?;
-    for (_dtype, _shape, bytes) in out_entries.values() {
-        f.write_all(bytes)
-            .map_err(|e| format!("write safetensors tensor bytes: {e}"))?;
-    }
-    f.flush()
-        .map_err(|e| format!("flush safetensors output: {e}"))?;
-    drop(f);
+    let expected_expert_slices = stacked_tensors_sliced
+        .checked_mul(plan.kept_experts())
+        .and_then(|n| n.checked_add(split_expert_tensors_kept))
+        .ok_or_else(|| "REAP expected verified slice count overflow".to_string())?;
+    let expected_verbatim_tensors = verbatim_tensors_preserved;
 
-    let (verified_expert_slices_sha256, verified_verbatim_tensors_sha256) =
-        verify_pruned_safetensors_sha256(src_path, dst_path, plan)?;
+    let (tmp_path, mut f) = create_reap_staging_file(dst_path)?;
+    let write_res = (|| -> Result<(), String> {
+        f.write_all(&(header.len() as u64).to_le_bytes())
+            .and_then(|()| f.write_all(header.as_bytes()))
+            .map_err(|e| format!("write safetensors header: {e}"))?;
+        for (_dtype, _shape, bytes) in out_entries.values() {
+            f.write_all(bytes)
+                .map_err(|e| format!("write safetensors tensor bytes: {e}"))?;
+        }
+        f.flush()
+            .map_err(|e| format!("flush safetensors output: {e}"))?;
+        Ok(())
+    })();
+    drop(f);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    let verify_res = verify_pruned_safetensors_sha256(src_path, &tmp_path, plan);
+    let (verified_expert_slices_sha256, verified_verbatim_tensors_sha256) = match verify_res {
+        Ok(counts) => counts,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+    };
+
+    if verified_expert_slices_sha256 != expected_expert_slices
+        || verified_verbatim_tensors_sha256 != expected_verbatim_tensors
+    {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "REAP #1161: verification count mismatch against prune plan: expected ({expected_expert_slices} slices, {expected_verbatim_tensors} verbatim), got ({verified_expert_slices_sha256} slices, {verified_verbatim_tensors_sha256} verbatim)"
+        ));
+    }
+
+    // Re-check aliasing right before atomic publish so concurrent symlink/hardlink swaps fail closed.
+    if let Err(e) = ensure_distinct_src_dst(src_path, dst_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    if let Err(e) = fs::rename(&tmp_path, dst_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "publish verified safetensors {} -> {}: {e}",
+            tmp_path.display(),
+            dst_path.display()
+        ));
+    }
 
     Ok(ReapPruneReport {
         num_experts_before: plan.num_experts,
@@ -349,15 +497,18 @@ pub fn prune_safetensors_binary_slice(
 }
 
 /// Verifies **100% SHA-256 byte identity** between every retained expert slice & preserved
-/// non-expert/shared-expert tensor in `dst_path` versus `src_path` (`#1146`).
+/// non-expert/shared-expert tensor in `dst_path` versus `src_path` (`#1146`, `#1161`).
 pub fn verify_pruned_safetensors_sha256(
     src_path: impl AsRef<Path>,
     dst_path: impl AsRef<Path>,
     plan: &ReapKeepPlan,
 ) -> Result<(usize, usize), String> {
-    let src = MappedSafeTensors::open(src_path.as_ref())
+    let src_path = src_path.as_ref();
+    let dst_path = dst_path.as_ref();
+    ensure_distinct_src_dst(src_path, dst_path)?;
+    let src = MappedSafeTensors::open(src_path)
         .map_err(|e| format!("open src for sha256 verify: {e}"))?;
-    let dst = MappedSafeTensors::open(dst_path.as_ref())
+    let dst = MappedSafeTensors::open(dst_path)
         .map_err(|e| format!("open dst for sha256 verify: {e}"))?;
 
     let mut names: Vec<&str> = src.tensor_names().collect();
@@ -365,6 +516,7 @@ pub fn verify_pruned_safetensors_sha256(
 
     let mut verified_slices = 0usize;
     let mut verified_verbatim = 0usize;
+    let mut expected_dst_tensors = 0usize;
 
     for name in names {
         let stv = src
@@ -402,6 +554,7 @@ pub fn verify_pruned_safetensors_sha256(
                     }
                     verified_slices += 1;
                 }
+                expected_dst_tensors += 1;
             }
             ReapTensorRole::PerExpertSplit {
                 prefix,
@@ -421,6 +574,7 @@ pub fn verify_pruned_safetensors_sha256(
                         ));
                     }
                     verified_slices += 1;
+                    expected_dst_tensors += 1;
                 }
             }
             ReapTensorRole::PreservedVerbatim => {
@@ -438,8 +592,16 @@ pub fn verify_pruned_safetensors_sha256(
                     ));
                 }
                 verified_verbatim += 1;
+                expected_dst_tensors += 1;
             }
         }
+    }
+
+    let actual_dst_tensors = dst.tensor_names().count();
+    if actual_dst_tensors != expected_dst_tensors {
+        return Err(format!(
+            "REAP #1161: dst tensor count mismatch: expected {expected_dst_tensors}, got {actual_dst_tensors}"
+        ));
     }
 
     Ok((verified_slices, verified_verbatim))
@@ -709,5 +871,95 @@ mod tests {
         let out_min = apply_dynamic_routing_cutoff(&routed, cfg_min);
         assert_eq!(out_min.len(), 1);
         assert_eq!(out_min[0].0, 11);
+    }
+
+    #[test]
+    fn red_green_1161_reject_same_path_aliases_and_verify_independent_output_counts() {
+        // Exact #1161 reproducer: single F32 router `model.layers.0.mlp.gate.weight` [9, 1],
+        // values 0.0..=8.0, pruning expert 0 -> keep 1..=8 (36 B -> 32 B).
+        let mut gate_bytes = Vec::with_capacity(9 * 4);
+        for v in 0..9u32 {
+            gate_bytes.extend_from_slice(&(v as f32).to_le_bytes());
+        }
+        assert_eq!(gate_bytes.len(), 36);
+        let plan = ReapKeepPlan::new(9, 8, vec![1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+
+        let dir = std::env::temp_dir().join(format!(
+            "leansonic_reap_1161_{}_{}",
+            std::process::id(),
+            REAP_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src_path = dir.join("in.safetensors");
+        write_test_safetensors(
+            &src_path,
+            &[(
+                "model.layers.0.mlp.gate.weight",
+                "F32",
+                &[9, 1],
+                &gate_bytes,
+            )],
+        );
+        let orig_raw = fs::read(&src_path).unwrap();
+        let orig_sha = sha256_hex(&orig_raw);
+
+        // 1. Direct same path MUST be rejected before touching src
+        let same_err = prune_safetensors_binary_slice(&src_path, &src_path, &plan).unwrap_err();
+        assert!(same_err.contains("1161"), "unexpected error: {same_err}");
+        assert_eq!(sha256_hex(&fs::read(&src_path).unwrap()), orig_sha);
+
+        // 2. Non-canonical relative alias (`dir/./in.safetensors`) MUST be rejected
+        let dot_alias = dir.join(".").join("in.safetensors");
+        assert!(prune_safetensors_binary_slice(&src_path, &dot_alias, &plan).is_err());
+        assert_eq!(sha256_hex(&fs::read(&src_path).unwrap()), orig_sha);
+
+        // 3. Direct verify against self MUST also be rejected
+        assert!(verify_pruned_safetensors_sha256(&src_path, &src_path, &plan).is_err());
+
+        // 4. Hardlink & symlink aliases (Unix) MUST be rejected with src hash strictly unchanged
+        #[cfg(unix)]
+        {
+            let hard_alias = dir.join("hard_alias.safetensors");
+            fs::hard_link(&src_path, &hard_alias).unwrap();
+            let hard_err =
+                prune_safetensors_binary_slice(&src_path, &hard_alias, &plan).unwrap_err();
+            assert!(hard_err.contains("1161"), "unexpected error: {hard_err}");
+            assert_eq!(sha256_hex(&fs::read(&src_path).unwrap()), orig_sha);
+
+            let sym_alias = dir.join("sym_alias.safetensors");
+            std::os::unix::fs::symlink(&src_path, &sym_alias).unwrap();
+            let sym_err = prune_safetensors_binary_slice(&src_path, &sym_alias, &plan).unwrap_err();
+            assert!(sym_err.contains("1161"), "unexpected error: {sym_err}");
+            assert_eq!(sha256_hex(&fs::read(&src_path).unwrap()), orig_sha);
+
+            let link_dir = dir.join("dir_link");
+            std::os::unix::fs::symlink(&dir, &link_dir).unwrap();
+            let via_dir_alias = link_dir.join("in.safetensors");
+            assert!(prune_safetensors_binary_slice(&src_path, &via_dir_alias, &plan).is_err());
+            assert_eq!(sha256_hex(&fs::read(&src_path).unwrap()), orig_sha);
+        }
+
+        // 5. Independent output MUST succeed with exact verified slice/verbatim counts and untouched src
+        let dst_path = dir.join("out.safetensors");
+        let report = prune_safetensors_binary_slice(&src_path, &dst_path, &plan).unwrap();
+        assert_eq!(report.stacked_tensors_sliced, 1);
+        assert_eq!(report.split_expert_tensors_kept, 0);
+        assert_eq!(report.verbatim_tensors_preserved, 0);
+        assert_eq!(report.verified_expert_slices_sha256, 8);
+        assert_eq!(report.verified_verbatim_tensors_sha256, 0);
+        assert_eq!(report.input_tensor_bytes, 36);
+        assert_eq!(report.output_tensor_bytes, 32);
+        assert_eq!(sha256_hex(&fs::read(&src_path).unwrap()), orig_sha);
+
+        // Ensure no staging temp files were left behind
+        for entry in fs::read_dir(&dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.contains(".reap-tmp-"),
+                "leftover temp file found: {name}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }
