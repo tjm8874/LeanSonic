@@ -16,6 +16,12 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use leansonic_core::generated_low_ir::{
+    qwen4_can_clamp_respelled_max_new_1170_ir, qwen4_clamped_respelled_max_new_1170_ir,
+    qwen4_should_stop_chat_token_1170_ir, serve_q4_cursor_has_pending_1170_ir,
+    serve_q4_emitted_reached_limit_1170_ir, serve_q4_len_non_zero_1170_ir,
+    serve_q4_slot_count_exceeds_solo_1170_ir, serve_q4_u64_eq_1170_ir, serve_q4_u64_ge_1170_ir,
+};
 use leansonic_core::nvme_prefix_cache::{
     StreamingDiskParkStore, StreamingEvictProgress, MAX_EVICT_STAGING_BYTES,
 };
@@ -73,13 +79,7 @@ struct Q4Job {
 /// (prevents empty-content `finish_reason: stop` during long `<think>` reasoning blocks).
 #[inline]
 pub(crate) fn should_stop_qwen4_chat_token(tok: u32, in_thinking: bool) -> bool {
-    if tok == QWEN_TOK_IM_END {
-        true
-    } else if tok == QWEN_TOK_ENDOFTEXT {
-        !in_thinking
-    } else {
-        false
-    }
+    qwen4_should_stop_chat_token_1170_ir(tok as u64, in_thinking)
 }
 
 /// Issue #714 (`basalt#2207` audit, proved in `ServingAndPrompt.lean::qwen4_serve_hardening_714`):
@@ -92,8 +92,11 @@ pub(crate) fn clamp_respelled_max_new(
     max_new: usize,
     max_ctx: usize,
 ) -> Option<usize> {
-    if eff_len < max_ctx {
-        Some(max_new.min(max_ctx - eff_len))
+    if qwen4_can_clamp_respelled_max_new_1170_ir(eff_len as u64, max_ctx as u64) {
+        Some(
+            qwen4_clamped_respelled_max_new_1170_ir(eff_len as u64, max_new as u64, max_ctx as u64)
+                as usize,
+        )
     } else {
         None
     }
@@ -1824,25 +1827,25 @@ fn emit_q4(a: &mut Q4Active) -> bool {
     if a.cancel.load(Ordering::Relaxed) {
         return false;
     }
-    if should_stop_qwen4_chat_token(a.cur, a.in_thinking) {
+    if qwen4_should_stop_chat_token_1170_ir(a.cur as u64, a.in_thinking) {
         let _ = a.events.send(Q4Event::Done(true));
         return false;
     }
-    if a.cur == QWEN_TOK_THINK_OPEN {
+    if serve_q4_u64_eq_1170_ir(a.cur as u64, QWEN_TOK_THINK_OPEN as u64) {
         a.in_thinking = true;
-    } else if a.cur == QWEN_TOK_THINK_CLOSE {
+    } else if serve_q4_u64_eq_1170_ir(a.cur as u64, QWEN_TOK_THINK_CLOSE as u64) {
         a.in_thinking = false;
     } else if a.in_thinking {
         // Issue #714 (`ReasoningBudgetGuard` wiring): enforce exact thinking-token budget and
         // inject `</think>` at the exact boundary so visible answer generation begins cleanly.
         let (take, close_now) = a.budget_guard.accept_thinking_batch(1);
         if close_now {
-            if take == 1 {
+            if serve_q4_u64_eq_1170_ir(take as u64, 1) {
                 if a.events.send(Q4Event::Token(a.cur)).is_err() {
                     return false;
                 }
                 a.emitted += 1;
-                if a.emitted >= a.max_new {
+                if serve_q4_emitted_reached_limit_1170_ir(a.emitted as u64, a.max_new as u64) {
                     let _ = a.events.send(Q4Event::Done(false));
                     return false;
                 }
@@ -1858,7 +1861,7 @@ fn emit_q4(a: &mut Q4Active) -> bool {
         return false;
     }
     a.emitted += 1;
-    if a.emitted >= a.max_new {
+    if serve_q4_emitted_reached_limit_1170_ir(a.emitted as u64, a.max_new as u64) {
         let _ = a.events.send(Q4Event::Done(false));
         return false;
     }
@@ -2031,15 +2034,19 @@ fn qwen4_scheduler_with_cache(
         let mut live_pending = Vec::with_capacity(pending.len());
         for p in pending.drain(..) {
             if p.cancel.load(Ordering::Relaxed) {
-                if p.cursor > 0 && gpu.slot_pos(p.slot) == p.cursor {
+                if serve_q4_len_non_zero_1170_ir(p.cursor as u64)
+                    && serve_q4_u64_eq_1170_ir(gpu.slot_pos(p.slot) as u64, p.cursor as u64)
+                {
                     cache
                         .slots
                         .release_cached(p.slot, p.prompt[..p.cursor].to_vec());
-                } else if p.completed_chunks > 0
-                    && gpu.slot_pos(p.slot)
-                        == p.completed_chunks
+                } else if serve_q4_len_non_zero_1170_ir(p.completed_chunks as u64)
+                    && serve_q4_u64_eq_1170_ir(
+                        gpu.slot_pos(p.slot) as u64,
+                        p.completed_chunks
                             .saturating_mul(chunk_size)
-                            .min(p.prompt.len())
+                            .min(p.prompt.len()) as u64,
+                    )
                 {
                     cache.slots.release_cancelled_prefix_checkpoint(
                         p.slot,
@@ -2069,13 +2076,16 @@ fn qwen4_scheduler_with_cache(
 
         // Collect queued incoming requests (block only when completely idle).
         let mut incoming: Vec<Q4Job> = Vec::new();
-        if active.is_empty() && pending.is_empty() && waiting_followers.is_empty() {
+        if !serve_q4_len_non_zero_1170_ir(active.len() as u64)
+            && !serve_q4_len_non_zero_1170_ir(pending.len() as u64)
+            && !serve_q4_len_non_zero_1170_ir(waiting_followers.len() as u64)
+        {
             match rx.recv() {
                 Ok(j) => incoming.push(j),
                 Err(_) => return (gpu, cache),
             }
         }
-        while incoming.len() < 256 {
+        while serve_q4_cursor_has_pending_1170_ir(incoming.len() as u64, 256) {
             match rx.try_recv() {
                 Ok(j) => incoming.push(j),
                 Err(_) => break,
@@ -2089,16 +2099,16 @@ fn qwen4_scheduler_with_cache(
         if cache.bimodal_leader_swap_1075_enabled
             && cache.single_flight_enabled
             && cache.single_flight_mode != SingleFlightPosMode::LegacyUnaligned
-            && cache.two_stage_single_flight_min_gap > 0
+            && serve_q4_len_non_zero_1170_ir(cache.two_stage_single_flight_min_gap as u64)
             && cache.single_flight_share_gdn_mode() == GdnRestQuantMode::ExactFp32
-            && cache.gdn_store.max_entries() > 0
-            && active.is_empty()
-            && pending.is_empty()
-            && waiting_followers.is_empty()
+            && serve_q4_len_non_zero_1170_ir(cache.gdn_store.max_entries() as u64)
+            && !serve_q4_len_non_zero_1170_ir(active.len() as u64)
+            && !serve_q4_len_non_zero_1170_ir(pending.len() as u64)
+            && !serve_q4_len_non_zero_1170_ir(waiting_followers.len() as u64)
             && (4..=16).contains(&incoming.len())
         {
             let free_slots = cache.slots.free_slot_count();
-            if free_slots >= incoming.len() {
+            if serve_q4_u64_ge_1170_ir(free_slots as u64, incoming.len() as u64) {
                 let t_eval = Instant::now();
                 let cur_max_b = gpu.prefill_max_b();
                 let cur_loops = gpu.active_loop_passes();
@@ -2191,7 +2201,7 @@ fn qwen4_scheduler_with_cache(
             // no re-wait, cursor < k2 < lens). Holds 0 reserved GPU slots while waiting.
             if let Some((exp_gen, target_k2)) = wf.wait_stage2 {
                 let keep_waiting = pending.iter().any(|leader| {
-                    if leader.leader_gen != exp_gen {
+                    if !serve_q4_u64_eq_1170_ir(leader.leader_gen, exp_gen) {
                         return false;
                     }
                     let armed = leader.share_ckpt_pos_stage2 == Some(target_k2);
@@ -2222,14 +2232,20 @@ fn qwen4_scheduler_with_cache(
             if !skip_single_flight_now
                 && !wf.stage2_done
                 && cache.single_flight_enabled
-                && wf.job.prompt.len() >= COLD_PREFIX_SHARE_MIN_TOKENS
+                && serve_q4_u64_ge_1170_ir(
+                    wf.job.prompt.len() as u64,
+                    COLD_PREFIX_SHARE_MIN_TOKENS as u64,
+                )
             {
                 if cache.single_flight_mode == SingleFlightPosMode::LegacyUnaligned {
                     let existing_reuse =
                         cache.peek_best_reuse_len(&wf.job.prompt, Some(tok.as_ref()));
-                    if existing_reuse == 0 {
+                    if serve_q4_u64_eq_1170_ir(existing_reuse as u64, 0) {
                         let mut best_leader: Option<(usize, usize)> = None;
-                        for (idx, leader) in pending.iter().enumerate() {
+                        let mut idx = 0usize;
+                        while serve_q4_cursor_has_pending_1170_ir(idx as u64, pending.len() as u64)
+                        {
+                            let leader = &pending[idx];
                             let max_strict = leader
                                 .prompt
                                 .len()
@@ -2243,11 +2259,14 @@ fn qwen4_scheduler_with_cache(
                                 existing_reuse,
                                 lcp,
                                 COLD_PREFIX_SHARE_MIN_TOKENS,
-                            ) && leader.cursor < lcp
-                                && best_leader.is_none_or(|(_, best_l)| lcp > best_l)
+                            ) && serve_q4_cursor_has_pending_1170_ir(
+                                leader.cursor as u64,
+                                lcp as u64,
+                            ) && best_leader.is_none_or(|(_, best_l)| lcp > best_l)
                             {
                                 best_leader = Some((idx, lcp));
                             }
+                            idx += 1;
                         }
                         if let Some((leader_idx, lcp)) = best_leader {
                             let lp = &mut pending[leader_idx];
@@ -2271,10 +2290,18 @@ fn qwen4_scheduler_with_cache(
                     );
                     let share_is_fp32 =
                         cache.single_flight_share_gdn_mode() == GdnRestQuantMode::ExactFp32;
-                    if existing_reuse == 0 && share_is_fp32 && cache.gdn_store.max_entries() > 0 {
+                    if serve_q4_u64_eq_1170_ir(existing_reuse as u64, 0)
+                        && share_is_fp32
+                        && serve_q4_len_non_zero_1170_ir(cache.gdn_store.max_entries() as u64)
+                    {
                         let mut best_leader: Option<(u64, usize, usize)> = None;
-                        for leader in &pending {
-                            if leader.cursor != 0 || leader.interior_ckpt_pos.is_some() {
+                        let mut li = 0usize;
+                        while serve_q4_cursor_has_pending_1170_ir(li as u64, pending.len() as u64) {
+                            let leader = &pending[li];
+                            if !serve_q4_u64_eq_1170_ir(leader.cursor as u64, 0)
+                                || leader.interior_ckpt_pos.is_some()
+                            {
+                                li += 1;
                                 continue;
                             }
                             let max_strict = leader
@@ -2285,7 +2312,11 @@ fn qwen4_scheduler_with_cache(
                             let lcp =
                                 StickySlotTable::common_prefix_len(&leader.prompt, &wf.job.prompt)
                                     .min(max_strict);
-                            if lcp < COLD_PREFIX_SHARE_MIN_TOKENS {
+                            if !serve_q4_u64_ge_1170_ir(
+                                lcp as u64,
+                                COLD_PREFIX_SHARE_MIN_TOKENS as u64,
+                            ) {
+                                li += 1;
                                 continue;
                             }
                             let pair_k =
@@ -2296,12 +2327,17 @@ fn qwen4_scheduler_with_cache(
                                     cur_max_b as u64,
                                     true,
                                 ) as usize;
-                            if pair_k >= COLD_PREFIX_SHARE_MIN_TOKENS
-                                && leader.cursor < pair_k
-                                && best_leader.is_none_or(|(_, best_k, _)| pair_k > best_k)
+                            if serve_q4_u64_ge_1170_ir(
+                                pair_k as u64,
+                                COLD_PREFIX_SHARE_MIN_TOKENS as u64,
+                            ) && serve_q4_cursor_has_pending_1170_ir(
+                                leader.cursor as u64,
+                                pair_k as u64,
+                            ) && best_leader.is_none_or(|(_, best_k, _)| pair_k > best_k)
                             {
                                 best_leader = Some((leader.leader_gen, pair_k, lcp));
                             }
+                            li += 1;
                         }
                         if let Some((leader_gen, best_k, lcp)) = best_leader {
                             // Issue #1112: Do not route a follower that can restore a strictly
@@ -2311,9 +2347,13 @@ fn qwen4_scheduler_with_cache(
                             let free_slots = cache.slots.free_slot_count();
                             let has_free_slot = free_slots > reserved_ram_bypasses_round;
                             let ram_reuse_len = if has_free_slot
-                                && cache.ram_bypass_single_flight_delta_1112 > 0
-                                && reserved_ram_bypasses_round < cache.park_pool.len()
-                            {
+                                && serve_q4_len_non_zero_1170_ir(
+                                    cache.ram_bypass_single_flight_delta_1112 as u64,
+                                )
+                                && serve_q4_cursor_has_pending_1170_ir(
+                                    reserved_ram_bypasses_round as u64,
+                                    cache.park_pool.len() as u64,
+                                ) {
                                 cache.peek_ram_zero_ulp_reuse_len(
                                     &wf.job.prompt,
                                     cur_max_b as u64,
@@ -2387,7 +2427,9 @@ fn qwen4_scheduler_with_cache(
                         reuse_len,
                         gpu.slot_pos(slot),
                     );
-                    if reuse_len > 0 && cached_tokens == 0 {
+                    if serve_q4_len_non_zero_1170_ir(reuse_len as u64)
+                        && serve_q4_u64_eq_1170_ir(cached_tokens as u64, 0)
+                    {
                         cache.gdn_store.purge_slot(slot);
                         if let Err(e) = gpu.reset_slot(slot) {
                             let _ = job.events.send(Q4Event::Error(e));
@@ -2434,19 +2476,23 @@ fn qwen4_scheduler_with_cache(
         }
 
         // Resolve same-round cold followers per leader (`#1045` bimodal 2-stage + `#1058` 1-stage).
-        if !round_cold_followers.is_empty() {
+        if serve_q4_len_non_zero_1170_ir(round_cold_followers.len() as u64) {
             let cur_max_b = gpu.prefill_max_b();
             let mut leader_gens: Vec<u64> = Vec::new();
-            for &(_, lg, _) in &round_cold_followers {
+            let mut rci = 0usize;
+            while serve_q4_cursor_has_pending_1170_ir(rci as u64, round_cold_followers.len() as u64)
+            {
+                let lg = round_cold_followers[rci].1;
                 if !leader_gens.contains(&lg) {
                     leader_gens.push(lg);
                 }
+                rci += 1;
             }
             for lg in leader_gens {
                 let mut group: Vec<(Q4WaitingFollower, usize)> = Vec::new();
                 let mut rest: Vec<(Q4WaitingFollower, u64, usize)> = Vec::new();
                 for (wf, f_lg, lcp) in round_cold_followers.drain(..) {
-                    if f_lg == lg {
+                    if serve_q4_u64_eq_1170_ir(f_lg, lg) {
                         group.push((wf, lcp));
                     } else {
                         rest.push((wf, f_lg, lcp));
@@ -2462,7 +2508,7 @@ fn qwen4_scheduler_with_cache(
                 };
 
                 // Issue #1045: Try bimodal 2-stage plan when leader has no scheduled share points yet.
-                if cache.two_stage_single_flight_min_gap > 0
+                if serve_q4_len_non_zero_1170_ir(cache.two_stage_single_flight_min_gap as u64)
                     && lp.share_ckpt_pos.is_none()
                     && lp.share_ckpt_pos_stage2.is_none()
                 {
@@ -2484,9 +2530,15 @@ fn qwen4_scheduler_with_cache(
                         lp.share_stage2_follower_lens.clear();
                         for (mut wf, lcp) in group {
                             lp.share_follower_lens.push(wf.job.prompt.len());
-                            if lcp >= k2
-                                && wf.job.prompt.len() > k2
-                                && lp.prompt.len() > k2
+                            if serve_q4_u64_ge_1170_ir(lcp as u64, k2 as u64)
+                                && serve_q4_cursor_has_pending_1170_ir(
+                                    k2 as u64,
+                                    wf.job.prompt.len() as u64,
+                                )
+                                && serve_q4_cursor_has_pending_1170_ir(
+                                    k2 as u64,
+                                    lp.prompt.len() as u64,
+                                )
                                 && lp.prompt[..k2] == wf.job.prompt[..k2]
                             {
                                 lp.share_stage2_follower_lens.push(wf.job.prompt.len());
@@ -2523,7 +2575,9 @@ fn qwen4_scheduler_with_cache(
                             true,
                         ) as usize
                     };
-                    if k >= COLD_PREFIX_SHARE_MIN_TOKENS && lp.cursor < k {
+                    if serve_q4_u64_ge_1170_ir(k as u64, COLD_PREFIX_SHARE_MIN_TOKENS as u64)
+                        && serve_q4_cursor_has_pending_1170_ir(lp.cursor as u64, k as u64)
+                    {
                         lp.share_ckpt_pos = Some(k);
                         lp.share_ckpt_exact_fp32 = true;
                         lp.share_follower_lens.push(wf.job.prompt.len());
@@ -2569,7 +2623,9 @@ fn qwen4_scheduler_with_cache(
                         reuse_len,
                         gpu.slot_pos(slot),
                     );
-                    if reuse_len > 0 && cached_tokens == 0 {
+                    if serve_q4_len_non_zero_1170_ir(reuse_len as u64)
+                        && serve_q4_u64_eq_1170_ir(cached_tokens as u64, 0)
+                    {
                         cache.gdn_store.purge_slot(slot);
                         if let Err(e) = gpu.reset_slot(slot) {
                             let _ = job.events.send(Q4Event::Error(e));
@@ -2617,7 +2673,7 @@ fn qwen4_scheduler_with_cache(
 
         // Issue #669 Track 1 (`tessera#2784` guard): any incoming/pending prefill or resume while
         // in `Solo(_)` MUST pass through `demote_to_shared` before touching shared GPU scratch.
-        if !pending.is_empty() {
+        if serve_q4_len_non_zero_1170_ir(pending.len() as u64) {
             if let Err(e) = spec_mode.demote_to_shared(&mut gpu) {
                 for a in active.drain(..) {
                     let _ = a.events.send(Q4Event::Error(e.clone()));
@@ -2674,7 +2730,7 @@ fn qwen4_scheduler_with_cache(
             }
             // Issue #755: When `>= 2` short prompts fold in the same round, run one ragged
             // multi-slot prefill wave (`1x` weight read across all 40 layers + 1-launch WY GDN).
-            let batch_ok = if folded_batch.len() >= 2
+            let batch_ok = if serve_q4_slot_count_exceeds_solo_1170_ir(folded_batch.len() as u64)
                 && !folded_batch
                     .iter()
                     .any(|p| p.grammar.is_some() && !p.starts_in_thinking)
@@ -2798,7 +2854,7 @@ fn qwen4_scheduler_with_cache(
         // - `next_prefill_slice_len` runs `<= 81,920` lone prompts monolithically (`0%` overhead),
         //   splits lone `> 81,920` prompts at `65,536`-row boundaries (`min_tail >= 16,384`) to poll
         //   new arrivals, and uses `8,192`-row interleaved chunks whenever decode slots are active.
-        if !folded_any_short && !pending.is_empty() {
+        if !folded_any_short && serve_q4_len_non_zero_1170_ir(pending.len() as u64) {
             let metas: Vec<PendingPrefillMeta> = pending
                 .iter()
                 .map(|p| PendingPrefillMeta {
@@ -2814,16 +2870,20 @@ fn qwen4_scheduler_with_cache(
             let mut p = pending.remove(pick_idx);
             // Increment `wait_rounds` for every remaining non-short prompt that was bypassed
             // (either ahead of `pick_idx` or already yielded) so re-insertion never starves it.
-            for (idx, waiting) in pending.iter_mut().enumerate() {
+            let mut idx = 0usize;
+            while serve_q4_cursor_has_pending_1170_ir(idx as u64, pending.len() as u64) {
+                let waiting = &mut pending[idx];
                 if !can_fold_prefill_delta(
                     waiting.prompt.len(),
                     waiting.cursor,
                     waiting.has_yielded,
                     waiting.next_ckpt_pos(),
-                ) && (idx < pick_idx || waiting.has_yielded)
+                ) && (serve_q4_cursor_has_pending_1170_ir(idx as u64, pick_idx as u64)
+                    || waiting.has_yielded)
                 {
                     waiting.wait_rounds = waiting.wait_rounds.saturating_add(1);
                 }
+                idx += 1;
             }
             p.wait_rounds = 0;
             // Issue #1058 + #1045: Re-validate any scheduled single-flight boundaries (Stage 1 &
@@ -2841,7 +2901,7 @@ fn qwen4_scheduler_with_cache(
                         })
                         .map(|wf| wf.job.prompt.len())
                         .collect();
-                    if live_lens.is_empty() {
+                    if !serve_q4_len_non_zero_1170_ir(live_lens.len() as u64) {
                         p.share_ckpt_pos = None;
                         p.share_follower_lens.clear();
                         if p.share_ckpt_pos_stage2.is_none() {
@@ -2872,7 +2932,7 @@ fn qwen4_scheduler_with_cache(
                                 cur_max_b,
                                 p.share_ckpt_exact_fp32,
                             );
-                            if new_k > p.cursor {
+                            if serve_q4_cursor_has_pending_1170_ir(p.cursor as u64, new_k as u64) {
                                 p.share_ckpt_pos = Some(new_k);
                                 p.share_follower_lens = live_lens;
                             } else {
@@ -2956,7 +3016,7 @@ fn qwen4_scheduler_with_cache(
                     p.completed_chunks = p.cursor / chunk_size;
                     let mut paused_for_share = false;
                     if let Some(cp) = next_ckpt {
-                        if p.cursor == cp && !is_last {
+                        if serve_q4_u64_eq_1170_ir(p.cursor as u64, cp as u64) && !is_last {
                             let is_share_cp1 = p.share_ckpt_pos == Some(cp);
                             let is_share_cp2 = p.share_ckpt_pos_stage2 == Some(cp);
                             if (is_share_cp1 || is_share_cp2) && p.share_ckpt_exact_fp32 {
@@ -3055,11 +3115,13 @@ fn qwen4_scheduler_with_cache(
                 }
                 Err(e) => {
                     let _ = p.events.send(Q4Event::Error(e));
-                    if p.completed_chunks > 0
-                        && gpu.slot_pos(p.slot)
-                            == p.completed_chunks
+                    if serve_q4_len_non_zero_1170_ir(p.completed_chunks as u64)
+                        && serve_q4_u64_eq_1170_ir(
+                            gpu.slot_pos(p.slot) as u64,
+                            p.completed_chunks
                                 .saturating_mul(chunk_size)
-                                .min(p.prompt.len())
+                                .min(p.prompt.len()) as u64,
+                        )
                     {
                         cache.slots.release_cancelled_prefix_checkpoint(
                             p.slot,
@@ -3073,7 +3135,9 @@ fn qwen4_scheduler_with_cache(
                 }
             }
         } else if folded_any_short && has_long_pending {
-            for waiting in &mut pending {
+            let mut wi = 0usize;
+            while serve_q4_cursor_has_pending_1170_ir(wi as u64, pending.len() as u64) {
+                let waiting = &mut pending[wi];
                 if !can_fold_prefill_delta(
                     waiting.prompt.len(),
                     waiting.cursor,
@@ -3082,16 +3146,17 @@ fn qwen4_scheduler_with_cache(
                 ) {
                     waiting.wait_rounds = waiting.wait_rounds.saturating_add(1);
                 }
+                wi += 1;
             }
         }
 
-        if active.is_empty() {
+        if !serve_q4_len_non_zero_1170_ir(active.len() as u64) {
             let _ = spec_mode.demote_to_shared(&mut gpu);
             continue;
         }
 
         // Issue #669 Track 1 invariant: `active.len() >= 2 => spec_mode == BatchSpecMode::Shared`.
-        if active.len() >= 2 {
+        if serve_q4_slot_count_exceeds_solo_1170_ir(active.len() as u64) {
             if let Err(e) = spec_mode.demote_to_shared(&mut gpu) {
                 for a in active.drain(..) {
                     let _ = a.events.send(Q4Event::Error(e.clone()));
@@ -3102,17 +3167,19 @@ fn qwen4_scheduler_with_cache(
         }
 
         // Execute `decode_windows_per_yield` decode rounds (1 round normally; >= 1 when yielding).
-        let windows = if !pending.is_empty() {
+        let windows = if serve_q4_len_non_zero_1170_ir(pending.len() as u64) {
             yield_cfg.decode_windows_per_yield.max(1)
         } else {
             1
         };
-        for _ in 0..windows {
-            if active.is_empty() {
+        let mut win_i = 0usize;
+        while serve_q4_cursor_has_pending_1170_ir(win_i as u64, windows as u64) {
+            win_i += 1;
+            if !serve_q4_len_non_zero_1170_ir(active.len() as u64) {
                 let _ = spec_mode.demote_to_shared(&mut gpu);
                 break;
             }
-            if active.len() == 1 && gpu.can_solo_spec_decode() {
+            if serve_q4_u64_eq_1170_ir(active.len() as u64, 1) && gpu.can_solo_spec_decode() {
                 let mut a = active.remove(0);
                 spec_mode = BatchSpecMode::Solo(a.slot);
                 let rem = a.max_new.saturating_sub(a.emitted).clamp(1, 7);
@@ -3129,18 +3196,27 @@ fn qwen4_scheduler_with_cache(
                     Ok(emitted_toks) => {
                         let mut alive = true;
                         let was_thinking = a.in_thinking;
-                        for nt in emitted_toks {
+                        let mut ti = 0usize;
+                        while serve_q4_cursor_has_pending_1170_ir(
+                            ti as u64,
+                            emitted_toks.len() as u64,
+                        ) {
+                            let nt = emitted_toks[ti];
                             a.hist.push(a.cur);
                             a.cur = nt;
                             if alive && !emit_q4(&mut a) {
                                 alive = false;
                             }
-                            if alive && was_thinking && !a.in_thinking && nt != QWEN_TOK_THINK_CLOSE
+                            if alive
+                                && was_thinking
+                                && !a.in_thinking
+                                && !serve_q4_u64_eq_1170_ir(nt as u64, QWEN_TOK_THINK_CLOSE as u64)
                             {
                                 if let Some(ref mut g) = a.grammar {
                                     g.advance_token(nt);
                                 }
                             }
+                            ti += 1;
                         }
                         if alive {
                             if a.forbid_thinking && !gpu.slot_forbid_thinking(a.slot) {
@@ -3163,7 +3239,7 @@ fn qwen4_scheduler_with_cache(
                 }
                 continue;
             }
-            if active.len() >= 2 {
+            if serve_q4_slot_count_exceeds_solo_1170_ir(active.len() as u64) {
                 if let Err(e) = spec_mode.demote_to_shared(&mut gpu) {
                     for a in active.drain(..) {
                         let _ = a.events.send(Q4Event::Error(e.clone()));
@@ -3172,13 +3248,16 @@ fn qwen4_scheduler_with_cache(
                     break;
                 }
             }
-            for a in &mut active {
+            let mut ai = 0usize;
+            while serve_q4_cursor_has_pending_1170_ir(ai as u64, active.len() as u64) {
+                let a = &mut active[ai];
                 if !a.in_thinking {
                     if let Some(ref mut g) = a.grammar {
                         let bs = g.allow_bitset().clone();
                         let _ = gpu.set_slot_allow_bitset(a.slot, &bs);
                     }
                 }
+                ai += 1;
             }
             let slot_ids: Vec<usize> = active.iter().map(|a| a.slot).collect();
             let toks: Vec<u32> = active.iter().map(|a| a.cur).collect();
@@ -3467,12 +3546,15 @@ impl ServingBackend for Qwen4BatchServingBackend {
                         dec.push_token_with(tok_id, self.tok.is_special_token(tok_id), |id| {
                             self.tok.decode_token_bytes(id)
                         });
-                    if think_cursor < dec.reasoning_bytes.len() {
+                    if serve_q4_cursor_has_pending_1170_ir(
+                        think_cursor as u64,
+                        dec.reasoning_bytes.len() as u64,
+                    ) {
                         let mut chunk_buf = Vec::new();
                         if let Ok(consumed) =
                             write_utf8_prefix(&mut chunk_buf, &dec.reasoning_bytes[think_cursor..])
                         {
-                            if consumed > 0 {
+                            if serve_q4_len_non_zero_1170_ir(consumed as u64) {
                                 think_cursor += consumed;
                                 if let Ok(s) = std::str::from_utf8(&chunk_buf) {
                                     on_event(StreamDelta::Reasoning(s));
@@ -3483,12 +3565,15 @@ impl ServingBackend for Qwen4BatchServingBackend {
                             }
                         }
                     }
-                    if vis_cursor < dec.text_bytes.len() {
+                    if serve_q4_cursor_has_pending_1170_ir(
+                        vis_cursor as u64,
+                        dec.text_bytes.len() as u64,
+                    ) {
                         let mut chunk_buf = Vec::new();
                         if let Ok(consumed) =
                             write_utf8_prefix(&mut chunk_buf, &dec.text_bytes[vis_cursor..])
                         {
-                            if consumed > 0 {
+                            if serve_q4_len_non_zero_1170_ir(consumed as u64) {
                                 vis_cursor += consumed;
                                 if let Ok(s) = std::str::from_utf8(&chunk_buf) {
                                     on_event(StreamDelta::Visible(s));
@@ -3509,11 +3594,14 @@ impl ServingBackend for Qwen4BatchServingBackend {
         }
         dec.finish(hit_stop);
         if !cancel.load(Ordering::Relaxed) {
-            if think_cursor < dec.reasoning_bytes.len() {
+            if serve_q4_cursor_has_pending_1170_ir(
+                think_cursor as u64,
+                dec.reasoning_bytes.len() as u64,
+            ) {
                 let tail = String::from_utf8_lossy(&dec.reasoning_bytes[think_cursor..]);
                 on_event(StreamDelta::Reasoning(&tail));
             }
-            if vis_cursor < dec.text_bytes.len() {
+            if serve_q4_cursor_has_pending_1170_ir(vis_cursor as u64, dec.text_bytes.len() as u64) {
                 let tail = String::from_utf8_lossy(&dec.text_bytes[vis_cursor..]);
                 on_event(StreamDelta::Visible(&tail));
             }
@@ -19195,5 +19283,19 @@ mod qwen4_668_tests {
             );
         }
         let _ = std::fs::remove_dir_all(&disk_dir);
+    }
+
+    #[test]
+    fn red_green_1170_serve_qwen4_low_ir_stop_and_respelled_clamp_bounds() {
+        assert!(should_stop_qwen4_chat_token(QWEN_TOK_IM_END, true));
+        assert!(should_stop_qwen4_chat_token(QWEN_TOK_IM_END, false));
+        assert!(!should_stop_qwen4_chat_token(QWEN_TOK_ENDOFTEXT, true));
+        assert!(should_stop_qwen4_chat_token(QWEN_TOK_ENDOFTEXT, false));
+        assert!(!should_stop_qwen4_chat_token(42, false));
+
+        assert_eq!(clamp_respelled_max_new(4096, 512, 4096), None);
+        assert_eq!(clamp_respelled_max_new(4097, 512, 4096), None);
+        assert_eq!(clamp_respelled_max_new(4000, 512, 4096), Some(96));
+        assert_eq!(clamp_respelled_max_new(1000, 512, 4096), Some(512));
     }
 }

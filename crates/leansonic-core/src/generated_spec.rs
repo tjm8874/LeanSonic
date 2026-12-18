@@ -430,6 +430,56 @@ pub const QWEN4_CONTROL_TOKEN_IDS: [u32; 33] =
 /// SSOT `Inkling-2-Mini` `<|content_invoke_tool_json|>` control token ID (`#1172`).
 pub const TOK_CONTENT_TOOL_JSON_SSOT: u32 = 200005;
 
+/// SSOT CUDA 13.0 Driver API ABI, stack floor, DeviceArena & staging constants (`#1170`).
+pub const CUDA_SUCCESS_SSOT: i32 = 0;
+pub const CU_MEMHOSTALLOC_PORTABLE_SSOT: u32 = 1;
+pub const CU_MEMHOSTALLOC_DEVICEMAP_SSOT: u32 = 2;
+pub const CU_STREAM_NON_BLOCKING_SSOT: u32 = 1;
+pub const CU_EVENT_DISABLE_TIMING_SSOT: u32 = 2;
+pub const CU_STREAM_CAPTURE_MODE_GLOBAL_SSOT: i32 = 0;
+pub const CU_LAUNCH_ATTR_PDL_SSOT: i32 = 6;
+pub const CU_DEV_ATTR_SM_COUNT_SSOT: i32 = 16;
+pub const CU_DEV_ATTR_INTEGRATED_SSOT: i32 = 18;
+pub const CU_DEV_ATTR_L2_CACHE_SIZE_SSOT: i32 = 38;
+pub const CU_DEV_ATTR_CC_MAJOR_SSOT: i32 = 75;
+pub const CU_DEV_ATTR_CC_MINOR_SSOT: i32 = 76;
+pub const CU_DEV_ATTR_MAX_SMEM_PER_SM_SSOT: i32 = 81;
+pub const CU_DEV_ATTR_MAX_REGS_PER_SM_SSOT: i32 = 82;
+pub const CU_DEV_ATTR_MAX_SMEM_OPTIN_SSOT: i32 = 97;
+pub const CU_DEV_ATTR_VMM_SUPPORTED_SSOT: i32 = 102;
+pub const CU_DEV_ATTR_GENERIC_COMP_SUPPORTED_SSOT: i32 = 107;
+pub const CU_MEM_ALLOC_COMP_NONE_SSOT: u8 = 0;
+pub const CU_MEM_ALLOC_COMP_GENERIC_SSOT: u8 = 1;
+pub const CU_MEM_ALLOC_TYPE_PINNED_SSOT: i32 = 1;
+pub const CU_MEM_LOC_TYPE_DEVICE_SSOT: i32 = 1;
+pub const CU_MEM_ALLOC_GRAN_MIN_SSOT: i32 = 0;
+pub const CU_MEM_ACCESS_PROT_NONE_SSOT: i32 = 0;
+pub const CU_MEM_ACCESS_PROT_READ_SSOT: i32 = 1;
+pub const CU_MEM_ACCESS_PROT_READWRITE_SSOT: i32 = 3;
+pub const CU_LIMIT_STACK_SIZE_SSOT: i32 = 0;
+pub const DEFAULT_CUDA_STACK_BYTES_SSOT: usize = 256;
+pub const MIN_SAFE_CUDA_STACK_BYTES_SSOT: usize = 128;
+pub const CUDA_DRIVER_SUBALLOC_MAX_BYTES_SSOT: usize = 1048576;
+pub const DEVICE_ARENA_DEFAULT_ALIGN_SSOT: usize = 256;
+pub const DEVICE_ARENA_PAGE_ALIGN_SSOT: usize = 4096;
+pub const DEVICE_ARENA_DEFAULT_SLAB_BYTES_SSOT: usize = 4194304;
+pub const CUDA_UPLOAD_STAGING_BYTES_SSOT: usize = 33554432;
+
+/// SSOT StickySlot, PromptPark & DiskPark constants (`#1170`).
+pub const DEFAULT_LONG_CONTEXT_THRESHOLD_SSOT: usize = 4096;
+pub const DEFAULT_MAX_IDLE_AGE_SSOT: u64 = 64;
+pub const COLD_PREFIX_SHARE_MIN_TOKENS_SSOT: usize = 512;
+pub const STICKY_SLOT_HASH_CHUNK_SSOT: usize = 64;
+pub const DEFAULT_PROMPT_PARK_GIB_SSOT: usize = 4;
+pub const PROMPT_PARK_MIN_TOKENS_SSOT: usize = 2048;
+pub const Q4KVPK01_HEADER_BYTES_SSOT: usize = 24;
+pub const Q4RECP01_HEADER_BYTES_NO_RING_SSOT: usize = 32;
+pub const Q4RECP01_HEADER_BYTES_WITH_RING_SSOT: usize = 40;
+pub const PROMPT_PARK_DISK_GIB_MIN_SSOT: usize = 0;
+pub const PROMPT_PARK_DISK_GIB_MAX_SSOT: usize = 1024;
+pub const PROMPT_PARK_DISK_GIB_DEFAULT_SSOT: usize = 32;
+pub const PROMPT_PARK_MAX_SPARE_KV_BYTES_SSOT: usize = 2147483648;
+
 /// Extended SSOT `Inkling-2-Mini` control token IDs including `200_005` (`#1172`).
 #[rustfmt::skip]
 pub const INKLING2_CONTROL_TOKEN_IDS_EXTENDED_1172: [u32; 10] =

@@ -11,6 +11,22 @@
 //! adopting zero-copy in-place LRU slot pinning (`ashhart/TensorFold#5681`, Apache-2.0) and
 //! PLE prefix tail seeding (`kindlingai/tessera#1247`, MIT). No code was copied. See `CREDITS.md`.
 
+use crate::generated_low_ir::{
+    serve_q4_len_non_zero_1170_ir, serve_q4_u64_eq_1170_ir, serve_q4_u64_ge_1170_ir,
+    sticky_respell_aligned_boundary_1170_ir, sticky_respell_can_scan_1170_ir,
+    sticky_respell_nl_scan_continue_1170_ir, sticky_respell_pair_in_bounds_1170_ir,
+    sticky_respell_strict_prefix_valid_1170_ir, sticky_slot_budget_can_fit_1170_ir,
+    sticky_slot_strict_reuse_valid_1170_ir,
+};
+use crate::generated_spec::{
+    COLD_PREFIX_SHARE_MIN_TOKENS_SSOT, DEFAULT_LONG_CONTEXT_THRESHOLD_SSOT,
+    DEFAULT_MAX_IDLE_AGE_SSOT, DEFAULT_PROMPT_PARK_GIB_SSOT, PROMPT_PARK_DISK_GIB_DEFAULT_SSOT,
+    PROMPT_PARK_DISK_GIB_MAX_SSOT, PROMPT_PARK_DISK_GIB_MIN_SSOT,
+    PROMPT_PARK_MAX_SPARE_KV_BYTES_SSOT, PROMPT_PARK_MIN_TOKENS_SSOT, Q4KVPK01_HEADER_BYTES_SSOT,
+    Q4RECP01_HEADER_BYTES_NO_RING_SSOT, Q4RECP01_HEADER_BYTES_WITH_RING_SSOT,
+    STICKY_SLOT_HASH_CHUNK_SSOT,
+};
+
 /// Decoder interface for byte-level BPE respelling prefix reconciliation (`#682`).
 ///
 /// Allows `StickySlotTable`, `PromptParkPool`, and `GdnPromptEndStore` to reconcile
@@ -49,7 +65,7 @@ pub fn reconcile_respelled_prefix<D: TokenByteDecoder + ?Sized>(
     prompt: &[u32],
     dec: &D,
 ) -> RespelledPrefixMatch {
-    if held.is_empty() || prompt.len() <= 1 {
+    if !sticky_respell_can_scan_1170_ir(held.len() as u64, prompt.len() as u64) {
         return RespelledPrefixMatch {
             held_end: 0,
             prompt_end: 0,
@@ -57,7 +73,7 @@ pub fn reconcile_respelled_prefix<D: TokenByteDecoder + ?Sized>(
     }
     let max_strict = prompt.len() - 1;
     let lcp = StickySlotTable::common_prefix_len(held, prompt);
-    if lcp >= max_strict {
+    if serve_q4_u64_ge_1170_ir(lcp as u64, max_strict as u64) {
         let clamped = max_strict.min(held.len());
         return RespelledPrefixMatch {
             held_end: clamped,
@@ -72,12 +88,17 @@ pub fn reconcile_respelled_prefix<D: TokenByteDecoder + ?Sized>(
     let mut hi_off = 0usize;
     let mut pj_off = 0usize;
 
-    while i < held.len() && j < prompt.len() {
-        if hi_off == 0 && pj_off == 0 {
-            if held[i] == prompt[j] {
+    while sticky_respell_pair_in_bounds_1170_ir(
+        i as u64,
+        held.len() as u64,
+        j as u64,
+        prompt.len() as u64,
+    ) {
+        if sticky_respell_aligned_boundary_1170_ir(hi_off as u64, pj_off as u64) {
+            if serve_q4_u64_eq_1170_ir(held[i] as u64, prompt[j] as u64) {
                 i += 1;
                 j += 1;
-                if j <= max_strict {
+                if sticky_respell_strict_prefix_valid_1170_ir(j as u64, max_strict as u64) {
                     best_held = i;
                     best_prompt = j;
                 }
@@ -99,10 +120,19 @@ pub fn reconcile_respelled_prefix<D: TokenByteDecoder + ?Sized>(
                     let scan_nl = |seq: &[u32], start: usize| -> usize {
                         let mut k = start;
                         let mut total_bytes = 0usize;
-                        while k < seq.len() && k - start < 4 && !dec.is_special_token(seq[k]) {
+                        while sticky_respell_nl_scan_continue_1170_ir(
+                            k as u64,
+                            seq.len() as u64,
+                            start as u64,
+                            seq.get(k).is_some_and(|&tok| dec.is_special_token(tok)),
+                        ) {
                             let tb = dec.token_bytes(seq[k]);
-                            if tb.is_empty()
-                                || total_bytes + tb.len() > 4
+                            if !serve_q4_len_non_zero_1170_ir(tb.len() as u64)
+                                || !sticky_slot_budget_can_fit_1170_ir(
+                                    total_bytes as u64,
+                                    tb.len() as u64,
+                                    4,
+                                )
                                 || !tb.iter().all(|&b| b == b'\n' || b == b'\r')
                             {
                                 break;
@@ -114,15 +144,18 @@ pub fn reconcile_respelled_prefix<D: TokenByteDecoder + ?Sized>(
                     };
                     let i_nl = scan_nl(held, i);
                     let j_nl = scan_nl(prompt, j);
-                    if i_nl < held.len()
-                        && j_nl < prompt.len()
-                        && held[i_nl] == prompt[j_nl]
+                    if sticky_respell_pair_in_bounds_1170_ir(
+                        i_nl as u64,
+                        held.len() as u64,
+                        j_nl as u64,
+                        prompt.len() as u64,
+                    ) && serve_q4_u64_eq_1170_ir(held[i_nl] as u64, prompt[j_nl] as u64)
                         && dec.is_special_token(held[i_nl])
                         && dec.token_bytes(held[i_nl]) == b"<tool_call>"
                     {
                         i = i_nl + 1;
                         j = j_nl + 1;
-                        if j <= max_strict {
+                        if sticky_respell_strict_prefix_valid_1170_ir(j as u64, max_strict as u64) {
                             best_held = i;
                             best_prompt = j;
                         }
@@ -132,26 +165,30 @@ pub fn reconcile_respelled_prefix<D: TokenByteDecoder + ?Sized>(
                 break;
             }
         } else {
-            if hi_off == 0 && dec.is_special_token(held[i]) {
+            if serve_q4_u64_eq_1170_ir(hi_off as u64, 0) && dec.is_special_token(held[i]) {
                 break;
             }
-            if pj_off == 0 && dec.is_special_token(prompt[j]) {
+            if serve_q4_u64_eq_1170_ir(pj_off as u64, 0) && dec.is_special_token(prompt[j]) {
                 break;
             }
         }
 
         let hb = dec.token_bytes(held[i]);
         let pb = dec.token_bytes(prompt[j]);
-        if hb.is_empty() || pb.is_empty() {
-            if hb.is_empty() {
+        if !serve_q4_len_non_zero_1170_ir(hb.len() as u64)
+            || !serve_q4_len_non_zero_1170_ir(pb.len() as u64)
+        {
+            if !serve_q4_len_non_zero_1170_ir(hb.len() as u64) {
                 i += 1;
                 hi_off = 0;
             }
-            if pb.is_empty() {
+            if !serve_q4_len_non_zero_1170_ir(pb.len() as u64) {
                 j += 1;
                 pj_off = 0;
             }
-            if hi_off == 0 && pj_off == 0 && j <= max_strict {
+            if sticky_respell_aligned_boundary_1170_ir(hi_off as u64, pj_off as u64)
+                && sticky_respell_strict_prefix_valid_1170_ir(j as u64, max_strict as u64)
+            {
                 best_held = i;
                 best_prompt = j;
             }
@@ -166,15 +203,17 @@ pub fn reconcile_respelled_prefix<D: TokenByteDecoder + ?Sized>(
         }
         hi_off += n;
         pj_off += n;
-        if hi_off == hb.len() {
+        if serve_q4_u64_eq_1170_ir(hi_off as u64, hb.len() as u64) {
             i += 1;
             hi_off = 0;
         }
-        if pj_off == pb.len() {
+        if serve_q4_u64_eq_1170_ir(pj_off as u64, pb.len() as u64) {
             j += 1;
             pj_off = 0;
         }
-        if hi_off == 0 && pj_off == 0 && j <= max_strict {
+        if sticky_respell_aligned_boundary_1170_ir(hi_off as u64, pj_off as u64)
+            && sticky_respell_strict_prefix_valid_1170_ir(j as u64, max_strict as u64)
+        {
             best_held = i;
             best_prompt = j;
         }
@@ -194,11 +233,13 @@ pub fn reconcile_full_held_prefix<D: TokenByteDecoder + ?Sized>(
     prompt: &[u32],
     dec: &D,
 ) -> Option<Vec<u32>> {
-    if held.is_empty() || prompt.len() <= 1 {
+    if !sticky_respell_can_scan_1170_ir(held.len() as u64, prompt.len() as u64) {
         return None;
     }
     let m = reconcile_respelled_prefix(held, prompt, dec);
-    if m.held_end == held.len() && m.prompt_end < prompt.len() {
+    if serve_q4_u64_eq_1170_ir(m.held_end as u64, held.len() as u64)
+        && sticky_slot_strict_reuse_valid_1170_ir(m.prompt_end as u64, prompt.len() as u64)
+    {
         let mut eff = Vec::with_capacity(held.len() + (prompt.len() - m.prompt_end));
         eff.extend_from_slice(held);
         eff.extend_from_slice(&prompt[m.prompt_end..]);
@@ -233,10 +274,10 @@ pub struct SlotAcquisition {
 }
 
 /// Default token threshold separating short vs protected long-context sessions (Issue #438).
-pub const DEFAULT_LONG_CONTEXT_THRESHOLD: usize = 4_096;
+pub const DEFAULT_LONG_CONTEXT_THRESHOLD: usize = DEFAULT_LONG_CONTEXT_THRESHOLD_SSOT;
 
 /// Default maximum idle ticks a long-context slot retains protection tier `1` (starvation-free).
-pub const DEFAULT_MAX_IDLE_AGE: u64 = 64;
+pub const DEFAULT_MAX_IDLE_AGE: u64 = DEFAULT_MAX_IDLE_AGE_SSOT;
 
 /// Cost-aware (long-context protecting) & starvation-free eviction policy (Issue #438).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -267,7 +308,7 @@ pub struct EvictedSlot {
 
 /// Minimum shared prefix length (tokens) required before a cold incoming request coalesces
 /// behind an in-flight leader (`#829`, mirrors Lean 4 `coldPrefixShareMinTokens829`).
-pub const COLD_PREFIX_SHARE_MIN_TOKENS: usize = 512;
+pub const COLD_PREFIX_SHARE_MIN_TOKENS: usize = COLD_PREFIX_SHARE_MIN_TOKENS_SSOT;
 
 /// Pure predicate deciding whether a cold request (`reuse_len == 0`) should coalesce into
 /// `waiting_followers` behind an in-flight leader sharing `leader_lcp` leading tokens (`#829`).
@@ -303,14 +344,17 @@ pub fn select_single_flight_shared_pos_group_1058(
     is_exact_fp32: bool,
 ) -> usize {
     if !is_exact_fp32
-        || follower_lens.is_empty()
-        || max_b < 64
+        || !serve_q4_len_non_zero_1170_ir(follower_lens.len() as u64)
+        || !serve_q4_u64_ge_1170_ir(max_b as u64, 64)
         || !max_b.is_multiple_of(64)
-        || leader_len <= COLD_PREFIX_SHARE_MIN_TOKENS
+        || !sticky_slot_strict_reuse_valid_1170_ir(
+            COLD_PREFIX_SHARE_MIN_TOKENS as u64,
+            leader_len as u64,
+        )
     {
         return 0;
     }
-    if follower_lens.len() == 1 {
+    if serve_q4_u64_eq_1170_ir(follower_lens.len() as u64, 1) {
         return crate::generated_low_ir::select_single_flight_shared_pos_pair_1058_ir(
             leader_len as u64,
             follower_lens[0] as u64,
@@ -320,18 +364,21 @@ pub fn select_single_flight_shared_pos_group_1058(
         ) as usize;
     }
     let mut h = upper_h.min(leader_len.saturating_sub(1));
-    for &fl in follower_lens {
-        if fl <= COLD_PREFIX_SHARE_MIN_TOKENS {
+    let mut fi = 0usize;
+    while sticky_respell_pair_in_bounds_1170_ir(fi as u64, follower_lens.len() as u64, 0, 1) {
+        let fl = follower_lens[fi];
+        if !sticky_slot_strict_reuse_valid_1170_ir(COLD_PREFIX_SHARE_MIN_TOKENS as u64, fl as u64) {
             return 0;
         }
         h = h.min(fl.saturating_sub(1));
+        fi += 1;
     }
-    if h < COLD_PREFIX_SHARE_MIN_TOKENS {
+    if !serve_q4_u64_ge_1170_ir(h as u64, COLD_PREFIX_SHARE_MIN_TOKENS as u64) {
         return 0;
     }
     let mb = max_b as u64;
     let all_ok = |k: usize| -> bool {
-        if k < COLD_PREFIX_SHARE_MIN_TOKENS {
+        if !serve_q4_u64_ge_1170_ir(k as u64, COLD_PREFIX_SHARE_MIN_TOKENS as u64) {
             return false;
         }
         let ku = k as u64;
@@ -359,11 +406,11 @@ pub fn select_single_flight_shared_pos_group_1058(
         return if all_ok(km) { km } else { 0 };
     }
     let mut k = (h / 64) * 64;
-    while k >= COLD_PREFIX_SHARE_MIN_TOKENS {
+    while serve_q4_u64_ge_1170_ir(k as u64, COLD_PREFIX_SHARE_MIN_TOKENS as u64) {
         if all_ok(k) {
             return k;
         }
-        if k < 64 {
+        if !serve_q4_u64_ge_1170_ir(k as u64, 64) {
             break;
         }
         k -= 64;
@@ -387,12 +434,17 @@ pub fn plan_two_stage_single_flight_1045(
     min_gap: usize,
     is_exact_fp32: bool,
 ) -> Option<(usize, usize)> {
-    if !is_exact_fp32 || min_gap == 0 || follower_entries.len() < 3 {
+    if !is_exact_fp32
+        || !serve_q4_len_non_zero_1170_ir(min_gap as u64)
+        || !serve_q4_u64_ge_1170_ir(follower_entries.len() as u64, 3)
+    {
         return None;
     }
     let mut aligned: Vec<(usize, usize)> = Vec::with_capacity(follower_entries.len());
     let mut distinct: Vec<usize> = Vec::new();
-    for &(flen, lcp) in follower_entries {
+    let mut ei = 0usize;
+    while sticky_respell_pair_in_bounds_1170_ir(ei as u64, follower_entries.len() as u64, 0, 1) {
+        let (flen, lcp) = follower_entries[ei];
         let k = crate::generated_low_ir::select_single_flight_shared_pos_pair_1058_ir(
             leader_len as u64,
             flen as u64,
@@ -400,15 +452,17 @@ pub fn plan_two_stage_single_flight_1045(
             max_b as u64,
             is_exact_fp32,
         ) as usize;
-        if k < COLD_PREFIX_SHARE_MIN_TOKENS {
+        if !serve_q4_u64_ge_1170_ir(k as u64, COLD_PREFIX_SHARE_MIN_TOKENS as u64) {
+            ei += 1;
             continue;
         }
         aligned.push((flen, k));
         if !distinct.contains(&k) {
             distinct.push(k);
         }
+        ei += 1;
     }
-    if distinct.len() != 2 {
+    if !serve_q4_u64_eq_1170_ir(distinct.len() as u64, 2) {
         return None;
     }
     distinct.sort_unstable();
@@ -476,10 +530,10 @@ pub fn should_swap_cold_bimodal_leader_1075(
 ) -> bool {
     let batch_len = prompts.len();
     if !is_exact_fp32
-        || min_gap == 0
+        || !serve_q4_len_non_zero_1170_ir(min_gap as u64)
         || !(4..=16).contains(&batch_len)
-        || free_slots < batch_len
-        || max_b < 64
+        || !serve_q4_u64_ge_1170_ir(free_slots as u64, batch_len as u64)
+        || !serve_q4_u64_ge_1170_ir(max_b as u64, 64)
         || !max_b.is_multiple_of(64)
     {
         return false;
@@ -488,18 +542,24 @@ pub fn should_swap_cold_bimodal_leader_1075(
     // Pass 1: Linear scan against initial head `prompts[0]`.
     // Require ALL `C - 1` followers to yield the exact same `#1058`-aligned `k1_raw >= 512`.
     let p0 = prompts[0];
-    if p0.len() <= COLD_PREFIX_SHARE_MIN_TOKENS {
+    if !sticky_slot_strict_reuse_valid_1170_ir(COLD_PREFIX_SHARE_MIN_TOKENS as u64, p0.len() as u64)
+    {
         return false;
     }
     let mut k1_raw_opt: Option<usize> = None;
     let mut old_follower_lens: Vec<usize> = Vec::with_capacity(batch_len - 1);
-    for &pi in &prompts[1..] {
-        if pi.len() <= COLD_PREFIX_SHARE_MIN_TOKENS {
+    let mut p_idx = 1usize;
+    while sticky_respell_pair_in_bounds_1170_ir(p_idx as u64, prompts.len() as u64, 0, 1) {
+        let pi = prompts[p_idx];
+        if !sticky_slot_strict_reuse_valid_1170_ir(
+            COLD_PREFIX_SHARE_MIN_TOKENS as u64,
+            pi.len() as u64,
+        ) {
             return false;
         }
         let max_strict = p0.len().saturating_sub(1).min(pi.len().saturating_sub(1));
         let lcp = StickySlotTable::common_prefix_len(p0, pi).min(max_strict);
-        if lcp < COLD_PREFIX_SHARE_MIN_TOKENS {
+        if !serve_q4_u64_ge_1170_ir(lcp as u64, COLD_PREFIX_SHARE_MIN_TOKENS as u64) {
             return false;
         }
         let pair_k = crate::generated_low_ir::select_single_flight_shared_pos_pair_1058_ir(
@@ -509,7 +569,7 @@ pub fn should_swap_cold_bimodal_leader_1075(
             max_b as u64,
             true,
         ) as usize;
-        if pair_k < COLD_PREFIX_SHARE_MIN_TOKENS {
+        if !serve_q4_u64_ge_1170_ir(pair_k as u64, COLD_PREFIX_SHARE_MIN_TOKENS as u64) {
             return false;
         }
         match k1_raw_opt {
@@ -518,6 +578,7 @@ pub fn should_swap_cold_bimodal_leader_1075(
             Some(_) => return false,
         }
         old_follower_lens.push(pi.len());
+        p_idx += 1;
     }
     let Some(k1_raw) = k1_raw_opt else {
         return false;
@@ -529,7 +590,7 @@ pub fn should_swap_cold_bimodal_leader_1075(
         max_b,
         true,
     );
-    if k1_old < COLD_PREFIX_SHARE_MIN_TOKENS {
+    if !serve_q4_u64_ge_1170_ir(k1_old as u64, COLD_PREFIX_SHARE_MIN_TOKENS as u64) {
         return false;
     }
 
@@ -537,13 +598,16 @@ pub fn should_swap_cold_bimodal_leader_1075(
     // Require ALL `C - 1` pairs to be `#1058`-valid and plan bimodal `(k1_new, k2_new)` via `#1045`.
     let p1 = prompts[1];
     let mut entries: Vec<(usize, usize)> = Vec::with_capacity(batch_len - 1);
-    for (idx, &pi) in prompts.iter().enumerate() {
-        if idx == 1 {
+    let mut idx = 0usize;
+    while sticky_respell_pair_in_bounds_1170_ir(idx as u64, prompts.len() as u64, 0, 1) {
+        if serve_q4_u64_eq_1170_ir(idx as u64, 1) {
+            idx += 1;
             continue;
         }
+        let pi = prompts[idx];
         let max_strict = p1.len().saturating_sub(1).min(pi.len().saturating_sub(1));
         let lcp = StickySlotTable::common_prefix_len(p1, pi).min(max_strict);
-        if lcp < COLD_PREFIX_SHARE_MIN_TOKENS {
+        if !serve_q4_u64_ge_1170_ir(lcp as u64, COLD_PREFIX_SHARE_MIN_TOKENS as u64) {
             return false;
         }
         let pair_k = crate::generated_low_ir::select_single_flight_shared_pos_pair_1058_ir(
@@ -553,10 +617,11 @@ pub fn should_swap_cold_bimodal_leader_1075(
             max_b as u64,
             true,
         ) as usize;
-        if pair_k < COLD_PREFIX_SHARE_MIN_TOKENS {
+        if !serve_q4_u64_ge_1170_ir(pair_k as u64, COLD_PREFIX_SHARE_MIN_TOKENS as u64) {
             return false;
         }
         entries.push((pi.len(), lcp));
+        idx += 1;
     }
 
     let Some((k1_new, k2_new)) =
@@ -756,17 +821,25 @@ impl StickySlotTable {
         dec: Option<&dyn TokenByteDecoder>,
         allow_live: impl Fn(usize, usize, usize) -> bool,
     ) -> bool {
-        if prompt.len() > 1 {
-            for (slot_id, st) in self.slots.iter().enumerate() {
-                if let StickySlotState::IdleCached { tokens, .. } = st {
-                    if !tokens.is_empty()
-                        && tokens.len() < prompt.len()
-                        && prompt.starts_with(tokens.as_slice())
+        if serve_q4_u64_ge_1170_ir(prompt.len() as u64, 2) {
+            let mut slot_id = 0usize;
+            while sticky_respell_pair_in_bounds_1170_ir(
+                slot_id as u64,
+                self.slots.len() as u64,
+                0,
+                1,
+            ) {
+                if let StickySlotState::IdleCached { tokens, .. } = &self.slots[slot_id] {
+                    if sticky_slot_strict_reuse_valid_1170_ir(
+                        tokens.len() as u64,
+                        prompt.len() as u64,
+                    ) && prompt.starts_with(tokens.as_slice())
                         && allow_live(slot_id, prompt.len(), tokens.len())
                     {
                         return true;
                     }
                 }
+                slot_id += 1;
             }
         }
         let Some(dec) = dec else {
@@ -814,12 +887,15 @@ impl StickySlotTable {
         allow_live: impl Fn(usize, usize, usize) -> bool,
     ) -> Option<(SlotAcquisition, Option<EvictedSlot>, Option<Vec<u32>>)> {
         // Phase 1: Exact-ID eligible strict-prefix scan (deterministic first-slot tie-break).
-        if prompt.len() > 1 {
+        if serve_q4_u64_ge_1170_ir(prompt.len() as u64, 2) {
             let mut best_exact: Option<(usize, usize)> = None;
-            for (id, st) in self.slots.iter().enumerate() {
-                if let StickySlotState::IdleCached { tokens, .. } = st {
+            let mut id = 0usize;
+            while sticky_respell_pair_in_bounds_1170_ir(id as u64, self.slots.len() as u64, 0, 1) {
+                if let StickySlotState::IdleCached { tokens, .. } = &self.slots[id] {
                     let n = tokens.len();
-                    if n > 0 && n < prompt.len() && prompt[..n] == tokens[..] {
+                    if sticky_slot_strict_reuse_valid_1170_ir(n as u64, prompt.len() as u64)
+                        && prompt[..n] == tokens[..]
+                    {
                         let eligible = allow_live(id, prompt.len(), n);
                         let (has_best, best_len) = match best_exact {
                             Some((_, bn)) => (true, bn as u64),
@@ -832,6 +908,7 @@ impl StickySlotTable {
                         }
                     }
                 }
+                id += 1;
             }
             if let Some((slot_id, reuse_len)) = best_exact {
                 self.slots[slot_id] = StickySlotState::Active;
@@ -846,13 +923,20 @@ impl StickySlotTable {
         // Phase 2: BPE respelling eligible strict-prefix scan (only when no eligible exact-ID hit).
         if let Some(dec) = dec {
             let mut best_respell: Option<(usize, usize, usize)> = None; // (slot_id, held_len, prompt_end)
-            for (id, st) in self.slots.iter().enumerate() {
-                if let StickySlotState::IdleCached { tokens, .. } = st {
-                    if tokens.is_empty() {
+            let mut id = 0usize;
+            while sticky_respell_pair_in_bounds_1170_ir(id as u64, self.slots.len() as u64, 0, 1) {
+                if let StickySlotState::IdleCached { tokens, .. } = &self.slots[id] {
+                    if !serve_q4_len_non_zero_1170_ir(tokens.len() as u64) {
+                        id += 1;
                         continue;
                     }
                     let m = reconcile_respelled_prefix(tokens, prompt, dec);
-                    if m.held_end == tokens.len() && m.prompt_end < prompt.len() {
+                    if serve_q4_u64_eq_1170_ir(m.held_end as u64, tokens.len() as u64)
+                        && sticky_slot_strict_reuse_valid_1170_ir(
+                            m.prompt_end as u64,
+                            prompt.len() as u64,
+                        )
+                    {
                         let eff_len = tokens.len() + (prompt.len() - m.prompt_end);
                         let eligible = allow_live(id, eff_len, tokens.len());
                         let (has_best, best_len) = match best_respell {
@@ -869,6 +953,7 @@ impl StickySlotTable {
                         }
                     }
                 }
+                id += 1;
             }
             if let Some((slot_id, reuse_len, prompt_end)) = best_respell {
                 let eff = match &self.slots[slot_id] {
@@ -972,17 +1057,18 @@ impl StickySlotTable {
         prompt: &[u32],
     ) -> Option<(SlotAcquisition, Option<EvictedSlot>)> {
         let mut best_hit: Option<(usize, usize)> = None;
-        for (id, st) in self.slots.iter().enumerate() {
-            if let StickySlotState::IdleCached { tokens, .. } = st {
+        let mut id = 0usize;
+        while sticky_respell_pair_in_bounds_1170_ir(id as u64, self.slots.len() as u64, 0, 1) {
+            if let StickySlotState::IdleCached { tokens, .. } = &self.slots[id] {
                 let n = tokens.len();
-                if n > 0
-                    && n < prompt.len()
+                if sticky_slot_strict_reuse_valid_1170_ir(n as u64, prompt.len() as u64)
                     && prompt[..n] == tokens[..]
                     && best_hit.is_none_or(|(_, best_n)| n > best_n)
                 {
                     best_hit = Some((id, n));
                 }
             }
+            id += 1;
         }
 
         if let Some((slot_id, reuse_len)) = best_hit {
@@ -1120,15 +1206,17 @@ impl StickySlotTable {
         dec: Option<&dyn TokenByteDecoder>,
         allow_ckpt: impl Fn(usize, usize, GdnRestQuantMode) -> bool,
     ) -> Option<(usize, &'a GdnPromptEndCheckpoint, Option<Vec<u32>>)> {
-        if prompt.len() <= 1 {
+        if !serve_q4_u64_ge_1170_ir(prompt.len() as u64, 2) {
             return None;
         }
         let max_strict = prompt.len() - 1;
         let mut best_exact: Option<(usize, usize)> = None;
-        for (id, st) in self.slots.iter().enumerate() {
-            if let StickySlotState::IdleCached { tokens, .. } = st {
+        let mut id = 0usize;
+        while sticky_respell_pair_in_bounds_1170_ir(id as u64, self.slots.len() as u64, 0, 1) {
+            if let StickySlotState::IdleCached { tokens, .. } = &self.slots[id] {
                 let lcp = Self::common_prefix_len(tokens, prompt).min(max_strict);
-                if lcp == 0 {
+                if !serve_q4_len_non_zero_1170_ir(lcp as u64) {
+                    id += 1;
                     continue;
                 }
                 if let Some(pos) = store.peek_longest_pos_for_slot_filtered(
@@ -1142,6 +1230,7 @@ impl StickySlotTable {
                     }
                 }
             }
+            id += 1;
         }
         if let Some((slot_id, target_pos)) = best_exact {
             let ckpt = store.get_for_slot(slot_id, prompt, target_pos)?;
@@ -1158,20 +1247,27 @@ impl StickySlotTable {
         // `tokens[..pos]` reconciles byte-identically (with 1:1 control tokens) to a strict
         // prefix `prompt[..prompt_end]` AND satisfies `allow_ckpt(eff_len, pos, mode)`.
         let mut best_respell: Option<(usize, usize, u64, usize)> = None; // (slot_id, pos, hash, prompt_end)
-        for (id, st) in self.slots.iter().enumerate() {
-            if let StickySlotState::IdleCached { tokens, .. } = st {
+        let mut rid = 0usize;
+        while sticky_respell_pair_in_bounds_1170_ir(rid as u64, self.slots.len() as u64, 0, 1) {
+            if let StickySlotState::IdleCached { tokens, .. } = &self.slots[rid] {
                 let m = reconcile_respelled_prefix(tokens, prompt, dec);
-                if m.held_end == 0 {
+                if !serve_q4_len_non_zero_1170_ir(m.held_end as u64) {
+                    rid += 1;
                     continue;
                 }
                 if let Some(pos) = store.peek_longest_pos_for_slot_by_held_filtered(
-                    id,
+                    rid,
                     tokens,
                     m.held_end,
                     |ckpt_pos, ckpt_mode| {
                         let held_prefix = &tokens[..ckpt_pos];
                         let m_pos = reconcile_respelled_prefix(held_prefix, prompt, dec);
-                        if m_pos.held_end == ckpt_pos && m_pos.prompt_end < prompt.len() {
+                        if serve_q4_u64_eq_1170_ir(m_pos.held_end as u64, ckpt_pos as u64)
+                            && sticky_slot_strict_reuse_valid_1170_ir(
+                                m_pos.prompt_end as u64,
+                                prompt.len() as u64,
+                            )
+                        {
                             let eff_len = ckpt_pos + (prompt.len() - m_pos.prompt_end);
                             allow_ckpt(eff_len, ckpt_pos, ckpt_mode)
                         } else {
@@ -1180,16 +1276,23 @@ impl StickySlotTable {
                     },
                 ) {
                     if best_respell.is_some_and(|(_, best_pos, _, _)| pos <= best_pos) {
+                        rid += 1;
                         continue;
                     }
                     let held_prefix = &tokens[..pos];
                     let m_pos = reconcile_respelled_prefix(held_prefix, prompt, dec);
-                    if m_pos.held_end == pos && m_pos.prompt_end < prompt.len() {
+                    if serve_q4_u64_eq_1170_ir(m_pos.held_end as u64, pos as u64)
+                        && sticky_slot_strict_reuse_valid_1170_ir(
+                            m_pos.prompt_end as u64,
+                            prompt.len() as u64,
+                        )
+                    {
                         best_respell =
-                            Some((id, pos, prefix_token_hash(held_prefix), m_pos.prompt_end));
+                            Some((rid, pos, prefix_token_hash(held_prefix), m_pos.prompt_end));
                     }
                 }
             }
+            rid += 1;
         }
         let (slot_id, target_pos, hash, prompt_end) = best_respell?;
         let eff = match &self.slots[slot_id] {
@@ -1525,34 +1628,56 @@ impl StickySlotTable {
         allow_live: impl Fn(usize, usize, usize) -> bool,
     ) -> usize {
         let mut best = 0usize;
-        if prompt.len() > 1 {
-            for (slot_id, st) in self.slots.iter().enumerate() {
-                if let StickySlotState::IdleCached { tokens, .. } = st {
+        if serve_q4_u64_ge_1170_ir(prompt.len() as u64, 2) {
+            let mut slot_id = 0usize;
+            while sticky_respell_pair_in_bounds_1170_ir(
+                slot_id as u64,
+                self.slots.len() as u64,
+                0,
+                1,
+            ) {
+                if let StickySlotState::IdleCached { tokens, .. } = &self.slots[slot_id] {
                     let n = tokens.len();
-                    if n > best
-                        && n < prompt.len()
+                    if sticky_slot_strict_reuse_valid_1170_ir(n as u64, prompt.len() as u64)
+                        && n > best
                         && prompt.starts_with(tokens.as_slice())
                         && allow_live(slot_id, prompt.len(), n)
                     {
                         best = n;
                     }
                 }
+                slot_id += 1;
             }
         }
         if let Some(dec) = dec {
-            for (slot_id, st) in self.slots.iter().enumerate() {
-                if let StickySlotState::IdleCached { tokens, .. } = st {
-                    if tokens.is_empty() {
+            let mut slot_id = 0usize;
+            while sticky_respell_pair_in_bounds_1170_ir(
+                slot_id as u64,
+                self.slots.len() as u64,
+                0,
+                1,
+            ) {
+                if let StickySlotState::IdleCached { tokens, .. } = &self.slots[slot_id] {
+                    if !serve_q4_len_non_zero_1170_ir(tokens.len() as u64) {
+                        slot_id += 1;
                         continue;
                     }
                     let m = reconcile_respelled_prefix(tokens, prompt, dec);
-                    if m.held_end == tokens.len() && m.prompt_end < prompt.len() {
+                    if serve_q4_u64_eq_1170_ir(m.held_end as u64, tokens.len() as u64)
+                        && sticky_slot_strict_reuse_valid_1170_ir(
+                            m.prompt_end as u64,
+                            prompt.len() as u64,
+                        )
+                    {
                         let eff_len = tokens.len() + (prompt.len() - m.prompt_end);
-                        if tokens.len() > best && allow_live(slot_id, eff_len, tokens.len()) {
+                        if !serve_q4_u64_ge_1170_ir(best as u64, tokens.len() as u64)
+                            && allow_live(slot_id, eff_len, tokens.len())
+                        {
                             best = tokens.len();
                         }
                     }
                 }
+                slot_id += 1;
             }
         }
         best
@@ -1600,13 +1725,15 @@ impl StickySlotTable {
     /// debug and release builds while preserving exact token-by-token semantics.
     #[inline]
     pub fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
-        const CHUNK: usize = 64;
+        const CHUNK: usize = STICKY_SLOT_HASH_CHUNK_SSOT;
         let n = a.len().min(b.len());
         let mut i = 0usize;
-        while i + CHUNK <= n && a[i..i + CHUNK] == b[i..i + CHUNK] {
+        while sticky_slot_budget_can_fit_1170_ir(i as u64, CHUNK as u64, n as u64)
+            && a[i..i + CHUNK] == b[i..i + CHUNK]
+        {
             i += CHUNK;
         }
-        while i < n && a[i] == b[i] {
+        while sticky_respell_pair_in_bounds_1170_ir(i as u64, n as u64, 0, 1) && a[i] == b[i] {
             i += 1;
         }
         i
@@ -2433,11 +2560,11 @@ mod tests {
 
 /// Default safe Host-RAM parking budget (`4 GiB`) when `--prompt-park-gib` /
 /// `LEANSONIC_PROMPT_PARK_GIB` is not explicitly specified.
-pub const DEFAULT_PROMPT_PARK_GIB: usize = 4;
+pub const DEFAULT_PROMPT_PARK_GIB: usize = DEFAULT_PROMPT_PARK_GIB_SSOT;
 
 /// Minimum context length (`2048` tokens) before PCIe D2H/H2D parking is considered;
 /// short prompts (including `max_tokens=1` compaction warmups) are automatically bypassed.
-pub const PROMPT_PARK_MIN_TOKENS: usize = 2048;
+pub const PROMPT_PARK_MIN_TOKENS: usize = PROMPT_PARK_MIN_TOKENS_SSOT;
 
 /// Deterministic 64-bit FNV-1a prefix hash over token IDs (paired with exact token comparison
 /// on lookup so hash collisions can never cause false prefix restores).
@@ -2500,15 +2627,15 @@ pub fn qwen4_park_kv_lower_bound_bytes(
 }
 
 /// Fixed `Q4KVPK01` header length in bytes (`magic: 8`, `pos: 8`, `kv_mode: 4`, `qsa_layers: 4`).
-pub const Q4KVPK01_HEADER_BYTES: usize = 24;
+pub const Q4KVPK01_HEADER_BYTES: usize = Q4KVPK01_HEADER_BYTES_SSOT;
 
 /// Fixed `Q4RECP01` header/framing bytes when `df2_ring_blob` is empty
 /// (`magic: 8` + `ssm_len: 8` + `conv_len: 8` + `extra_len: 8`).
-pub const Q4RECP01_HEADER_BYTES_NO_RING: usize = 32;
+pub const Q4RECP01_HEADER_BYTES_NO_RING: usize = Q4RECP01_HEADER_BYTES_NO_RING_SSOT;
 
 /// Fixed `Q4RECP01` header/framing bytes when `df2_ring_blob` is non-empty
 /// (`Q4RECP01_HEADER_BYTES_NO_RING` + `df2_ring_len: 8`).
-pub const Q4RECP01_HEADER_BYTES_WITH_RING: usize = 40;
+pub const Q4RECP01_HEADER_BYTES_WITH_RING: usize = Q4RECP01_HEADER_BYTES_WITH_RING_SSOT;
 
 /// Exact serialized byte length of a `Q4KVPK01` host park buffer (`#736`).
 ///
@@ -2767,9 +2894,9 @@ pub fn resolve_prompt_park_budget_bytes(cli_gib: Option<usize>) -> usize {
 /// Minimum, maximum, and default disk parking budget in GiB matching Lean 4
 /// `ConfigSchema.lean` (`memory.prompt_park_disk_gib`, `domain := .natRange 0 1024`,
 /// `defaultVal := .vNat 32`; `#864`).
-pub const PROMPT_PARK_DISK_GIB_MIN: usize = 0;
-pub const PROMPT_PARK_DISK_GIB_MAX: usize = 1024;
-pub const PROMPT_PARK_DISK_GIB_DEFAULT: usize = 32;
+pub const PROMPT_PARK_DISK_GIB_MIN: usize = PROMPT_PARK_DISK_GIB_MIN_SSOT;
+pub const PROMPT_PARK_DISK_GIB_MAX: usize = PROMPT_PARK_DISK_GIB_MAX_SSOT;
+pub const PROMPT_PARK_DISK_GIB_DEFAULT: usize = PROMPT_PARK_DISK_GIB_DEFAULT_SSOT;
 
 /// Fail-closed parser for `--prompt-park-disk-gib` / `LEANSONIC_PROMPT_PARK_DISK_GIB`
 /// matching Lean 4 `ConfigSchema.lean` (`0..=1024` GiB; `#864`).
@@ -3070,7 +3197,7 @@ impl ParkedPromptSnapshot {
 
 /// Hard upper cap (`2 GiB`) on a single recycled pageable `kv_bytes` buffer held in
 /// [`PromptParkPool`] for alternating-conversation reuse (`#812`).
-pub const PROMPT_PARK_MAX_SPARE_KV_BYTES: usize = 2 * 1024 * 1024 * 1024;
+pub const PROMPT_PARK_MAX_SPARE_KV_BYTES: usize = PROMPT_PARK_MAX_SPARE_KV_BYTES_SSOT;
 
 /// One LRU-tracked entry in `PromptParkPool`.
 #[derive(Debug, Clone)]
@@ -3402,7 +3529,9 @@ impl PromptParkPool {
         gdn_exact_fp32: bool,
     ) -> bool {
         let entry_bytes = snapshot.resident_bytes();
-        if entry_bytes == 0 || entry_bytes > self.budget_bytes {
+        if !serve_q4_len_non_zero_1170_ir(entry_bytes as u64)
+            || !sticky_slot_budget_can_fit_1170_ir(0, entry_bytes as u64, self.budget_bytes as u64)
+        {
             return false;
         }
         let mut destroyed_bytes: usize = 0;
@@ -3425,18 +3554,21 @@ impl PromptParkPool {
         let (_, sup_destroyed) = self.drop_superseded(&key, &tokens, checkpoints);
         destroyed_bytes = destroyed_bytes.saturating_add(sup_destroyed);
         // Issue #812: Always drop any spare buffer BEFORE evicting a valid entry.
-        if self
-            .used_bytes
-            .saturating_add(entry_bytes)
-            .saturating_add(self.spare_kv_bytes())
-            > self.budget_bytes
-        {
+        if !sticky_slot_budget_can_fit_1170_ir(
+            self.used_bytes.saturating_add(entry_bytes) as u64,
+            self.spare_kv_bytes() as u64,
+            self.budget_bytes as u64,
+        ) {
             if let Some(b) = self.spare_kv_buf.take() {
                 destroyed_bytes = destroyed_bytes.saturating_add(b.capacity());
                 drop(b);
             }
         }
-        while self.used_bytes.saturating_add(entry_bytes) > self.budget_bytes {
+        while !sticky_slot_budget_can_fit_1170_ir(
+            self.used_bytes as u64,
+            entry_bytes as u64,
+            self.budget_bytes as u64,
+        ) {
             let Some((lru_idx, _)) = self
                 .entries
                 .iter()
@@ -3617,38 +3749,51 @@ impl PromptParkPool {
         let loop_ok =
             |e: &ParkedPromptEntry| expected_loop_passes.is_none_or(|lp| e.key.loop_passes == lp);
         let mut best_exact: Option<(usize, usize)> = None;
-        for (idx, e) in self.entries.iter().enumerate() {
+        let mut idx = 0usize;
+        while sticky_respell_pair_in_bounds_1170_ir(idx as u64, self.entries.len() as u64, 0, 1) {
+            let e = &self.entries[idx];
             let n = e.tokens.len();
             if e.key.model_sha == model_sha
                 && e.key.quant_mode == quant_mode
                 && loop_ok(e)
-                && n > 0
-                && n < prompt.len()
+                && sticky_slot_strict_reuse_valid_1170_ir(n as u64, prompt.len() as u64)
                 && prompt[..n] == e.tokens[..]
                 && best_exact.is_none_or(|(_, best_n)| n > best_n)
             {
                 best_exact = Some((idx, n));
             }
+            idx += 1;
         }
         let selected: Option<(usize, Option<usize>)> = if let Some((idx, _)) = best_exact {
             Some((idx, None))
         } else if let Some(dec) = dec {
             let mut best_respell: Option<(usize, usize, usize)> = None;
-            for (idx, e) in self.entries.iter().enumerate() {
+            let mut ridx = 0usize;
+            while sticky_respell_pair_in_bounds_1170_ir(
+                ridx as u64,
+                self.entries.len() as u64,
+                0,
+                1,
+            ) {
+                let e = &self.entries[ridx];
                 let n = e.tokens.len();
                 if e.key.model_sha == model_sha
                     && e.key.quant_mode == quant_mode
                     && loop_ok(e)
-                    && n > 0
+                    && serve_q4_len_non_zero_1170_ir(n as u64)
                 {
                     let m = reconcile_respelled_prefix(&e.tokens, prompt, dec);
-                    if m.held_end == n
-                        && m.prompt_end < prompt.len()
+                    if serve_q4_u64_eq_1170_ir(m.held_end as u64, n as u64)
+                        && sticky_slot_strict_reuse_valid_1170_ir(
+                            m.prompt_end as u64,
+                            prompt.len() as u64,
+                        )
                         && best_respell.is_none_or(|(_, best_n, _)| n > best_n)
                     {
-                        best_respell = Some((idx, n, m.prompt_end));
+                        best_respell = Some((ridx, n, m.prompt_end));
                     }
                 }
+                ridx += 1;
             }
             best_respell.map(|(idx, _, prompt_end)| (idx, Some(prompt_end)))
         } else {
@@ -3717,16 +3862,23 @@ impl PromptParkPool {
             let mut best_fb: Option<(usize, usize)> = None;
             let mut fb_rejects: u64 = 0;
             let mut saw_other_exact = false;
-            for (cand_idx, e) in self.entries.iter().enumerate() {
-                if cand_idx == idx {
+            let mut cand_idx = 0usize;
+            while sticky_respell_pair_in_bounds_1170_ir(
+                cand_idx as u64,
+                self.entries.len() as u64,
+                0,
+                1,
+            ) {
+                if serve_q4_u64_eq_1170_ir(cand_idx as u64, idx as u64) {
+                    cand_idx += 1;
                     continue;
                 }
+                let e = &self.entries[cand_idx];
                 let n = e.tokens.len();
                 if e.key.model_sha == model_sha
                     && e.key.quant_mode == quant_mode
                     && loop_ok(e)
-                    && n > 0
-                    && n < prompt.len()
+                    && sticky_slot_strict_reuse_valid_1170_ir(n as u64, prompt.len() as u64)
                     && prompt[..n] == e.tokens[..]
                 {
                     saw_other_exact = true;
@@ -3738,6 +3890,7 @@ impl PromptParkPool {
                         fb_rejects = fb_rejects.saturating_add(1);
                     }
                 }
+                cand_idx += 1;
             }
             if let Some((fb_idx, _)) = best_fb {
                 return RamSelectOutcome1132 {
