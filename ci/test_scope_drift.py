@@ -453,6 +453,377 @@ def test_cuda_audit_targets_ssot_wired_1122() -> None:
     assert "tools/audit_ptx_lean.py --self-test" in local_gate, "tools/check_all_gates.sh must run audit_ptx_lean.py --self-test"
 
 
+def _make_mr_1199_repo(
+    root: Path,
+    *,
+    emit_lean: str | None = None,
+    policy_rs: str | None = None,
+    sample_cuh: str | None = None,
+) -> Path:
+    """Create a minimal synthetic Lean + Rust + CUDA fixture for #1199 MR-1..MR-7."""
+    (root / "spec" / "LeanSonic" / "Generated").mkdir(parents=True, exist_ok=True)
+    (root / "src").mkdir(parents=True, exist_ok=True)
+    (root / "kernels").mkdir(parents=True, exist_ok=True)
+    (root / "spec" / "LeanSonic" / "Emit.lean").write_text(
+        emit_lean
+        if emit_lean is not None
+        else (
+            "def FOO_LIMIT_SSOT : Nat := 64\n"
+            "theorem foo_limit_ok : FOO_LIMIT_SSOT = 64 := rfl\n"
+            "namespace SharedQ6\n"
+            "theorem store : True := trivial\n"
+            "end SharedQ6\n"
+        ),
+        encoding="utf-8",
+    )
+    (root / "spec" / "LeanSonic" / "Generated" / "VramModel.lean").write_text(
+        'def extractedRustBindings : List (String × String × String) :=\n'
+        '  [ ("src/policy.rs", "Policy", "admit") ]\n'
+        "abbrev admit := 0\n",
+        encoding="utf-8",
+    )
+    (root / "src" / "generated_spec.rs").write_text(
+        "// AUTO-GENERATED from LeanSonic\npub const FOO_LIMIT_SSOT: usize = 64;\n",
+        encoding="utf-8",
+    )
+    (root / "src" / "policy.rs").write_text(
+        policy_rs
+        if policy_rs is not None
+        else (
+            "pub const MAX_LAYERS: usize = crate::generated_spec::FOO_LIMIT_SSOT;\n"
+            "pub struct Policy;\n"
+            "impl Policy {\n"
+            "    pub fn admit(&self, x: usize) -> bool { if x > 0 { true } else { false } }\n"
+            "}\n"
+            "pub fn guarded_check(x: usize) -> bool {\n"
+            "    if x <= crate::generated_spec::FOO_LIMIT_SSOT { true } else { false }\n"
+            "}\n"
+            "pub fn plain_fn(x: usize) -> usize { if x > 3 { x } else { 0 } }\n"
+            "/// Verified by `Emit.lean::foo_limit_ok`\n"
+            "pub fn cited_fn(x: usize) -> usize { if x > 1 { x } else { 1 } }\n"
+        ),
+        encoding="utf-8",
+    )
+    (root / "kernels" / "sample.cuh").write_text(
+        sample_cuh
+        if sample_cuh is not None
+        else (
+            "// Plain buffer store check\n"
+            "__global__ void plain_k(int n) {\n"
+            "    for (int i = 0; i < n; ++i) { if (i > 0) {} }\n"
+            "}\n"
+            "#define K_LIM FOO_LIMIT_SSOT\n"
+        ),
+        encoding="utf-8",
+    )
+    cfg = root / "lean_coverage.toml"
+    cfg.write_text(
+        '[coverage]\n'
+        'spec_dir = "spec"\n'
+        'critical_globs = ["src/generated_*.rs", "src/policy.rs", "kernels/sample.cuh"]\n'
+        'generated_globs = ["src/generated_*.rs"]\n'
+        'exclude_globs = ["target/**"]\n',
+        encoding="utf-8",
+    )
+    return cfg
+
+
+def _run_measure_with(measure_script: Path, repo: Path, cfg: Path) -> dict:
+    proc = subprocess.run(
+        [sys.executable, str(measure_script), str(repo), "--config", str(cfg), "--json"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"measure failed: {proc.stderr or proc.stdout}"
+    return json.loads(proc.stdout)
+
+
+def _metric_snapshot(rep: dict) -> dict:
+    return {
+        "overall": rep["overall"],
+        "critical_domain": rep["critical_domain"],
+    }
+
+
+def _counts_only_snapshot(snap: dict) -> dict:
+    """Strip physical LOC fields (`loc_total`, `*_loc_pct`) so MR-3 checks semantic counts
+    across line-wrapping/reformatting while preserving strict invariance of all counts."""
+    out: dict = {}
+    for scope in ("overall", "critical_domain"):
+        fn = {k: v for k, v in snap[scope]["functions"].items() if "loc" not in k}
+        out[scope] = {
+            "constants": snap[scope]["constants"],
+            "functions": fn,
+            "decisions": snap[scope]["decisions"],
+        }
+    return out
+
+
+def _evaluate_mr_1199_suite(measure_script: Path) -> dict[str, bool]:
+    """Run all 7 metamorphic relations (#1199 MR-1..MR-7) against `measure_script`."""
+    results: dict[str, bool] = {}
+
+    # Baseline R0
+    with tempfile.TemporaryDirectory() as td0:
+        cfg0 = _make_mr_1199_repo(Path(td0))
+        r0 = _metric_snapshot(_run_measure_with(measure_script, Path(td0), cfg0))
+
+    # MR-1: Comment add/paraphrase including generic prose homonyms (`store`, `FOO_LIMIT_SSOT`)
+    with tempfile.TemporaryDirectory() as td1:
+        cfg1 = _make_mr_1199_repo(
+            Path(td1),
+            emit_lean=(
+                "-- comment mentioning store and foo_limit_ok\n"
+                "def FOO_LIMIT_SSOT : Nat := 64\n"
+                "theorem foo_limit_ok : FOO_LIMIT_SSOT = 64 := rfl\n"
+                "namespace SharedQ6\n"
+                "/- nested /- comment -/ store -/\n"
+                "theorem store : True := trivial\n"
+                "end SharedQ6\n"
+            ),
+            policy_rs=(
+                "// Paraphrase: MAX_LAYERS mirrors FOO_LIMIT_SSOT limit semantics\n"
+                "pub const MAX_LAYERS: usize = crate::generated_spec::FOO_LIMIT_SSOT;\n"
+                "pub struct Policy;\n"
+                "impl Policy {\n"
+                "    /// Documentation about admit and store\n"
+                "    pub fn admit(&self, x: usize) -> bool { if x > 0 { true } else { false } }\n"
+                "}\n"
+                "/* /* nested */ comment citing store word in prose */\n"
+                "pub fn guarded_check(x: usize) -> bool {\n"
+                "    if x <= crate::generated_spec::FOO_LIMIT_SSOT { true } else { false }\n"
+                "}\n"
+                "// General store path without explicit directive\n"
+                "pub fn plain_fn(x: usize) -> usize { let _s = r#\"FOO_LIMIT_SSOT\"#; if x > 3 { x } else { 0 } }\n"
+                "/// Verified by `Emit.lean::foo_limit_ok`\n"
+                "pub fn cited_fn(x: usize) -> usize { if x > 1 { x } else { 1 } }\n"
+            ),
+            sample_cuh=(
+                "// Buffer store width aligned check in plain prose\n"
+                "/* store FOO_LIMIT_SSOT */\n"
+                "__global__ void plain_k(int n) {\n"
+                "    for (int i = 0; i < n; ++i) { if (i > 0) {} }\n"
+                "}\n"
+                "#define K_LIM FOO_LIMIT_SSOT\n"
+            ),
+        )
+        r1 = _metric_snapshot(_run_measure_with(measure_script, Path(td1), cfg1))
+        results["MR-1"] = r1 == r0
+
+    # MR-2: Consistent theorem rename (`foo_limit_ok` -> `foo_limit_v2`) in both Lean and citation
+    with tempfile.TemporaryDirectory() as td2:
+        cfg2 = _make_mr_1199_repo(
+            Path(td2),
+            emit_lean=(
+                "def FOO_LIMIT_SSOT : Nat := 64\n"
+                "theorem foo_limit_v2 : FOO_LIMIT_SSOT = 64 := rfl\n"
+                "namespace SharedQ6\n"
+                "theorem store : True := trivial\n"
+                "end SharedQ6\n"
+            ),
+            policy_rs=(
+                "pub const MAX_LAYERS: usize = crate::generated_spec::FOO_LIMIT_SSOT;\n"
+                "pub struct Policy;\n"
+                "impl Policy {\n"
+                "    pub fn admit(&self, x: usize) -> bool { if x > 0 { true } else { false } }\n"
+                "}\n"
+                "pub fn guarded_check(x: usize) -> bool {\n"
+                "    if x <= crate::generated_spec::FOO_LIMIT_SSOT { true } else { false }\n"
+                "}\n"
+                "pub fn plain_fn(x: usize) -> usize { if x > 3 { x } else { 0 } }\n"
+                "/// Verified by `Emit.lean::foo_limit_v2`\n"
+                "pub fn cited_fn(x: usize) -> usize { if x > 1 { x } else { 1 } }\n"
+            ),
+        )
+        r2 = _metric_snapshot(_run_measure_with(measure_script, Path(td2), cfg2))
+        results["MR-2"] = r2 == r0
+
+    # MR-3: Declaration reorder and whitespace/formatting changes
+    with tempfile.TemporaryDirectory() as td3:
+        cfg3 = _make_mr_1199_repo(
+            Path(td3),
+            emit_lean=(
+                "namespace SharedQ6\n"
+                "theorem store : True := trivial\n"
+                "end SharedQ6\n\n"
+                "theorem foo_limit_ok : FOO_LIMIT_SSOT = 64 := rfl\n"
+                "def FOO_LIMIT_SSOT : Nat := 64\n"
+            ),
+            policy_rs=(
+                "/// Verified by `Emit.lean::foo_limit_ok`\n"
+                "pub fn cited_fn(x: usize) -> usize {\n    if x > 1 { x } else { 1 }\n}\n\n"
+                "pub fn plain_fn(x: usize) -> usize {\n    if x > 3 { x } else { 0 }\n}\n\n"
+                "pub fn guarded_check(x: usize) -> bool {\n"
+                "    if x <= crate::generated_spec::FOO_LIMIT_SSOT {\n        true\n    } else {\n        false\n    }\n}\n\n"
+                "pub struct Policy;\n"
+                "impl Policy {\n"
+                "    pub fn admit(&self, x: usize) -> bool {\n        if x > 0 { true } else { false }\n    }\n}\n\n"
+                "pub const MAX_LAYERS: usize = crate::generated_spec::FOO_LIMIT_SSOT;\n"
+            ),
+            sample_cuh=(
+                "#define K_LIM FOO_LIMIT_SSOT\n\n"
+                "// Plain buffer store check\n"
+                "__global__ void plain_k(int n) {\n"
+                "    for (int i = 0; i < n; ++i) {\n        if (i > 0) {}\n    }\n}\n"
+            ),
+        )
+        r3 = _metric_snapshot(_run_measure_with(measure_script, Path(td3), cfg3))
+        results["MR-3"] = _counts_only_snapshot(r3) == _counts_only_snapshot(r0)
+
+    # MR-4: Add unrelated theorem & function (existing verified counts MUST be unchanged)
+    with tempfile.TemporaryDirectory() as td4:
+        cfg4 = _make_mr_1199_repo(
+            Path(td4),
+            emit_lean=(
+                "def FOO_LIMIT_SSOT : Nat := 64\n"
+                "theorem foo_limit_ok : FOO_LIMIT_SSOT = 64 := rfl\n"
+                "theorem unrelated_extra_ok : True := trivial\n"
+                "theorem buffer : True := trivial\n"
+                "namespace SharedQ6\n"
+                "theorem store : True := trivial\n"
+                "end SharedQ6\n"
+            ),
+            policy_rs=(
+                "pub const MAX_LAYERS: usize = crate::generated_spec::FOO_LIMIT_SSOT;\n"
+                "pub struct Policy;\n"
+                "impl Policy {\n"
+                "    pub fn admit(&self, x: usize) -> bool { if x > 0 { true } else { false } }\n"
+                "}\n"
+                "pub fn guarded_check(x: usize) -> bool {\n"
+                "    if x <= crate::generated_spec::FOO_LIMIT_SSOT { true } else { false }\n"
+                "}\n"
+                "pub fn plain_fn(x: usize) -> usize { if x > 3 { x } else { 0 } }\n"
+                "pub fn unrelated_fn(x: usize) -> usize { if x > 9 { x } else { 0 } }\n"
+                "/// Verified by `Emit.lean::foo_limit_ok`\n"
+                "pub fn cited_fn(x: usize) -> usize { if x > 1 { x } else { 1 } }\n"
+            ),
+        )
+        r4 = _metric_snapshot(_run_measure_with(measure_script, Path(td4), cfg4))
+        ov0, ov4 = r0["overall"], r4["overall"]
+        results["MR-4"] = (
+            ov4["constants"] == ov0["constants"]
+            and ov4["functions"]["l1_generated_or_extracted"] == ov0["functions"]["l1_generated_or_extracted"]
+            and ov4["functions"]["l2_ssot_wired"] == ov0["functions"]["l2_ssot_wired"]
+            and ov4["functions"]["l3_theorem_anchored"] == ov0["functions"]["l3_theorem_anchored"]
+            and ov4["functions"]["total"] == ov0["functions"]["total"] + 1
+            and ov4["functions"]["unverified"] == ov0["functions"]["unverified"] + 1
+            and ov4["decisions"]["lean_guarded"] == ov0["decisions"]["lean_guarded"]
+            and ov4["decisions"]["theorem_anchored"] == ov0["decisions"]["theorem_anchored"]
+            and ov4["decisions"]["total"] == ov0["decisions"]["total"] + 1
+            and ov4["decisions"]["unverified"] == ov0["decisions"]["unverified"] + 1
+        )
+
+    # MR-5: Remove 1 guard -> verified drops by exact 1 branch, zero bleed
+    with tempfile.TemporaryDirectory() as td5:
+        cfg5 = _make_mr_1199_repo(
+            Path(td5),
+            policy_rs=(
+                "pub const MAX_LAYERS: usize = crate::generated_spec::FOO_LIMIT_SSOT;\n"
+                "pub struct Policy;\n"
+                "impl Policy {\n"
+                "    pub fn admit(&self, x: usize) -> bool { if x > 0 { true } else { false } }\n"
+                "}\n"
+                "pub fn guarded_check(x: usize) -> bool {\n"
+                "    if x <= 64 { true } else { false }\n"
+                "}\n"
+                "pub fn plain_fn(x: usize) -> usize { if x > 3 { x } else { 0 } }\n"
+                "/// Verified by `Emit.lean::foo_limit_ok`\n"
+                "pub fn cited_fn(x: usize) -> usize { if x > 1 { x } else { 1 } }\n"
+            ),
+        )
+        r5 = _metric_snapshot(_run_measure_with(measure_script, Path(td5), cfg5))
+        ov0, ov5 = r0["overall"], r5["overall"]
+        results["MR-5"] = (
+            ov5["constants"] == ov0["constants"]
+            and ov5["decisions"]["lean_guarded"] == ov0["decisions"]["lean_guarded"] - 1
+            and ov5["decisions"]["theorem_anchored"] == ov0["decisions"]["theorem_anchored"]
+            and ov5["decisions"]["unverified"] == ov0["decisions"]["unverified"] + 1
+            and ov5["functions"]["l2_ssot_wired"] == ov0["functions"]["l2_ssot_wired"] - 1
+            and ov5["functions"]["unverified"] == ov0["functions"]["unverified"] + 1
+        )
+
+    # MR-6: Add 1 explicit theorem citation -> verified increases by exact target fn decisions
+    with tempfile.TemporaryDirectory() as td6:
+        cfg6 = _make_mr_1199_repo(
+            Path(td6),
+            sample_cuh=(
+                "// Verified by `SharedQ6.store`\n"
+                "__global__ void plain_k(int n) {\n"
+                "    for (int i = 0; i < n; ++i) { if (i > 0) {} }\n"
+                "}\n"
+                "#define K_LIM FOO_LIMIT_SSOT\n"
+            ),
+        )
+        r6 = _metric_snapshot(_run_measure_with(measure_script, Path(td6), cfg6))
+        ov0, ov6 = r0["overall"], r6["overall"]
+        results["MR-6"] = (
+            ov6["constants"] == ov0["constants"]
+            and ov6["functions"]["l1_generated_or_extracted"] == ov0["functions"]["l1_generated_or_extracted"]
+            and ov6["functions"]["l2_ssot_wired"] == ov0["functions"]["l2_ssot_wired"]
+            and ov6["functions"]["l3_theorem_anchored"] == ov0["functions"]["l3_theorem_anchored"] + 1
+            and ov6["decisions"]["lean_guarded"] == ov0["decisions"]["lean_guarded"]
+            and ov6["decisions"]["theorem_anchored"] == ov0["decisions"]["theorem_anchored"] + 2
+            and ov6["decisions"]["unverified"] == ov0["decisions"]["unverified"] - 2
+        )
+
+    # MR-7: Revert 1 constant from SSOT ref to literal -> constant SSOT drops by exact 1
+    with tempfile.TemporaryDirectory() as td7:
+        cfg7 = _make_mr_1199_repo(
+            Path(td7),
+            policy_rs=(
+                "pub const MAX_LAYERS: usize = 64; // FOO_LIMIT_SSOT\n"
+                "pub struct Policy;\n"
+                "impl Policy {\n"
+                "    pub fn admit(&self, x: usize) -> bool { if x > 0 { true } else { false } }\n"
+                "}\n"
+                "pub fn guarded_check(x: usize) -> bool {\n"
+                "    if x <= crate::generated_spec::FOO_LIMIT_SSOT { true } else { false }\n"
+                "}\n"
+                "pub fn plain_fn(x: usize) -> usize { if x > 3 { x } else { 0 } }\n"
+                "/// Verified by `Emit.lean::foo_limit_ok`\n"
+                "pub fn cited_fn(x: usize) -> usize { if x > 1 { x } else { 1 } }\n"
+            ),
+        )
+        r7 = _metric_snapshot(_run_measure_with(measure_script, Path(td7), cfg7))
+        ov0, ov7 = r0["overall"], r7["overall"]
+        results["MR-7"] = (
+            ov7["constants"]["ssot_referenced"] == ov0["constants"]["ssot_referenced"] - 1
+            and ov7["constants"]["unverified"] == ov0["constants"]["unverified"] + 1
+            and ov7["constants"]["ssot_generated"] == ov0["constants"]["ssot_generated"]
+            and ov7["functions"] == ov0["functions"]
+            and ov7["decisions"] == ov0["decisions"]
+        )
+
+    return results
+
+
+def test_metamorphic_relations_1199() -> None:
+    """Issue #1199: MR-1..MR-7 metamorphic audit on synthetic fixtures, 2-run determinism,
+    and planted-fault red control restoring generic prose-word matching (`store`)."""
+    run1 = _evaluate_mr_1199_suite(MEASURE)
+    run2 = _evaluate_mr_1199_suite(MEASURE)
+    assert run1 == run2, f"MR verdicts must be deterministic across 2 runs: {run1} != {run2}"
+    assert all(run1.values()), f"MR-1..MR-7 violation(s) on current measurer: {run1}"
+
+    # Planted-fault red control: copy `measure_lean_coverage.py` to a temp file and re-enable
+    # bare prose-word theorem matching; MR-1 MUST fail closed (turn RED).
+    orig_src = MEASURE.read_text(encoding="utf-8")
+    needle = "def find_verified_theorems_in_doc(doc: str, lean_index: LeanSpecIndex) -> list[str]:"
+    assert needle in orig_src, "expected find_verified_theorems_in_doc signature"
+    mutant_fn = (
+        needle
+        + "\n    hits = {t for t in re.findall(r'\\b[A-Za-z_][A-Za-z0-9_]{3,}\\b', doc) if t in lean_index.theorems}\n"
+        "    return sorted(hits)\n"
+        "def _unused_orig_find_verified_theorems_in_doc(doc: str, lean_index: LeanSpecIndex) -> list[str]:"
+    )
+    with tempfile.TemporaryDirectory() as td_mut:
+        mut_script = Path(td_mut) / "measure_lean_coverage_mut.py"
+        mut_script.write_text(orig_src.replace(needle, mutant_fn, 1), encoding="utf-8")
+        mut_res = _evaluate_mr_1199_suite(mut_script)
+        assert mut_res["MR-1"] is False, f"planted prose-matching mutant MUST fail MR-1: {mut_res}"
+
+
 def main() -> int:
     test_clean_and_equivalent_glob_pass()
     test_narrow_critical_globs_fails_ratchet()
@@ -464,7 +835,8 @@ def main() -> int:
     test_unused_ssot_binding_rejected_and_real_delegation_verified_1015()
     test_prose_word_not_mistaken_for_l3_theorem_1120()
     test_cuda_audit_targets_ssot_wired_1122()
-    print("[PASS] Scope-drift, qualified-L1, unused-binding, #1120 L3-doc & #1122 CUDA-audit-SSOT tests: 10/10 scenarios verified.")
+    test_metamorphic_relations_1199()
+    print("[PASS] Scope-drift, qualified-L1, unused-binding, #1120 L3-doc, #1122 CUDA-audit-SSOT & #1199 MR-1..MR-7 tests: 11/11 scenarios verified.")
     return 0
 
 
