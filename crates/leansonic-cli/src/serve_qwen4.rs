@@ -1380,7 +1380,7 @@ impl Q4SlotCacheManager {
             self.gdn_store.purge_slot(slot);
             gpu.reset_slot(slot)?;
             self.record_slot_anchor_on_acquire(slot, false, None);
-            if max_b_pf > 2048 && max_b_pf % 2048 == 0 {
+            if max_b_pf > 2048 && max_b_pf.is_multiple_of(2048) {
                 if let Some(c) = self.slot_live_split_1193_cold_max_b.get_mut(slot) {
                     *c = Some(max_b_pf as usize);
                 }
@@ -1717,7 +1717,7 @@ impl Q4SlotCacheManager {
 
         gpu.reset_slot(slot)?;
         self.record_slot_anchor_on_acquire(slot, false, None);
-        if max_b_pf > 2048 && max_b_pf % 2048 == 0 {
+        if max_b_pf > 2048 && max_b_pf.is_multiple_of(2048) {
             if let Some(c) = self.slot_live_split_1193_cold_max_b.get_mut(slot) {
                 *c = Some(max_b_pf as usize);
             }
@@ -1826,9 +1826,9 @@ impl Q4SlotCacheManager {
         let prov = if !hist.is_empty()
             && gpu.slot_pos(slot) == hist.len()
             && !gpu.slot_has_decode_tokens(slot)
-            && hist.len() % 2048 == 0
+            && hist.len().is_multiple_of(2048)
         {
-            cold_mb.filter(|&mb| mb == cur_mb && mb > 2048 && mb % 2048 == 0)
+            cold_mb.filter(|&mb| mb == cur_mb && mb > 2048 && mb.is_multiple_of(2048))
         } else {
             None
         };
