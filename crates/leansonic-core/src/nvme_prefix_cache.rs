@@ -19,9 +19,10 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::sha256::Sha256Incremental;
 use crate::sha256::{
     sha256_ascii_hex_with_backend, sha256_hex, sha256_hex_with_backend, Sha256Backend,
-    Sha256Incremental,
 };
 
 /// Default token block granularity (`B = 1024` tokens) for `O(L / B)` block-hash chain indexing.
@@ -1215,15 +1216,15 @@ fn evict_fadvise_dontneed(file: &fs::File, offset: u64, len: usize) {
 #[cfg(not(target_os = "linux"))]
 fn evict_fadvise_dontneed(_file: &fs::File, _offset: u64, _len: usize) {}
 
-/// Kernel-enforced non-blocking inode mutation watcher (`#1168`).
+/// Kernel-enforced non-blocking inode mutation watcher (`#1168`, `#1174`).
 ///
 /// Proves that ZERO VFS mutations (`write`, `pwrite`, `ftruncate`, `chmod`, `unlink`, `rename`)
 /// occurred on the pinned `.evict.bin` inode across the entire `#1163` verify-skip read window,
 /// completely independent of coarse filesystem `mtime`/`ctime` clock granularity (e.g. Linux
-/// `CLOCK_REALTIME_COARSE` 4 ms ticks). Fails closed (`arm` returns `None`) if the OS lacks a
-/// kernel watcher or watch resources are exhausted, causing `#1163` to fall back to `#1151`.
+/// `CLOCK_REALTIME_COARSE` 4 ms ticks). On targets other than Linux/macOS, `#1174` compiles a
+/// dedicated fail-closed fallback stub that never commits zero-write reuse.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct InodeMutationWatcher1168 {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     watch_fd: core::ffi::c_int,
 }
 
@@ -1398,10 +1399,27 @@ impl Drop for InodeMutationWatcher1168 {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-impl InodeMutationWatcher1168 {
-    fn is_unmodified(&self) -> bool {
-        false
+/// Fail-closed `#1168`/`#1174` fallback outcome used when kernel inode mutation watching is
+/// unavailable (non-Linux/macOS targets or exhausted OS watch resources). Always consults Lean 4
+/// SSOT `can_commit_same_key_skip_write_1163_ir(..., content_stable = false)` and routes to `#1151`.
+fn verify_skip_no_watcher_fallback_1174(elapsed_ms: f64) -> VerifySkipOutcome1163 {
+    let commit_ok = crate::generated_low_ir::can_commit_same_key_skip_write_1163_ir(
+        false, false, false, false, false, false, false,
+    );
+    debug_assert!(!commit_ok);
+    VerifySkipOutcome1163::ConcurrentSwap {
+        timings: StreamingEvictTimings {
+            d2h_read_ms: 0.0,
+            write_ms: 0.0,
+            sha_ms: 0.0,
+            join_wait_ms: 0.0,
+            sync_rename_ms: 0.0,
+            total_ms: elapsed_ms,
+            old_read_ms: elapsed_ms,
+            compare_ms: 0.0,
+            verify_skip_attempted: true,
+            verify_skip_hit: false,
+        },
     }
 }
 
@@ -1425,6 +1443,7 @@ pub struct StreamingEvictTimings {
 }
 
 /// Outcome of streaming full-byte verify-skip comparison against a pinned existing `.evict.bin` (`#1163`).
+#[allow(dead_code)]
 pub(crate) enum VerifySkipOutcome1163 {
     /// 100% full-byte match + header + footer SHA-256 + registered SHA-256 + strict EOF + unchanged inode.
     Matched { receipt: StreamingEvictReceipt },
@@ -2251,14 +2270,16 @@ impl StreamingDiskEvictor {
         }
     }
 
-    /// Issue `#1163`: Full-byte streaming comparison of an existing committed `.evict.bin`
-    /// (`session_id`) against a seekable incoming GPU byte stream (`read_chunk`) using ONLY
-    /// the existing `<= 32 MiB` `self.staging` buffer split into two disjoint `<= 16 MiB` halves.
+    /// Issue `#1163` / `#1168` / `#1174`: Full-byte streaming comparison of an existing committed
+    /// `.evict.bin` (`session_id`) against a seekable incoming GPU byte stream (`read_chunk`) using
+    /// ONLY the existing `<= 32 MiB` `self.staging` buffer split across `<= 8` lanes.
     ///
     /// Never trusts hash alone: validates file length, 24-byte header, EVERY payload byte,
     /// chunk-chained SHA-256 at exact original `self.staging_bytes` (`32 MiB`) boundaries
     /// against both the 64-byte footer and `expected_payload_sha256`, strict EOF (0 trailing
-    /// bytes), and unchanged pinned `(dev, ino)` + `nlink > 0` before allowing skip-write reuse.
+    /// bytes), unchanged pinned `(dev, ino)` + `nlink > 0`, and kernel-verified inode content
+    /// stability before allowing skip-write reuse.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn verify_existing_session_exact_1163(
         &mut self,
@@ -2266,10 +2287,14 @@ impl StreamingDiskEvictor {
         total_bytes: usize,
         expected_payload_sha256: &str,
         inject_concurrent_swap: bool,
+        inject_no_watcher: bool,
         read_chunk: &mut impl FnMut(usize, &mut [u8]) -> Result<(), String>,
         on_yield: &mut impl FnMut(StreamingEvictProgress) -> Result<(), String>,
     ) -> VerifySkipOutcome1163 {
         let t_total = std::time::Instant::now();
+        if inject_no_watcher {
+            return verify_skip_no_watcher_fallback_1174(t_total.elapsed().as_secs_f64() * 1e3);
+        }
         let mut old_read_ms = 0.0f64;
         let mut d2h_read_ms = 0.0f64;
         let mut compare_ms = 0.0f64;
@@ -2335,13 +2360,6 @@ impl StreamingDiskEvictor {
                 timings: make_timings(old_read_ms, d2h_read_ms, compare_ms, sha_ms, false),
             };
         };
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        {
-            old_read_ms += t_open.elapsed().as_secs_f64() * 1e3;
-            return VerifySkipOutcome1163::ConcurrentSwap {
-                timings: make_timings(old_read_ms, d2h_read_ms, compare_ms, sha_ms, false),
-            };
-        }
         let Ok(pinned_meta) = file.metadata() else {
             old_read_ms += t_open.elapsed().as_secs_f64() * 1e3;
             return VerifySkipOutcome1163::Corrupt {
@@ -3037,6 +3055,24 @@ impl StreamingDiskEvictor {
         }
     }
 
+    /// Issue `#1174`: Non-Linux/macOS fail-closed stub (no kernel inode mutation watcher).
+    /// Always declines zero-write skip and routes cleanly to `#1151` normal overwrite without
+    /// referencing OS-specific watcher bindings or leaving unreachable code.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn verify_existing_session_exact_1163(
+        &mut self,
+        _session_id: u64,
+        _total_bytes: usize,
+        _expected_payload_sha256: &str,
+        _inject_concurrent_swap: bool,
+        _inject_no_watcher: bool,
+        _read_chunk: &mut impl FnMut(usize, &mut [u8]) -> Result<(), String>,
+        _on_yield: &mut impl FnMut(StreamingEvictProgress) -> Result<(), String>,
+    ) -> VerifySkipOutcome1163 {
+        verify_skip_no_watcher_fallback_1174(0.0)
+    }
+
     /// Restores a byte-streamed committed session with full chunk-chained SHA-256 verification
     /// (`0-ULP`, fail-closed `Ok(None)` on any corruption/truncation/missing file; `#846`).
     pub fn restore_stream_bytes(&self, session_id: u64) -> Result<Option<Vec<u8>>, String> {
@@ -3714,6 +3750,8 @@ pub struct StreamingDiskParkStore {
     pub same_key_verify_avoided_write_bytes_1163: u64,
     /// Test-only fault injector simulating concurrent unlink/swap of `old_Y` during `#1163` compare.
     pub inject_next_verify_skip_swap_1163: bool,
+    /// Test-only fault injector simulating unavailable kernel inode mutation watcher (`#1174`).
+    pub inject_next_verify_skip_no_watcher_1174: bool,
 }
 
 impl StreamingDiskParkStore {
@@ -3769,6 +3807,7 @@ impl StreamingDiskParkStore {
             same_key_verify_cancels_1163: 0,
             same_key_verify_avoided_write_bytes_1163: 0,
             inject_next_verify_skip_swap_1163: false,
+            inject_next_verify_skip_no_watcher_1174: false,
         })
     }
 
@@ -4245,11 +4284,14 @@ impl StreamingDiskParkStore {
                     let expected_sha = self.entries[pos].payload_sha256.clone();
                     let inject_swap = self.inject_next_verify_skip_swap_1163;
                     self.inject_next_verify_skip_swap_1163 = false;
+                    let inject_no_watcher = self.inject_next_verify_skip_no_watcher_1174;
+                    self.inject_next_verify_skip_no_watcher_1174 = false;
                     match self.evictor.verify_existing_session_exact_1163(
                         old_sid,
                         total_bytes,
                         &expected_sha,
                         inject_swap,
+                        inject_no_watcher,
                         &mut read_chunk,
                         &mut on_yield,
                     ) {
@@ -8449,5 +8491,105 @@ mod streaming_evict_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn red_green_1174_no_watcher_fallback_writes_without_skip_and_restores_1163() {
+        let kv_len = 65_536usize;
+        let rec_len = 65_536usize;
+        let total = kv_len + rec_len;
+        let payload = vec![0x5Au8; total];
+        let x_toks = vec![3001u32, 3002, 3003];
+        let y_toks = vec![4001u32, 4002, 4003];
+        let mut y_query = y_toks.clone();
+        y_query.push(4004);
+        let mk_key = |toks: &[u32]| {
+            crate::sticky_slot::PromptParkKey::from_tokens_with_loop(
+                "m1174", "nvfp4_b", toks, "", 1,
+            )
+        };
+        let dir = std::env::temp_dir().join(format!("leansonic_1174_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store =
+            StreamingDiskParkStore::open_checked(&dir, 327_680, 16_384, 100, true).unwrap();
+        store.enable_same_key_verify_skip_1163 = true;
+
+        store
+            .stream_park_seekable_byte_stream_with_checkpoints_and_purity(
+                mk_key(&x_toks),
+                x_toks.clone(),
+                kv_len,
+                rec_len,
+                &[],
+                true,
+                |off, dst| {
+                    dst.copy_from_slice(&payload[off..off + dst.len()]);
+                    Ok(())
+                },
+                |_| Ok(()),
+            )
+            .unwrap();
+        store
+            .stream_park_seekable_byte_stream_with_checkpoints_and_purity(
+                mk_key(&y_toks),
+                y_toks.clone(),
+                kv_len,
+                rec_len,
+                &[],
+                true,
+                |off, dst| {
+                    dst.copy_from_slice(&payload[off..off + dst.len()]);
+                    Ok(())
+                },
+                |_| Ok(()),
+            )
+            .unwrap();
+
+        // Simulate unsupported OS / unavailable watcher -> MUST NOT skip write, MUST rewrite 8 chunks,
+        // MUST preserve X, and MUST restore fresh Y cleanly!
+        let x_before = store.entry_audit_meta_by_first_tok_1151(x_toks[0]).unwrap();
+        store.inject_next_verify_skip_no_watcher_1174 = true;
+        let rec = store
+            .stream_park_seekable_byte_stream_with_checkpoints_and_purity(
+                mk_key(&y_toks),
+                y_toks.clone(),
+                kv_len,
+                rec_len,
+                &[],
+                true,
+                |off, dst| {
+                    dst.copy_from_slice(&payload[off..off + dst.len()]);
+                    Ok(())
+                },
+                |_| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(rec.chunks_written, 8);
+        assert_eq!(store.same_key_verify_hits_1163, 0);
+        assert_eq!(store.same_key_verify_swaps_1163, 1);
+        assert_eq!(store.same_key_reclaims_1151, 1);
+        assert_eq!(store.evictions, 0);
+        assert_eq!(
+            store.entry_audit_meta_by_first_tok_1151(x_toks[0]).unwrap(),
+            x_before
+        );
+        let (reuse, snap, _) = store
+            .restore_longest_prefix_respelled_matching(
+                "m1174",
+                "nvfp4_b",
+                &y_query,
+                "",
+                1,
+                None,
+                |_| true,
+            )
+            .unwrap()
+            .expect("restored Y after no-watcher fallback");
+        assert_eq!(reuse, y_toks.len());
+        assert_eq!(snap.kv_bytes.len(), kv_len);
+        assert_eq!(snap.recurrent_bytes.len(), rec_len);
+        assert!(snap.kv_bytes.iter().all(|&b| b == 0x5A));
+        assert!(snap.recurrent_bytes.iter().all(|&b| b == 0x5A));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
