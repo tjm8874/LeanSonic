@@ -12,6 +12,7 @@ use core::ffi::c_void;
 use std::path::Path;
 
 use super::*;
+use crate::generated_low_ir as low_ir;
 use crate::qwen4_dflash2::{find_qwen4_dflash2, Q4TargetHeadRef, Qwen4DFlash2Drafter};
 use crate::spec_curvek::SuffixDrafter;
 use crate::weights::f32_to_e4m3_pos;
@@ -21,23 +22,25 @@ pub const Q4_VERIFY_MAX_B: usize = crate::generated_spec::Q4_VERIFY_MAX_B_SSOT;
 // Forward metadata and token IDs can be rewritten before the previous rollback
 // finishes reading the host. Both commit paths run after the verify readback
 // on the same compute stream, so they can share their own pinned region.
-pub(super) const VERIFY_FORWARD_WORDS: usize = 128 + Q4_VERIFY_MAX_B + 4;
-const VERIFY_COMMIT_WORDS: usize = 1 + Q4_VERIFY_MAX_B; // Weaver row + path, or 4 tree words
+pub(super) const VERIFY_FORWARD_WORDS: usize = crate::generated_spec::Q4_VERIFY_FORWARD_WORDS_SSOT;
+const VERIFY_COMMIT_WORDS: usize = crate::generated_spec::Q4_VERIFY_COMMIT_WORDS_SSOT; // Weaver row + path, or 4 tree words
 const _: () = assert!(VERIFY_COMMIT_WORDS >= 4);
 
-pub(super) const MTP_COMMIT_CHUNK: usize = 64;
-const MTP_COMMIT_BUF_CAP: usize = 4096;
+pub(super) const MTP_COMMIT_CHUNK: usize = crate::generated_spec::Q4_MTP_COMMIT_CHUNK_SSOT;
+const MTP_COMMIT_BUF_CAP: usize = crate::generated_spec::Q4_MTP_COMMIT_BUF_CAP_SSOT;
 
 // Bits 20..=26 identify the captured head grid. Mask the -1 sentinel too,
 // otherwise it fills those bits and all shortlist sizes share the same graph.
 fn mtp_graph_key(forbid_id: i32, shortlist_k: usize, sparse: bool, sampling: bool) -> i32 {
-    const TOKEN_MASK: i32 = (1 << 20) - 1;
+    const TOKEN_MASK: i32 = crate::generated_spec::Q4_MTP_GRAPH_KEY_TOKEN_MASK_SSOT;
     const _: () = assert!(Q4_VOCAB <= TOKEN_MASK as usize);
     debug_assert!(shortlist_k < 128);
-    (forbid_id & TOKEN_MASK)
-        | ((shortlist_k as i32) << 20)
-        | (i32::from(sampling) << 27)
-        | (i32::from(sparse) << 30)
+    low_ir::mtp_graph_key_1116_ir(
+        (forbid_id & TOKEN_MASK) as u64,
+        shortlist_k as u64,
+        sparse,
+        sampling,
+    ) as i32
 }
 
 #[test]
@@ -474,16 +477,14 @@ impl Qwen4GpuEngine {
             return Ok(Vec::new());
         }
         let (free_vram, total_vram) = self.ctx.mem_info()?;
-        if free_vram < 2 * 1024 * 1024 * 1024 {
+        if !low_ir::mtp_warmup_eligible_1116_ir(self.spilled_layers as u64, free_vram as u64) {
             return Ok(Vec::new());
         }
-        let compact_16gb = total_vram <= 18 * 1024 * 1024 * 1024;
-        let chunk_cap = if compact_16gb { 128 } else { 256 };
-        let upper = suffix_max
-            .saturating_add(1)
-            .min(chunk_cap)
-            .min(self.max_ctx)
-            .min(256);
+        let upper = low_ir::mtp_warmup_upper_1116_ir(
+            suffix_max as u64,
+            total_vram as u64,
+            self.max_ctx as u64,
+        ) as usize;
         let buckets: Vec<usize> = [15usize, 32, 64, 96, 128, 160]
             .into_iter()
             .map(|s| s + 1)
@@ -1072,16 +1073,13 @@ impl Qwen4GpuEngine {
         } else {
             -1
         };
-        let shortlist_k = if self.adaptive_q6 && self.sampling_temp == 0. && base_pos < 512 {
-            32usize
-        } else if self.has_multilingual_tok.get() {
-            0usize
-        } else if base_pos >= 512 {
-            64usize
-        } else {
-            32usize
-        };
-        let want_mtp_sparse = base_pos + 8 >= 2048;
+        let shortlist_k = low_ir::mtp_shortlist_k_1116_ir(
+            self.adaptive_q6,
+            self.sampling_temp == 0.,
+            self.has_multilingual_tok.get(),
+            base_pos as u64,
+        ) as usize;
+        let want_mtp_sparse = low_ir::mtp_want_sparse_1116_ir(base_pos as u64);
         if self.decode_sparse_active != want_mtp_sparse {
             self.decode_sparse_active = want_mtp_sparse;
             self.decode_graph_logits = [None, None];
@@ -1261,11 +1259,14 @@ impl Qwen4GpuEngine {
         if toks.is_empty() || self.mtp.is_none() {
             return Ok(());
         }
-        if self.active_slot != 0 {
+        if low_ir::ms_slot_is_extra_1115_ir(self.active_slot as u64) {
             let start_pos = self.mtp.as_ref().unwrap().committed_pos;
             return self.commit_mtp_kv_batch(hc_src_ptr, toks, start_pos);
         }
-        if self.mtp.as_ref().unwrap().pending_toks.len() + toks.len() > MTP_COMMIT_CHUNK {
+        if low_ir::mtp_pending_needs_flush_1116_ir(
+            self.mtp.as_ref().unwrap().pending_toks.len() as u64,
+            toks.len() as u64,
+        ) {
             if self.pf_scratch.is_none() {
                 self.pf_scratch = Some(Q4PrefillScratch::alloc_for_verify(
                     &self.ctx,
@@ -2744,18 +2745,8 @@ impl Qwen4GpuEngine {
                         forbid_id,
                     )?;
                 }
-                let mode_flag = match shortlist_k {
-                    32 => 0x1000_0000i32,
-                    48 => 0x5000_0000i32,
-                    64 => 0x3000_0000i32,
-                    100 => 0x2000_0000i32,
-                    _ => 0i32,
-                };
-                let emit_flag = if self.sampling_temp > 0.0 {
-                    0x0800_0000i32
-                } else {
-                    0i32
-                };
+                let mode_flag = low_ir::mtp_shortlist_mode_flag_1116_ir(shortlist_k as u64) as i32;
+                let emit_flag = low_ir::mtp_emit_flag_1116_ir(self.sampling_temp > 0.0) as i32;
                 let flags = mode_flag | emit_flag;
                 let mut lg = ch.d_hat_d_ptr();
                 let mut fb = if flags != 0 {
@@ -2857,16 +2848,13 @@ impl Qwen4GpuEngine {
                 mtp.h_top1_out.host_ptr,
             )
         };
-        let shortlist_k = if self.adaptive_q6 && self.sampling_temp == 0. && base_pos < 512 {
-            32usize
-        } else if self.has_multilingual_tok.get() {
-            0usize
-        } else if base_pos >= 512 {
-            64usize
-        } else {
-            32usize
-        };
-        let want_mtp_sparse = base_pos + 8 >= 2048;
+        let shortlist_k = low_ir::mtp_shortlist_k_1116_ir(
+            self.adaptive_q6,
+            self.sampling_temp == 0.,
+            self.has_multilingual_tok.get(),
+            base_pos as u64,
+        ) as usize;
+        let want_mtp_sparse = low_ir::mtp_want_sparse_1116_ir(base_pos as u64);
         if self.decode_sparse_active != want_mtp_sparse {
             self.decode_sparse_active = want_mtp_sparse;
             self.decode_graph_logits = [None, None];
@@ -3574,7 +3562,7 @@ impl Qwen4GpuEngine {
         plan: &crate::grammar::ForcedDraftPlan,
         grammar: &mut crate::grammar::CompiledGrammar,
     ) -> Result<(Vec<u32>, usize), String> {
-        let d_len = plan.tokens.len().min(Q4_VERIFY_MAX_B - 1);
+        let d_len = low_ir::mtp_verify_clamp_dlen_1116_ir(plan.tokens.len() as u64) as usize;
         if d_len == 0 || self.pos + 1 + d_len > self.max_ctx {
             let bs = grammar.allow_bitset().clone();
             self.set_allow_bitset(&bs)?;
@@ -3633,7 +3621,7 @@ impl Qwen4GpuEngine {
             let t = self.forward_token(cur_tok, true)?;
             return Ok((vec![t], 0, false));
         }
-        let d_len = drafts.len().min(Q4_VERIFY_MAX_B - 1);
+        let d_len = low_ir::mtp_verify_clamp_dlen_1116_ir(drafts.len() as u64) as usize;
         let b = 1 + d_len;
         if self.pos + b > self.max_ctx {
             let t = self.forward_token(cur_tok, true)?;
@@ -4450,7 +4438,7 @@ impl Qwen4GpuEngine {
     }
 
     pub(super) fn ensure_canonical_ssm_parity(&mut self) -> Result<(), String> {
-        if self.ssm_parity != 0 {
+        if low_ir::ms_needs_canonical_ssm_parity_1115_ir(self.ssm_parity as u64) {
             self.swap_ssm_with_verify_snap();
             self.record_commit_verify_ssm()?;
             self.ssm_parity = 0;
@@ -4486,7 +4474,7 @@ impl Qwen4GpuEngine {
         let k_keep_i32 = k_keep as i32;
         let vsnap = self.verify_snap.as_ref().unwrap();
         let d_metas_base = vsnap.d_metas_packed.ptr;
-        if self.active_slot == 0 {
+        if !low_ir::ms_slot_is_extra_1115_ir(self.active_slot as u64) {
             let par = self.ssm_parity as usize;
             let mut rbm = vsnap.d_rb_meta.ptr;
             let mut sm = d_metas_base;
@@ -4703,8 +4691,9 @@ impl Qwen4GpuEngine {
 
         // Shape-only dispatch: captured graphs are cached by verify width and parity.
         // Process-constant so a cached graph cannot change its dispatch on replay.
-        let wide_cache = self.l2_cache_bytes >= 80 * 1024 * 1024 || self.adaptive_q6;
-        let fast_b8 = self.use_sh_overlap && b == 8 && wide_cache;
+        let wide_cache =
+            low_ir::mtp_wide_cache_1116_ir(self.l2_cache_bytes as u64, self.adaptive_q6);
+        let fast_b8 = low_ir::mtp_fast_b8_1116_ir(self.use_sh_overlap, wide_cache, b as u64);
         let parallel_idx = fast_b8 && !self.verify_sparse_active;
         let mut pending_join = false;
         let run_hc_b = |hc: &HyperConnGpu, fold: bool, join: bool| -> Result<(), String> {
@@ -5484,8 +5473,10 @@ impl Qwen4GpuEngine {
                         DenseWeight::BlockQuant(_),
                     ) if gb.fmt == ub.fmt
                 );
-            let early_shared = sh_overlap_b8 && b <= 8 && wide_cache;
-            let paired = sh_overlap_b8 && (fast_b8 || (self.adaptive_q6 && (2..=7).contains(&b)));
+            let early_shared =
+                low_ir::mtp_early_shared_1116_ir(sh_overlap_b8, wide_cache, b as u64);
+            let paired =
+                low_ir::mtp_paired_1116_ir(sh_overlap_b8, fast_b8, self.adaptive_q6, b as u64);
             // Send the shared projections first. The router reads the same unmodified
             // activation and must not write into the side stream's quantization scratch.
             let launch_route = || -> Result<(), String> {
@@ -5885,14 +5876,16 @@ impl Qwen4GpuEngine {
                             pf_branch,
                             b,
                         )?;
-                    } else if b <= if wide_cache { 8 } else { 6 } {
+                    } else if b <= low_ir::mtp_direct_moe_max_b_1116_ir(wide_cache) as usize {
                         let split = early_shared && sh_forked;
                         // The 64 entries fit in the existing expert-offset buffer, unused
                         // by this direct path. Only equal expert IDs share a weight load.
                         if paired {
                             let mut ids = pf_top8_ids;
                             let mut table = pf_exp_offsets;
-                            let mut live = (b * Q4_TOP_K) as i32;
+                            let mut live =
+                                low_ir::mtp_reuse_plan_live_1116_ir(b as u64, Q4_TOP_K as u64)
+                                    as i32;
                             let mut args: [*mut c_void; 3] = [
                                 (&mut ids as *mut CUdeviceptr).cast(),
                                 (&mut table as *mut CUdeviceptr).cast(),
@@ -7506,7 +7499,7 @@ impl Qwen4GpuEngine {
         cur_tok: u32,
         max_k: usize,
     ) -> Result<(Vec<u32>, usize, usize, bool), String> {
-        if slot >= self.num_slots() {
+        if !low_ir::ms_slot_in_bounds_1115_ir(slot as u64, self.num_slots() as u64) {
             return Err(format!(
                 "slot {slot} out of range (num_slots={})",
                 self.num_slots()
@@ -7534,11 +7527,7 @@ impl Qwen4GpuEngine {
 /// GPU drafter launch (`W = 8 / cap = 7 => 7`, `W >= 9 => 8`, `1 <= cap <= 7 => cap`).
 #[inline]
 pub const fn suffix_fill_threshold(cap: usize) -> usize {
-    if cap < 8 {
-        cap
-    } else {
-        8
-    }
+    low_ir::mtp_suffix_fill_threshold_1116_ir(cap as u64) as usize
 }
 
 /// Pure exact-copy `SuffixDrafter` pre-draft selector (`Issue #788`), factored out of
@@ -7555,7 +7544,7 @@ pub(crate) fn select_exact_copy_draft(
         return Vec::new();
     }
     if has_dflash2 {
-        if pos >= crate::qwen4_dflash2::Q4_DF2_WINDOW {
+        if low_ir::mtp_pos_ge_df2_window_1116_ir(pos as u64) {
             let c = SuffixDrafter::copy_consensus(history, cur_tok, 10, cap, cap);
             if c.len() >= 4 {
                 c
@@ -7607,18 +7596,19 @@ pub(crate) fn try_batch_suffix_drafts(
     slot_positions: &[usize],
     k: usize,
 ) -> Option<Vec<Vec<u32>>> {
-    if k == 0
-        || histories.is_empty()
-        || histories.len() != cur_toks.len()
-        || histories.len() != slot_positions.len()
-    {
+    if !low_ir::mtp_batch_suffix_args_valid_1116_ir(
+        k as u64,
+        histories.len() as u64,
+        cur_toks.len() as u64,
+        slot_positions.len() as u64,
+    ) {
         return None;
     }
     let thresh = suffix_fill_threshold(k);
-    let long_thresh = 4usize.min(k);
+    let long_thresh = low_ir::mtp_batch_suffix_long_thresh_1116_ir(k as u64) as usize;
     let mut out = Vec::with_capacity(histories.len());
     for i in 0..histories.len() {
-        let c = if slot_positions[i] >= crate::qwen4_dflash2::Q4_DF2_WINDOW {
+        let c = if low_ir::mtp_pos_ge_df2_window_1116_ir(slot_positions[i] as u64) {
             let v = SuffixDrafter::copy_consensus(histories[i], cur_toks[i], 10, k, k);
             if v.len() >= long_thresh {
                 v
@@ -7680,7 +7670,11 @@ pub(crate) fn copy_adaptive_burst_841_with_anchor(
     allow_full_history: bool,
 ) -> (usize, Vec<u32>, Option<usize>) {
     let n = history.len() + 1;
-    if min_match < 2 || max_burst_k == 0 || n <= min_match {
+    if !low_ir::mtp_adaptive_burst_args_valid_1116_ir(
+        min_match as u64,
+        max_burst_k as u64,
+        n as u64,
+    ) {
         return (0, Vec::new(), None);
     }
     let at = |i: usize| if i + 1 == n { next_tok } else { history[i] };
@@ -7794,7 +7788,8 @@ pub(crate) fn copy_adaptive_burst_912(
         }
     }
     bank.clear_slot(slot);
-    let allow_full = bank.enabled && history.len() >= 32_768;
+    let allow_full =
+        low_ir::mtp_adaptive_burst_allow_full_1116_ir(bank.enabled, history.len() as u64);
     let (m, out, anchor) =
         copy_adaptive_burst_841_with_anchor(history, next_tok, min_match, max_burst_k, allow_full);
     if !out.is_empty() {
@@ -7816,10 +7811,16 @@ pub(crate) fn try_batch_suffix_overlay_912(
     max_c: usize,
 ) -> (bool, Vec<Option<Vec<u32>>>) {
     let c = histories.len();
-    if k == 0 || c == 0 || c > max_c || c != cur_toks.len() || c != slots.len() {
+    if !low_ir::mtp_batch_overlay_args_valid_1116_ir(
+        k as u64,
+        c as u64,
+        max_c as u64,
+        cur_toks.len() as u64,
+        slots.len() as u64,
+    ) {
         return (false, Vec::new());
     }
-    let min_keep = 4usize.min(k);
+    let min_keep = low_ir::mtp_batch_suffix_long_thresh_1116_ir(k as u64) as usize;
     let mut per_slot: Vec<Option<Vec<u32>>> = Vec::with_capacity(c);
     let mut all_matched = true;
     let mut any_matched = false;
@@ -7907,7 +7908,12 @@ pub(crate) fn build_guided_row_masks_958(
     let mut row_masks: Vec<Option<crate::grammar::AllowBitset>> = Vec::with_capacity(b);
     let mut forced_toks: Vec<Option<u32>> = Vec::with_capacity(b);
     for j in 0..b {
-        if j < d_len && plan.is_forced[j] {
+        let row_kind = low_ir::mtp_guided_row_kind_1116_ir(
+            j as u64,
+            d_len as u64,
+            j < d_len && plan.is_forced[j],
+        );
+        if row_kind == 0 {
             // Guard `#952`: only bypass masking when `hUnique` (`count_allowed() == 1` with
             // exact token `plan.tokens[j]`) actually holds; otherwise fail closed to masked argmax!
             if sim.unique_allowed_token_in_state(sim.state(), sim.is_awaiting_control_opener())
@@ -7924,7 +7930,7 @@ pub(crate) fn build_guided_row_masks_958(
                 forced_toks.push(None);
             }
             sim.advance_token(plan.tokens[j]);
-        } else if j == d_len {
+        } else if row_kind == 1 {
             // Bonus row (`#952`): force ONLY when `count_allowed() == 1` (`hUnique`)!
             if let Some(f_bonus) =
                 sim.unique_allowed_token_in_state(sim.state(), sim.is_awaiting_control_opener())
@@ -7974,7 +7980,12 @@ pub(crate) fn can_overlap_guided_verify_958(
     had_existing_prefix_graph: bool,
     overlap_mode_enabled: bool,
 ) -> bool {
-    use_graph && use_guided_body_graph && had_existing_prefix_graph && overlap_mode_enabled
+    low_ir::mtp_can_overlap_guided_verify_1116_ir(
+        use_graph,
+        use_guided_body_graph,
+        had_existing_prefix_graph,
+        overlap_mode_enabled,
+    )
 }
 
 /// Single-source-of-truth decision for whether guided verify uses `CertHead` masked greedy
@@ -7987,11 +7998,17 @@ pub(crate) fn guided_verify_uses_cert_head_953(
     has_cert_head: bool,
     is_bf16_lm_head: bool,
 ) -> bool {
-    non_forced == 0 || (non_forced <= 3 && !certified_rounding && has_cert_head && is_bf16_lm_head)
+    low_ir::mtp_guided_uses_cert_head_1116_ir(
+        non_forced as u64,
+        certified_rounding,
+        has_cert_head,
+        is_bf16_lm_head,
+    )
 }
 
 /// Maximum allowed token IDs per non-forced row for `#969` direct sparse BF16 LM-head evaluation.
-pub(crate) const GUIDED_FEW_ALLOWED_MAX_T_969: usize = 64;
+pub(crate) const GUIDED_FEW_ALLOWED_MAX_T_969: usize =
+    crate::generated_spec::Q4_GUIDED_FEW_ALLOWED_MAX_T_969_SSOT;
 
 /// By-value CUDA kernel parameter struct matching `Q4FewAllowedPlan969` in
 /// `kernels/include/qwen4/05_spec_verify_and_mask.cuh` (exact `2,076 B`, `align 4`, `0` padding).
@@ -8014,7 +8031,7 @@ pub(crate) fn build_guided_few_allowed_plan_969(
     forbid_id: i32,
     max_per_row: usize,
 ) -> Option<(Q4FewAllowedPlan969, usize)> {
-    if b == 0 || b > 8 || !(2..=GUIDED_FEW_ALLOWED_MAX_T_969).contains(&max_per_row) {
+    if !low_ir::mtp_few_allowed_header_ok_1116_ir(b as u64, max_per_row as u64) {
         return None;
     }
     let mut plan = Q4FewAllowedPlan969 {
@@ -8044,7 +8061,11 @@ pub(crate) fn build_guided_few_allowed_plan_969(
                     continue;
                 }
                 count += 1;
-                if count > max_per_row || cursor >= 512 {
+                if low_ir::mtp_few_allowed_overflow_1116_ir(
+                    count as u64,
+                    max_per_row as u64,
+                    cursor as u64,
+                ) {
                     return None;
                 }
                 plan.ids[cursor] = tid as u32;
@@ -8076,12 +8097,7 @@ pub(crate) fn match_guided_identical_window_mask_1019(
     forbid_id: i32,
     mode: u8,
 ) -> Option<&crate::grammar::AllowBitset> {
-    let width_ok = match mode {
-        1 => (2..=3).contains(&b),
-        2 => (4..=8).contains(&b),
-        3 => (2..=8).contains(&b),
-        _ => false,
-    };
+    let width_ok = low_ir::mtp_identical_window_width_ok_1116_ir(mode as u64, b as u64);
     if !width_ok || row_masks.len() != b {
         return None;
     }
@@ -8584,13 +8600,13 @@ mod tests_788 {
 // array, or combine two punctuation pieces after a confident prefix. These
 // are *drafts*: no token enters the history without target verification.
 fn adjust_json_draft(cur: u32, history: &[u32], draft: &mut Vec<u32>, raw: &[(u32, f32)]) {
-    const ARRAY: u32 = 58; // [
-    const NEWLINE: u32 = 198;
-    const SPACE: u32 = 220;
-    const QUOTE_AFTER_SPACE: u32 = 328;
-    const KEY_AFTER_SPACE: u32 = 5046; // ' {"'
-    const KEY_OPEN: u32 = 4754; // '{"'
-    const KEY_END: u32 = 763; // '":'
+    const ARRAY: u32 = crate::generated_spec::Q4_JSON_TOK_ARRAY_SSOT; // [
+    const NEWLINE: u32 = crate::generated_spec::Q4_JSON_TOK_NEWLINE_SSOT;
+    const SPACE: u32 = crate::generated_spec::Q4_JSON_TOK_SPACE_SSOT;
+    const QUOTE_AFTER_SPACE: u32 = crate::generated_spec::Q4_JSON_TOK_QUOTE_AFTER_SPACE_SSOT;
+    const KEY_AFTER_SPACE: u32 = crate::generated_spec::Q4_JSON_TOK_KEY_AFTER_SPACE_SSOT; // ' {"'
+    const KEY_OPEN: u32 = crate::generated_spec::Q4_JSON_TOK_KEY_OPEN_SSOT; // '{"'
+    const KEY_END: u32 = crate::generated_spec::Q4_JSON_TOK_KEY_END_SSOT; // '":'
     if cur == ARRAY && raw.len() >= 5 && raw[0].0 == NEWLINE && raw[0].1 >= 0.5 {
         let key = if raw[1].0 == SPACE && raw[2].0 == QUOTE_AFTER_SPACE {
             Some(3)
@@ -8607,7 +8623,7 @@ fn adjust_json_draft(cur: u32, history: &[u32], draft: &mut Vec<u32>, raw: &[(u3
             }
         }
     }
-    if draft.len() < 5 || raw.len() < draft.len() {
+    if !low_ir::mtp_json_compact_eligible_1116_ir(draft.len() as u64, raw.len() as u64) {
         return;
     }
     let Some(j) =
@@ -8786,13 +8802,7 @@ impl Feedback {
     fn choose(&self) -> Action {
         let cold = self.m < 0.;
         let hit = self.accepts / self.rows.max(1.);
-        let width = if hit < 0.35 {
-            4
-        } else if cold && hit <= 0.56 {
-            7
-        } else {
-            8
-        };
+        let width = low_ir::mtp_feedback_width_1116_ir(cold, hit < 0.35, hit <= 0.56) as usize;
         let mut dc: f32 = if cold {
             0.44
         } else if hit < 0.44 {
@@ -8808,7 +8818,11 @@ impl Feedback {
             0.18
         };
         let mut mc: f32 = if cold { 0.30 } else { 0.26 };
-        let mut mt: f32 = if cold && self.idle < 7 { 0. } else { 0.8 };
+        let mut mt: f32 = if low_ir::mtp_feedback_backoff_active_1116_ir(cold, self.idle as u64) {
+            0.
+        } else {
+            0.8
+        };
         // Amortized fixed cost in microseconds per emitted token.
         let tax = 5000. * self.steps / self.tokens;
         if (2650.0..2900.0).contains(&tax) && hit >= 0.42 {
@@ -8855,16 +8869,18 @@ impl Feedback {
         let acc = *h.iter().max().unwrap();
         // Credit only the extra accepted prefix. Charge only nonshared rows.
         let value = |j: usize| {
-            let extra = h[j].saturating_sub(h[(j + 1) % 3].max(h[(j + 2) % 3]));
+            let extra = low_ir::mtp_feedback_extra_acc_1116_ir(
+                h[j] as u64,
+                h[(j + 1) % 3] as u64,
+                h[(j + 2) % 3] as u64,
+            ) as usize;
             (extra as f32) * rate - price * (unique[j] as f32)
         };
         if call {
             self.m =
                 (self.m * (1. - 1. / span) + value(2) - mtp.clamp(80., 900.)).clamp(-3200., 7500.);
-            self.idle = 0;
-        } else {
-            self.idle += 1;
         }
+        self.idle = low_ir::mtp_feedback_next_idle_1116_ir(call, self.idle as u64) as usize;
         if side {
             self.a = (self.a * 0.91 + value(1)).clamp(-3500., 5600.);
         }
@@ -8874,7 +8890,7 @@ impl Feedback {
         self.tokens = self.tokens * keep + (acc + 1) as f32;
         self.rows = self.rows * keep + n as f32;
         self.accepts = self.accepts * keep + acc as f32;
-        if n >= 2 {
+        if low_ir::mtp_feedback_cost_sample_ok_1116_ir(n as u64) {
             let sample = ((us - mtp - 5800.) / (n - 1) as f32).clamp(300., 800.);
             self.cost = self.cost * 0.94 + sample * 0.06;
         }
@@ -8894,7 +8910,7 @@ fn route_unique(chains: &[Vec<(u32, f32)>; 3], lens: [usize; 3]) -> [usize; 3] {
             })
             .max()
             .unwrap_or(0);
-        lens[j].saturating_sub(common)
+        low_ir::mtp_route_unique_len_1116_ir(lens[j] as u64, common as u64) as usize
     })
 }
 // Insert shared prefixes only once. The highest-scoring route is emitted last.
@@ -8932,7 +8948,7 @@ fn select_tree(
     [usize; Q4_VERIFY_MAX_B],
     [usize; 3],
 ) {
-    let width = width.clamp(1, Q4_VERIFY_MAX_B);
+    let width = low_ir::mtp_select_tree_clamp_width_1116_ir(width as u64) as usize;
     let mut nodes = Vec::with_capacity(width);
     nodes.push(SelectNode {
         tok: root,
@@ -8940,12 +8956,11 @@ fn select_tree(
     });
     let mut opts = Vec::with_capacity(16);
     for (h, chain) in chains.iter().enumerate() {
-        if h == 1
-            && chains[2]
-                .first()
-                .zip(chains[0].first())
-                .is_some_and(|(m, d)| m.0 == d.0)
-        {
+        let same_first = chains[2]
+            .first()
+            .zip(chains[0].first())
+            .is_some_and(|(m, d)| m.0 == d.0);
+        if low_ir::mtp_select_tree_skip_alt_1116_ir(h as u64, same_first, same_first) {
             continue;
         }
         let mut prob = 1.0;
@@ -8954,7 +8969,7 @@ fn select_tree(
                 break;
             }
             prob *= cf.clamp(0., 1.);
-            let cutoff = if h == 0 && j == 0 {
+            let cutoff = if low_ir::mtp_select_tree_use_min_cutoff_1116_ir(h as u64, j as u64) {
                 cutoff[h].min(0.26)
             } else {
                 cutoff[h]
@@ -8977,7 +8992,7 @@ fn select_tree(
         {
             old
         } else {
-            if nodes.len() >= width {
+            if !low_ir::mtp_select_tree_can_add_node_1116_ir(nodes.len() as u64, width as u64) {
                 break;
             }
             let new = nodes.len();

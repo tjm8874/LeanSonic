@@ -53,6 +53,19 @@ pub const VRAM_ADMISSION_VMM_GRANULE_BYTES: usize = 2097152;
 /// SSOT CurveK / TAPS / FORESPARK / Q4SlotSuffixBank constants (`Issue #928`, `#1007`).
 pub const CURVEK_MAX_K_SSOT: usize = 16;
 pub const Q4_VERIFY_MAX_B_SSOT: usize = 16;
+pub const Q4_VERIFY_FORWARD_WORDS_SSOT: usize = 148;
+pub const Q4_VERIFY_COMMIT_WORDS_SSOT: usize = 17;
+pub const Q4_MTP_COMMIT_CHUNK_SSOT: usize = 64;
+pub const Q4_MTP_COMMIT_BUF_CAP_SSOT: usize = 4096;
+pub const Q4_MTP_GRAPH_KEY_TOKEN_MASK_SSOT: i32 = 1048575;
+pub const Q4_GUIDED_FEW_ALLOWED_MAX_T_969_SSOT: usize = 64;
+pub const Q4_JSON_TOK_ARRAY_SSOT: u32 = 58;
+pub const Q4_JSON_TOK_NEWLINE_SSOT: u32 = 198;
+pub const Q4_JSON_TOK_SPACE_SSOT: u32 = 220;
+pub const Q4_JSON_TOK_QUOTE_AFTER_SPACE_SSOT: u32 = 328;
+pub const Q4_JSON_TOK_KEY_AFTER_SPACE_SSOT: u32 = 5046;
+pub const Q4_JSON_TOK_KEY_OPEN_SSOT: u32 = 4754;
+pub const Q4_JSON_TOK_KEY_END_SSOT: u32 = 763;
 #[rustfmt::skip]
 pub const CURVEK_DEFAULT_BUCKETS_SSOT: &[usize] = &[0, 1, 2, 4, 8];
 #[rustfmt::skip]
