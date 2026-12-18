@@ -1,0 +1,140 @@
+{
+  "absolute_reduction": 8,
+  "accepted_candidates": 7,
+  "allowed_loop_templates": [
+    "bound",
+    "monotonicity",
+    "cap_preservation"
+  ],
+  "baseline_unverified_decisions": 9,
+  "candidates": [
+    {
+      "fn": "ResidualTopology::num_branches",
+      "guard": "bytecode_res_branches_1198_ir",
+      "id": "res_branches",
+      "kind": "branch",
+      "line": 38,
+      "parity_key": "res_branches",
+      "reason": "all_3_stages_passed",
+      "stage1_lean": "pass",
+      "stage2_parity": "pass",
+      "stage3_exec_mirror": "pass",
+      "status": "ACCEPTED"
+    },
+    {
+      "fn": "VisitProgram::validate",
+      "guard": "bytecode_visits_empty_1198_ir",
+      "id": "visits_empty",
+      "kind": "branch",
+      "line": 87,
+      "parity_key": "visits_empty",
+      "reason": "all_3_stages_passed",
+      "stage1_lean": "pass",
+      "stage2_parity": "pass",
+      "stage3_exec_mirror": "pass",
+      "status": "ACCEPTED"
+    },
+    {
+      "fn": "VisitProgram::validate",
+      "guard": "bytecode_visit_mismatch_1198_ir",
+      "id": "visit_mismatch",
+      "kind": "branch",
+      "line": 99,
+      "parity_key": "visit_mismatch",
+      "reason": "all_3_stages_passed",
+      "stage1_lean": "pass",
+      "stage2_parity": "pass",
+      "stage3_exec_mirror": "pass",
+      "status": "ACCEPTED"
+    },
+    {
+      "fn": "VisitProgram::validate",
+      "guard": "bytecode_layer_oob_1198_ir",
+      "id": "layer_oob",
+      "kind": "branch",
+      "line": 105,
+      "parity_key": "layer_oob",
+      "reason": "all_3_stages_passed",
+      "stage1_lean": "pass",
+      "stage2_parity": "pass",
+      "stage3_exec_mirror": "pass",
+      "status": "ACCEPTED"
+    },
+    {
+      "fn": "VisitProgram::inkling2_mini",
+      "guard": "bytecode_ink2_phys_layer_1198_ir",
+      "id": "ink2_phys_layer",
+      "kind": "branch",
+      "line": 129,
+      "parity_key": "ink2_phys_layer",
+      "reason": "all_3_stages_passed",
+      "stage1_lean": "pass",
+      "stage2_parity": "pass",
+      "stage3_exec_mirror": "pass",
+      "status": "ACCEPTED"
+    },
+    {
+      "fn": "VisitProgram::inkling2_mini",
+      "guard": "bytecode_is_full_attn_visit_1198_ir",
+      "id": "ink2_full_attn",
+      "kind": "branch",
+      "line": 137,
+      "parity_key": "is_full_attn_visit",
+      "reason": "all_3_stages_passed",
+      "stage1_lean": "pass",
+      "stage2_parity": "pass",
+      "stage3_exec_mirror": "pass",
+      "status": "ACCEPTED"
+    },
+    {
+      "fn": "VisitProgram::qwen38_flash_next",
+      "guard": "bytecode_is_full_attn_visit_1198_ir",
+      "id": "q38_full_attn",
+      "kind": "branch",
+      "line": 170,
+      "parity_key": "is_full_attn_visit",
+      "reason": "all_3_stages_passed",
+      "stage1_lean": "pass",
+      "stage2_parity": "pass",
+      "stage3_exec_mirror": "pass",
+      "status": "ACCEPTED"
+    },
+    {
+      "fn": "VisitProgram::qwen38_flash_next",
+      "guard": "v % 4 == 2",
+      "id": "planted_wrong_period_cand",
+      "kind": "branch",
+      "line": 170,
+      "parity_key": "wrong",
+      "reason": "parity_mismatch",
+      "stage1_lean": "fail",
+      "stage2_parity": "fail",
+      "stage3_exec_mirror": "fail",
+      "status": "REJECTED"
+    },
+    {
+      "fn": "VisitProgram::validate",
+      "id": "planted_unprovable_loop_cand",
+      "kind": "loop",
+      "line": 90,
+      "parity_key": "none",
+      "reason": "outside_template",
+      "stage1_lean": "skipped",
+      "stage2_parity": "skipped",
+      "stage3_exec_mirror": "skipped",
+      "status": "REJECTED",
+      "template": "arbitrary_nonlinear"
+    }
+  ],
+  "issue": 1198,
+  "pilot_file": "crates/leansonic-core/src/bytecode.rs",
+  "post_unverified_decisions": 1,
+  "rejected_candidates": 2,
+  "rejection_breakdown": {
+    "outside_template": 1,
+    "parity_mismatch": 1
+  },
+  "schema_version": "1.0",
+  "seed": "0x119820261218",
+  "total_decisions": 9
+}

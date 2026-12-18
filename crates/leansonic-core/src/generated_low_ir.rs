@@ -4304,3 +4304,51 @@ pub const fn can_reuse_qwen4_live_split_1193_ir(prompt_len: u64, reuse_len: u64,
 pub const fn is_qwen4_live_tail_split_mismatch_1193_ir(prompt_len: u64, reuse_len: u64, max_b: u64) -> bool {
     (((2048u64) < (max_b)) && ((((match (max_b).checked_rem(2048u64) { Some(v) => v, None => 0u64 })) == (0u64)) && ({ let tr: u64 = (match (prompt_len).checked_rem(2048u64) { Some(v) => v, None => 0u64 }); (((1u64) <= (tr)) && (((tr) < (32u64)) && (((match (reuse_len).checked_rem(2048u64) { Some(v) => v, None => 0u64 })) != (0u64)))) })))
 }
+
+/// SESpec #1198: true iff VisitProgram.visits is empty.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn bytecode_visits_empty_1198_ir(visits_len: u64) -> bool {
+    ((visits_len) == (0u64))
+}
+
+/// SESpec #1198: true iff visit_index != expected idx.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn bytecode_visit_mismatch_1198_ir(visit_index: u64, idx: u64) -> bool {
+    ((visit_index) != (idx))
+}
+
+/// SESpec #1198: true iff physical_layer_id >= physical_layers.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn bytecode_layer_oob_1198_ir(layer_id: u64, max_layers: u64) -> bool {
+    ((max_layers) <= (layer_id))
+}
+
+/// SESpec #1198: residual stream branch count (QuadGatedStream=4, SingleStream=1).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn bytecode_res_branches_1198_ir(is_quad: bool) -> u64 {
+    (if is_quad { 4u64 } else { 1u64 })
+}
+
+/// SESpec #1198: Inkling-2-Mini 48-visit -> 24-layer mapping (Prelude/3xLoop/Coda).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn bytecode_ink2_phys_layer_1198_ir(v: u64) -> u64 {
+    (if ((v) < (6u64)) { v } else { (if ((v) < (42u64)) { (6u64).saturating_add((match ((v).saturating_sub(6u64)).checked_rem(12u64) { Some(v) => v, None => 0u64 })) } else { (18u64).saturating_add((v).saturating_sub(42u64)) }) })
+}
+
+/// SESpec #1198: true iff visit v is a 3:1 FullAttention / QSA slot (v % 4 == 3).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn bytecode_is_full_attn_visit_1198_ir(v: u64) -> bool {
+    (((match (v).checked_rem(4u64) { Some(v) => v, None => 0u64 })) == (3u64))
+}
