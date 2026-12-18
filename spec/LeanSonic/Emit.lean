@@ -1645,7 +1645,8 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.HttpDisconnectAndSlowloris1171.httpDisconnectAndSlowloris1171Fns ++
         LeanSonic.Proofs.InklingAndQwenToolCalls1172.inklingAndQwenToolCalls1172Fns ++
         LeanSonic.Proofs.VramAdmission.CudaFfiSsot1170.cudaFfiSsot1170Fns ++
-        LeanSonic.Proofs.StickySlotAndServeSsot1170.stickySlotAndServeSsot1170Fns))
+        LeanSonic.Proofs.StickySlotAndServeSsot1170.stickySlotAndServeSsot1170Fns ++
+        LeanSonic.Proofs.DiskRestoreParallelPread1173.diskRestoreParallelPread1173Fns))
   IO.FS.writeFile perfLawsJsonPath LeanSonic.Core.PerfBound.emitPerfLawsSsotJson
   IO.println s!"[leansonic-gen] Verified proofs OK -> emitted {rsPath}, {cuhPath}, {cfgRsPath}, {cfgMdPath}, {featRsPath}, {skuRsPath}, {niRsPath}, {archMdPath}, {emitKernelPath}, {lowIrRsPath}, and {perfLawsJsonPath}"
   return 0

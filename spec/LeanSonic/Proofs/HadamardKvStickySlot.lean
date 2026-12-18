@@ -25,3 +25,4 @@ import LeanSonic.Proofs.HadamardKvStickySlot.DiskOversizedParentGuard1150
 import LeanSonic.Proofs.HadamardKvStickySlot.DiskSameKeyReclaim1151
 import LeanSonic.Proofs.HadamardKvStickySlot.DiskSameKeyVerifySkip1163
 import LeanSonic.Proofs.HadamardKvStickySlot.StickySlotAndServeSsot1170
+import LeanSonic.Proofs.HadamardKvStickySlot.DiskRestoreParallelPread1173

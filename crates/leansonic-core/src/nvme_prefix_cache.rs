@@ -1487,16 +1487,61 @@ pub struct StreamingRestoreTimings {
     pub total_ms: f64,
 }
 
-/// Pipelining strategy for `DirectSplitRead` chunk SHA-256 verification (`#910`).
+/// Pipelining strategy for `DirectSplitRead` chunk SHA-256 verification (`#910`, `#1173`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiskRestorePipelineMode {
     /// Arm A (`#878`): read full `kv_bytes` + `rec_bytes` + footer, then verify with up to 4 threads.
     PostRead4T,
     /// Arm C (`#910` control): read in `staging_bytes` (`32 MiB`) chunks first, then verify with up to 4 threads.
     ChunkedPostRead4T,
-    /// Arm B (`#910`): overlap sequential `staging_bytes` chunk reads with 3 scoped SHA-256 workers
-    /// (bounded max-6 in-flight queue, 4-way tail drain after footer/EOF, zero extra buffer copies).
+    /// Arm A in `#1173` (`#910` default): overlap sequential `staging_bytes` chunk reads with 3 scoped
+    /// SHA-256 workers (bounded max-6 in-flight queue, 4-way tail drain after footer/EOF, zero extra buffer copies).
     PipelinedRead1Sha3,
+    /// Opt-in Arm B (`#1173`): split `pread` + immediate per-chunk SHA-256 across up to 4 existing
+    /// threads (caller + `<= 3` `Sha256WorkerPermit`s) using contiguous chunk ranges
+    /// `[floor(j*N/W), floor((j+1)*N/W))` and zero-copy `Sha256Incremental` on any KV/rec boundary chunk.
+    ParallelPreadContig4T,
+    /// Opt-in Arm C (`#1173`): split `pread` + immediate per-chunk SHA-256 across up to 4 existing
+    /// threads using interleaved chunk assignment `j, j+W, ...` and zero-copy `Sha256Incremental`.
+    ParallelPreadInterleaved4T,
+    /// Opt-in Arm B control (`#1173`): identical to `ParallelPreadContig4T`, but copies the at-most-1
+    /// straddling boundary chunk into existing `self.staging` before hashing to isolate boundary copy cost.
+    ParallelPreadContig4TStagingCopy,
+}
+
+impl DiskRestorePipelineMode {
+    pub fn from_env_default() -> Self {
+        match std::env::var("LEANSONIC_DISK_RESTORE_PIPELINE")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some(s) if s.eq_ignore_ascii_case("pread-contig") || s.eq_ignore_ascii_case("b") => {
+                Self::ParallelPreadContig4T
+            }
+            Some(s)
+                if s.eq_ignore_ascii_case("pread-interleaved") || s.eq_ignore_ascii_case("c") =>
+            {
+                Self::ParallelPreadInterleaved4T
+            }
+            Some(s) if s.eq_ignore_ascii_case("pread-contig-copy") => {
+                Self::ParallelPreadContig4TStagingCopy
+            }
+            Some(s) if s.eq_ignore_ascii_case("post-read") => Self::PostRead4T,
+            Some(s) if s.eq_ignore_ascii_case("chunked-post-read") => Self::ChunkedPostRead4T,
+            _ => Self::PipelinedRead1Sha3,
+        }
+    }
+
+    #[inline]
+    pub const fn is_parallel_pread_1173(self) -> bool {
+        matches!(
+            self,
+            Self::ParallelPreadContig4T
+                | Self::ParallelPreadInterleaved4T
+                | Self::ParallelPreadContig4TStagingCopy
+        )
+    }
 }
 
 /// Maximum in-flight unhashed chunks queued between sequential reader and 3 SHA workers (`#910`, `#1022`).
@@ -1646,7 +1691,7 @@ impl StreamingDiskEvictor {
             yield_interval_ms: yield_interval_ms.max(1),
             sha256_backend: Sha256Backend::Auto,
             sha256_verify_threads: default_verify_threads,
-            pipeline_mode: DiskRestorePipelineMode::PipelinedRead1Sha3,
+            pipeline_mode: DiskRestorePipelineMode::from_env_default(),
             evict_overlap_mode: DiskEvictOverlapMode::OverlapWriteSha,
             states: HashMap::new(),
             staging: Vec::with_capacity(cap),
@@ -3153,6 +3198,373 @@ impl StreamingDiskEvictor {
         let avail_cpus = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1);
+
+        // Issue #1173 (Opt-in Arms B & C): distribute `pread` + immediate per-chunk SHA-256 across
+        // up to 4 existing threads (caller + <= 3 `Sha256WorkerPermit`s) using strictly disjoint
+        // `split_at_mut` slices and positional `read_at` (never advances fd cursor), then verify
+        // footer at `24 + expected_total` and strict EOF at `24 + expected_total + 64` after full join.
+        #[cfg(unix)]
+        {
+            let try_parallel_pread =
+                crate::generated_low_ir::nvme_should_use_parallel_pread_restore_1173_ir(
+                    self.pipeline_mode.is_parallel_pread_1173(),
+                    self.sha256_verify_threads as u64,
+                    avail_cpus as u64,
+                    total_chunks as u64,
+                );
+            if try_parallel_pread {
+                use std::os::unix::fs::FileExt;
+                use std::sync::atomic::AtomicBool;
+
+                fn pread_exact_at_1173(
+                    file: &fs::File,
+                    mut buf: &mut [u8],
+                    mut off: u64,
+                ) -> Result<(), std::io::Error> {
+                    while !buf.is_empty() {
+                        match file.read_at(buf, off) {
+                            Ok(0) => {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::UnexpectedEof,
+                                    "short pread on NVMe restore",
+                                ));
+                            }
+                            Ok(n) => {
+                                let (_, rest) = buf.split_at_mut(n);
+                                buf = rest;
+                                off = off.checked_add(n as u64).ok_or_else(|| {
+                                    std::io::Error::new(
+                                        std::io::ErrorKind::InvalidInput,
+                                        "pread offset overflow",
+                                    )
+                                })?;
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    Ok(())
+                }
+
+                fn pread_check_eof_1173(file: &fs::File, off: u64) -> bool {
+                    let mut trailing = [0u8; 1];
+                    loop {
+                        match file.read_at(&mut trailing, off) {
+                            Ok(0) => return true,
+                            Ok(_) => return false,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => return false,
+                        }
+                    }
+                }
+
+                let want_total = self
+                    .sha256_verify_threads
+                    .min(avail_cpus)
+                    .min(total_chunks)
+                    .min(1 + MAX_EXTRA_SHA256_VERIFY_WORKERS);
+                let permit = Sha256WorkerPermit::try_acquire(want_total.saturating_sub(1));
+                let workers = crate::generated_low_ir::nvme_parallel_pread_workers_1173_ir(
+                    self.sha256_verify_threads as u64,
+                    avail_cpus as u64,
+                    total_chunks as u64,
+                    permit.reserved as u64,
+                ) as usize;
+
+                if workers >= 2 {
+                    struct ChunkTask1173<'a> {
+                        file_off: u64,
+                        kv_slice: &'a mut [u8],
+                        rec_slice: &'a mut [u8],
+                        hash_slot: &'a mut [u8],
+                    }
+
+                    let use_interleaved =
+                        self.pipeline_mode == DiskRestorePipelineMode::ParallelPreadInterleaved4T;
+                    let use_staging_copy = self.pipeline_mode
+                        == DiskRestorePipelineMode::ParallelPreadContig4TStagingCopy;
+
+                    let boundary_take = if use_staging_copy
+                        && expected_kv_len > 0
+                        && expected_kv_len < expected_total
+                    {
+                        let idx = expected_kv_len / chunk_stride;
+                        let off = idx * chunk_stride;
+                        let end = (off + chunk_stride).min(expected_total);
+                        if off < expected_kv_len && end > expected_kv_len {
+                            end - off
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                    if boundary_take > 0 {
+                        self.staging.resize(boundary_take, 0u8);
+                    }
+
+                    // Build statically disjoint per-chunk mutable slices using `split_at_mut`.
+                    let mut buckets: Vec<Vec<ChunkTask1173<'_>>> =
+                        (0..workers).map(|_| Vec::new()).collect();
+                    let mut kv_rest: &mut [u8] = &mut kv_bytes;
+                    let mut rec_rest: &mut [u8] = &mut rec_bytes;
+                    let mut hash_rest: &mut [u8] = &mut hash_accum;
+                    let mut offset_overflow = false;
+                    let mut boundary_worker: Option<usize> = None;
+
+                    for cidx in 0..total_chunks {
+                        let Some(off) = cidx.checked_mul(chunk_stride) else {
+                            offset_overflow = true;
+                            break;
+                        };
+                        let Some(file_off) = 24u64.checked_add(off as u64) else {
+                            offset_overflow = true;
+                            break;
+                        };
+                        debug_assert_eq!(
+                            file_off,
+                            crate::generated_low_ir::nvme_chunk_file_offset_1173_ir(
+                                cidx as u64,
+                                chunk_stride as u64
+                            )
+                        );
+                        let end = off.saturating_add(chunk_stride).min(expected_total);
+                        let take = end - off;
+                        let (hash_slot, h_tail) = hash_rest.split_at_mut(64);
+                        hash_rest = h_tail;
+
+                        let (kv_slice, rec_slice): (&mut [u8], &mut [u8]) =
+                            if end <= expected_kv_len {
+                                let (k_chunk, k_tail) = kv_rest.split_at_mut(take);
+                                kv_rest = k_tail;
+                                (k_chunk, &mut [])
+                            } else if off < expected_kv_len {
+                                let kv_part = expected_kv_len - off;
+                                let rec_part = end - expected_kv_len;
+                                let (k_chunk, k_tail) = kv_rest.split_at_mut(kv_part);
+                                kv_rest = k_tail;
+                                let (r_chunk, r_tail) = rec_rest.split_at_mut(rec_part);
+                                rec_rest = r_tail;
+                                (k_chunk, r_chunk)
+                            } else {
+                                let (r_chunk, r_tail) = rec_rest.split_at_mut(take);
+                                rec_rest = r_tail;
+                                (&mut [], r_chunk)
+                            };
+
+                        let owner = if use_interleaved {
+                            cidx % workers
+                        } else {
+                            let mut found = workers - 1;
+                            for j in 0..workers {
+                                let s = crate::generated_low_ir::nvme_contig_chunk_start_1173_ir(
+                                    j as u64,
+                                    total_chunks as u64,
+                                    workers as u64,
+                                ) as usize;
+                                let e = crate::generated_low_ir::nvme_contig_chunk_end_1173_ir(
+                                    j as u64,
+                                    total_chunks as u64,
+                                    workers as u64,
+                                ) as usize;
+                                if cidx >= s && cidx < e {
+                                    found = j;
+                                    break;
+                                }
+                            }
+                            found
+                        };
+                        if !kv_slice.is_empty() && !rec_slice.is_empty() {
+                            boundary_worker = Some(owner);
+                        }
+                        buckets[owner].push(ChunkTask1173 {
+                            file_off,
+                            kv_slice,
+                            rec_slice,
+                            hash_slot,
+                        });
+                    }
+
+                    if offset_overflow {
+                        drop(permit);
+                        return Ok(None);
+                    }
+
+                    let abort_flag = AtomicBool::new(false);
+                    let io_corrupt_flag = AtomicBool::new(false);
+                    let file_ref = &file;
+                    let abort_ref = &abort_flag;
+                    let corrupt_ref = &io_corrupt_flag;
+                    let mut boundary_buf_opt: Option<&mut [u8]> = if boundary_take > 0 {
+                        Some(&mut self.staging[..boundary_take])
+                    } else {
+                        None
+                    };
+
+                    let run_bucket = |tasks: Vec<ChunkTask1173<'_>>,
+                                      mut bbuf: Option<&mut [u8]>|
+                     -> (f64, f64) {
+                        let mut r_ms = 0.0f64;
+                        let mut s_ms = 0.0f64;
+                        for task in tasks {
+                            if abort_ref.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let tr = std::time::Instant::now();
+                            if !task.kv_slice.is_empty()
+                                && pread_exact_at_1173(file_ref, task.kv_slice, task.file_off)
+                                    .is_err()
+                            {
+                                corrupt_ref.store(true, Ordering::Release);
+                                abort_ref.store(true, Ordering::Release);
+                                break;
+                            }
+                            if !task.rec_slice.is_empty() {
+                                let Some(rec_off) =
+                                    task.file_off.checked_add(task.kv_slice.len() as u64)
+                                else {
+                                    corrupt_ref.store(true, Ordering::Release);
+                                    abort_ref.store(true, Ordering::Release);
+                                    break;
+                                };
+                                if pread_exact_at_1173(file_ref, task.rec_slice, rec_off).is_err() {
+                                    corrupt_ref.store(true, Ordering::Release);
+                                    abort_ref.store(true, Ordering::Release);
+                                    break;
+                                }
+                            }
+                            r_ms += tr.elapsed().as_secs_f64() * 1e3;
+
+                            let ts = std::time::Instant::now();
+                            let hex = if task.rec_slice.is_empty() {
+                                sha256_ascii_hex_with_backend(task.kv_slice, backend)
+                            } else if task.kv_slice.is_empty() {
+                                sha256_ascii_hex_with_backend(task.rec_slice, backend)
+                            } else if let Some(ref mut scratch) = bbuf {
+                                let kp = task.kv_slice.len();
+                                let rp = task.rec_slice.len();
+                                scratch[..kp].copy_from_slice(task.kv_slice);
+                                scratch[kp..kp + rp].copy_from_slice(task.rec_slice);
+                                sha256_ascii_hex_with_backend(&scratch[..kp + rp], backend)
+                            } else {
+                                let mut inc = Sha256Incremental::new(backend);
+                                inc.update(task.kv_slice);
+                                inc.update(task.rec_slice);
+                                inc.finalize_ascii_hex()
+                            };
+                            task.hash_slot.copy_from_slice(&hex);
+                            s_ms += ts.elapsed().as_secs_f64() * 1e3;
+                        }
+                        (r_ms, s_ms)
+                    };
+
+                    let mut spawn_err: Option<String> = None;
+                    let mut join_err = false;
+                    let mut max_read_ms = 0.0f64;
+                    let mut max_sha_ms = 0.0f64;
+
+                    let mut bucket_iter = buckets.into_iter().enumerate();
+                    let (_, caller_tasks) = bucket_iter.next().unwrap();
+                    let caller_bbuf = if boundary_worker == Some(0) {
+                        boundary_buf_opt.take()
+                    } else {
+                        None
+                    };
+
+                    std::thread::scope(|scope| {
+                        let mut handles = Vec::with_capacity(workers.saturating_sub(1));
+                        for (w_idx, tasks) in bucket_iter {
+                            let w_bbuf = if boundary_worker == Some(w_idx) {
+                                boundary_buf_opt.take()
+                            } else {
+                                None
+                            };
+                            match std::thread::Builder::new()
+                                .spawn_scoped(scope, move || run_bucket(tasks, w_bbuf))
+                            {
+                                Ok(h) => handles.push(h),
+                                Err(e) => {
+                                    abort_ref.store(true, Ordering::Release);
+                                    spawn_err = Some(format!(
+                                        "parallel pread NVMe restore worker spawn failed (not file corruption): {e}"
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+
+                        if spawn_err.is_none() {
+                            let (cr, cs) = run_bucket(caller_tasks, caller_bbuf);
+                            max_read_ms = max_read_ms.max(cr);
+                            max_sha_ms = max_sha_ms.max(cs);
+                        }
+
+                        for h in handles {
+                            match h.join() {
+                                Ok((wr, ws)) => {
+                                    max_read_ms = max_read_ms.max(wr);
+                                    max_sha_ms = max_sha_ms.max(ws);
+                                }
+                                Err(_) => {
+                                    join_err = true;
+                                }
+                            }
+                        }
+                    });
+                    drop(permit);
+
+                    if let Some(err) = spawn_err {
+                        return Err(err);
+                    }
+                    if join_err {
+                        return Err(
+                            "parallel pread NVMe restore worker panicked (not file corruption)"
+                                .to_string(),
+                        );
+                    }
+                    if io_corrupt_flag.load(Ordering::Acquire) {
+                        return Ok(None);
+                    }
+
+                    // Positional footer & strict EOF verification at `24 + expected_total` AFTER full join.
+                    let Some(footer_off) = 24u64.checked_add(expected_total as u64) else {
+                        return Ok(None);
+                    };
+                    debug_assert_eq!(
+                        footer_off,
+                        crate::generated_low_ir::nvme_footer_file_offset_1173_ir(
+                            expected_total as u64
+                        )
+                    );
+                    let mut stored_sha = [0u8; 64];
+                    if pread_exact_at_1173(&file, &mut stored_sha, footer_off).is_err() {
+                        return Ok(None);
+                    }
+                    let Some(eof_off) = footer_off.checked_add(64) else {
+                        return Ok(None);
+                    };
+                    if !pread_check_eof_1173(&file, eof_off) {
+                        return Ok(None);
+                    }
+
+                    let t_final = std::time::Instant::now();
+                    let computed = sha256_hex_with_backend(&hash_accum, backend);
+                    let final_sha_ms = t_final.elapsed().as_secs_f64() * 1e3;
+                    if computed.as_bytes() != stored_sha {
+                        return Ok(None);
+                    }
+                    self.last_restore_timings.set(StreamingRestoreTimings {
+                        read_ms: max_read_ms,
+                        sha_ms: max_sha_ms + final_sha_ms,
+                        copy_ms: 0.0,
+                        queue_wait_ms: 0.0,
+                        total_ms: t_total.elapsed().as_secs_f64() * 1e3,
+                    });
+                    return Ok(Some((kv_bytes, rec_bytes)));
+                }
+                drop(permit);
+            }
+        }
 
         // Issue #910 (Arm B): overlap sequential `chunk_stride` (32 MiB) `read_exact` with 3
         // scoped SHA-256 workers (plus 4-way tail drain after EOF) sharing the process-wide
@@ -8590,6 +9002,176 @@ mod streaming_evict_tests {
         assert_eq!(snap.recurrent_bytes.len(), rec_len);
         assert!(snap.kv_bytes.iter().all(|&b| b == 0x5A));
         assert!(snap.recurrent_bytes.iter().all(|&b| b == 0x5A));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn red_green_1173_parallel_pread_restore_exact_parity_boundaries_and_faults() {
+        let dir = std::env::temp_dir().join(format!(
+            "leansonic_1173_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        // 1. Exhaustive boundary matrix: chunk strides (64, 256, 4096), threads (2, 3, 4),
+        //    empty KV, empty rec, boundary -1 / 0 / +1, short tail across all 4 modes.
+        let modes = [
+            DiskRestorePipelineMode::PipelinedRead1Sha3,
+            DiskRestorePipelineMode::ParallelPreadContig4T,
+            DiskRestorePipelineMode::ParallelPreadInterleaved4T,
+            DiskRestorePipelineMode::ParallelPreadContig4TStagingCopy,
+        ];
+        for stride in [64usize, 256, 4096] {
+            let mut ev = StreamingDiskEvictor::open(&dir, stride, 50).unwrap();
+            let cases: &[(usize, usize)] = &[
+                (0, stride * 5 + 17),
+                (stride * 5 + 17, 0),
+                (stride * 3 - 1, stride * 2 + 13),
+                (stride * 3, stride * 2 + 13),
+                (stride * 3 + 1, stride * 2 + 13),
+                (stride * 7 + 3, stride * 4 + 1),
+            ];
+            for (ci, &(kv_len, rec_len)) in cases.iter().enumerate() {
+                let total = kv_len + rec_len;
+                let payload: Vec<u8> = (0..total)
+                    .map(|i| ((i.wrapping_mul(131) ^ (ci * 17)) & 0xFF) as u8)
+                    .collect();
+                let sid = (stride as u64) * 100 + ci as u64 + 1;
+                ev.evict_stream_bytes(
+                    sid,
+                    payload.len(),
+                    |off, dst| {
+                        dst.copy_from_slice(&payload[off..off + dst.len()]);
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap();
+
+                ev.set_restore_pipeline_mode(DiskRestorePipelineMode::PostRead4T);
+                let (ref_kv, ref_rec) = ev
+                    .restore_stream_bytes_into_pair(sid, kv_len, rec_len)
+                    .unwrap()
+                    .expect("PostRead4T baseline restore");
+                assert_eq!(ref_kv.as_slice(), &payload[..kv_len]);
+                assert_eq!(ref_rec.as_slice(), &payload[kv_len..]);
+
+                for threads in [2usize, 3, 4] {
+                    ev.set_sha256_verify_threads(threads);
+                    for &mode in &modes {
+                        ev.set_restore_pipeline_mode(mode);
+                        let (got_kv, got_rec) = ev
+                            .restore_stream_bytes_into_pair(sid, kv_len, rec_len)
+                            .unwrap()
+                            .unwrap_or_else(|| {
+                                panic!("restore failed: stride={stride} ci={ci} t={threads} mode={mode:?}")
+                            });
+                        assert_eq!(got_kv, ref_kv, "KV mismatch {mode:?} t={threads}");
+                        assert_eq!(got_rec, ref_rec, "Rec mismatch {mode:?} t={threads}");
+                    }
+                }
+            }
+        }
+
+        // 2. Corruption, truncation, trailing byte, and permit exhaustion controls.
+        let stride = 256usize;
+        let kv_len = stride * 3 + 19;
+        let rec_len = stride * 2 + 7;
+        let total = kv_len + rec_len;
+        let payload: Vec<u8> = (0..total).map(|i| ((i * 7 + 3) & 0xFF) as u8).collect();
+        let mut ev = StreamingDiskEvictor::open(&dir, stride, 50).unwrap();
+        ev.set_sha256_verify_threads(4);
+
+        for (tag, mode) in [
+            (901u64, DiskRestorePipelineMode::ParallelPreadContig4T),
+            (902u64, DiskRestorePipelineMode::ParallelPreadInterleaved4T),
+            (
+                903u64,
+                DiskRestorePipelineMode::ParallelPreadContig4TStagingCopy,
+            ),
+        ] {
+            ev.set_restore_pipeline_mode(mode);
+            ev.evict_stream_bytes(
+                tag,
+                payload.len(),
+                |off, dst| {
+                    dst.copy_from_slice(&payload[off..off + dst.len()]);
+                    Ok(())
+                },
+                |_| Ok(()),
+            )
+            .unwrap();
+            let path = ev.final_path(tag);
+            let orig = fs::read(&path).unwrap();
+
+            // 1-bit flip in KV, boundary, rec, and footer
+            for flip_off in [24usize, 24 + kv_len - 1, 24 + kv_len, orig.len() - 1] {
+                let mut bad = orig.clone();
+                bad[flip_off] ^= 0x01;
+                fs::write(&path, &bad).unwrap();
+                assert!(
+                    ev.restore_stream_bytes_into_pair(tag, kv_len, rec_len)
+                        .unwrap()
+                        .is_none(),
+                    "1-bit corruption at {flip_off} MUST fail closed under {mode:?}"
+                );
+            }
+            // Truncation (-1 B)
+            fs::write(&path, &orig[..orig.len() - 1]).unwrap();
+            assert!(ev
+                .restore_stream_bytes_into_pair(tag, kv_len, rec_len)
+                .unwrap()
+                .is_none());
+            // Trailing byte (+1 B)
+            let mut ext = orig.clone();
+            ext.push(0xAA);
+            fs::write(&path, &ext).unwrap();
+            assert!(ev
+                .restore_stream_bytes_into_pair(tag, kv_len, rec_len)
+                .unwrap()
+                .is_none());
+
+            // Restore valid file & verify permit exhaustion cleanly falls back without leak!
+            fs::write(&path, &orig).unwrap();
+            let mut held_opt = None;
+            for _ in 0..50 {
+                let g = Sha256WorkerPermit::try_acquire(MAX_EXTRA_SHA256_VERIFY_WORKERS);
+                if g.reserved == MAX_EXTRA_SHA256_VERIFY_WORKERS {
+                    held_opt = Some(g);
+                    break;
+                }
+                drop(g);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let held = held_opt.expect("acquire all Sha256WorkerPermits for exhaustion test");
+            let (kv_fb, rec_fb) = ev
+                .restore_stream_bytes_into_pair(tag, kv_len, rec_len)
+                .unwrap()
+                .expect("permit exhaustion fallback must still restore validly");
+            assert_eq!(kv_fb.as_slice(), &payload[..kv_len]);
+            assert_eq!(rec_fb.as_slice(), &payload[kv_len..]);
+            drop(held);
+            let mut recovered = false;
+            for _ in 0..50 {
+                let check_perm = Sha256WorkerPermit::try_acquire(MAX_EXTRA_SHA256_VERIFY_WORKERS);
+                if check_perm.reserved == MAX_EXTRA_SHA256_VERIFY_WORKERS {
+                    recovered = true;
+                    drop(check_perm);
+                    break;
+                }
+                drop(check_perm);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(
+                recovered,
+                "Sha256WorkerPermit must never leak under {mode:?}"
+            );
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1541,3 +1541,18 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   `INKLING2_CONTROL_TOKEN_IDS`), zero-dependency `parse_inkling_json_tool_calls`, and fail-closed
   `recover_qwen4_reasoning_tool_calls_1172` were authored completely from scratch for LeanSonic;
   zero external code was copied.
+
+## NVMe Opt-In Parallel `pread` + Immediate Per-Chunk SHA-256 Restore (`#1173`)
+
+- **Clean-room inspiration:** *SGLang* (`sgl-project/sglang`, PR `#44776` & Issue `#53712`,
+  `Apache-2.0 License` — bounded parallel storage read with full-join input-order return),
+  *vLLM* (`vllm-project/vllm`, PR `#70902`, `Apache-2.0 License` — bounded concurrent offload
+  loading), *Basalt* (`jesdga95/basalt`, PR `#2705`, `MIT License` — positional offset disk KV
+  reads), *Strata* (`Niko1221/Strata`, PR `#7581`, `MIT License` — restore source selection),
+  *KVStream* (`arXiv:2610.31827`), and *SARIA* (`arXiv:2610.31169`). LeanSonic's Lean 4 SSOT
+  proofs (`spec/LeanSonic/Proofs/HadamardKvStickySlot/DiskRestoreParallelPread1173.lean`:
+  contiguous `[floor(jN/W), floor((j+1)N/W))` and interleaved `c % W` disjointness/coverage,
+  checked `24 + c*stride` chunk and `24 + payload_len` footer offsets, `<= 4` worker cap, and
+  `LowRustIR` emission) and safe `split_at_mut` + `FileExt::read_at` opt-in parallel restore paths
+  in `crates/leansonic-core/src/nvme_prefix_cache.rs` were authored completely from scratch for
+  LeanSonic; zero external code was copied.
