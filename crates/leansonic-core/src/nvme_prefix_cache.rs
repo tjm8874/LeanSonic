@@ -2726,6 +2726,38 @@ impl StreamingDiskParkStore {
     }
 
     #[inline]
+    pub fn disk_budget_bytes(&self) -> usize {
+        self.budget.disk_budget_bytes
+    }
+
+    /// Issue `#1150`: Lean 4 SSOT pre-`#966` total-budget admission gate.
+    /// Returns `true` iff `exact_bytes` is `Some(b)` with `0 < b <= disk_budget_bytes`.
+    /// Distinguishes total-budget overflow (`y > D` or uncomputable size) from free-space
+    /// shortage (`0 < y <= D` with `used + y > D`).
+    #[inline]
+    pub fn can_fit_in_total_budget_1150(&self, exact_bytes: Option<usize>) -> bool {
+        crate::generated_low_ir::can_proceed_disk_park_superseded_1150_ir(
+            exact_bytes.is_some(),
+            exact_bytes.unwrap_or(0) as u64,
+            self.budget.disk_budget_bytes as u64,
+        )
+    }
+
+    /// Issue `#1150`: Snapshot of the first entry's immutable audit metadata
+    /// `(session_id, payload_sha256, last_used_tick, reuse_count, total_bytes)`.
+    pub fn first_entry_audit_meta_1150(&self) -> Option<(u64, String, u64, u64, usize)> {
+        self.entries.first().map(|e| {
+            (
+                e.session_id,
+                e.payload_sha256.clone(),
+                e.last_used_tick,
+                e.reuse_count,
+                e.total_bytes,
+            )
+        })
+    }
+
+    #[inline]
     pub fn staging_bytes(&self) -> usize {
         self.evictor.staging_bytes()
     }
@@ -3018,6 +3050,15 @@ impl StreamingDiskParkStore {
             .ok_or_else(|| "streaming disk park total_bytes overflow".to_string())?;
         if total_bytes == 0 {
             return Err("streaming disk park refuses empty snapshot".to_string());
+        }
+        // Issue #1150: Fail closed BEFORE `#966` `drop_superseded` when `total_bytes > disk_budget_bytes`
+        // so restorable parent history `X` is never destroyed for an incoming snapshot `Y` that
+        // cannot fit even in an empty NVMe store.
+        if !self.can_fit_in_total_budget_1150(Some(total_bytes)) {
+            return Err(format!(
+                "streaming disk park oversized (#1150): need {total_bytes} B > budget {} B",
+                self.budget.disk_budget_bytes,
+            ));
         }
         // Issue #966: Reclaim superseded entries before evicting unrelated sessions.
         let _ = self.drop_superseded(&key, &tokens, incoming_checkpoints);
@@ -5970,6 +6011,317 @@ mod streaming_evict_tests {
                 DiskEvictionMode::Lru => assert!(!long_hit && short_hit),
                 DiskEvictionMode::Value => assert!(long_hit && !short_hit),
             }
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn red_green_1150_disk_oversized_parent_protection_and_boundaries() {
+        let make_tmp = |tag: &str| {
+            let p = std::env::temp_dir().join(format!(
+                "leansonic_1150_{tag}_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            p
+        };
+
+        let x_bytes = 8192usize;
+        let x_toks: Vec<u32> = (0..64).map(|i| 1000 + i).collect();
+        let mut y_ext_toks = x_toks.clone();
+        y_ext_toks.extend(std::iter::repeat_n(60_000u32, 64));
+        let mut t_branch_toks = x_toks.clone();
+        t_branch_toks.extend(std::iter::repeat_n(60_100u32, 128));
+        let unrelated_toks: Vec<u32> = (0..128).map(|i| 90_000 + i).collect();
+
+        // 1. Primary #1150 case: `D == x_bytes < y_bytes` (`y = x + 1`).
+        //    Extension `Y` MUST fail BEFORE `#966` `drop_superseded`, preserving `X` verbatim
+        //    (file, hash, LRU tick, reuse_count, accounting) with 0 `read_chunk` calls.
+        {
+            let dir = make_tmp("oversized_ext");
+            let mut store =
+                StreamingDiskParkStore::open_checked(&dir, x_bytes, 4096, 100, true).unwrap();
+            assert!(!store.can_fit_in_total_budget_1150(None));
+            assert!(!store.can_fit_in_total_budget_1150(Some(0)));
+            assert!(store.can_fit_in_total_budget_1150(Some(x_bytes - 1)));
+            assert!(store.can_fit_in_total_budget_1150(Some(x_bytes)));
+            assert!(!store.can_fit_in_total_budget_1150(Some(x_bytes + 1)));
+
+            let kx = crate::sticky_slot::PromptParkKey::from_tokens_with_loop(
+                "q4", "fp16", &x_toks, "", 1,
+            );
+            let x_payload = vec![0x5Au8; x_bytes];
+            store
+                .stream_park_byte_stream_with_checkpoints_and_purity(
+                    kx,
+                    x_toks.clone(),
+                    x_bytes,
+                    0,
+                    &[],
+                    true,
+                    |off, dst| {
+                        dst.copy_from_slice(&x_payload[off..off + dst.len()]);
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap();
+
+            let before_meta = store.first_entry_audit_meta_1150().unwrap();
+            let before_path = store.first_entry_file_path().unwrap();
+            let before_file_len = fs::metadata(&before_path).unwrap().len();
+            let before_budget = store.budget_state();
+
+            let ky = crate::sticky_slot::PromptParkKey::from_tokens_with_loop(
+                "q4",
+                "fp16",
+                &y_ext_toks,
+                "",
+                1,
+            );
+            let mut chunk_reads = 0usize;
+            let err = store
+                .stream_park_byte_stream_with_checkpoints_and_purity(
+                    ky,
+                    y_ext_toks.clone(),
+                    x_bytes + 1,
+                    0,
+                    &[],
+                    true,
+                    |_, _| {
+                        chunk_reads += 1;
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap_err();
+            assert!(err.contains("oversized (#1150)"), "unexpected err: {err}");
+            assert_eq!(chunk_reads, 0, "oversized Y must perform 0 D2H/chunk reads");
+            assert_eq!(store.superseded_drops, 0, "parent X must NOT be dropped");
+            assert_eq!(store.evictions, 0, "parent X must NOT be evicted");
+            assert_eq!(store.len(), 1);
+            assert_eq!(store.first_entry_audit_meta_1150().unwrap(), before_meta);
+            assert_eq!(store.budget_state(), before_budget);
+            assert_eq!(fs::metadata(&before_path).unwrap().len(), before_file_len);
+
+            // Branch `T = X + [60100]*128` restores `X` cleanly (1 restore)!
+            let hit = store
+                .restore_longest_prefix_respelled_matching(
+                    "q4",
+                    "fp16",
+                    &t_branch_toks,
+                    "",
+                    1,
+                    None,
+                    |_| true,
+                )
+                .unwrap();
+            assert!(hit.is_some());
+            assert_eq!(hit.unwrap().0, x_toks.len());
+            assert_eq!(store.restores, 1);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 2. Exact boundary `y == D` (`D == y_bytes`) MUST pass `#1150`, drop superseded `X` via `#966`,
+        //    and admit `Y` cleanly. Also test `y == D - 1` (`y_bytes < D` with `x + y > D` free shortage).
+        for (tag, budget) in [
+            ("exact_y_eq_d", 12_288usize),
+            ("shortage_y_lt_d", 12_289usize),
+        ] {
+            let dir = make_tmp(tag);
+            let y_bytes = 12_288usize;
+            let mut store =
+                StreamingDiskParkStore::open_checked(&dir, budget, 4096, 100, true).unwrap();
+            let kx = crate::sticky_slot::PromptParkKey::from_tokens_with_loop(
+                "q4", "fp16", &x_toks, "", 1,
+            );
+            let x_payload = vec![0x33u8; x_bytes];
+            store
+                .stream_park_byte_stream_with_checkpoints_and_purity(
+                    kx,
+                    x_toks.clone(),
+                    x_bytes,
+                    0,
+                    &[],
+                    true,
+                    |off, dst| {
+                        dst.copy_from_slice(&x_payload[off..off + dst.len()]);
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap();
+
+            let ky = crate::sticky_slot::PromptParkKey::from_tokens_with_loop(
+                "q4",
+                "fp16",
+                &y_ext_toks,
+                "",
+                1,
+            );
+            let y_payload = vec![0x77u8; y_bytes];
+            let rcpt = store
+                .stream_park_byte_stream_with_checkpoints_and_purity(
+                    ky,
+                    y_ext_toks.clone(),
+                    y_bytes,
+                    0,
+                    &[],
+                    true,
+                    |off, dst| {
+                        dst.copy_from_slice(&y_payload[off..off + dst.len()]);
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                )
+                .expect("y <= D must pass #1150 and reclaim superseded X");
+            assert_eq!(rcpt.total_bytes, y_bytes);
+            assert_eq!(store.superseded_drops, 1);
+            assert_eq!(store.evictions, 0);
+            assert_eq!(store.len(), 1);
+            assert_eq!(store.budget_state().total_disk_bytes, y_bytes);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 3. Unrelated `Y` controls: `y > D` preserves `X` (0 evictions), `y <= D` with `x + y > D`
+        //    evicts `X` normally via `#1131`.
+        {
+            let dir = make_tmp("unrelated_ctrl");
+            let mut store =
+                StreamingDiskParkStore::open_checked(&dir, x_bytes, 4096, 100, true).unwrap();
+            let kx = crate::sticky_slot::PromptParkKey::from_tokens_with_loop(
+                "q4", "fp16", &x_toks, "", 1,
+            );
+            let x_payload = vec![0x44u8; x_bytes];
+            store
+                .stream_park_byte_stream_with_checkpoints_and_purity(
+                    kx,
+                    x_toks.clone(),
+                    x_bytes,
+                    0,
+                    &[],
+                    true,
+                    |off, dst| {
+                        dst.copy_from_slice(&x_payload[off..off + dst.len()]);
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap();
+            let ku = crate::sticky_slot::PromptParkKey::from_tokens_with_loop(
+                "q4",
+                "fp16",
+                &unrelated_toks,
+                "",
+                1,
+            );
+            assert!(store
+                .stream_park_byte_stream_with_checkpoints_and_purity(
+                    ku.clone(),
+                    unrelated_toks.clone(),
+                    x_bytes + 1,
+                    0,
+                    &[],
+                    true,
+                    |_, _| Ok(()),
+                    |_| Ok(()),
+                )
+                .is_err());
+            assert_eq!(store.evictions, 0);
+            assert_eq!(store.len(), 1);
+
+            // Now `y == D` unrelated -> evicts `X` via `#1131` and admits `U`.
+            let u_payload = vec![0x88u8; x_bytes];
+            store
+                .stream_park_byte_stream_with_checkpoints_and_purity(
+                    ku,
+                    unrelated_toks.clone(),
+                    x_bytes,
+                    0,
+                    &[],
+                    true,
+                    |off, dst| {
+                        dst.copy_from_slice(&u_payload[off..off + dst.len()]);
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap();
+            assert_eq!(store.evictions, 1);
+            assert_eq!(store.len(), 1);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 4. Tail-rewrite with shared checkpoint (`#966`): blocked when `y > D`, drops when `y == D`.
+        {
+            let dir = make_tmp("tail_rewrite_ckpt");
+            let mut store =
+                StreamingDiskParkStore::open_checked(&dir, x_bytes, 4096, 100, true).unwrap();
+            let mut x_tail = x_toks.clone();
+            x_tail[60..64].fill(777);
+            let mut y_tail = x_toks.clone();
+            y_tail[60..64].fill(888);
+            let kx = crate::sticky_slot::PromptParkKey::from_tokens_with_loop(
+                "q4", "fp16", &x_tail, "", 1,
+            );
+            let ky = crate::sticky_slot::PromptParkKey::from_tokens_with_loop(
+                "q4", "fp16", &y_tail, "", 1,
+            );
+            let payload = vec![0x22u8; x_bytes];
+            store
+                .stream_park_byte_stream_with_checkpoints_and_purity(
+                    kx,
+                    x_tail,
+                    x_bytes,
+                    0,
+                    &[],
+                    true,
+                    |off, dst| {
+                        dst.copy_from_slice(&payload[off..off + dst.len()]);
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap();
+            // Oversized tail rewrite WITH shared checkpoint at 60: must NOT drop `X`!
+            assert!(store
+                .stream_park_byte_stream_with_checkpoints_and_purity(
+                    ky.clone(),
+                    y_tail.clone(),
+                    x_bytes + 1,
+                    0,
+                    &[60],
+                    true,
+                    |_, _| Ok(()),
+                    |_| Ok(()),
+                )
+                .is_err());
+            assert_eq!(store.superseded_drops, 0);
+            assert_eq!(store.len(), 1);
+
+            // Fitting (`y == D`) tail rewrite WITHOUT checkpoint: does NOT supersede (falls back to LRU evict).
+            // Fitting (`y == D`) tail rewrite WITH checkpoint at 60: supersedes via `#966` (`superseded_drops == 1`)!
+            store
+                .stream_park_byte_stream_with_checkpoints_and_purity(
+                    ky,
+                    y_tail,
+                    x_bytes,
+                    0,
+                    &[60],
+                    true,
+                    |off, dst| {
+                        dst.copy_from_slice(&payload[off..off + dst.len()]);
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap();
+            assert_eq!(store.superseded_drops, 1);
             let _ = fs::remove_dir_all(&dir);
         }
     }

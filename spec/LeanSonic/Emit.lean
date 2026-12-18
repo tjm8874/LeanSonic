@@ -1526,6 +1526,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.Qwen38Ssot1117.qwen38Ssot1117Fns ++
         LeanSonic.Proofs.reasoningHistoryCache1130Fns ++
         LeanSonic.Proofs.diskValueEvict1131Fns ++
+        LeanSonic.Proofs.DiskOversizedParentGuard1150.diskOversizedParentGuard1150Fns ++
         LeanSonic.Proofs.ServingBpePipelineSsot1129.servingBpePipelineSsot1129Fns))
   IO.FS.writeFile perfLawsJsonPath LeanSonic.Core.PerfBound.emitPerfLawsSsotJson
   IO.println s!"[leansonic-gen] Verified proofs OK -> emitted {rsPath}, {cuhPath}, {cfgRsPath}, {cfgMdPath}, {featRsPath}, {skuRsPath}, {niRsPath}, {archMdPath}, {emitKernelPath}, {lowIrRsPath}, and {perfLawsJsonPath}"
