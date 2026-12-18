@@ -17740,4 +17740,597 @@ mod qwen4_668_tests {
         }
         let _ = std::fs::remove_dir_all(&disk_dir);
     }
+
+    /// Issue `#1151`: Real-GPU Blackwell ABBA benchmark & controls for NVMe same-key same-size
+    /// overwrite pre-eviction reclaim (`D = 3 GiB`, `X, Y = 65,536`, `2s <= D < 3s`).
+    #[test]
+    #[ignore]
+    fn bench_disk_same_key_reclaim_1151_abba() {
+        use leansonic_core::nvme_prefix_cache::DiskEvictionMode;
+        use std::path::Path;
+        use std::time::Instant;
+
+        let dir = std::env::var("Q4_TEST_WEIGHTS_DIR")
+            .unwrap_or_else(|_| "/models/canonical/qwen4-35b-a3b-nvfp4-mtp1207".to_string());
+        if !Path::new(&dir).exists() {
+            eprintln!("skip #1151 bench: {dir} not found");
+            return;
+        }
+        let disk_dir = std::env::var("Q4_1151_DISK_DIR")
+            .unwrap_or_else(|_| "/tmp/leansonic_disk_park_1151".to_string());
+        let rounds: usize = std::env::var("Q4_1151_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(12);
+        let gen_tokens: usize = std::env::var("Q4_1151_GEN")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(32);
+        let only_filter = std::env::var("Q4_1151_ONLY").ok();
+        let _ = std::fs::remove_dir_all(&disk_dir);
+
+        let max_ctx = 66_048usize;
+        let mut gpu = Qwen4GpuEngine::load_from_dir(Path::new(&dir), max_ctx).expect("load Q4");
+        gpu.init_slots(1).expect("init_slots(1)");
+        let kv_is_nvfp4 = gpu.kv_is_nvfp4();
+        let kv_label = gpu.kv_mode_label().to_string();
+        let max_b = gpu.prefill_max_b();
+        eprintln!(
+            "[#1151] Loaded Q4 kv={kv_label} max_ctx={max_ctx} max_b={max_b} rounds={rounds} gen={gen_tokens}"
+        );
+
+        let read_rss_mib = || -> (f64, f64) {
+            let txt = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+            let mut cur = 0.0;
+            let mut hwm = 0.0;
+            for line in txt.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:") {
+                    if let Some(kb) = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse::<f64>().ok())
+                    {
+                        cur = kb / 1024.0;
+                    }
+                } else if let Some(rest) = line.strip_prefix("VmHWM:") {
+                    if let Some(kb) = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse::<f64>().ok())
+                    {
+                        hwm = kb / 1024.0;
+                    }
+                }
+            }
+            (cur, hwm)
+        };
+        let vram_used_mib = |g: &Qwen4GpuEngine| -> f64 {
+            let (free, tot) = g.ctx.mem_info().unwrap_or((0, 0));
+            tot.saturating_sub(free) as f64 / (1024.0 * 1024.0)
+        };
+        let med = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|x, y| x.total_cmp(y));
+            let n = v.len();
+            if n == 0 {
+                0.0
+            } else if n % 2 == 1 {
+                v[n / 2]
+            } else {
+                0.5 * (v[n / 2 - 1] + v[n / 2])
+            }
+        };
+        let p95 = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|x, y| x.total_cmp(y));
+            if v.is_empty() {
+                return 0.0;
+            }
+            let idx = ((v.len() as f64 * 0.95).ceil() as usize)
+                .saturating_sub(1)
+                .min(v.len() - 1);
+            v[idx]
+        };
+        let dir_actual_bytes = |p: &str| -> u64 {
+            std::fs::read_dir(p)
+                .map(|rd| {
+                    rd.filter_map(|e| e.ok())
+                        .filter_map(|e| e.metadata().ok())
+                        .filter(|m| m.is_file())
+                        .map(|m| m.len())
+                        .sum()
+                })
+                .unwrap_or(0)
+        };
+
+        let x_base: Vec<u32> = (0..65_536usize)
+            .map(|i| 1_000 + ((i * 7 + 3) % 28_000) as u32)
+            .collect();
+        let y_base: Vec<u32> = (0..65_536usize)
+            .map(|i| 31_000 + ((i * 11 + 5) % 28_000) as u32)
+            .collect();
+        let z_short: Vec<u32> = (0..512usize).map(|i| 61_000 + i as u32).collect();
+        let mut t_branch = x_base.clone();
+        t_branch.extend(std::iter::repeat_n(60_100u32, 128));
+        let mut y_revisit = y_base.clone();
+        y_revisit.extend(std::iter::repeat_n(60_200u32, 128));
+
+        let run_cold_ref = |g: &mut Qwen4GpuEngine, prompt: &[u32]| -> (Vec<u32>, Vec<String>) {
+            g.reset_slot(0).expect("reset 0");
+            let mut cur = g.prefill_slot_chunk(0, prompt, true).expect("cold prefill");
+            let mut ids = vec![cur];
+            let mut hashes = vec![f32_slice_sha256(&g.read_logits().unwrap())];
+            for _ in 1..gen_tokens {
+                cur = g
+                    .forward_batch_decode_slots(&[0], &[cur])
+                    .expect("cold dec")[0];
+                ids.push(cur);
+                hashes.push(f32_slice_sha256(&g.read_logits().unwrap()));
+            }
+            (ids, hashes)
+        };
+
+        let is_memcheck = only_filter.as_deref() == Some("memcheck");
+        let (ref_t_ids, ref_t_hashes) = run_cold_ref(&mut gpu, &t_branch);
+        let (ref_y_ids, ref_y_hashes) = if !is_memcheck {
+            run_cold_ref(&mut gpu, &y_revisit)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        gpu.reset_slot(0).unwrap();
+        let _ = gpu.prefill_slot_chunk(0, &x_base, false).unwrap();
+        let s_x = gpu
+            .exact_stream_park_bytes(0, GdnRestQuantMode::ExactFp32)
+            .expect("exact X");
+        let seed_x = gpu
+            .park_slot_snapshot(0, GdnRestQuantMode::ExactFp32)
+            .unwrap();
+
+        gpu.reset_slot(0).unwrap();
+        let _ = gpu.prefill_slot_chunk(0, &y_base, false).unwrap();
+        let s_y = gpu
+            .exact_stream_park_bytes(0, GdnRestQuantMode::ExactFp32)
+            .expect("exact Y");
+        let seed_y = gpu
+            .park_slot_snapshot(0, GdnRestQuantMode::ExactFp32)
+            .unwrap();
+
+        assert_eq!(
+            s_x, s_y,
+            "X and Y must have identical stream-park byte size s"
+        );
+        let s = s_x;
+        let gib3 = 3usize * 1024 * 1024 * 1024;
+        assert!(2 * s <= gib3 && gib3 < 3 * s, "2s <= 3GiB < 3s required");
+        eprintln!(
+            "[#1151] Exact size s={s} B | 2s={} B <= 3GiB={gib3} B < 3s={} B",
+            2 * s,
+            3 * s
+        );
+
+        let ram_256m = 256usize * 1024 * 1024;
+
+        let setup_xy_overwrite = |g: &mut Qwen4GpuEngine,
+                                  budget: usize,
+                                  arm_b: bool,
+                                  mode: DiskEvictionMode|
+         -> (
+            Q4SlotCacheManager,
+            (u64, String, u64, u64, usize, std::path::PathBuf),
+            u64,
+        ) {
+            let _ = std::fs::remove_dir_all(&disk_dir);
+            let mut mgr = Q4SlotCacheManager::new(1, ram_256m, kv_is_nvfp4, &kv_label);
+            mgr.gdn_mode = GdnRestQuantMode::ExactFp32;
+            mgr.park_mode = PromptParkMode::Auto;
+            mgr.attach_streaming_disk_park(&disk_dir, budget, false)
+                .expect("attach disk");
+            {
+                let d = mgr.disk_park.as_mut().unwrap();
+                d.set_eviction_mode(mode);
+                d.enable_same_key_reclaim_1151 = arm_b;
+            }
+
+            // 1. Park X on disk: load X -> release_completed -> acquire Y triggers parking X
+            let (sx, _, _) = mgr.acquire_and_prepare_respelled(g, &x_base, None).unwrap();
+            assert_eq!(sx, 0);
+            g.restore_slot_snapshot(0, &seed_x, GdnRestQuantMode::ExactFp32)
+                .unwrap();
+            mgr.release_completed(g, 0, x_base.clone());
+
+            let (sy, _, _) = mgr.acquire_and_prepare_respelled(g, &y_base, None).unwrap();
+            assert_eq!(sy, 0);
+            assert_eq!(mgr.disk_park.as_ref().unwrap().len(), 1);
+            g.restore_slot_snapshot(0, &seed_y, GdnRestQuantMode::ExactFp32)
+                .unwrap();
+            mgr.release_completed(g, 0, y_base.clone());
+
+            // 2. Acquire unrelated short Z (512 tok < auto-park threshold) -> parks Y on disk!
+            let (sz, _, _) = mgr
+                .acquire_and_prepare_respelled(g, &z_short, None)
+                .unwrap();
+            assert_eq!(sz, 0);
+            assert_eq!(mgr.disk_park.as_ref().unwrap().len(), 2, "disk=[X, Y]");
+            mgr.release_completed(g, 0, z_short.clone());
+
+            // 3. Re-submit exact Y (strict prefix match does NOT hit equal-length Y) -> GPU holds fresh Y!
+            let (sy2, r_y2, _) = mgr.acquire_and_prepare_respelled(g, &y_base, None).unwrap();
+            assert_eq!(sy2, 0);
+            assert_eq!(r_y2, 0, "equal-length Y must not strict-prefix hit");
+            g.restore_slot_snapshot(0, &seed_y, GdnRestQuantMode::ExactFp32)
+                .unwrap();
+            mgr.gdn_store.purge_slot(0);
+            mgr.release_completed(g, 0, y_base.clone());
+
+            let d = mgr.disk_park.as_ref().unwrap();
+            assert_eq!(d.len(), 2, "disk must hold [X, old_Y]");
+            assert_eq!(mgr.gdn_store.len(), 0, "ev_ckpts=[]");
+            let x_meta = d
+                .entry_audit_meta_by_first_tok_1151(x_base[0])
+                .expect("X meta");
+            let x_flen = std::fs::metadata(&x_meta.5).unwrap().len();
+            let _ = std::process::Command::new("sync").status();
+            (mgr, x_meta, x_flen)
+        };
+
+        struct TurnMetrics1151 {
+            ttft_ms: f64,
+            dec_tps: f64,
+            reuse: usize,
+            rows: usize,
+            write_ms: f64,
+            read_ms: f64,
+            sha_ms: f64,
+            h2d_ms: f64,
+            prefill_ms: f64,
+            vram_mib: f64,
+            rss_mib: f64,
+            pool_spare_bytes: usize,
+            disk_file_bytes: u64,
+            accounted_bytes: usize,
+            pending_unlinks: usize,
+        }
+
+        let run_turn_verify = |g: &mut Qwen4GpuEngine,
+                               mgr: &mut Q4SlotCacheManager,
+                               prompt: &[u32],
+                               ref_ids: &[u32],
+                               ref_hashes: &[String]|
+         -> TurnMetrics1151 {
+            let t0 = Instant::now();
+            let t_acq0 = Instant::now();
+            let (slot, reuse, _) = mgr
+                .acquire_and_prepare_respelled(g, prompt, None)
+                .expect("acquire");
+            let acq_ms = t_acq0.elapsed().as_secs_f64() * 1e3;
+            let (write_ms, read_ms, sha_ms, h2d_ms) = if let Some(ref d) = mgr.disk_park {
+                let et = d.last_evict_timings();
+                let rt = d.last_restore_timings();
+                let w_ms = et.total_ms;
+                let r_ms = if reuse > 0 { rt.read_ms } else { 0.0 };
+                let s_ms = if reuse > 0 { rt.sha_ms } else { 0.0 };
+                let h_ms = if reuse > 0 {
+                    (acq_ms - rt.total_ms - w_ms).max(0.0)
+                } else {
+                    0.0
+                };
+                (w_ms, r_ms, s_ms, h_ms)
+            } else {
+                (0.0, 0.0, 0.0, 0.0)
+            };
+            let suffix = &prompt[reuse..];
+            let t_pf0 = Instant::now();
+            let mut cur = g.prefill_slot_chunk(slot, suffix, true).expect("prefill");
+            let prefill_ms = t_pf0.elapsed().as_secs_f64() * 1e3;
+            let ttft_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+            let mut ids = vec![cur];
+            let mut hashes = vec![f32_slice_sha256(&g.read_logits().unwrap())];
+            let t_dec0 = Instant::now();
+            for _ in 1..gen_tokens {
+                cur = g
+                    .forward_batch_decode_slots(&[slot], &[cur])
+                    .expect("decode")[0];
+                ids.push(cur);
+                hashes.push(f32_slice_sha256(&g.read_logits().unwrap()));
+            }
+            let dec_s = t_dec0.elapsed().as_secs_f64().max(1e-9);
+            let dec_tps = gen_tokens.saturating_sub(1) as f64 / dec_s;
+
+            if !ref_ids.is_empty() {
+                assert_eq!(ids, ref_ids, "0-ULP token ID mismatch");
+                assert_eq!(hashes, ref_hashes, "0-ULP logits SHA-256 mismatch");
+            }
+            let vram = vram_used_mib(g);
+            let (rss, _) = read_rss_mib();
+            let pool_spare = mgr.park_pool.used_bytes() + mgr.park_pool.spare_kv_bytes();
+            let st = mgr.disk_park.as_ref().unwrap().budget_state();
+            let pending = mgr.disk_park.as_ref().unwrap().pending_unlink_count_1106();
+            let file_bytes = dir_actual_bytes(&disk_dir);
+            mgr.release_completed(g, slot, prompt.to_vec());
+            TurnMetrics1151 {
+                ttft_ms,
+                dec_tps,
+                reuse,
+                rows: suffix.len(),
+                write_ms,
+                read_ms,
+                sha_ms,
+                h2d_ms,
+                prefill_ms,
+                vram_mib: vram,
+                rss_mib: rss,
+                pool_spare_bytes: pool_spare,
+                disk_file_bytes: file_bytes,
+                accounted_bytes: st.accounted_bytes(),
+                pending_unlinks: pending,
+            }
+        };
+
+        if is_memcheck {
+            let (mut mgr, _, _) = setup_xy_overwrite(&mut gpu, gib3, true, DiskEvictionMode::Value);
+            let m = run_turn_verify(&mut gpu, &mut mgr, &t_branch, &ref_t_ids, &ref_t_hashes);
+            assert_eq!(m.reuse, 65_536);
+            assert_eq!(m.rows, 128);
+            assert_eq!(mgr.disk_park.as_ref().unwrap().same_key_reclaims_1151, 1);
+            assert_eq!(mgr.disk_park.as_ref().unwrap().evictions, 0);
+            let _ = std::fs::remove_dir_all(&disk_dir);
+            eprintln!("[#1151 MEMCHECK HARNESS] PASSED 100% 0-ULP!");
+            return;
+        }
+
+        // === 1. Primary ABBA (N=12, Warm & Cold Page Cache Separated): D = 3 GiB ===
+        for (label, cold_os) in [("primary_warm", false), ("primary_cold", true)] {
+            if let Some(ref f) = only_filter {
+                if f != label {
+                    continue;
+                }
+            }
+            for arm_b in [false, true] {
+                let (mut mgr, _, _) =
+                    setup_xy_overwrite(&mut gpu, gib3, arm_b, DiskEvictionMode::Value);
+                if cold_os {
+                    mgr.disk_park.as_ref().unwrap().drop_all_page_caches();
+                }
+                let _ = run_turn_verify(&mut gpu, &mut mgr, &t_branch, &ref_t_ids, &ref_t_hashes);
+            }
+
+            let mut a_ttft = Vec::new();
+            let mut b_ttft = Vec::new();
+            let mut a_dec = Vec::new();
+            let mut b_dec = Vec::new();
+            let mut a_vram = Vec::new();
+            let mut b_vram = Vec::new();
+            let mut a_rss = Vec::new();
+            let mut b_rss = Vec::new();
+            let mut b_write = Vec::new();
+            let mut b_read = Vec::new();
+            let mut b_sha = Vec::new();
+            let mut b_h2d = Vec::new();
+            let mut b_pf = Vec::new();
+            let mut a_pf = Vec::new();
+            let mut wins = 0usize;
+            let mut last_meta = (0usize, 0usize, 0usize, 0usize, 0u64, 0usize, 0usize, 0usize);
+
+            for r in 0..rounds {
+                let order = if r % 2 == 0 {
+                    [false, true]
+                } else {
+                    [true, false]
+                };
+                let (mut ra, mut rb) = (0.0, 0.0);
+                for arm_b in order {
+                    let (mut mgr, x_before, x_flen) =
+                        setup_xy_overwrite(&mut gpu, gib3, arm_b, DiskEvictionMode::Value);
+                    if cold_os {
+                        mgr.disk_park.as_ref().unwrap().drop_all_page_caches();
+                    }
+                    let m =
+                        run_turn_verify(&mut gpu, &mut mgr, &t_branch, &ref_t_ids, &ref_t_hashes);
+                    let disk = mgr.disk_park.as_ref().unwrap();
+                    let st = disk.budget_state();
+                    assert_eq!(st.open_read_retained_bytes, 0);
+                    assert_eq!(st.queued_write_bytes, 0);
+                    assert!(st.accounted_bytes() <= st.disk_budget_bytes);
+                    assert_eq!(
+                        disk.parks, 3,
+                        "new_Y written once in both arms (X, old_Y, new_Y)"
+                    );
+                    if arm_b {
+                        assert_eq!(m.reuse, 65_536);
+                        assert_eq!(m.rows, 128);
+                        assert_eq!(disk.same_key_reclaims_1151, 1);
+                        assert_eq!(disk.evictions, 0, "Arm B must not evict X");
+                        assert_eq!(disk.len(), 2, "disk retains [X, new_Y]");
+                        let x_after = disk.entry_audit_meta_by_first_tok_1151(x_base[0]).unwrap();
+                        assert_eq!(x_after.0, x_before.0);
+                        assert_eq!(x_after.1, x_before.1);
+                        assert_eq!(x_after.3, x_before.3 + 1);
+                        assert_eq!(std::fs::metadata(&x_after.5).unwrap().len(), x_flen);
+                        rb = m.ttft_ms;
+                        b_ttft.push(m.ttft_ms);
+                        b_dec.push(m.dec_tps);
+                        b_vram.push(m.vram_mib);
+                        b_rss.push(m.rss_mib);
+                        b_write.push(m.write_ms);
+                        b_read.push(m.read_ms);
+                        b_sha.push(m.sha_ms);
+                        b_h2d.push(m.h2d_ms);
+                        b_pf.push(m.prefill_ms);
+                        last_meta.1 = m.reuse;
+                        last_meta.3 = m.rows;
+                        last_meta.4 = m.disk_file_bytes;
+                        last_meta.5 = m.pool_spare_bytes;
+                        last_meta.6 = m.pending_unlinks;
+                        last_meta.7 = m.accounted_bytes;
+                    } else {
+                        assert_eq!(m.reuse, 0);
+                        assert_eq!(m.rows, 65_664);
+                        assert_eq!(disk.evictions, 1, "Arm A evicts X");
+                        assert_eq!(disk.len(), 1, "Arm A loses X and keeps only new_Y");
+                        ra = m.ttft_ms;
+                        a_ttft.push(m.ttft_ms);
+                        a_dec.push(m.dec_tps);
+                        a_vram.push(m.vram_mib);
+                        a_rss.push(m.rss_mib);
+                        a_pf.push(m.prefill_ms);
+                        last_meta.0 = m.reuse;
+                        last_meta.2 = m.rows;
+                    }
+                }
+                if rb < ra {
+                    wins += 1;
+                }
+            }
+            let am = med(&mut a_ttft);
+            let bm = med(&mut b_ttft);
+            let ap95 = p95(&mut a_ttft);
+            let bp95 = p95(&mut b_ttft);
+            let pct = (bm - am) / am.max(1e-6) * 100.0;
+            let adm = med(&mut a_dec);
+            let bdm = med(&mut b_dec);
+            let dpct = (bdm - adm) / adm.max(1e-6) * 100.0;
+            let av = med(&mut a_vram);
+            let bv = med(&mut b_vram);
+            let ar = med(&mut a_rss);
+            let br = med(&mut b_rss);
+            let (_, hwm) = read_rss_mib();
+            eprintln!(
+                "[#1151 ABBA] {label:14} | reuse: {:5}->{:5} | rows: {:5}->{:5} | TTFT med: {am:7.2}->{bm:7.2}ms ({pct:+6.2}%, {wins}/{rounds}) p95: {ap95:7.2}->{bp95:7.2}ms | dec: {adm:.1}->{bdm:.1} ({dpct:+.2}%) | phases(B): w={:.1} r={:.1} sha={:.1} h2d={:.1} pf={:.1}ms (A pf={:.1}ms) | vram: {av:.0}->{bv:.0}MiB ({:+.0}) | rss: {ar:.0}->{br:.0}MiB (HWM {hwm:.0}) | pool+spare={}B file={}B acct={}B pend={}",
+                last_meta.0,
+                last_meta.1,
+                last_meta.2,
+                last_meta.3,
+                med(&mut b_write),
+                med(&mut b_read),
+                med(&mut b_sha),
+                med(&mut b_h2d),
+                med(&mut b_pf),
+                med(&mut a_pf),
+                bv - av,
+                last_meta.5,
+                last_meta.4,
+                last_meta.7,
+                last_meta.6,
+            );
+            if !cold_os {
+                assert!(
+                    pct <= -20.0,
+                    "{label}: expected >=20% TTFT reduction, got {pct:+.2}%"
+                );
+                if rounds >= 12 {
+                    assert!(
+                        wins >= 10,
+                        "{label}: expected >=10/12 wins, got {wins}/{rounds}"
+                    );
+                }
+            } else {
+                assert!(pct <= 2.0, "{label}: cold TTFT regression {pct:+.2}%");
+            }
+            assert!(dpct >= -2.0, "{label}: decode regression {dpct:+.2}%");
+            assert!(
+                bv - av <= 16.0,
+                "{label}: VRAM delta {:.1} > 16 MiB",
+                bv - av
+            );
+        }
+
+        // === 2. Controls & Boundaries (D=3s ABBA, Y+128 revisit, D=2s, D=3s-1, LRU, unlink fail) ===
+        if only_filter.as_deref().is_none_or(|f| f == "controls") {
+            // 2a. Generous `D == 3s` ABBA control: both arms keep X, `#1151` stays off, <= 2% delta
+            // Warmup pair (not recorded) to stabilize ext4 NVMe writeback before timing
+            for arm_b in [false, true] {
+                let (mut mgr, _, _) =
+                    setup_xy_overwrite(&mut gpu, 3 * s, arm_b, DiskEvictionMode::Value);
+                let _ = run_turn_verify(&mut gpu, &mut mgr, &t_branch, &ref_t_ids, &ref_t_hashes);
+            }
+            let mut a3 = Vec::new();
+            let mut b3 = Vec::new();
+            let mut a3_dec = Vec::new();
+            let mut b3_dec = Vec::new();
+            for r in 0..rounds {
+                let order = if r % 2 == 0 {
+                    [false, true]
+                } else {
+                    [true, false]
+                };
+                for arm_b in order {
+                    let (mut mgr, _, _) =
+                        setup_xy_overwrite(&mut gpu, 3 * s, arm_b, DiskEvictionMode::Value);
+                    let m =
+                        run_turn_verify(&mut gpu, &mut mgr, &t_branch, &ref_t_ids, &ref_t_hashes);
+                    assert_eq!(m.reuse, 65_536);
+                    assert_eq!(mgr.disk_park.as_ref().unwrap().same_key_reclaims_1151, 0);
+                    if arm_b {
+                        b3.push(m.ttft_ms);
+                        b3_dec.push(m.dec_tps);
+                    } else {
+                        a3.push(m.ttft_ms);
+                        a3_dec.push(m.dec_tps);
+                    }
+                }
+            }
+            let am3 = med(&mut a3);
+            let bm3 = med(&mut b3);
+            let med_pct = (bm3 - am3) / am3.max(1e-6) * 100.0;
+            let ap95 = p95(&mut a3);
+            let bp95 = p95(&mut b3);
+            let p95_pct = (bp95 - ap95) / ap95.max(1e-6) * 100.0;
+            let adm = med(&mut a3_dec);
+            let bdm = med(&mut b3_dec);
+            let dpct = (bdm - adm) / adm.max(1e-6) * 100.0;
+            eprintln!(
+                "[#1151 CTRL D==3s] TTFT med: {am3:.2}->{bm3:.2}ms ({med_pct:+.2}%) p95: {ap95:.2}->{bp95:.2}ms ({p95_pct:+.2}%) | dec: {adm:.1}->{bdm:.1} ({dpct:+.2}%) | 0-ULP PASS"
+            );
+            assert!(med_pct <= 2.0, "D==3s med regression {med_pct:+.2}%");
+            assert!(dpct >= -2.0, "D==3s decode regression {dpct:+.2}%");
+
+            // 2b. Separate `Y+128` revisit verifies `new_Y` is valid and `0-ULP`!
+            {
+                let (mut mgr, _, _) =
+                    setup_xy_overwrite(&mut gpu, gib3, true, DiskEvictionMode::Value);
+                let _ = run_turn_verify(&mut gpu, &mut mgr, &t_branch, &ref_t_ids, &ref_t_hashes);
+                let my = run_turn_verify(&mut gpu, &mut mgr, &y_revisit, &ref_y_ids, &ref_y_hashes);
+                assert_eq!(my.reuse, 65_536, "Y+128 revisit must hit new_Y");
+                assert_eq!(my.rows, 128);
+            }
+
+            // 2c. Exact boundaries `D == 2s`, `D == 3s - 1`, and `DiskEvictionMode::Lru`
+            for (bud, mode) in [
+                (2 * s, DiskEvictionMode::Value),
+                (3 * s - 1, DiskEvictionMode::Value),
+                (gib3, DiskEvictionMode::Lru),
+            ] {
+                let (mut mgr, _, _) = setup_xy_overwrite(&mut gpu, bud, true, mode);
+                let m = run_turn_verify(&mut gpu, &mut mgr, &t_branch, &ref_t_ids, &ref_t_hashes);
+                assert_eq!(m.reuse, 65_536);
+                assert_eq!(mgr.disk_park.as_ref().unwrap().same_key_reclaims_1151, 1);
+                assert_eq!(mgr.disk_park.as_ref().unwrap().evictions, 0);
+            }
+
+            // 2d. Unlink failure control on real GPU: aborts write of new_Y WITHOUT evicting X,
+            //     so T STILL hits X with 100% 0-ULP and pending_unlinks == 1!
+            {
+                let (mut mgr, _, _) =
+                    setup_xy_overwrite(&mut gpu, gib3, true, DiskEvictionMode::Value);
+                mgr.disk_park
+                    .as_mut()
+                    .unwrap()
+                    .inject_next_same_key_unlink_error_1151 = true;
+                let m = run_turn_verify(&mut gpu, &mut mgr, &t_branch, &ref_t_ids, &ref_t_hashes);
+                assert_eq!(m.reuse, 65_536, "unlink fail must preserve X for T");
+                assert_eq!(m.rows, 128);
+                assert_eq!(
+                    mgr.disk_park.as_ref().unwrap().same_key_unlink_aborts_1151,
+                    1
+                );
+                assert_eq!(mgr.disk_park.as_ref().unwrap().evictions, 0);
+                assert_eq!(
+                    mgr.disk_park.as_ref().unwrap().pending_unlink_count_1106(),
+                    1
+                );
+            }
+            eprintln!("[#1151 CONTROLS] ALL GPU boundary & fault controls PASSED 100% 0-ULP!");
+        }
+        let _ = std::fs::remove_dir_all(&disk_dir);
+    }
 }
