@@ -1364,29 +1364,63 @@ fn canonical_chat_tool_calls_sig(tool_calls: &[ChatToolCall], raw_content: &str)
     canonical_sorted_tool_calls_sig(&pairs)
 }
 
-/// Canonical SHA-256 signature of a preceding chat message (`role`, stripped `content`, canonical
-/// sorted `tool_calls`) to isolate distinct conversations in `ReasoningHistoryCache` (`#1130`).
-pub fn canonical_prev_msg_sig(role: &str, content: &str, tool_calls: &[ChatToolCall]) -> String {
+/// Root sentinel seeding the cumulative normalized conversation history chain (`#1147`).
+pub const REASONING_HISTORY_ROOT_SIG: &str = "rc1147:root";
+
+/// Advance a cumulative normalized conversation-history SHA-256 signature by one turn (`#1147`).
+/// Uses the exact same normalized `(role, stripped_content, canonical_sorted_tool_calls)` rule
+/// at both recording and restoration time so repeated identical exchanges in later turns of the
+/// same conversation produce distinct history signatures.
+pub fn canonical_history_step_sig(
+    prior_history_sig: &str,
+    role: &str,
+    content: &str,
+    tool_calls: &[ChatToolCall],
+) -> String {
     let role_lc = role.trim().to_ascii_lowercase();
     let stripped = strip_qwen4_tool_call_xml(content);
     let tc_sig = canonical_chat_tool_calls_sig(tool_calls, content);
-    let payload = format!("prev\x1d{role_lc}\x1d{stripped}\x1d{tc_sig}");
+    let payload = format!("hist1147\x1d{prior_history_sig}\x1d{role_lc}\x1d{stripped}\x1d{tc_sig}");
     crate::sha256::sha256_hex(payload.as_bytes())
 }
 
-/// Canonical SHA-256 signature for the last message of a `GenerationRequest` (the message
-/// immediately preceding the newly generated assistant turn, `#1130`).
-pub fn request_last_msg_sig(req: &GenerationRequest) -> String {
-    if let Some((idx, (role, content))) = req.messages.iter().enumerate().next_back() {
+/// Canonical cumulative SHA-256 signature for a single leading chat turn (`#1130`, `#1147`).
+/// Equivalent to folding a 1-turn history `[msg]` starting from `REASONING_HISTORY_ROOT_SIG`.
+/// Returns an empty string if `role` is blank (unidentifiable history).
+pub fn canonical_prev_msg_sig(role: &str, content: &str, tool_calls: &[ChatToolCall]) -> String {
+    if role.trim().is_empty() {
+        return String::new();
+    }
+    canonical_history_step_sig(REASONING_HISTORY_ROOT_SIG, role, content, tool_calls)
+}
+
+/// Cumulative normalized conversation-history SHA-256 signature across all messages in `req`
+/// (`0..req.messages.len()`, `#1147`). Returns `None` if `req.messages` is empty or any message
+/// lacks an identifiable non-empty role so neither recording nor restoration fabricates a key.
+pub fn request_history_sig(req: &GenerationRequest) -> Option<String> {
+    if req.messages.is_empty() {
+        return None;
+    }
+    let mut chain = REASONING_HISTORY_ROOT_SIG.to_string();
+    for (idx, (role, content)) in req.messages.iter().enumerate() {
+        if role.trim().is_empty() {
+            return None;
+        }
         let tc = req
             .message_tool_calls
             .get(idx)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        canonical_prev_msg_sig(role, content, tc)
-    } else {
-        canonical_prev_msg_sig("user", &req.prompt, &[])
+        chain = canonical_history_step_sig(&chain, role, content, tc);
     }
+    Some(chain)
+}
+
+/// Canonical cumulative history signature for `req` (the full normalized conversation prefix
+/// immediately preceding the newly generated assistant turn, `#1130`, `#1147`).
+/// Returns `""` when the conversation history cannot be identified.
+pub fn request_last_msg_sig(req: &GenerationRequest) -> String {
+    request_history_sig(req).unwrap_or_default()
 }
 
 /// Bounded server-side LRU cache restoring omitted OpenAI history `reasoning_content` (`#1130`,
@@ -1466,11 +1500,14 @@ impl ReasoningHistoryCache {
         is_chat: bool,
     ) -> bool {
         let trimmed = reasoning_content.trim();
-        if !crate::generated_low_ir::record_reasoning_allowed_1130_ir(
-            is_chat,
-            finish_completed,
-            !trimmed.is_empty(),
-        ) {
+        let history_identifiable = !prev_msg_sig.trim().is_empty();
+        if !history_identifiable
+            || !crate::generated_low_ir::record_reasoning_allowed_1130_ir(
+                is_chat,
+                finish_completed,
+                !trimmed.is_empty(),
+            )
+        {
             return false;
         }
         let key = Self::compute_key(prev_msg_sig, assistant_content, tool_calls);
@@ -1519,7 +1556,11 @@ impl ReasoningHistoryCache {
         let thinking_disabled = req.thinking_disabled();
         let opt_out_discard = opt_out.is_discard_requested();
         let mut restored_count = 0usize;
-        let mut prev_sig = "<start>".to_string();
+        // Cumulative normalized history signature of `messages[0..idx]` (`#1147`).
+        // `None` at `idx == 0` (no preceding turn) or after any message with a blank role
+        // so restoration is withheld whenever history cannot be uniquely identified.
+        let mut history_sig: Option<String> = None;
+        let mut history_broken = false;
 
         for idx in 0..req.messages.len() {
             let (role, content) = (&req.messages[idx].0, &req.messages[idx].1);
@@ -1534,38 +1575,46 @@ impl ReasoningHistoryCache {
                 .get(idx)
                 .is_some_and(|r| !r.trim().is_empty());
 
-            // Pre-check guard with `cache_hit = true` before touching cache/LRU so opt-out or
-            // client-supplied turns incur zero cache mutation.
-            if crate::generated_low_ir::apply_restored_reasoning_1130_ir(
-                is_assistant,
-                client_has,
-                thinking_disabled,
-                opt_out_discard,
-                true,
-            ) {
-                let key = Self::compute_key(&prev_sig, content, tc);
-                if let Some(pos) = self.entries.iter().rposition(|(k, _)| *k == key) {
-                    let last = self.entries.len() - 1;
-                    if serving_idx_in_bounds_1129_ir(pos as u64, last as u64) {
-                        let entry = self.entries.remove(pos);
-                        self.entries.push(entry);
+            // Pre-check guard with `cache_hit = true` before touching cache/LRU so opt-out,
+            // client-supplied turns, or unidentifiable history incur zero cache mutation.
+            if let Some(ref prior_sig) = history_sig {
+                if crate::generated_low_ir::apply_restored_reasoning_1130_ir(
+                    is_assistant,
+                    client_has,
+                    thinking_disabled,
+                    opt_out_discard,
+                    true,
+                ) {
+                    let key = Self::compute_key(prior_sig, content, tc);
+                    if let Some(pos) = self.entries.iter().rposition(|(k, _)| *k == key) {
+                        let last = self.entries.len() - 1;
+                        if serving_idx_in_bounds_1129_ir(pos as u64, last as u64) {
+                            let entry = self.entries.remove(pos);
+                            self.entries.push(entry);
+                        }
+                        let restored = self.entries[last].1.clone();
+                        self.hits += 1;
+                        if serving_idx_in_bounds_1129_ir(
+                            req.message_reasoning.len() as u64,
+                            req.messages.len() as u64,
+                        ) {
+                            req.message_reasoning
+                                .resize(req.messages.len(), String::new());
+                        }
+                        req.message_reasoning[idx] = restored;
+                        restored_count += 1;
+                    } else {
+                        self.misses += 1;
                     }
-                    let restored = self.entries[last].1.clone();
-                    self.hits += 1;
-                    if serving_idx_in_bounds_1129_ir(
-                        req.message_reasoning.len() as u64,
-                        req.messages.len() as u64,
-                    ) {
-                        req.message_reasoning
-                            .resize(req.messages.len(), String::new());
-                    }
-                    req.message_reasoning[idx] = restored;
-                    restored_count += 1;
-                } else {
-                    self.misses += 1;
                 }
             }
-            prev_sig = canonical_prev_msg_sig(role, content, tc);
+            if !history_broken && !role.trim().is_empty() {
+                let prior = history_sig.as_deref().unwrap_or(REASONING_HISTORY_ROOT_SIG);
+                history_sig = Some(canonical_history_step_sig(prior, role, content, tc));
+            } else {
+                history_broken = true;
+                history_sig = None;
+            }
         }
         restored_count
     }
