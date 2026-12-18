@@ -1,0 +1,69 @@
+{
+  "schema_version": "1.0",
+  "date_utc": "2026-12-18",
+  "leansonic_commit": "305106c",
+  "leansonic_5070ti_commit": "79e66c7",
+  "leansonic_5070ti_c4_fix_commit": "47aba64",
+  "basalt_version": "v0.8.0",
+  "basalt_commit": "bb70ebecd4",
+  "lean4_theorems": 7377,
+  "lean4_modules": 116,
+  "pro5000_72gb": {
+    "nvfp4": {
+      "pf16k_auto": {"ls": 29802.2, "ls_cold": 29637.0, "bs": 27765.6},
+      "pf16k_0ulp": {"ls": 27719.9, "ls_cold": 27615.2, "bs": 27765.6},
+      "pf64k_auto": {"ls": 28130.4, "ls_cold": 28028.0, "bs": 26559.6},
+      "pf64k_0ulp": {"ls": 26095.5, "ls_cold": 26175.9, "bs": 26559.6},
+      "solo_conv": {"ls": 309.8, "bs": 275.8},
+      "solo_struct": {"ls": 309.0, "bs": 275.6},
+      "solo_prose": {"ls": 310.1, "bs": 275.9},
+      "df2_struct": {"ls": 1139.4, "ls_k7": 1148.7, "ls_acc_pct": 96.1, "bs": 1052.4},
+      "df2_prose": {"ls": 453.6, "ls_k7": 422.4, "ls_acc_pct": 55.1, "bs": 450.0},
+      "df2_conv": {"ls": 482.3, "ls_k7": 457.6, "ls_acc_pct": 62.7, "bs": 481.7},
+      "c16": {"pc0_dec": 4865.2, "pc6_dec": 4867.6, "pc6_e2e": 4713.8, "acc_pct": 93.2},
+      "c32": {"pc0_dec": 6305.2, "pc6_dec": 6281.2, "pc6_e2e": 6141.4, "acc_pct": 93.2}
+    },
+    "int8": {
+      "pf16k_auto": {"ls": 28547.3, "ls_cold": 28426.7, "bs": 26600.7},
+      "pf16k_0ulp": {"ls": 26496.0, "ls_cold": 26455.6, "bs": 26600.7},
+      "pf64k_auto": {"ls": 27021.1, "ls_cold": 26919.0, "bs": 24545.3},
+      "pf64k_0ulp": {"ls": 25127.6, "ls_cold": 25222.0, "bs": 24545.3},
+      "solo_conv": {"ls": 308.7, "bs": 272.2},
+      "solo_struct": {"ls": 308.0, "bs": 271.9},
+      "solo_prose": {"ls": 309.4, "bs": 272.3},
+      "df2_struct": {"ls": 1135.9, "ls_k7": 1142.8, "ls_acc_pct": 95.2, "bs": 1069.6},
+      "df2_prose": {"ls": 492.1, "ls_k7": 482.1, "ls_acc_pct": 56.8, "bs": 430.9},
+      "df2_conv": {"ls": 488.3, "ls_k7": 440.5, "ls_acc_pct": 62.8, "bs": 511.9},
+      "c16": {"pc0_dec": 5005.4, "pc6_dec": 5012.4, "pc6_e2e": 4848.9, "acc_pct": 96.1},
+      "c32": {"pc0_dec": 6521.8, "pc6_dec": 6495.3, "pc6_e2e": 6342.3, "acc_pct": 96.1}
+    }
+  },
+  "pro4500_32gb_int8": {
+    "solo_conv": {"ls": 244.7, "bs": 213.7},
+    "solo_struct": {"ls": 244.1, "bs": 213.1},
+    "solo_prose": {"ls": 244.6, "bs": 213.2},
+    "df2_struct": {"ls": 882.3, "ls_acc_pct": 95.2, "bs": 827.7},
+    "df2_prose": {"ls": 400.3, "ls_acc_pct": 57.7, "bs": 341.0},
+    "df2_conv": {"ls": 389.8, "ls_acc_pct": 62.8, "bs": 396.8},
+    "df2_prefill_ms_1179_1180": {
+      "2048": [122.5, 116.8],
+      "4096": [239.7, 220.0],
+      "8176": [479.7, 425.2]
+    }
+  },
+  "rtx5070ti_16gb_official_nvfp4": {
+    "active_desktop_vram_mib": 555,
+    "layout": "26/40 VRAM + 14/40 HostPinned",
+    "pf16k_auto": 10217.2,
+    "pf16k_0ulp": 10183.8,
+    "solo_prose": 185.6,
+    "solo_struct": 171.8,
+    "solo_conv": 174.4,
+    "df2_struct": 236.2,
+    "df2_prose": 167.0,
+    "df2_conv": 161.9,
+    "c4_live_fix_1192": {"tok_s": 93.0, "acc_pct": 97.3, "multiseq_check": "PASS", "vram_leak_bytes": 0, "rss_delta_bytes": 0},
+    "basalt_v080_nvfp4": {"pf16k_eng": 21575.9, "pf16k_wall": 18362.8, "solo_conv": 192.7, "solo_struct": 195.1, "solo_prose": 197.0, "df2_struct": 796.6, "df2_prose": 314.7, "df2_conv": 316.8},
+    "basalt_v080_int8": {"pf16k_eng": 20215.8, "pf16k_wall": 17359.4, "solo_conv": 189.1, "solo_struct": 192.7, "solo_prose": 194.6, "df2_struct": 798.4, "df2_prose": 321.3, "df2_conv": 307.9}
+  }
+}
