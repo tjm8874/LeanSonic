@@ -6277,8 +6277,10 @@ mod statetier_nvfp4_tests {
     fn linux_glibc_smaps_heap_rss_reclaimed_after_park_eviction_830() {
         use super::{ParkedPromptSnapshot, PromptParkKey, PromptParkPool};
 
-        // Issue `#1135`: Run inside a dedicated single-threaded subprocess so allocations execute
-        // on the main thread's glibc `sbrk` `[heap]` arena with zero cross-test noise.
+        // Issue `#1135`: Run inside a dedicated single-threaded subprocess pinned to the single
+        // glibc `[heap]` `brk` arena (`MALLOC_ARENA_MAX=1`, `MALLOC_MMAP_THRESHOLD_=33554432`,
+        // `GLIBC_TUNABLES`) because Rust's `libtest` executes tests on a spawned worker thread
+        // whose allocations would otherwise go to an anonymous per-thread `mmap` arena outside `[heap]`.
         if std::env::var_os("LEANSONIC_TEST_830_CHILD").is_none() {
             let exe = std::env::current_exe().expect("current_exe for #1135 child process");
             let out = std::process::Command::new(exe)
@@ -6289,6 +6291,12 @@ mod statetier_nvfp4_tests {
                     "--nocapture",
                 ])
                 .env("LEANSONIC_TEST_830_CHILD", "1")
+                .env("MALLOC_ARENA_MAX", "1")
+                .env("MALLOC_MMAP_THRESHOLD_", "33554432")
+                .env(
+                    "GLIBC_TUNABLES",
+                    "glibc.malloc.arena_max=1:glibc.malloc.mmap_threshold=33554432",
+                )
                 .output()
                 .expect("spawn dedicated #1135 RSS measurement child process");
             assert!(
@@ -6300,15 +6308,6 @@ mod statetier_nvfp4_tests {
             return;
         }
 
-        // Raise glibc's dynamic `M_MMAP_THRESHOLD` via a single 16 MiB alloc+drop so subsequent
-        // 12 MiB allocations on the main thread land in the `sbrk` `[heap]` arena (exact `basalt#2568` regime).
-        {
-            let mut warmup = vec![0x5Au8; 16 * 1024 * 1024];
-            for i in (0..warmup.len()).step_by(4096) {
-                warmup[i] = 0xA5;
-            }
-            std::hint::black_box(&warmup);
-        }
         let _ = crate::host_ram::release_free_heap_if_linux();
         let rss_baseline = crate::host_ram::probe_proc_self_heap_rss_bytes()
             .expect("Linux /proc/self/smaps [heap] RSS must be readable in child process");
@@ -6332,6 +6331,9 @@ mod statetier_nvfp4_tests {
                 }
             ));
         }
+        // Keep a live top-of-heap sentinel so `sbrk` cannot shrink on `drop` without `malloc_trim(0)`.
+        let top_sentinel = vec![0xEEu8; 4096];
+        std::hint::black_box(&top_sentinel);
         let rss_loaded = crate::host_ram::probe_proc_self_heap_rss_bytes()
             .expect("Linux /proc/self/smaps [heap] RSS after 36 MiB park");
 
@@ -6348,6 +6350,7 @@ mod statetier_nvfp4_tests {
         // Now clear the pool and verify `malloc_trim(0)` strictly reclaims >= 24 MiB from `[heap]`.
         pool.clear();
         assert_eq!(pool.heap_trims, 1);
+        std::hint::black_box(&top_sentinel);
         let rss_after_clear = crate::host_ram::probe_proc_self_heap_rss_bytes()
             .expect("Linux /proc/self/smaps [heap] RSS after clear()");
         let verdict = classify_heap_reclaim_1135(
