@@ -1572,6 +1572,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.diskValueEvict1131Fns ++
         LeanSonic.Proofs.DiskOversizedParentGuard1150.diskOversizedParentGuard1150Fns ++
         LeanSonic.Proofs.DiskSameKeyReclaim1151.diskSameKeyReclaim1151Fns ++
+        LeanSonic.Proofs.DiskSameKeyVerifySkip1163.diskSameKeyVerifySkip1163Fns ++
         LeanSonic.Proofs.ServingBpePipelineSsot1129.servingBpePipelineSsot1129Fns ++
         LeanSonic.Proofs.Dflash2FlistGrammarSsot1153.dflash2FlistGrammarSsot1153Fns ++
         LeanSonic.Proofs.ReapExpertPruning1146.reapExpertPruning1146Fns))

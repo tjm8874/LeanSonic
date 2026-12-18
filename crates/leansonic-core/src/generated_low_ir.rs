@@ -3177,6 +3177,22 @@ pub const fn can_reclaim_same_key_overwrite_1151_ir(open_read_bytes: u64, queued
     ((((((((((((open_read_bytes) == (0u64)) && ((queued_write_bytes) == (0u64))) && ((pending_unlinks) == (0u64))) && same_key_and_tokens) && same_size) && both_pure) && ((0u64) < (new_write_bytes))) && ((old_entry_bytes) == (new_write_bytes))) && ((old_entry_bytes) <= (total_disk_bytes))) && ((total_disk_bytes) <= (disk_budget_bytes))) && (((disk_budget_bytes).saturating_sub(total_disk_bytes)) < (new_write_bytes)))
 }
 
+/// Lean SSOT #1163: attempt full-byte NVMe skip-write verify iff #1151 guard holds, callback is seekable, old session is committed, KV/rec lengths match individually, and 2 <= staging_bytes <= 32 MiB.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn can_attempt_same_key_verify_skip_1163_ir(reclaim_1151_ok: bool, seekable_callback: bool, old_session_committed: bool, old_kv_bytes: u64, new_kv_bytes: u64, old_rec_bytes: u64, new_rec_bytes: u64, staging_bytes: u64) -> bool {
+    ((((((reclaim_1151_ok && seekable_callback) && old_session_committed) && ((old_kv_bytes) == (new_kv_bytes))) && ((old_rec_bytes) == (new_rec_bytes))) && ((2u64) <= (staging_bytes))) && ((staging_bytes) <= (33554432u64)))
+}
+
+/// Lean SSOT #1163: commit zero-write NVMe reuse iff header, full payload bytes, footer SHA-256, registered SHA-256, strict EOF, and pinned inode identity all pass.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn can_commit_same_key_skip_write_1163_ir(header_valid: bool, all_bytes_matched: bool, footer_sha_matches: bool, registered_sha_matches: bool, strict_eof: bool, inode_unchanged: bool) -> bool {
+    (((((header_valid && all_bytes_matched) && footer_sha_matches) && registered_sha_matches) && strict_eof) && inode_unchanged)
+}
+
 /// SSOT #1129 Qwen4 special/control token membership (`tid >= 248_044`).
 #[inline]
 #[rustfmt::skip]

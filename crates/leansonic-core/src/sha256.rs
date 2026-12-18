@@ -345,6 +345,85 @@ fn digest_words_to_hex_string(h: &[u32; 8]) -> String {
     String::from_utf8(ascii.to_vec()).expect("valid ASCII hex")
 }
 
+/// Zero-allocation incremental SHA-256 hasher supporting `Auto` (x86_64 SHA-NI) and
+/// `BorrowedScalar` backends (`#1163`).
+///
+/// Produces bit-exact identical digests to [`sha256_ascii_hex_with_backend`] regardless of
+/// how input bytes are split across [`Self::update`] calls (e.g., two 16 MiB sub-chunks for
+/// a 32 MiB eviction chunk boundary).
+#[derive(Debug, Clone)]
+pub struct Sha256Incremental {
+    h: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: usize,
+    use_shani: bool,
+}
+
+impl Sha256Incremental {
+    #[inline]
+    pub fn new(backend: Sha256Backend) -> Self {
+        let use_shani = matches!(backend, Sha256Backend::Auto) && sha256_shani_available();
+        Self {
+            h: H0,
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
+            use_shani,
+        }
+    }
+
+    #[inline]
+    fn compress_blocks(&mut self, blocks: &[[u8; 64]]) {
+        if blocks.is_empty() {
+            return;
+        }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if self.use_shani {
+            // SAFETY: `self.use_shani` was set only after `sha256_shani_available()`.
+            unsafe {
+                sha256_compress_blocks_shani(&mut self.h, blocks);
+            }
+            return;
+        }
+        let _ = self.use_shani;
+        sha256_compress_blocks_scalar(&mut self.h, blocks);
+    }
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        self.total_len = self.total_len.wrapping_add(data.len());
+        if self.buf_len > 0 {
+            let need = 64 - self.buf_len;
+            let take = data.len().min(need);
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                self.buf_len = 0;
+                self.compress_blocks(std::slice::from_ref(&block));
+            }
+        }
+        let (full_blocks, rem) = data.as_chunks::<64>();
+        self.compress_blocks(full_blocks);
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
+        }
+    }
+
+    #[inline]
+    pub fn finalize_ascii_hex(mut self) -> [u8; 64] {
+        let (tail_blocks, tail_count) =
+            build_padding_tail(&self.buf[..self.buf_len], self.total_len);
+        self.compress_blocks(&tail_blocks[..tail_count]);
+        digest_words_to_ascii_hex(&self.h)
+    }
+}
+
 /// Computes the 64-byte lowercase ASCII hex SHA-256 digest on the stack with zero chunk-sized
 /// heap allocation for [`Sha256Backend::BorrowedScalar`] and [`Sha256Backend::Auto`] (`#861`).
 pub fn sha256_ascii_hex_with_backend(data: &[u8], backend: Sha256Backend) -> [u8; 64] {
@@ -603,5 +682,35 @@ mod tests {
             Sha256Backend::LegacyAllocScalar,
             Sha256Backend::Auto,
         );
+    }
+
+    #[test]
+    fn red_green_1163_incremental_sha256_matches_oneshot_across_boundaries() {
+        let lens = [0usize, 1, 55, 56, 63, 64, 65, 127, 128, 129, 4097, 65536];
+        let backends = [
+            Sha256Backend::LegacyAllocScalar,
+            Sha256Backend::BorrowedScalar,
+            Sha256Backend::Auto,
+        ];
+        for &len in &lens {
+            let data: Vec<u8> = (0..len)
+                .map(|i| ((i.wrapping_mul(131) ^ (i >> 3) ^ 0x5A) & 0xFF) as u8)
+                .collect();
+            let ref_hex = sha256_ascii_hex_with_backend(&data, Sha256Backend::LegacyAllocScalar);
+            for &backend in &backends {
+                // Split into 2 halves, odd prime steps (17 B), and 32 B steps
+                for step in [len.div_ceil(2).max(1), 17usize, 32usize, 64usize] {
+                    let mut inc = Sha256Incremental::new(backend);
+                    for piece in data.chunks(step) {
+                        inc.update(piece);
+                    }
+                    assert_eq!(
+                        inc.finalize_ascii_hex(),
+                        ref_hex,
+                        "mismatch for len={len} step={step} backend={backend:?}"
+                    );
+                }
+            }
+        }
     }
 }
