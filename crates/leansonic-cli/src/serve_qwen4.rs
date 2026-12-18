@@ -3530,6 +3530,7 @@ impl ServingBackend for Qwen4BatchServingBackend {
             model: "qwen4-35b-a3b".to_string(),
             text: visible_text,
             reasoning_content: String::from_utf8_lossy(&dec.reasoning_bytes).into_owned(),
+            tool_calls_json: Vec::new(),
             token_ids: generated.into_iter().map(|t| t as usize).collect(),
             step_logit_bits: Vec::new(),
             prefill_chunks_executed: eff_prompt_len

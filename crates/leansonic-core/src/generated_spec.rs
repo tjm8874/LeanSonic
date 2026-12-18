@@ -427,6 +427,14 @@ pub const CUDA_MAX_GRID_YZ: u32 = 65535;
 pub const QWEN4_CONTROL_TOKEN_IDS: [u32; 33] =
     [248044, 248045, 248046, 248047, 248048, 248049, 248050, 248051, 248052, 248053, 248054, 248055, 248056, 248057, 248058, 248059, 248060, 248061, 248062, 248063, 248064, 248065, 248066, 248067, 248068, 248069, 248070, 248071, 248072, 248073, 248074, 248075, 248076];
 
+/// SSOT `Inkling-2-Mini` `<|content_invoke_tool_json|>` control token ID (`#1172`).
+pub const TOK_CONTENT_TOOL_JSON_SSOT: u32 = 200005;
+
+/// Extended SSOT `Inkling-2-Mini` control token IDs including `200_005` (`#1172`).
+#[rustfmt::skip]
+pub const INKLING2_CONTROL_TOKEN_IDS_EXTENDED_1172: [u32; 10] =
+    [199999, 200000, 200001, 200002, 200003, 200004, 200005, 200006, 200008, 200010];
+
 /// SSOT `Inkling-2-Mini` control token IDs (`Issue #497`).
 #[rustfmt::skip]
 pub const INKLING2_CONTROL_TOKEN_IDS: [u32; 9] =

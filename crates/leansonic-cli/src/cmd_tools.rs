@@ -897,4 +897,88 @@ mod prompt_text_tests {
         assert!(no_think.reasoning_bytes.is_empty());
         assert_eq!(no_think.text_bytes, b"{\"ok\":1}");
     }
+
+    #[test]
+    fn red_green_1172_inkling_omitted_boundaries_and_tool_json_200005() {
+        use leansonic_core::serving::parse_inkling_json_tool_calls;
+        use leansonic_core::tiktoken::{is_inkling2_control_token, TOK_CONTENT_TOOL_JSON};
+
+        assert_eq!(TOK_CONTENT_TOOL_JSON, 200_005);
+        assert!(is_inkling2_control_token(TOK_CONTENT_TOOL_JSON));
+
+        let tool_vocab = |id: u32| -> &'static [u8] {
+            match id {
+                10 => b"plan first",
+                11 => b"{\"name\":\"read_file\",\"arguments\":{\"path\":\"Cargo.toml\"}}",
+                12 => b"{\"name\":\"run_tests\",\"arguments\":{\"filter\":\"1172\"}}",
+                13 => b"checking now",
+                _ => b"CONTROL_TAG_SHOULD_NEVER_LEAK",
+            }
+        };
+
+        // 1. Omitted `<|message_model|>` directly before `<|content_invoke_tool_json|>` (200_005)
+        //    and omitted `<|end_message|>` before `<|end_sampling|>`.
+        let mut d_omit_header = InklingChannelDecoder::new_for_effort("low");
+        for tok in [TOK_CONTENT_TOOL_JSON, 11, TOK_END_SAMPLING] {
+            let ch = d_omit_header.push_token_with(tok, tool_vocab);
+            if tok >= 199_998 {
+                assert_eq!(
+                    ch,
+                    ActiveChannel::None,
+                    "control token {tok} must never emit"
+                );
+            }
+        }
+        assert!(d_omit_header.text_bytes.is_empty());
+        assert!(d_omit_header.reasoning_bytes.is_empty());
+        let calls1 = parse_inkling_json_tool_calls(&d_omit_header.tool_calls_json());
+        assert_eq!(calls1.len(), 1);
+        assert_eq!(calls1[0].name, "read_file");
+        assert_eq!(calls1[0].arguments_json, r#"{"path":"Cargo.toml"}"#);
+
+        // 2. Omitted `<|end_message|>` directly transitioning `<|content_thinking|>` -> `200_005`
+        //    followed by a second consecutive `200_005` without `<|end_message|>`.
+        let mut d_omit_end = InklingChannelDecoder::new_for_effort("low");
+        for tok in [
+            TOK_CONTENT_THINKING,
+            10,
+            TOK_CONTENT_TOOL_JSON,
+            11,
+            TOK_CONTENT_TOOL_JSON,
+            12,
+            TOK_END_SAMPLING,
+        ] {
+            d_omit_end.push_token_with(tok, tool_vocab);
+        }
+        assert_eq!(d_omit_end.reasoning_bytes, b"plan first");
+        assert!(d_omit_end.text_bytes.is_empty());
+        let calls2 = parse_inkling_json_tool_calls(&d_omit_end.tool_calls_json());
+        assert_eq!(calls2.len(), 2);
+        assert_eq!(calls2[0].name, "read_file");
+        assert_eq!(calls2[1].name, "run_tests");
+
+        // 3. Omitted `<|message_model|>` with `forbid_thinking = true` still blocks thinking
+        //    while allowing visible text + follow-up `200_005` tool call (and blocking 2nd text).
+        let mut d_no_think = InklingChannelDecoder::new_for_effort("none");
+        for tok in [
+            TOK_CONTENT_THINKING,
+            10,
+            TOK_CONTENT_TEXT,
+            13,
+            TOK_CONTENT_TOOL_JSON,
+            11,
+            TOK_CONTENT_TEXT,
+            13,
+            TOK_END_SAMPLING,
+        ] {
+            d_no_think.push_token_with(tok, tool_vocab);
+        }
+        assert!(d_no_think.thinking_violated);
+        assert!(d_no_think.reasoning_bytes.is_empty());
+        assert_eq!(d_no_think.text_bytes, b"checking now");
+        assert!(d_no_think.answer_complete);
+        let calls3 = parse_inkling_json_tool_calls(&d_no_think.tool_calls_json());
+        assert_eq!(calls3.len(), 1);
+        assert_eq!(calls3[0].name, "read_file");
+    }
 }
