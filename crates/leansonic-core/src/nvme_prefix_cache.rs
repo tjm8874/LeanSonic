@@ -2709,6 +2709,30 @@ impl StreamingDiskParkStore {
         reclaimed_total
     }
 
+    /// Issue `#1119`: Unified `#1106`-classified removal of an evicted/superseded/overwritten/
+    /// corrupted committed NVMe entry. Subtracts `total_bytes` from `budget.total_disk_bytes`
+    /// ONLY when Lean 4 `nvme_unlink_reclaimable_bytes_1106_ir` confirms the main `.evict.bin`
+    /// payload is gone (`Completed` / `TmpOnlyRemains`), and queues a retry tombstone whenever
+    /// `nvme_unlink_needs_retry_1106_ir` holds so failed unlinks never undercount disk usage.
+    fn remove_entry_classified_1119(&mut self, session_id: u64, total_bytes: usize) {
+        let (outcome, _) = self.evictor.remove_session_classified_1106(session_id);
+        let reclaim = crate::generated_low_ir::nvme_unlink_reclaimable_bytes_1106_ir(
+            outcome,
+            total_bytes as u64,
+            false,
+        ) as usize;
+        self.budget.total_disk_bytes = self.budget.total_disk_bytes.saturating_sub(reclaim);
+        let bytes_reclaimed =
+            crate::generated_low_ir::nvme_unlink_next_reclaimed_1106_ir(outcome, false);
+        if crate::generated_low_ir::nvme_unlink_needs_retry_1106_ir(outcome) {
+            self.pending_unlinks_1106.push(PendingUnlinkTombstone1106 {
+                session_id,
+                accounted_bytes: total_bytes,
+                bytes_reclaimed,
+            });
+        }
+    }
+
     /// Evicts oldest committed entries until `budget.can_admit_new_write(needed_bytes)` is satisfied.
     fn evict_lru_for_write(&mut self, needed_bytes: usize) -> bool {
         let _ = self.reclaim_pending_unlinks_1106();
@@ -2728,11 +2752,7 @@ impl StreamingDiskParkStore {
                 return false;
             };
             let removed = self.entries.remove(lru_idx);
-            self.evictor.remove_session(removed.session_id);
-            self.budget.total_disk_bytes = self
-                .budget
-                .total_disk_bytes
-                .saturating_sub(removed.total_bytes);
+            self.remove_entry_classified_1119(removed.session_id, removed.total_bytes);
             self.evictions = self.evictions.saturating_add(1);
         }
         self.budget.can_admit_new_write(needed_bytes)
@@ -2774,11 +2794,7 @@ impl StreamingDiskParkStore {
             );
             if superseded {
                 let removed = self.entries.remove(idx);
-                self.evictor.remove_session(removed.session_id);
-                self.budget.total_disk_bytes = self
-                    .budget
-                    .total_disk_bytes
-                    .saturating_sub(removed.total_bytes);
+                self.remove_entry_classified_1119(removed.session_id, removed.total_bytes);
                 self.superseded_drops = self.superseded_drops.saturating_add(1);
                 dropped += 1;
             } else {
@@ -2851,9 +2867,7 @@ impl StreamingDiskParkStore {
             .position(|e| e.key == key && e.tokens == tokens)
         {
             let old = self.entries.remove(pos);
-            self.evictor.remove_session(old.session_id);
-            self.budget.total_disk_bytes =
-                self.budget.total_disk_bytes.saturating_sub(old.total_bytes);
+            self.remove_entry_classified_1119(old.session_id, old.total_bytes);
         }
 
         let sid = self.next_session_id;
@@ -3096,9 +3110,7 @@ impl StreamingDiskParkStore {
         let Some((kv_bytes, recurrent_bytes)) = pair_opt? else {
             // Fail-closed: purge corrupted/missing entry so future requests fall back cleanly.
             let bad = self.entries.remove(idx);
-            self.evictor.remove_session(bad.session_id);
-            self.budget.total_disk_bytes =
-                self.budget.total_disk_bytes.saturating_sub(bad.total_bytes);
+            self.remove_entry_classified_1119(bad.session_id, bad.total_bytes);
             return Ok(None);
         };
         self.tick = self.tick.saturating_add(1);
@@ -5453,6 +5465,127 @@ mod streaming_evict_tests {
             nvme_unlink_reclaimable_bytes_1106_ir(1, x_tot as u64, true),
             0
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Issue `#1119` Real Red->Green test: normal LRU eviction (`evict_lru_for_write`) must apply
+    /// `#1106`'s classified unlink accounting so a failed unlink (e.g. directory `0555`) NEVER
+    /// prematurely subtracts `X`'s bytes from `total_disk_bytes`, queues a retry tombstone, blocks
+    /// over-budget writes while `X` remains on disk, and reclaims `X`'s bytes EXACTLY ONCE after
+    /// permissions recover (`0755`) and `X` is actually deleted.
+    #[test]
+    fn red_green_1119_nvme_lru_unlink_failure_preserves_budget_and_reclaims_once() {
+        use crate::sticky_slot::PromptParkKey;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "leansonic_nvme_1119_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mk_toks = |base: u32| -> Vec<u32> { (0..64u32).map(|i| base + i).collect() };
+        let kv_4k = vec![0xABu8; 4096];
+        let park_4k = |store: &mut StreamingDiskParkStore,
+                       toks: Vec<u32>|
+         -> Result<StreamingEvictReceipt, String> {
+            let key = PromptParkKey::from_tokens_with_loop("q4", "fp16", &toks, "", 1);
+            store.stream_park_byte_stream(
+                key,
+                toks,
+                kv_4k.len(),
+                0,
+                |off, dst| {
+                    dst.copy_from_slice(&kv_4k[off..off + dst.len()]);
+                    Ok(())
+                },
+                |_| Ok(()),
+            )
+        };
+
+        // 1. Failing LRU unlink path (`chmod 0555` reproducing #1119 exactly).
+        let mut store = StreamingDiskParkStore::open_checked(&dir, 4096, 4096, 100, true).unwrap();
+        let rx = park_4k(&mut store, mk_toks(1000)).unwrap();
+        assert_eq!(rx.total_bytes, 4096);
+        let x_path = store.first_entry_file_path().expect("X file path present");
+        assert!(x_path.exists());
+        assert_eq!(store.budget_state().total_disk_bytes, 4096);
+        assert_eq!(store.pending_unlink_count_1106(), 0);
+
+        // Lock directory to 0555 so unlink of X fails with EACCES/EPERM.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let ry = park_4k(&mut store, mk_toks(2000));
+        let x_exists_after_y = x_path.exists();
+        let used_after_y = store.budget_state().total_disk_bytes;
+        let pending_after_y = store.pending_unlink_count_1106();
+
+        // While still 0555, a second write attempt Z2 must ALSO be rejected (never exceeds budget).
+        let rz2 = park_4k(&mut store, mk_toks(2500));
+        let used_after_z2 = store.budget_state().total_disk_bytes;
+        let pending_after_z2 = store.pending_unlink_count_1106();
+
+        // Always restore permissions before assertions so temp dir can always be cleaned up.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(ry.is_err(), "Y must fail while X cannot be unlinked");
+        assert!(x_exists_after_y, "X file must still exist under 0555");
+        assert_eq!(
+            used_after_y, 4096,
+            "#1119: total_disk_bytes must NOT drop to 0 while X still exists on disk"
+        );
+        assert_eq!(
+            pending_after_y, 1,
+            "#1119: failed LRU unlink must register retry tombstone"
+        );
+        assert!(rz2.is_err(), "Z2 must fail while X remains un-unlinked");
+        assert_eq!(used_after_z2, 4096);
+        assert_eq!(pending_after_z2, 1);
+
+        // Now permissions are 0755 again: storing Z must first delete X (reclaiming 4096 B ONCE),
+        // then write Z so ONLY Z remains on disk (total payload 4096 B <= budget, never 8192 B!).
+        let rz = park_4k(&mut store, mk_toks(3000)).unwrap();
+        assert_eq!(rz.total_bytes, 4096);
+        assert!(
+            !x_path.exists(),
+            "X must be deleted from disk once 0755 is restored"
+        );
+        assert_eq!(store.budget_state().total_disk_bytes, 4096);
+        assert_eq!(store.pending_unlink_count_1106(), 0);
+        assert_eq!(
+            store.reclaim_pending_unlinks_1106(),
+            0,
+            "reclaim must be idempotent (zero double-free)"
+        );
+        assert_eq!(store.budget_state().total_disk_bytes, 4096);
+
+        let live_files: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".evict.bin"))
+            .collect();
+        assert_eq!(
+            live_files.len(),
+            1,
+            "only Z must remain on disk (never both X and Z)"
+        );
+
+        // 2. Control without permission failure: always 1 file on disk, budget exact.
+        let rw = park_4k(&mut store, mk_toks(4000)).unwrap();
+        assert_eq!(rw.total_bytes, 4096);
+        assert_eq!(store.budget_state().total_disk_bytes, 4096);
+        assert_eq!(store.pending_unlink_count_1106(), 0);
+        let live_files_ctrl: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".evict.bin"))
+            .collect();
+        assert_eq!(live_files_ctrl.len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
     }
