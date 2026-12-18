@@ -1527,3 +1527,17 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   `kqueue(EVFILT_READ EV_EOF)` probe, and bounded `408 Request Timeout` ingress loops in
   `crates/leansonic-core/src/serving/http_server.rs` were authored completely from scratch for
   LeanSonic; zero external code was copied.
+
+## Inkling-2-Mini Omitted-Boundary & `200_005` Tool-Call Decoding + Qwen4 `<think>`-Internal `<tool_call>` Recovery (`#1172`)
+
+- **Clean-room inspiration:** *Strata* (`Niko1221/Strata`, PR `#10163` & Issue `#10174`, `MIT License`
+  — recovering tool calls across omitted `<|message_model|>` / `<|end_message|>` boundaries and
+  complete inline `<tool_call>` blocks inside unclosed `<think>` reasoning). LeanSonic's Lean 4
+  SSOT proofs & `LowRustIR` state machine
+  (`spec/LeanSonic/Proofs/ServingAndPrompt/InklingAndQwenToolCalls1172.lean`:
+  `inkling_channel_step_next_*_1172_ir`, `inkling_channel_emit_target_1172_ir`,
+  `qwen_should_recover_reasoning_tool_calls_1172_ir`, `forbid_thinking` / `answer_complete`
+  trace invariants, and `TOK_CONTENT_TOOL_JSON = 200_005` registration in
+  `INKLING2_CONTROL_TOKEN_IDS`), zero-dependency `parse_inkling_json_tool_calls`, and fail-closed
+  `recover_qwen4_reasoning_tool_calls_1172` were authored completely from scratch for LeanSonic;
+  zero external code was copied.

@@ -52,9 +52,10 @@ use leansonic_core::serving::{
     execute_generation_on_slot, json_escape, run_single_prompt, FinishReason, GenerationOutput,
     GenerationRequest, OpenAiUsage, ServingBackend,
 };
+use leansonic_core::tiktoken::{TiktokenBpe, TOK_CONTENT_TOOL_JSON, TOK_END_SAMPLING};
+#[cfg(test)]
 use leansonic_core::tiktoken::{
-    TiktokenBpe, TOK_CONTENT_TEXT, TOK_CONTENT_THINKING, TOK_ENDOFTEXT, TOK_END_MESSAGE,
-    TOK_END_SAMPLING, TOK_MSG_MODEL,
+    TOK_CONTENT_TEXT, TOK_CONTENT_THINKING, TOK_END_MESSAGE, TOK_MSG_MODEL,
 };
 use leansonic_tuner::{
     compute_decode_ceiling_tok_s, compute_spilled_engram_ceiling_tok_s, rank_valid_candidates,
@@ -176,11 +177,36 @@ enum ActiveChannel {
     None,
     Thinking,
     VisibleText,
+    ToolCall,
 }
 
-/// Answer-channel state machine for `Inkling-2-Mini` (`Issue #25`):
-/// Separates `model/thinking` (`200001 -> 200008`) from `model/text` (`200001 -> 200004`)
-/// so reasoning tokens never leak into visible `stdout` or JSON `"text"`.
+impl ActiveChannel {
+    #[inline]
+    const fn to_u64(self) -> u64 {
+        match self {
+            Self::None => 0,
+            Self::Thinking => 1,
+            Self::VisibleText => 2,
+            Self::ToolCall => 3,
+        }
+    }
+
+    #[inline]
+    const fn from_u64(v: u64) -> Self {
+        match v {
+            1 => Self::Thinking,
+            2 => Self::VisibleText,
+            3 => Self::ToolCall,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Answer-channel state machine for `Inkling-2-Mini` (`Issue #25`, `#333`, `#1172`):
+/// Driven 1-to-1 by Lean 4 `LowRustIR` (`inkling_channel_*_1172_ir`), separating
+/// `model/thinking` (`200008`), `model/text` (`200004`), and `model/tool_call` (`200005`)
+/// while cleanly recovering omitted `<|message_model|>` / `<|end_message|>` boundaries
+/// and preserving `forbid_thinking`, `answer_complete`, and zero special-tag leakage.
 struct InklingChannelDecoder {
     in_model_msg: bool,
     channel: ActiveChannel,
@@ -189,6 +215,8 @@ struct InklingChannelDecoder {
     pub thinking_violated: bool,
     pub text_bytes: Vec<u8>,
     pub reasoning_bytes: Vec<u8>,
+    pub tool_bytes: Vec<u8>,
+    pub tool_calls_raw: Vec<Vec<u8>>,
 }
 
 impl InklingChannelDecoder {
@@ -205,7 +233,24 @@ impl InklingChannelDecoder {
             thinking_violated: false,
             text_bytes: Vec::new(),
             reasoning_bytes: Vec::new(),
+            tool_bytes: Vec::new(),
+            tool_calls_raw: Vec::new(),
         }
+    }
+
+    pub(crate) fn tool_calls_json(&self) -> Vec<String> {
+        self.tool_calls_raw
+            .iter()
+            .filter_map(|raw| {
+                let s = String::from_utf8_lossy(raw);
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            })
+            .collect()
     }
 
     fn push_token_with<'a>(
@@ -213,65 +258,64 @@ impl InklingChannelDecoder {
         tok_id: u32,
         decode_fn: impl FnOnce(u32) -> &'a [u8],
     ) -> ActiveChannel {
-        match tok_id {
-            TOK_END_SAMPLING | TOK_ENDOFTEXT => {
-                self.in_model_msg = false;
-                self.channel = ActiveChannel::None;
-                ActiveChannel::None
+        use leansonic_core::generated_low_ir::{
+            inkling_channel_emit_target_1172_ir, inkling_channel_step_next_answer_complete_1172_ir,
+            inkling_channel_step_next_channel_1172_ir, inkling_channel_step_next_in_model_1172_ir,
+            inkling_channel_step_next_thinking_violated_1172_ir,
+        };
+        let cur_ch = self.channel.to_u64();
+        let tid = tok_id as u64;
+        let emitted = ActiveChannel::from_u64(inkling_channel_emit_target_1172_ir(cur_ch, tid));
+        let next_ch = ActiveChannel::from_u64(inkling_channel_step_next_channel_1172_ir(
+            cur_ch,
+            self.answer_complete,
+            self.forbid_thinking,
+            tid,
+        ));
+        let next_in_model = inkling_channel_step_next_in_model_1172_ir(
+            self.in_model_msg,
+            self.answer_complete,
+            self.forbid_thinking,
+            tid,
+        );
+        let next_ans_complete =
+            inkling_channel_step_next_answer_complete_1172_ir(cur_ch, self.answer_complete, tid);
+        let next_violated = inkling_channel_step_next_thinking_violated_1172_ir(
+            self.answer_complete,
+            self.forbid_thinking,
+            self.thinking_violated,
+            tid,
+        );
+
+        self.in_model_msg = next_in_model;
+        self.channel = next_ch;
+        self.answer_complete = next_ans_complete;
+        self.thinking_violated = next_violated;
+
+        if tok_id == TOK_CONTENT_TOOL_JSON {
+            self.tool_calls_raw.push(Vec::new());
+        }
+
+        match emitted {
+            ActiveChannel::VisibleText => {
+                self.text_bytes.extend_from_slice(decode_fn(tok_id));
+                ActiveChannel::VisibleText
             }
-            TOK_MSG_MODEL => {
-                self.in_model_msg = true;
-                self.channel = ActiveChannel::None;
-                ActiveChannel::None
+            ActiveChannel::Thinking => {
+                self.reasoning_bytes.extend_from_slice(decode_fn(tok_id));
+                ActiveChannel::Thinking
             }
-            TOK_CONTENT_THINKING => {
-                if self.answer_complete {
-                    self.channel = ActiveChannel::None;
-                } else if self.forbid_thinking {
-                    self.thinking_violated = true;
-                    self.channel = ActiveChannel::None;
-                } else if self.in_model_msg {
-                    self.channel = ActiveChannel::Thinking;
+            ActiveChannel::ToolCall => {
+                let bytes = decode_fn(tok_id);
+                self.tool_bytes.extend_from_slice(bytes);
+                if let Some(cur_call) = self.tool_calls_raw.last_mut() {
+                    cur_call.extend_from_slice(bytes);
                 } else {
-                    self.channel = ActiveChannel::None;
+                    self.tool_calls_raw.push(bytes.to_vec());
                 }
-                ActiveChannel::None
+                ActiveChannel::ToolCall
             }
-            TOK_CONTENT_TEXT => {
-                if self.answer_complete {
-                    // Issue #333: at-most-one completed visible block prevents silent `{...}{...}` concatenation.
-                    self.channel = ActiveChannel::None;
-                } else if self.in_model_msg {
-                    self.channel = ActiveChannel::VisibleText;
-                } else {
-                    self.channel = ActiveChannel::None;
-                }
-                ActiveChannel::None
-            }
-            TOK_END_MESSAGE => {
-                if self.channel == ActiveChannel::VisibleText {
-                    self.answer_complete = true;
-                }
-                self.in_model_msg = false;
-                self.channel = ActiveChannel::None;
-                ActiveChannel::None
-            }
-            0..=199_997 => match self.channel {
-                ActiveChannel::VisibleText => {
-                    self.text_bytes.extend_from_slice(decode_fn(tok_id));
-                    ActiveChannel::VisibleText
-                }
-                ActiveChannel::Thinking => {
-                    self.reasoning_bytes.extend_from_slice(decode_fn(tok_id));
-                    ActiveChannel::Thinking
-                }
-                ActiveChannel::None => ActiveChannel::None,
-            },
-            _ => {
-                self.in_model_msg = false;
-                self.channel = ActiveChannel::None;
-                ActiveChannel::None
-            }
+            ActiveChannel::None => ActiveChannel::None,
         }
     }
 }
@@ -2306,6 +2350,7 @@ impl ServingBackend for InklingGpuServingBackend {
             model: "inkling-2-mini".to_string(),
             text: String::from_utf8_lossy(&dec.text_bytes).into_owned(),
             reasoning_content: String::from_utf8_lossy(&dec.reasoning_bytes).into_owned(),
+            tool_calls_json: dec.tool_calls_json(),
             token_ids: generated.into_iter().map(|t| t as usize).collect(),
             step_logit_bits: Vec::new(),
             prefill_chunks_executed: prompt_ids.len().div_ceil(PREFILL_CHUNK_TOKENS),
@@ -2622,6 +2667,7 @@ impl ServingBackend for QwenGpuServingBackend {
             model: "qwen3.8-flash-next".to_string(),
             text: String::from_utf8_lossy(&dec.text_bytes).into_owned(),
             reasoning_content: String::from_utf8_lossy(&dec.reasoning_bytes).into_owned(),
+            tool_calls_json: Vec::new(),
             token_ids: generated.into_iter().map(|t| t as usize).collect(),
             step_logit_bits: Vec::new(),
             prefill_chunks_executed: delta_prompt.len().div_ceil(PREFILL_CHUNK_TOKENS),
@@ -2986,6 +3032,7 @@ impl ServingBackend for Qwen4GpuServingBackend {
             model: "qwen4-35b-a3b".to_string(),
             text: String::from_utf8_lossy(&dec.text_bytes).into_owned(),
             reasoning_content: String::from_utf8_lossy(&dec.reasoning_bytes).into_owned(),
+            tool_calls_json: Vec::new(),
             token_ids: generated.into_iter().map(|t| t as usize).collect(),
             step_logit_bits: Vec::new(),
             prefill_chunks_executed: prompt_ids.len().div_ceil(PREFILL_CHUNK_TOKENS),

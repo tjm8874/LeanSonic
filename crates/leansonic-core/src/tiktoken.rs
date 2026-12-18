@@ -11,7 +11,10 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use crate::generated_spec::INKLING2_CONTROL_TOKEN_IDS;
+use crate::generated_spec::{
+    INKLING2_CONTROL_TOKEN_IDS, INKLING2_CONTROL_TOKEN_IDS_EXTENDED_1172,
+    TOK_CONTENT_TOOL_JSON_SSOT,
+};
 use crate::qwen_bpe::{encode_prompt_segments, PromptSegment};
 
 pub const TOK_ENDOFTEXT: u32 = 199_999;
@@ -20,14 +23,21 @@ pub const TOK_MSG_MODEL: u32 = 200_001;
 pub const TOK_MSG_SYSTEM: u32 = 200_002;
 pub const TOK_MSG_TOOL: u32 = 200_003;
 pub const TOK_CONTENT_TEXT: u32 = 200_004;
+/// SSOT `<|content_invoke_tool_json|>` control token ID (`#1172`).
+pub const TOK_CONTENT_TOOL_JSON: u32 = TOK_CONTENT_TOOL_JSON_SSOT;
 pub const TOK_END_SAMPLING: u32 = 200_006;
 pub const TOK_CONTENT_THINKING: u32 = 200_008;
 pub const TOK_END_MESSAGE: u32 = 200_010;
 
-/// SSOT membership test backed by Lean-generated `INKLING2_CONTROL_TOKEN_IDS` (`Issue #497`).
+/// SSOT membership test backed by Lean-generated `INKLING2_CONTROL_TOKEN_IDS_EXTENDED_1172`
+/// (strictly extending `INKLING2_CONTROL_TOKEN_IDS` with `TOK_CONTENT_TOOL_JSON = 200_005`, `#497`, `#1172`).
 #[inline]
 pub fn is_inkling2_control_token(id: u32) -> bool {
-    INKLING2_CONTROL_TOKEN_IDS.binary_search(&id).is_ok() || id >= TOK_ENDOFTEXT
+    INKLING2_CONTROL_TOKEN_IDS_EXTENDED_1172
+        .binary_search(&id)
+        .is_ok()
+        || INKLING2_CONTROL_TOKEN_IDS.binary_search(&id).is_ok()
+        || id >= TOK_ENDOFTEXT
 }
 
 pub struct TiktokenBpe {
@@ -410,5 +420,15 @@ mod tests {
                 .collect();
             assert_eq!(b_ctrl, e_ctrl);
         }
+        assert!(
+            is_inkling2_control_token(TOK_CONTENT_TOOL_JSON),
+            "200_005 (<|content_invoke_tool_json|>) must be in SSOT INKLING2_CONTROL_TOKEN_IDS (#1172)"
+        );
+        assert!(
+            INKLING2_CONTROL_TOKEN_IDS_EXTENDED_1172
+                .binary_search(&TOK_CONTENT_TOOL_JSON)
+                .is_ok(),
+            "INKLING2_CONTROL_TOKEN_IDS_EXTENDED_1172 must stay sorted and contain 200_005 (#1172)"
+        );
     }
 }

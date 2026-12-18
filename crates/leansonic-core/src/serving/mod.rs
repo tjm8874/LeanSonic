@@ -22,11 +22,11 @@ use crate::generated_low_ir::{
     logit_mask_tid_in_bounds_1129_ir, msg_has_usable_payload_1129_ir,
     parallel_tool_group_bijective_1129_ir, parallel_tool_is_candidate_assistant_1129_ir,
     parallel_tool_run_matches_declared_1129_ir, parallel_tool_vecs_aligned_1129_ir,
-    reasoning_budget_can_keep_thinking_1129_ir, reasoning_cache_apply_eligible_1129_ir,
-    render_should_emit_no_think_1129_ir, request_exceeds_context_budget_1129_ir,
-    serving_idx_in_bounds_1129_ir, serving_len_non_empty_1129_ir,
-    should_run_parallel_tool_align_1129_ir, slot_decode_has_next_step_1129_ir,
-    slot_decode_is_eos_1129_ir, slot_logit_mask_active_1129_ir,
+    qwen_should_recover_reasoning_tool_calls_1172_ir, reasoning_budget_can_keep_thinking_1129_ir,
+    reasoning_cache_apply_eligible_1129_ir, render_should_emit_no_think_1129_ir,
+    request_exceeds_context_budget_1129_ir, serving_idx_in_bounds_1129_ir,
+    serving_len_non_empty_1129_ir, should_run_parallel_tool_align_1129_ir,
+    slot_decode_has_next_step_1129_ir, slot_decode_is_eos_1129_ir, slot_logit_mask_active_1129_ir,
     stream_include_usage_effective_1129_ir, tool_choice_close_ends_thinking_1129_ir,
     tool_choice_is_satisfied_1129_ir, tool_choice_should_force_named_1129_ir,
     tool_choice_should_force_required_1129_ir, written_cache_should_evict_1129_ir,
@@ -1087,6 +1087,154 @@ pub fn parse_qwen4_xml_tool_calls(text: &str) -> Vec<ParsedQwenToolCall> {
     out
 }
 
+/// Fail-closed recovery of complete trailing `<tool_call>...<function=...>...</tool_call>` blocks
+/// inside Qwen4 `reasoning_content` when the model omitted `</think>` (`#1172`, `Strata#10174`).
+///
+/// Strictly requires:
+/// 1. `text` contains no `<tool_call>` and is blank (so normal closed-`</think>` replies are never touched).
+/// 2. `reasoning.trim_end()` ends with `"</tool_call>"` (rejecting unclosed tags and mid-thought examples).
+/// 3. `parse_qwen4_xml_tool_calls(reasoning)` yields `>= 1` valid `<function=...>` call.
+///
+/// Decision is guarded by Lean-generated `qwen_should_recover_reasoning_tool_calls_1172_ir`.
+pub fn recover_qwen4_reasoning_tool_calls_1172(
+    text: &str,
+    reasoning: &str,
+) -> Vec<ParsedQwenToolCall> {
+    let text_has_tool_call = text.contains("<tool_call>");
+    let text_is_blank = text.trim().is_empty();
+    let reasoning_ends_with_close = reasoning.trim_end().ends_with("</tool_call>");
+    if !qwen_should_recover_reasoning_tool_calls_1172_ir(
+        text_has_tool_call,
+        text_is_blank,
+        reasoning_ends_with_close,
+        1,
+    ) {
+        return Vec::new();
+    }
+    let parsed = parse_qwen4_xml_tool_calls(reasoning);
+    if qwen_should_recover_reasoning_tool_calls_1172_ir(
+        text_has_tool_call,
+        text_is_blank,
+        reasoning_ends_with_close,
+        parsed.len() as u64,
+    ) {
+        parsed
+    } else {
+        Vec::new()
+    }
+}
+
+/// Structured OpenAI tool call parsed from an Inkling-2-Mini `<|content_invoke_tool_json|>`
+/// (`200_005`) payload block (`#1172`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedInklingToolCall {
+    pub name: String,
+    pub arguments_json: String,
+}
+
+fn render_json_val_compact(val: &crate::config::JsonVal) -> String {
+    use crate::config::JsonVal;
+    match val {
+        JsonVal::Null => "null".to_string(),
+        JsonVal::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+        JsonVal::Int(n) => n.to_string(),
+        JsonVal::Float(f) => {
+            if f.is_finite() {
+                format!("{f}")
+            } else {
+                "null".to_string()
+            }
+        }
+        JsonVal::Str(s) => format!("\"{}\"", json_escape(s)),
+        JsonVal::Array(items) => {
+            let parts: Vec<String> = items.iter().map(render_json_val_compact).collect();
+            format!("[{}]", parts.join(","))
+        }
+        JsonVal::Object(entries) => {
+            let parts: Vec<String> = entries
+                .iter()
+                .map(|(k, v)| format!("\"{}\":{}", json_escape(k), render_json_val_compact(v)))
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+    }
+}
+
+fn parse_inkling_tool_call_obj(
+    entries: &[(String, crate::config::JsonVal)],
+) -> Option<ParsedInklingToolCall> {
+    use crate::config::JsonVal;
+    let target = entries
+        .iter()
+        .find(|(k, _)| k == "function")
+        .and_then(|(_, v)| match v {
+            JsonVal::Object(inner) => Some(inner.as_slice()),
+            _ => None,
+        })
+        .unwrap_or(entries);
+    let name = target.iter().find_map(|(k, v)| match (k.as_str(), v) {
+        ("name", JsonVal::Str(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        _ => None,
+    })?;
+    let args_val = target
+        .iter()
+        .find(|(k, _)| k == "arguments" || k == "parameters")
+        .map(|(_, v)| v);
+    let arguments_json = match args_val {
+        None | Some(JsonVal::Null) => "{}".to_string(),
+        Some(JsonVal::Str(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                "{}".to_string()
+            } else if crate::config::parse_json(trimmed).is_ok() {
+                trimmed.to_string()
+            } else {
+                return None;
+            }
+        }
+        Some(obj @ JsonVal::Object(_)) => render_json_val_compact(obj),
+        _ => return None,
+    };
+    Some(ParsedInklingToolCall {
+        name,
+        arguments_json,
+    })
+}
+
+/// Fail-closed parser converting raw `<|content_invoke_tool_json|>` (`200_005`) JSON payloads
+/// from `InklingChannelDecoder` into OpenAI-compatible `tool_calls` entries (`#1172`).
+pub fn parse_inkling_json_tool_calls(blocks: &[String]) -> Vec<ParsedInklingToolCall> {
+    use crate::config::{parse_json, JsonVal};
+    let mut out = Vec::new();
+    for block in blocks {
+        let trimmed = block.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = parse_json(trimmed) else {
+            continue;
+        };
+        match val {
+            JsonVal::Object(entries) => {
+                if let Some(call) = parse_inkling_tool_call_obj(&entries) {
+                    out.push(call);
+                }
+            }
+            JsonVal::Array(items) => {
+                for item in items {
+                    if let JsonVal::Object(entries) = item {
+                        if let Some(call) = parse_inkling_tool_call_obj(&entries) {
+                            out.push(call);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Exact lookup key `(call_id, fn_name, canonical_args)` for `WrittenToolCallCache` (`#943`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WrittenCallKey {
@@ -1736,6 +1884,9 @@ pub struct GenerationOutput {
     pub model: String,
     pub text: String,
     pub reasoning_content: String,
+    /// Raw JSON payloads captured from `Inkling-2-Mini` `<|content_invoke_tool_json|>` (`200_005`)
+    /// blocks (`#1172`); empty for Qwen models and plain-text replies.
+    pub tool_calls_json: Vec<String>,
     pub token_ids: Vec<usize>,
     /// Exact IEEE-754 `f32::to_bits()` hidden-state digest proving `0-ULP` `-p == serve` parity.
     pub step_logit_bits: Vec<u32>,
@@ -2099,6 +2250,7 @@ where
         model: canonical_model,
         text,
         reasoning_content: String::new(),
+        tool_calls_json: Vec::new(),
         token_ids: generated_ids,
         step_logit_bits,
         prefill_chunks_executed,

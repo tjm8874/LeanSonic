@@ -492,6 +492,14 @@ def emitRustSpec : String :=
     , "pub const QWEN4_CONTROL_TOKEN_IDS: [u32; " ++ toString qwen4ControlTokenIds.length ++ "] ="
     , "    [" ++ renderNatList qwen4ControlTokenIds ++ "];"
     , ""
+    , "/// SSOT `Inkling-2-Mini` `<|content_invoke_tool_json|>` control token ID (`#1172`)."
+    , "pub const TOK_CONTENT_TOOL_JSON_SSOT: u32 = " ++ toString LeanSonic.Proofs.InklingAndQwenToolCalls1172.inklingTokContentToolJson1172 ++ ";"
+    , ""
+    , "/// Extended SSOT `Inkling-2-Mini` control token IDs including `200_005` (`#1172`)."
+    , "#[rustfmt::skip]"
+    , "pub const INKLING2_CONTROL_TOKEN_IDS_EXTENDED_1172: [u32; " ++ toString LeanSonic.Proofs.InklingAndQwenToolCalls1172.inkling2ControlTokenIdsWithTool1172.length ++ "] ="
+    , "    [" ++ renderNatList LeanSonic.Proofs.InklingAndQwenToolCalls1172.inkling2ControlTokenIdsWithTool1172 ++ "];"
+    , ""
     , "/// SSOT `Inkling-2-Mini` control token IDs (`Issue #497`)."
     , "#[rustfmt::skip]"
     , "pub const INKLING2_CONTROL_TOKEN_IDS: [u32; " ++ toString inkling2ControlTokenIds.length ++ "] ="
@@ -1584,7 +1592,8 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.ServingBpePipelineSsot1129.servingBpePipelineSsot1129Fns ++
         LeanSonic.Proofs.Dflash2FlistGrammarSsot1153.dflash2FlistGrammarSsot1153Fns ++
         LeanSonic.Proofs.ReapExpertPruning1146.reapExpertPruning1146Fns ++
-        LeanSonic.Proofs.HttpDisconnectAndSlowloris1171.httpDisconnectAndSlowloris1171Fns))
+        LeanSonic.Proofs.HttpDisconnectAndSlowloris1171.httpDisconnectAndSlowloris1171Fns ++
+        LeanSonic.Proofs.InklingAndQwenToolCalls1172.inklingAndQwenToolCalls1172Fns))
   IO.FS.writeFile perfLawsJsonPath LeanSonic.Core.PerfBound.emitPerfLawsSsotJson
   IO.println s!"[leansonic-gen] Verified proofs OK -> emitted {rsPath}, {cuhPath}, {cfgRsPath}, {cfgMdPath}, {featRsPath}, {skuRsPath}, {niRsPath}, {archMdPath}, {emitKernelPath}, {lowIrRsPath}, and {perfLawsJsonPath}"
   return 0

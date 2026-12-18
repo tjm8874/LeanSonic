@@ -3928,3 +3928,51 @@ pub const fn http_header_deadline_exceeded_1171_ir(elapsed_ms: u64, max_header_m
 pub const fn http_ingress_budget_exceeded_1171_ir(elapsed_ms: u64, bytes_read: u64, max_ms: u64, grace_ms: u64, min_bps: u64) -> bool {
     (((max_ms) <= (elapsed_ms)) || (((grace_ms) <= (elapsed_ms)) && (((bytes_read).saturating_mul(1000u64)) < ((elapsed_ms).saturating_mul(min_bps)))))
 }
+
+/// Lean-verified Inkling-2-Mini channel state transition (0=Idle,1=Thinking,2=VisibleText,3=ToolCall) with omitted-boundary & 200_005 recovery (#1172).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn inkling_channel_step_next_channel_1172_ir(channel: u64, answer_complete: bool, forbid_thinking: bool, tok_id: u64) -> u64 {
+    (if (((tok_id) == (199999u64)) || ((tok_id) == (200006u64))) { 0u64 } else { (if ((tok_id) == (200001u64)) { 0u64 } else { (if ((tok_id) == (200008u64)) { (if (answer_complete || forbid_thinking) { 0u64 } else { 1u64 }) } else { (if ((tok_id) == (200004u64)) { (if answer_complete { 0u64 } else { 2u64 }) } else { (if ((tok_id) == (200005u64)) { 3u64 } else { (if ((tok_id) == (200010u64)) { 0u64 } else { (if ((tok_id) <= (199997u64)) { channel } else { 0u64 }) }) }) }) }) }) })
+}
+
+/// Lean-verified Inkling-2-Mini `in_model_msg` transition supporting omitted `<|message_model|>` (#1172).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn inkling_channel_step_next_in_model_1172_ir(in_model_msg: bool, answer_complete: bool, forbid_thinking: bool, tok_id: u64) -> bool {
+    (if (((tok_id) == (199999u64)) || ((tok_id) == (200006u64))) { false } else { (if ((tok_id) == (200001u64)) { true } else { (if ((tok_id) == (200008u64)) { (if (answer_complete || forbid_thinking) { in_model_msg } else { true }) } else { (if ((tok_id) == (200004u64)) { (if answer_complete { in_model_msg } else { true }) } else { (if ((tok_id) == (200005u64)) { true } else { (if ((tok_id) == (200010u64)) { false } else { (if ((tok_id) <= (199997u64)) { in_model_msg } else { false }) }) }) }) }) }) })
+}
+
+/// Lean-verified Inkling-2-Mini `answer_complete` transition closing VisibleText on `<|end_message|>` or `<|content_invoke_tool_json|>` (#1172).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn inkling_channel_step_next_answer_complete_1172_ir(channel: u64, answer_complete: bool, tok_id: u64) -> bool {
+    (if (((tok_id) == (200005u64)) || ((tok_id) == (200010u64))) { (answer_complete || ((channel) == (2u64))) } else { answer_complete })
+}
+
+/// Lean-verified Inkling-2-Mini `thinking_violated` flag when `<|content_thinking|>` arrives under `forbid_thinking` (#1172).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn inkling_channel_step_next_thinking_violated_1172_ir(answer_complete: bool, forbid_thinking: bool, thinking_violated: bool, tok_id: u64) -> bool {
+    (thinking_violated || (((tok_id) == (200008u64)) && ((!(answer_complete)) && forbid_thinking)))
+}
+
+/// Lean-verified Inkling-2-Mini emitted byte target; strictly 0 (None) for all tokens > 199_997 (#1172).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn inkling_channel_emit_target_1172_ir(channel: u64, tok_id: u64) -> u64 {
+    (if ((tok_id) <= (199997u64)) { channel } else { 0u64 })
+}
+
+/// Lean-verified fail-closed guard for recovering complete trailing `<tool_call>` blocks from Qwen4 `reasoning_content` when `text` is blank (#1172).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn qwen_should_recover_reasoning_tool_calls_1172_ir(text_has_tool_call: bool, text_is_blank: bool, reasoning_ends_with_close_tag: bool, parsed_reasoning_count: u64) -> bool {
+    ((!(text_has_tool_call)) && (text_is_blank && (reasoning_ends_with_close_tag && ((0u64) < (parsed_reasoning_count)))))
+}

@@ -520,29 +520,67 @@ fn parse_reserve_mib(body: &str) -> Result<usize, &'static str> {
         .map_err(|_| "`reserve_mib` integer overflow")
 }
 
-/// Parses Qwen4 `<tool_call>` blocks from model output, records any non-canonical parameter
-/// spellings into the single HTTP-layer `WrittenToolCallCache` under `{req_id}-tc{idx}`, and
-/// formats the exact OpenAI JSON `"tool_calls"` array items using those identical `id`s (`#946`).
+/// Parses Qwen4 `<tool_call>` blocks from `out.text` (with fail-closed recovery from trailing
+/// `out.reasoning_content` when `</think>` was omitted, `#1172`) or Inkling-2-Mini JSON tool call
+/// blocks from `out.tool_calls_json`, records any non-canonical parameter spellings into
+/// `WrittenToolCallCache` under `{req_id}-tc{idx}`, and formats OpenAI JSON `"tool_calls"` (`#946`).
 fn record_and_format_openai_tool_calls(
     written_calls: &std::sync::Mutex<WrittenToolCallCache>,
     req_id: &str,
-    raw_output: &str,
+    out: &GenerationOutput,
     include_index: bool,
 ) -> String {
-    if !raw_output.contains("<tool_call>") {
+    let parsed_qwen = if out.text.contains("<tool_call>") {
+        parse_qwen4_xml_tool_calls(&out.text)
+    } else {
+        Vec::new()
+    };
+    let parsed_qwen = if !parsed_qwen.is_empty() {
+        parsed_qwen
+    } else {
+        super::recover_qwen4_reasoning_tool_calls_1172(&out.text, &out.reasoning_content)
+    };
+    if !parsed_qwen.is_empty() {
+        let mut items = Vec::with_capacity(parsed_qwen.len());
+        let mut wc_guard = written_calls.lock().ok();
+        for (idx, call) in parsed_qwen.into_iter().enumerate() {
+            let cid = format!("{req_id}-tc{idx}");
+            let name_esc = json_escape(&call.name);
+            let openai_args = format_openai_tool_call_json_args(&call.raw_params);
+            let args_esc = json_escape(&openai_args);
+            if include_index {
+                items.push(format!(
+                    "{{\"index\":{idx},\"id\":\"{cid}\",\"type\":\"function\",\"function\":{{\"name\":\"{name_esc}\",\"arguments\":\"{args_esc}\"}}}}"
+                ));
+            } else {
+                items.push(format!(
+                    "{{\"id\":\"{cid}\",\"type\":\"function\",\"function\":{{\"name\":\"{name_esc}\",\"arguments\":\"{args_esc}\"}}}}"
+                ));
+            }
+            if let Some(ref mut wc) = wc_guard {
+                wc.record(
+                    &cid,
+                    &call.name,
+                    &call.canonical_args,
+                    call.non_canonical_params,
+                );
+            }
+        }
+        return items.join(",");
+    }
+
+    if out.tool_calls_json.is_empty() {
         return String::new();
     }
-    let parsed = parse_qwen4_xml_tool_calls(raw_output);
-    if parsed.is_empty() {
+    let parsed_inkling = super::parse_inkling_json_tool_calls(&out.tool_calls_json);
+    if parsed_inkling.is_empty() {
         return String::new();
     }
-    let mut items = Vec::with_capacity(parsed.len());
-    let mut wc_guard = written_calls.lock().ok();
-    for (idx, call) in parsed.into_iter().enumerate() {
+    let mut items = Vec::with_capacity(parsed_inkling.len());
+    for (idx, call) in parsed_inkling.into_iter().enumerate() {
         let cid = format!("{req_id}-tc{idx}");
         let name_esc = json_escape(&call.name);
-        let openai_args = format_openai_tool_call_json_args(&call.raw_params);
-        let args_esc = json_escape(&openai_args);
+        let args_esc = json_escape(&call.arguments_json);
         if include_index {
             items.push(format!(
                 "{{\"index\":{idx},\"id\":\"{cid}\",\"type\":\"function\",\"function\":{{\"name\":\"{name_esc}\",\"arguments\":\"{args_esc}\"}}}}"
@@ -551,14 +589,6 @@ fn record_and_format_openai_tool_calls(
             items.push(format!(
                 "{{\"id\":\"{cid}\",\"type\":\"function\",\"function\":{{\"name\":\"{name_esc}\",\"arguments\":\"{args_esc}\"}}}}"
             ));
-        }
-        if let Some(ref mut wc) = wc_guard {
-            wc.record(
-                &cid,
-                &call.name,
-                &call.canonical_args,
-                call.non_canonical_params,
-            );
         }
     }
     items.join(",")
@@ -1030,7 +1060,7 @@ fn handle_http_connection_with_limits(
                             let tc_json = record_and_format_openai_tool_calls(
                                 written_calls,
                                 &req_id,
-                                &out.text,
+                                &out,
                                 true,
                             );
                             if !tc_json.is_empty() {
@@ -1127,12 +1157,8 @@ fn handle_http_connection_with_limits(
                     }
                 }
                 let tool_calls_kv = if is_chat {
-                    let tc_json = record_and_format_openai_tool_calls(
-                        written_calls,
-                        &req_id,
-                        &out.text,
-                        false,
-                    );
+                    let tc_json =
+                        record_and_format_openai_tool_calls(written_calls, &req_id, &out, false);
                     if tc_json.is_empty() {
                         String::new()
                     } else {
@@ -1713,6 +1739,7 @@ mod salt_http_tests {
                     model: "qwen4-35b-a3b".to_string(),
                     text: visible,
                     reasoning_content: reasoning,
+                    tool_calls_json: Vec::new(),
                     token_ids: vec![1, 2, 3, 4, 5],
                     step_logit_bits: Vec::new(),
                     prefill_chunks_executed: 1,
@@ -1898,6 +1925,7 @@ mod salt_http_tests {
                             model: "qwen4-35b-a3b".to_string(),
                             text: String::new(),
                             reasoning_content: String::new(),
+                            tool_calls_json: Vec::new(),
                             token_ids: Vec::new(),
                             step_logit_bits: Vec::new(),
                             prefill_chunks_executed: 1,
@@ -1916,6 +1944,7 @@ mod salt_http_tests {
                     model: "qwen4-35b-a3b".to_string(),
                     text: "late visible".to_string(),
                     reasoning_content: String::new(),
+                    tool_calls_json: Vec::new(),
                     token_ids: vec![1],
                     step_logit_bits: Vec::new(),
                     prefill_chunks_executed: 1,
@@ -2082,6 +2111,7 @@ mod salt_http_tests {
                     model: "qwen4-35b-a3b".to_string(),
                     text: tag,
                     reasoning_content: String::new(),
+                    tool_calls_json: Vec::new(),
                     token_ids: vec![42],
                     step_logit_bits: Vec::new(),
                     prefill_chunks_executed: 1,
@@ -2221,6 +2251,7 @@ mod salt_http_tests {
                     model: "qwen4-35b-a3b".to_string(),
                     text: "ok".to_string(),
                     reasoning_content: String::new(),
+                    tool_calls_json: Vec::new(),
                     token_ids: vec![1],
                     step_logit_bits: Vec::new(),
                     prefill_chunks_executed: 1,
@@ -2333,6 +2364,7 @@ mod salt_http_tests {
                         model: "qwen4-35b-a3b".to_string(),
                         text: "done".to_string(),
                         reasoning_content: String::new(),
+                        tool_calls_json: Vec::new(),
                         token_ids: vec![1],
                         step_logit_bits: Vec::new(),
                         prefill_chunks_executed: 1,
@@ -2346,6 +2378,7 @@ mod salt_http_tests {
                     model: "qwen4-35b-a3b".to_string(),
                     text: TURN1_XML.to_string(),
                     reasoning_content: String::new(),
+                    tool_calls_json: Vec::new(),
                     token_ids: vec![1, 2, 3],
                     step_logit_bits: Vec::new(),
                     prefill_chunks_executed: 1,
@@ -2531,6 +2564,7 @@ mod salt_http_tests {
                     model: req.model.clone(),
                     text,
                     reasoning_content: reasoning,
+                    tool_calls_json: Vec::new(),
                     token_ids: vec![1, 2, 3],
                     step_logit_bits: vec![],
                     prefill_chunks_executed: 1,
@@ -2700,6 +2734,7 @@ mod salt_http_tests {
                     model: "qwen4-35b-a3b".to_string(),
                     text: "193".to_string(),
                     reasoning_content: String::new(),
+                    tool_calls_json: Vec::new(),
                     token_ids: vec![193],
                     step_logit_bits: Vec::new(),
                     prefill_chunks_executed: 1,
@@ -3035,5 +3070,103 @@ mod salt_http_tests {
             );
             assert_eq!(leases.active_count(), 0);
         }
+    }
+
+    #[test]
+    fn red_green_1172_qwen4_unclosed_think_trailing_tool_call_recovery_and_negatives() {
+        use std::sync::Mutex;
+
+        // 1. Positive case: `</think>` omitted (`out.text == ""`), reasoning ends with complete
+        //    `<tool_call><function=...>...</function></tool_call>` -> MUST recover OpenAI `tool_calls`.
+        let wc = Mutex::new(WrittenToolCallCache::default());
+        let out_recover = GenerationOutput {
+            model: "qwen4-35b-a3b".to_string(),
+            text: String::new(),
+            reasoning_content: "Let me inspect the workspace first:\n<tool_call>\n<function=read_file>\n<parameter=path>\nCargo.toml\n</parameter>\n</function>\n</tool_call>\n".to_string(),
+            tool_calls_json: Vec::new(),
+            token_ids: vec![1, 2, 3],
+            step_logit_bits: Vec::new(),
+            prefill_chunks_executed: 1,
+            finish_reason: FinishReason::Stop,
+            usage: OpenAiUsage::new(10, 3),
+            elapsed_ms: 1.0,
+        };
+        let tc_nonstream =
+            record_and_format_openai_tool_calls(&wc, "chatcmpl-1172", &out_recover, false);
+        assert!(
+            tc_nonstream.contains("\"name\":\"read_file\"")
+                && tc_nonstream.contains("Cargo.toml")
+                && tc_nonstream.contains("\"id\":\"chatcmpl-1172-tc0\""),
+            "unclosed <think> trailing <tool_call> MUST recover OpenAI tool_calls: {tc_nonstream}"
+        );
+        let tc_stream =
+            record_and_format_openai_tool_calls(&wc, "chatcmpl-1172s", &out_recover, true);
+        assert!(
+            tc_stream.contains("\"index\":0") && tc_stream.contains("\"name\":\"read_file\""),
+            "streaming path MUST also recover OpenAI tool_calls: {tc_stream}"
+        );
+
+        // 2. Negative case A: unclosed `<tool_call>` inside reasoning MUST NOT extract.
+        let out_unclosed = GenerationOutput {
+            reasoning_content:
+                "Thinking... <tool_call><function=read_file><parameter=path>Cargo.toml".to_string(),
+            ..out_recover.clone()
+        };
+        assert!(
+            record_and_format_openai_tool_calls(&wc, "chatcmpl-neg1", &out_unclosed, false)
+                .is_empty(),
+            "unclosed <tool_call> must never be extracted"
+        );
+
+        // 3. Negative case B: prose-only mention without `<function=...>` MUST NOT extract.
+        let out_prose = GenerationOutput {
+            reasoning_content: "I could emit <tool_call>read_file</tool_call>".to_string(),
+            ..out_recover.clone()
+        };
+        assert!(
+            record_and_format_openai_tool_calls(&wc, "chatcmpl-neg2", &out_prose, false).is_empty(),
+            "prose-only <tool_call> mention without <function=...> must never be extracted"
+        );
+
+        // 4. Negative case C: complete example followed by further reasoning prose MUST NOT extract.
+        let out_mid_example = GenerationOutput {
+            reasoning_content: "Example: <tool_call><function=foo></function></tool_call> but I should not call it yet.".to_string(),
+            ..out_recover.clone()
+        };
+        assert!(
+            record_and_format_openai_tool_calls(&wc, "chatcmpl-neg3", &out_mid_example, false)
+                .is_empty(),
+            "mid-reasoning example followed by prose must never be extracted"
+        );
+
+        // 5. Negative case D: normal visible reply (`out.text` non-blank, no `<tool_call>`) MUST NOT extract from reasoning.
+        let out_visible_reply = GenerationOutput {
+            text: "The answer is 42.".to_string(),
+            ..out_recover.clone()
+        };
+        assert!(
+            record_and_format_openai_tool_calls(&wc, "chatcmpl-neg4", &out_visible_reply, false)
+                .is_empty(),
+            "non-blank out.text without <tool_call> must never pull tool calls from reasoning"
+        );
+
+        // 6. Inkling-2-Mini JSON tool calls via `out.tool_calls_json` format cleanly into OpenAI `tool_calls`.
+        let out_inkling = GenerationOutput {
+            model: "inkling-2-mini".to_string(),
+            text: String::new(),
+            reasoning_content: "checking weather".to_string(),
+            tool_calls_json: vec![
+                r#"{"name":"get_weather","arguments":{"city":"Tokyo","unit":"c"}}"#.to_string(),
+            ],
+            ..out_recover
+        };
+        let tc_inkling =
+            record_and_format_openai_tool_calls(&wc, "chatcmpl-ink1", &out_inkling, false);
+        assert!(
+            tc_inkling.contains("\"name\":\"get_weather\"")
+                && tc_inkling.contains("Tokyo")
+                && tc_inkling.contains("\"id\":\"chatcmpl-ink1-tc0\""),
+            "Inkling JSON tool_calls must format into OpenAI tool_calls: {tc_inkling}"
+        );
     }
 }

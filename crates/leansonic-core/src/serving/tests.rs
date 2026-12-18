@@ -955,6 +955,7 @@ fn terminal_sse_burst_coalesces_finish_usage_and_done_in_single_buffer() {
         model: "qwen4-35b-a3b".to_string(),
         text: "ok".to_string(),
         reasoning_content: String::new(),
+        tool_calls_json: Vec::new(),
         token_ids: vec![1, 2],
         step_logit_bits: vec![],
         prefill_chunks_executed: 1,

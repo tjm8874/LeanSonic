@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
-  "theorem_count": 7228,
-  "module_count": 110,
+  "theorem_count": 7273,
+  "module_count": 111,
   "emit_kernel_theorem_count": 57,
   "locked_theorem_count": 240,
   "theorem_locks_sha256": "13e962ebaa3ef8edbd6736a3015751dd53433bc27418076a7ea7d1e82879012f",
@@ -348,6 +348,8 @@
     "EDIT_TRACKER_MAX_ENTRIES_SSOT",
     "CUDA_MAX_GRID_YZ",
     "QWEN4_CONTROL_TOKEN_IDS",
+    "TOK_CONTENT_TOOL_JSON_SSOT",
+    "INKLING2_CONTROL_TOKEN_IDS_EXTENDED_1172",
     "INKLING2_CONTROL_TOKEN_IDS",
     "E2M1_DOUBLED_INT8_LUT",
     "SHORTLIST_NORM_K_SUP_SSOT",
