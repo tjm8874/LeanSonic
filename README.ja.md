@@ -8,7 +8,7 @@ LeanSonic は、NVIDIA Blackwell GPU（`sm_120a` / `sm_121a`）向けに構築�
 
 ## 最新 Blackwell 実測ベンチマーク（`v3.6.0`, `sm_120a`）
 
-`compute-sanitizer --padding 65536`（`0 errors`）・`7,394` 本の Lean 4 定理（`117` モジュール・`0 sorry`・独自公理 `0`・モジュラリティ警告 `0`・Critical Domain 定数/関数/分岐/ループ全4軸 `100.0%` Lean ガード＆検証済 / マジック `0`・忠実度変異 `107/107` 撃墜）・**`0-ULP` 貪欲/Top-K 一致**（`Solo == MTP == DFlash2 == C=1..32 pc=6 == DMTP == --engram-ssd == JSON Grammar`）および同一日・同一実機 `Basalt v0.8.0 bb70ebecd4` 直接対決レシート（**`RTX PRO 5000 72 GB`**: `NVFP4` **`8/8`** 全勝・`INT8` **`7/8`** 勝・計 **`15/16`** 勝、**`RTX PRO 4500 32 GB`**: **`5/6`** 勝 [`v3.6.0` 対決](./docs/benchmarks/rival_basalt_080_qwen4_20261218.md)、`2026-12-18`）＋ 実機 `RTX 5070 Ti 16 GB`（`Official NVFP4`、`#1192` 実機 `C=4` 修正確認済；`FLIST 3.0 bpw` は [`2026-12-16` 計測](./docs/benchmarks/rival_basalt_080_qwen4_20261216.md)）で検証済みです。
+`compute-sanitizer --padding 65536`（`0 errors`）・`7,405` 本の Lean 4 定理（`117` モジュール・`0 sorry`・独自公理 `0`・モジュラリティ警告 `0`・Critical Domain 定数/関数/分岐/ループ全4軸 `100.0%` Lean ガード＆検証済 / マジック `0`・忠実度変異 `107/107` 撃墜）・**`0-ULP` 貪欲/Top-K 一致**（`Solo == MTP == DFlash2 == C=1..32 pc=6 == DMTP == --engram-ssd == JSON Grammar`）および同一日・同一実機 `Basalt v0.8.0 bb70ebecd4` 直接対決レシート（**`RTX PRO 5000 72 GB`**: `NVFP4` **`8/8`** 全勝・`INT8` **`7/8`** 勝・計 **`15/16`** 勝、**`RTX PRO 4500 32 GB`**: **`5/6`** 勝 [`v3.6.0` 対決](./docs/benchmarks/rival_basalt_080_qwen4_20261218.md)、`2026-12-18`）＋ 実機 `RTX 5070 Ti 16 GB`（`Official NVFP4`、`#1192` 実機 `C=4` 修正確認済；`FLIST 3.0 bpw` は [`2026-12-16` 計測](./docs/benchmarks/rival_basalt_080_qwen4_20261216.md)）で検証済みです。
 *用語凡例：* **NVFP4**＝Blackwell 4-bit FP4 重み/KV · **DFlash2**＝5 層ブロック拡散投機ドラフター · **DMTP**＝`Qwen3.8` ブロック拡散ドラフター（追加頭 VRAM `0 B`） · **Engram SSD**＝`O_DIRECT`/`io_uring` NVMe 配置 · **0-ULP**＝単独デコードとのビット完全一致。
 
 ### 1. ワークステーション帯（`NVIDIA RTX PRO 5000 72 GB` / `32 GB` Blackwell）
@@ -49,7 +49,7 @@ LeanSonic は、NVIDIA Blackwell GPU（`sm_120a` / `sm_121a`）向けに構築�
 
 ## なぜ `LeanSonic` なのか？
 
-1. **Blackwell（`sm_120`）の「性能の崖」と潜在バグを Lean 4 で構造排除**: `64 KiB → 100 KiB` の離散 SMEM カーブアウト境界超過による L1 キャッシュ激減（`64 → 28 KiB`）、`union Smem` 生存期間エイリアス、レジスタスピル（`STACK > 0`）、`O_DIRECT` 境界超過、ループ層で増幅する `1-ULP` 誤差を **Lean 4 形式仕様（`spec/`・`7,394` 定理・`0 sorry`・独自公理 `0`）** で事前証明し、Rust / CUDA ヘッダを一方向生成します。
+1. **Blackwell（`sm_120`）の「性能の崖」と潜在バグを Lean 4 で構造排除**: `64 KiB → 100 KiB` の離散 SMEM カーブアウト境界超過による L1 キャッシュ激減（`64 → 28 KiB`）、`union Smem` 生存期間エイリアス、レジスタスピル（`STACK > 0`）、`O_DIRECT` 境界超過、ループ層で増幅する `1-ULP` 誤差を **Lean 4 形式仕様（`spec/`・`7,405` 定理・`0 sorry`・独自公理 `0`）** で事前証明し、Rust / CUDA ヘッダを一方向生成します。
 2. **人間レビュー不要の自律改善ループ（Immutable Trust Core）**: 凍結信頼コア（`Gate 0`: `Axioms.lean`・`ci/`・`.github/`・`CODEOWNERS`）を物理分離し、AI エージェントによるテスト改ざん（Reward Hacking）やモデル間干渉（`ChangeImpactAndNonInterference.lean`）を機械的にブロックしたまま **`Issue → PR → 5 段階ゲート → マージ → Release`** を自律運用します。
 3. **サードパーティ依存ゼロの純 Rust 構成**: `leansonic-core`・`leansonic-tuner`・`leansonic-cli` はすべて Rust 標準ライブラリのみで実装されており、高速ビルドとゼロオーバーヘッド NVTX v3 計装（`--features nvtx`）を備えます。
 
@@ -143,7 +143,7 @@ VRAM 容量別の推奨構成・テキスト専用軽量パック作成（`pytho
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ 第1層: Lean 4 形式仕様・不変条件証明・定数コード生成 (`spec/`)               │
-│  • 117 モジュール計 7,394 定理（`0 sorry`・独自公理 `0`）                    │
+│  • 117 モジュール計 7,405 定理（`0 sorry`・独自公理 `0`）                    │
 │  • SM120 Carveout・BasinKV・StateTier・O_DIRECT 整列・`0-ULP` 非干渉証明     │
 │  • `lake exe leansonic-gen ..` により `generated_*.rs`・`.cuh`・設計書を生成 │
 └──────────────────────────────────────┬───────────────────────────────────────┘
@@ -177,7 +177,7 @@ VRAM 容量別の推奨構成・テキスト専用軽量パック作成（`pytho
 
 | リリース | 日時 (UTC) | ハイライト | レポート |
 | :--- | :---: | :--- | :---: |
-| **`v3.6.0`** | `2026-12-18` | **`RTX PRO 5000` `NVFP4` 全 8/8 勝・`INT8` `7/8` 勝（計 `15/16` vs `Basalt v0.8.0`）、`PRO 4500` `5/6` 勝（`prose 400.3` / `struct 882.3`）、`HC` `sm9k`/`sm7k` `.cs`（`#1194`）、Adaptive Q6 汎用化（`#1188`）、`PDL` 競合修正（`#1184`）、`DF2` Prefill（`#1185`/`#1186` `+12.8%`）、`16 GB` `C=4` 修正（`#1192`）、`REAP`（`#1160`）、NVMe（`#1150`/`#1151`/`#1163`/`#1182`）、および Lean 4 `7,394` 定理（`117` モジュール・Critical 4 軸 `100.0%`）**: `36` PR、`0-ULP`、`memcheck 0 errors` | [JA](./docs/releases/v3.6.0_report.ja.md) / [EN](./docs/releases/v3.6.0_report.md) |
+| **`v3.6.0`** | `2026-12-18` | **`RTX PRO 5000` `NVFP4` 全 8/8 勝・`INT8` `7/8` 勝（計 `15/16` vs `Basalt v0.8.0`）、`PRO 4500` `5/6` 勝（`prose 400.3` / `struct 882.3`）、`HC` `sm9k`/`sm7k` `.cs`（`#1194`）、Adaptive Q6 汎用化（`#1188`）、`PDL` 競合修正（`#1184`）、`DF2` Prefill（`#1185`/`#1186` `+12.8%`）、`16 GB` `C=4` 修正（`#1192`）、`REAP`（`#1160`）、NVMe（`#1150`/`#1151`/`#1163`/`#1182`）、および Lean 4 `117` モジュール（`7,394` 証明済・Critical 4 軸 `100.0%`）**: `36` PR、`0-ULP`、`memcheck 0 errors` | [JA](./docs/releases/v3.6.0_report.ja.md) / [EN](./docs/releases/v3.6.0_report.md) |
 | **`v3.5.0`** | `2026-12-17` | **8×128 共有 Q6＆適応ツリー検証（PR `#1108`：`PRO 4500` `conv +15.2%`・`prose +11.2%`・`struct 878.6 +6.3%`、`5/6` 勝）＋ `PRO 5000` 新記録（`16K NVFP4` `29,760`・`64K` `28,089`・`C=32 INT8` `6,487` dec / `6,336` E2E `+20.3%`、`21/24` 勝）＋ マルチターン/NVMe `0-ULP`（`#1045`〜`#1098`、TTFT `-96.6%`）＋ セルフホスト並列 CI（`3×`）＋ `96` モジュール（`6,605` 件）**: `27` PR、`0-ULP`、`memcheck 0 errors` | [JA](./docs/releases/v3.5.0_report.ja.md) / [EN](./docs/releases/v3.5.0_report.md) |
 | **`v3.4.0`** | `2026-12-17` | **`C=1` `DFlash2` 逆転（PR `#1054`：`1,148.5` INT8 `+7.0%`・`1,136.5` NVFP4 `+8.1%`、`prose` `452.7` `+4.8%`）＋ `C=32` 新記録 `6,558` dec / `6,403` E2E（`+19.9%`、`PRO 5000` `21/24` 勝）＋ Critical Domain SSOT `100.0%`（`79` モジュール / 警告 `0`）＋ JSON `+504%` ＋ `LaunchContract`＆`0-ULP` 再利用（`#1001`〜`#1061`）**: `26` PR、`0-ULP`、`memcheck 0 errors` | [JA](./docs/releases/v3.4.0_report.ja.md) / [EN](./docs/releases/v3.4.0_report.md) |
 | **`v3.3.0`** | `2026-12-16` | **Dual-Blackwell `Basalt v0.8.0` 対決（`C=32` `6,341` dec / `6,199` E2E `+17.7%` 全 8 勝逆転、Solo `307.6` `+11.5%`、16 GB `FLIST` `499.4` DF2 `+11.0%` / `C=4` `510.5`）＋ Critical Domain Lean 4 SSOT（`#979`/`#995`/`#999`・`100.0%` 接続）＋ JSON 文法高速化（`#968`〜`#988`、`anyOf` `3.40×`・`AnyJsonObj` `+61.7%`）＋ 4-GPU 監査（`#967`/`#976`/`#978`）**: `14` PR、`68` モジュール、`0-ULP`、`memcheck 0 errors` | [JA](./docs/releases/v3.3.0_report.ja.md) / [EN](./docs/releases/v3.3.0_report.md) |

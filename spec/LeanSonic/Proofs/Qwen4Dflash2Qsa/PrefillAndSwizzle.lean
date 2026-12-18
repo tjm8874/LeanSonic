@@ -453,6 +453,52 @@ theorem certunda_fp32_sum_order_counterexample_758 :
     lhs = 0 ∧ rhs = 1 ∧ lhs ≠ rhs := by
   decide
 
+/-- **Theorem (`certunda_bf16_subnormal_lattice_1181`, Issue #1181)**:
+    On the uniform `2^-151` integer lattice (BF16 subnormal half-ULP `h = 2^17 = 131072`,
+    step `2 * h = 2^18 = 262144` = `2^-133`), `rneGrid (2^17)`:
+    1. Rounds `2^-134 + 2^-151` (`k = 0, d = 1`) to `1` (`0x0001`), never `0` (`0x0000`).
+    2. For every `k : Nat` and `d` strictly inside `(-h, h)`, rounds `(2k+1)h + d` to `k` if
+       `d < 0`, `k + 1` if `d > 0`, and ties-to-even if `d = 0`.
+    3. Carries `k = 127` (`d = 0` or `d = 1`) into minimum normal `128` (`0x0080`), and preserves
+       monotonicity by instantiating `certunda_rne_grid_monotone_758`. -/
+theorem certunda_bf16_subnormal_lattice_1181 (k : Nat) (d : Int)
+    (hLo : -(131072 : Int) < d) (hHi : d < 131072) :
+    let h : Nat := 131072
+    let x : Int := (2 * (k : Int) + 1) * (h : Int) + d
+    rneGrid h (h + 1) = 1 ∧
+    rneGrid h (255 * h) = 128 ∧
+    rneGrid h (255 * h + 1) = 128 ∧
+    (d < 0 → rneGrid h x = (k : Int)) ∧
+    (0 < d → rneGrid h x = (k : Int) + 1) ∧
+    (d = 0 → rneGrid h x = if (k : Int) % 2 == 0 then (k : Int) else (k : Int) + 1) ∧
+    (∀ a b : Int, a ≤ b → rneGrid h a ≤ rneGrid h b) := by
+  refine ⟨by decide, by decide, by decide, ?_, ?_, ?_, fun a b hab => certunda_rne_grid_monotone_758 131072 (by decide) a b hab⟩
+  · intro hd
+    unfold rneGrid
+    dsimp only
+    rw [show ((131072 : Nat) : Int) = 131072 from rfl, show 2 * (131072 : Int) = 262144 by decide]
+    have hq : ((2 * (k : Int) + 1) * 131072 + d) / 262144 = (k : Int) := by omega
+    have hr : ((2 * (k : Int) + 1) * 131072 + d) % 262144 = 131072 + d := by omega
+    rw [hq, hr]
+    split <;> omega
+  · intro hd
+    unfold rneGrid
+    dsimp only
+    rw [show ((131072 : Nat) : Int) = 131072 from rfl, show 2 * (131072 : Int) = 262144 by decide]
+    have hq : ((2 * (k : Int) + 1) * 131072 + d) / 262144 = (k : Int) := by omega
+    have hr : ((2 * (k : Int) + 1) * 131072 + d) % 262144 = 131072 + d := by omega
+    rw [hq, hr]
+    split <;> (try split) <;> omega
+  · intro hd
+    subst hd
+    unfold rneGrid
+    dsimp only
+    rw [show ((131072 : Nat) : Int) = 131072 from rfl, show 2 * (131072 : Int) = 262144 by decide]
+    have hq : ((2 * (k : Int) + 1) * 131072 + 0) / 262144 = (k : Int) := by omega
+    have hr : ((2 * (k : Int) + 1) * 131072 + 0) % 262144 = 131072 := by omega
+    rw [hq, hr]
+    simp
+
 -- ============================================================================
 -- Issue #765: Dual-Stream Shared-Expert Overlap + Epilogue Join Non-Race &
 --             GDN `REC_V` Tile Partition Invariant (`Quasar` / `Tessera` Clean-Room)

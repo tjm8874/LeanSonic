@@ -1556,3 +1556,13 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   `LowRustIR` emission) and safe `split_at_mut` + `FileExt::read_at` opt-in parallel restore paths
   in `crates/leansonic-core/src/nvme_prefix_cache.rs` were authored completely from scratch for
   LeanSonic; zero external code was copied.
+
+## BF16 Subnormal Single-Rounding Lattice Audit (`#1181`)
+
+- **Clean-room inspiration:** Shuqing Zhao, *Formally Verified Synthesizable Floating-Point Data
+  Types in ARCH HDL* (`arXiv:2607.23715`, `CC BY-SA 4.0` — exact dyadic rational rounding concept)
+  and Robert Joseph George, Will Adkisson, & Anima Anandkumar, *FloatLib* (`arXiv:2609.19352v2`,
+  `CC BY 4.0` — bit-exact rounded pattern comparison including signed zero). LeanSonic's
+  `certunda_bf16_subnormal_lattice_1181` Lean 4 proof and single-rounded subnormal branch in
+  `crates/leansonic-core/src/qwen4_gpu/cert_rounding.rs` were authored from scratch; zero external
+  code was copied.
