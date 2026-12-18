@@ -286,6 +286,7 @@ fn handle_http_connection(
     vram_ctrl: &crate::elastic_slot_pool::BPauseController,
     salt: &SaltAdmissionController,
     written_calls: &std::sync::Mutex<WrittenToolCallCache>,
+    reasoning_cache: &std::sync::Mutex<ReasoningHistoryCache>,
     req_seq: &AtomicU64,
     default_model: &str,
     backend: &dyn ServingBackend,
@@ -463,6 +464,17 @@ fn handle_http_connection(
                     wc.apply_to_request(&mut req);
                 }
             }
+            if is_chat && !req.messages.is_empty() {
+                let opt_out = parse_reasoning_opt_out_flags(&body);
+                if let Ok(mut rc) = reasoning_cache.lock() {
+                    rc.apply_to_request(&mut req, &opt_out);
+                }
+            }
+            let turn_prev_msg_sig = if is_chat {
+                Some(request_last_msg_sig(&req))
+            } else {
+                None
+            };
 
             let session_id = header_session_id.or_else(|| extract_json_session_id(&body));
             let is_named_session = session_id.as_deref().is_some_and(|s| !s.is_empty());
@@ -658,6 +670,11 @@ fn handle_http_connection(
                 match gen_res {
                     Ok(out) if !write_failed => {
                         if is_chat {
+                            if let Some(prev_sig) = turn_prev_msg_sig.as_deref() {
+                                if let Ok(mut rc) = reasoning_cache.lock() {
+                                    rc.record_from_generation_output(prev_sig, &out, true);
+                                }
+                            }
                             let tc_json = record_and_format_openai_tool_calls(
                                 written_calls,
                                 &req_id,
@@ -750,6 +767,13 @@ fn handle_http_connection(
                     }
                 };
                 let escaped_text = json_escape(&out.text);
+                if is_chat {
+                    if let Some(prev_sig) = turn_prev_msg_sig.as_deref() {
+                        if let Ok(mut rc) = reasoning_cache.lock() {
+                            rc.record_from_generation_output(prev_sig, &out, true);
+                        }
+                    }
+                }
                 let tool_calls_kv = if is_chat {
                     let tc_json = record_and_format_openai_tool_calls(
                         written_calls,
@@ -874,6 +898,7 @@ pub fn serve_openai_http_with_listener_backend_and_admission(
         default_pool,
     ));
     let written_calls = Arc::new(std::sync::Mutex::new(WrittenToolCallCache::default()));
+    let reasoning_cache = Arc::new(std::sync::Mutex::new(ReasoningHistoryCache::default()));
     let req_seq = Arc::new(AtomicU64::new(0));
     for incoming in listener.incoming() {
         if shutdown.load(Ordering::Acquire) {
@@ -887,6 +912,7 @@ pub fn serve_openai_http_with_listener_backend_and_admission(
             let vram_ref = Arc::clone(&vram_ctrl);
             let salt_ref = Arc::clone(&salt);
             let written_ref = Arc::clone(&written_calls);
+            let reasoning_ref = Arc::clone(&reasoning_cache);
             let req_seq_ref = Arc::clone(&req_seq);
             let model_ref = default_model.clone();
             let backend_ref = Arc::clone(&backend);
@@ -897,6 +923,7 @@ pub fn serve_openai_http_with_listener_backend_and_admission(
                     &vram_ref,
                     &salt_ref,
                     &written_ref,
+                    &reasoning_ref,
                     &req_seq_ref,
                     &model_ref,
                     backend_ref.as_ref(),
@@ -2103,6 +2130,130 @@ mod salt_http_tests {
             ],
             "client-edited tool call arguments must fail closed to canonical rendering"
         );
+
+        shutdown.store(true, Ordering::Release);
+        let _ = TcpStream::connect(addr);
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn red_green_1130_http_reasoning_history_cache_restores_and_respects_opt_out() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Mutex};
+
+        struct ReasoningCaptureBackend {
+            seen_reasoning: Arc<Mutex<Vec<Vec<String>>>>,
+        }
+        impl ServingBackend for ReasoningCaptureBackend {
+            fn backend_label(&self) -> String {
+                "reasoning-capture-1130".to_string()
+            }
+            fn model_ids(&self) -> Vec<String> {
+                vec!["qwen4-35b-a3b".to_string()]
+            }
+            fn generate(
+                &self,
+                _req: &GenerationRequest,
+                _slot_id: usize,
+                _on_delta: &mut dyn FnMut(&str),
+            ) -> Result<GenerationOutput, String> {
+                unreachable!()
+            }
+            fn generate_prepared_stream_cancellable(
+                &self,
+                req: &GenerationRequest,
+                _slot_id: usize,
+                _cancel: Arc<AtomicBool>,
+                _prepared_prompt_ids: Option<Vec<u32>>,
+                on_delta: &mut dyn FnMut(StreamDelta<'_>),
+            ) -> Result<GenerationOutput, String> {
+                self.seen_reasoning
+                    .lock()
+                    .unwrap()
+                    .push(req.message_reasoning.clone());
+                let reasoning = "Step 1: inspect tool params.\nStep 2: call lookup.".to_string();
+                let text = "Working on it.\n<tool_call>\n<function=lookup>\n<parameter=b>\n2\n</parameter>\n<parameter=a>\n1\n</parameter>\n</function>\n</tool_call>".to_string();
+                on_delta(StreamDelta::Reasoning(&reasoning));
+                on_delta(StreamDelta::Visible(&text));
+                Ok(GenerationOutput {
+                    model: req.model.clone(),
+                    text,
+                    reasoning_content: reasoning,
+                    token_ids: vec![1, 2, 3],
+                    step_logit_bits: vec![],
+                    prefill_chunks_executed: 1,
+                    finish_reason: FinishReason::Stop,
+                    elapsed_ms: 1.0,
+                    usage: OpenAiUsage::new(10, 3),
+                })
+            }
+        }
+
+        let seen_reasoning = Arc::new(Mutex::new(Vec::new()));
+        let backend = Arc::new(ReasoningCaptureBackend {
+            seen_reasoning: Arc::clone(&seen_reasoning),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = listener.local_addr().unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_srv = Arc::clone(&shutdown);
+        let handle = thread::spawn(move || {
+            let _ = serve_openai_http_with_listener_and_backend(
+                listener,
+                "qwen4-35b-a3b".to_string(),
+                backend,
+                shutdown_srv,
+            );
+        });
+
+        let post_chat = |body: &str| -> String {
+            send_http(
+                addr,
+                &format!(
+                    "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            )
+        };
+
+        for stream_flag in [false, true] {
+            let user_msg = format!("lookup task stream={stream_flag}");
+            let t1_body = format!(
+                "{{\"model\":\"qwen4-35b-a3b\",\"messages\":[{{\"role\":\"user\",\"content\":\"{user_msg}\"}}],\"max_tokens\":64,\"stream\":{stream_flag}}}"
+            );
+            let t1_resp = post_chat(&t1_body);
+            assert!(t1_resp.starts_with("HTTP/1.1 200 OK"), "{t1_resp}");
+
+            let t2_body = format!(
+                "{{\"model\":\"qwen4-35b-a3b\",\"messages\":[\
+                 {{\"role\":\"user\",\"content\":\"{user_msg}\"}},\
+                 {{\"role\":\"assistant\",\"content\":\"Working on it.\",\"tool_calls\":[{{\"id\":\"client-rewritten-id\",\"type\":\"function\",\"function\":{{\"name\":\"lookup\",\"arguments\":\"{{\\\"a\\\":1,\\\"b\\\":2}}\"}}}}]}},\
+                 {{\"role\":\"tool\",\"tool_call_id\":\"client-rewritten-id\",\"content\":\"done\"}}\
+                 ],\"max_tokens\":16,\"stream\":false}}"
+            );
+            let t2_resp = post_chat(&t2_body);
+            assert!(t2_resp.starts_with("HTTP/1.1 200 OK"), "{t2_resp}");
+            let got = seen_reasoning.lock().unwrap().last().cloned().unwrap();
+            assert_eq!(
+                got.get(1).map(String::as_str),
+                Some("Step 1: inspect tool params.\nStep 2: call lookup."),
+                "Turn 2 (from stream={stream_flag} Turn 1) MUST restore omitted reasoning_content (#1130)"
+            );
+
+            let t2_opt_out = format!(
+                "{{\"model\":\"qwen4-35b-a3b\",\"preserve_thinking\":false,\"messages\":[\
+                 {{\"role\":\"user\",\"content\":\"{user_msg}\"}},\
+                 {{\"role\":\"assistant\",\"content\":\"Working on it.\",\"tool_calls\":[{{\"id\":\"client-rewritten-id\",\"type\":\"function\",\"function\":{{\"name\":\"lookup\",\"arguments\":\"{{\\\"a\\\":1,\\\"b\\\":2}}\"}}}}]}}\
+                 ],\"max_tokens\":16,\"stream\":false}}"
+            );
+            let t2_oo_resp = post_chat(&t2_opt_out);
+            assert!(t2_oo_resp.starts_with("HTTP/1.1 200 OK"), "{t2_oo_resp}");
+            let got_oo = seen_reasoning.lock().unwrap().last().cloned().unwrap();
+            assert!(
+                got_oo.is_empty(),
+                "preserve_thinking=false must leave message_reasoning empty: {got_oo:?}"
+            );
+        }
 
         shutdown.store(true, Ordering::Release);
         let _ = TcpStream::connect(addr);

@@ -3120,3 +3120,27 @@ pub const fn q38_mtp_extend_mode_1117_ir(a: u64) -> u64 {
 pub const fn q38_mtp_stream_can_run_1117_ir(prompt_len: u64, max_new_tokens: u64) -> bool {
     (((0u64) < (prompt_len)) && ((0u64) < (max_new_tokens)))
 }
+
+/// Lean SSOT #1130: restore cached reasoning_content iff assistant turn, client omitted, thinking enabled, opt-out unset, and cache hit.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn apply_restored_reasoning_1130_ir(is_assistant: bool, client_has_reasoning: bool, thinking_disabled: bool, opt_out_discard: bool, cache_hit: bool) -> bool {
+    ((((is_assistant && (!(client_has_reasoning))) && (!(thinking_disabled))) && (!(opt_out_discard))) && cache_hit)
+}
+
+/// Lean SSOT #1130: record assistant reasoning_content iff chat request, non-cancelled completion, and non-empty trimmed reasoning.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn record_reasoning_allowed_1130_ir(is_chat: bool, finish_completed: bool, reasoning_nonempty: bool) -> bool {
+    ((is_chat && finish_completed) && reasoning_nonempty)
+}
+
+/// Lean SSOT #1130: clamp ReasoningHistoryCache capacity into [1, 512].
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn reasoning_cache_cap_clamp_1130_ir(requested: u64) -> u64 {
+    ({ let _a = ({ let _a = requested; let _b = 1u64; if _a >= _b { _a } else { _b } }); let _b = 512u64; if _a <= _b { _a } else { _b } })
+}
