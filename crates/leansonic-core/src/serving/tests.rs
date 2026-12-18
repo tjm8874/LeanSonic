@@ -1643,3 +1643,130 @@ fn red_green_961_braced_bracketed_non_json_tool_params_roundtrip() {
         .collect();
     assert_eq!(resolved, written);
 }
+
+#[test]
+fn reasoning_history_cache_bounds_invariance_opt_out_and_isolation_1130() {
+    // 1. Bounded capacity clamped to [1, 512] (`REASONING_HISTORY_CACHE_MAX_ENTRIES_SSOT`)
+    assert_eq!(ReasoningHistoryCache::new(0).max_entries(), 1);
+    assert_eq!(
+        ReasoningHistoryCache::new(10_000).max_entries(),
+        crate::generated_spec::REASONING_HISTORY_CACHE_MAX_ENTRIES_SSOT
+    );
+    let mut small = ReasoningHistoryCache::new(2);
+    assert!(!small.record_turn("p0", "a0", &[], "   ", true, true)); // empty reasoning ignored
+    assert!(!small.record_turn("p0", "a0", &[], "r0", false, true)); // cancelled excluded
+    assert!(!small.record_turn("p0", "a0", &[], "r0", true, false)); // non-chat excluded
+    assert_eq!(small.len(), 0);
+    assert!(small.record_turn("p1", "a1", &[], "r1", true, true));
+    assert!(small.record_turn("p2", "a2", &[], "r2", true, true));
+    assert!(small.record_turn("p3", "a3", &[], "r3", true, true));
+    assert_eq!(small.len(), 2, "LRU eviction must keep len <= max_entries");
+
+    // 2. Turn 1 -> Turn 2 restoration invariant to rewritten `tool_call.id` and JSON key order
+    let mut cache = ReasoningHistoryCache::default();
+    let prev_sig = canonical_prev_msg_sig("user", "Run search", &[]);
+    let turn1_xml = "Checking now.\n<tool_call>\n<function=search>\n<parameter=b>\n2\n</parameter>\n<parameter=a>\n1\n</parameter>\n</function>\n</tool_call>";
+    assert!(cache.record_turn(
+        &prev_sig,
+        turn1_xml,
+        &[],
+        "  step 1: check index  ",
+        true,
+        true
+    ));
+
+    let turn2_body = r#"{
+        "model": "qwen4-35b-a3b",
+        "messages": [
+            {"role": "user", "content": "Run search"},
+            {
+                "role": "assistant",
+                "content": "Checking now.",
+                "tool_calls": [
+                    {"id": "rewritten_client_id_99", "type": "function", "function": {"name": "search", "arguments": "{\"a\": 1, \"b\": 2}"}}
+                ]
+            },
+            {"role": "tool", "tool_call_id": "rewritten_client_id_99", "content": "ok"}
+        ],
+        "max_tokens": 16
+    }"#;
+    let mut req = parse_openai_generation_request(turn2_body, "qwen4-35b-a3b").unwrap();
+    let opt_out = parse_reasoning_opt_out_flags(turn2_body);
+    assert!(!opt_out.is_discard_requested());
+    assert_eq!(cache.apply_to_request(&mut req, &opt_out), 1);
+    assert_eq!(req.message_reasoning[1], "step 1: check index");
+
+    // 3. Client-supplied non-empty reasoning_content is NEVER overwritten
+    let turn2_client_supplied = r#"{
+        "model": "qwen4-35b-a3b",
+        "messages": [
+            {"role": "user", "content": "Run search"},
+            {
+                "role": "assistant",
+                "reasoning_content": "client explicit thought",
+                "content": "Checking now.",
+                "tool_calls": [
+                    {"id": "rewritten_client_id_99", "type": "function", "function": {"name": "search", "arguments": "{\"a\": 1, \"b\": 2}"}}
+                ]
+            },
+            {"role": "tool", "tool_call_id": "rewritten_client_id_99", "content": "ok"}
+        ],
+        "max_tokens": 16
+    }"#;
+    let mut req_client =
+        parse_openai_generation_request(turn2_client_supplied, "qwen4-35b-a3b").unwrap();
+    assert_eq!(
+        cache.apply_to_request(&mut req_client, &ReasoningOptOutFlags::default()),
+        0
+    );
+    assert_eq!(req_client.message_reasoning[1], "client explicit thought");
+
+    // 4. Opt-out flags (`enable_thinking: false`, `reasoning_effort: "none"`, `preserve_thinking: false`,
+    //    `clear_thinking: true`, `drop_thinking: true`) MUST strictly suppress restoration
+    for opt_field in [
+        "\"enable_thinking\": false,",
+        "\"reasoning_effort\": \"none\",",
+        "\"preserve_thinking\": false,",
+        "\"clear_thinking\": true,",
+        "\"drop_thinking\": true,",
+    ] {
+        let body = format!(
+            "{{{opt_field}\
+             \"model\": \"qwen4-35b-a3b\",\
+             \"messages\": [\
+               {{\"role\": \"user\", \"content\": \"Run search\"}},\
+               {{\"role\": \"assistant\", \"content\": \"Checking now.\", \"tool_calls\": [{{\"id\": \"id2\", \"type\": \"function\", \"function\": {{\"name\": \"search\", \"arguments\": \"{{\\\"a\\\":1,\\\"b\\\":2}}\"}}}}]}}\
+             ],\"max_tokens\": 16}}"
+        );
+        let mut req_opt = parse_openai_generation_request(&body, "qwen4-35b-a3b").unwrap();
+        let flags = parse_reasoning_opt_out_flags(&body);
+        assert_eq!(
+            cache.apply_to_request(&mut req_opt, &flags),
+            0,
+            "opt-out {opt_field} must disable reasoning restoration"
+        );
+        assert!(req_opt.message_reasoning.is_empty());
+    }
+
+    // 5. Cross-context isolation: different preceding user turn MUST NOT restore cached reasoning
+    let diff_user_body = r#"{
+        "model": "qwen4-35b-a3b",
+        "messages": [
+            {"role": "user", "content": "Different conversation prompt"},
+            {
+                "role": "assistant",
+                "content": "Checking now.",
+                "tool_calls": [
+                    {"id": "id3", "type": "function", "function": {"name": "search", "arguments": "{\"a\": 1, \"b\": 2}"}}
+                ]
+            }
+        ],
+        "max_tokens": 16
+    }"#;
+    let mut req_diff = parse_openai_generation_request(diff_user_body, "qwen4-35b-a3b").unwrap();
+    assert_eq!(
+        cache.apply_to_request(&mut req_diff, &ReasoningOptOutFlags::default()),
+        0,
+        "different preceding turn must not cross-pollinate reasoning_content"
+    );
+}

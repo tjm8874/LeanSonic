@@ -182,6 +182,13 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     `None`, `+420`, `1.50`, pretty JSON) strictly through `PromptSegment::UntrustedText` with
     `PrefixTokenCache` non-aliasing and Lean 4 formal proofs
     (`ServingAndPrompt.lean::written_call_*_943`); zero external code copied.
+  - Server-side bounded `ReasoningHistoryCache` restoring omitted OpenAI history
+    `reasoning_content` for Qwen4 multi-turn Hybrid KV/GDN prefix reuse
+    (`jesdga95/basalt#3044`, `MIT License` — Issue `#1130`): clean-room bounded LRU cache
+    (`cap <= 512`, `REASONING_HISTORY_CACHE_MAX_ENTRIES_SSOT`) keyed by SHA-256 of
+    `(prev_msg_canonical_sig, stripped_content, canonical_sorted_tool_calls)` with client
+    non-override, explicit opt-out respect, `UntrustedText` isolation, and Lean 4 `LowRustIR`
+    proofs (`PrefixAndTokenizer.lean::reasoning_*_1130`); zero external code copied.
   - Pre-tool-call turn-anchor checkpoint preservation across tool chains & same-bucket turns
     (`jesdga95/basalt` commit `c9dfe786c9` / `#2885` MIT, `Niko1221/Strata#9980` MIT —
     Issue `#1023`): clean-room `is_anchor` protection in `GdnPromptEndStore` and

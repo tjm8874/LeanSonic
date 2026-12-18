@@ -1210,6 +1210,301 @@ impl WrittenToolCallCache {
     }
 }
 
+/// Request-level opt-out flags for server-side `ReasoningHistoryCache` restoration (`#1130`).
+/// When any explicit discard flag is set (`preserve_thinking: false`, `clear_thinking: true`,
+/// or `drop_thinking: true`), `ReasoningHistoryCache` strictly leaves historical turns untouched.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReasoningOptOutFlags {
+    pub preserve_thinking: Option<bool>,
+    pub clear_thinking: Option<bool>,
+    pub drop_thinking: Option<bool>,
+}
+
+impl ReasoningOptOutFlags {
+    /// Returns `true` iff the request explicitly opted out of preserving historical reasoning.
+    #[inline]
+    pub const fn is_discard_requested(&self) -> bool {
+        matches!(self.preserve_thinking, Some(false))
+            || matches!(self.clear_thinking, Some(true))
+            || matches!(self.drop_thinking, Some(true))
+    }
+}
+
+/// Parse top-level OpenAI request opt-out flags (`preserve_thinking`, `clear_thinking`,
+/// `drop_thinking`) for `ReasoningHistoryCache` (`#1130`).
+pub fn parse_reasoning_opt_out_flags(body: &str) -> ReasoningOptOutFlags {
+    ReasoningOptOutFlags {
+        preserve_thinking: extract_json_bool(body, "preserve_thinking"),
+        clear_thinking: extract_json_bool(body, "clear_thinking"),
+        drop_thinking: extract_json_bool(body, "drop_thinking"),
+    }
+}
+
+/// Strip inline Qwen4 `<tool_call>...</tool_call>` XML blocks from assistant text so Turn 1 raw
+/// model outputs match Turn 2 OpenAI client echoes (where `tool_calls` are moved to a JSON array).
+fn strip_qwen4_tool_call_xml(text: &str) -> String {
+    if !text.contains("<tool_call>") {
+        return text.trim().to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("<tool_call>") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + "<tool_call>".len()..];
+        if let Some(end) = after.find("</tool_call>") {
+            rest = &after[end + "</tool_call>".len()..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out.trim().to_string()
+}
+
+/// Canonicalize a slice of `(fn_name, canonical_args)` pairs independently of `tool_call.id`
+/// and JSON argument key ordering (`#1130`).
+fn canonical_sorted_tool_calls_sig(pairs: &[(String, String)]) -> String {
+    if pairs.is_empty() {
+        return String::new();
+    }
+    let mut norm: Vec<(&str, &str)> = pairs
+        .iter()
+        .map(|(n, a)| (n.as_str(), a.as_str()))
+        .collect();
+    norm.sort_unstable();
+    let mut buf = String::new();
+    for (i, (n, a)) in norm.into_iter().enumerate() {
+        if i > 0 {
+            buf.push('\x1e');
+        }
+        buf.push_str(n);
+        buf.push('\x1f');
+        buf.push_str(a);
+    }
+    buf
+}
+
+fn canonical_chat_tool_calls_sig(tool_calls: &[ChatToolCall], raw_content: &str) -> String {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    if !tool_calls.is_empty() {
+        for tc in tool_calls {
+            let canon_args = if !tc.parsed_params.is_empty() {
+                canonicalize_tool_call_args(&tc.parsed_params)
+            } else {
+                tc.arguments.trim().to_string()
+            };
+            pairs.push((tc.name.clone(), canon_args));
+        }
+    } else if raw_content.contains("<tool_call>") {
+        for call in parse_qwen4_xml_tool_calls(raw_content) {
+            pairs.push((call.name, call.canonical_args));
+        }
+    }
+    canonical_sorted_tool_calls_sig(&pairs)
+}
+
+/// Canonical SHA-256 signature of a preceding chat message (`role`, stripped `content`, canonical
+/// sorted `tool_calls`) to isolate distinct conversations in `ReasoningHistoryCache` (`#1130`).
+pub fn canonical_prev_msg_sig(role: &str, content: &str, tool_calls: &[ChatToolCall]) -> String {
+    let role_lc = role.trim().to_ascii_lowercase();
+    let stripped = strip_qwen4_tool_call_xml(content);
+    let tc_sig = canonical_chat_tool_calls_sig(tool_calls, content);
+    let payload = format!("prev\x1d{role_lc}\x1d{stripped}\x1d{tc_sig}");
+    crate::sha256::sha256_hex(payload.as_bytes())
+}
+
+/// Canonical SHA-256 signature for the last message of a `GenerationRequest` (the message
+/// immediately preceding the newly generated assistant turn, `#1130`).
+pub fn request_last_msg_sig(req: &GenerationRequest) -> String {
+    if let Some((idx, (role, content))) = req.messages.iter().enumerate().next_back() {
+        let tc = req
+            .message_tool_calls
+            .get(idx)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        canonical_prev_msg_sig(role, content, tc)
+    } else {
+        canonical_prev_msg_sig("user", &req.prompt, &[])
+    }
+}
+
+/// Bounded server-side LRU cache restoring omitted OpenAI history `reasoning_content` (`#1130`,
+/// `basalt#3044` clean-room design) so Qwen4 multi-turn requests recover 100% bit-exact Hybrid
+/// KV/GDN prefix cache hits even when clients strip `reasoning_content` from assistant turns.
+///
+/// Controlled by Lean 4 `LowRustIR` (`apply_restored_reasoning_1130_ir`,
+/// `record_reasoning_allowed_1130_ir`, `reasoning_cache_cap_clamp_1130_ir`) and
+/// `REASONING_HISTORY_CACHE_MAX_ENTRIES_SSOT` (`512`).
+#[derive(Debug, Clone)]
+pub struct ReasoningHistoryCache {
+    max_entries: usize,
+    entries: Vec<(String, String)>,
+    hits: u64,
+    misses: u64,
+}
+
+impl Default for ReasoningHistoryCache {
+    fn default() -> Self {
+        Self::new(crate::generated_spec::REASONING_HISTORY_CACHE_MAX_ENTRIES_SSOT)
+    }
+}
+
+impl ReasoningHistoryCache {
+    pub fn new(max_entries: usize) -> Self {
+        let clamped =
+            crate::generated_low_ir::reasoning_cache_cap_clamp_1130_ir(max_entries as u64) as usize;
+        Self {
+            max_entries: clamped,
+            entries: Vec::new(),
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn max_entries(&self) -> usize {
+        self.max_entries
+    }
+
+    pub fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    pub fn misses(&self) -> u64 {
+        self.misses
+    }
+
+    fn compute_key(
+        prev_msg_sig: &str,
+        assistant_content: &str,
+        tool_calls: &[ChatToolCall],
+    ) -> String {
+        let stripped = strip_qwen4_tool_call_xml(assistant_content);
+        let tc_sig = canonical_chat_tool_calls_sig(tool_calls, assistant_content);
+        let payload = format!("rc1130\x1d{prev_msg_sig}\x1d{stripped}\x1d{tc_sig}");
+        crate::sha256::sha256_hex(payload.as_bytes())
+    }
+
+    /// Record a completed assistant turn's `reasoning_content` (`#1130`).
+    /// Guarded by Lean 4 `record_reasoning_allowed_1130_ir`: no-op unless `is_chat`,
+    /// `finish_completed`, and `!reasoning_content.trim().is_empty()`.
+    pub fn record_turn(
+        &mut self,
+        prev_msg_sig: &str,
+        assistant_content: &str,
+        tool_calls: &[ChatToolCall],
+        reasoning_content: &str,
+        finish_completed: bool,
+        is_chat: bool,
+    ) -> bool {
+        let trimmed = reasoning_content.trim();
+        if !crate::generated_low_ir::record_reasoning_allowed_1130_ir(
+            is_chat,
+            finish_completed,
+            !trimmed.is_empty(),
+        ) {
+            return false;
+        }
+        let key = Self::compute_key(prev_msg_sig, assistant_content, tool_calls);
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
+            self.entries.remove(pos);
+        }
+        if self.entries.len() >= self.max_entries {
+            self.entries.remove(0);
+        }
+        self.entries.push((key, trimmed.to_string()));
+        true
+    }
+
+    /// Record a non-cancelled `GenerationOutput` into the reasoning history cache (`#1130`).
+    pub fn record_from_generation_output(
+        &mut self,
+        prev_msg_sig: &str,
+        out: &GenerationOutput,
+        is_chat: bool,
+    ) -> bool {
+        let finish_ok = matches!(out.finish_reason, FinishReason::Stop | FinishReason::Length);
+        self.record_turn(
+            prev_msg_sig,
+            &out.text,
+            &[],
+            &out.reasoning_content,
+            finish_ok,
+            is_chat,
+        )
+    }
+
+    /// Restore omitted historical assistant `reasoning_content` on `req` (`#1130`).
+    /// Respects client-supplied non-empty reasoning, `req.thinking_disabled()`, and explicit
+    /// opt-out flags via Lean 4 `apply_restored_reasoning_1130_ir`.
+    pub fn apply_to_request(
+        &mut self,
+        req: &mut GenerationRequest,
+        opt_out: &ReasoningOptOutFlags,
+    ) -> usize {
+        if self.entries.is_empty() || req.messages.is_empty() {
+            return 0;
+        }
+        let thinking_disabled = req.thinking_disabled();
+        let opt_out_discard = opt_out.is_discard_requested();
+        let mut restored_count = 0usize;
+        let mut prev_sig = "<start>".to_string();
+
+        for idx in 0..req.messages.len() {
+            let (role, content) = (&req.messages[idx].0, &req.messages[idx].1);
+            let tc = req
+                .message_tool_calls
+                .get(idx)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let is_assistant = role.trim().eq_ignore_ascii_case("assistant");
+            let client_has = req
+                .message_reasoning
+                .get(idx)
+                .is_some_and(|r| !r.trim().is_empty());
+
+            // Pre-check guard with `cache_hit = true` before touching cache/LRU so opt-out or
+            // client-supplied turns incur zero cache mutation.
+            if crate::generated_low_ir::apply_restored_reasoning_1130_ir(
+                is_assistant,
+                client_has,
+                thinking_disabled,
+                opt_out_discard,
+                true,
+            ) {
+                let key = Self::compute_key(&prev_sig, content, tc);
+                if let Some(pos) = self.entries.iter().rposition(|(k, _)| *k == key) {
+                    let last = self.entries.len() - 1;
+                    if pos != last {
+                        let entry = self.entries.remove(pos);
+                        self.entries.push(entry);
+                    }
+                    let restored = self.entries[last].1.clone();
+                    self.hits += 1;
+                    if req.message_reasoning.len() < req.messages.len() {
+                        req.message_reasoning
+                            .resize(req.messages.len(), String::new());
+                    }
+                    req.message_reasoning[idx] = restored;
+                    restored_count += 1;
+                } else {
+                    self.misses += 1;
+                }
+            }
+            prev_sig = canonical_prev_msg_sig(role, content, tc);
+        }
+        restored_count
+    }
+}
+
 /// Borrowed multi-turn chat entry carrying optional structured `tool_calls` (`#802`) and
 /// optional historical assistant `reasoning_content` (`#1032`, official `encoding_qwen4.py#L427`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

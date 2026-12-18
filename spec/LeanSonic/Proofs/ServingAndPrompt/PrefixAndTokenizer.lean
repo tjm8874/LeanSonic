@@ -4,8 +4,11 @@
 -/
 
 import LeanSonic.Proofs.ServingAndPrompt.SchedulerAndSse
+import LeanSonic.Core.LowRustIR
 
 namespace LeanSonic.Proofs
+
+open LeanSonic.Core.LowRustIR
 
 /-! ## 24. Lone 65,536-Row Prefill Preemption & Half-Length Pass Anti-Starvation (#773) -/
 
@@ -1255,5 +1258,219 @@ theorem written_call_prefix_cache_no_alias_943
   intro hEq
   injection hEq with _ hOv
   exact hNe hOv
+
+/-! ## 29. Server-Side Bounded `ReasoningHistoryCache` for Qwen4 Multi-Turn KV/GDN Reuse (#1130) -/
+
+/-- Bounded maximum capacity for server-side `ReasoningHistoryCache` (`<= 512`, Issue #1130). -/
+def reasoningHistoryCacheMaxEntries1130 : Nat := 512
+
+/-- Canonical lookup key `(prevMsgSig, strippedContent, canonicalSortedToolCalls)` (`#1130`).
+    Independent of client-rewritten `tool_call.id` and JSON key order while isolating distinct
+    conversations via `prevMsgSig`. -/
+structure ReasoningCacheKey1130 where
+  prevMsgSig : String
+  strippedContent : String
+  canonicalSortedToolCalls : String
+  deriving DecidableEq
+
+/-- Bounded LRU/FIFO cache mapping canonical assistant turn keys to non-empty trimmed
+    `reasoning_content` (`#1130`). -/
+abbrev ReasoningHistoryCache1130 := List (ReasoningCacheKey1130 × String)
+
+def lookupReasoning1130 : ReasoningHistoryCache1130 → ReasoningCacheKey1130 → Option String
+  | [], _ => none
+  | (k, v) :: rest, q => if k == q then some v else lookupReasoning1130 rest q
+
+def insertReasoning1130 (cap : Nat) (cache : ReasoningHistoryCache1130)
+    (k : ReasoningCacheKey1130) (reasoning : String) : ReasoningHistoryCache1130 :=
+  if reasoning.isEmpty || cap == 0 then
+    cache
+  else
+    let filtered := cache.filter (fun kv => !(kv.1 == k))
+    ((k, reasoning) :: filtered).take cap
+
+/-- Decision guard for restoring cached `reasoning_content` on a historical turn (`#1130`). -/
+def applyRestoredReasoningGuard1130
+    (isAssistant clientHasReasoning thinkingDisabled optOutDiscard cacheHit : Bool) : Bool :=
+  isAssistant && (!clientHasReasoning) && (!thinkingDisabled) && (!optOutDiscard) && cacheHit
+
+/-- Recording guard for storing a completed turn's `reasoning_content` (`#1130`). -/
+def recordReasoningAllowed1130 (isChat finishCompleted reasoningNonempty : Bool) : Bool :=
+  isChat && finishCompleted && reasoningNonempty
+
+/-- Bounded capacity clamp `min(max(requested, 1), 512)` (`#1130`). -/
+def reasoningCacheCapClamp1130 (requested : Nat) : Nat :=
+  Nat.min (Nat.max requested 1) reasoningHistoryCacheMaxEntries1130
+
+/-- Resolve the effective `reasoning_content` for a historical turn:
+    - Never overrides non-empty client-supplied `reasoning_content`.
+    - Never restores when `thinkingDisabled` or `optOutDiscard` is set.
+    - Restores cached reasoning iff `applyRestoredReasoningGuard1130` holds. -/
+def resolveAssistantReasoning1130
+    (isAssistant thinkingDisabled optOutDiscard : Bool)
+    (clientReasoning : String)
+    (cached : Option String) : String :=
+  match cached with
+  | some restored =>
+      if applyRestoredReasoningGuard1130 isAssistant (!clientReasoning.isEmpty)
+           thinkingDisabled optOutDiscard true
+      then restored
+      else clientReasoning
+  | none => clientReasoning
+
+/-- Restored reasoning payload segments emitted strictly as `PromptSegment.untrustedText` (`#1130`). -/
+def renderRestoredReasoningBody1130 (resolvedReasoning : String) : List PromptSegment :=
+  if resolvedReasoning.isEmpty then [] else [.untrustedText resolvedReasoning]
+
+/-- **Theorem 1 (`reasoning_cache_bounded_1130`, Issue #1130 — Bounded Capacity)**:
+    Inserting into `ReasoningHistoryCache1130` always preserves `length ≤ cap`, and empty
+    reasoning strings are an exact no-op. -/
+theorem reasoning_cache_bounded_1130
+    (cap : Nat) (cache : ReasoningHistoryCache1130)
+    (k : ReasoningCacheKey1130) (reasoning : String)
+    (hBound : cache.length ≤ cap) :
+    (insertReasoning1130 cap cache k reasoning).length ≤ cap ∧
+    (reasoning = "" → insertReasoning1130 cap cache k reasoning = cache) := by
+  refine ⟨?_, ?_⟩
+  · unfold insertReasoning1130
+    by_cases hEmpty : (reasoning.isEmpty || cap == 0) = true
+    · simp [hEmpty, hBound]
+    · simp only [hEmpty, Bool.false_eq_true, ↓reduceIte, List.length_take]
+      exact Nat.min_le_left _ _
+  · intro hNil
+    subst hNil
+    simp [insertReasoning1130]
+
+/-- **Theorem 2 (`reasoning_client_non_override_1130`, Issue #1130 — Client-Supplied Non-Override)**:
+    Any non-empty `reasoning_content` explicitly supplied by the client is preserved verbatim
+    and NEVER overwritten by a cached entry. -/
+theorem reasoning_client_non_override_1130
+    (isAssistant thinkingDisabled optOutDiscard : Bool)
+    (clientReasoning : String) (cached : Option String)
+    (hNonEmpty : clientReasoning.isEmpty = false) :
+    resolveAssistantReasoning1130 isAssistant thinkingDisabled optOutDiscard clientReasoning cached =
+      clientReasoning := by
+  cases cached with
+  | none => rfl
+  | some restored =>
+    simp [resolveAssistantReasoning1130, applyRestoredReasoningGuard1130, hNonEmpty]
+
+/-- **Theorem 3 (`reasoning_opt_out_non_interference_1130`, Issue #1130 — Opt-Out Respect)**:
+    Whenever `thinkingDisabled = true` (`enable_thinking: false` / `reasoning_effort: "none"`)
+    or `optOutDiscard = true` (`preserve_thinking: false` / `clear_thinking: true` / `drop_thinking: true`),
+    restoration is strictly disabled (`0-ULP` non-interference). -/
+theorem reasoning_opt_out_non_interference_1130
+    (isAssistant thinkingDisabled optOutDiscard : Bool)
+    (clientReasoning : String) (cached : Option String)
+    (hOptOut : thinkingDisabled = true ∨ optOutDiscard = true) :
+    resolveAssistantReasoning1130 isAssistant thinkingDisabled optOutDiscard clientReasoning cached =
+      clientReasoning := by
+  cases cached with
+  | none => rfl
+  | some restored =>
+    rcases hOptOut with hDis | hDrop
+    · simp [resolveAssistantReasoning1130, applyRestoredReasoningGuard1130, hDis]
+    · simp [resolveAssistantReasoning1130, applyRestoredReasoningGuard1130, hDrop]
+
+/-- **Theorem 4 (`reasoning_untrusted_text_isolation_1130`, Issue #1130 — UntrustedText Isolation)**:
+    Every segment emitted for restored `reasoning_content` is strictly `.untrustedText`, never
+    `.control`, preventing `<|im_end|>` or `</think>` control-token forgery. -/
+theorem reasoning_untrusted_text_isolation_1130 (resolvedReasoning : String) :
+    ∀ s, s ∈ renderRestoredReasoningBody1130 resolvedReasoning →
+      ∀ cid, s ≠ PromptSegment.control cid := by
+  intro s hMem cid hEq
+  unfold renderRestoredReasoningBody1130 at hMem
+  split at hMem
+  · cases hMem
+  · simp only [List.mem_cons, List.not_mem_nil, or_false] at hMem
+    subst hMem
+    cases hEq
+
+/-- **Theorem 5 (`reasoning_prefix_cache_non_aliasing_1130`, Issue #1130 — PrefixTokenCache Non-Aliasing)**:
+    Including `reasoning_content` in the structured turn key guarantees two turns with identical
+    canonical key `k` but distinct reasoning (`r1 ≠ r2`, e.g. omitted vs restored) never alias. -/
+theorem reasoning_prefix_cache_non_aliasing_1130
+    (k : ReasoningCacheKey1130) (r1 r2 : String) (hNe : r1 ≠ r2) :
+    (k, r1) ≠ (k, r2) := by
+  intro hEq
+  injection hEq with _ hR
+  exact hNe hR
+
+/-! ### Layer 2 `LowRustIR` Guard Functions (`#1130`) -/
+
+def irApplyRestoredReasoning1130Expr : BoolExpr :=
+  .and
+    (.and
+      (.and
+        (.and (.var "is_assistant") (.not (.var "client_has_reasoning")))
+        (.not (.var "thinking_disabled")))
+      (.not (.var "opt_out_discard")))
+    (.var "cache_hit")
+
+def irApplyRestoredReasoning1130Fn : FnDecl :=
+  { name := "apply_restored_reasoning_1130_ir"
+    doc := "Lean SSOT #1130: restore cached reasoning_content iff assistant turn, client omitted, thinking enabled, opt-out unset, and cache hit."
+    params :=
+      [ ("is_assistant", .bool)
+      , ("client_has_reasoning", .bool)
+      , ("thinking_disabled", .bool)
+      , ("opt_out_discard", .bool)
+      , ("cache_hit", .bool) ]
+    body := .retBool irApplyRestoredReasoning1130Expr }
+
+def irRecordReasoningAllowed1130Expr : BoolExpr :=
+  .and (.and (.var "is_chat") (.var "finish_completed")) (.var "reasoning_nonempty")
+
+def irRecordReasoningAllowed1130Fn : FnDecl :=
+  { name := "record_reasoning_allowed_1130_ir"
+    doc := "Lean SSOT #1130: record assistant reasoning_content iff chat request, non-cancelled completion, and non-empty trimmed reasoning."
+    params :=
+      [ ("is_chat", .bool)
+      , ("finish_completed", .bool)
+      , ("reasoning_nonempty", .bool) ]
+    body := .retBool irRecordReasoningAllowed1130Expr }
+
+def irReasoningCacheCapClamp1130Expr : U64Expr :=
+  .min (.max (.var "requested") (.lit 1)) (.lit 512)
+
+def irReasoningCacheCapClamp1130Fn : FnDecl :=
+  { name := "reasoning_cache_cap_clamp_1130_ir"
+    doc := "Lean SSOT #1130: clamp ReasoningHistoryCache capacity into [1, 512]."
+    params := [("requested", .u64)]
+    body := .retU64 irReasoningCacheCapClamp1130Expr }
+
+def reasoningHistoryCache1130Fns : List FnDecl :=
+  [ irApplyRestoredReasoning1130Fn
+  , irRecordReasoningAllowed1130Fn
+  , irReasoningCacheCapClamp1130Fn ]
+
+theorem ir_reasoning_history_cache_1130_exact
+    (isAssistant clientHas thinkingDis optOut cacheHit isChat finOk nonEmpty : Bool)
+    (reqCap : Nat) :
+    let bEnv : Env :=
+      { u64Val := fun _ => reqCap
+        boolVal := fun s =>
+          if s == "is_assistant" then isAssistant
+          else if s == "client_has_reasoning" then clientHas
+          else if s == "thinking_disabled" then thinkingDis
+          else if s == "opt_out_discard" then optOut
+          else if s == "cache_hit" then cacheHit
+          else if s == "is_chat" then isChat
+          else if s == "finish_completed" then finOk
+          else if s == "reasoning_nonempty" then nonEmpty
+          else false }
+    evalBool bEnv irApplyRestoredReasoning1130Expr =
+      applyRestoredReasoningGuard1130 isAssistant clientHas thinkingDis optOut cacheHit ∧
+    evalBool bEnv irRecordReasoningAllowed1130Expr =
+      recordReasoningAllowed1130 isChat finOk nonEmpty ∧
+    evalU64 bEnv irReasoningCacheCapClamp1130Expr =
+      reasoningCacheCapClamp1130 reqCap := by
+  have h1 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 1 = 1 := by decide
+  have h512 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 512 = 512 := by decide
+  refine ⟨?_, ?_, ?_⟩
+  · cases isAssistant <;> cases clientHas <;> cases thinkingDis <;> cases optOut <;> cases cacheHit <;> rfl
+  · cases isChat <;> cases finOk <;> cases nonEmpty <;> rfl
+  · simp [evalU64, irReasoningCacheCapClamp1130Expr, reasoningCacheCapClamp1130,
+      reasoningHistoryCacheMaxEntries1130, h1, h512]
 
 end LeanSonic.Proofs
