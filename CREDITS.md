@@ -1574,3 +1574,14 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   proof filtering) and *AuXSpec* (Wang et al., `arXiv:2611.21421`, executable-mirror parity
   check concept only — no model training). LeanSonic's `spec/LeanSonic/Proofs/BytecodeSsot1198.lean`
   and `tools/sespec_pilot_1198.py` were authored completely from scratch for LeanSonic.
+
+## Opt-In Linux `MADV_HUGEPAGE` (2 MiB THP) on `DirectSplitRead` Restore Buffers (`#1183`)
+
+- **Clean-room inspiration:** *Strata* (`Niko1221/Strata`, PR `#3980` / Issue `#1958`, `MIT License`
+  — inward 2 MiB-aligned `madvise` bounds), *Basalt* (`jesdga95/basalt`, Issue `#1283` / PR `#1454`,
+  `MIT License` — synchronous `thp/defrag` hazard caution), *vLLM* (`vllm-project/vllm`,
+  PR `#74138`, `Apache-2.0 License`), and *SGLang* (`sgl-project/sglang`, PR `#45494`,
+  `Apache-2.0 License`). LeanSonic's Lean 4 SSOT alignment module
+  (`spec/LeanSonic/Proofs/HadamardKvStickySlot/DiskRestoreThp1183.lean`) and opt-in
+  `LEANSONIC_DISK_RESTORE_THP` wiring in `crates/leansonic-core/src/nvme_prefix_cache.rs` were
+  authored completely from scratch for LeanSonic; zero external code was copied.

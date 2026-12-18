@@ -19743,13 +19743,15 @@ mod qwen4_668_tests {
                          pmode: DiskRestorePipelineMode,
                          threads: usize,
                          cold_cache: bool,
-                         verify_32_ulp: bool|
+                         verify_32_ulp: bool,
+                         thp_1183: bool|
          -> RoundRes1173 {
             if let Some(ref mut ds) = mgr.disk_park {
                 ds.set_restore_strategy(DiskRestoreStrategy::DirectSplitRead);
                 ds.set_sha256_backend(Sha256Backend::Auto);
                 ds.set_sha256_verify_threads(threads);
                 ds.set_restore_pipeline_mode(pmode);
+                ds.set_restore_thp_enabled(thp_1183);
             }
             let mut ttft_v = Vec::with_capacity(alt_restores);
             let mut cpu_wall_v = Vec::with_capacity(alt_restores);
@@ -19845,68 +19847,112 @@ mod qwen4_668_tests {
             }
         };
 
-        // Warmup + 32-token 0-ULP verification on ALL 4 modes!
+        // Warmup + 32-token 0-ULP verification on ALL 4 modes (plus THP=ON when suite == "thp")!
         for m in [
             DiskRestorePipelineMode::PipelinedRead1Sha3,
             DiskRestorePipelineMode::ParallelPreadContig4T,
             DiskRestorePipelineMode::ParallelPreadInterleaved4T,
             DiskRestorePipelineMode::ParallelPreadContig4TStagingCopy,
         ] {
-            let w = run_round(&mut mgr, &mut gpu, m, 4, false, true);
-            println!(
-                "[1173-0ULP-CHECK mode={m:?} kv={kv_label} len={prompt_len} suffix_ref={suffix_ms_ref:.2}ms] \
-                 32tok_0ULP=PASS dec_tok_s={:.2} vram={:.1}MiB rss_hwm={}KiB",
-                w.dec_tok_s, w.vram_used_mib, w.vm_hwm_kb
-            );
+            let thp_vals: &[bool] = if suite == "thp"
+                && matches!(
+                    m,
+                    DiskRestorePipelineMode::PipelinedRead1Sha3
+                        | DiskRestorePipelineMode::ParallelPreadContig4T
+                ) {
+                &[false, true]
+            } else {
+                &[false]
+            };
+            for &thp_on in thp_vals {
+                let w = run_round(&mut mgr, &mut gpu, m, 4, false, true, thp_on);
+                println!(
+                    "[1173-0ULP-CHECK mode={m:?} thp={thp_on} kv={kv_label} len={prompt_len} suffix_ref={suffix_ms_ref:.2}ms] \
+                     32tok_0ULP=PASS dec_tok_s={:.2} vram={:.1}MiB rss_hwm={}KiB",
+                    w.dec_tok_s, w.vram_used_mib, w.vm_hwm_kb
+                );
+            }
         }
 
         let comparisons: Vec<(
             &str,
             DiskRestorePipelineMode,
             usize,
+            bool,
             DiskRestorePipelineMode,
             usize,
+            bool,
         )> = match suite.as_str() {
+            "thp" => vec![
+                (
+                    "A_vs_B_THP",
+                    DiskRestorePipelineMode::PipelinedRead1Sha3,
+                    4,
+                    false,
+                    DiskRestorePipelineMode::PipelinedRead1Sha3,
+                    4,
+                    true,
+                ),
+                (
+                    "C_vs_D_THP",
+                    DiskRestorePipelineMode::ParallelPreadContig4T,
+                    4,
+                    false,
+                    DiskRestorePipelineMode::ParallelPreadContig4T,
+                    4,
+                    true,
+                ),
+            ],
             "2t" => vec![(
                 "A4_vs_B2",
                 DiskRestorePipelineMode::PipelinedRead1Sha3,
                 4,
+                false,
                 DiskRestorePipelineMode::ParallelPreadContig4T,
                 2,
+                false,
             )],
             "copy" => vec![(
                 "B_Inc_vs_B_Copy",
                 DiskRestorePipelineMode::ParallelPreadContig4T,
                 4,
+                false,
                 DiskRestorePipelineMode::ParallelPreadContig4TStagingCopy,
                 4,
+                false,
             )],
             "c_only" => vec![(
                 "A_vs_C_Interleaved",
                 DiskRestorePipelineMode::PipelinedRead1Sha3,
                 4,
+                false,
                 DiskRestorePipelineMode::ParallelPreadInterleaved4T,
                 4,
+                false,
             )],
             _ => vec![
                 (
                     "A_vs_B_Contig",
                     DiskRestorePipelineMode::PipelinedRead1Sha3,
                     4,
+                    false,
                     DiskRestorePipelineMode::ParallelPreadContig4T,
                     4,
+                    false,
                 ),
                 (
                     "A_vs_C_Interleaved",
                     DiskRestorePipelineMode::PipelinedRead1Sha3,
                     4,
+                    false,
                     DiskRestorePipelineMode::ParallelPreadInterleaved4T,
                     4,
+                    false,
                 ),
             ],
         };
 
-        for (tag, mode_a, th_a, mode_b, th_b) in comparisons {
+        for (tag, mode_a, th_a, thp_a, mode_b, th_b, thp_b) in comparisons {
             for (cache_label, cold_cache) in [("warm", false), ("cold", true)] {
                 if !cold_cache {
                     // Ensure both session files are resident in OS page cache before warm ABBA.
@@ -19954,12 +20000,16 @@ mod qwen4_668_tests {
 
                 for r in 0..rounds {
                     let (ra, rb) = if r % 2 == 0 {
-                        let ra = run_round(&mut mgr, &mut gpu, mode_a, th_a, cold_cache, false);
-                        let rb = run_round(&mut mgr, &mut gpu, mode_b, th_b, cold_cache, false);
+                        let ra =
+                            run_round(&mut mgr, &mut gpu, mode_a, th_a, cold_cache, false, thp_a);
+                        let rb =
+                            run_round(&mut mgr, &mut gpu, mode_b, th_b, cold_cache, false, thp_b);
                         (ra, rb)
                     } else {
-                        let rb = run_round(&mut mgr, &mut gpu, mode_b, th_b, cold_cache, false);
-                        let ra = run_round(&mut mgr, &mut gpu, mode_a, th_a, cold_cache, false);
+                        let rb =
+                            run_round(&mut mgr, &mut gpu, mode_b, th_b, cold_cache, false, thp_b);
+                        let ra =
+                            run_round(&mut mgr, &mut gpu, mode_a, th_a, cold_cache, false, thp_a);
                         (ra, rb)
                     };
                     let mut ta = ra.ttft.clone();

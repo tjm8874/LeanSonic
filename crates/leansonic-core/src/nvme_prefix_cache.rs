@@ -1191,6 +1191,39 @@ pub struct StreamingEvictReceipt {
 }
 
 #[cfg(target_os = "linux")]
+fn advise_hugepage_inner_1183(buf: &mut [u8], enabled: bool) -> bool {
+    const MADV_HUGEPAGE: core::ffi::c_int = 14;
+    extern "C" {
+        fn madvise(
+            addr: *mut core::ffi::c_void,
+            len: usize,
+            advice: core::ffi::c_int,
+        ) -> core::ffi::c_int;
+    }
+    let base = buf.as_mut_ptr() as usize as u64;
+    let len = buf.len() as u64;
+    let start = crate::generated_low_ir::nvme_thp_inner_start_1183_ir(enabled, base, len);
+    let inner_len = crate::generated_low_ir::nvme_thp_inner_len_1183_ir(enabled, base, len);
+    if inner_len == 0 {
+        return false;
+    }
+    // Safety: Lean 4 `thp_1183_inner_range_sound` proves `base <= start`,
+    // `start + inner_len <= base + len`, and both are 2 MiB-aligned inside `buf`.
+    unsafe {
+        madvise(
+            start as usize as *mut core::ffi::c_void,
+            inner_len as usize,
+            MADV_HUGEPAGE,
+        ) == 0
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn advise_hugepage_inner_1183(_buf: &mut [u8], _enabled: bool) -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
 fn evict_fadvise_dontneed(file: &fs::File, offset: u64, len: usize) {
     use std::os::unix::io::AsRawFd;
     const POSIX_FADV_DONTNEED: core::ffi::c_int =
@@ -1649,6 +1682,7 @@ pub struct StreamingDiskEvictor {
     sha256_verify_threads: usize,
     pipeline_mode: DiskRestorePipelineMode,
     evict_overlap_mode: DiskEvictOverlapMode,
+    restore_thp_1183: bool,
     states: HashMap<u64, StreamingEvictState>,
     staging: Vec<u8>,
     last_evict_timings: StreamingEvictTimings,
@@ -1685,6 +1719,14 @@ impl StreamingDiskEvictor {
                 .and_then(|s| s.trim().parse::<u64>().ok())
                 .unwrap_or((1 + MAX_EXTRA_SHA256_VERIFY_WORKERS) as u64),
         ) as usize;
+        let default_restore_thp_1183 = matches!(
+            std::env::var("LEANSONIC_DISK_RESTORE_THP")
+                .ok()
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("1" | "true" | "on" | "hugepage")
+        );
         Ok(Self {
             dir,
             staging_bytes: cap,
@@ -1693,6 +1735,7 @@ impl StreamingDiskEvictor {
             sha256_verify_threads: default_verify_threads,
             pipeline_mode: DiskRestorePipelineMode::from_env_default(),
             evict_overlap_mode: DiskEvictOverlapMode::OverlapWriteSha,
+            restore_thp_1183: default_restore_thp_1183,
             states: HashMap::new(),
             staging: Vec::with_capacity(cap),
             last_evict_timings: StreamingEvictTimings::default(),
@@ -1739,6 +1782,16 @@ impl StreamingDiskEvictor {
     #[inline]
     pub fn evict_overlap_mode(&self) -> DiskEvictOverlapMode {
         self.evict_overlap_mode
+    }
+
+    #[inline]
+    pub fn set_restore_thp_enabled(&mut self, enabled: bool) {
+        self.restore_thp_1183 = enabled;
+    }
+
+    #[inline]
+    pub fn restore_thp_enabled(&self) -> bool {
+        self.restore_thp_1183
     }
 
     #[inline]
@@ -3191,6 +3244,10 @@ impl StreamingDiskEvictor {
         // Allocate ONLY the two final destination buffers after full header/length verification.
         let mut kv_bytes = vec![0u8; expected_kv_len];
         let mut rec_bytes = vec![0u8; expected_rec_len];
+        // Issue #1183 (default OFF, opt-in `LEANSONIC_DISK_RESTORE_THP=1`): best-effort
+        // `MADV_HUGEPAGE` on strictly contained 2 MiB-aligned inner range BEFORE first touch.
+        advise_hugepage_inner_1183(&mut kv_bytes, self.restore_thp_1183);
+        advise_hugepage_inner_1183(&mut rec_bytes, self.restore_thp_1183);
         let chunk_stride = self.staging_bytes.max(1);
         let total_chunks = expected_total.div_ceil(chunk_stride);
         let mut hash_accum = vec![0u8; total_chunks.saturating_mul(64)];
@@ -4364,6 +4421,16 @@ impl StreamingDiskParkStore {
     #[inline]
     pub fn restore_strategy(&self) -> DiskRestoreStrategy {
         self.restore_strategy
+    }
+
+    #[inline]
+    pub fn set_restore_thp_enabled(&mut self, enabled: bool) {
+        self.evictor.set_restore_thp_enabled(enabled);
+    }
+
+    #[inline]
+    pub fn restore_thp_enabled(&self) -> bool {
+        self.evictor.restore_thp_enabled()
     }
 
     /// Drops Linux OS page-cache pages for all currently parked `.evict.bin` entries (`#862`).
@@ -9172,6 +9239,64 @@ mod streaming_evict_tests {
             );
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn red_green_1183_disk_restore_thp_inner_range_and_parity() {
+        use crate::generated_low_ir::{nvme_thp_inner_len_1183_ir, nvme_thp_inner_start_1183_ir};
+        let p2m = 2u64 * 1024 * 1024;
+        // Disabled, empty, sub-2MiB, and overflow MUST return 0 (no-op).
+        assert_eq!(nvme_thp_inner_len_1183_ir(false, p2m, 4 * p2m), 0);
+        assert_eq!(nvme_thp_inner_len_1183_ir(true, p2m, 0), 0);
+        assert_eq!(nvme_thp_inner_len_1183_ir(true, p2m + 16, p2m), 0);
+        assert_eq!(nvme_thp_inner_len_1183_ir(true, u64::MAX - 10, 20), 0);
+        assert_eq!(nvme_thp_inner_len_1183_ir(true, u64::MAX - 100, 10), 0);
+        // Exact aligned and unaligned interior containment.
+        assert_eq!(nvme_thp_inner_start_1183_ir(true, p2m, 2 * p2m), p2m);
+        assert_eq!(nvme_thp_inner_len_1183_ir(true, p2m, 2 * p2m), 2 * p2m);
+        assert_eq!(
+            nvme_thp_inner_start_1183_ir(true, p2m + 16, 2 * p2m),
+            2 * p2m
+        );
+        assert_eq!(nvme_thp_inner_len_1183_ir(true, p2m + 16, 2 * p2m), p2m);
+        // Real DirectSplitRead byte-for-byte parity with THP hint toggled off vs on.
+        let dir = std::env::temp_dir().join(format!("leansonic_1183_thp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut ev = StreamingDiskEvictor::open_checked(&dir, 1024 * 1024, 50, true).expect("open");
+        assert!(
+            !ev.restore_thp_enabled(),
+            "THP hint must default OFF (#1183)"
+        );
+        let kv_len = 5 * 1024 * 1024 + 17;
+        let rec_len = 256 * 1024 + 3;
+        let mut payload = vec![0u8; kv_len + rec_len];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = ((i * 131 + 17) & 0xFF) as u8;
+        }
+        ev.evict_stream_bytes(
+            1183,
+            payload.len(),
+            |off, dst| {
+                dst.copy_from_slice(&payload[off..off + dst.len()]);
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+        .expect("evict");
+        let (kv_off, rec_off) = ev
+            .restore_stream_bytes_into_pair(1183, kv_len, rec_len)
+            .expect("restore off")
+            .expect("some off");
+        ev.set_restore_thp_enabled(true);
+        let (kv_on, rec_on) = ev
+            .restore_stream_bytes_into_pair(1183, kv_len, rec_len)
+            .expect("restore on")
+            .expect("some on");
+        assert_eq!(kv_off, &payload[..kv_len]);
+        assert_eq!(rec_off, &payload[kv_len..]);
+        assert_eq!(kv_off, kv_on);
+        assert_eq!(rec_off, rec_on);
         let _ = fs::remove_dir_all(&dir);
     }
 }
