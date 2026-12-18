@@ -13,7 +13,7 @@ pub const INKLING2_MINI_TOTAL_VISITS: usize = 48;
 pub const INKLING2_MINI_NUM_EXPERTS: usize = 128;
 pub const INKLING2_MINI_TOP_K_EXPERTS: usize = 8;
 
-pub const QWEN38_FLASH_NEXT_PHYSICAL_LAYERS: usize = 40;
+pub const QWEN38_FLASH_NEXT_PHYSICAL_LAYERS: usize = 48;
 pub const QWEN38_FLASH_NEXT_NUM_EXPERTS: usize = 512;
 pub const QWEN38_FLASH_NEXT_TOP_K_EXPERTS: usize = 10;
 

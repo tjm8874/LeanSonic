@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "description": "Single source of truth for Gate 2b (local) and Gate 4 (self-hosted Blackwell CI) CUDA cubin SASS + PTX Lean audit targets (#1122).",
+  "ptx_and_sass_arches": [
+    "sm_120a",
+    "sm_121a"
+  ],
+  "ptx_and_sass_tus": [
+    "inkling2_sm120",
+    "qwen38_sm120",
+    "qwen4_sm120"
+  ]
+}

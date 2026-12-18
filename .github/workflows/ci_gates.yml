@@ -12,6 +12,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
 
 concurrency:
   group: ci-gates-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -40,12 +41,16 @@ jobs:
 
       - name: "Gate 0: Immutable Trust Core & Supply-Chain Pin Audit"
         env:
+          EVENT_NAME: ${{ github.event_name }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           PR_BASE_REF: ${{ github.base_ref }}
           PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
           MG_BASE: ${{ github.event.merge_group.base_sha }}
           MG_HEAD: ${{ github.event.merge_group.head_sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           python3 ci/check_immutable_core.py --self-test
           python3 ci/check_supply_chain_pins.py --self-test
@@ -59,6 +64,16 @@ jobs:
             fi
           elif [ -n "$MG_BASE" ] && [ -n "$MG_HEAD" ]; then
             python3 ci/check_immutable_core.py --base "$MG_BASE" --head "$MG_HEAD" --live-base "$LIVE_BASE"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            if ! python3 ci/check_immutable_core.py --push-before "$PUSH_BEFORE" --head "$PUSH_SHA" --ref-name "$GITHUB_REF" --live-base "origin/main"; then
+              OVERRIDE_OK="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${PUSH_SHA}/pulls" --jq '[.[] | select(.merged_at != null and .base.ref == "main") | .labels[].name] | any(. == "human-core-override")' 2>/dev/null || echo false)"
+              if [ "$OVERRIDE_OK" = "true" ]; then
+                python3 ci/check_immutable_core.py --push-before "$PUSH_BEFORE" --head "$PUSH_SHA" --ref-name "$GITHUB_REF" --live-base "origin/main" --human-override
+              else
+                echo "[FAIL] Gate 0 (#1124): Push modified Immutable Trust Core without an associated merged PR bearing human-core-override." >&2
+                exit 1
+              fi
+            fi
           fi
 
       - name: Cache Lean 4 elan toolchain (GitHub-hosted)
@@ -195,12 +210,16 @@ jobs:
 
       - name: "Gate 0: Immutable Trust Core & Supply-Chain Pin Audit"
         env:
+          EVENT_NAME: ${{ github.event_name }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           PR_BASE_REF: ${{ github.base_ref }}
           PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
           MG_BASE: ${{ github.event.merge_group.base_sha }}
           MG_HEAD: ${{ github.event.merge_group.head_sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           python3 ci/check_immutable_core.py --self-test
           python3 ci/check_supply_chain_pins.py --self-test
@@ -214,6 +233,16 @@ jobs:
             fi
           elif [ -n "$MG_BASE" ] && [ -n "$MG_HEAD" ]; then
             python3 ci/check_immutable_core.py --base "$MG_BASE" --head "$MG_HEAD" --live-base "$LIVE_BASE"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            if ! python3 ci/check_immutable_core.py --push-before "$PUSH_BEFORE" --head "$PUSH_SHA" --ref-name "$GITHUB_REF" --live-base "origin/main"; then
+              OVERRIDE_OK="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${PUSH_SHA}/pulls" --jq '[.[] | select(.merged_at != null and .base.ref == "main") | .labels[].name] | any(. == "human-core-override")' 2>/dev/null || echo false)"
+              if [ "$OVERRIDE_OK" = "true" ]; then
+                python3 ci/check_immutable_core.py --push-before "$PUSH_BEFORE" --head "$PUSH_SHA" --ref-name "$GITHUB_REF" --live-base "origin/main" --human-override
+              else
+                echo "[FAIL] Gate 0 (#1124): Push modified Immutable Trust Core without an associated merged PR bearing human-core-override." >&2
+                exit 1
+              fi
+            fi
           fi
 
       - name: Install pinned Rust toolchain
@@ -238,13 +267,18 @@ jobs:
           mkdir -p "$TARGET_CACHE"
           echo "CARGO_TARGET_DIR=$TARGET_CACHE" >> "$GITHUB_ENV"
 
-      - name: "Gate 2 (Rust & Static): Coverage Ratchet, SASS Audit & Clippy (-D warnings)"
+      - name: "Gate 2 (Rust & Static): Coverage Ratchet, PTX/SASS/Provenance Audit & Clippy (-D warnings)"
         run: |
           python3 ci/test_scope_drift.py
           python3 ci/measure_lean_coverage.py . --config ci/lean_coverage.toml --baseline ci/lean_coverage_baseline.json --ratchet
           python3 ci/pr_verification_summary.py --self-test
           python3 ci/test_pr_verification_summary.py
+          python3 ci/sanitize_opt_issue.py --self-test
           python3 ci/audit_sass.py --self-test
+          python3 tools/audit_ptx_lean.py --self-test
+          python3 tools/audit_ptx_lean.py
+          python3 tools/audit_constant_provenance.py --self-test
+          python3 tools/audit_constant_provenance.py
           python3 ci/abba_stat_gate.py --self-test
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings

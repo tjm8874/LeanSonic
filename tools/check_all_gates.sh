@@ -59,11 +59,12 @@ else
   echo "[SKIP] Gate 1 kernel audit: \`lake\` not found on PATH (install Lean 4 via elan for full formal verification; continuing Gates 2–3)."
 fi
 
-echo "==> [Gate 2a] Public Hygiene, Release Link Rewriter, Lean Coverage Ratchet & Static SASS Template Audit"
+echo "==> [Gate 2a] Public Hygiene, Release Link Rewriter, Lean Coverage Ratchet, PTX/SASS & Provenance Audit"
 python3 ci/test_scope_drift.py
 python3 ci/measure_lean_coverage.py . --config ci/lean_coverage.toml --baseline ci/lean_coverage_baseline.json --ratchet
 python3 ci/pr_verification_summary.py --self-test
 python3 ci/test_pr_verification_summary.py
+python3 ci/sanitize_opt_issue.py --self-test
 python3 tools/check_hygiene.py --self-test
 if [[ -n "${EXPECTED_LEAN_THEOREMS:-}" ]]; then
   python3 tools/check_hygiene.py --all --expected-lean-theorems "$EXPECTED_LEAN_THEOREMS"
@@ -71,14 +72,20 @@ else
   python3 tools/check_hygiene.py --all
 fi
 python3 tools/render_release_notes.py --self-test
-python3 ci/audit_sass.py
+python3 ci/audit_sass.py --self-test
+python3 tools/audit_ptx_lean.py --self-test
+python3 tools/audit_ptx_lean.py
+python3 tools/audit_constant_provenance.py --self-test
+python3 tools/audit_constant_provenance.py
 
 if [[ "${RUN_CUDA_SASS:-0}" == "1" ]] && command -v nvcc >/dev/null 2>&1; then
-  echo "==> [Gate 2b] Blackwell sm_120a / sm_121a Cubin Spill & SASS Audit"
+  echo "==> [Gate 2b] Blackwell sm_120a / sm_121a Cubin Spill & SASS Audit (from ci/cuda_audit_targets.json)"
   TMP_CUBIN="$(mktemp -d)"
   trap 'rm -rf "$TMP_CUBIN"' EXIT
-  for arch in sm_120a sm_121a; do
-    for tu in inkling2_sm120 qwen38_sm120 qwen4_sm120; do
+  ARCHES="$(python3 -c 'import json; print(" ".join(json.load(open("ci/cuda_audit_targets.json"))["ptx_and_sass_arches"]))')"
+  TUS="$(python3 -c 'import json; print(" ".join(json.load(open("ci/cuda_audit_targets.json"))["ptx_and_sass_tus"]))')"
+  for arch in $ARCHES; do
+    for tu in $TUS; do
       nvcc -O3 -arch="$arch" -I kernels -I kernels/include -cubin "kernels/${tu}.cu" -o "${TMP_CUBIN}/${tu}_${arch}.cubin"
       python3 ci/audit_sass.py --cubin "${TMP_CUBIN}/${tu}_${arch}.cubin"
       python3 tools/audit_ldgsts_ur.py --cubin "${TMP_CUBIN}/${tu}_${arch}.cubin"

@@ -56,15 +56,21 @@ structure Sm120RooflineHw where
   gddr7LatencyNs : Nat
   deriving Repr, DecidableEq
 
+/-- Evidence-aligned SM120 RTX PRO 5000 72GB Roofline constants (#1139):
+    - `sustainedGddr7GBps = 1117` from `ev_d2d_256mib_pro5000_20261214` (`1,117.2 GB/s`)
+    - `peakTensor{Fp16,Int8,Nvfp4}GOps` from NCU `resources_blackwell_rtx_pro_5000_72gb_cc120_drv13020_20261215T171356`
+      (`maxSmMHz = 3090`, peaks `112,640` / `225,280` / `450,560 ops/cyc`)
+    - `sustainedL2GBps`, `sustainedSmemGBps`, `peakSimtFp32GOps`, `peakXuConvertGOps`, `gddr7LatencyNs`
+      are tracked as `D1` architectural estimates in `evidence/constant_provenance.v1.json`. -/
 def rtxPro5000Sm120Hw : Sm120RooflineHw :=
   { smCount := 110
     peakGddr7GBps := 1344
-    sustainedGddr7GBps := 1180
+    sustainedGddr7GBps := 1117
     sustainedL2GBps := 6400
     sustainedSmemGBps := 35200
-    peakTensorFp16GOps := 290900
-    peakTensorInt8GOps := 581800
-    peakTensorNvfp4GOps := 1163600
+    peakTensorFp16GOps := 348058
+    peakTensorInt8GOps := 696115
+    peakTensorNvfp4GOps := 1392230
     peakSimtFp32GOps := 35200
     peakXuConvertGOps := 4400
     gddr7LatencyNs := 380 }
@@ -317,7 +323,9 @@ def checkDecodeGddr7Bound (d : DecodeBandwidthSpec) : Bool :=
 abbrev ValidDecodeBandwidth (d : DecodeBandwidthSpec) : Prop :=
   checkDecodeGddr7Bound d = true
 
-/-- Verified Qwen3.8 Solo `q38_q4_gemv_2560_r2` (`16,480 x 2,560`, `23.73 MB`, `40` warps/SM, `LOP3+FADD` `0` `I2F`). -/
+/-- Verified Qwen3.8 Solo `q38_q4_gemv_2560_r2` (`16,480 x 2,560`, exact 3-array storage `26,368,000 B`,
+    `40` warps/SM, NCU-verified `smsp__inst_executed_pipe_xu.sum = 32,960` MUFU ops; Issue `#1139`,
+    resolving `ev_sass_q38_q4_gemv_2560_sm120a_cuda130` & `ev_ncu_q4_gemv_2560_pro5000_20261214`). -/
 def q38Gemv2560R2DecodeSpec : DecodeBandwidthSpec :=
   { kernel :=
       { name := "q38_q4_gemv_2560_r2"
@@ -331,10 +339,10 @@ def q38Gemv2560R2DecodeSpec : DecodeBandwidthSpec :=
         hasStackSpill := false
         hasHotLoopLibmCall := false }
     launchedCtas := 1030
-    minTheoreticalBytes := 23731200
-    actualDramBytes := 23731200
+    minTheoreticalBytes := 26368000
+    actualDramBytes := 26368000
     fp32FmaOps := 42188800
-    xuConvertOps := 0
+    xuConvertOps := 32960
     hw := rtxPro5000Sm120Hw }
 
 /-- Verified Inkling-2-Mini `ink2_q8_dp4a_gemv_c2304` (`200,058 x 2,304` Unembed, `489.7 MB`, `12,504` CTAs). -/
@@ -354,7 +362,7 @@ theorem decode_production_kernels_gddr7_bound :
 
 /-- Planted Red-Control #1 (Decode): `grid_y = 2` weight re-read (`2×` DRAM bytes) violates Single-Read Law. -/
 def plantedDoubleReadDecode : DecodeBandwidthSpec :=
-  { q38Gemv2560R2DecodeSpec with actualDramBytes := 2 * 23731200 }
+  { q38Gemv2560R2DecodeSpec with actualDramBytes := 2 * 26368000 }
 
 /-- Planted Red-Control #2 (Decode): Unhoisted `I2F` across `B = 8` rows (`337M` XU ops for `23.7 MB`) stalls on `16`-wide XU pipe! -/
 def plantedXuPipeStalledDecode : DecodeBandwidthSpec :=

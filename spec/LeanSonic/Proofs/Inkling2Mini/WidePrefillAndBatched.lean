@@ -161,7 +161,7 @@ def kInk2QuantMxfp8B : KernelResourceSpec :=
     rawRegsPerThread := 17
     userSmemPerCtaBytes := 0
     smemAlignPadBytes := 0
-    ctasPerSm := 32
+    ctasPerSm := 24 -- Driver API 13020 & ev_sass_ink2_1warp_3kernels_sm120a_cuda130: activeBlocksPerSm = 24 (#1137)
     clusterCtas := 1
     minRequiredL1KiB := 64
     hasStackSpill := false

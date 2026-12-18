@@ -95,8 +95,10 @@ structure KernelResourceSpec where
 /-- Hardware per-CTA thread ceiling on NVIDIA Blackwell `sm_120` (`maxThreadsPerBlock = 1024`). -/
 def sm120MaxThreadsPerCta : Nat := 1024
 
-/-- Hardware resident CTA ceiling per SM on `sm_120` (`maxBlocksPerMultiProcessor = 32`). -/
-def sm120MaxCtasPerSm : Nat := 32
+/-- Hardware resident CTA ceiling per SM on `sm_120` (`MAX_BLOCKS_PER_MULTIPROCESSOR = 24`,
+    verified across all 4 physical Blackwell SKUs on Driver API `13020`; refutes the legacy
+    `32 CTAs/SM` Blackwell Tuning Guide erratum, Issue `#1137`). -/
+def sm120MaxCtasPerSm : Nat := 24
 
 /-- Hardware architectural per-thread register ceiling (`R0..R254`, since `R255 = RZ`). -/
 def sm120MaxRegsPerThread : Nat := 255
@@ -105,9 +107,9 @@ def sm120MaxRegsPerThread : Nat := 255
 def sm120MaxOptInSmemPerCtaBytes : Nat := 99 * 1024
 
 /-- Strict Blackwell `sm_120`/`sm_121` per-CTA and per-SM hardware limits that cannot be
-    derived from total warp/register/SMEM sums alone (#536):
+    derived from total warp/register/SMEM sums alone (#536, #1137):
     1. `k.threadsPerCta <= 1024`
-    2. `k.ctasPerSm <= 32`
+    2. `k.ctasPerSm <= 24` (Driver API 13020 `MAX_BLOCKS_PER_MULTIPROCESSOR`)
     3. `k.rawRegsPerThread <= 255`
     4. `k.userSmemPerCtaBytes + k.smemAlignPadBytes <= 99 * 1024` -/
 def checkSm120StrictLimits (k : KernelResourceSpec) : Bool :=
@@ -117,8 +119,8 @@ def checkSm120StrictLimits (k : KernelResourceSpec) : Bool :=
   (k.userSmemPerCtaBytes + k.smemAlignPadBytes <= sm120MaxOptInSmemPerCtaBytes)
 
 /-- Decidable check for whether a kernel obeys all `sm_120` static resource cliffs
-    including strict per-CTA thread (`<= 1024`), per-SM CTA (`<= 32`), per-thread
-    register (`<= 255`), and per-CTA SMEM (`<= 99 KiB`) ceilings (#536). -/
+    including strict per-CTA thread (`<= 1024`), per-SM CTA (`<= 24`), per-thread
+    register (`<= 255`), and per-CTA SMEM (`<= 99 KiB`) ceilings (#536, #1137). -/
 def checkSm120Kernel (k : KernelResourceSpec) : Bool :=
   let warpsPerCta := k.threadsPerCta / sm120WarpSize
   let totalWarps := warpsPerCta * k.ctasPerSm
@@ -143,16 +145,16 @@ def checkSm120Kernel (k : KernelResourceSpec) : Bool :=
 abbrev ValidSm120Kernel (k : KernelResourceSpec) : Prop :=
   checkSm120Kernel k = true
 
-/-- Regression theorem (#536): `checkSm120Kernel` accepts exact hardware boundaries
-    (`1024 threads x 1 CTA` and `32 threads x 32 CTAs`) and rejects overflows
-    (`1056 threads x 1 CTA` and `32 threads x 33 CTAs`). -/
+/-- Regression theorem (#536, #1137): `checkSm120Kernel` accepts exact Driver API 13020
+    hardware boundaries (`1024 threads x 1 CTA` and `32 threads x 24 CTAs`) and rejects overflows
+    (`1056 threads x 1 CTA` and `32 threads x 25 CTAs`). -/
 theorem sm120_strict_boundary_pass_and_overflow_rejected :
     let mk (threads ctas : Nat) : KernelResourceSpec :=
       ⟨"audit", threads, 8, 0, 0, ctas, 1, 0, false, false⟩
     checkSm120Kernel (mk 1024 1) = true ∧
-    checkSm120Kernel (mk 32 32) = true ∧
+    checkSm120Kernel (mk 32 24) = true ∧
     checkSm120Kernel (mk 1056 1) = false ∧
-    checkSm120Kernel (mk 32 33) = false := by
+    checkSm120Kernel (mk 32 25) = false := by
   decide
 
 /-! ## 2. Shared Memory Layout & Lifetime Non-Aliasing (`union Smem` Safety) -/

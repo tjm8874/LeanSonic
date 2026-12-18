@@ -74,6 +74,34 @@ def rtxPro4500Cc120Drv13020 : GpuHardwareProfile :=
     l2CacheBytes := 67108864
     peakDramGBpsTenths := 8961 }
 
+/-- Live Driver API verified profile for NVIDIA GeForce RTX 5070 Ti 16GB Blackwell
+    (`cc 12.0`, Driver API `13020`, `ev_driver_attrs_rtx_5070_ti_16gb_cc120_drv13020_20261215T155110`,
+    Issue `#1139`):
+    - `MULTIPROCESSOR_COUNT = 70`, `MAX_BLOCKS_PER_MULTIPROCESSOR = 24`
+    - `L2_CACHE_SIZE = 50,331,648 B` (`48 MiB`)
+    - `14,001 MHz × 2 × 256 bit / 8 = 896.1 GB/s` nominal peak. -/
+def rtx5070TiCc120Drv13020 : GpuHardwareProfile :=
+  { rtxPro5000Cc120Drv13020 with
+    skuId := "rtx_5070_ti_16gb_cc120"
+    evidenceId := "ev_driver_attrs_rtx_5070_ti_16gb_cc120_drv13020_20261215T155110"
+    smCount := 70
+    l2CacheBytes := 50331648
+    peakDramGBpsTenths := 8961 }
+
+/-- Live Driver API verified profile for NVIDIA GeForce RTX 5060 Ti 16GB Blackwell
+    (`cc 12.0`, Driver API `13020`, `ev_driver_attrs_rtx_5060_ti_16gb_cc120_drv13020_20261215T155115`,
+    Issue `#1139`):
+    - `MULTIPROCESSOR_COUNT = 36`, `MAX_BLOCKS_PER_MULTIPROCESSOR = 24`
+    - `L2_CACHE_SIZE = 33,554,432 B` (`32 MiB`)
+    - `14,001 MHz × 2 × 128 bit / 8 = 448.0 GB/s` nominal peak. -/
+def rtx5060TiCc120Drv13020 : GpuHardwareProfile :=
+  { rtxPro5000Cc120Drv13020 with
+    skuId := "rtx_5060_ti_16gb_cc120"
+    evidenceId := "ev_driver_attrs_rtx_5060_ti_16gb_cc120_drv13020_20261215T155115"
+    smCount := 36
+    l2CacheBytes := 33554432
+    peakDramGBpsTenths := 4480 }
+
 /-- Total `ceil(a / b)` with zero-denominator guard (`0` when `b == 0`). -/
 def ceilDivTotal (a b : Nat) : Nat :=
   if b == 0 then 0 else (a + b - 1) / b
