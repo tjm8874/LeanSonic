@@ -1055,8 +1055,14 @@ mod tests {
         }
         lens.sort_unstable();
         lens.dedup();
-        assert_eq!(MuseGlimmerDflash2Gpu::prefill_skip_end(16_384, 1024), 13_312);
-        assert_eq!(MuseGlimmerDflash2Gpu::prefill_skip_end(65_536, 1024), 62_464);
+        assert_eq!(
+            MuseGlimmerDflash2Gpu::prefill_skip_end(16_384, 1024),
+            13_312
+        );
+        assert_eq!(
+            MuseGlimmerDflash2Gpu::prefill_skip_end(65_536, 1024),
+            62_464
+        );
         assert_eq!(MuseGlimmerDflash2Gpu::prefill_skip_end(2112, 1024), 0);
         assert_eq!(MuseGlimmerDflash2Gpu::prefill_skip_end(2113, 1024), 0);
         assert_eq!(MuseGlimmerDflash2Gpu::prefill_skip_end(165, 1024), 0);
@@ -1083,7 +1089,10 @@ mod tests {
                     }
                     off += chunk;
                 }
-                assert_eq!(ref_last, opt_last, "mismatch for len={len} cb={cb} skip={skip}");
+                assert_eq!(
+                    ref_last, opt_last,
+                    "mismatch for len={len} cb={cb} skip={skip}"
+                );
             }
         }
     }
