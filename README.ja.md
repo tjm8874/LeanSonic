@@ -2,7 +2,7 @@
 
 LeanSonic は、NVIDIA Blackwell GPU（`sm_120a` / `sm_121a`）向けに構築された **Lean 4 形式検証済み・外部依存ゼロの純 Rust / CUDA 推論エンジン** です。形式証明と自律最適化パイプラインを組み合わせ、次世代ハイブリッド MoE / Looped LLM（**`Qwen4-35B-A3B`**・**`Inkling-2-Mini`**・**`Qwen3.8-Flash-Next`**）をビット完全一致（`0-ULP`）のまま高速実行します。
 
-**[English](./README.md)** | [日本語ドキュメント](./README.ja.md) | **[最新リリース (`v3.6.3`)](https://github.com/tjm8874/LeanSonic/releases/tag/v3.6.3)** | **[`v3.0.0` アーキテクチャ](./docs/V3_ARCHITECTURE.md)** | **[全リリース履歴索引 (`v0.1.0`〜`v3.6.3`)](./docs/releases/INDEX.ja.md)** | **[カーネル＆アーキテクチャ逆引き地図](./docs/ARCHITECTURE_AND_KERNEL_MAP.md)**
+**[English](./README.md)** | [日本語ドキュメント](./README.ja.md) | **[最新リリース (`v3.6.4`)](https://github.com/tjm8874/LeanSonic/releases/tag/v3.6.4)** | **[`v3.0.0` アーキテクチャ](./docs/V3_ARCHITECTURE.md)** | **[全リリース履歴索引 (`v0.1.0`〜`v3.6.4`)](./docs/releases/INDEX.ja.md)** | **[カーネル＆アーキテクチャ逆引き地図](./docs/ARCHITECTURE_AND_KERNEL_MAP.md)**
 
 ---
 
@@ -173,15 +173,15 @@ VRAM 容量別の推奨構成・テキスト専用軽量パック作成（`pytho
 
 ## 最新リリース（直近 5 件）
 
-全リリース履歴（`v0.1.0`〜`v3.6.3`）：**[GitHub Releases](https://github.com/tjm8874/LeanSonic/releases)** • **[`docs/releases/INDEX.ja.md`](./docs/releases/INDEX.ja.md)**（[English Index](./docs/releases/INDEX.md)）。
+全リリース履歴（`v0.1.0`〜`v3.6.4`）：**[GitHub Releases](https://github.com/tjm8874/LeanSonic/releases)** • **[`docs/releases/INDEX.ja.md`](./docs/releases/INDEX.ja.md)**（[English Index](./docs/releases/INDEX.md)）。
 
 | リリース | 日時 (UTC) | ハイライト | レポート |
 | :--- | :---: | :--- | :---: |
+| **`v3.6.4`** | `2026-12-19` | **`Muse-Glimmer-1.5` 長文＆高並列強化（`#1249`: `4w2b` FA2・バッチ TC Split-KV `3.57×`・オプトイン `BasinKV` `32 GB` 上 `2.1M` 文脈・Llama-3 事前トークナイザ、`#1250`: `STACK:0` Warp 並列 `DF2` top16 `-37.5%`、`#1254`: NVFP4 `x1` 排除 `49/52` 勝）・`CuVerFlo` `nvcc` 後 FP 契約（`#1252`）・`Certunda` `ExactSuperAcc`（`#1253`）・Muse-Glimmer SSOT（`#1251`）・Lean 4 `122` モジュール（`7,782` 定理）**: `PRO 4500 32 GB` `16K` `6,485` / `64K` `5,038` / `128K` `3,859` cold（`6,277`/`4,886`/`3,760` warm）、`C=16` HTTP `562.4 tok/s`（公式 `HTTP 429`）、`BasinKV C=16 128K` `657.8 tok/s` | [JA](./docs/releases/v3.6.4_report.ja.md) / [EN](./docs/releases/v3.6.4_report.md) |
 | **`v3.6.3`** | `2026-12-19` | **ネイティブ Blackwell `Muse-Glimmer-1.5-30B-NVFP4` + `DFlash-2` エンジン実装（`#1217`：クリーンルーム `sm_120a` `mxf4nvf4.m16n8k64` + `BK=64 ldmatrix.x4.trans` FA2 + 動的 `cuBLASLt` NVFP4 Prefill + 18-Split-KV 64K Decode + `C=1..16` CUDA Graph 連続バッチ & OpenAI `serve`/`-p`）**: `RTX PRO 4500 32 GB` で `muse-inference` に全項目完全勝利（短文 `3,511 tok/s` `1.98×`・`16K` `6,344` `+28.8%`・`64K` `4,877` `+18.9%`・`2K` 出力 `282.8` `+62.1%`・`64K` Decode `34.8 ms/cyc`・`C=16` `542.8 tok/s` `11.9×`）、Lean 4 `122` モジュール（`7,782` 定理） | [JA](./docs/releases/v3.6.3_report.ja.md) / [EN](./docs/releases/v3.6.3_report.md) |
 | **`v3.6.2`** | `2026-12-19` | **16 GB 統合 40 層 clock-LFU NVFP4 キャッシュ（`#1191` ＋ `#1218` pre-warm `43,921→241` `-19.4%` / `16K` DF2 `+10.3%` ＋ `#1219` `reduce8_shared_lut` `C=4` `+3.18%`）・Cluster QSA Top-512（`#1209` `-88.6%` ＋ `#1221` 128K decode `+7.60%`）・Live `t=1..2` Tail-Only Prefill（`#1207` `-93%〜-96.7%`）・`Inkling-2` Lean 4 SSOT（`#1208`）・堅牢化＆Hot-Path（`#1210`/`#1220`/`#1222`〜`#1224`/`#1216`）・Lean 4 `120` モジュール（`7,642` 証明済）**: `13` PR、`0-ULP` | [JA](./docs/releases/v3.6.2_report.ja.md) / [EN](./docs/releases/v3.6.2_report.md) |
 | **`v3.6.1`** | `2026-12-18` | **Live 分割プレフィックス再利用（`#1193`：TTFT `-92.5%〜-94.4%` ＆ `#1032` 修正）・NVMe `MADV_HUGEPAGE` THP オプトイン（`#1183`：warm `-22.16%` / cold `-14.79%` `6/6`、`minflt -99.65%`）・BF16 非正規数修正（`#1181`）・ガード変異監査（`#1197`：生存 `0`）・`SESpec`+`AuXSpec` パイロット（`#1198`：`9 → 1`）・`MR-1`〜`MR-7` 監査（`#1199`）・Lean 4 `119` モジュール（`7,454` 証明済）**: `6` PR、`0-ULP` | [JA](./docs/releases/v3.6.1_report.ja.md) / [EN](./docs/releases/v3.6.1_report.md) |
 | **`v3.6.0`** | `2026-12-18` | **`RTX PRO 5000` `NVFP4` 全 8/8 勝・`INT8` `7/8` 勝（計 `15/16` vs `Basalt v0.8.0`）、`PRO 4500` `5/6` 勝（`prose 400.3` / `struct 882.3`）、`HC` `sm9k`/`sm7k` `.cs`（`#1194`）、Adaptive Q6 汎用化（`#1188`）、`PDL` 競合修正（`#1184`）、`DF2` Prefill（`#1185`/`#1186` `+12.8%`）、`16 GB` `C=4` 修正（`#1192`）、`REAP`（`#1160`）、NVMe（`#1150`/`#1151`/`#1163`/`#1182`）、および Lean 4 `117` モジュール（`7,394` 証明済・Critical 4 軸 `100.0%`）**: `36` PR、`0-ULP`、`memcheck 0 errors` | [JA](./docs/releases/v3.6.0_report.ja.md) / [EN](./docs/releases/v3.6.0_report.md) |
-| **`v3.5.0`** | `2026-12-17` | **8×128 共有 Q6 タイル＆適応ツリー検証（PR `#1108`：`PRO 4500` `conv +15.2%`・`prose +11.2%`・`struct 878.6 +6.3%`、`5/6` 勝）＋ `PRO 5000` 新記録（`16K NVFP4` `29,760`・`64K` `28,089`・`C=32 INT8` `6,487` dec / `6,336` E2E `+20.3%`、`21/24` 勝）＋ マルチターン/NVMe `0-ULP`（`#1045`〜`#1098`、TTFT `-96.6%`）＋ セルフホスト並列 CI（`3×`）＋ `96` モジュール（`6,605` 件）**: `27` PR、`0-ULP`、`memcheck 0 errors` | [JA](./docs/releases/v3.5.0_report.ja.md) / [EN](./docs/releases/v3.5.0_report.md) |
 
 ---
 
