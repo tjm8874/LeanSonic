@@ -1037,12 +1037,11 @@ extern "C" __global__ void __launch_bounds__(128, 4) mg_gqa_flash_attn_tc(
         ? (q_pos_first + 1 - kMgSwaWindow) : 0;
     const int t_end = q_pos_last + 1;
 
-    // 17 KiB SMEM:
-    __shared__ uint16_t sm_q[16][128];
-    __shared__ uint16_t sm_k[16][128];
+    // 17 KiB SMEM (bank-conflict-free +8 BF16 padding on Q, K, and V; P stays in registers, #1239):
+    __shared__ uint16_t sm_q[16][136];
+    __shared__ uint16_t sm_k[16][136];
     __shared__ uint16_t sm_v[16][136]; // +8 padding for bank-conflict-free col reads
     __shared__ float    sm_s[4][16][16];
-    __shared__ uint16_t sm_p[16][16];
 
     // Load Q[b0..b0+15, h, 0..127] F32 -> BF16 into sm_q (128 threads: 16 rows x 8 groups of 16)
     const int q_r = tid >> 3; // 0..15
@@ -1182,21 +1181,18 @@ extern "C" __global__ void __launch_bounds__(128, 4) mg_gqa_flash_attn_tc(
             o[nt][3] *= alpha1;
         }
 
-        // Warp 0 writes BF16 P[16, 16] to sm_p (all 4 warps have identical P!)
-        if (warp == 0) {
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                sm_p[r0][c[j]] = f32_to_bf16_rn(p0[j]);
-                sm_p[r1][c[j]] = f32_to_bf16_rn(p1[j]);
-            }
-        }
-        __syncthreads();
+        // All 4 warps compute identical `p0[0..3]` and `p1[0..3]`; pack directly from registers
+        // without round-tripping through `sm_p` or taking a CTA barrier (#1239).
+        const uint32_t pa0 = static_cast<uint32_t>(f32_to_bf16_rn(p0[0]))
+                           | (static_cast<uint32_t>(f32_to_bf16_rn(p0[1])) << 16);
+        const uint32_t pa1 = static_cast<uint32_t>(f32_to_bf16_rn(p1[0]))
+                           | (static_cast<uint32_t>(f32_to_bf16_rn(p1[1])) << 16);
+        const uint32_t pa2 = static_cast<uint32_t>(f32_to_bf16_rn(p0[2]))
+                           | (static_cast<uint32_t>(f32_to_bf16_rn(p0[3])) << 16);
+        const uint32_t pa3 = static_cast<uint32_t>(f32_to_bf16_rn(p1[2]))
+                           | (static_cast<uint32_t>(f32_to_bf16_rn(p1[3])) << 16);
 
         // Stage B: O[16, d_base..+31] += P[16, 16] x V[16, d_base..+31]
-        const uint32_t pa0 = *reinterpret_cast<const uint32_t*>(&sm_p[r0][tid4 * 2]);
-        const uint32_t pa1 = *reinterpret_cast<const uint32_t*>(&sm_p[r1][tid4 * 2]);
-        const uint32_t pa2 = *reinterpret_cast<const uint32_t*>(&sm_p[r0][8 + tid4 * 2]);
-        const uint32_t pa3 = *reinterpret_cast<const uint32_t*>(&sm_p[r1][8 + tid4 * 2]);
 
         #pragma unroll
         for (int nt = 0; nt < 4; ++nt) {
