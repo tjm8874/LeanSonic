@@ -1721,10 +1721,7 @@ impl Inkling2GpuEngine {
                 self.ctx.l2_cache_bytes as u64,
                 b_len as u64,
             ) as usize;
-            let l2_over_threshold = match std::env::var("LEANSONIC_SINGLE_SWEEP_MIN_CTX")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-            {
+            let l2_over_threshold = match self.hot_env.single_sweep_min_ctx {
                 Some(min_ctx) => max_n_verify > min_ctx,
                 None => global_kv_bytes > l2_thresh,
             };
@@ -1734,7 +1731,7 @@ impl Inkling2GpuEngine {
                 && l2_over_threshold
             {
                 if crate::generated_low_ir::ink2_use_verify_tc16_1208_ir(b_len as u64, pks == 0)
-                    && !std::env::var("LEANSONIC_NO_VERIFY_TC16").is_ok_and(|v| v == "1")
+                    && !self.hot_env.no_verify_tc16
                 {
                     let tc16_fn = if use_q8_16_2t {
                         self.fns.gqa_attn_split_fused_q8_16_2t_verify_tc16

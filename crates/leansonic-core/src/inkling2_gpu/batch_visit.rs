@@ -438,9 +438,7 @@ impl Inkling2GpuEngine {
                     &mut args,
                 )?;
             } else if let (true, Some(f_qkv3_b8)) = (
-                b_len <= MAX_SPEC_TOKENS
-                    && self.ms_rows.get() == 0
-                    && std::env::var("LEANSONIC_Q8_R8_B8").map_or(true, |v| v != "0"),
+                b_len <= MAX_SPEC_TOKENS && self.ms_rows.get() == 0 && self.hot_env.q8_r8_b8,
                 self.fns.q8_qkv3_r8_b8,
             ) {
                 let mut pwq = l.wq_all_q8.codes.ptr;
@@ -608,7 +606,7 @@ impl Inkling2GpuEngine {
             let mut dr = 0i32;
             if self.fns.short_conv4_pair_b.is_some()
                 && conv == self.fns.short_conv4_b
-                && std::env::var("LEANSONIC_CONV_PAIR").map_or(true, |v| v != "0")
+                && self.hot_env.conv_pair
             {
                 // K and V go out as one `ink2_short_conv4_pair_b` launch below.
                 kv_pair.push(Conv4BArgs {
@@ -837,16 +835,13 @@ impl Inkling2GpuEngine {
             if use_long_split {
                 // `n_splits = 6` (`1,536` CTAs = `99.7%` wave eff on 110-SM PRO 5000) or `5` (`1,280` CTAs = `100%` on 80-SM PRO 4500),
                 // reusing dead `k_raw .. pair_output_end` (`<= 9,504 * b_len <= 9,832 * capacity` dwords, `0` extra VRAM)!
-                let long_splits: u32 = std::env::var("LEANSONIC_LONG_SPLITS")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or_else(|| {
-                        crate::generated_low_ir::ink2_long_splits_1208_ir(
-                            b_len as u64,
-                            self.host_pos as u64,
-                            self.ctx.device_name.contains("4500"),
-                        ) as u32
-                    });
+                let long_splits: u32 = self.hot_env.long_splits.unwrap_or_else(|| {
+                    crate::generated_low_ir::ink2_long_splits_1208_ir(
+                        b_len as u64,
+                        self.host_pos as u64,
+                        self.ctx.device_name.contains("4500"),
+                    ) as u32
+                });
                 let mut part_o_ptr = self.prefill.layer_workspace.k_raw;
                 let mut part_ml_ptr =
                     part_o_ptr + (long_splits as usize * b_len * N_HEAD * 64 * 4) as u64;
@@ -1197,7 +1192,7 @@ impl Inkling2GpuEngine {
         let allow_wo_conv_b8 = self.ms_rows.get() == 0
             && b_len <= MAX_SPEC_TOKENS
             && l.wo_q8.cols == 3072
-            && std::env::var("LEANSONIC_WO_CONV_B8").map_or(true, |v| v != "0");
+            && self.hot_env.wo_conv_b8;
         let wo_conv_fused_done = if let (true, true, Some(f_wo_q16)) = (
             use_attn_q8_16,
             allow_wo_conv_b8,
@@ -1745,20 +1740,20 @@ impl Inkling2GpuEngine {
             match (self.fns.bf16_gemv_router_b8, self.fns.bf16_gemv_router_b) {
                 (Some(f8), _)
                     if crate::generated_low_ir::ink2_is_spec_batch_1208_ir(b_len as u64)
-                        && std::env::var("LEANSONIC_ROUTER_GEMV").map_or(true, |v| v != "0")
-                        && std::env::var("LEANSONIC_ROUTER_B8").map_or(true, |v| v != "0") =>
+                        && self.hot_env.router_gemv
+                        && self.hot_env.router_b8 =>
                 {
                     self.launch(stream, f8, (N_EXP as u32, 1), 32, &mut args)?
                 }
                 (_, Some(f))
                     if crate::generated_low_ir::ink2_router_small_b_1208_ir(b_len as u64)
-                        && std::env::var("LEANSONIC_ROUTER_GEMV").map_or(true, |v| v != "0") =>
+                        && self.hot_env.router_gemv =>
                 {
                     self.launch(stream, f, (N_EXP as u32, b_u32.div_ceil(4)), 32, &mut args)?
                 }
                 _ if !crate::generated_low_ir::ink2_router_small_b_1208_ir(b_len as u64)
                     && self.fns.bf16_router_regx_b.is_some()
-                    && std::env::var("LEANSONIC_ROUTER_REGX").map_or(true, |v| v != "0") =>
+                    && self.hot_env.router_regx =>
                 {
                     self.launch(
                         stream,
@@ -1781,11 +1776,10 @@ impl Inkling2GpuEngine {
         let fused_groups = if self.verify_moe
             && b_len <= MAX_SPEC_TOKENS
             && self.fns.build_expert_groups_active_b.is_some()
-            && std::env::var("LEANSONIC_TOPK_GROUPS").map_or(true, |v| v != "0")
+            && self.hot_env.topk_groups
         {
             if let (true, Some(f_par)) = (
-                self.par_topk
-                    && std::env::var("LEANSONIC_TOPK_GROUPS_PAR").map_or(true, |v| v != "0"),
+                self.par_topk && self.hot_env.topk_groups_par,
                 self.fns.router_topk8_groups_par_b,
             ) {
                 Some((f_par, 1024u32))
@@ -1936,7 +1930,7 @@ impl Inkling2GpuEngine {
         let mut moe_fused_conv_done = false;
         let allow_verify_down_conv = self.ms_rows.get() == 0
             && b_len <= 8
-            && std::env::var("LEANSONIC_VERIFY_DOWN_CONV").map_or(b_len == 1, |v| v != "0");
+            && self.hot_env.verify_down_conv.unwrap_or(b_len == 1);
         let mlp_seq_ptr = if record_seq {
             slot_seq_base + (4352 * CONV_SEQ_STEPS * 4) as u64
         } else {
@@ -1983,8 +1977,7 @@ impl Inkling2GpuEngine {
                     let nvfp4_1term = b_len >= 512
                         && nvfp4_tile_toks == 128
                         && self.fns.quant_nvfp4_2term_1p_b.is_some()
-                        && std::env::var("LEANSONIC_NVFP4_PREFILL_1TERM")
-                            .map_or(true, |v| v != "0");
+                        && self.hot_env.nvfp4_prefill_1term;
                     // Quantize `mlp_hidden` (`[b_len, D]`) into `(codes, ue4m3_scales, gs)` inside `(d_b_act_codes, d_b_act_scales)`
                     let gs_up_ptr = self.prefill.d_b_act_scales.ptr + (b_len * (D / 8)) as u64;
                     {
@@ -2993,7 +2986,7 @@ impl Inkling2GpuEngine {
                             self.ms_rows.get(),
                         )
                         && crate::generated_low_ir::ink2_is_spec_batch_1208_ir(b_len as u64)
-                        && std::env::var("LEANSONIC_COMBINE_CONV").map_or(true, |v| v != "0") =>
+                        && self.hot_env.combine_conv =>
                 {
                     Some(f)
                 }

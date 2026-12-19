@@ -129,6 +129,31 @@ pub(super) fn load_hc(
     })
 }
 
+/// Load-time cache of hot-path Qwen4 prefill environment toggles (`#1224`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Q4HotEnv {
+    pub pf_hc_bf16: bool,
+    pub pf_stage: bool,
+    pub pf_chunk_32g: bool,
+    pub pf_w4a4_up_1term: bool,
+    pub pf_gdn_bf16: bool,
+}
+
+impl Q4HotEnv {
+    pub fn from_env() -> Self {
+        Self {
+            pf_hc_bf16: std::env::var("LEANSONIC_Q4_PF_HC_BF16").ok().as_deref() != Some("0"),
+            pf_stage: std::env::var("LEANSONIC_Q4_PF_STAGE").ok().as_deref() != Some("0"),
+            pf_chunk_32g: std::env::var("LEANSONIC_Q4_PF_CHUNK_32G").ok().as_deref() != Some("0"),
+            pf_w4a4_up_1term: std::env::var("LEANSONIC_Q4_PF_W4A4_UP_1TERM")
+                .ok()
+                .as_deref()
+                == Some("1"),
+            pf_gdn_bf16: std::env::var("LEANSONIC_Q4_PF_GDN_BF16").ok().as_deref() != Some("0"),
+        }
+    }
+}
+
 impl Qwen4GpuEngine {
     pub fn load_from_dir(dir: impl AsRef<Path>, max_ctx: usize) -> Result<Self, String> {
         Self::load_from_dir_with_options(dir, max_ctx, None)
@@ -2439,6 +2464,7 @@ impl Qwen4GpuEngine {
             ssm_parity: 0,
             decode_sparse_active: false,
             decode_qsa_cluster_active: false,
+            hot_env: Q4HotEnv::from_env(),
             verify_sparse_active: false,
             sampling_temp: 0.0,
             sampling_top_p: 1.0,
