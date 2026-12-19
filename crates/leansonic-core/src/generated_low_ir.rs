@@ -4249,6 +4249,22 @@ pub const fn nvme_footer_file_offset_1173_ir(payload_len: u64) -> u64 {
     (24u64).saturating_add(payload_len)
 }
 
+/// Returns 2 MiB-aligned inner THP start strictly inside [base, base+len), else 0 (#1183).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nvme_thp_inner_start_1183_ir(enabled: bool, base: u64, len: u64) -> u64 {
+    (if (!(enabled)) { 0u64 } else { (if ((len) == (0u64)) { 0u64 } else { (if ((18446744073707417600u64) < (base)) { 0u64 } else { (if (((18446744073709551615u64).saturating_sub(base)) < (len)) { 0u64 } else { ({ let s: u64 = ((match ((base).saturating_add(2097151u64)).checked_div(2097152u64) { Some(v) => v, None => 0u64 })).saturating_mul(2097152u64); ({ let e: u64 = ((match ((base).saturating_add(len)).checked_div(2097152u64) { Some(v) => v, None => 0u64 })).saturating_mul(2097152u64); (if ((s) < (e)) { s } else { 0u64 }) }) }) }) }) }) })
+}
+
+/// Returns 2 MiB-aligned inner THP length strictly inside [base, base+len), else 0 (#1183).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nvme_thp_inner_len_1183_ir(enabled: bool, base: u64, len: u64) -> u64 {
+    (if (!(enabled)) { 0u64 } else { (if ((len) == (0u64)) { 0u64 } else { (if ((18446744073707417600u64) < (base)) { 0u64 } else { (if (((18446744073709551615u64).saturating_sub(base)) < (len)) { 0u64 } else { ({ let s: u64 = ((match ((base).saturating_add(2097151u64)).checked_div(2097152u64) { Some(v) => v, None => 0u64 })).saturating_mul(2097152u64); ({ let e: u64 = ((match ((base).saturating_add(len)).checked_div(2097152u64) { Some(v) => v, None => 0u64 })).saturating_mul(2097152u64); (if ((s) < (e)) { (e).saturating_sub(s) } else { 0u64 }) }) }) }) }) }) })
+}
+
 /// Conservative MiB upper bound for standard `Q4PrefillScratch` at width `b` (#1179).
 #[inline]
 #[rustfmt::skip]

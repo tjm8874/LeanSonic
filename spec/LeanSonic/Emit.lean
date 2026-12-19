@@ -1648,6 +1648,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.VramAdmission.CudaFfiSsot1170.cudaFfiSsot1170Fns ++
         LeanSonic.Proofs.StickySlotAndServeSsot1170.stickySlotAndServeSsot1170Fns ++
         LeanSonic.Proofs.DiskRestoreParallelPread1173.diskRestoreParallelPread1173Fns ++
+        LeanSonic.Proofs.DiskRestoreThp1183.diskRestoreThp1183Fns ++
         LeanSonic.Proofs.VramAdmission.PrefillChunkPlan1179.prefillChunkPlan1179Fns ++
         LeanSonic.Proofs.Df2PrefillKvBatch1180.df2PrefillKvBatch1180Fns ++
         LeanSonic.Proofs.LiveSplitPrefixReuse1193.liveSplitPrefixReuse1193Fns ++
