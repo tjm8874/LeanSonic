@@ -435,11 +435,13 @@ impl UnifiedSlotTable {
     }
 
     /// Zero-alloc variant of [`Self::assign_layer_wave`] reusing `scratch` (`#1222`).
+    /// Pass `fill_remapped = false` when GPU kernels resolve slots via `slot_lut` (`#1219`).
     pub fn assign_layer_wave_into(
         &mut self,
         li: usize,
         top8_ids: &[i32],
         lut_all: &mut [i32],
+        fill_remapped: bool,
         scratch: &mut BevyWaveScratch,
     ) -> Result<(usize, usize), String> {
         if li >= Q4_LAYERS {
@@ -523,10 +525,12 @@ impl UnifiedSlotTable {
             self.slot_hits[su] = 1;
             scratch.to_dma.push((eu, su));
         }
-        let base = li * Q4_NUM_EXPERTS;
-        scratch.remapped.clear();
-        for &e in top8_ids {
-            scratch.remapped.push(lut_all[base + e as usize]);
+        if fill_remapped {
+            let base = li * Q4_NUM_EXPERTS;
+            scratch.remapped.clear();
+            for &e in top8_ids {
+                scratch.remapped.push(lut_all[base + e as usize]);
+            }
         }
         Ok((hits, scratch.to_dma.len()))
     }
@@ -539,7 +543,8 @@ impl UnifiedSlotTable {
         lut_all: &mut [i32],
     ) -> Result<WaveSlotAssignment, String> {
         let mut scratch = BevyWaveScratch::default();
-        let (hits, misses) = self.assign_layer_wave_into(li, top8_ids, lut_all, &mut scratch)?;
+        let (hits, misses) =
+            self.assign_layer_wave_into(li, top8_ids, lut_all, true, &mut scratch)?;
         Ok((scratch.to_dma, scratch.remapped, hits, misses))
     }
 }
@@ -1597,7 +1602,7 @@ impl Qwen4GpuEngine {
             let pool = bc.unified.as_mut().unwrap();
             let assign_res =
                 pool.table
-                    .assign_layer_wave_into(li, top8_host, lut_all, &mut scratch);
+                    .assign_layer_wave_into(li, top8_host, lut_all, false, &mut scratch);
             let (hits, misses) = match assign_res {
                 Ok(v) => v,
                 Err(e) => {
@@ -1828,6 +1833,9 @@ impl Qwen4GpuEngine {
         }
         let t_sched = Instant::now();
         let top8_host = unsafe { core::slice::from_raw_parts(h_ids_ptr, c * Q4_TOP_K) };
+        let fp32_exact = bevy_uses_fp32_exact_moe_774(self.use_mxf4_moe_decode);
+        let need_lut = !fp32_exact && c >= 2;
+        let need_remapped = !need_lut;
         let (
             scratch,
             hits,
@@ -1854,18 +1862,19 @@ impl Qwen4GpuEngine {
             let lut_all =
                 unsafe { core::slice::from_raw_parts_mut(h_lut_ptr, Q4_LAYERS * Q4_NUM_EXPERTS) };
             let pool = bc.unified.as_mut().unwrap();
-            let (hits, misses) =
-                match pool
-                    .table
-                    .assign_layer_wave_into(li, top8_host, lut_all, &mut scratch)
-                {
-                    Ok(v) => v,
-                    Err(e) => {
-                        bc.scratch = scratch;
-                        return Err(e);
-                    }
-                };
-            let need_lut = !bevy_uses_fp32_exact_moe_774(self.use_mxf4_moe_decode) && c >= 2;
+            let (hits, misses) = match pool.table.assign_layer_wave_into(
+                li,
+                top8_host,
+                lut_all,
+                need_remapped,
+                &mut scratch,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    bc.scratch = scratch;
+                    return Err(e);
+                }
+            };
             let dirty = pool.table.peek_layer_lut_dirty(li, need_lut);
             (
                 scratch,
@@ -1976,23 +1985,27 @@ impl Qwen4GpuEngine {
                 return Err(err);
             }
         }
-        let ids_res = unsafe {
-            core::ptr::copy_nonoverlapping(remapped.as_ptr(), h_remapped_ptr, remapped.len());
-            check_cu(
-                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
-                    d_remapped,
-                    h_remapped_ptr.cast(),
-                    remapped.len() * 4,
-                    self.ctx.compute_stream,
-                ),
-                "HtoDAsync(unified_remapped_ids)",
-            )
+        let ids_res = if need_remapped {
+            unsafe {
+                core::ptr::copy_nonoverlapping(remapped.as_ptr(), h_remapped_ptr, remapped.len());
+                check_cu(
+                    (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                        d_remapped,
+                        h_remapped_ptr.cast(),
+                        remapped.len() * 4,
+                        self.ctx.compute_stream,
+                    ),
+                    "HtoDAsync(unified_remapped_ids)",
+                )
+            }
+        } else {
+            Ok(())
         };
         if let Some(bc) = self.bevy_cache.borrow_mut().as_mut() {
             bc.scratch = scratch;
         }
         ids_res?;
-        if lut_dirty && !bevy_uses_fp32_exact_moe_774(self.use_mxf4_moe_decode) && c >= 2 {
+        if lut_dirty && need_lut {
             unsafe {
                 check_cu(
                     (self.ctx.api.cuMemcpyHtoDAsync_v2)(
@@ -2010,7 +2023,7 @@ impl Qwen4GpuEngine {
                 }
             }
         }
-        if bevy_uses_fp32_exact_moe_774(self.use_mxf4_moe_decode) {
+        if fp32_exact {
             if has_dma {
                 unsafe {
                     check_cu(
@@ -2076,8 +2089,8 @@ impl Qwen4GpuEngine {
                 c_dnsc2,
                 pf_x,
                 pf_top8_ids,
-                d_remapped,
-                if c >= 2 { d_lut } else { 0 },
+                if need_remapped { d_remapped } else { 0 },
+                if need_lut { d_lut } else { 0 },
                 pf_top8_w,
                 pf_exp_offsets,
                 pf_exp_tok_idx,
@@ -2298,31 +2311,61 @@ impl Qwen4GpuEngine {
                 &mut a2,
             )?;
         }
-        let (mut bp, mut tw, mut ti, mut dsc2, mut so, mut sg, mut bo) = (
-            down_part_ptr,
-            top8_w_ptr,
-            remapped_ids_ptr,
-            down_sc2,
-            sh_out_ptr,
-            sh_gate_ptr,
-            branch_out_ptr,
-        );
-        let mut a3: [*mut c_void; 7] = [
-            (&mut bp as *mut CUdeviceptr).cast(),
-            (&mut tw as *mut CUdeviceptr).cast(),
-            (&mut ti as *mut CUdeviceptr).cast(),
-            (&mut dsc2 as *mut CUdeviceptr).cast(),
-            (&mut so as *mut CUdeviceptr).cast(),
-            (&mut sg as *mut CUdeviceptr).cast(),
-            (&mut bo as *mut CUdeviceptr).cast(),
-        ];
-        self.launch_pdl(
-            self.fns.vf_moe_reduce8_shared,
-            (Q4_D / 256) as u32,
-            b as u32,
-            256,
-            &mut a3,
-        )
+        if slot_lut_ptr != 0 {
+            let (mut bp, mut tw, mut ti, mut dsc2, mut so, mut sg, mut bo, mut lut) = (
+                down_part_ptr,
+                top8_w_ptr,
+                sort_ids_ptr,
+                down_sc2,
+                sh_out_ptr,
+                sh_gate_ptr,
+                branch_out_ptr,
+                slot_lut_ptr,
+            );
+            let mut a3: [*mut c_void; 8] = [
+                (&mut bp as *mut CUdeviceptr).cast(),
+                (&mut tw as *mut CUdeviceptr).cast(),
+                (&mut ti as *mut CUdeviceptr).cast(),
+                (&mut dsc2 as *mut CUdeviceptr).cast(),
+                (&mut so as *mut CUdeviceptr).cast(),
+                (&mut sg as *mut CUdeviceptr).cast(),
+                (&mut bo as *mut CUdeviceptr).cast(),
+                (&mut lut as *mut CUdeviceptr).cast(),
+            ];
+            self.launch_pdl(
+                self.fns.vf_moe_reduce8_shared_lut,
+                (Q4_D / 256) as u32,
+                b as u32,
+                256,
+                &mut a3,
+            )
+        } else {
+            let (mut bp, mut tw, mut ti, mut dsc2, mut so, mut sg, mut bo) = (
+                down_part_ptr,
+                top8_w_ptr,
+                remapped_ids_ptr,
+                down_sc2,
+                sh_out_ptr,
+                sh_gate_ptr,
+                branch_out_ptr,
+            );
+            let mut a3: [*mut c_void; 7] = [
+                (&mut bp as *mut CUdeviceptr).cast(),
+                (&mut tw as *mut CUdeviceptr).cast(),
+                (&mut ti as *mut CUdeviceptr).cast(),
+                (&mut dsc2 as *mut CUdeviceptr).cast(),
+                (&mut so as *mut CUdeviceptr).cast(),
+                (&mut sg as *mut CUdeviceptr).cast(),
+                (&mut bo as *mut CUdeviceptr).cast(),
+            ];
+            self.launch_pdl(
+                self.fns.vf_moe_reduce8_shared,
+                (Q4_D / 256) as u32,
+                b as u32,
+                256,
+                &mut a3,
+            )
+        }
     }
 }
 
@@ -2705,5 +2748,31 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn skip_remapped_fill_preserves_lut_state_1219() {
+        let mut tbl_a = UnifiedSlotTable::new(Q4_LAYERS * Q4_TOP_K);
+        let mut tbl_b = UnifiedSlotTable::new(Q4_LAYERS * Q4_TOP_K);
+        let mut lut_a = vec![-1i32; Q4_LAYERS * Q4_NUM_EXPERTS];
+        let mut lut_b = vec![-1i32; Q4_LAYERS * Q4_NUM_EXPERTS];
+        let mut sc_a = BevyWaveScratch::default();
+        let mut sc_b = BevyWaveScratch::default();
+        sc_b.remapped.push(0x7f7f_7f7f);
+        let ids: Vec<i32> = (0..16).chain(0..4).collect();
+        let res_a = tbl_a
+            .assign_layer_wave_into(3, &ids, &mut lut_a, true, &mut sc_a)
+            .expect("fill=true");
+        let res_b = tbl_b
+            .assign_layer_wave_into(3, &ids, &mut lut_b, false, &mut sc_b)
+            .expect("fill=false");
+        assert_eq!(res_a, res_b);
+        assert_eq!(sc_a.to_dma, sc_b.to_dma);
+        assert_eq!(lut_a, lut_b);
+        assert_eq!(tbl_a.slot_of, tbl_b.slot_of);
+        assert_eq!(tbl_a.owner_of, tbl_b.owner_of);
+        assert_eq!(tbl_a.layer_lut_dirty, tbl_b.layer_lut_dirty);
+        assert_eq!(sc_a.remapped.len(), ids.len());
+        assert_eq!(sc_b.remapped, vec![0x7f7f_7f7f]);
     }
 }

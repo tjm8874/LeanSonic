@@ -264,6 +264,7 @@ pub const QWEN4_KERNEL_LAUNCH_DECLS: &[KernelLaunchDecl] = &[
     KernelLaunchDecl::new("q4_vf_moe_nvfp4_up_grouped", 0, 0),
     KernelLaunchDecl::new("q4_vf_moe_nvfp4_up_mxf4_n8", 10464, 0),
     KernelLaunchDecl::new("q4_vf_moe_reduce8_shared", 0, 0),
+    KernelLaunchDecl::new("q4_vf_moe_reduce8_shared_lut", 0, 0),
     KernelLaunchDecl::new("q4_vf_ple_gate_conv_batch", 0, 0),
     KernelLaunchDecl::new("q4_vf_qsa_idx_prep", 528, 0),
     KernelLaunchDecl::new("q4_vf_qsa_idx_ring_commit", 0, 0),

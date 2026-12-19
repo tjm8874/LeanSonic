@@ -1203,14 +1203,16 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_vf_moe_flist_down_groupe
 
 // V9. Deterministic `k = 0..7` FMA MoE Branch Reducer (`0-ULP == q4_moe_{fp8,nvfp4,flist}_down_reduce`).
 // Grid: `(8, B)`, Block: `256` (`8 * 256 = 2048` cols).
-extern "C" __global__ void __launch_bounds__(256, 4) q4_vf_moe_reduce8_shared(
+template <bool USE_LUT>
+__device__ __forceinline__ void q4_vf_moe_reduce8_shared_impl(
     const float* branch_part,                // [B, 8, 2048] (PDL upstream: no __restrict__)
     const float* top8_w,                     // [B, 8]
     const int* top8_ids,                     // [B, 8] (used when `down_sc2 != nullptr`)
-    const float* __restrict__ down_sc2,      // [256] or nullptr
+    const float* __restrict__ down_sc2,      // [256 or pool_cap] or nullptr
     const float* sh_out,                     // [B, 2048]
     const float* sh_gate,                    // [B]
-    float* __restrict__ branch_out) {        // [B, 2048]
+    float* __restrict__ branch_out,          // [B, 2048]
+    const int* __restrict__ slot_lut) {      // [256] when `USE_LUT`, else nullptr
     const int t = static_cast<int>(blockIdx.y);
     const int r = static_cast<int>(blockIdx.x) * 256 + threadIdx.x;
     if (r >= kQ4D) {
@@ -1227,7 +1229,11 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_vf_moe_reduce8_shared(
     for (int k = 0; k < kQ4TopK; ++k) {
         float w_k = top8_w[t * kQ4TopK + k];
         if (down_sc2 != nullptr) {
-            w_k *= down_sc2[top8_ids[t * kQ4TopK + k]];
+            int eid = top8_ids[t * kQ4TopK + k];
+            if constexpr (USE_LUT) {
+                eid = slot_lut[eid];
+            }
+            w_k *= down_sc2[eid];
         }
         w_reg[k] = w_k;
     }
@@ -1246,6 +1252,33 @@ extern "C" __global__ void __launch_bounds__(256, 4) q4_vf_moe_reduce8_shared(
     const float out_v = fmaf(sh_g, sh_v, total);
     q4_pdl_trigger();
     branch_out[idx] = out_v;
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4) q4_vf_moe_reduce8_shared(
+    const float* branch_part,
+    const float* top8_w,
+    const int* top8_ids,
+    const float* __restrict__ down_sc2,
+    const float* sh_out,
+    const float* sh_gate,
+    float* __restrict__ branch_out) {
+    q4_vf_moe_reduce8_shared_impl<false>(
+        branch_part, top8_w, top8_ids, down_sc2, sh_out, sh_gate, branch_out, nullptr);
+}
+
+// Unified-cache variant (`#1219`): indexes `down_sc2` via `slot_lut[orig_id]` so `b >= 2`
+// grouped MXFP4 skips per-layer CPU remapping and `remapped_ids` H2D completely.
+extern "C" __global__ void __launch_bounds__(256, 4) q4_vf_moe_reduce8_shared_lut(
+    const float* branch_part,
+    const float* top8_w,
+    const int* top8_ids,
+    const float* __restrict__ down_sc2,
+    const float* sh_out,
+    const float* sh_gate,
+    float* __restrict__ branch_out,
+    const int* __restrict__ slot_lut) {
+    q4_vf_moe_reduce8_shared_impl<true>(
+        branch_part, top8_w, top8_ids, down_sc2, sh_out, sh_gate, branch_out, slot_lut);
 }
 
 // Packed `uint32_t` vocabulary allow-bitset masking (`Issue #498` / `GrammarBitset.lean`).
