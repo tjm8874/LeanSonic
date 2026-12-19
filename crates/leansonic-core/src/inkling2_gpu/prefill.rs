@@ -780,14 +780,17 @@ impl Inkling2GpuEngine {
         params: &mut [*mut c_void],
     ) -> Result<(), String> {
         if self.pdl_all {
-            return launch_pdl_3d(
-                &self.ctx,
-                stream,
-                func,
+            let opt_in_max_smem = shared_mem_bytes > 49_152;
+            let contract = crate::cuda_ffi::CudaLaunchContract::new(
                 grid,
                 block,
+                0,
                 shared_mem_bytes,
-                params,
+                opt_in_max_smem,
+                0,
+            );
+            return crate::cuda_ffi::launch_pdl_3d_with_contract(
+                &self.ctx, stream, func, contract, params,
             );
         }
         unsafe {
