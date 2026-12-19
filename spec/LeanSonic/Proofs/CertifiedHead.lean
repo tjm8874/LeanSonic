@@ -951,4 +951,102 @@ theorem qwen4_batch_cert_head_per_slot_mask_exact_897
       _ = sj := hDivJ
   exact hNe hSame
 
+-- ============================================================================
+-- 10. Issue `#1237`: Strict-Monotone Softcap Invariance (`argmax` & `Top-K`)
+-- ============================================================================
+
+/--
+  Helper: Any strictly monotone increasing map `f : Int → Int` (modeling
+  `softcap(z) = S * tanh((m * z) / S)` with `S = 20.0 > 0, m = 0.196116... > 0`)
+  preserves `lexBeats` including lowest-index tie-breaking.
+-/
+theorem strict_monotone_preserves_lexBeats
+    (f : Int → Int)
+    (hMono : ∀ a b, a < b → f a < f b)
+    (a b : ScoredToken) :
+    lexBeats { score := f a.score, id := a.id } { score := f b.score, id := b.id } =
+      lexBeats a b := by
+  have hGt : (f a.score > f b.score) ↔ (a.score > b.score) := by
+    constructor
+    · intro h
+      by_cases hlt : b.score < a.score
+      · exact hlt
+      · by_cases heq : a.score = b.score
+        · rw [heq] at h; omega
+        · have hlt' : a.score < b.score := by omega
+          have hf := hMono a.score b.score hlt'
+          omega
+    · intro h
+      exact hMono b.score a.score h
+  have hEq : (f a.score = f b.score) ↔ (a.score = b.score) := by
+    constructor
+    · intro h
+      by_cases hlt : a.score < b.score
+      · have hf := hMono a.score b.score hlt; omega
+      · by_cases hgt : b.score < a.score
+        · have hf := hMono b.score a.score hgt; omega
+        · omega
+    · intro h
+      rw [h]
+  have hBeq : (f a.score == f b.score) = (a.score == b.score) :=
+    Bool.eq_iff_iff.mpr (by simpa [beq_iff_eq] using hEq)
+  unfold lexBeats
+  simp [hGt, hBeq]
+
+/--
+  Theorem 10A (`strict_monotone_preserves_lex_argmax`, Issue `#1237`):
+  Applying any strictly monotone increasing transformation `f` to every row's raw logit
+  preserves the exact winning token ID selected by `foldBest` (including lowest-index ties).
+-/
+theorem strict_monotone_preserves_lex_argmax
+    (f : Int → Int)
+    (hMono : ∀ a b, a < b → f a < f b)
+    (evalRow : Nat → ScoredToken)
+    (init : ScoredToken)
+    (vs : List Nat) :
+    let liftTok : ScoredToken → ScoredToken := fun t => { score := f t.score, id := t.id }
+    let evalF : Nat → ScoredToken := fun v => liftTok (evalRow v)
+    (foldBest evalF (liftTok init) vs).id = (foldBest evalRow init vs).id := by
+  induction vs generalizing init with
+  | nil => rfl
+  | cons v rest ih =>
+    simp only [foldBest]
+    have hPick :
+        pickBest { score := f init.score, id := init.id }
+          { score := f (evalRow v).score, id := (evalRow v).id } =
+        { score := f (pickBest init (evalRow v)).score, id := (pickBest init (evalRow v)).id } := by
+      unfold pickBest
+      rw [strict_monotone_preserves_lexBeats f hMono (evalRow v) init]
+      cases lexBeats (evalRow v) init <;> rfl
+    dsimp only at ih ⊢
+    rw [hPick]
+    exact ih (pickBest init (evalRow v))
+
+/--
+  Theorem 10B (`strict_monotone_preserves_topK`, Issue `#1237`):
+  Applying any strictly monotone increasing transformation `f` to every row's raw logit
+  preserves exact `countLexBeating` and exact Top-`k` membership (`inTrueTopK`) for all `k`.
+-/
+theorem strict_monotone_preserves_topK
+    (f : Int → Int)
+    (hMono : ∀ a b, a < b → f a < f b)
+    (evalRow : Nat → ScoredToken)
+    (fullVocab : List Nat)
+    (k v : Nat) :
+    let evalF : Nat → ScoredToken := fun u => { score := f (evalRow u).score, id := (evalRow u).id }
+    countLexBeating evalF (evalF v) fullVocab = countLexBeating evalRow (evalRow v) fullVocab ∧
+    (inTrueTopK evalF fullVocab k v ↔ inTrueTopK evalRow fullVocab k v) := by
+  have hCnt :
+      ∀ (ws : List Nat),
+        countLexBeating (fun u => { score := f (evalRow u).score, id := (evalRow u).id })
+          { score := f (evalRow v).score, id := (evalRow v).id } ws =
+        countLexBeating evalRow (evalRow v) ws := by
+    intro ws
+    induction ws with
+    | nil => rfl
+    | cons u us ih =>
+      simp only [countLexBeating, strict_monotone_preserves_lexBeats f hMono (evalRow u) (evalRow v), ih]
+  have hAll := hCnt fullVocab
+  exact ⟨hAll, by unfold inTrueTopK; dsimp only; rw [hAll]⟩
+
 end LeanSonic.Proofs.CertifiedHead
