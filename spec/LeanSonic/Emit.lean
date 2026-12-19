@@ -397,6 +397,7 @@ def emitRustSpec : String :=
     , "pub const FLIST_MAX_SAMPLES_SSOT: usize = " ++ toString LeanSonic.Proofs.Dflash2FlistGrammarSsot1153.flistMaxSamples1153 ++ ";"
     , "pub const FLIST_DAMP_RATIO_PCT_SSOT: usize = " ++ toString LeanSonic.Proofs.Dflash2FlistGrammarSsot1153.flistDampRatioPct1153 ++ ";"
     , "pub const GRAMMAR_MAX_JSON_SCHEMA_REF_DEPTH_SSOT: usize = " ++ toString LeanSonic.Proofs.Dflash2FlistGrammarSsot1153.grammarMaxJsonSchemaRefDepth1153 ++ ";"
+    , "pub const GRAMMAR_MAX_JSON_SCHEMA_DEPTH_SSOT: usize = " ++ toString LeanSonic.Proofs.Dflash2FlistGrammarSsot1153.grammarMaxJsonSchemaDepth1238 ++ ";"
     , "pub const GRAMMAR_SECOND_BYTE_INDEX_MIN_BUCKET_SSOT: usize = " ++ toString LeanSonic.Proofs.Dflash2FlistGrammarSsot1153.grammarSecondByteIndexMinBucket1153 ++ ";"
     , ""
     , "// Issue #1146: REAP Binary Direct-Slice Expert Pruning & Opt-In Dynamic Routing Cutoff"

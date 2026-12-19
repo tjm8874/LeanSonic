@@ -2433,6 +2433,10 @@ pub fn quantize_qwen38_bf16_to_flist(
     if !flist_nonzero_len_1153_ir(bf16_map.len() as u64) {
         return Err(format!("empty weight_map in {}", bf16_index_path.display()));
     }
+    for sname in bf16_map.values() {
+        crate::safetensors::validate_relative_shard_name(bf16_dir, sname)
+            .map_err(|e| format!("invalid shard in {}: {e}", bf16_index_path.display()))?;
+    }
 
     // Auto-detect model dimensions from `bf16_dir/config.json` (supports both
     // Qwen3.8-Flash-Next [48, 512, 2560, 640] and Qwen4-35B-A3B [40, 256, 2048, 512]).
@@ -2479,8 +2483,10 @@ pub fn quantize_qwen38_bf16_to_flist(
                 continue;
             };
             if !shard_cache.contains_key(fname) {
-                let st = MappedSafeTensors::open(bf16_dir.join(fname))
+                let spath = crate::safetensors::validate_relative_shard_name(bf16_dir, fname)
                     .map_err(|e| format!("open {fname}: {e}"))?;
+                let st =
+                    MappedSafeTensors::open(spath).map_err(|e| format!("open {fname}: {e}"))?;
                 shard_cache.insert(fname.clone(), st);
             }
             if let Some(gv) = shard_cache.get(fname).and_then(|s| s.get(&gate_key)) {
@@ -2622,9 +2628,10 @@ pub fn quantize_qwen38_bf16_to_flist(
         // Open gate_up_proj once if calibration is active so w2 can project SwiGLU activations.
         let w13_key = format!("model.language_model.layers.{il}.mlp.experts.gate_up_proj");
         let w13_calib_st: Option<MappedSafeTensors> = if calib_data.is_some() {
-            bf16_map
-                .get(&w13_key)
-                .and_then(|f| MappedSafeTensors::open(bf16_dir.join(f)).ok())
+            bf16_map.get(&w13_key).and_then(|f| {
+                let spath = crate::safetensors::validate_relative_shard_name(bf16_dir, f).ok()?;
+                MappedSafeTensors::open(spath).ok()
+            })
         } else {
             None
         };
@@ -2642,8 +2649,9 @@ pub fn quantize_qwen38_bf16_to_flist(
             let fname = bf16_map
                 .get(&src_key)
                 .ok_or_else(|| format!("missing {src_key} in BF16 index"))?;
-            let st = MappedSafeTensors::open(bf16_dir.join(fname))
+            let spath = crate::safetensors::validate_relative_shard_name(bf16_dir, fname)
                 .map_err(|e| format!("open {fname}: {e}"))?;
+            let st = MappedSafeTensors::open(spath).map_err(|e| format!("open {fname}: {e}"))?;
             let tv = st
                 .get(&src_key)
                 .ok_or_else(|| format!("missing {src_key} in {fname}"))?;

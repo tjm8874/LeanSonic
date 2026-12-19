@@ -330,6 +330,7 @@ pub const FLIST_QWEN4_16GB_MAX_MOE_BYTES_SSOT: usize = 12509092249;
 pub const FLIST_MAX_SAMPLES_SSOT: usize = 128;
 pub const FLIST_DAMP_RATIO_PCT_SSOT: usize = 10;
 pub const GRAMMAR_MAX_JSON_SCHEMA_REF_DEPTH_SSOT: usize = 32;
+pub const GRAMMAR_MAX_JSON_SCHEMA_DEPTH_SSOT: usize = 64;
 pub const GRAMMAR_SECOND_BYTE_INDEX_MIN_BUCKET_SSOT: usize = 2048;
 
 // Issue #1146: REAP Binary Direct-Slice Expert Pruning & Opt-In Dynamic Routing Cutoff

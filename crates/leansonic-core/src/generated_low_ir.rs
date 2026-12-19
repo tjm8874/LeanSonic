@@ -3889,6 +3889,22 @@ pub const fn grammar_byte_is_printable_1153_ir(b: u64) -> bool {
     ((32u64) <= (b))
 }
 
+/// Lean SSOT #1238 (grammar): true iff JSON Schema recursion depth exceeds 64.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn grammar_schema_depth_exceeded_1238_ir(depth: u64) -> bool {
+    ((64u64) < (depth))
+}
+
+/// Lean SSOT #1238 (safetensors): true iff shard name is non-empty, has no NUL/backslash, and every path component is Normal.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn shard_name_is_safe_1238_ir(non_empty: bool, no_nul: bool, no_backslash: bool, all_normal: bool) -> bool {
+    ((non_empty && no_nul) && (no_backslash && all_normal))
+}
+
 /// Lean SSOT #1146: validate REAP binary direct-slice expert pruning plan (0 < top_k <= kept_experts <= num_experts && stride_bytes > 0).
 #[inline]
 #[rustfmt::skip]

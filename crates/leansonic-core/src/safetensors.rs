@@ -408,6 +408,42 @@ pub(crate) struct MappedTensorRange {
     bytes: std::ops::Range<usize>,
 }
 
+/// Validates that a `model.safetensors.index.json` shard filename stays strictly inside `dir`
+/// (`#1238`, Lean SSOT `shard_name_is_safe_1238_ir`): rejects empty strings, NUL bytes,
+/// backslashes, absolute paths, drive prefixes, `.`, and `..`.
+pub(crate) fn validate_relative_shard_name(
+    dir: &Path,
+    shard_name: &str,
+) -> io::Result<std::path::PathBuf> {
+    let non_empty = !shard_name.is_empty();
+    let no_nul = !shard_name.as_bytes().contains(&0);
+    let no_backslash = !shard_name.contains('\\');
+    let mut saw_component = false;
+    let mut all_normal = true;
+    for comp in Path::new(shard_name).components() {
+        match comp {
+            std::path::Component::Normal(_) => saw_component = true,
+            _ => {
+                all_normal = false;
+                break;
+            }
+        }
+    }
+    all_normal &= saw_component;
+    if !crate::generated_low_ir::shard_name_is_safe_1238_ir(
+        non_empty,
+        no_nul,
+        no_backslash,
+        all_normal,
+    ) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unsafe safetensors shard path rejected: {shard_name:?}"),
+        ));
+    }
+    Ok(dir.join(shard_name))
+}
+
 impl ShardedSafeTensors {
     pub(crate) fn tensor_range(&self, name: &str) -> Option<MappedTensorRange> {
         let &shard = self.weight_map.get(name)?;
@@ -456,7 +492,7 @@ impl ShardedSafeTensors {
             let mut shards = Vec::with_capacity(shard_names.len());
             let mut shard_paths = Vec::with_capacity(shard_names.len());
             for (idx, sname) in shard_names.into_iter().enumerate() {
-                let spath = dir.join(&sname);
+                let spath = validate_relative_shard_name(dir, &sname)?;
                 shards.push(MappedSafeTensors::open(&spath)?);
                 shard_paths.push(spath);
                 name_to_idx.insert(sname, idx);
@@ -588,7 +624,7 @@ pub fn resolve_tensor_locations_from_dir(
                         format!("tensor `{k}` missing from index in {}", dir.display()),
                     )
                 })?;
-                dir.join(fname)
+                validate_relative_shard_name(dir, fname)?
             }
             SafetensorsDirLayout::SingleFile(p) => p.clone(),
         };
@@ -625,7 +661,7 @@ pub fn read_small_tensor_from_dir(dir: &Path, key: &str) -> io::Result<Option<Sm
             let Some(fname) = map.get(key) else {
                 return Ok(None);
             };
-            dir.join(fname)
+            validate_relative_shard_name(dir, fname)?
         }
         SafetensorsDirLayout::SingleFile(p) => p.clone(),
     };
@@ -1069,5 +1105,50 @@ mod tests {
         }
         // Small sub-page VRAM tensor [4096, 6000) adjacent to host_spilled -> empty (no eviction)
         assert!(coalesce_and_inward_align(&[(4096, 6000)], 4096).is_empty());
+    }
+
+    #[test]
+    fn red_green_1238_weight_map_rejects_path_traversal() {
+        let dir = std::env::temp_dir().join(format!("ls_1238_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        for bad in [
+            "../escape.safetensors",
+            "/etc/passwd",
+            "sub/../up.safetensors",
+            "./ok.safetensors",
+            "sub\\win.safetensors",
+            "",
+            "a\0b.safetensors",
+            "/",
+            "..",
+        ] {
+            let err = validate_relative_shard_name(&dir, bad).expect_err(bad);
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "bad={bad:?}");
+            let idx = format!(
+                r#"{{"weight_map":{{"w":{}}}}}"#,
+                format_args!("\"{}\"", bad.replace('\\', "\\\\").replace('\0', "\\u0000"))
+            );
+            std::fs::write(dir.join("model.safetensors.index.json"), idx).expect("write idx");
+            if !bad.contains('\0') {
+                let open_err = ShardedSafeTensors::open_dir(&dir)
+                    .err()
+                    .expect("open_dir reject");
+                assert_eq!(
+                    open_err.kind(),
+                    io::ErrorKind::InvalidData,
+                    "open_dir bad={bad:?}"
+                );
+            }
+        }
+        assert_eq!(
+            validate_relative_shard_name(&dir, "model-00001-of-00005.safetensors").expect("ok"),
+            dir.join("model-00001-of-00005.safetensors")
+        );
+        assert_eq!(
+            validate_relative_shard_name(&dir, "sub/shard.safetensors").expect("nested ok"),
+            dir.join("sub/shard.safetensors")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
