@@ -43,6 +43,8 @@ import LeanSonic.Proofs.Qwen4MtpSsot1116
 import LeanSonic.Proofs.Qwen38Ssot1117
 import LeanSonic.Proofs.BytecodeSsot1198
 import LeanSonic.Proofs.Inkling2GpuSsot1208
+import LeanSonic.Proofs.MuseGlimmer
+import LeanSonic.Proofs.MuseGlimmerSsot1236
 
 open LeanSonic
 open LeanSonic.Proofs
@@ -581,6 +583,59 @@ def emitRustSpec : String :=
     , "pub const INK2_BASE_MS_TENTHS_SSOT: u32 = " ++ toString LeanSonic.Proofs.Inkling2GpuSsot1208.ink2BaseMsTenths1208 ++ ";"
     , "pub const INK2_ROW_MS_TENTHS_SSOT: u32 = " ++ toString LeanSonic.Proofs.Inkling2GpuSsot1208.ink2RowMsTenths1208 ++ ";"
     , "pub const INK2_EMA_BPS_SSOT: u32 = " ++ toString LeanSonic.Proofs.Inkling2GpuSsot1208.ink2EmaBps1208 ++ ";"
+    , ""
+    , "/// SSOT `Muse-Glimmer-1.5-30B-NVFP4`, DFlash-2, cuBLASLt NVFP4 & Serving constants (`#1236`)."
+    , "pub const MG_D_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmer.mgHiddenSize ++ ";"
+    , "pub const MG_INTER_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmer.mgInterSize ++ ";"
+    , "pub const MG_LAYERS_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmer.mgNumLayers ++ ";"
+    , "pub const MG_HEADS_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmer.mgNumHeads ++ ";"
+    , "pub const MG_KV_HEADS_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmer.mgNumKvHeads ++ ";"
+    , "pub const MG_HEAD_DIM_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmer.mgHeadDim ++ ";"
+    , "pub const MG_VOCAB_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmer.mgVocabSize ++ ";"
+    , "pub const MG_SWA_WINDOW_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmer.mgSwaWindow ++ ";"
+    , "pub const MG_SWA_RING_CAP_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmer.mgSwaRingCap ++ ";"
+    , "pub const MG_FULL_LAYERS_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerSsot1236.mgFullLayers1236 ++ ";"
+    , "pub const MG_SWA_LAYERS_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerSsot1236.mgSwaLayers1236 ++ ";"
+    , "pub const MG_MAX_CHUNK_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmer.mgMaxBatchRows ++ ";"
+    , "pub const MG_EPS_NORM_SSOT: f32 = 1.0e-5;"
+    , "pub const MG_EPS_POST_NORM_SSOT: f32 = 1.0e-8;"
+    , "pub const MG_MAX_SPLITKV_SPLITS_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerSsot1236.mgMaxSplitKvSplits1236 ++ ";"
+    , "pub const MG_MIN_SPLITKV_SPLITS_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerSsot1236.mgMinSplitKvSplits1236 ++ ";"
+    , "pub const MG_MAX_SLOTS_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerSsot1236.mgMaxSlots1236 ++ ";"
+    , "pub const MG_RESERVE_TAIL_TOKENS_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerSsot1236.mgReserveTailTokens1236 ++ ";"
+    , "pub const MG_DF2_LAYERS_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmer.mgDf2Layers ++ ";"
+    , "pub const MG_DF2_HEADS_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmer.mgNumHeads ++ ";"
+    , "pub const MG_DF2_KV_HEADS_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmer.mgDf2KvHeads ++ ";"
+    , "pub const MG_DF2_HEAD_DIM_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmer.mgHeadDim ++ ";"
+    , "pub const MG_DF2_BLOCK_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmer.mgDf2BlockSize ++ ";"
+    , "pub const MG_DF2_N_DRAFT_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerSsot1236.mgDf2NDraft1236 ++ ";"
+    , "pub const MG_DF2_MASK_TOK_SSOT: u32 = " ++ toString LeanSonic.Proofs.MuseGlimmerSsot1236.mgDf2MaskTok1236 ++ ";"
+    , "pub const MG_DF2_SWA_RING_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmer.mgSwaRingCap ++ ";"
+    , "pub const MG_DF2_DYN_DIM_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerSsot1236.mgDf2DynDim1236 ++ ";"
+    , "pub const MG_DF2_RANK_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmer.mgDf2SelectorRank ++ ";"
+    , "pub const MG_DF2_CHUNKS_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerSsot1236.mgDf2Chunks1236 ++ ";"
+    , "pub const MG_DF2_TARGET_LAYERS_SSOT: [usize; " ++ toString LeanSonic.Proofs.MuseGlimmer.mgDf2Layers ++ "] = [" ++ String.intercalate ", " (LeanSonic.Proofs.MuseGlimmer.mgDf2TargetLayers.map toString) ++ "];"
+    , "pub const MG_TOK_BOS_SSOT: u32 = " ++ toString LeanSonic.Proofs.MuseGlimmerSsot1236.mgTokBos1236 ++ ";"
+    , "pub const MG_TOK_EOS_SSOT: u32 = " ++ toString LeanSonic.Proofs.MuseGlimmerSsot1236.mgTokEos1236 ++ ";"
+    , "pub const MG_TOK_EOM_SSOT: u32 = " ++ toString LeanSonic.Proofs.MuseGlimmerSsot1236.mgTokEom1236 ++ ";"
+    , "pub const MG_TOK_EOT_SSOT: u32 = " ++ toString LeanSonic.Proofs.MuseGlimmerSsot1236.mgTokEot1236 ++ ";"
+    , "pub const MG_TOK_START_SSOT: u32 = " ++ toString LeanSonic.Proofs.MuseGlimmerSsot1236.mgTokStart1236 ++ ";"
+    , "pub const MG_TOK_MESSAGE_SSOT: u32 = " ++ toString LeanSonic.Proofs.MuseGlimmerSsot1236.mgTokMessage1236 ++ ";"
+    , "pub const MG_STOP_TOKENS_SSOT: [u32; 2] = [MG_TOK_EOS_SSOT, MG_TOK_EOT_SSOT];"
+    , "pub const CUBLAS_STATUS_SUCCESS_SSOT: i32 = " ++ toString LeanSonic.Proofs.MuseGlimmerSsot1236.mgCublasStatusSuccess1236 ++ ";"
+    , "pub const CUBLAS_OP_N_SSOT: i32 = " ++ toString LeanSonic.Proofs.MuseGlimmerSsot1236.mgCublasOpN1236 ++ ";"
+    , "pub const CUBLAS_OP_T_SSOT: i32 = " ++ toString LeanSonic.Proofs.MuseGlimmerSsot1236.mgCublasOpT1236 ++ ";"
+    , "pub const CUBLAS_COMPUTE_32F_SSOT: i32 = " ++ toString LeanSonic.Proofs.MuseGlimmerSsot1236.mgCublasCompute32F1236 ++ ";"
+    , "pub const CUDA_R_32F_SSOT: i32 = " ++ toString LeanSonic.Proofs.MuseGlimmerSsot1236.mgCudaR32F1236 ++ ";"
+    , "pub const CUDA_R_4F_E2M1_SSOT: i32 = " ++ toString LeanSonic.Proofs.MuseGlimmerSsot1236.mgCudaR4FE2M1_1236 ++ ";"
+    , "pub const CUBLASLT_MATMUL_DESC_TRANSA_SSOT: i32 = " ++ toString LeanSonic.Proofs.MuseGlimmerSsot1236.mgCublasLtDescTransA1236 ++ ";"
+    , "pub const CUBLASLT_MATMUL_DESC_TRANSB_SSOT: i32 = " ++ toString LeanSonic.Proofs.MuseGlimmerSsot1236.mgCublasLtDescTransB1236 ++ ";"
+    , "pub const CUBLASLT_MATMUL_DESC_A_SCALE_POINTER_SSOT: i32 = " ++ toString LeanSonic.Proofs.MuseGlimmerSsot1236.mgCublasLtDescAScalePtr1236 ++ ";"
+    , "pub const CUBLASLT_MATMUL_DESC_B_SCALE_POINTER_SSOT: i32 = " ++ toString LeanSonic.Proofs.MuseGlimmerSsot1236.mgCublasLtDescBScalePtr1236 ++ ";"
+    , "pub const CUBLASLT_MATMUL_DESC_A_SCALE_MODE_SSOT: i32 = " ++ toString LeanSonic.Proofs.MuseGlimmerSsot1236.mgCublasLtDescAScaleMode1236 ++ ";"
+    , "pub const CUBLASLT_MATMUL_DESC_B_SCALE_MODE_SSOT: i32 = " ++ toString LeanSonic.Proofs.MuseGlimmerSsot1236.mgCublasLtDescBScaleMode1236 ++ ";"
+    , "pub const CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES_SSOT: i32 = " ++ toString LeanSonic.Proofs.MuseGlimmerSsot1236.mgCublasLtPrefMaxWsBytes1236 ++ ";"
+    , "pub const CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3_SSOT: i32 = " ++ toString LeanSonic.Proofs.MuseGlimmerSsot1236.mgCublasLtScaleVec16Ue4m3_1236 ++ ";"
     , ""
     , "/// SSOT CUDA 13.0 Driver API ABI, stack floor, DeviceArena & staging constants (`#1170`)."
     , "pub const CUDA_SUCCESS_SSOT: i32 = " ++ toString LeanSonic.Proofs.VramAdmission.CudaFfiSsot1170.cudaSuccessSsot1170 ++ ";"
@@ -1741,6 +1796,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.BytecodeSsot1198.bytecodeSsot1198Fns ++
         LeanSonic.Proofs.CrossSkuPortability.qsaClusterWidth1209Fns ++
         LeanSonic.Proofs.Inkling2GpuSsot1208.inkling2GpuSsot1208Fns ++
+        LeanSonic.Proofs.MuseGlimmerSsot1236.museGlimmerSsot1236Fns ++
         LeanSonic.Proofs.servingSpecTail1210Fns))
   IO.FS.writeFile perfLawsJsonPath LeanSonic.Core.PerfBound.emitPerfLawsSsotJson
   IO.println s!"[leansonic-gen] Verified proofs OK -> emitted {rsPath}, {cuhPath}, {cfgRsPath}, {cfgMdPath}, {featRsPath}, {skuRsPath}, {niRsPath}, {archMdPath}, {emitKernelPath}, {lowIrRsPath}, and {perfLawsJsonPath}"

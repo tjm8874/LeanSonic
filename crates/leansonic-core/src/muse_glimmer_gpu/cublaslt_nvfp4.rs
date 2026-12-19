@@ -11,23 +11,34 @@ use std::collections::HashMap;
 use std::ffi::CString;
 
 use crate::cuda_ffi::{CUdeviceptr, CUstream};
+use crate::generated_low_ir::{
+    mg_cublas_algo_valid_1236_ir, mg_cublas_ok_1236_ir, mg_swizzle_buf_bytes_1236_ir,
+    mg_swizzle_offset_1236_ir,
+};
+use crate::generated_spec::{
+    CUBLASLT_MATMUL_DESC_A_SCALE_MODE_SSOT, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER_SSOT,
+    CUBLASLT_MATMUL_DESC_B_SCALE_MODE_SSOT, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER_SSOT,
+    CUBLASLT_MATMUL_DESC_TRANSA_SSOT, CUBLASLT_MATMUL_DESC_TRANSB_SSOT,
+    CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3_SSOT, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES_SSOT,
+    CUBLAS_COMPUTE_32F_SSOT, CUBLAS_OP_N_SSOT, CUBLAS_OP_T_SSOT, CUDA_R_32F_SSOT,
+    CUDA_R_4F_E2M1_SSOT,
+};
 
-const CUBLAS_STATUS_SUCCESS: i32 = 0;
-const CUBLAS_OP_N: i32 = 0;
-const CUBLAS_OP_T: i32 = 1;
-const CUBLAS_COMPUTE_32F: i32 = 68;
+const CUBLAS_OP_N: i32 = CUBLAS_OP_N_SSOT;
+const CUBLAS_OP_T: i32 = CUBLAS_OP_T_SSOT;
+const CUBLAS_COMPUTE_32F: i32 = CUBLAS_COMPUTE_32F_SSOT;
 
-const CUDA_R_32F: i32 = 0;
-const CUDA_R_4F_E2M1: i32 = 33;
+const CUDA_R_32F: i32 = CUDA_R_32F_SSOT;
+const CUDA_R_4F_E2M1: i32 = CUDA_R_4F_E2M1_SSOT;
 
-const CUBLASLT_MATMUL_DESC_TRANSA: i32 = 3;
-const CUBLASLT_MATMUL_DESC_TRANSB: i32 = 4;
-const CUBLASLT_MATMUL_DESC_A_SCALE_POINTER: i32 = 17;
-const CUBLASLT_MATMUL_DESC_B_SCALE_POINTER: i32 = 18;
-const CUBLASLT_MATMUL_DESC_A_SCALE_MODE: i32 = 31;
-const CUBLASLT_MATMUL_DESC_B_SCALE_MODE: i32 = 32;
-const CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES: i32 = 1;
-const CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3: i32 = 1;
+const CUBLASLT_MATMUL_DESC_TRANSA: i32 = CUBLASLT_MATMUL_DESC_TRANSA_SSOT;
+const CUBLASLT_MATMUL_DESC_TRANSB: i32 = CUBLASLT_MATMUL_DESC_TRANSB_SSOT;
+const CUBLASLT_MATMUL_DESC_A_SCALE_POINTER: i32 = CUBLASLT_MATMUL_DESC_A_SCALE_POINTER_SSOT;
+const CUBLASLT_MATMUL_DESC_B_SCALE_POINTER: i32 = CUBLASLT_MATMUL_DESC_B_SCALE_POINTER_SSOT;
+const CUBLASLT_MATMUL_DESC_A_SCALE_MODE: i32 = CUBLASLT_MATMUL_DESC_A_SCALE_MODE_SSOT;
+const CUBLASLT_MATMUL_DESC_B_SCALE_MODE: i32 = CUBLASLT_MATMUL_DESC_B_SCALE_MODE_SSOT;
+const CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES: i32 = CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES_SSOT;
+const CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3: i32 = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3_SSOT;
 
 type CublasLtHandle = *mut c_void;
 type CublasLtMatmulDesc = *mut c_void;
@@ -193,42 +204,44 @@ impl CublasLtNvfp4 {
             let matmul: FnMatmul = load_sym(lib, "cublasLtMatmul").ok()?;
 
             let mut handle: CublasLtHandle = core::ptr::null_mut();
-            if lt_create(&mut handle) != CUBLAS_STATUS_SUCCESS {
+            if !mg_cublas_ok_1236_ir(lt_create(&mut handle) as u64) {
                 return None;
             }
 
             let mut op_desc: CublasLtMatmulDesc = core::ptr::null_mut();
-            if desc_create(&mut op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS {
+            if !mg_cublas_ok_1236_ir(
+                desc_create(&mut op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) as u64
+            ) {
                 let _ = lt_destroy(handle);
                 return None;
             }
             let op_t = CUBLAS_OP_T;
             let op_n = CUBLAS_OP_N;
             let sc_mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
-            let ok = desc_set_attr(
+            let ok = mg_cublas_ok_1236_ir(desc_set_attr(
                 op_desc,
                 CUBLASLT_MATMUL_DESC_TRANSA,
                 (&op_t as *const i32).cast(),
                 core::mem::size_of::<i32>(),
-            ) == CUBLAS_STATUS_SUCCESS
-                && desc_set_attr(
+            ) as u64)
+                && mg_cublas_ok_1236_ir(desc_set_attr(
                     op_desc,
                     CUBLASLT_MATMUL_DESC_TRANSB,
                     (&op_n as *const i32).cast(),
                     core::mem::size_of::<i32>(),
-                ) == CUBLAS_STATUS_SUCCESS
-                && desc_set_attr(
+                ) as u64)
+                && mg_cublas_ok_1236_ir(desc_set_attr(
                     op_desc,
                     CUBLASLT_MATMUL_DESC_A_SCALE_MODE,
                     (&sc_mode as *const i32).cast(),
                     core::mem::size_of::<i32>(),
-                ) == CUBLAS_STATUS_SUCCESS
-                && desc_set_attr(
+                ) as u64)
+                && mg_cublas_ok_1236_ir(desc_set_attr(
                     op_desc,
                     CUBLASLT_MATMUL_DESC_B_SCALE_MODE,
                     (&sc_mode as *const i32).cast(),
                     core::mem::size_of::<i32>(),
-                ) == CUBLAS_STATUS_SUCCESS;
+                ) as u64);
             if !ok {
                 let _ = desc_destroy(op_desc);
                 let _ = lt_destroy(handle);
@@ -236,17 +249,17 @@ impl CublasLtNvfp4 {
             }
 
             let mut pref: CublasLtMatmulPreference = core::ptr::null_mut();
-            if pref_create(&mut pref) != CUBLAS_STATUS_SUCCESS {
+            if !mg_cublas_ok_1236_ir(pref_create(&mut pref) as u64) {
                 let _ = desc_destroy(op_desc);
                 let _ = lt_destroy(handle);
                 return None;
             }
-            if pref_set_attr(
+            if !mg_cublas_ok_1236_ir(pref_set_attr(
                 pref,
                 CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
                 (&ws_bytes as *const usize).cast(),
                 core::mem::size_of::<usize>(),
-            ) != CUBLAS_STATUS_SUCCESS
+            ) as u64)
             {
                 let _ = pref_destroy(pref);
                 let _ = desc_destroy(op_desc);
@@ -301,9 +314,9 @@ impl CublasLtNvfp4 {
                     (self.layout_create)(&mut b_desc, CUDA_R_4F_E2M1, k as u64, n as u64, k as i64);
                 let st_c =
                     (self.layout_create)(&mut cd_desc, CUDA_R_32F, m as u64, n as u64, m as i64);
-                if st_a != CUBLAS_STATUS_SUCCESS
-                    || st_b != CUBLAS_STATUS_SUCCESS
-                    || st_c != CUBLAS_STATUS_SUCCESS
+                if !mg_cublas_ok_1236_ir(st_a as u64)
+                    || !mg_cublas_ok_1236_ir(st_b as u64)
+                    || !mg_cublas_ok_1236_ir(st_c as u64)
                 {
                     if !a_desc.is_null() {
                         let _ = (self.layout_destroy)(a_desc);
@@ -349,7 +362,7 @@ impl CublasLtNvfp4 {
                     res.as_mut_ptr(),
                     &mut returned,
                 );
-                if st != CUBLAS_STATUS_SUCCESS || returned == 0 {
+                if !mg_cublas_ok_1236_ir(st as u64) || returned == 0 {
                     let _ = (self.layout_destroy)(a_desc);
                     let _ = (self.layout_destroy)(b_desc);
                     let _ = (self.layout_destroy)(cd_desc);
@@ -359,7 +372,13 @@ impl CublasLtNvfp4 {
                 }
                 let chosen = res[..returned as usize]
                     .iter()
-                    .find(|r| r.state == CUBLAS_STATUS_SUCCESS && r.workspace_size <= self.ws_bytes)
+                    .find(|r| {
+                        mg_cublas_algo_valid_1236_ir(
+                            r.state as u64,
+                            r.workspace_size as u64,
+                            self.ws_bytes as u64,
+                        )
+                    })
                     .ok_or_else(|| format!("no valid cublasLt NVFP4 algo for M={m} N={n} K={k}"))?;
                 e.insert(CachedShapePlan {
                     a_desc,
@@ -386,7 +405,7 @@ impl CublasLtNvfp4 {
                 (&sb_ptr as *const *const c_void).cast(),
                 core::mem::size_of::<*const c_void>(),
             );
-            if st1 != CUBLAS_STATUS_SUCCESS || st2 != CUBLAS_STATUS_SUCCESS {
+            if !mg_cublas_ok_1236_ir(st1 as u64) || !mg_cublas_ok_1236_ir(st2 as u64) {
                 return Err(format!("cublasLt scale pointer set failed ({st1}, {st2})"));
             }
             let beta = 0.0f32;
@@ -408,7 +427,7 @@ impl CublasLtNvfp4 {
                 self.ws_bytes,
                 stream,
             );
-            if st != CUBLAS_STATUS_SUCCESS {
+            if !mg_cublas_ok_1236_ir(st as u64) {
                 return Err(format!(
                     "cublasLtMatmul failed (st={st}) for M={m} N={n} K={k}"
                 ));
@@ -436,20 +455,13 @@ impl Drop for CublasLtNvfp4 {
 /// Swizzles a row-major `[rows, k_blocks]` UE4M3 NVFP4 scale matrix into the
 /// Blackwell `cuBLASLt` `VEC16_UE4M3` 128x4 tiled layout.
 pub fn swizzle_nvfp4_scales_host(src: &[u8], rows: usize, k_blocks: usize) -> Vec<u8> {
-    let rows_pad = rows.div_ceil(128) * 128;
     let num_k4 = k_blocks.div_ceil(4);
-    let mut dst = vec![0u8; rows_pad * num_k4 * 4];
+    let buf_bytes = mg_swizzle_buf_bytes_1236_ir(rows as u64, k_blocks as u64) as usize;
+    let mut dst = vec![0u8; buf_bytes];
     for r in 0..rows {
-        let rt = r / 128;
-        let r_in = r % 128;
-        let r32 = r_in % 32;
-        let r4 = r_in / 32;
         let row_src = &src[r * k_blocks..(r + 1) * k_blocks];
-        let tile_row_base = rt * num_k4;
         for (kb, &val) in row_src.iter().enumerate() {
-            let ct = kb / 4;
-            let c4 = kb % 4;
-            let off = (tile_row_base + ct) * 512 + r32 * 16 + r4 * 4 + c4;
+            let off = mg_swizzle_offset_1236_ir(r as u64, kb as u64, num_k4 as u64) as usize;
             dst[off] = val;
         }
     }

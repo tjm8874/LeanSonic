@@ -1,0 +1,584 @@
+/-
+  LeanSonic — Muse-Glimmer-1.5 GPU, DFlash-2, cuBLASLt NVFP4 & Serving SSOT (`#1236`)
+  ====================================================================================
+  Single-location Lean 4 SSOT constants, `LowRustIR` runtime guards, and constructive
+  bounds/safety/equivalence proofs (`0 sorry`, `0 native_decide`, `0` custom axioms) for:
+    - `crates/leansonic-core/src/muse_glimmer_gpu/mod.rs`
+    - `crates/leansonic-core/src/muse_glimmer_gpu/dflash2.rs`
+    - `crates/leansonic-core/src/muse_glimmer_gpu/cublaslt_nvfp4.rs`
+    - `crates/leansonic-cli/src/serve_muse_glimmer.rs`
+  Re-uses architectural constants directly from `LeanSonic.Proofs.MuseGlimmer` (Rule 7).
+-/
+
+import LeanSonic.Core.HardwareAxioms
+import LeanSonic.Core.LowRustIR
+import LeanSonic.Proofs.MuseGlimmer
+
+namespace LeanSonic.Proofs.MuseGlimmerSsot1236
+
+open LeanSonic.Core.LowRustIR
+open LeanSonic.Core.HardwareAxioms
+open LeanSonic.Proofs.MuseGlimmer
+
+-- ============================================================================
+-- 1. Derived & Runtime SSOT Constants (Model ABI, CUDA 13 cuBLASLt ABI, Tokens)
+-- ============================================================================
+
+def mgFullLayers1236 : Nat := 13
+def mgSwaLayers1236 : Nat := 39
+
+-- DFlash-2 assistant derived / tokenizer constants (Muse-Glimmer-1.5-30B-NVFP4-assistant)
+def mgDf2NDraft1236 : Nat := mgDf2BlockSize - 1 -- 15
+def mgDf2MaskTok1236 : Nat := 201818
+def mgDf2DynDim1236 : Nat := mgHiddenSize / 4 -- 1664
+def mgDf2Chunks1236 : Nat := 40
+
+-- Serving control token IDs (Muse-Glimmer-1.5-30B-NVFP4/tokenizer.json)
+def mgTokBos1236 : Nat := 200000
+def mgTokEos1236 : Nat := 200001
+def mgTokEom1236 : Nat := 200007
+def mgTokEot1236 : Nat := 200008
+def mgTokStart1236 : Nat := 200022
+def mgTokMessage1236 : Nat := 200023
+
+-- Reasoning strength schedule (`chat_template.jinja`)
+def mgEffortNoneLow1236 : Nat := 8
+def mgEffortMedium1236 : Nat := 32
+def mgEffortHigh1236 : Nat := 256
+def mgEffortXHigh1236 : Nat := 512
+
+-- Serving & Split-KV operational bounds
+def mgReserveTailTokens1236 : Nat := 16
+def mgMaxSlots1236 : Nat := 16
+def mgMaxSplitKvSplits1236 : Nat := 64
+def mgMinSplitKvSplits1236 : Nat := 18
+def mgLongCtxSplitKvMin1236 : Nat := 100000
+
+-- cuBLASLt NVFP4 ABI constants (CUDA 13.x `cublasLt.h` / `library_types.h`)
+def mgCublasStatusSuccess1236 : Nat := 0
+def mgCublasOpN1236 : Nat := 0
+def mgCublasOpT1236 : Nat := 1
+def mgCublasCompute32F1236 : Nat := 68
+def mgCudaR32F1236 : Nat := 0
+def mgCudaR4FE2M1_1236 : Nat := 33
+def mgCublasLtDescTransA1236 : Nat := 3
+def mgCublasLtDescTransB1236 : Nat := 4
+def mgCublasLtDescAScalePtr1236 : Nat := 17
+def mgCublasLtDescBScalePtr1236 : Nat := 18
+def mgCublasLtDescAScaleMode1236 : Nat := 31
+def mgCublasLtDescBScaleMode1236 : Nat := 32
+def mgCublasLtPrefMaxWsBytes1236 : Nat := 1
+def mgCublasLtScaleVec16Ue4m3_1236 : Nat := 1
+
+-- Blackwell cuBLASLt `128x4` UE4M3 scale swizzle tile geometry
+def mgSwizzleTileRows1236 : Nat := 128
+def mgSwizzleTileK4_1236 : Nat := 4
+def mgSwizzleTileBytes1236 : Nat := 512
+
+-- Channel decoder state tags (`MgChannelState`)
+def mgChHeader1236 : Nat := 0
+def mgChReasoning1236 : Nat := 1
+def mgChVisible1236 : Nat := 2
+
+-- ============================================================================
+-- 2. Constructive Constant & Tile Safety Theorems
+-- ============================================================================
+
+theorem mg_ssot_layer_counts_exact_1236 :
+    mgCountFullAttn mgNumLayers = mgFullLayers1236 ∧
+    mgCountSlidingAttn mgNumLayers = mgSwaLayers1236 := by
+  exact ⟨mg_layer_full_count, mg_layer_sliding_count⟩
+
+theorem mg_df2_derived_dims_exact_1236 :
+    mgDf2NDraft1236 = 15 ∧ mgDf2DynDim1236 = 1664 ∧
+    mgDf2KvHeads * mgHeadDim = 1024 ∧ mgNumHeads * mgHeadDim = 4096 := by
+  unfold mgDf2NDraft1236 mgDf2BlockSize mgDf2DynDim1236 mgHiddenSize mgDf2KvHeads mgHeadDim mgNumHeads
+  decide
+
+theorem mg_swizzle_tile_bytes_exact_1236 :
+    mgSwizzleTileRows1236 * mgSwizzleTileK4_1236 = mgSwizzleTileBytes1236 := by decide
+
+theorem mg_swizzle_offset_in_bounds_1236 (rows kBlocks r kb : Nat)
+    (hr : r < rows) (hkb : kb < kBlocks) :
+    let numK4 := ceilDivTotal kBlocks 4
+    let bufBytes := ceilDivTotal rows 128 * 128 * numK4 * 4
+    let off := ((r / 128) * numK4 + kb / 4) * 512 + (r % 32) * 16 + ((r % 128) / 32) * 4 + (kb % 4)
+    off < bufBytes := by
+  dsimp only
+  simp only [ceilDivTotal, show (4 == 0) = false by decide, show (128 == 0) = false by decide,
+    Bool.false_eq_true, ite_false]
+  have hrTile : r / 128 < (rows + 128 - 1) / 128 := by omega
+  have hkbTile : kb / 4 < (kBlocks + 4 - 1) / 4 := by omega
+  have hSub : (r % 32) * 16 + ((r % 128) / 32) * 4 + (kb % 4) < 512 := by omega
+  have hTileLt : (r / 128) * ((kBlocks + 4 - 1) / 4) + kb / 4 + 1 ≤
+      ((rows + 128 - 1) / 128) * ((kBlocks + 4 - 1) / 4) := by
+    have h1 : r / 128 + 1 ≤ (rows + 128 - 1) / 128 := hrTile
+    calc (r / 128) * ((kBlocks + 4 - 1) / 4) + kb / 4 + 1
+        ≤ (r / 128) * ((kBlocks + 4 - 1) / 4) + (kBlocks + 4 - 1) / 4 := by omega
+      _ = (r / 128 + 1) * ((kBlocks + 4 - 1) / 4) := by rw [Nat.add_mul, Nat.one_mul]
+      _ ≤ ((rows + 128 - 1) / 128) * ((kBlocks + 4 - 1) / 4) := Nat.mul_le_mul_right _ h1
+  have hScaled := Nat.mul_le_mul_right 512 hTileLt
+  have hBufEq : ((rows + 128 - 1) / 128) * 128 * ((kBlocks + 4 - 1) / 4) * 4 =
+      (((rows + 128 - 1) / 128) * ((kBlocks + 4 - 1) / 4)) * 512 := by
+    have := Nat.mul_assoc ((rows + 128 - 1) / 128) 128 ((kBlocks + 4 - 1) / 4)
+    have hcomm : 128 * ((kBlocks + 4 - 1) / 4) = ((kBlocks + 4 - 1) / 4) * 128 := Nat.mul_comm _ _
+    calc ((rows + 128 - 1) / 128) * 128 * ((kBlocks + 4 - 1) / 4) * 4
+        = ((rows + 128 - 1) / 128) * (128 * ((kBlocks + 4 - 1) / 4)) * 4 := by rw [this]
+      _ = ((rows + 128 - 1) / 128) * (((kBlocks + 4 - 1) / 4) * 128) * 4 := by rw [hcomm]
+      _ = (((rows + 128 - 1) / 128) * ((kBlocks + 4 - 1) / 4)) * 128 * 4 := by rw [← Nat.mul_assoc]
+      _ = (((rows + 128 - 1) / 128) * ((kBlocks + 4 - 1) / 4)) * 512 := by rw [Nat.mul_assoc]
+  rw [hBufEq]
+  rw [Nat.add_mul, Nat.one_mul] at hScaled
+  omega
+
+theorem mg_tok_controls_ordered_1236 :
+    mgTokBos1236 < mgTokEos1236 ∧ mgTokEos1236 < mgTokEom1236 ∧
+    mgTokEom1236 < mgTokEot1236 ∧ mgTokEot1236 < mgTokStart1236 ∧
+    mgTokStart1236 < mgTokMessage1236 ∧ mgTokMessage1236 < mgVocabSize := by
+  decide
+
+-- ============================================================================
+-- 3. Layer 2 LowRustIR Declarations (`muse_glimmer_gpu/*` & `serve_muse_glimmer.rs`)
+-- ============================================================================
+
+def irMgIsFullAttn1236Fn : FnDecl :=
+  { name := "mg_is_full_attn_1236_ir"
+    doc := "SSOT #1236: true iff Muse-Glimmer layer index is a global NoPE layer (layer % 4 == 3)."
+    params := [("layer", .u64)]
+    body := .retBool (.eq (.mod (.var "layer") (.lit 4)) (.lit 3)) }
+
+def irMgFullAttnIndex1236Fn : FnDecl :=
+  { name := "mg_full_attn_index_1236_ir"
+    doc := "SSOT #1236: dense global-layer ordinal (layer / 4)."
+    params := [("layer", .u64)]
+    body := .retU64 (.div (.var "layer") (.lit 4)) }
+
+def irMgSlidingAttnIndex1236Fn : FnDecl :=
+  { name := "mg_sliding_attn_index_1236_ir"
+    doc := "SSOT #1236: dense SWA-layer ordinal ((layer / 4) * 3 + layer % 4)."
+    params := [("layer", .u64)]
+    body := .retU64 (.satAdd (.satMul (.div (.var "layer") (.lit 4)) (.lit 3))
+      (.mod (.var "layer") (.lit 4))) }
+
+def irMgLayerInBounds1236Fn : FnDecl :=
+  { name := "mg_layer_in_bounds_1236_ir"
+    doc := "SSOT #1236: true iff Muse-Glimmer layer index < 52."
+    params := [("layer", .u64)]
+    body := .retBool (.lt (.var "layer") (.lit mgNumLayers)) }
+
+def irMgSlotInBounds1236Fn : FnDecl :=
+  { name := "mg_slot_in_bounds_1236_ir"
+    doc := "SSOT #1236: true iff slot < max_slots."
+    params := [("slot", .u64), ("max_slots", .u64)]
+    body := .retBool (.lt (.var "slot") (.var "max_slots")) }
+
+def irMgPosFitsCtx1236Fn : FnDecl :=
+  { name := "mg_pos_fits_ctx_1236_ir"
+    doc := "SSOT #1236: true iff cur_pos + n_tok < max_ctx (saturating)."
+    params := [("cur_pos", .u64), ("n_tok", .u64), ("max_ctx", .u64)]
+    body := .retBool (.lt (.satAdd (.var "cur_pos") (.var "n_tok")) (.var "max_ctx")) }
+
+def irMgUseBasinStage1236Fn : FnDecl :=
+  { name := "mg_use_basin_stage_1236_ir"
+    doc := "SSOT #1236: true iff BasinKV prefill stages from pos 0 with n_tok > working_set."
+    params := [("has_basin", .bool), ("cur_pos", .u64), ("n_tok", .u64), ("working_set", .u64)]
+    body := .retBool (.and (.var "has_basin")
+      (.and (.eq (.var "cur_pos") (.lit 0))
+        (.lt (.var "working_set") (.var "n_tok")))) }
+
+def irMgSplitKvSplits1236Fn : FnDecl :=
+  { name := "mg_splitkv_splits_1236_ir"
+    doc := "SSOT #1236: wave-adaptive Split-KV partition count clamped to [18, 64]."
+    params := [("sm_count", .u64), ("max_ctx", .u64)]
+    body := .retU64 (.letU64 "raw"
+      (.ite (.le (.lit mgLongCtxSplitKvMin1236) (.var "max_ctx"))
+        (.ceilDiv (.var "sm_count") (.lit 2))
+        (.ceilDiv (.var "sm_count") (.lit 4)))
+      (.min (.max (.var "raw") (.lit mgMinSplitKvSplits1236)) (.lit mgMaxSplitKvSplits1236))) }
+
+def irMgIsCublasLtBatch1236Fn : FnDecl :=
+  { name := "mg_is_cublaslt_batch_1236_ir"
+    doc := "SSOT #1236: true iff batch rows qualify for cuBLASLt NVFP4 (b >= 128 && b % 16 == 0)."
+    params := [("b", .u64)]
+    body := .retBool (.and (.le (.lit 128) (.var "b"))
+      (.eq (.mod (.var "b") (.lit 16)) (.lit 0))) }
+
+def irMgIsW4a4Batch32_1236Fn : FnDecl :=
+  { name := "mg_is_w4a4_batch32_1236_ir"
+    doc := "SSOT #1236: true iff batch rows >= 32 (fused W4A4 B>=32 path)."
+    params := [("b", .u64)]
+    body := .retBool (.le (.lit 32) (.var "b")) }
+
+def irMgIsW4a4Batch16_1236Fn : FnDecl :=
+  { name := "mg_is_w4a4_batch16_1236_ir"
+    doc := "SSOT #1236: true iff batch rows >= 16."
+    params := [("b", .u64)]
+    body := .retBool (.le (.lit 16) (.var "b")) }
+
+def irMgIsW4a4Batch4_1236Fn : FnDecl :=
+  { name := "mg_is_w4a4_batch4_1236_ir"
+    doc := "SSOT #1236: true iff batch rows >= 4."
+    params := [("b", .u64)]
+    body := .retBool (.le (.lit 4) (.var "b")) }
+
+def irMgIsSingleRow1236Fn : FnDecl :=
+  { name := "mg_is_single_row_1236_ir"
+    doc := "SSOT #1236: true iff batch rows == 1 (GEMV / single-token path)."
+    params := [("b", .u64)]
+    body := .retBool (.eq (.var "b") (.lit 1)) }
+
+def irMgIsW4a4Batch64_1236Fn : FnDecl :=
+  { name := "mg_is_w4a4_batch64_1236_ir"
+    doc := "SSOT #1236: true iff batch rows >= 64 (4w2b TC FA2 prefill path)."
+    params := [("b", .u64)]
+    body := .retBool (.le (.lit 64) (.var "b")) }
+
+def irMgIsW4a4Batch128_1236Fn : FnDecl :=
+  { name := "mg_is_w4a4_batch128_1236_ir"
+    doc := "SSOT #1236: true iff batch rows >= 128 (b128 NVFP4 tile path)."
+    params := [("b", .u64)]
+    body := .retBool (.le (.lit 128) (.var "b")) }
+
+def irMgBatchSlotsValid1236Fn : FnDecl :=
+  { name := "mg_batch_slots_valid_1236_ir"
+    doc := "SSOT #1236: true iff 1 <= b <= min(max_slots, 16) and b == tok_len."
+    params := [("b", .u64), ("tok_len", .u64), ("max_slots", .u64)]
+    body := .retBool (.and (.lt (.lit 0) (.var "b"))
+      (.and (.eq (.var "b") (.var "tok_len"))
+        (.and (.le (.var "b") (.var "max_slots"))
+          (.le (.var "b") (.lit mgMaxSlots1236))))) }
+
+def irMgIsBatchedMode1236Fn : FnDecl :=
+  { name := "mg_is_batched_mode_1236_ir"
+    doc := "SSOT #1236: true iff n > 1 (continuous batching / multi-slot mode)."
+    params := [("n", .u64)]
+    body := .retBool (.lt (.lit 1) (.var "n")) }
+
+def irMgCanWaitBatch1236Fn : FnDecl :=
+  { name := "mg_can_wait_batch_1236_ir"
+    doc := "SSOT #1236: true iff active == 0 && pending < max_slots (coalesce window)."
+    params := [("active_len", .u64), ("pending_len", .u64), ("max_slots", .u64)]
+    body := .retBool (.and (.eq (.var "active_len") (.lit 0))
+      (.lt (.var "pending_len") (.var "max_slots"))) }
+
+def irMgBothEmpty1236Fn : FnDecl :=
+  { name := "mg_both_empty_1236_ir"
+    doc := "SSOT #1236: true iff both active and pending queues are empty."
+    params := [("active_len", .u64), ("pending_len", .u64)]
+    body := .retBool (.and (.eq (.var "active_len") (.lit 0))
+      (.eq (.var "pending_len") (.lit 0))) }
+
+def irMgCanDispatchSlot1236Fn : FnDecl :=
+  { name := "mg_can_dispatch_slot_1236_ir"
+    doc := "SSOT #1236: true iff pending_len > 0 && free_len > 0."
+    params := [("pending_len", .u64), ("free_len", .u64)]
+    body := .retBool (.and (.lt (.lit 0) (.var "pending_len"))
+      (.lt (.lit 0) (.var "free_len"))) }
+
+def irMgIsDf2VerifyBatch1236Fn : FnDecl :=
+  { name := "mg_is_df2_verify_batch_1236_ir"
+    doc := "SSOT #1236: true iff batch matches DFlash-2 verify width (16) on a global layer."
+    params := [("b", .u64), ("is_full", .bool)]
+    body := .retBool (.and (.eq (.var "b") (.lit mgDf2BlockSize)) (.var "is_full")) }
+
+def irMgIsDf2TargetLayer1236Fn : FnDecl :=
+  { name := "mg_is_df2_target_layer_1236_ir"
+    doc := "SSOT #1236: true iff layer is in DFlash-2 tap schedule {1, 13, 25, 37, 49}."
+    params := [("layer", .u64)]
+    body := .retBool (.or (.eq (.var "layer") (.lit 1))
+      (.or (.eq (.var "layer") (.lit 13))
+        (.or (.eq (.var "layer") (.lit 25))
+          (.or (.eq (.var "layer") (.lit 37))
+            (.eq (.var "layer") (.lit 49)))))) }
+
+def irMgDf2PrefillSkipEnd1236Fn : FnDecl :=
+  { name := "mg_df2_prefill_skip_end_1236_ir"
+    doc := "SSOT #1236: floor(max(prompt_len - 2112, 0) / chunk_cap) * chunk_cap (0 if chunk_cap == 0)."
+    params := [("prompt_len", .u64), ("chunk_cap", .u64)]
+    body := .retU64 (.ite (.eq (.var "chunk_cap") (.lit 0))
+      (.lit 0)
+      (.satMul (.div (.satSub (.var "prompt_len") (.lit mgSwaRingCap)) (.var "chunk_cap"))
+        (.var "chunk_cap"))) }
+
+def irMgDf2LayerInBounds1236Fn : FnDecl :=
+  { name := "mg_df2_layer_in_bounds_1236_ir"
+    doc := "SSOT #1236: true iff DFlash-2 assistant layer index < 5."
+    params := [("layer", .u64)]
+    body := .retBool (.lt (.var "layer") (.lit mgDf2Layers)) }
+
+def irMgDf2RingSlot1236Fn : FnDecl :=
+  { name := "mg_df2_ring_slot_1236_ir"
+    doc := "SSOT #1236: SWA ring slot index (pos % 2112)."
+    params := [("pos", .u64)]
+    body := .retU64 (.mod (.var "pos") (.lit mgSwaRingCap)) }
+
+def irMgNonEmpty1236Fn : FnDecl :=
+  { name := "mg_non_empty_1236_ir"
+    doc := "SSOT #1236: true iff count > 0."
+    params := [("n", .u64)]
+    body := .retBool (.lt (.lit 0) (.var "n")) }
+
+def irMgCublasOk1236Fn : FnDecl :=
+  { name := "mg_cublas_ok_1236_ir"
+    doc := "SSOT #1236: true iff cuBLASLt status == CUBLAS_STATUS_SUCCESS (0)."
+    params := [("status", .u64)]
+    body := .retBool (.eq (.var "status") (.lit mgCublasStatusSuccess1236)) }
+
+def irMgCublasAlgoValid1236Fn : FnDecl :=
+  { name := "mg_cublas_algo_valid_1236_ir"
+    doc := "SSOT #1236: true iff heuristic algorithm succeeded and fits workspace cap."
+    params := [("state", .u64), ("ws_size", .u64), ("ws_cap", .u64)]
+    body := .retBool (.and (.eq (.var "state") (.lit mgCublasStatusSuccess1236))
+      (.le (.var "ws_size") (.var "ws_cap"))) }
+
+def irMgSwizzleAligned1236Fn : FnDecl :=
+  { name := "mg_swizzle_aligned_1236_ir"
+    doc := "SSOT #1236: true iff GEMM M is 128-aligned and K is 64-aligned for NVFP4 128x4 swizzle."
+    params := [("m", .u64), ("k", .u64)]
+    body := .retBool (.and (.eq (.mod (.var "m") (.lit 128)) (.lit 0))
+      (.eq (.mod (.var "k") (.lit 64)) (.lit 0))) }
+
+def irMgSwizzleBufBytes1236Fn : FnDecl :=
+  { name := "mg_swizzle_buf_bytes_1236_ir"
+    doc := "SSOT #1236: exact padded byte count for 128x4 cuBLASLt UE4M3 scale matrix."
+    params := [("rows", .u64), ("k_blocks", .u64)]
+    body := .retU64 (.satMul
+      (.satMul (.satMul (.ceilDiv (.var "rows") (.lit 128)) (.lit 128))
+        (.ceilDiv (.var "k_blocks") (.lit 4)))
+      (.lit 4)) }
+
+def irMgSwizzleOffset1236Fn : FnDecl :=
+  { name := "mg_swizzle_offset_1236_ir"
+    doc := "SSOT #1236: 128x4 tiled UE4M3 scale offset for row `r`, scale block `kb`."
+    params := [("r", .u64), ("kb", .u64), ("num_k4", .u64)]
+    body := .retU64 (.satAdd
+      (.satAdd
+        (.satAdd
+          (.satMul (.satAdd (.satMul (.div (.var "r") (.lit 128)) (.var "num_k4"))
+            (.div (.var "kb") (.lit 4))) (.lit 512))
+          (.satMul (.mod (.var "r") (.lit 32)) (.lit 16)))
+        (.satMul (.div (.mod (.var "r") (.lit 128)) (.lit 32)) (.lit 4)))
+      (.mod (.var "kb") (.lit 4))) }
+
+def irMgReasoningStrength1236Fn : FnDecl :=
+  { name := "mg_reasoning_strength_1236_ir"
+    doc := "SSOT #1236: effort code (0=none/low, 1=medium, 2=high, _=xhigh) -> strength integer."
+    params := [("effort_code", .u64)]
+    body := .retU64 (.ite (.eq (.var "effort_code") (.lit 0)) (.lit mgEffortNoneLow1236)
+      (.ite (.eq (.var "effort_code") (.lit 1)) (.lit mgEffortMedium1236)
+        (.ite (.eq (.var "effort_code") (.lit 2)) (.lit mgEffortHigh1236)
+          (.lit mgEffortXHigh1236)))) }
+
+def irMgIsControlTok1236Fn : FnDecl :=
+  { name := "mg_is_control_tok_1236_ir"
+    doc := "SSOT #1236: true iff token ID >= MG_TOK_BOS (200_000)."
+    params := [("tok", .u64)]
+    body := .retBool (.le (.lit mgTokBos1236) (.var "tok")) }
+
+def irMgIsChannelResetTok1236Fn : FnDecl :=
+  { name := "mg_is_channel_reset_tok_1236_ir"
+    doc := "SSOT #1236: true iff token ID is `<|start|>` (200_022) or `<|eom|>` (200_007)."
+    params := [("tok", .u64)]
+    body := .retBool (.or (.eq (.var "tok") (.lit mgTokStart1236))
+      (.eq (.var "tok") (.lit mgTokEom1236))) }
+
+def irMgIsChannelMessageTok1236Fn : FnDecl :=
+  { name := "mg_is_channel_message_tok_1236_ir"
+    doc := "SSOT #1236: true iff token ID is `<|message|>` (200_023)."
+    params := [("tok", .u64)]
+    body := .retBool (.eq (.var "tok") (.lit mgTokMessage1236)) }
+
+def irMgIsStopTok1236Fn : FnDecl :=
+  { name := "mg_is_stop_tok_1236_ir"
+    doc := "SSOT #1236: true iff token ID is `<|end_of_text|>` (200_001) or `<|eot|>` (200_008)."
+    params := [("tok", .u64)]
+    body := .retBool (.or (.eq (.var "tok") (.lit mgTokEos1236))
+      (.eq (.var "tok") (.lit mgTokEot1236))) }
+
+def irMgChannelNextState1236Fn : FnDecl :=
+  { name := "mg_channel_next_state_1236_ir"
+    doc := "SSOT #1236: MgChannelDecoder transition (0=Header, 1=Reasoning, 2=Visible)."
+    params := [("cur_state", .u64), ("tok", .u64), ("is_to_self", .bool)]
+    body := .retU64 (.ite
+      (.or (.eq (.var "tok") (.lit mgTokStart1236)) (.eq (.var "tok") (.lit mgTokEom1236)))
+      (.lit mgChHeader1236)
+      (.ite (.eq (.var "tok") (.lit mgTokMessage1236))
+        (.ite (.var "is_to_self") (.lit mgChReasoning1236) (.lit mgChVisible1236))
+        (.var "cur_state"))) }
+
+def irMgPromptExceedsCtx1236Fn : FnDecl :=
+  { name := "mg_prompt_exceeds_ctx_1236_ir"
+    doc := "SSOT #1236: true iff prompt ids_len + 16 >= max_ctx (pre-stream admission guard)."
+    params := [("ids_len", .u64), ("max_ctx", .u64)]
+    body := .retBool (.le (.var "max_ctx") (.satAdd (.var "ids_len") (.lit mgReserveTailTokens1236))) }
+
+def irMgMaxNewClamped1236Fn : FnDecl :=
+  { name := "mg_max_new_clamped_1236_ir"
+    doc := "SSOT #1236: clamp requested max_tokens to max_ctx - (prompt_len + 16)."
+    params := [("req_max", .u64), ("max_ctx", .u64), ("prompt_len", .u64)]
+    body := .retU64 (.min (.var "req_max")
+      (.satSub (.var "max_ctx") (.satAdd (.var "prompt_len") (.lit mgReserveTailTokens1236)))) }
+
+def irMgBatchMaxSlots1236Fn : FnDecl :=
+  { name := "mg_batch_max_slots_1236_ir"
+    doc := "SSOT #1236: clamp continuous-batch slot count to [1, 16]."
+    params := [("n", .u64)]
+    body := .retU64 (.min (.max (.var "n") (.lit 1)) (.lit mgMaxSlots1236)) }
+
+def irMgBatchPrefillDone1236Fn : FnDecl :=
+  { name := "mg_batch_prefill_done_1236_ir"
+    doc := "SSOT #1236: true iff prefill token completes request (hit_stop || max_new <= 1)."
+    params := [("hit_stop", .bool), ("max_new", .u64)]
+    body := .retBool (.or (.var "hit_stop") (.le (.var "max_new") (.lit 1))) }
+
+def irMgBatchShouldFinish1236Fn : FnDecl :=
+  { name := "mg_batch_should_finish_1236_ir"
+    doc := "SSOT #1236: true iff active batch slot terminates (!send_ok || hit_stop || emitted >= max_new)."
+    params := [("send_ok", .bool), ("hit_stop", .bool), ("emitted", .u64), ("max_new", .u64)]
+    body := .retBool (.or (.not (.var "send_ok"))
+      (.or (.var "hit_stop") (.le (.var "max_new") (.var "emitted")))) }
+
+def museGlimmerSsot1236Fns : List FnDecl :=
+  [ irMgIsFullAttn1236Fn
+  , irMgFullAttnIndex1236Fn
+  , irMgSlidingAttnIndex1236Fn
+  , irMgLayerInBounds1236Fn
+  , irMgSlotInBounds1236Fn
+  , irMgPosFitsCtx1236Fn
+  , irMgUseBasinStage1236Fn
+  , irMgSplitKvSplits1236Fn
+  , irMgIsCublasLtBatch1236Fn
+  , irMgIsW4a4Batch32_1236Fn
+  , irMgIsW4a4Batch16_1236Fn
+  , irMgIsW4a4Batch4_1236Fn
+  , irMgIsSingleRow1236Fn
+  , irMgIsW4a4Batch64_1236Fn
+  , irMgIsW4a4Batch128_1236Fn
+  , irMgBatchSlotsValid1236Fn
+  , irMgIsBatchedMode1236Fn
+  , irMgCanWaitBatch1236Fn
+  , irMgBothEmpty1236Fn
+  , irMgCanDispatchSlot1236Fn
+  , irMgIsDf2VerifyBatch1236Fn
+  , irMgIsDf2TargetLayer1236Fn
+  , irMgDf2PrefillSkipEnd1236Fn
+  , irMgDf2LayerInBounds1236Fn
+  , irMgDf2RingSlot1236Fn
+  , irMgNonEmpty1236Fn
+  , irMgCublasOk1236Fn
+  , irMgCublasAlgoValid1236Fn
+  , irMgSwizzleAligned1236Fn
+  , irMgSwizzleBufBytes1236Fn
+  , irMgSwizzleOffset1236Fn
+  , irMgReasoningStrength1236Fn
+  , irMgIsControlTok1236Fn
+  , irMgIsChannelResetTok1236Fn
+  , irMgIsChannelMessageTok1236Fn
+  , irMgIsStopTok1236Fn
+  , irMgChannelNextState1236Fn
+  , irMgPromptExceedsCtx1236Fn
+  , irMgMaxNewClamped1236Fn
+  , irMgBatchMaxSlots1236Fn
+  , irMgBatchPrefillDone1236Fn
+  , irMgBatchShouldFinish1236Fn ]
+
+-- ============================================================================
+-- 4. Universal LowRustIR Equivalence & Safety Proofs
+-- ============================================================================
+
+theorem ir_mg_is_full_attn_equiv_1236 (env : Env) :
+    evalBool env (.eq (.mod (.var "layer") (.lit 4)) (.lit 3)) =
+    mgIsFullAttn (env.u64Val "layer") := by
+  simp [evalBool, evalU64, mgIsFullAttn, u64MaxNat]
+
+theorem ir_mg_full_attn_index_equiv_1236 (env : Env) :
+    evalU64 env (.div (.var "layer") (.lit 4)) =
+    mgFullAttnIndex (env.u64Val "layer") := by
+  simp [evalU64, mgFullAttnIndex, u64MaxNat]
+
+theorem ir_mg_splitkv_splits_bounded_1236 (env : Env) :
+    let v := evalU64 env (match irMgSplitKvSplits1236Fn.body with
+      | .retU64 e => e | .retBool _ => .lit 0)
+    mgMinSplitKvSplits1236 ≤ v ∧ v ≤ mgMaxSplitKvSplits1236 := by
+  simp only [irMgSplitKvSplits1236Fn, evalU64, evalBool, Env.bindU64,
+    mgMinSplitKvSplits1236, mgMaxSplitKvSplits1236, mgLongCtxSplitKvMin1236, u64MaxNat]
+  simp only [Nat.min_def, Nat.max_def]
+  repeat (split <;> try omega)
+
+theorem ir_mg_batch_max_slots_bounded_1236 (env : Env) :
+    let v := evalU64 env (.min (.max (.var "n") (.lit 1)) (.lit mgMaxSlots1236))
+    1 ≤ v ∧ v ≤ mgMaxSlots1236 := by
+  simp only [evalU64, mgMaxSlots1236, u64MaxNat, Nat.min_def, Nat.max_def]
+  repeat (split <;> try omega)
+
+theorem ir_mg_channel_next_state_valid_1236 (env : Env)
+    (hCur : env.u64Val "cur_state" ≤ mgChVisible1236) :
+    evalU64 env (match irMgChannelNextState1236Fn.body with
+      | .retU64 e => e | .retBool _ => .lit 0) ≤ mgChVisible1236 := by
+  simp [irMgChannelNextState1236Fn, evalU64, evalBool,
+    mgChHeader1236, mgChReasoning1236, mgChVisible1236, u64MaxNat] at hCur ⊢
+  repeat (split <;> try omega)
+
+theorem ir_mg_channel_message_transitions_1236 (env : Env)
+    (hTok : env.u64Val "tok" = mgTokMessage1236) :
+    evalU64 env (match irMgChannelNextState1236Fn.body with
+      | .retU64 e => e | .retBool _ => .lit 0) =
+    (if env.boolVal "is_to_self" then mgChReasoning1236 else mgChVisible1236) := by
+  simp only [irMgChannelNextState1236Fn, evalU64, evalBool, hTok,
+    mgTokMessage1236, mgTokStart1236, mgTokEom1236,
+    mgChHeader1236, mgChReasoning1236, mgChVisible1236, u64MaxNat]
+  simp
+
+theorem ir_mg_channel_reset_transitions_1236 (env : Env)
+    (hTok : env.u64Val "tok" = mgTokStart1236 ∨ env.u64Val "tok" = mgTokEom1236) :
+    evalU64 env (match irMgChannelNextState1236Fn.body with
+      | .retU64 e => e | .retBool _ => .lit 0) = mgChHeader1236 := by
+  simp only [irMgChannelNextState1236Fn, evalU64, evalBool,
+    mgTokStart1236, mgTokEom1236, mgChHeader1236, u64MaxNat] at hTok ⊢
+  rcases hTok with h | h <;> simp [h]
+
+theorem ir_mg_reasoning_strength_valid_1236 (env : Env) :
+    let s := evalU64 env (match irMgReasoningStrength1236Fn.body with
+      | .retU64 e => e | .retBool _ => .lit 0)
+    s = mgEffortNoneLow1236 ∨ s = mgEffortMedium1236 ∨
+    s = mgEffortHigh1236 ∨ s = mgEffortXHigh1236 := by
+  simp [irMgReasoningStrength1236Fn, evalU64, evalBool,
+    mgEffortNoneLow1236, mgEffortMedium1236, mgEffortHigh1236, mgEffortXHigh1236, u64MaxNat]
+  by_cases h0 : env.u64Val "effort_code" = 0
+  · simp [h0]
+  · by_cases h1 : env.u64Val "effort_code" = 1
+    · simp [h1]
+    · by_cases h2 : env.u64Val "effort_code" = 2
+      · simp [h2]
+      · simp [h0, h1, h2]
+
+theorem ir_mg_df2_target_layers_in_bounds_1236 (env : Env)
+    (h : evalBool env (match irMgIsDf2TargetLayer1236Fn.body with
+      | .retBool e => e | .retU64 _ => .lit false) = true) :
+    env.u64Val "layer" < mgNumLayers := by
+  simp only [irMgIsDf2TargetLayer1236Fn, evalBool, evalU64, mgNumLayers, u64MaxNat] at h ⊢
+  simp only [Bool.or_eq_true] at h
+  rcases h with h | h | h | h | h <;> (simp at h; omega)
+
+theorem ir_mg_prompt_exceeds_ctx_guard_1236 (env : Env)
+    (hOk : evalBool env (match irMgPromptExceedsCtx1236Fn.body with
+      | .retBool e => e | .retU64 _ => .lit false) = false)
+    (hNoOv : env.u64Val "ids_len" + mgReserveTailTokens1236 ≤ u64MaxNat) :
+    env.u64Val "ids_len" + mgReserveTailTokens1236 < env.u64Val "max_ctx" := by
+  simp [irMgPromptExceedsCtx1236Fn, evalBool, evalU64, satAdd64,
+    mgReserveTailTokens1236, u64MaxNat] at hOk hNoOv ⊢
+  simp only [Nat.min_def] at hOk
+  split at hOk <;> omega
+
+theorem ir_mg_df2_prefill_skip_end_zero_cap_1236 (env : Env)
+    (hZero : env.u64Val "chunk_cap" = 0) :
+    evalU64 env (match irMgDf2PrefillSkipEnd1236Fn.body with
+      | .retU64 e => e | .retBool _ => .lit 0) = 0 := by
+  simp [irMgDf2PrefillSkipEnd1236Fn, evalU64, evalBool, hZero, u64MaxNat]
+
+theorem ir_mg_df2_ring_slot_lt_cap_1236 (env : Env) :
+    evalU64 env (.mod (.var "pos") (.lit mgSwaRingCap)) < mgSwaRingCap := by
+  simp only [evalU64, mgSwaRingCap, u64MaxNat]
+  exact Nat.mod_lt _ (by decide)
+
+end LeanSonic.Proofs.MuseGlimmerSsot1236

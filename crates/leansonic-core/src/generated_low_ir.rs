@@ -5129,6 +5129,342 @@ pub const fn ink2_has_async_w13_pf_1208_ir(async_pf: bool, pf_n: u64) -> bool {
     (async_pf && ((pf_n) < (128u64)))
 }
 
+/// SSOT #1236: true iff Muse-Glimmer layer index is a global NoPE layer (layer % 4 == 3).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_is_full_attn_1236_ir(layer: u64) -> bool {
+    (((match (layer).checked_rem(4u64) { Some(v) => v, None => 0u64 })) == (3u64))
+}
+
+/// SSOT #1236: dense global-layer ordinal (layer / 4).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_full_attn_index_1236_ir(layer: u64) -> u64 {
+    (match (layer).checked_div(4u64) { Some(v) => v, None => 0u64 })
+}
+
+/// SSOT #1236: dense SWA-layer ordinal ((layer / 4) * 3 + layer % 4).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_sliding_attn_index_1236_ir(layer: u64) -> u64 {
+    (((match (layer).checked_div(4u64) { Some(v) => v, None => 0u64 })).saturating_mul(3u64)).saturating_add((match (layer).checked_rem(4u64) { Some(v) => v, None => 0u64 }))
+}
+
+/// SSOT #1236: true iff Muse-Glimmer layer index < 52.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_layer_in_bounds_1236_ir(layer: u64) -> bool {
+    ((layer) < (52u64))
+}
+
+/// SSOT #1236: true iff slot < max_slots.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_slot_in_bounds_1236_ir(slot: u64, max_slots: u64) -> bool {
+    ((slot) < (max_slots))
+}
+
+/// SSOT #1236: true iff cur_pos + n_tok < max_ctx (saturating).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_pos_fits_ctx_1236_ir(cur_pos: u64, n_tok: u64, max_ctx: u64) -> bool {
+    (((cur_pos).saturating_add(n_tok)) < (max_ctx))
+}
+
+/// SSOT #1236: true iff BasinKV prefill stages from pos 0 with n_tok > working_set.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_use_basin_stage_1236_ir(has_basin: bool, cur_pos: u64, n_tok: u64, working_set: u64) -> bool {
+    (has_basin && (((cur_pos) == (0u64)) && ((working_set) < (n_tok))))
+}
+
+/// SSOT #1236: wave-adaptive Split-KV partition count clamped to [18, 64].
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_splitkv_splits_1236_ir(sm_count: u64, max_ctx: u64) -> u64 {
+    ({ let raw: u64 = (if ((100000u64) <= (max_ctx)) { ({ let _d = 2u64; if _d == 0u64 { 0u64 } else { (sm_count).div_ceil(_d) } }) } else { ({ let _d = 4u64; if _d == 0u64 { 0u64 } else { (sm_count).div_ceil(_d) } }) }); ({ let _a = ({ let _a = raw; let _b = 18u64; if _a >= _b { _a } else { _b } }); let _b = 64u64; if _a <= _b { _a } else { _b } }) })
+}
+
+/// SSOT #1236: true iff batch rows qualify for cuBLASLt NVFP4 (b >= 128 && b % 16 == 0).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_is_cublaslt_batch_1236_ir(b: u64) -> bool {
+    (((128u64) <= (b)) && (((match (b).checked_rem(16u64) { Some(v) => v, None => 0u64 })) == (0u64)))
+}
+
+/// SSOT #1236: true iff batch rows >= 32 (fused W4A4 B>=32 path).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_is_w4a4_batch32_1236_ir(b: u64) -> bool {
+    ((32u64) <= (b))
+}
+
+/// SSOT #1236: true iff batch rows >= 16.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_is_w4a4_batch16_1236_ir(b: u64) -> bool {
+    ((16u64) <= (b))
+}
+
+/// SSOT #1236: true iff batch rows >= 4.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_is_w4a4_batch4_1236_ir(b: u64) -> bool {
+    ((4u64) <= (b))
+}
+
+/// SSOT #1236: true iff batch rows == 1 (GEMV / single-token path).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_is_single_row_1236_ir(b: u64) -> bool {
+    ((b) == (1u64))
+}
+
+/// SSOT #1236: true iff batch rows >= 64 (4w2b TC FA2 prefill path).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_is_w4a4_batch64_1236_ir(b: u64) -> bool {
+    ((64u64) <= (b))
+}
+
+/// SSOT #1236: true iff batch rows >= 128 (b128 NVFP4 tile path).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_is_w4a4_batch128_1236_ir(b: u64) -> bool {
+    ((128u64) <= (b))
+}
+
+/// SSOT #1236: true iff 1 <= b <= min(max_slots, 16) and b == tok_len.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_batch_slots_valid_1236_ir(b: u64, tok_len: u64, max_slots: u64) -> bool {
+    (((0u64) < (b)) && (((b) == (tok_len)) && (((b) <= (max_slots)) && ((b) <= (16u64)))))
+}
+
+/// SSOT #1236: true iff n > 1 (continuous batching / multi-slot mode).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_is_batched_mode_1236_ir(n: u64) -> bool {
+    ((1u64) < (n))
+}
+
+/// SSOT #1236: true iff active == 0 && pending < max_slots (coalesce window).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_can_wait_batch_1236_ir(active_len: u64, pending_len: u64, max_slots: u64) -> bool {
+    (((active_len) == (0u64)) && ((pending_len) < (max_slots)))
+}
+
+/// SSOT #1236: true iff both active and pending queues are empty.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_both_empty_1236_ir(active_len: u64, pending_len: u64) -> bool {
+    (((active_len) == (0u64)) && ((pending_len) == (0u64)))
+}
+
+/// SSOT #1236: true iff pending_len > 0 && free_len > 0.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_can_dispatch_slot_1236_ir(pending_len: u64, free_len: u64) -> bool {
+    (((0u64) < (pending_len)) && ((0u64) < (free_len)))
+}
+
+/// SSOT #1236: true iff batch matches DFlash-2 verify width (16) on a global layer.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_is_df2_verify_batch_1236_ir(b: u64, is_full: bool) -> bool {
+    (((b) == (16u64)) && is_full)
+}
+
+/// SSOT #1236: true iff layer is in DFlash-2 tap schedule {1, 13, 25, 37, 49}.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_is_df2_target_layer_1236_ir(layer: u64) -> bool {
+    (((layer) == (1u64)) || (((layer) == (13u64)) || (((layer) == (25u64)) || (((layer) == (37u64)) || ((layer) == (49u64))))))
+}
+
+/// SSOT #1236: floor(max(prompt_len - 2112, 0) / chunk_cap) * chunk_cap (0 if chunk_cap == 0).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_df2_prefill_skip_end_1236_ir(prompt_len: u64, chunk_cap: u64) -> u64 {
+    (if ((chunk_cap) == (0u64)) { 0u64 } else { ((match ((prompt_len).saturating_sub(2112u64)).checked_div(chunk_cap) { Some(v) => v, None => 0u64 })).saturating_mul(chunk_cap) })
+}
+
+/// SSOT #1236: true iff DFlash-2 assistant layer index < 5.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_df2_layer_in_bounds_1236_ir(layer: u64) -> bool {
+    ((layer) < (5u64))
+}
+
+/// SSOT #1236: SWA ring slot index (pos % 2112).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_df2_ring_slot_1236_ir(pos: u64) -> u64 {
+    (match (pos).checked_rem(2112u64) { Some(v) => v, None => 0u64 })
+}
+
+/// SSOT #1236: true iff count > 0.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_non_empty_1236_ir(n: u64) -> bool {
+    ((0u64) < (n))
+}
+
+/// SSOT #1236: true iff cuBLASLt status == CUBLAS_STATUS_SUCCESS (0).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_cublas_ok_1236_ir(status: u64) -> bool {
+    ((status) == (0u64))
+}
+
+/// SSOT #1236: true iff heuristic algorithm succeeded and fits workspace cap.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_cublas_algo_valid_1236_ir(state: u64, ws_size: u64, ws_cap: u64) -> bool {
+    (((state) == (0u64)) && ((ws_size) <= (ws_cap)))
+}
+
+/// SSOT #1236: true iff GEMM M is 128-aligned and K is 64-aligned for NVFP4 128x4 swizzle.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_swizzle_aligned_1236_ir(m: u64, k: u64) -> bool {
+    ((((match (m).checked_rem(128u64) { Some(v) => v, None => 0u64 })) == (0u64)) && (((match (k).checked_rem(64u64) { Some(v) => v, None => 0u64 })) == (0u64)))
+}
+
+/// SSOT #1236: exact padded byte count for 128x4 cuBLASLt UE4M3 scale matrix.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_swizzle_buf_bytes_1236_ir(rows: u64, k_blocks: u64) -> u64 {
+    (((({ let _d = 128u64; if _d == 0u64 { 0u64 } else { (rows).div_ceil(_d) } })).saturating_mul(128u64)).saturating_mul(({ let _d = 4u64; if _d == 0u64 { 0u64 } else { (k_blocks).div_ceil(_d) } }))).saturating_mul(4u64)
+}
+
+/// SSOT #1236: 128x4 tiled UE4M3 scale offset for row `r`, scale block `kb`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_swizzle_offset_1236_ir(r: u64, kb: u64, num_k4: u64) -> u64 {
+    (((((((match (r).checked_div(128u64) { Some(v) => v, None => 0u64 })).saturating_mul(num_k4)).saturating_add((match (kb).checked_div(4u64) { Some(v) => v, None => 0u64 }))).saturating_mul(512u64)).saturating_add(((match (r).checked_rem(32u64) { Some(v) => v, None => 0u64 })).saturating_mul(16u64))).saturating_add(((match ((match (r).checked_rem(128u64) { Some(v) => v, None => 0u64 })).checked_div(32u64) { Some(v) => v, None => 0u64 })).saturating_mul(4u64))).saturating_add((match (kb).checked_rem(4u64) { Some(v) => v, None => 0u64 }))
+}
+
+/// SSOT #1236: effort code (0=none/low, 1=medium, 2=high, _=xhigh) -> strength integer.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_reasoning_strength_1236_ir(effort_code: u64) -> u64 {
+    (if ((effort_code) == (0u64)) { 8u64 } else { (if ((effort_code) == (1u64)) { 32u64 } else { (if ((effort_code) == (2u64)) { 256u64 } else { 512u64 }) }) })
+}
+
+/// SSOT #1236: true iff token ID >= MG_TOK_BOS (200_000).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_is_control_tok_1236_ir(tok: u64) -> bool {
+    ((200000u64) <= (tok))
+}
+
+/// SSOT #1236: true iff token ID is `<|start|>` (200_022) or `<|eom|>` (200_007).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_is_channel_reset_tok_1236_ir(tok: u64) -> bool {
+    (((tok) == (200022u64)) || ((tok) == (200007u64)))
+}
+
+/// SSOT #1236: true iff token ID is `<|message|>` (200_023).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_is_channel_message_tok_1236_ir(tok: u64) -> bool {
+    ((tok) == (200023u64))
+}
+
+/// SSOT #1236: true iff token ID is `<|end_of_text|>` (200_001) or `<|eot|>` (200_008).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_is_stop_tok_1236_ir(tok: u64) -> bool {
+    (((tok) == (200001u64)) || ((tok) == (200008u64)))
+}
+
+/// SSOT #1236: MgChannelDecoder transition (0=Header, 1=Reasoning, 2=Visible).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_channel_next_state_1236_ir(cur_state: u64, tok: u64, is_to_self: bool) -> u64 {
+    (if (((tok) == (200022u64)) || ((tok) == (200007u64))) { 0u64 } else { (if ((tok) == (200023u64)) { (if is_to_self { 1u64 } else { 2u64 }) } else { cur_state }) })
+}
+
+/// SSOT #1236: true iff prompt ids_len + 16 >= max_ctx (pre-stream admission guard).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_prompt_exceeds_ctx_1236_ir(ids_len: u64, max_ctx: u64) -> bool {
+    ((max_ctx) <= ((ids_len).saturating_add(16u64)))
+}
+
+/// SSOT #1236: clamp requested max_tokens to max_ctx - (prompt_len + 16).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_max_new_clamped_1236_ir(req_max: u64, max_ctx: u64, prompt_len: u64) -> u64 {
+    ({ let _a = req_max; let _b = (max_ctx).saturating_sub((prompt_len).saturating_add(16u64)); if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1236: clamp continuous-batch slot count to [1, 16].
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_batch_max_slots_1236_ir(n: u64) -> u64 {
+    ({ let _a = ({ let _a = n; let _b = 1u64; if _a >= _b { _a } else { _b } }); let _b = 16u64; if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1236: true iff prefill token completes request (hit_stop || max_new <= 1).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_batch_prefill_done_1236_ir(hit_stop: bool, max_new: u64) -> bool {
+    (hit_stop || ((max_new) <= (1u64)))
+}
+
+/// SSOT #1236: true iff active batch slot terminates (!send_ok || hit_stop || emitted >= max_new).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_batch_should_finish_1236_ir(send_ok: bool, hit_stop: bool, emitted: u64, max_new: u64) -> bool {
+    ((!(send_ok)) || (hit_stop || ((max_new) <= (emitted))))
+}
+
 /// Caps speculative draft width k by rem_new - 1 and (when thinking with budget) rem_budget - 1 (#1210).
 #[inline]
 #[rustfmt::skip]

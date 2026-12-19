@@ -7,6 +7,18 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use leansonic_core::generated_low_ir::{
+    mg_batch_max_slots_1236_ir, mg_batch_prefill_done_1236_ir, mg_batch_should_finish_1236_ir,
+    mg_both_empty_1236_ir, mg_can_dispatch_slot_1236_ir, mg_can_wait_batch_1236_ir,
+    mg_channel_next_state_1236_ir, mg_is_batched_mode_1236_ir, mg_is_channel_message_tok_1236_ir,
+    mg_is_channel_reset_tok_1236_ir, mg_is_control_tok_1236_ir, mg_is_stop_tok_1236_ir,
+    mg_max_new_clamped_1236_ir, mg_non_empty_1236_ir, mg_prompt_exceeds_ctx_1236_ir,
+    mg_reasoning_strength_1236_ir, mg_slot_in_bounds_1236_ir,
+};
+use leansonic_core::generated_spec::{
+    MG_TOK_BOS_SSOT, MG_TOK_EOM_SSOT, MG_TOK_EOS_SSOT, MG_TOK_EOT_SSOT, MG_TOK_MESSAGE_SSOT,
+    MG_TOK_START_SSOT,
+};
 use leansonic_core::muse_glimmer_gpu::MuseGlimmerGpuEngine;
 use leansonic_core::qwen_bpe::QwenBpeTokenizer;
 use leansonic_core::serving::{
@@ -14,13 +26,13 @@ use leansonic_core::serving::{
     StreamDelta,
 };
 
-// Special token IDs verified from `Muse-Glimmer-1.5-30B-NVFP4/tokenizer.json`
-pub const MG_TOK_BOS: u32 = 200_000; // <|begin_of_text|>
-pub const MG_TOK_EOS: u32 = 200_001; // <|end_of_text|>
-pub const MG_TOK_EOM: u32 = 200_007; // <|eom|>
-pub const MG_TOK_EOT: u32 = 200_008; // <|eot|>
-pub const MG_TOK_START: u32 = 200_022; // <|start|>
-pub const MG_TOK_MESSAGE: u32 = 200_023; // <|message|>
+// Special token IDs from Lean 4 SSOT (`MuseGlimmerSsot1236.lean`, verified against `tokenizer.json`)
+pub const MG_TOK_BOS: u32 = MG_TOK_BOS_SSOT; // <|begin_of_text|>
+pub const MG_TOK_EOS: u32 = MG_TOK_EOS_SSOT; // <|end_of_text|>
+pub const MG_TOK_EOM: u32 = MG_TOK_EOM_SSOT; // <|eom|>
+pub const MG_TOK_EOT: u32 = MG_TOK_EOT_SSOT; // <|eot|>
+pub const MG_TOK_START: u32 = MG_TOK_START_SSOT; // <|start|>
+pub const MG_TOK_MESSAGE: u32 = MG_TOK_MESSAGE_SSOT; // <|message|>
 
 pub const MG_STOP_TOKENS: [u32; 2] = [MG_TOK_EOS, MG_TOK_EOT];
 
@@ -31,12 +43,13 @@ fn escape_mg_text(s: &str) -> String {
 }
 
 fn reasoning_strength_for_effort(effort: &str) -> u32 {
-    match effort.trim().to_ascii_lowercase().as_str() {
-        "none" | "low" => 8,
-        "medium" => 32,
-        "high" => 256,
-        _ => 512, // xhigh default
-    }
+    let code = match effort.trim().to_ascii_lowercase().as_str() {
+        "none" | "low" => 0,
+        "medium" => 1,
+        "high" => 2,
+        _ => 3, // xhigh default
+    };
+    mg_reasoning_strength_1236_ir(code) as u32
 }
 
 /// Encodes OpenAI `(role, content)` turns into `Muse-Glimmer-1.5` token IDs matching
@@ -67,7 +80,7 @@ pub fn encode_muse_glimmer_chat_prompt(
         "Knowledge cutoff: 2026-02-28.".to_string(),
     ];
     if let Some(ref instr) = sys_instructions {
-        if !instr.trim().is_empty() {
+        if mg_non_empty_1236_ir(instr.trim().len() as u64) {
             sys_parts.push(instr.clone());
         }
     }
@@ -110,14 +123,16 @@ pub fn encode_muse_glimmer_chat_prompt(
                 .get(orig_idx)
                 .map(|s| s.as_str())
                 .unwrap_or("");
-            if !reasoning.is_empty() {
+            if mg_non_empty_1236_ir(reasoning.len() as u64) {
                 ids.push(MG_TOK_START);
                 ids.extend(tok.encode_plain("assistant to=self"));
                 ids.push(MG_TOK_MESSAGE);
                 ids.extend(tok.encode_plain(&escape_mg_text(reasoning)));
                 ids.push(MG_TOK_EOM);
             }
-            if !body.is_empty() || reasoning.is_empty() {
+            if mg_non_empty_1236_ir(body.len() as u64)
+                || !mg_non_empty_1236_ir(reasoning.len() as u64)
+            {
                 ids.push(MG_TOK_START);
                 ids.extend(tok.encode_plain("assistant to=user"));
                 ids.push(MG_TOK_MESSAGE);
@@ -141,9 +156,19 @@ pub fn encode_muse_glimmer_chat_prompt(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MgChannelState {
-    Header,
-    Reasoning,
-    Visible,
+    Header = 0,
+    Reasoning = 1,
+    Visible = 2,
+}
+
+impl MgChannelState {
+    fn from_ir(tag: u64) -> Self {
+        match tag {
+            1 => Self::Reasoning,
+            2 => Self::Visible,
+            _ => Self::Header,
+        }
+    }
 }
 
 /// Streaming channel decoder for `Muse-Glimmer-1.5` assistant turns:
@@ -178,7 +203,7 @@ impl MgChannelDecoder {
                 }
                 Err(e) => {
                     let valid = e.valid_up_to();
-                    if valid > 0 {
+                    if mg_non_empty_1236_ir(valid as u64) {
                         if let Ok(s) = std::str::from_utf8(&self.pending_utf8[..valid]) {
                             out.push_str(s);
                         }
@@ -197,7 +222,7 @@ impl MgChannelDecoder {
     }
 
     fn flush_utf8_lossy(&mut self) -> String {
-        if self.pending_utf8.is_empty() {
+        if !mg_non_empty_1236_ir(self.pending_utf8.len() as u64) {
             return String::new();
         }
         let s = String::from_utf8_lossy(&self.pending_utf8).into_owned();
@@ -209,33 +234,37 @@ impl MgChannelDecoder {
     where
         F: FnMut(StreamDelta<'_>),
     {
-        if id == MG_TOK_START || id == MG_TOK_EOM {
+        if mg_is_channel_reset_tok_1236_ir(id as u64) {
             let tail = self.flush_utf8_lossy();
-            if !tail.is_empty() {
+            if mg_non_empty_1236_ir(tail.len() as u64) {
                 self.emit_text(&tail, &mut on_event);
             }
             self.header_buf.clear();
-            self.state = MgChannelState::Header;
+            self.state = MgChannelState::from_ir(mg_channel_next_state_1236_ir(
+                self.state as u64,
+                id as u64,
+                false,
+            ));
             return;
         }
-        if id == MG_TOK_MESSAGE {
+        if mg_is_channel_message_tok_1236_ir(id as u64) {
             let hdr = self.header_buf.to_ascii_lowercase();
-            self.state = if hdr.contains("to=self") {
-                MgChannelState::Reasoning
-            } else {
-                MgChannelState::Visible
-            };
+            self.state = MgChannelState::from_ir(mg_channel_next_state_1236_ir(
+                self.state as u64,
+                id as u64,
+                hdr.contains("to=self"),
+            ));
             self.header_buf.clear();
             let _ = self.flush_utf8_lossy();
             return;
         }
-        if id >= MG_TOK_BOS {
+        if mg_is_control_tok_1236_ir(id as u64) {
             return;
         }
         self.pending_utf8
             .extend_from_slice(tok.decode_token_bytes(id));
         let piece = self.drain_valid_utf8();
-        if piece.is_empty() {
+        if !mg_non_empty_1236_ir(piece.len() as u64) {
             return;
         }
         match self.state {
@@ -251,7 +280,7 @@ impl MgChannelDecoder {
         F: FnMut(StreamDelta<'_>),
     {
         let tail = self.flush_utf8_lossy();
-        if !tail.is_empty() {
+        if mg_non_empty_1236_ir(tail.len() as u64) {
             self.emit_text(&tail, &mut on_event);
         }
     }
@@ -299,13 +328,13 @@ struct MgActiveSlot {
 fn spawn_mg_batch_scheduler(mut engine: MuseGlimmerGpuEngine) -> Sender<MgBatchJob> {
     let (tx, rx): (Sender<MgBatchJob>, Receiver<MgBatchJob>) = mpsc::channel();
     thread::spawn(move || {
-        let max_slots = engine.max_slots().clamp(1, 16);
+        let max_slots = mg_batch_max_slots_1236_ir(engine.max_slots() as u64) as usize;
         let mut free_slots: Vec<usize> = (0..max_slots).rev().collect();
         let mut active: Vec<MgActiveSlot> = Vec::with_capacity(max_slots);
         let mut pending: Vec<MgBatchJob> = Vec::new();
 
         loop {
-            if active.is_empty() && pending.is_empty() {
+            if mg_both_empty_1236_ir(active.len() as u64, pending.len() as u64) {
                 match rx.recv() {
                     Ok(job) => pending.push(job),
                     Err(_) => break,
@@ -314,7 +343,11 @@ fn spawn_mg_batch_scheduler(mut engine: MuseGlimmerGpuEngine) -> Sender<MgBatchJ
             while let Ok(job) = rx.try_recv() {
                 pending.push(job);
             }
-            if active.is_empty() && pending.len() < max_slots {
+            if mg_can_wait_batch_1236_ir(
+                active.len() as u64,
+                pending.len() as u64,
+                max_slots as u64,
+            ) {
                 if let Ok(job) = rx.recv_timeout(Duration::from_millis(1)) {
                     pending.push(job);
                     while let Ok(j) = rx.try_recv() {
@@ -323,7 +356,7 @@ fn spawn_mg_batch_scheduler(mut engine: MuseGlimmerGpuEngine) -> Sender<MgBatchJ
                 }
             }
 
-            while !pending.is_empty() && !free_slots.is_empty() {
+            while mg_can_dispatch_slot_1236_ir(pending.len() as u64, free_slots.len() as u64) {
                 let job = pending.remove(0);
                 if job.cancel.load(Ordering::Relaxed) {
                     let _ = job.events.send(MgBatchEvent::Done(false));
@@ -333,9 +366,9 @@ fn spawn_mg_batch_scheduler(mut engine: MuseGlimmerGpuEngine) -> Sender<MgBatchJ
                 engine.reset_slot(slot);
                 match engine.prefill_slot(slot, &job.prompt) {
                     Ok(first_tok) => {
-                        let hit_stop = MG_STOP_TOKENS.contains(&first_tok);
+                        let hit_stop = mg_is_stop_tok_1236_ir(first_tok as u64);
                         let _ = job.events.send(MgBatchEvent::Token(first_tok));
-                        if hit_stop || job.max_new <= 1 {
+                        if mg_batch_prefill_done_1236_ir(hit_stop, job.max_new as u64) {
                             let _ = job.events.send(MgBatchEvent::Done(hit_stop));
                             free_slots.push(slot);
                         } else {
@@ -356,12 +389,12 @@ fn spawn_mg_batch_scheduler(mut engine: MuseGlimmerGpuEngine) -> Sender<MgBatchJ
                 }
             }
 
-            if active.is_empty() {
+            if !mg_non_empty_1236_ir(active.len() as u64) {
                 continue;
             }
 
             let mut idx = 0;
-            while idx < active.len() {
+            while mg_slot_in_bounds_1236_ir(idx as u64, active.len() as u64) {
                 if active[idx].cancel.load(Ordering::Relaxed) {
                     let done = active.swap_remove(idx);
                     let _ = done.events.send(MgBatchEvent::Done(false));
@@ -370,7 +403,7 @@ fn spawn_mg_batch_scheduler(mut engine: MuseGlimmerGpuEngine) -> Sender<MgBatchJ
                     idx += 1;
                 }
             }
-            if active.is_empty() {
+            if !mg_non_empty_1236_ir(active.len() as u64) {
                 continue;
             }
 
@@ -380,14 +413,19 @@ fn spawn_mg_batch_scheduler(mut engine: MuseGlimmerGpuEngine) -> Sender<MgBatchJ
                 Ok(next_toks) => {
                     let mut i = 0;
                     let mut out_idx = 0;
-                    while i < active.len() {
+                    while mg_slot_in_bounds_1236_ir(i as u64, active.len() as u64) {
                         let tok = next_toks[out_idx];
                         out_idx += 1;
-                        let hit_stop = MG_STOP_TOKENS.contains(&tok);
+                        let hit_stop = mg_is_stop_tok_1236_ir(tok as u64);
                         active[i].cur_tok = tok;
                         active[i].emitted += 1;
                         let send_ok = active[i].events.send(MgBatchEvent::Token(tok)).is_ok();
-                        if !send_ok || hit_stop || active[i].emitted >= active[i].max_new {
+                        if mg_batch_should_finish_1236_ir(
+                            send_ok,
+                            hit_stop,
+                            active[i].emitted as u64,
+                            active[i].max_new as u64,
+                        ) {
                             let done = active.remove(i);
                             let _ = done.events.send(MgBatchEvent::Done(hit_stop));
                             free_slots.push(done.slot);
@@ -408,7 +446,7 @@ fn spawn_mg_batch_scheduler(mut engine: MuseGlimmerGpuEngine) -> Sender<MgBatchJ
                 Ok(job) => pending.push(job),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
-                    if active.is_empty() && pending.is_empty() {
+                    if mg_both_empty_1236_ir(active.len() as u64, pending.len() as u64) {
                         break;
                     }
                 }
@@ -443,7 +481,7 @@ impl MuseGlimmerServingBackend {
         let max_ctx = engine.max_ctx();
         let max_slots = engine.max_slots();
         let has_df2 = use_dflash2 && engine.has_dflash2();
-        let (mode, label) = if max_slots > 1 {
+        let (mode, label) = if mg_is_batched_mode_1236_ir(max_slots as u64) {
             let tx = spawn_mg_batch_scheduler(engine);
             (
                 MgEngineMode::Batched(Mutex::new(tx)),
@@ -475,7 +513,7 @@ impl MuseGlimmerServingBackend {
             .reasoning_effort
             .as_deref()
             .unwrap_or(self.default_effort.as_str());
-        if !req.messages.is_empty() {
+        if mg_non_empty_1236_ir(req.messages.len() as u64) {
             encode_muse_glimmer_chat_prompt(
                 &self.tok,
                 &req.messages,
@@ -504,7 +542,7 @@ impl ServingBackend for MuseGlimmerServingBackend {
 
     fn prepare_request(&self, req: &GenerationRequest) -> Result<Option<Vec<u32>>, PreStreamError> {
         let ids = self.encode_req(req);
-        if ids.len() + 16 >= self.max_ctx {
+        if mg_prompt_exceeds_ctx_1236_ir(ids.len() as u64, self.max_ctx as u64) {
             return Err(PreStreamError {
                 code: "context_length_exceeded",
                 error_type: "invalid_request_error",
@@ -543,9 +581,11 @@ impl ServingBackend for MuseGlimmerServingBackend {
         let t0 = Instant::now();
         let prompt_ids = prepared_prompt_ids.unwrap_or_else(|| self.encode_req(req));
         let prompt_tokens = prompt_ids.len();
-        let max_new = req
-            .max_tokens
-            .min(self.max_ctx.saturating_sub(prompt_tokens + 16));
+        let max_new = mg_max_new_clamped_1236_ir(
+            req.max_tokens as u64,
+            self.max_ctx as u64,
+            prompt_tokens as u64,
+        ) as usize;
 
         let mut dec = MgChannelDecoder::new();
         let mut token_ids = Vec::with_capacity(max_new.min(4096));
@@ -610,7 +650,7 @@ impl ServingBackend for MuseGlimmerServingBackend {
             FinishReason::Length
         };
         Ok(GenerationOutput {
-            model: if req.model.is_empty() {
+            model: if !mg_non_empty_1236_ir(req.model.len() as u64) {
                 self.model_id.clone()
             } else {
                 req.model.clone()
