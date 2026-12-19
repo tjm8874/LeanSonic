@@ -990,3 +990,82 @@ fn test_auto_cert_head_skips_unembed_demotion_for_flist_16gb() {
     assert!(!should_auto_demote_unembed_for_cert_head(vram_32g, false));
     assert!(!should_auto_demote_unembed_for_cert_head(vram_32g, true));
 }
+
+#[test]
+fn red_green_1208_inkling2_ssot_boundaries_and_parity() {
+    use crate::generated_low_ir::*;
+    use crate::generated_spec::*;
+
+    // 1. GLOBAL_LAYERS exact parity ({5, 11, 17, 23}).
+    for layer in 0..N_LAYER {
+        assert_eq!(
+            ink2_is_global_layer_1208_ir(layer as u64),
+            GLOBAL_LAYERS.contains(&layer),
+            "layer {layer} global mismatch"
+        );
+    }
+    assert!(!ink2_is_global_layer_1208_ir(N_LAYER as u64));
+
+    // 2. commit_verify_round keep bounds (rejects 0 and > run_len, rejects len mismatch).
+    assert!(ink2_commit_verify_len_match_1208_ir(4, 4));
+    assert!(!ink2_commit_verify_len_match_1208_ir(3, 4));
+    assert!(!ink2_commit_verify_keep_valid_1208_ir(0, 8));
+    assert!(ink2_commit_verify_keep_valid_1208_ir(1, 8));
+    assert!(ink2_commit_verify_keep_valid_1208_ir(8, 8));
+    assert!(!ink2_commit_verify_keep_valid_1208_ir(9, 8));
+
+    // 3. DFlash 2 select_seq OOB rejection & ring/window invariants.
+    assert!(ink2_df2_select_seq_valid_1208_ir(0, 8));
+    assert!(ink2_df2_select_seq_valid_1208_ir(7, 8));
+    assert!(!ink2_df2_select_seq_valid_1208_ir(8, 8));
+    assert!(!ink2_df2_select_seq_valid_1208_ir(0, 0));
+    for (cur_lo, ctx_end, pos) in [(0u64, 4096, 4095), (100, 2104, 2103), (500, 10_000, 9999)] {
+        let new_lo = ink2_df2_ring_lo_after_append_1208_ir(cur_lo, ctx_end);
+        assert!(
+            ctx_end.saturating_sub(new_lo) <= (INK2_DF2_RING_SSOT - INK2_DF2_BLOCK_SSOT) as u64
+        );
+        let attn_lo = ink2_df2_ring_attn_lo_1208_ir(new_lo, pos);
+        assert!(
+            (pos + INK2_DF2_BLOCK_SSOT as u64).saturating_sub(attn_lo) <= INK2_DF2_RING_SSOT as u64
+        );
+    }
+
+    // 4. AUTO_INT8_KV & DFlash 2 adaptive D-cut tau parity.
+    assert!(ink2_auto_int8_kv_1208_ir(16u64 << 30, 16_384));
+    assert!(!ink2_auto_int8_kv_1208_ir(16u64 << 30, 8_192));
+    assert!(!ink2_auto_int8_kv_1208_ir(32u64 << 30, 16_384));
+    assert_eq!(ink2_df2_dcut_floor_bps_1208_ir(2000, 1), 2000);
+    assert_eq!(ink2_df2_dcut_floor_bps_1208_ir(2000, 16), 3000);
+    assert_eq!(ink2_df2_dcut_floor_bps_1208_ir(2000, 32), 4000);
+    assert_eq!(ink2_df2_dcut_floor_bps_1208_ir(2000, 64), 5000);
+    assert_eq!(ink2_df2_dcut_floor_bps_1208_ir(9950, 64), 9900);
+    for (seqs, expected) in [
+        (1usize, 0.20f32),
+        (8, 0.20),
+        (16, 0.30),
+        (32, 0.40),
+        (64, 0.50),
+    ] {
+        let got = crate::inkling2_dflash2::dflash2_adaptive_d_cut_tau(0.20, seqs);
+        assert!(
+            (got - expected).abs() < 1e-6,
+            "seqs={seqs}: got {got} != {expected}"
+        );
+    }
+
+    // 5. Overflow-safe ctx bounds, mod-64==1 chunk trimming, and wave-aligned long splits.
+    assert!(!ink2_ctx_fits_1208_ir(u64::MAX, 1, u64::MAX));
+    assert!(ink2_ctx_fits_1208_ir(100, 28, 128));
+    assert!(!ink2_ctx_fits_1208_ir(100, 29, 128));
+    assert!(ink2_chunk_avoid_tail1_1208_ir(65, 128));
+    assert!(!ink2_chunk_avoid_tail1_1208_ir(64, 128));
+    assert!(!ink2_chunk_avoid_tail1_1208_ir(1, 128));
+    for b_len in [16u64, 4096, 16384] {
+        for host_pos in [0u64, 8192, 32768] {
+            for is_4500 in [false, true] {
+                let sp = ink2_long_splits_1208_ir(b_len, host_pos, is_4500);
+                assert!((1..=6).contains(&sp));
+            }
+        }
+    }
+}

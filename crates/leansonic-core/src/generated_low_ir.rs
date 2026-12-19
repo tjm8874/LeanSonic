@@ -4385,6 +4385,726 @@ pub const fn select_qsa_cluster_width_1209_ir(nq: u64, max_blocks: u64, cap8: u6
     (if (capturing || (((max_blocks) < (16384u64)) || ((nq) == (0u64)))) { 1u64 } else { (if ((nq) <= (cap8)) { 8u64 } else { (if ((nq) <= (cap4)) { 4u64 } else { (if ((nq) <= (cap2)) { 2u64 } else { 1u64 }) }) }) })
 }
 
+/// SSOT #1208: true iff Inkling-2 physical layer is global attention ({5, 11, 17, 23}).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_is_global_layer_1208_ir(layer: u64) -> bool {
+    (((layer) == (5u64)) || (((layer) == (11u64)) || (((layer) == (17u64)) || ((layer) == (23u64)))))
+}
+
+/// SSOT #1208: true iff 16GB GPU with max_ctx > 8192 defaults to INT8 global KV.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_auto_int8_kv_1208_ir(total_vram: u64, max_ctx: u64) -> bool {
+    (((total_vram) <= (17716740096u64)) && ((8192u64) < (max_ctx)))
+}
+
+/// SSOT #1208: true iff non-FLIST 16GB GPU auto-demotes unembed_q8 for cert head.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_should_auto_demote_unembed_1208_ir(total_vram: u64, is_flist: bool) -> bool {
+    (((total_vram) <= (17716740096u64)) && (!(is_flist)))
+}
+
+/// SSOT #1208: automatic DFlash 2 concurrency cap (64 on >=24 GiB, 8 on <24 GiB).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_df2_auto_max_seqs_1208_ir(total_vram: u64) -> u64 {
+    (if ((25769803776u64) <= (total_vram)) { 64u64 } else { 8u64 })
+}
+
+/// SSOT #1208: true iff commit_verify_round keep.len() == runs.len().
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_commit_verify_len_match_1208_ir(keep_len: u64, runs_len: u64) -> bool {
+    ((keep_len) == (runs_len))
+}
+
+/// SSOT #1208: true iff commit_verify_round keep count satisfies 1 <= k <= run_len.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_commit_verify_keep_valid_1208_ir(k: u64, run_len: u64) -> bool {
+    (((1u64) <= (k)) && ((k) <= (run_len)))
+}
+
+/// SSOT #1208: true iff DFlash 2 select_seq index is strictly < seq_state.len().
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_df2_select_seq_valid_1208_ir(seq: u64, n_seqs: u64) -> bool {
+    ((seq) < (n_seqs))
+}
+
+/// SSOT #1208: ring lower bound after appending context rows (preserves DF2_BLOCK slack).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_df2_ring_lo_after_append_1208_ir(cur_lo: u64, ctx_end: u64) -> u64 {
+    ({ let _a = cur_lo; let _b = (ctx_end).saturating_sub(2104u64); if _a >= _b { _a } else { _b } })
+}
+
+/// SSOT #1208: DFlash 2 sliding-window attention lower bound inside DF2_RING.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_df2_ring_attn_lo_1208_ir(cur_lo: u64, pos: u64) -> u64 {
+    ({ let _a = cur_lo; let _b = ((pos).saturating_add(1u64)).saturating_sub(2048u64); if _a >= _b { _a } else { _b } })
+}
+
+/// SSOT #1208: concurrency-monotone D-cut confidence threshold in basis points [0..9900].
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_df2_dcut_floor_bps_1208_ir(base_bps: u64, active_seqs: u64) -> u64 {
+    ({ let _a = ({ let _a = base_bps; let _b = (if ((active_seqs) <= (8u64)) { base_bps } else { (if ((active_seqs) <= (16u64)) { 3000u64 } else { (if ((active_seqs) <= (32u64)) { 4000u64 } else { 5000u64 }) }) }); if _a >= _b { _a } else { _b } }); let _b = 9900u64; if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1208: true iff batched short_conv4 selects tiled 32-ch kernel (b_len >= 64).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_conv_tiled_mode_1208_ir(b_len: u64) -> bool {
+    ((64u64) <= (b_len))
+}
+
+/// SSOT #1208: RMS norm count per visit (3 for distinct K/V, 1 for shared).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_norm_count_1208_ir(distinct_kv: bool) -> u64 {
+    (if distinct_kv { 3u64 } else { 1u64 })
+}
+
+/// SSOT #1208: depth-mix query count (3 for global layer, 1 for SWA).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_num_queries_1208_ir(is_global: bool) -> u64 {
+    (if is_global { 3u64 } else { 1u64 })
+}
+
+/// SSOT #1208: projected K/V rows (1056 for global layer, 1024 for SWA).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_kv_rows_1208_ir(is_global: bool) -> u64 {
+    (if is_global { 1056u64 } else { 1024u64 })
+}
+
+/// SSOT #1208: true iff batch rows fit inside MAX_SPEC_TOKENS (16).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_is_spec_batch_1208_ir(b_len: u64) -> bool {
+    ((b_len) <= (16u64))
+}
+
+/// SSOT #1208: bounded SWA ring capacity min(max_ctx, EXTENT + capacity).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_swa_ring_cap_1208_ir(max_ctx: u64, capacity: u64) -> u64 {
+    ({ let _a = max_ctx; let _b = (1024u64).saturating_add(capacity); if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1208: KV element bytes per item (1 for INT8, 2 for BF16).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_kv_bpt_1208_ir(is_int8: bool) -> u64 {
+    (if is_int8 { 1u64 } else { 2u64 })
+}
+
+/// SSOT #1208: leading context rows skipped when exceeding min(keep_tail, DF2_WINDOW).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_df2_ring_skip_rows_1208_ir(n_toks: u64, keep_tail: u64) -> u64 {
+    (n_toks).saturating_sub(({ let _a = keep_tail; let _b = 2048u64; if _a <= _b { _a } else { _b } }))
+}
+
+/// SSOT #1208: drafted token count clamped to DF2_BLOCK - 1 (7).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_df2_draft_rows_1208_ir(max_k: u64) -> u64 {
+    ({ let _a = max_k; let _b = 7u64; if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1208: true iff DraftSel arm has fewer than 4 warmup samples.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_draft_sel_needs_warmup_1208_ir(n_samples: u64) -> bool {
+    ((n_samples) < (4u64))
+}
+
+/// SSOT #1208: DraftSel exploration interval (8 while <12 samples, else 32).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_draft_sel_explore_every_1208_ir(n_other: u64) -> u64 {
+    (if ((n_other) < (12u64)) { 8u64 } else { 32u64 })
+}
+
+/// SSOT #1208: true iff RMSNorm quant uses small-row kernel (rows <= 1024).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_rows_small_quant_1208_ir(rows: u64) -> bool {
+    ((rows) <= (1024u64))
+}
+
+/// SSOT #1208: true iff DFlash 2 batch/count is non-empty (n > 0).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_df2_has_rows_1208_ir(n: u64) -> bool {
+    ((0u64) < (n))
+}
+
+/// SSOT #1208: true iff DFlash 2 can run enqueue_draft_slot (n > 0 && ctx_end > 0).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_df2_can_draft_1208_ir(n: u64, ctx_end: u64) -> bool {
+    (((0u64) < (n)) && ((0u64) < (ctx_end)))
+}
+
+/// SSOT #1208: true iff DFlash 2 GEMM selects fast B=8 kernel (cols <= 3072).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_df2_fast_gemm_cols_1208_ir(cols: u64) -> bool {
+    ((cols) <= (3072u64))
+}
+
+/// SSOT #1208: true iff DFlash 2 attention span enables GQA 4x8 split-merge (>= 64).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_df2_use_gqa4x8_1208_ir(span: u64) -> bool {
+    ((64u64) <= (span))
+}
+
+/// SSOT #1208: true iff token index is strictly inside Inkling-2 vocab (< 200058).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_df2_token_valid_1208_ir(tok: u64) -> bool {
+    ((tok) < (200058u64))
+}
+
+/// SSOT #1208: DFlash 2 qk_prep grid X blocks (40 with Q, 8 K/V only).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_df2_qk_blocks_1208_ir(with_q: bool) -> u64 {
+    (if with_q { 40u64 } else { 8u64 })
+}
+
+/// SSOT #1208: DFlash 2 ring element bytes (2 for BF16, 4 for FP32).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_df2_kv_elem_bytes_1208_ir(kv_bf16: bool) -> u64 {
+    (if kv_bf16 { 2u64 } else { 4u64 })
+}
+
+/// SSOT #1208: true iff DFlash 2 context ingestion cursor r0 < n_toks.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_df2_ctx_loop_active_1208_ir(r0: u64, n_toks: u64) -> bool {
+    ((r0) < (n_toks))
+}
+
+/// SSOT #1208: true iff tail ingestion skipped leading context rows (skip > 0).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_df2_skip_active_1208_ir(skip: u64) -> bool {
+    ((0u64) < (skip))
+}
+
+/// SSOT #1208: true iff global attention enables long split-KV (total_kv >= 8192).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_long_split_eligible_1208_ir(is_global: bool, total_kv: u64) -> bool {
+    (is_global && ((8192u64) <= (total_kv)))
+}
+
+/// SSOT #1208: wave-aligned split-KV factor (1/3/5/6) for Inkling-2 global flash attention.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_long_splits_1208_ir(b_len: u64, host_pos: u64, is_pro4500: bool) -> u64 {
+    (if (((16384u64) <= (b_len)) && ((host_pos) == (0u64))) { 1u64 } else { (if (((4096u64) <= (b_len)) && ((host_pos) < (24576u64))) { 3u64 } else { (if (((4096u64) <= (b_len)) || is_pro4500) { 5u64 } else { 6u64 }) }) })
+}
+
+/// SSOT #1208: true iff Q8_16_2T attention path is enabled within MAX_SPEC_TOKENS (16).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_attn_q816_spec_ok_1208_ir(enabled: bool, b_len: u64) -> bool {
+    (enabled && ((b_len) <= (16u64)))
+}
+
+/// SSOT #1208: true iff batch has exactly one token row (b_len == 1, GEMV fast path).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_is_single_row_1208_ir(b_len: u64) -> bool {
+    ((b_len) == (1u64))
+}
+
+/// SSOT #1208: true iff batch has multiple token rows (b_len > 1).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_is_multi_row_1208_ir(b_len: u64) -> bool {
+    ((1u64) < (b_len))
+}
+
+/// SSOT #1208: true iff verify attention selects TC16 BF16 kernel (b_len > 4 && BF16 KV).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_use_verify_tc16_1208_ir(b_len: u64, pks_zero: bool) -> bool {
+    (((4u64) < (b_len)) && pks_zero)
+}
+
+/// SSOT #1208: true iff multi-sequence row table pointer is active (ms_rows != 0).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_is_ms_active_1208_ir(ms_rows: u64) -> bool {
+    ((ms_rows) != (0u64))
+}
+
+/// SSOT #1208: true iff host_pos + b_len stays within SHORT_UNSPLIT_CTX (2048).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_short_decode_ctx_1208_ir(host_pos: u64, b_len: u64) -> bool {
+    (((host_pos).saturating_add(b_len)) <= (2048u64))
+}
+
+/// SSOT #1208: single-sweep global KV L2 threshold (l2/4 if b_len > 8 else 2*l2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_l2_thresh_bytes_1208_ir(l2_bytes: u64, b_len: u64) -> u64 {
+    (if ((8u64) < (b_len)) { (match (l2_bytes).checked_div(4u64) { Some(v) => v, None => 0u64 }) } else { (2u64).saturating_mul(l2_bytes) })
+}
+
+/// SSOT #1208: true iff free VRAM satisfies unembed_q8 promotion reserve (472 MiB).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_can_promote_unembed_1208_ir(free_vram: u64) -> bool {
+    ((494927872u64) <= (free_vram))
+}
+
+/// SSOT #1208: true iff free_vram < thresh and prefill capacity > 512.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_need_prefill_shrink_1208_ir(free_vram: u64, cap: u64, thresh: u64) -> bool {
+    (((free_vram) < (thresh)) && ((512u64) < (cap)))
+}
+
+/// SSOT #1208: true iff pair_output fits staged host-up workspace (TOP_K * 192 * D).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_pair_workspace_fits_1208_ir(byte_len: u64) -> bool {
+    ((3538944u64) <= (byte_len))
+}
+
+/// SSOT #1208: true iff expert slice cursor exp_begin < N_EXP (128).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_expert_loop_active_1208_ir(exp_begin: u64) -> bool {
+    ((exp_begin) < (128u64))
+}
+
+/// SSOT #1208: true iff slot KV cache does not need resize (global or kv_cap == cap).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_slot_kv_matches_1208_ir(is_global: bool, kv_cap: u64, cap: u64) -> bool {
+    (is_global || ((kv_cap) == (cap)))
+}
+
+/// SSOT #1208: true iff batch size selects router GEMV (b_len < 16).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_router_small_b_1208_ir(b_len: u64) -> bool {
+    ((b_len) < (16u64))
+}
+
+/// SSOT #1208: true iff quant kernel processes 128 cols/block (PDL eligible).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_quant_cols128_1208_ir(cols_per_block: u64) -> bool {
+    ((cols_per_block) == (128u64))
+}
+
+/// SSOT #1208: true iff c2304_r1 GEMV path is enabled and rows <= MAX_BATCH_TOKENS.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_c3072_r1_fits_1208_ir(enabled: bool, rows: u64) -> bool {
+    (enabled && ((rows) <= (16384u64)))
+}
+
+/// SSOT #1208: true iff visit uses distinct K/V norm streams (global or loop msgs).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_distinct_kv_1208_ir(is_global: bool, has_msgs: bool) -> bool {
+    (is_global || has_msgs)
+}
+
+/// SSOT #1208: overflow-safe check pos + add_len <= max_ctx.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_ctx_fits_1208_ir(pos: u64, add_len: u64, max_ctx: u64) -> bool {
+    (((pos) <= (max_ctx)) && ((add_len) <= ((max_ctx).saturating_sub(pos))))
+}
+
+/// SSOT #1208: true iff decode_round satisfies 1 <= b_len <= max_rows && tokens_len == b_len.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_ms_rows_valid_1208_ir(b_len: u64, max_rows: u64, tokens_len: u64) -> bool {
+    (((1u64) <= (b_len)) && (((b_len) <= (max_rows)) && ((tokens_len) == (b_len))))
+}
+
+/// SSOT #1208: decode_round row cap (min(MAX_MS_ROWS, cap) if n_seqs > 1 else MAX_SPEC_TOKENS).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_ms_max_rows_1208_ir(n_seqs: u64, cap: u64) -> u64 {
+    (if ((1u64) < (n_seqs)) { ({ let _a = 64u64; let _b = cap; if _a <= _b { _a } else { _b } }) } else { 16u64 })
+}
+
+/// SSOT #1208: true iff verify_round run has valid seq < n_seqs and non-empty toks.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_verify_run_valid_1208_ir(seq: u64, n_seqs: u64, toks_len: u64) -> bool {
+    (((seq) < (n_seqs)) && ((0u64) < (toks_len)))
+}
+
+/// SSOT #1208: true iff bench_jump_position target is in [host_pos, max_ctx).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_bench_pos_valid_1208_ir(pos: u64, host_pos: u64, max_ctx: u64) -> bool {
+    (((host_pos) <= (pos)) && ((pos) < (max_ctx)))
+}
+
+/// SSOT #1208: true iff speculative rewind is needed (keep < b_len).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_need_rewind_1208_ir(keep: u64, b_len: u64) -> bool {
+    ((keep) < (b_len))
+}
+
+/// SSOT #1208: true iff batched draft unembed has >= 2 concurrent drafts.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_draft_batch_min_1208_ir(n_drafts: u64) -> bool {
+    ((2u64) <= (n_drafts))
+}
+
+/// SSOT #1208: true iff multi-seq shape has hit capture threshold (hits >= 2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_graph_capture_ready_1208_ir(hits: u64) -> bool {
+    ((2u64) <= (hits))
+}
+
+/// SSOT #1208: true iff generated token count reached n_gen.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_gen_limit_reached_1208_ir(out_len: u64, n_gen: u64) -> bool {
+    ((n_gen) <= (out_len))
+}
+
+/// SSOT #1208: true iff consecutive zero-accept streak reached pause threshold.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_streak_paused_1208_ir(zero_streak: u64, pause_after: u64) -> bool {
+    ((pause_after) <= (zero_streak))
+}
+
+/// SSOT #1208: true iff speculative decoding is disabled (spec_k == 0).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_spec_disabled_1208_ir(spec_k: u64) -> bool {
+    ((spec_k) == (0u64))
+}
+
+/// SSOT #1208: true iff unique rANS symbols fit in 4-bit device codebook (<= 16).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_mxfp8_codebook_fits_1208_ir(n_syms: u64) -> bool {
+    ((n_syms) <= (16u64))
+}
+
+/// SSOT #1208: true iff MXFP8 rANS header bank count (< 8) and table byte length fit.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_mxfp8_frames_fit_1208_ir(n_banks: u64, frames_len: u64) -> bool {
+    (((n_banks) < (8u64)) && ((((n_banks).saturating_add(1u64)).saturating_mul(512u64)) <= (frames_len)))
+}
+
+/// SSOT #1208: true iff GPU total VRAM selects the 16g pack (< 24 GiB).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_pack_is_16g_vram_1208_ir(total_vram: u64) -> bool {
+    ((total_vram) < (25769803776u64))
+}
+
+/// SSOT #1208: true iff ctrl_apply work items fall in mid-range [2, 12].
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_ctrl_apply_mid_work_1208_ir(work: u64) -> bool {
+    (((2u64) <= (work)) && ((work) <= (12u64)))
+}
+
+/// SSOT #1208: true iff parallel short_conv4 is eligible (b_len >= 32 && ms_rows == 0).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_par_conv_eligible_1208_ir(b_len: u64, ms_rows: u64) -> bool {
+    (((32u64) <= (b_len)) && ((ms_rows) == (0u64)))
+}
+
+/// SSOT #1208: grid X cap (min(tiles, 990)) when rows > MAX_BATCH_TOKENS.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_q8_c2304_grid_x_1208_ir(rows: u64, tiles: u64) -> u64 {
+    (if ((16384u64) < (rows)) { ({ let _a = tiles; let _b = 990u64; if _a <= _b { _a } else { _b } }) } else { tiles })
+}
+
+/// SSOT #1208: true iff Q8 DP4A B=8 fast GEMM applies (b_len <= 8 && cols <= 3072).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_q8_b8_fast_ok_1208_ir(b_len: u64, cols: u64) -> bool {
+    (((b_len) <= (8u64)) && ((cols) <= (3072u64)))
+}
+
+/// SSOT #1208: true iff DraftSel exploration interval elapsed (since_other >= every).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_draft_sel_should_explore_1208_ir(since_other: u64, every: u64) -> bool {
+    ((every) <= (since_other))
+}
+
+/// SSOT #1208: true iff MS GEMM tile dispatch applies (ms_rows != 0 || b_len <= 16).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_q8_verify_row_ok_1208_ir(b_len: u64, ms_rows: u64) -> bool {
+    (((ms_rows) != (0u64)) || ((b_len) <= (16u64)))
+}
+
+/// SSOT #1208: true iff tensor byte/element count matches expected shape product.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_shape_eq_1208_ir(actual: u64, expected: u64) -> bool {
+    ((actual) == (expected))
+}
+
+/// SSOT #1208: true iff layer index is inside the 6-layer loop prelude.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_layer_in_prelude_1208_ir(il: u64) -> bool {
+    ((il) < (6u64))
+}
+
+/// SSOT #1208: true iff loop pass index requires reset setup (0 < pass < 3).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_pass_needs_setup_1208_ir(pass: u64) -> bool {
+    (((0u64) < (pass)) && ((pass) < (3u64)))
+}
+
+/// SSOT #1208: true iff single-seq batch reaches t8 ctrl_apply threshold (b_len >= 16 && ms_rows == 0).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_batch_ge16_single_seq_1208_ir(b_len: u64, ms_rows: u64) -> bool {
+    (((16u64) <= (b_len)) && ((ms_rows) == (0u64)))
+}
+
+/// SSOT #1208: true iff single-seq batch reaches tiled ctrl threshold (b_len >= 64 && ms_rows == 0).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_batch_ge64_single_seq_1208_ir(b_len: u64, ms_rows: u64) -> bool {
+    (((64u64) <= (b_len)) && ((ms_rows) == (0u64)))
+}
+
+/// SSOT #1208: true iff remaining tokens should trim 1 to avoid mod-64==1 expert tail.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_chunk_avoid_tail1_1208_ir(rem: u64, eff_limit: u64) -> bool {
+    (((1u64) < (rem)) && (((rem) <= (eff_limit)) && (((match (rem).checked_rem(64u64) { Some(v) => v, None => 0u64 })) == (1u64))))
+}
+
+/// SSOT #1208: true iff integer flag or optional device pointer is nonzero.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_flag_set_1208_ir(flag: u64) -> bool {
+    ((flag) != (0u64))
+}
+
+/// SSOT #1208: true iff split factor or flag is zero (unsplit/disabled path).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_flag_zero_1208_ir(flag: u64) -> bool {
+    ((flag) == (0u64))
+}
+
+/// SSOT #1208: true iff >= 3 expert layers are spilled to host RAM.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_spilled_fallback_1208_ir(spilled_layers: u64) -> bool {
+    ((3u64) <= (spilled_layers))
+}
+
+/// SSOT #1208: true iff sequence slot matches active cur_seq.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_is_cur_seq_1208_ir(seq: u64, cur_seq: u64) -> bool {
+    ((seq) == (cur_seq))
+}
+
+/// SSOT #1208: true iff staged expert capacity >= 4 for batched HtoD.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_stage_exps_ready_1208_ir(stage_exps: u64) -> bool {
+    ((4u64) <= (stage_exps))
+}
+
+/// SSOT #1208: true iff NVFP4 MoE tile width selects T160 kernel (tile == 160).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_nvfp4_t160_tile_1208_ir(tile_toks: u64) -> bool {
+    ((tile_toks) == (160u64))
+}
+
+/// SSOT #1208: true iff MXFP8 MoE batch selects large tile (b_len >= 1792).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_mxfp8_big_batch_1208_ir(b_len: u64) -> bool {
+    ((1792u64) <= (b_len))
+}
+
+/// SSOT #1208: true iff verify MoE runs active-group kernel (ready && b_len <= 16).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_verify_active_groups_1208_ir(active: bool, b_len: u64) -> bool {
+    (active && ((b_len) <= (16u64)))
+}
+
+/// SSOT #1208: true iff global split-KV decode factor > 0.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_global_split_enabled_1208_ir(g_dec_global: u64) -> bool {
+    ((0u64) < (g_dec_global))
+}
+
+/// SSOT #1208: true iff KV scale pointer is nonzero (INT8 global KV).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_is_int8_kv_1208_ir(pks: u64) -> bool {
+    ((pks) != (0u64))
+}
+
+/// SSOT #1208: selects global vs SWA split-KV factor.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_global_attn_split_g_1208_ir(is_global: bool, g_global: u64, g_swa: u64) -> u64 {
+    (if is_global { g_global } else { g_swa })
+}
+
+/// SSOT #1208: dynamic conv4 pointer offset (raw_ptr + 4096 for global layers, else 0).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_dyn_ptr_off_1208_ir(is_global: bool, raw_ptr: u64) -> u64 {
+    (if is_global { (raw_ptr).saturating_add(4096u64) } else { 0u64 })
+}
+
+/// SSOT #1208: true iff global layer uses BasinKV effective position table.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_global_basin_active_1208_ir(is_global: bool, has_basin: bool) -> bool {
+    (is_global && has_basin)
+}
+
+/// SSOT #1208: true iff depth-mix query count > 1 (global multi-query visit).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_multi_q_1208_ir(n_q: u64) -> bool {
+    ((1u64) < (n_q))
+}
+
+/// SSOT #1208: true iff async W13 ping-pong has remaining experts (< 128).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_has_async_w13_pf_1208_ir(async_pf: bool, pf_n: u64) -> bool {
+    (async_pf && ((pf_n) < (128u64)))
+}
+
 /// Caps speculative draft width k by rem_new - 1 and (when thinking with budget) rem_budget - 1 (#1210).
 #[inline]
 #[rustfmt::skip]

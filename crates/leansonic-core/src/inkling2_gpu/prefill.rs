@@ -19,15 +19,22 @@ impl Inkling2GpuEngine {
         )
         .total_bytes;
         let arena_delta = new_arena.saturating_sub(self.prefill.allocated_bytes);
-        let cap = self.max_ctx.min(EXTENT + capacity);
+        let cap = crate::generated_low_ir::ink2_swa_ring_cap_1208_ir(
+            self.max_ctx as u64,
+            capacity as u64,
+        ) as usize;
         let mut ring_delta = 0usize;
         let mut single_slot_peak = 0usize;
         for slot in &self.slots {
-            if slot.is_global || slot.kv_cap == cap {
+            if crate::generated_low_ir::ink2_slot_kv_matches_1208_ir(
+                slot.is_global,
+                slot.kv_cap as u64,
+                cap as u64,
+            ) {
                 continue;
             }
             let int8 = slot.k_scale.is_some();
-            let bpt_kv = N_KV * HD * if int8 { 1 } else { 2 };
+            let bpt_kv = N_KV * HD * crate::generated_low_ir::ink2_kv_bpt_1208_ir(int8) as usize;
             let bpt_sc = if int8 { N_KV * 4 } else { 0 };
             let bpt_total = self.n_seqs * 2 * (bpt_kv + bpt_sc);
             let old_bytes = slot.kv_cap * bpt_total;
@@ -78,7 +85,11 @@ impl Inkling2GpuEngine {
         };
 
         for index in 0..self.slots.len() {
-            if self.slots[index].is_global || self.slots[index].kv_cap == cap {
+            if crate::generated_low_ir::ink2_slot_kv_matches_1208_ir(
+                self.slots[index].is_global,
+                self.slots[index].kv_cap as u64,
+                cap as u64,
+            ) {
                 continue;
             }
             let old_kv_cap = self.slots[index].kv_cap;
@@ -86,8 +97,11 @@ impl Inkling2GpuEngine {
             match alloc_slot(cap, int8) {
                 Ok((k, v, scales)) => {
                     self.slots[index].kv_cap = cap;
-                    self.slots[index].seq_kv_bytes =
-                        (cap * N_KV * HD * if int8 { 1 } else { 2 }) as u64;
+                    self.slots[index].seq_kv_bytes = (cap
+                        * N_KV
+                        * HD
+                        * crate::generated_low_ir::ink2_kv_bpt_1208_ir(int8) as usize)
+                        as u64;
                     self.slots[index].seq_scale_bytes = (cap * N_KV * 4) as u64;
                     self.slots[index].k_cache = k;
                     self.slots[index].v_cache = v;
@@ -563,7 +577,7 @@ impl Inkling2GpuEngine {
         max_decay: f32,
         max_head_norm: f32,
     ) -> Result<(), String> {
-        if tokens.is_empty() {
+        if !crate::generated_low_ir::ink2_df2_has_rows_1208_ir(tokens.len() as u64) {
             return Ok(());
         }
         self.ctx.bind_current()?;
@@ -618,7 +632,7 @@ impl Inkling2GpuEngine {
         pre_len: usize,
         txt_len: usize,
     ) -> Result<(f32, f32), String> {
-        if tokens.is_empty() {
+        if !crate::generated_low_ir::ink2_df2_has_rows_1208_ir(tokens.len() as u64) {
             return Ok((0.0, 0.0));
         }
         self.ctx.bind_current()?;
@@ -1087,7 +1101,8 @@ impl Inkling2GpuEngine {
         ];
         // One warp per row either way (bit-identical). Small outputs such as the 128-row router
         // use one warp per CTA so the rows land on different SMs.
-        let (grid_x, block) = if rows <= 1024 {
+        let (grid_x, block) = if crate::generated_low_ir::ink2_rows_small_quant_1208_ir(rows as u64)
+        {
             (rows as u32, 32)
         } else {
             ((rows as u32).div_ceil(8), 256)
@@ -1157,7 +1172,7 @@ impl Inkling2GpuEngine {
             cols.div_ceil(kernel.columns_per_block) as u32,
             n_vecs as u32,
         );
-        if kernel.columns_per_block == 128 {
+        if crate::generated_low_ir::ink2_quant_cols128_1208_ir(kernel.columns_per_block as u64) {
             self.launch_pdl(stream, kernel.function, grid, kernel.threads, &mut args)
         } else {
             self.launch(stream, kernel.function, grid, kernel.threads, &mut args)
@@ -1232,11 +1247,12 @@ impl Inkling2GpuEngine {
         } else {
             None
         };
-        let r1_fn_2304 = if self.c3072_r1 && rows <= 16_384 {
-            self.fns.q8_dp4a_gemv_c2304_r1
-        } else {
-            None
-        };
+        let r1_fn_2304 =
+            if crate::generated_low_ir::ink2_c3072_r1_fits_1208_ir(self.c3072_r1, rows as u64) {
+                self.fns.q8_dp4a_gemv_c2304_r1
+            } else {
+                None
+            };
         let (f, grid_x, use_pdl) = match (
             cols,
             r1_fn_3072,
@@ -1386,7 +1402,7 @@ impl Inkling2GpuEngine {
         let mut py = y_ptr;
         let mut r = rows;
         let gx = (rows as u32).div_ceil(8);
-        if b_len == 1 {
+        if crate::generated_low_ir::ink2_is_single_row_1208_ir(b_len as u64) {
             let r1_opt = match cols {
                 2304 => self.fns.q8_16_2t_gemv_c2304_r1,
                 3072 => self.fns.q8_16_2t_gemv_c3072_r1,
@@ -1448,14 +1464,20 @@ impl Inkling2GpuEngine {
         let (mut pwk, mut pwks, mut pwv, mut pwvs, kv_rows) = if l.global {
             let (ref kc, ref ks) = *l.wk_glob_q8.as_ref().unwrap().q16.as_ref().unwrap();
             let (ref vc, ref vs) = *l.wv_glob_q8.as_ref().unwrap().q16.as_ref().unwrap();
-            (kc.ptr, ks.ptr, vc.ptr, vs.ptr, 1056i32)
+            (
+                kc.ptr,
+                ks.ptr,
+                vc.ptr,
+                vs.ptr,
+                crate::generated_low_ir::ink2_kv_rows_1208_ir(true) as i32,
+            )
         } else {
             (
                 wq_c16.ptr + (SWA_K_OFFSET * D) as u64,
                 wq_s16.ptr + (SWA_K_OFFSET * (D / 16) * 2) as u64,
                 wq_c16.ptr + (SWA_V_OFFSET * D) as u64,
                 wq_s16.ptr + (SWA_V_OFFSET * (D / 16) * 2) as u64,
-                1024i32,
+                crate::generated_low_ir::ink2_kv_rows_1208_ir(false) as i32,
             )
         };
         let mut pwq = wq_c16.ptr;
@@ -1470,7 +1492,7 @@ impl Inkling2GpuEngine {
         let nb_q = (QRGS_ROWS as u32).div_ceil(8);
         let nb_kv = (kv_rows as u32).div_ceil(8);
         let gx = nb_q + 2 * nb_kv;
-        if b_len == 1 {
+        if crate::generated_low_ir::ink2_is_single_row_1208_ir(b_len as u64) {
             if let Some(f_r1) = self.fns.q8_16_2t_qkv3_gemv_r1 {
                 let mut args_r1: [*mut c_void; 13] = [
                     (&mut pwq as *mut _) as *mut c_void,
@@ -1565,11 +1587,11 @@ impl Inkling2GpuEngine {
         let mut ig = is_global;
         // Decode / verify rows may use their own split count (see `attn_split_g_decode` and
         // `attn_split_g_decode_global`); decode and verify always agree, so spec 0 == spec K.
-        let g_dec = if is_global != 0 {
-            self.attn_split_g_decode_global
-        } else {
-            self.attn_split_g_decode
-        };
+        let g_dec = crate::generated_low_ir::ink2_global_attn_split_g_1208_ir(
+            crate::generated_low_ir::ink2_flag_set_1208_ir(is_global as u64),
+            self.attn_split_g_decode_global as u64,
+            self.attn_split_g_decode as u64,
+        ) as usize;
         let decode_rows = self.small_rows(b_len) && g_dec > 0 && g_dec != self.attn_split_g;
         let g_split = if decode_rows {
             g_dec
@@ -1599,11 +1621,11 @@ impl Inkling2GpuEngine {
             (&mut po as *mut _) as *mut c_void,
         ];
         let g_u32 = g_split as u32;
-        let split_fn = if pks != 0 {
+        let split_fn = if crate::generated_low_ir::ink2_is_int8_kv_1208_ir(pks) {
             self.fns
                 .gqa_attn_split_i8
                 .ok_or("LEANSONIC_KV=int8 requires a cubin with ink2_gqa_attn_split_i8")?
-        } else if b_len <= MAX_SPEC_TOKENS {
+        } else if crate::generated_low_ir::ink2_is_spec_batch_1208_ir(b_len as u64) {
             // Decode / verify rows: pipelined FP16 loop (same arithmetic as the prefill kernel).
             self.fns
                 .gqa_attn_split_dec
@@ -1613,7 +1635,10 @@ impl Inkling2GpuEngine {
         };
         if let Some((seq_kv_bytes, seq_scale_bytes)) = ms_seq {
             // Multi-sequence round (#107): per-row `{pos, seq}` table, caches of sequence 0.
-            ppos = if is_global != 0 && self.basin_kv.is_some() {
+            ppos = if crate::generated_low_ir::ink2_global_basin_active_1208_ir(
+                crate::generated_low_ir::ink2_flag_set_1208_ir(is_global as u64),
+                self.basin_kv.is_some(),
+            ) {
                 self.d_ms_global_rows.ptr
             } else {
                 self.ms_rows.get()
@@ -1636,7 +1661,7 @@ impl Inkling2GpuEngine {
                 (&mut skb as *mut _) as *mut c_void,
                 (&mut ssf as *mut _) as *mut c_void,
             ];
-            let f = if pks != 0 {
+            let f = if crate::generated_low_ir::ink2_is_int8_kv_1208_ir(pks) {
                 self.fns.gqa_attn_split_i8_ms
             } else {
                 self.fns.gqa_attn_split_dec_ms
@@ -1663,8 +1688,12 @@ impl Inkling2GpuEngine {
             ];
             return self.launch(stream, f_comb, (24, b_len as u32), 128, &mut comb_args);
         }
-        if b_len <= MAX_SPEC_TOKENS && self.split_fused_attn {
-            let eff_pos_for_g = if is_global != 0 {
+        if crate::generated_low_ir::ink2_attn_q816_spec_ok_1208_ir(
+            self.split_fused_attn,
+            b_len as u64,
+        ) {
+            let eff_pos_for_g = if crate::generated_low_ir::ink2_flag_set_1208_ir(is_global as u64)
+            {
                 if let Some(ref bkv) = self.basin_kv {
                     bkv.borrow().global_eff_pos[self.cur_seq]
                 } else {
@@ -1673,9 +1702,10 @@ impl Inkling2GpuEngine {
             } else {
                 self.host_pos
             };
-            let fused_g = if b_len > 1 {
+            let fused_g = if crate::generated_low_ir::ink2_is_multi_row_1208_ir(b_len as u64) {
                 let max_n = eff_pos_for_g + b_len;
-                let max_total = if is_global != 0 {
+                let max_total = if crate::generated_low_ir::ink2_flag_set_1208_ir(is_global as u64)
+                {
                     max_n
                 } else {
                     max_n.min(EXTENT)
@@ -1685,13 +1715,12 @@ impl Inkling2GpuEngine {
                 g_u32
             };
             let max_n_verify = eff_pos_for_g + b_len;
-            let kv_elem_bytes = if pks != 0 { 1usize } else { 2usize };
+            let kv_elem_bytes = crate::generated_low_ir::ink2_kv_bpt_1208_ir(pks != 0) as usize;
             let global_kv_bytes = max_n_verify * N_KV * (2 * HD) * kv_elem_bytes;
-            let l2_thresh = if b_len > 8 {
-                self.ctx.l2_cache_bytes / 4
-            } else {
-                2 * self.ctx.l2_cache_bytes
-            };
+            let l2_thresh = crate::generated_low_ir::ink2_l2_thresh_bytes_1208_ir(
+                self.ctx.l2_cache_bytes as u64,
+                b_len as u64,
+            ) as usize;
             let l2_over_threshold = match std::env::var("LEANSONIC_SINGLE_SWEEP_MIN_CTX")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
@@ -1699,9 +1728,12 @@ impl Inkling2GpuEngine {
                 Some(min_ctx) => max_n_verify > min_ctx,
                 None => global_kv_bytes > l2_thresh,
             };
-            if b_len > 1 && is_global != 0 && self.single_sweep_verify_gqa && l2_over_threshold {
-                if b_len > 4
-                    && pks == 0
+            if crate::generated_low_ir::ink2_is_multi_row_1208_ir(b_len as u64)
+                && is_global != 0
+                && self.single_sweep_verify_gqa
+                && l2_over_threshold
+            {
+                if crate::generated_low_ir::ink2_use_verify_tc16_1208_ir(b_len as u64, pks == 0)
                     && !std::env::var("LEANSONIC_NO_VERIFY_TC16").is_ok_and(|v| v == "1")
                 {
                     let tc16_fn = if use_q8_16_2t {
@@ -1734,7 +1766,7 @@ impl Inkling2GpuEngine {
                 }
                 let verify_fn = if use_q8_16_2t {
                     self.fns.gqa_attn_split_fused_q8_16_2t_verify
-                } else if pks != 0 {
+                } else if crate::generated_low_ir::ink2_is_int8_kv_1208_ir(pks) {
                     self.fns.gqa_attn_split_fused_q8_verify_i8
                 } else {
                     self.fns.gqa_attn_split_fused_q8_verify
@@ -1774,7 +1806,7 @@ impl Inkling2GpuEngine {
             }
             let fused_fn = if use_q8_16_2t {
                 self.fns.gqa_attn_split_fused_q8_16_2t_dec
-            } else if pks != 0 {
+            } else if crate::generated_low_ir::ink2_is_int8_kv_1208_ir(pks) {
                 self.fns.gqa_attn_split_fused_q8_dec_i8
             } else {
                 self.fns.gqa_attn_split_fused_q8_dec
@@ -1809,7 +1841,7 @@ impl Inkling2GpuEngine {
                 );
             }
         }
-        if b_len == 1 {
+        if crate::generated_low_ir::ink2_is_single_row_1208_ir(b_len as u64) {
             self.launch_pdl(stream, split_fn, (8, g_u32), 256, &mut split_args)?;
         } else {
             self.launch(
@@ -1853,7 +1885,7 @@ impl Inkling2GpuEngine {
                     3072,
                     b_len,
                 );
-            } else if b_len == 1 {
+            } else if crate::generated_low_ir::ink2_is_single_row_1208_ir(b_len as u64) {
                 return self.enqueue_quant_q8_64(stream, attn_out_ptr, 3072);
             } else {
                 return self.enqueue_quant_q8_64_b(stream, attn_out_ptr, 3072, b_len);
@@ -1873,7 +1905,7 @@ impl Inkling2GpuEngine {
                 (&mut pq8 as *mut _) as *mut c_void,
                 (&mut psc as *mut _) as *mut c_void,
             ];
-            if b_len == 1 {
+            if crate::generated_low_ir::ink2_is_single_row_1208_ir(b_len as u64) {
                 self.launch_pdl(stream, f_comb_dyn, (24, 1), 128, &mut comb_args)
             } else {
                 self.launch(stream, f_comb_dyn, (24, b_len as u32), 128, &mut comb_args)
@@ -1890,7 +1922,7 @@ impl Inkling2GpuEngine {
                 (&mut pq8 as *mut _) as *mut c_void,
                 (&mut psc as *mut _) as *mut c_void,
             ];
-            if b_len == 1 {
+            if crate::generated_low_ir::ink2_is_single_row_1208_ir(b_len as u64) {
                 self.launch_pdl(stream, f_comb_q8, (24, 1), 128, &mut comb_args)
             } else {
                 self.launch(stream, f_comb_q8, (24, b_len as u32), 128, &mut comb_args)
@@ -1912,7 +1944,7 @@ impl Inkling2GpuEngine {
                 128,
                 &mut comb_args,
             )?;
-            if b_len == 1 {
+            if crate::generated_low_ir::ink2_is_single_row_1208_ir(b_len as u64) {
                 self.enqueue_quant_q8_64(stream, attn_out_ptr, 3072)
             } else {
                 self.enqueue_quant_q8_64_b(stream, attn_out_ptr, 3072, b_len)
@@ -1970,7 +2002,7 @@ impl Inkling2GpuEngine {
             (&mut pids as *mut _) as *mut c_void,
             (&mut pact as *mut _) as *mut c_void,
         ];
-        const TILE: usize = 192;
+        const TILE: usize = crate::generated_spec::INK2_PREFILL_FF_TILE_SSOT;
         const { assert!(FF.is_multiple_of(TILE)) };
         let scratch = &self.prefill.layer_workspace.pair_output;
         let staged_up = s13
@@ -1981,7 +2013,9 @@ impl Inkling2GpuEngine {
             // The singleton visit uses dedicated activation buffers. Its prefill
             // workspace is free, and both kernels run on the same compute stream.
             let mut staged = scratch.ptr;
-            for channel in (0..FF).step_by(TILE) {
+            for channel in (0..crate::generated_spec::INK2_FF_SSOT)
+                .step_by(crate::generated_spec::INK2_PREFILL_FF_TILE_SSOT)
+            {
                 let mut start = channel as i32;
                 let mut copy_args = [
                     (&mut pw13 as *mut _) as *mut c_void,

@@ -7,7 +7,11 @@ impl Inkling2GpuEngine {
     /// Computes greedy argmax predictions for ALL `B` input tokens in one forward pass!
     pub fn forward_verify_batch_tokens(&mut self, tokens: &[u32]) -> Result<Vec<u32>, String> {
         assert!(!tokens.is_empty() && tokens.len() <= MAX_SPEC_TOKENS);
-        if self.host_pos + tokens.len() > self.max_ctx {
+        if !crate::generated_low_ir::ink2_ctx_fits_1208_ir(
+            self.host_pos as u64,
+            tokens.len() as u64,
+            self.max_ctx as u64,
+        ) {
             return Err(format!("verify batch exceeded max_ctx ({})", self.max_ctx));
         }
         let b_len = tokens.len();
@@ -126,7 +130,7 @@ impl Inkling2GpuEngine {
         self.ctx.sync_compute()?;
         let neg_inf = f32::NEG_INFINITY.to_bits();
         let think_idx = crate::tiktoken::TOK_CONTENT_THINKING as usize;
-        if think_idx < VOCAB {
+        if crate::generated_low_ir::ink2_df2_token_valid_1208_ir(think_idx as u64) {
             let dst = self.d_logits.ptr + (think_idx * 4) as u64;
             unsafe {
                 check_cu(
@@ -164,12 +168,15 @@ impl Inkling2GpuEngine {
     /// step of that sequence, so the tokens equal `select_seq(s)` + `forward_greedy_token`.
     pub fn decode_round(&mut self, seqs: &[usize], tokens: &[u32]) -> Result<Vec<u32>, String> {
         let b_len = seqs.len();
-        let max_rows = if self.n_seqs > 1 {
-            MAX_MS_ROWS.min(self.prefill.capacity)
-        } else {
-            MAX_SPEC_TOKENS
-        };
-        if b_len == 0 || b_len > max_rows || tokens.len() != b_len {
+        let max_rows = crate::generated_low_ir::ink2_ms_max_rows_1208_ir(
+            self.n_seqs as u64,
+            self.prefill.capacity as u64,
+        ) as usize;
+        if !crate::generated_low_ir::ink2_ms_rows_valid_1208_ir(
+            b_len as u64,
+            max_rows as u64,
+            tokens.len() as u64,
+        ) {
             return Err(format!(
                 "decode_round: 1..={max_rows} rows with one token each"
             ));
@@ -184,15 +191,22 @@ impl Inkling2GpuEngine {
             Vec::new()
         };
         for (i, &s) in seqs.iter().enumerate() {
-            if s >= self.n_seqs || seqs[..i].contains(&s) {
+            if !crate::generated_low_ir::ink2_df2_select_seq_valid_1208_ir(
+                s as u64,
+                self.n_seqs as u64,
+            ) || seqs[..i].contains(&s)
+            {
                 return Err(format!("decode_round: bad or repeated sequence {s}"));
             }
-            let pos = if s == self.cur_seq {
+            let pos = if crate::generated_low_ir::ink2_is_cur_seq_1208_ir(
+                s as u64,
+                self.cur_seq as u64,
+            ) {
                 self.host_pos
             } else {
                 self.seq_pos[s]
             };
-            if pos + 1 > self.max_ctx {
+            if !crate::generated_low_ir::ink2_ctx_fits_1208_ir(pos as u64, 1, self.max_ctx as u64) {
                 return Err(format!("decode_round: sequence {s} reached max_ctx"));
             }
             rows.push(pos as i32);
@@ -252,7 +266,7 @@ impl Inkling2GpuEngine {
             )
         } else if let Some(g) = self.ms_graphs.get(&b_len) {
             g.replay()
-        } else if hits >= 2 {
+        } else if crate::generated_low_ir::ink2_graph_capture_ready_1208_ir(hits as u64) {
             let ctx_clone = Arc::clone(&self.ctx);
             let tok_ptr = self.d_ms_tokens.ptr;
             match CapturedGraphExec::capture(&ctx_clone, |stream| {
@@ -278,7 +292,7 @@ impl Inkling2GpuEngine {
         r?;
         self.ctx.sync_compute()?;
         for &s in seqs {
-            if s == self.cur_seq {
+            if crate::generated_low_ir::ink2_is_cur_seq_1208_ir(s as u64, self.cur_seq as u64) {
                 self.host_pos += 1;
             } else {
                 self.seq_pos[s] += 1;
@@ -334,7 +348,12 @@ impl Inkling2GpuEngine {
     pub fn verify_round(&mut self, runs: &[(usize, &[u32])]) -> Result<Vec<Vec<u32>>, String> {
         let b_len: usize = runs.iter().map(|r| r.1.len()).sum();
         let max_rows = MAX_MS_ROWS.min(self.prefill.capacity);
-        if runs.is_empty() || b_len > max_rows {
+        if !crate::generated_low_ir::ink2_ms_rows_valid_1208_ir(
+            b_len as u64,
+            max_rows as u64,
+            b_len as u64,
+        ) || runs.is_empty()
+        {
             return Err(format!("verify_round: 1..={max_rows} rows"));
         }
         if self.attn_split_g == 0 {
@@ -358,15 +377,27 @@ impl Inkling2GpuEngine {
         let mut js = Vec::with_capacity(b_len);
         let mut tokens = Vec::with_capacity(b_len);
         for (i, &(s, toks)) in runs.iter().enumerate() {
-            if s >= self.n_seqs || runs[..i].iter().any(|r| r.0 == s) || toks.is_empty() {
+            if !crate::generated_low_ir::ink2_verify_run_valid_1208_ir(
+                s as u64,
+                self.n_seqs as u64,
+                toks.len() as u64,
+            ) || runs[..i].iter().any(|r| r.0 == s)
+            {
                 return Err(format!("verify_round: bad, repeated or empty sequence {s}"));
             }
-            let pos = if s == self.cur_seq {
+            let pos = if crate::generated_low_ir::ink2_is_cur_seq_1208_ir(
+                s as u64,
+                self.cur_seq as u64,
+            ) {
                 self.host_pos
             } else {
                 self.seq_pos[s]
             };
-            if pos + toks.len() > self.max_ctx {
+            if !crate::generated_low_ir::ink2_ctx_fits_1208_ir(
+                pos as u64,
+                toks.len() as u64,
+                self.max_ctx as u64,
+            ) {
                 return Err(format!("verify_round: sequence {s} would pass max_ctx"));
             }
             let gpos = self
@@ -468,13 +499,17 @@ impl Inkling2GpuEngine {
     /// by the next rounds, as in single-sequence speculative decoding.
     pub fn commit_verify_round(&mut self, keep: &[usize]) -> Result<(), String> {
         let runs = std::mem::take(&mut self.ms_verify_runs);
-        if keep.len() != runs.len() {
+        if !crate::generated_low_ir::ink2_commit_verify_len_match_1208_ir(
+            keep.len() as u64,
+            runs.len() as u64,
+        ) {
             return Err("commit_verify_round: one keep count per run".into());
         }
         let mut table = Vec::with_capacity(runs.len() * 4);
         let mut first = 0usize;
         for (&(s, len), &k) in runs.iter().zip(keep) {
-            if k == 0 || k > len {
+            if !crate::generated_low_ir::ink2_commit_verify_keep_valid_1208_ir(k as u64, len as u64)
+            {
                 return Err(format!("commit_verify_round: keep {k} outside 1..={len}"));
             }
             table.extend_from_slice(&[first as i32, k as i32, s as i32, 0]);
@@ -519,7 +554,7 @@ impl Inkling2GpuEngine {
         )?;
         self.ctx.sync_compute()?;
         for (&(s, _), &k) in runs.iter().zip(keep) {
-            if s == self.cur_seq {
+            if crate::generated_low_ir::ink2_is_cur_seq_1208_ir(s as u64, self.cur_seq as u64) {
                 self.host_pos += k;
             } else {
                 self.seq_pos[s] += k;
@@ -678,7 +713,7 @@ impl Inkling2GpuEngine {
             )?;
         }
         let n_drafts = reqs.iter().filter(|r| r.2 > 0).count();
-        if n_drafts >= 2
+        if crate::generated_low_ir::ink2_draft_batch_min_1208_ir(n_drafts as u64)
             && self.fns.q8_dp4a_gemm_b_ms4.is_some()
             && std::env::var("LEANSONIC_DRAFT_BATCH_UNEMBED").map_or(true, |v| v != "0")
         {
@@ -686,7 +721,10 @@ impl Inkling2GpuEngine {
         }
         let mut pending = Vec::with_capacity(reqs.len());
         for (i, &(seq, tok, max_k)) in reqs.iter().enumerate() {
-            let pos = if seq == self.cur_seq {
+            let pos = if crate::generated_low_ir::ink2_is_cur_seq_1208_ir(
+                seq as u64,
+                self.cur_seq as u64,
+            ) {
                 self.host_pos
             } else {
                 self.seq_pos[seq]
@@ -736,7 +774,10 @@ impl Inkling2GpuEngine {
         let clamped: Vec<(usize, u32, usize)> = reqs
             .iter()
             .map(|&(seq, tok, max_k)| {
-                let pos = if seq == self.cur_seq {
+                let pos = if crate::generated_low_ir::ink2_is_cur_seq_1208_ir(
+                    seq as u64,
+                    self.cur_seq as u64,
+                ) {
                     self.host_pos
                 } else {
                     self.seq_pos[seq]
@@ -800,7 +841,10 @@ impl Inkling2GpuEngine {
         let mut pending = vec![(0usize, 0.0f32, usize::MAX); n];
         let mut slot = 0usize;
         for (i, &(seq, tok, max_k)) in reqs.iter().enumerate() {
-            let pos = if seq == self.cur_seq {
+            let pos = if crate::generated_low_ir::ink2_is_cur_seq_1208_ir(
+                seq as u64,
+                self.cur_seq as u64,
+            ) {
                 self.host_pos
             } else {
                 self.seq_pos[seq]
@@ -828,7 +872,7 @@ impl Inkling2GpuEngine {
                 max_k,
                 Some(dst),
             )?;
-            if k > 0 {
+            if crate::generated_low_ir::ink2_df2_has_rows_1208_ir(k as u64) {
                 pending[i] = (k, tau, slot);
                 slot += 1;
                 unsafe {
@@ -840,7 +884,7 @@ impl Inkling2GpuEngine {
             }
         }
         // Phase B: one unembed GEMM over all `7 slot` rows on draft stream 0.
-        if slot > 0 {
+        if crate::generated_low_ir::ink2_df2_has_rows_1208_ir(slot as u64) {
             let s0 = self.draft_streams[0];
             for (i, p) in pending.iter().enumerate() {
                 if p.2 != usize::MAX && i != 0 {
@@ -963,7 +1007,11 @@ impl Inkling2GpuEngine {
     /// context does. Used by `bench` (`LEANSONIC_BENCH_DECODE_AT`) to time long-context decode
     /// without a multi-minute prefill.
     pub fn bench_jump_position(&mut self, pos: usize) -> Result<(), String> {
-        if pos < self.host_pos || pos >= self.max_ctx {
+        if !crate::generated_low_ir::ink2_bench_pos_valid_1208_ir(
+            pos as u64,
+            self.host_pos as u64,
+            self.max_ctx as u64,
+        ) {
             return Err(format!(
                 "bench_jump_position: {pos} must be in [{}, {})",
                 self.host_pos, self.max_ctx
@@ -984,7 +1032,7 @@ impl Inkling2GpuEngine {
 
     /// `O(1)` Rewind of all 48 slots' `short_conv4` histories + `*d_pos` / `host_pos` (`keep < b_len`).
     pub fn rewind_speculative(&mut self, keep: usize, b_len: usize) -> Result<(), String> {
-        if keep < b_len {
+        if crate::generated_low_ir::ink2_need_rewind_1208_ir(keep as u64, b_len as u64) {
             let mut pseq = self.d_conv_seq.ptr;
             let mut phist = self.d_conv_hist_ptrs.ptr + (self.cur_seq * N_SLOT * 4 * 8) as u64;
             let mut ppos = self.d_pos.ptr;
@@ -1038,14 +1086,14 @@ impl Inkling2GpuEngine {
         prompt_tokens: &[u32],
         mut on_token: impl FnMut(u32),
     ) -> Result<(Vec<u32>, u32), String> {
-        if n_gen == 0 {
+        if !crate::generated_low_ir::ink2_df2_has_rows_1208_ir(n_gen as u64) {
             return Ok((Vec::new(), first_next));
         }
 
         let mut out_ids = Vec::with_capacity(n_gen);
         let mut cur_tok = first_next;
 
-        if self.spec_k == 0 {
+        if crate::generated_low_ir::ink2_spec_disabled_1208_ir(self.spec_k as u64) {
             for step in 0..n_gen {
                 if Some(cur_tok) == stop_tok {
                     break;
@@ -1104,12 +1152,18 @@ impl Inkling2GpuEngine {
                 .and_then(|v| v.parse().ok())
                 .filter(|&k| k >= 1)
                 .unwrap_or(if has_neural {
-                    if self.spilled_expert_layers >= 3 || !self.stage_host_up {
+                    if crate::generated_low_ir::ink2_spilled_fallback_1208_ir(
+                        self.spilled_expert_layers as u64,
+                    ) || !self.stage_host_up
+                    {
                         2
                     } else {
                         3
                     }
-                } else if self.spilled_expert_layers >= 3 || !self.stage_host_up {
+                } else if crate::generated_low_ir::ink2_spilled_fallback_1208_ir(
+                    self.spilled_expert_layers as u64,
+                ) || !self.stage_host_up
+                {
                     4
                 } else {
                     5
@@ -1199,7 +1253,10 @@ impl Inkling2GpuEngine {
             if drafts.is_empty() {
                 if pause_enabled && has_neural && !paused && max_draft > 0 {
                     zero_streak += 1;
-                    if zero_streak >= pause_after {
+                    if crate::generated_low_ir::ink2_streak_paused_1208_ir(
+                        zero_streak as u64,
+                        pause_after as u64,
+                    ) {
                         pause_left = pause_len;
                         pause_len = (pause_len * 2).min(64);
                         zero_streak = 0;
@@ -1211,7 +1268,12 @@ impl Inkling2GpuEngine {
                     full_hist.push(cur_tok);
                 }
                 steps_done += 1;
-                if stop_tok.is_some() && out_ids.len() >= n_gen {
+                if stop_tok.is_some()
+                    && crate::generated_low_ir::ink2_gen_limit_reached_1208_ir(
+                        out_ids.len() as u64,
+                        n_gen as u64,
+                    )
+                {
                     break;
                 }
                 let solo_t0 = step_t0.map(|_| Instant::now());
@@ -1264,7 +1326,7 @@ impl Inkling2GpuEngine {
                     slower_than_solo = true;
                 }
             }
-            if accepted > 0 {
+            if crate::generated_low_ir::ink2_df2_has_rows_1208_ir(accepted as u64) {
                 zero_streak = 0;
                 // An accepted draft resets the pause only when drafting is not losing to solo.
                 if !slower_than_solo {
@@ -1272,7 +1334,10 @@ impl Inkling2GpuEngine {
                 }
             } else if pause_enabled {
                 zero_streak += 1;
-                if zero_streak >= pause_after {
+                if crate::generated_low_ir::ink2_streak_paused_1208_ir(
+                    zero_streak as u64,
+                    pause_after as u64,
+                ) {
                     pause_left = pause_len;
                     pause_len = (pause_len * 2).min(64);
                     zero_streak = 0;
@@ -1286,7 +1351,7 @@ impl Inkling2GpuEngine {
             let keep = verified - usize::from(terminal);
             // A verify round starts with a non-stop token and rem_steps >= 2.
             debug_assert!(keep > 0);
-            if keep < b_len {
+            if crate::generated_low_ir::ink2_need_rewind_1208_ir(keep as u64, b_len as u64) {
                 self.rewind_speculative(keep, b_len)?;
             }
             self.enqueue_drafter_context(keep)?;
@@ -1439,13 +1504,28 @@ impl Inkling2GpuEngine {
                 self.fns.ctrl_down_r4_b,
                 self.fns.ctrl_down_r8_b,
             ) {
-                (Some(f), _, _) if b_len >= 64 && self.ms_rows.get() == 0 => {
+                (Some(f), _, _)
+                    if crate::generated_low_ir::ink2_batch_ge64_single_seq_1208_ir(
+                        b_len as u64,
+                        self.ms_rows.get(),
+                    ) =>
+                {
                     (f, (8, n_ctrls * b_u32.div_ceil(2)))
                 }
-                (_, Some(f), _) if (2..=12).contains(&(n_ctrls * b_u32)) => {
+                (_, Some(f), _)
+                    if crate::generated_low_ir::ink2_ctrl_apply_mid_work_1208_ir(
+                        (n_ctrls * b_u32) as u64,
+                    ) =>
+                {
                     (f, (16, n_ctrls * b_u32))
                 }
-                (_, _, Some(f)) if n_ctrls * b_u32 >= 2 => (f, (8, n_ctrls * b_u32)),
+                (_, _, Some(f))
+                    if crate::generated_low_ir::ink2_draft_batch_min_1208_ir(
+                        (n_ctrls * b_u32) as u64,
+                    ) =>
+                {
+                    (f, (8, n_ctrls * b_u32))
+                }
                 _ => (self.fns.ctrl_down_b, (64, n_ctrls * b_u32)),
             };
             self.launch(stream, down, grid, 256, &mut args1)?;
@@ -1483,7 +1563,10 @@ impl Inkling2GpuEngine {
             (&mut p_forget as *mut _) as *mut c_void,
             (&mut b_i32 as *mut _) as *mut c_void,
         ];
-        if b_len >= 16 && self.ms_rows.get() == 0 {
+        if crate::generated_low_ir::ink2_batch_ge16_single_seq_1208_ir(
+            b_len as u64,
+            self.ms_rows.get(),
+        ) {
             if let Some(f_t8) = self.fns.ctrl_apply_t8_b {
                 return self.launch(
                     stream,
@@ -1657,14 +1740,20 @@ impl Inkling2GpuEngine {
             }
         }
         let grid_x = (rows as u32).div_ceil(16);
-        if b_len <= MAX_SPEC_TOKENS
-            && cols <= 3072
+        if crate::generated_low_ir::ink2_is_spec_batch_1208_ir(b_len as u64)
+            && cols <= crate::generated_spec::INK2_DF2_FAST_GEMM_COLS_SSOT
             && std::env::var("LEANSONIC_Q8_R8_B8").map_or(true, |v| v != "0")
         {
-            if cols == 2304 {
+            if crate::generated_low_ir::ink2_shape_eq_1208_ir(
+                cols as u64,
+                crate::generated_spec::INK2_D_SSOT as u64,
+            ) {
                 if let Some(f_c2304) = self.fns.q8_gemm_c2304_r8_b8 {
                     let tiles = (rows as u32).div_ceil(8);
-                    let gx = if rows > 16_384 { tiles.min(990) } else { tiles };
+                    let gx = crate::generated_low_ir::ink2_q8_c2304_grid_x_1208_ir(
+                        rows as u64,
+                        tiles as u64,
+                    ) as u32;
                     let mut r8_args: [*mut c_void; 9] = [
                         (&mut pw as *mut _) as *mut c_void,
                         (&mut pws as *mut _) as *mut c_void,
@@ -1678,7 +1767,11 @@ impl Inkling2GpuEngine {
                     ];
                     return self.launch(stream, f_c2304, (gx, 1), 256, &mut r8_args);
                 }
-            } else if cols == 3072 && softcap == 0.0 {
+            } else if crate::generated_low_ir::ink2_shape_eq_1208_ir(
+                cols as u64,
+                crate::generated_spec::INK2_DF2_FAST_GEMM_COLS_SSOT as u64,
+            ) && softcap == 0.0
+            {
                 if let Some(f_c3072) = self.fns.q8_gemm_c3072_r8_b8 {
                     let gx = (rows as u32).div_ceil(8);
                     let mut r8_args: [*mut c_void; 8] = [
@@ -1695,7 +1788,7 @@ impl Inkling2GpuEngine {
                 }
             }
         }
-        if b_len <= 8 && cols <= 3072 {
+        if crate::generated_low_ir::ink2_q8_b8_fast_ok_1208_ir(b_len as u64, cols as u64) {
             if let Some(f_b8) = self.fns.q8_dp4a_gemm_b8_fast {
                 return self.launch(stream, f_b8, (grid_x, 1), 256, &mut args);
             }
@@ -1703,7 +1796,9 @@ impl Inkling2GpuEngine {
         let grid_y = (b_len as u32).div_ceil(8);
         // #107 / #420: multi-sequence and `9..=16` verify rounds use `ink2_q8_dp4a_gemm_b`
         // arithmetic with 4 or 8 token tiles per block, loading each weight fragment once.
-        if (self.ms_rows.get() != 0 || b_len <= MAX_SPEC_TOKENS) && self.ms_gemm_tiles {
+        if crate::generated_low_ir::ink2_q8_verify_row_ok_1208_ir(b_len as u64, self.ms_rows.get())
+            && self.ms_gemm_tiles
+        {
             let wide = grid_y > 4;
             let f = if wide {
                 self.fns.q8_dp4a_gemm_b_ms8
@@ -1745,7 +1840,12 @@ impl Inkling2GpuEngine {
         do_res_add: i32,
     ) -> Result<bool, String> {
         // Multi-sequence rounds keep per-row histories (`ink2_short_conv4_ms`).
-        if !self.par_conv || b_len < 32 || self.ms_rows.get() != 0 {
+        if !self.par_conv
+            || !crate::generated_low_ir::ink2_par_conv_eligible_1208_ir(
+                b_len as u64,
+                self.ms_rows.get(),
+            )
+        {
             return Ok(false);
         }
         let (Some(f_par), Some(f_commit)) = (
@@ -1843,13 +1943,13 @@ impl Inkling2GpuEngine {
         let mut hsf = (hist_seq_bytes / 4) as i32;
         let grid = ((channels as u32).div_ceil(256), b_len as u32);
         let xrec_base = self.ms_xrec.get();
-        if xrec_base != 0 {
+        if crate::generated_low_ir::ink2_flag_set_1208_ir(xrec_base) {
             // Verify round: rows read earlier rows of their sequence; histories are committed
             // afterwards (`commit_verify_round`).
             let mut p_j = self.d_ms_j.ptr;
             let mut p_x = xrec_base
                 + ((slot_idx * CONV_XREC_SLOT_FLOATS + kind_off * MAX_MS_ROWS) * 4) as u64;
-            if save_prev != 0 {
+            if crate::generated_low_ir::ink2_flag_set_1208_ir(save_prev) {
                 let f = self
                     .fns
                     .short_conv4_save_vms
@@ -1901,7 +2001,7 @@ impl Inkling2GpuEngine {
             ];
             return self.launch(stream, f, grid, 256, &mut args);
         }
-        if save_prev != 0 {
+        if crate::generated_low_ir::ink2_flag_set_1208_ir(save_prev) {
             let f = self
                 .fns
                 .short_conv4_save_ms

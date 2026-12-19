@@ -74,23 +74,23 @@ pub fn inline_inkling2_cuda(source: &str) -> String {
     crate::certified_head::inline_cuda(&ink2)
 }
 
-pub const D: usize = 2304;
-pub const N_LAYER: usize = 24;
-pub const N_SLOT: usize = 48;
-pub const N_HEAD: usize = 24;
-pub const N_KV: usize = 8;
-pub const HD: usize = 128;
-pub const N_REL: usize = 16;
-pub const EXTENT: usize = 1024;
-pub const N_EXP: usize = 128;
-pub const TOP_K: usize = 8;
-pub const FF: usize = 1152;
-pub const RANK: usize = 64;
-pub const VOCAB: usize = 200_058;
+pub const D: usize = crate::generated_spec::INK2_D_SSOT;
+pub const N_LAYER: usize = crate::generated_spec::INK2_N_LAYER_SSOT;
+pub const N_SLOT: usize = crate::generated_spec::INK2_N_SLOT_SSOT;
+pub const N_HEAD: usize = crate::generated_spec::INK2_N_HEAD_SSOT;
+pub const N_KV: usize = crate::generated_spec::INK2_N_KV_SSOT;
+pub const HD: usize = crate::generated_spec::INK2_HD_SSOT;
+pub const N_REL: usize = crate::generated_spec::INK2_N_REL_SSOT;
+pub const EXTENT: usize = crate::generated_spec::INK2_EXTENT_SSOT;
+pub const N_EXP: usize = crate::generated_spec::INK2_N_EXP_SSOT;
+pub const TOP_K: usize = crate::generated_spec::INK2_TOP_K_SSOT;
+pub const FF: usize = crate::generated_spec::INK2_FF_SSOT;
+pub const RANK: usize = crate::generated_spec::INK2_RANK_SSOT;
+pub const VOCAB: usize = crate::generated_spec::INK2_VOCAB_SSOT;
 /// Largest engine (`LEANSONIC_SEQS`) that drafts with DFlash 2 (#317 Track 3): with BF16 K/V
 /// rings (`43.2 MB/seq`), `>= 24 GiB` GPUs support up to `C = 64` concurrent sequences while
 /// `16 GiB` SKUs auto-cap at `8` to preserve target MoE VRAM residency (`df2_auto_max_seqs`).
-pub const DF2_MAX_SEQS: usize = 64;
+pub const DF2_MAX_SEQS: usize = crate::generated_spec::INK2_DF2_MAX_SEQS_SSOT;
 
 /// VRAM-aware automatic DFlash 2 concurrency cap (#317 Track 3).
 /// Returns `64` on `>= 24 GiB` SKUs, `8` on `< 24 GiB` SKUs, or `LEANSONIC_DF2_MAX_SEQS` if set.
@@ -100,11 +100,7 @@ pub fn df2_auto_max_seqs(total_vram_bytes: usize) -> usize {
             return n.clamp(1, DF2_MAX_SEQS);
         }
     }
-    if total_vram_bytes >= (24usize << 30) {
-        DF2_MAX_SEQS
-    } else {
-        8
-    }
+    crate::generated_low_ir::ink2_df2_auto_max_seqs_1208_ir(total_vram_bytes as u64) as usize
 }
 
 /// Online drafter choice for one sequence when DFlash 2 and DSpark are both loaded (#177):
@@ -126,10 +122,10 @@ struct DraftSel {
 
 impl DraftSel {
     const DRAFT_MS: [f32; 2] = [0.9, 1.0];
-    const BASE_MS: f32 = 6.0;
-    const ROW_MS: f32 = 0.5;
-    const EXPLORE: u32 = 32;
-    const EMA: f32 = 0.05;
+    const BASE_MS: f32 = crate::generated_spec::INK2_BASE_MS_TENTHS_SSOT as f32 / 10.0;
+    const ROW_MS: f32 = crate::generated_spec::INK2_ROW_MS_TENTHS_SSOT as f32 / 10.0;
+    const EXPLORE: u32 = crate::generated_spec::INK2_DRAFT_SEL_EXPLORE_SSOT;
+    const EMA: f32 = crate::generated_spec::INK2_EMA_BPS_SSOT as f32 / 10_000.0;
 
     fn score(&self, d: usize) -> f32 {
         (1.0 + self.acc[d]) / (Self::BASE_MS + Self::DRAFT_MS[d] + Self::ROW_MS * self.rows[d])
@@ -137,10 +133,10 @@ impl DraftSel {
 
     fn pick(&mut self) -> usize {
         // DFlash 2 first; DSpark once DFlash 2 has three rounds, then the better one.
-        if self.n[0] < 4 {
+        if crate::generated_low_ir::ink2_draft_sel_needs_warmup_1208_ir(self.n[0] as u64) {
             return 0;
         }
-        if self.n[1] < 4 {
+        if crate::generated_low_ir::ink2_draft_sel_needs_warmup_1208_ir(self.n[1] as u64) {
             return 1;
         }
         let other = 1 - self.best;
@@ -149,12 +145,17 @@ impl DraftSel {
         }
         // Retry the other drafter every 8 rounds until it has 12 samples, then every
         // `EXPLORE` rounds.
-        let every = if self.n[1 - self.best] < 12 {
-            8
-        } else {
-            Self::EXPLORE
-        };
-        if self.since_other >= every {
+        let every = crate::generated_low_ir::ink2_draft_sel_explore_every_1208_ir(
+            self.n[1 - self.best] as u64,
+        ) as u32;
+        debug_assert!(
+            every == Self::EXPLORE
+                || every == crate::generated_spec::INK2_DRAFT_SEL_FAST_EXPLORE_SSOT
+        );
+        if crate::generated_low_ir::ink2_draft_sel_should_explore_1208_ir(
+            self.since_other as u64,
+            every as u64,
+        ) {
             self.since_other = 0;
             return 1 - self.best;
         }
@@ -171,28 +172,28 @@ impl DraftSel {
         self.rows[d] += w * (r - self.rows[d]);
     }
 }
-pub const PADDED_VOCAB: usize = 201_024;
-pub const GLOBAL_LAYERS: [usize; 4] = [5, 11, 17, 23];
+pub const PADDED_VOCAB: usize = crate::generated_spec::INK2_PADDED_VOCAB_SSOT;
+pub const GLOBAL_LAYERS: [usize; 4] = crate::generated_spec::INK2_GLOBAL_LAYERS_SSOT;
 /// #80: GPUs with at most this much VRAM (16 GB cards report ~15.5-15.9 GiB) default to INT8
 /// global KV when `max_ctx > AUTO_INT8_KV_MIN_CTX` and `LEANSONIC_KV` is unset.
-const AUTO_INT8_KV_MAX_VRAM: usize = 16_896 << 20; // 16.5 GiB
-const AUTO_INT8_KV_MIN_CTX: usize = 8_192;
-pub const MAX_BATCH_TOKENS: usize = 16384;
+const AUTO_INT8_KV_MAX_VRAM: usize = crate::generated_spec::INK2_AUTO_INT8_KV_MAX_VRAM_SSOT;
+const AUTO_INT8_KV_MIN_CTX: usize = crate::generated_spec::INK2_AUTO_INT8_KV_MIN_CTX_SSOT;
+pub const MAX_BATCH_TOKENS: usize = crate::generated_spec::INK2_MAX_BATCH_TOKENS_SSOT;
 /// Rows of one multi-sequence decode round (#107) when `LEANSONIC_SEQS` > 1.
-pub const MAX_MS_ROWS: usize = 64;
-const NVFP4_LAYERS: usize = 20;
-const EXPERT_PAGE: usize = 64;
-pub const MAX_SPEC_TOKENS: usize = 16;
-pub const TAP_SLOTS: [usize; 3] = [4, 28, 46];
-const CONV_SEQ_STEPS: usize = MAX_SPEC_TOKENS + 3; // 19
-const CONV_SEQ_SLOT_FLOATS: usize = (1024 + 1024 + D + D) * CONV_SEQ_STEPS; // 6656 * 19 = 126,464
+pub const MAX_MS_ROWS: usize = crate::generated_spec::INK2_MAX_MS_ROWS_SSOT;
+const NVFP4_LAYERS: usize = crate::generated_spec::INK2_NVFP4_LAYERS_SSOT;
+const EXPERT_PAGE: usize = crate::generated_spec::INK2_EXPERT_PAGE_SSOT;
+pub const MAX_SPEC_TOKENS: usize = crate::generated_spec::INK2_MAX_SPEC_TOKENS_SSOT;
+pub const TAP_SLOTS: [usize; 3] = crate::generated_spec::INK2_TAP_SLOTS_SSOT;
+const CONV_SEQ_STEPS: usize = crate::generated_spec::INK2_CONV_SEQ_STEPS_SSOT; // 19
+const CONV_SEQ_SLOT_FLOATS: usize = crate::generated_spec::INK2_CONV_SEQ_SLOT_FLOATS_SSOT; // 6656 * 19 = 126,464
 /// Verify-round `short_conv4` inputs per slot: `(1024 + 1024 + D + D) * MAX_MS_ROWS` floats.
-const CONV_XREC_SLOT_FLOATS: usize = (1024 + 1024 + D + D) * MAX_MS_ROWS;
-const QRGS_ROWS: usize = N_HEAD * HD + N_REL * N_HEAD + N_HEAD * HD + N_HEAD; // 6552
-const SWA_K_OFFSET: usize = QRGS_ROWS; // 6552
-const SWA_V_OFFSET: usize = QRGS_ROWS + N_KV * HD; // 7576
-const SWA_ALL_ROWS: usize = QRGS_ROWS + 2 * N_KV * HD; // 8600
-const SHORT_UNSPLIT_CTX: usize = 2048;
+const CONV_XREC_SLOT_FLOATS: usize = crate::generated_spec::INK2_CONV_XREC_SLOT_FLOATS_SSOT;
+const QRGS_ROWS: usize = crate::generated_spec::INK2_QRGS_ROWS_SSOT; // 6552
+const SWA_K_OFFSET: usize = crate::generated_spec::INK2_SWA_K_OFFSET_SSOT; // 6552
+const SWA_V_OFFSET: usize = crate::generated_spec::INK2_SWA_V_OFFSET_SSOT; // 7576
+const SWA_ALL_ROWS: usize = crate::generated_spec::INK2_SWA_ALL_ROWS_SSOT; // 8600
+const SHORT_UNSPLIT_CTX: usize = crate::generated_spec::INK2_SHORT_UNSPLIT_CTX_SSOT;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum BatchHeadMode {
@@ -340,11 +341,23 @@ impl<'a> NativeQ8Codes<'a> {
         match (st.get(name), st.get(&format!("{name}.rans_v1"))) {
             (None, None) => Ok(None),
             (Some(t), None)
-                if t.dtype == "I8" && t.shape == [rows, cols] && t.data.len() == rows * cols =>
+                if t.dtype == "I8"
+                    && t.shape == [rows, cols]
+                    && crate::generated_low_ir::ink2_shape_eq_1208_ir(
+                        t.data.len() as u64,
+                        (rows * cols) as u64,
+                    ) =>
             {
                 Ok(Some(Self::Raw(t.data)))
             }
-            (None, Some(t)) if t.dtype == "U8" && t.shape == [t.data.len()] => {
+            (None, Some(t))
+                if t.dtype == "U8"
+                    && t.shape.len() == 1
+                    && crate::generated_low_ir::ink2_shape_eq_1208_ir(
+                        t.shape[0] as u64,
+                        t.data.len() as u64,
+                    ) =>
+            {
                 crate::inkling_mxfp8::Matrix::parse(t.data, rows * cols)
                     .map(|m| Some(Self::Encoded(m)))
                     .map_err(|e| format!("{name}: {e}"))
@@ -375,11 +388,21 @@ fn native_q8_scales<'a>(
         (Some(s), None)
             if s.dtype == "F32"
                 && s.shape == [rows, blocks]
-                && s.data.len() == rows * blocks * 4 =>
+                && crate::generated_low_ir::ink2_shape_eq_1208_ir(
+                    s.data.len() as u64,
+                    (rows * blocks * 4) as u64,
+                ) =>
         {
             Ok(Some(std::borrow::Cow::Borrowed(s.data)))
         }
-        (None, Some(s)) if s.dtype == "U8" && s.shape == [s.data.len()] => {
+        (None, Some(s))
+            if s.dtype == "U8"
+                && s.shape.len() == 1
+                && crate::generated_low_ir::ink2_shape_eq_1208_ir(
+                    s.shape[0] as u64,
+                    s.data.len() as u64,
+                ) =>
+        {
             let raw = crate::inkling_q8_scales::unpack(s.data, rows * blocks)
                 .map_err(|error| format!("{name}: {error}"))?;
             Ok(Some(std::borrow::Cow::Owned(raw)))
@@ -399,7 +422,10 @@ fn load_output_head(
         (Some(w), None, None)
             if w.dtype == "BF16"
                 && w.shape == [PADDED_VOCAB, D]
-                && w.data.len() == PADDED_VOCAB * D * 2 =>
+                && crate::generated_low_ir::ink2_shape_eq_1208_ir(
+                    w.data.len() as u64,
+                    (PADDED_VOCAB * D * 2) as u64,
+                ) =>
         {
             repack_bf16_to_planar_q8_64(ctx, &w.data[..VOCAB * D * 2], VOCAB, D)
         }
@@ -672,20 +698,53 @@ impl<'a> ExpertScaleSource<'a> {
             st.get(&format!("{name}.mean8_v1")),
         ) {
             (Some(t), None, None, None, None)
-                if t.dtype == dtype && t.shape == shape && t.data.len() == count =>
+                if t.dtype == dtype
+                    && t.shape == shape
+                    && crate::generated_low_ir::ink2_shape_eq_1208_ir(
+                        t.data.len() as u64,
+                        count as u64,
+                    ) =>
             {
                 ExpertScaleSource::Raw(t.data)
             }
-            (None, Some(t), None, None, None) if t.dtype == "U8" && t.shape == [t.data.len()] => {
+            (None, Some(t), None, None, None)
+                if t.dtype == "U8"
+                    && t.shape.len() == 1
+                    && crate::generated_low_ir::ink2_shape_eq_1208_ir(
+                        t.shape[0] as u64,
+                        t.data.len() as u64,
+                    ) =>
+            {
                 ExpertScaleSource::RangeV1(t.data)
             }
-            (None, None, Some(t), None, None) if t.dtype == "U8" && t.shape == [t.data.len()] => {
+            (None, None, Some(t), None, None)
+                if t.dtype == "U8"
+                    && t.shape.len() == 1
+                    && crate::generated_low_ir::ink2_shape_eq_1208_ir(
+                        t.shape[0] as u64,
+                        t.data.len() as u64,
+                    ) =>
+            {
                 ExpertScaleSource::RansV1(t.data)
             }
-            (None, None, None, Some(t), None) if t.dtype == "U8" && t.shape == [t.data.len()] => {
+            (None, None, None, Some(t), None)
+                if t.dtype == "U8"
+                    && t.shape.len() == 1
+                    && crate::generated_low_ir::ink2_shape_eq_1208_ir(
+                        t.shape[0] as u64,
+                        t.data.len() as u64,
+                    ) =>
+            {
                 ExpertScaleSource::NeighborV1(t.data, shape[2])
             }
-            (None, None, None, None, Some(t)) if t.dtype == "U8" && t.shape == [t.data.len()] => {
+            (None, None, None, None, Some(t))
+                if t.dtype == "U8"
+                    && t.shape.len() == 1
+                    && crate::generated_low_ir::ink2_shape_eq_1208_ir(
+                        t.shape[0] as u64,
+                        t.data.len() as u64,
+                    ) =>
+            {
                 ExpertScaleSource::MeanV1(t.data, shape[2])
             }
             _ => {
@@ -704,8 +763,11 @@ impl<'a> ExpertScaleSource<'a> {
     ) -> Result<(), String> {
         match self {
             Self::Raw(bytes) => {
-                const TILE: usize = 1 << 20;
-                for (i, tile) in bytes.chunks(TILE).enumerate() {
+                const TILE: usize = crate::generated_spec::INK2_UPLOAD_TILE_BYTES_SSOT;
+                for (i, tile) in bytes
+                    .chunks(crate::generated_spec::INK2_UPLOAD_TILE_BYTES_SSOT)
+                    .enumerate()
+                {
                     emit(i * TILE, tile)?;
                 }
                 Ok(())
@@ -1079,8 +1141,17 @@ struct LayerWorkspace {
 
 impl LayerWorkspace {
     fn new(pair_output: ArenaSlice, capacity: usize) -> Self {
-        const ATTENTION_FLOATS: usize = SWA_ALL_ROWS + 2 * 1056 + 2 * N_KV * HD + N_HEAD * HD + D;
-        const { assert!(ATTENTION_FLOATS <= TOP_K * D && D + N_EXP <= TOP_K * D) };
+        const ATTENTION_FLOATS: usize = SWA_ALL_ROWS
+            + 2 * (crate::generated_spec::INK2_GLOBAL_KV_ROWS_SSOT as usize)
+            + 2 * N_KV * HD
+            + N_HEAD * HD
+            + D;
+        const {
+            assert!(
+                ATTENTION_FLOATS <= crate::generated_spec::INK2_ATTN_FLOATS_BUDGET_SSOT
+                    && D + N_EXP <= crate::generated_spec::INK2_ATTN_FLOATS_BUDGET_SSOT
+            )
+        };
         const {
             assert!(
                 (D + N_EXP) * 4 + 3 * (2 * D) * 2 <= 38_912 && 38_912 + 3 * D * 4 <= TOP_K * D * 4
@@ -1430,7 +1501,10 @@ impl BasinKvRuntime {
     }
 
     fn reset_seq(&mut self, seq: usize) {
-        if seq < self.global_eff_pos.len() {
+        if crate::generated_low_ir::ink2_df2_select_seq_valid_1208_ir(
+            seq as u64,
+            self.global_eff_pos.len() as u64,
+        ) {
             self.global_eff_pos[seq] = 0;
             let base = seq * self.n_global;
             for st in &mut self.stores[base..base + self.n_global] {
@@ -1440,7 +1514,10 @@ impl BasinKvRuntime {
     }
 
     fn set_authority_spans(&mut self, seq: usize, spans: &[crate::basin_kv::RoleSpan]) {
-        if seq < self.global_eff_pos.len() {
+        if crate::generated_low_ir::ink2_df2_select_seq_valid_1208_ir(
+            seq as u64,
+            self.global_eff_pos.len() as u64,
+        ) {
             let base = seq * self.n_global;
             for st in &mut self.stores[base..base + self.n_global] {
                 st.set_authority_role_spans(spans);
@@ -1662,12 +1739,22 @@ pub(crate) fn read_bf16_weight<'a>(
         st.get(&format!("{name}.bf16fields_v1")),
     ) {
         (Some(t), None, None)
-            if t.dtype == "BF16" && t.shape == shape && t.data.len() == count * 2 =>
+            if t.dtype == "BF16"
+                && t.shape == shape
+                && crate::generated_low_ir::ink2_shape_eq_1208_ir(
+                    t.data.len() as u64,
+                    (count * 2) as u64,
+                ) =>
         {
             Ok(std::borrow::Cow::Borrowed(t.data))
         }
         (Some(t), None, None)
-            if t.dtype == "F32" && t.shape == shape && t.data.len() == count * 4 =>
+            if t.dtype == "F32"
+                && t.shape == shape
+                && crate::generated_low_ir::ink2_shape_eq_1208_ir(
+                    t.data.len() as u64,
+                    (count * 4) as u64,
+                ) =>
         {
             let mut out = Vec::with_capacity(count * 2);
             let (chunks, _) = t.data.as_chunks::<4>();
@@ -1684,12 +1771,26 @@ pub(crate) fn read_bf16_weight<'a>(
             }
             Ok(std::borrow::Cow::Owned(out))
         }
-        (None, Some(t), None) if t.dtype == "U8" && t.shape == [t.data.len()] => {
+        (None, Some(t), None)
+            if t.dtype == "U8"
+                && t.shape.len() == 1
+                && crate::generated_low_ir::ink2_shape_eq_1208_ir(
+                    t.shape[0] as u64,
+                    t.data.len() as u64,
+                ) =>
+        {
             crate::inkling_bf16_planes::unpack(t.data, count)
                 .map(std::borrow::Cow::Owned)
                 .map_err(|e| format!("{name}: {e}"))
         }
-        (None, None, Some(t)) if t.dtype == "U8" && t.shape == [t.data.len()] => {
+        (None, None, Some(t))
+            if t.dtype == "U8"
+                && t.shape.len() == 1
+                && crate::generated_low_ir::ink2_shape_eq_1208_ir(
+                    t.shape[0] as u64,
+                    t.data.len() as u64,
+                ) =>
+        {
             crate::inkling_bf16_planes::unpack_fields(t.data, count)
                 .map(std::borrow::Cow::Owned)
                 .map_err(|e| format!("{name}: {e}"))
@@ -1842,7 +1943,12 @@ impl<'a> ExpertMatrix<'a> {
                 })
             }
             (None, Some(t), None, None, None, None)
-                if t.dtype == "U8" && t.shape == [t.data.len()] =>
+                if t.dtype == "U8"
+                    && t.shape.len() == 1
+                    && crate::generated_low_ir::ink2_shape_eq_1208_ir(
+                        t.shape[0] as u64,
+                        t.data.len() as u64,
+                    ) =>
             {
                 Ok(Self::Packed {
                     bytes: t.data,
@@ -1851,7 +1957,13 @@ impl<'a> ExpertMatrix<'a> {
                 })
             }
             (None, None, Some(t), None, None, None)
-                if dtype == "U8" && t.dtype == "U8" && t.shape == [t.data.len()] =>
+                if dtype == "U8"
+                    && t.dtype == "U8"
+                    && t.shape.len() == 1
+                    && crate::generated_low_ir::ink2_shape_eq_1208_ir(
+                        t.shape[0] as u64,
+                        t.data.len() as u64,
+                    ) =>
             {
                 Ok(Self::Packed {
                     bytes: t.data,
@@ -1860,7 +1972,13 @@ impl<'a> ExpertMatrix<'a> {
                 })
             }
             (None, None, None, Some(t), None, None)
-                if dtype == "U8" && t.dtype == "U8" && t.shape == [t.data.len()] =>
+                if dtype == "U8"
+                    && t.dtype == "U8"
+                    && t.shape.len() == 1
+                    && crate::generated_low_ir::ink2_shape_eq_1208_ir(
+                        t.shape[0] as u64,
+                        t.data.len() as u64,
+                    ) =>
             {
                 Ok(Self::Packed {
                     bytes: t.data,
@@ -1871,15 +1989,28 @@ impl<'a> ExpertMatrix<'a> {
             (None, None, None, None, Some(t), None) | (None, None, None, None, None, Some(t))
                 if dtype == "U8"
                     && t.dtype == "U8"
-                    && t.shape == [t.data.len()]
+                    && t.shape.len() == 1
+                    && crate::generated_low_ir::ink2_shape_eq_1208_ir(
+                        t.shape[0] as u64,
+                        t.data.len() as u64,
+                    )
                     && shape.len() == 3
-                    && shape[0] == N_EXP
+                    && crate::generated_low_ir::ink2_shape_eq_1208_ir(
+                        shape[0] as u64,
+                        N_EXP as u64,
+                    )
                     && shape[2].is_multiple_of(8) =>
             {
                 let scale = st
                     .get(&format!("{name}_scale.mean8_v1"))
                     .ok_or_else(|| format!("missing companion mean scale frame for {name}"))?;
-                if scale.dtype != "U8" || scale.shape != [scale.data.len()] {
+                if scale.dtype != "U8"
+                    || scale.shape.len() != 1
+                    || !crate::generated_low_ir::ink2_shape_eq_1208_ir(
+                        scale.shape[0] as u64,
+                        scale.data.len() as u64,
+                    )
+                {
                     return Err(format!("invalid companion mean scale frame for {name}"));
                 }
                 Ok(Self::ScaleSplit {
@@ -1931,14 +2062,16 @@ impl<'a> ExpertMatrix<'a> {
         };
         let mut result = Vec::with_capacity(16 + count / 2);
         let mut index = [0u8; 256];
-        for symbol in 0..256 {
+        for symbol in 0..crate::generated_spec::INK2_DF2_RANK_SSOT {
             if tables
-                .as_chunks::<512>()
+                .as_chunks::<{ crate::generated_spec::INK2_MXFP8_TABLE_BYTES_SSOT }>()
                 .0
                 .iter()
                 .any(|t| t[2 * symbol..2 * symbol + 2] != [0, 0])
             {
-                if result.len() == 16 {
+                if !crate::generated_low_ir::ink2_mxfp8_codebook_fits_1208_ir(
+                    (result.len() + 1) as u64,
+                ) {
                     return Err("MXFP8 frame exceeds the 16-symbol device codebook limit".into());
                 }
                 index[symbol] = result.len() as u8;
@@ -2072,13 +2205,21 @@ fn extend_expert_placement(
             resident[layer][matrix] = true;
         }
     };
-    for layer in (6..18).chain(NVFP4_LAYERS..N_LAYER) {
+    for layer in (crate::generated_spec::INK2_LOOP_PRELUDE_END_SSOT
+        ..crate::generated_spec::INK2_LOOP_BODY_END_SSOT)
+        .chain(
+            crate::generated_spec::INK2_NVFP4_LAYERS_SSOT..crate::generated_spec::INK2_N_LAYER_SSOT,
+        )
+    {
         place(layer, 0);
         place(layer, 1);
     }
     // The smaller NVFP4 down matrices fit independently of their gate/up matrices.
     for matrix in [1, 0] {
-        for layer in (0..6).chain(18..NVFP4_LAYERS) {
+        for layer in (0..crate::generated_spec::INK2_LOOP_PRELUDE_END_SSOT).chain(
+            crate::generated_spec::INK2_LOOP_BODY_END_SSOT
+                ..crate::generated_spec::INK2_NVFP4_LAYERS_SSOT,
+        ) {
             place(layer, matrix);
         }
     }
@@ -2112,7 +2253,7 @@ pub fn resolve_pack_weights_dir_with_mode(
     let want_16g = match pack_mode {
         "16g" => true,
         "32g" => false,
-        "auto" => total_vram_bytes < (24usize << 30),
+        "auto" => crate::generated_low_ir::ink2_pack_is_16g_vram_1208_ir(total_vram_bytes as u64),
         other => {
             return Err(format!(
                 "LEANSONIC_PACK must be auto, 16g, 32g or exact, got {other}"
@@ -2152,14 +2293,15 @@ pub fn resolve_pack_weights_dir_with_mode(
 }
 
 fn mxfp8_rans_fits_u4_codebook(data: &[u8]) -> bool {
-    data.len() >= 512
-        && data[..512]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .filter(|&&freq| freq != [0, 0])
-            .count()
-            <= 16
+    crate::generated_low_ir::ink2_mxfp8_frames_fit_1208_ir(0, data.len() as u64)
+        && crate::generated_low_ir::ink2_mxfp8_codebook_fits_1208_ir(
+            data[..crate::generated_spec::INK2_MXFP8_TABLE_BYTES_SSOT]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .filter(|&&freq| freq != [0, 0])
+                .count() as u64,
+        )
 }
 
 fn mxfp8_mxscale_fits_u4_codebook(data: &[u8]) -> bool {
@@ -2167,25 +2309,27 @@ fn mxfp8_mxscale_fits_u4_codebook(data: &[u8]) -> bool {
         return false;
     };
     let n = usize::from(header[0]);
-    if n >= 8
+    if !crate::generated_low_ir::ink2_mxfp8_frames_fit_1208_ir(n as u64, frames.len() as u64)
         || header[1..=n].windows(2).any(|p| p[0] >= p[1])
         || header[n + 1..].iter().any(|&b| b != 0)
     {
         return false;
     }
-    let tables_bytes = (n + 1) * 512;
-    if frames.len() < tables_bytes {
-        return false;
-    }
+    let tables_bytes = (n + 1) * crate::generated_spec::INK2_MXFP8_TABLE_BYTES_SSOT;
     let mut used = [false; 256];
-    for bank in frames[..tables_bytes].as_chunks::<512>().0 {
+    for bank in frames[..tables_bytes]
+        .as_chunks::<{ crate::generated_spec::INK2_MXFP8_TABLE_BYTES_SSOT }>()
+        .0
+    {
         for (sym, &freq) in bank.as_chunks::<2>().0.iter().enumerate() {
             if freq != [0, 0] {
                 used[sym] = true;
             }
         }
     }
-    used.into_iter().filter(|&u| u).count() <= 16
+    crate::generated_low_ir::ink2_mxfp8_codebook_fits_1208_ir(
+        used.into_iter().filter(|&u| u).count() as u64,
+    )
 }
 
 mod batch_step;
@@ -2223,7 +2367,10 @@ pub(crate) fn should_auto_demote_unembed_for_cert_head(
     total_vram_bytes: usize,
     is_flist_model: bool,
 ) -> bool {
-    total_vram_bytes <= AUTO_INT8_KV_MAX_VRAM && !is_flist_model
+    crate::generated_low_ir::ink2_should_auto_demote_unembed_1208_ir(
+        total_vram_bytes as u64,
+        is_flist_model,
+    )
 }
 
 #[cfg(test)]
