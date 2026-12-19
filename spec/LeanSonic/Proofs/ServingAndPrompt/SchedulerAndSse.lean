@@ -1259,4 +1259,226 @@ theorem ir_serving_finalize_cached_tokens_1031_exact (promptLen reuseLen slotPos
     LeanSonic.Core.HardwareAxioms.u64MaxNat, LeanSonic.Core.LowRustIR.evalU64,
     LeanSonic.Core.LowRustIR.evalBool]
 
+/-! ## Speculative Mid-Block Stop / Cancel / Budget-Close Tail Guards (`#1210`) -/
+
+def specEffectiveDraftCap1210 (maxCap remNew : Nat) (inThinking hasBudget : Bool)
+    (remBudget : Nat) : Nat :=
+  if remNew ≤ 1 then 0
+  else
+    let cap := Nat.min maxCap (remNew - 1)
+    if inThinking && hasBudget then
+      if remBudget ≤ 1 then 0 else Nat.min cap (remBudget - 1)
+    else cap
+
+def specTailCacheEligible1210 (slotPos histLen : Nat)
+    (closedMidBlock stoppedMidBlock : Bool) : Bool :=
+  decide (0 < histLen) && decide (slotPos = histLen) && !closedMidBlock && !stoppedMidBlock
+
+def specVerifyKeep1210 (consumed maxLen : Nat) : Nat :=
+  if maxLen = 0 then 0
+  else if consumed = 0 then 1
+  else Nat.min consumed maxLen
+
+theorem spec_effective_draft_cap_1210_bounds (maxCap remNew : Nat) (inThinking hasBudget : Bool)
+    (remBudget : Nat) :
+    specEffectiveDraftCap1210 maxCap remNew inThinking hasBudget remBudget ≤ maxCap ∧
+    (remNew ≤ 1 → specEffectiveDraftCap1210 maxCap remNew inThinking hasBudget remBudget = 0) ∧
+    (1 < remNew →
+      specEffectiveDraftCap1210 maxCap remNew inThinking hasBudget remBudget + 1 ≤ remNew) ∧
+    (inThinking = true → hasBudget = true → remBudget ≤ 1 →
+      specEffectiveDraftCap1210 maxCap remNew inThinking hasBudget remBudget = 0) ∧
+    (inThinking = true → hasBudget = true → 1 < remBudget →
+      specEffectiveDraftCap1210 maxCap remNew inThinking hasBudget remBudget + 1 ≤ remBudget) := by
+  dsimp only [specEffectiveDraftCap1210]
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · split
+    · omega
+    · split
+      · split
+        · omega
+        · exact Nat.le_trans (Nat.min_le_left _ _) (Nat.min_le_left _ _)
+      · exact Nat.min_le_left _ _
+  · intro h; simp [h]
+  · intro h
+    have hnot : ¬ (remNew ≤ 1) := by omega
+    simp only [hnot, ite_false]
+    split
+    · split
+      · omega
+      · have hle : (maxCap.min (remNew - 1)).min (remBudget - 1) ≤ remNew - 1 := by
+          simp only [Nat.min_def]; split <;> split <;> omega
+        omega
+    · have hle : maxCap.min (remNew - 1) ≤ remNew - 1 := by
+        simp only [Nat.min_def]; split <;> omega
+      omega
+  · intro hT hB hR
+    simp only [hT, hB, Bool.and_self, ite_true, hR]
+    split <;> rfl
+  · intro hT hB hR
+    have hnotR : ¬ (remBudget ≤ 1) := by omega
+    simp only [hT, hB, Bool.and_self, ite_true, hnotR, ite_false]
+    split
+    · omega
+    · have hle : (maxCap.min (remNew - 1)).min (remBudget - 1) ≤ remBudget - 1 := by
+        simp only [Nat.min_def]; split <;> split <;> omega
+      omega
+
+theorem spec_tail_cache_eligible_1210_fail_closed (slotPos histLen : Nat)
+    (closedMidBlock stoppedMidBlock : Bool) :
+    (specTailCacheEligible1210 slotPos histLen closedMidBlock stoppedMidBlock = true ↔
+      0 < histLen ∧ slotPos = histLen ∧ closedMidBlock = false ∧ stoppedMidBlock = false) ∧
+    specTailCacheEligible1210 slotPos histLen true stoppedMidBlock = false ∧
+    specTailCacheEligible1210 slotPos histLen closedMidBlock true = false := by
+  dsimp only [specTailCacheEligible1210]
+  refine ⟨?_, by simp, by simp⟩
+  cases closedMidBlock <;> cases stoppedMidBlock <;> simp
+
+theorem spec_verify_keep_1210_bounds (consumed maxLen : Nat) (hPos : 0 < maxLen) :
+    1 ≤ specVerifyKeep1210 consumed maxLen ∧
+    specVerifyKeep1210 consumed maxLen ≤ maxLen := by
+  dsimp only [specVerifyKeep1210]
+  have hne : maxLen ≠ 0 := by omega
+  simp only [hne, ite_false]
+  by_cases hC : consumed = 0
+  · simp [hC]; omega
+  · simp only [hC, ite_false]
+    constructor
+    · exact Nat.le_min.mpr ⟨by omega, by omega⟩
+    · exact Nat.min_le_right _ _
+
+def irSpecEffectiveDraftCap1210Expr : LeanSonic.Core.LowRustIR.U64Expr :=
+  .ite (.le (.var "rem_new") (.lit 1)) (.lit 0)
+    (.letU64 "cap_new"
+      (.ite (.le (.var "max_cap") (.satSub (.var "rem_new") (.lit 1)))
+        (.var "max_cap")
+        (.satSub (.var "rem_new") (.lit 1)))
+      (.ite (.and (.var "in_thinking") (.var "has_budget"))
+        (.ite (.le (.var "rem_budget") (.lit 1)) (.lit 0)
+          (.ite (.le (.var "cap_new") (.satSub (.var "rem_budget") (.lit 1)))
+            (.var "cap_new")
+            (.satSub (.var "rem_budget") (.lit 1))))
+        (.var "cap_new")))
+
+def irSpecTailCacheEligible1210Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .and (.lt (.lit 0) (.var "hist_len"))
+    (.and (.eq (.var "slot_pos") (.var "hist_len"))
+      (.and (.not (.var "closed_mid_block"))
+        (.not (.var "stopped_mid_block"))))
+
+def irSpecVerifyKeep1210Expr : LeanSonic.Core.LowRustIR.U64Expr :=
+  .ite (.eq (.var "max_len") (.lit 0)) (.lit 0)
+    (.ite (.eq (.var "consumed") (.lit 0)) (.lit 1)
+      (.ite (.le (.var "consumed") (.var "max_len")) (.var "consumed") (.var "max_len")))
+
+def irSpecEffectiveDraftCap1210Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "spec_effective_draft_cap_1210_ir"
+    doc := "Caps speculative draft width k by rem_new - 1 and (when thinking with budget) rem_budget - 1 (#1210)."
+    params := [("max_cap", .u64), ("rem_new", .u64), ("in_thinking", .bool),
+               ("has_budget", .bool), ("rem_budget", .u64)]
+    body := .retU64 irSpecEffectiveDraftCap1210Expr }
+
+def irSpecTailCacheEligible1210Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "spec_tail_cache_eligible_1210_ir"
+    doc := "Allows StickySlotTable release_cached iff hist_len > 0, slot_pos == hist_len, and no mid-block close/stop (#1210)."
+    params := [("slot_pos", .u64), ("hist_len", .u64),
+               ("closed_mid_block", .bool), ("stopped_mid_block", .bool)]
+    body := .retBool irSpecTailCacheEligible1210Expr }
+
+def irSpecVerifyKeep1210Fn : LeanSonic.Core.LowRustIR.FnDecl :=
+  { name := "spec_verify_keep_1210_ir"
+    doc := "Clamps Inkling-2 commit_verify_round keep to [1, max_len] when max_len > 0 (#1210)."
+    params := [("consumed", .u64), ("max_len", .u64)]
+    body := .retU64 irSpecVerifyKeep1210Expr }
+
+def servingSpecTail1210Fns : List LeanSonic.Core.LowRustIR.FnDecl :=
+  [ irSpecEffectiveDraftCap1210Fn
+  , irSpecTailCacheEligible1210Fn
+  , irSpecVerifyKeep1210Fn ]
+
+theorem ir_spec_effective_draft_cap_1210_exact (maxCap remNew : Nat)
+    (inThinking hasBudget : Bool) (remBudget : Nat)
+    (hCap : maxCap ≤ LeanSonic.Core.HardwareAxioms.u64MaxNat)
+    (hNewB : remNew ≤ LeanSonic.Core.HardwareAxioms.u64MaxNat)
+    (hBudB : remBudget ≤ LeanSonic.Core.HardwareAxioms.u64MaxNat) :
+    let env : LeanSonic.Core.LowRustIR.Env :=
+      { u64Val := fun s =>
+          match s with
+          | "max_cap" => maxCap
+          | "rem_new" => remNew
+          | "rem_budget" => remBudget
+          | _ => 0
+        boolVal := fun s =>
+          match s with
+          | "in_thinking" => inThinking
+          | "has_budget" => hasBudget
+          | _ => false }
+    LeanSonic.Core.LowRustIR.evalU64 env irSpecEffectiveDraftCap1210Expr =
+      specEffectiveDraftCap1210 maxCap remNew inThinking hasBudget remBudget := by
+  dsimp only [irSpecEffectiveDraftCap1210Expr, specEffectiveDraftCap1210,
+    LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool]
+  simp only [Nat.min_def, LeanSonic.Core.LowRustIR.Env.bindU64]
+  have h1 : (1 : Nat) ≤ LeanSonic.Core.HardwareAxioms.u64MaxNat := by decide
+  have hNot1 : ¬ (LeanSonic.Core.HardwareAxioms.u64MaxNat ≤ 1) := by decide
+  simp only [hNot1, ite_false]
+  by_cases hNew : remNew ≤ 1
+  · simp [hNew]
+  · simp only [hNew, decide_false, Bool.false_eq_true, ite_false]
+    have hNewB' : remNew - 1 ≤ LeanSonic.Core.HardwareAxioms.u64MaxNat := by omega
+    have hBudB' : remBudget - 1 ≤ LeanSonic.Core.HardwareAxioms.u64MaxNat := by omega
+    cases inThinking <;> cases hasBudget <;> simp only [Bool.false_and, Bool.and_false,
+      Bool.and_self, Bool.false_eq_true, ite_false, ite_true, String.reduceEq]
+    · by_cases hle : maxCap ≤ remNew - 1 <;> simp [hle, hCap, hNewB', hBudB']
+    · by_cases hle : maxCap ≤ remNew - 1 <;> simp [hle, hCap, hNewB', hBudB']
+    · by_cases hle : maxCap ≤ remNew - 1 <;> simp [hle, hCap, hNewB', hBudB']
+    · by_cases hB : remBudget ≤ 1
+      · simp [hB]
+      · by_cases hle1 : maxCap ≤ remNew - 1
+        · by_cases hle2 : maxCap ≤ remBudget - 1 <;>
+            simp [hB, hle1, hle2, hCap, hNewB', hBudB', h1]
+        · by_cases hle2 : remNew - 1 ≤ remBudget - 1 <;>
+            simp [hB, hle1, hle2, hCap, hNewB', hBudB', h1]
+
+theorem ir_spec_tail_cache_eligible_1210_exact (slotPos histLen : Nat)
+    (closedMidBlock stoppedMidBlock : Bool) :
+    let env : LeanSonic.Core.LowRustIR.Env :=
+      { u64Val := fun s =>
+          match s with
+          | "slot_pos" => slotPos
+          | "hist_len" => histLen
+          | _ => 0
+        boolVal := fun s =>
+          match s with
+          | "closed_mid_block" => closedMidBlock
+          | "stopped_mid_block" => stoppedMidBlock
+          | _ => false }
+    LeanSonic.Core.LowRustIR.evalBool env irSpecTailCacheEligible1210Expr =
+      specTailCacheEligible1210 slotPos histLen closedMidBlock stoppedMidBlock := by
+  simp only [irSpecTailCacheEligible1210Expr, specTailCacheEligible1210,
+    LeanSonic.Core.LowRustIR.evalBool, LeanSonic.Core.LowRustIR.evalU64]
+  cases closedMidBlock <;> cases stoppedMidBlock <;> simp
+
+theorem ir_spec_verify_keep_1210_exact (consumed maxLen : Nat)
+    (hCon : consumed ≤ LeanSonic.Core.HardwareAxioms.u64MaxNat)
+    (hMax : maxLen ≤ LeanSonic.Core.HardwareAxioms.u64MaxNat) :
+    let env : LeanSonic.Core.LowRustIR.Env :=
+      { u64Val := fun s =>
+          match s with
+          | "consumed" => consumed
+          | "max_len" => maxLen
+          | _ => 0
+        boolVal := fun _ => false }
+    LeanSonic.Core.LowRustIR.evalU64 env irSpecVerifyKeep1210Expr =
+      specVerifyKeep1210 consumed maxLen := by
+  dsimp only [irSpecVerifyKeep1210Expr, specVerifyKeep1210,
+    LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool]
+  simp only [Nat.min_def]
+  have hNot1 : ¬ (LeanSonic.Core.HardwareAxioms.u64MaxNat ≤ 1) := by decide
+  have hNot0 : ¬ (LeanSonic.Core.HardwareAxioms.u64MaxNat ≤ 0) := by decide
+  simp only [hNot1, hNot0, ite_false]
+  by_cases hMz : maxLen = 0
+  · simp [hMz]
+  · by_cases hCz : consumed = 0
+    · simp [hMz, hCz]
+    · by_cases hle : consumed ≤ maxLen <;> simp [hMz, hCz, hle, hCon, hMax]
+
 end LeanSonic.Proofs

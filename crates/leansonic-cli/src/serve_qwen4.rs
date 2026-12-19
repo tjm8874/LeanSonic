@@ -21,6 +21,7 @@ use leansonic_core::generated_low_ir::{
     qwen4_should_stop_chat_token_1170_ir, serve_q4_cursor_has_pending_1170_ir,
     serve_q4_emitted_reached_limit_1170_ir, serve_q4_len_non_zero_1170_ir,
     serve_q4_slot_count_exceeds_solo_1170_ir, serve_q4_u64_eq_1170_ir, serve_q4_u64_ge_1170_ir,
+    spec_effective_draft_cap_1210_ir, spec_tail_cache_eligible_1210_ir,
 };
 use leansonic_core::nvme_prefix_cache::{
     StreamingDiskParkStore, StreamingEvictProgress, MAX_EVICT_STAGING_BYTES,
@@ -1977,6 +1978,83 @@ fn emit_q4(a: &mut Q4Active) -> bool {
     true
 }
 
+fn q4_spec_draft_cap_1210(a: &Q4Active) -> usize {
+    let rem_new = a.max_new.saturating_sub(a.emitted) as u64;
+    let rem_budget = a.budget_guard.remaining_thinking();
+    spec_effective_draft_cap_1210_ir(
+        7,
+        rem_new,
+        a.in_thinking,
+        rem_budget.is_some(),
+        rem_budget.unwrap_or(0) as u64,
+    ) as usize
+}
+
+/// Consumes a speculative block, halting immediately on `!alive` or `ReasoningBudgetGuard`
+/// `close_now` so neither post-stop tokens nor post-`</think>` thinking tokens leak (`#1210`).
+/// Returns `(alive, closed_mid_block, stopped_mid_block)`.
+fn q4_consume_spec_block_1210(
+    a: &mut Q4Active,
+    emitted_toks: &[u32],
+    was_thinking: bool,
+    advance_grammar_on_exit: bool,
+) -> (bool, bool, bool) {
+    let mut alive = true;
+    let mut closed_mid_block = false;
+    let mut stopped_mid_block = false;
+    let mut ti = 0usize;
+    while serve_q4_cursor_has_pending_1170_ir(ti as u64, emitted_toks.len() as u64) {
+        let nt = emitted_toks[ti];
+        let prev_forbid = a.forbid_thinking;
+        a.hist.push(a.cur);
+        a.cur = nt;
+        if !emit_q4(a) {
+            alive = false;
+            stopped_mid_block = ti + 1 < emitted_toks.len();
+            break;
+        }
+        if !prev_forbid && a.forbid_thinking {
+            if ti + 1 < emitted_toks.len() {
+                closed_mid_block = true;
+            }
+            break;
+        }
+        if advance_grammar_on_exit
+            && was_thinking
+            && !a.in_thinking
+            && !serve_q4_u64_eq_1170_ir(nt as u64, QWEN_TOK_THINK_CLOSE as u64)
+        {
+            if let Some(ref mut g) = a.grammar {
+                g.advance_token(nt);
+            }
+        }
+        ti += 1;
+    }
+    (alive, closed_mid_block, stopped_mid_block)
+}
+
+fn q4_release_slot_after_spec_1210(
+    cache: &mut Q4SlotCacheManager,
+    gpu: &Qwen4GpuEngine,
+    slot: usize,
+    hist: Vec<u32>,
+    closed_mid_block: bool,
+    stopped_mid_block: bool,
+) {
+    if spec_tail_cache_eligible_1210_ir(
+        gpu.slot_pos(slot) as u64,
+        hist.len() as u64,
+        closed_mid_block,
+        stopped_mid_block,
+    ) {
+        cache.release_completed(gpu, slot, hist);
+    } else {
+        cache.clear_live_split_1193_provenance(slot);
+        cache.gdn_store.purge_slot(slot);
+        cache.slots.release_free(slot);
+    }
+}
+
 pub struct Qwen4BatchServingBackend {
     jobs: Mutex<Sender<Q4Job>>,
     tok: Arc<QwenBpeTokenizer>,
@@ -3293,43 +3371,34 @@ fn qwen4_scheduler_with_cache(
             if serve_q4_u64_eq_1170_ir(active.len() as u64, 1) && gpu.can_solo_spec_decode() {
                 let mut a = active.remove(0);
                 spec_mode = BatchSpecMode::Solo(a.slot);
-                let rem = a.max_new.saturating_sub(a.emitted).clamp(1, 7);
-                let solo_res = if !a.in_thinking {
+                let cap = q4_spec_draft_cap_1210(&a);
+                let solo_res = if cap == 0 {
+                    gpu.forward_batch_decode_slots(&[a.slot], &[a.cur])
+                } else if !a.in_thinking {
                     if let Some(ref mut g) = a.grammar {
-                        gpu.spec_decode_slot_solo_guided(a.slot, &a.hist, a.cur, rem, g)
+                        gpu.spec_decode_slot_solo_guided(a.slot, &a.hist, a.cur, cap, g)
                     } else {
-                        gpu.spec_decode_slot_solo(a.slot, &a.hist, a.cur, rem)
+                        gpu.spec_decode_slot_solo(a.slot, &a.hist, a.cur, cap)
                     }
                 } else {
-                    gpu.spec_decode_slot_solo(a.slot, &a.hist, a.cur, rem)
+                    gpu.spec_decode_slot_solo(a.slot, &a.hist, a.cur, cap)
                 };
                 match solo_res {
                     Ok(emitted_toks) => {
-                        let mut alive = true;
                         let was_thinking = a.in_thinking;
-                        let mut ti = 0usize;
-                        while serve_q4_cursor_has_pending_1170_ir(
-                            ti as u64,
-                            emitted_toks.len() as u64,
-                        ) {
-                            let nt = emitted_toks[ti];
-                            a.hist.push(a.cur);
-                            a.cur = nt;
-                            if alive && !emit_q4(&mut a) {
-                                alive = false;
-                            }
-                            if alive
-                                && was_thinking
-                                && !a.in_thinking
-                                && !serve_q4_u64_eq_1170_ir(nt as u64, QWEN_TOK_THINK_CLOSE as u64)
+                        let prev_block_forbid = a.forbid_thinking;
+                        let (alive, closed_mid_block, stopped_mid_block) =
+                            q4_consume_spec_block_1210(&mut a, &emitted_toks, was_thinking, true);
+                        if alive {
+                            if !prev_block_forbid
+                                && a.forbid_thinking
+                                && a.hist.len() == gpu.slot_pos(a.slot) + 1
                             {
-                                if let Some(ref mut g) = a.grammar {
-                                    g.advance_token(nt);
+                                if let Some(&last_think) = a.hist.last() {
+                                    let _ =
+                                        gpu.forward_batch_decode_slots(&[a.slot], &[last_think]);
                                 }
                             }
-                            ti += 1;
-                        }
-                        if alive {
                             if a.forbid_thinking && !gpu.slot_forbid_thinking(a.slot) {
                                 gpu.set_slot_forbid_thinking(a.slot, true);
                             }
@@ -3337,7 +3406,14 @@ fn qwen4_scheduler_with_cache(
                         } else {
                             let _ = spec_mode.demote_to_shared(&mut gpu);
                             gpu.clear_slot_masks(a.slot);
-                            cache.release_completed(&gpu, a.slot, a.hist);
+                            q4_release_slot_after_spec_1210(
+                                &mut cache,
+                                &gpu,
+                                a.slot,
+                                a.hist,
+                                closed_mid_block,
+                                stopped_mid_block,
+                            );
                         }
                     }
                     Err(e) => {
@@ -3374,28 +3450,50 @@ fn qwen4_scheduler_with_cache(
             let toks: Vec<u32> = active.iter().map(|a| a.cur).collect();
             let hists: Vec<&[u32]> = active.iter().map(|a| a.hist.as_slice()).collect();
             let any_guided = active.iter().any(|a| a.grammar.is_some());
-            if !any_guided && gpu.can_verify_batch_slots(&slot_ids, 8) {
-                match gpu.spec_decode_batch_slots_with_histories(&slot_ids, &toks, Some(&hists), 7)
-                {
+            let batch_k = active.iter().map(q4_spec_draft_cap_1210).min().unwrap_or(0);
+            if !any_guided && batch_k > 0 && gpu.can_verify_batch_slots(&slot_ids, 1 + batch_k) {
+                match gpu.spec_decode_batch_slots_with_histories(
+                    &slot_ids,
+                    &toks,
+                    Some(&hists),
+                    batch_k,
+                ) {
                     Ok(batch_res) => {
                         let mut still = Vec::with_capacity(active.len());
                         for (mut a, (emitted_toks, _, _)) in active.drain(..).zip(batch_res) {
-                            let mut alive = true;
-                            for nt in emitted_toks {
-                                a.hist.push(a.cur);
-                                a.cur = nt;
-                                if alive && !emit_q4(&mut a) {
-                                    alive = false;
-                                }
-                            }
+                            let was_thinking = a.in_thinking;
+                            let prev_block_forbid = a.forbid_thinking;
+                            let (alive, closed_mid_block, stopped_mid_block) =
+                                q4_consume_spec_block_1210(
+                                    &mut a,
+                                    &emitted_toks,
+                                    was_thinking,
+                                    false,
+                                );
                             if alive {
+                                if !prev_block_forbid
+                                    && a.forbid_thinking
+                                    && a.hist.len() == gpu.slot_pos(a.slot) + 1
+                                {
+                                    if let Some(&last_think) = a.hist.last() {
+                                        let _ = gpu
+                                            .forward_batch_decode_slots(&[a.slot], &[last_think]);
+                                    }
+                                }
                                 if a.forbid_thinking && !gpu.slot_forbid_thinking(a.slot) {
                                     gpu.set_slot_forbid_thinking(a.slot, true);
                                 }
                                 still.push(a);
                             } else {
                                 gpu.clear_slot_masks(a.slot);
-                                cache.release_completed(&gpu, a.slot, a.hist);
+                                q4_release_slot_after_spec_1210(
+                                    &mut cache,
+                                    &gpu,
+                                    a.slot,
+                                    a.hist,
+                                    closed_mid_block,
+                                    stopped_mid_block,
+                                );
                             }
                         }
                         active = still;
@@ -3415,9 +3513,19 @@ fn qwen4_scheduler_with_cache(
                         let mut still = Vec::with_capacity(active.len());
                         for (mut a, nt) in active.drain(..).zip(next_toks) {
                             let was_thinking = a.in_thinking;
+                            let prev_block_forbid = a.forbid_thinking;
                             a.hist.push(a.cur);
                             a.cur = nt;
                             if emit_q4(&mut a) {
+                                if !prev_block_forbid
+                                    && a.forbid_thinking
+                                    && a.hist.len() == gpu.slot_pos(a.slot) + 1
+                                {
+                                    if let Some(&last_think) = a.hist.last() {
+                                        let _ = gpu
+                                            .forward_batch_decode_slots(&[a.slot], &[last_think]);
+                                    }
+                                }
                                 if !was_thinking && !a.in_thinking {
                                     if let Some(ref mut g) = a.grammar {
                                         g.advance_token(nt);
@@ -20178,5 +20286,71 @@ mod qwen4_668_tests {
             mgr.peek_best_zero_ulp_reuse_len(&seq_6160, 8192, None, |_| false),
             0
         );
+    }
+
+    #[test]
+    fn red_green_1210_q4_spec_tail_stop_and_budget_close() {
+        // 1. Draft cap clamps both max_new and remaining thinking budget so close_now cannot hit mid-block.
+        let make_active = |emitted, max_new, in_thinking, budget| {
+            let (tx, rx) = mpsc::channel();
+            let a = Q4Active {
+                slot: 0,
+                cur: 100,
+                emitted,
+                max_new,
+                in_thinking,
+                forbid_thinking: false,
+                grammar: None,
+                budget_guard: ReasoningBudgetGuard::new(budget),
+                cancel: Arc::new(AtomicBool::new(false)),
+                events: tx,
+                hist: vec![1, 2, 3],
+            };
+            (a, rx)
+        };
+        let (a_rem1, _) = make_active(4, 5, false, None);
+        assert_eq!(q4_spec_draft_cap_1210(&a_rem1), 0);
+        let (a_rem3, _) = make_active(2, 5, false, None);
+        assert_eq!(q4_spec_draft_cap_1210(&a_rem3), 2);
+        let (a_tb1, _) = make_active(0, 32, true, Some(1));
+        assert_eq!(q4_spec_draft_cap_1210(&a_tb1), 0);
+        let (a_tb3, _) = make_active(0, 32, true, Some(3));
+        assert_eq!(q4_spec_draft_cap_1210(&a_tb3), 2);
+
+        // 2. Mid-block stop token / max_new stops pushing undelivered tail tokens and marks ineligible.
+        let (mut a_stop, rx_stop) = make_active(0, 16, false, None);
+        let (alive, closed_mid, stopped_mid) =
+            q4_consume_spec_block_1210(&mut a_stop, &[QWEN_TOK_IM_END, 200, 201], false, false);
+        assert!(!alive);
+        assert!(!closed_mid);
+        assert!(stopped_mid);
+        assert_eq!(a_stop.hist, vec![1, 2, 3, 100]);
+        assert!(!spec_tail_cache_eligible_1210_ir(
+            6,
+            a_stop.hist.len() as u64,
+            closed_mid,
+            stopped_mid
+        ));
+        let mut evs = Vec::new();
+        while let Ok(e) = rx_stop.try_recv() {
+            evs.push(e);
+        }
+        assert!(matches!(evs.last(), Some(Q4Event::Done(true))));
+        assert!(evs.iter().all(|e| !matches!(e, Q4Event::Token(200 | 201))));
+
+        // 3. Mid-block ReasoningBudgetGuard close_now halts immediately without leaking thinking tokens.
+        let (mut a_close, rx_close) = make_active(0, 16, true, Some(1));
+        let (alive_c, closed_c, stopped_c) =
+            q4_consume_spec_block_1210(&mut a_close, &[300, 301, 302], true, false);
+        assert!(alive_c);
+        assert!(closed_c);
+        assert!(!stopped_c);
+        assert!(!a_close.in_thinking && a_close.forbid_thinking);
+        assert_eq!(a_close.cur, QWEN_TOK_THINK_CLOSE);
+        let mut close_toks = Vec::new();
+        while let Ok(Q4Event::Token(t)) = rx_close.try_recv() {
+            close_toks.push(t);
+        }
+        assert_eq!(close_toks, vec![300, QWEN_TOK_THINK_CLOSE]);
     }
 }

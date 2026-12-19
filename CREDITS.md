@@ -1585,3 +1585,13 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   (`spec/LeanSonic/Proofs/HadamardKvStickySlot/DiskRestoreThp1183.lean`) and opt-in
   `LEANSONIC_DISK_RESTORE_THP` wiring in `crates/leansonic-core/src/nvme_prefix_cache.rs` were
   authored completely from scratch for LeanSonic; zero external code was copied.
+
+## Speculative Mid-Block Stop / Cancel / Budget-Close Tail Hardening (`#1210`)
+
+- **Clean-room self-audit inspiration:** *Tessera* (`kindlingai/tessera`, PR `#3741`,
+  `MIT License` — truncating speculative tails at the last delivered token). LeanSonic's Lean 4
+  SSOT guards (`spec/LeanSonic/Proofs/ServingAndPrompt/SchedulerAndSse.lean`:
+  `spec_effective_draft_cap_1210_ir`, `spec_tail_cache_eligible_1210_ir`,
+  `spec_verify_keep_1210_ir`) and tail/budget-close fixes in
+  `crates/leansonic-cli/src/serve_qwen4.rs` and `crates/leansonic-cli/src/serve_batch.rs` were
+  authored completely from scratch for LeanSonic; zero external code was copied.
