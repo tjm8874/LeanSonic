@@ -7,6 +7,7 @@
 //   - candidate_selector: hidden_projection BF16 [256, 6656], pred/succ codebooks BF16 [202048, 256]
 
 #if !defined(__CUDACC_RTC__)
+#include "include/leansonic_verified.cuh"
 #include <stdint.h>
 #else
 typedef signed char int8_t;
@@ -20,6 +21,19 @@ typedef unsigned long long uint64_t;
 #endif
 
 namespace {
+
+__device__ __forceinline__ float df_fast_exp(float x) {
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x * 1.4426950408889634f));
+    return y;
+}
+
+__device__ __forceinline__ float df_fast_rope_freq(int two_i) {
+    // 500000^(-two_i / 128) = exp2(-two_i * log2(500000) / 128)
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(-static_cast<float>(two_i) * 0.14790287944784511f));
+    return y;
+}
 
 static constexpr int kDfD          = 6656;
 static constexpr int kDfInter      = 19968;
@@ -464,7 +478,7 @@ extern "C" __global__ void mg_df2_ctx_kv_commit(
     const float k0 = x0 * inv_rms * bf16_to_f32(k_norm[i]);
     const float k1 = x1 * inv_rms * bf16_to_f32(k_norm[i + 64]);
 
-    const float freq = powf(kDfRopeTheta, -static_cast<float>(2 * i) / static_cast<float>(kDfHeadDim));
+    const float freq = df_fast_rope_freq(2 * i);
     float sin_v, cos_v;
     __sincosf(static_cast<float>(pos) * freq, &sin_v, &cos_v);
     const float kr0 = k0 * cos_v - k1 * sin_v;
@@ -489,7 +503,7 @@ extern "C" __global__ void mg_df2_block_qk_prep(
     const int i   = static_cast<int>(threadIdx.x);
     const int pos = pos_base + b;
 
-    const float freq = powf(kDfRopeTheta, -static_cast<float>(2 * i) / static_cast<float>(kDfHeadDim));
+    const float freq = df_fast_rope_freq(2 * i);
     float sin_v, cos_v;
     __sincosf(static_cast<float>(pos) * freq, &sin_v, &cos_v);
 
@@ -586,8 +600,8 @@ extern "C" __global__ void __launch_bounds__(128, 4) mg_df2_bidir_attn_f16(
         float dot = fmaf(q0, k0, fmaf(q1, k1, fmaf(q2, k2, q3 * k3)));
         const float score = warp_sum(dot) * kDfAttnScale;
         const float m_new = fmaxf(m, score);
-        const float alpha = expf(m - m_new);
-        const float beta  = expf(score - m_new);
+        const float alpha = df_fast_exp(m - m_new);
+        const float beta  = df_fast_exp(score - m_new);
         l  = l * alpha + beta;
         o0 = o0 * alpha + beta * v0;
         o1 = o1 * alpha + beta * v1;
@@ -616,7 +630,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) mg_df2_bidir_attn_f16(
     #pragma unroll
     for (int w = 0; w < 4; ++w) {
         if (sm_l[w] > 0.0f) {
-            const float c = expf(sm_m[w] - m_all);
+            const float c = df_fast_exp(sm_m[w] - m_all);
             l_all += sm_l[w] * c;
             o_all += sm_o[w][tid] * c;
         }

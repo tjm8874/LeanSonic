@@ -7,6 +7,7 @@
 //     with FP16 activations (`half2` packed), fused Q+K+V+Gate, and `B_tile = 4` prefill GEMM.
 
 #if !defined(__CUDACC_RTC__)
+#include "include/leansonic_verified.cuh"
 #include <stdint.h>
 #else
 typedef signed char int8_t;
@@ -20,6 +21,25 @@ typedef unsigned long long uint64_t;
 #endif
 
 namespace {
+
+__device__ __forceinline__ float mg_fast_exp(float x) {
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x * 1.4426950408889634f));
+    return y;
+}
+
+__device__ __forceinline__ float mg_fast_tanh(float x) {
+    float y;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
+
+__device__ __forceinline__ float mg_fast_rope_freq(int two_i) {
+    // 500000^(-two_i / 128) = exp2(-two_i * log2(500000) / 128)
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(-static_cast<float>(two_i) * 0.14790287944784511f));
+    return y;
+}
 
 static constexpr int kMgD         = 6656;
 static constexpr int kMgInter     = 19968;
@@ -630,7 +650,7 @@ extern "C" __global__ void __launch_bounds__(128, 8) mg_nvfp4_swiglu_gemv_f32(
     ag = warp_sum(ag) * wg_sc2;
     au = warp_sum(au) * wu_sc2;
     if (lane == 0) {
-        const float sig = 1.0f / (1.0f + expf(-ag));
+        const float sig = 1.0f / (1.0f + mg_fast_exp(-ag));
         mid_f16_out[out_row] = f32_to_f16_rn((ag * sig) * au);
     }
 }
@@ -702,7 +722,7 @@ extern "C" __global__ void __launch_bounds__(128, 6) mg_nvfp4_swiglu_b8_f32(
         const float g = warp_sum(gv) * wg_sc2;
         const float u = warp_sum(uv) * wu_sc2;
         if (lane == 0) {
-            const float sig = 1.0f / (1.0f + expf(-g));
+            const float sig = 1.0f / (1.0f + mg_fast_exp(-g));
             mid_f16_out[static_cast<size_t>(b0 + t) * static_cast<size_t>(M) + out_row] =
                 f32_to_f16_rn((g * sig) * u);
         }
@@ -735,7 +755,7 @@ extern "C" __global__ void mg_qk_norm_rope_kv_write(
     float cos_v = 1.0f;
     float sin_v = 0.0f;
     if (is_sliding) {
-        const float freq = powf(kMgRopeTheta, -static_cast<float>(2 * i) / static_cast<float>(kMgHeadDim));
+        const float freq = mg_fast_rope_freq(2 * i);
         const float ang = static_cast<float>(pos) * freq;
         __sincosf(ang, &sin_v, &cos_v);
     }
@@ -828,8 +848,8 @@ extern "C" __global__ void __launch_bounds__(128, 4) mg_gqa_attn_gate_f32(
         const float score = warp_sum(dot) * kMgAttnScale;
 
         const float m_new = fmaxf(m, score);
-        const float alpha = expf(m - m_new);
-        const float beta  = expf(score - m_new);
+        const float alpha = mg_fast_exp(m - m_new);
+        const float beta  = mg_fast_exp(score - m_new);
         l  = l * alpha + beta;
         o0 = o0 * alpha + beta * bf16_to_f32(v_cache[off + lane]);
         o1 = o1 * alpha + beta * bf16_to_f32(v_cache[off + lane + 32]);
@@ -858,14 +878,14 @@ extern "C" __global__ void __launch_bounds__(128, 4) mg_gqa_attn_gate_f32(
     #pragma unroll
     for (int w = 0; w < 4; ++w) {
         if (sm_l[w] > 0.0f) {
-            const float c = expf(sm_m[w] - m_all);
+            const float c = mg_fast_exp(sm_m[w] - m_all);
             l_all += sm_l[w] * c;
             o_all += sm_o[w][tid] * c;
         }
     }
     const size_t out_off = (static_cast<size_t>(b) * kMgHeads + static_cast<size_t>(h)) * kMgHeadDim + tid;
     const float g = gate_in[out_off];
-    const float sig = 1.0f / (1.0f + expf(-g));
+    const float sig = 1.0f / (1.0f + mg_fast_exp(-g));
     attn_f16_out[out_off] = f32_to_f16_rn((o_all / l_all) * sig);
 }
 
@@ -935,8 +955,8 @@ extern "C" __global__ void __launch_bounds__(256, 4) mg_gqa_attn_gate_gqa16(
             const float score = warp_sum(dot) * kMgAttnScale;
 
             const float m_new = fmaxf(m, score);
-            const float alpha = expf(m - m_new);
-            const float beta  = expf(score - m_new);
+            const float alpha = mg_fast_exp(m - m_new);
+            const float beta  = mg_fast_exp(score - m_new);
             l = l * alpha + beta;
 
             const uint2 vv = *reinterpret_cast<const uint2*>(&sm_v[u][lane * 4]);
@@ -956,10 +976,10 @@ extern "C" __global__ void __launch_bounds__(256, 4) mg_gqa_attn_gate_gqa16(
 
     const float inv_l = 1.0f / l;
     const float4 gv = reinterpret_cast<const float4*>(gate_in + q_base)[lane];
-    const float s0 = 1.0f / (1.0f + expf(-gv.x));
-    const float s1 = 1.0f / (1.0f + expf(-gv.y));
-    const float s2 = 1.0f / (1.0f + expf(-gv.z));
-    const float s3 = 1.0f / (1.0f + expf(-gv.w));
+    const float s0 = 1.0f / (1.0f + mg_fast_exp(-gv.x));
+    const float s1 = 1.0f / (1.0f + mg_fast_exp(-gv.y));
+    const float s2 = 1.0f / (1.0f + mg_fast_exp(-gv.z));
+    const float s3 = 1.0f / (1.0f + mg_fast_exp(-gv.w));
 
     const uint32_t h01 = static_cast<uint32_t>(f32_to_f16_rn(o0 * inv_l * s0))
                        | (static_cast<uint32_t>(f32_to_f16_rn(o1 * inv_l * s1)) << 16);
@@ -1131,15 +1151,15 @@ extern "C" __global__ void __launch_bounds__(128, 4) mg_gqa_flash_attn_tc(
 
         const float m0_new = fmaxf(m0, rmax0);
         const float m1_new = fmaxf(m1, rmax1);
-        const float alpha0 = (m0 > -1.0e29f) ? expf(m0 - m0_new) : 0.0f;
-        const float alpha1 = (m1 > -1.0e29f) ? expf(m1 - m1_new) : 0.0f;
+        const float alpha0 = (m0 > -1.0e29f) ? mg_fast_exp(m0 - m0_new) : 0.0f;
+        const float alpha1 = (m1 > -1.0e29f) ? mg_fast_exp(m1 - m1_new) : 0.0f;
 
         float p0_sum = 0.0f, p1_sum = 0.0f;
         float p0[4], p1[4];
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            p0[j] = (v0[j] > -1.0e29f) ? expf(v0[j] - m0_new) : 0.0f;
-            p1[j] = (v1[j] > -1.0e29f) ? expf(v1[j] - m1_new) : 0.0f;
+            p0[j] = (v0[j] > -1.0e29f) ? mg_fast_exp(v0[j] - m0_new) : 0.0f;
+            p1[j] = (v1[j] > -1.0e29f) ? mg_fast_exp(v1[j] - m1_new) : 0.0f;
             p0_sum += p0[j];
             p1_sum += p1[j];
         }
@@ -1201,15 +1221,15 @@ extern "C" __global__ void __launch_bounds__(128, 4) mg_gqa_flash_attn_tc(
             const size_t base0 = (static_cast<size_t>(b0 + r0) * kMgHeads + static_cast<size_t>(h)) * kMgHeadDim;
             const float g0 = gate_in[base0 + dc0];
             const float g1 = gate_in[base0 + dc1];
-            attn_f16_out[base0 + dc0] = f32_to_f16_rn((o[nt][0] * inv_l0) / (1.0f + expf(-g0)));
-            attn_f16_out[base0 + dc1] = f32_to_f16_rn((o[nt][1] * inv_l0) / (1.0f + expf(-g1)));
+            attn_f16_out[base0 + dc0] = f32_to_f16_rn((o[nt][0] * inv_l0) / (1.0f + mg_fast_exp(-g0)));
+            attn_f16_out[base0 + dc1] = f32_to_f16_rn((o[nt][1] * inv_l0) / (1.0f + mg_fast_exp(-g1)));
         }
         if (r1 < b_cnt) {
             const size_t base1 = (static_cast<size_t>(b0 + r1) * kMgHeads + static_cast<size_t>(h)) * kMgHeadDim;
             const float g0 = gate_in[base1 + dc0];
             const float g1 = gate_in[base1 + dc1];
-            attn_f16_out[base1 + dc0] = f32_to_f16_rn((o[nt][2] * inv_l1) / (1.0f + expf(-g0)));
-            attn_f16_out[base1 + dc1] = f32_to_f16_rn((o[nt][3] * inv_l1) / (1.0f + expf(-g1)));
+            attn_f16_out[base1 + dc0] = f32_to_f16_rn((o[nt][2] * inv_l1) / (1.0f + mg_fast_exp(-g0)));
+            attn_f16_out[base1 + dc1] = f32_to_f16_rn((o[nt][3] * inv_l1) / (1.0f + mg_fast_exp(-g1)));
         }
     }
 }
@@ -1533,10 +1553,10 @@ extern "C" __global__ void __launch_bounds__(256, 1) mg_gqa16_flash_attn_prefill
         for (int nt = 0; nt < 16; ++nt) {
             const int dc0 = nt * 8 + tid4 * 2;
             const int dc1 = dc0 + 1;
-            attn_f16_out[base0 + dc0] = f32_to_f16_rn((o[nt][0] * inv_l0) / (1.0f + expf(-gate_in[base0 + dc0])));
-            attn_f16_out[base0 + dc1] = f32_to_f16_rn((o[nt][1] * inv_l0) / (1.0f + expf(-gate_in[base0 + dc1])));
-            attn_f16_out[base1 + dc0] = f32_to_f16_rn((o[nt][2] * inv_l1) / (1.0f + expf(-gate_in[base1 + dc0])));
-            attn_f16_out[base1 + dc1] = f32_to_f16_rn((o[nt][3] * inv_l1) / (1.0f + expf(-gate_in[base1 + dc1])));
+            attn_f16_out[base0 + dc0] = f32_to_f16_rn((o[nt][0] * inv_l0) / (1.0f + mg_fast_exp(-gate_in[base0 + dc0])));
+            attn_f16_out[base0 + dc1] = f32_to_f16_rn((o[nt][1] * inv_l0) / (1.0f + mg_fast_exp(-gate_in[base0 + dc1])));
+            attn_f16_out[base1 + dc0] = f32_to_f16_rn((o[nt][2] * inv_l1) / (1.0f + mg_fast_exp(-gate_in[base1 + dc0])));
+            attn_f16_out[base1 + dc1] = f32_to_f16_rn((o[nt][3] * inv_l1) / (1.0f + mg_fast_exp(-gate_in[base1 + dc1])));
         }
     }
 }
@@ -1878,7 +1898,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) mg_gqa16_splitkv_merge(
     }
     const size_t out_off = idx_ml * kMgHeadDim + d;
     const float g = gate_in[out_off];
-    attn_f16_out[out_off] = f32_to_f16_rn((o_all / l_all) / (1.0f + expf(-g)));
+    attn_f16_out[out_off] = f32_to_f16_rn((o_all / l_all) / (1.0f + mg_fast_exp(-g)));
 }
 
 // ----------------------------------------------------------------------------
@@ -1915,7 +1935,7 @@ extern "C" __global__ void __launch_bounds__(128, 8) mg_nvfp4_lm_head_softcap_f3
     acc = warp_sum(acc);
     if (lane == 0) {
         const float scaled = acc * sc2 * kMgOutMult;
-        logits_out[out_row] = kMgSoftcap * tanhf(scaled * (1.0f / kMgSoftcap));
+        logits_out[out_row] = kMgSoftcap * mg_fast_tanh(scaled * (1.0f / kMgSoftcap));
     }
 }
 
@@ -2122,7 +2142,7 @@ extern "C" __global__ void __launch_bounds__(128, 6) mg_nvfp4_swiglu_b16_f32(
     auto silu_mul_f16 = [&](float g_raw, float u_raw) -> uint16_t {
         const float g = g_raw * wg_sc2;
         const float u = u_raw * wu_sc2;
-        const float sig = 1.0f / (1.0f + expf(-g));
+        const float sig = 1.0f / (1.0f + mg_fast_exp(-g));
         return f32_to_f16_rn((g * sig) * u);
     };
 
@@ -2729,7 +2749,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) mg_nvfp4_w4a4_swiglu_b16(
     }
 
     auto silu_f16 = [](float g, float u) -> uint16_t {
-        return f32_to_f16_rn((g / (1.0f + expf(-g))) * u);
+        return f32_to_f16_rn((g / (1.0f + mg_fast_exp(-g))) * u);
     };
     const int out_r0 = m_cta + mr0;
     const int out_r1 = m_cta + mr1;
@@ -3194,7 +3214,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) mg_nvfp4_w4a4_swiglu_b64(
     }
 
     auto silu_f16 = [](float g, float u) -> uint16_t {
-        return f32_to_f16_rn((g / (1.0f + expf(-g))) * u);
+        return f32_to_f16_rn((g / (1.0f + mg_fast_exp(-g))) * u);
     };
     const int out_r0 = m_cta + mr0;
     const int out_r1 = m_cta + mr1;
@@ -3564,7 +3584,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) mg_nvfp4_w4a4_swiglu_b128(
     }
 
     auto silu_f16 = [](float g, float u) -> uint16_t {
-        return f32_to_f16_rn((g / (1.0f + expf(-g))) * u);
+        return f32_to_f16_rn((g / (1.0f + mg_fast_exp(-g))) * u);
     };
     const int out_r0 = m_cta + mr0;
     const int out_r1 = m_cta + mr1;
@@ -3652,7 +3672,7 @@ extern "C" __global__ void mg_swiglu_scale_f32_to_f16(
     const float4* u_row = reinterpret_cast<const float4*>(up + static_cast<size_t>(b) * M);
     uint2* out_row = reinterpret_cast<uint2*>(mid_f16 + static_cast<size_t>(b) * M);
     auto silu_f16 = [](float g, float u) -> uint16_t {
-        return f32_to_f16_rn((g / (1.0f + expf(-g))) * u);
+        return f32_to_f16_rn((g / (1.0f + mg_fast_exp(-g))) * u);
     };
     for (int i = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
          i < m4;
@@ -3692,7 +3712,7 @@ extern "C" __global__ void mg_qk_norm_rope_kv_write_batched(
     float cos_v = 1.0f;
     float sin_v = 0.0f;
     if (is_sliding) {
-        const float freq = powf(kMgRopeTheta, -static_cast<float>(2 * i) / static_cast<float>(kMgHeadDim));
+        const float freq = mg_fast_rope_freq(2 * i);
         const float ang = static_cast<float>(pos) * freq;
         __sincosf(ang, &sin_v, &cos_v);
     }
@@ -3807,8 +3827,8 @@ extern "C" __global__ void __launch_bounds__(256, 3) mg_gqa_attn_gate_batched(
             const float score = warp_sum(dot) * kMgAttnScale;
 
             const float m_new = fmaxf(m, score);
-            const float alpha = expf(m - m_new);
-            const float beta  = expf(score - m_new);
+            const float alpha = mg_fast_exp(m - m_new);
+            const float beta  = mg_fast_exp(score - m_new);
             l = l * alpha + beta;
 
             const uint2 vv = *reinterpret_cast<const uint2*>(&sm_v[u][lane * 4]);
@@ -3828,10 +3848,10 @@ extern "C" __global__ void __launch_bounds__(256, 3) mg_gqa_attn_gate_batched(
 
     const float inv_l = 1.0f / l;
     const float4 gv = reinterpret_cast<const float4*>(gate_in + q_base)[lane];
-    const float s0 = 1.0f / (1.0f + expf(-gv.x));
-    const float s1 = 1.0f / (1.0f + expf(-gv.y));
-    const float s2 = 1.0f / (1.0f + expf(-gv.z));
-    const float s3 = 1.0f / (1.0f + expf(-gv.w));
+    const float s0 = 1.0f / (1.0f + mg_fast_exp(-gv.x));
+    const float s1 = 1.0f / (1.0f + mg_fast_exp(-gv.y));
+    const float s2 = 1.0f / (1.0f + mg_fast_exp(-gv.z));
+    const float s3 = 1.0f / (1.0f + mg_fast_exp(-gv.w));
 
     const uint32_t h01 = static_cast<uint32_t>(f32_to_f16_rn(o0 * inv_l * s0))
                        | (static_cast<uint32_t>(f32_to_f16_rn(o1 * inv_l * s1)) << 16);
@@ -3884,7 +3904,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) mg_nvfp4_lm_head_softcap_ba
         if (lane == 0) {
             const float scaled = sum * scale_tot;
             logits_out[static_cast<size_t>(b) * kMgVocab + out_row] =
-                kMgSoftcap * tanhf(scaled * (1.0f / kMgSoftcap));
+                kMgSoftcap * mg_fast_tanh(scaled * (1.0f / kMgSoftcap));
         }
     }
 }
