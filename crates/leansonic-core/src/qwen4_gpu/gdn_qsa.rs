@@ -1859,11 +1859,9 @@ impl Qwen4GpuEngine {
                                         (&mut sel_sub as *mut CUdeviceptr).cast(),
                                         (&mut sm_null as *mut CUdeviceptr).cast(),
                                     ];
-                                    self.launch_pdl(
-                                        self.fns.pf_qsa_select_top512_fast,
-                                        1,
+                                    self.launch_qsa_select_top512(
                                         sb_cnt as u32,
-                                        256,
+                                        max_n_blocks,
                                         &mut ra,
                                     )?;
                                     t0 += sb_cnt;
@@ -2384,13 +2382,7 @@ impl Qwen4GpuEngine {
                                 (&mut sel_sub as *mut CUdeviceptr).cast(),
                                 (&mut sm_null as *mut CUdeviceptr).cast(),
                             ];
-                            self.launch_pdl(
-                                self.fns.pf_qsa_select_top512_fast,
-                                1,
-                                sb_cnt as u32,
-                                256,
-                                &mut ra,
-                            )?;
+                            self.launch_qsa_select_top512(sb_cnt as u32, max_n_blocks, &mut ra)?;
                             t0 += sb_cnt;
                         }
                         sel_batch_ptr = pf_sel;

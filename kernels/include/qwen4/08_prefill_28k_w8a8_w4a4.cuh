@@ -7206,6 +7206,640 @@ extern "C" __global__ void __launch_bounds__(256, 3) q4_pf_qsa_select_top512_fas
 }
 
 // ----------------------------------------------------------------------------
+// Issue #1209: Wave-Adaptive Thread-Block Cluster QSA Top-512 (`CL_N in {2, 4, 8}`)
+// Clean-room inline-PTX DSMEM implementation (zero `<cooperative_groups.h>` dependency).
+// Exact `0-ULP` parity with `q4_pf_qsa_select_top512_fast` including ascending `blk_idx`
+// tie-breaking and ascending output order. Static SMEM = 18,704 B (<= 21.3 KiB -> 3 CTAs/SM).
+// ----------------------------------------------------------------------------
+#if __CUDA_ARCH__ >= 900
+__device__ __forceinline__ uint32_t q4_cluster_rank_1209() {
+    uint32_t r;
+    asm volatile("mov.u32 %0, %cluster_ctarank;" : "=r"(r));
+    return r;
+}
+
+__device__ __forceinline__ void q4_cluster_sync_1209() {
+    asm volatile("barrier.cluster.arrive.aligned;\n\tbarrier.cluster.wait.aligned;" ::: "memory");
+}
+
+__device__ __forceinline__ uint32_t q4_dsmem_ld_u32_1209(
+    const uint32_t* ptr,
+    uint32_t my_rank,
+    uint32_t target_rank) {
+    if (target_rank == my_rank) return *ptr;
+    uint32_t local = static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
+    uint32_t remote, val;
+    asm volatile(
+        "mapa.shared::cluster.u32 %0, %2, %3;\n\t"
+        "ld.shared::cluster.u32 %1, [%0];"
+        : "=&r"(remote), "=r"(val)
+        : "r"(local), "r"(target_rank));
+    (void)remote;
+    return val;
+}
+
+__device__ __forceinline__ void q4_dsmem_st_u32_1209(
+    uint32_t* ptr,
+    uint32_t my_rank,
+    uint32_t target_rank,
+    uint32_t val) {
+    if (target_rank == my_rank) {
+        *ptr = val;
+        return;
+    }
+    uint32_t local = static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
+    uint32_t remote;
+    asm volatile(
+        "mapa.shared::cluster.u32 %0, %1, %2;\n\t"
+        "st.shared::cluster.u32 [%0], %3;"
+        : "=&r"(remote)
+        : "r"(local), "r"(target_rank), "r"(val)
+        : "memory");
+    (void)remote;
+}
+
+template <int CL_N, int N_BINS>
+__device__ __forceinline__ void q4_cluster_reduce_and_pick_1209(
+    uint32_t* hist,
+    uint32_t my_rank,
+    int tid,
+    int rem_in,
+    int shift,
+    uint32_t bin_mask,
+    uint32_t pref,
+    uint32_t msk,
+    int* __restrict__ s_warp_tot,
+    int& s_win_warp,
+    int& s_win_rem,
+    uint32_t& s_prefix,
+    uint32_t& s_mask,
+    int& s_k_rem,
+    int& s_done,
+    int& s_win_cnt) {
+    constexpr int kBinsPerCta = N_BINS / CL_N;
+    constexpr int kActiveThreads = (kBinsPerCta < 256) ? kBinsPerCta : 256;
+    constexpr int kBpt = (kBinsPerCta + 255) / 256;
+    uint32_t acc[kBpt];
+    q4_cluster_sync_1209();
+    #pragma unroll
+    for (int j = 0; j < kBpt; ++j) {
+        acc[j] = 0u;
+        const int off = j * 256 + tid;
+        if (tid < kActiveThreads && off < kBinsPerCta) {
+            const int bin = static_cast<int>(my_rank) * kBinsPerCta + off;
+            uint32_t s = 0u;
+            #pragma unroll
+            for (int p = 0; p < CL_N; ++p) {
+                s += q4_dsmem_ld_u32_1209(&hist[bin], my_rank, static_cast<uint32_t>(p));
+            }
+            acc[j] = s;
+        }
+    }
+    q4_cluster_sync_1209();
+    #pragma unroll
+    for (int j = 0; j < kBpt; ++j) {
+        const int off = j * 256 + tid;
+        if (tid < kActiveThreads && off < kBinsPerCta) {
+            const int bin = static_cast<int>(my_rank) * kBinsPerCta + off;
+            q4_dsmem_st_u32_1209(&hist[bin], my_rank, 0u, acc[j]);
+        }
+    }
+    q4_cluster_sync_1209();
+    if (my_rank == 0u) {
+        q4_radix_pick_bin_256t(
+            hist, N_BINS, rem_in, shift, bin_mask, pref, msk,
+            s_warp_tot, s_win_warp, s_win_rem, s_prefix, s_mask, s_k_rem, s_done, s_win_cnt);
+        __syncthreads();
+        if (tid == 0) {
+            const uint32_t b_pref = s_prefix;
+            const uint32_t b_msk = s_mask;
+            const uint32_t b_rem = static_cast<uint32_t>(s_k_rem);
+            const uint32_t b_done = static_cast<uint32_t>(s_done);
+            const uint32_t b_win = static_cast<uint32_t>(s_win_cnt);
+            #pragma unroll
+            for (int p = 1; p < CL_N; ++p) {
+                const uint32_t pr = static_cast<uint32_t>(p);
+                q4_dsmem_st_u32_1209(&s_prefix, 0u, pr, b_pref);
+                q4_dsmem_st_u32_1209(&s_mask, 0u, pr, b_msk);
+                q4_dsmem_st_u32_1209(reinterpret_cast<uint32_t*>(&s_k_rem), 0u, pr, b_rem);
+                q4_dsmem_st_u32_1209(reinterpret_cast<uint32_t*>(&s_done), 0u, pr, b_done);
+                q4_dsmem_st_u32_1209(reinterpret_cast<uint32_t*>(&s_win_cnt), 0u, pr, b_win);
+            }
+        }
+    }
+    q4_cluster_sync_1209();
+}
+
+template <int CL_N>
+__device__ __forceinline__ void q4_pf_qsa_select_top512_cluster_impl(
+    const float* scores_batch,
+    int start_pos,
+    int mask_stride,
+    int32_t* __restrict__ sel_blocks_batch,
+    const int* step_meta) {
+    q4_pdl_wait();
+    __shared__ union {
+        uint32_t hist12[4096];
+        struct {
+            uint32_t hist10[1024];
+            uint32_t cand_u[kQ4FastCand2PassCap];
+            int32_t  cand_idx[kQ4FastCand2PassCap];
+            int32_t  gt_idx[512];
+        } p2;
+        struct {
+            uint32_t hist10[1024];
+            uint32_t cand_u[kQ4FastRadixCandCap];
+        } fb;
+    } u_main;
+    __shared__ uint32_t s_out512[512];
+    __shared__ uint32_t s_rank_gt[8];
+    __shared__ uint32_t s_rank_eq[8];
+    __shared__ int s_warp_tot[8];
+    __shared__ int s_w_eq[2][8];
+    __shared__ int s_w_gt[2][8];
+    __shared__ uint32_t s_prefix, s_mask;
+    __shared__ int s_k_rem, s_done, s_cand_cnt, s_gt_cnt, s_eq_cnt, s_win_cnt, s_win_warp, s_win_rem;
+
+    const uint32_t my_rank = q4_cluster_rank_1209();
+    const int b_tok = static_cast<int>(blockIdx.y);
+    const int pos = (step_meta != nullptr) ? step_meta[b_tok * 2 + 1] : (start_pos + b_tok);
+    const int n_blocks = (pos + 1) >> 2;
+    const float* scores = scores_batch + static_cast<size_t>(b_tok) * static_cast<size_t>(mask_stride);
+    const bool aligned4 = ((reinterpret_cast<unsigned long long>(scores) & 15ull) == 0ull);
+    int32_t* out_sel = sel_blocks_batch + static_cast<size_t>(b_tok) * 512u;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const uint32_t lane_mask_lt = (1u << lane) - 1u;
+
+    if (n_blocks <= 512) {
+        if (my_rank == 0u) {
+            for (int i = tid; i < n_blocks; i += 256) out_sel[i] = i;
+        }
+        q4_cluster_sync_1209();
+        q4_pdl_trigger();
+        return;
+    }
+
+    const int total_f4 = (n_blocks + 3) >> 2;
+    const int f4_per_cta = (total_f4 + CL_N - 1) / CL_N;
+    const int lo = static_cast<int>(my_rank) * f4_per_cta * 4;
+    const int hi_raw = (static_cast<int>(my_rank) + 1) * f4_per_cta * 4;
+    const int hi = (hi_raw < n_blocks) ? hi_raw : n_blocks;
+
+    #pragma unroll
+    for (int k = 0; k < 16; ++k) u_main.hist12[k * 256 + tid] = 0u;
+    if (tid == 0) {
+        s_prefix = 0u; s_mask = 0u; s_k_rem = 512; s_done = 0;
+        s_cand_cnt = 0; s_gt_cnt = 0; s_eq_cnt = 0; s_win_cnt = 0;
+    }
+    __syncthreads();
+
+    for (int base = lo; base < hi; base += 1024) {
+        const int i0 = base + tid * 4;
+        float4 sv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (aligned4 && i0 + 3 < hi) {
+            sv = *reinterpret_cast<const float4*>(scores + i0);
+        } else {
+            if (i0 + 0 < hi) sv.x = scores[i0 + 0];
+            if (i0 + 1 < hi) sv.y = scores[i0 + 1];
+            if (i0 + 2 < hi) sv.z = scores[i0 + 2];
+            if (i0 + 3 < hi) sv.w = scores[i0 + 3];
+        }
+        const float vals[4] = {sv.x, sv.y, sv.z, sv.w};
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const bool valid = (i0 + q < hi);
+            const uint32_t active = __ballot_sync(0xffffffffu, valid);
+            if (valid) {
+                const uint32_t bin = q4_float_to_ord_u32(vals[q]) >> 20;
+                const uint32_t peers = __match_any_sync(active, bin);
+                if (lane == (__ffs(peers) - 1)) {
+                    atomicAdd(&u_main.hist12[bin], static_cast<uint32_t>(__popc(peers)));
+                }
+            }
+        }
+    }
+    __syncthreads();
+    q4_cluster_reduce_and_pick_1209<CL_N, 4096>(
+        u_main.hist12, my_rank, tid, 512, 20, 0xFFFu, 0u, 0u,
+        s_warp_tot, s_win_warp, s_win_rem, s_prefix, s_mask, s_k_rem, s_done, s_win_cnt);
+
+    if (!s_done && n_blocks > 2048 && s_win_cnt <= kQ4FastCand2PassCap) {
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) u_main.p2.hist10[k * 256 + tid] = 0u;
+        __syncthreads();
+        const uint32_t pref = s_prefix;
+        const uint32_t msk = s_mask;
+        for (int base = lo; base < hi; base += 1024) {
+            const int i0 = base + tid * 4;
+            float4 sv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (aligned4 && i0 + 3 < hi) {
+                sv = *reinterpret_cast<const float4*>(scores + i0);
+            } else {
+                if (i0 + 0 < hi) sv.x = scores[i0 + 0];
+                if (i0 + 1 < hi) sv.y = scores[i0 + 1];
+                if (i0 + 2 < hi) sv.z = scores[i0 + 2];
+                if (i0 + 3 < hi) sv.w = scores[i0 + 3];
+            }
+            const float vals[4] = {sv.x, sv.y, sv.z, sv.w};
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const int idx = i0 + q;
+                const uint32_t u = (idx < hi) ? q4_float_to_ord_u32(vals[q]) : 0u;
+                const uint32_t u_hi = u & msk;
+                const bool is_gt = (idx < hi) && (u_hi > pref);
+                const uint32_t gt_act = __ballot_sync(0xffffffffu, is_gt);
+                if (gt_act != 0u) {
+                    int g_base = 0;
+                    if (lane == 0) g_base = atomicAdd(&s_gt_cnt, __popc(gt_act));
+                    g_base = __shfl_sync(0xffffffffu, g_base, 0);
+                    if (is_gt) {
+                        const int g_slot = g_base + __popc(gt_act & lane_mask_lt);
+                        if (g_slot < 512) u_main.p2.gt_idx[g_slot] = idx;
+                    }
+                }
+                const bool match = (idx < hi) && (u_hi == pref);
+                const uint32_t active = __ballot_sync(0xffffffffu, match);
+                if (active != 0u) {
+                    int w_base = 0;
+                    if (lane == 0) w_base = atomicAdd(&s_cand_cnt, __popc(active));
+                    w_base = __shfl_sync(0xffffffffu, w_base, 0);
+                    if (match) {
+                        const int slot = w_base + __popc(active & lane_mask_lt);
+                        if (slot < kQ4FastCand2PassCap) {
+                            u_main.p2.cand_u[slot] = u;
+                            u_main.p2.cand_idx[slot] = idx;
+                        }
+                        const uint32_t bin = (u >> 10) & 0x3FFu;
+                        const uint32_t peers = __match_any_sync(active, bin);
+                        if (lane == (__ffs(peers) - 1)) {
+                            atomicAdd(&u_main.p2.hist10[bin], static_cast<uint32_t>(__popc(peers)));
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        q4_cluster_reduce_and_pick_1209<CL_N, 1024>(
+            u_main.p2.hist10, my_rank, tid, s_k_rem, 10, 0x3FFu, pref, msk,
+            s_warp_tot, s_win_warp, s_win_rem, s_prefix, s_mask, s_k_rem, s_done, s_win_cnt);
+
+        const int cand_cnt = s_cand_cnt;
+        if (!s_done) {
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) u_main.p2.hist10[k * 256 + tid] = 0u;
+            __syncthreads();
+            const uint32_t pref2 = s_prefix;
+            const uint32_t msk2 = s_mask;
+            for (int base = 0; base < cand_cnt; base += 256) {
+                const int ci = base + tid;
+                const uint32_t u = (ci < cand_cnt) ? u_main.p2.cand_u[ci] : 0u;
+                const bool match = (ci < cand_cnt) && ((u & msk2) == pref2);
+                const uint32_t active = __ballot_sync(0xffffffffu, match);
+                if (active != 0u && match) {
+                    const uint32_t bin = u & 0x3FFu;
+                    const uint32_t peers = __match_any_sync(active, bin);
+                    if (lane == (__ffs(peers) - 1)) {
+                        atomicAdd(&u_main.p2.hist10[bin], static_cast<uint32_t>(__popc(peers)));
+                    }
+                }
+            }
+            __syncthreads();
+            q4_cluster_reduce_and_pick_1209<CL_N, 1024>(
+                u_main.p2.hist10, my_rank, tid, s_k_rem, 0, 0x3FFu, pref2, msk2,
+                s_warp_tot, s_win_warp, s_win_rem, s_prefix, s_mask, s_k_rem, s_done, s_win_cnt);
+        }
+
+        const uint32_t thresh = s_prefix;
+        const bool exact_done = (s_done != 0);
+        const int rem_ties = s_k_rem;
+        for (int base = 0; base < cand_cnt; base += 256) {
+            const int ci = base + tid;
+            const uint32_t u = (ci < cand_cnt) ? u_main.p2.cand_u[ci] : 0u;
+            const int32_t idx = (ci < cand_cnt) ? u_main.p2.cand_idx[ci] : 0;
+            const bool is_gt = (ci < cand_cnt) && (exact_done ? (u >= thresh) : (u > thresh));
+            const bool is_eq = (ci < cand_cnt) && (!exact_done) && (u == thresh);
+            const uint32_t gt_act = __ballot_sync(0xffffffffu, is_gt);
+            if (gt_act != 0u) {
+                int g_base = 0;
+                if (lane == 0) g_base = atomicAdd(&s_gt_cnt, __popc(gt_act));
+                g_base = __shfl_sync(0xffffffffu, g_base, 0);
+                if (is_gt) {
+                    const int g_slot = g_base + __popc(gt_act & lane_mask_lt);
+                    if (g_slot < 512) u_main.p2.gt_idx[g_slot] = idx;
+                }
+            }
+            const uint32_t eq_act = __ballot_sync(0xffffffffu, is_eq);
+            if (eq_act != 0u) {
+                int e_base = 0;
+                if (lane == 0) e_base = atomicAdd(&s_eq_cnt, __popc(eq_act));
+                e_base = __shfl_sync(0xffffffffu, e_base, 0);
+                if (is_eq) {
+                    const int e_slot = e_base + __popc(eq_act & lane_mask_lt);
+                    if (e_slot < 1024) u_main.p2.hist10[e_slot] = static_cast<uint32_t>(idx);
+                }
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            const uint32_t mg = static_cast<uint32_t>(s_gt_cnt);
+            const uint32_t me = static_cast<uint32_t>(s_eq_cnt);
+            #pragma unroll
+            for (int p = 0; p < CL_N; ++p) {
+                const uint32_t pr = static_cast<uint32_t>(p);
+                q4_dsmem_st_u32_1209(&s_rank_gt[my_rank], my_rank, pr, mg);
+                q4_dsmem_st_u32_1209(&s_rank_eq[my_rank], my_rank, pr, me);
+            }
+        }
+        q4_cluster_sync_1209();
+
+        int gt_base = 0, gt_tot = 0, eq_base = 0, eq_tot = 0;
+        #pragma unroll
+        for (int p = 0; p < CL_N; ++p) {
+            const int pg = static_cast<int>(s_rank_gt[p]);
+            const int pe = static_cast<int>(s_rank_eq[p]);
+            if (p < static_cast<int>(my_rank)) { gt_base += pg; eq_base += pe; }
+            gt_tot += pg;
+            eq_tot += pe;
+        }
+        if (exact_done || rem_ties <= 0 || eq_tot <= 512) {
+            const int my_gt = static_cast<int>(s_rank_gt[my_rank]);
+            const int my_eq = static_cast<int>(s_rank_eq[my_rank]);
+            for (int i = tid; i < my_gt; i += 256) {
+                if (gt_base + i < 512) {
+                    q4_dsmem_st_u32_1209(&s_out512[gt_base + i], my_rank, 0u,
+                                         static_cast<uint32_t>(u_main.p2.gt_idx[i]));
+                }
+            }
+            if (!exact_done && rem_ties > 0) {
+                const int eq_avail = rem_ties - eq_base;
+                const int eq_keep = (eq_avail <= 0) ? 0 : ((my_eq < eq_avail) ? my_eq : eq_avail);
+                if (eq_keep > 0) {
+                    if (eq_keep == my_eq) {
+                        for (int i = tid; i < my_eq; i += 256) {
+                            const int dst = gt_tot + eq_base + i;
+                            if (dst < 512) {
+                                q4_dsmem_st_u32_1209(&s_out512[dst], my_rank, 0u, u_main.p2.hist10[i]);
+                            }
+                        }
+                    } else {
+                        uint32_t ea = (tid * 2 + 0 < my_eq) ? u_main.p2.hist10[tid * 2 + 0] : 0xFFFFFFFFu;
+                        uint32_t eb = (tid * 2 + 1 < my_eq) ? u_main.p2.hist10[tid * 2 + 1] : 0xFFFFFFFFu;
+                        int pp_e = 0;
+                        q4_bitonic_sort_512_t<uint32_t>(ea, eb, tid, u_main.p2.cand_u, u_main.p2.cand_u + 512, pp_e, true);
+                        if (tid * 2 + 0 < eq_keep && gt_tot + eq_base + tid * 2 + 0 < 512) {
+                            q4_dsmem_st_u32_1209(&s_out512[gt_tot + eq_base + tid * 2 + 0], my_rank, 0u, ea);
+                        }
+                        if (tid * 2 + 1 < eq_keep && gt_tot + eq_base + tid * 2 + 1 < 512) {
+                            q4_dsmem_st_u32_1209(&s_out512[gt_tot + eq_base + tid * 2 + 1], my_rank, 0u, eb);
+                        }
+                    }
+                }
+            }
+            q4_cluster_sync_1209();
+            if (my_rank == 0u) {
+                uint32_t ia = s_out512[tid * 2 + 0];
+                uint32_t ib = s_out512[tid * 2 + 1];
+                __syncthreads();
+                int pp_o = 0;
+                q4_bitonic_sort_512_t<uint32_t>(ia, ib, tid, u_main.p2.hist10, u_main.p2.hist10 + 512, pp_o, true);
+                out_sel[tid * 2 + 0] = static_cast<int32_t>(ia);
+                out_sel[tid * 2 + 1] = static_cast<int32_t>(ib);
+            }
+            q4_cluster_sync_1209();
+            q4_pdl_trigger();
+            return;
+        }
+    } else if (!s_done) {
+        if (tid == 0) s_cand_cnt = 0;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) u_main.fb.hist10[k * 256 + tid] = 0u;
+        __syncthreads();
+        const uint32_t pref = s_prefix;
+        const uint32_t msk = s_mask;
+        for (int base = lo; base < hi; base += 1024) {
+            const int i0 = base + tid * 4;
+            float4 sv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (aligned4 && i0 + 3 < hi) {
+                sv = *reinterpret_cast<const float4*>(scores + i0);
+            } else {
+                if (i0 + 0 < hi) sv.x = scores[i0 + 0];
+                if (i0 + 1 < hi) sv.y = scores[i0 + 1];
+                if (i0 + 2 < hi) sv.z = scores[i0 + 2];
+                if (i0 + 3 < hi) sv.w = scores[i0 + 3];
+            }
+            const float vals[4] = {sv.x, sv.y, sv.z, sv.w};
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const int idx = i0 + q;
+                const uint32_t u = (idx < hi) ? q4_float_to_ord_u32(vals[q]) : 0u;
+                const bool match = (idx < hi) && ((u & msk) == pref);
+                const uint32_t active = __ballot_sync(0xffffffffu, match);
+                if (active == 0u) continue;
+                int w_base = 0;
+                if (lane == 0) w_base = atomicAdd(&s_cand_cnt, __popc(active));
+                w_base = __shfl_sync(0xffffffffu, w_base, 0);
+                if (match) {
+                    const int slot = w_base + __popc(active & lane_mask_lt);
+                    if (slot < kQ4FastRadixCandCap) u_main.fb.cand_u[slot] = u;
+                    const uint32_t bin = (u >> 10) & 0x3FFu;
+                    const uint32_t peers = __match_any_sync(active, bin);
+                    if (lane == (__ffs(peers) - 1)) {
+                        atomicAdd(&u_main.fb.hist10[bin], static_cast<uint32_t>(__popc(peers)));
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        q4_cluster_reduce_and_pick_1209<CL_N, 1024>(
+            u_main.fb.hist10, my_rank, tid, s_k_rem, 10, 0x3FFu, pref, msk,
+            s_warp_tot, s_win_warp, s_win_rem, s_prefix, s_mask, s_k_rem, s_done, s_win_cnt);
+
+        if (!s_done) {
+            const int cand_cnt = s_cand_cnt;
+            const bool cand_fits = (cand_cnt <= kQ4FastRadixCandCap);
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) u_main.fb.hist10[k * 256 + tid] = 0u;
+            __syncthreads();
+            const uint32_t pref2 = s_prefix;
+            const uint32_t msk2 = s_mask;
+            const int scan_n = cand_fits ? cand_cnt : (hi - lo);
+            for (int base = 0; base < scan_n; base += 256) {
+                const int ci = base + tid;
+                const uint32_t u = (ci < scan_n)
+                    ? (cand_fits ? u_main.fb.cand_u[ci] : q4_float_to_ord_u32(scores[lo + ci]))
+                    : 0u;
+                const bool match = (ci < scan_n) && ((u & msk2) == pref2);
+                const uint32_t active = __ballot_sync(0xffffffffu, match);
+                if (active == 0u) continue;
+                if (match) {
+                    const uint32_t bin = u & 0x3FFu;
+                    const uint32_t peers = __match_any_sync(active, bin);
+                    if (lane == (__ffs(peers) - 1)) {
+                        atomicAdd(&u_main.fb.hist10[bin], static_cast<uint32_t>(__popc(peers)));
+                    }
+                }
+            }
+            __syncthreads();
+            q4_cluster_reduce_and_pick_1209<CL_N, 1024>(
+                u_main.fb.hist10, my_rank, tid, s_k_rem, 0, 0x3FFu, pref2, msk2,
+                s_warp_tot, s_win_warp, s_win_rem, s_prefix, s_mask, s_k_rem, s_done, s_win_cnt);
+        }
+    }
+
+    // Deterministic ascending `0-ULP` fallback compaction across `[lo, hi)` partitions.
+    const uint32_t thresh = s_prefix;
+    const bool exact_done = (s_done != 0);
+    const int rem_ties = s_k_rem;
+    int t_gt = 0, t_eq = 0;
+    for (int base = lo; base < hi; base += 1024) {
+        const int i0 = base + tid * 4;
+        float4 sv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (aligned4 && i0 + 3 < hi) {
+            sv = *reinterpret_cast<const float4*>(scores + i0);
+        } else {
+            if (i0 + 0 < hi) sv.x = scores[i0 + 0];
+            if (i0 + 1 < hi) sv.y = scores[i0 + 1];
+            if (i0 + 2 < hi) sv.z = scores[i0 + 2];
+            if (i0 + 3 < hi) sv.w = scores[i0 + 3];
+        }
+        const float vals[4] = {sv.x, sv.y, sv.z, sv.w};
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int idx = i0 + q;
+            if (idx < hi) {
+                const uint32_t u = q4_float_to_ord_u32(vals[q]);
+                if (exact_done ? (u >= thresh) : (u > thresh)) ++t_gt;
+                else if (!exact_done && (u == thresh)) ++t_eq;
+            }
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        t_gt += __shfl_down_sync(0xffffffffu, t_gt, off);
+        t_eq += __shfl_down_sync(0xffffffffu, t_eq, off);
+    }
+    if (lane == 0) {
+        s_w_gt[0][warp_id] = t_gt;
+        s_w_eq[0][warp_id] = t_eq;
+    }
+    q4_cluster_sync_1209();
+    if (tid == 0) {
+        uint32_t mg = 0u, me = 0u;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            mg += static_cast<uint32_t>(s_w_gt[0][w]);
+            me += static_cast<uint32_t>(s_w_eq[0][w]);
+        }
+        #pragma unroll
+        for (int p = 0; p < CL_N; ++p) {
+            const uint32_t pr = static_cast<uint32_t>(p);
+            q4_dsmem_st_u32_1209(&s_rank_gt[my_rank], my_rank, pr, mg);
+            q4_dsmem_st_u32_1209(&s_rank_eq[my_rank], my_rank, pr, me);
+        }
+    }
+    q4_cluster_sync_1209();
+
+    int gt_prev = 0, eq_prev = 0;
+    #pragma unroll
+    for (int p = 0; p < CL_N; ++p) {
+        if (p < static_cast<int>(my_rank)) {
+            gt_prev += static_cast<int>(s_rank_gt[p]);
+            eq_prev += static_cast<int>(s_rank_eq[p]);
+        }
+    }
+    int buf = 0;
+    if (gt_prev < 512) {
+        for (int base = lo; base < hi; base += 1024) {
+            const int i0 = base + tid * 4;
+            float4 sv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (aligned4 && i0 + 3 < hi) {
+                sv = *reinterpret_cast<const float4*>(scores + i0);
+            } else {
+                if (i0 + 0 < hi) sv.x = scores[i0 + 0];
+                if (i0 + 1 < hi) sv.y = scores[i0 + 1];
+                if (i0 + 2 < hi) sv.z = scores[i0 + 2];
+                if (i0 + 3 < hi) sv.w = scores[i0 + 3];
+            }
+            const float vals[4] = {sv.x, sv.y, sv.z, sv.w};
+            int my_gt = 0, my_eq = 0;
+            uint32_t gt_m = 0u, eq_m = 0u;
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const int idx = i0 + q;
+                if (idx < hi) {
+                    const uint32_t u = q4_float_to_ord_u32(vals[q]);
+                    const bool is_gt = exact_done ? (u >= thresh) : (u > thresh);
+                    const bool is_eq = (!exact_done) && (u == thresh);
+                    if (is_gt) { gt_m |= (1u << q); ++my_gt; }
+                    if (is_eq) { eq_m |= (1u << q); ++my_eq; }
+                }
+            }
+            int w_gt = my_gt, w_eq = my_eq;
+            #pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                const int ug = __shfl_up_sync(0xffffffffu, w_gt, off);
+                const int ue = __shfl_up_sync(0xffffffffu, w_eq, off);
+                if (lane >= off) { w_gt += ug; w_eq += ue; }
+            }
+            if (lane == 31) {
+                s_w_gt[buf][warp_id] = w_gt;
+                s_w_eq[buf][warp_id] = w_eq;
+            }
+            __syncthreads();
+            int blk_gt_before = 0, blk_eq_before = 0, blk_gt_tot = 0, blk_eq_tot = 0;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                const int g_w = s_w_gt[buf][w];
+                const int e_w = s_w_eq[buf][w];
+                if (w < warp_id) { blk_gt_before += g_w; blk_eq_before += e_w; }
+                blk_gt_tot += g_w;
+                blk_eq_tot += e_w;
+            }
+            int g_rank = gt_prev + blk_gt_before + w_gt - my_gt;
+            int e_rank = eq_prev + blk_eq_before + w_eq - my_eq;
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const int idx = i0 + q;
+                if ((gt_m >> q) & 1u) {
+                    const int prior_ties = (e_rank < rem_ties) ? e_rank : rem_ties;
+                    const int pos_out = g_rank + prior_ties;
+                    if (pos_out < 512) out_sel[pos_out] = idx;
+                    ++g_rank;
+                } else if ((eq_m >> q) & 1u) {
+                    if (e_rank < rem_ties) {
+                        const int pos_out = g_rank + e_rank;
+                        if (pos_out < 512) out_sel[pos_out] = idx;
+                    }
+                    ++e_rank;
+                }
+            }
+            gt_prev += blk_gt_tot;
+            eq_prev += blk_eq_tot;
+            buf ^= 1;
+        }
+    }
+    q4_cluster_sync_1209();
+    q4_pdl_trigger();
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_qsa_select_top512_cluster_8(
+    const float* scores_batch, int start_pos, int mask_stride, int32_t* __restrict__ sel_blocks_batch, const int* step_meta) {
+    q4_pf_qsa_select_top512_cluster_impl<8>(scores_batch, start_pos, mask_stride, sel_blocks_batch, step_meta);
+}
+extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_qsa_select_top512_cluster_4(
+    const float* scores_batch, int start_pos, int mask_stride, int32_t* __restrict__ sel_blocks_batch, const int* step_meta) {
+    q4_pf_qsa_select_top512_cluster_impl<4>(scores_batch, start_pos, mask_stride, sel_blocks_batch, step_meta);
+}
+extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_qsa_select_top512_cluster_2(
+    const float* scores_batch, int start_pos, int mask_stride, int32_t* __restrict__ sel_blocks_batch, const int* step_meta) {
+    q4_pf_qsa_select_top512_cluster_impl<2>(scores_batch, start_pos, mask_stride, sel_blocks_batch, step_meta);
+}
+#endif
+
+// ----------------------------------------------------------------------------
 // P530-5a. Zero-Copy GDN Chunk-64 WY Prep with Fused On-The-Fly Value Causal Conv1d + SiLU!
 // Halves `q4_pf_gdn_conv_norm` from `64` to `32` Q/K blocks (`-50%` CTAs & `-4.0 GB` Value DRAM round-trip!).
 // Grid: `(32, n_chunks)`, Block: `128`.

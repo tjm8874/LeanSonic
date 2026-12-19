@@ -13,6 +13,7 @@
 -/
 
 import LeanSonic.Axioms
+import LeanSonic.Core.LowRustIR
 import LeanSonic.Proofs.VramAdmission
 
 namespace LeanSonic.Proofs.CrossSkuPortability
@@ -461,5 +462,118 @@ theorem unified_single_pool_no_double_deduction_707 (vramReserve ramReserve : Na
   · intro hv hr
     simp only [Nat.max_def]
     split <;> omega
+
+/-! ## Wave-Adaptive Thread-Block Cluster Width Selection (`#1209`) -/
+
+/-- Minimum QSA block count (`64K` tokens = `16,384` blocks of 4 tokens, empirically measured
+    crossover on Blackwell where `<= 8,192` loses `+21..22%` to cluster sync overhead and
+    `>= 16,384` wins `10/10` across `nq ∈ {1..64}`) before launching multi-CTA clusters (`#1209`). -/
+def qsaMinClusterBlocks1209 : Nat := 16384
+
+/-- Pure wave-adaptive cluster width selector (`#1209`, clean-room `basalt#3248`):
+    returns the largest cluster size `CL_N ∈ {8, 4, 2}` such that all `nq` queries fit in
+    one GPU wave (`nq ≤ cap_CL_N`), or `1` when capturing without cluster-graph support,
+    below `qsaMinClusterBlocks1209`, or when `nq = 0`. -/
+def selectQsaClusterWidth1209
+    (nq maxBlocks cap8 cap4 cap2 : Nat) (capturing : Bool) : Nat :=
+  if capturing || decide (maxBlocks < qsaMinClusterBlocks1209) || decide (nq = 0) then 1
+  else if decide (nq ≤ cap8) then 8
+  else if decide (nq ≤ cap4) then 4
+  else if decide (nq ≤ cap2) then 2
+  else 1
+
+/-- **Theorem (`select_qsa_cluster_width_domain_1209`, Issue #1209)**:
+    Output is always a valid cluster width in `{1, 2, 4, 8}`. -/
+theorem select_qsa_cluster_width_domain_1209
+    (nq maxBlocks cap8 cap4 cap2 : Nat) (capturing : Bool) :
+    let w := selectQsaClusterWidth1209 nq maxBlocks cap8 cap4 cap2 capturing
+    w = 1 ∨ w = 2 ∨ w = 4 ∨ w = 8 := by
+  unfold selectQsaClusterWidth1209
+  cases capturing <;> simp only [Bool.false_or, Bool.true_or, ↓reduceIte]
+  · repeat (split <;> simp_all)
+  · simp
+
+/-- **Theorem (`select_qsa_cluster_width_one_wave_1209`, Issue #1209)**:
+    Every cluster launch (`CL_N ∈ {2, 4, 8}`) fits strictly within one GPU wave (`nq ≤ cap`)
+    and exceeds `qsaMinClusterBlocks1209`. -/
+theorem select_qsa_cluster_width_one_wave_1209
+    (nq maxBlocks cap8 cap4 cap2 : Nat) (capturing : Bool) :
+    let w := selectQsaClusterWidth1209 nq maxBlocks cap8 cap4 cap2 capturing
+    (w = 8 → nq ≤ cap8 ∧ qsaMinClusterBlocks1209 ≤ maxBlocks ∧ capturing = false) ∧
+    (w = 4 → nq ≤ cap4 ∧ qsaMinClusterBlocks1209 ≤ maxBlocks ∧ capturing = false) ∧
+    (w = 2 → nq ≤ cap2 ∧ qsaMinClusterBlocks1209 ≤ maxBlocks ∧ capturing = false) := by
+  unfold selectQsaClusterWidth1209
+  cases capturing <;> dsimp
+  · by_cases h1 : maxBlocks < qsaMinClusterBlocks1209 <;> simp [h1]
+    by_cases h2 : nq = 0 <;> simp [h2]
+    by_cases h8 : nq ≤ cap8 <;> simp [h8]
+    · omega
+    · by_cases h4 : nq ≤ cap4 <;> simp [h4]
+      · omega
+      · by_cases h2c : nq ≤ cap2 <;> simp [h2c]
+        · omega
+        · omega
+  · simp
+
+/-- **Theorem (`select_qsa_cluster_width_capture_fallback_1209`, Issue #1209)**:
+    Stream capture safely falls back to `1-CTA` when cluster graph capture is disabled. -/
+theorem select_qsa_cluster_width_capture_fallback_1209
+    (nq maxBlocks cap8 cap4 cap2 : Nat) :
+    selectQsaClusterWidth1209 nq maxBlocks cap8 cap4 cap2 true = 1 := by
+  unfold selectQsaClusterWidth1209
+  simp
+
+open LeanSonic.Core.LowRustIR in
+def irSelectQsaClusterWidth1209Expr : U64Expr :=
+  .ite
+    (.or (.var "capturing")
+      (.or (.lt (.var "max_blocks") (.lit 16384))
+        (.eq (.var "nq") (.lit 0))))
+    (.lit 1)
+    (.ite (.le (.var "nq") (.var "cap8"))
+      (.lit 8)
+      (.ite (.le (.var "nq") (.var "cap4"))
+        (.lit 4)
+        (.ite (.le (.var "nq") (.var "cap2"))
+          (.lit 2)
+          (.lit 1))))
+
+open LeanSonic.Core.LowRustIR in
+def irSelectQsaClusterWidth1209Fn : FnDecl :=
+  { name := "select_qsa_cluster_width_1209_ir"
+    doc := "Wave-adaptive QSA Top-512 thread-block cluster width selector (CL_N in {1,2,4,8}) (#1209)."
+    params :=
+      [ ("nq", .u64), ("max_blocks", .u64)
+      , ("cap8", .u64), ("cap4", .u64), ("cap2", .u64)
+      , ("capturing", .bool) ]
+    body := .retU64 irSelectQsaClusterWidth1209Expr }
+
+open LeanSonic.Core.LowRustIR in
+def qsaClusterWidth1209Fns : List FnDecl :=
+  [ irSelectQsaClusterWidth1209Fn ]
+
+/-- Universal LowRustIR equivalence for `select_qsa_cluster_width_1209_ir` (`#1209`). -/
+theorem ir_select_qsa_cluster_width_1209_exact
+    (nq maxBlocks cap8 cap4 cap2 : Nat) (capturing : Bool) :
+    let env : LeanSonic.Core.LowRustIR.Env :=
+      { u64Val := fun s =>
+          match s with
+          | "nq" => nq | "max_blocks" => maxBlocks
+          | "cap8" => cap8 | "cap4" => cap4 | "cap2" => cap2 | _ => 0
+        boolVal := fun s =>
+          match s with
+          | "capturing" => capturing | _ => false }
+    LeanSonic.Core.LowRustIR.evalU64 env irSelectQsaClusterWidth1209Expr =
+      selectQsaClusterWidth1209 nq maxBlocks cap8 cap4 cap2 capturing := by
+  unfold irSelectQsaClusterWidth1209Expr selectQsaClusterWidth1209 qsaMinClusterBlocks1209
+  simp only [LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool,
+    show Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 16384 = 16384 by decide,
+    show Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 0 = 0 by decide,
+    show Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 1 = 1 by decide,
+    show Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 2 = 2 by decide,
+    show Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 4 = 4 by decide,
+    show Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 8 = 8 by decide]
+  cases capturing <;> simp
+  all_goals repeat (split <;> simp_all)
 
 end LeanSonic.Proofs.CrossSkuPortability

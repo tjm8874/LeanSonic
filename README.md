@@ -8,7 +8,7 @@ LeanSonic is a Lean 4-verified, zero-dependency Rust and CUDA inference engine f
 
 ## Latest Blackwell Benchmarks (`v3.6.0`, `sm_120a`)
 
-Verified with `compute-sanitizer --padding 65536` (`0 errors`), `7,521` Lean 4 theorems (`119` modules, `0 sorry`, `0` custom axioms, `0` modularity warnings, Critical Domain consts/fns/branches/loops `100.0%` guarded & verified / `0` magic literals, `107/107` faithfulness mutations killed), **`0-ULP` greedy/Top-K parity** (`Solo == MTP == DFlash2 == C=1..32 pc=6 == DMTP == --engram-ssd == JSON Grammar`), and same-day head-to-head receipts against **`Basalt v0.8.0 (bb70ebecd4)`** on `RTX PRO 5000 72 GB` (`NVFP4` **`8/8`** `auto` wins, `INT8` **`7/8`** `auto` wins, total **`15/16`**) & `RTX PRO 4500 32 GB` (**`5/6`** wins) ([`v3.6.0` Showdown](./docs/benchmarks/rival_basalt_080_qwen4_20261218.md), `2026-12-18`) plus physical `RTX 5070 Ti 16 GB` (`Official NVFP4` incl. `#1192` live `C=4` fix; `FLIST 3.0 bpw` from [`2026-12-16` receipt](./docs/benchmarks/rival_basalt_080_qwen4_20261216.md)).
+Verified with `compute-sanitizer --padding 65536` (`0 errors`), `7,537` Lean 4 theorems (`119` modules, `0 sorry`, `0` custom axioms, `0` modularity warnings, Critical Domain consts/fns/branches/loops `100.0%` guarded & verified / `0` magic literals, `107/107` faithfulness mutations killed), **`0-ULP` greedy/Top-K parity** (`Solo == MTP == DFlash2 == C=1..32 pc=6 == DMTP == --engram-ssd == JSON Grammar`), and same-day head-to-head receipts against **`Basalt v0.8.0 (bb70ebecd4)`** on `RTX PRO 5000 72 GB` (`NVFP4` **`8/8`** `auto` wins, `INT8` **`7/8`** `auto` wins, total **`15/16`**) & `RTX PRO 4500 32 GB` (**`5/6`** wins) ([`v3.6.0` Showdown](./docs/benchmarks/rival_basalt_080_qwen4_20261218.md), `2026-12-18`) plus physical `RTX 5070 Ti 16 GB` (`Official NVFP4` incl. `#1192` live `C=4` fix; `FLIST 3.0 bpw` from [`2026-12-16` receipt](./docs/benchmarks/rival_basalt_080_qwen4_20261216.md)).
 *Glossary:* **NVFP4** = 4-bit Blackwell FP4 weights/KV · **DFlash2** = 5-layer block-diffusion speculative drafter · **DMTP** = `Qwen3.8` block-diffusion drafter (`0 B` extra head VRAM) · **Engram SSD** = `O_DIRECT`/`io_uring` NVMe offload for N-gram embeddings · **0-ULP** = bit-exact output match vs solo decode.
 
 ### 1. Workstation Tier (`NVIDIA RTX PRO 5000 72 GB` / `32 GB` Blackwell)
@@ -49,7 +49,7 @@ Two verified modes on physical `RTX 5070 Ti 16 GB` (`583 MiB` active desktop VRA
 
 ## Why `LeanSonic`?
 
-1. **Formal Guardrails Against Blackwell Hardware Cliffs**: Hand-tuned CUDA kernels on `sm_120` routinely hit discrete cliffs—crossing the `64 KiB → 100 KiB` SMEM carveout boundary (shrinking L1 from `64 KiB` to `28 KiB`), `union Smem` stage aliasing, register spills (`STACK > 0`), or `1-ULP` reduction drift across looped/recurrent layers. Layer 1 (`spec/`) proves resource, non-aliasing, `O_DIRECT` alignment, and `0-ULP` laws across **`7,521` Lean 4 theorems** (`0 sorry`, `0` custom axioms) and generates Rust/CUDA headers directly.
+1. **Formal Guardrails Against Blackwell Hardware Cliffs**: Hand-tuned CUDA kernels on `sm_120` routinely hit discrete cliffs—crossing the `64 KiB → 100 KiB` SMEM carveout boundary (shrinking L1 from `64 KiB` to `28 KiB`), `union Smem` stage aliasing, register spills (`STACK > 0`), or `1-ULP` reduction drift across looped/recurrent layers. Layer 1 (`spec/`) proves resource, non-aliasing, `O_DIRECT` alignment, and `0-ULP` laws across **`7,537` Lean 4 theorems** (`0 sorry`, `0` custom axioms) and generates Rust/CUDA headers directly.
 2. **Zero-Human-Review Autonomous Optimization**: Locking human intent into an **Immutable Trust Core** (`Gate 0`: `Axioms.lean`, `ci/`, `.github/`, `CODEOWNERS`) allows AI agents to run an unattended **`Issue → PR → 5 Machine Gates → Merge → Release`** loop without reward hacking or cross-model regressions (`ChangeImpactAndNonInterference.lean`).
 3. **Zero Third-Party Rust Dependencies**: Pure Rust `std` workspace (`leansonic-core`, `leansonic-tuner`, `leansonic-cli`) with native CUDA Driver/NVRTC loading and opt-in zero-overhead NVTX v3 instrumentation (`--features nvtx`).
 
@@ -143,7 +143,7 @@ Runtime configuration is unified into a **Lean 4-verified, zero-dependency Self-
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ Layer 1: Lean 4 Formal Specification & Verified Codegen (`spec/`)            │
-│  • 7,521 theorems across 119 modules (`0 sorry`, `0` custom axioms)          │
+│  • 7,537 theorems across 119 modules (`0 sorry`, `0` custom axioms)          │
 │  • SM120 carveout, BasinKV, StateTier, O_DIRECT alignment, & 0-ULP proofs    │
 │  • `lake exe leansonic-gen ..` -> `generated_*.rs`, `.cuh`, & SSOT Markdown  │
 └──────────────────────────────────────┬───────────────────────────────────────┘

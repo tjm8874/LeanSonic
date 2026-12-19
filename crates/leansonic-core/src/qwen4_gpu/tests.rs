@@ -2949,6 +2949,9 @@ fn q4_pf_qsa_select_top512_fast_bitonic_2pass_0ulp_748() {
     }
 }
 
+#[path = "qsa_cluster_tests_1209.rs"]
+mod qsa_cluster_tests_1209;
+
 #[test]
 fn q4_pf_qsa_score_blocks_tc_bm32_0ulp_748() {
     let Ok(ctx) = CudaContextHandle::init(0) else {

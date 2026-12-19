@@ -1846,13 +1846,7 @@ impl Qwen4GpuEngine {
                                         (&mut sb as *mut CUdeviceptr).cast(),
                                         (&mut sm_sub as *mut CUdeviceptr).cast(),
                                     ];
-                                    self.launch_pdl(
-                                        self.fns.pf_qsa_select_top512_fast,
-                                        1,
-                                        sub as u32,
-                                        256,
-                                        &mut ra,
-                                    )?;
+                                    self.launch_qsa_select_top512(sub as u32, max_blocks, &mut ra)?;
                                     sel_ptr = ms_scr.d_sel_blocks.ptr;
                                 }
                                 let mut qo = pf_q_rot;
