@@ -3076,7 +3076,7 @@ impl Qwen4GpuEngine {
                 (&mut es as *mut CUdeviceptr).cast(),
                 (&mut pairs as *mut i32).cast(),
             ];
-            self.launch(self.fns.pf_moe_group_sort, 1, 1, 256, &mut ags)?;
+            self.launch_pdl(self.fns.pf_moe_group_sort, 1, 1, 256, &mut ags)?;
             (exp_offsets_ptr, exp_tok_ptr, exp_slot_ptr)
         };
         {
@@ -3096,7 +3096,7 @@ impl Qwen4GpuEngine {
                 (&mut cl as *mut i32).cast(),
                 (&mut bf as *mut i32).cast(),
             ];
-            self.launch(self.fns.pf_quant_nvfp4_2term, b as u32, 1, 128, &mut aq)?;
+            self.launch_pdl(self.fns.pf_quant_nvfp4_2term, b as u32, 1, 128, &mut aq)?;
         }
         if b >= 64 {
             let est_u512 = (n_pairs.div_ceil(512) + Q4_EXP / 2) as u32;
@@ -3161,7 +3161,7 @@ impl Qwen4GpuEngine {
                 (&mut mb as *mut CUdeviceptr).cast(),
                 (&mut slot_lut_ptr as *mut CUdeviceptr).cast(),
             ];
-            self.launch(
+            self.launch_pdl(
                 self.fns.vf_moe_nvfp4_up_mxf4_n8,
                 (Q4_MOE_FF / 64) as u32,
                 max_units8,
