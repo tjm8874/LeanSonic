@@ -32,21 +32,21 @@ use crate::inkling2_gpu::{repack_bf16_to_planar_q8_64, PlanarQ8Gpu, D, PADDED_VO
 use crate::safetensors::MappedSafeTensors;
 
 /// Block rows: the anchor plus seven drafted positions.
-pub const DF2_BLOCK: usize = 8;
-const DF2_LAYERS: usize = 5;
-const DF2_Q: usize = 4096;
-const DF2_KV: usize = 1024;
-const DF2_FF: usize = 6912;
-const DF2_DYN: usize = 576;
-const DF2_RANK: usize = 256;
-const DF2_TAPS: usize = 4;
-pub const DF2_WINDOW: usize = 2048;
+pub const DF2_BLOCK: usize = crate::generated_spec::INK2_DF2_BLOCK_SSOT;
+const DF2_LAYERS: usize = crate::generated_spec::INK2_DF2_LAYERS_SSOT;
+const DF2_Q: usize = crate::generated_spec::INK2_DF2_Q_SSOT;
+const DF2_KV: usize = crate::generated_spec::INK2_DF2_KV_SSOT;
+const DF2_FF: usize = crate::generated_spec::INK2_DF2_FF_SSOT;
+const DF2_DYN: usize = crate::generated_spec::INK2_DF2_DYN_SSOT;
+const DF2_RANK: usize = crate::generated_spec::INK2_DF2_RANK_SSOT;
+const DF2_TAPS: usize = crate::generated_spec::INK2_DF2_TAPS_SSOT;
+pub const DF2_WINDOW: usize = crate::generated_spec::INK2_DF2_WINDOW_SSOT;
 /// Ring cells per layer: the window plus the block and slack.
-const DF2_RING: usize = DF2_WINDOW + 64;
-const DF2_SOFTCAP: f32 = 30.0;
-const DF2_MASK_TOKEN: i32 = 200_056;
+const DF2_RING: usize = crate::generated_spec::INK2_DF2_RING_SSOT;
+const DF2_SOFTCAP: f32 = crate::generated_spec::INK2_DF2_SOFTCAP_INT_SSOT as f32;
+const DF2_MASK_TOKEN: i32 = crate::generated_spec::INK2_DF2_MASK_TOKEN_SSOT;
 /// Vocabulary chunks of the first Top-16 stage (`kDf2Chunks`).
-const DF2_CHUNKS: usize = 40;
+const DF2_CHUNKS: usize = crate::generated_spec::INK2_DF2_CHUNKS_SSOT;
 
 /// The drafter's own kernel module (`kernels/inkling2_dflash2_sm120.cu`). It is a separate
 /// translation unit so that adding the drafter never perturbs the target kernels' code
@@ -160,15 +160,8 @@ pub fn dflash2_adaptive_d_cut_tau(base_tau: f32, active_seqs: usize) -> f32 {
             }
         }
     }
-    let floor = if active_seqs <= 8 {
-        base_tau
-    } else if active_seqs <= 16 {
-        0.30
-    } else if active_seqs <= 32 {
-        0.40
-    } else {
-        0.50
-    };
+    let floor_bps = crate::generated_low_ir::ink2_df2_dcut_floor_bps_1208_ir(0, active_seqs as u64);
+    let floor = floor_bps as f32 / 10_000.0;
     base_tau.max(floor).clamp(0.0, 0.99)
 }
 
@@ -253,23 +246,23 @@ impl Q8View {
 
 /// Split-K slices of the drafter GEMMs (`K = 2304`: conv 4, qkv / gate-up 2; `wo` 4, `down` 4,
 /// context `fc` 6).
-const DF2_SK_CONV: usize = 4;
-const DF2_SK_SEL: usize = 4;
-const DF2_SK_QKV: usize = 2;
-const DF2_SK_GU: usize = 2;
-const DF2_SK_WO: usize = 4;
-const DF2_SK_DOWN: usize = 4;
-const DF2_SK_FC: usize = 6;
+const DF2_SK_CONV: usize = crate::generated_spec::INK2_DF2_SK_CONV_SSOT;
+const DF2_SK_SEL: usize = crate::generated_spec::INK2_DF2_SK_SEL_SSOT;
+const DF2_SK_QKV: usize = crate::generated_spec::INK2_DF2_SK_QKV_SSOT;
+const DF2_SK_GU: usize = crate::generated_spec::INK2_DF2_SK_GU_SSOT;
+const DF2_SK_WO: usize = crate::generated_spec::INK2_DF2_SK_WO_SSOT;
+const DF2_SK_DOWN: usize = crate::generated_spec::INK2_DF2_SK_DOWN_SSOT;
+const DF2_SK_FC: usize = crate::generated_spec::INK2_DF2_SK_FC_SSOT;
 /// Blocks of the grid-stride Q4 draft head (`LEANSONIC_DF2_HEAD_BLOCKS`, default 880).
 fn head_q4_blocks() -> usize {
     std::env::var("LEANSONIC_DF2_HEAD_BLOCKS")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(880)
+        .unwrap_or(crate::generated_spec::INK2_DF2_HEAD_Q4_BLOCKS_SSOT)
 }
 
 /// Rows of one layer's `[q_proj; k_proj; v_proj]`.
-const DF2_QKV: usize = DF2_Q + 2 * DF2_KV;
+const DF2_QKV: usize = crate::generated_spec::INK2_DF2_QKV_SSOT;
 
 struct Df2Scratch {
     x: DeviceBuf,
@@ -532,8 +525,8 @@ impl Dflash2DrafterGpu {
             .flat_map(|_| [DF2_Q, DF2_KV, DF2_KV])
             .collect();
         let wqkv_all = q8(ctx, &st, &qkv_refs, &qkv_rows, D)?;
-        let mut inv_freq = Vec::with_capacity(64 * 4);
-        for i in 0..64 {
+        let mut inv_freq = Vec::with_capacity(crate::generated_spec::INK2_DF2_GROUP_SIZE_SSOT * 4);
+        for i in 0..crate::generated_spec::INK2_DF2_GROUP_SIZE_SSOT {
             let f = 10_000.0_f64.powf(-2.0 * (i as f64) / 128.0) as f32;
             inv_freq.extend_from_slice(&f.to_le_bytes());
         }
@@ -541,7 +534,7 @@ impl Dflash2DrafterGpu {
             .ok()
             .and_then(|s| s.parse::<f32>().ok())
             .unwrap_or(0.2);
-        let elem_bytes = if kv_bf16 { 2 } else { 4 };
+        let elem_bytes = crate::generated_low_ir::ink2_df2_kv_elem_bytes_1208_ir(kv_bf16) as usize;
         let ring = n_seqs * DF2_LAYERS * DF2_RING * DF2_KV * elem_bytes;
         let head_q4 = match std::env::var("LEANSONIC_DF2_HEAD").as_deref() {
             Ok("q8") => None,
@@ -781,13 +774,17 @@ impl Dflash2DrafterGpu {
 
     /// Byte offset of the selected sequence's layer `li` ring.
     fn ring_layer(&self, li: usize) -> u64 {
-        let elem_bytes = if self.kv_bf16 { 2 } else { 4 };
+        let elem_bytes =
+            crate::generated_low_ir::ink2_df2_kv_elem_bytes_1208_ir(self.kv_bf16) as usize;
         ((self.cur * DF2_LAYERS + li) * DF2_RING * DF2_KV * elem_bytes) as u64
     }
 
     /// Selects the sequence whose context the next commit / draft uses.
     pub fn select_seq(&mut self, seq: usize) -> Result<(), String> {
-        if seq >= self.seq_state.len() {
+        if !crate::generated_low_ir::ink2_df2_select_seq_valid_1208_ir(
+            seq as u64,
+            self.seq_state.len() as u64,
+        ) {
             return Err(format!(
                 "DFlash 2 sequence {seq} >= {}",
                 self.seq_state.len()
@@ -817,7 +814,7 @@ impl Dflash2DrafterGpu {
             y_stride as i32,
         );
         let gx = (w.rows as u32).div_ceil(16);
-        if w.cols <= 3072 {
+        if crate::generated_low_ir::ink2_df2_fast_gemm_cols_1208_ir(w.cols as u64) {
             if let Some(f) = self.fns.q8_gemm_b8_fast {
                 let mut sc = 0.0f32;
                 let mut a = args![pw, pws, px, pxs, py, r, c, b, ys, sc];
@@ -978,7 +975,7 @@ impl Dflash2DrafterGpu {
         let mut vr = self.v_ring_all.ptr + self.ring_layer(li);
         let mut kb = self.kv_bf16 as i32;
         let mut a = args![pqkv, ns, ss, rs, kc, lc, pq, pqn, pkn, pf, p0, cap, rl, kr, vr, kb];
-        let gx = if with_q { 40 } else { 8 };
+        let gx = crate::generated_low_ir::ink2_df2_qk_blocks_1208_ir(with_q) as u32;
         self.launch(
             stream,
             self.fns.m.qk_prep,
@@ -1010,14 +1007,17 @@ impl Dflash2DrafterGpu {
         n_toks: usize,
         keep_tail: usize,
     ) -> Result<(), String> {
-        if n_toks == 0 {
+        if !crate::generated_low_ir::ink2_df2_has_rows_1208_ir(n_toks as u64) {
             return Ok(());
         }
-        let skip = n_toks.saturating_sub(keep_tail.min(DF2_WINDOW));
+        let skip = crate::generated_low_ir::ink2_df2_ring_skip_rows_1208_ir(
+            n_toks as u64,
+            keep_tail as u64,
+        ) as usize;
         let wqkv = Q8View::of(&self.wqkv_all, DF2_LAYERS * DF2_QKV);
         let kv_rows = DF2_LAYERS * 2 * DF2_KV;
         let mut r0 = skip;
-        while r0 < n_toks {
+        while crate::generated_low_ir::ink2_df2_ctx_loop_active_1208_ir(r0 as u64, n_toks as u64) {
             let m = (n_toks - r0).min(DF2_BLOCK);
             {
                 let (mut pt, mut ts, mut row0, mut pq, mut ps) = (
@@ -1063,13 +1063,14 @@ impl Dflash2DrafterGpu {
             )?;
             r0 += m;
         }
-        if skip > 0 {
+        if crate::generated_low_ir::ink2_df2_skip_active_1208_ir(skip as u64) {
             self.lo = self.ctx_end + skip;
         }
         self.ctx_end += n_toks;
-        self.lo = self
-            .lo
-            .max(self.ctx_end.saturating_sub(DF2_RING - DF2_BLOCK));
+        self.lo = crate::generated_low_ir::ink2_df2_ring_lo_after_append_1208_ir(
+            self.lo as u64,
+            self.ctx_end as u64,
+        ) as usize;
         Ok(())
     }
 
@@ -1087,8 +1088,8 @@ impl Dflash2DrafterGpu {
         max_k: usize,
         out_slot: usize,
     ) -> Result<usize, String> {
-        let n = max_k.min(DF2_BLOCK - 1);
-        if n == 0 || self.ctx_end == 0 {
+        let n = crate::generated_low_ir::ink2_df2_draft_rows_1208_ir(max_k as u64) as usize;
+        if !crate::generated_low_ir::ink2_df2_can_draft_1208_ir(n as u64, self.ctx_end as u64) {
             return Ok(0);
         }
         let pos = self.ctx_end;
@@ -1112,7 +1113,8 @@ impl Dflash2DrafterGpu {
                 &mut a,
             )?;
         }
-        let lo = self.lo.max((pos + 1).saturating_sub(DF2_WINDOW));
+        let lo = crate::generated_low_ir::ink2_df2_ring_attn_lo_1208_ir(self.lo as u64, pos as u64)
+            as usize;
         let wqkv = Q8View::of(&self.wqkv_all, DF2_LAYERS * DF2_QKV);
         for li in 0..DF2_LAYERS {
             let l = &self.layers[li];
@@ -1129,8 +1131,10 @@ impl Dflash2DrafterGpu {
                 let hi = pos + DF2_BLOCK;
                 let (mut plo, mut phi, mut cap) = (lo as i32, hi as i32, DF2_RING as i32);
                 let (mut pxq, mut pxs, mut kb) = (s.xq.ptr, s.xs.ptr, self.kv_bf16 as i32);
-                let use_gqa4x8 = hi.saturating_sub(lo) >= 64
-                    && std::env::var("LEANSONIC_DF2_GQA4X8").map_or(true, |v| v != "0");
+                let use_gqa4x8 = crate::generated_low_ir::ink2_df2_use_gqa4x8_1208_ir(
+                    hi.saturating_sub(lo) as u64,
+                ) && std::env::var("LEANSONIC_DF2_GQA4X8")
+                    .map_or(true, |v| v != "0");
                 if use_gqa4x8 {
                     let mut psp = s.attn_split.ptr;
                     let mut a1 = args![pq, kr, vr, plo, phi, cap, kb, psp];
@@ -1238,7 +1242,7 @@ impl Dflash2DrafterGpu {
     /// cumulative `D-cut` cutoff `tau_eff`.
     fn read_draft_slot(&self, out_slot: usize, n: usize, tau_eff: f32) -> Vec<u32> {
         let mut out = Vec::with_capacity(n);
-        if n == 0 {
+        if !crate::generated_low_ir::ink2_df2_has_rows_1208_ir(n as u64) {
             return out;
         }
         let mut cum = 1.0f32;
@@ -1250,7 +1254,10 @@ impl Dflash2DrafterGpu {
                 let id = core::ptr::read_volatile(ids_ptr.add(i));
                 let cf = core::ptr::read_volatile(conf_ptr.add(i));
                 cum *= cf;
-                if cum < tau_eff || !(0..VOCAB as i32).contains(&id) {
+                if cum < tau_eff
+                    || id < 0
+                    || !crate::generated_low_ir::ink2_df2_token_valid_1208_ir(id as u64)
+                {
                     break;
                 }
                 out.push(id as u32);
@@ -1279,7 +1286,7 @@ impl Dflash2DrafterGpu {
             max_k,
             0,
         )?;
-        if n == 0 {
+        if !crate::generated_low_ir::ink2_df2_has_rows_1208_ir(n as u64) {
             return Ok(Vec::new());
         }
         self.ctx.sync_stream(stream)?;
@@ -1296,7 +1303,7 @@ impl Dflash2DrafterGpu {
         unembed_ptrs: (CUdeviceptr, CUdeviceptr, i32),
         reqs: &[(usize, u32, usize)],
     ) -> Result<Vec<Vec<u32>>, String> {
-        if reqs.is_empty() {
+        if !crate::generated_low_ir::ink2_df2_has_rows_1208_ir(reqs.len() as u64) {
             return Ok(Vec::new());
         }
         let saved_cur = self.cur;
@@ -1313,7 +1320,7 @@ impl Dflash2DrafterGpu {
                 max_k,
                 slot_idx,
             )?;
-            if n > 0 {
+            if crate::generated_low_ir::ink2_df2_has_rows_1208_ir(n as u64) {
                 any_enqueued = true;
             }
             counts.push(n);

@@ -19,19 +19,22 @@ impl Inkling2GpuEngine {
         let l = &self.layers[il];
         let st = &self.slots[slot_idx];
         let b_u32 = b_len as u32;
-        let (conv, conv_save, channels_per_block) =
-            match self.fns.short_conv4_tiled.filter(|_| b_len >= 64) {
-                Some((plain, save)) => (plain, Some(save), 32),
-                None => (self.fns.short_conv4_b, self.fns.short_conv4_save_b, 256),
-            };
+        let (conv, conv_save, channels_per_block) = match self
+            .fns
+            .short_conv4_tiled
+            .filter(|_| crate::generated_low_ir::ink2_conv_tiled_mode_1208_ir(b_len as u64))
+        {
+            Some((plain, save)) => (plain, Some(save), 32),
+            None => (self.fns.short_conv4_b, self.fns.short_conv4_save_b, 256),
+        };
         let kv_conv_grid = (1024 / channels_per_block, 1);
         let hidden_conv_grid = (D as u32 / channels_per_block, 1);
         let b_i32 = b_len as i32;
         let bd_floats = b_len * D;
         let bd_bytes = (bd_floats * 4) as u64;
-        let has_msgs = msg_base_ptr != 0;
-        let distinct_k_v = l.global || has_msgs;
-        let norm_count: u32 = if distinct_k_v { 3 } else { 1 };
+        let has_msgs = crate::generated_low_ir::ink2_flag_set_1208_ir(msg_base_ptr);
+        let distinct_k_v = crate::generated_low_ir::ink2_distinct_kv_1208_ir(l.global, has_msgs);
+        let norm_count: u32 = crate::generated_low_ir::ink2_norm_count_1208_ir(distinct_k_v) as u32;
         let slot_seq_base = if record_seq {
             self.d_conv_seq.ptr + (slot_idx * CONV_SEQ_SLOT_FLOATS * 4) as u64
         } else {
@@ -41,13 +44,15 @@ impl Inkling2GpuEngine {
         // 1–3. Batched Attention inputs `[xq, xk, xv]` + optional Loop Controller + `RMSNorm + Q8_64 / Q8_16_2T`!
         let memt_active_visit =
             l.global && self.memt.as_ref().is_some_and(|m| m.mode != MemTMode::Off);
-        let use_attn_q8_16 = self.attn_q8_16
-            && l.wo_q8.q16.is_some()
-            && self.ms_rows.get() == 0
-            && b_len <= MAX_SPEC_TOKENS;
-        if !has_msgs {
+        let use_attn_q8_16 = crate::generated_low_ir::ink2_attn_q816_spec_ok_1208_ir(
+            self.attn_q8_16
+                && l.wo_q8.q16.is_some()
+                && !crate::generated_low_ir::ink2_is_ms_active_1208_ir(self.ms_rows.get()),
+            b_len as u64,
+        );
+        if !crate::generated_low_ir::ink2_flag_set_1208_ir(msg_base_ptr) {
             if let Some(ref aq) = l.attn_query {
-                let n_q: u32 = if l.global { 3 } else { 1 };
+                let n_q: u32 = crate::generated_low_ir::ink2_num_queries_1208_ir(l.global) as u32;
                 let fused_dm_fn = if memt_active_visit {
                     None
                 } else if use_attn_q8_16 {
@@ -104,7 +109,7 @@ impl Inkling2GpuEngine {
                         (&mut pout as *mut _) as *mut c_void,
                         (&mut b3 as *mut _) as *mut c_void,
                     ];
-                    if n_q > 1 {
+                    if crate::generated_low_ir::ink2_multi_q_1208_ir(n_q as u64) {
                         if let Some(f_dm_m) = self.fns.depth_mix_multi_b {
                             let mut nqi = n_q as i32;
                             let mut m_args: [*mut c_void; 11] = [
@@ -180,7 +185,9 @@ impl Inkling2GpuEngine {
             }
         } else {
             let aq = l.attn_query.as_ref().unwrap();
-            let n_q: u32 = if l.global { 3 } else { 1 };
+            let n_q: u32 = crate::generated_low_ir::ink2_num_queries_1208_ir(
+                crate::generated_low_ir::ink2_is_global_layer_1208_ir(il as u64),
+            ) as u32;
             let mut pb = self.prefill.d_b_blocks.ptr;
             let mut nb = *n_blocks as i32;
             let mut sb = b_i32;
@@ -232,7 +239,7 @@ impl Inkling2GpuEngine {
                 ];
                 self.launch(stream, f_fused, (1, b_u32), 256, &mut f_args)?;
                 norm_bf16_ready = true;
-            } else if n_q > 1 || !record_seq {
+            } else if crate::generated_low_ir::ink2_multi_q_1208_ir(n_q as u64) || !record_seq {
                 if let Some(f_dm_m) = self.fns.depth_mix_multi_b {
                     let mut nqi = n_q as i32;
                     let mut m_args: [*mut c_void; 11] = [
@@ -288,7 +295,7 @@ impl Inkling2GpuEngine {
 
         // Optional MemT Persistent Memory pre-attention hook (8 Global Attention visits only;
         // 0-ULP no-op when `self.memt` is `None` or `MemTMode::Off`).
-        let memt_read_active = if l.global {
+        let memt_read_active = if crate::generated_low_ir::ink2_is_global_layer_1208_ir(il as u64) {
             if let (Some(memt), Some(m_idx)) =
                 (self.memt.as_ref(), memt_slot_for_engine_slot(slot_idx))
             {
@@ -315,7 +322,7 @@ impl Inkling2GpuEngine {
         let v_in_stride: i32;
 
         if use_attn_q8_16 {
-            if !distinct_k_v {
+            if !crate::generated_low_ir::ink2_distinct_kv_1208_ir(l.global, has_msgs) {
                 self.enqueue_q8_16_2t_gemm_slice_at(
                     stream,
                     &l.wq_all_q8,
@@ -334,7 +341,7 @@ impl Inkling2GpuEngine {
                 v_raw_ptr = self.prefill.layer_workspace.qrgs + (SWA_V_OFFSET as u64) * 4;
                 v_in_stride = SWA_ALL_ROWS as i32;
             } else {
-                let kv_rows = if l.global { 1056i32 } else { 1024i32 };
+                let kv_rows = crate::generated_low_ir::ink2_kv_rows_1208_ir(l.global) as i32;
                 self.enqueue_q8_16_2t_qkv3(
                     stream,
                     l,
@@ -351,7 +358,7 @@ impl Inkling2GpuEngine {
                 v_raw_ptr = self.prefill.layer_workspace.v_raw;
                 v_in_stride = kv_rows;
             }
-        } else if !distinct_k_v {
+        } else if !crate::generated_low_ir::ink2_distinct_kv_1208_ir(l.global, has_msgs) {
             self.enqueue_q8_gemm_slice_at(
                 stream,
                 &l.wq_all_q8,
@@ -368,23 +375,24 @@ impl Inkling2GpuEngine {
             v_raw_ptr = self.prefill.layer_workspace.qrgs + (SWA_V_OFFSET as u64) * 4;
             v_in_stride = SWA_ALL_ROWS as i32;
         } else {
-            let (wk_ref, wk_off, wv_ref, wv_off, kv_rows) = if l.global {
-                (
-                    l.wk_glob_q8.as_ref().unwrap(),
-                    0usize,
-                    l.wv_glob_q8.as_ref().unwrap(),
-                    0usize,
-                    1056i32,
-                )
-            } else {
-                (
-                    &l.wq_all_q8,
-                    SWA_K_OFFSET,
-                    &l.wq_all_q8,
-                    SWA_V_OFFSET,
-                    1024i32,
-                )
-            };
+            let (wk_ref, wk_off, wv_ref, wv_off, kv_rows) =
+                if crate::generated_low_ir::ink2_is_global_layer_1208_ir(il as u64) {
+                    (
+                        l.wk_glob_q8.as_ref().unwrap(),
+                        0usize,
+                        l.wv_glob_q8.as_ref().unwrap(),
+                        0usize,
+                        1056i32,
+                    )
+                } else {
+                    (
+                        &l.wq_all_q8,
+                        SWA_K_OFFSET,
+                        &l.wq_all_q8,
+                        SWA_V_OFFSET,
+                        1024i32,
+                    )
+                };
             if let (true, Some(f_qkv3_tc)) = (
                 self.tc_q8 && self.tc_rows(b_len),
                 self.fns.q8_tc_qkv3_gemm_b,
@@ -531,8 +539,8 @@ impl Inkling2GpuEngine {
                 1024 * CONV_SEQ_STEPS,
             ),
         ] {
-            let dyn_ptr = if l.global { raw_ptr + 1024 * 4 } else { 0 };
-            if self.ms_rows.get() != 0 {
+            let dyn_ptr = crate::generated_low_ir::ink2_dyn_ptr_off_1208_ir(l.global, raw_ptr);
+            if crate::generated_low_ir::ink2_is_ms_active_1208_ir(self.ms_rows.get()) {
                 let hist0 = hist_ptr - self.cur_seq as u64 * st.seq_hist_bytes;
                 self.enqueue_short_conv4_ms(
                     stream,
@@ -647,7 +655,7 @@ impl Inkling2GpuEngine {
                     (k_args as *mut Conv4BArgs).cast(),
                     (v_args as *mut Conv4BArgs).cast(),
                 ];
-                if b_len <= MAX_SPEC_TOKENS {
+                if crate::generated_low_ir::ink2_is_spec_batch_1208_ir(b_len as u64) {
                     self.launch(stream, f_pair, ((1024 / 32) as u32, 2), 32, &mut args)?;
                 } else {
                     self.launch(stream, f_pair, (kv_conv_grid.0, 2), 256, &mut args)?;
@@ -658,7 +666,11 @@ impl Inkling2GpuEngine {
         }
 
         // 5. Batched Q/R/K Clip + V RMSNorm + KV Cache Write (Ring-Hazard-Free via `1088 >= 1024 + 64`!)
-        if !record_seq && self.ms_rows.get() == 0 && l.global && self.basin_kv.is_some() {
+        if !record_seq
+            && !crate::generated_low_ir::ink2_is_ms_active_1208_ir(self.ms_rows.get())
+            && l.global
+            && self.basin_kv.is_some()
+        {
             self.basin_kv_prefill_prepare_slot(stream, slot_idx, st, b_len)?;
         }
         {
@@ -674,12 +686,15 @@ impl Inkling2GpuEngine {
             let mut ppos = self.pos_ptr_for_slot(l.global);
             let mut cap = st.kv_cap as i32;
             let mut ig = i32::from(l.global);
-            if self.ms_rows.get() != 0 {
+            if crate::generated_low_ir::ink2_is_ms_active_1208_ir(self.ms_rows.get()) {
                 // Multi-sequence round: sequence 0's buffers + per-row `{pos, seq}`.
                 pkc = st.k_at(0);
                 pvc = st.v_at(0);
                 (pks, pvs) = st.kv_scale_ptrs_at(0);
-                ppos = if l.global && self.basin_kv.is_some() {
+                ppos = if crate::generated_low_ir::ink2_global_basin_active_1208_ir(
+                    l.global,
+                    self.basin_kv.is_some(),
+                ) {
                     self.d_ms_global_rows.ptr
                 } else {
                     self.ms_rows.get()
@@ -735,11 +750,19 @@ impl Inkling2GpuEngine {
         }
 
         // 6. Batched GQA Relative-Bias + Sink Attention + In-Register `Q8_64` Epilogue!
-        if !record_seq && self.ms_rows.get() == 0 && l.global && self.basin_kv.is_some() {
+        if !record_seq
+            && !crate::generated_low_ir::ink2_is_ms_active_1208_ir(self.ms_rows.get())
+            && l.global
+            && self.basin_kv.is_some()
+        {
             self.basin_kv_prefill_append_slot(stream, slot_idx, st, b_len)?;
         }
         let mut attn_done = false;
-        if !memt_read_active && !record_seq && self.ms_rows.get() == 0 && l.global {
+        if !memt_read_active
+            && !record_seq
+            && !crate::generated_low_ir::ink2_is_ms_active_1208_ir(self.ms_rows.get())
+            && l.global
+        {
             if let (Some(ref bkv_cell), Some(ref bfns)) = (&self.bounded_kv, &self.bkv_fns) {
                 let g_idx = bkv_cell.borrow().slot_to_global[slot_idx].expect("Global slot index");
                 let mut sb_ptr = bkv_cell.borrow().slot_bias[g_idx].ptr;
@@ -793,7 +816,7 @@ impl Inkling2GpuEngine {
             }
         }
         if !attn_done && !memt_read_active && !record_seq && self.tc_attn && self.tc_rows(b_len) {
-            let total_kv = if l.global {
+            let total_kv = if crate::generated_low_ir::ink2_is_global_layer_1208_ir(il as u64) {
                 if let Some(ref bkv) = self.basin_kv {
                     bkv.borrow().global_eff_pos[self.cur_seq] + b_len
                 } else {
@@ -802,9 +825,10 @@ impl Inkling2GpuEngine {
             } else {
                 self.host_pos + b_len
             };
-            let use_long_split = l.global
-                && total_kv >= 8192
-                && self.fns.flash_attn_split_combine_q8_b.is_some()
+            let use_long_split = crate::generated_low_ir::ink2_long_split_eligible_1208_ir(
+                l.global,
+                total_kv as u64,
+            ) && self.fns.flash_attn_split_combine_q8_b.is_some()
                 && if st.k_scale.is_some() {
                     self.fns.flash_attn_tc_split_b_i8.is_some()
                 } else {
@@ -816,14 +840,12 @@ impl Inkling2GpuEngine {
                 let long_splits: u32 = std::env::var("LEANSONIC_LONG_SPLITS")
                     .ok()
                     .and_then(|v| v.parse().ok())
-                    .unwrap_or(if b_len >= 16384 && self.host_pos == 0 {
-                        1
-                    } else if b_len >= 4096 && self.host_pos < 24_576 {
-                        3
-                    } else if b_len >= 4096 || self.ctx.device_name.contains("4500") {
-                        5
-                    } else {
-                        6
+                    .unwrap_or_else(|| {
+                        crate::generated_low_ir::ink2_long_splits_1208_ir(
+                            b_len as u64,
+                            self.host_pos as u64,
+                            self.ctx.device_name.contains("4500"),
+                        ) as u32
                     });
                 let mut part_o_ptr = self.prefill.layer_workspace.k_raw;
                 let mut part_ml_ptr =
@@ -1002,13 +1024,18 @@ impl Inkling2GpuEngine {
         }
         let g_batch = if memt_read_active {
             0
-        } else if self.ms_rows.get() == 0 && b_len <= MAX_SPEC_TOKENS {
+        } else if !crate::generated_low_ir::ink2_is_ms_active_1208_ir(self.ms_rows.get())
+            && crate::generated_low_ir::ink2_is_spec_batch_1208_ir(b_len as u64)
+        {
             if record_seq
                 && self.has_short_decode_regime()
-                && self.host_pos + b_len <= SHORT_UNSPLIT_CTX
+                && crate::generated_low_ir::ink2_short_decode_ctx_1208_ir(
+                    self.host_pos as u64,
+                    b_len as u64,
+                )
             {
                 0
-            } else if l.global {
+            } else if crate::generated_low_ir::ink2_is_global_layer_1208_ir(il as u64) {
                 self.attn_split_g_decode_global
             } else {
                 self.attn_split_g_decode
@@ -1016,7 +1043,7 @@ impl Inkling2GpuEngine {
         } else {
             self.attn_split_g
         };
-        if !attn_done && g_batch == 0 {
+        if !attn_done && crate::generated_low_ir::ink2_flag_zero_1208_ir(g_batch as u64) {
             // Small speculative verification batches match the active decode attention path (`spec 0 == spec K`).
             let q8_opt = if memt_read_active {
                 None
@@ -1027,14 +1054,20 @@ impl Inkling2GpuEngine {
                     None
                 }
             } else {
-                let g1_opt = if record_seq && b_len <= MAX_SPEC_TOKENS {
+                let g1_opt = if record_seq
+                    && crate::generated_low_ir::ink2_is_spec_batch_1208_ir(b_len as u64)
+                {
                     self.attn_g1_q8_fn(st).map(|f| (f, 8u32))
                 } else {
                     None
                 };
                 g1_opt.or_else(|| {
-                    self.attn_q8_fn(st, record_seq && b_len <= MAX_SPEC_TOKENS)
-                        .map(|f| (f, 24u32))
+                    self.attn_q8_fn(
+                        st,
+                        record_seq
+                            && crate::generated_low_ir::ink2_is_spec_batch_1208_ir(b_len as u64),
+                    )
+                    .map(|f| (f, 24u32))
                 })
             };
             if let Some((f_attn_q8, attn_ctas)) = q8_opt {
@@ -1122,7 +1155,7 @@ impl Inkling2GpuEngine {
             }
         } else if !attn_done {
             // A multi-sequence round passes sequence 0's caches (+ per-row sequence offsets).
-            let kv_seq = if self.ms_rows.get() != 0 {
+            let kv_seq = if crate::generated_low_ir::ink2_is_ms_active_1208_ir(self.ms_rows.get()) {
                 0
             } else {
                 self.cur_seq
@@ -1267,7 +1300,7 @@ impl Inkling2GpuEngine {
         };
         let attn_conv_done = if wo_conv_fused_done {
             true
-        } else if self.ms_rows.get() != 0 {
+        } else if crate::generated_low_ir::ink2_is_ms_active_1208_ir(self.ms_rows.get()) {
             self.enqueue_short_conv4_ms(
                 stream,
                 self.prefill.layer_workspace.wo_out,
@@ -1355,7 +1388,7 @@ impl Inkling2GpuEngine {
                 ];
                 self.launch(stream, f_sc_save_b, hidden_conv_grid, 256, &mut args)?;
             } else {
-                if save_blk_ptr != 0 {
+                if crate::generated_low_ir::ink2_flag_set_1208_ir(save_blk_ptr) {
                     self.enqueue_copy_n(stream, self.prefill.d_b_cur.ptr, save_blk_ptr, bd_floats)?;
                 }
                 let mut p_cur = self.prefill.layer_workspace.wo_out;
@@ -1410,8 +1443,8 @@ impl Inkling2GpuEngine {
                 ExpertScales::Mxfp8 { .. } | ExpertScales::Flist { .. } => false,
             };
         let [w13, w2] = &self.expert_weights[il];
-        const EXP_W13_BYTES: usize = 2 * FF * (D / 2);
-        const EXP_W2_BYTES: usize = D * (FF / 2);
+        const EXP_W13_BYTES: usize = crate::generated_spec::INK2_EXP_W13_BYTES_SSOT;
+        const EXP_W2_BYTES: usize = crate::generated_spec::INK2_EXP_W2_BYTES_SSOT;
         let pair_rows = b_len * TOP_K;
         let pair_end = self.prefill.layer_workspace.pair_output.ptr
             + self.prefill.layer_workspace.pair_output.byte_len as u64;
@@ -1428,7 +1461,9 @@ impl Inkling2GpuEngine {
             && pingpong_exps >= 3
             && matches!(l.expert_scales, ExpertScales::Nvfp4 { .. })
             && matches!(w13, TierBuf::HostPinned(_));
-        let pf_opt = if use_async_w13_pingpong && !spilled_schedule.is_empty() {
+        let pf_opt = if use_async_w13_pingpong
+            && crate::generated_low_ir::ink2_df2_has_rows_1208_ir(spilled_schedule.len() as u64)
+        {
             self.d_w13_prefetch.as_ref()
         } else {
             None
@@ -1441,7 +1476,10 @@ impl Inkling2GpuEngine {
         } else {
             None
         };
-        if use_async_w13_pingpong && pf_n < N_EXP {
+        if crate::generated_low_ir::ink2_has_async_w13_pf_1208_ir(
+            use_async_w13_pingpong,
+            pf_n as u64,
+        ) {
             // Attention finished reading `wo_out` in `pair_output` tail: start Copy-Engine HtoD prefetch
             // of Batch 0 & Batch 1 (`[pf_n .. )`) on `h2d_stream` NOW so MLP Prologue + Router + Quant + Gather overlap PCIe!
             if let TierBuf::HostPinned(hp) = w13 {
@@ -1475,7 +1513,7 @@ impl Inkling2GpuEngine {
                         ),
                         "cuEventRecord(w13_b0_ready)",
                     )?;
-                    if b0_end < N_EXP {
+                    if crate::generated_low_ir::ink2_expert_loop_active_1208_ir(b0_end as u64) {
                         let b1_end = (b0_end + pingpong_exps).min(N_EXP);
                         check_cu(
                             (self.ctx.api.cuMemcpyHtoDAsync_v2)(
@@ -1502,7 +1540,7 @@ impl Inkling2GpuEngine {
             matches!(l.expert_scales, ExpertScales::Nvfp4 { .. }) && !has_nvfp4_tc;
         let mut mlp_h_ready = false;
         let mut mlp_q8_16_ready = false;
-        if !has_msgs {
+        if !crate::generated_low_ir::ink2_flag_set_1208_ir(msg_base_ptr) {
             if let Some(f_mlp_fused) = self.fns.depth_mix_rmsnorm_d_quant_q8_16_b {
                 let mut pb = self.prefill.d_b_blocks.ptr;
                 let mut nb = *n_blocks as i32;
@@ -1607,7 +1645,7 @@ impl Inkling2GpuEngine {
                 ];
                 self.launch(stream, self.fns.depth_mix_b, (1, b_u32), 256, &mut args)?;
             }
-            if has_msgs {
+            if crate::generated_low_ir::ink2_flag_set_1208_ir(msg_base_ptr) {
                 self.enqueue_ctrl_n_b_inner(
                     stream,
                     self.prefill.layer_workspace.mlp_hidden,
@@ -1706,19 +1744,19 @@ impl Inkling2GpuEngine {
             ];
             match (self.fns.bf16_gemv_router_b8, self.fns.bf16_gemv_router_b) {
                 (Some(f8), _)
-                    if b_len <= MAX_SPEC_TOKENS
+                    if crate::generated_low_ir::ink2_is_spec_batch_1208_ir(b_len as u64)
                         && std::env::var("LEANSONIC_ROUTER_GEMV").map_or(true, |v| v != "0")
                         && std::env::var("LEANSONIC_ROUTER_B8").map_or(true, |v| v != "0") =>
                 {
                     self.launch(stream, f8, (N_EXP as u32, 1), 32, &mut args)?
                 }
                 (_, Some(f))
-                    if b_len < 16
+                    if crate::generated_low_ir::ink2_router_small_b_1208_ir(b_len as u64)
                         && std::env::var("LEANSONIC_ROUTER_GEMV").map_or(true, |v| v != "0") =>
                 {
                     self.launch(stream, f, (N_EXP as u32, b_u32.div_ceil(4)), 32, &mut args)?
                 }
-                _ if b_len >= 16
+                _ if !crate::generated_low_ir::ink2_router_small_b_1208_ir(b_len as u64)
                     && self.fns.bf16_router_regx_b.is_some()
                     && std::env::var("LEANSONIC_ROUTER_REGX").map_or(true, |v| v != "0") =>
                 {
@@ -1751,7 +1789,7 @@ impl Inkling2GpuEngine {
                 self.fns.router_topk8_groups_par_b,
             ) {
                 Some((f_par, 1024u32))
-            } else if b_len <= 8 {
+            } else if b_len <= crate::generated_spec::INK2_DF2_BLOCK_SSOT {
                 self.fns.router_topk8_groups_b.map(|f| (f, 256u32))
             } else {
                 None
@@ -1875,21 +1913,22 @@ impl Inkling2GpuEngine {
             // all `8 B` selections per expert serially (C=64: 14 us of a 41 ms round). For
             // `b_len <= 64` its `expert_map_offset` layout equals the single-CTA `ex * 64 + rank`,
             // and both list each expert's pairs in input order, so the groups are identical.
-            let (kernel, grid_x, block_x) = if b_len > MAX_SPEC_TOKENS {
-                if let Some(f_par) = self.fns.build_expert_groups_par_b {
-                    (f_par, N_EXP as u32, 256)
+            let (kernel, grid_x, block_x) =
+                if !crate::generated_low_ir::ink2_is_spec_batch_1208_ir(b_len as u64) {
+                    if let Some(f_par) = self.fns.build_expert_groups_par_b {
+                        (f_par, N_EXP as u32, 256)
+                    } else {
+                        (
+                            self.fns
+                                .build_expert_groups_wide_b
+                                .ok_or("wide expert grouping unavailable")?,
+                            N_EXP as u32 / 4,
+                            128,
+                        )
+                    }
                 } else {
-                    (
-                        self.fns
-                            .build_expert_groups_wide_b
-                            .ok_or("wide expert grouping unavailable")?,
-                        N_EXP as u32 / 4,
-                        128,
-                    )
-                }
-            } else {
-                (self.fns.build_expert_groups_b, 1, 128)
-            };
+                    (self.fns.build_expert_groups_b, 1, 128)
+                };
             self.launch(stream, kernel, (grid_x, 1), block_x, &mut args)?;
         }
 
@@ -2061,7 +2100,9 @@ impl Inkling2GpuEngine {
                         // Double-buffered `h2d_stream` + `compute_stream` ping-pong overlap for `[pf_n .. N_EXP)`!
                         let mut batch_idx = 0usize;
                         let mut exp_begin = pf_n;
-                        while exp_begin < N_EXP {
+                        while crate::generated_low_ir::ink2_expert_loop_active_1208_ir(
+                            exp_begin as u64,
+                        ) {
                             let slot = batch_idx & 1;
                             let exp_end = (exp_begin + pingpong_exps).min(N_EXP);
                             let cur_stage_ptr = stage_ptr + (slot * half_stage_bytes) as u64;
@@ -2101,7 +2142,9 @@ impl Inkling2GpuEngine {
                                 &mut up_args,
                             )?;
                             let next2_begin = exp_begin + 2 * pingpong_exps;
-                            if next2_begin < N_EXP {
+                            if crate::generated_low_ir::ink2_expert_loop_active_1208_ir(
+                                next2_begin as u64,
+                            ) {
                                 let next2_end = (next2_begin + pingpong_exps).min(N_EXP);
                                 unsafe {
                                     check_cu(
@@ -2170,9 +2213,14 @@ impl Inkling2GpuEngine {
                                 }
                             }
                         }
-                    } else if let (TierBuf::HostPinned(hp), true) = (w13, stage_exps >= 4) {
+                    } else if let (TierBuf::HostPinned(hp), true) = (
+                        w13,
+                        crate::generated_low_ir::ink2_stage_exps_ready_1208_ir(stage_exps as u64),
+                    ) {
                         let mut exp_begin = 0usize;
-                        while exp_begin < N_EXP {
+                        while crate::generated_low_ir::ink2_expert_loop_active_1208_ir(
+                            exp_begin as u64,
+                        ) {
                             let exp_end = (exp_begin + stage_exps).min(N_EXP);
                             unsafe {
                                 check_cu(
@@ -2217,7 +2265,9 @@ impl Inkling2GpuEngine {
                             || !matches!(w13, TierBuf::Vram(_))
                         {
                             None
-                        } else if nvfp4_tile_toks == 160 {
+                        } else if crate::generated_low_ir::ink2_nvfp4_t160_tile_1208_ir(
+                            nvfp4_tile_toks as u64,
+                        ) {
                             s13.kernels.ternary_tc_up_t160
                         } else {
                             s13.kernels.ternary_tc_up
@@ -2326,7 +2376,9 @@ impl Inkling2GpuEngine {
                             f_dn
                         };
                         let mut exp_begin = 0usize;
-                        while exp_begin < N_EXP {
+                        while crate::generated_low_ir::ink2_expert_loop_active_1208_ir(
+                            exp_begin as u64,
+                        ) {
                             let exp_end = (exp_begin + w2_stage_exps).min(N_EXP);
                             unsafe {
                                 check_cu(
@@ -2368,7 +2420,9 @@ impl Inkling2GpuEngine {
                     } else {
                         let direct = if !self.ternary_down_layers[il] {
                             None
-                        } else if nvfp4_tile_toks == 160 {
+                        } else if crate::generated_low_ir::ink2_nvfp4_t160_tile_1208_ir(
+                            nvfp4_tile_toks as u64,
+                        ) {
                             s2.kernels.ternary_tc_down_t160
                         } else {
                             s2.kernels.ternary_tc_down
@@ -2412,7 +2466,10 @@ impl Inkling2GpuEngine {
                         )?;
                     }
                     moe_wrote_f16 = true;
-                } else if active_groups_ready && b_len <= MAX_SPEC_TOKENS {
+                } else if crate::generated_low_ir::ink2_verify_active_groups_1208_ir(
+                    active_groups_ready,
+                    b_len as u64,
+                ) {
                     let ternary_up =
                         self.ternary_up_scratch.is_some() && matches!(w13, TierBuf::Vram(_));
                     let stage_cached = self
@@ -2674,26 +2731,27 @@ impl Inkling2GpuEngine {
                 }
             }
             ExpertScales::Mxfp8 { s13, s2 } => {
-                let (opt_mup, opt_mdn, mxfp8_block, mxfp8_tile_toks, mxfp8_smem) = if b_len >= 1792
-                    && s13.kernels.mxfp8_tc_up_situ_t160.is_some()
-                    && s2.kernels.mxfp8_tc_down_t160.is_some()
-                {
-                    (
-                        s13.kernels.mxfp8_tc_up_situ_t160,
-                        s2.kernels.mxfp8_tc_down_t160,
-                        256u32,
-                        160usize,
-                        87_568u32,
-                    )
-                } else {
-                    (
-                        s13.kernels.mxfp8_tc_up_situ,
-                        s2.kernels.mxfp8_tc_down,
-                        512u32,
-                        128usize,
-                        77_840u32,
-                    )
-                };
+                let (opt_mup, opt_mdn, mxfp8_block, mxfp8_tile_toks, mxfp8_smem) =
+                    if crate::generated_low_ir::ink2_mxfp8_big_batch_1208_ir(b_len as u64)
+                        && s13.kernels.mxfp8_tc_up_situ_t160.is_some()
+                        && s2.kernels.mxfp8_tc_down_t160.is_some()
+                    {
+                        (
+                            s13.kernels.mxfp8_tc_up_situ_t160,
+                            s2.kernels.mxfp8_tc_down_t160,
+                            256u32,
+                            160usize,
+                            87_568u32,
+                        )
+                    } else {
+                        (
+                            s13.kernels.mxfp8_tc_up_situ,
+                            s2.kernels.mxfp8_tc_down,
+                            512u32,
+                            128usize,
+                            77_840u32,
+                        )
+                    };
                 if let (true, Some(f_qm), Some(f_up), Some(f_dn)) = (
                     self.tc_mxfp8 && self.tc_rows(b_len),
                     self.fns.quant_mxfp8_b,
@@ -2931,8 +2989,10 @@ impl Inkling2GpuEngine {
             match self.fns.moe_combine_conv4_b {
                 Some(f)
                     if !moe_wrote_f16
-                        && self.ms_rows.get() == 0
-                        && b_len <= MAX_SPEC_TOKENS
+                        && !crate::generated_low_ir::ink2_is_ms_active_1208_ir(
+                            self.ms_rows.get(),
+                        )
+                        && crate::generated_low_ir::ink2_is_spec_batch_1208_ir(b_len as u64)
                         && std::env::var("LEANSONIC_COMBINE_CONV").map_or(true, |v| v != "0") =>
                 {
                     Some(f)
@@ -2999,7 +3059,7 @@ impl Inkling2GpuEngine {
         // 10. `mlp_sconv` + Residual Add into `d_b_cur`
         if moe_fused_conv_done || combine_conv.is_some() {
             // Done by `verify_down_conv` or `ink2_moe_combine_conv4_b` above.
-        } else if self.ms_rows.get() != 0 {
+        } else if crate::generated_low_ir::ink2_is_ms_active_1208_ir(self.ms_rows.get()) {
             self.enqueue_short_conv4_ms(
                 stream,
                 self.prefill.d_b_activations.ptr,
@@ -3081,7 +3141,10 @@ impl Inkling2GpuEngine {
         }
 
         if let Some(taps) = &self.prefill.d_taps {
-            if let Some(tap_idx) = TAP_SLOTS.iter().position(|&s| s == slot_idx) {
+            if let Some(tap_idx) = crate::generated_spec::INK2_TAP_SLOTS_SSOT
+                .iter()
+                .position(|&s| s == slot_idx)
+            {
                 let dst = taps.ptr + (tap_idx * self.prefill.capacity * D * 4) as u64;
                 self.enqueue_copy_n(stream, self.prefill.d_b_cur.ptr, dst, bd_floats)?;
             }
