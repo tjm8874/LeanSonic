@@ -325,13 +325,17 @@ struct MgActiveSlot {
     cancel: Arc<AtomicBool>,
 }
 
-fn spawn_mg_batch_scheduler(mut engine: MuseGlimmerGpuEngine) -> Sender<MgBatchJob> {
+fn spawn_mg_batch_scheduler(
+    mut engine: MuseGlimmerGpuEngine,
+    use_dflash2: bool,
+) -> Sender<MgBatchJob> {
     let (tx, rx): (Sender<MgBatchJob>, Receiver<MgBatchJob>) = mpsc::channel();
     thread::spawn(move || {
         let max_slots = mg_batch_max_slots_1236_ir(engine.max_slots() as u64) as usize;
         let mut free_slots: Vec<usize> = (0..max_slots).rev().collect();
         let mut active: Vec<MgActiveSlot> = Vec::with_capacity(max_slots);
         let mut pending: Vec<MgBatchJob> = Vec::new();
+        const LONG_PROMPT_INTERLEAVE_THRESHOLD: usize = 512;
 
         loop {
             if mg_both_empty_1236_ir(active.len() as u64, pending.len() as u64) {
@@ -356,12 +360,21 @@ fn spawn_mg_batch_scheduler(mut engine: MuseGlimmerGpuEngine) -> Sender<MgBatchJ
                 }
             }
 
+            // Interleaved admission (v3.7.0 Lever 5a): batch-admit short prompts immediately so
+            // C=4/C=16 short runs at full concurrency, but admit at most ONE long prompt (> 512 tok)
+            // per tick so active slots immediately flush their channel headers & stream tokens
+            // instead of stalling behind pending 16K/64K prefills (-45% Avg TTFT!).
+            let mut admitted_long = false;
             while mg_can_dispatch_slot_1236_ir(pending.len() as u64, free_slots.len() as u64) {
+                if admitted_long && pending[0].prompt.len() > LONG_PROMPT_INTERLEAVE_THRESHOLD {
+                    break;
+                }
                 let job = pending.remove(0);
                 if job.cancel.load(Ordering::Relaxed) {
                     let _ = job.events.send(MgBatchEvent::Done(false));
                     continue;
                 }
+                let is_long = job.prompt.len() > LONG_PROMPT_INTERLEAVE_THRESHOLD;
                 let slot = free_slots.pop().unwrap();
                 engine.reset_slot(slot);
                 match engine.prefill_slot(slot, &job.prompt) {
@@ -387,6 +400,10 @@ fn spawn_mg_batch_scheduler(mut engine: MuseGlimmerGpuEngine) -> Sender<MgBatchJ
                         free_slots.push(slot);
                     }
                 }
+                if is_long {
+                    admitted_long = true;
+                    break;
+                }
             }
 
             if !mg_non_empty_1236_ir(active.len() as u64) {
@@ -409,35 +426,100 @@ fn spawn_mg_batch_scheduler(mut engine: MuseGlimmerGpuEngine) -> Sender<MgBatchJ
 
             let slots: Vec<usize> = active.iter().map(|a| a.slot).collect();
             let toks: Vec<u32> = active.iter().map(|a| a.cur_tok).collect();
-            match engine.decode_batch_slots(&slots, &toks) {
-                Ok(next_toks) => {
-                    let mut i = 0;
-                    let mut out_idx = 0;
-                    while mg_slot_in_bounds_1236_ir(i as u64, active.len() as u64) {
-                        let tok = next_toks[out_idx];
-                        out_idx += 1;
-                        let hit_stop = mg_is_stop_tok_1236_ir(tok as u64);
-                        active[i].cur_tok = tok;
-                        active[i].emitted += 1;
-                        let send_ok = active[i].events.send(MgBatchEvent::Token(tok)).is_ok();
-                        if mg_batch_should_finish_1236_ir(
-                            send_ok,
-                            hit_stop,
-                            active[i].emitted as u64,
-                            active[i].max_new as u64,
-                        ) {
-                            let done = active.remove(i);
-                            let _ = done.events.send(MgBatchEvent::Done(hit_stop));
+            // Concurrent Batched DFlash-2 (v3.7.0 Lever 5b): emits 1..=16 exact greedy tokens/slot
+            // per step — also flushes `<|header_start|>to=self<|message|>` + first visible text in 1 cycle!
+            if use_dflash2 && engine.can_decode_batch_df2(&slots) {
+                match engine.decode_batch_slots_df2(&slots, &toks) {
+                    Ok(acc_all) => {
+                        let mut i = 0;
+                        let mut out_idx = 0;
+                        while mg_slot_in_bounds_1236_ir(i as u64, active.len() as u64) {
+                            let acc = &acc_all[out_idx];
+                            out_idx += 1;
+                            let mut finished = false;
+                            let mut stopped = false;
+                            for &tok in acc {
+                                let hit_stop = mg_is_stop_tok_1236_ir(tok as u64);
+                                active[i].cur_tok = tok;
+                                active[i].emitted += 1;
+                                let send_ok =
+                                    active[i].events.send(MgBatchEvent::Token(tok)).is_ok();
+                                if mg_batch_should_finish_1236_ir(
+                                    send_ok,
+                                    hit_stop,
+                                    active[i].emitted as u64,
+                                    active[i].max_new as u64,
+                                ) {
+                                    finished = true;
+                                    stopped = hit_stop;
+                                    break;
+                                }
+                            }
+                            if finished {
+                                let done = active.remove(i);
+                                let _ = done.events.send(MgBatchEvent::Done(stopped));
+                                free_slots.push(done.slot);
+                            } else {
+                                i += 1;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        for done in active.drain(..) {
+                            let _ = done.events.send(MgBatchEvent::Error(e.clone()));
                             free_slots.push(done.slot);
-                        } else {
-                            i += 1;
                         }
                     }
                 }
-                Err(e) => {
-                    for done in active.drain(..) {
-                        let _ = done.events.send(MgBatchEvent::Error(e.clone()));
-                        free_slots.push(done.slot);
+            } else {
+                // Non-spec fallback: if a long prompt just finished and pending long prompts wait,
+                // run up to 6 decode steps so channel headers flush before the next prefill!
+                let burst =
+                    if admitted_long && !pending.is_empty() && active.iter().any(|a| a.emitted < 6)
+                    {
+                        6
+                    } else {
+                        1
+                    };
+                for _ in 0..burst {
+                    if !mg_non_empty_1236_ir(active.len() as u64) {
+                        break;
+                    }
+                    let b_slots: Vec<usize> = active.iter().map(|a| a.slot).collect();
+                    let b_toks: Vec<u32> = active.iter().map(|a| a.cur_tok).collect();
+                    match engine.decode_batch_slots(&b_slots, &b_toks) {
+                        Ok(next_toks) => {
+                            let mut i = 0;
+                            let mut out_idx = 0;
+                            while mg_slot_in_bounds_1236_ir(i as u64, active.len() as u64) {
+                                let tok = next_toks[out_idx];
+                                out_idx += 1;
+                                let hit_stop = mg_is_stop_tok_1236_ir(tok as u64);
+                                active[i].cur_tok = tok;
+                                active[i].emitted += 1;
+                                let send_ok =
+                                    active[i].events.send(MgBatchEvent::Token(tok)).is_ok();
+                                if mg_batch_should_finish_1236_ir(
+                                    send_ok,
+                                    hit_stop,
+                                    active[i].emitted as u64,
+                                    active[i].max_new as u64,
+                                ) {
+                                    let done = active.remove(i);
+                                    let _ = done.events.send(MgBatchEvent::Done(hit_stop));
+                                    free_slots.push(done.slot);
+                                } else {
+                                    i += 1;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            for done in active.drain(..) {
+                                let _ = done.events.send(MgBatchEvent::Error(e.clone()));
+                                free_slots.push(done.slot);
+                            }
+                            break;
+                        }
                     }
                 }
             }
@@ -482,13 +564,17 @@ impl MuseGlimmerServingBackend {
         let max_slots = engine.max_slots();
         let has_df2 = use_dflash2 && engine.has_dflash2();
         let (mode, label) = if mg_is_batched_mode_1236_ir(max_slots as u64) {
-            let tx = spawn_mg_batch_scheduler(engine);
-            (
-                MgEngineMode::Batched(Mutex::new(tx)),
+            let tx = spawn_mg_batch_scheduler(engine, has_df2);
+            let tag = if has_df2 {
+                format!(
+                    "Muse-Glimmer-1.5-30B-NVFP4 + Batched DFlash-2 Continuous Batch (C={max_slots}, Blackwell sm_120a)"
+                )
+            } else {
                 format!(
                     "Muse-Glimmer-1.5-30B-NVFP4 Continuous Batch (C={max_slots}, Blackwell sm_120a)"
-                ),
-            )
+                )
+            };
+            (MgEngineMode::Batched(Mutex::new(tx)), tag)
         } else {
             let lbl = if has_df2 {
                 "Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2 (Blackwell sm_120a)".to_string()

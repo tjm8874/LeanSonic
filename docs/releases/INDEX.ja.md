@@ -1,11 +1,12 @@
-# LeanSonic 全リリース履歴索引（`v0.1.0` 〜 `v3.6.4`）
+# LeanSonic 全リリース履歴索引（`v0.1.0` 〜 `v3.7.0`）
 
 **[English Index](./INDEX.md)** | [日本語索引](./INDEX.ja.md) | [`README.ja.md` へ戻る](../../README.ja.md)
 
-`LeanSonic` の全リリース（`v0.1.0`〜`v3.6.4`）のエンジニアリング報告・Lean 4 形式検証・NVIDIA Blackwell（`sm_120a` / `sm_121a`）実機検証レシート一覧です（**最新降順**）。
+`LeanSonic` の全リリース（`v0.1.0`〜`v3.7.0`）のエンジニアリング報告・Lean 4 形式検証・NVIDIA Blackwell（`sm_120a` / `sm_121a`）実機検証レシート一覧です（**最新降順**）。
 
 | リリース | 日時 (UTC) | 一行サマリー | レポート / ノート |
 | :--- | :---: | :--- | :---: |
+| **`v3.7.0`** | `2026-12-19` | **`Muse-Glimmer-1.5` Blackwell SOL 極限最適化 ＆ 多並列バッチ `DFlash-2` 刷新（`PRO 5000`・`PRO 4500` 両機で公式 `v0.1.0rc6`・`Basalt v0.10.0` に `17/17` 全勝）**: 単一呼出し融合 `QKVG 9216`（`981 GB/s`）・`Gate+Up 39936`（`1,115 GB/s`, Prefill `>1.0 PFLOPS`）`cuBLASLt` NVFP4＋Cold-DRAM 自動チューニング、完全バッチ `C=1..16` 5 層 `DFlash-2`＋適応 `verify_k` (`16/8/4`)、要素演算融合、`B=1` Global Split-KV (`4.94×`)、長文インターリーブスケジューラ、`-293 MiB` スクラッチ削減（`PRO 5000`: `C=1` `329.1`, `16K/64K/128K` `9,743/7,571/5,665`, `C=4` `536.4`, `C=16` `1,488.9`; `PRO 4500 32 GB`: `C=4` `405.9`, `C=16` `1,132.7`, `C=16 16K` `38.57 s`） | [JA](./v3.7.0_report.ja.md) / [EN](./v3.7.0_report.md) |
 | **`v3.6.4`** | `2026-12-19` | **`Muse-Glimmer-1.5` 長文＆高並列強化（`#1249`: `4w2b` FA2・バッチ TC Split-KV `3.57×`・オプトイン `BasinKV` `32 GB` 上 `2.1M` 文脈・Llama-3 事前トークナイザ、`#1250`: `STACK:0` Warp 並列 `DF2` top16 `-37.5%`、`#1254`: NVFP4 `x1` 排除 `49/52` 勝）・`CuVerFlo` `nvcc` 後 FP 契約（`#1252`）・`Certunda` `ExactSuperAcc`（`#1253`）・Muse-Glimmer SSOT（`#1251`）・Lean 4 `7,782` 定理（`122` モジュール）**: `v3.6.3` 以降 `11` PR、`PRO 4500 32 GB` `16K` `6,485` / `64K` `5,038` / `128K` `3,859` cold、`C=16` HTTP `562.4 tok/s`（公式 `HTTP 429`）、`BasinKV C=16 128K` `657.8 tok/s` | [JA](./v3.6.4_report.ja.md) / [EN](./v3.6.4_report.md) |
 | **`v3.6.3`** | `2026-12-19` | **ネイティブ Blackwell `Muse-Glimmer-1.5-30B-NVFP4` + `DFlash-2` エンジン（`#1217`）・`BK=64 ldmatrix.x4.trans` GQA-16 FlashAttention-2・動的 `cuBLASLt` NVFP4 Prefill・18-Split-KV 64K Decode・`C=1..16` CUDA Graph 連続バッチ & OpenAI `serve`/`-p`・Lean 4 `7,662` 定理（`121` モジュール）**: `RTX PRO 4500 32 GB` で `muse-inference` に全項目完全勝利（`16K` `6,344 tok/s` `+28.8%`・`64K` `4,877 tok/s` `+18.9%`・`2K` 出力 `282.8 tok/s` `+62.1%`・`C=16` `542.8 tok/s` `11.9×`） | [JA](./v3.6.3_report.ja.md) / [EN](./v3.6.3_report.md) |
 | **`v3.6.2`** | `2026-12-19` | **16 GB 統合 40 層 clock-LFU NVFP4 キャッシュ（`#1191` ＋ `#1218` 連続 pre-warm `43,921→241` 回 `-19.4%` / `16K` DF2 `+10.3%` ＋ `#1219` `q4_vf_moe_reduce8_shared_lut` `C=4` `+3.18%`）・Wave 適応 Cluster QSA Top-512（`#1209` `-88.6%` ＋ `#1221` 128K decode `+7.60%`）・Live `t=1..2` Tail-Only Prefill（`#1207` `-92.97%〜-96.69%` TTFT）・`Inkling-2` Lean 4 SSOT（`#1208`）・堅牢化＆Hot-Path（`#1210`・`#1220`・`#1222`〜`#1224`・`#1216`）・Lean 4 `7,642` 定理（`120` モジュール）**: `v3.6.1` 以降 `13` PR、`100% 0-ULP` | [JA](./v3.6.2_report.ja.md) / [EN](./v3.6.2_report.md) |
