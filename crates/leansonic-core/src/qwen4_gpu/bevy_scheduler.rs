@@ -23,8 +23,8 @@ use crate::cuda_ffi::{
     check_cu, CUdeviceptr, CUevent, CudaContextHandle, DeviceBuf, PinnedHostBuf,
 };
 use crate::generated_low_ir::{
-    bevy_clamp_cap_slots_ir, bevy_lru_victim_score_ir, bevy_top8_slice_valid_ir,
-    bevy_valid_expert_id_ir, bevy_wave_fits_ir,
+    bevy_clamp_cap_slots_ir, bevy_lru_victim_score_ir, bevy_prewarm_contig_ok_ir,
+    bevy_top8_slice_valid_ir, bevy_valid_expert_id_ir, bevy_wave_fits_ir,
 };
 use crate::generated_spec::{
     BEVY_BUDGET_DEN_SSOT, BEVY_BUDGET_NUM_SSOT, BEVY_HEADROOM_MIB_SSOT, BEVY_HIT_DECAY_PERIOD_SSOT,
@@ -742,9 +742,10 @@ impl BevyExpertCache {
                         Q4_LAYERS * Q4_NUM_EXPERTS,
                     )
                 };
+                let mut h2d_calls: u64 = 0;
                 let t_pw = Instant::now();
                 for (li, layer) in layers.iter().enumerate() {
-                    let (h_gu, h_gusc, h_gusc2, h_dn, h_dnsc, h_dnsc2) = match &layer.moe {
+                    let (gu, gusc, gusc2, dn, dnsc, dnsc2) = match &layer.moe {
                         MoeWeightsGpu::Nvfp4 {
                             gate_up: TierBuf::HostPinned(gu),
                             gate_up_sc: TierBuf::HostPinned(gusc),
@@ -752,16 +753,10 @@ impl BevyExpertCache {
                             down: TierBuf::HostPinned(dn),
                             down_sc: TierBuf::HostPinned(dnsc),
                             down_sc2: TierBuf::HostPinned(dnsc2),
-                        } => (
-                            gu.host_ptr,
-                            gusc.host_ptr,
-                            gusc2.host_ptr,
-                            dn.host_ptr,
-                            dnsc.host_ptr,
-                            dnsc2.host_ptr,
-                        ),
+                        } => (gu, gusc, gusc2, dn, dnsc, dnsc2),
                         _ => continue,
                     };
+                    let mut assigned = 0usize;
                     for eu in 0..per_l {
                         let Some(su_u16) = pool.table.free_slots.pop() else {
                             break;
@@ -770,63 +765,173 @@ impl BevyExpertCache {
                         pool.table.owner_of[su] = (li as u8, eu as u8);
                         pool.table.slot_of[li][eu] = su as i32;
                         h_lut_all[li * Q4_NUM_EXPERTS + eu] = su as i32;
+                        assigned += 1;
+                    }
+                    let contig_spans =
+                        prewarm_layer_contig_range(&pool.table.slot_of[li], assigned, cap, per_l)
+                            .and_then(|start| {
+                                Some((
+                                    prewarm_tensor_span_bytes(
+                                        start,
+                                        assigned,
+                                        Q4_NVFP4_GU_STRIDE,
+                                        gu.byte_len,
+                                        pool.gate_up.byte_len,
+                                    )?,
+                                    prewarm_tensor_span_bytes(
+                                        start,
+                                        assigned,
+                                        Q4_NVFP4_GUSC_STRIDE,
+                                        gusc.byte_len,
+                                        pool.gate_up_sc.byte_len,
+                                    )?,
+                                    prewarm_tensor_span_bytes(
+                                        start,
+                                        assigned,
+                                        Q4_NVFP4_GUSC2_STRIDE,
+                                        gusc2.byte_len,
+                                        pool.gate_up_sc2.byte_len,
+                                    )?,
+                                    prewarm_tensor_span_bytes(
+                                        start,
+                                        assigned,
+                                        Q4_NVFP4_DN_STRIDE,
+                                        dn.byte_len,
+                                        pool.down.byte_len,
+                                    )?,
+                                    prewarm_tensor_span_bytes(
+                                        start,
+                                        assigned,
+                                        Q4_NVFP4_DNSC_STRIDE,
+                                        dnsc.byte_len,
+                                        pool.down_sc.byte_len,
+                                    )?,
+                                    prewarm_tensor_span_bytes(
+                                        start,
+                                        assigned,
+                                        Q4_NVFP4_DNSC2_STRIDE,
+                                        dnsc2.byte_len,
+                                        pool.down_sc2.byte_len,
+                                    )?,
+                                ))
+                            });
+                    if let Some((s_gu, s_gusc, s_gusc2, s_dn, s_dnsc, s_dnsc2)) = contig_spans {
                         unsafe {
                             let s = ctx.h2d_stream;
                             let h2d = ctx.api.cuMemcpyHtoDAsync_v2;
                             check_cu(
                                 (h2d)(
-                                    pool.gate_up.ptr + (su * Q4_NVFP4_GU_STRIDE) as u64,
-                                    h_gu.add(eu * Q4_NVFP4_GU_STRIDE).cast(),
-                                    Q4_NVFP4_GU_STRIDE,
+                                    pool.gate_up.ptr + s_gu.0 as u64,
+                                    gu.host_ptr.cast(),
+                                    s_gu.1,
                                     s,
                                 ),
                                 "prewarm_gu",
                             )?;
                             check_cu(
                                 (h2d)(
-                                    pool.gate_up_sc.ptr + (su * Q4_NVFP4_GUSC_STRIDE) as u64,
-                                    h_gusc.add(eu * Q4_NVFP4_GUSC_STRIDE).cast(),
-                                    Q4_NVFP4_GUSC_STRIDE,
+                                    pool.gate_up_sc.ptr + s_gusc.0 as u64,
+                                    gusc.host_ptr.cast(),
+                                    s_gusc.1,
                                     s,
                                 ),
                                 "prewarm_gusc",
                             )?;
                             check_cu(
                                 (h2d)(
-                                    pool.gate_up_sc2.ptr + (su * Q4_NVFP4_GUSC2_STRIDE) as u64,
-                                    h_gusc2.add(eu * Q4_NVFP4_GUSC2_STRIDE).cast(),
-                                    Q4_NVFP4_GUSC2_STRIDE,
+                                    pool.gate_up_sc2.ptr + s_gusc2.0 as u64,
+                                    gusc2.host_ptr.cast(),
+                                    s_gusc2.1,
                                     s,
                                 ),
                                 "prewarm_gusc2",
                             )?;
                             check_cu(
-                                (h2d)(
-                                    pool.down.ptr + (su * Q4_NVFP4_DN_STRIDE) as u64,
-                                    h_dn.add(eu * Q4_NVFP4_DN_STRIDE).cast(),
-                                    Q4_NVFP4_DN_STRIDE,
-                                    s,
-                                ),
+                                (h2d)(pool.down.ptr + s_dn.0 as u64, dn.host_ptr.cast(), s_dn.1, s),
                                 "prewarm_dn",
                             )?;
                             check_cu(
                                 (h2d)(
-                                    pool.down_sc.ptr + (su * Q4_NVFP4_DNSC_STRIDE) as u64,
-                                    h_dnsc.add(eu * Q4_NVFP4_DNSC_STRIDE).cast(),
-                                    Q4_NVFP4_DNSC_STRIDE,
+                                    pool.down_sc.ptr + s_dnsc.0 as u64,
+                                    dnsc.host_ptr.cast(),
+                                    s_dnsc.1,
                                     s,
                                 ),
                                 "prewarm_dnsc",
                             )?;
                             check_cu(
                                 (h2d)(
-                                    pool.down_sc2.ptr + (su * Q4_NVFP4_DNSC2_STRIDE) as u64,
-                                    h_dnsc2.add(eu * Q4_NVFP4_DNSC2_STRIDE).cast(),
-                                    Q4_NVFP4_DNSC2_STRIDE,
+                                    pool.down_sc2.ptr + s_dnsc2.0 as u64,
+                                    dnsc2.host_ptr.cast(),
+                                    s_dnsc2.1,
                                     s,
                                 ),
                                 "prewarm_dnsc2",
                             )?;
+                        }
+                        h2d_calls += 6;
+                    } else {
+                        for eu in 0..assigned {
+                            let su = pool.table.slot_of[li][eu] as usize;
+                            unsafe {
+                                let s = ctx.h2d_stream;
+                                let h2d = ctx.api.cuMemcpyHtoDAsync_v2;
+                                check_cu(
+                                    (h2d)(
+                                        pool.gate_up.ptr + (su * Q4_NVFP4_GU_STRIDE) as u64,
+                                        gu.host_ptr.add(eu * Q4_NVFP4_GU_STRIDE).cast(),
+                                        Q4_NVFP4_GU_STRIDE,
+                                        s,
+                                    ),
+                                    "prewarm_gu",
+                                )?;
+                                check_cu(
+                                    (h2d)(
+                                        pool.gate_up_sc.ptr + (su * Q4_NVFP4_GUSC_STRIDE) as u64,
+                                        gusc.host_ptr.add(eu * Q4_NVFP4_GUSC_STRIDE).cast(),
+                                        Q4_NVFP4_GUSC_STRIDE,
+                                        s,
+                                    ),
+                                    "prewarm_gusc",
+                                )?;
+                                check_cu(
+                                    (h2d)(
+                                        pool.gate_up_sc2.ptr + (su * Q4_NVFP4_GUSC2_STRIDE) as u64,
+                                        gusc2.host_ptr.add(eu * Q4_NVFP4_GUSC2_STRIDE).cast(),
+                                        Q4_NVFP4_GUSC2_STRIDE,
+                                        s,
+                                    ),
+                                    "prewarm_gusc2",
+                                )?;
+                                check_cu(
+                                    (h2d)(
+                                        pool.down.ptr + (su * Q4_NVFP4_DN_STRIDE) as u64,
+                                        dn.host_ptr.add(eu * Q4_NVFP4_DN_STRIDE).cast(),
+                                        Q4_NVFP4_DN_STRIDE,
+                                        s,
+                                    ),
+                                    "prewarm_dn",
+                                )?;
+                                check_cu(
+                                    (h2d)(
+                                        pool.down_sc.ptr + (su * Q4_NVFP4_DNSC_STRIDE) as u64,
+                                        dnsc.host_ptr.add(eu * Q4_NVFP4_DNSC_STRIDE).cast(),
+                                        Q4_NVFP4_DNSC_STRIDE,
+                                        s,
+                                    ),
+                                    "prewarm_dnsc",
+                                )?;
+                                check_cu(
+                                    (h2d)(
+                                        pool.down_sc2.ptr + (su * Q4_NVFP4_DNSC2_STRIDE) as u64,
+                                        dnsc2.host_ptr.add(eu * Q4_NVFP4_DNSC2_STRIDE).cast(),
+                                        Q4_NVFP4_DNSC2_STRIDE,
+                                        s,
+                                    ),
+                                    "prewarm_dnsc2",
+                                )?;
+                            }
+                            h2d_calls += 6;
                         }
                     }
                 }
@@ -840,6 +945,7 @@ impl BevyExpertCache {
                         ),
                         "prewarm_slot_lut",
                     )?;
+                    h2d_calls += 1;
                     check_cu(
                         (ctx.api.cuStreamSynchronize)(ctx.h2d_stream),
                         "prewarm_sync",
@@ -847,7 +953,7 @@ impl BevyExpertCache {
                 }
                 pool.table.layer_lut_dirty = [false; Q4_LAYERS];
                 eprintln!(
-                    "[BevyRunaheadCache] Pre-warmed uniform {per_l}/layer in {:.2}s",
+                    "[BevyRunaheadCache] Pre-warmed uniform {per_l}/layer ({h2d_calls} H2D calls) in {:.2}s",
                     t_pw.elapsed().as_secs_f64()
                 );
                 prewarm_desc = "prewarmed";
@@ -2231,6 +2337,50 @@ pub(crate) const fn bevy_uses_fp32_exact_moe_774(use_mxf4_moe_decode: bool) -> b
     !use_mxf4_moe_decode
 }
 
+/// Validates that layer `li`'s `count` pre-warmed slots form one contiguous ascending
+/// slice `[start, start + count)` within `[0, cap)` (`#1218`, Lean SSOT `bevy_prewarm_contig_ok_ir`).
+#[inline]
+fn prewarm_layer_contig_range(
+    slot_of_row: &[i32; Q4_NUM_EXPERTS],
+    count: usize,
+    cap: usize,
+    per_l: usize,
+) -> Option<usize> {
+    if count == 0 || count > Q4_NUM_EXPERTS {
+        return None;
+    }
+    let s0 = slot_of_row[0];
+    if s0 < 0 {
+        return None;
+    }
+    let start = s0 as usize;
+    start.checked_add(count)?;
+    for (eu, &slot) in slot_of_row[1..count].iter().enumerate() {
+        if slot < 0 || start.checked_add(eu + 1) != Some(slot as usize) {
+            return None;
+        }
+    }
+    bevy_prewarm_contig_ok_ir(start as u64, count as u64, cap as u64, per_l as u64).then_some(start)
+}
+
+/// Overflow-safe `(dst_offset_bytes, len_bytes)` check for one contiguous pre-warm tensor (`#1218`).
+#[inline]
+fn prewarm_tensor_span_bytes(
+    start: usize,
+    count: usize,
+    stride: usize,
+    src_bytes: usize,
+    dst_bytes: usize,
+) -> Option<(usize, usize)> {
+    let len = count.checked_mul(stride)?;
+    let dst_off = start.checked_mul(stride)?;
+    let dst_end = dst_off.checked_add(len)?;
+    if len > src_bytes || dst_end > dst_bytes {
+        return None;
+    }
+    Some((dst_off, len))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2476,5 +2626,84 @@ mod tests {
             assert_eq!(lut_all[eu], -1);
             assert_eq!(tbl.owner_of[su], (u8::MAX, 0));
         }
+    }
+
+    #[test]
+    fn prewarm_layer_contig_range_1218() {
+        for cap in [320usize, 6757, 7288, 10_240] {
+            let mut tbl = UnifiedSlotTable::new(cap);
+            let per_l = (cap / Q4_LAYERS).min(Q4_NUM_EXPERTS);
+            let mut h2d_calls = 0usize;
+            let mut total_bytes = 0usize;
+            for li in 0..Q4_LAYERS {
+                for eu in 0..per_l {
+                    let su = tbl.free_slots.pop().expect("free slot") as usize;
+                    tbl.owner_of[su] = (li as u8, eu as u8);
+                    tbl.slot_of[li][eu] = su as i32;
+                }
+                let start = prewarm_layer_contig_range(&tbl.slot_of[li], per_l, cap, per_l)
+                    .expect("contiguous ascending prewarm range");
+                assert_eq!(start, li * per_l);
+                for stride in [
+                    Q4_NVFP4_GU_STRIDE,
+                    Q4_NVFP4_GUSC_STRIDE,
+                    Q4_NVFP4_GUSC2_STRIDE,
+                    Q4_NVFP4_DN_STRIDE,
+                    Q4_NVFP4_DNSC_STRIDE,
+                    Q4_NVFP4_DNSC2_STRIDE,
+                ] {
+                    let (dst_off, len) = prewarm_tensor_span_bytes(
+                        start,
+                        per_l,
+                        stride,
+                        Q4_NUM_EXPERTS * stride,
+                        cap * stride,
+                    )
+                    .expect("in-bounds tensor span");
+                    assert_eq!(dst_off, start * stride);
+                    assert_eq!(len, per_l * stride);
+                    total_bytes += len;
+                    h2d_calls += 1;
+                }
+            }
+            h2d_calls += 1; // slot_lut H2D
+            assert_eq!(h2d_calls, 241);
+            assert_eq!(total_bytes, Q4_LAYERS * per_l * Q4_NVFP4_EXPERT_BYTES);
+            assert_eq!(tbl.free_slots.len(), cap - Q4_LAYERS * per_l);
+        }
+
+        let mut row = [-1i32; Q4_NUM_EXPERTS];
+        for (i, s) in row.iter_mut().take(8).enumerate() {
+            *s = (16 + i) as i32;
+        }
+        assert_eq!(prewarm_layer_contig_range(&row, 8, 320, 8), Some(16));
+        assert_eq!(prewarm_layer_contig_range(&row, 0, 320, 8), None);
+        assert_eq!(prewarm_layer_contig_range(&row, 8, 23, 8), None);
+        assert_eq!(prewarm_layer_contig_range(&row, 9, 320, 9), None);
+        row.swap(3, 4);
+        assert_eq!(prewarm_layer_contig_range(&row, 8, 320, 8), None);
+        row.swap(3, 4);
+        row[5] = 22; // gap
+        assert_eq!(prewarm_layer_contig_range(&row, 8, 320, 8), None);
+        assert_eq!(
+            prewarm_tensor_span_bytes(
+                usize::MAX - 2,
+                4,
+                Q4_NVFP4_GU_STRIDE,
+                usize::MAX,
+                usize::MAX
+            ),
+            None
+        );
+        assert_eq!(
+            prewarm_tensor_span_bytes(
+                0,
+                8,
+                Q4_NVFP4_GU_STRIDE,
+                7 * Q4_NVFP4_GU_STRIDE,
+                64 * Q4_NVFP4_GU_STRIDE
+            ),
+            None
+        );
     }
 }

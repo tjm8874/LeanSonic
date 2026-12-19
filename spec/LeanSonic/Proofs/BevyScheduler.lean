@@ -92,8 +92,36 @@ theorem bevy_valid_expert_id_rejects_oob_and_neg_1056 (eu : Nat) :
     have hNot : ¬ eu < q4NumExperts1056 := by omega
     simp [hNot]
 
+/-- Contiguous pre-warm transfer validity predicate (`#1218`):
+    checks non-empty layer range `0 < count ≤ perL ≤ Q4_NUM_EXPERTS` and `start + count ≤ cap`. -/
+def bevyPrewarmContigOk (start count cap perL : Nat) : Bool :=
+  decide (0 < count && count ≤ perL && perL ≤ q4NumExperts1056 && start + count ≤ cap)
+
+/-- Subrange sum and transfer-interval safety (`#1218`):
+    whenever `bevyPrewarmContigOk start count cap perL = true`, the contiguous slice `[start, start + count)`
+    matches the exact sum of `count` per-expert slices of size `stride`, stays within `[0, cap * stride]`,
+    and stays within both pinned source (`srcBytes`) and pooled device (`dstBytes`) allocations. -/
+theorem bevy_prewarm_contig_bounds_1218
+    (start count cap perL stride dstBytes srcBytes : Nat)
+    (hOk : bevyPrewarmContigOk start count cap perL = true)
+    (hDst : cap * stride ≤ dstBytes)
+    (hSrc : count * stride ≤ srcBytes) :
+    0 < count ∧
+    count ≤ q4NumExperts1056 ∧
+    start + count ≤ cap ∧
+    start * stride + count * stride = (start + count) * stride ∧
+    (start + count) * stride ≤ dstBytes ∧
+    count * stride ≤ srcBytes := by
+  unfold bevyPrewarmContigOk at hOk
+  simp only [decide_eq_true_eq, Bool.and_eq_true] at hOk
+  rcases hOk with ⟨⟨⟨hPos, hLePer⟩, hPerLe⟩, hEnd⟩
+  have hCountLe : count ≤ q4NumExperts1056 := Nat.le_trans hLePer hPerLe
+  have hEndBytes : (start + count) * stride ≤ cap * stride := Nat.mul_le_mul_right stride hEnd
+  refine ⟨hPos, hCountLe, hEnd, ?_, Nat.le_trans hEndBytes hDst, hSrc⟩
+  exact (Nat.add_mul start count stride).symm
+
 -- ============================================================================
--- Layer 2 LowRustIR Declarations (`#1056`)
+-- Layer 2 LowRustIR Declarations (`#1056`, `#1218`)
 -- ============================================================================
 
 def irBevyClampCapSlotsExpr : LeanSonic.Core.LowRustIR.U64Expr :=
@@ -110,6 +138,15 @@ def irBevyWaveFitsExpr : LeanSonic.Core.LowRustIR.BoolExpr :=
 
 def irBevyTop8SliceValidExpr : LeanSonic.Core.LowRustIR.BoolExpr :=
   .le (.satMul (.var "c") (.lit q4TopK1056)) (.var "top8_len")
+
+def irBevyPrewarmContigOkExpr : LeanSonic.Core.LowRustIR.BoolExpr :=
+  .and
+    (.and
+      (.and
+        (.lt (.lit 0) (.var "count"))
+        (.le (.var "count") (.var "per_l")))
+      (.le (.var "per_l") (.lit q4NumExperts1056)))
+    (.le (.satAdd (.var "start") (.var "count")) (.var "cap_slots"))
 
 def bevyScheduler1056Fns : List LeanSonic.Core.LowRustIR.FnDecl :=
   [ { name := "bevy_clamp_cap_slots_ir"
@@ -131,7 +168,30 @@ def bevyScheduler1056Fns : List LeanSonic.Core.LowRustIR.FnDecl :=
   , { name := "bevy_top8_slice_valid_ir"
       doc := "SSOT #1056 slice length guard verifying c * Q4_TOP_K <= top8_len."
       params := [("top8_len", .u64), ("c", .u64)]
-      body := .retBool irBevyTop8SliceValidExpr } ]
+      body := .retBool irBevyTop8SliceValidExpr }
+  , { name := "bevy_prewarm_contig_ok_ir"
+      doc := "SSOT #1218 contiguous pre-warm range guard: 0 < count <= per_l <= 256 && start + count <= cap_slots."
+      params := [("start", .u64), ("count", .u64), ("cap_slots", .u64), ("per_l", .u64)]
+      body := .retBool irBevyPrewarmContigOkExpr } ]
+
+theorem ir_bevy_prewarm_contig_ok_exact_1218
+    (start count capSlots perL : Nat)
+    (hAddOv : start + count ≤ u64MaxNat) :
+    LeanSonic.Core.LowRustIR.evalBool
+      { u64Val := fun s =>
+          match s with
+          | "start" => start
+          | "count" => count
+          | "cap_slots" => capSlots
+          | "per_l" => perL
+          | _ => 0
+        boolVal := fun _ => false }
+      irBevyPrewarmContigOkExpr = bevyPrewarmContigOk start count capSlots perL := by
+  have h0 : Nat.min u64MaxNat 0 = 0 := by decide
+  have h256 : Nat.min u64MaxNat q4NumExperts1056 = q4NumExperts1056 := by decide
+  have hSatAdd : Nat.min u64MaxNat (start + count) = start + count := Nat.min_eq_right hAddOv
+  unfold irBevyPrewarmContigOkExpr bevyPrewarmContigOk
+  simp [LeanSonic.Core.LowRustIR.evalBool, LeanSonic.Core.LowRustIR.evalU64, satAdd64, h0, h256, hSatAdd]
 
 theorem ir_bevy_helpers_exact_1056
     (capSlots lastTick hits eu uniq add top8Len c : Nat) (isNonneg : Bool)

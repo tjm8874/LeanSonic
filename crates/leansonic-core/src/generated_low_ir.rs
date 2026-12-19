@@ -1737,6 +1737,14 @@ pub const fn bevy_top8_slice_valid_ir(top8_len: u64, c: u64) -> bool {
     (((c).saturating_mul(8u64)) <= (top8_len))
 }
 
+/// SSOT #1218 contiguous pre-warm range guard: 0 < count <= per_l <= 256 && start + count <= cap_slots.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn bevy_prewarm_contig_ok_ir(start: u64, count: u64, cap_slots: u64, per_l: u64) -> bool {
+    (((((0u64) < (count)) && ((count) <= (per_l))) && ((per_l) <= (256u64))) && (((start).saturating_add(count)) <= (cap_slots)))
+}
+
 /// SSOT #1081 conditional chunked prefill yield gate (serving/prefill_yield.rs).
 #[inline]
 #[rustfmt::skip]
