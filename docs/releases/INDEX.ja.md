@@ -1,11 +1,12 @@
-# LeanSonic 全リリース履歴索引（`v0.1.0` 〜 `v3.6.2`）
+# LeanSonic 全リリース履歴索引（`v0.1.0` 〜 `v3.6.3`）
 
 **[English Index](./INDEX.md)** | [日本語索引](./INDEX.ja.md) | [`README.ja.md` へ戻る](../../README.ja.md)
 
-`LeanSonic` の全リリース（`v0.1.0`〜`v3.6.2`）のエンジニアリング報告・Lean 4 形式検証・NVIDIA Blackwell（`sm_120a` / `sm_121a`）実機検証レシート一覧です（**最新降順**）。
+`LeanSonic` の全リリース（`v0.1.0`〜`v3.6.3`）のエンジニアリング報告・Lean 4 形式検証・NVIDIA Blackwell（`sm_120a` / `sm_121a`）実機検証レシート一覧です（**最新降順**）。
 
 | リリース | 日時 (UTC) | 一行サマリー | レポート / ノート |
 | :--- | :---: | :--- | :---: |
+| **`v3.6.3`** | `2026-12-19` | **ネイティブ Blackwell `Muse-Glimmer-1.5-30B-NVFP4` + `DFlash-2` エンジン（`#1217`）・`BK=64 ldmatrix.x4.trans` GQA-16 FlashAttention-2・動的 `cuBLASLt` NVFP4 Prefill・18-Split-KV 64K Decode・`C=1..16` CUDA Graph 連続バッチ & OpenAI `serve`/`-p`・Lean 4 `7,662` 定理（`121` モジュール）**: `RTX PRO 4500 32 GB` で `muse-inference` に全項目完全勝利（`16K` `6,344 tok/s` `+28.8%`・`64K` `4,877 tok/s` `+18.9%`・`2K` 出力 `282.8 tok/s` `+62.1%`・`C=16` `542.8 tok/s` `11.9×`） | [JA](./v3.6.3_report.ja.md) / [EN](./v3.6.3_report.md) |
 | **`v3.6.2`** | `2026-12-19` | **16 GB 統合 40 層 clock-LFU NVFP4 キャッシュ（`#1191` ＋ `#1218` 連続 pre-warm `43,921→241` 回 `-19.4%` / `16K` DF2 `+10.3%` ＋ `#1219` `q4_vf_moe_reduce8_shared_lut` `C=4` `+3.18%`）・Wave 適応 Cluster QSA Top-512（`#1209` `-88.6%` ＋ `#1221` 128K decode `+7.60%`）・Live `t=1..2` Tail-Only Prefill（`#1207` `-92.97%〜-96.69%` TTFT）・`Inkling-2` Lean 4 SSOT（`#1208`）・堅牢化＆Hot-Path（`#1210`・`#1220`・`#1222`〜`#1224`・`#1216`）・Lean 4 `7,642` 定理（`120` モジュール）**: `v3.6.1` 以降 `13` PR、`100% 0-ULP` | [JA](./v3.6.2_report.ja.md) / [EN](./v3.6.2_report.md) |
 | **`v3.6.1`** | `2026-12-18` | **Live 分割プレフィックス再利用（`#1193`：TTFT `-92.5%〜-94.4%` ＆ `#1032` `K=6080, t=80` 修正）・NVMe `MADV_HUGEPAGE` 2 MiB THP オプトイン（`#1183`：warm `-22.16%` / cold `-14.79%` `6/6`、`minflt -99.65%`）・BF16 非正規数単一丸め修正（`#1181`）・ガード変異監査（`#1197`：生存 `0`）・`SESpec`+`AuXSpec` パイロット（`#1198`：`9 → 1`）・`MR-1`〜`MR-7` 監査（`#1199`）・Lean 4 `7,454` 定理（`119` モジュール）**: `v3.6.0` 以降 `6` PR、`100% 0-ULP` | [JA](./v3.6.1_report.ja.md) / [EN](./v3.6.1_report.md) |
 | **`v3.6.0`** | `2026-12-18` | **`RTX PRO 5000` `NVFP4` 全 8/8 勝・`INT8` `7/8` 勝（計 `15/16` vs `Basalt v0.8.0`）、`RTX PRO 4500` `5/6` 勝（`prose 400.3` / `struct 882.3`）、Adaptive Q6 汎用化（`#1188`）、高占有 `HC` `sm9k`（`b<=5`）＆ `.cs` ストリーミング `sm7k`（`b<=8`, `#1194`）、`PDL` 競合修正（`#1184`）、`DF2` Prefill（`#1185`/`#1186` `+12.8%`）、`16 GB` `C=4` 修正（`#1192`）、`REAP`（`#1160`）、NVMe 強化（`#1150`/`#1151`/`#1163`/`#1182`）、および Lean 4 `7,377` 定理（`116` モジュール・Critical 4 軸 `100.0%`）**: `v3.5.0` 以降 `36` PR、`100% 0-ULP`、`memcheck 0 errors` | [JA](./v3.6.0_report.ja.md) / [EN](./v3.6.0_report.md) |
