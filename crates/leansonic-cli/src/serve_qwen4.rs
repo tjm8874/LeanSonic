@@ -234,6 +234,9 @@ pub(crate) struct Q4SlotCacheManager {
     slot_live_split_1193_provenance_max_b: Vec<Option<usize>>,
     /// Issue `#1193`: Active cold-from-zero `max_b` between `acquire` and `release_completed`.
     slot_live_split_1193_cold_max_b: Vec<Option<usize>>,
+    /// Issue `#1207`: Opt-in (`LEANSONIC_LIVE_TAIL_ONLY_PREFILL=1`, default OFF) live `1..=2`-token
+    /// tail-only prefill reuse through `prefill_slot_chunk_tail_only` (bypassing `forward_token`).
+    live_tail_only_prefill_1207: bool,
     #[cfg(test)]
     pub enable_spare_kv_reuse: bool,
     #[cfg(test)]
@@ -303,6 +306,10 @@ impl Q4SlotCacheManager {
             .ok()
             .as_deref()
             == Some("1");
+        let live_tail_only_prefill_1207 = std::env::var("LEANSONIC_LIVE_TAIL_ONLY_PREFILL")
+            .ok()
+            .as_deref()
+            == Some("1");
         Self {
             slots: StickySlotTable::new(n_slots),
             park_pool: PromptParkPool::new(park_budget_bytes),
@@ -351,6 +358,7 @@ impl Q4SlotCacheManager {
             slot_restored_ckpt_anchor: vec![None; n_slots.max(1)],
             slot_live_split_1193_provenance_max_b: vec![None; n_slots.max(1)],
             slot_live_split_1193_cold_max_b: vec![None; n_slots.max(1)],
+            live_tail_only_prefill_1207,
             #[cfg(test)]
             enable_spare_kv_reuse: true,
             #[cfg(test)]
@@ -457,18 +465,22 @@ impl Q4SlotCacheManager {
             )
         };
         let live_split_prov = &self.slot_live_split_1193_provenance_max_b;
+        let allow_tail_only_1207 = self.live_tail_only_prefill_1207;
         let mut best = self.slots.peek_idle_strict_reuse_len_filtered(
             prompt,
             dec,
             |slot_id, eff_len, reuse_len| {
                 let prov_max_b = live_split_prov.get(slot_id).copied().flatten();
-                Self::can_reuse_live_zero_ulp_1193(
-                    eff_len,
-                    reuse_len,
-                    max_b,
-                    slot_has_decode(slot_id),
-                    prov_max_b,
-                )
+                let has_dec = slot_has_decode(slot_id);
+                Self::can_reuse_live_zero_ulp_1193(eff_len, reuse_len, max_b, has_dec, prov_max_b)
+                    || Self::can_reuse_live_tail_only_1207(
+                        eff_len,
+                        reuse_len,
+                        max_b,
+                        has_dec,
+                        prov_max_b,
+                        allow_tail_only_1207,
+                    )
             },
         );
         best = best.max(self.slots.peek_idle_checkpoint_reuse_len_filtered(
@@ -854,6 +866,26 @@ impl Q4SlotCacheManager {
     }
 
     #[inline]
+    fn can_reuse_live_tail_only_1207(
+        eff_len: usize,
+        reuse_len: usize,
+        max_b: u64,
+        has_decode_tokens: bool,
+        provenance_max_b: Option<usize>,
+        allow_tail_only_1207: bool,
+    ) -> bool {
+        allow_tail_only_1207
+            && provenance_max_b.is_some_and(|pm| pm as u64 == max_b)
+            && leansonic_core::generated_low_ir::can_reuse_qwen4_live_tail_only_1207_ir(
+                eff_len as u64,
+                reuse_len as u64,
+                max_b,
+                true,
+                has_decode_tokens,
+            )
+    }
+
+    #[inline]
     pub fn clear_live_split_1193_provenance(&mut self, slot: usize) {
         if let Some(p) = self.slot_live_split_1193_provenance_max_b.get_mut(slot) {
             *p = None;
@@ -965,19 +997,28 @@ impl Q4SlotCacheManager {
             reuse_len: usize,
             max_b_pf: u64,
             prov_1193: &[Option<usize>],
+            allow_tail_only_1207: bool,
         ) -> bool {
             let prov_max_b = prov_1193.get(slot_id).copied().flatten();
+            let has_dec = gpu.slot_has_decode_tokens(slot_id);
             gpu.slot_pos(slot_id) == reuse_len
-                && Q4SlotCacheManager::can_reuse_live_zero_ulp_1193(
+                && (Q4SlotCacheManager::can_reuse_live_zero_ulp_1193(
+                    eff_len, reuse_len, max_b_pf, has_dec, prov_max_b,
+                ) || Q4SlotCacheManager::can_reuse_live_tail_only_1207(
                     eff_len,
                     reuse_len,
                     max_b_pf,
-                    gpu.slot_has_decode_tokens(slot_id),
+                    has_dec,
                     prov_max_b,
-                )
+                    allow_tail_only_1207,
+                ))
         }
+        let allow_tail_only_1207 = self.live_tail_only_prefill_1207
+            && !gpu.loop_active()
+            && !gpu.bounded_kv_active()
+            && !gpu.has_mtp();
         // First check if any IdleCached slot has a `0-ULP`-eligible strict-prefix match (exact or
-        // respelled) WITHOUT evicting yet (Issue #1032 + #1084 + #1193).
+        // respelled) WITHOUT evicting yet (Issue #1032 + #1084 + #1193 + #1207).
         let has_strict_hit =
             self.slots
                 .has_strict_prefix_hit_respelled_filtered(prompt, dec, |sid, el, rl| {
@@ -988,6 +1029,7 @@ impl Q4SlotCacheManager {
                         rl,
                         max_b_pf,
                         &self.slot_live_split_1193_provenance_max_b,
+                        allow_tail_only_1207,
                     )
                 });
         // Issue #1046: When an exact-ID `IdleCached` live strict-prefix match (`live_s > 0`) exists
@@ -1005,6 +1047,7 @@ impl Q4SlotCacheManager {
                             rl,
                             max_b_pf,
                             &self.slot_live_split_1193_provenance_max_b,
+                            allow_tail_only_1207,
                         )
                     });
             if live_s > 0 && prompt.len() > live_s.saturating_add(self.idle_ckpt_prefer_delta) {
@@ -1343,6 +1386,7 @@ impl Q4SlotCacheManager {
                         rl,
                         max_b_pf,
                         &self.slot_live_split_1193_provenance_max_b,
+                        allow_tail_only_1207,
                     )
                 })
         } else {
@@ -1358,12 +1402,20 @@ impl Q4SlotCacheManager {
                 .get(slot)
                 .copied()
                 .flatten();
+            let has_dec = gpu.slot_has_decode_tokens(slot);
             let live_zero_ulp_ok = Self::can_reuse_live_zero_ulp_1193(
                 eff_len,
                 acq.reuse_len,
                 max_b_pf,
-                gpu.slot_has_decode_tokens(slot),
+                has_dec,
                 prov_max_b,
+            ) || Self::can_reuse_live_tail_only_1207(
+                eff_len,
+                acq.reuse_len,
+                max_b_pf,
+                has_dec,
+                prov_max_b,
+                allow_tail_only_1207 && eff_sticky.is_none(),
             );
             if live_zero_ulp_ok && gpu.slot_pos(slot) == acq.reuse_len {
                 // Issue #694: Fail-closed DFlash 2 ring alignment audit on live StickySlot reuse
@@ -1868,6 +1920,7 @@ struct Q4PendingPrefill {
     prompt: Vec<u32>,
     cursor: usize,
     has_yielded: bool,
+    tail_only_prefill: bool,
     completed_chunks: usize,
     interior_ckpt_pos: Option<usize>,
     share_ckpt_pos: Option<usize>,
@@ -2586,6 +2639,7 @@ fn qwen4_scheduler_with_cache(
             match cache.acquire_and_prepare_respelled(&mut gpu, &job.prompt, Some(tok.as_ref())) {
                 Ok((slot, mut reuse_len, eff_opt)) => {
                     let mut job_max_new = job.max_new;
+                    let is_exact_id = eff_opt.is_none();
                     let eff_prompt = match eff_opt {
                         Some(eff) => {
                             if let Some(clamped) =
@@ -2633,12 +2687,21 @@ fn qwen4_scheduler_with_cache(
                     let interior_ckpt_pos = cache.recommended_interior_ckpt(&eff_prompt, reuse_len);
                     let leader_gen = next_leader_gen;
                     next_leader_gen = next_leader_gen.wrapping_add(1).max(1);
+                    let tail_only_prefill = is_exact_id
+                        && cache.live_tail_only_prefill_1207
+                        && !gpu.loop_active()
+                        && !gpu.bounded_kv_active()
+                        && !gpu.has_mtp()
+                        && reuse_len > 0
+                        && eff_prompt.len() > reuse_len
+                        && eff_prompt.len() - reuse_len <= 2;
                     pending.push(Q4PendingPrefill {
                         leader_gen,
                         slot,
                         prompt: eff_prompt,
                         cursor: reuse_len,
                         has_yielded: false,
+                        tail_only_prefill,
                         completed_chunks: reuse_len / chunk_size,
                         interior_ckpt_pos,
                         share_ckpt_pos: None,
@@ -2786,6 +2849,7 @@ fn qwen4_scheduler_with_cache(
             match cache.acquire_and_prepare_respelled(&mut gpu, &job.prompt, Some(tok.as_ref())) {
                 Ok((slot, mut reuse_len, eff_opt)) => {
                     let mut job_max_new = job.max_new;
+                    let is_exact_id = eff_opt.is_none();
                     let eff_prompt = match eff_opt {
                         Some(eff) => {
                             if let Some(clamped) =
@@ -2829,12 +2893,21 @@ fn qwen4_scheduler_with_cache(
                     let interior_ckpt_pos = cache.recommended_interior_ckpt(&eff_prompt, reuse_len);
                     let leader_gen = next_leader_gen;
                     next_leader_gen = next_leader_gen.wrapping_add(1).max(1);
+                    let tail_only_prefill = is_exact_id
+                        && cache.live_tail_only_prefill_1207
+                        && !gpu.loop_active()
+                        && !gpu.bounded_kv_active()
+                        && !gpu.has_mtp()
+                        && reuse_len > 0
+                        && eff_prompt.len() > reuse_len
+                        && eff_prompt.len() - reuse_len <= 2;
                     pending.push(Q4PendingPrefill {
                         leader_gen,
                         slot,
                         prompt: eff_prompt,
                         cursor: reuse_len,
                         has_yielded: false,
+                        tail_only_prefill,
                         completed_chunks: reuse_len / chunk_size,
                         interior_ckpt_pos,
                         share_ckpt_pos: None,
@@ -2903,7 +2976,13 @@ fn qwen4_scheduler_with_cache(
         if !force_long {
             let mut folded_batch = Vec::new();
             while let Some(idx) = pending.iter().position(|p| {
-                can_fold_prefill_delta(p.prompt.len(), p.cursor, p.has_yielded, p.next_ckpt_pos())
+                !p.tail_only_prefill
+                    && can_fold_prefill_delta(
+                        p.prompt.len(),
+                        p.cursor,
+                        p.has_yielded,
+                        p.next_ckpt_pos(),
+                    )
                     && can_fold_short_within_budget(
                         folded_tokens,
                         p.prompt.len().saturating_sub(p.cursor),
@@ -3198,7 +3277,12 @@ fn qwen4_scheduler_with_cache(
             }
             let slice = &p.prompt[p.cursor..end];
             let was_monolithic = p.cursor == 0 && is_last;
-            match gpu.prefill_slot_chunk(p.slot, slice, is_last) {
+            let pf_res = if p.tail_only_prefill && p.cursor > 0 && slice.len() <= 2 && is_last {
+                gpu.prefill_slot_chunk_tail_only(p.slot, slice, true)
+            } else {
+                gpu.prefill_slot_chunk(p.slot, slice, is_last)
+            };
+            match pf_res {
                 Ok(tok) => {
                     p.cursor = end;
                     p.completed_chunks = p.cursor / chunk_size;
@@ -20297,6 +20381,111 @@ mod qwen4_668_tests {
         mgr.slot_live_split_1193_provenance_max_b[1] = Some(8192);
         assert_eq!(
             mgr.peek_best_zero_ulp_reuse_len(&seq_6160, 8192, None, |_| false),
+            0
+        );
+    }
+
+    #[test]
+    fn red_green_1207_tail_only_opt_in_guard() {
+        let mut mgr = Q4SlotCacheManager::new(2, 0, false, "int8");
+        assert!(!mgr.live_tail_only_prefill_1207);
+        for m in [4096u64, 8192, 18432] {
+            for k in [6144usize, 8192] {
+                for t in [1usize, 2] {
+                    // Default OFF: rejected unconditionally.
+                    assert!(!Q4SlotCacheManager::can_reuse_live_tail_only_1207(
+                        k + t,
+                        k,
+                        m,
+                        false,
+                        Some(m as usize),
+                        false,
+                    ));
+                    // Opt-in ON with matching pure-prefill provenance: authorized.
+                    assert!(Q4SlotCacheManager::can_reuse_live_tail_only_1207(
+                        k + t,
+                        k,
+                        m,
+                        false,
+                        Some(m as usize),
+                        true,
+                    ));
+                    // Unknown or mismatched provenance / decode-dirty: rejected.
+                    assert!(!Q4SlotCacheManager::can_reuse_live_tail_only_1207(
+                        k + t,
+                        k,
+                        m,
+                        false,
+                        None,
+                        true,
+                    ));
+                    assert!(!Q4SlotCacheManager::can_reuse_live_tail_only_1207(
+                        k + t,
+                        k,
+                        m,
+                        true,
+                        Some(m as usize),
+                        true,
+                    ));
+                    // Legacy #1193/#1032 remains false for t=1..2 even with matching provenance.
+                    assert!(!Q4SlotCacheManager::can_reuse_live_zero_ulp_1193(
+                        k + t,
+                        k,
+                        m,
+                        false,
+                        Some(m as usize),
+                    ));
+                }
+            }
+            // t=3 is outside tail-only 1..=2; non-2048-aligned K is rejected.
+            assert!(!Q4SlotCacheManager::can_reuse_live_tail_only_1207(
+                6147,
+                6144,
+                m,
+                false,
+                Some(m as usize),
+                true,
+            ));
+            assert!(!Q4SlotCacheManager::can_reuse_live_tail_only_1207(
+                6145,
+                6080,
+                m,
+                false,
+                Some(m as usize),
+                true,
+            ));
+        }
+        // M=2048 never carries pure-prefill provenance for tail-only reuse.
+        assert!(!Q4SlotCacheManager::can_reuse_live_tail_only_1207(
+            6145,
+            6144,
+            2048,
+            false,
+            Some(2048),
+            true,
+        ));
+        let seq: Vec<u32> = (0..6146).map(|i| 1000 + (i % 30_000) as u32).collect();
+        mgr.slots.release_cached(0, seq[..6144].to_vec());
+        mgr.slot_live_split_1193_provenance_max_b[0] = Some(8192);
+        assert_eq!(
+            mgr.peek_best_zero_ulp_reuse_len(&seq[..6145], 8192, None, |_| false),
+            0
+        );
+        assert_eq!(
+            mgr.peek_best_zero_ulp_reuse_len(&seq[..6146], 8192, None, |_| false),
+            0
+        );
+        mgr.live_tail_only_prefill_1207 = true;
+        assert_eq!(
+            mgr.peek_best_zero_ulp_reuse_len(&seq[..6145], 8192, None, |_| false),
+            6144
+        );
+        assert_eq!(
+            mgr.peek_best_zero_ulp_reuse_len(&seq[..6146], 8192, None, |_| false),
+            6144
+        );
+        assert_eq!(
+            mgr.peek_best_zero_ulp_reuse_len(&seq[..6146], 8192, None, |_| true),
             0
         );
     }

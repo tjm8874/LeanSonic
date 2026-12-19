@@ -1757,7 +1757,8 @@ impl Qwen4GpuEngine {
             compute_logits: &compute_logits,
             any_logits,
         };
-        let next_toks = self.forward_prefill_impl(&tokens_concat, rw.any_logits, Some(&rw), false)?;
+        let next_toks =
+            self.forward_prefill_impl(&tokens_concat, rw.any_logits, Some(&rw), false)?;
 
         // 5. Commit per-slot positions!
         for &(slot, toks, _) in wave {

@@ -4321,6 +4321,14 @@ pub const fn is_qwen4_live_tail_split_mismatch_1193_ir(prompt_len: u64, reuse_le
     (((2048u64) < (max_b)) && ((((match (max_b).checked_rem(2048u64) { Some(v) => v, None => 0u64 })) == (0u64)) && ({ let tr: u64 = (match (prompt_len).checked_rem(2048u64) { Some(v) => v, None => 0u64 }); (((1u64) <= (tr)) && (((tr) < (32u64)) && (((match (reuse_len).checked_rem(2048u64) { Some(v) => v, None => 0u64 })) != (0u64)))) })))
 }
 
+/// Authorizes opt-in live IdleCached tail-only prefill reuse (K % 2048 == 0, 1 <= t <= 2, M > 2048) bypassing forward_token (#1207).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn can_reuse_qwen4_live_tail_only_1207_ir(prompt_len: u64, reuse_len: u64, max_b: u64, is_exact_fp32: bool, has_decode_tokens: bool) -> bool {
+    (is_exact_fp32 && ((!(has_decode_tokens)) && (((2048u64) < (max_b)) && ((((match (max_b).checked_rem(2048u64) { Some(v) => v, None => 0u64 })) == (0u64)) && (((2048u64) <= (reuse_len)) && ((((match (reuse_len).checked_rem(2048u64) { Some(v) => v, None => 0u64 })) == (0u64)) && (((reuse_len) < (prompt_len)) && ({ let suffix: u64 = (prompt_len).saturating_sub(reuse_len); (((1u64) <= (suffix)) && ((suffix) <= (2u64))) }))))))))
+}
+
 /// SESpec #1198: true iff VisitProgram.visits is empty.
 #[inline]
 #[rustfmt::skip]
