@@ -296,6 +296,24 @@ impl MuseGlimmerDflash2Gpu {
         self.ctx_len = 0;
     }
 
+    pub fn ctx_len(&self) -> usize {
+        self.ctx_len
+    }
+
+    /// Advances logical context position without writing overwritten SWA ring slots (`#1235`).
+    pub fn advance_ctx_len(&mut self, n_tok: usize) {
+        self.ctx_len += n_tok;
+    }
+
+    /// Pure SSOT helper (`#1235`, `mg_df2_prefill_skip_preserves_last_write`): returns
+    /// `S = floor(max(prompt_len - DF2_SWA_RING, 0) / chunk_cap) * chunk_cap`.
+    pub fn prefill_skip_end(prompt_len: usize, chunk_cap: usize) -> usize {
+        if chunk_cap == 0 {
+            return 0;
+        }
+        (prompt_len.saturating_sub(DF2_SWA_RING) / chunk_cap) * chunk_cap
+    }
+
     /// Projects `n_tok` captured target tap vectors (`tap_f16[0..n_tok, 5*6656]`) through
     /// `fc + hidden_norm` and commits their K/V into all 5 assistant layers starting at `self.ctx_len`.
     #[allow(clippy::too_many_arguments)]
@@ -1008,6 +1026,65 @@ impl MuseGlimmerDflash2Gpu {
                 ),
                 "mg_df2_conv2_post_res",
             )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn df2_prefill_skip_preserves_every_last_ring_write_1235() {
+        let cbs: Vec<usize> = (64..=1024).step_by(64).collect();
+        let mut lens = vec![
+            1, 16, 165, 512, 1024, 2047, 2048, 2049, 2111, 2112, 2113, 3135, 3136, 3137, 16_384,
+            65_536, 131_072,
+        ];
+        for k in [1usize, 2, 3, 4, 8, 16] {
+            for cb in [64usize, 512, 1024] {
+                let base = k * cb;
+                lens.push(base.saturating_sub(1));
+                lens.push(base);
+                lens.push(base + 1);
+                let b2 = DF2_SWA_RING + base;
+                lens.push(b2.saturating_sub(1));
+                lens.push(b2);
+                lens.push(b2 + 1);
+            }
+        }
+        lens.sort_unstable();
+        lens.dedup();
+        assert_eq!(MuseGlimmerDflash2Gpu::prefill_skip_end(16_384, 1024), 13_312);
+        assert_eq!(MuseGlimmerDflash2Gpu::prefill_skip_end(65_536, 1024), 62_464);
+        assert_eq!(MuseGlimmerDflash2Gpu::prefill_skip_end(2112, 1024), 0);
+        assert_eq!(MuseGlimmerDflash2Gpu::prefill_skip_end(2113, 1024), 0);
+        assert_eq!(MuseGlimmerDflash2Gpu::prefill_skip_end(165, 1024), 0);
+        for &cb in &cbs {
+            for &len in &lens {
+                let skip = MuseGlimmerDflash2Gpu::prefill_skip_end(len, cb);
+                assert_eq!(skip % cb, 0);
+                assert!(skip <= len);
+                if len <= DF2_SWA_RING {
+                    assert_eq!(skip, 0);
+                }
+                let mut ref_last = [-1isize; DF2_SWA_RING];
+                let mut opt_last = [-1isize; DF2_SWA_RING];
+                let mut off = 0usize;
+                while off < len {
+                    let chunk = (len - off).min(cb);
+                    for p in off..off + chunk {
+                        ref_last[p % DF2_SWA_RING] = p as isize;
+                    }
+                    if !(skip > 0 && off + chunk <= skip) {
+                        for p in off..off + chunk {
+                            opt_last[p % DF2_SWA_RING] = p as isize;
+                        }
+                    }
+                    off += chunk;
+                }
+                assert_eq!(ref_last, opt_last, "mismatch for len={len} cb={cb} skip={skip}");
+            }
         }
     }
 }

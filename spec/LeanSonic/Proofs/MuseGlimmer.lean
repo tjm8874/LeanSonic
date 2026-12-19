@@ -162,6 +162,50 @@ theorem mg_df2_fc_nvfp4_dims :
     (mgDf2Layers * mgHiddenSize) / 2 = 16640 ∧
     (mgDf2Layers * mgHiddenSize) / mgNvfp4Group = 2080 := by intro _; decide
 
+/-- Number of leading prefill tokens whose DFlash-2 tap captures and KV ring writes are
+    guaranteed to be completely overwritten by subsequent prefill chunks before the first draft
+    (`Issue #1235`): `S = floor(max(L - R, 0) / Cb) * Cb` with `R = mgSwaRingCap = 2112`. -/
+def mgDf2PrefillSkipEnd (promptLen chunkCap : Nat) : Nat :=
+  ((promptLen - mgSwaRingCap) / chunkCap) * chunkCap
+
+theorem mg_df2_prefill_skip_short_zero (promptLen chunkCap : Nat)
+    (h : promptLen ≤ mgSwaRingCap) :
+    mgDf2PrefillSkipEnd promptLen chunkCap = 0 := by
+  unfold mgDf2PrefillSkipEnd
+  have hsub : promptLen - mgSwaRingCap = 0 := Nat.sub_eq_zero_of_le h
+  simp [hsub]
+
+theorem mg_df2_prefill_skip_le_tail_start (promptLen chunkCap : Nat)
+    (hcb : 0 < chunkCap)
+    (hL : mgSwaRingCap ≤ promptLen) :
+    mgDf2PrefillSkipEnd promptLen chunkCap ≤ promptLen - mgSwaRingCap := by
+  have _ := hcb
+  have _ := hL
+  unfold mgDf2PrefillSkipEnd
+  exact Nat.div_mul_le_self (promptLen - mgSwaRingCap) chunkCap
+
+/-- Every physical ring slot `r < mgSwaRingCap` written during `[0, promptLen)` has its final
+    write at some absolute position `p ∈ [mgDf2PrefillSkipEnd promptLen chunkCap, promptLen)`. -/
+theorem mg_df2_prefill_skip_preserves_last_write
+    (promptLen chunkCap p : Nat)
+    (hcb : 0 < chunkCap)
+    (hr : 0 < mgSwaRingCap)
+    (hp_lt : p < promptLen)
+    (hp_last : ∀ q, q < promptLen → q % mgSwaRingCap = p % mgSwaRingCap → q ≤ p) :
+    mgDf2PrefillSkipEnd promptLen chunkCap ≤ p := by
+  have _ := hp_lt
+  by_cases hL : mgSwaRingCap ≤ promptLen
+  · have hskip := mg_df2_prefill_skip_le_tail_start promptLen chunkCap hcb hL
+    exact Nat.le_of_not_lt fun hlt => by
+      have hp_lt_sub : p < promptLen - mgSwaRingCap := by omega
+      have hq_lt : p + mgSwaRingCap < promptLen := by omega
+      have hq_mod : (p + mgSwaRingCap) % mgSwaRingCap = p % mgSwaRingCap := by
+        simp [Nat.add_mod_right]
+      have hle := hp_last (p + mgSwaRingCap) hq_lt hq_mod
+      omega
+  · have hzero := mg_df2_prefill_skip_short_zero promptLen chunkCap (Nat.le_of_not_le hL)
+    omega
+
 -- ============================================================================
 -- 6. 32 GiB Blackwell VRAM Admission Bound (Full Resident NVFP4 Text)
 -- ============================================================================

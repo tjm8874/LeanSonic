@@ -1210,6 +1210,32 @@ impl MuseGlimmerGpuEngine {
         kv_slot: usize,
         batched_slots: bool,
     ) -> Result<(), String> {
+        self.record_forward_on_stream_ex2(
+            stream,
+            b,
+            pos_base,
+            tok_ids_ptr_opt,
+            run_lm_head,
+            advance_meta,
+            kv_slot,
+            batched_slots,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_forward_on_stream_ex2(
+        &self,
+        stream: CUstream,
+        b: usize,
+        pos_base: i32, // >= 0 for prefill/verify chunk, -1 for device step_meta[1]
+        tok_ids_ptr_opt: CUdeviceptr,
+        run_lm_head: bool,
+        advance_meta: i32,
+        kv_slot: usize,
+        batched_slots: bool,
+        capture_df2_taps: bool,
+    ) -> Result<(), String> {
         let b_u32 = b as u32;
         // 1. Embed + weightless RMSNorm
         {
@@ -2247,33 +2273,35 @@ impl MuseGlimmerGpuEngine {
             }
 
             // 2i. DFlash-2 tap capture on target layers [1, 13, 25, 37, 49]
-            if let Some(ref df2) = self.df2 {
-                if let Some(slot) = DF2_TARGET_LAYERS.iter().position(|&tl| tl == l) {
-                    let mut hp = self.h_buf.ptr;
-                    let mut tp = df2.tap_f16.ptr;
-                    let mut sl = slot as i32;
-                    let mut params: [*mut c_void; 3] = [
-                        (&mut hp as *mut CUdeviceptr).cast(),
-                        (&mut tp as *mut CUdeviceptr).cast(),
-                        (&mut sl as *mut i32).cast(),
-                    ];
-                    unsafe {
-                        check_cu(
-                            (self.ctx.api.cuLaunchKernel)(
-                                df2.fns.tap_capture_f16,
-                                (MG_D as u32).div_ceil(256),
-                                b_u32,
-                                1,
-                                256,
-                                1,
-                                1,
-                                0,
-                                stream,
-                                params.as_mut_ptr(),
-                                core::ptr::null_mut(),
-                            ),
-                            "mg_df2_tap_capture_f16",
-                        )?;
+            if capture_df2_taps {
+                if let Some(ref df2) = self.df2 {
+                    if let Some(slot) = DF2_TARGET_LAYERS.iter().position(|&tl| tl == l) {
+                        let mut hp = self.h_buf.ptr;
+                        let mut tp = df2.tap_f16.ptr;
+                        let mut sl = slot as i32;
+                        let mut params: [*mut c_void; 3] = [
+                            (&mut hp as *mut CUdeviceptr).cast(),
+                            (&mut tp as *mut CUdeviceptr).cast(),
+                            (&mut sl as *mut i32).cast(),
+                        ];
+                        unsafe {
+                            check_cu(
+                                (self.ctx.api.cuLaunchKernel)(
+                                    df2.fns.tap_capture_f16,
+                                    (MG_D as u32).div_ceil(256),
+                                    b_u32,
+                                    1,
+                                    256,
+                                    1,
+                                    1,
+                                    0,
+                                    stream,
+                                    params.as_mut_ptr(),
+                                    core::ptr::null_mut(),
+                                ),
+                                "mg_df2_tap_capture_f16",
+                            )?;
+                        }
                     }
                 }
             }
@@ -2504,16 +2532,32 @@ impl MuseGlimmerGpuEngine {
                 self.max_ctx
             ));
         }
+        // Issue #1235: when prefilling slot 0 from clean pos 0 with DFlash-2 ctx_len == 0,
+        // leading chunks ending at <= S = floor(max(L - 2112, 0) / chunk_cap) * chunk_cap are
+        // strictly overwritten in all 2,112 ring slots before the first draft.
+        let skip_df2_end = if slot == 0
+            && cur_pos == 0
+            && self.df2.as_ref().is_some_and(|d| d.ctx_len() == 0)
+            && std::env::var("LEANSONIC_MG_DF2_SKIP_PREFILL_TAPS")
+                .ok()
+                .as_deref()
+                != Some("0")
+        {
+            MuseGlimmerDflash2Gpu::prefill_skip_end(tokens.len(), self.chunk_cap)
+        } else {
+            0
+        };
         let mut off = 0usize;
         while off < tokens.len() {
             let chunk = (tokens.len() - off).min(self.chunk_cap);
             let is_last = off + chunk == tokens.len();
+            let skip_df2_chunk = skip_df2_end > 0 && (off + chunk) <= skip_df2_end;
             let ids_i32: Vec<i32> = tokens[off..off + chunk].iter().map(|&t| t as i32).collect();
             let bytes = unsafe {
                 core::slice::from_raw_parts(ids_i32.as_ptr().cast::<u8>(), ids_i32.len() * 4)
             };
             self.tok_ids_buf.copy_from_host_bytes_fenced(bytes)?;
-            self.record_forward_on_stream_ex(
+            self.record_forward_on_stream_ex2(
                 self.ctx.compute_stream,
                 chunk,
                 cur_pos as i32,
@@ -2522,15 +2566,21 @@ impl MuseGlimmerGpuEngine {
                 0,
                 slot,
                 false,
+                !skip_df2_chunk,
             )?;
             if slot == 0 {
                 if let Some(mut df2) = self.df2.take() {
-                    let res = df2.commit_context_taps(
-                        &self.ctx,
-                        self.ctx.compute_stream,
-                        chunk,
-                        |s, w, x, y, m, k, bb| self.launch_nvfp4_gemv(s, w, x, y, m, k, bb),
-                    );
+                    let res = if skip_df2_chunk {
+                        df2.advance_ctx_len(chunk);
+                        Ok(())
+                    } else {
+                        df2.commit_context_taps(
+                            &self.ctx,
+                            self.ctx.compute_stream,
+                            chunk,
+                            |s, w, x, y, m, k, bb| self.launch_nvfp4_gemv(s, w, x, y, m, k, bb),
+                        )
+                    };
                     self.df2 = Some(df2);
                     res?;
                 }
