@@ -9,6 +9,7 @@ mod eval_kld;
 mod eval_memt;
 mod multiseq;
 mod serve_batch;
+mod serve_muse_glimmer;
 mod serve_qwen4;
 
 use std::env;
@@ -30,6 +31,7 @@ use leansonic_core::generated_spec::{
     SPILLED_LATE_WAIT_OVERLAP_OPS, SPILLED_PING_PONG_BUFFERS, SWA_RING_CAPACITY_TOKENS,
 };
 use leansonic_core::inkling2_gpu::Inkling2GpuEngine;
+use leansonic_core::muse_glimmer_gpu::{is_muse_glimmer_dir, MuseGlimmerGpuEngine};
 use leansonic_core::qwen38_dmtp::{
     dmtp_spec_decode_tokens as q38_dmtp_spec_decode_tokens,
     dmtp_spec_decode_tokens_cancellable as q38_dmtp_spec_decode_tokens_cancellable,
@@ -568,6 +570,116 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                 "weights directory not found: {} (download weights first; e.g. `hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir ./weights/Qwen4-35B-A3B-NVFP4`)",
                 dir.display()
             ));
+        }
+        if is_muse_glimmer_dir(dir) {
+            let tok_path = dir.join("tokenizer.json");
+            let tok = QwenBpeTokenizer::load_from_file(&tok_path)
+                .map_err(|e| format!("load tokenizer.json from {}: {e}", tok_path.display()))?;
+            let turns = vec![("user".to_string(), prompt_text.clone())];
+            let prompt_ids =
+                serve_muse_glimmer::encode_muse_glimmer_chat_prompt(&tok, &turns, &[], &effort);
+            let max_ctx = env::var("LEANSONIC_CTX")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(8192)
+                .max(prompt_ids.len() + max_tokens + 64);
+            let mut gpu = MuseGlimmerGpuEngine::load_from_dir(dir, max_ctx)?;
+            let want_df2 = spec_auto || spec_opt != Some(0);
+            let has_df2 = if want_df2 {
+                gpu.load_dflash2_from_dir(dir)?
+            } else {
+                false
+            };
+            let t_pf = Instant::now();
+            let first_tok = gpu.prefill_tokens(&prompt_ids)?;
+            let prefill_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
+            let t_dec = Instant::now();
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let mut dec = serve_muse_glimmer::MgChannelDecoder::new();
+            let mut in_think_hdr = false;
+            let mut printed_visible = false;
+            let (emitted, hit_stop, acc_drafts, cycles) = gpu.decode_streaming(
+                first_tok,
+                max_tokens,
+                has_df2,
+                &serve_muse_glimmer::MG_STOP_TOKENS,
+                &cancel,
+                |tok_id| {
+                    dec.push_token(&tok, tok_id, |ev| {
+                        if !emit_json {
+                            match ev {
+                                leansonic_core::serving::StreamDelta::Reasoning(s) => {
+                                    if show_thinking {
+                                        if !in_think_hdr {
+                                            println!("<think>");
+                                            in_think_hdr = true;
+                                        }
+                                        print!("{s}");
+                                        let _ = io::stdout().flush();
+                                    }
+                                }
+                                leansonic_core::serving::StreamDelta::Visible(s) => {
+                                    if in_think_hdr {
+                                        print!("\n</think>\n\n");
+                                        in_think_hdr = false;
+                                    }
+                                    printed_visible = true;
+                                    print!("{s}");
+                                    let _ = io::stdout().flush();
+                                }
+                                leansonic_core::serving::StreamDelta::Keepalive => {}
+                            }
+                        }
+                    });
+                },
+            )?;
+            dec.finish(|ev| {
+                if !emit_json {
+                    if let leansonic_core::serving::StreamDelta::Visible(s) = ev {
+                        if in_think_hdr {
+                            print!("\n</think>\n\n");
+                            in_think_hdr = false;
+                        }
+                        printed_visible = true;
+                        print!("{s}");
+                        let _ = io::stdout().flush();
+                    }
+                }
+            });
+            let dec_s = t_dec.elapsed().as_secs_f64();
+            let dec_tps = if dec_s > 0.0 {
+                emitted as f64 / dec_s
+            } else {
+                0.0
+            };
+            if emit_json {
+                let finish = if hit_stop { "stop" } else { "length" };
+                println!(
+                    "{{\"model\":\"muse-glimmer-1.5-30b-nvfp4\",\"prompt_tokens\":{},\"completion_tokens\":{},\"prefill_ms\":{:.2},\"decode_tok_s\":{:.1},\"finish_reason\":\"{}\",\"reasoning_content\":{},\"content\":{}}}",
+                    prompt_ids.len(),
+                    emitted,
+                    prefill_ms,
+                    dec_tps,
+                    finish,
+                    json_escape(&dec.reasoning),
+                    json_escape(&dec.visible),
+                );
+            } else {
+                if printed_visible || in_think_hdr {
+                    println!();
+                }
+                let mode_tag = if has_df2 {
+                    format!("DFlash-2 (cycles={cycles}, acc_drafts={acc_drafts})")
+                } else {
+                    "Solo".to_string()
+                };
+                eprintln!(
+                    "[muse-glimmer -p] {mode_tag} prompt={} gen={} prefill={prefill_ms:.1}ms decode={dec_tps:.1} tok/s",
+                    prompt_ids.len(),
+                    emitted
+                );
+            }
+            return Ok(());
         }
         if is_qwen4_35b_dir(dir) {
             let tok_path = if dir.join("tokenizer.json").exists() {
@@ -1452,7 +1564,8 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     let dir_path = Path::new(&dir);
     let is_qwen = is_qwen38_weights_dir(dir_path, "");
     let is_qwen4 = is_qwen4_35b_dir(dir_path);
-    if spec_auto && !is_qwen && !is_qwen4 {
+    let is_muse_glimmer = is_muse_glimmer_dir(dir_path);
+    if spec_auto && !is_qwen && !is_qwen4 && !is_muse_glimmer {
         return Err("--spec auto is Qwen3.8/Qwen4-only (use --spec <K> for Inkling)".to_string());
     }
     let tspec = tokens_spec.ok_or("missing --tokens <csv|@file|synth:N|chat:@file.txt>")?;
@@ -1497,6 +1610,120 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(8192)
         .max(prompt_ids.len() + n_gen + 64);
+
+    if is_muse_glimmer {
+        let mut gpu = MuseGlimmerGpuEngine::load_from_dir(dir_path, max_ctx)?;
+        if !use_graph {
+            gpu.set_use_graph(false);
+        }
+        let mg_conc: usize = env::var("LEANSONIC_MG_CONCURRENCY")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1)
+            .clamp(1, 16);
+        if mg_conc > 1 {
+            gpu.init_slots(mg_conc)?;
+            for r in 0..repeat {
+                for s in 0..mg_conc {
+                    gpu.reset_slot(s);
+                }
+                let t0 = Instant::now();
+                let mut cur_toks = Vec::with_capacity(mg_conc);
+                for s in 0..mg_conc {
+                    cur_toks.push(gpu.prefill_slot(s, &prompt_ids)?);
+                }
+                let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let slots: Vec<usize> = (0..mg_conc).collect();
+                let mut per_slot: Vec<Vec<u32>> = cur_toks.iter().map(|&t| vec![t]).collect();
+                let t1 = Instant::now();
+                for _ in 1..n_gen {
+                    let next = gpu.decode_batch_slots(&slots, &cur_toks)?;
+                    for (i, &tok) in next.iter().enumerate() {
+                        per_slot[i].push(tok);
+                    }
+                    cur_toks = next;
+                }
+                let decode_s = t1.elapsed().as_secs_f64();
+                let total_toks = mg_conc * n_gen.saturating_sub(1);
+                let agg_tps = if decode_s > 0.0 {
+                    total_toks as f64 / decode_s
+                } else {
+                    0.0
+                };
+                let all_equal = per_slot.windows(2).all(|w| w[0] == w[1]);
+                println!(
+                    "[muse-glimmer C={mg_conc}] rep={}/{} prefill_all={:.2}ms decode_agg={:.1} tok/s ({:.1} tok/s/user, {:.2} ms/step, {} toks in {:.3}s, slot_parity={})",
+                    r + 1,
+                    repeat,
+                    prefill_ms,
+                    agg_tps,
+                    agg_tps / (mg_conc as f64),
+                    (decode_s * 1000.0) / (n_gen.saturating_sub(1).max(1) as f64),
+                    total_toks,
+                    decode_s,
+                    all_equal
+                );
+                if r + 1 == repeat {
+                    println!("slot0_ids={:?}", per_slot[0]);
+                }
+            }
+            return Ok(());
+        }
+        let use_df2 = if spec_opt.unwrap_or(0) > 0 || spec_auto {
+            gpu.load_dflash2_from_dir(dir_path)?
+        } else {
+            false
+        };
+        let mut last_out = Vec::new();
+        for r in 0..repeat {
+            gpu.reset();
+            let t0 = Instant::now();
+            let first = gpu.prefill_tokens(&prompt_ids)?;
+            let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let t1 = Instant::now();
+            let (gen, acc, cyc) = if use_df2 {
+                gpu.decode_dflash2_n(first, n_gen)?
+            } else {
+                (gpu.decode_greedy_n(first, n_gen)?, 0, 0)
+            };
+            let decode_s = t1.elapsed().as_secs_f64();
+            let decode_toks = gen.len().saturating_sub(1);
+            let decode_tps = if decode_s > 0.0 && decode_toks > 0 {
+                decode_toks as f64 / decode_s
+            } else {
+                0.0
+            };
+            if use_df2 && cyc > 0 {
+                println!(
+                    "[muse-glimmer+df2] rep={}/{} prefill={:.2}ms ({:.1} tok/s) decode={:.1} tok/s ({} toks in {:.3}s, cycles={}, avg_step={:.2} tok/cyc, acc_drafts={})",
+                    r + 1,
+                    repeat,
+                    prefill_ms,
+                    (prompt_ids.len() as f64) / (prefill_ms / 1000.0),
+                    decode_tps,
+                    decode_toks,
+                    decode_s,
+                    cyc,
+                    (decode_toks as f64) / (cyc as f64),
+                    acc,
+                );
+            } else {
+                println!(
+                    "[muse-glimmer] rep={}/{} prefill={:.2}ms ({:.1} tok/s) decode={:.1} tok/s ({} toks in {:.3}s)",
+                    r + 1,
+                    repeat,
+                    prefill_ms,
+                    (prompt_ids.len() as f64) / (prefill_ms / 1000.0),
+                    decode_tps,
+                    decode_toks,
+                    decode_s,
+                );
+            }
+            last_out = gen;
+        }
+        println!("generated_ids={:?}", last_out);
+        return Ok(());
+    }
 
     if is_qwen4 {
         let mut gpu = Qwen4GpuEngine::load_from_dir(dir_path, max_ctx)?;
@@ -3282,6 +3509,43 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                 "weights directory not found: {} (download weights first; e.g. `hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir ./weights/Qwen4-35B-A3B-NVFP4`)",
                 dir.display()
             ));
+        }
+        if is_muse_glimmer_dir(dir) {
+            let tok_path = dir.join("tokenizer.json");
+            let tok = QwenBpeTokenizer::load_from_file(&tok_path)
+                .map_err(|e| format!("load tokenizer.json from {}: {e}", tok_path.display()))?;
+            let max_ctx = env::var("LEANSONIC_CTX")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(16384);
+            let mut gpu = MuseGlimmerGpuEngine::load_from_dir(dir, max_ctx)?;
+            let seqs: usize = env::var("LEANSONIC_SEQS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(1)
+                .clamp(1, 16);
+            if seqs > 1 {
+                gpu.init_slots(seqs)?;
+            }
+            let want_df2 = spec_auto || spec_opt != Some(0);
+            let has_df2 = if want_df2 {
+                gpu.load_dflash2_from_dir(dir)?
+            } else {
+                false
+            };
+            let backend: Arc<dyn ServingBackend> = Arc::new(
+                serve_muse_glimmer::MuseGlimmerServingBackend::new(gpu, tok, effort, has_df2),
+            );
+            let salt_cap = max_ctx.saturating_mul(16);
+            return leansonic_core::serving::serve_openai_http_with_backend_and_admission(
+                &host,
+                port,
+                "muse-glimmer-1.5-30b-nvfp4",
+                backend,
+                admission_policy,
+                salt_cap,
+            )
+            .map_err(|e| format!("server I/O error: {e}"));
         }
         if is_qwen4_35b_dir(dir) {
             let tok_path = if dir.join("tokenizer.json").exists() {

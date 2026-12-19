@@ -1618,3 +1618,16 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   cluster kernel (`q4_pf_qsa_select_top512_cluster_{8,4,2}` with ascending `blk_idx` tie-breaking),
   `CrossSkuPortability.lean` proofs (`select_qsa_cluster_width_1209_ir`), and `cuda_ffi.rs` launch
   wrappers were authored completely from scratch for LeanSonic; zero external code was copied.
+
+## Muse-Glimmer-1.5-30B-NVFP4 & DFlash-2 Native Blackwell Support
+
+- **Clean-room specification & oracle reference:** *Muse-Glimmer-1.5*
+  (`meta-models/Muse-Glimmer-1.5-30B-NVFP4` & `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`)
+  and *muse-inference* (`meta-models/muse-inference`, `Apache-2.0 License`, used strictly as an
+  isolated black-box Gate 3 greedy-token oracle and rival performance benchmark) together with
+  public Hugging Face `transformers` (`Apache-2.0 License`) model architecture metadata.
+  LeanSonic's Lean 4 formal proofs (`spec/LeanSonic/Proofs/MuseGlimmer.lean`), Blackwell
+  `sm_120a` native `mxf4nvf4.m16n8k64` 2-stage `cp.async.cg` CUDA kernels
+  (`kernels/muse_glimmer_sm120.cu`, `kernels/muse_glimmer_dflash2_sm120.cu`), and Rust GPU engine
+  (`crates/leansonic-core/src/muse_glimmer_gpu/`) were authored completely from scratch under
+  LeanSonic's MIT license; zero external code was copied.

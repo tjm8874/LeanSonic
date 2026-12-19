@@ -41,6 +41,7 @@ pub mod inkling_q8_scales;
 pub mod inkling_scales;
 mod json_string;
 pub mod kernels;
+pub mod muse_glimmer_gpu;
 pub mod non_interference;
 pub mod nvme_prefix_cache;
 pub mod nvtx;

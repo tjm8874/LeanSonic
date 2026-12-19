@@ -1,0 +1,1013 @@
+//! `Muse-Glimmer-1.5-30B-NVFP4-assistant` DFlash-2 Drafter (`W4A16_NVFP4`, 5L, `block_size = 16`).
+
+use core::ffi::c_void;
+use std::ffi::CString;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use crate::cuda_ffi::{
+    check_cu, compile_cuda_to_ptx_nvrtc, CUdeviceptr, CUfunction, CUmodule, CUstream,
+    CudaContextHandle, DeviceBuf,
+};
+use crate::safetensors::ShardedSafeTensors;
+
+use super::{Nvfp4WeightGpu, MG_D, MG_INTER, MG_VOCAB};
+
+const CUDA_DF2_SRC: &str = include_str!("../../../../kernels/muse_glimmer_dflash2_sm120.cu");
+
+pub const DF2_LAYERS: usize = 5;
+pub const DF2_HEADS: usize = 32;
+pub const DF2_KV_HEADS: usize = 8;
+pub const DF2_HEAD_DIM: usize = 128;
+pub const DF2_Q_DIM: usize = DF2_HEADS * DF2_HEAD_DIM; // 4096
+pub const DF2_KV_DIM: usize = DF2_KV_HEADS * DF2_HEAD_DIM; // 1024
+pub const DF2_BLOCK: usize = 16;
+pub const DF2_N_DRAFT: usize = 15;
+pub const DF2_MASK_TOK: u32 = 201_818;
+pub const DF2_SWA_RING: usize = 2112;
+pub const DF2_DYN_DIM: usize = 1664;
+pub const DF2_RANK: usize = 256;
+pub const DF2_CHUNKS: usize = 40;
+pub const DF2_TARGET_LAYERS: [usize; DF2_LAYERS] = [1, 13, 25, 37, 49];
+
+/// Finds the sibling `*-assistant` directory for a Muse-Glimmer 1.5 model directory.
+pub fn find_muse_glimmer_assistant_dir(target_dir: &Path) -> Option<PathBuf> {
+    if let Ok(env_dir) = std::env::var("LEANSONIC_DFLASH2_DIR") {
+        let p = PathBuf::from(env_dir);
+        if p.join("model.safetensors").exists() {
+            return Some(p);
+        }
+    }
+    let name = target_dir.file_name()?.to_str()?;
+    let sib = target_dir.with_file_name(format!("{name}-assistant"));
+    if sib.join("model.safetensors").exists() {
+        return Some(sib);
+    }
+    None
+}
+
+struct Df2LayerWeightsGpu {
+    input_ln: DeviceBuf,
+    post_attn_ln: DeviceBuf,
+    attn_conv_base: DeviceBuf, // BF16 [2, 2, 6656]
+    attn_conv_proj: DeviceBuf, // BF16 [1664, 6656]
+    mlp_conv_base: DeviceBuf,  // BF16 [2, 2, 6656]
+    mlp_conv_proj: DeviceBuf,  // BF16 [1664, 6656]
+    q_norm: DeviceBuf,         // BF16 [128]
+    k_norm: DeviceBuf,         // BF16 [128]
+    q_proj: Nvfp4WeightGpu,
+    k_proj: Nvfp4WeightGpu,
+    v_proj: Nvfp4WeightGpu,
+    o_proj: Nvfp4WeightGpu,
+    mlp_gate: Nvfp4WeightGpu,
+    mlp_up: Nvfp4WeightGpu,
+    mlp_down: Nvfp4WeightGpu,
+}
+
+impl Df2LayerWeightsGpu {
+    fn load(
+        ctx: &Arc<CudaContextHandle>,
+        st: &ShardedSafeTensors,
+        l: usize,
+    ) -> Result<Self, String> {
+        let p = format!("layers.{l}");
+        let load_bf16 = |name: &str| -> Result<DeviceBuf, String> {
+            let tv = st
+                .get(name)
+                .ok_or_else(|| format!("missing assistant tensor {name}"))?;
+            DeviceBuf::from_host_bytes(ctx, tv.data)
+        };
+        Ok(Self {
+            input_ln: load_bf16(&format!("{p}.input_layernorm.weight"))?,
+            post_attn_ln: load_bf16(&format!("{p}.post_attention_layernorm.weight"))?,
+            attn_conv_base: load_bf16(&format!("{p}.attention_conv.base_kernel"))?,
+            attn_conv_proj: load_bf16(&format!("{p}.attention_conv.kernel_projection.weight"))?,
+            mlp_conv_base: load_bf16(&format!("{p}.mlp_conv.base_kernel"))?,
+            mlp_conv_proj: load_bf16(&format!("{p}.mlp_conv.kernel_projection.weight"))?,
+            q_norm: load_bf16(&format!("{p}.self_attn.q_norm.weight"))?,
+            k_norm: load_bf16(&format!("{p}.self_attn.k_norm.weight"))?,
+            q_proj: Nvfp4WeightGpu::load(ctx, st, &format!("{p}.self_attn.q_proj"))?,
+            k_proj: Nvfp4WeightGpu::load(ctx, st, &format!("{p}.self_attn.k_proj"))?,
+            v_proj: Nvfp4WeightGpu::load(ctx, st, &format!("{p}.self_attn.v_proj"))?,
+            o_proj: Nvfp4WeightGpu::load(ctx, st, &format!("{p}.self_attn.o_proj"))?,
+            mlp_gate: Nvfp4WeightGpu::load(ctx, st, &format!("{p}.mlp.gate_proj"))?,
+            mlp_up: Nvfp4WeightGpu::load(ctx, st, &format!("{p}.mlp.up_proj"))?,
+            mlp_down: Nvfp4WeightGpu::load(ctx, st, &format!("{p}.mlp.down_proj"))?,
+        })
+    }
+}
+
+pub(super) struct Df2KernelFns {
+    _module: CUmodule,
+    pub tap_capture_f16: CUfunction,
+    pub block_embed_raw: CUfunction,
+    pub rmsnorm: CUfunction,
+    pub bf16_gemm_b4: CUfunction,
+    pub conv2_pre_f16: CUfunction,
+    pub conv2_post_res: CUfunction,
+    pub ctx_kv_commit: CUfunction,
+    pub block_qk_prep: CUfunction,
+    pub bidir_attn_f16: CUfunction,
+    pub top16_part: CUfunction,
+    pub top16_merge: CUfunction,
+    pub select: CUfunction,
+    pub argmax_batch: CUfunction,
+}
+
+impl Df2KernelFns {
+    fn compile(ctx: &Arc<CudaContextHandle>) -> Result<Self, String> {
+        let img = compile_cuda_to_ptx_nvrtc(CUDA_DF2_SRC, "compute_120")?;
+        let mut module: CUmodule = core::ptr::null_mut();
+        unsafe {
+            check_cu(
+                (ctx.api.cuModuleLoadData)(&mut module, img.as_ptr().cast()),
+                "cuModuleLoadData(muse_glimmer_dflash2_sm120)",
+            )?;
+        }
+        let get_fn = |name: &str| -> Result<CUfunction, String> {
+            let c = CString::new(name).unwrap();
+            let mut f: CUfunction = core::ptr::null_mut();
+            unsafe {
+                check_cu(
+                    (ctx.api.cuModuleGetFunction)(&mut f, module, c.as_ptr()),
+                    name,
+                )?;
+            }
+            Ok(f)
+        };
+        Ok(Self {
+            _module: module,
+            tap_capture_f16: get_fn("mg_df2_tap_capture_f16")?,
+            block_embed_raw: get_fn("mg_df2_block_embed_raw_nvfp4")?,
+            rmsnorm: get_fn("mg_df2_rmsnorm")?,
+            bf16_gemm_b4: get_fn("mg_df2_bf16_gemm_b4")?,
+            conv2_pre_f16: get_fn("mg_df2_conv2_pre_f16")?,
+            conv2_post_res: get_fn("mg_df2_conv2_post_res")?,
+            ctx_kv_commit: get_fn("mg_df2_ctx_kv_commit")?,
+            block_qk_prep: get_fn("mg_df2_block_qk_prep")?,
+            bidir_attn_f16: get_fn("mg_df2_bidir_attn_f16")?,
+            top16_part: get_fn("mg_df2_top16_part")?,
+            top16_merge: get_fn("mg_df2_top16_merge")?,
+            select: get_fn("mg_df2_select")?,
+            argmax_batch: get_fn("mg_df2_argmax_batch")?,
+        })
+    }
+}
+
+pub(super) struct MuseGlimmerDflash2Gpu {
+    pub fns: Df2KernelFns,
+    fc: Nvfp4WeightGpu,
+    hidden_norm: DeviceBuf,
+    norm: DeviceBuf,
+    hidden_proj: DeviceBuf,   // BF16 [256, 6656]
+    pred_codebook: DeviceBuf, // BF16 [202048, 256]
+    succ_codebook: DeviceBuf, // BF16 [202048, 256]
+    layers: Vec<Df2LayerWeightsGpu>,
+    // 5-layer SWA KV cache [5, 2112, 8, 128] BF16
+    kv_k: Vec<DeviceBuf>,
+    kv_v: Vec<DeviceBuf>,
+    // Scratch buffers
+    pub tap_f16: DeviceBuf,        // [MG_MAX_CHUNK, 5 * 6656] FP16
+    ctx_f32: DeviceBuf,            // [MG_MAX_CHUNK, 6656] F32
+    ctx_f16: DeviceBuf,            // [MG_MAX_CHUNK, 6656] FP16
+    ctx_k_tmp: DeviceBuf,          // [MG_MAX_CHUNK, 1024] F32
+    ctx_v_tmp: DeviceBuf,          // [MG_MAX_CHUNK, 1024] F32
+    df_h: DeviceBuf,               // [16, 6656] F32
+    df_z: DeviceBuf,               // [16, 6656] F32
+    df_a_f16: DeviceBuf,           // [16, 6656] FP16
+    df_dyn: DeviceBuf,             // [16, 1664] F32
+    df_q: DeviceBuf,               // [16, 4096] F32
+    df_k: DeviceBuf,               // [16, 1024] F32
+    df_v: DeviceBuf,               // [16, 1024] F32
+    df_attn_f16: DeviceBuf,        // [16, 4096] FP16
+    df_branch: DeviceBuf,          // [16, 6656] F32
+    df_mlp_mid_f16: DeviceBuf,     // [16, 19968] FP16
+    df_g: DeviceBuf,               // [15, 256] F32
+    pub verify_logits: DeviceBuf, // [16, 202048] F32 (shared for draft 15-row logits & target 16-row verify)
+    top16_part_buf: DeviceBuf,    // [15, 40, 32] F32
+    cand_buf: DeviceBuf,          // [15, 32] I32
+    pub draft_ids_buf: DeviceBuf, // [16] I32
+    pub target_ids_buf: DeviceBuf, // [16] I32
+    pub ctx_len: usize,
+}
+
+impl MuseGlimmerDflash2Gpu {
+    pub fn load(
+        ctx: &Arc<CudaContextHandle>,
+        dir: &Path,
+        chunk_cap: usize,
+    ) -> Result<Self, String> {
+        let t0 = Instant::now();
+        let fns = Df2KernelFns::compile(ctx)?;
+        let st = ShardedSafeTensors::open_dir(dir)
+            .map_err(|e| format!("open assistant safetensors: {e}"))?;
+        let load_bf16 = |name: &str| -> Result<DeviceBuf, String> {
+            let tv = st
+                .get(name)
+                .ok_or_else(|| format!("missing assistant tensor {name}"))?;
+            DeviceBuf::from_host_bytes(ctx, tv.data)
+        };
+        let fc = Nvfp4WeightGpu::load(ctx, &st, "fc")?;
+        let hidden_norm = load_bf16("hidden_norm.weight")?;
+        let norm = load_bf16("norm.weight")?;
+        let hidden_proj = load_bf16("candidate_selector.hidden_projection.weight")?;
+        let pred_codebook = load_bf16("candidate_selector.predecessor_codebook")?;
+        let succ_codebook = load_bf16("candidate_selector.successor_codebook")?;
+
+        let mut layers = Vec::with_capacity(DF2_LAYERS);
+        for l in 0..DF2_LAYERS {
+            layers.push(Df2LayerWeightsGpu::load(ctx, &st, l)?);
+        }
+
+        let kv_bytes = DF2_SWA_RING * DF2_KV_DIM * 2;
+        let mut kv_k = Vec::with_capacity(DF2_LAYERS);
+        let mut kv_v = Vec::with_capacity(DF2_LAYERS);
+        for _ in 0..DF2_LAYERS {
+            kv_k.push(DeviceBuf::alloc_zeroed(ctx, kv_bytes)?);
+            kv_v.push(DeviceBuf::alloc_zeroed(ctx, kv_bytes)?);
+        }
+
+        let tap_f16 = DeviceBuf::alloc_zeroed(ctx, chunk_cap * DF2_LAYERS * MG_D * 2)?;
+        let ctx_f32 = DeviceBuf::alloc_zeroed(ctx, chunk_cap * MG_D * 4)?;
+        let ctx_f16 = DeviceBuf::alloc_zeroed(ctx, chunk_cap * MG_D * 2)?;
+        let ctx_k_tmp = DeviceBuf::alloc_zeroed(ctx, chunk_cap * DF2_KV_DIM * 4)?;
+        let ctx_v_tmp = DeviceBuf::alloc_zeroed(ctx, chunk_cap * DF2_KV_DIM * 4)?;
+        let df_h = DeviceBuf::alloc_zeroed(ctx, DF2_BLOCK * MG_D * 4)?;
+        let df_z = DeviceBuf::alloc_zeroed(ctx, DF2_BLOCK * MG_D * 4)?;
+        let df_a_f16 = DeviceBuf::alloc_zeroed(ctx, DF2_BLOCK * MG_D * 2)?;
+        let df_dyn = DeviceBuf::alloc_zeroed(ctx, DF2_BLOCK * DF2_DYN_DIM * 4)?;
+        let df_q = DeviceBuf::alloc_zeroed(ctx, DF2_BLOCK * DF2_Q_DIM * 4)?;
+        let df_k = DeviceBuf::alloc_zeroed(ctx, DF2_BLOCK * DF2_KV_DIM * 4)?;
+        let df_v = DeviceBuf::alloc_zeroed(ctx, DF2_BLOCK * DF2_KV_DIM * 4)?;
+        let df_attn_f16 = DeviceBuf::alloc_zeroed(ctx, DF2_BLOCK * DF2_Q_DIM * 2)?;
+        let df_branch = DeviceBuf::alloc_zeroed(ctx, DF2_BLOCK * MG_D * 4)?;
+        let df_mlp_mid_f16 = DeviceBuf::alloc_zeroed(ctx, DF2_BLOCK * MG_INTER * 2)?;
+        let df_g = DeviceBuf::alloc_zeroed(ctx, DF2_N_DRAFT * DF2_RANK * 4)?;
+        let verify_logits = DeviceBuf::alloc_zeroed(ctx, DF2_BLOCK * MG_VOCAB * 4)?;
+        let top16_part_buf = DeviceBuf::alloc_zeroed(ctx, DF2_N_DRAFT * DF2_CHUNKS * 32 * 4)?;
+        let cand_buf = DeviceBuf::alloc_zeroed(ctx, DF2_N_DRAFT * 32 * 4)?;
+        let draft_ids_buf = DeviceBuf::alloc_zeroed(ctx, DF2_BLOCK * 4)?;
+        let target_ids_buf = DeviceBuf::alloc_zeroed(ctx, DF2_BLOCK * 4)?;
+
+        eprintln!(
+            "[muse-glimmer-df2] loaded 5L DFlash-2 assistant in {:.2}s (block=16, targets={:?})",
+            t0.elapsed().as_secs_f64(),
+            DF2_TARGET_LAYERS
+        );
+
+        Ok(Self {
+            fns,
+            fc,
+            hidden_norm,
+            norm,
+            hidden_proj,
+            pred_codebook,
+            succ_codebook,
+            layers,
+            kv_k,
+            kv_v,
+            tap_f16,
+            ctx_f32,
+            ctx_f16,
+            ctx_k_tmp,
+            ctx_v_tmp,
+            df_h,
+            df_z,
+            df_a_f16,
+            df_dyn,
+            df_q,
+            df_k,
+            df_v,
+            df_attn_f16,
+            df_branch,
+            df_mlp_mid_f16,
+            df_g,
+            verify_logits,
+            top16_part_buf,
+            cand_buf,
+            draft_ids_buf,
+            target_ids_buf,
+            ctx_len: 0,
+        })
+    }
+
+    pub fn reset(&mut self) {
+        self.ctx_len = 0;
+    }
+
+    /// Projects `n_tok` captured target tap vectors (`tap_f16[0..n_tok, 5*6656]`) through
+    /// `fc + hidden_norm` and commits their K/V into all 5 assistant layers starting at `self.ctx_len`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_context_taps<F>(
+        &mut self,
+        ctx: &Arc<CudaContextHandle>,
+        stream: CUstream,
+        n_tok: usize,
+        mut launch_nvfp4: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(
+            CUstream,
+            &Nvfp4WeightGpu,
+            CUdeviceptr,
+            CUdeviceptr,
+            i32,
+            i32,
+            u32,
+        ) -> Result<(), String>,
+    {
+        if n_tok == 0 {
+            return Ok(());
+        }
+        let b_u32 = n_tok as u32;
+        // 1. fc: [n_tok, 33280] FP16 -> ctx_f32 [n_tok, 6656] F32
+        launch_nvfp4(
+            stream,
+            &self.fc,
+            self.tap_f16.ptr,
+            self.ctx_f32.ptr,
+            MG_D as i32,
+            (DF2_LAYERS * MG_D) as i32,
+            b_u32,
+        )?;
+        // 2. hidden_norm -> ctx_f16 [n_tok, 6656] FP16
+        {
+            let mut xp = self.ctx_f32.ptr;
+            let mut wp = self.hidden_norm.ptr;
+            let mut yf32: CUdeviceptr = 0;
+            let mut yf16 = self.ctx_f16.ptr;
+            let mut params: [*mut c_void; 4] = [
+                (&mut xp as *mut CUdeviceptr).cast(),
+                (&mut wp as *mut CUdeviceptr).cast(),
+                (&mut yf32 as *mut CUdeviceptr).cast(),
+                (&mut yf16 as *mut CUdeviceptr).cast(),
+            ];
+            unsafe {
+                check_cu(
+                    (ctx.api.cuLaunchKernel)(
+                        self.fns.rmsnorm,
+                        1,
+                        b_u32,
+                        1,
+                        256,
+                        1,
+                        1,
+                        0,
+                        stream,
+                        params.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ),
+                    "mg_df2_rmsnorm(hidden_norm)",
+                )?;
+            }
+        }
+        // 3. For each of 5 assistant layers, project K/V and commit into SWA ring at `self.ctx_len`
+        let pos_base = self.ctx_len as i32;
+        for (l, lw) in self.layers.iter().enumerate() {
+            launch_nvfp4(
+                stream,
+                &lw.k_proj,
+                self.ctx_f16.ptr,
+                self.ctx_k_tmp.ptr,
+                DF2_KV_DIM as i32,
+                MG_D as i32,
+                b_u32,
+            )?;
+            launch_nvfp4(
+                stream,
+                &lw.v_proj,
+                self.ctx_f16.ptr,
+                self.ctx_v_tmp.ptr,
+                DF2_KV_DIM as i32,
+                MG_D as i32,
+                b_u32,
+            )?;
+            let mut kp = self.ctx_k_tmp.ptr;
+            let mut vp = self.ctx_v_tmp.ptr;
+            let mut knp = lw.k_norm.ptr;
+            let mut kcp = self.kv_k[l].ptr;
+            let mut vcp = self.kv_v[l].ptr;
+            let mut pb = pos_base;
+            let mut params: [*mut c_void; 6] = [
+                (&mut kp as *mut CUdeviceptr).cast(),
+                (&mut vp as *mut CUdeviceptr).cast(),
+                (&mut knp as *mut CUdeviceptr).cast(),
+                (&mut kcp as *mut CUdeviceptr).cast(),
+                (&mut vcp as *mut CUdeviceptr).cast(),
+                (&mut pb as *mut i32).cast(),
+            ];
+            unsafe {
+                check_cu(
+                    (ctx.api.cuLaunchKernel)(
+                        self.fns.ctx_kv_commit,
+                        DF2_KV_HEADS as u32,
+                        b_u32,
+                        1,
+                        64,
+                        1,
+                        1,
+                        0,
+                        stream,
+                        params.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ),
+                    "mg_df2_ctx_kv_commit",
+                )?;
+            }
+        }
+        self.ctx_len += n_tok;
+        Ok(())
+    }
+
+    /// Runs the 5-layer DFlash-2 draft block for `[anchor_tok, mask × 15]` and populates
+    /// `self.draft_ids_buf` with `[anchor_tok, draft_1, ..., draft_15]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_block<F1, F2>(
+        &self,
+        ctx: &Arc<CudaContextHandle>,
+        stream: CUstream,
+        anchor_tok: u32,
+        target_embed: &Nvfp4WeightGpu,
+        target_lm_head: &Nvfp4WeightGpu,
+        mut launch_nvfp4: F1,
+        mut launch_swiglu: F2,
+    ) -> Result<(), String>
+    where
+        F1: FnMut(
+            CUstream,
+            &Nvfp4WeightGpu,
+            CUdeviceptr,
+            CUdeviceptr,
+            i32,
+            i32,
+            u32,
+        ) -> Result<(), String>,
+        F2: FnMut(
+            CUstream,
+            &Nvfp4WeightGpu,
+            &Nvfp4WeightGpu,
+            CUdeviceptr,
+            CUdeviceptr,
+            i32,
+            i32,
+            u32,
+        ) -> Result<(), String>,
+    {
+        let b_u32 = DF2_BLOCK as u32;
+        // 1. Raw (un-normalized) target embedding for [anchor, mask x 15]
+        {
+            let mut wp = target_embed.weight.ptr;
+            let mut sp = target_embed.scale.ptr;
+            let mut sc2 = target_embed.scale2;
+            let mut anc = anchor_tok as i32;
+            let mut msk = DF2_MASK_TOK as i32;
+            let mut hp = self.df_h.ptr;
+            let mut params: [*mut c_void; 6] = [
+                (&mut wp as *mut CUdeviceptr).cast(),
+                (&mut sp as *mut CUdeviceptr).cast(),
+                (&mut sc2 as *mut f32).cast(),
+                (&mut anc as *mut i32).cast(),
+                (&mut msk as *mut i32).cast(),
+                (&mut hp as *mut CUdeviceptr).cast(),
+            ];
+            unsafe {
+                check_cu(
+                    (ctx.api.cuLaunchKernel)(
+                        self.fns.block_embed_raw,
+                        1,
+                        b_u32,
+                        1,
+                        256,
+                        1,
+                        1,
+                        0,
+                        stream,
+                        params.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ),
+                    "mg_df2_block_embed_raw_nvfp4",
+                )?;
+            }
+        }
+
+        let ctx_len_i32 = self.ctx_len as i32;
+        for (l, lw) in self.layers.iter().enumerate() {
+            // 2a. input_layernorm -> df_z (F32)
+            {
+                let mut xp = self.df_h.ptr;
+                let mut wp = lw.input_ln.ptr;
+                let mut yf32 = self.df_z.ptr;
+                let mut yf16: CUdeviceptr = 0;
+                let mut params: [*mut c_void; 4] = [
+                    (&mut xp as *mut CUdeviceptr).cast(),
+                    (&mut wp as *mut CUdeviceptr).cast(),
+                    (&mut yf32 as *mut CUdeviceptr).cast(),
+                    (&mut yf16 as *mut CUdeviceptr).cast(),
+                ];
+                unsafe {
+                    check_cu(
+                        (ctx.api.cuLaunchKernel)(
+                            self.fns.rmsnorm,
+                            1,
+                            b_u32,
+                            1,
+                            256,
+                            1,
+                            1,
+                            0,
+                            stream,
+                            params.as_mut_ptr(),
+                            core::ptr::null_mut(),
+                        ),
+                        "mg_df2_rmsnorm(input)",
+                    )?;
+                }
+            }
+            // 2b. attention_conv.kernel_projection: [16, 6656] -> df_dyn [16, 1664]
+            self.launch_bf16_gemm(
+                ctx,
+                stream,
+                lw.attn_conv_proj.ptr,
+                self.df_z.ptr,
+                self.df_dyn.ptr,
+                DF2_DYN_DIM as i32,
+                MG_D as i32,
+                DF2_BLOCK as i32,
+            )?;
+            // 2c. pre-conv -> df_a_f16 [16, 6656]
+            self.launch_conv_pre(
+                ctx,
+                stream,
+                self.df_z.ptr,
+                self.df_dyn.ptr,
+                lw.attn_conv_base.ptr,
+                self.df_a_f16.ptr,
+            )?;
+            // 2d. Q, K, V projections
+            launch_nvfp4(
+                stream,
+                &lw.q_proj,
+                self.df_a_f16.ptr,
+                self.df_q.ptr,
+                DF2_Q_DIM as i32,
+                MG_D as i32,
+                b_u32,
+            )?;
+            launch_nvfp4(
+                stream,
+                &lw.k_proj,
+                self.df_a_f16.ptr,
+                self.df_k.ptr,
+                DF2_KV_DIM as i32,
+                MG_D as i32,
+                b_u32,
+            )?;
+            launch_nvfp4(
+                stream,
+                &lw.v_proj,
+                self.df_a_f16.ptr,
+                self.df_v.ptr,
+                DF2_KV_DIM as i32,
+                MG_D as i32,
+                b_u32,
+            )?;
+            // 2e. Q/K norm + RoPE at `ctx_len + b`
+            {
+                let mut qp = self.df_q.ptr;
+                let mut kp = self.df_k.ptr;
+                let mut qnp = lw.q_norm.ptr;
+                let mut knp = lw.k_norm.ptr;
+                let mut pb = ctx_len_i32;
+                let mut params: [*mut c_void; 5] = [
+                    (&mut qp as *mut CUdeviceptr).cast(),
+                    (&mut kp as *mut CUdeviceptr).cast(),
+                    (&mut qnp as *mut CUdeviceptr).cast(),
+                    (&mut knp as *mut CUdeviceptr).cast(),
+                    (&mut pb as *mut i32).cast(),
+                ];
+                unsafe {
+                    check_cu(
+                        (ctx.api.cuLaunchKernel)(
+                            self.fns.block_qk_prep,
+                            (DF2_HEADS + DF2_KV_HEADS) as u32,
+                            b_u32,
+                            1,
+                            64,
+                            1,
+                            1,
+                            0,
+                            stream,
+                            params.as_mut_ptr(),
+                            core::ptr::null_mut(),
+                        ),
+                        "mg_df2_block_qk_prep",
+                    )?;
+                }
+            }
+            // 2f. Bidirectional SWA GQA attention -> df_attn_f16
+            {
+                let mut qp = self.df_q.ptr;
+                let mut kcp = self.kv_k[l].ptr;
+                let mut vcp = self.kv_v[l].ptr;
+                let mut kbp = self.df_k.ptr;
+                let mut vbp = self.df_v.ptr;
+                let mut op = self.df_attn_f16.ptr;
+                let mut cl = ctx_len_i32;
+                let mut params: [*mut c_void; 7] = [
+                    (&mut qp as *mut CUdeviceptr).cast(),
+                    (&mut kcp as *mut CUdeviceptr).cast(),
+                    (&mut vcp as *mut CUdeviceptr).cast(),
+                    (&mut kbp as *mut CUdeviceptr).cast(),
+                    (&mut vbp as *mut CUdeviceptr).cast(),
+                    (&mut op as *mut CUdeviceptr).cast(),
+                    (&mut cl as *mut i32).cast(),
+                ];
+                unsafe {
+                    check_cu(
+                        (ctx.api.cuLaunchKernel)(
+                            self.fns.bidir_attn_f16,
+                            DF2_HEADS as u32,
+                            b_u32,
+                            1,
+                            128,
+                            1,
+                            1,
+                            0,
+                            stream,
+                            params.as_mut_ptr(),
+                            core::ptr::null_mut(),
+                        ),
+                        "mg_df2_bidir_attn_f16",
+                    )?;
+                }
+            }
+            // 2g. o_proj -> post-conv residual into df_h
+            launch_nvfp4(
+                stream,
+                &lw.o_proj,
+                self.df_attn_f16.ptr,
+                self.df_branch.ptr,
+                MG_D as i32,
+                DF2_Q_DIM as i32,
+                b_u32,
+            )?;
+            self.launch_conv_post(
+                ctx,
+                stream,
+                self.df_branch.ptr,
+                self.df_dyn.ptr,
+                lw.attn_conv_base.ptr,
+                self.df_h.ptr,
+            )?;
+
+            // 2h. post_attention_layernorm -> df_z
+            {
+                let mut xp = self.df_h.ptr;
+                let mut wp = lw.post_attn_ln.ptr;
+                let mut yf32 = self.df_z.ptr;
+                let mut yf16: CUdeviceptr = 0;
+                let mut params: [*mut c_void; 4] = [
+                    (&mut xp as *mut CUdeviceptr).cast(),
+                    (&mut wp as *mut CUdeviceptr).cast(),
+                    (&mut yf32 as *mut CUdeviceptr).cast(),
+                    (&mut yf16 as *mut CUdeviceptr).cast(),
+                ];
+                unsafe {
+                    check_cu(
+                        (ctx.api.cuLaunchKernel)(
+                            self.fns.rmsnorm,
+                            1,
+                            b_u32,
+                            1,
+                            256,
+                            1,
+                            1,
+                            0,
+                            stream,
+                            params.as_mut_ptr(),
+                            core::ptr::null_mut(),
+                        ),
+                        "mg_df2_rmsnorm(post_attn)",
+                    )?;
+                }
+            }
+            // 2i. mlp_conv -> SwiGLU -> down_proj -> post-conv residual
+            self.launch_bf16_gemm(
+                ctx,
+                stream,
+                lw.mlp_conv_proj.ptr,
+                self.df_z.ptr,
+                self.df_dyn.ptr,
+                DF2_DYN_DIM as i32,
+                MG_D as i32,
+                DF2_BLOCK as i32,
+            )?;
+            self.launch_conv_pre(
+                ctx,
+                stream,
+                self.df_z.ptr,
+                self.df_dyn.ptr,
+                lw.mlp_conv_base.ptr,
+                self.df_a_f16.ptr,
+            )?;
+            launch_swiglu(
+                stream,
+                &lw.mlp_gate,
+                &lw.mlp_up,
+                self.df_a_f16.ptr,
+                self.df_mlp_mid_f16.ptr,
+                MG_INTER as i32,
+                MG_D as i32,
+                b_u32,
+            )?;
+            launch_nvfp4(
+                stream,
+                &lw.mlp_down,
+                self.df_mlp_mid_f16.ptr,
+                self.df_branch.ptr,
+                MG_D as i32,
+                MG_INTER as i32,
+                b_u32,
+            )?;
+            self.launch_conv_post(
+                ctx,
+                stream,
+                self.df_branch.ptr,
+                self.df_dyn.ptr,
+                lw.mlp_conv_base.ptr,
+                self.df_h.ptr,
+            )?;
+        }
+
+        // 3. Final norm on rows 1..15 -> both df_z (F32 for hidden_proj) and df_a_f16 (FP16 for lm_head)
+        {
+            let mut xp = self.df_h.ptr + (MG_D * 4) as u64; // skip row 0 (anchor)
+            let mut wp = self.norm.ptr;
+            let mut yf32 = self.df_z.ptr;
+            let mut yf16 = self.df_a_f16.ptr;
+            let mut params: [*mut c_void; 4] = [
+                (&mut xp as *mut CUdeviceptr).cast(),
+                (&mut wp as *mut CUdeviceptr).cast(),
+                (&mut yf32 as *mut CUdeviceptr).cast(),
+                (&mut yf16 as *mut CUdeviceptr).cast(),
+            ];
+            unsafe {
+                check_cu(
+                    (ctx.api.cuLaunchKernel)(
+                        self.fns.rmsnorm,
+                        1,
+                        DF2_N_DRAFT as u32,
+                        1,
+                        256,
+                        1,
+                        1,
+                        0,
+                        stream,
+                        params.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ),
+                    "mg_df2_rmsnorm(final)",
+                )?;
+            }
+        }
+
+        // 4. Target LM Head on 15 draft rows -> verify_logits[0..15, 202048]
+        launch_nvfp4(
+            stream,
+            target_lm_head,
+            self.df_a_f16.ptr,
+            self.verify_logits.ptr,
+            MG_VOCAB as i32,
+            MG_D as i32,
+            DF2_N_DRAFT as u32,
+        )?;
+
+        // 5. candidate_selector.hidden_projection: df_z [15, 6656] -> df_g [15, 256]
+        self.launch_bf16_gemm(
+            ctx,
+            stream,
+            self.hidden_proj.ptr,
+            self.df_z.ptr,
+            self.df_g.ptr,
+            DF2_RANK as i32,
+            MG_D as i32,
+            DF2_N_DRAFT as i32,
+        )?;
+
+        // 6. Top-16 part + merge
+        {
+            let mut lgp = self.verify_logits.ptr;
+            let mut pp = self.top16_part_buf.ptr;
+            let mut params: [*mut c_void; 2] = [
+                (&mut lgp as *mut CUdeviceptr).cast(),
+                (&mut pp as *mut CUdeviceptr).cast(),
+            ];
+            unsafe {
+                check_cu(
+                    (ctx.api.cuLaunchKernel)(
+                        self.fns.top16_part,
+                        DF2_N_DRAFT as u32,
+                        DF2_CHUNKS as u32,
+                        1,
+                        256,
+                        1,
+                        1,
+                        0,
+                        stream,
+                        params.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ),
+                    "mg_df2_top16_part",
+                )?;
+            }
+        }
+        {
+            let mut pp = self.top16_part_buf.ptr;
+            let mut cp = self.cand_buf.ptr;
+            let mut params: [*mut c_void; 2] = [
+                (&mut pp as *mut CUdeviceptr).cast(),
+                (&mut cp as *mut CUdeviceptr).cast(),
+            ];
+            unsafe {
+                check_cu(
+                    (ctx.api.cuLaunchKernel)(
+                        self.fns.top16_merge,
+                        DF2_N_DRAFT as u32,
+                        1,
+                        1,
+                        32,
+                        1,
+                        1,
+                        0,
+                        stream,
+                        params.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ),
+                    "mg_df2_top16_merge",
+                )?;
+            }
+        }
+
+        // 7. Bilinear candidate selector -> draft_ids_buf[0..16]
+        {
+            let mut anc = anchor_tok as i32;
+            let mut cp = self.cand_buf.ptr;
+            let mut gp = self.df_g.ptr;
+            let mut prp = self.pred_codebook.ptr;
+            let mut sup = self.succ_codebook.ptr;
+            let mut dp = self.draft_ids_buf.ptr;
+            let mut params: [*mut c_void; 6] = [
+                (&mut anc as *mut i32).cast(),
+                (&mut cp as *mut CUdeviceptr).cast(),
+                (&mut gp as *mut CUdeviceptr).cast(),
+                (&mut prp as *mut CUdeviceptr).cast(),
+                (&mut sup as *mut CUdeviceptr).cast(),
+                (&mut dp as *mut CUdeviceptr).cast(),
+            ];
+            unsafe {
+                check_cu(
+                    (ctx.api.cuLaunchKernel)(
+                        self.fns.select,
+                        1,
+                        1,
+                        1,
+                        512,
+                        1,
+                        1,
+                        0,
+                        stream,
+                        params.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ),
+                    "mg_df2_select",
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_bf16_gemm(
+        &self,
+        ctx: &Arc<CudaContextHandle>,
+        stream: CUstream,
+        w_ptr: CUdeviceptr,
+        x_ptr: CUdeviceptr,
+        y_ptr: CUdeviceptr,
+        m: i32,
+        k: i32,
+        b: i32,
+    ) -> Result<(), String> {
+        let mut wp = w_ptr;
+        let mut xp = x_ptr;
+        let mut yp = y_ptr;
+        let mut ma = m;
+        let mut ka = k;
+        let mut ba = b;
+        let mut params: [*mut c_void; 6] = [
+            (&mut wp as *mut CUdeviceptr).cast(),
+            (&mut xp as *mut CUdeviceptr).cast(),
+            (&mut yp as *mut CUdeviceptr).cast(),
+            (&mut ma as *mut i32).cast(),
+            (&mut ka as *mut i32).cast(),
+            (&mut ba as *mut i32).cast(),
+        ];
+        unsafe {
+            check_cu(
+                (ctx.api.cuLaunchKernel)(
+                    self.fns.bf16_gemm_b4,
+                    (m as u32).div_ceil(32),
+                    (b as u32).div_ceil(16),
+                    1,
+                    128,
+                    1,
+                    1,
+                    0,
+                    stream,
+                    params.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ),
+                "mg_df2_bf16_gemm_b4",
+            )
+        }
+    }
+
+    fn launch_conv_pre(
+        &self,
+        ctx: &Arc<CudaContextHandle>,
+        stream: CUstream,
+        z_ptr: CUdeviceptr,
+        dyn_ptr: CUdeviceptr,
+        base_ptr: CUdeviceptr,
+        out_ptr: CUdeviceptr,
+    ) -> Result<(), String> {
+        let mut zp = z_ptr;
+        let mut dp = dyn_ptr;
+        let mut bp = base_ptr;
+        let mut op = out_ptr;
+        let mut params: [*mut c_void; 4] = [
+            (&mut zp as *mut CUdeviceptr).cast(),
+            (&mut dp as *mut CUdeviceptr).cast(),
+            (&mut bp as *mut CUdeviceptr).cast(),
+            (&mut op as *mut CUdeviceptr).cast(),
+        ];
+        unsafe {
+            check_cu(
+                (ctx.api.cuLaunchKernel)(
+                    self.fns.conv2_pre_f16,
+                    (MG_D as u32).div_ceil(256),
+                    DF2_BLOCK as u32,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    stream,
+                    params.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ),
+                "mg_df2_conv2_pre_f16",
+            )
+        }
+    }
+
+    fn launch_conv_post(
+        &self,
+        ctx: &Arc<CudaContextHandle>,
+        stream: CUstream,
+        z_ptr: CUdeviceptr,
+        dyn_ptr: CUdeviceptr,
+        base_ptr: CUdeviceptr,
+        x_ptr: CUdeviceptr,
+    ) -> Result<(), String> {
+        let mut zp = z_ptr;
+        let mut dp = dyn_ptr;
+        let mut bp = base_ptr;
+        let mut xp = x_ptr;
+        let mut params: [*mut c_void; 4] = [
+            (&mut zp as *mut CUdeviceptr).cast(),
+            (&mut dp as *mut CUdeviceptr).cast(),
+            (&mut bp as *mut CUdeviceptr).cast(),
+            (&mut xp as *mut CUdeviceptr).cast(),
+        ];
+        unsafe {
+            check_cu(
+                (ctx.api.cuLaunchKernel)(
+                    self.fns.conv2_post_res,
+                    (MG_D as u32).div_ceil(256),
+                    DF2_BLOCK as u32,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    stream,
+                    params.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ),
+                "mg_df2_conv2_post_res",
+            )
+        }
+    }
+}
