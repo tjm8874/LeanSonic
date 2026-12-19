@@ -477,6 +477,36 @@
       "closure_sha256": "22d11721fc350b2b8e1a2f451e24ac21333f0af135632c83b145c0777fcfa052"
     },
     {
+      "theorem": "LeanSonic.Proofs.MuseGlimmer.mg_df2_fc_nvfp4_dims",
+      "statement_sha256": "e2c313329f263dd941a27944c8de73530775437b11a4f326af3765a6061bcb20",
+      "closure_sha256": "b232993d55f00f70c62440bf8c551a85df78d8d9490988d44527bfedb6beca81"
+    },
+    {
+      "theorem": "LeanSonic.Proofs.MuseGlimmer.mg_df2_target_count",
+      "statement_sha256": "c0612ac31ccaffcd4ee88a4686938a29fbb57caed0d4d7db6cefa611118b3b02",
+      "closure_sha256": "7279f423e1fdc6db9763062c7e8927164b02a440d7e0e1369a3650b24516ee2b"
+    },
+    {
+      "theorem": "LeanSonic.Proofs.MuseGlimmer.mg_df2_targets_in_bounds",
+      "statement_sha256": "a9870edf42d33a31135322cf548b3caecd68effa66fd07ca2ea6783d8d6d0c38",
+      "closure_sha256": "7a984ab2ec8a8bd32c38e8c73683a1a9a1f6ea7c3c8cb1f3ae5d58c032a2bc93"
+    },
+    {
+      "theorem": "LeanSonic.Proofs.MuseGlimmer.mg_layer_partition_sum",
+      "statement_sha256": "4b8c1a47523064035d382785d0787743a3598949a71125a4164db6cb23e04d45",
+      "closure_sha256": "82b574ff622decf4ba19de6027b7d7479058e06e5f4cdc89e990d87c7991c744"
+    },
+    {
+      "theorem": "LeanSonic.Proofs.MuseGlimmer.mg_nvfp4_dims_aligned",
+      "statement_sha256": "46ba8dd509621e4ee0c09886f0831e67ce9cb3ca504e4fea044958afa14ce335",
+      "closure_sha256": "a3d5802f0232db93be891de9c173f039fae40348a390f1fedddaafb9fac4e670"
+    },
+    {
+      "theorem": "LeanSonic.Proofs.MuseGlimmer.mg_swa_ring_no_clobber",
+      "statement_sha256": "a81920be773e908b006bf456cc32af478a1ac4c32ac6fae62fff2551eaae8d04",
+      "closure_sha256": "9aab4f131a174f3544faccdebb88d07452d179af1ceed184406bf372643bd566"
+    },
+    {
       "theorem": "LeanSonic.Proofs.Qwen38DenseQ8.launch_resources_valid",
       "statement_sha256": "7ff42c0b263c7a163e6c463a41fcd7c6d89aeb1c4d343154fe1ef62e565fd653",
       "closure_sha256": "f6a85162e1ced45dbeb00d7ec5b51409543e4d36d20ed550fe068e4eb368fa23"
