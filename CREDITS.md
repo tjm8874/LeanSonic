@@ -1631,3 +1631,12 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   (`kernels/muse_glimmer_sm120.cu`, `kernels/muse_glimmer_dflash2_sm120.cu`), and Rust GPU engine
   (`crates/leansonic-core/src/muse_glimmer_gpu/`) were authored completely from scratch under
   LeanSonic's MIT license; zero external code was copied.
+- **Clean-room screening inspiration (`#1237`):** *Tessera* (`kindlingai/tessera` PR `#3887`,
+  MIT License — BF16 tensor-core INT4 LM-head screening for Muse-Glimmer-1.5 30B DFlash-2 batches).
+  LeanSonic formalized strict-monotone `softcap` invariance (`strict_monotone_preserves_lex_argmax`,
+  `strict_monotone_preserves_topK` in `spec/LeanSonic/Proofs/CertifiedHead.lean`), removed
+  `STACK:16` from `mg_df2_top16_part`, parallelized `mg_df2_top16_merge` to 1 warp, and empirically
+  verified that `Muse-Glimmer-1.5`'s already-NVFP4 `lm_head` (`756.5 MB`, `95.7%` of measured
+  GDDR7 read-only peak) has isotropic `cos_max = 0.165–0.179 < 0.407` (`2-bit` proxy residual),
+  making a two-pass Cauchy-Schwarz proxy strictly slower than single-pass `mxf4nvf4`. Zero external
+  code was copied.

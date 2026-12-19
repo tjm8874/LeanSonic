@@ -659,17 +659,17 @@ extern "C" __global__ void __launch_bounds__(256) mg_df2_top16_part(
     const float* row = logits + static_cast<size_t>(r) * kDfVocab;
 
     constexpr int kPer = 20;
+    const int base_id = i0 + tid;
     float rv[kPer];
-    int ri[kPer];
+    uint32_t alive = 0u;
     #pragma unroll
     for (int u = 0; u < kPer; ++u) {
         const int j = tid + 256 * u;
         if (j < n) {
-            rv[u] = row[i0 + j];
-            ri[u] = i0 + j;
+            rv[u] = row[base_id + 256 * u];
+            alive |= (1u << u);
         } else {
             rv[u] = -3.0e38f;
-            ri[u] = 0x7fffffff;
         }
     }
 
@@ -679,13 +679,13 @@ extern "C" __global__ void __launch_bounds__(256) mg_df2_top16_part(
     for (int k = 0; k < kDfTopK; ++k) {
         float bv = -3.0e38f;
         int bi = 0x7fffffff;
-        int bu = -1;
         #pragma unroll
         for (int u = 0; u < kPer; ++u) {
-            if (rv[u] > bv) {
+            const int id = base_id + 256 * u;
+            if (((alive >> u) & 1u) != 0u &&
+                (rv[u] > bv || (rv[u] == bv && id < bi))) {
                 bv = rv[u];
-                bi = ri[u];
-                bu = u;
+                bi = id;
             }
         }
         float wv = bv;
@@ -703,25 +703,24 @@ extern "C" __global__ void __launch_bounds__(256) mg_df2_top16_part(
             sw_v[warp][k] = wv;
             sw_i[warp][k] = wi;
         }
-        if (bu >= 0 && bi == wi) {
-            rv[bu] = -3.0e38f;
+        if (bi == wi && bi != 0x7fffffff) {
+            alive &= ~(1u << ((wi - base_id) >> 8));
         }
     }
     __syncthreads();
 
     if (warp == 0) {
         float* dst = part + (static_cast<size_t>(r) * kDfChunks + ch) * 32;
-        int ptr[8];
         if (lane == 0) {
-            #pragma unroll
-            for (int w = 0; w < 8; ++w) ptr[w] = 0;
+            // Bit-packed 8 x 5-bit lane counters (each in 0..=16) keep STACK:0 (#1237).
+            uint64_t ptr_packed = 0ULL;
             for (int k = 0; k < kDfTopK; ++k) {
                 float bv = -3.0e38f;
                 int bi = 0x7fffffff;
                 int bw = 0;
                 #pragma unroll
                 for (int w = 0; w < 8; ++w) {
-                    const int p = ptr[w];
+                    const int p = static_cast<int>((ptr_packed >> (w * 5)) & 0x1Fu);
                     if (p < kDfTopK) {
                         const float v = sw_v[w][p];
                         const int id  = sw_i[w][p];
@@ -732,7 +731,7 @@ extern "C" __global__ void __launch_bounds__(256) mg_df2_top16_part(
                 }
                 dst[k]      = bv;
                 dst[16 + k] = __int_as_float(bi);
-                ptr[bw] += 1;
+                ptr_packed += (1ULL << (bw * 5));
             }
         }
     }
@@ -741,31 +740,62 @@ extern "C" __global__ void __launch_bounds__(256) mg_df2_top16_part(
 extern "C" __global__ void __launch_bounds__(32) mg_df2_top16_merge(
     const float* __restrict__ part,    // [15, 40, 32]
     int32_t* __restrict__ cand) {      // [15, 32]: 0..15 = ids, 16..31 = raw_vals (float bits)
-    if (threadIdx.x != 0) return;
+    // Warp-parallel exact Top-16 merge over 40 x 16 = 640 entries (20 entries/lane, #1237).
+    const int lane = static_cast<int>(threadIdx.x);
     const int r = static_cast<int>(blockIdx.x);
     const float* src = part + static_cast<size_t>(r) * kDfChunks * 32;
     int32_t* dst = cand + static_cast<size_t>(r) * 32;
 
-    int ptr[kDfChunks];
+    constexpr int kTotal = kDfChunks * kDfTopK; // 640
+    constexpr int kPer = (kTotal + 31) / 32;    // 20
+    float rv[kPer];
+    int ri[kPer];
     #pragma unroll
-    for (int c = 0; c < kDfChunks; ++c) ptr[c] = 0;
+    for (int u = 0; u < kPer; ++u) {
+        const int idx = lane + u * 32;
+        if (idx < kTotal) {
+            const int c = idx >> 4;
+            const int p = idx & 15;
+            rv[u] = src[c * 32 + p];
+            ri[u] = __float_as_int(src[c * 32 + 16 + p]);
+        } else {
+            rv[u] = -3.0e38f;
+            ri[u] = 0x7fffffff;
+        }
+    }
+
     for (int k = 0; k < kDfTopK; ++k) {
         float bv = -3.0e38f;
         int bi = 0x7fffffff;
-        int bc = 0;
-        for (int c = 0; c < kDfChunks; ++c) {
-            const int p = ptr[c];
-            if (p < kDfTopK) {
-                const float v = src[c * 32 + p];
-                const int id  = __float_as_int(src[c * 32 + 16 + p]);
-                if (v > bv || (v == bv && id < bi)) {
-                    bv = v; bi = id; bc = c;
-                }
+        #pragma unroll
+        for (int u = 0; u < kPer; ++u) {
+            if (rv[u] > bv || (rv[u] == bv && ri[u] < bi)) {
+                bv = rv[u];
+                bi = ri[u];
             }
         }
-        dst[k]      = bi;
-        dst[16 + k] = __float_as_int(bv);
-        ptr[bc] += 1;
+        float wv = bv;
+        int wi = bi;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, wv, off);
+            const int oi   = __shfl_xor_sync(0xFFFFFFFFu, wi, off);
+            if (ov > wv || (ov == wv && oi < wi)) {
+                wv = ov;
+                wi = oi;
+            }
+        }
+        if (lane == 0) {
+            dst[k]      = wi;
+            dst[16 + k] = __float_as_int(wv);
+        }
+        #pragma unroll
+        for (int u = 0; u < kPer; ++u) {
+            if (ri[u] == wi) {
+                rv[u] = -3.0e38f;
+                ri[u] = 0x7fffffff;
+            }
+        }
     }
 }
 
