@@ -941,6 +941,28 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
         [ { file := "spec/LeanSonic/Proofs/Inkling2Mini/ScheduleAndEarlyCycles.lean", declName := "LeanSonic.Proofs.loop_residual_blend_valid" } ]
     , minTestCmd    := "./target/release/leansonic verify-parity"
     , minBenchCmd   := "./target/release/leansonic verify-parity" }
+  , { prefixPattern := "mg_df2_"
+    , component     := .commonHeaders
+    , stage         := "MuseGlimmer::DFlash2 (5-layer SWA Assistant & Selector Kernels)"
+    , cudaUnit      := "kernels/muse_glimmer_dflash2_sm120.cu"
+    , rustCallers   := "crates/leansonic-core/src/muse_glimmer_gpu/dflash2.rs"
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/MuseGlimmer.lean", declName := "LeanSonic.Proofs.MuseGlimmer.mg_df2_target_count" }
+        , { file := "spec/LeanSonic/Proofs/MuseGlimmer.lean", declName := "LeanSonic.Proofs.MuseGlimmer.mg_df2_targets_in_bounds" }
+        , { file := "spec/LeanSonic/Proofs/MuseGlimmer.lean", declName := "LeanSonic.Proofs.MuseGlimmer.mg_df2_fc_nvfp4_dims" } ]
+    , minTestCmd    := "cargo test -p leansonic-core muse_glimmer"
+    , minBenchCmd   := "./target/release/leansonic verify-parity" }
+  , { prefixPattern := "mg_"
+    , component     := .commonHeaders
+    , stage         := "MuseGlimmer::Target (52-layer NVFP4 3:1 SWA/Global NoPE & Batched Decode)"
+    , cudaUnit      := "kernels/muse_glimmer_sm120.cu"
+    , rustCallers   := "crates/leansonic-core/src/muse_glimmer_gpu/mod.rs"
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/MuseGlimmer.lean", declName := "LeanSonic.Proofs.MuseGlimmer.mg_layer_partition_sum" }
+        , { file := "spec/LeanSonic/Proofs/MuseGlimmer.lean", declName := "LeanSonic.Proofs.MuseGlimmer.mg_swa_ring_no_clobber" }
+        , { file := "spec/LeanSonic/Proofs/MuseGlimmer.lean", declName := "LeanSonic.Proofs.MuseGlimmer.mg_nvfp4_dims_aligned" } ]
+    , minTestCmd    := "cargo test -p leansonic-core muse_glimmer"
+    , minBenchCmd   := "./target/release/leansonic verify-parity" }
   ]
 
 /-- Theorem 4A (`Issue #505` Pillar 2): Every registered kernel family maps to at least one

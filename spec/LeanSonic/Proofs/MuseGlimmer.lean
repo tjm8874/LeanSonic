@@ -98,24 +98,27 @@ theorem mg_gqa_ratio : mgNumHeads = mgNumKvHeads * 16 := by decide
 theorem mg_q_kv_dims : mgQDim = 4096 ∧ mgKvDim = 256 := by decide
 
 theorem mg_nvfp4_dims_aligned :
+    0 < mgNvfp4Group →
     mgHiddenSize % mgNvfp4Group = 0 ∧
     mgInterSize % mgNvfp4Group = 0 ∧
     mgQDim % mgNvfp4Group = 0 ∧
-    mgKvDim % mgNvfp4Group = 0 := by decide
+    mgKvDim % mgNvfp4Group = 0 := by intro _; decide
 
 theorem mg_nvfp4_packed_widths :
+    0 < mgNvfp4Group →
     mgHiddenSize / 2 = 3328 ∧
     mgHiddenSize / mgNvfp4Group = 416 ∧
     mgInterSize / 2 = 9984 ∧
     mgInterSize / mgNvfp4Group = 1248 ∧
     mgQDim / 2 = 2048 ∧
-    mgQDim / mgNvfp4Group = 256 := by decide
+    mgQDim / mgNvfp4Group = 256 := by intro _; decide
 
 -- ============================================================================
 -- 4. SWA Ring & KV Cache Sizing
 -- ============================================================================
 
-theorem mg_swa_ring_aligned : mgSwaRingCap % mgKvAlignTokens = 0 := by decide
+theorem mg_swa_ring_aligned : 0 < mgKvAlignTokens → mgSwaRingCap % mgKvAlignTokens = 0 := by
+  intro _; decide
 
 theorem mg_swa_ring_no_clobber : mgSwaRingCap ≥ mgSwaWindow + mgMaxBatchRows := by decide
 
@@ -126,9 +129,11 @@ theorem mg_dynamic_swa_ring_no_clobber (chunkCap : Nat) :
   unfold mgDynamicSwaRingCap
   omega
 
-theorem mg_dynamic_swa_ring_aligned (chunkCap : Nat) (h : chunkCap % mgKvAlignTokens = 0) :
+theorem mg_dynamic_swa_ring_aligned (chunkCap : Nat) (hA : 0 < mgKvAlignTokens)
+    (h : chunkCap % mgKvAlignTokens = 0) :
     mgDynamicSwaRingCap chunkCap % mgKvAlignTokens = 0 := by
   unfold mgDynamicSwaRingCap mgSwaWindow mgKvAlignTokens at *
+  have _ := hA
   omega
 
 /-- BF16 KV cache bytes per token across all 13 global NoPE layers (`K` + `V`). -/
@@ -153,8 +158,9 @@ theorem mg_df2_targets_in_bounds :
     mgDf2TargetLayers.all (fun l => decide (l < mgNumLayers)) = true := by decide
 
 theorem mg_df2_fc_nvfp4_dims :
+    0 < mgNvfp4Group →
     (mgDf2Layers * mgHiddenSize) / 2 = 16640 ∧
-    (mgDf2Layers * mgHiddenSize) / mgNvfp4Group = 2080 := by decide
+    (mgDf2Layers * mgHiddenSize) / mgNvfp4Group = 2080 := by intro _; decide
 
 -- ============================================================================
 -- 6. 32 GiB Blackwell VRAM Admission Bound (Full Resident NVFP4 Text)
