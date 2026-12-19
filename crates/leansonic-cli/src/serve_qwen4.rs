@@ -15156,7 +15156,7 @@ mod qwen4_668_tests {
         assert_eq!(decoded_pass_1067, 2_048);
         assert_eq!(decoded_pass_1098, 0);
         assert_eq!(decoded_pass_1113, 0);
-        assert_eq!(decoded_length_only_pass, 1_893);
+        assert_eq!(decoded_length_only_pass, 1_887);
 
         // 2. NVMe provenance alignment: peek_best_zero_ulp_reuse_len and normal restore must
         //    reject `pure_prefill_verified == false` disk entries while preserving pure ones.
@@ -20257,6 +20257,19 @@ mod qwen4_668_tests {
         // Non-2048-aligned K with tail >= 32 (where T % 2048 == 0 or >= 32) keeps #1032 behavior.
         assert!(Q4SlotCacheManager::can_reuse_live_zero_ulp_1193(
             6176, 6080, 8192, false, None
+        ));
+        // Issue #1207: K % max_b == 0 MUST NOT allow t = 1..2 through #1032 early-allow!
+        assert!(!Q4SlotCacheManager::can_reuse_live_zero_ulp_1193(
+            8193, 8192, 8192, false, None
+        ));
+        assert!(!Q4SlotCacheManager::can_reuse_live_zero_ulp_1193(
+            8194, 8192, 8192, false, None
+        ));
+        assert!(!Q4SlotCacheManager::can_reuse_live_zero_ulp_1193(
+            6145, 6144, 2048, false, None
+        ));
+        assert!(!Q4SlotCacheManager::can_reuse_live_zero_ulp_1193(
+            4097, 4096, 4096, false, None
         ));
         // Peek stage agreement: slot with matching provenance returns 6144 for T=6160 and 0 for K=6080.
         let mut mgr = Q4SlotCacheManager::new(2, 0, false, "int8");

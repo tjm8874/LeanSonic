@@ -628,7 +628,7 @@ def canReuseQwen4PrefixZeroUlp1032
       decide (reuseLen % qwen4WyChunkStride1032 = 0) &&
       decide (qwen4WyChunkStride1032 ≤ maxB) &&
       decide (maxB % qwen4WyChunkStride1032 = 0) &&
-      (decide (reuseLen % maxB = 0) ||
+      ((decide (3 ≤ suffix) && decide (reuseLen % maxB = 0)) ||
         (decide (qwen4WyPrefillMinBatch1032 ≤ qwen4LastChunkLen1032 promptLen maxB) &&
          decide (qwen4WyPrefillMinBatch1032 ≤ qwen4LastChunkLen1032 suffix maxB)))
 
@@ -689,7 +689,19 @@ theorem can_reuse_qwen4_zero_ulp_accepts_aligned_snap_1032
   have hnotle : ¬ extLen ≤ qwen4AlignedSnapPos1032 promptLen := by omega
   have hnotlt32 : ¬ extLen < 32 := by omega
   have hsub : extLen - qwen4AlignedSnapPos1032 promptLen = suffixLen := by omega
-  simp [hne0, hnotle, hnotlt32, hkge64, hk64, hmaxB, hmaxB64, hFullTail, hsub, hSufTail]
+  have hSufGe3 : 3 ≤ suffixLen := by
+    by_cases h0 : suffixLen = 0
+    · omega
+    · dsimp only [qwen4LastChunkLen1032] at hSufTail
+      have hneM : maxB ≠ 0 := by omega
+      simp only [hneM, ite_false] at hSufTail
+      have hle : suffixLen % maxB ≤ suffixLen := Nat.mod_le _ _
+      by_cases hr : suffixLen % maxB = 0
+      · have hPosSuf : 0 < suffixLen := by omega
+        have := Nat.le_of_dvd hPosSuf (Nat.dvd_of_mod_eq_zero hr)
+        omega
+      · simp only [hr, ite_false] at hSufTail; omega
+  simp [hne0, hnotle, hnotlt32, hkge64, hk64, hmaxB, hmaxB64, hFullTail, hsub, hSufGe3, hSufTail]
 
 -- Layer 2 LowRustIR Declarations (`#1032`)
 def irQwen4AlignedSnapPos1032Expr : LeanSonic.Core.LowRustIR.U64Expr :=
@@ -724,7 +736,7 @@ def irCanReuseQwen4PrefixZeroUlp1032Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
           (.and (.eq (.mod (.var "reuse_len") (.lit 64)) (.lit 0))
             (.and (.le (.lit 64) (.var "max_b"))
               (.and (.eq (.mod (.var "max_b") (.lit 64)) (.lit 0))
-                (.or (.eq (.mod (.var "reuse_len") (.var "max_b")) (.lit 0))
+                (.or (.and (.le (.lit 3) (.var "suffix")) (.eq (.mod (.var "reuse_len") (.var "max_b")) (.lit 0)))
                   (.and
                     (.le (.lit 32) (irQwen4LastChunkLen1032Expr (.var "prompt_len") (.var "max_b")))
                     (.le (.lit 32) (irQwen4LastChunkLen1032Expr (.var "suffix") (.var "max_b")))))))))))

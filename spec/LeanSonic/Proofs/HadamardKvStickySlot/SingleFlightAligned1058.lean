@@ -26,10 +26,10 @@ def singleFlightPairOk1058
     per prompt, so checking `{k0, k0 - 64, k0 - 128, (h / maxB) * maxB}` is provably optimal. -/
 def selectSingleFlightSharedPosPair1058
     (leaderLen followerLen lcp maxB : Nat) (isExactFp32 : Bool) : Nat :=
-  if !isExactFp32 || maxB < 64 || maxB % 64 != 0 || leaderLen < 513 || followerLen < 513 then
+  if !isExactFp32 || maxB < 64 || maxB % 64 != 0 || leaderLen < 515 || followerLen < 515 then
     0
   else
-    let h := Nat.min lcp (Nat.min (leaderLen - 1) (followerLen - 1))
+    let h := Nat.min lcp (Nat.min (leaderLen - 3) (followerLen - 3))
     if h < 512 then
       0
     else
@@ -55,7 +55,7 @@ theorem canReuse1032_props_of_true
     (promptLen k maxB : Nat)
     (hGe : 512 ≤ k)
     (hOk : canReuseQwen4PrefixZeroUlp1032 promptLen k maxB true false = true) :
-    k < promptLen ∧ k % 64 = 0 ∧ 64 ≤ maxB ∧ maxB % 64 = 0 := by
+    k + 3 ≤ promptLen ∧ k % 64 = 0 ∧ 64 ≤ maxB ∧ maxB % 64 = 0 := by
   unfold canReuseQwen4PrefixZeroUlp1032 qwen4WyPrefillMinBatch1032 qwen4WyChunkStride1032 at hOk
   by_cases hle : promptLen ≤ k
   · simp [hle] at hOk
@@ -63,8 +63,18 @@ theorem canReuse1032_props_of_true
     have hk0 : k ≠ 0 := by omega
     have hnot32 : ¬ promptLen < 32 := by omega
     simp only [Bool.not_true, Bool.false_or, hk0, hle, hnot32, decide_false,
-      Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true, decide_eq_true_eq] at hOk
-    exact ⟨hlt, hOk.1.1.1.2, hOk.1.1.2, hOk.1.2⟩
+      Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hOk
+    have hs3 : 3 ≤ promptLen - k := by
+      rcases hOk.2 with ⟨hs, _⟩ | ⟨_, hlc⟩
+      · exact hs
+      · dsimp only [qwen4LastChunkLen1032] at hlc
+        have hmb0 : maxB ≠ 0 := by omega
+        simp only [hmb0, ite_false] at hlc
+        by_cases h0 : (promptLen - k) % maxB = 0
+        · have := Nat.le_of_dvd (by omega) (Nat.dvd_of_mod_eq_zero h0); omega
+        · simp only [h0, ite_false] at hlc
+          have := Nat.mod_le (promptLen - k) maxB; omega
+    exact ⟨by omega, hOk.1.1.1.2, hOk.1.1.2, hOk.1.2⟩
 
 theorem sound_of_pairOk_le_h
     (leaderLen followerLen lcp maxB k : Nat)
@@ -78,7 +88,7 @@ theorem sound_of_pairOk_le_h
   simp only [Bool.and_eq_true, decide_eq_true_eq] at hOk
   have hpL := canReuse1032_props_of_true leaderLen k maxB hOk.1.1 hOk.1.2
   have hpF := canReuse1032_props_of_true followerLen k maxB hOk.1.1 hOk.2
-  exact ⟨hOk.1.1, hpL.2.1, hpL.1, hpF.1, hLeLcp, trivial, hOk.1.2, hOk.2⟩
+  exact ⟨hOk.1.1, hpL.2.1, by omega, by omega, hLeLcp, trivial, hOk.1.2, hOk.2⟩
 
 theorem single_flight_pair_1058_sound_core
     (leaderLen followerLen lcp maxB h : Nat)
@@ -134,13 +144,13 @@ theorem single_flight_pair_1058_sound
   by_cases hMb64 : maxB % 64 ≠ 0
   · simp [hMb, hMb64] at hPos
   have hMb64z : maxB % 64 = 0 := by omega
-  by_cases hL : leaderLen < 513
+  by_cases hL : leaderLen < 515
   · simp [hMb, hMb64z, hL] at hPos
-  by_cases hF : followerLen < 513
+  by_cases hF : followerLen < 515
   · simp [hMb, hMb64z, hL, hF] at hPos
   simp only [Bool.not_true, hMb, hMb64z, hL, hF, decide_false, bne_self_eq_false,
     Bool.false_or, Bool.false_eq_true, ↓reduceIte] at hPos ⊢
-  generalize hhEq : Nat.min lcp (Nat.min (leaderLen - 1) (followerLen - 1)) = h at hPos ⊢
+  generalize hhEq : Nat.min lcp (Nat.min (leaderLen - 3) (followerLen - 3)) = h at hPos ⊢
   by_cases hh : h < 512
   · simp [hh] at hPos
   simp only [hh, ↓reduceIte] at hPos ⊢
@@ -188,7 +198,8 @@ theorem lastChunk_lt32_iff_mod
 theorem pair_fail_implies_small_tail
     (leaderLen followerLen k maxB : Nat)
     (h512 : 512 ≤ k) (hMod : k % 64 = 0)
-    (hLtL : k < leaderLen) (hLtF : k < followerLen)
+    (_hLtL0 : k < leaderLen) (_hLtF0 : k < followerLen)
+    (hLtL : k + 3 ≤ leaderLen) (hLtF : k + 3 ≤ followerLen)
     (hMb : 64 ≤ maxB) (hMb64 : maxB % 64 = 0)
     (hLcL : 32 ≤ qwen4LastChunkLen1032 leaderLen maxB)
     (hLcF : 32 ≤ qwen4LastChunkLen1032 followerLen maxB)
@@ -200,7 +211,7 @@ theorem pair_fail_implies_small_tail
   · by_cases hF : qwen4LastChunkLen1032 (followerLen - k) maxB < 32
     · exact Or.inr ((lastChunk_lt32_iff_mod (followerLen - k) maxB hMb).mp hF)
     · exfalso
-      have mk : ∀ len, k < len → 32 ≤ qwen4LastChunkLen1032 len maxB →
+      have mk : ∀ len, k + 3 ≤ len → 32 ≤ qwen4LastChunkLen1032 len maxB →
           32 ≤ qwen4LastChunkLen1032 (len - k) maxB →
           canReuseQwen4PrefixZeroUlp1032 len k maxB true false = true := by
         intro len hlt hlc1 hlc2
@@ -216,29 +227,29 @@ theorem pair_fail_implies_small_tail
 theorem three_consecutive_64_cannot_all_fail
     (leaderLen followerLen k0 maxB : Nat)
     (hk0 : 640 ≤ k0) (hk0Mod : k0 % 64 = 0)
-    (hLtL : k0 < leaderLen) (hLtF : k0 < followerLen)
+    (hLtL : k0 + 3 ≤ leaderLen) (hLtF : k0 + 3 ≤ followerLen)
     (hMbGe : 64 ≤ maxB) (hMb64 : maxB % 64 = 0)
     (hLcL : 32 ≤ qwen4LastChunkLen1032 leaderLen maxB)
     (hLcF : 32 ≤ qwen4LastChunkLen1032 followerLen maxB)
     (hf0 : ¬ singleFlightPairOk1058 leaderLen followerLen k0 maxB true = true)
     (hf1 : ¬ singleFlightPairOk1058 leaderLen followerLen (k0 - 64) maxB true = true)
     (hf2 : ¬ singleFlightPairOk1058 leaderLen followerLen (k0 - 128) maxB true = true) : False := by
-  have mkMul : ∀ k, 512 ≤ k → k < leaderLen → k < followerLen → k % 64 = 0 → k % maxB = 0 →
+  have mkMul : ∀ k, 512 ≤ k → k + 3 ≤ leaderLen → k + 3 ≤ followerLen → k % 64 = 0 → k % maxB = 0 →
       singleFlightPairOk1058 leaderLen followerLen k maxB true = true := by
     intro k h512 hll hlf hk64 hkm
-    have mk1 : ∀ len, k < len → canReuseQwen4PrefixZeroUlp1032 len k maxB true false = true := by
+    have mk1 : ∀ len, k + 3 ≤ len → canReuseQwen4PrefixZeroUlp1032 len k maxB true false = true := by
       intro len hlt
       unfold canReuseQwen4PrefixZeroUlp1032 qwen4WyPrefillMinBatch1032 qwen4WyChunkStride1032
       simp [show k ≠ 0 by omega, show ¬ len ≤ k by omega, show ¬ len < 32 by omega,
-        show 64 ≤ k by omega, hk64, hMbGe, hMb64, hkm]
+        show 64 ≤ k by omega, hk64, hMbGe, hMb64, hkm, show 3 ≤ len - k by omega]
     simp [singleFlightPairOk1058, h512, mk1 leaderLen hll, mk1 followerLen hlf]
   by_cases hMb192 : 192 ≤ maxB
   · have hfail0 := pair_fail_implies_small_tail leaderLen followerLen k0 maxB
-      (by omega) hk0Mod hLtL hLtF hMbGe hMb64 hLcL hLcF (Bool.eq_false_iff.mpr hf0)
+      (by omega) hk0Mod (by omega) (by omega) hLtL hLtF hMbGe hMb64 hLcL hLcF (Bool.eq_false_iff.mpr hf0)
     have hfail1 := pair_fail_implies_small_tail leaderLen followerLen (k0 - 64) maxB
-      (by omega) (by omega) (by omega) (by omega) hMbGe hMb64 hLcL hLcF (Bool.eq_false_iff.mpr hf1)
+      (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) hMbGe hMb64 hLcL hLcF (Bool.eq_false_iff.mpr hf1)
     have hfail2 := pair_fail_implies_small_tail leaderLen followerLen (k0 - 128) maxB
-      (by omega) (by omega) (by omega) (by omega) hMbGe hMb64 hLcL hLcF (Bool.eq_false_iff.mpr hf2)
+      (by omega) (by omega) (by omega) (by omega) (by omega) (by omega) hMbGe hMb64 hLcL hLcF (Bool.eq_false_iff.mpr hf2)
     rcases hfail0 with h0L | h0F
     · rcases hfail1 with h1L | h1F
       · exact two_shifted_not_both_small_mod leaderLen k0 64 maxB (Or.inl rfl) hMb192 h0L h1L (by omega) (by omega)
@@ -276,18 +287,18 @@ theorem single_flight_pair_1058_optimal
   · unfold canReuseQwen4PrefixZeroUlp1032 at hOkL; simp at hOkL
   · have ⟨hLtL, hkMod64, hMbGe, hMbMod64⟩ := canReuse1032_props_of_true leaderLen k' maxB h512 hOkL
     have ⟨hLtF, _, _, _⟩ := canReuse1032_props_of_true followerLen k' maxB h512 hOkF
-    have hBound : k' ≤ Nat.min lcp (Nat.min (leaderLen - 1) (followerLen - 1)) := by
+    have hBound : k' ≤ Nat.min lcp (Nat.min (leaderLen - 3) (followerLen - 3)) := by
       exact Nat.le_min.mpr ⟨hLeLcp, Nat.le_min.mpr ⟨by omega, by omega⟩⟩
     unfold selectSingleFlightSharedPosPair1058
     have hMbN : ¬ maxB < 64 := by omega
-    have hLN : ¬ leaderLen < 513 := by omega
-    have hFN : ¬ followerLen < 513 := by omega
+    have hLN : ¬ leaderLen < 515 := by omega
+    have hFN : ¬ followerLen < 515 := by omega
     simp only [Bool.not_true, hMbN, hMbMod64, hLN, hFN, decide_false, bne_self_eq_false,
       Bool.false_or, Bool.false_eq_true, ↓reduceIte]
-    generalize hhEq : Nat.min lcp (Nat.min (leaderLen - 1) (followerLen - 1)) = h at hBound ⊢
-    have hLeLF : h ≤ Nat.min (leaderLen - 1) (followerLen - 1) := hhEq ▸ Nat.min_le_right _ _
-    have hLeL : h ≤ leaderLen - 1 := Nat.le_trans hLeLF (Nat.min_le_left _ _)
-    have hLeF : h ≤ followerLen - 1 := Nat.le_trans hLeLF (Nat.min_le_right _ _)
+    generalize hhEq : Nat.min lcp (Nat.min (leaderLen - 3) (followerLen - 3)) = h at hBound ⊢
+    have hLeLF : h ≤ Nat.min (leaderLen - 3) (followerLen - 3) := hhEq ▸ Nat.min_le_right _ _
+    have hLeL : h ≤ leaderLen - 3 := Nat.le_trans hLeLF (Nat.min_le_left _ _)
+    have hLeF : h ≤ followerLen - 3 := Nat.le_trans hLeLF (Nat.min_le_right _ _)
     have hh : ¬ h < 512 := by omega
     simp only [hh, ↓reduceIte]
     by_cases h0 : singleFlightPairOk1058 leaderLen followerLen ((h / 64) * 64) maxB true = true
@@ -316,18 +327,18 @@ theorem single_flight_pair_1058_optimal
         have hkmModMb : ((h / maxB) * maxB) % maxB = 0 := Nat.mul_mod_left _ _
         have hkmMod64 : ((h / maxB) * maxB) % 64 = 0 := by
           rw [Nat.mul_mod, hMbMod64, Nat.mul_zero, Nat.zero_mod]
-        have mk1 : ∀ len, (h / maxB) * maxB < len →
+        have mk1 : ∀ len, (h / maxB) * maxB + 3 ≤ len →
             canReuseQwen4PrefixZeroUlp1032 len ((h / maxB) * maxB) maxB true false = true := by
           intro len hlt
           unfold canReuseQwen4PrefixZeroUlp1032 qwen4WyPrefillMinBatch1032 qwen4WyChunkStride1032
           simp [show (h / maxB) * maxB ≠ 0 by omega, show ¬ len ≤ (h / maxB) * maxB by omega,
             show ¬ len < 32 by omega, hkmMod64, hMbGe, hMbMod64, hkmModMb,
-            show 64 ≤ (h / maxB) * maxB by omega]
+            show 64 ≤ (h / maxB) * maxB by omega, show 3 ≤ len - (h / maxB) * maxB by omega]
         simp [singleFlightPairOk1058, show 512 ≤ (h / maxB) * maxB by omega,
           mk1 leaderLen (by omega), mk1 followerLen (by omega)]
       simp [hkmOk, hk'LeKm]
     · exfalso
-      have extr : ∀ len, k' < len → canReuseQwen4PrefixZeroUlp1032 len k' maxB true false = true →
+      have extr : ∀ len, k' + 3 ≤ len → canReuseQwen4PrefixZeroUlp1032 len k' maxB true false = true →
           32 ≤ qwen4LastChunkLen1032 len maxB := by
         intro len hlt hok
         unfold canReuseQwen4PrefixZeroUlp1032 qwen4WyPrefillMinBatch1032 qwen4WyChunkStride1032 at hok
@@ -349,7 +360,7 @@ def irCanReuseSingleExact1058Expr
       (.and (.eq (.mod kExpr (.lit 64)) (.lit 0))
         (.and (.le (.lit 64) maxBExpr)
           (.and (.eq (.mod maxBExpr (.lit 64)) (.lit 0))
-            (.or (.eq (.mod kExpr maxBExpr) (.lit 0))
+            (.or (.and (.le (.lit 3) (.satSub lenExpr kExpr)) (.eq (.mod kExpr maxBExpr) (.lit 0)))
               (.and
                 (.le (.lit 32) (irQwen4LastChunkLen1032Expr lenExpr maxBExpr))
                 (.le (.lit 32) (irQwen4LastChunkLen1032Expr (.satSub lenExpr kExpr) maxBExpr))))))))
@@ -375,18 +386,18 @@ def irSelectSingleFlightSharedPosPair1058Expr : LeanSonic.Core.LowRustIR.U64Expr
     (.or (.not (.var "is_exact_fp32"))
       (.or (.lt (.var "max_b") (.lit 64))
         (.or (.not (.eq (.mod (.var "max_b") (.lit 64)) (.lit 0)))
-          (.or (.lt (.var "leader_len") (.lit 513))
-            (.lt (.var "follower_len") (.lit 513))))))
+          (.or (.lt (.var "leader_len") (.lit 515))
+            (.lt (.var "follower_len") (.lit 515))))))
     (.lit 0)
     (.letU64 "h"
       (.min (.var "lcp")
-        (.min (.satSub (.var "leader_len") (.lit 1))
-          (.satSub (.var "follower_len") (.lit 1))))
+        (.min (.satSub (.var "leader_len") (.lit 3))
+          (.satSub (.var "follower_len") (.lit 3))))
       (.ite (.lt (.var "h") (.lit 512)) (.lit 0) irFourProbes1058Expr))
 
 def irSelectSingleFlightSharedPosPair1058Fn : LeanSonic.Core.LowRustIR.FnDecl :=
   { name := "select_single_flight_shared_pos_pair_1058_ir"
-    doc := "Exact #1058 O(1) optimal selector for the largest 0-ULP-valid 64-aligned single-flight shared prefix boundary K <= min(lcp, leader_len-1, follower_len-1) passing #1032 for both leader and follower (0 if none)."
+    doc := "Exact #1058 O(1) optimal selector for the largest 0-ULP-valid 64-aligned single-flight shared prefix boundary K <= min(lcp, leader_len-3, follower_len-3) passing #1032 for both leader and follower (0 if none)."
     params :=
       [ ("leader_len", .u64), ("follower_len", .u64)
       , ("lcp", .u64), ("max_b", .u64), ("is_exact_fp32", .bool) ]
@@ -409,11 +420,12 @@ theorem eval_irCanReuseSingleExact1058
     canReuseQwen4PrefixZeroUlp1032 qwen4LastChunkLen1032
     qwen4WyPrefillMinBatch1032 qwen4WyChunkStride1032
   have hMin0 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 0 = 0 := by decide
+  have hMin3 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 3 = 3 := by decide
   have hMin32 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 32 = 32 := by decide
   have hMin64 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 64 = 64 := by decide
   have hMin512 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 512 = 512 := by decide
   simp only [LeanSonic.Core.LowRustIR.evalBool, LeanSonic.Core.LowRustIR.evalU64,
-    LeanSonic.Core.LowRustIR.Env.bindU64, hMin0, hMin32, hMin64, hMin512,
+    LeanSonic.Core.LowRustIR.Env.bindU64, hMin0, hMin3, hMin32, hMin64, hMin512,
     show ("max_b" == "rem") = false by decide, Bool.false_eq_true, ↓reduceIte]
   generalize LeanSonic.Core.LowRustIR.evalU64 env lenExpr = len
   generalize LeanSonic.Core.LowRustIR.evalU64 env kExpr = k
@@ -548,10 +560,10 @@ theorem ir_select_single_flight_shared_pos_pair_1058_exact
       selectSingleFlightSharedPosPair1058 leaderLen followerLen lcp maxB isExactFp32 := by
   intro env
   have hMin0 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 0 = 0 := by decide
-  have hMin1 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 1 = 1 := by decide
+  have hMin3 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 3 = 3 := by decide
   have hMin64 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 64 = 64 := by decide
   have hMin512 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 512 = 512 := by decide
-  have hMin513 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 513 = 513 := by decide
+  have hMin515 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 515 = 515 := by decide
   unfold irSelectSingleFlightSharedPosPair1058Expr selectSingleFlightSharedPosPair1058
   cases isExactFp32
   · simp [env, LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool, hMin0]
@@ -560,36 +572,36 @@ theorem ir_select_single_flight_shared_pos_pair_1058_exact
   by_cases hMb64 : maxB % 64 ≠ 0
   · simp [env, LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool, hMin0, hMin64, hMb, hMb64]
   have hMb64z : maxB % 64 = 0 := by omega
-  by_cases hL513 : leaderLen < 513
-  · simp [env, LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool, hMin0, hMin64, hMin513, hMb, hMb64z, hL513]
-  by_cases hF513 : followerLen < 513
-  · simp [env, LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool, hMin0, hMin64, hMin513, hMb, hMb64z, hL513, hF513]
+  by_cases hL515 : leaderLen < 515
+  · simp [env, LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool, hMin0, hMin64, hMin515, hMb, hMb64z, hL515]
+  by_cases hF515 : followerLen < 515
+  · simp [env, LeanSonic.Core.LowRustIR.evalU64, LeanSonic.Core.LowRustIR.evalBool, hMin0, hMin64, hMin515, hMb, hMb64z, hL515, hF515]
   have hGuardIr :
       LeanSonic.Core.LowRustIR.evalBool env
         (.or (.not (.var "is_exact_fp32"))
           (.or (.lt (.var "max_b") (.lit 64))
             (.or (.not (.eq (.mod (.var "max_b") (.lit 64)) (.lit 0)))
-              (.or (.lt (.var "leader_len") (.lit 513))
-                (.lt (.var "follower_len") (.lit 513)))))) = false := by
+              (.or (.lt (.var "leader_len") (.lit 515))
+                (.lt (.var "follower_len") (.lit 515)))))) = false := by
     simp [env, LeanSonic.Core.LowRustIR.evalBool, LeanSonic.Core.LowRustIR.evalU64,
-      hMin0, hMin64, hMin513, hMb, hMb64z, hL513, hF513]
+      hMin0, hMin64, hMin515, hMb, hMb64z, hL515, hF515]
   have hGuardSpec :
       (!true || decide (maxB < 64) || (maxB % 64 != 0) ||
-        decide (leaderLen < 513) || decide (followerLen < 513)) = false := by
-    simp [hMb, hMb64z, hL513, hF513]
+        decide (leaderLen < 515) || decide (followerLen < 515)) = false := by
+    simp [hMb, hMb64z, hL515, hF515]
   rw [LeanSonic.Core.LowRustIR.evalU64.eq_def]; dsimp only
   rw [hGuardIr, hGuardSpec]; simp only [Bool.false_eq_true, ↓reduceIte]
   have hHVal :
       LeanSonic.Core.LowRustIR.evalU64 env
         (.min (.var "lcp")
-          (.min (.satSub (.var "leader_len") (.lit 1))
-            (.satSub (.var "follower_len") (.lit 1)))) =
-        Nat.min lcp (Nat.min (leaderLen - 1) (followerLen - 1)) := by
-    simp [env, LeanSonic.Core.LowRustIR.evalU64, hMin1]
+          (.min (.satSub (.var "leader_len") (.lit 3))
+            (.satSub (.var "follower_len") (.lit 3)))) =
+        Nat.min lcp (Nat.min (leaderLen - 3) (followerLen - 3)) := by
+    simp [env, LeanSonic.Core.LowRustIR.evalU64, hMin3]
   rw [LeanSonic.Core.LowRustIR.evalU64.eq_def]; dsimp only; rw [hHVal]
-  generalize hhEq : Nat.min lcp (Nat.min (leaderLen - 1) (followerLen - 1)) = h
-  have hLeLF : h ≤ Nat.min (leaderLen - 1) (followerLen - 1) := hhEq ▸ Nat.min_le_right _ _
-  have hLeL : h ≤ leaderLen - 1 := Nat.le_trans hLeLF (Nat.min_le_left _ _)
+  generalize hhEq : Nat.min lcp (Nat.min (leaderLen - 3) (followerLen - 3)) = h
+  have hLeLF : h ≤ Nat.min (leaderLen - 3) (followerLen - 3) := hhEq ▸ Nat.min_le_right _ _
+  have hLeL : h ≤ leaderLen - 3 := Nat.le_trans hLeLF (Nat.min_le_left _ _)
   let e0 := env.bindU64 "h" h
   rw [LeanSonic.Core.LowRustIR.evalU64.eq_def]; dsimp only
   have hLtH : LeanSonic.Core.LowRustIR.evalBool e0 (.lt (.var "h") (.lit 512)) = decide (h < 512) := by
