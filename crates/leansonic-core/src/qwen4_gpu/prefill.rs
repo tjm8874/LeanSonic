@@ -1787,7 +1787,7 @@ impl Qwen4GpuEngine {
                         &mut args,
                     )?;
                     if spilled_stager.is_none() && b < 128 && !self.layers[l].moe.is_resident() {
-                        let _ = self.prefetch_bevy_router_async(l, pf_top8_ids, b);
+                        self.prefetch_bevy_router_async(l, pf_top8_ids, b)?;
                     }
                     let _ = self.fns.pf_moe_router_top8;
                     if fuse_r_i8 {

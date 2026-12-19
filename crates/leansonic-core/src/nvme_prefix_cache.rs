@@ -1594,43 +1594,39 @@ static ACTIVE_SHA256_VERIFY_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
 /// RAII permit guard capping process-wide extra SHA-256 verify threads to `<= 3` (`#878`).
 struct Sha256WorkerPermit {
+    pool: &'static AtomicUsize,
     reserved: usize,
 }
 
 impl Sha256WorkerPermit {
-    fn try_acquire(wanted: usize) -> Self {
+    fn try_acquire_in(pool: &'static AtomicUsize, wanted: usize) -> Self {
         let cap = wanted.min(MAX_EXTRA_SHA256_VERIFY_WORKERS);
         let mut got = 0usize;
         for _ in 0..cap {
-            let res = ACTIVE_SHA256_VERIFY_WORKERS.fetch_update(
-                Ordering::AcqRel,
-                Ordering::Acquire,
-                |cur| {
-                    if cur < MAX_EXTRA_SHA256_VERIFY_WORKERS {
-                        Some(cur + 1)
-                    } else {
-                        None
-                    }
-                },
-            );
+            let res = pool.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                if cur < MAX_EXTRA_SHA256_VERIFY_WORKERS {
+                    Some(cur + 1)
+                } else {
+                    None
+                }
+            });
             if res.is_ok() {
                 got += 1;
             } else {
                 break;
             }
         }
-        Self { reserved: got }
+        Self {
+            pool,
+            reserved: got,
+        }
     }
     /// Restore-priority permit acquisition (`#919`): acquires 1 worker ONLY when `ACTIVE == 0`,
     /// guaranteeing an eviction worker never starves a concurrent `#910` restore's 3-worker pool.
-    fn try_acquire_if_idle() -> Self {
-        let res = ACTIVE_SHA256_VERIFY_WORKERS.compare_exchange(
-            0,
-            1,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+    fn try_acquire_if_idle_in(pool: &'static AtomicUsize) -> Self {
+        let res = pool.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire);
         Self {
+            pool,
             reserved: usize::from(res.is_ok()),
         }
     }
@@ -1639,7 +1635,7 @@ impl Sha256WorkerPermit {
 impl Drop for Sha256WorkerPermit {
     fn drop(&mut self) {
         if self.reserved > 0 {
-            ACTIVE_SHA256_VERIFY_WORKERS.fetch_sub(self.reserved, Ordering::Release);
+            self.pool.fetch_sub(self.reserved, Ordering::Release);
         }
     }
 }
@@ -1687,6 +1683,7 @@ pub struct StreamingDiskEvictor {
     staging: Vec<u8>,
     last_evict_timings: StreamingEvictTimings,
     last_restore_timings: Cell<StreamingRestoreTimings>,
+    permit_pool: &'static AtomicUsize,
 }
 
 impl StreamingDiskEvictor {
@@ -1740,6 +1737,7 @@ impl StreamingDiskEvictor {
             staging: Vec::with_capacity(cap),
             last_evict_timings: StreamingEvictTimings::default(),
             last_restore_timings: Cell::new(StreamingRestoreTimings::default()),
+            permit_pool: &ACTIVE_SHA256_VERIFY_WORKERS,
         })
     }
 
@@ -2006,12 +2004,21 @@ impl StreamingDiskEvictor {
             return Ok(None);
         }
         let sid = u64::from_le_bytes(raw[8..16].try_into().unwrap());
-        let total_bytes = u64::from_le_bytes(raw[16..24].try_into().unwrap()) as usize;
-        if sid != session_id || raw.len() != 24 + total_bytes + 64 {
+        let Ok(total_bytes) = usize::try_from(u64::from_le_bytes(raw[16..24].try_into().unwrap()))
+        else {
+            return Ok(None);
+        };
+        let Some(payload_end) = 24usize.checked_add(total_bytes) else {
+            return Ok(None);
+        };
+        let Some(expected_len) = payload_end.checked_add(64) else {
+            return Ok(None);
+        };
+        if sid != session_id || raw.len() != expected_len {
             return Ok(None);
         }
-        let payload = &raw[24..24 + total_bytes];
-        let stored_sha = &raw[24 + total_bytes..];
+        let payload = &raw[24..payload_end];
+        let stored_sha = &raw[payload_end..];
         let cells_per_chunk = (self.staging_bytes / cell_bytes.max(1)).max(1);
         let chunk_stride = cells_per_chunk * cell_bytes.max(1);
         let total_chunks_est = payload.len().div_ceil(chunk_stride.max(1));
@@ -2103,9 +2110,12 @@ impl StreamingDiskEvictor {
                 && avail_cpus >= 2
                 && total_chunks >= 2;
             let permit = if want_worker {
-                Sha256WorkerPermit::try_acquire_if_idle()
+                Sha256WorkerPermit::try_acquire_if_idle_in(self.permit_pool)
             } else {
-                Sha256WorkerPermit { reserved: 0 }
+                Sha256WorkerPermit {
+                    pool: self.permit_pool,
+                    reserved: 0,
+                }
             };
 
             if permit.reserved == 1 {
@@ -3320,7 +3330,10 @@ impl StreamingDiskEvictor {
                     .min(avail_cpus)
                     .min(total_chunks)
                     .min(1 + MAX_EXTRA_SHA256_VERIFY_WORKERS);
-                let permit = Sha256WorkerPermit::try_acquire(want_total.saturating_sub(1));
+                let permit = Sha256WorkerPermit::try_acquire_in(
+                    self.permit_pool,
+                    want_total.saturating_sub(1),
+                );
                 let workers = crate::generated_low_ir::nvme_parallel_pread_workers_1173_ir(
                     self.sha256_verify_threads as u64,
                     avail_cpus as u64,
@@ -3635,7 +3648,10 @@ impl StreamingDiskEvictor {
         );
 
         if try_pipeline {
-            let permit = Sha256WorkerPermit::try_acquire(MAX_EXTRA_SHA256_VERIFY_WORKERS);
+            let permit = Sha256WorkerPermit::try_acquire_in(
+                self.permit_pool,
+                MAX_EXTRA_SHA256_VERIFY_WORKERS,
+            );
             if permit.reserved == MAX_EXTRA_SHA256_VERIFY_WORKERS {
                 use std::collections::VecDeque;
                 use std::sync::{Condvar, Mutex};
@@ -3954,7 +3970,10 @@ impl StreamingDiskEvictor {
         } else {
             1
         };
-        let permit = Sha256WorkerPermit::try_acquire(want_total_threads.saturating_sub(1));
+        let permit = Sha256WorkerPermit::try_acquire_in(
+            self.permit_pool,
+            want_total_threads.saturating_sub(1),
+        );
         let eff_threads = 1 + permit.reserved;
 
         if eff_threads <= 1 {
@@ -6199,10 +6218,10 @@ mod streaming_evict_tests {
             std::env::temp_dir().join(format!("leansonic_pipelined_910_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base_dir);
         let stride = 8192usize;
+        static TEST_POOL_910: AtomicUsize = AtomicUsize::new(0);
         let mut ev = StreamingDiskEvictor::open(&base_dir, stride, 50).unwrap();
+        ev.permit_pool = &TEST_POOL_910;
         ev.set_sha256_verify_threads(4);
-
-        // Cases: boundary -1, exact boundary, boundary +1, empty KV, empty rec, short terminal
         let cases: &[(usize, usize)] = &[
             (stride * 3 - 1, stride * 2 + 13),
             (stride * 3, stride * 2 + 13),
@@ -6283,22 +6302,14 @@ mod streaming_evict_tests {
                 .is_none());
         }
 
-        // Verify permits were never leaked (even if sibling unit tests run concurrently).
-        let mut acquired = false;
-        for _ in 0..50 {
-            let guard = Sha256WorkerPermit::try_acquire(MAX_EXTRA_SHA256_VERIFY_WORKERS);
-            if guard.reserved == MAX_EXTRA_SHA256_VERIFY_WORKERS {
-                acquired = true;
-                drop(guard);
-                break;
-            }
-            drop(guard);
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        assert!(
-            acquired,
+        // Verify permits were never leaked using this test's isolated pool (zero cross-test contention, `#1220`).
+        let guard =
+            Sha256WorkerPermit::try_acquire_in(ev.permit_pool, MAX_EXTRA_SHA256_VERIFY_WORKERS);
+        assert_eq!(
+            guard.reserved, MAX_EXTRA_SHA256_VERIFY_WORKERS,
             "Sha256WorkerPermit leaked after repeated pipelined fault injections!"
         );
+        drop(guard);
 
         let _ = fs::remove_dir_all(&base_dir);
     }
@@ -6315,7 +6326,9 @@ mod streaming_evict_tests {
         ));
         let _ = fs::remove_dir_all(&base_dir);
         let stride = 8192usize;
+        static TEST_POOL_919: AtomicUsize = AtomicUsize::new(0);
         let mut ev = StreamingDiskEvictor::open(&base_dir, stride, 50).unwrap();
+        ev.permit_pool = &TEST_POOL_919;
         ev.set_sha256_verify_threads(4);
 
         let lengths = [stride * 3 - 1, stride * 3, stride * 3 + 1, stride * 5 + 7];
@@ -6370,7 +6383,7 @@ mod streaming_evict_tests {
 
         // Restore-priority fallback: holding a restore permit forces eviction to run SerialInline cleanly.
         {
-            let _restore_guard = Sha256WorkerPermit::try_acquire(1);
+            let _restore_guard = Sha256WorkerPermit::try_acquire_in(ev.permit_pool, 1);
             ev.set_evict_overlap_mode(DiskEvictOverlapMode::OverlapWriteSha);
             let total = stride * 4 + 3;
             let raw: Vec<u8> = (0..total).map(|i| (i & 0xff) as u8).collect();
@@ -9150,7 +9163,9 @@ mod streaming_evict_tests {
         let rec_len = stride * 2 + 7;
         let total = kv_len + rec_len;
         let payload: Vec<u8> = (0..total).map(|i| ((i * 7 + 3) & 0xFF) as u8).collect();
+        static TEST_POOL_1173: AtomicUsize = AtomicUsize::new(0);
         let mut ev = StreamingDiskEvictor::open(&dir, stride, 50).unwrap();
+        ev.permit_pool = &TEST_POOL_1173;
         ev.set_sha256_verify_threads(4);
 
         for (tag, mode) in [
@@ -9202,19 +9217,14 @@ mod streaming_evict_tests {
                 .unwrap()
                 .is_none());
 
-            // Restore valid file & verify permit exhaustion cleanly falls back without leak!
+            // Restore valid file & verify permit exhaustion cleanly falls back without leak (`#1220`: isolated pool, 0ms flaky race!).
             fs::write(&path, &orig).unwrap();
-            let mut held_opt = None;
-            for _ in 0..50 {
-                let g = Sha256WorkerPermit::try_acquire(MAX_EXTRA_SHA256_VERIFY_WORKERS);
-                if g.reserved == MAX_EXTRA_SHA256_VERIFY_WORKERS {
-                    held_opt = Some(g);
-                    break;
-                }
-                drop(g);
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            let held = held_opt.expect("acquire all Sha256WorkerPermits for exhaustion test");
+            let held =
+                Sha256WorkerPermit::try_acquire_in(ev.permit_pool, MAX_EXTRA_SHA256_VERIFY_WORKERS);
+            assert_eq!(
+                held.reserved, MAX_EXTRA_SHA256_VERIFY_WORKERS,
+                "acquire all Sha256WorkerPermits for exhaustion test"
+            );
             let (kv_fb, rec_fb) = ev
                 .restore_stream_bytes_into_pair(tag, kv_len, rec_len)
                 .unwrap()
@@ -9222,23 +9232,44 @@ mod streaming_evict_tests {
             assert_eq!(kv_fb.as_slice(), &payload[..kv_len]);
             assert_eq!(rec_fb.as_slice(), &payload[kv_len..]);
             drop(held);
-            let mut recovered = false;
-            for _ in 0..50 {
-                let check_perm = Sha256WorkerPermit::try_acquire(MAX_EXTRA_SHA256_VERIFY_WORKERS);
-                if check_perm.reserved == MAX_EXTRA_SHA256_VERIFY_WORKERS {
-                    recovered = true;
-                    drop(check_perm);
-                    break;
-                }
-                drop(check_perm);
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            assert!(
-                recovered,
+            let check_perm =
+                Sha256WorkerPermit::try_acquire_in(ev.permit_pool, MAX_EXTRA_SHA256_VERIFY_WORKERS);
+            assert_eq!(
+                check_perm.reserved, MAX_EXTRA_SHA256_VERIFY_WORKERS,
                 "Sha256WorkerPermit must never leak under {mode:?}"
             );
+            drop(check_perm);
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn red_green_1220_restore_session_header_length_overflow_fails_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "leansonic_1220_hdr_ovf_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let ev = StreamingDiskEvictor::open(&dir, 4096, 50).unwrap();
+        let sid = 42u64;
+        // Craft header where `24 + total_bytes + 64` wraps to `87 <= raw.len()` (88) in release!
+        let mut crafted = vec![0u8; 88];
+        crafted[0..8].copy_from_slice(EVICT_MAGIC);
+        crafted[8..16].copy_from_slice(&sid.to_le_bytes());
+        crafted[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
+        fs::write(ev.final_path(sid), &crafted).unwrap();
+        let got = ev
+            .restore_session(sid, 128)
+            .expect("must not error on corrupt header");
+        assert!(
+            got.is_none(),
+            "crafted overflowing header must return None without panic"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

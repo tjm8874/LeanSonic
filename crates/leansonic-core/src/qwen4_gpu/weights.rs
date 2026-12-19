@@ -2302,12 +2302,35 @@ impl Qwen4GpuEngine {
         let mut sh_stream: crate::cuda_ffi::CUstream = core::ptr::null_mut();
         let mut ev_sh_fork: crate::cuda_ffi::CUevent = core::ptr::null_mut();
         let mut ev_sh_join: crate::cuda_ffi::CUevent = core::ptr::null_mut();
-        unsafe {
-            let _ = (ctx.api.cuStreamCreate)(&mut sh_stream, 1); // CU_STREAM_NON_BLOCKING
-            let _ = (ctx.api.cuEventCreate)(&mut ev_sh_fork, 2); // CU_EVENT_DISABLE_TIMING
-            let _ = (ctx.api.cuEventCreate)(&mut ev_sh_join, 2); // CU_EVENT_DISABLE_TIMING
-        }
-        let use_sh_overlap = !sh_stream.is_null()
+        let sh_ok = unsafe {
+            let rc_s = (ctx.api.cuStreamCreate)(&mut sh_stream, 1); // CU_STREAM_NON_BLOCKING
+            let rc_f = (ctx.api.cuEventCreate)(&mut ev_sh_fork, 2); // CU_EVENT_DISABLE_TIMING
+            let rc_j = (ctx.api.cuEventCreate)(&mut ev_sh_join, 2); // CU_EVENT_DISABLE_TIMING
+            if rc_s != 0 || rc_f != 0 || rc_j != 0 {
+                if !ev_sh_fork.is_null() {
+                    let _ = (ctx.api.cuEventDestroy_v2)(ev_sh_fork);
+                    ev_sh_fork = core::ptr::null_mut();
+                }
+                if !ev_sh_join.is_null() {
+                    let _ = (ctx.api.cuEventDestroy_v2)(ev_sh_join);
+                    ev_sh_join = core::ptr::null_mut();
+                }
+                if !sh_stream.is_null() {
+                    if let Some(destroy) = ctx.api.cuStreamDestroy_v2 {
+                        let _ = destroy(sh_stream);
+                    }
+                    sh_stream = core::ptr::null_mut();
+                }
+                eprintln!(
+                    "[qwen4] shared-expert overlap disabled (stream={rc_s}, fork={rc_f}, join={rc_j})"
+                );
+                false
+            } else {
+                true
+            }
+        };
+        let use_sh_overlap = sh_ok
+            && !sh_stream.is_null()
             && !ev_sh_fork.is_null()
             && !ev_sh_join.is_null()
             && std::env::var("LEANSONIC_Q4_SH_OVERLAP").ok().as_deref() != Some("0");

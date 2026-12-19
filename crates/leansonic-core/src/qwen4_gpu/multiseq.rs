@@ -3337,43 +3337,56 @@ impl Qwen4GpuEngine {
             if rec.len() < 16 || &rec[..8] != b"Q4RECP01" {
                 return Err("invalid Q4RECP01 header".into());
             }
+            let checked_end =
+                |off: usize, len_u64: u64, trailer: usize, what: &str| -> Result<usize, String> {
+                    let len = usize::try_from(len_u64)
+                        .map_err(|_| format!("Q4RECP01 {what} length overflow"))?;
+                    let end = off
+                        .checked_add(len)
+                        .ok_or_else(|| format!("Q4RECP01 {what} offset overflow"))?;
+                    let need = end
+                        .checked_add(trailer)
+                        .ok_or_else(|| format!("Q4RECP01 {what} trailer overflow"))?;
+                    if need > rec.len() {
+                        return Err(format!("Q4RECP01 {what} truncated"));
+                    }
+                    Ok(end)
+                };
             let mut rc = 8usize;
-            let ssm_len = u64::from_le_bytes(rec[rc..rc + 8].try_into().unwrap()) as usize;
+            let ssm_len_u64 = u64::from_le_bytes(rec[rc..rc + 8].try_into().unwrap());
             rc += 8;
-            if rc + ssm_len + 8 > rec.len() {
-                return Err("Q4RECP01 ssm truncated".into());
-            }
-            let ssm_blob = &rec[rc..rc + ssm_len];
-            rc += ssm_len;
-            let conv_bytes = u64::from_le_bytes(rec[rc..rc + 8].try_into().unwrap()) as usize;
+            let ssm_end = checked_end(rc, ssm_len_u64, 8, "ssm")?;
+            let ssm_blob = &rec[rc..ssm_end];
+            rc = ssm_end;
+            let conv_bytes_u64 = u64::from_le_bytes(rec[rc..rc + 8].try_into().unwrap());
             rc += 8;
-            if rc + conv_bytes + 8 > rec.len() || !conv_bytes.is_multiple_of(4) {
+            let conv_end = checked_end(rc, conv_bytes_u64, 8, "conv")?;
+            let conv_bytes = conv_end - rc;
+            if !conv_bytes.is_multiple_of(4) {
                 return Err("Q4RECP01 conv truncated".into());
             }
-            let conv_f32: Vec<f32> = rec[rc..rc + conv_bytes]
+            let conv_f32: Vec<f32> = rec[rc..conv_end]
                 .as_chunks::<4>()
                 .0
                 .iter()
                 .map(|c| f32::from_le_bytes(*c))
                 .collect();
-            rc += conv_bytes;
-            let extra_len = u64::from_le_bytes(rec[rc..rc + 8].try_into().unwrap()) as usize;
+            rc = conv_end;
+            let extra_len_u64 = u64::from_le_bytes(rec[rc..rc + 8].try_into().unwrap());
             rc += 8;
-            if rc + extra_len > rec.len() {
-                return Err("Q4RECP01 extra truncated".into());
-            }
-            let extra = &rec[rc..rc + extra_len];
-            rc += extra_len;
+            let extra_end = checked_end(rc, extra_len_u64, 0, "extra")?;
+            let extra = &rec[rc..extra_end];
+            rc = extra_end;
             let restored =
                 self.restore_active_non_kv_state(ssm_blob, &conv_f32, mode, extra, true)?;
             // Issue #694: Restore optional trailing `Q4DF2R01` DFlash 2 KV ring if present
             // (fail-closed: missing or mismatched ring leaves `lo = restored` safe).
             if let Some(df2) = &mut self.dflash2 {
-                if rc + 8 <= rec.len() {
-                    let ring_len = u64::from_le_bytes(rec[rc..rc + 8].try_into().unwrap()) as usize;
+                if rec.len().saturating_sub(rc) >= 8 {
+                    let ring_len_u64 = u64::from_le_bytes(rec[rc..rc + 8].try_into().unwrap());
                     rc += 8;
-                    if rc + ring_len <= rec.len() {
-                        let _ = df2.restore_cur_seq_ring(restored, &rec[rc..rc + ring_len])?;
+                    if let Ok(ring_end) = checked_end(rc, ring_len_u64, 0, "ring") {
+                        let _ = df2.restore_cur_seq_ring(restored, &rec[rc..ring_end])?;
                     }
                 }
             }

@@ -193,6 +193,19 @@ impl BevyLayerCache {
         let misses = missing.len();
         Ok((to_dma, remapped, hits, misses))
     }
+
+    /// Invalidates slots whose H2D DMA failed so subsequent waves never treat stale bytes as hits (`#1220`).
+    fn invalidate_slots(&mut self, to_dma: &[(usize, usize)]) {
+        for &(eu, sl) in to_dma {
+            if sl < self.cap_slots && self.expert_in_slot[sl] == eu as i16 {
+                self.expert_in_slot[sl] = -1;
+                self.slot_hits[sl] = 0;
+            }
+            if eu < Q4_NUM_EXPERTS && self.slot_of_expert[eu] == sl as i16 {
+                self.slot_of_expert[eu] = -1;
+            }
+        }
+    }
 }
 
 /// Self-balancing wave descriptor `(start_seq, len_seq, missing_experts)` for Bevy runahead.
@@ -368,14 +381,41 @@ impl UnifiedSlotTable {
         }
     }
 
-    /// Returns `true` and clears `layer_lut_dirty[li]` iff `need_lut` is true and the layer LUT is dirty.
+    /// Returns whether layer `li`'s LUT requires upload when `need_lut` is true without clearing it (`#1220`).
     #[inline]
-    pub fn take_layer_lut_dirty(&mut self, li: usize, need_lut: bool) -> bool {
-        if need_lut && self.layer_lut_dirty[li] {
-            self.layer_lut_dirty[li] = false;
-            true
-        } else {
-            false
+    pub fn peek_layer_lut_dirty(&self, li: usize, need_lut: bool) -> bool {
+        need_lut && self.layer_lut_dirty[li]
+    }
+
+    /// Clears `layer_lut_dirty[li]` only after the H2D LUT upload succeeds (`#1220`).
+    #[inline]
+    pub fn clear_layer_lut_dirty(&mut self, li: usize) {
+        self.layer_lut_dirty[li] = false;
+    }
+
+    /// Invalidates slots whose H2D DMA failed and marks `layer_lut_dirty[li]` true (`#1220`).
+    pub fn invalidate_layer_slots(
+        &mut self,
+        li: usize,
+        to_dma: &[(usize, usize)],
+        lut_all: &mut [i32],
+    ) {
+        for &(eu, su) in to_dma {
+            if su < self.cap_slots && self.owner_of[su] == (li as u8, eu as u8) {
+                self.owner_of[su] = (u8::MAX, 0u8);
+                self.slot_hits[su] = 0;
+                self.pinned_stamp[su] = 0;
+                self.free_slots.push(su as u16);
+            }
+            if li < Q4_LAYERS && eu < Q4_NUM_EXPERTS && self.slot_of[li][eu] == su as i32 {
+                self.slot_of[li][eu] = -1;
+                if let Some(cell) = lut_all.get_mut(li * Q4_NUM_EXPERTS + eu) {
+                    *cell = -1;
+                }
+            }
+        }
+        if li < Q4_LAYERS {
+            self.layer_lut_dirty[li] = true;
         }
     }
 
@@ -395,6 +435,12 @@ impl UnifiedSlotTable {
                 Q4_LAYERS * Q4_NUM_EXPERTS
             ));
         }
+        // Validate every expert ID before mutating `pin_epoch`, `pinned_stamp`, or `slot_hits` (`#1220`).
+        for &e in top8_ids {
+            if !bevy_valid_expert_id_ir(e >= 0, e as u64) {
+                return Err(format!("UnifiedExpertPool invalid expert id {e}"));
+            }
+        }
         self.pin_epoch = self.pin_epoch.wrapping_add(1);
         if self.pin_epoch == 0 {
             self.pinned_stamp.fill(0);
@@ -405,9 +451,6 @@ impl UnifiedSlotTable {
         let mut hits = 0usize;
         let mut missing = Vec::new();
         for &e in top8_ids {
-            if !bevy_valid_expert_id_ir(e >= 0, e as u64) {
-                return Err(format!("UnifiedExpertPool invalid expert id {e}"));
-            }
             let eu = e as usize;
             if seen[eu] {
                 continue;
@@ -624,11 +667,23 @@ impl BevyExpertCache {
         let cache_budget = (avail * BEVY_BUDGET_NUM_SSOT) / BEVY_BUDGET_DEN_SSOT;
         let per_layer_bytes = cache_budget / spilled_nvfp4_indices.len();
 
-        let unified_opt = spilled_nvfp4_indices.len() == Q4_LAYERS
+        let min_unified_cap = Q4_LAYERS * Q4_TOP_K;
+        let unified_avail = effective_free.saturating_sub(640 * 1024 * 1024);
+        let unified_raw_cap = unified_avail / Q4_NVFP4_EXPERT_BYTES;
+        let unified_want = spilled_nvfp4_indices.len() == Q4_LAYERS
             && std::env::var("LEANSONIC_NVFP4_UNIFIED_CACHE")
                 .ok()
                 .as_deref()
                 == Some("1");
+        if unified_want && unified_raw_cap < min_unified_cap {
+            eprintln!(
+                "[qwen4] unified NVFP4 cache disabled: only {} MiB headroom ({} < {} min slots); falling back to shared_stage",
+                unified_avail / (1024 * 1024),
+                unified_raw_cap,
+                min_unified_cap
+            );
+        }
+        let unified_opt = unified_want && unified_raw_cap >= min_unified_cap;
         let mut layer_caches: Vec<Option<BevyLayerCache>> =
             (0..layers.len()).map(|_| None).collect();
         let mut shared_stage: Option<BevyLayerCache> = None;
@@ -637,9 +692,7 @@ impl BevyExpertCache {
         let mut d_slot_lut: Option<DeviceBuf> = None;
         let mode_desc = if unified_opt {
             // Reserve 640 MiB headroom for KV + short prefill scratch; keep max hot experts across all 40 layers.
-            let u_avail = effective_free.saturating_sub(640 * 1024 * 1024);
-            let cap = (u_avail / Q4_NVFP4_EXPERT_BYTES)
-                .clamp(Q4_LAYERS * Q4_TOP_K, Q4_LAYERS * Q4_NUM_EXPERTS);
+            let cap = unified_raw_cap.min(Q4_LAYERS * Q4_NUM_EXPERTS);
             unified = Some(UnifiedExpertPool::alloc(ctx, cap)?);
             let h_lut = PinnedHostBuf::alloc_zeroed(ctx, Q4_LAYERS * Q4_NUM_EXPERTS * 4)?;
             unsafe {
@@ -917,7 +970,7 @@ impl Qwen4GpuEngine {
         pf_branch: CUdeviceptr,
         c: usize,
     ) -> Result<bool, String> {
-        if !self.bevy_enabled || c == 0 {
+        if !self.bevy_enabled || c == 0 || c > 128 {
             return Ok(false);
         }
         let is_unified;
@@ -1089,73 +1142,87 @@ impl Qwen4GpuEngine {
             if !has_dma {
                 layer_ready_waves += 1;
             } else {
-                unsafe {
-                    for &(eu, sl) in &to_dma {
+                let dma_res: Result<(), String> = unsafe {
+                    (|| {
+                        for &(eu, sl) in &to_dma {
+                            check_cu(
+                                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                                    c_gu + (sl * Q4_NVFP4_GU_STRIDE) as u64,
+                                    h_gu.add(eu * Q4_NVFP4_GU_STRIDE).cast(),
+                                    Q4_NVFP4_GU_STRIDE,
+                                    self.ctx.h2d_stream,
+                                ),
+                                "HtoDAsync(bevy_gu)",
+                            )?;
+                            check_cu(
+                                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                                    c_gusc + (sl * Q4_NVFP4_GUSC_STRIDE) as u64,
+                                    h_gusc.add(eu * Q4_NVFP4_GUSC_STRIDE).cast(),
+                                    Q4_NVFP4_GUSC_STRIDE,
+                                    self.ctx.h2d_stream,
+                                ),
+                                "HtoDAsync(bevy_gusc)",
+                            )?;
+                            check_cu(
+                                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                                    c_gusc2 + (sl * Q4_NVFP4_GUSC2_STRIDE) as u64,
+                                    h_gusc2.add(eu * Q4_NVFP4_GUSC2_STRIDE).cast(),
+                                    Q4_NVFP4_GUSC2_STRIDE,
+                                    self.ctx.h2d_stream,
+                                ),
+                                "HtoDAsync(bevy_gusc2)",
+                            )?;
+                        }
                         check_cu(
-                            (self.ctx.api.cuMemcpyHtoDAsync_v2)(
-                                c_gu + (sl * Q4_NVFP4_GU_STRIDE) as u64,
-                                h_gu.add(eu * Q4_NVFP4_GU_STRIDE).cast(),
-                                Q4_NVFP4_GU_STRIDE,
-                                self.ctx.h2d_stream,
-                            ),
-                            "HtoDAsync(bevy_gu)",
+                            (self.ctx.api.cuEventRecord)(ev_gu, self.ctx.h2d_stream),
+                            "cuEventRecord(bevy_gu_done)",
                         )?;
+                        for &(eu, sl) in &to_dma {
+                            check_cu(
+                                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                                    c_dn + (sl * Q4_NVFP4_DN_STRIDE) as u64,
+                                    h_dn.add(eu * Q4_NVFP4_DN_STRIDE).cast(),
+                                    Q4_NVFP4_DN_STRIDE,
+                                    self.ctx.h2d_stream,
+                                ),
+                                "HtoDAsync(bevy_dn)",
+                            )?;
+                            check_cu(
+                                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                                    c_dnsc + (sl * Q4_NVFP4_DNSC_STRIDE) as u64,
+                                    h_dnsc.add(eu * Q4_NVFP4_DNSC_STRIDE).cast(),
+                                    Q4_NVFP4_DNSC_STRIDE,
+                                    self.ctx.h2d_stream,
+                                ),
+                                "HtoDAsync(bevy_dnsc)",
+                            )?;
+                            check_cu(
+                                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                                    c_dnsc2 + (sl * Q4_NVFP4_DNSC2_STRIDE) as u64,
+                                    h_dnsc2.add(eu * Q4_NVFP4_DNSC2_STRIDE).cast(),
+                                    Q4_NVFP4_DNSC2_STRIDE,
+                                    self.ctx.h2d_stream,
+                                ),
+                                "HtoDAsync(bevy_dnsc2)",
+                            )?;
+                        }
                         check_cu(
-                            (self.ctx.api.cuMemcpyHtoDAsync_v2)(
-                                c_gusc + (sl * Q4_NVFP4_GUSC_STRIDE) as u64,
-                                h_gusc.add(eu * Q4_NVFP4_GUSC_STRIDE).cast(),
-                                Q4_NVFP4_GUSC_STRIDE,
-                                self.ctx.h2d_stream,
-                            ),
-                            "HtoDAsync(bevy_gusc)",
+                            (self.ctx.api.cuEventRecord)(ev_dn, self.ctx.h2d_stream),
+                            "cuEventRecord(bevy_dn_done)",
                         )?;
-                        check_cu(
-                            (self.ctx.api.cuMemcpyHtoDAsync_v2)(
-                                c_gusc2 + (sl * Q4_NVFP4_GUSC2_STRIDE) as u64,
-                                h_gusc2.add(eu * Q4_NVFP4_GUSC2_STRIDE).cast(),
-                                Q4_NVFP4_GUSC2_STRIDE,
-                                self.ctx.h2d_stream,
-                            ),
-                            "HtoDAsync(bevy_gusc2)",
-                        )?;
+                        Ok(())
+                    })()
+                };
+                if let Err(err) = dma_res {
+                    let mut bc_mut = self.bevy_cache.borrow_mut();
+                    if let Some(bc) = bc_mut.as_mut() {
+                        if let Some(st) = bc.shared_stage.as_mut() {
+                            st.invalidate_slots(&to_dma);
+                        } else if let Some(lc) = bc.layers[li].as_mut() {
+                            lc.invalidate_slots(&to_dma);
+                        }
                     }
-                    check_cu(
-                        (self.ctx.api.cuEventRecord)(ev_gu, self.ctx.h2d_stream),
-                        "cuEventRecord(bevy_gu_done)",
-                    )?;
-                    for &(eu, sl) in &to_dma {
-                        check_cu(
-                            (self.ctx.api.cuMemcpyHtoDAsync_v2)(
-                                c_dn + (sl * Q4_NVFP4_DN_STRIDE) as u64,
-                                h_dn.add(eu * Q4_NVFP4_DN_STRIDE).cast(),
-                                Q4_NVFP4_DN_STRIDE,
-                                self.ctx.h2d_stream,
-                            ),
-                            "HtoDAsync(bevy_dn)",
-                        )?;
-                        check_cu(
-                            (self.ctx.api.cuMemcpyHtoDAsync_v2)(
-                                c_dnsc + (sl * Q4_NVFP4_DNSC_STRIDE) as u64,
-                                h_dnsc.add(eu * Q4_NVFP4_DNSC_STRIDE).cast(),
-                                Q4_NVFP4_DNSC_STRIDE,
-                                self.ctx.h2d_stream,
-                            ),
-                            "HtoDAsync(bevy_dnsc)",
-                        )?;
-                        check_cu(
-                            (self.ctx.api.cuMemcpyHtoDAsync_v2)(
-                                c_dnsc2 + (sl * Q4_NVFP4_DNSC2_STRIDE) as u64,
-                                h_dnsc2.add(eu * Q4_NVFP4_DNSC2_STRIDE).cast(),
-                                Q4_NVFP4_DNSC2_STRIDE,
-                                self.ctx.h2d_stream,
-                            ),
-                            "HtoDAsync(bevy_dnsc2)",
-                        )?;
-                    }
-                    check_cu(
-                        (self.ctx.api.cuEventRecord)(ev_dn, self.ctx.h2d_stream),
-                        "cuEventRecord(bevy_dn_done)",
-                    )?;
+                    return Err(err);
                 }
             }
 
@@ -1388,7 +1455,7 @@ impl Qwen4GpuEngine {
             let pool = bc.unified.as_mut().unwrap();
             let (to_dma, _remapped, hits, misses) =
                 pool.assign_layer_wave(li, top8_host, lut_all)?;
-            let dirty = pool.table.take_layer_lut_dirty(li, true);
+            let dirty = pool.table.peek_layer_lut_dirty(li, true);
             (
                 to_dma,
                 hits,
@@ -1409,75 +1476,90 @@ impl Qwen4GpuEngine {
         let sched_ns = t_sched.elapsed().as_nanos() as u64;
         let has_dma = !to_dma.is_empty();
         if has_dma {
-            unsafe {
-                let s = self.ctx.h2d_stream;
-                let h2d = self.ctx.api.cuMemcpyHtoDAsync_v2;
-                for &(eu, sl) in &to_dma {
+            let dma_res: Result<(), String> = unsafe {
+                (|| {
+                    let s = self.ctx.h2d_stream;
+                    let h2d = self.ctx.api.cuMemcpyHtoDAsync_v2;
+                    for &(eu, sl) in &to_dma {
+                        check_cu(
+                            (h2d)(
+                                c_gu + (sl * Q4_NVFP4_GU_STRIDE) as u64,
+                                h_gu.add(eu * Q4_NVFP4_GU_STRIDE).cast(),
+                                Q4_NVFP4_GU_STRIDE,
+                                s,
+                            ),
+                            "HtoDAsync(upf_gu)",
+                        )?;
+                        check_cu(
+                            (h2d)(
+                                c_gusc + (sl * Q4_NVFP4_GUSC_STRIDE) as u64,
+                                h_gusc.add(eu * Q4_NVFP4_GUSC_STRIDE).cast(),
+                                Q4_NVFP4_GUSC_STRIDE,
+                                s,
+                            ),
+                            "HtoDAsync(upf_gusc)",
+                        )?;
+                        check_cu(
+                            (h2d)(
+                                c_gusc2 + (sl * Q4_NVFP4_GUSC2_STRIDE) as u64,
+                                h_gusc2.add(eu * Q4_NVFP4_GUSC2_STRIDE).cast(),
+                                Q4_NVFP4_GUSC2_STRIDE,
+                                s,
+                            ),
+                            "HtoDAsync(upf_gusc2)",
+                        )?;
+                    }
                     check_cu(
-                        (h2d)(
-                            c_gu + (sl * Q4_NVFP4_GU_STRIDE) as u64,
-                            h_gu.add(eu * Q4_NVFP4_GU_STRIDE).cast(),
-                            Q4_NVFP4_GU_STRIDE,
-                            s,
-                        ),
-                        "HtoDAsync(upf_gu)",
+                        (self.ctx.api.cuEventRecord)(ev_gu, s),
+                        "cuEventRecord(upf_gu)",
                     )?;
+                    for &(eu, sl) in &to_dma {
+                        check_cu(
+                            (h2d)(
+                                c_dn + (sl * Q4_NVFP4_DN_STRIDE) as u64,
+                                h_dn.add(eu * Q4_NVFP4_DN_STRIDE).cast(),
+                                Q4_NVFP4_DN_STRIDE,
+                                s,
+                            ),
+                            "HtoDAsync(upf_dn)",
+                        )?;
+                        check_cu(
+                            (h2d)(
+                                c_dnsc + (sl * Q4_NVFP4_DNSC_STRIDE) as u64,
+                                h_dnsc.add(eu * Q4_NVFP4_DNSC_STRIDE).cast(),
+                                Q4_NVFP4_DNSC_STRIDE,
+                                s,
+                            ),
+                            "HtoDAsync(upf_dnsc)",
+                        )?;
+                        check_cu(
+                            (h2d)(
+                                c_dnsc2 + (sl * Q4_NVFP4_DNSC2_STRIDE) as u64,
+                                h_dnsc2.add(eu * Q4_NVFP4_DNSC2_STRIDE).cast(),
+                                Q4_NVFP4_DNSC2_STRIDE,
+                                s,
+                            ),
+                            "HtoDAsync(upf_dnsc2)",
+                        )?;
+                    }
                     check_cu(
-                        (h2d)(
-                            c_gusc + (sl * Q4_NVFP4_GUSC_STRIDE) as u64,
-                            h_gusc.add(eu * Q4_NVFP4_GUSC_STRIDE).cast(),
-                            Q4_NVFP4_GUSC_STRIDE,
-                            s,
-                        ),
-                        "HtoDAsync(upf_gusc)",
+                        (self.ctx.api.cuEventRecord)(ev_dn, s),
+                        "cuEventRecord(upf_dn)",
                     )?;
-                    check_cu(
-                        (h2d)(
-                            c_gusc2 + (sl * Q4_NVFP4_GUSC2_STRIDE) as u64,
-                            h_gusc2.add(eu * Q4_NVFP4_GUSC2_STRIDE).cast(),
-                            Q4_NVFP4_GUSC2_STRIDE,
-                            s,
-                        ),
-                        "HtoDAsync(upf_gusc2)",
-                    )?;
+                    Ok(())
+                })()
+            };
+            if let Err(err) = dma_res {
+                if let Some(bc) = self.bevy_cache.borrow_mut().as_mut() {
+                    let h_lut_ptr = bc.h_slot_lut.as_ref().unwrap().host_ptr as *mut i32;
+                    let lut_all = unsafe {
+                        core::slice::from_raw_parts_mut(h_lut_ptr, Q4_LAYERS * Q4_NUM_EXPERTS)
+                    };
+                    if let Some(pool) = bc.unified.as_mut() {
+                        pool.table.invalidate_layer_slots(li, &to_dma, lut_all);
+                    }
                 }
-                check_cu(
-                    (self.ctx.api.cuEventRecord)(ev_gu, s),
-                    "cuEventRecord(upf_gu)",
-                )?;
-                for &(eu, sl) in &to_dma {
-                    check_cu(
-                        (h2d)(
-                            c_dn + (sl * Q4_NVFP4_DN_STRIDE) as u64,
-                            h_dn.add(eu * Q4_NVFP4_DN_STRIDE).cast(),
-                            Q4_NVFP4_DN_STRIDE,
-                            s,
-                        ),
-                        "HtoDAsync(upf_dn)",
-                    )?;
-                    check_cu(
-                        (h2d)(
-                            c_dnsc + (sl * Q4_NVFP4_DNSC_STRIDE) as u64,
-                            h_dnsc.add(eu * Q4_NVFP4_DNSC_STRIDE).cast(),
-                            Q4_NVFP4_DNSC_STRIDE,
-                            s,
-                        ),
-                        "HtoDAsync(upf_dnsc)",
-                    )?;
-                    check_cu(
-                        (h2d)(
-                            c_dnsc2 + (sl * Q4_NVFP4_DNSC2_STRIDE) as u64,
-                            h_dnsc2.add(eu * Q4_NVFP4_DNSC2_STRIDE).cast(),
-                            Q4_NVFP4_DNSC2_STRIDE,
-                            s,
-                        ),
-                        "HtoDAsync(upf_dnsc2)",
-                    )?;
-                }
-                check_cu(
-                    (self.ctx.api.cuEventRecord)(ev_dn, s),
-                    "cuEventRecord(upf_dn)",
-                )?;
+                return Err(err);
             }
         }
         let d_layer_lut = d_lut_ptr + (li * Q4_NUM_EXPERTS * 4) as u64;
@@ -1492,6 +1574,11 @@ impl Qwen4GpuEngine {
                     ),
                     "HtoDAsync(upf_slot_lut)",
                 )?;
+            }
+            if let Some(bc) = self.bevy_cache.borrow_mut().as_mut() {
+                if let Some(pool) = bc.unified.as_mut() {
+                    pool.table.clear_layer_lut_dirty(li);
+                }
             }
         }
         if let Some(bc) = self.bevy_cache.borrow_mut().as_mut() {
@@ -1611,7 +1698,7 @@ impl Qwen4GpuEngine {
             let (to_dma, remapped, hits, misses) =
                 pool.assign_layer_wave(li, top8_host, lut_all)?;
             let need_lut = !bevy_uses_fp32_exact_moe_774(self.use_mxf4_moe_decode) && c >= 2;
-            let dirty = pool.table.take_layer_lut_dirty(li, need_lut);
+            let dirty = pool.table.peek_layer_lut_dirty(li, need_lut);
             (
                 to_dma,
                 remapped,
@@ -1635,73 +1722,88 @@ impl Qwen4GpuEngine {
         let sched_ns = t_sched.elapsed().as_nanos() as u64;
         let has_dma = !to_dma.is_empty();
         if has_dma {
-            unsafe {
-                for &(eu, sl) in &to_dma {
+            let dma_res: Result<(), String> = unsafe {
+                (|| {
+                    for &(eu, sl) in &to_dma {
+                        check_cu(
+                            (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                                c_gu + (sl * Q4_NVFP4_GU_STRIDE) as u64,
+                                h_gu.add(eu * Q4_NVFP4_GU_STRIDE).cast(),
+                                Q4_NVFP4_GU_STRIDE,
+                                self.ctx.h2d_stream,
+                            ),
+                            "HtoDAsync(unified_gu)",
+                        )?;
+                        check_cu(
+                            (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                                c_gusc + (sl * Q4_NVFP4_GUSC_STRIDE) as u64,
+                                h_gusc.add(eu * Q4_NVFP4_GUSC_STRIDE).cast(),
+                                Q4_NVFP4_GUSC_STRIDE,
+                                self.ctx.h2d_stream,
+                            ),
+                            "HtoDAsync(unified_gusc)",
+                        )?;
+                        check_cu(
+                            (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                                c_gusc2 + (sl * Q4_NVFP4_GUSC2_STRIDE) as u64,
+                                h_gusc2.add(eu * Q4_NVFP4_GUSC2_STRIDE).cast(),
+                                Q4_NVFP4_GUSC2_STRIDE,
+                                self.ctx.h2d_stream,
+                            ),
+                            "HtoDAsync(unified_gusc2)",
+                        )?;
+                    }
                     check_cu(
-                        (self.ctx.api.cuMemcpyHtoDAsync_v2)(
-                            c_gu + (sl * Q4_NVFP4_GU_STRIDE) as u64,
-                            h_gu.add(eu * Q4_NVFP4_GU_STRIDE).cast(),
-                            Q4_NVFP4_GU_STRIDE,
-                            self.ctx.h2d_stream,
-                        ),
-                        "HtoDAsync(unified_gu)",
+                        (self.ctx.api.cuEventRecord)(ev_gu, self.ctx.h2d_stream),
+                        "cuEventRecord(unified_gu_done)",
                     )?;
+                    for &(eu, sl) in &to_dma {
+                        check_cu(
+                            (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                                c_dn + (sl * Q4_NVFP4_DN_STRIDE) as u64,
+                                h_dn.add(eu * Q4_NVFP4_DN_STRIDE).cast(),
+                                Q4_NVFP4_DN_STRIDE,
+                                self.ctx.h2d_stream,
+                            ),
+                            "HtoDAsync(unified_dn)",
+                        )?;
+                        check_cu(
+                            (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                                c_dnsc + (sl * Q4_NVFP4_DNSC_STRIDE) as u64,
+                                h_dnsc.add(eu * Q4_NVFP4_DNSC_STRIDE).cast(),
+                                Q4_NVFP4_DNSC_STRIDE,
+                                self.ctx.h2d_stream,
+                            ),
+                            "HtoDAsync(unified_dnsc)",
+                        )?;
+                        check_cu(
+                            (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                                c_dnsc2 + (sl * Q4_NVFP4_DNSC2_STRIDE) as u64,
+                                h_dnsc2.add(eu * Q4_NVFP4_DNSC2_STRIDE).cast(),
+                                Q4_NVFP4_DNSC2_STRIDE,
+                                self.ctx.h2d_stream,
+                            ),
+                            "HtoDAsync(unified_dnsc2)",
+                        )?;
+                    }
                     check_cu(
-                        (self.ctx.api.cuMemcpyHtoDAsync_v2)(
-                            c_gusc + (sl * Q4_NVFP4_GUSC_STRIDE) as u64,
-                            h_gusc.add(eu * Q4_NVFP4_GUSC_STRIDE).cast(),
-                            Q4_NVFP4_GUSC_STRIDE,
-                            self.ctx.h2d_stream,
-                        ),
-                        "HtoDAsync(unified_gusc)",
+                        (self.ctx.api.cuEventRecord)(ev_dn, self.ctx.h2d_stream),
+                        "cuEventRecord(unified_dn_done)",
                     )?;
-                    check_cu(
-                        (self.ctx.api.cuMemcpyHtoDAsync_v2)(
-                            c_gusc2 + (sl * Q4_NVFP4_GUSC2_STRIDE) as u64,
-                            h_gusc2.add(eu * Q4_NVFP4_GUSC2_STRIDE).cast(),
-                            Q4_NVFP4_GUSC2_STRIDE,
-                            self.ctx.h2d_stream,
-                        ),
-                        "HtoDAsync(unified_gusc2)",
-                    )?;
+                    Ok(())
+                })()
+            };
+            if let Err(err) = dma_res {
+                if let Some(bc) = self.bevy_cache.borrow_mut().as_mut() {
+                    let h_lut_ptr = bc.h_slot_lut.as_ref().unwrap().host_ptr as *mut i32;
+                    let lut_all = unsafe {
+                        core::slice::from_raw_parts_mut(h_lut_ptr, Q4_LAYERS * Q4_NUM_EXPERTS)
+                    };
+                    if let Some(pool) = bc.unified.as_mut() {
+                        pool.table.invalidate_layer_slots(li, &to_dma, lut_all);
+                    }
                 }
-                check_cu(
-                    (self.ctx.api.cuEventRecord)(ev_gu, self.ctx.h2d_stream),
-                    "cuEventRecord(unified_gu_done)",
-                )?;
-                for &(eu, sl) in &to_dma {
-                    check_cu(
-                        (self.ctx.api.cuMemcpyHtoDAsync_v2)(
-                            c_dn + (sl * Q4_NVFP4_DN_STRIDE) as u64,
-                            h_dn.add(eu * Q4_NVFP4_DN_STRIDE).cast(),
-                            Q4_NVFP4_DN_STRIDE,
-                            self.ctx.h2d_stream,
-                        ),
-                        "HtoDAsync(unified_dn)",
-                    )?;
-                    check_cu(
-                        (self.ctx.api.cuMemcpyHtoDAsync_v2)(
-                            c_dnsc + (sl * Q4_NVFP4_DNSC_STRIDE) as u64,
-                            h_dnsc.add(eu * Q4_NVFP4_DNSC_STRIDE).cast(),
-                            Q4_NVFP4_DNSC_STRIDE,
-                            self.ctx.h2d_stream,
-                        ),
-                        "HtoDAsync(unified_dnsc)",
-                    )?;
-                    check_cu(
-                        (self.ctx.api.cuMemcpyHtoDAsync_v2)(
-                            c_dnsc2 + (sl * Q4_NVFP4_DNSC2_STRIDE) as u64,
-                            h_dnsc2.add(eu * Q4_NVFP4_DNSC2_STRIDE).cast(),
-                            Q4_NVFP4_DNSC2_STRIDE,
-                            self.ctx.h2d_stream,
-                        ),
-                        "HtoDAsync(unified_dnsc2)",
-                    )?;
-                }
-                check_cu(
-                    (self.ctx.api.cuEventRecord)(ev_dn, self.ctx.h2d_stream),
-                    "cuEventRecord(unified_dn_done)",
-                )?;
+                return Err(err);
             }
         }
         unsafe {
@@ -1725,6 +1827,11 @@ impl Qwen4GpuEngine {
                     ),
                     "HtoDAsync(unified_slot_lut)",
                 )?;
+                if let Some(bc) = self.bevy_cache.borrow_mut().as_mut() {
+                    if let Some(pool) = bc.unified.as_mut() {
+                        pool.table.clear_layer_lut_dirty(li);
+                    }
+                }
             }
         }
         if bevy_uses_fp32_exact_moe_774(self.use_mxf4_moe_decode) {
@@ -2240,9 +2347,11 @@ mod tests {
         // Eviction from layer 39 MUST have invalidated some earlier layer `li < 39`.
         assert!((0..39).any(|li| tbl.layer_lut_dirty[li]));
         // `need_lut = false` (e.g., `c == 1` solo decode) MUST NOT clear `layer_lut_dirty`!
-        assert!(!tbl.take_layer_lut_dirty(39, false));
+        assert!(!tbl.peek_layer_lut_dirty(39, false));
         assert!(tbl.layer_lut_dirty[39]);
-        assert!(tbl.take_layer_lut_dirty(39, true));
+        assert!(tbl.peek_layer_lut_dirty(39, true));
+        assert!(tbl.layer_lut_dirty[39]);
+        tbl.clear_layer_lut_dirty(39);
         assert!(!tbl.layer_lut_dirty[39]);
         // Active wave slots must all be distinct and valid.
         let mut wave_slots = remapped2.clone();
@@ -2259,5 +2368,43 @@ mod tests {
         assert!(tbl
             .assign_layer_wave(0, &hot_ids, &mut [-1i32; 16])
             .is_err());
+    }
+
+    #[test]
+    fn red_green_1220_unified_slot_table_atomic_validation_and_dma_rollback() {
+        let mut tbl = UnifiedSlotTable::new(Q4_LAYERS * Q4_TOP_K);
+        let mut lut_all = vec![-1i32; Q4_LAYERS * Q4_NUM_EXPERTS];
+        let (dma, _, _, _) = tbl
+            .assign_layer_wave(0, &[0, 1, 2, 3], &mut lut_all)
+            .expect("seed layer 0");
+        assert_eq!(dma.len(), 4);
+        let prev_epoch = tbl.pin_epoch;
+        let prev_hits: Vec<u8> = tbl.slot_hits.clone();
+        let prev_stamps: Vec<u32> = tbl.pinned_stamp.clone();
+
+        // Invalid trailing expert ID must NOT mutate `pin_epoch`, `slot_hits`, or `pinned_stamp`!
+        assert!(tbl
+            .assign_layer_wave(0, &[0, 1, 256], &mut lut_all)
+            .is_err());
+        assert_eq!(tbl.pin_epoch, prev_epoch);
+        assert_eq!(tbl.slot_hits, prev_hits);
+        assert_eq!(tbl.pinned_stamp, prev_stamps);
+
+        // `peek_layer_lut_dirty` must leave dirty bit set until `clear_layer_lut_dirty` is called!
+        assert!(tbl.peek_layer_lut_dirty(0, true));
+        assert!(tbl.layer_lut_dirty[0]);
+        tbl.clear_layer_lut_dirty(0);
+        assert!(!tbl.layer_lut_dirty[0]);
+
+        // DMA failure rollback must free slots, clear LUT/slot_of, and re-dirty layer 0.
+        let prev_free = tbl.free_slots.len();
+        tbl.invalidate_layer_slots(0, &dma[..2], &mut lut_all);
+        assert_eq!(tbl.free_slots.len(), prev_free + 2);
+        assert!(tbl.layer_lut_dirty[0]);
+        for &(eu, su) in &dma[..2] {
+            assert_eq!(tbl.slot_of[0][eu], -1);
+            assert_eq!(lut_all[eu], -1);
+            assert_eq!(tbl.owner_of[su], (u8::MAX, 0));
+        }
     }
 }
