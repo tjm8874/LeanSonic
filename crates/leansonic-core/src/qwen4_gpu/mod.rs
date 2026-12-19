@@ -348,6 +348,11 @@ struct Q4Kernels {
     pf_qsa_flash_attn_2q_sparse_fp4: VerifiedCuFunction,
     pf_qsa_flash_attn_2q_pdl: VerifiedCuFunction,
     pf_qsa_select_top512_fast: VerifiedCuFunction,
+    pf_qsa_select_top512_cluster_8: Option<VerifiedCuFunction>,
+    pf_qsa_select_top512_cluster_4: Option<VerifiedCuFunction>,
+    pf_qsa_select_top512_cluster_2: Option<VerifiedCuFunction>,
+    /// Cached `(cap8, cap4, cap2)` max concurrent active clusters (`#1209`).
+    qsa_cluster_caps: (u32, u32, u32),
     pf_gdn_wy_prep_vconv_chunk64: VerifiedCuFunction,
     pf_gdn_wy_scan_128cta_chunk64: VerifiedCuFunction,
     pf_gdn_wy_prep_vconv_chunk64_fp8: VerifiedCuFunction,
@@ -709,6 +714,21 @@ impl Q4Kernels {
                 f
             },
             pf_qsa_select_top512_fast: load("q4_pf_qsa_select_top512_fast")?,
+            pf_qsa_select_top512_cluster_8: load("q4_pf_qsa_select_top512_cluster_8").ok(),
+            pf_qsa_select_top512_cluster_4: load("q4_pf_qsa_select_top512_cluster_4").ok(),
+            pf_qsa_select_top512_cluster_2: load("q4_pf_qsa_select_top512_cluster_2").ok(),
+            qsa_cluster_caps: {
+                let c8 = load("q4_pf_qsa_select_top512_cluster_8")
+                    .ok()
+                    .map_or(0, |f| ctx.max_active_clusters(f.func, 8, 256, 0));
+                let c4 = load("q4_pf_qsa_select_top512_cluster_4")
+                    .ok()
+                    .map_or(0, |f| ctx.max_active_clusters(f.func, 4, 256, 0));
+                let c2 = load("q4_pf_qsa_select_top512_cluster_2")
+                    .ok()
+                    .map_or(0, |f| ctx.max_active_clusters(f.func, 2, 256, 0));
+                (c8, c4, c2)
+            },
             pf_gdn_wy_prep_vconv_chunk64: {
                 let f = load("q4_pf_gdn_wy_prep_vconv_chunk64")?;
                 unsafe {
@@ -2392,6 +2412,52 @@ impl Qwen4GpuEngine {
             );
         }
         self.launch_3d(func, gx, gy, 1, bx, args)
+    }
+
+    /// Wave-adaptive QSA Top-512 launcher (`#1209`, clean-room `basalt#3248`).
+    /// Picks the largest `CL_N ∈ {8, 4, 2}` whose 1-wave active cluster capacity holds `nq`,
+    /// falling back to `1-CTA` `q4_pf_qsa_select_top512_fast` when short-context, overloaded,
+    /// or missing cluster support.
+    #[track_caller]
+    pub(super) fn launch_qsa_select_top512(
+        &self,
+        nq: u32,
+        max_blocks: usize,
+        args: &mut [*mut c_void],
+    ) -> Result<(), String> {
+        let (cap8, cap4, cap2) = self.fns.qsa_cluster_caps;
+        let has_ex = self.ctx.api.cuLaunchKernelEx.is_some();
+        let cl_n = if has_ex && self.ctx.cluster_launch_supported {
+            crate::generated_low_ir::select_qsa_cluster_width_1209_ir(
+                nq as u64,
+                max_blocks as u64,
+                cap8 as u64,
+                cap4 as u64,
+                cap2 as u64,
+                false,
+            ) as u32
+        } else {
+            1
+        };
+        let cluster_fn = match cl_n {
+            8 => self.fns.pf_qsa_select_top512_cluster_8,
+            4 => self.fns.pf_qsa_select_top512_cluster_4,
+            2 => self.fns.pf_qsa_select_top512_cluster_2,
+            _ => None,
+        };
+        if let Some(f) = cluster_fn {
+            return crate::cuda_ffi::launch_pdl_cluster_3d(
+                &self.ctx,
+                self.ctx.compute_stream,
+                f.func,
+                (cl_n, nq, 1),
+                cl_n,
+                256,
+                0,
+                args,
+            );
+        }
+        self.launch_pdl(self.fns.pf_qsa_select_top512_fast, 1, nq, 256, args)
     }
 
     #[track_caller]

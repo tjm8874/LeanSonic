@@ -1608,3 +1608,13 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   Lean 4 specs (`DiskEvictAndPrefixReuse.lean`, `SingleFlightAligned1058.lean`,
   `LiveSplitPrefixReuse1193.lean`) and Rust/CUDA wiring were authored completely from scratch for
   LeanSonic; zero external code was copied.
+
+## Wave-Adaptive Thread-Block Cluster QSA Top-512 (`#1209`)
+
+- **Clean-room architectural inspiration:** *Basalt* (`jesdga95/basalt`, PR `#3248`,
+  `MIT License` — adapting QSA top-k cluster width `CL_N ∈ {8, 4, 2}` to one GPU wave via runtime
+  `cuOccupancyMaxActiveClusters`) and *TensorFold* (`ashhart/TensorFold`, PR `#10369`,
+  `Apache-2.0 License` — CUDA Graph DSMEM capture safety fallback). LeanSonic's pure inline-PTX
+  cluster kernel (`q4_pf_qsa_select_top512_cluster_{8,4,2}` with ascending `blk_idx` tie-breaking),
+  `CrossSkuPortability.lean` proofs (`select_qsa_cluster_width_1209_ir`), and `cuda_ffi.rs` launch
+  wrappers were authored completely from scratch for LeanSonic; zero external code was copied.

@@ -4377,6 +4377,14 @@ pub const fn bytecode_is_full_attn_visit_1198_ir(v: u64) -> bool {
     (((match (v).checked_rem(4u64) { Some(v) => v, None => 0u64 })) == (3u64))
 }
 
+/// Wave-adaptive QSA Top-512 thread-block cluster width selector (CL_N in {1,2,4,8}) (#1209).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn select_qsa_cluster_width_1209_ir(nq: u64, max_blocks: u64, cap8: u64, cap4: u64, cap2: u64, capturing: bool) -> u64 {
+    (if (capturing || (((max_blocks) < (16384u64)) || ((nq) == (0u64)))) { 1u64 } else { (if ((nq) <= (cap8)) { 8u64 } else { (if ((nq) <= (cap4)) { 4u64 } else { (if ((nq) <= (cap2)) { 2u64 } else { 1u64 }) }) }) })
+}
+
 /// Caps speculative draft width k by rem_new - 1 and (when thinking with budget) rem_budget - 1 (#1210).
 #[inline]
 #[rustfmt::skip]

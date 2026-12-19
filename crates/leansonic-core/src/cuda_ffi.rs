@@ -53,6 +53,12 @@ pub const CU_STREAM_NON_BLOCKING: c_uint = CU_STREAM_NON_BLOCKING_SSOT;
 pub const CU_EVENT_DISABLE_TIMING: c_uint = CU_EVENT_DISABLE_TIMING_SSOT;
 pub const CU_STREAM_CAPTURE_MODE_GLOBAL: c_int = CU_STREAM_CAPTURE_MODE_GLOBAL_SSOT;
 pub const CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION: c_int = CU_LAUNCH_ATTR_PDL_SSOT;
+/// CUDA Driver API `CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION` (`4`, verified in CUDA 13.0 `<cuda.h>`, `#1209`).
+pub const CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION: c_int = 4;
+/// CUDA Driver API `CU_DEVICE_ATTRIBUTE_CLUSTER_LAUNCH` (`120`, verified in CUDA 13.0 `<cuda.h>`, `#1209`).
+pub const CU_DEVICE_ATTRIBUTE_CLUSTER_LAUNCH: c_int = 120;
+/// CUDA Driver API `CU_STREAM_CAPTURE_STATUS_NONE` (`0`, verified in CUDA 13.0 `<cuda.h>`, `#1209`).
+pub const CU_STREAM_CAPTURE_STATUS_NONE: c_int = 0;
 pub const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = CU_DEV_ATTR_SM_COUNT_SSOT;
 pub const CU_DEVICE_ATTRIBUTE_INTEGRATED: c_int = CU_DEV_ATTR_INTEGRATED_SSOT;
 pub const CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE: c_int = CU_DEV_ATTR_L2_CACHE_SIZE_SSOT;
@@ -179,8 +185,17 @@ pub fn resolve_nvrtc_blackwell_targets(
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct CUlaunchAttributeClusterDim {
+    pub x: c_uint,
+    pub y: c_uint,
+    pub z: c_uint,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub union CUlaunchAttributeValue {
     pub programmatic_stream_serialization_allowed: c_int,
+    pub cluster_dim: CUlaunchAttributeClusterDim,
     pub raw: [u64; 8],
 }
 
@@ -199,6 +214,17 @@ impl CUlaunchAttribute {
         val.programmatic_stream_serialization_allowed = 1;
         Self {
             id: CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION,
+            pad: [0; 4],
+            value: val,
+        }
+    }
+
+    #[inline]
+    pub fn cluster_dimension(x: u32, y: u32, z: u32) -> Self {
+        let mut val = CUlaunchAttributeValue { raw: [0; 8] };
+        val.cluster_dim = CUlaunchAttributeClusterDim { x, y, z };
+        Self {
+            id: CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
             pad: [0; 4],
             value: val,
         }
@@ -342,6 +368,9 @@ pub struct CudaApi {
             *mut *mut c_void,
         ) -> CUresult,
     >,
+    pub cuOccupancyMaxActiveClusters:
+        Option<unsafe extern "C" fn(*mut c_int, CUfunction, *const CUlaunchConfig) -> CUresult>,
+    pub cuStreamIsCapturing: Option<unsafe extern "C" fn(CUstream, *mut c_int) -> CUresult>,
     pub cuStreamCreate: unsafe extern "C" fn(*mut CUstream, c_uint) -> CUresult,
     pub cuStreamSynchronize: unsafe extern "C" fn(CUstream) -> CUresult,
     pub cuEventCreate: unsafe extern "C" fn(*mut CUevent, c_uint) -> CUresult,
@@ -410,6 +439,7 @@ pub struct CudaContextHandle {
     pub device_uuid: String,
     pub l2_cache_bytes: usize,
     pub vmm_generic_compression_supported: bool,
+    pub cluster_launch_supported: bool,
     pub vmm_comp_requested_granules: AtomicUsize,
     pub vmm_comp_granted_granules: AtomicUsize,
     pub compute_stream: CUstream,
@@ -469,6 +499,8 @@ impl CudaContextHandle {
                 cuFuncSetAttribute: load_sym(lib, "cuFuncSetAttribute")?,
                 cuLaunchKernel: load_sym(lib, "cuLaunchKernel")?,
                 cuLaunchKernelEx: load_sym(lib, "cuLaunchKernelEx").ok(),
+                cuOccupancyMaxActiveClusters: load_sym(lib, "cuOccupancyMaxActiveClusters").ok(),
+                cuStreamIsCapturing: load_sym(lib, "cuStreamIsCapturing").ok(),
                 cuStreamCreate: load_sym(lib, "cuStreamCreate")?,
                 cuStreamSynchronize: load_sym(lib, "cuStreamSynchronize")?,
                 cuEventCreate: load_sym(lib, "cuEventCreate")?,
@@ -601,6 +633,14 @@ impl CudaContextHandle {
                 false
             };
 
+            let cluster_launch_supported = if let Some(attr_fn) = api.cuDeviceGetAttribute {
+                let mut cl_raw: c_int = 0;
+                attr_fn(&mut cl_raw, CU_DEVICE_ATTRIBUTE_CLUSTER_LAUNCH, dev) == CUDA_SUCCESS
+                    && cl_raw != 0
+            } else {
+                false
+            };
+
             let mut handle = Self {
                 api,
                 device: dev,
@@ -609,6 +649,7 @@ impl CudaContextHandle {
                 device_uuid,
                 l2_cache_bytes,
                 vmm_generic_compression_supported,
+                cluster_launch_supported,
                 vmm_comp_requested_granules: AtomicUsize::new(0),
                 vmm_comp_granted_granules: AtomicUsize::new(0),
                 compute_stream: core::ptr::null_mut(),
@@ -628,6 +669,57 @@ impl CudaContextHandle {
 
     pub fn bind_current(&self) -> Result<(), String> {
         unsafe { check_cu((self.api.cuCtxSetCurrent)(self.ctx), "cuCtxSetCurrent") }
+    }
+
+    /// Queries the maximum concurrent active clusters of size `(cluster_x, 1, 1)` on this GPU (`#1209`).
+    /// Returns `0` when cluster launch or `cuOccupancyMaxActiveClusters` is unavailable.
+    pub(crate) fn max_active_clusters(
+        &self,
+        func: CUfunction,
+        cluster_x: u32,
+        block_x: u32,
+        dynamic_smem_bytes: u32,
+    ) -> u32 {
+        if !self.cluster_launch_supported || cluster_x < 2 {
+            return 0;
+        }
+        let Some(occ_fn) = self.api.cuOccupancyMaxActiveClusters else {
+            return 0;
+        };
+        let mut attr = CUlaunchAttribute::cluster_dimension(cluster_x, 1, 1);
+        let cfg = CUlaunchConfig {
+            gridDimX: cluster_x,
+            gridDimY: 1,
+            gridDimZ: 1,
+            blockDimX: block_x,
+            blockDimY: 1,
+            blockDimZ: 1,
+            sharedMemBytes: dynamic_smem_bytes,
+            _pad0: 0,
+            hStream: core::ptr::null_mut(),
+            attrs: &mut attr,
+            numAttrs: 1,
+            _pad1: 0,
+        };
+        let mut num_clusters: c_int = 0;
+        let rc = unsafe { occ_fn(&mut num_clusters, func, &cfg) };
+        if rc == CUDA_SUCCESS && num_clusters > 0 {
+            num_clusters as u32
+        } else {
+            0
+        }
+    }
+
+    /// Returns `true` when `stream` is currently capturing a CUDA Graph (`#1209`).
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn is_stream_capturing(&self, stream: CUstream) -> bool {
+        let Some(cap_fn) = self.api.cuStreamIsCapturing else {
+            return false;
+        };
+        let mut status: c_int = CU_STREAM_CAPTURE_STATUS_NONE;
+        let rc = unsafe { cap_fn(stream, &mut status) };
+        rc == CUDA_SUCCESS && status != CU_STREAM_CAPTURE_STATUS_NONE
     }
 
     pub fn device_attr(&self, attr: c_int) -> Option<i32> {
@@ -2942,6 +3034,63 @@ pub(crate) fn launch_pdl_3d(
 ) -> Result<(), String> {
     let contract = CudaLaunchContract::new(grid, block, 0, shared_mem_bytes, false, 0);
     launch_pdl_3d_with_contract(ctx, stream, func, contract, params)
+}
+
+/// Programmatic dependent launch + thread-block cluster (`numAttrs = 2`, `#1209`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn launch_pdl_cluster_3d(
+    ctx: &CudaContextHandle,
+    stream: CUstream,
+    func: CUfunction,
+    grid: (u32, u32, u32),
+    cluster_x: u32,
+    block: u32,
+    shared_mem_bytes: u32,
+    params: &mut [*mut c_void],
+) -> Result<(), String> {
+    let contract = CudaLaunchContract::new(grid, block, 0, shared_mem_bytes, false, 0);
+    contract.verify("launch_pdl_cluster_3d")?;
+    if cluster_x < 2 || !grid.0.is_multiple_of(cluster_x) {
+        return Err(format!(
+            "invalid cluster_x={cluster_x} for grid_x={}",
+            grid.0
+        ));
+    }
+    let launch_ex = ctx
+        .api
+        .cuLaunchKernelEx
+        .ok_or_else(|| "cuLaunchKernelEx unavailable".to_string())?;
+    let mut attrs = [
+        CUlaunchAttribute::programmatic_stream_serialization(),
+        CUlaunchAttribute::cluster_dimension(cluster_x, 1, 1),
+    ];
+    let cfg = CUlaunchConfig {
+        gridDimX: contract.grid_x,
+        gridDimY: contract.grid_y,
+        gridDimZ: contract.grid_z,
+        blockDimX: contract.block_x,
+        blockDimY: 1,
+        blockDimZ: 1,
+        sharedMemBytes: contract.dynamic_smem_bytes,
+        _pad0: 0,
+        hStream: stream,
+        attrs: attrs.as_mut_ptr(),
+        numAttrs: 2,
+        _pad1: 0,
+    };
+    unsafe {
+        check_cu(
+            launch_ex(&cfg, func, params.as_mut_ptr(), core::ptr::null_mut()),
+            &format!(
+                "cuLaunchKernelEx(cluster={cluster_x}, grid=({},{},{}), block={}, smem={})",
+                contract.grid_x,
+                contract.grid_y,
+                contract.grid_z,
+                contract.block_x,
+                contract.dynamic_smem_bytes
+            ),
+        )
+    }
 }
 
 /// Shared Planar `Q8_64` GPU weight buffer (`codes [rows, cols] i8` + `scales [rows, cols / 64] f32`,
