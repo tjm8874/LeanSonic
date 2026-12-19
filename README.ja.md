@@ -2,7 +2,7 @@
 
 LeanSonic は、NVIDIA Blackwell GPU（`sm_120a` / `sm_121a`）向けに構築された **Lean 4 形式検証済み・外部依存ゼロの純 Rust / CUDA 推論エンジン** です。形式証明と自律最適化パイプラインを組み合わせ、次世代ハイブリッド MoE / Looped LLM（**`Qwen4-35B-A3B`**・**`Inkling-2-Mini`**・**`Qwen3.8-Flash-Next`**）をビット完全一致（`0-ULP`）のまま高速実行します。
 
-**[English](./README.md)** | [日本語ドキュメント](./README.ja.md) | **[最新リリース (`v3.6.1`)](https://github.com/tjm8874/LeanSonic/releases/tag/v3.6.1)** | **[`v3.0.0` アーキテクチャ](./docs/V3_ARCHITECTURE.md)** | **[全リリース履歴索引 (`v0.1.0`〜`v3.6.1`)](./docs/releases/INDEX.ja.md)** | **[カーネル＆アーキテクチャ逆引き地図](./docs/ARCHITECTURE_AND_KERNEL_MAP.md)**
+**[English](./README.md)** | [日本語ドキュメント](./README.ja.md) | **[最新リリース (`v3.6.2`)](https://github.com/tjm8874/LeanSonic/releases/tag/v3.6.2)** | **[`v3.0.0` アーキテクチャ](./docs/V3_ARCHITECTURE.md)** | **[全リリース履歴索引 (`v0.1.0`〜`v3.6.2`)](./docs/releases/INDEX.ja.md)** | **[カーネル＆アーキテクチャ逆引き地図](./docs/ARCHITECTURE_AND_KERNEL_MAP.md)**
 
 ---
 
@@ -173,15 +173,15 @@ VRAM 容量別の推奨構成・テキスト専用軽量パック作成（`pytho
 
 ## 最新リリース（直近 5 件）
 
-全リリース履歴（`v0.1.0`〜`v3.6.1`）：**[GitHub Releases](https://github.com/tjm8874/LeanSonic/releases)** • **[`docs/releases/INDEX.ja.md`](./docs/releases/INDEX.ja.md)**（[English Index](./docs/releases/INDEX.md)）。
+全リリース履歴（`v0.1.0`〜`v3.6.2`）：**[GitHub Releases](https://github.com/tjm8874/LeanSonic/releases)** • **[`docs/releases/INDEX.ja.md`](./docs/releases/INDEX.ja.md)**（[English Index](./docs/releases/INDEX.md)）。
 
 | リリース | 日時 (UTC) | ハイライト | レポート |
 | :--- | :---: | :--- | :---: |
+| **`v3.6.2`** | `2026-12-19` | **16 GB 統合 40 層 clock-LFU NVFP4 キャッシュ（`#1191` ＋ `#1218` pre-warm `43,921→241` `-19.4%` / `16K` DF2 `+10.3%` ＋ `#1219` `reduce8_shared_lut` `C=4` `+3.18%`）・Cluster QSA Top-512（`#1209` `-88.6%` ＋ `#1221` 128K decode `+7.60%`）・Live `t=1..2` Tail-Only Prefill（`#1207` `-93%〜-96.7%`）・`Inkling-2` Lean 4 SSOT（`#1208`）・堅牢化＆Hot-Path（`#1210`/`#1220`/`#1222`〜`#1224`/`#1216`）・Lean 4 `120` モジュール（`7,642` 定理）**: `13` PR、`0-ULP` | [JA](./docs/releases/v3.6.2_report.ja.md) / [EN](./docs/releases/v3.6.2_report.md) |
 | **`v3.6.1`** | `2026-12-18` | **Live 分割プレフィックス再利用（`#1193`：TTFT `-92.5%〜-94.4%` ＆ `#1032` 修正）・NVMe `MADV_HUGEPAGE` THP オプトイン（`#1183`：warm `-22.16%` / cold `-14.79%` `6/6`、`minflt -99.65%`）・BF16 非正規数修正（`#1181`）・ガード変異監査（`#1197`：生存 `0`）・`SESpec`+`AuXSpec` パイロット（`#1198`：`9 → 1`）・`MR-1`〜`MR-7` 監査（`#1199`）・Lean 4 `119` モジュール（`7,454` 証明済）**: `6` PR、`0-ULP` | [JA](./docs/releases/v3.6.1_report.ja.md) / [EN](./docs/releases/v3.6.1_report.md) |
 | **`v3.6.0`** | `2026-12-18` | **`RTX PRO 5000` `NVFP4` 全 8/8 勝・`INT8` `7/8` 勝（計 `15/16` vs `Basalt v0.8.0`）、`PRO 4500` `5/6` 勝（`prose 400.3` / `struct 882.3`）、`HC` `sm9k`/`sm7k` `.cs`（`#1194`）、Adaptive Q6 汎用化（`#1188`）、`PDL` 競合修正（`#1184`）、`DF2` Prefill（`#1185`/`#1186` `+12.8%`）、`16 GB` `C=4` 修正（`#1192`）、`REAP`（`#1160`）、NVMe（`#1150`/`#1151`/`#1163`/`#1182`）、および Lean 4 `117` モジュール（`7,394` 証明済・Critical 4 軸 `100.0%`）**: `36` PR、`0-ULP`、`memcheck 0 errors` | [JA](./docs/releases/v3.6.0_report.ja.md) / [EN](./docs/releases/v3.6.0_report.md) |
 | **`v3.5.0`** | `2026-12-17` | **8×128 共有 Q6＆適応ツリー検証（PR `#1108`：`PRO 4500` `conv +15.2%`・`prose +11.2%`・`struct 878.6 +6.3%`、`5/6` 勝）＋ `PRO 5000` 新記録（`16K NVFP4` `29,760`・`64K` `28,089`・`C=32 INT8` `6,487` dec / `6,336` E2E `+20.3%`、`21/24` 勝）＋ マルチターン/NVMe `0-ULP`（`#1045`〜`#1098`、TTFT `-96.6%`）＋ セルフホスト並列 CI（`3×`）＋ `96` モジュール（`6,605` 件）**: `27` PR、`0-ULP`、`memcheck 0 errors` | [JA](./docs/releases/v3.5.0_report.ja.md) / [EN](./docs/releases/v3.5.0_report.md) |
 | **`v3.4.0`** | `2026-12-17` | **`C=1` `DFlash2` 逆転（PR `#1054`：`1,148.5` INT8 `+7.0%`・`1,136.5` NVFP4 `+8.1%`、`prose` `452.7` `+4.8%`）＋ `C=32` 新記録 `6,558` dec / `6,403` E2E（`+19.9%`、`PRO 5000` `21/24` 勝）＋ Critical Domain SSOT `100.0%`（`79` モジュール / 警告 `0`）＋ JSON `+504%` ＋ `LaunchContract`＆`0-ULP` 再利用（`#1001`〜`#1061`）**: `26` PR、`0-ULP`、`memcheck 0 errors` | [JA](./docs/releases/v3.4.0_report.ja.md) / [EN](./docs/releases/v3.4.0_report.md) |
-| **`v3.3.0`** | `2026-12-16` | **Dual-Blackwell `Basalt v0.8.0` 対決（`C=32` `6,341` dec / `6,199` E2E `+17.7%` 全 8 勝逆転、Solo `307.6` `+11.5%`、16 GB `FLIST` `499.4` DF2 `+11.0%` / `C=4` `510.5`）＋ Critical Domain Lean 4 SSOT（`#979`/`#995`/`#999`・`100.0%` 接続）＋ JSON 文法高速化（`#968`〜`#988`、`anyOf` `3.40×`・`AnyJsonObj` `+61.7%`）＋ 4-GPU 監査（`#967`/`#976`/`#978`）**: `14` PR、`68` モジュール、`0-ULP`、`memcheck 0 errors` | [JA](./docs/releases/v3.3.0_report.ja.md) / [EN](./docs/releases/v3.3.0_report.md) |
 
 ---
 
