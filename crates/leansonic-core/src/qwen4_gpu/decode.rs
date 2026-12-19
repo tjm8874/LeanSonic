@@ -1148,8 +1148,12 @@ impl Qwen4GpuEngine {
 
         self.sync_bkv_qsa_step_meta(tok)?;
         let want_sparse = self.bounded_kv.is_none() && self.pos >= 2048;
-        if self.decode_sparse_active != want_sparse {
+        let want_qsa_cluster = want_sparse && self.pos >= 24_576;
+        if self.decode_sparse_active != want_sparse
+            || self.decode_qsa_cluster_active != want_qsa_cluster
+        {
             self.decode_sparse_active = want_sparse;
+            self.decode_qsa_cluster_active = want_qsa_cluster;
             self.decode_graph_logits = [None, None];
             self.decode_graph_nologits = [None, None];
             self.decode_prefix_graph = [None, None];

@@ -1333,6 +1333,7 @@ pub struct Qwen4GpuEngine {
     pub(super) use_sh_overlap: bool,
     pub(super) ssm_parity: u8,
     pub(super) decode_sparse_active: bool,
+    pub(super) decode_qsa_cluster_active: bool,
     pub(super) verify_sparse_active: bool,
     pub(super) sampling_temp: f32,
     pub(super) sampling_top_p: f32,
