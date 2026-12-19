@@ -3111,7 +3111,8 @@ impl Qwen4GpuEngine {
             let mut es = eff_es;
             let mut mb = mid_buf_ptr;
             let mut is_2t_up_i32 = 1i32;
-            let mut a1: [*mut c_void; 11] = [
+            let mut slot_lut_ptr: CUdeviceptr = 0;
+            let mut a1: [*mut c_void; 12] = [
                 (&mut gu as *mut CUdeviceptr).cast(),
                 (&mut gusc as *mut CUdeviceptr).cast(),
                 (&mut gusc2 as *mut CUdeviceptr).cast(),
@@ -3123,6 +3124,7 @@ impl Qwen4GpuEngine {
                 (&mut es as *mut CUdeviceptr).cast(),
                 (&mut mb as *mut CUdeviceptr).cast(),
                 (&mut is_2t_up_i32 as *mut i32).cast(),
+                (&mut slot_lut_ptr as *mut CUdeviceptr).cast(),
             ];
             self.launch_pdl_dyn(
                 self.fns.pf_moe_nvfp4_up_w4a4_bm64,
@@ -3144,7 +3146,8 @@ impl Qwen4GpuEngine {
             let mut et = eff_et;
             let mut es = eff_es;
             let mut mb = mid_buf_ptr;
-            let mut a1: [*mut c_void; 10] = [
+            let mut slot_lut_ptr: CUdeviceptr = 0;
+            let mut a1: [*mut c_void; 11] = [
                 (&mut gu as *mut CUdeviceptr).cast(),
                 (&mut gusc as *mut CUdeviceptr).cast(),
                 (&mut gusc2 as *mut CUdeviceptr).cast(),
@@ -3155,6 +3158,7 @@ impl Qwen4GpuEngine {
                 (&mut et as *mut CUdeviceptr).cast(),
                 (&mut es as *mut CUdeviceptr).cast(),
                 (&mut mb as *mut CUdeviceptr).cast(),
+                (&mut slot_lut_ptr as *mut CUdeviceptr).cast(),
             ];
             self.launch(
                 self.fns.vf_moe_nvfp4_up_mxf4_n8,
@@ -3237,7 +3241,8 @@ impl Qwen4GpuEngine {
             let mut et = eff_et;
             let mut es = eff_es;
             let mut bp = down_part_ptr;
-            let mut a2: [*mut c_void; 9] = [
+            let mut slot_lut_ptr: CUdeviceptr = 0;
+            let mut a2: [*mut c_void; 10] = [
                 (&mut dn as *mut CUdeviceptr).cast(),
                 (&mut dnsc as *mut CUdeviceptr).cast(),
                 (&mut mc as *mut CUdeviceptr).cast(),
@@ -3247,6 +3252,7 @@ impl Qwen4GpuEngine {
                 (&mut et as *mut CUdeviceptr).cast(),
                 (&mut es as *mut CUdeviceptr).cast(),
                 (&mut bp as *mut CUdeviceptr).cast(),
+                (&mut slot_lut_ptr as *mut CUdeviceptr).cast(),
             ];
             self.launch_pdl(
                 self.fns.vf_moe_nvfp4_down_mxf4_n8,

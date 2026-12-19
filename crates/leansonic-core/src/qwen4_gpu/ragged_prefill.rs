@@ -709,7 +709,13 @@ impl Q4PrefillScratch {
                 let eff_free = free_vram.saturating_sub(reserve_extra_bytes);
                 let kib_per_tok: usize = if use_wy_fp8 { 196 } else { 212 };
                 let usable_kib = eff_free.saturating_sub(144 * mib) / 1024;
-                ((usable_kib / kib_per_tok) & !63).clamp(256, 5504)
+                // Under unified 40-layer NVFP4 cache (`#1191`), `eff_free >= 4 GiB` allows 1-chunk 16K prefill.
+                let cap_b = if eff_free >= 4 * gib {
+                    Q4_PF_MAX_B_72G
+                } else {
+                    5504
+                };
+                ((usable_kib / kib_per_tok) & !63).clamp(256, cap_b)
             } else if free_vram >= 640 * mib {
                 2048
             } else if free_vram >= 380 * mib {
@@ -733,6 +739,7 @@ impl Q4PrefillScratch {
             1024
         };
         let default_b = match req_b_opt {
+            Some(req_b) if req_b > 8192 => req_b.next_multiple_of(64).min(max_allowed_b),
             Some(req_b) => req_b
                 .max(32)
                 .checked_next_power_of_two()

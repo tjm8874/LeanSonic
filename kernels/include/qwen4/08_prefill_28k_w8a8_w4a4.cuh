@@ -2750,7 +2750,8 @@ extern "C" __global__ void __launch_bounds__(512, 1) q4_pf_moe_nvfp4_up_w4a4_bm6
     const int* exp_tok_idx,                   // [B * 8]
     const int* exp_slot_idx,                  // [B * 8]
     uint16_t* mid_bf16,                       // [B, 8, 512] BF16
-    int32_t is_2term) {
+    int32_t is_2term,
+    const int* __restrict__ slot_lut) {       // Optional [256] expert -> global cache slot (#1191)
     using namespace q4_mxf4;
     (void)exp_slot_idx;
     q4_pdl_wait();
@@ -2803,6 +2804,7 @@ extern "C" __global__ void __launch_bounds__(512, 1) q4_pf_moe_nvfp4_up_w4a4_bm6
             (q_mode == 2) ? exp_offsets[8193 + u_idx]
           : ((q_mode == 1) ? exp_offsets[4097 + u_idx] : exp_offsets[258 + u_idx]));
         const int exp = static_cast<int>(pk >> 16);
+        const int w_exp = (slot_lut != nullptr) ? slot_lut[exp] : exp;
         const int beg = exp_offsets[exp];
         const int end = exp_offsets[exp + 1];
 
@@ -2820,10 +2822,10 @@ extern "C" __global__ void __launch_bounds__(512, 1) q4_pf_moe_nvfp4_up_w4a4_bm6
             const int w_r4 = tid >> 2; // 0..127 (`0..63` gate, `64..127` up, all 512 threads!)
             const int w_q4 = tid & 3;
             const int w_swz4 = w_q4 ^ ((w_r4 >> 1) & 3);
-            const uint32_t w_row_glob4 = static_cast<uint32_t>(exp * (2 * kQ4MoeFf)
+            const uint32_t w_row_glob4 = static_cast<uint32_t>(w_exp * (2 * kQ4MoeFf)
                 + ((w_r4 < 64) ? (bn + w_r4) : (kQ4MoeFf + bn + (w_r4 - 64))));
             const uint32_t wsc_row_glob1 = (tid < 128)
-                ? static_cast<uint32_t>(exp * (2 * kQ4MoeFf)
+                ? static_cast<uint32_t>(w_exp * (2 * kQ4MoeFf)
                    + ((tid < 64) ? (bn + tid) : (kQ4MoeFf + bn + (tid - 64))))
                 : 0u;
 
@@ -2985,8 +2987,8 @@ extern "C" __global__ void __launch_bounds__(512, 1) q4_pf_moe_nvfp4_up_w4a4_bm6
                 __syncthreads();
 
                 if (cnt_wt > 0) {
-                    const float g_sc2 = gate_up_sc2[exp * 2 + 0];
-                    const float u_sc2 = gate_up_sc2[exp * 2 + 1];
+                    const float g_sc2 = gate_up_sc2[w_exp * 2 + 0];
+                    const float u_sc2 = gate_up_sc2[w_exp * 2 + 1];
                     #pragma unroll
                     for (int nt = 0; nt < 8; ++nt) {
                         #pragma unroll
@@ -3029,12 +3031,12 @@ extern "C" __global__ void __launch_bounds__(512, 1) q4_pf_moe_nvfp4_up_w4a4_bm6
         } else {
             const int w_loc = (tid < 256) ? (tid >> 1) : 0; // 0..127 (`0..63` gate, `64..127` up)
             const int wq2 = tid & 1;
-            const size_t w_row_glob = static_cast<size_t>(exp) * (2 * kQ4MoeFf)
+            const size_t w_row_glob = static_cast<size_t>(w_exp) * (2 * kQ4MoeFf)
                 + static_cast<size_t>((w_loc < 64) ? (bn + w_loc) : (kQ4MoeFf + bn + (w_loc - 64)));
             const int w_swz = wq2 ^ ((w_loc >> 2) & 1);
             const int wsc_loc = (tid >= 256 && tid < 384) ? (tid - 256) : -1;
             const size_t wsc_row_glob = (wsc_loc >= 0)
-                ? (static_cast<size_t>(exp) * (2 * kQ4MoeFf)
+                ? (static_cast<size_t>(w_exp) * (2 * kQ4MoeFf)
                    + static_cast<size_t>((wsc_loc < 64) ? (bn + wsc_loc) : (kQ4MoeFf + bn + (wsc_loc - 64))))
                 : 0u;
             const int tile_step = (q_mode == 0) ? 64 : 128;
@@ -3160,8 +3162,8 @@ extern "C" __global__ void __launch_bounds__(512, 1) q4_pf_moe_nvfp4_up_w4a4_bm6
                 __syncthreads();
 
                 if (cnt_wt > 0) {
-                    const float g_sc2 = gate_up_sc2[exp * 2 + 0];
-                    const float u_sc2 = gate_up_sc2[exp * 2 + 1];
+                    const float g_sc2 = gate_up_sc2[w_exp * 2 + 0];
+                    const float u_sc2 = gate_up_sc2[w_exp * 2 + 1];
                     #pragma unroll
                     for (int sr = 0; sr < 2; ++sr) {
                         #pragma unroll
@@ -3232,7 +3234,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_moe_nvfp4_down_w4a4_b
     const int* exp_slot_idx,                  // [B * 8]
     float* branch_out,                        // [B, 8, 2048] packed E4M3 (when branch_sc_f16 != nullptr) or BF16
     int32_t is_2term,
-    uint16_t* branch_sc_f16) {                // Optional [B * 8, 64] FP16 block-32 scales!
+    uint16_t* branch_sc_f16,                  // Optional [B * 8, 64] FP16 block-32 scales!
+    const int* __restrict__ slot_lut) {       // Optional [256] expert -> global cache slot (#1191)
     using namespace q4_mxf4;
     q4_pdl_wait();
     const int total_pairs = exp_offsets[256];
@@ -3289,6 +3292,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_moe_nvfp4_down_w4a4_b
             (q_mode == 2) ? exp_offsets[8193 + u_idx]
           : ((q_mode == 1) ? exp_offsets[4097 + u_idx] : exp_offsets[258 + u_idx]));
         const int exp = static_cast<int>(pk >> 16);
+        const int w_exp = (slot_lut != nullptr) ? slot_lut[exp] : exp;
         const int mt_beg = static_cast<int>(pk & 0xFFFFu);
         const int beg = exp_offsets[exp];
         const int end = exp_offsets[exp + 1];
@@ -3298,12 +3302,12 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_moe_nvfp4_down_w4a4_b
         if (mt_beg >= mt_end) continue;
 
         // Preload ALL `8` K-stages (`K = 512`) of `128` `down` weights + scales ONCE per `job`!
-        const size_t w_row_glob = static_cast<size_t>(exp) * kQ4D + static_cast<size_t>(bn + w_loc);
+        const size_t w_row_glob = static_cast<size_t>(w_exp) * kQ4D + static_cast<size_t>(bn + w_loc);
         #pragma unroll
         for (int ks64 = 0; ks64 < 8; ++ks64) {
             q4_cp_async_16B(&sm_w_all[ks64][w_loc][w_swz], down_u128 + w_row_glob * 16u + ks64 * 2 + wq2);
         }
-        const size_t wsc_row_glob = static_cast<size_t>(exp) * kQ4D + static_cast<size_t>(bn + sc_r);
+        const size_t wsc_row_glob = static_cast<size_t>(w_exp) * kQ4D + static_cast<size_t>(bn + sc_r);
         #pragma unroll
         for (int g4 = 0; g4 < 4; ++g4) {
             const int ks = g4 * 2 + sc_k0;
@@ -3328,7 +3332,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_moe_nvfp4_down_w4a4_b
             const int ks = g4 * 2 + sc_k0;
             sm_wsc_all[ks][sc_r] = sanitize_ue4m3x4(sm_wsc_all[ks][sc_r]);
         }
-        const float d_sc2 = down_sc2[exp];
+        const float d_sc2 = down_sc2[w_exp];
         __syncthreads();
 
         for (int mt = mt_beg; mt < mt_end; ++mt) {

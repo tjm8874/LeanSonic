@@ -973,16 +973,26 @@ impl Qwen4GpuEngine {
         // layers can be packed into contiguous 10-layer exact `DeviceArenaPlan` groups (#772),
         // eliminating per-tensor AND per-layer CUDA 2 MiB physical granule rounding waste!
         let mut layer_use_vram = [false; Q4_LAYERS];
-        for l in 0..Q4_LAYERS {
-            let use_vram = resident_layers < target_resident
-                && ledger
-                    .try_reserve("q4_moe_layer", layer_moe_bytes[l])
-                    .is_ok();
-            layer_use_vram[l] = use_vram;
-            if use_vram {
-                resident_layers += 1;
-            } else {
-                spilled_layers += 1;
+        let unified_nvfp4_opt = is_nvfp4
+            && target_resident < Q4_LAYERS
+            && std::env::var("LEANSONIC_NVFP4_UNIFIED_CACHE")
+                .ok()
+                .as_deref()
+                == Some("1");
+        if unified_nvfp4_opt {
+            spilled_layers = Q4_LAYERS;
+        } else {
+            for l in 0..Q4_LAYERS {
+                let use_vram = resident_layers < target_resident
+                    && ledger
+                        .try_reserve("q4_moe_layer", layer_moe_bytes[l])
+                        .is_ok();
+                layer_use_vram[l] = use_vram;
+                if use_vram {
+                    resident_layers += 1;
+                } else {
+                    spilled_layers += 1;
+                }
             }
         }
         // Build 10-layer contiguous exact arenas for VRAM-resident FLIST layers.
@@ -2190,7 +2200,7 @@ impl Qwen4GpuEngine {
         );
         let hc_bf16_env_allowed =
             std::env::var("LEANSONIC_Q4_PF_HC_BF16").ok().as_deref() != Some("0");
-        let pf_scratch = if free_after >= 2usize * 1024 * 1024 * 1024 {
+        let pf_scratch = if free_after >= 2usize * 1024 * 1024 * 1024 && !unified_nvfp4_opt {
             let all_hc_bq = !matches!(final_hc.mix_down, DenseWeight::Bf16(_))
                 && layers.iter().all(|layer| {
                     matches!(

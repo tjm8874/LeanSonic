@@ -1899,16 +1899,17 @@ __device__ __forceinline__ void q4_ldmatrix_x2_mxf4(uint32_t& r0, uint32_t& r1, 
 // Native SM120a 2-Term `mxf4nvf4.block_scale` (`m16n8k64`) Grouped NVFP4 MoE Up+Gate+SwiGLU (`#524`).
 // Grid: `(8, max_units8)`, Block: `128` (`4` warps = `64` gate + `64` up rows per CTA).
 extern "C" __global__ void __launch_bounds__(128, 4) q4_vf_moe_nvfp4_up_mxf4_n8(
-    const uint4* __restrict__ gate_up_u128,   // [256, 1024, 64]
-    const uint32_t* __restrict__ gate_up_sc4, // [256, 1024, 32]
-    const float* __restrict__ gate_up_sc2,    // [256, 2]
+    const uint4* __restrict__ gate_up_u128,   // [256 or cap, 1024, 64]
+    const uint32_t* __restrict__ gate_up_sc4, // [256 or cap, 1024, 32]
+    const float* __restrict__ gate_up_sc2,    // [256 or cap, 2]
     const uint4* __restrict__ x_codes_u128,   // [B, 128]
     const uint2* __restrict__ x_sc_u64,       // [B, 32]
     const float* __restrict__ x_gs,           // [B]
     const int* __restrict__ exp_offsets,      // [2308 + total_units8]
     const int* __restrict__ exp_tok_idx,      // [B * 8]
     const int* __restrict__ exp_slot_idx,     // [B * 8]
-    uint16_t* __restrict__ mid_bf16) {        // [B, 8, 512] BF16
+    uint16_t* __restrict__ mid_bf16,          // [B, 8, 512] BF16
+    const int* __restrict__ slot_lut) {       // Optional [256] expert -> global cache slot (#1191)
     using namespace q4_mxf4;
     const bool solo_direct = (exp_offsets == nullptr);
     const int total_units = solo_direct ? kQ4TopK : exp_offsets[2307];
@@ -1971,10 +1972,11 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_vf_moe_nvfp4_up_mxf4_n8(
         }
         __syncthreads();
 
-        const float g_sc2 = gate_up_sc2[exp * 2 + 0];
-        const float u_sc2 = gate_up_sc2[exp * 2 + 1];
+        const int w_exp = (!solo_direct && slot_lut != nullptr) ? slot_lut[exp] : exp;
+        const float g_sc2 = gate_up_sc2[w_exp * 2 + 0];
+        const float u_sc2 = gate_up_sc2[w_exp * 2 + 1];
 
-        const size_t w_row_glob = static_cast<size_t>(exp) * (2 * kQ4MoeFf)
+        const size_t w_row_glob = static_cast<size_t>(w_exp) * (2 * kQ4MoeFf)
             + static_cast<size_t>((tid < 64) ? (bn + tid) : (kQ4MoeFf + bn + (tid - 64)));
         const int w_swz0 = 0 ^ ((tid >> 2) & 1);
         const int w_swz1 = 1 ^ ((tid >> 2) & 1);
@@ -2107,15 +2109,16 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_vf_moe_nvfp4_up_mxf4_n8(
 // Multiplies by `mid_gs[pr]` only so `q4_vf_moe_reduce8_shared(..., down_sc2)` finishes in exact `k = 0..7` order!
 // Grid: `(32, max_units8)`, Block: `128` (`4` warps = `64` rows per CTA).
 extern "C" __global__ void __launch_bounds__(128, 5) q4_vf_moe_nvfp4_down_mxf4_n8(
-    const uint4* __restrict__ down_u128,      // [256, 2048, 16]
-    const uint32_t* __restrict__ down_sc4,    // [256, 2048, 8]
+    const uint4* __restrict__ down_u128,      // [256 or cap, 2048, 16]
+    const uint32_t* __restrict__ down_sc4,    // [256 or cap, 2048, 8]
     const uint4* mid_codes_u128,              // [B * 8, 32] (PDL upstream: no __restrict__)
     const uint2* mid_sc_u64,                  // [B * 8, 8]
     const float* mid_gs,                      // [B * 8]
     const int* exp_offsets,                   // [2308 + total_units8]
     const int* exp_tok_idx,                   // [B * 8]
     const int* exp_slot_idx,                  // [B * 8]
-    float* __restrict__ branch_part) {        // [B, 8, 2048]
+    float* __restrict__ branch_part,          // [B, 8, 2048]
+    const int* __restrict__ slot_lut) {       // Optional [256] expert -> global cache slot (#1191)
     using namespace q4_mxf4;
     q4_pdl_wait();
     const bool solo_direct = (exp_offsets == nullptr);
@@ -2182,9 +2185,10 @@ extern "C" __global__ void __launch_bounds__(128, 5) q4_vf_moe_nvfp4_down_mxf4_n
 
         const int w_loc = tid >> 1;     // 0..63
         const int wq2 = tid & 1;        // 0..1
-        const size_t w_row_glob = static_cast<size_t>(exp) * kQ4D + static_cast<size_t>(bn + w_loc);
+        const int w_exp = (!solo_direct && slot_lut != nullptr) ? slot_lut[exp] : exp;
+        const size_t w_row_glob = static_cast<size_t>(w_exp) * kQ4D + static_cast<size_t>(bn + w_loc);
         const int w_swz = wq2 ^ ((w_loc >> 2) & 1);
-        const size_t wsc_row_glob = (tid < 64) ? (static_cast<size_t>(exp) * kQ4D + static_cast<size_t>(bn + tid)) : 0u;
+        const size_t wsc_row_glob = (tid < 64) ? (static_cast<size_t>(w_exp) * kQ4D + static_cast<size_t>(bn + tid)) : 0u;
 
         const int xr0 = tid >> 2;       // 0..7 when tid < 32
         const int xq4 = tid & 3;

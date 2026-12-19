@@ -6,84 +6,12 @@ use crate::cuda_ffi::{check_cu, CUdeviceptr};
 use super::spilled::{Q4SpilledPrefillStager, Q4_PF_STAGE_MIN_FREE_BYTES};
 use super::*;
 
-/// Issue `#768` Track 1: Exact `md_is_fp8` / `md_is_bf16` flag selector for the `BlockQuant`
-/// `q4_pf_hc_norm4_fused_inj` path (`100%` consistent with the `Q4HcPfW8` path at `prefill.rs:1039`).
-/// Whenever `pf_moe_nvfp4_down_w4a4_bm64` emits FP8 block-32 (`!loop_on`), `0x800` MUST be passed
-/// instead of `0x100` (BF16).
-#[inline]
-pub(crate) fn pf_hc_bq_md_flags(md_is_bf16: bool, md_is_flist_fp8: bool, loop_on: bool) -> i32 {
-    if (md_is_bf16 && !loop_on) || md_is_flist_fp8 {
-        0x800
-    } else if md_is_bf16 {
-        0x100
-    } else {
-        0
-    }
-}
-
-/// The Down kernel writes block-32 FP8 only when given a scale buffer.
-/// Keep that pointer and the format consumed before PLE in sync.
-#[inline]
-fn pf_down_storage(
-    down: CUdeviceptr,
-    b: usize,
-    loop_on: bool,
-    next_hc_fuses_norm: bool,
-    fallback_flags: i32,
-) -> (CUdeviceptr, i32) {
-    if !loop_on && b >= 32 && next_hc_fuses_norm {
-        (down + (b * Q4_TOP_K * Q4_D) as u64, 0x800)
-    } else {
-        (0, fallback_flags)
-    }
-}
+#[path = "prefill_helpers.rs"]
+mod prefill_helpers;
+use prefill_helpers::pf_down_storage;
+pub(crate) use prefill_helpers::pf_hc_bq_md_flags;
 
 impl Qwen4GpuEngine {
-    // Fold the pending MoE output exactly once. Keep the same rounding, layout and
-    // packed MoE formats as prefill, without computing RMS, mixing or new gates.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn fold_before_ple(
-        &self,
-        mut state: CUdeviceptr,
-        mut branch: CUdeviceptr,
-        mut down: CUdeviceptr,
-        mut shared: CUdeviceptr,
-        mut gate: CUdeviceptr,
-        mut inj: CUdeviceptr,
-        mut flags: i32,
-        mut rows: i32,
-    ) -> Result<(), String> {
-        debug_assert!(rows > 0 && inj != 0 && (branch != 0 || down != 0));
-        let mut null: CUdeviceptr = 0;
-        let empty = (&mut null as *mut CUdeviceptr).cast();
-        let mut fmt = -1i32;
-        let mut args: [*mut c_void; 16] = [
-            (&mut state as *mut CUdeviceptr).cast(),
-            (&mut branch as *mut CUdeviceptr).cast(),
-            (&mut down as *mut CUdeviceptr).cast(),
-            (&mut shared as *mut CUdeviceptr).cast(),
-            (&mut gate as *mut CUdeviceptr).cast(),
-            (&mut inj as *mut CUdeviceptr).cast(),
-            empty,
-            empty,
-            empty,
-            empty,
-            empty,
-            empty,
-            empty,
-            (&mut fmt as *mut i32).cast(),
-            (&mut flags as *mut i32).cast(),
-            (&mut rows as *mut i32).cast(),
-        ];
-        self.launch(
-            self.fns.pf_hc_norm4_fused_inj,
-            (rows as u32).div_ceil(4),
-            1,
-            256,
-            &mut args,
-        )
-    }
-
     /// Batched Blackwell Tensor Core Prefill (`B <= 256` chunks) across all 40 layers.
     /// Amortizes dense weights by `B`, keeps GDN `ssm_state` 100% register-resident across `B`,
     /// and groups Official FP8 MoE experts across tokens. Returns greedy next token when
@@ -215,7 +143,14 @@ impl Qwen4GpuEngine {
             (pf.is_compact && !compact_16gb)
                 || (pf.is_nvfp4_compact && !nvfp4_compact_16gb)
                 || (pf.compact_wy_fp8 && !self.use_wy_fp8_prefill)
-                || (is_16gb_tier && ragged.is_none() && tokens.len() > pf.max_b && pf.max_b < 2048)
+                || (is_16gb_tier
+                    && ragged.is_none()
+                    && tokens.len() > pf.max_b
+                    && (pf.max_b < 2048
+                        || (nvfp4_compact_16gb
+                            && self.spilled_layers == Q4_LAYERS
+                            && eff_free_pf >= (4usize << 30)
+                            && pf.max_b < 16_384)))
                 || target_32g_b.is_some_and(|tb| tb > pf.max_b)
         });
         if need_scratch_realloc {
@@ -1851,6 +1786,9 @@ impl Qwen4GpuEngine {
                         256,
                         &mut args,
                     )?;
+                    if spilled_stager.is_none() && b < 128 && !self.layers[l].moe.is_resident() {
+                        let _ = self.prefetch_bevy_router_async(l, pf_top8_ids, b);
+                    }
                     let _ = self.fns.pf_moe_router_top8;
                     if fuse_r_i8 {
                         if let Some(pf_ref) = self.pf_scratch.as_ref() {
@@ -2418,11 +2356,19 @@ impl Qwen4GpuEngine {
                             {
                                 st.wait_gu_ready(cur_slot)?;
                             }
+                            let u_lut = if spilled_stager.is_none() && b < 128 && !gate_up.is_vram()
+                            {
+                                self.prepare_unified_pf_slots(l, pf_top8_ids, b)?
+                            } else {
+                                None
+                            };
                             {
                                 let (mut gu, mut gusc, mut gusc2) = if let (Some(st), Some(_)) =
                                     (spilled_stager.as_ref(), staged_slot)
                                 {
                                     (st.gu.ptr, st.gu_sc.ptr, st.gu_sc2.ptr)
+                                } else if let Some(u) = u_lut {
+                                    (u.gu, u.gusc, u.gusc2)
                                 } else {
                                     (
                                         gate_up.dev_ptr(),
@@ -2437,7 +2383,8 @@ impl Qwen4GpuEngine {
                                 let mut et = pf_exp_tok_idx;
                                 let mut es = pf_exp_slot_idx;
                                 let mut mb = pf_moe_mid;
-                                let mut args: [*mut c_void; 11] = [
+                                let mut lut = u_lut.map_or(0, |u| u.lut);
+                                let mut args: [*mut c_void; 12] = [
                                     (&mut gu as *mut CUdeviceptr).cast(),
                                     (&mut gusc as *mut CUdeviceptr).cast(),
                                     (&mut gusc2 as *mut CUdeviceptr).cast(),
@@ -2449,7 +2396,11 @@ impl Qwen4GpuEngine {
                                     (&mut es as *mut CUdeviceptr).cast(),
                                     (&mut mb as *mut CUdeviceptr).cast(),
                                     (&mut is_2t_up_i32 as *mut i32).cast(),
+                                    (&mut lut as *mut CUdeviceptr).cast(),
                                 ];
+                                if let Some(u) = u_lut {
+                                    u.wait_gu(&self.ctx)?;
+                                }
                                 self.launch_pdl_dyn(
                                     self.fns.pf_moe_nvfp4_up_w4a4_bm64,
                                     up_p_ctas,
@@ -2498,12 +2449,16 @@ impl Qwen4GpuEngine {
                                 (spilled_stager.as_ref(), staged_slot)
                             {
                                 st.wait_dn_ready(cur_slot)?;
+                            } else if let Some(u) = u_lut {
+                                u.wait_dn(&self.ctx)?;
                             }
                             {
                                 let (mut dn, mut dnsc, mut dnsc2) = if let (Some(st), Some(_)) =
                                     (spilled_stager.as_ref(), staged_slot)
                                 {
                                     (st.dn.ptr, st.dn_sc.ptr, st.dn_sc2.ptr)
+                                } else if let Some(u) = u_lut {
+                                    (u.dn, u.dnsc, u.dnsc2)
                                 } else {
                                     (down.dev_ptr(), down_sc.dev_ptr(), down_sc2.dev_ptr())
                                 };
@@ -2523,7 +2478,8 @@ impl Qwen4GpuEngine {
                                     0x100,
                                 );
                                 prev_md_flags = flags;
-                                let mut args: [*mut c_void; 13] = [
+                                let mut lut = u_lut.map_or(0, |u| u.lut);
+                                let mut args: [*mut c_void; 14] = [
                                     (&mut dn as *mut CUdeviceptr).cast(),
                                     (&mut dnsc as *mut CUdeviceptr).cast(),
                                     (&mut dnsc2 as *mut CUdeviceptr).cast(),
@@ -2537,6 +2493,7 @@ impl Qwen4GpuEngine {
                                     (&mut bo as *mut CUdeviceptr).cast(),
                                     (&mut is_2t_dn_i32 as *mut i32).cast(),
                                     (&mut bsc as *mut CUdeviceptr).cast(),
+                                    (&mut lut as *mut CUdeviceptr).cast(),
                                 ];
                                 self.launch_pdl(
                                     self.fns.pf_moe_nvfp4_down_w4a4_bm64,
