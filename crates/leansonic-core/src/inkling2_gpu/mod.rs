@@ -1526,6 +1526,55 @@ impl BasinKvRuntime {
     }
 }
 
+/// Load-time cache of hot-path Inkling-2 per-layer environment toggles (`#1224`).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Ink2HotEnv {
+    pub q8_r8_b8: bool,
+    pub conv_pair: bool,
+    pub long_splits: Option<u32>,
+    pub wo_conv_b8: bool,
+    pub router_gemv: bool,
+    pub router_b8: bool,
+    pub router_regx: bool,
+    pub topk_groups: bool,
+    pub topk_groups_par: bool,
+    pub verify_down_conv: Option<bool>,
+    pub nvfp4_prefill_1term: bool,
+    pub combine_conv: bool,
+    pub draft_batch_unembed: bool,
+    pub single_sweep_min_ctx: Option<usize>,
+    pub no_verify_tc16: bool,
+}
+
+impl Ink2HotEnv {
+    pub fn from_env() -> Self {
+        let on = |k: &str| std::env::var(k).map_or(true, |v| v != "0");
+        Self {
+            q8_r8_b8: on("LEANSONIC_Q8_R8_B8"),
+            conv_pair: on("LEANSONIC_CONV_PAIR"),
+            long_splits: std::env::var("LEANSONIC_LONG_SPLITS")
+                .ok()
+                .and_then(|v| v.parse().ok()),
+            wo_conv_b8: on("LEANSONIC_WO_CONV_B8"),
+            router_gemv: on("LEANSONIC_ROUTER_GEMV"),
+            router_b8: on("LEANSONIC_ROUTER_B8"),
+            router_regx: on("LEANSONIC_ROUTER_REGX"),
+            topk_groups: on("LEANSONIC_TOPK_GROUPS"),
+            topk_groups_par: on("LEANSONIC_TOPK_GROUPS_PAR"),
+            verify_down_conv: std::env::var("LEANSONIC_VERIFY_DOWN_CONV")
+                .ok()
+                .map(|v| v != "0"),
+            nvfp4_prefill_1term: on("LEANSONIC_NVFP4_PREFILL_1TERM"),
+            combine_conv: on("LEANSONIC_COMBINE_CONV"),
+            draft_batch_unembed: on("LEANSONIC_DRAFT_BATCH_UNEMBED"),
+            single_sweep_min_ctx: std::env::var("LEANSONIC_SINGLE_SWEEP_MIN_CTX")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok()),
+            no_verify_tc16: std::env::var("LEANSONIC_NO_VERIFY_TC16").is_ok_and(|v| v == "1"),
+        }
+    }
+}
+
 pub struct Inkling2GpuEngine {
     pub ctx: Arc<CudaContextHandle>,
     fns: KernelFns,
@@ -1624,6 +1673,9 @@ pub struct Inkling2GpuEngine {
     d_token_out: DeviceBuf,
     d_pos: DeviceBuf,
     d_global_pos: DeviceBuf,
+    h_pos_stage: PinnedHostBuf,
+    pos_stage_idx: std::cell::Cell<usize>,
+    hot_env: Ink2HotEnv,
     basin_kv: Option<std::cell::RefCell<BasinKvRuntime>>,
     bkv_fns: Option<bounded_kv::Ink2BoundedKvFns>,
     bounded_kv: Option<std::cell::RefCell<bounded_kv::Ink2BoundedKvRuntime>>,

@@ -61,8 +61,7 @@ impl Qwen4GpuEngine {
             self.observe_tok_slice(tokens);
         }
 
-        let hc_bf16_env_allowed =
-            std::env::var("LEANSONIC_Q4_PF_HC_BF16").ok().as_deref() != Some("0");
+        let hc_bf16_env_allowed = self.hot_env.pf_hc_bf16;
         let is_flist_moe = matches!(self.layers[0].moe, MoeWeightsGpu::Flist { .. });
         let is_nvfp4_moe = matches!(self.layers[0].moe, MoeWeightsGpu::Nvfp4 { .. });
         let compact_16gb = compact_16gb_allowed(
@@ -94,9 +93,8 @@ impl Qwen4GpuEngine {
         } else {
             Vec::new()
         };
-        let want_spilled_stage = !spilled_nvfp4_layers.is_empty()
-            && tokens.len() >= 128
-            && std::env::var("LEANSONIC_Q4_PF_STAGE").ok().as_deref() != Some("0");
+        let want_spilled_stage =
+            !spilled_nvfp4_layers.is_empty() && tokens.len() >= 128 && self.hot_env.pf_stage;
         let (raw_free_pf, raw_total_pf) = self.ctx.mem_info().unwrap_or((0, 0));
         let budget_pf = std::env::var("LEANSONIC_VRAM_BUDGET_MIB")
             .ok()
@@ -118,7 +116,7 @@ impl Qwen4GpuEngine {
             && tokens.len() > 2048
             && (self.pos & 15) == 0
             && std::env::var("LEANSONIC_Q4_MAX_PF_BATCH").is_err()
-            && std::env::var("LEANSONIC_Q4_PF_CHUNK_32G").ok().as_deref() != Some("0");
+            && self.hot_env.pf_chunk_32g;
         let target_32g_b = if allow_32g_pf_expand {
             let old_mib = self.pf_scratch.as_ref().map_or(0u64, |pf| {
                 crate::generated_low_ir::q4_pf_std_scratch_mib_1179_ir(pf.max_b as u64)
@@ -276,7 +274,7 @@ impl Qwen4GpuEngine {
                 && max_b > 2048
                 && max_b <= 8192
                 && (self.pos & 15) != 0
-                && std::env::var("LEANSONIC_Q4_PF_CHUNK_32G").ok().as_deref() != Some("0")
+                && self.hot_env.pf_chunk_32g
             {
                 2048
             } else {
@@ -705,7 +703,7 @@ impl Qwen4GpuEngine {
             let pf_hc_bf16_mode = !loop_on
                 && b >= 32
                 && (all_hc_pf_w8 || self.all_hc_block_quant())
-                && std::env::var("LEANSONIC_Q4_PF_HC_BF16").ok().as_deref() != Some("0");
+                && self.hot_env.pf_hc_bf16;
             let pf_hc_flag = if pf_hc_bf16_mode { 0x400i32 } else { 0i32 };
 
             // 1. Batched Embed -> pf_hc[B, 4, 2048] (`<= CUDA_MAX_GRID_YZ` chunked, `#497`)
@@ -1675,11 +1673,7 @@ impl Qwen4GpuEngine {
                         }
                     };
                     let df2_taps_mlp = p == 0 && self.dflash2.is_some() && df2_tail.is_some();
-                    let mlp_up_1t = self.use_w4a4_1term_prefill
-                        || std::env::var("LEANSONIC_Q4_PF_W4A4_UP_1TERM")
-                            .ok()
-                            .as_deref()
-                            == Some("1");
+                    let mlp_up_1t = self.use_w4a4_1term_prefill || self.hot_env.pf_w4a4_up_1term;
                     let mlp_can_bf16_x = b >= 32
                         && self.use_mxf4_moe_prefill
                         && mlp_up_1t
@@ -2264,11 +2258,8 @@ impl Qwen4GpuEngine {
                         )?;
                         if self.use_mxf4_moe_prefill {
                             // Persistent Expert-Major `BM_tok = 64` `cp.async.cg` Grouped MoE (`#530` Pillar 2):
-                            let up_1t = self.use_w4a4_1term_prefill
-                                || std::env::var("LEANSONIC_Q4_PF_W4A4_UP_1TERM")
-                                    .ok()
-                                    .as_deref()
-                                    == Some("1");
+                            let up_1t =
+                                self.use_w4a4_1term_prefill || self.hot_env.pf_w4a4_up_1term;
                             let is_2t_up = !up_1t;
                             let is_2t_dn = !self.use_w4a4_1term_prefill;
                             let mut is_2t_up_i32 = if is_2t_up { 1i32 } else { 0i32 };

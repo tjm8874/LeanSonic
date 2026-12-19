@@ -1277,8 +1277,7 @@ impl Qwen4GpuEngine {
         }
 
         self.ensure_canonical_ssm_parity()?;
-        let hc_bf16_env_allowed =
-            std::env::var("LEANSONIC_Q4_PF_HC_BF16").ok().as_deref() != Some("0");
+        let hc_bf16_env_allowed = self.hot_env.pf_hc_bf16;
         let compact_16gb = compact_16gb_allowed(
             matches!(self.layers[0].moe, MoeWeightsGpu::Flist { .. }),
             self.all_hc_block_quant(),

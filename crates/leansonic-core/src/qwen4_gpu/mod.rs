@@ -1334,6 +1334,7 @@ pub struct Qwen4GpuEngine {
     pub(super) ssm_parity: u8,
     pub(super) decode_sparse_active: bool,
     pub(super) decode_qsa_cluster_active: bool,
+    pub(super) hot_env: weights::Q4HotEnv,
     pub(super) verify_sparse_active: bool,
     pub(super) sampling_temp: f32,
     pub(super) sampling_top_p: f32,

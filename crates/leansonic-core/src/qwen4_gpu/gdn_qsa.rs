@@ -786,7 +786,7 @@ impl Qwen4GpuEngine {
                     && pass_idx == 0
                     && self.loop_adapter.is_none()
                     && !matches!(out_proj, DenseWeight::Bf16(_))
-                    && std::env::var("LEANSONIC_Q4_PF_GDN_BF16").ok().as_deref() != Some("0");
+                    && self.hot_env.pf_gdn_bf16;
                 let gdn_in_bf16_flag = if want_gdn_bf16 { 0x200 } else { 0 };
                 let used_fused_gdn_in = if let (Some(w8), Some(pf_ref)) = (
                     self.pf_layer_w8[l].as_ref(),

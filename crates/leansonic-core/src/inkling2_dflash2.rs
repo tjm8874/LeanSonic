@@ -346,6 +346,9 @@ pub struct Dflash2DrafterGpu {
     /// Earliest committed position still valid in the rings.
     lo: usize,
     tau: f32,
+    head_q4_blocks: usize,
+    dcut_tau_override: Option<f32>,
+    gqa4x8_env: bool,
 }
 
 fn bf16_to_f32(b: u16) -> f32 {
@@ -578,6 +581,13 @@ impl Dflash2DrafterGpu {
             ctx_end: 0,
             lo: 0,
             tau,
+            head_q4_blocks: head_q4_blocks(),
+            dcut_tau_override: std::env::var("LEANSONIC_DF2_DCUT_TAU")
+                .ok()
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|p| p.is_finite())
+                .map(|p| p.clamp(0.0, 0.99)),
+            gqa4x8_env: std::env::var("LEANSONIC_DF2_GQA4X8").map_or(true, |v| v != "0"),
         })
     }
 
@@ -1133,8 +1143,7 @@ impl Dflash2DrafterGpu {
                 let (mut pxq, mut pxs, mut kb) = (s.xq.ptr, s.xs.ptr, self.kv_bf16 as i32);
                 let use_gqa4x8 = crate::generated_low_ir::ink2_df2_use_gqa4x8_1208_ir(
                     hi.saturating_sub(lo) as u64,
-                ) && std::env::var("LEANSONIC_DF2_GQA4X8")
-                    .map_or(true, |v| v != "0");
+                ) && self.gqa4x8_env;
                 if use_gqa4x8 {
                     let mut psp = s.attn_split.ptr;
                     let mut a1 = args![pq, kr, vr, plo, phi, cap, kb, psp];
@@ -1192,7 +1201,7 @@ impl Dflash2DrafterGpu {
                 (codes.ptr, scales.ptr, s.xq.ptr, s.xs.ptr, s.logits.ptr);
             let (mut r, mut b, mut ys) = (VOCAB as i32, n as i32, VOCAB as i32);
             let mut a = args![pw, ps, px, pxs, py, r, b, ys];
-            let grid = (VOCAB.div_ceil(16).min(head_q4_blocks()) as u32, 1, 1);
+            let grid = (VOCAB.div_ceil(16).min(self.head_q4_blocks) as u32, 1, 1);
             self.launch(stream, self.fns.m.q4_head, grid, 256, &mut a)?;
         } else {
             self.gemm(
@@ -1329,7 +1338,11 @@ impl Dflash2DrafterGpu {
         if any_enqueued {
             self.ctx.sync_stream(stream)?;
         }
-        let tau_eff = dflash2_adaptive_d_cut_tau(self.tau, reqs.len());
+        let tau_eff = self.dcut_tau_override.unwrap_or_else(|| {
+            let floor_bps =
+                crate::generated_low_ir::ink2_df2_dcut_floor_bps_1208_ir(0, reqs.len() as u64);
+            self.tau.max(floor_bps as f32 / 10_000.0).clamp(0.0, 0.99)
+        });
         let mut out = Vec::with_capacity(reqs.len());
         for (slot_idx, &n) in counts.iter().enumerate() {
             out.push(self.read_draft_slot(slot_idx, n, tau_eff));

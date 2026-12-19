@@ -304,19 +304,31 @@ impl Inkling2GpuEngine {
         let pos = self.host_pos as i32;
         let mut out_i32 = vec![0i32; b_len];
         unsafe {
+            let slot = self.pos_stage_idx.get();
+            self.pos_stage_idx.set((slot + 1) & 127);
+            let h_pos = (self.h_pos_stage.host_ptr as *mut i32).add(slot * 2);
+            *h_pos = pos;
             check_cu(
-                (self.ctx.api.cuMemcpyHtoD_v2)(self.d_pos.ptr, (&pos as *const i32).cast(), 4),
-                "HtoD(pos)",
+                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                    self.d_pos.ptr,
+                    h_pos.cast(),
+                    4,
+                    self.ctx.compute_stream,
+                ),
+                "HtoDAsync(pos)",
             )?;
             if let Some(ref bkv) = self.basin_kv {
                 let gpos = bkv.borrow().global_eff_pos[self.cur_seq] as i32;
+                let h_gpos = h_pos.add(1);
+                *h_gpos = gpos;
                 check_cu(
-                    (self.ctx.api.cuMemcpyHtoD_v2)(
+                    (self.ctx.api.cuMemcpyHtoDAsync_v2)(
                         self.d_global_pos.ptr,
-                        (&gpos as *const i32).cast(),
+                        h_gpos.cast(),
                         4,
+                        self.ctx.compute_stream,
                     ),
-                    "HtoD(global_pos)",
+                    "HtoDAsync(global_pos)",
                 )?;
             }
             check_cu(
@@ -610,21 +622,31 @@ impl Inkling2GpuEngine {
         }
         let pos = self.host_pos as i32;
         unsafe {
+            let slot = self.pos_stage_idx.get();
+            self.pos_stage_idx.set((slot + 1) & 127);
+            let h_pos = (self.h_pos_stage.host_ptr as *mut i32).add(slot * 2);
+            *h_pos = pos;
             check_cu(
-                (self.ctx.api.cuMemcpyHtoD_v2)(self.d_pos.ptr, (&pos as *const i32).cast(), 4),
-                "HtoD(pos)",
+                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                    self.d_pos.ptr,
+                    h_pos.cast(),
+                    4,
+                    self.ctx.compute_stream,
+                ),
+                "HtoDAsync(pos)",
             )?;
-        }
-        if let Some(ref bkv) = self.basin_kv {
-            let gpos = bkv.borrow().global_eff_pos[self.cur_seq] as i32;
-            unsafe {
+            if let Some(ref bkv) = self.basin_kv {
+                let gpos = bkv.borrow().global_eff_pos[self.cur_seq] as i32;
+                let h_gpos = h_pos.add(1);
+                *h_gpos = gpos;
                 check_cu(
-                    (self.ctx.api.cuMemcpyHtoD_v2)(
+                    (self.ctx.api.cuMemcpyHtoDAsync_v2)(
                         self.d_global_pos.ptr,
-                        (&gpos as *const i32).cast(),
+                        h_gpos.cast(),
                         4,
+                        self.ctx.compute_stream,
                     ),
-                    "HtoD(global_pos)",
+                    "HtoDAsync(global_pos)",
                 )?;
             }
         }
@@ -715,7 +737,7 @@ impl Inkling2GpuEngine {
         let n_drafts = reqs.iter().filter(|r| r.2 > 0).count();
         if crate::generated_low_ir::ink2_draft_batch_min_1208_ir(n_drafts as u64)
             && self.fns.q8_dp4a_gemm_b_ms4.is_some()
-            && std::env::var("LEANSONIC_DRAFT_BATCH_UNEMBED").map_or(true, |v| v != "0")
+            && self.hot_env.draft_batch_unembed
         {
             return self.draft_for_seqs_batched(reqs);
         }
@@ -748,9 +770,37 @@ impl Inkling2GpuEngine {
                 max_k,
             )?);
         }
+        while self.draft_front_done.len() < reqs.len() {
+            let mut ev: CUevent = core::ptr::null_mut();
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuEventCreate)(&mut ev, 2 /* CU_EVENT_DISABLE_TIMING */),
+                    "cuEventCreate(draft_join)",
+                )?;
+            }
+            self.draft_front_done.push(ev);
+        }
+        if !reqs.is_empty() {
+            let s0 = self.draft_streams[0];
+            for i in 1..reqs.len() {
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuEventRecord)(
+                            self.draft_front_done[i],
+                            self.draft_streams[i],
+                        ),
+                        "cuEventRecord(draft_join)",
+                    )?;
+                    check_cu(
+                        (self.ctx.api.cuStreamWaitEvent)(s0, self.draft_front_done[i], 0),
+                        "cuStreamWaitEvent(draft_join)",
+                    )?;
+                }
+            }
+            self.ctx.sync_stream(s0)?;
+        }
         let mut out = Vec::with_capacity(reqs.len());
         for (i, &(seq, _, _)) in reqs.iter().enumerate() {
-            self.ctx.sync_stream(self.draft_streams[i])?;
             let (k, tau) = pending[i];
             let d = self.drafter.as_mut().unwrap();
             d.select_seq(seq)?;
@@ -948,9 +998,27 @@ impl Inkling2GpuEngine {
             d.select_seq(seq)?;
             d.enqueue_markov(stream, k, tau, base + (sl * 7 * VOCAB * 4) as u64)?;
         }
+        if n > 0 {
+            let s0 = self.draft_streams[0];
+            for i in 1..n {
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuEventRecord)(
+                            self.draft_front_done[i],
+                            self.draft_streams[i],
+                        ),
+                        "cuEventRecord(draft_batch_join)",
+                    )?;
+                    check_cu(
+                        (self.ctx.api.cuStreamWaitEvent)(s0, self.draft_front_done[i], 0),
+                        "cuStreamWaitEvent(draft_batch_join)",
+                    )?;
+                }
+            }
+            self.ctx.sync_stream(s0)?;
+        }
         let mut out = Vec::with_capacity(n);
         for (i, &(seq, _, _)) in reqs.iter().enumerate() {
-            self.ctx.sync_stream(self.draft_streams[i])?;
             let (k, tau, sl) = pending[i];
             let d = self.drafter.as_mut().unwrap();
             d.select_seq(seq)?;
@@ -1021,11 +1089,21 @@ impl Inkling2GpuEngine {
         self.ctx.sync_compute()?;
         let p = pos as i32;
         unsafe {
+            let slot = self.pos_stage_idx.get();
+            self.pos_stage_idx.set((slot + 1) & 127);
+            let h_pos = (self.h_pos_stage.host_ptr as *mut i32).add(slot * 2);
+            *h_pos = p;
             check_cu(
-                (self.ctx.api.cuMemcpyHtoD_v2)(self.d_pos.ptr, (&p as *const i32).cast(), 4),
-                "HtoD(bench pos)",
+                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                    self.d_pos.ptr,
+                    h_pos.cast(),
+                    4,
+                    self.ctx.compute_stream,
+                ),
+                "HtoDAsync(bench pos)",
             )?;
         }
+        self.ctx.sync_compute()?;
         self.host_pos = pos;
         Ok(())
     }
@@ -1742,7 +1820,7 @@ impl Inkling2GpuEngine {
         let grid_x = (rows as u32).div_ceil(16);
         if crate::generated_low_ir::ink2_is_spec_batch_1208_ir(b_len as u64)
             && cols <= crate::generated_spec::INK2_DF2_FAST_GEMM_COLS_SSOT
-            && std::env::var("LEANSONIC_Q8_R8_B8").map_or(true, |v| v != "0")
+            && self.hot_env.q8_r8_b8
         {
             if crate::generated_low_ir::ink2_shape_eq_1208_ir(
                 cols as u64,
