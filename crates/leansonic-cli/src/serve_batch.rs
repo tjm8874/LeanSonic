@@ -17,6 +17,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use leansonic_core::generated_low_ir::{
+    spec_effective_draft_cap_1210_ir, spec_tail_cache_eligible_1210_ir, spec_verify_keep_1210_ir,
+};
 use leansonic_core::inkling2_gpu::{Inkling2GpuEngine, MAX_MS_ROWS};
 use leansonic_core::inkling2_mtp::{spec_copy_match, ContextCopyIndex};
 use leansonic_core::serving::{
@@ -524,6 +527,42 @@ fn scheduler(mut gpu: Inkling2GpuEngine, rx: Receiver<Job>, spec_k: usize) {
     }
 }
 
+fn inkling_spec_rem_budget_1210(a: &Active) -> usize {
+    let rem_new = a.max_new.saturating_sub(a.emitted) as u64;
+    let rem_budget = a.budget_guard.remaining_thinking();
+    spec_effective_draft_cap_1210_ir(
+        MAX_MS_ROWS as u64,
+        rem_new,
+        a.in_thinking,
+        rem_budget.is_some(),
+        rem_budget.unwrap_or(0) as u64,
+    ) as usize
+}
+
+/// Consumes verified tokens `[0..=acc]` for one Inkling-2 slot, halting immediately on
+/// `!emit` or `ReasoningBudgetGuard` `close_now`, and returning `(keep_len, done, closed_mid_block)`
+/// so `commit_verify_round` never commits past the consumed prefix (`#1210`).
+fn consume_spec_verify_slot_1210(a: &mut Active, p: &[u32], acc: usize) -> (usize, bool, bool) {
+    let mut consumed = 0usize;
+    let mut done_i = false;
+    let mut closed_mid_block = false;
+    for &t in &p[..=acc] {
+        consumed += 1;
+        let prev_forbid = a.forbid_thinking;
+        a.advance(t);
+        if !emit(a) {
+            done_i = true;
+            break;
+        }
+        if !prev_forbid && a.forbid_thinking {
+            closed_mid_block = true;
+            break;
+        }
+    }
+    let keep_len = spec_verify_keep_1210_ir(consumed as u64, (acc + 1) as u64) as usize;
+    (keep_len, done_i, closed_mid_block)
+}
+
 /// Spare rows per sequence from which busy rounds (no drafter) still verify context copies.
 pub(crate) const BUSY_COPY_MIN_ROWS: usize = 2;
 
@@ -557,7 +596,7 @@ fn spec_round(
     // (#347) when drafting so low-acceptance slots don't saturate MoE expert bandwidth under C >= 2.
     let rem_budgets: Vec<usize> = active[..n]
         .iter()
-        .map(|a| a.max_new.saturating_sub(a.emitted + 1))
+        .map(inkling_spec_rem_budget_1210)
         .collect();
     let budget: Vec<usize> = if extra == 0 {
         vec![0; n]
@@ -597,6 +636,7 @@ fn spec_round(
     let preds = gpu.verify_round(&refs)?;
     let mut keep = Vec::with_capacity(n);
     let mut done = vec![false; n];
+    let mut cache_ok = vec![true; n];
     for (i, ((_, run), p)) in runs.iter().zip(&preds).enumerate() {
         let mut acc = 0;
         while acc + 1 < run.len() && p[acc] == run[acc + 1] {
@@ -606,30 +646,31 @@ fn spec_round(
             let rate = (acc as f32) / ((run.len() - 1) as f32);
             active[i].accept_ema = 0.75 * active[i].accept_ema + 0.25 * rate;
         }
-        keep.push(acc + 1);
-        let mut closed_now = false;
-        for &t in &p[..=acc] {
-            let prev_forbid = active[i].forbid_thinking;
-            active[i].advance(t);
-            if !emit(&mut active[i]) {
-                done[i] = true;
-                break;
-            }
-            if !prev_forbid && active[i].forbid_thinking {
-                // Budget forced close injected `TOK_CONTENT_TEXT`: stop consuming speculative
-                // drafts past the boundary and enable GPU `<|content_thinking|>` masking!
-                gpu.set_seq_forbid_thinking(active[i].seq, true);
-                closed_now = true;
-                break;
-            }
+        let prev_forbid = active[i].forbid_thinking;
+        let (keep_len, done_i, closed_mid_block) =
+            consume_spec_verify_slot_1210(&mut active[i], p, acc);
+        keep.push(keep_len);
+        done[i] = done_i;
+        cache_ok[i] = spec_tail_cache_eligible_1210_ir(
+            keep_len as u64,
+            keep_len as u64,
+            closed_mid_block,
+            false,
+        );
+        if !prev_forbid && active[i].forbid_thinking && !done_i {
+            // Budget forced close injected `TOK_CONTENT_TEXT`: enable GPU `<|content_thinking|>` masking!
+            gpu.set_seq_forbid_thinking(active[i].seq, true);
         }
-        let _ = closed_now;
     }
     gpu.commit_verify_round(&keep)?;
     let mut still = Vec::with_capacity(active.len());
     for (i, a) in active.drain(..).enumerate() {
         if i < n && done[i] {
-            slots.release_cached(a.seq, a.hist);
+            if cache_ok[i] {
+                slots.release_cached(a.seq, a.hist);
+            } else {
+                slots.release_free(a.seq);
+            }
         } else {
             still.push(a);
         }
@@ -1062,5 +1103,71 @@ mod tests {
             emitted1.push(t);
         }
         assert!(!emitted1.contains(&TOK_CONTENT_TEXT));
+    }
+
+    #[test]
+    fn red_green_1210_inkling_spec_verify_keep_clamps_on_early_stop_and_close() {
+        // Early stop at p[1] out of acc=3 -> keep MUST be 2 (not 4), hist matches committed prefix!
+        let (tx, rx) = mpsc::channel();
+        let mut a = Active {
+            seq: 0,
+            cur: 10,
+            emitted: 0,
+            max_new: 16,
+            events: tx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            hist: vec![1, 2],
+            copy: ContextCopyIndex::new(3),
+            accept_ema: 0.5,
+            in_thinking: false,
+            budget_guard: ReasoningBudgetGuard::new(None),
+            forbid_thinking: false,
+        };
+        let (keep_len, done_i, closed_mid) =
+            consume_spec_verify_slot_1210(&mut a, &[20, TOK_END_SAMPLING, 30, 40], 3);
+        assert_eq!(keep_len, 2);
+        assert!(done_i);
+        assert!(!closed_mid);
+        assert_eq!(a.hist, vec![1, 2, 10, 20]);
+        let mut toks = Vec::new();
+        while let Ok(Event::Token(t)) = rx.try_recv() {
+            toks.push(t);
+        }
+        assert_eq!(toks, vec![20]);
+
+        // Mid-block ReasoningBudgetGuard close_now at p[0] out of acc=2 -> keep=1, closed_mid=true,
+        // and cache eligibility fails closed!
+        let (tx2, rx2) = mpsc::channel();
+        let mut a2 = Active {
+            seq: 1,
+            cur: 50,
+            emitted: 0,
+            max_new: 16,
+            events: tx2,
+            cancel: Arc::new(AtomicBool::new(false)),
+            hist: vec![5],
+            copy: ContextCopyIndex::new(3),
+            accept_ema: 0.5,
+            in_thinking: true,
+            budget_guard: ReasoningBudgetGuard::new(Some(1)),
+            forbid_thinking: false,
+        };
+        assert_eq!(inkling_spec_rem_budget_1210(&a2), 0);
+        let (keep_len2, done2, closed_mid2) =
+            consume_spec_verify_slot_1210(&mut a2, &[60, 61, 62], 2);
+        assert_eq!(keep_len2, 1);
+        assert!(!done2);
+        assert!(closed_mid2);
+        assert!(!spec_tail_cache_eligible_1210_ir(
+            keep_len2 as u64,
+            keep_len2 as u64,
+            closed_mid2,
+            false
+        ));
+        let mut toks2 = Vec::new();
+        while let Ok(Event::Token(t)) = rx2.try_recv() {
+            toks2.push(t);
+        }
+        assert_eq!(toks2, vec![60, TOK_CONTENT_TEXT]);
     }
 }

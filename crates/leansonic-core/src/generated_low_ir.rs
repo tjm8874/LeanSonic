@@ -4368,3 +4368,27 @@ pub const fn bytecode_ink2_phys_layer_1198_ir(v: u64) -> u64 {
 pub const fn bytecode_is_full_attn_visit_1198_ir(v: u64) -> bool {
     (((match (v).checked_rem(4u64) { Some(v) => v, None => 0u64 })) == (3u64))
 }
+
+/// Caps speculative draft width k by rem_new - 1 and (when thinking with budget) rem_budget - 1 (#1210).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn spec_effective_draft_cap_1210_ir(max_cap: u64, rem_new: u64, in_thinking: bool, has_budget: bool, rem_budget: u64) -> u64 {
+    (if ((rem_new) <= (1u64)) { 0u64 } else { ({ let cap_new: u64 = (if ((max_cap) <= ((rem_new).saturating_sub(1u64))) { max_cap } else { (rem_new).saturating_sub(1u64) }); (if (in_thinking && has_budget) { (if ((rem_budget) <= (1u64)) { 0u64 } else { (if ((cap_new) <= ((rem_budget).saturating_sub(1u64))) { cap_new } else { (rem_budget).saturating_sub(1u64) }) }) } else { cap_new }) }) })
+}
+
+/// Allows StickySlotTable release_cached iff hist_len > 0, slot_pos == hist_len, and no mid-block close/stop (#1210).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn spec_tail_cache_eligible_1210_ir(slot_pos: u64, hist_len: u64, closed_mid_block: bool, stopped_mid_block: bool) -> bool {
+    (((0u64) < (hist_len)) && (((slot_pos) == (hist_len)) && ((!(closed_mid_block)) && (!(stopped_mid_block)))))
+}
+
+/// Clamps Inkling-2 commit_verify_round keep to [1, max_len] when max_len > 0 (#1210).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn spec_verify_keep_1210_ir(consumed: u64, max_len: u64) -> u64 {
+    (if ((max_len) == (0u64)) { 0u64 } else { (if ((consumed) == (0u64)) { 1u64 } else { (if ((consumed) <= (max_len)) { consumed } else { max_len }) }) })
+}

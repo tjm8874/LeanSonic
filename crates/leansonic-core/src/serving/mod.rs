@@ -317,6 +317,16 @@ impl ReasoningBudgetGuard {
     pub fn emitted_thinking_tokens(&self) -> usize {
         self.emitted
     }
+
+    /// Remaining thinking tokens before forced `</think>` close, or `None` if unbounded (`#1210`).
+    pub fn remaining_thinking(&self) -> Option<usize> {
+        let limit = self.budget?;
+        if self.closed {
+            Some(0)
+        } else {
+            Some(limit.saturating_sub(self.emitted))
+        }
+    }
 }
 
 /// Mask model-specific tool-call opener token IDs to `-inf` when `tool_choice == Some(&ToolChoice::None)`,
