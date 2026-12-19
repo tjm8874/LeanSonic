@@ -686,11 +686,24 @@ pub struct Qwen4DFlash2Drafter {
 impl Drop for Qwen4DFlash2Drafter {
     fn drop(&mut self) {
         unsafe {
+            if let Some(cv) = self.compact_vocab.as_ref() {
+                if !cv.ev_ring_h2d.is_null() {
+                    if cv.ring_h2d_pending {
+                        let _ = (self.ctx.api.cuEventSynchronize)(cv.ev_ring_h2d);
+                    }
+                    let _ = (self.ctx.api.cuEventDestroy_v2)(cv.ev_ring_h2d);
+                }
+            }
             if !self.ev_tap_ready.is_null() {
                 let _ = (self.ctx.api.cuEventDestroy_v2)(self.ev_tap_ready);
             }
             if !self.ev_aux_done.is_null() {
                 let _ = (self.ctx.api.cuEventDestroy_v2)(self.ev_aux_done);
+            }
+            if !self.aux_stream.is_null() {
+                if let Some(destroy) = self.ctx.api.cuStreamDestroy_v2 {
+                    let _ = destroy(self.aux_stream);
+                }
             }
         }
     }
@@ -1515,18 +1528,24 @@ impl Qwen4DFlash2Drafter {
         self.gate.reset();
         self.curvek.reset();
         self.seq_state.fill((0, 0));
+        let mut disable_compact_vocab = false;
         if let Some(cv) = &mut self.compact_vocab {
             if df2_exceeds_limit_1153_ir(cv.n as u64, cv.base as u64)
                 || df2_nonzero_len_1153_ir(cv.ring.cursor as u64)
             {
                 let clear_cnt = cv.cap - cv.base;
                 if cv.ring_h2d_pending {
-                    unsafe {
-                        let _ = (self.ctx.api.cuEventSynchronize)(cv.ev_ring_h2d);
+                    let sync_rc = unsafe { (self.ctx.api.cuEventSynchronize)(cv.ev_ring_h2d) };
+                    if sync_rc != 0 {
+                        eprintln!(
+                            "[qwen4_dflash2] cuEventSynchronize(ev_ring_h2d) failed ({sync_rc}); disabling compact vocab fail-closed"
+                        );
+                        disable_compact_vocab = true;
+                    } else {
+                        cv.ring_h2d_pending = false;
                     }
-                    cv.ring_h2d_pending = false;
                 }
-                if df2_nonzero_len_1153_ir(clear_cnt as u64) {
+                if !disable_compact_vocab && df2_nonzero_len_1153_ir(clear_cnt as u64) {
                     let pinned_ids_mut = unsafe {
                         core::slice::from_raw_parts_mut(
                             cv.pinned_ring_ids.host_ptr.cast::<i32>(),
@@ -1534,26 +1553,52 @@ impl Qwen4DFlash2Drafter {
                         )
                     };
                     pinned_ids_mut.fill(-1i32);
-                    unsafe {
-                        let _ = (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                    let h2d_rc = unsafe {
+                        (self.ctx.api.cuMemcpyHtoDAsync_v2)(
                             cv.ids.ptr + (cv.base * 4) as u64,
                             pinned_ids_mut.as_ptr().cast(),
                             clear_cnt * 4,
                             self.ctx.compute_stream,
+                        )
+                    };
+                    if h2d_rc != 0 {
+                        eprintln!(
+                            "[qwen4_dflash2] cuMemcpyHtoDAsync_v2(ring_reset) failed ({h2d_rc}); disabling compact vocab fail-closed"
                         );
-                        let _ =
-                            (self.ctx.api.cuEventRecord)(cv.ev_ring_h2d, self.ctx.compute_stream);
+                        disable_compact_vocab = true;
+                    } else {
+                        let ev_rc = unsafe {
+                            (self.ctx.api.cuEventRecord)(cv.ev_ring_h2d, self.ctx.compute_stream)
+                        };
+                        if ev_rc != 0 {
+                            eprintln!(
+                                "[qwen4_dflash2] cuEventRecord(ev_ring_h2d) failed ({ev_rc}); disabling compact vocab fail-closed"
+                            );
+                            disable_compact_vocab = true;
+                        } else {
+                            cv.ring_h2d_pending = true;
+                        }
                     }
-                    cv.ring_h2d_pending = true;
                 }
-                for &old_id in &cv.ring.slots {
-                    if old_id >= 0 {
-                        cv.tok_to_slot[old_id as usize] = u16::MAX;
+                if !disable_compact_vocab {
+                    for &old_id in &cv.ring.slots {
+                        if old_id >= 0 {
+                            cv.tok_to_slot[old_id as usize] = u16::MAX;
+                        }
+                    }
+                    cv.ring.reset();
+                    cv.seen.copy_from_slice(&cv.base_seen);
+                    cv.n = cv.base;
+                }
+            }
+        }
+        if disable_compact_vocab {
+            if let Some(cv) = self.compact_vocab.take() {
+                if !cv.ev_ring_h2d.is_null() {
+                    unsafe {
+                        let _ = (self.ctx.api.cuEventDestroy_v2)(cv.ev_ring_h2d);
                     }
                 }
-                cv.ring.reset();
-                cv.seen.copy_from_slice(&cv.base_seen);
-                cv.n = cv.base;
             }
         }
     }
