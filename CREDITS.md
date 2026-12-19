@@ -1645,3 +1645,8 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   2027). Referenced conceptually only for compiled-PTX prohibited/precision-degrading instruction
   scanning (`.ftz`, `.approx`, `.rz`/`.rm`/`.rp`) in `spec/LeanSonic/Proofs/PtxKernelSafety.lean`
   and `tools/audit_ptx_lean.py`; zero external code copied.
+- **Exact superaccumulator rounding reference (`#1246`):** Radford M. Neal, *Fast exact summation
+  using small and large superaccumulators* (`arXiv:1505.05571`, May 2015, public paper). Referenced
+  conceptually only for fixed-point exact summation with a single final IEEE-754 RNE rounding in
+  `crates/leansonic-core/src/qwen4_gpu/cert_rounding.rs` (`ExactSuperAcc`); counterexample and
+  implementation authored independently with zero external code copied.
