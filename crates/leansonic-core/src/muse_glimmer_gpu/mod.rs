@@ -988,13 +988,10 @@ impl MuseGlimmerGpuEngine {
             let mut x0w = self.x0_u8.ptr;
             let mut x0s = self.x0_sc.ptr;
             let mut x0g = self.x0_gs.ptr;
-            let mut x1w: CUdeviceptr = if mg_is_w4a4_batch32_1236_ir(b as u64) {
-                0
-            } else {
-                self.x1_u8.ptr
-            };
-            let mut x1s = self.x1_sc.ptr;
-            let mut x1g = self.x1_gs.ptr;
+            let need_x1_gemm = !mg_is_w4a4_batch32_1236_ir(b as u64);
+            let mut x1w: CUdeviceptr = if need_x1_gemm { self.x1_u8.ptr } else { 0 };
+            let mut x1s: CUdeviceptr = if need_x1_gemm { self.x1_sc.ptr } else { 0 };
+            let mut x1g: CUdeviceptr = if need_x1_gemm { self.x1_gs.ptr } else { 0 };
             let mut qparams: [*mut c_void; 8] = [
                 (&mut xp as *mut CUdeviceptr).cast(),
                 (&mut x0w as *mut CUdeviceptr).cast(),
@@ -1197,13 +1194,10 @@ impl MuseGlimmerGpuEngine {
             let mut x0w = self.x0_u8.ptr;
             let mut x0s = self.x0_sc.ptr;
             let mut x0g = self.x0_gs.ptr;
-            let mut x1w: CUdeviceptr = if mg_is_w4a4_batch32_1236_ir(b as u64) {
-                0
-            } else {
-                self.x1_u8.ptr
-            };
-            let mut x1s = self.x1_sc.ptr;
-            let mut x1g = self.x1_gs.ptr;
+            // Issue #1248: `mg_nvfp4_w4a4_swiglu_{b16,b64,b128}` and cuBLASLt all discard `x1`.
+            let mut x1w: CUdeviceptr = 0;
+            let mut x1s: CUdeviceptr = 0;
+            let mut x1g: CUdeviceptr = 0;
             let mut qparams: [*mut c_void; 8] = [
                 (&mut xp as *mut CUdeviceptr).cast(),
                 (&mut x0w as *mut CUdeviceptr).cast(),
@@ -1439,9 +1433,11 @@ impl MuseGlimmerGpuEngine {
                 let mut x0w = self.x0_u8.ptr;
                 let mut x0s = self.x0_sc.ptr;
                 let mut x0g = self.x0_gs.ptr;
-                let mut x1w = self.x1_u8.ptr;
-                let mut x1s = self.x1_sc.ptr;
-                let mut x1g = self.x1_gs.ptr;
+                // Issue #1248: QKVG b64/b128/cuBLASLt (`B >= 32`) read only `x0`; `b16` (`B = 4..31`) reads both.
+                let need_x1_qkvg = !mg_is_w4a4_batch32_1236_ir(b as u64);
+                let mut x1w: CUdeviceptr = if need_x1_qkvg { self.x1_u8.ptr } else { 0 };
+                let mut x1s: CUdeviceptr = if need_x1_qkvg { self.x1_sc.ptr } else { 0 };
+                let mut x1g: CUdeviceptr = if need_x1_qkvg { self.x1_gs.ptr } else { 0 };
                 let mut qparams: [*mut c_void; 9] = [
                     (&mut x_ptr as *mut CUdeviceptr).cast(),
                     (&mut w_ptr as *mut CUdeviceptr).cast(),
@@ -2302,9 +2298,10 @@ impl MuseGlimmerGpuEngine {
                 let mut x0w = self.x0_u8.ptr;
                 let mut x0s = self.x0_sc.ptr;
                 let mut x0g = self.x0_gs.ptr;
-                let mut x1w = self.x1_u8.ptr;
-                let mut x1s = self.x1_sc.ptr;
-                let mut x1g = self.x1_gs.ptr;
+                // Issue #1248: Target SwiGLU `{b16, b64, b128}` and cuBLASLt all discard `x1` for `B >= 4` (incl. `verify16`).
+                let mut x1w: CUdeviceptr = 0;
+                let mut x1s: CUdeviceptr = 0;
+                let mut x1g: CUdeviceptr = 0;
                 let mut qparams: [*mut c_void; 9] = [
                     (&mut x_ptr as *mut CUdeviceptr).cast(),
                     (&mut w_ptr as *mut CUdeviceptr).cast(),
