@@ -472,6 +472,26 @@ impl SphereBlock {
 
 /// Pure-Rust IEEE-754 binary16 -> f32 conversion.
 #[inline]
+pub fn bf16_bits_to_f32(b: u16) -> f32 {
+    f32::from_bits((b as u32) << 16)
+}
+
+/// Pure-Rust f32 -> BF16 conversion (round-to-nearest-even).
+#[inline]
+pub fn f32_to_bf16_bits(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let exp = (bits >> 23) & 0xFF;
+    let frac = bits & 0x007F_FFFF;
+    if exp == 255 && frac != 0 {
+        return ((bits >> 16) as u16) | 0x0040;
+    }
+    let lsb = (bits >> 16) & 1;
+    let rounded = bits.wrapping_add(0x7FFF + lsb);
+    (rounded >> 16) as u16
+}
+
+/// Pure-Rust IEEE-754 binary16 -> f32 conversion.
+#[inline]
 pub fn f16_bits_to_f32(h: u16) -> f32 {
     let sign = ((h as u32) & 0x8000) << 16;
     let exp = ((h as u32) >> 10) & 0x1F;
@@ -899,6 +919,167 @@ impl BasinKvHostSlot {
         out_blocks.sort_unstable();
     }
 
+    /// Append `n_toks` BF16 rows (`[n_toks, n_kv * head_dim]`) into Host RAM and update `SphereIndex`.
+    /// Preserves BF16 dynamic range without FP16 overflow (`#1241`, Muse-Glimmer Global NoPE layers).
+    pub fn append_bf16_rows(
+        &mut self,
+        k_bf16: &[u16],
+        v_bf16: &[u16],
+        n_toks: usize,
+    ) -> Result<(), String> {
+        let row_elems = self.n_kv * self.head_dim;
+        debug_assert_eq!(k_bf16.len(), n_toks * row_elems);
+        debug_assert_eq!(v_bf16.len(), n_toks * row_elems);
+
+        let per_tok_code_bytes = self.n_kv * self.head_code_bytes();
+        let add_bytes = n_toks * (2 * per_tok_code_bytes + 2 * self.n_kv * 4);
+        if self.host_bytes_used().saturating_add(add_bytes) > self.cfg.host_budget_bytes {
+            return Err(format!(
+                "BasinKV host RAM budget exceeded ({} + {} > {} bytes)",
+                self.host_bytes_used(),
+                add_bytes,
+                self.cfg.host_budget_bytes
+            ));
+        }
+
+        self.k_codes.reserve(n_toks * per_tok_code_bytes);
+        self.v_codes.reserve(n_toks * per_tok_code_bytes);
+        self.k_scales.reserve(n_toks * self.n_kv);
+        self.v_scales.reserve(n_toks * self.n_kv);
+
+        let mut tmp_k = vec![0.0f32; self.head_dim];
+        let mut tmp_v = vec![0.0f32; self.head_dim];
+        let mut qbuf = vec![0u8; self.head_code_bytes()];
+
+        for t in 0..n_toks {
+            let row_off = t * row_elems;
+            let pend_off = self.pending_count * row_elems;
+            for h in 0..self.n_kv {
+                let h_off = row_off + h * self.head_dim;
+                for d in 0..self.head_dim {
+                    let kf = bf16_bits_to_f32(k_bf16[h_off + d]);
+                    let vf = bf16_bits_to_f32(v_bf16[h_off + d]);
+                    tmp_k[d] = kf;
+                    tmp_v[d] = vf;
+                    self.pending_k_f32[pend_off + h * self.head_dim + d] = kf;
+                }
+                let ks = self.encode_vec(&mut tmp_k, &mut qbuf);
+                self.k_codes.extend_from_slice(&qbuf);
+                self.k_scales.push(ks);
+
+                let vs = self.encode_vec(&mut tmp_v, &mut qbuf);
+                self.v_codes.extend_from_slice(&qbuf);
+                self.v_scales.push(vs);
+            }
+            self.total_tokens += 1;
+            self.pending_count += 1;
+
+            if self.pending_count == self.cfg.block_size {
+                let mut refs: Vec<&[f32]> = Vec::with_capacity(self.cfg.block_size);
+                for h in 0..self.n_kv {
+                    refs.clear();
+                    for bt in 0..self.cfg.block_size {
+                        let start = (bt * self.n_kv + h) * self.head_dim;
+                        refs.push(&self.pending_k_f32[start..start + self.head_dim]);
+                    }
+                    self.sphere_blocks.push(SphereBlock::build(
+                        &refs,
+                        self.head_dim,
+                        self.rope_dim,
+                    ));
+                }
+                self.pending_count = 0;
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn decode_vec_to_bf16(&self, codes: &[u8], scale: f32, tmp: &mut [f32], out_bf16: &mut [u16]) {
+        if scale == 0.0 {
+            out_bf16.fill(0);
+            return;
+        }
+        match self.cfg.host_format {
+            HostKvFormat::Int8 => {
+                for (dst, &c) in out_bf16.iter_mut().zip(codes.iter()) {
+                    *dst = f32_to_bf16_bits((c as i8) as f32 * scale);
+                }
+            }
+            HostKvFormat::WhtInt4 => {
+                for (i, &byte) in codes.iter().enumerate() {
+                    tmp[2 * i] = ((byte & 0x0F) as i32 - 8) as f32 * scale;
+                    tmp[2 * i + 1] = (((byte >> 4) & 0x0F) as i32 - 8) as f32 * scale;
+                }
+                fwht_orthonormal(tmp);
+                for (dst, &v) in out_bf16.iter_mut().zip(tmp.iter()) {
+                    *dst = f32_to_bf16_bits(v);
+                }
+            }
+        }
+    }
+
+    /// Materialize the fixed GPU working set (`Sinks + Sparse + Local`, `<= W` tokens) into
+    /// contiguous `[eff_len, n_kv * head_dim]` BF16 buffers. Returns `eff_len`.
+    pub fn materialize_working_set_bf16(
+        &self,
+        selected_blocks: &[usize],
+        total_tokens: usize,
+        out_k_bf16: &mut [u16],
+        out_v_bf16: &mut [u16],
+    ) -> usize {
+        let row_elems = self.n_kv * self.head_dim;
+        let h_bytes = self.head_code_bytes();
+        let mut tmp = vec![0.0f32; self.head_dim];
+        let mut dst_tok = 0usize;
+
+        let mut copy_token = |src_tok: usize, dst_idx: usize| {
+            let dst_base = dst_idx * row_elems;
+            for h in 0..self.n_kv {
+                let th = src_tok * self.n_kv + h;
+                let c_off = th * h_bytes;
+                let d_off = dst_base + h * self.head_dim;
+                self.decode_vec_to_bf16(
+                    &self.k_codes[c_off..c_off + h_bytes],
+                    self.k_scales[th],
+                    &mut tmp,
+                    &mut out_k_bf16[d_off..d_off + self.head_dim],
+                );
+                self.decode_vec_to_bf16(
+                    &self.v_codes[c_off..c_off + h_bytes],
+                    self.v_scales[th],
+                    &mut tmp,
+                    &mut out_v_bf16[d_off..d_off + self.head_dim],
+                );
+            }
+        };
+
+        let sinks = self.cfg.sinks.min(total_tokens);
+        for t in 0..sinks {
+            copy_token(t, dst_tok);
+            dst_tok += 1;
+        }
+        let bs = self.cfg.block_size;
+        let local_start = total_tokens.saturating_sub(self.cfg.local_window);
+        for &blk in selected_blocks {
+            let t0 = blk * bs;
+            let t1 = (t0 + bs).min(local_start);
+            for t in t0..t1 {
+                if dst_tok < self.cfg.working_set {
+                    copy_token(t, dst_tok);
+                    dst_tok += 1;
+                }
+            }
+        }
+        for t in local_start.max(sinks)..total_tokens {
+            if dst_tok < self.cfg.working_set {
+                copy_token(t, dst_tok);
+                dst_tok += 1;
+            }
+        }
+        dst_tok
+    }
+
     /// Materialize the fixed GPU working set (`Sinks + Sparse + Local`, `<= W` tokens) into
     /// contiguous `[eff_len, n_kv * head_dim]` FP16 buffers. Returns `eff_len`.
     pub fn materialize_working_set_f16(
@@ -967,6 +1148,46 @@ impl BasinKvHostSlot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bf16_roundtrip_and_working_set_bounded_1241() {
+        let vals = [0.0f32, 1.0, -3.5, 1e20, -1e-20];
+        for &v in &vals {
+            let b = f32_to_bf16_bits(v);
+            let r = bf16_bits_to_f32(b);
+            assert!((r - v).abs() <= v.abs() * 0.01 + 1e-30);
+        }
+        let mut cfg = BasinKvConfig::ink2_default(true);
+        cfg.working_set = 2048;
+        cfg.sinks = 128;
+        cfg.local_window = 1024;
+        cfg.block_size = 32;
+        let mut slot = BasinKvHostSlot::new(cfg, 2, 128, 0);
+        let n_toks = 4096usize;
+        let mut k = vec![0u16; n_toks * 2 * 128];
+        let mut v = vec![0u16; n_toks * 2 * 128];
+        for t in 0..n_toks {
+            let val = if (2048..2080).contains(&t) {
+                2.0f32
+            } else {
+                0.05f32
+            };
+            for i in 0..(2 * 128) {
+                k[t * 256 + i] = f32_to_bf16_bits(val);
+                v[t * 256 + i] = f32_to_bf16_bits((t as f32) * 0.01);
+            }
+        }
+        slot.append_bf16_rows(&k, &v, n_toks).unwrap();
+        let q = vec![vec![1.0f32; 128], vec![1.0f32; 128]];
+        let mut sel = Vec::new();
+        slot.select_top_k_blocks(&q, n_toks, &mut sel);
+        assert!(sel.contains(&64));
+        let mut out_k = vec![0u16; cfg.working_set * 2 * 128];
+        let mut out_v = vec![0u16; cfg.working_set * 2 * 128];
+        let eff = slot.materialize_working_set_bf16(&sel, n_toks, &mut out_k, &mut out_v);
+        assert!(eff <= cfg.working_set);
+        assert_eq!(eff, 2048);
+    }
 
     #[test]
     fn sphere_index_alpha_025_recovers_partial_rope_recall_over_alpha_1() {

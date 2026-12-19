@@ -257,6 +257,7 @@ struct MgKernelFns {
     gqa_attn_gate: CUfunction,
     gqa_attn_gate_gqa16: CUfunction,
     gqa_attn_gate_batched: CUfunction,
+    gqa16_batched_splitkv_part_tc: CUfunction,
     gqa_flash_attn_tc: CUfunction,
     gqa16_flash_attn_prefill_tc: CUfunction,
     gqa16_splitkv_part_tc: CUfunction,
@@ -317,6 +318,7 @@ impl MgKernelFns {
             gqa_attn_gate: get_fn("mg_gqa_attn_gate_f32")?,
             gqa_attn_gate_gqa16: get_fn("mg_gqa_attn_gate_gqa16")?,
             gqa_attn_gate_batched: get_fn("mg_gqa_attn_gate_batched")?,
+            gqa16_batched_splitkv_part_tc: get_fn("mg_gqa16_batched_splitkv_part_tc")?,
             gqa_flash_attn_tc: get_fn("mg_gqa_flash_attn_tc")?,
             gqa16_flash_attn_prefill_tc: get_fn("mg_gqa16_flash_attn_prefill_tc")?,
             gqa16_splitkv_part_tc: get_fn("mg_gqa16_splitkv_part_tc")?,
@@ -374,12 +376,25 @@ pub struct MuseGlimmerGpuEngine {
     // Multi-slot continuous batching state (`C = 1..16`)
     max_slots: usize,
     slot_pos: Vec<usize>,
+    slot_full_pos: Vec<usize>,
     batch_slots_buf: DeviceBuf,
     batch_pos_buf: DeviceBuf,
+    batch_full_pos_buf: DeviceBuf,
     batch_out_ids_buf: DeviceBuf,
     batch_logits_buf: Option<DeviceBuf>,
+    // Opt-in BasinKV (`LEANSONIC_MG_BASIN_KV=1`, default OFF) for 13 Global NoPE layers (#1241)
+    basin_cfg: Option<crate::basin_kv::BasinKvConfig>,
+    gpu_full_cap: usize,
+    full_pos: usize,
+    full_step_meta: DeviceBuf,
+    basin_stage_k: Option<Vec<DeviceBuf>>,
+    basin_stage_v: Option<Vec<DeviceBuf>>,
+    basin_q_last_buf: Option<DeviceBuf>,
+    basin_slots: Vec<Vec<crate::basin_kv::BasinKvHostSlot>>,
     chunk_cap: usize,
     swa_ring_cap: usize,
+    sm_count: usize,
+    splitkv_splits: usize,
     max_ctx: usize,
     pos: usize,
     use_graph: bool,
@@ -425,7 +440,34 @@ impl MuseGlimmerGpuEngine {
             layers.push(lw);
         }
 
-        let full_kv_bytes = max_ctx * MG_KV_DIM * 2;
+        // Opt-in BasinKV (`LEANSONIC_MG_BASIN_KV=1`, default OFF) for 13 Global NoPE layers (#1241).
+        let basin_cfg = if std::env::var("LEANSONIC_MG_BASIN_KV").ok().as_deref() == Some("1") {
+            let mut cfg = crate::basin_kv::BasinKvConfig::ink2_default(true);
+            let w = std::env::var("LEANSONIC_MG_BASIN_W")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(2048);
+            let w = (w.clamp(1536, max_ctx.max(1536)) / 32) * 32;
+            let loc = std::env::var("LEANSONIC_MG_BASIN_LOCAL")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(1024);
+            let loc = (loc.clamp(256, w.saturating_sub(256)) / 32) * 32;
+            cfg.working_set = w;
+            cfg.sinks = 128;
+            cfg.local_window = loc;
+            cfg.block_size = 32;
+            cfg.alpha = 0.25;
+            cfg.host_budget_bytes = 128usize * 1024 * 1024 * 1024;
+            Some(cfg)
+        } else {
+            None
+        };
+        let gpu_full_cap = match basin_cfg {
+            Some(cfg) => max_ctx.min(cfg.working_set + 512),
+            None => max_ctx,
+        };
+        let full_kv_bytes = gpu_full_cap * MG_KV_DIM * 2;
         let mut full_k = Vec::with_capacity(MG_FULL_LAYERS);
         let mut full_v = Vec::with_capacity(MG_FULL_LAYERS);
         for _ in 0..MG_FULL_LAYERS {
@@ -433,17 +475,22 @@ impl MuseGlimmerGpuEngine {
             full_v.push(DeviceBuf::alloc_zeroed(&ctx, full_kv_bytes)?);
         }
 
-        // Dynamically maximize prefill chunk size from free GPU VRAM (64-aligned, 64..=512,
-        // overridable via LEANSONIC_MG_MAX_CHUNK up to 1024), preserving `swa_ring_cap = 2048 + chunk_cap`.
+        // Dynamically maximize prefill chunk size from free GPU VRAM (64-aligned,
+        // overridable via LEANSONIC_MG_MAX_CHUNK up to 2048), preserving `swa_ring_cap = 2048 + chunk_cap`.
+        let free_bytes = ctx.mem_info().map(|(f, _)| f).unwrap_or(0);
         let chunk_cap = if let Ok(v) = std::env::var("LEANSONIC_MG_MAX_CHUNK") {
             let parsed = v.parse::<usize>().unwrap_or(512);
-            (parsed.clamp(MG_MAX_CHUNK, 1024) / 64) * 64
+            (parsed.clamp(MG_MAX_CHUNK, 2048) / 64) * 64
         } else {
-            let free_bytes = ctx.mem_info().map(|(f, _)| f).unwrap_or(0);
             let reserve_bytes: usize = 3 * 1024 * 1024 * 1024; // 3 GiB for DFlash-2 + driver headroom
             let bytes_per_tok: usize = 420 * 1024; // target + df2 scratch + SWA extra
             let max_by_vram = free_bytes.saturating_sub(reserve_bytes) / bytes_per_tok;
-            ((max_by_vram / 64) * 64).clamp(MG_MAX_CHUNK, 1024)
+            let auto_cap = if free_bytes >= 24 * 1024 * 1024 * 1024 {
+                2048
+            } else {
+                1024
+            };
+            ((max_by_vram / 64) * 64).clamp(MG_MAX_CHUNK, auto_cap)
         };
         let swa_ring_cap = MG_SWA_WINDOW + chunk_cap;
         let swa_kv_bytes = swa_ring_cap * MG_KV_DIM * 2;
@@ -475,18 +522,51 @@ impl MuseGlimmerGpuEngine {
         let x1_u8 = DeviceBuf::alloc_zeroed(&ctx, chunk_cap * (max_k / 2))?;
         let x1_sc = DeviceBuf::alloc_zeroed(&ctx, chunk_cap * (max_k / 16))?;
         let x1_gs = DeviceBuf::alloc_zeroed(&ctx, chunk_cap * 4)?;
-        let splitkv_splits = 18usize;
+        let mut sm_count_i32: i32 = 72;
+        if let Some(attr_fn) = ctx.api.cuDeviceGetAttribute {
+            let mut val: i32 = 0;
+            let rc = unsafe {
+                attr_fn(
+                    &mut val,
+                    crate::cuda_ffi::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
+                    device_ordinal,
+                )
+            };
+            if rc == 0 && val > 0 {
+                sm_count_i32 = val;
+            }
+        }
+        let sm_count = sm_count_i32 as usize;
+        let max_splitkv_splits = 64usize;
+        let splitkv_splits = if let Ok(v) = std::env::var("LEANSONIC_MG_SPLITKV_SPLITS") {
+            v.parse::<usize>()
+                .unwrap_or(18)
+                .clamp(1, max_splitkv_splits)
+        } else if max_ctx >= 100_000 {
+            sm_count.div_ceil(2).clamp(18, max_splitkv_splits)
+        } else {
+            sm_count.div_ceil(4).clamp(18, max_splitkv_splits)
+        };
         let splitkv_o = DeviceBuf::alloc_zeroed(
             &ctx,
-            splitkv_splits * DF2_BLOCK * MG_HEADS * MG_HEAD_DIM * f32_b,
+            max_splitkv_splits * DF2_BLOCK * MG_HEADS * MG_HEAD_DIM * f32_b,
         )?;
         let splitkv_m =
-            DeviceBuf::alloc_zeroed(&ctx, splitkv_splits * DF2_BLOCK * MG_HEADS * f32_b)?;
+            DeviceBuf::alloc_zeroed(&ctx, max_splitkv_splits * DF2_BLOCK * MG_HEADS * f32_b)?;
         let splitkv_l =
-            DeviceBuf::alloc_zeroed(&ctx, splitkv_splits * DF2_BLOCK * MG_HEADS * f32_b)?;
+            DeviceBuf::alloc_zeroed(&ctx, max_splitkv_splits * DF2_BLOCK * MG_HEADS * f32_b)?;
         let batch_slots_buf = DeviceBuf::alloc_zeroed(&ctx, 16 * 4)?;
         let batch_pos_buf = DeviceBuf::alloc_zeroed(&ctx, 16 * 4)?;
+        let batch_full_pos_buf = DeviceBuf::alloc_zeroed(&ctx, 16 * 4)?;
         let batch_out_ids_buf = DeviceBuf::alloc_zeroed(&ctx, 16 * 4)?;
+        let full_step_meta = DeviceBuf::alloc_zeroed(&ctx, 8)?;
+        let basin_slots = if let Some(cfg) = basin_cfg {
+            vec![(0..MG_FULL_LAYERS)
+                .map(|_| crate::basin_kv::BasinKvHostSlot::new(cfg, MG_KV_HEADS, MG_HEAD_DIM, 0))
+                .collect::<Vec<_>>()]
+        } else {
+            Vec::new()
+        };
         let lt_ws = if cublaslt.is_some() {
             Some(DeviceBuf::alloc_zeroed(&ctx, lt_ws_bytes)?)
         } else {
@@ -498,13 +578,17 @@ impl MuseGlimmerGpuEngine {
         let mlp_up_f32 = DeviceBuf::alloc_zeroed(&ctx, chunk_cap * MG_INTER * f32_b)?;
 
         eprintln!(
-            "[muse-glimmer] loaded 52L NVFP4 on `{}` in {:.2}s (weights={:.2} GiB, kv={:.2} GiB, max_ctx={}, chunk_cap={}, cublaslt_nvfp4={})",
+            "[muse-glimmer] loaded 52L NVFP4 on `{}` in {:.2}s (weights={:.2} GiB, kv={:.2} GiB, max_ctx={}, gpu_full_cap={}, basin_kv={}, chunk_cap={}, sms={}, splitkv={}, cublaslt_nvfp4={})",
             ctx.device_name,
             t0.elapsed().as_secs_f64(),
             weight_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             kv_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             max_ctx,
+            gpu_full_cap,
+            basin_cfg.map(|c| c.working_set).unwrap_or(0),
             chunk_cap,
+            sm_count,
+            splitkv_splits,
             cublaslt.is_some()
         );
 
@@ -547,12 +631,24 @@ impl MuseGlimmerGpuEngine {
             mlp_up_f32,
             max_slots: 1,
             slot_pos: vec![0],
+            slot_full_pos: vec![0],
             batch_slots_buf,
             batch_pos_buf,
+            batch_full_pos_buf,
             batch_out_ids_buf,
             batch_logits_buf: None,
+            basin_cfg,
+            gpu_full_cap,
+            full_pos: 0,
+            full_step_meta,
+            basin_stage_k: None,
+            basin_stage_v: None,
+            basin_q_last_buf: None,
+            basin_slots,
             chunk_cap,
             swa_ring_cap,
+            sm_count,
+            splitkv_splits,
             max_ctx,
             pos: 0,
             use_graph: true,
@@ -589,8 +685,17 @@ impl MuseGlimmerGpuEngine {
     pub fn reset(&mut self) {
         let _ = self.ctx.bind_current();
         self.pos = 0;
+        self.full_pos = 0;
         if let Some(p0) = self.slot_pos.first_mut() {
             *p0 = 0;
+        }
+        if let Some(fp0) = self.slot_full_pos.first_mut() {
+            *fp0 = 0;
+        }
+        if let Some(bs) = self.basin_slots.first_mut() {
+            for s in bs {
+                s.reset();
+            }
         }
         if let Some(ref mut df2) = self.df2 {
             df2.reset();
@@ -606,8 +711,17 @@ impl MuseGlimmerGpuEngine {
         if slot < self.slot_pos.len() {
             self.slot_pos[slot] = 0;
         }
+        if slot < self.slot_full_pos.len() {
+            self.slot_full_pos[slot] = 0;
+        }
+        if let Some(bs) = self.basin_slots.get_mut(slot) {
+            for s in bs {
+                s.reset();
+            }
+        }
         if slot == 0 {
             self.pos = 0;
+            self.full_pos = 0;
             if let Some(ref mut df2) = self.df2 {
                 df2.reset();
             }
@@ -622,13 +736,17 @@ impl MuseGlimmerGpuEngine {
             for p in &mut self.slot_pos {
                 *p = 0;
             }
+            for p in &mut self.slot_full_pos {
+                *p = 0;
+            }
             self.pos = 0;
+            self.full_pos = 0;
             return Ok(());
         }
         self.decode_graph = None;
         self.verify16_graph = None;
         self.batch_graphs.clear();
-        let full_kv_bytes = n * self.max_ctx * MG_KV_DIM * 2;
+        let full_kv_bytes = n * self.gpu_full_cap * MG_KV_DIM * 2;
         let swa_kv_bytes = n * self.swa_ring_cap * MG_KV_DIM * 2;
         self.full_k.clear();
         self.full_v.clear();
@@ -653,12 +771,26 @@ impl MuseGlimmerGpuEngine {
         };
         self.max_slots = n;
         self.slot_pos = vec![0; n];
+        self.slot_full_pos = vec![0; n];
+        if let Some(cfg) = self.basin_cfg {
+            self.basin_slots = (0..n)
+                .map(|_| {
+                    (0..MG_FULL_LAYERS)
+                        .map(|_| {
+                            crate::basin_kv::BasinKvHostSlot::new(cfg, MG_KV_HEADS, MG_HEAD_DIM, 0)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+        }
         self.pos = 0;
+        self.full_pos = 0;
         eprintln!(
-            "[muse-glimmer] initialized {n} concurrent KV slots (kv={:.2} GiB, max_ctx={})",
+            "[muse-glimmer] initialized {n} concurrent KV slots (kv={:.2} GiB, max_ctx={}, gpu_full_cap={})",
             (MG_FULL_LAYERS * 2 * full_kv_bytes + MG_SWA_LAYERS * 2 * swa_kv_bytes) as f64
                 / (1024.0 * 1024.0 * 1024.0),
-            self.max_ctx
+            self.max_ctx,
+            self.gpu_full_cap
         );
         Ok(())
     }
@@ -1220,6 +1352,7 @@ impl MuseGlimmerGpuEngine {
             kv_slot,
             batched_slots,
             true,
+            false,
         )
     }
 
@@ -1235,6 +1368,7 @@ impl MuseGlimmerGpuEngine {
         kv_slot: usize,
         batched_slots: bool,
         capture_df2_taps: bool,
+        use_basin_stage: bool,
     ) -> Result<(), String> {
         let b_u32 = b as u32;
         // 1. Embed + weightless RMSNorm
@@ -1637,18 +1771,31 @@ impl MuseGlimmerGpuEngine {
 
             let is_full = mg_is_full_attn(l);
             let is_sliding: i32 = if is_full { 0 } else { 1 };
+            let use_compacted_full = is_full && self.basin_cfg.is_some() && !use_basin_stage;
             let (kc_ptr, vc_ptr, cache_cap) = if is_full {
                 let fi = mg_full_attn_index(l);
-                let off = if batched_slots {
-                    0u64
+                if use_basin_stage {
+                    let sk = self
+                        .basin_stage_k
+                        .as_ref()
+                        .ok_or("basin_stage_k not allocated")?;
+                    let sv = self
+                        .basin_stage_v
+                        .as_ref()
+                        .ok_or("basin_stage_v not allocated")?;
+                    (sk[fi].ptr, sv[fi].ptr, self.max_ctx as i32)
                 } else {
-                    (kv_slot * self.max_ctx * MG_KV_DIM * 2) as u64
-                };
-                (
-                    self.full_k[fi].ptr + off,
-                    self.full_v[fi].ptr + off,
-                    self.max_ctx as i32,
-                )
+                    let off = if batched_slots {
+                        0u64
+                    } else {
+                        (kv_slot * self.gpu_full_cap * MG_KV_DIM * 2) as u64
+                    };
+                    (
+                        self.full_k[fi].ptr + off,
+                        self.full_v[fi].ptr + off,
+                        self.gpu_full_cap as i32,
+                    )
+                }
             } else {
                 let si = mg_sliding_attn_index(l);
                 let off = if batched_slots {
@@ -1662,6 +1809,21 @@ impl MuseGlimmerGpuEngine {
                     self.swa_ring_cap as i32,
                 )
             };
+            let layer_sm_ptr = if use_compacted_full {
+                self.full_step_meta.ptr
+            } else {
+                self.step_meta.ptr
+            };
+            let layer_batch_pos_ptr = if use_compacted_full {
+                self.batch_full_pos_buf.ptr
+            } else {
+                self.batch_pos_buf.ptr
+            };
+            let layer_pos_base = if use_compacted_full && pos_base >= 0 {
+                self.slot_full_pos[kv_slot] as i32
+            } else {
+                pos_base
+            };
 
             // 2c. QK-RMSNorm + RoPE (sliding only) + BF16 KV cache write
             if batched_slots {
@@ -1671,7 +1833,7 @@ impl MuseGlimmerGpuEngine {
                 let mut kc = kc_ptr;
                 let mut vc = vc_ptr;
                 let mut sids = self.batch_slots_buf.ptr;
-                let mut spos = self.batch_pos_buf.ptr;
+                let mut spos = layer_batch_pos_ptr;
                 let mut is_sl = is_sliding;
                 let mut cap = cache_cap;
                 let mut params: [*mut c_void; 9] = [
@@ -1709,8 +1871,8 @@ impl MuseGlimmerGpuEngine {
                 let mut v_ptr = self.v_buf.ptr;
                 let mut kc = kc_ptr;
                 let mut vc = vc_ptr;
-                let mut sm_ptr = self.step_meta.ptr;
-                let mut pb = pos_base;
+                let mut sm_ptr = layer_sm_ptr;
+                let mut pb = layer_pos_base;
                 let mut is_sl = is_sliding;
                 let mut cap = cache_cap;
                 let mut params: [*mut c_void; 9] = [
@@ -1743,6 +1905,20 @@ impl MuseGlimmerGpuEngine {
                     )?;
                 }
             }
+            if use_basin_stage && run_lm_head && is_full {
+                if let Some(ref ql_buf) = self.basin_q_last_buf {
+                    let fi = mg_full_attn_index(l);
+                    let row_bytes = MG_HEADS * MG_HEAD_DIM * 4;
+                    let src = self.q_buf.ptr + ((b - 1) * row_bytes) as u64;
+                    let dst = ql_buf.ptr + (fi * row_bytes) as u64;
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuMemcpyDtoDAsync_v2)(dst, src, row_bytes, stream),
+                            "mg_basin_capture_q_last",
+                        )?;
+                    }
+                }
+            }
 
             // 2d. GQA Attention + sigmoid(gate)
             if batched_slots {
@@ -1752,37 +1928,116 @@ impl MuseGlimmerGpuEngine {
                 let mut vc = vc_ptr;
                 let mut out_ptr = self.attn_buf.ptr;
                 let mut sids = self.batch_slots_buf.ptr;
-                let mut spos = self.batch_pos_buf.ptr;
+                let mut spos = layer_batch_pos_ptr;
                 let mut is_sl = is_sliding;
                 let mut cap = cache_cap;
-                let mut params: [*mut c_void; 9] = [
-                    (&mut q_ptr as *mut CUdeviceptr).cast(),
-                    (&mut g_ptr as *mut CUdeviceptr).cast(),
-                    (&mut kc as *mut CUdeviceptr).cast(),
-                    (&mut vc as *mut CUdeviceptr).cast(),
-                    (&mut out_ptr as *mut CUdeviceptr).cast(),
-                    (&mut sids as *mut CUdeviceptr).cast(),
-                    (&mut spos as *mut CUdeviceptr).cast(),
-                    (&mut is_sl as *mut i32).cast(),
-                    (&mut cap as *mut i32).cast(),
-                ];
-                unsafe {
-                    check_cu(
-                        (self.ctx.api.cuLaunchKernel)(
-                            self.fns.gqa_attn_gate_batched,
-                            4,
-                            b_u32,
-                            1,
-                            256,
-                            1,
-                            1,
-                            0,
-                            stream,
-                            params.as_mut_ptr(),
-                            core::ptr::null_mut(),
-                        ),
-                        "mg_gqa_attn_gate_batched",
-                    )?;
+                // Wave-adaptive batched GQA-16 Tensor Core Split-KV (`#1241`):
+                // 2 base CTAs per slot (`kv_h = 0,1`), target ~2-3 CTAs/SM across all 82/110 SMs
+                // for BOTH Global and SWA layers (`mg_gqa16_batched_splitkv_part_tc`).
+                let base_ctas = MG_KV_HEADS * b;
+                let max_swa_tiles = MG_SWA_WINDOW.div_ceil(64);
+                let b_splits = if is_full {
+                    (self.sm_count * 2).div_ceil(base_ctas).clamp(1, 64)
+                } else {
+                    (self.sm_count * 2)
+                        .div_ceil(base_ctas)
+                        .clamp(1, max_swa_tiles.min(64))
+                };
+                if b_splits > 1 {
+                    let mut po = self.splitkv_o.ptr;
+                    let mut pm = self.splitkv_m.ptr;
+                    let mut pl = self.splitkv_l.ptr;
+                    let mut b_arg = b_u32 as i32;
+                    let mut splits_arg = b_splits as i32;
+                    let mut part_params: [*mut c_void; 12] = [
+                        (&mut q_ptr as *mut CUdeviceptr).cast(),
+                        (&mut kc as *mut CUdeviceptr).cast(),
+                        (&mut vc as *mut CUdeviceptr).cast(),
+                        (&mut po as *mut CUdeviceptr).cast(),
+                        (&mut pm as *mut CUdeviceptr).cast(),
+                        (&mut pl as *mut CUdeviceptr).cast(),
+                        (&mut sids as *mut CUdeviceptr).cast(),
+                        (&mut spos as *mut CUdeviceptr).cast(),
+                        (&mut is_sl as *mut i32).cast(),
+                        (&mut cap as *mut i32).cast(),
+                        (&mut b_arg as *mut i32).cast(),
+                        (&mut splits_arg as *mut i32).cast(),
+                    ];
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuLaunchKernel)(
+                                self.fns.gqa16_batched_splitkv_part_tc,
+                                MG_KV_HEADS as u32,
+                                b_u32,
+                                b_splits as u32,
+                                128,
+                                1,
+                                1,
+                                0,
+                                stream,
+                                part_params.as_mut_ptr(),
+                                core::ptr::null_mut(),
+                            ),
+                            "mg_gqa16_batched_splitkv_part_tc",
+                        )?;
+                    }
+                    let mut merge_params: [*mut c_void; 7] = [
+                        (&mut po as *mut CUdeviceptr).cast(),
+                        (&mut pm as *mut CUdeviceptr).cast(),
+                        (&mut pl as *mut CUdeviceptr).cast(),
+                        (&mut g_ptr as *mut CUdeviceptr).cast(),
+                        (&mut out_ptr as *mut CUdeviceptr).cast(),
+                        (&mut b_arg as *mut i32).cast(),
+                        (&mut splits_arg as *mut i32).cast(),
+                    ];
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuLaunchKernel)(
+                                self.fns.gqa16_splitkv_merge,
+                                MG_HEADS as u32,
+                                b_u32,
+                                1,
+                                128,
+                                1,
+                                1,
+                                0,
+                                stream,
+                                merge_params.as_mut_ptr(),
+                                core::ptr::null_mut(),
+                            ),
+                            "mg_gqa16_splitkv_merge(batched)",
+                        )?;
+                    }
+                } else {
+                    let mut params: [*mut c_void; 9] = [
+                        (&mut q_ptr as *mut CUdeviceptr).cast(),
+                        (&mut g_ptr as *mut CUdeviceptr).cast(),
+                        (&mut kc as *mut CUdeviceptr).cast(),
+                        (&mut vc as *mut CUdeviceptr).cast(),
+                        (&mut out_ptr as *mut CUdeviceptr).cast(),
+                        (&mut sids as *mut CUdeviceptr).cast(),
+                        (&mut spos as *mut CUdeviceptr).cast(),
+                        (&mut is_sl as *mut i32).cast(),
+                        (&mut cap as *mut i32).cast(),
+                    ];
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuLaunchKernel)(
+                                self.fns.gqa_attn_gate_batched,
+                                4,
+                                b_u32,
+                                1,
+                                256,
+                                1,
+                                1,
+                                0,
+                                stream,
+                                params.as_mut_ptr(),
+                                core::ptr::null_mut(),
+                            ),
+                            "mg_gqa_attn_gate_batched",
+                        )?;
+                    }
                 }
             } else {
                 let mut q_ptr = self.q_buf.ptr;
@@ -1790,8 +2045,8 @@ impl MuseGlimmerGpuEngine {
                 let mut kc = kc_ptr;
                 let mut vc = vc_ptr;
                 let mut out_ptr = self.attn_buf.ptr;
-                let mut sm_ptr = self.step_meta.ptr;
-                let mut pb = pos_base;
+                let mut sm_ptr = layer_sm_ptr;
+                let mut pb = layer_pos_base;
                 let mut is_sl = is_sliding;
                 let mut cap = cache_cap;
                 let mut params: [*mut c_void; 9] = [
@@ -1824,9 +2079,9 @@ impl MuseGlimmerGpuEngine {
                             (self.ctx.api.cuLaunchKernel)(
                                 self.fns.gqa16_flash_attn_prefill_tc,
                                 MG_KV_HEADS as u32,
-                                b_u32.div_ceil(8),
+                                b_u32.div_ceil(4),
                                 1,
-                                256,
+                                128,
                                 1,
                                 1,
                                 0,
@@ -1838,9 +2093,9 @@ impl MuseGlimmerGpuEngine {
                         )?;
                     }
                 } else if b == DF2_BLOCK && is_full {
-                    // 18-Split-KV GQA-16 Tensor Core FlashAttention-2 (72 CTAs = 1.00 wave on RTX PRO 4500!)
+                    // Wave-adaptive Split-KV GQA-16 Tensor Core FlashAttention-2 (#1241)
                     let mut b_arg = b_u32 as i32;
-                    let mut splits: i32 = 18;
+                    let mut splits: i32 = self.splitkv_splits as i32;
                     let mut po = self.splitkv_o.ptr;
                     let mut pm = self.splitkv_m.ptr;
                     let mut pl = self.splitkv_l.ptr;
@@ -2345,7 +2600,19 @@ impl MuseGlimmerGpuEngine {
                     )?;
                 }
             }
-            {
+            if b >= 4 {
+                // Strict monotonicity of `softcap(z) = 20 * tanh(m * z / 20)` preserves greedy argmax
+                // exactness on raw `mxf4nvf4` Tensor Core dot products (`#1241` / `#1237`).
+                self.launch_nvfp4_gemv(
+                    stream,
+                    &self.lm_head,
+                    self.norm_buf.ptr,
+                    lg_buf.ptr,
+                    MG_VOCAB as i32,
+                    MG_D as i32,
+                    b_u32,
+                )?;
+            } else {
                 let mut w_ptr = self.lm_head.weight.ptr;
                 let mut s_ptr = self.lm_head.scale.ptr;
                 let mut sc2 = self.lm_head.scale2;
@@ -2532,6 +2799,40 @@ impl MuseGlimmerGpuEngine {
                 self.max_ctx
             ));
         }
+        let use_basin_stage = self
+            .basin_cfg
+            .is_some_and(|cfg| cur_pos == 0 && tokens.len() > cfg.working_set);
+        if self.basin_cfg.is_some()
+            && !use_basin_stage
+            && self.slot_full_pos[slot] + tokens.len() >= self.gpu_full_cap
+        {
+            return Err(format!(
+                "prefill_slot: BasinKV slot {slot} full_pos {} + {} exceeds gpu_full_cap {}",
+                self.slot_full_pos[slot],
+                tokens.len(),
+                self.gpu_full_cap
+            ));
+        }
+        if use_basin_stage && self.basin_stage_k.is_none() {
+            let stage_bytes = self.max_ctx * MG_KV_DIM * 2;
+            let mut sk = Vec::with_capacity(MG_FULL_LAYERS);
+            let mut sv = Vec::with_capacity(MG_FULL_LAYERS);
+            for _ in 0..MG_FULL_LAYERS {
+                sk.push(DeviceBuf::alloc_zeroed(&self.ctx, stage_bytes)?);
+                sv.push(DeviceBuf::alloc_zeroed(&self.ctx, stage_bytes)?);
+            }
+            self.basin_stage_k = Some(sk);
+            self.basin_stage_v = Some(sv);
+            self.basin_q_last_buf = Some(DeviceBuf::alloc_zeroed(
+                &self.ctx,
+                MG_FULL_LAYERS * MG_HEADS * MG_HEAD_DIM * 4,
+            )?);
+            eprintln!(
+                "[muse-glimmer-basinkv] allocated shared prefill staging ({:.2} GiB for max_ctx={})",
+                (MG_FULL_LAYERS * 2 * stage_bytes) as f64 / (1024.0 * 1024.0 * 1024.0),
+                self.max_ctx
+            );
+        }
         // Issue #1235: when prefilling slot 0 from clean pos 0 with DFlash-2 ctx_len == 0,
         // leading chunks ending at <= S = floor(max(L - 2112, 0) / chunk_cap) * chunk_cap are
         // strictly overwritten in all 2,112 ring slots before the first draft.
@@ -2567,6 +2868,7 @@ impl MuseGlimmerGpuEngine {
                 slot,
                 false,
                 !skip_df2_chunk,
+                use_basin_stage,
             )?;
             if slot == 0 {
                 if let Some(mut df2) = self.df2.take() {
@@ -2587,7 +2889,146 @@ impl MuseGlimmerGpuEngine {
             }
             self.ctx.sync_compute()?;
             cur_pos += chunk;
+            if self.basin_cfg.is_some() && !use_basin_stage {
+                self.slot_full_pos[slot] += chunk;
+                if slot == 0 {
+                    self.full_pos = self.slot_full_pos[0];
+                }
+            }
             off += chunk;
+        }
+        if use_basin_stage {
+            let t_b = Instant::now();
+            let cfg = self.basin_cfg.unwrap();
+            let n_toks = cur_pos;
+            let row_elems = MG_KV_DIM;
+            let copy_bytes = n_toks * row_elems * 2;
+            let q_bytes = MG_FULL_LAYERS * MG_HEADS * MG_HEAD_DIM * 4;
+            let mut q_host = vec![0f32; MG_FULL_LAYERS * MG_HEADS * MG_HEAD_DIM];
+            unsafe {
+                let qb = core::slice::from_raw_parts_mut(q_host.as_mut_ptr().cast::<u8>(), q_bytes);
+                self.basin_q_last_buf
+                    .as_ref()
+                    .unwrap()
+                    .copy_to_host_bytes(qb)?;
+            }
+            let sk = self.basin_stage_k.as_ref().unwrap();
+            let sv = self.basin_stage_v.as_ref().unwrap();
+            let mut hk_all = vec![vec![0u16; n_toks * row_elems]; MG_FULL_LAYERS];
+            let mut hv_all = vec![vec![0u16; n_toks * row_elems]; MG_FULL_LAYERS];
+            for fi in 0..MG_FULL_LAYERS {
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuMemcpyDtoH_v2)(
+                            hk_all[fi].as_mut_ptr().cast(),
+                            sk[fi].ptr,
+                            copy_bytes,
+                        ),
+                        "cuMemcpyDtoH(basin_stage_k)",
+                    )?;
+                    check_cu(
+                        (self.ctx.api.cuMemcpyDtoH_v2)(
+                            hv_all[fi].as_mut_ptr().cast(),
+                            sv[fi].ptr,
+                            copy_bytes,
+                        ),
+                        "cuMemcpyDtoH(basin_stage_v)",
+                    )?;
+                }
+            }
+            let mut out_k_all = vec![vec![0u16; cfg.working_set * row_elems]; MG_FULL_LAYERS];
+            let mut out_v_all = vec![vec![0u16; cfg.working_set * row_elems]; MG_FULL_LAYERS];
+            let mut eff_lens = [0usize; MG_FULL_LAYERS];
+            let mut host_bytes_arr = [0usize; MG_FULL_LAYERS];
+            let slot_stores = &mut self.basin_slots[slot];
+            let results: Result<(), String> = std::thread::scope(|sc| {
+                let mut handles = Vec::with_capacity(MG_FULL_LAYERS);
+                for (fi, ((((store, hk), hv), ok), (ov, (eff_ref, hb_ref)))) in slot_stores
+                    .iter_mut()
+                    .zip(hk_all.iter())
+                    .zip(hv_all.iter())
+                    .zip(out_k_all.iter_mut())
+                    .zip(
+                        out_v_all
+                            .iter_mut()
+                            .zip(eff_lens.iter_mut().zip(host_bytes_arr.iter_mut())),
+                    )
+                    .enumerate()
+                {
+                    let q_slice =
+                        &q_host[fi * MG_HEADS * MG_HEAD_DIM..(fi + 1) * MG_HEADS * MG_HEAD_DIM];
+                    let h = sc.spawn(move || -> Result<(), String> {
+                        store.reset();
+                        store.append_bf16_rows(hk, hv, n_toks)?;
+                        let mut q_avg = vec![vec![0.0f32; MG_HEAD_DIM]; MG_KV_HEADS];
+                        let q_per_kv = MG_HEADS / MG_KV_HEADS;
+                        let inv_g = 1.0f32 / (q_per_kv as f32);
+                        for (kvh, q_dst) in q_avg.iter_mut().enumerate().take(MG_KV_HEADS) {
+                            for j in 0..q_per_kv {
+                                let qh = kvh * q_per_kv + j;
+                                let off_q = qh * MG_HEAD_DIM;
+                                for (dst, &src) in
+                                    q_dst.iter_mut().zip(&q_slice[off_q..off_q + MG_HEAD_DIM])
+                                {
+                                    *dst += src * inv_g;
+                                }
+                            }
+                        }
+                        let mut sel = Vec::new();
+                        store.select_top_k_blocks(&q_avg, n_toks, &mut sel);
+                        let eff = store.materialize_working_set_bf16(&sel, n_toks, ok, ov);
+                        *eff_ref = eff;
+                        *hb_ref = store.host_bytes_used();
+                        Ok(())
+                    });
+                    handles.push(h);
+                }
+                for h in handles {
+                    h.join()
+                        .map_err(|_| "basinkv worker panicked".to_string())??;
+                }
+                Ok(())
+            });
+            results?;
+            let eff_len = eff_lens[0];
+            for &el in &eff_lens[1..] {
+                if el != eff_len {
+                    return Err(format!("BasinKV layer length mismatch: {el} vs {eff_len}"));
+                }
+            }
+            let slot_byte_off = (slot * self.gpu_full_cap * row_elems * 2) as u64;
+            let up_bytes = eff_len * row_elems * 2;
+            for fi in 0..MG_FULL_LAYERS {
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuMemcpyHtoD_v2)(
+                            self.full_k[fi].ptr + slot_byte_off,
+                            out_k_all[fi].as_ptr().cast(),
+                            up_bytes,
+                        ),
+                        "cuMemcpyHtoD(basin_full_k)",
+                    )?;
+                    check_cu(
+                        (self.ctx.api.cuMemcpyHtoD_v2)(
+                            self.full_v[fi].ptr + slot_byte_off,
+                            out_v_all[fi].as_ptr().cast(),
+                            up_bytes,
+                        ),
+                        "cuMemcpyHtoD(basin_full_v)",
+                    )?;
+                }
+            }
+            self.slot_full_pos[slot] = eff_len;
+            if slot == 0 {
+                self.full_pos = eff_len;
+            }
+            let host_mib: f64 = host_bytes_arr.iter().sum::<usize>() as f64 / (1024.0 * 1024.0);
+            eprintln!(
+                "[muse-glimmer-basinkv] slot={slot} compacted {n_toks} -> {eff_len} toks (W={}, host={host_mib:.1} MiB, gpu_slot={:.1} MiB, {:.1} ms)",
+                cfg.working_set,
+                (MG_FULL_LAYERS * 2 * eff_len * row_elems * 2) as f64 / (1024.0 * 1024.0),
+                t_b.elapsed().as_secs_f64() * 1000.0
+            );
         }
         self.slot_pos[slot] = cur_pos;
         if slot == 0 {
@@ -2620,6 +3061,7 @@ impl MuseGlimmerGpuEngine {
         }
         let mut sids = [0i32; 16];
         let mut spos = [0i32; 16];
+        let mut sfpos = [0i32; 16];
         let mut tids = [0i32; 16];
         for i in 0..b {
             let s = slots[i];
@@ -2635,8 +3077,15 @@ impl MuseGlimmerGpuEngine {
                     self.slot_pos[s], self.max_ctx
                 ));
             }
+            if self.basin_cfg.is_some() && self.slot_full_pos[s] + 1 >= self.gpu_full_cap {
+                return Err(format!(
+                    "decode_batch_slots: BasinKV slot {s} full_pos {} exceeds gpu_full_cap {}",
+                    self.slot_full_pos[s], self.gpu_full_cap
+                ));
+            }
             sids[i] = s as i32;
             spos[i] = self.slot_pos[s] as i32;
+            sfpos[i] = self.slot_full_pos[s] as i32;
             tids[i] = tok_ids[i] as i32;
         }
         let b_bytes = b * 4;
@@ -2651,6 +3100,11 @@ impl MuseGlimmerGpuEngine {
                     spos.as_ptr().cast::<u8>(),
                     b_bytes,
                 ))?;
+            if self.basin_cfg.is_some() {
+                self.batch_full_pos_buf.copy_from_host_bytes_fenced(
+                    core::slice::from_raw_parts(sfpos.as_ptr().cast::<u8>(), b_bytes),
+                )?;
+            }
             self.tok_ids_buf
                 .copy_from_host_bytes_fenced(core::slice::from_raw_parts(
                     tids.as_ptr().cast::<u8>(),
@@ -2692,8 +3146,10 @@ impl MuseGlimmerGpuEngine {
         self.ctx.sync_compute()?;
         for &s in slots {
             self.slot_pos[s] += 1;
+            self.slot_full_pos[s] += 1;
             if s == 0 {
                 self.pos = self.slot_pos[0];
+                self.full_pos = self.slot_full_pos[0];
             }
         }
         let mut out_i32 = [0i32; 16];
@@ -2781,10 +3237,21 @@ impl MuseGlimmerGpuEngine {
             return Ok(out);
         }
 
-        // Seed device step_meta = [first_tok, self.pos]
+        // Seed device step_meta = [first_tok, self.pos] (and full_step_meta for BasinKV)
         let seed = [first_tok as i32, self.pos as i32];
         let seed_bytes = unsafe { core::slice::from_raw_parts(seed.as_ptr().cast::<u8>(), 8) };
         self.step_meta.copy_from_host_bytes_fenced(seed_bytes)?;
+        if self.basin_cfg.is_some() {
+            if self.full_pos + n_gen >= self.gpu_full_cap {
+                return Err(format!(
+                    "decode_greedy_n: BasinKV full_pos {} + {} exceeds gpu_full_cap {}",
+                    self.full_pos, n_gen, self.gpu_full_cap
+                ));
+            }
+            let fseed = [first_tok as i32, self.full_pos as i32];
+            let fbytes = unsafe { core::slice::from_raw_parts(fseed.as_ptr().cast::<u8>(), 8) };
+            self.full_step_meta.copy_from_host_bytes_fenced(fbytes)?;
+        }
 
         if self.use_graph && self.decode_graph.is_none() {
             let graph = CapturedGraphExec::capture(&self.ctx, |stream| {
@@ -2801,6 +3268,12 @@ impl MuseGlimmerGpuEngine {
             }
             self.ctx.sync_compute()?;
             self.pos += 1;
+            self.full_pos += 1;
+            if self.basin_cfg.is_some() {
+                let fseed = [0i32, self.full_pos as i32];
+                let fbytes = unsafe { core::slice::from_raw_parts(fseed.as_ptr().cast::<u8>(), 8) };
+                self.full_step_meta.copy_from_host_bytes_fenced(fbytes)?;
+            }
             let mut meta = [0i32; 2];
             let meta_bytes =
                 unsafe { core::slice::from_raw_parts_mut(meta.as_mut_ptr().cast::<u8>(), 8) };
@@ -2863,6 +3336,19 @@ impl MuseGlimmerGpuEngine {
             let pos_bytes =
                 unsafe { core::slice::from_raw_parts(pos_meta.as_ptr().cast::<u8>(), 8) };
             self.step_meta.copy_from_host_bytes_fenced(pos_bytes)?;
+            if self.basin_cfg.is_some() {
+                if self.full_pos + DF2_BLOCK >= self.gpu_full_cap {
+                    return Err(format!(
+                        "decode_dflash2_n: BasinKV full_pos {} + {} exceeds gpu_full_cap {}",
+                        self.full_pos, DF2_BLOCK, self.gpu_full_cap
+                    ));
+                }
+                let fpos_meta = [anchor as i32, self.full_pos as i32];
+                let fpos_bytes =
+                    unsafe { core::slice::from_raw_parts(fpos_meta.as_ptr().cast::<u8>(), 8) };
+                self.full_step_meta
+                    .copy_from_host_bytes_fenced(fpos_bytes)?;
+            }
 
             if self.use_graph && self.verify16_graph.is_none() {
                 let draft_ids_ptr = self.df2.as_ref().unwrap().draft_ids_buf.ptr;
@@ -3063,6 +3549,7 @@ impl MuseGlimmerGpuEngine {
                 out.push(next_anchor);
             }
             self.pos += committed;
+            self.full_pos += committed;
             anchor = next_anchor;
 
             // 7. Commit the `committed` accepted target tap vectors into assistant KV cache
@@ -3115,6 +3602,11 @@ impl MuseGlimmerGpuEngine {
             let seed = [first_tok as i32, self.pos as i32];
             let seed_bytes = unsafe { core::slice::from_raw_parts(seed.as_ptr().cast::<u8>(), 8) };
             self.step_meta.copy_from_host_bytes_fenced(seed_bytes)?;
+            if self.basin_cfg.is_some() {
+                let fseed = [first_tok as i32, self.full_pos as i32];
+                let fbytes = unsafe { core::slice::from_raw_parts(fseed.as_ptr().cast::<u8>(), 8) };
+                self.full_step_meta.copy_from_host_bytes_fenced(fbytes)?;
+            }
             if self.use_graph && self.decode_graph.is_none() {
                 let graph = CapturedGraphExec::capture(&self.ctx, |stream| {
                     self.record_forward_on_stream(stream, 1, -1, 0, true, 1)
@@ -3123,7 +3615,9 @@ impl MuseGlimmerGpuEngine {
             }
             let mut cycles = 0usize;
             while emitted < max_tokens && !cancel.load(Ordering::Relaxed) {
-                if self.pos + 1 >= self.max_ctx {
+                if self.pos + 1 >= self.max_ctx
+                    || (self.basin_cfg.is_some() && self.full_pos + 1 >= self.gpu_full_cap)
+                {
                     break;
                 }
                 if let Some(ref graph) = self.decode_graph {
@@ -3133,6 +3627,13 @@ impl MuseGlimmerGpuEngine {
                 }
                 self.ctx.sync_compute()?;
                 self.pos += 1;
+                self.full_pos += 1;
+                if self.basin_cfg.is_some() {
+                    let fseed = [0i32, self.full_pos as i32];
+                    let fbytes =
+                        unsafe { core::slice::from_raw_parts(fseed.as_ptr().cast::<u8>(), 8) };
+                    self.full_step_meta.copy_from_host_bytes_fenced(fbytes)?;
+                }
                 cycles += 1;
                 let mut meta = [0i32; 2];
                 let meta_bytes =
@@ -3153,7 +3654,9 @@ impl MuseGlimmerGpuEngine {
         let mut total_accepted = 0usize;
         let mut cycles = 0usize;
         while emitted < max_tokens && !cancel.load(Ordering::Relaxed) {
-            if self.pos + DF2_BLOCK >= self.max_ctx {
+            if self.pos + DF2_BLOCK >= self.max_ctx
+                || (self.basin_cfg.is_some() && self.full_pos + DF2_BLOCK >= self.gpu_full_cap)
+            {
                 break;
             }
             cycles += 1;
@@ -3179,6 +3682,19 @@ impl MuseGlimmerGpuEngine {
             let pos_bytes =
                 unsafe { core::slice::from_raw_parts(pos_meta.as_ptr().cast::<u8>(), 8) };
             self.step_meta.copy_from_host_bytes_fenced(pos_bytes)?;
+            if self.basin_cfg.is_some() {
+                if self.full_pos + DF2_BLOCK >= self.gpu_full_cap {
+                    return Err(format!(
+                        "decode_dflash2_n: BasinKV full_pos {} + {} exceeds gpu_full_cap {}",
+                        self.full_pos, DF2_BLOCK, self.gpu_full_cap
+                    ));
+                }
+                let fpos_meta = [anchor as i32, self.full_pos as i32];
+                let fpos_bytes =
+                    unsafe { core::slice::from_raw_parts(fpos_meta.as_ptr().cast::<u8>(), 8) };
+                self.full_step_meta
+                    .copy_from_host_bytes_fenced(fpos_bytes)?;
+            }
 
             if self.use_graph && self.verify16_graph.is_none() {
                 let draft_ids_ptr = self.df2.as_ref().unwrap().draft_ids_buf.ptr;
@@ -3367,6 +3883,7 @@ impl MuseGlimmerGpuEngine {
                 let tok = draft_ids[i + 1] as u32;
                 if stop_tokens.contains(&tok) {
                     self.pos += i + 1;
+                    self.full_pos += i + 1;
                     return Ok((emitted, true, total_accepted, cycles));
                 }
                 if emitted < max_tokens {
@@ -3376,6 +3893,7 @@ impl MuseGlimmerGpuEngine {
             }
             let next_anchor = target_ids[accepted] as u32;
             self.pos += committed;
+            self.full_pos += committed;
             if stop_tokens.contains(&next_anchor) {
                 return Ok((emitted, true, total_accepted, cycles));
             }

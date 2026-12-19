@@ -1,0 +1,344 @@
+{
+  "needle": {
+    "basinkv_off": {
+      "pt": 31970,
+      "ct": 62,
+      "chunks": 53,
+      "ttft_ms": 4004.49,
+      "pf_tps": 7983.5,
+      "wall_s": 4.3047,
+      "dec_tps": 203.2,
+      "head": "Entry list, IMPORTANT RECORD: secret verification code is COBALT-7391-OMEGA. Remember exact.\n\nQuestion: What is exact secret verification code... Reply with ONLY the code.\n\nWe must",
+      "pass": true
+    },
+    "basinkv_w2048": {
+      "pt": 31970,
+      "ct": 64,
+      "chunks": 61,
+      "ttft_ms": 4182.12,
+      "pf_tps": 7644.5,
+      "wall_s": 4.5247,
+      "dec_tps": 183.9,
+      "head": "Entry ... IMPORTANT RECORD: The secret verification code is COBALT-7391-OMEGA. Remember this exact code.\n\nQuestion: What is exact secret verification code... Reply with ONLY the co",
+      "pass": true
+    }
+  },
+  "pro5000": {
+    "leansonic": {
+      "c1_short": {
+        "pt": 147,
+        "ct": 128,
+        "chunks": 119,
+        "ttft_ms": 55.74,
+        "pf_tps": 2637.1,
+        "wall_s": 0.5748,
+        "dec_tps": 244.7,
+        "head": "Write clean Python module implementing LRU cache with O(1) get and put using OrderedDict, type annotations, docstrings, brief usage example.\n\nProvide code.```python\n\"\"\"\nLRU Cache M"
+      },
+      "c1_16k": {
+        "pt": 16293,
+        "ct": 121,
+        "chunks": 112,
+        "ttft_ms": 1956.81,
+        "pf_tps": 8326.3,
+        "wall_s": 2.9244,
+        "dec_tps": 124.0,
+        "head": "Entry list many repeated sentences. Need summarize main engineering themes in one concise sentence.\n\nThemes: memory alignment coalesced loads, log replay recovery, adaptive batchin"
+      },
+      "c1_64k": {
+        "pt": 65308,
+        "ct": 120,
+        "chunks": 111,
+        "ttft_ms": 9557.91,
+        "pf_tps": 6832.9,
+        "wall_s": 10.5045,
+        "dec_tps": 125.7,
+        "head": "Entry list many repeated sentences. Need summarize main engineering themes in one concise sentence.\n\nThemes: memory alignment coalesced loads, log replay recovery, adaptive batchin"
+      },
+      "c1_128k": {
+        "pt": 130890,
+        "ct": 108,
+        "chunks": 99,
+        "ttft_ms": 24718.2,
+        "pf_tps": 5295.3,
+        "wall_s": 25.564,
+        "dec_tps": 126.5,
+        "head": "Entry list many repeated themes. Need summarize main engineering themes in one concise sentence.\n\nProbably list topics: memory alignment/coalesced loads, log replay recovery, adapt"
+      },
+      "c4_short": {
+        "c": 4,
+        "pt0": 152,
+        "wall_s": 2.191,
+        "tot_ct": 512,
+        "e2e_agg_tps": 233.7,
+        "max_ttft_ms": 205.7,
+        "avg_ttft_ms": 197.7,
+        "avg_req_dec_tps": 64.0
+      },
+      "c4_16k": {
+        "c": 4,
+        "pt0": 16298,
+        "wall_s": 10.0858,
+        "tot_ct": 498,
+        "e2e_agg_tps": 49.4,
+        "max_ttft_ms": 7949.8,
+        "avg_ttft_ms": 7941.6,
+        "avg_req_dec_tps": 59.7
+      },
+      "c16_short": {
+        "c": 16,
+        "pt0": 152,
+        "wall_s": 2.7371,
+        "tot_ct": 2048,
+        "e2e_agg_tps": 748.2,
+        "max_ttft_ms": 652.7,
+        "avg_ttft_ms": 649.3,
+        "avg_req_dec_tps": 61.0
+      },
+      "c16_16k": {
+        "c": 16,
+        "pt0": 16298,
+        "wall_s": 34.6118,
+        "tot_ct": 1950,
+        "e2e_agg_tps": 56.3,
+        "max_ttft_ms": 32004.8,
+        "avg_ttft_ms": 32000.0,
+        "avg_req_dec_tps": 48.6
+      }
+    },
+    "muse_inference": {
+      "c1_short": {
+        "pt": 190,
+        "ct": 128,
+        "chunks": 125,
+        "ttft_ms": 69.51,
+        "pf_tps": 2733.3,
+        "wall_s": 0.467,
+        "dec_tps": 319.5,
+        "head": "We need to write a clean Python module implementing an LRU cache with O(1) get and put operations using collections.OrderedDict, including type annotations, docstrings, and a brief"
+      },
+      "c1_16k": {
+        "pt": 16336,
+        "ct": 128,
+        "chunks": 119,
+        "ttft_ms": 2570.88,
+        "pf_tps": 6354.3,
+        "wall_s": 2.7967,
+        "dec_tps": 562.3,
+        "head": "Entry 1 [compilers]: Careful memory alignment ensures coalesced vector loads across warp lanes without inducing shared memory bank conflicts.\nEntry 2 [databases]: During recovery, "
+      },
+      "c1_64k": {
+        "pt": 65351,
+        "ct": 128,
+        "chunks": 119,
+        "ttft_ms": 12579.67,
+        "pf_tps": 5195.0,
+        "wall_s": 12.8625,
+        "dec_tps": 449.1,
+        "head": "Entry 1 [compilers]: Careful memory alignment ensures coalesced vector loads across warp lanes without inducing shared memory bank conflicts.\nEntry 2 [databases]: During recovery, "
+      },
+      "c1_128k": {
+        "pt": 130933,
+        "ct": 128,
+        "chunks": 119,
+        "ttft_ms": 31370.0,
+        "pf_tps": 4173.8,
+        "wall_s": 31.6972,
+        "dec_tps": 388.2,
+        "head": "Entry 1 [compilers]: Careful memory alignment ensures coalesced vector loads across warp lanes without inducing shared memory bank conflicts.\nEntry 2 [databases]: During recovery, "
+      },
+      "c4_short": {
+        "c": 4,
+        "pt0": 195,
+        "wall_s": 1.4236,
+        "tot_ct": 512,
+        "e2e_agg_tps": 359.7,
+        "max_ttft_ms": 399.8,
+        "avg_ttft_ms": 246.2,
+        "avg_req_dec_tps": 127.0
+      },
+      "c4_16k": {
+        "c": 4,
+        "pt0": 16341,
+        "wall_s": 11.1618,
+        "tot_ct": 512,
+        "e2e_agg_tps": 45.9,
+        "max_ttft_ms": 10764.4,
+        "avg_ttft_ms": 8887.8,
+        "avg_req_dec_tps": 139.0
+      },
+      "c16_short": {
+        "c": 16,
+        "pt0": 195,
+        "wall_s": 5.0713,
+        "tot_ct": 2048,
+        "e2e_agg_tps": 403.8,
+        "max_ttft_ms": 2539.4,
+        "avg_ttft_ms": 1148.5,
+        "avg_req_dec_tps": 46.3
+      },
+      "c16_16k": {
+        "c": 16,
+        "pt0": 16341,
+        "wall_s": 43.8736,
+        "tot_ct": 2048,
+        "e2e_agg_tps": 46.7,
+        "max_ttft_ms": 43080.8,
+        "avg_ttft_ms": 34815.7,
+        "avg_req_dec_tps": 52.3
+      }
+    }
+  },
+  "pro4500": {
+    "leansonic": {
+      "c1_short": {
+        "pt": 147,
+        "ct": 128,
+        "chunks": 119,
+        "ttft_ms": 74.83,
+        "pf_tps": 1964.3,
+        "wall_s": 0.7483,
+        "dec_tps": 188.6,
+        "head": "Write clean Python module implementing LRU cache with O(1) get and put using OrderedDict, type annotations, docstrings, brief usage example.\n\nProvide code.```python\n\"\"\"\nLRU Cache M"
+      },
+      "c1_16k": {
+        "pt": 16293,
+        "ct": 122,
+        "chunks": 113,
+        "ttft_ms": 2626.87,
+        "pf_tps": 6202.4,
+        "wall_s": 3.8324,
+        "dec_tps": 100.4,
+        "head": "Entry list many repeated sentences. Need summarize main engineering themes in one concise sentence.\n\nThemes: memory alignment/coalesced loads, log replay recovery, adaptive batchin"
+      },
+      "c1_64k": {
+        "pt": 65308,
+        "ct": 118,
+        "chunks": 109,
+        "ttft_ms": 13083.48,
+        "pf_tps": 4991.6,
+        "wall_s": 14.2389,
+        "dec_tps": 101.3,
+        "head": "Entry list many repeated sentences. Need summarize main engineering themes in one concise sentence.\n\nThemes: memory alignment coalesced loads, log replay recovery, adaptive batchin"
+      },
+      "c1_128k": {
+        "pt": 130890,
+        "ct": 121,
+        "chunks": 112,
+        "ttft_ms": 34069.79,
+        "pf_tps": 3841.8,
+        "wall_s": 35.4749,
+        "dec_tps": 85.4,
+        "head": "Entry list many repeated sentences. Need summarize main engineering themes in one concise sentence.\n\nThemes: memory alignment coalesced loads, log replay recovery, adaptive batchin"
+      },
+      "c4_short": {
+        "c": 4,
+        "pt0": 152,
+        "wall_s": 2.9549,
+        "tot_ct": 512,
+        "e2e_agg_tps": 173.3,
+        "max_ttft_ms": 285.2,
+        "avg_ttft_ms": 274.4,
+        "avg_req_dec_tps": 47.6
+      },
+      "c4_16k": {
+        "c": 4,
+        "pt0": 16298,
+        "wall_s": 13.217,
+        "tot_ct": 457,
+        "e2e_agg_tps": 34.6,
+        "max_ttft_ms": 10682.9,
+        "avg_ttft_ms": 10665.4,
+        "avg_req_dec_tps": 44.6
+      },
+      "c16_short": {
+        "c": 16,
+        "pt0": 152,
+        "wall_s": 3.6454,
+        "tot_ct": 2048,
+        "e2e_agg_tps": 561.8,
+        "max_ttft_ms": 887.2,
+        "avg_ttft_ms": 883.3,
+        "avg_req_dec_tps": 46.1
+      },
+      "c16_16k": {
+        "c": 16,
+        "pt0": 16298,
+        "wall_s": 46.3531,
+        "tot_ct": 1940,
+        "e2e_agg_tps": 41.9,
+        "max_ttft_ms": 42889.9,
+        "avg_ttft_ms": 42883.7,
+        "avg_req_dec_tps": 36.6
+      }
+    },
+    "muse_inference": {
+      "c1_short": {
+        "pt": 190,
+        "ct": 128,
+        "chunks": 125,
+        "ttft_ms": 86.88,
+        "pf_tps": 2186.9,
+        "wall_s": 0.6546,
+        "dec_tps": 223.7,
+        "head": "We need to write a clean Python module implementing an LRU cache with O(1) get and put operations using collections.OrderedDict, including type annotations, docstrings, and a brief"
+      },
+      "c1_16k": {
+        "pt": 16336,
+        "ct": 128,
+        "chunks": 119,
+        "ttft_ms": 3393.57,
+        "pf_tps": 4813.8,
+        "wall_s": 3.7017,
+        "dec_tps": 412.2,
+        "head": "Entry 1 [compilers]: Careful memory alignment ensures coalesced vector loads across warp lanes without inducing shared memory bank conflicts.\nEntry 2 [databases]: During recovery, "
+      },
+      "c1_64k": {
+        "pt": 65351,
+        "ct": 128,
+        "chunks": 119,
+        "ttft_ms": 16555.4,
+        "pf_tps": 3947.4,
+        "wall_s": 16.9365,
+        "dec_tps": 333.2,
+        "head": "Entry 1 [compilers]: Careful memory alignment ensures coalesced vector loads across warp lanes without inducing shared memory bank conflicts.\nEntry 2 [databases]: During recovery, "
+      },
+      "c1_128k": {
+        "pt": 130933,
+        "ct": 128,
+        "chunks": 119,
+        "ttft_ms": 41319.77,
+        "pf_tps": 3168.8,
+        "wall_s": 41.7587,
+        "dec_tps": 289.3,
+        "head": "Entry 1 [compilers]: Careful memory alignment ensures coalesced vector loads across warp lanes without inducing shared memory bank conflicts.\nEntry 2 [databases]: During recovery, "
+      },
+      "c4_short": {
+        "c": 4,
+        "pt0": 195,
+        "wall_s": 1.7843,
+        "tot_ct": 512,
+        "e2e_agg_tps": 286.9,
+        "max_ttft_ms": 478.9,
+        "avg_ttft_ms": 295.2,
+        "avg_req_dec_tps": 109.6
+      },
+      "c4_16k": {
+        "c": 4,
+        "pt0": 16341,
+        "wall_s": 14.6173,
+        "tot_ct": 512,
+        "e2e_agg_tps": 35.0,
+        "max_ttft_ms": 14149.9,
+        "avg_ttft_ms": 11697.1,
+        "avg_req_dec_tps": 115.0
+      },
+      "c16_short": {
+        "error": "HTTP 429: {\"error\":{\"message\":\"Request capacity exhausted; retry later.\",\"type\":\"capacity_error\",\"code\":\"capacity_exhausted\"}}"
+      },
+      "c16_16k": {
+        "error": "HTTP 429: {\"error\":{\"message\":\"Request capacity exhausted; retry later.\",\"type\":\"capacity_error\",\"code\":\"capacity_exhausted\"}}"
+      }
+    }
+  }
+}
