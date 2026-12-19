@@ -29,6 +29,7 @@ const CUBLAS_OP_T: i32 = CUBLAS_OP_T_SSOT;
 const CUBLAS_COMPUTE_32F: i32 = CUBLAS_COMPUTE_32F_SSOT;
 
 const CUDA_R_32F: i32 = CUDA_R_32F_SSOT;
+const CUDA_R_16BF: i32 = 14;
 const CUDA_R_4F_E2M1: i32 = CUDA_R_4F_E2M1_SSOT;
 
 const CUBLASLT_MATMUL_DESC_TRANSA: i32 = CUBLASLT_MATMUL_DESC_TRANSA_SSOT;
@@ -142,7 +143,7 @@ pub struct CublasLtNvfp4 {
     pref_destroy: FnPrefDestroy,
     algo_heuristic: FnAlgoHeuristic,
     matmul: FnMatmul,
-    plans: RefCell<HashMap<(i32, i32, i32), CachedShapePlan>>,
+    plans: RefCell<HashMap<(i32, i32, i32, i32), CachedShapePlan>>,
 }
 
 // `MuseGlimmerGpuEngine` is synchronized via `Mutex` in serving / single-threaded in CLI.
@@ -302,8 +303,252 @@ impl CublasLtNvfp4 {
         n: i32,
         k: i32,
     ) -> Result<(), String> {
+        self.gemm_nvfp4_typed(
+            stream, w_u8, w_sc_swiz, alpha, x_u8, x_sc_swiz, y_f32, ws_ptr, m, n, k, CUDA_R_32F,
+        )
+    }
+
+    /// Computes row-major `Y[N, M] = alpha * (X[N, K] @ W[M, K]^T)` in BF16 (half epilogue traffic).
+    #[allow(clippy::too_many_arguments, clippy::not_unsafe_ptr_arg_deref)]
+    pub(crate) fn gemm_nvfp4_bf16(
+        &self,
+        stream: CUstream,
+        w_u8: CUdeviceptr,
+        w_sc_swiz: CUdeviceptr,
+        alpha: f32,
+        x_u8: CUdeviceptr,
+        x_sc_swiz: CUdeviceptr,
+        y_bf16: CUdeviceptr,
+        ws_ptr: CUdeviceptr,
+        m: i32,
+        n: i32,
+        k: i32,
+    ) -> Result<(), String> {
+        self.gemm_nvfp4_typed(
+            stream,
+            w_u8,
+            w_sc_swiz,
+            alpha,
+            x_u8,
+            x_sc_swiz,
+            y_bf16,
+            ws_ptr,
+            m,
+            n,
+            k,
+            CUDA_R_16BF,
+        )
+    }
+
+    /// Pre-caches and empirically selects the fastest cuBLASLt NVFP4 heuristic algorithm
+    /// for `(m, n, k, out_dtype)` on **cold DRAM** (rotating across `w_slices` to bust L2 cache).
+    #[allow(clippy::too_many_arguments, clippy::not_unsafe_ptr_arg_deref)]
+    pub(crate) fn warmup_and_tune(
+        &self,
+        stream: CUstream,
+        sync_stream: impl Fn() -> Result<(), String>,
+        w_slices: &[(CUdeviceptr, CUdeviceptr)],
+        x_u8: CUdeviceptr,
+        x_sc_swiz: CUdeviceptr,
+        y_out: CUdeviceptr,
+        ws_ptr: CUdeviceptr,
+        m: i32,
+        n: i32,
+        k: i32,
+        bf16_out: bool,
+    ) -> Result<(), String> {
+        if w_slices.is_empty() {
+            return Ok(());
+        }
+        let out_dtype = if bf16_out { CUDA_R_16BF } else { CUDA_R_32F };
         let mut plans = self.plans.borrow_mut();
-        if let std::collections::hash_map::Entry::Vacant(e) = plans.entry((m, n, k)) {
+        if plans.contains_key(&(m, n, k, out_dtype)) {
+            return Ok(());
+        }
+        let (_w0, wsc0) = w_slices[0];
+        unsafe {
+            let mut a_desc: CublasLtMatrixLayout = core::ptr::null_mut();
+            let mut b_desc: CublasLtMatrixLayout = core::ptr::null_mut();
+            let mut cd_desc: CublasLtMatrixLayout = core::ptr::null_mut();
+            let st_a =
+                (self.layout_create)(&mut a_desc, CUDA_R_4F_E2M1, k as u64, m as u64, k as i64);
+            let st_b =
+                (self.layout_create)(&mut b_desc, CUDA_R_4F_E2M1, k as u64, n as u64, k as i64);
+            let st_c = (self.layout_create)(&mut cd_desc, out_dtype, m as u64, n as u64, m as i64);
+            if !mg_cublas_ok_1236_ir(st_a as u64)
+                || !mg_cublas_ok_1236_ir(st_b as u64)
+                || !mg_cublas_ok_1236_ir(st_c as u64)
+            {
+                if !a_desc.is_null() {
+                    let _ = (self.layout_destroy)(a_desc);
+                }
+                if !b_desc.is_null() {
+                    let _ = (self.layout_destroy)(b_desc);
+                }
+                if !cd_desc.is_null() {
+                    let _ = (self.layout_destroy)(cd_desc);
+                }
+                return Ok(());
+            }
+            let sa_ptr = wsc0 as *const c_void;
+            let sb_ptr = x_sc_swiz as *const c_void;
+            let _ = (self.desc_set_attr)(
+                self.op_desc,
+                CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                (&sa_ptr as *const *const c_void).cast(),
+                core::mem::size_of::<*const c_void>(),
+            );
+            let _ = (self.desc_set_attr)(
+                self.op_desc,
+                CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                (&sb_ptr as *const *const c_void).cast(),
+                core::mem::size_of::<*const c_void>(),
+            );
+            let mut res = [CublasLtMatmulHeuristicResult::default(); 8];
+            let mut returned: i32 = 0;
+            let st = (self.algo_heuristic)(
+                self.handle,
+                self.op_desc,
+                a_desc,
+                b_desc,
+                cd_desc,
+                cd_desc,
+                self.pref,
+                8,
+                res.as_mut_ptr(),
+                &mut returned,
+            );
+            if !mg_cublas_ok_1236_ir(st as u64) || returned == 0 {
+                let _ = (self.layout_destroy)(a_desc);
+                let _ = (self.layout_destroy)(b_desc);
+                let _ = (self.layout_destroy)(cd_desc);
+                return Ok(());
+            }
+            let alpha = 1.0f32;
+            let beta = 0.0f32;
+            let mut best_algo: Option<CublasLtMatmulAlgo> = None;
+            let mut best_ns = u128::MAX;
+            let nw = w_slices.len();
+            let iters = if m >= 100_000 { 4 } else { (nw * 2).max(8) };
+            for cand in &res[..returned as usize] {
+                if !mg_cublas_algo_valid_1236_ir(
+                    cand.state as u64,
+                    cand.workspace_size as u64,
+                    self.ws_bytes as u64,
+                ) {
+                    continue;
+                }
+                let mut ok = true;
+                for i in 0..2 {
+                    let (wu, ws) = w_slices[i % nw];
+                    let sa = ws as *const c_void;
+                    let _ = (self.desc_set_attr)(
+                        self.op_desc,
+                        CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                        (&sa as *const *const c_void).cast(),
+                        core::mem::size_of::<*const c_void>(),
+                    );
+                    let rc = (self.matmul)(
+                        self.handle,
+                        self.op_desc,
+                        (&alpha as *const f32).cast(),
+                        wu as *const c_void,
+                        a_desc,
+                        x_u8 as *const c_void,
+                        b_desc,
+                        (&beta as *const f32).cast(),
+                        y_out as *const c_void,
+                        cd_desc,
+                        y_out as *mut c_void,
+                        cd_desc,
+                        &cand.algo,
+                        ws_ptr as *mut c_void,
+                        self.ws_bytes,
+                        stream,
+                    );
+                    if !mg_cublas_ok_1236_ir(rc as u64) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok || sync_stream().is_err() {
+                    continue;
+                }
+                let t0 = std::time::Instant::now();
+                for i in 0..iters {
+                    let (wu, ws) = w_slices[i % nw];
+                    let sa = ws as *const c_void;
+                    let _ = (self.desc_set_attr)(
+                        self.op_desc,
+                        CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                        (&sa as *const *const c_void).cast(),
+                        core::mem::size_of::<*const c_void>(),
+                    );
+                    let _ = (self.matmul)(
+                        self.handle,
+                        self.op_desc,
+                        (&alpha as *const f32).cast(),
+                        wu as *const c_void,
+                        a_desc,
+                        x_u8 as *const c_void,
+                        b_desc,
+                        (&beta as *const f32).cast(),
+                        y_out as *const c_void,
+                        cd_desc,
+                        y_out as *mut c_void,
+                        cd_desc,
+                        &cand.algo,
+                        ws_ptr as *mut c_void,
+                        self.ws_bytes,
+                        stream,
+                    );
+                }
+                if sync_stream().is_err() {
+                    continue;
+                }
+                let dt = t0.elapsed().as_nanos();
+                if dt < best_ns {
+                    best_ns = dt;
+                    best_algo = Some(cand.algo);
+                }
+            }
+            if let Some(algo) = best_algo {
+                plans.insert(
+                    (m, n, k, out_dtype),
+                    CachedShapePlan {
+                        a_desc,
+                        b_desc,
+                        cd_desc,
+                        algo,
+                    },
+                );
+            } else {
+                let _ = (self.layout_destroy)(a_desc);
+                let _ = (self.layout_destroy)(b_desc);
+                let _ = (self.layout_destroy)(cd_desc);
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::not_unsafe_ptr_arg_deref)]
+    fn gemm_nvfp4_typed(
+        &self,
+        stream: CUstream,
+        w_u8: CUdeviceptr,
+        w_sc_swiz: CUdeviceptr,
+        alpha: f32,
+        x_u8: CUdeviceptr,
+        x_sc_swiz: CUdeviceptr,
+        y_out: CUdeviceptr,
+        ws_ptr: CUdeviceptr,
+        m: i32,
+        n: i32,
+        k: i32,
+        out_dtype: i32,
+    ) -> Result<(), String> {
+        let mut plans = self.plans.borrow_mut();
+        if let std::collections::hash_map::Entry::Vacant(e) = plans.entry((m, n, k, out_dtype)) {
             unsafe {
                 let mut a_desc: CublasLtMatrixLayout = core::ptr::null_mut();
                 let mut b_desc: CublasLtMatrixLayout = core::ptr::null_mut();
@@ -313,7 +558,7 @@ impl CublasLtNvfp4 {
                 let st_b =
                     (self.layout_create)(&mut b_desc, CUDA_R_4F_E2M1, k as u64, n as u64, k as i64);
                 let st_c =
-                    (self.layout_create)(&mut cd_desc, CUDA_R_32F, m as u64, n as u64, m as i64);
+                    (self.layout_create)(&mut cd_desc, out_dtype, m as u64, n as u64, m as i64);
                 if !mg_cublas_ok_1236_ir(st_a as u64)
                     || !mg_cublas_ok_1236_ir(st_b as u64)
                     || !mg_cublas_ok_1236_ir(st_c as u64)
@@ -328,7 +573,7 @@ impl CublasLtNvfp4 {
                         let _ = (self.layout_destroy)(cd_desc);
                     }
                     return Err(format!(
-                        "cublasLtMatrixLayoutCreate failed ({st_a}, {st_b}, {st_c}) for M={m} N={n} K={k}"
+                        "cublasLtMatrixLayoutCreate failed ({st_a}, {st_b}, {st_c}) for M={m} N={n} K={k} dt={out_dtype}"
                     ));
                 }
 
@@ -367,7 +612,7 @@ impl CublasLtNvfp4 {
                     let _ = (self.layout_destroy)(b_desc);
                     let _ = (self.layout_destroy)(cd_desc);
                     return Err(format!(
-                        "cublasLtMatmulAlgoGetHeuristic failed (st={st}, ret={returned}) for M={m} N={n} K={k}"
+                        "cublasLtMatmulAlgoGetHeuristic failed (st={st}, ret={returned}) for M={m} N={n} K={k} dt={out_dtype}"
                     ));
                 }
                 let chosen = res[..returned as usize]
@@ -379,7 +624,9 @@ impl CublasLtNvfp4 {
                             self.ws_bytes as u64,
                         )
                     })
-                    .ok_or_else(|| format!("no valid cublasLt NVFP4 algo for M={m} N={n} K={k}"))?;
+                    .ok_or_else(|| {
+                        format!("no valid cublasLt NVFP4 algo for M={m} N={n} K={k} dt={out_dtype}")
+                    })?;
                 e.insert(CachedShapePlan {
                     a_desc,
                     b_desc,
@@ -389,7 +636,9 @@ impl CublasLtNvfp4 {
             }
         }
 
-        let plan = plans.get(&(m, n, k)).expect("plan just inserted");
+        let plan = plans
+            .get(&(m, n, k, out_dtype))
+            .expect("plan just inserted");
         unsafe {
             let sa_ptr = w_sc_swiz as *const c_void;
             let sb_ptr = x_sc_swiz as *const c_void;
@@ -418,9 +667,9 @@ impl CublasLtNvfp4 {
                 x_u8 as *const c_void,
                 plan.b_desc,
                 (&beta as *const f32).cast(),
-                y_f32 as *const c_void,
+                y_out as *const c_void,
                 plan.cd_desc,
-                y_f32 as *mut c_void,
+                y_out as *mut c_void,
                 plan.cd_desc,
                 &plan.algo,
                 ws_ptr as *mut c_void,
@@ -429,7 +678,7 @@ impl CublasLtNvfp4 {
             );
             if !mg_cublas_ok_1236_ir(st as u64) {
                 return Err(format!(
-                    "cublasLtMatmul failed (st={st}) for M={m} N={n} K={k}"
+                    "cublasLtMatmul failed (st={st}) for M={m} N={n} K={k} dt={out_dtype}"
                 ));
             }
         }

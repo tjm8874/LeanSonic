@@ -1,0 +1,774 @@
+{
+  "gpu": "NVIDIA RTX PRO 4500 32GB Blackwell",
+  "model": "Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2 (5L assistant)",
+  "methodology": "Zero prefix cache (unique per-request nonces), temperature=0.0, exact same HTTP SSE harness",
+  "rival_bench_1_timestamp_utc": "2026-12-19T21:25:51Z",
+  "rival_bench_2_timestamp_utc": "2026-12-19T23:39:02Z",
+  "engines": {
+    "muse_official_v0_1_0rc6": {
+      "vram_mib": {
+        "c1_128k": 18068,
+        "c4": 18068,
+        "c16": 18068
+      },
+      "c1_short": {
+        "pt": 198,
+        "ct": 256,
+        "ttft_ms": 89.09,
+        "pf_tps": 2240.6,
+        "dec_tps": 148.7,
+        "wall_s": 1.8012,
+        "reps": 3,
+        "all_pf_tps": [
+          2295.4,
+          2240.6,
+          2211.3
+        ],
+        "all_dec_tps": [
+          148.7,
+          129.9,
+          151.2
+        ],
+        "head": "We need to write a clean Python module implementing a thread-safe LRU cache with O(1) get and put op"
+      },
+      "c1_16k": {
+        "pt": 16097,
+        "ct": 128,
+        "ttft_ms": 3370.69,
+        "pf_tps": 4775.8,
+        "dec_tps": 388.8,
+        "wall_s": 3.6981,
+        "reps": 2,
+        "all_pf_tps": [
+          4775.7,
+          4775.8
+        ],
+        "all_dec_tps": [
+          406.6,
+          370.9
+        ],
+        "head": "[run:9fd7542a] Section 1 (attention_tiling, metric_id=20, latency_us=31): Grouped-query attention wi"
+      },
+      "c1_64k": {
+        "pt": 64584,
+        "ct": 128,
+        "ttft_ms": 16434.62,
+        "pf_tps": 3929.8,
+        "dec_tps": 321.5,
+        "wall_s": 16.8374,
+        "reps": 2,
+        "all_pf_tps": [
+          3933.0,
+          3926.6
+        ],
+        "all_dec_tps": [
+          366.4,
+          276.7
+        ],
+        "head": "[run:753280cc] Section 1 (attention_tiling, metric_id=20, latency_us=31): Grouped-query attention wi"
+      },
+      "c1_128k": {
+        "pt": 130252,
+        "ct": 128,
+        "ttft_ms": 41108.0,
+        "pf_tps": 3168.5,
+        "dec_tps": 216.7,
+        "wall_s": 41.6941,
+        "reps": 1,
+        "all_pf_tps": [
+          3168.5
+        ],
+        "all_dec_tps": [
+          216.7
+        ],
+        "head": "[run:ff69557f] Section 1 (attention_tiling, metric_id=20, latency_us=31): Grouped-query attention wi"
+      },
+      "c4_short": {
+        "c": 4,
+        "pt0": 197,
+        "tot_ct": 1024,
+        "wall_s": 4.6315,
+        "e2e_agg_tps": 221.3,
+        "dec_agg_tps": 234.8,
+        "avg_ttft_ms": 280.9,
+        "max_ttft_ms": 460.8,
+        "reps": 2,
+        "all_dec_agg": [
+          242.9,
+          226.6
+        ],
+        "all_e2e_agg": [
+          228.5,
+          214.2
+        ]
+      },
+      "c4_16k": {
+        "c": 4,
+        "pt0": 16097,
+        "tot_ct": 512,
+        "wall_s": 14.3302,
+        "e2e_agg_tps": 35.8,
+        "dec_agg_tps": 131.2,
+        "avg_ttft_ms": 10457.4,
+        "max_ttft_ms": 13817.0,
+        "reps": 2,
+        "all_dec_agg": [
+          130.1,
+          132.3
+        ],
+        "all_e2e_agg": [
+          35.7,
+          35.8
+        ]
+      },
+      "c16_short": {
+        "c": 16,
+        "pt0": 197,
+        "tot_ct": 4096,
+        "wall_s": 17.7822,
+        "e2e_agg_tps": 230.5,
+        "dec_agg_tps": 248.8,
+        "avg_ttft_ms": 1366.1,
+        "max_ttft_ms": 3107.1,
+        "reps": 2,
+        "all_dec_agg": [
+          241.2,
+          256.3
+        ],
+        "all_e2e_agg": [
+          224.1,
+          236.9
+        ]
+      },
+      "c16_16k": {
+        "c": 16,
+        "pt0": 16096,
+        "tot_ct": 2048,
+        "wall_s": 57.2446,
+        "e2e_agg_tps": 35.8,
+        "dec_agg_tps": 128.3,
+        "avg_ttft_ms": 41404.0,
+        "max_ttft_ms": 56436.5,
+        "reps": 1,
+        "all_dec_agg": [
+          128.3
+        ],
+        "all_e2e_agg": [
+          35.8
+        ]
+      }
+    },
+    "leansonic_v3_6_4": {
+      "vram_mib": {
+        "c1_128k": 21358,
+        "c4": 21004,
+        "c16": 25538
+      },
+      "c1_short": {
+        "pt": 153,
+        "ct": 256,
+        "ttft_ms": 76.22,
+        "pf_tps": 2059.9,
+        "dec_tps": 196.1,
+        "wall_s": 1.3766,
+        "reps": 3,
+        "all_pf_tps": [
+          2091.3,
+          2059.9,
+          2030.1
+        ],
+        "all_dec_tps": [
+          159.8,
+          229.5,
+          196.1
+        ],
+        "head": "Write clean Python module implementing thread-safe LRU cache with O(1) get and put using OrderedDict"
+      },
+      "c1_16k": {
+        "pt": 16053,
+        "ct": 128,
+        "ttft_ms": 2569.89,
+        "pf_tps": 6246.8,
+        "dec_tps": 149.6,
+        "wall_s": 3.434,
+        "reps": 2,
+        "all_pf_tps": [
+          6248.5,
+          6245.0
+        ],
+        "all_dec_tps": [
+          169.4,
+          129.8
+        ],
+        "head": "Provide concise 5-bullet technical summary of main GPU inference trade-offs discussed. Need extract "
+      },
+      "c1_64k": {
+        "pt": 64542,
+        "ct": 128,
+        "ttft_ms": 12947.58,
+        "pf_tps": 4984.9,
+        "dec_tps": 146.4,
+        "wall_s": 13.8149,
+        "reps": 2,
+        "all_pf_tps": [
+          4998.7,
+          4971.2
+        ],
+        "all_dec_tps": [
+          149.6,
+          143.3
+        ],
+        "head": "Provide concise 5-bullet technical summary of main GPU inference trade-offs discussed above.\\n\\nWe nee"
+      },
+      "c1_128k": {
+        "pt": 130210,
+        "ct": 128,
+        "ttft_ms": 34012.19,
+        "pf_tps": 3828.3,
+        "dec_tps": 109.8,
+        "wall_s": 35.1687,
+        "reps": 1,
+        "all_pf_tps": [
+          3828.3
+        ],
+        "all_dec_tps": [
+          109.8
+        ],
+        "head": "Provide concise 5-bullet technical summary of main GPU inference trade-offs discussed. Need extract "
+      },
+      "c4_short": {
+        "c": 4,
+        "pt0": 154,
+        "tot_ct": 1024,
+        "wall_s": 5.7005,
+        "e2e_agg_tps": 179.7,
+        "dec_agg_tps": 187.6,
+        "avg_ttft_ms": 262.6,
+        "max_ttft_ms": 268.1,
+        "reps": 2,
+        "all_dec_agg": [
+          187.4,
+          187.7
+        ],
+        "all_e2e_agg": [
+          179.3,
+          180.0
+        ]
+      },
+      "c4_16k": {
+        "c": 4,
+        "pt0": 16054,
+        "tot_ct": 512,
+        "wall_s": 13.4493,
+        "e2e_agg_tps": 38.0,
+        "dec_agg_tps": 176.2,
+        "avg_ttft_ms": 10566.5,
+        "max_ttft_ms": 10583.7,
+        "reps": 2,
+        "all_dec_agg": [
+          176.3,
+          176.2
+        ],
+        "all_e2e_agg": [
+          38.1,
+          38.0
+        ]
+      },
+      "c16_short": {
+        "c": 16,
+        "pt0": 155,
+        "tot_ct": 4096,
+        "wall_s": 6.5303,
+        "e2e_agg_tps": 627.2,
+        "dec_agg_tps": 722.9,
+        "avg_ttft_ms": 886.2,
+        "max_ttft_ms": 890.5,
+        "reps": 2,
+        "all_dec_agg": [
+          723.0,
+          722.8
+        ],
+        "all_e2e_agg": [
+          627.8,
+          626.7
+        ]
+      },
+      "c16_16k": {
+        "c": 16,
+        "pt0": 16053,
+        "tot_ct": 2048,
+        "wall_s": 45.8742,
+        "e2e_agg_tps": 44.6,
+        "dec_agg_tps": 581.5,
+        "avg_ttft_ms": 42380.1,
+        "max_ttft_ms": 42385.5,
+        "reps": 1,
+        "all_dec_agg": [
+          581.5
+        ],
+        "all_e2e_agg": [
+          44.6
+        ]
+      }
+    },
+    "basalt_v0_10_0_fp16": {
+      "vram_mib": {
+        "c1_128k": 18032,
+        "c4": 18574,
+        "c16": 18602
+      },
+      "c1_short": {
+        "pt": 197,
+        "ct": 256,
+        "ttft_ms": 124.8,
+        "pf_tps": 1578.5,
+        "dec_tps": 217.4,
+        "wall_s": 1.298,
+        "reps": 3,
+        "all_pf_tps": [
+          1607.8,
+          1577.0,
+          1578.5
+        ],
+        "all_dec_tps": [
+          233.7,
+          211.9,
+          217.4
+        ],
+        "head": "We need to write a clean Python module implementing a thread-safe LRU cache with O(1) get and put op"
+      },
+      "c1_16k": {
+        "pt": 16098,
+        "ct": 128,
+        "ttft_ms": 2543.03,
+        "pf_tps": 6330.4,
+        "dec_tps": 224.1,
+        "wall_s": 3.1185,
+        "reps": 2,
+        "all_pf_tps": [
+          6380.9,
+          6280.0
+        ],
+        "all_dec_tps": [
+          196.4,
+          251.7
+        ],
+        "head": "[run:98b81c1b] Section 1 (attention_tiling, metric_id=20, latency_us=31): Grouped-query attention wi"
+      },
+      "c1_64k": {
+        "pt": 64586,
+        "ct": 128,
+        "ttft_ms": 12746.53,
+        "pf_tps": 5067.2,
+        "dec_tps": 178.9,
+        "wall_s": 13.4596,
+        "reps": 2,
+        "all_pf_tps": [
+          5097.8,
+          5036.7
+        ],
+        "all_dec_tps": [
+          166.7,
+          191.2
+        ],
+        "head": "[run:4ec04a76] Section 1 (attention_tiling, metric_id=20, latency_us=31): Grouped-query attention wi"
+      },
+      "c1_128k": {
+        "pt": 130252,
+        "ct": 128,
+        "ttft_ms": 33063.49,
+        "pf_tps": 3939.5,
+        "dec_tps": 99.8,
+        "wall_s": 34.3363,
+        "reps": 1,
+        "all_pf_tps": [
+          3939.5
+        ],
+        "all_dec_tps": [
+          99.8
+        ],
+        "head": "[run:7519cb91] Section 1 (attention_tiling, metric_id=20, latency_us=31): Grouped-query attention wi"
+      },
+      "c4_short": {
+        "c": 4,
+        "pt0": 198,
+        "tot_ct": 1024,
+        "wall_s": 3.1135,
+        "e2e_agg_tps": 328.9,
+        "dec_agg_tps": 360.5,
+        "avg_ttft_ms": 284.7,
+        "max_ttft_ms": 344.4,
+        "reps": 2,
+        "all_dec_agg": [
+          358.7,
+          362.4
+        ],
+        "all_e2e_agg": [
+          327.8,
+          330.0
+        ]
+      },
+      "c4_16k": {
+        "c": 4,
+        "pt0": 16097,
+        "tot_ct": 512,
+        "wall_s": 11.807,
+        "e2e_agg_tps": 43.4,
+        "dec_agg_tps": 101.7,
+        "avg_ttft_ms": 6807.2,
+        "max_ttft_ms": 10876.8,
+        "reps": 2,
+        "all_dec_agg": [
+          103.9,
+          99.4
+        ],
+        "all_e2e_agg": [
+          44.0,
+          42.8
+        ]
+      },
+      "c16_short": {
+        "c": 16,
+        "pt0": 198,
+        "tot_ct": 4096,
+        "wall_s": 7.2014,
+        "e2e_agg_tps": 569.0,
+        "dec_agg_tps": 658.1,
+        "avg_ttft_ms": 1000.0,
+        "max_ttft_ms": 1031.4,
+        "reps": 2,
+        "all_dec_agg": [
+          671.4,
+          644.9
+        ],
+        "all_e2e_agg": [
+          579.0,
+          558.9
+        ]
+      },
+      "c16_16k": {
+        "c": 16,
+        "pt0": 16099,
+        "tot_ct": 2048,
+        "wall_s": 46.6544,
+        "e2e_agg_tps": 43.9,
+        "dec_agg_tps": 89.6,
+        "avg_ttft_ms": 23964.6,
+        "max_ttft_ms": 45365.5,
+        "reps": 1,
+        "all_dec_agg": [
+          89.6
+        ],
+        "all_e2e_agg": [
+          43.9
+        ]
+      }
+    },
+    "basalt_v0_10_0_nvfp4": {
+      "vram_mib": {
+        "c1_128k": 18030,
+        "c4": 18572,
+        "c16": 18600
+      },
+      "c1_short": {
+        "pt": 200,
+        "ct": 256,
+        "ttft_ms": 124.26,
+        "pf_tps": 1593.4,
+        "dec_tps": 212.6,
+        "wall_s": 1.3245,
+        "reps": 3,
+        "all_pf_tps": [
+          1628.6,
+          1584.3,
+          1593.4
+        ],
+        "all_dec_tps": [
+          217.5,
+          212.6,
+          211.9
+        ],
+        "head": "We need to write a clean Python module implementing a thread-safe LRU cache with O(1) get and put op"
+      },
+      "c1_16k": {
+        "pt": 16097,
+        "ct": 128,
+        "ttft_ms": 2729.1,
+        "pf_tps": 5898.2,
+        "dec_tps": 190.9,
+        "wall_s": 3.3976,
+        "reps": 2,
+        "all_pf_tps": [
+          5919.1,
+          5877.3
+        ],
+        "all_dec_tps": [
+          203.8,
+          177.9
+        ],
+        "head": "[run:76a6cc81] Section 1 (attention_tiling, metric_id=20, latency_us=31): Grouped-query attention wi"
+      },
+      "c1_64k": {
+        "pt": 64587,
+        "ct": 128,
+        "ttft_ms": 15875.05,
+        "pf_tps": 4068.4,
+        "dec_tps": 143.2,
+        "wall_s": 16.7619,
+        "reps": 2,
+        "all_pf_tps": [
+          4071.8,
+          4065.1
+        ],
+        "all_dec_tps": [
+          140.3,
+          146.2
+        ],
+        "head": "[run:ebb2e5a1] Section 1 (attention_tiling, metric_id=20, latency_us=31): Grouped-query attention wi"
+      },
+      "c1_128k": {
+        "pt": 130253,
+        "ct": 128,
+        "ttft_ms": 45887.95,
+        "pf_tps": 2838.5,
+        "dec_tps": 105.3,
+        "wall_s": 47.0944,
+        "reps": 1,
+        "all_pf_tps": [
+          2838.5
+        ],
+        "all_dec_tps": [
+          105.3
+        ],
+        "head": "[run:92e389d8] Section 1 (attention_tiling, metric_id=20, latency_us=31): Grouped-query attention wi"
+      },
+      "c4_short": {
+        "c": 4,
+        "pt0": 199,
+        "tot_ct": 1024,
+        "wall_s": 3.1572,
+        "e2e_agg_tps": 324.4,
+        "dec_agg_tps": 355.1,
+        "avg_ttft_ms": 283.2,
+        "max_ttft_ms": 343.6,
+        "reps": 2,
+        "all_dec_agg": [
+          363.1,
+          347.1
+        ],
+        "all_e2e_agg": [
+          331.4,
+          317.5
+        ]
+      },
+      "c4_16k": {
+        "c": 4,
+        "pt0": 16097,
+        "tot_ct": 512,
+        "wall_s": 12.4308,
+        "e2e_agg_tps": 41.2,
+        "dec_agg_tps": 97.2,
+        "avg_ttft_ms": 7202.2,
+        "max_ttft_ms": 11634.9,
+        "reps": 2,
+        "all_dec_agg": [
+          95.6,
+          98.7
+        ],
+        "all_e2e_agg": [
+          41.0,
+          41.4
+        ]
+      },
+      "c16_short": {
+        "c": 16,
+        "pt0": 196,
+        "tot_ct": 4096,
+        "wall_s": 7.2739,
+        "e2e_agg_tps": 563.1,
+        "dec_agg_tps": 650.1,
+        "avg_ttft_ms": 998.7,
+        "max_ttft_ms": 1061.2,
+        "reps": 2,
+        "all_dec_agg": [
+          651.4,
+          648.9
+        ],
+        "all_e2e_agg": [
+          564.1,
+          562.1
+        ]
+      },
+      "c16_16k": {
+        "c": 16,
+        "pt0": 16095,
+        "tot_ct": 2048,
+        "wall_s": 50.036,
+        "e2e_agg_tps": 40.9,
+        "dec_agg_tps": 83.7,
+        "avg_ttft_ms": 25746.3,
+        "max_ttft_ms": 48829.6,
+        "reps": 1,
+        "all_dec_agg": [
+          83.7
+        ],
+        "all_e2e_agg": [
+          40.9
+        ]
+      }
+    },
+    "leansonic_v3_7_0": {
+      "vram_mib": {
+        "c1_128k": 21292,
+        "c4": 21126,
+        "c16": 26166
+      },
+      "c1_short": {
+        "pt": 155,
+        "ct": 256,
+        "ttft_ms": 58.01,
+        "pf_tps": 2671.8,
+        "dec_tps": 239.6,
+        "wall_s": 1.1224,
+        "reps": 3,
+        "all_pf_tps": [
+          2770.0,
+          2625.7,
+          2671.8
+        ],
+        "all_dec_tps": [
+          259.0,
+          239.6,
+          169.4
+        ],
+        "head": "Write clean Python module implementing thread-safe LRU cache with O(1) get and put using OrderedDict"
+      },
+      "c1_16k": {
+        "pt": 16053,
+        "ct": 128,
+        "ttft_ms": 2230.59,
+        "pf_tps": 7197.0,
+        "dec_tps": 173.4,
+        "wall_s": 2.9633,
+        "reps": 2,
+        "all_pf_tps": [
+          7202.3,
+          7191.7
+        ],
+        "all_dec_tps": [
+          173.4,
+          173.3
+        ],
+        "head": "Provide concise 5-bullet technical summary of main GPU inference trade-offs discussed. Need extract "
+      },
+      "c1_64k": {
+        "pt": 64545,
+        "ct": 128,
+        "ttft_ms": 11738.18,
+        "pf_tps": 5498.6,
+        "dec_tps": 175.0,
+        "wall_s": 12.4662,
+        "reps": 2,
+        "all_pf_tps": [
+          5510.9,
+          5486.4
+        ],
+        "all_dec_tps": [
+          165.0,
+          185.0
+        ],
+        "head": "Provide concise 5-bullet technical summary of main GPU inference trade-offs discussed. Need extract "
+      },
+      "c1_128k": {
+        "pt": 130211,
+        "ct": 128,
+        "ttft_ms": 31473.96,
+        "pf_tps": 4137.1,
+        "dec_tps": 165.5,
+        "wall_s": 32.2413,
+        "reps": 1,
+        "all_pf_tps": [
+          4137.1
+        ],
+        "all_dec_tps": [
+          165.5
+        ],
+        "head": "Provide concise 5-bullet technical summary of main GPU inference trade-offs discussed. Need extract "
+      },
+      "c4_short": {
+        "c": 4,
+        "pt0": 154,
+        "tot_ct": 1024,
+        "wall_s": 2.6617,
+        "e2e_agg_tps": 386.3,
+        "dec_agg_tps": 405.9,
+        "avg_ttft_ms": 136.3,
+        "max_ttft_ms": 182.6,
+        "reps": 2,
+        "all_dec_agg": [
+          377.6,
+          434.1
+        ],
+        "all_e2e_agg": [
+          361.2,
+          411.4
+        ]
+      },
+      "c4_16k": {
+        "c": 4,
+        "pt0": 16053,
+        "tot_ct": 512,
+        "wall_s": 10.0465,
+        "e2e_agg_tps": 51.0,
+        "dec_agg_tps": 117.6,
+        "avg_ttft_ms": 5727.3,
+        "max_ttft_ms": 9172.8,
+        "reps": 2,
+        "all_dec_agg": [
+          117.5,
+          117.7
+        ],
+        "all_e2e_agg": [
+          51.0,
+          50.9
+        ]
+      },
+      "c16_short": {
+        "c": 16,
+        "pt0": 153,
+        "tot_ct": 4096,
+        "wall_s": 4.1083,
+        "e2e_agg_tps": 997.5,
+        "dec_agg_tps": 1132.7,
+        "avg_ttft_ms": 502.8,
+        "max_ttft_ms": 577.4,
+        "reps": 2,
+        "all_dec_agg": [
+          1096.7,
+          1168.7
+        ],
+        "all_e2e_agg": [
+          974.0,
+          1021.1
+        ]
+      },
+      "c16_16k": {
+        "c": 16,
+        "pt0": 16053,
+        "tot_ct": 2048,
+        "wall_s": 38.5673,
+        "e2e_agg_tps": 53.1,
+        "dec_agg_tps": 107.5,
+        "avg_ttft_ms": 19657.7,
+        "max_ttft_ms": 37083.3,
+        "reps": 1,
+        "all_dec_agg": [
+          107.5
+        ],
+        "all_e2e_agg": [
+          53.1
+        ]
+      }
+    }
+  }
+}
