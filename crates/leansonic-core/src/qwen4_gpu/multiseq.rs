@@ -405,6 +405,27 @@ impl Qwen4GpuEngine {
         tokens: &[u32],
         compute_last_logits: bool,
     ) -> Result<u32, String> {
+        self.prefill_slot_chunk_impl(slot, tokens, compute_last_logits, false)
+    }
+
+    /// Execute an incremental `1..=2`-token tail-only prefill slice directly through the batched
+    /// prefill kernels (bypassing `forward_token` early return) for `#1207` parity experiments.
+    pub fn prefill_slot_chunk_tail_only(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        compute_last_logits: bool,
+    ) -> Result<u32, String> {
+        self.prefill_slot_chunk_impl(slot, tokens, compute_last_logits, true)
+    }
+
+    fn prefill_slot_chunk_impl(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        compute_last_logits: bool,
+        allow_tail_only_prefill: bool,
+    ) -> Result<u32, String> {
         if !low_ir::ms_slot_in_bounds_1115_ir(slot as u64, self.num_slots() as u64) {
             return Err(format!(
                 "slot {slot} out of range (num_slots={})",
@@ -418,7 +439,9 @@ impl Qwen4GpuEngine {
             let _ = df2.select_seq(slot);
         }
         self.swap_slot_state(slot);
-        let res = self.forward_prefill(tokens, compute_last_logits);
+        let res = self
+            .forward_prefill_impl(tokens, compute_last_logits, None, allow_tail_only_prefill)
+            .map(|v| v.into_iter().next().unwrap_or(0));
         self.swap_slot_state(slot);
         if let Some(df2) = &mut self.dflash2 {
             let _ = df2.select_seq(0);

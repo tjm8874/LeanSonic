@@ -363,14 +363,14 @@ pub fn select_single_flight_shared_pos_group_1058(
             is_exact_fp32,
         ) as usize;
     }
-    let mut h = upper_h.min(leader_len.saturating_sub(1));
+    let mut h = upper_h.min(leader_len.saturating_sub(3));
     let mut fi = 0usize;
     while sticky_respell_pair_in_bounds_1170_ir(fi as u64, follower_lens.len() as u64, 0, 1) {
         let fl = follower_lens[fi];
         if !sticky_slot_strict_reuse_valid_1170_ir(COLD_PREFIX_SHARE_MIN_TOKENS as u64, fl as u64) {
             return 0;
         }
-        h = h.min(fl.saturating_sub(1));
+        h = h.min(fl.saturating_sub(3));
         fi += 1;
     }
     if !serve_q4_u64_ge_1170_ir(h as u64, COLD_PREFIX_SHARE_MIN_TOKENS as u64) {
@@ -2292,13 +2292,14 @@ mod tests {
                 }
             }
         }
-        assert_eq!(raw_h_pass, 400);
-        assert_eq!(max_mult64_pass, 25_576);
-        assert_eq!(ir_pass, 25_594);
+        assert_eq!(raw_h_pass, 256);
+        assert_eq!(max_mult64_pass, 25_288);
+        assert_eq!(ir_pass, 25_522);
 
         // Multi-follower shrinking re-checks every existing follower against the smaller K.
         // Leader=32,800 (rem=32), F1=32,805 (rem=37), F2=32,769 (rem=1 < 32 under max_b=4096!):
-        // F2 forces K to be a multiple of max_b=4096 -> K=28,672 (or 32,768 if upper_h>=32,768).
+        // Under #1207 (`suffix >= 3`), K=32,768 leaves F2 with suffix=1 (invalid), so BOTH upper_h
+        // bounds shrink cleanly to K=28,672!
         assert_eq!(
             select_single_flight_shared_pos_group_1058(
                 32_800,
@@ -2307,7 +2308,7 @@ mod tests {
                 4096,
                 true
             ),
-            32_768
+            28_672
         );
         assert_eq!(
             select_single_flight_shared_pos_group_1058(
@@ -7453,8 +7454,8 @@ mod statetier_nvfp4_tests {
             }
         }
         assert_eq!(total, 6_048);
-        assert_eq!(reject_then_accept, 1_860);
-        assert_eq!(accept_first, 4_188);
+        assert_eq!(reject_then_accept, 1_932);
+        assert_eq!(accept_first, 4_116);
 
         // 2. Exact rejection state invariance & revisit recovery (exact ID + spare + LRU order).
         let snap = |sz: usize| ParkedPromptSnapshot {

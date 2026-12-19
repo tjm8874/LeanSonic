@@ -93,7 +93,7 @@ impl Qwen4GpuEngine {
         tokens: &[u32],
         compute_last_logits: bool,
     ) -> Result<u32, String> {
-        let out = self.forward_prefill_impl(tokens, compute_last_logits, None)?;
+        let out = self.forward_prefill_impl(tokens, compute_last_logits, None, false)?;
         Ok(out.into_iter().next().unwrap_or(0))
     }
 
@@ -102,6 +102,7 @@ impl Qwen4GpuEngine {
         tokens: &[u32],
         compute_last_logits: bool,
         ragged: Option<&RaggedWaveRuntime<'_>>,
+        allow_tail_only_prefill: bool,
     ) -> Result<Vec<u32>, String> {
         let _nvtx_pf = crate::nvtx_range!("Qwen4::Prefill");
         self.ctx.bind_current()?;
@@ -118,7 +119,7 @@ impl Qwen4GpuEngine {
                     self.max_ctx
                 ));
             }
-            if tokens.len() <= 2 {
+            if !allow_tail_only_prefill && tokens.len() <= 2 {
                 let mut next = 0u32;
                 for (i, &t) in tokens.iter().enumerate() {
                     next = self.forward_token(t, compute_last_logits && i + 1 == tokens.len())?;

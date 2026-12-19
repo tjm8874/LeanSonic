@@ -502,3 +502,158 @@ fn probe_live_split_prefix_reuse_1193() {
     }
     println!("[1193-SUMMARY] bad={bad}");
 }
+
+#[test]
+#[ignore = "requires Blackwell GPU + Q4_TEST_WEIGHTS_DIR (+ optional LEANSONIC_Q4_ADAPTIVE_Q6)"]
+fn probe_tail_only_prefill_1207() {
+    use std::path::Path;
+    use std::time::Instant;
+
+    let dir = std::env::var("Q4_TEST_WEIGHTS_DIR").expect("Q4_TEST_WEIGHTS_DIR");
+    let max_ctx: usize = std::env::var("Q4_1207_MAX_CTX")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(10_752);
+    let max_m: usize = std::env::var("Q4_1207_MAX_M")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8192);
+    let q6 = std::env::var("LEANSONIC_Q4_ADAPTIVE_Q6").unwrap_or_else(|_| "0".into());
+    let mut gpu = Qwen4GpuEngine::load_from_dir(Path::new(&dir), max_ctx).expect("load Q4");
+    gpu.pf_scratch = None;
+    gpu.pf_scratch = Some(
+        Q4PrefillScratch::alloc_with_cap_override(
+            &gpu.ctx,
+            false,
+            false,
+            false,
+            0,
+            Some(max_m),
+            Some(max_m),
+        )
+        .expect("alloc scratch"),
+    );
+    let logits_sha = |g: &Qwen4GpuEngine| -> String {
+        let v = g.read_logits().expect("read_logits");
+        let mut b = Vec::with_capacity(v.len() * 4);
+        for x in v {
+            b.extend_from_slice(&x.to_le_bytes());
+        }
+        crate::sha256::sha256_hex(&b)
+    };
+    let make_seq = |n: usize| -> Vec<u32> { (0..n).map(|i| 1000 + (i % 30_000) as u32).collect() };
+    let gen_greedy = |g: &mut Qwen4GpuEngine, mut cur: u32, gen: usize| -> (Vec<u32>, String) {
+        let mut toks = Vec::with_capacity(gen);
+        for step in 0..gen {
+            toks.push(cur);
+            if step + 1 < gen {
+                cur = g.forward_token(cur, true).expect("dec");
+            }
+        }
+        (toks, logits_sha(g))
+    };
+    let ms: Vec<usize> = std::env::var("Q4_1207_MS")
+        .unwrap_or_else(|_| format!("{max_m}"))
+        .split(',')
+        .filter_map(|s| s.trim().parse().ok())
+        .collect();
+    for m in ms {
+        gpu.pf_scratch.as_mut().unwrap().max_b = m;
+        for k in [2048usize, 4096, 6144, 8192] {
+            for t in [1usize, 2] {
+                if k + t > max_ctx {
+                    continue;
+                }
+                let full = make_seq(k + t);
+                // R: cold monolithic
+                gpu.reset_slot(0).unwrap();
+                let rc = gpu.prefill_slot_chunk(0, &full, true).expect("cold");
+                let r0 = logits_sha(&gpu);
+                let (rtoks, re) = gen_greedy(&mut gpu, rc, 32);
+
+                // A: existing forward_token path
+                gpu.reset_slot(0).unwrap();
+                let _ = gpu.prefill_slot_chunk(0, &full[..k], false).expect("pfx");
+                let ac = gpu.prefill_slot_chunk(0, &full[k..], true).expect("a sfx");
+                let a0 = logits_sha(&gpu);
+                let (atoks, ae) = gen_greedy(&mut gpu, ac, 32);
+                let a_ok = r0 == a0 && rtoks == atoks && re == ae;
+
+                // B: tail-only prefill path (bypasses forward_token)
+                gpu.reset_slot(0).unwrap();
+                let _ = gpu.prefill_slot_chunk(0, &full[..k], false).expect("pfx");
+                let bc = gpu
+                    .prefill_slot_chunk_tail_only(0, &full[k..], true)
+                    .expect("b sfx");
+                let b0 = logits_sha(&gpu);
+                let b_has_dec = gpu.slot_has_decode_tokens(0);
+                let (btoks, be) = gen_greedy(&mut gpu, bc, 32);
+                let b_ok = r0 == b0 && rtoks == btoks && re == be && !b_has_dec;
+                println!(
+                    "[1207-PARITY] q6={q6} M={m} K={k} t={t} | A(fwd_tok)={} (s0={} tok={} se={}) | B(tail_pf)={} (s0={} tok={} se={} has_dec={b_has_dec})",
+                    if a_ok { "PASS" } else { "FAIL" },
+                    r0 == a0,
+                    rtoks == atoks,
+                    re == ae,
+                    if b_ok { "PASS" } else { "FAIL" },
+                    r0 == b0,
+                    rtoks == btoks,
+                    re == be
+                );
+
+                // ABBA 12 pairs R vs B on primary targets (K=6144/8192)
+                if b_ok && (k == 6144 || k == 8192) {
+                    let time_r = |g: &mut Qwen4GpuEngine| -> f64 {
+                        g.reset_slot(0).unwrap();
+                        let t0 = Instant::now();
+                        let _ = g.prefill_slot_chunk(0, &full, true).expect("cold");
+                        let _ = g.read_logits().expect("rl");
+                        t0.elapsed().as_secs_f64() * 1e3
+                    };
+                    let time_b = |g: &mut Qwen4GpuEngine| -> f64 {
+                        g.reset_slot(0).unwrap();
+                        let _ = g.prefill_slot_chunk(0, &full[..k], false).expect("pfx");
+                        let _ = g.ctx.sync_compute();
+                        let t0 = Instant::now();
+                        let _ = g
+                            .prefill_slot_chunk_tail_only(0, &full[k..], true)
+                            .expect("sfx");
+                        let _ = g.read_logits().expect("rl");
+                        t0.elapsed().as_secs_f64() * 1e3
+                    };
+                    let _ = time_r(&mut gpu);
+                    let _ = time_b(&mut gpu);
+                    let (mut ra, mut bb, mut wins) = (Vec::new(), Vec::new(), 0usize);
+                    for r in 0..12 {
+                        let (a, b) = if r % 2 == 0 {
+                            let a1 = time_r(&mut gpu);
+                            let b1 = time_b(&mut gpu);
+                            let b2 = time_b(&mut gpu);
+                            let a2 = time_r(&mut gpu);
+                            (0.5 * (a1 + a2), 0.5 * (b1 + b2))
+                        } else {
+                            let b1 = time_b(&mut gpu);
+                            let a1 = time_r(&mut gpu);
+                            let a2 = time_r(&mut gpu);
+                            let b2 = time_b(&mut gpu);
+                            (0.5 * (a1 + a2), 0.5 * (b1 + b2))
+                        };
+                        if b < a {
+                            wins += 1;
+                        }
+                        ra.push(a);
+                        bb.push(b);
+                    }
+                    ra.sort_by(|x, y| x.total_cmp(y));
+                    bb.sort_by(|x, y| x.total_cmp(y));
+                    let rm = ra[ra.len() / 2];
+                    let bm = bb[bb.len() / 2];
+                    println!(
+                        "[1207-ABBA] q6={q6} M={m} K={k} t={t} | cold_med={rm:.2}ms tail_pf_med={bm:.2}ms delta={:+.2}% wins={wins}/12",
+                        (bm / rm - 1.0) * 100.0
+                    );
+                }
+            }
+        }
+    }
+}

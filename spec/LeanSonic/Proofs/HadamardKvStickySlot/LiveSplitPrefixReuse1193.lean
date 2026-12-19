@@ -27,6 +27,7 @@ open LeanSonic.Proofs.VramAdmission.PrefillChunkPlan1179
 def q4LiveSplitBase1193 : Nat := q4PfBaseChunk1179 -- 2048
 def q4LiveSplitMinSuffix1193 : Nat := 3
 def q4LiveSplitMaxSuffixExcl1193 : Nat := q4PfTail32Guard1179 -- 32
+def q4LiveTailOnlyMaxSuffix1207 : Nat := 2
 
 /-- Authorizes live `IdleCached` pure-prefill reuse when `#1179` splits `promptLen` at `reuseLen`
     and leaves a `3..31`-token suffix (`t = 1, 2` enter `forward_token` and remain rejected). -/
@@ -50,6 +51,20 @@ def isQwen4LiveTailSplitMismatch1193 (promptLen reuseLen maxB : Nat) : Bool :=
     decide (1 ≤ promptLen % q4LiveSplitBase1193) &&
     decide (promptLen % q4LiveSplitBase1193 < q4LiveSplitMaxSuffixExcl1193) &&
     decide (reuseLen % q4LiveSplitBase1193 ≠ 0)
+
+/-- Authorizes opt-in live `IdleCached` pure-prefill tail-only reuse (`#1207`) when
+    `#1179` splits `promptLen` at `reuseLen` and leaves a `1..=2`-token suffix that MUST
+    be dispatched via `prefill_slot_chunk_tail_only` (bypassing `forward_token`). -/
+def canReuseQwen4LiveTailOnly1207 (promptLen reuseLen maxB : Nat)
+    (isExactFp32 hasDecodeTokens : Bool) : Bool :=
+  isExactFp32 && !hasDecodeTokens &&
+    decide (q4LiveSplitBase1193 < maxB) &&
+    decide (maxB % q4LiveSplitBase1193 = 0) &&
+    decide (q4LiveSplitBase1193 ≤ reuseLen) &&
+    decide (reuseLen % q4LiveSplitBase1193 = 0) &&
+    decide (reuseLen < promptLen) &&
+    decide (1 ≤ promptLen - reuseLen) &&
+    decide (promptLen - reuseLen ≤ q4LiveTailOnlyMaxSuffix1207)
 
 /-! ## Gate 1 Formal Theorems -/
 
@@ -105,6 +120,37 @@ theorem live_split_1193_matches_gpu_matrix :
     isQwen4LiveTailSplitMismatch1193 6160 6080 2048 = false := by
   decide
 
+/-- **Theorem 4 (`can_reuse_qwen4_live_tail_only_sound_1207`, Issue #1207)**:
+    Every opt-in tail-only reuse guarantees `ExactFp32`, zero decode tokens, `2048`-aligned
+    `maxB > 2048` and `reuseLen >= 2048`, strict prefix, and suffix in `[1, 2]`. -/
+theorem can_reuse_qwen4_live_tail_only_sound_1207
+    (promptLen reuseLen maxB : Nat) (isExactFp32 hasDecodeTokens : Bool)
+    (h : canReuseQwen4LiveTailOnly1207 promptLen reuseLen maxB isExactFp32 hasDecodeTokens = true) :
+    isExactFp32 = true ∧ hasDecodeTokens = false ∧
+      2048 < maxB ∧ maxB % 2048 = 0 ∧
+      2048 ≤ reuseLen ∧ reuseLen % 2048 = 0 ∧
+      reuseLen < promptLen ∧ reuseLen + 1 ≤ promptLen ∧ promptLen ≤ reuseLen + 2 := by
+  unfold canReuseQwen4LiveTailOnly1207 q4LiveSplitBase1193
+    q4LiveTailOnlyMaxSuffix1207 q4PfBaseChunk1179 at h
+  cases isExactFp32 <;> cases hasDecodeTokens <;> simp_all <;> omega
+
+/-- **Theorem 5 (`live_tail_only_1207_matches_gpu_matrix`, Issue #1207)**:
+    Verifies concrete `t = 1, 2` authorizations across `K = 6144/8192`, `M = 4096/8192/18432`,
+    and disjointness from `t = 3`, `M = 2048`, non-`2048`-aligned `K`, and decode-dirty slots. -/
+theorem live_tail_only_1207_matches_gpu_matrix :
+    canReuseQwen4LiveTailOnly1207 6145 6144 8192 true false = true ∧
+    canReuseQwen4LiveTailOnly1207 6146 6144 8192 true false = true ∧
+    canReuseQwen4LiveTailOnly1207 8193 8192 8192 true false = true ∧
+    canReuseQwen4LiveTailOnly1207 8194 8192 8192 true false = true ∧
+    canReuseQwen4LiveTailOnly1207 6145 6144 4096 true false = true ∧
+    canReuseQwen4LiveTailOnly1207 8194 8192 18432 true false = true ∧
+    canReuseQwen4LiveTailOnly1207 6147 6144 8192 true false = false ∧
+    canReuseQwen4LiveTailOnly1207 6145 6144 2048 true false = false ∧
+    canReuseQwen4LiveTailOnly1207 6145 6080 8192 true false = false ∧
+    canReuseQwen4LiveTailOnly1207 6145 6144 8192 true true = false ∧
+    canReuseQwen4LiveSplit1193 6145 6144 8192 true false = false := by
+  decide
+
 /-! ## Layer 2 LowRustIR Declarations (`#1193`) -/
 
 def irCanReuseQwen4LiveSplit1193Expr : BoolExpr :=
@@ -141,9 +187,30 @@ def irIsQwen4LiveTailSplitMismatch1193Fn : FnDecl :=
     params := [("prompt_len", .u64), ("reuse_len", .u64), ("max_b", .u64)]
     body := .retBool irIsQwen4LiveTailSplitMismatch1193Expr }
 
+def irCanReuseQwen4LiveTailOnly1207Expr : BoolExpr :=
+  .and (.var "is_exact_fp32")
+    (.and (.not (.var "has_decode_tokens"))
+      (.and (.lt (.lit 2048) (.var "max_b"))
+        (.and (.eq (.mod (.var "max_b") (.lit 2048)) (.lit 0))
+          (.and (.le (.lit 2048) (.var "reuse_len"))
+            (.and (.eq (.mod (.var "reuse_len") (.lit 2048)) (.lit 0))
+              (.and (.lt (.var "reuse_len") (.var "prompt_len"))
+                (.letU64 "suffix" (.satSub (.var "prompt_len") (.var "reuse_len"))
+                  (.and (.le (.lit 1) (.var "suffix"))
+                    (.le (.var "suffix") (.lit 2))))))))))
+
+def irCanReuseQwen4LiveTailOnly1207Fn : FnDecl :=
+  { name := "can_reuse_qwen4_live_tail_only_1207_ir"
+    doc := "Authorizes opt-in live IdleCached tail-only prefill reuse (K % 2048 == 0, 1 <= t <= 2, M > 2048) bypassing forward_token (#1207)."
+    params :=
+      [ ("prompt_len", .u64), ("reuse_len", .u64), ("max_b", .u64)
+      , ("is_exact_fp32", .bool), ("has_decode_tokens", .bool) ]
+    body := .retBool irCanReuseQwen4LiveTailOnly1207Expr }
+
 def liveSplitPrefixReuse1193Fns : List FnDecl :=
   [ irCanReuseQwen4LiveSplit1193Fn
-  , irIsQwen4LiveTailSplitMismatch1193Fn ]
+  , irIsQwen4LiveTailSplitMismatch1193Fn
+  , irCanReuseQwen4LiveTailOnly1207Fn ]
 
 /-- Universal LowRustIR equivalence for `#1193` live split reuse & mismatch guards. -/
 theorem ir_live_split_prefix_reuse_1193_exact
@@ -182,5 +249,29 @@ theorem ir_live_split_prefix_reuse_1193_exact
       show Nat.min u64MaxNat 32 = 32 by decide,
       Bool.and_assoc]
     simp
+
+/-- Universal LowRustIR equivalence for `#1207` opt-in tail-only prefill guard. -/
+theorem ir_live_tail_only_1207_exact
+    (promptLen reuseLen maxB : Nat) (isExactFp32 hasDecodeTokens : Bool) :
+    let env : Env :=
+      { u64Val := fun s =>
+          match s with
+          | "prompt_len" => promptLen | "reuse_len" => reuseLen
+          | "max_b" => maxB | _ => 0
+        boolVal := fun s =>
+          match s with
+          | "is_exact_fp32" => isExactFp32
+          | "has_decode_tokens" => hasDecodeTokens | _ => false }
+    evalBool env irCanReuseQwen4LiveTailOnly1207Expr =
+      canReuseQwen4LiveTailOnly1207 promptLen reuseLen maxB isExactFp32 hasDecodeTokens := by
+  unfold irCanReuseQwen4LiveTailOnly1207Expr canReuseQwen4LiveTailOnly1207
+    q4LiveSplitBase1193 q4LiveTailOnlyMaxSuffix1207 q4PfBaseChunk1179
+  simp only [evalBool, evalU64, Env.bindU64,
+    show Nat.min u64MaxNat 2048 = 2048 by decide,
+    show Nat.min u64MaxNat 0 = 0 by decide,
+    show Nat.min u64MaxNat 1 = 1 by decide,
+    show Nat.min u64MaxNat 2 = 2 by decide,
+    Bool.and_assoc]
+  simp
 
 end LeanSonic.Proofs.LiveSplitPrefixReuse1193

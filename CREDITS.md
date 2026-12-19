@@ -1595,3 +1595,16 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   `spec_verify_keep_1210_ir`) and tail/budget-close fixes in
   `crates/leansonic-cli/src/serve_qwen4.rs` and `crates/leansonic-cli/src/serve_batch.rs` were
   authored completely from scratch for LeanSonic; zero external code was copied.
+
+## Qwen4 `t = 1..2` Tail-Only Prefill & `#1032`/`#1058` Early-Allow Fixes (`#1207`)
+
+- **Clean-room references (idea/paper citation only):** *Strata* (`Niko1221/Strata`, PR `#10193`,
+  `MIT License` — boundary selection retaining suffix rows), *Basalt* (`jesdga95/basalt`,
+  PR `#3038`, `MIT License` — effective step and chunk lengths), *vLLM* (`vllm-project/vllm`,
+  PR `#74336`, `Apache-2.0 License` — avoiding row-count-dependent reduction changes), *SGLang*
+  (`sgl-project/sglang`, Issue `#47213` / PR `#48425`, `Apache-2.0 License` — recurrent-state
+  recomputation fallback), *BlockLock* (`arXiv:2611.06977` — execution-shape reproducibility), and
+  *HiState* (`arXiv:2610.41508` — hybrid recurrent-state retention and restore boundaries). All
+  Lean 4 specs (`DiskEvictAndPrefixReuse.lean`, `SingleFlightAligned1058.lean`,
+  `LiveSplitPrefixReuse1193.lean`) and Rust/CUDA wiring were authored completely from scratch for
+  LeanSonic; zero external code was copied.
