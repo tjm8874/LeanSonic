@@ -352,6 +352,35 @@ theorem ir_grammar_guards_1153_exact (a b : Nat) :
     grammarRefDepthExceeded1153Spec, grammarBucketUsesSecondByte1153Spec,
     grammarByteIsPrintable1153Spec]
 
+def grammarMaxJsonSchemaDepth1238 : Nat := 64
+
+def irGrammarSchemaDepthExceeded1238Fn : FnDecl :=
+  { name := "grammar_schema_depth_exceeded_1238_ir"
+    doc := "Lean SSOT #1238 (grammar): true iff JSON Schema recursion depth exceeds 64."
+    params := [("depth", .u64)]
+    body := .retBool (.lt (.lit grammarMaxJsonSchemaDepth1238) (.var "depth")) }
+
+def irShardNameSafe1238Fn : FnDecl :=
+  { name := "shard_name_is_safe_1238_ir"
+    doc := "Lean SSOT #1238 (safetensors): true iff shard name is non-empty, has no NUL/backslash, and every path component is Normal."
+    params := [("non_empty", .bool), ("no_nul", .bool), ("no_backslash", .bool), ("all_normal", .bool)]
+    body := .retBool (.and (.and (.var "non_empty") (.var "no_nul")) (.and (.var "no_backslash") (.var "all_normal"))) }
+
+theorem ir_hardening_guards_1238_exact (depth : Nat) (nonEmpty noNul noBackslash allNormal : Bool) :
+    evalBool { u64Val := fun s => if s == "depth" then depth else 0, boolVal := fun _ => false }
+      (.lt (.lit grammarMaxJsonSchemaDepth1238) (.var "depth")) = decide (64 < depth) ∧
+    evalBool { u64Val := fun _ => 0, boolVal := fun s =>
+        match s with
+        | "non_empty" => nonEmpty
+        | "no_nul" => noNul
+        | "no_backslash" => noBackslash
+        | "all_normal" => allNormal
+        | _ => false }
+      (.and (.and (.var "non_empty") (.var "no_nul")) (.and (.var "no_backslash") (.var "all_normal")))
+      = ((nonEmpty && noNul) && (noBackslash && allNormal)) := by
+  have h64 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat grammarMaxJsonSchemaDepth1238 = 64 := by decide
+  simp [evalBool, evalU64, h64]
+
 def dflash2FlistGrammarSsot1153Fns : List FnDecl :=
   [ irDf2NonzeroLen1153Fn
   , irDf2IdxInBounds1153Fn
@@ -374,6 +403,8 @@ def dflash2FlistGrammarSsot1153Fns : List FnDecl :=
   , irGrammarEqU641153Fn
   , irGrammarRefDepthExceeded1153Fn
   , irGrammarBucketUsesSecondByte1153Fn
-  , irGrammarByteIsPrintable1153Fn ]
+  , irGrammarByteIsPrintable1153Fn
+  , irGrammarSchemaDepthExceeded1238Fn
+  , irShardNameSafe1238Fn ]
 
 end LeanSonic.Proofs.Dflash2FlistGrammarSsot1153

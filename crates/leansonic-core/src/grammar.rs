@@ -22,7 +22,7 @@ use std::sync::Arc;
 use crate::generated_low_ir::{
     grammar_byte_is_printable_1153_ir, grammar_eq_u64_1153_ir, grammar_exceeds_limit_1153_ir,
     grammar_idx_in_bounds_1153_ir, grammar_nonzero_len_1153_ir, grammar_reached_limit_1153_ir,
-    grammar_within_limit_1153_ir,
+    grammar_schema_depth_exceeded_1238_ir, grammar_within_limit_1153_ir,
 };
 
 // ---------------------------------------------------------------------------
@@ -259,6 +259,7 @@ fn encode_json_string(s: &str) -> String {
 struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -266,6 +267,7 @@ impl<'a> JsonParser<'a> {
         Self {
             bytes: s.as_bytes(),
             pos: 0,
+            depth: 0,
         }
     }
 
@@ -284,8 +286,19 @@ impl<'a> JsonParser<'a> {
     fn parse_value(&mut self) -> Result<JVal, String> {
         self.skip_ws();
         match self.peek() {
-            Some(b'{') => self.parse_object(),
-            Some(b'[') => self.parse_array(),
+            Some(b'{') | Some(b'[') => {
+                if self.depth >= 256 {
+                    return Err("JSON nesting exceeded max parser depth (256)".into());
+                }
+                self.depth += 1;
+                let res = if self.peek() == Some(b'{') {
+                    self.parse_object()
+                } else {
+                    self.parse_array()
+                };
+                self.depth -= 1;
+                res
+            }
             Some(b'"') => self.parse_string().map(JVal::Str),
             Some(b't') => {
                 self.expect_bytes(b"true")?;
@@ -599,6 +612,12 @@ impl JsonSchema {
         active_refs: &mut Vec<Vec<String>>,
         depth: usize,
     ) -> Result<Self, String> {
+        if grammar_schema_depth_exceeded_1238_ir(depth as u64) {
+            return Err(format!(
+                "JSON Schema nesting exceeded max depth ({})",
+                crate::generated_spec::GRAMMAR_MAX_JSON_SCHEMA_DEPTH_SSOT
+            ));
+        }
         if let Some(ref_val) = val.get("$ref") {
             let ref_str = ref_val
                 .as_str()
@@ -640,7 +659,8 @@ impl JsonSchema {
             }
             let mut branches = Vec::with_capacity(branches_raw.len());
             for br in branches_raw {
-                let compiled = Self::from_jval_in_root(br, root, strict_mode, active_refs, depth)?;
+                let compiled =
+                    Self::from_jval_in_root(br, root, strict_mode, active_refs, depth + 1)?;
                 match compiled {
                     JsonSchema::Union(inner) => {
                         for sub in inner {
@@ -672,7 +692,7 @@ impl JsonSchema {
                     "JSON Schema `type` array entries must be strings".to_string()
                 })?;
                 let compiled =
-                    Self::from_typed_jval(ty_name, val, root, strict_mode, active_refs, depth)?;
+                    Self::from_typed_jval(ty_name, val, root, strict_mode, active_refs, depth + 1)?;
                 if !branches.contains(&compiled) {
                     branches.push(compiled);
                 }
@@ -711,7 +731,7 @@ impl JsonSchema {
                         let is_req = required_names.iter().any(|r| r == k);
                         props.push((
                             k.clone(),
-                            Self::from_jval_in_root(pv, root, strict_mode, active_refs, depth)?,
+                            Self::from_jval_in_root(pv, root, strict_mode, active_refs, depth + 1)?,
                             is_req,
                         ));
                     }
@@ -732,7 +752,9 @@ impl JsonSchema {
             }
             "array" => {
                 let item_schema = match val.get("items") {
-                    Some(iv) => Self::from_jval_in_root(iv, root, strict_mode, active_refs, depth)?,
+                    Some(iv) => {
+                        Self::from_jval_in_root(iv, root, strict_mode, active_refs, depth + 1)?
+                    }
                     None => JsonSchema::String,
                 };
                 Ok(JsonSchema::Array {
@@ -5813,5 +5835,33 @@ mod tests {
         assert!(grammar_reached_limit_1153_ir(1, 1));
         assert!(grammar_within_limit_1153_ir(1, 1));
         assert!(grammar_eq_u64_1153_ir(42, 42));
+    }
+
+    #[test]
+    fn red_green_1238_schema_non_ref_nesting_depth_rejected() {
+        let mut s_prop = r#"{"type":"string"}"#.to_string();
+        for _ in 0..80 {
+            s_prop = format!(r#"{{"type":"object","properties":{{"a":{s_prop}}}}}"#);
+        }
+        assert!(
+            JsonSchema::from_json_str(&s_prop).is_err(),
+            "deep properties nesting must fail closed"
+        );
+        let mut s_arr = r#"{"type":"integer"}"#.to_string();
+        for _ in 0..80 {
+            s_arr = format!(r#"{{"type":"array","items":{s_arr}}}"#);
+        }
+        assert!(
+            JsonSchema::from_json_str(&s_arr).is_err(),
+            "deep items nesting must fail closed"
+        );
+        let mut s_any = r#"{"type":"boolean"}"#.to_string();
+        for _ in 0..80 {
+            s_any = format!(r#"{{"anyOf":[{s_any}]}}"#);
+        }
+        assert!(
+            JsonSchema::from_json_str(&s_any).is_err(),
+            "deep anyOf nesting must fail closed"
+        );
     }
 }

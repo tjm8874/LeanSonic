@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "theorem_count": 7666,
+  "theorem_count": 7672,
   "module_count": 121,
   "emit_kernel_theorem_count": 57,
   "locked_theorem_count": 246,
@@ -325,6 +325,7 @@
     "FLIST_MAX_SAMPLES_SSOT",
     "FLIST_DAMP_RATIO_PCT_SSOT",
     "GRAMMAR_MAX_JSON_SCHEMA_REF_DEPTH_SSOT",
+    "GRAMMAR_MAX_JSON_SCHEMA_DEPTH_SSOT",
     "GRAMMAR_SECOND_BYTE_INDEX_MIN_BUCKET_SSOT",
     "REAP_ROUTING_BPS_SCALE_SSOT",
     "REAP_DYNAMIC_PRUNE_DEFAULT_BPS_SSOT",
