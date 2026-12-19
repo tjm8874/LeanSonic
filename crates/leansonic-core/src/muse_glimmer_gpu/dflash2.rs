@@ -10,26 +10,32 @@ use crate::cuda_ffi::{
     check_cu, compile_cuda_to_ptx_nvrtc, CUdeviceptr, CUfunction, CUmodule, CUstream,
     CudaContextHandle, DeviceBuf,
 };
+use crate::generated_low_ir::{mg_df2_prefill_skip_end_1236_ir, mg_non_empty_1236_ir};
+use crate::generated_spec::{
+    MG_DF2_BLOCK_SSOT, MG_DF2_CHUNKS_SSOT, MG_DF2_DYN_DIM_SSOT, MG_DF2_HEADS_SSOT,
+    MG_DF2_HEAD_DIM_SSOT, MG_DF2_KV_HEADS_SSOT, MG_DF2_LAYERS_SSOT, MG_DF2_MASK_TOK_SSOT,
+    MG_DF2_N_DRAFT_SSOT, MG_DF2_RANK_SSOT, MG_DF2_SWA_RING_SSOT, MG_DF2_TARGET_LAYERS_SSOT,
+};
 use crate::safetensors::ShardedSafeTensors;
 
 use super::{Nvfp4WeightGpu, MG_D, MG_INTER, MG_VOCAB};
 
 const CUDA_DF2_SRC: &str = include_str!("../../../../kernels/muse_glimmer_dflash2_sm120.cu");
 
-pub const DF2_LAYERS: usize = 5;
-pub const DF2_HEADS: usize = 32;
-pub const DF2_KV_HEADS: usize = 8;
-pub const DF2_HEAD_DIM: usize = 128;
+pub const DF2_LAYERS: usize = MG_DF2_LAYERS_SSOT;
+pub const DF2_HEADS: usize = MG_DF2_HEADS_SSOT;
+pub const DF2_KV_HEADS: usize = MG_DF2_KV_HEADS_SSOT;
+pub const DF2_HEAD_DIM: usize = MG_DF2_HEAD_DIM_SSOT;
 pub const DF2_Q_DIM: usize = DF2_HEADS * DF2_HEAD_DIM; // 4096
 pub const DF2_KV_DIM: usize = DF2_KV_HEADS * DF2_HEAD_DIM; // 1024
-pub const DF2_BLOCK: usize = 16;
-pub const DF2_N_DRAFT: usize = 15;
-pub const DF2_MASK_TOK: u32 = 201_818;
-pub const DF2_SWA_RING: usize = 2112;
-pub const DF2_DYN_DIM: usize = 1664;
-pub const DF2_RANK: usize = 256;
-pub const DF2_CHUNKS: usize = 40;
-pub const DF2_TARGET_LAYERS: [usize; DF2_LAYERS] = [1, 13, 25, 37, 49];
+pub const DF2_BLOCK: usize = MG_DF2_BLOCK_SSOT;
+pub const DF2_N_DRAFT: usize = MG_DF2_N_DRAFT_SSOT;
+pub const DF2_MASK_TOK: u32 = MG_DF2_MASK_TOK_SSOT;
+pub const DF2_SWA_RING: usize = MG_DF2_SWA_RING_SSOT;
+pub const DF2_DYN_DIM: usize = MG_DF2_DYN_DIM_SSOT;
+pub const DF2_RANK: usize = MG_DF2_RANK_SSOT;
+pub const DF2_CHUNKS: usize = MG_DF2_CHUNKS_SSOT;
+pub const DF2_TARGET_LAYERS: [usize; DF2_LAYERS] = MG_DF2_TARGET_LAYERS_SSOT;
 
 /// Finds the sibling `*-assistant` directory for a Muse-Glimmer 1.5 model directory.
 pub fn find_muse_glimmer_assistant_dir(target_dir: &Path) -> Option<PathBuf> {
@@ -305,13 +311,10 @@ impl MuseGlimmerDflash2Gpu {
         self.ctx_len += n_tok;
     }
 
-    /// Pure SSOT helper (`#1235`, `mg_df2_prefill_skip_preserves_last_write`): returns
+    /// Pure SSOT helper (`#1235`/`#1236`, `mg_df2_prefill_skip_preserves_last_write`): returns
     /// `S = floor(max(prompt_len - DF2_SWA_RING, 0) / chunk_cap) * chunk_cap`.
     pub fn prefill_skip_end(prompt_len: usize, chunk_cap: usize) -> usize {
-        if chunk_cap == 0 {
-            return 0;
-        }
-        (prompt_len.saturating_sub(DF2_SWA_RING) / chunk_cap) * chunk_cap
+        mg_df2_prefill_skip_end_1236_ir(prompt_len as u64, chunk_cap as u64) as usize
     }
 
     /// Projects `n_tok` captured target tap vectors (`tap_f16[0..n_tok, 5*6656]`) through
@@ -335,7 +338,7 @@ impl MuseGlimmerDflash2Gpu {
             u32,
         ) -> Result<(), String>,
     {
-        if n_tok == 0 {
+        if !mg_non_empty_1236_ir(n_tok as u64) {
             return Ok(());
         }
         let b_u32 = n_tok as u32;

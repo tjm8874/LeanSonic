@@ -69,4 +69,5 @@ import LeanSonic.Proofs.Qwen38Ssot1117
 import LeanSonic.Proofs.BytecodeSsot1198
 import LeanSonic.Proofs.Inkling2GpuSsot1208
 import LeanSonic.Proofs.MuseGlimmer
+import LeanSonic.Proofs.MuseGlimmerSsot1236
 import LeanSonic.Export.PlanFfi
