@@ -334,9 +334,9 @@ def check_release_docs_sync(
                     f"docs/releases/{idx_name}: missing entry for latest tag `{latest_tag}` (#569)"
                 )
 
-    # Check zero broken relative links in READMEs, release INDEXes, and all v2+ release reports
+    # Check zero broken relative links in READMEs, benchmark index, release INDEXes, and all v2+ release reports
     md_files: list[pathlib.Path] = []
-    for fname in ("README.md", "README.ja.md"):
+    for fname in ("README.md", "README.ja.md", "docs/benchmarks/README.md"):
         p = root / fname
         if p.is_file():
             md_files.append(p)
@@ -774,6 +774,19 @@ def run_self_test() -> int:
         )
         errs = check_release_docs_sync(troot)
         assert any("broken relative link" in e for e in errs), "must detect broken relative link"
+
+        # Plant 3b (#1216): broken relative link in docs/benchmarks/README.md
+        (troot / "docs" / "releases" / "INDEX.md").write_text(
+            "| `v9.9.9` | [EN](./v9.9.9_report.md) |\n", encoding="utf-8"
+        )
+        bdir = troot / "docs" / "benchmarks"
+        bdir.mkdir(parents=True)
+        (bdir / "README.md").write_text("[Broken](./missing_1216.json)\n", encoding="utf-8")
+        errs = check_release_docs_sync(troot)
+        assert any("docs/benchmarks/README.md" in e and "missing_1216.json" in e for e in errs), (
+            "must detect broken relative link in docs/benchmarks/README.md (#1216)"
+        )
+        (bdir / "README.md").unlink()
 
         # Plant 4 & 5 (#621): Lean 4 theorem count drift & stale `+44.9%` claim
         (troot / "docs" / "releases" / "INDEX.md").write_text(
