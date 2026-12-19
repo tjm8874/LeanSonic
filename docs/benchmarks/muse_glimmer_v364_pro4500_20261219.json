@@ -1,0 +1,68 @@
+{
+  "schema_version": "1.0",
+  "release": "v3.6.4",
+  "date_utc": "2026-12-19",
+  "source_commit": "8f3a18f",
+  "model": "Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2",
+  "gpu": "NVIDIA RTX PRO 4500 Blackwell 32GB (82 SMs, sm_120a)",
+  "rival_ref": {
+    "engine": "muse-inference v0.1.0rc6 (ExecuTorch + Helion)",
+    "source": "docs/benchmarks/muse_glimmer_rival_20261219.json",
+    "prefix_cache": false,
+    "temperature": 0.0
+  },
+  "bench_c1_cold": {
+    "165": {"pt": 165, "pf_ms": 47.16, "pf_tps": 3498.7, "dec_tps": 90.9, "cycles": 26, "acc_drafts": 42},
+    "16k": {"pt": 16384, "pf_ms": 2526.59, "pf_tps": 6484.6, "dec_tps": 176.9, "cycles": 11, "acc_drafts": 54, "ms_per_cyc_est": 32.4},
+    "64k": {"pt": 65536, "pf_ms": 13007.56, "pf_tps": 5038.3, "dec_tps": 32.9, "cycles": 55, "acc_drafts": 8, "ms_per_cyc_est": 34.8},
+    "128k": {"pt": 131072, "pf_ms": 33961.81, "pf_tps": 3859.4, "dec_tps": 30.7, "cycles": 57, "acc_drafts": 6, "ms_per_cyc_est": 36.0}
+  },
+  "bench_c1_sustained_rep2": {
+    "165": {"pt": 165, "rep1_pf_ms": 47.99, "rep2_pf_ms": 52.40, "pf_tps_rep1": 3438.2, "dec_tps": 89.8, "cycles": 26, "splitkv": 21},
+    "16k": {"pt": 16384, "rep1_pf_ms": 2610.14, "rep2_pf_ms": 2624.91, "pf_tps_rep1": 6277.1, "dec_tps": 174.9, "cycles": 11, "ms_per_cyc": 32.7, "splitkv": 21},
+    "64k": {"pt": 65536, "rep1_pf_ms": 13414.39, "rep2_pf_ms": 13480.79, "pf_tps_rep1": 4885.5, "dec_tps": 32.4, "cycles": 55, "ms_per_cyc": 35.3, "splitkv": 21},
+    "128k": {"pt": 131072, "rep1_pf_ms": 34861.24, "pf_tps_rep1": 3759.8, "dec_tps": 30.4, "cycles": 57, "ms_per_cyc": 36.3, "splitkv": 41}
+  },
+  "bench_concurrency_exact": {
+    "c4_256": {"prefill_all_ms": 165.60, "decode_agg_tps": 185.4, "per_user_tps": 46.4, "ms_per_step": 21.57, "kv_gib": 0.66, "slot_parity": true},
+    "c4_16k": {"prefill_all_ms": 10545.18, "decode_agg_tps": 173.3, "per_user_tps": 43.3, "ms_per_step": 23.08, "kv_gib": 1.30, "slot_parity": true},
+    "c16_256": {"prefill_all_ms": 663.39, "decode_agg_tps": 716.7, "per_user_tps": 44.8, "ms_per_step": 22.32, "kv_gib": 2.64, "slot_parity": true},
+    "c16_16k": {"prefill_all_ms": 42503.52, "decode_agg_tps": 567.8, "per_user_tps": 35.5, "ms_per_step": 28.18, "kv_gib": 5.20, "slot_parity": true}
+  },
+  "basinkv_opt_in_ref_1241": {
+    "env": "LEANSONIC_MG_BASIN_KV=1 LEANSONIC_MG_BASIN_W=2048",
+    "c16_64k_tps": 657.4,
+    "c16_128k_tps": 657.8,
+    "c16_128k_total_ctx": 2097152,
+    "c16_128k_kv_gib": 2.34,
+    "c16_128k_staging_gib": 1.63,
+    "needle_32k_pass": true
+  },
+  "http_serve_v364": {
+    "c1_short_64": {"pt": 147, "ct": 64, "ttft_ms": 74.78, "pf_tps": 1965.8, "wall_s": 0.3433, "dec_tps": 234.6},
+    "c1_short_128": {"pt": 147, "ct": 128, "ttft_ms": 76.32, "pf_tps": 1926.2, "wall_s": 0.7510, "dec_tps": 188.2},
+    "c1_16k": {"pt": 16289, "ct": 96, "ttft_ms": 2646.18, "pf_tps": 6155.7, "wall_s": 3.3658, "dec_tps": 132.0},
+    "c1_64k": {"pt": 65299, "ct": 77, "ttft_ms": 13164.96, "pf_tps": 4960.1, "wall_s": 13.6084, "dec_tps": 171.4},
+    "c1_128k": {"pt": 130863, "ct": 93, "ttft_ms": 34290.06, "pf_tps": 3816.4, "wall_s": 34.9410, "dec_tps": 141.3},
+    "c4_short": {"c": 4, "pt0": 147, "tot_ct": 512, "wall_s": 2.9577, "e2e_agg_tps": 173.1, "max_ttft_ms": 286.6, "avg_ttft_ms": 275.7},
+    "c4_16k": {"c": 4, "pt0": 16289, "tot_ct": 392, "wall_s": 12.8995, "e2e_agg_tps": 30.4, "max_ttft_ms": 10733.3, "avg_ttft_ms": 10721.5},
+    "c16_short": {"c": 16, "pt0": 147, "tot_ct": 2048, "wall_s": 3.6414, "e2e_agg_tps": 562.4, "max_ttft_ms": 886.4, "avg_ttft_ms": 882.0},
+    "c16_16k": {"c": 16, "pt0": 16289, "tot_ct": 1472, "wall_s": 45.4368, "e2e_agg_tps": 32.4, "max_ttft_ms": 42960.6, "avg_ttft_ms": 42953.6}
+  },
+  "pr_1248_abba": {
+    "pro4500_64k_df2_g64_ms": {"base": 13534.82, "opt": 13476.33, "delta_pct": -0.43, "wins": "11/12"},
+    "pro4500_16k_df2_g64_ms": {"base": 2618.07, "opt": 2608.82, "delta_pct": -0.35, "wins": "11/12"},
+    "pro4500_165_df2_g128_ms": {"base": 47.89, "opt": 47.69, "delta_pct": -0.43, "wins": "11/12"},
+    "pro4500_64k_df2_g128_ms": {"base": 13524.88, "opt": 13475.90, "delta_pct": -0.36, "wins": "6/6"},
+    "pro4500_1055_tail31_ms": {"base": 178.92, "opt": 178.08, "delta_pct": -0.47, "wins": "2/2"},
+    "pro4500_1056_tail32_ms": {"base": 170.30, "opt": 169.44, "delta_pct": -0.50, "wins": "2/2"},
+    "pro4500_64k_nodf2_g64_ms": {"base": 13440.03, "opt": 13383.21, "delta_pct": -0.42, "wins": "6/6"}
+  },
+  "lean4": {
+    "theorems": 7782,
+    "modules": 122,
+    "locked_theorems": 246,
+    "sorry_count": 0,
+    "custom_axioms": 0
+  }
+}
