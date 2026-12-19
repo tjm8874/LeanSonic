@@ -71,6 +71,71 @@ RE_PTX_CP_ASYNC_SYM = re.compile(
 RE_PTX_PHASE_BARRIER = re.compile(r'\b(?:bar\.sync|barrier\.sync|mbarrier\.try_wait)\b')
 RE_PTX_MAP_WRITER_TAG = re.compile(r'//\s*@map_writer\s*=\s*([A-Za-z0-9_]+)')
 RE_PTX_STAGE_HINT = re.compile(r'//\s*@ptx_stages\s*=\s*(\d+)')
+RE_PTX_FP_MODE = re.compile(r'//\s*@ptx_fp_mode\s*=\s*(ieee_rne_no_ftz|approx_allowed)')
+RE_PTX_FP_INSTR = re.compile(
+    r'^\s*(?:@!?%[A-Za-z0-9_.$]+\s+)?'
+    r'(add|sub|mul|fma|mad|cvt|div|rcp|sqrt|rsqrt|ex2|lg2|sin|cos|tanh)'
+    r'((?:\.[a-z0-9]+)+)\b',
+    re.MULTILINE,
+)
+PTX_FP_ARITH_OPS = frozenset({"add", "sub", "mul", "fma", "mad", "cvt", "div", "sqrt"})
+PTX_FP_TRANSCENDENTAL_OPS = frozenset({"ex2", "lg2", "sin", "cos", "tanh", "rcp", "rsqrt"})
+PTX_FP_NON_RNE_MODS = frozenset({"rz", "rm", "rp", "rzi", "rmi", "rpi"})
+PTX_FP_APPROX_WHITELIST = frozenset({
+    "ex2.approx.ftz.f32",
+    "ex2.approx.f32",
+    "lg2.approx.ftz.f32",
+    "lg2.approx.f32",
+    "rcp.approx.ftz.f32",
+    "rcp.approx.f32",
+    "rsqrt.approx.ftz.f32",
+    "rsqrt.approx.f32",
+    "sin.approx.ftz.f32",
+    "sin.approx.f32",
+    "cos.approx.ftz.f32",
+    "cos.approx.f32",
+    "tanh.approx.f32",
+    "tanh.approx.ftz.f32",
+})
+
+
+def audit_ptx_fp_contract(loc: str, raw_body: str) -> list[str]:
+    """Audit `.ptx` FP modifiers against `PtxKernelSafety.lean::ptxFpInstrAllowed` (#1247)."""
+    modes = RE_PTX_FP_MODE.findall(raw_body)
+    if not modes:
+        return []
+    if len(set(modes)) > 1:
+        return [f"{loc}: conflicting @ptx_fp_mode annotations: {sorted(set(modes))}"]
+    mode = modes[0]
+    violations: list[str] = []
+    body = strip_comments(raw_body)
+    for m in RE_PTX_FP_INSTR.finditer(body):
+        op, mod_str = m.group(1), m.group(2)
+        mods = [tok for tok in mod_str.split(".") if tok]
+        # Ignore integer-only ops (e.g. `add.u64`, `mul.wide.u32`, `cvt.u64.u32`)
+        if not any(t in ("f16", "bf16", "f32", "f64", "f16x2", "bf16x2", "f32x2") for t in mods):
+            continue
+        has_ftz = "ftz" in mods
+        has_approx = "approx" in mods
+        has_non_rne = any(t in PTX_FP_NON_RNE_MODS for t in mods)
+        full_op = f"{op}{mod_str}"
+        if mode == "ieee_rne_no_ftz":
+            if has_ftz or has_approx or has_non_rne:
+                violations.append(
+                    f"{loc}: @ptx_fp_mode=ieee_rne_no_ftz rejects `{full_op}` (#1247)"
+                )
+        elif mode == "approx_allowed":
+            if op in PTX_FP_ARITH_OPS:
+                if has_ftz or has_approx or has_non_rne:
+                    violations.append(
+                        f"{loc}: @ptx_fp_mode=approx_allowed rejects arithmetic modifier `{full_op}` (#1247)"
+                    )
+            elif op in PTX_FP_TRANSCENDENTAL_OPS:
+                if has_non_rne or (has_approx and full_op not in PTX_FP_APPROX_WHITELIST):
+                    violations.append(
+                        f"{loc}: @ptx_fp_mode=approx_allowed rejects non-whitelisted transcendental `{full_op}` (#1247)"
+                    )
+    return violations
 RE_PTX_OUTPUT_TILE_PARTITION = re.compile(
     r'//\s*@output_tile_partition\s+grid\s*=\s*(\d+)\s+tile\s*=\s*(\d+)\s+'
     r'total\s*=\s*(\d+)\s+stride\s*=\s*(\d+)(?:\s+tail\s*=\s*(true|false))?'
@@ -444,6 +509,9 @@ def audit_ptx_text(label: str, raw_src: str) -> list[str]:
                     violations.append(
                         f"{loc}: bar.sync barrier id {bar_id} >= {PTX_MAX_NAMED_BARRIERS}"
                     )
+
+        # 1b. Per-entry FP rounding/FTZ/approx contract check (`#1247`, CuVerFlo adaptation)
+        violations.extend(audit_ptx_fp_contract(loc, raw_body))
 
         # 2. Expanded cp.async: NO template `%0` bypass; concrete `wait_group N` required!
         if RE_CP_WAIT_GROUP_TMPL.search(body):
@@ -1797,8 +1865,75 @@ def run_self_test() -> int:
         if not validate_device_copy_range_py(label, bp, blen, off, cpy):
             print(f"[FAIL] #1092 DMA mutation `{label}` was NOT caught!", file=sys.stderr)
             return 1
+    # Issue #1247: FP contract mutation suite (`ieee_rne_no_ftz` & `approx_allowed`)
+    fp_clean_cases = [
+        (
+            "clean_ieee_rne_1247.ptx",
+            """
+            .version 8.7
+            .target sm_120a
+            .address_size 64
+            .visible .entry k_ieee(.param .u64 out) {
+                // @ptx_fp_mode = ieee_rne_no_ftz
+                .reg .f32 %f<4>;
+                .reg .b16 %h<2>;
+                fma.rn.f32 %f3, %f0, %f1, %f2;
+                cvt.rn.bf16.f32 %h0, %f3;
+                div.rn.f32 %f2, %f3, %f1;
+                add.u64 %rd0, %rd0, 4;
+                ret;
+            }
+            """,
+        ),
+        (
+            "clean_approx_wl_1247.ptx",
+            """
+            .version 8.7
+            .target sm_120a
+            .address_size 64
+            .visible .entry k_approx(.param .u64 out) {
+                // @ptx_fp_mode = approx_allowed
+                .reg .f32 %f<4>;
+                ex2.approx.ftz.f32 %f1, %f0;
+                rcp.approx.ftz.f32 %f2, %f1;
+                fma.rn.f32 %f3, %f0, %f1, %f2;
+                ret;
+            }
+            """,
+        ),
+    ]
+    for name, src in fp_clean_cases:
+        res = audit_ptx_text(name, src)
+        if res:
+            print(f"[FAIL] #1247 clean FP contract case `{name}` rejected: {res}", file=sys.stderr)
+            return 1
+    fp_mutants = [
+        ("ieee_fma_ftz_1247.ptx", "ieee_rne_no_ftz", "fma.rn.ftz.f32 %f3, %f0, %f1, %f2;"),
+        ("ieee_div_approx_1247.ptx", "ieee_rne_no_ftz", "div.approx.f32 %f3, %f0, %f1;"),
+        ("ieee_cvt_rz_1247.ptx", "ieee_rne_no_ftz", "cvt.rz.bf16.f32 %h0, %f0;"),
+        ("approx_fma_ftz_1247.ptx", "approx_allowed", "fma.rn.ftz.f32 %f3, %f0, %f1, %f2;"),
+        ("approx_div_approx_1247.ptx", "approx_allowed", "div.approx.f32 %f3, %f0, %f1;"),
+        ("approx_rcp_rz_1247.ptx", "approx_allowed", "rcp.approx.rz.f32 %f3, %f0;"),
+    ]
+    for name, mode, instr in fp_mutants:
+        src = f"""
+        .version 8.7
+        .target sm_120a
+        .address_size 64
+        .visible .entry k_bad(.param .u64 out) {{
+            // @ptx_fp_mode = {mode}
+            .reg .f32 %f<4>;
+            .reg .b16 %h<2>;
+            {instr}
+            ret;
+        }}
+        """
+        res = audit_ptx_text(name, src)
+        if not res:
+            print(f"[FAIL] #1247 FP contract mutant `{name}` (`{instr}`) was NOT caught!", file=sys.stderr)
+            return 1
     print(
-        f"[PASS] Output-tile & DeviceBuf DMA self-test (#1092, #1107): {len(clean_tile_ptx_cases) + 1} clean + {len(tile_ptx_mutations)} PTX tile + {len(dma_mutations)} DMA mutations verified (100% kill rate)."
+        f"[PASS] Output-tile, DeviceBuf DMA & FP contract self-test (#1092, #1107, #1247): {len(clean_tile_ptx_cases) + 1} clean + {len(tile_ptx_mutations)} PTX tile + {len(dma_mutations)} DMA + {len(fp_clean_cases)} FP clean + {len(fp_mutants)} FP mutants verified (100% kill rate)."
     )
     return 0
 

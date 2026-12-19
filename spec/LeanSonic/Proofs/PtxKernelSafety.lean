@@ -857,4 +857,52 @@ theorem ir_validate_cuda_launch_contract_1029_exact
   have hWarpNe : (ptxWarpSize == 0) = false := by decide
   cases optInMaxSmem <;> simp [h0, hYz, hBlk, hWarp, hSmem0, hSmem1, hWarpNe]
 
+-- ============================================================================
+-- 10. Issue `#1247`: Post-nvcc PTX FP Contract (IEEE-754 Non-FTZ / RNE / No-Approx)
+--     Clean-room adaptation of `CuVerFlo` (`arXiv:2612.29125`, LLM4Code 2027).
+-- ============================================================================
+
+/-- Floating-point rounding/approximation contract annotated per PTX `.entry`. -/
+inductive PtxFpContract where
+  | ieeeRneNoFtz
+  | approxTranscendentalAllowed
+  deriving Repr, DecidableEq
+
+/-- PTX floating-point instruction class audited by `tools/audit_ptx_lean.py`. -/
+inductive PtxFpOpKind where
+  | arithmetic      -- add, sub, mul, fma, mad, cvt, div, sqrt
+  | transcendental  -- ex2, lg2, sin, cos, tanh, rcp, rsqrt
+  deriving Repr, DecidableEq
+
+/-- Single-instruction PTX FP safety predicate (SSOT mirror of `audit_ptx_fp_contract`). -/
+def ptxFpInstrAllowed
+    (mode : PtxFpContract) (op : PtxFpOpKind)
+    (hasFtz hasApprox hasNonRne : Bool) : Bool :=
+  match mode with
+  | .ieeeRneNoFtz => !hasFtz && !hasApprox && !hasNonRne
+  | .approxTranscendentalAllowed =>
+      match op with
+      | .arithmetic => !hasFtz && !hasApprox && !hasNonRne
+      | .transcendental => !hasNonRne
+
+theorem ieee_rne_no_ftz_rejects_ftz_1247 (op : PtxFpOpKind) (hasApprox hasNonRne : Bool) :
+    ptxFpInstrAllowed .ieeeRneNoFtz op true hasApprox hasNonRne = false := by
+  simp [ptxFpInstrAllowed]
+
+theorem ieee_rne_no_ftz_rejects_approx_1247 (op : PtxFpOpKind) (hasFtz hasNonRne : Bool) :
+    ptxFpInstrAllowed .ieeeRneNoFtz op hasFtz true hasNonRne = false := by
+  simp [ptxFpInstrAllowed]
+
+theorem ieee_rne_no_ftz_rejects_non_rne_1247 (op : PtxFpOpKind) (hasFtz hasApprox : Bool) :
+    ptxFpInstrAllowed .ieeeRneNoFtz op hasFtz hasApprox true = false := by
+  simp [ptxFpInstrAllowed]
+
+theorem approx_allowed_still_rejects_arith_ftz_or_approx_1247 :
+    ptxFpInstrAllowed .approxTranscendentalAllowed .arithmetic true false false = false ∧
+    ptxFpInstrAllowed .approxTranscendentalAllowed .arithmetic false true false = false ∧
+    ptxFpInstrAllowed .approxTranscendentalAllowed .arithmetic false false true = false ∧
+    ptxFpInstrAllowed .approxTranscendentalAllowed .transcendental true true false = true ∧
+    ptxFpInstrAllowed .approxTranscendentalAllowed .transcendental false true true = false := by
+  decide
+
 end LeanSonic.Proofs.PtxKernelSafety

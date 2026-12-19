@@ -1640,3 +1640,8 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   GDDR7 read-only peak) has isotropic `cos_max = 0.165–0.179 < 0.407` (`2-bit` proxy residual),
   making a two-pass Cauchy-Schwarz proxy strictly slower than single-pass `mxf4nvf4`. Zero external
   code was copied.
+- **PTX floating-point contract auditing architecture (`#1247`):** *CuVerFlo: An Agentic Harness
+  for Generating Formally Verified Rust CUDA Kernels* (`arXiv:2612.29125`, Dec 2026 / LLM4Code
+  2027). Referenced conceptually only for compiled-PTX prohibited/precision-degrading instruction
+  scanning (`.ftz`, `.approx`, `.rz`/`.rm`/`.rp`) in `spec/LeanSonic/Proofs/PtxKernelSafety.lean`
+  and `tools/audit_ptx_lean.py`; zero external code copied.
