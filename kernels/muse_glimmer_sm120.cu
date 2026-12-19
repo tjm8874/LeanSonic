@@ -2193,6 +2193,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) mg_quant_f16_to_nvfp4_2term
     __shared__ float sm_max[8];
     if ((tid & 31) == 0) sm_max[tid >> 5] = amax;
     __syncthreads();
+    const bool need_x1 = (x1_u8 != nullptr && x1_sc != nullptr && x1_gs != nullptr);
     __shared__ float gs0_s, inv_gs0_s, gs1_s, inv_gs1_s;
     if (tid == 0) {
         float m = 0.0f;
@@ -2200,22 +2201,47 @@ extern "C" __global__ void __launch_bounds__(256, 4) mg_quant_f16_to_nvfp4_2term
         for (int w = 0; w < 8; ++w) m = fmaxf(m, sm_max[w]);
         // Keep gs0 >= 1e-6 and gs1 = gs0 / 16 (residual is ~1/12 of Term 0)
         const float g0 = fmaxf(m * (1.0f / (448.0f * 6.0f)), 1.0e-6f);
-        const float g1 = fmaxf(g0 * (1.0f / 8.0f), 1.0e-7f);
         gs0_s = g0;
         inv_gs0_s = 1.0f / g0;
-        gs1_s = g1;
-        inv_gs1_s = 1.0f / g1;
         x0_gs[row] = g0;
-        x1_gs[row] = g1;
+        if (need_x1) {
+            const float g1 = fmaxf(g0 * (1.0f / 8.0f), 1.0e-7f);
+            gs1_s = g1;
+            inv_gs1_s = 1.0f / g1;
+            x1_gs[row] = g1;
+        }
     }
     __syncthreads();
 
     const float gs0 = gs0_s;
     const float inv_gs0 = inv_gs0_s;
-    const float gs1 = gs1_s;
-    const float inv_gs1 = inv_gs1_s;
     uint8_t* dst0_w = x0_u8 + static_cast<size_t>(row) * static_cast<size_t>(K >> 1);
     uint8_t* dst0_s = x0_sc + static_cast<size_t>(row) * static_cast<size_t>(nblocks);
+
+    if (!need_x1) {
+        for (int blk = tid; blk < nblocks; blk += 256) {
+            const int base = blk * 16;
+            float v[16];
+            float bmax = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                v[i] = f16_to_f32(x[base + i]);
+                bmax = fmaxf(bmax, fabsf(v[i]));
+            }
+            const uint8_t sc0_b = f32_to_ue4m3_rn((bmax * (1.0f / 6.0f)) * inv_gs0);
+            dst0_s[blk] = sc0_b;
+            const float s0 = fp8_e4m3_to_f32(sc0_b) * gs0;
+            const float inv_s0 = (s0 > 0.0f) ? (1.0f / s0) : 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                dst0_w[blk * 8 + j] = f32x2_to_e2m1x2_rn(v[2 * j] * inv_s0, v[2 * j + 1] * inv_s0);
+            }
+        }
+        return;
+    }
+
+    const float gs1 = gs1_s;
+    const float inv_gs1 = inv_gs1_s;
     uint8_t* dst1_w = x1_u8 + static_cast<size_t>(row) * static_cast<size_t>(K >> 1);
     uint8_t* dst1_s = x1_sc + static_cast<size_t>(row) * static_cast<size_t>(nblocks);
 
@@ -2232,14 +2258,6 @@ extern "C" __global__ void __launch_bounds__(256, 4) mg_quant_f16_to_nvfp4_2term
         dst0_s[blk] = sc0_b;
         const float s0 = fp8_e4m3_to_f32(sc0_b) * gs0;
         const float inv_s0 = (s0 > 0.0f) ? (1.0f / s0) : 0.0f;
-
-        if (x1_u8 == nullptr) {
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                dst0_w[blk * 8 + j] = f32x2_to_e2m1x2_rn(v[2 * j] * inv_s0, v[2 * j + 1] * inv_s0);
-            }
-            continue;
-        }
 
         float r[16];
         float rmax = 0.0f;
@@ -2319,29 +2337,55 @@ extern "C" __global__ void __launch_bounds__(256, 4) mg_rmsnorm_quant_2term(
     }
     if ((tid & 31) == 0) sm_red[tid >> 5] = amax;
     __syncthreads();
+    const bool need_x1 = (x1_u8 != nullptr && x1_sc != nullptr && x1_gs != nullptr);
     __shared__ float gs0_s, inv_gs0_s, gs1_s, inv_gs1_s;
     if (tid == 0) {
         float m = 0.0f;
         #pragma unroll
         for (int w = 0; w < 8; ++w) m = fmaxf(m, sm_red[w]);
         const float g0 = fmaxf(m * (1.0f / (448.0f * 6.0f)), 1.0e-6f);
-        const float g1 = fmaxf(g0 * (1.0f / 8.0f), 1.0e-7f);
         gs0_s = g0;
         inv_gs0_s = 1.0f / g0;
-        gs1_s = g1;
-        inv_gs1_s = 1.0f / g1;
         x0_gs[row] = g0;
-        x1_gs[row] = g1;
+        if (need_x1) {
+            const float g1 = fmaxf(g0 * (1.0f / 8.0f), 1.0e-7f);
+            gs1_s = g1;
+            inv_gs1_s = 1.0f / g1;
+            x1_gs[row] = g1;
+        }
     }
     __syncthreads();
 
     const float gs0 = gs0_s;
     const float inv_gs0 = inv_gs0_s;
-    const float gs1 = gs1_s;
-    const float inv_gs1 = inv_gs1_s;
     const int nblocks = kMgD >> 4;
     uint8_t* dst0_w = x0_u8 + static_cast<size_t>(row) * (kMgD >> 1);
     uint8_t* dst0_s = x0_sc + static_cast<size_t>(row) * nblocks;
+
+    if (!need_x1) {
+        for (int blk = tid; blk < nblocks; blk += 256) {
+            const int base = blk * 16;
+            float v[16];
+            float bmax = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                v[i] = f16_to_f32(sm_y[base + i]);
+                bmax = fmaxf(bmax, fabsf(v[i]));
+            }
+            const uint8_t sc0_b = f32_to_ue4m3_rn((bmax * (1.0f / 6.0f)) * inv_gs0);
+            dst0_s[blk] = sc0_b;
+            const float s0 = fp8_e4m3_to_f32(sc0_b) * gs0;
+            const float inv_s0 = (s0 > 0.0f) ? (1.0f / s0) : 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                dst0_w[blk * 8 + j] = f32x2_to_e2m1x2_rn(v[2 * j] * inv_s0, v[2 * j + 1] * inv_s0);
+            }
+        }
+        return;
+    }
+
+    const float gs1 = gs1_s;
+    const float inv_gs1 = inv_gs1_s;
     uint8_t* dst1_w = x1_u8 + static_cast<size_t>(row) * (kMgD >> 1);
     uint8_t* dst1_s = x1_sc + static_cast<size_t>(row) * nblocks;
 
@@ -2358,14 +2402,6 @@ extern "C" __global__ void __launch_bounds__(256, 4) mg_rmsnorm_quant_2term(
         dst0_s[blk] = sc0_b;
         const float s0 = fp8_e4m3_to_f32(sc0_b) * gs0;
         const float inv_s0 = (s0 > 0.0f) ? (1.0f / s0) : 0.0f;
-
-        if (x1_u8 == nullptr) {
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                dst0_w[blk * 8 + j] = f32x2_to_e2m1x2_rn(v[2 * j] * inv_s0, v[2 * j + 1] * inv_s0);
-            }
-            continue;
-        }
 
         float r[16];
         float rmax = 0.0f;
