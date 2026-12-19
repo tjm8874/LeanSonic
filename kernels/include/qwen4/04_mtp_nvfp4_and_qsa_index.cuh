@@ -1902,18 +1902,22 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_vf_moe_nvfp4_up_mxf4_n8(
     const uint4* __restrict__ gate_up_u128,   // [256 or cap, 1024, 64]
     const uint32_t* __restrict__ gate_up_sc4, // [256 or cap, 1024, 32]
     const float* __restrict__ gate_up_sc2,    // [256 or cap, 2]
-    const uint4* __restrict__ x_codes_u128,   // [B, 128]
-    const uint2* __restrict__ x_sc_u64,       // [B, 32]
-    const float* __restrict__ x_gs,           // [B]
-    const int* __restrict__ exp_offsets,      // [2308 + total_units8]
+    const uint4* x_codes_u128,                // [B, 128] (PDL upstream: no __restrict__)
+    const uint2* x_sc_u64,                    // [B, 32]
+    const float* x_gs,                        // [B]
+    const int* exp_offsets,                   // [2308 + total_units8]
     const int* __restrict__ exp_tok_idx,      // [B * 8]
     const int* __restrict__ exp_slot_idx,     // [B * 8]
     uint16_t* __restrict__ mid_bf16,          // [B, 8, 512] BF16
     const int* __restrict__ slot_lut) {       // Optional [256] expert -> global cache slot (#1191)
     using namespace q4_mxf4;
+    q4_pdl_wait();
     const bool solo_direct = (exp_offsets == nullptr);
     const int total_units = solo_direct ? kQ4TopK : exp_offsets[2307];
-    if (static_cast<int>(blockIdx.y) >= total_units) return;
+    if (static_cast<int>(blockIdx.y) >= total_units) {
+        q4_pdl_trigger();
+        return;
+    }
 
     const int bn = static_cast<int>(blockIdx.x) * 64;
     const int tid = threadIdx.x;       // 0..127
