@@ -1722,6 +1722,20 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                         (gen_ids.len() as f64) * 1000.0 / dec_ms.max(1e-6)
                     );
                 }
+                if let Some(bs) = gpu.bevy_stats() {
+                    let tot = (bs.cache_hits + bs.cache_misses).max(1) as f64;
+                    println!(
+                        "[run {run_idx}] bevy: calls={} hits={} misses={} hit={:.1}% waves={}/{} h2d={:.1}MiB sched={:.2}ms",
+                        bs.layer_calls,
+                        bs.cache_hits,
+                        bs.cache_misses,
+                        100.0 * (bs.cache_hits as f64) / tot,
+                        bs.ready_waves,
+                        bs.total_waves,
+                        (bs.h2d_bytes as f64) / (1024.0 * 1024.0),
+                        (bs.sched_ns as f64) / 1e6
+                    );
+                }
                 if tm_sweep.is_none() {
                     let final_logits_sha = {
                         let mut b = Vec::with_capacity(logits.len() * 4);

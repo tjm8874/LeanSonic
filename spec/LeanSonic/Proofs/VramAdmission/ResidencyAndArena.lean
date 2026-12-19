@@ -177,8 +177,8 @@ theorem effective_host_ram_le_min (memAvail cg : Nat) (hPos : 0 < memAvail) :
 
 /-! ## Theorem 16–18: 16 GB Per-Expert Residency Injectivity, VRAM Conservation & DFlash 2 Admission (#703) -/
 
-/-- Exact byte footprint of one `Qwen4-35B-A3B NVFP4` MoE expert (`1,769,480 B` ≈ `1.69 MiB`). -/
-def q4Nvfp4ExpertBytes : Nat := 1769480
+/-- Exact byte footprint of one `Qwen4-35B-A3B NVFP4` MoE expert (`1,769,484 B` ≈ `1.69 MiB`). -/
+def q4Nvfp4ExpertBytes : Nat := 1769484
 
 /-- Per-expert VRAM slot table injectivity predicate: distinct resident experts (`slotOf e = some s`)
     never alias the same cache slot `s < capSlots`. -/

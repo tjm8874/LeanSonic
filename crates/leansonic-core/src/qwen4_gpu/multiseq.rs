@@ -1484,6 +1484,9 @@ impl Qwen4GpuEngine {
                     (&mut xs as *mut CUdeviceptr).cast(),
                 ];
                 self.launch_pdl(self.fns.pf_moe_router_top8, c as u32, 1, 256, &mut ar)?;
+                if !layer.moe.is_resident() && matches!(layer.moe, MoeWeightsGpu::Nvfp4 { .. }) {
+                    self.prefetch_bevy_router_async(l, pf_top8_ids, c)?;
+                }
                 if fuse_r_i8 {
                     if let Some(pf_ref) = self.pf_scratch.as_ref() {
                         pf_ref.x_q8_src.set(pf_x);
