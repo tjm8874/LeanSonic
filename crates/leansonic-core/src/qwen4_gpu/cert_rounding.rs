@@ -207,35 +207,328 @@ pub fn certify_interval_bf16_f32(y_fast: f32, s_abs: f32) -> Option<u16> {
     }
 }
 
-/// Unconditional 106-bit FP64 TwoSum double-double exact oracle for a BF16 row dot product.
+/// Decomposes a finite `f64` into `(negative, significand, exp2)` with exact value
+/// `(-1)^negative * significand * 2^exp2` (supports both normal and subnormal IEEE-754 binary64).
+#[inline]
+fn f64_to_exact_int_exp(val: f64) -> Option<(bool, u64, i32)> {
+    if !val.is_finite() {
+        return None;
+    }
+    let bits = val.to_bits();
+    let neg = (bits >> 63) != 0;
+    let exp_bits = ((bits >> 52) & 0x7FFu64) as i32;
+    let frac = bits & 0x000F_FFFF_FFFF_FFFFu64;
+    if exp_bits == 0 && frac == 0 {
+        return Some((false, 0, 0));
+    }
+    if exp_bits == 0 {
+        Some((neg, frac, -1074))
+    } else {
+        Some((neg, (1u64 << 52) | frac, exp_bits - 1023 - 52))
+    }
+}
+
+/// Fixed-point signed base-`2^64` exact superaccumulator (clean-room concept from Radford M. Neal,
+/// *Fast exact summation using small and large superaccumulators*, `arXiv:1505.05571`).
+/// Covers binary64 exponents `[-1074, 1485]` (40 limbs = 2560 bits, zero heap allocation).
+#[derive(Clone)]
+struct ExactSuperAcc {
+    limbs: [u64; 40],
+}
+
+impl ExactSuperAcc {
+    const BASE_EXP: i32 = -1074;
+
+    #[inline]
+    fn new() -> Self {
+        Self { limbs: [0u64; 40] }
+    }
+
+    fn add_term(&mut self, neg: bool, sig: u64, exp2: i32) {
+        if sig == 0 {
+            return;
+        }
+        let bit_off = (exp2 - Self::BASE_EXP) as usize;
+        let word_idx = bit_off / 64;
+        let bit_idx = bit_off % 64;
+        let lo_mag = (sig as u128) << bit_idx;
+        let w0 = lo_mag as u64;
+        let w1 = (lo_mag >> 64) as u64;
+        if !neg {
+            let (s0, c0) = self.limbs[word_idx].overflowing_add(w0);
+            self.limbs[word_idx] = s0;
+            let mut carry = c0 as u64;
+            if word_idx + 1 < self.limbs.len() {
+                let (s1, c1) = self.limbs[word_idx + 1].overflowing_add(w1);
+                let (s1b, c1b) = s1.overflowing_add(carry);
+                self.limbs[word_idx + 1] = s1b;
+                carry = (c1 as u64) + (c1b as u64);
+                let mut i = word_idx + 2;
+                while carry != 0 && i < self.limbs.len() {
+                    let (si, ci) = self.limbs[i].overflowing_add(carry);
+                    self.limbs[i] = si;
+                    carry = ci as u64;
+                    i += 1;
+                }
+            }
+        } else {
+            let (s0, b0) = self.limbs[word_idx].overflowing_sub(w0);
+            self.limbs[word_idx] = s0;
+            let mut borrow = b0 as u64;
+            if word_idx + 1 < self.limbs.len() {
+                let (s1, b1) = self.limbs[word_idx + 1].overflowing_sub(w1);
+                let (s1b, b1b) = s1.overflowing_sub(borrow);
+                self.limbs[word_idx + 1] = s1b;
+                borrow = (b1 as u64) + (b1b as u64);
+                let mut i = word_idx + 2;
+                while borrow != 0 && i < self.limbs.len() {
+                    let (si, bi) = self.limbs[i].overflowing_sub(borrow);
+                    self.limbs[i] = si;
+                    borrow = bi as u64;
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    /// Multiplies the exact integer in `self` by exact `scale` (finite `f32`) and rounds once
+    /// to BF16 (`u16` bits) with exact halfway-tie flag (`undecided_tie`).
+    fn scale_and_round_bf16(&self, scale_f32: f32) -> (u16, bool) {
+        let Some((s_neg, s_sig, s_exp)) = f64_to_exact_int_exp(scale_f32 as f64) else {
+            return (f32_to_bf16_rn(f32::NAN), false);
+        };
+        if s_sig == 0 {
+            return (0u16, false);
+        }
+        let acc_neg = (self.limbs[39] >> 63) != 0;
+        let mut mag = [0u64; 40];
+        if acc_neg {
+            let mut carry = 1u64;
+            for (m, &l) in mag.iter_mut().zip(self.limbs.iter()) {
+                let (v, c) = (!l).overflowing_add(carry);
+                *m = v;
+                carry = c as u64;
+            }
+        } else {
+            mag = self.limbs;
+        }
+        if mag.iter().all(|&w| w == 0) {
+            return (0u16, false);
+        }
+        // Multiply `mag` by `s_sig` (<= 2^24, 1 limb) into 42 limbs (2688 bits).
+        let mut prod = [0u64; 42];
+        let mut carry = 0u128;
+        let sm = s_sig as u128;
+        for i in 0..40 {
+            let t = (mag[i] as u128) * sm + carry;
+            prod[i] = t as u64;
+            carry = t >> 64;
+        }
+        prod[40] = carry as u64;
+        let total_neg = acc_neg ^ s_neg;
+        let sign = if total_neg { 0x8000u16 } else { 0u16 };
+        let base_exp = Self::BASE_EXP + s_exp;
+
+        // Find highest set bit index `msb`.
+        let mut top_w = 41usize;
+        while top_w > 0 && prod[top_w] == 0 {
+            top_w -= 1;
+        }
+        let msb = top_w * 64 + (63 - prod[top_w].leading_zeros() as usize);
+        let exp_unbiased = base_exp + (msb as i32);
+        let exp_bf16 = exp_unbiased + 127;
+        if exp_bf16 >= 255 {
+            return (sign | 0x7F80u16, false);
+        }
+
+        let get_bit = |idx: i32| -> u64 {
+            if idx < 0 {
+                0
+            } else {
+                let u = idx as usize;
+                let w = u / 64;
+                if w >= prod.len() {
+                    0
+                } else {
+                    (prod[w] >> (u % 64)) & 1u64
+                }
+            }
+        };
+        let any_low_bit = |hi_excl: i32| -> bool {
+            if hi_excl <= 0 {
+                return false;
+            }
+            let hi = hi_excl as usize;
+            let full_w = hi / 64;
+            for &w in prod.iter().take(full_w.min(prod.len())) {
+                if w != 0 {
+                    return true;
+                }
+            }
+            let rem_b = hi % 64;
+            if rem_b > 0 && full_w < prod.len() {
+                let mask = (1u64 << rem_b) - 1u64;
+                if (prod[full_w] & mask) != 0 {
+                    return true;
+                }
+            }
+            false
+        };
+
+        if exp_bf16 <= 0 {
+            // Subnormal BF16 grid: LSB is `2^-133`, half is `2^-134`.
+            let lsb_bit = -133 - base_exp;
+            let mut m7 = 0u32;
+            for b in 0..7 {
+                m7 |= (get_bit(lsb_bit + b) as u32) << b;
+            }
+            let half = get_bit(lsb_bit - 1) != 0;
+            let sticky = any_low_bit(lsb_bit - 1);
+            let (round_up, tie) = if half {
+                if sticky {
+                    (true, false)
+                } else {
+                    ((m7 & 1) != 0, true)
+                }
+            } else {
+                (false, false)
+            };
+            if round_up {
+                m7 += 1;
+                if m7 == 128 {
+                    return (sign | (1u16 << 7), tie);
+                }
+            }
+            return (sign | (m7 as u16), tie);
+        }
+
+        let lsb_bit = (msb as i32) - 7;
+        let mut top7 = 0u32;
+        for b in 0..7 {
+            top7 |= (get_bit(lsb_bit + b) as u32) << b;
+        }
+        let half = get_bit(lsb_bit - 1) != 0;
+        let sticky = any_low_bit(lsb_bit - 1);
+        let (round_up, tie) = if half {
+            if sticky {
+                (true, false)
+            } else {
+                ((top7 & 1) != 0, true)
+            }
+        } else {
+            (false, false)
+        };
+        let mut out = sign | ((exp_bf16 as u16) << 7) | (top7 as u16);
+        if round_up {
+            out = out.wrapping_add(1);
+        }
+        (out, tie)
+    }
+}
+
+/// Independent exact superaccumulator oracle for BF16 dot products (`#1246`).
+/// Decomposes every finite product into an exact signed integer aligned to `2^-1074` and
+/// performs exactly one round-to-nearest-ties-to-even to BF16 (`0` intermediate rounding).
+pub fn exact_dot_bf16_superacc_cpu(w: &[u16], x: &[f32]) -> (u16, bool) {
+    assert_eq!(w.len(), x.len());
+    let mut acc = ExactSuperAcc::new();
+    for (&wb, &xf) in w.iter().zip(x.iter()) {
+        let p = (bf16_bits_to_f32(wb) as f64) * (xf as f64);
+        if let Some((neg, sig, exp2)) = f64_to_exact_int_exp(p) {
+            acc.add_term(neg, sig, exp2);
+        } else {
+            let sum = w.iter().zip(x.iter()).fold(0.0f64, |a, (&b, &v)| {
+                a + (bf16_bits_to_f32(b) as f64) * (v as f64)
+            });
+            return (f32_to_bf16_rn(sum as f32), false);
+        }
+    }
+    acc.scale_and_round_bf16(1.0)
+}
+
+/// Independent exact superaccumulator oracle for row-scaled Q8 dot products (`#1246`).
+pub fn exact_dot_q8_superacc_cpu(w: &[i8], row_scale: f32, x: &[f32]) -> (u16, bool) {
+    assert_eq!(w.len(), x.len());
+    let mut acc = ExactSuperAcc::new();
+    for (&wq, &xf) in w.iter().zip(x.iter()) {
+        let p = (wq as f64) * (xf as f64);
+        if let Some((neg, sig, exp2)) = f64_to_exact_int_exp(p) {
+            acc.add_term(neg, sig, exp2);
+        } else {
+            let sum = w
+                .iter()
+                .zip(x.iter())
+                .fold(0.0f64, |a, (&q, &v)| a + (q as f64) * (v as f64));
+            return (f32_to_bf16_rn((sum * (row_scale as f64)) as f32), false);
+        }
+    }
+    acc.scale_and_round_bf16(row_scale)
+}
+
+/// Unconditional exact oracle for a BF16 row dot product: uses fast 106-bit FP64 TwoSum
+/// when residual accumulation is provably lossless, and falls back to `ExactSuperAcc` (`#1246`)
+/// whenever `s_lo += err` loses any nonzero tail bit or overflows.
 pub fn exact_dot_bf16_f64_dd_cpu(w: &[u16], x: &[f32]) -> (u16, bool) {
     assert_eq!(w.len(), x.len());
     let mut s_hi = 0.0f64;
     let mut s_lo = 0.0f64;
+    let mut need_exact = false;
     for (&wb, &xf) in w.iter().zip(x.iter()) {
         // Exact product: BF16 has 8-bit significand, FP32 has 24-bit -> product fits in 32 <= 53 bits!
         let p = (bf16_bits_to_f32(wb) as f64) * (xf as f64);
+        if !p.is_finite() {
+            need_exact = true;
+            break;
+        }
         let (ns, err) = two_sum_f64(s_hi, p);
+        let (nlo, err_lo) = two_sum_f64(s_lo, err);
+        if err_lo != 0.0 || !ns.is_finite() || !nlo.is_finite() {
+            need_exact = true;
+            break;
+        }
         s_hi = ns;
-        s_lo += err;
+        s_lo = nlo;
     }
-    f64_dd_to_bf16_rn(s_hi, s_lo)
+    if need_exact {
+        exact_dot_bf16_superacc_cpu(w, x)
+    } else {
+        f64_dd_to_bf16_rn(s_hi, s_lo)
+    }
 }
 
-/// Unconditional 106-bit FP64 TwoSum double-double exact oracle for a Q8 row-scaled dot product.
+/// Unconditional exact oracle for a Q8 row-scaled dot product (`#1246`).
 pub fn exact_dot_q8_f64_dd_cpu(w: &[i8], row_scale: f32, x: &[f32]) -> (u16, bool) {
     assert_eq!(w.len(), x.len());
     let mut s_hi = 0.0f64;
     let mut s_lo = 0.0f64;
+    let mut need_exact = false;
     for (&wq, &xf) in w.iter().zip(x.iter()) {
         let p = (wq as f64) * (xf as f64);
+        if !p.is_finite() {
+            need_exact = true;
+            break;
+        }
         let (ns, err) = two_sum_f64(s_hi, p);
+        let (nlo, err_lo) = two_sum_f64(s_lo, err);
+        if err_lo != 0.0 || !ns.is_finite() || !nlo.is_finite() {
+            need_exact = true;
+            break;
+        }
         s_hi = ns;
-        s_lo += err;
+        s_lo = nlo;
     }
     let rs = row_scale as f64;
-    let (h, l) = two_sum_f64(s_hi * rs, s_lo * rs);
-    f64_dd_to_bf16_rn(h, l)
+    if !need_exact && rs.is_finite() {
+        let ph = s_hi * rs;
+        let pl = s_lo * rs;
+        let ph_err = s_hi.mul_add(rs, -ph);
+        let pl_err = s_lo.mul_add(rs, -pl);
+        if ph.is_finite() && pl.is_finite() && ph_err == 0.0 && pl_err == 0.0 {
+            let (h, l) = two_sum_f64(ph, pl);
+            return f64_dd_to_bf16_rn(h, l);
+        }
+    }
+    exact_dot_q8_superacc_cpu(w, row_scale, x)
 }
 
 /// Two-pass Certified Rounding CPU reference (mirrors CUDA `q4_lm_head_certified_bf16`).
@@ -1743,7 +2036,92 @@ pub(crate) fn compact_16gb_allowed(
 
 #[cfg(test)]
 mod compact_16gb_guard_tests {
-    use super::compact_16gb_allowed;
+    use super::{
+        certified_dot_bf16_cpu, compact_16gb_allowed, exact_dot_bf16_f64_dd_cpu,
+        exact_dot_bf16_superacc_cpu, exact_dot_q8_f64_dd_cpu, exact_dot_q8_superacc_cpu,
+    };
+
+    fn for_each_perm4(mut f: impl FnMut([usize; 4])) {
+        let mut p = [0usize, 1, 2, 3];
+        fn gen(k: usize, p: &mut [usize; 4], f: &mut impl FnMut([usize; 4])) {
+            if k == 1 {
+                f(*p);
+                return;
+            }
+            for i in 0..k {
+                p.swap(i, k - 1);
+                gen(k - 1, p, f);
+                p.swap(i, k - 1);
+            }
+        }
+        gen(4, &mut p, &mut f);
+    }
+
+    #[test]
+    fn certunda_bf16_and_q8_all_24_perms_exact_1246() {
+        let w_bf16 = [0x3f80u16; 4]; // BF16 1.0
+        let w_q8 = [1i8; 4];
+        let base_x = [
+            2.0f32.powi(60),
+            257.0 / 256.0,
+            2.0f32.powi(-54),
+            -(2.0f32.powi(60)),
+        ];
+        let ctrl_x = [2.0f32.powi(60), 1.0, 2.0f32.powi(-54), -(2.0f32.powi(60))];
+        let mut count = 0usize;
+        for_each_perm4(|perm| {
+            let x = [
+                base_x[perm[0]],
+                base_x[perm[1]],
+                base_x[perm[2]],
+                base_x[perm[3]],
+            ];
+            let xc = [
+                ctrl_x[perm[0]],
+                ctrl_x[perm[1]],
+                ctrl_x[perm[2]],
+                ctrl_x[perm[3]],
+            ];
+            assert_eq!(
+                exact_dot_bf16_superacc_cpu(&w_bf16, &x),
+                (0x3f81, false),
+                "perm={perm:?}"
+            );
+            assert_eq!(
+                exact_dot_bf16_f64_dd_cpu(&w_bf16, &x),
+                (0x3f81, false),
+                "perm={perm:?}"
+            );
+            assert_eq!(
+                certified_dot_bf16_cpu(&w_bf16, &x),
+                (0x3f81, true, false),
+                "perm={perm:?}"
+            );
+            assert_eq!(
+                exact_dot_q8_superacc_cpu(&w_q8, 1.0, &x),
+                (0x3f81, false),
+                "perm={perm:?}"
+            );
+            assert_eq!(
+                exact_dot_q8_f64_dd_cpu(&w_q8, 1.0, &x),
+                (0x3f81, false),
+                "perm={perm:?}"
+            );
+            // Control: 257/256 replaced with 1.0 -> 1.0 + 2^-54 rounds to 0x3f80, tie=false
+            assert_eq!(
+                exact_dot_bf16_f64_dd_cpu(&w_bf16, &xc),
+                (0x3f80, false),
+                "ctrl perm={perm:?}"
+            );
+            assert_eq!(
+                exact_dot_q8_f64_dd_cpu(&w_q8, 1.0, &xc),
+                (0x3f80, false),
+                "ctrl perm={perm:?}"
+            );
+            count += 1;
+        });
+        assert_eq!(count, 24);
+    }
 
     #[test]
     fn compact_16gb_fails_closed_on_every_documented_optout_725() {

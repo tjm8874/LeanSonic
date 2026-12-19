@@ -1206,4 +1206,23 @@ theorem q4_df2_w_lane_xor_bijection_1001 (r : Nat) :
   have hBit : (r / 2) % 2 = 0 ∨ (r / 2) % 2 = 1 := by omega
   rcases hBit with hb | hb <;> rw [hb] <;> decide
 
+/-- **Theorem 17d (`exact_dot_257_counterexample_1246`, Issue #1246)**:
+    With unit grid `2^-54` (half-ULP `h = 2^46`), exact sum `257 * 2^46 + 1` rounds to `129`
+    (`0x3f81`, strictly above midpoint), while losing the trailing `1` rounds to `128` (`0x3f80`). -/
+theorem exact_dot_257_counterexample_1246 :
+    rneGrid (2 ^ 46) (257 * (2 ^ 46 : Int) + 1) = 129 ∧
+    rneGrid (2 ^ 46) (257 * (2 ^ 46 : Int)) = 128 := by
+  decide
+
+/-- **Theorem 17e (`exact_sum_perm_invariant_1246`, Issue #1246)**:
+    Exact signed-integer superaccumulator summation (`xs.foldl (· + ·) 0`) is strictly
+    invariant under every permutation of its input terms (eliminating order-dependent ties). -/
+theorem exact_sum_perm_invariant_1246 {xs ys : List Int} (h : xs.Perm ys) :
+    xs.sum = ys.sum := by
+  induction h with
+  | nil => rfl
+  | cons _ _ ih => simp [ih]
+  | swap _ _ _ => simp; omega
+  | trans _ _ ih1 ih2 => exact ih1.trans ih2
+
 end LeanSonic.Proofs.Qwen4Dflash2Qsa
