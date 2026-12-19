@@ -575,7 +575,7 @@ impl Qwen4GpuEngine {
                     (&mut ki8 as *mut i32).cast(),
                     (&mut zc as *mut i32).cast(),
                 ];
-                self.launch(self.fns.qsa_norm_rope_kv_write, 18, 1, 256, &mut args)?;
+                self.launch_pdl(self.fns.qsa_norm_rope_kv_write, 18, 1, 256, &mut args)?;
                 let mut sel_ptr: CUdeviceptr = 0;
                 if self.bounded_kv.is_none() {
                     if let (Some(idx_proj), Some(iqn), Some(ikn)) =
@@ -606,7 +606,7 @@ impl Qwen4GpuEngine {
                             (&mut irk as *mut CUdeviceptr).cast(),
                             (&mut ibk as *mut CUdeviceptr).cast(),
                         ];
-                        self.launch(self.fns.qsa_idx_prep_decode, 5, 1, 128, &mut ia)?;
+                        self.launch_pdl(self.fns.qsa_idx_prep_decode, 5, 1, 128, &mut ia)?;
                         if self.decode_sparse_active {
                             let max_blocks = (self.max_ctx >> 2) + 16;
                             let score_ctas = (max_blocks.div_ceil(8)).min(256) as u32;
@@ -617,7 +617,7 @@ impl Qwen4GpuEngine {
                                 (&mut sm as *mut CUdeviceptr).cast(),
                                 (&mut isc as *mut CUdeviceptr).cast(),
                             ];
-                            self.launch(
+                            self.launch_pdl(
                                 self.fns.qsa_score_blocks_decode,
                                 score_ctas,
                                 1,
@@ -634,7 +634,17 @@ impl Qwen4GpuEngine {
                                 (&mut sb as *mut CUdeviceptr).cast(),
                                 (&mut sm as *mut CUdeviceptr).cast(),
                             ];
-                            self.launch(self.fns.pf_qsa_select_top512_fast, 1, 1, 256, &mut ra)?;
+                            if self.decode_qsa_cluster_active {
+                                self.launch_qsa_select_top512(1, max_blocks, &mut ra)?;
+                            } else {
+                                self.launch_pdl(
+                                    self.fns.pf_qsa_select_top512_fast,
+                                    1,
+                                    1,
+                                    256,
+                                    &mut ra,
+                                )?;
+                            }
                             sel_ptr = self.d_sel_blocks.ptr;
                         }
                     }
@@ -658,9 +668,9 @@ impl Qwen4GpuEngine {
                         (&mut sel_ptr as *mut CUdeviceptr).cast(),
                     ];
                     if sel_ptr != 0 && self.use_qsa_nvfp4_tc_decode() {
-                        self.launch(self.fns.qsa_attn_decode_nvfp4_tc, 2, 32, 128, &mut a2)?;
+                        self.launch_pdl(self.fns.qsa_attn_decode_nvfp4_tc, 2, 32, 128, &mut a2)?;
                     } else {
-                        self.launch(self.fns.qsa_attn_decode, 2, 32, 256, &mut a2)?;
+                        self.launch_pdl(self.fns.qsa_attn_decode, 2, 32, 256, &mut a2)?;
                     }
                 }
                 let fuse_o_i8 = matches!(
@@ -685,7 +695,7 @@ impl Qwen4GpuEngine {
                     (&mut osc as *mut CUdeviceptr).cast(),
                     (&mut r_flags as *mut i32).cast(),
                 ];
-                self.launch(self.qsa_reduce_s32_fn(fuse_o_i8), 16, 1, 256, &mut a3)?;
+                self.launch_pdl(self.qsa_reduce_s32_fn(fuse_o_i8), 16, 1, 256, &mut a3)?;
                 if let DenseWeight::BlockQuant(bq_o) = o_proj {
                     let (xq_p, xs_p) = if fuse_o_i8 {
                         (self.d_flist_xq.ptr, self.d_flist_xsc.ptr)

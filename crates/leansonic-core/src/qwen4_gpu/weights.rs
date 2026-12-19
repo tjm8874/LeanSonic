@@ -2438,6 +2438,7 @@ impl Qwen4GpuEngine {
             use_sh_overlap,
             ssm_parity: 0,
             decode_sparse_active: false,
+            decode_qsa_cluster_active: false,
             verify_sparse_active: false,
             sampling_temp: 0.0,
             sampling_top_p: 1.0,
