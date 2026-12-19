@@ -2,7 +2,7 @@
 
 LeanSonic is a Lean 4-verified, zero-dependency Rust and CUDA inference engine for NVIDIA Blackwell GPUs (`sm_120a` / `sm_121a`). It pairs formal hardware proofs with an autonomous optimization pipeline to run next-generation hybrid MoE and looped LLMs — **`Qwen4-35B-A3B`**, **`Inkling-2-Mini`**, and **`Qwen3.8-Flash-Next`** — at bit-exact (`0-ULP`) parity.
 
-[English](./README.md) | **[日本語ドキュメント](./README.ja.md)** | **[Latest Release (`v3.6.0`)](https://github.com/tjm8874/LeanSonic/releases/tag/v3.6.0)** | **[`v3.0.0` Architecture](./docs/V3_ARCHITECTURE.md)** | **[Release Archive (`v0.1.0`–`v3.6.0`)](./docs/releases/INDEX.md)** | **[Kernel & Architecture Map](./docs/ARCHITECTURE_AND_KERNEL_MAP.md)**
+[English](./README.md) | **[日本語ドキュメント](./README.ja.md)** | **[Latest Release (`v3.6.1`)](https://github.com/tjm8874/LeanSonic/releases/tag/v3.6.1)** | **[`v3.0.0` Architecture](./docs/V3_ARCHITECTURE.md)** | **[Release Archive (`v0.1.0`–`v3.6.1`)](./docs/releases/INDEX.md)** | **[Kernel & Architecture Map](./docs/ARCHITECTURE_AND_KERNEL_MAP.md)**
 
 ---
 
@@ -173,15 +173,15 @@ Runtime configuration is unified into a **Lean 4-verified, zero-dependency Self-
 
 ## Latest Releases (Top 5)
 
-Full engineering archive (`v0.1.0` – `v3.6.0`): **[GitHub Releases](https://github.com/tjm8874/LeanSonic/releases)** • **[`docs/releases/INDEX.md`](./docs/releases/INDEX.md)** ([日本語索引](./docs/releases/INDEX.ja.md)).
+Full engineering archive (`v0.1.0` – `v3.6.1`): **[GitHub Releases](https://github.com/tjm8874/LeanSonic/releases)** • **[`docs/releases/INDEX.md`](./docs/releases/INDEX.md)** ([日本語索引](./docs/releases/INDEX.ja.md)).
 
 | Release | Date (UTC) | Highlights | Report |
 | :--- | :---: | :--- | :---: |
+| **`v3.6.1`** | `2026-12-18` | **Live Split-Prefix Reuse (`#1193`: `-92.5%`–`-94.4%` TTFT & `#1032` fix), Opt-In `MADV_HUGEPAGE` THP NVMe Restore (`#1183`: `-22.16%` warm / `-14.79%` cold `6/6`, `minflt -99.65%`), BF16 Subnormal Fix (`#1181`), Guard Mutation Audit (`#1197`: `0` survivors), `SESpec`+`AuXSpec` Pilot (`#1198`: `9 → 1`), `MR-1`–`MR-7` Audit (`#1199`), & `7,454` Lean 4 theorems (`119` modules)**: `6` PRs, `0-ULP` | [EN](./docs/releases/v3.6.1_report.md) / [JA](./docs/releases/v3.6.1_report.ja.md) |
 | **`v3.6.0`** | `2026-12-18` | **`RTX PRO 5000` `NVFP4` `8/8` Clean Sweep & `INT8` `7/8` (`15/16` vs `Basalt v0.8.0`), `PRO 4500` `5/6` (`prose 400.3` / `struct 882.3`), `HC` `sm9k`/`sm7k` `.cs` (`#1194`), Generalized Adaptive Q6 (`#1188`), `PDL` Wait Fix (`#1184`), `DF2` Prefill (`#1185`/`#1186` `+12.8%`), `16 GB` `C=4` Fix (`#1192`), `REAP` (`#1160`), NVMe (`#1150`/`#1151`/`#1163`/`#1182`), & `117` Lean 4 modules (`7,394` proved, `100.0%` Critical SSOT)**: `36` PRs, `0-ULP`, `memcheck 0 errors` | [EN](./docs/releases/v3.6.0_report.md) / [JA](./docs/releases/v3.6.0_report.ja.md) |
 | **`v3.5.0`** | `2026-12-17` | **Shared 8×128 Q6 & Adaptive Tree Verify (PR `#1108`: `PRO 4500` `conv +15.2%` / `prose +11.2%` / `struct 878.6 +6.3%`, `5/6` wins) + New `PRO 5000` Records (`16K NVFP4` `29,760`, `64K` `28,089`, `C=32 INT8` `6,487` dec / `6,336` E2E `+20.3%`, `21/24` wins) + Multi-Turn/NVMe `0-ULP` Cache (`#1045`–`#1098`, `-96.6%` TTFT) + Parallel Self-Hosted CI (`3×`) + `96` modules (`6,605` proved)**: `27` PRs, `0-ULP`, `memcheck 0 errors` | [EN](./docs/releases/v3.5.0_report.md) / [JA](./docs/releases/v3.5.0_report.ja.md) |
 | **`v3.4.0`** | `2026-12-17` | **`C=1` `DFlash2` Reversal (PR `#1054`: `1,148.5` INT8 `+7.0%` & `1,136.5` NVFP4 `+8.1%`, `prose` `452.7` `+4.8%`) + Record `C=32` `6,558` dec / `6,403` E2E (`+19.9%`, `21/24` PRO 5000 Wins) + `100.0%` Critical-Domain Lean 4 SSOT (`79` modules / `0` warnings) + JSON `+504%` + `LaunchContract` & `0-ULP` Prefix Reuse (`#1001`–`#1061`)**: `26` PRs, `0-ULP`, `memcheck 0 errors` | [EN](./docs/releases/v3.4.0_report.md) / [JA](./docs/releases/v3.4.0_report.ja.md) |
 | **`v3.3.0`** | `2026-12-16` | **Dual-Blackwell `Basalt v0.8.0` Showdown (`C=32` `6,341` dec / `6,199` E2E `+17.7%` 8/8 sweep, Solo `307.6` `+11.5%`, 16 GB `FLIST` `499.4` DF2 `+11.0%` / `C=4` `510.5`) + Critical-Domain Lean 4 SSOT (`#979`/`#995`/`#999`) + JSON Grammar (`#968`–`#988`, `anyOf` `3.40×`, `AnyJsonObj` `+61.7%`) + 4-GPU Audit (`#967`/`#976`/`#978`)**: `14` PRs, `68` Lean 4 modules, `0-ULP`, `memcheck 0 errors` | [EN](./docs/releases/v3.3.0_report.md) / [JA](./docs/releases/v3.3.0_report.ja.md) |
-| **`v3.2.0`** | `2026-12-15` | **Formal `PerfBound.lean` SOL Stop-Certificates & `cuda_next.py` v0.4.0 SSOT + `Qwen4` Solo `306.4 tok/s` (`+2.78%`, `94.75%` SOL) + `#964`/`#965` Fixes**: 3-way `Lean FFI == LowRustIR == sol-map` parity, `q4_bq_gemv_multi4_b1` SM120 carveout elimination, `56` modules, `0-ULP`, `memcheck 0 errors` | [EN](./docs/releases/v3.2.0_report.md) / [JA](./docs/releases/v3.2.0_report.ja.md) |
 
 ---
 
