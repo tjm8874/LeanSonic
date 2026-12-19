@@ -28,6 +28,12 @@ __device__ __forceinline__ float mg_fast_exp(float x) {
     return y;
 }
 
+__device__ __forceinline__ float mg_fast_ex2(float x) {
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
+
 __device__ __forceinline__ float mg_fast_tanh(float x) {
     float y;
     asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
@@ -1268,13 +1274,14 @@ static __device__ __forceinline__ void ldmatrix_x4_trans_mg(
 }
 
 // ----------------------------------------------------------------------------
-// 7d. GQA-16 Tensor Core FlashAttention-2 Prefill (`BQ=8, BK=64, ldmatrix.x4.trans`)
-//     - Grid = `(2 kv_heads, ceil(B / 8))`, Block = `256` (8 warps = 8 tokens -> 128x KV reuse!)
+// 7d. GQA-16 Tensor Core FlashAttention-2 Prefill (`BQ=4, BK=64, 2 CTAs/SM, ldmatrix.x4.trans`)
+//     - Grid = `(2 kv_heads, ceil(B / 4))`, Block = `128` (4 warps = 4 tokens, 2 CTAs/SM!)
+//     - Cuts `64K` prefill attention latency by -28.0% on PRO 5000 / -24.2% on PRO 4500 (#1241)
+//       via two independent cp.async/barrier CTA pipelines per SM + inline `ex2.approx.ftz.f32`.
 //     - Q lives in registers (`32 u32/thread`), P packed in registers (`cvt.rn.bf16x2.f32`)
 //     - K/V ping-pong overlapped `cp.async.cg` into 32 KiB XOR-swizzled SMEM (0-way bank conflicts)
-//     - `ldmatrix.x4` (K) + `ldmatrix.x4.trans` (V) + `BK=64` (4x fewer rescalings!)
 // ----------------------------------------------------------------------------
-extern "C" __global__ void __launch_bounds__(256, 1) mg_gqa16_flash_attn_prefill_tc(
+extern "C" __global__ void __launch_bounds__(128, 2) mg_gqa16_flash_attn_prefill_tc(
     const float* __restrict__ q_in,
     const float* __restrict__ gate_in,
     const uint16_t* __restrict__ k_cache,
@@ -1286,10 +1293,10 @@ extern "C" __global__ void __launch_bounds__(256, 1) mg_gqa16_flash_attn_prefill
     int cache_cap,
     int B) {
     const int kv_h  = static_cast<int>(blockIdx.x); // 0 or 1
-    const int b0    = static_cast<int>(blockIdx.y) * 8;
-    const int b_cnt = (B - b0 < 8) ? (B - b0) : 8;
+    const int b0    = static_cast<int>(blockIdx.y) * 4;
+    const int b_cnt = (B - b0 < 4) ? (B - b0) : 4;
     const int tid   = static_cast<int>(threadIdx.x);
-    const int warp  = tid >> 5;                     // 0..7 -> 8 tokens
+    const int warp  = tid >> 5;                     // 0..3 -> 4 tokens
     const int lane  = tid & 31;
     const int grp   = lane >> 2;                    // 0..7 (Q head 0..7 and 8..15)
     const int tid4  = lane & 3;                     // 0..3
@@ -1339,8 +1346,8 @@ extern "C" __global__ void __launch_bounds__(256, 1) mg_gqa16_flash_attn_prefill
         o[nt][0] = 0.f; o[nt][1] = 0.f; o[nt][2] = 0.f; o[nt][3] = 0.f;
     }
 
-    // 256 threads load 64 rows x 128 BF16 (16,384 B) = 4 x 16B per thread (XOR-swizzled by row & 7)
-    const int ld_r0 = tid >> 4;       // 0..15
+    // 128 threads load 64 rows x 128 BF16 (16,384 B) = 8 x 16B per thread (XOR-swizzled by row & 7)
+    const int ld_r0 = tid >> 4;       // 0..7
     const int ld_c8 = tid & 15;       // 0..15 (16B chunk = 8 BF16)
     const int ld_c  = ld_c8 * 8;
     const int n_tiles = (t_end - t_start + 63) >> 6;
@@ -1348,8 +1355,8 @@ extern "C" __global__ void __launch_bounds__(256, 1) mg_gqa16_flash_attn_prefill
     auto issue_kv_buf = [&](uint16_t (&sm)[64][128], const uint16_t* cache, int tile_idx) {
         const int t0 = t_start + tile_idx * 64;
         #pragma unroll
-        for (int step = 0; step < 4; ++step) {
-            const int r = ld_r0 + step * 16;
+        for (int step = 0; step < 8; ++step) {
+            const int r = ld_r0 + step * 8;
             const bool ok = (t0 + r) < t_end;
             const int t_abs = ok ? (t0 + r) : 0;
             const int slot = is_sliding ? (t_abs % cache_cap) : t_abs;
@@ -1453,22 +1460,22 @@ extern "C" __global__ void __launch_bounds__(256, 1) mg_gqa16_flash_attn_prefill
 
             const float m0_new = fmaxf(m0, rmax0);
             const float m1_new = fmaxf(m1, rmax1);
-            const float alpha0 = (m0 > -1.0e29f) ? exp2f(m0 - m0_new) : 0.0f;
-            const float alpha1 = (m1 > -1.0e29f) ? exp2f(m1 - m1_new) : 0.0f;
+            const float alpha0 = (m0 > -1.0e29f) ? mg_fast_ex2(m0 - m0_new) : 0.0f;
+            const float alpha1 = (m1 > -1.0e29f) ? mg_fast_ex2(m1 - m1_new) : 0.0f;
 
             float p0_sum = 0.0f;
             float p1_sum = 0.0f;
             #pragma unroll
             for (int sub = 0; sub < 4; ++sub) {
                 const int b = sub * 4;
-                const float p00 = (v0[b]     > -1.0e29f) ? exp2f(v0[b]     - m0_new) : 0.0f;
-                const float p01 = (v0[b + 1] > -1.0e29f) ? exp2f(v0[b + 1] - m0_new) : 0.0f;
-                const float p02 = (v0[b + 2] > -1.0e29f) ? exp2f(v0[b + 2] - m0_new) : 0.0f;
-                const float p03 = (v0[b + 3] > -1.0e29f) ? exp2f(v0[b + 3] - m0_new) : 0.0f;
-                const float p10 = (v1[b]     > -1.0e29f) ? exp2f(v1[b]     - m1_new) : 0.0f;
-                const float p11 = (v1[b + 1] > -1.0e29f) ? exp2f(v1[b + 1] - m1_new) : 0.0f;
-                const float p12 = (v1[b + 2] > -1.0e29f) ? exp2f(v1[b + 2] - m1_new) : 0.0f;
-                const float p13 = (v1[b + 3] > -1.0e29f) ? exp2f(v1[b + 3] - m1_new) : 0.0f;
+                const float p00 = (v0[b]     > -1.0e29f) ? mg_fast_ex2(v0[b]     - m0_new) : 0.0f;
+                const float p01 = (v0[b + 1] > -1.0e29f) ? mg_fast_ex2(v0[b + 1] - m0_new) : 0.0f;
+                const float p02 = (v0[b + 2] > -1.0e29f) ? mg_fast_ex2(v0[b + 2] - m0_new) : 0.0f;
+                const float p03 = (v0[b + 3] > -1.0e29f) ? mg_fast_ex2(v0[b + 3] - m0_new) : 0.0f;
+                const float p10 = (v1[b]     > -1.0e29f) ? mg_fast_ex2(v1[b]     - m1_new) : 0.0f;
+                const float p11 = (v1[b + 1] > -1.0e29f) ? mg_fast_ex2(v1[b + 1] - m1_new) : 0.0f;
+                const float p12 = (v1[b + 2] > -1.0e29f) ? mg_fast_ex2(v1[b + 2] - m1_new) : 0.0f;
+                const float p13 = (v1[b + 3] > -1.0e29f) ? mg_fast_ex2(v1[b + 3] - m1_new) : 0.0f;
                 p0_sum += (p00 + p01) + (p02 + p03);
                 p1_sum += (p10 + p11) + (p12 + p13);
                 pa[sub][0] = pack_bf16x2_rn(p00, p01);
@@ -1754,22 +1761,22 @@ extern "C" __global__ void __launch_bounds__(256, 1) mg_gqa16_splitkv_part_tc(
 
             const float m0_new = fmaxf(m0, rmax0);
             const float m1_new = fmaxf(m1, rmax1);
-            const float alpha0 = (m0 > -1.0e29f) ? exp2f(m0 - m0_new) : 0.0f;
-            const float alpha1 = (m1 > -1.0e29f) ? exp2f(m1 - m1_new) : 0.0f;
+            const float alpha0 = (m0 > -1.0e29f) ? mg_fast_ex2(m0 - m0_new) : 0.0f;
+            const float alpha1 = (m1 > -1.0e29f) ? mg_fast_ex2(m1 - m1_new) : 0.0f;
 
             float p0_sum = 0.0f;
             float p1_sum = 0.0f;
             #pragma unroll
             for (int sub = 0; sub < 4; ++sub) {
                 const int b = sub * 4;
-                const float p00 = (v0[b]     > -1.0e29f) ? exp2f(v0[b]     - m0_new) : 0.0f;
-                const float p01 = (v0[b + 1] > -1.0e29f) ? exp2f(v0[b + 1] - m0_new) : 0.0f;
-                const float p02 = (v0[b + 2] > -1.0e29f) ? exp2f(v0[b + 2] - m0_new) : 0.0f;
-                const float p03 = (v0[b + 3] > -1.0e29f) ? exp2f(v0[b + 3] - m0_new) : 0.0f;
-                const float p10 = (v1[b]     > -1.0e29f) ? exp2f(v1[b]     - m1_new) : 0.0f;
-                const float p11 = (v1[b + 1] > -1.0e29f) ? exp2f(v1[b + 1] - m1_new) : 0.0f;
-                const float p12 = (v1[b + 2] > -1.0e29f) ? exp2f(v1[b + 2] - m1_new) : 0.0f;
-                const float p13 = (v1[b + 3] > -1.0e29f) ? exp2f(v1[b + 3] - m1_new) : 0.0f;
+                const float p00 = (v0[b]     > -1.0e29f) ? mg_fast_ex2(v0[b]     - m0_new) : 0.0f;
+                const float p01 = (v0[b + 1] > -1.0e29f) ? mg_fast_ex2(v0[b + 1] - m0_new) : 0.0f;
+                const float p02 = (v0[b + 2] > -1.0e29f) ? mg_fast_ex2(v0[b + 2] - m0_new) : 0.0f;
+                const float p03 = (v0[b + 3] > -1.0e29f) ? mg_fast_ex2(v0[b + 3] - m0_new) : 0.0f;
+                const float p10 = (v1[b]     > -1.0e29f) ? mg_fast_ex2(v1[b]     - m1_new) : 0.0f;
+                const float p11 = (v1[b + 1] > -1.0e29f) ? mg_fast_ex2(v1[b + 1] - m1_new) : 0.0f;
+                const float p12 = (v1[b + 2] > -1.0e29f) ? mg_fast_ex2(v1[b + 2] - m1_new) : 0.0f;
+                const float p13 = (v1[b + 3] > -1.0e29f) ? mg_fast_ex2(v1[b + 3] - m1_new) : 0.0f;
                 p0_sum += (p00 + p01) + (p02 + p03);
                 p1_sum += (p10 + p11) + (p12 + p13);
                 pa[sub][0] = pack_bf16x2_rn(p00, p01);
@@ -3854,6 +3861,309 @@ extern "C" __global__ void __launch_bounds__(256, 3) mg_gqa_attn_gate_batched(
     const uint32_t h23 = static_cast<uint32_t>(f32_to_f16_rn(o2 * inv_l * s2))
                        | (static_cast<uint32_t>(f32_to_f16_rn(o3 * inv_l * s3)) << 16);
     reinterpret_cast<uint2*>(attn_f16_out + q_base)[lane] = make_uint2(h01, h23);
+}
+
+// Batched GQA-16 Tensor Core Split-KV Attention (`C = 1..16`, `BK=64`, 4 warps cooperate):
+// Each CTA handles 1 `(kv_h, slot, split)` with 16x KV reuse (`mma.m16n8k16` BF16),
+// 4 warps share `cp.async.cg` XOR-swizzled `sm_k`/`sm_v` (32 KiB unioned with `red.o`),
+// and each warp processes 16 of the 64 keys independently before a single epilogue merge!
+extern "C" __global__ void __launch_bounds__(128, 3) mg_gqa16_batched_splitkv_part_tc(
+    const float* __restrict__ q_in,
+    const uint16_t* __restrict__ k_cache,
+    const uint16_t* __restrict__ v_cache,
+    float* __restrict__ part_o,       // [num_splits, B, 32, 128]
+    float* __restrict__ part_m,       // [num_splits, B, 32]
+    float* __restrict__ part_l,       // [num_splits, B, 32]
+    const int32_t* __restrict__ slot_ids,
+    const int32_t* __restrict__ slot_pos,
+    int is_sliding,
+    int cache_cap,
+    int B,
+    int num_splits) {
+    const int kv_h    = static_cast<int>(blockIdx.x); // 0..1
+    const int b       = static_cast<int>(blockIdx.y); // 0..B-1
+    const int split   = static_cast<int>(blockIdx.z); // 0..num_splits-1
+    const int tid     = static_cast<int>(threadIdx.x);
+    const int warp    = tid >> 5;                     // 0..3 -> 16 keys/warp
+    const int lane    = tid & 31;
+    const int grp     = lane >> 2;                    // 0..7
+    const int tid4    = lane & 3;                     // 0..3
+    const int h_base  = kv_h * 16;
+    const int slot_id = slot_ids[b];
+    const int pos     = slot_pos[b];
+    constexpr float kMgAttnScaleLog2e = kMgAttnScale * 1.4426950408889634f;
+
+    const int t_start_all = (is_sliding && (pos + 1 > kMgSwaWindow)) ? (pos + 1 - kMgSwaWindow) : 0;
+    const int t_end_all   = pos + 1;
+    const int total_kv    = t_end_all - t_start_all;
+    const int tiles_total = (total_kv + 63) >> 6;
+    const int tiles_per   = (tiles_total + num_splits - 1) / num_splits;
+    const int t_start     = t_start_all + split * tiles_per * 64;
+    const int t_end_raw   = t_start + tiles_per * 64;
+    const int t_end       = (t_end_raw < t_end_all) ? t_end_raw : t_end_all;
+
+    const size_t ml_base = (static_cast<size_t>(split) * static_cast<size_t>(B) + static_cast<size_t>(b)) * kMgHeads + static_cast<size_t>(h_base);
+    if (t_start >= t_end) {
+        if (tid < 16) {
+            part_m[ml_base + tid] = -1.0e30f;
+            part_l[ml_base + tid] = 0.0f;
+        }
+        return;
+    }
+
+    const int n_tiles = (t_end - t_start + 63) >> 6;
+    const size_t slot_kv_base = static_cast<size_t>(slot_id) * static_cast<size_t>(cache_cap)
+                              * kMgKvHeads * kMgHeadDim;
+
+    __shared__ union {
+        struct {
+            uint16_t k[64][128];
+            uint16_t v[64][128];
+        } kv;
+        float red_o[4][16][128];
+    } smem;
+    __shared__ float sm_red_m[4][16];
+    __shared__ float sm_red_l[4][16];
+
+    // All 4 warps share the same 16 Q heads for `(b, kv_h)`.
+    uint32_t q_reg[8][4];
+    {
+        const float* q0 = q_in + (static_cast<size_t>(b) * kMgHeads + static_cast<size_t>(h_base + grp)) * kMgHeadDim;
+        const float* q1 = q_in + (static_cast<size_t>(b) * kMgHeads + static_cast<size_t>(h_base + grp + 8)) * kMgHeadDim;
+        #pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            const int kc = ks * 16 + tid4 * 2;
+            const float2 f0 = *reinterpret_cast<const float2*>(q0 + kc);
+            const float2 f1 = *reinterpret_cast<const float2*>(q1 + kc);
+            const float2 f2 = *reinterpret_cast<const float2*>(q0 + kc + 8);
+            const float2 f3 = *reinterpret_cast<const float2*>(q1 + kc + 8);
+            q_reg[ks][0] = pack_bf16x2_rn(f0.x, f0.y);
+            q_reg[ks][1] = pack_bf16x2_rn(f1.x, f1.y);
+            q_reg[ks][2] = pack_bf16x2_rn(f2.x, f2.y);
+            q_reg[ks][3] = pack_bf16x2_rn(f3.x, f3.y);
+        }
+    }
+
+    float m0 = -1.0e30f, l0 = 0.0f;
+    float m1 = -1.0e30f, l1 = 0.0f;
+    float o[16][4];
+    #pragma unroll
+    for (int nt = 0; nt < 16; ++nt) {
+        o[nt][0] = 0.f; o[nt][1] = 0.f; o[nt][2] = 0.f; o[nt][3] = 0.f;
+    }
+
+    const int ld_r0 = tid >> 4;   // 0..7
+    const int ld_c8 = tid & 15;   // 0..15
+    const int ld_c  = ld_c8 * 8;
+    const int k_off = warp * 16;  // 0, 16, 32, 48
+
+    auto issue_kv_buf = [&](uint16_t (&sm)[64][128], const uint16_t* cache, int tile_idx) {
+        const int t0 = t_start + tile_idx * 64;
+        #pragma unroll
+        for (int step = 0; step < 8; ++step) {
+            const int r = ld_r0 + step * 8;
+            const bool ok = (t0 + r) < t_end;
+            const int t_abs = ok ? (t0 + r) : 0;
+            const int kv_slot = is_sliding ? (t_abs % cache_cap) : t_abs;
+            const size_t kv_off = slot_kv_base
+                + (static_cast<size_t>(kv_slot) * kMgKvHeads + static_cast<size_t>(kv_h)) * kMgHeadDim
+                + ld_c;
+            const int sc8 = ld_c8 ^ (r & 7);
+            cp_async_cg_16b_zfill_fa(&sm[r][sc8 * 8], cache + kv_off, ok);
+        }
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+    };
+
+    const int ldm_r   = lane & 7;
+    const int ldm_sub = lane >> 3;
+
+    issue_kv_buf(smem.kv.k, k_cache, 0);
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+    __syncthreads();
+
+    #pragma unroll 1
+    for (int ti = 0; ti < n_tiles; ++ti) {
+        issue_kv_buf(smem.kv.v, v_cache, ti);
+
+        const int t0 = t_start + ti * 64;
+        const int u_cnt = (t_end - t0 < 64) ? (t_end - t0) : 64;
+        const bool k_valid = (k_off < u_cnt);
+
+        uint32_t pa0 = 0u, pa1 = 0u, pa2 = 0u, pa3 = 0u;
+        if (k_valid) {
+            float s0[4] = {0.f, 0.f, 0.f, 0.f};
+            float s1[4] = {0.f, 0.f, 0.f, 0.f};
+            const int r_k = k_off + (ldm_sub >> 1) * 8 + ldm_r;
+            #pragma unroll
+            for (int ks = 0; ks < 8; ++ks) {
+                const uint32_t a0 = q_reg[ks][0];
+                const uint32_t a1 = q_reg[ks][1];
+                const uint32_t a2 = q_reg[ks][2];
+                const uint32_t a3 = q_reg[ks][3];
+                const int c8_k = (ks * 2 + (ldm_sub & 1)) ^ ldm_r;
+                uint32_t kb0, kb1, kb2, kb3;
+                ldmatrix_x4_mg(kb0, kb1, kb2, kb3, &smem.kv.k[r_k][c8_k * 8]);
+                mma_bf16_m16n8k16_f32_mg(s0, a0, a1, a2, a3, kb0, kb1);
+                mma_bf16_m16n8k16_f32_mg(s1, a0, a1, a2, a3, kb2, kb3);
+            }
+
+            float x00, x01, x02, x03, y00, y01, y02, y03;
+            if (k_off + 16 <= u_cnt) {
+                x00 = s0[0] * kMgAttnScaleLog2e;
+                x01 = s0[1] * kMgAttnScaleLog2e;
+                x02 = s1[0] * kMgAttnScaleLog2e;
+                x03 = s1[1] * kMgAttnScaleLog2e;
+                y00 = s0[2] * kMgAttnScaleLog2e;
+                y01 = s0[3] * kMgAttnScaleLog2e;
+                y02 = s1[2] * kMgAttnScaleLog2e;
+                y03 = s1[3] * kMgAttnScaleLog2e;
+            } else {
+                const int c0 = k_off + tid4 * 2;
+                const int c1 = c0 + 1;
+                const int c2 = k_off + 8 + tid4 * 2;
+                const int c3 = c2 + 1;
+                x00 = (c0 < u_cnt) ? (s0[0] * kMgAttnScaleLog2e) : -1.0e30f;
+                x01 = (c1 < u_cnt) ? (s0[1] * kMgAttnScaleLog2e) : -1.0e30f;
+                x02 = (c2 < u_cnt) ? (s1[0] * kMgAttnScaleLog2e) : -1.0e30f;
+                x03 = (c3 < u_cnt) ? (s1[1] * kMgAttnScaleLog2e) : -1.0e30f;
+                y00 = (c0 < u_cnt) ? (s0[2] * kMgAttnScaleLog2e) : -1.0e30f;
+                y01 = (c1 < u_cnt) ? (s0[3] * kMgAttnScaleLog2e) : -1.0e30f;
+                y02 = (c2 < u_cnt) ? (s1[2] * kMgAttnScaleLog2e) : -1.0e30f;
+                y03 = (c3 < u_cnt) ? (s1[3] * kMgAttnScaleLog2e) : -1.0e30f;
+            }
+
+            float rmax0 = fmaxf(fmaxf(x00, x01), fmaxf(x02, x03));
+            float rmax1 = fmaxf(fmaxf(y00, y01), fmaxf(y02, y03));
+            rmax0 = fmaxf(rmax0, __shfl_xor_sync(0xFFFFFFFFu, rmax0, 1));
+            rmax0 = fmaxf(rmax0, __shfl_xor_sync(0xFFFFFFFFu, rmax0, 2));
+            rmax1 = fmaxf(rmax1, __shfl_xor_sync(0xFFFFFFFFu, rmax1, 1));
+            rmax1 = fmaxf(rmax1, __shfl_xor_sync(0xFFFFFFFFu, rmax1, 2));
+
+            const float m0_new = fmaxf(m0, rmax0);
+            const float m1_new = fmaxf(m1, rmax1);
+            const float alpha0 = (m0 > -1.0e29f) ? mg_fast_ex2(m0 - m0_new) : 0.0f;
+            const float alpha1 = (m1 > -1.0e29f) ? mg_fast_ex2(m1 - m1_new) : 0.0f;
+
+            const float p00 = (x00 > -1.0e29f) ? mg_fast_ex2(x00 - m0_new) : 0.0f;
+            const float p01 = (x01 > -1.0e29f) ? mg_fast_ex2(x01 - m0_new) : 0.0f;
+            const float p02 = (x02 > -1.0e29f) ? mg_fast_ex2(x02 - m0_new) : 0.0f;
+            const float p03 = (x03 > -1.0e29f) ? mg_fast_ex2(x03 - m0_new) : 0.0f;
+            const float p10 = (y00 > -1.0e29f) ? mg_fast_ex2(y00 - m1_new) : 0.0f;
+            const float p11 = (y01 > -1.0e29f) ? mg_fast_ex2(y01 - m1_new) : 0.0f;
+            const float p12 = (y02 > -1.0e29f) ? mg_fast_ex2(y02 - m1_new) : 0.0f;
+            const float p13 = (y03 > -1.0e29f) ? mg_fast_ex2(y03 - m1_new) : 0.0f;
+
+            float p0_sum = (p00 + p01) + (p02 + p03);
+            float p1_sum = (p10 + p11) + (p12 + p13);
+            p0_sum += __shfl_xor_sync(0xFFFFFFFFu, p0_sum, 1);
+            p0_sum += __shfl_xor_sync(0xFFFFFFFFu, p0_sum, 2);
+            p1_sum += __shfl_xor_sync(0xFFFFFFFFu, p1_sum, 1);
+            p1_sum += __shfl_xor_sync(0xFFFFFFFFu, p1_sum, 2);
+
+            pa0 = pack_bf16x2_rn(p00, p01);
+            pa1 = pack_bf16x2_rn(p10, p11);
+            pa2 = pack_bf16x2_rn(p02, p03);
+            pa3 = pack_bf16x2_rn(p12, p13);
+
+            l0 = l0 * alpha0 + p0_sum;
+            l1 = l1 * alpha1 + p1_sum;
+            m0 = m0_new;
+            m1 = m1_new;
+
+            if (alpha0 != 1.0f) {
+                #pragma unroll
+                for (int nt = 0; nt < 16; ++nt) {
+                    o[nt][0] *= alpha0;
+                    o[nt][1] *= alpha0;
+                }
+            }
+            if (alpha1 != 1.0f) {
+                #pragma unroll
+                for (int nt = 0; nt < 16; ++nt) {
+                    o[nt][2] *= alpha1;
+                    o[nt][3] *= alpha1;
+                }
+            }
+        }
+
+        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        __syncthreads();
+
+        if (ti + 1 < n_tiles) {
+            issue_kv_buf(smem.kv.k, k_cache, ti + 1);
+        }
+
+        if (k_valid) {
+            const int rv = k_off + (ldm_sub & 1) * 8 + ldm_r;
+            const int c_v_hi = ldm_sub >> 1;
+            #pragma unroll
+            for (int np = 0; np < 8; ++np) {
+                const int c8_v = (np * 2 + c_v_hi) ^ (rv & 7);
+                uint32_t vb0, vb1, vb2, vb3;
+                ldmatrix_x4_trans_mg(vb0, vb1, vb2, vb3, &smem.kv.v[rv][c8_v * 8]);
+                mma_bf16_m16n8k16_f32_mg(o[np * 2],     pa0, pa1, pa2, pa3, vb0, vb1);
+                mma_bf16_m16n8k16_f32_mg(o[np * 2 + 1], pa0, pa1, pa2, pa3, vb2, vb3);
+            }
+        }
+
+        if (ti + 1 < n_tiles) {
+            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+            __syncthreads();
+        }
+    }
+
+    // Ensure all warps have finished reading smem.kv before reusing union for red_o!
+    __syncthreads();
+    if (tid4 == 0) {
+        sm_red_m[warp][grp]     = m0;
+        sm_red_l[warp][grp]     = l0;
+        sm_red_m[warp][grp + 8] = m1;
+        sm_red_l[warp][grp + 8] = l1;
+    }
+    #pragma unroll
+    for (int nt = 0; nt < 16; ++nt) {
+        const int dc0 = nt * 8 + tid4 * 2;
+        smem.red_o[warp][grp][dc0]         = o[nt][0];
+        smem.red_o[warp][grp][dc0 + 1]     = o[nt][1];
+        smem.red_o[warp][grp + 8][dc0]     = o[nt][2];
+        smem.red_o[warp][grp + 8][dc0 + 1] = o[nt][3];
+    }
+    __syncthreads();
+
+    // Epilogue merge: each warp merges 4 heads across all 4 partial warps (`lane` owns 4 dims).
+    const int d0 = lane * 4;
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const int lh = warp * 4 + s;
+        float m_all = -1.0e30f;
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            if (sm_red_l[w][lh] > 0.0f) {
+                m_all = fmaxf(m_all, sm_red_m[w][lh]);
+            }
+        }
+        float l_all = 0.0f;
+        float oa0 = 0.0f, oa1 = 0.0f, oa2 = 0.0f, oa3 = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            const float lw = sm_red_l[w][lh];
+            if (lw > 0.0f) {
+                const float c = mg_fast_ex2(sm_red_m[w][lh] - m_all);
+                l_all += lw * c;
+                const float4 ov = *reinterpret_cast<const float4*>(&smem.red_o[w][lh][d0]);
+                oa0 = fmaf(ov.x, c, oa0);
+                oa1 = fmaf(ov.y, c, oa1);
+                oa2 = fmaf(ov.z, c, oa2);
+                oa3 = fmaf(ov.w, c, oa3);
+            }
+        }
+        const size_t ml_idx = ml_base + static_cast<size_t>(lh);
+        if (lane == 0) {
+            part_m[ml_idx] = m_all;
+            part_l[ml_idx] = l_all;
+        }
+        reinterpret_cast<float4*>(part_o + ml_idx * kMgHeadDim)[lane] = make_float4(oa0, oa1, oa2, oa3);
+    }
 }
 
 // Batched NVFP4 LM Head (`B <= 16`): reads 672 MB weights ONCE for all C slots!

@@ -340,6 +340,7 @@ pub struct QwenBpeTokenizer {
     /// True iff all active merge pairs have strictly unique ranks and non-self-looping outputs
     /// (`#783`: fails closed back to full scan if rank uniqueness cannot be guaranteed).
     long_piece_heap_safe: bool,
+    llama3_pretokenize: bool,
     added_special: Vec<(String, u32)>,
 }
 
@@ -602,6 +603,9 @@ impl QwenBpeTokenizer {
             }
         }
 
+        // Auto-detect Llama-3 / Muse-Glimmer `\p{N}{1,3}` pre-tokenizer regex so Qwen3.8/Qwen4
+        // remain 100% untouched (`0-ULP`) while `\p{N}{1,3}` tokenizers match HF exactly (#1241).
+        let llama3_pretokenize = raw.contains(r"\p{N}{1,3}");
         Ok(Self {
             id_to_bytes,
             byte_sym_ids,
@@ -609,6 +613,7 @@ impl QwenBpeTokenizer {
             merges,
             byte_pair_merges,
             long_piece_heap_safe,
+            llama3_pretokenize,
             added_special,
         })
     }
@@ -1012,7 +1017,7 @@ impl QwenBpeTokenizer {
         scratch: &mut BpeLongScratch,
         mut cache: Option<&mut BpePieceCache<'a>>,
     ) {
-        for piece in QwenPretokenizeIter::new(text) {
+        let mut emit = |piece: &'a str| {
             let bytes = piece.as_bytes();
             let cache_slot = if bytes.len() >= BPE_PIECE_CACHE_MIN_PIECE_BYTES
                 && bytes.len() <= BPE_PIECE_CACHE_MAX_PIECE_BYTES
@@ -1022,7 +1027,7 @@ impl QwenBpeTokenizer {
                         None
                     } else {
                         match c.try_copy_cached(bytes, out) {
-                            None => continue,
+                            None => return,
                             Some(idx) => Some(idx),
                         }
                     }
@@ -1042,6 +1047,15 @@ impl QwenBpeTokenizer {
             );
             if let (Some(idx), Some(c)) = (cache_slot, cache.as_deref_mut()) {
                 c.record(idx, bytes, start, out.len());
+            }
+        };
+        if self.llama3_pretokenize {
+            for piece in Llama3PretokenizeIter::new(text) {
+                emit(piece);
+            }
+        } else {
+            for piece in QwenPretokenizeIter::new(text) {
+                emit(piece);
             }
         }
     }
@@ -1553,6 +1567,180 @@ impl<'a> QwenPretokenizeIter<'a> {
             }
         }
         p
+    }
+}
+
+/// Zero-allocation pre-tokenizer matching Llama-3 / Muse-Glimmer `tokenizer.json` regex:
+/// `[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+/// Kept completely separate from `QwenPretokenizeIter` so Qwen3.8/Qwen4 remain `0-ULP` untouched (#1241).
+struct Llama3PretokenizeIter<'a> {
+    text: &'a str,
+    pos: usize,
+}
+
+impl<'a> Llama3PretokenizeIter<'a> {
+    #[inline]
+    fn new(text: &'a str) -> Self {
+        Self { text, pos: 0 }
+    }
+
+    #[inline]
+    fn match_contraction(&self, p: usize) -> usize {
+        let rest = &self.text.as_bytes()[p..];
+        if rest.first() != Some(&b'\'') || rest.len() < 2 {
+            return p;
+        }
+        let c1 = rest[1].to_ascii_lowercase();
+        if matches!(c1, b's' | b't' | b'm' | b'd') {
+            return p + 2;
+        }
+        if rest.len() >= 3 {
+            let c2 = rest[2].to_ascii_lowercase();
+            if ((c1 == b'r' || c1 == b'v') && c2 == b'e') || (c1 == b'l' && c2 == b'l') {
+                return p + 3;
+            }
+        }
+        p
+    }
+
+    #[inline]
+    fn advance_letters(&self, mut p: usize) -> usize {
+        let bytes = self.text.as_bytes();
+        while p < bytes.len() {
+            let b = bytes[p];
+            if b < 0x80 {
+                if b.is_ascii_alphabetic() {
+                    p += 1;
+                } else {
+                    break;
+                }
+            } else if let Some(ch) = self.text[p..].chars().next() {
+                if ch.is_alphabetic() {
+                    p += ch.len_utf8();
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        self.match_contraction(p)
+    }
+
+    #[inline]
+    fn peek_char(&self, p: usize) -> Option<(char, usize)> {
+        let ch = self.text[p..].chars().next()?;
+        Some((ch, p + ch.len_utf8()))
+    }
+}
+
+impl<'a> Iterator for Llama3PretokenizeIter<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        let start = self.pos;
+        let len = self.text.len();
+        if start >= len {
+            return None;
+        }
+        let (c0, p1) = self.peek_char(start)?;
+        let end = if c0.is_alphabetic() {
+            self.advance_letters(p1)
+        } else if c0 != '\r'
+            && c0 != '\n'
+            && !c0.is_numeric()
+            && self.peek_char(p1).is_some_and(|(c1, _)| c1.is_alphabetic())
+        {
+            // `[^\r\n\p{L}\p{N}]?[\p{L}]+...`
+            let (_, p2) = self.peek_char(p1)?;
+            self.advance_letters(p2)
+        } else if c0.is_numeric() {
+            // `\p{N}{1,3}`
+            let mut p = p1;
+            let mut cnt = 1usize;
+            while cnt < 3 && p < len {
+                if let Some((cn, pn)) = self.peek_char(p) {
+                    if cn.is_numeric() {
+                        p = pn;
+                        cnt += 1;
+                        continue;
+                    }
+                }
+                break;
+            }
+            p
+        } else if (c0 == ' '
+            && self.peek_char(p1).is_some_and(|(c1, _)| {
+                !c1.is_whitespace() && !c1.is_alphabetic() && !c1.is_numeric()
+            }))
+            || (!c0.is_whitespace() && !c0.is_alphabetic() && !c0.is_numeric())
+        {
+            // ` ?[^\s\p{L}\p{N}]+[\r\n/]*`
+            let mut p = if c0 == ' ' {
+                self.peek_char(p1).map(|(_, p2)| p2).unwrap_or(p1)
+            } else {
+                p1
+            };
+            while p < len {
+                if let Some((cn, pn)) = self.peek_char(p) {
+                    if !cn.is_whitespace() && !cn.is_alphabetic() && !cn.is_numeric() {
+                        p = pn;
+                        continue;
+                    }
+                }
+                break;
+            }
+            while p < len {
+                let b = self.text.as_bytes()[p];
+                if b == b'\r' || b == b'\n' || b == b'/' {
+                    p += 1;
+                } else {
+                    break;
+                }
+            }
+            p
+        } else if c0.is_whitespace() {
+            let mut p = p1;
+            let mut last_nl = if c0 == '\r' || c0 == '\n' {
+                Some(p1)
+            } else {
+                None
+            };
+            while p < len {
+                if let Some((cn, pn)) = self.peek_char(p) {
+                    if cn.is_whitespace() {
+                        p = pn;
+                        if cn == '\r' || cn == '\n' {
+                            last_nl = Some(pn);
+                        }
+                        continue;
+                    }
+                }
+                break;
+            }
+            if let Some(nl_end) = last_nl {
+                nl_end
+            } else if p == len {
+                // `\s+(?!\S)`
+                p
+            } else {
+                // Leave final single whitespace char if it can attach to next token
+                let prev_len = self.text[start..p]
+                    .chars()
+                    .next_back()
+                    .map(|c| c.len_utf8())
+                    .unwrap_or(0);
+                if p - prev_len > start {
+                    p - prev_len
+                } else {
+                    p
+                }
+            }
+        } else {
+            p1
+        };
+        self.pos = end;
+        Some(&self.text[start..end])
     }
 }
 
