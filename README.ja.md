@@ -1,30 +1,32 @@
 # LeanSonic
 
-LeanSonic は、NVIDIA Blackwell GPU（`sm_120a` / `sm_121a`）向けに構築された **Lean 4 形式検証済み・外部依存ゼロの純 Rust / CUDA 推論エンジン** です。形式証明と自律最適化パイプラインを組み合わせ、次世代ハイブリッド MoE / Looped LLM（**`Qwen4-35B-A3B`**・**`Inkling-2-Mini`**・**`Qwen3.8-Flash-Next`**）をビット完全一致（`0-ULP`）のまま高速実行します。
+LeanSonic は、NVIDIA Blackwell GPU（`sm_120a` / `sm_121a`）向けに構築された **Lean 4 形式検証済み・外部依存ゼロの純 Rust / CUDA 推論エンジン** です。形式証明と自律最適化パイプラインを組み合わせ、次世代ハイブリッド MoE / Dense SWA+NoPE / Looped LLM（**`Qwen4-35B-A3B`**・**`Muse-Glimmer-1.5-30B`**・**`Inkling-2-Mini`**・**`Qwen3.8-Flash-Next`**）をビット完全一致（`0-ULP`）のまま高速実行します。
 
 **[English](./README.md)** | [日本語ドキュメント](./README.ja.md) | **[最新リリース (`v3.7.0`)](https://github.com/tjm8874/LeanSonic/releases/tag/v3.7.0)** | **[`v3.0.0` アーキテクチャ](./docs/V3_ARCHITECTURE.md)** | **[全リリース履歴索引 (`v0.1.0`〜`v3.7.0`)](./docs/releases/INDEX.ja.md)** | **[カーネル＆アーキテクチャ逆引き地図](./docs/ARCHITECTURE_AND_KERNEL_MAP.md)**
 
 ---
 
-## 最新 Blackwell 実測ベンチマーク（`v3.6.0`, `sm_120a`）
+## 最新 Blackwell 実測ベンチマーク（`v3.7.0`, `sm_120a`）
 
-`compute-sanitizer --padding 65536`（`0 errors`）・`7,994` 本の Lean 4 定理（`124` モジュール・`0 sorry`・独自公理 `0`・モジュラリティ警告 `0`・Critical Domain 定数/関数/分岐/ループ全4軸 `100.0%` Lean ガード＆検証済 / マジック `0`・忠実度変異 `107/107` 撃墜）・**`0-ULP` 貪欲/Top-K 一致**（`Solo == MTP == DFlash2 == C=1..32 pc=6 == DMTP == --engram-ssd == JSON Grammar`）および同一日・同一実機 `Basalt v0.8.0 bb70ebecd4` 直接対決レシート（**`RTX PRO 5000 72 GB`**: `NVFP4` **`8/8`** 全勝・`INT8` **`7/8`** 勝・計 **`15/16`** 勝、**`RTX PRO 4500 32 GB`**: **`5/6`** 勝 [`v3.6.0` 対決](./docs/benchmarks/rival_basalt_080_qwen4_20261218.md)、`2026-12-18`）＋ 実機 `RTX 5070 Ti 16 GB`（`Official NVFP4`、`#1192` 実機 `C=4` 修正確認済；`FLIST 3.0 bpw` は [`2026-12-16` 計測](./docs/benchmarks/rival_basalt_080_qwen4_20261216.md)）で検証済みです。
+`compute-sanitizer --padding 65536`（`0 errors`）・`7,994` 本の Lean 4 定理（`124` モジュール・`0 sorry`・独自公理 `0`・モジュラリティ警告 `0`・Critical Domain 全4軸 `100.0%` 検証済 / マジック `0`・忠実度変異 `107/107` 撃墜）・**`0-ULP` 貪欲/Top-K 一致**（`Solo == MTP == DFlash2 == C=1..32 pc=6 == DMTP == --engram-ssd == JSON Grammar`）・**`v3.7.0` `Muse-Glimmer-1.5-30B-NVFP4` 3 エンジン直接対決 `17/17` 全勝**（公式 `muse-inference v0.1.0rc6`・`Basalt v0.10.0` 比、`RTX PRO 5000 72 GB` **`9/9`**・`RTX PRO 4500 32 GB` **`8/8`**、[`v3.7.0` レポート](./docs/releases/v3.7.0_report.ja.md)、`2026-12-19`）、および `Qwen4-35B-A3B` vs `Basalt v0.8.0 bb70ebecd4` 対決（`PRO 5000`: `NVFP4` **`8/8`**・`INT8` **`7/8`** 計 **`15/16`**、`PRO 4500`: **`5/6`** [`v3.6.0` 対決](./docs/benchmarks/rival_basalt_080_qwen4_20261218.md)）＋ 実機 `RTX 5070 Ti 16 GB`（[`2026-12-16`](./docs/benchmarks/rival_basalt_080_qwen4_20261216.md)）で検証済みです。
 *用語凡例：* **NVFP4**＝Blackwell 4-bit FP4 重み/KV · **DFlash2**＝5 層ブロック拡散投機ドラフター · **DMTP**＝`Qwen3.8` ブロック拡散ドラフター（追加頭 VRAM `0 B`） · **Engram SSD**＝`O_DIRECT`/`io_uring` NVMe 配置 · **0-ULP**＝単独デコードとのビット完全一致。
 
 ### 1. ワークステーション帯（`NVIDIA RTX PRO 5000 72 GB` / `32 GB` Blackwell）
 
 ![RTX PRO 5000 72GB v3.4.0 ベンチマークインフォグラフィック](./docs/benchmarks/rtx_pro5000_72gb_v340.ja.svg)
 
-| モデル ＆ プロファイル | VRAM 常駐量 | `16K` Prefill | Solo (`B=1`) | 投機 (`C=1`) | 最大並列 (`C=32`, `gen 256`) | 最大コンテキスト |
+| モデル ＆ プロファイル | VRAM 常駐量 | `16K` Prefill | Solo (`B=1`) | 投機 (`C=1`) | 最大並列 (`C=16〜32`) | 最大コンテキスト |
 | :--- | :--- | ---: | ---: | ---: | ---: | :--- |
-| **`Qwen4-35B-A3B NVFP4` ★** | **`20.1 GiB`** | **`29,802.2 tok/s`** (`NVFP4` `auto`, `27,720` `0-ULP`; `64K` `28,130`) | **`310.1 tok/s`** (`NVFP4` `prose`, `+12.4%`) | **`1,139.4 tok/s`** (`PRO 5000` `NVFP4`, `k=7`: `1,148.7` / **`882.3`** `PRO 4500`) | **`6,495 tok/s`** (`INT8` `pc=6` E2E **`6,342`** / **`6,281`** `NVFP4`, `0-ULP`) | **`1M`**（`28.6 GiB`）/ `#871` `O(1)` |
+| **`Qwen4-35B-A3B NVFP4` ★** | **`20.1 GiB`** | **`29,802.2 tok/s`** (`NVFP4` `auto`, `27,720` `0-ULP`; `64K` `28,130`) | **`310.1 tok/s`** (`NVFP4` `prose`, `+12.4%`) | **`1,139.4 tok/s`** (`PRO 5000` `NVFP4`, `k=7`: `1,148.7` / **`882.3`** `PRO 4500`) | **`6,495 tok/s`** (`C=32` `INT8` `pc=6` E2E **`6,342`** / **`6,281`** `NVFP4`, `0-ULP`) | **`1M`**（`28.6 GiB`）/ `#871` `O(1)` |
+| **`Muse-Glimmer-1.5-30B NVFP4` ★** | **`16.1 GiB`**（`128K` `21.2 GiB`） | **`9,743 tok/s`** (`PRO 5000` / **`7,197`** `PRO 4500`; `128K` `5,665` / `4,137`) | — *（DFlash-2 標準）* | **`329.1 tok/s`** (`PRO 5000` `42.5 ms` / **`239.6`** `PRO 4500` `58.0 ms`; `128K` `229.5`) | **`1,488.9 tok/s`** (`C=16` E2E **`1,310.0`** `PRO 5000` / **`1,132.7`** dec `997.5` E2E `PRO 4500`) | **`128K`**（`32 GB` `BasinKV` `2.1M`） |
 | **`Inkling-2-Mini NVFP4`** | **`18.4 GiB`** | **`15,881 tok/s`** | `194.2 tok/s` | `713 tok/s` (`DFlash2`) | — | `512K`（`BasinKV` / `#871` `64K +27.7%`） |
 | **`Qwen3.8-Flash-Next` (`3.5 bpw`)** | **`40.0 GiB`** | `8,080 tok/s` | `161.5 tok/s` | `432` (`MTP`) · **`336.0`** (`#845` `DMTP` JSON `+18.3%`) | — | `256K+`（`NVFP4` KV） |
 
-- **公平比較注記（`2026-12-18`・`Qwen4-35B-A3B NVFP4` vs `Basalt v0.8.0 bb70ebecd4`）**:
-  - **LeanSonic 優位項目（`RTX PRO 5000 72 GB` `NVFP4` `8/8`・`INT8` `7/8` 勝、`RTX PRO 4500 32 GB` `5/6` 勝）**: **Adaptive Q6 汎用化（`#1188`）＋ 高占有 `HC` `sm9k`（`b<=5`）＆ `.cs` ストリーミング `sm7k`（`b<=8`, `#1194`）** により `PRO 5000 NVFP4` で **`auto` 全 8/8 勝**（`struct` **`1,139.4`** [`+8.3%`]、`prose` **`453.6`** [`+0.8%`]、`conv` **`482.3`** [`+0.1%`]、`Solo` **`309.0〜310.1`** [`+12.1%〜+12.4%`]、`16K/64K` `auto` **`29,802` / `28,130`** [`+7.3%` / `+5.9%`]）、`INT8` で **`7/8` 勝**（`prose` **`492.1`** [`+14.2%`]、`struct` **`1,135.9`** [`+6.2%`]、`64K` **`27,021`** [`+10.1%`, `0-ULP` **`+2.4%`**]、`C=32` **`6,495` dec / `6,342` E2E**）、`PRO 4500` で `struct` **`882.3`**（`+6.6%`）・`prose` **`400.3`**（`+17.4%`）・Solo **`244.7`**（`+14.5%`）。
-  - **`Basalt v0.8.0` 優位項目**: `PRO 5000 INT8` `conv`（`511.9` vs `488.3`, `-4.6%`；窓時間自体は `5.02 ms/w` vs `5.23 ms/w` と LeanSonic 高速で、差は窓数 `105w` vs `94–101w`）、`PRO 4500 INT8` `conv`（`396.8` vs `389.8`, `-1.8%`）、既定 `0-ULP` `16K/64K NVFP4`（`27,766` vs `27,720` / `26,560` vs `26,096`）、および `16 GB` `Official NVFP4`（`#1191` で改善追跡中）。
-- **再現手順 ＆ 詳細レシート**: **[1 コマンド再現 (`tools/repro_headline.sh`)](./docs/benchmarks/README.md)** · [**`v3.6.0` 3-GPU 対決 vs `Basalt v0.8.0`**](./docs/benchmarks/rival_basalt_080_qwen4_20261218.md)（[日本語 SVG](./docs/benchmarks/rival_basalt_080_qwen4_20261218.ja.svg)）· [**`v3.5.0` 対決**](./docs/benchmarks/rival_basalt_080_qwen4_20261217_v350.md) · [**`v3.4.0` 対決**](./docs/benchmarks/rival_basalt_080_qwen4_20261217.md) · [**`v3.3.0` 両機対決**](./docs/benchmarks/rival_basalt_080_qwen4_20261216.md)。
+- **公平比較注記（`v3.7.0` `Muse-Glimmer-1.5` 3 社比較 ＆ `v3.6.0` `Qwen4` vs `Basalt`）**:
+  - **`v3.7.0` `Muse-Glimmer-1.5-30B-NVFP4`（`2026-12-19`・vs 公式 `v0.1.0rc6` & `Basalt v0.10.0`）**: 両機で **`17/17` 全勝**（`PRO 5000` `9/9`: `C=1` **`329.1 tok/s`** / **`42.5 ms`**、`16K/64K/128K` **`9,743/7,571/5,665`**、`C=1 128K` **`229.5`**、`C=4` **`536.4`**、`C=16` **`1,488.9`** dec / `1,310.0` E2E、`C=16 16K` 平均 TTFT **`14.57 s`**；`PRO 4500 32 GB` `8/8`: `C=1` **`239.6`** / **`58.0 ms`**、`16K/64K/128K` **`7,197/5,499/4,137`**、`C=4` **`405.9`**、`C=16` **`1,132.7`** dec / `997.5` E2E、`C=16 16K` 平均 TTFT **`19.66 s`** / `26.2 GiB`）。*（公式は長文 SSE 先頭配信を推論バースト後に遅延させるため TTFT 後の見かけ Decode は高くなるが、実測 Wall 時間は全条件で LeanSonic が最速。）*
+  - **`v3.6.0` `Qwen4-35B-A3B NVFP4`（`2026-12-18`・vs `Basalt v0.8.0`）— LeanSonic 優位（`PRO 5000` `NVFP4` `8/8`・`INT8` `7/8`、`PRO 4500` `5/6`）**: **Adaptive Q6（`#1188`）＋ `HC` `sm9k`/`sm7k` `.cs`（`#1194`）** で `PRO 5000 NVFP4` **`8/8`** 全勝（`struct` **`1,139.4`** [`+8.3%`]、`Solo` **`310.1`** [`+12.4%`]、`16K/64K` `auto` **`29,802/28,130`**）、`INT8` `7/8`（`prose` **`492.1`**、`C=32` **`6,495` dec / `6,342` E2E**）、`PRO 4500` `struct` **`882.3`**・`prose` **`400.3`**・Solo **`244.7`**。
+  - **`Basalt v0.8.0` 優位項目（`Qwen4`）**: `PRO 5000 INT8` `conv`（`511.9` vs `488.3`；窓時間は `5.02` vs `5.23 ms/w` と LeanSonic 高速で差は窓数）、`PRO 4500 INT8` `conv`（`396.8` vs `389.8`）、既定 `0-ULP` `16K/64K NVFP4`（`27,766` vs `27,720` / `26,560` vs `26,096`）、および `16 GB` `Official NVFP4`（`#1191` オプトイン統合キャッシュ）。
+- **再現手順 ＆ 詳細レシート**: **[1 コマンド再現 (`tools/repro_headline.sh`)](./docs/benchmarks/README.md)** · [**`v3.7.0` Muse-Glimmer 3 社対決**](./docs/releases/v3.7.0_report.ja.md)（[`PRO 5000` JSON](./docs/benchmarks/muse_glimmer_3way_v370_pro5000.json) / [`PRO 4500` JSON](./docs/benchmarks/muse_glimmer_3way_v370_pro4500.json)）· [**`v3.6.0` `Qwen4` 3-GPU 対決**](./docs/benchmarks/rival_basalt_080_qwen4_20261218.md)（[日本語 SVG](./docs/benchmarks/rival_basalt_080_qwen4_20261218.ja.svg)）· [**`v3.5.0`**](./docs/benchmarks/rival_basalt_080_qwen4_20261217_v350.md) · [**`v3.4.0`**](./docs/benchmarks/rival_basalt_080_qwen4_20261217.md) · [**`v3.3.0`**](./docs/benchmarks/rival_basalt_080_qwen4_20261216.md)。
 
 ### 2. 実機 16 GB コンシューマー帯（`NVIDIA GeForce RTX 5070 Ti 16 GB`, `v3.3.0`）
 
@@ -113,6 +115,8 @@ VRAM 容量別の推奨構成・テキスト専用軽量パック作成（`pytho
 | **Qwen4-35B-A3B-Dflash2** | https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2 | 5 層ブロック拡散ドラフター（`--drafter <dir>` ＋ `TAPS`/`CurveK` `--spec auto`、並列 `C=1..32`、`0-ULP`） | +0.8 GB |
 | **Qwen4-35B-A3B-FP8（公式）** | https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8 | 公式 OCP FP8 E4M3fn MoE + FP8 PLE Engram（`40/40` 常駐、72 GB で最大 `1M` FP16/NVFP4 KV） | 48 〜 96 GB |
 | **Qwen4-35B-A3B（BF16 元重み）** | https://huggingface.co/Qwen/Qwen4-35B-A3B | `leansonic quantize-flist` 入力用（`5.0 bpw` / `3.0 bpw`） | 16 GB+（FLIST 後） |
+| **Muse-Glimmer-1.5-30B-NVFP4** | https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4 | ネイティブ ModelOpt NVFP4 52 層（`3:1` SWA + Global NoPE、重み `16.14 GiB` / `128K` `21.2〜21.7 GiB`、`C=1..16`・`BasinKV` `2.1M` 文脈） | **24 〜 32 GB+** |
+| **Muse-Glimmer-1.5-30B-NVFP4-assistant** | https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant | 5 層 NVFP4 `DFlash-2` ドラフター（`block=16`、兄弟 `*-assistant` または `LEANSONIC_DFLASH2_DIR` を自動検出、`C=1..16` バッチ対応） | +約 2 GiB |
 | **Inkling-2-Mini（公式）** | https://huggingface.co/thinkingmachines/Inkling-2-Mini | NVFP4 + MXFP8 + BF16（`24 → 48` 回ループ層、`tiktoken/`・`mtp.safetensors` 同梱） | 24 〜 32 GB+ |
 | **Inkling-2-Mini DFlash 2** | https://huggingface.co/incoai/Inkling-2-Mini-DFlash2 | 5 層ブロック拡散ドラフター（`LEANSONIC_DFLASH2_DIR` / `--drafter`） | +1.0 GB |
 | **Inkling-2-Mini（BF16 元重み）** | https://huggingface.co/orcarouter/Inkling-2-Mini-abliterated | `leansonic quantize-flist` 入力用 → `13 GB` 16 GB ゼロスピル単一パック生成 | 16 GB+（FLIST 後） |
@@ -126,6 +130,7 @@ VRAM 容量別の推奨構成・テキスト専用軽量パック作成（`pytho
 
 ```bash
 # GPU / モデル別の推奨プリセットを生成 (16gb-qwen4 | 16gb-inkling | 32gb-inkling | 72gb-qwen38)
+# (注: Muse-Glimmer-1.5 は `--weights <dir>` と兄弟 `*-assistant` から自動検出するため専用プリセット不要)
 ./target/release/leansonic init-config --preset 16gb-qwen4 --output leansonic.json
 
 # config.json で起動（32/64 GB RAM では `--engram-ssd` 推奨）＆ SHA-256 レシート出力
@@ -155,7 +160,7 @@ VRAM 容量別の推奨構成・テキスト専用軽量パック作成（`pytho
                                        ▼
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ 第3層: ミニマム Rust ランタイム ＆ Blackwell PTX (`crates/`, `kernels/`)     │
-│  • 物理分離された 3 モデル実装 (`inkling2` / `qwen38` / `qwen4`、横断依存 0) │
+│  • 物理分離された 4 モデル実装 (`inkling2`/`qwen38`/`qwen4`/`muse_glimmer`)  │
 │  • W4A4/W8A8 Stream-K・NVFP4 QSA KV・Bevy Runahead・StateTier・Engram SSD    │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -177,7 +182,7 @@ VRAM 容量別の推奨構成・テキスト専用軽量パック作成（`pytho
 
 | リリース | 日時 (UTC) | ハイライト | レポート |
 | :--- | :---: | :--- | :---: |
-| **`v3.7.0`** | `2026-12-19` | **`Muse-Glimmer-1.5` Blackwell SOL 極限最適化 ＆ 多並列バッチ `DFlash-2` 刷新（`PRO 5000`・`PRO 4500` 両機で公式 `v0.1.0rc6`・`Basalt v0.10.0` に `17/17` 全勝）**: 単一呼出し融合 `QKVG 8704`（`926 GB/s`）・`Gate+Up 39936`（`1,115 GB/s`, Prefill `>1.0 PFLOPS`）`cuBLASLt` NVFP4＋Cold-DRAM 自動チューニング、完全バッチ `C=1..16` 5 層 `DFlash-2`＋適応 `verify_k` (`16/8/4`)、要素演算融合、`B=1` Global Split-KV (`4.94×`)、長文インターリーブスケジューラ、`-293 MiB` スクラッチ削減（`PRO 5000`: `C=1` `329.1 tok/s` / `42.5 ms`、`16K/64K/128K` `9,743/7,571/5,665`、`C=4` `536.4`、`C=16` `1,488.9`、`C=16 16K` 平均 TTFT `14.57 s`；`PRO 4500 32 GB`: `C=4` `405.9`、`C=16` `1,132.7`、`C=16 16K` `38.57 s` / `26.2 GiB`） | [JA](./docs/releases/v3.7.0_report.ja.md) / [EN](./docs/releases/v3.7.0_report.md) |
+| **`v3.7.0`** | `2026-12-19` | **`Muse-Glimmer-1.5` Blackwell SOL 極限最適化 ＆ 多並列バッチ `DFlash-2` 刷新（`PRO 5000`・`PRO 4500` 両機で公式 `v0.1.0rc6`・`Basalt v0.10.0` に `17/17` 全勝）**: 単一呼出し融合 `QKVG 9216`（`981 GB/s`）・`Gate+Up 39936`（`1,115 GB/s`, Prefill `>1.0 PFLOPS`）`cuBLASLt` NVFP4＋Cold-DRAM 自動チューニング、完全バッチ `C=1..16` 5 層 `DFlash-2`＋適応 `verify_k` (`16/8/4`)、要素演算融合、`B=1` Global Split-KV (`4.94×`)、長文インターリーブスケジューラ、`-293 MiB` スクラッチ削減（`PRO 5000`: `C=1` `329.1 tok/s` / `42.5 ms`、`16K/64K/128K` `9,743/7,571/5,665`、`C=4` `536.4`、`C=16` `1,488.9`、`C=16 16K` 平均 TTFT `14.57 s`；`PRO 4500 32 GB`: `C=4` `405.9`、`C=16` `1,132.7`、`C=16 16K` `38.57 s` / `26.2 GiB`） | [JA](./docs/releases/v3.7.0_report.ja.md) / [EN](./docs/releases/v3.7.0_report.md) |
 | **`v3.6.4`** | `2026-12-19` | **`Muse-Glimmer-1.5` 長文＆高並列強化（`#1249`: `4w2b` FA2・バッチ TC Split-KV `3.57×`・オプトイン `BasinKV` `32 GB` 上 `2.1M` 文脈・Llama-3 事前トークナイザ、`#1250`: `STACK:0` Warp 並列 `DF2` top16 `-37.5%`、`#1254`: NVFP4 `x1` 排除 `49/52` 勝）・`CuVerFlo` `nvcc` 後 FP 契約（`#1252`）・`Certunda` `ExactSuperAcc`（`#1253`）・Muse-Glimmer SSOT（`#1251`）・Lean 4 `122` モジュール（`7,782` 証明済）**: `PRO 4500 32 GB` `16K` `6,485` / `64K` `5,038` / `128K` `3,859` cold（`6,277`/`4,886`/`3,760` warm）、`C=16` HTTP `562.4 tok/s`（公式 `HTTP 429`）、`BasinKV C=16 128K` `657.8 tok/s` | [JA](./docs/releases/v3.6.4_report.ja.md) / [EN](./docs/releases/v3.6.4_report.md) |
 | **`v3.6.3`** | `2026-12-19` | **ネイティブ Blackwell `Muse-Glimmer-1.5-30B-NVFP4` + `DFlash-2` エンジン実装（`#1217`：クリーンルーム `sm_120a` `mxf4nvf4.m16n8k64` + `BK=64 ldmatrix.x4.trans` FA2 + 動的 `cuBLASLt` NVFP4 Prefill + 18-Split-KV 64K Decode + `C=1..16` CUDA Graph 連続バッチ & OpenAI `serve`/`-p`）**: `RTX PRO 4500 32 GB` で `muse-inference` に全項目完全勝利（短文 `3,511 tok/s` `1.98×`・`16K` `6,344` `+28.8%`・`64K` `4,877` `+18.9%`・`2K` 出力 `282.8` `+62.1%`・`64K` Decode `34.8 ms/cyc`・`C=16` `542.8 tok/s` `11.9×`）、Lean 4 `122` モジュール（`7,782` 証明済） | [JA](./docs/releases/v3.6.3_report.ja.md) / [EN](./docs/releases/v3.6.3_report.md) |
 | **`v3.6.2`** | `2026-12-19` | **16 GB 統合 40 層 clock-LFU NVFP4 キャッシュ（`#1191` ＋ `#1218` pre-warm `43,921→241` `-19.4%` / `16K` DF2 `+10.3%` ＋ `#1219` `reduce8_shared_lut` `C=4` `+3.18%`）・Cluster QSA Top-512（`#1209` `-88.6%` ＋ `#1221` 128K decode `+7.60%`）・Live `t=1..2` Tail-Only Prefill（`#1207` `-93%〜-96.7%`）・`Inkling-2` Lean 4 SSOT（`#1208`）・堅牢化＆Hot-Path（`#1210`/`#1220`/`#1222`〜`#1224`/`#1216`）・Lean 4 `120` モジュール（`7,642` 証明済）**: `13` PR、`0-ULP` | [JA](./docs/releases/v3.6.2_report.ja.md) / [EN](./docs/releases/v3.6.2_report.md) |

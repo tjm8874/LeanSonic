@@ -2,7 +2,7 @@
 
 [English](./MODEL_PREPARATION.md) | **[日本語ガイド](./MODEL_PREPARATION.ja.md)**
 
-This guide lists every official upstream model URL supported by **LeanSonic** (`v2.19.3`), how to choose the optimal pack for your GPU VRAM, and copy-paste commands from download through smoke testing.
+This guide lists every official upstream model URL supported by **LeanSonic** (`v3.7.0`), how to choose the optimal pack for your GPU VRAM, and copy-paste commands from download through smoke testing.
 
 ---
 
@@ -14,12 +14,14 @@ This guide lists every official upstream model URL supported by **LeanSonic** (`
 | **Qwen4-35B-A3B-NVFP4 (ModelOpt)** | https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4 | Native ModelOpt NVFP4 (`4`-bit E2M1 + `16`-group E4M3fn + `weight_scale_2`) + BF16 dense | ~42 GB | **Recommended for 24–32 GB GPUs** (`21.8 GiB` VRAM, `40/40` resident, zero self-quantization) |
 | **Qwen4-35B-A3B (Official BF16)** | https://huggingface.co/Qwen/Qwen4-35B-A3B | Full BF16 (33 shards, incl. 38.15 GiB Engram) | ~106 GB | Direct BF16 reference (`~64.6 GiB` VRAM) and source for `leansonic quantize-flist` (`5.0 bpw` for 32 GB, `3.0 bpw` for 16 GB Zero-Spill) |
 | **Qwen4-35B-A3B-Dflash2 Drafter** | https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2 | 5-layer Block-Diffusion BF16 (`model.safetensors`, `395M` params) | ~0.8 GB | Parallel 8-token block-diffusion drafter (`--drafter <dir> --spec auto`) with `0-ULP` `CurveK` dynamic control |
+| **Muse-Glimmer-1.5-30B-NVFP4 (Official)** | https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4 | Native ModelOpt NVFP4 52L (`3:1` SWA `W=2048` + Global NoPE, GQA 16:1, `CenteredRMSNorm`) | ~17 GB | **Recommended for 24–72 GB+ GPUs** (`16.14 GiB` weights / `21.2–21.7 GiB` @ `128K`, `C=1..16` continuous batching, opt-in `BasinKV` `2.1M` ctx on 32 GB) |
+| **Muse-Glimmer-1.5-30B-NVFP4-assistant** | https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant | 5-layer NVFP4 `DFlash-2` (`model.safetensors`, `block=16`, targets `[1,13,25,37,49]`) | ~2 GB | Auto-discovered from sibling `<weights_dir>-assistant` (or `LEANSONIC_DFLASH2_DIR`); batched `C=1..16` with adaptive `verify_k` (`16/8/4`) |
 | **Inkling-2-Mini (Official)** | https://huggingface.co/thinkingmachines/Inkling-2-Mini | NVFP4 + MXFP8 + BF16 (multimodal) | ~20 GB | Direct inference, text-only repacking (`tools/pack_inkling_text.py`), includes `tiktoken/` and `mtp.safetensors` (DSpark) |
 | **Inkling-2-Mini (Unquantized BF16)** | https://huggingface.co/orcarouter/Inkling-2-Mini-abliterated | Full BF16 | ~53.5 GB | Unquantized BF16 input source for `leansonic quantize-flist` (produces 13–15 GB FLIST `3.0–3.5 bpw` zero-spill packs) |
 | **Inkling-2-Mini DFlash 2 Drafter** | https://huggingface.co/incoai/Inkling-2-Mini-DFlash2 | 5-layer Block-Diffusion BF16 (`model.safetensors`) | ~1.0 GB | High-acceptance speculative drafter (`K = 7`) for Inkling-2-Mini via `LEANSONIC_DFLASH2_DIR` |
 | **Qwen3.8-Flash-Next (Official)** | https://huggingface.co/Qwen/Qwen3.8-Flash-Next | Full BF16 (131 shards, incl. 51B Engram + MTP) | ~360 GB | Official upstream weights & BF16 source for `leansonic quantize-flist --base` (`76–83 GiB` FLIST `3.0–3.5 bpw` pack) |
 
-> **Note:** Official `Inkling-2-Mini` bundles `mtp.safetensors` (~636 MB) for **DSpark**; `Qwen3.8-Flash-Next` bundles its 1-layer **MTP** drafter inside the main checkpoint; `Qwen4-35B-A3B` ships its tokenizer at `tokenizer-compat/tokenizer.json`, which LeanSonic auto-detects.
+> **Note:** Official `Inkling-2-Mini` bundles `mtp.safetensors` (~636 MB) for **DSpark**; `Qwen3.8-Flash-Next` bundles its 1-layer **MTP** drafter inside the main checkpoint; `Qwen4-35B-A3B` ships its tokenizer at `tokenizer-compat/tokenizer.json`, which LeanSonic auto-detects; `Muse-Glimmer-1.5-30B-NVFP4` ships `tokenizer.json` (Llama-3 pretokenizer auto-detected) and auto-discovers its `DFlash-2` drafter from the sibling `<weights_dir>-assistant` directory or `LEANSONIC_DFLASH2_DIR`.
 
 ---
 
@@ -28,8 +30,8 @@ This guide lists every official upstream model URL supported by **LeanSonic** (`
 | GPU VRAM Tier | Example Blackwell GPUs | Recommended Model & Pack | Resident VRAM / Host RAM |
 | :--- | :--- | :--- | :--- |
 | **16 GB** | RTX 5070 Ti, RTX 5060 Ti 16 GB, RTX 5080 | **Qwen4-35B-A3B-NVFP4 (Recommended, 3.75× faster than FLIST 3.0 bpw)** (`27/40` VRAM + `13/40` Bevy Spill + `--kv nvfp4 --engram-ssd`, `60.3 tok/s` `16K`, `219.5 tok/s` `C=8`)<br>**Inkling-2-Mini FLIST `3.0 / 3.5 bpw`** (`24/24` Zero-Spill) | `14.6 GiB` VRAM (+ `0.25 GiB` SSD cache; `512K×4=2M` on 32 GB RAM)<br>`11.3–14.0 GiB` VRAM |
-| **24 – 32 GB** | RTX 5090, RTX PRO 4500 32 GB | **Qwen4-35B-A3B FLIST `5.0 bpw`** (`40/40` Full VRAM, `256K` FP16 / `512K` INT8 KV)<br>**Inkling-2-Mini Official / FLIST-v2 `4.0 / 6.0 bpw`** | `23.95 GiB` VRAM @ 4K (+ `38.2 GiB` RAM)<br>`14.7–21.2 GiB` VRAM |
-| **48 – 72 GB+** | RTX PRO 5000 72 GB, RTX PRO 6000 96 GB | **Qwen4-35B-A3B-FP8 (Official FP8)** (`40/40` Full VRAM, **`1M` FP16 KV**, `150.7 tok/s` C=1 / `302.3 tok/s` C=4 / `2,136 tok/s` prefill)<br>**Qwen3.8-Flash-Next FLIST `3.5 bpw`** (`83 GiB` disk) or **Z24 Q4** | `34.86 GiB` VRAM @ 4K / `54.70 GiB` @ 1M FP16 KV (+ `~19.1 GiB` RAM)<br>`43–64 GiB` VRAM (+ Host RAM for Engram) |
+| **24 – 32 GB** | RTX 5090, RTX PRO 4500 32 GB | **Muse-Glimmer-1.5-30B-NVFP4 + 5L `DFlash-2`** (`239.6 tok/s` `C=1` / `58.0 ms` TTFT, `7,197 tok/s` `16K` prefill, `1,132.7 tok/s` `C=16`, `2.1M` ctx via `LEANSONIC_MG_BASIN_KV=1`)<br>**Qwen4-35B-A3B-NVFP4** (`40/40` VRAM, `1M` NVFP4 KV) / **FLIST `5.0 bpw`**<br>**Inkling-2-Mini Official / FLIST-v2 `4.0 / 6.0 bpw`** | `16.14 GiB` weights / `21.29 GiB` @ `128K` / `26.17 GiB` @ `C=16 16K`<br>`20.1–23.95 GiB` VRAM (+ Host RAM for Engram)<br>`14.7–21.2 GiB` VRAM |
+| **48 – 72 GB+** | RTX PRO 5000 72 GB, RTX PRO 6000 96 GB | **Muse-Glimmer-1.5-30B-NVFP4 + 5L `DFlash-2`** (`329.1 tok/s` `C=1` / `42.5 ms` TTFT, `9,743 tok/s` `16K` prefill, `1,488.9 tok/s` `C=16`, `14.57 s` Avg TTFT `C=16 16K`)<br>**Qwen4-35B-A3B-NVFP4 / FP8** (`40/40` Full VRAM, `1M` KV)<br>**Qwen3.8-Flash-Next FLIST `3.5 bpw`** (`83 GiB` disk) or **Z24 Q4** | `16.14 GiB` weights / `21.66 GiB` @ `128K`<br>`20.1–34.86 GiB` VRAM (`54.70 GiB` @ `1M` FP16 KV)<br>`43–64 GiB` VRAM (+ Host RAM for Engram) |
 
 ---
 
@@ -168,24 +170,64 @@ hf download Qwen/Qwen4-35B-A3B --local-dir ./weights/Qwen4-35B-A3B-BF16
 
 ---
 
+### B3. Muse-Glimmer-1.5-30B-NVFP4 (+ 5L `DFlash-2` Assistant)
+
+`meta-models/Muse-Glimmer-1.5-30B-NVFP4` is a 52-layer dense Blackwell-native NVFP4 model (`16.14 GiB` weights, `3:1` hybrid 39 SWA `W=2048` + 13 Global NoPE, GQA 16:1). LeanSonic auto-detects `Muse-Glimmer-1.5` from `config.json` (no dedicated `init-config --preset` is required; current `init-config` presets are `16gb-qwen4`, `16gb-inkling`, `32gb-inkling`, `72gb-qwen38`) and auto-discovers the 5-layer `DFlash-2` drafter from the sibling `<weights_dir>-assistant` directory (or `LEANSONIC_DFLASH2_DIR`).
+
+```bash
+# 1. Download model (~17 GB) and sibling 5L DFlash-2 assistant (~2 GB)
+#    Keep the `<name>-assistant` sibling naming for automatic DFlash-2 discovery:
+hf download meta-models/Muse-Glimmer-1.5-30B-NVFP4 \
+  --local-dir ./weights/Muse-Glimmer-1.5-30B-NVFP4
+hf download meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant \
+  --local-dir ./weights/Muse-Glimmer-1.5-30B-NVFP4-assistant
+
+# 2. Single-prompt inference (DFlash-2 auto-enabled; pass `--spec 0` to disable)
+./target/release/leansonic --weights ./weights/Muse-Glimmer-1.5-30B-NVFP4 \
+  -p "Implement an iterative quicksort in Rust." --max-tokens 256
+
+# 3. OpenAI-compatible HTTP + SSE server (batched C=1..16 DFlash-2; fits C=16 16K in 26.2 GiB on 32 GB GPUs)
+LEANSONIC_SEQS=16 LEANSONIC_CTX=16896 \
+  ./target/release/leansonic serve --weights ./weights/Muse-Glimmer-1.5-30B-NVFP4 \
+  --host 127.0.0.1 --port 8080
+
+# 4. Query the running server (model ID: `muse-glimmer-1.5-30b-nvfp4`)
+curl -N http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" \
+  -d '{"model":"muse-glimmer-1.5-30b-nvfp4","messages":[{"role":"user","content":"Hello Blackwell"}],"max_tokens":64,"stream":true}'
+
+# 5. Throughput benchmark (C=1 DFlash-2 with `--spec auto`, or multi-slot `LEANSONIC_MG_CONCURRENCY=16`)
+LEANSONIC_CTX=131584 ./target/release/leansonic bench \
+  --weights ./weights/Muse-Glimmer-1.5-30B-NVFP4 --tokens synth:16384 --spec auto --gen 128 --repeat 2
+
+# 6. Optional: Opt-in BasinKV for O(1) Global KV (`C=16 128K` = 2.1M aggregate ctx on 32 GB GPUs)
+LEANSONIC_MG_BASIN_KV=1 LEANSONIC_SEQS=16 LEANSONIC_CTX=131584 \
+  ./target/release/leansonic serve --weights ./weights/Muse-Glimmer-1.5-30B-NVFP4 --port 8080
+```
+
+*(If you store the assistant outside the sibling `<name>-assistant` path, set `LEANSONIC_DFLASH2_DIR=/path/to/assistant` containing `model.safetensors`. For `v3.7.0` 3-way rival receipts on `RTX PRO 5000` & `RTX PRO 4500`, see [`docs/releases/v3.7.0_report.md`](./releases/v3.7.0_report.md).)*
+
+---
+
 ### C. Speculative Decoding Setup (`DFlash 2` / `CurveK` / `DSpark` / `MTP`)
 
-1. **Qwen4-35B-A3B + `DFlash 2` + `CurveK` (5-layer Block-Diffusion, `K <= 7`, `0-ULP`)**:
+1. **Muse-Glimmer-1.5-30B-NVFP4 + 5L `DFlash-2` (`block=16`, Batched `C=1..16` with Adaptive `verify_k = 16/8/4`)**:
+   Place `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant` next to `--weights` as `<weights_dir>-assistant` (or set `LEANSONIC_DFLASH2_DIR`). `-p` and `serve` enable `DFlash-2` automatically unless `--spec 0` is passed; `bench` enables it with `--spec auto`.
+2. **Qwen4-35B-A3B + `DFlash 2` + `CurveK` (5-layer Block-Diffusion, `K <= 7`, `0-ULP`)**:
    ```bash
    hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ./weights/Qwen4-35B-A3B-Dflash2
    ./target/release/leansonic --weights ./weights/Qwen4-35B-A3B-FP8 \
      --drafter ./weights/Qwen4-35B-A3B-Dflash2 --spec auto \
      -p "Implement a generic B-tree map in Rust." --max-tokens 256
    ```
-2. **Inkling-2-Mini + `DFlash 2` (5-layer Block-Diffusion, `K = 7`)**:
+3. **Inkling-2-Mini + `DFlash 2` (5-layer Block-Diffusion, `K = 7`)**:
    ```bash
    hf download incoai/Inkling-2-Mini-DFlash2 --local-dir ./weights/Inkling-2-Mini-DFlash2
    LEANSONIC_DFLASH2_DIR=./weights/Inkling-2-Mini-DFlash2 \
      ./target/release/leansonic --weights ./weights/Inkling-2-Mini-flist-3.0bpw --spec 7 -p "Explain Blackwell Tensor Cores."
    ```
-2. **Inkling-2-Mini + `DSpark` (`mtp.safetensors`)**:
+4. **Inkling-2-Mini + `DSpark` (`mtp.safetensors`)**:
    Place `mtp.safetensors` inside the `--weights` directory and pass `--spec 7` (or `--spec auto`).
-3. **Qwen3.8-Flash-Next + Built-in `MTP` + `SuffixDrafter`**:
+5. **Qwen3.8-Flash-Next + Built-in `MTP` + `SuffixDrafter`**:
    Bundled automatically inside the checkpoint — pass `--spec auto` (adaptive) or `--spec 1`..`--spec 8`.
 
 ---
@@ -193,7 +235,11 @@ hf download Qwen/Qwen4-35B-A3B --local-dir ./weights/Qwen4-35B-A3B-BF16
 ### D. Smoke Test & Quality Verification
 
 ```bash
-# Quick single-prompt smoke test
+# Quick single-prompt smoke test (Muse-Glimmer-1.5 with auto-discovered DFlash-2)
+./target/release/leansonic --weights ./weights/Muse-Glimmer-1.5-30B-NVFP4 \
+  -p "What is the capital of Japan?" --max-tokens 64
+
+# Quick single-prompt smoke test (Inkling-2-Mini)
 ./target/release/leansonic --weights ./weights/Inkling-2-Mini-flist-3.0bpw \
   -p "What is the capital of Japan?" --max-tokens 64
 
@@ -209,7 +255,9 @@ hf download Qwen/Qwen4-35B-A3B --local-dir ./weights/Qwen4-35B-A3B-BF16
 
 ## 5. Troubleshooting
 
+- **`Muse-Glimmer-1.5` runs solo without `DFlash-2`**: Verify the assistant folder is named `<weights_dir>-assistant` (or set `LEANSONIC_DFLASH2_DIR`) and contains `model.safetensors`. Note that `Muse-Glimmer-1.5` uses sibling auto-discovery / `LEANSONIC_DFLASH2_DIR` rather than `--drafter`, and `bench` requires `--spec auto` to enable `DFlash-2`.
+- **`Muse-Glimmer-1.5` multi-slot `serve` concurrency or `32 GB` VRAM OOM**: `serve` defaults to `LEANSONIC_SEQS=1` (`LEANSONIC_CTX=16384`). Set `LEANSONIC_SEQS=16` (up to `16`) for continuous batching; on `32 GB` GPUs, `C=16` with `LEANSONIC_CTX=16896` fits in `26.2 GiB`, and for `C=16` at `64K–128K` enable opt-in `LEANSONIC_MG_BASIN_KV=1`.
 - **`quantize-flist` fails or produces poor SNR on Inkling-2-Mini**: Make sure `--input` points to an **unquantized BF16** directory (`~53.5 GB`), not the pre-quantized `~19 GB` NVFP4 shard.
-- **Missing tokenizer / `tiktoken` error**: Copy the `tiktoken/` folder (Inkling) or `tokenizer.json` / `tokenizer_config.json` (Qwen3.8) alongside `config.json` in your `--weights` directory.
-- **Speculative decoding silently disabled**: Verify `mtp.safetensors` is inside `--weights` (for DSpark) or `LEANSONIC_DFLASH2_DIR` points to a directory containing `model.safetensors` (for DFlash 2).
+- **Missing tokenizer / `tiktoken` error**: Copy the `tiktoken/` folder (Inkling) or `tokenizer.json` / `tokenizer_config.json` (Muse-Glimmer / Qwen3.8) alongside `config.json` in your `--weights` directory.
+- **Speculative decoding silently disabled**: Verify `mtp.safetensors` is inside `--weights` (for DSpark) or `LEANSONIC_DFLASH2_DIR` / sibling `*-assistant` points to a directory containing `model.safetensors` (for DFlash 2).
 - **Disk space / auth**: Keep at least `2×` output size free during repacking (`~20 GB` for Inkling text pack, `~80 GB` for Qwen3.8 FLIST). Run `hf auth login` if Hugging Face returns HTTP 401/403.
