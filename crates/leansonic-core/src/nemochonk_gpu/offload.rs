@@ -13,6 +13,7 @@
 
 use std::sync::Arc;
 
+use super::cpu_moe::{CpuColdExpertTask, NcCpuMoePool, NC_CPU_MOE_MAX_B, NC_CPU_MOE_MAX_EXPERTS};
 use crate::cuda_ffi::{
     check_cu, CUdeviceptr, CUevent, CUstream, CudaContextHandle, DeviceBuf, PinnedHostBuf,
 };
@@ -50,13 +51,15 @@ impl NcOffloadSchedule {
     }
 }
 
-/// Telemetry counters for Clock-LFU expert cache hit rate and PCIe H2D transfer volume.
+/// Telemetry counters for Clock-LFU expert cache hit rate, CPU cold-expert offload, and PCIe H2D volume.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NcOffloadTelemetry {
     pub cache_hits: u64,
     pub cache_misses: u64,
     pub h2d_bytes: u64,
     pub lookahead_layers: u64,
+    pub cpu_cold_experts: u64,
+    pub bg_promoted_experts: u64,
 }
 
 impl NcOffloadTelemetry {
@@ -70,8 +73,27 @@ impl NcOffloadTelemetry {
     }
 }
 
+/// Result of resolving one offloaded MoE layer for a `B = 1..4` wave.
+#[derive(Clone, Copy, Debug)]
+pub struct NcMoeResolvePlan {
+    /// Whether blocking `h2d_stream` DMA was enqueued (requires `wait_w1`/`wait_w2`).
+    pub had_blocking_dma: bool,
+    /// Exact number of unique GPU-resident experts (`0..=B*10`) packed in `rt.d_uniq_pack`.
+    pub gpu_uniq_cnt: usize,
+    /// Whether the CPU spin-pool is concurrently evaluating cold experts for this layer.
+    pub has_cpu_work: bool,
+    /// Zero-copy device pointer to `[B, 768]` F32 CPU accumulator (`0` if `!has_cpu_work`).
+    pub cpu_accum_dev_ptr: CUdeviceptr,
+}
+
+/// Number of per-layer ring slots for zero-copy `h_cpu_accum_ring` (28 main MoE + 1 MTP + headroom).
+pub const NC_CPU_ACCUM_RING_SLOTS: usize = 32;
+pub const NC_CPU_ACCUM_SLOT_FLOATS: usize = NC_CPU_MOE_MAX_B * NC_EXPERT_LATENT_SSOT; // 4 * 768 = 3072
+pub const NC_CPU_ACCUM_SLOT_BYTES: usize = NC_CPU_ACCUM_SLOT_FLOATS * 4; // 12,288 B
+
 /// Per-layer Clock-LFU VRAM expert cache + `PinnedHostBuf` backing store for all 512 experts.
 pub struct NcOffloadedExpertLayer {
+    ctx: Arc<CudaContextHandle>,
     pub cap_slots: usize,
     // Full 512-expert backing store in page-locked Host RAM (`~1.63 GiB/layer`)
     pub h_w1_data: PinnedHostBuf,
@@ -92,10 +114,23 @@ pub struct NcOffloadedExpertLayer {
     pub expert_in_slot: Vec<i16>,
     pub slot_last_tick: Vec<u64>,
     pub slot_hits: Vec<u16>,
+    /// Cold-miss hit counter per expert for W-TinyLFU zero-stall background promotion.
+    pub cold_hits: [u16; NC_NUM_EXPERTS_SSOT],
     pub tick: u64,
+    /// Per-layer background promotion completion event (recorded on `h2d_stream`).
+    pub ev_bg_ready: CUevent,
+    pub bg_promote_in_flight: bool,
 }
 
 unsafe impl Send for NcOffloadedExpertLayer {}
+
+impl Drop for NcOffloadedExpertLayer {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = (self.ctx.api.cuEventDestroy_v2)(self.ev_bg_ready);
+        }
+    }
+}
 
 /// Storage backend for one MoE layer's 512 Algebraic Half-Rate NVFP4 routed experts.
 #[allow(clippy::large_enum_variant)]
@@ -158,28 +193,46 @@ impl NcExpertStorage {
     }
 }
 
-/// Reusable CUDA events, pinned staging buffers, and CPU scratch for zero-allocation lookahead.
+/// Reusable CUDA events, pinned staging buffers, CPU cold-expert spin-pool, and zero-allocation
+/// lookahead/dedup buffers.
 pub struct NcOffloadRuntime {
     ctx: Arc<CudaContextHandle>,
     pub schedule: NcOffloadSchedule,
+    /// Stage 3D: evaluate cold missed experts (`<= cpu_max_misses`) on CPU SIMD spin-pool in parallel
+    /// with GPU Mixer + Shared + Resident MoE, eliminating blocking PCIe H2D stalls!
+    pub cpu_cold_moe: bool,
+    pub cpu_max_misses: usize,
+    pub bg_promote_max: usize,
+    pub cpu_pool: Option<NcCpuMoePool>,
     /// Pinned host buffer receiving async D2H `top_ids` (`[max_b, 10]` i32).
     pub h_top_ids: PinnedHostBuf,
-    /// Pinned host buffer staging remapped VRAM cache slot IDs (`[max_b, 10]` i32).
+    /// Pinned host buffer receiving async D2H `top_weights` (`[max_b, 10]` f32).
+    pub h_top_weights: PinnedHostBuf,
+    /// Pinned host buffer receiving async D2H `moe_gate_down` (`[4, 1280]` f32 = 20 KiB).
+    pub h_gate_down: PinnedHostBuf,
+    /// Pinned host buffer staging remapped VRAM cache slot IDs (`[max_b, 10]` i32; `-1` => CPU).
     pub h_slot_ids: PinnedHostBuf,
     /// Device buffer receiving remapped cache slot IDs (`[max_b, 10]` i32).
     pub d_slot_ids: DeviceBuf,
-    /// Event recorded on `compute_stream` once `top_ids` D2H completes.
+    /// Packed CPU-computed GPU dedup tables `[40 ids, 40 masks, 40 slots]` = 480 B (skips GPU dedup!).
+    pub h_uniq_pack: PinnedHostBuf,
+    pub d_uniq_pack: DeviceBuf,
+    /// 32-slot zero-copy `PinnedHostBuf` ring `[32, 4, 768]` F32 (384 KiB) for race-free GPU reduce!
+    pub h_cpu_accum_ring: PinnedHostBuf,
+    /// Event recorded on `compute_stream` once `top_ids` (+ `top_weights`/`gate_down`) D2H completes.
     pub ev_router_dtoh: CUevent,
     /// Event recorded on `h2d_stream` once all missing `w1` weights + `d_slot_ids` land in VRAM.
     pub ev_w1_ready: CUevent,
     /// Event recorded on `h2d_stream` once all missing `w2` weights land in VRAM.
     pub ev_w2_ready: CUevent,
-    /// Event recorded on `compute_stream` after previous MoE finishes reading cache slots.
+    /// Event recorded on `compute_stream` after resident MoE finishes reading cache slots.
     pub ev_prev_moe_done: CUevent,
-    // Zero-allocation scratch vectors for Clock-LFU planning
+    // Zero-allocation scratch vectors for Clock-LFU & Hybrid planning
     pub unique_req: Vec<usize>,
     pub to_dma: Vec<(usize, usize)>,
     pub remapped: Vec<i32>,
+    pub cpu_tasks: Vec<CpuColdExpertTask>,
+    pub bg_promote_queue: Vec<(usize, usize)>,
     pub telemetry: NcOffloadTelemetry,
 }
 
@@ -205,8 +258,37 @@ impl NcOffloadRuntime {
         let cap_ids = max_b.max(4) * NC_TOP_K_SSOT;
         let bytes = cap_ids * 4;
         let h_top_ids = PinnedHostBuf::alloc_uninit(ctx, bytes)?;
+        let h_top_weights = PinnedHostBuf::alloc_uninit(ctx, bytes)?;
+        let h_gate_down = PinnedHostBuf::alloc_uninit(ctx, NC_CPU_MOE_MAX_B * 1280 * 4)?;
         let h_slot_ids = PinnedHostBuf::alloc_uninit(ctx, bytes)?;
         let d_slot_ids = DeviceBuf::alloc_zeroed(ctx, bytes)?;
+        let uniq_pack_bytes = (NC_CPU_MOE_MAX_B * NC_TOP_K_SSOT) * 3 * 4; // 40 * 3 * 4 = 480 B
+        let h_uniq_pack = PinnedHostBuf::alloc_uninit(ctx, uniq_pack_bytes)?;
+        let d_uniq_pack = DeviceBuf::alloc_zeroed(ctx, uniq_pack_bytes)?;
+        let h_cpu_accum_ring =
+            PinnedHostBuf::alloc_uninit(ctx, NC_CPU_ACCUM_RING_SLOTS * NC_CPU_ACCUM_SLOT_BYTES)?;
+
+        let cpu_cold_moe = match std::env::var("LEANSONIC_NC_CPU_COLD_MOE").as_deref() {
+            Ok("0") | Ok("false") | Ok("off") => false,
+            Ok("1") | Ok("true") | Ok("on") => true,
+            _ => cfg!(target_arch = "x86_64"),
+        };
+        let cpu_max_misses = std::env::var("LEANSONIC_NC_CPU_MAX_MISSES")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(8)
+            .clamp(1, NC_CPU_MOE_MAX_EXPERTS);
+        let bg_promote_max = std::env::var("LEANSONIC_NC_BG_PROMOTE_MAX")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(2)
+            .clamp(0, 4);
+        let cpu_pool = if cpu_cold_moe {
+            Some(NcCpuMoePool::new(None))
+        } else {
+            None
+        };
+
         let mut ev_router_dtoh: CUevent = core::ptr::null_mut();
         let mut ev_w1_ready: CUevent = core::ptr::null_mut();
         let mut ev_w2_ready: CUevent = core::ptr::null_mut();
@@ -233,9 +315,18 @@ impl NcOffloadRuntime {
         Ok(Self {
             ctx: Arc::clone(ctx),
             schedule,
+            cpu_cold_moe,
+            cpu_max_misses,
+            bg_promote_max,
+            cpu_pool,
             h_top_ids,
+            h_top_weights,
+            h_gate_down,
             h_slot_ids,
             d_slot_ids,
+            h_uniq_pack,
+            d_uniq_pack,
+            h_cpu_accum_ring,
             ev_router_dtoh,
             ev_w1_ready,
             ev_w2_ready,
@@ -243,18 +334,38 @@ impl NcOffloadRuntime {
             unique_req: Vec::with_capacity(cap_ids),
             to_dma: Vec::with_capacity(cap_ids),
             remapped: Vec::with_capacity(cap_ids),
+            cpu_tasks: Vec::with_capacity(NC_CPU_MOE_MAX_EXPERTS),
+            bg_promote_queue: Vec::with_capacity(4),
             telemetry: NcOffloadTelemetry::default(),
         })
+    }
+
+    #[inline]
+    pub fn d_uniq_ids_ptr(&self) -> CUdeviceptr {
+        self.d_uniq_pack.ptr
+    }
+
+    #[inline]
+    pub fn d_uniq_mask_ptr(&self) -> CUdeviceptr {
+        self.d_uniq_pack.ptr + (NC_CPU_MOE_MAX_B * NC_TOP_K_SSOT * 4) as u64
+    }
+
+    #[inline]
+    pub fn d_uniq_slots_ptr(&self) -> CUdeviceptr {
+        self.d_uniq_pack.ptr + (NC_CPU_MOE_MAX_B * NC_TOP_K_SSOT * 8) as u64
     }
 
     pub fn reset_telemetry(&mut self) {
         self.telemetry = NcOffloadTelemetry::default();
     }
 
-    /// Enqueues async D2H of `[b, 10]` routed expert IDs on `compute_stream` and records `ev_router_dtoh`.
-    pub(crate) unsafe fn enqueue_router_dtoh_async(
+    /// Enqueues async D2H of `[b, 10]` routed expert IDs (plus `top_weights` and `moe_gate_down`
+    /// when Stage 3D Hybrid CPU cold-expert execution is active for `b <= 4`) and records `ev_router_dtoh`.
+    pub(crate) unsafe fn enqueue_router_dtoh_hybrid_async(
         &self,
         d_top_ids: CUdeviceptr,
+        d_top_weights: CUdeviceptr,
+        d_gate_down: CUdeviceptr,
         b: usize,
         compute_stream: CUstream,
     ) -> Result<(), String> {
@@ -268,26 +379,511 @@ impl NcOffloadRuntime {
             ),
             "cuMemcpyDtoHAsync_v2(nc_top_ids)",
         )?;
+        if self.cpu_cold_moe && b <= NC_CPU_MOE_MAX_B && d_top_weights != 0 && d_gate_down != 0 {
+            check_cu(
+                (self.ctx.api.cuMemcpyDtoHAsync_v2)(
+                    self.h_top_weights.host_ptr.cast(),
+                    d_top_weights,
+                    n_bytes,
+                    compute_stream,
+                ),
+                "cuMemcpyDtoHAsync_v2(nc_top_weights)",
+            )?;
+            check_cu(
+                (self.ctx.api.cuMemcpyDtoHAsync_v2)(
+                    self.h_gate_down.host_ptr.cast(),
+                    d_gate_down,
+                    b * 1280 * 4,
+                    compute_stream,
+                ),
+                "cuMemcpyDtoHAsync_v2(nc_gate_down)",
+            )?;
+        }
         check_cu(
             (self.ctx.api.cuEventRecord)(self.ev_router_dtoh, compute_stream),
             "cuEventRecord(ev_router_dtoh)",
         )
     }
 
+    /// Enqueues async D2H of `[b, 10]` routed expert IDs on `compute_stream` and records `ev_router_dtoh`.
+    pub(crate) unsafe fn enqueue_router_dtoh_async(
+        &self,
+        d_top_ids: CUdeviceptr,
+        b: usize,
+        compute_stream: CUstream,
+    ) -> Result<(), String> {
+        self.enqueue_router_dtoh_hybrid_async(d_top_ids, 0, 0, b, compute_stream)
+    }
+
+    /// Stage 3D Hybrid Resolver for `b <= 4`:
+    /// 1. Ensures any prior background promotion on `layer` has landed (already finished ~5ms ago -> 0 µs).
+    /// 2. Syncs `ev_router_dtoh` (already finished while GPU ran Mixer).
+    /// 3. Partitions `[b, 10]` requests into VRAM-resident hits (deduped on CPU into `h_uniq_pack` ->
+    ///    skips `nc_moe_group_dedup_b`!) and cold misses.
+    /// 4. If `misses <= cpu_max_misses` and `cpu_cold_moe` is active:
+    ///    - Submits cold misses asynchronously to `cpu_pool` (~1 µs return, overlaps GPU Shared+Resident MoE!),
+    ///    - Queues W-TinyLFU zero-stall background promotions into `bg_promote_queue`,
+    ///    - Uploads `h_slot_ids` + `h_uniq_pack` directly on `compute_stream` (ZERO H2D stall!).
+    /// 5. Otherwise falls back to blocking Clock-LFU split W1/W2 H2D DMA + CPU dedup table upload.
+    pub(crate) unsafe fn resolve_hybrid_or_h2d(
+        &mut self,
+        layer: &mut NcOffloadedExpertLayer,
+        b: usize,
+        ring_slot: usize,
+        compute_stream: CUstream,
+    ) -> Result<NcMoeResolvePlan, String> {
+        // Wait for any previous step's background promotion on this layer (0 µs — finished ms ago!).
+        if layer.bg_promote_in_flight {
+            check_cu(
+                (self.ctx.api.cuStreamWaitEvent)(compute_stream, layer.ev_bg_ready, 0),
+                "cuStreamWaitEvent(ev_bg_ready)",
+            )?;
+            layer.bg_promote_in_flight = false;
+        }
+        check_cu(
+            (self.ctx.api.cuEventSynchronize)(self.ev_router_dtoh),
+            "cuEventSynchronize(ev_router_dtoh)",
+        )?;
+        let n_ids = b * NC_TOP_K_SSOT;
+        let req_ids = core::slice::from_raw_parts(self.h_top_ids.host_ptr.cast::<i32>(), n_ids);
+
+        // Count unique cold misses before mutating Clock-LFU state.
+        let mut unique_misses = 0usize;
+        let mut seen_miss = [false; NC_NUM_EXPERTS_SSOT];
+        for &e in req_ids {
+            if e < 0 || (e as usize) >= NC_NUM_EXPERTS_SSOT {
+                return Err(format!("NemoChonk offload invalid expert id {e}"));
+            }
+            let eu = e as usize;
+            if layer.slot_of_expert[eu] < 0 && !seen_miss[eu] {
+                seen_miss[eu] = true;
+                unique_misses += 1;
+            }
+        }
+
+        self.bg_promote_queue.clear();
+        if self.cpu_cold_moe && b <= NC_CPU_MOE_MAX_B && unique_misses <= self.cpu_max_misses {
+            // Hybrid path: keep VRAM hits on GPU, evaluate `0..=cpu_max_misses` cold misses on CPU!
+            layer.tick = layer.tick.wrapping_add(1);
+            let cur_tick = layer.tick;
+            if cur_tick.is_multiple_of(NC_OFFLOAD_HIT_DECAY_PERIOD_SSOT) {
+                for h in &mut layer.slot_hits {
+                    *h >>= 1;
+                }
+                for ch in &mut layer.cold_hits {
+                    *ch >>= 1;
+                }
+            }
+
+            let top_w =
+                core::slice::from_raw_parts(self.h_top_weights.host_ptr.cast::<f32>(), n_ids);
+            let mut pinned_slots = [false; NC_NUM_EXPERTS_SSOT];
+            let mut hit_seen = [false; NC_NUM_EXPERTS_SSOT];
+            let mut hits = 0usize;
+
+            // Build CPU-side GPU dedup table AND CPU cold-expert task table in one pass!
+            let mut u_ids = [-1i32; NC_CPU_MOE_MAX_B * NC_TOP_K_SSOT];
+            let mut u_mask = [0u32; NC_CPU_MOE_MAX_B * NC_TOP_K_SSOT];
+            let mut u_slots = [0u32; NC_CPU_MOE_MAX_B * NC_TOP_K_SSOT];
+            let mut u_cnt = 0usize;
+
+            self.remapped.clear();
+            self.cpu_tasks.clear();
+            for i in 0..n_ids {
+                let eu = req_ids[i] as usize;
+                let bi = i / NC_TOP_K_SSOT;
+                let si = i - bi * NC_TOP_K_SSOT;
+                let sl = layer.slot_of_expert[eu];
+                if sl >= 0 {
+                    let su = sl as usize;
+                    pinned_slots[su] = true;
+                    if !hit_seen[eu] {
+                        hit_seen[eu] = true;
+                        layer.slot_last_tick[su] = cur_tick;
+                        layer.slot_hits[su] = layer.slot_hits[su]
+                            .saturating_add(1)
+                            .min(NC_OFFLOAD_MAX_HITS_SSOT);
+                        hits += 1;
+                    }
+                    self.remapped.push(i32::from(sl));
+                    // Insert into GPU dedup table keyed by VRAM slot `sl`
+                    let mut found = None;
+                    for (u, &uid) in u_ids[..u_cnt].iter().enumerate() {
+                        if uid == i32::from(sl) {
+                            found = Some(u);
+                            break;
+                        }
+                    }
+                    let u = match found {
+                        Some(idx) => idx,
+                        None => {
+                            let idx = u_cnt;
+                            u_cnt += 1;
+                            u_ids[idx] = i32::from(sl);
+                            idx
+                        }
+                    };
+                    u_mask[u] |= 1u32 << bi;
+                    u_slots[u] |= (si as u32) << (bi * 8);
+                } else {
+                    // Cold miss -> mark slot `-1` for GPU skip, group into deduplicated CPU task!
+                    self.remapped.push(-1);
+                    let mut found = None;
+                    for (ci, ct) in self.cpu_tasks.iter().enumerate() {
+                        if ct.expert_id == eu {
+                            found = Some(ci);
+                            break;
+                        }
+                    }
+                    let ci = match found {
+                        Some(idx) => idx,
+                        None => {
+                            let idx = self.cpu_tasks.len();
+                            self.cpu_tasks.push(CpuColdExpertTask {
+                                expert_id: eu,
+                                k_act: 0,
+                                active_b: [0; NC_CPU_MOE_MAX_B],
+                                active_w: [0.0; NC_CPU_MOE_MAX_B],
+                            });
+                            layer.cold_hits[eu] = layer.cold_hits[eu]
+                                .saturating_add(1)
+                                .min(NC_OFFLOAD_MAX_HITS_SSOT);
+                            idx
+                        }
+                    };
+                    let ct = &mut self.cpu_tasks[ci];
+                    let k = ct.k_act;
+                    if k < NC_CPU_MOE_MAX_B {
+                        ct.active_b[k] = bi;
+                        ct.active_w[k] = top_w[i];
+                        ct.k_act = k + 1;
+                    }
+                }
+            }
+
+            self.telemetry.cache_hits += hits as u64;
+            self.telemetry.cache_misses += self.cpu_tasks.len() as u64;
+            self.telemetry.cpu_cold_experts += self.cpu_tasks.len() as u64;
+            if self.schedule == NcOffloadSchedule::ExactRouterLookahead {
+                self.telemetry.lookahead_layers += 1;
+            }
+
+            // Launch CPU cold-expert computation IMMEDIATELY (async on worker pool -> overlaps GPU!).
+            let has_cpu_work = !self.cpu_tasks.is_empty();
+            let ring_idx = ring_slot % NC_CPU_ACCUM_RING_SLOTS;
+            let ring_byte_off = ring_idx * NC_CPU_ACCUM_SLOT_BYTES;
+            let cpu_accum_dev_ptr = if has_cpu_work {
+                let gd_slice =
+                    core::slice::from_raw_parts(self.h_gate_down.host_ptr.cast::<f32>(), b * 1280);
+                let out_host_ptr = self
+                    .h_cpu_accum_ring
+                    .host_ptr
+                    .add(ring_byte_off)
+                    .cast::<f32>();
+                if let Some(ref mut pool) = self.cpu_pool {
+                    pool.submit_async(
+                        layer.h_w1_data.host_ptr,
+                        layer.h_w1_scale.host_ptr,
+                        layer.h_w1_scale2.host_ptr.cast(),
+                        layer.h_w2_data.host_ptr,
+                        layer.h_w2_scale.host_ptr,
+                        layer.h_w2_scale2.host_ptr.cast(),
+                        gd_slice,
+                        &self.cpu_tasks,
+                        b,
+                        out_host_ptr,
+                    );
+                }
+
+                // Plan up to `bg_promote_max` W-TinyLFU zero-stall background promotions!
+                // Never evict any slot pinned by the current wave, and only evict victims with
+                // `slot_hits <= cold_hits[eu]` (or empty/untouched slots with `slot_hits == 0`).
+                if self.bg_promote_max > 0 {
+                    for ct in &self.cpu_tasks {
+                        if self.bg_promote_queue.len() >= self.bg_promote_max {
+                            break;
+                        }
+                        let eu = ct.expert_id;
+                        let ch = layer.cold_hits[eu];
+                        let mut best_sl = None;
+                        let mut best_score = u64::MAX;
+                        for (sl_idx, &is_pinned) in
+                            pinned_slots.iter().enumerate().take(layer.cap_slots)
+                        {
+                            if is_pinned {
+                                continue;
+                            }
+                            let occ = layer.expert_in_slot[sl_idx];
+                            if occ < 0 {
+                                best_sl = Some(sl_idx);
+                                break;
+                            }
+                            let vh = layer.slot_hits[sl_idx];
+                            if vh == 0 || ch >= vh.max(2) {
+                                let sc = nc_offload_lfu_score_1270_ir(
+                                    layer.slot_last_tick[sl_idx],
+                                    vh as u64,
+                                );
+                                if sc < best_score {
+                                    best_score = sc;
+                                    best_sl = Some(sl_idx);
+                                }
+                            }
+                        }
+                        if let Some(sl_idx) = best_sl {
+                            pinned_slots[sl_idx] = true; // don't double-assign in same wave
+                            let old = layer.expert_in_slot[sl_idx];
+                            if old >= 0 {
+                                layer.slot_of_expert[old as usize] = -1;
+                            }
+                            layer.expert_in_slot[sl_idx] = eu as i16;
+                            layer.slot_of_expert[eu] = sl_idx as i16;
+                            layer.slot_last_tick[sl_idx] = cur_tick;
+                            layer.slot_hits[sl_idx] = ch.max(1);
+                            self.bg_promote_queue.push((eu, sl_idx));
+                        }
+                    }
+                }
+                self.h_cpu_accum_ring.dev_ptr + ring_byte_off as u64
+            } else {
+                0
+            };
+
+            // Upload `h_slot_ids` + `h_uniq_pack` directly on `compute_stream` (0 H2D stalls!).
+            let slot_bytes = n_ids * 4;
+            core::ptr::copy_nonoverlapping(
+                self.remapped.as_ptr().cast::<u8>(),
+                self.h_slot_ids.host_ptr,
+                slot_bytes,
+            );
+            check_cu(
+                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                    self.d_slot_ids.ptr,
+                    self.h_slot_ids.host_ptr.cast(),
+                    slot_bytes,
+                    compute_stream,
+                ),
+                "HtoDAsync(nc_slot_ids_hybrid)",
+            )?;
+
+            let pack_ptr = self.h_uniq_pack.host_ptr.cast::<u32>();
+            let stride_u32 = NC_CPU_MOE_MAX_B * NC_TOP_K_SSOT; // 40
+            core::ptr::copy_nonoverlapping(u_ids.as_ptr().cast::<u32>(), pack_ptr, stride_u32);
+            core::ptr::copy_nonoverlapping(u_mask.as_ptr(), pack_ptr.add(stride_u32), stride_u32);
+            core::ptr::copy_nonoverlapping(
+                u_slots.as_ptr(),
+                pack_ptr.add(2 * stride_u32),
+                stride_u32,
+            );
+            check_cu(
+                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                    self.d_uniq_pack.ptr,
+                    self.h_uniq_pack.host_ptr.cast(),
+                    stride_u32 * 3 * 4,
+                    compute_stream,
+                ),
+                "HtoDAsync(nc_uniq_pack_hybrid)",
+            )?;
+
+            return Ok(NcMoeResolvePlan {
+                had_blocking_dma: false,
+                gpu_uniq_cnt: u_cnt,
+                has_cpu_work,
+                cpu_accum_dev_ptr,
+            });
+        }
+
+        // Fallback: standard Clock-LFU blocking H2D DMA + CPU-computed dedup table for `b <= 4`!
+        let had_dma = self.resolve_and_enqueue_h2d_post_sync(layer, b, compute_stream)?;
+        let gpu_uniq_cnt = if b <= NC_CPU_MOE_MAX_B {
+            let mut u_ids = [-1i32; NC_CPU_MOE_MAX_B * NC_TOP_K_SSOT];
+            let mut u_mask = [0u32; NC_CPU_MOE_MAX_B * NC_TOP_K_SSOT];
+            let mut u_slots = [0u32; NC_CPU_MOE_MAX_B * NC_TOP_K_SSOT];
+            let mut u_cnt = 0usize;
+            for (i, &sl) in self.remapped.iter().enumerate() {
+                if sl < 0 {
+                    continue;
+                }
+                let bi = i / NC_TOP_K_SSOT;
+                let si = i - bi * NC_TOP_K_SSOT;
+                let mut found = None;
+                for (u, &uid) in u_ids[..u_cnt].iter().enumerate() {
+                    if uid == sl {
+                        found = Some(u);
+                        break;
+                    }
+                }
+                let u = match found {
+                    Some(idx) => idx,
+                    None => {
+                        let idx = u_cnt;
+                        u_cnt += 1;
+                        u_ids[idx] = sl;
+                        idx
+                    }
+                };
+                u_mask[u] |= 1u32 << bi;
+                u_slots[u] |= (si as u32) << (bi * 8);
+            }
+            let pack_ptr = self.h_uniq_pack.host_ptr.cast::<u32>();
+            let stride_u32 = NC_CPU_MOE_MAX_B * NC_TOP_K_SSOT;
+            core::ptr::copy_nonoverlapping(u_ids.as_ptr().cast::<u32>(), pack_ptr, stride_u32);
+            core::ptr::copy_nonoverlapping(u_mask.as_ptr(), pack_ptr.add(stride_u32), stride_u32);
+            core::ptr::copy_nonoverlapping(
+                u_slots.as_ptr(),
+                pack_ptr.add(2 * stride_u32),
+                stride_u32,
+            );
+            check_cu(
+                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                    self.d_uniq_pack.ptr,
+                    self.h_uniq_pack.host_ptr.cast(),
+                    stride_u32 * 3 * 4,
+                    compute_stream,
+                ),
+                "HtoDAsync(nc_uniq_pack_h2d)",
+            )?;
+            u_cnt
+        } else {
+            n_ids
+        };
+        Ok(NcMoeResolvePlan {
+            had_blocking_dma: had_dma,
+            gpu_uniq_cnt,
+            has_cpu_work: false,
+            cpu_accum_dev_ptr: 0,
+        })
+    }
+
+    /// Joins in-flight CPU cold-expert work (main thread helps finish remaining slice).
+    pub(crate) fn join_cpu_cold_moe(&mut self) {
+        if let Some(ref mut pool) = self.cpu_pool {
+            pool.join_and_help();
+        }
+    }
+
+    /// Enqueues planned zero-stall background promotions on `h2d_stream` AFTER `compute_stream`
+    /// finishes reading `layer`'s cache slots (NEVER blocks `compute_stream`!).
+    pub(crate) unsafe fn enqueue_bg_promote_after_moe(
+        &mut self,
+        layer: &mut NcOffloadedExpertLayer,
+        compute_stream: CUstream,
+    ) -> Result<(), String> {
+        if self.bg_promote_queue.is_empty() {
+            return Ok(());
+        }
+        let h2d = self.ctx.h2d_stream;
+        check_cu(
+            (self.ctx.api.cuEventRecord)(self.ev_prev_moe_done, compute_stream),
+            "cuEventRecord(ev_prev_moe_done)",
+        )?;
+        check_cu(
+            (self.ctx.api.cuStreamWaitEvent)(h2d, self.ev_prev_moe_done, 0),
+            "cuStreamWaitEvent(h2d->prev_moe)",
+        )?;
+        for &(eu, sl) in &self.bg_promote_queue {
+            check_cu(
+                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                    layer.d_w1_data.ptr + (sl * NC_W1_DATA_STRIDE) as u64,
+                    layer.h_w1_data.host_ptr.add(eu * NC_W1_DATA_STRIDE).cast(),
+                    NC_W1_DATA_STRIDE,
+                    h2d,
+                ),
+                "HtoDAsync(bg_w1_data)",
+            )?;
+            check_cu(
+                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                    layer.d_w1_scale.ptr + (sl * NC_W1_SCALE_STRIDE) as u64,
+                    layer
+                        .h_w1_scale
+                        .host_ptr
+                        .add(eu * NC_W1_SCALE_STRIDE)
+                        .cast(),
+                    NC_W1_SCALE_STRIDE,
+                    h2d,
+                ),
+                "HtoDAsync(bg_w1_scale)",
+            )?;
+            check_cu(
+                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                    layer.d_w1_scale2.ptr + (sl * 4) as u64,
+                    layer.h_w1_scale2.host_ptr.add(eu * 4).cast(),
+                    4,
+                    h2d,
+                ),
+                "HtoDAsync(bg_w1_scale2)",
+            )?;
+            check_cu(
+                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                    layer.d_w2_data.ptr + (sl * NC_W2_DATA_STRIDE) as u64,
+                    layer.h_w2_data.host_ptr.add(eu * NC_W2_DATA_STRIDE).cast(),
+                    NC_W2_DATA_STRIDE,
+                    h2d,
+                ),
+                "HtoDAsync(bg_w2_data)",
+            )?;
+            check_cu(
+                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                    layer.d_w2_scale.ptr + (sl * NC_W2_SCALE_STRIDE) as u64,
+                    layer
+                        .h_w2_scale
+                        .host_ptr
+                        .add(eu * NC_W2_SCALE_STRIDE)
+                        .cast(),
+                    NC_W2_SCALE_STRIDE,
+                    h2d,
+                ),
+                "HtoDAsync(bg_w2_scale)",
+            )?;
+            check_cu(
+                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                    layer.d_w2_scale2.ptr + (sl * 4) as u64,
+                    layer.h_w2_scale2.host_ptr.add(eu * 4).cast(),
+                    4,
+                    h2d,
+                ),
+                "HtoDAsync(bg_w2_scale2)",
+            )?;
+        }
+        check_cu(
+            (self.ctx.api.cuEventRecord)(layer.ev_bg_ready, h2d),
+            "cuEventRecord(ev_bg_ready)",
+        )?;
+        layer.bg_promote_in_flight = true;
+        self.telemetry.bg_promoted_experts += self.bg_promote_queue.len() as u64;
+        self.telemetry.h2d_bytes += (self.bg_promote_queue.len() as u64) * (NC_EXPERT_BYTES as u64);
+        self.bg_promote_queue.clear();
+        Ok(())
+    }
+
     /// Waits for `ev_router_dtoh`, plans Clock-LFU cache slots, and launches split `w1` -> `w2`
     /// async H2D transfers on `ctx.h2d_stream` (recording `ev_w1_ready` and `ev_w2_ready`).
-    /// Returns `true` if any H2D DMA was enqueued on `h2d_stream` (`false` => 100% cache hit fast
-    /// path: `d_slot_ids` copied directly on `compute_stream` with zero cross-stream events!).
     pub(crate) unsafe fn resolve_and_enqueue_h2d(
         &mut self,
         layer: &mut NcOffloadedExpertLayer,
         b: usize,
         compute_stream: CUstream,
     ) -> Result<bool, String> {
+        if layer.bg_promote_in_flight {
+            check_cu(
+                (self.ctx.api.cuStreamWaitEvent)(compute_stream, layer.ev_bg_ready, 0),
+                "cuStreamWaitEvent(ev_bg_ready)",
+            )?;
+            layer.bg_promote_in_flight = false;
+        }
         check_cu(
             (self.ctx.api.cuEventSynchronize)(self.ev_router_dtoh),
             "cuEventSynchronize(ev_router_dtoh)",
         )?;
+        self.resolve_and_enqueue_h2d_post_sync(layer, b, compute_stream)
+    }
+
+    unsafe fn resolve_and_enqueue_h2d_post_sync(
+        &mut self,
+        layer: &mut NcOffloadedExpertLayer,
+        b: usize,
+        compute_stream: CUstream,
+    ) -> Result<bool, String> {
         let n_ids = b * NC_TOP_K_SSOT;
         let req_ids = core::slice::from_raw_parts(self.h_top_ids.host_ptr.cast::<i32>(), n_ids);
         let (hits, misses) = layer.plan_slots(
@@ -610,7 +1206,15 @@ impl NcOffloadedExpertLayer {
         let d_w2_scale2 = DeviceBuf::from_host_bytes(ctx, s2_w2_bytes)?;
 
         let planner = ClockLfuPlanner::new(cap, cap);
+        let mut ev_bg_ready: CUevent = core::ptr::null_mut();
+        unsafe {
+            check_cu(
+                (ctx.api.cuEventCreate)(&mut ev_bg_ready, 0x2),
+                "cuEventCreate(ev_bg_ready)",
+            )?;
+        }
         Ok(Self {
+            ctx: Arc::clone(ctx),
             cap_slots: cap,
             h_w1_data,
             h_w1_scale,
@@ -628,7 +1232,10 @@ impl NcOffloadedExpertLayer {
             expert_in_slot: planner.expert_in_slot,
             slot_last_tick: planner.slot_last_tick,
             slot_hits: planner.slot_hits,
+            cold_hits: [0u16; NC_NUM_EXPERTS_SSOT],
             tick: 0,
+            ev_bg_ready,
+            bg_promote_in_flight: false,
         })
     }
 

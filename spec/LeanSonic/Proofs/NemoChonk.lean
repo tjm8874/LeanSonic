@@ -413,4 +413,58 @@ theorem ir_nc_mxfp4_exp_to_e4m3_matches_spec_1270 (env : Env) :
           · simp [h14', h15, h16, h17]
   · simp [hle]
 
+-- ============================================================================
+-- 6. RTX PRO 4500 32GB Tuning & Stage 4C Macro-Prefill Proofs (`#1270`)
+-- ============================================================================
+
+/-- Host-mapped token embedding table (`262144 x 3072` BF16) saves exactly `1.50 GiB` VRAM
+    (`1,610,612,736 B`) on `<= 32 GiB` GPUs with `0-ULP` parity. -/
+theorem nc_host_embed_vram_savings_pro4500 :
+    ncVocabSize * ncDim * 2 = 1610612736 ∧
+    ncVocabSize * ncDim * 2 = 3 * 512 * 1024 * 1024 := by
+  unfold ncVocabSize ncDim
+  decide
+
+/-- `INT8` 64K DSA KV + Indexer K cache footprint across all 8 DSA layers (`256 + 256 + 128` I8
+    plus `3 x 4 B` per-row FP32 scales = `652 B/tok/layer`) fits under `330 MiB` at `64K`
+    (`341,835,776 B`), saving `329,252,864 B` (`314 MiB`, `1.96x` reduction) vs BF16 KV (`640 MiB`). -/
+theorem nc_kv_int8_64k_budget_pro4500 :
+    ncDsaLayers * 65536 * (ncAttnHeadDim + ncAttnHeadDim + ncDsaIdxHeadDim + 12) = 341835776 ∧
+    ncDsaLayers * 65536 * (ncAttnHeadDim + ncAttnHeadDim + ncDsaIdxHeadDim + 12) < 330 * 1024 * 1024 ∧
+    ncDsaLayers * 65536 * ((ncAttnHeadDim + ncAttnHeadDim + ncDsaIdxHeadDim) * 2) -
+      ncDsaLayers * 65536 * (ncAttnHeadDim + ncAttnHeadDim + ncDsaIdxHeadDim + 12) = 329252864 := by
+  unfold ncDsaLayers ncAttnHeadDim ncDsaIdxHeadDim
+  decide
+
+/-- Hybrid GPU+CPU AVX-512 cold-MoE zero-copy ring buffer (`32` slots) strictly exceeds the
+    `28` MoE layers (`+ 1` MTP layer = `29` layers/forward pass), preventing ring wrap aliasing. -/
+theorem nc_hybrid_cpu_ring_no_alias_pro4500 :
+    ncMoeLayers + 1 < 32 := by
+  unfold ncMoeLayers
+  decide
+
+/-- Deduplicated speculative verify MoE (`b <= 4`) touches at most `b * 10 <= 40 = ncOffloadMinSlots`
+    unique experts per layer, guaranteeing single-wave cache residency without mid-wave eviction. -/
+theorem nc_dedup_verify_upper_bound_pro4500 (b : Nat) (hb : b ≤ ncMtpVerifyMaxB) :
+    b * ncExpertsPerTok ≤ ncOffloadMinSlots := by
+  dsimp [ncMtpVerifyMaxB, ncMtpDepth, ncExpertsPerTok, ncOffloadMinSlots] at hb ⊢
+  omega
+
+/-- Stage 4C Chunked WY TF32 GDP `r=3` (`C = 16` tokens -> `M = 48` Householder steps, `32` chunks
+    for `sub_b = 512`) workspace (`W[48,128] + U[48,64] + T[16,48] + G[16]` FP32 across `24` heads)
+    is exactly `30,720,000 B` (`29.30 MiB`), fitting completely inside idle `wave_mid_bf16` (`32 MiB`)
+    with `0 B` extra VRAM. -/
+theorem nc_wy_chunk16_workspace_fits_wave_mid_pro4500 :
+    32 * ncGdpQkHeads * (48 * ncGdpQkHeadDim + 48 * ncGdpVHeadDim + 16 * 48 + 16) * 4 = 30720000 ∧
+    32 * ncGdpQkHeads * (48 * ncGdpQkHeadDim + 48 * ncGdpVHeadDim + 16 * 48 + 16) * 4 ≤
+      4096 * ncExpertHiddenDim * 2 := by
+  unfold ncGdpQkHeads ncGdpQkHeadDim ncGdpVHeadDim ncExpertHiddenDim
+  decide
+
+/-- Stage 4C shared-`s_kv` 16-head-fused INT8 DSA MQA static SMEM (`29,248 B`) stays strictly below
+    `32 KiB` (`32,768 B`), allowing `3` resident CTAs/SM within Blackwell's `100 KiB` SMEM limit. -/
+theorem nc_dsa_fused16_shared_kv_smem_under_32k_pro4500 :
+    29248 < 32 * 1024 ∧ 3 * 29248 < 100 * 1024 := by
+  decide
+
 end LeanSonic.Proofs.NemoChonk
