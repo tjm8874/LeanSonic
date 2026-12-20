@@ -68,6 +68,11 @@ def mgInterleaveHeaderBurstV370 : Nat := 6
 def mgSoloAdaptiveMinPos1260 : Nat := 8192
 def mgSoloVerifyBuckets1260 : Nat := 4
 
+-- DFlash-2 single-quantization fused QKV + 5-layer K/V commit (`#1256`)
+def mgDf2QkvCtas1256 : Nat := 192           -- 4096/32 + 1024/32 + 1024/32 = 128 + 32 + 32
+def mgDf2Kv5lMatrices1256 : Nat := 10       -- 5 assistant layers * {K, V}
+def mgDf2Kv5lRowBytes1256 : Nat := 40960    -- 10 * 1024 * 4 bytes per committed token row
+
 -- ============================================================================
 -- 2. Constructive Geometry & Alignment Theorems
 -- ============================================================================
@@ -383,6 +388,29 @@ def irMgSoloAdaptiveSelectBucket1260Fn : FnDecl :=
               (.lit 1)
               (.lit 0))))) }
 
+/-- Fused DFlash-2 QKV 2-term NVFP4 CTA count (`128 Q + 32 K + 32 V = 192`, `#1256`). -/
+def irMgDf2QkvGridX1256Fn : FnDecl :=
+  { name := "mg_df2_qkv_grid_x_1256_ir"
+    doc := "SSOT #1256: CTA count along grid.x for `mg_nvfp4_w4a4_df2_qkv_b16_f32` (`128 + 32 + 32 = 192`)."
+    params := []
+    body := .retU64 (.lit mgDf2QkvCtas1256) }
+
+/-- Selects single-row `mg_nvfp4_df2_kv5l_gemv_f32` (`b <= 1`) vs 2-term TC `mg_nvfp4_w4a4_df2_kv5l_b16_f32` (`b >= 2`) (`#1256`). -/
+def irMgDf2UseKv5lGemv1256Fn : FnDecl :=
+  { name := "mg_df2_use_kv5l_gemv_1256_ir"
+    doc := "SSOT #1256: selects single-row 5-layer K/V GEMV (`b <= 1`) vs single-quantization 2-term TC (`b >= 2`)."
+    params := [("b", .u64)]
+    body := .retBool (.le (.var "b") (.lit 1)) }
+
+/-- Guards zero-alloc reuse of `ctx_f32` for fused 5-layer K/V commit (`1 <= n_tok <= 16` and `n_tok * 40960 <= ctx_f32_bytes`, `#1256`). -/
+def irMgDf2CanUseFusedKv5l1256Fn : FnDecl :=
+  { name := "mg_df2_can_use_fused_kv5l_1256_ir"
+    doc := "SSOT #1256: true iff `1 <= n_tok <= 16` and `ctx_f32` holds all `10 * n_tok * 1024 * 4` bytes."
+    params := [("n_tok", .u64), ("ctx_f32_bytes", .u64)]
+    body := .retBool
+      (.and (.and (.lt (.lit 0) (.var "n_tok")) (.le (.var "n_tok") (.lit mgDf2BlockSize)))
+            (.le (.satMul (.var "n_tok") (.lit mgDf2Kv5lRowBytes1256)) (.var "ctx_f32_bytes"))) }
+
 def museGlimmerSsotV370Fns : List FnDecl :=
   [ irMgDf2AdaptiveVerifyKV370Fn
   , irMgDf2VerifyYBlocksV370Fn
@@ -409,7 +437,10 @@ def museGlimmerSsotV370Fns : List FnDecl :=
   , irMgUseLtLmHead1260Fn
   , irMgSoloVerifyBucketWidth1260Fn
   , irMgSoloVerifyBucketIdx1260Fn
-  , irMgSoloAdaptiveSelectBucket1260Fn ]
+  , irMgSoloAdaptiveSelectBucket1260Fn
+  , irMgDf2QkvGridX1256Fn
+  , irMgDf2UseKv5lGemv1256Fn
+  , irMgDf2CanUseFusedKv5l1256Fn ]
 
 -- ============================================================================
 -- 4. Universal LowRustIR Bounds, Safety & Non-Overflow Proofs
@@ -694,5 +725,34 @@ theorem ir_mg_solo_splitkv_covers_all_buckets_1260 (idx : Nat) (isFull : Bool) :
   rcases idx with _ | _ | _ | _ <;>
     simp [irMgUseSoloSplitkvVerify1260Fn, irMgUseSoloW4a4Fused1260Fn, evalBool, evalU64,
       mgDf2BlockSize, u64MaxNat]
+
+theorem mg_df2_qkv_cta_partition_1256 :
+    mgDf2QDimV370 / 32 + mgDf2KvDimV370 / 32 + mgDf2KvDimV370 / 32 = mgDf2QkvCtas1256 ∧
+    mgDf2QkvCtas1256 = 192 := by
+  unfold mgDf2QDimV370 mgDf2KvDimV370 mgDf2QkvCtas1256 mgNumHeads mgDf2KvHeads mgHeadDim
+  decide
+
+theorem mg_df2_kv5l_fits_ctx_f32_1256 :
+    mgDf2Kv5lMatrices1256 * mgDf2BlockSize * mgDf2KvDimV370 * 4 ≤ 64 * mgHiddenSize * 4 ∧
+    mgDf2Kv5lMatrices1256 * mgDf2KvDimV370 * 4 = mgDf2Kv5lRowBytes1256 := by
+  unfold mgDf2Kv5lMatrices1256 mgDf2BlockSize mgDf2KvDimV370 mgHiddenSize
+    mgDf2Kv5lRowBytes1256 mgDf2KvHeads mgHeadDim
+  decide
+
+theorem ir_mg_df2_fused_kv5l_bounds_1256 (env : Env)
+    (hOk : evalBool env (match irMgDf2CanUseFusedKv5l1256Fn.body with
+      | .retBool e => e | .retU64 _ => .lit false) = true) :
+    1 ≤ env.u64Val "n_tok" ∧
+    env.u64Val "n_tok" ≤ mgDf2BlockSize ∧
+    env.u64Val "n_tok" * mgDf2Kv5lRowBytes1256 ≤ env.u64Val "ctx_f32_bytes" := by
+  simp only [irMgDf2CanUseFusedKv5l1256Fn, evalBool, evalU64, mgDf2BlockSize,
+    mgDf2Kv5lRowBytes1256, LeanSonic.Core.HardwareAxioms.satMul64, u64MaxNat] at hOk ⊢
+  simp at hOk
+  rcases hOk with ⟨⟨hPos, hLe⟩, hBytes⟩
+  have hNoOv : env.u64Val "n_tok" * 40960 ≤ 18446744073709551615 := by omega
+  have hMin : Nat.min 18446744073709551615 (env.u64Val "n_tok" * 40960) = env.u64Val "n_tok" * 40960 :=
+    Nat.min_eq_right hNoOv
+  rw [hMin] at hBytes
+  omega
 
 end LeanSonic.Proofs.MuseGlimmerSsotV370

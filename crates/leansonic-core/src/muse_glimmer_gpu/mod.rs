@@ -23,16 +23,17 @@ use crate::cuda_ffi::{
 };
 use crate::generated_low_ir::{
     mg_batch_max_slots_1236_ir, mg_batch_slots_valid_1236_ir, mg_df2_adaptive_verify_k_v370_ir,
-    mg_df2_verify_y_blocks_v370_ir, mg_full_attn_index_1236_ir, mg_is_batched_mode_1236_ir,
-    mg_is_df2_target_layer_1236_ir, mg_is_full_attn_1236_ir, mg_is_single_row_1236_ir,
-    mg_is_w4a4_batch128_1236_ir, mg_is_w4a4_batch16_1236_ir, mg_is_w4a4_batch32_1236_ir,
-    mg_is_w4a4_batch4_1236_ir, mg_is_w4a4_batch64_1236_ir, mg_lt_pad16_v370_ir,
-    mg_non_empty_1236_ir, mg_pos_fits_ctx_1236_ir, mg_prefill_stop_after_last_kv_1262_ir,
-    mg_sliding_attn_index_1236_ir, mg_slot_in_bounds_1236_ir,
-    mg_solo_adaptive_select_bucket_1260_ir, mg_solo_verify_bucket_idx_1260_ir,
-    mg_solo_verify_bucket_width_1260_ir, mg_splitkv_splits_1236_ir, mg_use_b16_splitk2_v370_ir,
-    mg_use_basin_stage_1236_ir, mg_use_lt_forward_v370_ir, mg_use_lt_lm_head_1260_ir,
-    mg_use_lt_swiglu_v370_ir, mg_use_solo_splitkv_verify_1260_ir, mg_use_solo_w4a4_fused_1260_ir,
+    mg_df2_qkv_grid_x_1256_ir, mg_df2_use_kv5l_gemv_1256_ir, mg_df2_verify_y_blocks_v370_ir,
+    mg_full_attn_index_1236_ir, mg_is_batched_mode_1236_ir, mg_is_df2_target_layer_1236_ir,
+    mg_is_full_attn_1236_ir, mg_is_single_row_1236_ir, mg_is_w4a4_batch128_1236_ir,
+    mg_is_w4a4_batch16_1236_ir, mg_is_w4a4_batch32_1236_ir, mg_is_w4a4_batch4_1236_ir,
+    mg_is_w4a4_batch64_1236_ir, mg_lt_pad16_v370_ir, mg_non_empty_1236_ir, mg_pos_fits_ctx_1236_ir,
+    mg_prefill_stop_after_last_kv_1262_ir, mg_sliding_attn_index_1236_ir,
+    mg_slot_in_bounds_1236_ir, mg_solo_adaptive_select_bucket_1260_ir,
+    mg_solo_verify_bucket_idx_1260_ir, mg_solo_verify_bucket_width_1260_ir,
+    mg_splitkv_splits_1236_ir, mg_use_b16_splitk2_v370_ir, mg_use_basin_stage_1236_ir,
+    mg_use_lt_forward_v370_ir, mg_use_lt_lm_head_1260_ir, mg_use_lt_swiglu_v370_ir,
+    mg_use_solo_splitkv_verify_1260_ir, mg_use_solo_w4a4_fused_1260_ir,
 };
 use crate::generated_spec::{
     MG_DF2_BATCH_LOGITS_CAP_SSOT, MG_D_SSOT, MG_EPS_NORM_SSOT, MG_EPS_POST_NORM_SSOT,
@@ -309,6 +310,9 @@ struct MgKernelFns {
     nvfp4_w4a4_gemm_b16: CUfunction,
     nvfp4_w4a4_gemm_b16_splitk: CUfunction,
     nvfp4_w4a4_qkvg_b16: CUfunction,
+    nvfp4_w4a4_df2_qkv_b16: CUfunction,
+    nvfp4_df2_kv5l_gemv: CUfunction,
+    nvfp4_w4a4_df2_kv5l_b16: CUfunction,
     nvfp4_w4a4_swiglu_b16: CUfunction,
     nvfp4_w4a4_gemm_b64: CUfunction,
     nvfp4_w4a4_qkvg_b64: CUfunction,
@@ -377,6 +381,9 @@ impl MgKernelFns {
             nvfp4_w4a4_gemm_b16: get_fn("mg_nvfp4_w4a4_gemm_b16")?,
             nvfp4_w4a4_gemm_b16_splitk: get_fn("mg_nvfp4_w4a4_gemm_b16_splitk")?,
             nvfp4_w4a4_qkvg_b16: get_fn("mg_nvfp4_w4a4_qkvg_b16")?,
+            nvfp4_w4a4_df2_qkv_b16: get_fn("mg_nvfp4_w4a4_df2_qkv_b16_f32")?,
+            nvfp4_df2_kv5l_gemv: get_fn("mg_nvfp4_df2_kv5l_gemv_f32")?,
+            nvfp4_w4a4_df2_kv5l_b16: get_fn("mg_nvfp4_w4a4_df2_kv5l_b16_f32")?,
             nvfp4_w4a4_swiglu_b16: get_fn("mg_nvfp4_w4a4_swiglu_b16")?,
             nvfp4_w4a4_gemm_b64: get_fn("mg_nvfp4_w4a4_gemm_b64")?,
             nvfp4_w4a4_qkvg_b64: get_fn("mg_nvfp4_w4a4_qkvg_b64")?,
@@ -1323,6 +1330,225 @@ impl MuseGlimmerGpuEngine {
                     core::ptr::null_mut(),
                 ),
                 "mg_swiglu_scale_f32_to_f16",
+            )
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn launch_df2_qkv_b16(
+        &self,
+        stream: CUstream,
+        wq: &Nvfp4WeightGpu,
+        wk: &Nvfp4WeightGpu,
+        wv: &Nvfp4WeightGpu,
+        x_ptr: CUdeviceptr,
+        q_ptr: CUdeviceptr,
+        k_ptr: CUdeviceptr,
+        v_ptr: CUdeviceptr,
+        b: u32,
+    ) -> Result<(), String> {
+        let mut xp = x_ptr;
+        let mut x0w = self.x0_u8.ptr;
+        let mut x0s = self.x0_sc.ptr;
+        let mut x0g = self.x0_gs.ptr;
+        let mut x1w = self.x1_u8.ptr;
+        let mut x1s = self.x1_sc.ptr;
+        let mut x1g = self.x1_gs.ptr;
+        let mut k_arg = MG_D as i32;
+        let mut qparams: [*mut c_void; 8] = [
+            (&mut xp as *mut CUdeviceptr).cast(),
+            (&mut x0w as *mut CUdeviceptr).cast(),
+            (&mut x0s as *mut CUdeviceptr).cast(),
+            (&mut x0g as *mut CUdeviceptr).cast(),
+            (&mut x1w as *mut CUdeviceptr).cast(),
+            (&mut x1s as *mut CUdeviceptr).cast(),
+            (&mut x1g as *mut CUdeviceptr).cast(),
+            (&mut k_arg as *mut i32).cast(),
+        ];
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuLaunchKernel)(
+                    self.fns.quant_f16_nvfp4_2term,
+                    1,
+                    b,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    stream,
+                    qparams.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ),
+                "mg_quant_f16_nvfp4_2term(df2_qkv)",
+            )?;
+        }
+        let mut wqw = wq.weight.ptr;
+        let mut wqs = wq.scale.ptr;
+        let mut qsc2 = wq.scale2;
+        let mut wkw = wk.weight.ptr;
+        let mut wks = wk.scale.ptr;
+        let mut ksc2 = wk.scale2;
+        let mut wvw = wv.weight.ptr;
+        let mut wvs = wv.scale.ptr;
+        let mut vsc2 = wv.scale2;
+        let mut qp = q_ptr;
+        let mut kp = k_ptr;
+        let mut vp = v_ptr;
+        let mut b_arg = b as i32;
+        let mut params: [*mut c_void; 20] = [
+            (&mut wqw as *mut CUdeviceptr).cast(),
+            (&mut wqs as *mut CUdeviceptr).cast(),
+            (&mut qsc2 as *mut f32).cast(),
+            (&mut wkw as *mut CUdeviceptr).cast(),
+            (&mut wks as *mut CUdeviceptr).cast(),
+            (&mut ksc2 as *mut f32).cast(),
+            (&mut wvw as *mut CUdeviceptr).cast(),
+            (&mut wvs as *mut CUdeviceptr).cast(),
+            (&mut vsc2 as *mut f32).cast(),
+            (&mut x0w as *mut CUdeviceptr).cast(),
+            (&mut x0s as *mut CUdeviceptr).cast(),
+            (&mut x0g as *mut CUdeviceptr).cast(),
+            (&mut x1w as *mut CUdeviceptr).cast(),
+            (&mut x1s as *mut CUdeviceptr).cast(),
+            (&mut x1g as *mut CUdeviceptr).cast(),
+            (&mut qp as *mut CUdeviceptr).cast(),
+            (&mut kp as *mut CUdeviceptr).cast(),
+            (&mut vp as *mut CUdeviceptr).cast(),
+            (&mut k_arg as *mut i32).cast(),
+            (&mut b_arg as *mut i32).cast(),
+        ];
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuLaunchKernel)(
+                    self.fns.nvfp4_w4a4_df2_qkv_b16,
+                    mg_df2_qkv_grid_x_1256_ir() as u32,
+                    b.div_ceil(16),
+                    1,
+                    128,
+                    1,
+                    1,
+                    0,
+                    stream,
+                    params.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ),
+                "mg_nvfp4_w4a4_df2_qkv_b16_f32",
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_df2_kv5l(
+        &self,
+        stream: CUstream,
+        w_u8_ptrs: CUdeviceptr,
+        w_sc_ptrs: CUdeviceptr,
+        w_sc2s: CUdeviceptr,
+        x_ptr: CUdeviceptr,
+        y_all_ptr: CUdeviceptr,
+        b: u32,
+    ) -> Result<(), String> {
+        let mut wu = w_u8_ptrs;
+        let mut ws = w_sc_ptrs;
+        let mut ws2 = w_sc2s;
+        let mut xp = x_ptr;
+        let mut yp = y_all_ptr;
+        let mut k_arg = MG_D as i32;
+        if mg_df2_use_kv5l_gemv_1256_ir(b as u64) {
+            let mut params: [*mut c_void; 6] = [
+                (&mut wu as *mut CUdeviceptr).cast(),
+                (&mut ws as *mut CUdeviceptr).cast(),
+                (&mut ws2 as *mut CUdeviceptr).cast(),
+                (&mut xp as *mut CUdeviceptr).cast(),
+                (&mut yp as *mut CUdeviceptr).cast(),
+                (&mut k_arg as *mut i32).cast(),
+            ];
+            return unsafe {
+                check_cu(
+                    (self.ctx.api.cuLaunchKernel)(
+                        self.fns.nvfp4_df2_kv5l_gemv,
+                        256,
+                        10,
+                        1,
+                        128,
+                        1,
+                        1,
+                        0,
+                        stream,
+                        params.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ),
+                    "mg_nvfp4_df2_kv5l_gemv_f32",
+                )
+            };
+        }
+        let mut x0w = self.x0_u8.ptr;
+        let mut x0s = self.x0_sc.ptr;
+        let mut x0g = self.x0_gs.ptr;
+        let mut x1w = self.x1_u8.ptr;
+        let mut x1s = self.x1_sc.ptr;
+        let mut x1g = self.x1_gs.ptr;
+        let mut qparams: [*mut c_void; 8] = [
+            (&mut xp as *mut CUdeviceptr).cast(),
+            (&mut x0w as *mut CUdeviceptr).cast(),
+            (&mut x0s as *mut CUdeviceptr).cast(),
+            (&mut x0g as *mut CUdeviceptr).cast(),
+            (&mut x1w as *mut CUdeviceptr).cast(),
+            (&mut x1s as *mut CUdeviceptr).cast(),
+            (&mut x1g as *mut CUdeviceptr).cast(),
+            (&mut k_arg as *mut i32).cast(),
+        ];
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuLaunchKernel)(
+                    self.fns.quant_f16_nvfp4_2term,
+                    1,
+                    b,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    stream,
+                    qparams.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ),
+                "mg_quant_f16_nvfp4_2term(df2_kv5l)",
+            )?;
+        }
+        let mut b_arg = b as i32;
+        let mut params: [*mut c_void; 12] = [
+            (&mut wu as *mut CUdeviceptr).cast(),
+            (&mut ws as *mut CUdeviceptr).cast(),
+            (&mut ws2 as *mut CUdeviceptr).cast(),
+            (&mut x0w as *mut CUdeviceptr).cast(),
+            (&mut x0s as *mut CUdeviceptr).cast(),
+            (&mut x0g as *mut CUdeviceptr).cast(),
+            (&mut x1w as *mut CUdeviceptr).cast(),
+            (&mut x1s as *mut CUdeviceptr).cast(),
+            (&mut x1g as *mut CUdeviceptr).cast(),
+            (&mut yp as *mut CUdeviceptr).cast(),
+            (&mut k_arg as *mut i32).cast(),
+            (&mut b_arg as *mut i32).cast(),
+        ];
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuLaunchKernel)(
+                    self.fns.nvfp4_w4a4_df2_kv5l_b16,
+                    32,
+                    1,
+                    10,
+                    128,
+                    1,
+                    1,
+                    0,
+                    stream,
+                    params.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ),
+                "mg_nvfp4_w4a4_df2_kv5l_b16_f32",
             )
         }
     }
@@ -4859,7 +5085,7 @@ impl MuseGlimmerGpuEngine {
             // 1. Draft 15 tokens -> df2.draft_ids_buf = [anchor, d1..d15] + draft_probs_buf[0..15]
             {
                 let df2 = self.df2.take().unwrap();
-                let res = df2.draft_block(
+                let res = df2.draft_block_fused(
                     &self.ctx,
                     stream,
                     anchor,
@@ -4868,6 +5094,9 @@ impl MuseGlimmerGpuEngine {
                     |s, w, x, y, m, k, bb| self.launch_nvfp4_gemv(s, w, x, y, m, k, bb),
                     |s, wg, wu, x, mid, m, k, bb| {
                         self.launch_nvfp4_swiglu(s, wg, wu, x, mid, m, k, bb)
+                    },
+                    |s, wq, wk, wv, x, q, k, v, bb| {
+                        self.launch_df2_qkv_b16(s, wq, wk, wv, x, q, k, v, bb)
                     },
                 );
                 self.df2 = Some(df2);
@@ -4975,11 +5204,12 @@ impl MuseGlimmerGpuEngine {
             // 7. Commit the `committed` accepted target tap vectors into assistant KV cache
             if out.len() < n_gen {
                 let mut df2 = self.df2.take().unwrap();
-                let res = df2.commit_context_taps(
+                let res = df2.commit_context_taps_fused(
                     &self.ctx,
                     stream,
                     committed,
                     |s, w, x, y, m, k, bb| self.launch_nvfp4_gemv(s, w, x, y, m, k, bb),
+                    |s, wu, ws, ws2, x, y, bb| self.launch_df2_kv5l(s, wu, ws, ws2, x, y, bb),
                 );
                 self.df2 = Some(df2);
                 res?;
@@ -5096,7 +5326,7 @@ impl MuseGlimmerGpuEngine {
             let t_cycle = Instant::now();
             {
                 let df2 = self.df2.take().unwrap();
-                let res = df2.draft_block(
+                let res = df2.draft_block_fused(
                     &self.ctx,
                     stream,
                     anchor,
@@ -5105,6 +5335,9 @@ impl MuseGlimmerGpuEngine {
                     |s, w, x, y, m, k, bb| self.launch_nvfp4_gemv(s, w, x, y, m, k, bb),
                     |s, wg, wu, x, mid, m, k, bb| {
                         self.launch_nvfp4_swiglu(s, wg, wu, x, mid, m, k, bb)
+                    },
+                    |s, wq, wk, wv, x, q, k, v, bb| {
+                        self.launch_df2_qkv_b16(s, wq, wk, wv, x, q, k, v, bb)
                     },
                 );
                 self.df2 = Some(df2);
@@ -5219,11 +5452,12 @@ impl MuseGlimmerGpuEngine {
 
             if emitted < max_tokens && !cancel.load(Ordering::Relaxed) {
                 let mut df2 = self.df2.take().unwrap();
-                let res = df2.commit_context_taps(
+                let res = df2.commit_context_taps_fused(
                     &self.ctx,
                     stream,
                     committed,
                     |s, w, x, y, m, k, bb| self.launch_nvfp4_gemv(s, w, x, y, m, k, bb),
+                    |s, wu, ws, ws2, x, y, bb| self.launch_df2_kv5l(s, wu, ws, ws2, x, y, bb),
                 );
                 self.df2 = Some(df2);
                 res?;
