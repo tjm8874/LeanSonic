@@ -6617,6 +6617,30 @@ pub const fn mg_prefix_reuse_plan_1278_ir(old_prompt_len: u64, new_prompt_len: u
     ({ let p: u64 = ((match (old_prompt_len).checked_div(chunk_cap) { Some(v) => v, None => 0u64 })).saturating_mul(chunk_cap); (if (((0u64) < (chunk_cap)) && (((0u64) < (old_prompt_len)) && (((old_prompt_len) < (new_prompt_len)) && (((lcp_len) == (old_prompt_len)) && (((0u64) < (p)) && (((target_hw) <= ((p).saturating_add(chunk_cap))) && ((!(df2_enabled)) || (((old_prompt_len) <= (df2_commit)) && ((df2_commit) <= (new_prompt_len)))))))))) { p } else { 0u64 }) })
 }
 
+/// SSOT #1293: computes resident Muse-Glimmer layers from free VRAM (52 on >=24GB, ~42 on 16GB with 2 staging slots).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_16gb_auto_resident_layers_1293_ir(free_bytes: u64, layer_bytes: u64, reserve_bytes: u64, total_layers: u64) -> u64 {
+    (if ((((total_layers).saturating_mul(layer_bytes)).saturating_add(reserve_bytes)) <= (free_bytes)) { total_layers } else { ({ let need_fixed: u64 = (reserve_bytes).saturating_add((2u64).saturating_mul(layer_bytes)); (if ((free_bytes) <= (need_fixed)) { 0u64 } else { ({ let avail: u64 = (free_bytes).saturating_sub(need_fixed); ({ let fit: u64 = (match (avail).checked_div(layer_bytes) { Some(v) => v, None => 0u64 }); (if ((fit) < (total_layers)) { fit } else { total_layers }) }) }) }) }) })
+}
+
+/// SSOT #1293: maps offloaded layer index >= resident_layers to double-buffer staging slot 0 or 1.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_offload_stage_slot_1293_ir(layer_idx: u64, resident_layers: u64) -> u64 {
+    (match ((layer_idx).saturating_sub(resident_layers)).checked_rem(2u64) { Some(v) => v, None => 0u64 })
+}
+
+/// SSOT #1293: enables Host-Mapped embed/codebooks & BasinKV staging on <20 GiB GPUs or when offloading.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_use_host_mapped_16gb_1293_ir(total_vram_bytes: u64, force_recipe: bool, resident_layers: u64) -> bool {
+    (force_recipe || (((total_vram_bytes) < (21474836480u64)) || ((resident_layers) < (52u64))))
+}
+
 /// Caps speculative draft width k by rem_new - 1 and (when thinking with budget) rem_budget - 1 (#1210).
 #[inline]
 #[rustfmt::skip]

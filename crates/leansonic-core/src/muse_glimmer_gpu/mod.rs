@@ -18,31 +18,34 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::cuda_ffi::{
-    check_cu, compile_cuda_to_ptx_nvrtc, CUdeviceptr, CUfunction, CUmodule, CUstream,
-    CapturedGraphExec, CudaContextHandle, DeviceBuf,
+    check_cu, compile_cuda_to_ptx_nvrtc, CUdeviceptr, CUevent, CUfunction, CUmodule, CUstream,
+    CapturedGraphExec, CudaContextHandle, DeviceBuf, PinnedHostBuf,
 };
 use crate::generated_low_ir::{
-    mg_batch_max_slots_1236_ir, mg_batch_slots_valid_1236_ir, mg_df2_adaptive_verify_k_v370_ir,
-    mg_df2_qkv_grid_x_1256_ir, mg_df2_splitkv_align4_1272_ir, mg_df2_splitkv_base_splits_1272_ir,
-    mg_df2_splitkv_block_tiles_1272_ir, mg_df2_splitkv_prune_eligible_1272_ir,
-    mg_df2_splitkv_used_splits_1272_ir, mg_df2_use_kv5l_gemv_1256_ir,
-    mg_df2_verify_y_blocks_v370_ir, mg_full_attn_index_1236_ir, mg_is_batched_mode_1236_ir,
-    mg_is_df2_target_layer_1236_ir, mg_is_full_attn_1236_ir, mg_is_single_row_1236_ir,
-    mg_is_w4a4_batch128_1236_ir, mg_is_w4a4_batch16_1236_ir, mg_is_w4a4_batch32_1236_ir,
-    mg_is_w4a4_batch4_1236_ir, mg_is_w4a4_batch64_1236_ir, mg_lt_pad16_v370_ir,
-    mg_non_empty_1236_ir, mg_pos_fits_ctx_1236_ir, mg_prefill_stop_after_last_kv_1262_ir,
-    mg_sliding_attn_index_1236_ir, mg_slot_in_bounds_1236_ir,
-    mg_solo_adaptive_select_bucket_1260_ir, mg_solo_verify_bucket_idx_1260_ir,
-    mg_solo_verify_bucket_width_1260_ir, mg_splitkv_splits_1236_ir, mg_use_b16_splitk2_v370_ir,
-    mg_use_basin_stage_1236_ir, mg_use_lt_forward_v370_ir, mg_use_lt_lm_head_1260_ir,
+    mg_16gb_auto_resident_layers_1293_ir, mg_batch_max_slots_1236_ir, mg_batch_slots_valid_1236_ir,
+    mg_df2_adaptive_verify_k_v370_ir, mg_df2_qkv_grid_x_1256_ir, mg_df2_splitkv_align4_1272_ir,
+    mg_df2_splitkv_base_splits_1272_ir, mg_df2_splitkv_block_tiles_1272_ir,
+    mg_df2_splitkv_prune_eligible_1272_ir, mg_df2_splitkv_used_splits_1272_ir,
+    mg_df2_use_kv5l_gemv_1256_ir, mg_df2_verify_y_blocks_v370_ir, mg_full_attn_index_1236_ir,
+    mg_is_batched_mode_1236_ir, mg_is_df2_target_layer_1236_ir, mg_is_full_attn_1236_ir,
+    mg_is_single_row_1236_ir, mg_is_w4a4_batch128_1236_ir, mg_is_w4a4_batch16_1236_ir,
+    mg_is_w4a4_batch32_1236_ir, mg_is_w4a4_batch4_1236_ir, mg_is_w4a4_batch64_1236_ir,
+    mg_lt_pad16_v370_ir, mg_non_empty_1236_ir, mg_offload_stage_slot_1293_ir,
+    mg_pos_fits_ctx_1236_ir, mg_prefill_stop_after_last_kv_1262_ir, mg_sliding_attn_index_1236_ir,
+    mg_slot_in_bounds_1236_ir, mg_solo_adaptive_select_bucket_1260_ir,
+    mg_solo_verify_bucket_idx_1260_ir, mg_solo_verify_bucket_width_1260_ir,
+    mg_splitkv_splits_1236_ir, mg_use_b16_splitk2_v370_ir, mg_use_basin_stage_1236_ir,
+    mg_use_host_mapped_16gb_1293_ir, mg_use_lt_forward_v370_ir, mg_use_lt_lm_head_1260_ir,
     mg_use_lt_swiglu_v370_ir, mg_use_solo_splitkv_verify_1260_ir, mg_use_solo_w4a4_fused_1260_ir,
 };
 use crate::generated_spec::{
-    MG_ARGMAX_TILES_SSOT, MG_DF2_BATCH_LOGITS_CAP_SSOT, MG_D_SSOT, MG_EPS_NORM_SSOT,
-    MG_EPS_POST_NORM_SSOT, MG_FULL_LAYERS_SSOT, MG_FUSED_GATE_UP_DIM_SSOT, MG_FUSED_QKVG_DIM_SSOT,
-    MG_HEADS_SSOT, MG_HEAD_DIM_SSOT, MG_INTER_SSOT, MG_KV_DIM_SSOT, MG_KV_HEADS_SSOT,
-    MG_LAYERS_SSOT, MG_MAX_CHUNK_SSOT, MG_MAX_SPLITKV_SPLITS_SSOT, MG_MIN_SPLITKV_SPLITS_SSOT,
-    MG_MLP_MID_LT_ROWS_SSOT, MG_NORM_BUF_ROWS_SSOT, MG_Q_DIM_SSOT, MG_SOLO_ADAPTIVE_MIN_POS_SSOT,
+    MG_16GB_RESERVE_BYTES_SSOT, MG_16GB_TIER_THRESHOLD_BYTES_SSOT, MG_ARGMAX_TILES_SSOT,
+    MG_DF2_BATCH_LOGITS_CAP_SSOT, MG_D_SSOT, MG_EPS_NORM_SSOT, MG_EPS_POST_NORM_SSOT,
+    MG_FULL_LAYERS_SSOT, MG_FUSED_GATE_UP_DIM_SSOT, MG_FUSED_QKVG_DIM_SSOT, MG_HEADS_SSOT,
+    MG_HEAD_DIM_SSOT, MG_INTER_SSOT, MG_KV_DIM_SSOT, MG_KV_HEADS_SSOT, MG_LAYERS_SSOT,
+    MG_LAYER_UNIFIED_BYTES_SSOT, MG_MAX_CHUNK_SSOT, MG_MAX_SPLITKV_SPLITS_SSOT,
+    MG_MIN_SPLITKV_SPLITS_SSOT, MG_MLP_MID_LT_ROWS_SSOT, MG_NORM_BUF_ROWS_SSOT,
+    MG_OFFLOAD_STAGING_SLOTS_SSOT, MG_Q_DIM_SSOT, MG_SOLO_ADAPTIVE_MIN_POS_SSOT,
     MG_SOLO_VERIFY_BUCKETS_SSOT, MG_SWA_LAYERS_SSOT, MG_SWA_RING_CAP_SSOT, MG_SWA_WINDOW_SSOT,
     MG_VOCAB_SSOT, MG_X1_SCRATCH_ROWS_SSOT,
 };
@@ -112,11 +115,117 @@ fn mg_fused_scale_argmax_enabled() -> bool {
         != Some("0")
 }
 
+enum GpuOrMappedStorage {
+    Device(DeviceBuf),
+    Mapped(PinnedHostBuf),
+}
+
+/// GPU-accessible buffer backed by either device VRAM (`DeviceBuf`) or zero-copy PCIe
+/// Host-Mapped pinned DDR (`PinnedHostBuf`, `#1293` 16 GB GPU recipe).
+pub(super) struct GpuOrMappedBuf {
+    pub ptr: CUdeviceptr,
+    pub byte_len: usize,
+    storage: GpuOrMappedStorage,
+}
+
+impl GpuOrMappedBuf {
+    pub(super) fn from_device(buf: DeviceBuf) -> Self {
+        let ptr = buf.ptr;
+        let byte_len = buf.byte_len;
+        Self {
+            ptr,
+            byte_len,
+            storage: GpuOrMappedStorage::Device(buf),
+        }
+    }
+
+    pub(super) fn from_host_bytes_auto(
+        ctx: &Arc<CudaContextHandle>,
+        src: &[u8],
+        mapped: bool,
+    ) -> Result<Self, String> {
+        if mapped {
+            let buf = PinnedHostBuf::from_bytes(ctx, src)?;
+            let ptr = buf.dev_ptr;
+            let byte_len = buf.byte_len;
+            Ok(Self {
+                ptr,
+                byte_len,
+                storage: GpuOrMappedStorage::Mapped(buf),
+            })
+        } else {
+            Ok(Self::from_device(DeviceBuf::from_host_bytes(ctx, src)?))
+        }
+    }
+
+    pub(super) fn alloc_zeroed_auto(
+        ctx: &Arc<CudaContextHandle>,
+        byte_len: usize,
+        mapped: bool,
+    ) -> Result<Self, String> {
+        if mapped {
+            let buf = PinnedHostBuf::alloc_zeroed(ctx, byte_len)?;
+            let ptr = buf.dev_ptr;
+            Ok(Self {
+                ptr,
+                byte_len,
+                storage: GpuOrMappedStorage::Mapped(buf),
+            })
+        } else {
+            Ok(Self::from_device(DeviceBuf::alloc_zeroed(ctx, byte_len)?))
+        }
+    }
+
+    #[inline]
+    pub(super) fn vram_bytes(&self) -> usize {
+        match &self.storage {
+            GpuOrMappedStorage::Device(b) => b.byte_len,
+            GpuOrMappedStorage::Mapped(_) => 0,
+        }
+    }
+
+    #[inline]
+    pub(super) fn copy_to_host_bytes(&self, dst: &mut [u8]) -> Result<(), String> {
+        if dst.len() > self.byte_len {
+            return Err(format!(
+                "GpuOrMappedBuf::copy_to_host_bytes overflow ({} > {})",
+                dst.len(),
+                self.byte_len
+            ));
+        }
+        match &self.storage {
+            GpuOrMappedStorage::Device(b) => b.copy_to_host_bytes(dst),
+            GpuOrMappedStorage::Mapped(b) => {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(b.host_ptr, dst.as_mut_ptr(), dst.len());
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Nvfp4WeightView {
+    weight_ptr: CUdeviceptr,
+    scale_ptr: CUdeviceptr,
+    swiz_ptr: Option<CUdeviceptr>,
+    is_swizzled: bool,
+    scale2: f32,
+}
+
+impl Nvfp4WeightView {
+    #[inline]
+    fn is_swiz_i32(self) -> i32 {
+        i32::from(self.is_swizzled)
+    }
+}
+
 pub(super) struct Nvfp4WeightGpu {
-    pub weight: DeviceBuf,             // U8 [rows, cols / 2]
-    pub scale: DeviceBuf,              // F8_E4M3 linear OR unified 128x4 swizzled (#1286)
+    pub weight: GpuOrMappedBuf, // U8 [rows, cols / 2] (VRAM or Host-Mapped #1293)
+    pub scale: GpuOrMappedBuf,  // F8_E4M3 linear OR unified 128x4 swizzled (#1286)
     pub scale_swiz: Option<DeviceBuf>, // Optional separate swizzled copy when unified=false
-    pub is_swizzled: bool,             // true => `scale` itself is 128x4 swizzled (0 B duplicate!)
+    pub is_swizzled: bool,      // true => `scale` itself is 128x4 swizzled (0 B duplicate!)
     pub scale2: f32,
 }
 
@@ -127,6 +236,30 @@ impl Nvfp4WeightGpu {
         prefix: &str,
     ) -> Result<Self, String> {
         Self::load_with_swiz_unified(ctx, st, prefix, false, false)
+    }
+
+    pub(super) fn load_mapped(
+        ctx: &Arc<CudaContextHandle>,
+        st: &ShardedSafeTensors,
+        prefix: &str,
+    ) -> Result<Self, String> {
+        let w = st
+            .get(&format!("{prefix}.weight"))
+            .ok_or_else(|| format!("missing tensor {prefix}.weight"))?;
+        let s = st
+            .get(&format!("{prefix}.weight_scale"))
+            .ok_or_else(|| format!("missing tensor {prefix}.weight_scale"))?;
+        let s2 = st
+            .get(&format!("{prefix}.weight_scale_2"))
+            .ok_or_else(|| format!("missing tensor {prefix}.weight_scale_2"))?;
+        let scale2 = s2.as_f32_slice()[0];
+        Ok(Self {
+            weight: GpuOrMappedBuf::from_host_bytes_auto(ctx, w.data, true)?,
+            scale: GpuOrMappedBuf::from_host_bytes_auto(ctx, s.data, true)?,
+            scale_swiz: None,
+            is_swizzled: false,
+            scale2,
+        })
     }
 
     pub(super) fn load_with_swiz(
@@ -158,19 +291,27 @@ impl Nvfp4WeightGpu {
         let (scale, scale_swiz, is_swizzled) = if make_swiz && s.shape.len() == 2 {
             let swiz = swizzle_nvfp4_scales_host(s.data, s.shape[0], s.shape[1]);
             if unified && s.shape[0] % 128 == 0 && s.shape[1] % 4 == 0 {
-                (DeviceBuf::from_host_bytes(ctx, &swiz)?, None, true)
+                (
+                    GpuOrMappedBuf::from_device(DeviceBuf::from_host_bytes(ctx, &swiz)?),
+                    None,
+                    true,
+                )
             } else {
                 (
-                    DeviceBuf::from_host_bytes(ctx, s.data)?,
+                    GpuOrMappedBuf::from_device(DeviceBuf::from_host_bytes(ctx, s.data)?),
                     Some(DeviceBuf::from_host_bytes(ctx, &swiz)?),
                     false,
                 )
             }
         } else {
-            (DeviceBuf::from_host_bytes(ctx, s.data)?, None, false)
+            (
+                GpuOrMappedBuf::from_device(DeviceBuf::from_host_bytes(ctx, s.data)?),
+                None,
+                false,
+            )
         };
         Ok(Self {
-            weight: DeviceBuf::from_host_bytes(ctx, w.data)?,
+            weight: GpuOrMappedBuf::from_device(DeviceBuf::from_host_bytes(ctx, w.data)?),
             scale,
             scale_swiz,
             is_swizzled,
@@ -192,9 +333,20 @@ impl Nvfp4WeightGpu {
         i32::from(self.is_swizzled)
     }
 
-    fn vram_bytes(&self) -> usize {
-        self.weight.byte_len
-            + self.scale.byte_len
+    #[inline]
+    fn as_view(&self) -> Nvfp4WeightView {
+        Nvfp4WeightView {
+            weight_ptr: self.weight.ptr,
+            scale_ptr: self.scale.ptr,
+            swiz_ptr: self.swiz_ptr(),
+            is_swizzled: self.is_swizzled,
+            scale2: self.scale2,
+        }
+    }
+
+    pub(super) fn vram_bytes(&self) -> usize {
+        self.weight.vram_bytes()
+            + self.scale.vram_bytes()
             + self.scale_swiz.as_ref().map_or(0, |b| b.byte_len)
     }
 }
@@ -288,18 +440,6 @@ impl Nvfp4FusedGroupGpu {
     fn is_swiz_i32(&self) -> i32 {
         i32::from(self.is_swizzled)
     }
-    #[inline]
-    fn w_ptr(&self, i: usize) -> CUdeviceptr {
-        self.weight.ptr + self.w_offs[i]
-    }
-    #[inline]
-    fn sc_ptr(&self, i: usize) -> CUdeviceptr {
-        self.scale.ptr + self.sc_offs[i]
-    }
-    #[inline]
-    fn s2(&self, i: usize) -> f32 {
-        self.scale2s[i]
-    }
     fn vram_bytes(&self) -> usize {
         self.weight.byte_len
             + self.scale.byte_len
@@ -373,6 +513,490 @@ impl MgLayerWeightsGpu {
             + self.o_proj.vram_bytes()
             + self.mlp_gu.vram_bytes()
             + self.mlp_down.vram_bytes()
+    }
+
+    #[inline]
+    fn as_view(&self) -> MgLayerView {
+        MgLayerView {
+            input_ln: self.input_ln.ptr,
+            post_attn_ln: self.post_attn_ln.ptr,
+            pre_ff_ln: self.pre_ff_ln.ptr,
+            post_ff_ln: self.post_ff_ln.ptr,
+            qkvg_w: self.qkvg.weight.ptr,
+            qkvg_sc: self.qkvg.scale.ptr,
+            qkvg_swiz: self.qkvg.swiz_ptr(),
+            qkvg_is_swiz: self.qkvg.is_swiz_i32(),
+            qkvg_w_offs: [
+                self.qkvg.w_offs[0],
+                self.qkvg.w_offs[1],
+                self.qkvg.w_offs[2],
+                self.qkvg.w_offs[3],
+            ],
+            qkvg_sc_offs: [
+                self.qkvg.sc_offs[0],
+                self.qkvg.sc_offs[1],
+                self.qkvg.sc_offs[2],
+                self.qkvg.sc_offs[3],
+            ],
+            qkvg_s2: [
+                self.qkvg.scale2s[0],
+                self.qkvg.scale2s[1],
+                self.qkvg.scale2s[2],
+                self.qkvg.scale2s[3],
+            ],
+            o_proj: self.o_proj.as_view(),
+            mlp_gu_w: self.mlp_gu.weight.ptr,
+            mlp_gu_sc: self.mlp_gu.scale.ptr,
+            mlp_gu_swiz: self.mlp_gu.swiz_ptr(),
+            mlp_gu_is_swiz: self.mlp_gu.is_swiz_i32(),
+            mlp_gu_w_offs: [self.mlp_gu.w_offs[0], self.mlp_gu.w_offs[1]],
+            mlp_gu_sc_offs: [self.mlp_gu.sc_offs[0], self.mlp_gu.sc_offs[1]],
+            mlp_gu_s2: [self.mlp_gu.scale2s[0], self.mlp_gu.scale2s[1]],
+            mlp_down: self.mlp_down.as_view(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MgLayerView {
+    input_ln: CUdeviceptr,
+    post_attn_ln: CUdeviceptr,
+    pre_ff_ln: CUdeviceptr,
+    post_ff_ln: CUdeviceptr,
+    qkvg_w: CUdeviceptr,
+    qkvg_sc: CUdeviceptr,
+    qkvg_swiz: Option<CUdeviceptr>,
+    qkvg_is_swiz: i32,
+    qkvg_w_offs: [u64; 4],
+    qkvg_sc_offs: [u64; 4],
+    qkvg_s2: [f32; 4],
+    o_proj: Nvfp4WeightView,
+    mlp_gu_w: CUdeviceptr,
+    mlp_gu_sc: CUdeviceptr,
+    mlp_gu_swiz: Option<CUdeviceptr>,
+    mlp_gu_is_swiz: i32,
+    mlp_gu_w_offs: [u64; 2],
+    mlp_gu_sc_offs: [u64; 2],
+    mlp_gu_s2: [f32; 2],
+    mlp_down: Nvfp4WeightView,
+}
+
+impl MgLayerView {
+    #[inline]
+    fn qkvg_w_ptr(&self, i: usize) -> CUdeviceptr {
+        self.qkvg_w + self.qkvg_w_offs[i]
+    }
+    #[inline]
+    fn qkvg_sc_ptr(&self, i: usize) -> CUdeviceptr {
+        self.qkvg_sc + self.qkvg_sc_offs[i]
+    }
+    #[inline]
+    fn mlp_gu_w_ptr(&self, i: usize) -> CUdeviceptr {
+        self.mlp_gu_w + self.mlp_gu_w_offs[i]
+    }
+    #[inline]
+    fn mlp_gu_sc_ptr(&self, i: usize) -> CUdeviceptr {
+        self.mlp_gu_sc + self.mlp_gu_sc_offs[i]
+    }
+}
+
+/// Pinned host DDR layer blob packed contiguously for single-DMA async double-buffered H2D
+/// staging on 16 GB GPUs (`#1293`). The 4 tiny BF16 norms (`52 KiB/layer`) stay in GPU VRAM so
+/// layer `(l - 1)`'s fused `post_norm_res_add_prenorm_quant` reads `layers[l].input_ln` with
+/// zero cross-stream hazard.
+struct MgOffloadedLayerHost {
+    input_ln: DeviceBuf,
+    post_attn_ln: DeviceBuf,
+    pre_ff_ln: DeviceBuf,
+    post_ff_ln: DeviceBuf,
+    blob: PinnedHostBuf,
+    qkvg_w_off: u64,
+    qkvg_sc_off: u64,
+    qkvg_swiz_off: Option<u64>,
+    qkvg_is_swiz: bool,
+    qkvg_w_offs: [u64; 4],
+    qkvg_sc_offs: [u64; 4],
+    qkvg_s2: [f32; 4],
+    o_w_off: u64,
+    o_sc_off: u64,
+    o_swiz_off: Option<u64>,
+    o_is_swiz: bool,
+    o_s2: f32,
+    gu_w_off: u64,
+    gu_sc_off: u64,
+    gu_swiz_off: Option<u64>,
+    gu_is_swiz: bool,
+    gu_w_offs: [u64; 2],
+    gu_sc_offs: [u64; 2],
+    gu_s2: [f32; 2],
+    down_w_off: u64,
+    down_sc_off: u64,
+    down_swiz_off: Option<u64>,
+    down_is_swiz: bool,
+    down_s2: f32,
+}
+
+impl MgOffloadedLayerHost {
+    fn load(
+        ctx: &Arc<CudaContextHandle>,
+        st: &ShardedSafeTensors,
+        l: usize,
+        make_swiz: bool,
+        unified_swiz: bool,
+    ) -> Result<Self, String> {
+        let p = format!("model.language_model.layers.{l}");
+        let load_bf16 = |name: &str| -> Result<DeviceBuf, String> {
+            let tv = st
+                .get(name)
+                .ok_or_else(|| format!("missing tensor {name}"))?;
+            DeviceBuf::from_host_bytes(ctx, tv.data)
+        };
+        let input_ln = load_bf16(&format!("{p}.input_layernorm.weight"))?;
+        let post_attn_ln = load_bf16(&format!("{p}.post_attention_layernorm.weight"))?;
+        let pre_ff_ln = load_bf16(&format!("{p}.pre_feedforward_layernorm.weight"))?;
+        let post_ff_ln = load_bf16(&format!("{p}.post_feedforward_layernorm.weight"))?;
+
+        let mut blob_vec: Vec<u8> = Vec::with_capacity(MG_LAYER_UNIFIED_BYTES_SSOT);
+        let push_aligned = |buf: &mut Vec<u8>, bytes: &[u8]| -> u64 {
+            let aligned = buf.len().div_ceil(256) * 256;
+            if aligned > buf.len() {
+                buf.resize(aligned, 0);
+            }
+            let off = buf.len() as u64;
+            buf.extend_from_slice(bytes);
+            off
+        };
+
+        struct PackedGroupMeta {
+            w_off: u64,
+            sc_off: u64,
+            swiz_off: Option<u64>,
+            is_swiz: bool,
+            w_offs: Vec<u64>,
+            sc_offs: Vec<u64>,
+            scale2s: Vec<f32>,
+        }
+        let pack_group =
+            |buf: &mut Vec<u8>, prefixes: &[String]| -> Result<PackedGroupMeta, String> {
+                let mut w_all = Vec::new();
+                let mut s_all = Vec::new();
+                let mut sw_all = Vec::new();
+                let mut w_offs = Vec::with_capacity(prefixes.len());
+                let mut sc_offs = Vec::with_capacity(prefixes.len());
+                let mut scale2s = Vec::with_capacity(prefixes.len());
+                let mut all_aligned = true;
+                for pref in prefixes {
+                    let w = st
+                        .get(&format!("{pref}.weight"))
+                        .ok_or_else(|| format!("missing tensor {pref}.weight"))?;
+                    let s = st
+                        .get(&format!("{pref}.weight_scale"))
+                        .ok_or_else(|| format!("missing tensor {pref}.weight_scale"))?;
+                    let s2 = st
+                        .get(&format!("{pref}.weight_scale_2"))
+                        .ok_or_else(|| format!("missing tensor {pref}.weight_scale_2"))?;
+                    w_offs.push(w_all.len() as u64);
+                    sc_offs.push(s_all.len() as u64);
+                    scale2s.push(s2.as_f32_slice()[0]);
+                    w_all.extend_from_slice(w.data);
+                    s_all.extend_from_slice(s.data);
+                    if make_swiz && s.shape.len() == 2 {
+                        if s.shape[0] % 128 != 0 || s.shape[1] % 4 != 0 {
+                            all_aligned = false;
+                        }
+                        let sw = swizzle_nvfp4_scales_host(s.data, s.shape[0], s.shape[1]);
+                        sw_all.extend_from_slice(&sw);
+                    } else {
+                        all_aligned = false;
+                    }
+                }
+                let w_off = push_aligned(buf, &w_all);
+                let (sc_off, swiz_off, is_swiz) = if make_swiz && !sw_all.is_empty() {
+                    if unified_swiz && all_aligned && sw_all.len() == s_all.len() {
+                        let off = push_aligned(buf, &sw_all);
+                        (off, Some(off), true)
+                    } else {
+                        let s_off = push_aligned(buf, &s_all);
+                        let sw_off = push_aligned(buf, &sw_all);
+                        (s_off, Some(sw_off), false)
+                    }
+                } else {
+                    (push_aligned(buf, &s_all), None, false)
+                };
+                Ok(PackedGroupMeta {
+                    w_off,
+                    sc_off,
+                    swiz_off,
+                    is_swiz,
+                    w_offs,
+                    sc_offs,
+                    scale2s,
+                })
+            };
+
+        let pack_single = |buf: &mut Vec<u8>,
+                           prefix: &str|
+         -> Result<(u64, u64, Option<u64>, bool, f32), String> {
+            let w = st
+                .get(&format!("{prefix}.weight"))
+                .ok_or_else(|| format!("missing tensor {prefix}.weight"))?;
+            let s = st
+                .get(&format!("{prefix}.weight_scale"))
+                .ok_or_else(|| format!("missing tensor {prefix}.weight_scale"))?;
+            let s2 = st
+                .get(&format!("{prefix}.weight_scale_2"))
+                .ok_or_else(|| format!("missing tensor {prefix}.weight_scale_2"))?;
+            let scale2 = s2.as_f32_slice()[0];
+            let w_off = push_aligned(buf, w.data);
+            let (sc_off, swiz_off, is_swiz) = if make_swiz && s.shape.len() == 2 {
+                let swiz = swizzle_nvfp4_scales_host(s.data, s.shape[0], s.shape[1]);
+                if unified_swiz && s.shape[0] % 128 == 0 && s.shape[1] % 4 == 0 {
+                    let off = push_aligned(buf, &swiz);
+                    (off, Some(off), true)
+                } else {
+                    let s_off = push_aligned(buf, s.data);
+                    let sw_off = push_aligned(buf, &swiz);
+                    (s_off, Some(sw_off), false)
+                }
+            } else {
+                (push_aligned(buf, s.data), None, false)
+            };
+            Ok((w_off, sc_off, swiz_off, is_swiz, scale2))
+        };
+
+        let qkvg_prefs = [
+            format!("{p}.self_attn.q_proj"),
+            format!("{p}.self_attn.k_proj"),
+            format!("{p}.self_attn.v_proj"),
+            format!("{p}.self_attn.gate_proj"),
+        ];
+        let gu_prefs = [format!("{p}.mlp.gate_proj"), format!("{p}.mlp.up_proj")];
+        let qkvg_m = pack_group(&mut blob_vec, &qkvg_prefs)?;
+        let (o_w_off, o_sc_off, o_swiz_off, o_is_swiz, o_s2) =
+            pack_single(&mut blob_vec, &format!("{p}.self_attn.o_proj"))?;
+        let gu_m = pack_group(&mut blob_vec, &gu_prefs)?;
+        let (down_w_off, down_sc_off, down_swiz_off, down_is_swiz, down_s2) =
+            pack_single(&mut blob_vec, &format!("{p}.mlp.down_proj"))?;
+
+        let blob = PinnedHostBuf::from_bytes(ctx, &blob_vec)?;
+        Ok(Self {
+            input_ln,
+            post_attn_ln,
+            pre_ff_ln,
+            post_ff_ln,
+            blob,
+            qkvg_w_off: qkvg_m.w_off,
+            qkvg_sc_off: qkvg_m.sc_off,
+            qkvg_swiz_off: qkvg_m.swiz_off,
+            qkvg_is_swiz: qkvg_m.is_swiz,
+            qkvg_w_offs: [
+                qkvg_m.w_offs[0],
+                qkvg_m.w_offs[1],
+                qkvg_m.w_offs[2],
+                qkvg_m.w_offs[3],
+            ],
+            qkvg_sc_offs: [
+                qkvg_m.sc_offs[0],
+                qkvg_m.sc_offs[1],
+                qkvg_m.sc_offs[2],
+                qkvg_m.sc_offs[3],
+            ],
+            qkvg_s2: [
+                qkvg_m.scale2s[0],
+                qkvg_m.scale2s[1],
+                qkvg_m.scale2s[2],
+                qkvg_m.scale2s[3],
+            ],
+            o_w_off,
+            o_sc_off,
+            o_swiz_off,
+            o_is_swiz,
+            o_s2,
+            gu_w_off: gu_m.w_off,
+            gu_sc_off: gu_m.sc_off,
+            gu_swiz_off: gu_m.swiz_off,
+            gu_is_swiz: gu_m.is_swiz,
+            gu_w_offs: [gu_m.w_offs[0], gu_m.w_offs[1]],
+            gu_sc_offs: [gu_m.sc_offs[0], gu_m.sc_offs[1]],
+            gu_s2: [gu_m.scale2s[0], gu_m.scale2s[1]],
+            down_w_off,
+            down_sc_off,
+            down_swiz_off,
+            down_is_swiz,
+            down_s2,
+        })
+    }
+
+    #[inline]
+    fn vram_bytes(&self) -> usize {
+        self.input_ln.byte_len
+            + self.post_attn_ln.byte_len
+            + self.pre_ff_ln.byte_len
+            + self.post_ff_ln.byte_len
+    }
+
+    #[inline]
+    fn view_in_stage(&self, base: CUdeviceptr) -> MgLayerView {
+        MgLayerView {
+            input_ln: self.input_ln.ptr,
+            post_attn_ln: self.post_attn_ln.ptr,
+            pre_ff_ln: self.pre_ff_ln.ptr,
+            post_ff_ln: self.post_ff_ln.ptr,
+            qkvg_w: base + self.qkvg_w_off,
+            qkvg_sc: base + self.qkvg_sc_off,
+            qkvg_swiz: self.qkvg_swiz_off.map(|o| base + o),
+            qkvg_is_swiz: i32::from(self.qkvg_is_swiz),
+            qkvg_w_offs: self.qkvg_w_offs,
+            qkvg_sc_offs: self.qkvg_sc_offs,
+            qkvg_s2: self.qkvg_s2,
+            o_proj: Nvfp4WeightView {
+                weight_ptr: base + self.o_w_off,
+                scale_ptr: base + self.o_sc_off,
+                swiz_ptr: self.o_swiz_off.map(|o| base + o),
+                is_swizzled: self.o_is_swiz,
+                scale2: self.o_s2,
+            },
+            mlp_gu_w: base + self.gu_w_off,
+            mlp_gu_sc: base + self.gu_sc_off,
+            mlp_gu_swiz: self.gu_swiz_off.map(|o| base + o),
+            mlp_gu_is_swiz: i32::from(self.gu_is_swiz),
+            mlp_gu_w_offs: self.gu_w_offs,
+            mlp_gu_sc_offs: self.gu_sc_offs,
+            mlp_gu_s2: self.gu_s2,
+            mlp_down: Nvfp4WeightView {
+                weight_ptr: base + self.down_w_off,
+                scale_ptr: base + self.down_sc_off,
+                swiz_ptr: self.down_swiz_off.map(|o| base + o),
+                is_swizzled: self.down_is_swiz,
+                scale2: self.down_s2,
+            },
+        }
+    }
+}
+
+enum MgLayerWeightLoc {
+    Resident(Box<MgLayerWeightsGpu>),
+    Offloaded(Box<MgOffloadedLayerHost>),
+}
+
+impl MgLayerWeightLoc {
+    #[inline]
+    fn input_ln_ptr(&self) -> CUdeviceptr {
+        match self {
+            Self::Resident(r) => r.input_ln.ptr,
+            Self::Offloaded(o) => o.input_ln.ptr,
+        }
+    }
+    #[inline]
+    fn has_qkvg_swiz(&self) -> bool {
+        match self {
+            Self::Resident(r) => r.qkvg.swiz_ptr().is_some(),
+            Self::Offloaded(o) => o.qkvg_swiz_off.is_some(),
+        }
+    }
+}
+
+/// Async double-buffered H2D layer staging pool (`#1293`, `2` GPU slots + `CUevent` handoff).
+struct MgOffloadStager {
+    ctx: Arc<CudaContextHandle>,
+    stage: [DeviceBuf; MG_OFFLOAD_STAGING_SLOTS_SSOT],
+    ev_h2d_done: [CUevent; MG_OFFLOAD_STAGING_SLOTS_SSOT],
+    ev_comp_done: [CUevent; MG_OFFLOAD_STAGING_SLOTS_SSOT],
+}
+
+impl MgOffloadStager {
+    fn new(ctx: &Arc<CudaContextHandle>, blob_bytes: usize) -> Result<Self, String> {
+        const CU_EVENT_DISABLE_TIMING: u32 = 0x2;
+        let stage = [
+            DeviceBuf::alloc_zeroed(ctx, blob_bytes)?,
+            DeviceBuf::alloc_zeroed(ctx, blob_bytes)?,
+        ];
+        let mut ev_h2d_done: [CUevent; MG_OFFLOAD_STAGING_SLOTS_SSOT] =
+            [core::ptr::null_mut(); MG_OFFLOAD_STAGING_SLOTS_SSOT];
+        let mut ev_comp_done: [CUevent; MG_OFFLOAD_STAGING_SLOTS_SSOT] =
+            [core::ptr::null_mut(); MG_OFFLOAD_STAGING_SLOTS_SSOT];
+        for i in 0..MG_OFFLOAD_STAGING_SLOTS_SSOT {
+            unsafe {
+                check_cu(
+                    (ctx.api.cuEventCreate)(&mut ev_h2d_done[i], CU_EVENT_DISABLE_TIMING),
+                    "cuEventCreate(mg_offload_h2d)",
+                )?;
+                check_cu(
+                    (ctx.api.cuEventCreate)(&mut ev_comp_done[i], CU_EVENT_DISABLE_TIMING),
+                    "cuEventCreate(mg_offload_comp)",
+                )?;
+            }
+        }
+        Ok(Self {
+            ctx: Arc::clone(ctx),
+            stage,
+            ev_h2d_done,
+            ev_comp_done,
+        })
+    }
+
+    #[inline]
+    fn vram_bytes(&self) -> usize {
+        self.stage.iter().map(|b| b.byte_len).sum()
+    }
+
+    #[inline]
+    fn prefetch(&self, offloaded: &MgOffloadedLayerHost, slot: usize) -> Result<(), String> {
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuStreamWaitEvent)(self.ctx.h2d_stream, self.ev_comp_done[slot], 0),
+                "cuStreamWaitEvent(mg_h2d_wait_comp)",
+            )?;
+            check_cu(
+                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                    self.stage[slot].ptr,
+                    offloaded.blob.host_ptr.cast(),
+                    offloaded.blob.byte_len,
+                    self.ctx.h2d_stream,
+                ),
+                "cuMemcpyHtoDAsync(mg_offload_layer)",
+            )?;
+            check_cu(
+                (self.ctx.api.cuEventRecord)(self.ev_h2d_done[slot], self.ctx.h2d_stream),
+                "cuEventRecord(mg_h2d_done)",
+            )?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn wait_ready(&self, compute_stream: CUstream, slot: usize) -> Result<(), String> {
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuStreamWaitEvent)(compute_stream, self.ev_h2d_done[slot], 0),
+                "cuStreamWaitEvent(mg_comp_wait_h2d)",
+            )
+        }
+    }
+
+    #[inline]
+    fn mark_done(&self, compute_stream: CUstream, slot: usize) -> Result<(), String> {
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuEventRecord)(self.ev_comp_done[slot], compute_stream),
+                "cuEventRecord(mg_comp_done)",
+            )
+        }
+    }
+}
+
+impl Drop for MgOffloadStager {
+    fn drop(&mut self) {
+        let _ = self.ctx.bind_current();
+        let _ = self.ctx.sync_compute();
+        let _ = self.ctx.sync_h2d();
+        for ev in self.ev_h2d_done.iter().chain(self.ev_comp_done.iter()) {
+            if !ev.is_null() {
+                unsafe {
+                    let _ = (self.ctx.api.cuEventDestroy_v2)(*ev);
+                }
+            }
+        }
     }
 }
 
@@ -508,7 +1132,10 @@ pub struct MuseGlimmerGpuEngine {
     embed_tokens: Nvfp4WeightGpu,
     final_norm: DeviceBuf,
     lm_head: Nvfp4WeightGpu,
-    layers: Vec<MgLayerWeightsGpu>,
+    layers: Vec<MgLayerWeightLoc>,
+    resident_layers: usize,
+    use_host_mapped: bool,
+    offload_stager: Option<MgOffloadStager>,
     // KV caches (BF16)
     full_k: Vec<DeviceBuf>, // 13 x [max_ctx, 2, 128]
     full_v: Vec<DeviceBuf>,
@@ -554,8 +1181,8 @@ pub struct MuseGlimmerGpuEngine {
     gpu_full_cap: usize,
     full_pos: usize,
     full_step_meta: DeviceBuf,
-    basin_stage_k: Option<Vec<DeviceBuf>>,
-    basin_stage_v: Option<Vec<DeviceBuf>>,
+    basin_stage_k: Option<Vec<GpuOrMappedBuf>>,
+    basin_stage_v: Option<Vec<GpuOrMappedBuf>>,
     basin_q_last_buf: Option<DeviceBuf>,
     basin_slots: Vec<Vec<crate::basin_kv::BasinKvHostSlot>>,
     chunk_cap: usize,
@@ -858,7 +1485,13 @@ impl MuseGlimmerGpuEngine {
         let make_swiz = cublaslt.is_some();
         let unified_swiz = make_swiz && mg_unified_swiz_enabled();
 
-        let embed_tokens = Nvfp4WeightGpu::load(&ctx, &st, "model.language_model.embed_tokens")?;
+        let total_vram = ctx.mem_info().map(|(_, t)| t).unwrap_or(0);
+        let force_16gb_recipe = match std::env::var("LEANSONIC_MG_16GB_RECIPE").ok().as_deref() {
+            Some("1") => true,
+            Some("0") => false,
+            _ => total_vram > 0 && total_vram < MG_16GB_TIER_THRESHOLD_BYTES_SSOT,
+        };
+
         let final_norm_tv = st
             .get("model.language_model.norm.weight")
             .ok_or("missing model.language_model.norm.weight")?;
@@ -866,17 +1499,74 @@ impl MuseGlimmerGpuEngine {
         let lm_head =
             Nvfp4WeightGpu::load_with_swiz_unified(&ctx, &st, "lm_head", make_swiz, unified_swiz)?;
 
+        // Plan A (#1293): compute exact resident layers from real free VRAM AFTER `lm_head`.
+        // On >=24 GB GPUs returns `52` (0 staging slots, 0 offload overhead).
+        // On 16 GB Blackwell (`RTX 5070 Ti`) auto-selects ~42 resident + 10 offloaded + 2 staging.
+        let free_after_lm_head = ctx.mem_info().map(|(f, _)| f).unwrap_or(0);
+        let layer_bytes_est = if unified_swiz {
+            MG_LAYER_UNIFIED_BYTES_SSOT
+        } else {
+            MG_LAYER_UNIFIED_BYTES_SSOT + 30_408_704
+        };
+        let resident_layers = if let Ok(v) = std::env::var("LEANSONIC_MG_RESIDENT_LAYERS") {
+            v.parse::<usize>().unwrap_or(MG_LAYERS).min(MG_LAYERS)
+        } else if force_16gb_recipe {
+            mg_16gb_auto_resident_layers_1293_ir(
+                free_after_lm_head as u64,
+                layer_bytes_est as u64,
+                MG_16GB_RESERVE_BYTES_SSOT as u64,
+                MG_LAYERS as u64,
+            ) as usize
+        } else {
+            MG_LAYERS
+        };
+        let use_host_mapped = match std::env::var("LEANSONIC_MG_HOST_MAPPED").ok().as_deref() {
+            Some("1") => true,
+            Some("0") => false,
+            _ => mg_use_host_mapped_16gb_1293_ir(
+                total_vram as u64,
+                force_16gb_recipe,
+                resident_layers as u64,
+            ),
+        };
+        let embed_tokens = if use_host_mapped {
+            Nvfp4WeightGpu::load_mapped(&ctx, &st, "model.language_model.embed_tokens")?
+        } else {
+            Nvfp4WeightGpu::load(&ctx, &st, "model.language_model.embed_tokens")?
+        };
+
         let mut layers = Vec::with_capacity(MG_LAYERS);
         let mut weight_bytes =
             embed_tokens.vram_bytes() + final_norm.byte_len + lm_head.vram_bytes();
+        let mut max_offload_blob_bytes = 0usize;
         for l in 0..MG_LAYERS {
-            let lw = MgLayerWeightsGpu::load(&ctx, &st, l, make_swiz, unified_swiz)?;
-            weight_bytes += lw.vram_bytes();
-            layers.push(lw);
+            if l < resident_layers {
+                let lw = MgLayerWeightsGpu::load(&ctx, &st, l, make_swiz, unified_swiz)?;
+                weight_bytes += lw.vram_bytes();
+                layers.push(MgLayerWeightLoc::Resident(Box::new(lw)));
+            } else {
+                let off = MgOffloadedLayerHost::load(&ctx, &st, l, make_swiz, unified_swiz)?;
+                weight_bytes += off.vram_bytes();
+                max_offload_blob_bytes = max_offload_blob_bytes.max(off.blob.byte_len);
+                layers.push(MgLayerWeightLoc::Offloaded(Box::new(off)));
+            }
         }
+        let offload_stager = if resident_layers < MG_LAYERS {
+            let stager = MgOffloadStager::new(&ctx, max_offload_blob_bytes)?;
+            weight_bytes += stager.vram_bytes();
+            Some(stager)
+        } else {
+            None
+        };
 
-        // Opt-in BasinKV (`LEANSONIC_MG_BASIN_KV=1`, default OFF) for 13 Global NoPE layers (#1241).
-        let basin_cfg = if std::env::var("LEANSONIC_MG_BASIN_KV").ok().as_deref() == Some("1") {
+        // Opt-in BasinKV (`LEANSONIC_MG_BASIN_KV=1`, auto-ON on 16 GB recipe when `max_ctx > 4096`)
+        // for 13 Global NoPE layers (#1241, #1293).
+        let basin_enabled = match std::env::var("LEANSONIC_MG_BASIN_KV").ok().as_deref() {
+            Some("1") => true,
+            Some("0") => false,
+            _ => force_16gb_recipe && max_ctx > 4096,
+        };
+        let basin_cfg = if basin_enabled {
             let mut cfg = crate::basin_kv::BasinKvConfig::ink2_default(true);
             let w = std::env::var("LEANSONIC_MG_BASIN_W")
                 .ok()
@@ -917,10 +1607,16 @@ impl MuseGlimmerGpuEngine {
             let parsed = v.parse::<usize>().unwrap_or(512);
             (parsed.clamp(MG_MAX_CHUNK, 2048) / 64) * 64
         } else {
-            let reserve_bytes: usize = 3 * 1024 * 1024 * 1024; // 3 GiB for DFlash-2 + driver headroom
+            let reserve_bytes: usize = if force_16gb_recipe {
+                2200 * 1024 * 1024 // DFlash-2 unified+mapped (~1.75 GiB) + driver headroom (#1293)
+            } else {
+                3 * 1024 * 1024 * 1024 // 3 GiB for DFlash-2 + driver headroom
+            };
             let bytes_per_tok: usize = 420 * 1024; // target + df2 scratch + SWA extra
             let max_by_vram = free_bytes.saturating_sub(reserve_bytes) / bytes_per_tok;
-            let auto_cap = if free_bytes >= 24 * 1024 * 1024 * 1024 {
+            let auto_cap = if force_16gb_recipe {
+                512
+            } else if free_bytes >= 24 * 1024 * 1024 * 1024 {
                 2048
             } else {
                 1024
@@ -1020,27 +1716,29 @@ impl MuseGlimmerGpuEngine {
         let mlp_gu_bf16 = DeviceBuf::alloc_zeroed(&ctx, chunk_cap * MG_FUSED_GATE_UP_DIM_SSOT * 2)?;
 
         // Pre-warm & empirically autotune cuBLASLt NVFP4 plans on **cold DRAM** (rotating across
-        // 4..12 layers to bust L2 cache) BEFORE any CUDA Graph capture (`verify16_graph` safety!).
+        // 4..12 resident layers to bust L2 cache) BEFORE any CUDA Graph capture (`verify16_graph` safety!).
         if let (Some(ref lt), Some(ref ws)) = (&cublaslt, &lt_ws) {
             let stream = ctx.compute_stream;
             let sync = || ctx.sync_compute();
-            let qkvg_slices: Vec<(CUdeviceptr, CUdeviceptr)> = layers
-                .iter()
+            let resident_iter = || {
+                layers.iter().filter_map(|loc| match loc {
+                    MgLayerWeightLoc::Resident(lw) => Some(lw.as_ref()),
+                    MgLayerWeightLoc::Offloaded(_) => None,
+                })
+            };
+            let qkvg_slices: Vec<(CUdeviceptr, CUdeviceptr)> = resident_iter()
                 .take(10)
                 .filter_map(|lw| lw.qkvg.swiz_ptr().map(|sw| (lw.qkvg.weight.ptr, sw)))
                 .collect();
-            let o_slices: Vec<(CUdeviceptr, CUdeviceptr)> = layers
-                .iter()
+            let o_slices: Vec<(CUdeviceptr, CUdeviceptr)> = resident_iter()
                 .take(12)
                 .filter_map(|lw| lw.o_proj.swiz_ptr().map(|sw| (lw.o_proj.weight.ptr, sw)))
                 .collect();
-            let gu_slices: Vec<(CUdeviceptr, CUdeviceptr)> = layers
-                .iter()
+            let gu_slices: Vec<(CUdeviceptr, CUdeviceptr)> = resident_iter()
                 .take(4)
                 .filter_map(|lw| lw.mlp_gu.swiz_ptr().map(|sw| (lw.mlp_gu.weight.ptr, sw)))
                 .collect();
-            let d_slices: Vec<(CUdeviceptr, CUdeviceptr)> = layers
-                .iter()
+            let d_slices: Vec<(CUdeviceptr, CUdeviceptr)> = resident_iter()
                 .take(6)
                 .filter_map(|lw| {
                     lw.mlp_down
@@ -1049,63 +1747,75 @@ impl MuseGlimmerGpuEngine {
                 })
                 .collect();
             for n_tune in [48i32, 64] {
-                let _ = lt.warmup_and_tune(
-                    stream,
-                    sync,
-                    &qkvg_slices,
-                    x0_u8.ptr,
-                    x0_sc_swiz.ptr,
-                    qkvg_buf.ptr,
-                    ws.ptr,
-                    qkvg_total as i32,
-                    n_tune,
-                    MG_D as i32,
-                    false,
-                );
-                let _ = lt.warmup_and_tune(
-                    stream,
-                    sync,
-                    &o_slices,
-                    x0_u8.ptr,
-                    x0_sc_swiz.ptr,
-                    branch_buf.ptr,
-                    ws.ptr,
-                    MG_D as i32,
-                    n_tune,
-                    MG_Q_DIM as i32,
-                    false,
-                );
-                let _ = lt.warmup_and_tune(
-                    stream,
-                    sync,
-                    &gu_slices,
-                    x0_u8.ptr,
-                    x0_sc_swiz.ptr,
-                    mlp_gu_bf16.ptr,
-                    ws.ptr,
-                    MG_FUSED_GATE_UP_DIM_SSOT as i32,
-                    n_tune,
-                    MG_D as i32,
-                    true,
-                );
-                let _ = lt.warmup_and_tune(
-                    stream,
-                    sync,
-                    &d_slices,
-                    x0_u8.ptr,
-                    x0_sc_swiz.ptr,
-                    branch_buf.ptr,
-                    ws.ptr,
-                    MG_D as i32,
-                    n_tune,
-                    MG_INTER as i32,
-                    false,
-                );
+                if !qkvg_slices.is_empty() {
+                    let _ = lt.warmup_and_tune(
+                        stream,
+                        sync,
+                        &qkvg_slices,
+                        x0_u8.ptr,
+                        x0_sc_swiz.ptr,
+                        qkvg_buf.ptr,
+                        ws.ptr,
+                        qkvg_total as i32,
+                        n_tune,
+                        MG_D as i32,
+                        false,
+                    );
+                }
+                if !o_slices.is_empty() {
+                    let _ = lt.warmup_and_tune(
+                        stream,
+                        sync,
+                        &o_slices,
+                        x0_u8.ptr,
+                        x0_sc_swiz.ptr,
+                        branch_buf.ptr,
+                        ws.ptr,
+                        MG_D as i32,
+                        n_tune,
+                        MG_Q_DIM as i32,
+                        false,
+                    );
+                }
+                if !gu_slices.is_empty() {
+                    let _ = lt.warmup_and_tune(
+                        stream,
+                        sync,
+                        &gu_slices,
+                        x0_u8.ptr,
+                        x0_sc_swiz.ptr,
+                        mlp_gu_bf16.ptr,
+                        ws.ptr,
+                        MG_FUSED_GATE_UP_DIM_SSOT as i32,
+                        n_tune,
+                        MG_D as i32,
+                        true,
+                    );
+                }
+                if !d_slices.is_empty() {
+                    let _ = lt.warmup_and_tune(
+                        stream,
+                        sync,
+                        &d_slices,
+                        x0_u8.ptr,
+                        x0_sc_swiz.ptr,
+                        branch_buf.ptr,
+                        ws.ptr,
+                        MG_D as i32,
+                        n_tune,
+                        MG_INTER as i32,
+                        false,
+                    );
+                }
             }
-            // Pre-cache LM Head at N=16 (`verify16` CUDA Graph!) and N=48,64 using mlp_gu_bf16 (156 MiB >= 51.7 MiB)!
+            // Pre-cache LM Head at N=16 (`verify16` CUDA Graph!) and N=48,64 using `mlp_gu_bf16`
+            // ONLY when the output fits inside `mlp_gu_bf16.byte_len` (prevents OOB on small `chunk_cap`, #1293!).
             if let Some(sw) = lm_head.swiz_ptr() {
                 let lm_slice = [(lm_head.weight.ptr, sw)];
                 for n_tune in [16i32, 48, 64] {
+                    if (n_tune as usize) * MG_VOCAB * 4 > mlp_gu_bf16.byte_len {
+                        continue;
+                    }
                     let _ = lt.warmup_and_tune(
                         stream,
                         sync,
@@ -1123,10 +1833,13 @@ impl MuseGlimmerGpuEngine {
             }
         }
 
+        let use_graph = offload_stager.is_none();
         eprintln!(
-            "[muse-glimmer] loaded 52L NVFP4 on `{}` in {:.2}s (weights={:.2} GiB, unified_swiz={}, kv={:.2} GiB, max_ctx={}, gpu_full_cap={}, basin_kv={}, chunk_cap={}, sms={}, splitkv={}, cublaslt_nvfp4={})",
+            "[muse-glimmer] loaded 52L NVFP4 on `{}` in {:.2}s (resident={}/52, host_mapped={}, weights_vram={:.2} GiB, unified_swiz={}, kv={:.2} GiB, max_ctx={}, gpu_full_cap={}, basin_kv={}, chunk_cap={}, sms={}, splitkv={}, cublaslt_nvfp4={})",
             ctx.device_name,
             t0.elapsed().as_secs_f64(),
+            resident_layers,
+            use_host_mapped,
             weight_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             unified_swiz,
             kv_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -1146,6 +1859,9 @@ impl MuseGlimmerGpuEngine {
             final_norm,
             lm_head,
             layers,
+            resident_layers,
+            use_host_mapped,
+            offload_stager,
             full_k,
             full_v,
             swa_k,
@@ -1195,7 +1911,7 @@ impl MuseGlimmerGpuEngine {
             max_ctx,
             pos: 0,
             written_high_water: 0,
-            use_graph: true,
+            use_graph,
             decode_graph: None,
             verify_graphs: [None, None, None, None],
             solo_adaptive: SoloAdaptiveVerifyController::new(sm_count),
@@ -1222,12 +1938,15 @@ impl MuseGlimmerGpuEngine {
             return Ok(false);
         };
         let make_swiz = self.cublaslt.is_some();
+        let unified_swiz = make_swiz && mg_unified_swiz_enabled();
         let df2 = MuseGlimmerDflash2Gpu::load(
             &self.ctx,
             &asst_dir,
             self.chunk_cap,
             self.max_slots,
             make_swiz,
+            unified_swiz,
+            self.use_host_mapped,
         )?;
         self.df2 = Some(df2);
         Ok(true)
@@ -1238,8 +1957,9 @@ impl MuseGlimmerGpuEngine {
     }
 
     pub fn set_use_graph(&mut self, enable: bool) {
-        self.use_graph = enable;
-        if !enable {
+        let effective = enable && self.offload_stager.is_none();
+        self.use_graph = effective;
+        if !effective {
             self.decode_graph = None;
             self.verify_graphs = [None, None, None, None];
             self.batch_graphs.clear();
@@ -1774,10 +2494,10 @@ impl MuseGlimmerGpuEngine {
 
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    fn launch_nvfp4_gemm_b16_splitk2(
+    fn launch_nvfp4_gemm_b16_splitk2_view(
         &self,
         stream: CUstream,
-        w: &Nvfp4WeightGpu,
+        w: Nvfp4WeightView,
         x_ptr: CUdeviceptr,
         y_part_ptr: CUdeviceptr,
         m: i32,
@@ -1820,8 +2540,8 @@ impl MuseGlimmerGpuEngine {
                 "mg_quant_f16_to_nvfp4_2term(splitk2)",
             )?;
         }
-        let mut w_ptr = w.weight.ptr;
-        let mut s_ptr = w.scale.ptr;
+        let mut w_ptr = w.weight_ptr;
+        let mut s_ptr = w.scale_ptr;
         let mut sc2 = w.scale2;
         let mut yp = y_part_ptr;
         let mut m_arg = m;
@@ -1867,6 +2587,22 @@ impl MuseGlimmerGpuEngine {
 
     #[inline]
     #[allow(clippy::too_many_arguments)]
+    fn launch_nvfp4_gemv_view(
+        &self,
+        stream: CUstream,
+        w: Nvfp4WeightView,
+        x_ptr: CUdeviceptr,
+        y_ptr: CUdeviceptr,
+        m: i32,
+        k: i32,
+        b: u32,
+    ) -> Result<(), String> {
+        let _ = self.launch_nvfp4_gemv_inner(stream, w, x_ptr, y_ptr, m, k, b, false)?;
+        Ok(())
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn launch_nvfp4_gemv(
         &self,
         stream: CUstream,
@@ -1877,7 +2613,7 @@ impl MuseGlimmerGpuEngine {
         k: i32,
         b: u32,
     ) -> Result<(), String> {
-        let _ = self.launch_nvfp4_gemv_inner(stream, w, x_ptr, y_ptr, m, k, b, false)?;
+        let _ = self.launch_nvfp4_gemv_inner(stream, w.as_view(), x_ptr, y_ptr, m, k, b, false)?;
         Ok(())
     }
 
@@ -1898,7 +2634,7 @@ impl MuseGlimmerGpuEngine {
     ) -> Result<Option<CUdeviceptr>, String> {
         self.launch_nvfp4_gemv_inner(
             stream,
-            w,
+            w.as_view(),
             x_ptr,
             y_ptr,
             m,
@@ -2013,7 +2749,7 @@ impl MuseGlimmerGpuEngine {
     fn launch_nvfp4_gemv_inner(
         &self,
         stream: CUstream,
-        w: &Nvfp4WeightGpu,
+        w: Nvfp4WeightView,
         x_ptr: CUdeviceptr,
         y_ptr: CUdeviceptr,
         m: i32,
@@ -2021,8 +2757,8 @@ impl MuseGlimmerGpuEngine {
         b: u32,
         skip_lt_row_scale: bool,
     ) -> Result<Option<CUdeviceptr>, String> {
-        let mut w_ptr = w.weight.ptr;
-        let mut s_ptr = w.scale.ptr;
+        let mut w_ptr = w.weight_ptr;
+        let mut s_ptr = w.scale_ptr;
         let mut sc2 = w.scale2;
         let mut xp = x_ptr;
         let mut yp = y_ptr;
@@ -2067,7 +2803,7 @@ impl MuseGlimmerGpuEngine {
             let n_lt = mg_lt_pad16_v370_ir(b as u64) as u32;
             if mg_use_lt_lm_head_1260_ir(b as u64, m as u64, k as u64, self.chunk_cap as u64) {
                 if let (Some(lt), Some(ws), Some(w_sc_swiz_ptr)) =
-                    (&self.cublaslt, &self.lt_ws, w.swiz_ptr())
+                    (&self.cublaslt, &self.lt_ws, w.swiz_ptr)
                 {
                     let b_pad128 = b.div_ceil(128) * 128;
                     let mut x0w = self.x0_u8.ptr;
@@ -2102,7 +2838,7 @@ impl MuseGlimmerGpuEngine {
                     }
                     lt.gemm_nvfp4_f32(
                         stream,
-                        w.weight.ptr,
+                        w.weight_ptr,
                         w_sc_swiz_ptr,
                         w.scale2,
                         self.x0_u8.ptr,
@@ -2691,7 +3427,7 @@ impl MuseGlimmerGpuEngine {
             self.chunk_cap as u64,
         ) && self.cublaslt.is_some()
             && self.lt_ws.is_some()
-            && self.layers[0].qkvg.swiz_ptr().is_some();
+            && self.layers[0].has_qkvg_swiz();
         let use_lt_qkvg = use_lt;
         let use_fused_norm_quant = mg_use_solo_w4a4_fused_1260_ir(b as u64);
         let b_pad128 = b_u32.div_ceil(128) * 128;
@@ -2713,7 +3449,34 @@ impl MuseGlimmerGpuEngine {
             )
         };
 
-        for (l, lw) in self.layers.iter().enumerate() {
+        // Plan A (#1293): prime both async double-buffer staging slots before layer 0 so PCIe H2D
+        // of the first 2 offloaded layers overlaps completely with resident layers `0..resident-1`.
+        if let Some(ref stager) = self.offload_stager {
+            for k in 0..MG_OFFLOAD_STAGING_SLOTS_SSOT {
+                let pre_l = self.resident_layers + k;
+                if let Some(MgLayerWeightLoc::Offloaded(off)) = self.layers.get(pre_l) {
+                    let slot =
+                        mg_offload_stage_slot_1293_ir(pre_l as u64, self.resident_layers as u64)
+                            as usize;
+                    stager.prefetch(off, slot)?;
+                }
+            }
+        }
+
+        for l in 0..MG_LAYERS {
+            let (lw, offload_slot) = match &self.layers[l] {
+                MgLayerWeightLoc::Resident(res) => (res.as_view(), None),
+                MgLayerWeightLoc::Offloaded(off) => {
+                    let stager = self
+                        .offload_stager
+                        .as_ref()
+                        .ok_or("offload_stager missing for offloaded layer")?;
+                    let slot = mg_offload_stage_slot_1293_ir(l as u64, self.resident_layers as u64)
+                        as usize;
+                    stager.wait_ready(stream, slot)?;
+                    (off.view_in_stage(stager.stage[slot].ptr), Some(slot))
+                }
+            };
             // 2a + 2b. input_layernorm (CenteredRMSNorm) + Q, K, V, Gate projections
             if use_fused_norm_quant {
                 let mut x0w = self.x0_u8.ptr;
@@ -2728,7 +3491,7 @@ impl MuseGlimmerGpuEngine {
                 // the fused output produced by layer (l-1)'s `mg_post_norm_res_add_prenorm_quant`.
                 if l == 0 {
                     let mut x_ptr = self.h_buf.ptr;
-                    let mut w_ptr = lw.input_ln.ptr;
+                    let mut w_ptr = lw.input_ln;
                     let mut eps = MG_EPS_NORM;
                     let mut qparams: [*mut c_void; 9] = [
                         (&mut x_ptr as *mut CUdeviceptr).cast(),
@@ -2763,24 +3526,24 @@ impl MuseGlimmerGpuEngine {
                         self.launch_swizzle_x0_sc(stream, MG_D as i32, b_u32)?;
                     }
                 }
-                let mut wq_w = lw.qkvg.w_ptr(0);
-                let mut wq_s = lw.qkvg.sc_ptr(0);
-                let mut q_s2 = lw.qkvg.s2(0);
-                let mut wk_w = lw.qkvg.w_ptr(1);
-                let mut wk_s = lw.qkvg.sc_ptr(1);
-                let mut k_s2 = lw.qkvg.s2(1);
-                let mut wv_w = lw.qkvg.w_ptr(2);
-                let mut wv_s = lw.qkvg.sc_ptr(2);
-                let mut v_s2 = lw.qkvg.s2(2);
-                let mut wg_w = lw.qkvg.w_ptr(3);
-                let mut wg_s = lw.qkvg.sc_ptr(3);
-                let mut g_s2 = lw.qkvg.s2(3);
+                let mut wq_w = lw.qkvg_w_ptr(0);
+                let mut wq_s = lw.qkvg_sc_ptr(0);
+                let mut q_s2 = lw.qkvg_s2[0];
+                let mut wk_w = lw.qkvg_w_ptr(1);
+                let mut wk_s = lw.qkvg_sc_ptr(1);
+                let mut k_s2 = lw.qkvg_s2[1];
+                let mut wv_w = lw.qkvg_w_ptr(2);
+                let mut wv_s = lw.qkvg_sc_ptr(2);
+                let mut v_s2 = lw.qkvg_s2[2];
+                let mut wg_w = lw.qkvg_w_ptr(3);
+                let mut wg_s = lw.qkvg_sc_ptr(3);
+                let mut g_s2 = lw.qkvg_s2[3];
                 let mut qp = q_buf_ptr;
                 let mut kp = k_buf_ptr;
                 let mut vp = v_buf_ptr;
                 let mut gp = gate_buf_ptr;
                 let mut b_arg = b_u32 as i32;
-                let mut qkvg_swiz = lw.qkvg.is_swiz_i32();
+                let mut qkvg_swiz = lw.qkvg_is_swiz;
                 let mut params: [*mut c_void; 24] = [
                     (&mut wq_w as *mut CUdeviceptr).cast(),
                     (&mut wq_s as *mut CUdeviceptr).cast(),
@@ -2812,10 +3575,10 @@ impl MuseGlimmerGpuEngine {
                     // Per-projection `scale2` & `x0_gs` are absorbed downstream in QK-norm/RoPE and Gate!
                     let lt = self.cublaslt.as_ref().unwrap();
                     let ws = self.lt_ws.as_ref().unwrap();
-                    let qkvg_sw_ptr = lw.qkvg.swiz_ptr().unwrap();
+                    let qkvg_sw_ptr = lw.qkvg_swiz.unwrap();
                     lt.gemm_nvfp4_f32(
                         stream,
-                        lw.qkvg.weight.ptr,
+                        lw.qkvg_w,
                         qkvg_sw_ptr,
                         1.0f32,
                         self.x0_u8.ptr,
@@ -2923,7 +3686,7 @@ impl MuseGlimmerGpuEngine {
             } else {
                 {
                     let mut x_ptr = self.h_buf.ptr;
-                    let mut w_ptr = lw.input_ln.ptr;
+                    let mut w_ptr = lw.input_ln;
                     let mut y_ptr = self.norm_buf.ptr;
                     let mut eps = MG_EPS_NORM;
                     let mut centered: i32 = 1;
@@ -2954,24 +3717,24 @@ impl MuseGlimmerGpuEngine {
                     }
                 }
                 if mg_is_single_row_1236_ir(b as u64) {
-                    let mut wq_w = lw.qkvg.w_ptr(0);
-                    let mut wq_s = lw.qkvg.sc_ptr(0);
-                    let mut q_s2 = lw.qkvg.s2(0);
-                    let mut wk_w = lw.qkvg.w_ptr(1);
-                    let mut wk_s = lw.qkvg.sc_ptr(1);
-                    let mut k_s2 = lw.qkvg.s2(1);
-                    let mut wv_w = lw.qkvg.w_ptr(2);
-                    let mut wv_s = lw.qkvg.sc_ptr(2);
-                    let mut v_s2 = lw.qkvg.s2(2);
-                    let mut wg_w = lw.qkvg.w_ptr(3);
-                    let mut wg_s = lw.qkvg.sc_ptr(3);
-                    let mut g_s2 = lw.qkvg.s2(3);
+                    let mut wq_w = lw.qkvg_w_ptr(0);
+                    let mut wq_s = lw.qkvg_sc_ptr(0);
+                    let mut q_s2 = lw.qkvg_s2[0];
+                    let mut wk_w = lw.qkvg_w_ptr(1);
+                    let mut wk_s = lw.qkvg_sc_ptr(1);
+                    let mut k_s2 = lw.qkvg_s2[1];
+                    let mut wv_w = lw.qkvg_w_ptr(2);
+                    let mut wv_s = lw.qkvg_sc_ptr(2);
+                    let mut v_s2 = lw.qkvg_s2[2];
+                    let mut wg_w = lw.qkvg_w_ptr(3);
+                    let mut wg_s = lw.qkvg_sc_ptr(3);
+                    let mut g_s2 = lw.qkvg_s2[3];
                     let mut xp = self.norm_buf.ptr;
                     let mut qp = q_buf_ptr;
                     let mut kp = k_buf_ptr;
                     let mut vp = v_buf_ptr;
                     let mut gp = gate_buf_ptr;
-                    let mut qkvg_swiz = lw.qkvg.is_swiz_i32();
+                    let mut qkvg_swiz = lw.qkvg_is_swiz;
                     let mut params: [*mut c_void; 18] = [
                         (&mut wq_w as *mut CUdeviceptr).cast(),
                         (&mut wq_s as *mut CUdeviceptr).cast(),
@@ -3020,15 +3783,15 @@ impl MuseGlimmerGpuEngine {
                         (3usize, gate_buf_ptr, MG_Q_DIM as i32),
                     ];
                     for (idx, y_p, m_dim) in specs {
-                        let mut wp = lw.qkvg.w_ptr(idx);
-                        let mut sp = lw.qkvg.sc_ptr(idx);
-                        let mut s2 = lw.qkvg.s2(idx);
+                        let mut wp = lw.qkvg_w_ptr(idx);
+                        let mut sp = lw.qkvg_sc_ptr(idx);
+                        let mut s2 = lw.qkvg_s2[idx];
                         let mut xp = self.norm_buf.ptr;
                         let mut yp = y_p;
                         let mut ma = m_dim;
                         let mut ka = MG_D as i32;
                         let mut ba = b_u32 as i32;
-                        let mut qkvg_swiz = lw.qkvg.is_swiz_i32();
+                        let mut qkvg_swiz = lw.qkvg_is_swiz;
                         let mut p: [*mut c_void; 9] = [
                             (&mut wp as *mut CUdeviceptr).cast(),
                             (&mut sp as *mut CUdeviceptr).cast(),
@@ -3076,7 +3839,8 @@ impl MuseGlimmerGpuEngine {
                         .basin_stage_v
                         .as_ref()
                         .ok_or("basin_stage_v not allocated")?;
-                    (sk[fi].ptr, sv[fi].ptr, self.max_ctx as i32)
+                    let stage_cap = (sk[fi].byte_len / (MG_KV_DIM * 2)) as i32;
+                    (sk[fi].ptr, sv[fi].ptr, stage_cap)
                 } else {
                     let off = if batched_slots {
                         0u64
@@ -3120,10 +3884,10 @@ impl MuseGlimmerGpuEngine {
 
             // 2c. QK-RMSNorm + RoPE (sliding only) + BF16 KV cache write
             let mut qkvg_rs = qkvg_stride;
-            let mut qs2 = if use_lt_qkvg { lw.qkvg.s2(0) } else { 1.0f32 };
-            let mut ks2 = if use_lt_qkvg { lw.qkvg.s2(1) } else { 1.0f32 };
-            let mut vs2 = if use_lt_qkvg { lw.qkvg.s2(2) } else { 1.0f32 };
-            let mut gs2 = if use_lt_qkvg { lw.qkvg.s2(3) } else { 1.0f32 };
+            let mut qs2 = if use_lt_qkvg { lw.qkvg_s2[0] } else { 1.0f32 };
+            let mut ks2 = if use_lt_qkvg { lw.qkvg_s2[1] } else { 1.0f32 };
+            let mut vs2 = if use_lt_qkvg { lw.qkvg_s2[2] } else { 1.0f32 };
+            let mut gs2 = if use_lt_qkvg { lw.qkvg_s2[3] } else { 1.0f32 };
             if batched_slots {
                 let mut q_ptr = q_buf_ptr;
                 let mut k_ptr = k_buf_ptr;
@@ -3246,6 +4010,9 @@ impl MuseGlimmerGpuEngine {
             ) {
                 // Issue #1262: non-final prefill chunk has written all 52 layers' K/V and all
                 // DFlash-2 taps (1,13,25,37,49); Layer-51 Global Attention + o_proj + FFN have no reader.
+                if let (Some(stager), Some(slot)) = (self.offload_stager.as_ref(), offload_slot) {
+                    stager.mark_done(stream, slot)?;
+                }
                 break;
             }
 
@@ -3702,7 +4469,7 @@ impl MuseGlimmerGpuEngine {
             if use_lt {
                 let lt = self.cublaslt.as_ref().unwrap();
                 let ws = self.lt_ws.as_ref().unwrap();
-                let o_sw_ptr = lw.o_proj.swiz_ptr().unwrap();
+                let o_sw_ptr = lw.o_proj.swiz_ptr.unwrap();
                 let mut xp = self.attn_buf.ptr;
                 let mut x0w = self.x0_u8.ptr;
                 let mut x0sw = self.x0_sc_swiz.ptr;
@@ -3737,7 +4504,7 @@ impl MuseGlimmerGpuEngine {
                 }
                 lt.gemm_nvfp4_f32(
                     stream,
-                    lw.o_proj.weight.ptr,
+                    lw.o_proj.weight_ptr,
                     o_sw_ptr,
                     lw.o_proj.scale2,
                     self.x0_u8.ptr,
@@ -3749,9 +4516,9 @@ impl MuseGlimmerGpuEngine {
                     MG_Q_DIM as i32,
                 )?;
             } else if use_b16_splitk2 {
-                self.launch_nvfp4_gemm_b16_splitk2(
+                self.launch_nvfp4_gemm_b16_splitk2_view(
                     stream,
-                    &lw.o_proj,
+                    lw.o_proj,
                     self.attn_buf.ptr,
                     self.branch_buf.ptr,
                     MG_D as i32,
@@ -3759,9 +4526,9 @@ impl MuseGlimmerGpuEngine {
                     b_u32,
                 )?;
             } else {
-                self.launch_nvfp4_gemv(
+                self.launch_nvfp4_gemv_view(
                     stream,
-                    &lw.o_proj,
+                    lw.o_proj,
                     self.attn_buf.ptr,
                     self.branch_buf.ptr,
                     MG_D as i32,
@@ -3773,10 +4540,10 @@ impl MuseGlimmerGpuEngine {
                 // Fuses post_attn_ln(branch * in_gs) + res_add + pre_ff_ln + NVFP4 quant (+ direct swizzle)!
                 let mut br_ptr = self.branch_buf.ptr;
                 let mut in_gs: CUdeviceptr = if use_lt { self.x0_gs.ptr } else { 0 };
-                let mut post_w = lw.post_attn_ln.ptr;
+                let mut post_w = lw.post_attn_ln;
                 let mut post_eps = MG_EPS_POST_NORM;
                 let mut res_ptr = self.h_buf.ptr;
-                let mut pre_w = lw.pre_ff_ln.ptr;
+                let mut pre_w = lw.pre_ff_ln;
                 let mut pre_eps = MG_EPS_NORM;
                 let mut x0w = self.x0_u8.ptr;
                 let mut x0s: CUdeviceptr = if use_lt { 0 } else { self.x0_sc.ptr };
@@ -3825,7 +4592,7 @@ impl MuseGlimmerGpuEngine {
                 }
             } else {
                 let mut br_ptr = self.branch_buf.ptr;
-                let mut w_ptr = lw.post_attn_ln.ptr;
+                let mut w_ptr = lw.post_attn_ln;
                 let mut res_ptr = self.h_buf.ptr;
                 let mut eps = MG_EPS_POST_NORM;
                 let mut params: [*mut c_void; 4] = [
@@ -3859,13 +4626,13 @@ impl MuseGlimmerGpuEngine {
                 if use_lt {
                     let lt = self.cublaslt.as_ref().unwrap();
                     let ws = self.lt_ws.as_ref().unwrap();
-                    let gu_sw_ptr = lw.mlp_gu.swiz_ptr().unwrap();
-                    let wd_sw_ptr = lw.mlp_down.swiz_ptr().unwrap();
+                    let gu_sw_ptr = lw.mlp_gu_swiz.unwrap();
+                    let wd_sw_ptr = lw.mlp_down.swiz_ptr.unwrap();
                     // Single fused Gate+Up (39936 x 6656) BF16 cuBLASLt NVFP4 GEMM (134 us = 1,115 GB/s; >1.0 PFLOPS prefill!)
                     // -> fused SMEM SwiGLU + NVFP4 Quant + Swizzle -> direct cuBLASLt Down!
                     lt.gemm_nvfp4_bf16(
                         stream,
-                        lw.mlp_gu.weight.ptr,
+                        lw.mlp_gu_w,
                         gu_sw_ptr,
                         1.0f32,
                         self.x0_u8.ptr,
@@ -3879,8 +4646,8 @@ impl MuseGlimmerGpuEngine {
                     {
                         let mut gup = self.mlp_gu_bf16.ptr;
                         let mut in_gs = self.x0_gs.ptr;
-                        let mut g_s2 = lw.mlp_gu.s2(0);
-                        let mut u_s2 = lw.mlp_gu.s2(1);
+                        let mut g_s2 = lw.mlp_gu_s2[0];
+                        let mut u_s2 = lw.mlp_gu_s2[1];
                         let mut x0w = self.x0_u8.ptr;
                         let mut x0sw = self.x0_sc_swiz.ptr;
                         let mut out_gs = self.x0_gs.ptr;
@@ -3916,7 +4683,7 @@ impl MuseGlimmerGpuEngine {
                     }
                     lt.gemm_nvfp4_f32(
                         stream,
-                        lw.mlp_down.weight.ptr,
+                        lw.mlp_down.weight_ptr,
                         wd_sw_ptr,
                         lw.mlp_down.scale2,
                         self.x0_u8.ptr,
@@ -3928,12 +4695,12 @@ impl MuseGlimmerGpuEngine {
                         MG_INTER as i32,
                     )?;
                 } else {
-                    let mut wg_w = lw.mlp_gu.w_ptr(0);
-                    let mut wg_s = lw.mlp_gu.sc_ptr(0);
-                    let mut wg_s2 = lw.mlp_gu.s2(0);
-                    let mut wu_w = lw.mlp_gu.w_ptr(1);
-                    let mut wu_s = lw.mlp_gu.sc_ptr(1);
-                    let mut wu_s2 = lw.mlp_gu.s2(1);
+                    let mut wg_w = lw.mlp_gu_w_ptr(0);
+                    let mut wg_s = lw.mlp_gu_sc_ptr(0);
+                    let mut wg_s2 = lw.mlp_gu_s2[0];
+                    let mut wu_w = lw.mlp_gu_w_ptr(1);
+                    let mut wu_s = lw.mlp_gu_sc_ptr(1);
+                    let mut wu_s2 = lw.mlp_gu_s2[1];
                     let mut x0w = self.x0_u8.ptr;
                     let mut x0s = self.x0_sc.ptr;
                     let mut x0g = self.x0_gs.ptr;
@@ -3944,7 +4711,7 @@ impl MuseGlimmerGpuEngine {
                     let mut m_arg = MG_INTER as i32;
                     let mut k_arg = MG_D as i32;
                     let mut b_arg = b_u32 as i32;
-                    let mut gu_swiz = lw.mlp_gu.is_swiz_i32();
+                    let mut gu_swiz = lw.mlp_gu_is_swiz;
                     let mut params: [*mut c_void; 17] = [
                         (&mut wg_w as *mut CUdeviceptr).cast(),
                         (&mut wg_s as *mut CUdeviceptr).cast(),
@@ -4008,9 +4775,9 @@ impl MuseGlimmerGpuEngine {
                         )?;
                     }
                     if use_b16_splitk2 {
-                        self.launch_nvfp4_gemm_b16_splitk2(
+                        self.launch_nvfp4_gemm_b16_splitk2_view(
                             stream,
-                            &lw.mlp_down,
+                            lw.mlp_down,
                             self.mlp_mid.ptr,
                             self.branch_buf.ptr,
                             MG_D as i32,
@@ -4018,9 +4785,9 @@ impl MuseGlimmerGpuEngine {
                             b_u32,
                         )?;
                     } else {
-                        self.launch_nvfp4_gemv(
+                        self.launch_nvfp4_gemv_view(
                             stream,
-                            &lw.mlp_down,
+                            lw.mlp_down,
                             self.mlp_mid.ptr,
                             self.branch_buf.ptr,
                             MG_D as i32,
@@ -4032,7 +4799,7 @@ impl MuseGlimmerGpuEngine {
             } else {
                 {
                     let mut x_ptr = self.h_buf.ptr;
-                    let mut w_ptr = lw.pre_ff_ln.ptr;
+                    let mut w_ptr = lw.pre_ff_ln;
                     let mut y_ptr = self.norm_buf.ptr;
                     let mut eps = MG_EPS_NORM;
                     let mut centered: i32 = 1;
@@ -4063,17 +4830,17 @@ impl MuseGlimmerGpuEngine {
                     }
                 }
                 {
-                    let mut wg_w = lw.mlp_gu.w_ptr(0);
-                    let mut wg_s = lw.mlp_gu.sc_ptr(0);
-                    let mut wg_s2 = lw.mlp_gu.s2(0);
-                    let mut wu_w = lw.mlp_gu.w_ptr(1);
-                    let mut wu_s = lw.mlp_gu.sc_ptr(1);
-                    let mut wu_s2 = lw.mlp_gu.s2(1);
+                    let mut wg_w = lw.mlp_gu_w_ptr(0);
+                    let mut wg_s = lw.mlp_gu_sc_ptr(0);
+                    let mut wg_s2 = lw.mlp_gu_s2[0];
+                    let mut wu_w = lw.mlp_gu_w_ptr(1);
+                    let mut wu_s = lw.mlp_gu_sc_ptr(1);
+                    let mut wu_s2 = lw.mlp_gu_s2[1];
                     let mut xp = self.norm_buf.ptr;
                     let mut mp = self.mlp_mid.ptr;
                     let mut ma = MG_INTER as i32;
                     let mut ka = MG_D as i32;
-                    let mut gu_swiz = lw.mlp_gu.is_swiz_i32();
+                    let mut gu_swiz = lw.mlp_gu_is_swiz;
                     if mg_is_single_row_1236_ir(b as u64) {
                         let mut p: [*mut c_void; 11] = [
                             (&mut wg_w as *mut CUdeviceptr).cast(),
@@ -4142,9 +4909,9 @@ impl MuseGlimmerGpuEngine {
                         }
                     }
                 }
-                self.launch_nvfp4_gemv(
+                self.launch_nvfp4_gemv_view(
                     stream,
-                    &lw.mlp_down,
+                    lw.mlp_down,
                     self.mlp_mid.ptr,
                     self.branch_buf.ptr,
                     MG_D as i32,
@@ -4159,11 +4926,11 @@ impl MuseGlimmerGpuEngine {
                 let need_x1_next = has_next && !mg_is_w4a4_batch32_1236_ir(b as u64);
                 let mut br_ptr = self.branch_buf.ptr;
                 let mut in_gs: CUdeviceptr = if use_lt { self.x0_gs.ptr } else { 0 };
-                let mut post_w = lw.post_ff_ln.ptr;
+                let mut post_w = lw.post_ff_ln;
                 let mut post_eps = MG_EPS_POST_NORM;
                 let mut res_ptr = self.h_buf.ptr;
                 let mut pre_w: CUdeviceptr = if has_next {
-                    self.layers[l + 1].input_ln.ptr
+                    self.layers[l + 1].input_ln_ptr()
                 } else {
                     0
                 };
@@ -4227,7 +4994,7 @@ impl MuseGlimmerGpuEngine {
                 }
             } else {
                 let mut br_ptr = self.branch_buf.ptr;
-                let mut w_ptr = lw.post_ff_ln.ptr;
+                let mut w_ptr = lw.post_ff_ln;
                 let mut res_ptr = self.h_buf.ptr;
                 let mut eps = MG_EPS_POST_NORM;
                 let mut params: [*mut c_void; 4] = [
@@ -4287,6 +5054,15 @@ impl MuseGlimmerGpuEngine {
                             )?;
                         }
                     }
+                }
+            }
+
+            // Plan A (#1293): signal staging slot reuse and enqueue async H2D of layer `l + 2`.
+            if let (Some(stager), Some(slot)) = (self.offload_stager.as_ref(), offload_slot) {
+                stager.mark_done(stream, slot)?;
+                let next_l = l + MG_OFFLOAD_STAGING_SLOTS_SSOT;
+                if let Some(MgLayerWeightLoc::Offloaded(next_off)) = self.layers.get(next_l) {
+                    stager.prefetch(next_off, slot)?;
                 }
             }
         }
@@ -4534,12 +5310,37 @@ impl MuseGlimmerGpuEngine {
             ));
         }
         if use_basin_stage && self.basin_stage_k.is_none() {
-            let stage_bytes = self.max_ctx * MG_KV_DIM * 2;
+            let stage_cap = if self.use_host_mapped {
+                (cur_pos + tokens.len())
+                    .max(self.chunk_cap)
+                    .min(self.max_ctx)
+            } else {
+                self.max_ctx
+            };
+            let stage_bytes = stage_cap * MG_KV_DIM * 2;
+            let total_stage_bytes = MG_FULL_LAYERS * 2 * stage_bytes;
+            // Prefer GPU VRAM for `basin_stage` whenever it fits with >=192 MiB headroom (avoids
+            // O(L^2) PCIe zero-copy FA2 reads on 16K prefill -> 6x faster!), and seamlessly spill
+            // to Host-Mapped pinned DDR for 32K–128K prompts so 16 GB GPUs never OOM (#1293).
+            let headroom: usize = 192 * 1024 * 1024;
+            let stage_mapped = self
+                .ctx
+                .mem_info()
+                .map(|(f, _)| f < total_stage_bytes + headroom)
+                .unwrap_or(self.use_host_mapped);
             let mut sk = Vec::with_capacity(MG_FULL_LAYERS);
             let mut sv = Vec::with_capacity(MG_FULL_LAYERS);
             for _ in 0..MG_FULL_LAYERS {
-                sk.push(DeviceBuf::alloc_zeroed(&self.ctx, stage_bytes)?);
-                sv.push(DeviceBuf::alloc_zeroed(&self.ctx, stage_bytes)?);
+                sk.push(GpuOrMappedBuf::alloc_zeroed_auto(
+                    &self.ctx,
+                    stage_bytes,
+                    stage_mapped,
+                )?);
+                sv.push(GpuOrMappedBuf::alloc_zeroed_auto(
+                    &self.ctx,
+                    stage_bytes,
+                    stage_mapped,
+                )?);
             }
             self.basin_stage_k = Some(sk);
             self.basin_stage_v = Some(sv);
@@ -4548,9 +5349,10 @@ impl MuseGlimmerGpuEngine {
                 MG_FULL_LAYERS * MG_HEADS * MG_HEAD_DIM * 4,
             )?);
             eprintln!(
-                "[muse-glimmer-basinkv] allocated shared prefill staging ({:.2} GiB for max_ctx={})",
-                (MG_FULL_LAYERS * 2 * stage_bytes) as f64 / (1024.0 * 1024.0 * 1024.0),
-                self.max_ctx
+                "[muse-glimmer-basinkv] allocated shared prefill staging ({:.2} GiB for stage_cap={}, host_mapped={})",
+                total_stage_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                stage_cap,
+                stage_mapped
             );
         }
         // Issue #1235 / v3.7.0: skip leading overwritten DFlash-2 tap commits for ANY slot!
@@ -4635,24 +5437,20 @@ impl MuseGlimmerGpuEngine {
             let mut hk_all = vec![vec![0u16; n_toks * row_elems]; MG_FULL_LAYERS];
             let mut hv_all = vec![vec![0u16; n_toks * row_elems]; MG_FULL_LAYERS];
             for fi in 0..MG_FULL_LAYERS {
-                unsafe {
-                    check_cu(
-                        (self.ctx.api.cuMemcpyDtoH_v2)(
-                            hk_all[fi].as_mut_ptr().cast(),
-                            sk[fi].ptr,
-                            copy_bytes,
-                        ),
-                        "cuMemcpyDtoH(basin_stage_k)",
-                    )?;
-                    check_cu(
-                        (self.ctx.api.cuMemcpyDtoH_v2)(
-                            hv_all[fi].as_mut_ptr().cast(),
-                            sv[fi].ptr,
-                            copy_bytes,
-                        ),
-                        "cuMemcpyDtoH(basin_stage_v)",
-                    )?;
-                }
+                let kb = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        hk_all[fi].as_mut_ptr().cast::<u8>(),
+                        copy_bytes,
+                    )
+                };
+                let vb = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        hv_all[fi].as_mut_ptr().cast::<u8>(),
+                        copy_bytes,
+                    )
+                };
+                sk[fi].copy_to_host_bytes(kb)?;
+                sv[fi].copy_to_host_bytes(vb)?;
             }
             let mut out_k_all = vec![vec![0u16; cfg.working_set * row_elems]; MG_FULL_LAYERS];
             let mut out_v_all = vec![vec![0u16; cfg.working_set * row_elems]; MG_FULL_LAYERS];
@@ -4747,6 +5545,10 @@ impl MuseGlimmerGpuEngine {
                 (MG_FULL_LAYERS * 2 * eff_len * row_elems * 2) as f64 / (1024.0 * 1024.0),
                 t_b.elapsed().as_secs_f64() * 1000.0
             );
+            if self.use_host_mapped {
+                self.basin_stage_k = None;
+                self.basin_stage_v = None;
+            }
         }
         self.slot_pos[slot] = cur_pos;
         if slot == 0 {
@@ -6453,6 +7255,44 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn mg_16gb_recipe_ssot_planner_invariants() {
+        assert_eq!(MG_LAYER_UNIFIED_BYTES_SSOT, 272_203_776);
+        assert_eq!(MG_OFFLOAD_STAGING_SLOTS_SSOT, 2);
+        // 32 GB GPU: all 52 layers resident, 0 offloaded, Host-Mapped disabled by default.
+        let r32 = mg_16gb_auto_resident_layers_1293_ir(
+            31_000 * 1024 * 1024,
+            MG_LAYER_UNIFIED_BYTES_SSOT as u64,
+            MG_16GB_RESERVE_BYTES_SSOT as u64,
+            MG_LAYERS as u64,
+        );
+        assert_eq!(r32, 52);
+        assert!(!mg_use_host_mapped_16gb_1293_ir(
+            32 * 1024 * 1024 * 1024,
+            false,
+            r32,
+        ));
+        // 16 GB RTX 5070 Ti: 14,500 MiB free after lm_head -> 42 resident + 10 offloaded + 2 staging.
+        let r16 = mg_16gb_auto_resident_layers_1293_ir(
+            14_500 * 1024 * 1024,
+            MG_LAYER_UNIFIED_BYTES_SSOT as u64,
+            MG_16GB_RESERVE_BYTES_SSOT as u64,
+            MG_LAYERS as u64,
+        );
+        assert_eq!(r16, 42);
+        assert!(mg_use_host_mapped_16gb_1293_ir(
+            16_303 * 1024 * 1024,
+            true,
+            r16,
+        ));
+        // Adjacent offloaded layers strictly alternate staging slots 0 and 1.
+        for l in r16..(MG_LAYERS as u64 - 1) {
+            let s0 = mg_offload_stage_slot_1293_ir(l, r16);
+            let s1 = mg_offload_stage_slot_1293_ir(l + 1, r16);
+            assert!(s0 < 2 && s1 < 2 && s0 != s1);
         }
     }
 }

@@ -703,6 +703,10 @@ pub const NC_TEKKEN_CLASS_NUMBER_SSOT: u8 = 5;
 pub const NC_TEKKEN_CLASS_SPACE_SSOT: u8 = 6;
 pub const MG_ARGMAX_TILE_ELEMS_SSOT: usize = 1024;
 pub const MG_ARGMAX_TILES_SSOT: usize = 198;
+pub const MG_LAYER_UNIFIED_BYTES_SSOT: usize = 272203776;
+pub const MG_OFFLOAD_STAGING_SLOTS_SSOT: usize = 2;
+pub const MG_16GB_TIER_THRESHOLD_BYTES_SSOT: usize = 21474836480;
+pub const MG_16GB_RESERVE_BYTES_SSOT: usize = 3221225472;
 
 /// SSOT Qwen3.8/Qwen4 Looped Adapter, DMTP & SuffixDrafter constants (`#1259`).
 pub const Q38_LOOP_CORE_START_SSOT: usize = 16;
