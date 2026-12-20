@@ -86,6 +86,7 @@ def irMgPrefixReusePlan1278Fn : FnDecl :=
     modulo `2048 + B` (because `0 < w - k < 2048 + B`). -/
 theorem mg_prefix_reuse_target_swa_ring_disjoint_1278
     (P B k w : Nat)
+    (hP : 2047 ≤ P)
     (hKLo : P - 2047 ≤ k) (hKHi : k < P)
     (hWLo : P ≤ w) (hWHi : w < P + B) :
     k % (2048 + B) ≠ w % (2048 + B) := by
@@ -115,6 +116,7 @@ theorem mg_prefix_reuse_target_swa_ring_disjoint_1278
     position `k ∈ [N - 2047, P)` modulo `2112` (since `0 < w - k < 2048 < 2112`). -/
 theorem mg_prefix_reuse_df2_ring_disjoint_1278
     (P N D k w : Nat)
+    (hN : 2047 ≤ N)
     (hDN : D ≤ N)
     (hKLo : N - 2047 ≤ k) (hKHi : k < P)
     (hWLo : P ≤ w) (hWHi : w < D) :
