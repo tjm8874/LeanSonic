@@ -4,7 +4,7 @@ Target reference: **Basalt Community `#run-490`** (`Mistral-5-Nano`, `MXFP4`, `K
 
 ## Testbed
 
-- **Host**: `cuda01` — AMD Ryzen 9 9900X (12c/24t, AVX-512), `186 GiB` DDR5
+- **Host**: Blackwell Linux workstation — AMD Ryzen 9 9900X (12c/24t, AVX-512), `186 GiB` DDR5
 - **GPU 0**: `NVIDIA RTX PRO 4500 Blackwell` (`32 GiB`, `200 W`, `896 GB/s` GDDR7, PCIe 4.0 x16 `26.25 GB/s` measured H2D)
 - **GPU 1**: `NVIDIA RTX PRO 5000 72GB Blackwell` (`72 GiB`, `300 W`, `1,344 GB/s` GDDR7, On-VRAM)
 - **Model**: `mistralai/NemoChonk-Nano-95B-A7B-Preview` (`72` sublayers: `32` GDP `r=3` + `8` DSA NoPE MQA `topk=2048` + `4` Dense + `28` Latent MoE `512x10` + Native MTP)
