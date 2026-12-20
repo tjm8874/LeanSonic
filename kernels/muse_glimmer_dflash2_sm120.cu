@@ -1403,7 +1403,8 @@ extern "C" __global__ void __launch_bounds__(512) mg_df2_select(
     const uint32_t* __restrict__ succ,     // [202048, 128] BF16 pairs
     int32_t* __restrict__ draft_ids_base,  // [n_slots * (n_draft + 1)]
     const int32_t* __restrict__ anchors_opt,
-    int n_draft) {
+    int n_draft,
+    float* __restrict__ draft_probs_opt) { // optional [n_draft] top-16 softmax prob (#1260)
     const int slot_i = static_cast<int>(blockIdx.x);
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -1459,6 +1460,14 @@ extern "C" __global__ void __launch_bounds__(512) mg_df2_select(
             const int chosen = s_id[best];
             s_prev = chosen;
             draft_ids[d + 1] = chosen;
+            if (draft_probs_opt != nullptr && slot_i == 0) {
+                float sum_exp = 0.0f;
+                for (int c = 0; c < 16; ++c) {
+                    const float diff = s_sc[c] - bv;
+                    sum_exp += (diff > -80.0f) ? df_fast_exp(diff) : 0.0f;
+                }
+                draft_probs_opt[d] = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 1.0f;
+            }
         }
         __syncthreads();
     }

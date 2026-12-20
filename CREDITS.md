@@ -1664,3 +1664,10 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   proofs (`ir_mg_prefill_stop_only_at_final_global_layer_1262` in
   `spec/LeanSonic/Proofs/MuseGlimmerSsotV370.lean`) were authored completely from scratch; zero
   external code was copied.
+- **Long-context solo DFlash-2 adaptive verification width (`#1260`):** Clean-room architectural
+  inspiration from *Basalt* (`jesdga95/basalt#3519`, MIT License — *museglimmer: size solo
+  verification trees by expected throughput*). LeanSonic's top-16 softmax probability emission in
+  `mg_df2_select` (`kernels/muse_glimmer_dflash2_sm120.cu`), 4-bucket `{2,4,8,16}` lazy CUDA Graph
+  controller (`SoloAdaptiveVerifyController` in `crates/leansonic-core/src/muse_glimmer_gpu/mod.rs`),
+  single-wave Split-KV / `cuBLASLt` `lm_head` dispatch, and Lean 4 `LowRustIR` proofs
+  (`MuseGlimmerSsotV370.lean`) were authored completely from scratch; zero external code was copied.

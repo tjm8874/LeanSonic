@@ -5649,6 +5649,54 @@ pub const fn mg_prefill_stop_after_last_kv_1262_ir(prefill_kv_only: bool, run_lm
     (prefill_kv_only && ((!(run_lm_head)) && ((!(batched_slots)) && ((!(use_basin_stage)) && ((layer) == (51u64))))))
 }
 
+/// SSOT #1260: routes solo verify buckets b in {2..16} (Global + SWA) and b == 1 (Global) to Split-KV TC attention.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_use_solo_splitkv_verify_1260_ir(b: u64, is_full: bool) -> bool {
+    ((((2u64) <= (b)) && ((b) <= (16u64))) || (is_full && ((b) == (1u64))))
+}
+
+/// SSOT #1260: enables fused 2-term W4A4 `b16` kernels for `b >= 2` to guarantee 0-ULP parity across {2,4,8,16}.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_use_solo_w4a4_fused_1260_ir(b: u64) -> bool {
+    ((2u64) <= (b))
+}
+
+/// SSOT #1260: extends `cuBLASLt` NVFP4 `lm_head` (`M >= 65536`) to all verify buckets `b >= 2`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_use_lt_lm_head_1260_ir(b: u64, m: u64, k: u64, chunk_cap: u64) -> bool {
+    ((((((2u64) <= (b)) && ((65536u64) <= (m))) || (((32u64) <= (b)) && ((1024u64) < (m)))) && (((({ let _d = 16u64; if _d == 0u64 { 0u64 } else { (b).div_ceil(_d) } })).saturating_mul(16u64)) <= (chunk_cap))) && (((match (k).checked_rem(64u64) { Some(v) => v, None => 0u64 })) == (0u64)))
+}
+
+/// SSOT #1260: maps solo verify bucket index `0..3` to width `{2, 4, 8, 16}`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_solo_verify_bucket_width_1260_ir(idx: u64) -> u64 {
+    (if ((idx) == (0u64)) { 2u64 } else { (if ((idx) == (1u64)) { 4u64 } else { (if ((idx) == (2u64)) { 8u64 } else { 16u64 }) }) })
+}
+
+/// SSOT #1260: maps solo verify width `k` to bucket index `0..3` (`<=2->0, <=4->1, <=8->2, else 3`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_solo_verify_bucket_idx_1260_ir(k: u64) -> u64 {
+    (if ((k) <= (2u64)) { 0u64 } else { (if ((k) <= (4u64)) { 1u64 } else { (if ((k) <= (8u64)) { 2u64 } else { 3u64 }) }) })
+}
+
+/// SSOT #1260: selects solo verify bucket `0..3` (`{2,4,8,16}`) by expected throughput when `pos >= 8192`, else `3` (`k=16`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_solo_adaptive_select_bucket_1260_ir(pos: u64, r0: u64, r1: u64, r2: u64, r3: u64) -> u64 {
+    (if ((pos) < (8192u64)) { 3u64 } else { (if (((r2) <= (r3)) && (((r1) <= (r3)) && ((r0) <= (r3)))) { 3u64 } else { (if (((r1) <= (r2)) && ((r0) <= (r2))) { 2u64 } else { (if ((r0) <= (r1)) { 1u64 } else { 0u64 }) }) }) })
+}
+
 /// Caps speculative draft width k by rem_new - 1 and (when thinking with budget) rem_budget - 1 (#1210).
 #[inline]
 #[rustfmt::skip]
