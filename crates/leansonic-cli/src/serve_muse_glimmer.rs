@@ -9,13 +9,14 @@ use std::time::{Duration, Instant};
 
 use leansonic_core::generated_low_ir::{
     mg_bare_header_fits_1261_ir, mg_batch_max_slots_1236_ir, mg_batch_prefill_done_1236_ir,
-    mg_batch_should_finish_1236_ir, mg_both_empty_1236_ir, mg_can_dispatch_slot_1236_ir,
-    mg_can_wait_batch_1236_ir, mg_channel_next_state_with_bare_1261_ir,
-    mg_header_or_bare_recipient_is_self_1261_ir, mg_interleave_burst_steps_v370_ir,
-    mg_is_batched_mode_1236_ir, mg_is_channel_message_tok_1236_ir, mg_is_channel_reset_tok_1236_ir,
-    mg_is_control_tok_1236_ir, mg_is_long_prompt_v370_ir, mg_is_stop_tok_1236_ir,
-    mg_max_new_clamped_1236_ir, mg_non_empty_1236_ir, mg_prompt_exceeds_ctx_1236_ir,
-    mg_reasoning_strength_1236_ir, mg_should_defer_long_prompt_v370_ir, mg_slot_in_bounds_1236_ir,
+    mg_batch_should_finish_1236_ir, mg_both_empty_1236_ir, mg_budget_accept_cap_1275_ir,
+    mg_can_dispatch_slot_1236_ir, mg_can_wait_batch_1236_ir,
+    mg_channel_next_state_with_budget_1275_ir, mg_header_or_bare_recipient_is_self_1261_ir,
+    mg_interleave_burst_steps_v370_ir, mg_is_batched_mode_1236_ir,
+    mg_is_channel_message_tok_1236_ir, mg_is_channel_reset_tok_1236_ir, mg_is_control_tok_1236_ir,
+    mg_is_long_prompt_v370_ir, mg_is_stop_tok_1236_ir, mg_max_new_clamped_1236_ir,
+    mg_non_empty_1236_ir, mg_prompt_exceeds_ctx_1236_ir, mg_reasoning_strength_1236_ir,
+    mg_should_defer_long_prompt_v370_ir, mg_slot_in_bounds_1236_ir,
 };
 use leansonic_core::generated_spec::{
     MG_BARE_HEADER_MAX_BYTES_SSOT, MG_LONG_PROMPT_INTERLEAVE_THRESHOLD_SSOT, MG_TOK_BOS_SSOT,
@@ -24,8 +25,8 @@ use leansonic_core::generated_spec::{
 use leansonic_core::muse_glimmer_gpu::MuseGlimmerGpuEngine;
 use leansonic_core::qwen_bpe::QwenBpeTokenizer;
 use leansonic_core::serving::{
-    FinishReason, GenerationOutput, GenerationRequest, OpenAiUsage, PreStreamError, ServingBackend,
-    StreamDelta,
+    FinishReason, GenerationOutput, GenerationRequest, OpenAiUsage, PreStreamError,
+    ReasoningBudgetGuard, ServingBackend, StreamDelta,
 };
 
 // Special token IDs from Lean 4 SSOT (`MuseGlimmerSsot1236.lean`, verified against `tokenizer.json`)
@@ -275,11 +276,25 @@ fn classify_bare_header(s: &str) -> BareHeaderMatch {
     }
 }
 
+/// Builds the deterministic forced-close transition sequence (`#1275`, `basalt#3523`):
+/// `<|eom|><|start|>assistant to=user<|message|>` so the model lands directly inside the visible
+/// user channel instead of choosing `to=self` again after reasoning-budget exhaustion.
+pub fn build_mg_budget_close_tokens(tok: &QwenBpeTokenizer) -> Vec<u32> {
+    let mut seq = Vec::with_capacity(8);
+    seq.push(MG_TOK_EOM);
+    seq.push(MG_TOK_START);
+    seq.extend(tok.encode_plain("assistant to=user"));
+    seq.push(MG_TOK_MESSAGE);
+    seq
+}
+
 /// Streaming channel decoder for `Muse-Glimmer-1.5` assistant turns:
 /// separates `to=self<|message|>...<|eom|>` (`Reasoning`) from `to=user<|message|>...<|eot|>` (`Visible`),
-/// including bare `to=<recipient><|message|>` transitions without preceding `<|start|>`/`<|eom|>` (`#1261`).
+/// including bare `to=<recipient><|message|>` transitions without preceding `<|start|>`/`<|eom|>` (`#1261`),
+/// and irreversible non-reentry lockout once `reasoning_budget_tokens` is exhausted (`#1275`).
 pub struct MgChannelDecoder {
     state: MgChannelState,
+    budget_closed: bool,
     header_buf: String,
     bare_hold: String,
     prev_word_char: bool,
@@ -292,6 +307,7 @@ impl MgChannelDecoder {
     pub fn new() -> Self {
         Self {
             state: MgChannelState::Header,
+            budget_closed: false,
             header_buf: String::new(),
             bare_hold: String::with_capacity(MG_BARE_HEADER_MAX_BYTES_SSOT),
             prev_word_char: false,
@@ -299,6 +315,21 @@ impl MgChannelDecoder {
             visible: String::new(),
             reasoning: String::new(),
         }
+    }
+
+    #[inline]
+    pub fn is_reasoning(&self) -> bool {
+        self.state == MgChannelState::Reasoning
+    }
+
+    #[inline]
+    pub fn budget_closed(&self) -> bool {
+        self.budget_closed
+    }
+
+    #[inline]
+    pub fn set_budget_closed(&mut self, closed: bool) {
+        self.budget_closed = closed;
     }
 
     fn drain_valid_utf8(&mut self) -> String {
@@ -422,12 +453,13 @@ impl MgChannelDecoder {
             self.flush_bare_hold(&mut on_event);
             self.header_buf.clear();
             self.prev_word_char = false;
-            self.state = MgChannelState::from_ir(mg_channel_next_state_with_bare_1261_ir(
+            self.state = MgChannelState::from_ir(mg_channel_next_state_with_budget_1275_ir(
                 self.state as u64,
                 id as u64,
                 false,
                 false,
                 false,
+                self.budget_closed,
             ));
             return;
         }
@@ -464,12 +496,13 @@ impl MgChannelDecoder {
             } else if !in_header {
                 self.flush_bare_hold(&mut on_event);
             }
-            self.state = MgChannelState::from_ir(mg_channel_next_state_with_bare_1261_ir(
+            self.state = MgChannelState::from_ir(mg_channel_next_state_with_budget_1275_ir(
                 self.state as u64,
                 id as u64,
                 header_is_self,
                 bare_matched,
                 bare_is_self,
+                self.budget_closed,
             ));
             self.header_buf.clear();
             if in_header {
@@ -529,6 +562,7 @@ impl MgChannelDecoder {
 
 enum MgBatchEvent {
     Token(u32),
+    BudgetClosed,
     Done(bool),
     Error(String),
 }
@@ -536,6 +570,7 @@ enum MgBatchEvent {
 struct MgBatchJob {
     prompt: Vec<u32>,
     max_new: usize,
+    reasoning_budget_tokens: Option<usize>,
     events: Sender<MgBatchEvent>,
     cancel: Arc<AtomicBool>,
 }
@@ -545,16 +580,38 @@ struct MgActiveSlot {
     cur_tok: u32,
     emitted: usize,
     max_new: usize,
+    budget_guard: ReasoningBudgetGuard,
+    budget_dec: Option<MgChannelDecoder>,
     events: Sender<MgBatchEvent>,
     cancel: Arc<AtomicBool>,
 }
 
+/// Checks whether a single newly generated token triggers `ReasoningBudgetGuard` closure (`#1275`).
+fn observe_mg_budget_token(
+    tok: &QwenBpeTokenizer,
+    dec: &mut MgChannelDecoder,
+    guard: &mut ReasoningBudgetGuard,
+    tok_id: u32,
+) -> bool {
+    dec.push_token(tok, tok_id, |_| {});
+    if dec.is_reasoning() && !dec.budget_closed() && !mg_is_control_tok_1236_ir(tok_id as u64) {
+        let (_take, close_now) = guard.accept_thinking_batch(1);
+        if close_now {
+            dec.set_budget_closed(true);
+            return true;
+        }
+    }
+    false
+}
+
 fn spawn_mg_batch_scheduler(
     mut engine: MuseGlimmerGpuEngine,
+    tok: Arc<QwenBpeTokenizer>,
     use_dflash2: bool,
 ) -> Sender<MgBatchJob> {
     let (tx, rx): (Sender<MgBatchJob>, Receiver<MgBatchJob>) = mpsc::channel();
     thread::spawn(move || {
+        let close_seq = build_mg_budget_close_tokens(&tok);
         let max_slots = mg_batch_max_slots_1236_ir(engine.max_slots() as u64) as usize;
         let mut free_slots: Vec<usize> = (0..max_slots).rev().collect();
         let mut active: Vec<MgActiveSlot> = Vec::with_capacity(max_slots);
@@ -613,11 +670,25 @@ fn spawn_mg_batch_scheduler(
                             let _ = job.events.send(MgBatchEvent::Done(hit_stop));
                             free_slots.push(slot);
                         } else {
+                            let mut budget_guard =
+                                ReasoningBudgetGuard::new(job.reasoning_budget_tokens);
+                            let mut budget_dec =
+                                job.reasoning_budget_tokens.map(|_| MgChannelDecoder::new());
+                            if let Some(ref mut bdec) = budget_dec {
+                                let _ = observe_mg_budget_token(
+                                    &tok,
+                                    bdec,
+                                    &mut budget_guard,
+                                    first_tok,
+                                );
+                            }
                             active.push(MgActiveSlot {
                                 slot,
                                 cur_tok: first_tok,
                                 emitted: 1,
                                 max_new: job.max_new,
+                                budget_guard,
+                                budget_dec,
                                 events: job.events,
                                 cancel: job.cancel,
                             });
@@ -666,12 +737,25 @@ fn spawn_mg_batch_scheduler(
                             out_idx += 1;
                             let mut finished = false;
                             let mut stopped = false;
-                            for &tok in acc {
-                                let hit_stop = mg_is_stop_tok_1236_ir(tok as u64);
-                                active[i].cur_tok = tok;
+                            let mut budget_cut_at: Option<usize> = None;
+                            let _cap = mg_budget_accept_cap_1275_ir(
+                                acc.len() as u64,
+                                active[i].budget_dec.is_some(),
+                                active[i]
+                                    .budget_guard
+                                    .remaining_thinking()
+                                    .unwrap_or(acc.len()) as u64,
+                                active[i]
+                                    .budget_dec
+                                    .as_ref()
+                                    .is_some_and(|d| d.is_reasoning()),
+                            );
+                            for (k, &tid) in acc.iter().enumerate() {
+                                let hit_stop = mg_is_stop_tok_1236_ir(tid as u64);
+                                active[i].cur_tok = tid;
                                 active[i].emitted += 1;
                                 let send_ok =
-                                    active[i].events.send(MgBatchEvent::Token(tok)).is_ok();
+                                    active[i].events.send(MgBatchEvent::Token(tid)).is_ok();
                                 if mg_batch_should_finish_1236_ir(
                                     send_ok,
                                     hit_stop,
@@ -681,6 +765,59 @@ fn spawn_mg_batch_scheduler(
                                     finished = true;
                                     stopped = hit_stop;
                                     break;
+                                }
+                                let trigger_close = {
+                                    let slot_ref = &mut active[i];
+                                    if let Some(ref mut bdec) = slot_ref.budget_dec {
+                                        observe_mg_budget_token(
+                                            &tok,
+                                            bdec,
+                                            &mut slot_ref.budget_guard,
+                                            tid,
+                                        )
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if trigger_close {
+                                    budget_cut_at = Some(k + 1);
+                                    break;
+                                }
+                            }
+                            if !finished {
+                                if let Some(keep) = budget_cut_at {
+                                    let slot_id = active[i].slot;
+                                    let drop_n = acc.len().saturating_sub(keep);
+                                    engine.rollback_slot(slot_id, drop_n);
+                                    active[i].budget_dec = None;
+                                    let _ = active[i].events.send(MgBatchEvent::BudgetClosed);
+                                    for &ct in &close_seq {
+                                        let _ = active[i].events.send(MgBatchEvent::Token(ct));
+                                    }
+                                    match engine.prefill_slot(slot_id, &close_seq) {
+                                        Ok(next_tok) => {
+                                            let hit_stop = mg_is_stop_tok_1236_ir(next_tok as u64);
+                                            active[i].cur_tok = next_tok;
+                                            active[i].emitted += 1;
+                                            let send_ok = active[i]
+                                                .events
+                                                .send(MgBatchEvent::Token(next_tok))
+                                                .is_ok();
+                                            if mg_batch_should_finish_1236_ir(
+                                                send_ok,
+                                                hit_stop,
+                                                active[i].emitted as u64,
+                                                active[i].max_new as u64,
+                                            ) {
+                                                finished = true;
+                                                stopped = hit_stop;
+                                            }
+                                        }
+                                        Err(e) => {
+                                            let _ = active[i].events.send(MgBatchEvent::Error(e));
+                                            finished = true;
+                                        }
+                                    }
                                 }
                             }
                             if finished {
@@ -718,21 +855,71 @@ fn spawn_mg_batch_scheduler(
                             let mut i = 0;
                             let mut out_idx = 0;
                             while mg_slot_in_bounds_1236_ir(i as u64, active.len() as u64) {
-                                let tok = next_toks[out_idx];
+                                let tok_id = next_toks[out_idx];
                                 out_idx += 1;
-                                let hit_stop = mg_is_stop_tok_1236_ir(tok as u64);
-                                active[i].cur_tok = tok;
+                                let hit_stop = mg_is_stop_tok_1236_ir(tok_id as u64);
+                                active[i].cur_tok = tok_id;
                                 active[i].emitted += 1;
                                 let send_ok =
-                                    active[i].events.send(MgBatchEvent::Token(tok)).is_ok();
-                                if mg_batch_should_finish_1236_ir(
+                                    active[i].events.send(MgBatchEvent::Token(tok_id)).is_ok();
+                                let mut done_now = mg_batch_should_finish_1236_ir(
                                     send_ok,
                                     hit_stop,
                                     active[i].emitted as u64,
                                     active[i].max_new as u64,
-                                ) {
+                                );
+                                let mut stop_now = hit_stop;
+                                if !done_now {
+                                    let trigger_close = {
+                                        let slot_ref = &mut active[i];
+                                        if let Some(ref mut bdec) = slot_ref.budget_dec {
+                                            observe_mg_budget_token(
+                                                &tok,
+                                                bdec,
+                                                &mut slot_ref.budget_guard,
+                                                tok_id,
+                                            )
+                                        } else {
+                                            false
+                                        }
+                                    };
+                                    if trigger_close {
+                                        let slot_id = active[i].slot;
+                                        active[i].budget_dec = None;
+                                        let _ = active[i].events.send(MgBatchEvent::BudgetClosed);
+                                        for &ct in &close_seq {
+                                            let _ = active[i].events.send(MgBatchEvent::Token(ct));
+                                        }
+                                        match engine.prefill_slot(slot_id, &close_seq) {
+                                            Ok(next_tok) => {
+                                                let hs2 = mg_is_stop_tok_1236_ir(next_tok as u64);
+                                                active[i].cur_tok = next_tok;
+                                                active[i].emitted += 1;
+                                                let ok2 = active[i]
+                                                    .events
+                                                    .send(MgBatchEvent::Token(next_tok))
+                                                    .is_ok();
+                                                if mg_batch_should_finish_1236_ir(
+                                                    ok2,
+                                                    hs2,
+                                                    active[i].emitted as u64,
+                                                    active[i].max_new as u64,
+                                                ) {
+                                                    done_now = true;
+                                                    stop_now = hs2;
+                                                }
+                                            }
+                                            Err(e) => {
+                                                let _ =
+                                                    active[i].events.send(MgBatchEvent::Error(e));
+                                                done_now = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                if done_now {
                                     let done = active.remove(i);
-                                    let _ = done.events.send(MgBatchEvent::Done(hit_stop));
+                                    let _ = done.events.send(MgBatchEvent::Done(stop_now));
                                     free_slots.push(done.slot);
                                 } else {
                                     i += 1;
@@ -789,8 +976,9 @@ impl MuseGlimmerServingBackend {
         let max_ctx = engine.max_ctx();
         let max_slots = engine.max_slots();
         let has_df2 = use_dflash2 && engine.has_dflash2();
+        let tok = Arc::new(tok);
         let (mode, label) = if mg_is_batched_mode_1236_ir(max_slots as u64) {
-            let tx = spawn_mg_batch_scheduler(engine, has_df2);
+            let tx = spawn_mg_batch_scheduler(engine, tok.clone(), has_df2);
             let tag = if has_df2 {
                 format!(
                     "Muse-Glimmer-1.5-30B-NVFP4 + Batched DFlash-2 Continuous Batch (C={max_slots}, Blackwell sm_120a)"
@@ -811,7 +999,7 @@ impl MuseGlimmerServingBackend {
         };
         Self {
             mode,
-            tok: Arc::new(tok),
+            tok,
             default_effort,
             use_dflash2: has_df2,
             max_ctx,
@@ -908,18 +1096,67 @@ impl ServingBackend for MuseGlimmerServingBackend {
                     .map_err(|_| "MuseGlimmerGpuEngine mutex poisoned".to_string())?;
                 engine.reset();
                 let first_tok = engine.prefill_tokens(&prompt_ids)?;
-                let (em, hs, _acc, _cyc) = engine.decode_streaming(
-                    first_tok,
-                    max_new,
-                    self.use_dflash2,
-                    &MG_STOP_TOKENS,
-                    &cancel,
-                    |tok_id| {
-                        token_ids.push(tok_id as usize);
-                        dec.push_token(&self.tok, tok_id, &mut *on_event);
-                    },
-                )?;
-                (em, hs)
+                if req.reasoning_budget_tokens.is_none() {
+                    let (em, hs, _acc, _cyc) = engine.decode_streaming(
+                        first_tok,
+                        max_new,
+                        self.use_dflash2,
+                        &MG_STOP_TOKENS,
+                        &cancel,
+                        |tok_id| {
+                            token_ids.push(tok_id as usize);
+                            dec.push_token(&self.tok, tok_id, &mut *on_event);
+                        },
+                    )?;
+                    (em, hs)
+                } else {
+                    let mut budget_guard = ReasoningBudgetGuard::new(req.reasoning_budget_tokens);
+                    let mut need_force_close = false;
+                    let (mut em, mut hs, _acc, _cyc) = engine.decode_streaming_until(
+                        first_tok,
+                        max_new,
+                        self.use_dflash2,
+                        &MG_STOP_TOKENS,
+                        &cancel,
+                        |tok_id| {
+                            token_ids.push(tok_id as usize);
+                            dec.push_token(&self.tok, tok_id, &mut *on_event);
+                            if dec.is_reasoning()
+                                && !dec.budget_closed()
+                                && !mg_is_control_tok_1236_ir(tok_id as u64)
+                            {
+                                let (_take, close_now) = budget_guard.accept_thinking_batch(1);
+                                if close_now {
+                                    dec.set_budget_closed(true);
+                                    need_force_close = true;
+                                    return false;
+                                }
+                            }
+                            true
+                        },
+                    )?;
+                    if need_force_close && !hs && em < max_new && !cancel.load(Ordering::Relaxed) {
+                        let close_seq = build_mg_budget_close_tokens(&self.tok);
+                        for &ct in &close_seq {
+                            dec.push_token(&self.tok, ct, &mut *on_event);
+                        }
+                        let resume_tok = engine.prefill_slot(0, &close_seq)?;
+                        let (em2, hs2, _acc2, _cyc2) = engine.decode_streaming(
+                            resume_tok,
+                            max_new.saturating_sub(em),
+                            self.use_dflash2,
+                            &MG_STOP_TOKENS,
+                            &cancel,
+                            |tok_id| {
+                                token_ids.push(tok_id as usize);
+                                dec.push_token(&self.tok, tok_id, &mut *on_event);
+                            },
+                        )?;
+                        em += em2;
+                        hs = hs2;
+                    }
+                    (em, hs)
+                }
             }
             MgEngineMode::Batched(tx_mtx) => {
                 let (ev_tx, ev_rx) = mpsc::channel();
@@ -930,6 +1167,7 @@ impl ServingBackend for MuseGlimmerServingBackend {
                     tx.send(MgBatchJob {
                         prompt: prompt_ids,
                         max_new,
+                        reasoning_budget_tokens: req.reasoning_budget_tokens,
                         events: ev_tx,
                         cancel: cancel.clone(),
                     })
@@ -943,6 +1181,9 @@ impl ServingBackend for MuseGlimmerServingBackend {
                             em += 1;
                             token_ids.push(tok_id as usize);
                             dec.push_token(&self.tok, tok_id, &mut *on_event);
+                        }
+                        MgBatchEvent::BudgetClosed => {
+                            dec.set_budget_closed(true);
                         }
                         MgBatchEvent::Done(stop) => {
                             hs = stop;
@@ -1104,15 +1345,17 @@ mod tests {
 
     #[test]
     fn red_green_1261_lean_ir_non_leakage_parity() {
-        // From Header, Reasoning, or Visible: bare/header to=self ALWAYS transitions to Reasoning (1).
+        // From Header, Reasoning, or Visible: bare/header to=self ALWAYS transitions to Reasoning (1)
+        // when budget_closed == false (0-ULP equivalence with #1261).
         for cur in [0u64, 1, 2] {
             let in_hdr = cur == 0;
-            let next = mg_channel_next_state_with_bare_1261_ir(
+            let next = mg_channel_next_state_with_budget_1275_ir(
                 cur,
                 MG_TOK_MESSAGE as u64,
                 in_hdr,
                 !in_hdr,
                 true,
+                false,
             );
             assert_eq!(
                 next, 1,
@@ -1121,12 +1364,26 @@ mod tests {
         }
         // Stray <|message|> in Reasoning without bare header stays in Reasoning (never leaks!).
         assert_eq!(
-            mg_channel_next_state_with_bare_1261_ir(1, MG_TOK_MESSAGE as u64, false, false, false),
+            mg_channel_next_state_with_budget_1275_ir(
+                1,
+                MG_TOK_MESSAGE as u64,
+                false,
+                false,
+                false,
+                false
+            ),
             1
         );
         // Bare to=user transitions from Reasoning (1) to Visible (2).
         assert_eq!(
-            mg_channel_next_state_with_bare_1261_ir(1, MG_TOK_MESSAGE as u64, false, true, false),
+            mg_channel_next_state_with_budget_1275_ir(
+                1,
+                MG_TOK_MESSAGE as u64,
+                false,
+                true,
+                false,
+                false
+            ),
             2
         );
         assert!(mg_bare_header_fits_1261_ir(1));
@@ -1137,5 +1394,147 @@ mod tests {
         assert!(!mg_bare_header_fits_1261_ir(
             (MG_BARE_HEADER_MAX_BYTES_SSOT + 1) as u64
         ));
+    }
+
+    #[test]
+    fn red_green_1275_reasoning_budget_blocks_to_self_reentry_and_forces_visible() {
+        // 1. Exhaustive Lean IR check: once budget_closed = true, NO input can reach Reasoning (1).
+        for cur in [0u64, 1, 2] {
+            for tok in [MG_TOK_START, MG_TOK_EOM, MG_TOK_MESSAGE, NORMAL_TOK] {
+                for h_self in [false, true] {
+                    for b_match in [false, true] {
+                        for b_self in [false, true] {
+                            let next = mg_channel_next_state_with_budget_1275_ir(
+                                cur, tok as u64, h_self, b_match, b_self, true,
+                            );
+                            assert_ne!(
+                                next, 1,
+                                "budget_closed=true must never enter Reasoning (cur={cur}, tok={tok})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // 2. Speculative acceptance cap under active reasoning budget
+        assert_eq!(mg_budget_accept_cap_1275_ir(16, true, 3, true), 3);
+        assert_eq!(mg_budget_accept_cap_1275_ir(16, false, 3, true), 16);
+        assert_eq!(mg_budget_accept_cap_1275_ir(16, true, 3, false), 16);
+
+        // 3. End-to-end decoder simulation: budget=2 closes Reasoning, forces `<|eom|><|start|>assistant to=user<|message|>`,
+        //    and blocks a subsequent model-generated `<|eom|><|start|>assistant to=self<|message|>` re-entry!
+        let mut dec = MgChannelDecoder::new();
+        let mut guard = ReasoningBudgetGuard::new(Some(2));
+        let mut vis_stream = String::new();
+        let mut rea_stream = String::new();
+        let feed = |dec: &mut MgChannelDecoder,
+                    id: u32,
+                    bytes: &[u8],
+                    vs: &mut String,
+                    rs: &mut String| {
+            dec.push_token_bytes(id, bytes, |ev| match ev {
+                StreamDelta::Visible(s) => vs.push_str(s),
+                StreamDelta::Reasoning(s) => rs.push_str(s),
+                StreamDelta::Keepalive => {}
+            });
+        };
+        feed(
+            &mut dec,
+            NORMAL_TOK,
+            b" to=self",
+            &mut vis_stream,
+            &mut rea_stream,
+        );
+        feed(
+            &mut dec,
+            MG_TOK_MESSAGE,
+            b"",
+            &mut vis_stream,
+            &mut rea_stream,
+        );
+        assert!(dec.is_reasoning());
+        // Token 1 of reasoning
+        feed(
+            &mut dec,
+            NORMAL_TOK,
+            b"step1 ",
+            &mut vis_stream,
+            &mut rea_stream,
+        );
+        assert_eq!(guard.accept_thinking_batch(1), (1, false));
+        // Token 2 hits budget=2 -> close_now = true
+        feed(
+            &mut dec,
+            NORMAL_TOK,
+            b"step2",
+            &mut vis_stream,
+            &mut rea_stream,
+        );
+        assert_eq!(guard.accept_thinking_batch(1), (1, true));
+        dec.set_budget_closed(true);
+        // Inject forced close sequence `<|eom|><|start|>assistant to=user<|message|>`
+        feed(&mut dec, MG_TOK_EOM, b"", &mut vis_stream, &mut rea_stream);
+        feed(
+            &mut dec,
+            MG_TOK_START,
+            b"",
+            &mut vis_stream,
+            &mut rea_stream,
+        );
+        feed(
+            &mut dec,
+            NORMAL_TOK,
+            b"assistant to=user",
+            &mut vis_stream,
+            &mut rea_stream,
+        );
+        feed(
+            &mut dec,
+            MG_TOK_MESSAGE,
+            b"",
+            &mut vis_stream,
+            &mut rea_stream,
+        );
+        assert!(!dec.is_reasoning());
+        // Model attempts to re-enter `to=self<|message|>` — MUST stay out of Reasoning and emit answer!
+        feed(&mut dec, MG_TOK_EOM, b"", &mut vis_stream, &mut rea_stream);
+        feed(
+            &mut dec,
+            MG_TOK_START,
+            b"",
+            &mut vis_stream,
+            &mut rea_stream,
+        );
+        feed(
+            &mut dec,
+            NORMAL_TOK,
+            b"assistant to=self",
+            &mut vis_stream,
+            &mut rea_stream,
+        );
+        feed(
+            &mut dec,
+            MG_TOK_MESSAGE,
+            b"",
+            &mut vis_stream,
+            &mut rea_stream,
+        );
+        assert!(!dec.is_reasoning());
+        feed(
+            &mut dec,
+            NORMAL_TOK,
+            b"Final answer.",
+            &mut vis_stream,
+            &mut rea_stream,
+        );
+        dec.finish(|ev| match ev {
+            StreamDelta::Visible(s) => vis_stream.push_str(s),
+            StreamDelta::Reasoning(s) => rea_stream.push_str(s),
+            StreamDelta::Keepalive => {}
+        });
+        assert_eq!(dec.reasoning, "step1 step2");
+        assert_eq!(dec.visible, "Final answer.");
+        assert_eq!(vis_stream, "Final answer.");
+        assert_eq!(rea_stream, "step1 step2");
     }
 }

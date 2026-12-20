@@ -48,6 +48,7 @@ import LeanSonic.Proofs.MuseGlimmerSsot1236
 import LeanSonic.Proofs.MuseGlimmerSsotV370
 import LeanSonic.Proofs.NemoChonk
 import LeanSonic.Proofs.DmtpSuffixLoopSsot1259
+import LeanSonic.Proofs.ServingHardening1275_1276
 
 open LeanSonic
 open LeanSonic.Proofs
@@ -1917,6 +1918,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.MuseGlimmerSsotV370.museGlimmerSsotV370Fns ++
         LeanSonic.Proofs.NemoChonk.nemoChonk1270Fns ++
         LeanSonic.Proofs.DmtpSuffixLoopSsot1259.dmtpSuffixLoopSsot1259Fns ++
+        LeanSonic.Proofs.ServingHardening1275_1276.servingHardening1275_1276Fns ++
         LeanSonic.Proofs.servingSpecTail1210Fns))
   IO.FS.writeFile perfLawsJsonPath LeanSonic.Core.PerfBound.emitPerfLawsSsotJson
   IO.println s!"[leansonic-gen] Verified proofs OK -> emitted {rsPath}, {cuhPath}, {cfgRsPath}, {cfgMdPath}, {featRsPath}, {skuRsPath}, {niRsPath}, {archMdPath}, {emitKernelPath}, {lowIrRsPath}, and {perfLawsJsonPath}"

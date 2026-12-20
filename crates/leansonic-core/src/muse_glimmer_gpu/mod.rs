@@ -1222,6 +1222,26 @@ impl MuseGlimmerGpuEngine {
         }
     }
 
+    /// Rewinds slot KV and DFlash-2 positions by `n_drop` tokens (`#1275` mid-block reasoning-budget cut).
+    pub fn rollback_slot(&mut self, slot: usize, n_drop: usize) {
+        if n_drop == 0 {
+            return;
+        }
+        if mg_slot_in_bounds_1236_ir(slot as u64, self.slot_pos.len() as u64) {
+            self.slot_pos[slot] = self.slot_pos[slot].saturating_sub(n_drop);
+        }
+        if mg_slot_in_bounds_1236_ir(slot as u64, self.slot_full_pos.len() as u64) {
+            self.slot_full_pos[slot] = self.slot_full_pos[slot].saturating_sub(n_drop);
+        }
+        if let Some(ref mut df2) = self.df2 {
+            df2.rollback_slot(slot, n_drop);
+        }
+        if slot == 0 {
+            self.pos = self.slot_pos[0];
+            self.full_pos = self.slot_full_pos[0];
+        }
+    }
+
     /// Allocates contiguous multi-slot KV caches for `max_slots` (`1..=16`) concurrent requests.
     pub fn init_slots(&mut self, max_slots: usize) -> Result<(), String> {
         let _ = self.ctx.bind_current();
@@ -5348,15 +5368,44 @@ impl MuseGlimmerGpuEngine {
     where
         F: FnMut(u32),
     {
+        self.decode_streaming_until(
+            first_tok,
+            max_tokens,
+            use_dflash2,
+            stop_tokens,
+            cancel,
+            |tok| {
+                on_tok(tok);
+                true
+            },
+        )
+    }
+
+    /// Streaming greedy decode whose callback returns `false` to halt cleanly mid-block
+    /// (rewinding unconsumed speculative positions so a forced transition sequence like
+    /// `<|eom|><|start|>assistant to=user<|message|>` can be injected via `prefill_slot`, `#1275`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_streaming_until<F>(
+        &mut self,
+        first_tok: u32,
+        max_tokens: usize,
+        use_dflash2: bool,
+        stop_tokens: &[u32],
+        cancel: &AtomicBool,
+        mut on_tok: F,
+    ) -> Result<(usize, bool, usize, usize), String>
+    where
+        F: FnMut(u32) -> bool,
+    {
         if max_tokens == 0 {
             return Ok((0, false, 0, 0));
         }
         if stop_tokens.contains(&first_tok) {
             return Ok((0, true, 0, 0));
         }
-        on_tok(first_tok);
+        let keep_going = on_tok(first_tok);
         let mut emitted = 1usize;
-        if emitted >= max_tokens || cancel.load(Ordering::Relaxed) {
+        if !keep_going || emitted >= max_tokens || cancel.load(Ordering::Relaxed) {
             return Ok((emitted, false, 0, 0));
         }
 
@@ -5397,6 +5446,12 @@ impl MuseGlimmerGpuEngine {
                 self.ctx.sync_compute()?;
                 self.pos += 1;
                 self.full_pos += 1;
+                if let Some(p0) = self.slot_pos.first_mut() {
+                    *p0 = self.pos;
+                }
+                if let Some(fp0) = self.slot_full_pos.first_mut() {
+                    *fp0 = self.full_pos;
+                }
                 if self.basin_cfg.is_some() {
                     let fseed = [0i32, self.full_pos as i32];
                     let fbytes =
@@ -5412,8 +5467,11 @@ impl MuseGlimmerGpuEngine {
                 if stop_tokens.contains(&tok) {
                     return Ok((emitted, true, 0, cycles));
                 }
-                on_tok(tok);
+                let cont = on_tok(tok);
                 emitted += 1;
+                if !cont {
+                    return Ok((emitted, false, 0, cycles));
+                }
             }
             return Ok((emitted, false, 0, cycles));
         }
@@ -5540,27 +5598,84 @@ impl MuseGlimmerGpuEngine {
             let committed = accepted + 1;
             total_accepted += accepted;
 
+            let mut halted_by_cb = false;
+            let mut committed_actual = committed;
             for i in 0..accepted {
                 let tok = draft_ids[i + 1] as u32;
                 if stop_tokens.contains(&tok) {
                     self.pos += i + 1;
                     self.full_pos += i + 1;
+                    if let Some(p0) = self.slot_pos.first_mut() {
+                        *p0 = self.pos;
+                    }
+                    if let Some(fp0) = self.slot_full_pos.first_mut() {
+                        *fp0 = self.full_pos;
+                    }
                     return Ok((emitted, true, total_accepted, cycles));
                 }
                 if emitted < max_tokens {
-                    on_tok(tok);
+                    let cont = on_tok(tok);
                     emitted += 1;
+                    if !cont {
+                        halted_by_cb = true;
+                        committed_actual = i + 1;
+                        break;
+                    }
                 }
+            }
+            if halted_by_cb {
+                // Commit only the `committed_actual` accepted rows so the caller can immediately
+                // inject a forced transition sequence at exact `self.pos` (`#1275`).
+                self.pos += committed_actual;
+                self.full_pos += committed_actual;
+                if let Some(p0) = self.slot_pos.first_mut() {
+                    *p0 = self.pos;
+                }
+                if let Some(fp0) = self.slot_full_pos.first_mut() {
+                    *fp0 = self.full_pos;
+                }
+                let mut df2 = self.df2.take().unwrap();
+                let res = df2.commit_context_taps_fused(
+                    &self.ctx,
+                    stream,
+                    committed_actual,
+                    |s, w, x, y, m, k, bb| self.launch_nvfp4_gemv(s, w, x, y, m, k, bb),
+                    |s, wu, ws, ws2, x, y, bb| self.launch_df2_kv5l(s, wu, ws, ws2, x, y, bb),
+                );
+                self.df2 = Some(df2);
+                res?;
+                self.ctx.sync_compute()?;
+                return Ok((emitted, false, total_accepted, cycles));
             }
             let next_anchor = target_ids[accepted] as u32;
             self.pos += committed;
             self.full_pos += committed;
+            if let Some(p0) = self.slot_pos.first_mut() {
+                *p0 = self.pos;
+            }
+            if let Some(fp0) = self.slot_full_pos.first_mut() {
+                *fp0 = self.full_pos;
+            }
             if stop_tokens.contains(&next_anchor) {
                 return Ok((emitted, true, total_accepted, cycles));
             }
             if emitted < max_tokens {
-                on_tok(next_anchor);
+                let cont = on_tok(next_anchor);
                 emitted += 1;
+                if !cont {
+                    let mut df2 = self.df2.take().unwrap();
+                    let res = df2.commit_context_taps_fused(
+                        &self.ctx,
+                        stream,
+                        committed,
+                        |s, w, x, y, m, k, bb| self.launch_nvfp4_gemv(s, w, x, y, m, k, bb),
+                        |s, wu, ws, ws2, x, y, bb| self.launch_df2_kv5l(s, wu, ws, ws2, x, y, bb),
+                    );
+                    self.df2 = Some(df2);
+                    res?;
+                    self.ctx.sync_compute()?;
+                    return Ok((emitted, false, total_accepted, cycles));
+                }
             }
             anchor = next_anchor;
 

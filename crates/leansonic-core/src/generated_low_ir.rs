@@ -6401,6 +6401,46 @@ pub const fn suffix_exact_full_accept_1259_ir(total_drafts: u64, accepted: u64) 
     (((0u64) < (total_drafts)) && ((accepted) == (total_drafts)))
 }
 
+/// SSOT #1276: allow text-scanned `</think>` close only when not in token-ID authoritative mode and outside fenced/inline code.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn think_text_close_allowed_1276_ir(token_id_authoritative: bool, in_fenced_code: bool, in_inline_code: bool) -> bool {
+    ((!(token_id_authoritative)) && ((!(in_fenced_code)) && (!(in_inline_code))))
+}
+
+/// SSOT #1276: markdown fenced code block (``` or ~~~) transition on committed fence run.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn think_fence_toggle_1276_ir(in_fenced: bool, fence_ch: u64, run_ch: u64, run_len: u64) -> bool {
+    (if (((3u64) <= (run_len)) && (((run_ch) == (96u64)) || ((run_ch) == (126u64)))) { (if (!(in_fenced)) { true } else { ((run_ch) != (fence_ch)) }) } else { in_fenced })
+}
+
+/// SSOT #1276: inline backtick code span parity transition outside fenced code blocks.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn think_inline_code_toggle_1276_ir(in_inline: bool, in_fenced: bool, run_ch: u64, run_len: u64) -> bool {
+    (if in_fenced { false } else { (if (((run_ch) == (96u64)) && ((run_len) == (1u64))) { (!(in_inline)) } else { in_inline }) })
+}
+
+/// SSOT #1275: MgChannelDecoder transition locking out `to=self` Reasoning re-entry once `budget_closed` is true.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_channel_next_state_with_budget_1275_ir(cur_state: u64, tok: u64, header_is_self: bool, bare_matched: bool, bare_is_self: bool, budget_closed: bool) -> u64 {
+    (if (((tok) == (200022u64)) || ((tok) == (200007u64))) { 0u64 } else { (if budget_closed { (if ((tok) == (200023u64)) { (if (((cur_state) == (0u64)) || bare_matched) { 2u64 } else { (if ((cur_state) == (1u64)) { 2u64 } else { cur_state }) }) } else { (if ((cur_state) == (1u64)) { 2u64 } else { cur_state }) }) } else { (if ((tok) == (200023u64)) { (if ((cur_state) == (0u64)) { (if header_is_self { 1u64 } else { 2u64 }) } else { (if bare_matched { (if bare_is_self { 1u64 } else { 2u64 }) } else { cur_state }) }) } else { cur_state }) }) })
+}
+
+/// SSOT #1275: clamp speculative acceptance count to remaining reasoning budget while in Reasoning state.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_budget_accept_cap_1275_ir(batch_len: u64, has_budget: bool, rem_thinking: u64, in_reasoning: bool) -> u64 {
+    (if (has_budget && in_reasoning) { ({ let _a = batch_len; let _b = rem_thinking; if _a <= _b { _a } else { _b } }) } else { batch_len })
+}
+
 /// Caps speculative draft width k by rem_new - 1 and (when thinking with budget) rem_budget - 1 (#1210).
 #[inline]
 #[rustfmt::skip]
