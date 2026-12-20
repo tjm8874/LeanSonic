@@ -584,6 +584,7 @@ pub const MG_CUBLAS_RTLD_NOW_SSOT: i32 = 2;
 pub const MG_CUBLAS_TUNE_MAX_ALGOS_SSOT: usize = 8;
 pub const MG_CUBLAS_TUNE_WARMUP_ITERS_SSOT: usize = 2;
 pub const MG_LONG_PROMPT_INTERLEAVE_THRESHOLD_SSOT: usize = 512;
+pub const MG_BARE_HEADER_MAX_BYTES_SSOT: usize = 128;
 
 /// SSOT CUDA 13.0 Driver API ABI, stack floor, DeviceArena & staging constants (`#1170`).
 pub const CUDA_SUCCESS_SSOT: i32 = 0;

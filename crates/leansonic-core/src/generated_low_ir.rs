@@ -5425,6 +5425,30 @@ pub const fn mg_channel_next_state_1236_ir(cur_state: u64, tok: u64, is_to_self:
     (if (((tok) == (200022u64)) || ((tok) == (200007u64))) { 0u64 } else { (if ((tok) == (200023u64)) { (if is_to_self { 1u64 } else { 2u64 }) } else { cur_state }) })
 }
 
+/// SSOT #1261: bounded bare-header holdback length guard (1 <= len <= 128).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_bare_header_fits_1261_ir(len: u64) -> bool {
+    (((1u64) <= (len)) && ((len) <= (128u64)))
+}
+
+/// SSOT #1261: true iff <|message|> targets recipient=self from either Header state or a matched bare header.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_header_or_bare_recipient_is_self_1261_ir(in_header: bool, header_is_self: bool, bare_matched: bool, bare_is_self: bool) -> bool {
+    (if in_header { header_is_self } else { (bare_matched && bare_is_self) })
+}
+
+/// SSOT #1261: MgChannelDecoder transition with bare to=<recipient><|message|> detection (prevents to=self reasoning leak).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_channel_next_state_with_bare_1261_ir(cur_state: u64, tok: u64, header_is_self: bool, bare_matched: bool, bare_is_self: bool) -> u64 {
+    (if (((tok) == (200022u64)) || ((tok) == (200007u64))) { 0u64 } else { (if ((tok) == (200023u64)) { (if ((cur_state) == (0u64)) { (if header_is_self { 1u64 } else { 2u64 }) } else { (if bare_matched { (if bare_is_self { 1u64 } else { 2u64 }) } else { cur_state }) }) } else { cur_state }) })
+}
+
 /// SSOT #1236: true iff prompt ids_len + 16 >= max_ctx (pre-stream admission guard).
 #[inline]
 #[rustfmt::skip]

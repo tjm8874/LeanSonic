@@ -8,17 +8,18 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use leansonic_core::generated_low_ir::{
-    mg_batch_max_slots_1236_ir, mg_batch_prefill_done_1236_ir, mg_batch_should_finish_1236_ir,
-    mg_both_empty_1236_ir, mg_can_dispatch_slot_1236_ir, mg_can_wait_batch_1236_ir,
-    mg_channel_next_state_1236_ir, mg_interleave_burst_steps_v370_ir, mg_is_batched_mode_1236_ir,
-    mg_is_channel_message_tok_1236_ir, mg_is_channel_reset_tok_1236_ir, mg_is_control_tok_1236_ir,
-    mg_is_long_prompt_v370_ir, mg_is_stop_tok_1236_ir, mg_max_new_clamped_1236_ir,
-    mg_non_empty_1236_ir, mg_prompt_exceeds_ctx_1236_ir, mg_reasoning_strength_1236_ir,
-    mg_should_defer_long_prompt_v370_ir, mg_slot_in_bounds_1236_ir,
+    mg_bare_header_fits_1261_ir, mg_batch_max_slots_1236_ir, mg_batch_prefill_done_1236_ir,
+    mg_batch_should_finish_1236_ir, mg_both_empty_1236_ir, mg_can_dispatch_slot_1236_ir,
+    mg_can_wait_batch_1236_ir, mg_channel_next_state_with_bare_1261_ir,
+    mg_header_or_bare_recipient_is_self_1261_ir, mg_interleave_burst_steps_v370_ir,
+    mg_is_batched_mode_1236_ir, mg_is_channel_message_tok_1236_ir, mg_is_channel_reset_tok_1236_ir,
+    mg_is_control_tok_1236_ir, mg_is_long_prompt_v370_ir, mg_is_stop_tok_1236_ir,
+    mg_max_new_clamped_1236_ir, mg_non_empty_1236_ir, mg_prompt_exceeds_ctx_1236_ir,
+    mg_reasoning_strength_1236_ir, mg_should_defer_long_prompt_v370_ir, mg_slot_in_bounds_1236_ir,
 };
 use leansonic_core::generated_spec::{
-    MG_LONG_PROMPT_INTERLEAVE_THRESHOLD_SSOT, MG_TOK_BOS_SSOT, MG_TOK_EOM_SSOT, MG_TOK_EOS_SSOT,
-    MG_TOK_EOT_SSOT, MG_TOK_MESSAGE_SSOT, MG_TOK_START_SSOT,
+    MG_BARE_HEADER_MAX_BYTES_SSOT, MG_LONG_PROMPT_INTERLEAVE_THRESHOLD_SSOT, MG_TOK_BOS_SSOT,
+    MG_TOK_EOM_SSOT, MG_TOK_EOS_SSOT, MG_TOK_EOT_SSOT, MG_TOK_MESSAGE_SSOT, MG_TOK_START_SSOT,
 };
 use leansonic_core::muse_glimmer_gpu::MuseGlimmerGpuEngine;
 use leansonic_core::qwen_bpe::QwenBpeTokenizer;
@@ -172,11 +173,116 @@ impl MgChannelState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BareHeaderMatch {
+    No,
+    Prefix,
+    Complete { is_to_self: bool },
+}
+
+#[inline]
+fn is_mg_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+#[inline]
+fn is_mg_ws_byte(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+#[inline]
+fn is_mg_recip_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-')
+}
+
+#[inline]
+fn is_mg_constrain_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')
+}
+
+/// Classifies a bounded tail slice against `^\s?to=([A-Za-z0-9_.:-]+)(?:\s+constrain=[A-Za-z0-9_.-]+)?$`
+/// (clean-room `#1261` bare-header detector bounded by `MG_BARE_HEADER_MAX_BYTES_SSOT`).
+fn classify_bare_header(s: &str) -> BareHeaderMatch {
+    let bytes = s.as_bytes();
+    if !mg_bare_header_fits_1261_ir(bytes.len() as u64) {
+        return BareHeaderMatch::No;
+    }
+    let mut i = 0usize;
+    if is_mg_ws_byte(bytes[0]) {
+        i = 1;
+        if i == bytes.len() {
+            return BareHeaderMatch::Prefix;
+        }
+    }
+    let rem = &s[i..];
+    if rem.len() < 3 {
+        return if "to="[..rem.len()].eq_ignore_ascii_case(rem) {
+            BareHeaderMatch::Prefix
+        } else {
+            BareHeaderMatch::No
+        };
+    }
+    if !s[i..i + 3].eq_ignore_ascii_case("to=") {
+        return BareHeaderMatch::No;
+    }
+    i += 3;
+    if i == bytes.len() {
+        return BareHeaderMatch::Prefix;
+    }
+    let recip_start = i;
+    while i < bytes.len() && is_mg_recip_byte(bytes[i]) {
+        i += 1;
+    }
+    if i == recip_start {
+        return BareHeaderMatch::No;
+    }
+    let is_to_self = s[recip_start..i].eq_ignore_ascii_case("self");
+    if i == bytes.len() {
+        return BareHeaderMatch::Complete { is_to_self };
+    }
+    if !is_mg_ws_byte(bytes[i]) {
+        return BareHeaderMatch::No;
+    }
+    while i < bytes.len() && is_mg_ws_byte(bytes[i]) {
+        i += 1;
+    }
+    if i == bytes.len() {
+        return BareHeaderMatch::Prefix;
+    }
+    let crem = &s[i..];
+    if crem.len() < 10 {
+        return if "constrain="[..crem.len()].eq_ignore_ascii_case(crem) {
+            BareHeaderMatch::Prefix
+        } else {
+            BareHeaderMatch::No
+        };
+    }
+    if !s[i..i + 10].eq_ignore_ascii_case("constrain=") {
+        return BareHeaderMatch::No;
+    }
+    i += 10;
+    if i == bytes.len() {
+        return BareHeaderMatch::Prefix;
+    }
+    let val_start = i;
+    while i < bytes.len() && is_mg_constrain_byte(bytes[i]) {
+        i += 1;
+    }
+    if i == bytes.len() && i > val_start {
+        BareHeaderMatch::Complete { is_to_self }
+    } else {
+        BareHeaderMatch::No
+    }
+}
+
 /// Streaming channel decoder for `Muse-Glimmer-1.5` assistant turns:
-/// separates `to=self<|message|>...<|eom|>` (`Reasoning`) from `to=user<|message|>...<|eot|>` (`Visible`).
+/// separates `to=self<|message|>...<|eom|>` (`Reasoning`) from `to=user<|message|>...<|eot|>` (`Visible`),
+/// including bare `to=<recipient><|message|>` transitions without preceding `<|start|>`/`<|eom|>` (`#1261`).
 pub struct MgChannelDecoder {
     state: MgChannelState,
     header_buf: String,
+    bare_hold: String,
+    prev_word_char: bool,
     pending_utf8: Vec<u8>,
     pub visible: String,
     pub reasoning: String,
@@ -187,6 +293,8 @@ impl MgChannelDecoder {
         Self {
             state: MgChannelState::Header,
             header_buf: String::new(),
+            bare_hold: String::with_capacity(MG_BARE_HEADER_MAX_BYTES_SSOT),
+            prev_word_char: false,
             pending_utf8: Vec::new(),
             visible: String::new(),
             reasoning: String::new(),
@@ -231,39 +339,153 @@ impl MgChannelDecoder {
         s
     }
 
-    pub fn push_token<F>(&mut self, tok: &QwenBpeTokenizer, id: u32, mut on_event: F)
+    fn flush_bare_hold<F>(&mut self, on_event: &mut F)
+    where
+        F: FnMut(StreamDelta<'_>),
+    {
+        if !mg_non_empty_1236_ir(self.bare_hold.len() as u64) {
+            return;
+        }
+        let held = std::mem::take(&mut self.bare_hold);
+        if let Some(&last) = held.as_bytes().last() {
+            self.prev_word_char = is_mg_word_byte(last);
+        }
+        self.emit_text(&held, on_event);
+    }
+
+    fn push_body_text<F>(&mut self, piece: &str, on_event: &mut F)
+    where
+        F: FnMut(StreamDelta<'_>),
+    {
+        let mut combined = String::with_capacity(self.bare_hold.len() + piece.len());
+        combined.push_str(&self.bare_hold);
+        combined.push_str(piece);
+        self.bare_hold.clear();
+
+        let bytes = combined.as_bytes();
+        let mut hold_start: Option<usize> = None;
+        for (pos, ch) in combined.char_indices() {
+            let rem_len = bytes.len() - pos;
+            if !mg_bare_header_fits_1261_ir(rem_len as u64) {
+                continue;
+            }
+            let starts_ws = ch.is_ascii() && is_mg_ws_byte(ch as u8);
+            let boundary_ok = if starts_ws {
+                true
+            } else if pos == 0 {
+                !self.prev_word_char
+            } else {
+                !is_mg_word_byte(bytes[pos - 1])
+            };
+            if !boundary_ok {
+                continue;
+            }
+            if classify_bare_header(&combined[pos..]) != BareHeaderMatch::No {
+                hold_start = Some(pos);
+                break;
+            }
+        }
+
+        if let Some(pos) = hold_start {
+            if mg_non_empty_1236_ir(pos as u64) {
+                let emit = &combined[..pos];
+                if let Some(&last) = emit.as_bytes().last() {
+                    self.prev_word_char = is_mg_word_byte(last);
+                }
+                self.emit_text(emit, on_event);
+            }
+            self.bare_hold.push_str(&combined[pos..]);
+        } else if mg_non_empty_1236_ir(combined.len() as u64) {
+            if let Some(&last) = combined.as_bytes().last() {
+                self.prev_word_char = is_mg_word_byte(last);
+            }
+            self.emit_text(&combined, on_event);
+        }
+    }
+
+    pub fn push_token<F>(&mut self, tok: &QwenBpeTokenizer, id: u32, on_event: F)
+    where
+        F: FnMut(StreamDelta<'_>),
+    {
+        self.push_token_bytes(id, tok.decode_token_bytes(id), on_event);
+    }
+
+    pub fn push_token_bytes<F>(&mut self, id: u32, token_bytes: &[u8], mut on_event: F)
     where
         F: FnMut(StreamDelta<'_>),
     {
         if mg_is_channel_reset_tok_1236_ir(id as u64) {
             let tail = self.flush_utf8_lossy();
-            if mg_non_empty_1236_ir(tail.len() as u64) {
-                self.emit_text(&tail, &mut on_event);
+            if mg_non_empty_1236_ir(tail.len() as u64) && self.state != MgChannelState::Header {
+                self.push_body_text(&tail, &mut on_event);
             }
+            self.flush_bare_hold(&mut on_event);
             self.header_buf.clear();
-            self.state = MgChannelState::from_ir(mg_channel_next_state_1236_ir(
+            self.prev_word_char = false;
+            self.state = MgChannelState::from_ir(mg_channel_next_state_with_bare_1261_ir(
                 self.state as u64,
                 id as u64,
+                false,
+                false,
                 false,
             ));
             return;
         }
         if mg_is_channel_message_tok_1236_ir(id as u64) {
-            let hdr = self.header_buf.to_ascii_lowercase();
-            self.state = MgChannelState::from_ir(mg_channel_next_state_1236_ir(
+            let tail = self.flush_utf8_lossy();
+            if mg_non_empty_1236_ir(tail.len() as u64) {
+                match self.state {
+                    MgChannelState::Header => self.header_buf.push_str(&tail),
+                    MgChannelState::Reasoning | MgChannelState::Visible => {
+                        self.push_body_text(&tail, &mut on_event)
+                    }
+                }
+            }
+            let in_header = self.state == MgChannelState::Header;
+            let header_is_self =
+                in_header && self.header_buf.to_ascii_lowercase().contains("to=self");
+            let (bare_matched, bare_is_self) = if !in_header {
+                match classify_bare_header(&self.bare_hold) {
+                    BareHeaderMatch::Complete { is_to_self } => (true, is_to_self),
+                    _ => (false, false),
+                }
+            } else {
+                (false, false)
+            };
+            let _target_is_self = mg_header_or_bare_recipient_is_self_1261_ir(
+                in_header,
+                header_is_self,
+                bare_matched,
+                bare_is_self,
+            );
+            if bare_matched {
+                self.bare_hold.clear();
+                self.prev_word_char = false;
+            } else if !in_header {
+                self.flush_bare_hold(&mut on_event);
+            }
+            self.state = MgChannelState::from_ir(mg_channel_next_state_with_bare_1261_ir(
                 self.state as u64,
                 id as u64,
-                hdr.contains("to=self"),
+                header_is_self,
+                bare_matched,
+                bare_is_self,
             ));
             self.header_buf.clear();
-            let _ = self.flush_utf8_lossy();
+            if in_header {
+                self.prev_word_char = false;
+            }
             return;
         }
         if mg_is_control_tok_1236_ir(id as u64) {
+            let tail = self.flush_utf8_lossy();
+            if mg_non_empty_1236_ir(tail.len() as u64) && self.state != MgChannelState::Header {
+                self.push_body_text(&tail, &mut on_event);
+            }
+            self.flush_bare_hold(&mut on_event);
             return;
         }
-        self.pending_utf8
-            .extend_from_slice(tok.decode_token_bytes(id));
+        self.pending_utf8.extend_from_slice(token_bytes);
         let piece = self.drain_valid_utf8();
         if !mg_non_empty_1236_ir(piece.len() as u64) {
             return;
@@ -271,7 +493,7 @@ impl MgChannelDecoder {
         match self.state {
             MgChannelState::Header => self.header_buf.push_str(&piece),
             MgChannelState::Reasoning | MgChannelState::Visible => {
-                self.emit_text(&piece, &mut on_event)
+                self.push_body_text(&piece, &mut on_event)
             }
         }
     }
@@ -281,9 +503,10 @@ impl MgChannelDecoder {
         F: FnMut(StreamDelta<'_>),
     {
         let tail = self.flush_utf8_lossy();
-        if mg_non_empty_1236_ir(tail.len() as u64) {
-            self.emit_text(&tail, &mut on_event);
+        if mg_non_empty_1236_ir(tail.len() as u64) && self.state != MgChannelState::Header {
+            self.push_body_text(&tail, &mut on_event);
         }
+        self.flush_bare_hold(&mut on_event);
     }
 
     fn emit_text<F>(&mut self, text: &str, on_event: &mut F)
@@ -754,5 +977,165 @@ impl ServingBackend for MuseGlimmerServingBackend {
             usage: OpenAiUsage::new(prompt_tokens, emitted),
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NORMAL_TOK: u32 = 42;
+
+    fn run_stream(events: &[(u32, &[u8])]) -> (String, String, String, String) {
+        let mut dec = MgChannelDecoder::new();
+        let mut streamed_vis = String::new();
+        let mut streamed_rea = String::new();
+        for &(id, bytes) in events {
+            dec.push_token_bytes(id, bytes, |ev| match ev {
+                StreamDelta::Visible(s) => streamed_vis.push_str(s),
+                StreamDelta::Reasoning(s) => streamed_rea.push_str(s),
+                StreamDelta::Keepalive => {}
+            });
+        }
+        dec.finish(|ev| match ev {
+            StreamDelta::Visible(s) => streamed_vis.push_str(s),
+            StreamDelta::Reasoning(s) => streamed_rea.push_str(s),
+            StreamDelta::Keepalive => {}
+        });
+        assert_eq!(dec.visible, streamed_vis);
+        assert_eq!(dec.reasoning, streamed_rea);
+        (dec.visible, dec.reasoning, streamed_vis, streamed_rea)
+    }
+
+    #[test]
+    fn red_green_1261_bare_to_self_never_leaks_and_bare_to_user_strips_tag() {
+        // 1. Standard reasoning -> bare `to=user<|message|>` -> bare ` to=self<|message|>` -> bare ` to=user constrain=json<|message|>`
+        let seq: Vec<(u32, &[u8])> = vec![
+            (NORMAL_TOK, b" to=self"),
+            (MG_TOK_MESSAGE, b""),
+            (NORMAL_TOK, b"thinking step 1"),
+            (NORMAL_TOK, b" to=user"),
+            (MG_TOK_MESSAGE, b""),
+            (NORMAL_TOK, b"Draft answer."),
+            (NORMAL_TOK, b" to=self"),
+            (MG_TOK_MESSAGE, b""),
+            (NORMAL_TOK, b"SECRET_REASONING_MUST_NOT_LEAK"),
+            (NORMAL_TOK, b"\nto=user constrain=json"),
+            (MG_TOK_MESSAGE, b""),
+            (NORMAL_TOK, b"{\"ok\":true}"),
+            (MG_TOK_EOT, b""),
+        ];
+        let (vis, rea, _, _) = run_stream(&seq);
+        assert_eq!(vis, "Draft answer.{\"ok\":true}");
+        assert_eq!(rea, "thinking step 1SECRET_REASONING_MUST_NOT_LEAK");
+        assert!(!vis.contains("to=self"));
+        assert!(!vis.contains("to=user"));
+        assert!(!vis.contains("SECRET_REASONING_MUST_NOT_LEAK"));
+        assert!(!rea.contains("to=user"));
+
+        // 2. Byte-by-byte streaming split invariance (every single byte arrives as a separate token!)
+        let mut byte_seq: Vec<(u32, &[u8])> = Vec::new();
+        for &(id, bytes) in &seq {
+            if id == NORMAL_TOK {
+                for i in 0..bytes.len() {
+                    byte_seq.push((NORMAL_TOK, &bytes[i..i + 1]));
+                }
+            } else {
+                byte_seq.push((id, b""));
+            }
+        }
+        let (vis_b, rea_b, _, _) = run_stream(&byte_seq);
+        assert_eq!(vis_b, vis);
+        assert_eq!(rea_b, rea);
+    }
+
+    #[test]
+    fn red_green_1261_word_boundary_and_eof_flush_no_false_positives() {
+        // `xto=user<|message|>` must NOT match bare header (word char `x` precedes `to=`).
+        let seq: Vec<(u32, &[u8])> = vec![
+            (NORMAL_TOK, b" to=self"),
+            (MG_TOK_MESSAGE, b""),
+            (NORMAL_TOK, b"check xto=user"),
+            (MG_TOK_MESSAGE, b""),
+            (NORMAL_TOK, b" still_secret"),
+            (MG_TOK_EOM, b""),
+            (MG_TOK_START, b""),
+            (NORMAL_TOK, b"assistant to=user"),
+            (MG_TOK_MESSAGE, b""),
+            (NORMAL_TOK, b"see var xto=self and literal to=user"),
+        ];
+        let (vis, rea, _, _) = run_stream(&seq);
+        assert_eq!(rea, "check xto=user still_secret");
+        // Trailing ` to=user` with no `<|message|>` before EOF MUST be flushed literally!
+        assert_eq!(vis, "see var xto=self and literal to=user");
+
+        // Same test split byte-by-byte across `x` | `to=user`!
+        let mut byte_seq: Vec<(u32, &[u8])> = Vec::new();
+        for &(id, bytes) in &seq {
+            if id == NORMAL_TOK {
+                for i in 0..bytes.len() {
+                    byte_seq.push((NORMAL_TOK, &bytes[i..i + 1]));
+                }
+            } else {
+                byte_seq.push((id, b""));
+            }
+        }
+        let (vis_b, rea_b, _, _) = run_stream(&byte_seq);
+        assert_eq!(vis_b, vis);
+        assert_eq!(rea_b, rea);
+    }
+
+    #[test]
+    fn red_green_1261_utf8_and_normal_prose_today_no_loss() {
+        let seq: Vec<(u32, &[u8])> = vec![
+            (NORMAL_TOK, b" to=user"),
+            (MG_TOK_MESSAGE, b""),
+            (NORMAL_TOK, "こんにちは to".as_bytes()),
+            (NORMAL_TOK, b"day is great! to=foo bar "),
+            (NORMAL_TOK, "完了to=self".as_bytes()),
+            (MG_TOK_MESSAGE, b""),
+            (NORMAL_TOK, "内部推論".as_bytes()),
+            (MG_TOK_EOT, b""),
+        ];
+        let (vis, rea, _, _) = run_stream(&seq);
+        assert_eq!(vis, "こんにちは today is great! to=foo bar 完了");
+        assert_eq!(rea, "内部推論");
+    }
+
+    #[test]
+    fn red_green_1261_lean_ir_non_leakage_parity() {
+        // From Header, Reasoning, or Visible: bare/header to=self ALWAYS transitions to Reasoning (1).
+        for cur in [0u64, 1, 2] {
+            let in_hdr = cur == 0;
+            let next = mg_channel_next_state_with_bare_1261_ir(
+                cur,
+                MG_TOK_MESSAGE as u64,
+                in_hdr,
+                !in_hdr,
+                true,
+            );
+            assert_eq!(
+                next, 1,
+                "to=self must transition to Reasoning from cur={cur}"
+            );
+        }
+        // Stray <|message|> in Reasoning without bare header stays in Reasoning (never leaks!).
+        assert_eq!(
+            mg_channel_next_state_with_bare_1261_ir(1, MG_TOK_MESSAGE as u64, false, false, false),
+            1
+        );
+        // Bare to=user transitions from Reasoning (1) to Visible (2).
+        assert_eq!(
+            mg_channel_next_state_with_bare_1261_ir(1, MG_TOK_MESSAGE as u64, false, true, false),
+            2
+        );
+        assert!(mg_bare_header_fits_1261_ir(1));
+        assert!(mg_bare_header_fits_1261_ir(
+            MG_BARE_HEADER_MAX_BYTES_SSOT as u64
+        ));
+        assert!(!mg_bare_header_fits_1261_ir(0));
+        assert!(!mg_bare_header_fits_1261_ir(
+            (MG_BARE_HEADER_MAX_BYTES_SSOT + 1) as u64
+        ));
     }
 }
