@@ -5721,6 +5721,46 @@ pub const fn mg_df2_can_use_fused_kv5l_1256_ir(n_tok: u64, ctx_f32_bytes: u64) -
     ((((0u64) < (n_tok)) && ((n_tok) <= (16u64))) && (((n_tok).saturating_mul(40960u64)) <= (ctx_f32_bytes)))
 }
 
+/// SSOT #1272: true iff batched DFlash-2 Split-KV trailing empty-split pruning is eligible (C in 2..=16, k in {4,8,16}, BasinKV OFF).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_df2_splitkv_prune_eligible_1272_ir(n_slots: u64, verify_k: u64, has_basin: bool) -> bool {
+    ((((2u64) <= (n_slots)) && ((n_slots) <= (16u64))) && ((((verify_k) == (4u64)) || (((verify_k) == (8u64)) || ((verify_k) == (16u64)))) && (!(has_basin))))
+}
+
+/// SSOT #1272: upper-bound batched DFlash-2 Split-KV partition count S before trailing empty-split pruning.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_df2_splitkv_base_splits_1272_ir(sm_count: u64, y_blocks: u64, b: u64, is_full: bool) -> u64 {
+    ({ let cap_raw: u64 = (match (1024u64).checked_div(b) { Some(v) => v, None => 0u64 }); ({ let layer_cap: u64 = (if is_full { 64u64 } else { 16u64 }); ({ let cap: u64 = ({ let _a = 1u64; let _b = ({ let _a = cap_raw; let _b = layer_cap; if _a <= _b { _a } else { _b } }); if _a >= _b { _a } else { _b } }); ({ let raw: u64 = ({ let _d = (2u64).saturating_mul(y_blocks); if _d == 0u64 { 0u64 } else { ((sm_count).saturating_mul(2u64)).div_ceil(_d) } }); ({ let _a = ({ let _a = raw; let _b = 1u64; if _a >= _b { _a } else { _b } }); let _b = cap; if _a <= _b { _a } else { _b } }) }) }) }) })
+}
+
+/// SSOT #1272: 64-row KV tile count T for a `(slot, offset)` CTA block (`N = (is_full ? q_pos : min(q_pos, 2047)) + w`, `T = ceilDiv(N, 64)`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_df2_splitkv_block_tiles_1272_ir(q_pos: u64, w: u64, is_full: bool) -> u64 {
+    ({ let span_base: u64 = (if is_full { q_pos } else { ({ let _a = q_pos; let _b = 2047u64; if _a <= _b { _a } else { _b } }) }); ({ let _d = 64u64; if _d == 0u64 { 0u64 } else { ((span_base).saturating_add(w)).div_ceil(_d) } }) })
+}
+
+/// SSOT #1272: exact active split count `U = ceilDiv(T, ceilDiv(T, S))` preserving `tiles_per = P` identically for any `S' in [U, S]`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_df2_splitkv_used_splits_1272_ir(tiles_total: u64, base_splits: u64) -> u64 {
+    (if (((tiles_total) == (0u64)) || ((base_splits) == (0u64))) { 1u64 } else { ({ let p: u64 = ({ let _d = base_splits; if _d == 0u64 { 0u64 } else { (tiles_total).div_ceil(_d) } }); ({ let _d = p; if _d == 0u64 { 0u64 } else { (tiles_total).div_ceil(_d) } }) }) })
+}
+
+/// SSOT #1272: rounds active split count U up to a multiple of 4 clamped to base_splits (`U <= S'' <= S`, avoiding merge remainder penalty).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_df2_splitkv_align4_1272_ir(used_splits: u64, base_splits: u64) -> u64 {
+    ({ let _a = (({ let _d = 4u64; if _d == 0u64 { 0u64 } else { (({ let _a = used_splits; let _b = 1u64; if _a >= _b { _a } else { _b } })).div_ceil(_d) } })).saturating_mul(4u64); let _b = ({ let _a = base_splits; let _b = 1u64; if _a >= _b { _a } else { _b } }); if _a <= _b { _a } else { _b } })
+}
+
 /// SSOT #1259: Qwen3.8 looped adapter effective step count (48 for T<=1, 64 for T>=2).
 #[inline]
 #[rustfmt::skip]

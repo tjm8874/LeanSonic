@@ -4,14 +4,17 @@
 use leansonic_core::generated_low_ir::{
     mg_cublas_tune_iters_v370_ir, mg_df2_adaptive_verify_k_v370_ir, mg_df2_bf16_splitk_v370_ir,
     mg_df2_bf16_use_splitk_v370_ir, mg_df2_bidir_alloc_rows_v370_ir, mg_df2_bidir_splits_v370_ir,
-    mg_df2_ctx_ring_len_v370_ir, mg_df2_max_draft_rows_v370_ir, mg_df2_tap_gather_rows_v370_ir,
-    mg_df2_valid_slot_count_v370_ir, mg_df2_verify_y_blocks_v370_ir,
-    mg_interleave_burst_steps_v370_ir, mg_is_long_prompt_v370_ir, mg_lt_pad16_v370_ir,
-    mg_prefill_stop_after_last_kv_1262_ir, mg_should_defer_long_prompt_v370_ir,
-    mg_solo_adaptive_select_bucket_1260_ir, mg_solo_verify_bucket_idx_1260_ir,
-    mg_solo_verify_bucket_width_1260_ir, mg_use_b16_splitk2_v370_ir, mg_use_lt_forward_v370_ir,
-    mg_use_lt_gemv_v370_ir, mg_use_lt_lm_head_1260_ir, mg_use_lt_swiglu_v370_ir,
-    mg_use_solo_splitkv_verify_1260_ir, mg_use_solo_w4a4_fused_1260_ir,
+    mg_df2_ctx_ring_len_v370_ir, mg_df2_max_draft_rows_v370_ir, mg_df2_splitkv_align4_1272_ir,
+    mg_df2_splitkv_base_splits_1272_ir, mg_df2_splitkv_block_tiles_1272_ir,
+    mg_df2_splitkv_prune_eligible_1272_ir, mg_df2_splitkv_used_splits_1272_ir,
+    mg_df2_tap_gather_rows_v370_ir, mg_df2_valid_slot_count_v370_ir,
+    mg_df2_verify_y_blocks_v370_ir, mg_interleave_burst_steps_v370_ir, mg_is_long_prompt_v370_ir,
+    mg_lt_pad16_v370_ir, mg_prefill_stop_after_last_kv_1262_ir,
+    mg_should_defer_long_prompt_v370_ir, mg_solo_adaptive_select_bucket_1260_ir,
+    mg_solo_verify_bucket_idx_1260_ir, mg_solo_verify_bucket_width_1260_ir,
+    mg_use_b16_splitk2_v370_ir, mg_use_lt_forward_v370_ir, mg_use_lt_gemv_v370_ir,
+    mg_use_lt_lm_head_1260_ir, mg_use_lt_swiglu_v370_ir, mg_use_solo_splitkv_verify_1260_ir,
+    mg_use_solo_w4a4_fused_1260_ir,
 };
 use leansonic_core::generated_spec::{
     CUDA_R_16BF_SSOT, MG_CUBLAS_RTLD_NOW_SSOT, MG_CUBLAS_TUNE_MAX_ALGOS_SSOT,
@@ -23,7 +26,9 @@ use leansonic_core::generated_spec::{
     MG_NORM_BUF_ROWS_SSOT, MG_Q_DIM_SSOT, MG_SOLO_ADAPTIVE_MIN_POS_SSOT,
     MG_SOLO_VERIFY_BUCKETS_SSOT, MG_SWA_RING_CAP_SSOT, MG_VOCAB_SSOT, MG_X1_SCRATCH_ROWS_SSOT,
 };
-use leansonic_core::muse_glimmer_gpu::SoloAdaptiveVerifyController;
+use leansonic_core::muse_glimmer_gpu::{
+    plan_batched_df2_splitkv_splits, BatchedDf2SplitKvMode, SoloAdaptiveVerifyController,
+};
 
 #[test]
 fn v370_fused_geometry_and_slim_scratch_ssot() {
@@ -300,4 +305,258 @@ fn issue_1260_solo_adaptive_verify_buckets_and_controller() {
     // Non-capture observation updates timing model cleanly.
     ctrl.observe(0, 65_536, &low_probs, 0, 18.7, false);
     assert!(ctrl.estimate_step_ms(0, 65_536) < 25.0);
+}
+
+#[test]
+fn issue_1272_batched_df2_splitkv_pruning_invariance_and_counterexample() {
+    // 1. Static table verification from Issue #1272
+    assert_eq!(
+        plan_batched_df2_splitkv_splits(
+            110,
+            16,
+            false,
+            &[155, 155, 155, 155],
+            BatchedDf2SplitKvMode::FullBase
+        ),
+        (14, 14)
+    );
+    assert_eq!(
+        plan_batched_df2_splitkv_splits(
+            110,
+            16,
+            false,
+            &[155, 155, 155, 155],
+            BatchedDf2SplitKvMode::SimpleCap
+        ),
+        (3, 3)
+    );
+    assert_eq!(
+        plan_batched_df2_splitkv_splits(
+            110,
+            16,
+            false,
+            &[155, 155, 155, 155],
+            BatchedDf2SplitKvMode::PrunedExact
+        ),
+        (3, 3)
+    );
+    assert_eq!(
+        plan_batched_df2_splitkv_splits(
+            82,
+            16,
+            false,
+            &[155, 155, 155, 155],
+            BatchedDf2SplitKvMode::FullBase
+        ),
+        (11, 11)
+    );
+    assert_eq!(
+        plan_batched_df2_splitkv_splits(
+            82,
+            16,
+            false,
+            &[155, 155, 155, 155],
+            BatchedDf2SplitKvMode::PrunedExact
+        ),
+        (3, 3)
+    );
+    assert_eq!(
+        plan_batched_df2_splitkv_splits(110, 4, false, &[153; 16], BatchedDf2SplitKvMode::FullBase),
+        (7, 7)
+    );
+    assert_eq!(
+        plan_batched_df2_splitkv_splits(
+            110,
+            4,
+            false,
+            &[153; 16],
+            BatchedDf2SplitKvMode::PrunedExact
+        ),
+        (3, 3)
+    );
+    // T > S case where PrunedExact strictly improves over SimpleCap (B = 16/28, D = 11/22)!
+    assert_eq!(
+        plan_batched_df2_splitkv_splits(
+            110,
+            16,
+            false,
+            &[4096, 4096],
+            BatchedDf2SplitKvMode::FullBase
+        ),
+        (28, 16)
+    );
+    assert_eq!(
+        plan_batched_df2_splitkv_splits(
+            110,
+            16,
+            false,
+            &[4096, 4096],
+            BatchedDf2SplitKvMode::SimpleCap
+        ),
+        (28, 16)
+    );
+    assert_eq!(
+        plan_batched_df2_splitkv_splits(
+            110,
+            16,
+            false,
+            &[4096, 4096],
+            BatchedDf2SplitKvMode::PrunedExact
+        ),
+        (22, 11)
+    );
+    // 4-aligned D4 rounds `U` up to a multiple of 4 clamped to `S` (`U <= S'' <= S`):
+    assert_eq!(
+        plan_batched_df2_splitkv_splits(
+            110,
+            16,
+            false,
+            &[155, 155, 155, 155],
+            BatchedDf2SplitKvMode::PrunedAlign4
+        ),
+        (4, 4)
+    );
+    assert_eq!(
+        plan_batched_df2_splitkv_splits(
+            110,
+            16,
+            false,
+            &[4096, 4096],
+            BatchedDf2SplitKvMode::PrunedAlign4
+        ),
+        (24, 12)
+    );
+    assert_eq!(
+        plan_batched_df2_splitkv_splits(
+            110,
+            16,
+            false,
+            &[1000, 4096],
+            BatchedDf2SplitKvMode::PrunedAlign4
+        ),
+        (24, 16)
+    );
+
+    // 2. Mixed-length counterexample from Issue #1272 (`C=2, k=16, SWA, S=16, spos=[1000, 4096]`):
+    //    slot 0 has T=16, P=1, U=16; slot 1 has T=33, P=3, U=11. Common S' MUST stay 16 (not 11)!
+    let (s_full, s_swa) = plan_batched_df2_splitkv_splits(
+        110,
+        16,
+        false,
+        &[1000, 4096],
+        BatchedDf2SplitKvMode::PrunedExact,
+    );
+    assert_eq!(s_swa, 16);
+    assert_eq!(s_full, 22);
+
+    // 3. Eligibility guards: C=1, BasinKV=true, unknown verify_k, negative pos -> exact base S
+    assert!(!mg_df2_splitkv_prune_eligible_1272_ir(1, 16, false));
+    assert!(!mg_df2_splitkv_prune_eligible_1272_ir(4, 16, true));
+    assert!(!mg_df2_splitkv_prune_eligible_1272_ir(4, 12, false));
+    assert!(!mg_df2_splitkv_prune_eligible_1272_ir(17, 4, false));
+    assert_eq!(
+        plan_batched_df2_splitkv_splits(110, 16, false, &[155], BatchedDf2SplitKvMode::PrunedExact),
+        plan_batched_df2_splitkv_splits(110, 16, false, &[155], BatchedDf2SplitKvMode::FullBase)
+    );
+    assert_eq!(
+        plan_batched_df2_splitkv_splits(
+            110,
+            16,
+            true,
+            &[155, 155, 155, 155],
+            BatchedDf2SplitKvMode::PrunedExact
+        ),
+        plan_batched_df2_splitkv_splits(
+            110,
+            16,
+            true,
+            &[155, 155, 155, 155],
+            BatchedDf2SplitKvMode::FullBase
+        )
+    );
+    assert_eq!(
+        plan_batched_df2_splitkv_splits(
+            110,
+            16,
+            false,
+            &[-1, 155],
+            BatchedDf2SplitKvMode::PrunedExact
+        ),
+        plan_batched_df2_splitkv_splits(
+            110,
+            16,
+            false,
+            &[-1, 155],
+            BatchedDf2SplitKvMode::FullBase
+        )
+    );
+
+    // 4. Exhaustive arithmetic invariance: T=1..=2048, S=1..=64 (131,072 pairs):
+    //    For every S' in [U..=S], ceil_div(T, S') == ceil_div(T, S) == P, and every s >= S' has s*P >= T.
+    let mut strictly_smaller_than_simple = 0usize;
+    for t in 1u64..=2048 {
+        for s in 1u64..=64 {
+            let p = t.div_ceil(s);
+            let u = mg_df2_splitkv_used_splits_1272_ir(t, s);
+            let u4 = mg_df2_splitkv_align4_1272_ir(u, s);
+            assert!(1 <= u && u <= s && u <= t);
+            assert!(u <= u4 && u4 <= s);
+            assert_eq!(t.div_ceil(u4), p, "D4 changed P for T={t} S={s} S''={u4}");
+            assert!(
+                u4 * p >= t,
+                "D4 pruned non-empty split for T={t} S={s} S''={u4}"
+            );
+            if u < s.min(t) {
+                strictly_smaller_than_simple += 1;
+            }
+            for sp in u..=s {
+                assert_eq!(t.div_ceil(sp), p, "P changed for T={t} S={s} S'={sp}");
+                assert!(
+                    sp * p >= t,
+                    "non-empty split pruned for T={t} S={s} S'={sp}"
+                );
+            }
+        }
+    }
+    assert_eq!(strictly_smaller_than_simple, 38_235);
+
+    // 5. Verify exact block tile match with CUDA kernel formula across SWA & Global boundaries.
+    for is_full in [false, true] {
+        for &w in &[4u64, 8] {
+            for q in [
+                0u64, 55, 56, 63, 64, 155, 2040, 2046, 2047, 2048, 2049, 4096, 16384,
+            ] {
+                let q_last = q + w - 1;
+                let t_start_all = if !is_full && q + 1 > 2048 {
+                    q + 1 - 2048
+                } else {
+                    0
+                };
+                let total_kv = (q_last + 1) - t_start_all;
+                let cuda_tiles = (total_kv + 63) >> 6;
+                assert_eq!(
+                    mg_df2_splitkv_block_tiles_1272_ir(q, w, is_full),
+                    cuda_tiles,
+                    "tile mismatch is_full={is_full} w={w} q={q}"
+                );
+            }
+        }
+    }
+
+    // 6. Verify `mg_df2_splitkv_base_splits_1272_ir` matches legacy formula identically.
+    for sm in [82u64, 110, 170] {
+        for c in 1u64..=16 {
+            let k = mg_df2_adaptive_verify_k_v370_ir(c);
+            let b = c * k;
+            let y = mg_df2_verify_y_blocks_v370_ir(c, k);
+            for is_full in [false, true] {
+                let cap = ((64 * 16) / b).min(if is_full { 64 } else { 16 });
+                let legacy = (sm * 2).div_ceil(2 * y).clamp(1, cap);
+                assert_eq!(
+                    mg_df2_splitkv_base_splits_1272_ir(sm, y, b, is_full),
+                    legacy
+                );
+            }
+        }
+    }
 }
