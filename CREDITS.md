@@ -1671,3 +1671,12 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   controller (`SoloAdaptiveVerifyController` in `crates/leansonic-core/src/muse_glimmer_gpu/mod.rs`),
   single-wave Split-KV / `cuBLASLt` `lm_head` dispatch, and Lean 4 `LowRustIR` proofs
   (`MuseGlimmerSsotV370.lean`) were authored completely from scratch; zero external code was copied.
+- **DFlash-2 single-quantization fused QKV & 5-layer K/V commit (`#1256`):** Clean-room architectural
+  inspiration from *Strata* (`Niko1221/Strata#8836`, MIT License), *Basalt* (`jesdga95/basalt#3307`,
+  MIT License), *SGLang* (`sgl-project/sglang#53266`, Apache-2.0 License), *vLLM*
+  (`vllm-project/vllm#51581` / `#51684`, Apache-2.0 License), and public papers *DFlash*
+  (`arXiv:2602.06036`) & *Kernel Fusion for Deep Learning* (`arXiv:2007.01277`). LeanSonic's
+  `mg_nvfp4_w4a4_df2_qkv_b16_f32` (`192`-CTA fused Q+K+V), `mg_nvfp4_df2_kv5l_gemv_f32` /
+  `mg_nvfp4_w4a4_df2_kv5l_b16_f32` (10-matrix batched 5-layer K/V projections), 3D
+  `mg_df2_ctx_kv_commit_5l` (`grid=(8, B, 5)`), and Lean 4 SSOT capacity/CTA proofs
+  (`MuseGlimmerSsotV370.lean`) were authored completely from scratch; zero external code was copied.

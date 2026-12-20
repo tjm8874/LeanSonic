@@ -5697,6 +5697,30 @@ pub const fn mg_solo_adaptive_select_bucket_1260_ir(pos: u64, r0: u64, r1: u64, 
     (if ((pos) < (8192u64)) { 3u64 } else { (if (((r2) <= (r3)) && (((r1) <= (r3)) && ((r0) <= (r3)))) { 3u64 } else { (if (((r1) <= (r2)) && ((r0) <= (r2))) { 2u64 } else { (if ((r0) <= (r1)) { 1u64 } else { 0u64 }) }) }) })
 }
 
+/// SSOT #1256: CTA count along grid.x for `mg_nvfp4_w4a4_df2_qkv_b16_f32` (`128 + 32 + 32 = 192`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_df2_qkv_grid_x_1256_ir() -> u64 {
+    192u64
+}
+
+/// SSOT #1256: selects single-row 5-layer K/V GEMV (`b <= 1`) vs single-quantization 2-term TC (`b >= 2`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_df2_use_kv5l_gemv_1256_ir(b: u64) -> bool {
+    ((b) <= (1u64))
+}
+
+/// SSOT #1256: true iff `1 <= n_tok <= 16` and `ctx_f32` holds all `10 * n_tok * 1024 * 4` bytes.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_df2_can_use_fused_kv5l_1256_ir(n_tok: u64, ctx_f32_bytes: u64) -> bool {
+    ((((0u64) < (n_tok)) && ((n_tok) <= (16u64))) && (((n_tok).saturating_mul(40960u64)) <= (ctx_f32_bytes)))
+}
+
 /// SSOT #1259: Qwen3.8 looped adapter effective step count (48 for T<=1, 64 for T>=2).
 #[inline]
 #[rustfmt::skip]

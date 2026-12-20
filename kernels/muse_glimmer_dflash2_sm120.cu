@@ -728,6 +728,54 @@ extern "C" __global__ void mg_df2_ctx_kv_commit(
     v_cache[coff + i + 64] = f32_to_bf16_rn(vh[i + 64]);
 }
 
+
+// Issue #1256 Part C: 3D 5-layer context K/V ring commit (`grid = (8, B, 5)`)
+extern "C" __global__ void mg_df2_ctx_kv_commit_5l(
+    const float* __restrict__ kv_all,          // [10, B, 1024]
+    const uint64_t* __restrict__ knorm_ptrs,   // [5]
+    const uint64_t* __restrict__ kcache_ptrs,  // [5]
+    const uint64_t* __restrict__ vcache_ptrs,  // [5]
+    uint64_t kv_slot_off,
+    int B,
+    int pos_base) {
+    const int kv_h = static_cast<int>(blockIdx.x);
+    const int b    = static_cast<int>(blockIdx.y);
+    const int l    = static_cast<int>(blockIdx.z);
+    const int i    = static_cast<int>(threadIdx.x);
+    const int pos  = pos_base + b;
+    const float* k_in = kv_all + static_cast<size_t>(2 * l) * static_cast<size_t>(B) * 1024u;
+    const float* v_in = kv_all + static_cast<size_t>(2 * l + 1) * static_cast<size_t>(B) * 1024u;
+    const uint16_t* k_norm = reinterpret_cast<const uint16_t*>(knorm_ptrs[l]);
+    uint16_t* k_cache = reinterpret_cast<uint16_t*>(kcache_ptrs[l]) + kv_slot_off;
+    uint16_t* v_cache = reinterpret_cast<uint16_t*>(vcache_ptrs[l]) + kv_slot_off;
+
+    const float* kr = k_in + (static_cast<size_t>(b) * kDfKvHeads + kv_h) * kDfHeadDim;
+    const float* vr = v_in + (static_cast<size_t>(b) * kDfKvHeads + kv_h) * kDfHeadDim;
+    float x0 = kr[i], x1 = kr[i + 64];
+    float sq = x0 * x0 + x1 * x1;
+    __shared__ float s_w[2];
+    const int lane = i & 31;
+    const int warp = i >> 5;
+    sq = warp_sum(sq);
+    if (lane == 0) s_w[warp] = sq;
+    __syncthreads();
+    const float inv = rsqrtf((s_w[0] + s_w[1]) * (1.0f / 128.0f) + kDfEps);
+    x0 = x0 * inv * bf16_to_f32(k_norm[i]);
+    x1 = x1 * inv * bf16_to_f32(k_norm[i + 64]);
+    const float theta = static_cast<float>(pos) * df_fast_rope_freq(2 * i);
+    float s_th, c_th;
+    __sincosf(theta, &s_th, &c_th);
+    const float r0 = x0 * c_th - x1 * s_th;
+    const float r1 = x1 * c_th + x0 * s_th;
+    const int slot = pos % kDfSwaRing;
+    uint16_t* kd = k_cache + (static_cast<size_t>(slot) * kDfKvHeads + kv_h) * kDfHeadDim;
+    uint16_t* vd = v_cache + (static_cast<size_t>(slot) * kDfKvHeads + kv_h) * kDfHeadDim;
+    kd[i]      = f32_to_bf16_rn(r0);
+    kd[i + 64] = f32_to_bf16_rn(r1);
+    vd[i]      = f32_to_bf16_rn(vr[i]);
+    vd[i + 64] = f32_to_bf16_rn(vr[i + 64]);
+}
+
 extern "C" __global__ void mg_df2_block_qk_prep(
     float* __restrict__ q_io,             // [n_slots * 16, 32, 128]
     float* __restrict__ k_io,             // [n_slots * 16, 8, 128]
