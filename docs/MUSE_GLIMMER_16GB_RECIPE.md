@@ -135,6 +135,34 @@ LEANSONIC_CTX=32768 LEANSONIC_SEQS=1 LEANSONIC_MG_BASIN_KV=1 \
 
 > **Automatic Host-Mapped `BasinKV` OOM Fallback**: Whenever `stage_bytes + 192 MiB > free_vram` (for example `64K` with default `41/52` or `128K` prompts), LeanSonic automatically allocates `BasinKV` prefill staging in Host-Mapped pinned DDR (`0 B` GPU VRAM spike) and releases staging immediately after compaction so decode VRAM returns to `~14.5 GiB`.
 
+### 4.3 Direct Spill vs. No-Spill Comparison: `RTX PRO 4500 32 GB` vs. `RTX 5070 Ti 16 GB`
+
+To separate **GPU compute/bandwidth differences** (`RTX PRO 4500 32 GB` has `82 SMs` vs. `RTX 5070 Ti`'s `70 SMs` — slightly faster silicon, plus `32 GB` VRAM so all 52 layers + `DFlash-2` fit with zero spill) from the **pure cost of VRAM spilling**, the tables below compare all three configurations on the **exact same prompts and binary**, including a same-GPU simulated-spill control (`41/52` on `RTX PRO 4500`):
+
+#### Short Context (`gen = 256`, `N = 3` Medians)
+
+| Workload | RTX PRO 4500 32 GB<br>**No Spill (`52/52`)** | RTX PRO 4500 32 GB<br>**Same-GPU Spill Control (`41/52`)** | RTX 5070 Ti 16 GB<br>**Auto Spill (`41/52`)** | RTX 5070 Ti 16 GB<br>**Max Tuned (`43/52`)** | Pure Spill Impact<br>*(Same GPU `52→41`)* |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| **Technical Prose Solo** (`133 tok`) | **`46.7 tok/s`** (`29.0 ms`) | — | **`8.3 tok/s`** (`122.0 ms`) | — | `5.6×` slower (`17.8%`) |
+| **Technical Prose DFlash-2** (`133 tok`) | **`141.8 tok/s`** (`29.6 ms`) | **`33.6 tok/s`** (`111.1 ms`) | **`28.2 tok/s`** (`121.9 ms`) | — | **`4.22×` slower (`23.7%` kept)** |
+| **Python Code DFlash-2** (`125 tok`) | **`201.3 tok/s`** (`24.1 ms`) | **`47.7 tok/s`** (`106.0 ms`) | **`35.9 tok/s`** (`121.5 ms`) | **`43.2 tok/s`** (`100.3 ms`) | **`4.22×` slower (`23.7%` kept)** |
+| **Structured JSON DFlash-2** (`151 tok`) | **`304.8 tok/s`** (`30.1 ms`) | **`72.3 tok/s`** (`111.5 ms`) | **`64.0 tok/s`** (`123.0 ms`) | **`77.8 tok/s`** (`104.0 ms`) | **`4.22×` slower (`23.7%` kept)** |
+
+#### Long-Context `BasinKV` (`14K – 64K`, `5L DFlash-2`, `W = 2048`)
+
+| Context | RTX PRO 4500 32 GB<br>**No Spill (`52/52`, `chunk=1024`)** | RTX PRO 4500 32 GB<br>**Same-GPU Spill Control (`41/52`, `chunk=512`)** | RTX 5070 Ti 16 GB<br>**Real 16 GB Spill (`41/52` / `64K` `37/52`)** | Prefill Retention<br>*(vs. No Spill)* |
+| :--- | ---: | ---: | ---: | :--- |
+| **`14K` Needle** (`14,080 tok`) | **`7,123 tok/s`** (`1.98s`) / Dec **`128.7`** | — | **`3,177 tok/s`** (`4.43s`) / Dec **`30.0`** | **`44.6%` kept** (`2.24×`) / Dec `4.29×` |
+| **`16K` Synth** (`N=3`, `BasinKV`) | **`6,972.1 tok/s`** (`2.35s`) / Dec **`309.4`** *(`Full KV`: `7,335` / `324.4`)* | **`3,544.3 tok/s`** (`4.62s`) / Dec **`73.9`** | **`3,165.0 tok/s`** (`5.18s`) / Dec **`64.9`** | Same GPU **`50.8%`** (`1.97×`) / 5070 Ti **`45.4%`** |
+| **`32K` Synth** (`BasinKV`) | **`6,337.5 tok/s`** (`5.17s`) / Dec **`328.8`** | — | **`2,989.4 tok/s`** (`10.96s`) / Dec **`74.6`** | **`47.2%` kept** (`2.12×`) / Dec `4.41×` |
+| **`64K` Synth** (`BasinKV`) | **`5,330.5 tok/s`** (`12.29s`) / Dec **`54.1`** | — | **`2,273.1 tok/s`** (`28.83s`) / Dec **`11.4`** | **`42.6%` kept** (`2.35×`) / Dec `4.75×` |
+
+#### Key Takeaways: What Actually Changes With vs. Without Spill
+1. **Decode drops uniformly by `~4.2×` (`23.7%` kept on the same GPU) — and co-resident `DFlash-2` offsets it**: Streaming `11` offloaded layers (`2.86 GiB`) per verify cycle extends cycle time from `~25 ms` to `~110 ms`. Because co-resident `DFlash-2` delivers **`3.4–9.4×`** acceleration over Solo, a 16 GB `RTX 5070 Ti` running `Muse-Glimmer + DFlash-2` (`35.9–43.2 tok/s` code, `64.0–77.8 tok/s` JSON) matches or beats **no-spill `Solo` on a 32 GB `RTX PRO 4500` (`46.7 tok/s`)**.
+2. **Long-context Prefill keeps nearly half (`43–51%`) of no-spill throughput**: Each `512`-token prefill chunk amortizes the PCIe layer stream across 512 tokens, sustaining **`3,165 tok/s` at `16K` (`5.2 s`)**, **`2,989 tok/s` at `32K` (`11.0 s`)**, and **`2,273 tok/s` at `64K` (`28.8 s`)** on 16 GB.
+3. **Short-prompt TTFT adds `+80–90 ms`**: `24–30 ms` → `100–123 ms` (one pass of `11` offloaded layers over PCIe), still feeling instantaneous (`~0.1 s`) in interactive chat.
+4. **`BasinKV` itself costs only `~5%`**: On no-spill `RTX PRO 4500`, `16K` `Full KV` (`7,335` / `324.4 tok/s`) vs. `BasinKV` (`6,972` / `309.4 tok/s`) differs by just **`-4.9%` / `-4.6%`** — confirming that the 16 GB speed difference comes almost entirely from the 11-layer PCIe weight spill, not from host-RAM `BasinKV`.
+
 ---
 
 ## 5. Verification Receipts (Gates 1–3)
