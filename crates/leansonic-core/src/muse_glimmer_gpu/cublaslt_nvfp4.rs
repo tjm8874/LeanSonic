@@ -12,16 +12,17 @@ use std::ffi::CString;
 
 use crate::cuda_ffi::{CUdeviceptr, CUstream};
 use crate::generated_low_ir::{
-    mg_cublas_algo_valid_1236_ir, mg_cublas_ok_1236_ir, mg_swizzle_buf_bytes_1236_ir,
-    mg_swizzle_offset_1236_ir,
+    mg_cublas_algo_valid_1236_ir, mg_cublas_ok_1236_ir, mg_cublas_tune_iters_v370_ir,
+    mg_non_empty_1236_ir, mg_swizzle_buf_bytes_1236_ir, mg_swizzle_offset_1236_ir,
 };
 use crate::generated_spec::{
     CUBLASLT_MATMUL_DESC_A_SCALE_MODE_SSOT, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER_SSOT,
     CUBLASLT_MATMUL_DESC_B_SCALE_MODE_SSOT, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER_SSOT,
     CUBLASLT_MATMUL_DESC_TRANSA_SSOT, CUBLASLT_MATMUL_DESC_TRANSB_SSOT,
     CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3_SSOT, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES_SSOT,
-    CUBLAS_COMPUTE_32F_SSOT, CUBLAS_OP_N_SSOT, CUBLAS_OP_T_SSOT, CUDA_R_32F_SSOT,
-    CUDA_R_4F_E2M1_SSOT,
+    CUBLAS_COMPUTE_32F_SSOT, CUBLAS_OP_N_SSOT, CUBLAS_OP_T_SSOT, CUDA_R_16BF_SSOT, CUDA_R_32F_SSOT,
+    CUDA_R_4F_E2M1_SSOT, MG_CUBLAS_RTLD_NOW_SSOT, MG_CUBLAS_TUNE_MAX_ALGOS_SSOT,
+    MG_CUBLAS_TUNE_WARMUP_ITERS_SSOT,
 };
 
 const CUBLAS_OP_N: i32 = CUBLAS_OP_N_SSOT;
@@ -29,7 +30,7 @@ const CUBLAS_OP_T: i32 = CUBLAS_OP_T_SSOT;
 const CUBLAS_COMPUTE_32F: i32 = CUBLAS_COMPUTE_32F_SSOT;
 
 const CUDA_R_32F: i32 = CUDA_R_32F_SSOT;
-const CUDA_R_16BF: i32 = 14;
+const CUDA_R_16BF: i32 = CUDA_R_16BF_SSOT;
 const CUDA_R_4F_E2M1: i32 = CUDA_R_4F_E2M1_SSOT;
 
 const CUBLASLT_MATMUL_DESC_TRANSA: i32 = CUBLASLT_MATMUL_DESC_TRANSA_SSOT;
@@ -111,7 +112,7 @@ extern "C" {
 }
 
 #[cfg(unix)]
-const RTLD_NOW: c_int = 2;
+const RTLD_NOW: c_int = MG_CUBLAS_RTLD_NOW_SSOT;
 
 #[cfg(unix)]
 unsafe fn load_sym<T>(lib: *mut c_void, name: &str) -> Result<T, String> {
@@ -357,7 +358,7 @@ impl CublasLtNvfp4 {
         k: i32,
         bf16_out: bool,
     ) -> Result<(), String> {
-        if w_slices.is_empty() {
+        if !mg_non_empty_1236_ir(w_slices.len() as u64) {
             return Ok(());
         }
         let out_dtype = if bf16_out { CUDA_R_16BF } else { CUDA_R_32F };
@@ -404,7 +405,7 @@ impl CublasLtNvfp4 {
                 (&sb_ptr as *const *const c_void).cast(),
                 core::mem::size_of::<*const c_void>(),
             );
-            let mut res = [CublasLtMatmulHeuristicResult::default(); 8];
+            let mut res = [CublasLtMatmulHeuristicResult::default(); MG_CUBLAS_TUNE_MAX_ALGOS_SSOT];
             let mut returned: i32 = 0;
             let st = (self.algo_heuristic)(
                 self.handle,
@@ -414,11 +415,11 @@ impl CublasLtNvfp4 {
                 cd_desc,
                 cd_desc,
                 self.pref,
-                8,
+                MG_CUBLAS_TUNE_MAX_ALGOS_SSOT as i32,
                 res.as_mut_ptr(),
                 &mut returned,
             );
-            if !mg_cublas_ok_1236_ir(st as u64) || returned == 0 {
+            if !mg_cublas_ok_1236_ir(st as u64) || !mg_non_empty_1236_ir(returned as u64) {
                 let _ = (self.layout_destroy)(a_desc);
                 let _ = (self.layout_destroy)(b_desc);
                 let _ = (self.layout_destroy)(cd_desc);
@@ -429,7 +430,7 @@ impl CublasLtNvfp4 {
             let mut best_algo: Option<CublasLtMatmulAlgo> = None;
             let mut best_ns = u128::MAX;
             let nw = w_slices.len();
-            let iters = if m >= 100_000 { 4 } else { (nw * 2).max(8) };
+            let iters = mg_cublas_tune_iters_v370_ir(m as u64, nw as u64) as usize;
             for cand in &res[..returned as usize] {
                 if !mg_cublas_algo_valid_1236_ir(
                     cand.state as u64,
@@ -439,7 +440,7 @@ impl CublasLtNvfp4 {
                     continue;
                 }
                 let mut ok = true;
-                for i in 0..2 {
+                for i in 0..MG_CUBLAS_TUNE_WARMUP_ITERS_SSOT {
                     let (wu, ws) = w_slices[i % nw];
                     let sa = ws as *const c_void;
                     let _ = (self.desc_set_attr)(

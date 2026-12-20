@@ -10,11 +10,18 @@ use crate::cuda_ffi::{
     check_cu, compile_cuda_to_ptx_nvrtc, CUdeviceptr, CUfunction, CUmodule, CUstream,
     CudaContextHandle, DeviceBuf,
 };
-use crate::generated_low_ir::{mg_df2_prefill_skip_end_1236_ir, mg_non_empty_1236_ir};
+use crate::generated_low_ir::{
+    mg_batch_max_slots_1236_ir, mg_df2_bf16_splitk_v370_ir, mg_df2_bf16_use_splitk_v370_ir,
+    mg_df2_bidir_alloc_rows_v370_ir, mg_df2_bidir_splits_v370_ir, mg_df2_max_draft_rows_v370_ir,
+    mg_df2_prefill_skip_end_1236_ir, mg_df2_tap_gather_rows_v370_ir,
+    mg_df2_valid_slot_count_v370_ir, mg_is_single_row_1236_ir, mg_non_empty_1236_ir,
+    mg_slot_in_bounds_1236_ir,
+};
 use crate::generated_spec::{
-    MG_DF2_BLOCK_SSOT, MG_DF2_CHUNKS_SSOT, MG_DF2_DYN_DIM_SSOT, MG_DF2_HEADS_SSOT,
-    MG_DF2_HEAD_DIM_SSOT, MG_DF2_KV_HEADS_SSOT, MG_DF2_LAYERS_SSOT, MG_DF2_MASK_TOK_SSOT,
-    MG_DF2_N_DRAFT_SSOT, MG_DF2_RANK_SSOT, MG_DF2_SWA_RING_SSOT, MG_DF2_TARGET_LAYERS_SSOT,
+    MG_DF2_BATCH_LOGITS_CAP_SSOT, MG_DF2_BF16_PART_CAP_SSOT, MG_DF2_BLOCK_SSOT, MG_DF2_CHUNKS_SSOT,
+    MG_DF2_DYN_DIM_SSOT, MG_DF2_HEADS_SSOT, MG_DF2_HEAD_DIM_SSOT, MG_DF2_KV_DIM_SSOT,
+    MG_DF2_KV_HEADS_SSOT, MG_DF2_LAYERS_SSOT, MG_DF2_MASK_TOK_SSOT, MG_DF2_N_DRAFT_SSOT,
+    MG_DF2_Q_DIM_SSOT, MG_DF2_RANK_SSOT, MG_DF2_SWA_RING_SSOT, MG_DF2_TARGET_LAYERS_SSOT,
 };
 use crate::safetensors::ShardedSafeTensors;
 
@@ -26,8 +33,8 @@ pub const DF2_LAYERS: usize = MG_DF2_LAYERS_SSOT;
 pub const DF2_HEADS: usize = MG_DF2_HEADS_SSOT;
 pub const DF2_KV_HEADS: usize = MG_DF2_KV_HEADS_SSOT;
 pub const DF2_HEAD_DIM: usize = MG_DF2_HEAD_DIM_SSOT;
-pub const DF2_Q_DIM: usize = DF2_HEADS * DF2_HEAD_DIM; // 4096
-pub const DF2_KV_DIM: usize = DF2_KV_HEADS * DF2_HEAD_DIM; // 1024
+pub const DF2_Q_DIM: usize = MG_DF2_Q_DIM_SSOT; // 4096
+pub const DF2_KV_DIM: usize = MG_DF2_KV_DIM_SSOT; // 1024
 pub const DF2_BLOCK: usize = MG_DF2_BLOCK_SSOT;
 pub const DF2_N_DRAFT: usize = MG_DF2_N_DRAFT_SSOT;
 pub const DF2_MASK_TOK: u32 = MG_DF2_MASK_TOK_SSOT;
@@ -292,7 +299,7 @@ impl MuseGlimmerDflash2Gpu {
             layers.push(Df2LayerWeightsGpu::load(ctx, &st, l, make_swiz)?);
         }
 
-        let n_slots = max_slots.clamp(1, 16);
+        let n_slots = mg_batch_max_slots_1236_ir(max_slots as u64) as usize;
         let kv_slot_bytes = DF2_SWA_RING * DF2_KV_DIM * 2;
         let kv_bytes = n_slots * kv_slot_bytes;
         let mut kv_k = Vec::with_capacity(DF2_LAYERS);
@@ -303,8 +310,8 @@ impl MuseGlimmerDflash2Gpu {
         }
 
         let max_df_rows = n_slots * DF2_BLOCK;
-        let max_draft_rows = if n_slots > 1 { 64usize } else { DF2_N_DRAFT };
-        let bidir_rows = n_slots.max(8) * DF2_BLOCK;
+        let max_draft_rows = mg_df2_max_draft_rows_v370_ir(n_slots as u64) as usize;
+        let bidir_rows = mg_df2_bidir_alloc_rows_v370_ir(n_slots as u64) as usize;
         let tap_f16 = DeviceBuf::alloc_zeroed(ctx, chunk_cap * DF2_LAYERS * MG_D * 2)?;
         let ctx_f32 = DeviceBuf::alloc_zeroed(ctx, chunk_cap * MG_D * 4)?;
         let ctx_f16 = DeviceBuf::alloc_zeroed(ctx, chunk_cap * MG_D * 2)?;
@@ -321,7 +328,7 @@ impl MuseGlimmerDflash2Gpu {
         let df_bidir_part_o = DeviceBuf::alloc_zeroed(ctx, bidir_rows * DF2_Q_DIM * 4)?;
         let df_bidir_part_m = DeviceBuf::alloc_zeroed(ctx, bidir_rows * DF2_HEADS * 4)?;
         let df_bidir_part_l = DeviceBuf::alloc_zeroed(ctx, bidir_rows * DF2_HEADS * 4)?;
-        let df_bf16_part = DeviceBuf::alloc_zeroed(ctx, 13 * DF2_BLOCK * DF2_DYN_DIM * 4)?;
+        let df_bf16_part = DeviceBuf::alloc_zeroed(ctx, MG_DF2_BF16_PART_CAP_SSOT * 4)?;
         let df_branch = DeviceBuf::alloc_zeroed(ctx, max_df_rows * MG_D * 4)?;
         let df_mlp_mid_f16 = DeviceBuf::alloc_zeroed(ctx, max_df_rows * MG_INTER * 2)?;
         let df_g = DeviceBuf::alloc_zeroed(ctx, max_draft_rows * DF2_RANK * 4)?;
@@ -330,16 +337,14 @@ impl MuseGlimmerDflash2Gpu {
         let cand_buf = DeviceBuf::alloc_zeroed(ctx, max_draft_rows * 32 * 4)?;
         let draft_ids_buf = DeviceBuf::alloc_zeroed(ctx, DF2_BLOCK * 4)?;
         let target_ids_buf = DeviceBuf::alloc_zeroed(ctx, DF2_BLOCK * 4)?;
-        let tap_gather_f16 = DeviceBuf::alloc_zeroed(
-            ctx,
-            if n_slots > 1 { 64 } else { 1 } * DF2_LAYERS * MG_D * 2,
-        )?;
-        let batch_anchors_buf = DeviceBuf::alloc_zeroed(ctx, 16 * 4)?;
-        let batch_slot_ids_buf = DeviceBuf::alloc_zeroed(ctx, 16 * 4)?;
-        let batch_ctx_lens_buf = DeviceBuf::alloc_zeroed(ctx, 16 * 4)?;
-        let commit_src_rows_buf = DeviceBuf::alloc_zeroed(ctx, 64 * 4)?;
-        let commit_slots_buf = DeviceBuf::alloc_zeroed(ctx, 64 * 4)?;
-        let commit_pos_buf = DeviceBuf::alloc_zeroed(ctx, 64 * 4)?;
+        let tap_gather_rows = mg_df2_tap_gather_rows_v370_ir(n_slots as u64) as usize;
+        let tap_gather_f16 = DeviceBuf::alloc_zeroed(ctx, tap_gather_rows * DF2_LAYERS * MG_D * 2)?;
+        let batch_anchors_buf = DeviceBuf::alloc_zeroed(ctx, DF2_BLOCK * 4)?;
+        let batch_slot_ids_buf = DeviceBuf::alloc_zeroed(ctx, DF2_BLOCK * 4)?;
+        let batch_ctx_lens_buf = DeviceBuf::alloc_zeroed(ctx, DF2_BLOCK * 4)?;
+        let commit_src_rows_buf = DeviceBuf::alloc_zeroed(ctx, MG_DF2_BATCH_LOGITS_CAP_SSOT * 4)?;
+        let commit_slots_buf = DeviceBuf::alloc_zeroed(ctx, MG_DF2_BATCH_LOGITS_CAP_SSOT * 4)?;
+        let commit_pos_buf = DeviceBuf::alloc_zeroed(ctx, MG_DF2_BATCH_LOGITS_CAP_SSOT * 4)?;
 
         eprintln!(
             "[muse-glimmer-df2] loaded 5L DFlash-2 assistant in {:.2}s (block=16, targets={:?})",
@@ -402,7 +407,7 @@ impl MuseGlimmerDflash2Gpu {
         ctx: &Arc<CudaContextHandle>,
         max_slots: usize,
     ) -> Result<(), String> {
-        let n = max_slots.clamp(1, 16);
+        let n = mg_batch_max_slots_1236_ir(max_slots as u64) as usize;
         if n == self.max_slots {
             for p in &mut self.slot_ctx_len {
                 *p = 0;
@@ -418,8 +423,8 @@ impl MuseGlimmerDflash2Gpu {
             self.kv_v.push(DeviceBuf::alloc_zeroed(ctx, kv_bytes)?);
         }
         let max_df_rows = n * DF2_BLOCK;
-        let max_draft_rows = if n > 1 { 64usize } else { DF2_N_DRAFT };
-        let bidir_rows = n.max(8) * DF2_BLOCK;
+        let max_draft_rows = mg_df2_max_draft_rows_v370_ir(n as u64) as usize;
+        let bidir_rows = mg_df2_bidir_alloc_rows_v370_ir(n as u64) as usize;
         self.df_h = DeviceBuf::alloc_zeroed(ctx, max_df_rows * MG_D * 4)?;
         self.df_z = DeviceBuf::alloc_zeroed(ctx, max_df_rows * MG_D * 4)?;
         self.df_a_f16 = DeviceBuf::alloc_zeroed(ctx, max_df_rows * MG_D * 2)?;
@@ -436,8 +441,9 @@ impl MuseGlimmerDflash2Gpu {
         self.df_g = DeviceBuf::alloc_zeroed(ctx, max_draft_rows * DF2_RANK * 4)?;
         self.top16_part_buf = DeviceBuf::alloc_zeroed(ctx, max_draft_rows * DF2_CHUNKS * 32 * 4)?;
         self.cand_buf = DeviceBuf::alloc_zeroed(ctx, max_draft_rows * 32 * 4)?;
+        let tap_gather_rows = mg_df2_tap_gather_rows_v370_ir(n as u64) as usize;
         self.tap_gather_f16 =
-            DeviceBuf::alloc_zeroed(ctx, if n > 1 { 64 } else { 1 } * DF2_LAYERS * MG_D * 2)?;
+            DeviceBuf::alloc_zeroed(ctx, tap_gather_rows * DF2_LAYERS * MG_D * 2)?;
         self.max_slots = n;
         self.slot_ctx_len = vec![0; n];
         self.ctx_len = 0;
@@ -452,7 +458,7 @@ impl MuseGlimmerDflash2Gpu {
     }
 
     pub fn reset_slot(&mut self, slot: usize) {
-        if slot < self.slot_ctx_len.len() {
+        if mg_slot_in_bounds_1236_ir(slot as u64, self.slot_ctx_len.len() as u64) {
             self.slot_ctx_len[slot] = 0;
         }
         if slot == 0 {
@@ -466,7 +472,11 @@ impl MuseGlimmerDflash2Gpu {
     }
 
     pub fn slot_ctx_len(&self, slot: usize) -> usize {
-        self.slot_ctx_len.get(slot).copied().unwrap_or(0)
+        if mg_slot_in_bounds_1236_ir(slot as u64, self.slot_ctx_len.len() as u64) {
+            self.slot_ctx_len[slot]
+        } else {
+            0
+        }
     }
 
     /// Advances logical context position without writing overwritten SWA ring slots (`#1235`).
@@ -476,7 +486,7 @@ impl MuseGlimmerDflash2Gpu {
     }
 
     pub fn advance_ctx_len_slot(&mut self, slot: usize, n_tok: usize) {
-        if slot < self.slot_ctx_len.len() {
+        if mg_slot_in_bounds_1236_ir(slot as u64, self.slot_ctx_len.len() as u64) {
             self.slot_ctx_len[slot] += n_tok;
         }
         if slot == 0 {
@@ -669,13 +679,13 @@ impl MuseGlimmerDflash2Gpu {
             u32,
         ) -> Result<(), String>,
     {
-        if items.len() == 1 {
+        if mg_is_single_row_1236_ir(items.len() as u64) {
             let (s, off, n) = items[0];
             return self.commit_context_taps_slot(ctx, stream, s, off, n, launch_nvfp4);
         }
-        let mut src_rows = [0i32; 64];
-        let mut dst_slots = [0i32; 64];
-        let mut dst_pos = [0i32; 64];
+        let mut src_rows = [0i32; MG_DF2_BATCH_LOGITS_CAP_SSOT];
+        let mut dst_slots = [0i32; MG_DF2_BATCH_LOGITS_CAP_SSOT];
+        let mut dst_pos = [0i32; MG_DF2_BATCH_LOGITS_CAP_SSOT];
         let mut total = 0usize;
         for &(s, row_off, n_acc) in items {
             let base_p = self.slot_ctx_len[s];
@@ -690,7 +700,7 @@ impl MuseGlimmerDflash2Gpu {
                 self.ctx_len = self.slot_ctx_len[0];
             }
         }
-        if total == 0 {
+        if !mg_non_empty_1236_ir(total as u64) {
             return Ok(());
         }
         let t_bytes = total * 4;
@@ -1089,7 +1099,7 @@ impl MuseGlimmerDflash2Gpu {
                 let mut pm = self.df_bidir_part_m.ptr;
                 let mut pl = self.df_bidir_part_l.ptr;
                 let mut cl = ctx_len_i32;
-                let mut splits: i32 = 8;
+                let mut splits = mg_df2_bidir_splits_v370_ir(1) as i32;
                 let mut null_sids: CUdeviceptr = 0;
                 let mut null_cls: CUdeviceptr = 0;
                 let mut n_slots_arg: i32 = 1;
@@ -1444,13 +1454,16 @@ impl MuseGlimmerDflash2Gpu {
         ) -> Result<(), String>,
     {
         let n_slots = slots.len();
+        if !mg_df2_valid_slot_count_v370_ir(n_slots as u64, self.max_slots as u64) {
+            return Err(format!("draft_block_batch: invalid n_slots={n_slots}"));
+        }
         let n_draft = verify_k - 1; // 15 (C<=4), 7 (C<=8), or 3 (C<=16)
         let b_df = (n_slots * DF2_BLOCK) as u32;
         let n_draft_tot = (n_slots * n_draft) as u32;
 
-        let mut anc_arr = [0i32; 16];
-        let mut sids_arr = [0i32; 16];
-        let mut cl_arr = [0i32; 16];
+        let mut anc_arr = [0i32; DF2_BLOCK];
+        let mut sids_arr = [0i32; DF2_BLOCK];
+        let mut cl_arr = [0i32; DF2_BLOCK];
         for i in 0..n_slots {
             anc_arr[i] = anchors[i] as i32;
             sids_arr[i] = slots[i] as i32;
@@ -1514,7 +1527,7 @@ impl MuseGlimmerDflash2Gpu {
         }
 
         // 2. 5 drafter layers — reading all 5 layers' weights ONCE across all C slots!
-        let bidir_splits: i32 = (8 / n_slots).clamp(1, 8) as i32;
+        let bidir_splits = mg_df2_bidir_splits_v370_ir(n_slots as u64) as i32;
         for (l, lw) in self.layers.iter().enumerate() {
             {
                 let mut xp = self.df_h.ptr;
@@ -1972,28 +1985,12 @@ impl MuseGlimmerDflash2Gpu {
         let mut ba = b;
         // Split-K double-buffered bank-conflict-free BF16 GEMM (`cp.async.cg` + 2-stage SMEM):
         // Uses `mg_df2_bf16_gemm_splitk` for ALL `b` when `K % 64 == 0`:
-        // - `split_k > 1` writes partials to `df_bf16_part` (cap 13*16*1664 = 346,112 f32) + reduce;
+        // - `split_k > 1` writes partials to `df_bf16_part` (cap `MG_DF2_BF16_PART_CAP_SSOT` = 346,112 f32) + reduce;
         // - `split_k == 1` writes directly to `y_ptr` with ZERO reduce launch (3x faster than `b4`!).
-        let use_splitk_kernel = (k & 63) == 0;
-        let split_k: i32 = if k == MG_D as i32 && m <= DF2_DYN_DIM as i32 {
-            if b <= DF2_BLOCK as i32 {
-                if m <= 512 {
-                    13
-                } else {
-                    4
-                }
-            } else if b <= 64 && m <= 512 {
-                4
-            } else if b <= 128 && m <= 512 {
-                2
-            } else {
-                1
-            }
-        } else {
-            1
-        };
+        let use_splitk_kernel = mg_df2_bf16_use_splitk_v370_ir(k as u64);
+        let split_k = mg_df2_bf16_splitk_v370_ir(m as u64, k as u64, b as u64) as i32;
         if use_splitk_kernel {
-            let mut out_p = if split_k > 1 {
+            let mut out_p = if !mg_is_single_row_1236_ir(split_k as u64) {
                 self.df_bf16_part.ptr
             } else {
                 yp
@@ -2026,7 +2023,7 @@ impl MuseGlimmerDflash2Gpu {
                     "mg_df2_bf16_gemm_splitk",
                 )?;
             }
-            if split_k == 1 {
+            if mg_is_single_row_1236_ir(split_k as u64) {
                 return Ok(());
             }
             let mut part = self.df_bf16_part.ptr;

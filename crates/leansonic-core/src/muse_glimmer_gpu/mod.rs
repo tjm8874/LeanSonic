@@ -22,19 +22,23 @@ use crate::cuda_ffi::{
     CapturedGraphExec, CudaContextHandle, DeviceBuf,
 };
 use crate::generated_low_ir::{
-    mg_batch_max_slots_1236_ir, mg_batch_slots_valid_1236_ir, mg_full_attn_index_1236_ir,
-    mg_is_batched_mode_1236_ir, mg_is_df2_target_layer_1236_ir, mg_is_df2_verify_batch_1236_ir,
-    mg_is_full_attn_1236_ir, mg_is_single_row_1236_ir, mg_is_w4a4_batch128_1236_ir,
-    mg_is_w4a4_batch16_1236_ir, mg_is_w4a4_batch32_1236_ir, mg_is_w4a4_batch4_1236_ir,
-    mg_is_w4a4_batch64_1236_ir, mg_non_empty_1236_ir, mg_pos_fits_ctx_1236_ir,
+    mg_batch_max_slots_1236_ir, mg_batch_slots_valid_1236_ir, mg_df2_adaptive_verify_k_v370_ir,
+    mg_df2_verify_y_blocks_v370_ir, mg_full_attn_index_1236_ir, mg_is_batched_mode_1236_ir,
+    mg_is_df2_target_layer_1236_ir, mg_is_df2_verify_batch_1236_ir, mg_is_full_attn_1236_ir,
+    mg_is_single_row_1236_ir, mg_is_w4a4_batch128_1236_ir, mg_is_w4a4_batch16_1236_ir,
+    mg_is_w4a4_batch32_1236_ir, mg_is_w4a4_batch4_1236_ir, mg_is_w4a4_batch64_1236_ir,
+    mg_lt_pad16_v370_ir, mg_non_empty_1236_ir, mg_pos_fits_ctx_1236_ir,
     mg_sliding_attn_index_1236_ir, mg_slot_in_bounds_1236_ir, mg_splitkv_splits_1236_ir,
-    mg_use_basin_stage_1236_ir,
+    mg_use_b16_splitk2_v370_ir, mg_use_basin_stage_1236_ir, mg_use_lt_forward_v370_ir,
+    mg_use_lt_gemv_v370_ir, mg_use_lt_swiglu_v370_ir,
 };
 use crate::generated_spec::{
-    MG_D_SSOT, MG_EPS_NORM_SSOT, MG_EPS_POST_NORM_SSOT, MG_FULL_LAYERS_SSOT, MG_HEADS_SSOT,
-    MG_HEAD_DIM_SSOT, MG_INTER_SSOT, MG_KV_HEADS_SSOT, MG_LAYERS_SSOT, MG_MAX_CHUNK_SSOT,
-    MG_MAX_SPLITKV_SPLITS_SSOT, MG_MIN_SPLITKV_SPLITS_SSOT, MG_SWA_LAYERS_SSOT,
-    MG_SWA_RING_CAP_SSOT, MG_SWA_WINDOW_SSOT, MG_VOCAB_SSOT,
+    MG_DF2_BATCH_LOGITS_CAP_SSOT, MG_D_SSOT, MG_EPS_NORM_SSOT, MG_EPS_POST_NORM_SSOT,
+    MG_FULL_LAYERS_SSOT, MG_FUSED_GATE_UP_DIM_SSOT, MG_FUSED_QKVG_DIM_SSOT, MG_HEADS_SSOT,
+    MG_HEAD_DIM_SSOT, MG_INTER_SSOT, MG_KV_DIM_SSOT, MG_KV_HEADS_SSOT, MG_LAYERS_SSOT,
+    MG_MAX_CHUNK_SSOT, MG_MAX_SPLITKV_SPLITS_SSOT, MG_MIN_SPLITKV_SPLITS_SSOT,
+    MG_MLP_MID_LT_ROWS_SSOT, MG_NORM_BUF_ROWS_SSOT, MG_Q_DIM_SSOT, MG_SWA_LAYERS_SSOT,
+    MG_SWA_RING_CAP_SSOT, MG_SWA_WINDOW_SSOT, MG_VOCAB_SSOT, MG_X1_SCRATCH_ROWS_SSOT,
 };
 use crate::safetensors::ShardedSafeTensors;
 
@@ -53,8 +57,8 @@ pub const MG_LAYERS: usize = MG_LAYERS_SSOT;
 pub const MG_HEADS: usize = MG_HEADS_SSOT;
 pub const MG_KV_HEADS: usize = MG_KV_HEADS_SSOT;
 pub const MG_HEAD_DIM: usize = MG_HEAD_DIM_SSOT;
-pub const MG_Q_DIM: usize = MG_HEADS * MG_HEAD_DIM;
-pub const MG_KV_DIM: usize = MG_KV_HEADS * MG_HEAD_DIM;
+pub const MG_Q_DIM: usize = MG_Q_DIM_SSOT;
+pub const MG_KV_DIM: usize = MG_KV_DIM_SSOT;
 pub const MG_VOCAB: usize = MG_VOCAB_SSOT;
 pub const MG_SWA_WINDOW: usize = MG_SWA_WINDOW_SSOT;
 pub const MG_SWA_RING_CAP: usize = MG_SWA_RING_CAP_SSOT;
@@ -144,7 +148,7 @@ impl Nvfp4WeightGpu {
 
 /// Contiguous vertical concatenation of multiple NVFP4 weight matrices that share `K`
 /// and each have `M_i % 128 == 0` (so swizzled scales concatenate byte-for-byte with ZERO padding!).
-/// Enables 1-call fused cuBLASLt NVFP4 (`QKVG 9216`, `GateUp 39936`) with ZERO extra VRAM!
+/// Enables 1-call fused cuBLASLt NVFP4 (`QKVG 8704`, `GateUp 39936`) with ZERO extra VRAM!
 struct Nvfp4FusedGroupGpu {
     weight: DeviceBuf,
     scale: DeviceBuf,
@@ -226,7 +230,7 @@ struct MgLayerWeightsGpu {
     post_attn_ln: DeviceBuf,
     pre_ff_ln: DeviceBuf,
     post_ff_ln: DeviceBuf,
-    qkvg: Nvfp4FusedGroupGpu, // [0=Q(4096), 1=K(512), 2=V(512), 3=Gate(4096)] -> 9216x6656
+    qkvg: Nvfp4FusedGroupGpu, // [0=Q(4096), 1=K(256), 2=V(256), 3=Gate(4096)] -> 8704x6656
     o_proj: Nvfp4WeightGpu,
     mlp_gu: Nvfp4FusedGroupGpu, // [0=Gate(19968), 1=Up(19968)] -> 39936x6656
     mlp_down: Nvfp4WeightGpu,
@@ -418,7 +422,7 @@ pub struct MuseGlimmerGpuEngine {
     // Scratch buffers (sized for MG_MAX_CHUNK rows)
     h_buf: DeviceBuf,       // [chunk_cap, 6656] F32
     norm_buf: DeviceBuf,    // [64, 6656] FP16 (only used for B<=64 final norm / B<4)
-    qkvg_buf: DeviceBuf, // [chunk_cap, 9216] F32 (fused [Q,K,V,G] for cuBLASLt; 4 slabs for b16/b1)
+    qkvg_buf: DeviceBuf, // [chunk_cap, 8704] F32 (fused [Q,K,V,G] for cuBLASLt; 4 slabs for b16/b1)
     attn_buf: DeviceBuf, // [chunk_cap, 4096] FP16
     branch_buf: DeviceBuf, // [chunk_cap, 6656] F32
     mlp_mid: DeviceBuf,  // [64 or chunk_cap, 19968] FP16 (only B<32 when cuBLASLt active!)
@@ -574,16 +578,20 @@ impl MuseGlimmerGpuEngine {
         let h_buf = DeviceBuf::alloc_zeroed(&ctx, chunk_cap * MG_D * f32_b)?;
         // Lever 6 VRAM slimming (-293 MiB with zero perf impact):
         // - norm_buf: FP16 [64, 6656] (only used for B<=64 final norm & B<4; -51.2 MiB)
-        // - qkvg_buf: unified [chunk_cap, 9216] F32 (fused Q+K+V+G for cuBLASLt; 4 slabs for b16/b1)
+        // - qkvg_buf: unified [chunk_cap, 8704] F32 (fused Q+K+V+G for cuBLASLt; 4 slabs for b16/b1)
         // - attn_buf: FP16 [chunk_cap, 4096] (always stores FP16; -16.0 MiB)
         // - mlp_mid:  FP16 [64, 19968] when cuBLASLt active (only B<32 uses it; -153.6 MiB)
         // - x1_u8/sc: 32 rows (only B<32 uses 2-term residual; -72.0 MiB)
-        let norm_buf = DeviceBuf::alloc_zeroed(&ctx, 64 * MG_D * 2)?;
-        let qkvg_total = MG_Q_DIM + 2 * MG_KV_DIM + MG_Q_DIM;
+        let norm_buf = DeviceBuf::alloc_zeroed(&ctx, MG_NORM_BUF_ROWS_SSOT * MG_D * 2)?;
+        let qkvg_total = MG_FUSED_QKVG_DIM_SSOT;
         let qkvg_buf = DeviceBuf::alloc_zeroed(&ctx, chunk_cap * qkvg_total * f32_b)?;
         let attn_buf = DeviceBuf::alloc_zeroed(&ctx, chunk_cap * MG_Q_DIM * 2)?;
         let branch_buf = DeviceBuf::alloc_zeroed(&ctx, chunk_cap * MG_D * f32_b)?;
-        let mlp_mid_rows = if cublaslt.is_some() { 64 } else { chunk_cap };
+        let mlp_mid_rows = if cublaslt.is_some() {
+            MG_MLP_MID_LT_ROWS_SSOT
+        } else {
+            chunk_cap
+        };
         let mlp_mid = DeviceBuf::alloc_zeroed(&ctx, mlp_mid_rows * MG_INTER * 2)?;
         let logits_buf = DeviceBuf::alloc_zeroed(&ctx, MG_VOCAB * f32_b)?;
         let tok_ids_buf = DeviceBuf::alloc_zeroed(&ctx, chunk_cap * 4)?;
@@ -592,9 +600,9 @@ impl MuseGlimmerGpuEngine {
         let x0_u8 = DeviceBuf::alloc_zeroed(&ctx, chunk_cap * (max_k / 2))?;
         let x0_sc = DeviceBuf::alloc_zeroed(&ctx, chunk_cap * (max_k / 16))?;
         let x0_gs = DeviceBuf::alloc_zeroed(&ctx, chunk_cap * 4)?;
-        let x1_u8 = DeviceBuf::alloc_zeroed(&ctx, 32 * (max_k / 2))?;
-        let x1_sc = DeviceBuf::alloc_zeroed(&ctx, 32 * (max_k / 16))?;
-        let x1_gs = DeviceBuf::alloc_zeroed(&ctx, 32 * 4)?;
+        let x1_u8 = DeviceBuf::alloc_zeroed(&ctx, MG_X1_SCRATCH_ROWS_SSOT * (max_k / 2))?;
+        let x1_sc = DeviceBuf::alloc_zeroed(&ctx, MG_X1_SCRATCH_ROWS_SSOT * (max_k / 16))?;
+        let x1_gs = DeviceBuf::alloc_zeroed(&ctx, MG_X1_SCRATCH_ROWS_SSOT * 4)?;
         let mut sm_count_i32: i32 = 72;
         if let Some(attr_fn) = ctx.api.cuDeviceGetAttribute {
             let mut val: i32 = 0;
@@ -646,7 +654,7 @@ impl MuseGlimmerGpuEngine {
         let x0_sc_swiz =
             DeviceBuf::alloc_zeroed(&ctx, chunk_cap.div_ceil(128) * 128 * (max_k / 16))?;
         // Unified BF16 staging for fused cuBLASLt MLP Gate+Up (`[chunk_cap, 39936]`, 156 MiB)
-        let mlp_gu_bf16 = DeviceBuf::alloc_zeroed(&ctx, chunk_cap * (2 * MG_INTER) * 2)?;
+        let mlp_gu_bf16 = DeviceBuf::alloc_zeroed(&ctx, chunk_cap * MG_FUSED_GATE_UP_DIM_SSOT * 2)?;
 
         // Pre-warm & empirically autotune cuBLASLt NVFP4 plans on **cold DRAM** (rotating across
         // 4..12 layers to bust L2 cache) BEFORE any CUDA Graph capture (`verify16_graph` safety!).
@@ -728,7 +736,7 @@ impl MuseGlimmerGpuEngine {
                     x0_sc_swiz.ptr,
                     mlp_gu_bf16.ptr,
                     ws.ptr,
-                    (2 * MG_INTER) as i32,
+                    MG_FUSED_GATE_UP_DIM_SSOT as i32,
                     n_tune,
                     MG_D as i32,
                     true,
@@ -959,7 +967,7 @@ impl MuseGlimmerGpuEngine {
                 .push(DeviceBuf::alloc_zeroed(&self.ctx, swa_kv_bytes)?);
         }
         self.batch_logits_buf = if mg_is_batched_mode_1236_ir(n as u64) {
-            let logits_rows = (n * DF2_BLOCK).min(64);
+            let logits_rows = (n * DF2_BLOCK).min(MG_DF2_BATCH_LOGITS_CAP_SSOT);
             Some(DeviceBuf::alloc_zeroed(
                 &self.ctx,
                 logits_rows * MG_VOCAB * 4,
@@ -1267,9 +1275,8 @@ impl MuseGlimmerGpuEngine {
             // Fast Blackwell cuBLASLt NVFP4 path:
             // - Always for `lm_head` (`M >= 65536`, `B >= 15`): 648 us (1,167 GB/s) vs 1,283 us b16 (-1.27ms/cyc on C=1!)
             // - For `B >= 32` when `M > 1024`: 2x faster than b64 (skip tiny M<=1024 K/V where cuBLASLt launches <=8 CTAs!)
-            let n_lt = b.div_ceil(16) * 16;
-            let use_lt_here = (b >= 15 && m >= 65_536) || (b >= 32 && m > 1024);
-            if use_lt_here && (n_lt as usize) <= self.chunk_cap && (k & 63) == 0 {
+            let n_lt = mg_lt_pad16_v370_ir(b as u64) as u32;
+            if mg_use_lt_gemv_v370_ir(b as u64, m as u64, k as u64, self.chunk_cap as u64) {
                 if let (Some(lt), Some(ws), Some(w_sc_swiz)) =
                     (&self.cublaslt, &self.lt_ws, &w.scale_swiz)
                 {
@@ -1506,10 +1513,9 @@ impl MuseGlimmerGpuEngine {
                 )
             }
         } else if mg_is_w4a4_batch4_1236_ir(b as u64) {
-            let n_lt = b.div_ceil(16) * 16;
+            let n_lt = mg_lt_pad16_v370_ir(b as u64) as u32;
             // At B=16, custom swiglu_b16 (132 us, 1,132 GB/s) beats 2x cuBLASLt (158 us); at B>=32, cuBLASLt (149 us) crushes b64 (222 us)!
-            if b >= 32 && m == MG_INTER as i32 && (n_lt as usize) <= self.chunk_cap && (k & 63) == 0
-            {
+            if mg_use_lt_swiglu_v370_ir(b as u64, m as u64, k as u64, self.chunk_cap as u64) {
                 if let (Some(lt), Some(ws), Some(wg_sw), Some(wu_sw)) =
                     (&self.cublaslt, &self.lt_ws, &wg.scale_swiz, &wu.scale_swiz)
                 {
@@ -1870,21 +1876,19 @@ impl MuseGlimmerGpuEngine {
         // - `B = 32..64` (batched DF2 `C=2..16`): fused `qkvg_m32_b64` (288 CTAs, ~35 us vs 90 us 4x cuBLASLt!)
         //   + cuBLASLt for O_proj, Gate/Up (BF16), Down, and LMHead!
         // - `B >= 128` (prefill): full cuBLASLt for all projections including Q/K/V/G!
-        let use_lt_eligible = if batched_slots {
-            batched_block > 1 && b >= 32
-        } else {
-            mg_is_w4a4_batch64_1236_ir(b as u64)
-        };
-        let b_lt = b_u32.div_ceil(16) * 16;
-        let use_lt = use_lt_eligible
-            && (b_lt as usize) <= self.chunk_cap
-            && self.cublaslt.is_some()
+        let b_lt = mg_lt_pad16_v370_ir(b as u64) as u32;
+        let use_lt = mg_use_lt_forward_v370_ir(
+            batched_slots,
+            batched_block as u64,
+            b as u64,
+            self.chunk_cap as u64,
+        ) && self.cublaslt.is_some()
             && self.lt_ws.is_some()
             && self.layers[0].qkvg.scale_swiz.is_some();
         let use_lt_qkvg = use_lt;
         let use_fused_norm_quant = mg_is_w4a4_batch4_1236_ir(b as u64);
         let b_pad128 = b_u32.div_ceil(128) * 128;
-        let qkvg_dim = MG_Q_DIM + 2 * MG_KV_DIM + MG_Q_DIM;
+        let qkvg_dim = MG_FUSED_QKVG_DIM_SSOT;
         let q_buf_ptr = self.qkvg_buf.ptr;
         let (k_buf_ptr, v_buf_ptr, gate_buf_ptr, qkvg_stride) = if use_lt_qkvg {
             (
@@ -1995,7 +1999,7 @@ impl MuseGlimmerGpuEngine {
                     (&mut b_arg as *mut i32).cast(),
                 ];
                 if use_lt_qkvg {
-                    // Single fused QKVG (9216 x 6656) cuBLASLt NVFP4 GEMM: 35.2 us (981 GB/s) vs 90.2 us (4 calls)!
+                    // Single fused QKVG (8704 x 6656) cuBLASLt NVFP4 GEMM: 35.2 us vs 90.2 us (4 calls)!
                     // Per-projection `scale2` & `x0_gs` are absorbed downstream in QK-norm/RoPE and Gate!
                     let lt = self.cublaslt.as_ref().unwrap();
                     let ws = self.lt_ws.as_ref().unwrap();
@@ -2018,8 +2022,8 @@ impl MuseGlimmerGpuEngine {
                 } else if mg_is_w4a4_batch32_1236_ir(b as u64)
                     && !mg_is_w4a4_batch128_1236_ir(b as u64)
                 {
-                    // BM=32, BN=64 (288 CTAs across 110 SMs): avoids 144-CTA wave cliff and 4x cuBLASLt K/V stall!
-                    let qkvg_total = (MG_Q_DIM + 2 * MG_KV_DIM + MG_Q_DIM) as u32;
+                    // BM=32, BN=64 (272 CTAs across 110 SMs): avoids wave cliff and 4x cuBLASLt K/V stall!
+                    let qkvg_total = MG_FUSED_QKVG_DIM_SSOT as u32;
                     let mut m32_params: [*mut c_void; 20] = [
                         (&mut wq_w as *mut CUdeviceptr).cast(),
                         (&mut wq_s as *mut CUdeviceptr).cast(),
@@ -2423,11 +2427,8 @@ impl MuseGlimmerGpuEngine {
             if batched_block > 1 {
                 // Multi-slot batched DFlash-2 adaptive block-K verify (`K in {4, 8, 16}`, `B = n_slots * K <= 64`)!
                 let n_slots = b / batched_block;
-                let y_blocks = if batched_block > 8 {
-                    n_slots * 2
-                } else {
-                    n_slots
-                };
+                let y_blocks =
+                    mg_df2_verify_y_blocks_v370_ir(n_slots as u64, batched_block as u64) as usize;
                 let mut q_ptr = q_buf_ptr;
                 let mut g_ptr = gate_buf_ptr;
                 let mut kc = kc_ptr;
@@ -2858,10 +2859,12 @@ impl MuseGlimmerGpuEngine {
             }
 
             // 2e. o_proj -> post_attention_layernorm (eps=1e-8) + residual add (+ fused pre_ff_ln + quant!)
-            let use_b16_splitk2 = use_fused_norm_quant
-                && !use_lt
-                && !mg_is_w4a4_batch32_1236_ir(b as u64)
-                && (b * 2 <= self.chunk_cap);
+            let use_b16_splitk2 = mg_use_b16_splitk2_v370_ir(
+                use_fused_norm_quant,
+                use_lt,
+                b as u64,
+                self.chunk_cap as u64,
+            );
             if use_lt {
                 let lt = self.cublaslt.as_ref().unwrap();
                 let ws = self.lt_ws.as_ref().unwrap();
@@ -3035,7 +3038,7 @@ impl MuseGlimmerGpuEngine {
                         self.x0_sc_swiz.ptr,
                         self.mlp_gu_bf16.ptr,
                         ws.ptr,
-                        (2 * MG_INTER) as i32,
+                        MG_FUSED_GATE_UP_DIM_SSOT as i32,
                         b_lt as i32,
                         MG_D as i32,
                     )?;
@@ -4100,13 +4103,7 @@ impl MuseGlimmerGpuEngine {
                 "decode_batch_slots_df2: invalid batch len {n_slots}"
             ));
         }
-        let verify_k: usize = if n_slots <= 4 {
-            16
-        } else if n_slots <= 8 {
-            8
-        } else {
-            4
-        };
+        let verify_k = mg_df2_adaptive_verify_k_v370_ir(n_slots as u64) as usize;
         let b = n_slots * verify_k; // ALWAYS <= 64!
         let stream = self.ctx.compute_stream;
         let lg_ptr = self
@@ -4118,7 +4115,7 @@ impl MuseGlimmerGpuEngine {
         // 1. Batched 5L DFlash-2 draft ONCE across all `n_slots` active slots!
         {
             let df2 = self.df2.take().ok_or("DFlash-2 not loaded")?;
-            let res: Result<(), String> = if n_slots == 1 {
+            let res: Result<(), String> = if mg_is_single_row_1236_ir(n_slots as u64) {
                 df2.draft_block_slot(
                     &self.ctx,
                     stream,

@@ -567,6 +567,23 @@ pub const CUBLASLT_MATMUL_DESC_A_SCALE_MODE_SSOT: i32 = 31;
 pub const CUBLASLT_MATMUL_DESC_B_SCALE_MODE_SSOT: i32 = 32;
 pub const CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES_SSOT: i32 = 1;
 pub const CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3_SSOT: i32 = 1;
+pub const MG_Q_DIM_SSOT: usize = 4096;
+pub const MG_KV_DIM_SSOT: usize = 256;
+pub const MG_FUSED_QKVG_DIM_SSOT: usize = 8704;
+pub const MG_FUSED_GATE_UP_DIM_SSOT: usize = 39936;
+pub const MG_DF2_Q_DIM_SSOT: usize = 4096;
+pub const MG_DF2_KV_DIM_SSOT: usize = 1024;
+pub const MG_DF2_BATCH_LOGITS_CAP_SSOT: usize = 64;
+pub const MG_DF2_BF16_PART_CAP_SSOT: usize = 346112;
+pub const MG_DF2_BIDIR_MIN_SLOTS_SSOT: usize = 8;
+pub const MG_X1_SCRATCH_ROWS_SSOT: usize = 32;
+pub const MG_NORM_BUF_ROWS_SSOT: usize = 64;
+pub const MG_MLP_MID_LT_ROWS_SSOT: usize = 64;
+pub const CUDA_R_16BF_SSOT: i32 = 14;
+pub const MG_CUBLAS_RTLD_NOW_SSOT: i32 = 2;
+pub const MG_CUBLAS_TUNE_MAX_ALGOS_SSOT: usize = 8;
+pub const MG_CUBLAS_TUNE_WARMUP_ITERS_SSOT: usize = 2;
+pub const MG_LONG_PROMPT_INTERLEAVE_THRESHOLD_SSOT: usize = 512;
 
 /// SSOT CUDA 13.0 Driver API ABI, stack floor, DeviceArena & staging constants (`#1170`).
 pub const CUDA_SUCCESS_SSOT: i32 = 0;

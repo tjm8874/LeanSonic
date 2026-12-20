@@ -10,14 +10,15 @@ use std::time::{Duration, Instant};
 use leansonic_core::generated_low_ir::{
     mg_batch_max_slots_1236_ir, mg_batch_prefill_done_1236_ir, mg_batch_should_finish_1236_ir,
     mg_both_empty_1236_ir, mg_can_dispatch_slot_1236_ir, mg_can_wait_batch_1236_ir,
-    mg_channel_next_state_1236_ir, mg_is_batched_mode_1236_ir, mg_is_channel_message_tok_1236_ir,
-    mg_is_channel_reset_tok_1236_ir, mg_is_control_tok_1236_ir, mg_is_stop_tok_1236_ir,
-    mg_max_new_clamped_1236_ir, mg_non_empty_1236_ir, mg_prompt_exceeds_ctx_1236_ir,
-    mg_reasoning_strength_1236_ir, mg_slot_in_bounds_1236_ir,
+    mg_channel_next_state_1236_ir, mg_interleave_burst_steps_v370_ir, mg_is_batched_mode_1236_ir,
+    mg_is_channel_message_tok_1236_ir, mg_is_channel_reset_tok_1236_ir, mg_is_control_tok_1236_ir,
+    mg_is_long_prompt_v370_ir, mg_is_stop_tok_1236_ir, mg_max_new_clamped_1236_ir,
+    mg_non_empty_1236_ir, mg_prompt_exceeds_ctx_1236_ir, mg_reasoning_strength_1236_ir,
+    mg_should_defer_long_prompt_v370_ir, mg_slot_in_bounds_1236_ir,
 };
 use leansonic_core::generated_spec::{
-    MG_TOK_BOS_SSOT, MG_TOK_EOM_SSOT, MG_TOK_EOS_SSOT, MG_TOK_EOT_SSOT, MG_TOK_MESSAGE_SSOT,
-    MG_TOK_START_SSOT,
+    MG_LONG_PROMPT_INTERLEAVE_THRESHOLD_SSOT, MG_TOK_BOS_SSOT, MG_TOK_EOM_SSOT, MG_TOK_EOS_SSOT,
+    MG_TOK_EOT_SSOT, MG_TOK_MESSAGE_SSOT, MG_TOK_START_SSOT,
 };
 use leansonic_core::muse_glimmer_gpu::MuseGlimmerGpuEngine;
 use leansonic_core::qwen_bpe::QwenBpeTokenizer;
@@ -335,7 +336,8 @@ fn spawn_mg_batch_scheduler(
         let mut free_slots: Vec<usize> = (0..max_slots).rev().collect();
         let mut active: Vec<MgActiveSlot> = Vec::with_capacity(max_slots);
         let mut pending: Vec<MgBatchJob> = Vec::new();
-        const LONG_PROMPT_INTERLEAVE_THRESHOLD: usize = 512;
+        const LONG_PROMPT_INTERLEAVE_THRESHOLD: usize = MG_LONG_PROMPT_INTERLEAVE_THRESHOLD_SSOT;
+        let _ = LONG_PROMPT_INTERLEAVE_THRESHOLD;
 
         loop {
             if mg_both_empty_1236_ir(active.len() as u64, pending.len() as u64) {
@@ -366,7 +368,10 @@ fn spawn_mg_batch_scheduler(
             // instead of stalling behind pending 16K/64K prefills (-45% Avg TTFT!).
             let mut admitted_long = false;
             while mg_can_dispatch_slot_1236_ir(pending.len() as u64, free_slots.len() as u64) {
-                if admitted_long && pending[0].prompt.len() > LONG_PROMPT_INTERLEAVE_THRESHOLD {
+                if mg_should_defer_long_prompt_v370_ir(
+                    admitted_long,
+                    pending[0].prompt.len() as u64,
+                ) {
                     break;
                 }
                 let job = pending.remove(0);
@@ -374,7 +379,7 @@ fn spawn_mg_batch_scheduler(
                     let _ = job.events.send(MgBatchEvent::Done(false));
                     continue;
                 }
-                let is_long = job.prompt.len() > LONG_PROMPT_INTERLEAVE_THRESHOLD;
+                let is_long = mg_is_long_prompt_v370_ir(job.prompt.len() as u64);
                 let slot = free_slots.pop().unwrap();
                 engine.reset_slot(slot);
                 match engine.prefill_slot(slot, &job.prompt) {
@@ -474,13 +479,11 @@ fn spawn_mg_batch_scheduler(
             } else {
                 // Non-spec fallback: if a long prompt just finished and pending long prompts wait,
                 // run up to 6 decode steps so channel headers flush before the next prefill!
-                let burst =
-                    if admitted_long && !pending.is_empty() && active.iter().any(|a| a.emitted < 6)
-                    {
-                        6
-                    } else {
-                        1
-                    };
+                let burst = mg_interleave_burst_steps_v370_ir(
+                    admitted_long,
+                    mg_non_empty_1236_ir(pending.len() as u64),
+                    active.iter().any(|a| a.emitted < 6),
+                ) as usize;
                 for _ in 0..burst {
                     if !mg_non_empty_1236_ir(active.len() as u64) {
                         break;
