@@ -200,14 +200,34 @@ __device__ __forceinline__ float nc_halfwarp_sum(float v) {
     return v;
 }
 
+__device__ __forceinline__ float nc_fast_exp(float x) {
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x * 1.4426950408889634f));
+    return y;
+}
+
+__device__ __forceinline__ float nc_fast_tanh(float x) {
+    float y;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
+
+__device__ __forceinline__ float nc_fast_softplus(float x) {
+    if (x > 20.0f) return x;
+    float e = nc_fast_exp(x);
+    float lg2;
+    asm("lg2.approx.ftz.f32 %0, %1;" : "=f"(lg2) : "f"(1.0f + e));
+    return lg2 * 0.6931471805599453f;
+}
+
 __device__ __forceinline__ float nc_silu(float x) {
-    return x / (1.0f + expf(-x));
+    return x / (1.0f + nc_fast_exp(-x));
 }
 
 __device__ __forceinline__ float nc_clamped_relu2_16(float x) {
     // relu(bf16(16 * tanh(f32(x) / 16)))^2
     if (x <= 0.0f) return 0.0f;
-    float c = 16.0f * tanhf(x * 0.0625f);
+    float c = 16.0f * nc_fast_tanh(x * 0.0625f);
     c = nc_bf16_to_f32(nc_f32_to_bf16_rn(c));
     return c * c;
 }
@@ -723,11 +743,11 @@ extern "C" __global__ void nc_gdp_householder3_step(
         dst[lane + 64] = v2 * inv;
         dst[lane + 96] = v3 * inv;
     } else if (warp == 4 && lane < 3) {
-        s_beta[lane] = 1.0f / (1.0f + expf(-beta_raw[lane * kNcGdpHeads + h]));
+        s_beta[lane] = 1.0f / (1.0f + nc_fast_exp(-beta_raw[lane * kNcGdpHeads + h]));
     } else if (warp == 5 && lane == 0) {
         const float x = decay_raw[h] + dt_bias[h];
-        const float sp = (x > 20.0f) ? x : log1pf(expf(x));
-        s_decay = expf(neg_exp_a[h] * sp);
+        const float sp = nc_fast_softplus(x);
+        s_decay = nc_fast_exp(neg_exp_a[h] * sp);
     }
     __syncthreads();
 
@@ -999,8 +1019,8 @@ extern "C" __global__ void nc_dsa_mqa_decode_split(
         dot = nc_warp_sum(dot);
 
         const float m_new = fmaxf(m_w, dot);
-        const float alpha = expf(m_w - m_new);
-        const float p = expf(dot - m_new);
+        const float alpha = nc_fast_exp(m_w - m_new);
+        const float p = nc_fast_exp(dot - m_new);
         l_w = l_w * alpha + p;
         acc[0] = fmaf(p, __int_as_float(static_cast<int>(vv.x << 16)),         acc[0] * alpha);
         acc[1] = fmaf(p, __int_as_float(static_cast<int>(vv.x & 0xFFFF0000u)), acc[1] * alpha);
@@ -1037,7 +1057,7 @@ extern "C" __global__ void nc_dsa_mqa_decode_split(
     #pragma unroll
     for (int w = 0; w < 8; ++w) {
         if (sm_l[w] > 0.0f) {
-            const float sc = expf(sm_m[w] - m_tot);
+            const float sc = nc_fast_exp(sm_m[w] - m_tot);
             l_tot += sm_l[w] * sc;
             o_tot += sm_o[w][d] * sc;
         }
@@ -1075,7 +1095,7 @@ extern "C" __global__ void nc_dsa_mqa_split_merge(
     for (int sp = 0; sp < n_splits; ++sp) {
         const float l = split_ml[(sp * kNcDsaHeads + h) * 2 + 1];
         if (l > 0.0f) {
-            const float sc = expf(split_ml[(sp * kNcDsaHeads + h) * 2 + 0] - m_tot);
+            const float sc = nc_fast_exp(split_ml[(sp * kNcDsaHeads + h) * 2 + 0] - m_tot);
             l_tot += l * sc;
             o_tot += split_o[(sp * kNcDsaHeads + h) * 256 + d] * sc;
         }
@@ -1096,7 +1116,7 @@ extern "C" __global__ void nc_moe_router_topk10(
     float* __restrict__ top_weights         // [10] F32
 ) {
     const int e = threadIdx.x; // 0..511
-    const float prob = 1.0f / (1.0f + expf(-logits[e]));
+    const float prob = 1.0f / (1.0f + nc_fast_exp(-logits[e]));
     float score = prob + router_bias[e];
 
     __shared__ float s_val[16];
@@ -1532,11 +1552,11 @@ extern "C" __global__ void nc_gdp_householder3_chunk(
             dst[lane + 64] = v2 * inv;
             dst[lane + 96] = v3 * inv;
         } else if (warp == 4 && lane < 3) {
-            s_beta[lane] = 1.0f / (1.0f + expf(-beta_raw[lane * kNcGdpHeads + h]));
+            s_beta[lane] = 1.0f / (1.0f + nc_fast_exp(-beta_raw[lane * kNcGdpHeads + h]));
         } else if (warp == 5 && lane == 0) {
             const float x = decay_raw[h] + dtb_h;
-            const float sp = (x > 20.0f) ? x : log1pf(expf(x));
-            s_decay = expf(nea_h * sp);
+            const float sp = nc_fast_softplus(x);
+            s_decay = nc_fast_exp(nea_h * sp);
         }
         __syncthreads();
 
@@ -1687,8 +1707,8 @@ extern "C" __global__ void nc_dsa_mqa_prefill(
         dot = fmaf(qv[7], __int_as_float(static_cast<int>(kv.w & 0xFFFF0000u)), dot);
         dot = nc_warp_sum(dot);
         const float m_new = fmaxf(m_w, dot);
-        const float alpha = expf(m_w - m_new);
-        const float p = expf(dot - m_new);
+        const float alpha = nc_fast_exp(m_w - m_new);
+        const float p = nc_fast_exp(dot - m_new);
         l_w = l_w * alpha + p;
         acc[0] = fmaf(p, __int_as_float(static_cast<int>(vv.x << 16)),         acc[0] * alpha);
         acc[1] = fmaf(p, __int_as_float(static_cast<int>(vv.x & 0xFFFF0000u)), acc[1] * alpha);
@@ -1718,7 +1738,7 @@ extern "C" __global__ void nc_dsa_mqa_prefill(
     #pragma unroll
     for (int w = 0; w < 8; ++w) {
         if (sm_l[w] > 0.0f) {
-            const float sc = expf(sm_m[w] - m_tot);
+            const float sc = nc_fast_exp(sm_m[w] - m_tot);
             l_tot += sm_l[w] * sc;
             o_tot += sm_o[w][d] * sc;
         }
@@ -1739,7 +1759,7 @@ extern "C" __global__ void nc_moe_router_topk10_batch(
     if (b >= B) return;
     const int e = threadIdx.x;
     const float* logits = gate_down + static_cast<size_t>(b) * (kNcMoeExperts + kNcMoeLatentDim);
-    const float prob = 1.0f / (1.0f + expf(-logits[e]));
+    const float prob = 1.0f / (1.0f + nc_fast_exp(-logits[e]));
     float score = prob + router_bias[e];
 
     __shared__ float s_val[16];
