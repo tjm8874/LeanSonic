@@ -5431,7 +5431,7 @@ extern "C" __global__ void nc_gdp_wy_prep_c16(
         for (int dt = 0; dt < 16; ++dt) {
             if (dt < live_t) {
                 const float dec = raw_in[static_cast<size_t>(t0 + dt) * 18528 + kNcGdpConvCh + kNcGdpVDim + kNcGdpHeads * kNcGdpR + h];
-                acc_g += logf(fmaxf(dec, 1.0e-30f));
+                acc_g += __logf(fmaxf(dec, 1.0e-30f));
             }
             s_g[dt] = acc_g;
             G_out[dt] = acc_g;
