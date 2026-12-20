@@ -32,6 +32,11 @@ use leansonic_core::generated_spec::{
 };
 use leansonic_core::inkling2_gpu::Inkling2GpuEngine;
 use leansonic_core::muse_glimmer_gpu::{is_muse_glimmer_dir, MuseGlimmerGpuEngine};
+use leansonic_core::nemochonk_gpu::{
+    is_nemochonk_dir,
+    tekken::{TekkenTokenizer, TEKKEN_STOP_TOKENS, TOK_THINK, TOK_THINK_END},
+    NemoChonkGpuEngine,
+};
 use leansonic_core::qwen38_dmtp::{
     dmtp_spec_decode_tokens as q38_dmtp_spec_decode_tokens,
     dmtp_spec_decode_tokens_cancellable as q38_dmtp_spec_decode_tokens_cancellable,
@@ -570,6 +575,141 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
                 "weights directory not found: {} (download weights first; e.g. `hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir ./weights/Qwen4-35B-A3B-NVFP4`)",
                 dir.display()
             ));
+        }
+        if is_nemochonk_dir(dir) {
+            let tok = TekkenTokenizer::load_from_dir(dir)
+                .map_err(|e| format!("load tekken.json from {}: {e}", dir.display()))?;
+            let prompt_ids = tok.encode_chat_prompt(&prompt_text, &effort);
+            let max_ctx = env::var("LEANSONIC_CTX")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(8192)
+                .max(prompt_ids.len() + max_tokens + 64);
+            let mut gpu = NemoChonkGpuEngine::load_from_dir(dir, max_ctx)?;
+            let t_pf = Instant::now();
+            let first_tok = gpu.prefill_tokens(&prompt_ids)?;
+            let prefill_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
+            let t_dec = Instant::now();
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let mut in_think = false;
+            let mut reasoning_ids = Vec::new();
+            let mut visible_ids = Vec::new();
+            let mut utf8_pending: Vec<u8> = Vec::new();
+            let flush_utf8 = |buf: &mut Vec<u8>, allow_print: bool| {
+                while !buf.is_empty() {
+                    match std::str::from_utf8(buf) {
+                        Ok(s) => {
+                            if allow_print {
+                                print!("{s}");
+                                let _ = io::stdout().flush();
+                            }
+                            buf.clear();
+                        }
+                        Err(e) => {
+                            let valid = e.valid_up_to();
+                            if valid > 0 {
+                                if allow_print {
+                                    let s = std::str::from_utf8(&buf[..valid]).unwrap_or("");
+                                    print!("{s}");
+                                    let _ = io::stdout().flush();
+                                }
+                                buf.drain(..valid);
+                            }
+                            if let Some(bad_len) = e.error_len() {
+                                if allow_print {
+                                    print!("\u{FFFD}");
+                                    let _ = io::stdout().flush();
+                                }
+                                buf.drain(..bad_len);
+                            } else {
+                                break; // incomplete multi-byte UTF-8 sequence; wait for next token
+                            }
+                        }
+                    }
+                }
+            };
+            let (emitted, hit_stop) = gpu.decode_streaming(
+                first_tok,
+                max_tokens,
+                &TEKKEN_STOP_TOKENS,
+                &cancel,
+                |tok_id| {
+                    if tok_id == TOK_THINK {
+                        flush_utf8(
+                            &mut utf8_pending,
+                            !emit_json && (!in_think || show_thinking),
+                        );
+                        in_think = true;
+                        if !emit_json && show_thinking {
+                            println!("<think>");
+                            let _ = io::stdout().flush();
+                        }
+                        return;
+                    }
+                    if tok_id == TOK_THINK_END {
+                        flush_utf8(&mut utf8_pending, !emit_json && show_thinking);
+                        if in_think && !emit_json && show_thinking {
+                            print!("\n</think>\n\n");
+                            let _ = io::stdout().flush();
+                        }
+                        in_think = false;
+                        return;
+                    }
+                    let raw = tok.decode_token_bytes(tok_id);
+                    if in_think {
+                        reasoning_ids.push(tok_id);
+                        if !emit_json && show_thinking {
+                            utf8_pending.extend_from_slice(raw);
+                            flush_utf8(&mut utf8_pending, true);
+                        }
+                    } else {
+                        visible_ids.push(tok_id);
+                        if !emit_json {
+                            utf8_pending.extend_from_slice(raw);
+                            flush_utf8(&mut utf8_pending, true);
+                        }
+                    }
+                },
+            )?;
+            flush_utf8(
+                &mut utf8_pending,
+                !emit_json && (!in_think || show_thinking),
+            );
+            let dec_s = t_dec.elapsed().as_secs_f64();
+            let dec_toks = emitted.saturating_sub(1);
+            let dec_tps = if dec_s > 0.0 && dec_toks > 0 {
+                dec_toks as f64 / dec_s
+            } else {
+                0.0
+            };
+            if emit_json {
+                let finish = if hit_stop { "stop" } else { "length" };
+                let r_txt = tok.decode(&reasoning_ids);
+                let v_txt = tok.decode(&visible_ids);
+                println!(
+                    "{{\"model\":\"nemochonk-nano-95b-a7b-preview\",\"prompt_tokens\":{},\"completion_tokens\":{},\"prefill_ms\":{:.2},\"decode_tok_s\":{:.1},\"finish_reason\":\"{}\",\"reasoning_content\":{:?},\"content\":{:?}}}",
+                    prompt_ids.len(),
+                    emitted,
+                    prefill_ms,
+                    dec_tps,
+                    finish,
+                    r_txt,
+                    v_txt,
+                );
+            } else {
+                println!();
+                eprintln!(
+                    "[nemochonk] prompt={} tok prefill={:.2}ms ({:.1} tok/s) decode={:.1} tok/s ({} toks in {:.2}s, stop={})",
+                    prompt_ids.len(),
+                    prefill_ms,
+                    (prompt_ids.len() as f64) / (prefill_ms / 1000.0).max(1e-6),
+                    dec_tps,
+                    emitted,
+                    dec_s,
+                    hit_stop,
+                );
+            }
+            return Ok(());
         }
         if is_muse_glimmer_dir(dir) {
             let tok_path = dir.join("tokenizer.json");
@@ -1565,6 +1705,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     let is_qwen = is_qwen38_weights_dir(dir_path, "");
     let is_qwen4 = is_qwen4_35b_dir(dir_path);
     let is_muse_glimmer = is_muse_glimmer_dir(dir_path);
+    let is_nemochonk = is_nemochonk_dir(dir_path);
     if spec_auto && !is_qwen && !is_qwen4 && !is_muse_glimmer {
         return Err("--spec auto is Qwen3.8/Qwen4-only (use --spec <K> for Inkling)".to_string());
     }
@@ -1579,7 +1720,11 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             Some(path) => std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?,
             None => chat_body.to_string(),
         };
-        if is_qwen4 {
+        if is_nemochonk {
+            let tok = TekkenTokenizer::load_from_dir(dir_path)
+                .map_err(|e| format!("chat: needs tekken.json in {dir}: {e}"))?;
+            tok.encode_chat_prompt(text.trim_end(), chat_effort)
+        } else if is_qwen4 {
             let tok_path = if dir_path.join("tokenizer.json").exists() {
                 dir_path.join("tokenizer.json")
             } else {
@@ -1610,6 +1755,47 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(8192)
         .max(prompt_ids.len() + n_gen + 64);
+
+    if is_nemochonk {
+        let mut gpu = NemoChonkGpuEngine::load_from_dir(dir_path, max_ctx)?;
+        if !use_graph {
+            gpu.set_use_graph(false);
+        }
+        let mut last_out = Vec::new();
+        for r in 0..repeat {
+            gpu.reset()?;
+            let t0 = Instant::now();
+            let first = gpu.prefill_tokens(&prompt_ids)?;
+            let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let mut gen = Vec::with_capacity(n_gen);
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let t1 = Instant::now();
+            gpu.decode_streaming(first, n_gen, &[], &cancel, |tok_id| {
+                gen.push(tok_id);
+            })?;
+            let decode_s = t1.elapsed().as_secs_f64();
+            let decode_toks = gen.len().saturating_sub(1);
+            let decode_tps = if decode_s > 0.0 && decode_toks > 0 {
+                decode_toks as f64 / decode_s
+            } else {
+                0.0
+            };
+            println!(
+                "[nemochonk] rep={}/{} prefill={:.2}ms ({:.1} tok/s) decode={:.1} tok/s ({} toks in {:.3}s, {:.2} ms/tok)",
+                r + 1,
+                repeat,
+                prefill_ms,
+                (prompt_ids.len() as f64) / (prefill_ms / 1000.0).max(1e-6),
+                decode_tps,
+                decode_toks,
+                decode_s,
+                (decode_s * 1000.0) / (decode_toks.max(1) as f64),
+            );
+            last_out = gen;
+        }
+        println!("out_ids={:?}", last_out);
+        return Ok(());
+    }
 
     if is_muse_glimmer {
         let mut gpu = MuseGlimmerGpuEngine::load_from_dir(dir_path, max_ctx)?;

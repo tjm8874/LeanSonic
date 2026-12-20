@@ -1,0 +1,560 @@
+//! Zero-Dependency Tekken v15 BPE Tokenizer & Mistral 5 (`NemoChonk`) Chat Formatter.
+//!
+//! Parses `<model_dir>/tekken.json` (`1,000` special tokens `[0..999]` + `261,144` base64-encoded
+//! byte-level BPE tokens shifted by `+1000`, `vocab_size = 262,144`) with zero external crates.
+
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
+use std::fs;
+use std::io;
+use std::path::Path;
+
+pub const TOK_UNK: u32 = 0;
+pub const TOK_BOS: u32 = 1;
+pub const TOK_EOS: u32 = 2;
+pub const TOK_INST: u32 = 3;
+pub const TOK_INST_END: u32 = 4;
+pub const TOK_SYS: u32 = 17;
+pub const TOK_SYS_END: u32 = 18;
+pub const TOK_THINK: u32 = 34;
+pub const TOK_THINK_END: u32 = 35;
+pub const TOK_MODEL_SETTINGS: u32 = 36;
+pub const TOK_MODEL_SETTINGS_END: u32 = 37;
+
+pub const TEKKEN_STOP_TOKENS: [u32; 1] = [TOK_EOS];
+
+pub struct TekkenTokenizer {
+    num_special: u32,
+    /// Maps raw token byte slice -> BPE merge rank (`0..261143`). Final token ID = `rank + num_special`.
+    encoder: HashMap<Box<[u8]>, u32>,
+    /// Flat byte table for `0..vocab_size` decoding (`special_tokens` + `vocab`).
+    decoder: Vec<std::ops::Range<usize>>,
+    token_bytes: Vec<u8>,
+}
+
+impl TekkenTokenizer {
+    pub fn load_from_dir(dir: &Path) -> io::Result<Self> {
+        let path = dir.join("tekken.json");
+        let raw = fs::read_to_string(&path)?;
+        Self::from_json_str(&raw)
+    }
+
+    pub fn from_json_str(raw: &str) -> io::Result<Self> {
+        let num_special = extract_u32_field(raw, "\"default_num_special_tokens\"").unwrap_or(1000);
+        let vocab_size =
+            extract_u32_field(raw, "\"default_vocab_size\"").unwrap_or(262_144) as usize;
+        let mut decoder = vec![0..0; vocab_size];
+        let mut token_bytes = Vec::with_capacity(vocab_size * 6);
+        let mut encoder = HashMap::with_capacity(vocab_size);
+
+        // 1. Parse `"special_tokens": [ ... ]`
+        if let Some(sp_start) = raw.find("\"special_tokens\"") {
+            if let Some(arr_start) = raw[sp_start..].find('[') {
+                let mut pos = sp_start + arr_start + 1;
+                let bytes = raw.as_bytes();
+                while pos < bytes.len() {
+                    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                        pos += 1;
+                    }
+                    if pos >= bytes.len() || bytes[pos] == b']' {
+                        break;
+                    }
+                    if bytes[pos] == b'{' {
+                        if let Some(end_obj) = find_matching_brace(raw, pos) {
+                            let obj = &raw[pos..=end_obj];
+                            if let (Some(rank), Some(tstr)) = (
+                                extract_u32_field(obj, "\"rank\""),
+                                extract_json_string_field(obj, "\"token_str\""),
+                            ) {
+                                let idx = rank as usize;
+                                if idx < decoder.len() {
+                                    let s = token_bytes.len();
+                                    token_bytes.extend_from_slice(tstr.as_bytes());
+                                    decoder[idx] = s..token_bytes.len();
+                                }
+                            }
+                            pos = end_obj + 1;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        pos += 1;
+                    }
+                }
+            }
+        }
+
+        // 2. Parse `"vocab": [ ... ]` (each entry has `"rank": R` and `"token_bytes": "<base64>"`)
+        let vocab_key = raw.find("\"vocab\"").ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "tekken.json missing vocab")
+        })?;
+        let arr_off = raw[vocab_key..].find('[').ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "tekken.json missing vocab array",
+            )
+        })?;
+        let mut pos = vocab_key + arr_off + 1;
+        let bytes = raw.as_bytes();
+        while pos < bytes.len() {
+            while pos < bytes.len() && (bytes[pos].is_ascii_whitespace() || bytes[pos] == b',') {
+                pos += 1;
+            }
+            if pos >= bytes.len() || bytes[pos] == b']' {
+                break;
+            }
+            if bytes[pos] == b'{' {
+                let Some(end_obj) = find_matching_brace(raw, pos) else {
+                    break;
+                };
+                let obj = &raw[pos..=end_obj];
+                if let (Some(rank), Some(b64)) = (
+                    extract_u32_field(obj, "\"rank\""),
+                    extract_json_string_field(obj, "\"token_bytes\""),
+                ) {
+                    if let Some(decoded) = decode_base64(&b64) {
+                        let tok_id = (num_special + rank) as usize;
+                        if tok_id < decoder.len() {
+                            let s = token_bytes.len();
+                            token_bytes.extend_from_slice(&decoded);
+                            decoder[tok_id] = s..token_bytes.len();
+                            encoder.entry(decoded.into_boxed_slice()).or_insert(rank);
+                        }
+                    }
+                }
+                pos = end_obj + 1;
+            } else {
+                pos += 1;
+            }
+        }
+
+        if encoder.len() < 256 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "tekken.json parsed too few vocab entries: {}",
+                    encoder.len()
+                ),
+            ));
+        }
+
+        Ok(Self {
+            num_special,
+            encoder,
+            decoder,
+            token_bytes,
+        })
+    }
+
+    pub fn vocab_size(&self) -> usize {
+        self.decoder.len()
+    }
+
+    pub fn decode_token_bytes(&self, id: u32) -> &[u8] {
+        self.decoder
+            .get(id as usize)
+            .map(|r| &self.token_bytes[r.clone()])
+            .unwrap_or(&[])
+    }
+
+    pub fn decode(&self, ids: &[u32]) -> String {
+        let mut buf = Vec::with_capacity(ids.len() * 4);
+        for &id in ids {
+            buf.extend_from_slice(self.decode_token_bytes(id));
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    pub fn encode_ordinary(&self, text: &str) -> Vec<u32> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for piece in split_tekken_pieces(text) {
+            self.bpe_merge_piece(piece.as_bytes(), &mut out);
+        }
+        out
+    }
+
+    /// Format a single-turn user prompt matching `mistralai-NemoChonk.jinja`:
+    /// `<s>[MODEL_SETTINGS]{"reasoning_effort": "<effort>"}[/MODEL_SETTINGS][INST]<user>[/INST]`
+    pub fn encode_chat_prompt(&self, user_text: &str, effort: &str) -> Vec<u32> {
+        let eff = match effort.trim().to_ascii_lowercase().as_str() {
+            "none" | "off" | "low" | "minimal" => "low",
+            "max" | "xhigh" => "max",
+            _ => "high",
+        };
+        let settings = format!("{{\"reasoning_effort\": \"{eff}\"}}");
+        let mut out = Vec::with_capacity(user_text.len() / 2 + 16);
+        out.push(TOK_BOS);
+        out.push(TOK_MODEL_SETTINGS);
+        out.extend(self.encode_ordinary(&settings));
+        out.push(TOK_MODEL_SETTINGS_END);
+        out.push(TOK_INST);
+        out.extend(self.encode_ordinary(user_text));
+        out.push(TOK_INST_END);
+        out
+    }
+
+    fn bpe_merge_piece(&self, piece: &[u8], out: &mut Vec<u32>) {
+        if let Some(&rank) = self.encoder.get(piece) {
+            out.push(rank + self.num_special);
+            return;
+        }
+        if piece.len() >= 128 {
+            self.merge_long_piece(piece, out);
+            return;
+        }
+        let mut parts: Vec<(usize, usize)> = (0..piece.len()).map(|i| (i, i + 1)).collect();
+        while parts.len() > 1 {
+            let mut best_rank = u32::MAX;
+            let mut best_idx = usize::MAX;
+            for idx in 0..(parts.len() - 1) {
+                let merged = &piece[parts[idx].0..parts[idx + 1].1];
+                if let Some(&rank) = self.encoder.get(merged) {
+                    if rank < best_rank {
+                        best_rank = rank;
+                        best_idx = idx;
+                    }
+                }
+            }
+            if best_idx == usize::MAX {
+                break;
+            }
+            parts[best_idx].1 = parts[best_idx + 1].1;
+            parts.remove(best_idx + 1);
+        }
+        for (s, e) in parts {
+            if let Some(&rank) = self.encoder.get(&piece[s..e]) {
+                out.push(rank + self.num_special);
+            }
+        }
+    }
+
+    fn merge_long_piece(&self, piece: &[u8], out: &mut Vec<u32>) {
+        let n = piece.len();
+        let mut next: Vec<usize> = (1..=n).collect();
+        let mut prev: Vec<usize> = (0..n).map(|i| i.saturating_sub(1)).collect();
+        let candidate = |left: usize, mid: usize, end: usize| {
+            self.encoder
+                .get(&piece[left..end])
+                .map(|&rank| Reverse((rank, left, mid, end)))
+        };
+        let initial: Vec<_> = (0..n - 1)
+            .filter_map(|i| candidate(i, i + 1, i + 2))
+            .collect();
+        let mut queue = BinaryHeap::from(initial);
+        while let Some(Reverse((_, left, mid, end))) = queue.pop() {
+            if next[left] != mid || next[mid] != end {
+                continue;
+            }
+            next[left] = end;
+            next[mid] = mid;
+            if end < n {
+                prev[end] = left;
+                queue.extend(candidate(left, end, next[end]));
+            }
+            if left > 0 {
+                queue.extend(candidate(prev[left], left, end));
+            }
+        }
+        let mut start = 0;
+        while start < n {
+            let end = next[start];
+            if let Some(&rank) = self.encoder.get(&piece[start..end]) {
+                out.push(rank + self.num_special);
+            }
+            start = end;
+        }
+    }
+}
+
+// --- Tekken v15 Unicode pre-tokenizer (reuses LeanSonic's packed Unicode property table) ---
+
+const UPPER: u8 = 1;
+const LOWER: u8 = 2;
+const UNCASED: u8 = 3;
+const MARK: u8 = 4;
+const NUMBER: u8 = 5;
+const SPACE: u8 = 6;
+
+#[inline]
+fn uclass(c: char) -> u8 {
+    let table = include_bytes!("../tiktoken/classes.bin");
+    let n = c as usize;
+    let page = usize::from(table[n >> 8]);
+    let byte = table[0x1100 + page * 128 + (n & 255) / 2];
+    (byte >> ((n & 1) * 4)) & 15
+}
+
+#[inline]
+fn is_letter(k: u8) -> bool {
+    matches!(k, UPPER | LOWER | UNCASED)
+}
+
+#[inline]
+fn upper_group(k: u8) -> bool {
+    matches!(k, UPPER | UNCASED | MARK)
+}
+
+#[inline]
+fn lower_group(k: u8) -> bool {
+    matches!(k, LOWER | UNCASED | MARK)
+}
+
+fn word_len(s: &str, require_lower: bool) -> Option<usize> {
+    let mut end = 0;
+    let mut last_shared = None;
+    for (i, c) in s.char_indices() {
+        let k = uclass(c);
+        if !upper_group(k) {
+            break;
+        }
+        end = i + c.len_utf8();
+        if lower_group(k) {
+            last_shared = Some(end);
+        }
+    }
+    if !require_lower && end == 0 {
+        return None;
+    }
+    let upper_end = end;
+    for c in s[upper_end..]
+        .chars()
+        .take_while(|&c| lower_group(uclass(c)))
+    {
+        end += c.len_utf8();
+    }
+    if require_lower && end == upper_end {
+        last_shared
+    } else {
+        Some(end)
+    }
+}
+
+fn next_tekken_piece(s: &str) -> usize {
+    let first = s.chars().next().unwrap();
+    let flen = first.len_utf8();
+    let fk = uclass(first);
+    let can_prefix = !matches!(first, '\r' | '\n') && !is_letter(fk) && fk != NUMBER;
+
+    // 1. Optional non-newline/non-letter/non-number prefix + upper* + lower+
+    if let Some(n) = word_len(s, true) {
+        return n;
+    }
+    if can_prefix {
+        if let Some(n) = word_len(&s[flen..], true) {
+            return flen + n;
+        }
+    }
+    // 2. Optional prefix + upper+ + lower*
+    if let Some(n) = word_len(s, false) {
+        return n;
+    }
+    if can_prefix {
+        if let Some(n) = word_len(&s[flen..], false) {
+            return flen + n;
+        }
+    }
+    // 3. Numbers: right-aligned 3-digit groups `\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))`
+    if fk == NUMBER {
+        let mut count = 0usize;
+        let mut ends = Vec::new();
+        for (i, c) in s.char_indices() {
+            if uclass(c) != NUMBER {
+                break;
+            }
+            count += 1;
+            ends.push(i + c.len_utf8());
+        }
+        let take = match count % 3 {
+            0 => 3,
+            r => r,
+        };
+        return ends[take - 1];
+    }
+    // 4. ` ?[^\s\p{L}\p{N}]+[\r\n/]*`
+    let punct_off = if first == ' ' { flen } else { 0 };
+    let mut end = punct_off;
+    for c in s[punct_off..].chars() {
+        let k = uclass(c);
+        if k == SPACE || is_letter(k) || k == NUMBER {
+            break;
+        }
+        end += c.len_utf8();
+    }
+    if end > punct_off {
+        for c in s[end..].chars() {
+            if !matches!(c, '\r' | '\n' | '/') {
+                break;
+            }
+            end += c.len_utf8();
+        }
+        return end;
+    }
+    // 5. `\s*[\r\n]+` | `\s+(?!\S)` | `\s+`
+    let mut last_nl = 0;
+    let mut ws_end = 0;
+    let mut prev_ws_end = 0;
+    for (i, c) in s.char_indices() {
+        if uclass(c) != SPACE {
+            break;
+        }
+        prev_ws_end = i;
+        ws_end = i + c.len_utf8();
+        if matches!(c, '\r' | '\n') {
+            last_nl = ws_end;
+        }
+    }
+    if last_nl > 0 {
+        return last_nl;
+    }
+    if ws_end > 0 {
+        if ws_end < s.len() && prev_ws_end > 0 {
+            return prev_ws_end;
+        }
+        return ws_end;
+    }
+    flen
+}
+
+fn split_tekken_pieces(mut text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    while !text.is_empty() {
+        let n = next_tekken_piece(text);
+        out.push(&text[..n]);
+        text = &text[n..];
+    }
+    out
+}
+
+// --- Zero-dep minimal JSON/base64 helpers ---
+
+fn find_matching_brace(s: &str, open_pos: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut i = open_pos;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+        } else {
+            match b {
+                b'"' => in_str = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_u32_field(s: &str, key: &str) -> Option<u32> {
+    let pos = s.find(key)? + key.len();
+    let rest = s[pos..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let end = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if end == 0 {
+        return None;
+    }
+    rest[..end].parse().ok()
+}
+
+fn extract_json_string_field(s: &str, key: &str) -> Option<String> {
+    let pos = s.find(key)? + key.len();
+    let rest = s[pos..].trim_start().strip_prefix(':')?.trim_start();
+    let bytes = rest.as_bytes();
+    if bytes.first() != Some(&b'"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut i = 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            return Some(out);
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'"' => {
+                    out.push('"');
+                    i += 2;
+                }
+                b'\\' => {
+                    out.push('\\');
+                    i += 2;
+                }
+                b'/' => {
+                    out.push('/');
+                    i += 2;
+                }
+                b'n' => {
+                    out.push('\n');
+                    i += 2;
+                }
+                b'r' => {
+                    out.push('\r');
+                    i += 2;
+                }
+                b't' => {
+                    out.push('\t');
+                    i += 2;
+                }
+                b'u' if i + 5 < bytes.len() => {
+                    if let Ok(code) = u32::from_str_radix(&rest[i + 2..i + 6], 16) {
+                        if let Some(ch) = char::from_u32(code) {
+                            out.push(ch);
+                        }
+                    }
+                    i += 6;
+                }
+                _ => {
+                    i += 2;
+                }
+            }
+        } else {
+            let ch = rest[i..].chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    None
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\r' | b'\n' | b' ' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}

@@ -46,6 +46,7 @@ import LeanSonic.Proofs.Inkling2GpuSsot1208
 import LeanSonic.Proofs.MuseGlimmer
 import LeanSonic.Proofs.MuseGlimmerSsot1236
 import LeanSonic.Proofs.MuseGlimmerSsotV370
+import LeanSonic.Proofs.NemoChonk
 import LeanSonic.Proofs.DmtpSuffixLoopSsot1259
 
 open LeanSonic
@@ -658,6 +659,28 @@ def emitRustSpec : String :=
     , "pub const MG_SOLO_ADAPTIVE_MIN_POS_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerSsotV370.mgSoloAdaptiveMinPos1260 ++ ";"
     , "pub const MG_SOLO_VERIFY_BUCKETS_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerSsotV370.mgSoloVerifyBuckets1260 ++ ";"
     , "pub const MG_BARE_HEADER_MAX_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerSsot1236.mgBareHeaderMaxBytes1261 ++ ";"
+    , "pub const NC_DIM_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncDim ++ ";"
+    , "pub const NC_NUM_BLOCKS_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncNumBlocks ++ ";"
+    , "pub const NC_GDP_LAYERS_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncGdpLayers ++ ";"
+    , "pub const NC_DSA_LAYERS_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncDsaLayers ++ ";"
+    , "pub const NC_NUM_RESIDUALS_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncNumResiduals ++ ";"
+    , "pub const NC_VOCAB_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncVocabSize ++ ";"
+    , "pub const NC_DENSE_HIDDEN_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncDenseHiddenDim ++ ";"
+    , "pub const NC_NUM_EXPERTS_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncNumExperts ++ ";"
+    , "pub const NC_TOP_K_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncExpertsPerTok ++ ";"
+    , "pub const NC_EXPERT_LATENT_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncExpertLatentDim ++ ";"
+    , "pub const NC_EXPERT_HIDDEN_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncExpertHiddenDim ++ ";"
+    , "pub const NC_ATTN_HEADS_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncAttnHeads ++ ";"
+    , "pub const NC_ATTN_KV_HEADS_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncAttnKvHeads ++ ";"
+    , "pub const NC_ATTN_HEAD_DIM_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncAttnHeadDim ++ ";"
+    , "pub const NC_DSA_IDX_HEADS_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncDsaIdxHeads ++ ";"
+    , "pub const NC_DSA_IDX_DIM_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncDsaIdxHeadDim ++ ";"
+    , "pub const NC_DSA_TOPK_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncDsaTopK ++ ";"
+    , "pub const NC_GDP_HEADS_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncGdpQkHeads ++ ";"
+    , "pub const NC_GDP_QK_DIM_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncGdpQkHeadDim ++ ";"
+    , "pub const NC_GDP_V_DIM_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncGdpVHeadDim ++ ";"
+    , "pub const NC_GDP_CONV_K_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncGdpConvKernel ++ ";"
+    , "pub const NC_GDP_HOUSEHOLDER_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncGdpHouseholder ++ ";"
     , ""
     , "/// SSOT Qwen3.8/Qwen4 Looped Adapter, DMTP & SuffixDrafter constants (`#1259`)."
     , "pub const Q38_LOOP_CORE_START_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38LoopCoreStart1259 ++ ";"
@@ -1880,6 +1903,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.Inkling2GpuSsot1208.inkling2GpuSsot1208Fns ++
         LeanSonic.Proofs.MuseGlimmerSsot1236.museGlimmerSsot1236Fns ++
         LeanSonic.Proofs.MuseGlimmerSsotV370.museGlimmerSsotV370Fns ++
+        LeanSonic.Proofs.NemoChonk.nemoChonk1270Fns ++
         LeanSonic.Proofs.DmtpSuffixLoopSsot1259.dmtpSuffixLoopSsot1259Fns ++
         LeanSonic.Proofs.servingSpecTail1210Fns))
   IO.FS.writeFile perfLawsJsonPath LeanSonic.Core.PerfBound.emitPerfLawsSsotJson

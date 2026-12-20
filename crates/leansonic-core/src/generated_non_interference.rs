@@ -606,4 +606,14 @@ pub const KERNEL_FAMILY_CATALOG: &[KernelFamilySpec] = &[
         min_test_cmd: "cargo test -p leansonic-core muse_glimmer",
         min_bench_cmd: "./target/release/leansonic verify-parity",
     },
+    KernelFamilySpec {
+        prefix_pattern: "nc_",
+        component: ComponentId::CommonHeaders,
+        stage: "NemoChonk::Target (95B-A7B Algebraic MXFP4->NVFP4 Latent MoE, GDP r=3, DSA MQA & Wide Residual)",
+        cuda_unit: "kernels/nemochonk_sm120.cu",
+        rust_callers: "crates/leansonic-core/src/nemochonk_gpu/mod.rs",
+        lean_theorems: &["spec/LeanSonic/Proofs/NemoChonk.lean (LeanSonic.Proofs.NemoChonk.nc_mxfp4_to_nvfp4_exact_identity_1270)", "spec/LeanSonic/Proofs/NemoChonk.lean (LeanSonic.Proofs.NemoChonk.nc_hybrid_block_counts_1270)", "spec/LeanSonic/Proofs/NemoChonk.lean (LeanSonic.Proofs.NemoChonk.nc_gdp_state_exact_24mib_1270)"],
+        min_test_cmd: "cargo test -p leansonic-core nemochonk",
+        min_bench_cmd: "./target/release/leansonic verify-parity",
+    },
 ];

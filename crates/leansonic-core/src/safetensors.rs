@@ -480,38 +480,47 @@ impl ShardedSafeTensors {
 
     pub fn open_dir(dir: impl AsRef<Path>) -> io::Result<Self> {
         let dir = dir.as_ref();
-        let idx_path = dir.join("model.safetensors.index.json");
-        if idx_path.exists() {
-            let text = std::fs::read_to_string(&idx_path)?;
-            let raw_map = parse_index_weight_map(&text)?;
-            let mut shard_names: Vec<String> = raw_map.values().cloned().collect();
-            shard_names.sort();
-            shard_names.dedup();
+        for idx_name in [
+            "model.safetensors.index.json",
+            "consolidated.safetensors.index.json",
+        ] {
+            let idx_path = dir.join(idx_name);
+            if idx_path.exists() {
+                let text = std::fs::read_to_string(&idx_path)?;
+                let raw_map = parse_index_weight_map(&text)?;
+                let mut shard_names: Vec<String> = raw_map.values().cloned().collect();
+                shard_names.sort();
+                shard_names.dedup();
 
-            let mut name_to_idx = HashMap::with_capacity(shard_names.len());
-            let mut shards = Vec::with_capacity(shard_names.len());
-            let mut shard_paths = Vec::with_capacity(shard_names.len());
-            for (idx, sname) in shard_names.into_iter().enumerate() {
-                let spath = validate_relative_shard_name(dir, &sname)?;
-                shards.push(MappedSafeTensors::open(&spath)?);
-                shard_paths.push(spath);
-                name_to_idx.insert(sname, idx);
-            }
-
-            let mut weight_map = HashMap::with_capacity(raw_map.len());
-            for (tname, sname) in raw_map {
-                if let Some(&sidx) = name_to_idx.get(&sname) {
-                    weight_map.insert(tname, sidx);
+                let mut name_to_idx = HashMap::with_capacity(shard_names.len());
+                let mut shards = Vec::with_capacity(shard_names.len());
+                let mut shard_paths = Vec::with_capacity(shard_names.len());
+                for (idx, sname) in shard_names.into_iter().enumerate() {
+                    let spath = validate_relative_shard_name(dir, &sname)?;
+                    shards.push(MappedSafeTensors::open(&spath)?);
+                    shard_paths.push(spath);
+                    name_to_idx.insert(sname, idx);
                 }
+
+                let mut weight_map = HashMap::with_capacity(raw_map.len());
+                for (tname, sname) in raw_map {
+                    if let Some(&sidx) = name_to_idx.get(&sname) {
+                        weight_map.insert(tname, sidx);
+                    }
+                }
+                return Ok(Self {
+                    shards,
+                    shard_paths,
+                    weight_map,
+                });
             }
-            return Ok(Self {
-                shards,
-                shard_paths,
-                weight_map,
-            });
         }
 
-        for candidate in ["model.safetensors", "model-00001-of-00001.safetensors"] {
+        for candidate in [
+            "model.safetensors",
+            "model-00001-of-00001.safetensors",
+            "consolidated.safetensors",
+        ] {
             let p = dir.join(candidate);
             if p.exists() {
                 let st = MappedSafeTensors::open(&p)?;
