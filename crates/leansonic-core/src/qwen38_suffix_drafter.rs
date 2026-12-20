@@ -21,14 +21,35 @@
 
 use std::collections::HashMap;
 
+use crate::generated_low_ir::{
+    suffix_clamp_match_len_1259_ir, suffix_clamp_proposal_len_1259_ir,
+    suffix_clamp_verify_b_1259_ir, suffix_cursor_in_bounds_1259_ir,
+    suffix_cursor_match_valid_1259_ir, suffix_dirac_cap_1259_ir,
+    suffix_dirac_clamp_max_cap_1259_ir, suffix_dirac_full_accept_1259_ir,
+    suffix_dirac_step_eligible_1259_ir, suffix_dirac_warmup_upper_1259_ir,
+    suffix_exact_full_accept_1259_ir, suffix_fast_lr_window_1259_ir, suffix_is_first_obs_1259_ir,
+    suffix_is_solo_b_1259_ir, suffix_keep_mtp_allowed_1259_ir, suffix_mode_dwell_ready_1259_ir,
+    suffix_ngram_end_valid_1259_ir, suffix_probe_cooldown_ready_1259_ir,
+    suffix_solo_guard_active_1259_ir, suffix_solo_guard_until_1259_ir,
+    suffix_span_nonempty_1259_ir, suffix_spec_guard_trigger_1259_ir,
+    suffix_streak_gated_cap_1259_ir, suffix_tier_1259_ir, suffix_tier_is_high_1259_ir,
+    suffix_tier_is_mid_1259_ir,
+};
+use crate::generated_spec::{
+    SUFFIX_ALPHA_SSOT, SUFFIX_COLD_PROBE_MAX_SSOT, SUFFIX_CONF_BUCKETS_SSOT,
+    SUFFIX_DEFAULT_STREAK_THRESH_SSOT, SUFFIX_HIGH_M_MAX_SSOT, SUFFIX_HIGH_M_MIN_SSOT,
+    SUFFIX_MAX_DRAFT_SSOT, SUFFIX_MAX_MATCH_SSOT, SUFFIX_PROBE_BUDGET_SSOT,
+    SUFFIX_PROBE_COOLDOWN_SSOT, SUFFIX_TIERS_SSOT,
+};
+
 /// The longest draft one verify can check (`Q38_MAX_VERIFY_BATCH - 1`).
-pub const MAX_SUFFIX_DRAFT: usize = 15;
+pub const MAX_SUFFIX_DRAFT: usize = SUFFIX_MAX_DRAFT_SSOT;
 
 /// n-gram orders tried longest first.
 const ORDERS: [usize; 3] = [8, 4, 3];
 
 /// Longest backward match measured for confidence.
-const MAX_MATCH: usize = 32;
+pub const MAX_MATCH: usize = SUFFIX_MAX_MATCH_SSOT;
 
 /// A suffix proposal: the continuation after the latest earlier occurrence of the context suffix.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,10 +123,10 @@ impl SuffixDrafter {
     /// Arms the stateful O(1) source cursor at `src_pos` for the current `history.len()` (`#912`).
     pub fn arm_cursor(&mut self, src_pos: usize, match_len: usize) {
         let len = self.history.len();
-        if src_pos < len {
+        if suffix_cursor_in_bounds_1259_ir(src_pos as u64, len as u64) {
             self.cursor = Some(SuffixCursor {
                 src_pos,
-                match_len: match_len.min(MAX_MATCH),
+                match_len: suffix_clamp_match_len_1259_ir(match_len as u64) as usize,
                 anchored_hist_len: len,
             });
         } else {
@@ -126,9 +147,15 @@ impl SuffixDrafter {
     pub fn push(&mut self, tok: u32) {
         let t = self.history.len();
         if let Some(mut c) = self.cursor {
-            if c.anchored_hist_len == t && c.src_pos < t && self.history[c.src_pos] == tok {
+            if suffix_cursor_match_valid_1259_ir(
+                c.anchored_hist_len as u64,
+                t as u64,
+                c.src_pos as u64,
+                0,
+            ) && self.history[c.src_pos] == tok
+            {
                 c.src_pos += 1;
-                c.match_len = (c.match_len + 1).min(MAX_MATCH);
+                c.match_len = suffix_clamp_match_len_1259_ir((c.match_len + 1) as u64) as usize;
                 c.anchored_hist_len = t + 1;
                 self.cursor = Some(c);
             } else {
@@ -165,25 +192,30 @@ impl SuffixDrafter {
         max_len: usize,
     ) -> Option<(SuffixProposal, usize)> {
         let len = self.history.len();
-        let max_len = max_len.min(MAX_SUFFIX_DRAFT);
-        if max_len == 0 {
+        let max_len = suffix_clamp_proposal_len_1259_ir(max_len as u64) as usize;
+        if suffix_is_first_obs_1259_ir(max_len as u64) {
             return None;
         }
         // O(1) stateful cursor fast path (#912): if an active cursor matches `extra` verbatim and
         // still has unread continuation inside `history`, stay locked onto the original source
         // block without re-hashing or jumping to later duplicate n-grams.
         if let Some(c) = self.cursor {
-            if c.anchored_hist_len == len
-                && c.src_pos.saturating_add(extra.len()) < len
-                && self.history[c.src_pos..c.src_pos + extra.len()] == *extra
+            if suffix_cursor_match_valid_1259_ir(
+                c.anchored_hist_len as u64,
+                len as u64,
+                c.src_pos as u64,
+                extra.len() as u64,
+            ) && self.history[c.src_pos..c.src_pos + extra.len()] == *extra
             {
                 let start = c.src_pos + extra.len();
                 let stop = (start + max_len).min(len);
-                if stop > start {
+                if suffix_span_nonempty_1259_ir(start as u64, stop as u64) {
                     return Some((
                         SuffixProposal {
                             tokens: self.history[start..stop].to_vec(),
-                            match_len: (c.match_len + extra.len()).min(MAX_MATCH),
+                            match_len: suffix_clamp_match_len_1259_ir(
+                                (c.match_len + extra.len()) as u64,
+                            ) as usize,
                         },
                         c.src_pos,
                     ));
@@ -212,12 +244,14 @@ impl SuffixDrafter {
                 continue;
             };
             let end = end as usize;
-            if end < n || end >= len || self.history[end - n..end] != *tail {
+            if !suffix_ngram_end_valid_1259_ir(end as u64, n as u64, len as u64)
+                || self.history[end - n..end] != *tail
+            {
                 continue;
             }
             // Measure the real match length backwards (for confidence).
             let mut m = n;
-            while m < MAX_MATCH
+            while m < SUFFIX_MAX_MATCH_SSOT
                 && m < end
                 && m < total
                 && self.history[end - m - 1] == at(total - m - 1)
@@ -247,21 +281,16 @@ impl SuffixDrafter {
 }
 
 /// Suffix confidence tiers by match length: `3..=4`, `5..=7`, `8..=15`, `16+`.
-const SUFFIX_TIERS: usize = 4;
+const SUFFIX_TIERS: usize = SUFFIX_TIERS_SSOT;
 
 pub fn suffix_tier(match_len: usize) -> usize {
-    match match_len {
-        0..=4 => 0,
-        5..=7 => 1,
-        8..=15 => 2,
-        _ => 3,
-    }
+    suffix_tier_1259_ir(match_len as u64) as usize
 }
 
 /// MTP confidence buckets (top-1 softmax probability of the drafter).
 const CONF_EDGES: [f32; 7] = [0.3, 0.5, 0.7, 0.85, 0.95, 0.99, 0.999];
-const CONF_BUCKETS: usize = CONF_EDGES.len() + 1;
-const _: () = assert!(CONF_BUCKETS == 8);
+const CONF_BUCKETS: usize = SUFFIX_CONF_BUCKETS_SSOT;
+const _: () = assert!(CONF_BUCKETS == CONF_EDGES.len() + 1);
 
 fn conf_bucket(conf: f32) -> Option<usize> {
     if conf.is_nan() {
@@ -329,22 +358,22 @@ impl ParametricTimeModel {
 
     #[inline]
     pub fn phi(b: usize) -> f64 {
-        Self::PHI_TABLE[b.clamp(1, 16) - 1]
+        Self::PHI_TABLE[suffix_clamp_verify_b_1259_ir(b as u64) as usize - 1]
     }
 
     #[inline]
     fn predict_verify_only(&self, b: usize) -> f64 {
-        let b = b.clamp(1, 16);
+        let b = suffix_clamp_verify_b_1259_ir(b as u64) as usize;
         let prior = (self.t_base + Self::phi(b) * self.t_verify).max(0.25);
         let cnt = self.width_verify_cnt[b - 1];
-        let blended = if cnt == 0 {
+        let blended = if suffix_is_first_obs_1259_ir(cnt as u64) {
             prior
         } else {
             let emp = self.width_verify_ewma[b - 1].clamp(prior * 0.75, prior * 1.25);
             let w = (cnt as f64) / (cnt as f64 + 3.0);
             (1.0 - w) * prior + w * emp
         };
-        if b == 1 {
+        if suffix_is_solo_b_1259_ir(b as u64) {
             blended.max(0.25)
         } else {
             let prev = self.predict_verify_only(b - 1);
@@ -354,7 +383,7 @@ impl ParametricTimeModel {
 
     #[inline]
     pub fn predict_split(&self, mtp_drafts: usize, b: usize) -> f64 {
-        let b = b.clamp(1, 16);
+        let b = suffix_clamp_verify_b_1259_ir(b as u64) as usize;
         // The first MTP draft is produced during the prior cycle's extend; extra MTP drafts
         // beyond the first pay `t_draft` each (`mtp_drafts.saturating_sub(1)`). Copied suffix
         // tokens pay zero drafter steps.
@@ -365,7 +394,7 @@ impl ParametricTimeModel {
     #[inline]
     pub fn predict(&self, source: usize, b: usize) -> f64 {
         let mtp_drafts = if source == 0 {
-            b.clamp(1, 16).saturating_sub(1)
+            (suffix_clamp_verify_b_1259_ir(b as u64) as usize).saturating_sub(1)
         } else {
             0
         };
@@ -378,10 +407,10 @@ impl ParametricTimeModel {
         if !ms.is_finite() || ms <= 0.0 {
             return;
         }
-        let b = b.clamp(1, 16);
+        let b = suffix_clamp_verify_b_1259_ir(b as u64) as usize;
         let d_mtp = mtp_drafts.saturating_sub(1) as f64;
         let phi = Self::phi(b);
-        if self.obs_count == 0 {
+        if suffix_is_first_obs_1259_ir(self.obs_count) {
             if phi <= 0.4 {
                 let prior = self.predict_split(mtp_drafts, b);
                 let scale = (ms / prior).clamp(0.1, 10.0);
@@ -400,7 +429,11 @@ impl ParametricTimeModel {
         let cap = pred * 0.6;
         let err = (ms - pred).clamp(-cap, cap);
         let norm2 = 1.0 + d_mtp * d_mtp + phi * phi;
-        let lr = if self.obs_count < 8 { 0.35 } else { 0.22 };
+        let lr = if suffix_fast_lr_window_1259_ir(self.obs_count) {
+            0.35
+        } else {
+            0.22
+        };
         let step = (lr * err) / norm2;
         // Leverage-weighted intercept update: low-B cycles anchor `t_base`, high-B cycles anchor `t_verify`.
         self.t_base = (self.t_base + step / (1.0 + phi)).clamp(2.0, 200.0);
@@ -411,7 +444,7 @@ impl ParametricTimeModel {
         // Update per-width empirical verify-time EWMA (Huber-clamped to reject cold spikes).
         let v_obs = (ms - d_mtp * self.t_draft).max(0.25);
         let idx = b - 1;
-        if self.width_verify_cnt[idx] == 0 {
+        if suffix_is_first_obs_1259_ir(self.width_verify_cnt[idx] as u64) {
             self.width_verify_ewma[idx] = v_obs;
             self.width_verify_cnt[idx] = 1;
         } else {
@@ -487,16 +520,16 @@ pub struct DraftPolicy {
 
 impl DraftPolicy {
     /// Recency-weighted acceptance EWMA alpha (`0.14` for fast `<think>` -> code phase shifts).
-    const ALPHA: f64 = 0.14;
+    const ALPHA: f64 = SUFFIX_ALPHA_SSOT;
     /// Maximum throughput regression budget (`0.4%`) allowed for `+1` depth exploration probes.
-    pub const PROBE_BUDGET: f64 = 0.004;
+    pub const PROBE_BUDGET: f64 = SUFFIX_PROBE_BUDGET_SSOT;
     /// Minimum cycles between `+1` exploration probes.
-    const PROBE_COOLDOWN: u64 = 8;
+    pub const PROBE_COOLDOWN: u64 = SUFFIX_PROBE_COOLDOWN_SSOT;
     /// Default consecutive full-acceptance streak required to unlock 2x suffix lookahead (#442).
-    pub const DEFAULT_STREAK_THRESH: u32 = 2;
+    pub const DEFAULT_STREAK_THRESH: u32 = SUFFIX_DEFAULT_STREAK_THRESH_SSOT;
 
     pub fn new(k_max: usize) -> Self {
-        let k_max = k_max.clamp(1, 8);
+        let k_max = k_max.clamp(1, SUFFIX_CONF_BUCKETS_SSOT);
         // Prior: near each bucket's midpoint (the drafter is roughly calibrated); the first draft
         // keeps it calibrated even when gated off (see `observe_first`).
         let mtp_conf = [0.2, 0.45, 0.62, 0.8, 0.9, 0.97, 0.99, 0.998];
@@ -518,7 +551,7 @@ impl DraftPolicy {
             spec_cycles_seen: 0,
             solo_guard_until: 0,
             accept_streak: 0,
-            streak_thresh: Self::DEFAULT_STREAK_THRESH,
+            streak_thresh: SUFFIX_DEFAULT_STREAK_THRESH_SSOT,
         }
     }
 
@@ -535,18 +568,17 @@ impl DraftPolicy {
     /// `<= MAX_SUFFIX_DRAFT` (`15`).
     #[inline]
     pub fn streak_gated_suffix_cap(&self, base_cap: usize) -> usize {
-        let expanded = if self.accept_streak >= self.streak_thresh {
-            base_cap.saturating_mul(2)
-        } else {
-            base_cap
-        };
-        expanded.min(MAX_SUFFIX_DRAFT)
+        suffix_streak_gated_cap_1259_ir(
+            self.accept_streak as u64,
+            self.streak_thresh as u64,
+            base_cap as u64,
+        ) as usize
     }
 
     /// Issue #383 Track 3: Returns `true` when the Solo non-regression guard is active
     /// (observed speculative `tok/ms` fell below Solo baseline, forcing `K = 0` until re-probe).
     pub fn solo_guard_active(&self) -> bool {
-        self.cycles_seen < self.solo_guard_until
+        suffix_solo_guard_active_1259_ir(self.cycles_seen, self.solo_guard_until)
     }
 
     pub fn k_max(&self) -> usize {
@@ -574,11 +606,10 @@ impl DraftPolicy {
             self.mode_dwell = 0;
         } else {
             self.mode_dwell = self.mode_dwell.saturating_add(1);
-            let needed = match self.mode {
-                ContextMode::Prose => 2,
-                ContextMode::Structured => 4,
-            };
-            if self.mode_dwell >= needed {
+            if suffix_mode_dwell_ready_1259_ir(
+                self.mode_dwell as u64,
+                self.mode == ContextMode::Structured,
+            ) {
                 self.mode = target;
                 self.mode_dwell = 0;
             }
@@ -606,9 +637,9 @@ impl DraftPolicy {
         let q = self.suffix_accept[tier].clamp(0.0, 1.0);
         // Suffix copy matches are positively correlated (once token 1 of a long match agrees,
         // continuation tokens agree with much higher probability than independent geometric q^l).
-        let q_cont = if tier >= 2 {
+        let q_cont = if suffix_tier_is_high_1259_ir(tier as u64) {
             1.0 - (1.0 - q) * 0.35
-        } else if tier == 1 {
+        } else if suffix_tier_is_mid_1259_ir(tier as u64) {
             1.0 - (1.0 - q) * 0.65
         } else {
             q
@@ -639,10 +670,10 @@ impl DraftPolicy {
         // Issue #442 Track 2: Never throttle below `cap` on cold cycles; when `accept_streak >= thresh`,
         // expand lookahead up to `min(cap * 2, MAX_SUFFIX_DRAFT)` (bounded by proposal length).
         let eff_cap = self.streak_gated_suffix_cap(cap);
-        let max_l = p.tokens.len().min(eff_cap).min(MAX_SUFFIX_DRAFT);
+        let max_l = suffix_clamp_proposal_len_1259_ir(p.tokens.len().min(eff_cap) as u64) as usize;
         let mut best = None;
         let mut best_rate = mtp_rate * margin;
-        for l in 1..=max_l {
+        for l in 1..=suffix_clamp_proposal_len_1259_ir(max_l as u64) as usize {
             let r = self.rate(1, 1.0 + self.suffix_tokens(tier, l, 1.0), l);
             if r > best_rate {
                 best_rate = r;
@@ -665,7 +696,7 @@ impl DraftPolicy {
 
     /// Whether a `+1` exploration probe is currently eligible within the `0.4%` rate budget.
     fn probe_eligible(&self, candidate_rate: f64, current_rate: f64) -> bool {
-        self.cycles_seen >= self.last_probe_cycle + Self::PROBE_COOLDOWN
+        suffix_probe_cooldown_ready_1259_ir(self.cycles_seen, self.last_probe_cycle)
             && candidate_rate >= current_rate * (1.0 - Self::PROBE_BUDGET)
     }
 
@@ -676,7 +707,7 @@ impl DraftPolicy {
     /// Grants a `+1` exploration probe when `rate(k)` is within `0.4%` of `rate(k - 1)` and the
     /// probe cooldown has elapsed, keeping deep draft positions calibrated.
     pub fn keep_mtp_draft(&self, k: usize, tokens_before: f64, p_all: f64) -> bool {
-        if k > self.k_max || self.solo_guard_active() {
+        if !suffix_keep_mtp_allowed_1259_ir(k as u64, self.k_max as u64, self.solo_guard_active()) {
             return false;
         }
         let r_cur = self.rate(0, tokens_before, k - 1);
@@ -759,17 +790,17 @@ impl DraftPolicy {
             }
         }
         let total_drafts = drafts.drafts();
-        if total_drafts > 0 && accepted == total_drafts {
+        if suffix_exact_full_accept_1259_ir(total_drafts as u64, accepted as u64) {
             self.accept_streak = self.accept_streak.saturating_add(1);
         } else {
             self.accept_streak = 0;
         }
-        let b = (total_drafts + 1).clamp(1, 16);
+        let b = suffix_clamp_verify_b_1259_ir((total_drafts + 1) as u64) as usize;
         self.time_model.observe_split(drafts.mtp_confs.len(), b, ms);
         self.cycles_seen = self.cycles_seen.saturating_add(1);
         if ms.is_finite() && ms > 0.0 {
             let obs_rate = ((accepted + 1) as f64) / ms;
-            if b == 1 {
+            if suffix_is_solo_b_1259_ir(b as u64) {
                 if self.solo_rate_ewma <= 0.0 {
                     self.solo_rate_ewma = obs_rate;
                 } else {
@@ -789,13 +820,16 @@ impl DraftPolicy {
                 } else {
                     1.0 / self.time_model.t_base.max(0.25)
                 };
-                if self.spec_cycles_seen >= 8 && self.spec_rate_ewma < solo_ref * 0.99 {
+                if suffix_spec_guard_trigger_1259_ir(self.spec_cycles_seen)
+                    && self.spec_rate_ewma < solo_ref * 0.99
+                {
                     // Fall back to Solo (`K = 0`) for 32 cycles before re-probing.
-                    self.solo_guard_until = self.cycles_seen.saturating_add(32);
+                    self.solo_guard_until = suffix_solo_guard_until_1259_ir(self.cycles_seen);
                 }
             }
         }
-        if self.cycles_seen >= self.last_probe_cycle + Self::PROBE_COOLDOWN && drafts.drafts() >= 2
+        if suffix_probe_cooldown_ready_1259_ir(self.cycles_seen, self.last_probe_cycle)
+            && drafts.drafts() >= 2
         {
             self.last_probe_cycle = self.cycles_seen;
         }
@@ -805,9 +839,9 @@ impl DraftPolicy {
 /// Issue #715 (`kindlingai/tessera#2848` clean-room design):
 /// `0-TV` High-`M` Dirac Suffix scaler (`suffix_max = 64..160`) with cold-probe protection and
 /// monotone `verify_ms(rows)` cost-benefit gating.
-pub const HIGH_M_SUFFIX_MIN: usize = 64;
-pub const HIGH_M_SUFFIX_MAX: usize = 160;
-pub const COLD_PROBE_MAX_SUFFIX: usize = MAX_SUFFIX_DRAFT;
+pub const HIGH_M_SUFFIX_MIN: usize = SUFFIX_HIGH_M_MIN_SSOT;
+pub const HIGH_M_SUFFIX_MAX: usize = SUFFIX_HIGH_M_MAX_SSOT;
+pub const COLD_PROBE_MAX_SUFFIX: usize = SUFFIX_COLD_PROBE_MAX_SSOT;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiracSuffixScaler {
@@ -829,8 +863,8 @@ impl DiracSuffixScaler {
     pub fn new(max_cap: usize) -> Self {
         Self {
             streak: 0,
-            current_cap: COLD_PROBE_MAX_SUFFIX,
-            max_cap: max_cap.clamp(COLD_PROBE_MAX_SUFFIX, HIGH_M_SUFFIX_MAX),
+            current_cap: SUFFIX_COLD_PROBE_MAX_SSOT,
+            max_cap: suffix_dirac_clamp_max_cap_1259_ir(max_cap as u64) as usize,
         }
     }
 
@@ -850,19 +884,21 @@ impl DiracSuffixScaler {
     /// - Short match `< 8` with `streak <= 1`: clamped `<= 32`.
     /// - Sustained streak: scales up to `64..160` while `tok / verify_ms(1 + k)` remains optimal.
     pub fn effective_cap(&self, match_len: usize, verify_ms: impl Fn(usize) -> f64) -> usize {
-        if self.streak == 0 {
-            return COLD_PROBE_MAX_SUFFIX.min(self.max_cap);
-        }
-        let mut cap = self.current_cap.min(self.max_cap);
-        if match_len < 8 && self.streak <= 1 {
-            cap = cap.min(32);
+        let cap = suffix_dirac_cap_1259_ir(
+            self.streak as u64,
+            self.current_cap as u64,
+            self.max_cap as u64,
+            match_len as u64,
+        ) as usize;
+        if suffix_is_first_obs_1259_ir(self.streak as u64) {
+            return cap;
         }
         // Cost-benefit check along monotone `verify_ms(1 + k)` curve: stop expanding if
         // throughput `(1 + k) / verify_ms(1 + k)` drops below the previous step.
         let mut best_k = COLD_PROBE_MAX_SUFFIX.min(cap);
         let mut best_tp = (1 + best_k) as f64 / verify_ms(1 + best_k).max(1e-6);
         for &step_k in &Self::RAMP_STEPS {
-            if step_k <= best_k || step_k > cap {
+            if !suffix_dirac_step_eligible_1259_ir(step_k as u64, best_k as u64, cap as u64) {
                 continue;
             }
             let tp = (1 + step_k) as f64 / verify_ms(1 + step_k).max(1e-6);
@@ -880,15 +916,15 @@ impl DiracSuffixScaler {
     /// engine load time (`#742` / Tessera `#2889`), strictly bounded by
     /// `min(suffix_max + 1, chunk_cap, max_ctx, 256)`.
     pub fn warmup_buckets(suffix_max: usize, chunk_cap: usize, max_ctx: usize) -> Vec<usize> {
-        let upper = suffix_max
-            .saturating_add(1)
-            .min(chunk_cap)
-            .min(max_ctx)
-            .min(256);
         let mut out = Vec::new();
         for &s in &Self::RAMP_STEPS {
             let b = s + 1;
-            if b <= upper {
+            if b <= suffix_dirac_warmup_upper_1259_ir(
+                suffix_max as u64,
+                chunk_cap as u64,
+                max_ctx as u64,
+            ) as usize
+            {
                 out.push(b);
             }
         }
@@ -899,7 +935,7 @@ impl DiracSuffixScaler {
     /// - Full acceptance (`accepted >= drafted && drafted > 0`): advances along ramp (`<= 6` rounds to `160`).
     /// - Any partial rejection (`accepted < drafted`): immediately collapses to `COLD_PROBE_MAX_SUFFIX`.
     pub fn observe(&mut self, drafted: usize, accepted: usize) {
-        if drafted > 0 && accepted >= drafted {
+        if suffix_dirac_full_accept_1259_ir(drafted as u64, accepted as u64) {
             self.streak = self.streak.saturating_add(1);
             let idx = self.streak.min(Self::RAMP_STEPS.len() - 1);
             self.current_cap = Self::RAMP_STEPS[idx].min(self.max_cap);

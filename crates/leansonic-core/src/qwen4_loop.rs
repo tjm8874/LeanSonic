@@ -15,18 +15,31 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::cuda_ffi::{check_cu, CudaContextHandle, DeviceBuf};
+use crate::generated_low_ir::{
+    q4_loop_clamp_passes_1259_ir, q4_loop_clear_blocks_active_1259_ir,
+    q4_loop_extra_pass_count_1259_ir, q4_loop_hc_dim_valid_1259_ir, q4_loop_is_qsa_layer_1259_ir,
+    q4_loop_kv_bytes_1259_ir, q4_loop_kv_scale_active_1259_ir, q4_loop_kv_scale_bytes_1259_ir,
+    q4_loop_mixer_slot_1259_ir, q4_loop_pass_idx_1259_ir, q4_loop_physical_layer_1259_ir,
+    q4_loop_prefill_cap_needed_1259_ir, q4_loop_resolve_auto_1259_ir, q4_loop_state_slot_1259_ir,
+    q4_loop_step_count_1259_ir, q4_loop_supports_t3_1259_ir,
+};
+use crate::generated_spec::{
+    Q4_LOOP_CORE_END_SSOT, Q4_LOOP_CORE_LEN_SSOT, Q4_LOOP_CORE_START_SSOT, Q4_LOOP_D_SSOT,
+    Q4_LOOP_HC_COUNT_SSOT, Q4_LOOP_HC_D_SSOT, Q4_LOOP_PF_CHUNK_CAP_SSOT, Q4_LOOP_RANK_SSOT,
+    Q4_LOOP_TOTAL_LAYERS_SSOT,
+};
 use crate::safetensors::MappedSafeTensors;
 
-pub const Q4_LOOP_TOTAL_LAYERS: usize = 40;
-pub const Q4_LOOP_CORE_START: usize = 12;
-pub const Q4_LOOP_CORE_END: usize = 28;
-pub const Q4_LOOP_CORE_LEN: usize = 16;
-pub const Q4_LOOP_HC_COUNT: usize = 4;
-pub const Q4_LOOP_D: usize = 2048;
-pub const Q4_LOOP_HC_D: usize = Q4_LOOP_HC_COUNT * Q4_LOOP_D; // 8192
-pub const Q4_LOOP_RANK: usize = 128;
+pub const Q4_LOOP_TOTAL_LAYERS: usize = Q4_LOOP_TOTAL_LAYERS_SSOT;
+pub const Q4_LOOP_CORE_START: usize = Q4_LOOP_CORE_START_SSOT;
+pub const Q4_LOOP_CORE_END: usize = Q4_LOOP_CORE_END_SSOT;
+pub const Q4_LOOP_CORE_LEN: usize = Q4_LOOP_CORE_LEN_SSOT;
+pub const Q4_LOOP_HC_COUNT: usize = Q4_LOOP_HC_COUNT_SSOT;
+pub const Q4_LOOP_D: usize = Q4_LOOP_D_SSOT;
+pub const Q4_LOOP_HC_D: usize = Q4_LOOP_HC_D_SSOT;
+pub const Q4_LOOP_RANK: usize = Q4_LOOP_RANK_SSOT;
 pub const Q4_LOOP_MIXER_LAYERS: [usize; 4] = [15, 19, 23, 27];
-pub const Q4_LOOP_PF_CHUNK_CAP: usize = 512;
+pub const Q4_LOOP_PF_CHUNK_CAP: usize = Q4_LOOP_PF_CHUNK_CAP_SSOT;
 
 /// Runtime pass selection policy (`--loop-passes` / `--loops` / `LEANSONIC_LOOP_PASSES`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,12 +79,12 @@ impl Qwen4LoopPassesMode {
 
     #[inline]
     pub fn resolve(self, thinking_enabled: bool, adapter_num_passes: u32) -> Result<u32, String> {
-        let cap = adapter_num_passes.clamp(2, 3);
+        let cap = q4_loop_clamp_passes_1259_ir(adapter_num_passes as u64) as u32;
         match self {
             Self::One => Ok(1),
             Self::Two => Ok(2),
             Self::Three => {
-                if adapter_num_passes < 3 {
+                if !q4_loop_supports_t3_1259_ir(adapter_num_passes as u64) {
                     Err(format!(
                         "loop_passes=3 requested, but loaded adapter only has num_passes={adapter_num_passes} (use default_t3)"
                     ))
@@ -79,7 +92,9 @@ impl Qwen4LoopPassesMode {
                     Ok(3)
                 }
             }
-            Self::Auto | Self::Adaptive => Ok(if thinking_enabled { cap } else { 1 }),
+            Self::Auto | Self::Adaptive => {
+                Ok(q4_loop_resolve_auto_1259_ir(thinking_enabled, cap as u64) as u32)
+            }
         }
     }
 
@@ -106,62 +121,30 @@ pub struct Q4LoopScheduleStep {
 }
 
 /// Build the canonical `Qwen4` execution schedule for `passes ∈ {1, 2, 3}`.
+/// Directly driven by Lean 4 `LowRustIR` (`ir_q4_loop_matches_proof_1259`).
 pub fn build_q4_loop_schedule(passes: u32) -> Vec<Q4LoopScheduleStep> {
-    if passes <= 1 {
-        return (0..Q4_LOOP_TOTAL_LAYERS)
-            .map(|l| Q4LoopScheduleStep {
-                step_idx: l,
-                physical_layer: l,
-                pass_idx: 0,
-                state_slot: l,
-            })
-            .collect();
-    }
-    let eff_passes = passes.min(3) as usize;
-    let total_steps = Q4_LOOP_TOTAL_LAYERS + (eff_passes - 1) * Q4_LOOP_CORE_LEN;
+    let p = passes as u64;
+    let total_steps = q4_loop_step_count_1259_ir(p) as usize;
     let mut steps = Vec::with_capacity(total_steps);
-    let mut step_idx = 0usize;
-    for l in 0..Q4_LOOP_CORE_END {
+    for step_idx in 0..q4_loop_step_count_1259_ir(p) as usize {
+        let s = step_idx as u64;
         steps.push(Q4LoopScheduleStep {
             step_idx,
-            physical_layer: l,
-            pass_idx: 0,
-            state_slot: l,
+            physical_layer: q4_loop_physical_layer_1259_ir(p, s) as usize,
+            pass_idx: q4_loop_pass_idx_1259_ir(p, s) as u8,
+            state_slot: q4_loop_state_slot_1259_ir(p, s) as usize,
         });
-        step_idx += 1;
-    }
-    for p in 1..eff_passes {
-        let slot_base = Q4_LOOP_TOTAL_LAYERS + (p - 1) * Q4_LOOP_CORE_LEN;
-        for i in 0..Q4_LOOP_CORE_LEN {
-            steps.push(Q4LoopScheduleStep {
-                step_idx,
-                physical_layer: Q4_LOOP_CORE_START + i,
-                pass_idx: p as u8,
-                state_slot: slot_base + i,
-            });
-            step_idx += 1;
-        }
-    }
-    for l in Q4_LOOP_CORE_END..Q4_LOOP_TOTAL_LAYERS {
-        steps.push(Q4LoopScheduleStep {
-            step_idx,
-            physical_layer: l,
-            pass_idx: 0,
-            state_slot: l,
-        });
-        step_idx += 1;
     }
     steps
 }
 
 #[inline]
 pub const fn q4_mixer_slot_index(physical_layer: usize) -> Option<usize> {
-    match physical_layer {
-        15 => Some(0),
-        19 => Some(1),
-        23 => Some(2),
-        27 => Some(3),
-        _ => None,
+    let slot = q4_loop_mixer_slot_1259_ir(physical_layer as u64) as usize;
+    if slot < Q4_LOOP_MIXER_LAYERS.len() {
+        Some(slot)
+    } else {
+        None
     }
 }
 
@@ -219,13 +202,13 @@ impl Q4LoopBatchScratchGpu {
     pub(crate) fn alloc(ctx: &Arc<CudaContextHandle>, b: usize) -> Result<Self, String> {
         Ok(Self {
             cap_b: b,
-            anchor: DeviceBuf::alloc_zeroed(ctx, b * Q4_LOOP_HC_D * 4)?,
-            m_prev: DeviceBuf::alloc_zeroed(ctx, b * Q4_LOOP_HC_D * 4)?,
-            cat: DeviceBuf::alloc_zeroed(ctx, b * Q4_LOOP_HC_D * 2 * 4)?,
-            s_hat: DeviceBuf::alloc_zeroed(ctx, b * Q4_LOOP_HC_D * 4)?,
-            rms_a: DeviceBuf::alloc_zeroed(ctx, b * Q4_LOOP_HC_COUNT * 4)?,
-            u: DeviceBuf::alloc_zeroed(ctx, b * Q4_LOOP_HC_D * 4)?,
-            mid128: DeviceBuf::alloc_zeroed(ctx, b * Q4_LOOP_RANK * 4)?,
+            anchor: DeviceBuf::alloc_zeroed(ctx, b * Q4_LOOP_HC_D_SSOT * 4)?,
+            m_prev: DeviceBuf::alloc_zeroed(ctx, b * Q4_LOOP_HC_D_SSOT * 4)?,
+            cat: DeviceBuf::alloc_zeroed(ctx, b * Q4_LOOP_HC_D_SSOT * 2 * 4)?,
+            s_hat: DeviceBuf::alloc_zeroed(ctx, b * Q4_LOOP_HC_D_SSOT * 4)?,
+            rms_a: DeviceBuf::alloc_zeroed(ctx, b * Q4_LOOP_HC_COUNT_SSOT * 4)?,
+            u: DeviceBuf::alloc_zeroed(ctx, b * Q4_LOOP_HC_D_SSOT * 4)?,
+            mid128: DeviceBuf::alloc_zeroed(ctx, b * Q4_LOOP_RANK_SSOT * 4)?,
         })
     }
 }
@@ -431,9 +414,9 @@ fn read_f32_vec_8192(st: &MappedSafeTensors, name: &str) -> Result<Vec<f32>, Str
         .get(name)
         .ok_or_else(|| format!("Qwen4 loop adapter missing tensor '{name}'"))?;
     let n_elem: usize = tv.shape.iter().product();
-    if n_elem != Q4_LOOP_HC_D {
+    if !q4_loop_hc_dim_valid_1259_ir(n_elem as u64) {
         return Err(format!(
-            "tensor '{name}' has shape {:?} ({n_elem} elems), expected {Q4_LOOP_HC_D}",
+            "tensor '{name}' has shape {:?} ({n_elem} elems), expected {Q4_LOOP_HC_D_SSOT}",
             tv.shape
         ));
     }
@@ -487,16 +470,16 @@ fn upload_bf16_matrix_a_transposed(
     in_dim: usize,
 ) -> Result<DeviceBuf, String> {
     if let Some(tv) = st.get(name_t) {
-        if tv.dtype != "BF16" || tv.shape != [in_dim, Q4_LOOP_RANK] {
+        if tv.dtype != "BF16" || tv.shape != [in_dim, Q4_LOOP_RANK_SSOT] {
             return Err(format!(
                 "unexpected '{name_t}' dtype={} shape={:?}",
                 tv.dtype, tv.shape
             ));
         }
-        let mut dst = vec![0u16; Q4_LOOP_RANK * in_dim];
+        let mut dst = vec![0u16; Q4_LOOP_RANK_SSOT * in_dim];
         for i in 0..in_dim {
-            let row_off = i * Q4_LOOP_RANK * 2;
-            for r in 0..Q4_LOOP_RANK {
+            let row_off = i * Q4_LOOP_RANK_SSOT * 2;
+            for r in 0..Q4_LOOP_RANK_SSOT {
                 let u =
                     u16::from_le_bytes([tv.data[row_off + r * 2], tv.data[row_off + r * 2 + 1]]);
                 dst[r * in_dim + i] = u;
@@ -509,7 +492,7 @@ fn upload_bf16_matrix_a_transposed(
     let tv = st
         .get(name_plain)
         .ok_or_else(|| format!("missing '{name_t}' or '{name_plain}'"))?;
-    if tv.shape != [Q4_LOOP_RANK, in_dim] {
+    if tv.shape != [Q4_LOOP_RANK_SSOT, in_dim] {
         return Err(format!("unexpected '{name_plain}' shape={:?}", tv.shape));
     }
     match tv.dtype {
@@ -542,7 +525,7 @@ fn upload_bf16_matrix_b_t(
     let tv = st
         .get(name_t)
         .ok_or_else(|| format!("missing '{name_t}'"))?;
-    if tv.dtype != "BF16" || tv.shape != [Q4_LOOP_RANK, Q4_LOOP_HC_D] {
+    if tv.dtype != "BF16" || tv.shape != [Q4_LOOP_RANK_SSOT, Q4_LOOP_HC_D_SSOT] {
         return Err(format!(
             "unexpected '{name_t}' dtype={} shape={:?}",
             tv.dtype, tv.shape
@@ -582,7 +565,7 @@ impl Qwen4LoopAdapterGpu {
         let st = MappedSafeTensors::open(&st_path)
             .map_err(|e| format!("failed to mmap {}: {e}", st_path.display()))?;
 
-        let num_passes = json_txt
+        let num_passes_raw = json_txt
             .as_deref()
             .and_then(|t| parse_json_u32(t, "num_passes"))
             .unwrap_or_else(|| {
@@ -591,8 +574,8 @@ impl Qwen4LoopAdapterGpu {
                 } else {
                     2
                 }
-            })
-            .clamp(2, 3);
+            });
+        let num_passes = q4_loop_clamp_passes_1259_ir(num_passes_raw as u64) as u32;
         let delta_rms_match = json_txt
             .as_deref()
             .and_then(|t| parse_json_bool(t, "delta_rms_match"))
@@ -617,8 +600,8 @@ impl Qwen4LoopAdapterGpu {
             entry_b_t: upload_bf16_matrix_b_t(ctx, &st, "workspace_entry.entry_b_t")?,
         };
 
-        let mut mixers_vec = Vec::with_capacity(4);
-        for lid in Q4_LOOP_MIXER_LAYERS {
+        let mut mixers_vec = Vec::with_capacity(Q4_LOOP_HC_COUNT_SSOT);
+        for &lid in Q4_LOOP_MIXER_LAYERS.iter().take(Q4_LOOP_HC_COUNT_SSOT) {
             mixers_vec.push(Q4LoopMixerSharedGpu {
                 norm_w_eff: upload_norm_eff(ctx, &st, &format!("mixer.{lid}.norm.weight"))?,
                 mix_a: upload_bf16_matrix_a_transposed(
@@ -626,7 +609,7 @@ impl Qwen4LoopAdapterGpu {
                     &st,
                     &format!("mixer.{lid}.mix_a_t"),
                     &format!("mixer.{lid}.mix_a"),
-                    Q4_LOOP_HC_D,
+                    Q4_LOOP_HC_D_SSOT,
                 )?,
                 mix_b_t: upload_bf16_matrix_b_t(ctx, &st, &format!("mixer.{lid}.mix_b_t"))?,
             });
@@ -635,23 +618,16 @@ impl Qwen4LoopAdapterGpu {
             .try_into()
             .map_err(|_| "expected 4 QSA mixers".to_string())?;
 
-        let extra_cnt = (num_passes - 1) as usize;
+        let extra_cnt = q4_loop_extra_pass_count_1259_ir(num_passes as u64) as usize;
         let mut pass_gates = Vec::with_capacity(extra_cnt);
         let mut extra_passes = Vec::with_capacity(extra_cnt);
 
-        let kv_bytes = match kv_mode {
-            2 => max_ctx * 2 * 128,
-            1 => max_ctx * 2 * 256,
-            _ => max_ctx * 2 * 256 * 2,
-        };
-        let kv_scale_bytes = match kv_mode {
-            2 => max_ctx * 2 * 8 * 2,
-            1 => max_ctx * 2 * 2,
-            _ => 0,
-        };
+        let kv_mode_u64 = u64::try_from(kv_mode).unwrap_or(0);
+        let kv_bytes = q4_loop_kv_bytes_1259_ir(kv_mode_u64, max_ctx as u64) as usize;
+        let kv_scale_bytes = q4_loop_kv_scale_bytes_1259_ir(kv_mode_u64, max_ctx as u64) as usize;
         let max_idx_blocks = (max_ctx >> 2) + 16;
 
-        for p in 1..=extra_cnt {
+        for p in 1..=q4_loop_extra_pass_count_1259_ir(num_passes as u64) as usize {
             let entry_gs = if st
                 .get(&format!("pass.{p}.workspace_entry.gs_tanh"))
                 .is_some()
@@ -687,9 +663,9 @@ impl Qwen4LoopAdapterGpu {
                 upload_f32(ctx, &v)?
             };
 
-            let mut opd_vec = Vec::with_capacity(4);
-            let mut gam_vec = Vec::with_capacity(4);
-            for lid in Q4_LOOP_MIXER_LAYERS {
+            let mut opd_vec = Vec::with_capacity(Q4_LOOP_HC_COUNT_SSOT);
+            let mut gam_vec = Vec::with_capacity(Q4_LOOP_HC_COUNT_SSOT);
+            for &lid in Q4_LOOP_MIXER_LAYERS.iter().take(Q4_LOOP_HC_COUNT_SSOT) {
                 let opd = if delta_rms_match
                     && st
                         .get(&format!("pass.{p}.mixer.{lid}.one_plus_dkappa_tanh"))
@@ -741,19 +717,19 @@ impl Qwen4LoopAdapterGpu {
                 mixer_gamma: gam_vec.try_into().map_err(|_| "gamma len")?,
             });
 
-            let mut core_states = Vec::with_capacity(Q4_LOOP_CORE_LEN);
-            for core_i in 0..Q4_LOOP_CORE_LEN {
-                let l = Q4_LOOP_CORE_START + core_i;
-                if l % 4 == 3 {
+            let mut core_states = Vec::with_capacity(Q4_LOOP_CORE_LEN_SSOT);
+            for core_i in 0..Q4_LOOP_CORE_LEN_SSOT {
+                let l = Q4_LOOP_CORE_START_SSOT + core_i;
+                if q4_loop_is_qsa_layer_1259_ir(l as u64) {
                     core_states.push(Q4LoopCoreStateGpu::Qsa {
                         k_cache: DeviceBuf::alloc_zeroed(ctx, kv_bytes)?,
                         v_cache: DeviceBuf::alloc_zeroed(ctx, kv_bytes)?,
-                        k_scales: if kv_scale_bytes > 0 {
+                        k_scales: if q4_loop_kv_scale_active_1259_ir(kv_scale_bytes as u64) {
                             Some(DeviceBuf::alloc_zeroed(ctx, kv_scale_bytes)?)
                         } else {
                             None
                         },
-                        v_scales: if kv_scale_bytes > 0 {
+                        v_scales: if q4_loop_kv_scale_active_1259_ir(kv_scale_bytes as u64) {
                             Some(DeviceBuf::alloc_zeroed(ctx, kv_scale_bytes)?)
                         } else {
                             None
@@ -763,7 +739,7 @@ impl Qwen4LoopAdapterGpu {
                     });
                 } else {
                     core_states.push(Q4LoopCoreStateGpu::Gdn {
-                        conv_state: DeviceBuf::alloc_zeroed(ctx, 4 * 8192 * 4)?,
+                        conv_state: DeviceBuf::alloc_zeroed(ctx, 4 * Q4_LOOP_HC_D_SSOT * 4)?,
                         ssm_state: DeviceBuf::alloc_zeroed(ctx, 32 * 128 * 128 * 4)?,
                     });
                 }
@@ -803,7 +779,11 @@ impl Qwen4LoopAdapterGpu {
         ctx: &Arc<CudaContextHandle>,
         b: usize,
     ) -> Result<(), String> {
-        if self.prefill_scratch.as_ref().is_none_or(|sc| sc.cap_b < b) {
+        if self
+            .prefill_scratch
+            .as_ref()
+            .is_none_or(|sc| q4_loop_prefill_cap_needed_1259_ir(sc.cap_b as u64, b as u64))
+        {
             self.prefill_scratch = Some(Q4LoopBatchScratchGpu::alloc(ctx, b)?);
         }
         Ok(())
@@ -815,8 +795,12 @@ impl Qwen4LoopAdapterGpu {
         prev_pos: usize,
     ) -> Result<(), String> {
         let clear_blks = ((prev_pos >> 2) + 8) * 128 * 2;
-        for ep in &mut self.extra_passes {
-            for st in &mut ep.core_states {
+        for ep in self
+            .extra_passes
+            .iter_mut()
+            .take(q4_loop_extra_pass_count_1259_ir(self.num_passes as u64) as usize)
+        {
+            for st in ep.core_states.iter_mut().take(Q4_LOOP_CORE_LEN_SSOT) {
                 match st {
                     Q4LoopCoreStateGpu::Gdn {
                         conv_state,
@@ -841,7 +825,7 @@ impl Qwen4LoopAdapterGpu {
                             "zero loop qsa idx_raw_k_ring",
                         )?;
                         let cb = clear_blks.min(idx_block_k.byte_len);
-                        if cb > 0 {
+                        if q4_loop_clear_blocks_active_1259_ir(cb as u64) {
                             check_cu(
                                 (ctx.api.cuMemsetD8_v2)(idx_block_k.ptr, 0, cb),
                                 "zero loop qsa idx_block_k",

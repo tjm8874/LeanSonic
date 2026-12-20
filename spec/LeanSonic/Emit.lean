@@ -46,6 +46,7 @@ import LeanSonic.Proofs.Inkling2GpuSsot1208
 import LeanSonic.Proofs.MuseGlimmer
 import LeanSonic.Proofs.MuseGlimmerSsot1236
 import LeanSonic.Proofs.MuseGlimmerSsotV370
+import LeanSonic.Proofs.DmtpSuffixLoopSsot1259
 
 open LeanSonic
 open LeanSonic.Proofs
@@ -657,6 +658,66 @@ def emitRustSpec : String :=
     , "pub const MG_SOLO_ADAPTIVE_MIN_POS_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerSsotV370.mgSoloAdaptiveMinPos1260 ++ ";"
     , "pub const MG_SOLO_VERIFY_BUCKETS_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerSsotV370.mgSoloVerifyBuckets1260 ++ ";"
     , "pub const MG_BARE_HEADER_MAX_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerSsot1236.mgBareHeaderMaxBytes1261 ++ ";"
+    , ""
+    , "/// SSOT Qwen3.8/Qwen4 Looped Adapter, DMTP & SuffixDrafter constants (`#1259`)."
+    , "pub const Q38_LOOP_CORE_START_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38LoopCoreStart1259 ++ ";"
+    , "pub const Q38_LOOP_CORE_END_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38LoopCoreEnd1259 ++ ";"
+    , "pub const Q38_LOOP_CORE_LEN_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38LoopCoreLen1259 ++ ";"
+    , "pub const Q38_LOOP_CODA_START_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38LoopCodaStart1259 ++ ";"
+    , "pub const Q38_LOOP_CODA_END_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38LoopCodaEnd1259 ++ ";"
+    , "pub const Q38_LOOP_CODA_LEN_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38LoopCodaLen1259 ++ ";"
+    , "pub const Q38_LOOP_TOTAL_LAYERS_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38LoopTotalLayers1259 ++ ";"
+    , "pub const Q38_LOOP_HC_D_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38LoopHcD1259 ++ ";"
+    , "pub const Q38_LOOP_ENTRY_RANK_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38LoopEntryRank1259 ++ ";"
+    , "pub const Q38_LOOP_LORA_RANK_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38LoopLoraRank1259 ++ ";"
+    , "pub const Q38_LOOP_DEFAULT_SCALE_SSOT: f32 = " ++ LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38LoopDefaultScaleStr1259 ++ ";"
+    , "pub const Q4_LOOP_TOTAL_LAYERS_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q4LoopTotalLayers1259 ++ ";"
+    , "pub const Q4_LOOP_CORE_START_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q4LoopCoreStart1259 ++ ";"
+    , "pub const Q4_LOOP_CORE_END_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q4LoopCoreEnd1259 ++ ";"
+    , "pub const Q4_LOOP_CORE_LEN_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q4LoopCoreLen1259 ++ ";"
+    , "pub const Q4_LOOP_HC_COUNT_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q4LoopHcCount1259 ++ ";"
+    , "pub const Q4_LOOP_D_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q4LoopD1259 ++ ";"
+    , "pub const Q4_LOOP_HC_D_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q4LoopHcD1259 ++ ";"
+    , "pub const Q4_LOOP_RANK_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q4LoopRank1259 ++ ";"
+    , "pub const Q4_LOOP_PF_CHUNK_CAP_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q4LoopPfChunkCap1259 ++ ";"
+    , "pub const Q38_DMTP_BLOCK_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38DmtpBlock1259 ++ ";"
+    , "pub const Q38_DMTP_LAYERS_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38DmtpLayers1259 ++ ";"
+    , "pub const Q38_DMTP_TAPS_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38DmtpTaps1259 ++ ";"
+    , "pub const Q38_DMTP_D_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38DmtpD1259 ++ ";"
+    , "pub const Q38_DMTP_Q_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38DmtpQ1259 ++ ";"
+    , "pub const Q38_DMTP_KV_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38DmtpKv1259 ++ ";"
+    , "pub const Q38_DMTP_QKV_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38DmtpQkv1259 ++ ";"
+    , "pub const Q38_DMTP_FF_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38DmtpFf1259 ++ ";"
+    , "pub const Q38_DMTP_DYN_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38DmtpDyn1259 ++ ";"
+    , "pub const Q38_DMTP_RANK_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38DmtpRank1259 ++ ";"
+    , "pub const Q38_DMTP_VOCAB_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38DmtpVocab1259 ++ ";"
+    , "pub const Q38_DMTP_MASK_TOKEN_SSOT: i32 = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38DmtpMaskToken1259 ++ ";"
+    , "pub const Q38_DMTP_WINDOW_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38DmtpWindow1259 ++ ";"
+    , "pub const Q38_DMTP_RING_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38DmtpRing1259 ++ ";"
+    , "pub const Q38_DMTP_CHUNKS_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38DmtpChunks1259 ++ ";"
+    , "pub const Q38_DMTP_ROPE_THETA_SSOT: f64 = " ++ LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38DmtpRopeThetaStr1259 ++ ";"
+    , "pub const Q38_DMTP_MAX_DF_PROPOSALS_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38DmtpMaxDfProposals1259 ++ ";"
+    , "pub const Q38_DMTP_SK_CONV_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38DmtpSkConv1259 ++ ";"
+    , "pub const Q38_DMTP_SK_SEL_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38DmtpSkSel1259 ++ ";"
+    , "pub const Q38_DMTP_SK_QKV_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38DmtpSkQkv1259 ++ ";"
+    , "pub const Q38_DMTP_SK_GU_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38DmtpSkGu1259 ++ ";"
+    , "pub const Q38_DMTP_SK_WO_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38DmtpSkWo1259 ++ ";"
+    , "pub const Q38_DMTP_SK_DOWN_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38DmtpSkDown1259 ++ ";"
+    , "pub const Q38_DMTP_SK_FC_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38DmtpSkFc1259 ++ ";"
+    , "pub const Q38_DMTP_SK_COND_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38DmtpSkCond1259 ++ ";"
+    , "pub const Q38_DMTP_HEAD_BLOCKS_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38DmtpHeadBlocks1259 ++ ";"
+    , "pub const Q38_DMTP_MAX_COMMIT_GRAPH_ROWS_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38DmtpMaxCommitGraphRows1259 ++ ";"
+    , "pub const SUFFIX_MAX_DRAFT_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.suffixMaxDraft1259 ++ ";"
+    , "pub const SUFFIX_MAX_MATCH_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.suffixMaxMatch1259 ++ ";"
+    , "pub const SUFFIX_TIERS_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.suffixTiers1259 ++ ";"
+    , "pub const SUFFIX_CONF_BUCKETS_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.suffixConfBuckets1259 ++ ";"
+    , "pub const SUFFIX_ALPHA_SSOT: f64 = " ++ LeanSonic.Proofs.DmtpSuffixLoopSsot1259.suffixAlphaStr1259 ++ ";"
+    , "pub const SUFFIX_PROBE_BUDGET_SSOT: f64 = " ++ LeanSonic.Proofs.DmtpSuffixLoopSsot1259.suffixProbeBudgetStr1259 ++ ";"
+    , "pub const SUFFIX_PROBE_COOLDOWN_SSOT: u64 = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.suffixProbeCooldown1259 ++ ";"
+    , "pub const SUFFIX_DEFAULT_STREAK_THRESH_SSOT: u32 = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.suffixDefaultStreakThresh1259 ++ ";"
+    , "pub const SUFFIX_HIGH_M_MIN_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.suffixHighMMin1259 ++ ";"
+    , "pub const SUFFIX_HIGH_M_MAX_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.suffixHighMMax1259 ++ ";"
+    , "pub const SUFFIX_COLD_PROBE_MAX_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.suffixColdProbeMax1259 ++ ";"
     , ""
     , "/// SSOT CUDA 13.0 Driver API ABI, stack floor, DeviceArena & staging constants (`#1170`)."
     , "pub const CUDA_SUCCESS_SSOT: i32 = " ++ toString LeanSonic.Proofs.VramAdmission.CudaFfiSsot1170.cudaSuccessSsot1170 ++ ";"
@@ -1819,6 +1880,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.Inkling2GpuSsot1208.inkling2GpuSsot1208Fns ++
         LeanSonic.Proofs.MuseGlimmerSsot1236.museGlimmerSsot1236Fns ++
         LeanSonic.Proofs.MuseGlimmerSsotV370.museGlimmerSsotV370Fns ++
+        LeanSonic.Proofs.DmtpSuffixLoopSsot1259.dmtpSuffixLoopSsot1259Fns ++
         LeanSonic.Proofs.servingSpecTail1210Fns))
   IO.FS.writeFile perfLawsJsonPath LeanSonic.Core.PerfBound.emitPerfLawsSsotJson
   IO.println s!"[leansonic-gen] Verified proofs OK -> emitted {rsPath}, {cuhPath}, {cfgRsPath}, {cfgMdPath}, {featRsPath}, {skuRsPath}, {niRsPath}, {archMdPath}, {emitKernelPath}, {lowIrRsPath}, and {perfLawsJsonPath}"

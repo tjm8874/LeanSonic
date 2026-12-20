@@ -71,4 +71,5 @@ import LeanSonic.Proofs.Inkling2GpuSsot1208
 import LeanSonic.Proofs.MuseGlimmer
 import LeanSonic.Proofs.MuseGlimmerSsot1236
 import LeanSonic.Proofs.MuseGlimmerSsotV370
+import LeanSonic.Proofs.DmtpSuffixLoopSsot1259
 import LeanSonic.Export.PlanFfi
