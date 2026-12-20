@@ -7,8 +7,9 @@ use leansonic_core::generated_low_ir::{
     mg_df2_ctx_ring_len_v370_ir, mg_df2_max_draft_rows_v370_ir, mg_df2_tap_gather_rows_v370_ir,
     mg_df2_valid_slot_count_v370_ir, mg_df2_verify_y_blocks_v370_ir,
     mg_interleave_burst_steps_v370_ir, mg_is_long_prompt_v370_ir, mg_lt_pad16_v370_ir,
-    mg_should_defer_long_prompt_v370_ir, mg_use_b16_splitk2_v370_ir, mg_use_lt_forward_v370_ir,
-    mg_use_lt_gemv_v370_ir, mg_use_lt_swiglu_v370_ir,
+    mg_prefill_stop_after_last_kv_1262_ir, mg_should_defer_long_prompt_v370_ir,
+    mg_use_b16_splitk2_v370_ir, mg_use_lt_forward_v370_ir, mg_use_lt_gemv_v370_ir,
+    mg_use_lt_swiglu_v370_ir,
 };
 use leansonic_core::generated_spec::{
     CUDA_R_16BF_SSOT, MG_CUBLAS_RTLD_NOW_SSOT, MG_CUBLAS_TUNE_MAX_ALGOS_SSOT,
@@ -196,4 +197,35 @@ fn v370_interleaved_long_prompt_scheduler_guarantees() {
     assert_eq!(mg_interleave_burst_steps_v370_ir(false, true, true), 1);
     assert_eq!(mg_interleave_burst_steps_v370_ir(true, false, true), 1);
     assert_eq!(mg_interleave_burst_steps_v370_ir(true, true, false), 1);
+}
+
+#[test]
+fn issue_1262_prefill_stop_after_last_kv_safety_guards() {
+    // Only fires at exact Layer 51 when explicitly opted in by non-final single-slot prefill.
+    assert!(mg_prefill_stop_after_last_kv_1262_ir(
+        true, false, false, false, 51
+    ));
+    // Never fires on any earlier layer 0..51 (including all DFlash-2 tap layers 1,13,25,37,49) or out-of-range.
+    for l in 0u64..=60 {
+        let stop = mg_prefill_stop_after_last_kv_1262_ir(true, false, false, false, l);
+        assert_eq!(stop, l == 51, "unexpected early stop at layer {l}");
+    }
+    for tap in [1u64, 13, 25, 37, 49] {
+        assert!(!mg_prefill_stop_after_last_kv_1262_ir(
+            true, false, false, false, tap
+        ));
+    }
+    // Never inferred from `!run_lm_head` alone (solo verify / batched verify / final chunk / BasinKV).
+    assert!(!mg_prefill_stop_after_last_kv_1262_ir(
+        false, false, false, false, 51
+    ));
+    assert!(!mg_prefill_stop_after_last_kv_1262_ir(
+        true, true, false, false, 51
+    ));
+    assert!(!mg_prefill_stop_after_last_kv_1262_ir(
+        true, false, true, false, 51
+    ));
+    assert!(!mg_prefill_stop_after_last_kv_1262_ir(
+        true, false, false, true, 51
+    ));
 }

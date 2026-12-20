@@ -286,6 +286,25 @@ def irMgInterleaveBurstStepsV370Fn : FnDecl :=
         (.lit mgInterleaveHeaderBurstV370)
         (.lit 1)) }
 
+/-- Non-final prefill early stop after final layer (`layer == 51`) KV write (`#1262`).
+    Never inferred from `!run_lm_head` alone: requires explicit `prefill_kv_only`,
+    single-slot non-BasinKV forward, `!run_lm_head`, and exact final layer (`51`). -/
+def irMgPrefillStopAfterLastKv1262Fn : FnDecl :=
+  { name := "mg_prefill_stop_after_last_kv_1262_ir"
+    doc := "SSOT #1262: true iff non-final single-slot prefill may break right after Layer-51 KV write (strictly after all DFlash-2 tap layers 1,13,25,37,49)."
+    params :=
+      [ ("prefill_kv_only", .bool)
+      , ("run_lm_head", .bool)
+      , ("batched_slots", .bool)
+      , ("use_basin_stage", .bool)
+      , ("layer", .u64) ]
+    body := .retBool
+      (.and (.var "prefill_kv_only")
+        (.and (.not (.var "run_lm_head"))
+          (.and (.not (.var "batched_slots"))
+            (.and (.not (.var "use_basin_stage"))
+              (.eq (.var "layer") (.lit (mgNumLayers - 1))))))) }
+
 def museGlimmerSsotV370Fns : List FnDecl :=
   [ irMgDf2AdaptiveVerifyKV370Fn
   , irMgDf2VerifyYBlocksV370Fn
@@ -305,7 +324,8 @@ def museGlimmerSsotV370Fns : List FnDecl :=
   , irMgCublasTuneItersV370Fn
   , irMgIsLongPromptV370Fn
   , irMgShouldDeferLongPromptV370Fn
-  , irMgInterleaveBurstStepsV370Fn ]
+  , irMgInterleaveBurstStepsV370Fn
+  , irMgPrefillStopAfterLastKv1262Fn ]
 
 -- ============================================================================
 -- 4. Universal LowRustIR Bounds, Safety & Non-Overflow Proofs
@@ -508,5 +528,34 @@ theorem ir_mg_interleave_burst_bounds_v370 (env : Env) :
   by_cases h : (env.boolVal "admitted_long" && (env.boolVal "has_pending" && env.boolVal "needs_header_flush")) = true
   · simp [h]
   · simp [h]
+
+theorem ir_mg_prefill_stop_only_at_final_global_layer_1262 (env : Env)
+    (hOn : evalBool env (match irMgPrefillStopAfterLastKv1262Fn.body with
+      | .retBool e => e | .retU64 _ => .lit false) = true) :
+    env.u64Val "layer" = 51 ∧
+    env.u64Val "layer" + 1 = mgNumLayers ∧
+    env.u64Val "layer" % 4 = 3 ∧
+    env.boolVal "prefill_kv_only" = true ∧
+    env.boolVal "run_lm_head" = false ∧
+    env.boolVal "batched_slots" = false ∧
+    env.boolVal "use_basin_stage" = false := by
+  simp [irMgPrefillStopAfterLastKv1262Fn, evalBool, evalU64, mgNumLayers, u64MaxNat] at hOn
+  rcases hOn with ⟨hKv, hNoLm, hNoBat, hNoBas, hL⟩
+  simp [mgNumLayers, hKv, hNoLm, hNoBat, hNoBas, hL]
+
+theorem ir_mg_prefill_stop_never_without_explicit_opt_in_1262 (env : Env)
+    (hNoOpt : env.boolVal "prefill_kv_only" = false ∨
+              env.boolVal "run_lm_head" = true ∨
+              env.boolVal "batched_slots" = true ∨
+              env.boolVal "use_basin_stage" = true) :
+    evalBool env (match irMgPrefillStopAfterLastKv1262Fn.body with
+      | .retBool e => e | .retU64 _ => .lit false) = false := by
+  simp only [irMgPrefillStopAfterLastKv1262Fn, evalBool, evalU64, mgNumLayers, u64MaxNat]
+  rcases hNoOpt with h | h | h | h <;> simp [h]
+
+theorem ir_mg_prefill_stop_strictly_after_all_df2_taps_1262 :
+    ∀ t ∈ [1, 13, 25, 37, 49], t < mgNumLayers - 1 := by
+  unfold mgNumLayers
+  decide
 
 end LeanSonic.Proofs.MuseGlimmerSsotV370
