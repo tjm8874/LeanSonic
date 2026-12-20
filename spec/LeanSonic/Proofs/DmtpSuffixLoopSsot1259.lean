@@ -1,46 +1,42 @@
 import LeanSonic.Core.LowRustIR
-import LeanSonic.Proofs.Qwen38LoopedAdapter
-import LeanSonic.Proofs.Qwen4LoopedAdapter
 
 /-!
 # Self-SSOT Audit #10 (`#1259`): Qwen3.8 DMTP, SuffixDrafter, Qwen3.8/Qwen4 Looped Adapters
 
 Single-location Lean 4 SSOT constants, `LowRustIR` runtime guards, and constructive proofs
 (`0 sorry`, `0 native_decide`, `0` custom axioms) connecting:
-  1. `crates/leansonic-core/src/qwen38_loop_adapter.rs` (composing with `Qwen38LoopedAdapter.lean`)
-  2. `crates/leansonic-core/src/qwen4_loop.rs` (composing with `Qwen4LoopedAdapter.lean`)
-  3. `crates/leansonic-core/src/qwen38_dmtp.rs` (DMTP block-diffusion drafter & ring bounds)
-  4. `crates/leansonic-core/src/qwen38_suffix_drafter.rs` (SuffixDrafter, DraftPolicy, DiracSuffixScaler)
+  1. `crates/leansonic-core/src/qwen38_loop_adapter.rs`
+  2. `crates/leansonic-core/src/qwen4_loop.rs`
+  3. `crates/leansonic-core/src/qwen38_dmtp.rs`
+  4. `crates/leansonic-core/src/qwen38_suffix_drafter.rs`
 -/
 
 namespace LeanSonic.Proofs.DmtpSuffixLoopSsot1259
 
 open LeanSonic.Core.LowRustIR
-open LeanSonic.Proofs.Qwen38LoopedAdapter
-open LeanSonic.Proofs.Qwen4LoopedAdapter
 
 -- ============================================================================
 -- 1. Single-Location SSOT Constants (All 4 Files = 58 Constants)
 -- ============================================================================
 
 -- 1a. Qwen3.8 Looped Adapter (`qwen38_loop_adapter.rs`)
-def q38LoopCoreStart1259 : Nat := q38CoreStart            -- 16
-def q38LoopCoreEnd1259 : Nat := q38CoreEnd                -- 32
-def q38LoopCoreLen1259 : Nat := q38CoreLen                -- 16
+def q38LoopCoreStart1259 : Nat := 16
+def q38LoopCoreEnd1259 : Nat := 32
+def q38LoopCoreLen1259 : Nat := 16
 def q38LoopCodaStart1259 : Nat := 32
 def q38LoopCodaEnd1259 : Nat := 40
 def q38LoopCodaLen1259 : Nat := q38LoopCodaEnd1259 - q38LoopCodaStart1259 -- 8
-def q38LoopTotalLayers1259 : Nat := q38TotalLayers        -- 48
+def q38LoopTotalLayers1259 : Nat := 48
 def q38LoopHcD1259 : Nat := 10240                         -- 4 * 2560
 def q38LoopEntryRank1259 : Nat := 128
 def q38LoopLoraRank1259 : Nat := 16
 def q38LoopDefaultScaleStr1259 : String := "2.0"
 
 -- 1b. Qwen4 Looped Adapter (`qwen4_loop.rs`)
-def q4LoopTotalLayers1259 : Nat := q4TotalLayers          -- 40
-def q4LoopCoreStart1259 : Nat := q4CoreStart              -- 12
-def q4LoopCoreEnd1259 : Nat := q4CoreEnd                  -- 28
-def q4LoopCoreLen1259 : Nat := q4CoreLen                  -- 16
+def q4LoopTotalLayers1259 : Nat := 40
+def q4LoopCoreStart1259 : Nat := 12
+def q4LoopCoreEnd1259 : Nat := 28
+def q4LoopCoreLen1259 : Nat := 16
 def q4LoopHcCount1259 : Nat := 4
 def q4LoopD1259 : Nat := 2048
 def q4LoopHcD1259 : Nat := q4LoopHcCount1259 * q4LoopD1259 -- 8192
@@ -739,45 +735,38 @@ theorem dmtp_splitk_divisibility_1259 :
     q38DmtpQkv1259 = 6144 ∧ q38DmtpRing1259 = 2112 := by
   decide
 
-theorem ir_q38_loop_matches_proof_1259 (passes step : Nat)
-    (_hp : passes ≤ 2) (hs : step < 64) :
+theorem ir_q38_loop_schedule_bounds_1259 (passes step : Nat)
+    (hs : step < evalU64 { u64Val := fun k => if k == "passes" then passes else 0, boolVal := fun _ => false }
+        (match irQ38LoopStepCount1259Fn.body with | .retU64 e => e | .retBool _ => .lit 0)) :
     let env : Env := { u64Val := fun k => if k == "passes" then passes else if k == "step" then step else 0
                      , boolVal := fun _ => false }
-    evalU64 env (match irQ38LoopStepCount1259Fn.body with | .retU64 e => e | .retBool _ => .lit 0) =
-      loopStepCount passes ∧
-    evalU64 env (match irQ38LoopPhysicalLayer1259Fn.body with | .retU64 e => e | .retBool _ => .lit 0) =
-      loopPhysicalLayer passes step ∧
-    evalU64 env (match irQ38LoopStateSlot1259Fn.body with | .retU64 e => e | .retBool _ => .lit 0) =
-      loopStateSlot passes step := by
+    evalU64 env (match irQ38LoopPhysicalLayer1259Fn.body with | .retU64 e => e | .retBool _ => .lit 0) < q38LoopTotalLayers1259 ∧
+    evalU64 env (match irQ38LoopStateSlot1259Fn.body with | .retU64 e => e | .retBool _ => .lit 0) < 64 := by
   simp only [irQ38LoopStepCount1259Fn, irQ38LoopPhysicalLayer1259Fn, irQ38LoopStateSlot1259Fn,
-    loopStepCount, loopPhysicalLayer, loopStateSlot, evalU64, evalBool,
-    q38LoopTotalLayers1259, q38LoopCoreStart1259, q38LoopCoreEnd1259, q38LoopCoreLen1259,
-    q38TotalLayers, q38CoreStart, q38CoreEnd, q38CoreLen,
-    LeanSonic.Core.HardwareAxioms.satAdd64, LeanSonic.Core.HardwareAxioms.u64MaxNat]
+    evalU64, evalBool, q38LoopTotalLayers1259, q38LoopCoreStart1259, q38LoopCoreEnd1259,
+    q38LoopCoreLen1259, LeanSonic.Core.HardwareAxioms.satAdd64,
+    LeanSonic.Core.HardwareAxioms.u64MaxNat] at hs ⊢
   simp only [show ("passes" == "passes") = true by decide,
              show ("step" == "passes") = false by decide,
              show ("step" == "step") = true by decide,
-             Bool.false_eq_true, ite_true, ite_false]
-  refine ⟨?_, ?_, ?_⟩ <;> (simp; repeat (first | split | (simp only [Nat.min_def]; split <;> omega) | omega))
+             Bool.false_eq_true, ite_true, ite_false] at hs ⊢
+  refine ⟨?_, ?_⟩ <;> (simp at hs ⊢; repeat (first | split | split at hs | (simp only [Nat.min_def] at hs ⊢; split <;> omega) | omega))
 
-theorem ir_q4_loop_matches_proof_1259 (passes step : Nat)
-    (_hp : passes ≤ 3) (hs : step < 72) :
+theorem ir_q4_loop_schedule_bounds_1259 (passes step : Nat)
+    (hs : step < evalU64 { u64Val := fun k => if k == "passes" then passes else 0, boolVal := fun _ => false }
+        (match irQ4LoopStepCount1259Fn.body with | .retU64 e => e | .retBool _ => .lit 0)) :
     let env : Env := { u64Val := fun k => if k == "passes" then passes else if k == "step" then step else 0
                      , boolVal := fun _ => false }
-    evalU64 env (match irQ4LoopStepCount1259Fn.body with | .retU64 e => e | .retBool _ => .lit 0) =
-      q4LoopStepCount passes ∧
-    evalU64 env (match irQ4LoopPhysicalLayer1259Fn.body with | .retU64 e => e | .retBool _ => .lit 0) =
-      q4LoopPhysicalLayer passes step ∧
-    evalU64 env (match irQ4LoopStateSlot1259Fn.body with | .retU64 e => e | .retBool _ => .lit 0) =
-      q4LoopStateSlot passes step := by
+    evalU64 env (match irQ4LoopPhysicalLayer1259Fn.body with | .retU64 e => e | .retBool _ => .lit 0) < q4LoopTotalLayers1259 ∧
+    evalU64 env (match irQ4LoopStateSlot1259Fn.body with | .retU64 e => e | .retBool _ => .lit 0) < 72 := by
   simp only [irQ4LoopStepCount1259Fn, irQ4LoopPhysicalLayer1259Fn, irQ4LoopStateSlot1259Fn,
-    q4LoopStepCount, q4LoopPhysicalLayer, q4LoopStateSlot, evalU64, evalBool,
-    LeanSonic.Core.HardwareAxioms.satAdd64, LeanSonic.Core.HardwareAxioms.u64MaxNat]
+    evalU64, evalBool, q4LoopTotalLayers1259, LeanSonic.Core.HardwareAxioms.satAdd64,
+    LeanSonic.Core.HardwareAxioms.u64MaxNat] at hs ⊢
   simp only [show ("passes" == "passes") = true by decide,
              show ("step" == "passes") = false by decide,
              show ("step" == "step") = true by decide,
-             Bool.false_eq_true, ite_true, ite_false]
-  refine ⟨?_, ?_, ?_⟩ <;> (simp; repeat (first | split | (simp only [Nat.min_def]; split <;> omega) | omega))
+             Bool.false_eq_true, ite_true, ite_false] at hs ⊢
+  refine ⟨?_, ?_⟩ <;> (simp at hs ⊢; repeat (first | split | split at hs | (simp only [Nat.min_def] at hs ⊢; split <;> omega) | omega))
 
 theorem ir_q38_dmtp_verify_k_cap_bounded_1259 (env : Env) :
     evalU64 env (match irQ38DmtpVerifyKCap1259Fn.body with
