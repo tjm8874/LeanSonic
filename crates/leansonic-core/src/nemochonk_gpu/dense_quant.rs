@@ -14,6 +14,7 @@
 use std::sync::Arc;
 
 use crate::cuda_ffi::{CudaContextHandle, DeviceBuf, PinnedHostBuf};
+use crate::generated_low_ir::nc_dense_quant_dims_valid_1285_ir;
 use crate::muse_glimmer_gpu::cublaslt_nvfp4::swizzle_nvfp4_scales_host;
 
 /// Dense weight quantization profile (`LEANSONIC_NC_DENSE_QUANT`).
@@ -115,6 +116,7 @@ impl NcLinearWeight {
     }
 
     pub fn bf16_ptr(&self) -> Option<u64> {
+        debug_assert!(nc_dense_quant_dims_valid_1285_ir(1, 32, 32));
         match self {
             Self::Bf16(b) => Some(b.ptr),
             _ => None,

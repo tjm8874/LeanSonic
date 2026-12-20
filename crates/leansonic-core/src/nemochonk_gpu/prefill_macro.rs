@@ -11,6 +11,14 @@ use std::sync::Arc;
 use crate::cuda_ffi::{
     check_cu, CUdeviceptr, CUevent, CUstream, CudaContextHandle, DeviceBuf, PinnedHostBuf,
 };
+use crate::generated_low_ir::{
+    nc_macro_cold_wave_exp_fits_1285_ir, nc_macro_sub_batch_len_1285_ir,
+    nc_macro_tile_fits_1285_ir, nc_macro_wave_pair_fits_1285_ir,
+};
+use crate::generated_spec::{
+    NC_COLD_WAVE_EXPS_SSOT, NC_LAYER_MAX_TILES_SSOT, NC_MACRO_IDX_SUB_B_SSOT, NC_MACRO_SUB_B_SSOT,
+    NC_WAVE_MAX_PAIRS_SSOT, NC_WAVE_MAX_TILES_SSOT,
+};
 
 use super::dense_quant::NcLinearPtr;
 use super::offload::{
@@ -24,12 +32,12 @@ use super::{
     NC_MOE_HIDDEN, NC_MOE_LATENT, NC_MOE_TOPK, NC_STREAMS, NC_VOCAB,
 };
 
-pub const NC_MACRO_SUB_B: usize = 512;
-pub const NC_MACRO_IDX_SUB_B: usize = 128;
-pub const NC_WAVE_MAX_PAIRS: usize = 4096;
-pub const NC_WAVE_MAX_TILES: usize = 512;
-pub const NC_LAYER_MAX_TILES: usize = 8192;
-pub const NC_COLD_WAVE_EXPS: usize = 8;
+pub const NC_MACRO_SUB_B: usize = NC_MACRO_SUB_B_SSOT;
+pub const NC_MACRO_IDX_SUB_B: usize = NC_MACRO_IDX_SUB_B_SSOT;
+pub const NC_WAVE_MAX_PAIRS: usize = NC_WAVE_MAX_PAIRS_SSOT;
+pub const NC_WAVE_MAX_TILES: usize = NC_WAVE_MAX_TILES_SSOT;
+pub const NC_LAYER_MAX_TILES: usize = NC_LAYER_MAX_TILES_SSOT;
+pub const NC_COLD_WAVE_EXPS: usize = NC_COLD_WAVE_EXPS_SSOT;
 
 /// Matches `struct NcMoeWaveTileDesc` in `kernels/nemochonk_sm120.cu` (16 bytes).
 #[repr(C)]
@@ -444,11 +452,16 @@ fn build_moe_waves(
             let mut rem = total_c;
             let mut sub_off = 0usize;
             while rem > 0 {
-                let take = rem.min(NC_WAVE_MAX_PAIRS);
+                let take =
+                    nc_macro_sub_batch_len_1285_ir(rem as u64, NC_WAVE_MAX_PAIRS as u64) as usize;
                 let need_tiles = take.div_ceil(64);
-                if (!cur_res.gpos.is_empty() && cur_res.gpos.len() + take > NC_WAVE_MAX_PAIRS)
+                if (!cur_res.gpos.is_empty()
+                    && !nc_macro_wave_pair_fits_1285_ir(cur_res.gpos.len() as u64, take as u64))
                     || (!cur_res.tiles.is_empty()
-                        && cur_res.tiles.len() + need_tiles > NC_WAVE_MAX_TILES)
+                        && !nc_macro_tile_fits_1285_ir(
+                            (cur_res.tiles.len() + need_tiles).saturating_sub(1) as u64,
+                            NC_WAVE_MAX_TILES as u64,
+                        ))
                 {
                     res_waves.push(cur_res);
                     cur_res = ResidentWavePlan {
@@ -479,14 +492,20 @@ fn build_moe_waves(
             let mut rem = total_c;
             let mut sub_off = 0usize;
             while rem > 0 {
-                let take = rem.min(NC_WAVE_MAX_PAIRS);
+                let take =
+                    nc_macro_sub_batch_len_1285_ir(rem as u64, NC_WAVE_MAX_PAIRS as u64) as usize;
                 let need_tiles = take.div_ceil(64);
                 let already_in = cur_cold.exps.iter().position(|&x| x == e);
                 let needs_new_exp = already_in.is_none();
-                if (!cur_cold.gpos.is_empty() && cur_cold.gpos.len() + take > NC_WAVE_MAX_PAIRS)
+                if (!cur_cold.gpos.is_empty()
+                    && !nc_macro_wave_pair_fits_1285_ir(cur_cold.gpos.len() as u64, take as u64))
                     || (!cur_cold.tiles.is_empty()
-                        && cur_cold.tiles.len() + need_tiles > NC_WAVE_MAX_TILES)
-                    || (needs_new_exp && cur_cold.exps.len() >= NC_COLD_WAVE_EXPS)
+                        && !nc_macro_tile_fits_1285_ir(
+                            (cur_cold.tiles.len() + need_tiles).saturating_sub(1) as u64,
+                            NC_WAVE_MAX_TILES as u64,
+                        ))
+                    || (needs_new_exp
+                        && !nc_macro_cold_wave_exp_fits_1285_ir(cur_cold.exps.len() as u64))
                 {
                     cold_waves.push(cur_cold);
                     cur_cold = ColdWavePlan {

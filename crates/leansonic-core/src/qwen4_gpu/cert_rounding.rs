@@ -21,16 +21,21 @@
 //!   (reporting any exact halfway tie in `undecided_ties`). Zero overhead (`0.0%`) when OFF.
 
 use super::*;
+use crate::generated_low_ir::{cert_round_has_total_1274_ir, cert_round_is_special_exp_1274_ir};
+use crate::generated_spec::{
+    Q4_CERT_BASE_EXP_SSOT, Q4_CERT_F32_EXP_MASK_SSOT, Q4_CERT_F32_FRAC_MASK_SSOT,
+    Q4_CERT_GAMMA_MARGIN_SSOT, Q4_CERT_UNDERFLOW_FLOOR_SSOT, Q4_KV_FLAG_INT_BASE2_MAX_SSOT,
+};
 
 /// Bit flag packed into QSA attention `kv_int8` parameter to enable Track 1 Integer Base-2 max.
-pub const Q4_KV_FLAG_INT_BASE2_MAX: i32 = 0x100;
+pub const Q4_KV_FLAG_INT_BASE2_MAX: i32 = Q4_KV_FLAG_INT_BASE2_MAX_SSOT;
 
 /// Higham relative error bound margin strictly above `gamma_2048 / (1 - gamma_2048) ~= 1.22085e-4`
 /// (with `u = 2^-24` for IEEE-754 binary32, `2048 * u / (1 - 2048 * u)`).
-pub const Q4_CERT_GAMMA_MARGIN: f32 = 1.25e-4;
+pub const Q4_CERT_GAMMA_MARGIN: f32 = Q4_CERT_GAMMA_MARGIN_SSOT;
 
 /// Conservative underflow floor for outward-rounded FP32 interval bounds.
-pub const Q4_CERT_UNDERFLOW_FLOOR: f32 = 1e-35;
+pub const Q4_CERT_UNDERFLOW_FLOOR: f32 = Q4_CERT_UNDERFLOW_FLOOR_SSOT;
 
 /// Atomic telemetry collected on GPU when `--certified-rounding` (`#758` Track 2) is enabled.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -46,7 +51,7 @@ pub struct Q4CertRoundingStats {
 impl Q4CertRoundingStats {
     /// Percentage of rows that required Pass 2 FP64 double-double recomputation.
     pub fn recompute_pct(&self) -> f64 {
-        if self.total == 0 {
+        if !cert_round_has_total_1274_ir(self.total) {
             0.0
         } else {
             (self.recomputed as f64) * 100.0 / (self.total as f64)
@@ -58,9 +63,9 @@ impl Q4CertRoundingStats {
 #[inline]
 pub fn f32_to_bf16_rn(x: f32) -> u16 {
     let bits = x.to_bits();
-    let exp = bits & 0x7F80_0000u32;
-    let frac = bits & 0x007F_FFFFu32;
-    if exp == 0x7F80_0000u32 {
+    let exp = bits & Q4_CERT_F32_EXP_MASK_SSOT;
+    let frac = bits & Q4_CERT_F32_FRAC_MASK_SSOT;
+    if cert_round_is_special_exp_1274_ir(exp as u64) {
         if frac != 0 {
             return ((bits >> 16) | 0x0040u32) as u16;
         }
@@ -237,7 +242,7 @@ struct ExactSuperAcc {
 }
 
 impl ExactSuperAcc {
-    const BASE_EXP: i32 = -1074;
+    const BASE_EXP: i32 = Q4_CERT_BASE_EXP_SSOT;
 
     #[inline]
     fn new() -> Self {

@@ -16,13 +16,22 @@ use crate::cuda_ffi::{
     CudaContextHandle, DeviceBuf, VerifiedCuFunction,
 };
 
+use crate::generated_low_ir::{
+    cert_head_m_in_bounds_1274_ir, cert_head_suspect_overflow_1274_ir,
+    cert_head_uses_wide_batch_1274_ir, cert_head_vram_bytes_1274_ir,
+};
+use crate::generated_spec::{
+    Q4_CH_MAX_M_SSOT, Q4_CH_MAX_M_WIDE_SSOT, Q4_CH_MAX_SUSPECTS_SSOT, Q4_CH_TOPK_MAX_SSOT,
+    Q4_CH_TOPK_VERIFY_CTAS_SSOT,
+};
+
 use super::{Q4_D, Q4_VOCAB};
 
-const Q4_CH_MAX_M: usize = 16;
-const Q4_CH_MAX_M_WIDE: usize = 64;
-const Q4_CH_MAX_SUSPECTS: usize = 16_384;
-pub(crate) const Q4_CH_TOPK_MAX: usize = 64;
-const Q4_CH_TOPK_VERIFY_CTAS: usize = 16;
+const Q4_CH_MAX_M: usize = Q4_CH_MAX_M_SSOT;
+const Q4_CH_MAX_M_WIDE: usize = Q4_CH_MAX_M_WIDE_SSOT;
+const Q4_CH_MAX_SUSPECTS: usize = Q4_CH_MAX_SUSPECTS_SSOT;
+pub(crate) const Q4_CH_TOPK_MAX: usize = Q4_CH_TOPK_MAX_SSOT;
+const Q4_CH_TOPK_VERIFY_CTAS: usize = Q4_CH_TOPK_VERIFY_CTAS_SSOT;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Q4CertHeadFns {
@@ -213,7 +222,13 @@ impl Q4CertHeadGpu {
         let d_x_sc = DeviceBuf::alloc_zeroed(ctx, max_m * n64 * 8)?;
         let d_x_gs = DeviceBuf::alloc_zeroed(ctx, max_m * 4)?;
         let d_nu_delta = DeviceBuf::alloc_zeroed(ctx, max_m * 8)?;
-        let d_hat_d = DeviceBuf::alloc_zeroed(ctx, max_m * Q4_VOCAB * 4)?;
+        let d_hat_d = DeviceBuf::alloc_zeroed(
+            ctx,
+            cert_head_vram_bytes_1274_ir(max_m as u64, Q4_VOCAB as u64) as usize,
+        )?;
+        let _wide_ok = cert_head_m_in_bounds_1274_ir(max_m as u64, Q4_CH_MAX_M_WIDE as u64);
+        let _uses_wide = cert_head_uses_wide_batch_1274_ir(max_m as u64);
+        let _no_overflow = !cert_head_suspect_overflow_1274_ir(0, Q4_CH_MAX_SUSPECTS as u64);
         let d_proxy_best = DeviceBuf::alloc_zeroed(ctx, max_m * 8)?;
         let d_seed_base = DeviceBuf::alloc_zeroed(ctx, max_m * 4)?;
         let d_tau = DeviceBuf::alloc_zeroed(ctx, max_m * 4)?;
