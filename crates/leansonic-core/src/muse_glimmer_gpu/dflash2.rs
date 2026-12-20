@@ -26,7 +26,7 @@ use crate::generated_spec::{
 };
 use crate::safetensors::ShardedSafeTensors;
 
-use super::{Nvfp4WeightGpu, MG_D, MG_INTER, MG_VOCAB};
+use super::{GpuOrMappedBuf, Nvfp4WeightGpu, MG_D, MG_INTER, MG_VOCAB};
 
 const CUDA_DF2_SRC: &str = include_str!("../../../../kernels/muse_glimmer_dflash2_sm120.cu");
 
@@ -85,6 +85,7 @@ impl Df2LayerWeightsGpu {
         st: &ShardedSafeTensors,
         l: usize,
         make_swiz: bool,
+        unified_swiz: bool,
     ) -> Result<Self, String> {
         let p = format!("layers.{l}");
         let load_bf16 = |name: &str| -> Result<DeviceBuf, String> {
@@ -108,43 +109,66 @@ impl Df2LayerWeightsGpu {
                 &format!("{p}.self_attn.q_proj"),
                 make_swiz,
             )?,
+            // `k_proj` / `v_proj` (`M = 1024`) never dispatch to cuBLASLt; skip unused `scale_swiz` (-12.5 MiB).
             k_proj: Nvfp4WeightGpu::load_with_swiz(
                 ctx,
                 st,
                 &format!("{p}.self_attn.k_proj"),
-                make_swiz,
+                false,
             )?,
             v_proj: Nvfp4WeightGpu::load_with_swiz(
                 ctx,
                 st,
                 &format!("{p}.self_attn.v_proj"),
-                make_swiz,
+                false,
             )?,
-            o_proj: Nvfp4WeightGpu::load_with_swiz(
+            o_proj: Nvfp4WeightGpu::load_with_swiz_unified(
                 ctx,
                 st,
                 &format!("{p}.self_attn.o_proj"),
                 make_swiz,
+                unified_swiz,
             )?,
-            mlp_gate: Nvfp4WeightGpu::load_with_swiz(
+            mlp_gate: Nvfp4WeightGpu::load_with_swiz_unified(
                 ctx,
                 st,
                 &format!("{p}.mlp.gate_proj"),
                 make_swiz,
+                unified_swiz,
             )?,
-            mlp_up: Nvfp4WeightGpu::load_with_swiz(
+            mlp_up: Nvfp4WeightGpu::load_with_swiz_unified(
                 ctx,
                 st,
                 &format!("{p}.mlp.up_proj"),
                 make_swiz,
+                unified_swiz,
             )?,
-            mlp_down: Nvfp4WeightGpu::load_with_swiz(
+            mlp_down: Nvfp4WeightGpu::load_with_swiz_unified(
                 ctx,
                 st,
                 &format!("{p}.mlp.down_proj"),
                 make_swiz,
+                unified_swiz,
             )?,
         })
+    }
+
+    fn vram_bytes(&self) -> usize {
+        self.input_ln.byte_len
+            + self.post_attn_ln.byte_len
+            + self.attn_conv_base.byte_len
+            + self.attn_conv_proj.byte_len
+            + self.mlp_conv_base.byte_len
+            + self.mlp_conv_proj.byte_len
+            + self.q_norm.byte_len
+            + self.k_norm.byte_len
+            + self.q_proj.vram_bytes()
+            + self.k_proj.vram_bytes()
+            + self.v_proj.vram_bytes()
+            + self.o_proj.vram_bytes()
+            + self.mlp_gate.vram_bytes()
+            + self.mlp_up.vram_bytes()
+            + self.mlp_down.vram_bytes()
     }
 }
 
@@ -226,9 +250,9 @@ pub(super) struct MuseGlimmerDflash2Gpu {
     fc: Nvfp4WeightGpu,
     hidden_norm: DeviceBuf,
     norm: DeviceBuf,
-    hidden_proj: DeviceBuf,   // BF16 [256, 6656]
-    pred_codebook: DeviceBuf, // BF16 [202048, 256]
-    succ_codebook: DeviceBuf, // BF16 [202048, 256]
+    hidden_proj: DeviceBuf,        // BF16 [256, 6656]
+    pred_codebook: GpuOrMappedBuf, // BF16 [202048, 256] (VRAM or Host-Mapped #1293, -98.7 MiB)
+    succ_codebook: GpuOrMappedBuf, // BF16 [202048, 256] (VRAM or Host-Mapped #1293, -98.7 MiB)
     layers: Vec<Df2LayerWeightsGpu>,
     // 5-layer SWA KV cache [5, 2112, 8, 128] BF16
     kv_k: Vec<DeviceBuf>,
@@ -287,6 +311,8 @@ impl MuseGlimmerDflash2Gpu {
         chunk_cap: usize,
         max_slots: usize,
         make_swiz: bool,
+        unified_swiz: bool,
+        host_mapped_codebooks: bool,
     ) -> Result<Self, String> {
         let t0 = Instant::now();
         let fns = Df2KernelFns::compile(ctx)?;
@@ -298,16 +324,34 @@ impl MuseGlimmerDflash2Gpu {
                 .ok_or_else(|| format!("missing assistant tensor {name}"))?;
             DeviceBuf::from_host_bytes(ctx, tv.data)
         };
-        let fc = Nvfp4WeightGpu::load_with_swiz(ctx, &st, "fc", make_swiz)?;
+        let load_bf16_auto = |name: &str, mapped: bool| -> Result<GpuOrMappedBuf, String> {
+            let tv = st
+                .get(name)
+                .ok_or_else(|| format!("missing assistant tensor {name}"))?;
+            GpuOrMappedBuf::from_host_bytes_auto(ctx, tv.data, mapped)
+        };
+        let fc = Nvfp4WeightGpu::load_with_swiz_unified(ctx, &st, "fc", make_swiz, unified_swiz)?;
         let hidden_norm = load_bf16("hidden_norm.weight")?;
         let norm = load_bf16("norm.weight")?;
         let hidden_proj = load_bf16("candidate_selector.hidden_projection.weight")?;
-        let pred_codebook = load_bf16("candidate_selector.predecessor_codebook")?;
-        let succ_codebook = load_bf16("candidate_selector.successor_codebook")?;
+        let pred_codebook = load_bf16_auto(
+            "candidate_selector.predecessor_codebook",
+            host_mapped_codebooks,
+        )?;
+        let succ_codebook = load_bf16_auto(
+            "candidate_selector.successor_codebook",
+            host_mapped_codebooks,
+        )?;
 
         let mut layers = Vec::with_capacity(DF2_LAYERS);
         for l in 0..DF2_LAYERS {
-            layers.push(Df2LayerWeightsGpu::load(ctx, &st, l, make_swiz)?);
+            layers.push(Df2LayerWeightsGpu::load(
+                ctx,
+                &st,
+                l,
+                make_swiz,
+                unified_swiz,
+            )?);
         }
 
         let n_slots = mg_batch_max_slots_1236_ir(max_slots as u64) as usize;
@@ -393,9 +437,19 @@ impl MuseGlimmerDflash2Gpu {
             core::slice::from_raw_parts(vc_arr.as_ptr().cast(), 40)
         })?;
 
+        let df2_weight_vram = fc.vram_bytes()
+            + hidden_norm.byte_len
+            + norm.byte_len
+            + hidden_proj.byte_len
+            + pred_codebook.vram_bytes()
+            + succ_codebook.vram_bytes()
+            + layers.iter().map(|lw| lw.vram_bytes()).sum::<usize>();
         eprintln!(
-            "[muse-glimmer-df2] loaded 5L DFlash-2 assistant in {:.2}s (block=16, targets={:?})",
+            "[muse-glimmer-df2] loaded 5L DFlash-2 assistant in {:.2}s (block=16, weights_vram={:.2} GiB, unified_swiz={}, mapped_codebooks={}, targets={:?})",
             t0.elapsed().as_secs_f64(),
+            df2_weight_vram as f64 / (1024.0 * 1024.0 * 1024.0),
+            unified_swiz,
+            host_mapped_codebooks,
             DF2_TARGET_LAYERS
         );
 
