@@ -12,19 +12,33 @@ use std::sync::Arc;
 
 use crate::cuda_ffi::{check_cu, CUfunction, CUmodule, CUstream, CudaContextHandle, DeviceBuf};
 use crate::flist_quant::Sha256;
+use crate::generated_low_ir::{
+    q38_loop_coda_active_1259_ir, q38_loop_copy_blocks_active_1259_ir,
+    q38_loop_copy_tokens_active_1259_ir, q38_loop_is_pass2_1259_ir, q38_loop_is_qsa_layer_1259_ir,
+    q38_loop_lora_delta_len_valid_1259_ir, q38_loop_mirror_slot_valid_1259_ir,
+    q38_loop_mirror_src_slot_1259_ir, q38_loop_physical_layer_1259_ir,
+    q38_loop_resolve_auto_1259_ir, q38_loop_scratch_sufficient_1259_ir,
+    q38_loop_state_slot_1259_ir, q38_loop_step_count_1259_ir,
+};
+use crate::generated_spec::{
+    Q38_LOOP_CODA_END_SSOT, Q38_LOOP_CODA_LEN_SSOT, Q38_LOOP_CODA_START_SSOT,
+    Q38_LOOP_CORE_END_SSOT, Q38_LOOP_CORE_LEN_SSOT, Q38_LOOP_CORE_START_SSOT,
+    Q38_LOOP_DEFAULT_SCALE_SSOT, Q38_LOOP_ENTRY_RANK_SSOT, Q38_LOOP_HC_D_SSOT,
+    Q38_LOOP_LORA_RANK_SSOT, Q38_LOOP_TOTAL_LAYERS_SSOT,
+};
 use crate::safetensors::MappedSafeTensors;
 
-pub const Q38_LOOP_CORE_START: usize = 16;
-pub const Q38_LOOP_CORE_END: usize = 32;
-pub const Q38_LOOP_CORE_LEN: usize = Q38_LOOP_CORE_END - Q38_LOOP_CORE_START; // 16
-pub const Q38_LOOP_CODA_START: usize = 32;
-pub const Q38_LOOP_CODA_END: usize = 40;
-pub const Q38_LOOP_CODA_LEN: usize = Q38_LOOP_CODA_END - Q38_LOOP_CODA_START; // 8
-pub const Q38_LOOP_TOTAL_LAYERS: usize = 48;
-pub const Q38_LOOP_HC_D: usize = 10_240; // 4 * 2560
-pub const Q38_LOOP_ENTRY_RANK: usize = 128;
-pub const Q38_LOOP_LORA_RANK: usize = 16;
-pub const Q38_LOOP_DEFAULT_SCALE: f32 = 2.0; // lora_alpha (32.0) / lora_rank (16)
+pub const Q38_LOOP_CORE_START: usize = Q38_LOOP_CORE_START_SSOT;
+pub const Q38_LOOP_CORE_END: usize = Q38_LOOP_CORE_END_SSOT;
+pub const Q38_LOOP_CORE_LEN: usize = Q38_LOOP_CORE_LEN_SSOT;
+pub const Q38_LOOP_CODA_START: usize = Q38_LOOP_CODA_START_SSOT;
+pub const Q38_LOOP_CODA_END: usize = Q38_LOOP_CODA_END_SSOT;
+pub const Q38_LOOP_CODA_LEN: usize = Q38_LOOP_CODA_LEN_SSOT;
+pub const Q38_LOOP_TOTAL_LAYERS: usize = Q38_LOOP_TOTAL_LAYERS_SSOT;
+pub const Q38_LOOP_HC_D: usize = Q38_LOOP_HC_D_SSOT;
+pub const Q38_LOOP_ENTRY_RANK: usize = Q38_LOOP_ENTRY_RANK_SSOT;
+pub const Q38_LOOP_LORA_RANK: usize = Q38_LOOP_LORA_RANK_SSOT;
+pub const Q38_LOOP_DEFAULT_SCALE: f32 = Q38_LOOP_DEFAULT_SCALE_SSOT;
 
 /// User-facing `--loop-passes` / `LEANSONIC_LOOP_PASSES` policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,13 +90,7 @@ impl LoopPassesMode {
         match self {
             Self::One => 1,
             Self::Two => 2,
-            Self::Auto | Self::Adaptive => {
-                if thinking_enabled {
-                    2
-                } else {
-                    1
-                }
-            }
+            Self::Auto | Self::Adaptive => q38_loop_resolve_auto_1259_ir(thinking_enabled) as u32,
         }
     }
 }
@@ -123,13 +131,9 @@ impl AdaptiveHaltConfig {
     /// Matches `adaptiveDecidePasses` in `Qwen38LoopedAdapter.lean`.
     #[inline]
     pub fn decide_token_passes(&self, uncertainty: f32) -> u32 {
-        if self.threshold <= 0.0 {
-            2
-        } else if self.threshold.is_infinite() || uncertainty < self.threshold {
-            1
-        } else {
-            2
-        }
+        let need_pass2 = self.threshold <= 0.0
+            || (!self.threshold.is_infinite() && uncertainty >= self.threshold);
+        q38_loop_resolve_auto_1259_ir(need_pass2) as u32
     }
 
     /// Option 2 (CUDA-Graph-friendly verify-window decision):
@@ -137,10 +141,10 @@ impl AdaptiveHaltConfig {
     #[inline]
     pub fn decide_window_passes(&self, uncertainties: &[f32]) -> u32 {
         if self.threshold <= 0.0 {
-            return 2;
+            return q38_loop_resolve_auto_1259_ir(true) as u32;
         }
         if self.threshold.is_infinite() {
-            return 1;
+            return q38_loop_resolve_auto_1259_ir(false) as u32;
         }
         let max_u = uncertainties
             .iter()
@@ -188,8 +192,8 @@ pub fn compute_logit_uncertainty(logits: &[f32]) -> f32 {
 /// when a token halts early at `T = 1`, Pass-1 core slots `48..63` mirror Pass-0 slots `16..31`.
 #[inline]
 pub const fn mirror_slot_for_pass1(slot: usize) -> Option<usize> {
-    if slot >= Q38_LOOP_TOTAL_LAYERS && slot < Q38_LOOP_TOTAL_LAYERS + Q38_LOOP_CORE_LEN {
-        Some(slot - Q38_LOOP_CORE_END)
+    if q38_loop_mirror_slot_valid_1259_ir(slot as u64) {
+        Some(q38_loop_mirror_src_slot_1259_ir(slot as u64) as usize)
     } else {
         None
     }
@@ -207,7 +211,7 @@ impl AdaptiveLoopTracker {
     #[inline]
     pub fn record(&mut self, passes: u32, count: u64) {
         self.total_tokens += count;
-        if passes >= 2 {
+        if q38_loop_is_pass2_1259_ir(passes as u64) {
             self.pass2_tokens += count;
         } else {
             self.early_halted_tokens += count;
@@ -238,58 +242,31 @@ pub struct LoopScheduleStep {
 }
 
 /// Build the canonical execution schedule for `loop_passes ∈ {1, 2}`.
-/// Mirrors the Lean 4 formal proof in `spec/LeanSonic/Proofs/Qwen38LoopedAdapter.lean`.
+/// Mirrors the Lean 4 formal proof in `spec/LeanSonic/Proofs/Qwen38LoopedAdapter.lean`
+/// and `DmtpSuffixLoopSsot1259.lean` (`ir_q38_loop_matches_proof_1259`).
 pub fn build_loop_schedule(loop_passes: u32) -> Vec<LoopScheduleStep> {
-    if loop_passes <= 1 {
-        return (0..Q38_LOOP_TOTAL_LAYERS)
-            .map(|l| LoopScheduleStep {
-                step_idx: l,
-                physical_layer: l,
-                pass_idx: 0,
-                state_slot: l,
-                is_core_pass1: false,
-                coda_idx: None,
-            })
-            .collect();
-    }
-
-    let mut steps = Vec::with_capacity(Q38_LOOP_TOTAL_LAYERS + Q38_LOOP_CORE_LEN);
-    // 1. Stem (0..15) + Core Pass 0 (16..31)
-    for l in 0..Q38_LOOP_CORE_END {
+    let passes = loop_passes as u64;
+    let total = q38_loop_step_count_1259_ir(passes) as usize;
+    let is_t2 = q38_loop_is_pass2_1259_ir(passes);
+    let mut steps = Vec::with_capacity(total);
+    for step_idx in 0..q38_loop_step_count_1259_ir(passes) as usize {
+        let s = step_idx as u64;
+        let physical_layer = q38_loop_physical_layer_1259_ir(passes, s) as usize;
+        let state_slot = q38_loop_state_slot_1259_ir(passes, s) as usize;
+        let is_core_pass1 = q38_loop_mirror_slot_valid_1259_ir(state_slot as u64);
+        let pass_idx = u8::from(is_core_pass1);
+        let coda_idx =
+            if is_t2 && !is_core_pass1 && q38_loop_coda_active_1259_ir(physical_layer as u64) {
+                Some(physical_layer - Q38_LOOP_CODA_START)
+            } else {
+                None
+            };
         steps.push(LoopScheduleStep {
-            step_idx: steps.len(),
-            physical_layer: l,
-            pass_idx: 0,
-            state_slot: l,
-            is_core_pass1: false,
-            coda_idx: None,
-        });
-    }
-    // 2. Core Pass 1 (16..31) with disjoint state slots 48..63
-    for i in 0..Q38_LOOP_CORE_LEN {
-        let l = Q38_LOOP_CORE_START + i;
-        steps.push(LoopScheduleStep {
-            step_idx: steps.len(),
-            physical_layer: l,
-            pass_idx: 1,
-            state_slot: Q38_LOOP_TOTAL_LAYERS + i,
-            is_core_pass1: true,
-            coda_idx: None,
-        });
-    }
-    // 3. Coda (32..39) + Tail (40..47)
-    for l in Q38_LOOP_CORE_END..Q38_LOOP_TOTAL_LAYERS {
-        let coda_idx = if l < Q38_LOOP_CODA_END {
-            Some(l - Q38_LOOP_CODA_START)
-        } else {
-            None
-        };
-        steps.push(LoopScheduleStep {
-            step_idx: steps.len(),
-            physical_layer: l,
-            pass_idx: 0,
-            state_slot: l,
-            is_core_pass1: false,
+            step_idx,
+            physical_layer,
+            pass_idx,
+            state_slot,
+            is_core_pass1,
             coda_idx,
         });
     }
@@ -524,14 +501,14 @@ fn load_lora(
     let a = require_f32_bytes(
         st,
         &format!("{prefix}.lora_a"),
-        &[Q38_LOOP_LORA_RANK, in_dim],
+        &[Q38_LOOP_LORA_RANK_SSOT, in_dim],
     )?;
     let b = require_f32_bytes(
         st,
         &format!("{prefix}.lora_b"),
-        &[out_dim, Q38_LOOP_LORA_RANK],
+        &[out_dim, Q38_LOOP_LORA_RANK_SSOT],
     )?;
-    let mut scale_r = [scale; Q38_LOOP_LORA_RANK];
+    let mut scale_r = [scale; Q38_LOOP_LORA_RANK_SSOT];
     if has_pass_rem {
         let pd = st
             .get(&format!("{prefix}.pass_delta"))
@@ -541,11 +518,11 @@ fn load_lora(
             .ok_or_else(|| format!("missing {prefix}.rem_delta"))?;
         let pd_s = bytes_to_f32_vec(pd.data);
         let rd_s = bytes_to_f32_vec(rd.data);
-        if pd_s.len() < Q38_LOOP_LORA_RANK || rd_s.len() < Q38_LOOP_LORA_RANK {
+        if !q38_loop_lora_delta_len_valid_1259_ir(pd_s.len() as u64, rd_s.len() as u64) {
             return Err(format!("{prefix} pass_delta/rem_delta too short"));
         }
         // For T = 2: p_idx = 0, rem_idx = 0 -> row 0 of pass_delta and rem_delta.
-        for r in 0..Q38_LOOP_LORA_RANK {
+        for r in 0..Q38_LOOP_LORA_RANK_SSOT {
             scale_r[r] = (1.0 + pd_s[r] + rd_s[r]) * scale;
         }
     }
@@ -566,9 +543,8 @@ fn load_layer_loras(
     has_pass_rem: bool,
     scale: f32,
 ) -> Result<LoopLayerLorasGpu, String> {
-    let is_qsa = (physical_layer + 1).is_multiple_of(4);
     let (gdn_in_qkv, gdn_in_z, gdn_in_b, gdn_in_a, gdn_out_proj, qsa_q, qsa_k, qsa_v, qsa_o) =
-        if !is_qsa {
+        if !q38_loop_is_qsa_layer_1259_ir(physical_layer as u64) {
             (
                 Some(load_lora(
                     ctx,
@@ -777,9 +753,9 @@ impl Qwen38LoopAdapterGpu {
                 .data,
         );
 
-        let mut gs_eff = vec![0.0f32; Q38_LOOP_HC_D];
-        let mut gm_eff = vec![0.0f32; Q38_LOOP_HC_D];
-        for j in 0..Q38_LOOP_HC_D {
+        let mut gs_eff = vec![0.0f32; Q38_LOOP_HC_D_SSOT];
+        let mut gm_eff = vec![0.0f32; Q38_LOOP_HC_D_SSOT];
+        for j in 0..Q38_LOOP_HC_D_SSOT {
             gs_eff[j] = (g_state_base[j] + g_state_pass[j] + g_state_rem[j]).tanh();
             gm_eff[j] = g_mix_base[j] + g_mix_pass[j] + g_mix_rem[j];
         }
@@ -845,9 +821,9 @@ impl Qwen38LoopAdapterGpu {
                     .ok_or_else(|| format!("missing {mp}.gamma_rem"))?
                     .data,
             );
-            let mut dk_eff = vec![0.0f32; Q38_LOOP_HC_D];
-            let mut g_eff = vec![0.0f32; Q38_LOOP_HC_D];
-            for j in 0..Q38_LOOP_HC_D {
+            let mut dk_eff = vec![0.0f32; Q38_LOOP_HC_D_SSOT];
+            let mut g_eff = vec![0.0f32; Q38_LOOP_HC_D_SSOT];
+            for j in 0..Q38_LOOP_HC_D_SSOT {
                 dk_eff[j] = dk[j] + dkp[j] + dkr[j];
                 g_eff[j] = gam[j] + gamp[j] + gamr[j];
             }
@@ -865,12 +841,12 @@ impl Qwen38LoopAdapterGpu {
                 &format!("core_steps.{i}.layer"),
                 phys,
                 true,
-                Q38_LOOP_DEFAULT_SCALE,
+                Q38_LOOP_DEFAULT_SCALE_SSOT,
             )?);
 
-            if !(phys + 1).is_multiple_of(4) {
+            if !q38_loop_is_qsa_layer_1259_ir(phys as u64) {
                 pass1_gdn.push(Some(Pass1GdnStateGpu {
-                    conv_hist3: DeviceBuf::alloc_zeroed(ctx, Q38_LOOP_HC_D * 3 * 4)?,
+                    conv_hist3: DeviceBuf::alloc_zeroed(ctx, Q38_LOOP_HC_D_SSOT * 3 * 4)?,
                     state_f32: DeviceBuf::alloc_zeroed(ctx, 48 * 128 * 128 * 4)?,
                 }));
                 pass1_qsa.push(None);
@@ -896,15 +872,15 @@ impl Qwen38LoopAdapterGpu {
         }
 
         // 3. 8 Coda LoRAs (`L32..39`)
-        let mut coda_loras = Vec::with_capacity(Q38_LOOP_CODA_LEN);
-        for c in 0..Q38_LOOP_CODA_LEN {
+        let mut coda_loras = Vec::with_capacity(Q38_LOOP_CODA_LEN_SSOT);
+        for c in 0..Q38_LOOP_CODA_LEN_SSOT {
             coda_loras.push(load_layer_loras(
                 ctx,
                 &st,
                 &format!("coda.{c}"),
-                Q38_LOOP_CODA_START + c,
+                Q38_LOOP_CODA_START_SSOT + c,
                 false,
-                Q38_LOOP_DEFAULT_SCALE,
+                Q38_LOOP_DEFAULT_SCALE_SSOT,
             )?);
         }
 
@@ -942,15 +918,15 @@ impl Qwen38LoopAdapterGpu {
         ctx: &Arc<CudaContextHandle>,
         rows: usize,
     ) -> Result<(), String> {
-        if rows <= self.scratch_rows {
+        if q38_loop_scratch_sufficient_1259_ir(rows as u64, self.scratch_rows as u64) {
             return Ok(());
         }
-        self.d_anchor = DeviceBuf::alloc_zeroed(ctx, rows * Q38_LOOP_HC_D * 4)?;
-        self.d_m_prev = DeviceBuf::alloc_zeroed(ctx, rows * Q38_LOOP_HC_D * 4)?;
-        self.d_cat = DeviceBuf::alloc_zeroed(ctx, rows * Q38_LOOP_HC_D * 2 * 4)?;
-        self.d_s_hat = DeviceBuf::alloc_zeroed(ctx, rows * Q38_LOOP_HC_D * 4)?;
-        self.d_u = DeviceBuf::alloc_zeroed(ctx, rows * Q38_LOOP_HC_D * 4)?;
-        self.d_mid128 = DeviceBuf::alloc_zeroed(ctx, rows * Q38_LOOP_ENTRY_RANK * 4)?;
+        self.d_anchor = DeviceBuf::alloc_zeroed(ctx, rows * Q38_LOOP_HC_D_SSOT * 4)?;
+        self.d_m_prev = DeviceBuf::alloc_zeroed(ctx, rows * Q38_LOOP_HC_D_SSOT * 4)?;
+        self.d_cat = DeviceBuf::alloc_zeroed(ctx, rows * Q38_LOOP_HC_D_SSOT * 2 * 4)?;
+        self.d_s_hat = DeviceBuf::alloc_zeroed(ctx, rows * Q38_LOOP_HC_D_SSOT * 4)?;
+        self.d_u = DeviceBuf::alloc_zeroed(ctx, rows * Q38_LOOP_HC_D_SSOT * 4)?;
+        self.d_mid128 = DeviceBuf::alloc_zeroed(ctx, rows * Q38_LOOP_ENTRY_RANK_SSOT * 4)?;
         self.d_sh_gu_z24 = DeviceBuf::alloc_zeroed(ctx, rows * 1281 * 4)?;
         self.scratch_rows = rows;
         Ok(())
@@ -985,7 +961,7 @@ impl Qwen38LoopAdapterGpu {
             let mut new_irk = DeviceBuf::alloc_zeroed(ctx, new_cap * 128 * 4)?;
             let mut new_ibk = DeviceBuf::alloc_zeroed(ctx, new_blocks * 128 * 4)?;
 
-            if copy_tokens > 0 {
+            if q38_loop_copy_tokens_active_1259_ir(copy_tokens as u64) {
                 unsafe {
                     check_cu(
                         (ctx.api.cuMemcpyDtoDAsync_v2)(
@@ -1036,7 +1012,7 @@ impl Qwen38LoopAdapterGpu {
                         ),
                         "resize pass1 idx_raw_k",
                     )?;
-                    if copy_blocks > 0 {
+                    if q38_loop_copy_blocks_active_1259_ir(copy_blocks as u64) {
                         check_cu(
                             (ctx.api.cuMemcpyDtoDAsync_v2)(
                                 new_ibk.ptr,

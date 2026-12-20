@@ -40,55 +40,65 @@ use crate::cuda_ffi::{
     DeviceArenaPlan, DeviceArenaPool, DeviceBuf, PinnedHostBuf, PlanarQ8Gpu,
     DEVICE_ARENA_DEFAULT_ALIGN,
 };
-use crate::qwen38_gpu::{Qwen38GpuEngine, Q38_D, Q38_MAX_VERIFY_BATCH, Q38_VOCAB};
+use crate::generated_low_ir::{
+    q38_dmtp_can_run_budget_1259_ir, q38_dmtp_chain_budget_ok_1259_ir,
+    q38_dmtp_clamp_max_k_1259_ir, q38_dmtp_fast_alpha_1259_ir, q38_dmtp_fast_rate_alpha_1259_ir,
+    q38_dmtp_has_rollback_1259_ir, q38_dmtp_has_rows_1259_ir, q38_dmtp_is_solo_width_1259_ir,
+    q38_dmtp_more_rows_1259_ir, q38_dmtp_multi_accept_1259_ir, q38_dmtp_reached_limit_1259_ir,
+    q38_dmtp_rewind_clamp_1259_ir, q38_dmtp_ring_eff_lo_1259_ir, q38_dmtp_should_probe_1259_ir,
+    q38_dmtp_single_accept_1259_ir, q38_dmtp_tail_first_1259_ir, q38_dmtp_tail_tap_cap_1259_ir,
+    q38_dmtp_token_in_vocab_1259_ir, q38_dmtp_use_commit_graph_1259_ir,
+    q38_dmtp_valid_verify_width_1259_ir, q38_dmtp_verify_k_cap_1259_ir,
+};
+use crate::generated_spec::{
+    Q38_DMTP_BLOCK_SSOT, Q38_DMTP_CHUNKS_SSOT, Q38_DMTP_DYN_SSOT, Q38_DMTP_D_SSOT,
+    Q38_DMTP_FF_SSOT, Q38_DMTP_HEAD_BLOCKS_SSOT, Q38_DMTP_KV_SSOT, Q38_DMTP_LAYERS_SSOT,
+    Q38_DMTP_MASK_TOKEN_SSOT, Q38_DMTP_MAX_COMMIT_GRAPH_ROWS_SSOT, Q38_DMTP_MAX_DF_PROPOSALS_SSOT,
+    Q38_DMTP_QKV_SSOT, Q38_DMTP_Q_SSOT, Q38_DMTP_RANK_SSOT, Q38_DMTP_RING_SSOT,
+    Q38_DMTP_ROPE_THETA_SSOT, Q38_DMTP_SK_COND_SSOT, Q38_DMTP_SK_CONV_SSOT, Q38_DMTP_SK_DOWN_SSOT,
+    Q38_DMTP_SK_FC_SSOT, Q38_DMTP_SK_GU_SSOT, Q38_DMTP_SK_QKV_SSOT, Q38_DMTP_SK_SEL_SSOT,
+    Q38_DMTP_SK_WO_SSOT, Q38_DMTP_TAPS_SSOT, Q38_DMTP_VOCAB_SSOT, Q38_DMTP_WINDOW_SSOT,
+};
+use crate::qwen38_gpu::{Qwen38GpuEngine, Q38_MAX_VERIFY_BATCH};
 use crate::qwen38_mtp::{Q4Ref, Qwen38MtpDrafter, SpecStats};
 use crate::qwen38_suffix_drafter::{SuffixDrafter, MAX_SUFFIX_DRAFT};
 use crate::safetensors::ShardedSafeTensors;
 
-pub const Q38_DMTP_BLOCK: usize = 8;
-pub const Q38_DMTP_LAYERS: usize = 5;
-pub const Q38_DMTP_TAPS: usize = 5;
+pub const Q38_DMTP_BLOCK: usize = Q38_DMTP_BLOCK_SSOT;
+pub const Q38_DMTP_LAYERS: usize = Q38_DMTP_LAYERS_SSOT;
+pub const Q38_DMTP_TAPS: usize = Q38_DMTP_TAPS_SSOT;
 pub const Q38_DMTP_TAP_LAYERS: [usize; Q38_DMTP_TAPS] = [5, 15, 25, 35, 45];
-pub const Q38_DMTP_D: usize = Q38_D; // 2560
-pub const Q38_DMTP_Q: usize = 4096; // 32 Q heads x 128
-pub const Q38_DMTP_KV: usize = 1024; // 8 KV heads x 128 (GQA 4:1)
-pub const Q38_DMTP_QKV: usize = Q38_DMTP_Q + 2 * Q38_DMTP_KV; // 6144
-pub const Q38_DMTP_FF: usize = 7680;
-pub const Q38_DMTP_DYN: usize = 640; // 4 * (2560 / 16)
-pub const Q38_DMTP_RANK: usize = 256;
-pub const Q38_DMTP_VOCAB: usize = Q38_VOCAB; // 248320
-pub const Q38_DMTP_MASK_TOKEN: i32 = 248_077;
-pub const Q38_DMTP_WINDOW: usize = 2048;
-pub const Q38_DMTP_RING: usize = Q38_DMTP_WINDOW + 64; // 2112
-pub const Q38_DMTP_CHUNKS: usize = 32;
-pub const Q38_DMTP_ROPE_THETA: f64 = 10_000.0;
-pub const Q38_DMTP_MAX_DF_PROPOSALS: usize = Q38_DMTP_BLOCK - 1; // 7 (T2..T8)
+pub const Q38_DMTP_D: usize = Q38_DMTP_D_SSOT;
+pub const Q38_DMTP_Q: usize = Q38_DMTP_Q_SSOT;
+pub const Q38_DMTP_KV: usize = Q38_DMTP_KV_SSOT;
+pub const Q38_DMTP_QKV: usize = Q38_DMTP_QKV_SSOT;
+pub const Q38_DMTP_FF: usize = Q38_DMTP_FF_SSOT;
+pub const Q38_DMTP_DYN: usize = Q38_DMTP_DYN_SSOT;
+pub const Q38_DMTP_RANK: usize = Q38_DMTP_RANK_SSOT;
+pub const Q38_DMTP_VOCAB: usize = Q38_DMTP_VOCAB_SSOT;
+pub const Q38_DMTP_MASK_TOKEN: i32 = Q38_DMTP_MASK_TOKEN_SSOT;
+pub const Q38_DMTP_WINDOW: usize = Q38_DMTP_WINDOW_SSOT;
+pub const Q38_DMTP_RING: usize = Q38_DMTP_RING_SSOT;
+pub const Q38_DMTP_CHUNKS: usize = Q38_DMTP_CHUNKS_SSOT;
+pub const Q38_DMTP_ROPE_THETA: f64 = Q38_DMTP_ROPE_THETA_SSOT;
+pub const Q38_DMTP_MAX_DF_PROPOSALS: usize = Q38_DMTP_MAX_DF_PROPOSALS_SSOT;
 
-// Split-K factors (exact divisors of `K / 64`, with `slice16 = K / 16 / sk <= 64`, `% 4 == 0`):
-const SK_CONV: usize = 10; // 2560 / 16 / 10 = 16
-const SK_SEL: usize = 10; // 2560 / 16 / 10 = 16
-const SK_QKV: usize = 4; // 2560 / 16 / 4 = 40
-const SK_GU: usize = 4; // 2560 / 16 / 4 = 40
-const SK_WO: usize = 4; // 4096 / 16 / 4 = 64
-const SK_DOWN: usize = 8; // 7680 / 16 / 8 = 60
-const SK_FC: usize = 20; // 12800 / 16 / 20 = 40
-const SK_COND: usize = 8; // 5120 / 16 / 8 = 40
-const HEAD_BLOCKS: usize = 880;
-const MAX_COMMIT_GRAPH_ROWS: usize = 9; // commit rows 1..=9 (anchor + up to 8 proposals)
+// Split-K factors (exact divisors verified by `dmtp_splitk_divisibility_1259`):
+const SK_CONV: usize = Q38_DMTP_SK_CONV_SSOT;
+const SK_SEL: usize = Q38_DMTP_SK_SEL_SSOT;
+const SK_QKV: usize = Q38_DMTP_SK_QKV_SSOT;
+const SK_GU: usize = Q38_DMTP_SK_GU_SSOT;
+const SK_WO: usize = Q38_DMTP_SK_WO_SSOT;
+const SK_DOWN: usize = Q38_DMTP_SK_DOWN_SSOT;
+const SK_FC: usize = Q38_DMTP_SK_FC_SSOT;
+const SK_COND: usize = Q38_DMTP_SK_COND_SSOT;
+const HEAD_BLOCKS: usize = Q38_DMTP_HEAD_BLOCKS_SSOT;
+const MAX_COMMIT_GRAPH_ROWS: usize = Q38_DMTP_MAX_COMMIT_GRAPH_ROWS_SSOT;
 
 /// Computes the tail-2048 tap capture buffer capacity (`[16, 2048]` rows, `<= 100 MiB`; `#901`).
 #[inline]
 pub const fn dmtp_tail_tap_cap(prefill_width: usize) -> usize {
-    let capped = if prefill_width < Q38_DMTP_WINDOW {
-        prefill_width
-    } else {
-        Q38_DMTP_WINDOW
-    };
-    if capped < Q38_MAX_VERIFY_BATCH {
-        Q38_MAX_VERIFY_BATCH
-    } else {
-        capped
-    }
+    q38_dmtp_tail_tap_cap_1259_ir(prefill_width as u64) as usize
 }
 
 /// Computes `(first, skip, take)` for intersecting chunk `[chunk_start, chunk_end)` with the
@@ -99,13 +109,8 @@ pub const fn dmtp_tail_tap_window(
     chunk_end: usize,
     total_end: usize,
 ) -> (usize, usize, usize) {
-    let keep_from = total_end.saturating_sub(Q38_DMTP_WINDOW);
-    let lo = if chunk_start > keep_from {
-        chunk_start
-    } else {
-        keep_from
-    };
-    let first = if chunk_end < lo { chunk_end } else { lo };
+    let first = q38_dmtp_tail_first_1259_ir(chunk_start as u64, chunk_end as u64, total_end as u64)
+        as usize;
     (first, first - chunk_start, chunk_end - first)
 }
 
@@ -118,7 +123,7 @@ macro_rules! kargs {
 /// Active sliding-window ring slice `[eff_lo, ctx_end)` (matches Lean 4 ring bounds).
 #[inline]
 pub fn dmtp_ring_active_window(lo: usize, ctx_end: usize) -> (usize, usize) {
-    let eff_lo = lo.max(ctx_end.saturating_sub(Q38_DMTP_WINDOW));
+    let eff_lo = q38_dmtp_ring_eff_lo_1259_ir(lo as u64, ctx_end as u64) as usize;
     (eff_lo, ctx_end)
 }
 
@@ -204,14 +209,14 @@ impl DmtpAdaptivePolicy {
         // DMTP draft `~1.35ms`, MTP step `~1.2ms`). Rapidly adapts from actual observations.
         let mut verify_ms_ema = [0.0f64; Q38_MAX_VERIFY_BATCH + 1];
         for (b, slot) in verify_ms_ema.iter_mut().enumerate() {
-            *slot = if b <= 1 {
+            *slot = if q38_dmtp_is_solo_width_1259_ir(b as u64) {
                 6.5
             } else {
                 5.5 + 2.15 * (b as f64 - 1.0)
             };
         }
         Self {
-            max_k_df: max_k_df.clamp(1, Q38_DMTP_MAX_DF_PROPOSALS),
+            max_k_df: q38_dmtp_clamp_max_k_1259_ir(max_k_df as u64) as usize,
             fixed_k_df: fixed_k_df.map(|k| k.min(Q38_DMTP_MAX_DF_PROPOSALS)),
             pos_hit_ema: [0.70, 0.55, 0.50, 0.45, 0.40, 0.35, 0.30, 0.25],
             verify_ms_ema,
@@ -245,7 +250,7 @@ impl DmtpAdaptivePolicy {
         };
         let mut prod = p0;
         let mut exp_toks = 1.0 + prod; // anchor + T1
-        for d in 1..=k_df.min(Q38_DMTP_MAX_DF_PROPOSALS) {
+        for d in 1..=k_df.min(Q38_DMTP_MAX_DF_PROPOSALS_SSOT) {
             prod *= self.pos_hit_ema[d];
             exp_toks += prod;
         }
@@ -255,25 +260,34 @@ impl DmtpAdaptivePolicy {
     /// Decides whether to run DMTP on this cycle (`true`) or fall back to MTP-only (`false`),
     /// using direct empirical `dmtp_tok_per_ms_ema` vs `mtp_tok_per_ms_ema` plus MTP confidence.
     pub fn should_run_dmtp(&self, mtp_conf: f32, remaining_budget: usize) -> bool {
-        if remaining_budget <= 2 {
+        if !q38_dmtp_can_run_budget_1259_ir(remaining_budget as u64) {
             return false;
         }
         if let Some(fk) = self.fixed_k_df {
             return fk > 0;
         }
         // Warm up for the first 2 cycles and periodically probe domain shifts.
-        if self.total_cycles < 2 || self.total_cycles.is_multiple_of(self.probe_interval) {
+        if q38_dmtp_should_probe_1259_ir(self.total_cycles, self.probe_interval) {
             return true;
         }
         // Low-confidence T1 gates T2..T8 regardless of domain.
         if mtp_conf.is_finite() && mtp_conf < 0.45 {
             return false;
         }
-        let max_k = self.max_k_df.min(remaining_budget.saturating_sub(2));
+        let max_k = q38_dmtp_verify_k_cap_1259_ir(
+            Q38_DMTP_MAX_DF_PROPOSALS_SSOT as u64,
+            self.max_k_df as u64,
+            remaining_budget as u64,
+        ) as usize;
         let rate_mtp_only =
             self.expected_tokens(0, mtp_conf) / (self.mtp_step_ms + self.verify_ms_ema[2]);
         let mut best_dmtp_rate = 0.0f64;
-        for k_df in 1..=max_k {
+        for k_df in 1..=q38_dmtp_verify_k_cap_1259_ir(
+            Q38_DMTP_MAX_DF_PROPOSALS_SSOT as u64,
+            max_k as u64,
+            remaining_budget as u64,
+        ) as usize
+        {
             let b = 2 + k_df;
             let t = self.mtp_step_ms + self.dmtp_overhead_ms + self.verify_ms_ema[b];
             let r = self.expected_tokens(k_df, mtp_conf) / t;
@@ -292,11 +306,12 @@ impl DmtpAdaptivePolicy {
         df_confs: &[f32],
         remaining_budget: usize,
     ) -> usize {
-        let cap = df_confs
-            .len()
-            .min(self.max_k_df)
-            .min(remaining_budget.saturating_sub(2));
-        if cap == 0 {
+        let cap = q38_dmtp_verify_k_cap_1259_ir(
+            df_confs.len() as u64,
+            self.max_k_df as u64,
+            remaining_budget as u64,
+        ) as usize;
+        if !q38_dmtp_has_rows_1259_ir(cap as u64) {
             return 0;
         }
         if let Some(fk) = self.fixed_k_df {
@@ -313,7 +328,15 @@ impl DmtpAdaptivePolicy {
         let mut best_rate = (1.0 + p0) / (sunk + self.verify_ms_ema[2]);
         let mut prod = p0;
         let mut exp_toks = 1.0 + p0;
-        for (i, &c) in df_confs.iter().take(cap).enumerate() {
+        for (i, &c) in df_confs
+            .iter()
+            .take(q38_dmtp_verify_k_cap_1259_ir(
+                df_confs.len() as u64,
+                self.max_k_df as u64,
+                remaining_budget as u64,
+            ) as usize)
+            .enumerate()
+        {
             let pc = if c.is_finite() {
                 let cf = f64::from(c.clamp(0.02, 0.995));
                 (0.85 * cf + 0.15 * self.pos_hit_ema[i + 1]).clamp(0.02, 0.995)
@@ -362,10 +385,19 @@ impl DmtpAdaptivePolicy {
         verify_captured_graph: bool,
     ) {
         self.total_cycles += 1;
-        let alpha = if self.total_cycles <= 8 { 0.30 } else { 0.12 };
+        let alpha = if q38_dmtp_fast_alpha_1259_ir(self.total_cycles) {
+            0.30
+        } else {
+            0.12
+        };
         if verify_captured_graph {
             self.skipped_capture_obs += 1;
-        } else if b_width < self.verify_ms_ema.len() && verify_ms.is_finite() && verify_ms > 0.0 {
+        } else if q38_dmtp_valid_verify_width_1259_ir(
+            b_width as u64,
+            self.verify_ms_ema.len() as u64,
+        ) && verify_ms.is_finite()
+            && verify_ms > 0.0
+        {
             self.verify_ms_ema[b_width] =
                 (1.0 - alpha) * self.verify_ms_ema[b_width] + alpha * verify_ms;
         }
@@ -377,7 +409,7 @@ impl DmtpAdaptivePolicy {
                 if self.valid_dmtp_rate_samples == 0 {
                     self.dmtp_tok_per_ms_ema = rate;
                 } else {
-                    let ad = if self.valid_dmtp_rate_samples < 4 {
+                    let ad = if q38_dmtp_fast_rate_alpha_1259_ir(self.valid_dmtp_rate_samples) {
                         0.40
                     } else {
                         0.15
@@ -397,7 +429,7 @@ impl DmtpAdaptivePolicy {
                 if self.valid_mtp_rate_samples == 0 {
                     self.mtp_tok_per_ms_ema = rate;
                 } else {
-                    let am = if self.valid_mtp_rate_samples < 4 {
+                    let am = if q38_dmtp_fast_rate_alpha_1259_ir(self.valid_mtp_rate_samples) {
                         0.35
                     } else {
                         0.12
@@ -411,8 +443,7 @@ impl DmtpAdaptivePolicy {
         if mtp_ms.is_finite() && mtp_ms > 0.0 {
             self.mtp_step_ms = (1.0 - alpha) * self.mtp_step_ms + alpha * mtp_ms;
         }
-        let reached = (accepted + 1).min(k_drafted).min(self.pos_hit_ema.len());
-        for pos in 0..reached {
+        for pos in 0..q38_dmtp_reached_limit_1259_ir(accepted as u64, k_drafted as u64) as usize {
             let hit = if pos < accepted { 1.0 } else { 0.0 };
             self.pos_hit_ema[pos] = (1.0 - alpha) * self.pos_hit_ema[pos] + alpha * hit;
         }
@@ -532,10 +563,10 @@ struct Q38DmtpScratch {
 impl Q38DmtpScratch {
     fn alloc(ctx: &Arc<CudaContextHandle>) -> Result<Self, String> {
         let mut plan = DeviceArenaPlan::new(DEVICE_ARENA_DEFAULT_ALIGN)?;
-        let id_x = plan.reserve(Q38_DMTP_BLOCK * Q38_DMTP_D * 4)?;
-        let id_xn = plan.reserve(Q38_DMTP_BLOCK * Q38_DMTP_D * 4)?;
-        let id_t1 = plan.reserve(Q38_DMTP_D * 4)?;
-        let id_mask = plan.reserve(Q38_DMTP_D * 4)?;
+        let id_x = plan.reserve(Q38_DMTP_BLOCK_SSOT * Q38_DMTP_D_SSOT * 4)?;
+        let id_xn = plan.reserve(Q38_DMTP_BLOCK_SSOT * Q38_DMTP_D_SSOT * 4)?;
+        let id_t1 = plan.reserve(Q38_DMTP_D_SSOT * 4)?;
+        let id_mask = plan.reserve(Q38_DMTP_D_SSOT * 4)?;
         // `xq` / `xs` sized for up to 64 tap rows during prefill commit (`64 * 12800` B)
         let id_xq = plan.reserve(64 * Q38_DMTP_TAPS * Q38_DMTP_D)?;
         let id_xs = plan.reserve(64 * (Q38_DMTP_TAPS * Q38_DMTP_D / 64) * 4)?;
@@ -712,7 +743,7 @@ impl Qwen38DmtpDrafter {
         let mut all_kn_bytes = Vec::with_capacity(Q38_DMTP_LAYERS * 128 * 2);
         let mut all_kv_bf16 =
             Vec::with_capacity(Q38_DMTP_LAYERS * 2 * Q38_DMTP_KV * Q38_DMTP_D * 2);
-        for l in 0..Q38_DMTP_LAYERS {
+        for l in 0..Q38_DMTP_LAYERS_SSOT {
             let p = |s: &str| format!("layers.{l}.{s}");
             let in_norm = load_f32(&mut pool, &p("input_layernorm.weight"), &[Q38_DMTP_D])?;
             let post_norm = load_f32(
@@ -914,9 +945,7 @@ impl Qwen38DmtpDrafter {
 
     pub fn rewind(&mut self, target_pos: usize) {
         self.ctx_end = target_pos;
-        if self.lo > target_pos {
-            self.lo = target_pos;
-        }
+        self.lo = q38_dmtp_rewind_clamp_1259_ir(self.lo as u64, target_pos as u64) as usize;
     }
 
     fn launch(
@@ -1093,7 +1122,7 @@ impl Qwen38DmtpDrafter {
         n_rows: usize,
         start_pos: usize,
     ) -> Result<(), String> {
-        if n_rows == 0 {
+        if !q38_dmtp_has_rows_1259_ir(n_rows as u64) {
             return Ok(());
         }
         self.ctx.bind_current()?;
@@ -1101,7 +1130,7 @@ impl Qwen38DmtpDrafter {
         let row_stride_bytes = (Q38_DMTP_TAPS * Q38_DMTP_D * 4) as u64;
 
         // Fast CUDA Graph path for decode verify commits (`1 <= n_rows <= 8`).
-        if n_rows <= 8 {
+        if q38_dmtp_use_commit_graph_1259_ir(n_rows as u64) {
             if self.commit_graph_taps_ptr != taps_ptr {
                 self.commit_graphs = core::array::from_fn(|_| None);
                 self.commit_graph_taps_ptr = taps_ptr;
@@ -1136,7 +1165,7 @@ impl Qwen38DmtpDrafter {
             self.commit_graphs[n_rows].as_ref().unwrap().replay()?;
         } else {
             let mut off = 0usize;
-            while off < n_rows {
+            while q38_dmtp_more_rows_1259_ir(off as u64, n_rows as u64) {
                 let step = (n_rows - off).min(8);
                 self.enqueue_commit_rows_small(
                     stream,
@@ -1607,10 +1636,10 @@ impl Qwen38DmtpDrafter {
         unsafe {
             let id_ptr = self.pinned_out.host_ptr.cast::<i32>();
             let cf_ptr = self.pinned_out.host_ptr.add(32).cast::<f32>();
-            for i in 0..n_df {
+            for i in 0..n_df.min(Q38_DMTP_MAX_DF_PROPOSALS_SSOT) {
                 let tid = core::ptr::read_volatile(id_ptr.add(i));
                 let cf = core::ptr::read_volatile(cf_ptr.add(i));
-                if tid < 0 || (tid as usize) >= Q38_DMTP_VOCAB {
+                if tid < 0 || !q38_dmtp_token_in_vocab_1259_ir(tid as u64) {
                     break;
                 }
                 ids.push(tid as u32);
@@ -1664,7 +1693,7 @@ pub fn dmtp_spec_prefill_prompt(
             if is_last {
                 cur = last_out.expect("last chunk returns first greedy token");
             }
-            if take > 0 {
+            if q38_dmtp_has_rows_1259_ir(take as u64) {
                 let tap_base = eng
                     .dmtp_tap_buf_ptr()
                     .ok_or("DMTP tap buffer missing after prefill chunk")?;
@@ -1676,7 +1705,7 @@ pub fn dmtp_spec_prefill_prompt(
             };
             let start = c * width;
             let kv_rows = chunk.len() - usize::from(is_last);
-            if kv_rows > 0 {
+            if q38_dmtp_has_rows_1259_ir(kv_rows as u64) {
                 let next = &prompt[start + 1..start + 1 + kv_rows];
                 mtp.step_kv_only_rows_with_engine(eng, row(eng, 0)?, next, embed, lm_head)?;
             }
@@ -1828,7 +1857,7 @@ pub fn dmtp_spec_decode_tokens_cancellable(
                     .max_k_df
                     .min(rem.saturating_sub(2))
                     .min(Q38_DMTP_MAX_DF_PROPOSALS);
-                if n_req > 0 {
+                if q38_dmtp_has_rows_1259_ir(n_req as u64) {
                     let t_df = std::time::Instant::now();
                     let (df_ids, df_confs) =
                         dmtp.draft_block(embed, lm_head, cur, t1, mtp.h_mtp_ptr(), n_req)?;
@@ -1838,11 +1867,17 @@ pub fn dmtp_spec_decode_tokens_cancellable(
                     let take = k_df.min(df_ids.len());
                     seq.extend_from_slice(&df_ids[..take]);
                 }
-            } else if mtp_conf.is_finite() && mtp_conf >= 0.85 && rem >= 3 {
+            } else if mtp_conf.is_finite()
+                && mtp_conf >= 0.85
+                && q38_dmtp_can_run_budget_1259_ir(rem as u64)
+            {
                 // High-confidence conv bypass: chain up to 2 extra native MTP steps (`MTP auto` parity!)
                 let t2 = mtp.step(mtp.hc_out(), t1, embed, lm_head)?;
                 seq.push(t2);
-                if mtp.last_conf().is_finite() && mtp.last_conf() >= 0.90 && rem >= 4 {
+                if mtp.last_conf().is_finite()
+                    && mtp.last_conf() >= 0.90
+                    && q38_dmtp_chain_budget_ok_1259_ir(rem as u64)
+                {
                     let t3 = mtp.step(mtp.hc_out(), t2, embed, lm_head)?;
                     seq.push(t3);
                 }
@@ -1884,7 +1919,7 @@ pub fn dmtp_spec_decode_tokens_cancellable(
             }
         }
         let next = ver[a];
-        if commit_row + 1 < seq.len() {
+        if q38_dmtp_has_rollback_1259_ir(commit_row as u64, seq.len() as u64) {
             stats.rollbacks += 1;
         }
         eng.commit_or_rollback_verify_row(commit_row)?;
@@ -1906,9 +1941,9 @@ pub fn dmtp_spec_decode_tokens_cancellable(
         // Update native MTP KV for accepted tokens & propose next `(T1', h_MTP')`
         let t_mtp = std::time::Instant::now();
         mtp.rewind(q0);
-        if a >= 2 {
+        if q38_dmtp_multi_accept_1259_ir(a as u64) {
             mtp.step_kv_only_rows_with_engine(eng, row(eng, 0)?, &seq[1..=a], embed, lm_head)?;
-        } else if a == 1 {
+        } else if q38_dmtp_single_accept_1259_ir(a as u64) {
             mtp.step_kv_only(row(eng, 0)?, seq[1], embed, lm_head)?;
         }
         t1 = mtp.step(row(eng, a)?, next, embed, lm_head)?;
