@@ -2793,14 +2793,15 @@ __device__ __forceinline__ void q4_qsa_attn_decode_body(
                 exp_cur = ptx_exp(score - m_new);
             }
 
-            acc[0] = fmaf(acc[0], exp_old, exp_cur * (static_cast<float>(static_cast<int8_t>(vw2.x & 0xFFu)) * vs));
-            acc[1] = fmaf(acc[1], exp_old, exp_cur * (static_cast<float>(static_cast<int8_t>((vw2.x >> 8) & 0xFFu)) * vs));
-            acc[2] = fmaf(acc[2], exp_old, exp_cur * (static_cast<float>(static_cast<int8_t>((vw2.x >> 16) & 0xFFu)) * vs));
-            acc[3] = fmaf(acc[3], exp_old, exp_cur * (static_cast<float>(static_cast<int8_t>((vw2.x >> 24) & 0xFFu)) * vs));
-            acc[4] = fmaf(acc[4], exp_old, exp_cur * (static_cast<float>(static_cast<int8_t>(vw2.y & 0xFFu)) * vs));
-            acc[5] = fmaf(acc[5], exp_old, exp_cur * (static_cast<float>(static_cast<int8_t>((vw2.y >> 8) & 0xFFu)) * vs));
-            acc[6] = fmaf(acc[6], exp_old, exp_cur * (static_cast<float>(static_cast<int8_t>((vw2.y >> 16) & 0xFFu)) * vs));
-            acc[7] = fmaf(acc[7], exp_old, exp_cur * (static_cast<float>(static_cast<int8_t>((vw2.y >> 24) & 0xFFu)) * vs));
+            const float ev = exp_cur * vs;
+            acc[0] = fmaf(acc[0], exp_old, ev * static_cast<float>(static_cast<int8_t>(vw2.x & 0xFFu)));
+            acc[1] = fmaf(acc[1], exp_old, ev * static_cast<float>(static_cast<int8_t>((vw2.x >> 8) & 0xFFu)));
+            acc[2] = fmaf(acc[2], exp_old, ev * static_cast<float>(static_cast<int8_t>((vw2.x >> 16) & 0xFFu)));
+            acc[3] = fmaf(acc[3], exp_old, ev * static_cast<float>(static_cast<int8_t>((vw2.x >> 24) & 0xFFu)));
+            acc[4] = fmaf(acc[4], exp_old, ev * static_cast<float>(static_cast<int8_t>(vw2.y & 0xFFu)));
+            acc[5] = fmaf(acc[5], exp_old, ev * static_cast<float>(static_cast<int8_t>((vw2.y >> 8) & 0xFFu)));
+            acc[6] = fmaf(acc[6], exp_old, ev * static_cast<float>(static_cast<int8_t>((vw2.y >> 16) & 0xFFu)));
+            acc[7] = fmaf(acc[7], exp_old, ev * static_cast<float>(static_cast<int8_t>((vw2.y >> 24) & 0xFFu)));
             l = fmaf(l, exp_old, exp_cur);
             m = m_new;
         }

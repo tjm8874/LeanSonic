@@ -5579,12 +5579,9 @@ impl NemoChonkGpuEngine {
                 return Ok((emitted, false, stats));
             }
             let rem = max_tokens - emitted;
-            // Fallback to single token only at final token or max_ctx boundary
-            // (GPU Radix Top-2048 INT8 DSA supports full MTP speculative decode up to 64K!)
-            if rem == 1
-                || (!self.kv_int8 && self.pos + NC_MTP_MAX_B > NC_DSA_TOPK)
-                || self.pos + NC_MTP_MAX_B > self.max_ctx
-            {
+            // Fallback to single token only at final token or max_ctx/DSA boundary
+            // (`#1282` / `#1285` Lean 4 SSOT `nc_mtp_can_speculate_1285_ir` shared with prefill!).
+            if rem == 1 || !nc_mtp_can_speculate(self.pos, self.max_ctx, self.kv_int8) {
                 cur = self
                     .forward_token(cur, true)?
                     .ok_or("missing fallback decode token")?;
@@ -5740,6 +5737,11 @@ impl NemoChonkGpuEngine {
         }
         if prompt_ids.is_empty() {
             return Err("empty prompt".to_string());
+        }
+        // Issue #1282: skip all MTP history generation when the prompt length already
+        // exceeds the Lean-proven speculation boundary (`ir_nc_mtp_bf16_past_2044_never_speculates_1282`).
+        if !nc_mtp_can_speculate(prompt_ids.len(), self.max_ctx, self.kv_int8) {
+            return self.prefill_tokens(prompt_ids);
         }
         let force_macro = std::env::var("LEANSONIC_NC_PREFILL_MACRO").is_ok();
         let disable_macro = matches!(

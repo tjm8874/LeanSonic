@@ -15,8 +15,8 @@ use leansonic_core::generated_low_ir::{
     mg_interleave_burst_steps_v370_ir, mg_is_batched_mode_1236_ir,
     mg_is_channel_message_tok_1236_ir, mg_is_channel_reset_tok_1236_ir, mg_is_control_tok_1236_ir,
     mg_is_long_prompt_v370_ir, mg_is_stop_tok_1236_ir, mg_max_new_clamped_1236_ir,
-    mg_non_empty_1236_ir, mg_prompt_exceeds_ctx_1236_ir, mg_reasoning_strength_1236_ir,
-    mg_should_defer_long_prompt_v370_ir, mg_slot_in_bounds_1236_ir,
+    mg_non_empty_1236_ir, mg_prefix_reuse_plan_1278_ir, mg_prompt_exceeds_ctx_1236_ir,
+    mg_reasoning_strength_1236_ir, mg_should_defer_long_prompt_v370_ir, mg_slot_in_bounds_1236_ir,
 };
 use leansonic_core::generated_spec::{
     MG_BARE_HEADER_MAX_BYTES_SSOT, MG_LONG_PROMPT_INTERLEAVE_THRESHOLD_SSOT, MG_TOK_BOS_SSOT,
@@ -951,8 +951,63 @@ fn spawn_mg_batch_scheduler(
     tx
 }
 
+#[inline]
+fn mg_prefix_reuse_enabled() -> bool {
+    std::env::var("LEANSONIC_MG_PREFIX_REUSE").ok().as_deref() == Some("1")
+}
+
+/// Opt-in `C=1` multi-turn KV prefix reuse state (`#1278`).
+/// Tracks the previous prompt's exact token IDs and whether slot-0 KV is valid for reuse.
+#[derive(Default)]
+struct MgSinglePrefixState {
+    prompt_ids: Vec<u32>,
+    valid: bool,
+}
+
+impl MgSinglePrefixState {
+    fn invalidate(&mut self) {
+        self.prompt_ids.clear();
+        self.valid = false;
+    }
+
+    fn plan_reuse(
+        &self,
+        new_prompt_ids: &[u32],
+        chunk_cap: usize,
+        target_hw: usize,
+        df2_commit: usize,
+        df2_enabled: bool,
+        basin_enabled: bool,
+    ) -> usize {
+        if !self.valid || basin_enabled {
+            return 0;
+        }
+        let lcp_len = self
+            .prompt_ids
+            .iter()
+            .zip(new_prompt_ids.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        mg_prefix_reuse_plan_1278_ir(
+            self.prompt_ids.len() as u64,
+            new_prompt_ids.len() as u64,
+            lcp_len as u64,
+            chunk_cap as u64,
+            target_hw as u64,
+            df2_commit as u64,
+            df2_enabled,
+        ) as usize
+    }
+
+    fn commit(&mut self, prompt_ids: &[u32]) {
+        self.prompt_ids.clear();
+        self.prompt_ids.extend_from_slice(prompt_ids);
+        self.valid = true;
+    }
+}
+
 enum MgEngineMode {
-    Single(Box<Mutex<MuseGlimmerGpuEngine>>),
+    Single(Box<Mutex<(MuseGlimmerGpuEngine, MgSinglePrefixState)>>),
     Batched(Mutex<Sender<MgBatchJob>>),
 }
 
@@ -995,7 +1050,13 @@ impl MuseGlimmerServingBackend {
             } else {
                 "Muse-Glimmer-1.5-30B-NVFP4 Solo (Blackwell sm_120a)".to_string()
             };
-            (MgEngineMode::Single(Box::new(Mutex::new(engine))), lbl)
+            (
+                MgEngineMode::Single(Box::new(Mutex::new((
+                    engine,
+                    MgSinglePrefixState::default(),
+                )))),
+                lbl,
+            )
         };
         Self {
             mode,
@@ -1089,14 +1150,39 @@ impl ServingBackend for MuseGlimmerServingBackend {
 
         let mut dec = MgChannelDecoder::new();
         let mut token_ids = Vec::with_capacity(max_new.min(4096));
+        let mut prefill_chunks_executed = 1usize;
         let (emitted, hit_stop) = match &self.mode {
             MgEngineMode::Single(mtx) => {
-                let mut engine = mtx
+                let mut guard = mtx
                     .lock()
                     .map_err(|_| "MuseGlimmerGpuEngine mutex poisoned".to_string())?;
-                engine.reset();
-                let first_tok = engine.prefill_tokens(&prompt_ids)?;
-                if req.reasoning_budget_tokens.is_none() {
+                let (engine, prefix_state) = &mut *guard;
+                let chunk_cap = engine.chunk_cap().max(1);
+                let reuse_len = if mg_prefix_reuse_enabled() {
+                    prefix_state.plan_reuse(
+                        &prompt_ids,
+                        chunk_cap,
+                        engine.written_high_water(),
+                        engine.df2_ctx_len(),
+                        self.use_dflash2,
+                        engine.basin_enabled(),
+                    )
+                } else {
+                    0
+                };
+                // Invalidate before mutating GPU KV so any error/cancel leaves state conservatively cold.
+                prefix_state.invalidate();
+                let prefill_slice = if reuse_len > 0 && reuse_len < prompt_ids.len() {
+                    engine.restore_prefix_pos_slot0(reuse_len);
+                    &prompt_ids[reuse_len..]
+                } else {
+                    engine.reset();
+                    &prompt_ids[..]
+                };
+                prefill_chunks_executed = prefill_slice.len().div_ceil(chunk_cap);
+                let first_tok = engine.prefill_tokens(prefill_slice)?;
+                let mut forced_close_injected = false;
+                let (em, hs) = if req.reasoning_budget_tokens.is_none() {
                     let (em, hs, _acc, _cyc) = engine.decode_streaming(
                         first_tok,
                         max_new,
@@ -1136,6 +1222,7 @@ impl ServingBackend for MuseGlimmerServingBackend {
                         },
                     )?;
                     if need_force_close && !hs && em < max_new && !cancel.load(Ordering::Relaxed) {
+                        forced_close_injected = true;
                         let close_seq = build_mg_budget_close_tokens(&self.tok);
                         for &ct in &close_seq {
                             dec.push_token(&self.tok, ct, &mut *on_event);
@@ -1156,7 +1243,14 @@ impl ServingBackend for MuseGlimmerServingBackend {
                         hs = hs2;
                     }
                     (em, hs)
+                };
+                if mg_prefix_reuse_enabled()
+                    && !cancel.load(Ordering::Relaxed)
+                    && !forced_close_injected
+                {
+                    prefix_state.commit(&prompt_ids);
                 }
+                (em, hs)
             }
             MgEngineMode::Batched(tx_mtx) => {
                 let (ev_tx, ev_rx) = mpsc::channel();
@@ -1213,7 +1307,7 @@ impl ServingBackend for MuseGlimmerServingBackend {
             tool_calls_json: Vec::new(),
             token_ids,
             step_logit_bits: Vec::new(),
-            prefill_chunks_executed: 1,
+            prefill_chunks_executed,
             finish_reason,
             usage: OpenAiUsage::new(prompt_tokens, emitted),
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
@@ -1536,5 +1630,40 @@ mod tests {
         assert_eq!(dec.visible, "Final answer.");
         assert_eq!(vis_stream, "Final answer.");
         assert_eq!(rea_stream, "step1 step2");
+    }
+
+    #[test]
+    fn prefix_reuse_1278_hits_and_rejects_counterexamples() {
+        let mut st = MgSinglePrefixState::default();
+        let p1: Vec<u32> = (0..65_792).map(|i| (i % 1000) as u32 + 10).collect();
+        // Cold start -> miss
+        assert_eq!(st.plan_reuse(&p1, 2048, 0, 0, true, false), 0);
+
+        st.commit(&p1);
+        let mut p2 = p1.clone();
+        p2.extend((0..512).map(|i| 5000 + i as u32));
+        // Valid multi-turn continuation (L=65792, N=66304, P=65536, H=66000 <= 67584, D=65920 <= 66304)
+        assert_eq!(
+            st.plan_reuse(&p2, 2048, 66_000, 65_920, true, false),
+            65_536
+        );
+
+        // Counterexample 1: Target SWA ring overrun (H=67586 > P + chunk_cap = 67584) -> miss (0)
+        assert_eq!(st.plan_reuse(&p2, 2048, 67_586, 65_920, true, false), 0);
+
+        // Counterexample 2: DFlash-2 ring overrun (D=66370 > N=66304) -> miss (0)
+        assert_eq!(st.plan_reuse(&p2, 2048, 66_371, 66_370, true, false), 0);
+
+        // BasinKV enabled -> conservative miss (0)
+        assert_eq!(st.plan_reuse(&p2, 2048, 66_000, 65_920, true, true), 0);
+
+        // Prefix divergence at token 100 -> miss (0)
+        let mut p_div = p2.clone();
+        p_div[100] ^= 1;
+        assert_eq!(st.plan_reuse(&p_div, 2048, 66_000, 65_920, true, false), 0);
+
+        // Invalidation -> miss (0)
+        st.invalidate();
+        assert_eq!(st.plan_reuse(&p2, 2048, 66_000, 65_920, true, false), 0);
     }
 }
