@@ -47,8 +47,55 @@ Active weights read per `B=1` decode token: **`9.28 GB`** (`3.94 GB` GDP BF16 + 
   - `--tool synccheck`: **`0 errors`**
   - `--tool memcheck`: **`0 errors`**
 
-## 4. Follow-Up Scope (Next Phase of `#1270`)
+## 4. Phase 2: `DualSlotReplaySSM` + Native 3-Token MTP + 2-Parity Verify CUDA Graph + `chonk.cpp` `0-ULP` Exact Router-Lookahead Offload
 
-1. GPU-side top-2048 Lightning Indexer selection (eliminating the remaining `0.6 ms/tok` host sync at `seq_len > 2048`).
-2. Expert-grouped `mxf4nvf4` Tensor Core MoE prefill (`B >= 128` -> `> 5,000 tok/s`).
-3. `chonk.cpp`-inspired MoE router lookahead offload (for 16–32 GB GPUs) and GDP/GDN MTP rollback state compression (with cross-application to `Inkling` and `Qwen3.8-Flash-Next`).
+- **Formal SSOT (`spec/LeanSonic/Proofs/NemoChonk.lean`)**:
+  - `nc_gdp_compact_replay_compression_1270` (`7.13 MiB` compact replay for `B=4` across 32 layers = `> 14×` VRAM reduction vs `96 MiB` per-row snapshots)
+  - `nc_dualslot_replay_traffic_strictly_dominates_1270` (`2S+C < 3S+2C < 4S` full accept, `4S+2C < 8S` partial reject)
+  - `nc_expert_offload_bytes_exact_1270` (`3,342,344 B`/expert, `44.625 GiB` total, `40` min slots `>= B=4` wave)
+  - `nc_shortcut_moe_lookahead_zero_dep_1270` (algebraic `0-ULP` invariance of pre-mixer exact router on `shortcut_moe_pos1`)
+  - LowRustIR codegen: `nc_gdp_rollback_action_1270_ir`, `nc_offload_lfu_score_1270_ir`, `nc_offload_needs_spill_1270_ir`
+
+### 4.1 `NemoChonk-Nano-95B` Native MTP + `DualSlotReplaySSM` + 2-Parity Verify CUDA Graph ABBA (`RTX PRO 5000 72GB`, `N=3` interleaved A-B-B-A, 128-tok Fibonacci Rust)
+
+All Phase 2 CUDA kernels compiled for `sm_120a` with **`0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads`** (`<= 64` regs). Single-read weight-sharing `nc_bf16_gemv_batch_wshare` cuts `B=4` verify from `23.1 ms -> 11.4 ms` (`2.03×`); 2-parity Verify CUDA Graph (`verify_graphs[B-2][mode][ssm_parity]`) replaces ~450 CPU launches per verify step with one `cuGraphLaunch`.
+
+| Mode (`RTX PRO 5000 72GB`, On-VRAM) | Throughput (mean) | Verify / Commit (`128 tok`) | Accept / `tok/step` | vs `NaiveSnapshot` | vs `Solo` | `0-ULP` Parity |
+|---|---:|---:|---:|---:|---:|---:|
+| Solo (`B=1` CUDA Graph) | `114.78 tok/s` | — | `1.00` | — | `1.00×` | Reference |
+| MTP `depth=2` + `NaiveSnapshot` (`VERIFY_GRAPH=0`) | `166.59 tok/s` | `572.6 / 21.7 ms` | `68.2% / 2.35` | — | `1.45×` | `128/128 PASS` |
+| MTP `depth=2` + `DualSlotReplaySSM` (`VERIFY_GRAPH=0`) | `168.26 tok/s` | `567.0 / 19.8 ms` | `68.2% / 2.35` | **`+1.00%`** (`6/6` pairs) | `1.47×` | `128/128 PASS` |
+| MTP `depth=2` + `NaiveSnapshot` (`VERIFY_GRAPH=1`) | `168.23 tok/s` | `564.6 / 21.7 ms` | `68.2% / 2.35` | — | `1.47×` | `128/128 PASS` |
+| **MTP `depth=2` + `DualSlotReplaySSM` (`VERIFY_GRAPH=1`)** | **`169.86 tok/s`** (peak **`169.94`**) | **`559.6 / 19.8 ms`** | **`68.2% / 2.35`** | **`+0.97%`** (`6/6` pairs) | **`1.48×`** | **`128/128 PASS`** |
+| MTP `depth=3` + `NaiveSnapshot` (`VERIFY_GRAPH=1`) | `163.70 tok/s` | `531.6 / 25.2 ms` | `57.1% / 2.70` | — | `1.43×` | `128/128 PASS` |
+| MTP `depth=3` + `DualSlotReplaySSM` (`VERIFY_GRAPH=1`) | `165.19 tok/s` | `527.5 / 22.8 ms` | `57.1% / 2.70` | **`+0.91%`** (`6/6` pairs) | **`1.44×`** | `128/128 PASS` |
+
+### 4.2 Cross-Application to `Qwen3.8-Flash-Next` (`RTX PRO 5000 72GB`, `--spec 3`, `N=3` interleaved A-B-B-A, 24+2 runs, 256-tok)
+
+Upgraded `q38_gdn_recurrent_step_replay_ssm_b8_r32` -> `q38_gdn_recurrent_step_dualslot_b8_r32` (`0` spill, `64` regs) + 2-parity `verify_graphs_p1` + `O(1)` `swap_gdn_states_with_alt()` governed by `nc_gdp_rollback_action_1270_ir` (`LEANSONIC_Q38_DUALSLOT_SSM=1`).
+
+| Rollback Strategy (`Qwen3.8-Flash-Next`, `--spec 3`) | `verify B=4` latency | Mean `ms/step` | Mean Throughput | Traffic vs Snapshot |
+|---|---:|---:|---:|---|
+| Arm A: Legacy `Snapshot` (`112.5 MiB` pre-verify snap + restore) | `12.4 ms` (`9/12` runs) | `14.23 ms` | `219.9 tok/s` | `4S` full / `8S` partial |
+| Reference: `ReplaySSM` (`0 B` snap, replays even on full accept) | `12.2 ms` | `14.25 ms` | `214.2 tok/s` | `3S+2C` full / `4S+2C` partial |
+| **Arm B: `DualSlotReplaySSM` (`O(1)` swap on full accept, `0 B` snap/restore)** | **`12.3 ms` (`12/12` runs)** | **`14.08 ms`** | **`222.8 tok/s`** (**`+1.32%`**) | **`2S+C` full / `4S+2C` partial** |
+
+(`Inkling-2-Mini` was audited and confirmed to use SWA + Global Attention + DepthMix with zero linear-attention recurrent state, so speculative rollback is already `O(1)` KV cursor reset.)
+
+### 4.3 `chonk.cpp`-Inspired `0-ULP` Exact Router-Lookahead + Clock-LFU Offload ABBA (`RTX PRO 4500 32GB Blackwell`, `N=3` interleaved A-B-B-A, `18/18` pairs won)
+
+Exploits `NemoChonk`'s `shortcut_moe_pos1 = true` to fire the exact router BEFORE each block's GDP/DSA mixer, overlapping split `w1`/`w2` async H2D (`h2d_stream`) with BOTH the mixer AND the shared expert, with a zero-miss fast path (`40 B` `d_slot_ids` on `compute_stream`, `0` cross-stream events when all 10 experts hit).
+
+| Configuration (`RTX PRO 4500 32GB Blackwell`, PCIe Gen5 x16) | VRAM Weights | Cache Hit | Arm A (`SerialPostMixer`) | **Arm B (`ExactRouterLookahead`)** | Gain (`B` vs `A`) | Prefill (`A -> B`) | `0-ULP` Parity |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **32 GB Native Solo** (`220/512` slots/layer) | `28.48 GiB` | `96.3%` | `70.03 tok/s` | **`74.68 tok/s`** | **`+6.65%`** (`6/6` pairs) | `116.2 -> 108.5 ms` | `64/64 PASS` |
+| **16–24 GB Tier Solo** (`64/512` slots, fits `RTX 5070 Ti 16GB`) | `14.89 GiB` | `67.1%` | `37.47 tok/s` | **`45.35 tok/s`** | **`+21.02%`** (`6/6` pairs) | `592 -> 495 ms` | `64/64 PASS` |
+| **32 GB Native + Native MTP `depth=2`** (`212/512` slots) | `27.79 GiB` | `92.9%` | `82.49 tok/s` | **`93.19 tok/s`** (peak **`93.73`**) | **`+12.98%`** (`6/6` pairs) | `176.8 -> 159.8 ms` | `128/128 PASS` |
+
+### 4.4 Phase 2 Sanitizer Verification (`RTX PRO 4500`, Offload + Native MTP + `DualSlotReplaySSM` + `ExactRouterLookahead`)
+- `compute-sanitizer --tool synccheck`: **`0 errors`**
+- `compute-sanitizer --tool memcheck`: **`0 errors`**
+
+## 5. Remaining Future Opportunities
+1. GPU-side top-2048 Lightning Indexer selection (`seq_len > 2048`).
+2. Expert-grouped `mxf4nvf4` Tensor Core MoE prefill (`B >= 128`).

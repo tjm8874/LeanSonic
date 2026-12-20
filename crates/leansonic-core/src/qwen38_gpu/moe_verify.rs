@@ -1014,7 +1014,12 @@ impl Qwen38GpuEngine {
                 ckpt.ple_tails_after_row = tails;
             }
             if b_count <= Q38_MAX_VERIFY_BATCH {
-                if let Some(g) = &self.verify_graphs[b_count] {
+                let vg = if self.ssm_parity == 0 {
+                    self.verify_graphs[b_count].as_ref()
+                } else {
+                    self.verify_graphs_p1[b_count].as_ref()
+                };
+                if let Some(g) = vg {
                     g.replay()?;
                     self.ctx.sync_compute()?;
                     let bb = self.batch_bufs.as_ref().unwrap();
@@ -1520,6 +1525,7 @@ impl Qwen38GpuEngine {
         let can_use_graph = self.enable_cuda_graph
             && self.compact_expert_layers == 0
             && (self.fns.qsa_fast.is_some() || (self.host_pos + 1) <= 2051)
+            && self.ssm_parity == 0
             && self.decode_graph.is_some();
 
         let all_vram_engram = self

@@ -609,6 +609,18 @@ pub const NC_GDP_QK_DIM_SSOT: usize = 128;
 pub const NC_GDP_V_DIM_SSOT: usize = 64;
 pub const NC_GDP_CONV_K_SSOT: usize = 4;
 pub const NC_GDP_HOUSEHOLDER_SSOT: usize = 3;
+pub const NC_MTP_DEPTH_SSOT: usize = 3;
+pub const NC_MTP_VERIFY_MAX_B_SSOT: usize = 4;
+pub const NC_GDP_REPLAY_FLOATS_PER_TOK_SSOT: usize = 13920;
+pub const NC_EXPERT_W1_DATA_BYTES_SSOT: usize = 1572864;
+pub const NC_EXPERT_W1_SCALE_BYTES_SSOT: usize = 98304;
+pub const NC_EXPERT_W2_DATA_BYTES_SSOT: usize = 1572864;
+pub const NC_EXPERT_W2_SCALE_BYTES_SSOT: usize = 98304;
+pub const NC_EXPERT_TOTAL_BYTES_SSOT: usize = 3342344;
+pub const NC_OFFLOAD_HEADROOM_BYTES_SSOT: usize = 2147483648;
+pub const NC_OFFLOAD_MIN_SLOTS_SSOT: usize = 40;
+pub const NC_OFFLOAD_HIT_DECAY_PERIOD_SSOT: u64 = 256;
+pub const NC_OFFLOAD_MAX_HITS_SSOT: u16 = 64;
 
 /// SSOT Qwen3.8/Qwen4 Looped Adapter, DMTP & SuffixDrafter constants (`#1259`).
 pub const Q38_LOOP_CORE_START_SSOT: usize = 16;

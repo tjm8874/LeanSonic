@@ -1045,9 +1045,11 @@ impl Qwen38GpuEngine {
                         let gdn_out_dev_ptr = if is_small_verify {
                             let mut gout = bb.gdn_out_ptr(b_count, false);
                             let use_replay_ssm = self.replay_ssm && b_count >= 2 && ckpt.is_some();
-                            let (mut c_ckpt, mut rep_ckpt) =
+                            let use_dualslot_ssm =
+                                self.dualslot_ssm_active() && b_count >= 2 && ckpt.is_some();
+                            let (mut c_ckpt, mut rep_ckpt, mut alt_p) =
                                 if let Some(c) = ckpt.filter(|_| b_count >= 2) {
-                                    if !self.replay_ssm {
+                                    if !self.replay_ssm && !use_dualslot_ssm {
                                         unsafe {
                                             c.gdn_state_snap[gdn_idx].copy_from_dev_async(
                                                 &self.ctx,
@@ -1058,12 +1060,18 @@ impl Qwen38GpuEngine {
                                             )?;
                                         }
                                     }
+                                    let alt_ptr = if use_dualslot_ssm {
+                                        c.gdn_state_snap[gdn_idx].dev_ptr()
+                                    } else {
+                                        0
+                                    };
                                     (
                                         c.gdn_conv_rows[gdn_idx].dev_ptr(),
                                         c.gdn_replay_rows[gdn_idx].dev_ptr(),
+                                        alt_ptr,
                                     )
                                 } else {
-                                    (0, 0)
+                                    (0, 0, 0)
                                 };
                             let mut p_conv = kargs![gin, cw, ch3, c_ckpt, qkv_c, bc];
                             self.launch_kern(
@@ -1074,25 +1082,41 @@ impl Qwen38GpuEngine {
                                 &mut p_conv,
                                 "q38_gdn_conv_silu_ckpt_b8",
                             )?;
-                            let mut p_rec =
-                                kargs![qkv_c, gin, al, dtb, nw, sig_gate, bc, st_p, rep_ckpt, gout];
                             if let Some(gk) = &self.fns.gdn_wy {
-                                let (rec_fn, rec_name) = if use_replay_ssm {
-                                    (
-                                        gk.step_replay_ssm_r32,
-                                        "q38_gdn_recurrent_step_replay_ssm_b8_r32",
-                                    )
+                                if use_dualslot_ssm {
+                                    let mut p_ds = kargs![
+                                        qkv_c, gin, al, dtb, nw, sig_gate, bc, st_p, alt_p,
+                                        rep_ckpt, gout
+                                    ];
+                                    self.launch_kern(
+                                        stream,
+                                        gk.step_dualslot_r32.unwrap(),
+                                        (48, 1),
+                                        512,
+                                        &mut p_ds,
+                                        "q38_gdn_recurrent_step_dualslot_b8_r32",
+                                    )?;
                                 } else {
-                                    (gk.step_ckpt_r32, "q38_gdn_recurrent_step_ckpt_b8_r32")
-                                };
-                                self.launch_kern(
-                                    stream,
-                                    rec_fn,
-                                    (48, 1),
-                                    512,
-                                    &mut p_rec,
-                                    rec_name,
-                                )?;
+                                    let mut p_rec = kargs![
+                                        qkv_c, gin, al, dtb, nw, sig_gate, bc, st_p, rep_ckpt, gout
+                                    ];
+                                    let (rec_fn, rec_name) = if use_replay_ssm {
+                                        (
+                                            gk.step_replay_ssm_r32,
+                                            "q38_gdn_recurrent_step_replay_ssm_b8_r32",
+                                        )
+                                    } else {
+                                        (gk.step_ckpt_r32, "q38_gdn_recurrent_step_ckpt_b8_r32")
+                                    };
+                                    self.launch_kern(
+                                        stream,
+                                        rec_fn,
+                                        (48, 1),
+                                        512,
+                                        &mut p_rec,
+                                        rec_name,
+                                    )?;
+                                }
                             } else {
                                 let mut zero_ckpt = 0u64;
                                 let mut p_rec_legacy = kargs![

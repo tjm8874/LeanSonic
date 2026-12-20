@@ -2091,7 +2091,9 @@ pub struct Qwen38GpuEngine {
     decode_graph: Option<CapturedGraphExec>,
     prefill_graph: Option<CapturedGraphExec>,
     verify_graphs: [Option<CapturedGraphExec>; Q38_MAX_VERIFY_BATCH + 1],
+    verify_graphs_p1: [Option<CapturedGraphExec>; Q38_MAX_VERIFY_BATCH + 1],
     verify_graph_capture_gen: u64,
+    ssm_parity: usize,
     flist_fns: Option<FlistModuleFns>,
     d_flist_lut: Option<DeviceBuf>,
     flist_scratch: std::cell::RefCell<Option<FlistQ38Scratch>>,
@@ -2099,6 +2101,9 @@ pub struct Qwen38GpuEngine {
     /// RecoverSSM / ReplaySSM read-only GDN speculative verify (`#449`, `LEANSONIC_REPLAY_SSM`).
     /// Eliminates `112.5 MiB`/slot `gdn_state_snap` allocation and pre/post snapshot DtoD traffic (`0-ULP`).
     pub replay_ssm: bool,
+    /// DualSlotReplaySSM (`#1270`, `LEANSONIC_Q38_DUALSLOT_SSM`): eliminates `112.5 MiB` pre-verify snapshot
+    /// AND partial-reject restore copies via `state_alt` write + `O(1)` full-accept pointer swap (`0-ULP`).
+    pub dualslot_ssm: bool,
     /// Optional DMTP block-diffusion target layer tap hook (`#845`, `None` when DMTP disabled -> 0-ULP).
     pub(super) dmtp_taps: Option<Q38DmtpTapHook>,
 }
