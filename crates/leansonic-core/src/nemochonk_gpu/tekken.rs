@@ -9,19 +9,34 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-pub const TOK_UNK: u32 = 0;
-pub const TOK_BOS: u32 = 1;
-pub const TOK_EOS: u32 = 2;
-pub const TOK_INST: u32 = 3;
-pub const TOK_INST_END: u32 = 4;
-pub const TOK_SYS: u32 = 17;
-pub const TOK_SYS_END: u32 = 18;
-pub const TOK_THINK: u32 = 34;
-pub const TOK_THINK_END: u32 = 35;
-pub const TOK_MODEL_SETTINGS: u32 = 36;
-pub const TOK_MODEL_SETTINGS_END: u32 = 37;
+use crate::generated_low_ir::nc_tekken_is_stop_tok_1285_ir;
+use crate::generated_spec::{
+    NC_TEKKEN_CLASS_LOWER_SSOT, NC_TEKKEN_CLASS_MARK_SSOT, NC_TEKKEN_CLASS_NUMBER_SSOT,
+    NC_TEKKEN_CLASS_SPACE_SSOT, NC_TEKKEN_CLASS_UNCASED_SSOT, NC_TEKKEN_CLASS_UPPER_SSOT,
+    NC_TEKKEN_TOK_BOS_SSOT, NC_TEKKEN_TOK_EOS_SSOT, NC_TEKKEN_TOK_INST_END_SSOT,
+    NC_TEKKEN_TOK_INST_SSOT, NC_TEKKEN_TOK_MODEL_SETTINGS_END_SSOT,
+    NC_TEKKEN_TOK_MODEL_SETTINGS_SSOT, NC_TEKKEN_TOK_SYS_END_SSOT, NC_TEKKEN_TOK_SYS_SSOT,
+    NC_TEKKEN_TOK_THINK_END_SSOT, NC_TEKKEN_TOK_THINK_SSOT, NC_TEKKEN_TOK_UNK_SSOT,
+};
+
+pub const TOK_UNK: u32 = NC_TEKKEN_TOK_UNK_SSOT;
+pub const TOK_BOS: u32 = NC_TEKKEN_TOK_BOS_SSOT;
+pub const TOK_EOS: u32 = NC_TEKKEN_TOK_EOS_SSOT;
+pub const TOK_INST: u32 = NC_TEKKEN_TOK_INST_SSOT;
+pub const TOK_INST_END: u32 = NC_TEKKEN_TOK_INST_END_SSOT;
+pub const TOK_SYS: u32 = NC_TEKKEN_TOK_SYS_SSOT;
+pub const TOK_SYS_END: u32 = NC_TEKKEN_TOK_SYS_END_SSOT;
+pub const TOK_THINK: u32 = NC_TEKKEN_TOK_THINK_SSOT;
+pub const TOK_THINK_END: u32 = NC_TEKKEN_TOK_THINK_END_SSOT;
+pub const TOK_MODEL_SETTINGS: u32 = NC_TEKKEN_TOK_MODEL_SETTINGS_SSOT;
+pub const TOK_MODEL_SETTINGS_END: u32 = NC_TEKKEN_TOK_MODEL_SETTINGS_END_SSOT;
 
 pub const TEKKEN_STOP_TOKENS: [u32; 1] = [TOK_EOS];
+
+#[inline]
+pub fn is_tekken_stop_token(tok: u32) -> bool {
+    nc_tekken_is_stop_tok_1285_ir(tok as u64)
+}
 
 pub struct TekkenTokenizer {
     num_special: u32,
@@ -271,12 +286,12 @@ impl TekkenTokenizer {
 
 // --- Tekken v15 Unicode pre-tokenizer (reuses LeanSonic's packed Unicode property table) ---
 
-const UPPER: u8 = 1;
-const LOWER: u8 = 2;
-const UNCASED: u8 = 3;
-const MARK: u8 = 4;
-const NUMBER: u8 = 5;
-const SPACE: u8 = 6;
+const UPPER: u8 = NC_TEKKEN_CLASS_UPPER_SSOT;
+const LOWER: u8 = NC_TEKKEN_CLASS_LOWER_SSOT;
+const UNCASED: u8 = NC_TEKKEN_CLASS_UNCASED_SSOT;
+const MARK: u8 = NC_TEKKEN_CLASS_MARK_SSOT;
+const NUMBER: u8 = NC_TEKKEN_CLASS_NUMBER_SSOT;
+const SPACE: u8 = NC_TEKKEN_CLASS_SPACE_SSOT;
 
 #[inline]
 fn uclass(c: char) -> u8 {

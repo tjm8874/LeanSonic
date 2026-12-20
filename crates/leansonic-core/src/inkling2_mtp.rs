@@ -11,19 +11,26 @@ use std::sync::Arc;
 use crate::cuda_ffi::{
     check_cu, CUdeviceptr, CUfunction, CUstream, CudaContextHandle, DeviceBuf, PinnedHostBuf,
 };
+use crate::generated_low_ir::{ink2_mtp_ring_slot_1274_ir, ink2_mtp_split_count_1274_ir};
+use crate::generated_spec::{
+    INK2_MTP_ATTN_MAX_SPLITS_SSOT, INK2_MTP_B_DRAFT_SSOT, INK2_MTP_DFF_SSOT, INK2_MTP_HD_SSOT,
+    INK2_MTP_LOCAL_RING_SSOT, INK2_MTP_LOCAL_WIN_SSOT, INK2_MTP_RNN_J01_COLS_SSOT,
+    INK2_MTP_RNN_JCTX_COLS_SSOT, INK2_MTP_RNN_ROWS_SSOT, INK2_MTP_R_MARKOV_SSOT,
+    INK2_MTP_SPEC_COPY_MATCH_SSOT, INK2_MTP_SPLIT_MIN_DEFAULT_SSOT, INK2_MTP_V_STEP_SSOT,
+};
 use crate::inkling2_gpu::{
     load_native_planar_q8_64, repack_bf16_to_planar_q8_64, PlanarQ8Gpu, D, PADDED_VOCAB, VOCAB,
 };
 use crate::safetensors::MappedSafeTensors;
 
-const B_DRAFT: usize = 8;
-const R_MARKOV: usize = 256;
-const HD: usize = 128;
-const DFF: usize = 9216;
-const LOCAL_RING: usize = 2048;
-const LOCAL_WIN: usize = 1025;
+const B_DRAFT: usize = INK2_MTP_B_DRAFT_SSOT;
+const R_MARKOV: usize = INK2_MTP_R_MARKOV_SSOT;
+const HD: usize = INK2_MTP_HD_SSOT;
+const DFF: usize = INK2_MTP_DFF_SSOT;
+const LOCAL_RING: usize = INK2_MTP_LOCAL_RING_SSOT;
+const LOCAL_WIN: usize = INK2_MTP_LOCAL_WIN_SSOT;
 /// Most slices of `mtp_attn_split` (256+ keys each).
-const MTP_ATTN_MAX_SPLITS: usize = 128;
+const MTP_ATTN_MAX_SPLITS: usize = INK2_MTP_ATTN_MAX_SPLITS_SSOT;
 
 /// Context keys from which DSpark attention uses `mtp_attn_split`
 /// (`LEANSONIC_MTP_SPLIT_MIN`, default 2048; 0 disables).
@@ -36,7 +43,7 @@ fn mtp_split_min() -> usize {
         {
             Some(0) => usize::MAX,
             Some(n) => n,
-            None => 2048,
+            None => INK2_MTP_SPLIT_MIN_DEFAULT_SSOT,
         }
     })
 }
@@ -82,9 +89,9 @@ const LAYER_PROJECTIONS: [Projection; 5] = [
 
 /// `markov_head.rnn_proj.weight [768, 5120]` splits into an exact FP32 `j01`
 /// (the leading 512 columns) and a Q8_64 `jctx` (the trailing 4,608).
-const RNN_ROWS: usize = 768;
-const RNN_J01_COLS: usize = 512;
-const RNN_JCTX_COLS: usize = 4608;
+const RNN_ROWS: usize = INK2_MTP_RNN_ROWS_SSOT;
+const RNN_J01_COLS: usize = INK2_MTP_RNN_J01_COLS_SSOT;
+const RNN_JCTX_COLS: usize = INK2_MTP_RNN_JCTX_COLS_SSOT;
 
 /// Loads a projection from its prepacked Q8_64 planes when present, otherwise
 /// quantizes the official BF16 rows exactly as before. Both sources yield the
@@ -581,7 +588,7 @@ impl DsparkDrafterGpu {
 
         // 2. Compute `fold [VOCAB, 256]` in 4 `64`-col passes (`B = 64` in `ink2_q8_dp4a_gemm_b`)
         //    over `16,384`-vocab-row slices (`16 MiB` temporary GPU buffer)!
-        const V_STEP: usize = 16_384;
+        const V_STEP: usize = INK2_MTP_V_STEP_SSOT;
         let d_tile = DeviceBuf::alloc_zeroed(ctx, 64 * V_STEP * 4)?;
         let mut h_tile = vec![0.0f32; 64 * V_STEP];
         let mut fold_codes = vec![0u8; VOCAB * R_MARKOV];
@@ -1122,7 +1129,12 @@ impl DsparkDrafterGpu {
                 match self.fns.attn_split {
                     Some((f_split, f_merge)) if p - lo >= mtp_split_min() => {
                         // Long context: slices of >= 256 keys over (8 KV heads x S) CTAs.
-                        let n_split = total.div_ceil(256).min(MTP_ATTN_MAX_SPLITS);
+                        let n_split = ink2_mtp_split_count_1274_ir(
+                            total as u64,
+                            1,
+                            MTP_ATTN_MAX_SPLITS as u64,
+                        ) as usize;
+                        let _ring_slot = ink2_mtp_ring_slot_1274_ir(total as u64);
                         let mut kps = total.div_ceil(n_split) as i32;
                         let mut pml = self.scr.d_part_ml.ptr;
                         let mut po = self.scr.d_part_o.ptr;
@@ -1467,7 +1479,7 @@ pub use crate::spec_curvek::SuffixDrafter;
 /// Verbatim repeats (structured output, quoted text) keep matching past 32 tokens, while
 /// code reuses 12–31-token spans with different continuations, where DSpark drafts better
 /// (PRO 5000, 32K code: 12 costs 2–4%, 32 never fires).
-pub const SPEC_COPY_MATCH: usize = 32;
+pub const SPEC_COPY_MATCH: usize = INK2_MTP_SPEC_COPY_MATCH_SSOT;
 
 /// Context-copy match length: `LEANSONIC_SPEC_COPY=n`, `0` disables the copy.
 pub fn spec_copy_match() -> usize {

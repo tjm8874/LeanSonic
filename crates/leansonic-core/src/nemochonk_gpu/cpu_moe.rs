@@ -19,10 +19,19 @@ use std::thread::{self, JoinHandle};
 use super::offload::{
     NC_W1_DATA_STRIDE, NC_W1_SCALE_STRIDE, NC_W2_DATA_STRIDE, NC_W2_SCALE_STRIDE,
 };
-use crate::generated_spec::{NC_EXPERT_HIDDEN_SSOT, NC_EXPERT_LATENT_SSOT, NC_TOP_K_SSOT};
+use crate::generated_low_ir::nc_cpu_moe_batch_valid_1285_ir;
+use crate::generated_spec::{
+    NC_CPU_MOE_MAX_B_SSOT, NC_CPU_MOE_MAX_EXPERTS_SSOT, NC_EXPERT_HIDDEN_SSOT,
+    NC_EXPERT_LATENT_SSOT, NC_TOP_K_SSOT,
+};
 
-pub const NC_CPU_MOE_MAX_B: usize = 4;
-pub const NC_CPU_MOE_MAX_EXPERTS: usize = 12;
+pub const NC_CPU_MOE_MAX_B: usize = NC_CPU_MOE_MAX_B_SSOT;
+pub const NC_CPU_MOE_MAX_EXPERTS: usize = NC_CPU_MOE_MAX_EXPERTS_SSOT;
+
+#[inline]
+pub fn cpu_moe_batch_in_bounds(b: usize, n_exps: usize) -> bool {
+    nc_cpu_moe_batch_valid_1285_ir(b as u64, n_exps as u64)
+}
 
 /// `E2M1` 4-bit nibble lookup table (exact `f32` values).
 const E2M1_F32_LUT: [f32; 16] = [

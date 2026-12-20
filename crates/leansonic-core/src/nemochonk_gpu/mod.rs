@@ -36,14 +36,17 @@ use crate::cuda_ffi::{
     check_cu, compile_cuda_to_ptx_nvrtc, CUdeviceptr, CUfunction, CUmodule, CUstream,
     CapturedGraphExec, CudaContextHandle, DeviceBuf,
 };
+use crate::generated_low_ir::nc_mtp_can_speculate_1285_ir;
 use crate::generated_low_ir::nc_mxfp4_exp_to_e4m3_1270_ir;
 use crate::generated_spec::{
     NC_ATTN_HEADS_SSOT, NC_ATTN_HEAD_DIM_SSOT, NC_DENSE_HIDDEN_SSOT, NC_DIM_SSOT,
-    NC_DSA_IDX_DIM_SSOT, NC_DSA_IDX_HEADS_SSOT, NC_DSA_LAYERS_SSOT, NC_DSA_TOPK_SSOT,
-    NC_EXPERT_HIDDEN_SSOT, NC_EXPERT_LATENT_SSOT, NC_GDP_CONV_K_SSOT, NC_GDP_HEADS_SSOT,
-    NC_GDP_HOUSEHOLDER_SSOT, NC_GDP_LAYERS_SSOT, NC_GDP_QK_DIM_SSOT, NC_GDP_V_DIM_SSOT,
-    NC_NUM_EXPERTS_SSOT, NC_NUM_RESIDUALS_SSOT, NC_OFFLOAD_HEADROOM_BYTES_SSOT, NC_TOP_K_SSOT,
-    NC_VOCAB_SSOT,
+    NC_DSA_IDX_DIM_SSOT, NC_DSA_IDX_HEADS_SSOT, NC_DSA_LAYERS_SSOT, NC_DSA_SPLIT_KV_SSOT,
+    NC_DSA_TOPK_SSOT, NC_EPS_IDX_LN_SSOT, NC_EPS_RMS_SSOT, NC_EXPERT_HIDDEN_SSOT,
+    NC_EXPERT_LATENT_SSOT, NC_GDP_CONV_CH_SSOT, NC_GDP_CONV_K_SSOT, NC_GDP_HEADS_SSOT,
+    NC_GDP_HOUSEHOLDER_SSOT, NC_GDP_IN_ROWS_SSOT, NC_GDP_LAYERS_SSOT, NC_GDP_QK_DIM_SSOT,
+    NC_GDP_V_DIM_SSOT, NC_GDP_V_TOTAL_SSOT, NC_MOE_LAYERS_SSOT, NC_NUM_EXPERTS_SSOT,
+    NC_NUM_RESIDUALS_SSOT, NC_OFFLOAD_HEADROOM_BYTES_SSOT, NC_PREFILL_CHUNK_SSOT, NC_TOP_K_SSOT,
+    NC_VOCAB_SSOT, NC_WIDE_MAX_FORGET_SSOT,
 };
 use crate::muse_glimmer_gpu::cublaslt_nvfp4::CublasLtNvfp4;
 use crate::safetensors::ShardedSafeTensors;
@@ -56,16 +59,15 @@ pub const NC_VOCAB: usize = NC_VOCAB_SSOT;
 pub const NC_STREAMS: usize = NC_NUM_RESIDUALS_SSOT;
 pub const NC_GDP_LAYERS: usize = NC_GDP_LAYERS_SSOT;
 pub const NC_DSA_LAYERS: usize = NC_DSA_LAYERS_SSOT;
-pub const NC_MOE_LAYERS: usize = 28;
+pub const NC_MOE_LAYERS: usize = NC_MOE_LAYERS_SSOT;
 pub const NC_GDP_HEADS: usize = NC_GDP_HEADS_SSOT;
 pub const NC_GDP_DK: usize = NC_GDP_QK_DIM_SSOT;
 pub const NC_GDP_DV: usize = NC_GDP_V_DIM_SSOT;
 pub const NC_GDP_R: usize = NC_GDP_HOUSEHOLDER_SSOT;
 pub const NC_GDP_CONV_K: usize = NC_GDP_CONV_K_SSOT;
-pub const NC_GDP_CONV_CH: usize = NC_GDP_HEADS * (NC_GDP_DK + NC_GDP_R * (NC_GDP_DK + NC_GDP_DV)); // 16,896
-pub const NC_GDP_V_TOTAL: usize = NC_GDP_HEADS * NC_GDP_DV; // 1,536
-pub const NC_GDP_IN_ROWS: usize =
-    NC_GDP_CONV_CH + NC_GDP_V_TOTAL + NC_GDP_HEADS * NC_GDP_R + NC_GDP_HEADS; // 18,528
+pub const NC_GDP_CONV_CH: usize = NC_GDP_CONV_CH_SSOT; // 16,896
+pub const NC_GDP_V_TOTAL: usize = NC_GDP_V_TOTAL_SSOT; // 1,536
+pub const NC_GDP_IN_ROWS: usize = NC_GDP_IN_ROWS_SSOT; // 18,528
 pub const NC_DSA_HEADS: usize = NC_ATTN_HEADS_SSOT;
 pub const NC_DSA_HEAD_DIM: usize = NC_ATTN_HEAD_DIM_SSOT;
 pub const NC_DSA_IDX_HEADS: usize = NC_DSA_IDX_HEADS_SSOT;
@@ -76,11 +78,17 @@ pub const NC_MOE_TOPK: usize = NC_TOP_K_SSOT;
 pub const NC_MOE_LATENT: usize = NC_EXPERT_LATENT_SSOT;
 pub const NC_MOE_HIDDEN: usize = NC_EXPERT_HIDDEN_SSOT;
 
-const NC_EPS_RMS: f32 = 1.0e-5;
-const NC_EPS_IDX_LN: f32 = 1.0e-6;
-const NC_WIDE_MAX_FORGET: f32 = 0.1;
-const NC_PREFILL_CHUNK: usize = 128;
-const NC_DSA_SPLIT_KV: usize = 8;
+const NC_EPS_RMS: f32 = NC_EPS_RMS_SSOT;
+const NC_EPS_IDX_LN: f32 = NC_EPS_IDX_LN_SSOT;
+const NC_WIDE_MAX_FORGET: f32 = NC_WIDE_MAX_FORGET_SSOT;
+const NC_PREFILL_CHUNK: usize = NC_PREFILL_CHUNK_SSOT;
+const NC_DSA_SPLIT_KV: usize = NC_DSA_SPLIT_KV_SSOT;
+
+/// SSOT `#1282`/`#1285`: overflow-safe check that NemoChonk MTP can run a speculative verify step.
+#[inline]
+pub fn nc_mtp_can_speculate(pos: usize, max_ctx: usize, kv_int8: bool) -> bool {
+    nc_mtp_can_speculate_1285_ir(pos as u64, max_ctx as u64, kv_int8)
+}
 
 /// Detects a `Mistral 5 / NemoChonk-Nano-95B` weights directory via `params.json`.
 pub fn is_nemochonk_dir(dir: &Path) -> bool {
@@ -6005,5 +6013,69 @@ mod tests {
             ),
             (70, 71, '-')
         );
+    }
+
+    #[test]
+    fn red_green_1274_and_1285_ssot_low_ir_boundaries() {
+        use crate::generated_low_ir::{
+            cert_head_m_in_bounds_1274_ir, cert_head_suspect_overflow_1274_ir,
+            cert_head_uses_wide_batch_1274_ir, cert_head_vram_bytes_1274_ir,
+            ink2_memt_slot_for_engine_1274_ir, ink2_memt_smem_within_optin_1274_ir,
+            ink2_memt_tensor_bytes_1274_ir, ink2_mtp_ring_slot_1274_ir,
+            ink2_mtp_split_count_1274_ir, nc_cpu_moe_batch_valid_1285_ir,
+            nc_cublaslt_bf16_status_ok_1285_ir, nc_dense_quant_dims_valid_1285_ir,
+            nc_macro_cold_wave_exp_fits_1285_ir, nc_macro_sub_batch_len_1285_ir,
+            nc_macro_tile_fits_1285_ir, nc_macro_wave_pair_fits_1285_ir,
+            nc_offload_ring_slot_1285_ir, nc_tekken_is_stop_tok_1285_ir,
+        };
+        use crate::generated_spec::{
+            INK2_MEMT_WRITE_SMEM_BYTES_SSOT, SM120_MAX_SMEM_PER_SM_BYTES,
+            SM120_SYS_RESERVED_SMEM_BYTES,
+        };
+
+        // #1274 boundaries
+        assert!(!cert_head_m_in_bounds_1274_ir(0, 16));
+        assert!(cert_head_m_in_bounds_1274_ir(16, 16));
+        assert!(!cert_head_uses_wide_batch_1274_ir(16));
+        assert!(cert_head_uses_wide_batch_1274_ir(17));
+        assert!(cert_head_uses_wide_batch_1274_ir(64));
+        assert!(!cert_head_uses_wide_batch_1274_ir(65));
+        assert!(!cert_head_suspect_overflow_1274_ir(16384, 16384));
+        assert!(cert_head_suspect_overflow_1274_ir(16385, 16384));
+        assert_eq!(cert_head_vram_bytes_1274_ir(16, 248_320), 16 * 248_320 * 4);
+        assert_eq!(ink2_mtp_split_count_1274_ir(1024, 2048, 128), 1);
+        assert_eq!(ink2_mtp_split_count_1274_ir(4096, 2048, 128), 16);
+        assert_eq!(ink2_mtp_split_count_1274_ir(1_000_000, 1, 128), 128);
+        assert_eq!(ink2_mtp_ring_slot_1274_ir(2049), 1);
+        assert!(ink2_memt_smem_within_optin_1274_ir(
+            INK2_MEMT_WRITE_SMEM_BYTES_SSOT as u64,
+            (SM120_MAX_SMEM_PER_SM_BYTES - SM120_SYS_RESERVED_SMEM_BYTES) as u64
+        ));
+        assert_eq!(ink2_memt_tensor_bytes_1274_ir(24, 4), 24 * 128 * 128 * 4);
+        assert_eq!(ink2_memt_slot_for_engine_1274_ir(5), 0);
+        assert_eq!(ink2_memt_slot_for_engine_1274_ir(23), 7);
+        assert_eq!(ink2_memt_slot_for_engine_1274_ir(0), 8);
+
+        // #1285 & #1282 NemoChonk boundaries
+        assert!(nc_mtp_can_speculate(2044, 65536, false));
+        assert!(!nc_mtp_can_speculate(2045, 65536, false));
+        assert!(nc_mtp_can_speculate(65532, 65536, true));
+        assert!(!nc_mtp_can_speculate(65533, 65536, true));
+        assert_eq!(nc_macro_sub_batch_len_1285_ir(1000, 512), 512);
+        assert!(nc_macro_wave_pair_fits_1285_ir(4000, 96));
+        assert!(!nc_macro_wave_pair_fits_1285_ir(4000, 97));
+        assert!(nc_macro_tile_fits_1285_ir(511, 512));
+        assert!(!nc_macro_tile_fits_1285_ir(512, 512));
+        assert!(nc_macro_cold_wave_exp_fits_1285_ir(7));
+        assert!(!nc_macro_cold_wave_exp_fits_1285_ir(8));
+        assert!(nc_cublaslt_bf16_status_ok_1285_ir(0));
+        assert!(!nc_cublaslt_bf16_status_ok_1285_ir(1));
+        assert!(nc_dense_quant_dims_valid_1285_ir(3072, 3072, 32));
+        assert!(!nc_dense_quant_dims_valid_1285_ir(3072, 3073, 32));
+        assert!(nc_cpu_moe_batch_valid_1285_ir(4, 12));
+        assert!(!nc_cpu_moe_batch_valid_1285_ir(5, 12));
+        assert!(nc_tekken_is_stop_tok_1285_ir(2));
+        assert!(!nc_tekken_is_stop_tok_1285_ir(1));
+        assert_eq!(nc_offload_ring_slot_1285_ir(33), 1);
     }
 }

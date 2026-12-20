@@ -10,6 +10,13 @@ use std::ffi::CString;
 use std::sync::Mutex;
 
 use crate::cuda_ffi::{CUdeviceptr, CUstream};
+use crate::generated_low_ir::nc_cublaslt_bf16_status_ok_1285_ir;
+use crate::generated_spec::{
+    NC_CUBLASLT_MATMUL_DESC_TRANSA_SSOT, NC_CUBLASLT_MATMUL_DESC_TRANSB_SSOT,
+    NC_CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES_SSOT, NC_CUBLAS_COMPUTE_32F_SSOT,
+    NC_CUBLAS_OP_N_SSOT, NC_CUBLAS_OP_T_SSOT, NC_CUBLAS_STATUS_SUCCESS_SSOT, NC_CUDA_R_16BF_SSOT,
+    NC_CUDA_R_32F_SSOT,
+};
 
 type CublasStatus = c_int;
 type CublasLtHandle = *mut c_void;
@@ -17,15 +24,21 @@ type CublasLtMatmulDesc = *mut c_void;
 type CublasLtMatrixLayout = *mut c_void;
 type CublasLtMatmulPreference = *mut c_void;
 
-const CUBLAS_STATUS_SUCCESS: CublasStatus = 0;
-const CUBLAS_OP_N: i32 = 0;
-const CUBLAS_OP_T: i32 = 1;
-const CUBLAS_COMPUTE_32F: i32 = 68;
-const CUDA_R_32F: i32 = 0;
-const CUDA_R_16BF: i32 = 14;
-const CUBLASLT_MATMUL_DESC_TRANSA: i32 = 3;
-const CUBLASLT_MATMUL_DESC_TRANSB: i32 = 4;
-const CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES: i32 = 1;
+const CUBLAS_STATUS_SUCCESS: CublasStatus = NC_CUBLAS_STATUS_SUCCESS_SSOT;
+const CUBLAS_OP_N: i32 = NC_CUBLAS_OP_N_SSOT;
+const CUBLAS_OP_T: i32 = NC_CUBLAS_OP_T_SSOT;
+const CUBLAS_COMPUTE_32F: i32 = NC_CUBLAS_COMPUTE_32F_SSOT;
+const CUDA_R_32F: i32 = NC_CUDA_R_32F_SSOT;
+const CUDA_R_16BF: i32 = NC_CUDA_R_16BF_SSOT;
+const CUBLASLT_MATMUL_DESC_TRANSA: i32 = NC_CUBLASLT_MATMUL_DESC_TRANSA_SSOT;
+const CUBLASLT_MATMUL_DESC_TRANSB: i32 = NC_CUBLASLT_MATMUL_DESC_TRANSB_SSOT;
+const CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES: i32 =
+    NC_CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES_SSOT;
+
+#[inline]
+fn cublas_status_ok(st: CublasStatus) -> bool {
+    nc_cublaslt_bf16_status_ok_1285_ir(st as u64)
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -360,7 +373,7 @@ impl CublasLtBf16 {
         let _ = (self.layout_destroy)(a_desc);
         let _ = (self.layout_destroy)(b_desc);
         let _ = (self.layout_destroy)(c_desc);
-        if st != CUBLAS_STATUS_SUCCESS {
+        if !cublas_status_ok(st) {
             return Err(format!(
                 "cublasLtMatmul BF16 failed (st={st}) M={m} B={n_batch} K={k}"
             ));

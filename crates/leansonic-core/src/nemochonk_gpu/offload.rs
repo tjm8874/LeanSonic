@@ -17,8 +17,9 @@ use super::cpu_moe::{CpuColdExpertTask, NcCpuMoePool, NC_CPU_MOE_MAX_B, NC_CPU_M
 use crate::cuda_ffi::{
     check_cu, CUdeviceptr, CUevent, CUstream, CudaContextHandle, DeviceBuf, PinnedHostBuf,
 };
-use crate::generated_low_ir::nc_offload_lfu_score_1270_ir;
+use crate::generated_low_ir::{nc_offload_lfu_score_1270_ir, nc_offload_ring_slot_1285_ir};
 use crate::generated_spec::{
+    NC_CPU_ACCUM_RING_SLOTS_SSOT, NC_CPU_ACCUM_SLOT_BYTES_SSOT, NC_CPU_ACCUM_SLOT_FLOATS_SSOT,
     NC_EXPERT_HIDDEN_SSOT, NC_EXPERT_LATENT_SSOT, NC_EXPERT_TOTAL_BYTES_SSOT,
     NC_EXPERT_W1_DATA_BYTES_SSOT, NC_EXPERT_W1_SCALE_BYTES_SSOT, NC_EXPERT_W2_DATA_BYTES_SSOT,
     NC_EXPERT_W2_SCALE_BYTES_SSOT, NC_NUM_EXPERTS_SSOT, NC_OFFLOAD_HIT_DECAY_PERIOD_SSOT,
@@ -87,9 +88,14 @@ pub struct NcMoeResolvePlan {
 }
 
 /// Number of per-layer ring slots for zero-copy `h_cpu_accum_ring` (28 main MoE + 1 MTP + headroom).
-pub const NC_CPU_ACCUM_RING_SLOTS: usize = 32;
-pub const NC_CPU_ACCUM_SLOT_FLOATS: usize = NC_CPU_MOE_MAX_B * NC_EXPERT_LATENT_SSOT; // 4 * 768 = 3072
-pub const NC_CPU_ACCUM_SLOT_BYTES: usize = NC_CPU_ACCUM_SLOT_FLOATS * 4; // 12,288 B
+pub const NC_CPU_ACCUM_RING_SLOTS: usize = NC_CPU_ACCUM_RING_SLOTS_SSOT;
+pub const NC_CPU_ACCUM_SLOT_FLOATS: usize = NC_CPU_ACCUM_SLOT_FLOATS_SSOT; // 4 * 768 = 3072
+pub const NC_CPU_ACCUM_SLOT_BYTES: usize = NC_CPU_ACCUM_SLOT_BYTES_SSOT; // 12,288 B
+
+#[inline]
+pub fn cpu_accum_ring_slot(seq: usize) -> usize {
+    nc_offload_ring_slot_1285_ir(seq as u64) as usize
+}
 
 /// Per-layer Clock-LFU VRAM expert cache + `PinnedHostBuf` backing store for all 512 experts.
 pub struct NcOffloadedExpertLayer {

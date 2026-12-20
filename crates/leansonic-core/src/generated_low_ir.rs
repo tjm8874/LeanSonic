@@ -6441,6 +6441,174 @@ pub const fn mg_budget_accept_cap_1275_ir(batch_len: u64, has_budget: bool, rem_
     (if (has_budget && in_reasoning) { ({ let _a = batch_len; let _b = rem_thinking; if _a <= _b { _a } else { _b } }) } else { batch_len })
 }
 
+/// SSOT #1274: CertifiedHead batch size bounds (`1 <= m <= max_m`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cert_head_m_in_bounds_1274_ir(m: u64, max_m: u64) -> bool {
+    (((1u64) <= (m)) && ((m) <= (max_m)))
+}
+
+/// SSOT #1274: true iff CertifiedHead uses wide batch path (`16 < m <= 64`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cert_head_uses_wide_batch_1274_ir(m: u64) -> bool {
+    (((16u64) < (m)) && ((m) <= (64u64)))
+}
+
+/// SSOT #1274: true iff CertifiedHead suspect list overflows capacity (triggers full-vocab fallback).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cert_head_suspect_overflow_1274_ir(suspect_count: u64, cap: u64) -> bool {
+    ((cap) < (suspect_count))
+}
+
+/// SSOT #1274: CertifiedHead FP32 proxy logit buffer bytes (`max_m * vocab_size * 4`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cert_head_vram_bytes_1274_ir(max_m: u64, vocab_size: u64) -> u64 {
+    ((max_m).saturating_mul(vocab_size)).saturating_mul(4u64)
+}
+
+/// SSOT #1274: true iff IEEE-754 binary32 exponent field is all-ones (`Inf`/`NaN`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cert_round_is_special_exp_1274_ir(exp_bits: u64) -> bool {
+    ((exp_bits) == (2139095040u64))
+}
+
+/// SSOT #1274: true iff `Q4CertRoundingStats::total > 0` (avoids division by zero).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cert_round_has_total_1274_ir(total: u64) -> bool {
+    ((0u64) < (total))
+}
+
+/// SSOT #1274: Inkling-2 MTP split-KV count bounded in `[1, max(max_splits, 1)]`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_mtp_split_count_1274_ir(ring_len: u64, min_split: u64, max_splits: u64) -> u64 {
+    (if (((min_split) == (0u64)) || ((ring_len) < (min_split))) { 1u64 } else { ({ let _a = ({ let _a = (match (ring_len).checked_div(256u64) { Some(v) => v, None => 0u64 }); let _b = 1u64; if _a >= _b { _a } else { _b } }); let _b = ({ let _a = max_splits; let _b = 1u64; if _a >= _b { _a } else { _b } }); if _a <= _b { _a } else { _b } }) })
+}
+
+/// SSOT #1274: Inkling-2 MTP local ring buffer index (`pos % 2048`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_mtp_ring_slot_1274_ir(pos: u64) -> u64 {
+    (match (pos).checked_rem(2048u64) { Some(v) => v, None => 0u64 })
+}
+
+/// SSOT #1274: true iff MemT dynamic SMEM fits within GPU opt-in limit.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_memt_smem_within_optin_1274_ir(bytes: u64, max_optin_smem: u64) -> bool {
+    ((bytes) <= (max_optin_smem))
+}
+
+/// SSOT #1274: MemT per-slot tensor byte size (`heads * 128 * 128 * elem_bytes`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_memt_tensor_bytes_1274_ir(heads: u64, elem_bytes: u64) -> u64 {
+    (((heads).saturating_mul(128u64)).saturating_mul(128u64)).saturating_mul(elem_bytes)
+}
+
+/// SSOT #1274: map Inkling-2 engine visit index to MemT slot `0..7` (`8` = non-global).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_memt_slot_for_engine_1274_ir(engine_slot: u64) -> u64 {
+    (if ((engine_slot) == (5u64)) { 0u64 } else { (if ((engine_slot) == (11u64)) { 1u64 } else { (if ((engine_slot) == (17u64)) { 2u64 } else { (if ((engine_slot) == (29u64)) { 3u64 } else { (if ((engine_slot) == (35u64)) { 4u64 } else { (if ((engine_slot) == (41u64)) { 5u64 } else { (if ((engine_slot) == (47u64)) { 6u64 } else { (if ((engine_slot) == (23u64)) { 7u64 } else { 8u64 }) }) }) }) }) }) }) })
+}
+
+/// SSOT #1285: NemoChonk macro-prefill sub-batch length `min(rem, cap)`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_macro_sub_batch_len_1285_ir(rem: u64, cap: u64) -> u64 {
+    ({ let _a = rem; let _b = cap; if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1285: true iff adding `add_pairs` fits within `NC_WAVE_MAX_PAIRS` (4096).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_macro_wave_pair_fits_1285_ir(cur_pairs: u64, add_pairs: u64) -> bool {
+    (((cur_pairs).saturating_add(add_pairs)) <= (4096u64))
+}
+
+/// SSOT #1285: true iff wave/layer tile cursor is strictly below capacity.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_macro_tile_fits_1285_ir(cur_tiles: u64, max_tiles: u64) -> bool {
+    ((cur_tiles) < (max_tiles))
+}
+
+/// SSOT #1285: true iff cold-expert wave has room below `NC_COLD_WAVE_EXPS` (8).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_macro_cold_wave_exp_fits_1285_ir(cur_exps: u64) -> bool {
+    ((cur_exps) < (8u64))
+}
+
+/// SSOT #1285: true iff cuBLASLt BF16 status equals `CUBLAS_STATUS_SUCCESS` (0).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_cublaslt_bf16_status_ok_1285_ir(status: u64) -> bool {
+    ((status) == (0u64))
+}
+
+/// SSOT #1285: true iff dense quantization matrix dims are non-zero and `cols % blk == 0`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_dense_quant_dims_valid_1285_ir(rows: u64, cols: u64, blk: u64) -> bool {
+    (((0u64) < (rows)) && (((0u64) < (cols)) && (((0u64) < (blk)) && (((match (cols).checked_rem(blk) { Some(v) => v, None => 0u64 })) == (0u64)))))
+}
+
+/// SSOT #1282/#1285: overflow-safe check that NemoChonk MTP can run a speculative verify cycle from `pos`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_mtp_can_speculate_1285_ir(pos: u64, max_ctx: u64, kv_int8: bool) -> bool {
+    ({ let limit: u64 = (if kv_int8 { max_ctx } else { ({ let _a = 2048u64; let _b = max_ctx; if _a <= _b { _a } else { _b } }) }); (((4u64) <= (limit)) && ((pos) <= ((limit).saturating_sub(4u64)))) })
+}
+
+/// SSOT #1285: true iff CPU MoE batch size (`1..=4`) and cold expert count (`<= 12`) are in bounds.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_cpu_moe_batch_valid_1285_ir(b: u64, n_exps: u64) -> bool {
+    (((1u64) <= (b)) && (((b) <= (4u64)) && ((n_exps) <= (12u64))))
+}
+
+/// SSOT #1285: true iff Tekken token ID equals `TOK_EOS` (2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_tekken_is_stop_tok_1285_ir(tok: u64) -> bool {
+    ((tok) == (2u64))
+}
+
+/// SSOT #1285: CPU MoE accumulation ring slot index (`seq % 32`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_offload_ring_slot_1285_ir(seq: u64) -> u64 {
+    (match (seq).checked_rem(32u64) { Some(v) => v, None => 0u64 })
+}
+
 /// Caps speculative draft width k by rem_new - 1 and (when thinking with budget) rem_budget - 1 (#1210).
 #[inline]
 #[rustfmt::skip]

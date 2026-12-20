@@ -23,23 +23,32 @@ use crate::cuda_ffi::{
     check_cu, compile_cuda_to_ptx_nvrtc, CUdeviceptr, CUfunction, CUmodule, CUstream,
     CudaContextHandle, DeviceBuf,
 };
+use crate::generated_low_ir::{
+    ink2_memt_slot_for_engine_1274_ir, ink2_memt_smem_within_optin_1274_ir,
+    ink2_memt_tensor_bytes_1274_ir,
+};
+use crate::generated_spec::{
+    INK2_MEMT_D_SSOT, INK2_MEMT_HD_SSOT, INK2_MEMT_NUM_SLOTS_SSOT, INK2_MEMT_QH_SSOT,
+    INK2_MEMT_QW_SSOT, INK2_MEMT_WRITE_SMEM_BYTES_SSOT, SM120_MAX_SMEM_PER_SM_BYTES,
+    SM120_SYS_RESERVED_SMEM_BYTES,
+};
 use crate::safetensors::MappedSafeTensors;
 
 const MEMT_CUDA_SRC: &str = include_str!("../../../kernels/inkling2_memt_sm120.cu");
 
 /// Number of Global Attention visits in Inkling-2-Mini's 48-visit looped schedule.
-pub const MEMT_NUM_SLOTS: usize = 8;
+pub const MEMT_NUM_SLOTS: usize = INK2_MEMT_NUM_SLOTS_SSOT;
 /// Model hidden width (`D = 2304`).
-pub const MEMT_D: usize = 2304;
+pub const MEMT_D: usize = INK2_MEMT_D_SSOT;
 /// Query head count (`QH = 24`).
-pub const MEMT_QH: usize = 24;
+pub const MEMT_QH: usize = INK2_MEMT_QH_SSOT;
 /// Head dimension (`HD = 128`).
-pub const MEMT_HD: usize = 128;
+pub const MEMT_HD: usize = INK2_MEMT_HD_SSOT;
 /// Query projection width (`QH * HD = 3072`).
-pub const MEMT_QW: usize = MEMT_QH * MEMT_HD;
+pub const MEMT_QW: usize = INK2_MEMT_QW_SSOT;
 /// Dynamic shared memory bytes required by `ink2_memt_write_update_f32`:
-/// `(128 * 129 + 128 * 3 + 4) * 4 = 67,596` bytes (`66.0 KiB < 99 KiB` SM120 limit).
-pub const MEMT_WRITE_SMEM_BYTES: u32 = ((128 * 129 + 128 * 3 + 4) * 4) as u32;
+/// `(128 * 129 + 128 * 3 + 4) * 4 = 67,600` bytes (`66.0 KiB < 99 KiB` SM120 limit).
+pub const MEMT_WRITE_SMEM_BYTES: u32 = INK2_MEMT_WRITE_SMEM_BYTES_SSOT;
 
 /// Canonical 8 logical Global Attention slot keys (shared with `tak633b/inkling2-mini-memt`).
 pub const MEMT_SLOT_NAMES: [&str; MEMT_NUM_SLOTS] = [
@@ -54,16 +63,11 @@ pub const MEMT_ENGINE_SLOTS: [usize; MEMT_NUM_SLOTS] = [5, 11, 17, 29, 35, 41, 4
 /// Map an Inkling-2-Mini engine `slot_idx` (`0..48`) to its MemT slot index (`0..8`), if global.
 #[inline]
 pub const fn memt_slot_for_engine_slot(engine_slot: usize) -> Option<usize> {
-    match engine_slot {
-        5 => Some(0),
-        11 => Some(1),
-        17 => Some(2),
-        29 => Some(3),
-        35 => Some(4),
-        41 => Some(5),
-        47 => Some(6),
-        23 => Some(7),
-        _ => None,
+    let idx = ink2_memt_slot_for_engine_1274_ir(engine_slot as u64) as usize;
+    if idx < MEMT_NUM_SLOTS {
+        Some(idx)
+    } else {
+        None
     }
 }
 
@@ -103,7 +107,11 @@ impl MemTStateFile {
     /// Wire-compatible with `tak633b/inkling2-mini-memt` (`12.58 MB` for `H = 24`).
     pub fn save_safetensors(&self, path: &Path) -> Result<(), String> {
         let per_slot_elems = self.mem_heads * MEMT_HD * MEMT_HD;
-        let per_slot_bytes = per_slot_elems * 4;
+        let per_slot_bytes = ink2_memt_tensor_bytes_1274_ir(self.mem_heads as u64, 4) as usize;
+        debug_assert!(ink2_memt_smem_within_optin_1274_ir(
+            MEMT_WRITE_SMEM_BYTES as u64,
+            (SM120_MAX_SMEM_PER_SM_BYTES - SM120_SYS_RESERVED_SMEM_BYTES) as u64,
+        ));
 
         let mut header = String::from("{");
         header.push_str("\"__metadata__\":{\"arch\":\"inkling2_loop_memt_v1\",\"format\":\"leansonic_memt_state_v1\",\"layout\":\"bhvk\",\"mem_heads\":\"");
