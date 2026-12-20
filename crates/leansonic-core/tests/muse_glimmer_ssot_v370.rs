@@ -8,8 +8,10 @@ use leansonic_core::generated_low_ir::{
     mg_df2_valid_slot_count_v370_ir, mg_df2_verify_y_blocks_v370_ir,
     mg_interleave_burst_steps_v370_ir, mg_is_long_prompt_v370_ir, mg_lt_pad16_v370_ir,
     mg_prefill_stop_after_last_kv_1262_ir, mg_should_defer_long_prompt_v370_ir,
-    mg_use_b16_splitk2_v370_ir, mg_use_lt_forward_v370_ir, mg_use_lt_gemv_v370_ir,
-    mg_use_lt_swiglu_v370_ir,
+    mg_solo_adaptive_select_bucket_1260_ir, mg_solo_verify_bucket_idx_1260_ir,
+    mg_solo_verify_bucket_width_1260_ir, mg_use_b16_splitk2_v370_ir, mg_use_lt_forward_v370_ir,
+    mg_use_lt_gemv_v370_ir, mg_use_lt_lm_head_1260_ir, mg_use_lt_swiglu_v370_ir,
+    mg_use_solo_splitkv_verify_1260_ir, mg_use_solo_w4a4_fused_1260_ir,
 };
 use leansonic_core::generated_spec::{
     CUDA_R_16BF_SSOT, MG_CUBLAS_RTLD_NOW_SSOT, MG_CUBLAS_TUNE_MAX_ALGOS_SSOT,
@@ -18,9 +20,10 @@ use leansonic_core::generated_spec::{
     MG_DF2_N_DRAFT_SSOT, MG_DF2_Q_DIM_SSOT, MG_D_SSOT, MG_FUSED_GATE_UP_DIM_SSOT,
     MG_FUSED_QKVG_DIM_SSOT, MG_INTER_SSOT, MG_KV_DIM_SSOT,
     MG_LONG_PROMPT_INTERLEAVE_THRESHOLD_SSOT, MG_MAX_CHUNK_SSOT, MG_MLP_MID_LT_ROWS_SSOT,
-    MG_NORM_BUF_ROWS_SSOT, MG_Q_DIM_SSOT, MG_SWA_RING_CAP_SSOT, MG_VOCAB_SSOT,
-    MG_X1_SCRATCH_ROWS_SSOT,
+    MG_NORM_BUF_ROWS_SSOT, MG_Q_DIM_SSOT, MG_SOLO_ADAPTIVE_MIN_POS_SSOT,
+    MG_SOLO_VERIFY_BUCKETS_SSOT, MG_SWA_RING_CAP_SSOT, MG_VOCAB_SSOT, MG_X1_SCRATCH_ROWS_SSOT,
 };
+use leansonic_core::muse_glimmer_gpu::SoloAdaptiveVerifyController;
 
 #[test]
 fn v370_fused_geometry_and_slim_scratch_ssot() {
@@ -228,4 +231,73 @@ fn issue_1262_prefill_stop_after_last_kv_safety_guards() {
     assert!(!mg_prefill_stop_after_last_kv_1262_ir(
         true, false, false, true, 51
     ));
+}
+
+#[test]
+fn issue_1260_solo_adaptive_verify_buckets_and_controller() {
+    assert_eq!(MG_SOLO_ADAPTIVE_MIN_POS_SSOT, 8192);
+    assert_eq!(MG_SOLO_VERIFY_BUCKETS_SSOT, 4);
+    let expected = [2u64, 4, 8, 16];
+    for (i, &w) in expected.iter().enumerate() {
+        assert_eq!(mg_solo_verify_bucket_width_1260_ir(i as u64), w);
+        assert_eq!(mg_solo_verify_bucket_idx_1260_ir(w), i as u64);
+        assert!(mg_use_solo_splitkv_verify_1260_ir(w, true));
+        assert!(mg_use_solo_splitkv_verify_1260_ir(w, false));
+        assert!(mg_use_solo_w4a4_fused_1260_ir(w));
+        assert!(mg_use_lt_lm_head_1260_ir(
+            w,
+            MG_VOCAB_SSOT as u64,
+            MG_D_SSOT as u64,
+            MG_MAX_CHUNK_SSOT as u64
+        ));
+    }
+    // Single-row b==1 preserves global Split-KV and non-fused GEMV.
+    assert!(mg_use_solo_splitkv_verify_1260_ir(1, true));
+    assert!(!mg_use_solo_splitkv_verify_1260_ir(1, false));
+    assert!(!mg_use_solo_w4a4_fused_1260_ir(1));
+
+    // Short-context guard (`pos < 8192`) ALWAYS forces bucket 3 (k = 16) regardless of rates.
+    for pos in [0u64, 165, 2048, 8191] {
+        assert_eq!(
+            mg_solo_adaptive_select_bucket_1260_ir(pos, 9_999_999, 1, 1, 1),
+            3
+        );
+    }
+    // Long-context (`pos >= 8192`) picks exact argmax (ties favor wider bucket).
+    assert_eq!(
+        mg_solo_adaptive_select_bucket_1260_ir(8192, 500, 400, 300, 200),
+        0
+    );
+    assert_eq!(
+        mg_solo_adaptive_select_bucket_1260_ir(65_536, 400, 500, 300, 200),
+        1
+    );
+    assert_eq!(
+        mg_solo_adaptive_select_bucket_1260_ir(131_072, 200, 300, 500, 400),
+        2
+    );
+    assert_eq!(
+        mg_solo_adaptive_select_bucket_1260_ir(131_072, 500, 500, 500, 500),
+        3
+    );
+
+    // Controller Red->Green behavior:
+    let mut ctrl = SoloAdaptiveVerifyController::new_for_test(110, true, None);
+    let low_probs = [0.08f32; 15];
+    let high_probs = [0.95f32; 15];
+    // Short context never reads probs and always selects bucket 3 (k=16).
+    assert!(!ctrl.should_read_probs(4096));
+    assert_eq!(ctrl.select_bucket(4096, &low_probs), 3);
+    // Long context reads probs, picks narrow bucket (k=2) for low probs and wide (k=16) for high probs.
+    assert!(ctrl.should_read_probs(65_536));
+    assert_eq!(ctrl.select_bucket(65_536, &low_probs), 0);
+    assert_eq!(ctrl.select_bucket(131_072, &high_probs), 3);
+    // Graph capture latency MUST be excluded from timing model!
+    let before = ctrl.estimate_step_ms(0, 65_536);
+    ctrl.observe(0, 65_536, &low_probs, 0, 250.0, true);
+    assert_eq!(ctrl.skipped_capture_obs, 1);
+    assert!((ctrl.estimate_step_ms(0, 65_536) - before).abs() < 1e-9);
+    // Non-capture observation updates timing model cleanly.
+    ctrl.observe(0, 65_536, &low_probs, 0, 18.7, false);
+    assert!(ctrl.estimate_step_ms(0, 65_536) < 25.0);
 }

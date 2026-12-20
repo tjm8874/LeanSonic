@@ -64,6 +64,10 @@ def mgLtPadAlignV370 : Nat := 16
 def mgLongPromptInterleaveThresholdV370 : Nat := 512
 def mgInterleaveHeaderBurstV370 : Nat := 6
 
+-- Long-context solo DFlash-2 adaptive verify width (`#1260`, clean-room basalt#3519)
+def mgSoloAdaptiveMinPos1260 : Nat := 8192
+def mgSoloVerifyBuckets1260 : Nat := 4
+
 -- ============================================================================
 -- 2. Constructive Geometry & Alignment Theorems
 -- ============================================================================
@@ -305,6 +309,80 @@ def irMgPrefillStopAfterLastKv1262Fn : FnDecl :=
             (.and (.not (.var "use_basin_stage"))
               (.eq (.var "layer") (.lit (mgNumLayers - 1))))))) }
 
+/-- Solo DFlash-2 Split-KV TC attention guard (`#1260`): routes all buckets `b ∈ {2,4,8,16}`
+    on both Global and SWA layers (plus `b == 1` on Global) into `mg_gqa16_splitkv_part_tc`,
+    halving Global KV cache reads (`grid.y = 1`) whenever `b <= 8`. -/
+def irMgUseSoloSplitkvVerify1260Fn : FnDecl :=
+  { name := "mg_use_solo_splitkv_verify_1260_ir"
+    doc := "SSOT #1260: routes solo verify buckets b in {2..16} (Global + SWA) and b == 1 (Global) to Split-KV TC attention."
+    params := [("b", .u64), ("is_full", .bool)]
+    body := .retBool
+      (.or (.and (.le (.lit 2) (.var "b")) (.le (.var "b") (.lit mgDf2BlockSize)))
+           (.and (.var "is_full") (.eq (.var "b") (.lit 1)))) }
+
+/-- Solo DFlash-2 fused 2-term W4A4 guard (`#1260`): enables `b >= 2` so all buckets `{2,4,8,16}`
+    share identical 2-term `mxf4nvf4` arithmetic (`0-ULP` parity across bucket switches). -/
+def irMgUseSoloW4a4Fused1260Fn : FnDecl :=
+  { name := "mg_use_solo_w4a4_fused_1260_ir"
+    doc := "SSOT #1260: enables fused 2-term W4A4 `b16` kernels for `b >= 2` to guarantee 0-ULP parity across {2,4,8,16}."
+    params := [("b", .u64)]
+    body := .retBool (.le (.lit 2) (.var "b")) }
+
+/-- Hybrid Blackwell `cuBLASLt` NVFP4 eligibility extended to `lm_head` across all solo verify
+    buckets `b >= 2` (`#1260`), keeping `648 us` latency and 0-ULP parity with `b = 16`. -/
+def irMgUseLtLmHead1260Fn : FnDecl :=
+  { name := "mg_use_lt_lm_head_1260_ir"
+    doc := "SSOT #1260: extends `cuBLASLt` NVFP4 `lm_head` (`M >= 65536`) to all verify buckets `b >= 2`."
+    params := [("b", .u64), ("m", .u64), ("k", .u64), ("chunk_cap", .u64)]
+    body := .retBool
+      (.and
+        (.and
+          (.or (.and (.le (.lit 2) (.var "b")) (.le (.lit mgLtLmHeadMinMV370) (.var "m")))
+               (.and (.le (.lit 32) (.var "b")) (.lt (.lit mgLtGemvMinMV370) (.var "m"))))
+          (.le (.satMul (.ceilDiv (.var "b") (.lit mgLtPadAlignV370)) (.lit mgLtPadAlignV370))
+               (.var "chunk_cap")))
+        (.eq (.mod (.var "k") (.lit 64)) (.lit 0))) }
+
+/-- Maps solo verify bucket index `0..3` to verify width `{2, 4, 8, 16}` (`#1260`). -/
+def irMgSoloVerifyBucketWidth1260Fn : FnDecl :=
+  { name := "mg_solo_verify_bucket_width_1260_ir"
+    doc := "SSOT #1260: maps solo verify bucket index `0..3` to width `{2, 4, 8, 16}`."
+    params := [("idx", .u64)]
+    body := .retU64
+      (.ite (.eq (.var "idx") (.lit 0)) (.lit 2)
+        (.ite (.eq (.var "idx") (.lit 1)) (.lit 4)
+          (.ite (.eq (.var "idx") (.lit 2)) (.lit 8) (.lit mgDf2BlockSize)))) }
+
+/-- Maps verify width `k` to solo verify bucket index `0..3` (`#1260`). -/
+def irMgSoloVerifyBucketIdx1260Fn : FnDecl :=
+  { name := "mg_solo_verify_bucket_idx_1260_ir"
+    doc := "SSOT #1260: maps solo verify width `k` to bucket index `0..3` (`<=2->0, <=4->1, <=8->2, else 3`)."
+    params := [("k", .u64)]
+    body := .retU64
+      (.ite (.le (.var "k") (.lit 2)) (.lit 0)
+        (.ite (.le (.var "k") (.lit 4)) (.lit 1)
+          (.ite (.le (.var "k") (.lit 8)) (.lit 2) (.lit 3)))) }
+
+/-- Solo DFlash-2 adaptive bucket selector (`#1260`):
+    - Short-context guard (`pos < 8192`): always returns bucket `3` (`k = 16`, 0% short-context overhead).
+    - Long-context (`pos >= 8192`): returns argmax bucket `idx ∈ {0,1,2,3}` over fixed-point
+      expected throughputs `(r0, r1, r2, r3)` (ties favor wider `k`). -/
+def irMgSoloAdaptiveSelectBucket1260Fn : FnDecl :=
+  { name := "mg_solo_adaptive_select_bucket_1260_ir"
+    doc := "SSOT #1260: selects solo verify bucket `0..3` (`{2,4,8,16}`) by expected throughput when `pos >= 8192`, else `3` (`k=16`)."
+    params := [("pos", .u64), ("r0", .u64), ("r1", .u64), ("r2", .u64), ("r3", .u64)]
+    body := .retU64
+      (.ite (.lt (.var "pos") (.lit mgSoloAdaptiveMinPos1260))
+        (.lit 3)
+        (.ite (.and (.le (.var "r2") (.var "r3"))
+                    (.and (.le (.var "r1") (.var "r3")) (.le (.var "r0") (.var "r3"))))
+          (.lit 3)
+          (.ite (.and (.le (.var "r1") (.var "r2")) (.le (.var "r0") (.var "r2")))
+            (.lit 2)
+            (.ite (.le (.var "r0") (.var "r1"))
+              (.lit 1)
+              (.lit 0))))) }
+
 def museGlimmerSsotV370Fns : List FnDecl :=
   [ irMgDf2AdaptiveVerifyKV370Fn
   , irMgDf2VerifyYBlocksV370Fn
@@ -325,7 +403,13 @@ def museGlimmerSsotV370Fns : List FnDecl :=
   , irMgIsLongPromptV370Fn
   , irMgShouldDeferLongPromptV370Fn
   , irMgInterleaveBurstStepsV370Fn
-  , irMgPrefillStopAfterLastKv1262Fn ]
+  , irMgPrefillStopAfterLastKv1262Fn
+  , irMgUseSoloSplitkvVerify1260Fn
+  , irMgUseSoloW4a4Fused1260Fn
+  , irMgUseLtLmHead1260Fn
+  , irMgSoloVerifyBucketWidth1260Fn
+  , irMgSoloVerifyBucketIdx1260Fn
+  , irMgSoloAdaptiveSelectBucket1260Fn ]
 
 -- ============================================================================
 -- 4. Universal LowRustIR Bounds, Safety & Non-Overflow Proofs
@@ -557,5 +641,58 @@ theorem ir_mg_prefill_stop_strictly_after_all_df2_taps_1262 :
     ∀ t ∈ [1, 13, 25, 37, 49], t < mgNumLayers - 1 := by
   unfold mgNumLayers
   decide
+
+theorem ir_mg_solo_verify_bucket_bounds_1260 (env : Env) :
+    let w := evalU64 env (match irMgSoloVerifyBucketWidth1260Fn.body with
+      | .retU64 e => e | .retBool _ => .lit 0)
+    2 ≤ w ∧ w ≤ mgDf2BlockSize ∧ w % 2 = 0 := by
+  simp only [irMgSoloVerifyBucketWidth1260Fn, evalU64, evalBool, mgDf2BlockSize, u64MaxNat]
+  by_cases h0 : env.u64Val "idx" = 0
+  · simp [h0]
+  · by_cases h1 : env.u64Val "idx" = 1
+    · simp [h1]
+    · by_cases h2 : env.u64Val "idx" = 2
+      · simp [h2]
+      · simp [h0, h1, h2]
+
+theorem ir_mg_solo_adaptive_short_ctx_always_16_1260 (env : Env)
+    (hShort : env.u64Val "pos" < mgSoloAdaptiveMinPos1260) :
+    evalU64 env (match irMgSoloAdaptiveSelectBucket1260Fn.body with
+      | .retU64 e => e | .retBool _ => .lit 0) = 3 := by
+  simp only [irMgSoloAdaptiveSelectBucket1260Fn, evalU64, evalBool,
+    mgSoloAdaptiveMinPos1260, u64MaxNat] at hShort ⊢
+  simp [hShort]
+
+theorem ir_mg_solo_adaptive_select_in_bounds_1260 (env : Env) :
+    evalU64 env (match irMgSoloAdaptiveSelectBucket1260Fn.body with
+      | .retU64 e => e | .retBool _ => .lit 0) < mgSoloVerifyBuckets1260 := by
+  simp only [irMgSoloAdaptiveSelectBucket1260Fn, evalU64, evalBool,
+    mgSoloAdaptiveMinPos1260, mgSoloVerifyBuckets1260, u64MaxNat]
+  by_cases hp : env.u64Val "pos" < 8192
+  · simp [hp]
+  · by_cases h3 : env.u64Val "r2" ≤ env.u64Val "r3" ∧
+                  env.u64Val "r1" ≤ env.u64Val "r3" ∧
+                  env.u64Val "r0" ≤ env.u64Val "r3"
+    · simp [hp, h3.1, h3.2.1, h3.2.2]
+    · by_cases h2 : env.u64Val "r1" ≤ env.u64Val "r2" ∧ env.u64Val "r0" ≤ env.u64Val "r2"
+      · simp [hp, h2.1, h2.2]
+        split <;> decide
+      · by_cases h1 : env.u64Val "r0" ≤ env.u64Val "r1"
+        · simp [hp, h1]
+          repeat (first | split | decide)
+        · simp [hp, h1]
+          repeat (first | split | decide)
+
+theorem ir_mg_solo_splitkv_covers_all_buckets_1260 (idx : Nat) (isFull : Bool) :
+    let w := match idx with | 0 => 2 | 1 => 4 | 2 => 8 | _ => mgDf2BlockSize
+    let env : Env := { u64Val := fun k => if k == "b" then w else 0
+                     , boolVal := fun k => if k == "is_full" then isFull else false }
+    evalBool env (match irMgUseSoloSplitkvVerify1260Fn.body with
+      | .retBool e => e | .retU64 _ => .lit false) = true ∧
+    evalBool env (match irMgUseSoloW4a4Fused1260Fn.body with
+      | .retBool e => e | .retU64 _ => .lit false) = true := by
+  rcases idx with _ | _ | _ | _ <;>
+    simp [irMgUseSoloSplitkvVerify1260Fn, irMgUseSoloW4a4Fused1260Fn, evalBool, evalU64,
+      mgDf2BlockSize, u64MaxNat]
 
 end LeanSonic.Proofs.MuseGlimmerSsotV370

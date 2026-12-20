@@ -230,30 +230,31 @@ pub(super) struct MuseGlimmerDflash2Gpu {
     kv_k: Vec<DeviceBuf>,
     kv_v: Vec<DeviceBuf>,
     // Scratch buffers
-    pub tap_f16: DeviceBuf,        // [MG_MAX_CHUNK, 5 * 6656] FP16
-    ctx_f32: DeviceBuf,            // [MG_MAX_CHUNK, 6656] F32
-    ctx_f16: DeviceBuf,            // [MG_MAX_CHUNK, 6656] FP16
-    ctx_k_tmp: DeviceBuf,          // [MG_MAX_CHUNK, 1024] F32
-    ctx_v_tmp: DeviceBuf,          // [MG_MAX_CHUNK, 1024] F32
-    df_h: DeviceBuf,               // [16, 6656] F32
-    df_z: DeviceBuf,               // [16, 6656] F32
-    df_a_f16: DeviceBuf,           // [16, 6656] FP16
-    df_dyn: DeviceBuf,             // [16, 1664] F32
-    df_q: DeviceBuf,               // [16, 4096] F32
-    df_k: DeviceBuf,               // [16, 1024] F32
-    df_v: DeviceBuf,               // [16, 1024] F32
-    df_attn_f16: DeviceBuf,        // [16, 4096] FP16
-    df_bidir_part_o: DeviceBuf,    // [8, 16, 32, 128] F32 (Split-KV TC scratch)
-    df_bidir_part_m: DeviceBuf,    // [8, 16, 32] F32
-    df_bidir_part_l: DeviceBuf,    // [8, 16, 32] F32
-    df_bf16_part: DeviceBuf,       // [13, 16, 1664] F32 (Split-K BF16 GEMM scratch)
-    df_branch: DeviceBuf,          // [16, 6656] F32
-    df_mlp_mid_f16: DeviceBuf,     // [16, 19968] FP16
-    df_g: DeviceBuf,               // [15, 256] F32
+    pub tap_f16: DeviceBuf,         // [MG_MAX_CHUNK, 5 * 6656] FP16
+    ctx_f32: DeviceBuf,             // [MG_MAX_CHUNK, 6656] F32
+    ctx_f16: DeviceBuf,             // [MG_MAX_CHUNK, 6656] FP16
+    ctx_k_tmp: DeviceBuf,           // [MG_MAX_CHUNK, 1024] F32
+    ctx_v_tmp: DeviceBuf,           // [MG_MAX_CHUNK, 1024] F32
+    df_h: DeviceBuf,                // [16, 6656] F32
+    df_z: DeviceBuf,                // [16, 6656] F32
+    df_a_f16: DeviceBuf,            // [16, 6656] FP16
+    df_dyn: DeviceBuf,              // [16, 1664] F32
+    df_q: DeviceBuf,                // [16, 4096] F32
+    df_k: DeviceBuf,                // [16, 1024] F32
+    df_v: DeviceBuf,                // [16, 1024] F32
+    df_attn_f16: DeviceBuf,         // [16, 4096] FP16
+    df_bidir_part_o: DeviceBuf,     // [8, 16, 32, 128] F32 (Split-KV TC scratch)
+    df_bidir_part_m: DeviceBuf,     // [8, 16, 32] F32
+    df_bidir_part_l: DeviceBuf,     // [8, 16, 32] F32
+    df_bf16_part: DeviceBuf,        // [13, 16, 1664] F32 (Split-K BF16 GEMM scratch)
+    df_branch: DeviceBuf,           // [16, 6656] F32
+    df_mlp_mid_f16: DeviceBuf,      // [16, 19968] FP16
+    df_g: DeviceBuf,                // [15, 256] F32
     pub verify_logits: DeviceBuf, // [16, 202048] F32 (shared for draft 15-row logits & target 16-row verify)
     top16_part_buf: DeviceBuf,    // [15, 40, 32] F32
     cand_buf: DeviceBuf,          // [15, 32] I32
     pub draft_ids_buf: DeviceBuf, // [16] I32
+    pub draft_probs_buf: DeviceBuf, // [15] F32 top-16 softmax draft probs (#1260)
     pub target_ids_buf: DeviceBuf, // [16] I32
     // Batched multi-slot DFlash-2 scratch (`C = 1..16`)
     tap_gather_f16: DeviceBuf,      // [64, 5 * 6656] FP16
@@ -336,6 +337,7 @@ impl MuseGlimmerDflash2Gpu {
         let top16_part_buf = DeviceBuf::alloc_zeroed(ctx, max_draft_rows * DF2_CHUNKS * 32 * 4)?;
         let cand_buf = DeviceBuf::alloc_zeroed(ctx, max_draft_rows * 32 * 4)?;
         let draft_ids_buf = DeviceBuf::alloc_zeroed(ctx, DF2_BLOCK * 4)?;
+        let draft_probs_buf = DeviceBuf::alloc_zeroed(ctx, DF2_N_DRAFT * 4)?;
         let target_ids_buf = DeviceBuf::alloc_zeroed(ctx, DF2_BLOCK * 4)?;
         let tap_gather_rows = mg_df2_tap_gather_rows_v370_ir(n_slots as u64) as usize;
         let tap_gather_f16 = DeviceBuf::alloc_zeroed(ctx, tap_gather_rows * DF2_LAYERS * MG_D * 2)?;
@@ -387,6 +389,7 @@ impl MuseGlimmerDflash2Gpu {
             top16_part_buf,
             cand_buf,
             draft_ids_buf,
+            draft_probs_buf,
             target_ids_buf,
             tap_gather_f16,
             batch_anchors_buf,
@@ -1382,7 +1385,8 @@ impl MuseGlimmerDflash2Gpu {
             let mut dp = self.draft_ids_buf.ptr;
             let mut null_anc: CUdeviceptr = 0;
             let mut n_draft_arg: i32 = DF2_N_DRAFT as i32;
-            let mut params: [*mut c_void; 8] = [
+            let mut probs_ptr: CUdeviceptr = self.draft_probs_buf.ptr;
+            let mut params: [*mut c_void; 9] = [
                 (&mut anc as *mut i32).cast(),
                 (&mut cp as *mut CUdeviceptr).cast(),
                 (&mut gp as *mut CUdeviceptr).cast(),
@@ -1391,6 +1395,7 @@ impl MuseGlimmerDflash2Gpu {
                 (&mut dp as *mut CUdeviceptr).cast(),
                 (&mut null_anc as *mut CUdeviceptr).cast(),
                 (&mut n_draft_arg as *mut i32).cast(),
+                (&mut probs_ptr as *mut CUdeviceptr).cast(),
             ];
             unsafe {
                 check_cu(
@@ -1933,7 +1938,8 @@ impl MuseGlimmerDflash2Gpu {
             let mut dp = out_tok_ids_ptr;
             let mut anc_ptr = self.batch_anchors_buf.ptr;
             let mut nd = n_draft as i32;
-            let mut params: [*mut c_void; 8] = [
+            let mut null_probs: CUdeviceptr = 0;
+            let mut params: [*mut c_void; 9] = [
                 (&mut anc as *mut i32).cast(),
                 (&mut cp as *mut CUdeviceptr).cast(),
                 (&mut gp as *mut CUdeviceptr).cast(),
@@ -1942,6 +1948,7 @@ impl MuseGlimmerDflash2Gpu {
                 (&mut dp as *mut CUdeviceptr).cast(),
                 (&mut anc_ptr as *mut CUdeviceptr).cast(),
                 (&mut nd as *mut i32).cast(),
+                (&mut null_probs as *mut CUdeviceptr).cast(),
             ];
             unsafe {
                 check_cu(

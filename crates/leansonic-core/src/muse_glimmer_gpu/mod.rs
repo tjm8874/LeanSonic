@@ -24,22 +24,24 @@ use crate::cuda_ffi::{
 use crate::generated_low_ir::{
     mg_batch_max_slots_1236_ir, mg_batch_slots_valid_1236_ir, mg_df2_adaptive_verify_k_v370_ir,
     mg_df2_verify_y_blocks_v370_ir, mg_full_attn_index_1236_ir, mg_is_batched_mode_1236_ir,
-    mg_is_df2_target_layer_1236_ir, mg_is_df2_verify_batch_1236_ir, mg_is_full_attn_1236_ir,
-    mg_is_single_row_1236_ir, mg_is_w4a4_batch128_1236_ir, mg_is_w4a4_batch16_1236_ir,
-    mg_is_w4a4_batch32_1236_ir, mg_is_w4a4_batch4_1236_ir, mg_is_w4a4_batch64_1236_ir,
-    mg_lt_pad16_v370_ir, mg_non_empty_1236_ir, mg_pos_fits_ctx_1236_ir,
-    mg_prefill_stop_after_last_kv_1262_ir, mg_sliding_attn_index_1236_ir,
-    mg_slot_in_bounds_1236_ir, mg_splitkv_splits_1236_ir, mg_use_b16_splitk2_v370_ir,
-    mg_use_basin_stage_1236_ir, mg_use_lt_forward_v370_ir, mg_use_lt_gemv_v370_ir,
-    mg_use_lt_swiglu_v370_ir,
+    mg_is_df2_target_layer_1236_ir, mg_is_full_attn_1236_ir, mg_is_single_row_1236_ir,
+    mg_is_w4a4_batch128_1236_ir, mg_is_w4a4_batch16_1236_ir, mg_is_w4a4_batch32_1236_ir,
+    mg_is_w4a4_batch4_1236_ir, mg_is_w4a4_batch64_1236_ir, mg_lt_pad16_v370_ir,
+    mg_non_empty_1236_ir, mg_pos_fits_ctx_1236_ir, mg_prefill_stop_after_last_kv_1262_ir,
+    mg_sliding_attn_index_1236_ir, mg_slot_in_bounds_1236_ir,
+    mg_solo_adaptive_select_bucket_1260_ir, mg_solo_verify_bucket_idx_1260_ir,
+    mg_solo_verify_bucket_width_1260_ir, mg_splitkv_splits_1236_ir, mg_use_b16_splitk2_v370_ir,
+    mg_use_basin_stage_1236_ir, mg_use_lt_forward_v370_ir, mg_use_lt_lm_head_1260_ir,
+    mg_use_lt_swiglu_v370_ir, mg_use_solo_splitkv_verify_1260_ir, mg_use_solo_w4a4_fused_1260_ir,
 };
 use crate::generated_spec::{
     MG_DF2_BATCH_LOGITS_CAP_SSOT, MG_D_SSOT, MG_EPS_NORM_SSOT, MG_EPS_POST_NORM_SSOT,
     MG_FULL_LAYERS_SSOT, MG_FUSED_GATE_UP_DIM_SSOT, MG_FUSED_QKVG_DIM_SSOT, MG_HEADS_SSOT,
     MG_HEAD_DIM_SSOT, MG_INTER_SSOT, MG_KV_DIM_SSOT, MG_KV_HEADS_SSOT, MG_LAYERS_SSOT,
     MG_MAX_CHUNK_SSOT, MG_MAX_SPLITKV_SPLITS_SSOT, MG_MIN_SPLITKV_SPLITS_SSOT,
-    MG_MLP_MID_LT_ROWS_SSOT, MG_NORM_BUF_ROWS_SSOT, MG_Q_DIM_SSOT, MG_SWA_LAYERS_SSOT,
-    MG_SWA_RING_CAP_SSOT, MG_SWA_WINDOW_SSOT, MG_VOCAB_SSOT, MG_X1_SCRATCH_ROWS_SSOT,
+    MG_MLP_MID_LT_ROWS_SSOT, MG_NORM_BUF_ROWS_SSOT, MG_Q_DIM_SSOT, MG_SOLO_ADAPTIVE_MIN_POS_SSOT,
+    MG_SOLO_VERIFY_BUCKETS_SSOT, MG_SWA_LAYERS_SSOT, MG_SWA_RING_CAP_SSOT, MG_SWA_WINDOW_SSOT,
+    MG_VOCAB_SSOT, MG_X1_SCRATCH_ROWS_SSOT,
 };
 use crate::safetensors::ShardedSafeTensors;
 
@@ -472,9 +474,198 @@ pub struct MuseGlimmerGpuEngine {
     pos: usize,
     use_graph: bool,
     decode_graph: Option<CapturedGraphExec>,
-    verify16_graph: Option<CapturedGraphExec>,
+    verify_graphs: [Option<CapturedGraphExec>; MG_SOLO_VERIFY_BUCKETS_SSOT],
+    solo_adaptive: SoloAdaptiveVerifyController,
     batch_graphs: Vec<Option<CapturedGraphExec>>,
     df2: Option<MuseGlimmerDflash2Gpu>,
+}
+
+/// Long-context (`pos >= 8,192`) Solo DFlash-2 expected-throughput adaptive verify-width
+/// controller over buckets `{2, 4, 8, 16}` (`#1260`, clean-room `basalt#3519`).
+///
+/// Uses prefix survival products from the drafter's top-16 softmax probabilities, online ratio
+/// calibration `gamma`, and a SKU-adaptive step-time model (excluding first-time CUDA Graph
+/// capture latency) to choose `k* ∈ {2, 4, 8, 16}` via Lean 4 SSOT
+/// `mg_solo_adaptive_select_bucket_1260_ir`.
+#[derive(Debug, Clone)]
+pub struct SoloAdaptiveVerifyController {
+    gamma_num: f64,
+    gamma_den: f64,
+    bucket_ms_ema: [f64; MG_SOLO_VERIFY_BUCKETS_SSOT],
+    bucket_ms_pos: [f64; MG_SOLO_VERIFY_BUCKETS_SSOT],
+    bucket_obs: [u32; MG_SOLO_VERIFY_BUCKETS_SSOT],
+    dense_base_ms: f64,
+    enabled: bool,
+    fixed_bucket: Option<usize>,
+    pub skipped_capture_obs: u64,
+}
+
+impl SoloAdaptiveVerifyController {
+    // Hardware-calibrated relative step costs on Blackwell `mg_gqa16_splitkv_part_tc`:
+    // buckets 0..=2 (`k = 2, 4, 8`) run `grid.y = 1` (1x Global KV read), while bucket 3 (`k = 16`)
+    // runs `grid.y = 2` (2x Global KV read).
+    const DENSE_REL: [f64; MG_SOLO_VERIFY_BUCKETS_SSOT] = [1.000, 1.010, 1.032, 1.058];
+    const KV_PER_64K_REL: [f64; MG_SOLO_VERIFY_BUCKETS_SSOT] = [0.048, 0.050, 0.062, 0.105];
+
+    pub fn new(sm_count: usize) -> Self {
+        let enabled = std::env::var("LEANSONIC_MG_SOLO_ADAPTIVE").ok().as_deref() != Some("0");
+        let fixed_bucket = std::env::var("LEANSONIC_MG_SOLO_VERIFY_K")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&k| matches!(k, 2 | 4 | 8 | 16))
+            .map(|k| mg_solo_verify_bucket_idx_1260_ir(k) as usize);
+        let dense_base_ms = if sm_count >= 100 { 18.0 } else { 27.0 };
+        Self {
+            gamma_num: 1.0,
+            gamma_den: 1.0,
+            bucket_ms_ema: [0.0; MG_SOLO_VERIFY_BUCKETS_SSOT],
+            bucket_ms_pos: [0.0; MG_SOLO_VERIFY_BUCKETS_SSOT],
+            bucket_obs: [0; MG_SOLO_VERIFY_BUCKETS_SSOT],
+            dense_base_ms,
+            enabled,
+            fixed_bucket,
+            skipped_capture_obs: 0,
+        }
+    }
+
+    pub fn new_for_test(sm_count: usize, enabled: bool, fixed_k: Option<u64>) -> Self {
+        let dense_base_ms = if sm_count >= 100 { 18.0 } else { 27.0 };
+        Self {
+            gamma_num: 1.0,
+            gamma_den: 1.0,
+            bucket_ms_ema: [0.0; MG_SOLO_VERIFY_BUCKETS_SSOT],
+            bucket_ms_pos: [0.0; MG_SOLO_VERIFY_BUCKETS_SSOT],
+            bucket_obs: [0; MG_SOLO_VERIFY_BUCKETS_SSOT],
+            dense_base_ms,
+            enabled,
+            fixed_bucket: fixed_k.map(|k| mg_solo_verify_bucket_idx_1260_ir(k) as usize),
+            skipped_capture_obs: 0,
+        }
+    }
+
+    /// Resets per-prompt acceptance calibration (`gamma`) while preserving hardware timing EMAs.
+    pub fn reset_prompt_calibration(&mut self) {
+        self.gamma_num = 1.0;
+        self.gamma_den = 1.0;
+    }
+
+    #[inline]
+    pub fn should_read_probs(&self, pos: usize) -> bool {
+        self.enabled && self.fixed_bucket.is_none() && pos >= MG_SOLO_ADAPTIVE_MIN_POS_SSOT
+    }
+
+    #[inline]
+    pub fn gamma(&self) -> f64 {
+        if self.gamma_den > 1e-6 {
+            (self.gamma_num / self.gamma_den).clamp(0.35, 1.80)
+        } else {
+            1.0
+        }
+    }
+
+    #[inline]
+    pub fn estimate_step_ms(&self, idx: usize, pos: usize) -> f64 {
+        let pos64 = (pos as f64) / 65_536.0;
+        let prior = (self.dense_base_ms
+            * (Self::DENSE_REL[idx] + Self::KV_PER_64K_REL[idx] * pos64))
+            .max(0.5);
+        let obs = self.bucket_obs[idx];
+        if obs == 0 {
+            prior
+        } else {
+            let dpos64 = ((pos as f64) - self.bucket_ms_pos[idx]) / 65_536.0;
+            let shifted = (self.bucket_ms_ema[idx]
+                + self.dense_base_ms * Self::KV_PER_64K_REL[idx] * dpos64)
+                .clamp(prior * 0.65, prior * 1.50);
+            let w = (obs as f64) / (obs as f64 + 2.0);
+            ((1.0 - w) * prior + w * shifted).max(0.5)
+        }
+    }
+
+    /// Selects bucket index `0..=3` (`k ∈ {2, 4, 8, 16}`) maximizing `E[acc(k)] / T_step(pos, k)`.
+    pub fn select_bucket(&self, pos: usize, draft_probs: &[f32]) -> usize {
+        if let Some(fb) = self.fixed_bucket {
+            return fb;
+        }
+        if !self.enabled || pos < MG_SOLO_ADAPTIVE_MIN_POS_SSOT {
+            return mg_solo_adaptive_select_bucket_1260_ir(pos as u64, 0, 0, 0, 0) as usize;
+        }
+        let gamma = self.gamma();
+        let mut prefix_mass = [0.0f64; 16];
+        let mut prod = 1.0f64;
+        let mut sum = 0.0f64;
+        for (i, slot) in prefix_mass.iter_mut().enumerate().skip(1) {
+            let p = draft_probs
+                .get(i - 1)
+                .copied()
+                .filter(|v| v.is_finite())
+                .map(|v| f64::from(v.clamp(0.01, 0.999)))
+                .unwrap_or(0.5);
+            prod *= p;
+            sum += prod;
+            *slot = sum;
+        }
+        let mut rates = [0u64; MG_SOLO_VERIFY_BUCKETS_SSOT];
+        for (b, slot) in rates.iter_mut().enumerate() {
+            let k = mg_solo_verify_bucket_width_1260_ir(b as u64) as usize;
+            let exp_acc = 1.0 + gamma * prefix_mass[k - 1];
+            let step_ms = self.estimate_step_ms(b, pos);
+            *slot = ((exp_acc / step_ms) * 1_000_000.0).clamp(1.0, 1.0e12) as u64;
+        }
+        mg_solo_adaptive_select_bucket_1260_ir(pos as u64, rates[0], rates[1], rates[2], rates[3])
+            as usize
+    }
+
+    /// Updates online `gamma` calibration and (when `!captured_graph`) bucket step-time EMA.
+    pub fn observe(
+        &mut self,
+        bucket_idx: usize,
+        pos: usize,
+        draft_probs: &[f32],
+        accepted: usize,
+        cycle_ms: f64,
+        captured_graph: bool,
+    ) {
+        let k = mg_solo_verify_bucket_width_1260_ir(bucket_idx as u64) as usize;
+        let mut prod = 1.0f64;
+        let mut pred_mass = 0.0f64;
+        for i in 0..(k - 1) {
+            let p = draft_probs
+                .get(i)
+                .copied()
+                .filter(|v| v.is_finite())
+                .map(|v| f64::from(v.clamp(0.01, 0.999)))
+                .unwrap_or(0.5);
+            prod *= p;
+            pred_mass += prod;
+        }
+        self.gamma_num = 0.85 * self.gamma_num + 0.15 * (accepted as f64);
+        self.gamma_den = 0.85 * self.gamma_den + 0.15 * pred_mass;
+
+        if captured_graph {
+            self.skipped_capture_obs += 1;
+            return;
+        }
+        if !cycle_ms.is_finite() || !(0.5..=500.0).contains(&cycle_ms) {
+            return;
+        }
+        let pos64 = (pos as f64) / 65_536.0;
+        let rel = Self::DENSE_REL[bucket_idx] + Self::KV_PER_64K_REL[bucket_idx] * pos64;
+        let implied_base = (cycle_ms / rel).clamp(2.0, 200.0);
+        if self.bucket_obs.iter().all(|&c| c == 0) {
+            self.dense_base_ms = implied_base;
+        } else {
+            self.dense_base_ms = 0.80 * self.dense_base_ms + 0.20 * implied_base;
+        }
+        if self.bucket_obs[bucket_idx] == 0 {
+            self.bucket_ms_ema[bucket_idx] = cycle_ms;
+        } else {
+            self.bucket_ms_ema[bucket_idx] =
+                0.75 * self.bucket_ms_ema[bucket_idx] + 0.25 * cycle_ms;
+        }
+        self.bucket_ms_pos[bucket_idx] = pos as f64;
+        self.bucket_obs[bucket_idx] = self.bucket_obs[bucket_idx].saturating_add(1);
+    }
 }
 
 // SAFETY: `MuseGlimmerGpuEngine` owns its CUDA device allocations and modules exclusively;
@@ -849,7 +1040,8 @@ impl MuseGlimmerGpuEngine {
             pos: 0,
             use_graph: true,
             decode_graph: None,
-            verify16_graph: None,
+            verify_graphs: [None, None, None, None],
+            solo_adaptive: SoloAdaptiveVerifyController::new(sm_count),
             batch_graphs: Vec::new(),
             df2: None,
         })
@@ -880,7 +1072,7 @@ impl MuseGlimmerGpuEngine {
         self.use_graph = enable;
         if !enable {
             self.decode_graph = None;
-            self.verify16_graph = None;
+            self.verify_graphs = [None, None, None, None];
             self.batch_graphs.clear();
         }
     }
@@ -903,6 +1095,7 @@ impl MuseGlimmerGpuEngine {
         if let Some(ref mut df2) = self.df2 {
             df2.reset();
         }
+        self.solo_adaptive.reset_prompt_calibration();
     }
 
     pub fn max_slots(&self) -> usize {
@@ -928,6 +1121,7 @@ impl MuseGlimmerGpuEngine {
         if slot == 0 {
             self.pos = 0;
             self.full_pos = 0;
+            self.solo_adaptive.reset_prompt_calibration();
         }
     }
 
@@ -947,7 +1141,7 @@ impl MuseGlimmerGpuEngine {
             return Ok(());
         }
         self.decode_graph = None;
-        self.verify16_graph = None;
+        self.verify_graphs = [None, None, None, None];
         self.batch_graphs.clear();
         let full_kv_bytes = n * self.gpu_full_cap * MG_KV_DIM * 2;
         let swa_kv_bytes = n * self.swa_ring_cap * MG_KV_DIM * 2;
@@ -1272,12 +1466,12 @@ impl MuseGlimmerGpuEngine {
                     "mg_nvfp4_gemv_f32",
                 )
             }
-        } else if mg_is_w4a4_batch4_1236_ir(b as u64) {
+        } else if mg_use_solo_w4a4_fused_1260_ir(b as u64) {
             // Fast Blackwell cuBLASLt NVFP4 path:
-            // - Always for `lm_head` (`M >= 65536`, `B >= 15`): 648 us (1,167 GB/s) vs 1,283 us b16 (-1.27ms/cyc on C=1!)
+            // - Always for `lm_head` (`M >= 65536`, `B >= 2`): 648 us (1,167 GB/s) & 0-ULP parity across {2,4,8,16}!
             // - For `B >= 32` when `M > 1024`: 2x faster than b64 (skip tiny M<=1024 K/V where cuBLASLt launches <=8 CTAs!)
             let n_lt = mg_lt_pad16_v370_ir(b as u64) as u32;
-            if mg_use_lt_gemv_v370_ir(b as u64, m as u64, k as u64, self.chunk_cap as u64) {
+            if mg_use_lt_lm_head_1260_ir(b as u64, m as u64, k as u64, self.chunk_cap as u64) {
                 if let (Some(lt), Some(ws), Some(w_sc_swiz)) =
                     (&self.cublaslt, &self.lt_ws, &w.scale_swiz)
                 {
@@ -1513,7 +1707,7 @@ impl MuseGlimmerGpuEngine {
                     "mg_nvfp4_swiglu_gemv_f32",
                 )
             }
-        } else if mg_is_w4a4_batch4_1236_ir(b as u64) {
+        } else if mg_use_solo_w4a4_fused_1260_ir(b as u64) {
             let n_lt = mg_lt_pad16_v370_ir(b as u64) as u32;
             // At B=16, custom swiglu_b16 (132 us, 1,132 GB/s) beats 2x cuBLASLt (158 us); at B>=32, cuBLASLt (149 us) crushes b64 (222 us)!
             if mg_use_lt_swiglu_v370_ir(b as u64, m as u64, k as u64, self.chunk_cap as u64) {
@@ -1891,7 +2085,7 @@ impl MuseGlimmerGpuEngine {
             && self.lt_ws.is_some()
             && self.layers[0].qkvg.scale_swiz.is_some();
         let use_lt_qkvg = use_lt;
-        let use_fused_norm_quant = mg_is_w4a4_batch4_1236_ir(b as u64);
+        let use_fused_norm_quant = mg_use_solo_w4a4_fused_1260_ir(b as u64);
         let b_pad128 = b_u32.div_ceil(128) * 128;
         let qkvg_dim = MG_FUSED_QKVG_DIM_SSOT;
         let q_buf_ptr = self.qkvg_buf.ptr;
@@ -2715,10 +2909,7 @@ impl MuseGlimmerGpuEngine {
                             "mg_gqa16_flash_attn_prefill_tc",
                         )?;
                     }
-                } else if mg_is_df2_verify_batch_1236_ir(b as u64, is_full)
-                    || (!is_full && b_u32 <= 16 && mg_is_w4a4_batch16_1236_ir(b as u64))
-                    || (is_full && mg_is_single_row_1236_ir(b as u64))
-                {
+                } else if mg_use_solo_splitkv_verify_1260_ir(b as u64, is_full) {
                     // Wave-adaptive Split-KV GQA-16 Tensor Core FlashAttention-2 (#1241, v3.7.0):
                     // Also handles B=1 Global non-spec long-context decode (6x faster at 64K/128K!).
                     // SWA rings hold <= 2048+16 tokens (33 tiles of 64); 16 splits = 64 CTAs (2-3 tiles/CTA)
@@ -4465,7 +4656,175 @@ impl MuseGlimmerGpuEngine {
         Ok(out)
     }
 
-    /// Runs `n_gen` greedy decode tokens using DFlash-2 (`block_size = 16`, `15` drafts/cycle)
+    /// Runs or lazily captures the position-independent solo verify CUDA Graph for bucket
+    /// `bucket_idx ∈ 0..4` (`verify_k ∈ {2, 4, 8, 16}`, `#1260`). Returns `true` if a new graph
+    /// was captured on this call (so online timing excludes capture overhead).
+    fn run_or_capture_solo_verify(
+        &mut self,
+        stream: CUstream,
+        bucket_idx: usize,
+    ) -> Result<bool, String> {
+        let verify_k = mg_solo_verify_bucket_width_1260_ir(bucket_idx as u64) as usize;
+        let mut captured = false;
+        if self.use_graph && self.verify_graphs[bucket_idx].is_none() {
+            let draft_ids_ptr = self.df2.as_ref().unwrap().draft_ids_buf.ptr;
+            let verify_logits_ptr = self.df2.as_ref().unwrap().verify_logits.ptr;
+            let target_ids_ptr = self.df2.as_ref().unwrap().target_ids_buf.ptr;
+            let argmax_fn = self.df2.as_ref().unwrap().fns.argmax_batch;
+            let graph = CapturedGraphExec::capture(&self.ctx, |gstream| {
+                self.record_forward_on_stream(gstream, verify_k, -1, draft_ids_ptr, false, 0)?;
+                {
+                    let mut xp = self.h_buf.ptr;
+                    let mut wp = self.final_norm.ptr;
+                    let mut yp = self.norm_buf.ptr;
+                    let mut eps = MG_EPS_NORM;
+                    let mut centered: i32 = 0;
+                    let mut params: [*mut c_void; 5] = [
+                        (&mut xp as *mut CUdeviceptr).cast(),
+                        (&mut wp as *mut CUdeviceptr).cast(),
+                        (&mut yp as *mut CUdeviceptr).cast(),
+                        (&mut eps as *mut f32).cast(),
+                        (&mut centered as *mut i32).cast(),
+                    ];
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuLaunchKernel)(
+                                self.fns.rmsnorm,
+                                1,
+                                verify_k as u32,
+                                1,
+                                256,
+                                1,
+                                1,
+                                0,
+                                gstream,
+                                params.as_mut_ptr(),
+                                core::ptr::null_mut(),
+                            ),
+                            "mg_rmsnorm_f32(verify)",
+                        )?;
+                    }
+                }
+                self.launch_nvfp4_gemv(
+                    gstream,
+                    &self.lm_head,
+                    self.norm_buf.ptr,
+                    verify_logits_ptr,
+                    MG_VOCAB as i32,
+                    MG_D as i32,
+                    verify_k as u32,
+                )?;
+                {
+                    let mut lgp = verify_logits_ptr;
+                    let mut outp = target_ids_ptr;
+                    let mut params: [*mut c_void; 2] = [
+                        (&mut lgp as *mut CUdeviceptr).cast(),
+                        (&mut outp as *mut CUdeviceptr).cast(),
+                    ];
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuLaunchKernel)(
+                                argmax_fn,
+                                1,
+                                verify_k as u32,
+                                1,
+                                512,
+                                1,
+                                1,
+                                0,
+                                gstream,
+                                params.as_mut_ptr(),
+                                core::ptr::null_mut(),
+                            ),
+                            "mg_df2_argmax_batch",
+                        )?;
+                    }
+                }
+                Ok(())
+            })?;
+            self.verify_graphs[bucket_idx] = Some(graph);
+            captured = true;
+        }
+
+        if let Some(ref graph) = self.verify_graphs[bucket_idx] {
+            graph.replay()?;
+        } else {
+            let draft_ids_ptr = self.df2.as_ref().unwrap().draft_ids_buf.ptr;
+            self.record_forward_on_stream(stream, verify_k, -1, draft_ids_ptr, false, 0)?;
+            {
+                let mut xp = self.h_buf.ptr;
+                let mut wp = self.final_norm.ptr;
+                let mut yp = self.norm_buf.ptr;
+                let mut eps = MG_EPS_NORM;
+                let mut centered: i32 = 0;
+                let mut params: [*mut c_void; 5] = [
+                    (&mut xp as *mut CUdeviceptr).cast(),
+                    (&mut wp as *mut CUdeviceptr).cast(),
+                    (&mut yp as *mut CUdeviceptr).cast(),
+                    (&mut eps as *mut f32).cast(),
+                    (&mut centered as *mut i32).cast(),
+                ];
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuLaunchKernel)(
+                            self.fns.rmsnorm,
+                            1,
+                            verify_k as u32,
+                            1,
+                            256,
+                            1,
+                            1,
+                            0,
+                            stream,
+                            params.as_mut_ptr(),
+                            core::ptr::null_mut(),
+                        ),
+                        "mg_rmsnorm_f32(verify)",
+                    )?;
+                }
+            }
+            let verify_logits_ptr = self.df2.as_ref().unwrap().verify_logits.ptr;
+            self.launch_nvfp4_gemv(
+                stream,
+                &self.lm_head,
+                self.norm_buf.ptr,
+                verify_logits_ptr,
+                MG_VOCAB as i32,
+                MG_D as i32,
+                verify_k as u32,
+            )?;
+            {
+                let df2 = self.df2.as_ref().unwrap();
+                let mut lgp = df2.verify_logits.ptr;
+                let mut outp = df2.target_ids_buf.ptr;
+                let mut params: [*mut c_void; 2] = [
+                    (&mut lgp as *mut CUdeviceptr).cast(),
+                    (&mut outp as *mut CUdeviceptr).cast(),
+                ];
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuLaunchKernel)(
+                            df2.fns.argmax_batch,
+                            1,
+                            verify_k as u32,
+                            1,
+                            512,
+                            1,
+                            1,
+                            0,
+                            stream,
+                            params.as_mut_ptr(),
+                            core::ptr::null_mut(),
+                        ),
+                        "mg_df2_argmax_batch",
+                    )?;
+                }
+            }
+        }
+        Ok(captured)
+    }
+
+    /// Runs `n_gen` greedy decode tokens using DFlash-2 (`block_size = 16`, adaptive verify `{2,4,8,16}`)
     /// with exact target verification (100% bit-exact greedy parity with `decode_greedy_n`).
     /// Returns `(generated_tokens, accepted_drafts, verify_cycles)`.
     pub fn decode_dflash2_n(
@@ -4494,7 +4853,10 @@ impl MuseGlimmerGpuEngine {
         while out.len() < n_gen {
             cycles += 1;
             let stream = self.ctx.compute_stream;
-            // 1. Draft 15 tokens -> df2.draft_ids_buf = [anchor, d1..d15]
+            let pos_before = self.pos;
+            let read_probs = self.solo_adaptive.should_read_probs(pos_before);
+            let t_cycle = Instant::now();
+            // 1. Draft 15 tokens -> df2.draft_ids_buf = [anchor, d1..d15] + draft_probs_buf[0..15]
             {
                 let df2 = self.df2.take().unwrap();
                 let res = df2.draft_block(
@@ -4512,8 +4874,24 @@ impl MuseGlimmerGpuEngine {
                 res?;
             }
 
-            // 2-5. Target B=16 parallel verify + tap capture + final norm + LM Head + argmax
-            //      Captured into a position-independent CUDA Graph (`verify16_graph`) using `step_meta[1] = pos`!
+            let mut draft_probs = [0.0f32; DF2_BLOCK - 1];
+            if read_probs {
+                let pb = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        draft_probs.as_mut_ptr().cast::<u8>(),
+                        (DF2_BLOCK - 1) * 4,
+                    )
+                };
+                self.df2
+                    .as_ref()
+                    .unwrap()
+                    .draft_probs_buf
+                    .copy_to_host_bytes(pb)?;
+            }
+            let bucket_idx = self.solo_adaptive.select_bucket(pos_before, &draft_probs);
+            let verify_k = mg_solo_verify_bucket_width_1260_ir(bucket_idx as u64) as usize;
+
+            // 2-5. Target B = verify_k ∈ {2,4,8,16} parallel verify + tap capture + final norm + LM Head + argmax
             let pos_meta = [anchor as i32, self.pos as i32];
             let pos_bytes =
                 unsafe { core::slice::from_raw_parts(pos_meta.as_ptr().cast::<u8>(), 8) };
@@ -4536,177 +4914,23 @@ impl MuseGlimmerGpuEngine {
                     .copy_from_host_bytes_fenced(fpos_bytes)?;
             }
 
-            if self.use_graph && self.verify16_graph.is_none() {
-                let draft_ids_ptr = self.df2.as_ref().unwrap().draft_ids_buf.ptr;
-                let verify_logits_ptr = self.df2.as_ref().unwrap().verify_logits.ptr;
-                let target_ids_ptr = self.df2.as_ref().unwrap().target_ids_buf.ptr;
-                let argmax_fn = self.df2.as_ref().unwrap().fns.argmax_batch;
-                let graph = CapturedGraphExec::capture(&self.ctx, |gstream| {
-                    self.record_forward_on_stream(gstream, DF2_BLOCK, -1, draft_ids_ptr, false, 0)?;
-                    {
-                        let mut xp = self.h_buf.ptr;
-                        let mut wp = self.final_norm.ptr;
-                        let mut yp = self.norm_buf.ptr;
-                        let mut eps = MG_EPS_NORM;
-                        let mut centered: i32 = 0;
-                        let mut params: [*mut c_void; 5] = [
-                            (&mut xp as *mut CUdeviceptr).cast(),
-                            (&mut wp as *mut CUdeviceptr).cast(),
-                            (&mut yp as *mut CUdeviceptr).cast(),
-                            (&mut eps as *mut f32).cast(),
-                            (&mut centered as *mut i32).cast(),
-                        ];
-                        unsafe {
-                            check_cu(
-                                (self.ctx.api.cuLaunchKernel)(
-                                    self.fns.rmsnorm,
-                                    1,
-                                    DF2_BLOCK as u32,
-                                    1,
-                                    256,
-                                    1,
-                                    1,
-                                    0,
-                                    gstream,
-                                    params.as_mut_ptr(),
-                                    core::ptr::null_mut(),
-                                ),
-                                "mg_rmsnorm_f32(verify16)",
-                            )?;
-                        }
-                    }
-                    self.launch_nvfp4_gemv(
-                        gstream,
-                        &self.lm_head,
-                        self.norm_buf.ptr,
-                        verify_logits_ptr,
-                        MG_VOCAB as i32,
-                        MG_D as i32,
-                        DF2_BLOCK as u32,
-                    )?;
-                    {
-                        let mut lgp = verify_logits_ptr;
-                        let mut outp = target_ids_ptr;
-                        let mut params: [*mut c_void; 2] = [
-                            (&mut lgp as *mut CUdeviceptr).cast(),
-                            (&mut outp as *mut CUdeviceptr).cast(),
-                        ];
-                        unsafe {
-                            check_cu(
-                                (self.ctx.api.cuLaunchKernel)(
-                                    argmax_fn,
-                                    1,
-                                    DF2_BLOCK as u32,
-                                    1,
-                                    512,
-                                    1,
-                                    1,
-                                    0,
-                                    gstream,
-                                    params.as_mut_ptr(),
-                                    core::ptr::null_mut(),
-                                ),
-                                "mg_df2_argmax_batch",
-                            )?;
-                        }
-                    }
-                    Ok(())
-                })?;
-                self.verify16_graph = Some(graph);
-            }
-
-            if let Some(ref graph) = self.verify16_graph {
-                graph.replay()?;
-            } else {
-                let draft_ids_ptr = self.df2.as_ref().unwrap().draft_ids_buf.ptr;
-                self.record_forward_on_stream(stream, DF2_BLOCK, -1, draft_ids_ptr, false, 0)?;
-                {
-                    let mut xp = self.h_buf.ptr;
-                    let mut wp = self.final_norm.ptr;
-                    let mut yp = self.norm_buf.ptr;
-                    let mut eps = MG_EPS_NORM;
-                    let mut centered: i32 = 0;
-                    let mut params: [*mut c_void; 5] = [
-                        (&mut xp as *mut CUdeviceptr).cast(),
-                        (&mut wp as *mut CUdeviceptr).cast(),
-                        (&mut yp as *mut CUdeviceptr).cast(),
-                        (&mut eps as *mut f32).cast(),
-                        (&mut centered as *mut i32).cast(),
-                    ];
-                    unsafe {
-                        check_cu(
-                            (self.ctx.api.cuLaunchKernel)(
-                                self.fns.rmsnorm,
-                                1,
-                                DF2_BLOCK as u32,
-                                1,
-                                256,
-                                1,
-                                1,
-                                0,
-                                stream,
-                                params.as_mut_ptr(),
-                                core::ptr::null_mut(),
-                            ),
-                            "mg_rmsnorm_f32(verify16)",
-                        )?;
-                    }
-                }
-                let verify_logits_ptr = self.df2.as_ref().unwrap().verify_logits.ptr;
-                self.launch_nvfp4_gemv(
-                    stream,
-                    &self.lm_head,
-                    self.norm_buf.ptr,
-                    verify_logits_ptr,
-                    MG_VOCAB as i32,
-                    MG_D as i32,
-                    DF2_BLOCK as u32,
-                )?;
-                {
-                    let df2 = self.df2.as_ref().unwrap();
-                    let mut lgp = df2.verify_logits.ptr;
-                    let mut outp = df2.target_ids_buf.ptr;
-                    let mut params: [*mut c_void; 2] = [
-                        (&mut lgp as *mut CUdeviceptr).cast(),
-                        (&mut outp as *mut CUdeviceptr).cast(),
-                    ];
-                    unsafe {
-                        check_cu(
-                            (self.ctx.api.cuLaunchKernel)(
-                                df2.fns.argmax_batch,
-                                1,
-                                DF2_BLOCK as u32,
-                                1,
-                                512,
-                                1,
-                                1,
-                                0,
-                                stream,
-                                params.as_mut_ptr(),
-                                core::ptr::null_mut(),
-                            ),
-                            "mg_df2_argmax_batch",
-                        )?;
-                    }
-                }
-            }
+            let captured_graph = self.run_or_capture_solo_verify(stream, bucket_idx)?;
             self.ctx.sync_compute()?;
+            let cycle_ms = t_cycle.elapsed().as_secs_f64() * 1000.0;
 
-            // 6. Exact greedy acceptance check on host (128 bytes D2H)
+            // 6. Exact greedy acceptance check on host (`verify_k` rows)
             let mut draft_ids = [0i32; DF2_BLOCK];
             let mut target_ids = [0i32; DF2_BLOCK];
             {
                 let df2 = self.df2.as_ref().unwrap();
+                let copy_bytes = verify_k * 4;
                 let db = unsafe {
-                    core::slice::from_raw_parts_mut(
-                        draft_ids.as_mut_ptr().cast::<u8>(),
-                        DF2_BLOCK * 4,
-                    )
+                    core::slice::from_raw_parts_mut(draft_ids.as_mut_ptr().cast::<u8>(), copy_bytes)
                 };
                 let tb = unsafe {
                     core::slice::from_raw_parts_mut(
                         target_ids.as_mut_ptr().cast::<u8>(),
-                        DF2_BLOCK * 4,
+                        copy_bytes,
                     )
                 };
                 df2.draft_ids_buf.copy_to_host_bytes(db)?;
@@ -4714,12 +4938,22 @@ impl MuseGlimmerGpuEngine {
             }
 
             let mut accepted = 0usize;
-            for i in 0..(DF2_BLOCK - 1) {
+            for i in 0..(verify_k - 1) {
                 if target_ids[i] == draft_ids[i + 1] {
                     accepted += 1;
                 } else {
                     break;
                 }
+            }
+            if read_probs {
+                self.solo_adaptive.observe(
+                    bucket_idx,
+                    pos_before,
+                    &draft_probs,
+                    accepted,
+                    cycle_ms,
+                    captured_graph,
+                );
             }
             let committed = accepted + 1; // draft_ids[0..=accepted] are now committed in target KV
             total_accepted += accepted;
@@ -4840,7 +5074,7 @@ impl MuseGlimmerGpuEngine {
             return Ok((emitted, false, 0, cycles));
         }
 
-        // DFlash-2 B=16 verify CUDA Graph streaming decode
+        // DFlash-2 adaptive solo verify CUDA Graph streaming decode (`{2, 4, 8, 16}`, `#1260`)
         let mut anchor = first_tok;
         let mut total_accepted = 0usize;
         let mut cycles = 0usize;
@@ -4857,6 +5091,9 @@ impl MuseGlimmerGpuEngine {
             }
             cycles += 1;
             let stream = self.ctx.compute_stream;
+            let pos_before = self.pos;
+            let read_probs = self.solo_adaptive.should_read_probs(pos_before);
+            let t_cycle = Instant::now();
             {
                 let df2 = self.df2.take().unwrap();
                 let res = df2.draft_block(
@@ -4873,6 +5110,23 @@ impl MuseGlimmerGpuEngine {
                 self.df2 = Some(df2);
                 res?;
             }
+
+            let mut draft_probs = [0.0f32; DF2_BLOCK - 1];
+            if read_probs {
+                let pb = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        draft_probs.as_mut_ptr().cast::<u8>(),
+                        (DF2_BLOCK - 1) * 4,
+                    )
+                };
+                self.df2
+                    .as_ref()
+                    .unwrap()
+                    .draft_probs_buf
+                    .copy_to_host_bytes(pb)?;
+            }
+            let bucket_idx = self.solo_adaptive.select_bucket(pos_before, &draft_probs);
+            let verify_k = mg_solo_verify_bucket_width_1260_ir(bucket_idx as u64) as usize;
 
             let pos_meta = [anchor as i32, self.pos as i32];
             let pos_bytes =
@@ -4896,172 +5150,22 @@ impl MuseGlimmerGpuEngine {
                     .copy_from_host_bytes_fenced(fpos_bytes)?;
             }
 
-            if self.use_graph && self.verify16_graph.is_none() {
-                let draft_ids_ptr = self.df2.as_ref().unwrap().draft_ids_buf.ptr;
-                let verify_logits_ptr = self.df2.as_ref().unwrap().verify_logits.ptr;
-                let target_ids_ptr = self.df2.as_ref().unwrap().target_ids_buf.ptr;
-                let argmax_fn = self.df2.as_ref().unwrap().fns.argmax_batch;
-                let graph = CapturedGraphExec::capture(&self.ctx, |gstream| {
-                    self.record_forward_on_stream(gstream, DF2_BLOCK, -1, draft_ids_ptr, false, 0)?;
-                    {
-                        let mut xp = self.h_buf.ptr;
-                        let mut wp = self.final_norm.ptr;
-                        let mut yp = self.norm_buf.ptr;
-                        let mut eps = MG_EPS_NORM;
-                        let mut centered: i32 = 0;
-                        let mut params: [*mut c_void; 5] = [
-                            (&mut xp as *mut CUdeviceptr).cast(),
-                            (&mut wp as *mut CUdeviceptr).cast(),
-                            (&mut yp as *mut CUdeviceptr).cast(),
-                            (&mut eps as *mut f32).cast(),
-                            (&mut centered as *mut i32).cast(),
-                        ];
-                        unsafe {
-                            check_cu(
-                                (self.ctx.api.cuLaunchKernel)(
-                                    self.fns.rmsnorm,
-                                    1,
-                                    DF2_BLOCK as u32,
-                                    1,
-                                    256,
-                                    1,
-                                    1,
-                                    0,
-                                    gstream,
-                                    params.as_mut_ptr(),
-                                    core::ptr::null_mut(),
-                                ),
-                                "mg_rmsnorm_f32(verify16)",
-                            )?;
-                        }
-                    }
-                    self.launch_nvfp4_gemv(
-                        gstream,
-                        &self.lm_head,
-                        self.norm_buf.ptr,
-                        verify_logits_ptr,
-                        MG_VOCAB as i32,
-                        MG_D as i32,
-                        DF2_BLOCK as u32,
-                    )?;
-                    {
-                        let mut lgp = verify_logits_ptr;
-                        let mut outp = target_ids_ptr;
-                        let mut params: [*mut c_void; 2] = [
-                            (&mut lgp as *mut CUdeviceptr).cast(),
-                            (&mut outp as *mut CUdeviceptr).cast(),
-                        ];
-                        unsafe {
-                            check_cu(
-                                (self.ctx.api.cuLaunchKernel)(
-                                    argmax_fn,
-                                    1,
-                                    DF2_BLOCK as u32,
-                                    1,
-                                    512,
-                                    1,
-                                    1,
-                                    0,
-                                    gstream,
-                                    params.as_mut_ptr(),
-                                    core::ptr::null_mut(),
-                                ),
-                                "mg_df2_argmax_batch",
-                            )?;
-                        }
-                    }
-                    Ok(())
-                })?;
-                self.verify16_graph = Some(graph);
-            }
-
-            if let Some(ref graph) = self.verify16_graph {
-                graph.replay()?;
-            } else {
-                let draft_ids_ptr = self.df2.as_ref().unwrap().draft_ids_buf.ptr;
-                self.record_forward_on_stream(stream, DF2_BLOCK, -1, draft_ids_ptr, false, 0)?;
-                let mut xp = self.h_buf.ptr;
-                let mut wp = self.final_norm.ptr;
-                let mut yp = self.norm_buf.ptr;
-                let mut eps = MG_EPS_NORM;
-                let mut centered: i32 = 0;
-                let mut params: [*mut c_void; 5] = [
-                    (&mut xp as *mut CUdeviceptr).cast(),
-                    (&mut wp as *mut CUdeviceptr).cast(),
-                    (&mut yp as *mut CUdeviceptr).cast(),
-                    (&mut eps as *mut f32).cast(),
-                    (&mut centered as *mut i32).cast(),
-                ];
-                unsafe {
-                    check_cu(
-                        (self.ctx.api.cuLaunchKernel)(
-                            self.fns.rmsnorm,
-                            1,
-                            DF2_BLOCK as u32,
-                            1,
-                            256,
-                            1,
-                            1,
-                            0,
-                            stream,
-                            params.as_mut_ptr(),
-                            core::ptr::null_mut(),
-                        ),
-                        "mg_rmsnorm_f32(verify16)",
-                    )?;
-                }
-                let verify_logits_ptr = self.df2.as_ref().unwrap().verify_logits.ptr;
-                self.launch_nvfp4_gemv(
-                    stream,
-                    &self.lm_head,
-                    self.norm_buf.ptr,
-                    verify_logits_ptr,
-                    MG_VOCAB as i32,
-                    MG_D as i32,
-                    DF2_BLOCK as u32,
-                )?;
-                let df2 = self.df2.as_ref().unwrap();
-                let mut lgp = df2.verify_logits.ptr;
-                let mut outp = df2.target_ids_buf.ptr;
-                let mut aparams: [*mut c_void; 2] = [
-                    (&mut lgp as *mut CUdeviceptr).cast(),
-                    (&mut outp as *mut CUdeviceptr).cast(),
-                ];
-                unsafe {
-                    check_cu(
-                        (self.ctx.api.cuLaunchKernel)(
-                            df2.fns.argmax_batch,
-                            1,
-                            DF2_BLOCK as u32,
-                            1,
-                            512,
-                            1,
-                            1,
-                            0,
-                            stream,
-                            aparams.as_mut_ptr(),
-                            core::ptr::null_mut(),
-                        ),
-                        "mg_df2_argmax_batch",
-                    )?;
-                }
-            }
+            let captured_graph = self.run_or_capture_solo_verify(stream, bucket_idx)?;
             self.ctx.sync_compute()?;
+            let cycle_ms = t_cycle.elapsed().as_secs_f64() * 1000.0;
 
             let mut draft_ids = [0i32; DF2_BLOCK];
             let mut target_ids = [0i32; DF2_BLOCK];
             {
                 let df2 = self.df2.as_ref().unwrap();
+                let copy_bytes = verify_k * 4;
                 let db = unsafe {
-                    core::slice::from_raw_parts_mut(
-                        draft_ids.as_mut_ptr().cast::<u8>(),
-                        DF2_BLOCK * 4,
-                    )
+                    core::slice::from_raw_parts_mut(draft_ids.as_mut_ptr().cast::<u8>(), copy_bytes)
                 };
                 let tb = unsafe {
                     core::slice::from_raw_parts_mut(
                         target_ids.as_mut_ptr().cast::<u8>(),
-                        DF2_BLOCK * 4,
+                        copy_bytes,
                     )
                 };
                 df2.draft_ids_buf.copy_to_host_bytes(db)?;
@@ -5069,12 +5173,22 @@ impl MuseGlimmerGpuEngine {
             }
 
             let mut accepted = 0usize;
-            for i in 0..(DF2_BLOCK - 1) {
+            for i in 0..(verify_k - 1) {
                 if target_ids[i] == draft_ids[i + 1] {
                     accepted += 1;
                 } else {
                     break;
                 }
+            }
+            if read_probs {
+                self.solo_adaptive.observe(
+                    bucket_idx,
+                    pos_before,
+                    &draft_probs,
+                    accepted,
+                    cycle_ms,
+                    captured_graph,
+                );
             }
             let committed = accepted + 1;
             total_accepted += accepted;
