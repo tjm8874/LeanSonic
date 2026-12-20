@@ -654,6 +654,7 @@ def emitRustSpec : String :=
     , "pub const MG_CUBLAS_TUNE_MAX_ALGOS_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerSsotV370.mgCublasTuneMaxAlgosV370 ++ ";"
     , "pub const MG_CUBLAS_TUNE_WARMUP_ITERS_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerSsotV370.mgCublasTuneWarmupItersV370 ++ ";"
     , "pub const MG_LONG_PROMPT_INTERLEAVE_THRESHOLD_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerSsotV370.mgLongPromptInterleaveThresholdV370 ++ ";"
+    , "pub const MG_BARE_HEADER_MAX_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerSsot1236.mgBareHeaderMaxBytes1261 ++ ";"
     , ""
     , "/// SSOT CUDA 13.0 Driver API ABI, stack floor, DeviceArena & staging constants (`#1170`)."
     , "pub const CUDA_SUCCESS_SSOT: i32 = " ++ toString LeanSonic.Proofs.VramAdmission.CudaFfiSsot1170.cudaSuccessSsot1170 ++ ";"

@@ -53,6 +53,7 @@ def mgMaxSlots1236 : Nat := 16
 def mgMaxSplitKvSplits1236 : Nat := 64
 def mgMinSplitKvSplits1236 : Nat := 18
 def mgLongCtxSplitKvMin1236 : Nat := 100000
+def mgBareHeaderMaxBytes1261 : Nat := 128
 
 -- cuBLASLt NVFP4 ABI constants (CUDA 13.x `cublasLt.h` / `library_types.h`)
 def mgCublasStatusSuccess1236 : Nat := 0
@@ -406,6 +407,36 @@ def irMgChannelNextState1236Fn : FnDecl :=
         (.ite (.var "is_to_self") (.lit mgChReasoning1236) (.lit mgChVisible1236))
         (.var "cur_state"))) }
 
+def irMgBareHeaderFits1261Fn : FnDecl :=
+  { name := "mg_bare_header_fits_1261_ir"
+    doc := "SSOT #1261: bounded bare-header holdback length guard (1 <= len <= 128)."
+    params := [("len", .u64)]
+    body := .retBool (.and (.le (.lit 1) (.var "len"))
+      (.le (.var "len") (.lit mgBareHeaderMaxBytes1261))) }
+
+def irMgHeaderOrBareRecipientIsSelf1261Fn : FnDecl :=
+  { name := "mg_header_or_bare_recipient_is_self_1261_ir"
+    doc := "SSOT #1261: true iff <|message|> targets recipient=self from either Header state or a matched bare header."
+    params := [("in_header", .bool), ("header_is_self", .bool), ("bare_matched", .bool), ("bare_is_self", .bool)]
+    body := .retBool (.ite (.var "in_header")
+      (.var "header_is_self")
+      (.and (.var "bare_matched") (.var "bare_is_self"))) }
+
+def irMgChannelNextStateWithBare1261Fn : FnDecl :=
+  { name := "mg_channel_next_state_with_bare_1261_ir"
+    doc := "SSOT #1261: MgChannelDecoder transition with bare to=<recipient><|message|> detection (prevents to=self reasoning leak)."
+    params := [("cur_state", .u64), ("tok", .u64), ("header_is_self", .bool), ("bare_matched", .bool), ("bare_is_self", .bool)]
+    body := .retU64 (.ite
+      (.or (.eq (.var "tok") (.lit mgTokStart1236)) (.eq (.var "tok") (.lit mgTokEom1236)))
+      (.lit mgChHeader1236)
+      (.ite (.eq (.var "tok") (.lit mgTokMessage1236))
+        (.ite (.eq (.var "cur_state") (.lit mgChHeader1236))
+          (.ite (.var "header_is_self") (.lit mgChReasoning1236) (.lit mgChVisible1236))
+          (.ite (.var "bare_matched")
+            (.ite (.var "bare_is_self") (.lit mgChReasoning1236) (.lit mgChVisible1236))
+            (.var "cur_state")))
+        (.var "cur_state"))) }
+
 def irMgPromptExceedsCtx1236Fn : FnDecl :=
   { name := "mg_prompt_exceeds_ctx_1236_ir"
     doc := "SSOT #1236: true iff prompt ids_len + 16 >= max_ctx (pre-stream admission guard)."
@@ -476,6 +507,9 @@ def museGlimmerSsot1236Fns : List FnDecl :=
   , irMgIsChannelMessageTok1236Fn
   , irMgIsStopTok1236Fn
   , irMgChannelNextState1236Fn
+  , irMgBareHeaderFits1261Fn
+  , irMgHeaderOrBareRecipientIsSelf1261Fn
+  , irMgChannelNextStateWithBare1261Fn
   , irMgPromptExceedsCtx1236Fn
   , irMgMaxNewClamped1236Fn
   , irMgBatchMaxSlots1236Fn
@@ -580,5 +614,50 @@ theorem ir_mg_df2_ring_slot_lt_cap_1236 (env : Env) :
     evalU64 env (.mod (.var "pos") (.lit mgSwaRingCap)) < mgSwaRingCap := by
   simp only [evalU64, mgSwaRingCap, u64MaxNat]
   exact Nat.mod_lt _ (by decide)
+
+theorem ir_mg_channel_with_bare_valid_1261 (env : Env)
+    (hCur : env.u64Val "cur_state" ≤ mgChVisible1236) :
+    evalU64 env (match irMgChannelNextStateWithBare1261Fn.body with
+      | .retU64 e => e | .retBool _ => .lit 0) ≤ mgChVisible1236 := by
+  simp [irMgChannelNextStateWithBare1261Fn, evalU64, evalBool,
+    mgChHeader1236, mgChReasoning1236, mgChVisible1236, u64MaxNat] at hCur ⊢
+  repeat (split <;> try omega)
+
+theorem ir_mg_bare_to_self_never_leaks_visible_1261 (env : Env)
+    (hTok : env.u64Val "tok" = mgTokMessage1236)
+    (hSelf : (env.u64Val "cur_state" = mgChHeader1236 ∧ env.boolVal "header_is_self" = true) ∨
+             (env.u64Val "cur_state" ≠ mgChHeader1236 ∧
+              env.boolVal "bare_matched" = true ∧ env.boolVal "bare_is_self" = true)) :
+    let next := evalU64 env (match irMgChannelNextStateWithBare1261Fn.body with
+      | .retU64 e => e | .retBool _ => .lit 0)
+    next = mgChReasoning1236 ∧ next ≠ mgChVisible1236 := by
+  simp only [irMgChannelNextStateWithBare1261Fn, evalU64, evalBool, hTok,
+    mgTokMessage1236, mgTokStart1236, mgTokEom1236,
+    mgChHeader1236, mgChReasoning1236, mgChVisible1236, u64MaxNat] at hSelf ⊢
+  rcases hSelf with ⟨hHdr, hHS⟩ | ⟨hNotHdr, hBM, hBS⟩
+  · simp [hHdr, hHS]
+  · simp [hNotHdr, hBM, hBS]
+
+theorem ir_mg_bare_to_user_transitions_visible_1261 (env : Env)
+    (hTok : env.u64Val "tok" = mgTokMessage1236)
+    (hNotHdr : env.u64Val "cur_state" ≠ mgChHeader1236)
+    (hBM : env.boolVal "bare_matched" = true)
+    (hNotSelf : env.boolVal "bare_is_self" = false) :
+    evalU64 env (match irMgChannelNextStateWithBare1261Fn.body with
+      | .retU64 e => e | .retBool _ => .lit 0) = mgChVisible1236 := by
+  simp only [mgChHeader1236] at hNotHdr
+  simp [irMgChannelNextStateWithBare1261Fn, evalU64, evalBool, hTok, hNotHdr, hBM, hNotSelf,
+    mgTokMessage1236, mgTokStart1236, mgTokEom1236,
+    mgChHeader1236, mgChReasoning1236, mgChVisible1236, u64MaxNat]
+
+theorem ir_mg_stray_message_preserves_reasoning_1261 (env : Env)
+    (hTok : env.u64Val "tok" = mgTokMessage1236)
+    (hCur : env.u64Val "cur_state" = mgChReasoning1236)
+    (hNoBare : env.boolVal "bare_matched" = false) :
+    evalU64 env (match irMgChannelNextStateWithBare1261Fn.body with
+      | .retU64 e => e | .retBool _ => .lit 0) = mgChReasoning1236 := by
+  simp [irMgChannelNextStateWithBare1261Fn, evalU64, evalBool, hTok, hCur, hNoBare,
+    mgTokMessage1236, mgTokStart1236, mgTokEom1236,
+    mgChHeader1236, mgChReasoning1236, mgChVisible1236, u64MaxNat]
 
 end LeanSonic.Proofs.MuseGlimmerSsot1236

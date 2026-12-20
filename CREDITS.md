@@ -1650,3 +1650,9 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   conceptually only for fixed-point exact summation with a single final IEEE-754 RNE rounding in
   `crates/leansonic-core/src/qwen4_gpu/cert_rounding.rs` (`ExactSuperAcc`); counterexample and
   implementation authored independently with zero external code copied.
+- **Bare channel-header audit (`#1261`):** Issue report *Basalt* (`jesdga95/basalt#3490` / `#3514`,
+  MIT License — Muse-Glimmer bare `to=<recipient><|message|>` transitions without preceding
+  `<|start|>`/`<|eom|>`). LeanSonic's bounded streaming holdback decoder (`MgChannelDecoder` in
+  `crates/leansonic-cli/src/serve_muse_glimmer.rs`) and Lean 4 `LowRustIR` non-leakage proofs
+  (`ir_mg_bare_to_self_never_leaks_visible_1261` in `spec/LeanSonic/Proofs/MuseGlimmerSsot1236.lean`)
+  were authored completely from scratch; zero external code was copied.

@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "theorem_count": 7857,
+  "theorem_count": 7865,
   "module_count": 123,
   "emit_kernel_theorem_count": 57,
   "locked_theorem_count": 246,
@@ -500,6 +500,7 @@
     "MG_CUBLAS_TUNE_MAX_ALGOS_SSOT",
     "MG_CUBLAS_TUNE_WARMUP_ITERS_SSOT",
     "MG_LONG_PROMPT_INTERLEAVE_THRESHOLD_SSOT",
+    "MG_BARE_HEADER_MAX_BYTES_SSOT",
     "CUDA_SUCCESS_SSOT",
     "CU_MEMHOSTALLOC_PORTABLE_SSOT",
     "CU_MEMHOSTALLOC_DEVICEMAP_SSOT",
