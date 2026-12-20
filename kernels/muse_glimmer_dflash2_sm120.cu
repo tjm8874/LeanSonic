@@ -1283,8 +1283,10 @@ extern "C" __global__ void __launch_bounds__(128, 4) mg_df2_bidir_attn_merge(
 //    Stage 2: Grid `(15, 1)`, Block `32` -> `cand[15, 32]` (16 ids + 16 vals as bits).
 // ----------------------------------------------------------------------------
 extern "C" __global__ void __launch_bounds__(256) mg_df2_top16_part(
-    const float* __restrict__ logits,  // [15, 202048] (raw * output_multiplier)
-    float* __restrict__ part) {        // [15, 40, 32]
+    const float* __restrict__ logits,     // [R, 202048] (raw or already scaled)
+    float* __restrict__ part,             // [R, 40, 32]
+    const float* __restrict__ row_scales) // [R] optional cuBLASLt x0_gs (#1273), or nullptr
+{
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -1295,6 +1297,8 @@ extern "C" __global__ void __launch_bounds__(256) mg_df2_top16_part(
     const int i1   = (i0 + per < kDfVocab) ? (i0 + per) : kDfVocab;
     const int n    = (i1 > i0) ? (i1 - i0) : 0;
     const float* row = logits + static_cast<size_t>(r) * kDfVocab;
+    const bool apply_scale = (row_scales != nullptr);
+    const float gs = apply_scale ? row_scales[r] : 1.0f;
 
     constexpr int kPer = 20;
     const int base_id = i0 + tid;
@@ -1304,7 +1308,8 @@ extern "C" __global__ void __launch_bounds__(256) mg_df2_top16_part(
     for (int u = 0; u < kPer; ++u) {
         const int j = tid + 256 * u;
         if (j < n) {
-            rv[u] = row[base_id + 256 * u];
+            const float raw = row[base_id + 256 * u];
+            rv[u] = apply_scale ? (raw * gs) : raw;
             alive |= (1u << u);
         } else {
             rv[u] = -3.0e38f;

@@ -6609,6 +6609,14 @@ pub const fn nc_offload_ring_slot_1285_ir(seq: u64) -> u64 {
     (match (seq).checked_rem(32u64) { Some(v) => v, None => 0u64 })
 }
 
+/// SSOT #1278: returns reusable chunk-aligned prefix P for C=1 Muse-Glimmer multi-turn KV reuse, or 0 on miss.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_prefix_reuse_plan_1278_ir(old_prompt_len: u64, new_prompt_len: u64, lcp_len: u64, chunk_cap: u64, target_hw: u64, df2_commit: u64, df2_enabled: bool) -> u64 {
+    ({ let p: u64 = ((match (old_prompt_len).checked_div(chunk_cap) { Some(v) => v, None => 0u64 })).saturating_mul(chunk_cap); (if (((0u64) < (chunk_cap)) && (((0u64) < (old_prompt_len)) && (((old_prompt_len) < (new_prompt_len)) && (((lcp_len) == (old_prompt_len)) && (((0u64) < (p)) && (((target_hw) <= ((p).saturating_add(chunk_cap))) && ((!(df2_enabled)) || (((old_prompt_len) <= (df2_commit)) && ((df2_commit) <= (new_prompt_len)))))))))) { p } else { 0u64 }) })
+}
+
 /// Caps speculative draft width k by rem_new - 1 and (when thinking with budget) rem_budget - 1 (#1210).
 #[inline]
 #[rustfmt::skip]

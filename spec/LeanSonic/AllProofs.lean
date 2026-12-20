@@ -76,4 +76,5 @@ import LeanSonic.Proofs.DmtpSuffixLoopSsot1259
 import LeanSonic.Proofs.ServingHardening1275_1276
 import LeanSonic.Proofs.CertHeadAndInk2MtpSsot1274
 import LeanSonic.Proofs.NemoChonkV381Ssot1285
+import LeanSonic.Proofs.MuseGlimmerV381PerfSsot
 import LeanSonic.Export.PlanFfi

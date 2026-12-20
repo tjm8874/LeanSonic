@@ -454,6 +454,43 @@ extern "C" __global__ void mg_post_norm_res_add_f32(
     }
 }
 
+// Exact cuBLASLt 128x4 swizzle indexers (`#1286`, proven bit-exact in
+// `LeanSonic.Proofs.MuseGlimmerV381PerfSsot.mg_swiz_u32_and_u16_exact_byte_equiv_1286`).
+static __device__ __forceinline__ uint8_t mg_load_sc8(
+    const uint8_t* __restrict__ w_sc, int row, int blk, int num_k4, int is_swiz) {
+    if (!is_swiz) {
+        return w_sc[static_cast<size_t>(row) * static_cast<size_t>(num_k4 << 2) + blk];
+    }
+    const size_t tile = static_cast<size_t>(row >> 7) * static_cast<size_t>(num_k4) + static_cast<size_t>(blk >> 2);
+    const size_t b_off = (tile << 9)
+        | (static_cast<size_t>(row & 31) << 4)
+        | (static_cast<size_t>((row >> 5) & 3) << 2)
+        | static_cast<size_t>(blk & 3);
+    return w_sc[b_off];
+}
+
+static __device__ __forceinline__ uint16_t mg_load_sc16(
+    const uint8_t* __restrict__ w_sc, int row, int blk, int num_k4, int is_swiz) {
+    if (!is_swiz) {
+        return reinterpret_cast<const uint16_t*>(w_sc)[static_cast<size_t>(row) * static_cast<size_t>(num_k4 << 1) + blk];
+    }
+    const size_t tile = static_cast<size_t>(row >> 7) * static_cast<size_t>(num_k4) + static_cast<size_t>(blk >> 1);
+    const size_t u16_off = (tile << 8)
+        | (static_cast<size_t>(row & 31) << 3)
+        | (static_cast<size_t>((row >> 5) & 3) << 1)
+        | static_cast<size_t>(blk & 1);
+    return reinterpret_cast<const uint16_t*>(w_sc)[u16_off];
+}
+
+static __device__ __forceinline__ uint32_t mg_load_sc32_swiz(
+    const uint8_t* __restrict__ w_sc, int row, int k64, int num_k4) {
+    const size_t tile = static_cast<size_t>(row >> 7) * static_cast<size_t>(num_k4) + static_cast<size_t>(k64);
+    const size_t u32_off = (tile << 7)
+        | (static_cast<size_t>(row & 31) << 2)
+        | static_cast<size_t>((row >> 5) & 3);
+    return reinterpret_cast<const uint32_t*>(w_sc)[u32_off];
+}
+
 // ----------------------------------------------------------------------------
 // 4a. Low-Register SM120 NVFP4 W4A16 GEMV (`x_f16` -> `y_f32`, `B = 1`)
 //     4 warps/CTA, Block = 128, Grid = `(ceil(M / 4), 1)`.
@@ -465,24 +502,24 @@ extern "C" __global__ void __launch_bounds__(128, 8) mg_nvfp4_gemv_f32(
     const uint16_t* __restrict__ x_f16,
     float* __restrict__ y_out,
     int M,
-    int K) {
+    int K,
+    int is_swiz) {
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int out_row = static_cast<int>(blockIdx.x) * 4 + warp;
     if (out_row >= M) return;
 
     const int nblocks32 = K >> 5;
+    const int num_k4 = K >> 6;
     const uint4* row_w = reinterpret_cast<const uint4*>(
         w_u8 + static_cast<size_t>(out_row) * static_cast<size_t>(K >> 1));
-    const uint16_t* row_sc2 = reinterpret_cast<const uint16_t*>(
-        w_sc + static_cast<size_t>(out_row) * static_cast<size_t>(K >> 4));
     const uint4* x4 = reinterpret_cast<const uint4*>(x_f16); // 8 FP16 per uint4
 
     float acc = 0.0f;
     #pragma unroll 1
     for (int blk = lane; blk < nblocks32; blk += 32) {
         const uint4 wv = row_w[blk];
-        const float2 sc = fp8_e4m3x2_to_f32x2(row_sc2[blk]);
+        const float2 sc = fp8_e4m3x2_to_f32x2(mg_load_sc16(w_sc, out_row, blk, num_k4, is_swiz));
         const int xb = blk << 2;
         acc = fmaf(dot16_nvfp4_h2_f32(make_uint2(wv.x, wv.y), x4[xb],     x4[xb + 1]), sc.x, acc);
         acc = fmaf(dot16_nvfp4_h2_f32(make_uint2(wv.z, wv.w), x4[xb + 2], x4[xb + 3]), sc.y, acc);
@@ -506,7 +543,8 @@ extern "C" __global__ void __launch_bounds__(128, 8) mg_nvfp4_qkvg_gemv_f32(
     float* __restrict__ q_out,
     float* __restrict__ k_out,
     float* __restrict__ v_out,
-    float* __restrict__ g_out) {
+    float* __restrict__ g_out,
+    int is_swiz) {
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int gid = static_cast<int>(blockIdx.x) * 4 + warp;
@@ -528,17 +566,16 @@ extern "C" __global__ void __launch_bounds__(128, 8) mg_nvfp4_qkvg_gemv_f32(
     }
 
     const int nblocks32 = kMgD >> 5;
+    const int num_k4 = kMgD >> 6;
     const uint4* row_w = reinterpret_cast<const uint4*>(
         w_base + static_cast<size_t>(local_row) * (kMgD >> 1));
-    const uint16_t* row_sc2 = reinterpret_cast<const uint16_t*>(
-        s_base + static_cast<size_t>(local_row) * (kMgD >> 4));
     const uint4* x4 = reinterpret_cast<const uint4*>(x_f16);
 
     float acc = 0.0f;
     #pragma unroll 1
     for (int blk = lane; blk < nblocks32; blk += 32) {
         const uint4 wv = row_w[blk];
-        const float2 sc = fp8_e4m3x2_to_f32x2(row_sc2[blk]);
+        const float2 sc = fp8_e4m3x2_to_f32x2(mg_load_sc16(s_base, local_row, blk, num_k4, is_swiz));
         const int xb = blk << 2;
         acc = fmaf(dot16_nvfp4_h2_f32(make_uint2(wv.x, wv.y), x4[xb],     x4[xb + 1]), sc.x, acc);
         acc = fmaf(dot16_nvfp4_h2_f32(make_uint2(wv.z, wv.w), x4[xb + 2], x4[xb + 3]), sc.y, acc);
@@ -562,7 +599,8 @@ extern "C" __global__ void __launch_bounds__(128, 6) mg_nvfp4_gemm_b8_f32(
     float* __restrict__ y_out,
     int M,
     int K,
-    int B) {
+    int B,
+    int is_swiz) {
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int out_row = static_cast<int>(blockIdx.x) * 4 + warp;
@@ -571,9 +609,9 @@ extern "C" __global__ void __launch_bounds__(128, 6) mg_nvfp4_gemm_b8_f32(
     const int b_cnt = (B - b0 < 4) ? (B - b0) : 4;
 
     const int nblocks = K >> 4;
+    const int num_k4 = K >> 6;
     const uint2* row_w = reinterpret_cast<const uint2*>(
         w_u8 + static_cast<size_t>(out_row) * static_cast<size_t>(K >> 1));
-    const uint8_t* row_sc = w_sc + static_cast<size_t>(out_row) * static_cast<size_t>(nblocks);
     const int k8 = K >> 3; // uint4 stride per token
     const uint4* x_base = reinterpret_cast<const uint4*>(
         x_f16 + static_cast<size_t>(b0) * static_cast<size_t>(K));
@@ -581,7 +619,7 @@ extern "C" __global__ void __launch_bounds__(128, 6) mg_nvfp4_gemm_b8_f32(
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     for (int blk = lane; blk < nblocks; blk += 32) {
         const uint2 wv = row_w[blk];
-        const float s = fp8_e4m3_to_f32(row_sc[blk]);
+        const float s = fp8_e4m3_to_f32(mg_load_sc8(w_sc, out_row, blk, num_k4, is_swiz));
         const int xb = blk << 1;
         a0 = fmaf(dot16_nvfp4_h2_f32(wv, x_base[xb], x_base[xb + 1]), s, a0);
         if (b_cnt > 1) a1 = fmaf(dot16_nvfp4_h2_f32(wv, x_base[k8 + xb], x_base[k8 + xb + 1]), s, a1);
@@ -618,19 +656,18 @@ extern "C" __global__ void __launch_bounds__(128, 8) mg_nvfp4_swiglu_gemv_f32(
     const uint16_t* __restrict__ x_f16,
     uint16_t* __restrict__ mid_f16_out,
     int M,
-    int K) {
+    int K,
+    int is_swiz) {
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int out_row = static_cast<int>(blockIdx.x) * 4 + warp;
     if (out_row >= M) return;
 
     const int nblocks32 = K >> 5;
+    const int num_k4 = K >> 6;
     const size_t w_off = static_cast<size_t>(out_row) * static_cast<size_t>(K >> 1);
-    const size_t s_off = static_cast<size_t>(out_row) * static_cast<size_t>(K >> 4);
     const uint4* rg_w = reinterpret_cast<const uint4*>(wg_u8 + w_off);
-    const uint16_t* rg_s = reinterpret_cast<const uint16_t*>(wg_sc + s_off);
     const uint4* ru_w = reinterpret_cast<const uint4*>(wu_u8 + w_off);
-    const uint16_t* ru_s = reinterpret_cast<const uint16_t*>(wu_sc + s_off);
     const uint4* x4 = reinterpret_cast<const uint4*>(x_f16);
 
     float ag = 0.0f;
@@ -639,9 +676,9 @@ extern "C" __global__ void __launch_bounds__(128, 8) mg_nvfp4_swiglu_gemv_f32(
     for (int blk = lane; blk < nblocks32; blk += 32) {
         const int xb = blk << 2;
         const uint4 wgv = rg_w[blk];
-        const float2 sg = fp8_e4m3x2_to_f32x2(rg_s[blk]);
+        const float2 sg = fp8_e4m3x2_to_f32x2(mg_load_sc16(wg_sc, out_row, blk, num_k4, is_swiz));
         const uint4 wuv = ru_w[blk];
-        const float2 su = fp8_e4m3x2_to_f32x2(ru_s[blk]);
+        const float2 su = fp8_e4m3x2_to_f32x2(mg_load_sc16(wu_sc, out_row, blk, num_k4, is_swiz));
         {
             const uint4 x0 = x4[xb], x1 = x4[xb + 1];
             ag = fmaf(dot16_nvfp4_h2_f32(make_uint2(wgv.x, wgv.y), x0, x1), sg.x, ag);
@@ -676,7 +713,8 @@ extern "C" __global__ void __launch_bounds__(128, 6) mg_nvfp4_swiglu_b8_f32(
     uint16_t* __restrict__ mid_f16_out,
     int M,
     int K,
-    int B) {
+    int B,
+    int is_swiz) {
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int out_row = static_cast<int>(blockIdx.x) * 4 + warp;
@@ -685,12 +723,10 @@ extern "C" __global__ void __launch_bounds__(128, 6) mg_nvfp4_swiglu_b8_f32(
     const int b_cnt = (B - b0 < 4) ? (B - b0) : 4;
 
     const int nblocks = K >> 4;
+    const int num_k4 = K >> 6;
     const size_t w_off = static_cast<size_t>(out_row) * static_cast<size_t>(K >> 1);
-    const size_t s_off = static_cast<size_t>(out_row) * static_cast<size_t>(nblocks);
     const uint2* rg_w = reinterpret_cast<const uint2*>(wg_u8 + w_off);
-    const uint8_t* rg_s = wg_sc + s_off;
     const uint2* ru_w = reinterpret_cast<const uint2*>(wu_u8 + w_off);
-    const uint8_t* ru_s = wu_sc + s_off;
     const int k8 = K >> 3;
     const uint4* x_base = reinterpret_cast<const uint4*>(
         x_f16 + static_cast<size_t>(b0) * static_cast<size_t>(K));
@@ -699,9 +735,9 @@ extern "C" __global__ void __launch_bounds__(128, 6) mg_nvfp4_swiglu_b8_f32(
     float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
     for (int blk = lane; blk < nblocks; blk += 32) {
         const uint2 wgv = rg_w[blk];
-        const float sg = fp8_e4m3_to_f32(rg_s[blk]);
+        const float sg = fp8_e4m3_to_f32(mg_load_sc8(wg_sc, out_row, blk, num_k4, is_swiz));
         const uint2 wuv = ru_w[blk];
-        const float su = fp8_e4m3_to_f32(ru_s[blk]);
+        const float su = fp8_e4m3_to_f32(mg_load_sc8(wu_sc, out_row, blk, num_k4, is_swiz));
         const int xb = blk << 1;
         {
             const uint4 x0 = x_base[xb], x1 = x_base[xb + 1];
@@ -1954,24 +1990,24 @@ extern "C" __global__ void __launch_bounds__(128, 8) mg_nvfp4_lm_head_softcap_f3
     const uint8_t* __restrict__ w_sc,
     float sc2,
     const uint16_t* __restrict__ x_f16,
-    float* __restrict__ logits_out) {
+    float* __restrict__ logits_out,
+    int is_swiz) {
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int out_row = static_cast<int>(blockIdx.x) * 4 + warp;
     if (out_row >= kMgVocab) return;
 
     const int nblocks32 = kMgD >> 5;
+    const int num_k4 = kMgD >> 6;
     const uint4* row_w = reinterpret_cast<const uint4*>(
         w_u8 + static_cast<size_t>(out_row) * static_cast<size_t>(kMgD >> 1));
-    const uint16_t* row_sc2 = reinterpret_cast<const uint16_t*>(
-        w_sc + static_cast<size_t>(out_row) * static_cast<size_t>(kMgD >> 4));
     const uint4* x4 = reinterpret_cast<const uint4*>(x_f16);
 
     float acc = 0.0f;
     #pragma unroll 1
     for (int blk = lane; blk < nblocks32; blk += 32) {
         const uint4 wv = row_w[blk];
-        const float2 sc = fp8_e4m3x2_to_f32x2(row_sc2[blk]);
+        const float2 sc = fp8_e4m3x2_to_f32x2(mg_load_sc16(w_sc, out_row, blk, num_k4, is_swiz));
         const int xb = blk << 2;
         acc = fmaf(dot16_nvfp4_h2_f32(make_uint2(wv.x, wv.y), x4[xb],     x4[xb + 1]), sc.x, acc);
         acc = fmaf(dot16_nvfp4_h2_f32(make_uint2(wv.z, wv.w), x4[xb + 2], x4[xb + 3]), sc.y, acc);
@@ -2580,7 +2616,8 @@ static __device__ __forceinline__ void mg_w4a4_gemm_2term_body(
     int m_cta,
     int M,
     int K,
-    int B) {
+    int B,
+    int is_swiz) {
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;   // 0..3
     const int lane = tid & 31;
@@ -2606,6 +2643,7 @@ static __device__ __forceinline__ void mg_w4a4_gemm_2term_body(
     const int ld_c = tid & 7;       // 0..7
     const int k_u4 = K >> 5;        // K / 32
     const int k_sc_u4 = K >> 8;     // K / 256
+    const int num_k4 = K >> 6;      // K / 64
     const int n256 = K >> 8;
 
     const int gr0 = m_cta + ld_r;
@@ -2615,7 +2653,7 @@ static __device__ __forceinline__ void mg_w4a4_gemm_2term_body(
     const bool vwsc = (tid < 32) && ((m_cta + tid) < M);
     const uint4* gw0 = reinterpret_cast<const uint4*>(w_u8) + (vw0 ? (static_cast<size_t>(gr0) * k_u4 + ld_c) : 0);
     const uint4* gw1 = reinterpret_cast<const uint4*>(w_u8) + (vw1 ? (static_cast<size_t>(gr1) * k_u4 + ld_c) : 0);
-    const uint4* gwsc = reinterpret_cast<const uint4*>(w_sc) + (vwsc ? (static_cast<size_t>(m_cta + tid) * k_sc_u4) : 0);
+    const uint4* gwsc = reinterpret_cast<const uint4*>(w_sc) + ((!is_swiz && vwsc) ? (static_cast<size_t>(m_cta + tid) * k_sc_u4) : 0);
 
     const bool vxt = (ld_r < b_cnt);
     const bool vxs = (tid < 16) && (tid < b_cnt);
@@ -2630,7 +2668,11 @@ static __device__ __forceinline__ void mg_w4a4_gemm_2term_body(
         cp_async_cg_16b_zfill(&sm_w[st][ld_r + 16][ld_c * 4], gw1 + u4_off, vw1);
         cp_async_cg_16b_zfill(&sm_x0[st][ld_r][ld_c * 4],     gx0 + u4_off, vxt);
         cp_async_cg_16b_zfill(&sm_x1[st][ld_r][ld_c * 4],     gx1 + u4_off, vxt);
-        if (tid < 32) {
+        if (is_swiz) {
+            sm_wsc[st][lane][warp] = (m_cta + lane < M)
+                ? mg_load_sc32_swiz(w_sc, m_cta + lane, s256 * 4 + warp, num_k4)
+                : 0u;
+        } else if (tid < 32) {
             cp_async_cg_16b_zfill(&sm_wsc[st][tid][0], gwsc + s256, vwsc);
         }
         if (tid < 16) {
@@ -2984,7 +3026,8 @@ extern "C" __global__ void __launch_bounds__(128, 3) mg_nvfp4_w4a4_gemm_b16_spli
     int M,
     int K,
     int B,
-    int n_splits) {
+    int n_splits,
+    int is_swiz) {
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -3015,6 +3058,7 @@ extern "C" __global__ void __launch_bounds__(128, 3) mg_nvfp4_w4a4_gemm_b16_spli
     const int ld_c = tid & 7;
     const int k_u4 = K >> 5;
     const int k_sc_u4 = K >> 8;
+    const int num_k4 = K >> 6;
 
     const int gr0 = m_cta + ld_r;
     const int gr1 = m_cta + 16 + ld_r;
@@ -3023,7 +3067,7 @@ extern "C" __global__ void __launch_bounds__(128, 3) mg_nvfp4_w4a4_gemm_b16_spli
     const bool vwsc = (tid < 32) && ((m_cta + tid) < M);
     const uint4* gw0 = reinterpret_cast<const uint4*>(w_u8) + (vw0 ? (static_cast<size_t>(gr0) * k_u4 + ld_c) : 0);
     const uint4* gw1 = reinterpret_cast<const uint4*>(w_u8) + (vw1 ? (static_cast<size_t>(gr1) * k_u4 + ld_c) : 0);
-    const uint4* gwsc = reinterpret_cast<const uint4*>(w_sc) + (vwsc ? (static_cast<size_t>(m_cta + tid) * k_sc_u4) : 0);
+    const uint4* gwsc = reinterpret_cast<const uint4*>(w_sc) + ((!is_swiz && vwsc) ? (static_cast<size_t>(m_cta + tid) * k_sc_u4) : 0);
 
     const bool vxt = (ld_r < b_cnt);
     const bool vxs = (tid < 16) && (tid < b_cnt);
@@ -3038,7 +3082,11 @@ extern "C" __global__ void __launch_bounds__(128, 3) mg_nvfp4_w4a4_gemm_b16_spli
         cp_async_cg_16b_zfill(&sm_w[st][ld_r + 16][ld_c * 4], gw1 + u4_off, vw1);
         cp_async_cg_16b_zfill(&sm_x0[st][ld_r][ld_c * 4],     gx0 + u4_off, vxt);
         cp_async_cg_16b_zfill(&sm_x1[st][ld_r][ld_c * 4],     gx1 + u4_off, vxt);
-        if (tid < 32) {
+        if (is_swiz) {
+            sm_wsc[st][lane][warp] = (m_cta + lane < M)
+                ? mg_load_sc32_swiz(w_sc, m_cta + lane, s256 * 4 + warp, num_k4)
+                : 0u;
+        } else if (tid < 32) {
             cp_async_cg_16b_zfill(&sm_wsc[st][tid][0], gwsc + s256, vwsc);
         }
         if (tid < 16) {
@@ -3121,12 +3169,13 @@ extern "C" __global__ void __launch_bounds__(128, 5) mg_nvfp4_w4a4_gemm_b16(
     float* __restrict__ y_out,
     int M,
     int K,
-    int B) {
+    int B,
+    int is_swiz) {
     mg_w4a4_gemm_2term_body(
         w_u8, w_sc, w_sc2,
         x0_u8, x0_sc, x0_gs,
         x1_u8, x1_sc, x1_gs,
-        y_out, static_cast<int>(blockIdx.x) * 32, M, K, B);
+        y_out, static_cast<int>(blockIdx.x) * 32, M, K, B, is_swiz);
 }
 
 // Fused Q + K + V + O_gate (4096 + 256 + 256 + 4096 = 8704 rows -> 272 CTAs, 1 launch, 1 quant!)
@@ -3141,7 +3190,8 @@ extern "C" __global__ void __launch_bounds__(128, 5) mg_nvfp4_w4a4_qkvg_b16(
     float* __restrict__ k_out,
     float* __restrict__ v_out,
     float* __restrict__ g_out,
-    int B) {
+    int B,
+    int is_swiz) {
     const int m_glob = static_cast<int>(blockIdx.x) * 32;
     const uint8_t* w_u8;
     const uint8_t* w_sc;
@@ -3162,7 +3212,7 @@ extern "C" __global__ void __launch_bounds__(128, 5) mg_nvfp4_w4a4_qkvg_b16(
         w_u8, w_sc, w_sc2,
         x0_u8, x0_sc, x0_gs,
         x1_u8, x1_sc, x1_gs,
-        y_out, m_cta, M, kMgD, B);
+        y_out, m_cta, M, kMgD, B, is_swiz);
 }
 
 // ----------------------------------------------------------------------------
@@ -3186,7 +3236,8 @@ extern "C" __global__ void __launch_bounds__(128, 4) mg_nvfp4_w4a4_swiglu_b16(
     uint16_t* __restrict__ mid_f16_out,
     int M,
     int K,
-    int B) {
+    int B,
+    int is_swiz) {
     (void)x1_u8; (void)x1_sc; (void)x1_gs;
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -3214,6 +3265,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) mg_nvfp4_w4a4_swiglu_b16(
     const int ld_c = tid & 7;
     const int k_u4 = K >> 5;
     const int k_sc_u4 = K >> 8;
+    const int num_k4 = K >> 6;
     const int n256 = K >> 8;
 
     const int gr0 = m_cta + ld_r;
@@ -3225,8 +3277,8 @@ extern "C" __global__ void __launch_bounds__(128, 4) mg_nvfp4_w4a4_swiglu_b16(
     const uint4* gwg1 = reinterpret_cast<const uint4*>(wg_u8) + (vw1 ? (static_cast<size_t>(gr1) * k_u4 + ld_c) : 0);
     const uint4* gwu0 = reinterpret_cast<const uint4*>(wu_u8) + (vw0 ? (static_cast<size_t>(gr0) * k_u4 + ld_c) : 0);
     const uint4* gwu1 = reinterpret_cast<const uint4*>(wu_u8) + (vw1 ? (static_cast<size_t>(gr1) * k_u4 + ld_c) : 0);
-    const uint4* gwsg = reinterpret_cast<const uint4*>(wg_sc) + (vwsc ? (static_cast<size_t>(m_cta + tid) * k_sc_u4) : 0);
-    const uint4* gwsu = reinterpret_cast<const uint4*>(wu_sc) + (vwsc ? (static_cast<size_t>(m_cta + tid) * k_sc_u4) : 0);
+    const uint4* gwsg = reinterpret_cast<const uint4*>(wg_sc) + ((!is_swiz && vwsc) ? (static_cast<size_t>(m_cta + tid) * k_sc_u4) : 0);
+    const uint4* gwsu = reinterpret_cast<const uint4*>(wu_sc) + ((!is_swiz && vwsc) ? (static_cast<size_t>(m_cta + tid) * k_sc_u4) : 0);
 
     const bool vxt = (ld_r < b_cnt);
     const bool vxs = (tid < 16) && (tid < b_cnt);
@@ -3240,7 +3292,12 @@ extern "C" __global__ void __launch_bounds__(128, 4) mg_nvfp4_w4a4_swiglu_b16(
         cp_async_cg_16b_zfill(&sm_wu[st][ld_r][ld_c * 4],      gwu0 + u4_off, vw0);
         cp_async_cg_16b_zfill(&sm_wu[st][ld_r + 16][ld_c * 4], gwu1 + u4_off, vw1);
         cp_async_cg_16b_zfill(&sm_x0[st][ld_r][ld_c * 4],      gx0  + u4_off, vxt);
-        if (tid < 32) {
+        if (is_swiz) {
+            const bool vr = (m_cta + lane < M);
+            const int k64 = s256 * 4 + warp;
+            sm_wsg[st][lane][warp] = vr ? mg_load_sc32_swiz(wg_sc, m_cta + lane, k64, num_k4) : 0u;
+            sm_wsu[st][lane][warp] = vr ? mg_load_sc32_swiz(wu_sc, m_cta + lane, k64, num_k4) : 0u;
+        } else if (tid < 32) {
             cp_async_cg_16b_zfill(&sm_wsg[st][tid][0], gwsg + s256, vwsc);
             cp_async_cg_16b_zfill(&sm_wsu[st][tid][0], gwsu + s256, vwsc);
         }
@@ -3471,7 +3528,8 @@ static __device__ __forceinline__ void mg_w4a4_gemm_1term_b64_body(
     int m_cta,
     int M,
     int K,
-    int B) {
+    int B,
+    int is_swiz) {
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -3495,6 +3553,7 @@ static __device__ __forceinline__ void mg_w4a4_gemm_1term_b64_body(
     const int k_u4 = K >> 5;
     const int k_sc_u2 = K >> 7;
     const int n128 = K >> 7;
+    const int num_k4 = K >> 6;
 
     const bool vw = (m_cta + ld_r) < M;
     const bool vwsc = (tid < 64) && ((m_cta + tid) < M);
@@ -3511,7 +3570,12 @@ static __device__ __forceinline__ void mg_w4a4_gemm_1term_b64_body(
         cp_async_cg_16b_zfill(&sm_w[st][ld_r][ld_c * 4],  gw + u4_off, vw);
         cp_async_cg_16b_zfill(&sm_x0[st][ld_r][ld_c * 4], gx0 + u4_off, vxt);
         if (tid < 64) {
-            cp_async_ca_8b_zfill(&sm_wsc[st][tid][0], gwsc + s128, vwsc);
+            if (is_swiz) {
+                sm_wsc[st][tid][0] = vwsc ? mg_load_sc32_swiz(w_sc, m_cta + tid, s128 * 2, num_k4) : 0u;
+                sm_wsc[st][tid][1] = vwsc ? mg_load_sc32_swiz(w_sc, m_cta + tid, s128 * 2 + 1, num_k4) : 0u;
+            } else {
+                cp_async_ca_8b_zfill(&sm_wsc[st][tid][0], gwsc + s128, vwsc);
+            }
             cp_async_ca_8b_zfill(&sm_xs0[st][tid][0], gxs0 + s128, vxs);
         }
         cp_async_commit_group();
@@ -3592,12 +3656,13 @@ extern "C" __global__ void __launch_bounds__(256, 3) mg_nvfp4_w4a4_gemm_b64(
     float* __restrict__ y_out,
     int M,
     int K,
-    int B) {
+    int B,
+    int is_swiz) {
     (void)x1_u8; (void)x1_sc; (void)x1_gs;
     mg_w4a4_gemm_1term_b64_body(
         w_u8, w_sc, w_sc2,
         x0_u8, x0_sc, x0_gs,
-        y_out, static_cast<int>(blockIdx.y) * 64, M, K, B);
+        y_out, static_cast<int>(blockIdx.y) * 64, M, K, B, is_swiz);
 }
 
 extern "C" __global__ void __launch_bounds__(256, 3) mg_nvfp4_w4a4_qkvg_b64(
@@ -3611,7 +3676,8 @@ extern "C" __global__ void __launch_bounds__(256, 3) mg_nvfp4_w4a4_qkvg_b64(
     float* __restrict__ k_out,
     float* __restrict__ v_out,
     float* __restrict__ g_out,
-    int B) {
+    int B,
+    int is_swiz) {
     (void)x1_u8; (void)x1_sc; (void)x1_gs;
     const int m_glob = static_cast<int>(blockIdx.y) * 64;
     const uint8_t* w_u8;
@@ -3632,7 +3698,7 @@ extern "C" __global__ void __launch_bounds__(256, 3) mg_nvfp4_w4a4_qkvg_b64(
     mg_w4a4_gemm_1term_b64_body(
         w_u8, w_sc, w_sc2,
         x0_u8, x0_sc, x0_gs,
-        y_out, m_cta, M, kMgD, B);
+        y_out, m_cta, M, kMgD, B, is_swiz);
 }
 
 extern "C" __global__ void __launch_bounds__(128, 3) mg_nvfp4_w4a4_qkvg_m32_b64(
@@ -3645,7 +3711,8 @@ extern "C" __global__ void __launch_bounds__(128, 3) mg_nvfp4_w4a4_qkvg_m32_b64(
     float* __restrict__ k_out,
     float* __restrict__ v_out,
     float* __restrict__ g_out,
-    int B) {
+    int B,
+    int is_swiz) {
     const int m_glob = static_cast<int>(blockIdx.y) * 32;
     const uint8_t* w_u8;
     const uint8_t* w_sc;
@@ -3684,6 +3751,7 @@ extern "C" __global__ void __launch_bounds__(128, 3) mg_nvfp4_w4a4_qkvg_m32_b64(
     constexpr int k_u4 = K >> 5;
     constexpr int k_sc_u2 = K >> 7;
     constexpr int n128 = K >> 7;
+    constexpr int num_k4 = K >> 6;
 
     const bool vw = (m_cta + ld_r) < M;
     const bool vwsc = (tid < 32) && ((m_cta + tid) < M);
@@ -3703,7 +3771,12 @@ extern "C" __global__ void __launch_bounds__(128, 3) mg_nvfp4_w4a4_qkvg_m32_b64(
         cp_async_cg_16b_zfill(&sm_x0[st][ld_r][ld_c * 4],      gx0_lo + u4_off, vx0);
         cp_async_cg_16b_zfill(&sm_x0[st][ld_r + 32][ld_c * 4], gx0_hi + u4_off, vx1);
         if (tid < 32) {
-            cp_async_ca_8b_zfill(&sm_wsc[st][tid][0], gwsc + s128, vwsc);
+            if (is_swiz) {
+                sm_wsc[st][tid][0] = vwsc ? mg_load_sc32_swiz(w_sc, m_cta + tid, s128 * 2, num_k4) : 0u;
+                sm_wsc[st][tid][1] = vwsc ? mg_load_sc32_swiz(w_sc, m_cta + tid, s128 * 2 + 1, num_k4) : 0u;
+            } else {
+                cp_async_ca_8b_zfill(&sm_wsc[st][tid][0], gwsc + s128, vwsc);
+            }
         }
         if (tid < 64) {
             cp_async_ca_8b_zfill(&sm_xs0[st][tid][0], gxs0 + s128, vxs);
@@ -3785,7 +3858,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) mg_nvfp4_w4a4_swiglu_b64(
     uint16_t* __restrict__ mid_f16_out,
     int M,
     int K,
-    int B) {
+    int B,
+    int is_swiz) {
     (void)x1_u8; (void)x1_sc; (void)x1_gs;
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -3814,6 +3888,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) mg_nvfp4_w4a4_swiglu_b64(
     const int k_u4 = K >> 5;
     const int k_sc_u2 = K >> 7;
     const int n128 = K >> 7;
+    const int num_k4 = K >> 6;
 
     const bool vw = (m_cta + ld_r) < M;
     const bool vwsc = (tid < 64) && ((m_cta + tid) < M);
@@ -3833,8 +3908,15 @@ extern "C" __global__ void __launch_bounds__(256, 2) mg_nvfp4_w4a4_swiglu_b64(
         cp_async_cg_16b_zfill(&sm_wu[st][ld_r][ld_c * 4], gwu + u4_off, vw);
         cp_async_cg_16b_zfill(&sm_x0[st][ld_r][ld_c * 4], gx0 + u4_off, vxt);
         if (tid < 64) {
-            cp_async_ca_8b_zfill(&sm_wsg[st][tid][0], gwsg + s128, vwsc);
-            cp_async_ca_8b_zfill(&sm_wsu[st][tid][0], gwsu + s128, vwsc);
+            if (is_swiz) {
+                sm_wsg[st][tid][0] = vwsc ? mg_load_sc32_swiz(wg_sc, m_cta + tid, s128 * 2, num_k4) : 0u;
+                sm_wsg[st][tid][1] = vwsc ? mg_load_sc32_swiz(wg_sc, m_cta + tid, s128 * 2 + 1, num_k4) : 0u;
+                sm_wsu[st][tid][0] = vwsc ? mg_load_sc32_swiz(wu_sc, m_cta + tid, s128 * 2, num_k4) : 0u;
+                sm_wsu[st][tid][1] = vwsc ? mg_load_sc32_swiz(wu_sc, m_cta + tid, s128 * 2 + 1, num_k4) : 0u;
+            } else {
+                cp_async_ca_8b_zfill(&sm_wsg[st][tid][0], gwsg + s128, vwsc);
+                cp_async_ca_8b_zfill(&sm_wsu[st][tid][0], gwsu + s128, vwsc);
+            }
             cp_async_ca_8b_zfill(&sm_xs0[st][tid][0], gxs0 + s128, vxs);
         }
         cp_async_commit_group();
@@ -3935,7 +4017,8 @@ static __device__ __forceinline__ void mg_w4a4_gemm_1term_b128_body(
     int m_cta,
     int M,
     int K,
-    int B) {
+    int B,
+    int is_swiz) {
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;   // 0..7
     const int lane = tid & 31;
@@ -3960,6 +4043,7 @@ static __device__ __forceinline__ void mg_w4a4_gemm_1term_b128_body(
     const int k_u4 = K >> 5;
     const int k_sc_u2 = K >> 7;
     const int n128 = K >> 7;
+    const int num_k4 = K >> 6;
 
     const bool vw0 = (m_cta + ld_r) < M;
     const bool vw1 = (m_cta + 64 + ld_r) < M;
@@ -3982,7 +4066,12 @@ static __device__ __forceinline__ void mg_w4a4_gemm_1term_b128_body(
         cp_async_cg_16b_zfill(&sm_x0[st][ld_r][ld_c * 4],      gx0 + u4_off, vx0);
         cp_async_cg_16b_zfill(&sm_x0[st][ld_r + 64][ld_c * 4], gx1 + u4_off, vx1);
         if (tid < 128) {
-            cp_async_ca_8b_zfill(&sm_wsc[st][tid][0], gwsc + s128, vwsc);
+            if (is_swiz) {
+                sm_wsc[st][tid][0] = vwsc ? mg_load_sc32_swiz(w_sc, m_cta + tid, s128 * 2, num_k4) : 0u;
+                sm_wsc[st][tid][1] = vwsc ? mg_load_sc32_swiz(w_sc, m_cta + tid, s128 * 2 + 1, num_k4) : 0u;
+            } else {
+                cp_async_ca_8b_zfill(&sm_wsc[st][tid][0], gwsc + s128, vwsc);
+            }
             cp_async_ca_8b_zfill(&sm_xs0[st][tid][0], gxs0 + s128, vxs);
         }
         cp_async_commit_group();
@@ -4083,12 +4172,13 @@ extern "C" __global__ void __launch_bounds__(256, 2) mg_nvfp4_w4a4_gemm_b128(
     float* __restrict__ y_out,
     int M,
     int K,
-    int B) {
+    int B,
+    int is_swiz) {
     (void)x1_u8; (void)x1_sc; (void)x1_gs;
     mg_w4a4_gemm_1term_b128_body(
         w_u8, w_sc, w_sc2,
         x0_u8, x0_sc, x0_gs,
-        y_out, static_cast<int>(blockIdx.y) * 128, M, K, B);
+        y_out, static_cast<int>(blockIdx.y) * 128, M, K, B, is_swiz);
 }
 
 extern "C" __global__ void __launch_bounds__(256, 2) mg_nvfp4_w4a4_qkvg_b128(
@@ -4102,7 +4192,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) mg_nvfp4_w4a4_qkvg_b128(
     float* __restrict__ k_out,
     float* __restrict__ v_out,
     float* __restrict__ g_out,
-    int B) {
+    int B,
+    int is_swiz) {
     (void)x1_u8; (void)x1_sc; (void)x1_gs;
     const int m_glob = static_cast<int>(blockIdx.y) * 128;
     const uint8_t* w_u8;
@@ -4123,7 +4214,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) mg_nvfp4_w4a4_qkvg_b128(
     mg_w4a4_gemm_1term_b128_body(
         w_u8, w_sc, w_sc2,
         x0_u8, x0_sc, x0_gs,
-        y_out, m_cta, M, kMgD, B);
+        y_out, m_cta, M, kMgD, B, is_swiz);
 }
 
 // Ultra-Wide SwiGLU Prefill (`BM = 64`, `BN = 128`, `BK = 128`, `Block = 256`, 44 KiB SMEM!)
@@ -4144,7 +4235,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) mg_nvfp4_w4a4_swiglu_b128(
     uint16_t* __restrict__ mid_f16_out,
     int M,
     int K,
-    int B) {
+    int B,
+    int is_swiz) {
     (void)x1_u8; (void)x1_sc; (void)x1_gs;
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -4172,6 +4264,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) mg_nvfp4_w4a4_swiglu_b128(
     const int k_u4 = K >> 5;
     const int k_sc_u2 = K >> 7;
     const int n128 = K >> 7;
+    const int num_k4 = K >> 6;
 
     const bool vw = (m_cta + ld_r) < M;
     const bool vwsc = (tid < 64) && ((m_cta + tid) < M);
@@ -4194,8 +4287,15 @@ extern "C" __global__ void __launch_bounds__(256, 2) mg_nvfp4_w4a4_swiglu_b128(
         cp_async_cg_16b_zfill(&sm_x0[st][ld_r][ld_c * 4],      gx0 + u4_off, vx0);
         cp_async_cg_16b_zfill(&sm_x0[st][ld_r + 64][ld_c * 4], gx1 + u4_off, vx1);
         if (tid < 64) {
-            cp_async_ca_8b_zfill(&sm_wsg[st][tid][0], gwsg + s128, vwsc);
-            cp_async_ca_8b_zfill(&sm_wsu[st][tid][0], gwsu + s128, vwsc);
+            if (is_swiz) {
+                sm_wsg[st][tid][0] = vwsc ? mg_load_sc32_swiz(wg_sc, m_cta + tid, s128 * 2, num_k4) : 0u;
+                sm_wsg[st][tid][1] = vwsc ? mg_load_sc32_swiz(wg_sc, m_cta + tid, s128 * 2 + 1, num_k4) : 0u;
+                sm_wsu[st][tid][0] = vwsc ? mg_load_sc32_swiz(wu_sc, m_cta + tid, s128 * 2, num_k4) : 0u;
+                sm_wsu[st][tid][1] = vwsc ? mg_load_sc32_swiz(wu_sc, m_cta + tid, s128 * 2 + 1, num_k4) : 0u;
+            } else {
+                cp_async_ca_8b_zfill(&sm_wsg[st][tid][0], gwsg + s128, vwsc);
+                cp_async_ca_8b_zfill(&sm_wsu[st][tid][0], gwsu + s128, vwsc);
+            }
         }
         if (tid < 128) {
             cp_async_ca_8b_zfill(&sm_xs0[st][tid][0], gxs0 + s128, vxs);
@@ -4324,7 +4424,7 @@ extern "C" __global__ void mg_scale_rows_f32(
     int B) {
     const int b = static_cast<int>(blockIdx.y);
     if (b >= B) return;
-    const float gs = x0_gs[b];
+    const float gs = (x0_gs != nullptr) ? x0_gs[b] : 1.0f;
     const int m4 = M >> 2;
     float4* row = reinterpret_cast<float4*>(y + static_cast<size_t>(b) * M);
     for (int i = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -4345,7 +4445,7 @@ extern "C" __global__ void mg_swiglu_scale_f32_to_f16(
     int B) {
     const int b = static_cast<int>(blockIdx.y);
     if (b >= B) return;
-    const float gs = x0_gs[b];
+    const float gs = (x0_gs != nullptr) ? x0_gs[b] : 1.0f;
     const int m4 = M >> 2;
     const float4* g_row = reinterpret_cast<const float4*>(gate + static_cast<size_t>(b) * M);
     const float4* u_row = reinterpret_cast<const float4*>(up + static_cast<size_t>(b) * M);
@@ -5425,18 +5525,18 @@ extern "C" __global__ void __launch_bounds__(128, 4) mg_nvfp4_lm_head_softcap_ba
     float sc2,
     const uint16_t* __restrict__ x_f16,
     float* __restrict__ logits_out,
-    int B) {
+    int B,
+    int is_swiz) {
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int out_row = static_cast<int>(blockIdx.x) * 4 + warp;
     if (out_row >= kMgVocab) return;
 
     const int nblocks32 = kMgD >> 5;
+    const int num_k4 = kMgD >> 6;
     const int x_stride4 = kMgD >> 3;
     const uint4* row_w = reinterpret_cast<const uint4*>(
         w_u8 + static_cast<size_t>(out_row) * static_cast<size_t>(kMgD >> 1));
-    const uint16_t* row_sc2 = reinterpret_cast<const uint16_t*>(
-        w_sc + static_cast<size_t>(out_row) * static_cast<size_t>(kMgD >> 4));
     const uint4* x4 = reinterpret_cast<const uint4*>(x_f16);
 
     float acc[16];
@@ -5446,7 +5546,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) mg_nvfp4_lm_head_softcap_ba
     #pragma unroll 1
     for (int blk = lane; blk < nblocks32; blk += 32) {
         const uint4 wv = row_w[blk];
-        const float2 sc = fp8_e4m3x2_to_f32x2(row_sc2[blk]);
+        const float2 sc = fp8_e4m3x2_to_f32x2(mg_load_sc16(w_sc, out_row, blk, num_k4, is_swiz));
         const uint2 w0 = make_uint2(wv.x, wv.y);
         const uint2 w1 = make_uint2(wv.z, wv.w);
         const int xb = blk << 2;
@@ -5513,6 +5613,138 @@ extern "C" __global__ void __launch_bounds__(512, 1) mg_argmax_batch_f32(
             }
         }
         out_ids[b] = bi;
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 8k. Issue `#1273`: Fused Row-Scale + Split-Vocab Greedy Argmax (`0-ULP` Exact)
+//     Stage 1: Grid `(198, B)`, Block `256` (1,024 elems/CTA via `float4`, multiplies
+//              by `x0_gs[b]` in exact FP32 BEFORE comparison; initial `(-1.0e30f, 0)`).
+//     Stage 2: Grid `(1, B)`, Block `256` -> reduces 198 tile winners to `out_ids[b]`.
+//     Scratch: `part_v[B * 198]` + `part_i[B * 198]` inside `splitkv_m` (0 B extra VRAM!).
+// ----------------------------------------------------------------------------
+extern "C" __global__ void __launch_bounds__(256, 4) mg_scale_argmax_part_f32(
+    const float* __restrict__ raw_logits,
+    const float* __restrict__ x0_gs,
+    float* __restrict__ part_v,
+    int32_t* __restrict__ part_i,
+    int B) {
+    const int tile = static_cast<int>(blockIdx.x);
+    const int b    = static_cast<int>(blockIdx.y);
+    if (b >= B) return;
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const float gs = (x0_gs != nullptr) ? x0_gs[b] : 1.0f;
+    const int base = tile * 1024 + tid * 4;
+    const float* row = raw_logits + static_cast<size_t>(b) * kMgVocab;
+
+    float bv = -1.0e30f;
+    int bi = 0;
+    if (base + 3 < kMgVocab) {
+        const float4 v4 = *reinterpret_cast<const float4*>(row + base);
+        const float vals[4] = { v4.x * gs, v4.y * gs, v4.z * gs, v4.w * gs };
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float v = vals[j];
+            const int id = base + j;
+            if (v > bv || (v == bv && id < bi)) {
+                bv = v;
+                bi = id;
+            }
+        }
+    } else if (base < kMgVocab) {
+        for (int j = 0; j < 4 && (base + j) < kMgVocab; ++j) {
+            const float v = row[base + j] * gs;
+            const int id = base + j;
+            if (v > bv || (v == bv && id < bi)) {
+                bv = v;
+                bi = id;
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+        const int oi   = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+    __shared__ float sm_v[8];
+    __shared__ int sm_i[8];
+    if (lane == 0) {
+        sm_v[warp] = bv;
+        sm_i[warp] = bi;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float fv = sm_v[0];
+        int fi = sm_i[0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            if (sm_v[w] > fv || (sm_v[w] == fv && sm_i[w] < fi)) {
+                fv = sm_v[w];
+                fi = sm_i[w];
+            }
+        }
+        const int out_off = b * 198 + tile;
+        part_v[out_off] = fv;
+        part_i[out_off] = fi;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4) mg_scale_argmax_reduce_f32(
+    const float* __restrict__ part_v,
+    const int32_t* __restrict__ part_i,
+    int32_t* __restrict__ out_ids,
+    int B) {
+    const int b = static_cast<int>(blockIdx.y);
+    if (b >= B) return;
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int base = b * 198;
+
+    float bv = -1.0e30f;
+    int bi = 0;
+    if (tid < 198) {
+        const float v = part_v[base + tid];
+        const int id = part_i[base + tid];
+        if (v > bv || (v == bv && id < bi)) {
+            bv = v;
+            bi = id;
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+        const int oi   = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+    __shared__ float sm_v[8];
+    __shared__ int sm_i[8];
+    if (lane == 0) {
+        sm_v[warp] = bv;
+        sm_i[warp] = bi;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float fv = sm_v[0];
+        int fi = sm_i[0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            if (sm_v[w] > fv || (sm_v[w] == fv && sm_i[w] < fi)) {
+                fv = sm_v[w];
+                fi = sm_i[w];
+            }
+        }
+        out_ids[b] = fi;
     }
 }
 

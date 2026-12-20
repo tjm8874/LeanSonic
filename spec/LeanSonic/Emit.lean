@@ -51,6 +51,7 @@ import LeanSonic.Proofs.DmtpSuffixLoopSsot1259
 import LeanSonic.Proofs.ServingHardening1275_1276
 import LeanSonic.Proofs.CertHeadAndInk2MtpSsot1274
 import LeanSonic.Proofs.NemoChonkV381Ssot1285
+import LeanSonic.Proofs.MuseGlimmerV381PerfSsot
 
 open LeanSonic
 open LeanSonic.Proofs
@@ -776,6 +777,8 @@ def emitRustSpec : String :=
     , "pub const NC_TEKKEN_CLASS_MARK_SSOT: u8 = " ++ toString LeanSonic.Proofs.NemoChonkV381Ssot1285.ncTekkenClassMark1285 ++ ";"
     , "pub const NC_TEKKEN_CLASS_NUMBER_SSOT: u8 = " ++ toString LeanSonic.Proofs.NemoChonkV381Ssot1285.ncTekkenClassNumber1285 ++ ";"
     , "pub const NC_TEKKEN_CLASS_SPACE_SSOT: u8 = " ++ toString LeanSonic.Proofs.NemoChonkV381Ssot1285.ncTekkenClassSpace1285 ++ ";"
+    , "pub const MG_ARGMAX_TILE_ELEMS_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerV381PerfSsot.mgArgmaxTileElems1273 ++ ";"
+    , "pub const MG_ARGMAX_TILES_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerV381PerfSsot.mgArgmaxTiles1273 ++ ";"
     , ""
     , "/// SSOT Qwen3.8/Qwen4 Looped Adapter, DMTP & SuffixDrafter constants (`#1259`)."
     , "pub const Q38_LOOP_CORE_START_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38LoopCoreStart1259 ++ ";"
@@ -2003,6 +2006,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.ServingHardening1275_1276.servingHardening1275_1276Fns ++
         LeanSonic.Proofs.CertHeadAndInk2MtpSsot1274.certHeadAndInk2MtpSsot1274Fns ++
         LeanSonic.Proofs.NemoChonkV381Ssot1285.nemoChonkV381Ssot1285Fns ++
+        LeanSonic.Proofs.MuseGlimmerV381PerfSsot.museGlimmerV381PerfSsotFns ++
         LeanSonic.Proofs.servingSpecTail1210Fns))
   IO.FS.writeFile perfLawsJsonPath LeanSonic.Core.PerfBound.emitPerfLawsSsotJson
   IO.println s!"[leansonic-gen] Verified proofs OK -> emitted {rsPath}, {cuhPath}, {cfgRsPath}, {cfgMdPath}, {featRsPath}, {skuRsPath}, {niRsPath}, {archMdPath}, {emitKernelPath}, {lowIrRsPath}, and {perfLawsJsonPath}"

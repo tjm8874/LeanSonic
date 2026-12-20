@@ -170,6 +170,7 @@ pub(super) struct Df2KernelFns {
     pub top16_part: CUfunction,
     pub top16_merge: CUfunction,
     pub select: CUfunction,
+    #[allow(dead_code)]
     pub argmax_batch: CUfunction,
 }
 
@@ -557,6 +558,14 @@ impl MuseGlimmerDflash2Gpu {
         if slot == 0 {
             self.ctx_len = self.slot_ctx_len[0];
         }
+    }
+
+    /// Restores slot-0 logical context position to a verified reusable prefix length (`#1278`).
+    pub fn set_ctx_len_slot0(&mut self, p: usize) {
+        if let Some(p0) = self.slot_ctx_len.first_mut() {
+            *p0 = p;
+        }
+        self.ctx_len = p;
     }
 
     /// Rewinds a slot's logical DFlash-2 context cursor by `n_drop` tokens (`#1275` mid-block budget cut).
@@ -1054,7 +1063,7 @@ impl MuseGlimmerDflash2Gpu {
     /// Runs the 5-layer DFlash-2 draft block for `[anchor_tok, mask × 15]` and populates
     /// `self.draft_ids_buf` with `[anchor_tok, draft_1, ..., draft_15]`.
     #[allow(clippy::too_many_arguments)]
-    pub fn draft_block_fused<F1, F2, FQKV>(
+    pub fn draft_block_fused<F1, F2, FQKV, FLM>(
         &self,
         ctx: &Arc<CudaContextHandle>,
         stream: CUstream,
@@ -1064,6 +1073,7 @@ impl MuseGlimmerDflash2Gpu {
         launch_nvfp4: F1,
         launch_swiglu: F2,
         launch_qkv: FQKV,
+        launch_lm_head: FLM,
     ) -> Result<(), String>
     where
         F1: FnMut(
@@ -1096,6 +1106,15 @@ impl MuseGlimmerDflash2Gpu {
             CUdeviceptr,
             u32,
         ) -> Result<(), String>,
+        FLM: FnMut(
+            CUstream,
+            &Nvfp4WeightGpu,
+            CUdeviceptr,
+            CUdeviceptr,
+            i32,
+            i32,
+            u32,
+        ) -> Result<Option<CUdeviceptr>, String>,
     {
         self.draft_block_slot_inner(
             ctx,
@@ -1107,11 +1126,12 @@ impl MuseGlimmerDflash2Gpu {
             launch_nvfp4,
             launch_swiglu,
             Some(launch_qkv),
+            launch_lm_head,
         )
     }
 
     #[allow(dead_code, clippy::too_many_arguments)]
-    pub fn draft_block<F1, F2>(
+    pub fn draft_block<F1, F2, FLM>(
         &self,
         ctx: &Arc<CudaContextHandle>,
         stream: CUstream,
@@ -1120,6 +1140,7 @@ impl MuseGlimmerDflash2Gpu {
         target_lm_head: &Nvfp4WeightGpu,
         launch_nvfp4: F1,
         launch_swiglu: F2,
+        launch_lm_head: FLM,
     ) -> Result<(), String>
     where
         F1: FnMut(
@@ -1141,6 +1162,15 @@ impl MuseGlimmerDflash2Gpu {
             i32,
             u32,
         ) -> Result<(), String>,
+        FLM: FnMut(
+            CUstream,
+            &Nvfp4WeightGpu,
+            CUdeviceptr,
+            CUdeviceptr,
+            i32,
+            i32,
+            u32,
+        ) -> Result<Option<CUdeviceptr>, String>,
     {
         self.draft_block_slot(
             ctx,
@@ -1151,11 +1181,12 @@ impl MuseGlimmerDflash2Gpu {
             target_lm_head,
             launch_nvfp4,
             launch_swiglu,
+            launch_lm_head,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn draft_block_slot<F1, F2>(
+    pub fn draft_block_slot<F1, F2, FLM>(
         &self,
         ctx: &Arc<CudaContextHandle>,
         stream: CUstream,
@@ -1165,6 +1196,7 @@ impl MuseGlimmerDflash2Gpu {
         target_lm_head: &Nvfp4WeightGpu,
         launch_nvfp4: F1,
         launch_swiglu: F2,
+        launch_lm_head: FLM,
     ) -> Result<(), String>
     where
         F1: FnMut(
@@ -1186,6 +1218,15 @@ impl MuseGlimmerDflash2Gpu {
             i32,
             u32,
         ) -> Result<(), String>,
+        FLM: FnMut(
+            CUstream,
+            &Nvfp4WeightGpu,
+            CUdeviceptr,
+            CUdeviceptr,
+            i32,
+            i32,
+            u32,
+        ) -> Result<Option<CUdeviceptr>, String>,
     {
         type NoQkv = fn(
             CUstream,
@@ -1198,7 +1239,7 @@ impl MuseGlimmerDflash2Gpu {
             CUdeviceptr,
             u32,
         ) -> Result<(), String>;
-        self.draft_block_slot_inner::<F1, F2, NoQkv>(
+        self.draft_block_slot_inner::<F1, F2, NoQkv, FLM>(
             ctx,
             stream,
             slot,
@@ -1208,11 +1249,12 @@ impl MuseGlimmerDflash2Gpu {
             launch_nvfp4,
             launch_swiglu,
             None,
+            launch_lm_head,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draft_block_slot_inner<F1, F2, FQKV>(
+    fn draft_block_slot_inner<F1, F2, FQKV, FLM>(
         &self,
         ctx: &Arc<CudaContextHandle>,
         stream: CUstream,
@@ -1223,6 +1265,7 @@ impl MuseGlimmerDflash2Gpu {
         mut launch_nvfp4: F1,
         mut launch_swiglu: F2,
         mut launch_qkv_opt: Option<FQKV>,
+        mut launch_lm_head: FLM,
     ) -> Result<(), String>
     where
         F1: FnMut(
@@ -1255,6 +1298,15 @@ impl MuseGlimmerDflash2Gpu {
             CUdeviceptr,
             u32,
         ) -> Result<(), String>,
+        FLM: FnMut(
+            CUstream,
+            &Nvfp4WeightGpu,
+            CUdeviceptr,
+            CUdeviceptr,
+            i32,
+            i32,
+            u32,
+        ) -> Result<Option<CUdeviceptr>, String>,
     {
         let b_u32 = DF2_BLOCK as u32;
         // 1. Raw (un-normalized) target embedding for [anchor, mask x 15]
@@ -1634,7 +1686,9 @@ impl MuseGlimmerDflash2Gpu {
         }
 
         // 4. Target LM Head on 15 draft rows -> verify_logits[0..15, 202048]
-        launch_nvfp4(
+        //    When cuBLASLt ran unscaled (#1273), `row_scales` holds `x0_gs` (untouched by BF16 hidden_proj)
+        //    and is fused directly into `mg_df2_top16_part`, eliminating `mg_scale_rows_f32`!
+        let lm_row_scales = launch_lm_head(
             stream,
             target_lm_head,
             self.df_a_f16.ptr,
@@ -1656,13 +1710,15 @@ impl MuseGlimmerDflash2Gpu {
             DF2_N_DRAFT as i32,
         )?;
 
-        // 6. Top-16 part + merge
+        // 6. Top-16 part + merge (with optional fused row scale from #1273)
         {
             let mut lgp = self.verify_logits.ptr;
             let mut pp = self.top16_part_buf.ptr;
-            let mut params: [*mut c_void; 2] = [
+            let mut rsp: CUdeviceptr = lm_row_scales.unwrap_or(0);
+            let mut params: [*mut c_void; 3] = [
                 (&mut lgp as *mut CUdeviceptr).cast(),
                 (&mut pp as *mut CUdeviceptr).cast(),
+                (&mut rsp as *mut CUdeviceptr).cast(),
             ];
             unsafe {
                 check_cu(
@@ -1758,7 +1814,7 @@ impl MuseGlimmerDflash2Gpu {
     /// across all `C = slots.len()` active slots (`B_df = C * 16`), writing `C * verify_k`
     /// drafted token IDs (`[anchor_i, d1..d_{verify_k-1}]`) directly into `out_tok_ids_ptr`!
     #[allow(clippy::too_many_arguments)]
-    pub fn draft_block_batch<F1, F2>(
+    pub fn draft_block_batch<F1, F2, FLM>(
         &self,
         ctx: &Arc<CudaContextHandle>,
         stream: CUstream,
@@ -1771,6 +1827,7 @@ impl MuseGlimmerDflash2Gpu {
         target_lm_head: &Nvfp4WeightGpu,
         mut launch_nvfp4: F1,
         mut launch_swiglu: F2,
+        mut launch_lm_head: FLM,
     ) -> Result<(), String>
     where
         F1: FnMut(
@@ -1792,6 +1849,15 @@ impl MuseGlimmerDflash2Gpu {
             i32,
             u32,
         ) -> Result<(), String>,
+        FLM: FnMut(
+            CUstream,
+            &Nvfp4WeightGpu,
+            CUdeviceptr,
+            CUdeviceptr,
+            i32,
+            i32,
+            u32,
+        ) -> Result<Option<CUdeviceptr>, String>,
     {
         let n_slots = slots.len();
         if !mg_df2_valid_slot_count_v370_ir(n_slots as u64, self.max_slots as u64) {
@@ -2187,7 +2253,7 @@ impl MuseGlimmerDflash2Gpu {
         }
 
         // 4. Target LM Head ONCE across all `n_draft_tot <= 60` rows!
-        launch_nvfp4(
+        let lm_row_scales = launch_lm_head(
             stream,
             target_lm_head,
             self.df_a_f16.ptr,
@@ -2209,13 +2275,15 @@ impl MuseGlimmerDflash2Gpu {
             n_draft_tot as i32,
         )?;
 
-        // 6. Top-16 part + merge across all `n_draft_tot` rows
+        // 6. Top-16 part + merge across all `n_draft_tot` rows (with fused row scale from #1273)
         {
             let mut lgp = logits_scratch_ptr;
             let mut pp = self.top16_part_buf.ptr;
-            let mut params: [*mut c_void; 2] = [
+            let mut rsp: CUdeviceptr = lm_row_scales.unwrap_or(0);
+            let mut params: [*mut c_void; 3] = [
                 (&mut lgp as *mut CUdeviceptr).cast(),
                 (&mut pp as *mut CUdeviceptr).cast(),
+                (&mut rsp as *mut CUdeviceptr).cast(),
             ];
             unsafe {
                 check_cu(
