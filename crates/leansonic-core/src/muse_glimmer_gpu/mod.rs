@@ -23,17 +23,19 @@ use crate::cuda_ffi::{
 };
 use crate::generated_low_ir::{
     mg_batch_max_slots_1236_ir, mg_batch_slots_valid_1236_ir, mg_df2_adaptive_verify_k_v370_ir,
-    mg_df2_qkv_grid_x_1256_ir, mg_df2_use_kv5l_gemv_1256_ir, mg_df2_verify_y_blocks_v370_ir,
-    mg_full_attn_index_1236_ir, mg_is_batched_mode_1236_ir, mg_is_df2_target_layer_1236_ir,
-    mg_is_full_attn_1236_ir, mg_is_single_row_1236_ir, mg_is_w4a4_batch128_1236_ir,
-    mg_is_w4a4_batch16_1236_ir, mg_is_w4a4_batch32_1236_ir, mg_is_w4a4_batch4_1236_ir,
-    mg_is_w4a4_batch64_1236_ir, mg_lt_pad16_v370_ir, mg_non_empty_1236_ir, mg_pos_fits_ctx_1236_ir,
-    mg_prefill_stop_after_last_kv_1262_ir, mg_sliding_attn_index_1236_ir,
-    mg_slot_in_bounds_1236_ir, mg_solo_adaptive_select_bucket_1260_ir,
-    mg_solo_verify_bucket_idx_1260_ir, mg_solo_verify_bucket_width_1260_ir,
-    mg_splitkv_splits_1236_ir, mg_use_b16_splitk2_v370_ir, mg_use_basin_stage_1236_ir,
-    mg_use_lt_forward_v370_ir, mg_use_lt_lm_head_1260_ir, mg_use_lt_swiglu_v370_ir,
-    mg_use_solo_splitkv_verify_1260_ir, mg_use_solo_w4a4_fused_1260_ir,
+    mg_df2_qkv_grid_x_1256_ir, mg_df2_splitkv_align4_1272_ir, mg_df2_splitkv_base_splits_1272_ir,
+    mg_df2_splitkv_block_tiles_1272_ir, mg_df2_splitkv_prune_eligible_1272_ir,
+    mg_df2_splitkv_used_splits_1272_ir, mg_df2_use_kv5l_gemv_1256_ir,
+    mg_df2_verify_y_blocks_v370_ir, mg_full_attn_index_1236_ir, mg_is_batched_mode_1236_ir,
+    mg_is_df2_target_layer_1236_ir, mg_is_full_attn_1236_ir, mg_is_single_row_1236_ir,
+    mg_is_w4a4_batch128_1236_ir, mg_is_w4a4_batch16_1236_ir, mg_is_w4a4_batch32_1236_ir,
+    mg_is_w4a4_batch4_1236_ir, mg_is_w4a4_batch64_1236_ir, mg_lt_pad16_v370_ir,
+    mg_non_empty_1236_ir, mg_pos_fits_ctx_1236_ir, mg_prefill_stop_after_last_kv_1262_ir,
+    mg_sliding_attn_index_1236_ir, mg_slot_in_bounds_1236_ir,
+    mg_solo_adaptive_select_bucket_1260_ir, mg_solo_verify_bucket_idx_1260_ir,
+    mg_solo_verify_bucket_width_1260_ir, mg_splitkv_splits_1236_ir, mg_use_b16_splitk2_v370_ir,
+    mg_use_basin_stage_1236_ir, mg_use_lt_forward_v370_ir, mg_use_lt_lm_head_1260_ir,
+    mg_use_lt_swiglu_v370_ir, mg_use_solo_splitkv_verify_1260_ir, mg_use_solo_w4a4_fused_1260_ir,
 };
 use crate::generated_spec::{
     MG_DF2_BATCH_LOGITS_CAP_SSOT, MG_D_SSOT, MG_EPS_NORM_SSOT, MG_EPS_POST_NORM_SSOT,
@@ -484,7 +486,83 @@ pub struct MuseGlimmerGpuEngine {
     verify_graphs: [Option<CapturedGraphExec>; MG_SOLO_VERIFY_BUCKETS_SSOT],
     solo_adaptive: SoloAdaptiveVerifyController,
     batch_graphs: Vec<Option<CapturedGraphExec>>,
+    batched_df2_splitkv_mode: BatchedDf2SplitKvMode,
+    last_batched_df2_splits: (usize, usize),
     df2: Option<MuseGlimmerDflash2Gpu>,
+}
+
+/// Split-KV partition count selection policy for batched `DFlash-2` verification (`#1272`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchedDf2SplitKvMode {
+    /// Arm A (`main` baseline): fixed SM/capacity upper bound `S`.
+    FullBase,
+    /// Arm B (simple cap): `min(S, max_{(i,o)} T)` (still leaves empty splits when `T > S`).
+    SimpleCap,
+    /// Arm D (proposed `#1272`): exact trailing empty-split pruning `S' = max_{(i,o)} U`,
+    /// preserving `tiles_per = P` and merge reduction order identically (`0-ULP`) across all slots.
+    PrunedExact,
+    /// Arm D4 (4-aligned `#1272`): rounds `max_{(i,o)} U` up to the next multiple of 4 clamped to `S`
+    /// (`U <= S'' <= S`), avoiding `mg_gqa16_splitkv_merge`'s 4x-unroll serial remainder penalty while
+    /// preserving `tiles_per = P` and `0-ULP` reduction order identically.
+    PrunedAlign4,
+}
+
+/// Computes `(splits_full, splits_swa)` ONCE before the 52-layer batched `DFlash-2` forward pass (`#1272`).
+///
+/// Uses Lean 4 SSOT `LowRustIR` (`MuseGlimmerSsotV370.lean`) with zero D2H transfers, zero sync,
+/// and zero extra GPU buffers. Falls back to the exact base upper bound `(base_full, base_swa)`
+/// whenever `C < 2`, `BasinKV` is enabled, `verify_k ∉ {4, 8, 16}`, or any slot position is `< 0`.
+pub fn plan_batched_df2_splitkv_splits(
+    sm_count: usize,
+    verify_k: usize,
+    has_basin: bool,
+    slot_positions: &[i32],
+    mode: BatchedDf2SplitKvMode,
+) -> (usize, usize) {
+    let n_slots = slot_positions.len();
+    let y_blocks = mg_df2_verify_y_blocks_v370_ir(n_slots as u64, verify_k as u64);
+    let b = (n_slots as u64).saturating_mul(verify_k as u64);
+    let base_full = mg_df2_splitkv_base_splits_1272_ir(sm_count as u64, y_blocks, b, true);
+    let base_swa = mg_df2_splitkv_base_splits_1272_ir(sm_count as u64, y_blocks, b, false);
+    if mode == BatchedDf2SplitKvMode::FullBase
+        || !mg_df2_splitkv_prune_eligible_1272_ir(n_slots as u64, verify_k as u64, has_basin)
+        || slot_positions.iter().any(|&p| p < 0)
+    {
+        return (base_full as usize, base_swa as usize);
+    }
+    let w = (verify_k as u64).min(8);
+    let offsets: &[u64] = if verify_k > 8 { &[0, 8] } else { &[0] };
+    let mut s_full = 1u64;
+    let mut s_swa = 1u64;
+    for &pos_i32 in slot_positions {
+        let pos = pos_i32 as u64;
+        for &o in offsets {
+            let q = pos.saturating_add(o);
+            let t_full = mg_df2_splitkv_block_tiles_1272_ir(q, w, true);
+            let t_swa = mg_df2_splitkv_block_tiles_1272_ir(q, w, false);
+            match mode {
+                BatchedDf2SplitKvMode::FullBase => unreachable!(),
+                BatchedDf2SplitKvMode::SimpleCap => {
+                    s_full = s_full.max(t_full.min(base_full));
+                    s_swa = s_swa.max(t_swa.min(base_swa));
+                }
+                BatchedDf2SplitKvMode::PrunedExact | BatchedDf2SplitKvMode::PrunedAlign4 => {
+                    let u_full = mg_df2_splitkv_used_splits_1272_ir(t_full, base_full);
+                    let u_swa = mg_df2_splitkv_used_splits_1272_ir(t_swa, base_swa);
+                    s_full = s_full.max(u_full);
+                    s_swa = s_swa.max(u_swa);
+                }
+            }
+        }
+    }
+    if mode == BatchedDf2SplitKvMode::PrunedAlign4 {
+        s_full = mg_df2_splitkv_align4_1272_ir(s_full, base_full);
+        s_swa = mg_df2_splitkv_align4_1272_ir(s_swa, base_swa);
+    }
+    (
+        s_full.clamp(1, base_full) as usize,
+        s_swa.clamp(1, base_swa) as usize,
+    )
 }
 
 /// Long-context (`pos >= 8,192`) Solo DFlash-2 expected-throughput adaptive verify-width
@@ -1050,8 +1128,20 @@ impl MuseGlimmerGpuEngine {
             verify_graphs: [None, None, None, None],
             solo_adaptive: SoloAdaptiveVerifyController::new(sm_count),
             batch_graphs: Vec::new(),
+            batched_df2_splitkv_mode: BatchedDf2SplitKvMode::PrunedAlign4,
+            last_batched_df2_splits: (0, 0),
             df2: None,
         })
+    }
+
+    /// Overrides the batched `DFlash-2` Split-KV pruning policy (`#1272`, used for A/B/D parity & ABBA testing).
+    pub fn set_batched_df2_splitkv_mode(&mut self, mode: BatchedDf2SplitKvMode) {
+        self.batched_df2_splitkv_mode = mode;
+    }
+
+    /// Returns the last `(splits_full, splits_swa)` launched by `decode_batch_slots_df2`.
+    pub fn last_batched_df2_splits(&self) -> (usize, usize) {
+        self.last_batched_df2_splits
     }
 
     /// Loads the sibling `Muse-Glimmer-1.5-30B-NVFP4-assistant` DFlash-2 drafter if present.
@@ -2235,6 +2325,7 @@ impl MuseGlimmerGpuEngine {
             advance_meta,
             kv_slot,
             if batched_slots { 1 } else { 0 },
+            None,
             capture_df2_taps,
             use_basin_stage,
             prefill_kv_only,
@@ -2251,7 +2342,8 @@ impl MuseGlimmerGpuEngine {
         run_lm_head: bool,
         advance_meta: i32,
         kv_slot: usize,
-        batched_block: usize, // 0 = single-slot, 1 = batched 1-tok/slot, 16 = batched DF2 block-16/slot
+        batched_block: usize, // 0 = single-slot, 1 = batched 1-tok/slot, 4/8/16 = batched DF2 verify
+        batched_df2_splits: Option<(usize, usize)>, // `#1272`: precomputed `(splits_full, splits_swa)`
         capture_df2_taps: bool,
         use_basin_stage: bool,
         prefill_kv_only: bool,
@@ -2876,10 +2968,21 @@ impl MuseGlimmerGpuEngine {
                 let mut is_sl = is_sliding;
                 let mut cap = cache_cap;
                 let mut b_arg = b_u32 as i32;
-                let max_splits_cap = (MG_MAX_SPLITKV_SPLITS_SSOT * DF2_BLOCK) / b;
-                let b_splits = (self.sm_count * 2)
-                    .div_ceil(MG_KV_HEADS * y_blocks)
-                    .clamp(1, max_splits_cap.min(if is_full { 64 } else { 16 }));
+                let b_splits = match batched_df2_splits {
+                    Some((full_s, swa_s)) => {
+                        if is_full {
+                            full_s
+                        } else {
+                            swa_s
+                        }
+                    }
+                    None => mg_df2_splitkv_base_splits_1272_ir(
+                        self.sm_count as u64,
+                        y_blocks as u64,
+                        b as u64,
+                        is_full,
+                    ) as usize,
+                };
                 let mut splits: i32 = b_splits as i32;
                 let mut po = self.splitkv_o.ptr;
                 let mut pm = self.splitkv_m.ptr;
@@ -4616,6 +4719,16 @@ impl MuseGlimmerGpuEngine {
                 ))?;
         }
 
+        // 2b. Precompute pruned `(splits_full, splits_swa)` ONCE from host `spos` (`#1272`)
+        let planned_splits = plan_batched_df2_splitkv_splits(
+            self.sm_count,
+            verify_k,
+            self.basin_cfg.is_some(),
+            &spos[..n_slots],
+            self.batched_df2_splitkv_mode,
+        );
+        self.last_batched_df2_splits = planned_splits;
+
         // 3. Single target forward pass over all `B = n_slots * verify_k <= 64` rows!
         self.record_forward_on_stream_ex3(
             stream,
@@ -4626,6 +4739,7 @@ impl MuseGlimmerGpuEngine {
             0,
             0,
             verify_k,
+            Some(planned_splits),
             true,
             false,
             false,
@@ -5550,5 +5664,463 @@ mod tests {
         assert!(mg_batch_should_finish_1236_ir(true, true, 1, 100));
         assert!(mg_batch_should_finish_1236_ir(true, false, 10, 10));
         assert!(!mg_batch_should_finish_1236_ir(true, false, 9, 10));
+    }
+
+    #[test]
+    #[ignore = "requires Blackwell GPU and Muse-Glimmer-1.5-30B-NVFP4 weights"]
+    fn bench_1272_batched_df2_splitkv_prune() {
+        let weights = std::env::var("MG_1272_WEIGHTS_DIR")
+            .unwrap_or_else(|_| "/models/canonical/muse-glimmer-1.5-30b-nvfp4".to_string());
+        let mode_filter = std::env::var("MG_1272_SUITE").unwrap_or_else(|_| "all".to_string());
+        let max_ctx: usize = std::env::var("MG_1272_CTX")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(20480);
+        let rounds: usize = std::env::var("MG_1272_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let gen_len: usize = std::env::var("MG_1272_GEN")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(256);
+
+        let dir = Path::new(&weights);
+        let mut gpu = MuseGlimmerGpuEngine::load_from_dir(dir, max_ctx)
+            .expect("load Muse-Glimmer-1.5-30B-NVFP4");
+        assert!(
+            gpu.load_dflash2_from_dir(dir)
+                .expect("load DFlash-2 assistant"),
+            "DFlash-2 assistant must be loaded"
+        );
+        gpu.init_slots(16).expect("init 16 slots");
+
+        // Deterministic realistic-like prompt generator (varying per slot to prevent artificial aliasing).
+        let make_prompt = |len: usize, seed: u32| -> Vec<u32> {
+            let mut v = Vec::with_capacity(len);
+            let mut x = seed.wrapping_mul(2654435761).wrapping_add(101);
+            for _ in 0..len {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                // Safe non-special token range [1000..50000]
+                v.push(1000 + ((x >> 8) % 49000));
+            }
+            v
+        };
+
+        // Helper: poison `splitkv_o` with NaN to prove unused splits never contaminate merge output.
+        let poison_splitkv_o = |g: &MuseGlimmerGpuEngine| {
+            let n_floats = g.splitkv_o.byte_len / 4;
+            let nans = vec![f32::NAN; n_floats];
+            unsafe {
+                g.splitkv_o
+                    .copy_from_host_bytes(core::slice::from_raw_parts(
+                        nans.as_ptr().cast::<u8>(),
+                        g.splitkv_o.byte_len,
+                    ))
+                    .expect("poison splitkv_o with NaN");
+            }
+        };
+
+        let read_batch_logits_bytes = |g: &MuseGlimmerGpuEngine, rows: usize| -> Vec<u8> {
+            let lg = g.batch_logits_buf.as_ref().expect("batch_logits_buf");
+            let nbytes = rows * MG_VOCAB * 4;
+            let mut out = vec![0u8; nbytes];
+            lg.copy_to_host_bytes(&mut out)
+                .expect("read batch_logits_buf");
+            out
+        };
+
+        // ------------------------------------------------------------------
+        // 1. Strict 0-ULP Parity + NaN Poison + Edge Cases (mixed len, 64±1,
+        //    2048±1, non-contiguous slots, leave/rejoin)
+        // ------------------------------------------------------------------
+        if mode_filter == "all" || mode_filter == "parity" || mode_filter == "sanitizer" {
+            let parity_cases: Vec<(&str, Vec<usize>, Vec<usize>, usize)> = vec![
+                ("c2_64_minus1", vec![0, 1], vec![55, 56], 8),
+                ("c2_64_exact_plus1", vec![0, 1], vec![63, 64], 8),
+                ("c2_mixed_1000_4096", vec![0, 1], vec![1000, 4096], 10),
+                ("c2_swa_2048_edges", vec![2, 7], vec![2040, 2048], 8),
+                (
+                    "c4_short_155_noncontig",
+                    vec![1, 4, 9, 14],
+                    vec![155, 155, 155, 155],
+                    12,
+                ),
+                (
+                    "c5_mixed_k8",
+                    vec![0, 2, 5, 8, 12],
+                    vec![153, 1000, 2047, 2049, 4096],
+                    8,
+                ),
+                (
+                    "c8_k8_edges",
+                    vec![0, 1, 2, 3, 4, 5, 6, 7],
+                    vec![63, 64, 65, 155, 1024, 2047, 2048, 4096],
+                    6,
+                ),
+                ("c9_k4", vec![0, 1, 2, 3, 4, 5, 6, 7, 8], vec![153; 9], 6),
+                ("c16_short_153", (0..16).collect(), vec![153; 16], 6),
+            ];
+            let cases_to_run = if mode_filter == "sanitizer" {
+                &parity_cases[..4]
+            } else {
+                &parity_cases[..]
+            };
+            for (name, slots, lens, steps) in cases_to_run {
+                type ParityOut = (Vec<Vec<u32>>, Vec<u8>, Vec<usize>, Vec<(usize, usize)>);
+                let run_arm = |g: &mut MuseGlimmerGpuEngine,
+                               mode: BatchedDf2SplitKvMode,
+                               poison_nan: bool|
+                 -> ParityOut {
+                    g.set_batched_df2_splitkv_mode(mode);
+                    let mut anchors = Vec::with_capacity(slots.len());
+                    for (idx, (&slot, &len)) in slots.iter().zip(lens.iter()).enumerate() {
+                        g.reset_slot(slot);
+                        let p = make_prompt(len, (idx as u32) + 1);
+                        let first = g.prefill_slot(slot, &p).expect("prefill_slot");
+                        anchors.push(first);
+                    }
+                    let mut all_emitted: Vec<Vec<u32>> = anchors.iter().map(|&t| vec![t]).collect();
+                    let mut last_logits = Vec::new();
+                    let mut splits_hist = Vec::new();
+                    let verify_k = mg_df2_adaptive_verify_k_v370_ir(slots.len() as u64) as usize;
+                    for step in 0..*steps {
+                        if poison_nan {
+                            poison_splitkv_o(g);
+                        }
+                        let emitted = g
+                            .decode_batch_slots_df2(slots, &anchors)
+                            .expect("decode_batch_slots_df2");
+                        splits_hist.push(g.last_batched_df2_splits());
+                        if step + 1 == *steps {
+                            last_logits = read_batch_logits_bytes(g, slots.len() * verify_k);
+                        }
+                        for (i, toks) in emitted.into_iter().enumerate() {
+                            anchors[i] = *toks.last().expect("non-empty emitted");
+                            all_emitted[i].extend(toks);
+                        }
+                    }
+                    let final_pos: Vec<usize> = slots.iter().map(|&s| g.slot_pos[s]).collect();
+                    (all_emitted, last_logits, final_pos, splits_hist)
+                };
+
+                let (a_toks, a_lg, a_pos, a_sp) =
+                    run_arm(&mut gpu, BatchedDf2SplitKvMode::FullBase, false);
+                let (d_toks, d_lg, d_pos, d_sp) =
+                    run_arm(&mut gpu, BatchedDf2SplitKvMode::PrunedExact, true);
+                assert_eq!(
+                    a_toks, d_toks,
+                    "[1272 parity] {name}: emitted tokens differ"
+                );
+                assert_eq!(a_pos, d_pos, "[1272 parity] {name}: final slot_pos differ");
+                assert_eq!(
+                    a_lg, d_lg,
+                    "[1272 parity] {name}: final logits differ (not 0-ULP)"
+                );
+                println!(
+                    "[1272-parity] {name}: 0-ULP PASS (NaN-poisoned, A_splits={:?}, D_splits={:?}, pos={:?})",
+                    a_sp[0], d_sp[0], d_pos
+                );
+            }
+
+            // Dynamic leave + rejoin parity test (4 -> 2 -> 4 slots)
+            let run_leave_rejoin = |g: &mut MuseGlimmerGpuEngine,
+                                    mode: BatchedDf2SplitKvMode|
+             -> Vec<Vec<u32>> {
+                g.set_batched_df2_splitkv_mode(mode);
+                let mut anchors = [0u32; 4];
+                for (s, anchor) in anchors.iter_mut().enumerate() {
+                    g.reset_slot(s);
+                    let p = make_prompt(155 + s * 64, (s as u32) + 7);
+                    *anchor = g.prefill_slot(s, &p).expect("prefill_slot");
+                }
+                let mut hist: Vec<Vec<u32>> = (0..4).map(|s| vec![anchors[s]]).collect();
+                // Phase 1: all 4 active
+                for _ in 0..4 {
+                    let out = g.decode_batch_slots_df2(&[0, 1, 2, 3], &anchors).unwrap();
+                    for s in 0..4 {
+                        anchors[s] = *out[s].last().unwrap();
+                        hist[s].extend(&out[s]);
+                    }
+                }
+                // Phase 2: slots 1 & 2 leave, only [0, 3] run
+                for _ in 0..4 {
+                    let out = g
+                        .decode_batch_slots_df2(&[0, 3], &[anchors[0], anchors[3]])
+                        .unwrap();
+                    anchors[0] = *out[0].last().unwrap();
+                    anchors[3] = *out[1].last().unwrap();
+                    hist[0].extend(&out[0]);
+                    hist[3].extend(&out[1]);
+                }
+                // Phase 3: slot 1 rejoins with a fresh 1024-tok prompt -> [0, 1, 3]
+                g.reset_slot(1);
+                anchors[1] = g.prefill_slot(1, &make_prompt(1024, 99)).unwrap();
+                hist[1].push(anchors[1]);
+                for _ in 0..4 {
+                    let out = g
+                        .decode_batch_slots_df2(&[0, 1, 3], &[anchors[0], anchors[1], anchors[3]])
+                        .unwrap();
+                    for (idx, &s) in [0usize, 1, 3].iter().enumerate() {
+                        anchors[s] = *out[idx].last().unwrap();
+                        hist[s].extend(&out[idx]);
+                    }
+                }
+                hist
+            };
+            let lr_a = run_leave_rejoin(&mut gpu, BatchedDf2SplitKvMode::FullBase);
+            let lr_d = run_leave_rejoin(&mut gpu, BatchedDf2SplitKvMode::PrunedExact);
+            assert_eq!(lr_a, lr_d, "[1272 parity] leave/rejoin tokens differ");
+            println!("[1272-parity] leave_rejoin (4->2->3): 0-ULP PASS");
+        }
+
+        // ------------------------------------------------------------------
+        // 2. Interleaved ABBA Benchmark: A (FullBase) vs D (PrunedExact)
+        //    and B (SimpleCap) vs D (PrunedExact)
+        // ------------------------------------------------------------------
+        if mode_filter == "all"
+            || mode_filter == "abba"
+            || mode_filter == "nsys"
+            || mode_filter == "abba_d4"
+            || mode_filter == "c4_exact"
+        {
+            if mode_filter == "c4_exact" {
+                // Measure pure host planning latency (100,000 calls)
+                let spos_sample = [155i32, 155, 155, 155];
+                let t_plan = Instant::now();
+                let mut acc_sink = 0usize;
+                for _ in 0..100_000 {
+                    let (sf, ss) = plan_batched_df2_splitkv_splits(
+                        gpu.sm_count,
+                        16,
+                        false,
+                        &spos_sample,
+                        BatchedDf2SplitKvMode::PrunedAlign4,
+                    );
+                    acc_sink = acc_sink.wrapping_add(sf + ss);
+                }
+                let plan_ns = t_plan.elapsed().as_nanos() as f64 / 100_000.0;
+                println!(
+                    "[1272-host-plan] C=4 PrunedAlign4 avg={plan_ns:.1} ns/cycle (sink={acc_sink})"
+                );
+            }
+            let bench_specs: Vec<(&str, Vec<usize>, Vec<usize>, bool)> = if mode_filter == "nsys" {
+                vec![
+                    ("c4_L155", vec![0, 1, 2, 3], vec![155; 4], false),
+                    ("c2_L4096", vec![0, 1], vec![4096; 2], true),
+                ]
+            } else if mode_filter == "c4_exact" {
+                vec![("c4_L155_exact256", vec![0, 1, 2, 3], vec![155; 4], true)]
+            } else if mode_filter == "abba_d4" {
+                vec![
+                    ("c4_L155_primary", vec![0, 1, 2, 3], vec![155; 4], true),
+                    ("c2_L4096", vec![0, 1], vec![4096; 2], true),
+                    ("c2_mixed_1000_4096", vec![0, 1], vec![1000, 4096], false),
+                    ("c4_L1024", vec![0, 1, 2, 3], vec![1024; 4], true),
+                    ("c4_L4096", vec![0, 1, 2, 3], vec![4096; 4], false),
+                    ("c8_L155", (0..8).collect(), vec![155; 8], false),
+                    ("c16_L153", (0..16).collect(), vec![153; 16], false),
+                ]
+            } else {
+                vec![
+                    ("c4_L155_primary", vec![0, 1, 2, 3], vec![155; 4], true),
+                    ("c2_L155", vec![0, 1], vec![155; 2], true),
+                    ("c2_L4096", vec![0, 1], vec![4096; 2], true),
+                    ("c2_mixed_1000_4096", vec![0, 1], vec![1000, 4096], false),
+                    ("c4_L1024", vec![0, 1, 2, 3], vec![1024; 4], true),
+                    ("c4_L4096", vec![0, 1, 2, 3], vec![4096; 4], false),
+                    ("c4_L16384", vec![0, 1, 2, 3], vec![16384; 4], false),
+                    ("c5_L155", vec![0, 1, 2, 3, 4], vec![155; 5], false),
+                    ("c8_L155", (0..8).collect(), vec![155; 8], false),
+                    ("c9_L153", (0..9).collect(), vec![153; 9], false),
+                    ("c16_L153", (0..16).collect(), vec![153; 16], false),
+                    ("c16_L4096", (0..16).collect(), vec![4096; 16], false),
+                ]
+            };
+
+            let measure_one = |g: &mut MuseGlimmerGpuEngine,
+                               slots: &[usize],
+                               prompts: &[Vec<u32>],
+                               mode: BatchedDf2SplitKvMode,
+                               target_gen: usize|
+             -> (f64, f64, f64, usize, usize, (usize, usize)) {
+                g.set_batched_df2_splitkv_mode(mode);
+                let mut anchors = Vec::with_capacity(slots.len());
+                for (i, &s) in slots.iter().enumerate() {
+                    g.reset_slot(s);
+                    anchors.push(g.prefill_slot(s, &prompts[i]).expect("prefill"));
+                }
+                let _ = g.ctx.sync_compute();
+                let mut per_slot_gen = vec![1usize; slots.len()];
+                let mut cycles = 0usize;
+                let mut cyc_ms_vec = Vec::new();
+                let mut first_splits = (0, 0);
+                let t_all = Instant::now();
+                let cap_first_done = mode_filter == "c4_exact";
+                while if cap_first_done {
+                    per_slot_gen.iter().all(|&n| n < target_gen)
+                } else {
+                    per_slot_gen.iter().any(|&n| n < target_gen)
+                } {
+                    let tc = Instant::now();
+                    let out = g
+                        .decode_batch_slots_df2(slots, &anchors)
+                        .expect("decode_batch_slots_df2");
+                    let _ = g.ctx.sync_compute();
+                    let dt = tc.elapsed().as_secs_f64() * 1000.0;
+                    if cycles == 0 {
+                        first_splits = g.last_batched_df2_splits();
+                    }
+                    cyc_ms_vec.push(dt);
+                    cycles += 1;
+                    for (i, toks) in out.into_iter().enumerate() {
+                        anchors[i] = *toks.last().unwrap();
+                        per_slot_gen[i] += toks.len();
+                    }
+                }
+                let wall_s = t_all.elapsed().as_secs_f64();
+                let total_toks: usize = per_slot_gen.iter().map(|&n| n.saturating_sub(1)).sum();
+                let agg_tps = total_toks as f64 / wall_s;
+                let ms_per_cyc = (wall_s * 1000.0) / (cycles.max(1) as f64);
+                cyc_ms_vec.sort_by(|a, b| a.total_cmp(b));
+                let p95_idx = ((cyc_ms_vec.len() as f64) * 0.95).ceil() as usize;
+                let p95_ms = cyc_ms_vec[p95_idx.saturating_sub(1).min(cyc_ms_vec.len() - 1)];
+                (
+                    ms_per_cyc,
+                    agg_tps,
+                    p95_ms,
+                    cycles,
+                    total_toks,
+                    first_splits,
+                )
+            };
+
+            let median = |xs: &[f64]| -> f64 {
+                let mut v = xs.to_vec();
+                v.sort_by(|a, b| a.total_cmp(b));
+                let n = v.len();
+                if n % 2 == 1 {
+                    v[n / 2]
+                } else {
+                    0.5 * (v[n / 2 - 1] + v[n / 2])
+                }
+            };
+
+            for (name, slots, lens, also_b) in &bench_specs {
+                let prompts: Vec<Vec<u32>> = lens
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &l)| make_prompt(l, (i as u32) + 17))
+                    .collect();
+                // Warmup 1 pass each
+                let _ = measure_one(
+                    &mut gpu,
+                    slots,
+                    &prompts,
+                    BatchedDf2SplitKvMode::FullBase,
+                    32,
+                );
+                let _ = measure_one(
+                    &mut gpu,
+                    slots,
+                    &prompts,
+                    BatchedDf2SplitKvMode::PrunedExact,
+                    32,
+                );
+
+                let run_abba = |g: &mut MuseGlimmerGpuEngine,
+                                label: &str,
+                                m0: BatchedDf2SplitKvMode,
+                                m1: BatchedDf2SplitKvMode,
+                                r_cnt: usize| {
+                    let mut ms0 = Vec::with_capacity(r_cnt * 2);
+                    let mut ms1 = Vec::with_capacity(r_cnt * 2);
+                    let mut tps0 = Vec::with_capacity(r_cnt * 2);
+                    let mut tps1 = Vec::with_capacity(r_cnt * 2);
+                    let mut p95_0 = Vec::with_capacity(r_cnt * 2);
+                    let mut p95_1 = Vec::with_capacity(r_cnt * 2);
+                    let mut wins = 0usize;
+                    let mut sp0 = (0, 0);
+                    let mut sp1 = (0, 0);
+                    for _ in 0..r_cnt {
+                        // A, B, B, A
+                        let (a1_ms, a1_tps, a1_p95, a1_c, a1_t, s0) =
+                            measure_one(g, slots, &prompts, m0, gen_len);
+                        let (b1_ms, b1_tps, b1_p95, b1_c, b1_t, s1) =
+                            measure_one(g, slots, &prompts, m1, gen_len);
+                        let (b2_ms, b2_tps, b2_p95, b2_c, b2_t, _) =
+                            measure_one(g, slots, &prompts, m1, gen_len);
+                        let (a2_ms, a2_tps, a2_p95, a2_c, a2_t, _) =
+                            measure_one(g, slots, &prompts, m0, gen_len);
+                        assert_eq!((a1_c, a1_t), (b1_c, b1_t), "cycle/token mismatch on {name}");
+                        assert_eq!((a2_c, a2_t), (b2_c, b2_t), "cycle/token mismatch on {name}");
+                        sp0 = s0;
+                        sp1 = s1;
+                        if b1_ms < a1_ms {
+                            wins += 1;
+                        }
+                        if b2_ms < a2_ms {
+                            wins += 1;
+                        }
+                        ms0.push(a1_ms);
+                        ms0.push(a2_ms);
+                        ms1.push(b1_ms);
+                        ms1.push(b2_ms);
+                        tps0.push(a1_tps);
+                        tps0.push(a2_tps);
+                        tps1.push(b1_tps);
+                        tps1.push(b2_tps);
+                        p95_0.push(a1_p95);
+                        p95_0.push(a2_p95);
+                        p95_1.push(b1_p95);
+                        p95_1.push(b2_p95);
+                    }
+                    let med_ms0 = median(&ms0);
+                    let med_ms1 = median(&ms1);
+                    let med_tps0 = median(&tps0);
+                    let med_tps1 = median(&tps1);
+                    let med_p95_0 = median(&p95_0);
+                    let med_p95_1 = median(&p95_1);
+                    let d_ms_pct = (med_ms1 - med_ms0) / med_ms0 * 100.0;
+                    let d_tps_pct = (med_tps1 - med_tps0) / med_tps0 * 100.0;
+                    let d_p95_pct = (med_p95_1 - med_p95_0) / med_p95_0 * 100.0;
+                    println!(
+                        "[1272-ABBA] {name} ({label}) splits={sp0:?}->{sp1:?} ms/cyc={med_ms0:.3}->{med_ms1:.3} ({d_ms_pct:+.2}%) wins={wins}/{} tps={med_tps0:.1}->{med_tps1:.1} ({d_tps_pct:+.2}%) p95={med_p95_0:.3}->{med_p95_1:.3} ({d_p95_pct:+.2}%)",
+                        r_cnt * 2
+                    );
+                };
+
+                let r_use = if mode_filter == "nsys" { 1 } else { rounds };
+                let d_mode = if mode_filter == "abba_d4"
+                    || mode_filter == "nsys"
+                    || mode_filter == "c4_exact"
+                {
+                    BatchedDf2SplitKvMode::PrunedAlign4
+                } else {
+                    BatchedDf2SplitKvMode::PrunedExact
+                };
+                let d_tag = if d_mode == BatchedDf2SplitKvMode::PrunedAlign4 {
+                    "D4"
+                } else {
+                    "D"
+                };
+                run_abba(
+                    &mut gpu,
+                    &format!("A->{d_tag}"),
+                    BatchedDf2SplitKvMode::FullBase,
+                    d_mode,
+                    r_use,
+                );
+                if *also_b {
+                    run_abba(
+                        &mut gpu,
+                        &format!("B->{d_tag}"),
+                        BatchedDf2SplitKvMode::SimpleCap,
+                        d_mode,
+                        r_use,
+                    );
+                }
+            }
+        }
     }
 }

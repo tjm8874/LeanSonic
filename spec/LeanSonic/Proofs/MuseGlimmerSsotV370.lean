@@ -73,6 +73,12 @@ def mgDf2QkvCtas1256 : Nat := 192           -- 4096/32 + 1024/32 + 1024/32 = 128
 def mgDf2Kv5lMatrices1256 : Nat := 10       -- 5 assistant layers * {K, V}
 def mgDf2Kv5lRowBytes1256 : Nat := 40960    -- 10 * 1024 * 4 bytes per committed token row
 
+-- Batched DFlash-2 Split-KV trailing empty-split pruning (`#1272`)
+def mgSplitKvTileRows1272 : Nat := 64       -- 64-row KV tile in `mg_gqa16_splitkv_part_tc`
+def mgSplitKvSwaMaxSplits1272 : Nat := 16   -- SWA split cap (`Global = mgMaxSplitKvSplits1236 = 64`)
+def mgSplitKvBlockYWidth1272 : Nat := 8     -- max query rows per `grid.y` block (`w = min(k, 8)`)
+def mgSplitKvMergeUnroll1272 : Nat := 4     -- `mg_gqa16_splitkv_merge` 4x-unrolled loop granularity (`nsys`/`SASS`)
+
 -- ============================================================================
 -- 2. Constructive Geometry & Alignment Theorems
 -- ============================================================================
@@ -411,6 +417,69 @@ def irMgDf2CanUseFusedKv5l1256Fn : FnDecl :=
       (.and (.and (.lt (.lit 0) (.var "n_tok")) (.le (.var "n_tok") (.lit mgDf2BlockSize)))
             (.le (.satMul (.var "n_tok") (.lit mgDf2Kv5lRowBytes1256)) (.var "ctx_f32_bytes"))) }
 
+/-- Batched DFlash-2 Split-KV empty-split pruning eligibility (`#1272`):
+    requires `2 <= n_slots <= 16`, `verify_k ∈ {4, 8, 16}`, and `!has_basin`. -/
+def irMgDf2SplitkvPruneEligible1272Fn : FnDecl :=
+  { name := "mg_df2_splitkv_prune_eligible_1272_ir"
+    doc := "SSOT #1272: true iff batched DFlash-2 Split-KV trailing empty-split pruning is eligible (C in 2..=16, k in {4,8,16}, BasinKV OFF)."
+    params := [("n_slots", .u64), ("verify_k", .u64), ("has_basin", .bool)]
+    body := .retBool
+      (.and
+        (.and (.le (.lit 2) (.var "n_slots")) (.le (.var "n_slots") (.lit mgMaxSlots1236)))
+        (.and
+          (.or (.eq (.var "verify_k") (.lit 4))
+               (.or (.eq (.var "verify_k") (.lit 8))
+                    (.eq (.var "verify_k") (.lit mgDf2BlockSize))))
+          (.not (.var "has_basin")))) }
+
+/-- Upper-bound Split-KV partition count `S` for batched DFlash-2 (`#1272`). -/
+def irMgDf2SplitkvBaseSplits1272Fn : FnDecl :=
+  { name := "mg_df2_splitkv_base_splits_1272_ir"
+    doc := "SSOT #1272: upper-bound batched DFlash-2 Split-KV partition count S before trailing empty-split pruning."
+    params := [("sm_count", .u64), ("y_blocks", .u64), ("b", .u64), ("is_full", .bool)]
+    body := .retU64
+      (.letU64 "cap_raw" (.div (.lit (mgMaxSplitKvSplits1236 * mgDf2BlockSize)) (.var "b"))
+        (.letU64 "layer_cap"
+          (.ite (.var "is_full") (.lit mgMaxSplitKvSplits1236) (.lit mgSplitKvSwaMaxSplits1272))
+          (.letU64 "cap" (.max (.lit 1) (.min (.var "cap_raw") (.var "layer_cap")))
+            (.letU64 "raw"
+              (.ceilDiv (.satMul (.var "sm_count") (.lit 2))
+                        (.satMul (.lit mgNumKvHeads) (.var "y_blocks")))
+              (.min (.max (.var "raw") (.lit 1)) (.var "cap")))))) }
+
+/-- Number of 64-row KV tiles `T` spanned by one `(slot, offset)` CTA block (`#1272`). -/
+def irMgDf2SplitkvBlockTiles1272Fn : FnDecl :=
+  { name := "mg_df2_splitkv_block_tiles_1272_ir"
+    doc := "SSOT #1272: 64-row KV tile count T for a `(slot, offset)` CTA block (`N = (is_full ? q_pos : min(q_pos, 2047)) + w`, `T = ceilDiv(N, 64)`)."
+    params := [("q_pos", .u64), ("w", .u64), ("is_full", .bool)]
+    body := .retU64
+      (.letU64 "span_base"
+        (.ite (.var "is_full") (.var "q_pos") (.min (.var "q_pos") (.lit (mgSwaWindow - 1))))
+        (.ceilDiv (.satAdd (.var "span_base") (.var "w")) (.lit mgSplitKvTileRows1272))) }
+
+/-- Exact number of non-empty splits `U = ceilDiv(T, ceilDiv(T, S))` for a block with `T` tiles under base split count `S` (`#1272`). -/
+def irMgDf2SplitkvUsedSplits1272Fn : FnDecl :=
+  { name := "mg_df2_splitkv_used_splits_1272_ir"
+    doc := "SSOT #1272: exact active split count `U = ceilDiv(T, ceilDiv(T, S))` preserving `tiles_per = P` identically for any `S' in [U, S]`."
+    params := [("tiles_total", .u64), ("base_splits", .u64)]
+    body := .retU64
+      (.ite (.or (.eq (.var "tiles_total") (.lit 0)) (.eq (.var "base_splits") (.lit 0)))
+        (.lit 1)
+        (.letU64 "p" (.ceilDiv (.var "tiles_total") (.var "base_splits"))
+          (.ceilDiv (.var "tiles_total") (.var "p")))) }
+
+/-- Rounds pruned split count `U` up to a multiple of 4 (`mg_gqa16_splitkv_merge` unroll width),
+    clamped to `base_splits` so `U <= S'' <= S` holds universally (`#1272`). -/
+def irMgDf2SplitkvAlign4_1272Fn : FnDecl :=
+  { name := "mg_df2_splitkv_align4_1272_ir"
+    doc := "SSOT #1272: rounds active split count U up to a multiple of 4 clamped to base_splits (`U <= S'' <= S`, avoiding merge remainder penalty)."
+    params := [("used_splits", .u64), ("base_splits", .u64)]
+    body := .retU64
+      (.min
+        (.satMul (.ceilDiv (.max (.var "used_splits") (.lit 1)) (.lit mgSplitKvMergeUnroll1272))
+                 (.lit mgSplitKvMergeUnroll1272))
+        (.max (.var "base_splits") (.lit 1))) }
+
 def museGlimmerSsotV370Fns : List FnDecl :=
   [ irMgDf2AdaptiveVerifyKV370Fn
   , irMgDf2VerifyYBlocksV370Fn
@@ -440,7 +509,12 @@ def museGlimmerSsotV370Fns : List FnDecl :=
   , irMgSoloAdaptiveSelectBucket1260Fn
   , irMgDf2QkvGridX1256Fn
   , irMgDf2UseKv5lGemv1256Fn
-  , irMgDf2CanUseFusedKv5l1256Fn ]
+  , irMgDf2CanUseFusedKv5l1256Fn
+  , irMgDf2SplitkvPruneEligible1272Fn
+  , irMgDf2SplitkvBaseSplits1272Fn
+  , irMgDf2SplitkvBlockTiles1272Fn
+  , irMgDf2SplitkvUsedSplits1272Fn
+  , irMgDf2SplitkvAlign4_1272Fn ]
 
 -- ============================================================================
 -- 4. Universal LowRustIR Bounds, Safety & Non-Overflow Proofs
@@ -754,5 +828,169 @@ theorem ir_mg_df2_fused_kv5l_bounds_1256 (env : Env)
     Nat.min_eq_right hNoOv
   rw [hMin] at hBytes
   omega
+
+-- ============================================================================
+-- 5. Batched DFlash-2 Split-KV Empty-Split Pruning Proofs (`#1272`)
+-- ============================================================================
+
+private theorem ceilDivTotal_eq_div_1272 (a d : Nat) (hd : 1 ≤ d) :
+    ceilDivTotal a d = (a + d - 1) / d := by
+  have hd0 : (d == 0) = false := beq_false_of_ne (by omega)
+  simp [ceilDivTotal, hd0]
+
+private theorem ceilDivTotal_pos_1272 (a d : Nat) (ha : 1 ≤ a) (hd : 1 ≤ d) :
+    1 ≤ ceilDivTotal a d := by
+  rw [ceilDivTotal_eq_div_1272 a d hd]
+  exact (Nat.le_div_iff_mul_le (by omega : 0 < d)).2 (by omega)
+
+private theorem ceilDivTotal_le_iff_1272 (a d k : Nat) (hd : 1 ≤ d) :
+    ceilDivTotal a d ≤ k ↔ a ≤ d * k := by
+  rw [ceilDivTotal_eq_div_1272 a d hd]
+  constructor
+  · intro h
+    have hlt : a + d - 1 < (k + 1) * d := (Nat.div_lt_iff_lt_mul (by omega : 0 < d)).1 (by omega)
+    have hcomm : (k + 1) * d = d * k + d := by rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm]
+    omega
+  · intro h
+    have hcomm : (k + 1) * d = d * k + d := by rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm]
+    have hlt : a + d - 1 < (k + 1) * d := by omega
+    have hdiv : (a + d - 1) / d < k + 1 := (Nat.div_lt_iff_lt_mul (by omega : 0 < d)).2 hlt
+    omega
+
+private theorem le_mul_ceilDivTotal_1272 (a d : Nat) (hd : 1 ≤ d) :
+    a ≤ d * ceilDivTotal a d :=
+  (ceilDivTotal_le_iff_1272 a d (ceilDivTotal a d) hd).1 (Nat.le_refl _)
+
+private theorem ceilDivTotal_antitone_right_1272 (a d1 d2 : Nat) (hd1 : 1 ≤ d1) (h12 : d1 ≤ d2) :
+    ceilDivTotal a d2 ≤ ceilDivTotal a d1 := by
+  have hd2 : 1 ≤ d2 := by omega
+  refine (ceilDivTotal_le_iff_1272 a d2 (ceilDivTotal a d1) hd2).2 ?_
+  have h1 : a ≤ d1 * ceilDivTotal a d1 := le_mul_ceilDivTotal_1272 a d1 hd1
+  have h2 : d1 * ceilDivTotal a d1 ≤ d2 * ceilDivTotal a d1 := Nat.mul_le_mul_right _ h12
+  omega
+
+/-- Exact SWA KV union span identity (`#1272`):
+    `t_end_all - t_start_all = min(q, 2047) + w` matches `mg_gqa16_splitkv_part_tc`. -/
+theorem mg_splitkv_swa_span_eq_1272 (q w : Nat) :
+    (q + w) - (if q + 1 > mgSwaWindow then q + 1 - mgSwaWindow else 0) =
+    Nat.min q (mgSwaWindow - 1) + w := by
+  unfold mgSwaWindow
+  simp only [Nat.min_def]
+  split <;> split <;> omega
+
+/-- Bounds on exact non-empty split count `U = ceilDiv(T, ceilDiv(T, S))` (`#1272`):
+    `1 ≤ P`, `1 ≤ U ≤ S`, and `U ≤ T`. -/
+theorem mg_splitkv_used_splits_bounds_1272 (T S : Nat) (hT : 1 ≤ T) (hS : 1 ≤ S) :
+    let P := ceilDivTotal T S
+    let U := ceilDivTotal T P
+    1 ≤ P ∧ 1 ≤ U ∧ U ≤ S ∧ U ≤ T := by
+  intro P U
+  have hP : 1 ≤ P := ceilDivTotal_pos_1272 T S hT hS
+  have hUpos : 1 ≤ U := ceilDivTotal_pos_1272 T P hT hP
+  have hTS : T ≤ S * P := le_mul_ceilDivTotal_1272 T S hS
+  have hUleS : U ≤ S := (ceilDivTotal_le_iff_1272 T P S hP).2 (by rw [Nat.mul_comm]; exact hTS)
+  have hUleT : U ≤ T := by
+    have h1 : T ≤ P * T := Nat.le_mul_of_pos_left T (by omega)
+    exact (ceilDivTotal_le_iff_1272 T P T hP).2 h1
+  exact ⟨hP, hUpos, hUleS, hUleT⟩
+
+/-- Main Split-KV pruning invariance theorem (`#1272`):
+    For any block with `T ≥ 1` tiles and base split count `S ≥ 1`, let `P = ceilDiv(T, S)`
+    and `U = ceilDiv(T, P)`. For ANY common pruned split count `S'` satisfying `U ≤ S' ≤ S`:
+    1. `ceilDiv(T, S') = P` (exact preservation of `tiles_per` and every split `[s*P, (s+1)*P)`),
+    2. Every pruned split `s ≥ S'` satisfies `T ≤ s * P` (guaranteed empty: `n_tiles == 0`, `part_l == 0`). -/
+theorem mg_splitkv_prune_preserves_tiles_per_1272 (T S S' : Nat)
+    (hT : 1 ≤ T) (hS : 1 ≤ S)
+    (hLo : ceilDivTotal T (ceilDivTotal T S) ≤ S')
+    (hHi : S' ≤ S) :
+    ceilDivTotal T S' = ceilDivTotal T S ∧
+    (∀ s : Nat, S' ≤ s → T ≤ s * ceilDivTotal T S) := by
+  let P := ceilDivTotal T S
+  let U := ceilDivTotal T P
+  have hB := mg_splitkv_used_splits_bounds_1272 T S hT hS
+  have hP : 1 ≤ P := hB.1
+  have hUpos : 1 ≤ U := hB.2.1
+  have hS' : 1 ≤ S' := by omega
+  have hGe : P ≤ ceilDivTotal T S' := ceilDivTotal_antitone_right_1272 T S' S hS' hHi
+  have hTle : T ≤ S' * P := by
+    have hTU : T ≤ P * U := le_mul_ceilDivTotal_1272 T P hP
+    have hPU : P * U ≤ P * S' := Nat.mul_le_mul_left P hLo
+    rw [Nat.mul_comm P S'] at hPU
+    exact Nat.le_trans hTU hPU
+  have hLe : ceilDivTotal T S' ≤ P := (ceilDivTotal_le_iff_1272 T S' P hS').2 hTle
+  refine ⟨by omega, ?_⟩
+  intro s hs
+  exact Nat.le_trans hTle (Nat.mul_le_mul_right P hs)
+
+/-- Constructive counterexample from Issue `#1272`:
+    For `C = 2, k = 16, SWA, S = 16, spos = [1000, 4096]`, slot 0 has `T = 16, P = 1, U = 16`
+    while slot 1 has `T = 33, P = 3, U = 11`. Shrinking to longest-only `11` alters slot 0's `P`
+    from `1` to `2`, whereas `S' = max(16, 11) = 16` preserves `P` for both blocks. -/
+theorem mg_splitkv_counterexample_longest_only_1272 :
+    let t0 := ceilDivTotal (Nat.min 1000 (mgSwaWindow - 1) + 8) mgSplitKvTileRows1272
+    let t1 := ceilDivTotal (Nat.min 4096 (mgSwaWindow - 1) + 8) mgSplitKvTileRows1272
+    let u0 := ceilDivTotal t0 (ceilDivTotal t0 16)
+    let u1 := ceilDivTotal t1 (ceilDivTotal t1 16)
+    t0 = 16 ∧ t1 = 33 ∧ u0 = 16 ∧ u1 = 11 ∧
+    ceilDivTotal t0 u1 = 2 ∧ ceilDivTotal t0 16 = 1 ∧
+    Nat.max u0 u1 = 16 := by
+  unfold mgSwaWindow mgSplitKvTileRows1272 ceilDivTotal
+  decide
+
+theorem ir_mg_df2_splitkv_prune_eligible_bounds_1272 (env : Env)
+    (hOk : evalBool env (match irMgDf2SplitkvPruneEligible1272Fn.body with
+      | .retBool e => e | .retU64 _ => .lit false) = true) :
+    2 ≤ env.u64Val "n_slots" ∧
+    env.u64Val "n_slots" ≤ mgMaxSlots1236 ∧
+    (env.u64Val "verify_k" = 4 ∨ env.u64Val "verify_k" = 8 ∨ env.u64Val "verify_k" = 16) ∧
+    env.boolVal "has_basin" = false := by
+  simp only [irMgDf2SplitkvPruneEligible1272Fn, evalBool, evalU64,
+    mgMaxSlots1236, mgDf2BlockSize, u64MaxNat] at hOk ⊢
+  simp at hOk
+  exact ⟨hOk.1.1, hOk.1.2, hOk.2.1, hOk.2.2⟩
+
+theorem ir_mg_df2_splitkv_used_splits_bounds_1272 (env : Env)
+    (hT : 1 ≤ env.u64Val "tiles_total")
+    (hS : 1 ≤ env.u64Val "base_splits") :
+    let u := evalU64 env (match irMgDf2SplitkvUsedSplits1272Fn.body with
+      | .retU64 e => e | .retBool _ => .lit 0)
+    1 ≤ u ∧ u ≤ env.u64Val "base_splits" ∧ u ≤ env.u64Val "tiles_total" := by
+  simp only [irMgDf2SplitkvUsedSplits1272Fn, evalU64, evalBool, Env.bindU64, u64MaxNat]
+  have hT0 : env.u64Val "tiles_total" ≠ 0 := by omega
+  have hS0 : env.u64Val "base_splits" ≠ 0 := by omega
+  simp [hT0, hS0]
+  have hB := mg_splitkv_used_splits_bounds_1272 (env.u64Val "tiles_total") (env.u64Val "base_splits") hT hS
+  exact ⟨hB.2.1, hB.2.2.1, hB.2.2.2⟩
+
+theorem ir_mg_df2_splitkv_base_splits_bounds_1272 (env : Env) :
+    let s := evalU64 env (match irMgDf2SplitkvBaseSplits1272Fn.body with
+      | .retU64 e => e | .retBool _ => .lit 0)
+    1 ≤ s ∧ s ≤ mgMaxSplitKvSplits1236 := by
+  dsimp only
+  simp only [irMgDf2SplitkvBaseSplits1272Fn, evalU64, evalBool, Env.bindU64,
+    mgMaxSplitKvSplits1236, mgDf2BlockSize, mgSplitKvSwaMaxSplits1272, mgNumKvHeads, u64MaxNat]
+  by_cases hf : env.boolVal "is_full" = true <;> simp [hf] <;>
+    exact ⟨Nat.le_min.2 ⟨Nat.le_max_right _ _, Nat.le_max_left _ _⟩,
+      Nat.le_trans (Nat.min_le_right _ _) (Nat.max_le.2 ⟨by omega, Nat.le_trans (Nat.min_le_right _ _) (by omega)⟩)⟩
+
+/-- 4-aligned Split-KV split count `S'' = min(S, ceil4(U_max))` preserves `[U, S]` and `0-ULP`
+    tile/merge invariance identically for every block (`#1272`). -/
+theorem mg_splitkv_align4_preserves_tiles_per_1272 (T S U_max : Nat)
+    (hT : 1 ≤ T) (hS : 1 ≤ S)
+    (hLo : ceilDivTotal T (ceilDivTotal T S) ≤ U_max)
+    (hHi : U_max ≤ S) :
+    let S'' := Nat.min (ceilDivTotal U_max mgSplitKvMergeUnroll1272 * mgSplitKvMergeUnroll1272) S
+    ceilDivTotal T S'' = ceilDivTotal T S ∧
+    (∀ s : Nat, S'' ≤ s → T ≤ s * ceilDivTotal T S) := by
+  have h4 : U_max ≤ ceilDivTotal U_max mgSplitKvMergeUnroll1272 * mgSplitKvMergeUnroll1272 := by
+    have h := le_mul_ceilDivTotal_1272 U_max mgSplitKvMergeUnroll1272 (by unfold mgSplitKvMergeUnroll1272; omega)
+    rw [Nat.mul_comm] at h
+    exact h
+  have hS''Lo : ceilDivTotal T (ceilDivTotal T S) ≤
+      Nat.min (ceilDivTotal U_max mgSplitKvMergeUnroll1272 * mgSplitKvMergeUnroll1272) S :=
+    Nat.le_min.2 ⟨Nat.le_trans hLo h4, Nat.le_trans hLo hHi⟩
+  have hS''Hi : Nat.min (ceilDivTotal U_max mgSplitKvMergeUnroll1272 * mgSplitKvMergeUnroll1272) S ≤ S :=
+    Nat.min_le_right _ _
+  exact mg_splitkv_prune_preserves_tiles_per_1272 T S _ hT hS hS''Lo hS''Hi
 
 end LeanSonic.Proofs.MuseGlimmerSsotV370
