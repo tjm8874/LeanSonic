@@ -5641,6 +5641,14 @@ pub const fn mg_interleave_burst_steps_v370_ir(admitted_long: bool, has_pending:
     (if (admitted_long && (has_pending && needs_header_flush)) { 6u64 } else { 1u64 })
 }
 
+/// SSOT #1262: true iff non-final single-slot prefill may break right after Layer-51 KV write (strictly after all DFlash-2 tap layers 1,13,25,37,49).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_prefill_stop_after_last_kv_1262_ir(prefill_kv_only: bool, run_lm_head: bool, batched_slots: bool, use_basin_stage: bool, layer: u64) -> bool {
+    (prefill_kv_only && ((!(run_lm_head)) && ((!(batched_slots)) && ((!(use_basin_stage)) && ((layer) == (51u64))))))
+}
+
 /// Caps speculative draft width k by rem_new - 1 and (when thinking with budget) rem_budget - 1 (#1210).
 #[inline]
 #[rustfmt::skip]

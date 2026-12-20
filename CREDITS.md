@@ -1656,3 +1656,11 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   `crates/leansonic-cli/src/serve_muse_glimmer.rs`) and Lean 4 `LowRustIR` non-leakage proofs
   (`ir_mg_bare_to_self_never_leaks_visible_1261` in `spec/LeanSonic/Proofs/MuseGlimmerSsot1236.lean`)
   were authored completely from scratch; zero external code was copied.
+- **Non-final prefill last-layer KV-only early stop (`#1262`):** Conceptual references *vLLM*
+  (`vllm-project/vllm#68283`, Apache-2.0 License) and *SGLang* (`sgl-project/sglang#50924` /
+  `#51122`, Apache-2.0 License) for omitting unread final-layer attention/FFN work on non-final
+  chunked prefill iterations. LeanSonic's explicit `prefill_kv_only` guard, Layer-51 KV-write
+  early exit (`crates/leansonic-core/src/muse_glimmer_gpu/mod.rs`), and Lean 4 `LowRustIR` safety
+  proofs (`ir_mg_prefill_stop_only_at_final_global_layer_1262` in
+  `spec/LeanSonic/Proofs/MuseGlimmerSsotV370.lean`) were authored completely from scratch; zero
+  external code was copied.

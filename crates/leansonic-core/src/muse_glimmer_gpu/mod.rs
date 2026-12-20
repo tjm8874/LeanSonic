@@ -28,9 +28,10 @@ use crate::generated_low_ir::{
     mg_is_single_row_1236_ir, mg_is_w4a4_batch128_1236_ir, mg_is_w4a4_batch16_1236_ir,
     mg_is_w4a4_batch32_1236_ir, mg_is_w4a4_batch4_1236_ir, mg_is_w4a4_batch64_1236_ir,
     mg_lt_pad16_v370_ir, mg_non_empty_1236_ir, mg_pos_fits_ctx_1236_ir,
-    mg_sliding_attn_index_1236_ir, mg_slot_in_bounds_1236_ir, mg_splitkv_splits_1236_ir,
-    mg_use_b16_splitk2_v370_ir, mg_use_basin_stage_1236_ir, mg_use_lt_forward_v370_ir,
-    mg_use_lt_gemv_v370_ir, mg_use_lt_swiglu_v370_ir,
+    mg_prefill_stop_after_last_kv_1262_ir, mg_sliding_attn_index_1236_ir,
+    mg_slot_in_bounds_1236_ir, mg_splitkv_splits_1236_ir, mg_use_b16_splitk2_v370_ir,
+    mg_use_basin_stage_1236_ir, mg_use_lt_forward_v370_ir, mg_use_lt_gemv_v370_ir,
+    mg_use_lt_swiglu_v370_ir,
 };
 use crate::generated_spec::{
     MG_DF2_BATCH_LOGITS_CAP_SSOT, MG_D_SSOT, MG_EPS_NORM_SSOT, MG_EPS_POST_NORM_SSOT,
@@ -1786,6 +1787,7 @@ impl MuseGlimmerGpuEngine {
             batched_slots,
             true,
             false,
+            false,
         )
     }
 
@@ -1802,6 +1804,7 @@ impl MuseGlimmerGpuEngine {
         batched_slots: bool,
         capture_df2_taps: bool,
         use_basin_stage: bool,
+        prefill_kv_only: bool,
     ) -> Result<(), String> {
         self.record_forward_on_stream_ex3(
             stream,
@@ -1814,6 +1817,7 @@ impl MuseGlimmerGpuEngine {
             if batched_slots { 1 } else { 0 },
             capture_df2_taps,
             use_basin_stage,
+            prefill_kv_only,
         )
     }
 
@@ -1830,6 +1834,7 @@ impl MuseGlimmerGpuEngine {
         batched_block: usize, // 0 = single-slot, 1 = batched 1-tok/slot, 16 = batched DF2 block-16/slot
         capture_df2_taps: bool,
         use_basin_stage: bool,
+        prefill_kv_only: bool,
     ) -> Result<(), String> {
         let batched_slots = batched_block > 0;
         let b_u32 = b as u32;
@@ -2421,6 +2426,18 @@ impl MuseGlimmerGpuEngine {
                         )?;
                     }
                 }
+            }
+
+            if mg_prefill_stop_after_last_kv_1262_ir(
+                prefill_kv_only,
+                run_lm_head,
+                batched_slots,
+                use_basin_stage,
+                l as u64,
+            ) {
+                // Issue #1262: non-final prefill chunk has written all 52 layers' K/V and all
+                // DFlash-2 taps (1,13,25,37,49); Layer-51 Global Attention + o_proj + FFN have no reader.
+                break;
             }
 
             // 2d. GQA Attention + sigmoid(gate)
@@ -3763,6 +3780,7 @@ impl MuseGlimmerGpuEngine {
                 false,
                 !skip_df2_chunk,
                 use_basin_stage,
+                !is_last && !use_basin_stage,
             )?;
             if let Some(mut df2) = self.df2.take() {
                 let res = if skip_df2_chunk {
@@ -4192,6 +4210,7 @@ impl MuseGlimmerGpuEngine {
             0,
             verify_k,
             true,
+            false,
             false,
         )?;
 
