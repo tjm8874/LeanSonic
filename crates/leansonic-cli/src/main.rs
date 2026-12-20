@@ -34,6 +34,8 @@ use leansonic_core::inkling2_gpu::Inkling2GpuEngine;
 use leansonic_core::muse_glimmer_gpu::{is_muse_glimmer_dir, MuseGlimmerGpuEngine};
 use leansonic_core::nemochonk_gpu::{
     is_nemochonk_dir,
+    mtp::NcRollbackMode,
+    offload::NcOffloadSchedule,
     tekken::{TekkenTokenizer, TEKKEN_STOP_TOKENS, TOK_THINK, TOK_THINK_END},
     NemoChonkGpuEngine,
 };
@@ -1762,17 +1764,266 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             gpu.set_use_graph(false);
         }
         let mut last_out = Vec::new();
+        let abba_mode = env::var("LEANSONIC_NC_ABBA").unwrap_or_default();
+        if abba_mode == "mtp_probe" {
+            // Empirical diagnostic: compare `e_first=false` ([h, e]) vs `e_first=true` ([e, h])
+            // AND verify `0-ULP` greedy parity against `B=1` solo!
+            gpu.reset()?;
+            let first = gpu.prefill_tokens(&prompt_ids)?;
+            let mut solo_ids = Vec::with_capacity(n_gen);
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            gpu.decode_streaming(first, n_gen, &[], &cancel, |t| solo_ids.push(t))?;
+            println!("[nc-mtp-probe] solo_len={}", solo_ids.len());
+            for (ef, nh) in [(true, false), (true, true)] {
+                gpu.set_mtp_e_first(ef);
+                gpu.set_mtp_use_normed_h(nh);
+                gpu.reset()?;
+                let f = gpu.prefill_tokens_with_mtp(&prompt_ids)?;
+                let mut mtp_ids = Vec::with_capacity(n_gen);
+                let t1 = Instant::now();
+                let (_, _, st) = gpu.decode_mtp_streaming(
+                    f,
+                    n_gen,
+                    &[],
+                    NcRollbackMode::DualSlotReplay,
+                    &cancel,
+                    |t| mtp_ids.push(t),
+                )?;
+                let dt = t1.elapsed().as_secs_f64();
+                let parity = mtp_ids == solo_ids;
+                let tps = (mtp_ids.len().saturating_sub(1) as f64) / dt.max(1e-6);
+                println!(
+                    "[nc-mtp-probe] e_first={ef} normed_h={nh} tps={tps:.1} tok/s accept={:.1}% ({}/{}) depth_acc={:?} avg_tok/step={:.2} draft={:.1}ms verify={:.1}ms commit={:.1}ms swaps={} replays={} parity={parity}",
+                    st.accept_rate_pct(),
+                    st.total_accepted,
+                    st.total_drafted,
+                    st.depth_accepts,
+                    st.avg_tokens_per_step(),
+                    st.draft_ms,
+                    st.verify_ms,
+                    st.commit_ms,
+                    st.swap_commits,
+                    st.replay_commits,
+                );
+            }
+            return Ok(());
+        }
+        if abba_mode == "rollback" {
+            // Interleaved A-B-B-A (`N = repeat`) comparing NaiveSnapshot (A) vs DualSlotReplay (B)
+            // + ReadOnlyReplay verification, with bit-exact solo greedy parity check!
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            gpu.reset()?;
+            let f_ref = gpu.prefill_tokens(&prompt_ids)?;
+            let mut solo_ids = Vec::with_capacity(n_gen);
+            let t_solo = Instant::now();
+            gpu.decode_streaming(f_ref, n_gen, &[], &cancel, |t| solo_ids.push(t))?;
+            let solo_tps = (solo_ids.len().saturating_sub(1) as f64)
+                / t_solo.elapsed().as_secs_f64().max(1e-6);
+            println!(
+                "[nc-abba-rollback] solo_ref={solo_tps:.1} tok/s (n={})",
+                solo_ids.len()
+            );
+
+            // Warmup both arms once
+            for m in [
+                NcRollbackMode::NaiveSnapshot,
+                NcRollbackMode::DualSlotReplay,
+            ] {
+                gpu.reset()?;
+                let f = gpu.prefill_tokens_with_mtp(&prompt_ids)?;
+                let mut w = Vec::new();
+                let _ = gpu.decode_mtp_streaming(f, n_gen, &[], m, &cancel, |t| w.push(t))?;
+                if w != solo_ids {
+                    return Err(format!("0-ULP mismatch during warmup mode={m:?}"));
+                }
+            }
+            let mut a_tps = Vec::new();
+            let mut b_tps = Vec::new();
+            for pair in 0..repeat.max(3) {
+                let order = if pair % 2 == 0 {
+                    [
+                        NcRollbackMode::NaiveSnapshot,
+                        NcRollbackMode::DualSlotReplay,
+                        NcRollbackMode::DualSlotReplay,
+                        NcRollbackMode::NaiveSnapshot,
+                    ]
+                } else {
+                    [
+                        NcRollbackMode::DualSlotReplay,
+                        NcRollbackMode::NaiveSnapshot,
+                        NcRollbackMode::NaiveSnapshot,
+                        NcRollbackMode::DualSlotReplay,
+                    ]
+                };
+                for m in order {
+                    gpu.reset()?;
+                    let f = gpu.prefill_tokens_with_mtp(&prompt_ids)?;
+                    let mut out = Vec::with_capacity(n_gen);
+                    let t1 = Instant::now();
+                    let (_, _, st) =
+                        gpu.decode_mtp_streaming(f, n_gen, &[], m, &cancel, |t| out.push(t))?;
+                    let dt = t1.elapsed().as_secs_f64();
+                    let tps = (out.len().saturating_sub(1) as f64) / dt.max(1e-6);
+                    if out != solo_ids {
+                        return Err(format!("0-ULP parity failure in ABBA mode={m:?}"));
+                    }
+                    if m == NcRollbackMode::NaiveSnapshot {
+                        a_tps.push(tps);
+                    } else {
+                        b_tps.push(tps);
+                    }
+                    println!(
+                        "[nc-abba-rollback] pair={pair} arm={m:?} tps={tps:.2} tok/s accept={:.1}% depth_acc={:?} avg_step={:.2} draft={:.1}ms verify={:.1}ms commit={:.1}ms swaps={} replays={} parity=true",
+                        st.accept_rate_pct(),
+                        st.depth_accepts,
+                        st.avg_tokens_per_step(),
+                        st.draft_ms,
+                        st.verify_ms,
+                        st.commit_ms,
+                        st.swap_commits,
+                        st.replay_commits,
+                    );
+                }
+            }
+            let mean_a = a_tps.iter().sum::<f64>() / (a_tps.len() as f64);
+            let mean_b = b_tps.iter().sum::<f64>() / (b_tps.len() as f64);
+            let delta = (mean_b - mean_a) * 100.0 / mean_a.max(1e-6);
+            println!(
+                "[nc-abba-rollback] SUMMARY solo={solo_tps:.2} A(Naive)={mean_a:.2} B(DualSlot)={mean_b:.2} tok/s (B vs A: {delta:+.2}%, B vs solo: {:.2}x, 0-ULP=PASS)",
+                mean_b / solo_tps.max(1e-6),
+            );
+            return Ok(());
+        }
+        if abba_mode == "offload" {
+            // Interleaved A-B-B-A comparing SerialPostMixer (A) vs ExactRouterLookahead (B) on offloaded GPU!
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let use_mtp_offload = spec_opt.unwrap_or(0) > 0
+                || matches!(
+                    env::var("LEANSONIC_NC_MTP").as_deref(),
+                    Ok("1") | Ok("true")
+                );
+            // Warmup once so Clock-LFU cache starts in steady state for both arms
+            gpu.set_offload_schedule(NcOffloadSchedule::ExactRouterLookahead);
+            gpu.reset()?;
+            let fw = gpu.prefill_tokens(&prompt_ids)?;
+            let mut warm_ids = Vec::with_capacity(n_gen);
+            if use_mtp_offload {
+                gpu.decode_mtp_streaming(
+                    fw,
+                    n_gen,
+                    &[],
+                    NcRollbackMode::from_env(),
+                    &cancel,
+                    |t| warm_ids.push(t),
+                )?;
+            } else {
+                gpu.decode_streaming(fw, n_gen, &[], &cancel, |t| warm_ids.push(t))?;
+            }
+            let ref_ids = warm_ids;
+
+            let mut a_tps = Vec::new();
+            let mut b_tps = Vec::new();
+            for pair in 0..repeat.max(3) {
+                let order = if pair % 2 == 0 {
+                    [
+                        NcOffloadSchedule::SerialPostMixer,
+                        NcOffloadSchedule::ExactRouterLookahead,
+                        NcOffloadSchedule::ExactRouterLookahead,
+                        NcOffloadSchedule::SerialPostMixer,
+                    ]
+                } else {
+                    [
+                        NcOffloadSchedule::ExactRouterLookahead,
+                        NcOffloadSchedule::SerialPostMixer,
+                        NcOffloadSchedule::SerialPostMixer,
+                        NcOffloadSchedule::ExactRouterLookahead,
+                    ]
+                };
+                for sched in order {
+                    gpu.set_offload_schedule(sched);
+                    gpu.reset_offload_telemetry();
+                    gpu.reset()?;
+                    let t0 = Instant::now();
+                    let f = gpu.prefill_tokens(&prompt_ids)?;
+                    let pf_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    gpu.reset_offload_telemetry();
+                    let mut out = Vec::with_capacity(n_gen);
+                    let t1 = Instant::now();
+                    if use_mtp_offload {
+                        gpu.decode_mtp_streaming(
+                            f,
+                            n_gen,
+                            &[],
+                            NcRollbackMode::from_env(),
+                            &cancel,
+                            |t| out.push(t),
+                        )?;
+                    } else {
+                        gpu.decode_streaming(f, n_gen, &[], &cancel, |t| out.push(t))?;
+                    }
+                    let dt = t1.elapsed().as_secs_f64();
+                    let tps = (out.len().saturating_sub(1) as f64) / dt.max(1e-6);
+                    let parity = ref_ids == out;
+                    if !parity {
+                        return Err(format!("0-ULP mismatch in offload ABBA sched={sched:?}"));
+                    }
+                    if sched == NcOffloadSchedule::SerialPostMixer {
+                        a_tps.push(tps);
+                    } else {
+                        b_tps.push(tps);
+                    }
+                    let tel = gpu.offload_telemetry().unwrap_or_default();
+                    let h2d_gbps = (tel.h2d_bytes as f64) / (dt.max(1e-6) * 1e9);
+                    println!(
+                        "[nc-abba-offload] pair={pair} mtp={use_mtp_offload} sched={sched:?} pf={pf_ms:.1}ms decode={tps:.2} tok/s hit={:.1}% h2d={:.2}GB ({h2d_gbps:.2} GB/s) parity={parity}",
+                        tel.hit_rate_pct(),
+                        tel.h2d_bytes as f64 / 1e9,
+                    );
+                }
+            }
+            let mean_a = a_tps.iter().sum::<f64>() / (a_tps.len() as f64);
+            let mean_b = b_tps.iter().sum::<f64>() / (b_tps.len() as f64);
+            let delta = (mean_b - mean_a) * 100.0 / mean_a.max(1e-6);
+            println!(
+                "[nc-abba-offload] SUMMARY mtp={use_mtp_offload} slots={}/512 A(Serial)={mean_a:.2} B(Lookahead)={mean_b:.2} tok/s (B vs A: {delta:+.2}%, 0-ULP=PASS)",
+                gpu.cache_slots_per_layer(),
+            );
+            println!("out_ids={:?}", ref_ids);
+            return Ok(());
+        }
+
+        let use_nc_mtp = spec_opt.unwrap_or(0) > 0
+            || matches!(
+                env::var("LEANSONIC_NC_MTP").as_deref(),
+                Ok("1") | Ok("true")
+            );
+        let rb_mode = NcRollbackMode::from_env();
         for r in 0..repeat {
             gpu.reset()?;
+            gpu.reset_offload_telemetry();
             let t0 = Instant::now();
-            let first = gpu.prefill_tokens(&prompt_ids)?;
+            let first = if use_nc_mtp && gpu.has_native_mtp() {
+                gpu.prefill_tokens_with_mtp(&prompt_ids)?
+            } else {
+                gpu.prefill_tokens(&prompt_ids)?
+            };
             let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            gpu.reset_offload_telemetry();
             let mut gen = Vec::with_capacity(n_gen);
             let cancel = std::sync::atomic::AtomicBool::new(false);
             let t1 = Instant::now();
-            gpu.decode_streaming(first, n_gen, &[], &cancel, |tok_id| {
-                gen.push(tok_id);
-            })?;
+            let mtp_stats = if use_nc_mtp && gpu.has_native_mtp() {
+                let (_, _, st) =
+                    gpu.decode_mtp_streaming(first, n_gen, &[], rb_mode, &cancel, |tok_id| {
+                        gen.push(tok_id);
+                    })?;
+                Some(st)
+            } else {
+                gpu.decode_streaming(first, n_gen, &[], &cancel, |tok_id| {
+                    gen.push(tok_id);
+                })?;
+                None
+            };
             let decode_s = t1.elapsed().as_secs_f64();
             let decode_toks = gen.len().saturating_sub(1);
             let decode_tps = if decode_s > 0.0 && decode_toks > 0 {
@@ -1780,8 +2031,21 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             } else {
                 0.0
             };
+            let extra = if let Some(st) = mtp_stats {
+                format!(
+                    " mtp_accept={:.1}% avg_step={:.2} swaps={} replays={}",
+                    st.accept_rate_pct(),
+                    st.avg_tokens_per_step(),
+                    st.swap_commits,
+                    st.replay_commits
+                )
+            } else if let Some(tel) = gpu.offload_telemetry() {
+                format!(" cache_hit={:.1}%", tel.hit_rate_pct())
+            } else {
+                String::new()
+            };
             println!(
-                "[nemochonk] rep={}/{} prefill={:.2}ms ({:.1} tok/s) decode={:.1} tok/s ({} toks in {:.3}s, {:.2} ms/tok)",
+                "[nemochonk] rep={}/{} prefill={:.2}ms ({:.1} tok/s) decode={:.1} tok/s ({} toks in {:.3}s, {:.2} ms/tok){extra}",
                 r + 1,
                 repeat,
                 prefill_ms,

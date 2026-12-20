@@ -538,6 +538,7 @@ impl Qwen38GpuEngine {
         self.ctx.bind_current()?;
         self.ctx.sync_compute()?;
         self.verify_graphs = core::array::from_fn(|_| None);
+        self.verify_graphs_p1 = core::array::from_fn(|_| None);
         let bytes =
             cap_rows * crate::qwen38_dmtp::Q38_DMTP_TAPS * crate::qwen38_dmtp::Q38_DMTP_D * 4;
         let d_taps = DeviceBuf::alloc_zeroed(&self.ctx, bytes)?;
@@ -585,6 +586,7 @@ impl Qwen38GpuEngine {
         if self.dmtp_taps.is_some() {
             let _ = self.ctx.sync_compute();
             self.verify_graphs = core::array::from_fn(|_| None);
+            self.verify_graphs_p1 = core::array::from_fn(|_| None);
             self.dmtp_taps = None;
         }
     }
@@ -611,8 +613,14 @@ impl Qwen38GpuEngine {
             return Ok(());
         }
         self.ctx.sync_compute()?;
+        if self.ssm_parity != 0 {
+            self.ssm_parity = 0;
+            self.decode_graph = None;
+            self.prefill_graph = None;
+        }
         self.verify_ckpt = None;
         self.verify_graphs = core::array::from_fn(|_| None);
+        self.verify_graphs_p1 = core::array::from_fn(|_| None);
         let ple_hist9_rows = VerifyCkptSlab::alloc(&self.ctx, target_rows * 9 * Q38_HC_D * 4)?;
         let mut gdn_conv_rows = Vec::with_capacity(48);
         let mut gdn_state_snap = Vec::with_capacity(if self.replay_ssm { 0 } else { 48 });
@@ -671,9 +679,47 @@ impl Qwen38GpuEngine {
     /// - If `accepted_row + 1 == B` (all draft tokens accepted), recurrent states & `host_pos` are already at `pos0 + B` (`< 5 µs`!).
     /// - If `accepted_row + 1 < B`, restores `ple.hist9`, `36` GDN `conv_hist3`, restores `state_f32` at `pos0` from the
     ///   single `113 MiB` snapshot, and replays `accepted_row + 1` compact `(k_conv, v_conv, b_raw, a_raw)` steps (`0 ULP`!).
+    #[inline]
+    pub(super) fn dualslot_ssm_active(&self) -> bool {
+        self.dualslot_ssm
+            && !self.replay_ssm
+            && self.fns.gdn_wy.and_then(|g| g.step_dualslot_r32).is_some()
+            && self.verify_ckpt.as_ref().is_some_and(|c| {
+                !c.gdn_state_snap.is_empty()
+                    && c.gdn_state_snap
+                        .iter()
+                        .all(|s| matches!(s, VerifyCkptSlab::Vram(_)))
+            })
+    }
+
+    pub(super) fn swap_gdn_states_with_alt(&mut self) {
+        let Some(ckpt) = self.verify_ckpt.as_mut() else {
+            return;
+        };
+        let mut gdn_idx = 0usize;
+        for l in &mut self.layers {
+            if let AttentionBranchGpu::Gdn { state_f32, .. } = &mut l.attn {
+                if let Some(VerifyCkptSlab::Vram(alt)) = ckpt.gdn_state_snap.get_mut(gdn_idx) {
+                    core::mem::swap(state_f32, alt);
+                }
+                gdn_idx += 1;
+            }
+        }
+        if let Some(ref mut adapter) = self.loop_adapter {
+            for p1g in adapter.pass1_gdn.iter_mut().flatten() {
+                if let Some(VerifyCkptSlab::Vram(alt)) = ckpt.gdn_state_snap.get_mut(gdn_idx) {
+                    core::mem::swap(&mut p1g.state_f32, alt);
+                }
+                gdn_idx += 1;
+            }
+        }
+        self.ssm_parity ^= 1;
+    }
+
     pub fn commit_or_rollback_verify_row(&mut self, accepted_row: usize) -> Result<(), String> {
         self.ctx.bind_current()?;
         self.copy_batch_hc_row_to_main(accepted_row)?;
+        let dualslot = self.dualslot_ssm_active();
         let Some(ckpt) = self.verify_ckpt.as_ref() else {
             return Ok(());
         };
@@ -687,9 +733,29 @@ impl Qwen38GpuEngine {
             ));
         }
         let full_accept = accepted_row + 1 == ckpt.last_b_count;
-        if full_accept && (!self.replay_ssm || ckpt.last_b_count < 2) {
+        if ckpt.last_b_count < 2 {
             return Ok(());
         }
+        if dualslot {
+            let action = crate::generated_low_ir::nc_gdp_rollback_action_1270_ir(
+                accepted_row as u64,
+                ckpt.last_b_count as u64,
+                true,
+            );
+            if action == 2 {
+                return Ok(());
+            }
+            if action == 0 {
+                // O(1) DualSlot pointer swap: 0 B DtoD copy, 0 replay launches!
+                self.swap_gdn_states_with_alt();
+                return Ok(());
+            }
+        } else if full_accept && (!self.replay_ssm || ckpt.last_b_count < 2) {
+            return Ok(());
+        }
+        let Some(ckpt) = self.verify_ckpt.as_ref() else {
+            return Ok(());
+        };
 
         let new_pos = ckpt.last_pos0 + accepted_row + 1;
         let (p2, p1) = ckpt.ple_tails_after_row[accepted_row];
@@ -737,7 +803,7 @@ impl Qwen38GpuEngine {
                             "rollback verify gdn.conv_hist3",
                         )?;
                     }
-                    if !self.replay_ssm {
+                    if !self.replay_ssm && !dualslot {
                         ckpt.gdn_state_snap[gdn_idx].copy_row_to_dev_async(
                             &self.ctx,
                             state_f32.ptr,
@@ -786,7 +852,7 @@ impl Qwen38GpuEngine {
                                     "rollback verify pass1 gdn.conv_hist3",
                                 )?;
                             }
-                            if !self.replay_ssm {
+                            if !self.replay_ssm && !dualslot {
                                 ckpt.gdn_state_snap[gdn_idx].copy_row_to_dev_async(
                                     &self.ctx,
                                     p1g.state_f32.ptr,
@@ -852,8 +918,12 @@ impl Qwen38GpuEngine {
         }
         if b == 1 {
             self.decode_graph.is_some()
-        } else {
+        } else if self.ssm_parity == 0 {
             self.verify_graphs.get(b).is_some_and(|slot| slot.is_some())
+        } else {
+            self.verify_graphs_p1
+                .get(b)
+                .is_some_and(|slot| slot.is_some())
         }
     }
 
@@ -955,8 +1025,14 @@ impl Qwen38GpuEngine {
     pub fn release_verify_rows(&mut self) -> Result<(), String> {
         if self.verify_ckpt.is_some() {
             self.ctx.sync_compute()?;
+            if self.ssm_parity != 0 {
+                self.ssm_parity = 0;
+                self.decode_graph = None;
+                self.prefill_graph = None;
+            }
             self.verify_ckpt = None;
             self.verify_graphs = core::array::from_fn(|_| None);
+            self.verify_graphs_p1 = core::array::from_fn(|_| None);
         }
         Ok(())
     }
@@ -1052,11 +1128,16 @@ impl Qwen38GpuEngine {
             self.ensure_verify_row_ckpt(Q38_MAX_VERIFY_BATCH - 1)?;
             let b = tokens.len();
             self.ensure_loop_scratch(Q38_MAX_VERIFY_BATCH)?;
+            let need_capture = if self.ssm_parity == 0 {
+                self.verify_graphs[b].is_none()
+            } else {
+                self.verify_graphs_p1[b].is_none()
+            };
             if self.enable_cuda_graph
                 && self.compact_expert_layers == 0
                 && self.fns.qsa_fast.is_some()
                 && self.engram_gpu.is_some()
-                && self.verify_graphs[b].is_none()
+                && need_capture
             {
                 self.ctx.sync_compute()?;
                 let g = CapturedGraphExec::capture(&self.ctx, |stream| {
@@ -1065,7 +1146,11 @@ impl Qwen38GpuEngine {
                     self.enqueue_batch_48_layers(stream, bb, ckpt_ref, b)?;
                     self.enqueue_verify_logits_tail(stream, bb, b)
                 })?;
-                self.verify_graphs[b] = Some(g);
+                if self.ssm_parity == 0 {
+                    self.verify_graphs[b] = Some(g);
+                } else {
+                    self.verify_graphs_p1[b] = Some(g);
+                }
                 self.verify_graph_capture_gen = self.verify_graph_capture_gen.wrapping_add(1);
             }
         }
@@ -1239,6 +1324,7 @@ impl Qwen38GpuEngine {
             ch.set_policy(policy);
         }
         self.verify_graphs = core::array::from_fn(|_| None);
+        self.verify_graphs_p1 = core::array::from_fn(|_| None);
         self.rebuild_graphs_if_enabled()
     }
 

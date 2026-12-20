@@ -5769,6 +5769,30 @@ pub const fn nc_mxfp4_exp_to_e4m3_1270_ir(e: u64, e_max: u64) -> u64 {
     (if ((e) <= (e_max)) { ({ let delta: u64 = (e_max).saturating_sub(e); (if ((delta) <= (14u64)) { (((15u64).saturating_sub(delta)) << 3u32) } else { (if ((delta) == (15u64)) { 4u64 } else { (if ((delta) == (16u64)) { 2u64 } else { (if ((delta) == (17u64)) { 1u64 } else { 0u64 }) }) }) }) }) } else { 120u64 })
 }
 
+/// SSOT #1270: DualSlotReplaySSM rollback dispatch (0=O(1) swap, 1=compact replay, 2=solo no-op).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_gdp_rollback_action_1270_ir(accepted_row: u64, b_count: u64, has_alt: bool) -> u64 {
+    (if ((b_count) <= (1u64)) { 2u64 } else { (if ((((accepted_row).saturating_add(1u64)) == (b_count)) && has_alt) { 0u64 } else { 1u64 }) })
+}
+
+/// SSOT #1270: Clock-LFU expert cache eviction score (lower score = evict first).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_offload_lfu_score_1270_ir(last_tick: u64, hits: u64) -> u64 {
+    ((hits).saturating_mul(4096u64)).saturating_add(((last_tick) & (4095u64)))
+}
+
+/// SSOT #1270: true when free VRAM < total_expert_bytes + headroom_bytes.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_offload_needs_spill_1270_ir(free_vram_bytes: u64, total_expert_bytes: u64, headroom_bytes: u64) -> bool {
+    ((free_vram_bytes) < ((total_expert_bytes).saturating_add(headroom_bytes)))
+}
+
 /// SSOT #1259: Qwen3.8 looped adapter effective step count (48 for T<=1, 64 for T>=2).
 #[inline]
 #[rustfmt::skip]

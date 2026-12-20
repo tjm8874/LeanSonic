@@ -970,12 +970,17 @@ impl Qwen38GpuEngine {
             decode_graph: None,
             prefill_graph: None,
             verify_graphs: core::array::from_fn(|_| None),
+            verify_graphs_p1: core::array::from_fn(|_| None),
             verify_graph_capture_gen: 0,
+            ssm_parity: 0,
             flist_fns,
             d_flist_lut,
             flist_scratch: std::cell::RefCell::new(flist_scratch_init),
             loop_adapter: None,
             replay_ssm: std::env::var("LEANSONIC_REPLAY_SSM")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false),
+            dualslot_ssm: std::env::var("LEANSONIC_Q38_DUALSLOT_SSM")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false),
             dmtp_taps: None,
@@ -1267,6 +1272,7 @@ impl Qwen38GpuEngine {
         self.decode_graph = None;
         self.prefill_graph = None;
         self.verify_graphs = core::array::from_fn(|_| None);
+        self.verify_graphs_p1 = core::array::from_fn(|_| None);
         if self.enable_cuda_graph
             && self.compact_expert_layers == 0
             && !self.hybrid_decode_b1_enabled()
@@ -1305,6 +1311,7 @@ impl Qwen38GpuEngine {
         self.decode_graph = None;
         self.prefill_graph = None;
         self.verify_graphs = core::array::from_fn(|_| None);
+        self.verify_graphs_p1 = core::array::from_fn(|_| None);
 
         // Wide score/mask strides depend on kv_cap. Release the obsolete
         // scratch before deciding whether KV growth must evict any experts.
@@ -1613,6 +1620,9 @@ impl Qwen38GpuEngine {
             eg.batch_seq = 0;
         }
         let prev_pos = self.host_pos;
+        if self.ssm_parity != 0 {
+            self.swap_gdn_states_with_alt();
+        }
         self.host_pos = 0;
         self.logits_dirty.set(false);
         self.ple_prev2 = Q38_PLE_EOS_ID;
@@ -1737,6 +1747,7 @@ impl Qwen38GpuEngine {
             self.decode_graph = None;
             self.prefill_graph = None;
             self.verify_graphs = core::array::from_fn(|_| None);
+            self.verify_graphs_p1 = core::array::from_fn(|_| None);
             if self.enable_cuda_graph && self.basin_kv.is_none() {
                 let saved_pos = self.host_pos;
                 let saved_p1 = self.ple_prev1;
@@ -1777,6 +1788,7 @@ impl Qwen38GpuEngine {
         self.decode_graph = None;
         self.prefill_graph = None;
         self.verify_graphs = core::array::from_fn(|_| None);
+        self.verify_graphs_p1 = core::array::from_fn(|_| None);
         if let Some(ref mut adapter) = self.loop_adapter {
             adapter.ensure_scratch(&self.ctx, rows)?;
         }

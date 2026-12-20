@@ -9,9 +9,16 @@
 //! - Fits 100% On-VRAM on `NVIDIA RTX PRO 5000 72 GB Blackwell` (`~54.2 GiB / 71.69 GiB`).
 
 pub mod cublaslt_bf16;
+pub mod mtp;
+pub mod offload;
 pub mod tekken;
 
 use cublaslt_bf16::CublasLtBf16;
+use mtp::{NcGdpVerifyCkpt, NcMtpLayerGpu, NcMtpStats, NcRollbackMode, NC_MTP_DEPTH, NC_MTP_MAX_B};
+use offload::{
+    compute_cache_slots_per_layer, NcExpertStorage, NcOffloadRuntime, NcOffloadSchedule,
+    NcOffloadTelemetry, NcOffloadedExpertLayer,
+};
 
 use core::ffi::c_void;
 use std::ffi::CString;
@@ -30,7 +37,8 @@ use crate::generated_spec::{
     NC_DSA_IDX_DIM_SSOT, NC_DSA_IDX_HEADS_SSOT, NC_DSA_LAYERS_SSOT, NC_DSA_TOPK_SSOT,
     NC_EXPERT_HIDDEN_SSOT, NC_EXPERT_LATENT_SSOT, NC_GDP_CONV_K_SSOT, NC_GDP_HEADS_SSOT,
     NC_GDP_HOUSEHOLDER_SSOT, NC_GDP_LAYERS_SSOT, NC_GDP_QK_DIM_SSOT, NC_GDP_V_DIM_SSOT,
-    NC_NUM_EXPERTS_SSOT, NC_NUM_RESIDUALS_SSOT, NC_TOP_K_SSOT, NC_VOCAB_SSOT,
+    NC_NUM_EXPERTS_SSOT, NC_NUM_RESIDUALS_SSOT, NC_OFFLOAD_HEADROOM_BYTES_SSOT, NC_TOP_K_SSOT,
+    NC_VOCAB_SSOT,
 };
 use crate::safetensors::ShardedSafeTensors;
 
@@ -208,6 +216,7 @@ struct NcKernelFns {
     wide_write_and_read_rmsnorm_dual: CUfunction,
     bf16_gemv: CUfunction,
     bf16_gemv_2r: CUfunction,
+    bf16_gemv_batch_wshare: CUfunction,
     gdp_conv_silu_step: CUfunction,
     gdp_householder3_step: CUfunction,
     dsa_kv_and_idx_k_store: CUfunction,
@@ -232,6 +241,16 @@ struct NcKernelFns {
     moe_nvfp4_w1_clamped_relu2_batch: CUfunction,
     moe_nvfp4_w2_part_batch: CUfunction,
     moe_w2_reduce_rmsnorm_768_batch: CUfunction,
+    // Phase 2 (`#1270`): DualSlotReplaySSM + Native 3-Token MTP kernels
+    gdp_conv_silu_verify_b: CUfunction,
+    gdp_conv_commit_b: CUfunction,
+    gdp_householder3_verify_b: CUfunction,
+    gdp_replay_commit_r3: CUfunction,
+    wide_write_read_final_with_h: CUfunction,
+    mtp_concat_norm: CUfunction,
+    single_rmsnorm_dual: CUfunction,
+    argmax_batch_stage1: CUfunction,
+    argmax_batch_stage2: CUfunction,
 }
 
 impl NcKernelFns {
@@ -264,6 +283,7 @@ impl NcKernelFns {
             wide_write_and_read_rmsnorm_dual: get_fn("nc_wide_write_and_read_rmsnorm_dual")?,
             bf16_gemv: get_fn("nc_bf16_gemv")?,
             bf16_gemv_2r: get_fn("nc_bf16_gemv_2r")?,
+            bf16_gemv_batch_wshare: get_fn("nc_bf16_gemv_batch_wshare")?,
             gdp_conv_silu_step: get_fn("nc_gdp_conv_silu_step")?,
             gdp_householder3_step: get_fn("nc_gdp_householder3_step")?,
             dsa_kv_and_idx_k_store: get_fn("nc_dsa_kv_and_idx_k_store")?,
@@ -287,6 +307,15 @@ impl NcKernelFns {
             moe_nvfp4_w1_clamped_relu2_batch: get_fn("nc_moe_nvfp4_w1_clamped_relu2_batch")?,
             moe_nvfp4_w2_part_batch: get_fn("nc_moe_nvfp4_w2_part_batch")?,
             moe_w2_reduce_rmsnorm_768_batch: get_fn("nc_moe_w2_reduce_rmsnorm_768_batch")?,
+            gdp_conv_silu_verify_b: get_fn("nc_gdp_conv_silu_verify_b")?,
+            gdp_conv_commit_b: get_fn("nc_gdp_conv_commit_b")?,
+            gdp_householder3_verify_b: get_fn("nc_gdp_householder3_verify_b")?,
+            gdp_replay_commit_r3: get_fn("nc_gdp_replay_commit_r3")?,
+            wide_write_read_final_with_h: get_fn("nc_wide_write_read_final_with_h")?,
+            mtp_concat_norm: get_fn("nc_mtp_concat_norm")?,
+            single_rmsnorm_dual: get_fn("nc_single_rmsnorm_dual")?,
+            argmax_batch_stage1: get_fn("nc_argmax_batch_stage1")?,
+            argmax_batch_stage2: get_fn("nc_argmax_batch_stage2")?,
         })
     }
 }
@@ -303,19 +332,19 @@ struct GdpMixerGpu {
     wo: DeviceBuf,        // [3072, 1536] BF16
 }
 
-struct DsaMixerGpu {
-    dsa_idx: usize,
+pub(crate) struct DsaMixerGpu {
+    pub(crate) dsa_idx: usize,
     /// Fused `[wq(4096), wk(256), wv(256)]` = `[4608, 3072]` BF16
-    w_qkv: DeviceBuf,
-    wo: DeviceBuf, // [3072, 4096] BF16
+    pub(crate) w_qkv: DeviceBuf,
+    pub(crate) wo: DeviceBuf, // [3072, 4096] BF16
     // Lightning Indexer weights
-    idx_wk: DeviceBuf,           // [128, 3072] BF16
-    idx_k_norm_w: DeviceBuf,     // [128] BF16
-    idx_k_norm_b: DeviceBuf,     // [128] BF16
-    idx_q_in_norm_w: DeviceBuf,  // [3072] BF16
-    idx_q_in_norm_b: DeviceBuf,  // [3072] BF16
-    idx_wq_b: DeviceBuf,         // [512, 3072] BF16
-    idx_weights_proj: DeviceBuf, // [4, 3072] BF16
+    pub(crate) idx_wk: DeviceBuf,           // [128, 3072] BF16
+    pub(crate) idx_k_norm_w: DeviceBuf,     // [128] BF16
+    pub(crate) idx_k_norm_b: DeviceBuf,     // [128] BF16
+    pub(crate) idx_q_in_norm_w: DeviceBuf,  // [3072] BF16
+    pub(crate) idx_q_in_norm_b: DeviceBuf,  // [3072] BF16
+    pub(crate) idx_wq_b: DeviceBuf,         // [512, 3072] BF16
+    pub(crate) idx_weights_proj: DeviceBuf, // [4, 3072] BF16
 }
 
 enum MixerGpu {
@@ -342,13 +371,8 @@ struct MoeFfnGpu {
     routed_up_proj: DeviceBuf, // [3072, 768] BF16
     shared_w1: DeviceBuf,      // [4096, 3072] BF16
     shared_w2: DeviceBuf,      // [3072, 4096] BF16
-    // Algebraic Half-Rate NVFP4 Routed Experts (`512` contiguous)
-    w1_data: DeviceBuf,   // [512, 4096, 384] U8
-    w1_scale: DeviceBuf,  // [512, 4096, 24] UE4M3
-    w1_scale2: DeviceBuf, // [512] F32
-    w2_data: DeviceBuf,   // [512, 768, 2048] U8
-    w2_scale: DeviceBuf,  // [512, 768, 128] UE4M3
-    w2_scale2: DeviceBuf, // [512] F32
+    // Algebraic Half-Rate NVFP4 Routed Experts (`512` experts: Resident on 72GB or Offloaded on 32GB!)
+    experts: NcExpertStorage,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -420,15 +444,16 @@ fn parse_hybrid_pattern(pattern: &str) -> Result<Vec<PatternBlock>, String> {
     Ok(blocks)
 }
 
-fn pack_moe_experts_layer(
-    ctx: &Arc<CudaContextHandle>,
+pub(crate) type PackedHostExperts = (Vec<u8>, Vec<u8>, Vec<f32>, u64, u64);
+
+pub(crate) fn pack_moe_experts_host_prefix(
     st: &ShardedSafeTensors,
-    layer_idx: usize,
+    prefix: &str,
     proj: &str,
     rows: usize,
     packed_cols: usize,
     scale_cols: usize,
-) -> Result<(DeviceBuf, DeviceBuf, DeviceBuf, u64, u64), String> {
+) -> Result<PackedHostExperts, String> {
     let w_stride = rows * packed_cols;
     let s_stride = rows * scale_cols;
     let mut all_w = vec![0u8; NC_MOE_EXPERTS * w_stride];
@@ -438,8 +463,8 @@ fn pack_moe_experts_layer(
     // Collect tensor byte slices first (mmap references)
     let mut refs: Vec<(&[u8], &[u8])> = Vec::with_capacity(NC_MOE_EXPERTS);
     for e in 0..NC_MOE_EXPERTS {
-        let wk = format!("layers.{layer_idx}.experts.{e}.{proj}.weight");
-        let sk = format!("layers.{layer_idx}.experts.{e}.{proj}.weight_scale");
+        let wk = format!("{prefix}.experts.{e}.{proj}.weight");
+        let sk = format!("{prefix}.experts.{e}.{proj}.weight_scale");
         let w = st.get(&wk).ok_or_else(|| format!("missing {wk}"))?.data;
         let s = st.get(&sk).ok_or_else(|| format!("missing {sk}"))?.data;
         if w.len() != w_stride || s.len() != s_stride {
@@ -499,18 +524,92 @@ fn pack_moe_experts_layer(
         }
     });
 
-    let d_w = DeviceBuf::from_host_bytes(ctx, &all_w)?;
-    let d_s = DeviceBuf::from_host_bytes(ctx, &all_s)?;
-    let s2_bytes =
-        unsafe { core::slice::from_raw_parts(all_s2.as_ptr().cast::<u8>(), all_s2.len() * 4) };
-    let d_s2 = DeviceBuf::from_host_bytes(ctx, s2_bytes)?;
     Ok((
-        d_w,
-        d_s,
-        d_s2,
+        all_w,
+        all_s,
+        all_s2,
         exact_total.load(Ordering::Relaxed),
         clamped_total.load(Ordering::Relaxed),
     ))
+}
+
+fn pack_moe_experts_storage(
+    ctx: &Arc<CudaContextHandle>,
+    st: &ShardedSafeTensors,
+    layer_idx: usize,
+    cache_slots: usize,
+) -> Result<(NcExpertStorage, usize, u64, u64), String> {
+    let prefix = format!("layers.{layer_idx}");
+    let (w1_d, w1_s, w1_s2, ex1, cl1) = pack_moe_experts_host_prefix(
+        st,
+        &prefix,
+        "w1",
+        NC_MOE_HIDDEN,
+        NC_MOE_LATENT / 2,
+        NC_MOE_LATENT / 32,
+    )?;
+    let (w2_d, w2_s, w2_s2, ex2, cl2) = pack_moe_experts_host_prefix(
+        st,
+        &prefix,
+        "w2",
+        NC_MOE_LATENT,
+        NC_MOE_HIDDEN / 2,
+        NC_MOE_HIDDEN / 32,
+    )?;
+    if cache_slots >= NC_MOE_EXPERTS {
+        let s2_w1 =
+            unsafe { core::slice::from_raw_parts(w1_s2.as_ptr().cast::<u8>(), w1_s2.len() * 4) };
+        let s2_w2 =
+            unsafe { core::slice::from_raw_parts(w2_s2.as_ptr().cast::<u8>(), w2_s2.len() * 4) };
+        let d_w1 = DeviceBuf::from_host_bytes(ctx, &w1_d)?;
+        let d_s1 = DeviceBuf::from_host_bytes(ctx, &w1_s)?;
+        let d_s1_2 = DeviceBuf::from_host_bytes(ctx, s2_w1)?;
+        let d_w2 = DeviceBuf::from_host_bytes(ctx, &w2_d)?;
+        let d_s2 = DeviceBuf::from_host_bytes(ctx, &w2_s)?;
+        let d_s2_2 = DeviceBuf::from_host_bytes(ctx, s2_w2)?;
+        let vram_bytes = d_w1.byte_len
+            + d_s1.byte_len
+            + d_s1_2.byte_len
+            + d_w2.byte_len
+            + d_s2.byte_len
+            + d_s2_2.byte_len;
+        Ok((
+            NcExpertStorage::Resident {
+                w1_data: d_w1,
+                w1_scale: d_s1,
+                w1_scale2: d_s1_2,
+                w2_data: d_w2,
+                w2_scale: d_s2,
+                w2_scale2: d_s2_2,
+            },
+            vram_bytes,
+            ex1 + ex2,
+            cl1 + cl2,
+        ))
+    } else {
+        let off = NcOffloadedExpertLayer::from_host_packed(
+            ctx,
+            cache_slots,
+            &w1_d,
+            &w1_s,
+            &w1_s2,
+            &w2_d,
+            &w2_s,
+            &w2_s2,
+        )?;
+        let vram_bytes = off.d_w1_data.byte_len
+            + off.d_w1_scale.byte_len
+            + off.d_w1_scale2.byte_len
+            + off.d_w2_data.byte_len
+            + off.d_w2_scale.byte_len
+            + off.d_w2_scale2.byte_len;
+        Ok((
+            NcExpertStorage::Offloaded(Box::new(off)),
+            vram_bytes,
+            ex1 + ex2,
+            cl1 + cl2,
+        ))
+    }
 }
 
 pub struct NemoChonkGpuEngine {
@@ -566,9 +665,23 @@ pub struct NemoChonkGpuEngine {
     // Batched BF16 Tensor Core GEMM backend (`libcublasLt`)
     cublaslt: Option<CublasLtBf16>,
     lt_ws: Option<DeviceBuf>,
-    // Full-step CUDA Graph capture for B=1 decode (`pos < NC_DSA_TOPK`)
+    // Full-step CUDA Graph capture for B=1 decode (`pos < NC_DSA_TOPK`, resident mode only)
     use_graph: bool,
     decode_graph: Option<CapturedGraphExec>,
+    // 2-parity CUDA Graph capture for speculative verify (`B in 2..=4`, mode in {Naive, DualSlot}, parity in {0, 1})
+    use_verify_graph: bool,
+    ssm_parity: usize,
+    verify_graphs: [[[Option<CapturedGraphExec>; 2]; 2]; 3],
+    // Phase 2 (`#1270`): Offload Clock-LFU runtime, DualSlotReplaySSM verify checkpoint, and Native 3-Token MTP
+    cache_slots_per_layer: usize,
+    offload_rt: Option<NcOffloadRuntime>,
+    verify_ckpt: Option<NcGdpVerifyCkpt>,
+    mtp: Option<NcMtpLayerGpu>,
+    last_h_raw_f32: DeviceBuf, // [3072] F32 last pre-norm readout for MTP seeding
+    last_h_norm_bf16: DeviceBuf, // [3072] BF16 last post-norm readout for MTP seeding
+    prefill_h_raw_f32: DeviceBuf, // [NC_PREFILL_CHUNK, 3072] F32 for MTP prompt KV prefill
+    prefill_h_norm_bf16: DeviceBuf, // [NC_PREFILL_CHUNK, 3072] BF16 for MTP prompt KV prefill
+    mtp_kv_pos: usize,         // number of committed tokens currently in MTP DSA KV cache
 }
 
 unsafe impl Send for NemoChonkGpuEngine {}
@@ -624,6 +737,19 @@ impl NemoChonkGpuEngine {
         )?;
 
         let mut weight_bytes = tok_embd.byte_len + final_norm_w.byte_len + output_weight.byte_len;
+        let load_mtp = !matches!(
+            std::env::var("LEANSONIC_NC_DISABLE_MTP").as_deref(),
+            Ok("1") | Ok("true")
+        ) && st.get("mtp_linear.weight").is_some();
+        let n_moe_total = NC_MOE_LAYERS + usize::from(load_mtp);
+        let (free_after_root, _) = ctx.mem_info().unwrap_or((0, 0));
+        // Reserve 7.0 GiB for remaining non-expert block weights (~6.3 GiB) + KV/GDP/scratch (~0.7 GiB).
+        let est_vram_for_experts = free_after_root.saturating_sub(7 * 1024 * 1024 * 1024);
+        let cache_slots_per_layer = compute_cache_slots_per_layer(
+            est_vram_for_experts,
+            n_moe_total,
+            NC_OFFLOAD_HEADROOM_BYTES_SSOT,
+        );
         let mut exact_blocks_total = 0u64;
         let mut clamped_blocks_total = 0u64;
         let mut gdp_count = 0usize;
@@ -943,26 +1069,10 @@ impl NemoChonkGpuEngine {
                             .data,
                     )?;
 
-                    let (w1_data, w1_scale, w1_scale2, ex1, cl1) = pack_moe_experts_layer(
-                        &ctx,
-                        &st,
-                        fl,
-                        "w1",
-                        NC_MOE_HIDDEN,
-                        NC_MOE_LATENT / 2,
-                        NC_MOE_LATENT / 32,
-                    )?;
-                    let (w2_data, w2_scale, w2_scale2, ex2, cl2) = pack_moe_experts_layer(
-                        &ctx,
-                        &st,
-                        fl,
-                        "w2",
-                        NC_MOE_LATENT,
-                        NC_MOE_HIDDEN / 2,
-                        NC_MOE_HIDDEN / 32,
-                    )?;
-                    exact_blocks_total += ex1 + ex2;
-                    clamped_blocks_total += cl1 + cl2;
+                    let (experts, exp_vram_bytes, ex_cnt, cl_cnt) =
+                        pack_moe_experts_storage(&ctx, &st, fl, cache_slots_per_layer)?;
+                    exact_blocks_total += ex_cnt;
+                    clamped_blocks_total += cl_cnt;
 
                     weight_bytes += norm_w.byte_len
                         + shortcut_norm_w.byte_len
@@ -972,12 +1082,7 @@ impl NemoChonkGpuEngine {
                         + routed_up_proj.byte_len
                         + shared_w1.byte_len
                         + shared_w2.byte_len
-                        + w1_data.byte_len
-                        + w1_scale.byte_len
-                        + w1_scale2.byte_len
-                        + w2_data.byte_len
-                        + w2_scale.byte_len
-                        + w2_scale2.byte_len;
+                        + exp_vram_bytes;
                     FfnGpu::Moe(MoeFfnGpu {
                         conn,
                         norm_w,
@@ -989,12 +1094,7 @@ impl NemoChonkGpuEngine {
                         routed_up_proj,
                         shared_w1,
                         shared_w2,
-                        w1_data,
-                        w1_scale,
-                        w1_scale2,
-                        w2_data,
-                        w2_scale,
-                        w2_scale2,
+                        experts,
                     })
                 }
                 _ => FfnGpu::None,
@@ -1086,14 +1186,46 @@ impl NemoChonkGpuEngine {
             None
         };
 
+        let mtp = if load_mtp {
+            NcMtpLayerGpu::try_load(&ctx, &st, max_ctx, cache_slots_per_layer)?
+        } else {
+            None
+        };
+        let offload_rt = if cache_slots_per_layer < NC_MOE_EXPERTS {
+            let max_off_b =
+                (cache_slots_per_layer / NC_MOE_TOPK).clamp(NC_MTP_MAX_B, NC_PREFILL_CHUNK);
+            Some(NcOffloadRuntime::new(
+                &ctx,
+                max_off_b,
+                NcOffloadSchedule::from_env(),
+            )?)
+        } else {
+            None
+        };
+        let last_h_raw_f32 = DeviceBuf::alloc_zeroed(&ctx, NC_DIM * 4)?;
+        let last_h_norm_bf16 = DeviceBuf::alloc_zeroed(&ctx, NC_DIM * 2)?;
+        let prefill_h_raw_f32 = DeviceBuf::alloc_zeroed(&ctx, NC_PREFILL_CHUNK * NC_DIM * 4)?;
+        let prefill_h_norm_bf16 = DeviceBuf::alloc_zeroed(&ctx, NC_PREFILL_CHUNK * NC_DIM * 2)?;
+
         let total_blks = (exact_blocks_total + clamped_blocks_total).max(1);
         let exact_pct = (exact_blocks_total as f64) * 100.0 / (total_blks as f64);
         let (free_vram, total_vram) = ctx.mem_info().unwrap_or((0, 0));
+        let mode_str = if cache_slots_per_layer >= NC_MOE_EXPERTS {
+            "On-VRAM".to_string()
+        } else {
+            format!(
+                "Offload Clock-LFU ({}/512 slots/layer, sched={:?})",
+                cache_slots_per_layer,
+                offload_rt.as_ref().unwrap().schedule
+            )
+        };
         eprintln!(
-            "[nemochonk] loaded 40-block (32 GDP + 8 DSA, 28 MoE + 4 Dense) on `{}` in {:.2}s \
-             (weights={:.2} GiB, free={:.2}/{:.2} GiB, max_ctx={}, algebraic MXFP4->NVFP4 exact={:.4}% [{}/{}])",
+            "[nemochonk] loaded 40-block (32 GDP + 8 DSA, 28 MoE + 4 Dense, mtp={}) on `{}` in {:.2}s \
+             [{}] (vram_weights={:.2} GiB, free={:.2}/{:.2} GiB, max_ctx={}, algebraic MXFP4->NVFP4 exact={:.4}% [{}/{}])",
+            mtp.is_some(),
             ctx.device_name,
             t0.elapsed().as_secs_f64(),
+            mode_str,
             weight_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             free_vram as f64 / (1024.0 * 1024.0 * 1024.0),
             total_vram as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -1151,20 +1283,102 @@ impl NemoChonkGpuEngine {
             out_tok_dev,
             cublaslt,
             lt_ws,
-            use_graph: true,
+            use_graph: cache_slots_per_layer >= NC_MOE_EXPERTS,
             decode_graph: None,
+            use_verify_graph: cache_slots_per_layer >= NC_MOE_EXPERTS
+                && !matches!(
+                    std::env::var("LEANSONIC_NC_VERIFY_GRAPH").as_deref(),
+                    Ok("0") | Ok("false")
+                ),
+            ssm_parity: 0,
+            verify_graphs: Default::default(),
+            cache_slots_per_layer,
+            offload_rt,
+            verify_ckpt: None,
+            mtp,
+            last_h_raw_f32,
+            last_h_norm_bf16,
+            prefill_h_raw_f32,
+            prefill_h_norm_bf16,
+            mtp_kv_pos: 0,
         })
     }
 
     pub fn set_use_graph(&mut self, use_graph: bool) {
-        self.use_graph = use_graph;
-        if !use_graph {
+        self.use_graph = use_graph && !self.is_offloaded();
+        if !self.use_graph {
             self.decode_graph = None;
         }
     }
 
+    #[inline]
+    pub fn is_offloaded(&self) -> bool {
+        self.offload_rt.is_some()
+    }
+
+    pub fn cache_slots_per_layer(&self) -> usize {
+        self.cache_slots_per_layer
+    }
+
+    pub fn set_offload_schedule(&mut self, sched: NcOffloadSchedule) {
+        if let Some(ref mut rt) = self.offload_rt {
+            rt.schedule = sched;
+        }
+    }
+
+    pub fn offload_telemetry(&self) -> Option<NcOffloadTelemetry> {
+        self.offload_rt.as_ref().map(|rt| rt.telemetry)
+    }
+
+    pub fn reset_offload_telemetry(&mut self) {
+        if let Some(ref mut rt) = self.offload_rt {
+            rt.reset_telemetry();
+        }
+    }
+
+    pub fn set_mtp_e_first(&mut self, e_first: bool) {
+        if let Some(ref mut m) = self.mtp {
+            m.e_first = e_first;
+        }
+    }
+
+    pub fn set_mtp_use_normed_h(&mut self, use_normed_h: bool) {
+        if let Some(ref mut m) = self.mtp {
+            m.use_normed_h = use_normed_h;
+        }
+    }
+
+    #[inline]
+    pub(crate) unsafe fn launch_raw(
+        &self,
+        func: CUfunction,
+        grid: (u32, u32, u32),
+        block: (u32, u32, u32),
+        params: &mut [*mut c_void],
+        stream: CUstream,
+    ) -> Result<(), String> {
+        self.launch(func, grid, block, params, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) unsafe fn launch_bf16_gemv_raw(
+        &self,
+        w_ptr: CUdeviceptr,
+        x_ptr: CUdeviceptr,
+        out_ptr: CUdeviceptr,
+        m: i32,
+        k: i32,
+        b: i32,
+        mode: i32,
+        stream: CUstream,
+    ) -> Result<(), String> {
+        self.launch_bf16_gemv(w_ptr, x_ptr, out_ptr, m, k, b, mode, stream)
+    }
+
     pub fn reset(&mut self) -> Result<(), String> {
         self.pos = 0;
+        self.mtp_kv_pos = 0;
         for buf in self.gdp_conv_states.iter().chain(self.gdp_states.iter()) {
             unsafe {
                 check_cu(
@@ -1240,6 +1454,41 @@ impl NemoChonkGpuEngine {
                 stream,
             );
         }
+        // Single-read weight-sharing GEMV for `2 <= B <= 4` speculative verify: loads every weight
+        // ONCE from GDDR7 (`4x` less DRAM traffic than `nc_bf16_gemv` at B=4, 100% 0-ULP identical!).
+        if (2..=4).contains(&b) {
+            let mut p_w = w_ptr;
+            let mut p_x = x_ptr;
+            let mut p_o = out_ptr;
+            let mut pm = m;
+            let mut pk = k;
+            let mut pb = b;
+            let mut pmode = mode;
+            let mut args: [*mut c_void; 7] = [
+                (&mut p_w as *mut CUdeviceptr).cast(),
+                (&mut p_x as *mut CUdeviceptr).cast(),
+                (&mut p_o as *mut CUdeviceptr).cast(),
+                (&mut pm as *mut i32).cast(),
+                (&mut pk as *mut i32).cast(),
+                (&mut pb as *mut i32).cast(),
+                (&mut pmode as *mut i32).cast(),
+            ];
+            let warps_per_cta: u32 = if m <= 256 {
+                1
+            } else if m <= 1536 {
+                4
+            } else {
+                8
+            };
+            let gx = (m as u32).div_ceil(warps_per_cta);
+            return self.launch(
+                self.fns.bf16_gemv_batch_wshare,
+                (gx, 1, 1),
+                (warps_per_cta * 32, 1, 1),
+                &mut args,
+                stream,
+            );
+        }
         let mut p_w = w_ptr;
         let mut p_x = x_ptr;
         let mut p_o = out_ptr;
@@ -1286,7 +1535,9 @@ impl NemoChonkGpuEngine {
         accumulate: bool,
         stream: CUstream,
     ) -> Result<(), String> {
-        if b >= 4 {
+        // Use cuBLASLt BF16 Tensor Cores for wide prefill (`b >= 8`); for `b <= 4` speculative
+        // verify use `nc_bf16_gemv` so accumulation order is 100% 0-ULP bit-identical to B=1 solo!
+        if b >= 8 {
             if let (Some(ref lt), Some(ref ws)) = (&self.cublaslt, &self.lt_ws) {
                 return lt.gemm_bf16(
                     w_ptr,
@@ -1875,7 +2126,7 @@ impl NemoChonkGpuEngine {
                             let mut p_so = self.dsa_split_o.ptr;
                             let mut p_sml = self.dsa_split_ml.ptr;
                             let mut p_dp = d_pos_ptr;
-                            let mut p_na = n_attend;
+                            let mut p_na = if use_dev_state { 0 } else { n_attend };
                             let mut p_ns = n_splits;
                             let mut args: [*mut c_void; 10] = [
                                 (&mut p_q as *mut CUdeviceptr).cast(),
@@ -2004,10 +2255,11 @@ impl NemoChonkGpuEngine {
                             )?;
                         }
                         // Algebraic Half-Rate NVFP4 W1 + Clamped ReLU^2 (converts F32 latent -> FP16 in SMEM!)
+                        let (w1_d, w1_s, w1_s2, w2_d, w2_s, w2_s2) = moe.experts.dev_ptrs();
                         {
-                            let mut p_w1 = moe.w1_data.ptr;
-                            let mut p_s1 = moe.w1_scale.ptr;
-                            let mut p_s2 = moe.w1_scale2.ptr;
+                            let mut p_w1 = w1_d;
+                            let mut p_s1 = w1_s;
+                            let mut p_s2 = w1_s2;
                             let mut p_x = self.moe_gate_down.ptr + (NC_MOE_EXPERTS * 4) as u64;
                             let mut p_ids = self.moe_top_ids.ptr;
                             let mut p_mid = self.moe_mid_f16.ptr;
@@ -2029,9 +2281,9 @@ impl NemoChonkGpuEngine {
                         }
                         // Expert-sharded NVFP4 W2 (960 CTAs, 8 KiB SMEM mid_f16) -> moe_w2_part_f32 [10, 768]
                         {
-                            let mut p_w2 = moe.w2_data.ptr;
-                            let mut p_s1 = moe.w2_scale.ptr;
-                            let mut p_s2 = moe.w2_scale2.ptr;
+                            let mut p_w2 = w2_d;
+                            let mut p_s1 = w2_s;
+                            let mut p_s2 = w2_s2;
                             let mut p_mid = self.moe_mid_f16.ptr;
                             let mut p_ids = self.moe_top_ids.ptr;
                             let mut p_ws = self.moe_top_weights.ptr;
@@ -2133,12 +2385,46 @@ impl NemoChonkGpuEngine {
                         )?;
                     }
                 } else {
-                    // Last block: FUSED write + final Wide Residual readout + RMSNorm -> x_buf!
-                    self.launch_wide_write_and_read(
-                        post_conn,
-                        self.final_read_w,
-                        self.final_norm_w.ptr,
-                        self.x_buf.ptr,
+                    // Last block: FUSED write + final Wide Residual readout + RMSNorm -> x_buf + last_h_raw_f32!
+                    let mut p_str = self.streams_buf.ptr;
+                    let mut p_upd = self.update_buf.ptr;
+                    let mut r0 = post_conn.ret_w[0];
+                    let mut r1 = post_conn.ret_w[1];
+                    let mut r2 = post_conn.ret_w[2];
+                    let mut w0 = post_conn.write_w[0];
+                    let mut w1 = post_conn.write_w[1];
+                    let mut w2 = post_conn.write_w[2];
+                    let mut rw0 = self.final_read_w[0];
+                    let mut rw1 = self.final_read_w[1];
+                    let mut rw2 = self.final_read_w[2];
+                    let mut p_nw = self.final_norm_w.ptr;
+                    let mut p_hr = self.last_h_raw_f32.ptr;
+                    let mut p_o = self.x_buf.ptr;
+                    let mut eps = NC_EPS_RMS;
+                    let mut pb = 1i32;
+                    let mut args: [*mut c_void; 16] = [
+                        (&mut p_str as *mut CUdeviceptr).cast(),
+                        (&mut p_upd as *mut CUdeviceptr).cast(),
+                        (&mut r0 as *mut f32).cast(),
+                        (&mut r1 as *mut f32).cast(),
+                        (&mut r2 as *mut f32).cast(),
+                        (&mut w0 as *mut f32).cast(),
+                        (&mut w1 as *mut f32).cast(),
+                        (&mut w2 as *mut f32).cast(),
+                        (&mut rw0 as *mut f32).cast(),
+                        (&mut rw1 as *mut f32).cast(),
+                        (&mut rw2 as *mut f32).cast(),
+                        (&mut p_nw as *mut CUdeviceptr).cast(),
+                        (&mut p_hr as *mut CUdeviceptr).cast(),
+                        (&mut p_o as *mut CUdeviceptr).cast(),
+                        (&mut eps as *mut f32).cast(),
+                        (&mut pb as *mut i32).cast(),
+                    ];
+                    self.launch(
+                        self.fns.wide_write_read_final_with_h,
+                        (1, 1, 1),
+                        (256, 1, 1),
+                        &mut args,
                         stream,
                     )?;
                 }
@@ -2220,6 +2506,9 @@ impl NemoChonkGpuEngine {
                 self.pos, self.max_ctx
             ));
         }
+        if self.is_offloaded() {
+            return self.forward_token_offloaded(token_id, compute_logits);
+        }
         self.record_single_token_on_stream(
             self.ctx.compute_stream,
             false,
@@ -2237,51 +2526,48 @@ impl NemoChonkGpuEngine {
         Ok(Some(u32::from_le_bytes(out_bytes)))
     }
 
-    /// Batched prefill chunk (`4 <= chunk.len() <= NC_PREFILL_CHUNK`, `self.pos + chunk.len() <= NC_DSA_TOPK`)
-    /// using `libcublasLt` BF16 Tensor Core GEMMs + Register-Resident Chunked GDP + Batched DSA MQA + Batched MoE.
-    fn prefill_chunk_batched(
+    /// Single-token forward pass for 24–32 GB Offloaded MoE (`RTX PRO 4500 32GB`), supporting
+    /// clean `A-B-B-A` comparison between:
+    /// - `NcOffloadSchedule::SerialPostMixer` (Arm A: Mixer -> Router -> H2D stall -> Routed -> Shared)
+    /// - `NcOffloadSchedule::ExactRouterLookahead` (Arm B: Early Exact Router on pre-mixer `shortcut_buf`
+    ///   BEFORE Mixer -> async D2H 40 B -> overlap Clock-LFU + split `w1`/`w2` `h2d_stream` DMA
+    ///   behind BOTH GDP/DSA Mixer AND Shared Expert — `100% 0-ULP` bit-exact with `72 GB` On-VRAM!).
+    fn forward_token_offloaded(
         &mut self,
-        chunk: &[u32],
-        compute_last_logits: bool,
+        token_id: u32,
+        compute_logits: bool,
     ) -> Result<Option<u32>, String> {
-        let b = chunk.len();
-        debug_assert!((1..=NC_PREFILL_CHUNK).contains(&b));
-        let pos0 = self.pos;
-        if pos0 + b > self.max_ctx || pos0 + b > NC_DSA_TOPK {
-            return Err("prefill_chunk_batched out of bounds".to_string());
-        }
         let stream = self.ctx.compute_stream;
-        let tok_bytes = unsafe { core::slice::from_raw_parts(chunk.as_ptr().cast::<u8>(), b * 4) };
-        self.prefill_tok_ids_dev.copy_from_host_at(0, tok_bytes)?;
-        unsafe {
-            check_cu(
-                (self.ctx.api.cuStreamSynchronize)(core::ptr::null_mut()),
-                "sync legacy after prefill tok_ids H2D",
-            )?;
-        }
+        let pos_imm = self.pos;
+        let seq_len = pos_imm + 1;
+        let schedule = self
+            .offload_rt
+            .as_ref()
+            .map(|r| r.schedule)
+            .unwrap_or(NcOffloadSchedule::ExactRouterLookahead);
+        let lookahead = schedule == NcOffloadSchedule::ExactRouterLookahead;
 
         unsafe {
-            // 1. Batched Embedding -> Wide Residual streams [B, 3, 3072]
+            // 1. Embedding -> 3 Wide Residual streams
             {
                 let mut p_emb = self.tok_embd.ptr;
-                let mut p_ids = self.prefill_tok_ids_dev.ptr;
+                let mut p_dtok: CUdeviceptr = 0;
+                let mut tid_val = token_id;
                 let mut p_str = self.streams_buf.ptr;
-                let mut pb = b as i32;
                 let mut args: [*mut c_void; 4] = [
                     (&mut p_emb as *mut CUdeviceptr).cast(),
-                    (&mut p_ids as *mut CUdeviceptr).cast(),
+                    (&mut p_dtok as *mut CUdeviceptr).cast(),
+                    (&mut tid_val as *mut u32).cast(),
                     (&mut p_str as *mut CUdeviceptr).cast(),
-                    (&mut pb as *mut i32).cast(),
                 ];
                 self.launch(
-                    self.fns.embed_wide_init_batch,
-                    ((NC_DIM as u32).div_ceil(256), b as u32, 1),
+                    self.fns.embed_wide_init,
+                    ((NC_DIM as u32).div_ceil(256), 1, 1),
                     (256, 1, 1),
                     &mut args,
                     stream,
                 )?;
             }
-
             // 1b. Block 0 initial read
             {
                 let b0 = &self.blocks[0];
@@ -2292,7 +2578,7 @@ impl NemoChonkGpuEngine {
                 let mut p_nw = b0.attn_norm_w.ptr;
                 let mut p_o = self.x_buf.ptr;
                 let mut eps = NC_EPS_RMS;
-                let mut pb = b as i32;
+                let mut pb = 1i32;
                 let mut args: [*mut c_void; 8] = [
                     (&mut p_str as *mut CUdeviceptr).cast(),
                     (&mut rw0 as *mut f32).cast(),
@@ -2305,27 +2591,69 @@ impl NemoChonkGpuEngine {
                 ];
                 self.launch(
                     self.fns.wide_read_rmsnorm,
-                    (b as u32, 1, 1),
+                    (1, 1, 1),
                     (256, 1, 1),
                     &mut args,
                     stream,
                 )?;
             }
 
-            // 2. All 40 blocks in batched TC + register-resident GDP chunk mode
             let n_blocks = self.blocks.len();
             for bi in 0..n_blocks {
-                let blk = &self.blocks[bi];
-                match &blk.mixer {
+                // Arm B (`ExactRouterLookahead`): fire Exact MoE Router BEFORE GDP/DSA mixer!
+                // `shortcut_buf` is ALREADY populated from block `bi - 1` (zero data dependency!).
+                let mut lookahead_fired = false;
+                if lookahead {
+                    if let FfnGpu::Moe(ref moe) = self.blocks[bi].ffn {
+                        if moe.experts.is_offloaded() {
+                            self.launch_bf16_gemv(
+                                moe.w_gate_down.ptr,
+                                self.shortcut_buf.ptr,
+                                self.moe_gate_down.ptr,
+                                (NC_MOE_EXPERTS + NC_MOE_LATENT) as i32,
+                                NC_DIM as i32,
+                                1,
+                                0,
+                                stream,
+                            )?;
+                            {
+                                let mut p_log = self.moe_gate_down.ptr;
+                                let mut p_rb = moe.router_biases.ptr;
+                                let mut p_ids = self.moe_top_ids.ptr;
+                                let mut p_ws = self.moe_top_weights.ptr;
+                                let mut args: [*mut c_void; 4] = [
+                                    (&mut p_log as *mut CUdeviceptr).cast(),
+                                    (&mut p_rb as *mut CUdeviceptr).cast(),
+                                    (&mut p_ids as *mut CUdeviceptr).cast(),
+                                    (&mut p_ws as *mut CUdeviceptr).cast(),
+                                ];
+                                self.launch(
+                                    self.fns.moe_router_topk10,
+                                    (1, 1, 1),
+                                    (NC_MOE_EXPERTS as u32, 1, 1),
+                                    &mut args,
+                                    stream,
+                                )?;
+                            }
+                            if let Some(ref rt) = self.offload_rt {
+                                rt.enqueue_router_dtoh_async(self.moe_top_ids.ptr, 1, stream)?;
+                            }
+                            lookahead_fired = true;
+                        }
+                    }
+                }
+
+                // 2a. Mixer: GDP (M) or DSA (*) — runs on `compute_stream` while router D2H lands!
+                match &self.blocks[bi].mixer {
                     MixerGpu::Gdp(gdp) => {
-                        self.launch_bf16_linear_batch(
+                        self.launch_bf16_gemv(
                             gdp.w_in.ptr,
                             self.x_buf.ptr,
                             self.gdp_in_buf.ptr,
                             NC_GDP_IN_ROWS as i32,
                             NC_DIM as i32,
-                            b as i32,
-                            false,
+                            1,
+                            0,
                             stream,
                         )?;
                         {
@@ -2333,16 +2661,14 @@ impl NemoChonkGpuEngine {
                             let mut p_cw = gdp.conv_w.ptr;
                             let mut p_cs = self.gdp_conv_states[gdp.gdp_idx].ptr;
                             let mut p_co = self.gdp_conv_out.ptr;
-                            let mut pb = b as i32;
-                            let mut args: [*mut c_void; 5] = [
+                            let mut args: [*mut c_void; 4] = [
                                 (&mut p_raw as *mut CUdeviceptr).cast(),
                                 (&mut p_cw as *mut CUdeviceptr).cast(),
                                 (&mut p_cs as *mut CUdeviceptr).cast(),
                                 (&mut p_co as *mut CUdeviceptr).cast(),
-                                (&mut pb as *mut i32).cast(),
                             ];
                             self.launch(
-                                self.fns.gdp_conv_silu_chunk,
+                                self.fns.gdp_conv_silu_step,
                                 ((NC_GDP_CONV_CH as u32).div_ceil(256), 1, 1),
                                 (256, 1, 1),
                                 &mut args,
@@ -2351,63 +2677,65 @@ impl NemoChonkGpuEngine {
                         }
                         {
                             let mut p_co = self.gdp_conv_out.ptr;
-                            let mut p_ri = self.gdp_in_buf.ptr;
+                            let mut p_gate = self.gdp_in_buf.ptr + (NC_GDP_CONV_CH * 4) as u64;
+                            let mut p_beta = p_gate + (NC_GDP_V_TOTAL * 4) as u64;
+                            let mut p_dec = p_beta + (NC_GDP_HEADS * NC_GDP_R * 4) as u64;
                             let mut p_nea = gdp.neg_exp_a.ptr;
                             let mut p_dtb = gdp.dt_bias.ptr;
                             let mut p_onw = gdp.o_norm_w.ptr;
                             let mut p_st = self.gdp_states[gdp.gdp_idx].ptr;
                             let mut p_out = self.gdp_out_bf16.ptr;
                             let mut eps = NC_EPS_RMS;
-                            let mut pb = b as i32;
-                            let mut args: [*mut c_void; 9] = [
+                            let mut args: [*mut c_void; 10] = [
                                 (&mut p_co as *mut CUdeviceptr).cast(),
-                                (&mut p_ri as *mut CUdeviceptr).cast(),
+                                (&mut p_gate as *mut CUdeviceptr).cast(),
+                                (&mut p_beta as *mut CUdeviceptr).cast(),
+                                (&mut p_dec as *mut CUdeviceptr).cast(),
                                 (&mut p_nea as *mut CUdeviceptr).cast(),
                                 (&mut p_dtb as *mut CUdeviceptr).cast(),
                                 (&mut p_onw as *mut CUdeviceptr).cast(),
                                 (&mut p_st as *mut CUdeviceptr).cast(),
                                 (&mut p_out as *mut CUdeviceptr).cast(),
                                 (&mut eps as *mut f32).cast(),
-                                (&mut pb as *mut i32).cast(),
                             ];
                             self.launch(
-                                self.fns.gdp_householder3_chunk,
+                                self.fns.gdp_householder3_step,
                                 (NC_GDP_HEADS as u32, 1, 1),
                                 (512, 1, 1),
                                 &mut args,
                                 stream,
                             )?;
                         }
-                        self.launch_bf16_linear_batch(
+                        self.launch_bf16_gemv(
                             gdp.wo.ptr,
                             self.gdp_out_bf16.ptr,
                             self.update_buf.ptr,
                             NC_DIM as i32,
                             NC_GDP_V_TOTAL as i32,
-                            b as i32,
-                            false,
+                            1,
+                            0,
                             stream,
                         )?;
                     }
                     MixerGpu::Dsa(dsa) => {
-                        self.launch_bf16_linear_batch(
+                        self.launch_bf16_gemv(
                             dsa.w_qkv.ptr,
                             self.x_buf.ptr,
                             self.dsa_qkv_buf.ptr,
                             (NC_DSA_HEADS * NC_DSA_HEAD_DIM + 512) as i32,
                             NC_DIM as i32,
-                            b as i32,
-                            false,
+                            1,
+                            0,
                             stream,
                         )?;
-                        self.launch_bf16_linear_batch(
+                        self.launch_bf16_gemv(
                             dsa.idx_wk.ptr,
                             self.x_buf.ptr,
                             self.idx_k_raw.ptr,
                             NC_DSA_IDX_DIM as i32,
                             NC_DIM as i32,
-                            b as i32,
-                            false,
+                            1,
+                            0,
                             stream,
                         )?;
                         {
@@ -2418,8 +2746,8 @@ impl NemoChonkGpuEngine {
                             let mut p_kc = self.dsa_k_caches[dsa.dsa_idx].ptr;
                             let mut p_vc = self.dsa_v_caches[dsa.dsa_idx].ptr;
                             let mut p_ikc = self.dsa_idx_k_caches[dsa.dsa_idx].ptr;
-                            let mut p_pos0 = pos0 as i32;
-                            let mut pb = b as i32;
+                            let mut p_dp: CUdeviceptr = 0;
+                            let mut p_pos = pos_imm as i32;
                             let mut args: [*mut c_void; 9] = [
                                 (&mut p_qkv as *mut CUdeviceptr).cast(),
                                 (&mut p_ikr as *mut CUdeviceptr).cast(),
@@ -2428,267 +2756,506 @@ impl NemoChonkGpuEngine {
                                 (&mut p_kc as *mut CUdeviceptr).cast(),
                                 (&mut p_vc as *mut CUdeviceptr).cast(),
                                 (&mut p_ikc as *mut CUdeviceptr).cast(),
-                                (&mut p_pos0 as *mut i32).cast(),
-                                (&mut pb as *mut i32).cast(),
+                                (&mut p_dp as *mut CUdeviceptr).cast(),
+                                (&mut p_pos as *mut i32).cast(),
                             ];
                             self.launch(
-                                self.fns.dsa_kv_and_idx_k_store_batch,
-                                (b as u32, 1, 1),
+                                self.fns.dsa_kv_and_idx_k_store,
+                                (1, 1, 1),
                                 (256, 1, 1),
                                 &mut args,
                                 stream,
                             )?;
                         }
+                        let (topk_ptr, n_attend) = if seq_len > NC_DSA_TOPK {
+                            let mut p_x = self.x_buf.ptr;
+                            let mut p_w = dsa.idx_q_in_norm_w.ptr;
+                            let mut p_b = dsa.idx_q_in_norm_b.ptr;
+                            let mut p_o = self.idx_q_norm.ptr;
+                            let mut eps = NC_EPS_IDX_LN;
+                            let mut args: [*mut c_void; 5] = [
+                                (&mut p_x as *mut CUdeviceptr).cast(),
+                                (&mut p_w as *mut CUdeviceptr).cast(),
+                                (&mut p_b as *mut CUdeviceptr).cast(),
+                                (&mut p_o as *mut CUdeviceptr).cast(),
+                                (&mut eps as *mut f32).cast(),
+                            ];
+                            self.launch(
+                                self.fns.layernorm_3072,
+                                (1, 1, 1),
+                                (256, 1, 1),
+                                &mut args,
+                                stream,
+                            )?;
+                            self.launch_bf16_gemv(
+                                dsa.idx_wq_b.ptr,
+                                self.idx_q_norm.ptr,
+                                self.idx_q_buf.ptr,
+                                (NC_DSA_IDX_HEADS * NC_DSA_IDX_DIM) as i32,
+                                NC_DIM as i32,
+                                1,
+                                0,
+                                stream,
+                            )?;
+                            self.launch_bf16_gemv(
+                                dsa.idx_weights_proj.ptr,
+                                self.x_buf.ptr,
+                                self.idx_w_buf.ptr,
+                                NC_DSA_IDX_HEADS as i32,
+                                NC_DIM as i32,
+                                1,
+                                0,
+                                stream,
+                            )?;
+                            {
+                                let mut p_qi = self.idx_q_buf.ptr;
+                                let mut p_wi = self.idx_w_buf.ptr;
+                                let mut p_ik = self.dsa_idx_k_caches[dsa.dsa_idx].ptr;
+                                let mut p_sc = self.idx_scores.ptr;
+                                let mut p_sl = seq_len as i32;
+                                let mut sargs: [*mut c_void; 5] = [
+                                    (&mut p_qi as *mut CUdeviceptr).cast(),
+                                    (&mut p_wi as *mut CUdeviceptr).cast(),
+                                    (&mut p_ik as *mut CUdeviceptr).cast(),
+                                    (&mut p_sc as *mut CUdeviceptr).cast(),
+                                    (&mut p_sl as *mut i32).cast(),
+                                ];
+                                self.launch(
+                                    self.fns.dsa_indexer_scores,
+                                    ((seq_len as u32).div_ceil(8), 1, 1),
+                                    (256, 1, 1),
+                                    &mut sargs,
+                                    stream,
+                                )?;
+                            }
+                            self.ctx.sync_compute()?;
+                            let mut scores_host = vec![0.0f32; seq_len];
+                            self.idx_scores.copy_to_host_f32(&mut scores_host)?;
+                            let mut order: Vec<i32> = (0..seq_len as i32).collect();
+                            order.select_nth_unstable_by(NC_DSA_TOPK, |&a, &b| {
+                                scores_host[b as usize]
+                                    .total_cmp(&scores_host[a as usize])
+                                    .then_with(|| a.cmp(&b))
+                            });
+                            order.truncate(NC_DSA_TOPK);
+                            order.sort_unstable();
+                            let bytes = core::slice::from_raw_parts(
+                                order.as_ptr().cast::<u8>(),
+                                order.len() * 4,
+                            );
+                            self.idx_topk_dev.copy_from_host_bytes_fenced(bytes)?;
+                            (self.idx_topk_dev.ptr, NC_DSA_TOPK as i32)
+                        } else {
+                            (0u64, seq_len as i32)
+                        };
                         {
-                            let mut p_qkv = self.dsa_qkv_buf.ptr;
+                            // Always use `NC_DSA_SPLIT_KV` to match CUDA Graph & MTP verify 0-ULP!
+                            let n_splits: i32 = NC_DSA_SPLIT_KV as i32;
+                            let mut p_q = self.dsa_qkv_buf.ptr;
                             let mut p_kc = self.dsa_k_caches[dsa.dsa_idx].ptr;
                             let mut p_vc = self.dsa_v_caches[dsa.dsa_idx].ptr;
+                            let mut p_tk = topk_ptr;
                             let mut p_o = self.dsa_out_bf16.ptr;
-                            let mut p_pos0 = pos0 as i32;
-                            let mut pb = b as i32;
-                            let mut args: [*mut c_void; 6] = [
-                                (&mut p_qkv as *mut CUdeviceptr).cast(),
+                            let mut p_so = self.dsa_split_o.ptr;
+                            let mut p_sml = self.dsa_split_ml.ptr;
+                            let mut p_dp: CUdeviceptr = 0;
+                            let mut p_na = n_attend;
+                            let mut p_ns = n_splits;
+                            let mut args: [*mut c_void; 10] = [
+                                (&mut p_q as *mut CUdeviceptr).cast(),
                                 (&mut p_kc as *mut CUdeviceptr).cast(),
                                 (&mut p_vc as *mut CUdeviceptr).cast(),
+                                (&mut p_tk as *mut CUdeviceptr).cast(),
                                 (&mut p_o as *mut CUdeviceptr).cast(),
-                                (&mut p_pos0 as *mut i32).cast(),
-                                (&mut pb as *mut i32).cast(),
+                                (&mut p_so as *mut CUdeviceptr).cast(),
+                                (&mut p_sml as *mut CUdeviceptr).cast(),
+                                (&mut p_dp as *mut CUdeviceptr).cast(),
+                                (&mut p_na as *mut i32).cast(),
+                                (&mut p_ns as *mut i32).cast(),
                             ];
                             self.launch(
-                                self.fns.dsa_mqa_prefill,
-                                (NC_DSA_HEADS as u32, b as u32, 1),
+                                self.fns.dsa_mqa_decode_split,
+                                (NC_DSA_HEADS as u32, n_splits as u32, 1),
                                 (256, 1, 1),
                                 &mut args,
                                 stream,
                             )?;
+                            if n_splits > 1 {
+                                let mut p_so2 = self.dsa_split_o.ptr;
+                                let mut p_sml2 = self.dsa_split_ml.ptr;
+                                let mut p_o2 = self.dsa_out_bf16.ptr;
+                                let mut p_ns2 = n_splits;
+                                let mut margs: [*mut c_void; 4] = [
+                                    (&mut p_so2 as *mut CUdeviceptr).cast(),
+                                    (&mut p_sml2 as *mut CUdeviceptr).cast(),
+                                    (&mut p_o2 as *mut CUdeviceptr).cast(),
+                                    (&mut p_ns2 as *mut i32).cast(),
+                                ];
+                                self.launch(
+                                    self.fns.dsa_mqa_split_merge,
+                                    (NC_DSA_HEADS as u32, 1, 1),
+                                    (256, 1, 1),
+                                    &mut margs,
+                                    stream,
+                                )?;
+                            }
                         }
-                        self.launch_bf16_linear_batch(
+                        self.launch_bf16_gemv(
                             dsa.wo.ptr,
                             self.dsa_out_bf16.ptr,
                             self.update_buf.ptr,
                             NC_DIM as i32,
                             (NC_DSA_HEADS * NC_DSA_HEAD_DIM) as i32,
-                            b as i32,
-                            false,
+                            1,
+                            0,
                             stream,
                         )?;
                     }
                 }
 
-                let post_conn = match &blk.ffn {
-                    FfnGpu::None => blk.attn_conn,
-                    FfnGpu::Dense(dense) => {
-                        self.launch_wide_write_and_read_batch(
-                            blk.attn_conn,
-                            dense.conn.read_w,
-                            dense.norm_w.ptr,
+                // 2b. FFN (None / Dense / Offloaded Shortcut MoE)
+                let attn_conn = self.blocks[bi].attn_conn;
+                let post_conn = match self.blocks[bi].ffn {
+                    FfnGpu::None => attn_conn,
+                    FfnGpu::Dense(ref dense) => {
+                        let d_conn = dense.conn;
+                        let nw = dense.norm_w.ptr;
+                        let w1 = dense.w1.ptr;
+                        let w2 = dense.w2.ptr;
+                        self.launch_wide_write_and_read(
+                            attn_conn,
+                            d_conn.read_w,
+                            nw,
                             self.x_buf.ptr,
-                            b as i32,
                             stream,
                         )?;
-                        self.launch_bf16_linear_batch(
-                            dense.w1.ptr,
+                        self.launch_bf16_gemv(
+                            w1,
                             self.x_buf.ptr,
-                            self.dense_mid_f32.ptr,
+                            self.dense_mid_bf16.ptr,
                             NC_HIDDEN_DIM as i32,
                             NC_DIM as i32,
-                            b as i32,
-                            false,
+                            1,
+                            3,
                             stream,
                         )?;
-                        {
-                            let mut p_src = self.dense_mid_f32.ptr;
-                            let mut p_dst = self.dense_mid_bf16.ptr;
-                            let mut pn = (b * NC_HIDDEN_DIM) as i32;
-                            let mut args: [*mut c_void; 3] = [
-                                (&mut p_src as *mut CUdeviceptr).cast(),
-                                (&mut p_dst as *mut CUdeviceptr).cast(),
-                                (&mut pn as *mut i32).cast(),
-                            ];
-                            self.launch(
-                                self.fns.clamped_relu2_f32_to_bf16,
-                                (((b * NC_HIDDEN_DIM) as u32).div_ceil(256), 1, 1),
-                                (256, 1, 1),
-                                &mut args,
-                                stream,
-                            )?;
-                        }
-                        self.launch_bf16_linear_batch(
-                            dense.w2.ptr,
+                        self.launch_bf16_gemv(
+                            w2,
                             self.dense_mid_bf16.ptr,
                             self.update_buf.ptr,
                             NC_DIM as i32,
                             NC_HIDDEN_DIM as i32,
-                            b as i32,
-                            false,
+                            1,
+                            0,
                             stream,
                         )?;
-                        dense.conn
+                        d_conn
                     }
-                    FfnGpu::Moe(moe) => {
-                        self.launch_wide_write_and_read_batch(
-                            blk.attn_conn,
-                            moe.conn.read_w,
-                            moe.norm_w.ptr,
+                    FfnGpu::Moe(_) => {
+                        let (m_conn, m_norm_w, m_w_gd, m_rb, m_rnw, m_rup, m_sw1, m_sw2, m_ptrs) =
+                            if let FfnGpu::Moe(ref moe) = self.blocks[bi].ffn {
+                                (
+                                    moe.conn,
+                                    moe.norm_w.ptr,
+                                    moe.w_gate_down.ptr,
+                                    moe.router_biases.ptr,
+                                    moe.routed_norm_w.ptr,
+                                    moe.routed_up_proj.ptr,
+                                    moe.shared_w1.ptr,
+                                    moe.shared_w2.ptr,
+                                    moe.experts.dev_ptrs(),
+                                )
+                            } else {
+                                unreachable!()
+                            };
+
+                        // Fused attn write + MoE shared FFN read!
+                        self.launch_wide_write_and_read(
+                            attn_conn,
+                            m_conn.read_w,
+                            m_norm_w,
                             self.x_buf.ptr,
-                            b as i32,
                             stream,
                         )?;
-                        self.launch_bf16_linear_batch(
-                            moe.w_gate_down.ptr,
-                            self.shortcut_buf.ptr,
-                            self.moe_gate_down.ptr,
-                            (NC_MOE_EXPERTS + NC_MOE_LATENT) as i32,
-                            NC_DIM as i32,
-                            b as i32,
-                            false,
-                            stream,
-                        )?;
-                        {
-                            let mut p_gd = self.moe_gate_down.ptr;
-                            let mut p_rb = moe.router_biases.ptr;
-                            let mut p_ids = self.moe_top_ids.ptr;
-                            let mut p_ws = self.moe_top_weights.ptr;
-                            let mut pb = b as i32;
-                            let mut args: [*mut c_void; 5] = [
-                                (&mut p_gd as *mut CUdeviceptr).cast(),
-                                (&mut p_rb as *mut CUdeviceptr).cast(),
-                                (&mut p_ids as *mut CUdeviceptr).cast(),
-                                (&mut p_ws as *mut CUdeviceptr).cast(),
-                                (&mut pb as *mut i32).cast(),
-                            ];
-                            self.launch(
-                                self.fns.moe_router_topk10_batch,
-                                (b as u32, 1, 1),
-                                (NC_MOE_EXPERTS as u32, 1, 1),
-                                &mut args,
+
+                        if lookahead_fired {
+                            // Arm B (`ExactRouterLookahead`): enqueue Shared Expert IMMEDIATELY on
+                            // `compute_stream` BEFORE waiting on H2D so DMA overlaps BOTH Mixer + Shared!
+                            self.launch_bf16_gemv(
+                                m_sw1,
+                                self.x_buf.ptr,
+                                self.dense_mid_bf16.ptr,
+                                NC_MOE_HIDDEN as i32,
+                                NC_DIM as i32,
+                                1,
+                                3,
+                                stream,
+                            )?;
+                            self.launch_bf16_gemv(
+                                m_sw2,
+                                self.dense_mid_bf16.ptr,
+                                self.update_buf.ptr,
+                                NC_DIM as i32,
+                                NC_MOE_HIDDEN as i32,
+                                1,
+                                0,
+                                stream,
+                            )?;
+                            // Resolve Clock-LFU & launch split `w1`/`w2` H2D on `h2d_stream` (overlaps GPU!)
+                            let mut had_dma = false;
+                            if let (Some(ref mut rt), FfnGpu::Moe(ref mut moe)) =
+                                (&mut self.offload_rt, &mut self.blocks[bi].ffn)
+                            {
+                                if let NcExpertStorage::Offloaded(ref mut off) = moe.experts {
+                                    had_dma = rt.resolve_and_enqueue_h2d(off, 1, stream)?;
+                                    if had_dma {
+                                        rt.wait_w1_on_compute(stream)?;
+                                    }
+                                }
+                            }
+                            let ids_ptr = self
+                                .offload_rt
+                                .as_ref()
+                                .map(|r| r.d_slot_ids.ptr)
+                                .unwrap_or(self.moe_top_ids.ptr);
+                            // Routed W1 (overlaps with remaining W2 H2D!)
+                            {
+                                let mut p_w1 = m_ptrs.0;
+                                let mut p_s1 = m_ptrs.1;
+                                let mut p_s2 = m_ptrs.2;
+                                let mut p_x = self.moe_gate_down.ptr + (NC_MOE_EXPERTS * 4) as u64;
+                                let mut p_ids = ids_ptr;
+                                let mut p_mid = self.moe_mid_f16.ptr;
+                                let mut args: [*mut c_void; 6] = [
+                                    (&mut p_w1 as *mut CUdeviceptr).cast(),
+                                    (&mut p_s1 as *mut CUdeviceptr).cast(),
+                                    (&mut p_s2 as *mut CUdeviceptr).cast(),
+                                    (&mut p_x as *mut CUdeviceptr).cast(),
+                                    (&mut p_ids as *mut CUdeviceptr).cast(),
+                                    (&mut p_mid as *mut CUdeviceptr).cast(),
+                                ];
+                                self.launch(
+                                    self.fns.moe_nvfp4_w1_clamped_relu2,
+                                    ((NC_MOE_HIDDEN as u32) / 8, NC_MOE_TOPK as u32, 1),
+                                    (128, 1, 1),
+                                    &mut args,
+                                    stream,
+                                )?;
+                            }
+                            if had_dma {
+                                if let Some(ref rt) = self.offload_rt {
+                                    rt.wait_w2_on_compute(stream)?;
+                                }
+                            }
+                            // Routed W2 + reduce + RMSNorm + up_proj (accumulates into update_buf!)
+                            {
+                                let mut p_w2 = m_ptrs.3;
+                                let mut p_s1 = m_ptrs.4;
+                                let mut p_s2 = m_ptrs.5;
+                                let mut p_mid = self.moe_mid_f16.ptr;
+                                let mut p_ids = ids_ptr;
+                                let mut p_ws = self.moe_top_weights.ptr;
+                                let mut p_part = self.moe_w2_part_f32.ptr;
+                                let mut args: [*mut c_void; 7] = [
+                                    (&mut p_w2 as *mut CUdeviceptr).cast(),
+                                    (&mut p_s1 as *mut CUdeviceptr).cast(),
+                                    (&mut p_s2 as *mut CUdeviceptr).cast(),
+                                    (&mut p_mid as *mut CUdeviceptr).cast(),
+                                    (&mut p_ids as *mut CUdeviceptr).cast(),
+                                    (&mut p_ws as *mut CUdeviceptr).cast(),
+                                    (&mut p_part as *mut CUdeviceptr).cast(),
+                                ];
+                                self.launch(
+                                    self.fns.moe_nvfp4_w2_part,
+                                    ((NC_MOE_LATENT as u32) / 8, NC_MOE_TOPK as u32, 1),
+                                    (256, 1, 1),
+                                    &mut args,
+                                    stream,
+                                )?;
+                            }
+                            {
+                                let mut p_part = self.moe_w2_part_f32.ptr;
+                                let mut p_nw = m_rnw;
+                                let mut p_dst = self.moe_out_lat_bf16.ptr;
+                                let mut eps = NC_EPS_RMS;
+                                let mut args: [*mut c_void; 4] = [
+                                    (&mut p_part as *mut CUdeviceptr).cast(),
+                                    (&mut p_nw as *mut CUdeviceptr).cast(),
+                                    (&mut p_dst as *mut CUdeviceptr).cast(),
+                                    (&mut eps as *mut f32).cast(),
+                                ];
+                                self.launch(
+                                    self.fns.moe_w2_reduce_rmsnorm_768,
+                                    (1, 1, 1),
+                                    (256, 1, 1),
+                                    &mut args,
+                                    stream,
+                                )?;
+                            }
+                            self.launch_bf16_gemv(
+                                m_rup,
+                                self.moe_out_lat_bf16.ptr,
+                                self.update_buf.ptr,
+                                NC_DIM as i32,
+                                NC_MOE_LATENT as i32,
+                                1,
+                                1,
+                                stream,
+                            )?;
+                        } else {
+                            // Arm A (`SerialPostMixer` Baseline): post-mixer router -> sync H2D stall -> routed -> shared!
+                            self.launch_bf16_gemv(
+                                m_w_gd,
+                                self.shortcut_buf.ptr,
+                                self.moe_gate_down.ptr,
+                                (NC_MOE_EXPERTS + NC_MOE_LATENT) as i32,
+                                NC_DIM as i32,
+                                1,
+                                0,
+                                stream,
+                            )?;
+                            {
+                                let mut p_log = self.moe_gate_down.ptr;
+                                let mut p_rb = m_rb;
+                                let mut p_ids = self.moe_top_ids.ptr;
+                                let mut p_ws = self.moe_top_weights.ptr;
+                                let mut args: [*mut c_void; 4] = [
+                                    (&mut p_log as *mut CUdeviceptr).cast(),
+                                    (&mut p_rb as *mut CUdeviceptr).cast(),
+                                    (&mut p_ids as *mut CUdeviceptr).cast(),
+                                    (&mut p_ws as *mut CUdeviceptr).cast(),
+                                ];
+                                self.launch(
+                                    self.fns.moe_router_topk10,
+                                    (1, 1, 1),
+                                    (NC_MOE_EXPERTS as u32, 1, 1),
+                                    &mut args,
+                                    stream,
+                                )?;
+                            }
+                            if let (Some(ref mut rt), FfnGpu::Moe(ref mut moe)) =
+                                (&mut self.offload_rt, &mut self.blocks[bi].ffn)
+                            {
+                                if let NcExpertStorage::Offloaded(ref mut off) = moe.experts {
+                                    rt.enqueue_router_dtoh_async(self.moe_top_ids.ptr, 1, stream)?;
+                                    if rt.resolve_and_enqueue_h2d(off, 1, stream)? {
+                                        // Serial baseline waits for full H2D before routed compute
+                                        rt.wait_w2_on_compute(stream)?;
+                                    }
+                                }
+                            }
+                            let ids_ptr = self
+                                .offload_rt
+                                .as_ref()
+                                .map(|r| r.d_slot_ids.ptr)
+                                .unwrap_or(self.moe_top_ids.ptr);
+                            {
+                                let mut p_w1 = m_ptrs.0;
+                                let mut p_s1 = m_ptrs.1;
+                                let mut p_s2 = m_ptrs.2;
+                                let mut p_x = self.moe_gate_down.ptr + (NC_MOE_EXPERTS * 4) as u64;
+                                let mut p_ids = ids_ptr;
+                                let mut p_mid = self.moe_mid_f16.ptr;
+                                let mut args: [*mut c_void; 6] = [
+                                    (&mut p_w1 as *mut CUdeviceptr).cast(),
+                                    (&mut p_s1 as *mut CUdeviceptr).cast(),
+                                    (&mut p_s2 as *mut CUdeviceptr).cast(),
+                                    (&mut p_x as *mut CUdeviceptr).cast(),
+                                    (&mut p_ids as *mut CUdeviceptr).cast(),
+                                    (&mut p_mid as *mut CUdeviceptr).cast(),
+                                ];
+                                self.launch(
+                                    self.fns.moe_nvfp4_w1_clamped_relu2,
+                                    ((NC_MOE_HIDDEN as u32) / 8, NC_MOE_TOPK as u32, 1),
+                                    (128, 1, 1),
+                                    &mut args,
+                                    stream,
+                                )?;
+                            }
+                            {
+                                let mut p_w2 = m_ptrs.3;
+                                let mut p_s1 = m_ptrs.4;
+                                let mut p_s2 = m_ptrs.5;
+                                let mut p_mid = self.moe_mid_f16.ptr;
+                                let mut p_ids = ids_ptr;
+                                let mut p_ws = self.moe_top_weights.ptr;
+                                let mut p_part = self.moe_w2_part_f32.ptr;
+                                let mut args: [*mut c_void; 7] = [
+                                    (&mut p_w2 as *mut CUdeviceptr).cast(),
+                                    (&mut p_s1 as *mut CUdeviceptr).cast(),
+                                    (&mut p_s2 as *mut CUdeviceptr).cast(),
+                                    (&mut p_mid as *mut CUdeviceptr).cast(),
+                                    (&mut p_ids as *mut CUdeviceptr).cast(),
+                                    (&mut p_ws as *mut CUdeviceptr).cast(),
+                                    (&mut p_part as *mut CUdeviceptr).cast(),
+                                ];
+                                self.launch(
+                                    self.fns.moe_nvfp4_w2_part,
+                                    ((NC_MOE_LATENT as u32) / 8, NC_MOE_TOPK as u32, 1),
+                                    (256, 1, 1),
+                                    &mut args,
+                                    stream,
+                                )?;
+                            }
+                            {
+                                let mut p_part = self.moe_w2_part_f32.ptr;
+                                let mut p_nw = m_rnw;
+                                let mut p_dst = self.moe_out_lat_bf16.ptr;
+                                let mut eps = NC_EPS_RMS;
+                                let mut args: [*mut c_void; 4] = [
+                                    (&mut p_part as *mut CUdeviceptr).cast(),
+                                    (&mut p_nw as *mut CUdeviceptr).cast(),
+                                    (&mut p_dst as *mut CUdeviceptr).cast(),
+                                    (&mut eps as *mut f32).cast(),
+                                ];
+                                self.launch(
+                                    self.fns.moe_w2_reduce_rmsnorm_768,
+                                    (1, 1, 1),
+                                    (256, 1, 1),
+                                    &mut args,
+                                    stream,
+                                )?;
+                            }
+                            self.launch_bf16_gemv(
+                                m_sw1,
+                                self.x_buf.ptr,
+                                self.dense_mid_bf16.ptr,
+                                NC_MOE_HIDDEN as i32,
+                                NC_DIM as i32,
+                                1,
+                                3,
+                                stream,
+                            )?;
+                            self.launch_bf16_gemv(
+                                m_sw2,
+                                self.dense_mid_bf16.ptr,
+                                self.update_buf.ptr,
+                                NC_DIM as i32,
+                                NC_MOE_HIDDEN as i32,
+                                1,
+                                0,
+                                stream,
+                            )?;
+                            self.launch_bf16_gemv(
+                                m_rup,
+                                self.moe_out_lat_bf16.ptr,
+                                self.update_buf.ptr,
+                                NC_DIM as i32,
+                                NC_MOE_LATENT as i32,
+                                1,
+                                1,
                                 stream,
                             )?;
                         }
-                        {
-                            let mut p_w1 = moe.w1_data.ptr;
-                            let mut p_s1 = moe.w1_scale.ptr;
-                            let mut p_s2 = moe.w1_scale2.ptr;
-                            let mut p_gd = self.moe_gate_down.ptr;
-                            let mut p_ids = self.moe_top_ids.ptr;
-                            let mut p_mid = self.moe_mid_f16.ptr;
-                            let mut args: [*mut c_void; 6] = [
-                                (&mut p_w1 as *mut CUdeviceptr).cast(),
-                                (&mut p_s1 as *mut CUdeviceptr).cast(),
-                                (&mut p_s2 as *mut CUdeviceptr).cast(),
-                                (&mut p_gd as *mut CUdeviceptr).cast(),
-                                (&mut p_ids as *mut CUdeviceptr).cast(),
-                                (&mut p_mid as *mut CUdeviceptr).cast(),
-                            ];
-                            self.launch(
-                                self.fns.moe_nvfp4_w1_clamped_relu2_batch,
-                                ((NC_MOE_HIDDEN as u32) / 8, NC_MOE_TOPK as u32, b as u32),
-                                (128, 1, 1),
-                                &mut args,
-                                stream,
-                            )?;
-                        }
-                        {
-                            let mut p_w2 = moe.w2_data.ptr;
-                            let mut p_s1 = moe.w2_scale.ptr;
-                            let mut p_s2 = moe.w2_scale2.ptr;
-                            let mut p_mid = self.moe_mid_f16.ptr;
-                            let mut p_ids = self.moe_top_ids.ptr;
-                            let mut p_ws = self.moe_top_weights.ptr;
-                            let mut p_part = self.moe_w2_part_f32.ptr;
-                            let mut args: [*mut c_void; 7] = [
-                                (&mut p_w2 as *mut CUdeviceptr).cast(),
-                                (&mut p_s1 as *mut CUdeviceptr).cast(),
-                                (&mut p_s2 as *mut CUdeviceptr).cast(),
-                                (&mut p_mid as *mut CUdeviceptr).cast(),
-                                (&mut p_ids as *mut CUdeviceptr).cast(),
-                                (&mut p_ws as *mut CUdeviceptr).cast(),
-                                (&mut p_part as *mut CUdeviceptr).cast(),
-                            ];
-                            self.launch(
-                                self.fns.moe_nvfp4_w2_part_batch,
-                                ((NC_MOE_LATENT as u32) / 8, NC_MOE_TOPK as u32, b as u32),
-                                (256, 1, 1),
-                                &mut args,
-                                stream,
-                            )?;
-                        }
-                        {
-                            let mut p_part = self.moe_w2_part_f32.ptr;
-                            let mut p_nw = moe.routed_norm_w.ptr;
-                            let mut p_dst = self.moe_out_lat_bf16.ptr;
-                            let mut eps = NC_EPS_RMS;
-                            let mut pb = b as i32;
-                            let mut args: [*mut c_void; 5] = [
-                                (&mut p_part as *mut CUdeviceptr).cast(),
-                                (&mut p_nw as *mut CUdeviceptr).cast(),
-                                (&mut p_dst as *mut CUdeviceptr).cast(),
-                                (&mut eps as *mut f32).cast(),
-                                (&mut pb as *mut i32).cast(),
-                            ];
-                            self.launch(
-                                self.fns.moe_w2_reduce_rmsnorm_768_batch,
-                                (b as u32, 1, 1),
-                                (256, 1, 1),
-                                &mut args,
-                                stream,
-                            )?;
-                        }
-                        self.launch_bf16_linear_batch(
-                            moe.shared_w1.ptr,
-                            self.x_buf.ptr,
-                            self.dense_mid_f32.ptr,
-                            NC_MOE_HIDDEN as i32,
-                            NC_DIM as i32,
-                            b as i32,
-                            false,
-                            stream,
-                        )?;
-                        {
-                            let mut p_src = self.dense_mid_f32.ptr;
-                            let mut p_dst = self.dense_mid_bf16.ptr;
-                            let mut pn = (b * NC_MOE_HIDDEN) as i32;
-                            let mut args: [*mut c_void; 3] = [
-                                (&mut p_src as *mut CUdeviceptr).cast(),
-                                (&mut p_dst as *mut CUdeviceptr).cast(),
-                                (&mut pn as *mut i32).cast(),
-                            ];
-                            self.launch(
-                                self.fns.clamped_relu2_f32_to_bf16,
-                                (((b * NC_MOE_HIDDEN) as u32).div_ceil(256), 1, 1),
-                                (256, 1, 1),
-                                &mut args,
-                                stream,
-                            )?;
-                        }
-                        self.launch_bf16_linear_batch(
-                            moe.shared_w2.ptr,
-                            self.dense_mid_bf16.ptr,
-                            self.update_buf.ptr,
-                            NC_DIM as i32,
-                            NC_MOE_HIDDEN as i32,
-                            b as i32,
-                            false,
-                            stream,
-                        )?;
-                        self.launch_bf16_linear_batch(
-                            moe.routed_up_proj.ptr,
-                            self.moe_out_lat_bf16.ptr,
-                            self.update_buf.ptr,
-                            NC_DIM as i32,
-                            NC_MOE_LATENT as i32,
-                            b as i32,
-                            true,
-                            stream,
-                        )?;
-                        moe.conn
+                        m_conn
                     }
                 };
 
+                // 2c. Fused write + next block read (or final readout with h_raw)
                 if bi + 1 < n_blocks {
                     let next_blk = &self.blocks[bi + 1];
                     if let FfnGpu::Moe(ref next_moe) = next_blk.ffn {
-                        self.launch_wide_write_and_read_dual_batch(
+                        self.launch_wide_write_and_read_dual(
                             post_conn,
                             next_blk.attn_conn.read_w,
                             next_blk.attn_norm_w.ptr,
@@ -2696,37 +3263,261 @@ impl NemoChonkGpuEngine {
                             next_moe.shortcut_read_w,
                             next_moe.shortcut_norm_w.ptr,
                             self.shortcut_buf.ptr,
-                            b as i32,
                             stream,
                         )?;
                     } else {
-                        self.launch_wide_write_and_read_batch(
+                        self.launch_wide_write_and_read(
                             post_conn,
                             next_blk.attn_conn.read_w,
                             next_blk.attn_norm_w.ptr,
                             self.x_buf.ptr,
-                            b as i32,
                             stream,
                         )?;
                     }
                 } else {
-                    self.launch_wide_write_and_read_batch(
-                        post_conn,
-                        self.final_read_w,
-                        self.final_norm_w.ptr,
-                        self.x_buf.ptr,
-                        b as i32,
+                    let mut p_str = self.streams_buf.ptr;
+                    let mut p_upd = self.update_buf.ptr;
+                    let mut r0 = post_conn.ret_w[0];
+                    let mut r1 = post_conn.ret_w[1];
+                    let mut r2 = post_conn.ret_w[2];
+                    let mut w0 = post_conn.write_w[0];
+                    let mut w1 = post_conn.write_w[1];
+                    let mut w2 = post_conn.write_w[2];
+                    let mut rw0 = self.final_read_w[0];
+                    let mut rw1 = self.final_read_w[1];
+                    let mut rw2 = self.final_read_w[2];
+                    let mut p_nw = self.final_norm_w.ptr;
+                    let mut p_hr = self.last_h_raw_f32.ptr;
+                    let mut p_o = self.x_buf.ptr;
+                    let mut eps = NC_EPS_RMS;
+                    let mut pb = 1i32;
+                    let mut args: [*mut c_void; 16] = [
+                        (&mut p_str as *mut CUdeviceptr).cast(),
+                        (&mut p_upd as *mut CUdeviceptr).cast(),
+                        (&mut r0 as *mut f32).cast(),
+                        (&mut r1 as *mut f32).cast(),
+                        (&mut r2 as *mut f32).cast(),
+                        (&mut w0 as *mut f32).cast(),
+                        (&mut w1 as *mut f32).cast(),
+                        (&mut w2 as *mut f32).cast(),
+                        (&mut rw0 as *mut f32).cast(),
+                        (&mut rw1 as *mut f32).cast(),
+                        (&mut rw2 as *mut f32).cast(),
+                        (&mut p_nw as *mut CUdeviceptr).cast(),
+                        (&mut p_hr as *mut CUdeviceptr).cast(),
+                        (&mut p_o as *mut CUdeviceptr).cast(),
+                        (&mut eps as *mut f32).cast(),
+                        (&mut pb as *mut i32).cast(),
+                    ];
+                    self.launch(
+                        self.fns.wide_write_read_final_with_h,
+                        (1, 1, 1),
+                        (256, 1, 1),
+                        &mut args,
                         stream,
                     )?;
                 }
             }
 
-            self.pos += b;
-            if !compute_last_logits {
+            self.pos += 1;
+            if !compute_logits {
                 return Ok(None);
             }
+            self.launch_bf16_gemv(
+                self.output_weight.ptr,
+                self.x_buf.ptr,
+                self.logits_f32.ptr,
+                NC_VOCAB as i32,
+                NC_DIM as i32,
+                1,
+                0,
+                stream,
+            )?;
+            let n_blocks_arg = (NC_VOCAB as u32).div_ceil(1024);
+            {
+                let mut p_l = self.logits_f32.ptr;
+                let mut p_bv = self.argmax_vals.ptr;
+                let mut p_bi = self.argmax_ids.ptr;
+                let mut pv = NC_VOCAB as i32;
+                let mut args: [*mut c_void; 4] = [
+                    (&mut p_l as *mut CUdeviceptr).cast(),
+                    (&mut p_bv as *mut CUdeviceptr).cast(),
+                    (&mut p_bi as *mut CUdeviceptr).cast(),
+                    (&mut pv as *mut i32).cast(),
+                ];
+                self.launch(
+                    self.fns.argmax_stage1,
+                    (n_blocks_arg, 1, 1),
+                    (256, 1, 1),
+                    &mut args,
+                    stream,
+                )?;
+            }
+            {
+                let mut p_bv = self.argmax_vals.ptr;
+                let mut p_bi = self.argmax_ids.ptr;
+                let mut p_out = self.out_tok_dev.ptr;
+                let mut p_dp: CUdeviceptr = 0;
+                let mut pn = n_blocks_arg as i32;
+                let mut args: [*mut c_void; 5] = [
+                    (&mut p_bv as *mut CUdeviceptr).cast(),
+                    (&mut p_bi as *mut CUdeviceptr).cast(),
+                    (&mut p_out as *mut CUdeviceptr).cast(),
+                    (&mut p_dp as *mut CUdeviceptr).cast(),
+                    (&mut pn as *mut i32).cast(),
+                ];
+                self.launch(
+                    self.fns.argmax_stage2,
+                    (1, 1, 1),
+                    (256, 1, 1),
+                    &mut args,
+                    stream,
+                )?;
+            }
+        }
+        self.ctx.sync_compute()?;
+        let mut out_bytes = [0u8; 4];
+        self.out_tok_dev.copy_to_host_bytes(&mut out_bytes)?;
+        Ok(Some(u32::from_le_bytes(out_bytes)))
+    }
 
-            // 3. LM Head on ONLY the last token row `b - 1` of `x_buf`!
+    /// Batched prefill chunk (`4 <= chunk.len() <= NC_PREFILL_CHUNK`, `self.pos + chunk.len() <= NC_DSA_TOPK`)
+    /// using `libcublasLt` BF16 Tensor Core GEMMs + Register-Resident Chunked GDP + Batched DSA MQA + Batched MoE.
+    /// Unified batched forward pass for BOTH prompt prefill (`verify_mode == None`) AND
+    /// speculative MTP verification (`verify_mode == Some(mode)`, `1 <= B <= 4`), supporting
+    /// BOTH `72 GB` Resident AND `32 GB` Offloaded (`ExactRouterLookahead` / `SerialPostMixer`).
+    fn forward_batch_internal(
+        &mut self,
+        chunk: &[u32],
+        verify_mode: Option<NcRollbackMode>,
+        compute_last_logits: bool,
+    ) -> Result<Vec<u32>, String> {
+        let b = chunk.len();
+        debug_assert!((1..=NC_PREFILL_CHUNK).contains(&b));
+        let pos0 = self.pos;
+        if pos0 + b > self.max_ctx || pos0 + b > NC_DSA_TOPK {
+            return Err("forward_batch_internal out of bounds".to_string());
+        }
+        if verify_mode.is_some() {
+            if b > NC_MTP_MAX_B {
+                return Err(format!(
+                    "verify batch {b} exceeds NC_MTP_MAX_B {NC_MTP_MAX_B}"
+                ));
+            }
+            self.ensure_verify_ckpt()?;
+        }
+        let stream = self.ctx.compute_stream;
+        let schedule = self
+            .offload_rt
+            .as_ref()
+            .map(|r| r.schedule)
+            .unwrap_or(NcOffloadSchedule::ExactRouterLookahead);
+        let lookahead = schedule == NcOffloadSchedule::ExactRouterLookahead;
+
+        let tok_bytes = unsafe { core::slice::from_raw_parts(chunk.as_ptr().cast::<u8>(), b * 4) };
+        // Resident speculative verify 2-parity CUDA Graph fast path (`2 <= B <= 4`, `pos0 + B <= 2048`):
+        // replaces ~450 CPU kernel launches per verify step with ONE `cuGraphLaunch` (`0-ULP` exact!).
+        if let Some(vmode) = verify_mode {
+            let mode_idx = match vmode {
+                NcRollbackMode::NaiveSnapshot => Some(0usize),
+                NcRollbackMode::DualSlotReplay => Some(1usize),
+                NcRollbackMode::ReadOnlyReplay => None,
+            };
+            if self.use_verify_graph && !self.is_offloaded() && (2..=NC_MTP_MAX_B).contains(&b) {
+                if let Some(mi) = mode_idx {
+                    let bi_g = b - 2;
+                    let par = self.ssm_parity & 1;
+                    // Copy `tok_ids[0..b]` + `pos0` asynchronously on `compute_stream` (0 host sync!).
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                                self.prefill_tok_ids_dev.ptr,
+                                tok_bytes.as_ptr().cast(),
+                                tok_bytes.len(),
+                                stream,
+                            ),
+                            "HtoDAsync(verify tok_ids)",
+                        )?;
+                        let pos0_i32 = pos0 as i32;
+                        check_cu(
+                            (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                                self.d_pos_dev.ptr,
+                                (&pos0_i32 as *const i32).cast(),
+                                4,
+                                stream,
+                            ),
+                            "HtoDAsync(verify d_pos_dev)",
+                        )?;
+                    }
+                    if self.verify_graphs[bi_g][mi][par].is_none() {
+                        let ctx_clone = Arc::clone(&self.ctx);
+                        let graph = CapturedGraphExec::capture(&ctx_clone, |s| {
+                            self.record_batch_body(s, b, 0, true, Some(vmode), false)
+                        })?;
+                        self.verify_graphs[bi_g][mi][par] = Some(graph);
+                    }
+                    self.verify_graphs[bi_g][mi][par]
+                        .as_ref()
+                        .unwrap()
+                        .replay()?;
+                    let ckpt = self.verify_ckpt.as_mut().unwrap();
+                    ckpt.last_pos0 = pos0;
+                    ckpt.last_b = b;
+                    ckpt.last_mode = vmode;
+                    self.pos = pos0 + b;
+                    self.ctx.sync_compute()?;
+                    let mut raw = vec![0u8; b * 4];
+                    self.verify_ckpt
+                        .as_ref()
+                        .unwrap()
+                        .out_toks_b
+                        .copy_to_host_bytes(&mut raw)?;
+                    let mut toks = Vec::with_capacity(b);
+                    for ch in raw.chunks_exact(4) {
+                        toks.push(u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+                    }
+                    return Ok(toks);
+                }
+            }
+        }
+
+        self.prefill_tok_ids_dev.copy_from_host_at(0, tok_bytes)?;
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuStreamSynchronize)(core::ptr::null_mut()),
+                "sync legacy after batch tok_ids H2D",
+            )?;
+        }
+
+        self.record_batch_body(stream, b, pos0, false, verify_mode, lookahead)?;
+
+        if let Some(vmode) = verify_mode {
+            let ckpt = self.verify_ckpt.as_mut().unwrap();
+            ckpt.last_pos0 = pos0;
+            ckpt.last_b = b;
+            ckpt.last_mode = vmode;
+            self.pos = pos0 + b;
+            self.ctx.sync_compute()?;
+            let mut raw = vec![0u8; b * 4];
+            self.verify_ckpt
+                .as_ref()
+                .unwrap()
+                .out_toks_b
+                .copy_to_host_bytes(&mut raw)?;
+            let mut toks = Vec::with_capacity(b);
+            for ch in raw.chunks_exact(4) {
+                toks.push(u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+            }
+            return Ok(toks);
+        }
+
+        self.pos += b;
+        if !compute_last_logits {
+            return Ok(Vec::new());
+        }
+
+        // 3. LM Head on ONLY the last token row `b - 1` of `x_buf`!
+        unsafe {
             let last_x_ptr = self.x_buf.ptr + ((b - 1) * NC_DIM * 2) as u64;
             self.launch_bf16_gemv(
                 self.output_weight.ptr,
@@ -2784,7 +3575,1263 @@ impl NemoChonkGpuEngine {
         self.ctx.sync_compute()?;
         let mut out_bytes = [0u8; 4];
         self.out_tok_dev.copy_to_host_bytes(&mut out_bytes)?;
-        Ok(Some(u32::from_le_bytes(out_bytes)))
+        Ok(vec![u32::from_le_bytes(out_bytes)])
+    }
+
+    fn record_batch_body(
+        &mut self,
+        stream: CUstream,
+        b: usize,
+        pos0: usize,
+        use_dev_pos: bool,
+        verify_mode: Option<NcRollbackMode>,
+        lookahead: bool,
+    ) -> Result<(), String> {
+        let d_pos_ptr: CUdeviceptr = if use_dev_pos { self.d_pos_dev.ptr } else { 0 };
+        unsafe {
+            // 1. Batched Embedding -> Wide Residual streams [B, 3, 3072]
+            {
+                let mut p_emb = self.tok_embd.ptr;
+                let mut p_ids = self.prefill_tok_ids_dev.ptr;
+                let mut p_str = self.streams_buf.ptr;
+                let mut pb = b as i32;
+                let mut args: [*mut c_void; 4] = [
+                    (&mut p_emb as *mut CUdeviceptr).cast(),
+                    (&mut p_ids as *mut CUdeviceptr).cast(),
+                    (&mut p_str as *mut CUdeviceptr).cast(),
+                    (&mut pb as *mut i32).cast(),
+                ];
+                self.launch(
+                    self.fns.embed_wide_init_batch,
+                    ((NC_DIM as u32).div_ceil(256), b as u32, 1),
+                    (256, 1, 1),
+                    &mut args,
+                    stream,
+                )?;
+            }
+
+            // 1b. Block 0 initial read
+            {
+                let b0 = &self.blocks[0];
+                let mut p_str = self.streams_buf.ptr;
+                let mut rw0 = b0.attn_conn.read_w[0];
+                let mut rw1 = b0.attn_conn.read_w[1];
+                let mut rw2 = b0.attn_conn.read_w[2];
+                let mut p_nw = b0.attn_norm_w.ptr;
+                let mut p_o = self.x_buf.ptr;
+                let mut eps = NC_EPS_RMS;
+                let mut pb = b as i32;
+                let mut args: [*mut c_void; 8] = [
+                    (&mut p_str as *mut CUdeviceptr).cast(),
+                    (&mut rw0 as *mut f32).cast(),
+                    (&mut rw1 as *mut f32).cast(),
+                    (&mut rw2 as *mut f32).cast(),
+                    (&mut p_nw as *mut CUdeviceptr).cast(),
+                    (&mut p_o as *mut CUdeviceptr).cast(),
+                    (&mut eps as *mut f32).cast(),
+                    (&mut pb as *mut i32).cast(),
+                ];
+                self.launch(
+                    self.fns.wide_read_rmsnorm,
+                    (b as u32, 1, 1),
+                    (256, 1, 1),
+                    &mut args,
+                    stream,
+                )?;
+            }
+
+            // 2. All 40 blocks in batched TC + register-resident GDP chunk / verify mode
+            let n_blocks = self.blocks.len();
+            for bi in 0..n_blocks {
+                // Arm B (`ExactRouterLookahead`): for offloaded MoE blocks, run exact router BEFORE mixer!
+                let mut lookahead_fired = false;
+                if lookahead {
+                    if let FfnGpu::Moe(ref moe) = self.blocks[bi].ffn {
+                        if moe.experts.is_offloaded() {
+                            self.launch_bf16_linear_batch(
+                                moe.w_gate_down.ptr,
+                                self.shortcut_buf.ptr,
+                                self.moe_gate_down.ptr,
+                                (NC_MOE_EXPERTS + NC_MOE_LATENT) as i32,
+                                NC_DIM as i32,
+                                b as i32,
+                                false,
+                                stream,
+                            )?;
+                            {
+                                let mut p_gd = self.moe_gate_down.ptr;
+                                let mut p_rb = moe.router_biases.ptr;
+                                let mut p_ids = self.moe_top_ids.ptr;
+                                let mut p_ws = self.moe_top_weights.ptr;
+                                let mut pb = b as i32;
+                                let mut args: [*mut c_void; 5] = [
+                                    (&mut p_gd as *mut CUdeviceptr).cast(),
+                                    (&mut p_rb as *mut CUdeviceptr).cast(),
+                                    (&mut p_ids as *mut CUdeviceptr).cast(),
+                                    (&mut p_ws as *mut CUdeviceptr).cast(),
+                                    (&mut pb as *mut i32).cast(),
+                                ];
+                                self.launch(
+                                    self.fns.moe_router_topk10_batch,
+                                    (b as u32, 1, 1),
+                                    (NC_MOE_EXPERTS as u32, 1, 1),
+                                    &mut args,
+                                    stream,
+                                )?;
+                            }
+                            if let Some(ref rt) = self.offload_rt {
+                                rt.enqueue_router_dtoh_async(self.moe_top_ids.ptr, b, stream)?;
+                            }
+                            lookahead_fired = true;
+                        }
+                    }
+                }
+
+                match &self.blocks[bi].mixer {
+                    MixerGpu::Gdp(gdp) => {
+                        self.launch_bf16_linear_batch(
+                            gdp.w_in.ptr,
+                            self.x_buf.ptr,
+                            self.gdp_in_buf.ptr,
+                            NC_GDP_IN_ROWS as i32,
+                            NC_DIM as i32,
+                            b as i32,
+                            false,
+                            stream,
+                        )?;
+                        if let Some(vmode) = verify_mode {
+                            let ckpt = self.verify_ckpt.as_ref().unwrap();
+                            let gi = gdp.gdp_idx;
+                            if vmode == NcRollbackMode::NaiveSnapshot {
+                                // Arm A: pre-verify 30.2 MiB DtoD snapshot!
+                                check_cu(
+                                    (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                                        ckpt.gdp_conv_alt[gi].ptr,
+                                        self.gdp_conv_states[gi].ptr,
+                                        self.gdp_conv_states[gi].byte_len,
+                                        stream,
+                                    ),
+                                    "DtoD(naive snap gdp_conv)",
+                                )?;
+                                check_cu(
+                                    (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                                        ckpt.gdp_states_alt[gi].ptr,
+                                        self.gdp_states[gi].ptr,
+                                        self.gdp_states[gi].byte_len,
+                                        stream,
+                                    ),
+                                    "DtoD(naive snap gdp_state)",
+                                )?;
+                            }
+                            let (conv_alt_ptr, state_alt_ptr) = match vmode {
+                                NcRollbackMode::NaiveSnapshot => {
+                                    (self.gdp_conv_states[gi].ptr, self.gdp_states[gi].ptr)
+                                }
+                                NcRollbackMode::DualSlotReplay => {
+                                    (ckpt.gdp_conv_alt[gi].ptr, ckpt.gdp_states_alt[gi].ptr)
+                                }
+                                NcRollbackMode::ReadOnlyReplay => (0u64, 0u64),
+                            };
+                            {
+                                let mut p_raw = self.gdp_in_buf.ptr;
+                                let mut p_cw = gdp.conv_w.ptr;
+                                let mut p_cs = self.gdp_conv_states[gi].ptr;
+                                let mut p_calt = conv_alt_ptr;
+                                let mut p_crep = ckpt.gdp_conv_replay[gi].ptr;
+                                let mut p_co = self.gdp_conv_out.ptr;
+                                let mut pb = b as i32;
+                                let mut args: [*mut c_void; 7] = [
+                                    (&mut p_raw as *mut CUdeviceptr).cast(),
+                                    (&mut p_cw as *mut CUdeviceptr).cast(),
+                                    (&mut p_cs as *mut CUdeviceptr).cast(),
+                                    (&mut p_calt as *mut CUdeviceptr).cast(),
+                                    (&mut p_crep as *mut CUdeviceptr).cast(),
+                                    (&mut p_co as *mut CUdeviceptr).cast(),
+                                    (&mut pb as *mut i32).cast(),
+                                ];
+                                self.launch(
+                                    self.fns.gdp_conv_silu_verify_b,
+                                    ((NC_GDP_CONV_CH as u32).div_ceil(256), 1, 1),
+                                    (256, 1, 1),
+                                    &mut args,
+                                    stream,
+                                )?;
+                            }
+                            {
+                                let mut p_co = self.gdp_conv_out.ptr;
+                                let mut p_ri = self.gdp_in_buf.ptr;
+                                let mut p_nea = gdp.neg_exp_a.ptr;
+                                let mut p_dtb = gdp.dt_bias.ptr;
+                                let mut p_onw = gdp.o_norm_w.ptr;
+                                let mut p_st = self.gdp_states[gi].ptr;
+                                let mut p_salt = state_alt_ptr;
+                                let mut p_rb = ckpt.gdp_replay_bufs[gi].ptr;
+                                let mut p_out = self.gdp_out_bf16.ptr;
+                                let mut eps = NC_EPS_RMS;
+                                let mut pb = b as i32;
+                                let mut args: [*mut c_void; 11] = [
+                                    (&mut p_co as *mut CUdeviceptr).cast(),
+                                    (&mut p_ri as *mut CUdeviceptr).cast(),
+                                    (&mut p_nea as *mut CUdeviceptr).cast(),
+                                    (&mut p_dtb as *mut CUdeviceptr).cast(),
+                                    (&mut p_onw as *mut CUdeviceptr).cast(),
+                                    (&mut p_st as *mut CUdeviceptr).cast(),
+                                    (&mut p_salt as *mut CUdeviceptr).cast(),
+                                    (&mut p_rb as *mut CUdeviceptr).cast(),
+                                    (&mut p_out as *mut CUdeviceptr).cast(),
+                                    (&mut eps as *mut f32).cast(),
+                                    (&mut pb as *mut i32).cast(),
+                                ];
+                                self.launch(
+                                    self.fns.gdp_householder3_verify_b,
+                                    (NC_GDP_HEADS as u32, 1, 1),
+                                    (512, 1, 1),
+                                    &mut args,
+                                    stream,
+                                )?;
+                            }
+                        } else {
+                            {
+                                let mut p_raw = self.gdp_in_buf.ptr;
+                                let mut p_cw = gdp.conv_w.ptr;
+                                let mut p_cs = self.gdp_conv_states[gdp.gdp_idx].ptr;
+                                let mut p_co = self.gdp_conv_out.ptr;
+                                let mut pb = b as i32;
+                                let mut args: [*mut c_void; 5] = [
+                                    (&mut p_raw as *mut CUdeviceptr).cast(),
+                                    (&mut p_cw as *mut CUdeviceptr).cast(),
+                                    (&mut p_cs as *mut CUdeviceptr).cast(),
+                                    (&mut p_co as *mut CUdeviceptr).cast(),
+                                    (&mut pb as *mut i32).cast(),
+                                ];
+                                self.launch(
+                                    self.fns.gdp_conv_silu_chunk,
+                                    ((NC_GDP_CONV_CH as u32).div_ceil(256), 1, 1),
+                                    (256, 1, 1),
+                                    &mut args,
+                                    stream,
+                                )?;
+                            }
+                            {
+                                let mut p_co = self.gdp_conv_out.ptr;
+                                let mut p_ri = self.gdp_in_buf.ptr;
+                                let mut p_nea = gdp.neg_exp_a.ptr;
+                                let mut p_dtb = gdp.dt_bias.ptr;
+                                let mut p_onw = gdp.o_norm_w.ptr;
+                                let mut p_st = self.gdp_states[gdp.gdp_idx].ptr;
+                                let mut p_out = self.gdp_out_bf16.ptr;
+                                let mut eps = NC_EPS_RMS;
+                                let mut pb = b as i32;
+                                let mut args: [*mut c_void; 9] = [
+                                    (&mut p_co as *mut CUdeviceptr).cast(),
+                                    (&mut p_ri as *mut CUdeviceptr).cast(),
+                                    (&mut p_nea as *mut CUdeviceptr).cast(),
+                                    (&mut p_dtb as *mut CUdeviceptr).cast(),
+                                    (&mut p_onw as *mut CUdeviceptr).cast(),
+                                    (&mut p_st as *mut CUdeviceptr).cast(),
+                                    (&mut p_out as *mut CUdeviceptr).cast(),
+                                    (&mut eps as *mut f32).cast(),
+                                    (&mut pb as *mut i32).cast(),
+                                ];
+                                self.launch(
+                                    self.fns.gdp_householder3_chunk,
+                                    (NC_GDP_HEADS as u32, 1, 1),
+                                    (512, 1, 1),
+                                    &mut args,
+                                    stream,
+                                )?;
+                            }
+                        }
+                        self.launch_bf16_linear_batch(
+                            gdp.wo.ptr,
+                            self.gdp_out_bf16.ptr,
+                            self.update_buf.ptr,
+                            NC_DIM as i32,
+                            NC_GDP_V_TOTAL as i32,
+                            b as i32,
+                            false,
+                            stream,
+                        )?;
+                    }
+                    MixerGpu::Dsa(dsa) => {
+                        self.launch_bf16_linear_batch(
+                            dsa.w_qkv.ptr,
+                            self.x_buf.ptr,
+                            self.dsa_qkv_buf.ptr,
+                            (NC_DSA_HEADS * NC_DSA_HEAD_DIM + 512) as i32,
+                            NC_DIM as i32,
+                            b as i32,
+                            false,
+                            stream,
+                        )?;
+                        self.launch_bf16_linear_batch(
+                            dsa.idx_wk.ptr,
+                            self.x_buf.ptr,
+                            self.idx_k_raw.ptr,
+                            NC_DSA_IDX_DIM as i32,
+                            NC_DIM as i32,
+                            b as i32,
+                            false,
+                            stream,
+                        )?;
+                        {
+                            let mut p_qkv = self.dsa_qkv_buf.ptr;
+                            let mut p_ikr = self.idx_k_raw.ptr;
+                            let mut p_knw = dsa.idx_k_norm_w.ptr;
+                            let mut p_knb = dsa.idx_k_norm_b.ptr;
+                            let mut p_kc = self.dsa_k_caches[dsa.dsa_idx].ptr;
+                            let mut p_vc = self.dsa_v_caches[dsa.dsa_idx].ptr;
+                            let mut p_ikc = self.dsa_idx_k_caches[dsa.dsa_idx].ptr;
+                            let mut p_dp = d_pos_ptr;
+                            let mut p_pos0 = pos0 as i32;
+                            let mut pb = b as i32;
+                            let mut args: [*mut c_void; 10] = [
+                                (&mut p_qkv as *mut CUdeviceptr).cast(),
+                                (&mut p_ikr as *mut CUdeviceptr).cast(),
+                                (&mut p_knw as *mut CUdeviceptr).cast(),
+                                (&mut p_knb as *mut CUdeviceptr).cast(),
+                                (&mut p_kc as *mut CUdeviceptr).cast(),
+                                (&mut p_vc as *mut CUdeviceptr).cast(),
+                                (&mut p_ikc as *mut CUdeviceptr).cast(),
+                                (&mut p_dp as *mut CUdeviceptr).cast(),
+                                (&mut p_pos0 as *mut i32).cast(),
+                                (&mut pb as *mut i32).cast(),
+                            ];
+                            self.launch(
+                                self.fns.dsa_kv_and_idx_k_store_batch,
+                                (b as u32, 1, 1),
+                                (256, 1, 1),
+                                &mut args,
+                                stream,
+                            )?;
+                        }
+                        if verify_mode.is_some() {
+                            // Use exact `dsa_mqa_decode_split` (`n_splits = NC_DSA_SPLIT_KV`) for
+                            // 0-ULP bitwise parity with `B=1` CUDA Graph decode!
+                            let n_splits = NC_DSA_SPLIT_KV as i32;
+                            for t in 0..b {
+                                let mut p_q = self.dsa_qkv_buf.ptr
+                                    + (t * (NC_DSA_HEADS * NC_DSA_HEAD_DIM + 512) * 4) as u64;
+                                let mut p_kc = self.dsa_k_caches[dsa.dsa_idx].ptr;
+                                let mut p_vc = self.dsa_v_caches[dsa.dsa_idx].ptr;
+                                let mut p_tk: CUdeviceptr = 0;
+                                let mut p_o = self.dsa_out_bf16.ptr
+                                    + (t * NC_DSA_HEADS * NC_DSA_HEAD_DIM * 2) as u64;
+                                let mut p_so = self.dsa_split_o.ptr;
+                                let mut p_sml = self.dsa_split_ml.ptr;
+                                let mut p_dp = d_pos_ptr;
+                                let mut p_na = if use_dev_pos {
+                                    t as i32
+                                } else {
+                                    (pos0 + t + 1) as i32
+                                };
+                                let mut p_ns = n_splits;
+                                let mut args: [*mut c_void; 10] = [
+                                    (&mut p_q as *mut CUdeviceptr).cast(),
+                                    (&mut p_kc as *mut CUdeviceptr).cast(),
+                                    (&mut p_vc as *mut CUdeviceptr).cast(),
+                                    (&mut p_tk as *mut CUdeviceptr).cast(),
+                                    (&mut p_o as *mut CUdeviceptr).cast(),
+                                    (&mut p_so as *mut CUdeviceptr).cast(),
+                                    (&mut p_sml as *mut CUdeviceptr).cast(),
+                                    (&mut p_dp as *mut CUdeviceptr).cast(),
+                                    (&mut p_na as *mut i32).cast(),
+                                    (&mut p_ns as *mut i32).cast(),
+                                ];
+                                self.launch(
+                                    self.fns.dsa_mqa_decode_split,
+                                    (NC_DSA_HEADS as u32, n_splits as u32, 1),
+                                    (256, 1, 1),
+                                    &mut args,
+                                    stream,
+                                )?;
+                                let mut p_so2 = self.dsa_split_o.ptr;
+                                let mut p_sml2 = self.dsa_split_ml.ptr;
+                                let mut p_o2 = p_o;
+                                let mut p_ns2 = n_splits;
+                                let mut margs: [*mut c_void; 4] = [
+                                    (&mut p_so2 as *mut CUdeviceptr).cast(),
+                                    (&mut p_sml2 as *mut CUdeviceptr).cast(),
+                                    (&mut p_o2 as *mut CUdeviceptr).cast(),
+                                    (&mut p_ns2 as *mut i32).cast(),
+                                ];
+                                self.launch(
+                                    self.fns.dsa_mqa_split_merge,
+                                    (NC_DSA_HEADS as u32, 1, 1),
+                                    (256, 1, 1),
+                                    &mut margs,
+                                    stream,
+                                )?;
+                            }
+                        } else {
+                            let mut p_qkv = self.dsa_qkv_buf.ptr;
+                            let mut p_kc = self.dsa_k_caches[dsa.dsa_idx].ptr;
+                            let mut p_vc = self.dsa_v_caches[dsa.dsa_idx].ptr;
+                            let mut p_o = self.dsa_out_bf16.ptr;
+                            let mut p_pos0 = pos0 as i32;
+                            let mut pb = b as i32;
+                            let mut args: [*mut c_void; 6] = [
+                                (&mut p_qkv as *mut CUdeviceptr).cast(),
+                                (&mut p_kc as *mut CUdeviceptr).cast(),
+                                (&mut p_vc as *mut CUdeviceptr).cast(),
+                                (&mut p_o as *mut CUdeviceptr).cast(),
+                                (&mut p_pos0 as *mut i32).cast(),
+                                (&mut pb as *mut i32).cast(),
+                            ];
+                            self.launch(
+                                self.fns.dsa_mqa_prefill,
+                                (NC_DSA_HEADS as u32, b as u32, 1),
+                                (256, 1, 1),
+                                &mut args,
+                                stream,
+                            )?;
+                        }
+                        self.launch_bf16_linear_batch(
+                            dsa.wo.ptr,
+                            self.dsa_out_bf16.ptr,
+                            self.update_buf.ptr,
+                            NC_DIM as i32,
+                            (NC_DSA_HEADS * NC_DSA_HEAD_DIM) as i32,
+                            b as i32,
+                            false,
+                            stream,
+                        )?;
+                    }
+                }
+
+                let attn_conn = self.blocks[bi].attn_conn;
+                let post_conn = match self.blocks[bi].ffn {
+                    FfnGpu::None => attn_conn,
+                    FfnGpu::Dense(ref dense) => {
+                        let d_conn = dense.conn;
+                        let nw = dense.norm_w.ptr;
+                        let w1 = dense.w1.ptr;
+                        let w2 = dense.w2.ptr;
+                        self.launch_wide_write_and_read_batch(
+                            attn_conn,
+                            d_conn.read_w,
+                            nw,
+                            self.x_buf.ptr,
+                            b as i32,
+                            stream,
+                        )?;
+                        self.launch_bf16_linear_batch(
+                            w1,
+                            self.x_buf.ptr,
+                            self.dense_mid_f32.ptr,
+                            NC_HIDDEN_DIM as i32,
+                            NC_DIM as i32,
+                            b as i32,
+                            false,
+                            stream,
+                        )?;
+                        {
+                            let mut p_src = self.dense_mid_f32.ptr;
+                            let mut p_dst = self.dense_mid_bf16.ptr;
+                            let mut pn = (b * NC_HIDDEN_DIM) as i32;
+                            let mut args: [*mut c_void; 3] = [
+                                (&mut p_src as *mut CUdeviceptr).cast(),
+                                (&mut p_dst as *mut CUdeviceptr).cast(),
+                                (&mut pn as *mut i32).cast(),
+                            ];
+                            self.launch(
+                                self.fns.clamped_relu2_f32_to_bf16,
+                                (((b * NC_HIDDEN_DIM) as u32).div_ceil(256), 1, 1),
+                                (256, 1, 1),
+                                &mut args,
+                                stream,
+                            )?;
+                        }
+                        self.launch_bf16_linear_batch(
+                            w2,
+                            self.dense_mid_bf16.ptr,
+                            self.update_buf.ptr,
+                            NC_DIM as i32,
+                            NC_HIDDEN_DIM as i32,
+                            b as i32,
+                            false,
+                            stream,
+                        )?;
+                        d_conn
+                    }
+                    FfnGpu::Moe(_) => {
+                        let (
+                            m_conn,
+                            m_norm_w,
+                            m_w_gd,
+                            m_rb,
+                            m_rnw,
+                            m_rup,
+                            m_sw1,
+                            m_sw2,
+                            m_ptrs,
+                            m_is_off,
+                        ) = if let FfnGpu::Moe(ref moe) = self.blocks[bi].ffn {
+                            (
+                                moe.conn,
+                                moe.norm_w.ptr,
+                                moe.w_gate_down.ptr,
+                                moe.router_biases.ptr,
+                                moe.routed_norm_w.ptr,
+                                moe.routed_up_proj.ptr,
+                                moe.shared_w1.ptr,
+                                moe.shared_w2.ptr,
+                                moe.experts.dev_ptrs(),
+                                moe.experts.is_offloaded(),
+                            )
+                        } else {
+                            unreachable!()
+                        };
+
+                        self.launch_wide_write_and_read_batch(
+                            attn_conn,
+                            m_conn.read_w,
+                            m_norm_w,
+                            self.x_buf.ptr,
+                            b as i32,
+                            stream,
+                        )?;
+
+                        if !lookahead_fired {
+                            self.launch_bf16_linear_batch(
+                                m_w_gd,
+                                self.shortcut_buf.ptr,
+                                self.moe_gate_down.ptr,
+                                (NC_MOE_EXPERTS + NC_MOE_LATENT) as i32,
+                                NC_DIM as i32,
+                                b as i32,
+                                false,
+                                stream,
+                            )?;
+                            {
+                                let mut p_gd = self.moe_gate_down.ptr;
+                                let mut p_rb = m_rb;
+                                let mut p_ids = self.moe_top_ids.ptr;
+                                let mut p_ws = self.moe_top_weights.ptr;
+                                let mut pb = b as i32;
+                                let mut args: [*mut c_void; 5] = [
+                                    (&mut p_gd as *mut CUdeviceptr).cast(),
+                                    (&mut p_rb as *mut CUdeviceptr).cast(),
+                                    (&mut p_ids as *mut CUdeviceptr).cast(),
+                                    (&mut p_ws as *mut CUdeviceptr).cast(),
+                                    (&mut pb as *mut i32).cast(),
+                                ];
+                                self.launch(
+                                    self.fns.moe_router_topk10_batch,
+                                    (b as u32, 1, 1),
+                                    (NC_MOE_EXPERTS as u32, 1, 1),
+                                    &mut args,
+                                    stream,
+                                )?;
+                            }
+                        }
+
+                        // Run Shared Expert first when lookahead is active so H2D DMA overlaps BOTH Mixer + Shared!
+                        if lookahead_fired {
+                            self.launch_bf16_linear_batch(
+                                m_sw1,
+                                self.x_buf.ptr,
+                                self.dense_mid_f32.ptr,
+                                NC_MOE_HIDDEN as i32,
+                                NC_DIM as i32,
+                                b as i32,
+                                false,
+                                stream,
+                            )?;
+                            {
+                                let mut p_src = self.dense_mid_f32.ptr;
+                                let mut p_dst = self.dense_mid_bf16.ptr;
+                                let mut pn = (b * NC_MOE_HIDDEN) as i32;
+                                let mut args: [*mut c_void; 3] = [
+                                    (&mut p_src as *mut CUdeviceptr).cast(),
+                                    (&mut p_dst as *mut CUdeviceptr).cast(),
+                                    (&mut pn as *mut i32).cast(),
+                                ];
+                                self.launch(
+                                    self.fns.clamped_relu2_f32_to_bf16,
+                                    (((b * NC_MOE_HIDDEN) as u32).div_ceil(256), 1, 1),
+                                    (256, 1, 1),
+                                    &mut args,
+                                    stream,
+                                )?;
+                            }
+                            self.launch_bf16_linear_batch(
+                                m_sw2,
+                                self.dense_mid_bf16.ptr,
+                                self.update_buf.ptr,
+                                NC_DIM as i32,
+                                NC_MOE_HIDDEN as i32,
+                                b as i32,
+                                false,
+                                stream,
+                            )?;
+                        }
+
+                        let mut batch_had_dma = false;
+                        if m_is_off {
+                            if let (Some(ref mut rt), FfnGpu::Moe(ref mut moe)) =
+                                (&mut self.offload_rt, &mut self.blocks[bi].ffn)
+                            {
+                                if let NcExpertStorage::Offloaded(ref mut off) = moe.experts {
+                                    if !lookahead_fired {
+                                        rt.enqueue_router_dtoh_async(
+                                            self.moe_top_ids.ptr,
+                                            b,
+                                            stream,
+                                        )?;
+                                    }
+                                    batch_had_dma = rt.resolve_and_enqueue_h2d(off, b, stream)?;
+                                    if batch_had_dma {
+                                        if lookahead_fired {
+                                            rt.wait_w1_on_compute(stream)?;
+                                        } else {
+                                            rt.wait_w2_on_compute(stream)?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        let ids_ptr = if m_is_off {
+                            self.offload_rt
+                                .as_ref()
+                                .map(|r| r.d_slot_ids.ptr)
+                                .unwrap_or(self.moe_top_ids.ptr)
+                        } else {
+                            self.moe_top_ids.ptr
+                        };
+
+                        {
+                            let mut p_w1 = m_ptrs.0;
+                            let mut p_s1 = m_ptrs.1;
+                            let mut p_s2 = m_ptrs.2;
+                            let mut p_gd = self.moe_gate_down.ptr;
+                            let mut p_ids = ids_ptr;
+                            let mut p_mid = self.moe_mid_f16.ptr;
+                            let mut args: [*mut c_void; 6] = [
+                                (&mut p_w1 as *mut CUdeviceptr).cast(),
+                                (&mut p_s1 as *mut CUdeviceptr).cast(),
+                                (&mut p_s2 as *mut CUdeviceptr).cast(),
+                                (&mut p_gd as *mut CUdeviceptr).cast(),
+                                (&mut p_ids as *mut CUdeviceptr).cast(),
+                                (&mut p_mid as *mut CUdeviceptr).cast(),
+                            ];
+                            self.launch(
+                                self.fns.moe_nvfp4_w1_clamped_relu2_batch,
+                                ((NC_MOE_HIDDEN as u32) / 8, NC_MOE_TOPK as u32, b as u32),
+                                (128, 1, 1),
+                                &mut args,
+                                stream,
+                            )?;
+                        }
+                        if m_is_off && lookahead_fired && batch_had_dma {
+                            if let Some(ref rt) = self.offload_rt {
+                                rt.wait_w2_on_compute(stream)?;
+                            }
+                        }
+                        {
+                            let mut p_w2 = m_ptrs.3;
+                            let mut p_s1 = m_ptrs.4;
+                            let mut p_s2 = m_ptrs.5;
+                            let mut p_mid = self.moe_mid_f16.ptr;
+                            let mut p_ids = ids_ptr;
+                            let mut p_ws = self.moe_top_weights.ptr;
+                            let mut p_part = self.moe_w2_part_f32.ptr;
+                            let mut args: [*mut c_void; 7] = [
+                                (&mut p_w2 as *mut CUdeviceptr).cast(),
+                                (&mut p_s1 as *mut CUdeviceptr).cast(),
+                                (&mut p_s2 as *mut CUdeviceptr).cast(),
+                                (&mut p_mid as *mut CUdeviceptr).cast(),
+                                (&mut p_ids as *mut CUdeviceptr).cast(),
+                                (&mut p_ws as *mut CUdeviceptr).cast(),
+                                (&mut p_part as *mut CUdeviceptr).cast(),
+                            ];
+                            self.launch(
+                                self.fns.moe_nvfp4_w2_part_batch,
+                                ((NC_MOE_LATENT as u32) / 8, NC_MOE_TOPK as u32, b as u32),
+                                (256, 1, 1),
+                                &mut args,
+                                stream,
+                            )?;
+                        }
+                        {
+                            let mut p_part = self.moe_w2_part_f32.ptr;
+                            let mut p_nw = m_rnw;
+                            let mut p_dst = self.moe_out_lat_bf16.ptr;
+                            let mut eps = NC_EPS_RMS;
+                            let mut pb = b as i32;
+                            let mut args: [*mut c_void; 5] = [
+                                (&mut p_part as *mut CUdeviceptr).cast(),
+                                (&mut p_nw as *mut CUdeviceptr).cast(),
+                                (&mut p_dst as *mut CUdeviceptr).cast(),
+                                (&mut eps as *mut f32).cast(),
+                                (&mut pb as *mut i32).cast(),
+                            ];
+                            self.launch(
+                                self.fns.moe_w2_reduce_rmsnorm_768_batch,
+                                (b as u32, 1, 1),
+                                (256, 1, 1),
+                                &mut args,
+                                stream,
+                            )?;
+                        }
+                        if !lookahead_fired {
+                            self.launch_bf16_linear_batch(
+                                m_sw1,
+                                self.x_buf.ptr,
+                                self.dense_mid_f32.ptr,
+                                NC_MOE_HIDDEN as i32,
+                                NC_DIM as i32,
+                                b as i32,
+                                false,
+                                stream,
+                            )?;
+                            {
+                                let mut p_src = self.dense_mid_f32.ptr;
+                                let mut p_dst = self.dense_mid_bf16.ptr;
+                                let mut pn = (b * NC_MOE_HIDDEN) as i32;
+                                let mut args: [*mut c_void; 3] = [
+                                    (&mut p_src as *mut CUdeviceptr).cast(),
+                                    (&mut p_dst as *mut CUdeviceptr).cast(),
+                                    (&mut pn as *mut i32).cast(),
+                                ];
+                                self.launch(
+                                    self.fns.clamped_relu2_f32_to_bf16,
+                                    (((b * NC_MOE_HIDDEN) as u32).div_ceil(256), 1, 1),
+                                    (256, 1, 1),
+                                    &mut args,
+                                    stream,
+                                )?;
+                            }
+                            self.launch_bf16_linear_batch(
+                                m_sw2,
+                                self.dense_mid_bf16.ptr,
+                                self.update_buf.ptr,
+                                NC_DIM as i32,
+                                NC_MOE_HIDDEN as i32,
+                                b as i32,
+                                false,
+                                stream,
+                            )?;
+                        }
+                        self.launch_bf16_linear_batch(
+                            m_rup,
+                            self.moe_out_lat_bf16.ptr,
+                            self.update_buf.ptr,
+                            NC_DIM as i32,
+                            NC_MOE_LATENT as i32,
+                            b as i32,
+                            true,
+                            stream,
+                        )?;
+                        m_conn
+                    }
+                };
+
+                if bi + 1 < n_blocks {
+                    let next_blk = &self.blocks[bi + 1];
+                    if let FfnGpu::Moe(ref next_moe) = next_blk.ffn {
+                        self.launch_wide_write_and_read_dual_batch(
+                            post_conn,
+                            next_blk.attn_conn.read_w,
+                            next_blk.attn_norm_w.ptr,
+                            self.x_buf.ptr,
+                            next_moe.shortcut_read_w,
+                            next_moe.shortcut_norm_w.ptr,
+                            self.shortcut_buf.ptr,
+                            b as i32,
+                            stream,
+                        )?;
+                    } else {
+                        self.launch_wide_write_and_read_batch(
+                            post_conn,
+                            next_blk.attn_conn.read_w,
+                            next_blk.attn_norm_w.ptr,
+                            self.x_buf.ptr,
+                            b as i32,
+                            stream,
+                        )?;
+                    }
+                } else if let Some(ckpt) =
+                    self.verify_ckpt.as_ref().filter(|_| verify_mode.is_some())
+                {
+                    // Verify tail: emit BOTH `h_raw_batch[B, 3072]` (for MTP) AND `x_buf[B, 3072]`!
+                    let mut p_str = self.streams_buf.ptr;
+                    let mut p_upd = self.update_buf.ptr;
+                    let mut r0 = post_conn.ret_w[0];
+                    let mut r1 = post_conn.ret_w[1];
+                    let mut r2 = post_conn.ret_w[2];
+                    let mut w0 = post_conn.write_w[0];
+                    let mut w1 = post_conn.write_w[1];
+                    let mut w2 = post_conn.write_w[2];
+                    let mut rw0 = self.final_read_w[0];
+                    let mut rw1 = self.final_read_w[1];
+                    let mut rw2 = self.final_read_w[2];
+                    let mut p_nw = self.final_norm_w.ptr;
+                    let mut p_hr = ckpt.h_raw_batch.ptr;
+                    let mut p_o = self.x_buf.ptr;
+                    let mut eps = NC_EPS_RMS;
+                    let mut pb = b as i32;
+                    let mut args: [*mut c_void; 16] = [
+                        (&mut p_str as *mut CUdeviceptr).cast(),
+                        (&mut p_upd as *mut CUdeviceptr).cast(),
+                        (&mut r0 as *mut f32).cast(),
+                        (&mut r1 as *mut f32).cast(),
+                        (&mut r2 as *mut f32).cast(),
+                        (&mut w0 as *mut f32).cast(),
+                        (&mut w1 as *mut f32).cast(),
+                        (&mut w2 as *mut f32).cast(),
+                        (&mut rw0 as *mut f32).cast(),
+                        (&mut rw1 as *mut f32).cast(),
+                        (&mut rw2 as *mut f32).cast(),
+                        (&mut p_nw as *mut CUdeviceptr).cast(),
+                        (&mut p_hr as *mut CUdeviceptr).cast(),
+                        (&mut p_o as *mut CUdeviceptr).cast(),
+                        (&mut eps as *mut f32).cast(),
+                        (&mut pb as *mut i32).cast(),
+                    ];
+                    self.launch(
+                        self.fns.wide_write_read_final_with_h,
+                        (b as u32, 1, 1),
+                        (256, 1, 1),
+                        &mut args,
+                        stream,
+                    )?;
+                    check_cu(
+                        (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                            self.prefill_h_norm_bf16.ptr,
+                            self.x_buf.ptr,
+                            b * NC_DIM * 2,
+                            stream,
+                        ),
+                        "DtoD(verify prefill_h_norm_bf16)",
+                    )?;
+                } else {
+                    // Prefill tail: emit BOTH `prefill_h_raw_f32[B, 3072]` AND `x_buf[B, 3072]`!
+                    let mut p_str = self.streams_buf.ptr;
+                    let mut p_upd = self.update_buf.ptr;
+                    let mut r0 = post_conn.ret_w[0];
+                    let mut r1 = post_conn.ret_w[1];
+                    let mut r2 = post_conn.ret_w[2];
+                    let mut w0 = post_conn.write_w[0];
+                    let mut w1 = post_conn.write_w[1];
+                    let mut w2 = post_conn.write_w[2];
+                    let mut rw0 = self.final_read_w[0];
+                    let mut rw1 = self.final_read_w[1];
+                    let mut rw2 = self.final_read_w[2];
+                    let mut p_nw = self.final_norm_w.ptr;
+                    let mut p_hr = self.prefill_h_raw_f32.ptr;
+                    let mut p_o = self.x_buf.ptr;
+                    let mut eps = NC_EPS_RMS;
+                    let mut pb = b as i32;
+                    let mut args: [*mut c_void; 16] = [
+                        (&mut p_str as *mut CUdeviceptr).cast(),
+                        (&mut p_upd as *mut CUdeviceptr).cast(),
+                        (&mut r0 as *mut f32).cast(),
+                        (&mut r1 as *mut f32).cast(),
+                        (&mut r2 as *mut f32).cast(),
+                        (&mut w0 as *mut f32).cast(),
+                        (&mut w1 as *mut f32).cast(),
+                        (&mut w2 as *mut f32).cast(),
+                        (&mut rw0 as *mut f32).cast(),
+                        (&mut rw1 as *mut f32).cast(),
+                        (&mut rw2 as *mut f32).cast(),
+                        (&mut p_nw as *mut CUdeviceptr).cast(),
+                        (&mut p_hr as *mut CUdeviceptr).cast(),
+                        (&mut p_o as *mut CUdeviceptr).cast(),
+                        (&mut eps as *mut f32).cast(),
+                        (&mut pb as *mut i32).cast(),
+                    ];
+                    self.launch(
+                        self.fns.wide_write_read_final_with_h,
+                        (b as u32, 1, 1),
+                        (256, 1, 1),
+                        &mut args,
+                        stream,
+                    )?;
+                    // Copy `x_buf[0..b]` -> `prefill_h_norm_bf16` and last row -> `last_h_raw_f32`/`last_h_norm_bf16`
+                    check_cu(
+                        (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                            self.prefill_h_norm_bf16.ptr,
+                            self.x_buf.ptr,
+                            b * NC_DIM * 2,
+                            stream,
+                        ),
+                        "DtoD(prefill_h_norm_bf16)",
+                    )?;
+                    check_cu(
+                        (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                            self.last_h_raw_f32.ptr,
+                            self.prefill_h_raw_f32.ptr + ((b - 1) * NC_DIM * 4) as u64,
+                            NC_DIM * 4,
+                            stream,
+                        ),
+                        "DtoD(last_h_raw_f32)",
+                    )?;
+                    check_cu(
+                        (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                            self.last_h_norm_bf16.ptr,
+                            self.x_buf.ptr + ((b - 1) * NC_DIM * 2) as u64,
+                            NC_DIM * 2,
+                            stream,
+                        ),
+                        "DtoD(last_h_norm_bf16)",
+                    )?;
+                }
+            }
+
+            if verify_mode.is_some() {
+                let ckpt = self.verify_ckpt.as_ref().unwrap();
+                // Batched FP32 LM Head (`[B, 262144]` via `nc_bf16_gemv_batch_wshare`)
+                let logits_ptr = ckpt.logits_batch_f32.ptr;
+                let vals_ptr = ckpt.argmax_vals_b.ptr;
+                let ids_ptr = ckpt.argmax_ids_b.ptr;
+                let out_ptr = ckpt.out_toks_b.ptr;
+                self.launch_bf16_linear_batch(
+                    self.output_weight.ptr,
+                    self.x_buf.ptr,
+                    logits_ptr,
+                    NC_VOCAB as i32,
+                    NC_DIM as i32,
+                    b as i32,
+                    false,
+                    stream,
+                )?;
+                let n_blocks_arg = (NC_VOCAB as u32).div_ceil(1024);
+                {
+                    let mut p_l = logits_ptr;
+                    let mut p_bv = vals_ptr;
+                    let mut p_bi = ids_ptr;
+                    let mut pv = NC_VOCAB as i32;
+                    let mut pb = b as i32;
+                    let mut args: [*mut c_void; 5] = [
+                        (&mut p_l as *mut CUdeviceptr).cast(),
+                        (&mut p_bv as *mut CUdeviceptr).cast(),
+                        (&mut p_bi as *mut CUdeviceptr).cast(),
+                        (&mut pv as *mut i32).cast(),
+                        (&mut pb as *mut i32).cast(),
+                    ];
+                    self.launch(
+                        self.fns.argmax_batch_stage1,
+                        (n_blocks_arg, b as u32, 1),
+                        (256, 1, 1),
+                        &mut args,
+                        stream,
+                    )?;
+                }
+                {
+                    let mut p_bv = vals_ptr;
+                    let mut p_bi = ids_ptr;
+                    let mut p_out = out_ptr;
+                    let mut pn = n_blocks_arg as i32;
+                    let mut pb = b as i32;
+                    let mut args: [*mut c_void; 5] = [
+                        (&mut p_bv as *mut CUdeviceptr).cast(),
+                        (&mut p_bi as *mut CUdeviceptr).cast(),
+                        (&mut p_out as *mut CUdeviceptr).cast(),
+                        (&mut pn as *mut i32).cast(),
+                        (&mut pb as *mut i32).cast(),
+                    ];
+                    self.launch(
+                        self.fns.argmax_batch_stage2,
+                        (b as u32, 1, 1),
+                        (256, 1, 1),
+                        &mut args,
+                        stream,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn prefill_chunk_batched(
+        &mut self,
+        chunk: &[u32],
+        compute_last_logits: bool,
+    ) -> Result<Option<u32>, String> {
+        let res = self.forward_batch_internal(chunk, None, compute_last_logits)?;
+        Ok(res.into_iter().next())
+    }
+
+    /// Runs a `1 <= B <= 4` speculative verification batch through all 40 blocks using the
+    /// specified `NcRollbackMode` (`NaiveSnapshot`, `ReadOnlyReplay`, or `DualSlotReplay`).
+    /// Returns the `B` target greedy next-token predictions (`0-ULP` identical to sequential `B=1`!).
+    pub fn verify_tokens_batch(
+        &mut self,
+        tokens: &[u32],
+        mode: NcRollbackMode,
+    ) -> Result<Vec<u32>, String> {
+        self.forward_batch_internal(tokens, Some(mode), false)
+    }
+
+    /// Native 3-Token MTP Speculative Decoding (`#1270`), verified `0-ULP` greedy-identical to
+    /// `decode_streaming`! Uses `DualSlotReplaySSM` (or `NaiveSnapshot` / `ReadOnlyReplay` for ABBA).
+    pub fn decode_mtp_streaming<F>(
+        &mut self,
+        first_tok: u32,
+        max_tokens: usize,
+        stop_tokens: &[u32],
+        mode: NcRollbackMode,
+        cancel: &AtomicBool,
+        mut on_token: F,
+    ) -> Result<(usize, bool, NcMtpStats), String>
+    where
+        F: FnMut(u32),
+    {
+        if max_tokens == 0 {
+            return Ok((0, false, NcMtpStats::default()));
+        }
+        if !self.has_native_mtp() {
+            let (n, stop) =
+                self.decode_streaming(first_tok, max_tokens, stop_tokens, cancel, on_token)?;
+            return Ok((n, stop, NcMtpStats::default()));
+        }
+
+        let mut stats = NcMtpStats::default();
+        let mut emitted = 0usize;
+        let mut cur = first_tok;
+
+        // Emit the first token produced by prefill
+        if stop_tokens.contains(&cur) {
+            return Ok((0, true, stats));
+        }
+        on_token(cur);
+        emitted += 1;
+        if emitted >= max_tokens {
+            return Ok((emitted, false, stats));
+        }
+
+        let use_normed_h = self.mtp.as_ref().is_some_and(|m| m.use_normed_h);
+        let mut mtp_kv_pos: usize = self.mtp_kv_pos;
+        let mut h_ptr = if use_normed_h {
+            self.last_h_norm_bf16.ptr
+        } else {
+            self.last_h_raw_f32.ptr
+        };
+        let mut h_is_bf16 = use_normed_h;
+
+        while emitted < max_tokens {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok((emitted, false, stats));
+            }
+            let rem = max_tokens - emitted;
+            // Fallback to single token near DSA_TOPK boundary or final single token
+            if rem == 1
+                || self.pos + NC_MTP_MAX_B > NC_DSA_TOPK
+                || self.pos + NC_MTP_MAX_B > self.max_ctx
+            {
+                cur = self
+                    .forward_token(cur, true)?
+                    .ok_or("missing fallback decode token")?;
+                if stop_tokens.contains(&cur) {
+                    return Ok((emitted, true, stats));
+                }
+                on_token(cur);
+                emitted += 1;
+                h_ptr = if use_normed_h {
+                    self.x_buf.ptr
+                } else {
+                    self.last_h_raw_f32.ptr
+                };
+                h_is_bf16 = use_normed_h;
+                continue;
+            }
+
+            // 1. Draft up to `mtp_depth` (`1..=3`, env `LEANSONIC_NC_MTP_DEPTH`) candidate tokens!
+            let max_depth = std::env::var("LEANSONIC_NC_MTP_DEPTH")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(NC_MTP_DEPTH)
+                .clamp(1, NC_MTP_DEPTH);
+            let draft_n = max_depth.min(rem.saturating_sub(1));
+            let mut cands = Vec::with_capacity(1 + draft_n);
+            cands.push(cur);
+            let mut draft_h = h_ptr;
+            let mut draft_h_bf16 = h_is_bf16;
+            let mut draft_tok = cur;
+            let t_dr = Instant::now();
+            for d in 0..draft_n {
+                let next_draft = self
+                    .run_mtp_single_step(draft_h, draft_h_bf16, draft_tok, mtp_kv_pos + d, true)?
+                    .ok_or("missing mtp draft token")?;
+                cands.push(next_draft);
+                // Chain post-`mtp_norm` BF16 hidden (`x_buf`) when `use_normed_h` is true!
+                if use_normed_h {
+                    draft_h = self.x_buf.ptr;
+                    draft_h_bf16 = true;
+                } else {
+                    draft_h = self.mtp.as_ref().unwrap().x_f32.ptr;
+                    draft_h_bf16 = false;
+                }
+                draft_tok = next_draft;
+            }
+            stats.draft_ms += t_dr.elapsed().as_secs_f64() * 1000.0;
+
+            // 2. Verify all `B = 1 + draft_n` (`<= 4`) tokens in ONE batched target forward pass!
+            let t_vf = Instant::now();
+            let target_preds = self.verify_tokens_batch(&cands, mode)?;
+            stats.verify_ms += t_vf.elapsed().as_secs_f64() * 1000.0;
+            stats.verify_steps += 1;
+            stats.total_drafted += draft_n as u64;
+
+            // 3. Exact greedy verification (`0-ULP` identical to B=1 solo!)
+            let mut accepted_drafts = 0usize;
+            for d in 0..draft_n {
+                if target_preds[d] == cands[d + 1] {
+                    accepted_drafts += 1;
+                    if d < 3 {
+                        stats.depth_accepts[d] += 1;
+                    }
+                } else {
+                    break;
+                }
+            }
+            let accepted_row = accepted_drafts; // 0..=draft_n
+            let bonus_tok = target_preds[accepted_row];
+            stats.total_accepted += accepted_drafts as u64;
+            if accepted_drafts == draft_n {
+                stats.full_accepts += 1;
+            } else {
+                stats.partial_rejects += 1;
+            }
+
+            // 4. Commit / rollback GDP + conv + pos (`O(1)` DualSlot swap on full accept, 0 B restore on reject!)
+            let t_cm = Instant::now();
+            self.commit_or_rollback_verify(accepted_row, Some(&mut stats))?;
+            // Sync MTP KV cache for accepted drafts `1..=accepted_drafts` using exact target hidden states!
+            for j in 0..accepted_drafts {
+                let target_h = if use_normed_h {
+                    self.prefill_h_norm_bf16.ptr + (j * NC_DIM * 2) as u64
+                } else {
+                    self.verify_ckpt.as_ref().unwrap().h_raw_batch.ptr + (j * NC_DIM * 4) as u64
+                };
+                let _ = self.run_mtp_single_step(
+                    target_h,
+                    use_normed_h,
+                    cands[j + 1],
+                    mtp_kv_pos + 1 + j,
+                    false,
+                )?;
+            }
+            self.ctx.sync_compute()?;
+            stats.commit_ms += t_cm.elapsed().as_secs_f64() * 1000.0;
+            mtp_kv_pos =
+                (mtp_kv_pos + accepted_drafts + 1).min(self.max_ctx.saturating_sub(NC_MTP_MAX_B));
+            self.mtp_kv_pos = mtp_kv_pos;
+
+            // 5. Emit all accepted draft tokens + bonus target token
+            let mut hit_stop = false;
+            for &t in &cands[1..=accepted_drafts] {
+                if emitted >= max_tokens {
+                    break;
+                }
+                if stop_tokens.contains(&t) {
+                    hit_stop = true;
+                    break;
+                }
+                on_token(t);
+                emitted += 1;
+                stats.total_tokens_emitted += 1;
+            }
+            if hit_stop {
+                return Ok((emitted, true, stats));
+            }
+            if emitted < max_tokens {
+                if stop_tokens.contains(&bonus_tok) {
+                    return Ok((emitted, true, stats));
+                }
+                on_token(bonus_tok);
+                emitted += 1;
+                stats.total_tokens_emitted += 1;
+            }
+            cur = bonus_tok;
+            // Point MTP hidden seed to the exact committed row `accepted_row`!
+            h_ptr = if use_normed_h {
+                self.prefill_h_norm_bf16.ptr + (accepted_row * NC_DIM * 2) as u64
+            } else {
+                self.verify_ckpt.as_ref().unwrap().h_raw_batch.ptr
+                    + (accepted_row * NC_DIM * 4) as u64
+            };
+            h_is_bf16 = use_normed_h;
+        }
+        Ok((emitted, false, stats))
+    }
+
+    /// Prefills `prompt_ids` AND populates the native 1-layer MTP DSA KV cache across
+    /// `0..prompt_ids.len() - 1` so MTP drafts with full prompt attention context!
+    pub fn prefill_tokens_with_mtp(&mut self, prompt_ids: &[u32]) -> Result<u32, String> {
+        if !self.has_native_mtp() {
+            return self.prefill_tokens(prompt_ids);
+        }
+        if prompt_ids.is_empty() {
+            return Err("empty prompt".to_string());
+        }
+        self.reset()?;
+        let use_normed_h = self.mtp.as_ref().is_some_and(|m| m.use_normed_h);
+        let total = prompt_ids.len();
+        let mut offset = 0usize;
+        let chunk_cap = if self.is_offloaded() {
+            (self.cache_slots_per_layer / NC_MOE_TOPK).clamp(NC_MTP_MAX_B, NC_PREFILL_CHUNK)
+        } else {
+            NC_PREFILL_CHUNK
+        };
+        while offset < total {
+            let rem = total - offset;
+            let max_fast = NC_DSA_TOPK.saturating_sub(self.pos).min(chunk_cap);
+            if rem >= 4 && max_fast >= 4 {
+                let take = rem.min(max_fast);
+                let is_last = offset + take == total;
+                let res =
+                    self.prefill_chunk_batched(&prompt_ids[offset..offset + take], is_last)?;
+                // Feed `(h[i], prompt[offset + i + 1])` into MTP DSA KV cache!
+                for i in 0..take {
+                    let next_idx = offset + i + 1;
+                    if next_idx < total {
+                        let h_p = if use_normed_h {
+                            self.prefill_h_norm_bf16.ptr + (i * NC_DIM * 2) as u64
+                        } else {
+                            self.prefill_h_raw_f32.ptr + (i * NC_DIM * 4) as u64
+                        };
+                        let _ = self.run_mtp_single_step(
+                            h_p,
+                            use_normed_h,
+                            prompt_ids[next_idx],
+                            offset + i,
+                            false,
+                        )?;
+                        self.mtp_kv_pos = offset + i + 1;
+                    }
+                }
+                offset += take;
+                if is_last {
+                    return res.ok_or_else(|| "missing batched prefill first token".to_string());
+                }
+            } else {
+                let is_last = offset + 1 == total;
+                let res = self.forward_token(prompt_ids[offset], is_last)?;
+                if offset + 1 < total {
+                    let h_p = if use_normed_h {
+                        self.x_buf.ptr
+                    } else {
+                        self.last_h_raw_f32.ptr
+                    };
+                    let _ = self.run_mtp_single_step(
+                        h_p,
+                        use_normed_h,
+                        prompt_ids[offset + 1],
+                        offset,
+                        false,
+                    )?;
+                    self.mtp_kv_pos = offset + 1;
+                }
+                offset += 1;
+                if is_last {
+                    return res.ok_or_else(|| "missing prefill first token".to_string());
+                }
+            }
+        }
+        unreachable!()
     }
 
     pub fn prefill_tokens(&mut self, prompt_ids: &[u32]) -> Result<u32, String> {
@@ -2794,10 +4841,15 @@ impl NemoChonkGpuEngine {
         self.reset()?;
         let total = prompt_ids.len();
         let mut offset = 0usize;
+        let chunk_cap = if self.is_offloaded() {
+            (self.cache_slots_per_layer / NC_MOE_TOPK).clamp(NC_MTP_MAX_B, NC_PREFILL_CHUNK)
+        } else {
+            NC_PREFILL_CHUNK
+        };
         while offset < total {
             let rem = total - offset;
             // Use fast cuBLASLt BF16 Tensor Core + register-resident GDP chunked prefill while `pos + chunk <= 2048`.
-            let max_fast = NC_DSA_TOPK.saturating_sub(self.pos).min(NC_PREFILL_CHUNK);
+            let max_fast = NC_DSA_TOPK.saturating_sub(self.pos).min(chunk_cap);
             if rem >= 4 && max_fast >= 4 {
                 let take = rem.min(max_fast);
                 let is_last = offset + take == total;
