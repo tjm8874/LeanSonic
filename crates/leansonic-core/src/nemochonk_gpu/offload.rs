@@ -120,7 +120,16 @@ impl NcExpertStorage {
     }
 
     #[inline]
-    pub fn dev_ptrs(&self) -> (CUdeviceptr, CUdeviceptr, CUdeviceptr, CUdeviceptr, CUdeviceptr, CUdeviceptr) {
+    pub fn dev_ptrs(
+        &self,
+    ) -> (
+        CUdeviceptr,
+        CUdeviceptr,
+        CUdeviceptr,
+        CUdeviceptr,
+        CUdeviceptr,
+        CUdeviceptr,
+    ) {
         match self {
             Self::Resident {
                 w1_data,
@@ -188,7 +197,11 @@ impl Drop for NcOffloadRuntime {
 }
 
 impl NcOffloadRuntime {
-    pub fn new(ctx: &Arc<CudaContextHandle>, max_b: usize, schedule: NcOffloadSchedule) -> Result<Self, String> {
+    pub fn new(
+        ctx: &Arc<CudaContextHandle>,
+        max_b: usize,
+        schedule: NcOffloadSchedule,
+    ) -> Result<Self, String> {
         let cap_ids = max_b.max(4) * NC_TOP_K_SSOT;
         let bytes = cap_ids * 4;
         let h_top_ids = PinnedHostBuf::alloc_uninit(ctx, bytes)?;
@@ -200,10 +213,22 @@ impl NcOffloadRuntime {
         let mut ev_prev_moe_done: CUevent = core::ptr::null_mut();
         unsafe {
             // CU_EVENT_DISABLE_TIMING = 0x2 for minimal event overhead
-            check_cu((ctx.api.cuEventCreate)(&mut ev_router_dtoh, 0x2), "cuEventCreate(router)")?;
-            check_cu((ctx.api.cuEventCreate)(&mut ev_w1_ready, 0x2), "cuEventCreate(w1)")?;
-            check_cu((ctx.api.cuEventCreate)(&mut ev_w2_ready, 0x2), "cuEventCreate(w2)")?;
-            check_cu((ctx.api.cuEventCreate)(&mut ev_prev_moe_done, 0x2), "cuEventCreate(prev_moe)")?;
+            check_cu(
+                (ctx.api.cuEventCreate)(&mut ev_router_dtoh, 0x2),
+                "cuEventCreate(router)",
+            )?;
+            check_cu(
+                (ctx.api.cuEventCreate)(&mut ev_w1_ready, 0x2),
+                "cuEventCreate(w1)",
+            )?;
+            check_cu(
+                (ctx.api.cuEventCreate)(&mut ev_w2_ready, 0x2),
+                "cuEventCreate(w2)",
+            )?;
+            check_cu(
+                (ctx.api.cuEventCreate)(&mut ev_prev_moe_done, 0x2),
+                "cuEventCreate(prev_moe)",
+            )?;
         }
         Ok(Self {
             ctx: Arc::clone(ctx),
@@ -265,7 +290,12 @@ impl NcOffloadRuntime {
         )?;
         let n_ids = b * NC_TOP_K_SSOT;
         let req_ids = core::slice::from_raw_parts(self.h_top_ids.host_ptr.cast::<i32>(), n_ids);
-        let (hits, misses) = layer.plan_slots(req_ids, &mut self.unique_req, &mut self.to_dma, &mut self.remapped)?;
+        let (hits, misses) = layer.plan_slots(
+            req_ids,
+            &mut self.unique_req,
+            &mut self.to_dma,
+            &mut self.remapped,
+        )?;
         self.telemetry.cache_hits += hits as u64;
         self.telemetry.cache_misses += misses as u64;
         self.telemetry.h2d_bytes += (misses as u64) * (NC_EXPERT_BYTES as u64);
@@ -320,7 +350,11 @@ impl NcOffloadRuntime {
             check_cu(
                 (self.ctx.api.cuMemcpyHtoDAsync_v2)(
                     layer.d_w1_scale.ptr + (sl * NC_W1_SCALE_STRIDE) as u64,
-                    layer.h_w1_scale.host_ptr.add(eu * NC_W1_SCALE_STRIDE).cast(),
+                    layer
+                        .h_w1_scale
+                        .host_ptr
+                        .add(eu * NC_W1_SCALE_STRIDE)
+                        .cast(),
                     NC_W1_SCALE_STRIDE,
                     h2d,
                 ),
@@ -356,7 +390,11 @@ impl NcOffloadRuntime {
             check_cu(
                 (self.ctx.api.cuMemcpyHtoDAsync_v2)(
                     layer.d_w2_scale.ptr + (sl * NC_W2_SCALE_STRIDE) as u64,
-                    layer.h_w2_scale.host_ptr.add(eu * NC_W2_SCALE_STRIDE).cast(),
+                    layer
+                        .h_w2_scale
+                        .host_ptr
+                        .add(eu * NC_W2_SCALE_STRIDE)
+                        .cast(),
                     NC_W2_SCALE_STRIDE,
                     h2d,
                 ),
@@ -531,7 +569,10 @@ impl NcOffloadedExpertLayer {
         debug_assert_eq!(w2_data.len(), NC_NUM_EXPERTS_SSOT * NC_W2_DATA_STRIDE);
         debug_assert_eq!(w2_scale.len(), NC_NUM_EXPERTS_SSOT * NC_W2_SCALE_STRIDE);
         debug_assert_eq!(w2_scale2.len(), NC_NUM_EXPERTS_SSOT);
-        debug_assert_eq!(NC_EXPERT_HIDDEN_SSOT * (NC_EXPERT_LATENT_SSOT / 2), NC_W1_DATA_STRIDE);
+        debug_assert_eq!(
+            NC_EXPERT_HIDDEN_SSOT * (NC_EXPERT_LATENT_SSOT / 2),
+            NC_W1_DATA_STRIDE
+        );
 
         let h_w1_data = PinnedHostBuf::alloc_uninit(ctx, w1_data.len())?;
         let h_w1_scale = PinnedHostBuf::alloc_uninit(ctx, w1_scale.len())?;
@@ -559,15 +600,13 @@ impl NcOffloadedExpertLayer {
         // Allocate bounded VRAM cache & pre-warm slots `0..cap` contiguously in one H2D copy each.
         let d_w1_data = DeviceBuf::from_host_bytes(ctx, &w1_data[..cap * NC_W1_DATA_STRIDE])?;
         let d_w1_scale = DeviceBuf::from_host_bytes(ctx, &w1_scale[..cap * NC_W1_SCALE_STRIDE])?;
-        let s2_w1_bytes = unsafe {
-            core::slice::from_raw_parts(w1_scale2.as_ptr().cast::<u8>(), cap * 4)
-        };
+        let s2_w1_bytes =
+            unsafe { core::slice::from_raw_parts(w1_scale2.as_ptr().cast::<u8>(), cap * 4) };
         let d_w1_scale2 = DeviceBuf::from_host_bytes(ctx, s2_w1_bytes)?;
         let d_w2_data = DeviceBuf::from_host_bytes(ctx, &w2_data[..cap * NC_W2_DATA_STRIDE])?;
         let d_w2_scale = DeviceBuf::from_host_bytes(ctx, &w2_scale[..cap * NC_W2_SCALE_STRIDE])?;
-        let s2_w2_bytes = unsafe {
-            core::slice::from_raw_parts(w2_scale2.as_ptr().cast::<u8>(), cap * 4)
-        };
+        let s2_w2_bytes =
+            unsafe { core::slice::from_raw_parts(w2_scale2.as_ptr().cast::<u8>(), cap * 4) };
         let d_w2_scale2 = DeviceBuf::from_host_bytes(ctx, s2_w2_bytes)?;
 
         let planner = ClockLfuPlanner::new(cap, cap);
@@ -744,10 +783,12 @@ mod tests {
     #[test]
     fn cache_slots_sizing_72gb_vs_32gb() {
         // 72 GB card with ~62 GiB free after dense weights -> 512 (100% On-VRAM!)
-        let slots_72 = compute_cache_slots_per_layer(62 * 1024 * 1024 * 1024, 28, 2 * 1024 * 1024 * 1024);
+        let slots_72 =
+            compute_cache_slots_per_layer(62 * 1024 * 1024 * 1024, 28, 2 * 1024 * 1024 * 1024);
         assert_eq!(slots_72, 512);
         // 32 GB card with ~23 GiB free after dense weights -> ~235 slots/layer (>= 40!)
-        let slots_32 = compute_cache_slots_per_layer(23 * 1024 * 1024 * 1024, 28, 2 * 1024 * 1024 * 1024);
+        let slots_32 =
+            compute_cache_slots_per_layer(23 * 1024 * 1024 * 1024, 28, 2 * 1024 * 1024 * 1024);
         assert!((220..=260).contains(&slots_32), "got {slots_32}");
     }
 }

@@ -25,7 +25,7 @@ use super::offload::{
 use super::{
     DsaMixerGpu, NemoChonkGpuEngine, NC_DIM, NC_DSA_HEADS, NC_DSA_HEAD_DIM, NC_DSA_IDX_DIM,
     NC_DSA_IDX_HEADS, NC_DSA_SPLIT_KV, NC_DSA_TOPK, NC_EPS_IDX_LN, NC_EPS_RMS, NC_GDP_CONV_CH,
-    NC_GDP_HEADS, NC_GDP_LAYERS, NC_GDP_DK, NC_GDP_DV, NC_MOE_EXPERTS, NC_MOE_HIDDEN,
+    NC_GDP_DK, NC_GDP_DV, NC_GDP_HEADS, NC_GDP_LAYERS, NC_MOE_EXPERTS, NC_MOE_HIDDEN,
     NC_MOE_LATENT, NC_MOE_TOPK, NC_VOCAB,
 };
 
@@ -92,15 +92,15 @@ impl NcMtpStats {
 
 /// Compact GDP verify/rollback buffers allocated lazily on first batched verify (`B <= 4`).
 pub struct NcGdpVerifyCkpt {
-    pub gdp_states_alt: Vec<DeviceBuf>,      // 32 x [24, 64, 128] F32 (24.0 MiB total; reused as snap in Naive mode)
-    pub gdp_conv_alt: Vec<DeviceBuf>,        // 32 x [16896, 3] F32 (6.19 MiB total)
-    pub gdp_replay_bufs: Vec<DeviceBuf>,     // 32 x [4, 13920] F32 (7.13 MiB total — 14.1x smaller than 4x24 MiB!)
-    pub gdp_conv_replay: Vec<DeviceBuf>,     // 32 x [4, 16896] F32 (8.25 MiB total)
-    pub h_raw_batch: DeviceBuf,              // [4, 3072] F32 (pre-norm readout for MTP!)
-    pub logits_batch_f32: DeviceBuf,         // [4, 262144] F32 (4 MiB)
-    pub argmax_vals_b: DeviceBuf,            // [4, 256] F32
-    pub argmax_ids_b: DeviceBuf,             // [4, 256] U32
-    pub out_toks_b: DeviceBuf,               // [4] U32
+    pub gdp_states_alt: Vec<DeviceBuf>, // 32 x [24, 64, 128] F32 (24.0 MiB total; reused as snap in Naive mode)
+    pub gdp_conv_alt: Vec<DeviceBuf>,   // 32 x [16896, 3] F32 (6.19 MiB total)
+    pub gdp_replay_bufs: Vec<DeviceBuf>, // 32 x [4, 13920] F32 (7.13 MiB total — 14.1x smaller than 4x24 MiB!)
+    pub gdp_conv_replay: Vec<DeviceBuf>, // 32 x [4, 16896] F32 (8.25 MiB total)
+    pub h_raw_batch: DeviceBuf,          // [4, 3072] F32 (pre-norm readout for MTP!)
+    pub logits_batch_f32: DeviceBuf,     // [4, 262144] F32 (4 MiB)
+    pub argmax_vals_b: DeviceBuf,        // [4, 256] F32
+    pub argmax_ids_b: DeviceBuf,         // [4, 256] U32
+    pub out_toks_b: DeviceBuf,           // [4] U32
     pub last_pos0: usize,
     pub last_b: usize,
     pub last_mode: NcRollbackMode,
@@ -113,10 +113,19 @@ impl NcGdpVerifyCkpt {
         let mut gdp_replay_bufs = Vec::with_capacity(NC_GDP_LAYERS);
         let mut gdp_conv_replay = Vec::with_capacity(NC_GDP_LAYERS);
         for _ in 0..NC_GDP_LAYERS {
-            gdp_states_alt.push(DeviceBuf::alloc_zeroed(ctx, NC_GDP_HEADS * NC_GDP_DV * NC_GDP_DK * 4)?);
+            gdp_states_alt.push(DeviceBuf::alloc_zeroed(
+                ctx,
+                NC_GDP_HEADS * NC_GDP_DV * NC_GDP_DK * 4,
+            )?);
             gdp_conv_alt.push(DeviceBuf::alloc_zeroed(ctx, NC_GDP_CONV_CH * 3 * 4)?);
-            gdp_replay_bufs.push(DeviceBuf::alloc_zeroed(ctx, NC_MTP_MAX_B * NC_GDP_REPLAY_FLOATS * 4)?);
-            gdp_conv_replay.push(DeviceBuf::alloc_zeroed(ctx, NC_MTP_MAX_B * NC_GDP_CONV_CH * 4)?);
+            gdp_replay_bufs.push(DeviceBuf::alloc_zeroed(
+                ctx,
+                NC_MTP_MAX_B * NC_GDP_REPLAY_FLOATS * 4,
+            )?);
+            gdp_conv_replay.push(DeviceBuf::alloc_zeroed(
+                ctx,
+                NC_MTP_MAX_B * NC_GDP_CONV_CH * 4,
+            )?);
         }
         Ok(Self {
             gdp_states_alt,
@@ -137,28 +146,28 @@ impl NcGdpVerifyCkpt {
 
 /// Native 1-layer Mistral 5 / NemoChonk MTP module (`mtp_layers.0.*`, `mtp_linear`, `mtp_norm*`).
 pub struct NcMtpLayerGpu {
-    pub mtp_norm_h: DeviceBuf,        // [3072] BF16
-    pub mtp_norm_e: DeviceBuf,        // [3072] BF16
-    pub mtp_norm: DeviceBuf,          // [3072] BF16
-    pub mtp_linear: DeviceBuf,        // [3072, 6144] BF16
-    pub attn_norm_w: DeviceBuf,       // [3072] BF16
-    pub(crate) dsa: DsaMixerGpu,      // 1-layer DSA MQA
-    pub ffn_norm_w: DeviceBuf,        // [3072] BF16
-    pub shortcut_norm_w: DeviceBuf,   // [3072] BF16
-    pub w_gate_down: DeviceBuf,       // [1280, 3072] BF16
-    pub router_biases: DeviceBuf,     // [512] F32
-    pub routed_norm_w: DeviceBuf,     // [768] BF16
-    pub routed_up_proj: DeviceBuf,    // [3072, 768] BF16
-    pub shared_w1: DeviceBuf,         // [4096, 3072] BF16
-    pub shared_w2: DeviceBuf,         // [3072, 4096] BF16
-    pub experts: NcExpertStorage,     // 512 algebraic NVFP4 experts (Resident on 72GB, Offloaded on 32GB!)
+    pub mtp_norm_h: DeviceBuf,      // [3072] BF16
+    pub mtp_norm_e: DeviceBuf,      // [3072] BF16
+    pub mtp_norm: DeviceBuf,        // [3072] BF16
+    pub mtp_linear: DeviceBuf,      // [3072, 6144] BF16
+    pub attn_norm_w: DeviceBuf,     // [3072] BF16
+    pub(crate) dsa: DsaMixerGpu,    // 1-layer DSA MQA
+    pub ffn_norm_w: DeviceBuf,      // [3072] BF16
+    pub shortcut_norm_w: DeviceBuf, // [3072] BF16
+    pub w_gate_down: DeviceBuf,     // [1280, 3072] BF16
+    pub router_biases: DeviceBuf,   // [512] F32
+    pub routed_norm_w: DeviceBuf,   // [768] BF16
+    pub routed_up_proj: DeviceBuf,  // [3072, 768] BF16
+    pub shared_w1: DeviceBuf,       // [4096, 3072] BF16
+    pub shared_w2: DeviceBuf,       // [3072, 4096] BF16
+    pub experts: NcExpertStorage, // 512 algebraic NVFP4 experts (Resident on 72GB, Offloaded on 32GB!)
     // Own 1-layer DSA KV + Indexer K cache (`1 KiB/tok` KV + `256 B/tok` idx_k)
-    pub k_cache: DeviceBuf,           // [max_ctx, 256] BF16
-    pub v_cache: DeviceBuf,           // [max_ctx, 256] BF16
-    pub idx_k_cache: DeviceBuf,       // [max_ctx, 128] BF16
+    pub k_cache: DeviceBuf,     // [max_ctx, 256] BF16
+    pub v_cache: DeviceBuf,     // [max_ctx, 256] BF16
+    pub idx_k_cache: DeviceBuf, // [max_ctx, 128] BF16
     // Scratch
-    pub concat_bf16: DeviceBuf,       // [6144] BF16
-    pub x_f32: DeviceBuf,             // [3072] F32
+    pub concat_bf16: DeviceBuf, // [6144] BF16
+    pub x_f32: DeviceBuf,       // [3072] F32
     pub e_first: bool,
     pub use_normed_h: bool,
 }
@@ -182,9 +191,18 @@ impl NcMtpLayerGpu {
         let mtp_linear = load_dev("mtp_linear.weight")?;
         let attn_norm_w = load_dev("mtp_layers.0.attention_norm.weight")?;
 
-        let wq = st.get("mtp_layers.0.attention.wq.weight").ok_or("missing mtp wq")?.data;
-        let wk = st.get("mtp_layers.0.attention.wk.weight").ok_or("missing mtp wk")?.data;
-        let wv = st.get("mtp_layers.0.attention.wv.weight").ok_or("missing mtp wv")?.data;
+        let wq = st
+            .get("mtp_layers.0.attention.wq.weight")
+            .ok_or("missing mtp wq")?
+            .data;
+        let wk = st
+            .get("mtp_layers.0.attention.wk.weight")
+            .ok_or("missing mtp wk")?
+            .data;
+        let wv = st
+            .get("mtp_layers.0.attention.wv.weight")
+            .ok_or("missing mtp wv")?
+            .data;
         let mut qkv = Vec::with_capacity(wq.len() + wk.len() + wv.len());
         qkv.extend_from_slice(wq);
         qkv.extend_from_slice(wk);
@@ -204,7 +222,10 @@ impl NcMtpLayerGpu {
 
         let ffn_norm_w = load_dev("mtp_layers.0.ffn_norm.weight")?;
         let shortcut_norm_w = load_dev("mtp_layers.0.shortcut_moe_pre_norm.weight")?;
-        let gate_raw = st.get("mtp_layers.0.gate.weight").ok_or("missing mtp gate")?.data;
+        let gate_raw = st
+            .get("mtp_layers.0.gate.weight")
+            .ok_or("missing mtp gate")?
+            .data;
         let down_raw = st
             .get("mtp_layers.0.routed_expert_down_proj.weight")
             .ok_or("missing mtp down_proj")?
@@ -263,7 +284,12 @@ impl NcMtpLayerGpu {
             )?))
         };
 
-        let _ = (NC_W1_DATA_STRIDE, NC_W1_SCALE_STRIDE, NC_W2_DATA_STRIDE, NC_W2_SCALE_STRIDE);
+        let _ = (
+            NC_W1_DATA_STRIDE,
+            NC_W1_SCALE_STRIDE,
+            NC_W2_DATA_STRIDE,
+            NC_W2_SCALE_STRIDE,
+        );
         let e_first = !matches!(
             std::env::var("LEANSONIC_NC_MTP_E_FIRST").as_deref(),
             Ok("0") | Ok("false")
@@ -517,7 +543,13 @@ impl NemoChonkGpuEngine {
                     (&mut p_o as *mut CUdeviceptr).cast(),
                     (&mut eps as *mut f32).cast(),
                 ];
-                self.launch_raw(self.fns.layernorm_3072, (1, 1, 1), (256, 1, 1), &mut args, stream)?;
+                self.launch_raw(
+                    self.fns.layernorm_3072,
+                    (1, 1, 1),
+                    (256, 1, 1),
+                    &mut args,
+                    stream,
+                )?;
                 self.launch_bf16_gemv_raw(
                     mtp.dsa.idx_wq_b.ptr,
                     self.idx_q_norm.ptr,
@@ -568,14 +600,19 @@ impl NemoChonkGpuEngine {
                 });
                 order.truncate(NC_DSA_TOPK);
                 order.sort_unstable();
-                let bytes = core::slice::from_raw_parts(order.as_ptr().cast::<u8>(), order.len() * 4);
+                let bytes =
+                    core::slice::from_raw_parts(order.as_ptr().cast::<u8>(), order.len() * 4);
                 self.idx_topk_dev.copy_from_host_bytes_fenced(bytes)?;
                 (self.idx_topk_dev.ptr, NC_DSA_TOPK as i32)
             } else {
                 (0u64, seq_len as i32)
             };
             {
-                let n_splits: i32 = if n_attend >= 256 { NC_DSA_SPLIT_KV as i32 } else { 1 };
+                let n_splits: i32 = if n_attend >= 256 {
+                    NC_DSA_SPLIT_KV as i32
+                } else {
+                    1
+                };
                 let mut p_q = self.dsa_qkv_buf.ptr;
                 let mut p_kc = mtp.k_cache.ptr;
                 let mut p_vc = mtp.v_cache.ptr;

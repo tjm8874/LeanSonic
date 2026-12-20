@@ -677,11 +677,11 @@ pub struct NemoChonkGpuEngine {
     offload_rt: Option<NcOffloadRuntime>,
     verify_ckpt: Option<NcGdpVerifyCkpt>,
     mtp: Option<NcMtpLayerGpu>,
-    last_h_raw_f32: DeviceBuf,      // [3072] F32 last pre-norm readout for MTP seeding
-    last_h_norm_bf16: DeviceBuf,    // [3072] BF16 last post-norm readout for MTP seeding
-    prefill_h_raw_f32: DeviceBuf,   // [NC_PREFILL_CHUNK, 3072] F32 for MTP prompt KV prefill
+    last_h_raw_f32: DeviceBuf, // [3072] F32 last pre-norm readout for MTP seeding
+    last_h_norm_bf16: DeviceBuf, // [3072] BF16 last post-norm readout for MTP seeding
+    prefill_h_raw_f32: DeviceBuf, // [NC_PREFILL_CHUNK, 3072] F32 for MTP prompt KV prefill
     prefill_h_norm_bf16: DeviceBuf, // [NC_PREFILL_CHUNK, 3072] BF16 for MTP prompt KV prefill
-    mtp_kv_pos: usize,              // number of committed tokens currently in MTP DSA KV cache
+    mtp_kv_pos: usize,         // number of committed tokens currently in MTP DSA KV cache
 }
 
 unsafe impl Send for NemoChonkGpuEngine {}
@@ -1192,7 +1192,8 @@ impl NemoChonkGpuEngine {
             None
         };
         let offload_rt = if cache_slots_per_layer < NC_MOE_EXPERTS {
-            let max_off_b = (cache_slots_per_layer / NC_MOE_TOPK).clamp(NC_MTP_MAX_B, NC_PREFILL_CHUNK);
+            let max_off_b =
+                (cache_slots_per_layer / NC_MOE_TOPK).clamp(NC_MTP_MAX_B, NC_PREFILL_CHUNK);
             Some(NcOffloadRuntime::new(
                 &ctx,
                 max_off_b,
@@ -2951,31 +2952,22 @@ impl NemoChonkGpuEngine {
                         d_conn
                     }
                     FfnGpu::Moe(_) => {
-                        let (
-                            m_conn,
-                            m_norm_w,
-                            m_w_gd,
-                            m_rb,
-                            m_rnw,
-                            m_rup,
-                            m_sw1,
-                            m_sw2,
-                            m_ptrs,
-                        ) = if let FfnGpu::Moe(ref moe) = self.blocks[bi].ffn {
-                            (
-                                moe.conn,
-                                moe.norm_w.ptr,
-                                moe.w_gate_down.ptr,
-                                moe.router_biases.ptr,
-                                moe.routed_norm_w.ptr,
-                                moe.routed_up_proj.ptr,
-                                moe.shared_w1.ptr,
-                                moe.shared_w2.ptr,
-                                moe.experts.dev_ptrs(),
-                            )
-                        } else {
-                            unreachable!()
-                        };
+                        let (m_conn, m_norm_w, m_w_gd, m_rb, m_rnw, m_rup, m_sw1, m_sw2, m_ptrs) =
+                            if let FfnGpu::Moe(ref moe) = self.blocks[bi].ffn {
+                                (
+                                    moe.conn,
+                                    moe.norm_w.ptr,
+                                    moe.w_gate_down.ptr,
+                                    moe.router_biases.ptr,
+                                    moe.routed_norm_w.ptr,
+                                    moe.routed_up_proj.ptr,
+                                    moe.shared_w1.ptr,
+                                    moe.shared_w2.ptr,
+                                    moe.experts.dev_ptrs(),
+                                )
+                            } else {
+                                unreachable!()
+                            };
 
                         // Fused attn write + MoE shared FFN read!
                         self.launch_wide_write_and_read(
@@ -3408,7 +3400,9 @@ impl NemoChonkGpuEngine {
         }
         if verify_mode.is_some() {
             if b > NC_MTP_MAX_B {
-                return Err(format!("verify batch {b} exceeds NC_MTP_MAX_B {NC_MTP_MAX_B}"));
+                return Err(format!(
+                    "verify batch {b} exceeds NC_MTP_MAX_B {NC_MTP_MAX_B}"
+                ));
             }
             self.ensure_verify_ckpt()?;
         }
@@ -4623,7 +4617,10 @@ impl NemoChonkGpuEngine {
             }
             let rem = max_tokens - emitted;
             // Fallback to single token near DSA_TOPK boundary or final single token
-            if rem == 1 || self.pos + NC_MTP_MAX_B > NC_DSA_TOPK || self.pos + NC_MTP_MAX_B > self.max_ctx {
+            if rem == 1
+                || self.pos + NC_MTP_MAX_B > NC_DSA_TOPK
+                || self.pos + NC_MTP_MAX_B > self.max_ctx
+            {
                 cur = self
                     .forward_token(cur, true)?
                     .ok_or("missing fallback decode token")?;
@@ -4719,7 +4716,8 @@ impl NemoChonkGpuEngine {
             }
             self.ctx.sync_compute()?;
             stats.commit_ms += t_cm.elapsed().as_secs_f64() * 1000.0;
-            mtp_kv_pos = (mtp_kv_pos + accepted_drafts + 1).min(self.max_ctx.saturating_sub(NC_MTP_MAX_B));
+            mtp_kv_pos =
+                (mtp_kv_pos + accepted_drafts + 1).min(self.max_ctx.saturating_sub(NC_MTP_MAX_B));
             self.mtp_kv_pos = mtp_kv_pos;
 
             // 5. Emit all accepted draft tokens + bonus target token

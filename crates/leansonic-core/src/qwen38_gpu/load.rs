@@ -1747,7 +1747,7 @@ impl Qwen38GpuEngine {
             self.decode_graph = None;
             self.prefill_graph = None;
             self.verify_graphs = core::array::from_fn(|_| None);
-        self.verify_graphs_p1 = core::array::from_fn(|_| None);
+            self.verify_graphs_p1 = core::array::from_fn(|_| None);
             if self.enable_cuda_graph && self.basin_kv.is_none() {
                 let saved_pos = self.host_pos;
                 let saved_p1 = self.ple_prev1;

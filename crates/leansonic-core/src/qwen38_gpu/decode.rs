@@ -683,11 +683,7 @@ impl Qwen38GpuEngine {
     pub(super) fn dualslot_ssm_active(&self) -> bool {
         self.dualslot_ssm
             && !self.replay_ssm
-            && self
-                .fns
-                .gdn_wy
-                .and_then(|g| g.step_dualslot_r32)
-                .is_some()
+            && self.fns.gdn_wy.and_then(|g| g.step_dualslot_r32).is_some()
             && self.verify_ckpt.as_ref().is_some_and(|c| {
                 !c.gdn_state_snap.is_empty()
                     && c.gdn_state_snap
@@ -925,7 +921,9 @@ impl Qwen38GpuEngine {
         } else if self.ssm_parity == 0 {
             self.verify_graphs.get(b).is_some_and(|slot| slot.is_some())
         } else {
-            self.verify_graphs_p1.get(b).is_some_and(|slot| slot.is_some())
+            self.verify_graphs_p1
+                .get(b)
+                .is_some_and(|slot| slot.is_some())
         }
     }
 

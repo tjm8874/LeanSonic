@@ -1819,10 +1819,16 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             gpu.decode_streaming(f_ref, n_gen, &[], &cancel, |t| solo_ids.push(t))?;
             let solo_tps = (solo_ids.len().saturating_sub(1) as f64)
                 / t_solo.elapsed().as_secs_f64().max(1e-6);
-            println!("[nc-abba-rollback] solo_ref={solo_tps:.1} tok/s (n={})", solo_ids.len());
+            println!(
+                "[nc-abba-rollback] solo_ref={solo_tps:.1} tok/s (n={})",
+                solo_ids.len()
+            );
 
             // Warmup both arms once
-            for m in [NcRollbackMode::NaiveSnapshot, NcRollbackMode::DualSlotReplay] {
+            for m in [
+                NcRollbackMode::NaiveSnapshot,
+                NcRollbackMode::DualSlotReplay,
+            ] {
                 gpu.reset()?;
                 let f = gpu.prefill_tokens_with_mtp(&prompt_ids)?;
                 let mut w = Vec::new();
@@ -1892,7 +1898,10 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             // Interleaved A-B-B-A comparing SerialPostMixer (A) vs ExactRouterLookahead (B) on offloaded GPU!
             let cancel = std::sync::atomic::AtomicBool::new(false);
             let use_mtp_offload = spec_opt.unwrap_or(0) > 0
-                || matches!(env::var("LEANSONIC_NC_MTP").as_deref(), Ok("1") | Ok("true"));
+                || matches!(
+                    env::var("LEANSONIC_NC_MTP").as_deref(),
+                    Ok("1") | Ok("true")
+                );
             // Warmup once so Clock-LFU cache starts in steady state for both arms
             gpu.set_offload_schedule(NcOffloadSchedule::ExactRouterLookahead);
             gpu.reset()?;
@@ -1984,7 +1993,10 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         }
 
         let use_nc_mtp = spec_opt.unwrap_or(0) > 0
-            || matches!(env::var("LEANSONIC_NC_MTP").as_deref(), Ok("1") | Ok("true"));
+            || matches!(
+                env::var("LEANSONIC_NC_MTP").as_deref(),
+                Ok("1") | Ok("true")
+            );
         let rb_mode = NcRollbackMode::from_env();
         for r in 0..repeat {
             gpu.reset()?;
