@@ -1691,3 +1691,14 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   `cuBLASLt` BF16 batched prefill, register-resident chunked GDP, Split-KV `uint4` MQA, and
   full-step CUDA Graph decode engine (`crates/leansonic-core/src/nemochonk_gpu/`) were authored
   completely from scratch; zero external code was copied.
+- **Mengdi Wu, Sreeram Vennam, Stephen Mell, Alex Aiken, Oded Padon, Zhihao Jia et al. (`SentryWard`, `#1281`):**
+  *SentryWard: Formal Verification of Warp-Specialized GPU Kernels* (`arXiv:2611.33817`, **CC BY 4.0**;
+  `gpu-verifier/sentryward`, **Apache-2.0 License**) — Clean-room adaptation of schedule-independent
+  asynchronous transaction (`mbarrier.arrive.expect_tx` / `try_wait`) happens-before verification in
+  `spec/LeanSonic/Proofs/PtxKernelSafety.lean` and `tools/audit_ptx_lean.py`; zero external code copied.
+- **Zheyuan Chen, Simon Kagle, Tiago Cogumbreiro, Tyler Sorensen (`WarpDRF`, `#1281`):**
+  *WarpDRF: The Unwritten Contract of GPU Warp Programming* (`arXiv:2610.07541`, **CC BY 4.0**) —
+  Clean-room adaptation of formal data-race-freedom participant-mask and non-divergent execution
+  contracts for GPU warp primitives (`shfl.sync`, `vote.sync`, `redux.sync`, `bar.warp.sync`,
+  `mma.sync`) in `spec/LeanSonic/Proofs/PtxKernelSafety.lean` and `tools/audit_ptx_lean.py`; zero
+  external code copied.

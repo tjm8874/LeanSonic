@@ -905,4 +905,130 @@ theorem approx_allowed_still_rejects_arith_ftz_or_approx_1247 :
     ptxFpInstrAllowed .approxTranscendentalAllowed .transcendental false true true = false := by
   decide
 
+-- ============================================================================
+-- 11. Issue `#1281`: Schedule-Independent Async-TX Happens-Before & WarpDRF
+--     Clean-room adaptation of `SentryWard` (`arXiv:2611.33817`, CC BY 4.0 /
+--     Apache-2.0) and `WarpDRF` (`arXiv:2610.07541`, CC BY 4.0).
+-- ============================================================================
+
+/-- Warp specialization role in producer/consumer TMA + MMA kernels (`#1281`). -/
+inductive WarpRole where
+  | producerTma
+  | consumerMma
+  | unified
+  deriving Repr, DecidableEq
+
+/-- Per-stage asynchronous transaction barrier phase state (`SentryWard` model). -/
+structure AsyncTxStageState where
+  stageIdx : Nat
+  expectedTxBytes : Nat
+  completedTxBytes : Nat
+  arrivePhase : Nat
+  waitPhase : Nat
+  consumerReleased : Bool
+  deriving Repr, DecidableEq
+
+/-- An async-transaction stage has a balanced `expect_tx` byte count and matching
+    wait phase (`completedTxBytes == expectedTxBytes` and `arrivePhase == waitPhase`). -/
+def asyncTxPhaseBalanced (st : AsyncTxStageState) : Bool :=
+  (st.expectedTxBytes == st.completedTxBytes) &&
+  (st.arrivePhase == st.waitPhase)
+
+/-- Schedule-independent happens-before predicate: a consumer read of a producer TMA
+    stage is race-free iff transaction bytes are balanced and the consumer waits on
+    at least the producer's arrival phase (`prodPhase ≤ consPhase`). -/
+def happensBeforeOrder (prodPhase consPhase : Nat) (txBalanced : Bool) : Bool :=
+  txBalanced && decide (prodPhase ≤ consPhase)
+
+/-- Safe SMEM stage reuse by a producer TMA warp across pipeline iterations:
+    requires either a distinct circular stage (`prodStage % numStages ≠ consStage % numStages`,
+    with `numStages ≥ 2`) or that the consumer has already waited and released the stage
+    with a balanced transaction phase. -/
+def smemStageReuseSafe (st : AsyncTxStageState) (prodStage consStage numStages : Nat) : Bool :=
+  asyncTxPhaseBalanced st &&
+    (st.consumerReleased ||
+      (decide (2 ≤ numStages) && decide (prodStage % numStages ≠ consStage % numStages)))
+
+theorem async_tx_balanced_happens_before_safe_1281
+    (st : AsyncTxStageState)
+    (hBytes : st.expectedTxBytes = st.completedTxBytes)
+    (hPhase : st.arrivePhase = st.waitPhase) :
+    asyncTxPhaseBalanced st = true ∧
+    happensBeforeOrder st.arrivePhase st.waitPhase (asyncTxPhaseBalanced st) = true := by
+  simp [asyncTxPhaseBalanced, happensBeforeOrder, hBytes, hPhase]
+
+theorem mutation_expect_tx_mismatch_rejected_1281
+    (st : AsyncTxStageState)
+    (hNe : st.expectedTxBytes ≠ st.completedTxBytes) :
+    asyncTxPhaseBalanced st = false := by
+  simp [asyncTxPhaseBalanced, beq_iff_eq, hNe]
+
+theorem mutation_early_stage_reuse_rejected_1281 (stage : Nat) (numStages : Nat) :
+    smemStageReuseSafe
+      { stageIdx := stage
+        expectedTxBytes := 8192
+        completedTxBytes := 8192
+        arrivePhase := 1
+        waitPhase := 1
+        consumerReleased := false }
+      stage stage numStages = false := by
+  simp [smemStageReuseSafe, asyncTxPhaseBalanced]
+
+theorem mutation_wait_before_arrive_phase_rejected_1281
+    (prodPhase consPhase : Nat) (hLt : consPhase < prodPhase) :
+    happensBeforeOrder prodPhase consPhase true = false := by
+  simp only [happensBeforeOrder, Bool.true_and, decide_eq_false_iff_not]
+  omega
+
+/-- Warp-level PTX synchronization/collective primitive classes (`WarpDRF` model). -/
+inductive WarpPrimKind where
+  | shflSync
+  | voteSync
+  | reduxSync
+  | barWarpSync
+  | mmaSync
+  deriving Repr, DecidableEq
+
+/-- Full 32-lane warp participant mask (`0xFFFFFFFF`). -/
+def ptxFullWarpMask1281 : Nat := 0xFFFFFFFF
+
+/-- Static participant-mask and divergence contract for a single warp primitive (`#1281`). -/
+structure WarpDrfContract where
+  kind : WarpPrimKind
+  memberMask : Nat
+  isPredicated : Bool
+  activeLaneMask : Nat
+  deriving Repr, DecidableEq
+
+/-- `WarpDRF` static DRF safety predicate:
+    1. Predicated warp primitives (`@%p shfl.sync` / `vote.sync` / `redux.sync` / `bar.warp.sync`)
+       are rejected due to partial-lane divergence hazards under independent thread scheduling.
+    2. `memberMask` must be non-zero and strictly covered by `activeLaneMask`
+       (`(memberMask &&& activeLaneMask) == memberMask`).
+    3. Full-warp `mma.sync` and full-active warp collectives require `memberMask == 0xFFFFFFFF`. -/
+def warpPrimDrfSafe (c : WarpDrfContract) : Bool :=
+  !c.isPredicated &&
+  (c.memberMask != 0) &&
+  ((c.memberMask &&& c.activeLaneMask) == c.memberMask) &&
+  match c.kind with
+  | .mmaSync => c.memberMask == ptxFullWarpMask1281
+  | _ => (c.activeLaneMask != ptxFullWarpMask1281) || (c.memberMask == ptxFullWarpMask1281)
+
+theorem warp_drf_full_mask_unpredicated_safe_1281 (k : WarpPrimKind) :
+    warpPrimDrfSafe ⟨k, ptxFullWarpMask1281, false, ptxFullWarpMask1281⟩ = true := by
+  cases k <;> decide
+
+theorem mutation_predicated_warp_prim_rejected_1281
+    (k : WarpPrimKind) (mask active : Nat) :
+    warpPrimDrfSafe ⟨k, mask, true, active⟩ = false := by
+  simp [warpPrimDrfSafe]
+
+theorem mutation_partial_or_zero_membermask_rejected_1281 :
+    warpPrimDrfSafe ⟨.shflSync, 0x0000FFFF, false, ptxFullWarpMask1281⟩ = false ∧
+    warpPrimDrfSafe ⟨.voteSync, 0, false, ptxFullWarpMask1281⟩ = false ∧
+    warpPrimDrfSafe ⟨.reduxSync, 0x0000FFFF, false, ptxFullWarpMask1281⟩ = false ∧
+    warpPrimDrfSafe ⟨.barWarpSync, 0x0000FFFF, false, ptxFullWarpMask1281⟩ = false ∧
+    warpPrimDrfSafe ⟨.mmaSync, 0x0000FFFF, false, 0x0000FFFF⟩ = false := by
+  decide
+
 end LeanSonic.Proofs.PtxKernelSafety

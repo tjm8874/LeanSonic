@@ -78,6 +78,82 @@ RE_PTX_FP_INSTR = re.compile(
     r'((?:\.[a-z0-9]+)+)\b',
     re.MULTILINE,
 )
+# Issue #1281 (SentryWard / WarpDRF): async-tx expect_tx balance & warp-primitive DRF masks
+RE_PTX_EXPECT_TX = re.compile(
+    r'\bmbarrier\.arrive\.expect_tx(?:\.[a-z0-9_]+)*\s+[^;]*?,\s*(0[xX][0-9a-fA-F]+|\d+)\s*;'
+)
+RE_PTX_BULK_TX_BYTES = re.compile(
+    r'(?:cp\.async\.bulk(?:\.tensor)?(?:\.[a-z0-9_:]+)*[^;]*?,\s*(0[xX][0-9a-fA-F]+|\d+)\s*;'
+    r'|//\s*@tx_bytes\s*=\s*(0[xX][0-9a-fA-F]+|\d+))'
+)
+RE_PTX_WARP_PRIM = re.compile(
+    r'(?:^|[;\{\s])(@!?%[A-Za-z0-9_.$]+\s+)?'
+    r'\b(shfl\.sync|vote\.sync|redux\.sync|bar\.warp\.sync)(?:\.[a-z0-9_]+)*\s+([^;\n"]+);'
+)
+RE_PTX_WARP_SUBMASK_OK = re.compile(r'//\s*@warp_submask_ok\b')
+PTX_FULL_WARP_MASK = 0xFFFFFFFF
+
+
+def audit_ptx_async_tx_1281(loc: str, raw_body: str) -> list[str]:
+    """Audit SentryWard schedule-independent async-transaction expect_tx byte balance
+    and wait-before-consume ordering (`#1281`, `PtxKernelSafety.lean::asyncTxPhaseBalanced`)."""
+    violations: list[str] = []
+    if "mbarrier.arrive.expect_tx" not in raw_body:
+        return violations
+    body = strip_comments(raw_body)
+    if not RE_MBAR_WAIT.search(body):
+        violations.append(
+            f"{loc}: SentryWard async-tx violation: mbarrier.arrive.expect_tx has no matching mbarrier.try_wait (#1281)"
+        )
+    expect_vals = [int(m.group(1), 0) for m in RE_PTX_EXPECT_TX.finditer(body)]
+    bulk_vals = [
+        int(m.group(1) or m.group(2), 0)
+        for m in RE_PTX_BULK_TX_BYTES.finditer(raw_body)
+    ]
+    if expect_vals and bulk_vals and sum(expect_vals) != sum(bulk_vals):
+        violations.append(
+            f"{loc}: SentryWard expect_tx byte mismatch: expected {sum(expect_vals)} B != issued bulk TX {sum(bulk_vals)} B (#1281)"
+        )
+    m_exp = RE_PTX_EXPECT_TX.search(body)
+    if m_exp:
+        after_exp = body[m_exp.end() :]
+        m_wait = RE_MBAR_WAIT.search(after_exp)
+        m_mma = re.search(r'\bmma\.sync\b', after_exp)
+        if m_mma and (m_wait is None or m_mma.start() < m_wait.start()):
+            violations.append(
+                f"{loc}: SentryWard stage-reuse/consume hazard: mma.sync consumes TMA stage before mbarrier.try_wait (#1281)"
+            )
+    return violations
+
+
+def audit_ptx_warp_drf_1281(loc: str, raw_body: str) -> list[str]:
+    """Audit WarpDRF participant-mask and non-divergent predicate contract (`#1281`,
+    `PtxKernelSafety.lean::warpPrimDrfSafe`) on shfl.sync/vote.sync/redux.sync/bar.warp.sync."""
+    violations: list[str] = []
+    allow_submask = bool(RE_PTX_WARP_SUBMASK_OK.search(raw_body))
+    body = strip_comments(raw_body)
+    for m in RE_PTX_WARP_PRIM.finditer(body):
+        pred, prim, operands = m.group(1), m.group(2), m.group(3)
+        if pred is not None:
+            violations.append(
+                f"{loc}: WarpDRF divergent predicate `{pred.strip()}` on `{prim}` violates uniform warp convergence (#1281)"
+            )
+        ops = [o.strip() for o in operands.split(",") if o.strip()]
+        if not ops:
+            continue
+        mask_tok = ops[0] if prim == "bar.warp.sync" else ops[-1]
+        mask_val = _ptx_parse_int(mask_tok)
+        if mask_val is not None:
+            norm = mask_val & 0xFFFFFFFF
+            if norm == 0:
+                violations.append(
+                    f"{loc}: WarpDRF zero membermask `{mask_tok}` on `{prim}` (#1281)"
+                )
+            elif norm != PTX_FULL_WARP_MASK and not allow_submask:
+                violations.append(
+                    f"{loc}: WarpDRF partial membermask `{mask_tok}` on `{prim}` (expected 0xffffffff or explicit @warp_submask_ok, #1281)"
+                )
+    return violations
 PTX_FP_ARITH_OPS = frozenset({"add", "sub", "mul", "fma", "mad", "cvt", "div", "sqrt"})
 PTX_FP_TRANSCENDENTAL_OPS = frozenset({"ex2", "lg2", "sin", "cos", "tanh", "rcp", "rsqrt"})
 PTX_FP_NON_RNE_MODS = frozenset({"rz", "rm", "rp", "rzi", "rmi", "rpi"})
@@ -512,6 +588,10 @@ def audit_ptx_text(label: str, raw_src: str) -> list[str]:
 
         # 1b. Per-entry FP rounding/FTZ/approx contract check (`#1247`, CuVerFlo adaptation)
         violations.extend(audit_ptx_fp_contract(loc, raw_body))
+
+        # 1c. SentryWard async-tx happens-before & WarpDRF participant-mask contract (`#1281`)
+        violations.extend(audit_ptx_async_tx_1281(loc, raw_body))
+        violations.extend(audit_ptx_warp_drf_1281(loc, raw_body))
 
         # 2. Expanded cp.async: NO template `%0` bypass; concrete `wait_group N` required!
         if RE_CP_WAIT_GROUP_TMPL.search(body):
@@ -1206,6 +1286,12 @@ def audit_source_text(label: str, raw_src: str) -> list[str]:
         # 6. Uniform CTA barrier & early-return safety (#769)
         if kname != "<snippet>":
             violations.extend(audit_uniform_barriers(loc, body))
+
+        # 7. Inline PTX SentryWard async-tx & WarpDRF participant-mask audit (#1281)
+        for m_asm in re.finditer(r'asm\s*(?:volatile\s*)?\(([^;]*?)\)\s*;', body, re.DOTALL):
+            asm_blob = " ".join(re.findall(r'"((?:\\.|[^"\\])*)"', m_asm.group(1)))
+            if asm_blob:
+                violations.extend(audit_ptx_warp_drf_1281(f"{loc}::inline_asm", asm_blob))
 
     return violations
 
@@ -1934,6 +2020,117 @@ def run_self_test() -> int:
             return 1
     print(
         f"[PASS] Output-tile, DeviceBuf DMA & FP contract self-test (#1092, #1107, #1247): {len(clean_tile_ptx_cases) + 1} clean + {len(tile_ptx_mutations)} PTX tile + {len(dma_mutations)} DMA + {len(fp_clean_cases)} FP clean + {len(fp_mutants)} FP mutants verified (100% kill rate)."
+    )
+    # Issue #1281: SentryWard async-tx & WarpDRF participant-mask mutation suite
+    clean_1281 = """
+    .version 8.7
+    .target sm_120a
+    .address_size 64
+    .visible .entry k_sentry_warp_clean(.param .u64 out) {
+        .shared .align 16 .b8 smem[8192];
+        .shared .align 8 .b64 mbar;
+        .reg .u32 %r<4>;
+        .reg .pred %p<2>;
+        mbarrier.init.shared.b64 [mbar], 1;
+        // @tx_bytes = 8192
+        mbarrier.arrive.expect_tx.shared.b64 _, [mbar], 8192;
+        cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [smem], [%rd0], 8192, [mbar];
+        mbarrier.try_wait.parity.shared.b64 %p0, [mbar], 0;
+        mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%f0,%f1,%f2,%f3}, {%r0,%r1,%r2,%r3}, {%r0,%r1}, {%f0,%f1,%f2,%f3};
+        shfl.sync.bfly.b32 %r1, %r0, 16, 0x1f, 0xffffffff;
+        vote.sync.ballot.b32 %r2, %p0, 0xffffffff;
+        redux.sync.max.u32 %r3, %r1, 0xffffffff;
+        bar.warp.sync 0xffffffff;
+        ret;
+    }
+    """
+    res_clean_1281 = audit_ptx_text("clean_1281.ptx", clean_1281)
+    if res_clean_1281:
+        print(f"[FAIL] #1281 clean SentryWard/WarpDRF case rejected: {res_clean_1281}", file=sys.stderr)
+        return 1
+    mutants_1281 = [
+        (
+            "expect_tx_byte_mismatch_1281.ptx",
+            """
+            .version 8.7
+            .target sm_120a
+            .address_size 64
+            .visible .entry k_bad_tx(.param .u64 out) {
+                .shared .align 8 .b64 mbar;
+                .reg .pred %p0;
+                mbarrier.init.shared.b64 [mbar], 1;
+                // @tx_bytes = 4096
+                mbarrier.arrive.expect_tx.shared.b64 _, [mbar], 8192;
+                mbarrier.try_wait.parity.shared.b64 %p0, [mbar], 0;
+                ret;
+            }
+            """,
+        ),
+        (
+            "consume_before_wait_1281.ptx",
+            """
+            .version 8.7
+            .target sm_120a
+            .address_size 64
+            .visible .entry k_early_reuse(.param .u64 out) {
+                .shared .align 8 .b64 mbar;
+                .reg .pred %p0;
+                mbarrier.init.shared.b64 [mbar], 1;
+                // @tx_bytes = 8192
+                mbarrier.arrive.expect_tx.shared.b64 _, [mbar], 8192;
+                mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%f0,%f1,%f2,%f3}, {%r0,%r1,%r2,%r3}, {%r0,%r1}, {%f0,%f1,%f2,%f3};
+                mbarrier.try_wait.parity.shared.b64 %p0, [mbar], 0;
+                ret;
+            }
+            """,
+        ),
+        (
+            "partial_mask_shfl_1281.ptx",
+            """
+            .version 8.7
+            .target sm_120a
+            .address_size 64
+            .visible .entry k_partial_mask(.param .u64 out) {
+                .reg .u32 %r<2>;
+                shfl.sync.bfly.b32 %r1, %r0, 1, 0x1f, 0x0000ffff;
+                ret;
+            }
+            """,
+        ),
+        (
+            "predicated_shfl_1281.ptx",
+            """
+            .version 8.7
+            .target sm_120a
+            .address_size 64
+            .visible .entry k_pred_shfl(.param .u64 out) {
+                .reg .u32 %r<2>;
+                .reg .pred %p0;
+                @%p0 shfl.sync.bfly.b32 %r1, %r0, 1, 0x1f, 0xffffffff;
+                ret;
+            }
+            """,
+        ),
+        (
+            "partial_mask_bar_warp_1281.ptx",
+            """
+            .version 8.7
+            .target sm_120a
+            .address_size 64
+            .visible .entry k_bad_bar(.param .u64 out) {
+                bar.warp.sync 0x0000ffff;
+                ret;
+            }
+            """,
+        ),
+    ]
+    for name, src in mutants_1281:
+        res = audit_ptx_text(name, src)
+        if not res:
+            print(f"[FAIL] #1281 SentryWard/WarpDRF mutant `{name}` was NOT caught!", file=sys.stderr)
+            return 1
+    print(
+        f"[PASS] SentryWard async-tx & WarpDRF self-test (#1281): 1 clean + {len(mutants_1281)} mutants verified (100% kill rate)."
     )
     return 0
 
