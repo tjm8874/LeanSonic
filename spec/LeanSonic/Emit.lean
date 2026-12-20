@@ -45,6 +45,7 @@ import LeanSonic.Proofs.BytecodeSsot1198
 import LeanSonic.Proofs.Inkling2GpuSsot1208
 import LeanSonic.Proofs.MuseGlimmer
 import LeanSonic.Proofs.MuseGlimmerSsot1236
+import LeanSonic.Proofs.MuseGlimmerSsotV370
 
 open LeanSonic
 open LeanSonic.Proofs
@@ -636,6 +637,23 @@ def emitRustSpec : String :=
     , "pub const CUBLASLT_MATMUL_DESC_B_SCALE_MODE_SSOT: i32 = " ++ toString LeanSonic.Proofs.MuseGlimmerSsot1236.mgCublasLtDescBScaleMode1236 ++ ";"
     , "pub const CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES_SSOT: i32 = " ++ toString LeanSonic.Proofs.MuseGlimmerSsot1236.mgCublasLtPrefMaxWsBytes1236 ++ ";"
     , "pub const CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3_SSOT: i32 = " ++ toString LeanSonic.Proofs.MuseGlimmerSsot1236.mgCublasLtScaleVec16Ue4m3_1236 ++ ";"
+    , "pub const MG_Q_DIM_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerSsotV370.mgQDimV370 ++ ";"
+    , "pub const MG_KV_DIM_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerSsotV370.mgKvDimV370 ++ ";"
+    , "pub const MG_FUSED_QKVG_DIM_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerSsotV370.mgFusedQkvgDimV370 ++ ";"
+    , "pub const MG_FUSED_GATE_UP_DIM_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerSsotV370.mgFusedGateUpDimV370 ++ ";"
+    , "pub const MG_DF2_Q_DIM_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerSsotV370.mgDf2QDimV370 ++ ";"
+    , "pub const MG_DF2_KV_DIM_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerSsotV370.mgDf2KvDimV370 ++ ";"
+    , "pub const MG_DF2_BATCH_LOGITS_CAP_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerSsotV370.mgDf2BatchLogitsCapV370 ++ ";"
+    , "pub const MG_DF2_BF16_PART_CAP_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerSsotV370.mgDf2Bf16PartCapV370 ++ ";"
+    , "pub const MG_DF2_BIDIR_MIN_SLOTS_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerSsotV370.mgDf2BidirMinRowsSlotsV370 ++ ";"
+    , "pub const MG_X1_SCRATCH_ROWS_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerSsotV370.mgX1ScratchRowsV370 ++ ";"
+    , "pub const MG_NORM_BUF_ROWS_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerSsotV370.mgNormBufRowsV370 ++ ";"
+    , "pub const MG_MLP_MID_LT_ROWS_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerSsotV370.mgMlpMidLtRowsV370 ++ ";"
+    , "pub const CUDA_R_16BF_SSOT: i32 = " ++ toString LeanSonic.Proofs.MuseGlimmerSsotV370.mgCudaR16BfV370 ++ ";"
+    , "pub const MG_CUBLAS_RTLD_NOW_SSOT: i32 = " ++ toString LeanSonic.Proofs.MuseGlimmerSsotV370.mgCublasRtldNowV370 ++ ";"
+    , "pub const MG_CUBLAS_TUNE_MAX_ALGOS_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerSsotV370.mgCublasTuneMaxAlgosV370 ++ ";"
+    , "pub const MG_CUBLAS_TUNE_WARMUP_ITERS_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerSsotV370.mgCublasTuneWarmupItersV370 ++ ";"
+    , "pub const MG_LONG_PROMPT_INTERLEAVE_THRESHOLD_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerSsotV370.mgLongPromptInterleaveThresholdV370 ++ ";"
     , ""
     , "/// SSOT CUDA 13.0 Driver API ABI, stack floor, DeviceArena & staging constants (`#1170`)."
     , "pub const CUDA_SUCCESS_SSOT: i32 = " ++ toString LeanSonic.Proofs.VramAdmission.CudaFfiSsot1170.cudaSuccessSsot1170 ++ ";"
@@ -1797,6 +1815,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.CrossSkuPortability.qsaClusterWidth1209Fns ++
         LeanSonic.Proofs.Inkling2GpuSsot1208.inkling2GpuSsot1208Fns ++
         LeanSonic.Proofs.MuseGlimmerSsot1236.museGlimmerSsot1236Fns ++
+        LeanSonic.Proofs.MuseGlimmerSsotV370.museGlimmerSsotV370Fns ++
         LeanSonic.Proofs.servingSpecTail1210Fns))
   IO.FS.writeFile perfLawsJsonPath LeanSonic.Core.PerfBound.emitPerfLawsSsotJson
   IO.println s!"[leansonic-gen] Verified proofs OK -> emitted {rsPath}, {cuhPath}, {cfgRsPath}, {cfgMdPath}, {featRsPath}, {skuRsPath}, {niRsPath}, {archMdPath}, {emitKernelPath}, {lowIrRsPath}, and {perfLawsJsonPath}"

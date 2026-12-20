@@ -1,0 +1,512 @@
+/-
+  LeanSonic — Muse-Glimmer-1.5 `v3.7.0` SOL, Batched DFlash-2, Fused cuBLASLt &
+  Interleaved Scheduler SSOT
+  ==============================================================================
+  Single-location Lean 4 SSOT constants, `LowRustIR` runtime guards, and
+  constructive bounds/safety/equivalence proofs (`0 sorry`, `0 native_decide`,
+  `0` custom axioms) covering every `v3.7.0` optimization and invariant across:
+    - `crates/leansonic-core/src/muse_glimmer_gpu/mod.rs`
+    - `crates/leansonic-core/src/muse_glimmer_gpu/dflash2.rs`
+    - `crates/leansonic-core/src/muse_glimmer_gpu/cublaslt_nvfp4.rs`
+    - `crates/leansonic-cli/src/serve_muse_glimmer.rs`
+  Composes directly with `LeanSonic.Proofs.MuseGlimmer` and
+  `LeanSonic.Proofs.MuseGlimmerSsot1236` (Rule 7).
+-/
+
+import LeanSonic.Core.HardwareAxioms
+import LeanSonic.Core.LowRustIR
+import LeanSonic.Proofs.MuseGlimmer
+import LeanSonic.Proofs.MuseGlimmerSsot1236
+
+namespace LeanSonic.Proofs.MuseGlimmerSsotV370
+
+open LeanSonic.Core.HardwareAxioms
+open LeanSonic.Core.LowRustIR
+open LeanSonic.Proofs.MuseGlimmer
+open LeanSonic.Proofs.MuseGlimmerSsot1236
+
+-- ============================================================================
+-- 1. Derived Geometry, Fused cuBLASLt, Scratch Slimming & Scheduler SSOT
+-- ============================================================================
+
+def mgQDimV370 : Nat := mgQDim                                      -- 4096
+def mgKvDimV370 : Nat := mgKvDim                                    -- 256
+def mgFusedQkvgDimV370 : Nat := mgQDim + 2 * mgKvDim + mgQDim       -- 8704
+def mgFusedGateUpDimV370 : Nat := 2 * mgInterSize                   -- 39936
+
+def mgDf2QDimV370 : Nat := mgNumHeads * mgHeadDim                   -- 4096
+def mgDf2KvDimV370 : Nat := mgDf2KvHeads * mgHeadDim                -- 1024
+def mgDf2BatchLogitsCapV370 : Nat := 64                             -- B_target <= 64
+def mgDf2Bf16PartMaxSplitsV370 : Nat := 13
+def mgDf2Bf16PartCapV370 : Nat :=
+  mgDf2Bf16PartMaxSplitsV370 * mgDf2BlockSize * mgDf2DynDim1236     -- 346,112 f32
+def mgDf2BidirMinRowsSlotsV370 : Nat := 8
+
+-- Lever 6 slimmed scratch row bounds
+def mgX1ScratchRowsV370 : Nat := 32
+def mgNormBufRowsV370 : Nat := 64
+def mgMlpMidLtRowsV370 : Nat := 64
+
+-- Hybrid Blackwell cuBLASLt NVFP4 dispatch & autotune ABI (`CUDA_R_16BF = 14`)
+def mgCudaR16BfV370 : Nat := 14
+def mgCublasRtldNowV370 : Nat := 2
+def mgCublasTuneMaxAlgosV370 : Nat := 8
+def mgCublasTuneWarmupItersV370 : Nat := 2
+def mgCublasTuneLargeMV370 : Nat := 100000
+def mgCublasTuneLargeMItersV370 : Nat := 4
+def mgCublasTuneMinItersV370 : Nat := 8
+def mgLtLmHeadMinMV370 : Nat := 65536
+def mgLtLmHeadMinBV370 : Nat := 15
+def mgLtGemvMinMV370 : Nat := 1024
+def mgLtPadAlignV370 : Nat := 16
+
+-- Interleaved long-prompt scheduler (`serve_muse_glimmer.rs`)
+def mgLongPromptInterleaveThresholdV370 : Nat := 512
+def mgInterleaveHeaderBurstV370 : Nat := 6
+
+-- ============================================================================
+-- 2. Constructive Geometry & Alignment Theorems
+-- ============================================================================
+
+theorem mg_fused_concat_128_aligned_v370 :
+    mgQDimV370 % 128 = 0 ∧
+    mgKvDimV370 % 128 = 0 ∧
+    mgInterSize % 128 = 0 ∧
+    mgFusedQkvgDimV370 = 8704 ∧
+    mgFusedGateUpDimV370 = 39936 := by
+  unfold mgQDimV370 mgKvDimV370 mgFusedQkvgDimV370 mgFusedGateUpDimV370
+    mgQDim mgKvDim mgNumHeads mgNumKvHeads mgHeadDim mgInterSize
+  decide
+
+theorem mg_df2_derived_qkv_dims_v370 :
+    mgDf2QDimV370 = 4096 ∧
+    mgDf2KvDimV370 = 1024 ∧
+    mgDf2Bf16PartCapV370 = 346112 := by
+  unfold mgDf2QDimV370 mgDf2KvDimV370 mgDf2Bf16PartCapV370
+    mgDf2Bf16PartMaxSplitsV370 mgDf2BlockSize mgDf2DynDim1236
+    mgNumHeads mgDf2KvHeads mgHeadDim mgHiddenSize
+  decide
+
+theorem mg_slim_scratch_bounds_v370 :
+    mgX1ScratchRowsV370 = 32 ∧
+    mgNormBufRowsV370 = mgDf2BatchLogitsCapV370 ∧
+    mgMlpMidLtRowsV370 = mgDf2BatchLogitsCapV370 ∧
+    mgDf2BlockSize ≤ mgX1ScratchRowsV370 := by
+  unfold mgX1ScratchRowsV370 mgNormBufRowsV370 mgMlpMidLtRowsV370
+    mgDf2BatchLogitsCapV370 mgDf2BlockSize
+  decide
+
+-- ============================================================================
+-- 3. LowRustIR Executable Runtime Guards (`generated_low_ir.rs`)
+-- ============================================================================
+
+/-- Adaptive multi-slot DFlash-2 verification block size (`C<=4 -> 16`, `C<=8 -> 8`, else `4`). -/
+def irMgDf2AdaptiveVerifyKV370Fn : FnDecl :=
+  { name := "mg_df2_adaptive_verify_k_v370_ir"
+    doc := "Adaptive multi-slot DFlash-2 block length (`16/8/4`), keeping `C * verify_k <= 64`."
+    params := [("n_slots", .u64)]
+    body := .retU64 (.ite (.le (.var "n_slots") (.lit 4))
+                      (.lit 16)
+                      (.ite (.le (.var "n_slots") (.lit 8)) (.lit 8) (.lit 4))) }
+
+/-- Split-KV `grid.y` blocks for batched DFlash-2 (`verify_k > 8 -> 2 * n_slots`, else `n_slots`). -/
+def irMgDf2VerifyYBlocksV370Fn : FnDecl :=
+  { name := "mg_df2_verify_y_blocks_v370_ir"
+    doc := "Batched GQA-16 Split-KV `grid.y` blocks (`2 * n_slots` when `verify_k > 8`, else `n_slots`)."
+    params := [("n_slots", .u64), ("verify_k", .u64)]
+    body := .retU64 (.ite (.lt (.lit 8) (.var "verify_k"))
+                      (.satMul (.var "n_slots") (.lit 2))
+                      (.var "n_slots")) }
+
+/-- Pad batch rows `b` up to a multiple of 16 (`ceilDiv(b, 16) * 16`) for `cuBLASLt` NVFP4. -/
+def irMgLtPad16V370Fn : FnDecl :=
+  { name := "mg_lt_pad16_v370_ir"
+    doc := "Rounds batch size `b` up to a multiple of 16 for Blackwell `cuBLASLt` NVFP4."
+    params := [("b", .u64)]
+    body := .retU64 (.satMul (.ceilDiv (.var "b") (.lit mgLtPadAlignV370))
+                             (.lit mgLtPadAlignV370)) }
+
+/-- Hybrid `cuBLASLt` eligibility for 52-layer transformer forward (`batched_block > 1 && b >= 32` or prefill `b >= 64`). -/
+def irMgUseLtForwardV370Fn : FnDecl :=
+  { name := "mg_use_lt_forward_v370_ir"
+    doc := "Hybrid Blackwell `cuBLASLt` forward eligibility (preserves 2-term `b16` at `C=1`, enables fused `QKVG`+`GateUp` at `C>=2` and prefill)."
+    params := [("batched_slots", .bool), ("batched_block", .u64), ("b", .u64), ("chunk_cap", .u64)]
+    body := .retBool
+      (.and
+        (.ite (.var "batched_slots")
+          (.and (.lt (.lit 1) (.var "batched_block")) (.le (.lit 32) (.var "b")))
+          (.le (.lit 64) (.var "b")))
+        (.le (.satMul (.ceilDiv (.var "b") (.lit mgLtPadAlignV370)) (.lit mgLtPadAlignV370))
+             (.var "chunk_cap"))) }
+
+/-- Hybrid `cuBLASLt` eligibility for `launch_nvfp4_gemv` (`lm_head` at `B>=15`, or `B>=32 && M>1024`). -/
+def irMgUseLtGemvV370Fn : FnDecl :=
+  { name := "mg_use_lt_gemv_v370_ir"
+    doc := "Selects `cuBLASLt` NVFP4 for `lm_head` (`B>=15`) and `M>1024` GEMMs (`B>=32`), skipping tiny `M<=1024` K/V stalls."
+    params := [("b", .u64), ("m", .u64), ("k", .u64), ("chunk_cap", .u64)]
+    body := .retBool
+      (.and
+        (.and
+          (.or (.and (.le (.lit mgLtLmHeadMinBV370) (.var "b")) (.le (.lit mgLtLmHeadMinMV370) (.var "m")))
+               (.and (.le (.lit 32) (.var "b")) (.lt (.lit mgLtGemvMinMV370) (.var "m"))))
+          (.le (.satMul (.ceilDiv (.var "b") (.lit mgLtPadAlignV370)) (.lit mgLtPadAlignV370))
+               (.var "chunk_cap")))
+        (.eq (.mod (.var "k") (.lit 64)) (.lit 0))) }
+
+/-- Hybrid `cuBLASLt` eligibility for `launch_nvfp4_swiglu` (`B>=32 && M == MG_INTER`). -/
+def irMgUseLtSwigluV370Fn : FnDecl :=
+  { name := "mg_use_lt_swiglu_v370_ir"
+    doc := "Selects BF16 `cuBLASLt` SwiGLU for `B>=32` while preserving `1,132 GB/s` `swiglu_b16` at `B=16`."
+    params := [("b", .u64), ("m", .u64), ("k", .u64), ("chunk_cap", .u64)]
+    body := .retBool
+      (.and
+        (.and (.le (.lit 32) (.var "b")) (.eq (.var "m") (.lit mgInterSize)))
+        (.and
+          (.le (.satMul (.ceilDiv (.var "b") (.lit mgLtPadAlignV370)) (.lit mgLtPadAlignV370))
+               (.var "chunk_cap"))
+          (.eq (.mod (.var "k") (.lit 64)) (.lit 0)))) }
+
+/-- `b16` Split-K=2 activation guard (`use_fused && !use_lt && b < 32 && 2 * b <= chunk_cap`). -/
+def irMgUseB16SplitK2V370Fn : FnDecl :=
+  { name := "mg_use_b16_splitk2_v370_ir"
+    doc := "Guards `mg_nvfp4_w4a4_gemm_b16_splitk` (`split_k=2`) against `use_lt` collisions and `branch_buf` overflow."
+    params := [("use_fused", .bool), ("use_lt", .bool), ("b", .u64), ("chunk_cap", .u64)]
+    body := .retBool
+      (.and (.var "use_fused")
+        (.and (.not (.var "use_lt"))
+          (.and (.lt (.var "b") (.lit 32))
+                (.le (.satMul (.var "b") (.lit 2)) (.var "chunk_cap"))))) }
+
+/-- DFlash-2 Split-K BF16 GEMM `K % 64 == 0` alignment guard. -/
+def irMgDf2Bf16UseSplitKV370Fn : FnDecl :=
+  { name := "mg_df2_bf16_use_splitk_v370_ir"
+    doc := "Enables 2-stage `cp.async.cg` `mg_df2_bf16_gemm_splitk` whenever `K % 64 == 0`."
+    params := [("k", .u64)]
+    body := .retBool (.eq (.mod (.var "k") (.lit 64)) (.lit 0)) }
+
+/-- DFlash-2 Split-K factor for BF16 GEMM (`13/4/2/1`), provably bounded by `df_bf16_part` (`346,112` f32). -/
+def irMgDf2Bf16SplitKV370Fn : FnDecl :=
+  { name := "mg_df2_bf16_splitk_v370_ir"
+    doc := "Selects Split-K factor (`13/4/2/1`) for `mg_df2_bf16_gemm_splitk` within `df_bf16_part` capacity."
+    params := [("m", .u64), ("k", .u64), ("b", .u64)]
+    body := .retU64
+      (.ite (.and (.eq (.var "k") (.lit mgHiddenSize)) (.le (.var "m") (.lit mgDf2DynDim1236)))
+        (.ite (.le (.var "b") (.lit mgDf2BlockSize))
+          (.ite (.le (.var "m") (.lit 512)) (.lit 13) (.lit 4))
+          (.ite (.and (.le (.var "b") (.lit 64)) (.le (.var "m") (.lit 512)))
+            (.lit 4)
+            (.ite (.and (.le (.var "b") (.lit 128)) (.le (.var "m") (.lit 512))) (.lit 2) (.lit 1))))
+        (.lit 1)) }
+
+/-- DFlash-2 bidirectional Split-KV splits (`8/4/2/1`), provably bounded by `df_bidir_part` capacity. -/
+def irMgDf2BidirSplitsV370Fn : FnDecl :=
+  { name := "mg_df2_bidir_splits_v370_ir"
+    doc := "Wave-adaptive Split-KV splits (`8/4/2/1`) for `mg_df2_bidir_attn_tc`, keeping `splits * n_slots <= max(n_slots, 8)`."
+    params := [("n_slots", .u64)]
+    body := .retU64
+      (.ite (.le (.var "n_slots") (.lit 1))
+        (.lit 8)
+        (.ite (.le (.var "n_slots") (.lit 2))
+          (.lit 4)
+          (.ite (.le (.var "n_slots") (.lit 4)) (.lit 2) (.lit 1)))) }
+
+/-- DFlash-2 allocated draft rows (`n_slots > 1 -> 64`, else `15`). -/
+def irMgDf2MaxDraftRowsV370Fn : FnDecl :=
+  { name := "mg_df2_max_draft_rows_v370_ir"
+    doc := "Draft selector scratch row capacity (`64` for multi-slot batching, `15` for single-slot)."
+    params := [("n_slots", .u64)]
+    body := .retU64 (.ite (.lt (.lit 1) (.var "n_slots"))
+                      (.lit mgDf2BatchLogitsCapV370)
+                      (.lit mgDf2NDraft1236)) }
+
+/-- DFlash-2 tap gather buffer rows (`n_slots > 1 -> 64`, else `1`). -/
+def irMgDf2TapGatherRowsV370Fn : FnDecl :=
+  { name := "mg_df2_tap_gather_rows_v370_ir"
+    doc := "Tap gather scratch row capacity (`64` for multi-slot batching, `1` for single-slot)."
+    params := [("n_slots", .u64)]
+    body := .retU64 (.ite (.lt (.lit 1) (.var "n_slots"))
+                      (.lit mgDf2BatchLogitsCapV370)
+                      (.lit 1)) }
+
+/-- DFlash-2 bidirectional Split-KV partial scratch rows (`max(n_slots, 8) * 16`). -/
+def irMgDf2BidirAllocRowsV370Fn : FnDecl :=
+  { name := "mg_df2_bidir_alloc_rows_v370_ir"
+    doc := "Bidirectional Split-KV partial buffer rows (`max(n_slots, 8) * DF2_BLOCK`)."
+    params := [("n_slots", .u64)]
+    body := .retU64 (.satMul (.max (.var "n_slots") (.lit mgDf2BidirMinRowsSlotsV370))
+                             (.lit mgDf2BlockSize)) }
+
+/-- DFlash-2 ring context length bounded by `DF2_SWA_RING` (`min(ctx_len, 2112)`). -/
+def irMgDf2CtxRingLenV370Fn : FnDecl :=
+  { name := "mg_df2_ctx_ring_len_v370_ir"
+    doc := "Caps active DFlash-2 context KV length at `DF2_SWA_RING` (`2112`)."
+    params := [("ctx_len", .u64)]
+    body := .retU64 (.min (.var "ctx_len") (.lit mgSwaRingCap)) }
+
+/-- DFlash-2 valid multi-slot count guard (`1 <= n_slots <= max_slots`). -/
+def irMgDf2ValidSlotCountV370Fn : FnDecl :=
+  { name := "mg_df2_valid_slot_count_v370_ir"
+    doc := "Verifies batched DFlash-2 slot count is non-empty and within allocated `max_slots`."
+    params := [("n_slots", .u64), ("max_slots", .u64)]
+    body := .retBool (.and (.le (.lit 1) (.var "n_slots")) (.le (.var "n_slots") (.var "max_slots"))) }
+
+/-- `cuBLASLt` cold-DRAM autotune timed iteration count (`m >= 100000 -> 4`, else `max(nw * 2, 8)`). -/
+def irMgCublasTuneItersV370Fn : FnDecl :=
+  { name := "mg_cublas_tune_iters_v370_ir"
+    doc := "Computes cold-DRAM autotune iteration count (`4` for `lm_head`, else `max(2 * nw, 8)`)."
+    params := [("m", .u64), ("nw", .u64)]
+    body := .retU64
+      (.ite (.le (.lit mgCublasTuneLargeMV370) (.var "m"))
+        (.lit mgCublasTuneLargeMItersV370)
+        (.max (.satMul (.var "nw") (.lit 2)) (.lit mgCublasTuneMinItersV370))) }
+
+/-- Interleaved long-prompt classifier (`prompt_len > 512`). -/
+def irMgIsLongPromptV370Fn : FnDecl :=
+  { name := "mg_is_long_prompt_v370_ir"
+    doc := "Classifies prompts exceeding `MG_LONG_PROMPT_INTERLEAVE_THRESHOLD_SSOT` (`512`) as long."
+    params := [("prompt_len", .u64)]
+    body := .retBool (.lt (.lit mgLongPromptInterleaveThresholdV370) (.var "prompt_len")) }
+
+/-- Interleaved scheduler defer guard: admits at most one long prompt per decode tick without stalling short prompts. -/
+def irMgShouldDeferLongPromptV370Fn : FnDecl :=
+  { name := "mg_should_defer_long_prompt_v370_ir"
+    doc := "Defers a second queued long prompt (`> 512` tok) until after the next decode step so active slots flush TTFT."
+    params := [("admitted_long", .bool), ("next_prompt_len", .u64)]
+    body := .retBool
+      (.and (.var "admitted_long")
+            (.lt (.lit mgLongPromptInterleaveThresholdV370) (.var "next_prompt_len"))) }
+
+/-- Interleaved non-spec header-flush burst (`6` steps if a long prompt just finished while another waits, else `1`). -/
+def irMgInterleaveBurstStepsV370Fn : FnDecl :=
+  { name := "mg_interleave_burst_steps_v370_ir"
+    doc := "Non-spec header-flush decode burst (`6` when a long prompt was just admitted and another awaits, else `1`)."
+    params := [("admitted_long", .bool), ("has_pending", .bool), ("needs_header_flush", .bool)]
+    body := .retU64
+      (.ite (.and (.var "admitted_long") (.and (.var "has_pending") (.var "needs_header_flush")))
+        (.lit mgInterleaveHeaderBurstV370)
+        (.lit 1)) }
+
+def museGlimmerSsotV370Fns : List FnDecl :=
+  [ irMgDf2AdaptiveVerifyKV370Fn
+  , irMgDf2VerifyYBlocksV370Fn
+  , irMgLtPad16V370Fn
+  , irMgUseLtForwardV370Fn
+  , irMgUseLtGemvV370Fn
+  , irMgUseLtSwigluV370Fn
+  , irMgUseB16SplitK2V370Fn
+  , irMgDf2Bf16UseSplitKV370Fn
+  , irMgDf2Bf16SplitKV370Fn
+  , irMgDf2BidirSplitsV370Fn
+  , irMgDf2MaxDraftRowsV370Fn
+  , irMgDf2TapGatherRowsV370Fn
+  , irMgDf2BidirAllocRowsV370Fn
+  , irMgDf2CtxRingLenV370Fn
+  , irMgDf2ValidSlotCountV370Fn
+  , irMgCublasTuneItersV370Fn
+  , irMgIsLongPromptV370Fn
+  , irMgShouldDeferLongPromptV370Fn
+  , irMgInterleaveBurstStepsV370Fn ]
+
+-- ============================================================================
+-- 4. Universal LowRustIR Bounds, Safety & Non-Overflow Proofs
+-- ============================================================================
+
+theorem ir_mg_df2_adaptive_verify_k_bounds_v370 (env : Env)
+    (hLo : 1 ≤ env.u64Val "n_slots")
+    (hHi : env.u64Val "n_slots" ≤ mgMaxSlots1236) :
+    let k := evalU64 env (match irMgDf2AdaptiveVerifyKV370Fn.body with
+      | .retU64 e => e | .retBool _ => .lit 0)
+    4 ≤ k ∧ k ≤ mgDf2BlockSize ∧ k % 4 = 0 ∧
+    env.u64Val "n_slots" * k ≤ mgDf2BatchLogitsCapV370 ∧
+    env.u64Val "n_slots" * (k - 1) ≤ 60 := by
+  simp only [irMgDf2AdaptiveVerifyKV370Fn, evalU64, evalBool,
+    mgMaxSlots1236, mgDf2BlockSize, mgDf2BatchLogitsCapV370, u64MaxNat] at hLo hHi ⊢
+  by_cases h4 : env.u64Val "n_slots" ≤ 4
+  · simp [h4]; omega
+  · by_cases h8 : env.u64Val "n_slots" ≤ 8
+    · simp [h4, h8]; omega
+    · simp [h4, h8]; omega
+
+theorem ir_mg_df2_verify_y_blocks_pos_v370 (env : Env)
+    (hPos : 1 ≤ env.u64Val "n_slots")
+    (hHi : env.u64Val "n_slots" ≤ mgMaxSlots1236) :
+    let y := evalU64 env (match irMgDf2VerifyYBlocksV370Fn.body with
+      | .retU64 e => e | .retBool _ => .lit 0)
+    1 ≤ y ∧ y ≤ 2 * mgMaxSlots1236 := by
+  simp only [irMgDf2VerifyYBlocksV370Fn, evalU64, evalBool,
+    mgMaxSlots1236, satMul64, u64MaxNat] at hPos hHi ⊢
+  by_cases h8 : 8 < env.u64Val "verify_k"
+  · simp [h8, Nat.min_def]
+    have hnot : ¬ (18446744073709551615 ≤ env.u64Val "n_slots" * 2) := by omega
+    simp [hnot]; omega
+  · simp [h8]; omega
+
+theorem ir_mg_lt_pad16_aligned_v370 (env : Env)
+    (hBound : env.u64Val "b" ≤ 1048576) :
+    let p := evalU64 env (match irMgLtPad16V370Fn.body with
+      | .retU64 e => e | .retBool _ => .lit 0)
+    env.u64Val "b" ≤ p ∧ p % 16 = 0 := by
+  simp [irMgLtPad16V370Fn, evalU64, mgLtPadAlignV370, ceilDivTotal, satMul64, u64MaxNat,
+    Nat.min_def]
+  have hnot : ¬ (18446744073709551615 ≤ (env.u64Val "b" + 15) / 16 * 16) := by omega
+  simp [hnot]
+  omega
+
+theorem ir_mg_c1_verify16_preserves_b16_v370 (env : Env)
+    (hNotBatched : env.boolVal "batched_slots" = false)
+    (hB16 : env.u64Val "b" = mgDf2BlockSize) :
+    evalBool env (match irMgUseLtForwardV370Fn.body with
+      | .retBool e => e | .retU64 _ => .lit false) = false := by
+  simp [irMgUseLtForwardV370Fn, evalBool, evalU64, hNotBatched, hB16,
+    mgDf2BlockSize, mgLtPadAlignV370, u64MaxNat]
+
+theorem ir_mg_c1_lm_head_uses_lt_v370 (env : Env)
+    (hB : env.u64Val "b" = mgDf2BlockSize)
+    (hM : env.u64Val "m" = mgVocabSize)
+    (hK : env.u64Val "k" = mgHiddenSize)
+    (hCap : env.u64Val "chunk_cap" = mgMaxBatchRows) :
+    evalBool env (match irMgUseLtGemvV370Fn.body with
+      | .retBool e => e | .retU64 _ => .lit false) = true := by
+  simp [irMgUseLtGemvV370Fn, evalBool, evalU64, hB, hM, hK, hCap,
+    mgDf2BlockSize, mgVocabSize, mgHiddenSize, mgMaxBatchRows,
+    mgLtLmHeadMinBV370, mgLtLmHeadMinMV370, mgLtGemvMinMV370,
+    mgLtPadAlignV370, ceilDivTotal, satMul64, u64MaxNat]
+
+theorem ir_mg_b16_splitk2_disjoint_from_lt_v370 (env : Env)
+    (hOn : evalBool env (match irMgUseB16SplitK2V370Fn.body with
+      | .retBool e => e | .retU64 _ => .lit false) = true) :
+    env.boolVal "use_lt" = false ∧ env.u64Val "b" < 32 := by
+  simp [irMgUseB16SplitK2V370Fn, evalBool, evalU64, u64MaxNat] at hOn
+  exact ⟨hOn.2.1, hOn.2.2.1⟩
+
+theorem ir_mg_df2_bf16_splitk_part_fits_v370 (env : Env) :
+    let sk := evalU64 env (match irMgDf2Bf16SplitKV370Fn.body with
+      | .retU64 e => e | .retBool _ => .lit 0)
+    1 ≤ sk ∧ sk ≤ mgDf2Bf16PartMaxSplitsV370 ∧
+    (sk > 1 → sk * env.u64Val "b" * env.u64Val "m" ≤ mgDf2Bf16PartCapV370) := by
+  simp only [irMgDf2Bf16SplitKV370Fn, evalU64, evalBool,
+    mgHiddenSize, mgDf2DynDim1236, mgDf2BlockSize,
+    mgDf2Bf16PartMaxSplitsV370, mgDf2Bf16PartCapV370, u64MaxNat]
+  by_cases hk : env.u64Val "k" = 6656
+  · by_cases hm : env.u64Val "m" ≤ 1664
+    · by_cases hb16 : env.u64Val "b" ≤ 16
+      · by_cases hm512 : env.u64Val "m" ≤ 512
+        · simp [hk, hm, hb16, hm512]
+          have : 13 * env.u64Val "b" * env.u64Val "m" ≤ 13 * 16 * 512 :=
+            Nat.mul_le_mul (Nat.mul_le_mul_left 13 hb16) hm512
+          omega
+        · simp [hk, hm, hb16, hm512]
+          have : 4 * env.u64Val "b" * env.u64Val "m" ≤ 4 * 16 * 1664 :=
+            Nat.mul_le_mul (Nat.mul_le_mul_left 4 hb16) hm
+          omega
+      · by_cases hm512 : env.u64Val "m" ≤ 512
+        · by_cases hb64 : env.u64Val "b" ≤ 64
+          · simp [hk, hm, hb16, hb64, hm512]
+            have : 4 * env.u64Val "b" * env.u64Val "m" ≤ 4 * 64 * 512 :=
+              Nat.mul_le_mul (Nat.mul_le_mul_left 4 hb64) hm512
+            omega
+          · by_cases hb128 : env.u64Val "b" ≤ 128
+            · simp [hk, hm, hb16, hb64, hb128, hm512]
+              have : 2 * env.u64Val "b" * env.u64Val "m" ≤ 2 * 128 * 512 :=
+                Nat.mul_le_mul (Nat.mul_le_mul_left 2 hb128) hm512
+              omega
+            · simp [hk, hm, hb16, hb64, hb128, hm512]
+        · simp [hk, hm, hb16, hm512]
+    · simp [hk, hm]
+  · simp [hk]
+
+theorem ir_mg_df2_bidir_part_fits_v370 (env : Env)
+    (hLo : 1 ≤ env.u64Val "n_slots")
+    (hHi : env.u64Val "n_slots" ≤ mgMaxSlots1236) :
+    let sp := evalU64 env (match irMgDf2BidirSplitsV370Fn.body with
+      | .retU64 e => e | .retBool _ => .lit 0)
+    1 ≤ sp ∧ sp ≤ mgDf2BidirMinRowsSlotsV370 ∧
+    sp * env.u64Val "n_slots" * mgDf2BlockSize ≤
+      evalU64 env (match irMgDf2BidirAllocRowsV370Fn.body with
+        | .retU64 e => e | .retBool _ => .lit 0) := by
+  simp only [irMgDf2BidirSplitsV370Fn, irMgDf2BidirAllocRowsV370Fn, evalU64, evalBool,
+    mgMaxSlots1236, mgDf2BidirMinRowsSlotsV370, mgDf2BlockSize, satMul64, u64MaxNat] at hLo hHi ⊢
+  by_cases h1 : env.u64Val "n_slots" ≤ 1
+  · simp [h1, Nat.min_def, Nat.max_def]
+    have h8 : env.u64Val "n_slots" ≤ 8 := by omega
+    simp [h8]; omega
+  · by_cases h2 : env.u64Val "n_slots" ≤ 2
+    · simp [h1, h2, Nat.min_def, Nat.max_def]
+      have h8 : env.u64Val "n_slots" ≤ 8 := by omega
+      simp [h8]; omega
+    · by_cases h4 : env.u64Val "n_slots" ≤ 4
+      · simp [h1, h2, h4, Nat.min_def, Nat.max_def]
+        have h8 : env.u64Val "n_slots" ≤ 8 := by omega
+        simp [h8]; omega
+      · by_cases h8 : env.u64Val "n_slots" ≤ 8
+        · simp [h1, h2, h4, h8]; omega
+        · simp [h1, h2, h4, h8, Nat.min_def, Nat.max_def]
+          have hnot : ¬ (18446744073709551615 ≤ env.u64Val "n_slots" * 16) := by omega
+          simp [hnot]
+
+theorem ir_mg_df2_max_draft_rows_covers_v370 (env : Env)
+    (hLo : 1 ≤ env.u64Val "n_slots")
+    (hHi : env.u64Val "n_slots" ≤ mgMaxSlots1236) :
+    let k := evalU64 env (match irMgDf2AdaptiveVerifyKV370Fn.body with
+      | .retU64 e => e | .retBool _ => .lit 0)
+    env.u64Val "n_slots" * (k - 1) ≤
+      evalU64 env (match irMgDf2MaxDraftRowsV370Fn.body with
+        | .retU64 e => e | .retBool _ => .lit 0) := by
+  simp only [irMgDf2AdaptiveVerifyKV370Fn, irMgDf2MaxDraftRowsV370Fn, evalU64, evalBool,
+    mgMaxSlots1236, mgDf2BatchLogitsCapV370, mgDf2NDraft1236, mgDf2BlockSize, u64MaxNat] at hLo hHi ⊢
+  by_cases h1 : 1 < env.u64Val "n_slots"
+  · by_cases h4 : env.u64Val "n_slots" ≤ 4
+    · simp [h1, h4]; omega
+    · by_cases h8 : env.u64Val "n_slots" ≤ 8
+      · simp [h1, h4, h8]; omega
+      · simp [h1, h4, h8]; omega
+  · have hEq : env.u64Val "n_slots" = 1 := by omega
+    simp [hEq]
+
+theorem ir_mg_df2_ctx_ring_len_bounded_v370 (env : Env) :
+    evalU64 env (match irMgDf2CtxRingLenV370Fn.body with
+      | .retU64 e => e | .retBool _ => .lit 0) ≤ mgSwaRingCap := by
+  simp only [irMgDf2CtxRingLenV370Fn, evalU64, mgSwaRingCap, u64MaxNat]
+  exact Nat.min_le_right _ _
+
+theorem ir_mg_cublas_tune_iters_pos_v370 (env : Env) :
+    mgCublasTuneLargeMItersV370 ≤
+    evalU64 env (match irMgCublasTuneItersV370Fn.body with
+      | .retU64 e => e | .retBool _ => .lit 0) := by
+  simp only [irMgCublasTuneItersV370Fn, evalU64, evalBool,
+    mgCublasTuneLargeMV370, mgCublasTuneLargeMItersV370, mgCublasTuneMinItersV370,
+    satMul64, u64MaxNat]
+  by_cases hm : 100000 ≤ env.u64Val "m"
+  · simp [hm]
+  · simp [hm]
+    exact Nat.le_trans (by decide : 4 ≤ 8) (Nat.le_max_right _ _)
+
+theorem ir_mg_interleave_never_defers_short_v370 (env : Env)
+    (hShort : env.u64Val "next_prompt_len" ≤ mgLongPromptInterleaveThresholdV370) :
+    evalBool env (match irMgShouldDeferLongPromptV370Fn.body with
+      | .retBool e => e | .retU64 _ => .lit false) = false := by
+  simp only [irMgShouldDeferLongPromptV370Fn, evalBool, evalU64,
+    mgLongPromptInterleaveThresholdV370, u64MaxNat] at hShort ⊢
+  have hLt : ¬ (512 < env.u64Val "next_prompt_len") := by omega
+  simp [hLt]
+
+theorem ir_mg_interleave_defers_second_long_v370 (env : Env)
+    (hAdm : env.boolVal "admitted_long" = true)
+    (hLong : mgLongPromptInterleaveThresholdV370 < env.u64Val "next_prompt_len") :
+    evalBool env (match irMgShouldDeferLongPromptV370Fn.body with
+      | .retBool e => e | .retU64 _ => .lit false) = true := by
+  simp only [irMgShouldDeferLongPromptV370Fn, evalBool, evalU64, hAdm,
+    mgLongPromptInterleaveThresholdV370, u64MaxNat] at hLong ⊢
+  simp [hLong]
+
+theorem ir_mg_interleave_burst_bounds_v370 (env : Env) :
+    let b := evalU64 env (match irMgInterleaveBurstStepsV370Fn.body with
+      | .retU64 e => e | .retBool _ => .lit 0)
+    1 ≤ b ∧ b ≤ mgInterleaveHeaderBurstV370 := by
+  simp only [irMgInterleaveBurstStepsV370Fn, evalU64, evalBool,
+    mgInterleaveHeaderBurstV370, u64MaxNat]
+  by_cases h : (env.boolVal "admitted_long" && (env.boolVal "has_pending" && env.boolVal "needs_header_flush")) = true
+  · simp [h]
+  · simp [h]
+
+end LeanSonic.Proofs.MuseGlimmerSsotV370

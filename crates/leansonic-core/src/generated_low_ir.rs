@@ -5465,6 +5465,158 @@ pub const fn mg_batch_should_finish_1236_ir(send_ok: bool, hit_stop: bool, emitt
     ((!(send_ok)) || (hit_stop || ((max_new) <= (emitted))))
 }
 
+/// Adaptive multi-slot DFlash-2 block length (`16/8/4`), keeping `C * verify_k <= 64`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_df2_adaptive_verify_k_v370_ir(n_slots: u64) -> u64 {
+    (if ((n_slots) <= (4u64)) { 16u64 } else { (if ((n_slots) <= (8u64)) { 8u64 } else { 4u64 }) })
+}
+
+/// Batched GQA-16 Split-KV `grid.y` blocks (`2 * n_slots` when `verify_k > 8`, else `n_slots`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_df2_verify_y_blocks_v370_ir(n_slots: u64, verify_k: u64) -> u64 {
+    (if ((8u64) < (verify_k)) { (n_slots).saturating_mul(2u64) } else { n_slots })
+}
+
+/// Rounds batch size `b` up to a multiple of 16 for Blackwell `cuBLASLt` NVFP4.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_lt_pad16_v370_ir(b: u64) -> u64 {
+    (({ let _d = 16u64; if _d == 0u64 { 0u64 } else { (b).div_ceil(_d) } })).saturating_mul(16u64)
+}
+
+/// Hybrid Blackwell `cuBLASLt` forward eligibility (preserves 2-term `b16` at `C=1`, enables fused `QKVG`+`GateUp` at `C>=2` and prefill).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_use_lt_forward_v370_ir(batched_slots: bool, batched_block: u64, b: u64, chunk_cap: u64) -> bool {
+    ((if batched_slots { (((1u64) < (batched_block)) && ((32u64) <= (b))) } else { ((64u64) <= (b)) }) && (((({ let _d = 16u64; if _d == 0u64 { 0u64 } else { (b).div_ceil(_d) } })).saturating_mul(16u64)) <= (chunk_cap)))
+}
+
+/// Selects `cuBLASLt` NVFP4 for `lm_head` (`B>=15`) and `M>1024` GEMMs (`B>=32`), skipping tiny `M<=1024` K/V stalls.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_use_lt_gemv_v370_ir(b: u64, m: u64, k: u64, chunk_cap: u64) -> bool {
+    ((((((15u64) <= (b)) && ((65536u64) <= (m))) || (((32u64) <= (b)) && ((1024u64) < (m)))) && (((({ let _d = 16u64; if _d == 0u64 { 0u64 } else { (b).div_ceil(_d) } })).saturating_mul(16u64)) <= (chunk_cap))) && (((match (k).checked_rem(64u64) { Some(v) => v, None => 0u64 })) == (0u64)))
+}
+
+/// Selects BF16 `cuBLASLt` SwiGLU for `B>=32` while preserving `1,132 GB/s` `swiglu_b16` at `B=16`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_use_lt_swiglu_v370_ir(b: u64, m: u64, k: u64, chunk_cap: u64) -> bool {
+    ((((32u64) <= (b)) && ((m) == (19968u64))) && ((((({ let _d = 16u64; if _d == 0u64 { 0u64 } else { (b).div_ceil(_d) } })).saturating_mul(16u64)) <= (chunk_cap)) && (((match (k).checked_rem(64u64) { Some(v) => v, None => 0u64 })) == (0u64))))
+}
+
+/// Guards `mg_nvfp4_w4a4_gemm_b16_splitk` (`split_k=2`) against `use_lt` collisions and `branch_buf` overflow.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_use_b16_splitk2_v370_ir(use_fused: bool, use_lt: bool, b: u64, chunk_cap: u64) -> bool {
+    (use_fused && ((!(use_lt)) && (((b) < (32u64)) && (((b).saturating_mul(2u64)) <= (chunk_cap)))))
+}
+
+/// Enables 2-stage `cp.async.cg` `mg_df2_bf16_gemm_splitk` whenever `K % 64 == 0`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_df2_bf16_use_splitk_v370_ir(k: u64) -> bool {
+    (((match (k).checked_rem(64u64) { Some(v) => v, None => 0u64 })) == (0u64))
+}
+
+/// Selects Split-K factor (`13/4/2/1`) for `mg_df2_bf16_gemm_splitk` within `df_bf16_part` capacity.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_df2_bf16_splitk_v370_ir(m: u64, k: u64, b: u64) -> u64 {
+    (if (((k) == (6656u64)) && ((m) <= (1664u64))) { (if ((b) <= (16u64)) { (if ((m) <= (512u64)) { 13u64 } else { 4u64 }) } else { (if (((b) <= (64u64)) && ((m) <= (512u64))) { 4u64 } else { (if (((b) <= (128u64)) && ((m) <= (512u64))) { 2u64 } else { 1u64 }) }) }) } else { 1u64 })
+}
+
+/// Wave-adaptive Split-KV splits (`8/4/2/1`) for `mg_df2_bidir_attn_tc`, keeping `splits * n_slots <= max(n_slots, 8)`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_df2_bidir_splits_v370_ir(n_slots: u64) -> u64 {
+    (if ((n_slots) <= (1u64)) { 8u64 } else { (if ((n_slots) <= (2u64)) { 4u64 } else { (if ((n_slots) <= (4u64)) { 2u64 } else { 1u64 }) }) })
+}
+
+/// Draft selector scratch row capacity (`64` for multi-slot batching, `15` for single-slot).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_df2_max_draft_rows_v370_ir(n_slots: u64) -> u64 {
+    (if ((1u64) < (n_slots)) { 64u64 } else { 15u64 })
+}
+
+/// Tap gather scratch row capacity (`64` for multi-slot batching, `1` for single-slot).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_df2_tap_gather_rows_v370_ir(n_slots: u64) -> u64 {
+    (if ((1u64) < (n_slots)) { 64u64 } else { 1u64 })
+}
+
+/// Bidirectional Split-KV partial buffer rows (`max(n_slots, 8) * DF2_BLOCK`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_df2_bidir_alloc_rows_v370_ir(n_slots: u64) -> u64 {
+    (({ let _a = n_slots; let _b = 8u64; if _a >= _b { _a } else { _b } })).saturating_mul(16u64)
+}
+
+/// Caps active DFlash-2 context KV length at `DF2_SWA_RING` (`2112`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_df2_ctx_ring_len_v370_ir(ctx_len: u64) -> u64 {
+    ({ let _a = ctx_len; let _b = 2112u64; if _a <= _b { _a } else { _b } })
+}
+
+/// Verifies batched DFlash-2 slot count is non-empty and within allocated `max_slots`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_df2_valid_slot_count_v370_ir(n_slots: u64, max_slots: u64) -> bool {
+    (((1u64) <= (n_slots)) && ((n_slots) <= (max_slots)))
+}
+
+/// Computes cold-DRAM autotune iteration count (`4` for `lm_head`, else `max(2 * nw, 8)`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_cublas_tune_iters_v370_ir(m: u64, nw: u64) -> u64 {
+    (if ((100000u64) <= (m)) { 4u64 } else { ({ let _a = (nw).saturating_mul(2u64); let _b = 8u64; if _a >= _b { _a } else { _b } }) })
+}
+
+/// Classifies prompts exceeding `MG_LONG_PROMPT_INTERLEAVE_THRESHOLD_SSOT` (`512`) as long.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_is_long_prompt_v370_ir(prompt_len: u64) -> bool {
+    ((512u64) < (prompt_len))
+}
+
+/// Defers a second queued long prompt (`> 512` tok) until after the next decode step so active slots flush TTFT.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_should_defer_long_prompt_v370_ir(admitted_long: bool, next_prompt_len: u64) -> bool {
+    (admitted_long && ((512u64) < (next_prompt_len)))
+}
+
+/// Non-spec header-flush decode burst (`6` when a long prompt was just admitted and another awaits, else `1`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_interleave_burst_steps_v370_ir(admitted_long: bool, has_pending: bool, needs_header_flush: bool) -> u64 {
+    (if (admitted_long && (has_pending && needs_header_flush)) { 6u64 } else { 1u64 })
+}
+
 /// Caps speculative draft width k by rem_new - 1 and (when thinking with budget) rem_budget - 1 (#1210).
 #[inline]
 #[rustfmt::skip]
