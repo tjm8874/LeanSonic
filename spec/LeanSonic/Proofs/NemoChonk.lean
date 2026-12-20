@@ -203,11 +203,11 @@ theorem nc_kv_8kib_per_tok_1270 :
 
 /-- Latent MoE expert dimensions (`768`, `4096`) are exact multiples of Blackwell `m16n8k64` and `MXFP4` 32-group (`#1270`). -/
 theorem nc_mxfp4_expert_dims_aligned_1270 :
-    ncExpertLatentDim % ncMmaKTile = 0 ∧
-    ncExpertHiddenDim % ncMmaKTile = 0 ∧
-    ncExpertLatentDim % ncMxfp4BlockSize = 0 ∧
-    ncExpertHiddenDim % ncMxfp4BlockSize = 0 ∧
-    ncDim % ncMmaKTile = 0 := by
+    ncExpertLatentDim = 12 * ncMmaKTile ∧
+    ncExpertHiddenDim = 64 * ncMmaKTile ∧
+    ncExpertLatentDim = 24 * ncMxfp4BlockSize ∧
+    ncExpertHiddenDim = 128 * ncMxfp4BlockSize ∧
+    ncDim = 48 * ncMmaKTile := by
   unfold ncExpertLatentDim ncExpertHiddenDim ncMmaKTile ncMxfp4BlockSize ncDim
   decide
 
