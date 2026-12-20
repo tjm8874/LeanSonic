@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "leansonic-cli"
-version = "3.8.0"
+version = "3.8.1"
 dependencies = [
  "leansonic-core",
  "leansonic-tuner",
@@ -12,18 +12,18 @@ dependencies = [
 
 [[package]]
 name = "leansonic-core"
-version = "3.8.0"
+version = "3.8.1"
 
 [[package]]
 name = "leansonic-lean-ffi"
-version = "3.8.0"
+version = "3.8.1"
 dependencies = [
  "leansonic-core",
 ]
 
 [[package]]
 name = "leansonic-tuner"
-version = "3.8.0"
+version = "3.8.1"
 dependencies = [
  "leansonic-core",
 ]
