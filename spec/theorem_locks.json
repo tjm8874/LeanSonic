@@ -507,6 +507,21 @@
       "closure_sha256": "9aab4f131a174f3544faccdebb88d07452d179af1ceed184406bf372643bd566"
     },
     {
+      "theorem": "LeanSonic.Proofs.NemoChonk.nc_gdp_state_exact_24mib_1270",
+      "statement_sha256": "54e2cd21bdc202104d08eed3e3d82f3b1aba3c1234b4660598b1da84dc6d31ed",
+      "closure_sha256": "054cc179c4bf8e12cc5b2d28c98db4299bd932f5e4197aa71857a71871b43fd6"
+    },
+    {
+      "theorem": "LeanSonic.Proofs.NemoChonk.nc_hybrid_block_counts_1270",
+      "statement_sha256": "0ebd75038621e14fda5d5db4cf08be303595471b1f3960dad398e4653c93d69f",
+      "closure_sha256": "ba1690f37088478947c7a009c8502781e5e2fb3b97381f3ff25c933f751634df"
+    },
+    {
+      "theorem": "LeanSonic.Proofs.NemoChonk.nc_mxfp4_to_nvfp4_exact_identity_1270",
+      "statement_sha256": "2cd3ae28edfa20361eea1b70346c10c34adafb1c977ae49395966558bc1e57a9",
+      "closure_sha256": "d64a4cffbfcab86dd119726129fe1b6baa5f353304753eebd83d7115130fa0eb"
+    },
+    {
       "theorem": "LeanSonic.Proofs.Qwen38DenseQ8.launch_resources_valid",
       "statement_sha256": "7ff42c0b263c7a163e6c463a41fcd7c6d89aeb1c4d343154fe1ef62e565fd653",
       "closure_sha256": "f6a85162e1ced45dbeb00d7ec5b51409543e4d36d20ed550fe068e4eb368fa23"

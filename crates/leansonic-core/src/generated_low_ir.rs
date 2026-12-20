@@ -5761,6 +5761,14 @@ pub const fn mg_df2_splitkv_align4_1272_ir(used_splits: u64, base_splits: u64) -
     ({ let _a = (({ let _d = 4u64; if _d == 0u64 { 0u64 } else { (({ let _a = used_splits; let _b = 1u64; if _a >= _b { _a } else { _b } })).div_ceil(_d) } })).saturating_mul(4u64); let _b = ({ let _a = base_splits; let _b = 1u64; if _a >= _b { _a } else { _b } }); if _a <= _b { _a } else { _b } })
 }
 
+/// SSOT #1270: exact algebraic MXFP4 UE8M0 -> NVFP4 UE4M3 scale converter (`scale2 = 2^(e_max - 135)`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_mxfp4_exp_to_e4m3_1270_ir(e: u64, e_max: u64) -> u64 {
+    (if ((e) <= (e_max)) { ({ let delta: u64 = (e_max).saturating_sub(e); (if ((delta) <= (14u64)) { (((15u64).saturating_sub(delta)) << 3u32) } else { (if ((delta) == (15u64)) { 4u64 } else { (if ((delta) == (16u64)) { 2u64 } else { (if ((delta) == (17u64)) { 1u64 } else { 0u64 }) }) }) }) }) } else { 120u64 })
+}
+
 /// SSOT #1259: Qwen3.8 looped adapter effective step count (48 for T<=1, 64 for T>=2).
 #[inline]
 #[rustfmt::skip]

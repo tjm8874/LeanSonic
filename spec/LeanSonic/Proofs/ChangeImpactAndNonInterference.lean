@@ -963,6 +963,17 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
         , { file := "spec/LeanSonic/Proofs/MuseGlimmer.lean", declName := "LeanSonic.Proofs.MuseGlimmer.mg_nvfp4_dims_aligned" } ]
     , minTestCmd    := "cargo test -p leansonic-core muse_glimmer"
     , minBenchCmd   := "./target/release/leansonic verify-parity" }
+  , { prefixPattern := "nc_"
+    , component     := .commonHeaders
+    , stage         := "NemoChonk::Target (95B-A7B Algebraic MXFP4->NVFP4 Latent MoE, GDP r=3, DSA MQA & Wide Residual)"
+    , cudaUnit      := "kernels/nemochonk_sm120.cu"
+    , rustCallers   := "crates/leansonic-core/src/nemochonk_gpu/mod.rs"
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Proofs/NemoChonk.lean", declName := "LeanSonic.Proofs.NemoChonk.nc_mxfp4_to_nvfp4_exact_identity_1270" }
+        , { file := "spec/LeanSonic/Proofs/NemoChonk.lean", declName := "LeanSonic.Proofs.NemoChonk.nc_hybrid_block_counts_1270" }
+        , { file := "spec/LeanSonic/Proofs/NemoChonk.lean", declName := "LeanSonic.Proofs.NemoChonk.nc_gdp_state_exact_24mib_1270" } ]
+    , minTestCmd    := "cargo test -p leansonic-core nemochonk"
+    , minBenchCmd   := "./target/release/leansonic verify-parity" }
   ]
 
 /-- Theorem 4A (`Issue #505` Pillar 2): Every registered kernel family maps to at least one

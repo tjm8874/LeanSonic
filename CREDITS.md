@@ -1680,3 +1680,14 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   `mg_nvfp4_w4a4_df2_kv5l_b16_f32` (10-matrix batched 5-layer K/V projections), 3D
   `mg_df2_ctx_kv_commit_5l` (`grid=(8, B, 5)`), and Lean 4 SSOT capacity/CTA proofs
   (`MuseGlimmerSsotV370.lean`) were authored completely from scratch; zero external code was copied.
+- **Mistral 5 / `NemoChonk-Nano-95B-A7B-Preview` clean-room Blackwell architecture (`#1270`):**
+  Clean-room mathematical specification references from *llama.cpp* (`ggml-org/llama.cpp#35028`,
+  MIT License — hybrid 72-sublayer `M`/`*`/`-`/`E` mapping, Wide Residual `3`-stream equations,
+  GDP `r=3` Householder update reordering, and Tekken v15 chat template) and *vLLM*
+  (`vllm-project/vllm#75326`, Apache-2.0 License — Clamped Squared-ReLU `scale=16`, Shortcut Latent
+  MoE `NORMALIZED_SIGMOID` score-space bias routing, Lightning Indexer `top_k=2048`). LeanSonic's
+  Lean 4 algebraic `MXFP4 (UE8M0) -> NVFP4 (UE4M3 + scale2)` proofs (`NemoChonk.lean`), half-rate
+  NVFP4 SM120 MoE kernels (`kernels/nemochonk_sm120.cu`), zero-dependency Tekken v15 tokenizer,
+  `cuBLASLt` BF16 batched prefill, register-resident chunked GDP, Split-KV `uint4` MQA, and
+  full-step CUDA Graph decode engine (`crates/leansonic-core/src/nemochonk_gpu/`) were authored
+  completely from scratch; zero external code was copied.
