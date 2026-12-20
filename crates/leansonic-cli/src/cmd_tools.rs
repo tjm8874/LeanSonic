@@ -842,6 +842,40 @@ mod prompt_text_tests {
             );
             assert_eq!(qe.reasoning_bytes, b"maybe ");
         }
+
+        // Issue #1276 (`Strata#10440`): normal BPE tokens spelling `</think>` in reasoning prose
+        // must NEVER prematurely close thinking; only explicit `QWEN_TOK_THINK_CLOSE` closes it.
+        let literal_vocab = |id: u32| -> &'static [u8] {
+            match id {
+                10 => b"Tags <think> et ",
+                11 => b"</",
+                12 => b"think",
+                13 => b">, more.",
+                14 => b"OK",
+                _ => b"",
+            }
+        };
+        let mut ql = QwenChannelDecoder::new(true);
+        for tok in [10u32, 11, 12, 13] {
+            assert_eq!(
+                ql.push_token_with(tok, false, literal_vocab),
+                ActiveChannel::Thinking
+            );
+        }
+        assert!(ql.text_bytes.is_empty());
+        assert_eq!(
+            ql.push_token_with(QWEN_TOK_THINK_CLOSE, true, literal_vocab),
+            ActiveChannel::None
+        );
+        assert_eq!(
+            ql.push_token_with(14, false, literal_vocab),
+            ActiveChannel::VisibleText
+        );
+        ql.push_token_with(QWEN_TOK_IM_END, true, literal_vocab);
+        ql.finish(true);
+        assert_eq!(ql.reasoning_bytes, b"Tags <think> et </think>, more.");
+        assert_eq!(ql.text_bytes, b"OK");
+        assert!(ql.answer_complete);
     }
 
     #[test]

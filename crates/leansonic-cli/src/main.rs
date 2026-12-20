@@ -342,7 +342,12 @@ struct QwenChannelDecoder {
 impl QwenChannelDecoder {
     fn new(starts_in_thinking: bool) -> Self {
         Self {
-            parser: leansonic_core::serving::ThinkTagStreamParser::new(starts_in_thinking),
+            // Issue #1276 (`Strata#10440`): Qwen4 / Qwen3.8 use special token ID
+            // `QWEN_TOK_THINK_CLOSE` (248069) as the authoritative channel boundary so
+            // literal BPE `</think>` inside reasoning prose never leaks into visible content.
+            parser: leansonic_core::serving::ThinkTagStreamParser::new_token_id_authoritative(
+                starts_in_thinking,
+            ),
             answer_complete: false,
             text_bytes: Vec::new(),
             reasoning_bytes: Vec::new(),

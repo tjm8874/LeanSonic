@@ -18,11 +18,13 @@ use crate::generated_low_ir::{
     script_guard_within_unlock_window_1129_ir, script_is_bmp_han_1129_ir,
     script_is_ext_han_1129_ir, script_is_foreign_blocked_ja_1129_ir,
     script_is_joyo_ext_han_1129_ir, think_close_is_quoted_literal_1129_ir,
-    think_close_needs_lookahead_1129_ir, think_finish_closes_tag_1129_ir,
-    think_has_full_close_len_1129_ir, think_has_pending_bytes_1129_ir,
-    think_has_trailing_visible_1129_ir, think_is_quote_delim_1129_ir,
+    think_close_needs_lookahead_1129_ir, think_fence_toggle_1276_ir,
+    think_finish_closes_tag_1129_ir, think_has_full_close_len_1129_ir,
+    think_has_pending_bytes_1129_ir, think_has_trailing_visible_1129_ir,
+    think_inline_code_toggle_1276_ir, think_is_quote_delim_1129_ir,
     think_prefix_keep_bound_1129_ir, think_quote_parity_next_1129_ir,
     think_route_to_reasoning_1129_ir, think_single_quote_opens_1129_ir,
+    think_text_close_allowed_1276_ir,
 };
 use crate::generated_spec::{
     GLUE_STAGE_COUNT_SSOT, SCRIPT_GUARD_UNLOCK_WINDOW_TOKENS_SSOT, SCRIPT_KIND_COUNT_SSOT,
@@ -218,21 +220,120 @@ pub struct ThinkPushOutcome {
 #[derive(Debug, Clone)]
 pub struct ThinkTagStreamParser {
     in_thinking: bool,
+    token_id_authoritative: bool,
     pending: Vec<u8>,
     last_reasoning_byte: Option<u8>,
     backtick_open: bool,
     dquote_open: bool,
+    in_fenced_code: bool,
+    fence_char: u8,
+    in_inline_code: bool,
+    fence_run_char: u8,
+    fence_run_len: u8,
 }
 
 impl ThinkTagStreamParser {
     pub fn new(starts_in_thinking: bool) -> Self {
         Self {
             in_thinking: starts_in_thinking,
+            token_id_authoritative: false,
             pending: Vec::new(),
             last_reasoning_byte: None,
             backtick_open: false,
             dquote_open: false,
+            in_fenced_code: false,
+            fence_char: 0,
+            in_inline_code: false,
+            fence_run_char: 0,
+            fence_run_len: 0,
         }
+    }
+
+    /// Creates a parser in Token-ID authoritative mode (`#1276`, `Strata#10440`):
+    /// normal BPE token bytes never close thinking via text-scanned `</think>`;
+    /// only explicit `push_think_close_token` closes the thinking channel.
+    pub fn new_token_id_authoritative(starts_in_thinking: bool) -> Self {
+        let mut p = Self::new(starts_in_thinking);
+        p.token_id_authoritative = true;
+        p
+    }
+
+    pub fn set_token_id_authoritative(&mut self, authoritative: bool) {
+        self.token_id_authoritative = authoritative;
+    }
+
+    #[inline]
+    fn commit_fence_run(
+        in_fenced: &mut bool,
+        fence_char: &mut u8,
+        in_inline: &mut bool,
+        run_char: &mut u8,
+        run_len: &mut u8,
+    ) {
+        if *run_len == 0 {
+            return;
+        }
+        let rch = *run_char as u64;
+        let rlen = *run_len as u64;
+        let was_fenced = *in_fenced;
+        let next_fenced = think_fence_toggle_1276_ir(was_fenced, *fence_char as u64, rch, rlen);
+        if !was_fenced && next_fenced {
+            *fence_char = *run_char;
+        } else if was_fenced && !next_fenced {
+            *fence_char = 0;
+        }
+        *in_fenced = next_fenced;
+        *in_inline = think_inline_code_toggle_1276_ir(*in_inline, *in_fenced, rch, rlen);
+        *run_char = 0;
+        *run_len = 0;
+    }
+
+    fn advance_code_state_slice(
+        bytes: &[u8],
+        in_fenced: &mut bool,
+        fence_char: &mut u8,
+        in_inline: &mut bool,
+        run_char: &mut u8,
+        run_len: &mut u8,
+    ) {
+        for &b in bytes {
+            if b == b'`' || b == b'~' {
+                if *run_len > 0 && *run_char == b {
+                    *run_len = (*run_len + 1).min(4);
+                } else {
+                    Self::commit_fence_run(in_fenced, fence_char, in_inline, run_char, run_len);
+                    *run_char = b;
+                    *run_len = 1;
+                }
+            } else {
+                Self::commit_fence_run(in_fenced, fence_char, in_inline, run_char, run_len);
+            }
+        }
+    }
+
+    fn code_state_before_close_tag(&self, prefix: &[u8]) -> (bool, bool) {
+        let mut in_fenced = self.in_fenced_code;
+        let mut fence_char = self.fence_char;
+        let mut in_inline = self.in_inline_code;
+        let mut run_char = self.fence_run_char;
+        let mut run_len = self.fence_run_len;
+        Self::advance_code_state_slice(
+            prefix,
+            &mut in_fenced,
+            &mut fence_char,
+            &mut in_inline,
+            &mut run_char,
+            &mut run_len,
+        );
+        // The next byte is `<` of `</think>` (never a fence delimiter), so commit any pending run.
+        Self::commit_fence_run(
+            &mut in_fenced,
+            &mut fence_char,
+            &mut in_inline,
+            &mut run_char,
+            &mut run_len,
+        );
+        (in_fenced, in_inline)
     }
 
     fn update_quote_parity_prefix(&mut self, len: usize) {
@@ -240,6 +341,14 @@ impl ThinkTagStreamParser {
             self.backtick_open = think_quote_parity_next_1129_ir(self.backtick_open, b == b'`');
             self.dquote_open = think_quote_parity_next_1129_ir(self.dquote_open, b == b'"');
         }
+        Self::advance_code_state_slice(
+            &self.pending[..len],
+            &mut self.in_fenced_code,
+            &mut self.fence_char,
+            &mut self.in_inline_code,
+            &mut self.fence_run_char,
+            &mut self.fence_run_len,
+        );
     }
 
     fn is_inside_open_quote_at(&self, prefix: &[u8], q: u8) -> bool {
@@ -318,15 +427,44 @@ impl ThinkTagStreamParser {
             };
         }
 
+        // Issue #1276 (`Strata#10440`): in Token-ID authoritative mode, normal BPE token bytes
+        // never close thinking via text scan — only `push_think_close_token` closes thinking.
+        if !think_text_close_allowed_1276_ir(self.token_id_authoritative, false, false) {
+            if let Some(&last) = bytes.last() {
+                self.last_reasoning_byte = Some(last);
+            }
+            reasoning_out.extend_from_slice(bytes);
+            return ThinkPushOutcome {
+                emitted_reasoning: reasoning_out.len() - r0,
+                emitted_visible: 0,
+                closed_thinking: false,
+            };
+        }
+
         self.pending.extend_from_slice(bytes);
         loop {
             if let Some(pos) = find_think_close_ascii_ci(&self.pending) {
+                let after = pos + THINK_CLOSE_TAG.len();
+                let (in_fenced_at_pos, in_inline_at_pos) =
+                    self.code_state_before_close_tag(&self.pending[..pos]);
+                if !think_text_close_allowed_1276_ir(
+                    self.token_id_authoritative,
+                    in_fenced_at_pos,
+                    in_inline_at_pos,
+                ) {
+                    // Issue #1276: `</think>` inside fenced code block or non-adjacent open
+                    // inline backtick span is literal reasoning text, never a channel closer.
+                    self.last_reasoning_byte = Some(self.pending[after - 1]);
+                    self.update_quote_parity_prefix(after);
+                    reasoning_out.extend_from_slice(&self.pending[..after]);
+                    self.pending.drain(..after);
+                    continue;
+                }
                 let prev_byte = if think_has_pending_bytes_1129_ir(pos as u64) {
                     Some(self.pending[pos - 1])
                 } else {
                     self.last_reasoning_byte
                 };
-                let after = pos + THINK_CLOSE_TAG.len();
                 if let Some(q) = prev_byte.filter(|&b| is_quote_delim(b)) {
                     // Issue #714 (`Strata#9256` symmetric backtick audit): only treat `q</think>q`
                     // as a quoted literal if `q` BEFORE `</think>` actually OPENED a quote/backtick
@@ -1237,6 +1375,58 @@ mod tests {
         assert!(!parser.in_thinking());
         assert_eq!(r, b"thinking");
         assert_eq!(v, b"```python\nx=1\n```");
+    }
+
+    #[test]
+    fn red_green_1276_fenced_and_multiword_inline_code_think_close_never_leaks() {
+        // 1. Multi-word inline code span (`<think> and </think>`) must NOT close thinking early.
+        let inline_input = "Discuss `<think> and </think>` carefully.\n</think>\nOK";
+        for step in [inline_input.len(), 3, 1] {
+            let chunks: Vec<&str> = (0..inline_input.len())
+                .step_by(step)
+                .map(|i| &inline_input[i..(i + step).min(inline_input.len())])
+                .collect();
+            let (r, v, still) = run_think_chunks(&chunks);
+            assert!(!still, "step={step}");
+            assert_eq!(
+                r, "Discuss `<think> and </think>` carefully.\n",
+                "step={step}"
+            );
+            assert_eq!(v, "\nOK", "step={step}");
+        }
+
+        // 2. Fenced code block (```xml\n</think>\n``` and ~~~xml\n</think>\n~~~) must NOT close early.
+        for fence in ["```", "~~~"] {
+            let fenced_input = format!("Example:\n{fence}xml\n</think>\n{fence}\n</think>\nFINAL");
+            for step in [fenced_input.len(), 2, 1] {
+                let chunks: Vec<&str> = (0..fenced_input.len())
+                    .step_by(step)
+                    .map(|i| &fenced_input[i..(i + step).min(fenced_input.len())])
+                    .collect();
+                let (r, v, still) = run_think_chunks(&chunks);
+                assert!(!still, "fence={fence} step={step}");
+                assert_eq!(
+                    r,
+                    format!("Example:\n{fence}xml\n</think>\n{fence}\n"),
+                    "fence={fence} step={step}"
+                );
+                assert_eq!(v, "\nFINAL", "fence={fence} step={step}");
+            }
+        }
+
+        // 3. Token-ID authoritative mode ignores prose `Tags <think> et </think>, more.` completely.
+        let mut p = ThinkTagStreamParser::new_token_id_authoritative(true);
+        let mut r = Vec::new();
+        let mut v = Vec::new();
+        p.push_bytes(b"Tags <think> et </think>, more.", &mut r, &mut v);
+        assert!(p.in_thinking());
+        assert!(v.is_empty());
+        p.push_think_close_token(&mut r);
+        p.push_bytes(b"OK", &mut r, &mut v);
+        p.finish(&mut r, &mut v);
+        assert!(!p.in_thinking());
+        assert_eq!(r, b"Tags <think> et </think>, more.");
+        assert_eq!(v, b"OK");
     }
 
     // --- Issue #585 Part 2: Opt-In `--script-filter` (`ScriptGuard`) Tests ---

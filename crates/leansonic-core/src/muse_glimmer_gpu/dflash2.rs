@@ -559,6 +559,16 @@ impl MuseGlimmerDflash2Gpu {
         }
     }
 
+    /// Rewinds a slot's logical DFlash-2 context cursor by `n_drop` tokens (`#1275` mid-block budget cut).
+    pub fn rollback_slot(&mut self, slot: usize, n_drop: usize) {
+        if mg_slot_in_bounds_1236_ir(slot as u64, self.slot_ctx_len.len() as u64) {
+            self.slot_ctx_len[slot] = self.slot_ctx_len[slot].saturating_sub(n_drop);
+        }
+        if slot == 0 {
+            self.ctx_len = self.slot_ctx_len[0];
+        }
+    }
+
     /// Pure SSOT helper (`#1235`/`#1236`, `mg_df2_prefill_skip_preserves_last_write`): returns
     /// `S = floor(max(prompt_len - DF2_SWA_RING, 0) / chunk_cap) * chunk_cap`.
     pub fn prefill_skip_end(prompt_len: usize, chunk_cap: usize) -> usize {
