@@ -8,3 +8,4 @@ import LeanSonic.Proofs.SpecVerify.CoreAndTree
 import LeanSonic.Proofs.SpecVerify.SuffixAndShortlist
 import LeanSonic.Proofs.SpecVerify.SamplingAndCurveK
 import LeanSonic.Proofs.SpecVerify.CriticalDomainComplete1114
+import LeanSonic.Proofs.SpecVerify.PatternExtrap1297

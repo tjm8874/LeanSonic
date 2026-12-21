@@ -85,6 +85,11 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     candidate selection, short-prompt folding admission, and `R >= 64` `BM=64` `BK=128` 2-stage
     `mxf4nvf4` MoE verify (`cc674b300` / `67bf76a6f`, `MIT License` — Issue `#651`): clean-room
     architectural inspiration; zero external code copied.
+  - Repeat / Periodic-Cycle / Constant-Step greedy pattern extrapolation lookup with wide `B <= 32`
+    speculative verification (`PR #3741`, `MIT License` — Issue `#1297`): clean-room conceptual
+    inspiration for deterministic zero-weight repeat, periodic-cycle, constant-step, and
+    periodic-step extrapolation integrated with Lean 4 vocab-closure & non-greedy bypass proofs;
+    zero external code copied.
   - Async GDN commit lifecycle drain audit before slot reset/reclamation/drop (`b8a79054` /
     `ae9154ac` / `65118798`, `MIT License` — Issue `#664`): clean-room self-audit adding explicit
     `sync_pending_gdn_commit` barriers in `Qwen4GpuEngine::drop`, `init_slots`, `reset_slot`, and

@@ -278,6 +278,69 @@ impl SuffixDrafter {
     pub fn propose_after(&self, extra: &[u32], max_len: usize) -> Option<SuffixProposal> {
         self.propose_with_anchor(extra, max_len).map(|(p, _)| p)
     }
+
+    /// Clean-room Repeat / Periodic-Cycle / Constant-Step / Periodic-Step greedy pattern
+    /// extrapolation (`#1297`), delegated to `crate::pattern_extrap::extrapolate_pattern_tokens`.
+    pub fn propose_pattern_extrap(
+        &self,
+        extra: &[u32],
+        max_len: usize,
+        vocab_size: usize,
+        is_greedy: bool,
+        has_grammar_conflict: bool,
+        rem_ctx: usize,
+    ) -> Option<SuffixProposal> {
+        if !crate::pattern_extrap::pattern_extrap_env_enabled() {
+            return None;
+        }
+        crate::pattern_extrap::extrapolate_pattern_tokens(
+            &self.history,
+            extra,
+            max_len,
+            vocab_size,
+            is_greedy,
+            has_grammar_conflict,
+            rem_ctx,
+        )
+        .map(|p| SuffixProposal {
+            tokens: p.tokens,
+            match_len: suffix_clamp_match_len_1259_ir(p.match_len as u64) as usize,
+        })
+    }
+
+    /// Tries exact history n-gram [`Self::propose_with_anchor`] first, falling back to
+    /// [`Self::propose_pattern_extrap`] (`#1297`) when no exact n-gram matches or when pattern
+    /// extrapolation yields a strictly longer continuation (`>= 4` vs `< 4`).
+    pub fn propose_with_anchor_or_pattern(
+        &self,
+        extra: &[u32],
+        max_len: usize,
+        vocab_size: usize,
+        is_greedy: bool,
+        has_grammar_conflict: bool,
+        rem_ctx: usize,
+    ) -> Option<(SuffixProposal, Option<usize>)> {
+        let exact = self.propose_with_anchor(extra, max_len);
+        if let Some((ref p, anchor)) = exact {
+            if p.tokens.len() >= 4 {
+                return Some((p.clone(), Some(anchor)));
+            }
+        }
+        if let Some(pat) = self.propose_pattern_extrap(
+            extra,
+            max_len,
+            vocab_size,
+            is_greedy,
+            has_grammar_conflict,
+            rem_ctx,
+        ) {
+            let exact_len = exact.as_ref().map_or(0, |(p, _)| p.tokens.len());
+            if pat.tokens.len() > exact_len {
+                return Some((pat, None));
+            }
+        }
+        exact.map(|(p, a)| (p, Some(a)))
+    }
 }
 
 /// Suffix confidence tiers by match length: `3..=4`, `5..=7`, `8..=15`, `16+`.

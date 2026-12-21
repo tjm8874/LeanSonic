@@ -6769,6 +6769,46 @@ pub const fn engram_ssd_dispatch_mode_1296_ir(req_iouring: bool, unique_misses: 
     (if (((unique_misses) < (threshold)) || ((workers) <= (1u64))) { 0u64 } else { (if ((req_iouring && all_odirect) && uring_enabled) { 2u64 } else { 1u64 }) })
 }
 
+/// SSOT #1297: fail-closed greedy/grammar/ctx guard for pattern extrapolation (`!is_greedy => false`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn pattern_extrap_enabled_1297_ir(is_greedy: bool, has_grammar_conflict: bool, rem_ctx: u64) -> bool {
+    ((is_greedy && (!(has_grammar_conflict))) && ((2u64) <= (rem_ctx)))
+}
+
+/// SSOT #1297: overflow/underflow/vocab-safe constant-step validity check.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn pattern_next_step_valid_1297_ir(prev_tok: u64, delta_abs: u64, is_neg: bool, vocab_size: u64) -> bool {
+    ((((1u64) <= (delta_abs)) && ((delta_abs) <= (16u64))) && ((is_neg && (((delta_abs) <= (prev_tok)) && (((prev_tok).saturating_sub(delta_abs)) < (vocab_size)))) || ((!(is_neg)) && (((prev_tok) < (vocab_size)) && (((prev_tok).saturating_add(delta_abs)) < (vocab_size))))))
+}
+
+/// SSOT #1297: vocab-closed constant-step next token (returns `vocab_size` sentinel on rejection).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn pattern_next_step_token_1297_ir(prev_tok: u64, delta_abs: u64, is_neg: bool, vocab_size: u64) -> u64 {
+    (if ((((1u64) <= (delta_abs)) && ((delta_abs) <= (16u64))) && ((is_neg && (((delta_abs) <= (prev_tok)) && (((prev_tok).saturating_sub(delta_abs)) < (vocab_size)))) || ((!(is_neg)) && (((prev_tok) < (vocab_size)) && (((prev_tok).saturating_add(delta_abs)) < (vocab_size)))))) { (if is_neg { (prev_tok).saturating_sub(delta_abs) } else { (prev_tok).saturating_add(delta_abs) }) } else { vocab_size })
+}
+
+/// SSOT #1297: bounded greedy verify window `min(1 + min(draft_len, 31), rem_new, rem_ctx, max_verify_w)`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn pattern_verify_window_len_1297_ir(draft_len: u64, rem_new: u64, rem_ctx: u64, max_verify_w: u64) -> u64 {
+    ({ let want: u64 = (1u64).saturating_add(({ let _a = draft_len; let _b = 31u64; if _a <= _b { _a } else { _b } })); ({ let _a = want; let _b = ({ let _a = rem_new; let _b = ({ let _a = rem_ctx; let _b = max_verify_w; if _a <= _b { _a } else { _b } }); if _a <= _b { _a } else { _b } }); if _a <= _b { _a } else { _b } }) })
+}
+
+/// SSOT #1297: minimum confirmed suffix length `max(2 * period, period + 2)` for periodic cycle.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn pattern_cycle_min_match_1297_ir(period: u64) -> u64 {
+    ({ let _a = (2u64).saturating_mul(period); let _b = (period).saturating_add(2u64); if _a >= _b { _a } else { _b } })
+}
+
 /// Caps speculative draft width k by rem_new - 1 and (when thinking with budget) rem_budget - 1 (#1210).
 #[inline]
 #[rustfmt::skip]

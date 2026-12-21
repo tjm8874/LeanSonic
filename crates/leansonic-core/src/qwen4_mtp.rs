@@ -6607,14 +6607,36 @@ impl Qwen4GpuEngine {
                 }
             }
         } else {
-            select_exact_copy_draft(
+            let mut copy = select_exact_copy_draft(
                 history,
                 cur_tok,
                 self.pos,
                 cap,
                 self.dflash2.is_some(),
                 self.mtp.as_ref().map(|m| m.ema_acc),
-            )
+            );
+            // Issue #1297: greedy Repeat / Periodic-Cycle / Constant-Step / Periodic-Step fallback
+            // when exact copy misses (strictly bypassed on sampling / grammar / cooldown).
+            if copy.is_empty()
+                && self.suffix_copy_cooldown == 0
+                && crate::pattern_extrap::pattern_extrap_env_enabled()
+            {
+                let rem_ctx = self.max_ctx.saturating_sub(self.pos);
+                if let Some(prop) = crate::pattern_extrap::extrapolate_pattern_tokens(
+                    history,
+                    &[cur_tok],
+                    cap,
+                    Q4_VOCAB,
+                    true,
+                    false,
+                    rem_ctx,
+                ) {
+                    if prop.tokens.len() >= 4.min(cap) {
+                        copy = prop.tokens;
+                    }
+                }
+            }
+            copy
         };
         if !exact_copy.is_empty() {
             let d = exact_copy.len();
