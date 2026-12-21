@@ -53,6 +53,7 @@ import LeanSonic.Proofs.CertHeadAndInk2MtpSsot1274
 import LeanSonic.Proofs.NemoChonkV381Ssot1285
 import LeanSonic.Proofs.MuseGlimmerV381PerfSsot
 import LeanSonic.Proofs.MuseGlimmer16GbRecipe
+import LeanSonic.Proofs.NemoChonkVerifyIdxShare1292
 
 open LeanSonic
 open LeanSonic.Proofs
@@ -784,6 +785,11 @@ def emitRustSpec : String :=
     , "pub const MG_OFFLOAD_STAGING_SLOTS_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmer16GbRecipe.mgOffloadStagingSlots1293 ++ ";"
     , "pub const MG_16GB_TIER_THRESHOLD_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmer16GbRecipe.mg16GbTierThresholdBytes1293 ++ ";"
     , "pub const MG_16GB_RESERVE_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmer16GbRecipe.mg16GbReserveBytes1293 ++ ";"
+    , "pub const NC_VERIFY_IDX_SHARE_MIN_POS_1292_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkVerifyIdxShare1292.ncVerifyIdxShareMinPos1292 ++ ";"
+    , "pub const NC_VERIFY_IDX_SHARE_MAX_B_1292_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkVerifyIdxShare1292.ncVerifyIdxShareMaxB1292 ++ ";"
+    , "pub const NC_VERIFY_IDX_SHARE_ALIGN_1292_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkVerifyIdxShare1292.ncVerifyIdxShareAlign1292 ++ ";"
+    , "pub const NC_VERIFY_IDX_SHARE_CTA_KEYS_1292_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkVerifyIdxShare1292.ncVerifyIdxShareCtaKeys1292 ++ ";"
+    , "pub const NC_VERIFY_IDX_HIST_BINS_1292_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkVerifyIdxShare1292.ncVerifyIdxHistBins1292 ++ ";"
     , ""
     , "/// SSOT Qwen3.8/Qwen4 Looped Adapter, DMTP & SuffixDrafter constants (`#1259`)."
     , "pub const Q38_LOOP_CORE_START_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38LoopCoreStart1259 ++ ";"
@@ -2013,6 +2019,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.NemoChonkV381Ssot1285.nemoChonkV381Ssot1285Fns ++
         LeanSonic.Proofs.MuseGlimmerV381PerfSsot.museGlimmerV381PerfSsotFns ++
         LeanSonic.Proofs.MuseGlimmer16GbRecipe.museGlimmer16GbRecipeFns ++
+        LeanSonic.Proofs.NemoChonkVerifyIdxShare1292.nemoChonkVerifyIdxShare1292Fns ++
         LeanSonic.Proofs.servingSpecTail1210Fns))
   IO.FS.writeFile perfLawsJsonPath LeanSonic.Core.PerfBound.emitPerfLawsSsotJson
   IO.println s!"[leansonic-gen] Verified proofs OK -> emitted {rsPath}, {cuhPath}, {cfgRsPath}, {cfgMdPath}, {featRsPath}, {skuRsPath}, {niRsPath}, {archMdPath}, {emitKernelPath}, {lowIrRsPath}, and {perfLawsJsonPath}"
