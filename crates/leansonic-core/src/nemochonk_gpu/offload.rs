@@ -17,13 +17,20 @@ use super::cpu_moe::{CpuColdExpertTask, NcCpuMoePool, NC_CPU_MOE_MAX_B, NC_CPU_M
 use crate::cuda_ffi::{
     check_cu, CUdeviceptr, CUevent, CUstream, CudaContextHandle, DeviceBuf, PinnedHostBuf,
 };
-use crate::generated_low_ir::{nc_offload_lfu_score_1270_ir, nc_offload_ring_slot_1285_ir};
+use crate::generated_low_ir::{
+    nc_elastic_next_slots_1303_ir, nc_elastic_vmm_granules_1303_ir, nc_elastic_vram_action_1303_ir,
+    nc_offload_lfu_score_1270_ir, nc_offload_ring_slot_1285_ir,
+};
 use crate::generated_spec::{
     NC_CPU_ACCUM_RING_SLOTS_SSOT, NC_CPU_ACCUM_SLOT_BYTES_SSOT, NC_CPU_ACCUM_SLOT_FLOATS_SSOT,
-    NC_EXPERT_HIDDEN_SSOT, NC_EXPERT_LATENT_SSOT, NC_EXPERT_TOTAL_BYTES_SSOT,
-    NC_EXPERT_W1_DATA_BYTES_SSOT, NC_EXPERT_W1_SCALE_BYTES_SSOT, NC_EXPERT_W2_DATA_BYTES_SSOT,
-    NC_EXPERT_W2_SCALE_BYTES_SSOT, NC_NUM_EXPERTS_SSOT, NC_OFFLOAD_HIT_DECAY_PERIOD_SSOT,
-    NC_OFFLOAD_MAX_HITS_SSOT, NC_OFFLOAD_MIN_SLOTS_SSOT, NC_TOP_K_SSOT,
+    NC_ELASTIC_ACTION_HOLD_1303_SSOT, NC_ELASTIC_COOLDOWN_STEPS_1303_SSOT,
+    NC_ELASTIC_HIGH_WM_BYTES_1303_SSOT, NC_ELASTIC_LOW_WM_BYTES_1303_SSOT,
+    NC_ELASTIC_MIN_SLOTS_1303_SSOT, NC_ELASTIC_SAMPLE_INTERVAL_1303_SSOT,
+    NC_ELASTIC_STEP_SLOTS_1303_SSOT, NC_EXPERT_HIDDEN_SSOT, NC_EXPERT_LATENT_SSOT,
+    NC_EXPERT_TOTAL_BYTES_SSOT, NC_EXPERT_W1_DATA_BYTES_SSOT, NC_EXPERT_W1_SCALE_BYTES_SSOT,
+    NC_EXPERT_W2_DATA_BYTES_SSOT, NC_EXPERT_W2_SCALE_BYTES_SSOT, NC_NUM_EXPERTS_SSOT,
+    NC_OFFLOAD_HIT_DECAY_PERIOD_SSOT, NC_OFFLOAD_MAX_HITS_SSOT, NC_OFFLOAD_MIN_SLOTS_SSOT,
+    NC_TOP_K_SSOT,
 };
 
 pub const NC_W1_DATA_STRIDE: usize = NC_EXPERT_W1_DATA_BYTES_SSOT; // 1,572,864 B
@@ -52,7 +59,8 @@ impl NcOffloadSchedule {
     }
 }
 
-/// Telemetry counters for Clock-LFU expert cache hit rate, CPU cold-expert offload, and PCIe H2D volume.
+/// Telemetry counters for Clock-LFU expert cache hit rate, CPU cold-expert offload,
+/// Elastic VRAM transitions (`#1303`), and PCIe H2D volume.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NcOffloadTelemetry {
     pub cache_hits: u64,
@@ -61,6 +69,161 @@ pub struct NcOffloadTelemetry {
     pub lookahead_layers: u64,
     pub cpu_cold_experts: u64,
     pub bg_promoted_experts: u64,
+    pub elastic_shrinks: u64,
+    pub elastic_grows: u64,
+    pub elastic_bytes_released: u64,
+    pub elastic_bytes_reclaimed: u64,
+}
+
+/// Lean-verified configuration for step-boundary live OS free-VRAM Elastic Resizing (`#1303`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NcElasticVramConfig {
+    pub enabled: bool,
+    pub low_wm_bytes: usize,
+    pub high_wm_bytes: usize,
+    pub step_slots: usize,
+    pub sample_interval: usize,
+    pub cooldown_steps: usize,
+    pub min_slots: usize,
+    pub max_slots: usize,
+}
+
+impl NcElasticVramConfig {
+    /// Parses `LEANSONIC_NC_ELASTIC_*` overrides around Lean 4 SSOT defaults (`#1303`).
+    pub fn from_env(vmm_supported: bool, initial_slots: usize, max_slots: usize) -> Self {
+        let enabled = match std::env::var("LEANSONIC_NC_ELASTIC_VRAM").as_deref() {
+            Ok("0") | Ok("false") | Ok("off") => false,
+            Ok("1") | Ok("true") | Ok("on") => vmm_supported,
+            _ => vmm_supported,
+        };
+        let low_wm_bytes = std::env::var("LEANSONIC_NC_ELASTIC_LOW_MIB")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .map(|mib| mib.saturating_mul(1024 * 1024))
+            .unwrap_or(NC_ELASTIC_LOW_WM_BYTES_1303_SSOT);
+        let high_wm_bytes = std::env::var("LEANSONIC_NC_ELASTIC_HIGH_MIB")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .map(|mib| mib.saturating_mul(1024 * 1024))
+            .unwrap_or(NC_ELASTIC_HIGH_WM_BYTES_1303_SSOT)
+            .max(low_wm_bytes.saturating_add(128 * 1024 * 1024));
+        let step_slots = std::env::var("LEANSONIC_NC_ELASTIC_STEP_SLOTS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(NC_ELASTIC_STEP_SLOTS_1303_SSOT)
+            .clamp(4, 64);
+        let sample_interval = std::env::var("LEANSONIC_NC_ELASTIC_INTERVAL")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(NC_ELASTIC_SAMPLE_INTERVAL_1303_SSOT)
+            .max(1);
+        let cooldown_steps = std::env::var("LEANSONIC_NC_ELASTIC_COOLDOWN")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(NC_ELASTIC_COOLDOWN_STEPS_1303_SSOT);
+        let max_s = std::env::var("LEANSONIC_NC_ELASTIC_MAX_SLOTS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .map(|v| v.clamp(initial_slots, NC_NUM_EXPERTS_SSOT))
+            .unwrap_or(max_slots.clamp(initial_slots, NC_NUM_EXPERTS_SSOT));
+        let min_s = std::env::var("LEANSONIC_NC_ELASTIC_MIN_SLOTS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(NC_ELASTIC_MIN_SLOTS_1303_SSOT)
+            .clamp(NC_ELASTIC_MIN_SLOTS_1303_SSOT, max_s);
+        Self {
+            enabled,
+            low_wm_bytes,
+            high_wm_bytes,
+            step_slots,
+            sample_interval,
+            cooldown_steps,
+            min_slots: min_s,
+            max_slots: max_s,
+        }
+    }
+}
+
+/// Step-boundary hysteresis Elastic VRAM state machine governed 1-to-1 by Lean 4 `LowRustIR` (`#1303`).
+#[derive(Clone, Copy, Debug)]
+pub struct NcElasticVramController {
+    pub cfg: NcElasticVramConfig,
+    pub step_counter: usize,
+    pub cooldown_rem: usize,
+}
+
+impl NcElasticVramController {
+    pub fn new(cfg: NcElasticVramConfig) -> Self {
+        Self {
+            cfg,
+            step_counter: 0,
+            cooldown_rem: 0,
+        }
+    }
+
+    /// Advances one decode step boundary; returns `true` when `cuMemGetInfo` should be sampled.
+    pub fn should_sample_step(&mut self) -> bool {
+        if !self.cfg.enabled {
+            return false;
+        }
+        if self.cooldown_rem > 0 {
+            self.cooldown_rem -= 1;
+            return false;
+        }
+        self.step_counter = self.step_counter.wrapping_add(1);
+        self.step_counter.is_multiple_of(self.cfg.sample_interval)
+    }
+
+    /// Evaluates the Lean-proven hysteresis decision (`0=Hold`, `1=Shrink`, `2=Grow`) and returns
+    /// `Some((action, next_slots))` when a step-boundary VMM resize is prescribed.
+    pub fn decide_at_boundary(
+        &self,
+        free_bytes: usize,
+        cur_slots: usize,
+        at_step_boundary: bool,
+    ) -> Option<(u64, usize)> {
+        let action = nc_elastic_vram_action_1303_ir(
+            self.cfg.enabled,
+            at_step_boundary,
+            free_bytes as u64,
+            self.cfg.low_wm_bytes as u64,
+            self.cfg.high_wm_bytes as u64,
+            cur_slots as u64,
+            self.cfg.min_slots as u64,
+            self.cfg.max_slots as u64,
+            self.cooldown_rem as u64,
+        );
+        if action == NC_ELASTIC_ACTION_HOLD_1303_SSOT {
+            return None;
+        }
+        let next = nc_elastic_next_slots_1303_ir(
+            action,
+            cur_slots as u64,
+            self.cfg.min_slots as u64,
+            self.cfg.max_slots as u64,
+            self.cfg.step_slots as u64,
+        ) as usize;
+        if next == cur_slots {
+            None
+        } else {
+            Some((action, next))
+        }
+    }
+
+    /// Records that a resize (or Grow OOM backoff) occurred and arms the hysteresis cooldown.
+    pub fn arm_cooldown(&mut self) {
+        self.cooldown_rem = self.cfg.cooldown_steps;
+    }
+}
+
+/// Computes exact CUDA VMM physical granule count for `slots * bytes_per_slot` via Lean 4 SSOT.
+#[inline]
+pub fn elastic_vmm_granules_for_slots(
+    slots: usize,
+    bytes_per_slot: usize,
+    gran_bytes: usize,
+) -> usize {
+    nc_elastic_vmm_granules_1303_ir(slots as u64, bytes_per_slot as u64, gran_bytes as u64) as usize
 }
 
 impl NcOffloadTelemetry {
@@ -101,6 +264,8 @@ pub fn cpu_accum_ring_slot(seq: usize) -> usize {
 pub struct NcOffloadedExpertLayer {
     ctx: Arc<CudaContextHandle>,
     pub cap_slots: usize,
+    pub max_slots: usize,
+    pub vmm_backed: bool,
     // Full 512-expert backing store in page-locked Host RAM (`~1.63 GiB/layer`)
     pub h_w1_data: PinnedHostBuf,
     pub h_w1_scale: PinnedHostBuf,
@@ -260,6 +425,7 @@ impl NcOffloadRuntime {
         ctx: &Arc<CudaContextHandle>,
         max_b: usize,
         schedule: NcOffloadSchedule,
+        is_16gb_tier: bool,
     ) -> Result<Self, String> {
         let cap_ids = max_b.max(4) * NC_TOP_K_SSOT;
         let bytes = cap_ids * 4;
@@ -279,15 +445,21 @@ impl NcOffloadRuntime {
             Ok("1") | Ok("true") | Ok("on") => true,
             _ => cfg!(target_arch = "x86_64"),
         };
+        let default_max_misses = if is_16gb_tier {
+            NC_CPU_MOE_MAX_EXPERTS
+        } else {
+            8
+        };
         let cpu_max_misses = std::env::var("LEANSONIC_NC_CPU_MAX_MISSES")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(8)
+            .unwrap_or(default_max_misses)
             .clamp(1, NC_CPU_MOE_MAX_EXPERTS);
+        let default_bg_promote = if is_16gb_tier { 4 } else { 2 };
         let bg_promote_max = std::env::var("LEANSONIC_NC_BG_PROMOTE_MAX")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(2)
+            .unwrap_or(default_bg_promote)
             .clamp(0, 4);
         let cpu_pool = if cpu_cold_moe {
             Some(NcCpuMoePool::new(None))
@@ -1164,7 +1336,32 @@ impl NcOffloadedExpertLayer {
         w2_scale: &[u8],
         w2_scale2: &[f32],
     ) -> Result<Self, String> {
+        Self::from_host_packed_elastic(
+            ctx, cap_slots, cap_slots, false, w1_data, w1_scale, w1_scale2, w2_data, w2_scale,
+            w2_scale2,
+        )
+    }
+
+    /// Allocates an offloaded MoE layer with optional CUDA VMM Elastic VRAM backing (`#1303`).
+    /// When `enable_vmm` is true and the active GPU supports CUDA VMM (`2 MiB` granules), virtual
+    /// address space is reserved for `max_slots` (`0 B` extra physical VRAM) while only `0..cap_slots`
+    /// are physically mapped, allowing step-boundary `shrink_slots_vmm` / `grow_slots_vmm` to return
+    /// and reclaim physical VRAM to/from the OS with zero CUDA kernel changes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_host_packed_elastic(
+        ctx: &Arc<CudaContextHandle>,
+        cap_slots: usize,
+        max_slots: usize,
+        enable_vmm: bool,
+        w1_data: &[u8],
+        w1_scale: &[u8],
+        w1_scale2: &[f32],
+        w2_data: &[u8],
+        w2_scale: &[u8],
+        w2_scale2: &[f32],
+    ) -> Result<Self, String> {
         let cap = cap_slots.clamp(NC_OFFLOAD_MIN_SLOTS_SSOT, NC_NUM_EXPERTS_SSOT);
+        let max_s = max_slots.clamp(cap, NC_NUM_EXPERTS_SSOT);
         debug_assert_eq!(w1_data.len(), NC_NUM_EXPERTS_SSOT * NC_W1_DATA_STRIDE);
         debug_assert_eq!(w1_scale.len(), NC_NUM_EXPERTS_SSOT * NC_W1_SCALE_STRIDE);
         debug_assert_eq!(w1_scale2.len(), NC_NUM_EXPERTS_SSOT);
@@ -1199,19 +1396,86 @@ impl NcOffloadedExpertLayer {
             );
         }
 
-        // Allocate bounded VRAM cache & pre-warm slots `0..cap` contiguously in one H2D copy each.
-        let d_w1_data = DeviceBuf::from_host_bytes(ctx, &w1_data[..cap * NC_W1_DATA_STRIDE])?;
-        let d_w1_scale = DeviceBuf::from_host_bytes(ctx, &w1_scale[..cap * NC_W1_SCALE_STRIDE])?;
-        let s2_w1_bytes =
-            unsafe { core::slice::from_raw_parts(w1_scale2.as_ptr().cast::<u8>(), cap * 4) };
-        let d_w1_scale2 = DeviceBuf::from_host_bytes(ctx, s2_w1_bytes)?;
-        let d_w2_data = DeviceBuf::from_host_bytes(ctx, &w2_data[..cap * NC_W2_DATA_STRIDE])?;
-        let d_w2_scale = DeviceBuf::from_host_bytes(ctx, &w2_scale[..cap * NC_W2_SCALE_STRIDE])?;
-        let s2_w2_bytes =
-            unsafe { core::slice::from_raw_parts(w2_scale2.as_ptr().cast::<u8>(), cap * 4) };
-        let d_w2_scale2 = DeviceBuf::from_host_bytes(ctx, s2_w2_bytes)?;
+        let use_vmm = enable_vmm && ctx.vmm_granule_bytes().is_some();
+        let (d_w1_data, d_w1_scale, d_w1_scale2, d_w2_data, d_w2_scale, d_w2_scale2, vmm_backed) =
+            if use_vmm {
+                let mut w1d = DeviceBuf::alloc_vmm_cow_reserved(ctx, max_s * NC_W1_DATA_STRIDE)?;
+                let mut w1s = DeviceBuf::alloc_vmm_cow_reserved(ctx, max_s * NC_W1_SCALE_STRIDE)?;
+                let mut w2d = DeviceBuf::alloc_vmm_cow_reserved(ctx, max_s * NC_W2_DATA_STRIDE)?;
+                let mut w2s = DeviceBuf::alloc_vmm_cow_reserved(ctx, max_s * NC_W2_SCALE_STRIDE)?;
+                w1d.vmm_ensure_mapped_rw_bytes_uninit(cap * NC_W1_DATA_STRIDE)?;
+                w1s.vmm_ensure_mapped_rw_bytes_uninit(cap * NC_W1_SCALE_STRIDE)?;
+                w2d.vmm_ensure_mapped_rw_bytes_uninit(cap * NC_W2_DATA_STRIDE)?;
+                w2s.vmm_ensure_mapped_rw_bytes_uninit(cap * NC_W2_SCALE_STRIDE)?;
+                let w1s2 = DeviceBuf::alloc_zeroed(ctx, max_s * 4)?;
+                let w2s2 = DeviceBuf::alloc_zeroed(ctx, max_s * 4)?;
+                unsafe {
+                    check_cu(
+                        (ctx.api.cuMemcpyHtoD_v2)(
+                            w1d.ptr,
+                            w1_data.as_ptr().cast(),
+                            cap * NC_W1_DATA_STRIDE,
+                        ),
+                        "HtoD(vmm_w1_data)",
+                    )?;
+                    check_cu(
+                        (ctx.api.cuMemcpyHtoD_v2)(
+                            w1s.ptr,
+                            w1_scale.as_ptr().cast(),
+                            cap * NC_W1_SCALE_STRIDE,
+                        ),
+                        "HtoD(vmm_w1_scale)",
+                    )?;
+                    check_cu(
+                        (ctx.api.cuMemcpyHtoD_v2)(w1s2.ptr, w1_scale2.as_ptr().cast(), cap * 4),
+                        "HtoD(vmm_w1_scale2)",
+                    )?;
+                    check_cu(
+                        (ctx.api.cuMemcpyHtoD_v2)(
+                            w2d.ptr,
+                            w2_data.as_ptr().cast(),
+                            cap * NC_W2_DATA_STRIDE,
+                        ),
+                        "HtoD(vmm_w2_data)",
+                    )?;
+                    check_cu(
+                        (ctx.api.cuMemcpyHtoD_v2)(
+                            w2s.ptr,
+                            w2_scale.as_ptr().cast(),
+                            cap * NC_W2_SCALE_STRIDE,
+                        ),
+                        "HtoD(vmm_w2_scale)",
+                    )?;
+                    check_cu(
+                        (ctx.api.cuMemcpyHtoD_v2)(w2s2.ptr, w2_scale2.as_ptr().cast(), cap * 4),
+                        "HtoD(vmm_w2_scale2)",
+                    )?;
+                }
+                let ok_vmm = w1d.is_vmm_cow() && w2d.is_vmm_cow();
+                (w1d, w1s, w1s2, w2d, w2s, w2s2, ok_vmm)
+            } else {
+                // Allocate bounded VRAM cache & pre-warm slots `0..cap` contiguously in one H2D copy each.
+                let w1d = DeviceBuf::from_host_bytes(ctx, &w1_data[..cap * NC_W1_DATA_STRIDE])?;
+                let w1s = DeviceBuf::from_host_bytes(ctx, &w1_scale[..cap * NC_W1_SCALE_STRIDE])?;
+                let s2_w1_bytes = unsafe {
+                    core::slice::from_raw_parts(w1_scale2.as_ptr().cast::<u8>(), cap * 4)
+                };
+                let w1s2 = DeviceBuf::from_host_bytes(ctx, s2_w1_bytes)?;
+                let w2d = DeviceBuf::from_host_bytes(ctx, &w2_data[..cap * NC_W2_DATA_STRIDE])?;
+                let w2s = DeviceBuf::from_host_bytes(ctx, &w2_scale[..cap * NC_W2_SCALE_STRIDE])?;
+                let s2_w2_bytes = unsafe {
+                    core::slice::from_raw_parts(w2_scale2.as_ptr().cast::<u8>(), cap * 4)
+                };
+                let w2s2 = DeviceBuf::from_host_bytes(ctx, s2_w2_bytes)?;
+                (w1d, w1s, w1s2, w2d, w2s, w2s2, false)
+            };
 
-        let planner = ClockLfuPlanner::new(cap, cap);
+        let mut planner = ClockLfuPlanner::new(cap, cap);
+        if max_s > cap {
+            planner.expert_in_slot.resize(max_s, -1);
+            planner.slot_last_tick.resize(max_s, 0);
+            planner.slot_hits.resize(max_s, 0);
+        }
         let mut ev_bg_ready: CUevent = core::ptr::null_mut();
         unsafe {
             check_cu(
@@ -1222,6 +1486,8 @@ impl NcOffloadedExpertLayer {
         Ok(Self {
             ctx: Arc::clone(ctx),
             cap_slots: cap,
+            max_slots: max_s,
+            vmm_backed,
             h_w1_data,
             h_w1_scale,
             h_w1_scale2,
@@ -1243,6 +1509,101 @@ impl NcOffloadedExpertLayer {
             ev_bg_ready,
             bg_promote_in_flight: false,
         })
+    }
+
+    /// Physical VRAM bytes currently backing this layer's GPU expert cache.
+    pub fn physical_vram_bytes(&self) -> usize {
+        self.d_w1_data.physical_vram_bytes()
+            + self.d_w1_scale.physical_vram_bytes()
+            + self.d_w1_scale2.physical_vram_bytes()
+            + self.d_w2_data.physical_vram_bytes()
+            + self.d_w2_scale.physical_vram_bytes()
+            + self.d_w2_scale2.physical_vram_bytes()
+    }
+
+    /// Losslessly evicts tail cache slots `[new_slots..self.cap_slots)` and physically unmaps
+    /// their CUDA VMM granules back to the OS (`#1303`). Caller MUST synchronize both
+    /// `compute_stream` and `h2d_stream` at a decode step boundary before invoking!
+    /// Returns physical VRAM bytes released to the OS.
+    pub fn shrink_slots_vmm(&mut self, new_slots: usize) -> Result<usize, String> {
+        let target = new_slots.clamp(NC_ELASTIC_MIN_SLOTS_1303_SSOT, self.cap_slots);
+        if target >= self.cap_slots {
+            return Ok(0);
+        }
+        for sl in target..self.cap_slots {
+            let occ = self.expert_in_slot[sl];
+            if occ >= 0 {
+                self.slot_of_expert[occ as usize] = -1;
+                self.expert_in_slot[sl] = -1;
+            }
+            self.slot_last_tick[sl] = 0;
+            self.slot_hits[sl] = 0;
+        }
+        self.cap_slots = target;
+        if !self.vmm_backed {
+            return Ok(0);
+        }
+        let mut freed = 0usize;
+        freed += self
+            .d_w1_data
+            .vmm_trim_to_bytes(target * NC_W1_DATA_STRIDE)?;
+        freed += self
+            .d_w1_scale
+            .vmm_trim_to_bytes(target * NC_W1_SCALE_STRIDE)?;
+        freed += self
+            .d_w2_data
+            .vmm_trim_to_bytes(target * NC_W2_DATA_STRIDE)?;
+        freed += self
+            .d_w2_scale
+            .vmm_trim_to_bytes(target * NC_W2_SCALE_STRIDE)?;
+        Ok(freed)
+    }
+
+    /// Physically maps additional CUDA VMM granules to grow active slots from `self.cap_slots`
+    /// to `new_slots` (`#1303`). Rolls back cleanly to `self.cap_slots` if any plane hits OOM.
+    /// Newly exposed slots start empty (`expert_in_slot = -1`) and populate lazily via Clock-LFU.
+    pub fn grow_slots_vmm(&mut self, new_slots: usize) -> Result<usize, String> {
+        let target = new_slots.clamp(self.cap_slots, self.max_slots);
+        if target <= self.cap_slots || !self.vmm_backed {
+            return Ok(0);
+        }
+        let old = self.cap_slots;
+        let res = self
+            .d_w1_data
+            .vmm_ensure_mapped_rw_bytes_uninit(target * NC_W1_DATA_STRIDE)
+            .and_then(|a| {
+                self.d_w1_scale
+                    .vmm_ensure_mapped_rw_bytes_uninit(target * NC_W1_SCALE_STRIDE)
+                    .map(|b| a + b)
+            })
+            .and_then(|a| {
+                self.d_w2_data
+                    .vmm_ensure_mapped_rw_bytes_uninit(target * NC_W2_DATA_STRIDE)
+                    .map(|b| a + b)
+            })
+            .and_then(|a| {
+                self.d_w2_scale
+                    .vmm_ensure_mapped_rw_bytes_uninit(target * NC_W2_SCALE_STRIDE)
+                    .map(|b| a + b)
+            });
+        match res {
+            Ok(added) => {
+                for sl in old..target {
+                    self.expert_in_slot[sl] = -1;
+                    self.slot_last_tick[sl] = 0;
+                    self.slot_hits[sl] = 0;
+                }
+                self.cap_slots = target;
+                Ok(added)
+            }
+            Err(e) => {
+                let _ = self.d_w1_data.vmm_trim_to_bytes(old * NC_W1_DATA_STRIDE);
+                let _ = self.d_w1_scale.vmm_trim_to_bytes(old * NC_W1_SCALE_STRIDE);
+                let _ = self.d_w2_data.vmm_trim_to_bytes(old * NC_W2_DATA_STRIDE);
+                let _ = self.d_w2_scale.vmm_trim_to_bytes(old * NC_W2_SCALE_STRIDE);
+                Err(e)
+            }
+        }
     }
 
     pub fn plan_slots(
@@ -1403,5 +1764,86 @@ mod tests {
         let slots_32 =
             compute_cache_slots_per_layer(23 * 1024 * 1024 * 1024, 28, 2 * 1024 * 1024 * 1024);
         assert!((220..=260).contains(&slots_32), "got {slots_32}");
+        // 16 GB card (`RTX 5070 Ti`) with NVFP4 dense (~13.3 GiB free after dense) + 1.25 GiB headroom -> ~130 slots/layer (~25% VRAM residency!)
+        let slots_16 = compute_cache_slots_per_layer(
+            13_300 * 1024 * 1024,
+            29,
+            crate::generated_spec::NC_OFFLOAD_HEADROOM_16GB_BYTES_1303_SSOT,
+        );
+        assert!((120..=145).contains(&slots_16), "got {slots_16}");
+    }
+
+    #[test]
+    fn elastic_vram_hysteresis_floor_and_vmm_granules_1303() {
+        use crate::generated_spec::{
+            NC_ELASTIC_ACTION_GROW_1303_SSOT, NC_ELASTIC_ACTION_SHRINK_1303_SSOT,
+        };
+        let cfg = NcElasticVramConfig {
+            enabled: true,
+            low_wm_bytes: NC_ELASTIC_LOW_WM_BYTES_1303_SSOT,
+            high_wm_bytes: NC_ELASTIC_HIGH_WM_BYTES_1303_SSOT,
+            step_slots: NC_ELASTIC_STEP_SLOTS_1303_SSOT,
+            sample_interval: NC_ELASTIC_SAMPLE_INTERVAL_1303_SSOT,
+            cooldown_steps: NC_ELASTIC_COOLDOWN_STEPS_1303_SSOT,
+            min_slots: NC_ELASTIC_MIN_SLOTS_1303_SSOT,
+            max_slots: 128,
+        };
+        let mut ctrl = NcElasticVramController::new(cfg);
+
+        // 1. Mid-step (at_step_boundary = false) MUST ALWAYS Hold even at 0 B free VRAM (`0-ULP` invariant).
+        assert_eq!(ctrl.decide_at_boundary(0, 128, false), None);
+
+        // 2. Deadband `[512 MiB, 1280 MiB)` MUST Hold (no chatter).
+        assert_eq!(
+            ctrl.decide_at_boundary(NC_ELASTIC_LOW_WM_BYTES_1303_SSOT, 120, true),
+            None
+        );
+        assert_eq!(
+            ctrl.decide_at_boundary(NC_ELASTIC_HIGH_WM_BYTES_1303_SSOT - 1, 120, true),
+            None
+        );
+
+        // 3. Pressure (`free < 512 MiB`) triggers Shrink by `step_slots = 8` down to floor `40`.
+        assert_eq!(
+            ctrl.decide_at_boundary(256 * 1024 * 1024, 128, true),
+            Some((NC_ELASTIC_ACTION_SHRINK_1303_SSOT, 120))
+        );
+        assert_eq!(
+            ctrl.decide_at_boundary(0, 44, true),
+            Some((NC_ELASTIC_ACTION_SHRINK_1303_SSOT, 40))
+        );
+        // Never breaches floor `40`.
+        assert_eq!(ctrl.decide_at_boundary(0, 40, true), None);
+
+        // 4. Recovery (`free >= 1280 MiB`) triggers Grow up to `max_slots = 128`, never exceeds cap.
+        assert_eq!(
+            ctrl.decide_at_boundary(NC_ELASTIC_HIGH_WM_BYTES_1303_SSOT, 80, true),
+            Some((NC_ELASTIC_ACTION_GROW_1303_SSOT, 88))
+        );
+        assert_eq!(
+            ctrl.decide_at_boundary(4 * 1024 * 1024 * 1024, 128, true),
+            None
+        );
+
+        // 5. Cooldown suppresses sampling and decisions for `cooldown_steps` steps.
+        ctrl.arm_cooldown();
+        assert_eq!(ctrl.decide_at_boundary(0, 128, true), None);
+        for _ in 0..NC_ELASTIC_COOLDOWN_STEPS_1303_SSOT {
+            assert!(!ctrl.should_sample_step());
+        }
+        // After cooldown expires, samples every `sample_interval = 8` steps.
+        for s in 1..=NC_ELASTIC_SAMPLE_INTERVAL_1303_SSOT {
+            assert_eq!(
+                ctrl.should_sample_step(),
+                s == NC_ELASTIC_SAMPLE_INTERVAL_1303_SSOT
+            );
+        }
+
+        // 6. Exact 2 MiB VMM granule alignment on `w1_data`/`w2_data` for `step_slots = 8`:
+        //    `128 -> 120` releases exactly `6` granules (`12 MiB`) per data plane!
+        let gran = crate::generated_spec::NC_ELASTIC_VMM_GRANULE_BYTES_1303_SSOT;
+        let g128 = elastic_vmm_granules_for_slots(128, NC_W1_DATA_STRIDE, gran);
+        let g120 = elastic_vmm_granules_for_slots(120, NC_W1_DATA_STRIDE, gran);
+        assert_eq!(g128 - g120, 6);
     }
 }

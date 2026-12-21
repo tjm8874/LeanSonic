@@ -210,11 +210,14 @@ pub struct NcMtpLayerGpu {
 }
 
 impl NcMtpLayerGpu {
+    #[allow(clippy::too_many_arguments)]
     pub fn try_load(
         ctx: &Arc<CudaContextHandle>,
         st: &ShardedSafeTensors,
         max_ctx: usize,
         cache_slots: usize,
+        max_elastic_slots: usize,
+        enable_elastic_vmm: bool,
         dense_quant: NcDenseQuantMode,
         kv_int8: bool,
     ) -> Result<Option<Self>, String> {
@@ -397,9 +400,11 @@ impl NcMtpLayerGpu {
                 w2_scale2: DeviceBuf::from_host_bytes(ctx, s2_w2)?,
             }
         } else {
-            NcExpertStorage::Offloaded(Box::new(NcOffloadedExpertLayer::from_host_packed(
+            NcExpertStorage::Offloaded(Box::new(NcOffloadedExpertLayer::from_host_packed_elastic(
                 ctx,
                 cache_slots,
+                max_elastic_slots,
+                enable_elastic_vmm,
                 &w1_d,
                 &w1_s,
                 &w1_s2,

@@ -1715,3 +1715,10 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   contracts for GPU warp primitives (`shfl.sync`, `vote.sync`, `redux.sync`, `bar.warp.sync`,
   `mma.sync`) in `spec/LeanSonic/Proofs/PtxKernelSafety.lean` and `tools/audit_ptx_lean.py`; zero
   external code copied.
+- **SmallTide v0.4.3 (`#1303`):** Clean-room architectural concept inspiration from public release
+  notes on live OS free-VRAM monitoring ("Elastic VRAM") and zero-requantization 16 GB consumer GPU
+  MoE streaming for `Mistral-5-Nano (NemoChonk-Nano-95B-A7B)`. LeanSonic's Lean 4 hysteresis &
+  step-boundary-only VMM granule proofs (`spec/LeanSonic/Proofs/NemoChonkElasticVram1303.lean`),
+  CUDA VMM `trim_to_bytes`/`ensure_mapped_rw_bytes_uninit` (`cuda_ffi.rs`), AVX2+FMA cold-MoE
+  acceleration (`cpu_moe.rs`), and 16 GB auto-recipe (`nemochonk_gpu/`) were authored completely
+  from scratch; zero external code was copied.

@@ -8,7 +8,7 @@ LeanSonic is a Lean 4-verified, zero-dependency Rust and CUDA inference engine f
 
 ## Latest Blackwell Benchmarks (`v3.8.1`, `sm_120a`)
 
-Verified with `compute-sanitizer --padding 65536` (`0 errors`), `8,406` Lean 4 theorems (`134` modules, `0 sorry`, `0` custom axioms, `0` modularity warnings, Critical Domain consts/fns/branches/loops `100.0%` guarded & verified / `0` magic literals, `107/107` faithfulness mutations killed), **`0-ULP` greedy/Top-K parity** (`Solo == MTP == DFlash2 == C=1..32 pc=6 == DMTP == --engram-ssd == JSON Grammar`), **`v3.7.0` `Muse-Glimmer-1.5-30B-NVFP4` `17/17` 3-way clean sweep** vs Official `muse-inference v0.1.0rc6` & `Basalt v0.10.0` (`RTX PRO 5000 72 GB` **`9/9`** & `RTX PRO 4500 32 GB` **`8/8`**, [`v3.7.0` Report](./docs/releases/v3.7.0_report.md), `2026-12-19`), and same-day `Qwen4-35B-A3B` head-to-head receipts vs **`Basalt v0.8.0 (bb70ebecd4)`** on `RTX PRO 5000 72 GB` (`NVFP4` **`8/8`**, `INT8` **`7/8`**, total **`15/16`**) & `RTX PRO 4500 32 GB` (**`5/6`**) ([`v3.6.0` Showdown](./docs/benchmarks/rival_basalt_080_qwen4_20261218.md), `2026-12-18`) plus physical `RTX 5070 Ti 16 GB` ([`2026-12-16` receipt](./docs/benchmarks/rival_basalt_080_qwen4_20261216.md)).
+Verified with `compute-sanitizer --padding 65536` (`0 errors`), `8,436` Lean 4 theorems (`135` modules, `0 sorry`, `0` custom axioms, `0` modularity warnings, Critical Domain consts/fns/branches/loops `100.0%` guarded & verified / `0` magic literals, `107/107` faithfulness mutations killed), **`0-ULP` greedy/Top-K parity** (`Solo == MTP == DFlash2 == C=1..32 pc=6 == DMTP == --engram-ssd == JSON Grammar`), **`v3.7.0` `Muse-Glimmer-1.5-30B-NVFP4` `17/17` 3-way clean sweep** vs Official `muse-inference v0.1.0rc6` & `Basalt v0.10.0` (`RTX PRO 5000 72 GB` **`9/9`** & `RTX PRO 4500 32 GB` **`8/8`**, [`v3.7.0` Report](./docs/releases/v3.7.0_report.md), `2026-12-19`), and same-day `Qwen4-35B-A3B` head-to-head receipts vs **`Basalt v0.8.0 (bb70ebecd4)`** on `RTX PRO 5000 72 GB` (`NVFP4` **`8/8`**, `INT8` **`7/8`**, total **`15/16`**) & `RTX PRO 4500 32 GB` (**`5/6`**) ([`v3.6.0` Showdown](./docs/benchmarks/rival_basalt_080_qwen4_20261218.md), `2026-12-18`) plus physical `RTX 5070 Ti 16 GB` ([`2026-12-16` receipt](./docs/benchmarks/rival_basalt_080_qwen4_20261216.md)).
 *Glossary:* **NVFP4** = 4-bit Blackwell FP4 weights/KV · **DFlash2** = 5-layer block-diffusion speculative drafter · **DMTP** = `Qwen3.8` block-diffusion drafter (`0 B` extra head VRAM) · **Engram SSD** = `O_DIRECT`/`io_uring` NVMe offload for N-gram embeddings · **0-ULP** = bit-exact output match vs solo decode.
 
 ### 1. Workstation Tier (`NVIDIA RTX PRO 5000 72 GB` / `32 GB` Blackwell)
@@ -46,6 +46,7 @@ Three verified modes on physical `RTX 5070 Ti 16 GB` (`583 MiB` active desktop V
 | :--- | :---: | :---: | :---: |
 | Real `RTX 5070 Ti` Speed (`Official NVFP4`, `v3.3.0`) | **`10,195 tok/s`** (`16K` `auto` / `10,167` `0-ULP`) | **`190.9 tok/s`** Solo (`583 MiB` desktop) | **`497.9 tok/s`** shared `C=4` (`0 OOM`) |
 | **`Muse-Glimmer-1.5-30B`** + `DFlash2` + `BasinKV` ([**16 GB Recipe**](./docs/MUSE_GLIMMER_16GB_RECIPE.md)) | **`3,165 tok/s`** (`16K`) / **`2,273`** (`64K`) | **`35.9–43.2 tok/s`** Code · **`64.0–77.8`** JSON | **`14.56 GiB`** peak (`41/52`, `0-ULP`) |
+| **`Mistral-5-Nano` (`95B-A7B`)** + Elastic VMM ([`#1303`](./docs/benchmarks/nc_1303_16gb_elastic_vram_20261220.md)) | **`5,426 tok/s`** (`8K` `1.51 s`) | **`66.4–77.3 tok/s`** Code · **`70.0–72.4`** JSON | **`12.86 GiB`** (`119/512`, Elastic VMM) |
 
 *(Note: Context columns reflect `Official NVFP4` Bevy Spill + BasinKV + `--engram-ssd`; see full receipts in [`rival_basalt_080_qwen4_20261216.md`](./docs/benchmarks/rival_basalt_080_qwen4_20261216.md) and [`rtx5070ti_16gb_comprehensive_768_20261213.md`](./docs/benchmarks/rtx5070ti_16gb_comprehensive_768_20261213.md). `FLIST 3.0 bpw` runs `40/40 VRAM` Zero-Spill with even more Host RAM free.)*
 
@@ -53,7 +54,7 @@ Three verified modes on physical `RTX 5070 Ti 16 GB` (`583 MiB` active desktop V
 
 ## Why `LeanSonic`?
 
-1. **Formal Guardrails Against Blackwell Hardware Cliffs**: Hand-tuned CUDA kernels on `sm_120` routinely hit discrete cliffs—crossing the `64 KiB → 100 KiB` SMEM carveout boundary (shrinking L1 from `64 KiB` to `28 KiB`), `union Smem` stage aliasing, register spills (`STACK > 0`), or `1-ULP` reduction drift across looped/recurrent layers. Layer 1 (`spec/`) proves resource, non-aliasing, `O_DIRECT` alignment, and `0-ULP` laws across **`8,406` Lean 4 theorems** (`0 sorry`, `0` custom axioms) and generates Rust/CUDA headers directly.
+1. **Formal Guardrails Against Blackwell Hardware Cliffs**: Hand-tuned CUDA kernels on `sm_120` routinely hit discrete cliffs—crossing the `64 KiB → 100 KiB` SMEM carveout boundary (shrinking L1 from `64 KiB` to `28 KiB`), `union Smem` stage aliasing, register spills (`STACK > 0`), or `1-ULP` reduction drift across looped/recurrent layers. Layer 1 (`spec/`) proves resource, non-aliasing, `O_DIRECT` alignment, and `0-ULP` laws across **`8,436` Lean 4 theorems** (`0 sorry`, `0` custom axioms) and generates Rust/CUDA headers directly.
 2. **Zero-Human-Review Autonomous Optimization**: Locking human intent into an **Immutable Trust Core** (`Gate 0`: `Axioms.lean`, `ci/`, `.github/`, `CODEOWNERS`) allows AI agents to run an unattended **`Issue → PR → 5 Machine Gates → Merge → Release`** loop without reward hacking or cross-model regressions (`ChangeImpactAndNonInterference.lean`).
 3. **Zero Third-Party Rust Dependencies**: Pure Rust `std` workspace (`leansonic-core`, `leansonic-tuner`, `leansonic-cli`) with native CUDA Driver/NVRTC loading and opt-in zero-overhead NVTX v3 instrumentation (`--features nvtx`).
 
@@ -113,7 +114,7 @@ Full VRAM-tiered setup, lossless text-only repacking (`python3 tools/pack_inklin
 
 | Model / Drafter | Official Hugging Face Source | Native Format / Notes | Target VRAM |
 | :--- | :--- | :--- | :---: |
-| **Mistral-5-Nano (`NemoChonk-Nano-95B-A7B`)** | https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview | Algebraic `MXFP4→NVFP4` (`32` GDP + `8` DSA, `512` MoE + built-in 3-tok `MTP` + `DualSlotReplaySSM`, `INT8` 64K KV; `28.5 GiB` offload / `48.5 GiB` resident) | **32 – 72 GB+** |
+| **Mistral-5-Nano (`NemoChonk-Nano-95B-A7B`)** | https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview | Algebraic `MXFP4→NVFP4` (`32` GDP + `8` DSA, `512` MoE + built-in 3-tok `MTP` + Elastic VMM, `INT8` 64K KV; `12.9 GiB` 16 GB / `28.5 GiB` 32 GB / `48.5 GiB` 72 GB) | **16 – 72 GB+** |
 | **Qwen4-35B-A3B-NVFP4** | https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4 | ModelOpt NVFP4 MoE + `Preset B`/`A` (`20.09 GiB` VRAM; `16 GB` Bevy Spill + `--engram-ssd`, `1M` ctx on `32 GB` via `--kv nvfp4`) | **16 – 32 GB+** |
 | **Qwen4-35B-A3B-Dflash2** | https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2 | 5-layer Block-Diffusion drafter (`--drafter <dir>` + `TAPS`/`CurveK` `--spec auto`, Batched `C=1..32`, `0-ULP`) | +0.8 GB |
 | **Qwen4-35B-A3B-FP8 (Official)** | https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8 | Official OCP FP8 E4M3fn MoE + FP8 PLE Engram (`40/40` VRAM, up to `1M` FP16/NVFP4 KV on 72 GB) | 48 – 96 GB |
@@ -151,7 +152,7 @@ Runtime configuration is unified into a **Lean 4-verified, zero-dependency Self-
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ Layer 1: Lean 4 Formal Specification & Verified Codegen (`spec/`)            │
-│  • 8,406 theorems across 134 modules (`0 sorry`, `0` custom axioms)          │
+│  • 8,436 theorems across 135 modules (`0 sorry`, `0` custom axioms)          │
 │  • SM120 carveout, BasinKV, StateTier, O_DIRECT alignment, & 0-ULP proofs    │
 │  • `lake exe leansonic-gen ..` -> `generated_*.rs`, `.cuh`, & SSOT Markdown  │
 └──────────────────────────────────────┬───────────────────────────────────────┘

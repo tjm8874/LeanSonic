@@ -6697,6 +6697,46 @@ pub const fn nc_dsa_verify_idx_share_grid_x_1292_ir(pos0: u64, b: u64) -> u64 {
     (match (((pos0).saturating_add(b)).saturating_add(255u64)).checked_div(256u64) { Some(v) => v, None => 0u64 })
 }
 
+/// SSOT #1303: true when GPU total VRAM is in (0, 20 GiB], activating the 16 GB NemoChonk recipe.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_16gb_tier_active_1303_ir(total_vram_bytes: u64) -> bool {
+    (((0u64) < (total_vram_bytes)) && ((total_vram_bytes) <= (21474836480u64)))
+}
+
+/// SSOT #1303: returns offload headroom bytes (1,280 MiB for <=20 GiB GPUs, 2,048 MiB otherwise).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_offload_headroom_for_vram_1303_ir(total_vram_bytes: u64) -> u64 {
+    (if (((0u64) < (total_vram_bytes)) && ((total_vram_bytes) <= (21474836480u64))) { 1342177280u64 } else { 2147483648u64 })
+}
+
+/// SSOT #1303: step-boundary-only hysteresis Elastic VRAM decision (0=Hold, 1=Shrink, 2=Grow).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_elastic_vram_action_1303_ir(enabled: bool, at_step_boundary: bool, free_bytes: u64, low_wm: u64, high_wm: u64, cur_slots: u64, min_slots: u64, max_slots: u64, cooldown_rem: u64) -> u64 {
+    (if ((!(enabled)) || ((!(at_step_boundary)) || (((0u64) < (cooldown_rem)) || ((high_wm) <= (low_wm))))) { 0u64 } else { (if (((free_bytes) < (low_wm)) && ((min_slots) < (cur_slots))) { 1u64 } else { (if (((high_wm) <= (free_bytes)) && ((cur_slots) < (max_slots))) { 2u64 } else { 0u64 }) }) })
+}
+
+/// SSOT #1303: computes bounded next active VMM expert cache slots preserving [min_slots, max_slots].
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_elastic_next_slots_1303_ir(action: u64, cur_slots: u64, min_slots: u64, max_slots: u64, step_slots: u64) -> u64 {
+    ({ let lo: u64 = ({ let _a = min_slots; let _b = max_slots; if _a <= _b { _a } else { _b } }); (if ((action) == (1u64)) { ({ let _a = lo; let _b = (cur_slots).saturating_sub(step_slots); if _a >= _b { _a } else { _b } }) } else { (if ((action) == (2u64)) { ({ let _a = max_slots; let _b = (cur_slots).saturating_add(step_slots); if _a <= _b { _a } else { _b } }) } else { cur_slots }) }) })
+}
+
+/// SSOT #1303: returns exact CUDA VMM physical granule count needed for `slots * bytes_per_slot`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_elastic_vmm_granules_1303_ir(slots: u64, bytes_per_slot: u64, gran_bytes: u64) -> u64 {
+    ({ let _d = gran_bytes; if _d == 0u64 { 0u64 } else { ((slots).saturating_mul(bytes_per_slot)).div_ceil(_d) } })
+}
+
 /// SSOT #1296: 4-bit PLE compressed row bytes `(dim / 32) * 18` (`ple_quant.rs`).
 #[inline]
 #[rustfmt::skip]
