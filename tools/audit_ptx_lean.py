@@ -78,25 +78,156 @@ RE_PTX_FP_INSTR = re.compile(
     r'((?:\.[a-z0-9]+)+)\b',
     re.MULTILINE,
 )
-# Issue #1281 (SentryWard / WarpDRF): async-tx expect_tx balance & warp-primitive DRF masks
+# Issue #1281 / #1314 / #1315 (SentryWard / WarpDRF): async-tx expect_tx balance & warp-primitive DRF masks
 RE_PTX_EXPECT_TX = re.compile(
     r'\bmbarrier\.arrive\.expect_tx(?:\.[a-z0-9_]+)*\s+[^;]*?,\s*(0[xX][0-9a-fA-F]+|\d+)\s*;'
 )
-RE_PTX_BULK_TX_BYTES = re.compile(
-    r'(?:cp\.async\.bulk(?:\.tensor)?(?:\.[a-z0-9_:]+)*[^;]*?,\s*(0[xX][0-9a-fA-F]+|\d+)\s*;'
-    r'|//\s*@tx_bytes\s*=\s*(0[xX][0-9a-fA-F]+|\d+))'
+RE_PTX_BULK_INSTR = re.compile(
+    r'\b(cp\.async\.bulk(?:\.tensor)?(?:\.[a-z0-9_:]+)*)\s+([^;]+);'
 )
+RE_PTX_TX_ANNOT = re.compile(r'//\s*@tx_bytes\s*=\s*(0[xX][0-9a-fA-F]+|\d+)')
 RE_PTX_WARP_PRIM = re.compile(
     r'(?:^|[;\{\s])(@!?%[A-Za-z0-9_.$]+\s+)?'
     r'\b(shfl\.sync|vote\.sync|redux\.sync|bar\.warp\.sync)(?:\.[a-z0-9_]+)*\s+([^;\n"]+);'
 )
 RE_PTX_WARP_SUBMASK_OK = re.compile(r'//\s*@warp_submask_ok\b')
+RE_INLINE_ASM_HEAD = re.compile(r'\b(?:__asm__|asm)\s*(?:volatile\s*)?\(')
 PTX_FULL_WARP_MASK = 0xFFFFFFFF
+
+
+def _split_ptx_operands(operand_str: str) -> list[str]:
+    """Split a PTX operand list on top-level commas (respecting `[]` and `{}`)."""
+    ops: list[str] = []
+    buf: list[str] = []
+    depth_sq = 0
+    depth_br = 0
+    for ch in operand_str:
+        if ch == "[":
+            depth_sq += 1
+        elif ch == "]" and depth_sq > 0:
+            depth_sq -= 1
+        elif ch == "{":
+            depth_br += 1
+        elif ch == "}" and depth_br > 0:
+            depth_br -= 1
+        if ch == "," and depth_sq == 0 and depth_br == 0:
+            tok = "".join(buf).strip()
+            if tok:
+                ops.append(tok)
+            buf = []
+        else:
+            buf.append(ch)
+    tok = "".join(buf).strip()
+    if tok:
+        ops.append(tok)
+    return ops
+
+
+def _extract_bulk_tx_bytes(body: str) -> tuple[list[int], list[str]]:
+    """Extract statically verifiable byte counts from `cp.async.bulk` instructions (#1314).
+
+    For `cp.async.bulk ... [dst], [src], size, [mbar]`, reads `size` immediately
+    before `[mbar]`. Instructions whose transfer size cannot be determined statically
+    (e.g. dynamic register operand or `.tensor` TMA descriptor without literal byte
+    count) are returned in `unverified`.
+    """
+    verified: list[int] = []
+    unverified: list[str] = []
+    for m in RE_PTX_BULK_INSTR.finditer(body):
+        opcode = m.group(1)
+        ops = _split_ptx_operands(m.group(2))
+        if ".tensor" in opcode:
+            unverified.append(m.group(0).strip())
+            continue
+        size_tok: str | None = None
+        if "mbarrier" in opcode:
+            # Find the `[mbar]` operand (first bracketed operand at index >= 2) and take the operand right before it.
+            mbar_idx = next((idx for idx in range(2, len(ops)) if ops[idx].startswith("[")), None)
+            if mbar_idx is not None and mbar_idx >= 1:
+                size_tok = ops[mbar_idx - 1]
+        elif len(ops) >= 3:
+            size_tok = ops[2]
+        val = _ptx_parse_int(size_tok) if size_tok is not None else None
+        if val is not None:
+            verified.append(val)
+        else:
+            unverified.append(m.group(0).strip())
+    return verified, unverified
+
+
+def _extract_inline_asm_templates(src: str) -> list[str]:
+    """Extract concatenated PTX template strings from CUDA `asm` / `asm volatile` blocks (#1315).
+
+    Distinguishes string/char literals and backslash escapes so semicolons inside
+    quoted PTX instructions do not prematurely terminate matching, and stops at
+    the first top-level `:` (operand constraint separator) or closing `)`.
+    """
+    templates: list[str] = []
+    n = len(src)
+    pos = 0
+    while pos < n:
+        m = RE_INLINE_ASM_HEAD.search(src, pos)
+        if m is None:
+            break
+        i = m.end()
+        depth = 1
+        in_str = False
+        in_char = False
+        seen_colon = False
+        str_chunks: list[str] = []
+        cur_str: list[str] = []
+        while i < n and depth > 0:
+            ch = src[i]
+            if in_str:
+                if ch == "\\" and i + 1 < n:
+                    nxt = src[i + 1]
+                    if not seen_colon:
+                        if nxt == "n":
+                            cur_str.append("\n")
+                        elif nxt == "t":
+                            cur_str.append("\t")
+                        else:
+                            cur_str.append(nxt)
+                    i += 2
+                    continue
+                if ch == '"':
+                    in_str = False
+                    if not seen_colon:
+                        str_chunks.append("".join(cur_str))
+                    cur_str = []
+                elif not seen_colon:
+                    cur_str.append(ch)
+                i += 1
+                continue
+            if in_char:
+                if ch == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == "'":
+                    in_char = False
+                i += 1
+                continue
+            if ch == '"':
+                in_str = True
+                cur_str = []
+            elif ch == "'":
+                in_char = True
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            elif ch == ":" and depth == 1:
+                seen_colon = True
+            i += 1
+        if str_chunks:
+            templates.append("\n".join(str_chunks))
+        pos = i
+    return templates
 
 
 def audit_ptx_async_tx_1281(loc: str, raw_body: str) -> list[str]:
     """Audit SentryWard schedule-independent async-transaction expect_tx byte balance
-    and wait-before-consume ordering (`#1281`, `PtxKernelSafety.lean::asyncTxPhaseBalanced`)."""
+    and wait-before-consume ordering (`#1281`, `#1314`, `PtxKernelSafety.lean::asyncTxPhaseBalanced`)."""
     violations: list[str] = []
     if "mbarrier.arrive.expect_tx" not in raw_body:
         return violations
@@ -106,13 +237,30 @@ def audit_ptx_async_tx_1281(loc: str, raw_body: str) -> list[str]:
             f"{loc}: SentryWard async-tx violation: mbarrier.arrive.expect_tx has no matching mbarrier.try_wait (#1281)"
         )
     expect_vals = [int(m.group(1), 0) for m in RE_PTX_EXPECT_TX.finditer(body)]
-    bulk_vals = [
-        int(m.group(1) or m.group(2), 0)
-        for m in RE_PTX_BULK_TX_BYTES.finditer(raw_body)
-    ]
-    if expect_vals and bulk_vals and sum(expect_vals) != sum(bulk_vals):
+    instr_bulk_vals, unverified_bulk = _extract_bulk_tx_bytes(body)
+    annot_vals = [int(m.group(1), 0) for m in RE_PTX_TX_ANNOT.finditer(raw_body)]
+    if unverified_bulk:
         violations.append(
-            f"{loc}: SentryWard expect_tx byte mismatch: expected {sum(expect_vals)} B != issued bulk TX {sum(bulk_vals)} B (#1281)"
+            f"{loc}: SentryWard unverified cp.async.bulk transfer size (cannot statically verify byte count for `{unverified_bulk[0]}`, #1314)"
+        )
+    elif instr_bulk_vals:
+        instr_total = sum(instr_bulk_vals)
+        if annot_vals and sum(annot_vals) != instr_total:
+            violations.append(
+                f"{loc}: SentryWard @tx_bytes annotation mismatch: @tx_bytes={sum(annot_vals)} B != cp.async.bulk instruction {instr_total} B (#1314)"
+            )
+        if expect_vals and sum(expect_vals) != instr_total:
+            violations.append(
+                f"{loc}: SentryWard expect_tx byte mismatch: expected {sum(expect_vals)} B != issued bulk TX {instr_total} B (#1281, #1314)"
+            )
+    elif expect_vals and annot_vals:
+        if sum(expect_vals) != sum(annot_vals):
+            violations.append(
+                f"{loc}: SentryWard expect_tx byte mismatch: expected {sum(expect_vals)} B != @tx_bytes {sum(annot_vals)} B (#1281)"
+            )
+    elif expect_vals:
+        violations.append(
+            f"{loc}: SentryWard unverified expect_tx ({sum(expect_vals)} B): no verifiable cp.async.bulk instruction or @tx_bytes annotation (#1314)"
         )
     m_exp = RE_PTX_EXPECT_TX.search(body)
     if m_exp:
@@ -126,11 +274,11 @@ def audit_ptx_async_tx_1281(loc: str, raw_body: str) -> list[str]:
     return violations
 
 
-def audit_ptx_warp_drf_1281(loc: str, raw_body: str) -> list[str]:
-    """Audit WarpDRF participant-mask and non-divergent predicate contract (`#1281`,
+def audit_ptx_warp_drf_1281(loc: str, raw_body: str, *, allow_submask: bool = False) -> list[str]:
+    """Audit WarpDRF participant-mask and non-divergent predicate contract (`#1281`, `#1315`,
     `PtxKernelSafety.lean::warpPrimDrfSafe`) on shfl.sync/vote.sync/redux.sync/bar.warp.sync."""
     violations: list[str] = []
-    allow_submask = bool(RE_PTX_WARP_SUBMASK_OK.search(raw_body))
+    submask_ok = allow_submask or bool(RE_PTX_WARP_SUBMASK_OK.search(raw_body))
     body = strip_comments(raw_body)
     for m in RE_PTX_WARP_PRIM.finditer(body):
         pred, prim, operands = m.group(1), m.group(2), m.group(3)
@@ -149,7 +297,7 @@ def audit_ptx_warp_drf_1281(loc: str, raw_body: str) -> list[str]:
                 violations.append(
                     f"{loc}: WarpDRF zero membermask `{mask_tok}` on `{prim}` (#1281)"
                 )
-            elif norm != PTX_FULL_WARP_MASK and not allow_submask:
+            elif norm != PTX_FULL_WARP_MASK and not submask_ok:
                 violations.append(
                     f"{loc}: WarpDRF partial membermask `{mask_tok}` on `{prim}` (expected 0xffffffff or explicit @warp_submask_ok, #1281)"
                 )
@@ -1287,11 +1435,28 @@ def audit_source_text(label: str, raw_src: str) -> list[str]:
         if kname != "<snippet>":
             violations.extend(audit_uniform_barriers(loc, body))
 
-        # 7. Inline PTX SentryWard async-tx & WarpDRF participant-mask audit (#1281)
-        for m_asm in re.finditer(r'asm\s*(?:volatile\s*)?\(([^;]*?)\)\s*;', body, re.DOTALL):
-            asm_blob = " ".join(re.findall(r'"((?:\\.|[^"\\])*)"', m_asm.group(1)))
-            if asm_blob:
-                violations.extend(audit_ptx_warp_drf_1281(f"{loc}::inline_asm", asm_blob))
+        # 7. Inline PTX SentryWard async-tx & WarpDRF participant-mask audit (#1281, #1315)
+        for asm_blob in _extract_inline_asm_templates(body):
+            violations.extend(
+                audit_ptx_warp_drf_1281(
+                    f"{loc}::inline_asm",
+                    asm_blob,
+                    allow_submask=bool(RE_PTX_WARP_SUBMASK_OK.search(raw_src)),
+                )
+            )
+
+    # Also audit `__device__` helper preamble preceding the first `__global__` kernel (#1315)
+    first_global = RE_GLOBAL_KERNEL.search(src)
+    if first_global is not None and first_global.start() > 0:
+        preamble = src[: first_global.start()]
+        for asm_blob in _extract_inline_asm_templates(preamble):
+            violations.extend(
+                audit_ptx_warp_drf_1281(
+                    f"{label}::<helpers>::inline_asm",
+                    asm_blob,
+                    allow_submask=bool(RE_PTX_WARP_SUBMASK_OK.search(raw_src)),
+                )
+            )
 
     return violations
 
@@ -2129,8 +2294,97 @@ def run_self_test() -> int:
         if not res:
             print(f"[FAIL] #1281 SentryWard/WarpDRF mutant `{name}` was NOT caught!", file=sys.stderr)
             return 1
+
+    # Issue #1314: cp.async.bulk byte-count before [mbar], no double-counting, annotation cross-check & unverified check
+    bad_bulk_4096 = clean_1281.replace("8192, [mbar]", "4096, [mbar]")
+    bad_bulk_4096_no_annot = bad_bulk_4096.replace("// @tx_bytes = 8192", "")
+    bad_annot_4096 = clean_1281.replace("@tx_bytes = 8192", "@tx_bytes = 4096")
+    unverified_bulk_reg = clean_1281.replace("8192, [mbar]", "%r0, [mbar]")
+    mutants_1314 = [
+        ("bulk_4096_vs_expect_8192_1314.ptx", bad_bulk_4096),
+        ("bulk_4096_no_annot_1314.ptx", bad_bulk_4096_no_annot),
+        ("annot_4096_vs_bulk_8192_1314.ptx", bad_annot_4096),
+        ("bulk_unverified_reg_1314.ptx", unverified_bulk_reg),
+    ]
+    for name, src in mutants_1314:
+        res = audit_ptx_text(name, src)
+        if not res:
+            print(f"[FAIL] #1314 cp.async.bulk mutant `{name}` was NOT caught!", file=sys.stderr)
+            return 1
+    if not any("unverified" in msg for msg in audit_ptx_text("bulk_unverified_reg_1314.ptx", unverified_bulk_reg)):
+        print("[FAIL] #1314 dynamic register cp.async.bulk did not report unverified status!", file=sys.stderr)
+        return 1
+
+    # Issue #1315: inline PTX `asm` and `asm volatile` quote/escape-aware WarpDRF extraction
+    clean_inline_1315 = """
+    __device__ __forceinline__ unsigned int dev_redux_clean(unsigned int v) {
+        unsigned int r;
+        asm("redux.sync.max.u32 %0, %1, 0xffffffff;" : "=r"(r) : "r"(v));
+        return r;
+    }
+    __global__ void k_inline_warp_clean(unsigned int* out, unsigned int v) {
+        unsigned int r;
+        asm volatile("redux.sync.max.u32 %0, %1, 0xffffffff;\\n\\t" : "=r"(r) : "r"(v));
+        *out = dev_redux_clean(r);
+    }
+    """
+    res_clean_inline_1315 = audit_source_text("clean_inline_1315.cu", clean_inline_1315)
+    if res_clean_inline_1315:
+        print(f"[FAIL] #1315 clean inline asm/asm volatile case rejected: {res_clean_inline_1315}", file=sys.stderr)
+        return 1
+    mutants_1315_src = [
+        (
+            "inline_asm_zero_mask_1315.cu",
+            clean_inline_1315.replace(
+                'asm("redux.sync.max.u32 %0, %1, 0xffffffff;"',
+                'asm("redux.sync.max.u32 %0, %1, 0;"',
+            ),
+        ),
+        (
+            "inline_asm_partial_mask_1315.cu",
+            clean_inline_1315.replace(
+                'asm("redux.sync.max.u32 %0, %1, 0xffffffff;"',
+                'asm("redux.sync.max.u32 %0, %1, 0x0000ffff;"',
+            ),
+        ),
+        (
+            "inline_asm_volatile_zero_mask_1315.cu",
+            clean_inline_1315.replace(
+                'asm volatile("redux.sync.max.u32 %0, %1, 0xffffffff;\\n\\t"',
+                'asm volatile("redux.sync.max.u32 %0, %1, 0;\\n\\t"',
+            ),
+        ),
+        (
+            "inline_asm_volatile_partial_mask_1315.cu",
+            clean_inline_1315.replace(
+                'asm volatile("redux.sync.max.u32 %0, %1, 0xffffffff;\\n\\t"',
+                'asm volatile("redux.sync.max.u32 %0, %1, 0x0000ffff;\\n\\t"',
+            ),
+        ),
+    ]
+    for name, src in mutants_1315_src:
+        res = audit_source_text(name, src)
+        if not res:
+            print(f"[FAIL] #1315 inline asm mutant `{name}` was NOT caught!", file=sys.stderr)
+            return 1
+    mutants_1315_ptx = [
+        (
+            "expanded_redux_zero_mask_1315.ptx",
+            clean_1281.replace("redux.sync.max.u32 %r3, %r1, 0xffffffff;", "redux.sync.max.u32 %r3, %r1, 0;"),
+        ),
+        (
+            "expanded_redux_partial_mask_1315.ptx",
+            clean_1281.replace("redux.sync.max.u32 %r3, %r1, 0xffffffff;", "redux.sync.max.u32 %r3, %r1, 0x0000ffff;"),
+        ),
+    ]
+    for name, src in mutants_1315_ptx:
+        res = audit_ptx_text(name, src)
+        if not res:
+            print(f"[FAIL] #1315 expanded PTX mutant `{name}` was NOT caught!", file=sys.stderr)
+            return 1
     print(
-        f"[PASS] SentryWard async-tx & WarpDRF self-test (#1281): 1 clean + {len(mutants_1281)} mutants verified (100% kill rate)."
+        f"[PASS] SentryWard async-tx & WarpDRF self-test (#1281, #1314, #1315): "
+        f"2 clean + {len(mutants_1281) + len(mutants_1314) + len(mutants_1315_src) + len(mutants_1315_ptx)} mutants verified (100% kill rate)."
     )
     return 0
 
