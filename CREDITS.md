@@ -1760,3 +1760,10 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   `spec/LeanSonic/Proofs/PtxCfgUniformityWhnf1327.lean`) and static PTX CFG/sync auditor
   (`tools/ptx_cfg_sync_audit.py`, `tools/audit_ptx_lean.py`) were authored completely from scratch;
   zero external code was copied and zero external crate dependencies were added.
+- **Wide Speculative LM Head Projection & Memory-Budgeted Logits Tiling (`Strata` PR `#7827`, `Basalt` PR `#3855`, `vLLM` PR `#63564`, `SGLang` PR `#57404`, `MagicDec` `arXiv:2408.11049`, `SpecInfer` `arXiv:2305.09781`; LeanSonic `#1328`):**
+  Clean-room conceptual inspiration for widening single-sequence speculative verification LM Head
+  projection (`16 -> 32/64` rows) bounded strictly by pre-allocated scratch capacity (`mlp_gu_bf16`
+  post-layer-51 reuse with `+0 B` VRAM and `0-ULP` pinned `cuBLASLt` algorithm). LeanSonic's Lean 4
+  `LowRustIR` capacity/partition proofs (`spec/LeanSonic/Proofs/MuseGlimmerSsot1236.lean`),
+  `pin_algo_from_ref_n` (`muse_glimmer_gpu/cublaslt_nvfp4.rs`), and solo wide verify LM Head reuse
+  (`muse_glimmer_gpu/mod.rs`) were authored completely from scratch; zero external code was copied.

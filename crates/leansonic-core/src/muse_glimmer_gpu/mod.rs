@@ -41,6 +41,7 @@ use crate::generated_low_ir::{
     mg_splitkv_splits_1236_ir, mg_use_b16_splitk2_v370_ir, mg_use_basin_stage_1236_ir,
     mg_use_host_mapped_16gb_1293_ir, mg_use_lt_forward_v370_ir, mg_use_lt_lm_head_1260_ir,
     mg_use_lt_swiglu_v370_ir, mg_use_solo_splitkv_verify_1260_ir, mg_use_solo_w4a4_fused_1260_ir,
+    mg_wide_lm_head_tile_rows_1328_ir, mg_wide_lm_head_uses_mlp_gu_1328_ir,
     mg_wide_verify_bucket_width_1311_ir,
 };
 use crate::generated_spec::{
@@ -1448,6 +1449,11 @@ pub struct MuseGlimmerGpuEngine {
     use_graph: bool,
     decode_graph: Option<CapturedGraphExec>,
     verify_graphs: [Option<CapturedGraphExec>; MG_WIDE_VERIFY_BUCKETS_1311_SSOT],
+    /// `#1328`: LM Head tile width captured into each solo verify graph bucket (auto re-captures on change).
+    verify_graph_lm_tiles: [usize; MG_WIDE_VERIFY_BUCKETS_1311_SSOT],
+    /// `#1328`: enables aliasing dead post-layer-51 `mlp_gu_bf16` for wide solo LM Head (`32`/`64` rows, `+0 B` VRAM).
+    wide_lm_head_reuse: bool,
+    last_verify_lm_head_calls: usize,
     solo_adaptive: SoloAdaptiveVerifyController,
     batch_graphs: Vec<Option<CapturedGraphExec>>,
     batched_df2_splitkv_mode: BatchedDf2SplitKvMode,
@@ -2065,14 +2071,12 @@ impl MuseGlimmerGpuEngine {
                     );
                 }
             }
-            // Pre-cache LM Head at N=16 (`verify16` CUDA Graph!) and N=48,64 using `mlp_gu_bf16`
-            // ONLY when the output fits inside `mlp_gu_bf16.byte_len` (prevents OOB on small `chunk_cap`, #1293!).
+            // Pre-cache LM Head at N=16 (`verify16` CUDA Graph!) first, then pin N=32,48,64 (#1328)
+            // to N=16's exact `CublasLtMatmulAlgo` so K-reduction order stays bit-exact `0-ULP` across
+            // all wide verify widths (falling back to autotuning only if the driver rejects the ref algo).
             if let Some(sw) = lm_head.swiz_ptr() {
                 let lm_slice = [(lm_head.weight.ptr, sw)];
-                for n_tune in [16i32, 48, 64] {
-                    if (n_tune as usize) * MG_VOCAB * 4 > mlp_gu_bf16.byte_len {
-                        continue;
-                    }
+                if 16 * MG_VOCAB * 4 <= mlp_gu_bf16.byte_len {
                     let _ = lt.warmup_and_tune(
                         stream,
                         sync,
@@ -2082,10 +2086,47 @@ impl MuseGlimmerGpuEngine {
                         mlp_gu_bf16.ptr,
                         ws.ptr,
                         MG_VOCAB as i32,
-                        n_tune,
+                        16,
                         MG_D as i32,
                         false,
                     );
+                }
+                for n_tune in [32i32, 48, 64] {
+                    if (n_tune as usize) * MG_VOCAB * 4 > mlp_gu_bf16.byte_len {
+                        continue;
+                    }
+                    let pinned = lt
+                        .pin_algo_from_ref_n(
+                            stream,
+                            sync,
+                            lm_head.weight.ptr,
+                            sw,
+                            x0_u8.ptr,
+                            x0_sc_swiz.ptr,
+                            mlp_gu_bf16.ptr,
+                            ws.ptr,
+                            MG_VOCAB as i32,
+                            16,
+                            n_tune,
+                            MG_D as i32,
+                            false,
+                        )
+                        .unwrap_or(false);
+                    if !pinned {
+                        let _ = lt.warmup_and_tune(
+                            stream,
+                            sync,
+                            &lm_slice,
+                            x0_u8.ptr,
+                            x0_sc_swiz.ptr,
+                            mlp_gu_bf16.ptr,
+                            ws.ptr,
+                            MG_VOCAB as i32,
+                            n_tune,
+                            MG_D as i32,
+                            false,
+                        );
+                    }
                 }
             }
         }
@@ -2174,6 +2215,11 @@ impl MuseGlimmerGpuEngine {
             use_graph,
             decode_graph: None,
             verify_graphs: [None, None, None, None, None, None],
+            verify_graph_lm_tiles: [0; MG_WIDE_VERIFY_BUCKETS_1311_SSOT],
+            wide_lm_head_reuse: std::env::var("LEANSONIC_MG_WIDE_LM_HEAD")
+                .map(|v| v != "0")
+                .unwrap_or(true),
+            last_verify_lm_head_calls: 0,
             solo_adaptive: SoloAdaptiveVerifyController::new(sm_count),
             batch_graphs: Vec::new(),
             batched_df2_splitkv_mode: BatchedDf2SplitKvMode::PrunedAlign4,
@@ -2372,8 +2418,109 @@ impl MuseGlimmerGpuEngine {
         if !effective {
             self.decode_graph = None;
             self.verify_graphs = [None, None, None, None, None, None];
+            self.verify_graph_lm_tiles = [0; MG_WIDE_VERIFY_BUCKETS_1311_SSOT];
             self.batch_graphs.clear();
         }
+    }
+
+    /// Toggles `#1328` dead `mlp_gu_bf16` reuse for wide solo verify LM Head (`32`/`64` rows).
+    /// Invalidates cached solo verify CUDA Graphs whenever the selection changes.
+    pub fn set_wide_lm_head_reuse(&mut self, enable: bool) {
+        if self.wide_lm_head_reuse != enable {
+            self.wide_lm_head_reuse = enable;
+            self.verify_graphs = [None, None, None, None, None, None];
+            self.verify_graph_lm_tiles = [0; MG_WIDE_VERIFY_BUCKETS_1311_SSOT];
+        }
+    }
+
+    /// Total solo-verify LM Head projections executed since the last `reset()` (`#1328`).
+    pub fn last_verify_lm_head_calls(&self) -> usize {
+        self.last_verify_lm_head_calls
+    }
+
+    /// Selects the solo-verify LM Head projection tile width (`64`, `32`, or `min(verify_k, 16)`)
+    /// and output logits buffer pointer (`mlp_gu_bf16` when wide, else `verify_logits`), governed
+    /// by Lean 4 LowRustIR (`mg_wide_lm_head_tile_rows_1328_ir`, `#1328`).
+    fn select_solo_verify_lm_head_tile(&self, verify_k: usize) -> (usize, CUdeviceptr) {
+        let fallback_ptr = self.df2.as_ref().unwrap().verify_logits.ptr;
+        let fallback_tile = verify_k.min(DF2_BLOCK);
+        let lt_eligible = self.cublaslt.is_some()
+            && self.lt_ws.is_some()
+            && self.lm_head.swiz_ptr().is_some()
+            && mg_use_lt_lm_head_1260_ir(
+                verify_k as u64,
+                MG_VOCAB as u64,
+                MG_D as u64,
+                self.chunk_cap as u64,
+            );
+        let tile = mg_wide_lm_head_tile_rows_1328_ir(
+            verify_k as u64,
+            self.mlp_gu_bf16.byte_len as u64,
+            self.splitkv_m.byte_len as u64,
+            lt_eligible,
+            self.wide_lm_head_reuse,
+        ) as usize;
+        if mg_wide_lm_head_uses_mlp_gu_1328_ir(tile as u64) {
+            let pad_rows = mg_lt_pad16_v370_ir(tile as u64) as usize;
+            let need_logits = pad_rows
+                .checked_mul(MG_VOCAB)
+                .and_then(|v| v.checked_mul(4));
+            let need_argmax = tile
+                .checked_mul(MG_ARGMAX_TILES_SSOT)
+                .and_then(|v| v.checked_mul(8));
+            let disjoint_and_aligned = self.mlp_gu_bf16.ptr.is_multiple_of(16)
+                && self.mlp_gu_bf16.ptr != self.norm_buf.ptr
+                && self.mlp_gu_bf16.ptr != self.x0_u8.ptr
+                && self.mlp_gu_bf16.ptr != self.splitkv_m.ptr;
+            if let (Some(nl), Some(na)) = (need_logits, need_argmax) {
+                if disjoint_and_aligned
+                    && nl <= self.mlp_gu_bf16.byte_len
+                    && na <= self.splitkv_m.byte_len
+                {
+                    return (tile, self.mlp_gu_bf16.ptr);
+                }
+            }
+        }
+        (fallback_tile, fallback_ptr)
+    }
+
+    /// Records the solo-verify LM Head + fused `scale_argmax` tail on `stream` (`#1328`), shared
+    /// identically by CUDA Graph capture and eager execution. Returns the number of projections.
+    fn record_solo_verify_lm_head_on_stream(
+        &self,
+        stream: CUstream,
+        verify_k: usize,
+        tile_cap: usize,
+        logits_ptr: CUdeviceptr,
+        target_ids_ptr: CUdeviceptr,
+    ) -> Result<usize, String> {
+        let step = tile_cap.max(1);
+        let mut off = 0usize;
+        let mut calls = 0usize;
+        while off < verify_k {
+            let tile = (verify_k - off).min(step);
+            let norm_ptr = self.norm_buf.ptr + (off * MG_D * 2) as u64;
+            let tgt_ptr = target_ids_ptr + (off * 4) as u64;
+            let lm_row_scales = self.launch_nvfp4_gemv_unscaled(
+                stream,
+                &self.lm_head,
+                norm_ptr,
+                logits_ptr,
+                MG_VOCAB as i32,
+                MG_D as i32,
+                tile as u32,
+            )?;
+            self.launch_fused_scale_argmax(
+                stream,
+                logits_ptr,
+                lm_row_scales,
+                tgt_ptr,
+                tile as u32,
+            )?;
+            off += tile;
+            calls += 1;
+        }
+        Ok(calls)
     }
 
     pub fn reset(&mut self) {
@@ -2384,6 +2531,7 @@ impl MuseGlimmerGpuEngine {
         self.written_high_water = 0;
         self.recent_tokens.clear();
         self.last_pattern_skip_cycles = 0;
+        self.last_verify_lm_head_calls = 0;
         if let Some(p0) = self.slot_pos.first_mut() {
             *p0 = 0;
         }
@@ -6655,18 +6803,21 @@ impl MuseGlimmerGpuEngine {
     }
 
     /// Runs or lazily captures the position-independent solo verify CUDA Graph for bucket
-    /// `bucket_idx ∈ 0..6` (`verify_k ∈ {2, 4, 8, 16, 32, 64}`, `#1260` / `#1311`). Returns `true`
-    /// if a new graph was captured on this call (so online timing excludes capture overhead).
+    /// `bucket_idx ∈ 0..6` (`verify_k ∈ {2, 4, 8, 16, 32, 64}`, `#1260` / `#1311` / `#1328`).
+    /// Returns `true` if a new graph was captured on this call (so online timing excludes capture overhead).
     fn run_or_capture_solo_verify(
         &mut self,
         stream: CUstream,
         bucket_idx: usize,
     ) -> Result<bool, String> {
         let verify_k = mg_wide_verify_bucket_width_1311_ir(bucket_idx as u64) as usize;
+        let (lm_tile_cap, lm_logits_ptr) = self.select_solo_verify_lm_head_tile(verify_k);
         let mut captured = false;
-        if self.use_graph && self.verify_graphs[bucket_idx].is_none() {
+        if self.use_graph
+            && (self.verify_graphs[bucket_idx].is_none()
+                || self.verify_graph_lm_tiles[bucket_idx] != lm_tile_cap)
+        {
             let draft_ids_ptr = self.df2.as_ref().unwrap().draft_ids_buf.ptr;
-            let verify_logits_ptr = self.df2.as_ref().unwrap().verify_logits.ptr;
             let target_ids_ptr = self.df2.as_ref().unwrap().target_ids_buf.ptr;
             let graph = CapturedGraphExec::capture(&self.ctx, |gstream| {
                 self.record_forward_on_stream(gstream, verify_k, -1, draft_ids_ptr, false, 0)?;
@@ -6702,40 +6853,25 @@ impl MuseGlimmerGpuEngine {
                         )?;
                     }
                 }
-                let mut off = 0usize;
-                while off < verify_k {
-                    let tile = (verify_k - off).min(DF2_BLOCK);
-                    let norm_ptr = self.norm_buf.ptr + (off * MG_D * 2) as u64;
-                    let tgt_ptr = target_ids_ptr + (off * 4) as u64;
-                    let lm_row_scales = self.launch_nvfp4_gemv_unscaled(
-                        gstream,
-                        &self.lm_head,
-                        norm_ptr,
-                        verify_logits_ptr,
-                        MG_VOCAB as i32,
-                        MG_D as i32,
-                        tile as u32,
-                    )?;
-                    self.launch_fused_scale_argmax(
-                        gstream,
-                        verify_logits_ptr,
-                        lm_row_scales,
-                        tgt_ptr,
-                        tile as u32,
-                    )?;
-                    off += tile;
-                }
+                let _ = self.record_solo_verify_lm_head_on_stream(
+                    gstream,
+                    verify_k,
+                    lm_tile_cap,
+                    lm_logits_ptr,
+                    target_ids_ptr,
+                )?;
                 Ok(())
             })?;
             self.verify_graphs[bucket_idx] = Some(graph);
+            self.verify_graph_lm_tiles[bucket_idx] = lm_tile_cap;
             captured = true;
         }
 
         if let Some(ref graph) = self.verify_graphs[bucket_idx] {
             graph.replay()?;
+            self.last_verify_lm_head_calls += verify_k.div_ceil(lm_tile_cap.max(1));
         } else {
             let draft_ids_ptr = self.df2.as_ref().unwrap().draft_ids_buf.ptr;
-            let verify_logits_ptr = self.df2.as_ref().unwrap().verify_logits.ptr;
             let target_ids_ptr = self.df2.as_ref().unwrap().target_ids_buf.ptr;
             self.record_forward_on_stream(stream, verify_k, -1, draft_ids_ptr, false, 0)?;
             {
@@ -6770,29 +6906,14 @@ impl MuseGlimmerGpuEngine {
                     )?;
                 }
             }
-            let mut off = 0usize;
-            while off < verify_k {
-                let tile = (verify_k - off).min(DF2_BLOCK);
-                let norm_ptr = self.norm_buf.ptr + (off * MG_D * 2) as u64;
-                let tgt_ptr = target_ids_ptr + (off * 4) as u64;
-                let lm_row_scales = self.launch_nvfp4_gemv_unscaled(
-                    stream,
-                    &self.lm_head,
-                    norm_ptr,
-                    verify_logits_ptr,
-                    MG_VOCAB as i32,
-                    MG_D as i32,
-                    tile as u32,
-                )?;
-                self.launch_fused_scale_argmax(
-                    stream,
-                    verify_logits_ptr,
-                    lm_row_scales,
-                    tgt_ptr,
-                    tile as u32,
-                )?;
-                off += tile;
-            }
+            let calls = self.record_solo_verify_lm_head_on_stream(
+                stream,
+                verify_k,
+                lm_tile_cap,
+                lm_logits_ptr,
+                target_ids_ptr,
+            )?;
+            self.last_verify_lm_head_calls += calls;
         }
         Ok(captured)
     }
@@ -8582,5 +8703,520 @@ mod tests {
                 "[1311-ABBA] {label}: A={ma:.2} -> B={mb:.2} tok/s ({pct:+.2}%, wins={wins}/{rounds})"
             );
         }
+    }
+
+    #[test]
+    fn mg_1328_wide_lm_head_ssot_768_grid() {
+        let splitkv_m_bytes = (MG_MAX_SPLITKV_SPLITS_SSOT * DF2_BLOCK * MG_HEADS * 4) as u64;
+        assert_eq!(splitkv_m_bytes, 131_072);
+        let mut checked = 0usize;
+        for cc_step in 1u64..=32u64 {
+            let chunk_cap = cc_step * 64;
+            let mlp_gu_bytes = chunk_cap * (MG_FUSED_GATE_UP_DIM_SSOT as u64) * 2;
+            for &verify_k in &[2u64, 4, 8, 16, 32, 64] {
+                for &lt_ok in &[false, true] {
+                    for &allow_wide in &[false, true] {
+                        let tile = mg_wide_lm_head_tile_rows_1328_ir(
+                            verify_k,
+                            mlp_gu_bytes,
+                            splitkv_m_bytes,
+                            lt_ok,
+                            allow_wide,
+                        );
+                        let uses_gu = mg_wide_lm_head_uses_mlp_gu_1328_ir(tile);
+                        assert!(tile > 0 && tile <= verify_k && tile <= 64);
+                        if !lt_ok || !allow_wide || chunk_cap <= 320 || verify_k <= 16 {
+                            assert_eq!(tile, verify_k.min(16));
+                            assert!(!uses_gu);
+                        } else if chunk_cap <= 640 || verify_k == 32 {
+                            assert_eq!(tile, 32);
+                            assert!(uses_gu);
+                        } else {
+                            assert_eq!(tile, 64);
+                            assert!(uses_gu);
+                        }
+                        if uses_gu {
+                            let pad16 = mg_lt_pad16_v370_ir(tile);
+                            assert!(pad16 * (MG_VOCAB as u64) * 4 <= mlp_gu_bytes);
+                            assert!(tile * (MG_ARGMAX_TILES_SSOT as u64) * 8 <= splitkv_m_bytes);
+                        }
+                        // Verify exact unique row coverage of 0..verify_k
+                        let mut covered = vec![0usize; verify_k as usize];
+                        let mut off = 0u64;
+                        let mut calls = 0u64;
+                        while off < verify_k {
+                            let step = (verify_k - off).min(tile);
+                            for r in off..(off + step) {
+                                covered[r as usize] += 1;
+                            }
+                            off += step;
+                            calls += 1;
+                        }
+                        assert!(covered.iter().all(|&c| c == 1));
+                        if verify_k == 64 && lt_ok && allow_wide {
+                            let expected_calls = if chunk_cap >= 704 {
+                                1
+                            } else if chunk_cap >= 384 {
+                                2
+                            } else {
+                                4
+                            };
+                            assert_eq!(calls, expected_calls);
+                        }
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 768);
+    }
+
+    #[test]
+    #[ignore = "requires physical Blackwell GPU and Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2 weights"]
+    fn mg_1328_gpu_wide_lm_head_0ulp_and_abba() {
+        let model_dir = std::env::var("MG_MODEL_DIR")
+            .unwrap_or_else(|_| "/models/canonical/muse-glimmer-1.5-30b-nvfp4".to_string());
+        let rounds: usize = std::env::var("MG_1328_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let n_gen: usize = std::env::var("MG_1328_NGEN")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(256);
+        let sanitizer_only = std::env::var("MG_1328_SANITIZER").ok().as_deref() == Some("1");
+
+        let tok = crate::qwen_bpe::QwenBpeTokenizer::load_from_file(
+            Path::new(&model_dir).join("tokenizer.json"),
+        )
+        .expect("load Muse-Glimmer tokenizer");
+        let mut eng = MuseGlimmerGpuEngine::load_from_dir(Path::new(&model_dir), 4096)
+            .expect("load Muse-Glimmer engine");
+        assert!(
+            eng.load_dflash2_from_dir(Path::new(&model_dir))
+                .expect("load DFlash-2 assistant"),
+            "DFlash-2 assistant must be present"
+        );
+        eng.set_pattern_extrap(true);
+
+        let (vram_free_start, vram_total) = eng.vram_mem_info().expect("vram info");
+        println!(
+            "[1328-SETUP] device=`{}` chunk_cap={} mlp_gu_bf16={} B splitkv_m={} B vram_used={:.2}/{:.2} GiB",
+            eng.ctx.device_name,
+            eng.chunk_cap,
+            eng.mlp_gu_bf16.byte_len,
+            eng.splitkv_m.byte_len,
+            (vram_total - vram_free_start) as f64 / (1024.0 * 1024.0 * 1024.0),
+            vram_total as f64 / (1024.0 * 1024.0 * 1024.0),
+        );
+
+        let encode_chat = |user_text: &str| -> Vec<u32> {
+            let mut ids = Vec::with_capacity(256);
+            ids.push(crate::generated_spec::MG_TOK_BOS_SSOT);
+            ids.push(crate::generated_spec::MG_TOK_START_SSOT);
+            ids.extend(tok.encode_plain("system"));
+            ids.push(crate::generated_spec::MG_TOK_MESSAGE_SSOT);
+            ids.extend(tok.encode_plain(
+                "You are a concise assistant.\n\nReasoning strength: 0.\n\n# Valid recipients: \"self\", \"user\".",
+            ));
+            ids.push(crate::generated_spec::MG_TOK_EOT_SSOT);
+            ids.push(crate::generated_spec::MG_TOK_START_SSOT);
+            ids.extend(tok.encode_plain("user"));
+            ids.push(crate::generated_spec::MG_TOK_MESSAGE_SSOT);
+            ids.extend(tok.encode_plain(user_text));
+            ids.push(crate::generated_spec::MG_TOK_EOT_SSOT);
+            ids.push(crate::generated_spec::MG_TOK_START_SSOT);
+            ids.extend(tok.encode_plain("assistant to=user"));
+            ids.push(crate::generated_spec::MG_TOK_MESSAGE_SSOT);
+            ids
+        };
+
+        // 1. Direct 0-ULP raw FP32 logits, row-scale & scaled FP32 logits parity + CUDA Event tail timing at B=32 & B=64
+        let seed_prompt = encode_chat("Repeat this exact JSON object 30 times:\n{\"status\":\"ok\",\"region\":\"us-west\",\"code\":200}");
+        eng.reset();
+        let _ = eng.prefill_tokens(&seed_prompt).expect("seed prefill");
+        let stream = eng.ctx.compute_stream;
+        let draft_ids_ptr = eng.df2.as_ref().unwrap().draft_ids_buf.ptr;
+        let target_ids_ptr = eng.df2.as_ref().unwrap().target_ids_buf.ptr;
+        let mut fake_ids = [0i32; 64];
+        for (i, slot) in fake_ids.iter_mut().enumerate() {
+            *slot = seed_prompt[i % seed_prompt.len()] as i32;
+        }
+        unsafe {
+            eng.df2
+                .as_ref()
+                .unwrap()
+                .draft_ids_buf
+                .copy_from_host_bytes(core::slice::from_raw_parts(
+                    fake_ids.as_ptr().cast::<u8>(),
+                    64 * 4,
+                ))
+                .expect("upload draft ids");
+        }
+        for &verify_k in &[32usize, 64usize] {
+            eng.record_forward_on_stream(stream, verify_k, -1, draft_ids_ptr, false, 0)
+                .expect("forward");
+            // Final RMSNorm -> norm_buf [verify_k, D]
+            {
+                let mut xp = eng.h_buf.ptr;
+                let mut wp = eng.final_norm.ptr;
+                let mut yp = eng.norm_buf.ptr;
+                let mut eps = MG_EPS_NORM;
+                let mut centered: i32 = 0;
+                let mut params: [*mut c_void; 5] = [
+                    (&mut xp as *mut CUdeviceptr).cast(),
+                    (&mut wp as *mut CUdeviceptr).cast(),
+                    (&mut yp as *mut CUdeviceptr).cast(),
+                    (&mut eps as *mut f32).cast(),
+                    (&mut centered as *mut i32).cast(),
+                ];
+                unsafe {
+                    check_cu(
+                        (eng.ctx.api.cuLaunchKernel)(
+                            eng.fns.rmsnorm,
+                            1,
+                            verify_k as u32,
+                            1,
+                            256,
+                            1,
+                            1,
+                            0,
+                            stream,
+                            params.as_mut_ptr(),
+                            core::ptr::null_mut(),
+                        ),
+                        "rmsnorm_1328_parity",
+                    )
+                    .expect("rmsnorm");
+                }
+            }
+            eng.ctx.sync_compute().expect("sync norm");
+
+            // Arm A: 16-row tiled reference -> capture raw logits, row scales, scaled logits, argmax ids
+            let mut raw_a = vec![0f32; verify_k * MG_VOCAB];
+            let mut scales_a = vec![0f32; verify_k];
+            let mut ids_a = vec![0i32; verify_k];
+            let vlogits_ptr = eng.df2.as_ref().unwrap().verify_logits.ptr;
+            let mut off = 0usize;
+            while off < verify_k {
+                let tile = (verify_k - off).min(DF2_BLOCK);
+                let np = eng.norm_buf.ptr + (off * MG_D * 2) as u64;
+                let tp = target_ids_ptr + (off * 4) as u64;
+                let rs = eng
+                    .launch_nvfp4_gemv_unscaled(
+                        stream,
+                        &eng.lm_head,
+                        np,
+                        vlogits_ptr,
+                        MG_VOCAB as i32,
+                        MG_D as i32,
+                        tile as u32,
+                    )
+                    .expect("lm A");
+                eng.launch_fused_scale_argmax(stream, vlogits_ptr, rs, tp, tile as u32)
+                    .expect("argmax A");
+                eng.ctx.sync_compute().expect("sync A");
+                unsafe {
+                    eng.df2
+                        .as_ref()
+                        .unwrap()
+                        .verify_logits
+                        .copy_to_host_bytes(core::slice::from_raw_parts_mut(
+                            raw_a[off * MG_VOCAB..(off + tile) * MG_VOCAB]
+                                .as_mut_ptr()
+                                .cast::<u8>(),
+                            tile * MG_VOCAB * 4,
+                        ))
+                        .expect("d2h raw A");
+                    if rs.is_some() {
+                        eng.x0_gs
+                            .copy_to_host_bytes(core::slice::from_raw_parts_mut(
+                                scales_a[off..off + tile].as_mut_ptr().cast::<u8>(),
+                                tile * 4,
+                            ))
+                            .expect("d2h sc A");
+                    }
+                }
+                off += tile;
+            }
+            unsafe {
+                eng.df2
+                    .as_ref()
+                    .unwrap()
+                    .target_ids_buf
+                    .copy_to_host_bytes(core::slice::from_raw_parts_mut(
+                        ids_a.as_mut_ptr().cast::<u8>(),
+                        verify_k * 4,
+                    ))
+                    .expect("d2h ids A");
+            }
+
+            // Arm B: wide `mlp_gu_bf16` projection -> capture raw logits, row scales, argmax ids
+            eng.set_wide_lm_head_reuse(true);
+            let (tile_b, ptr_b) = eng.select_solo_verify_lm_head_tile(verify_k);
+            assert_eq!(tile_b, verify_k, "expected full-width tile on PRO4500/5000");
+            assert_eq!(ptr_b, eng.mlp_gu_bf16.ptr);
+            let mut raw_b = vec![0f32; verify_k * MG_VOCAB];
+            let mut scales_b = vec![0f32; verify_k];
+            let mut ids_b = vec![0i32; verify_k];
+            let rs_b = eng
+                .launch_nvfp4_gemv_unscaled(
+                    stream,
+                    &eng.lm_head,
+                    eng.norm_buf.ptr,
+                    ptr_b,
+                    MG_VOCAB as i32,
+                    MG_D as i32,
+                    verify_k as u32,
+                )
+                .expect("lm B");
+            eng.launch_fused_scale_argmax(stream, ptr_b, rs_b, target_ids_ptr, verify_k as u32)
+                .expect("argmax B");
+            eng.ctx.sync_compute().expect("sync B");
+            unsafe {
+                eng.mlp_gu_bf16
+                    .copy_to_host_bytes(core::slice::from_raw_parts_mut(
+                        raw_b.as_mut_ptr().cast::<u8>(),
+                        verify_k * MG_VOCAB * 4,
+                    ))
+                    .expect("d2h raw B");
+                if rs_b.is_some() {
+                    eng.x0_gs
+                        .copy_to_host_bytes(core::slice::from_raw_parts_mut(
+                            scales_b.as_mut_ptr().cast::<u8>(),
+                            verify_k * 4,
+                        ))
+                        .expect("d2h sc B");
+                }
+                eng.df2
+                    .as_ref()
+                    .unwrap()
+                    .target_ids_buf
+                    .copy_to_host_bytes(core::slice::from_raw_parts_mut(
+                        ids_b.as_mut_ptr().cast::<u8>(),
+                        verify_k * 4,
+                    ))
+                    .expect("d2h ids B");
+            }
+            let raw_mismatches = raw_a
+                .iter()
+                .zip(raw_b.iter())
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            let scale_mismatches = scales_a
+                .iter()
+                .zip(scales_b.iter())
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            let mut max_abs_diff = 0.0f32;
+            let mut scaled_mismatches = 0usize;
+            for r in 0..verify_k {
+                let sa = scales_a[r];
+                let sb = scales_b[r];
+                for v in 0..MG_VOCAB {
+                    let la = raw_a[r * MG_VOCAB + v] * sa;
+                    let lb = raw_b[r * MG_VOCAB + v] * sb;
+                    if la.to_bits() != lb.to_bits() {
+                        scaled_mismatches += 1;
+                    }
+                    let d = (la - lb).abs();
+                    if d > max_abs_diff {
+                        max_abs_diff = d;
+                    }
+                }
+            }
+            let id_mismatches = ids_a
+                .iter()
+                .zip(ids_b.iter())
+                .filter(|(a, b)| a != b)
+                .count();
+            println!(
+                "[1328-LOGITS-PARITY] B={verify_k} tile_A=16 tile_B={tile_b}: raw_bit_diff={raw_mismatches} scale_bit_diff={scale_mismatches} scaled_bit_diff={scaled_mismatches} max_abs={max_abs_diff:.3e} id_diff={id_mismatches}"
+            );
+            assert_eq!(scale_mismatches, 0, "row scale mismatch at B={verify_k}");
+            assert_eq!(
+                raw_mismatches, 0,
+                "raw FP32 logits mismatch at B={verify_k}"
+            );
+            assert_eq!(
+                scaled_mismatches, 0,
+                "scaled FP32 logits mismatch at B={verify_k}"
+            );
+            assert_eq!(id_mismatches, 0, "argmax ID mismatch at B={verify_k}");
+
+            // CUDA Event timing for quant + LM Head + scale-argmax tail (median of 21 samples)
+            if !sanitizer_only {
+                let mut ev_start: CUevent = core::ptr::null_mut();
+                let mut ev_end: CUevent = core::ptr::null_mut();
+                unsafe {
+                    check_cu((eng.ctx.api.cuEventCreate)(&mut ev_start, 0), "ev_s").unwrap();
+                    check_cu((eng.ctx.api.cuEventCreate)(&mut ev_end, 0), "ev_e").unwrap();
+                }
+                let time_tail = |tile_cap: usize, lptr: CUdeviceptr| -> f64 {
+                    for _ in 0..3 {
+                        let _ = eng.record_solo_verify_lm_head_on_stream(
+                            stream,
+                            verify_k,
+                            tile_cap,
+                            lptr,
+                            target_ids_ptr,
+                        );
+                    }
+                    eng.ctx.sync_compute().unwrap();
+                    let mut samples = Vec::with_capacity(21);
+                    for _ in 0..21 {
+                        unsafe {
+                            check_cu((eng.ctx.api.cuEventRecord)(ev_start, stream), "rec_s")
+                                .unwrap();
+                        }
+                        let _ = eng.record_solo_verify_lm_head_on_stream(
+                            stream,
+                            verify_k,
+                            tile_cap,
+                            lptr,
+                            target_ids_ptr,
+                        );
+                        unsafe {
+                            check_cu((eng.ctx.api.cuEventRecord)(ev_end, stream), "rec_e").unwrap();
+                            check_cu((eng.ctx.api.cuEventSynchronize)(ev_end), "sync_e").unwrap();
+                            let mut ms = 0.0f32;
+                            let elapsed_fn =
+                                eng.ctx.api.cuEventElapsedTime.expect("cuEventElapsedTime");
+                            check_cu(elapsed_fn(&mut ms, ev_start, ev_end), "elapsed").unwrap();
+                            samples.push(ms as f64);
+                        }
+                    }
+                    samples.sort_by(|x, y| x.total_cmp(y));
+                    samples[samples.len() / 2]
+                };
+                let ms_a = time_tail(DF2_BLOCK, vlogits_ptr);
+                let ms_b = time_tail(tile_b, ptr_b);
+                let red_pct = (ms_a - ms_b) / ms_a * 100.0;
+                println!(
+                    "[1328-TAIL-EVENT] B={verify_k}: A(16x{})={ms_a:.3} ms -> B({tile_b}x{})={ms_b:.3} ms (reduction={red_pct:+.2}%)",
+                    verify_k.div_ceil(DF2_BLOCK),
+                    verify_k.div_ceil(tile_b),
+                );
+                unsafe {
+                    let _ = (eng.ctx.api.cuEventDestroy_v2)(ev_start);
+                    let _ = (eng.ctx.api.cuEventDestroy_v2)(ev_end);
+                }
+            }
+        }
+
+        // 2. E2E 5-workload 0-ULP parity + projection counts + Graph ON/OFF + 6-round interleaved ABBA
+        let cases: [(&str, &str); 5] = [
+            (
+                "Structured JSON (Periodic)",
+                "Output a JSON array of 30 identical health-check entries with no commentary:\n[{\"service\": \"leansonic\", \"status\": \"ok\", \"healthy\": true, \"region\": \"us-west\"}, {\"service\": \"leansonic\", \"status\": \"ok\", \"healthy\": true, \"region\": \"us-west\"}, {\"service\": \"leansonic\", \"status\": \"ok\", \"healthy\": true, \"region\": \"us-west\"}, ",
+            ),
+            (
+                "Verbatim Config Copy (YAML)",
+                "Repeat the following YAML block verbatim six times with no commentary:\nservice:\n  name: leansonic-blackwell\n  precision: nvfp4\n  attention: gqa16-swa2048\n  speculative:\n    drafter: dflash2\n    wide_verify: 64\n  metrics:\n    zero_ulp: true\n    memcheck_errors: 0\n    stack_spills: 0\n",
+            ),
+            (
+                "Structured JSON (Incrementing ID)",
+                "Output a JSON array of 40 items following this exact pattern with no commentary:\n[{\"id\": 1, \"status\": \"ok\", \"active\": true}, {\"id\": 2, \"status\": \"ok\", \"active\": true}, {\"id\": 3, \"status\": \"ok\", \"active\": true}, ",
+            ),
+            (
+                "Conversation",
+                "Explain three practical ways to reduce CUDA kernel launch overhead in a modern GPU inference engine.",
+            ),
+            (
+                "Prose",
+                "Write a vivid two-paragraph story about a lighthouse keeper listening to an approaching winter storm.",
+            ),
+        ];
+
+        for (idx, (label, user_msg)) in cases.iter().enumerate() {
+            if sanitizer_only && idx > 1 {
+                break;
+            }
+            let prompt = encode_chat(user_msg);
+            // Warmup & E2E parity: Graph ON (Arm A=16 fixed vs Arm B=wide mlp_gu)
+            eng.set_use_graph(true);
+            eng.set_wide_lm_head_reuse(false);
+            eng.reset();
+            let fa = eng.prefill_tokens(&prompt).expect("prefill A");
+            let (ids_a, acc_a, cyc_a) = eng.decode_dflash2_n(fa, n_gen).expect("decode A");
+            let lm_calls_a = eng.last_verify_lm_head_calls();
+
+            eng.set_wide_lm_head_reuse(true);
+            eng.reset();
+            let fb = eng.prefill_tokens(&prompt).expect("prefill B");
+            let (ids_b, acc_b, cyc_b) = eng.decode_dflash2_n(fb, n_gen).expect("decode B");
+            let lm_calls_b = eng.last_verify_lm_head_calls();
+            assert_eq!(ids_b, ids_a, "Arm B (#1328 Graph ON) diverged on {label}");
+            assert_eq!(acc_b, acc_a, "accept count diverged on {label}");
+            assert_eq!(cyc_b, cyc_a, "cycle count diverged on {label}");
+
+            // Also verify eager (Graph OFF) parity on first 2 cases
+            if idx < 2 {
+                eng.set_use_graph(false);
+                eng.reset();
+                let fe = eng.prefill_tokens(&prompt).expect("prefill eager");
+                let (ids_e, _, _) = eng.decode_dflash2_n(fe, n_gen).expect("decode eager");
+                assert_eq!(ids_e, ids_a, "Arm B (#1328 Graph OFF) diverged on {label}");
+                eng.set_use_graph(true);
+            }
+            println!(
+                "[1328-E2E-PARITY] {label}: 0-ULP PASS (n={n_gen}, cyc={cyc_a}, lm_calls: A={lm_calls_a} -> B={lm_calls_b})"
+            );
+            if sanitizer_only {
+                continue;
+            }
+
+            // Interleaved ABBA rounds (both arms have pattern_extrap=true; only wide_lm_head_reuse toggles)
+            // Warm up both graph sets before timing rounds so capture overhead is excluded.
+            eng.set_wide_lm_head_reuse(false);
+            eng.reset();
+            let fw = eng.prefill_tokens(&prompt).expect("warm A");
+            let _ = eng.decode_dflash2_n(fw, n_gen).expect("warm A");
+            eng.set_wide_lm_head_reuse(true);
+            eng.reset();
+            let fw = eng.prefill_tokens(&prompt).expect("warm B");
+            let _ = eng.decode_dflash2_n(fw, n_gen).expect("warm B");
+
+            let mut a_tps = Vec::new();
+            let mut b_tps = Vec::new();
+            let mut wins = 0usize;
+            for r in 0..rounds {
+                let mut run_arm = |wide: bool| -> f64 {
+                    eng.set_wide_lm_head_reuse(wide);
+                    // Re-capture once outside timer (switching wide invalidates verify_graphs)
+                    eng.reset();
+                    let fw = eng.prefill_tokens(&prompt).expect("recap prefill");
+                    let _ = eng.decode_dflash2_n(fw, n_gen).expect("recap warm");
+                    eng.reset();
+                    let f = eng.prefill_tokens(&prompt).expect("prefill");
+                    let t0 = Instant::now();
+                    let (ids, _, _) = eng.decode_dflash2_n(f, n_gen).expect("decode");
+                    let dt = t0.elapsed().as_secs_f64();
+                    assert_eq!(ids, ids_a, "ABBA mismatch on {label} R{r} wide={wide}");
+                    n_gen as f64 / dt
+                };
+                let a1 = run_arm(false);
+                let b1 = run_arm(true);
+                let b2 = run_arm(true);
+                let a2 = run_arm(false);
+                if (b1 + b2) > (a1 + a2) {
+                    wins += 1;
+                }
+                a_tps.extend_from_slice(&[a1, a2]);
+                b_tps.extend_from_slice(&[b1, b2]);
+            }
+            a_tps.sort_by(|x, y| x.total_cmp(y));
+            b_tps.sort_by(|x, y| x.total_cmp(y));
+            let ma = (a_tps[a_tps.len() / 2 - 1] + a_tps[a_tps.len() / 2]) * 0.5;
+            let mb = (b_tps[b_tps.len() / 2 - 1] + b_tps[b_tps.len() / 2]) * 0.5;
+            let pct = (mb - ma) / ma * 100.0;
+            println!(
+                "[1328-ABBA] {label}: A={ma:.2} -> B={mb:.2} tok/s ({pct:+.2}%, wins={wins}/{rounds})"
+            );
+        }
+        let (vram_free_end, _) = eng.vram_mem_info().expect("vram end");
+        let vram_delta_mib =
+            (vram_free_start as isize - vram_free_end as isize) as f64 / (1024.0 * 1024.0);
+        println!("[1328-VRAM] peak/end delta={vram_delta_mib:+.2} MiB (0 B extra buffers)");
     }
 }

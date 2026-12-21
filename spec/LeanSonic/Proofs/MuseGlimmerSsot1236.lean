@@ -560,6 +560,61 @@ def irMgShouldSkipNextDf2Draft1311Fn : FnDecl :=
             (.and (.le (.lit 8) (.var "next_series_len"))
               (.and (.le (.lit 16) (.var "rem_ctx")) (.le (.lit 16) (.var "rem_full_ctx"))))))) }
 
+/-- `#1328`: FP32 LM Head logits row byte stride (`V = 202,048 × 4 B = 808,192 B`). -/
+def mgWideLmHeadRowBytes1328 : Nat := 202048 * 4
+
+/-- `#1328`: FP32 LM Head logits bytes for 32-row tile (`25,862,144 B`). -/
+def mgWideLmHeadBytes32_1328 : Nat := 32 * mgWideLmHeadRowBytes1328
+
+/-- `#1328`: FP32 LM Head logits bytes for 64-row tile (`51,724,288 B`). -/
+def mgWideLmHeadBytes64_1328 : Nat := 64 * mgWideLmHeadRowBytes1328
+
+/-- `#1328`: fused `scale_argmax` partial scratch bytes per row (`198 tiles × 8 B = 1,584 B`). -/
+def mgArgmaxScratchRowBytes1328 : Nat := 198 * 8
+
+/-- `#1328`: `splitkv_m` argmax partial scratch bytes for 32-row tile (`50,688 B`). -/
+def mgArgmaxScratchBytes32_1328 : Nat := 32 * mgArgmaxScratchRowBytes1328
+
+/-- `#1328`: `splitkv_m` argmax partial scratch bytes for 64-row tile (`101,376 B <= 131,072 B`). -/
+def mgArgmaxScratchBytes64_1328 : Nat := 64 * mgArgmaxScratchRowBytes1328
+
+/-- `#1328`: selects solo wide-verify LM Head projection tile width (`64`, `32`, or `min(verify_k, 16)`)
+    by aliasing the dead post-layer-51 `mlp_gu_bf16` scratch buffer when `cuBLASLt` is active and both
+    logits (`pad16(rows) * V * 4`) and `splitkv_m` argmax partial scratch fit within allocated bounds. -/
+def irMgWideLmHeadTileRows1328Fn : FnDecl :=
+  { name := "mg_wide_lm_head_tile_rows_1328_ir"
+    doc := "SSOT #1328: selects solo wide-verify LM Head tile width (64, 32, or min(verify_k, 16)) reusing dead mlp_gu_bf16 within exact byte capacity."
+    params :=
+      [ ("verify_k", .u64)
+      , ("mlp_gu_bytes", .u64)
+      , ("splitkv_m_bytes", .u64)
+      , ("lt_eligible", .bool)
+      , ("allow_wide", .bool) ]
+    body := .retU64
+      (.ite
+        (.and (.var "allow_wide")
+          (.and (.var "lt_eligible")
+            (.and (.le (.lit 64) (.var "verify_k"))
+              (.and (.le (.lit mgWideLmHeadBytes64_1328) (.var "mlp_gu_bytes"))
+                    (.le (.lit mgArgmaxScratchBytes64_1328) (.var "splitkv_m_bytes"))))))
+        (.lit 64)
+        (.ite
+          (.and (.var "allow_wide")
+            (.and (.var "lt_eligible")
+              (.and (.le (.lit 32) (.var "verify_k"))
+                (.and (.le (.lit mgWideLmHeadBytes32_1328) (.var "mlp_gu_bytes"))
+                      (.le (.lit mgArgmaxScratchBytes32_1328) (.var "splitkv_m_bytes"))))))
+          (.lit 32)
+          (.min (.var "verify_k") (.lit 16)))) }
+
+/-- `#1328`: returns `true` iff solo wide-verify LM Head aliases `mlp_gu_bf16` (`tile_rows > 16`),
+    else `false` (uses the existing 16-row `verify_logits` buffer). -/
+def irMgWideLmHeadUsesMlpGu1328Fn : FnDecl :=
+  { name := "mg_wide_lm_head_uses_mlp_gu_1328_ir"
+    doc := "SSOT #1328: aliases dead post-MLP mlp_gu_bf16 iff selected LM Head tile width exceeds 16 rows."
+    params := [("tile_rows", .u64)]
+    body := .retBool (.lt (.lit 16) (.var "tile_rows")) }
+
 def museGlimmerSsot1236Fns : List FnDecl :=
   [ irMgIsFullAttn1236Fn
   , irMgFullAttnIndex1236Fn
@@ -612,7 +667,9 @@ def museGlimmerSsot1236Fns : List FnDecl :=
   , irMgAtemShouldExtract1310Fn
   , irMgGreedyWideVerifyCap1311Fn
   , irMgWideVerifyBucketWidth1311Fn
-  , irMgShouldSkipNextDf2Draft1311Fn ]
+  , irMgShouldSkipNextDf2Draft1311Fn
+  , irMgWideLmHeadTileRows1328Fn
+  , irMgWideLmHeadUsesMlpGu1328Fn ]
 
 -- ============================================================================
 -- 4. Universal LowRustIR Equivalence & Safety Proofs
@@ -857,5 +914,165 @@ theorem ir_mg_skip_df2_false_on_short_partial_1311 (env : Env)
   rcases hNoFull with hU | hF
   · simp [hNot15, hU]
   · simp [hNot15, hF]
+
+/-- `#1328`: whenever `mlp_gu_bf16` aliasing is selected (`tile > 16`), both the FP32 logits
+    output (`tile * V * 4`) and fused argmax partial scratch (`tile * 198 * 8`) strictly fit
+    within their pre-allocated GPU buffers (`+0 B` extra VRAM), and `cuBLASLt` + toggle are active. -/
+theorem ir_mg_wide_lm_head_tile_capacity_safe_1328 (env : Env)
+    (hWide : 16 < evalU64 env (match irMgWideLmHeadTileRows1328Fn.body with
+      | .retU64 e => e | .retBool _ => .lit 0)) :
+    let tile := evalU64 env (match irMgWideLmHeadTileRows1328Fn.body with
+      | .retU64 e => e | .retBool _ => .lit 0)
+    (tile = 32 ∨ tile = 64) ∧
+    tile * mgWideLmHeadRowBytes1328 ≤ env.u64Val "mlp_gu_bytes" ∧
+    tile * mgArgmaxScratchRowBytes1328 ≤ env.u64Val "splitkv_m_bytes" ∧
+    tile ≤ env.u64Val "verify_k" ∧
+    env.boolVal "lt_eligible" = true ∧
+    env.boolVal "allow_wide" = true := by
+  simp only [irMgWideLmHeadTileRows1328Fn, evalU64, evalBool,
+    mgWideLmHeadBytes64_1328, mgWideLmHeadBytes32_1328, mgWideLmHeadRowBytes1328,
+    mgArgmaxScratchBytes64_1328, mgArgmaxScratchBytes32_1328, mgArgmaxScratchRowBytes1328,
+    u64MaxNat] at hWide ⊢
+  have h16 : Nat.min 18446744073709551615 16 = 16 := by decide
+  have h32m : Nat.min 18446744073709551615 32 = 32 := by decide
+  have h64m : Nat.min 18446744073709551615 64 = 64 := by decide
+  have hb32 : Nat.min 18446744073709551615 (32 * (202048 * 4)) = 32 * (202048 * 4) := by decide
+  have hb64 : Nat.min 18446744073709551615 (64 * (202048 * 4)) = 64 * (202048 * 4) := by decide
+  have hs32 : Nat.min 18446744073709551615 (32 * (198 * 8)) = 32 * (198 * 8) := by decide
+  have hs64 : Nat.min 18446744073709551615 (64 * (198 * 8)) = 64 * (198 * 8) := by decide
+  simp only [h16, h32m, h64m, hb32, hb64, hs32, hs64] at hWide ⊢
+  by_cases h64 : (env.boolVal "allow_wide" && (env.boolVal "lt_eligible" &&
+      (decide (64 ≤ env.u64Val "verify_k") &&
+        (decide (64 * (202048 * 4) ≤ env.u64Val "mlp_gu_bytes") &&
+         decide (64 * (198 * 8) ≤ env.u64Val "splitkv_m_bytes"))))) = true
+  · simp only [h64, ite_true]
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h64
+    rcases h64 with ⟨hAllow, hLt, hVk, hGu, hSk⟩
+    exact ⟨Or.inr trivial, hGu, hSk, hVk, hLt, hAllow⟩
+  · have h64f : (env.boolVal "allow_wide" && (env.boolVal "lt_eligible" &&
+        (decide (64 ≤ env.u64Val "verify_k") &&
+          (decide (64 * (202048 * 4) ≤ env.u64Val "mlp_gu_bytes") &&
+           decide (64 * (198 * 8) ≤ env.u64Val "splitkv_m_bytes"))))) = false :=
+      Bool.eq_false_iff.mpr h64
+    simp only [h64f, Bool.false_eq_true, ite_false] at hWide ⊢
+    by_cases h32 : (env.boolVal "allow_wide" && (env.boolVal "lt_eligible" &&
+        (decide (32 ≤ env.u64Val "verify_k") &&
+          (decide (32 * (202048 * 4) ≤ env.u64Val "mlp_gu_bytes") &&
+           decide (32 * (198 * 8) ≤ env.u64Val "splitkv_m_bytes"))))) = true
+    · simp only [h32, ite_true]
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at h32
+      rcases h32 with ⟨hAllow, hLt, hVk, hGu, hSk⟩
+      exact ⟨Or.inl trivial, hGu, hSk, hVk, hLt, hAllow⟩
+    · have h32f : (env.boolVal "allow_wide" && (env.boolVal "lt_eligible" &&
+          (decide (32 ≤ env.u64Val "verify_k") &&
+            (decide (32 * (202048 * 4) ≤ env.u64Val "mlp_gu_bytes") &&
+             decide (32 * (198 * 8) ≤ env.u64Val "splitkv_m_bytes"))))) = false :=
+        Bool.eq_false_iff.mpr h32
+      simp only [h32f, Bool.false_eq_true, ite_false] at hWide
+      have hLe : Nat.min (env.u64Val "verify_k") 16 ≤ 16 := Nat.min_le_right _ _
+      omega
+
+/-- `#1328`: for any non-empty verify window (`0 < verify_k`), the selected tile width makes strict
+    positive progress (`0 < tile ≤ verify_k`) and never exceeds `64`, guaranteeing termination and
+    unique coverage of every row `0 ≤ r < verify_k`. -/
+theorem ir_mg_wide_lm_head_tile_progress_and_bound_1328 (env : Env)
+    (hPos : 0 < env.u64Val "verify_k") :
+    let tile := evalU64 env (match irMgWideLmHeadTileRows1328Fn.body with
+      | .retU64 e => e | .retBool _ => .lit 0)
+    0 < tile ∧ tile ≤ env.u64Val "verify_k" ∧ tile ≤ mgWideVerifyMaxB1311 := by
+  simp only [irMgWideLmHeadTileRows1328Fn, evalU64, evalBool, mgWideVerifyMaxB1311,
+    mgWideLmHeadBytes64_1328, mgWideLmHeadBytes32_1328, mgWideLmHeadRowBytes1328,
+    mgArgmaxScratchBytes64_1328, mgArgmaxScratchBytes32_1328, mgArgmaxScratchRowBytes1328,
+    u64MaxNat]
+  have h16 : Nat.min 18446744073709551615 16 = 16 := by decide
+  have h32m : Nat.min 18446744073709551615 32 = 32 := by decide
+  have h64m : Nat.min 18446744073709551615 64 = 64 := by decide
+  have hb32 : Nat.min 18446744073709551615 (32 * (202048 * 4)) = 32 * (202048 * 4) := by decide
+  have hb64 : Nat.min 18446744073709551615 (64 * (202048 * 4)) = 64 * (202048 * 4) := by decide
+  have hs32 : Nat.min 18446744073709551615 (32 * (198 * 8)) = 32 * (198 * 8) := by decide
+  have hs64 : Nat.min 18446744073709551615 (64 * (198 * 8)) = 64 * (198 * 8) := by decide
+  simp only [h16, h32m, h64m, hb32, hb64, hs32, hs64]
+  by_cases h64 : (env.boolVal "allow_wide" && (env.boolVal "lt_eligible" &&
+      (decide (64 ≤ env.u64Val "verify_k") &&
+        (decide (64 * (202048 * 4) ≤ env.u64Val "mlp_gu_bytes") &&
+         decide (64 * (198 * 8) ≤ env.u64Val "splitkv_m_bytes"))))) = true
+  · simp only [h64, ite_true]
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h64
+    omega
+  · have h64f : (env.boolVal "allow_wide" && (env.boolVal "lt_eligible" &&
+        (decide (64 ≤ env.u64Val "verify_k") &&
+          (decide (64 * (202048 * 4) ≤ env.u64Val "mlp_gu_bytes") &&
+           decide (64 * (198 * 8) ≤ env.u64Val "splitkv_m_bytes"))))) = false :=
+      Bool.eq_false_iff.mpr h64
+    simp only [h64f, Bool.false_eq_true, ite_false]
+    by_cases h32 : (env.boolVal "allow_wide" && (env.boolVal "lt_eligible" &&
+        (decide (32 ≤ env.u64Val "verify_k") &&
+          (decide (32 * (202048 * 4) ≤ env.u64Val "mlp_gu_bytes") &&
+           decide (32 * (198 * 8) ≤ env.u64Val "splitkv_m_bytes"))))) = true
+    · simp only [h32, ite_true]
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at h32
+      omega
+    · have h32f : (env.boolVal "allow_wide" && (env.boolVal "lt_eligible" &&
+          (decide (32 ≤ env.u64Val "verify_k") &&
+            (decide (32 * (202048 * 4) ≤ env.u64Val "mlp_gu_bytes") &&
+             decide (32 * (198 * 8) ≤ env.u64Val "splitkv_m_bytes"))))) = false :=
+        Bool.eq_false_iff.mpr h32
+      simp only [h32f, Bool.false_eq_true, ite_false, Nat.min_def]
+      split <;> omega
+
+/-- `#1328`: disabling the toggle or running on a non-cuBLASLt path strictly falls back to
+    `min(verify_k, 16)` on the existing `verify_logits` buffer (`uses_mlp_gu = false`). -/
+theorem ir_mg_wide_lm_head_fallback_16_1328 (env : Env)
+    (hOff : env.boolVal "allow_wide" = false ∨ env.boolVal "lt_eligible" = false) :
+    let tile := evalU64 env (match irMgWideLmHeadTileRows1328Fn.body with
+      | .retU64 e => e | .retBool _ => .lit 0)
+    tile = Nat.min (env.u64Val "verify_k") 16 ∧
+    evalBool (env.bindU64 "tile_rows" tile) (match irMgWideLmHeadUsesMlpGu1328Fn.body with
+      | .retBool e => e | .retU64 _ => .lit false) = false := by
+  simp only [irMgWideLmHeadTileRows1328Fn, irMgWideLmHeadUsesMlpGu1328Fn,
+    evalU64, evalBool, Env.bindU64, u64MaxNat]
+  have h16 : Nat.min 18446744073709551615 16 = 16 := by decide
+  have hName : ("tile_rows" == "tile_rows") = true := by decide
+  simp only [h16, hName, ite_true]
+  rcases hOff with hA | hL
+  · simp only [hA, Bool.false_and, Bool.false_eq_true, ite_false]
+    refine ⟨trivial, ?_⟩
+    have hLe : Nat.min (env.u64Val "verify_k") 16 ≤ 16 := Nat.min_le_right _ _
+    simp only [decide_eq_false_iff_not]
+    omega
+  · simp only [hL, Bool.false_and, Bool.and_false, Bool.false_eq_true, ite_false]
+    refine ⟨trivial, ?_⟩
+    have hLe : Nat.min (env.u64Val "verify_k") 16 ≤ 16 := Nat.min_le_right _ _
+    simp only [decide_eq_false_iff_not]
+    omega
+
+/-- `#1328`: exact capacity-tier verification across `chunk_cap ∈ {320, 512, 640, 704, 2048}`
+    (`mlp_gu_bf16 = chunk_cap × 39,936 × 2 B`, `splitkv_m = 131,072 B`, `verify_k = 64`). -/
+theorem ir_mg_wide_lm_head_chunk_cap_tiers_1328 :
+    let evalTier (cc : Nat) : Nat :=
+      let e : Env :=
+        { u64Val := fun
+            | "verify_k" => 64
+            | "mlp_gu_bytes" => cc * 39936 * 2
+            | "splitkv_m_bytes" => 131072
+            | _ => 0
+          boolVal := fun _ => true }
+      evalU64 e (match irMgWideLmHeadTileRows1328Fn.body with
+        | .retU64 expr => expr | .retBool _ => .lit 0)
+    evalTier 320 = 16 ∧ evalTier 384 = 32 ∧ evalTier 512 = 32 ∧
+    evalTier 640 = 32 ∧ evalTier 704 = 64 ∧ evalTier 2048 = 64 := by
+  decide
+
+/-- `#1328`: exact unique-row partition theorem — stepping by `tile ∈ {16, 32, 64}` across
+    `verify_k = 64` assigns every row `r < 64` to a unique `(chunkIdx, localRow)` pair with
+    projection counts `4` (`tile=16`), `2` (`tile=32`), and `1` (`tile=64`). -/
+theorem mg_wide_lm_head_unique_row_cover_1328 (tile r : Nat)
+    (hTile : tile = 16 ∨ tile = 32 ∨ tile = 64) (hr : r < 64) :
+    let chunkIdx := r / tile
+    let localRow := r % tile
+    chunkIdx * tile + localRow = r ∧
+    localRow < tile ∧
+    chunkIdx < 64 / tile := by
+  rcases hTile with rfl | rfl | rfl <;> omega
 
 end LeanSonic.Proofs.MuseGlimmerSsot1236
