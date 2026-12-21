@@ -1835,19 +1835,31 @@ pub fn dmtp_spec_decode_tokens_cancellable(
             6
         };
         let suffix_prop = suffix
-            .propose_with_anchor(&[cur], MAX_SUFFIX_DRAFT.min(rem - 1))
-            .filter(|(p, _)| {
-                p.match_len >= min_suffix_match
-                    && p.tokens.len() >= 3
-                    && dmtp.policy.fixed_k_df.is_none()
+            .propose_with_anchor_or_pattern(
+                &[cur],
+                MAX_SUFFIX_DRAFT.min(rem - 1),
+                crate::qwen38_gpu::Q38_VOCAB,
+                true,
+                false,
+                rem,
+            )
+            .filter(|(p, anchor_opt)| {
+                let min_m = if anchor_opt.is_none() {
+                    3
+                } else {
+                    min_suffix_match
+                };
+                p.match_len >= min_m && p.tokens.len() >= 3 && dmtp.policy.fixed_k_df.is_none()
             });
-        if let Some((sp, anchor)) = suffix_prop {
+        if let Some((sp, anchor_opt)) = suffix_prop {
             let take = sp.tokens.len().min(MAX_SUFFIX_DRAFT).min(rem - 1);
             seq.extend_from_slice(&sp.tokens[..take]);
             stats.suffix_cycles += 1;
             stats.suffix_drafted += take;
             dmtp.policy.suffix_cycles += 1;
-            suffix.arm_cursor(anchor, sp.match_len);
+            if let Some(anchor) = anchor_opt {
+                suffix.arm_cursor(anchor, sp.match_len);
+            }
             used_suffix = true;
         } else {
             seq.push(t1);

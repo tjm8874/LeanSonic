@@ -719,6 +719,15 @@ def emitRustSpec : String :=
     , "pub const NC_GDP_HOUSEHOLDER_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncGdpHouseholder ++ ";"
     , "pub const NC_MTP_DEPTH_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncMtpDepth ++ ";"
     , "pub const NC_MTP_VERIFY_MAX_B_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncMtpVerifyMaxB ++ ";"
+    , "pub const NC_PATTERN_VERIFY_MAX_B_RESIDENT_SSOT: usize = " ++ toString LeanSonic.Proofs.SpecVerify.PatternExtrap1297.ncPatternVerifyMaxBResident1297 ++ ";"
+    , "pub const NC_PATTERN_VERIFY_MAX_B_OFFLOAD_SSOT: usize = " ++ toString LeanSonic.Proofs.SpecVerify.PatternExtrap1297.ncPatternVerifyMaxBOffload1297 ++ ";"
+    , "pub const PATTERN_REPEAT_MIN_RUN_SSOT: usize = " ++ toString LeanSonic.Proofs.SpecVerify.PatternExtrap1297.patternRepeatMinRun1297 ++ ";"
+    , "pub const PATTERN_CYCLE_MAX_PERIOD_SSOT: usize = " ++ toString LeanSonic.Proofs.SpecVerify.PatternExtrap1297.patternCycleMaxPeriod1297 ++ ";"
+    , "pub const PATTERN_CYCLE_MIN_EXTRA_SSOT: usize = " ++ toString LeanSonic.Proofs.SpecVerify.PatternExtrap1297.patternCycleMinExtra1297 ++ ";"
+    , "pub const PATTERN_STEP_MIN_RUN_SSOT: usize = " ++ toString LeanSonic.Proofs.SpecVerify.PatternExtrap1297.patternStepMinRun1297 ++ ";"
+    , "pub const PATTERN_STEP_MAX_DELTA_SSOT: usize = " ++ toString LeanSonic.Proofs.SpecVerify.PatternExtrap1297.patternStepMaxDelta1297 ++ ";"
+    , "pub const PATTERN_PERIODIC_STEP_MAX_PERIOD_SSOT: usize = " ++ toString LeanSonic.Proofs.SpecVerify.PatternExtrap1297.patternPeriodicStepMaxPeriod1297 ++ ";"
+    , "pub const PATTERN_EXTRAP_MAX_LEN_SSOT: usize = " ++ toString LeanSonic.Proofs.SpecVerify.PatternExtrap1297.patternExtrapMaxLen1297 ++ ";"
     , "pub const NC_GDP_REPLAY_FLOATS_PER_TOK_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncGdpReplayFloatsPerTok ++ ";"
     , "pub const NC_EXPERT_W1_DATA_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncExpertW1DataBytes ++ ";"
     , "pub const NC_EXPERT_W1_SCALE_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk.ncExpertW1ScaleBytes ++ ";"
@@ -2051,6 +2060,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.MuseGlimmer16GbRecipe.museGlimmer16GbRecipeFns ++
         LeanSonic.Proofs.NemoChonkVerifyIdxShare1292.nemoChonkVerifyIdxShare1292Fns ++
         LeanSonic.Proofs.EngramPleSsot1296.engramPleSsot1296Fns ++
+        LeanSonic.Proofs.SpecVerify.PatternExtrap1297.patternExtrap1297Fns ++
         LeanSonic.Proofs.servingSpecTail1210Fns))
   IO.FS.writeFile perfLawsJsonPath LeanSonic.Core.PerfBound.emitPerfLawsSsotJson
   IO.println s!"[leansonic-gen] Verified proofs OK -> emitted {rsPath}, {cuhPath}, {cfgRsPath}, {cfgMdPath}, {featRsPath}, {skuRsPath}, {niRsPath}, {archMdPath}, {emitKernelPath}, {lowIrRsPath}, and {perfLawsJsonPath}"

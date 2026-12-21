@@ -2887,16 +2887,25 @@ pub fn spec_decode_tokens_auto(
                 d = mtp.step(mtp.hc_out(), d, embed, lm_head)?;
                 c = mtp.last_conf();
             }
-            // Lookup chain: copied tokens that continue `.. cur, d1..dk`.
+            // Lookup chain: copied tokens (or greedy pattern extrapolation `#1297`) that continue `.. cur, d1..dk`.
             let room = cap - drafts.mtp_confs.len();
             if room > 0 {
-                if let Some((prop, anchor)) = suffix.propose_with_anchor(&seq[1..], room) {
+                if let Some((prop, anchor_opt)) = suffix.propose_with_anchor_or_pattern(
+                    &seq[1..],
+                    room,
+                    crate::qwen38_gpu::Q38_VOCAB,
+                    true,
+                    false,
+                    max_new_tokens.saturating_sub(out.len()),
+                ) {
                     let l = policy.chain_len(&prop, drafts.mtp_confs.len(), room, tokens, p_all);
                     if l > 0 {
                         seq.extend_from_slice(&prop.tokens[..l]);
                         drafts.suffix = Some((suffix_tier(prop.match_len), l));
                         stats.suffix_drafted += l;
-                        suffix.arm_cursor(anchor, prop.match_len);
+                        if let Some(anchor) = anchor_opt {
+                            suffix.arm_cursor(anchor, prop.match_len);
+                        }
                     }
                 }
             }
@@ -2950,11 +2959,18 @@ pub fn spec_decode_tokens_auto(
         suffix.push(next);
         let remaining = max_new_tokens - out.len();
         let next_cap = remaining.saturating_sub(1).min(window);
-        let proposal_with_anchor = suffix.propose_with_anchor(&[], next_cap);
+        let proposal_with_anchor = suffix.propose_with_anchor_or_pattern(
+            &[],
+            next_cap,
+            crate::qwen38_gpu::Q38_VOCAB,
+            true,
+            false,
+            remaining,
+        );
         let proposal = proposal_with_anchor.as_ref().map(|(p, _)| p.clone());
         let copy_len = policy.prefer_suffix(proposal.as_ref(), next_cap.max(1));
         if copy_len.is_some() {
-            if let Some((ref p, anchor)) = proposal_with_anchor {
+            if let Some((ref p, Some(anchor))) = proposal_with_anchor {
                 suffix.arm_cursor(anchor, p.match_len);
             }
         }

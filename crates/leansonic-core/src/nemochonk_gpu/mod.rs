@@ -38,7 +38,8 @@ use crate::cuda_ffi::{
 };
 use crate::generated_low_ir::{
     nc_dsa_verify_idx_share_eligible_1292_ir, nc_dsa_verify_idx_share_grid_x_1292_ir,
-    nc_mtp_can_speculate_1285_ir, nc_mxfp4_exp_to_e4m3_1270_ir,
+    nc_mtp_can_speculate_1285_ir, nc_mxfp4_exp_to_e4m3_1270_ir, pattern_extrap_enabled_1297_ir,
+    pattern_verify_window_len_1297_ir,
 };
 use crate::generated_spec::{
     NC_ATTN_HEADS_SSOT, NC_ATTN_HEAD_DIM_SSOT, NC_DENSE_HIDDEN_SSOT, NC_DIM_SSOT,
@@ -47,10 +48,12 @@ use crate::generated_spec::{
     NC_EXPERT_LATENT_SSOT, NC_GDP_CONV_CH_SSOT, NC_GDP_CONV_K_SSOT, NC_GDP_HEADS_SSOT,
     NC_GDP_HOUSEHOLDER_SSOT, NC_GDP_IN_ROWS_SSOT, NC_GDP_LAYERS_SSOT, NC_GDP_QK_DIM_SSOT,
     NC_GDP_V_DIM_SSOT, NC_GDP_V_TOTAL_SSOT, NC_MOE_LAYERS_SSOT, NC_NUM_EXPERTS_SSOT,
-    NC_NUM_RESIDUALS_SSOT, NC_OFFLOAD_HEADROOM_BYTES_SSOT, NC_PREFILL_CHUNK_SSOT, NC_TOP_K_SSOT,
+    NC_NUM_RESIDUALS_SSOT, NC_OFFLOAD_HEADROOM_BYTES_SSOT, NC_PATTERN_VERIFY_MAX_B_OFFLOAD_SSOT,
+    NC_PATTERN_VERIFY_MAX_B_RESIDENT_SSOT, NC_PREFILL_CHUNK_SSOT, NC_TOP_K_SSOT,
     NC_VERIFY_IDX_HIST_BINS_1292_SSOT, NC_VOCAB_SSOT, NC_WIDE_MAX_FORGET_SSOT,
 };
 use crate::muse_glimmer_gpu::cublaslt_nvfp4::CublasLtNvfp4;
+use crate::pattern_extrap::{extrapolate_pattern_tokens, pattern_extrap_env_enabled};
 use crate::safetensors::ShardedSafeTensors;
 
 const CUDA_NC_SRC: &str = include_str!("../../../../kernels/nemochonk_sm120.cu");
@@ -816,6 +819,9 @@ pub struct NemoChonkGpuEngine {
     use_verify_graph: bool,
     // Issue #1292: share INT8 DSA Lightning Indexer Pass 1 key reads across up to B=4 verify rows (0 B extra VRAM).
     verify_idx_share: bool,
+    // Issue #1297: zero-weight Repeat/Periodic-Cycle/Constant-Step/Periodic-Step pattern extrapolation + wide verify.
+    pattern_extrap: bool,
+    prompt_history: Vec<u32>,
     ssm_parity: usize,
     verify_graphs: [[[Option<CapturedGraphExec>; 2]; 2]; 3],
     // Phase 2 (`#1270`): Offload Clock-LFU runtime, DualSlotReplaySSM verify checkpoint, and Native 3-Token MTP
@@ -1584,6 +1590,8 @@ impl NemoChonkGpuEngine {
                 std::env::var("LEANSONIC_NC_VERIFY_IDX_SHARE").as_deref(),
                 Ok("0") | Ok("false")
             ),
+            pattern_extrap: pattern_extrap_env_enabled(),
+            prompt_history: Vec::new(),
             ssm_parity: 0,
             verify_graphs: Default::default(),
             cache_slots_per_layer,
@@ -1609,6 +1617,29 @@ impl NemoChonkGpuEngine {
     /// Toggles `#1292` shared 4-row INT8 DSA Pass 1 indexer in long-context MTP verify (for same-binary A/B testing).
     pub fn set_verify_idx_share(&mut self, enable: bool) {
         self.verify_idx_share = enable;
+    }
+
+    /// Toggles `#1297` greedy Repeat/Periodic/Constant-Step pattern extrapolation (for same-binary A/B testing).
+    pub fn set_pattern_extrap(&mut self, enable: bool) {
+        self.pattern_extrap = enable;
+    }
+
+    /// Maximum speculative verify window `B` permitted for `#1297` pattern extrapolation.
+    /// Resident mode allows up to `NC_PATTERN_VERIFY_MAX_B_RESIDENT_SSOT` (`32`); offloaded mode
+    /// clamps by both `NC_PATTERN_VERIFY_MAX_B_OFFLOAD_SSOT` (`16`) and the per-layer expert cache
+    /// budget (`cache_slots_per_layer / NC_MOE_TOPK`) so `h_top_ids`/`d_slot_ids` never overflow.
+    pub fn pattern_verify_max_b(&self) -> usize {
+        let hw_max = if self.is_offloaded() {
+            (self.cache_slots_per_layer / NC_MOE_TOPK)
+                .clamp(NC_MTP_MAX_B, NC_PATTERN_VERIFY_MAX_B_OFFLOAD_SSOT)
+        } else {
+            NC_PATTERN_VERIFY_MAX_B_RESIDENT_SSOT
+        };
+        std::env::var("LEANSONIC_NC_PATTERN_MAX_B")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .map(|v| v.clamp(NC_MTP_MAX_B, hw_max))
+            .unwrap_or(hw_max)
     }
 
     #[inline]
@@ -1692,6 +1723,7 @@ impl NemoChonkGpuEngine {
     pub fn reset(&mut self) -> Result<(), String> {
         self.pos = 0;
         self.mtp_kv_pos = 0;
+        self.prompt_history.clear();
         for buf in self.gdp_conv_states.iter().chain(self.gdp_states.iter()) {
             unsafe {
                 check_cu(
@@ -4358,12 +4390,13 @@ impl NemoChonkGpuEngine {
             return Err("forward_batch_internal out of bounds".to_string());
         }
         if verify_mode.is_some() {
-            if b > NC_MTP_MAX_B {
+            let max_verify_b = self.pattern_verify_max_b();
+            if b > max_verify_b {
                 return Err(format!(
-                    "verify batch {b} exceeds NC_MTP_MAX_B {NC_MTP_MAX_B}"
+                    "verify batch {b} exceeds max verify window {max_verify_b}"
                 ));
             }
-            self.ensure_verify_ckpt()?;
+            self.ensure_verify_ckpt_cap(b)?;
         }
         let stream = self.ctx.compute_stream;
         let schedule = self
@@ -5746,6 +5779,9 @@ impl NemoChonkGpuEngine {
             return Ok((emitted, false, stats));
         }
 
+        let mut history: Vec<u32> = self.prompt_history.clone();
+        history.push(cur);
+
         let use_normed_h = self.mtp.as_ref().is_some_and(|m| m.use_normed_h);
         let mut mtp_kv_pos: usize = self.mtp_kv_pos;
         let mut h_ptr = if use_normed_h {
@@ -5770,6 +5806,7 @@ impl NemoChonkGpuEngine {
                     return Ok((emitted, true, stats));
                 }
                 on_token(cur);
+                history.push(cur);
                 emitted += 1;
                 h_ptr = if use_normed_h {
                     self.x_buf.ptr
@@ -5780,47 +5817,106 @@ impl NemoChonkGpuEngine {
                 continue;
             }
 
-            // 1. Draft up to `mtp_depth` (`1..=3`, env `LEANSONIC_NC_MTP_DEPTH`) candidate tokens!
-            let max_depth = std::env::var("LEANSONIC_NC_MTP_DEPTH")
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(NC_MTP_DEPTH)
-                .clamp(1, NC_MTP_DEPTH);
-            let draft_n = max_depth.min(rem.saturating_sub(1));
-            let mut cands = Vec::with_capacity(1 + draft_n);
-            cands.push(cur);
-            let mut draft_h = h_ptr;
-            let mut draft_h_bf16 = h_is_bf16;
-            let mut draft_tok = cur;
-            let default_tau: f32 = if self.is_offloaded() { 3.5 } else { 0.0 };
-            let adaptive_tau: f32 = std::env::var("LEANSONIC_NC_MTP_ADAPTIVE_TAU")
-                .ok()
-                .and_then(|s| s.parse::<f32>().ok())
-                .unwrap_or(default_tau);
+            // 1. Issue #1297: Try zero-weight greedy pattern extrapolation (Repeat / Periodic-Cycle /
+            //    Constant-Step / Periodic-Step) with wide verify window (`B <= 32` resident /
+            //    `B <= 16` offload) BEFORE invoking the 1-layer native MTP drafter!
+            let rem_ctx = if self.kv_int8 {
+                self.max_ctx.saturating_sub(self.pos)
+            } else {
+                self.max_ctx
+                    .saturating_sub(self.pos)
+                    .min(NC_DSA_TOPK.saturating_sub(self.pos))
+            };
+            let mut cands = Vec::new();
+            let mut used_pattern = false;
+            if self.pattern_extrap && pattern_extrap_enabled_1297_ir(true, false, rem_ctx as u64) {
+                let max_verify_w = self.pattern_verify_max_b();
+                let max_draft = max_verify_w
+                    .saturating_sub(1)
+                    .min(rem.saturating_sub(1))
+                    .min(rem_ctx.saturating_sub(1));
+                if max_draft > 0 {
+                    if let Some(prop) = extrapolate_pattern_tokens(
+                        &history,
+                        &[],
+                        max_draft,
+                        NC_VOCAB,
+                        true,
+                        false,
+                        rem_ctx,
+                    ) {
+                        let win_len = pattern_verify_window_len_1297_ir(
+                            prop.tokens.len() as u64,
+                            rem as u64,
+                            rem_ctx as u64,
+                            max_verify_w as u64,
+                        ) as usize;
+                        let take = win_len.saturating_sub(1).min(prop.tokens.len());
+                        if take > 0 {
+                            cands.reserve(1 + take);
+                            cands.push(cur);
+                            cands.extend_from_slice(&prop.tokens[..take]);
+                            used_pattern = true;
+                        }
+                    }
+                }
+            }
+
             let t_dr = Instant::now();
-            for d in 0..draft_n {
-                let (next_draft, margin) = self
-                    .run_mtp_single_step(draft_h, draft_h_bf16, draft_tok, mtp_kv_pos + d, true)?
-                    .ok_or("missing mtp draft token")?;
-                cands.push(next_draft);
-                // Adaptive MTP early-stop when top1-top2 confidence margin < adaptive_tau!
-                if adaptive_tau > 0.0 && margin < adaptive_tau {
-                    break;
+            if used_pattern {
+                // Keep native MTP KV synced at `mtp_kv_pos` before `verify_tokens_batch` overwrites `h_ptr`
+                // (`compute_logits = false` skips the 262K LM head!).
+                if mtp_kv_pos < self.max_ctx && (self.kv_int8 || mtp_kv_pos < NC_DSA_TOPK) {
+                    let _ = self.run_mtp_single_step(h_ptr, h_is_bf16, cur, mtp_kv_pos, false)?;
                 }
-                // Chain post-`mtp_norm` BF16 hidden (`x_buf`) when `use_normed_h` is true!
-                if use_normed_h {
-                    draft_h = self.x_buf.ptr;
-                    draft_h_bf16 = true;
-                } else {
-                    draft_h = self.mtp.as_ref().unwrap().x_f32.ptr;
-                    draft_h_bf16 = false;
+            } else {
+                // Fallback: draft up to `mtp_depth` (`1..=3`, env `LEANSONIC_NC_MTP_DEPTH`) tokens via native MTP!
+                let max_depth = std::env::var("LEANSONIC_NC_MTP_DEPTH")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(NC_MTP_DEPTH)
+                    .clamp(1, NC_MTP_DEPTH);
+                let draft_n = max_depth.min(rem.saturating_sub(1));
+                cands.reserve(1 + draft_n);
+                cands.push(cur);
+                let mut draft_h = h_ptr;
+                let mut draft_h_bf16 = h_is_bf16;
+                let mut draft_tok = cur;
+                let default_tau: f32 = if self.is_offloaded() { 3.5 } else { 0.0 };
+                let adaptive_tau: f32 = std::env::var("LEANSONIC_NC_MTP_ADAPTIVE_TAU")
+                    .ok()
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .unwrap_or(default_tau);
+                for d in 0..draft_n {
+                    let (next_draft, margin) = self
+                        .run_mtp_single_step(
+                            draft_h,
+                            draft_h_bf16,
+                            draft_tok,
+                            mtp_kv_pos + d,
+                            true,
+                        )?
+                        .ok_or("missing mtp draft token")?;
+                    cands.push(next_draft);
+                    // Adaptive MTP early-stop when top1-top2 confidence margin < adaptive_tau!
+                    if adaptive_tau > 0.0 && margin < adaptive_tau {
+                        break;
+                    }
+                    // Chain post-`mtp_norm` BF16 hidden (`x_buf`) when `use_normed_h` is true!
+                    if use_normed_h {
+                        draft_h = self.x_buf.ptr;
+                        draft_h_bf16 = true;
+                    } else {
+                        draft_h = self.mtp.as_ref().unwrap().x_f32.ptr;
+                        draft_h_bf16 = false;
+                    }
+                    draft_tok = next_draft;
                 }
-                draft_tok = next_draft;
             }
             let actual_draft_n = cands.len() - 1;
             stats.draft_ms += t_dr.elapsed().as_secs_f64() * 1000.0;
 
-            // 2. Verify all `B = 1 + actual_draft_n` (`<= 4`) tokens in ONE batched target forward pass!
+            // 2. Verify all `B = 1 + actual_draft_n` (`<= 32` pattern / `<= 4` MTP) tokens in ONE batched target forward pass!
             let t_vf = Instant::now();
             let target_preds = self.verify_tokens_batch(&cands, mode)?;
             stats.verify_ms += t_vf.elapsed().as_secs_f64() * 1000.0;
@@ -5842,6 +5938,10 @@ impl NemoChonkGpuEngine {
             let accepted_row = accepted_drafts; // 0..=actual_draft_n
             let bonus_tok = target_preds[accepted_row];
             stats.total_accepted += accepted_drafts as u64;
+            if used_pattern {
+                stats.pattern_steps += 1;
+                stats.pattern_accepted += accepted_drafts as u64;
+            }
             if accepted_drafts == actual_draft_n {
                 stats.full_accepts += 1;
             } else {
@@ -5853,18 +5953,17 @@ impl NemoChonkGpuEngine {
             self.commit_or_rollback_verify(accepted_row, Some(&mut stats))?;
             // Sync MTP KV cache for accepted drafts `1..=accepted_drafts` using exact target hidden states!
             for j in 0..accepted_drafts {
+                let pos_j = mtp_kv_pos + 1 + j;
+                if pos_j >= self.max_ctx || (!self.kv_int8 && pos_j >= NC_DSA_TOPK) {
+                    break;
+                }
                 let target_h = if use_normed_h {
                     self.prefill_h_norm_bf16.ptr + (j * NC_DIM * 2) as u64
                 } else {
                     self.verify_ckpt.as_ref().unwrap().h_raw_batch.ptr + (j * NC_DIM * 4) as u64
                 };
-                let _ = self.run_mtp_single_step(
-                    target_h,
-                    use_normed_h,
-                    cands[j + 1],
-                    mtp_kv_pos + 1 + j,
-                    false,
-                )?;
+                let _ =
+                    self.run_mtp_single_step(target_h, use_normed_h, cands[j + 1], pos_j, false)?;
             }
             self.ctx.sync_compute()?;
             stats.commit_ms += t_cm.elapsed().as_secs_f64() * 1000.0;
@@ -5883,6 +5982,7 @@ impl NemoChonkGpuEngine {
                     break;
                 }
                 on_token(t);
+                history.push(t);
                 emitted += 1;
                 stats.total_tokens_emitted += 1;
             }
@@ -5894,6 +5994,7 @@ impl NemoChonkGpuEngine {
                     return Ok((emitted, true, stats));
                 }
                 on_token(bonus_tok);
+                history.push(bonus_tok);
                 emitted += 1;
                 stats.total_tokens_emitted += 1;
             }
@@ -5935,6 +6036,7 @@ impl NemoChonkGpuEngine {
             return self.prefill_macro_chunked(prompt_ids, true);
         }
         self.reset()?;
+        self.prompt_history.extend_from_slice(prompt_ids);
         let use_normed_h = self.mtp.as_ref().is_some_and(|m| m.use_normed_h);
         let total = prompt_ids.len();
         let mut offset = 0usize;
@@ -6016,6 +6118,7 @@ impl NemoChonkGpuEngine {
             return self.prefill_macro_chunked(prompt_ids, false);
         }
         self.reset()?;
+        self.prompt_history.extend_from_slice(prompt_ids);
         let total = prompt_ids.len();
         let mut offset = 0usize;
         let chunk_cap = if self.is_offloaded() {
@@ -7049,6 +7152,209 @@ mod tests {
                     "[1292-ABBA] {label}: verify={ma_vf:.3}->{mb_vf:.3}ms ({d_vf:+.2}%, vf_wins={vf_wins}/{rounds}) decode={ma_tps:.2}->{mb_tps:.2} tok/s ({d_tps:+.2}%, dec_wins={pair_wins}/{rounds}) AA={aa_eq} AB={ab_eq}"
                 );
             }
+        }
+    }
+
+    /// Issue `#1297` Gate 3 (`0-ULP` parity + `compute-sanitizer --padding 65536`) & Gate 4
+    /// (`N >= 5` interleaved ABBA) for Repeat / Periodic-Cycle / Constant-Step / Periodic-Step
+    /// pattern extrapolation + wide verify (`B <= 32` resident / `B <= 16` offload).
+    #[test]
+    #[ignore]
+    fn nc_1297_gpu_pattern_extrap_0ulp_and_abba() {
+        let model_dir = std::env::var("NC_MODEL_DIR")
+            .unwrap_or_else(|_| "/models/canonical/nemochonk-nano-95b-a7b-preview".to_string());
+        let mode = std::env::var("NC_1297_MODE").unwrap_or_else(|_| "all".to_string());
+        let rounds: usize = std::env::var("NC_1297_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(5);
+        let n_gen: usize = std::env::var("NC_1297_GEN")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(192);
+        let max_ctx: usize = std::env::var("NC_1297_CTX")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(4096);
+
+        let tokenizer = tekken::TekkenTokenizer::load_from_dir(std::path::Path::new(&model_dir))
+            .expect("load Tekken tokenizer");
+        let mut eng = NemoChonkGpuEngine::load_from_dir(std::path::Path::new(&model_dir), max_ctx)
+            .expect("load NemoChonkGpuEngine");
+        assert!(eng.has_native_mtp(), "NemoChonk native MTP required");
+        println!(
+            "[1297-INIT] offloaded={} cache_slots={} max_verify_b={} mode={mode} rounds={rounds} gen={n_gen}",
+            eng.is_offloaded(),
+            eng.cache_slots_per_layer(),
+            eng.pattern_verify_max_b()
+        );
+
+        let prompts: Vec<(&str, &str)> = vec![
+            (
+                "json_seq",
+                "Continue this JSON array with identical schema, incrementing id sequentially up to 30. Output ONLY JSON lines:\n\
+                 {\"id\": 1, \"status\": \"ok\", \"region\": \"ap-northeast-1\"}\n\
+                 {\"id\": 2, \"status\": \"ok\", \"region\": \"ap-northeast-1\"}\n\
+                 {\"id\": 3, \"status\": \"ok\", \"region\": \"ap-northeast-1\"}\n\
+                 {\"id\": 4, \"status\": \"ok\", \"region\": \"ap-northeast-1\"}\n",
+            ),
+            (
+                "periodic_csv",
+                "Repeat the exact CSV row below 40 times without any commentary:\n\
+                 alpha,beta,gamma,delta,epsilon\n\
+                 alpha,beta,gamma,delta,epsilon\n\
+                 alpha,beta,gamma,delta,epsilon\n\
+                 alpha,beta,gamma,delta,epsilon\n",
+            ),
+            (
+                "repeat_line",
+                "Continue repeating the exact separator line of '=' characters for 200 characters without stopping:\n========================================",
+            ),
+            (
+                "conversation",
+                "User: Explain in clear, practical terms how CUDA shared memory bank conflicts occur on modern GPUs and how swizzling eliminates them.\nAssistant:",
+            ),
+            (
+                "prose",
+                "Write a vivid literary paragraph describing an autumn evening in a quiet coastal fishing town after a storm has passed.",
+            ),
+        ];
+
+        let cancel = AtomicBool::new(false);
+        let median_f64 = |xs: &mut [f64]| -> f64 {
+            xs.sort_by(|a, b| a.total_cmp(b));
+            let n = xs.len();
+            if n % 2 == 1 {
+                xs[n / 2]
+            } else {
+                0.5 * (xs[n / 2 - 1] + xs[n / 2])
+            }
+        };
+
+        let run_solo = |eng: &mut NemoChonkGpuEngine, ids: &[u32], gen: usize| -> Vec<u32> {
+            let first = eng.prefill_tokens(ids).expect("solo prefill");
+            let mut out = Vec::with_capacity(gen);
+            let _ = eng
+                .decode_streaming(first, gen, &[], &cancel, |t| out.push(t))
+                .expect("solo decode");
+            out
+        };
+
+        let run_mtp = |eng: &mut NemoChonkGpuEngine,
+                       ids: &[u32],
+                       gen: usize,
+                       enable_pat: bool|
+         -> (Vec<u32>, f64, f64, f64, u64, u64) {
+            eng.set_pattern_extrap(enable_pat);
+            let first = eng.prefill_tokens_with_mtp(ids).expect("mtp prefill");
+            let mut out = Vec::with_capacity(gen);
+            let t0 = Instant::now();
+            let (_emitted, _stopped, stats) = eng
+                .decode_mtp_streaming(
+                    first,
+                    gen,
+                    &[],
+                    NcRollbackMode::DualSlotReplay,
+                    &cancel,
+                    |t| out.push(t),
+                )
+                .expect("mtp decode");
+            let dt = t0.elapsed().as_secs_f64();
+            let tps = out.len() as f64 / dt;
+            let steps = stats.verify_steps.max(1) as f64;
+            let step_ms = (dt * 1000.0) / steps;
+            let accepted_len = (out.len() as f64) / steps;
+            (
+                out,
+                tps,
+                step_ms,
+                accepted_len,
+                stats.pattern_steps,
+                stats.pattern_accepted,
+            )
+        };
+
+        if mode == "sanitizer" {
+            // Fast path for `compute-sanitizer --tool memcheck --padding 65536 --error-exitcode 77`:
+            // exercise wide `B <= 32` verify buffers on json_seq + periodic_csv + prose.
+            for &(label, text) in &[prompts[0], prompts[1], prompts[4]] {
+                let mut ids = vec![1u32];
+                ids.extend_from_slice(&tokenizer.encode_ordinary(text));
+                let (out, tps, step_ms, acc, p_steps, p_acc) = run_mtp(&mut eng, &ids, 96, true);
+                println!(
+                    "[1297-SAN] {label}: gen={} tps={tps:.1} step_ms={step_ms:.2} acc={acc:.2} pat_steps={p_steps} pat_acc={p_acc}",
+                    out.len()
+                );
+            }
+            return;
+        }
+
+        for &(label, text) in &prompts {
+            let mut ids = vec![1u32];
+            ids.extend_from_slice(&tokenizer.encode_ordinary(text));
+            let solo_ids = run_solo(&mut eng, &ids, n_gen);
+            let (base_ids, _, _, _, _, _) = run_mtp(&mut eng, &ids, n_gen, false);
+            let (base_ids2, _, _, _, _, _) = run_mtp(&mut eng, &ids, n_gen, false);
+            let (pat_ids, _, _, _, p_steps0, p_acc0) = run_mtp(&mut eng, &ids, n_gen, true);
+            let aa_eq = base_ids == base_ids2;
+            let solo_vs_base = solo_ids == base_ids;
+            let solo_vs_pat = solo_ids == pat_ids;
+            let base_vs_pat = base_ids == pat_ids;
+            println!(
+                "[1297-PARITY] {label}: prompt={} gen={} AA:{aa_eq} solo==base:{solo_vs_base} solo==pat:{solo_vs_pat} base==pat:{base_vs_pat} pat_steps={p_steps0} pat_acc={p_acc0}",
+                ids.len(),
+                solo_ids.len()
+            );
+            if !eng.is_offloaded() || aa_eq {
+                assert_eq!(
+                    base_ids, solo_ids,
+                    "baseline MTP diverged from solo on {label}"
+                );
+                assert_eq!(
+                    pat_ids, solo_ids,
+                    "pattern-extrap diverged from solo on {label}"
+                );
+            }
+            if mode == "parity" {
+                continue;
+            }
+
+            let mut a_tps = Vec::new();
+            let mut b_tps = Vec::new();
+            let mut a_ms = Vec::new();
+            let mut b_ms = Vec::new();
+            let mut a_acc = Vec::new();
+            let mut b_acc = Vec::new();
+            let mut wins = 0usize;
+            let mut last_p_steps = 0u64;
+            let mut last_p_acc = 0u64;
+            for _ in 0..rounds {
+                let (_, ta1, ma1, aa1, _, _) = run_mtp(&mut eng, &ids, n_gen, false);
+                let (_, tb1, mb1, ab1, ps1, pa1) = run_mtp(&mut eng, &ids, n_gen, true);
+                let (_, tb2, mb2, ab2, ps2, pa2) = run_mtp(&mut eng, &ids, n_gen, true);
+                let (_, ta2, ma2, aa2, _, _) = run_mtp(&mut eng, &ids, n_gen, false);
+                if (tb1 + tb2) > (ta1 + ta2) {
+                    wins += 1;
+                }
+                last_p_steps = ps1.max(ps2);
+                last_p_acc = pa1.max(pa2);
+                a_tps.extend_from_slice(&[ta1, ta2]);
+                b_tps.extend_from_slice(&[tb1, tb2]);
+                a_ms.extend_from_slice(&[ma1, ma2]);
+                b_ms.extend_from_slice(&[mb1, mb2]);
+                a_acc.extend_from_slice(&[aa1, aa2]);
+                b_acc.extend_from_slice(&[ab1, ab2]);
+            }
+            let ma_tps = median_f64(&mut a_tps);
+            let mb_tps = median_f64(&mut b_tps);
+            let ma_ms = median_f64(&mut a_ms);
+            let mb_ms = median_f64(&mut b_ms);
+            let ma_acc = median_f64(&mut a_acc);
+            let mb_acc = median_f64(&mut b_acc);
+            let d_tps = (mb_tps - ma_tps) / ma_tps * 100.0;
+            println!(
+                "[1297-ABBA] {label}: tok/s={ma_tps:.2}->{mb_tps:.2} ({d_tps:+.2}%, wins={wins}/{rounds}) step_ms={ma_ms:.2}->{mb_ms:.2} acc={ma_acc:.2}->{mb_acc:.2} pat_steps={last_p_steps} pat_acc={last_p_acc}"
+            );
         }
     }
 }

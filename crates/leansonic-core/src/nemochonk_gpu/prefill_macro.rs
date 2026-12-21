@@ -1515,6 +1515,8 @@ impl NemoChonkGpuEngine {
             ));
         }
         self.reset()?;
+        self.prompt_history.clear();
+        self.prompt_history.extend_from_slice(prompt_ids);
 
         // Ensure lazy macro-prefill scratch is allocated and sized appropriately.
         let need_alloc = match self.macro_prefill.as_ref() {

@@ -15,6 +15,7 @@ use crate::cuda_ffi::{check_cu, CUdeviceptr, CudaContextHandle, DeviceBuf};
 use crate::generated_low_ir::nc_gdp_rollback_action_1270_ir;
 use crate::generated_spec::{
     NC_GDP_REPLAY_FLOATS_PER_TOK_SSOT, NC_MTP_DEPTH_SSOT, NC_MTP_VERIFY_MAX_B_SSOT,
+    NC_PATTERN_VERIFY_MAX_B_OFFLOAD_SSOT, NC_PATTERN_VERIFY_MAX_B_RESIDENT_SSOT,
 };
 use crate::safetensors::ShardedSafeTensors;
 
@@ -32,6 +33,8 @@ use super::{
 
 pub const NC_MTP_DEPTH: usize = NC_MTP_DEPTH_SSOT; // 3
 pub const NC_MTP_MAX_B: usize = NC_MTP_VERIFY_MAX_B_SSOT; // 4
+pub const NC_PATTERN_MAX_B_RESIDENT: usize = NC_PATTERN_VERIFY_MAX_B_RESIDENT_SSOT; // 32
+pub const NC_PATTERN_MAX_B_OFFLOAD: usize = NC_PATTERN_VERIFY_MAX_B_OFFLOAD_SSOT; // 16
 pub const NC_GDP_REPLAY_FLOATS: usize = NC_GDP_REPLAY_FLOATS_PER_TOK_SSOT; // 13,920
 
 /// GDP Verify/Rollback Strategy (enables clean `A-B-B-A` measurement on `RTX PRO 5000` / `PRO 4500`).
@@ -71,6 +74,9 @@ pub struct NcMtpStats {
     pub draft_ms: f64,
     pub verify_ms: f64,
     pub commit_ms: f64,
+    /// Issue `#1297`: steps and accepted drafts driven by zero-weight pattern/suffix lookup.
+    pub pattern_steps: u64,
+    pub pattern_accepted: u64,
 }
 
 impl NcMtpStats {
@@ -91,17 +97,20 @@ impl NcMtpStats {
     }
 }
 
-/// Compact GDP verify/rollback buffers allocated lazily on first batched verify (`B <= 4`).
+/// Compact GDP verify/rollback buffers allocated lazily on first batched verify (`B <= cap_b`).
+/// Starts at `cap_b = 4` (`0 B` extra VRAM on normal prompts) and grows on demand up to `32`
+/// (`#1297` wide greedy pattern lookup verification).
 pub struct NcGdpVerifyCkpt {
+    pub cap_b: usize,
     pub gdp_states_alt: Vec<DeviceBuf>, // 32 x [24, 64, 128] F32 (24.0 MiB total; reused as snap in Naive mode)
     pub gdp_conv_alt: Vec<DeviceBuf>,   // 32 x [16896, 3] F32 (6.19 MiB total)
-    pub gdp_replay_bufs: Vec<DeviceBuf>, // 32 x [4, 13920] F32 (7.13 MiB total — 14.1x smaller than 4x24 MiB!)
-    pub gdp_conv_replay: Vec<DeviceBuf>, // 32 x [4, 16896] F32 (8.25 MiB total)
-    pub h_raw_batch: DeviceBuf,          // [4, 3072] F32 (pre-norm readout for MTP!)
-    pub logits_batch_f32: DeviceBuf,     // [4, 262144] F32 (4 MiB)
-    pub argmax_vals_b: DeviceBuf,        // [4, 256] F32
-    pub argmax_ids_b: DeviceBuf,         // [4, 256] U32
-    pub out_toks_b: DeviceBuf,           // [4] U32
+    pub gdp_replay_bufs: Vec<DeviceBuf>, // 32 x [cap_b, 13920] F32
+    pub gdp_conv_replay: Vec<DeviceBuf>, // 32 x [cap_b, 16896] F32
+    pub h_raw_batch: DeviceBuf,         // [cap_b, 3072] F32 (pre-norm readout for MTP!)
+    pub logits_batch_f32: DeviceBuf,    // [cap_b, 262144] F32
+    pub argmax_vals_b: DeviceBuf,       // [cap_b, 256] F32
+    pub argmax_ids_b: DeviceBuf,        // [cap_b, 256] U32
+    pub out_toks_b: DeviceBuf,          // [cap_b] U32
     pub last_pos0: usize,
     pub last_b: usize,
     pub last_mode: NcRollbackMode,
@@ -109,6 +118,11 @@ pub struct NcGdpVerifyCkpt {
 
 impl NcGdpVerifyCkpt {
     pub fn alloc(ctx: &Arc<CudaContextHandle>) -> Result<Self, String> {
+        Self::alloc_with_cap(ctx, NC_MTP_MAX_B)
+    }
+
+    pub fn alloc_with_cap(ctx: &Arc<CudaContextHandle>, cap_b: usize) -> Result<Self, String> {
+        let cap_b = cap_b.max(NC_MTP_MAX_B);
         let mut gdp_states_alt = Vec::with_capacity(NC_GDP_LAYERS);
         let mut gdp_conv_alt = Vec::with_capacity(NC_GDP_LAYERS);
         let mut gdp_replay_bufs = Vec::with_capacity(NC_GDP_LAYERS);
@@ -121,27 +135,51 @@ impl NcGdpVerifyCkpt {
             gdp_conv_alt.push(DeviceBuf::alloc_zeroed(ctx, NC_GDP_CONV_CH * 3 * 4)?);
             gdp_replay_bufs.push(DeviceBuf::alloc_zeroed(
                 ctx,
-                NC_MTP_MAX_B * NC_GDP_REPLAY_FLOATS * 4,
+                cap_b * NC_GDP_REPLAY_FLOATS * 4,
             )?);
-            gdp_conv_replay.push(DeviceBuf::alloc_zeroed(
-                ctx,
-                NC_MTP_MAX_B * NC_GDP_CONV_CH * 4,
-            )?);
+            gdp_conv_replay.push(DeviceBuf::alloc_zeroed(ctx, cap_b * NC_GDP_CONV_CH * 4)?);
         }
         Ok(Self {
+            cap_b,
             gdp_states_alt,
             gdp_conv_alt,
             gdp_replay_bufs,
             gdp_conv_replay,
-            h_raw_batch: DeviceBuf::alloc_zeroed(ctx, NC_MTP_MAX_B * NC_DIM * 4)?,
-            logits_batch_f32: DeviceBuf::alloc_zeroed(ctx, NC_MTP_MAX_B * NC_VOCAB * 4)?,
-            argmax_vals_b: DeviceBuf::alloc_zeroed(ctx, NC_MTP_MAX_B * 256 * 4)?,
-            argmax_ids_b: DeviceBuf::alloc_zeroed(ctx, NC_MTP_MAX_B * 256 * 4)?,
-            out_toks_b: DeviceBuf::alloc_zeroed(ctx, NC_MTP_MAX_B * 4)?,
+            h_raw_batch: DeviceBuf::alloc_zeroed(ctx, cap_b * NC_DIM * 4)?,
+            logits_batch_f32: DeviceBuf::alloc_zeroed(ctx, cap_b * NC_VOCAB * 4)?,
+            argmax_vals_b: DeviceBuf::alloc_zeroed(ctx, cap_b * 256 * 4)?,
+            argmax_ids_b: DeviceBuf::alloc_zeroed(ctx, cap_b * 256 * 4)?,
+            out_toks_b: DeviceBuf::alloc_zeroed(ctx, cap_b * 4)?,
             last_pos0: 0,
             last_b: 0,
             last_mode: NcRollbackMode::DualSlotReplay,
         })
+    }
+
+    /// Grows only the `B`-proportional verify scratch buffers to `new_cap` (`#1297`), keeping
+    /// the 32-layer `gdp_states_alt` / `gdp_conv_alt` buffers intact.
+    pub fn grow_to(&mut self, ctx: &Arc<CudaContextHandle>, new_cap: usize) -> Result<(), String> {
+        if new_cap <= self.cap_b {
+            return Ok(());
+        }
+        let mut new_replay = Vec::with_capacity(NC_GDP_LAYERS);
+        let mut new_conv_replay = Vec::with_capacity(NC_GDP_LAYERS);
+        for _ in 0..NC_GDP_LAYERS {
+            new_replay.push(DeviceBuf::alloc_zeroed(
+                ctx,
+                new_cap * NC_GDP_REPLAY_FLOATS * 4,
+            )?);
+            new_conv_replay.push(DeviceBuf::alloc_zeroed(ctx, new_cap * NC_GDP_CONV_CH * 4)?);
+        }
+        self.gdp_replay_bufs = new_replay;
+        self.gdp_conv_replay = new_conv_replay;
+        self.h_raw_batch = DeviceBuf::alloc_zeroed(ctx, new_cap * NC_DIM * 4)?;
+        self.logits_batch_f32 = DeviceBuf::alloc_zeroed(ctx, new_cap * NC_VOCAB * 4)?;
+        self.argmax_vals_b = DeviceBuf::alloc_zeroed(ctx, new_cap * 256 * 4)?;
+        self.argmax_ids_b = DeviceBuf::alloc_zeroed(ctx, new_cap * 256 * 4)?;
+        self.out_toks_b = DeviceBuf::alloc_zeroed(ctx, new_cap * 4)?;
+        self.cap_b = new_cap;
+        Ok(())
     }
 }
 
@@ -412,9 +450,16 @@ impl NcMtpLayerGpu {
 }
 
 impl NemoChonkGpuEngine {
-    pub(crate) fn ensure_verify_ckpt(&mut self) -> Result<(), String> {
+    pub(crate) fn ensure_verify_ckpt_cap(&mut self, req_b: usize) -> Result<(), String> {
+        let cap = req_b.max(NC_MTP_MAX_B);
         if self.verify_ckpt.is_none() {
-            self.verify_ckpt = Some(NcGdpVerifyCkpt::alloc(&self.ctx)?);
+            self.verify_ckpt = Some(NcGdpVerifyCkpt::alloc_with_cap(&self.ctx, cap)?);
+        } else if let Some(ref mut ckpt) = self.verify_ckpt {
+            if cap > ckpt.cap_b {
+                ckpt.grow_to(&self.ctx, cap)?;
+                // Reallocating `verify_ckpt` invalidates captured `verify_graphs` device pointers.
+                self.verify_graphs = Default::default();
+            }
         }
         Ok(())
     }
