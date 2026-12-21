@@ -1026,17 +1026,21 @@ extern "C" __global__ __launch_bounds__(256) void q38_qsa_prep_and_cache_i8(
             k_codes_u32 + head_slot * 64u,
             k_sm_u32 + head_slot * 8u);
     } else if (blk < 30) {
+        const int ih = blk - 26;
+        float qv = 0.0f;
         if (tid < 128) {
-            const int ih = blk - 26;
-            float qv = qsa_proj[13312 + ih * 128 + tid];
+            qv = qsa_proj[13312 + ih * 128 + tid];
             float sq = q38_qsa::warp_sum(qv * qv);
             if (lane == 0) smem_red[warp_id] = sq;
-            __syncthreads();
+        }
+        __syncthreads();
+        if (tid < 128) {
             float tot = smem_red[0] + smem_red[1] + smem_red[2] + smem_red[3];
             float inv = q38_qsa::ptx_rsqrt(tot * (1.0f / 128.0f) + 1e-6f);
             smem_vec[tid] = qv * inv * idx_q_norm_w[tid];
-            __syncthreads();
-
+        }
+        __syncthreads();
+        if (tid < 128) {
             float out_q = smem_vec[tid];
             if (tid < 64) {
                 int f_idx = tid & 31;
@@ -1049,25 +1053,32 @@ extern "C" __global__ __launch_bounds__(256) void q38_qsa_prep_and_cache_i8(
             idx_q_out[ih * 128 + tid] = out_q;
         }
     } else {
+        float rk = 0.0f;
         if (tid < 128) {
-            float rk = qsa_proj[13824 + tid];
+            rk = qsa_proj[13824 + tid];
             idx_raw_k_cache[static_cast<size_t>(pos) * 128u + tid] = rk;
-            if ((pos & 3) == 3) {
-                const int b_idx = pos >> 2;
-                const int g_start = pos - 3;
-                float pooled = 0.25f * (
+        }
+        if ((pos & 3) == 3) {
+            const int b_idx = pos >> 2;
+            const int g_start = pos - 3;
+            float pooled = 0.0f;
+            if (tid < 128) {
+                pooled = 0.25f * (
                     idx_raw_k_cache[static_cast<size_t>(g_start) * 128u + tid] +
                     idx_raw_k_cache[static_cast<size_t>(g_start + 1) * 128u + tid] +
                     idx_raw_k_cache[static_cast<size_t>(g_start + 2) * 128u + tid] +
                     rk);
                 float sq = q38_qsa::warp_sum(pooled * pooled);
                 if (lane == 0) smem_red[warp_id] = sq;
-                __syncthreads();
+            }
+            __syncthreads();
+            if (tid < 128) {
                 float tot = smem_red[0] + smem_red[1] + smem_red[2] + smem_red[3];
                 float inv = q38_qsa::ptx_rsqrt(tot * (1.0f / 128.0f) + 1e-6f);
                 smem_vec[tid] = pooled * inv * idx_k_norm_w[tid];
-                __syncthreads();
-
+            }
+            __syncthreads();
+            if (tid < 128) {
                 float out_bk = smem_vec[tid];
                 if (tid < 64) {
                     int f_idx = tid & 31;
@@ -1366,17 +1377,21 @@ extern "C" __global__ __launch_bounds__(256) void q38_qsa_prep_batch_i8(
             k_codes_u32 + head_slot * 64u,
             k_sm_u32 + head_slot * 8u);
     } else if (blk < 30) {
+        const int ih = blk - 26;
+        float qv = 0.0f;
         if (tid < 128) {
-            const int ih = blk - 26;
-            float qv = qsa_proj[13312 + ih * 128 + tid];
+            qv = qsa_proj[13312 + ih * 128 + tid];
             float sq = q38_qsa::warp_sum(qv * qv);
             if (lane == 0) smem_red[warp_id] = sq;
-            __syncthreads();
+        }
+        __syncthreads();
+        if (tid < 128) {
             float tot = smem_red[0] + smem_red[1] + smem_red[2] + smem_red[3];
             float inv = q38_qsa::ptx_rsqrt(tot * (1.0f / 128.0f) + 1e-6f);
             smem_vec[tid] = qv * inv * idx_q_norm_w[tid];
-            __syncthreads();
-
+        }
+        __syncthreads();
+        if (tid < 128) {
             float out_q = smem_vec[tid];
             if (tid < 64) {
                 int f_idx = tid & 31;
