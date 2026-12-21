@@ -19,10 +19,12 @@ use std::thread::{self, JoinHandle};
 use super::offload::{
     NC_W1_DATA_STRIDE, NC_W1_SCALE_STRIDE, NC_W2_DATA_STRIDE, NC_W2_SCALE_STRIDE,
 };
-use crate::generated_low_ir::nc_cpu_moe_batch_valid_1285_ir;
+use crate::generated_low_ir::{nc_cpu_moe_batch_valid_1285_ir, nc_cpu_moe_default_threads_1313_ir};
 use crate::generated_spec::{
-    NC_CPU_MOE_MAX_B_SSOT, NC_CPU_MOE_MAX_EXPERTS_SSOT, NC_EXPERT_HIDDEN_SSOT,
-    NC_EXPERT_LATENT_SSOT, NC_TOP_K_SSOT,
+    NC_CPU_MOE_MAX_B_SSOT, NC_CPU_MOE_MAX_EXPERTS_SSOT, NC_CPU_MOE_W1_CHUNKS_PER_EXP_1312_SSOT,
+    NC_CPU_MOE_W1_CHUNK_ROWS_1312_SSOT, NC_CPU_MOE_W2_CHUNKS_PER_EXP_1312_SSOT,
+    NC_CPU_MOE_W2_CHUNK_ROWS_1312_SSOT, NC_EXPERT_HIDDEN_SSOT, NC_EXPERT_LATENT_SSOT,
+    NC_TOP_K_SSOT,
 };
 
 pub const NC_CPU_MOE_MAX_B: usize = NC_CPU_MOE_MAX_B_SSOT;
@@ -81,12 +83,29 @@ fn f32_to_bf16_round_f32(x: f32) -> f32 {
     f32::from_bits(rounded)
 }
 
+/// Fast branchless `0-ULP` BF16-exact `tanh(z)` for `z > 0` via double-angle `[7/6]` Padé
+/// (`u = z * 0.25 <= 1.25` -> `< 1e-10` error, saturating to `1.0` for `z >= 5.0`), eliminating
+/// scalar `libm tanhf` overhead in CPU MoE W1 (`#1313`).
+#[inline(always)]
+fn fast_tanh_pos_bf16_exact(z: f32) -> f32 {
+    if z >= 5.0 {
+        return 1.0;
+    }
+    let u = z * 0.25;
+    let u2 = u * u;
+    let num = u * (135_135.0 + u2 * (17_325.0 + u2 * (378.0 + u2)));
+    let den = 135_135.0 + u2 * (62_370.0 + u2 * (3_150.0 + 28.0 * u2));
+    let t1 = num / den;
+    let t2 = (2.0 * t1) / (1.0 + t1 * t1);
+    (2.0 * t2) / (1.0 + t2 * t2)
+}
+
 #[inline(always)]
 fn clamped_relu2_16(x: f32) -> f32 {
     if x <= 0.0 {
         return 0.0;
     }
-    let c = f32_to_bf16_round_f32(16.0 * (x * 0.0625).tanh());
+    let c = f32_to_bf16_round_f32(16.0 * fast_tanh_pos_bf16_exact(x * 0.0625));
     c * c
 }
 
@@ -147,7 +166,14 @@ struct PoolShared {
     use_avx512: bool,
     use_avx2: bool,
     epoch: AtomicU64,
-    phase1_done: AtomicUsize,
+    /// Dynamic W1 work-stealing cursor (`0..n_experts * 64`, 64 rows = 2 sparse blocks/chunk, `#1312`).
+    next_w1: AtomicUsize,
+    /// Per-expert remaining W1 chunks (`64 -> 0`); the thread hitting `0` opens W2 for `ei` (`#1312`).
+    w1_remain: [AtomicUsize; NC_CPU_MOE_MAX_EXPERTS],
+    /// Per-expert Release/Acquire gate publishing completed W1 (`mid_even`/`mid_odd`/`mid_nz_mask`, `#1312`).
+    w2_ready: [AtomicBool; NC_CPU_MOE_MAX_EXPERTS],
+    /// Per-expert dynamic W2 work-stealing cursor (`0..24`, 32 latent rows/chunk, `#1312`).
+    next_w2: [AtomicUsize; NC_CPU_MOE_MAX_EXPERTS],
     phase2_done: AtomicUsize,
     shutdown: AtomicBool,
     wake_mu: Mutex<u64>,
@@ -215,13 +241,8 @@ impl NcCpuMoePool {
 
         let default_threads = if let Ok(v) = std::env::var("LEANSONIC_NC_CPU_THREADS") {
             v.parse::<usize>().unwrap_or(avail.min(16))
-        } else if !use_avx512 && use_avx2 {
-            // Hybrid/consumer AVX2 CPUs (e.g. 12th–14th gen Intel Core): use all logical threads
-            // up to 16 so both P-cores and E-cores saturate DDR5 bandwidth (`#1303`, +14–18% on 16 GB).
-            avail.clamp(4, 16)
         } else {
-            // Prefer physical cores (<= 12 on 12c/24t AVX-512 CPUs) to avoid SMT cache thrash.
-            (avail / 2).clamp(4, 12).min(avail)
+            nc_cpu_moe_default_threads_1313_ir(avail as u64, use_avx512, use_avx2) as usize
         };
         let n_threads = n_threads_opt.unwrap_or(default_threads).clamp(1, 16);
 
@@ -229,13 +250,22 @@ impl NcCpuMoePool {
         let part_len = NC_CPU_MOE_MAX_EXPERTS * NC_CPU_MOE_MAX_B * NC_EXPERT_LATENT_SSOT;
         let mid_nz_mask: [AtomicU64; NC_CPU_MOE_MAX_EXPERTS * 2] =
             core::array::from_fn(|_| AtomicU64::new(0));
+        let w1_remain: [AtomicUsize; NC_CPU_MOE_MAX_EXPERTS] =
+            core::array::from_fn(|_| AtomicUsize::new(0));
+        let w2_ready: [AtomicBool; NC_CPU_MOE_MAX_EXPERTS] =
+            core::array::from_fn(|_| AtomicBool::new(false));
+        let next_w2: [AtomicUsize; NC_CPU_MOE_MAX_EXPERTS] =
+            core::array::from_fn(|_| AtomicUsize::new(0));
 
         let shared = Arc::new(PoolShared {
             n_threads,
             use_avx512,
             use_avx2,
             epoch: AtomicU64::new(0),
-            phase1_done: AtomicUsize::new(0),
+            next_w1: AtomicUsize::new(0),
+            w1_remain,
+            w2_ready,
+            next_w2,
             phase2_done: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
             wake_mu: Mutex::new(0),
@@ -324,6 +354,10 @@ impl NcCpuMoePool {
             job.tasks[i] = *t;
             self.shared.mid_nz_mask[i * 2].store(0, Ordering::Relaxed);
             self.shared.mid_nz_mask[i * 2 + 1].store(0, Ordering::Relaxed);
+            self.shared.w1_remain[i]
+                .store(NC_CPU_MOE_W1_CHUNKS_PER_EXP_1312_SSOT, Ordering::Relaxed);
+            self.shared.w2_ready[i].store(false, Ordering::Relaxed);
+            self.shared.next_w2[i].store(0, Ordering::Relaxed);
         }
         // Deinterleave latent_in [b, 768] -> x_even/x_odd [b, 384] once (~0.3 µs).
         for bi in 0..b {
@@ -334,7 +368,7 @@ impl NcCpuMoePool {
             }
         }
 
-        self.shared.phase1_done.store(0, Ordering::Relaxed);
+        self.shared.next_w1.store(0, Ordering::Relaxed);
         self.shared.phase2_done.store(0, Ordering::Relaxed);
         self.total_cold_experts += tasks.len() as u64;
         self.in_flight = true;
@@ -435,185 +469,245 @@ fn worker_loop(shared: Arc<PoolShared>, tid: usize) {
     }
 }
 
-unsafe fn run_worker_slice(shared: &PoolShared, tid: usize) {
+unsafe fn run_worker_slice(shared: &PoolShared, _tid: usize) {
     let job = &*shared.job.get();
-    let n_t = shared.n_threads;
+    let n_exps = job.n_experts;
 
     // ------------------------------------------------------------------------
-    // Phase 1: W1 [4096, 768] + clamped_relu2_16 -> mid_even/mid_odd + u128 nz_mask
-    // Partition 4096 rows in 32-row aligned blocks (= 128 blocks) so each thread owns
-    // disjoint W2 blocks and updates `mid_nz_mask` cleanly!
+    // Phase 1 (`#1312`): Dynamic Work-Stealing W1 [4096, 768] in 64-row chunks
+    // (2 W2 sparse-mask blocks/chunk, `64` chunks/expert). Eliminates static
+    // thread-0 lag and hybrid P/E-core straggler imbalance!
     // ------------------------------------------------------------------------
-    let total_w1_blocks = job.n_experts * 128; // 128 blocks of 32 rows per expert
-    let blk_start = (total_w1_blocks * tid) / n_t;
-    let blk_end = (total_w1_blocks * (tid + 1)) / n_t;
+    let w1_chunks_per_exp = NC_CPU_MOE_W1_CHUNKS_PER_EXP_1312_SSOT; // 64
+    let w1_chunk_rows = NC_CPU_MOE_W1_CHUNK_ROWS_1312_SSOT; // 64 (= 2 * 32)
+    let total_w1_chunks = n_exps * w1_chunks_per_exp;
+    debug_assert_eq!(w1_chunk_rows, 64);
 
     let mid_even = &mut *shared.mid_even.get();
     let mid_odd = &mut *shared.mid_odd.get();
 
-    let mut cur_ei = usize::MAX;
-    let mut nz_lo = 0u64;
-    let mut nz_hi = 0u64;
-
-    for gblk in blk_start..blk_end {
-        let ei = gblk / 128;
-        let blk = gblk - ei * 128; // 0..127 (each block = 32 output rows of W1)
-        if ei != cur_ei {
-            if cur_ei != usize::MAX {
-                if nz_lo != 0 {
-                    shared.mid_nz_mask[cur_ei * 2].fetch_or(nz_lo, Ordering::Relaxed);
-                }
-                if nz_hi != 0 {
-                    shared.mid_nz_mask[cur_ei * 2 + 1].fetch_or(nz_hi, Ordering::Relaxed);
-                }
-            }
-            cur_ei = ei;
-            nz_lo = 0;
-            nz_hi = 0;
+    loop {
+        let gchunk = shared.next_w1.fetch_add(1, Ordering::Relaxed);
+        if gchunk >= total_w1_chunks {
+            break;
         }
+        let ei = gchunk / w1_chunks_per_exp;
+        let c_local = gchunk - ei * w1_chunks_per_exp; // 0..63
+        let blk0 = c_local * 2; // 0, 2, ..., 126 (each block = 32 rows)
         let task = &job.tasks[ei];
         let eid = task.expert_id;
         let s2 = *job.w1_scale2.add(eid);
-        let row0 = blk * 32;
-        let mut any_nz = false;
 
-        for r_off in 0..32 {
-            let row = row0 + r_off;
-            let row_idx = eid * NC_EXPERT_HIDDEN_SSOT + row;
-            let w_row = job.w1_data.add(row_idx * 384);
-            let s_row = job.w1_scale.add(row_idx * 24);
-            let mut acc = [0.0f32; NC_CPU_MOE_MAX_B];
+        let mut local_bits = 0u64;
+        for b_off in 0..2 {
+            let blk = blk0 + b_off;
+            let row0 = blk * 32;
+            let mut any_nz = false;
+            let mut r_off = 0usize;
+            while r_off < 32 {
+                let row = row0 + r_off;
+                let row_idx = eid * NC_EXPERT_HIDDEN_SSOT + row;
+                let w_row0 = job.w1_data.add(row_idx * 384);
+                let s_row0 = job.w1_scale.add(row_idx * 24);
 
-            #[cfg(target_arch = "x86_64")]
-            if shared.use_avx512 {
-                dot_nvfp4_row_avx512_768(w_row, s_row, job, task, &mut acc);
-            } else if shared.use_avx2 {
-                dot_nvfp4_row_avx2_768(w_row, s_row, job, task, &mut acc);
-            } else {
-                dot_nvfp4_row_scalar_768(w_row, s_row, job, task, &mut acc);
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            dot_nvfp4_row_scalar_768(w_row, s_row, job, task, &mut acc);
-
-            let half_idx = row >> 1;
-            let is_odd = (row & 1) != 0;
-            for (k, &acc_k) in acc.iter().enumerate().take(task.k_act) {
-                let v = clamped_relu2_16(acc_k * s2);
-                if v != 0.0 {
-                    any_nz = true;
+                #[cfg(target_arch = "x86_64")]
+                if !shared.use_avx512 && shared.use_avx2 {
+                    let w_row1 = job.w1_data.add((row_idx + 1) * 384);
+                    let s_row1 = job.w1_scale.add((row_idx + 1) * 24);
+                    let mut acc0 = [0.0f32; NC_CPU_MOE_MAX_B];
+                    let mut acc1 = [0.0f32; NC_CPU_MOE_MAX_B];
+                    dot_nvfp4_2rows_avx2_768(
+                        w_row0, s_row0, w_row1, s_row1, job, task, &mut acc0, &mut acc1,
+                    );
+                    let half_idx = row >> 1;
+                    for k in 0..task.k_act {
+                        let v0 = clamped_relu2_16(acc0[k] * s2);
+                        let v1 = clamped_relu2_16(acc1[k] * s2);
+                        if v0 != 0.0 || v1 != 0.0 {
+                            any_nz = true;
+                        }
+                        let idx =
+                            (ei * NC_CPU_MOE_MAX_B + k) * (NC_EXPERT_HIDDEN_SSOT / 2) + half_idx;
+                        *mid_even.as_mut_ptr().add(idx) = v0;
+                        *mid_odd.as_mut_ptr().add(idx) = v1;
+                    }
+                    r_off += 2;
+                    continue;
                 }
-                let idx = (ei * NC_CPU_MOE_MAX_B + k) * (NC_EXPERT_HIDDEN_SSOT / 2) + half_idx;
-                if is_odd {
-                    *mid_odd.as_mut_ptr().add(idx) = v;
+
+                let mut acc = [0.0f32; NC_CPU_MOE_MAX_B];
+                #[cfg(target_arch = "x86_64")]
+                if shared.use_avx512 {
+                    dot_nvfp4_row_avx512_768(w_row0, s_row0, job, task, &mut acc);
                 } else {
-                    *mid_even.as_mut_ptr().add(idx) = v;
+                    dot_nvfp4_row_scalar_768(w_row0, s_row0, job, task, &mut acc);
                 }
-            }
-        }
-        if any_nz {
-            if blk < 64 {
-                nz_lo |= 1u64 << blk;
-            } else {
-                nz_hi |= 1u64 << (blk - 64);
-            }
-        }
-    }
-    if cur_ei != usize::MAX {
-        if nz_lo != 0 {
-            shared.mid_nz_mask[cur_ei * 2].fetch_or(nz_lo, Ordering::Relaxed);
-        }
-        if nz_hi != 0 {
-            shared.mid_nz_mask[cur_ei * 2 + 1].fetch_or(nz_hi, Ordering::Relaxed);
-        }
-    }
+                #[cfg(not(target_arch = "x86_64"))]
+                dot_nvfp4_row_scalar_768(w_row0, s_row0, job, task, &mut acc);
 
-    // Barrier between Phase 1 (W1) and Phase 2 (W2).
-    shared.phase1_done.fetch_add(1, Ordering::AcqRel);
-    while shared.phase1_done.load(Ordering::Acquire) < n_t {
-        core::hint::spin_loop();
+                let half_idx = row >> 1;
+                let is_odd = (row & 1) != 0;
+                for (k, &acc_k) in acc.iter().enumerate().take(task.k_act) {
+                    let v = clamped_relu2_16(acc_k * s2);
+                    if v != 0.0 {
+                        any_nz = true;
+                    }
+                    let idx = (ei * NC_CPU_MOE_MAX_B + k) * (NC_EXPERT_HIDDEN_SSOT / 2) + half_idx;
+                    if is_odd {
+                        *mid_odd.as_mut_ptr().add(idx) = v;
+                    } else {
+                        *mid_even.as_mut_ptr().add(idx) = v;
+                    }
+                }
+                r_off += 1;
+            }
+            if any_nz {
+                local_bits |= 1u64 << (blk & 63);
+            }
+        }
+        if local_bits != 0 {
+            let word = blk0 >> 6; // 0 for blk0 < 64, 1 for blk0 >= 64
+            shared.mid_nz_mask[ei * 2 + word].fetch_or(local_bits, Ordering::Relaxed);
+        }
+        // Release-sequence decrement: the worker finishing the 64th chunk of expert `ei`
+        // immediately publishes `w2_ready[ei]` so W2 starts with ZERO global barrier!
+        if shared.w1_remain[ei].fetch_sub(1, Ordering::AcqRel) == 1 {
+            shared.w2_ready[ei].store(true, Ordering::Release);
+        }
     }
 
     // ------------------------------------------------------------------------
-    // Phase 2: W2 [768, 4096] with u128 ReLU² block sparsity skipping!
+    // Phase 2 (`#1312`): Per-Expert Pipelined Dynamic Work-Stealing W2 [768, 4096]
+    // in 32-row chunks (`24` chunks/expert). Starts W2 on each finished expert
+    // immediately without waiting for remaining experts' W1!
     // ------------------------------------------------------------------------
-    let total_w2_rows = job.n_experts * NC_EXPERT_LATENT_SSOT;
-    let r_start = (total_w2_rows * tid) / n_t;
-    let r_end = (total_w2_rows * (tid + 1)) / n_t;
-
+    let w2_chunks_per_exp = NC_CPU_MOE_W2_CHUNKS_PER_EXP_1312_SSOT; // 24
+    let w2_chunk_rows = NC_CPU_MOE_W2_CHUNK_ROWS_1312_SSOT; // 32
     let part_out = &mut *shared.part_out.get();
     let mid_even_ro = &*shared.mid_even.get();
     let mid_odd_ro = &*shared.mid_odd.get();
 
-    for gr in r_start..r_end {
-        let ei = gr / NC_EXPERT_LATENT_SSOT;
-        let row = gr - ei * NC_EXPERT_LATENT_SSOT;
-        let task = &job.tasks[ei];
-        let eid = task.expert_id;
-        let s2 = *job.w2_scale2.add(eid);
-        let nz_lo_e = shared.mid_nz_mask[ei * 2].load(Ordering::Relaxed);
-        let nz_hi_e = shared.mid_nz_mask[ei * 2 + 1].load(Ordering::Relaxed);
+    loop {
+        let mut did_work = false;
+        let mut all_claimed = true;
 
-        let row_idx = eid * NC_EXPERT_LATENT_SSOT + row;
-        let w_row = job.w2_data.add(row_idx * 2048);
-        let s_row = job.w2_scale.add(row_idx * 128);
-        let mut acc = [0.0f32; NC_CPU_MOE_MAX_B];
-
-        if (nz_lo_e | nz_hi_e) != 0 {
-            #[cfg(target_arch = "x86_64")]
-            if shared.use_avx512 {
-                dot_nvfp4_row_avx512_4096_sparse(
-                    w_row,
-                    s_row,
-                    mid_even_ro,
-                    mid_odd_ro,
-                    ei,
-                    task.k_act,
-                    nz_lo_e,
-                    nz_hi_e,
-                    &mut acc,
-                );
-            } else if shared.use_avx2 {
-                dot_nvfp4_row_avx2_4096_sparse(
-                    w_row,
-                    s_row,
-                    mid_even_ro,
-                    mid_odd_ro,
-                    ei,
-                    task.k_act,
-                    nz_lo_e,
-                    nz_hi_e,
-                    &mut acc,
-                );
-            } else {
-                dot_nvfp4_row_scalar_4096_sparse(
-                    w_row,
-                    s_row,
-                    mid_even_ro,
-                    mid_odd_ro,
-                    ei,
-                    task.k_act,
-                    nz_lo_e,
-                    nz_hi_e,
-                    &mut acc,
-                );
+        for ei in 0..n_exps {
+            if shared.next_w2[ei].load(Ordering::Relaxed) >= w2_chunks_per_exp {
+                continue;
             }
-            #[cfg(not(target_arch = "x86_64"))]
-            dot_nvfp4_row_scalar_4096_sparse(
-                w_row,
-                s_row,
-                mid_even_ro,
-                mid_odd_ro,
-                ei,
-                task.k_act,
-                nz_lo_e,
-                nz_hi_e,
-                &mut acc,
-            );
+            all_claimed = false;
+            if !shared.w2_ready[ei].load(Ordering::Acquire) {
+                continue;
+            }
+            let task = &job.tasks[ei];
+            let eid = task.expert_id;
+            let s2 = *job.w2_scale2.add(eid);
+            let nz_lo_e = shared.mid_nz_mask[ei * 2].load(Ordering::Relaxed);
+            let nz_hi_e = shared.mid_nz_mask[ei * 2 + 1].load(Ordering::Relaxed);
+            let has_nz = (nz_lo_e | nz_hi_e) != 0;
+
+            loop {
+                let wc = shared.next_w2[ei].fetch_add(1, Ordering::Relaxed);
+                if wc >= w2_chunks_per_exp {
+                    break;
+                }
+                did_work = true;
+                let r0 = wc * w2_chunk_rows;
+                let r1 = r0 + w2_chunk_rows;
+                let mut row = r0;
+                while row < r1 {
+                    let row_idx = eid * NC_EXPERT_LATENT_SSOT + row;
+                    let w_row0 = job.w2_data.add(row_idx * 2048);
+                    let s_row0 = job.w2_scale.add(row_idx * 128);
+
+                    #[cfg(target_arch = "x86_64")]
+                    if !shared.use_avx512 && shared.use_avx2 {
+                        let mut acc0 = [0.0f32; NC_CPU_MOE_MAX_B];
+                        let mut acc1 = [0.0f32; NC_CPU_MOE_MAX_B];
+                        if has_nz {
+                            let w_row1 = job.w2_data.add((row_idx + 1) * 2048);
+                            let s_row1 = job.w2_scale.add((row_idx + 1) * 128);
+                            dot_nvfp4_2rows_avx2_4096_sparse(
+                                w_row0,
+                                s_row0,
+                                w_row1,
+                                s_row1,
+                                mid_even_ro,
+                                mid_odd_ro,
+                                ei,
+                                task.k_act,
+                                nz_lo_e,
+                                nz_hi_e,
+                                &mut acc0,
+                                &mut acc1,
+                            );
+                        }
+                        for k in 0..task.k_act {
+                            let ws = task.active_w[k] * s2;
+                            let idx = (ei * NC_CPU_MOE_MAX_B + k) * NC_EXPERT_LATENT_SSOT + row;
+                            *part_out.as_mut_ptr().add(idx) = acc0[k] * ws;
+                            *part_out.as_mut_ptr().add(idx + 1) = acc1[k] * ws;
+                        }
+                        row += 2;
+                        continue;
+                    }
+
+                    let mut acc = [0.0f32; NC_CPU_MOE_MAX_B];
+                    if has_nz {
+                        #[cfg(target_arch = "x86_64")]
+                        if shared.use_avx512 {
+                            dot_nvfp4_row_avx512_4096_sparse(
+                                w_row0,
+                                s_row0,
+                                mid_even_ro,
+                                mid_odd_ro,
+                                ei,
+                                task.k_act,
+                                nz_lo_e,
+                                nz_hi_e,
+                                &mut acc,
+                            );
+                        } else {
+                            dot_nvfp4_row_scalar_4096_sparse(
+                                w_row0,
+                                s_row0,
+                                mid_even_ro,
+                                mid_odd_ro,
+                                ei,
+                                task.k_act,
+                                nz_lo_e,
+                                nz_hi_e,
+                                &mut acc,
+                            );
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
+                        dot_nvfp4_row_scalar_4096_sparse(
+                            w_row0,
+                            s_row0,
+                            mid_even_ro,
+                            mid_odd_ro,
+                            ei,
+                            task.k_act,
+                            nz_lo_e,
+                            nz_hi_e,
+                            &mut acc,
+                        );
+                    }
+
+                    for (k, &acc_k) in acc.iter().enumerate().take(task.k_act) {
+                        let idx = (ei * NC_CPU_MOE_MAX_B + k) * NC_EXPERT_LATENT_SSOT + row;
+                        *part_out.as_mut_ptr().add(idx) = acc_k * (task.active_w[k] * s2);
+                    }
+                    row += 1;
+                }
+            }
         }
 
-        for (k, &acc_k) in acc.iter().enumerate().take(task.k_act) {
-            let idx = (ei * NC_CPU_MOE_MAX_B + k) * NC_EXPERT_LATENT_SSOT + row;
-            *part_out.as_mut_ptr().add(idx) = acc_k * (task.active_w[k] * s2);
+        if all_claimed {
+            break;
+        }
+        if !did_work {
+            core::hint::spin_loop();
         }
     }
 
@@ -848,19 +942,23 @@ unsafe fn avx2_hsum256_ps(v: core::arch::x86_64::__m256) -> f32 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn dot_nvfp4_row_avx2_768(
-    w_row: *const u8,
-    s_row: *const u8,
+#[allow(clippy::too_many_arguments)]
+unsafe fn dot_nvfp4_2rows_avx2_768(
+    w_row0: *const u8,
+    s_row0: *const u8,
+    w_row1: *const u8,
+    s_row1: *const u8,
     job: &CpuMoeJob,
     task: &CpuColdExpertTask,
-    acc: &mut [f32; NC_CPU_MOE_MAX_B],
+    acc0: &mut [f32; NC_CPU_MOE_MAX_B],
+    acc1: &mut [f32; NC_CPU_MOE_MAX_B],
 ) {
     use core::arch::x86_64::*;
-    // 2x E2M1 exact signed i8 LUT (identical to AVX-512 path, scaled by 0.5 in `sc`).
     let lut = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
     let mask_lo = _mm_set1_epi8(0x0F);
 
-    let mut vacc = [_mm256_setzero_ps(); NC_CPU_MOE_MAX_B];
+    let mut vacc0 = [_mm256_setzero_ps(); NC_CPU_MOE_MAX_B];
+    let mut vacc1 = [_mm256_setzero_ps(); NC_CPU_MOE_MAX_B];
     let k_act = task.k_act;
     let b0 = task.active_b[0];
     let b1 = task.active_b[1];
@@ -868,93 +966,121 @@ unsafe fn dot_nvfp4_row_avx2_768(
     let b3 = task.active_b[3];
 
     for blk in 0..24 {
-        let sc = _mm256_set1_ps(UE4M3_LUT[*s_row.add(blk) as usize] * 0.5);
-        let raw = _mm_loadu_si128(w_row.add(blk * 16).cast());
-        let ev_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(raw, mask_lo));
-        let od_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw, 4), mask_lo));
+        let sc0 = _mm256_set1_ps(UE4M3_LUT[*s_row0.add(blk) as usize] * 0.5);
+        let sc1 = _mm256_set1_ps(UE4M3_LUT[*s_row1.add(blk) as usize] * 0.5);
+        let raw0 = _mm_loadu_si128(w_row0.add(blk * 16).cast());
+        let raw1 = _mm_loadu_si128(w_row1.add(blk * 16).cast());
 
-        let w_ev_lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(ev_i8));
-        let w_od_lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(od_i8));
-        let w_ev_hi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(ev_i8)));
-        let w_od_hi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(od_i8)));
+        let ev0_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(raw0, mask_lo));
+        let od0_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw0, 4), mask_lo));
+        let ev1_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(raw1, mask_lo));
+        let od1_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw1, 4), mask_lo));
+
+        let w0_ev_lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(ev0_i8));
+        let w0_od_lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(od0_i8));
+        let w0_ev_hi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(ev0_i8)));
+        let w0_od_hi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(od0_i8)));
+
+        let w1_ev_lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(ev1_i8));
+        let w1_od_lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(od1_i8));
+        let w1_ev_hi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(ev1_i8)));
+        let w1_od_hi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(od1_i8)));
+
         let x0 = blk * 16;
+        let xe_lo = _mm256_loadu_ps(job.x_even[b0].as_ptr().add(x0));
+        let xo_lo = _mm256_loadu_ps(job.x_odd[b0].as_ptr().add(x0));
+        let xe_hi = _mm256_loadu_ps(job.x_even[b0].as_ptr().add(x0 + 8));
+        let xo_hi = _mm256_loadu_ps(job.x_odd[b0].as_ptr().add(x0 + 8));
 
-        let p0_lo = _mm256_fmadd_ps(
-            w_ev_lo,
-            _mm256_loadu_ps(job.x_even[b0].as_ptr().add(x0)),
-            _mm256_mul_ps(w_od_lo, _mm256_loadu_ps(job.x_odd[b0].as_ptr().add(x0))),
+        let p0a = _mm256_add_ps(
+            _mm256_fmadd_ps(w0_ev_lo, xe_lo, _mm256_mul_ps(w0_od_lo, xo_lo)),
+            _mm256_fmadd_ps(w0_ev_hi, xe_hi, _mm256_mul_ps(w0_od_hi, xo_hi)),
         );
-        let p0_hi = _mm256_fmadd_ps(
-            w_ev_hi,
-            _mm256_loadu_ps(job.x_even[b0].as_ptr().add(x0 + 8)),
-            _mm256_mul_ps(w_od_hi, _mm256_loadu_ps(job.x_odd[b0].as_ptr().add(x0 + 8))),
+        let p0b = _mm256_add_ps(
+            _mm256_fmadd_ps(w1_ev_lo, xe_lo, _mm256_mul_ps(w1_od_lo, xo_lo)),
+            _mm256_fmadd_ps(w1_ev_hi, xe_hi, _mm256_mul_ps(w1_od_hi, xo_hi)),
         );
-        vacc[0] = _mm256_fmadd_ps(_mm256_add_ps(p0_lo, p0_hi), sc, vacc[0]);
+        vacc0[0] = _mm256_fmadd_ps(p0a, sc0, vacc0[0]);
+        vacc1[0] = _mm256_fmadd_ps(p0b, sc1, vacc1[0]);
 
         if k_act >= 2 {
-            let p1_lo = _mm256_fmadd_ps(
-                w_ev_lo,
-                _mm256_loadu_ps(job.x_even[b1].as_ptr().add(x0)),
-                _mm256_mul_ps(w_od_lo, _mm256_loadu_ps(job.x_odd[b1].as_ptr().add(x0))),
+            let xe_lo = _mm256_loadu_ps(job.x_even[b1].as_ptr().add(x0));
+            let xo_lo = _mm256_loadu_ps(job.x_odd[b1].as_ptr().add(x0));
+            let xe_hi = _mm256_loadu_ps(job.x_even[b1].as_ptr().add(x0 + 8));
+            let xo_hi = _mm256_loadu_ps(job.x_odd[b1].as_ptr().add(x0 + 8));
+            let p1a = _mm256_add_ps(
+                _mm256_fmadd_ps(w0_ev_lo, xe_lo, _mm256_mul_ps(w0_od_lo, xo_lo)),
+                _mm256_fmadd_ps(w0_ev_hi, xe_hi, _mm256_mul_ps(w0_od_hi, xo_hi)),
             );
-            let p1_hi = _mm256_fmadd_ps(
-                w_ev_hi,
-                _mm256_loadu_ps(job.x_even[b1].as_ptr().add(x0 + 8)),
-                _mm256_mul_ps(w_od_hi, _mm256_loadu_ps(job.x_odd[b1].as_ptr().add(x0 + 8))),
+            let p1b = _mm256_add_ps(
+                _mm256_fmadd_ps(w1_ev_lo, xe_lo, _mm256_mul_ps(w1_od_lo, xo_lo)),
+                _mm256_fmadd_ps(w1_ev_hi, xe_hi, _mm256_mul_ps(w1_od_hi, xo_hi)),
             );
-            vacc[1] = _mm256_fmadd_ps(_mm256_add_ps(p1_lo, p1_hi), sc, vacc[1]);
+            vacc0[1] = _mm256_fmadd_ps(p1a, sc0, vacc0[1]);
+            vacc1[1] = _mm256_fmadd_ps(p1b, sc1, vacc1[1]);
         }
         if k_act >= 3 {
-            let p2_lo = _mm256_fmadd_ps(
-                w_ev_lo,
-                _mm256_loadu_ps(job.x_even[b2].as_ptr().add(x0)),
-                _mm256_mul_ps(w_od_lo, _mm256_loadu_ps(job.x_odd[b2].as_ptr().add(x0))),
+            let xe_lo = _mm256_loadu_ps(job.x_even[b2].as_ptr().add(x0));
+            let xo_lo = _mm256_loadu_ps(job.x_odd[b2].as_ptr().add(x0));
+            let xe_hi = _mm256_loadu_ps(job.x_even[b2].as_ptr().add(x0 + 8));
+            let xo_hi = _mm256_loadu_ps(job.x_odd[b2].as_ptr().add(x0 + 8));
+            let p2a = _mm256_add_ps(
+                _mm256_fmadd_ps(w0_ev_lo, xe_lo, _mm256_mul_ps(w0_od_lo, xo_lo)),
+                _mm256_fmadd_ps(w0_ev_hi, xe_hi, _mm256_mul_ps(w0_od_hi, xo_hi)),
             );
-            let p2_hi = _mm256_fmadd_ps(
-                w_ev_hi,
-                _mm256_loadu_ps(job.x_even[b2].as_ptr().add(x0 + 8)),
-                _mm256_mul_ps(w_od_hi, _mm256_loadu_ps(job.x_odd[b2].as_ptr().add(x0 + 8))),
+            let p2b = _mm256_add_ps(
+                _mm256_fmadd_ps(w1_ev_lo, xe_lo, _mm256_mul_ps(w1_od_lo, xo_lo)),
+                _mm256_fmadd_ps(w1_ev_hi, xe_hi, _mm256_mul_ps(w1_od_hi, xo_hi)),
             );
-            vacc[2] = _mm256_fmadd_ps(_mm256_add_ps(p2_lo, p2_hi), sc, vacc[2]);
+            vacc0[2] = _mm256_fmadd_ps(p2a, sc0, vacc0[2]);
+            vacc1[2] = _mm256_fmadd_ps(p2b, sc1, vacc1[2]);
         }
         if k_act >= 4 {
-            let p3_lo = _mm256_fmadd_ps(
-                w_ev_lo,
-                _mm256_loadu_ps(job.x_even[b3].as_ptr().add(x0)),
-                _mm256_mul_ps(w_od_lo, _mm256_loadu_ps(job.x_odd[b3].as_ptr().add(x0))),
+            let xe_lo = _mm256_loadu_ps(job.x_even[b3].as_ptr().add(x0));
+            let xo_lo = _mm256_loadu_ps(job.x_odd[b3].as_ptr().add(x0));
+            let xe_hi = _mm256_loadu_ps(job.x_even[b3].as_ptr().add(x0 + 8));
+            let xo_hi = _mm256_loadu_ps(job.x_odd[b3].as_ptr().add(x0 + 8));
+            let p3a = _mm256_add_ps(
+                _mm256_fmadd_ps(w0_ev_lo, xe_lo, _mm256_mul_ps(w0_od_lo, xo_lo)),
+                _mm256_fmadd_ps(w0_ev_hi, xe_hi, _mm256_mul_ps(w0_od_hi, xo_hi)),
             );
-            let p3_hi = _mm256_fmadd_ps(
-                w_ev_hi,
-                _mm256_loadu_ps(job.x_even[b3].as_ptr().add(x0 + 8)),
-                _mm256_mul_ps(w_od_hi, _mm256_loadu_ps(job.x_odd[b3].as_ptr().add(x0 + 8))),
+            let p3b = _mm256_add_ps(
+                _mm256_fmadd_ps(w1_ev_lo, xe_lo, _mm256_mul_ps(w1_od_lo, xo_lo)),
+                _mm256_fmadd_ps(w1_ev_hi, xe_hi, _mm256_mul_ps(w1_od_hi, xo_hi)),
             );
-            vacc[3] = _mm256_fmadd_ps(_mm256_add_ps(p3_lo, p3_hi), sc, vacc[3]);
+            vacc0[3] = _mm256_fmadd_ps(p3a, sc0, vacc0[3]);
+            vacc1[3] = _mm256_fmadd_ps(p3b, sc1, vacc1[3]);
         }
     }
     for k in 0..k_act {
-        acc[k] = avx2_hsum256_ps(vacc[k]);
+        acc0[k] = avx2_hsum256_ps(vacc0[k]);
+        acc1[k] = avx2_hsum256_ps(vacc1[k]);
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn dot_nvfp4_row_avx2_4096_sparse(
-    w_row: *const u8,
-    s_row: *const u8,
+unsafe fn dot_nvfp4_2rows_avx2_4096_sparse(
+    w_row0: *const u8,
+    s_row0: *const u8,
+    w_row1: *const u8,
+    s_row1: *const u8,
     mid_even: &[f32],
     mid_odd: &[f32],
     ei: usize,
     k_act: usize,
     nz_lo: u64,
     nz_hi: u64,
-    acc: &mut [f32; NC_CPU_MOE_MAX_B],
+    acc0: &mut [f32; NC_CPU_MOE_MAX_B],
+    acc1: &mut [f32; NC_CPU_MOE_MAX_B],
 ) {
     use core::arch::x86_64::*;
     let lut = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
     let mask_lo = _mm_set1_epi8(0x0F);
 
-    let mut vacc = [_mm256_setzero_ps(); NC_CPU_MOE_MAX_B];
+    let mut vacc0 = [_mm256_setzero_ps(); NC_CPU_MOE_MAX_B];
+    let mut vacc1 = [_mm256_setzero_ps(); NC_CPU_MOE_MAX_B];
     let stride = NC_EXPERT_HIDDEN_SSOT / 2;
     let base_e = ei * NC_CPU_MOE_MAX_B * stride;
     let me_ptr = mid_even.as_ptr().add(base_e);
@@ -967,72 +1093,95 @@ unsafe fn dot_nvfp4_row_avx2_4096_sparse(
             let tz = mask.trailing_zeros() as usize;
             mask &= mask - 1;
             let blk = blk_base + tz;
-            let sc = _mm256_set1_ps(UE4M3_LUT[*s_row.add(blk) as usize] * 0.5);
-            let raw = _mm_loadu_si128(w_row.add(blk * 16).cast());
-            let ev_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(raw, mask_lo));
-            let od_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw, 4), mask_lo));
+            let sc0 = _mm256_set1_ps(UE4M3_LUT[*s_row0.add(blk) as usize] * 0.5);
+            let sc1 = _mm256_set1_ps(UE4M3_LUT[*s_row1.add(blk) as usize] * 0.5);
+            let raw0 = _mm_loadu_si128(w_row0.add(blk * 16).cast());
+            let raw1 = _mm_loadu_si128(w_row1.add(blk * 16).cast());
 
-            let w_ev_lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(ev_i8));
-            let w_od_lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(od_i8));
-            let w_ev_hi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(ev_i8)));
-            let w_od_hi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(od_i8)));
+            let ev0_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(raw0, mask_lo));
+            let od0_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw0, 4), mask_lo));
+            let ev1_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(raw1, mask_lo));
+            let od1_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw1, 4), mask_lo));
+
+            let w0_ev_lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(ev0_i8));
+            let w0_od_lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(od0_i8));
+            let w0_ev_hi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(ev0_i8)));
+            let w0_od_hi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(od0_i8)));
+
+            let w1_ev_lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(ev1_i8));
+            let w1_od_lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(od1_i8));
+            let w1_ev_hi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(ev1_i8)));
+            let w1_od_hi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128::<8>(od1_i8)));
+
             let x0 = blk * 16;
-
-            let p0_lo = _mm256_fmadd_ps(
-                w_ev_lo,
-                _mm256_loadu_ps(me_ptr.add(x0)),
-                _mm256_mul_ps(w_od_lo, _mm256_loadu_ps(mo_ptr.add(x0))),
+            let xe_lo = _mm256_loadu_ps(me_ptr.add(x0));
+            let xo_lo = _mm256_loadu_ps(mo_ptr.add(x0));
+            let xe_hi = _mm256_loadu_ps(me_ptr.add(x0 + 8));
+            let xo_hi = _mm256_loadu_ps(mo_ptr.add(x0 + 8));
+            let p0a = _mm256_add_ps(
+                _mm256_fmadd_ps(w0_ev_lo, xe_lo, _mm256_mul_ps(w0_od_lo, xo_lo)),
+                _mm256_fmadd_ps(w0_ev_hi, xe_hi, _mm256_mul_ps(w0_od_hi, xo_hi)),
             );
-            let p0_hi = _mm256_fmadd_ps(
-                w_ev_hi,
-                _mm256_loadu_ps(me_ptr.add(x0 + 8)),
-                _mm256_mul_ps(w_od_hi, _mm256_loadu_ps(mo_ptr.add(x0 + 8))),
+            let p0b = _mm256_add_ps(
+                _mm256_fmadd_ps(w1_ev_lo, xe_lo, _mm256_mul_ps(w1_od_lo, xo_lo)),
+                _mm256_fmadd_ps(w1_ev_hi, xe_hi, _mm256_mul_ps(w1_od_hi, xo_hi)),
             );
-            vacc[0] = _mm256_fmadd_ps(_mm256_add_ps(p0_lo, p0_hi), sc, vacc[0]);
+            vacc0[0] = _mm256_fmadd_ps(p0a, sc0, vacc0[0]);
+            vacc1[0] = _mm256_fmadd_ps(p0b, sc1, vacc1[0]);
 
             if k_act >= 2 {
-                let p1_lo = _mm256_fmadd_ps(
-                    w_ev_lo,
-                    _mm256_loadu_ps(me_ptr.add(stride + x0)),
-                    _mm256_mul_ps(w_od_lo, _mm256_loadu_ps(mo_ptr.add(stride + x0))),
+                let xe_lo = _mm256_loadu_ps(me_ptr.add(stride + x0));
+                let xo_lo = _mm256_loadu_ps(mo_ptr.add(stride + x0));
+                let xe_hi = _mm256_loadu_ps(me_ptr.add(stride + x0 + 8));
+                let xo_hi = _mm256_loadu_ps(mo_ptr.add(stride + x0 + 8));
+                let p1a = _mm256_add_ps(
+                    _mm256_fmadd_ps(w0_ev_lo, xe_lo, _mm256_mul_ps(w0_od_lo, xo_lo)),
+                    _mm256_fmadd_ps(w0_ev_hi, xe_hi, _mm256_mul_ps(w0_od_hi, xo_hi)),
                 );
-                let p1_hi = _mm256_fmadd_ps(
-                    w_ev_hi,
-                    _mm256_loadu_ps(me_ptr.add(stride + x0 + 8)),
-                    _mm256_mul_ps(w_od_hi, _mm256_loadu_ps(mo_ptr.add(stride + x0 + 8))),
+                let p1b = _mm256_add_ps(
+                    _mm256_fmadd_ps(w1_ev_lo, xe_lo, _mm256_mul_ps(w1_od_lo, xo_lo)),
+                    _mm256_fmadd_ps(w1_ev_hi, xe_hi, _mm256_mul_ps(w1_od_hi, xo_hi)),
                 );
-                vacc[1] = _mm256_fmadd_ps(_mm256_add_ps(p1_lo, p1_hi), sc, vacc[1]);
+                vacc0[1] = _mm256_fmadd_ps(p1a, sc0, vacc0[1]);
+                vacc1[1] = _mm256_fmadd_ps(p1b, sc1, vacc1[1]);
             }
             if k_act >= 3 {
-                let p2_lo = _mm256_fmadd_ps(
-                    w_ev_lo,
-                    _mm256_loadu_ps(me_ptr.add(2 * stride + x0)),
-                    _mm256_mul_ps(w_od_lo, _mm256_loadu_ps(mo_ptr.add(2 * stride + x0))),
+                let xe_lo = _mm256_loadu_ps(me_ptr.add(2 * stride + x0));
+                let xo_lo = _mm256_loadu_ps(mo_ptr.add(2 * stride + x0));
+                let xe_hi = _mm256_loadu_ps(me_ptr.add(2 * stride + x0 + 8));
+                let xo_hi = _mm256_loadu_ps(mo_ptr.add(2 * stride + x0 + 8));
+                let p2a = _mm256_add_ps(
+                    _mm256_fmadd_ps(w0_ev_lo, xe_lo, _mm256_mul_ps(w0_od_lo, xo_lo)),
+                    _mm256_fmadd_ps(w0_ev_hi, xe_hi, _mm256_mul_ps(w0_od_hi, xo_hi)),
                 );
-                let p2_hi = _mm256_fmadd_ps(
-                    w_ev_hi,
-                    _mm256_loadu_ps(me_ptr.add(2 * stride + x0 + 8)),
-                    _mm256_mul_ps(w_od_hi, _mm256_loadu_ps(mo_ptr.add(2 * stride + x0 + 8))),
+                let p2b = _mm256_add_ps(
+                    _mm256_fmadd_ps(w1_ev_lo, xe_lo, _mm256_mul_ps(w1_od_lo, xo_lo)),
+                    _mm256_fmadd_ps(w1_ev_hi, xe_hi, _mm256_mul_ps(w1_od_hi, xo_hi)),
                 );
-                vacc[2] = _mm256_fmadd_ps(_mm256_add_ps(p2_lo, p2_hi), sc, vacc[2]);
+                vacc0[2] = _mm256_fmadd_ps(p2a, sc0, vacc0[2]);
+                vacc1[2] = _mm256_fmadd_ps(p2b, sc1, vacc1[2]);
             }
             if k_act >= 4 {
-                let p3_lo = _mm256_fmadd_ps(
-                    w_ev_lo,
-                    _mm256_loadu_ps(me_ptr.add(3 * stride + x0)),
-                    _mm256_mul_ps(w_od_lo, _mm256_loadu_ps(mo_ptr.add(3 * stride + x0))),
+                let xe_lo = _mm256_loadu_ps(me_ptr.add(3 * stride + x0));
+                let xo_lo = _mm256_loadu_ps(mo_ptr.add(3 * stride + x0));
+                let xe_hi = _mm256_loadu_ps(me_ptr.add(3 * stride + x0 + 8));
+                let xo_hi = _mm256_loadu_ps(mo_ptr.add(3 * stride + x0 + 8));
+                let p3a = _mm256_add_ps(
+                    _mm256_fmadd_ps(w0_ev_lo, xe_lo, _mm256_mul_ps(w0_od_lo, xo_lo)),
+                    _mm256_fmadd_ps(w0_ev_hi, xe_hi, _mm256_mul_ps(w0_od_hi, xo_hi)),
                 );
-                let p3_hi = _mm256_fmadd_ps(
-                    w_ev_hi,
-                    _mm256_loadu_ps(me_ptr.add(3 * stride + x0 + 8)),
-                    _mm256_mul_ps(w_od_hi, _mm256_loadu_ps(mo_ptr.add(3 * stride + x0 + 8))),
+                let p3b = _mm256_add_ps(
+                    _mm256_fmadd_ps(w1_ev_lo, xe_lo, _mm256_mul_ps(w1_od_lo, xo_lo)),
+                    _mm256_fmadd_ps(w1_ev_hi, xe_hi, _mm256_mul_ps(w1_od_hi, xo_hi)),
                 );
-                vacc[3] = _mm256_fmadd_ps(_mm256_add_ps(p3_lo, p3_hi), sc, vacc[3]);
+                vacc0[3] = _mm256_fmadd_ps(p3a, sc0, vacc0[3]);
+                vacc1[3] = _mm256_fmadd_ps(p3b, sc1, vacc1[3]);
             }
         }
     }
     for k in 0..k_act {
-        acc[k] = avx2_hsum256_ps(vacc[k]);
+        acc0[k] = avx2_hsum256_ps(vacc0[k]);
+        acc1[k] = avx2_hsum256_ps(vacc1[k]);
     }
 }
 
@@ -1170,5 +1319,24 @@ mod tests {
             "CPU cold-MoE mismatch: max_err={max_err} (avx512={})",
             pool.uses_avx512()
         );
+    }
+
+    #[test]
+    fn fast_tanh_clamped_relu2_is_zero_ulp_bf16_exact_1313() {
+        for i in -2000..=120_000 {
+            let x = (i as f32) * 0.001;
+            let exact = if x <= 0.0 {
+                0.0
+            } else {
+                let c = f32_to_bf16_round_f32(16.0 * (x * 0.0625).tanh());
+                c * c
+            };
+            let fast = clamped_relu2_16(x);
+            assert_eq!(
+                fast.to_bits(),
+                exact.to_bits(),
+                "clamped_relu2_16 BF16 mismatch at x={x}: fast={fast} exact={exact}"
+            );
+        }
     }
 }

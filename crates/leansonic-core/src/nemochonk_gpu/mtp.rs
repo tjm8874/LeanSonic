@@ -14,8 +14,9 @@ use std::sync::Arc;
 use crate::cuda_ffi::{check_cu, CUdeviceptr, CudaContextHandle, DeviceBuf};
 use crate::generated_low_ir::nc_gdp_rollback_action_1270_ir;
 use crate::generated_spec::{
-    NC_GDP_REPLAY_FLOATS_PER_TOK_SSOT, NC_MTP_DEPTH_SSOT, NC_MTP_VERIFY_MAX_B_SSOT,
-    NC_PATTERN_VERIFY_MAX_B_OFFLOAD_SSOT, NC_PATTERN_VERIFY_MAX_B_RESIDENT_SSOT,
+    NC_GDP_REPLAY_FLOATS_PER_TOK_SSOT, NC_MTP_DEPTH_SSOT, NC_MTP_KV_ROWS_1304_SSOT,
+    NC_MTP_KV_ROW_OFFSET_1304_SSOT, NC_MTP_VERIFY_MAX_B_SSOT, NC_PATTERN_VERIFY_MAX_B_OFFLOAD_SSOT,
+    NC_PATTERN_VERIFY_MAX_B_RESIDENT_SSOT,
 };
 use crate::safetensors::ShardedSafeTensors;
 
@@ -622,16 +623,35 @@ impl NemoChonkGpuEngine {
             }
 
             // 5. MTP DSA MQA Attention
-            self.launch_linear_gemv_raw(
-                mtp.dsa.w_qkv.as_ptr(),
-                self.x_buf.ptr,
-                self.dsa_qkv_buf.ptr,
-                (NC_DSA_HEADS * NC_DSA_HEAD_DIM + 512) as i32,
-                NC_DIM as i32,
-                1,
-                0,
-                stream,
-            )?;
+            // `#1304`: on KV-only history sync (`!compute_logits`), slice trailing 512 K/V rows
+            // starting at row 4096 (exact `32 * 128` NVFP4 scale-tile multiple), skipping 4,096
+            // unused Q rows (9x less GEMV traffic with 0-ULP identical K/V cache writes)!
+            if !compute_logits {
+                self.launch_linear_gemv_raw(
+                    mtp.dsa
+                        .w_qkv
+                        .as_ptr()
+                        .slice_rows(NC_MTP_KV_ROW_OFFSET_1304_SSOT, NC_DIM),
+                    self.x_buf.ptr,
+                    self.dsa_qkv_buf.ptr + (NC_MTP_KV_ROW_OFFSET_1304_SSOT * 4) as u64,
+                    NC_MTP_KV_ROWS_1304_SSOT as i32,
+                    NC_DIM as i32,
+                    1,
+                    0,
+                    stream,
+                )?;
+            } else {
+                self.launch_linear_gemv_raw(
+                    mtp.dsa.w_qkv.as_ptr(),
+                    self.x_buf.ptr,
+                    self.dsa_qkv_buf.ptr,
+                    (NC_DSA_HEADS * NC_DSA_HEAD_DIM + 512) as i32,
+                    NC_DIM as i32,
+                    1,
+                    0,
+                    stream,
+                )?;
+            }
             self.launch_bf16_gemv_raw(
                 mtp.dsa.idx_wk.ptr,
                 self.x_buf.ptr,

@@ -72,6 +72,39 @@ pub enum NcLinearPtr {
     Nvfp4 { data: u64, scale: u64, scale2: u64 },
 }
 
+impl NcLinearPtr {
+    /// Returns a row-sliced pointer starting at `start_row` for an `[M, K]` dense weight (`#1304`).
+    ///
+    /// For `Nvfp4`, `start_row` MUST be a multiple of the Blackwell `128x4` scale swizzle row tile
+    /// (`128`, proven in `LeanSonic.Proofs.NemoChonk16GbTuning1313.nc_mtp_kv_row_offset_128_aligned_1304`)
+    /// and `k` a multiple of `64`, guaranteeing `0-ULP` exact swizzled scale alignment.
+    #[inline]
+    pub fn slice_rows(self, start_row: usize, k: usize) -> Self {
+        match self {
+            Self::Bf16(ptr) => Self::Bf16(ptr + (start_row * k * 2) as u64),
+            Self::Mxfp8 { data, scale } => {
+                debug_assert!(k.is_multiple_of(32));
+                Self::Mxfp8 {
+                    data: data + (start_row * k) as u64,
+                    scale: scale + (start_row * (k / 32)) as u64,
+                }
+            }
+            Self::Nvfp4 {
+                data,
+                scale,
+                scale2,
+            } => {
+                debug_assert!(start_row.is_multiple_of(128) && k.is_multiple_of(64));
+                Self::Nvfp4 {
+                    data: data + (start_row * (k / 2)) as u64,
+                    scale: scale + (start_row * (k / 16)) as u64,
+                    scale2: scale2 + (start_row * 4) as u64,
+                }
+            }
+        }
+    }
+}
+
 /// Unified dense linear weight stored in VRAM (`BF16`, `MXFP8`, or `NVFP4`).
 pub enum NcLinearWeight {
     Bf16(DeviceBuf),
