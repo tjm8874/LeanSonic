@@ -81,6 +81,7 @@ const ENGINE_HIDDEN_DIM: usize = SYNTHETIC_ENGINE_HIDDEN_DIM_SSOT;
 pub enum FinishReason {
     Stop,
     Length,
+    ToolCalls,
 }
 
 impl FinishReason {
@@ -88,6 +89,7 @@ impl FinishReason {
         match self {
             Self::Stop => "stop",
             Self::Length => "length",
+            Self::ToolCalls => "tool_calls",
         }
     }
 }
@@ -1686,7 +1688,10 @@ impl ReasoningHistoryCache {
         out: &GenerationOutput,
         is_chat: bool,
     ) -> bool {
-        let finish_ok = matches!(out.finish_reason, FinishReason::Stop | FinishReason::Length);
+        let finish_ok = matches!(
+            out.finish_reason,
+            FinishReason::Stop | FinishReason::Length | FinishReason::ToolCalls
+        );
         self.record_turn(
             prev_msg_sig,
             &out.text,
@@ -1788,6 +1793,14 @@ pub struct ChatTurnRef<'a> {
     pub reasoning_content: &'a str,
 }
 
+/// Declared OpenAI function tool definition parsed from request `"tools": [...]` (`#1310`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenAiToolDef {
+    pub name: String,
+    pub description: String,
+    pub parameters_json: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct GenerationRequest {
     pub model: String,
@@ -1805,6 +1818,8 @@ pub struct GenerationRequest {
     /// Parallel per-message optional `"reasoning_content"` / `"reasoning"` strings on assistant
     /// history turns (`#1032`). When non-empty, `message_reasoning.len() == messages.len()`.
     pub message_reasoning: Vec<String>,
+    /// Declared OpenAI `"tools"` definitions for tool-calling backends (`#1310`).
+    pub tools: Vec<OpenAiToolDef>,
     pub max_tokens: usize,
     pub stream: bool,
     pub reasoning_effort: Option<String>,
@@ -2939,6 +2954,76 @@ fn align_parallel_tool_results_with_parts(
     aligned_groups
 }
 
+/// Parses top-level OpenAI `"tools": [{"type":"function","function":{"name":...}}]` (`#1310`).
+fn parse_request_tools(body: &str) -> Result<Vec<OpenAiToolDef>, &'static str> {
+    let Some(arr_start) = find_top_level_json_key_value_start(body, "tools") else {
+        return Ok(Vec::new());
+    };
+    let rest = body[arr_start..].trim_start();
+    if rest.starts_with("null") {
+        return Ok(Vec::new());
+    }
+    let arr_offset = body.len() - rest.len();
+    let arr_slice =
+        extract_balanced_json_array(body, arr_offset).ok_or("malformed `tools` array")?;
+    let mut cursor = 1usize;
+    let mut defs = Vec::new();
+    while serving_idx_in_bounds_1129_ir(cursor as u64, arr_slice.len() as u64) {
+        let rem = &arr_slice[cursor..];
+        let trimmed = rem.trim_start();
+        cursor += rem.len() - trimmed.len();
+        if !serving_idx_in_bounds_1129_ir(cursor as u64, arr_slice.len() as u64)
+            || json_byte_eq_1129_ir(arr_slice.as_bytes()[cursor] as u64, b']' as u64)
+        {
+            break;
+        }
+        if json_byte_eq_1129_ir(arr_slice.as_bytes()[cursor] as u64, b'{' as u64) {
+            let tool_obj = extract_balanced_json_object(arr_slice, cursor)
+                .ok_or("malformed object inside `tools`")?;
+            let fn_obj =
+                if let Some(fn_start) = find_top_level_json_key_value_start(tool_obj, "function") {
+                    let fn_rest = tool_obj[fn_start..].trim_start();
+                    let fn_offset = tool_obj.len() - fn_rest.len();
+                    extract_balanced_json_object(tool_obj, fn_offset)
+                        .ok_or("malformed `function` object inside `tools`")?
+                } else {
+                    tool_obj
+                };
+            let name = extract_top_level_json_string(fn_obj, "name")
+                .ok_or("missing `function.name` in `tools` entry")?;
+            let trimmed_name = name.trim();
+            if !serving_len_non_empty_1129_ir(trimmed_name.len() as u64) {
+                return Err("empty `function.name` in `tools` entry");
+            }
+            let description =
+                extract_top_level_json_string(fn_obj, "description").unwrap_or_default();
+            let parameters_json =
+                if let Some(p_start) = find_top_level_json_key_value_start(fn_obj, "parameters") {
+                    let p_rest = fn_obj[p_start..].trim_start();
+                    if p_rest.starts_with("null") {
+                        "{}".to_string()
+                    } else {
+                        let p_offset = fn_obj.len() - p_rest.len();
+                        extract_balanced_json_object(fn_obj, p_offset)
+                            .ok_or("malformed `function.parameters` object in `tools`")?
+                            .to_string()
+                    }
+                } else {
+                    "{}".to_string()
+                };
+            defs.push(OpenAiToolDef {
+                name: trimmed_name.to_string(),
+                description,
+                parameters_json,
+            });
+            cursor += tool_obj.len();
+            continue;
+        }
+        cursor += 1;
+    }
+    Ok(defs)
+}
+
 /// Canonically aligns contiguous `role: "tool"` response runs following parallel assistant
 /// `tool_calls` (`len >= 2`) into declaration order (`#930`).
 ///
@@ -2989,6 +3074,7 @@ pub fn parse_openai_generation_request(
         };
     let reasoning_budget_tokens = extract_json_usize(body, "reasoning_budget_tokens");
     let tool_choice = parse_tool_choice_field(body)?;
+    let tools = parse_request_tools(body)?;
     let response_format = if let Some(rf_start) = find_json_key_value_start(body, "response_format")
     {
         let rf_rest = body[rf_start..].trim_start();
@@ -3022,6 +3108,7 @@ pub fn parse_openai_generation_request(
             message_tool_calls: Vec::new(),
             message_tool_call_ids: Vec::new(),
             message_reasoning: Vec::new(),
+            tools,
             max_tokens,
             stream,
             reasoning_effort,
@@ -3143,6 +3230,7 @@ pub fn parse_openai_generation_request(
         message_tool_calls,
         message_tool_call_ids,
         message_reasoning,
+        tools,
         max_tokens,
         stream,
         reasoning_effort,

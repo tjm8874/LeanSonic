@@ -506,7 +506,7 @@ fn suggest_closest(unknown: &str, candidates: &[&str]) -> String {
 // ============================================================================
 
 #[derive(Debug, Clone)]
-pub(crate) enum JsonVal {
+pub enum JsonVal {
     Null,
     Bool(bool),
     Int(i64),
@@ -764,7 +764,7 @@ impl<'a> JsonParser<'a> {
     }
 }
 
-pub(crate) fn parse_json(src: &str) -> Result<JsonVal, String> {
+pub fn parse_json(src: &str) -> Result<JsonVal, String> {
     let mut p = JsonParser::new(src);
     let val = p.parse_val(0)?;
     p.skip_ws();

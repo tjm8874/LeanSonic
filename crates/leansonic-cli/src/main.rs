@@ -1402,6 +1402,7 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
         message_tool_calls: Vec::new(),
         message_tool_call_ids: Vec::new(),
         message_reasoning: Vec::new(),
+        tools: Vec::new(),
         max_tokens: if max_tokens == 0 {
             SERVE_DEFAULT_MAX_NEW_TOKENS
         } else {
@@ -4319,6 +4320,7 @@ fn verify_prompt_vs_serve_parity() -> Result<(), String> {
         message_tool_calls: Vec::new(),
         message_tool_call_ids: Vec::new(),
         message_reasoning: Vec::new(),
+        tools: Vec::new(),
         max_tokens: 8,
         stream: false,
         reasoning_effort: None,

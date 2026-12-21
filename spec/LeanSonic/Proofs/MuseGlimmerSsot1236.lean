@@ -469,6 +469,41 @@ def irMgBatchShouldFinish1236Fn : FnDecl :=
     body := .retBool (.or (.not (.var "send_ok"))
       (.or (.var "hit_stop") (.le (.var "max_new") (.var "emitted")))) }
 
+/-- `#1310`: OpenAI `tool_choice: "none"` suppresses tool prompt declarations and ATEM extraction. -/
+def irMgAtemToolChoiceAllowsTools1310Fn : FnDecl :=
+  { name := "mg_atem_tool_choice_allows_tools_1310_ir"
+    doc := "SSOT #1310: enables Muse-Glimmer tools & ATEM extraction iff tools are declared and tool_choice != none."
+    params := [("has_tools", .bool), ("is_tool_choice_none", .bool)]
+    body := .retBool (.and (.var "has_tools") (.not (.var "is_tool_choice_none"))) }
+
+/-- `#1310`: midpoint dot index `len / 2` for doubled namespace names `x.x` (odd `len >= 3`; `0` = invalid). -/
+def irMgAtemDoubleNameSplitIdx1310Fn : FnDecl :=
+  { name := "mg_atem_double_name_split_idx_1310_ir"
+    doc := "SSOT #1310: returns midpoint dot offset len/2 when name_len >= 3 and odd (x.x candidate), else 0."
+    params := [("name_len", .u64)]
+    body := .retU64
+      (.ite (.and (.le (.lit 3) (.var "name_len")) (.eq (.mod (.var "name_len") (.lit 2)) (.lit 1)))
+        (.div (.var "name_len") (.lit 2))
+        (.lit 0)) }
+
+/-- `#1310`: tool name resolution priority (`0 = none`, `1 = exact`, `2 = doubled x.x unwrap`). -/
+def irMgAtemMatchMode1310Fn : FnDecl :=
+  { name := "mg_atem_match_mode_1310_ir"
+    doc := "SSOT #1310: prefers exact tool match (1) strictly over doubled x.x unwrap (2), else 0."
+    params := [("has_exact_match", .bool), ("has_double_match", .bool)]
+    body := .retU64
+      (.ite (.var "has_exact_match") (.lit 1)
+        (.ite (.var "has_double_match") (.lit 2) (.lit 0))) }
+
+/-- `#1310`: gates ATEM extraction: requires active tools, outside fenced/inline code, and valid match. -/
+def irMgAtemShouldExtract1310Fn : FnDecl :=
+  { name := "mg_atem_should_extract_1310_ir"
+    doc := "SSOT #1310: extracts ATEM call iff tools_active && !inside_fence && match_mode != 0."
+    params := [("tools_active", .bool), ("inside_fence", .bool), ("match_mode", .u64)]
+    body := .retBool
+      (.and (.var "tools_active")
+        (.and (.not (.var "inside_fence")) (.not (.eq (.var "match_mode") (.lit 0))))) }
+
 def museGlimmerSsot1236Fns : List FnDecl :=
   [ irMgIsFullAttn1236Fn
   , irMgFullAttnIndex1236Fn
@@ -514,7 +549,11 @@ def museGlimmerSsot1236Fns : List FnDecl :=
   , irMgMaxNewClamped1236Fn
   , irMgBatchMaxSlots1236Fn
   , irMgBatchPrefillDone1236Fn
-  , irMgBatchShouldFinish1236Fn ]
+  , irMgBatchShouldFinish1236Fn
+  , irMgAtemToolChoiceAllowsTools1310Fn
+  , irMgAtemDoubleNameSplitIdx1310Fn
+  , irMgAtemMatchMode1310Fn
+  , irMgAtemShouldExtract1310Fn ]
 
 -- ============================================================================
 -- 4. Universal LowRustIR Equivalence & Safety Proofs
@@ -659,5 +698,38 @@ theorem ir_mg_stray_message_preserves_reasoning_1261 (env : Env)
   simp [irMgChannelNextStateWithBare1261Fn, evalU64, evalBool, hTok, hCur, hNoBare,
     mgTokMessage1236, mgTokStart1236, mgTokEom1236,
     mgChHeader1236, mgChReasoning1236, mgChVisible1236, u64MaxNat]
+
+theorem ir_mg_atem_tool_choice_none_blocks_tools_1310 (env : Env)
+    (hNone : env.boolVal "is_tool_choice_none" = true) :
+    evalBool env (match irMgAtemToolChoiceAllowsTools1310Fn.body with
+      | .retBool e => e | .retU64 _ => .lit false) = false := by
+  simp [irMgAtemToolChoiceAllowsTools1310Fn, evalBool, hNone]
+
+theorem ir_mg_atem_double_name_split_midpoint_1310 (env : Env)
+    (hPos : 0 < evalU64 env (match irMgAtemDoubleNameSplitIdx1310Fn.body with
+      | .retU64 e => e | .retBool _ => .lit 0)) :
+    let idx := evalU64 env (match irMgAtemDoubleNameSplitIdx1310Fn.body with
+      | .retU64 e => e | .retBool _ => .lit 0)
+    2 * idx + 1 = env.u64Val "name_len" := by
+  simp [irMgAtemDoubleNameSplitIdx1310Fn, evalU64, evalBool, u64MaxNat] at hPos ⊢
+  split at hPos
+  · rename_i hCond
+    simp [hCond]
+    omega
+  · simp at hPos
+
+theorem ir_mg_atem_exact_match_priority_1310 (env : Env)
+    (hExact : env.boolVal "has_exact_match" = true) :
+    evalU64 env (match irMgAtemMatchMode1310Fn.body with
+      | .retU64 e => e | .retBool _ => .lit 0) = 1 := by
+  simp [irMgAtemMatchMode1310Fn, evalU64, evalBool, hExact, u64MaxNat]
+
+theorem ir_mg_atem_fence_or_inactive_never_extracts_1310 (env : Env)
+    (hBlock : env.boolVal "inside_fence" = true ∨ env.boolVal "tools_active" = false) :
+    evalBool env (match irMgAtemShouldExtract1310Fn.body with
+      | .retBool e => e | .retU64 _ => .lit false) = false := by
+  rcases hBlock with hF | hI
+  · simp [irMgAtemShouldExtract1310Fn, evalBool, hF]
+  · simp [irMgAtemShouldExtract1310Fn, evalBool, hI]
 
 end LeanSonic.Proofs.MuseGlimmerSsot1236
