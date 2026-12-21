@@ -707,6 +707,11 @@ pub const MG_LAYER_UNIFIED_BYTES_SSOT: usize = 272203776;
 pub const MG_OFFLOAD_STAGING_SLOTS_SSOT: usize = 2;
 pub const MG_16GB_TIER_THRESHOLD_BYTES_SSOT: usize = 21474836480;
 pub const MG_16GB_RESERVE_BYTES_SSOT: usize = 3221225472;
+pub const NC_VERIFY_IDX_SHARE_MIN_POS_1292_SSOT: usize = 2048;
+pub const NC_VERIFY_IDX_SHARE_MAX_B_1292_SSOT: usize = 4;
+pub const NC_VERIFY_IDX_SHARE_ALIGN_1292_SSOT: usize = 4;
+pub const NC_VERIFY_IDX_SHARE_CTA_KEYS_1292_SSOT: usize = 256;
+pub const NC_VERIFY_IDX_HIST_BINS_1292_SSOT: usize = 2048;
 
 /// SSOT Qwen3.8/Qwen4 Looped Adapter, DMTP & SuffixDrafter constants (`#1259`).
 pub const Q38_LOOP_CORE_START_SSOT: usize = 16;

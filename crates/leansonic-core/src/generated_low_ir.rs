@@ -6641,6 +6641,22 @@ pub const fn mg_use_host_mapped_16gb_1293_ir(total_vram_bytes: u64, force_recipe
     (force_recipe || (((total_vram_bytes) < (21474836480u64)) || ((resident_layers) < (52u64))))
 }
 
+/// SSOT #1292: guards shared 4-row INT8 DSA Pass 1 indexer in NemoChonk MTP verify (0 B extra VRAM).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_dsa_verify_idx_share_eligible_1292_ir(enable: bool, is_verify: bool, is_int8: bool, use_dev_pos: bool, has_macro_scratch: bool, pos0: u64, b: u64, max_ctx: u64, macro_max_ctx: u64, macro_sub_b: u64) -> bool {
+    (enable && (is_verify && (is_int8 && ((!(use_dev_pos)) && (has_macro_scratch && (((2048u64) <= (pos0)) && (((2u64) <= (b)) && (((b) <= (4u64)) && ((((pos0).saturating_add(b)) <= (max_ctx)) && ((((pos0).saturating_add(b)) <= (macro_max_ctx)) && ((((match (macro_max_ctx).checked_rem(4u64) { Some(v) => v, None => 0u64 })) == (0u64)) && ((b) <= (macro_sub_b)))))))))))))
+}
+
+/// SSOT #1292: computes Pass 1 CTA grid.x = ceil((pos0 + b) / 256) covering all B verify rows.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_dsa_verify_idx_share_grid_x_1292_ir(pos0: u64, b: u64) -> u64 {
+    (match (((pos0).saturating_add(b)).saturating_add(255u64)).checked_div(256u64) { Some(v) => v, None => 0u64 })
+}
+
 /// Caps speculative draft width k by rem_new - 1 and (when thinking with budget) rem_budget - 1 (#1210).
 #[inline]
 #[rustfmt::skip]

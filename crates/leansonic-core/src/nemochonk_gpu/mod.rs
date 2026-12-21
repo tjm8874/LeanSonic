@@ -23,7 +23,7 @@ use offload::{
     compute_cache_slots_per_layer, NcExpertStorage, NcMoeResolvePlan, NcOffloadRuntime,
     NcOffloadSchedule, NcOffloadTelemetry, NcOffloadedExpertLayer,
 };
-use prefill_macro::NcMacroPrefillScratch;
+use prefill_macro::{NcMacroPrefillScratch, NC_MACRO_IDX_SUB_B};
 
 use core::ffi::c_void;
 use std::ffi::CString;
@@ -36,8 +36,10 @@ use crate::cuda_ffi::{
     check_cu, compile_cuda_to_ptx_nvrtc, CUdeviceptr, CUfunction, CUmodule, CUstream,
     CapturedGraphExec, CudaContextHandle, DeviceBuf,
 };
-use crate::generated_low_ir::nc_mtp_can_speculate_1285_ir;
-use crate::generated_low_ir::nc_mxfp4_exp_to_e4m3_1270_ir;
+use crate::generated_low_ir::{
+    nc_dsa_verify_idx_share_eligible_1292_ir, nc_dsa_verify_idx_share_grid_x_1292_ir,
+    nc_mtp_can_speculate_1285_ir, nc_mxfp4_exp_to_e4m3_1270_ir,
+};
 use crate::generated_spec::{
     NC_ATTN_HEADS_SSOT, NC_ATTN_HEAD_DIM_SSOT, NC_DENSE_HIDDEN_SSOT, NC_DIM_SSOT,
     NC_DSA_IDX_DIM_SSOT, NC_DSA_IDX_HEADS_SSOT, NC_DSA_LAYERS_SSOT, NC_DSA_SPLIT_KV_SSOT,
@@ -46,7 +48,7 @@ use crate::generated_spec::{
     NC_GDP_HOUSEHOLDER_SSOT, NC_GDP_IN_ROWS_SSOT, NC_GDP_LAYERS_SSOT, NC_GDP_QK_DIM_SSOT,
     NC_GDP_V_DIM_SSOT, NC_GDP_V_TOTAL_SSOT, NC_MOE_LAYERS_SSOT, NC_NUM_EXPERTS_SSOT,
     NC_NUM_RESIDUALS_SSOT, NC_OFFLOAD_HEADROOM_BYTES_SSOT, NC_PREFILL_CHUNK_SSOT, NC_TOP_K_SSOT,
-    NC_VOCAB_SSOT, NC_WIDE_MAX_FORGET_SSOT,
+    NC_VERIFY_IDX_HIST_BINS_1292_SSOT, NC_VOCAB_SSOT, NC_WIDE_MAX_FORGET_SSOT,
 };
 use crate::muse_glimmer_gpu::cublaslt_nvfp4::CublasLtNvfp4;
 use crate::safetensors::ShardedSafeTensors;
@@ -812,6 +814,8 @@ pub struct NemoChonkGpuEngine {
     decode_graph: Option<CapturedGraphExec>,
     // 2-parity CUDA Graph capture for speculative verify (`B in 2..=4`, mode in {Naive, DualSlot}, parity in {0, 1})
     use_verify_graph: bool,
+    // Issue #1292: share INT8 DSA Lightning Indexer Pass 1 key reads across up to B=4 verify rows (0 B extra VRAM).
+    verify_idx_share: bool,
     ssm_parity: usize,
     verify_graphs: [[[Option<CapturedGraphExec>; 2]; 2]; 3],
     // Phase 2 (`#1270`): Offload Clock-LFU runtime, DualSlotReplaySSM verify checkpoint, and Native 3-Token MTP
@@ -1576,6 +1580,10 @@ impl NemoChonkGpuEngine {
                     std::env::var("LEANSONIC_NC_VERIFY_GRAPH").as_deref(),
                     Ok("0") | Ok("false")
                 ),
+            verify_idx_share: !matches!(
+                std::env::var("LEANSONIC_NC_VERIFY_IDX_SHARE").as_deref(),
+                Ok("0") | Ok("false")
+            ),
             ssm_parity: 0,
             verify_graphs: Default::default(),
             cache_slots_per_layer,
@@ -1596,6 +1604,11 @@ impl NemoChonkGpuEngine {
         if !self.use_graph {
             self.decode_graph = None;
         }
+    }
+
+    /// Toggles `#1292` shared 4-row INT8 DSA Pass 1 indexer in long-context MTP verify (for same-binary A/B testing).
+    pub fn set_verify_idx_share(&mut self, enable: bool) {
+        self.verify_idx_share = enable;
     }
 
     #[inline]
@@ -2166,6 +2179,140 @@ impl NemoChonkGpuEngine {
         order.sort_unstable();
         let bytes = core::slice::from_raw_parts(order.as_ptr().cast::<u8>(), order.len() * 4);
         self.idx_topk_dev.copy_from_host_bytes_fenced(bytes)?;
+        Ok((self.idx_topk_dev.ptr, NC_DSA_TOPK as i32))
+    }
+
+    /// Issue `#1292`: Shared INT8 DSA Lightning Indexer Pass 1 across `B ∈ [2, 4]` verify rows
+    /// (`P >= 2048`). Runs the exact single-row LayerNorm + Q/weight GEMVs into borrowed idle
+    /// `NcMacroPrefillScratch` rows `0..B` (`0 B` extra VRAM), then launches
+    /// `nc_dsa_indexer_scores_hist_batch_int8` ONCE to share all INT8 index key reads across `B` rows.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn launch_dsa_indexer_verify_batch_pass1_raw(
+        &self,
+        kv: &NcDsaKvLayer,
+        dsa: &DsaMixerGpu,
+        sc: &NcMacroPrefillScratch,
+        x_base: CUdeviceptr,
+        pos0: usize,
+        b: usize,
+        stream: CUstream,
+    ) -> Result<(), String> {
+        let q_row_bytes = NC_DSA_IDX_HEADS * NC_DSA_IDX_DIM * 4;
+        let w_row_bytes = NC_DSA_IDX_HEADS * 4;
+        for t in 0..b {
+            let x_row = x_base + (t * NC_DIM * 2) as u64;
+            {
+                let mut p_x = x_row;
+                let mut p_w = dsa.idx_q_in_norm_w.ptr;
+                let mut p_b = dsa.idx_q_in_norm_b.ptr;
+                let mut p_o = self.idx_q_norm.ptr;
+                let mut eps = NC_EPS_IDX_LN;
+                let mut args: [*mut c_void; 5] = [
+                    (&mut p_x as *mut CUdeviceptr).cast(),
+                    (&mut p_w as *mut CUdeviceptr).cast(),
+                    (&mut p_b as *mut CUdeviceptr).cast(),
+                    (&mut p_o as *mut CUdeviceptr).cast(),
+                    (&mut eps as *mut f32).cast(),
+                ];
+                self.launch(
+                    self.fns.layernorm_3072,
+                    (1, 1, 1),
+                    (256, 1, 1),
+                    &mut args,
+                    stream,
+                )?;
+            }
+            self.launch_linear_gemv(
+                dsa.idx_wq_b.as_ptr(),
+                self.idx_q_norm.ptr,
+                sc.idx_q_sub.ptr + (t * q_row_bytes) as u64,
+                (NC_DSA_IDX_HEADS * NC_DSA_IDX_DIM) as i32,
+                NC_DIM as i32,
+                1,
+                0,
+                stream,
+            )?;
+            self.launch_bf16_gemv(
+                dsa.idx_weights_proj.ptr,
+                x_row,
+                sc.idx_w_sub.ptr + (t * w_row_bytes) as u64,
+                NC_DSA_IDX_HEADS as i32,
+                NC_DIM as i32,
+                1,
+                0,
+                stream,
+            )?;
+        }
+        check_cu(
+            (self.ctx.api.cuMemsetD32Async)(
+                sc.idx_hist_sub.ptr,
+                0,
+                b * NC_VERIFY_IDX_HIST_BINS_1292_SSOT,
+                stream,
+            ),
+            "memset(idx_hist_sub_verify)",
+        )?;
+        let grid_x = nc_dsa_verify_idx_share_grid_x_1292_ir(pos0 as u64, b as u64) as u32;
+        let mut p_qi = sc.idx_q_sub.ptr;
+        let mut p_wi = sc.idx_w_sub.ptr;
+        let mut p_ik = kv.idx_k_cache.ptr;
+        let mut p_iks = kv.idx_k_scale.as_ref().unwrap().ptr;
+        let mut p_sc = sc.idx_scores_sub.ptr;
+        let mut p_h = sc.idx_hist_sub.ptr;
+        let mut p_p0 = pos0 as i32;
+        let mut pb = b as i32;
+        let mut pstr = sc.max_ctx_alloc as i32;
+        let mut args: [*mut c_void; 9] = [
+            (&mut p_qi as *mut CUdeviceptr).cast(),
+            (&mut p_wi as *mut CUdeviceptr).cast(),
+            (&mut p_ik as *mut CUdeviceptr).cast(),
+            (&mut p_iks as *mut CUdeviceptr).cast(),
+            (&mut p_sc as *mut CUdeviceptr).cast(),
+            (&mut p_h as *mut CUdeviceptr).cast(),
+            (&mut p_p0 as *mut i32).cast(),
+            (&mut pb as *mut i32).cast(),
+            (&mut pstr as *mut i32).cast(),
+        ];
+        self.launch(
+            self.fns.dsa_indexer_scores_hist_batch_int8,
+            (grid_x, 1, 1),
+            (128, 1, 1),
+            &mut args,
+            stream,
+        )
+    }
+
+    /// Issue `#1292`: Per-row Pass 2 Top-2048 selection consuming row `row_idx` of `sc.idx_scores_sub`
+    /// and `sc.idx_hist_sub` into `self.idx_topk_dev` with `B = 1`, `pos0 = pos_row`.
+    pub(crate) unsafe fn launch_dsa_indexer_pass2_row_raw(
+        &self,
+        sc: &NcMacroPrefillScratch,
+        pos_row: usize,
+        row_idx: usize,
+        stream: CUstream,
+    ) -> Result<(CUdeviceptr, i32), String> {
+        let mut p_sc = sc.idx_scores_sub.ptr + (row_idx * sc.max_ctx_alloc * 4) as u64;
+        let mut p_h =
+            sc.idx_hist_sub.ptr + (row_idx * NC_VERIFY_IDX_HIST_BINS_1292_SSOT * 4) as u64;
+        let mut p_tk = self.idx_topk_dev.ptr;
+        let mut p_p0 = pos_row as i32;
+        let mut pb = 1i32;
+        let mut pstr = sc.max_ctx_alloc as i32;
+        let mut args: [*mut c_void; 6] = [
+            (&mut p_sc as *mut CUdeviceptr).cast(),
+            (&mut p_h as *mut CUdeviceptr).cast(),
+            (&mut p_tk as *mut CUdeviceptr).cast(),
+            (&mut p_p0 as *mut i32).cast(),
+            (&mut pb as *mut i32).cast(),
+            (&mut pstr as *mut i32).cast(),
+        ];
+        self.launch(
+            self.fns.dsa_topk2048_select_batch,
+            (1, 1, 1),
+            (256, 1, 1),
+            &mut args,
+            stream,
+        )?;
         Ok((self.idx_topk_dev.ptr, NC_DSA_TOPK as i32))
     }
 
@@ -4711,12 +4858,46 @@ impl NemoChonkGpuEngine {
                             // Use exact `dsa_mqa_decode_split` (`n_splits = NC_DSA_SPLIT_KV`) for
                             // 0-ULP bitwise parity with `B=1` decode, AND support `> 2048` ctx via
                             // 0-host-sync GPU Radix Top-2048!
+                            // Issue #1292: share INT8 Lightning Indexer Pass 1 across B<=4 verify rows
+                            // using idle `macro_prefill` scratch (0 B extra VRAM, -75% key reads at B=4).
+                            let kv = &self.dsa_kv[dsa.dsa_idx];
                             let n_splits = NC_DSA_SPLIT_KV as i32;
+                            let macro_sc = self.macro_prefill.as_ref();
+                            let use_shared_idx = nc_dsa_verify_idx_share_eligible_1292_ir(
+                                self.verify_idx_share,
+                                true,
+                                kv.is_int8(),
+                                use_dev_pos,
+                                macro_sc.is_some(),
+                                pos0 as u64,
+                                b as u64,
+                                self.max_ctx as u64,
+                                macro_sc.map_or(0, |sc| sc.max_ctx_alloc as u64),
+                                NC_MACRO_IDX_SUB_B as u64,
+                            );
+                            if use_shared_idx {
+                                self.launch_dsa_indexer_verify_batch_pass1_raw(
+                                    kv,
+                                    dsa,
+                                    macro_sc.unwrap(),
+                                    self.x_buf.ptr,
+                                    pos0,
+                                    b,
+                                    stream,
+                                )?;
+                            }
                             for t in 0..b {
                                 let seq_t = pos0 + t + 1;
-                                let (tk_ptr, n_att) = if !use_dev_pos && seq_t > NC_DSA_TOPK {
+                                let (tk_ptr, n_att) = if use_shared_idx {
+                                    self.launch_dsa_indexer_pass2_row_raw(
+                                        macro_sc.unwrap(),
+                                        pos0 + t,
+                                        t,
+                                        stream,
+                                    )?
+                                } else if !use_dev_pos && seq_t > NC_DSA_TOPK {
                                     self.launch_dsa_indexer_single_raw(
-                                        &self.dsa_kv[dsa.dsa_idx],
+                                        kv,
                                         dsa,
                                         self.x_buf.ptr + (t * NC_DIM * 2) as u64,
                                         seq_t,
@@ -4726,7 +4907,7 @@ impl NemoChonkGpuEngine {
                                     (0u64, if use_dev_pos { t as i32 } else { seq_t as i32 })
                                 };
                                 self.launch_dsa_mqa_decode_raw(
-                                    &self.dsa_kv[dsa.dsa_idx],
+                                    kv,
                                     self.dsa_qkv_buf.ptr
                                         + (t * (NC_DSA_HEADS * NC_DSA_HEAD_DIM + 512) * 4) as u64,
                                     tk_ptr,
@@ -6079,5 +6260,795 @@ mod tests {
         assert!(nc_tekken_is_stop_tok_1285_ir(2));
         assert!(!nc_tekken_is_stop_tok_1285_ir(1));
         assert_eq!(nc_offload_ring_slot_1285_ir(33), 1);
+    }
+
+    #[test]
+    fn red_green_1292_verify_idx_share_ssot_boundaries() {
+        use crate::generated_low_ir::{
+            nc_dsa_verify_idx_share_eligible_1292_ir, nc_dsa_verify_idx_share_grid_x_1292_ir,
+        };
+        use crate::generated_spec::{
+            NC_VERIFY_IDX_HIST_BINS_1292_SSOT, NC_VERIFY_IDX_SHARE_ALIGN_1292_SSOT,
+            NC_VERIFY_IDX_SHARE_CTA_KEYS_1292_SSOT, NC_VERIFY_IDX_SHARE_MAX_B_1292_SSOT,
+            NC_VERIFY_IDX_SHARE_MIN_POS_1292_SSOT,
+        };
+        assert_eq!(NC_VERIFY_IDX_SHARE_MIN_POS_1292_SSOT, 2048);
+        assert_eq!(NC_VERIFY_IDX_SHARE_MAX_B_1292_SSOT, 4);
+        assert_eq!(NC_VERIFY_IDX_SHARE_ALIGN_1292_SSOT, 4);
+        assert_eq!(NC_VERIFY_IDX_SHARE_CTA_KEYS_1292_SSOT, 256);
+        assert_eq!(NC_VERIFY_IDX_HIST_BINS_1292_SSOT, 2048);
+
+        for &p in &[2048u64, 2049, 16384, 65536] {
+            for b in 2u64..=4 {
+                assert!(nc_dsa_verify_idx_share_eligible_1292_ir(
+                    true, true, true, false, true, p, b, 66560, 66560, 128
+                ));
+            }
+        }
+        assert!(!nc_dsa_verify_idx_share_eligible_1292_ir(
+            false, true, true, false, true, 65536, 4, 66560, 66560, 128
+        ));
+        assert!(!nc_dsa_verify_idx_share_eligible_1292_ir(
+            true, false, true, false, true, 65536, 4, 66560, 66560, 128
+        ));
+        assert!(!nc_dsa_verify_idx_share_eligible_1292_ir(
+            true, true, false, false, true, 65536, 4, 66560, 66560, 128
+        ));
+        assert!(!nc_dsa_verify_idx_share_eligible_1292_ir(
+            true, true, true, true, true, 65536, 4, 66560, 66560, 128
+        ));
+        assert!(!nc_dsa_verify_idx_share_eligible_1292_ir(
+            true, true, true, false, false, 65536, 4, 66560, 66560, 128
+        ));
+        assert!(!nc_dsa_verify_idx_share_eligible_1292_ir(
+            true, true, true, false, true, 2047, 4, 66560, 66560, 128
+        ));
+        assert!(!nc_dsa_verify_idx_share_eligible_1292_ir(
+            true, true, true, false, true, 65536, 1, 66560, 66560, 128
+        ));
+        assert!(!nc_dsa_verify_idx_share_eligible_1292_ir(
+            true, true, true, false, true, 65536, 5, 66560, 66560, 128
+        ));
+        assert!(!nc_dsa_verify_idx_share_eligible_1292_ir(
+            true, true, true, false, true, 66558, 4, 66560, 66560, 128
+        ));
+        assert!(!nc_dsa_verify_idx_share_eligible_1292_ir(
+            true, true, true, false, true, 65536, 4, 66560, 66558, 128
+        ));
+        assert!(!nc_dsa_verify_idx_share_eligible_1292_ir(
+            true, true, true, false, true, 16384, 4, 66560, 66562, 128
+        ));
+        assert_eq!(nc_dsa_verify_idx_share_grid_x_1292_ir(2048, 4), 9);
+        assert_eq!(nc_dsa_verify_idx_share_grid_x_1292_ir(2300, 4), 9);
+        assert_eq!(nc_dsa_verify_idx_share_grid_x_1292_ir(2301, 4), 10);
+        assert_eq!(nc_dsa_verify_idx_share_grid_x_1292_ir(16384, 4), 65);
+        assert_eq!(nc_dsa_verify_idx_share_grid_x_1292_ir(65536, 4), 257);
+    }
+
+    /// Real-Blackwell GPU verification & same-binary ABBA harness for `#1292` (run on both PRO 4500 & PRO 5000).
+    #[test]
+    #[ignore = "requires physical Blackwell GPU and NemoChonk weights via NC_1292_WEIGHTS"]
+    fn nc_1292_gpu_aa_ab_parity_and_abba() {
+        use crate::cuda_ffi::CUevent;
+        let model_dir = std::env::var("NC_1292_WEIGHTS")
+            .unwrap_or_else(|_| "/models/canonical/nemochonk-nano-95b-a7b-preview".to_string());
+        let max_ctx: usize = std::env::var("LEANSONIC_CTX")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(66560);
+        let rounds: usize = std::env::var("NC_1292_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let mode = std::env::var("NC_1292_MODE").unwrap_or_else(|_| "all".to_string());
+
+        let mut eng = NemoChonkGpuEngine::load_from_dir(Path::new(&model_dir), max_ctx)
+            .expect("load NemoChonkGpuEngine");
+        assert!(eng.kv_int8, "Issue #1292 requires LEANSONIC_NC_KV_INT8=1");
+
+        let dummy_64k: Vec<u32> = (0..65540)
+            .map(|i| 1000 + ((i * 131 + 17) % 12000) as u32)
+            .collect();
+        if mode == "sanitizer" {
+            std::env::set_var("LEANSONIC_NC_MTP_DEPTH", "3");
+            std::env::set_var("LEANSONIC_NC_MTP_ADAPTIVE_TAU", "0.0");
+            eng.set_verify_idx_share(true);
+            let first = eng
+                .prefill_macro_chunked(&dummy_64k[..2100], true)
+                .expect("sanitizer prefill 2100");
+            let cancel = AtomicBool::new(false);
+            let mut gen = Vec::new();
+            let (_, _, stats) = eng
+                .decode_mtp_streaming(
+                    first,
+                    16,
+                    &[],
+                    NcRollbackMode::DualSlotReplay,
+                    &cancel,
+                    |tid| gen.push(tid),
+                )
+                .expect("sanitizer decode");
+            println!(
+                "[1292-SANITIZER] PASS: generated={} verify_steps={}",
+                gen.len(),
+                stats.verify_steps
+            );
+            assert!(stats.verify_steps >= 2);
+            return;
+        }
+        let _ = eng
+            .prefill_macro_chunked(&dummy_64k[..2052], false)
+            .expect("warm macro scratch");
+
+        if mode == "all" || mode == "parity" {
+            let (free_a, _) = eng.ctx.mem_info().unwrap_or((0, 0));
+            let _ = eng
+                .prefill_macro_chunked(&dummy_64k, false)
+                .expect("prefill 64K+4 for kernel parity");
+            let (free_b, _) = eng.ctx.mem_info().unwrap_or((0, 0));
+            println!(
+                "[1292-VRAM] free_before_64k={} MiB free_after_64k={} MiB",
+                free_a / (1024 * 1024),
+                free_b / (1024 * 1024)
+            );
+
+            // Seed 4 deterministic BF16 hidden rows into `eng.x_buf` for Pass 1/Pass 2 parity.
+            let mut x_bf16 = vec![0u16; 4 * NC_DIM];
+            for (i, slot) in x_bf16.iter_mut().enumerate() {
+                let v = (((i.wrapping_mul(37).wrapping_add(13)) % 1000) as f32) * 0.002 - 1.0;
+                *slot = (v.to_bits() >> 16) as u16;
+            }
+            let x_bytes = unsafe {
+                core::slice::from_raw_parts(x_bf16.as_ptr().cast::<u8>(), x_bf16.len() * 2)
+            };
+            eng.x_buf.copy_from_host_bytes_fenced(x_bytes).unwrap();
+            let stream = eng.ctx.compute_stream;
+            eng.ctx.sync_compute().unwrap();
+
+            let dsa_ref = eng
+                .blocks
+                .iter()
+                .find_map(|blk| match &blk.mixer {
+                    MixerGpu::Dsa(d) => Some(d),
+                    _ => None,
+                })
+                .expect("at least one DSA layer");
+            let kv = &eng.dsa_kv[dsa_ref.dsa_idx];
+            let sc = eng.macro_prefill.as_ref().expect("macro_prefill");
+            let stride = sc.max_ctx_alloc;
+
+            let float_to_bin = |bits: u32| -> u32 {
+                let mask = if (bits & 0x8000_0000) != 0 {
+                    0xFFFF_FFFFu32
+                } else {
+                    0x8000_0000u32
+                };
+                (bits ^ mask) >> 21
+            };
+            let check_topk_invariant = |sc_row: &[u32], hist: &[u32], tk: &[i32], tag: &str| {
+                assert_eq!(tk.len(), NC_DSA_TOPK, "{tag}: len != 2048");
+                let mut cum = 0u32;
+                let mut tb = 0u32;
+                for bin in (0..2048).rev() {
+                    if cum + hist[bin] >= NC_DSA_TOPK as u32 {
+                        tb = bin as u32;
+                        break;
+                    }
+                    cum += hist[bin];
+                }
+                let mut seen = vec![false; sc_row.len()];
+                let mut strict_count = 0usize;
+                for &idx in tk {
+                    assert!(
+                        idx >= 0 && (idx as usize) < sc_row.len(),
+                        "{tag}: oob idx {idx}"
+                    );
+                    let u = idx as usize;
+                    assert!(!seen[u], "{tag}: duplicate idx {u}");
+                    seen[u] = true;
+                    let bin = float_to_bin(sc_row[u]);
+                    assert!(bin >= tb, "{tag}: selected idx {u} has bin {bin} < tb {tb}");
+                    if bin > tb {
+                        strict_count += 1;
+                    }
+                }
+                assert_eq!(
+                    strict_count as u32, cum,
+                    "{tag}: missing strict-above-threshold keys ({strict_count} != {cum})"
+                );
+            };
+            let mut aa_order_diffs = 0usize;
+            let mut aa_tie_set_diffs = 0usize;
+            let mut ab_order_diffs = 0usize;
+            let mut ab_tie_set_diffs = 0usize;
+            for &pos0 in &[2048usize, 2049, 2079, 2080, 2303, 2304, 16384, 65536] {
+                for b in 2usize..=4 {
+                    type IdxRows = (Vec<Vec<u32>>, Vec<Vec<u32>>, Vec<Vec<i32>>);
+                    let run_a_all = |eng: &NemoChonkGpuEngine| -> IdxRows {
+                        let mut scores_rows = Vec::with_capacity(b);
+                        let mut hist_rows = Vec::with_capacity(b);
+                        let mut topk_rows = Vec::with_capacity(b);
+                        for t in 0..b {
+                            let seq_t = pos0 + t + 1;
+                            unsafe {
+                                eng.launch_dsa_indexer_single_raw(
+                                    kv,
+                                    dsa_ref,
+                                    eng.x_buf.ptr + (t * NC_DIM * 2) as u64,
+                                    seq_t,
+                                    stream,
+                                )
+                                .unwrap();
+                            }
+                            eng.ctx.sync_compute().unwrap();
+                            let mut sc_row = vec![0u32; seq_t];
+                            let sc_bytes = unsafe {
+                                core::slice::from_raw_parts_mut(
+                                    sc_row.as_mut_ptr().cast::<u8>(),
+                                    seq_t * 4,
+                                )
+                            };
+                            eng.idx_scores.copy_to_host_bytes(sc_bytes).unwrap();
+                            let mut h_row = vec![0u32; 2048];
+                            let h_bytes = unsafe {
+                                core::slice::from_raw_parts_mut(
+                                    h_row.as_mut_ptr().cast::<u8>(),
+                                    2048 * 4,
+                                )
+                            };
+                            eng.idx_hist_single.copy_to_host_bytes(h_bytes).unwrap();
+                            let mut tk_row = vec![0i32; NC_DSA_TOPK];
+                            let tk_bytes = unsafe {
+                                core::slice::from_raw_parts_mut(
+                                    tk_row.as_mut_ptr().cast::<u8>(),
+                                    NC_DSA_TOPK * 4,
+                                )
+                            };
+                            eng.idx_topk_dev.copy_to_host_bytes(tk_bytes).unwrap();
+                            scores_rows.push(sc_row);
+                            hist_rows.push(h_row);
+                            topk_rows.push(tk_row);
+                        }
+                        (scores_rows, hist_rows, topk_rows)
+                    };
+
+                    let (a1_sc, a1_h, a1_tk) = run_a_all(&eng);
+                    let (a2_sc, a2_h, a2_tk) = run_a_all(&eng);
+                    assert_eq!(a1_sc, a2_sc, "A/A scores drift at pos0={pos0} b={b}");
+                    assert_eq!(a1_h, a2_h, "A/A hist drift at pos0={pos0} b={b}");
+                    for t in 0..b {
+                        check_topk_invariant(&a1_sc[t], &a1_h[t], &a1_tk[t], "A1");
+                        check_topk_invariant(&a2_sc[t], &a2_h[t], &a2_tk[t], "A2");
+                        if a1_tk[t] != a2_tk[t] {
+                            aa_order_diffs += 1;
+                            let mut s1 = a1_tk[t].clone();
+                            let mut s2 = a2_tk[t].clone();
+                            s1.sort_unstable();
+                            s2.sort_unstable();
+                            if s1 != s2 {
+                                aa_tie_set_diffs += 1;
+                            }
+                        }
+                    }
+
+                    unsafe {
+                        eng.launch_dsa_indexer_verify_batch_pass1_raw(
+                            kv,
+                            dsa_ref,
+                            sc,
+                            eng.x_buf.ptr,
+                            pos0,
+                            b,
+                            stream,
+                        )
+                        .unwrap();
+                    }
+                    eng.ctx.sync_compute().unwrap();
+                    let mut b_sc_all = vec![0u32; b * stride];
+                    let b_sc_bytes = unsafe {
+                        core::slice::from_raw_parts_mut(
+                            b_sc_all.as_mut_ptr().cast::<u8>(),
+                            b * stride * 4,
+                        )
+                    };
+                    sc.idx_scores_sub.copy_to_host_bytes(b_sc_bytes).unwrap();
+                    let mut b_h_all = vec![0u32; b * 2048];
+                    let b_h_bytes = unsafe {
+                        core::slice::from_raw_parts_mut(
+                            b_h_all.as_mut_ptr().cast::<u8>(),
+                            b * 2048 * 4,
+                        )
+                    };
+                    sc.idx_hist_sub.copy_to_host_bytes(b_h_bytes).unwrap();
+
+                    for t in 0..b {
+                        let seq_t = pos0 + t + 1;
+                        let b_sc_row = &b_sc_all[t * stride..t * stride + seq_t];
+                        let b_h_row = &b_h_all[t * 2048..(t + 1) * 2048];
+                        assert_eq!(
+                            b_sc_row,
+                            a1_sc[t].as_slice(),
+                            "A/B scores 0-ULP mismatch at pos0={pos0} b={b} row={t}"
+                        );
+                        assert_eq!(
+                            b_h_row,
+                            a1_h[t].as_slice(),
+                            "A/B hist mismatch at pos0={pos0} b={b} row={t}"
+                        );
+                        unsafe {
+                            eng.launch_dsa_indexer_pass2_row_raw(sc, pos0 + t, t, stream)
+                                .unwrap();
+                        }
+                        eng.ctx.sync_compute().unwrap();
+                        let mut b_tk = vec![0i32; NC_DSA_TOPK];
+                        let b_tk_bytes = unsafe {
+                            core::slice::from_raw_parts_mut(
+                                b_tk.as_mut_ptr().cast::<u8>(),
+                                NC_DSA_TOPK * 4,
+                            )
+                        };
+                        eng.idx_topk_dev.copy_to_host_bytes(b_tk_bytes).unwrap();
+                        check_topk_invariant(b_sc_row, b_h_row, &b_tk, "B");
+                        if b_tk != a1_tk[t] {
+                            ab_order_diffs += 1;
+                            let mut s1 = a1_tk[t].clone();
+                            let mut s2 = b_tk.clone();
+                            s1.sort_unstable();
+                            s2.sort_unstable();
+                            if s1 != s2 {
+                                ab_tie_set_diffs += 1;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let pos_p = 16384usize;
+            unsafe {
+                eng.launch_dsa_indexer_verify_batch_pass1_raw(
+                    kv,
+                    dsa_ref,
+                    sc,
+                    eng.x_buf.ptr,
+                    pos_p,
+                    4,
+                    stream,
+                )
+                .unwrap();
+            }
+            eng.ctx.sync_compute().unwrap();
+            let mut ref_row0_sc = vec![0u32; pos_p + 1];
+            unsafe {
+                let bytes = core::slice::from_raw_parts_mut(
+                    ref_row0_sc.as_mut_ptr().cast::<u8>(),
+                    (pos_p + 1) * 4,
+                );
+                sc.idx_scores_sub.copy_to_host_bytes(bytes).unwrap();
+            }
+            let mut ref_row0_h = vec![0u32; 2048];
+            unsafe {
+                let bytes =
+                    core::slice::from_raw_parts_mut(ref_row0_h.as_mut_ptr().cast::<u8>(), 2048 * 4);
+                sc.idx_hist_sub.copy_to_host_bytes(bytes).unwrap();
+            }
+            let poison_k = vec![127i8; 3 * NC_DSA_IDX_DIM];
+            let poison_sc = [1.0e6f32; 3];
+            unsafe {
+                check_cu(
+                    (eng.ctx.api.cuMemcpyHtoD_v2)(
+                        kv.idx_k_cache.ptr + ((pos_p + 1) * NC_DSA_IDX_DIM) as u64,
+                        poison_k.as_ptr().cast(),
+                        poison_k.len(),
+                    ),
+                    "poison_k",
+                )
+                .unwrap();
+                check_cu(
+                    (eng.ctx.api.cuMemcpyHtoD_v2)(
+                        kv.idx_k_scale.as_ref().unwrap().ptr + ((pos_p + 1) * 4) as u64,
+                        poison_sc.as_ptr().cast(),
+                        12,
+                    ),
+                    "poison_sc",
+                )
+                .unwrap();
+                eng.launch_dsa_indexer_verify_batch_pass1_raw(
+                    kv,
+                    dsa_ref,
+                    sc,
+                    eng.x_buf.ptr,
+                    pos_p,
+                    4,
+                    stream,
+                )
+                .unwrap();
+            }
+            eng.ctx.sync_compute().unwrap();
+            let mut got_row0_sc = vec![0u32; pos_p + 1];
+            unsafe {
+                let bytes = core::slice::from_raw_parts_mut(
+                    got_row0_sc.as_mut_ptr().cast::<u8>(),
+                    (pos_p + 1) * 4,
+                );
+                sc.idx_scores_sub.copy_to_host_bytes(bytes).unwrap();
+            }
+            let mut got_row0_h = vec![0u32; 2048];
+            unsafe {
+                let bytes =
+                    core::slice::from_raw_parts_mut(got_row0_h.as_mut_ptr().cast::<u8>(), 2048 * 4);
+                sc.idx_hist_sub.copy_to_host_bytes(bytes).unwrap();
+            }
+            assert_eq!(
+                got_row0_sc, ref_row0_sc,
+                "Future-key poison leaked into row 0 scores!"
+            );
+            assert_eq!(
+                got_row0_h, ref_row0_h,
+                "Future-key poison leaked into row 0 hist!"
+            );
+            println!(
+                "[1292-PARITY] PASS: all 24 (pos0,B) grid cases (72 rows) 0-ULP scores+hist + exact strict-bin topk invariant (aa_order={aa_order_diffs}, aa_tie_set={aa_tie_set_diffs}, ab_order={ab_order_diffs}, ab_tie_set={ab_tie_set_diffs}), future-key poison 0-bit leak!"
+            );
+
+            let mut ev0: CUevent = core::ptr::null_mut();
+            let mut ev1: CUevent = core::ptr::null_mut();
+            unsafe {
+                check_cu((eng.ctx.api.cuEventCreate)(&mut ev0, 0), "ev0").unwrap();
+                check_cu((eng.ctx.api.cuEventCreate)(&mut ev1, 0), "ev1").unwrap();
+            }
+            let dsa_layers: Vec<&DsaMixerGpu> = eng
+                .blocks
+                .iter()
+                .filter_map(|blk| match &blk.mixer {
+                    MixerGpu::Dsa(d) => Some(d),
+                    _ => None,
+                })
+                .collect();
+            let median_f64 = |xs: &mut [f64]| -> f64 {
+                xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                xs[xs.len() / 2]
+            };
+            for &pos0 in &[2048usize, 4096, 16384, 65536] {
+                for b in 2usize..=4 {
+                    let mut a_ms = Vec::new();
+                    let mut b_ms = Vec::new();
+                    let measure_p1 = |shared: bool| -> f64 {
+                        unsafe {
+                            check_cu((eng.ctx.api.cuEventRecord)(ev0, stream), "rec0").unwrap();
+                            for dsa in &dsa_layers {
+                                let kvl = &eng.dsa_kv[dsa.dsa_idx];
+                                if shared {
+                                    eng.launch_dsa_indexer_verify_batch_pass1_raw(
+                                        kvl,
+                                        dsa,
+                                        sc,
+                                        eng.x_buf.ptr,
+                                        pos0,
+                                        b,
+                                        stream,
+                                    )
+                                    .unwrap();
+                                } else {
+                                    for t in 0..b {
+                                        let seq_t = pos0 + t + 1;
+                                        let x_row = eng.x_buf.ptr + (t * NC_DIM * 2) as u64;
+                                        let mut p_x = x_row;
+                                        let mut p_w = dsa.idx_q_in_norm_w.ptr;
+                                        let mut p_b = dsa.idx_q_in_norm_b.ptr;
+                                        let mut p_o = eng.idx_q_norm.ptr;
+                                        let mut eps = NC_EPS_IDX_LN;
+                                        let mut args: [*mut c_void; 5] = [
+                                            (&mut p_x as *mut CUdeviceptr).cast(),
+                                            (&mut p_w as *mut CUdeviceptr).cast(),
+                                            (&mut p_b as *mut CUdeviceptr).cast(),
+                                            (&mut p_o as *mut CUdeviceptr).cast(),
+                                            (&mut eps as *mut f32).cast(),
+                                        ];
+                                        eng.launch(
+                                            eng.fns.layernorm_3072,
+                                            (1, 1, 1),
+                                            (256, 1, 1),
+                                            &mut args,
+                                            stream,
+                                        )
+                                        .unwrap();
+                                        eng.launch_linear_gemv(
+                                            dsa.idx_wq_b.as_ptr(),
+                                            eng.idx_q_norm.ptr,
+                                            eng.idx_q_buf.ptr,
+                                            (NC_DSA_IDX_HEADS * NC_DSA_IDX_DIM) as i32,
+                                            NC_DIM as i32,
+                                            1,
+                                            0,
+                                            stream,
+                                        )
+                                        .unwrap();
+                                        eng.launch_bf16_gemv(
+                                            dsa.idx_weights_proj.ptr,
+                                            x_row,
+                                            eng.idx_w_buf.ptr,
+                                            NC_DSA_IDX_HEADS as i32,
+                                            NC_DIM as i32,
+                                            1,
+                                            0,
+                                            stream,
+                                        )
+                                        .unwrap();
+                                        check_cu(
+                                            (eng.ctx.api.cuMemsetD32Async)(
+                                                eng.idx_hist_single.ptr,
+                                                0,
+                                                2048,
+                                                stream,
+                                            ),
+                                            "ms",
+                                        )
+                                        .unwrap();
+                                        let mut p_qi = eng.idx_q_buf.ptr;
+                                        let mut p_wi = eng.idx_w_buf.ptr;
+                                        let mut p_ik = kvl.idx_k_cache.ptr;
+                                        let mut p_iks = kvl.idx_k_scale.as_ref().unwrap().ptr;
+                                        let mut p_sc = eng.idx_scores.ptr;
+                                        let mut p_h = eng.idx_hist_single.ptr;
+                                        let mut p_p0 = (seq_t - 1) as i32;
+                                        let mut pb1 = 1i32;
+                                        let mut pstr = eng.max_ctx as i32;
+                                        let mut p1_args: [*mut c_void; 9] = [
+                                            (&mut p_qi as *mut CUdeviceptr).cast(),
+                                            (&mut p_wi as *mut CUdeviceptr).cast(),
+                                            (&mut p_ik as *mut CUdeviceptr).cast(),
+                                            (&mut p_iks as *mut CUdeviceptr).cast(),
+                                            (&mut p_sc as *mut CUdeviceptr).cast(),
+                                            (&mut p_h as *mut CUdeviceptr).cast(),
+                                            (&mut p_p0 as *mut i32).cast(),
+                                            (&mut pb1 as *mut i32).cast(),
+                                            (&mut pstr as *mut i32).cast(),
+                                        ];
+                                        eng.launch(
+                                            eng.fns.dsa_indexer_scores_hist_batch_int8,
+                                            ((seq_t as u32).div_ceil(256), 1, 1),
+                                            (128, 1, 1),
+                                            &mut p1_args,
+                                            stream,
+                                        )
+                                        .unwrap();
+                                    }
+                                }
+                            }
+                            check_cu((eng.ctx.api.cuEventRecord)(ev1, stream), "rec1").unwrap();
+                            check_cu((eng.ctx.api.cuEventSynchronize)(ev1), "sync1").unwrap();
+                            let mut ms = 0.0f32;
+                            if let Some(el) = eng.ctx.api.cuEventElapsedTime {
+                                check_cu(el(&mut ms, ev0, ev1), "elapsed").unwrap();
+                            }
+                            f64::from(ms)
+                        }
+                    };
+                    let _ = measure_p1(false);
+                    let _ = measure_p1(true);
+                    for _ in 0..rounds {
+                        a_ms.push(measure_p1(false));
+                        b_ms.push(measure_p1(true));
+                        b_ms.push(measure_p1(true));
+                        a_ms.push(measure_p1(false));
+                    }
+                    let ma = median_f64(&mut a_ms);
+                    let mb = median_f64(&mut b_ms);
+                    let pct = (mb - ma) / ma * 100.0;
+                    println!(
+                        "[1292-PASS1] P={pos0} B={b} 8L_Pass1={ma:.3}ms -> {mb:.3}ms ({pct:+.2}%)"
+                    );
+                }
+            }
+            unsafe {
+                let _ = (eng.ctx.api.cuEventDestroy_v2)(ev0);
+                let _ = (eng.ctx.api.cuEventDestroy_v2)(ev1);
+            }
+
+            // Full-model `verify_tokens_batch` A/A & A/B logits parity across P=2047 (fallback),
+            // P=2048 (first eligible), and P=16384 (long context) on the IDENTICAL prefilled KV+SSM.
+            let cands = [1234u32, 5678, 9012, 3456];
+            for &p_len in &[2047usize, 2048, 16384] {
+                let _ = eng
+                    .prefill_macro_chunked(&dummy_64k[..p_len], false)
+                    .unwrap();
+                let run_verify_logits =
+                    |eng: &mut NemoChonkGpuEngine, share: bool| -> (Vec<u32>, Vec<f32>) {
+                        eng.pos = p_len;
+                        eng.set_verify_idx_share(share);
+                        let preds = eng
+                            .verify_tokens_batch(&cands, NcRollbackMode::ReadOnlyReplay)
+                            .unwrap();
+                        let ckpt = eng.verify_ckpt.as_ref().unwrap();
+                        let mut logits = vec![0.0f32; cands.len() * NC_VOCAB];
+                        let bytes = unsafe {
+                            core::slice::from_raw_parts_mut(
+                                logits.as_mut_ptr().cast::<u8>(),
+                                logits.len() * 4,
+                            )
+                        };
+                        ckpt.logits_batch_f32.copy_to_host_bytes(bytes).unwrap();
+                        (preds, logits)
+                    };
+                let (preds_a1, logits_a1) = run_verify_logits(&mut eng, false);
+                let (preds_a2, logits_a2) = run_verify_logits(&mut eng, false);
+                let (_preds_a3, logits_a3) = run_verify_logits(&mut eng, false);
+                let (preds_b, logits_b) = run_verify_logits(&mut eng, true);
+                let aa_preds_eq = preds_a2 == preds_a1;
+                let ab_preds_eq = preds_b == preds_a1;
+                if aa_preds_eq {
+                    assert_eq!(
+                        preds_b, preds_a1,
+                        "A/B verify_tokens_batch pred mismatch at P={p_len}"
+                    );
+                }
+                let cmp_logits = |xs: &[f32], ys: &[f32]| -> (usize, f32, f64) {
+                    let mut max_abs = 0.0f32;
+                    let mut bit_diffs = 0usize;
+                    let mut dot = 0.0f64;
+                    let mut na = 0.0f64;
+                    let mut nb = 0.0f64;
+                    for (&a, &b) in xs.iter().zip(ys.iter()) {
+                        let af = f64::from(a);
+                        let bf = f64::from(b);
+                        dot += af * bf;
+                        na += af * af;
+                        nb += bf * bf;
+                        if a.to_bits() != b.to_bits() {
+                            bit_diffs += 1;
+                            let d = (a - b).abs();
+                            if d > max_abs {
+                                max_abs = d;
+                            }
+                        }
+                    }
+                    let cos = dot / (na.sqrt() * nb.sqrt()).max(1e-12);
+                    (bit_diffs, max_abs, cos)
+                };
+                let (aa12_bits, aa12_max, aa12_cos) = cmp_logits(&logits_a1, &logits_a2);
+                let (_, aa13_max, _) = cmp_logits(&logits_a1, &logits_a3);
+                let (_, aa23_max, _) = cmp_logits(&logits_a2, &logits_a3);
+                let aa_max = aa12_max.max(aa13_max).max(aa23_max);
+                let (ab_bits, ab_max, ab_cos) = cmp_logits(&logits_a1, &logits_b);
+                println!(
+                    "[1292-LOGITS] P={p_len} B=4 preds(AA={aa_preds_eq},AB={ab_preds_eq}) A/A(bits={aa12_bits},max_env={aa_max:.3e},cos={aa12_cos:.7}) A/B(bits={ab_bits},max={ab_max:.3e},cos={ab_cos:.7}) / {}",
+                    logits_a1.len()
+                );
+                assert!(
+                    ab_cos >= 0.9995,
+                    "verify_tokens_batch A/B logits cosine ({ab_cos}) too low at P={p_len}"
+                );
+            }
+        }
+
+        if mode == "all" || mode == "abba" || mode == "abba_64k_b4" {
+            let tok = tekken::TekkenTokenizer::load_from_dir(Path::new(&model_dir))
+                .expect("load Tekken tokenizer");
+            let conv_base = "Explain the engineering tradeoffs between dense attention, sliding window attention, and dynamic sparse attention for long-context inference on Blackwell GPUs. ";
+            let json_base = "Generate a valid JSON array of 20 server inventory entries with fields id, host, gpu, vram_gb, region, status, and cost_usd. Output JSON only. ";
+            let build_prompt = |base: &str, target_len: usize| -> Vec<u32> {
+                let chunk = tok.encode_ordinary(base);
+                let mut ids = Vec::with_capacity(target_len);
+                ids.push(1);
+                while ids.len() < target_len {
+                    let take = (target_len - ids.len()).min(chunk.len());
+                    ids.extend_from_slice(&chunk[..take]);
+                }
+                ids
+            };
+            let p64k_conv = build_prompt(conv_base, 65536);
+            let p64k_json = build_prompt(json_base, 65536);
+            let p16k_conv = build_prompt(conv_base, 16384);
+            let p512_conv = build_prompt(conv_base, 512);
+            let default_tau = if eng.is_offloaded() { "3.5" } else { "0.0" };
+
+            let median_f64 = |xs: &mut [f64]| -> f64 {
+                xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                xs[xs.len() / 2]
+            };
+
+            let cases: Vec<(&str, &[u32], &str, &str, usize)> = vec![
+                ("64K_conv_B4_d3_tau0", &p64k_conv, "3", "0.0", 256),
+                ("64K_json_B4_d3_tau0", &p64k_json, "3", "0.0", 256),
+                ("64K_conv_B3_d2_tau0", &p64k_conv, "2", "0.0", 256),
+                ("64K_conv_B2_d1_tau0", &p64k_conv, "1", "0.0", 256),
+                ("64K_conv_normal_tau", &p64k_conv, "3", default_tau, 256),
+                ("16K_conv_B4_d3_tau0", &p16k_conv, "3", "0.0", 256),
+                ("512_short_B4_d3_tau0", &p512_conv, "3", "0.0", 256),
+            ];
+
+            for (label, prompt, depth, tau, n_gen) in cases {
+                if mode == "abba_64k_b4" && !label.contains("64K_") {
+                    continue;
+                }
+                if mode == "abba_64k_b4" && !label.contains("B4") {
+                    continue;
+                }
+                std::env::set_var("LEANSONIC_NC_MTP_DEPTH", depth);
+                std::env::set_var("LEANSONIC_NC_MTP_ADAPTIVE_TAU", tau);
+                let run_one =
+                    |eng: &mut NemoChonkGpuEngine, share: bool| -> (Vec<u32>, f64, f64, u64) {
+                        eng.set_verify_idx_share(share);
+                        let first = if prompt.len() > NC_DSA_TOPK {
+                            eng.prefill_macro_chunked(prompt, true).unwrap()
+                        } else {
+                            eng.prefill_tokens_with_mtp(prompt).unwrap()
+                        };
+                        let cancel = AtomicBool::new(false);
+                        let mut gen_ids = Vec::with_capacity(n_gen);
+                        let t0 = Instant::now();
+                        let (_emitted, _stopped, stats) = eng
+                            .decode_mtp_streaming(
+                                first,
+                                n_gen,
+                                &[],
+                                NcRollbackMode::DualSlotReplay,
+                                &cancel,
+                                |tid| gen_ids.push(tid),
+                            )
+                            .unwrap();
+                        let dec_s = t0.elapsed().as_secs_f64();
+                        let tps = gen_ids.len() as f64 / dec_s;
+                        let vf_ms = stats.verify_ms / (stats.verify_steps.max(1) as f64);
+                        (gen_ids, tps, vf_ms, stats.verify_steps)
+                    };
+                let (ref_ids1, _, _, _) = run_one(&mut eng, false);
+                let (ref_ids2, _, _, _) = run_one(&mut eng, false);
+                let (got_ids, _, _, _) = run_one(&mut eng, true);
+                let aa_eq = ref_ids1 == ref_ids2;
+                let ab_eq = got_ids == ref_ids1;
+                if aa_eq {
+                    assert_eq!(got_ids, ref_ids1, "E2E token ID mismatch on {label}!");
+                } else {
+                    let first_aa = ref_ids1
+                        .iter()
+                        .zip(ref_ids2.iter())
+                        .position(|(a, b)| a != b);
+                    let first_ab = ref_ids1
+                        .iter()
+                        .zip(got_ids.iter())
+                        .position(|(a, b)| a != b);
+                    println!(
+                        "[1292-E2E-NOTE] {label}: A/A diverged at tok={first_aa:?}, A/B diverged at tok={first_ab:?}"
+                    );
+                }
+
+                let mut a_tps = Vec::new();
+                let mut b_tps = Vec::new();
+                let mut a_vf = Vec::new();
+                let mut b_vf = Vec::new();
+                let mut pair_wins = 0usize;
+                let mut vf_wins = 0usize;
+                for _ in 0..rounds {
+                    let (_, t_a1, v_a1, _) = run_one(&mut eng, false);
+                    let (_, t_b1, v_b1, _) = run_one(&mut eng, true);
+                    let (_, t_b2, v_b2, _) = run_one(&mut eng, true);
+                    let (_, t_a2, v_a2, _) = run_one(&mut eng, false);
+                    if (t_b1 + t_b2) > (t_a1 + t_a2) {
+                        pair_wins += 1;
+                    }
+                    if (v_b1 + v_b2) < (v_a1 + v_a2) {
+                        vf_wins += 1;
+                    }
+                    a_tps.push(t_a1);
+                    a_tps.push(t_a2);
+                    b_tps.push(t_b1);
+                    b_tps.push(t_b2);
+                    a_vf.push(v_a1);
+                    a_vf.push(v_a2);
+                    b_vf.push(v_b1);
+                    b_vf.push(v_b2);
+                }
+                let ma_tps = median_f64(&mut a_tps);
+                let mb_tps = median_f64(&mut b_tps);
+                let ma_vf = median_f64(&mut a_vf);
+                let mb_vf = median_f64(&mut b_vf);
+                let d_tps = (mb_tps - ma_tps) / ma_tps * 100.0;
+                let d_vf = (mb_vf - ma_vf) / ma_vf * 100.0;
+                println!(
+                    "[1292-ABBA] {label}: verify={ma_vf:.3}->{mb_vf:.3}ms ({d_vf:+.2}%, vf_wins={vf_wins}/{rounds}) decode={ma_tps:.2}->{mb_tps:.2} tok/s ({d_tps:+.2}%, dec_wins={pair_wins}/{rounds}) AA={aa_eq} AB={ab_eq}"
+                );
+            }
+        }
     }
 }
