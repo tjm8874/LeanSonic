@@ -223,6 +223,25 @@ def emitRustSpec : String :=
     , "pub const Q38_MTP_POS_PINNED_CAP_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen38Ssot1117.q38MtpPosPinnedCap1117 ++ ";"
     , "pub const Q38_MTP_SPEC_VERIFY_RESERVE_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen38Ssot1117.q38MtpSpecVerifyReserveBytes1117 ++ ";"
     , "pub const Q38_MTP_SPEC_RESERVE_MARGIN_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen38Ssot1117.q38MtpSpecReserveMargin1117 ++ ";"
+    , "pub const Q38_Z24_RECORD_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.CpuAvxMoe.z24RecordBytes ++ ";"
+    , "pub const Q38_Z24_NIBBLE_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.CpuAvxMoe.z24NibbleBytes ++ ";"
+    , "pub const Q38_Z24_LO16_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.CpuAvxMoe.z24Lo16Bytes ++ ";"
+    , "pub const Q38_Z24_HI8_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.CpuAvxMoe.z24Hi8Bytes ++ ";"
+    , "pub const Q38_GROUPS32_UP_SSOT: usize = " ++ toString LeanSonic.Proofs.CpuAvxMoe.q38Groups32Up1309 ++ ";"
+    , "pub const Q38_GROUPS32_DN_SSOT: usize = " ++ toString LeanSonic.Proofs.CpuAvxMoe.q38Groups32Dn1309 ++ ";"
+    , "pub const Q38_CPU_MAX_POOL_WARM_SSOT: usize = " ++ toString LeanSonic.Proofs.CpuAvxMoe.q38CpuMaxPoolWarm1309 ++ ";"
+    , "pub const Q38_EXPERT_TOTAL_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.CpuAvxMoe.q38ExpertTotalBytes1309 ++ ";"
+    , "pub const Q38_WEIGHT_TILE_MIN_ROWS_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen38Ssot1117.q38WeightTileMinRows1309 ++ ";"
+    , "pub const Q38_I8_TILE_MIN_ROWS_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen38Ssot1117.q38I8TileMinRows1309 ++ ";"
+    , "pub const Q38_MAX_PROMPT_ROWS_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen38Ssot1117.q38MaxPromptRows1309 ++ ";"
+    , "pub const Q38_FLIST_PREDECODE_MIN_B_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen38Ssot1117.q38FlistPredecodeMinB1309 ++ ";"
+    , "pub const Q38_GRID_YZ_MAX_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen38Ssot1117.q38GridYzMax1309 ++ ";"
+    , "pub const Q38_PREFILL_I8_KERNEL_128_SSOT: u8 = " ++ toString LeanSonic.Proofs.Qwen38Ssot1117.q38PrefillI8Kernel128_1309 ++ ";"
+    , "pub const Q38_PREFILL_I8_KERNEL_64X128_SSOT: u8 = " ++ toString LeanSonic.Proofs.Qwen38Ssot1117.q38PrefillI8Kernel64x128_1309 ++ ";"
+    , "pub const Q38_Q4_GEMV_2560_KERNEL_R2_SSOT: u8 = " ++ toString LeanSonic.Proofs.Qwen38Ssot1117.q38Q4Gemv2560KernelR2_1309 ++ ";"
+    , "pub const Q38_Q4_GEMV_2560_KERNEL_R1_SSOT: u8 = " ++ toString LeanSonic.Proofs.Qwen38Ssot1117.q38Q4Gemv2560KernelR1_1309 ++ ";"
+    , "pub const Q38_MADV_WILLNEED_SSOT: i32 = " ++ toString LeanSonic.Proofs.Qwen38Ssot1117.q38MadvWillneed1309 ++ ";"
+    , "pub const Q38_CUDA_ERROR_NOT_FOUND_SSOT: i32 = " ++ toString LeanSonic.Proofs.Qwen38Ssot1117.q38CudaErrorNotFound1309 ++ ";"
     , "#[rustfmt::skip]"
     , "pub const CURVEK_DEFAULT_BUCKETS_SSOT: &[usize] = &[" ++ renderNatList curveKDefaultBuckets928 ++ "];"
     , "#[rustfmt::skip]"
@@ -2061,6 +2080,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.Qwen4MultiseqSsot1115.qwen4MultiseqSsot1115Fns ++
         LeanSonic.Proofs.Qwen4MtpSsot1116.qwen4MtpSsot1116Fns ++
         LeanSonic.Proofs.Qwen38Ssot1117.qwen38Ssot1117Fns ++
+        LeanSonic.Proofs.CpuAvxMoe.cpuAvxMoe1309Fns ++
         LeanSonic.Proofs.reasoningHistoryCache1130Fns ++
         LeanSonic.Proofs.diskValueEvict1131Fns ++
         LeanSonic.Proofs.DiskOversizedParentGuard1150.diskOversizedParentGuard1150Fns ++

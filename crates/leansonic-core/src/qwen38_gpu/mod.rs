@@ -348,7 +348,7 @@ fn advise_willneed_slice(bytes: &[u8]) {
     unsafe extern "C" {
         fn madvise(addr: *mut c_void, length: usize, advice: i32) -> i32;
     }
-    const MADV_WILLNEED: i32 = 3;
+    const MADV_WILLNEED: i32 = crate::generated_spec::Q38_MADV_WILLNEED_SSOT;
     let page = 4096usize;
     let start = (bytes.as_ptr() as usize) & !(page - 1);
     let end = ((bytes.as_ptr() as usize) + bytes.len() + page - 1) & !(page - 1);
@@ -2155,7 +2155,7 @@ fn optional_module_function(
     if crate::cuda_ffi::registered_module_has_symbol(module, name) == Some(false) {
         return Ok(None);
     }
-    const CUDA_ERROR_NOT_FOUND: i32 = 500;
+    const CUDA_ERROR_NOT_FOUND: i32 = crate::generated_spec::Q38_CUDA_ERROR_NOT_FOUND_SSOT;
     let symbol = CString::new(name).unwrap();
     let mut function = core::ptr::null_mut();
     let status = unsafe { (ctx.api.cuModuleGetFunction)(&mut function, module, symbol.as_ptr()) };

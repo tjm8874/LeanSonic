@@ -14,14 +14,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
-pub const Z24_RECORD_BYTES: usize = 972_800;
-pub const Z24_NIBBLE_BYTES: usize = 819_200;
-pub const Z24_LO16_BYTES: usize = 102_400;
-pub const Q38_D: usize = 2_560;
-pub const Q38_MOE_FF: usize = 640;
-pub const Q38_TOP_K: usize = 10;
-pub const Q38_GROUPS32_UP: usize = Q38_D / 32; // 80
-pub const Q38_GROUPS32_DN: usize = Q38_MOE_FF / 32; // 20
+pub const Z24_RECORD_BYTES: usize = crate::generated_spec::Q38_Z24_RECORD_BYTES_SSOT;
+pub const Z24_NIBBLE_BYTES: usize = crate::generated_spec::Q38_Z24_NIBBLE_BYTES_SSOT;
+pub const Z24_LO16_BYTES: usize = crate::generated_spec::Q38_Z24_LO16_BYTES_SSOT;
+pub const Q38_D: usize = crate::generated_spec::Q38_D_SSOT;
+pub const Q38_MOE_FF: usize = crate::generated_spec::Q38_MOE_FF_SSOT;
+pub const Q38_TOP_K: usize = crate::generated_spec::Q38_TOP_K_SSOT;
+pub const Q38_GROUPS32_UP: usize = crate::generated_spec::Q38_GROUPS32_UP_SSOT; // 80
+pub const Q38_GROUPS32_DN: usize = crate::generated_spec::Q38_GROUPS32_DN_SSOT; // 20
 
 /// Runtime-detected x86-64 ISA tier matching `CpuIsaTier` in `CpuAvxMoe.lean`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,33 +34,53 @@ pub enum CpuIsaTier {
 
 impl CpuIsaTier {
     #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_from_caps(
+        has_avx512f: bool,
+        has_avx512bw: bool,
+        has_avx512vl: bool,
+        has_avx512vnni: bool,
+        has_avx2: bool,
+        has_fma: bool,
+        has_f16c: bool,
+        has_avxvnni: bool,
+    ) -> Self {
+        match crate::generated_low_ir::q38_select_cpu_isa_tier_ir(
+            has_avx512f,
+            has_avx512bw,
+            has_avx512vl,
+            has_avx512vnni,
+            has_avx2,
+            has_fma,
+            has_f16c,
+            has_avxvnni,
+        ) {
+            3 => Self::Avx512Vnni,
+            2 => Self::Avx2Vnni,
+            1 => Self::Avx2Fma,
+            _ => Self::Scalar,
+        }
+    }
+
+    #[inline]
     pub fn detect() -> Self {
         #[cfg(target_arch = "x86_64")]
         {
-            if std::arch::is_x86_feature_detected!("avx512f")
-                && std::arch::is_x86_feature_detected!("avx512bw")
-                && std::arch::is_x86_feature_detected!("avx512vl")
-                && std::arch::is_x86_feature_detected!("avx512vnni")
-                && std::arch::is_x86_feature_detected!("fma")
-                && std::arch::is_x86_feature_detected!("f16c")
-            {
-                return Self::Avx512Vnni;
-            }
-            if std::arch::is_x86_feature_detected!("avx2")
-                && std::arch::is_x86_feature_detected!("avxvnni")
-                && std::arch::is_x86_feature_detected!("fma")
-                && std::arch::is_x86_feature_detected!("f16c")
-            {
-                return Self::Avx2Vnni;
-            }
-            if std::arch::is_x86_feature_detected!("avx2")
-                && std::arch::is_x86_feature_detected!("fma")
-                && std::arch::is_x86_feature_detected!("f16c")
-            {
-                return Self::Avx2Fma;
-            }
+            Self::select_from_caps(
+                std::arch::is_x86_feature_detected!("avx512f"),
+                std::arch::is_x86_feature_detected!("avx512bw"),
+                std::arch::is_x86_feature_detected!("avx512vl"),
+                std::arch::is_x86_feature_detected!("avx512vnni"),
+                std::arch::is_x86_feature_detected!("avx2"),
+                std::arch::is_x86_feature_detected!("fma"),
+                std::arch::is_x86_feature_detected!("f16c"),
+                std::arch::is_x86_feature_detected!("avxvnni"),
+            )
         }
-        Self::Scalar
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            Self::Scalar
+        }
     }
 
     pub fn name(self) -> &'static str {
@@ -320,6 +340,10 @@ pub fn z24_proj_row_range_0ulp(
     debug_assert!(rec.len() >= Z24_RECORD_BYTES);
     let r_cnt = x_i8_rows.len();
     let g_start = row_start * groups32;
+    debug_assert!(crate::generated_low_ir::q38_z24_block_offsets_ir(
+        g_start as u64,
+        (rows * groups32) as u64,
+    ));
     let nib_base = unsafe { rec.as_ptr().add(g_start * 16) };
     let lo16_base = unsafe { (rec.as_ptr().add(Z24_NIBBLE_BYTES) as *const u16).add(g_start) };
     let hi8_base = unsafe {
@@ -1093,7 +1117,7 @@ impl Default for DecodeB1Batch {
 }
 
 /// Maximum number of next-layer predicted cold experts warmed into CPU L2/L3 cache (`Issue #354`).
-pub const MAX_POOL_WARM: usize = 8;
+pub const MAX_POOL_WARM: usize = crate::generated_spec::Q38_CPU_MAX_POOL_WARM_SSOT;
 
 /// Read-only host-memory pointers for one predicted next-layer cold expert (`Issue #354`).
 #[derive(Clone, Copy)]

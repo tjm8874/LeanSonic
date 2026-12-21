@@ -222,7 +222,15 @@ impl Qwen38GpuEngine {
     /// Benchmark-only helper (`LEANSONIC_BENCH_DECODE_AT=<pos>`): moves decode position to `pos`
     /// after ensuring QSA KV buffers cover `pos + 256`.
     pub fn bench_jump_position(&mut self, pos: usize) -> Result<(), String> {
-        let target_cap = (pos + 256).min(self.max_ctx);
+        let target_cap = if crate::generated_low_ir::q38_decode_pos_fits_ir(
+            pos as u64,
+            256,
+            self.max_ctx as u64,
+        ) {
+            pos + 256
+        } else {
+            self.max_ctx
+        };
         self.ensure_kv_capacity(target_cap)?;
         self.host_pos = pos;
         let pos_i32 = pos as i32;
@@ -2645,8 +2653,8 @@ impl Qwen38GpuEngine {
 }
 
 /// Lean v3.0.0 Layer 2 (`LowRustIR`) kernel IDs for `cols = 2560` Q4 GEMV.
-pub const Q4_GEMV_2560_KERNEL_R2: u8 = 1;
-pub const Q4_GEMV_2560_KERNEL_R1: u8 = 2;
+pub const Q4_GEMV_2560_KERNEL_R2: u8 = crate::generated_spec::Q38_Q4_GEMV_2560_KERNEL_R2_SSOT;
+pub const Q4_GEMV_2560_KERNEL_R1: u8 = crate::generated_spec::Q38_Q4_GEMV_2560_KERNEL_R1_SSOT;
 
 /// Co-determined Q4 GEMV (`cols = 2560`) launch plan decoded from
 /// `crate::generated_low_ir::plan_q4_gemv_2560_packed_ir`.

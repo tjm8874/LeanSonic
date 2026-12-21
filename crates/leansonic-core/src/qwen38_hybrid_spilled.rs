@@ -12,7 +12,7 @@ use crate::qwen38_cpu_moe::{
     CpuPrefetchExpert, MAX_POOL_WARM, Z24_RECORD_BYTES,
 };
 
-const EXPERT_TOTAL_BYTES: usize = 3 * Z24_RECORD_BYTES; // 2,918,400 B
+const EXPERT_TOTAL_BYTES: usize = crate::generated_spec::Q38_EXPERT_TOTAL_BYTES_SSOT; // 2,918,400 B
 
 #[inline]
 fn align256(n: usize) -> usize {
@@ -317,8 +317,10 @@ impl Qwen38GpuEngine {
         // Sort cold experts by descending routed rows: heavy experts -> Async DMA GPU, light experts -> CPU AVX!
         cold_active.sort_unstable_by_key(|a| std::cmp::Reverse(a.2 - a.1));
         let n_cold = cold_active.len();
-        let n_cpu = ((n_cold as f64) * ws.cpu_share).round() as usize;
-        let n_cpu = n_cpu.min(n_cold);
+        let share_bps = (ws.cpu_share * 10_000.0).round().clamp(0.0, 10_000.0) as u64;
+        let n_cpu =
+            crate::generated_low_ir::q38_hybrid_cpu_expert_split_ir(n_cold as u64, share_bps, true)
+                as usize;
         let n_dma = n_cold - n_cpu;
         let dma_experts = &cold_active[..n_dma];
         let cpu_experts = &cold_active[n_dma..];
@@ -458,7 +460,7 @@ impl Qwen38GpuEngine {
 
             // Main thread drives the 2-stage Async PCIe DMA ring concurrently with CPU workers!
             for (step, chunk) in dma_experts.chunks(ring_k).enumerate() {
-                let slot = step & 1;
+                let slot = crate::generated_low_ir::q38_hybrid_ring_slot_ir(step as u64) as usize;
                 let stage_base = dma_stage_base[slot];
                 let ptr_host = unsafe {
                     core::slice::from_raw_parts_mut(
@@ -1047,8 +1049,12 @@ impl Qwen38GpuEngine {
                 n_cold += 1;
             }
         }
-        let n_cpu = ((n_cold as f64) * ws.decode_cpu_share).round() as usize;
-        let n_cpu = n_cpu.min(n_cold);
+        let share_bps = (ws.decode_cpu_share * 10_000.0)
+            .round()
+            .clamp(0.0, 10_000.0) as u64;
+        let n_cpu =
+            crate::generated_low_ir::q38_hybrid_cpu_expert_split_ir(n_cold as u64, share_bps, true)
+                as usize;
         let mut cpu_jobs: [CpuDecodeExpertJob; Q38_TOP_K] = [CpuDecodeExpertJob {
             gate_ptr: core::ptr::null(),
             up_ptr: core::ptr::null(),
