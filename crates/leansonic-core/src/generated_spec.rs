@@ -766,6 +766,17 @@ pub const NC_ELASTIC_VMM_GRANULE_BYTES_1303_SSOT: usize = 2097152;
 pub const NC_ELASTIC_ACTION_HOLD_1303_SSOT: u64 = 0;
 pub const NC_ELASTIC_ACTION_SHRINK_1303_SSOT: u64 = 1;
 pub const NC_ELASTIC_ACTION_GROW_1303_SSOT: u64 = 2;
+pub const NC_DUAL_BUS_PCIE_MAX_SPLIT_1313_SSOT: usize = 3;
+pub const NC_DUAL_BUS_MIN_MISSES_1313_SSOT: usize = 3;
+pub const NC_MTP_ADAPTIVE_TAU_16GB_MILLI_1313_SSOT: usize = 4500;
+pub const NC_CPU_MOE_AVX2_OS_RESERVE_1313_SSOT: usize = 4;
+pub const NC_CPU_MOE_DEFAULT_MAX_THREADS_1313_SSOT: usize = 12;
+pub const NC_CPU_MOE_W1_CHUNK_ROWS_1312_SSOT: usize = 64;
+pub const NC_CPU_MOE_W1_CHUNKS_PER_EXP_1312_SSOT: usize = 64;
+pub const NC_CPU_MOE_W2_CHUNK_ROWS_1312_SSOT: usize = 32;
+pub const NC_CPU_MOE_W2_CHUNKS_PER_EXP_1312_SSOT: usize = 24;
+pub const NC_MTP_KV_ROW_OFFSET_1304_SSOT: usize = 4096;
+pub const NC_MTP_KV_ROWS_1304_SSOT: usize = 512;
 
 /// SSOT Qwen3.8/Qwen4 Looped Adapter, DMTP & SuffixDrafter constants (`#1259`).
 pub const Q38_LOOP_CORE_START_SSOT: usize = 16;

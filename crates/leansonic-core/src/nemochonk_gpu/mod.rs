@@ -50,10 +50,10 @@ use crate::generated_spec::{
     NC_EPS_IDX_LN_SSOT, NC_EPS_RMS_SSOT, NC_EXPERT_HIDDEN_SSOT, NC_EXPERT_LATENT_SSOT,
     NC_GDP_CONV_CH_SSOT, NC_GDP_CONV_K_SSOT, NC_GDP_HEADS_SSOT, NC_GDP_HOUSEHOLDER_SSOT,
     NC_GDP_IN_ROWS_SSOT, NC_GDP_LAYERS_SSOT, NC_GDP_QK_DIM_SSOT, NC_GDP_V_DIM_SSOT,
-    NC_GDP_V_TOTAL_SSOT, NC_MOE_LAYERS_SSOT, NC_NUM_EXPERTS_SSOT, NC_NUM_RESIDUALS_SSOT,
-    NC_PATTERN_VERIFY_MAX_B_OFFLOAD_SSOT, NC_PATTERN_VERIFY_MAX_B_RESIDENT_SSOT,
-    NC_PREFILL_CHUNK_SSOT, NC_TOP_K_SSOT, NC_VERIFY_IDX_HIST_BINS_1292_SSOT, NC_VOCAB_SSOT,
-    NC_WIDE_MAX_FORGET_SSOT,
+    NC_GDP_V_TOTAL_SSOT, NC_MOE_LAYERS_SSOT, NC_MTP_ADAPTIVE_TAU_16GB_MILLI_1313_SSOT,
+    NC_NUM_EXPERTS_SSOT, NC_NUM_RESIDUALS_SSOT, NC_PATTERN_VERIFY_MAX_B_OFFLOAD_SSOT,
+    NC_PATTERN_VERIFY_MAX_B_RESIDENT_SSOT, NC_PREFILL_CHUNK_SSOT, NC_TOP_K_SSOT,
+    NC_VERIFY_IDX_HIST_BINS_1292_SSOT, NC_VOCAB_SSOT, NC_WIDE_MAX_FORGET_SSOT,
 };
 use crate::muse_glimmer_gpu::cublaslt_nvfp4::CublasLtNvfp4;
 use crate::pattern_extrap::{extrapolate_pattern_tokens, pattern_extrap_env_enabled};
@@ -829,6 +829,7 @@ pub struct NemoChonkGpuEngine {
     // Phase 2 (`#1270`) + `#1303`: Offload Clock-LFU runtime, Live OS Elastic VRAM controller,
     // DualSlotReplaySSM verify checkpoint, and Native 3-Token MTP
     cache_slots_per_layer: usize,
+    is_16gb_tier: bool,
     elastic_vram: Option<NcElasticVramController>,
     offload_rt: Option<NcOffloadRuntime>,
     verify_ckpt: Option<NcGdpVerifyCkpt>,
@@ -1640,6 +1641,7 @@ impl NemoChonkGpuEngine {
             ssm_parity: 0,
             verify_graphs: Default::default(),
             cache_slots_per_layer,
+            is_16gb_tier,
             elastic_vram: elastic_vram_cfg.map(NcElasticVramController::new),
             offload_rt,
             verify_ckpt: None,
@@ -1861,6 +1863,45 @@ impl NemoChonkGpuEngine {
             action == NC_ELASTIC_ACTION_SHRINK_1303_SSOT
                 || action == NC_ELASTIC_ACTION_GROW_1303_SSOT
         );
+        // `#1308`: before synchronizing streams for Grow, compute the exact 4-plane physical
+        // CUDA VMM granule increment across all offloaded layers (main MoE + MTP) and skip Grow
+        // cleanly if `free_bytes - grow_delta < low_wm`, preventing self-inflicted Grow->Shrink!
+        if action == NC_ELASTIC_ACTION_GROW_1303_SSOT {
+            let mut n_vmm_layers = 0usize;
+            for blk in &self.blocks {
+                if let FfnGpu::Moe(ref moe) = blk.ffn {
+                    if let NcExpertStorage::Offloaded(ref off) = moe.experts {
+                        if off.vmm_backed {
+                            n_vmm_layers += 1;
+                        }
+                    }
+                }
+            }
+            if let Some(ref m) = self.mtp {
+                if let NcExpertStorage::Offloaded(ref off) = m.experts {
+                    if off.vmm_backed {
+                        n_vmm_layers += 1;
+                    }
+                }
+            }
+            if n_vmm_layers > 0 {
+                let low_wm = self
+                    .elastic_vram
+                    .as_ref()
+                    .map(|c| c.cfg.low_wm_bytes)
+                    .unwrap_or(0);
+                let gran_bytes = self.ctx.vmm_granule_bytes().unwrap_or(0);
+                let grow_delta = offload::elastic_vmm_grow_delta_bytes(
+                    cur,
+                    next_slots,
+                    n_vmm_layers,
+                    gran_bytes,
+                );
+                if !offload::elastic_grow_is_safe(free_bytes, low_wm, grow_delta) {
+                    return Ok(None);
+                }
+            }
+        }
         let delta = self.resize_elastic_vram_at_step_boundary(next_slots)?;
         if let Some(ref mut ctrl) = self.elastic_vram {
             ctrl.arm_cooldown();
@@ -6101,7 +6142,13 @@ impl NemoChonkGpuEngine {
                 let mut draft_h = h_ptr;
                 let mut draft_h_bf16 = h_is_bf16;
                 let mut draft_tok = cur;
-                let default_tau: f32 = if self.is_offloaded() { 3.5 } else { 0.0 };
+                let default_tau: f32 = if self.is_16gb_tier && self.is_offloaded() {
+                    (NC_MTP_ADAPTIVE_TAU_16GB_MILLI_1313_SSOT as f32) / 1000.0
+                } else if self.is_offloaded() {
+                    3.5
+                } else {
+                    0.0
+                };
                 let adaptive_tau: f32 = std::env::var("LEANSONIC_NC_MTP_ADAPTIVE_TAU")
                     .ok()
                     .and_then(|s| s.parse::<f32>().ok())

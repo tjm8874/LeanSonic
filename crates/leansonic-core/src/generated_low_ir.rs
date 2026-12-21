@@ -6737,6 +6737,38 @@ pub const fn nc_elastic_vmm_granules_1303_ir(slots: u64, bytes_per_slot: u64, gr
     ({ let _d = gran_bytes; if _d == 0u64 { 0u64 } else { ((slots).saturating_mul(bytes_per_slot)).div_ceil(_d) } })
 }
 
+/// SSOT #1313: chooses parallel PCIe cold-expert count for simultaneous DDR5+PCIe MoE offload.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_dual_bus_pcie_count_1313_ir(dual_bus_enabled: bool, unique_misses: u64, cpu_max_misses: u64, pcie_max_split: u64) -> u64 {
+    (if ((!(dual_bus_enabled)) || ((unique_misses) == (0u64))) { 0u64 } else { ({ let overflow: u64 = (unique_misses).saturating_sub(cpu_max_misses); ({ let ratio_split: u64 = (if ((unique_misses) < (3u64)) { 0u64 } else { ({ let _a = (match (unique_misses).checked_div(3u64) { Some(v) => v, None => 0u64 }); let _b = pcie_max_split; if _a <= _b { _a } else { _b } }) }); ({ let _a = unique_misses; let _b = ({ let _a = overflow; let _b = ratio_split; if _a >= _b { _a } else { _b } }); if _a <= _b { _a } else { _b } }) }) }) })
+}
+
+/// SSOT #1308: exact 4-plane physical CUDA VMM byte increment across n_layers before Elastic Grow.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_elastic_vmm_grow_delta_bytes_1308_ir(cur_slots: u64, next_slots: u64, n_layers: u64, gran_bytes: u64) -> u64 {
+    (if (((next_slots) <= (cur_slots)) || ((gran_bytes) == (0u64))) { 0u64 } else { ({ let dw1d: u64 = (({ let _d = gran_bytes; if _d == 0u64 { 0u64 } else { ((next_slots).saturating_mul(1572864u64)).div_ceil(_d) } })).saturating_sub(({ let _d = gran_bytes; if _d == 0u64 { 0u64 } else { ((cur_slots).saturating_mul(1572864u64)).div_ceil(_d) } })); ({ let dw1s: u64 = (({ let _d = gran_bytes; if _d == 0u64 { 0u64 } else { ((next_slots).saturating_mul(98304u64)).div_ceil(_d) } })).saturating_sub(({ let _d = gran_bytes; if _d == 0u64 { 0u64 } else { ((cur_slots).saturating_mul(98304u64)).div_ceil(_d) } })); ({ let dw2d: u64 = (({ let _d = gran_bytes; if _d == 0u64 { 0u64 } else { ((next_slots).saturating_mul(1572864u64)).div_ceil(_d) } })).saturating_sub(({ let _d = gran_bytes; if _d == 0u64 { 0u64 } else { ((cur_slots).saturating_mul(1572864u64)).div_ceil(_d) } })); ({ let dw2s: u64 = (({ let _d = gran_bytes; if _d == 0u64 { 0u64 } else { ((next_slots).saturating_mul(98304u64)).div_ceil(_d) } })).saturating_sub(({ let _d = gran_bytes; if _d == 0u64 { 0u64 } else { ((cur_slots).saturating_mul(98304u64)).div_ceil(_d) } })); ({ let per_layer_g: u64 = ((dw1d).saturating_add(dw1s)).saturating_add((dw2d).saturating_add(dw2s)); ((n_layers).saturating_mul(per_layer_g)).saturating_mul(gran_bytes) }) }) }) }) }) })
+}
+
+/// SSOT #1308: true iff free_bytes >= low_wm + grow_delta_bytes (prevents Grow->Shrink chatter).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_elastic_grow_safe_1308_ir(free_bytes: u64, low_wm: u64, grow_delta_bytes: u64) -> bool {
+    (((low_wm).saturating_add(grow_delta_bytes)) <= (free_bytes))
+}
+
+/// SSOT #1313: chooses CPU cold-MoE spin-pool threads with CUDA/OS headroom (prevents CFS stalls).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_cpu_moe_default_threads_1313_ir(avail: u64, use_avx512: bool, use_avx2: bool) -> u64 {
+    (if ((avail) <= (1u64)) { 1u64 } else { (if ((!(use_avx512)) && use_avx2) { (if ((8u64) <= (avail)) { ({ let _a = (avail).saturating_sub(4u64); let _b = 12u64; if _a <= _b { _a } else { _b } }) } else { (avail).saturating_sub(1u64) }) } else { ({ let _a = avail; let _b = ({ let _a = 1u64; let _b = ({ let _a = (match (avail).checked_div(2u64) { Some(v) => v, None => 0u64 }); let _b = 12u64; if _a <= _b { _a } else { _b } }); if _a >= _b { _a } else { _b } }); if _a <= _b { _a } else { _b } }) }) })
+}
+
 /// SSOT #1296: 4-bit PLE compressed row bytes `(dim / 32) * 18` (`ple_quant.rs`).
 #[inline]
 #[rustfmt::skip]

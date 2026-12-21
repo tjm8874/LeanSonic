@@ -18,15 +18,17 @@ use crate::cuda_ffi::{
     check_cu, CUdeviceptr, CUevent, CUstream, CudaContextHandle, DeviceBuf, PinnedHostBuf,
 };
 use crate::generated_low_ir::{
-    nc_elastic_next_slots_1303_ir, nc_elastic_vmm_granules_1303_ir, nc_elastic_vram_action_1303_ir,
-    nc_offload_lfu_score_1270_ir, nc_offload_ring_slot_1285_ir,
+    nc_dual_bus_pcie_count_1313_ir, nc_elastic_grow_safe_1308_ir, nc_elastic_next_slots_1303_ir,
+    nc_elastic_vmm_granules_1303_ir, nc_elastic_vmm_grow_delta_bytes_1308_ir,
+    nc_elastic_vram_action_1303_ir, nc_offload_lfu_score_1270_ir, nc_offload_ring_slot_1285_ir,
 };
 use crate::generated_spec::{
     NC_CPU_ACCUM_RING_SLOTS_SSOT, NC_CPU_ACCUM_SLOT_BYTES_SSOT, NC_CPU_ACCUM_SLOT_FLOATS_SSOT,
-    NC_ELASTIC_ACTION_HOLD_1303_SSOT, NC_ELASTIC_COOLDOWN_STEPS_1303_SSOT,
-    NC_ELASTIC_HIGH_WM_BYTES_1303_SSOT, NC_ELASTIC_LOW_WM_BYTES_1303_SSOT,
-    NC_ELASTIC_MIN_SLOTS_1303_SSOT, NC_ELASTIC_SAMPLE_INTERVAL_1303_SSOT,
-    NC_ELASTIC_STEP_SLOTS_1303_SSOT, NC_EXPERT_HIDDEN_SSOT, NC_EXPERT_LATENT_SSOT,
+    NC_DUAL_BUS_PCIE_MAX_SPLIT_1313_SSOT, NC_ELASTIC_ACTION_HOLD_1303_SSOT,
+    NC_ELASTIC_COOLDOWN_STEPS_1303_SSOT, NC_ELASTIC_HIGH_WM_BYTES_1303_SSOT,
+    NC_ELASTIC_LOW_WM_BYTES_1303_SSOT, NC_ELASTIC_MIN_SLOTS_1303_SSOT,
+    NC_ELASTIC_SAMPLE_INTERVAL_1303_SSOT, NC_ELASTIC_STEP_SLOTS_1303_SSOT,
+    NC_ELASTIC_VMM_GRANULE_BYTES_1303_SSOT, NC_EXPERT_HIDDEN_SSOT, NC_EXPERT_LATENT_SSOT,
     NC_EXPERT_TOTAL_BYTES_SSOT, NC_EXPERT_W1_DATA_BYTES_SSOT, NC_EXPERT_W1_SCALE_BYTES_SSOT,
     NC_EXPERT_W2_DATA_BYTES_SSOT, NC_EXPERT_W2_SCALE_BYTES_SSOT, NC_NUM_EXPERTS_SSOT,
     NC_OFFLOAD_HIT_DECAY_PERIOD_SSOT, NC_OFFLOAD_MAX_HITS_SSOT, NC_OFFLOAD_MIN_SLOTS_SSOT,
@@ -226,6 +228,33 @@ pub fn elastic_vmm_granules_for_slots(
     nc_elastic_vmm_granules_1303_ir(slots as u64, bytes_per_slot as u64, gran_bytes as u64) as usize
 }
 
+/// Computes exact 4-plane physical CUDA VMM byte increment across `n_layers` before Grow (`#1308`).
+#[inline]
+pub fn elastic_vmm_grow_delta_bytes(
+    cur_slots: usize,
+    next_slots: usize,
+    n_layers: usize,
+    gran_bytes: usize,
+) -> usize {
+    let g = if gran_bytes == 0 {
+        NC_ELASTIC_VMM_GRANULE_BYTES_1303_SSOT
+    } else {
+        gran_bytes
+    };
+    nc_elastic_vmm_grow_delta_bytes_1308_ir(
+        cur_slots as u64,
+        next_slots as u64,
+        n_layers as u64,
+        g as u64,
+    ) as usize
+}
+
+/// True iff physical Grow leaves `free_bytes - grow_delta_bytes >= low_wm` (`#1308`).
+#[inline]
+pub fn elastic_grow_is_safe(free_bytes: usize, low_wm: usize, grow_delta_bytes: usize) -> bool {
+    nc_elastic_grow_safe_1308_ir(free_bytes as u64, low_wm as u64, grow_delta_bytes as u64)
+}
+
 impl NcOffloadTelemetry {
     pub fn hit_rate_pct(&self) -> f64 {
         let tot = self.cache_hits + self.cache_misses;
@@ -374,6 +403,9 @@ pub struct NcOffloadRuntime {
     pub cpu_cold_moe: bool,
     pub cpu_max_misses: usize,
     pub bg_promote_max: usize,
+    /// `#1313` Simultaneous DDR5 + PCIe Dual-Bus split for cold waves on 16 GB consumer GPUs.
+    pub dual_bus: bool,
+    pub dual_bus_pcie_max: usize,
     pub cpu_pool: Option<NcCpuMoePool>,
     /// Pinned host buffer receiving async D2H `top_ids` (`[max_b, 10]` i32).
     pub h_top_ids: PinnedHostBuf,
@@ -461,6 +493,16 @@ impl NcOffloadRuntime {
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(default_bg_promote)
             .clamp(0, 4);
+        let dual_bus = match std::env::var("LEANSONIC_NC_DUAL_BUS").as_deref() {
+            Ok("0") | Ok("false") | Ok("off") => false,
+            Ok("1") | Ok("true") | Ok("on") => true,
+            _ => cpu_cold_moe && is_16gb_tier,
+        };
+        let dual_bus_pcie_max = std::env::var("LEANSONIC_NC_DUAL_BUS_PCIE_MAX")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(NC_DUAL_BUS_PCIE_MAX_SPLIT_1313_SSOT)
+            .clamp(0, 16);
         let cpu_pool = if cpu_cold_moe {
             Some(NcCpuMoePool::new(None))
         } else {
@@ -496,6 +538,8 @@ impl NcOffloadRuntime {
             cpu_cold_moe,
             cpu_max_misses,
             bg_promote_max,
+            dual_bus,
+            dual_bus_pcie_max,
             cpu_pool,
             h_top_ids,
             h_top_weights,
@@ -640,8 +684,27 @@ impl NcOffloadRuntime {
         }
 
         self.bg_promote_queue.clear();
-        if self.cpu_cold_moe && b <= NC_CPU_MOE_MAX_B && unique_misses <= self.cpu_max_misses {
-            // Hybrid path: keep VRAM hits on GPU, evaluate `0..=cpu_max_misses` cold misses on CPU!
+        let k_pcie = if self.cpu_cold_moe && b <= NC_CPU_MOE_MAX_B {
+            nc_dual_bus_pcie_count_1313_ir(
+                self.dual_bus,
+                unique_misses as u64,
+                self.cpu_max_misses as u64,
+                self.dual_bus_pcie_max as u64,
+            ) as usize
+        } else {
+            0
+        };
+        let use_hybrid = self.cpu_cold_moe
+            && b <= NC_CPU_MOE_MAX_B
+            && unique_misses.saturating_sub(k_pcie) <= self.cpu_max_misses;
+
+        if use_hybrid {
+            // Hybrid / Dual-Bus path (`#1313`):
+            // - Always keeps VRAM hits on GPU;
+            // - When `k_pcie > 0`, promotes the top-`(k_act, cold_hits)` cold misses onto GPU via
+            //   async split-W1/W2 `h2d_stream` (PCIe) WHILE CPU evaluates the remaining
+            //   `unique_misses - k_pcie <= cpu_max_misses` cold misses from DDR5 simultaneously!
+            // - Eliminates the `unique_misses > 16` Belady mass-eviction thrashing cliff!
             layer.tick = layer.tick.wrapping_add(1);
             let cur_tick = layer.tick;
             if cur_tick.is_multiple_of(NC_OFFLOAD_HIT_DECAY_PERIOD_SSOT) {
@@ -659,7 +722,90 @@ impl NcOffloadRuntime {
             let mut hit_seen = [false; NC_NUM_EXPERTS_SSOT];
             let mut hits = 0usize;
 
-            // Build CPU-side GPU dedup table AND CPU cold-expert task table in one pass!
+            // Pass 1: pin all VRAM-resident hits and tally cold miss multiplicity `(k_act, cold_hits)`.
+            let mut miss_k_act = [0u8; NC_NUM_EXPERTS_SSOT];
+            let mut miss_list: [(usize, u8, u16); NC_CPU_MOE_MAX_B * NC_TOP_K_SSOT] =
+                [(0, 0, 0); NC_CPU_MOE_MAX_B * NC_TOP_K_SSOT];
+            let mut miss_cnt = 0usize;
+            for &e in req_ids {
+                let eu = e as usize;
+                let sl = layer.slot_of_expert[eu];
+                if sl >= 0 {
+                    let su = sl as usize;
+                    pinned_slots[su] = true;
+                    if !hit_seen[eu] {
+                        hit_seen[eu] = true;
+                        layer.slot_last_tick[su] = cur_tick;
+                        layer.slot_hits[su] = layer.slot_hits[su]
+                            .saturating_add(1)
+                            .min(NC_OFFLOAD_MAX_HITS_SSOT);
+                        hits += 1;
+                    }
+                } else {
+                    if miss_k_act[eu] == 0 {
+                        layer.cold_hits[eu] = layer.cold_hits[eu]
+                            .saturating_add(1)
+                            .min(NC_OFFLOAD_MAX_HITS_SSOT);
+                        miss_list[miss_cnt] = (eu, 1, layer.cold_hits[eu]);
+                        miss_cnt += 1;
+                    }
+                    miss_k_act[eu] = miss_k_act[eu].saturating_add(1);
+                }
+            }
+
+            // Dual-Bus PCIe promotion (`#1313`): pick top `k_pcie` misses by `(k_act DESC, cold_hits DESC)`
+            // so heavy multi-token experts run on GPU Tensor Cores AND warm the VRAM cache 3x faster!
+            self.to_dma.clear();
+            if k_pcie > 0 && miss_cnt > 0 {
+                for m in miss_list.iter_mut().take(miss_cnt) {
+                    m.1 = miss_k_act[m.0];
+                }
+                let active_misses = &mut miss_list[..miss_cnt];
+                active_misses.sort_unstable_by(|a, b| {
+                    b.1.cmp(&a.1)
+                        .then_with(|| b.2.cmp(&a.2))
+                        .then(a.0.cmp(&b.0))
+                });
+                let target_pcie = k_pcie.min(miss_cnt);
+                for &(eu, _ka, ch) in active_misses.iter().take(target_pcie) {
+                    let mut best_sl = None;
+                    let mut best_score = u64::MAX;
+                    for (sl_idx, &is_pinned) in
+                        pinned_slots.iter().enumerate().take(layer.cap_slots)
+                    {
+                        if is_pinned {
+                            continue;
+                        }
+                        let occ = layer.expert_in_slot[sl_idx];
+                        if occ < 0 {
+                            best_sl = Some(sl_idx);
+                            break;
+                        }
+                        let sc = nc_offload_lfu_score_1270_ir(
+                            layer.slot_last_tick[sl_idx],
+                            layer.slot_hits[sl_idx] as u64,
+                        );
+                        if sc < best_score {
+                            best_score = sc;
+                            best_sl = Some(sl_idx);
+                        }
+                    }
+                    if let Some(sl_idx) = best_sl {
+                        pinned_slots[sl_idx] = true;
+                        let old = layer.expert_in_slot[sl_idx];
+                        if old >= 0 {
+                            layer.slot_of_expert[old as usize] = -1;
+                        }
+                        layer.expert_in_slot[sl_idx] = eu as i16;
+                        layer.slot_of_expert[eu] = sl_idx as i16;
+                        layer.slot_last_tick[sl_idx] = cur_tick;
+                        layer.slot_hits[sl_idx] = ch.max(1);
+                        self.to_dma.push((eu, sl_idx));
+                    }
+                }
+            }
+
+            // Pass 2: build GPU dedup table (hits + `to_dma` promoted misses) AND CPU cold tasks!
             let mut u_ids = [-1i32; NC_CPU_MOE_MAX_B * NC_TOP_K_SSOT];
             let mut u_mask = [0u32; NC_CPU_MOE_MAX_B * NC_TOP_K_SSOT];
             let mut u_slots = [0u32; NC_CPU_MOE_MAX_B * NC_TOP_K_SSOT];
@@ -673,18 +819,7 @@ impl NcOffloadRuntime {
                 let si = i - bi * NC_TOP_K_SSOT;
                 let sl = layer.slot_of_expert[eu];
                 if sl >= 0 {
-                    let su = sl as usize;
-                    pinned_slots[su] = true;
-                    if !hit_seen[eu] {
-                        hit_seen[eu] = true;
-                        layer.slot_last_tick[su] = cur_tick;
-                        layer.slot_hits[su] = layer.slot_hits[su]
-                            .saturating_add(1)
-                            .min(NC_OFFLOAD_MAX_HITS_SSOT);
-                        hits += 1;
-                    }
                     self.remapped.push(i32::from(sl));
-                    // Insert into GPU dedup table keyed by VRAM slot `sl`
                     let mut found = None;
                     for (u, &uid) in u_ids[..u_cnt].iter().enumerate() {
                         if uid == i32::from(sl) {
@@ -704,7 +839,6 @@ impl NcOffloadRuntime {
                     u_mask[u] |= 1u32 << bi;
                     u_slots[u] |= (si as u32) << (bi * 8);
                 } else {
-                    // Cold miss -> mark slot `-1` for GPU skip, group into deduplicated CPU task!
                     self.remapped.push(-1);
                     let mut found = None;
                     for (ci, ct) in self.cpu_tasks.iter().enumerate() {
@@ -723,9 +857,6 @@ impl NcOffloadRuntime {
                                 active_b: [0; NC_CPU_MOE_MAX_B],
                                 active_w: [0.0; NC_CPU_MOE_MAX_B],
                             });
-                            layer.cold_hits[eu] = layer.cold_hits[eu]
-                                .saturating_add(1)
-                                .min(NC_OFFLOAD_MAX_HITS_SSOT);
                             idx
                         }
                     };
@@ -739,14 +870,19 @@ impl NcOffloadRuntime {
                 }
             }
 
+            let pcie_promoted = self.to_dma.len();
             self.telemetry.cache_hits += hits as u64;
-            self.telemetry.cache_misses += self.cpu_tasks.len() as u64;
+            self.telemetry.cache_misses += (self.cpu_tasks.len() + pcie_promoted) as u64;
             self.telemetry.cpu_cold_experts += self.cpu_tasks.len() as u64;
+            if pcie_promoted > 0 {
+                self.telemetry.h2d_bytes += (pcie_promoted as u64) * (NC_EXPERT_BYTES as u64);
+            }
             if self.schedule == NcOffloadSchedule::ExactRouterLookahead {
                 self.telemetry.lookahead_layers += 1;
             }
 
-            // Launch CPU cold-expert computation IMMEDIATELY (async on worker pool -> overlaps GPU!).
+            // 1) Launch CPU cold-expert computation FIRST (~1 µs return) so DDR5 streams
+            //    concurrently with PCIe H2D DMA on `h2d_stream`!
             let has_cpu_work = !self.cpu_tasks.is_empty();
             let ring_idx = ring_slot % NC_CPU_ACCUM_RING_SLOTS;
             let ring_byte_off = ring_idx * NC_CPU_ACCUM_SLOT_BYTES;
@@ -773,10 +909,9 @@ impl NcOffloadRuntime {
                     );
                 }
 
-                // Plan up to `bg_promote_max` W-TinyLFU zero-stall background promotions!
-                // Never evict any slot pinned by the current wave, and only evict victims with
-                // `slot_hits <= cold_hits[eu]` (or empty/untouched slots with `slot_hits == 0`).
-                if self.bg_promote_max > 0 {
+                // When no blocking PCIe split ran this layer, enqueue zero-stall background
+                // promotions into empty or untouched boot-prewarmed (`vh == 0`) / cooler slots.
+                if pcie_promoted == 0 && self.bg_promote_max > 0 {
                     for ct in &self.cpu_tasks {
                         if self.bg_promote_queue.len() >= self.bg_promote_max {
                             break;
@@ -827,7 +962,87 @@ impl NcOffloadRuntime {
                 0
             };
 
-            // Upload `h_slot_ids` + `h_uniq_pack` directly on `compute_stream` (0 H2D stalls!).
+            // 2) Enqueue split W1 -> W2 async PCIe H2D transfers for `to_dma` (if any) on `h2d_stream`!
+            let had_blocking_dma = pcie_promoted > 0;
+            if had_blocking_dma {
+                let h2d = self.ctx.h2d_stream;
+                for &(eu, sl) in &self.to_dma {
+                    check_cu(
+                        (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                            layer.d_w1_data.ptr + (sl * NC_W1_DATA_STRIDE) as u64,
+                            layer.h_w1_data.host_ptr.add(eu * NC_W1_DATA_STRIDE).cast(),
+                            NC_W1_DATA_STRIDE,
+                            h2d,
+                        ),
+                        "HtoDAsync(dual_w1_data)",
+                    )?;
+                    check_cu(
+                        (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                            layer.d_w1_scale.ptr + (sl * NC_W1_SCALE_STRIDE) as u64,
+                            layer
+                                .h_w1_scale
+                                .host_ptr
+                                .add(eu * NC_W1_SCALE_STRIDE)
+                                .cast(),
+                            NC_W1_SCALE_STRIDE,
+                            h2d,
+                        ),
+                        "HtoDAsync(dual_w1_scale)",
+                    )?;
+                    check_cu(
+                        (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                            layer.d_w1_scale2.ptr + (sl * 4) as u64,
+                            layer.h_w1_scale2.host_ptr.add(eu * 4).cast(),
+                            4,
+                            h2d,
+                        ),
+                        "HtoDAsync(dual_w1_scale2)",
+                    )?;
+                }
+                check_cu(
+                    (self.ctx.api.cuEventRecord)(self.ev_w1_ready, h2d),
+                    "cuEventRecord(ev_w1_ready_dual)",
+                )?;
+                for &(eu, sl) in &self.to_dma {
+                    check_cu(
+                        (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                            layer.d_w2_data.ptr + (sl * NC_W2_DATA_STRIDE) as u64,
+                            layer.h_w2_data.host_ptr.add(eu * NC_W2_DATA_STRIDE).cast(),
+                            NC_W2_DATA_STRIDE,
+                            h2d,
+                        ),
+                        "HtoDAsync(dual_w2_data)",
+                    )?;
+                    check_cu(
+                        (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                            layer.d_w2_scale.ptr + (sl * NC_W2_SCALE_STRIDE) as u64,
+                            layer
+                                .h_w2_scale
+                                .host_ptr
+                                .add(eu * NC_W2_SCALE_STRIDE)
+                                .cast(),
+                            NC_W2_SCALE_STRIDE,
+                            h2d,
+                        ),
+                        "HtoDAsync(dual_w2_scale)",
+                    )?;
+                    check_cu(
+                        (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                            layer.d_w2_scale2.ptr + (sl * 4) as u64,
+                            layer.h_w2_scale2.host_ptr.add(eu * 4).cast(),
+                            4,
+                            h2d,
+                        ),
+                        "HtoDAsync(dual_w2_scale2)",
+                    )?;
+                }
+                check_cu(
+                    (self.ctx.api.cuEventRecord)(self.ev_w2_ready, h2d),
+                    "cuEventRecord(ev_w2_ready_dual)",
+                )?;
+            }
+
+            // 3) Upload `h_slot_ids` + `h_uniq_pack` on `compute_stream`.
             let slot_bytes = n_ids * 4;
             core::ptr::copy_nonoverlapping(
                 self.remapped.as_ptr().cast::<u8>(),
@@ -864,7 +1079,7 @@ impl NcOffloadRuntime {
             )?;
 
             return Ok(NcMoeResolvePlan {
-                had_blocking_dma: false,
+                had_blocking_dma,
                 gpu_uniq_cnt: u_cnt,
                 has_cpu_work,
                 cpu_accum_dev_ptr,
@@ -1845,5 +2060,40 @@ mod tests {
         let g128 = elastic_vmm_granules_for_slots(128, NC_W1_DATA_STRIDE, gran);
         let g120 = elastic_vmm_granules_for_slots(120, NC_W1_DATA_STRIDE, gran);
         assert_eq!(g128 - g120, 6);
+
+        // 7. `#1308` 4-plane Grow delta guard: growing `128 -> 136` across 29 layers allocates
+        //    exactly `812 MiB`, strictly exceeding the default `768 MiB` deadband!
+        let delta_128_136 = elastic_vmm_grow_delta_bytes(128, 136, 29, gran);
+        assert_eq!(delta_128_136, 812 * 1024 * 1024);
+        assert!(!elastic_grow_is_safe(
+            NC_ELASTIC_HIGH_WM_BYTES_1303_SSOT,
+            NC_ELASTIC_LOW_WM_BYTES_1303_SSOT,
+            delta_128_136,
+        ));
+        assert!(elastic_grow_is_safe(
+            NC_ELASTIC_LOW_WM_BYTES_1303_SSOT + delta_128_136,
+            NC_ELASTIC_LOW_WM_BYTES_1303_SSOT,
+            delta_128_136,
+        ));
+    }
+
+    #[test]
+    fn dual_bus_split_ssot_never_exceeds_cpu_max_1313() {
+        for m in 0..=40u64 {
+            let k_pcie = nc_dual_bus_pcie_count_1313_ir(
+                true,
+                m,
+                16,
+                NC_DUAL_BUS_PCIE_MAX_SPLIT_1313_SSOT as u64,
+            );
+            assert!(k_pcie <= m, "k_pcie={k_pcie} > m={m}");
+            assert!(m - k_pcie <= 16, "k_cpu={} > 16 for m={m}", m - k_pcie);
+            assert_eq!(nc_dual_bus_pcie_count_1313_ir(false, m, 16, 3), 0);
+        }
+        assert_eq!(nc_dual_bus_pcie_count_1313_ir(true, 0, 16, 3), 0);
+        assert_eq!(nc_dual_bus_pcie_count_1313_ir(true, 2, 16, 3), 0);
+        assert_eq!(nc_dual_bus_pcie_count_1313_ir(true, 9, 16, 3), 3);
+        assert_eq!(nc_dual_bus_pcie_count_1313_ir(true, 18, 16, 3), 3);
+        assert_eq!(nc_dual_bus_pcie_count_1313_ir(true, 25, 16, 3), 9);
     }
 }
