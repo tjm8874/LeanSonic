@@ -1749,3 +1749,14 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   zero-extra-buffer `d_uniq_pack` stable partitioning (`nemochonk_gpu/offload.rs`), and split
   W1/W2 launch scheduling (`nemochonk_gpu/{mod.rs, mtp.rs}`) were authored completely from scratch;
   zero external code was copied.
+- **NVIDIA `cuda-rust` / `cuda-oxide` (`NVIDIA/cuda-rust`, Apache-2.0 License; LeanSonic `#1326`, `#1327`):**
+  Clean-room conceptual inspiration for Blackwell PTX synchronization bug taxonomy (PDL
+  `griddepcontrol.wait` ordering, generic <-> async `fence.proxy.async.shared::cta` coherence and
+  rejection of elected-thread-only proxy fences, single-thread election & `mbarrier.inval`
+  re-initialization lifecycle, PTX ISA §8.4 `morallyStrongAtomic` scope coverage), expanded-PTX
+  CFG `Split -> Assign -> Meet` CTA uniformity certificates, and Lean 4 kernel WHNF `O(N/16)`
+  (`chunk16` / `Buckets16`) reduction guardrails. LeanSonic's Lean 4 proofs
+  (`spec/LeanSonic/Proofs/PtxSyncContracts1326.lean`,
+  `spec/LeanSonic/Proofs/PtxCfgUniformityWhnf1327.lean`) and static PTX CFG/sync auditor
+  (`tools/ptx_cfg_sync_audit.py`, `tools/audit_ptx_lean.py`) were authored completely from scratch;
+  zero external code was copied and zero external crate dependencies were added.

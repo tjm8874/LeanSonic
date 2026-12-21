@@ -48,6 +48,8 @@ import LeanSonic.Proofs.Qwen4Dflash2Qsa
 import LeanSonic.Proofs.Qwen4Dflash2Qsa.PrefillAndSwizzle
 import LeanSonic.Proofs.Qwen4LoopedAdapter
 import LeanSonic.Proofs.PtxKernelSafety
+import LeanSonic.Proofs.PtxSyncContracts1326
+import LeanSonic.Proofs.PtxCfgUniformityWhnf1327
 import LeanSonic.Proofs.BitExactKernelEquiv
 import LeanSonic.Proofs.Fp4FormatEquiv
 import LeanSonic.Proofs.StreamingLexerEquiv

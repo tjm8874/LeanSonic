@@ -33,6 +33,11 @@ import re
 import sys
 from pathlib import Path
 
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+from ptx_cfg_sync_audit import audit_ptx_entry_1326_1327, run_self_test_1326_1327
+
 SM120_CARVEOUT_SAFE_SMEM_BYTES = 65_536
 SM120_MAX_OPTIN_SMEM_BYTES = 101_376
 CUDA_MAX_GRID_YZ = 65_535
@@ -740,6 +745,10 @@ def audit_ptx_text(label: str, raw_src: str) -> list[str]:
         # 1c. SentryWard async-tx happens-before & WarpDRF participant-mask contract (`#1281`)
         violations.extend(audit_ptx_async_tx_1281(loc, raw_body))
         violations.extend(audit_ptx_warp_drf_1281(loc, raw_body))
+
+        # 1d. Blackwell PTX sync contracts (PDL wait, proxy fence, election/mbarrier, atomic scope)
+        #     & expanded-PTX CFG CTA uniformity (`Split -> Assign -> Meet`) (`#1326`, `#1327`)
+        violations.extend(audit_ptx_entry_1326_1327(loc, raw_body))
 
         # 2. Expanded cp.async: NO template `%0` bypass; concrete `wait_group N` required!
         if RE_CP_WAIT_GROUP_TMPL.search(body):
@@ -2196,10 +2205,15 @@ def run_self_test() -> int:
         .shared .align 8 .b64 mbar;
         .reg .u32 %r<4>;
         .reg .pred %p<2>;
+        mov.u32 %r0, %tid.x;
+        setp.eq.u32 %p1, %r0, 0;
+        @!%p1 bra $L_wait_1281;
         mbarrier.init.shared.b64 [mbar], 1;
         // @tx_bytes = 8192
         mbarrier.arrive.expect_tx.shared.b64 _, [mbar], 8192;
         cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [smem], [%rd0], 8192, [mbar];
+    $L_wait_1281:
+        bar.sync 0;
         mbarrier.try_wait.parity.shared.b64 %p0, [mbar], 0;
         mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%f0,%f1,%f2,%f3}, {%r0,%r1,%r2,%r3}, {%r0,%r1}, {%f0,%f1,%f2,%f3};
         shfl.sync.bfly.b32 %r1, %r0, 16, 0x1f, 0xffffffff;
@@ -2386,6 +2400,8 @@ def run_self_test() -> int:
         f"[PASS] SentryWard async-tx & WarpDRF self-test (#1281, #1314, #1315): "
         f"2 clean + {len(mutants_1281) + len(mutants_1314) + len(mutants_1315_src) + len(mutants_1315_ptx)} mutants verified (100% kill rate)."
     )
+    if run_self_test_1326_1327() != 0:
+        return 1
     return 0
 
 

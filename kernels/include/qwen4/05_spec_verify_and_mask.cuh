@@ -1055,8 +1055,9 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_vf_moe_flist_up_grouped(
     const int ti_end = (ti_beg + chunk < total_tiles) ? (ti_beg + chunk) : total_tiles;
     const int row_in_cta = tid >> 4;         // 0..15
     const int g = tid & 15;                  // 0..15
-    const int r = static_cast<int>(blockIdx.x) * 16 + row_in_cta;
-    if (ti_beg >= ti_end || r >= kQ4MoeFf) { q4_pdl_trigger(); return; }
+    const int row_base = static_cast<int>(blockIdx.x) * 16;
+    const int r = row_base + row_in_cta;
+    if (ti_beg >= ti_end || row_base >= kQ4MoeFf) { q4_pdl_trigger(); return; }
     __syncthreads();
 
     const int rg = r;
@@ -1150,8 +1151,9 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_vf_moe_flist_down_groupe
     const int ti_end = (ti_beg + chunk < total_tiles) ? (ti_beg + chunk) : total_tiles;
     const int row_in_cta = tid >> 2;         // 0..63
     const int g = tid & 3;                   // 0..3
-    const int r = static_cast<int>(blockIdx.x) * 64 + row_in_cta;
-    if (ti_beg >= ti_end || r >= kQ4D) { q4_pdl_trigger(); return; }
+    const int row_base = static_cast<int>(blockIdx.x) * 64;
+    const int r = row_base + row_in_cta;
+    if (ti_beg >= ti_end || row_base >= kQ4D) { q4_pdl_trigger(); return; }
     __syncthreads();
 
     auto finish_down = [&](int32_t dot, float q8, float rsc, size_t pair_idx) {
