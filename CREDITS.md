@@ -198,6 +198,14 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
     and anti-starvation stale tier (`jesdga95/basalt#3040` & `#3011` self-audit, `MIT License` —
     Issue `#1131`): clean-room exact overflow-free integer cross-multiplication comparator
     (`DiskEvictAndPrefixReuse.lean::disk_victim_better_1131_ir`) with Lean 4 irreflexivity,
+  - Muse-Glimmer 16 GB BasinKV GPU staging buffer reuse for trailing offloaded layer pinning
+    (`Niko1221/Strata#7381` / `#9281` MIT, `jesdga95/basalt#2947` MIT, `vllm-project/vllm#75485`
+    Apache-2.0, `sgl-project/sglang#56943` Apache-2.0, and FlexGen `arXiv:2303.06865` / HeadInfer
+    `arXiv:2502.12574` — Issue `#1298`): clean-room Rust & Lean 4 implementation in
+    `muse_glimmer_gpu/mod.rs` and `MuseGlimmerBasinStageReuse1298.lean`, transferring ownership of
+    the single-allocation GPU `basin_stage` buffer after final D2H to hold relocated ping-pong
+    weight slots and up to `k <= 3` trailing offloaded layers (`0 B` extra allocation, strict
+    event/teardown lifecycle); zero external code copied.
     transitivity, starvation-freedom, and reuse/length monotonicity proofs wired into
     `NvmePrefixCache` and `StreamingDiskParkStore`; zero external code copied.
   - Exact-ID shorter-history RAM park fallback when longest `ExactFp32` snapshot fails `#1032`
