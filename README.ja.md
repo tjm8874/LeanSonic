@@ -29,9 +29,9 @@ LeanSonic は、NVIDIA Blackwell GPU（`sm_120a` / `sm_121a`）向けに構築�
   - **`Basalt v0.8.0` 優位項目（`Qwen4`）**: `PRO 5000 INT8` `conv`（`511.9` vs `488.3`；窓時間は `5.02` vs `5.23 ms/w` と LeanSonic 高速で差は窓数）、`PRO 4500 INT8` `conv`（`396.8` vs `389.8`）、既定 `0-ULP` `16K/64K NVFP4`（`27,766` vs `27,720` / `26,560` vs `26,096`）、および `16 GB` `Official NVFP4`（`#1191` オプトイン統合キャッシュ）。
 - **再現手順 ＆ 詳細レシート**: **[1 コマンド再現 (`tools/repro_headline.sh`)](./docs/benchmarks/README.md)** · [**`v3.8.0` `Mistral-5-Nano`**](./docs/releases/v3.8.0_report.ja.md)（[レシート](./docs/benchmarks/nemochonk_pro4500_basalt490_20261220.md)）· [**`v3.7.0` Muse-Glimmer**](./docs/releases/v3.7.0_report.ja.md)（[`PRO 5000`](./docs/benchmarks/muse_glimmer_3way_v370_pro5000.json) / [`PRO 4500`](./docs/benchmarks/muse_glimmer_3way_v370_pro4500.json)）· [**`v3.6.0` `Qwen4`**](./docs/benchmarks/rival_basalt_080_qwen4_20261218.md) · [**`v3.5.0`**](./docs/benchmarks/rival_basalt_080_qwen4_20261217_v350.md) · [**`v3.4.0`**](./docs/benchmarks/rival_basalt_080_qwen4_20261217.md)。
 
-### 2. 実機 16 GB コンシューマー帯（`NVIDIA GeForce RTX 5070 Ti 16 GB`, `v3.3.0`）
+### 2. 実機 16 GB コンシューマー帯（`NVIDIA GeForce RTX 5070 Ti 16 GB`, `v3.3.0〜v3.8.1`）
 
-実機 `RTX 5070 Ti 16 GB`（デスクトップ VRAM `583 MiB` 占有下・全点 `0-ULP`・`0 OOM`・`memcheck 0 errors`）で用途別の 2 モードを実証済み：**ゼロスピル高速（`FLIST 3.0 bpw` `40/40 VRAM` Zero-Spill — `DFlash2` `struct` が `499.4 tok/s` [`v2.26.0` 比 `+11.0%`]、`C=4` `510.5 tok/s` [`+7.0%`, `127.6/slot`]、`16K` Decode `179.3` [`+8.9%`]、`16K` Prefill `11,499`、Solo `177.5`）** と **最高精度＆超長文脈（公式 `NVFP4` `KLD 0.0015`、`26/40 VRAM` — Solo `190.9 tok/s`、`C=4` `497.9 tok/s`、`16K` Prefill `10,195` `auto` / `10,167` `0-ULP`、`DFlash2` `214.6` `struct`、`#808` VMM CoW `C=4 32K` TTFT `9.56×`、`#870` TC QSA `1.70×〜2.10×`、`#838` 原版 `BF16` Engram SSD KLD `-10.1%` ＋ BasinKV `2M〜20M`）**：
+実機 `RTX 5070 Ti 16 GB`（デスクトップ VRAM `583 MiB` 占有下・全点 `0-ULP`・`0 OOM`・`memcheck 0 errors`）で 3 モードを実証済み：**ゼロスピル高速（`Qwen4 FLIST 3.0 bpw` `40/40 VRAM` — `DFlash2` `499.4 tok/s`, `C=4` `510.5`, `16K` Prefill `11,499`）**、**最高精度＆超長文脈（`Qwen4` 公式 `NVFP4` `26/40 VRAM` — Solo `190.9`, `C=4` `497.9`, `16K` `10,195`, VMM CoW `9.56×`, `BF16` Engram SSD + BasinKV `2M〜20M`）**、および **`Muse-Glimmer-1.5-30B-NVFP4`（[16 GB レシピ](./docs/MUSE_GLIMMER_16GB_RECIPE.ja.md)：`41/52` 非同期退避＋`DFlash2`＋`BasinKV`、ピーク `14.56 GiB`、`16K` `3,165` / `64K` `2,273 tok/s`、`#1298` `64K` Decode `91.8〜121.8 tok/s`）**：
 
 ![RTX 5070 Ti 16GB v3.3.0 ベンチマークインフォグラフィック](./docs/benchmarks/rtx5070ti_16gb_v330.ja.svg)
 
@@ -113,11 +113,12 @@ VRAM 容量別の推奨構成・テキスト専用軽量パック作成（`pytho
 
 | モデル / ドラフター | 公式 Hugging Face 配布元 | 形式 / 特徴 | 推奨 VRAM |
 | :--- | :--- | :--- | :---: |
+| **Mistral-5-Nano（`NemoChonk-Nano-95B-A7B`）** | https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview | 代数的 `MXFP4→NVFP4`（`32` GDP + `8` DSA・`512` MoE＋内蔵 3-tok `MTP`・`INT8` 64K KV、`28.5 GiB` 退避 / `48.5 GiB` 常駐） | **32 〜 72 GB+** |
 | **Qwen4-35B-A3B-NVFP4** | https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4 | ModelOpt NVFP4 MoE ＋ `Preset B`/`A`（`20.09 GiB` VRAM；`16 GB` Bevy Spill ＋ `--engram-ssd`、`32 GB` GPU で `1M` コンテキスト可） | **16 〜 32 GB+** |
 | **Qwen4-35B-A3B-Dflash2** | https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2 | 5 層ブロック拡散ドラフター（`--drafter <dir>` ＋ `TAPS`/`CurveK` `--spec auto`、並列 `C=1..32`、`0-ULP`） | +0.8 GB |
 | **Qwen4-35B-A3B-FP8（公式）** | https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8 | 公式 OCP FP8 E4M3fn MoE + FP8 PLE Engram（`40/40` 常駐、72 GB で最大 `1M` FP16/NVFP4 KV） | 48 〜 96 GB |
 | **Qwen4-35B-A3B（BF16 元重み）** | https://huggingface.co/Qwen/Qwen4-35B-A3B | `leansonic quantize-flist` 入力用（`5.0 bpw` / `3.0 bpw`） | 16 GB+（FLIST 後） |
-| **Muse-Glimmer-1.5-30B-NVFP4** | https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4 | ネイティブ ModelOpt NVFP4 52 層（`3:1` SWA + Global NoPE、重み `16.14 GiB` / `128K` `21.2〜21.7 GiB`、`C=1..16`・`BasinKV` `2.1M` 文脈） | **24 〜 32 GB+** |
+| **Muse-Glimmer-1.5-30B-NVFP4** | https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4 | ネイティブ ModelOpt NVFP4 52 層（統一重み `14.67 GiB`・`C=1..16`・`BasinKV` `2.1M` 文脈；[16 GB レシピ](./docs/MUSE_GLIMMER_16GB_RECIPE.ja.md)） | **16 〜 32 GB+** |
 | **Muse-Glimmer-1.5-30B-NVFP4-assistant** | https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant | 5 層 NVFP4 `DFlash-2` ドラフター（`block=16`、兄弟 `*-assistant` または `LEANSONIC_DFLASH2_DIR` を自動検出、`C=1..16` バッチ対応） | +約 2 GiB |
 | **Inkling-2-Mini（公式）** | https://huggingface.co/thinkingmachines/Inkling-2-Mini | NVFP4 + MXFP8 + BF16（`24 → 48` 回ループ層、`tiktoken/`・`mtp.safetensors` 同梱） | 24 〜 32 GB+ |
 | **Inkling-2-Mini DFlash 2** | https://huggingface.co/incoai/Inkling-2-Mini-DFlash2 | 5 層ブロック拡散ドラフター（`LEANSONIC_DFLASH2_DIR` / `--drafter`） | +1.0 GB |
@@ -162,7 +163,7 @@ VRAM 容量別の推奨構成・テキスト専用軽量パック作成（`pytho
                                        ▼
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ 第3層: ミニマム Rust ランタイム ＆ Blackwell PTX (`crates/`, `kernels/`)     │
-│  • 物理分離された 4 モデル実装 (`inkling2`/`qwen38`/`qwen4`/`muse_glimmer`)  │
+│  • 物理分離 5 モデル (`inkling2`/`qwen38`/`qwen4`/`muse_glimmer`/`nemochonk`) │
 │  • W4A4/W8A8 Stream-K・NVFP4 QSA KV・Bevy Runahead・StateTier・Engram SSD    │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
