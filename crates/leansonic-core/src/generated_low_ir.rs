@@ -5489,6 +5489,38 @@ pub const fn mg_batch_should_finish_1236_ir(send_ok: bool, hit_stop: bool, emitt
     ((!(send_ok)) || (hit_stop || ((max_new) <= (emitted))))
 }
 
+/// SSOT #1310: enables Muse-Glimmer tools & ATEM extraction iff tools are declared and tool_choice != none.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_atem_tool_choice_allows_tools_1310_ir(has_tools: bool, is_tool_choice_none: bool) -> bool {
+    (has_tools && (!(is_tool_choice_none)))
+}
+
+/// SSOT #1310: returns midpoint dot offset len/2 when name_len >= 3 and odd (x.x candidate), else 0.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_atem_double_name_split_idx_1310_ir(name_len: u64) -> u64 {
+    (if (((3u64) <= (name_len)) && (((match (name_len).checked_rem(2u64) { Some(v) => v, None => 0u64 })) == (1u64))) { (match (name_len).checked_div(2u64) { Some(v) => v, None => 0u64 }) } else { 0u64 })
+}
+
+/// SSOT #1310: prefers exact tool match (1) strictly over doubled x.x unwrap (2), else 0.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_atem_match_mode_1310_ir(has_exact_match: bool, has_double_match: bool) -> u64 {
+    (if has_exact_match { 1u64 } else { (if has_double_match { 2u64 } else { 0u64 }) })
+}
+
+/// SSOT #1310: extracts ATEM call iff tools_active && !inside_fence && match_mode != 0.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_atem_should_extract_1310_ir(tools_active: bool, inside_fence: bool, match_mode: u64) -> bool {
+    (tools_active && ((!(inside_fence)) && ((match_mode) != (0u64))))
+}
+
 /// Adaptive multi-slot DFlash-2 block length (`16/8/4`), keeping `C * verify_k <= 64`.
 #[inline]
 #[rustfmt::skip]

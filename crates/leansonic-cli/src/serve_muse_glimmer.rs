@@ -7,7 +7,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use leansonic_core::config::{parse_json, JsonVal};
 use leansonic_core::generated_low_ir::{
+    mg_atem_double_name_split_idx_1310_ir, mg_atem_match_mode_1310_ir,
+    mg_atem_should_extract_1310_ir, mg_atem_tool_choice_allows_tools_1310_ir,
     mg_bare_header_fits_1261_ir, mg_batch_max_slots_1236_ir, mg_batch_prefill_done_1236_ir,
     mg_batch_should_finish_1236_ir, mg_both_empty_1236_ir, mg_budget_accept_cap_1275_ir,
     mg_can_dispatch_slot_1236_ir, mg_can_wait_batch_1236_ir,
@@ -25,8 +28,8 @@ use leansonic_core::generated_spec::{
 use leansonic_core::muse_glimmer_gpu::MuseGlimmerGpuEngine;
 use leansonic_core::qwen_bpe::QwenBpeTokenizer;
 use leansonic_core::serving::{
-    FinishReason, GenerationOutput, GenerationRequest, OpenAiUsage, PreStreamError,
-    ReasoningBudgetGuard, ServingBackend, StreamDelta,
+    json_escape, ChatToolCall, FinishReason, GenerationOutput, GenerationRequest, OpenAiToolDef,
+    OpenAiUsage, PreStreamError, ReasoningBudgetGuard, ServingBackend, StreamDelta, ToolChoice,
 };
 
 // Special token IDs from Lean 4 SSOT (`MuseGlimmerSsot1236.lean`, verified against `tokenizer.json`)
@@ -57,12 +60,41 @@ fn reasoning_strength_for_effort(effort: &str) -> u32 {
 
 /// Encodes OpenAI `(role, content)` turns into `Muse-Glimmer-1.5` token IDs matching
 /// `chat_template.jinja` while isolating user/assistant text from control tokens.
+/// When `tools` is empty (or `tool_choice == Some(ToolChoice::None)`), output is `0-ULP`
+/// identical to the legacy non-tool prompt encoder.
 pub fn encode_muse_glimmer_chat_prompt(
     tok: &QwenBpeTokenizer,
     messages: &[(String, String)],
     message_reasoning: &[String],
     effort: &str,
 ) -> Vec<u32> {
+    encode_muse_glimmer_chat_prompt_with_tools(
+        tok,
+        messages,
+        &[],
+        &[],
+        message_reasoning,
+        effort,
+        &[],
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_muse_glimmer_chat_prompt_with_tools(
+    tok: &QwenBpeTokenizer,
+    messages: &[(String, String)],
+    message_tool_calls: &[Vec<ChatToolCall>],
+    _message_tool_call_ids: &[Option<String>],
+    message_reasoning: &[String],
+    effort: &str,
+    tools: &[OpenAiToolDef],
+    tool_choice: Option<&ToolChoice>,
+) -> Vec<u32> {
+    let tools_active = mg_atem_tool_choice_allows_tools_1310_ir(
+        !tools.is_empty(),
+        matches!(tool_choice, Some(ToolChoice::None)),
+    );
     let mut ids = Vec::with_capacity(256);
     ids.push(MG_TOK_BOS);
 
@@ -96,14 +128,44 @@ pub fn encode_muse_glimmer_chat_prompt(
             reasoning_strength_for_effort(effort)
         ));
     }
-    sys_parts.push(
-        "# Valid recipients\n\
-         - \"self\": internal reasoning and planning; hidden from the user.\n\
-         - \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\
-         \n\
-         # Valid recipients: \"self\", \"user\"."
-            .to_string(),
-    );
+    if tools_active {
+        let mut tools_doc = String::from("# Tools\n<tools>\n");
+        let mut recip_list = vec!["\"self\"".to_string(), "\"user\"".to_string()];
+        let mut recip_lines = String::from(
+            "# Valid recipients\n\
+             - \"self\": internal reasoning and planning; hidden from the user.\n\
+             - \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n",
+        );
+        for t in tools {
+            let tname = escape_mg_text(&t.name);
+            let tdesc = escape_mg_text(&t.description);
+            let tparams = escape_mg_text(&t.parameters_json);
+            tools_doc.push_str(&format!(
+                "{{\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"description\":\"{}\",\"parameters\":{}}}}}\n",
+                json_escape(&tname),
+                json_escape(&tdesc),
+                tparams
+            ));
+            recip_list.push(format!("\"{}\"", tname));
+            recip_lines.push_str(&format!(
+                "- \"{}\": invoke function `{}` with `<atem:function_calls><atem:invoke name=\"{}\"><atem:parameter name=\"...\">...</atem:parameter></atem:invoke></atem:function_calls>` or JSON arguments.\n",
+                tname, tname, tname
+            ));
+        }
+        tools_doc.push_str("</tools>");
+        sys_parts.push(tools_doc);
+        recip_lines.push_str(&format!("\n# Valid recipients: {}.", recip_list.join(", ")));
+        sys_parts.push(recip_lines);
+    } else {
+        sys_parts.push(
+            "# Valid recipients\n\
+             - \"self\": internal reasoning and planning; hidden from the user.\n\
+             - \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\
+             \n\
+             # Valid recipients: \"self\", \"user\"."
+                .to_string(),
+        );
+    }
 
     ids.push(MG_TOK_START);
     ids.extend(tok.encode_plain("system"));
@@ -133,7 +195,36 @@ pub fn encode_muse_glimmer_chat_prompt(
                 ids.extend(tok.encode_plain(&escape_mg_text(reasoning)));
                 ids.push(MG_TOK_EOM);
             }
-            if mg_non_empty_1236_ir(body.len() as u64)
+            let hist_calls = message_tool_calls
+                .get(orig_idx)
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]);
+            if !hist_calls.is_empty() {
+                for call in hist_calls {
+                    let cname = escape_mg_text(&call.name);
+                    let mut atem = format!("<atem:function_calls><atem:invoke name=\"{}\">", cname);
+                    for (k, v) in &call.parsed_params {
+                        atem.push_str(&format!(
+                            "<atem:parameter name=\"{}\">{}</atem:parameter>",
+                            escape_mg_text(k),
+                            escape_mg_text(v)
+                        ));
+                    }
+                    atem.push_str("</atem:invoke></atem:function_calls>");
+                    ids.push(MG_TOK_START);
+                    ids.extend(tok.encode_plain(&format!("assistant to={cname}")));
+                    ids.push(MG_TOK_MESSAGE);
+                    ids.extend(tok.encode_plain(&atem));
+                    ids.push(MG_TOK_EOM);
+                }
+                if mg_non_empty_1236_ir(body.len() as u64) {
+                    ids.push(MG_TOK_START);
+                    ids.extend(tok.encode_plain("assistant to=user"));
+                    ids.push(MG_TOK_MESSAGE);
+                    ids.extend(tok.encode_plain(&body));
+                    ids.push(MG_TOK_EOT);
+                }
+            } else if mg_non_empty_1236_ir(body.len() as u64)
                 || !mg_non_empty_1236_ir(reasoning.len() as u64)
             {
                 ids.push(MG_TOK_START);
@@ -142,6 +233,12 @@ pub fn encode_muse_glimmer_chat_prompt(
                 ids.extend(tok.encode_plain(&body));
                 ids.push(MG_TOK_EOT);
             }
+        } else if role_lc == "tool" {
+            ids.push(MG_TOK_START);
+            ids.extend(tok.encode_plain("tool"));
+            ids.push(MG_TOK_MESSAGE);
+            ids.extend(tok.encode_plain(&body));
+            ids.push(MG_TOK_EOT);
         } else {
             ids.push(MG_TOK_START);
             ids.extend(tok.encode_plain("user"));
@@ -162,6 +259,7 @@ enum MgChannelState {
     Header = 0,
     Reasoning = 1,
     Visible = 2,
+    ToolCall = 3,
 }
 
 impl MgChannelState {
@@ -169,16 +267,17 @@ impl MgChannelState {
         match tag {
             1 => Self::Reasoning,
             2 => Self::Visible,
+            3 => Self::ToolCall,
             _ => Self::Header,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum BareHeaderMatch {
     No,
     Prefix,
-    Complete { is_to_self: bool },
+    Complete { is_to_self: bool, recipient: String },
 }
 
 #[inline]
@@ -237,9 +336,13 @@ fn classify_bare_header(s: &str) -> BareHeaderMatch {
     if i == recip_start {
         return BareHeaderMatch::No;
     }
-    let is_to_self = s[recip_start..i].eq_ignore_ascii_case("self");
+    let recipient = s[recip_start..i].to_string();
+    let is_to_self = recipient.eq_ignore_ascii_case("self");
     if i == bytes.len() {
-        return BareHeaderMatch::Complete { is_to_self };
+        return BareHeaderMatch::Complete {
+            is_to_self,
+            recipient,
+        };
     }
     if !is_mg_ws_byte(bytes[i]) {
         return BareHeaderMatch::No;
@@ -270,9 +373,392 @@ fn classify_bare_header(s: &str) -> BareHeaderMatch {
         i += 1;
     }
     if i == bytes.len() && i > val_start {
-        BareHeaderMatch::Complete { is_to_self }
+        BareHeaderMatch::Complete {
+            is_to_self,
+            recipient,
+        }
     } else {
         BareHeaderMatch::No
+    }
+}
+
+const ATEM_OPEN_TAG: &str = "<atem:function_calls>";
+const ATEM_CLOSE_TAG: &str = "</atem:function_calls>";
+
+/// Extracts `to=<recipient>` from a channel header buffer (`assistant to=run.run constrain=json`).
+fn extract_header_recipient(header_buf: &str) -> Option<String> {
+    let lower = header_buf.to_ascii_lowercase();
+    let idx = lower.find("to=")?;
+    let start = idx + 3;
+    let bytes = header_buf.as_bytes();
+    let mut end = start;
+    while end < bytes.len() && is_mg_recip_byte(bytes[end]) {
+        end += 1;
+    }
+    if end > start {
+        Some(header_buf[start..end].to_string())
+    } else {
+        None
+    }
+}
+
+/// Resolves a candidate ATEM / channel recipient name against declared `tools` using the
+/// Lean 4 proved exact-match & `x.x` double-name unwrap gates (`#1310`).
+fn resolve_declared_tool_name<'a>(
+    raw: &str,
+    tools: &'a [OpenAiToolDef],
+    tools_active: bool,
+    inside_fence: bool,
+) -> Option<&'a OpenAiToolDef> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let exact = tools.iter().find(|t| t.name.eq_ignore_ascii_case(trimmed));
+    let split_idx = mg_atem_double_name_split_idx_1310_ir(trimmed.len() as u64) as usize;
+    let doubled = if split_idx > 0 && trimmed.as_bytes().get(split_idx) == Some(&b'.') {
+        let left = &trimmed[..split_idx];
+        let right = &trimmed[split_idx + 1..];
+        if left.eq_ignore_ascii_case(right) {
+            tools.iter().find(|t| t.name.eq_ignore_ascii_case(left))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let mode = mg_atem_match_mode_1310_ir(exact.is_some(), doubled.is_some());
+    if !mg_atem_should_extract_1310_ir(tools_active, inside_fence, mode) {
+        return None;
+    }
+    if mode == 1 {
+        exact
+    } else {
+        doubled
+    }
+}
+
+/// Looks up `properties.<param_name>.type` in a tool's JSON Schema `parameters_json` (`#1310`).
+fn lookup_tool_param_schema_type(tool: &OpenAiToolDef, param_name: &str) -> Option<String> {
+    let Ok(JsonVal::Object(root)) = parse_json(&tool.parameters_json) else {
+        return None;
+    };
+    let (_, props_val) = root.into_iter().find(|(k, _)| k == "properties")?;
+    let JsonVal::Object(props) = props_val else {
+        return None;
+    };
+    let (_, p_val) = props.into_iter().find(|(k, _)| k == param_name)?;
+    let JsonVal::Object(p_obj) = p_val else {
+        return None;
+    };
+    let (_, t_val) = p_obj.into_iter().find(|(k, _)| k == "type")?;
+    match t_val {
+        JsonVal::Str(s) => Some(s.to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
+/// Coerces an ATEM string parameter value to its declared JSON Schema type (`#1310`).
+fn coerce_atem_param_to_json(raw: &str, schema_type: Option<&str>) -> String {
+    let trimmed = raw.trim();
+    match schema_type {
+        Some("integer") => {
+            if trimmed.parse::<i64>().is_ok() {
+                return trimmed.to_string();
+            }
+        }
+        Some("number") => {
+            if trimmed.parse::<f64>().is_ok_and(|v| v.is_finite()) {
+                return trimmed.to_string();
+            }
+        }
+        Some("boolean") => {
+            if trimmed.eq_ignore_ascii_case("true") {
+                return "true".to_string();
+            }
+            if trimmed.eq_ignore_ascii_case("false") {
+                return "false".to_string();
+            }
+        }
+        Some("array") => {
+            if matches!(parse_json(trimmed), Ok(JsonVal::Array(_))) {
+                return trimmed.to_string();
+            }
+        }
+        Some("object") => {
+            if matches!(parse_json(trimmed), Ok(JsonVal::Object(_))) {
+                return trimmed.to_string();
+            }
+        }
+        _ => {}
+    }
+    format!("\"{}\"", json_escape(raw))
+}
+
+fn find_ascii_ci(haystack: &str, needle_lower: &str, start: usize) -> Option<usize> {
+    if start >= haystack.len() || needle_lower.is_empty() {
+        return None;
+    }
+    let h = &haystack.as_bytes()[start..];
+    let n = needle_lower.as_bytes();
+    if n.len() > h.len() {
+        return None;
+    }
+    for i in 0..=h.len() - n.len() {
+        if h[i..i + n.len()].eq_ignore_ascii_case(n) {
+            return Some(start + i);
+        }
+    }
+    None
+}
+
+fn extract_xml_attr(tag_attrs: &str, attr_name: &str) -> Option<String> {
+    let mut pos = 0usize;
+    let bytes = tag_attrs.as_bytes();
+    while let Some(idx) = find_ascii_ci(tag_attrs, attr_name, pos) {
+        let before_ok = idx == 0 || is_mg_ws_byte(bytes[idx - 1]);
+        let mut cur = idx + attr_name.len();
+        while cur < bytes.len() && is_mg_ws_byte(bytes[cur]) {
+            cur += 1;
+        }
+        if before_ok && cur < bytes.len() && bytes[cur] == b'=' {
+            cur += 1;
+            while cur < bytes.len() && is_mg_ws_byte(bytes[cur]) {
+                cur += 1;
+            }
+            if cur < bytes.len() && (bytes[cur] == b'"' || bytes[cur] == b'\'') {
+                let q = bytes[cur];
+                cur += 1;
+                let val_start = cur;
+                while cur < bytes.len() && bytes[cur] != q {
+                    cur += 1;
+                }
+                if cur < bytes.len() {
+                    return Some(tag_attrs[val_start..cur].to_string());
+                }
+            }
+        }
+        pos = idx + 1;
+    }
+    None
+}
+
+/// Parses `<atem:invoke name="...">...</atem:invoke>` entries inside an ATEM block into
+/// canonical `{"name":"...","arguments":{...}}` JSON strings (`#1310`).
+fn parse_atem_block_tool_calls(
+    block: &str,
+    tools: &[OpenAiToolDef],
+    tools_active: bool,
+    fallback_tool: Option<&OpenAiToolDef>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(inv_start) = find_ascii_ci(block, "<atem:invoke", cursor) {
+        let Some(gt_rel) = block[inv_start..].find('>') else {
+            break;
+        };
+        let open_end = inv_start + gt_rel + 1;
+        let attrs = &block[inv_start + "<atem:invoke".len()..inv_start + gt_rel];
+        let self_closing = attrs.trim_end().ends_with('/');
+        let (body, next_cursor) = if self_closing {
+            ("", open_end)
+        } else {
+            let Some(close_idx) = find_ascii_ci(block, "</atem:invoke>", open_end) else {
+                break;
+            };
+            (
+                &block[open_end..close_idx],
+                close_idx + "</atem:invoke>".len(),
+            )
+        };
+        cursor = next_cursor;
+
+        let resolved = extract_xml_attr(attrs, "name")
+            .and_then(|n| resolve_declared_tool_name(&n, tools, tools_active, false))
+            .or(fallback_tool);
+        let Some(tool) = resolved else {
+            continue;
+        };
+
+        let mut kv_pairs: Vec<String> = Vec::new();
+        let mut p_cur = 0usize;
+        while let Some(p_start) = find_ascii_ci(body, "<atem:parameter", p_cur) {
+            let Some(p_gt_rel) = body[p_start..].find('>') else {
+                break;
+            };
+            let p_open_end = p_start + p_gt_rel + 1;
+            let p_attrs = &body[p_start + "<atem:parameter".len()..p_start + p_gt_rel];
+            let Some(p_close) = find_ascii_ci(body, "</atem:parameter>", p_open_end) else {
+                break;
+            };
+            let p_val = &body[p_open_end..p_close];
+            p_cur = p_close + "</atem:parameter>".len();
+            if let Some(p_name) = extract_xml_attr(p_attrs, "name") {
+                let stype = lookup_tool_param_schema_type(tool, &p_name);
+                let json_v = coerce_atem_param_to_json(p_val, stype.as_deref());
+                kv_pairs.push(format!("\"{}\":{}", json_escape(&p_name), json_v));
+            }
+        }
+
+        let args_json = if !kv_pairs.is_empty() {
+            format!("{{{}}}", kv_pairs.join(","))
+        } else {
+            let b_trim = body.trim();
+            if matches!(parse_json(b_trim), Ok(JsonVal::Object(_))) {
+                b_trim.to_string()
+            } else {
+                "{}".to_string()
+            }
+        };
+        out.push(format!(
+            "{{\"name\":\"{}\",\"arguments\":{}}}",
+            json_escape(&tool.name),
+            args_json
+        ));
+    }
+    out
+}
+
+/// Streaming byte/char-invariant markdown code-fence (` ``` ` / `~~~`) and inline-code (`` ` ``)
+/// state tracker so ATEM examples inside markdown code blocks are never extracted (`#1310`).
+#[derive(Debug, Default)]
+struct MarkdownFenceTracker {
+    in_code_fence: bool,
+    open_fence_char: u8,
+    open_fence_len: usize,
+    in_inline_code: bool,
+    open_inline_ticks: usize,
+    at_line_start: bool,
+    line_lead_spaces: usize,
+    line_fence_char: u8,
+    line_fence_run: usize,
+    line_only_fence_and_ws: bool,
+    pending_inline_ticks: usize,
+}
+
+impl MarkdownFenceTracker {
+    fn new() -> Self {
+        Self {
+            at_line_start: true,
+            line_only_fence_and_ws: true,
+            ..Self::default()
+        }
+    }
+
+    fn reset_line(&mut self) {
+        self.at_line_start = true;
+        self.line_lead_spaces = 0;
+        self.line_fence_char = 0;
+        self.line_fence_run = 0;
+        self.line_only_fence_and_ws = true;
+    }
+
+    fn flush_pending_inline_ticks(&mut self) {
+        if self.pending_inline_ticks == 0 {
+            return;
+        }
+        let n = self.pending_inline_ticks;
+        self.pending_inline_ticks = 0;
+        if self.in_code_fence {
+            return;
+        }
+        if !self.in_inline_code {
+            self.in_inline_code = true;
+            self.open_inline_ticks = n;
+        } else if n == self.open_inline_ticks {
+            self.in_inline_code = false;
+            self.open_inline_ticks = 0;
+        }
+    }
+
+    /// Returns whether the NEXT character `ch` sits inside a fenced code block or inline code span.
+    fn is_inside_code_before(&mut self, ch: char) -> bool {
+        if ch != '`' {
+            self.flush_pending_inline_ticks();
+        }
+        self.in_code_fence || self.in_inline_code
+    }
+
+    fn step_char(&mut self, ch: char) {
+        if ch == '\n' {
+            self.flush_pending_inline_ticks();
+            if self.in_code_fence
+                && self.line_only_fence_and_ws
+                && self.line_fence_char == self.open_fence_char
+                && self.line_fence_run >= self.open_fence_len
+            {
+                self.in_code_fence = false;
+                self.open_fence_char = 0;
+                self.open_fence_len = 0;
+            }
+            self.reset_line();
+            return;
+        }
+        if ch == '\r' {
+            return;
+        }
+        if self.at_line_start {
+            if ch == ' ' && self.line_fence_run == 0 && self.line_lead_spaces < 3 {
+                self.line_lead_spaces += 1;
+                return;
+            }
+            if (ch == '`' || ch == '~')
+                && (self.line_fence_run == 0 || self.line_fence_char == ch as u8)
+            {
+                self.line_fence_char = ch as u8;
+                self.line_fence_run += 1;
+                if ch == '`' && !self.in_code_fence {
+                    self.pending_inline_ticks += 1;
+                }
+                if !self.in_code_fence && self.line_fence_run >= 3 {
+                    self.in_code_fence = true;
+                    self.open_fence_char = self.line_fence_char;
+                    self.open_fence_len = self.line_fence_run;
+                    self.pending_inline_ticks = 0;
+                    self.in_inline_code = false;
+                    self.open_inline_ticks = 0;
+                    self.line_only_fence_and_ws = false; // opener line cannot also close itself
+                } else if self.in_code_fence && self.line_only_fence_and_ws {
+                    // potential closing fence line
+                } else if self.in_code_fence && !self.line_only_fence_and_ws {
+                    // extra chars on opener fence line (e.g. ````)
+                    if self.line_fence_char == self.open_fence_char
+                        && self.line_fence_run > self.open_fence_len
+                    {
+                        self.open_fence_len = self.line_fence_run;
+                    }
+                }
+                return;
+            }
+            // End of leading spaces / fence-char run on this line
+            self.at_line_start = false;
+            if self.in_code_fence {
+                if ch != ' ' && ch != '\t' {
+                    self.line_only_fence_and_ws = false;
+                }
+                return;
+            }
+            self.flush_pending_inline_ticks();
+        }
+
+        if self.in_code_fence {
+            if ch != ' ' && ch != '\t' {
+                self.line_only_fence_and_ws = false;
+            }
+            return;
+        }
+
+        if ch == '`' {
+            self.pending_inline_ticks += 1;
+        } else {
+            self.flush_pending_inline_ticks();
+        }
+    }
+
+    fn step_str(&mut self, s: &str) {
+        for ch in s.chars() {
+            self.step_char(ch);
+        }
     }
 }
 
@@ -289,9 +775,11 @@ pub fn build_mg_budget_close_tokens(tok: &QwenBpeTokenizer) -> Vec<u32> {
 }
 
 /// Streaming channel decoder for `Muse-Glimmer-1.5` assistant turns:
-/// separates `to=self<|message|>...<|eom|>` (`Reasoning`) from `to=user<|message|>...<|eot|>` (`Visible`),
-/// including bare `to=<recipient><|message|>` transitions without preceding `<|start|>`/`<|eom|>` (`#1261`),
-/// and irreversible non-reentry lockout once `reasoning_budget_tokens` is exhausted (`#1275`).
+/// separates `to=self<|message|>...<|eom|>` (`Reasoning`), `to=<tool><|message|>...<|eom|>` and
+/// inline `<atem:function_calls>...</atem:function_calls>` (`ToolCall`, `#1310`), and
+/// `to=user<|message|>...<|eot|>` (`Visible`), including bare `to=<recipient><|message|>`
+/// transitions without preceding `<|start|>`/`<|eom|>` (`#1261`), and irreversible non-reentry
+/// lockout once `reasoning_budget_tokens` is exhausted (`#1275`).
 pub struct MgChannelDecoder {
     state: MgChannelState,
     budget_closed: bool,
@@ -299,12 +787,28 @@ pub struct MgChannelDecoder {
     bare_hold: String,
     prev_word_char: bool,
     pending_utf8: Vec<u8>,
+    tools: Vec<OpenAiToolDef>,
+    tools_active: bool,
+    active_tool: Option<OpenAiToolDef>,
+    tool_payload_buf: String,
+    fence: MarkdownFenceTracker,
+    atem_hold: String,
+    in_atem_block: bool,
     pub visible: String,
     pub reasoning: String,
+    pub tool_calls_json: Vec<String>,
 }
 
 impl MgChannelDecoder {
     pub fn new() -> Self {
+        Self::with_tools(&[], None)
+    }
+
+    pub fn with_tools(tools: &[OpenAiToolDef], tool_choice: Option<&ToolChoice>) -> Self {
+        let tools_active = mg_atem_tool_choice_allows_tools_1310_ir(
+            !tools.is_empty(),
+            matches!(tool_choice, Some(ToolChoice::None)),
+        );
         Self {
             state: MgChannelState::Header,
             budget_closed: false,
@@ -312,8 +816,16 @@ impl MgChannelDecoder {
             bare_hold: String::with_capacity(MG_BARE_HEADER_MAX_BYTES_SSOT),
             prev_word_char: false,
             pending_utf8: Vec::new(),
+            tools: tools.to_vec(),
+            tools_active,
+            active_tool: None,
+            tool_payload_buf: String::new(),
+            fence: MarkdownFenceTracker::new(),
+            atem_hold: String::new(),
+            in_atem_block: false,
             visible: String::new(),
             reasoning: String::new(),
+            tool_calls_json: Vec::new(),
         }
     }
 
@@ -434,6 +946,128 @@ impl MgChannelDecoder {
         }
     }
 
+    fn finalize_tool_channel(&mut self) {
+        let Some(tool) = self.active_tool.take() else {
+            self.tool_payload_buf.clear();
+            return;
+        };
+        let payload = std::mem::take(&mut self.tool_payload_buf);
+        let trimmed = payload.trim();
+        let parsed =
+            parse_atem_block_tool_calls(trimmed, &self.tools, self.tools_active, Some(&tool));
+        if !parsed.is_empty() {
+            self.tool_calls_json.extend(parsed);
+            return;
+        }
+        let args_json = if trimmed.is_empty() {
+            "{}".to_string()
+        } else if matches!(parse_json(trimmed), Ok(JsonVal::Object(_))) {
+            trimmed.to_string()
+        } else {
+            format!("{{\"_raw\":\"{}\"}}", json_escape(trimmed))
+        };
+        self.tool_calls_json.push(format!(
+            "{{\"name\":\"{}\",\"arguments\":{}}}",
+            json_escape(&tool.name),
+            args_json
+        ));
+    }
+
+    fn flush_atem_hold<F>(&mut self, on_event: &mut F)
+    where
+        F: FnMut(StreamDelta<'_>),
+    {
+        if self.atem_hold.is_empty() {
+            self.in_atem_block = false;
+            return;
+        }
+        let held = std::mem::take(&mut self.atem_hold);
+        self.in_atem_block = false;
+        self.fence.step_str(&held);
+        self.visible.push_str(&held);
+        on_event(StreamDelta::Visible(&held));
+    }
+
+    fn emit_visible_raw<F>(&mut self, text: &str, on_event: &mut F)
+    where
+        F: FnMut(StreamDelta<'_>),
+    {
+        if text.is_empty() {
+            return;
+        }
+        self.visible.push_str(text);
+        on_event(StreamDelta::Visible(text));
+    }
+
+    fn emit_visible_with_atem<F>(&mut self, text: &str, on_event: &mut F)
+    where
+        F: FnMut(StreamDelta<'_>),
+    {
+        if !self.tools_active {
+            self.emit_visible_raw(text, on_event);
+            return;
+        }
+        let mut plain_buf = String::new();
+        for ch in text.chars() {
+            if self.in_atem_block {
+                self.atem_hold.push(ch);
+                if self.atem_hold.len() >= ATEM_CLOSE_TAG.len()
+                    && self.atem_hold[self.atem_hold.len() - ATEM_CLOSE_TAG.len()..]
+                        .eq_ignore_ascii_case(ATEM_CLOSE_TAG)
+                {
+                    let block = std::mem::take(&mut self.atem_hold);
+                    self.in_atem_block = false;
+                    let extracted =
+                        parse_atem_block_tool_calls(&block, &self.tools, self.tools_active, None);
+                    if !extracted.is_empty() {
+                        self.tool_calls_json.extend(extracted);
+                    } else {
+                        // Undeclared tool inside ATEM block: preserve verbatim as visible text
+                        self.fence.step_str(&block);
+                        plain_buf.push_str(&block);
+                    }
+                }
+                continue;
+            }
+
+            if !self.atem_hold.is_empty() {
+                self.atem_hold.push(ch);
+                if self.atem_hold.len() <= ATEM_OPEN_TAG.len()
+                    && ATEM_OPEN_TAG[..self.atem_hold.len()].eq_ignore_ascii_case(&self.atem_hold)
+                {
+                    if self.atem_hold.len() == ATEM_OPEN_TAG.len() {
+                        if !plain_buf.is_empty() {
+                            self.emit_visible_raw(&plain_buf, on_event);
+                            plain_buf.clear();
+                        }
+                        self.in_atem_block = true;
+                    }
+                    continue;
+                }
+                // Prefix mismatch: flush all bytes before `ch`, then re-process `ch` normally
+                self.atem_hold.pop();
+                let mismatch = std::mem::take(&mut self.atem_hold);
+                self.fence.step_str(&mismatch);
+                plain_buf.push_str(&mismatch);
+            }
+
+            let inside_code = self.fence.is_inside_code_before(ch);
+            if ch == '<' && !inside_code {
+                if !plain_buf.is_empty() {
+                    self.emit_visible_raw(&plain_buf, on_event);
+                    plain_buf.clear();
+                }
+                self.atem_hold.push('<');
+            } else {
+                self.fence.step_char(ch);
+                plain_buf.push(ch);
+            }
+        }
+        if !plain_buf.is_empty() {
+            self.emit_visible_raw(&plain_buf, on_event);
+        }
+    }
+
     pub fn push_token<F>(&mut self, tok: &QwenBpeTokenizer, id: u32, on_event: F)
     where
         F: FnMut(StreamDelta<'_>),
@@ -451,6 +1085,11 @@ impl MgChannelDecoder {
                 self.push_body_text(&tail, &mut on_event);
             }
             self.flush_bare_hold(&mut on_event);
+            if self.state == MgChannelState::ToolCall {
+                self.finalize_tool_channel();
+            } else if self.state == MgChannelState::Visible {
+                self.flush_atem_hold(&mut on_event);
+            }
             self.header_buf.clear();
             self.prev_word_char = false;
             self.state = MgChannelState::from_ir(mg_channel_next_state_with_budget_1275_ir(
@@ -468,21 +1107,32 @@ impl MgChannelDecoder {
             if mg_non_empty_1236_ir(tail.len() as u64) {
                 match self.state {
                     MgChannelState::Header => self.header_buf.push_str(&tail),
-                    MgChannelState::Reasoning | MgChannelState::Visible => {
-                        self.push_body_text(&tail, &mut on_event)
-                    }
+                    MgChannelState::Reasoning
+                    | MgChannelState::Visible
+                    | MgChannelState::ToolCall => self.push_body_text(&tail, &mut on_event),
                 }
             }
             let in_header = self.state == MgChannelState::Header;
-            let header_is_self =
-                in_header && self.header_buf.to_ascii_lowercase().contains("to=self");
-            let (bare_matched, bare_is_self) = if !in_header {
+            let header_recipient = if in_header {
+                extract_header_recipient(&self.header_buf)
+            } else {
+                None
+            };
+            let header_is_self = in_header
+                && (header_recipient
+                    .as_deref()
+                    .is_some_and(|r| r.eq_ignore_ascii_case("self"))
+                    || self.header_buf.to_ascii_lowercase().contains("to=self"));
+            let (bare_matched, bare_is_self, bare_recipient) = if !in_header {
                 match classify_bare_header(&self.bare_hold) {
-                    BareHeaderMatch::Complete { is_to_self } => (true, is_to_self),
-                    _ => (false, false),
+                    BareHeaderMatch::Complete {
+                        is_to_self,
+                        recipient,
+                    } => (true, is_to_self, Some(recipient)),
+                    _ => (false, false, None),
                 }
             } else {
-                (false, false)
+                (false, false, None)
             };
             let _target_is_self = mg_header_or_bare_recipient_is_self_1261_ir(
                 in_header,
@@ -493,17 +1143,47 @@ impl MgChannelDecoder {
             if bare_matched {
                 self.bare_hold.clear();
                 self.prev_word_char = false;
+                if self.state == MgChannelState::ToolCall {
+                    self.finalize_tool_channel();
+                } else if self.state == MgChannelState::Visible {
+                    self.flush_atem_hold(&mut on_event);
+                }
             } else if !in_header {
                 self.flush_bare_hold(&mut on_event);
             }
-            self.state = MgChannelState::from_ir(mg_channel_next_state_with_budget_1275_ir(
-                self.state as u64,
-                id as u64,
-                header_is_self,
-                bare_matched,
-                bare_is_self,
-                self.budget_closed,
-            ));
+            let cand_recip = if in_header {
+                header_recipient.as_deref()
+            } else if bare_matched {
+                bare_recipient.as_deref()
+            } else {
+                None
+            };
+            let matched_tool = cand_recip.and_then(|r| {
+                if r.eq_ignore_ascii_case("self") || r.eq_ignore_ascii_case("user") {
+                    None
+                } else {
+                    resolve_declared_tool_name(r, &self.tools, self.tools_active, false).cloned()
+                }
+            });
+            if let Some(tool_def) = matched_tool {
+                self.active_tool = Some(tool_def);
+                self.tool_payload_buf.clear();
+                self.state = MgChannelState::ToolCall;
+            } else {
+                let prev_ir = if self.state == MgChannelState::ToolCall {
+                    2u64
+                } else {
+                    self.state as u64
+                };
+                self.state = MgChannelState::from_ir(mg_channel_next_state_with_budget_1275_ir(
+                    prev_ir,
+                    id as u64,
+                    header_is_self,
+                    bare_matched,
+                    bare_is_self,
+                    self.budget_closed,
+                ));
+            }
             self.header_buf.clear();
             if in_header {
                 self.prev_word_char = false;
@@ -516,6 +1196,11 @@ impl MgChannelDecoder {
                 self.push_body_text(&tail, &mut on_event);
             }
             self.flush_bare_hold(&mut on_event);
+            if self.state == MgChannelState::ToolCall {
+                self.finalize_tool_channel();
+            } else if self.state == MgChannelState::Visible {
+                self.flush_atem_hold(&mut on_event);
+            }
             return;
         }
         self.pending_utf8.extend_from_slice(token_bytes);
@@ -525,7 +1210,7 @@ impl MgChannelDecoder {
         }
         match self.state {
             MgChannelState::Header => self.header_buf.push_str(&piece),
-            MgChannelState::Reasoning | MgChannelState::Visible => {
+            MgChannelState::Reasoning | MgChannelState::Visible | MgChannelState::ToolCall => {
                 self.push_body_text(&piece, &mut on_event)
             }
         }
@@ -540,6 +1225,11 @@ impl MgChannelDecoder {
             self.push_body_text(&tail, &mut on_event);
         }
         self.flush_bare_hold(&mut on_event);
+        if self.state == MgChannelState::ToolCall {
+            self.finalize_tool_channel();
+        } else if self.state == MgChannelState::Visible {
+            self.flush_atem_hold(&mut on_event);
+        }
     }
 
     fn emit_text<F>(&mut self, text: &str, on_event: &mut F)
@@ -552,8 +1242,10 @@ impl MgChannelDecoder {
                 on_event(StreamDelta::Reasoning(text));
             }
             MgChannelState::Visible => {
-                self.visible.push_str(text);
-                on_event(StreamDelta::Visible(text));
+                self.emit_visible_with_atem(text, on_event);
+            }
+            MgChannelState::ToolCall => {
+                self.tool_payload_buf.push_str(text);
             }
             MgChannelState::Header => {}
         }
@@ -1075,15 +1767,28 @@ impl MuseGlimmerServingBackend {
             .as_deref()
             .unwrap_or(self.default_effort.as_str());
         if mg_non_empty_1236_ir(req.messages.len() as u64) {
-            encode_muse_glimmer_chat_prompt(
+            encode_muse_glimmer_chat_prompt_with_tools(
                 &self.tok,
                 &req.messages,
+                &req.message_tool_calls,
+                &req.message_tool_call_ids,
                 &req.message_reasoning,
                 effort,
+                &req.tools,
+                req.tool_choice.as_ref(),
             )
         } else {
             let turns = vec![("user".to_string(), req.prompt.clone())];
-            encode_muse_glimmer_chat_prompt(&self.tok, &turns, &[], effort)
+            encode_muse_glimmer_chat_prompt_with_tools(
+                &self.tok,
+                &turns,
+                &[],
+                &[],
+                &[],
+                effort,
+                &req.tools,
+                req.tool_choice.as_ref(),
+            )
         }
     }
 }
@@ -1148,7 +1853,7 @@ impl ServingBackend for MuseGlimmerServingBackend {
             prompt_tokens as u64,
         ) as usize;
 
-        let mut dec = MgChannelDecoder::new();
+        let mut dec = MgChannelDecoder::with_tools(&req.tools, req.tool_choice.as_ref());
         let mut token_ids = Vec::with_capacity(max_new.min(4096));
         let mut prefill_chunks_executed = 1usize;
         let (emitted, hit_stop) = match &self.mode {
@@ -1291,7 +1996,9 @@ impl ServingBackend for MuseGlimmerServingBackend {
         };
         dec.finish(on_event);
 
-        let finish_reason = if hit_stop {
+        let finish_reason = if !dec.tool_calls_json.is_empty() {
+            FinishReason::ToolCalls
+        } else if hit_stop {
             FinishReason::Stop
         } else {
             FinishReason::Length
@@ -1304,7 +2011,7 @@ impl ServingBackend for MuseGlimmerServingBackend {
             },
             text: dec.visible,
             reasoning_content: dec.reasoning,
-            tool_calls_json: Vec::new(),
+            tool_calls_json: dec.tool_calls_json,
             token_ids,
             step_logit_bits: Vec::new(),
             prefill_chunks_executed,
@@ -1665,5 +2372,192 @@ mod tests {
         // Invalidation -> miss (0)
         st.invalidate();
         assert_eq!(st.plan_reuse(&p2, 2048, 66_000, 65_920, true, false), 0);
+    }
+
+    fn sample_tools_1310() -> Vec<OpenAiToolDef> {
+        vec![
+            OpenAiToolDef {
+                name: "run".to_string(),
+                description: "Run shell command".to_string(),
+                parameters_json: r#"{"type":"object","properties":{"cmd":{"type":"string"},"timeout":{"type":"integer"},"dry_run":{"type":"boolean"}}}"#.to_string(),
+            },
+            OpenAiToolDef {
+                name: "a.b".to_string(),
+                description: "Dotted tool".to_string(),
+                parameters_json: r#"{"type":"object","properties":{"count":{"type":"number"},"items":{"type":"array"}}}"#.to_string(),
+            },
+        ]
+    }
+
+    fn run_stream_with_tools(
+        events: &[(u32, &[u8])],
+        tools: &[OpenAiToolDef],
+        tool_choice: Option<&ToolChoice>,
+    ) -> (String, String, Vec<String>) {
+        let mut dec = MgChannelDecoder::with_tools(tools, tool_choice);
+        let mut streamed_vis = String::new();
+        let mut streamed_rea = String::new();
+        for &(id, bytes) in events {
+            dec.push_token_bytes(id, bytes, |ev| match ev {
+                StreamDelta::Visible(s) => streamed_vis.push_str(s),
+                StreamDelta::Reasoning(s) => streamed_rea.push_str(s),
+                StreamDelta::Keepalive => {}
+            });
+        }
+        dec.finish(|ev| match ev {
+            StreamDelta::Visible(s) => streamed_vis.push_str(s),
+            StreamDelta::Reasoning(s) => streamed_rea.push_str(s),
+            StreamDelta::Keepalive => {}
+        });
+        assert_eq!(dec.visible, streamed_vis);
+        assert_eq!(dec.reasoning, streamed_rea);
+        (dec.visible, dec.reasoning, dec.tool_calls_json)
+    }
+
+    #[test]
+    fn red_green_1310_atem_channel_double_name_coercion_and_byte_streaming() {
+        let tools = sample_tools_1310();
+        // 1. Channel header `to=run.run` (doubled name!) + ATEM parameters with schema coercion
+        // 2. Inline `<atem:function_calls>` with dotted doubled `a.b.a.b` inside `to=user`
+        let seq: Vec<(u32, &[u8])> = vec![
+            (NORMAL_TOK, b" to=self"),
+            (MG_TOK_MESSAGE, b""),
+            (NORMAL_TOK, b"planning command"),
+            (MG_TOK_EOM, b""),
+            (MG_TOK_START, b""),
+            (NORMAL_TOK, b"assistant to=run.run"),
+            (MG_TOK_MESSAGE, b""),
+            (
+                NORMAL_TOK,
+                b"<atem:function_calls><atem:invoke name=\"run.run\"><atem:parameter name=\"cmd\">ls -la</atem:parameter><atem:parameter name=\"timeout\">30</atem:parameter><atem:parameter name=\"dry_run\">true</atem:parameter></atem:invoke></atem:function_calls>",
+            ),
+            (MG_TOK_EOM, b""),
+            (MG_TOK_START, b""),
+            (NORMAL_TOK, b"assistant to=user"),
+            (MG_TOK_MESSAGE, b""),
+            (NORMAL_TOK, b"Calling helper: "),
+            (
+                NORMAL_TOK,
+                b"<atem:function_calls><atem:invoke name=\"a.b.a.b\"><atem:parameter name=\"count\">2.5</atem:parameter><atem:parameter name=\"items\">[1,2]</atem:parameter></atem:invoke></atem:function_calls>",
+            ),
+            (NORMAL_TOK, b" Done."),
+            (MG_TOK_EOT, b""),
+        ];
+        let (vis, rea, calls) = run_stream_with_tools(&seq, &tools, None);
+        assert_eq!(rea, "planning command");
+        assert_eq!(vis, "Calling helper:  Done.");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0],
+            r#"{"name":"run","arguments":{"cmd":"ls -la","timeout":30,"dry_run":true}}"#
+        );
+        assert_eq!(
+            calls[1],
+            r#"{"name":"a.b","arguments":{"count":2.5,"items":[1,2]}}"#
+        );
+
+        // Verify byte-by-byte streaming invariance!
+        let mut byte_seq: Vec<(u32, &[u8])> = Vec::new();
+        for &(id, bytes) in &seq {
+            if id == NORMAL_TOK {
+                for i in 0..bytes.len() {
+                    byte_seq.push((NORMAL_TOK, &bytes[i..i + 1]));
+                }
+            } else {
+                byte_seq.push((id, b""));
+            }
+        }
+        let (vis_b, rea_b, calls_b) = run_stream_with_tools(&byte_seq, &tools, None);
+        assert_eq!(vis_b, vis);
+        assert_eq!(rea_b, rea);
+        assert_eq!(calls_b, calls);
+    }
+
+    #[test]
+    fn red_green_1310_code_fence_undeclared_tool_and_tool_choice_none_guards() {
+        let tools = sample_tools_1310();
+        // 1. ATEM inside fenced code block & inline backticks MUST NOT be extracted, while
+        //    ATEM after closing fence IS extracted!
+        let seq: Vec<(u32, &[u8])> = vec![
+            (NORMAL_TOK, b" to=user"),
+            (MG_TOK_MESSAGE, b""),
+            (
+                NORMAL_TOK,
+                b"Example:\n```xml\n<atem:function_calls><atem:invoke name=\"run\"><atem:parameter name=\"cmd\">echo fake</atem:parameter></atem:invoke></atem:function_calls>\n```\nInline `<atem:function_calls><atem:invoke name=\"run\"></atem:invoke></atem:function_calls>` ok.\n",
+            ),
+            (
+                NORMAL_TOK,
+                b"<atem:function_calls><atem:invoke name=\"undeclared_fn\"></atem:invoke></atem:function_calls>\n",
+            ),
+            (
+                NORMAL_TOK,
+                b"<atem:function_calls><atem:invoke name=\"run\"><atem:parameter name=\"cmd\">echo real</atem:parameter></atem:invoke></atem:function_calls>",
+            ),
+            (MG_TOK_EOT, b""),
+        ];
+        let (vis, _rea, calls) = run_stream_with_tools(&seq, &tools, None);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0],
+            r#"{"name":"run","arguments":{"cmd":"echo real"}}"#
+        );
+        assert!(
+            vis.contains("echo fake"),
+            "fenced ATEM example must remain visible"
+        );
+        assert!(
+            vis.contains("Inline `<atem:function_calls>"),
+            "inline backtick ATEM must remain visible"
+        );
+        assert!(
+            vis.contains("undeclared_fn"),
+            "undeclared tool ATEM must remain visible"
+        );
+        assert!(
+            !vis.contains("echo real"),
+            "extracted real ATEM must be stripped"
+        );
+
+        // Byte-by-byte streaming invariance for code fences too!
+        let mut byte_seq: Vec<(u32, &[u8])> = Vec::new();
+        for &(id, bytes) in &seq {
+            if id == NORMAL_TOK {
+                for i in 0..bytes.len() {
+                    byte_seq.push((NORMAL_TOK, &bytes[i..i + 1]));
+                }
+            } else {
+                byte_seq.push((id, b""));
+            }
+        }
+        let (vis_b, _, calls_b) = run_stream_with_tools(&byte_seq, &tools, None);
+        assert_eq!(vis_b, vis);
+        assert_eq!(calls_b, calls);
+
+        // 2. `tool_choice: "none"` disables all ATEM extraction
+        let (vis_none, _, calls_none) =
+            run_stream_with_tools(&seq, &tools, Some(&ToolChoice::None));
+        assert!(calls_none.is_empty());
+        assert!(vis_none.contains("echo real"));
+
+        // 3. Asymmetric `a.c` does NOT match `a.b`, and Lean IR double-split checks
+        assert!(resolve_declared_tool_name("run.run", &tools, true, false).is_some());
+        assert!(resolve_declared_tool_name("a.b.a.b", &tools, true, false).is_some());
+        assert!(resolve_declared_tool_name("a.c", &tools, true, false).is_none());
+        assert!(resolve_declared_tool_name("run", &tools, true, true).is_none());
+        assert_eq!(mg_atem_double_name_split_idx_1310_ir(7), 3);
+        assert_eq!(mg_atem_double_name_split_idx_1310_ir(6), 0);
+        assert_eq!(FinishReason::ToolCalls.as_openai_str(), "tool_calls");
+
+        // 4. OpenAI JSON request parser extracts `tools` cleanly
+        let req_json = r#"{"model":"muse-glimmer-1.5-30b-nvfp4","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"run","description":"Run cmd","parameters":{"type":"object","properties":{"cmd":{"type":"string"}}}}}],"tool_choice":"auto"}"#;
+        let parsed = leansonic_core::serving::parse_openai_generation_request(
+            req_json,
+            "muse-glimmer-1.5-30b-nvfp4",
+        )
+        .expect("parse tools request");
+        assert_eq!(parsed.tools.len(), 1);
+        assert_eq!(parsed.tools[0].name, "run");
+        assert_eq!(parsed.tools[0].description, "Run cmd");
+        assert!(parsed.tools[0].parameters_json.contains("\"cmd\""));
     }
 }

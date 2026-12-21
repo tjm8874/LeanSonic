@@ -1722,3 +1722,10 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   CUDA VMM `trim_to_bytes`/`ensure_mapped_rw_bytes_uninit` (`cuda_ffi.rs`), AVX2+FMA cold-MoE
   acceleration (`cpu_moe.rs`), and 16 GB auto-recipe (`nemochonk_gpu/`) were authored completely
   from scratch; zero external code was copied.
+- **TensorFold (`ashhart/TensorFold`, Apache-2.0 License — Issue `#11035` / PR `#11109`, LeanSonic `#1310`):**
+  Clean-room conceptual inspiration for `Muse-Glimmer-1.5` ATEM (`<atem:function_calls>` /
+  `<atem:invoke>`) tool-call extraction, doubled recipient-name (`x.x`) unwrapping, markdown
+  code-fence non-extraction guard, and OpenAI `tools` / `finish_reason: "tool_calls"` channel
+  separation. LeanSonic's Lean 4 SSOT proofs (`MuseGlimmerSsot1236.lean`) and streaming Rust
+  decoder (`serve_muse_glimmer.rs`, `serving/mod.rs`) were authored completely from scratch; zero
+  external code was copied.
