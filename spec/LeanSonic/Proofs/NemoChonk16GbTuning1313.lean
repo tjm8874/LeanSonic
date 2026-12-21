@@ -74,6 +74,15 @@ def ncMtpKvRows1304 : Nat := 512
 /-- Blackwell `cuBLASLt` NVFP4 scale swizzle row tile height (`128` rows). -/
 def ncNvfp4ScaleSwizzleRowTile1304 : Nat := 128
 
+/-- `#1319`: Unique GPU expert table stride (`B_max=4 * topK=10 = 40` u32 entries per plane). -/
+def ncDualSplitUniqPackStride1319 : Nat := 40
+
+/-- `#1319`: Element byte size (`4 B`) for packed `(u_ids, u_mask, u_slots)` tables. -/
+def ncDualSplitElemBytes1319 : Nat := 4
+
+/-- `#1319`: Total packed 3-plane dedup table bytes (`40 * 3 * 4 = 480 B`, zero extra buffers). -/
+def ncDualSplitPackBytes1319 : Nat := 480
+
 -- ============================================================================
 -- 2. Pure Mathematical Specifications
 -- ============================================================================
@@ -130,6 +139,17 @@ def ncCpuMoeDefaultThreadsSpec (avail : Nat) (useAvx512 useAvx2 : Bool) : Nat :=
     preventing a Grow from immediately triggering Shrink on the next sample. -/
 def ncElasticGrowSafeSpec (freeBytes lowWm growDeltaBytes : Nat) : Bool :=
   decide (satAdd64 lowWm growDeltaBytes ≤ freeBytes)
+
+/-- Pure spec (`#1319`): true iff Dual-Bus mixed wave should execute `[0..H)` resident GPU
+    experts before waiting on `ev_w1_ready`/`ev_w2_ready` for `[H..H+D)` promoted experts. -/
+def ncDualSplitShouldSplitSpec
+    (hadBlockingDma lookaheadFired : Bool) (hCnt dCnt : Nat) : Bool :=
+  hadBlockingDma && lookaheadFired && decide (0 < hCnt) && decide (0 < dCnt)
+
+/-- Pure spec (`#1319`): byte offset `4 * H` into each of the 3 packed dedup planes (`u_ids`,
+    `u_mask`, `u_slots`) for the promoted sub-slice `[H..H+D)`. -/
+def ncDualSplitPromotedByteOffsetSpec (hCnt : Nat) : Nat :=
+  satMul64 hCnt ncDualSplitElemBytes1319
 
 -- ============================================================================
 -- 3. LowRustIR Codegen Functions (`generated_low_ir.rs`)
@@ -220,11 +240,36 @@ def irNcCpuMoeDefaultThreads1313Fn : FnDecl :=
       , ("use_avx2", .bool) ]
     body := .retU64 irNcCpuMoeDefaultThreads1313Expr }
 
+def irNcDualSplitShouldSplit1319Expr : BoolExpr :=
+  .and (.and (.var "had_blocking_dma") (.var "lookahead_fired"))
+       (.and (.lt (.lit 0) (.var "h_cnt")) (.lt (.lit 0) (.var "d_cnt")))
+
+def irNcDualSplitShouldSplit1319Fn : FnDecl :=
+  { name := "nc_dual_split_should_split_1319_ir"
+    doc := "SSOT #1319: true iff mixed Dual-Bus wave has both resident (H>0) and PCIe-promoted (D>0) GPU experts."
+    params :=
+      [ ("had_blocking_dma", .bool)
+      , ("lookahead_fired", .bool)
+      , ("h_cnt", .u64)
+      , ("d_cnt", .u64) ]
+    body := .retBool irNcDualSplitShouldSplit1319Expr }
+
+def irNcDualSplitPromotedByteOffset1319Expr : U64Expr :=
+  .satMul (.var "h_cnt") (.lit ncDualSplitElemBytes1319)
+
+def irNcDualSplitPromotedByteOffset1319Fn : FnDecl :=
+  { name := "nc_dual_split_promoted_byte_offset_1319_ir"
+    doc := "SSOT #1319: byte offset (4 * H) into each 40-element plane of d_uniq_pack for promoted experts."
+    params := [("h_cnt", .u64)]
+    body := .retU64 irNcDualSplitPromotedByteOffset1319Expr }
+
 def nemoChonk16GbTuning1313Fns : List FnDecl :=
   [ irNcDualBusPcieCount1313Fn
   , irNcElasticVmmGrowDeltaBytes1308Fn
   , irNcElasticGrowSafe1308Fn
-  , irNcCpuMoeDefaultThreads1313Fn ]
+  , irNcCpuMoeDefaultThreads1313Fn
+  , irNcDualSplitShouldSplit1319Fn
+  , irNcDualSplitPromotedByteOffset1319Fn ]
 
 -- ============================================================================
 -- 4. Formal Soundness Theorems
@@ -401,5 +446,87 @@ theorem ir_nc_elastic_grow_safe_matches_spec_1308 (env : Env) :
         (env.u64Val "low_wm")
         (env.u64Val "grow_delta_bytes") := by
   rfl
+
+-- ============================================================================
+-- 6. `#1319` Resident-First Dual-Bus Partition Proofs (Disjointness, Union & Bounds)
+-- ============================================================================
+
+/-- `#1319` Exact partition invariant: stably partitioning any unique GPU expert list `xs` by
+    `isPromoted` into `hot = filter (!isPromoted)` and `fresh = filter isPromoted` satisfies:
+      1. Exact cardinality: `hot.length + fresh.length = xs.length` (`H + D = U`),
+      2. Strict exclusivity: every entry in `hot` is non-promoted (`false`) and every entry in
+         `fresh` is promoted (`true`), preventing any double-write or missed wait,
+      3. Complete coverage: `x ∈ hot ∨ x ∈ fresh ↔ x ∈ xs`. -/
+theorem nc_dual_split_partition_disjoint_and_exact_1319
+    {α : Type} (xs : List α) (isPromoted : α → Bool) :
+    let hot := xs.filter (fun x => !isPromoted x)
+    let fresh := xs.filter isPromoted
+    hot.length + fresh.length = xs.length ∧
+    (∀ x ∈ hot, isPromoted x = false) ∧
+    (∀ x ∈ fresh, isPromoted x = true) ∧
+    (∀ x, (x ∈ hot ∨ x ∈ fresh) ↔ x ∈ xs) := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · induction xs with
+    | nil => rfl
+    | cons a tl ih =>
+      cases h : isPromoted a <;> simp [List.filter, h] <;> omega
+  · intro x hx
+    have hmem := List.mem_filter.mp hx
+    simpa [Bool.not_eq_true'] using hmem.2
+  · intro x hx
+    exact (List.mem_filter.mp hx).2
+  · intro x
+    constructor
+    · intro h
+      rcases h with h1 | h2
+      · exact (List.mem_filter.mp h1).1
+      · exact (List.mem_filter.mp h2).1
+    · intro hx
+      cases h : isPromoted x
+      · exact Or.inl (List.mem_filter.mpr ⟨hx, by simp [h]⟩)
+      · exact Or.inr (List.mem_filter.mpr ⟨hx, h⟩)
+
+/-- `#1319` Zero-extra-buffer 3-plane byte bounds: for any valid split `hCnt + dCnt ≤ 40`,
+    resident `[0, 4*H)` and promoted `[4*H, 4*(H+D))` fit inside each `160 B` plane and
+    the 3 planes (`u_ids`, `u_mask`, `u_slots`) fit disjointly inside `480 B` `d_uniq_pack`. -/
+theorem nc_dual_split_array_bounds_1319 (hCnt dCnt : Nat)
+    (hBound : hCnt + dCnt ≤ ncDualSplitUniqPackStride1319) :
+    let off := ncDualSplitPromotedByteOffsetSpec hCnt
+    off = hCnt * ncDualSplitElemBytes1319 ∧
+    off + dCnt * ncDualSplitElemBytes1319 ≤ ncDualSplitUniqPackStride1319 * ncDualSplitElemBytes1319 ∧
+    3 * (ncDualSplitUniqPackStride1319 * ncDualSplitElemBytes1319) = ncDualSplitPackBytes1319 := by
+  unfold ncDualSplitUniqPackStride1319 at hBound
+  unfold ncDualSplitPromotedByteOffsetSpec satMul64 ncDualSplitUniqPackStride1319
+    ncDualSplitElemBytes1319 ncDualSplitPackBytes1319 u64MaxNat
+  have hLe : hCnt * 4 ≤ 18446744073709551615 := by omega
+  have hMin : (18446744073709551615 : Nat).min (hCnt * 4) = hCnt * 4 := Nat.min_eq_right hLe
+  simp [hMin]
+  omega
+
+/-- `#1319` Non-interference on full-resident GPUs / all-hit / all-miss waves:
+    zero extra kernel launches whenever `hadBlockingDma = false`, `hCnt = 0`, or `dCnt = 0`. -/
+theorem nc_dual_split_non_interference_1319
+    (hadBlockingDma lookaheadFired : Bool) (hCnt dCnt : Nat)
+    (h : hadBlockingDma = false ∨ lookaheadFired = false ∨ hCnt = 0 ∨ dCnt = 0) :
+    ncDualSplitShouldSplitSpec hadBlockingDma lookaheadFired hCnt dCnt = false := by
+  rcases h with rfl | rfl | rfl | rfl <;> simp [ncDualSplitShouldSplitSpec]
+
+theorem ir_nc_dual_split_should_split_matches_spec_1319 (env : Env) :
+    evalBool env irNcDualSplitShouldSplit1319Expr =
+      ncDualSplitShouldSplitSpec
+        (env.boolVal "had_blocking_dma")
+        (env.boolVal "lookahead_fired")
+        (env.u64Val "h_cnt")
+        (env.u64Val "d_cnt") := by
+  have h0 : Nat.min u64MaxNat 0 = 0 := by decide
+  unfold irNcDualSplitShouldSplit1319Expr ncDualSplitShouldSplitSpec
+  simp only [evalBool, evalU64, h0, Bool.and_assoc]
+
+theorem ir_nc_dual_split_promoted_byte_offset_matches_spec_1319 (env : Env) :
+    evalU64 env irNcDualSplitPromotedByteOffset1319Expr =
+      ncDualSplitPromotedByteOffsetSpec (env.u64Val "h_cnt") := by
+  have h4 : Nat.min u64MaxNat ncDualSplitElemBytes1319 = ncDualSplitElemBytes1319 := by decide
+  unfold irNcDualSplitPromotedByteOffset1319Expr ncDualSplitPromotedByteOffsetSpec
+  simp only [evalU64, h4]
 
 end LeanSonic.Proofs.NemoChonk16GbTuning1313

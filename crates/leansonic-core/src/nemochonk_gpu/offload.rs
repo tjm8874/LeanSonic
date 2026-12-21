@@ -273,10 +273,57 @@ pub struct NcMoeResolvePlan {
     pub had_blocking_dma: bool,
     /// Exact number of unique GPU-resident experts (`0..=B*10`) packed in `rt.d_uniq_pack`.
     pub gpu_uniq_cnt: usize,
+    /// `#1319`: Number of already-resident GPU experts packed at `[0..gpu_resident_cnt)` in `d_uniq_pack`.
+    /// When `had_blocking_dma && gpu_resident_cnt > 0 && gpu_promoted_cnt > 0`, resident W1+W2 run
+    /// on `compute_stream` BEFORE waiting on `ev_w1_ready` / `ev_w2_ready` for `[H..H+D)`.
+    pub gpu_resident_cnt: usize,
+    /// `#1319`: Number of newly PCIe-promoted GPU experts packed at `[gpu_resident_cnt..gpu_uniq_cnt)`.
+    pub gpu_promoted_cnt: usize,
     /// Whether the CPU spin-pool is concurrently evaluating cold experts for this layer.
     pub has_cpu_work: bool,
     /// Zero-copy device pointer to `[B, 768]` F32 CPU accumulator (`0` if `!has_cpu_work`).
     pub cpu_accum_dev_ptr: CUdeviceptr,
+}
+
+/// `#1319`: Pure stable partition of packed GPU dedup table `(u_ids, u_mask, u_slots)` into
+/// `[0..h_cnt)` already-resident GPU experts followed by `[h_cnt..h_cnt + d_cnt)` newly PCIe-promoted
+/// experts (`h_cnt + d_cnt == u_cnt`). Uses zero extra GPU or pinned memory and preserves every
+/// `(slot, row_mask, packed_slots)` entry bit-for-bit.
+pub(crate) fn partition_dedup_table_resident_first(
+    u_ids: &mut [i32; NC_CPU_MOE_MAX_B * NC_TOP_K_SSOT],
+    u_mask: &mut [u32; NC_CPU_MOE_MAX_B * NC_TOP_K_SSOT],
+    u_slots: &mut [u32; NC_CPU_MOE_MAX_B * NC_TOP_K_SSOT],
+    u_cnt: usize,
+    promoted_slot: &[bool; NC_NUM_EXPERTS_SSOT],
+) -> (usize, usize) {
+    let mut p_ids = [-1i32; NC_CPU_MOE_MAX_B * NC_TOP_K_SSOT];
+    let mut p_mask = [0u32; NC_CPU_MOE_MAX_B * NC_TOP_K_SSOT];
+    let mut p_slots = [0u32; NC_CPU_MOE_MAX_B * NC_TOP_K_SSOT];
+    let mut h_cnt = 0usize;
+    for u in 0..u_cnt {
+        let sl = u_ids[u] as usize;
+        if !promoted_slot[sl] {
+            p_ids[h_cnt] = u_ids[u];
+            p_mask[h_cnt] = u_mask[u];
+            p_slots[h_cnt] = u_slots[u];
+            h_cnt += 1;
+        }
+    }
+    let mut d_cnt = 0usize;
+    for u in 0..u_cnt {
+        let sl = u_ids[u] as usize;
+        if promoted_slot[sl] {
+            let dst = h_cnt + d_cnt;
+            p_ids[dst] = u_ids[u];
+            p_mask[dst] = u_mask[u];
+            p_slots[dst] = u_slots[u];
+            d_cnt += 1;
+        }
+    }
+    u_ids[..u_cnt].copy_from_slice(&p_ids[..u_cnt]);
+    u_mask[..u_cnt].copy_from_slice(&p_mask[..u_cnt]);
+    u_slots[..u_cnt].copy_from_slice(&p_slots[..u_cnt]);
+    (h_cnt, d_cnt)
 }
 
 /// Number of per-layer ring slots for zero-copy `h_cpu_accum_ring` (28 main MoE + 1 MTP + headroom).
@@ -406,6 +453,9 @@ pub struct NcOffloadRuntime {
     /// `#1313` Simultaneous DDR5 + PCIe Dual-Bus split for cold waves on 16 GB consumer GPUs.
     pub dual_bus: bool,
     pub dual_bus_pcie_max: usize,
+    /// `#1319` Dual-Bus overlap mode: `0` = baseline (A), `1` = table-first H2D (B),
+    /// `2` = table-first + resident-first W1/W2 split (C).
+    pub dual_split_mode: u8,
     pub cpu_pool: Option<NcCpuMoePool>,
     /// Pinned host buffer receiving async D2H `top_ids` (`[max_b, 10]` i32).
     pub h_top_ids: PinnedHostBuf,
@@ -503,6 +553,11 @@ impl NcOffloadRuntime {
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(NC_DUAL_BUS_PCIE_MAX_SPLIT_1313_SSOT)
             .clamp(0, 16);
+        let dual_split_mode = std::env::var("LEANSONIC_NC_DUAL_SPLIT")
+            .ok()
+            .and_then(|s| s.parse::<u8>().ok())
+            .unwrap_or(2)
+            .min(2);
         let cpu_pool = if cpu_cold_moe {
             Some(NcCpuMoePool::new(None))
         } else {
@@ -540,6 +595,7 @@ impl NcOffloadRuntime {
             bg_promote_max,
             dual_bus,
             dual_bus_pcie_max,
+            dual_split_mode,
             cpu_pool,
             h_top_ids,
             h_top_weights,
@@ -756,6 +812,7 @@ impl NcOffloadRuntime {
             // Dual-Bus PCIe promotion (`#1313`): pick top `k_pcie` misses by `(k_act DESC, cold_hits DESC)`
             // so heavy multi-token experts run on GPU Tensor Cores AND warm the VRAM cache 3x faster!
             self.to_dma.clear();
+            let mut promoted_slot = [false; NC_NUM_EXPERTS_SSOT];
             if k_pcie > 0 && miss_cnt > 0 {
                 for m in miss_list.iter_mut().take(miss_cnt) {
                     m.1 = miss_k_act[m.0];
@@ -792,6 +849,7 @@ impl NcOffloadRuntime {
                     }
                     if let Some(sl_idx) = best_sl {
                         pinned_slots[sl_idx] = true;
+                        promoted_slot[sl_idx] = true;
                         let old = layer.expert_in_slot[sl_idx];
                         if old >= 0 {
                             layer.slot_of_expert[old as usize] = -1;
@@ -962,8 +1020,73 @@ impl NcOffloadRuntime {
                 0
             };
 
-            // 2) Enqueue split W1 -> W2 async PCIe H2D transfers for `to_dma` (if any) on `h2d_stream`!
+            // `#1319`: Stable-partition `(u_ids, u_mask, u_slots)` into `[0..H)` resident hits
+            // followed by `[H..H+D)` newly promoted `to_dma` experts (0 extra GPU/pinned buffers).
+            let (gpu_resident_cnt, gpu_promoted_cnt) =
+                if self.dual_split_mode == 2 && pcie_promoted > 0 && u_cnt > pcie_promoted {
+                    partition_dedup_table_resident_first(
+                        &mut u_ids,
+                        &mut u_mask,
+                        &mut u_slots,
+                        u_cnt,
+                        &promoted_slot,
+                    )
+                } else {
+                    (0, u_cnt)
+                };
+
             let had_blocking_dma = pcie_promoted > 0;
+            let table_first = self.dual_split_mode >= 1;
+            let stride_u32 = NC_CPU_MOE_MAX_B * NC_TOP_K_SSOT; // 40
+
+            // Helper closure to upload small `h_slot_ids` + `h_uniq_pack` on `compute_stream`.
+            let upload_tables = || -> Result<(), String> {
+                let slot_bytes = n_ids * 4;
+                core::ptr::copy_nonoverlapping(
+                    self.remapped.as_ptr().cast::<u8>(),
+                    self.h_slot_ids.host_ptr,
+                    slot_bytes,
+                );
+                check_cu(
+                    (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                        self.d_slot_ids.ptr,
+                        self.h_slot_ids.host_ptr.cast(),
+                        slot_bytes,
+                        compute_stream,
+                    ),
+                    "HtoDAsync(nc_slot_ids_hybrid)",
+                )?;
+                let pack_ptr = self.h_uniq_pack.host_ptr.cast::<u32>();
+                core::ptr::copy_nonoverlapping(u_ids.as_ptr().cast::<u32>(), pack_ptr, stride_u32);
+                core::ptr::copy_nonoverlapping(
+                    u_mask.as_ptr(),
+                    pack_ptr.add(stride_u32),
+                    stride_u32,
+                );
+                core::ptr::copy_nonoverlapping(
+                    u_slots.as_ptr(),
+                    pack_ptr.add(2 * stride_u32),
+                    stride_u32,
+                );
+                check_cu(
+                    (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                        self.d_uniq_pack.ptr,
+                        self.h_uniq_pack.host_ptr.cast(),
+                        stride_u32 * 3 * 4,
+                        compute_stream,
+                    ),
+                    "HtoDAsync(nc_uniq_pack_hybrid)",
+                )?;
+                Ok(())
+            };
+
+            if table_first {
+                // Mode B/C (`#1319`): enqueue small metadata tables on `compute_stream` BEFORE
+                // large weight H2D on `h2d_stream` so resident kernels never queue behind 10 MB DMA!
+                upload_tables()?;
+            }
+
+            // 2) Enqueue split W1 -> W2 async PCIe H2D transfers for `to_dma` (if any) on `h2d_stream`!
             if had_blocking_dma {
                 let h2d = self.ctx.h2d_stream;
                 for &(eu, sl) in &self.to_dma {
@@ -1042,45 +1165,16 @@ impl NcOffloadRuntime {
                 )?;
             }
 
-            // 3) Upload `h_slot_ids` + `h_uniq_pack` on `compute_stream`.
-            let slot_bytes = n_ids * 4;
-            core::ptr::copy_nonoverlapping(
-                self.remapped.as_ptr().cast::<u8>(),
-                self.h_slot_ids.host_ptr,
-                slot_bytes,
-            );
-            check_cu(
-                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
-                    self.d_slot_ids.ptr,
-                    self.h_slot_ids.host_ptr.cast(),
-                    slot_bytes,
-                    compute_stream,
-                ),
-                "HtoDAsync(nc_slot_ids_hybrid)",
-            )?;
-
-            let pack_ptr = self.h_uniq_pack.host_ptr.cast::<u32>();
-            let stride_u32 = NC_CPU_MOE_MAX_B * NC_TOP_K_SSOT; // 40
-            core::ptr::copy_nonoverlapping(u_ids.as_ptr().cast::<u32>(), pack_ptr, stride_u32);
-            core::ptr::copy_nonoverlapping(u_mask.as_ptr(), pack_ptr.add(stride_u32), stride_u32);
-            core::ptr::copy_nonoverlapping(
-                u_slots.as_ptr(),
-                pack_ptr.add(2 * stride_u32),
-                stride_u32,
-            );
-            check_cu(
-                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
-                    self.d_uniq_pack.ptr,
-                    self.h_uniq_pack.host_ptr.cast(),
-                    stride_u32 * 3 * 4,
-                    compute_stream,
-                ),
-                "HtoDAsync(nc_uniq_pack_hybrid)",
-            )?;
+            if !table_first {
+                // Mode A (baseline): upload `h_slot_ids` + `h_uniq_pack` after `to_dma`.
+                upload_tables()?;
+            }
 
             return Ok(NcMoeResolvePlan {
                 had_blocking_dma,
                 gpu_uniq_cnt: u_cnt,
+                gpu_resident_cnt,
+                gpu_promoted_cnt,
                 has_cpu_work,
                 cpu_accum_dev_ptr,
             });
@@ -1143,6 +1237,8 @@ impl NcOffloadRuntime {
         Ok(NcMoeResolvePlan {
             had_blocking_dma: had_dma,
             gpu_uniq_cnt,
+            gpu_resident_cnt: 0,
+            gpu_promoted_cnt: gpu_uniq_cnt,
             has_cpu_work: false,
             cpu_accum_dev_ptr: 0,
         })
@@ -2095,5 +2191,148 @@ mod tests {
         assert_eq!(nc_dual_bus_pcie_count_1313_ir(true, 9, 16, 3), 3);
         assert_eq!(nc_dual_bus_pcie_count_1313_ir(true, 18, 16, 3), 3);
         assert_eq!(nc_dual_bus_pcie_count_1313_ir(true, 25, 16, 3), 9);
+    }
+
+    #[test]
+    fn dual_split_resident_first_partition_exact_1319() {
+        use crate::generated_low_ir::{
+            nc_dual_split_promoted_byte_offset_1319_ir, nc_dual_split_should_split_1319_ir,
+        };
+        // Exhaustive synthetic verification across B=1..4, D=0/1/3/>3, and multi-row shared experts.
+        let mut seed = 1319u32;
+        let mut next_u32 = || -> u32 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed >> 8
+        };
+        let mut mixed_cases = 0usize;
+        let mut overflow_d_gt_3 = 0usize;
+        let mut shared_multi_row = 0usize;
+        for b in 1..=NC_CPU_MOE_MAX_B {
+            for t in 0..500usize {
+                let pool_n = [10usize, 16, 32, 128][t % 4];
+                let hit_pct = [0u32, 25, 65, 95, 100][(t / 4) % 5];
+                let mut rows = Vec::with_capacity(b * NC_TOP_K_SSOT);
+                for _ in 0..b {
+                    let mut chosen = Vec::with_capacity(NC_TOP_K_SSOT);
+                    while chosen.len() < NC_TOP_K_SSOT {
+                        let e = (next_u32() as usize) % pool_n;
+                        if !chosen.contains(&e) {
+                            chosen.push(e);
+                        }
+                    }
+                    rows.extend_from_slice(&chosen);
+                }
+                let mut is_gpu = [false; NC_NUM_EXPERTS_SSOT];
+                let mut is_prom = [false; NC_NUM_EXPERTS_SSOT];
+                let mut slot_of = [-1i32; NC_NUM_EXPERTS_SSOT];
+                let mut next_slot = 0usize;
+                let mut cold = Vec::new();
+                for &e in &rows {
+                    if slot_of[e] == -1 && !is_gpu[e] && !cold.contains(&e) {
+                        if (next_u32() % 100) < hit_pct {
+                            is_gpu[e] = true;
+                            slot_of[e] = next_slot as i32;
+                            next_slot += 1;
+                        } else {
+                            cold.push(e);
+                        }
+                    }
+                }
+                let k_pcie =
+                    nc_dual_bus_pcie_count_1313_ir(true, cold.len() as u64, 16, 3) as usize;
+                let mut promoted_slot = [false; NC_NUM_EXPERTS_SSOT];
+                for &e in cold.iter().take(k_pcie) {
+                    slot_of[e] = next_slot as i32;
+                    promoted_slot[next_slot] = true;
+                    is_prom[e] = true;
+                    next_slot += 1;
+                }
+                let mut u_ids = [-1i32; NC_CPU_MOE_MAX_B * NC_TOP_K_SSOT];
+                let mut u_mask = [0u32; NC_CPU_MOE_MAX_B * NC_TOP_K_SSOT];
+                let mut u_slots = [0u32; NC_CPU_MOE_MAX_B * NC_TOP_K_SSOT];
+                let mut u_cnt = 0usize;
+                let mut expect = vec![-1i32; rows.len()];
+                for (i, &e) in rows.iter().enumerate() {
+                    let sl = slot_of[e];
+                    expect[i] = sl;
+                    if sl >= 0 {
+                        let bi = i / NC_TOP_K_SSOT;
+                        let si = i - bi * NC_TOP_K_SSOT;
+                        let u = match u_ids[..u_cnt].iter().position(|&id| id == sl) {
+                            Some(idx) => idx,
+                            None => {
+                                let idx = u_cnt;
+                                u_cnt += 1;
+                                u_ids[idx] = sl;
+                                idx
+                            }
+                        };
+                        u_mask[u] |= 1u32 << bi;
+                        u_slots[u] |= (si as u32) << (bi * 8);
+                    }
+                }
+                let (h_cnt, d_cnt) = partition_dedup_table_resident_first(
+                    &mut u_ids,
+                    &mut u_mask,
+                    &mut u_slots,
+                    u_cnt,
+                    &promoted_slot,
+                );
+                assert_eq!(h_cnt + d_cnt, u_cnt);
+                assert_eq!(d_cnt, k_pcie);
+                // Strict exclusivity: [0..H) non-promoted, [H..H+D) promoted.
+                for &id in &u_ids[..h_cnt] {
+                    assert!(!promoted_slot[id as usize]);
+                }
+                for &id in &u_ids[h_cnt..u_cnt] {
+                    assert!(promoted_slot[id as usize]);
+                }
+                // Exact slot reconstruction & zero double-write across [0..H) + [H..H+D).
+                let mut got = vec![-1i32; rows.len()];
+                for u in 0..u_cnt {
+                    let sl = u_ids[u];
+                    let mask = u_mask[u];
+                    let pack = u_slots[u];
+                    for bi in 0..b {
+                        if (mask & (1u32 << bi)) != 0 {
+                            let si = ((pack >> (bi * 8)) & 0xff) as usize;
+                            let idx = bi * NC_TOP_K_SSOT + si;
+                            assert_eq!(got[idx], -1, "double write at idx={idx}");
+                            got[idx] = sl;
+                        }
+                    }
+                }
+                assert_eq!(got, expect);
+                assert_eq!(
+                    nc_dual_split_should_split_1319_ir(d_cnt > 0, true, h_cnt as u64, d_cnt as u64),
+                    h_cnt > 0 && d_cnt > 0
+                );
+                assert_eq!(
+                    nc_dual_split_promoted_byte_offset_1319_ir(h_cnt as u64),
+                    (h_cnt * 4) as u64
+                );
+                if h_cnt > 0 && d_cnt > 0 {
+                    mixed_cases += 1;
+                    if d_cnt > 3 {
+                        overflow_d_gt_3 += 1;
+                    }
+                    if u_mask[..u_cnt]
+                        .iter()
+                        .any(|&m| m != 0 && (m & (m - 1)) != 0)
+                    {
+                        shared_multi_row += 1;
+                    }
+                }
+                let _ = is_prom;
+            }
+        }
+        assert!(mixed_cases > 200);
+        assert!(overflow_d_gt_3 > 0);
+        assert!(shared_multi_row > 100);
+        // Full-resident / all-miss non-interference checks.
+        assert!(!nc_dual_split_should_split_1319_ir(false, true, 10, 0));
+        assert!(!nc_dual_split_should_split_1319_ir(true, false, 10, 3));
+        assert!(!nc_dual_split_should_split_1319_ir(true, true, 0, 3));
+        assert!(!nc_dual_split_should_split_1319_ir(true, true, 10, 0));
     }
 }

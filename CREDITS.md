@@ -1742,3 +1742,10 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   (`spec/LeanSonic/Proofs/FfiBorrowContract.lean`), zero-cost host slice FFI guards & shadow
   provenance tracker (`crates/leansonic-core/src/ffi_borrow.rs`), and static FFI aliasing auditor
   (`tools/audit_ffi_aliasing.py`) were authored completely from scratch; zero external code was copied.
+- **Resident-First MoE Dual-Bus Overlap (`Strata` PR `#10461`, `Basalt` PR `#3287` / Issue `#3498`, `vLLM` PR `#66374`, `SGLang` PR `#59290`, `Bevy` `arXiv:2611.04794`; LeanSonic `#1319`):**
+  Clean-room conceptual inspiration for separating VRAM-resident MoE expert execution from in-flight
+  PCIe-promoted expert waits on mixed offload waves while preserving full-resident zero-regression.
+  LeanSonic's Lean 4 partition/disjointness/offset proofs (`NemoChonk16GbTuning1313.lean`),
+  zero-extra-buffer `d_uniq_pack` stable partitioning (`nemochonk_gpu/offload.rs`), and split
+  W1/W2 launch scheduling (`nemochonk_gpu/{mod.rs, mtp.rs}`) were authored completely from scratch;
+  zero external code was copied.

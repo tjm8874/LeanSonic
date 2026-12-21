@@ -6889,6 +6889,22 @@ pub const fn nc_cpu_moe_default_threads_1313_ir(avail: u64, use_avx512: bool, us
     (if ((avail) <= (1u64)) { 1u64 } else { (if ((!(use_avx512)) && use_avx2) { (if ((8u64) <= (avail)) { ({ let _a = (avail).saturating_sub(4u64); let _b = 12u64; if _a <= _b { _a } else { _b } }) } else { (avail).saturating_sub(1u64) }) } else { ({ let _a = avail; let _b = ({ let _a = 1u64; let _b = ({ let _a = (match (avail).checked_div(2u64) { Some(v) => v, None => 0u64 }); let _b = 12u64; if _a <= _b { _a } else { _b } }); if _a >= _b { _a } else { _b } }); if _a <= _b { _a } else { _b } }) }) })
 }
 
+/// SSOT #1319: true iff mixed Dual-Bus wave has both resident (H>0) and PCIe-promoted (D>0) GPU experts.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_dual_split_should_split_1319_ir(had_blocking_dma: bool, lookahead_fired: bool, h_cnt: u64, d_cnt: u64) -> bool {
+    ((had_blocking_dma && lookahead_fired) && (((0u64) < (h_cnt)) && ((0u64) < (d_cnt))))
+}
+
+/// SSOT #1319: byte offset (4 * H) into each 40-element plane of d_uniq_pack for promoted experts.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_dual_split_promoted_byte_offset_1319_ir(h_cnt: u64) -> u64 {
+    (h_cnt).saturating_mul(4u64)
+}
+
 /// SSOT #1318: validates that an FFI host/device byte span is empty or non-null and non-wrapping in u64.
 #[inline]
 #[rustfmt::skip]

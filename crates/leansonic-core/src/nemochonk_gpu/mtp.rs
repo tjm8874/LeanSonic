@@ -13,6 +13,9 @@ use std::sync::Arc;
 
 use crate::cuda_ffi::{check_cu, CUdeviceptr, CudaContextHandle, DeviceBuf};
 use crate::generated_low_ir::nc_gdp_rollback_action_1270_ir;
+use crate::generated_low_ir::{
+    nc_dual_split_promoted_byte_offset_1319_ir, nc_dual_split_should_split_1319_ir,
+};
 use crate::generated_spec::{
     NC_GDP_REPLAY_FLOATS_PER_TOK_SSOT, NC_MTP_DEPTH_SSOT, NC_MTP_KV_ROWS_1304_SSOT,
     NC_MTP_KV_ROW_OFFSET_1304_SSOT, NC_MTP_VERIFY_MAX_B_SSOT, NC_PATTERN_VERIFY_MAX_B_OFFLOAD_SSOT,
@@ -766,6 +769,8 @@ impl NemoChonkGpuEngine {
             let mut mtp_plan = NcMoeResolvePlan {
                 had_blocking_dma: false,
                 gpu_uniq_cnt: NC_MOE_TOPK,
+                gpu_resident_cnt: 0,
+                gpu_promoted_cnt: NC_MOE_TOPK,
                 has_cpu_work: false,
                 cpu_accum_dev_ptr: 0,
             };
@@ -774,7 +779,13 @@ impl NemoChonkGpuEngine {
                     (&mut self.offload_rt, &mut mtp.experts)
                 {
                     mtp_plan = rt.resolve_hybrid_or_h2d(off, 1, 28, stream)?;
-                    if mtp_plan.had_blocking_dma {
+                    let split_resident_first = nc_dual_split_should_split_1319_ir(
+                        mtp_plan.had_blocking_dma,
+                        true,
+                        mtp_plan.gpu_resident_cnt as u64,
+                        mtp_plan.gpu_promoted_cnt as u64,
+                    );
+                    if mtp_plan.had_blocking_dma && !split_resident_first {
                         rt.wait_w1_on_compute(stream)?;
                     }
                     rt.d_slot_ids.ptr
@@ -814,7 +825,139 @@ impl NemoChonkGpuEngine {
 
             let (w1_d, w1_s, w1_s2, w2_d, w2_s, w2_s2) = mtp.experts.dev_ptrs();
             if mtp_offloaded {
-                if mtp_plan.gpu_uniq_cnt > 0 {
+                let split_resident_first = nc_dual_split_should_split_1319_ir(
+                    mtp_plan.had_blocking_dma,
+                    true,
+                    mtp_plan.gpu_resident_cnt as u64,
+                    mtp_plan.gpu_promoted_cnt as u64,
+                );
+                if split_resident_first {
+                    let rt = self.offload_rt.as_ref().unwrap();
+                    let (uid_ptr, umk_ptr, usl_ptr) = (
+                        rt.d_uniq_ids_ptr(),
+                        rt.d_uniq_mask_ptr(),
+                        rt.d_uniq_slots_ptr(),
+                    );
+                    let h_cnt = mtp_plan.gpu_resident_cnt;
+                    let d_cnt = mtp_plan.gpu_promoted_cnt;
+                    let off_b = nc_dual_split_promoted_byte_offset_1319_ir(h_cnt as u64);
+                    {
+                        let mut p_w1 = w1_d;
+                        let mut p_s1 = w1_s;
+                        let mut p_s2 = w1_s2;
+                        let mut p_gd = self.moe_gate_down.ptr;
+                        let mut p_uid = uid_ptr;
+                        let mut p_umk = umk_ptr;
+                        let mut p_usl = usl_ptr;
+                        let mut p_mid = self.moe_mid_f16.ptr;
+                        let mut args: [*mut c_void; 8] = [
+                            (&mut p_w1 as *mut CUdeviceptr).cast(),
+                            (&mut p_s1 as *mut CUdeviceptr).cast(),
+                            (&mut p_s2 as *mut CUdeviceptr).cast(),
+                            (&mut p_gd as *mut CUdeviceptr).cast(),
+                            (&mut p_uid as *mut CUdeviceptr).cast(),
+                            (&mut p_umk as *mut CUdeviceptr).cast(),
+                            (&mut p_usl as *mut CUdeviceptr).cast(),
+                            (&mut p_mid as *mut CUdeviceptr).cast(),
+                        ];
+                        self.launch_raw(
+                            self.fns.moe_nvfp4_w1_dedup_b,
+                            ((NC_MOE_HIDDEN as u32) / 8, h_cnt as u32, 1),
+                            (128, 1, 1),
+                            &mut args,
+                            stream,
+                        )?;
+                    }
+                    {
+                        let mut p_w2 = w2_d;
+                        let mut p_s1 = w2_s;
+                        let mut p_s2 = w2_s2;
+                        let mut p_mid = self.moe_mid_f16.ptr;
+                        let mut p_uid = uid_ptr;
+                        let mut p_umk = umk_ptr;
+                        let mut p_usl = usl_ptr;
+                        let mut p_ws = self.moe_top_weights.ptr;
+                        let mut p_part = self.moe_w2_part_f32.ptr;
+                        let mut args: [*mut c_void; 9] = [
+                            (&mut p_w2 as *mut CUdeviceptr).cast(),
+                            (&mut p_s1 as *mut CUdeviceptr).cast(),
+                            (&mut p_s2 as *mut CUdeviceptr).cast(),
+                            (&mut p_mid as *mut CUdeviceptr).cast(),
+                            (&mut p_uid as *mut CUdeviceptr).cast(),
+                            (&mut p_umk as *mut CUdeviceptr).cast(),
+                            (&mut p_usl as *mut CUdeviceptr).cast(),
+                            (&mut p_ws as *mut CUdeviceptr).cast(),
+                            (&mut p_part as *mut CUdeviceptr).cast(),
+                        ];
+                        self.launch_smem_raw(
+                            self.fns.moe_nvfp4_w2_dedup_b,
+                            ((NC_MOE_LATENT as u32) / 8, h_cnt as u32, 1),
+                            (256, 1, 1),
+                            8192,
+                            &mut args,
+                            stream,
+                        )?;
+                    }
+                    rt.wait_w1_on_compute(stream)?;
+                    {
+                        let mut p_w1 = w1_d;
+                        let mut p_s1 = w1_s;
+                        let mut p_s2 = w1_s2;
+                        let mut p_gd = self.moe_gate_down.ptr;
+                        let mut p_uid = uid_ptr + off_b;
+                        let mut p_umk = umk_ptr + off_b;
+                        let mut p_usl = usl_ptr + off_b;
+                        let mut p_mid = self.moe_mid_f16.ptr;
+                        let mut args: [*mut c_void; 8] = [
+                            (&mut p_w1 as *mut CUdeviceptr).cast(),
+                            (&mut p_s1 as *mut CUdeviceptr).cast(),
+                            (&mut p_s2 as *mut CUdeviceptr).cast(),
+                            (&mut p_gd as *mut CUdeviceptr).cast(),
+                            (&mut p_uid as *mut CUdeviceptr).cast(),
+                            (&mut p_umk as *mut CUdeviceptr).cast(),
+                            (&mut p_usl as *mut CUdeviceptr).cast(),
+                            (&mut p_mid as *mut CUdeviceptr).cast(),
+                        ];
+                        self.launch_raw(
+                            self.fns.moe_nvfp4_w1_dedup_b,
+                            ((NC_MOE_HIDDEN as u32) / 8, d_cnt as u32, 1),
+                            (128, 1, 1),
+                            &mut args,
+                            stream,
+                        )?;
+                    }
+                    rt.wait_w2_on_compute(stream)?;
+                    {
+                        let mut p_w2 = w2_d;
+                        let mut p_s1 = w2_s;
+                        let mut p_s2 = w2_s2;
+                        let mut p_mid = self.moe_mid_f16.ptr;
+                        let mut p_uid = uid_ptr + off_b;
+                        let mut p_umk = umk_ptr + off_b;
+                        let mut p_usl = usl_ptr + off_b;
+                        let mut p_ws = self.moe_top_weights.ptr;
+                        let mut p_part = self.moe_w2_part_f32.ptr;
+                        let mut args: [*mut c_void; 9] = [
+                            (&mut p_w2 as *mut CUdeviceptr).cast(),
+                            (&mut p_s1 as *mut CUdeviceptr).cast(),
+                            (&mut p_s2 as *mut CUdeviceptr).cast(),
+                            (&mut p_mid as *mut CUdeviceptr).cast(),
+                            (&mut p_uid as *mut CUdeviceptr).cast(),
+                            (&mut p_umk as *mut CUdeviceptr).cast(),
+                            (&mut p_usl as *mut CUdeviceptr).cast(),
+                            (&mut p_ws as *mut CUdeviceptr).cast(),
+                            (&mut p_part as *mut CUdeviceptr).cast(),
+                        ];
+                        self.launch_smem_raw(
+                            self.fns.moe_nvfp4_w2_dedup_b,
+                            ((NC_MOE_LATENT as u32) / 8, d_cnt as u32, 1),
+                            (256, 1, 1),
+                            8192,
+                            &mut args,
+                            stream,
+                        )?;
+                    }
+                } else if mtp_plan.gpu_uniq_cnt > 0 {
                     let rt = self.offload_rt.as_ref().unwrap();
                     let (uid_ptr, umk_ptr, usl_ptr) = (
                         rt.d_uniq_ids_ptr(),
