@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 #[cfg(target_os = "linux")]
-const THP_PAGE_BYTES: usize = 2 * 1024 * 1024;
+const THP_PAGE_BYTES: usize = crate::generated_spec::ENGRAM_THP_PAGE_BYTES_SSOT;
 
 /// Self-contained 2 MiB-aligned anonymous `MADV_HUGEPAGE` THP buffer (zero cross-model deps).
 struct ThpPleBuf {
@@ -66,7 +66,8 @@ impl ThpPleBuf {
                 ) -> core::ffi::c_int;
             }
             if data_len > 0 {
-                let aligned_len = data_len.div_ceil(THP_PAGE_BYTES) * THP_PAGE_BYTES;
+                let aligned_len =
+                    crate::generated_low_ir::ple_thp_align_up_1296_ir(data_len as u64) as usize;
                 let raw_len = aligned_len + THP_PAGE_BYTES;
                 let raw = unsafe {
                     mmap(
@@ -144,39 +145,43 @@ impl Drop for ThpPleBuf {
     }
 }
 
-/// Elements per 4-bit quantization block.
-pub const PLE_Q4_GROUP: usize = 32;
+/// Elements per 4-bit quantization block (Lean 4 SSOT `#1296`).
+pub const PLE_Q4_GROUP: usize = crate::generated_spec::PLE_Q4_GROUP_SSOT;
 /// Bytes per 32-element `Q4_0` / `IQ4_NL` block: `2 B` IEEE-754 f16 scale + `16 B` packed nibbles.
-pub const PLE_Q4_BLOCK_BYTES: usize = 18;
+pub const PLE_Q4_BLOCK_BYTES: usize = crate::generated_spec::PLE_Q4_BLOCK_BYTES_SSOT;
 /// Row dimension for `Qwen4-35B-A3B` PLE shards (`128` elements = `4` blocks).
-pub const PLE_ROW_DIM: usize = 128;
+pub const PLE_ROW_DIM: usize = crate::generated_spec::PLE_ROW_DIM_SSOT;
+/// Number of 32-element 4-bit blocks per row (`4`).
+pub const PLE_Q4_ROW_BLOCKS: usize = crate::generated_spec::PLE_Q4_ROW_BLOCKS_SSOT;
 /// Compressed bytes per `128`-element PLE row (`4 * 18 = 72 B`, `4.5 bpw`).
-pub const PLE_Q4_ROW_BYTES: usize = (PLE_ROW_DIM / PLE_Q4_GROUP) * PLE_Q4_BLOCK_BYTES;
+pub const PLE_Q4_ROW_BYTES: usize = crate::generated_spec::PLE_Q4_ROW_BYTES_SSOT;
 /// Streaming read chunk in rows per worker (`32,768` rows = `4 MiB` FP8 / `8 MiB` BF16).
-pub const PLE_STREAM_CHUNK_ROWS: usize = 32_768;
+pub const PLE_STREAM_CHUNK_ROWS: usize = crate::generated_spec::PLE_STREAM_CHUNK_ROWS_SSOT;
+/// Number of `IQ4_NL` codebook entries (`16`).
+pub const PLE_IQ4_NL_LUT_LEN: usize = crate::generated_spec::PLE_IQ4_NL_LUT_LEN_SSOT;
 
 /// 16-entry Gaussian-optimal non-linear quantization codebook (`IQ4_NL`, `[-127, 113]`).
-pub const IQ4_NL_LUT_I8: [i8; 16] = [
+pub const IQ4_NL_LUT_I8: [i8; PLE_IQ4_NL_LUT_LEN] = [
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
 ];
 
 /// Precomputed `f32` codebook for single-instruction table lookup dequantization.
-pub const IQ4_NL_LUT_F32: [f32; 16] = [
+pub const IQ4_NL_LUT_F32: [f32; PLE_IQ4_NL_LUT_LEN] = [
     -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0, 1.0, 13.0, 25.0, 38.0, 53.0, 69.0,
     89.0, 113.0,
 ];
 
 /// Precomputed 256-entry branchless quantizer LUT mapping `round(v) + 128 ∈ [0, 255]`
 /// directly to the nearest `IQ4_NL_LUT_I8` index in `0..16` (zero branches!).
-const IQ4_NL_QUANT_LUT: [u8; 256] = {
-    let mut lut = [0u8; 256];
+const IQ4_NL_QUANT_LUT: [u8; crate::generated_spec::PLE_IQ4_NL_QUANT_LUT_LEN_SSOT] = {
+    let mut lut = [0u8; crate::generated_spec::PLE_IQ4_NL_QUANT_LUT_LEN_SSOT];
     let mut idx = 0usize;
-    while idx < 256 {
-        let v = (idx as i32) - 128;
+    while idx < crate::generated_spec::PLE_IQ4_NL_QUANT_LUT_LEN_SSOT {
+        let v = (idx as i32) - (PLE_ROW_DIM as i32);
         let mut best_k = 0usize;
         let mut best_d = (v - (IQ4_NL_LUT_I8[0] as i32)).abs();
         let mut k = 1usize;
-        while k < 16 {
+        while k < PLE_IQ4_NL_LUT_LEN {
             let d = (v - (IQ4_NL_LUT_I8[k] as i32)).abs();
             if d < best_d {
                 best_d = d;
@@ -396,17 +401,27 @@ pub fn quantize_block_iq4_nl(src: &[f32; PLE_Q4_GROUP], dst: &mut [u8; PLE_Q4_BL
 /// Dequantizes one `128`-element row (`72 B`) in `Q4_0` format directly into `dst[..128]`.
 #[inline]
 pub fn dequant_row_q4_0(src: &[u8], dst: &mut [f32]) {
-    debug_assert!(src.len() >= PLE_Q4_ROW_BYTES && dst.len() >= PLE_ROW_DIM);
-    for b in 0..4 {
+    let expected_bytes =
+        crate::generated_low_ir::ple_q4_row_bytes_1296_ir(PLE_ROW_DIM as u64) as usize;
+    debug_assert!(src.len() >= expected_bytes && dst.len() >= PLE_ROW_DIM);
+    for b in 0..PLE_Q4_ROW_BLOCKS {
         let blk = &src[b * PLE_Q4_BLOCK_BYTES..(b + 1) * PLE_Q4_BLOCK_BYTES];
         let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
         let out = &mut dst[b * PLE_Q4_GROUP..(b + 1) * PLE_Q4_GROUP];
-        for k in 0..16 {
+        for k in 0..PLE_IQ4_NL_LUT_LEN {
             let byte = blk[2 + k];
-            let lo = (byte & 0x0F) as i32 - 8;
-            let hi = (byte >> 4) as i32 - 8;
+            let lo_nib = (byte & 0x0F) as u64;
+            let hi_nib = (byte >> 4) as u64;
+            debug_assert!(crate::generated_low_ir::ple_q4_nibble_index_valid_1296_ir(
+                lo_nib
+            ));
+            debug_assert!(crate::generated_low_ir::ple_q4_nibble_index_valid_1296_ir(
+                hi_nib
+            ));
+            let lo = lo_nib as i32 - 8;
+            let hi = hi_nib as i32 - 8;
             out[k] = (lo as f32) * d;
-            out[k + 16] = (hi as f32) * d;
+            out[k + PLE_IQ4_NL_LUT_LEN] = (hi as f32) * d;
         }
     }
 }
@@ -414,15 +429,25 @@ pub fn dequant_row_q4_0(src: &[u8], dst: &mut [f32]) {
 /// Dequantizes one `128`-element row (`72 B`) in `IQ4_NL` format directly into `dst[..128]`.
 #[inline]
 pub fn dequant_row_iq4_nl(src: &[u8], dst: &mut [f32]) {
-    debug_assert!(src.len() >= PLE_Q4_ROW_BYTES && dst.len() >= PLE_ROW_DIM);
-    for b in 0..4 {
+    let expected_bytes =
+        crate::generated_low_ir::ple_q4_row_bytes_1296_ir(PLE_ROW_DIM as u64) as usize;
+    debug_assert!(src.len() >= expected_bytes && dst.len() >= PLE_ROW_DIM);
+    for b in 0..PLE_Q4_ROW_BLOCKS {
         let blk = &src[b * PLE_Q4_BLOCK_BYTES..(b + 1) * PLE_Q4_BLOCK_BYTES];
         let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
         let out = &mut dst[b * PLE_Q4_GROUP..(b + 1) * PLE_Q4_GROUP];
-        for k in 0..16 {
+        for k in 0..PLE_IQ4_NL_LUT_LEN {
             let byte = blk[2 + k];
-            out[k] = IQ4_NL_LUT_F32[(byte & 0x0F) as usize] * d;
-            out[k + 16] = IQ4_NL_LUT_F32[(byte >> 4) as usize] * d;
+            let lo_nib = (byte & 0x0F) as u64;
+            let hi_nib = (byte >> 4) as u64;
+            debug_assert!(crate::generated_low_ir::ple_q4_nibble_index_valid_1296_ir(
+                lo_nib
+            ));
+            debug_assert!(crate::generated_low_ir::ple_q4_nibble_index_valid_1296_ir(
+                hi_nib
+            ));
+            out[k] = IQ4_NL_LUT_F32[lo_nib as usize] * d;
+            out[k + PLE_IQ4_NL_LUT_LEN] = IQ4_NL_LUT_F32[hi_nib as usize] * d;
         }
     }
 }
@@ -479,7 +504,8 @@ impl PleQuantTable {
         let mut thp_shards = 0usize;
 
         for (si, sp) in specs.iter().enumerate() {
-            let src_row_bytes = if sp.is_fp8 { 128 } else { 256 };
+            let src_row_bytes =
+                crate::generated_low_ir::engram_shard_expected_row_bytes_r2_ir(sp.is_fp8) as usize;
             if sp.byte_len % src_row_bytes != 0 {
                 return Err(format!(
                     "PLE shard {si} byte_len {} not divisible by row_bytes {src_row_bytes}",
@@ -487,8 +513,10 @@ impl PleQuantTable {
                 ));
             }
             let rows = sp.byte_len / src_row_bytes;
+            let row_qbytes =
+                crate::generated_low_ir::ple_q4_row_bytes_1296_ir(PLE_ROW_DIM as u64) as usize;
             let qbytes = rows
-                .checked_mul(PLE_Q4_ROW_BYTES)
+                .checked_mul(row_qbytes)
                 .ok_or("PLE 4-bit shard byte size overflow")?;
             let buf = ThpPleBuf::alloc_uninit(qbytes);
             if buf.is_thp_advised() {
@@ -499,7 +527,10 @@ impl PleQuantTable {
             shards.push(buf);
         }
 
-        let threads = num_threads.clamp(1, 16).min(specs.len().max(1));
+        let threads = crate::generated_low_ir::ple_stream_workers_1296_ir(
+            num_threads as u64,
+            specs.len() as u64,
+        ) as usize;
         let next_shard = AtomicUsize::new(0);
         let first_err: Mutex<Option<String>> = Mutex::new(None);
         let dst_ptrs: Vec<usize> = shards.iter().map(|b| b.as_mut_ptr() as usize).collect();
@@ -519,7 +550,10 @@ impl PleQuantTable {
                         }
                         let sp = &specs[si];
                         let rows = shard_rows[si];
-                        let src_row_bytes = if sp.is_fp8 { 128 } else { 256 };
+                        let src_row_bytes =
+                            crate::generated_low_ir::engram_shard_expected_row_bytes_r2_ir(
+                                sp.is_fp8,
+                            ) as usize;
                         let file = match File::open(&sp.path) {
                             Ok(f) => f,
                             Err(e) => {
@@ -533,7 +567,10 @@ impl PleQuantTable {
                         let dst_base = dst_ptrs[si] as *mut u8;
                         let mut r0 = 0usize;
                         while r0 < rows {
-                            let cnt = (rows - r0).min(PLE_STREAM_CHUNK_ROWS);
+                            let cnt = crate::generated_low_ir::ple_stream_chunk_rows_1296_ir(
+                                (rows - r0) as u64,
+                                PLE_STREAM_CHUNK_ROWS as u64,
+                            ) as usize;
                             let nbytes = cnt * src_row_bytes;
                             let off = sp.file_offset + (r0 * src_row_bytes) as u64;
                             if let Err(e) = file.read_exact_at(&mut raw_buf[..nbytes], off) {
@@ -748,5 +785,51 @@ mod tests {
             .fold(0.0f32, f32::max);
         assert!(max_err < 0.15, "unexpected IQ4_NL max_err={max_err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn red_green_1296_ple_quant_ssot_boundaries() {
+        use crate::generated_low_ir::*;
+        use crate::generated_spec::*;
+
+        assert_eq!(
+            ple_q4_row_bytes_1296_ir(PLE_ROW_DIM_SSOT as u64),
+            PLE_Q4_ROW_BYTES_SSOT as u64
+        );
+        assert_eq!(ple_q4_row_bytes_1296_ir(0), 0);
+        assert_eq!(ple_q4_row_bytes_1296_ir(31), 0);
+        assert_eq!(ple_q4_row_bytes_1296_ir(32), PLE_Q4_BLOCK_BYTES_SSOT as u64);
+
+        for nib in 0..16u64 {
+            assert!(ple_q4_nibble_index_valid_1296_ir(nib));
+        }
+        assert!(!ple_q4_nibble_index_valid_1296_ir(16));
+
+        let page = ENGRAM_THP_PAGE_BYTES_SSOT as u64;
+        assert_eq!(ple_thp_align_up_1296_ir(0), 0);
+        assert_eq!(ple_thp_align_up_1296_ir(1), page);
+        assert_eq!(ple_thp_align_up_1296_ir(page), page);
+        assert_eq!(ple_thp_align_up_1296_ir(page + 1), 2 * page);
+
+        assert_eq!(
+            ple_stream_chunk_rows_1296_ir(0, PLE_STREAM_CHUNK_ROWS_SSOT as u64),
+            0
+        );
+        assert_eq!(
+            ple_stream_chunk_rows_1296_ir(100, PLE_STREAM_CHUNK_ROWS_SSOT as u64),
+            100
+        );
+        assert_eq!(
+            ple_stream_chunk_rows_1296_ir(100_000, PLE_STREAM_CHUNK_ROWS_SSOT as u64),
+            PLE_STREAM_CHUNK_ROWS_SSOT as u64
+        );
+        assert_eq!(ple_stream_chunk_rows_1296_ir(5, 0), 1);
+
+        assert_eq!(ple_stream_workers_1296_ir(0, 0), 1);
+        assert_eq!(
+            ple_stream_workers_1296_ir(64, 32),
+            PLE_MAX_WORKERS_SSOT as u64
+        );
+        assert_eq!(ple_stream_workers_1296_ir(8, 3), 3);
     }
 }

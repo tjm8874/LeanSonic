@@ -79,4 +79,5 @@ import LeanSonic.Proofs.NemoChonkV381Ssot1285
 import LeanSonic.Proofs.MuseGlimmerV381PerfSsot
 import LeanSonic.Proofs.MuseGlimmer16GbRecipe
 import LeanSonic.Proofs.NemoChonkVerifyIdxShare1292
+import LeanSonic.Proofs.EngramPleSsot1296
 import LeanSonic.Export.PlanFfi

@@ -6657,6 +6657,118 @@ pub const fn nc_dsa_verify_idx_share_grid_x_1292_ir(pos0: u64, b: u64) -> u64 {
     (match (((pos0).saturating_add(b)).saturating_add(255u64)).checked_div(256u64) { Some(v) => v, None => 0u64 })
 }
 
+/// SSOT #1296: 4-bit PLE compressed row bytes `(dim / 32) * 18` (`ple_quant.rs`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ple_q4_row_bytes_1296_ir(dim: u64) -> u64 {
+    ((match (dim).checked_div(32u64) { Some(v) => v, None => 0u64 })).saturating_mul(18u64)
+}
+
+/// SSOT #1296: 4-bit nibble index bounds check `nib < 16` (`ple_quant.rs`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ple_q4_nibble_index_valid_1296_ir(nib: u64) -> bool {
+    ((nib) < (16u64))
+}
+
+/// SSOT #1296: overflow-safe 2 MiB THP page round-up (`ple_quant.rs`, `qwen38_engram.rs`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ple_thp_align_up_1296_ir(len: u64) -> u64 {
+    (if ((len) == (0u64)) { 0u64 } else { (({ let _d = 2097152u64; if _d == 0u64 { 0u64 } else { (len).div_ceil(_d) } })).saturating_mul(2097152u64) })
+}
+
+/// SSOT #1296: bounded streaming chunk rows `min(rem_rows, max(max_chunk_rows, 1))` (`ple_quant.rs`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ple_stream_chunk_rows_1296_ir(rem_rows: u64, max_chunk_rows: u64) -> u64 {
+    ({ let _a = rem_rows; let _b = ({ let _a = max_chunk_rows; let _b = 1u64; if _a >= _b { _a } else { _b } }); if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1296: bounded PLE streaming worker count `min(clamp(req, 1, 16), max(shards, 1))`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ple_stream_workers_1296_ir(requested: u64, num_shards: u64) -> u64 {
+    ({ let _a = ({ let _a = ({ let _a = requested; let _b = 1u64; if _a >= _b { _a } else { _b } }); let _b = 16u64; if _a <= _b { _a } else { _b } }); let _b = ({ let _a = num_shards; let _b = 1u64; if _a >= _b { _a } else { _b } }); if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1296: fail-closed Q38TILE4 header dimension & exact byte-length validation (`qwen38_engram_tile.rs`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn engram_tile_header_valid_1296_ir(rows: u64, expected: u64, scales: u64, biases: u64, data_len: u64) -> bool {
+    ({ let scale_end: u64 = (16u64).saturating_add((2u64).saturating_mul(scales)); ({ let bias_end: u64 = (scale_end).saturating_add((2u64).saturating_mul(biases)); ({ let tile_bytes: u64 = ((match (rows).checked_div(4u64) { Some(v) => v, None => 0u64 })).saturating_mul(370u64); ({ let total_len: u64 = (bias_end).saturating_add(tile_bytes); (((rows) == (expected)) && (((0u64) < (rows)) && ((((match (rows).checked_rem(4u64) { Some(v) => v, None => 0u64 })) == (0u64)) && (((1u64) <= (scales)) && (((scales) <= (1024u64)) && (((1u64) <= (biases)) && (((biases) <= (1024u64)) && ((total_len) == (data_len))))))))) }) }) }) })
+}
+
+/// SSOT #1296: Q38TILE4 tile index `row / 4` (`qwen38_engram_tile.rs`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn engram_tile_index_of_row_1296_ir(row: u64) -> u64 {
+    (match (row).checked_div(4u64) { Some(v) => v, None => 0u64 })
+}
+
+/// SSOT #1296: Q38TILE4 intra-tile slot `row % 4` (`qwen38_engram_tile.rs`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn engram_tile_slot_of_row_1296_ir(row: u64) -> u64 {
+    (match (row).checked_rem(4u64) { Some(v) => v, None => 0u64 })
+}
+
+/// SSOT #1296: Q38TILE4 10-bit dictionary index bit offset `(slot * 5 + idx) * 10`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn engram_tile_param_bit_offset_1296_ir(slot: u64, idx: u64) -> u64 {
+    (((slot).saturating_mul(5u64)).saturating_add(idx)).saturating_mul(10u64)
+}
+
+/// SSOT #1296: tiered Engram placement auto-selector (`2=Pinned, 1=Vram, 0=Mapped`, `qwen38_engram.rs`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn engram_policy_select_auto_1296_ir(mem_avail: u64, headroom: u64, engram_bytes: u64, free_vram: u64, vram_reserve: u64) -> u64 {
+    ({ let usable_ram: u64 = (mem_avail).saturating_sub(headroom); (if ((engram_bytes) <= (usable_ram)) { 2u64 } else { ({ let usable_vram: u64 = (free_vram).saturating_sub(vram_reserve); (if ((engram_bytes) <= (usable_vram)) { 1u64 } else { 0u64 }) }) }) })
+}
+
+/// SSOT #1296: exclusive double-buffer host prefetch slot `(gpu_slot + 1) % 2` (`qwen38_engram.rs`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn engram_double_buf_next_slot_1296_ir(gpu_slot: u64) -> u64 {
+    (match ((gpu_slot).saturating_add(1u64)).checked_rem(2u64) { Some(v) => v, None => 0u64 })
+}
+
+/// SSOT #1296: bounded Direct-I/O LRU cache eviction predicate `resident_rows >= max_rows`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn engram_cache_should_evict_1296_ir(resident_rows: u64, max_rows: u64) -> bool {
+    ((max_rows) <= (resident_rows))
+}
+
+/// SSOT #1296: 2-bit PLE packed row bytes `ceil(dim / 32) * 10` (`qwen38_engram.rs`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn engram_2bit_packed_row_bytes_1296_ir(dim: u64) -> u64 {
+    (({ let _d = 32u64; if _d == 0u64 { 0u64 } else { (dim).div_ceil(_d) } })).saturating_mul(10u64)
+}
+
+/// SSOT #1296: deterministic Engram SSD verify dispatch (`0=Sync, 1=WindowParallel, 2=IoUring`, `engram_ssd.rs`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn engram_ssd_dispatch_mode_1296_ir(req_iouring: bool, unique_misses: u64, threshold: u64, workers: u64, all_odirect: bool, uring_enabled: bool) -> u64 {
+    (if (((unique_misses) < (threshold)) || ((workers) <= (1u64))) { 0u64 } else { (if ((req_iouring && all_odirect) && uring_enabled) { 2u64 } else { 1u64 }) })
+}
+
 /// Caps speculative draft width k by rem_new - 1 and (when thinking with budget) rem_budget - 1 (#1210).
 #[inline]
 #[rustfmt::skip]
