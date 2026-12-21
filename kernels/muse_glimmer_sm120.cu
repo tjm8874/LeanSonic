@@ -1403,17 +1403,31 @@ extern "C" __global__ void __launch_bounds__(128, 2) mg_gqa16_flash_attn_prefill
     const int ld_c  = ld_c8 * 8;
     const int n_tiles = (t_end - t_start + 63) >> 6;
 
-    auto issue_kv_buf = [&](uint16_t (&sm)[64][128], const uint16_t* cache, int tile_idx) {
+    // Precompute shared K/V ring offsets once per tile (`#1311`: eliminates duplicate `t_abs % cache_cap` for V).
+    const uint32_t kv_h_off = static_cast<uint32_t>(kv_h * kMgHeadDim + ld_c);
+    uint32_t kv_off_cur[8];
+    uint32_t kv_ok_mask = 0u;
+    auto prepare_kv_tile = [&](int tile_idx) {
         const int t0 = t_start + tile_idx * 64;
+        uint32_t mask = 0u;
         #pragma unroll
         for (int step = 0; step < 8; ++step) {
             const int r = ld_r0 + step * 8;
             const bool ok = (t0 + r) < t_end;
             const int t_abs = ok ? (t0 + r) : 0;
             const int slot = is_sliding ? (t_abs % cache_cap) : t_abs;
-            const size_t kv_off = (static_cast<size_t>(slot) * kMgKvHeads + static_cast<size_t>(kv_h)) * kMgHeadDim + ld_c;
+            kv_off_cur[step] = static_cast<uint32_t>(slot) * (kMgKvHeads * kMgHeadDim) + kv_h_off;
+            if (ok) mask |= (1u << step);
+        }
+        kv_ok_mask = mask;
+    };
+    auto issue_kv_buf = [&](uint16_t (&sm)[64][128], const uint16_t* cache) {
+        #pragma unroll
+        for (int step = 0; step < 8; ++step) {
+            const int r = ld_r0 + step * 8;
+            const bool ok = ((kv_ok_mask >> step) & 1u) != 0u;
             const int sc8 = ld_c8 ^ (r & 7);
-            cp_async_cg_16b_zfill_fa(&sm[r][sc8 * 8], cache + kv_off, ok);
+            cp_async_cg_16b_zfill_fa(&sm[r][sc8 * 8], cache + kv_off_cur[step], ok);
         }
         asm volatile("cp.async.commit_group;\n" ::: "memory");
     };
@@ -1423,15 +1437,16 @@ extern "C" __global__ void __launch_bounds__(128, 2) mg_gqa16_flash_attn_prefill
     const int ldm_sub = lane >> 3; // 0..3
 
     if (n_tiles > 0) {
-        issue_kv_buf(sm_k, k_cache, 0);
+        prepare_kv_tile(0);
+        issue_kv_buf(sm_k, k_cache);
         asm volatile("cp.async.wait_group 0;\n" ::: "memory");
         __syncthreads();
     }
 
     #pragma unroll 1
     for (int ti = 0; ti < n_tiles; ++ti) {
-        // Overlap V[ti] load with QK[ti] compute + softmax!
-        issue_kv_buf(sm_v, v_cache, ti);
+        // Overlap V[ti] load with QK[ti] compute + softmax, reusing K[ti] ring offsets!
+        issue_kv_buf(sm_v, v_cache);
 
         const int t0 = t_start + ti * 64;
         const int u_cnt = (t_end - t0 < 64) ? (t_end - t0) : 64;
@@ -1567,7 +1582,8 @@ extern "C" __global__ void __launch_bounds__(128, 2) mg_gqa16_flash_attn_prefill
 
         // Overlap K[ti + 1] load with PV[ti] compute!
         if (ti + 1 < n_tiles) {
-            issue_kv_buf(sm_k, k_cache, ti + 1);
+            prepare_kv_tile(ti + 1);
+            issue_kv_buf(sm_k, k_cache);
         }
 
         if (tok_active) {
@@ -1730,17 +1746,31 @@ extern "C" __global__ void __launch_bounds__(256, 1) mg_gqa16_splitkv_part_tc(
     const int ld_c8 = tid & 15;
     const int ld_c  = ld_c8 * 8;
 
-    auto issue_kv_buf = [&](uint16_t (&sm)[64][128], const uint16_t* cache, int tile_idx) {
+    // Precompute shared K/V ring offsets once per tile (`#1311`: eliminates duplicate `t_abs % cache_cap` for V).
+    const uint32_t kv_h_off = static_cast<uint32_t>(kv_h * kMgHeadDim + ld_c);
+    uint32_t kv_off_cur[4];
+    uint32_t kv_ok_mask = 0u;
+    auto prepare_kv_tile = [&](int tile_idx) {
         const int t0 = t_start + tile_idx * 64;
+        uint32_t mask = 0u;
         #pragma unroll
         for (int step = 0; step < 4; ++step) {
             const int r = ld_r0 + step * 16;
             const bool ok = (t0 + r) < t_end;
             const int t_abs = ok ? (t0 + r) : 0;
             const int slot = is_sliding ? (t_abs % cache_cap) : t_abs;
-            const size_t kv_off = (static_cast<size_t>(slot) * kMgKvHeads + static_cast<size_t>(kv_h)) * kMgHeadDim + ld_c;
+            kv_off_cur[step] = static_cast<uint32_t>(slot) * (kMgKvHeads * kMgHeadDim) + kv_h_off;
+            if (ok) mask |= (1u << step);
+        }
+        kv_ok_mask = mask;
+    };
+    auto issue_kv_buf = [&](uint16_t (&sm)[64][128], const uint16_t* cache) {
+        #pragma unroll
+        for (int step = 0; step < 4; ++step) {
+            const int r = ld_r0 + step * 16;
+            const bool ok = ((kv_ok_mask >> step) & 1u) != 0u;
             const int sc8 = ld_c8 ^ (r & 7);
-            cp_async_cg_16b_zfill_fa(&sm[r][sc8 * 8], cache + kv_off, ok);
+            cp_async_cg_16b_zfill_fa(&sm[r][sc8 * 8], cache + kv_off_cur[step], ok);
         }
         asm volatile("cp.async.commit_group;\n" ::: "memory");
     };
@@ -1748,13 +1778,14 @@ extern "C" __global__ void __launch_bounds__(256, 1) mg_gqa16_splitkv_part_tc(
     const int ldm_r   = lane & 7;
     const int ldm_sub = lane >> 3;
 
-    issue_kv_buf(sm_k, k_cache, 0);
+    prepare_kv_tile(0);
+    issue_kv_buf(sm_k, k_cache);
     asm volatile("cp.async.wait_group 0;\n" ::: "memory");
     __syncthreads();
 
     #pragma unroll 1
     for (int ti = 0; ti < n_tiles; ++ti) {
-        issue_kv_buf(sm_v, v_cache, ti);
+        issue_kv_buf(sm_v, v_cache);
 
         const int t0 = t_start + ti * 64;
         const int u_cnt = (t_end - t0 < 64) ? (t_end - t0) : 64;
@@ -1886,7 +1917,8 @@ extern "C" __global__ void __launch_bounds__(256, 1) mg_gqa16_splitkv_part_tc(
         __syncthreads();
 
         if (ti + 1 < n_tiles) {
-            issue_kv_buf(sm_k, k_cache, ti + 1);
+            prepare_kv_tile(ti + 1);
+            issue_kv_buf(sm_k, k_cache);
         }
 
         if (tok_active) {

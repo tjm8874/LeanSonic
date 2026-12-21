@@ -5521,6 +5521,30 @@ pub const fn mg_atem_should_extract_1310_ir(tools_active: bool, inside_fence: bo
     (tools_active && ((!(inside_fence)) && ((match_mode) != (0u64))))
 }
 
+/// SSOT #1311: wide greedy verify cap bounded by 16 (non-greedy/grammar) or 64 and SWA/BasinKV headroom.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_greedy_wide_verify_cap_1311_ir(is_greedy: bool, has_grammar_conflict: bool, rem_new: u64, rem_ctx: u64, rem_full_ctx: u64, max_wide_b: u64) -> u64 {
+    ({ let _a = (if (is_greedy && (!(has_grammar_conflict))) { ({ let _a = max_wide_b; let _b = 64u64; if _a <= _b { _a } else { _b } }) } else { 16u64 }); let _b = ({ let _a = rem_new; let _b = ({ let _a = rem_ctx; let _b = rem_full_ctx; if _a <= _b { _a } else { _b } }); if _a <= _b { _a } else { _b } }); if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1311: maps solo verify CUDA Graph bucket index 0..5 to width {2, 4, 8, 16, 32, 64}.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_wide_verify_bucket_width_1311_ir(bucket_idx: u64) -> u64 {
+    (if ((bucket_idx) == (0u64)) { 2u64 } else { (if ((bucket_idx) == (1u64)) { 4u64 } else { (if ((bucket_idx) == (2u64)) { 8u64 } else { (if ((bucket_idx) == (3u64)) { 16u64 } else { (if ((bucket_idx) == (4u64)) { 32u64 } else { 64u64 }) }) }) }) })
+}
+
+/// SSOT #1311: skips 5-layer DFlash-2 draft when greedy pattern series has length >= 15 (or >= 8 after full accept) and KV headroom.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_should_skip_next_df2_draft_1311_ir(used_pattern_series: bool, full_series_accepted: bool, next_series_len: u64, rem_ctx: u64, rem_full_ctx: u64) -> bool {
+    ((((15u64) <= (next_series_len)) && (((32u64) <= (rem_ctx)) && ((32u64) <= (rem_full_ctx)))) || (used_pattern_series && (full_series_accepted && (((8u64) <= (next_series_len)) && (((16u64) <= (rem_ctx)) && ((16u64) <= (rem_full_ctx)))))))
+}
+
 /// Adaptive multi-slot DFlash-2 block length (`16/8/4`), keeping `C * verify_k <= 64`.
 #[inline]
 #[rustfmt::skip]

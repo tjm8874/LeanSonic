@@ -23,6 +23,7 @@ use crate::generated_spec::{
     MG_DF2_DYN_DIM_SSOT, MG_DF2_HEADS_SSOT, MG_DF2_HEAD_DIM_SSOT, MG_DF2_KV_DIM_SSOT,
     MG_DF2_KV_HEADS_SSOT, MG_DF2_LAYERS_SSOT, MG_DF2_MASK_TOK_SSOT, MG_DF2_N_DRAFT_SSOT,
     MG_DF2_Q_DIM_SSOT, MG_DF2_RANK_SSOT, MG_DF2_SWA_RING_SSOT, MG_DF2_TARGET_LAYERS_SSOT,
+    MG_WIDE_VERIFY_MAX_B_1311_SSOT,
 };
 use crate::safetensors::ShardedSafeTensors;
 
@@ -390,9 +391,9 @@ impl MuseGlimmerDflash2Gpu {
         let verify_logits = DeviceBuf::alloc_zeroed(ctx, DF2_BLOCK * MG_VOCAB * 4)?;
         let top16_part_buf = DeviceBuf::alloc_zeroed(ctx, max_draft_rows * DF2_CHUNKS * 32 * 4)?;
         let cand_buf = DeviceBuf::alloc_zeroed(ctx, max_draft_rows * 32 * 4)?;
-        let draft_ids_buf = DeviceBuf::alloc_zeroed(ctx, DF2_BLOCK * 4)?;
+        let draft_ids_buf = DeviceBuf::alloc_zeroed(ctx, MG_WIDE_VERIFY_MAX_B_1311_SSOT * 4)?;
         let draft_probs_buf = DeviceBuf::alloc_zeroed(ctx, DF2_N_DRAFT * 4)?;
-        let target_ids_buf = DeviceBuf::alloc_zeroed(ctx, DF2_BLOCK * 4)?;
+        let target_ids_buf = DeviceBuf::alloc_zeroed(ctx, MG_WIDE_VERIFY_MAX_B_1311_SSOT * 4)?;
         let tap_gather_rows = mg_df2_tap_gather_rows_v370_ir(n_slots as u64) as usize;
         let tap_gather_f16 = DeviceBuf::alloc_zeroed(ctx, tap_gather_rows * DF2_LAYERS * MG_D * 2)?;
         let batch_anchors_buf = DeviceBuf::alloc_zeroed(ctx, DF2_BLOCK * 4)?;

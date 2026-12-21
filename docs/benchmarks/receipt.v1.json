@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "theorem_count": 8468,
+  "theorem_count": 8480,
   "module_count": 136,
   "emit_kernel_theorem_count": 57,
   "locked_theorem_count": 249,
@@ -532,6 +532,8 @@
     "MG_SOLO_ADAPTIVE_MIN_POS_SSOT",
     "MG_SOLO_VERIFY_BUCKETS_SSOT",
     "MG_BARE_HEADER_MAX_BYTES_SSOT",
+    "MG_WIDE_VERIFY_MAX_B_1311_SSOT",
+    "MG_WIDE_VERIFY_BUCKETS_1311_SSOT",
     "NC_DIM_SSOT",
     "NC_NUM_BLOCKS_SSOT",
     "NC_GDP_LAYERS_SSOT",

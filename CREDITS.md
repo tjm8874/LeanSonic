@@ -1729,3 +1729,10 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   separation. LeanSonic's Lean 4 SSOT proofs (`MuseGlimmerSsot1236.lean`) and streaming Rust
   decoder (`serve_muse_glimmer.rs`, `serving/mod.rs`) were authored completely from scratch; zero
   external code was copied.
+- **Basalt (`jesdga95/basalt`, MIT License — PR `#3855`, LeanSonic `#1311`):**
+  Clean-room conceptual inspiration for `Muse-Glimmer-1.5` greedy pattern extrapolation + wide
+  verification (`B = 32..64`), full-accept `DFlash-2` draft pass skipping, and shared K/V sliding-window
+  ring index computation in attention kernels. LeanSonic's Lean 4 SSOT proofs (`MuseGlimmerSsot1236.lean`),
+  `MuseGlimmerGpuEngine` wide verify graphs (`muse_glimmer_gpu/`), and `mg_gqa16_*` shared ring-offset
+  prefetch (`kernels/muse_glimmer_sm120.cu`) were authored completely from scratch; zero external code
+  was copied.
