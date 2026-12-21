@@ -295,6 +295,48 @@ pub fn extrapolate_pattern_tokens(
     None
 }
 
+/// Deterministic zero-weight verbatim suffix copy with periodic wrap-around (`#1311`).
+/// Finds the latest earlier occurrence of the current suffix with exact match length `>= min_match`
+/// inside `history` (scanning up to 2048 trailing tokens, `O(1)` heap overhead) and extrapolates up
+/// to `max_draft` tokens via `history[src_pos + (k % (len - src_pos))]`.
+pub fn extrapolate_verbatim_suffix_tokens(
+    history: &[u32],
+    min_match: usize,
+    max_draft: usize,
+) -> Option<Vec<u32>> {
+    let n = history.len();
+    if min_match < 4 || n <= min_match || max_draft == 0 {
+        return None;
+    }
+    let last0 = history[n - 1];
+    let last1 = history[n - 2];
+    let last2 = history[n - 3];
+    let last3 = history[n - 4];
+    let search_lo = n.saturating_sub(2048).max(min_match);
+    for end in (search_lo..n).rev() {
+        if history[end - 1] != last0
+            || history[end - 2] != last1
+            || history[end - 3] != last2
+            || history[end - 4] != last3
+        {
+            continue;
+        }
+        let mut m = 4usize;
+        while m < min_match && history[end - 1 - m] == history[n - 1 - m] {
+            m += 1;
+        }
+        if m >= min_match {
+            let avail = n - end;
+            let mut out = Vec::with_capacity(max_draft);
+            for k in 0..max_draft {
+                out.push(history[end + (k % avail)]);
+            }
+            return Some(out);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

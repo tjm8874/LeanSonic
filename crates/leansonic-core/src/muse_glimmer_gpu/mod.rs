@@ -29,17 +29,19 @@ use crate::generated_low_ir::{
     mg_df2_splitkv_align4_1272_ir, mg_df2_splitkv_base_splits_1272_ir,
     mg_df2_splitkv_block_tiles_1272_ir, mg_df2_splitkv_prune_eligible_1272_ir,
     mg_df2_splitkv_used_splits_1272_ir, mg_df2_use_kv5l_gemv_1256_ir,
-    mg_df2_verify_y_blocks_v370_ir, mg_full_attn_index_1236_ir, mg_is_batched_mode_1236_ir,
-    mg_is_df2_target_layer_1236_ir, mg_is_full_attn_1236_ir, mg_is_single_row_1236_ir,
-    mg_is_w4a4_batch128_1236_ir, mg_is_w4a4_batch16_1236_ir, mg_is_w4a4_batch32_1236_ir,
-    mg_is_w4a4_batch4_1236_ir, mg_is_w4a4_batch64_1236_ir, mg_lt_pad16_v370_ir,
-    mg_non_empty_1236_ir, mg_offload_stage_slot_1293_ir, mg_pos_fits_ctx_1236_ir,
-    mg_prefill_stop_after_last_kv_1262_ir, mg_sliding_attn_index_1236_ir,
+    mg_df2_verify_y_blocks_v370_ir, mg_full_attn_index_1236_ir, mg_greedy_wide_verify_cap_1311_ir,
+    mg_is_batched_mode_1236_ir, mg_is_df2_target_layer_1236_ir, mg_is_full_attn_1236_ir,
+    mg_is_single_row_1236_ir, mg_is_w4a4_batch128_1236_ir, mg_is_w4a4_batch16_1236_ir,
+    mg_is_w4a4_batch32_1236_ir, mg_is_w4a4_batch4_1236_ir, mg_is_w4a4_batch64_1236_ir,
+    mg_lt_pad16_v370_ir, mg_non_empty_1236_ir, mg_offload_stage_slot_1293_ir,
+    mg_pos_fits_ctx_1236_ir, mg_prefill_stop_after_last_kv_1262_ir,
+    mg_should_skip_next_df2_draft_1311_ir, mg_sliding_attn_index_1236_ir,
     mg_slot_in_bounds_1236_ir, mg_solo_adaptive_select_bucket_1260_ir,
     mg_solo_verify_bucket_idx_1260_ir, mg_solo_verify_bucket_width_1260_ir,
     mg_splitkv_splits_1236_ir, mg_use_b16_splitk2_v370_ir, mg_use_basin_stage_1236_ir,
     mg_use_host_mapped_16gb_1293_ir, mg_use_lt_forward_v370_ir, mg_use_lt_lm_head_1260_ir,
     mg_use_lt_swiglu_v370_ir, mg_use_solo_splitkv_verify_1260_ir, mg_use_solo_w4a4_fused_1260_ir,
+    mg_wide_verify_bucket_width_1311_ir,
 };
 use crate::generated_spec::{
     MG_16GB_RESERVE_BYTES_SSOT, MG_16GB_TIER_THRESHOLD_BYTES_SSOT, MG_ARGMAX_TILES_SSOT,
@@ -51,7 +53,11 @@ use crate::generated_spec::{
     MG_MIN_SPLITKV_SPLITS_SSOT, MG_MLP_MID_LT_ROWS_SSOT, MG_NORM_BUF_ROWS_SSOT,
     MG_OFFLOAD_STAGING_SLOTS_SSOT, MG_Q_DIM_SSOT, MG_SOLO_ADAPTIVE_MIN_POS_SSOT,
     MG_SOLO_VERIFY_BUCKETS_SSOT, MG_SWA_LAYERS_SSOT, MG_SWA_RING_CAP_SSOT, MG_SWA_WINDOW_SSOT,
-    MG_VOCAB_SSOT, MG_X1_SCRATCH_ROWS_SSOT,
+    MG_VOCAB_SSOT, MG_WIDE_VERIFY_BUCKETS_1311_SSOT, MG_WIDE_VERIFY_MAX_B_1311_SSOT,
+    MG_X1_SCRATCH_ROWS_SSOT,
+};
+use crate::pattern_extrap::{
+    extrapolate_pattern_tokens, extrapolate_verbatim_suffix_tokens, pattern_extrap_env_enabled,
 };
 use crate::safetensors::ShardedSafeTensors;
 
@@ -1441,11 +1447,15 @@ pub struct MuseGlimmerGpuEngine {
     written_high_water: usize,
     use_graph: bool,
     decode_graph: Option<CapturedGraphExec>,
-    verify_graphs: [Option<CapturedGraphExec>; MG_SOLO_VERIFY_BUCKETS_SSOT],
+    verify_graphs: [Option<CapturedGraphExec>; MG_WIDE_VERIFY_BUCKETS_1311_SSOT],
     solo_adaptive: SoloAdaptiveVerifyController,
     batch_graphs: Vec<Option<CapturedGraphExec>>,
     batched_df2_splitkv_mode: BatchedDf2SplitKvMode,
     last_batched_df2_splits: (usize, usize),
+    /// Issue `#1311`: greedy pattern extrapolation + periodic verbatim suffix copy + wide verify (`B=32..64`) & full-accept DF2 skip.
+    pattern_extrap: bool,
+    recent_tokens: Vec<u32>,
+    last_pattern_skip_cycles: usize,
     df2: Option<MuseGlimmerDflash2Gpu>,
 }
 
@@ -1993,7 +2003,7 @@ impl MuseGlimmerGpuEngine {
                         .map(|sw| (lw.mlp_down.weight.ptr, sw))
                 })
                 .collect();
-            for n_tune in [48i32, 64] {
+            for n_tune in [32i32, 48, 64] {
                 if !qkvg_slices.is_empty() {
                     let _ = lt.warmup_and_tune(
                         stream,
@@ -2163,11 +2173,14 @@ impl MuseGlimmerGpuEngine {
             written_high_water: 0,
             use_graph,
             decode_graph: None,
-            verify_graphs: [None, None, None, None],
+            verify_graphs: [None, None, None, None, None, None],
             solo_adaptive: SoloAdaptiveVerifyController::new(sm_count),
             batch_graphs: Vec::new(),
             batched_df2_splitkv_mode: BatchedDf2SplitKvMode::PrunedAlign4,
             last_batched_df2_splits: (0, 0),
+            pattern_extrap: pattern_extrap_env_enabled(),
+            recent_tokens: Vec::with_capacity(2048),
+            last_pattern_skip_cycles: 0,
             df2: None,
         })
     }
@@ -2242,12 +2255,123 @@ impl MuseGlimmerGpuEngine {
         self.df2.is_some()
     }
 
+    /// Toggles `#1311` greedy pattern extrapolation + wide verify (`B=32..64`) & DF2 skip (for same-binary ABBA).
+    pub fn set_pattern_extrap(&mut self, enable: bool) {
+        self.pattern_extrap = enable;
+    }
+
+    /// Number of cycles in the last `decode_dflash2_n` / `decode_streaming_until` call that bypassed `DFlash-2` drafting (`#1311`).
+    pub fn last_pattern_skip_cycles(&self) -> usize {
+        self.last_pattern_skip_cycles
+    }
+
+    fn push_recent_tokens(&mut self, toks: &[u32]) {
+        const MAX_RECENT: usize = 2048;
+        if toks.len() >= MAX_RECENT {
+            self.recent_tokens.clear();
+            self.recent_tokens
+                .extend_from_slice(&toks[toks.len() - MAX_RECENT..]);
+        } else {
+            let total = self.recent_tokens.len() + toks.len();
+            if total > MAX_RECENT {
+                let drop_n = total - MAX_RECENT;
+                self.recent_tokens.drain(..drop_n);
+            }
+            self.recent_tokens.extend_from_slice(toks);
+        }
+    }
+
+    fn push_recent_token(&mut self, tok: u32) {
+        const MAX_RECENT: usize = 2048;
+        if self.recent_tokens.len() >= MAX_RECENT {
+            self.recent_tokens.drain(..512);
+        }
+        self.recent_tokens.push(tok);
+    }
+
+    /// Attempts zero-weight greedy pattern extrapolation (`Repeat` / `PeriodicCycle` / `ConstantStep` /
+    /// `PeriodicStep`, `#1311`) or high-confidence periodic verbatim suffix copy (`match_len >= 20`)
+    /// to bypass 5-layer `DFlash-2` drafting and run wide verify (`B=16/32/64`).
+    /// Returns `Some((bucket_idx, verify_k, draft_ids))` when Lean 4 `mg_should_skip_next_df2_draft_1311_ir`
+    /// approves the skip.
+    fn try_propose_pattern_wide(
+        &self,
+        anchor: u32,
+        rem_new: usize,
+        prev_used_pattern: bool,
+        prev_full_accept: bool,
+    ) -> Option<(usize, usize, [i32; MG_WIDE_VERIFY_MAX_B_1311_SSOT])> {
+        if !self.pattern_extrap {
+            return None;
+        }
+        let rem_ctx = self.max_ctx.saturating_sub(self.pos);
+        let rem_full_ctx = if self.basin_cfg.is_some() {
+            self.gpu_full_cap.saturating_sub(self.full_pos)
+        } else {
+            rem_ctx
+        };
+        let wide_cap = mg_greedy_wide_verify_cap_1311_ir(
+            true,
+            false,
+            rem_new as u64,
+            rem_ctx as u64,
+            rem_full_ctx as u64,
+            MG_WIDE_VERIFY_MAX_B_1311_SSOT as u64,
+        ) as usize;
+        if wide_cap < 16 {
+            return None;
+        }
+        let max_draft = wide_cap - 1;
+        let prop_tokens: Vec<u32> = if let Some(prop) = extrapolate_pattern_tokens(
+            &self.recent_tokens,
+            &[],
+            max_draft,
+            MG_VOCAB,
+            true,
+            false,
+            rem_ctx,
+        ) {
+            prop.tokens
+        } else if !prev_used_pattern || prev_full_accept {
+            // Require `match_len >= 20` so short 16-token JSON field templates with varying IDs
+            // stay on DFlash-2, while true periodic/verbatim blocks (period 20..=2048) extrapolate
+            // cleanly up to `max_draft = 63` (`B = 64` wide verify + DFlash-2 skip)!
+            extrapolate_verbatim_suffix_tokens(&self.recent_tokens, 20, max_draft)?
+        } else {
+            return None;
+        };
+        let n_prop = prop_tokens.len();
+        if !mg_should_skip_next_df2_draft_1311_ir(
+            prev_used_pattern,
+            prev_full_accept,
+            n_prop as u64,
+            rem_ctx as u64,
+            rem_full_ctx as u64,
+        ) {
+            return None;
+        }
+        let bucket_idx = if n_prop >= 32 && wide_cap >= 64 {
+            5
+        } else if n_prop >= 15 && wide_cap >= 32 {
+            4
+        } else {
+            3
+        };
+        let verify_k = mg_wide_verify_bucket_width_1311_ir(bucket_idx as u64) as usize;
+        let mut draft_ids = [anchor as i32; MG_WIDE_VERIFY_MAX_B_1311_SSOT];
+        let take = n_prop.min(verify_k - 1);
+        for i in 0..take {
+            draft_ids[i + 1] = prop_tokens[i] as i32;
+        }
+        Some((bucket_idx, verify_k, draft_ids))
+    }
+
     pub fn set_use_graph(&mut self, enable: bool) {
         let effective = enable && self.offload_stager.is_none();
         self.use_graph = effective;
         if !effective {
             self.decode_graph = None;
-            self.verify_graphs = [None, None, None, None];
+            self.verify_graphs = [None, None, None, None, None, None];
             self.batch_graphs.clear();
         }
     }
@@ -2258,6 +2382,8 @@ impl MuseGlimmerGpuEngine {
         self.pos = 0;
         self.full_pos = 0;
         self.written_high_water = 0;
+        self.recent_tokens.clear();
+        self.last_pattern_skip_cycles = 0;
         if let Some(p0) = self.slot_pos.first_mut() {
             *p0 = 0;
         }
@@ -2273,6 +2399,7 @@ impl MuseGlimmerGpuEngine {
             df2.reset();
         }
         self.solo_adaptive.reset_prompt_calibration();
+        self.recent_tokens.clear();
     }
 
     pub fn max_slots(&self) -> usize {
@@ -2323,6 +2450,8 @@ impl MuseGlimmerGpuEngine {
         if slot == 0 {
             self.pos = self.slot_pos[0];
             self.full_pos = self.slot_full_pos[0];
+            let keep = self.recent_tokens.len().saturating_sub(n_drop);
+            self.recent_tokens.truncate(keep);
         }
     }
 
@@ -2343,7 +2472,7 @@ impl MuseGlimmerGpuEngine {
             return Ok(());
         }
         self.decode_graph = None;
-        self.verify_graphs = [None, None, None, None];
+        self.verify_graphs = [None, None, None, None, None, None];
         self.batch_graphs.clear();
         let full_kv_bytes = n * self.gpu_full_cap * MG_KV_DIM * 2;
         let swa_kv_bytes = n * self.swa_ring_cap * MG_KV_DIM * 2;
@@ -2442,6 +2571,7 @@ impl MuseGlimmerGpuEngine {
             df2.set_ctx_len_slot0(prefix_len);
         }
         self.solo_adaptive.reset_prompt_calibration();
+        self.recent_tokens.clear();
     }
 
     #[inline]
@@ -5592,6 +5722,9 @@ impl MuseGlimmerGpuEngine {
         let _ = self.ctx.bind_current();
         self.deactivate_basin_stage_reuse();
         let res = self.prefill_slot_inner(slot, tokens);
+        if res.is_ok() && slot == 0 {
+            self.push_recent_tokens(tokens);
+        }
         if res.is_err() {
             self.deactivate_basin_stage_reuse();
             if self.use_host_mapped {
@@ -6444,6 +6577,7 @@ impl MuseGlimmerGpuEngine {
             self.pos += chunk;
             off += chunk;
         }
+        self.push_recent_tokens(tokens);
         let mut meta = [0i32; 2];
         let meta_bytes =
             unsafe { core::slice::from_raw_parts_mut(meta.as_mut_ptr().cast::<u8>(), 8) };
@@ -6521,14 +6655,14 @@ impl MuseGlimmerGpuEngine {
     }
 
     /// Runs or lazily captures the position-independent solo verify CUDA Graph for bucket
-    /// `bucket_idx ∈ 0..4` (`verify_k ∈ {2, 4, 8, 16}`, `#1260`). Returns `true` if a new graph
-    /// was captured on this call (so online timing excludes capture overhead).
+    /// `bucket_idx ∈ 0..6` (`verify_k ∈ {2, 4, 8, 16, 32, 64}`, `#1260` / `#1311`). Returns `true`
+    /// if a new graph was captured on this call (so online timing excludes capture overhead).
     fn run_or_capture_solo_verify(
         &mut self,
         stream: CUstream,
         bucket_idx: usize,
     ) -> Result<bool, String> {
-        let verify_k = mg_solo_verify_bucket_width_1260_ir(bucket_idx as u64) as usize;
+        let verify_k = mg_wide_verify_bucket_width_1311_ir(bucket_idx as u64) as usize;
         let mut captured = false;
         if self.use_graph && self.verify_graphs[bucket_idx].is_none() {
             let draft_ids_ptr = self.df2.as_ref().unwrap().draft_ids_buf.ptr;
@@ -6568,22 +6702,29 @@ impl MuseGlimmerGpuEngine {
                         )?;
                     }
                 }
-                let lm_row_scales = self.launch_nvfp4_gemv_unscaled(
-                    gstream,
-                    &self.lm_head,
-                    self.norm_buf.ptr,
-                    verify_logits_ptr,
-                    MG_VOCAB as i32,
-                    MG_D as i32,
-                    verify_k as u32,
-                )?;
-                self.launch_fused_scale_argmax(
-                    gstream,
-                    verify_logits_ptr,
-                    lm_row_scales,
-                    target_ids_ptr,
-                    verify_k as u32,
-                )?;
+                let mut off = 0usize;
+                while off < verify_k {
+                    let tile = (verify_k - off).min(DF2_BLOCK);
+                    let norm_ptr = self.norm_buf.ptr + (off * MG_D * 2) as u64;
+                    let tgt_ptr = target_ids_ptr + (off * 4) as u64;
+                    let lm_row_scales = self.launch_nvfp4_gemv_unscaled(
+                        gstream,
+                        &self.lm_head,
+                        norm_ptr,
+                        verify_logits_ptr,
+                        MG_VOCAB as i32,
+                        MG_D as i32,
+                        tile as u32,
+                    )?;
+                    self.launch_fused_scale_argmax(
+                        gstream,
+                        verify_logits_ptr,
+                        lm_row_scales,
+                        tgt_ptr,
+                        tile as u32,
+                    )?;
+                    off += tile;
+                }
                 Ok(())
             })?;
             self.verify_graphs[bucket_idx] = Some(graph);
@@ -6629,22 +6770,29 @@ impl MuseGlimmerGpuEngine {
                     )?;
                 }
             }
-            let lm_row_scales = self.launch_nvfp4_gemv_unscaled(
-                stream,
-                &self.lm_head,
-                self.norm_buf.ptr,
-                verify_logits_ptr,
-                MG_VOCAB as i32,
-                MG_D as i32,
-                verify_k as u32,
-            )?;
-            self.launch_fused_scale_argmax(
-                stream,
-                verify_logits_ptr,
-                lm_row_scales,
-                target_ids_ptr,
-                verify_k as u32,
-            )?;
+            let mut off = 0usize;
+            while off < verify_k {
+                let tile = (verify_k - off).min(DF2_BLOCK);
+                let norm_ptr = self.norm_buf.ptr + (off * MG_D * 2) as u64;
+                let tgt_ptr = target_ids_ptr + (off * 4) as u64;
+                let lm_row_scales = self.launch_nvfp4_gemv_unscaled(
+                    stream,
+                    &self.lm_head,
+                    norm_ptr,
+                    verify_logits_ptr,
+                    MG_VOCAB as i32,
+                    MG_D as i32,
+                    tile as u32,
+                )?;
+                self.launch_fused_scale_argmax(
+                    stream,
+                    verify_logits_ptr,
+                    lm_row_scales,
+                    tgt_ptr,
+                    tile as u32,
+                )?;
+                off += tile;
+            }
         }
         Ok(captured)
     }
@@ -6671,56 +6819,87 @@ impl MuseGlimmerGpuEngine {
         }
         let mut out = Vec::with_capacity(n_gen);
         out.push(first_tok);
+        self.push_recent_token(first_tok);
         let mut anchor = first_tok;
         let mut total_accepted = 0usize;
         let mut cycles = 0usize;
+        let mut prev_used_pattern = false;
+        let mut prev_full_accept = false;
+        self.last_pattern_skip_cycles = 0;
 
         while out.len() < n_gen {
             cycles += 1;
             let stream = self.ctx.compute_stream;
             let pos_before = self.pos;
-            let read_probs = self.solo_adaptive.should_read_probs(pos_before);
+            let rem_new = n_gen.saturating_sub(out.len()) + 1;
             let t_cycle = Instant::now();
-            // 1. Draft 15 tokens -> df2.draft_ids_buf = [anchor, d1..d15] + draft_probs_buf[0..15]
-            {
-                let df2 = self.df2.take().unwrap();
-                let res = df2.draft_block_fused(
-                    &self.ctx,
-                    stream,
-                    anchor,
-                    &self.embed_tokens,
-                    &self.lm_head,
-                    |s, w, x, y, m, k, bb| self.launch_nvfp4_gemv(s, w, x, y, m, k, bb),
-                    |s, wg, wu, x, mid, m, k, bb| {
-                        self.launch_nvfp4_swiglu(s, wg, wu, x, mid, m, k, bb)
-                    },
-                    |s, wq, wk, wv, x, q, k, v, bb| {
-                        self.launch_df2_qkv_b16(s, wq, wk, wv, x, q, k, v, bb)
-                    },
-                    |s, w, x, y, m, k, bb| self.launch_nvfp4_gemv_unscaled(s, w, x, y, m, k, bb),
-                );
-                self.df2 = Some(df2);
-                res?;
-            }
 
+            // 1. Issue #1311: Try zero-weight greedy pattern extrapolation + wide verify (`B=16/32/64`),
+            //    skipping 5-layer `DFlash-2` drafting completely when Lean 4 `mg_should_skip_next_df2_draft_1311_ir` approves!
+            let mut draft_ids = [0i32; MG_WIDE_VERIFY_MAX_B_1311_SSOT];
             let mut draft_probs = [0.0f32; DF2_BLOCK - 1];
-            if read_probs {
-                let pb = unsafe {
-                    core::slice::from_raw_parts_mut(
-                        draft_probs.as_mut_ptr().cast::<u8>(),
-                        (DF2_BLOCK - 1) * 4,
-                    )
+            let (bucket_idx, verify_k, used_pattern, read_probs) = if let Some((
+                b_idx,
+                vk,
+                pat_ids,
+            )) =
+                self.try_propose_pattern_wide(anchor, rem_new, prev_used_pattern, prev_full_accept)
+            {
+                draft_ids = pat_ids;
+                let copy_bytes = vk * 4;
+                let db = unsafe {
+                    core::slice::from_raw_parts(draft_ids.as_ptr().cast::<u8>(), copy_bytes)
                 };
                 self.df2
                     .as_ref()
                     .unwrap()
-                    .draft_probs_buf
-                    .copy_to_host_bytes(pb)?;
-            }
-            let bucket_idx = self.solo_adaptive.select_bucket(pos_before, &draft_probs);
-            let verify_k = mg_solo_verify_bucket_width_1260_ir(bucket_idx as u64) as usize;
+                    .draft_ids_buf
+                    .copy_from_host_bytes_fenced(db)?;
+                self.last_pattern_skip_cycles += 1;
+                (b_idx, vk, true, false)
+            } else {
+                let rp = self.solo_adaptive.should_read_probs(pos_before);
+                {
+                    let df2 = self.df2.take().unwrap();
+                    let res = df2.draft_block_fused(
+                        &self.ctx,
+                        stream,
+                        anchor,
+                        &self.embed_tokens,
+                        &self.lm_head,
+                        |s, w, x, y, m, k, bb| self.launch_nvfp4_gemv(s, w, x, y, m, k, bb),
+                        |s, wg, wu, x, mid, m, k, bb| {
+                            self.launch_nvfp4_swiglu(s, wg, wu, x, mid, m, k, bb)
+                        },
+                        |s, wq, wk, wv, x, q, k, v, bb| {
+                            self.launch_df2_qkv_b16(s, wq, wk, wv, x, q, k, v, bb)
+                        },
+                        |s, w, x, y, m, k, bb| {
+                            self.launch_nvfp4_gemv_unscaled(s, w, x, y, m, k, bb)
+                        },
+                    );
+                    self.df2 = Some(df2);
+                    res?;
+                }
+                if rp {
+                    let pb = unsafe {
+                        core::slice::from_raw_parts_mut(
+                            draft_probs.as_mut_ptr().cast::<u8>(),
+                            (DF2_BLOCK - 1) * 4,
+                        )
+                    };
+                    self.df2
+                        .as_ref()
+                        .unwrap()
+                        .draft_probs_buf
+                        .copy_to_host_bytes(pb)?;
+                }
+                let b_idx = self.solo_adaptive.select_bucket(pos_before, &draft_probs);
+                let vk = mg_solo_verify_bucket_width_1260_ir(b_idx as u64) as usize;
+                (b_idx, vk, false, rp)
+            };
 
-            // 2-5. Target B = verify_k ∈ {2,4,8,16} parallel verify + tap capture + final norm + LM Head + argmax
+            // 2-5. Target B = verify_k ∈ {2,4,8,16,32,64} parallel verify + tap capture + final norm + LM Head + argmax
             let pos_meta = [anchor as i32, self.pos as i32];
             let pos_bytes =
                 unsafe { core::slice::from_raw_parts(pos_meta.as_ptr().cast::<u8>(), 8) };
@@ -6728,12 +6907,12 @@ impl MuseGlimmerGpuEngine {
             if self.basin_cfg.is_some() {
                 if !mg_pos_fits_ctx_1236_ir(
                     self.full_pos as u64,
-                    DF2_BLOCK as u64,
+                    verify_k as u64,
                     self.gpu_full_cap as u64,
                 ) {
                     return Err(format!(
                         "decode_dflash2_n: BasinKV full_pos {} + {} exceeds gpu_full_cap {}",
-                        self.full_pos, DF2_BLOCK, self.gpu_full_cap
+                        self.full_pos, verify_k, self.gpu_full_cap
                     ));
                 }
                 let fpos_meta = [anchor as i32, self.full_pos as i32];
@@ -6749,21 +6928,25 @@ impl MuseGlimmerGpuEngine {
             let cycle_ms = t_cycle.elapsed().as_secs_f64() * 1000.0;
 
             // 6. Exact greedy acceptance check on host (`verify_k` rows)
-            let mut draft_ids = [0i32; DF2_BLOCK];
-            let mut target_ids = [0i32; DF2_BLOCK];
+            let mut target_ids = [0i32; MG_WIDE_VERIFY_MAX_B_1311_SSOT];
             {
                 let df2 = self.df2.as_ref().unwrap();
                 let copy_bytes = verify_k * 4;
-                let db = unsafe {
-                    core::slice::from_raw_parts_mut(draft_ids.as_mut_ptr().cast::<u8>(), copy_bytes)
-                };
+                if !used_pattern {
+                    let db = unsafe {
+                        core::slice::from_raw_parts_mut(
+                            draft_ids.as_mut_ptr().cast::<u8>(),
+                            copy_bytes,
+                        )
+                    };
+                    df2.draft_ids_buf.copy_to_host_bytes(db)?;
+                }
                 let tb = unsafe {
                     core::slice::from_raw_parts_mut(
                         target_ids.as_mut_ptr().cast::<u8>(),
                         copy_bytes,
                     )
                 };
-                df2.draft_ids_buf.copy_to_host_bytes(db)?;
                 df2.target_ids_buf.copy_to_host_bytes(tb)?;
             }
 
@@ -6785,16 +6968,21 @@ impl MuseGlimmerGpuEngine {
                     captured_graph,
                 );
             }
+            prev_used_pattern = used_pattern;
+            prev_full_accept = used_pattern && (accepted == verify_k - 1);
             let committed = accepted + 1; // draft_ids[0..=accepted] are now committed in target KV
             total_accepted += accepted;
 
             // Append accepted drafts + bonus/correction token
             for i in 0..accepted {
+                let tok = draft_ids[i + 1] as u32;
+                self.push_recent_token(tok);
                 if out.len() < n_gen {
-                    out.push(draft_ids[i + 1] as u32);
+                    out.push(tok);
                 }
             }
             let next_anchor = target_ids[accepted] as u32;
+            self.push_recent_token(next_anchor);
             if out.len() < n_gen {
                 out.push(next_anchor);
             }
@@ -6944,10 +7132,14 @@ impl MuseGlimmerGpuEngine {
             return Ok((emitted, false, 0, cycles));
         }
 
-        // DFlash-2 adaptive solo verify CUDA Graph streaming decode (`{2, 4, 8, 16}`, `#1260`)
+        // DFlash-2 adaptive + greedy pattern wide verify CUDA Graph streaming decode (`{2, 4, 8, 16, 32, 64}`, `#1260` / `#1311`)
+        self.push_recent_token(first_tok);
         let mut anchor = first_tok;
         let mut total_accepted = 0usize;
         let mut cycles = 0usize;
+        let mut prev_used_pattern = false;
+        let mut prev_full_accept = false;
+        self.last_pattern_skip_cycles = 0;
         while emitted < max_tokens && !cancel.load(Ordering::Relaxed) {
             if !mg_pos_fits_ctx_1236_ir(self.pos as u64, DF2_BLOCK as u64, self.max_ctx as u64)
                 || (self.basin_cfg.is_some()
@@ -6962,45 +7154,71 @@ impl MuseGlimmerGpuEngine {
             cycles += 1;
             let stream = self.ctx.compute_stream;
             let pos_before = self.pos;
-            let read_probs = self.solo_adaptive.should_read_probs(pos_before);
+            let rem_new = max_tokens.saturating_sub(emitted) + 1;
             let t_cycle = Instant::now();
-            {
-                let df2 = self.df2.take().unwrap();
-                let res = df2.draft_block_fused(
-                    &self.ctx,
-                    stream,
-                    anchor,
-                    &self.embed_tokens,
-                    &self.lm_head,
-                    |s, w, x, y, m, k, bb| self.launch_nvfp4_gemv(s, w, x, y, m, k, bb),
-                    |s, wg, wu, x, mid, m, k, bb| {
-                        self.launch_nvfp4_swiglu(s, wg, wu, x, mid, m, k, bb)
-                    },
-                    |s, wq, wk, wv, x, q, k, v, bb| {
-                        self.launch_df2_qkv_b16(s, wq, wk, wv, x, q, k, v, bb)
-                    },
-                    |s, w, x, y, m, k, bb| self.launch_nvfp4_gemv_unscaled(s, w, x, y, m, k, bb),
-                );
-                self.df2 = Some(df2);
-                res?;
-            }
 
+            let mut draft_ids = [0i32; MG_WIDE_VERIFY_MAX_B_1311_SSOT];
             let mut draft_probs = [0.0f32; DF2_BLOCK - 1];
-            if read_probs {
-                let pb = unsafe {
-                    core::slice::from_raw_parts_mut(
-                        draft_probs.as_mut_ptr().cast::<u8>(),
-                        (DF2_BLOCK - 1) * 4,
-                    )
+            let (bucket_idx, verify_k, used_pattern, read_probs) = if let Some((
+                b_idx,
+                vk,
+                pat_ids,
+            )) =
+                self.try_propose_pattern_wide(anchor, rem_new, prev_used_pattern, prev_full_accept)
+            {
+                draft_ids = pat_ids;
+                let copy_bytes = vk * 4;
+                let db = unsafe {
+                    core::slice::from_raw_parts(draft_ids.as_ptr().cast::<u8>(), copy_bytes)
                 };
                 self.df2
                     .as_ref()
                     .unwrap()
-                    .draft_probs_buf
-                    .copy_to_host_bytes(pb)?;
-            }
-            let bucket_idx = self.solo_adaptive.select_bucket(pos_before, &draft_probs);
-            let verify_k = mg_solo_verify_bucket_width_1260_ir(bucket_idx as u64) as usize;
+                    .draft_ids_buf
+                    .copy_from_host_bytes_fenced(db)?;
+                self.last_pattern_skip_cycles += 1;
+                (b_idx, vk, true, false)
+            } else {
+                let rp = self.solo_adaptive.should_read_probs(pos_before);
+                {
+                    let df2 = self.df2.take().unwrap();
+                    let res = df2.draft_block_fused(
+                        &self.ctx,
+                        stream,
+                        anchor,
+                        &self.embed_tokens,
+                        &self.lm_head,
+                        |s, w, x, y, m, k, bb| self.launch_nvfp4_gemv(s, w, x, y, m, k, bb),
+                        |s, wg, wu, x, mid, m, k, bb| {
+                            self.launch_nvfp4_swiglu(s, wg, wu, x, mid, m, k, bb)
+                        },
+                        |s, wq, wk, wv, x, q, k, v, bb| {
+                            self.launch_df2_qkv_b16(s, wq, wk, wv, x, q, k, v, bb)
+                        },
+                        |s, w, x, y, m, k, bb| {
+                            self.launch_nvfp4_gemv_unscaled(s, w, x, y, m, k, bb)
+                        },
+                    );
+                    self.df2 = Some(df2);
+                    res?;
+                }
+                if rp {
+                    let pb = unsafe {
+                        core::slice::from_raw_parts_mut(
+                            draft_probs.as_mut_ptr().cast::<u8>(),
+                            (DF2_BLOCK - 1) * 4,
+                        )
+                    };
+                    self.df2
+                        .as_ref()
+                        .unwrap()
+                        .draft_probs_buf
+                        .copy_to_host_bytes(pb)?;
+                }
+                let b_idx = self.solo_adaptive.select_bucket(pos_before, &draft_probs);
+                let vk = mg_solo_verify_bucket_width_1260_ir(b_idx as u64) as usize;
+                (b_idx, vk, false, rp)
+            };
 
             let pos_meta = [anchor as i32, self.pos as i32];
             let pos_bytes =
@@ -7009,12 +7227,12 @@ impl MuseGlimmerGpuEngine {
             if self.basin_cfg.is_some() {
                 if !mg_pos_fits_ctx_1236_ir(
                     self.full_pos as u64,
-                    DF2_BLOCK as u64,
+                    verify_k as u64,
                     self.gpu_full_cap as u64,
                 ) {
                     return Err(format!(
                         "decode_dflash2_n: BasinKV full_pos {} + {} exceeds gpu_full_cap {}",
-                        self.full_pos, DF2_BLOCK, self.gpu_full_cap
+                        self.full_pos, verify_k, self.gpu_full_cap
                     ));
                 }
                 let fpos_meta = [anchor as i32, self.full_pos as i32];
@@ -7029,21 +7247,25 @@ impl MuseGlimmerGpuEngine {
             self.written_high_water = self.written_high_water.max(pos_before + verify_k);
             let cycle_ms = t_cycle.elapsed().as_secs_f64() * 1000.0;
 
-            let mut draft_ids = [0i32; DF2_BLOCK];
-            let mut target_ids = [0i32; DF2_BLOCK];
+            let mut target_ids = [0i32; MG_WIDE_VERIFY_MAX_B_1311_SSOT];
             {
                 let df2 = self.df2.as_ref().unwrap();
                 let copy_bytes = verify_k * 4;
-                let db = unsafe {
-                    core::slice::from_raw_parts_mut(draft_ids.as_mut_ptr().cast::<u8>(), copy_bytes)
-                };
+                if !used_pattern {
+                    let db = unsafe {
+                        core::slice::from_raw_parts_mut(
+                            draft_ids.as_mut_ptr().cast::<u8>(),
+                            copy_bytes,
+                        )
+                    };
+                    df2.draft_ids_buf.copy_to_host_bytes(db)?;
+                }
                 let tb = unsafe {
                     core::slice::from_raw_parts_mut(
                         target_ids.as_mut_ptr().cast::<u8>(),
                         copy_bytes,
                     )
                 };
-                df2.draft_ids_buf.copy_to_host_bytes(db)?;
                 df2.target_ids_buf.copy_to_host_bytes(tb)?;
             }
 
@@ -7065,6 +7287,8 @@ impl MuseGlimmerGpuEngine {
                     captured_graph,
                 );
             }
+            prev_used_pattern = used_pattern;
+            prev_full_accept = used_pattern && (accepted == verify_k - 1);
             let committed = accepted + 1;
             total_accepted += accepted;
 
@@ -7072,6 +7296,7 @@ impl MuseGlimmerGpuEngine {
             let mut committed_actual = committed;
             for i in 0..accepted {
                 let tok = draft_ids[i + 1] as u32;
+                self.push_recent_token(tok);
                 if stop_tokens.contains(&tok) {
                     self.pos += i + 1;
                     self.full_pos += i + 1;
@@ -7118,6 +7343,7 @@ impl MuseGlimmerGpuEngine {
                 return Ok((emitted, false, total_accepted, cycles));
             }
             let next_anchor = target_ids[accepted] as u32;
+            self.push_recent_token(next_anchor);
             self.pos += committed;
             self.full_pos += committed;
             if let Some(p0) = self.slot_pos.first_mut() {
@@ -8168,5 +8394,193 @@ mod tests {
             "[1298-ABBA] P={prompt_len} R={} gen={n_gen} df2={use_df2}: dec={ma_tps:.2}->{mb_tps:.2} tok/s ({d_tps:+.2}%, wins={dec_wins}/{rounds}) ttft={ma_ttft:.1}->{mb_ttft:.1}ms ({d_ttft:+.2}%) e2e={ma_e2e:.1}->{mb_e2e:.1}ms ({d_e2e:+.2}%, wins={e2e_wins}/{rounds}) vram_pf={ma_pf:.1}->{mb_pf:.1}MiB",
             eng.resident_layers(),
         );
+    }
+
+    #[test]
+    fn red_green_1311_wide_verify_and_skip_df2_contracts() {
+        // 1. Non-greedy or grammar-conflicted requests are strictly capped at legacy DF2_BLOCK=16.
+        assert_eq!(
+            mg_greedy_wide_verify_cap_1311_ir(false, false, 256, 4096, 4096, 64),
+            16
+        );
+        assert_eq!(
+            mg_greedy_wide_verify_cap_1311_ir(true, true, 256, 4096, 4096, 64),
+            16
+        );
+        // 2. Greedy without conflict scales up to 64 bounded by rem_new, SWA rem_ctx & BasinKV rem_full_ctx.
+        assert_eq!(
+            mg_greedy_wide_verify_cap_1311_ir(true, false, 256, 4096, 4096, 64),
+            64
+        );
+        assert_eq!(
+            mg_greedy_wide_verify_cap_1311_ir(true, false, 256, 4096, 24, 64),
+            24
+        );
+        assert_eq!(
+            mg_greedy_wide_verify_cap_1311_ir(true, false, 12, 4096, 4096, 64),
+            12
+        );
+        // 3. Bucket widths 0..6 map {2,4,8,16,32,64} preserving legacy 0..4 identically.
+        let expected = [2u64, 4, 8, 16, 32, 64];
+        for (i, &w) in expected.iter().enumerate() {
+            assert_eq!(mg_wide_verify_bucket_width_1311_ir(i as u64), w);
+            if i < 4 {
+                assert_eq!(mg_solo_verify_bucket_width_1260_ir(i as u64), w);
+            }
+        }
+        // 4. DFlash-2 skip contract: skips on >=15 series (with >=32 headroom) or >=8 after full accept,
+        //    and immediately falls back to DFlash-2 on prose (len=0) or partial reject with short series.
+        assert!(mg_should_skip_next_df2_draft_1311_ir(
+            false, false, 15, 64, 64
+        ));
+        assert!(mg_should_skip_next_df2_draft_1311_ir(true, true, 8, 16, 16));
+        assert!(!mg_should_skip_next_df2_draft_1311_ir(
+            true, false, 12, 64, 64
+        ));
+        assert!(!mg_should_skip_next_df2_draft_1311_ir(
+            false, false, 0, 64, 64
+        ));
+        assert!(!mg_should_skip_next_df2_draft_1311_ir(
+            false, false, 32, 20, 64
+        ));
+        assert!(!mg_should_skip_next_df2_draft_1311_ir(
+            true, true, 12, 64, 10
+        ));
+    }
+
+    #[test]
+    #[ignore = "requires physical Blackwell GPU and Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2 weights"]
+    fn mg_1311_gpu_wide_verify_0ulp_and_abba() {
+        let model_dir = std::env::var("MG_MODEL_DIR")
+            .unwrap_or_else(|_| "/models/canonical/muse-glimmer-1.5-30b-nvfp4".to_string());
+        let rounds: usize = std::env::var("MG_1311_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let n_gen: usize = std::env::var("MG_1311_NGEN")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(256);
+        let sanitizer_only = std::env::var("MG_1311_SANITIZER").ok().as_deref() == Some("1");
+
+        let tok = crate::qwen_bpe::QwenBpeTokenizer::load_from_file(
+            Path::new(&model_dir).join("tokenizer.json"),
+        )
+        .expect("load Muse-Glimmer tokenizer");
+        let mut eng = MuseGlimmerGpuEngine::load_from_dir(Path::new(&model_dir), 4096)
+            .expect("load MuseGlimmerGpuEngine");
+        assert!(
+            eng.load_dflash2_from_dir(Path::new(&model_dir))
+                .expect("load DFlash-2"),
+            "DFlash-2 assistant must be present"
+        );
+
+        let encode_chat = |user_text: &str| -> Vec<u32> {
+            let mut ids = Vec::with_capacity(256);
+            ids.push(crate::generated_spec::MG_TOK_BOS_SSOT);
+            ids.push(crate::generated_spec::MG_TOK_START_SSOT);
+            ids.extend(tok.encode_plain("system"));
+            ids.push(crate::generated_spec::MG_TOK_MESSAGE_SSOT);
+            ids.extend(tok.encode_plain(
+                "You are a concise assistant.\n\nReasoning strength: 0.\n\n# Valid recipients: \"self\", \"user\".",
+            ));
+            ids.push(crate::generated_spec::MG_TOK_EOT_SSOT);
+            ids.push(crate::generated_spec::MG_TOK_START_SSOT);
+            ids.extend(tok.encode_plain("user"));
+            ids.push(crate::generated_spec::MG_TOK_MESSAGE_SSOT);
+            ids.extend(tok.encode_plain(user_text));
+            ids.push(crate::generated_spec::MG_TOK_EOT_SSOT);
+            ids.push(crate::generated_spec::MG_TOK_START_SSOT);
+            ids.extend(tok.encode_plain("assistant to=user"));
+            ids.push(crate::generated_spec::MG_TOK_MESSAGE_SSOT);
+            ids
+        };
+
+        let cases: [(&str, &str); 5] = [
+            (
+                "Structured JSON (Periodic)",
+                "Output a JSON array of 30 identical health-check entries with no commentary:\n[{\"service\": \"leansonic\", \"status\": \"ok\", \"healthy\": true, \"region\": \"us-west\"}, {\"service\": \"leansonic\", \"status\": \"ok\", \"healthy\": true, \"region\": \"us-west\"}, {\"service\": \"leansonic\", \"status\": \"ok\", \"healthy\": true, \"region\": \"us-west\"}, ",
+            ),
+            (
+                "Structured JSON (Incrementing ID)",
+                "Output a JSON array of 40 items following this exact pattern with no commentary:\n[{\"id\": 1, \"status\": \"ok\", \"active\": true}, {\"id\": 2, \"status\": \"ok\", \"active\": true}, {\"id\": 3, \"status\": \"ok\", \"active\": true}, ",
+            ),
+            (
+                "Verbatim Config Copy",
+                "Repeat the following YAML block verbatim six times with no commentary:\nservice:\n  name: leansonic-blackwell\n  precision: nvfp4\n  attention: gqa16-swa2048\n  speculative:\n    drafter: dflash2\n    wide_verify: 64\n  metrics:\n    zero_ulp: true\n    memcheck_errors: 0\n    stack_spills: 0\n",
+            ),
+            (
+                "Conversation",
+                "Explain three practical ways to reduce CUDA kernel launch overhead in a modern GPU inference engine.",
+            ),
+            (
+                "Prose",
+                "Write a vivid two-paragraph story about a lighthouse keeper listening to an approaching winter storm.",
+            ),
+        ];
+
+        for (idx, (label, user_msg)) in cases.iter().enumerate() {
+            if sanitizer_only && idx > 1 {
+                break;
+            }
+            let prompt = encode_chat(user_msg);
+            // 1. Warmup Arm A (baseline DFlash-2, pattern_extrap = false) and Arm B (#1311 wide verify + skip DF2)
+            eng.reset();
+            eng.set_pattern_extrap(false);
+            let fa = eng.prefill_tokens(&prompt).expect("prefill A");
+            let (ids_a, acc_a, cyc_a) = eng.decode_dflash2_n(fa, n_gen).expect("decode A");
+
+            eng.reset();
+            eng.set_pattern_extrap(true);
+            let fb = eng.prefill_tokens(&prompt).expect("prefill B");
+            let (ids_b, acc_b, cyc_b) = eng.decode_dflash2_n(fb, n_gen).expect("decode B");
+            let skip_b = eng.last_pattern_skip_cycles();
+            assert_eq!(
+                ids_b, ids_a,
+                "Arm B (#1311 wide verify) diverged from Arm A baseline on {label}!"
+            );
+            println!(
+                "[1311-PARITY] {label}: 0-ULP PASS (n={n_gen}) A_acc={acc_a}/{cyc_a} ({:.2} tok/cyc) B_acc={acc_b}/{cyc_b} ({:.2} tok/cyc, skip_df2={skip_b}/{cyc_b})",
+                n_gen as f64 / cyc_a.max(1) as f64,
+                n_gen as f64 / cyc_b.max(1) as f64,
+            );
+            if sanitizer_only {
+                continue;
+            }
+
+            // 2. Interleaved ABBA rounds
+            let mut a_tps = Vec::new();
+            let mut b_tps = Vec::new();
+            let mut wins = 0usize;
+            for r in 0..rounds {
+                let mut run_arm = |pat: bool| -> f64 {
+                    eng.reset();
+                    eng.set_pattern_extrap(pat);
+                    let f = eng.prefill_tokens(&prompt).expect("prefill");
+                    let t0 = Instant::now();
+                    let (ids, _, _) = eng.decode_dflash2_n(f, n_gen).expect("decode");
+                    let dt = t0.elapsed().as_secs_f64();
+                    assert_eq!(ids, ids_a, "ABBA parity mismatch on {label} R{r} pat={pat}");
+                    n_gen as f64 / dt
+                };
+                let a1 = run_arm(false);
+                let b1 = run_arm(true);
+                let b2 = run_arm(true);
+                let a2 = run_arm(false);
+                if (b1 + b2) > (a1 + a2) {
+                    wins += 1;
+                }
+                a_tps.extend_from_slice(&[a1, a2]);
+                b_tps.extend_from_slice(&[b1, b2]);
+            }
+            a_tps.sort_by(|x, y| x.total_cmp(y));
+            b_tps.sort_by(|x, y| x.total_cmp(y));
+            let ma = (a_tps[a_tps.len() / 2 - 1] + a_tps[a_tps.len() / 2]) * 0.5;
+            let mb = (b_tps[b_tps.len() / 2 - 1] + b_tps[b_tps.len() / 2]) * 0.5;
+            let pct = (mb - ma) / ma * 100.0;
+            println!(
+                "[1311-ABBA] {label}: A={ma:.2} -> B={mb:.2} tok/s ({pct:+.2}%, wins={wins}/{rounds})"
+            );
+        }
     }
 }

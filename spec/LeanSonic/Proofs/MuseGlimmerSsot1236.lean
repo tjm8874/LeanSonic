@@ -504,6 +504,62 @@ def irMgAtemShouldExtract1310Fn : FnDecl :=
       (.and (.var "tools_active")
         (.and (.not (.var "inside_fence")) (.not (.eq (.var "match_mode") (.lit 0))))) }
 
+/-- `#1311`: maximum wide greedy verify width (`B = 64`, matching `b64` NVFP4 kernels & `DF2` logits cap). -/
+def mgWideVerifyMaxB1311 : Nat := 64
+
+/-- `#1311`: solo verify CUDA Graph bucket count `{2, 4, 8, 16, 32, 64}`. -/
+def mgWideVerifyBuckets1311 : Nat := 6
+
+/-- `#1311`: wide greedy verify window cap bounded by `DF2_BLOCK=16` when non-greedy/grammar-conflicted,
+    and bounded by `min(max_wide_b, 64, rem_new, rem_ctx, rem_full_ctx)` when greedy. -/
+def irMgGreedyWideVerifyCap1311Fn : FnDecl :=
+  { name := "mg_greedy_wide_verify_cap_1311_ir"
+    doc := "SSOT #1311: wide greedy verify cap bounded by 16 (non-greedy/grammar) or 64 and SWA/BasinKV headroom."
+    params :=
+      [ ("is_greedy", .bool)
+      , ("has_grammar_conflict", .bool)
+      , ("rem_new", .u64)
+      , ("rem_ctx", .u64)
+      , ("rem_full_ctx", .u64)
+      , ("max_wide_b", .u64) ]
+    body := .retU64
+      (.min
+        (.ite (.and (.var "is_greedy") (.not (.var "has_grammar_conflict")))
+          (.min (.var "max_wide_b") (.lit mgWideVerifyMaxB1311))
+          (.lit 16))
+        (.min (.var "rem_new") (.min (.var "rem_ctx") (.var "rem_full_ctx")))) }
+
+/-- `#1311`: maps solo verify bucket index `0..5` to width `{2, 4, 8, 16, 32, 64}`. -/
+def irMgWideVerifyBucketWidth1311Fn : FnDecl :=
+  { name := "mg_wide_verify_bucket_width_1311_ir"
+    doc := "SSOT #1311: maps solo verify CUDA Graph bucket index 0..5 to width {2, 4, 8, 16, 32, 64}."
+    params := [("bucket_idx", .u64)]
+    body := .retU64
+      (.ite (.eq (.var "bucket_idx") (.lit 0)) (.lit 2)
+        (.ite (.eq (.var "bucket_idx") (.lit 1)) (.lit 4)
+          (.ite (.eq (.var "bucket_idx") (.lit 2)) (.lit 8)
+            (.ite (.eq (.var "bucket_idx") (.lit 3)) (.lit 16)
+              (.ite (.eq (.var "bucket_idx") (.lit 4)) (.lit 32) (.lit 64)))))) }
+
+/-- `#1311`: decides whether to bypass 5-layer `DFlash-2` drafting for a greedy pattern-extrapolated series. -/
+def irMgShouldSkipNextDf2Draft1311Fn : FnDecl :=
+  { name := "mg_should_skip_next_df2_draft_1311_ir"
+    doc := "SSOT #1311: skips 5-layer DFlash-2 draft when greedy pattern series has length >= 15 (or >= 8 after full accept) and KV headroom."
+    params :=
+      [ ("used_pattern_series", .bool)
+      , ("full_series_accepted", .bool)
+      , ("next_series_len", .u64)
+      , ("rem_ctx", .u64)
+      , ("rem_full_ctx", .u64) ]
+    body := .retBool
+      (.or
+        (.and (.le (.lit 15) (.var "next_series_len"))
+          (.and (.le (.lit 32) (.var "rem_ctx")) (.le (.lit 32) (.var "rem_full_ctx"))))
+        (.and (.var "used_pattern_series")
+          (.and (.var "full_series_accepted")
+            (.and (.le (.lit 8) (.var "next_series_len"))
+              (.and (.le (.lit 16) (.var "rem_ctx")) (.le (.lit 16) (.var "rem_full_ctx"))))))) }
+
 def museGlimmerSsot1236Fns : List FnDecl :=
   [ irMgIsFullAttn1236Fn
   , irMgFullAttnIndex1236Fn
@@ -553,7 +609,10 @@ def museGlimmerSsot1236Fns : List FnDecl :=
   , irMgAtemToolChoiceAllowsTools1310Fn
   , irMgAtemDoubleNameSplitIdx1310Fn
   , irMgAtemMatchMode1310Fn
-  , irMgAtemShouldExtract1310Fn ]
+  , irMgAtemShouldExtract1310Fn
+  , irMgGreedyWideVerifyCap1311Fn
+  , irMgWideVerifyBucketWidth1311Fn
+  , irMgShouldSkipNextDf2Draft1311Fn ]
 
 -- ============================================================================
 -- 4. Universal LowRustIR Equivalence & Safety Proofs
@@ -731,5 +790,72 @@ theorem ir_mg_atem_fence_or_inactive_never_extracts_1310 (env : Env)
   rcases hBlock with hF | hI
   · simp [irMgAtemShouldExtract1310Fn, evalBool, hF]
   · simp [irMgAtemShouldExtract1310Fn, evalBool, hI]
+
+theorem ir_mg_greedy_wide_verify_non_greedy_capped_1311 (env : Env)
+    (hGuard : env.boolVal "is_greedy" = false ∨ env.boolVal "has_grammar_conflict" = true) :
+    evalU64 env (match irMgGreedyWideVerifyCap1311Fn.body with
+      | .retU64 e => e | .retBool _ => .lit 0) ≤ 16 := by
+  simp only [irMgGreedyWideVerifyCap1311Fn, evalU64, evalBool, u64MaxNat]
+  rcases hGuard with hG | hC
+  · simp only [hG, Bool.false_and, Bool.false_eq_true, ite_false]
+    exact Nat.le_trans (Nat.min_le_left _ _) (by decide)
+  · simp only [hC, Bool.not_true, Bool.and_false, Bool.false_eq_true, ite_false]
+    exact Nat.le_trans (Nat.min_le_left _ _) (by decide)
+
+theorem ir_mg_greedy_wide_verify_within_bounds_1311 (env : Env) :
+    let cap := evalU64 env (match irMgGreedyWideVerifyCap1311Fn.body with
+      | .retU64 e => e | .retBool _ => .lit 0)
+    cap ≤ mgWideVerifyMaxB1311 ∧
+    cap ≤ env.u64Val "rem_new" ∧
+    cap ≤ env.u64Val "rem_ctx" ∧
+    cap ≤ env.u64Val "rem_full_ctx" := by
+  simp only [irMgGreedyWideVerifyCap1311Fn, evalU64, evalBool, mgWideVerifyMaxB1311, u64MaxNat]
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · refine Nat.le_trans (Nat.min_le_left _ _) ?_
+    by_cases h : (env.boolVal "is_greedy" && !env.boolVal "has_grammar_conflict") = true
+    · simp only [h, ite_true]
+      exact Nat.le_trans (Nat.min_le_right _ _) (by decide)
+    · simp only [h, Bool.false_eq_true, ite_false]
+      decide
+  · exact Nat.le_trans (Nat.min_le_right _ _) (Nat.min_le_left _ _)
+  · exact Nat.le_trans (Nat.min_le_right _ _) (Nat.le_trans (Nat.min_le_right _ _) (Nat.min_le_left _ _))
+  · exact Nat.le_trans (Nat.min_le_right _ _) (Nat.le_trans (Nat.min_le_right _ _) (Nat.min_le_right _ _))
+
+theorem ir_mg_wide_verify_bucket_width_range_1311 (env : Env) :
+    let w := evalU64 env (match irMgWideVerifyBucketWidth1311Fn.body with
+      | .retU64 e => e | .retBool _ => .lit 0)
+    2 ≤ w ∧ w ≤ mgWideVerifyMaxB1311 := by
+  simp only [irMgWideVerifyBucketWidth1311Fn, evalU64, evalBool, mgWideVerifyMaxB1311, u64MaxNat]
+  by_cases h0 : env.u64Val "bucket_idx" = 0
+  · simp [h0]
+  · by_cases h1 : env.u64Val "bucket_idx" = 1
+    · simp [h1]
+    · by_cases h2 : env.u64Val "bucket_idx" = 2
+      · simp [h2]
+      · by_cases h3 : env.u64Val "bucket_idx" = 3
+        · simp [h3]
+        · by_cases h4 : env.u64Val "bucket_idx" = 4
+          · simp [h4]
+          · simp [h0, h1, h2, h3, h4]
+
+theorem ir_mg_skip_df2_requires_series_and_headroom_1311 (env : Env)
+    (hSkip : evalBool env (match irMgShouldSkipNextDf2Draft1311Fn.body with
+      | .retBool e => e | .retU64 _ => .lit false) = true) :
+    8 ≤ env.u64Val "next_series_len" ∧
+    16 ≤ env.u64Val "rem_ctx" ∧
+    16 ≤ env.u64Val "rem_full_ctx" := by
+  simp [irMgShouldSkipNextDf2Draft1311Fn, evalBool, evalU64, u64MaxNat] at hSkip
+  rcases hSkip with ⟨h1, h2, h3⟩ | ⟨_, _, h1, h2, h3⟩ <;> omega
+
+theorem ir_mg_skip_df2_false_on_short_partial_1311 (env : Env)
+    (hShort : env.u64Val "next_series_len" < 15)
+    (hNoFull : env.boolVal "used_pattern_series" = false ∨ env.boolVal "full_series_accepted" = false) :
+    evalBool env (match irMgShouldSkipNextDf2Draft1311Fn.body with
+      | .retBool e => e | .retU64 _ => .lit false) = false := by
+  simp only [irMgShouldSkipNextDf2Draft1311Fn, evalBool, evalU64, u64MaxNat]
+  have hNot15 : ¬ (15 ≤ env.u64Val "next_series_len") := by omega
+  rcases hNoFull with hU | hF
+  · simp [hNot15, hU]
+  · simp [hNot15, hF]
 
 end LeanSonic.Proofs.MuseGlimmerSsot1236
