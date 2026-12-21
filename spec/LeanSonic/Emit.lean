@@ -58,6 +58,7 @@ import LeanSonic.Proofs.MuseGlimmerBasinStageReuse1298
 import LeanSonic.Proofs.NemoChonkVerifyIdxShare1292
 import LeanSonic.Proofs.NemoChonkElasticVram1303
 import LeanSonic.Proofs.NemoChonk16GbTuning1313
+import LeanSonic.Proofs.FfiBorrowContract
 
 open LeanSonic
 open LeanSonic.Proofs
@@ -880,6 +881,13 @@ def emitRustSpec : String :=
     , "pub const NC_CPU_MOE_W2_CHUNKS_PER_EXP_1312_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk16GbTuning1313.ncCpuMoeW2ChunksPerExpert1312 ++ ";"
     , "pub const NC_MTP_KV_ROW_OFFSET_1304_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk16GbTuning1313.ncMtpKvRowOffset1304 ++ ";"
     , "pub const NC_MTP_KV_ROWS_1304_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonk16GbTuning1313.ncMtpKvRows1304 ++ ";"
+    , ""
+    , "/// SSOT Rust ⇄ CUDA/C FFI Pointer Provenance & Tree Borrows constants (`#1318`)."
+    , "pub const FFI_BORROW_PERM_RESERVED_1318_SSOT: u64 = " ++ toString LeanSonic.Proofs.FfiBorrowContract.ffiBorrowPermReserved1318 ++ ";"
+    , "pub const FFI_BORROW_PERM_ACTIVE_1318_SSOT: u64 = " ++ toString LeanSonic.Proofs.FfiBorrowContract.ffiBorrowPermActive1318 ++ ";"
+    , "pub const FFI_BORROW_PERM_FROZEN_1318_SSOT: u64 = " ++ toString LeanSonic.Proofs.FfiBorrowContract.ffiBorrowPermFrozen1318 ++ ";"
+    , "pub const FFI_BORROW_PERM_DISABLED_1318_SSOT: u64 = " ++ toString LeanSonic.Proofs.FfiBorrowContract.ffiBorrowPermDisabled1318 ++ ";"
+    , "pub const FFI_BORROW_MAX_INFLIGHT_SPANS_1318_SSOT: usize = " ++ toString LeanSonic.Proofs.FfiBorrowContract.ffiBorrowMaxInflightSpans1318 ++ ";"
     , ""
     , "/// SSOT Qwen3.8/Qwen4 Looped Adapter, DMTP & SuffixDrafter constants (`#1259`)."
     , "pub const Q38_LOOP_CORE_START_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38LoopCoreStart1259 ++ ";"
@@ -2114,6 +2122,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.NemoChonkVerifyIdxShare1292.nemoChonkVerifyIdxShare1292Fns ++
         LeanSonic.Proofs.NemoChonkElasticVram1303.nemoChonkElasticVram1303Fns ++
         LeanSonic.Proofs.NemoChonk16GbTuning1313.nemoChonk16GbTuning1313Fns ++
+        LeanSonic.Proofs.FfiBorrowContract.ffiBorrowContract1318Fns ++
         LeanSonic.Proofs.EngramPleSsot1296.engramPleSsot1296Fns ++
         LeanSonic.Proofs.SpecVerify.PatternExtrap1297.patternExtrap1297Fns ++
         LeanSonic.Proofs.servingSpecTail1210Fns))

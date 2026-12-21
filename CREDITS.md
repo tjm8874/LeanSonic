@@ -1736,3 +1736,9 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   `MuseGlimmerGpuEngine` wide verify graphs (`muse_glimmer_gpu/`), and `mg_gqa16_*` shared ring-offset
   prefetch (`kernels/muse_glimmer_sm120.cu`) were authored completely from scratch; zero external code
   was copied.
+- **BorrowSanitizer (`arXiv:2612.19480`, CC BY 4.0; `BorrowSanitizer/bsan`, Apache-2.0 OR MIT — Ian McCormack, Molly MacLaren, Rafayel Amirkhanyan, Ryan Hung, Shinhae Kim, Jonathan Aldrich, Joshua Sunshine; LeanSonic `#1318`):**
+  Clean-room conceptual inspiration for cross-language Rust ⇄ CUDA/C FFI pointer-provenance tracking
+  and Tree Borrows non-aliasing / protected in-flight DMA contracts. LeanSonic's Lean 4 SSOT proofs
+  (`spec/LeanSonic/Proofs/FfiBorrowContract.lean`), zero-cost host slice FFI guards & shadow
+  provenance tracker (`crates/leansonic-core/src/ffi_borrow.rs`), and static FFI aliasing auditor
+  (`tools/audit_ffi_aliasing.py`) were authored completely from scratch; zero external code was copied.

@@ -1862,9 +1862,11 @@ impl DeviceBuf {
         if src.is_empty() {
             return Ok(());
         }
+        let (src_ptr, byte_len) =
+            crate::ffi_borrow::checked_host_ro_ffi_ptr(src, "DeviceBuf::copy_from_host_at")?;
         unsafe {
             check_cu(
-                (self.ctx.api.cuMemcpyHtoD_v2)(dst_ptr, src.as_ptr().cast(), src.len()),
+                (self.ctx.api.cuMemcpyHtoD_v2)(dst_ptr, src_ptr, byte_len),
                 "cuMemcpyHtoD_v2",
             )
         }
@@ -1891,9 +1893,11 @@ impl DeviceBuf {
         if bytes == 0 {
             return Ok(());
         }
+        let (dst_ptr, byte_len) =
+            crate::ffi_borrow::checked_host_rw_ffi_ptr(dst, "DeviceBuf::copy_to_host_f32")?;
         unsafe {
             check_cu(
-                (self.ctx.api.cuMemcpyDtoH_v2)(dst.as_mut_ptr().cast(), src_ptr, bytes),
+                (self.ctx.api.cuMemcpyDtoH_v2)(dst_ptr, src_ptr, byte_len),
                 "cuMemcpyDtoH_v2",
             )
         }
@@ -1904,9 +1908,11 @@ impl DeviceBuf {
         if dst.is_empty() {
             return Ok(());
         }
+        let (dst_ptr, byte_len) =
+            crate::ffi_borrow::checked_host_rw_ffi_ptr(dst, "DeviceBuf::copy_to_host_bytes")?;
         unsafe {
             check_cu(
-                (self.ctx.api.cuMemcpyDtoH_v2)(dst.as_mut_ptr().cast(), src_ptr, dst.len()),
+                (self.ctx.api.cuMemcpyDtoH_v2)(dst_ptr, src_ptr, byte_len),
                 "cuMemcpyDtoH_v2",
             )
         }
@@ -3567,9 +3573,11 @@ mod context_tests {
         // Drop immediately after async replay without manual sync.
         drop(graph_slot);
         let mut head = [0u8; 4];
+        let (head_ptr, head_len) =
+            crate::ffi_borrow::checked_host_rw_ffi_ptr(&mut head, "graph_capture_913")?;
         unsafe {
             check_cu(
-                (ctx.api.cuMemcpyDtoH_v2)(head.as_mut_ptr().cast(), dst.ptr, head.len()),
+                (ctx.api.cuMemcpyDtoH_v2)(head_ptr, dst.ptr, head_len),
                 "cuMemcpyDtoH_v2(graph_capture_913)",
             )?;
         }
