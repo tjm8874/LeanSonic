@@ -4,10 +4,10 @@
 use super::*;
 
 /// Amortize FP16 weight unpacking across `>= 32`-row wide prompt chunks (`#314`).
-pub(super) const WEIGHT_TILE_MIN_ROWS: usize = 32;
+pub(super) const WEIGHT_TILE_MIN_ROWS: usize = crate::generated_spec::Q38_WEIGHT_TILE_MIN_ROWS_SSOT;
 /// Group-64 symmetric `INT8` dense projections run at `>= 256` rows to preserve exact KLD.
-pub(super) const I8_TILE_MIN_ROWS: usize = 256;
-pub(super) const MAX_PROMPT_ROWS: usize = 16384;
+pub(super) const I8_TILE_MIN_ROWS: usize = crate::generated_spec::Q38_I8_TILE_MIN_ROWS_SSOT;
+pub(super) const MAX_PROMPT_ROWS: usize = crate::generated_spec::Q38_MAX_PROMPT_ROWS_SSOT;
 
 #[inline]
 pub(super) fn wide_min_rows(has_spilled: bool) -> usize {
@@ -672,7 +672,12 @@ impl Qwen38GpuEngine {
         mut output: CUdeviceptr,
         batch: usize,
     ) -> Result<bool, String> {
-        if batch >= WEIGHT_TILE_MIN_ROWS {
+        if crate::generated_low_ir::q38_prefill_gemm_variant_ir(
+            batch as u64,
+            I8_TILE_MIN_ROWS as u64,
+            WEIGHT_TILE_MIN_ROWS as u64,
+        ) >= 1
+        {
             let bb = &self.wide_prefill.as_ref().unwrap().batch;
             let (nr, nc) = match matrix {
                 DenseProjection::Q4(m) => (m.rows, m.cols),
@@ -1404,8 +1409,9 @@ mod tests {
 }
 
 /// Lean v3.0.0 Layer 2 (`LowRustIR`) kernel IDs for Prefill INT8 Tensor Core GEMM.
-pub const PREFILL_I8_GEMM_KERNEL_128: u8 = 1;
-pub const PREFILL_I8_GEMM_KERNEL_64X128: u8 = 2;
+pub const PREFILL_I8_GEMM_KERNEL_128: u8 = crate::generated_spec::Q38_PREFILL_I8_KERNEL_128_SSOT;
+pub const PREFILL_I8_GEMM_KERNEL_64X128: u8 =
+    crate::generated_spec::Q38_PREFILL_I8_KERNEL_64X128_SSOT;
 
 /// Co-determined 2D launch plan decoded from `crate::generated_low_ir::plan_prefill_i8_gemm_packed_ir`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

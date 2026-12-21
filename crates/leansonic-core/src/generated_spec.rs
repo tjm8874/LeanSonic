@@ -141,6 +141,25 @@ pub const Q38_MTP_TOK_PINNED_CAP_SSOT: usize = 16384;
 pub const Q38_MTP_POS_PINNED_CAP_SSOT: usize = 1024;
 pub const Q38_MTP_SPEC_VERIFY_RESERVE_BYTES_SSOT: usize = 671088640;
 pub const Q38_MTP_SPEC_RESERVE_MARGIN_SSOT: usize = 33554432;
+pub const Q38_Z24_RECORD_BYTES_SSOT: usize = 972800;
+pub const Q38_Z24_NIBBLE_BYTES_SSOT: usize = 819200;
+pub const Q38_Z24_LO16_BYTES_SSOT: usize = 102400;
+pub const Q38_Z24_HI8_BYTES_SSOT: usize = 51200;
+pub const Q38_GROUPS32_UP_SSOT: usize = 80;
+pub const Q38_GROUPS32_DN_SSOT: usize = 20;
+pub const Q38_CPU_MAX_POOL_WARM_SSOT: usize = 8;
+pub const Q38_EXPERT_TOTAL_BYTES_SSOT: usize = 2918400;
+pub const Q38_WEIGHT_TILE_MIN_ROWS_SSOT: usize = 32;
+pub const Q38_I8_TILE_MIN_ROWS_SSOT: usize = 256;
+pub const Q38_MAX_PROMPT_ROWS_SSOT: usize = 16384;
+pub const Q38_FLIST_PREDECODE_MIN_B_SSOT: usize = 768;
+pub const Q38_GRID_YZ_MAX_SSOT: usize = 65535;
+pub const Q38_PREFILL_I8_KERNEL_128_SSOT: u8 = 1;
+pub const Q38_PREFILL_I8_KERNEL_64X128_SSOT: u8 = 2;
+pub const Q38_Q4_GEMV_2560_KERNEL_R2_SSOT: u8 = 1;
+pub const Q38_Q4_GEMV_2560_KERNEL_R1_SSOT: u8 = 2;
+pub const Q38_MADV_WILLNEED_SSOT: i32 = 3;
+pub const Q38_CUDA_ERROR_NOT_FOUND_SSOT: i32 = 500;
 #[rustfmt::skip]
 pub const CURVEK_DEFAULT_BUCKETS_SSOT: &[usize] = &[0, 1, 2, 4, 8];
 #[rustfmt::skip]

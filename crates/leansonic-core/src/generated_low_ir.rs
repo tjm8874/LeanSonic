@@ -3137,6 +3137,70 @@ pub const fn q38_mtp_stream_can_run_1117_ir(prompt_len: u64, max_new_tokens: u64
     (((0u64) < (prompt_len)) && ((0u64) < (max_new_tokens)))
 }
 
+/// SSOT #1309: selects Qwen3.8 prefill GEMM variant (0=vec, 1=weight_tile, 2=i8_tile) within MAX_PROMPT_ROWS.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_prefill_gemm_variant_ir(rows: u64, min_rows_128: u64, min_rows_64x128: u64) -> u64 {
+    (if ((rows) <= (16384u64)) { (if ((min_rows_128) <= (rows)) { 2u64 } else { (if ((min_rows_64x128) <= (rows)) { 1u64 } else { 0u64 }) }) } else { 0u64 })
+}
+
+/// SSOT #1309: selects Qwen3.8 FLIST MoE path (0=b1_decode, 1=predecode_wide, 2=grouped_batched).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_flist_moe_dispatch_mode_ir(b: u64, predecode_min_b: u64, is_spilled: bool) -> u64 {
+    (if ((b) <= (1u64)) { 0u64 } else { (if (((predecode_min_b) <= (b)) && (!(is_spilled))) { 1u64 } else { 2u64 }) })
+}
+
+/// SSOT #1309: verifies Blackwell CUDA gridDim.y / gridDim.z fits 1 <= total_blocks <= 65535.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_grid_yz_checked_ir(total_blocks: u64) -> bool {
+    (((0u64) < (total_blocks)) && ((total_blocks) <= (65535u64)))
+}
+
+/// SSOT #1309: non-overflowing Qwen3.8 decode context bound pos + step_rows <= max_ctx.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_decode_pos_fits_ir(pos: u64, step_rows: u64, max_ctx: u64) -> bool {
+    (((pos).saturating_add(step_rows)) <= (max_ctx))
+}
+
+/// SSOT #1309: selects highest host-supported CPU ISA tier (3=AVX512-VNNI, 2=AVX2-VNNI, 1=AVX2-FMA, 0=Scalar).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_select_cpu_isa_tier_ir(has_avx512f: bool, has_avx512bw: bool, has_avx512vl: bool, has_avx512vnni: bool, has_avx2: bool, has_fma: bool, has_f16c: bool, has_avxvnni: bool) -> u64 {
+    (if (has_avx512f && (has_avx512bw && (has_avx512vl && (has_avx512vnni && (has_fma && has_f16c))))) { 3u64 } else { (if (has_avx2 && (has_avxvnni && (has_fma && has_f16c))) { 2u64 } else { (if (has_avx2 && (has_fma && has_f16c)) { 1u64 } else { 0u64 }) }) })
+}
+
+/// SSOT #1309: checks Z24 nibble/lo16/hi8 group slice stays within 51,200 groups (972,800 B record).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_z24_block_offsets_ir(g_start: u64, n_groups: u64) -> bool {
+    (((g_start).saturating_add(n_groups)) <= (51200u64))
+}
+
+/// SSOT #1309: computes disjoint-complete CPU expert share in [0..=num_pairs] from basis points (0..10000).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_hybrid_cpu_expert_split_ir(num_pairs: u64, cpu_share_bps: u64, is_spilled: bool) -> u64 {
+    (if is_spilled { ({ let _a = (match (((num_pairs).saturating_mul(({ let _a = cpu_share_bps; let _b = 10000u64; if _a <= _b { _a } else { _b } }))).saturating_add(5000u64)).checked_div(10000u64) { Some(v) => v, None => 0u64 }); let _b = num_pairs; if _a <= _b { _a } else { _b } }) } else { 0u64 })
+}
+
+/// SSOT #1309: 2-stage async PCIe DMA ring slot index step % 2.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_hybrid_ring_slot_ir(step: u64) -> u64 {
+    (match (step).checked_rem(2u64) { Some(v) => v, None => 0u64 })
+}
+
 /// Lean SSOT #1130: restore cached reasoning_content iff assistant turn, client omitted, thinking enabled, opt-out unset, and cache hit.
 #[inline]
 #[rustfmt::skip]

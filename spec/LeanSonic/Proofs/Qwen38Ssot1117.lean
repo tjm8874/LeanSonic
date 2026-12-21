@@ -109,6 +109,19 @@ def q38MtpPosPinnedCap1117 : Nat := 1024
 def q38MtpSpecVerifyReserveBytes1117 : Nat := 671088640
 def q38MtpSpecReserveMargin1117 : Nat := 33554432
 
+-- Issue #1309: Prefill, Decode, FLIST MoE & Grid constants
+def q38WeightTileMinRows1309 : Nat := 32
+def q38I8TileMinRows1309 : Nat := 256
+def q38MaxPromptRows1309 : Nat := 16384
+def q38FlistPredecodeMinB1309 : Nat := 768
+def q38GridYzMax1309 : Nat := 65535
+def q38PrefillI8Kernel128_1309 : Nat := 1
+def q38PrefillI8Kernel64x128_1309 : Nat := 2
+def q38Q4Gemv2560KernelR2_1309 : Nat := 1
+def q38Q4Gemv2560KernelR1_1309 : Nat := 2
+def q38MadvWillneed1309 : Nat := 3
+def q38CudaErrorNotFound1309 : Nat := 500
+
 -- ============================================================================
 -- 2. Pure Specifications (Expert Cache, Compact Vocab, Spec Step, KV Growth)
 -- ============================================================================
@@ -643,6 +656,43 @@ def irQ38MtpStreamCanRun1117Fn : FnDecl :=
     params := [("prompt_len", .u64), ("max_new_tokens", .u64)]
     body := .retBool (.and (.lt (.lit 0) (.var "prompt_len")) (.lt (.lit 0) (.var "max_new_tokens"))) }
 
+/-- `#1309`: selects prefill GEMM tile variant (`0=scalar/vec, 1=weight_tile, 2=i8_tile`) gated by `MAX_PROMPT_ROWS`. -/
+def irQ38PrefillGemmVariant1309Fn : FnDecl :=
+  { name := "q38_prefill_gemm_variant_ir"
+    doc := "SSOT #1309: selects Qwen3.8 prefill GEMM variant (0=vec, 1=weight_tile, 2=i8_tile) within MAX_PROMPT_ROWS."
+    params := [("rows", .u64), ("min_rows_128", .u64), ("min_rows_64x128", .u64)]
+    body := .retU64
+      (.ite (.le (.var "rows") (.lit q38MaxPromptRows1309))
+        (.ite (.le (.var "min_rows_128") (.var "rows")) (.lit 2)
+          (.ite (.le (.var "min_rows_64x128") (.var "rows")) (.lit 1) (.lit 0)))
+        (.lit 0)) }
+
+/-- `#1309`: selects FLIST MoE dispatch mode (`0=decode_b1, 1=predecode_wide, 2=grouped_batched`). -/
+def irQ38FlistMoeDispatchMode1309Fn : FnDecl :=
+  { name := "q38_flist_moe_dispatch_mode_ir"
+    doc := "SSOT #1309: selects Qwen3.8 FLIST MoE path (0=b1_decode, 1=predecode_wide, 2=grouped_batched)."
+    params := [("b", .u64), ("predecode_min_b", .u64), ("is_spilled", .bool)]
+    body := .retU64
+      (.ite (.le (.var "b") (.lit 1)) (.lit 0)
+        (.ite (.and (.le (.var "predecode_min_b") (.var "b")) (.not (.var "is_spilled")))
+          (.lit 1)
+          (.lit 2))) }
+
+/-- `#1309`: verifies Blackwell `grid.y` / `grid.z` block count is in `[1..=65535]`. -/
+def irQ38GridYzChecked1309Fn : FnDecl :=
+  { name := "q38_grid_yz_checked_ir"
+    doc := "SSOT #1309: verifies Blackwell CUDA gridDim.y / gridDim.z fits 1 <= total_blocks <= 65535."
+    params := [("total_blocks", .u64)]
+    body := .retBool
+      (.and (.lt (.lit 0) (.var "total_blocks")) (.le (.var "total_blocks") (.lit q38GridYzMax1309))) }
+
+/-- `#1309`: non-overflowing Qwen3.8 decode position check `satAdd64(pos, step_rows) <= max_ctx`. -/
+def irQ38DecodePosFits1309Fn : FnDecl :=
+  { name := "q38_decode_pos_fits_ir"
+    doc := "SSOT #1309: non-overflowing Qwen3.8 decode context bound pos + step_rows <= max_ctx."
+    params := [("pos", .u64), ("step_rows", .u64), ("max_ctx", .u64)]
+    body := .retBool (.le (.satAdd (.var "pos") (.var "step_rows")) (.var "max_ctx")) }
+
 -- ============================================================================
 -- 5. Theorem 5: Universal LowRustIR Equivalence
 -- ============================================================================
@@ -738,6 +788,65 @@ def qwen38Ssot1117Fns : List FnDecl :=
   , irQ38MtpPrefillKvRows1117Fn
   , irQ38MtpExtendMode1117Fn
   , irQ38MtpStreamCanRun1117Fn
+  , irQ38PrefillGemmVariant1309Fn
+  , irQ38FlistMoeDispatchMode1309Fn
+  , irQ38GridYzChecked1309Fn
+  , irQ38DecodePosFits1309Fn
   ]
+
+theorem ir_q38_prefill_gemm_variant_bounds_1309 (env : Env) :
+    let v := evalU64 env (match irQ38PrefillGemmVariant1309Fn.body with
+      | .retU64 e => e | .retBool _ => .lit 0)
+    v ≤ 2 ∧ (q38MaxPromptRows1309 < env.u64Val "rows" → v = 0) := by
+  simp only [irQ38PrefillGemmVariant1309Fn, evalU64, evalBool, q38MaxPromptRows1309, u64MaxNat]
+  refine ⟨?_, ?_⟩
+  · by_cases hMax : env.u64Val "rows" ≤ 16384
+    · by_cases h128 : env.u64Val "min_rows_128" ≤ env.u64Val "rows"
+      · simp [hMax, h128]
+      · by_cases h64 : env.u64Val "min_rows_64x128" ≤ env.u64Val "rows"
+        · simp [hMax, h128, h64]
+        · simp [hMax, h128, h64]
+    · simp [hMax]
+  · intro hGt
+    have hNot : ¬ (env.u64Val "rows" ≤ 16384) := by omega
+    simp [hNot]
+
+theorem ir_q38_flist_moe_dispatch_mode_exhaustive_1309 (env : Env) :
+    let m := evalU64 env (match irQ38FlistMoeDispatchMode1309Fn.body with
+      | .retU64 e => e | .retBool _ => .lit 0)
+    m ≤ 2 ∧ (env.boolVal "is_spilled" = true → m ≠ 1) := by
+  simp only [irQ38FlistMoeDispatchMode1309Fn, evalU64, evalBool, u64MaxNat]
+  refine ⟨?_, ?_⟩
+  · by_cases hB1 : env.u64Val "b" ≤ 1
+    · simp [hB1]
+    · by_cases hPre : env.u64Val "predecode_min_b" ≤ env.u64Val "b" ∧ env.boolVal "is_spilled" = false
+      · simp [hB1, hPre.1, hPre.2]
+      · by_cases hSp : env.boolVal "is_spilled" = true
+        · simp [hB1, hSp]
+        · have hSpF : env.boolVal "is_spilled" = false := by
+            cases hv : env.boolVal "is_spilled" <;> simp_all
+          have hNotPre : ¬ (env.u64Val "predecode_min_b" ≤ env.u64Val "b") := fun h => hPre ⟨h, hSpF⟩
+          simp [hB1, hSpF, hNotPre]
+  · intro hSp
+    by_cases hB1 : env.u64Val "b" ≤ 1
+    · simp [hB1]
+    · simp [hB1, hSp]
+
+theorem ir_q38_grid_yz_checked_range_1309 (env : Env)
+    (hOk : evalBool env (match irQ38GridYzChecked1309Fn.body with
+      | .retBool e => e | .retU64 _ => .lit false) = true) :
+    1 ≤ env.u64Val "total_blocks" ∧ env.u64Val "total_blocks" ≤ q38GridYzMax1309 := by
+  simp [irQ38GridYzChecked1309Fn, evalBool, evalU64, q38GridYzMax1309, u64MaxNat] at hOk ⊢
+  omega
+
+theorem ir_q38_decode_pos_fits_sound_1309 (env : Env)
+    (hOk : evalBool env (match irQ38DecodePosFits1309Fn.body with
+      | .retBool e => e | .retU64 _ => .lit false) = true)
+    (hNoOv : env.u64Val "pos" + env.u64Val "step_rows" ≤ u64MaxNat) :
+    env.u64Val "pos" + env.u64Val "step_rows" ≤ env.u64Val "max_ctx" := by
+  simp only [irQ38DecodePosFits1309Fn, evalBool] at hOk
+  have hLe := of_decide_eq_true hOk
+  simp only [evalU64, satAdd64, Nat.min_def] at hLe
+  split at hLe <;> omega
 
 end LeanSonic.Proofs.Qwen38Ssot1117

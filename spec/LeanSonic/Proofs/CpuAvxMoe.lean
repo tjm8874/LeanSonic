@@ -13,10 +13,13 @@
 -/
 
 import LeanSonic.Axioms
+import LeanSonic.Core.LowRustIR
 import LeanSonic.Proofs.RooflineLaws
 
 namespace LeanSonic.Proofs.CpuAvxMoe
 open LeanSonic
+open LeanSonic.Core.LowRustIR
+open LeanSonic.Core.HardwareAxioms
 open LeanSonic.Proofs.RooflineLaws
 
 -- ============================================================================
@@ -29,6 +32,11 @@ def z24RecordBytes : Nat := 972800
 def z24NibbleBytes : Nat := 819200
 def z24Lo16Bytes : Nat := 102400
 def z24Hi8Bytes : Nat := 51200
+def q38Groups32Up1309 : Nat := 80
+def q38Groups32Dn1309 : Nat := 20
+def q38CpuMaxPoolWarm1309 : Nat := 8
+def q38ExpertTotalBytes1309 : Nat := 2918400
+def z24MaxGroups1309 : Nat := 51200
 
 /-- Every single-element product `w * a` for `w ∈ [0, 15]` and `a ∈ [-127, 127]`
     has magnitude `≤ 1,905`. -/
@@ -456,5 +464,145 @@ theorem cpu_governor_worker_count_0ulp_invariant
     {α : Type} (evalRow : Nat → α) (r w1 w2 : Nat) :
     (fun (_ : Nat) => evalRow r) w1 = (fun (_ : Nat) => evalRow r) w2 :=
   rfl
+
+-- ============================================================================
+-- 11. Issue #1309: Lean 4 LowRustIR Wiring for CPU ISA, Z24 Offsets & Hybrid Split
+-- ============================================================================
+
+/-- `#1309`: `LowRustIR` runtime x86-64 ISA tier selector (`3=Avx512Vnni, 2=Avx2Vnni, 1=Avx2Fma, 0=Scalar`). -/
+def irQ38SelectCpuIsaTier1309Fn : FnDecl :=
+  { name := "q38_select_cpu_isa_tier_ir"
+    doc := "SSOT #1309: selects highest host-supported CPU ISA tier (3=AVX512-VNNI, 2=AVX2-VNNI, 1=AVX2-FMA, 0=Scalar)."
+    params :=
+      [ ("has_avx512f", .bool)
+      , ("has_avx512bw", .bool)
+      , ("has_avx512vl", .bool)
+      , ("has_avx512vnni", .bool)
+      , ("has_avx2", .bool)
+      , ("has_fma", .bool)
+      , ("has_f16c", .bool)
+      , ("has_avxvnni", .bool) ]
+    body := .retU64
+      (.ite
+        (.and (.var "has_avx512f")
+          (.and (.var "has_avx512bw")
+            (.and (.var "has_avx512vl")
+              (.and (.var "has_avx512vnni") (.and (.var "has_fma") (.var "has_f16c"))))))
+        (.lit 3)
+        (.ite
+          (.and (.var "has_avx2")
+            (.and (.var "has_avxvnni") (.and (.var "has_fma") (.var "has_f16c"))))
+          (.lit 2)
+          (.ite
+            (.and (.var "has_avx2") (.and (.var "has_fma") (.var "has_f16c")))
+            (.lit 1)
+            (.lit 0)))) }
+
+/-- `#1309`: verifies that a Z24 group-32 slice `[g_start .. g_start + n_groups)` fits inside `972,800 B`. -/
+def irQ38Z24BlockOffsets1309Fn : FnDecl :=
+  { name := "q38_z24_block_offsets_ir"
+    doc := "SSOT #1309: checks Z24 nibble/lo16/hi8 group slice stays within 51,200 groups (972,800 B record)."
+    params := [("g_start", .u64), ("n_groups", .u64)]
+    body := .retBool (.le (.satAdd (.var "g_start") (.var "n_groups")) (.lit z24MaxGroups1309)) }
+
+/-- `#1309`: computes CPU cold-expert count from `(num_pairs, cpu_share_bps, is_spilled)` bounded by `num_pairs`. -/
+def irQ38HybridCpuExpertSplit1309Fn : FnDecl :=
+  { name := "q38_hybrid_cpu_expert_split_ir"
+    doc := "SSOT #1309: computes disjoint-complete CPU expert share in [0..=num_pairs] from basis points (0..10000)."
+    params := [("num_pairs", .u64), ("cpu_share_bps", .u64), ("is_spilled", .bool)]
+    body := .retU64
+      (.ite (.var "is_spilled")
+        (.min
+          (.div
+            (.satAdd (.satMul (.var "num_pairs") (.min (.var "cpu_share_bps") (.lit 10000))) (.lit 5000))
+            (.lit 10000))
+          (.var "num_pairs"))
+        (.lit 0)) }
+
+/-- `#1309`: 2-stage async DMA ring slot index `step % 2`. -/
+def irQ38HybridRingSlot1309Fn : FnDecl :=
+  { name := "q38_hybrid_ring_slot_ir"
+    doc := "SSOT #1309: 2-stage async PCIe DMA ring slot index step % 2."
+    params := [("step", .u64)]
+    body := .retU64 (.mod (.var "step") (.lit 2)) }
+
+def cpuAvxMoe1309Fns : List FnDecl :=
+  [ irQ38SelectCpuIsaTier1309Fn
+  , irQ38Z24BlockOffsets1309Fn
+  , irQ38HybridCpuExpertSplit1309Fn
+  , irQ38HybridRingSlot1309Fn ]
+
+def cpuIsaTierToCode : CpuIsaTier → Nat
+  | .scalar => 0
+  | .avx2Fma => 1
+  | .avx2Vnni => 2
+  | .avx512Vnni => 3
+
+theorem ir_q38_select_cpu_isa_tier_equiv_1309 (c : CpuIsaCaps) :
+    let env : Env :=
+      { u64Val := fun _ => 0
+        boolVal := fun s =>
+          match s with
+          | "has_avx512f" => c.hasAvx512f
+          | "has_avx512bw" => c.hasAvx512bw
+          | "has_avx512vl" => c.hasAvx512vl
+          | "has_avx512vnni" => c.hasAvx512Vnni
+          | "has_avx2" => c.hasAvx2
+          | "has_fma" => c.hasFma
+          | "has_f16c" => c.hasF16c
+          | "has_avxvnni" => c.hasAvxVnni
+          | _ => false }
+    evalU64 env (match irQ38SelectCpuIsaTier1309Fn.body with
+      | .retU64 e => e | .retBool _ => .lit 0) = cpuIsaTierToCode (selectCpuIsaTier c) := by
+  cases c with
+  | mk a2 fm f16 avn a5f a5b a5v a5n =>
+    cases a2 <;> cases fm <;> cases f16 <;> cases avn <;>
+    cases a5f <;> cases a5b <;> cases a5v <;> cases a5n <;> rfl
+
+theorem ir_q38_z24_block_offsets_in_record_1309 (env : Env)
+    (hOk : evalBool env (match irQ38Z24BlockOffsets1309Fn.body with
+      | .retBool e => e | .retU64 _ => .lit false) = true)
+    (hNoOv : env.u64Val "g_start" + env.u64Val "n_groups" ≤ u64MaxNat) :
+    let endG := env.u64Val "g_start" + env.u64Val "n_groups"
+    endG * 16 ≤ z24NibbleBytes ∧
+    z24NibbleBytes + endG * 2 ≤ z24NibbleBytes + z24Lo16Bytes ∧
+    z24NibbleBytes + z24Lo16Bytes + endG ≤ z24RecordBytes := by
+  simp only [irQ38Z24BlockOffsets1309Fn, evalBool] at hOk
+  have hLe := of_decide_eq_true hOk
+  simp only [evalU64, satAdd64, z24MaxGroups1309, z24NibbleBytes, z24Lo16Bytes, z24RecordBytes] at hLe ⊢
+  have h51200 : Nat.min u64MaxNat 51200 = 51200 := by decide
+  rw [h51200] at hLe
+  simp only [Nat.min_def] at hLe
+  split at hLe <;> omega
+
+theorem ir_q38_hybrid_cpu_expert_split_bounded_1309 (env : Env) :
+    let nCpu := evalU64 env (match irQ38HybridCpuExpertSplit1309Fn.body with
+      | .retU64 e => e | .retBool _ => .lit 0)
+    nCpu ≤ env.u64Val "num_pairs" ∧
+    (env.boolVal "is_spilled" = false → nCpu = 0) := by
+  simp only [irQ38HybridCpuExpertSplit1309Fn, evalU64, evalBool, u64MaxNat]
+  refine ⟨?_, ?_⟩
+  · by_cases h : env.boolVal "is_spilled" = true
+    · simp only [h, ite_true]
+      exact Nat.min_le_right _ _
+    · simp only [h]
+      exact Nat.zero_le _
+  · intro hFalse
+    simp [hFalse]
+
+theorem ir_q38_hybrid_ring_slot_disjoint_1309 (env : Env) :
+    let s := evalU64 env (match irQ38HybridRingSlot1309Fn.body with
+      | .retU64 e => e | .retBool _ => .lit 0)
+    s < 2 ∧ (env.u64Val "step" + 1) % 2 ≠ s := by
+  simp [irQ38HybridRingSlot1309Fn, evalU64, u64MaxNat]
+  omega
+
+theorem q38_cpu_moe_constants_consistent_1309 :
+    q38ExpertTotalBytes1309 = 3 * z24RecordBytes ∧
+    z24RecordBytes = z24NibbleBytes + z24Lo16Bytes + z24Hi8Bytes ∧
+    q38Groups32Up1309 * 32 = 2560 ∧
+    q38Groups32Dn1309 * 32 = 640 ∧
+    0 < q38CpuMaxPoolWarm1309 := by
+  decide
 
 end LeanSonic.Proofs.CpuAvxMoe
