@@ -296,8 +296,16 @@ impl NcMacroPrefillScratch {
         let (free_bytes, _) = ctx.mem_info().unwrap_or((0, 0));
         // True fixed scratch (sub_b=512 + wave_mid + idx_topk + mtp): ~168 MiB + idx_scores
         let base_fixed: usize = 172 * 1024 * 1024 + (NC_MACRO_IDX_SUB_B * max_ctx * 4);
-        // Choose `n_stage_slots` in {8, 6, 4, 2} while keeping `b_macro = 16384` (~700 MiB) intact!
-        let macro16k_bytes: usize = 16384 * 45 * 1024;
+        // Choose `n_stage_slots` in {8, 6, 4, 2} while keeping the desired macro window intact
+        // (`#1303`: respect actual `free_bytes` even for `desired_tokens < 12288` on 16 GB GPUs!).
+        let desired_macro_b = if desired_tokens <= 4096 {
+            desired_tokens.next_multiple_of(NC_MACRO_SUB_B).min(4096)
+        } else if desired_tokens >= 12288 {
+            16384
+        } else {
+            8192
+        };
+        let desired_macro_bytes: usize = desired_macro_b * 45 * 1024;
         let slot_bytes = NcColdStageRing::bytes_per_slot();
         let n_stage_slots = if !is_offloaded {
             0usize
@@ -305,7 +313,7 @@ impl NcMacroPrefillScratch {
             let mut chosen = 2usize;
             for cand in [8usize, 6, 4, 2] {
                 let need = base_fixed + cand * slot_bytes + 48 * 1024 * 1024;
-                if desired_tokens < 12288 || free_bytes >= need + macro16k_bytes {
+                if free_bytes >= need + desired_macro_bytes {
                     chosen = cand;
                     break;
                 }
@@ -2386,6 +2394,14 @@ impl NemoChonkGpuEngine {
                     self.ctx.sync_compute()?;
                     let mut out_bytes = [0u8; 4];
                     self.out_tok_dev.copy_to_host_bytes(&mut out_bytes)?;
+                    // Issue #1303: On tight-VRAM GPUs (`free < low_wm`), immediately release
+                    // macro prefill scratch before decode so lazy `verify_ckpt` and desktop apps
+                    // never OOM (`0-ULP` exact; `verify_idx_share` falls back cleanly).
+                    if let Ok((free_after, _)) = self.ctx.mem_info() {
+                        if free_after < crate::generated_spec::NC_ELASTIC_LOW_WM_BYTES_1303_SSOT {
+                            self.macro_prefill = None;
+                        }
+                    }
                     return Ok(u32::from_le_bytes(out_bytes));
                 }
             }

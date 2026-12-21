@@ -56,6 +56,7 @@ import LeanSonic.Proofs.MuseGlimmerV381PerfSsot
 import LeanSonic.Proofs.MuseGlimmer16GbRecipe
 import LeanSonic.Proofs.MuseGlimmerBasinStageReuse1298
 import LeanSonic.Proofs.NemoChonkVerifyIdxShare1292
+import LeanSonic.Proofs.NemoChonkElasticVram1303
 
 open LeanSonic
 open LeanSonic.Proofs
@@ -834,6 +835,18 @@ def emitRustSpec : String :=
     , "pub const NC_VERIFY_IDX_SHARE_ALIGN_1292_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkVerifyIdxShare1292.ncVerifyIdxShareAlign1292 ++ ";"
     , "pub const NC_VERIFY_IDX_SHARE_CTA_KEYS_1292_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkVerifyIdxShare1292.ncVerifyIdxShareCtaKeys1292 ++ ";"
     , "pub const NC_VERIFY_IDX_HIST_BINS_1292_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkVerifyIdxShare1292.ncVerifyIdxHistBins1292 ++ ";"
+    , "pub const NC_16GB_TIER_MAX_VRAM_BYTES_1303_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkElasticVram1303.nc16GbTierMaxVramBytes1303 ++ ";"
+    , "pub const NC_OFFLOAD_HEADROOM_16GB_BYTES_1303_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkElasticVram1303.ncOffloadHeadroom16GbBytes1303 ++ ";"
+    , "pub const NC_ELASTIC_LOW_WM_BYTES_1303_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkElasticVram1303.ncElasticLowWmBytes1303 ++ ";"
+    , "pub const NC_ELASTIC_HIGH_WM_BYTES_1303_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkElasticVram1303.ncElasticHighWmBytes1303 ++ ";"
+    , "pub const NC_ELASTIC_STEP_SLOTS_1303_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkElasticVram1303.ncElasticStepSlots1303 ++ ";"
+    , "pub const NC_ELASTIC_SAMPLE_INTERVAL_1303_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkElasticVram1303.ncElasticSampleInterval1303 ++ ";"
+    , "pub const NC_ELASTIC_COOLDOWN_STEPS_1303_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkElasticVram1303.ncElasticCooldownSteps1303 ++ ";"
+    , "pub const NC_ELASTIC_MIN_SLOTS_1303_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkElasticVram1303.ncElasticMinSlots1303 ++ ";"
+    , "pub const NC_ELASTIC_VMM_GRANULE_BYTES_1303_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkElasticVram1303.ncElasticVmmGranuleBytes1303 ++ ";"
+    , "pub const NC_ELASTIC_ACTION_HOLD_1303_SSOT: u64 = " ++ toString LeanSonic.Proofs.NemoChonkElasticVram1303.ncElasticActionHold1303 ++ ";"
+    , "pub const NC_ELASTIC_ACTION_SHRINK_1303_SSOT: u64 = " ++ toString LeanSonic.Proofs.NemoChonkElasticVram1303.ncElasticActionShrink1303 ++ ";"
+    , "pub const NC_ELASTIC_ACTION_GROW_1303_SSOT: u64 = " ++ toString LeanSonic.Proofs.NemoChonkElasticVram1303.ncElasticActionGrow1303 ++ ";"
     , ""
     , "/// SSOT Qwen3.8/Qwen4 Looped Adapter, DMTP & SuffixDrafter constants (`#1259`)."
     , "pub const Q38_LOOP_CORE_START_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38LoopCoreStart1259 ++ ";"
@@ -2065,6 +2078,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.MuseGlimmer16GbRecipe.museGlimmer16GbRecipeFns ++
         LeanSonic.Proofs.MuseGlimmerBasinStageReuse1298.museGlimmerBasinStageReuse1298Fns ++
         LeanSonic.Proofs.NemoChonkVerifyIdxShare1292.nemoChonkVerifyIdxShare1292Fns ++
+        LeanSonic.Proofs.NemoChonkElasticVram1303.nemoChonkElasticVram1303Fns ++
         LeanSonic.Proofs.EngramPleSsot1296.engramPleSsot1296Fns ++
         LeanSonic.Proofs.SpecVerify.PatternExtrap1297.patternExtrap1297Fns ++
         LeanSonic.Proofs.servingSpecTail1210Fns))

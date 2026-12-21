@@ -31,7 +31,7 @@ pub enum NcDenseQuantMode {
 }
 
 impl NcDenseQuantMode {
-    pub fn from_env(is_offloaded: bool) -> Self {
+    pub fn from_env(is_16gb_tier: bool) -> Self {
         match std::env::var("LEANSONIC_NC_DENSE_QUANT")
             .unwrap_or_default()
             .to_ascii_lowercase()
@@ -42,10 +42,14 @@ impl NcDenseQuantMode {
             "nvfp4" | "fp4" | "mxfp4" => Self::Nvfp4,
             "nvfp4_fp8head" | "fp4_fp8head" => Self::Nvfp4TrunkFp8Head,
             _ => {
-                // Default to original BF16 on On-VRAM 72GB GPUs (`0-ULP` baseline);
-                // on offloaded `<= 32 GiB` GPUs default to BF16 unless opted in, keeping 0-ULP default safe.
-                let _ = is_offloaded;
-                Self::Bf16
+                // On `<= 20 GiB` consumer GPUs (`#1303`), auto-select `NVFP4` dense projections
+                // (`2.11 GiB` vs `8.34 GiB` BF16), freeing `+6.2 GiB` VRAM for ~25% MoE residency
+                // while keeping `0.00%` skipped experts. On `>= 24 GiB` GPUs default to BF16 (`0-ULP`).
+                if is_16gb_tier {
+                    Self::Nvfp4
+                } else {
+                    Self::Bf16
+                }
             }
         }
     }

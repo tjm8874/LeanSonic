@@ -1384,6 +1384,86 @@ impl VmmBuffer {
         Ok(count)
     }
 
+    /// Allocates and maps one fresh RW physical granule without zero-initializing (`#1303` elastic
+    /// expert cache — every slot is written via H2D before any kernel reads it).
+    fn map_new_rw_uninit(&mut self, g: usize) -> Result<(), String> {
+        let map_fn = self
+            .ctx
+            .api
+            .cuMemMap
+            .ok_or_else(|| "cuMemMap unavailable".to_string())?;
+        let granule = VmmGranule::alloc(&self.ctx, self.granule_size)?;
+        let va = self.ptr + (g * self.granule_size) as u64;
+        unsafe {
+            check_cu(
+                map_fn(va, self.granule_size, 0, granule.handle(), 0),
+                "cuMemMap(rw_uninit)",
+            )?;
+        }
+        if let Err(e) = self.set_access_range(g, 1, CU_MEM_ACCESS_FLAGS_PROT_READWRITE) {
+            if let Some(unmap_fn) = self.ctx.api.cuMemUnmap {
+                unsafe {
+                    let _ = unmap_fn(va, self.granule_size);
+                }
+            }
+            return Err(e);
+        }
+        self.slots[g] = Some(VmmMappedGranule {
+            granule,
+            read_only: false,
+        });
+        Ok(())
+    }
+
+    /// Ensures `[0, end_bytes)` is physically mapped RW (uninitialized for newly mapped granules),
+    /// rolling back any granules mapped in this call if `cuMemCreate`/`cuMemMap` fails (`#1303`).
+    /// Returns the number of newly allocated physical bytes.
+    pub fn ensure_mapped_rw_bytes_uninit(&mut self, end_bytes: usize) -> Result<usize, String> {
+        let clamped = end_bytes.min(self.reserved_bytes);
+        let target_g = if clamped == 0 {
+            0
+        } else {
+            clamped.div_ceil(self.granule_size).min(self.slots.len())
+        };
+        let mut newly_mapped: Vec<usize> = Vec::new();
+        for g in 0..target_g {
+            if self.slots[g].is_none() {
+                if let Err(e) = self.map_new_rw_uninit(g) {
+                    for &rg in newly_mapped.iter().rev() {
+                        let _ = self.unmap_granule(rg);
+                    }
+                    return Err(e);
+                }
+                newly_mapped.push(g);
+            }
+        }
+        Ok(newly_mapped.len() * self.granule_size)
+    }
+
+    /// Unmaps and physically releases every granule at or beyond `ceil(keep_bytes / granule_size)`,
+    /// immediately returning physical VRAM to the CUDA driver / OS (`#1303`).
+    /// Returns the number of physical bytes released.
+    pub fn trim_to_bytes(&mut self, keep_bytes: usize) -> Result<usize, String> {
+        let keep_g = if keep_bytes == 0 {
+            0
+        } else {
+            keep_bytes.div_ceil(self.granule_size).min(self.slots.len())
+        };
+        let mut freed_g = 0usize;
+        for g in keep_g..self.slots.len() {
+            if self.slots[g].is_some() {
+                self.unmap_granule(g)?;
+                freed_g += 1;
+            }
+        }
+        Ok(freed_g * self.granule_size)
+    }
+
+    /// Total physical VRAM bytes currently mapped into this `VmmBuffer`.
+    pub fn mapped_bytes(&self) -> usize {
+        self.slots.iter().filter(|s| s.is_some()).count() * self.granule_size
+    }
+
     /// Releases all shared read-only mappings on `pos = 0` reset without triggering CoW copies (`#808`).
     pub fn drop_shared(&mut self) -> Result<usize, String> {
         let mut dropped = 0usize;
@@ -1629,6 +1709,33 @@ impl DeviceBuf {
             return vmm.release_all();
         }
         Ok(0)
+    }
+
+    /// Ensures `[0, end_bytes)` is physically mapped RW on an elastic VMM buffer (`#1303`).
+    /// Returns newly allocated physical bytes (0 for non-VMM buffers).
+    pub fn vmm_ensure_mapped_rw_bytes_uninit(&mut self, end_bytes: usize) -> Result<usize, String> {
+        if let Some(vmm) = self.vmm_mut() {
+            return vmm.ensure_mapped_rw_bytes_uninit(end_bytes);
+        }
+        Ok(0)
+    }
+
+    /// Physically unmaps and releases tail VMM granules beyond `keep_bytes` back to the OS (`#1303`).
+    /// Returns released physical bytes (0 for non-VMM buffers).
+    pub fn vmm_trim_to_bytes(&mut self, keep_bytes: usize) -> Result<usize, String> {
+        if let Some(vmm) = self.vmm_mut() {
+            return vmm.trim_to_bytes(keep_bytes);
+        }
+        Ok(0)
+    }
+
+    /// Returns physical VRAM bytes currently backing this buffer (mapped VMM bytes or `byte_len`).
+    pub fn physical_vram_bytes(&self) -> usize {
+        if let Some(vmm) = self.vmm_ref() {
+            vmm.mapped_bytes()
+        } else {
+            self.byte_len
+        }
     }
 
     /// Zeroes mapped RW sub-ranges within `[start_byte, end_byte)` for VMM buffers, or performs
