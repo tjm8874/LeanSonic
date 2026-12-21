@@ -77,6 +77,8 @@ python3 tools/audit_ptx_lean.py --self-test
 python3 tools/audit_ptx_lean.py
 python3 tools/audit_constant_provenance.py --self-test
 python3 tools/audit_constant_provenance.py
+python3 tools/audit_ffi_aliasing.py --self-test
+python3 tools/audit_ffi_aliasing.py
 
 if [[ "${RUN_CUDA_SASS:-0}" == "1" ]] && command -v nvcc >/dev/null 2>&1; then
   echo "==> [Gate 2b] Blackwell sm_120a / sm_121a Cubin Spill & SASS Audit (from ci/cuda_audit_targets.json)"

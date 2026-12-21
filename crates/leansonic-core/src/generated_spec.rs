@@ -799,6 +799,13 @@ pub const NC_CPU_MOE_W2_CHUNKS_PER_EXP_1312_SSOT: usize = 24;
 pub const NC_MTP_KV_ROW_OFFSET_1304_SSOT: usize = 4096;
 pub const NC_MTP_KV_ROWS_1304_SSOT: usize = 512;
 
+/// SSOT Rust ⇄ CUDA/C FFI Pointer Provenance & Tree Borrows constants (`#1318`).
+pub const FFI_BORROW_PERM_RESERVED_1318_SSOT: u64 = 0;
+pub const FFI_BORROW_PERM_ACTIVE_1318_SSOT: u64 = 1;
+pub const FFI_BORROW_PERM_FROZEN_1318_SSOT: u64 = 2;
+pub const FFI_BORROW_PERM_DISABLED_1318_SSOT: u64 = 3;
+pub const FFI_BORROW_MAX_INFLIGHT_SPANS_1318_SSOT: usize = 64;
+
 /// SSOT Qwen3.8/Qwen4 Looped Adapter, DMTP & SuffixDrafter constants (`#1259`).
 pub const Q38_LOOP_CORE_START_SSOT: usize = 16;
 pub const Q38_LOOP_CORE_END_SSOT: usize = 32;

@@ -82,5 +82,6 @@ import LeanSonic.Proofs.MuseGlimmerBasinStageReuse1298
 import LeanSonic.Proofs.NemoChonkVerifyIdxShare1292
 import LeanSonic.Proofs.NemoChonkElasticVram1303
 import LeanSonic.Proofs.NemoChonk16GbTuning1313
+import LeanSonic.Proofs.FfiBorrowContract
 import LeanSonic.Proofs.EngramPleSsot1296
 import LeanSonic.Export.PlanFfi

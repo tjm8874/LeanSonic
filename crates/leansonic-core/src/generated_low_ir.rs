@@ -6889,6 +6889,38 @@ pub const fn nc_cpu_moe_default_threads_1313_ir(avail: u64, use_avx512: bool, us
     (if ((avail) <= (1u64)) { 1u64 } else { (if ((!(use_avx512)) && use_avx2) { (if ((8u64) <= (avail)) { ({ let _a = (avail).saturating_sub(4u64); let _b = 12u64; if _a <= _b { _a } else { _b } }) } else { (avail).saturating_sub(1u64) }) } else { ({ let _a = avail; let _b = ({ let _a = 1u64; let _b = ({ let _a = (match (avail).checked_div(2u64) { Some(v) => v, None => 0u64 }); let _b = 12u64; if _a <= _b { _a } else { _b } }); if _a >= _b { _a } else { _b } }); if _a <= _b { _a } else { _b } }) }) })
 }
 
+/// SSOT #1318: validates that an FFI host/device byte span is empty or non-null and non-wrapping in u64.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ffi_span_valid_1318_ir(base_addr: u64, byte_len: u64) -> bool {
+    (((byte_len) == (0u64)) || (((base_addr) != (0u64)) && ((byte_len) <= ((18446744073709551615u64).saturating_sub(base_addr)))))
+}
+
+/// SSOT #1318: verifies two concurrent FFI spans are non-aliasing (shared reads or disjoint valid byte ranges).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ffi_spans_non_aliasing_1318_ir(base_a: u64, len_a: u64, mut_a: bool, base_b: u64, len_b: u64, mut_b: bool) -> bool {
+    (((!(mut_a)) && (!(mut_b))) || ((((len_a) == (0u64)) || ((len_b) == (0u64))) || (((base_a) != (0u64)) && (((base_b) != (0u64)) && (((len_a) <= ((18446744073709551615u64).saturating_sub(base_a))) && (((len_b) <= ((18446744073709551615u64).saturating_sub(base_b))) && ((((base_a).saturating_add(len_a)) <= (base_b)) || (((base_b).saturating_add(len_b)) <= (base_a)))))))))
+}
+
+/// SSOT #1318: Tree Borrows single-step pointer-tag permission transition for FFI provenance tracking.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ffi_tree_borrow_step_1318_ir(perm_code: u64, is_write: bool, is_foreign: bool, is_protected: bool) -> u64 {
+    (if ((3u64) <= (perm_code)) { 3u64 } else { (if is_foreign { (if is_write { 3u64 } else { (if ((perm_code) == (1u64)) { (if is_protected { 3u64 } else { 2u64 }) } else { perm_code }) }) } else { (if is_write { (if ((perm_code) == (2u64)) { 3u64 } else { 1u64 }) } else { perm_code }) }) })
+}
+
+/// SSOT #1318: verifies whether a Rust reborrow under an FFI tag is permitted given in-flight DMA state.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ffi_reborrow_allowed_1318_ir(perm_code: u64, in_flight: bool, span_is_mut: bool, reborrow_is_mut: bool) -> bool {
+    (((perm_code) < (3u64)) && ((!((in_flight && (span_is_mut || reborrow_is_mut)))) && (!((reborrow_is_mut && ((perm_code) == (2u64)))))))
+}
+
 /// SSOT #1296: 4-bit PLE compressed row bytes `(dim / 32) * 18` (`ple_quant.rs`).
 #[inline]
 #[rustfmt::skip]
