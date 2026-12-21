@@ -29,9 +29,9 @@ Verified with `compute-sanitizer --padding 65536` (`0 errors`), `8,406` Lean 4 t
   - **Where `Basalt v0.8.0` leads (`Qwen4-35B-A3B`)**: `PRO 5000 INT8` `conv` (`511.9` vs `488.3`, `-4.6%`; window time `5.02` vs `5.23 ms/w`, gap is window count `105w` vs `94–101w`), `PRO 4500 INT8` `conv` (`396.8` vs `389.8`), default `0-ULP` `16K/64K NVFP4` (`27,766` vs `27,720` / `26,560` vs `26,096`), and `16 GB` `Official NVFP4` (`#1191` opt-in unified cache).
 - **Reproduce & Full Receipts**: **[1-Command Repro (`tools/repro_headline.sh`)](./docs/benchmarks/README.md)** · [**`v3.8.0` `Mistral-5-Nano` Report**](./docs/releases/v3.8.0_report.md) ([Receipt](./docs/benchmarks/nemochonk_pro4500_basalt490_20261220.md)) · [**`v3.7.0` Muse-Glimmer 3-Way**](./docs/releases/v3.7.0_report.md) ([`PRO 5000`](./docs/benchmarks/muse_glimmer_3way_v370_pro5000.json) / [`PRO 4500`](./docs/benchmarks/muse_glimmer_3way_v370_pro4500.json)) · [**`v3.6.0` `Qwen4`**](./docs/benchmarks/rival_basalt_080_qwen4_20261218.md) · [**`v3.5.0`**](./docs/benchmarks/rival_basalt_080_qwen4_20261217_v350.md) · [**`v3.4.0`**](./docs/benchmarks/rival_basalt_080_qwen4_20261217.md).
 
-### 2. Real 16 GB Consumer Tier (`NVIDIA GeForce RTX 5070 Ti 16 GB`, `v3.3.0`)
+### 2. Real 16 GB Consumer Tier (`NVIDIA GeForce RTX 5070 Ti 16 GB`, `v3.3.0–v3.8.1`)
 
-Two verified modes on physical `RTX 5070 Ti 16 GB` (`583 MiB` active desktop VRAM, `100% 0-ULP`, `0 OOM`, `memcheck 0 errors`): **Zero-Spill Speed (`FLIST 3.0 bpw`, `40/40 VRAM` Zero-Spill — `DFlash2` surges to `499.4 tok/s` `struct` [`+11.0%` vs `v2.26.0`], `C=4` `510.5 tok/s` [`+7.0%`, `127.6/slot`], `16K` Decode `179.3` [`+8.9%`], `16K` Prefill `11,499`, Solo `177.5`)** and **Max-Accuracy & Ultra-Long Context (`Official NVFP4` `KLD 0.0015`, `26/40 VRAM` — Solo `190.9 tok/s`, `C=4` `497.9 tok/s`, `16K` Prefill `10,195` `auto` / `10,167` `0-ULP`, `DFlash2` `214.6` `struct`, `#808` VMM CoW `C=4 32K` `9.56×` TTFT, `#870` TC QSA `1.70×–2.10×`, `#838` `BF16` Engram SSD KLD `-10.1%` + BasinKV `2M–20M`)**:
+Three verified modes on physical `RTX 5070 Ti 16 GB` (`583 MiB` active desktop VRAM, `100% 0-ULP`, `0 OOM`, `memcheck 0 errors`): **Zero-Spill Speed (`Qwen4 FLIST 3.0 bpw`, `40/40 VRAM` — `DFlash2` `499.4 tok/s` `struct`, `C=4` `510.5`, `16K` Prefill `11,499`, Solo `177.5`)**, **Max-Accuracy & Ultra-Long Context (`Qwen4 Official NVFP4`, `26/40 VRAM` — Solo `190.9`, `C=4` `497.9`, `16K` `10,195`, VMM CoW `C=4 32K` `9.56×`, `BF16` Engram SSD + BasinKV `2M–20M`)**, and **`Muse-Glimmer-1.5-30B-NVFP4` ([16 GB Recipe](./docs/MUSE_GLIMMER_16GB_RECIPE.md): `41/52` async offload + `DFlash2` + `BasinKV`, peak `14.56 GiB`, `16K` `3,165` / `64K` `2,273 tok/s`, `#1298` `64K` decode `91.8–121.8 tok/s`)**:
 
 ![RTX 5070 Ti 16GB v3.3.0 Benchmark Infographic](./docs/benchmarks/rtx5070ti_16gb_v330.svg)
 
@@ -113,11 +113,12 @@ Full VRAM-tiered setup, lossless text-only repacking (`python3 tools/pack_inklin
 
 | Model / Drafter | Official Hugging Face Source | Native Format / Notes | Target VRAM |
 | :--- | :--- | :--- | :---: |
+| **Mistral-5-Nano (`NemoChonk-Nano-95B-A7B`)** | https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview | Algebraic `MXFP4→NVFP4` (`32` GDP + `8` DSA, `512` MoE + built-in 3-tok `MTP` + `DualSlotReplaySSM`, `INT8` 64K KV; `28.5 GiB` offload / `48.5 GiB` resident) | **32 – 72 GB+** |
 | **Qwen4-35B-A3B-NVFP4** | https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4 | ModelOpt NVFP4 MoE + `Preset B`/`A` (`20.09 GiB` VRAM; `16 GB` Bevy Spill + `--engram-ssd`, `1M` ctx on `32 GB` via `--kv nvfp4`) | **16 – 32 GB+** |
 | **Qwen4-35B-A3B-Dflash2** | https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2 | 5-layer Block-Diffusion drafter (`--drafter <dir>` + `TAPS`/`CurveK` `--spec auto`, Batched `C=1..32`, `0-ULP`) | +0.8 GB |
 | **Qwen4-35B-A3B-FP8 (Official)** | https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8 | Official OCP FP8 E4M3fn MoE + FP8 PLE Engram (`40/40` VRAM, up to `1M` FP16/NVFP4 KV on 72 GB) | 48 – 96 GB |
 | **Qwen4-35B-A3B (BF16 Source)** | https://huggingface.co/Qwen/Qwen4-35B-A3B | Unquantized BF16 input for `leansonic quantize-flist` (`5.0 bpw` / `3.0 bpw`) | 16 GB+ (FLIST) |
-| **Muse-Glimmer-1.5-30B-NVFP4** | https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4 | Native ModelOpt NVFP4 52L (`3:1` SWA + Global NoPE, `16.14 GiB` weights / `21.2–21.7 GiB` @ `128K`, `C=1..16` & opt-in `BasinKV` `2.1M` ctx) | **24 – 32 GB+** |
+| **Muse-Glimmer-1.5-30B-NVFP4** | https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4 | Native ModelOpt NVFP4 52L (`3:1` SWA + Global NoPE, `14.67 GiB` unified weights, `C=1..16`, `BasinKV` `2.1M` ctx; [16 GB Recipe](./docs/MUSE_GLIMMER_16GB_RECIPE.md)) | **16 – 32 GB+** |
 | **Muse-Glimmer-1.5-30B-NVFP4-assistant** | https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant | 5-layer NVFP4 `DFlash-2` drafter (`block=16`, auto-discovered from sibling `*-assistant` dir or `LEANSONIC_DFLASH2_DIR`, Batched `C=1..16`) | +~2 GiB |
 | **Inkling-2-Mini (Official)** | https://huggingface.co/thinkingmachines/Inkling-2-Mini | NVFP4 + MXFP8 + BF16 (`24 → 48` Looped visits, `tiktoken/`, `mtp.safetensors`) | 24 – 32 GB+ |
 | **Inkling-2-Mini DFlash 2** | https://huggingface.co/incoai/Inkling-2-Mini-DFlash2 | 5-layer Block-Diffusion drafter (`LEANSONIC_DFLASH2_DIR` / `--drafter`) | +1.0 GB |
@@ -162,7 +163,7 @@ Runtime configuration is unified into a **Lean 4-verified, zero-dependency Self-
                                        ▼
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ Layer 3: Minimalist Rust Runtime & Blackwell PTX (`crates/`, `kernels/`)     │
-│  • Isolated model backends (`inkling2`/`qwen38`/`qwen4`/`muse_glimmer`, 0x)  │
+│  • 5 isolated backends (`inkling2`/`qwen38`/`qwen4`/`muse_glimmer`/`nemochonk`) │
 │  • W4A4/W8A8 Stream-K, NVFP4 QSA KV, Bevy Runahead, StateTier, & Engram SSD  │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```

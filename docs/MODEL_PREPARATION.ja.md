@@ -2,7 +2,7 @@
 
 **[English Guide](./MODEL_PREPARATION.md)** | [日本語ガイド](./MODEL_PREPARATION.ja.md)
 
-本ガイドでは、**LeanSonic (`v3.7.0`)** がサポートする元モデルの公式 URL 一覧、GPU VRAM 容量別の推奨パック早見表、およびダウンロード〜変換・ドラフター配置〜動作確認までの最短手順をまとめています。
+本ガイドでは、**LeanSonic (`v3.8.1`)** がサポートする元モデルの公式 URL 一覧、GPU VRAM 容量別の推奨パック早見表、およびダウンロード〜変換・ドラフター配置〜動作確認までの最短手順をまとめています。
 
 ---
 
@@ -10,11 +10,12 @@
 
 | モデル / コンポーネント | 公式リポジトリ URL | 形式 / 精度 | 容量目安 | 用途 |
 | :--- | :--- | :--- | :---: | :--- |
+| **Mistral-5-Nano（`NemoChonk-Nano-95B-A7B-Preview`）** | https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview | 公式 MXFP4 MoE（`512` エキスパート、ロード時 `MXFP4→NVFP4` 代数変換）+ `32` GDP + `8` DSA + 内蔵 3-tok `MTP` + Tekken | 約 59 GB | **32〜72 GB+ GPU 推奨**（32 GB 時 Clock-LFU オフロード `28.5 GiB` / 72 GB 時全層常駐 `48.5 GiB`、`INT8` 64K KV `< 330 MiB`、`0-ULP` `DualSlotReplaySSM`） |
 | **Qwen4-35B-A3B-FP8（公式 FP8）** | https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8 | ネイティブ OCP FP8 E4M3fn（`128×128` ブロックスケール）+ BF16 Dense + FP8 Engram | 約 57 GB | **48〜96 GB GPU 推奨**（`34.9 GiB` VRAM、72 GB で `1M` FP16 KV、`10K+ tok/s` Prefill、再量子化不要でそのまま推論） |
 | **Qwen4-35B-A3B-NVFP4（ModelOpt）** | https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4 | ネイティブ ModelOpt NVFP4（`4`-bit E2M1 + `16`要素 E4M3fn + `weight_scale_2`）+ BF16 Dense | 約 42 GB | **24〜32 GB GPU 推奨**（`21.8 GiB` VRAM、`40/40` 全層常駐、再量子化不要） |
 | **Qwen4-35B-A3B（公式 BF16）** | https://huggingface.co/Qwen/Qwen4-35B-A3B | フル BF16（33 シャード、38.15 GiB Engram 同梱） | 約 106 GB | BF16 リファレンス推論（約 `64.6 GiB` VRAM）および `leansonic quantize-flist` 入力ソース（32 GB 向け `5.0 bpw` / 16 GB ゼロスピル向け `3.0 bpw`） |
 | **Qwen4-35B-A3B-Dflash2 ドラフター** | https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2 | 5 層ブロック拡散 BF16（`model.safetensors`、`395M` パラメータ） | 約 0.8 GB | Qwen4 向け 8 トークン一括ブロック拡散ドラフター（`--drafter <dir> --spec auto`、`0-ULP` `CurveK` 動的制御対応） |
-| **Muse-Glimmer-1.5-30B-NVFP4（公式）** | https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4 | ネイティブ ModelOpt NVFP4 52 層（`3:1` SWA `W=2048` + Global NoPE、GQA 16:1、`CenteredRMSNorm`） | 約 17 GB | **24〜72 GB+ GPU 推奨**（重み `16.14 GiB` / `128K` 時 `21.2〜21.7 GiB`、`C=1..16` 連続バッチ、32 GB でオプトイン `BasinKV` `2.1M` 文脈） |
+| **Muse-Glimmer-1.5-30B-NVFP4（公式）** | https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4 | ネイティブ ModelOpt NVFP4 52 層（`3:1` SWA `W=2048` + Global NoPE、GQA 16:1、`CenteredRMSNorm`） | 約 17 GB | **16〜72 GB+ GPU 推奨**（統一重み `14.67 GiB`・16 GB は [16 GB GPU レシピ](./MUSE_GLIMMER_16GB_RECIPE.ja.md)・`128K` 時 `21.2〜21.7 GiB`、`C=1..16`・32 GB で `BasinKV` `2.1M` 文脈） |
 | **Muse-Glimmer-1.5-30B-NVFP4-assistant** | https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant | 5 層 NVFP4 `DFlash-2`（`model.safetensors`、`block=16`、ターゲット `[1,13,25,37,49]`） | 約 2 GB | 兄弟ディレクトリ `<weights_dir>-assistant` または `LEANSONIC_DFLASH2_DIR` から自動検出；`C=1..16` 完全バッチ＆適応 `verify_k` (`16/8/4`) 対応 |
 | **Inkling-2-Mini（公式）** | https://huggingface.co/thinkingmachines/Inkling-2-Mini | NVFP4 + MXFP8 + BF16（マルチモーダル） | 約 20 GB | そのまま推論、軽量テキストパック変換（`tools/pack_inkling_text.py`）。`tiktoken/` および DSpark 用 `mtp.safetensors` を同梱 |
 | **Inkling-2-Mini（未量子化 BF16）** | https://huggingface.co/orcarouter/Inkling-2-Mini-abliterated | フル BF16 | 約 53.5 GB | `leansonic quantize-flist` の入力ソース（16 GB ゼロスピル対応の 13〜15 GB FLIST `3.0〜3.5 bpw` パック生成用） |
@@ -30,8 +31,8 @@
 | VRAM 容量 | 代表的な Blackwell GPU | 推奨モデル ＆ パック | VRAM / Host RAM 目安 |
 | :--- | :--- | :--- | :--- |
 | **16 GB** | RTX 5070 Ti, RTX 5060 Ti 16 GB, RTX 5080 | **Muse-Glimmer-1.5-30B-NVFP4 + 5 層 `DFlash-2` + `BasinKV`**（[**16 GB GPU レシピ**](./MUSE_GLIMMER_16GB_RECIPE.ja.md)：自動 `41/52` VRAM＋`11` 層非同期ダブルバッファ退避、コード `35.9〜43.2 tok/s`・JSON `64.0〜77.8 tok/s`・`16K` `3,165` / `64K` `2,273 tok/s` Prefill・`0-ULP`）<br>**Qwen4-35B-A3B-NVFP4（標準推奨・FLIST 3.0 bpw 比 3.75× 高速）**（`27/40` VRAM + `13/40` Bevy Spill + `--kv nvfp4 --engram-ssd`、`16K` `60.3 tok/s` / `C=8` `219.5 tok/s`）<br>**Inkling-2-Mini FLIST `3.0 / 3.5 bpw`**（`24/24` ゼロスピル） | ピーク `14.56〜14.97 GiB` VRAM（`BasinKV` 主メモリ `93〜433 MiB`）<br>`14.6 GiB` VRAM（+ `0.25 GiB` SSD キャッシュ、32 GB RAM で `512K×4=2M`）<br>`11.3〜14.0 GiB` VRAM |
-| **24 〜 32 GB** | RTX 5090, RTX PRO 4500 32 GB | **Muse-Glimmer-1.5-30B-NVFP4 + 5 層 `DFlash-2`**（`C=1` `239.6 tok/s` / `58.0 ms` TTFT、`16K` Prefill `7,197 tok/s`、`C=16` `1,132.7 tok/s`、`LEANSONIC_MG_BASIN_KV=1` で `2.1M` 文脈）<br>**Qwen4-35B-A3B-NVFP4**（`40/40` 全層 VRAM、`1M` NVFP4 KV）/ **FLIST `5.0 bpw`**<br>**Inkling-2-Mini 公式 / FLIST-v2 `4.0 / 6.0 bpw`** | 重み `16.14 GiB` / `128K` 時 `21.29 GiB` / `C=16 16K` 時 `26.17 GiB`<br>`20.1〜23.95 GiB` VRAM（+ Engram 用 Host RAM）<br>`14.7〜21.2 GiB` VRAM |
-| **48 〜 72 GB+** | RTX PRO 5000 72 GB, RTX PRO 6000 96 GB | **Muse-Glimmer-1.5-30B-NVFP4 + 5 層 `DFlash-2`**（`C=1` `329.1 tok/s` / `42.5 ms` TTFT、`16K` Prefill `9,743 tok/s`、`C=16` `1,488.9 tok/s`、`C=16 16K` 平均 TTFT `14.57 s`）<br>**Qwen4-35B-A3B-NVFP4 / 公式 FP8**（`40/40` 全層 VRAM、`1M` KV）<br>**Qwen3.8-Flash-Next FLIST `3.5 bpw`**（`83 GiB`）または **Z24 Q4** | 重み `16.14 GiB` / `128K` 時 `21.66 GiB`<br>`20.1〜34.86 GiB` VRAM（`1M` FP16 KV 時 `54.70 GiB`）<br>`43〜64 GiB` VRAM（+ Engram 用 Host RAM） |
+| **24 〜 32 GB** | RTX 5090, RTX PRO 4500 32 GB | **Mistral-5-Nano（`NemoChonk-Nano-95B-A7B`）**（`300/512` Clock-LFU 退避＋12t AVX-512 Cold MoE＋内蔵 3-tok `MTP`、`16K` `9,097 tok/s`・`64K` `8,517 tok/s`・JSON `299.6 tok/s`・`Conv 191.5`・`Prose 196.3`）<br>**Muse-Glimmer-1.5-30B-NVFP4 + 5 層 `DFlash-2`**（`C=1` `239.6 tok/s` / `58.0 ms` TTFT、`16K` Prefill `7,197 tok/s`、`C=16` `1,132.7 tok/s`、`LEANSONIC_MG_BASIN_KV=1` で `2.1M` 文脈）<br>**Qwen4-35B-A3B-NVFP4**（`40/40` 全層 VRAM、`1M` NVFP4 KV）/ **FLIST `5.0 bpw`**<br>**Inkling-2-Mini 公式 / FLIST-v2 `4.0 / 6.0 bpw`** | `28.5 GiB` VRAM（+ ピン留め Cold MoE 用 Host RAM 約 `64 GB`）<br>重み `14.67 GiB` / `128K` 時 `21.29 GiB` / `C=16 16K` 時 `26.17 GiB`<br>`20.1〜23.95 GiB` VRAM（+ Engram 用 Host RAM）<br>`14.7〜21.2 GiB` VRAM |
+| **48 〜 72 GB+** | RTX PRO 5000 72 GB, RTX PRO 6000 96 GB | **Mistral-5-Nano（`NemoChonk-Nano-95B-A7B`）**（`512/512` 全層常駐＋内蔵 3-tok `MTP`、`16K` `12,842 tok/s`・`64K` `11,888 tok/s`・JSON `378.2 tok/s`）<br>**Muse-Glimmer-1.5-30B-NVFP4 + 5 層 `DFlash-2`**（`C=1` `329.1 tok/s` / `42.5 ms` TTFT、`16K` Prefill `9,743 tok/s`、`C=16` `1,488.9 tok/s`、`C=16 16K` 平均 TTFT `14.57 s`）<br>**Qwen4-35B-A3B-NVFP4 / 公式 FP8**（`40/40` 全層 VRAM、`1M` KV）<br>**Qwen3.8-Flash-Next FLIST `3.5 bpw`**（`83 GiB`）または **Z24 Q4** | `48.5 GiB` VRAM（`512/512` 全層常駐）<br>重み `14.67 GiB` / `128K` 時 `21.66 GiB`<br>`20.1〜34.86 GiB` VRAM（`1M` FP16 KV 時 `54.70 GiB`）<br>`43〜64 GiB` VRAM（+ Engram 用 Host RAM） |
 
 ---
 
@@ -204,13 +205,38 @@ LEANSONIC_MG_BASIN_KV=1 LEANSONIC_SEQS=16 LEANSONIC_CTX=131584 \
   ./target/release/leansonic serve --weights ./weights/Muse-Glimmer-1.5-30B-NVFP4 --port 8080
 ```
 
-*（アシスタントを別パスへ置く場合は `model.safetensors` を含むディレクトリを `LEANSONIC_DFLASH2_DIR=/path/to/assistant` で指定します。`RTX PRO 5000` / `RTX PRO 4500` での `v3.7.0` 3 社対決レシートは [`docs/releases/v3.7.0_report.ja.md`](./releases/v3.7.0_report.ja.md) を参照してください。）*
+*（アシスタントを別パスへ置く場合は `model.safetensors` を含むディレクトリを `LEANSONIC_DFLASH2_DIR=/path/to/assistant` で指定します。`RTX 5070 Ti 16 GB` などの 16 GB コンシューマー GPU 向け手順は [`docs/MUSE_GLIMMER_16GB_RECIPE.ja.md`](./MUSE_GLIMMER_16GB_RECIPE.ja.md) を、`RTX PRO 5000` / `RTX PRO 4500` での `v3.7.0` 3 社対決レシートは [`docs/releases/v3.7.0_report.ja.md`](./releases/v3.7.0_report.ja.md) を参照してください。）*
+
+---
+
+### B4. Mistral-5-Nano（`NemoChonk-Nano-95B-A7B-Preview`）
+
+`mistralai/NemoChonk-Nano-95B-A7B-Preview`（ディスク約 59 GB）は 40 ブロック構成のハイブリッド MoE モデル（`32` 層 GDP rank-3 Householder 線形アテンション＋`8` 層 DSA 疎アテンション、`512` ルーテッド MoE top-10、内蔵 3 トークン MTP、Tekken トークナイザ）です。LeanSonic は公式 MXFP4 チェックポイントを再量子化なしでそのまま読み込み（ロード時 `MXFP4→NVFP4` 代数変換、`99.30%` 厳密一致）、72 GB+ GPU では全層常駐（`48.5 GiB`、`512/512` スロット/層）、32 GB GPU では Clock-LFU エキスパート退避（`28.5 GiB`、`300/512` スロット/層＋AVX-512 Cold MoE 協調、主メモリ `64 GB` 以上推奨）を自動選択します：
+
+```bash
+# 1. 公式 MXFP4 チェックポイントを取得（約 59 GB）
+hf download mistralai/NemoChonk-Nano-95B-A7B-Preview \
+  --local-dir ./weights/nemochonk-nano-95b-a7b-preview
+
+# 2. 単発推論（NemoChonk 自動検出・内蔵 3 トークン MTP + DualSlotReplaySSM）
+./target/release/leansonic --weights ./weights/nemochonk-nano-95b-a7b-preview \
+  -p "Rustで非再帰クイックソートを実装してください。" --max-tokens 256
+
+# 3. 64K 長文脈 OpenAI API サーバ起動（INT8 DSA KV < 330 MiB & NVFP4 Dense）
+LEANSONIC_NC_DENSE_QUANT=nvfp4 LEANSONIC_NC_KV_INT8=1 LEANSONIC_CTX=65536 \
+  ./target/release/leansonic serve --weights ./weights/nemochonk-nano-95b-a7b-preview \
+  --host 127.0.0.1 --port 8080
+```
+
+*（`RTX PRO 4500 32 GB` / `RTX PRO 5000 72 GB` の実測レシートは [`docs/releases/v3.8.0_report.ja.md`](./releases/v3.8.0_report.ja.md) および [`docs/benchmarks/nemochonk_pro4500_basalt490_20261220.md`](./benchmarks/nemochonk_pro4500_basalt490_20261220.md) を参照してください。）*
 
 ---
 
 ### C. 投機デコード（`DFlash 2` / `CurveK` / `DSpark` / `MTP`）の有効化
 
-1. **Muse-Glimmer-1.5-30B-NVFP4 + 5 層 `DFlash-2`（`block=16`、`C=1..16` バッチ＋適応 `verify_k = 16/8/4`）**:
+1. **Mistral-5-Nano（`NemoChonk-Nano-95B-A7B`）+ 内蔵 3 トークン `MTP` + パターン外挿（`#1297`）**:
+   公式チェックポイントに内蔵されており、`DualSlotReplaySSM` により自動で有効化されます（`0-ULP` 完全一致；`#1297` により Repeat/Periodic/Constant-Step のワイド検証 `B<=32` 常駐 / `B<=16` 退避にも対応）。
+2. **Muse-Glimmer-1.5-30B-NVFP4 + 5 層 `DFlash-2`（`block=16`、`C=1..16` バッチ＋適応 `verify_k = 16/8/4`）**:
    `meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant` を `--weights` の隣に `<weights_dir>-assistant` として配置（または `LEANSONIC_DFLASH2_DIR` を設定）します。`-p` と `serve` では `--spec 0` を付けない限り自動有効、`bench` では `--spec auto` で有効化されます。
 2. **Qwen4-35B-A3B + `DFlash 2` + `CurveK`（5 層ブロック拡散、`K <= 7`、`0-ULP`）**:
    ```bash
