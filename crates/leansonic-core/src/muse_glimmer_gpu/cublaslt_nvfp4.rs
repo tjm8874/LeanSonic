@@ -532,6 +532,119 @@ impl CublasLtNvfp4 {
         Ok(())
     }
 
+    /// Clones the tuned `CublasLtMatmulAlgo` from `(m, n_ref, k, out_dtype)` onto
+    /// `(m, n_target, k, out_dtype)` when `cublasLtMatmul` accepts it, guaranteeing identical
+    /// MMA K-reduction order (`0-ULP` exact parity across verify widths, `#1328`).
+    /// Returns `Ok(true)` if the pinned plan was validated and cached, `Ok(false)` otherwise.
+    #[allow(clippy::too_many_arguments, clippy::not_unsafe_ptr_arg_deref)]
+    pub fn pin_algo_from_ref_n<F: FnMut() -> Result<(), String>>(
+        &self,
+        stream: CUstream,
+        mut sync_stream: F,
+        w_u8: CUdeviceptr,
+        w_sc_swiz: CUdeviceptr,
+        x_u8: CUdeviceptr,
+        x_sc_swiz: CUdeviceptr,
+        y_out: CUdeviceptr,
+        ws_ptr: CUdeviceptr,
+        m: i32,
+        n_ref: i32,
+        n_target: i32,
+        k: i32,
+        out_bf16: bool,
+    ) -> Result<bool, String> {
+        let out_dtype = if out_bf16 { CUDA_R_16BF } else { CUDA_R_32F };
+        let mut plans = self.plans.borrow_mut();
+        let ref_algo = match plans.get(&(m, n_ref, k, out_dtype)) {
+            Some(p) => p.algo,
+            None => return Ok(false),
+        };
+        if plans.contains_key(&(m, n_target, k, out_dtype)) {
+            return Ok(true);
+        }
+        unsafe {
+            let mut a_desc: CublasLtMatrixLayout = core::ptr::null_mut();
+            let mut b_desc: CublasLtMatrixLayout = core::ptr::null_mut();
+            let mut cd_desc: CublasLtMatrixLayout = core::ptr::null_mut();
+            let st_a =
+                (self.layout_create)(&mut a_desc, CUDA_R_4F_E2M1, k as u64, m as u64, k as i64);
+            let st_b = (self.layout_create)(
+                &mut b_desc,
+                CUDA_R_4F_E2M1,
+                k as u64,
+                n_target as u64,
+                k as i64,
+            );
+            let st_c =
+                (self.layout_create)(&mut cd_desc, out_dtype, m as u64, n_target as u64, m as i64);
+            if !mg_cublas_ok_1236_ir(st_a as u64)
+                || !mg_cublas_ok_1236_ir(st_b as u64)
+                || !mg_cublas_ok_1236_ir(st_c as u64)
+            {
+                if !a_desc.is_null() {
+                    let _ = (self.layout_destroy)(a_desc);
+                }
+                if !b_desc.is_null() {
+                    let _ = (self.layout_destroy)(b_desc);
+                }
+                if !cd_desc.is_null() {
+                    let _ = (self.layout_destroy)(cd_desc);
+                }
+                return Ok(false);
+            }
+            let sa_ptr = w_sc_swiz as *const c_void;
+            let sb_ptr = x_sc_swiz as *const c_void;
+            let _ = (self.desc_set_attr)(
+                self.op_desc,
+                CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                (&sa_ptr as *const *const c_void).cast(),
+                core::mem::size_of::<*const c_void>(),
+            );
+            let _ = (self.desc_set_attr)(
+                self.op_desc,
+                CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                (&sb_ptr as *const *const c_void).cast(),
+                core::mem::size_of::<*const c_void>(),
+            );
+            let alpha = 1.0f32;
+            let beta = 0.0f32;
+            let rc = (self.matmul)(
+                self.handle,
+                self.op_desc,
+                (&alpha as *const f32).cast(),
+                w_u8 as *const c_void,
+                a_desc,
+                x_u8 as *const c_void,
+                b_desc,
+                (&beta as *const f32).cast(),
+                y_out as *const c_void,
+                cd_desc,
+                y_out as *mut c_void,
+                cd_desc,
+                &ref_algo,
+                ws_ptr as *mut c_void,
+                self.ws_bytes,
+                stream,
+            );
+            if !mg_cublas_ok_1236_ir(rc as u64) || sync_stream().is_err() {
+                let _ = (self.layout_destroy)(a_desc);
+                let _ = (self.layout_destroy)(b_desc);
+                let _ = (self.layout_destroy)(cd_desc);
+                return Ok(false);
+            }
+            plans.insert(
+                (m, n_target, k, out_dtype),
+                CachedShapePlan {
+                    a_desc,
+                    b_desc,
+                    cd_desc,
+                    algo: ref_algo,
+                },
+            );
+        }
+        Ok(true)
+    }
+
     #[allow(clippy::too_many_arguments, clippy::not_unsafe_ptr_arg_deref)]
     fn gemm_nvfp4_typed(
         &self,

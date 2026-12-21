@@ -5609,6 +5609,22 @@ pub const fn mg_should_skip_next_df2_draft_1311_ir(used_pattern_series: bool, fu
     ((((15u64) <= (next_series_len)) && (((32u64) <= (rem_ctx)) && ((32u64) <= (rem_full_ctx)))) || (used_pattern_series && (full_series_accepted && (((8u64) <= (next_series_len)) && (((16u64) <= (rem_ctx)) && ((16u64) <= (rem_full_ctx)))))))
 }
 
+/// SSOT #1328: selects solo wide-verify LM Head tile width (64, 32, or min(verify_k, 16)) reusing dead mlp_gu_bf16 within exact byte capacity.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_wide_lm_head_tile_rows_1328_ir(verify_k: u64, mlp_gu_bytes: u64, splitkv_m_bytes: u64, lt_eligible: bool, allow_wide: bool) -> u64 {
+    (if (allow_wide && (lt_eligible && (((64u64) <= (verify_k)) && (((51724288u64) <= (mlp_gu_bytes)) && ((101376u64) <= (splitkv_m_bytes)))))) { 64u64 } else { (if (allow_wide && (lt_eligible && (((32u64) <= (verify_k)) && (((25862144u64) <= (mlp_gu_bytes)) && ((50688u64) <= (splitkv_m_bytes)))))) { 32u64 } else { ({ let _a = verify_k; let _b = 16u64; if _a <= _b { _a } else { _b } }) }) })
+}
+
+/// SSOT #1328: aliases dead post-MLP mlp_gu_bf16 iff selected LM Head tile width exceeds 16 rows.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_wide_lm_head_uses_mlp_gu_1328_ir(tile_rows: u64) -> bool {
+    ((16u64) < (tile_rows))
+}
+
 /// Adaptive multi-slot DFlash-2 block length (`16/8/4`), keeping `C * verify_k <= 64`.
 #[inline]
 #[rustfmt::skip]
