@@ -1,8 +1,21 @@
 //! Four Engram rows share 320 Q4 weight bytes and two 25-byte planes of ten-bit indices.
 use super::ShardedSafeTensors;
+use crate::generated_low_ir::{
+    engram_tile_header_valid_1296_ir, engram_tile_index_of_row_1296_ir,
+    engram_tile_param_bit_offset_1296_ir, engram_tile_slot_of_row_1296_ir,
+};
+use crate::generated_spec::{
+    ENGRAM_TILE_BYTES_SSOT, ENGRAM_TILE_HEADER_BYTES_SSOT, ENGRAM_TILE_INDEX_MASK_SSOT,
+    ENGRAM_TILE_PARAMS_PER_ROW_SSOT, ENGRAM_TILE_PLANE_BYTES_SSOT,
+    ENGRAM_TILE_ROW_WEIGHT_BYTES_SSOT, ENGRAM_TILE_WEIGHT_BYTES_SSOT,
+};
 use crate::qwen38_engram::EngramBytes;
 
-pub(super) type EngramRow<'a> = (&'a [u8; 80], [u16; 5], [u16; 5]);
+pub(super) type EngramRow<'a> = (
+    &'a [u8; ENGRAM_TILE_ROW_WEIGHT_BYTES_SSOT],
+    [u16; ENGRAM_TILE_PARAMS_PER_ROW_SSOT],
+    [u16; ENGRAM_TILE_PARAMS_PER_ROW_SSOT],
+);
 
 pub(super) struct TiledShard {
     pub(super) bytes: EngramBytes,
@@ -16,24 +29,21 @@ struct Layout {
 
 impl Layout {
     fn parse(data: &[u8], expected: usize) -> Result<Self, String> {
-        if data.len() < 16 || &data[..8] != b"Q38TILE4" {
+        if data.len() < ENGRAM_TILE_HEADER_BYTES_SSOT || &data[..8] != b"Q38TILE4" {
             return Err("invalid Engram tile header".into());
         }
         let rows = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
         let scales = u16::from_le_bytes(data[12..14].try_into().unwrap()) as usize;
         let biases = u16::from_le_bytes(data[14..16].try_into().unwrap()) as usize;
-        let scale_end = 16 + 2 * scales;
+        let scale_end = ENGRAM_TILE_HEADER_BYTES_SSOT + 2 * scales;
         let bias_end = scale_end + 2 * biases;
-        if rows != expected
-            || rows == 0
-            || !rows.is_multiple_of(4)
-            || !(1..=1024).contains(&scales)
-            || !(1..=1024).contains(&biases)
-            || (rows / 4)
-                .checked_mul(370)
-                .and_then(|n| n.checked_add(bias_end))
-                != Some(data.len())
-        {
+        if !engram_tile_header_valid_1296_ir(
+            rows as u64,
+            expected as u64,
+            scales as u64,
+            biases as u64,
+            data.len() as u64,
+        ) {
             return Err("invalid Engram tile dimensions".into());
         }
         Ok(Self {
@@ -43,23 +53,43 @@ impl Layout {
     }
 
     fn row<'a>(&self, data: &'a [u8], row: usize) -> Result<EngramRow<'a>, String> {
-        let tiles = data[self.bias_end..].as_chunks::<370>().0;
-        let tile = tiles.get(row / 4).ok_or("Engram tile row out of range")?;
-        let slot = row % 4;
-        let weights = tile[..320].as_chunks::<80>().0.get(slot).unwrap();
-        let scales = parameters(&tile[320..345], slot, &data[16..self.scale_end])?;
-        let biases = parameters(&tile[345..], slot, &data[self.scale_end..self.bias_end])?;
+        let tiles = data[self.bias_end..]
+            .as_chunks::<ENGRAM_TILE_BYTES_SSOT>()
+            .0;
+        let tile_idx = engram_tile_index_of_row_1296_ir(row as u64) as usize;
+        let tile = tiles.get(tile_idx).ok_or("Engram tile row out of range")?;
+        let slot = engram_tile_slot_of_row_1296_ir(row as u64) as usize;
+        let weights = tile[..ENGRAM_TILE_WEIGHT_BYTES_SSOT]
+            .as_chunks::<ENGRAM_TILE_ROW_WEIGHT_BYTES_SSOT>()
+            .0
+            .get(slot)
+            .unwrap();
+        let scale_plane_end = ENGRAM_TILE_WEIGHT_BYTES_SSOT + ENGRAM_TILE_PLANE_BYTES_SSOT;
+        let scales = parameters(
+            &tile[ENGRAM_TILE_WEIGHT_BYTES_SSOT..scale_plane_end],
+            slot,
+            &data[ENGRAM_TILE_HEADER_BYTES_SSOT..self.scale_end],
+        )?;
+        let biases = parameters(
+            &tile[scale_plane_end..],
+            slot,
+            &data[self.scale_end..self.bias_end],
+        )?;
         Ok((weights, scales, biases))
     }
 }
 
-fn parameters(indices: &[u8], slot: usize, dictionary: &[u8]) -> Result<[u16; 5], String> {
-    let mut words = [0; 5];
+fn parameters(
+    indices: &[u8],
+    slot: usize,
+    dictionary: &[u8],
+) -> Result<[u16; ENGRAM_TILE_PARAMS_PER_ROW_SSOT], String> {
+    let mut words = [0; ENGRAM_TILE_PARAMS_PER_ROW_SSOT];
     for (i, word) in words.iter_mut().enumerate() {
-        let bit = (slot * 5 + i) * 10;
+        let bit = engram_tile_param_bit_offset_1296_ir(slot as u64, i as u64) as usize;
         let off = bit / 8;
         let pair = u16::from_le_bytes([indices[off], indices[off + 1]]);
-        let index = ((pair >> (bit % 8)) & 1023) as usize;
+        let index = ((pair >> (bit % 8)) & (ENGRAM_TILE_INDEX_MASK_SSOT as u16)) as usize;
         let value = dictionary
             .as_chunks::<2>()
             .0
@@ -106,7 +136,7 @@ impl TiledShard {
     ) -> (&'a [u8], &'a [u8], usize) {
         let data = self.bytes(st);
         (
-            &data[16..self.layout.scale_end],
+            &data[ENGRAM_TILE_HEADER_BYTES_SSOT..self.layout.scale_end],
             &data[self.layout.scale_end..self.layout.bias_end],
             self.layout.bias_end,
         )
@@ -133,5 +163,32 @@ mod tests {
         assert!(layout.row(&data, 3).is_err());
         assert!(Layout::parse(&data[..data.len() - 1], 4).is_err());
         assert!(Layout::parse(&data, 8).is_err());
+    }
+
+    #[test]
+    fn red_green_1296_engram_tile_ssot_boundaries() {
+        assert!(engram_tile_header_valid_1296_ir(4, 4, 1, 1, 20 + 370));
+        assert!(!engram_tile_header_valid_1296_ir(0, 0, 1, 1, 20));
+        assert!(!engram_tile_header_valid_1296_ir(5, 5, 1, 1, 20 + 370));
+        assert!(!engram_tile_header_valid_1296_ir(4, 4, 0, 1, 18 + 370));
+        assert!(!engram_tile_header_valid_1296_ir(
+            4,
+            4,
+            1025,
+            1,
+            16 + 2 * 1026 + 370
+        ));
+        for row in 0..16u64 {
+            assert_eq!(
+                engram_tile_index_of_row_1296_ir(row) * 4 + engram_tile_slot_of_row_1296_ir(row),
+                row
+            );
+        }
+        for slot in 0..4u64 {
+            for idx in 0..5u64 {
+                let bit = engram_tile_param_bit_offset_1296_ir(slot, idx);
+                assert!(bit / 8 + 1 < ENGRAM_TILE_PLANE_BYTES_SSOT as u64);
+            }
+        }
     }
 }

@@ -33,32 +33,27 @@ const CUDA_ENGRAM_SRC: &str = include_str!("../../../kernels/qwen38_engram_sm120
 
 /// Default OS RAM safety floor (`6 GiB`) kept free when choosing `Pinned`/`Resident` under `auto`,
 /// preventing SSD `mmap` fallback on 64 GB DDR5 workstations (`LEANSONIC_Q38_ENGRAM_HEADROOM_GIB`).
-pub(crate) const AUTO_HEADROOM_DEFAULT: usize = 6 << 30;
+pub(crate) const AUTO_HEADROOM_DEFAULT: usize =
+    crate::generated_spec::ENGRAM_AUTO_HEADROOM_DEFAULT_SSOT;
 
 /// Default GPU VRAM reserve (`3,584 MiB`) preserved for MTP drafter, batch workspaces, and elastic
 /// 16K+ QSA KV growth when placing Engram shards into leftover VRAM (`LEANSONIC_Q38_ENGRAM_VRAM_RESERVE_MIB`).
-pub(crate) const AUTO_VRAM_RESERVE_DEFAULT: usize = 3584 << 20;
+pub(crate) const AUTO_VRAM_RESERVE_DEFAULT: usize =
+    crate::generated_spec::ENGRAM_AUTO_VRAM_RESERVE_DEFAULT_SSOT;
 
 /// Number of asynchronous host-to-device batch trigram ring slots (`256 × 64 × 16 B = 256 KiB`,
 /// covering `16,384` continuous prefill tokens without a single `ctx.sync_compute()` stall).
-pub(crate) const PLE_BATCH_RING_SLOTS: usize = 256;
+pub(crate) const PLE_BATCH_RING_SLOTS: usize =
+    crate::generated_spec::ENGRAM_PLE_BATCH_RING_SLOTS_SSOT;
 
 /// 2 MiB Transparent Huge Page size (`2,097,152 B`, Issue #397; matches Lean `thpPageBytes`).
-pub const THP_PAGE_BYTES: usize = 2 * 1024 * 1024;
+pub const THP_PAGE_BYTES: usize = crate::generated_spec::ENGRAM_THP_PAGE_BYTES_SSOT;
 
 /// Rounds `len` up to a 2 MiB THP boundary (`round_up_2m(n) >= n && round_up_2m(n) % 2MiB == 0`;
-/// matches Lean `roundUp2M_ge_and_aligned`).
+/// delegated to Lean 4 `LowRustIR::ple_thp_align_up_1296_ir`).
 #[inline]
 pub const fn round_up_2m(len: usize) -> usize {
-    if len == 0 {
-        return 0;
-    }
-    let rem = len % THP_PAGE_BYTES;
-    if rem == 0 {
-        len
-    } else {
-        len + (THP_PAGE_BYTES - rem)
-    }
+    crate::generated_low_ir::ple_thp_align_up_1296_ir(len as u64) as usize
 }
 
 #[cfg(unix)]
@@ -415,8 +410,9 @@ pub(crate) enum EngramPolicy {
     DirectIo,
 }
 
-/// Default bounded Direct-I/O LRU row cache budget (`256 MiB`, Issue #390).
-pub const DIRECT_IO_CACHE_DEFAULT_BYTES: usize = 256 << 20;
+/// Default bounded Direct-I/O LRU row cache budget (`256 MiB`, Issue #390, Lean 4 SSOT).
+pub const DIRECT_IO_CACHE_DEFAULT_BYTES: usize =
+    crate::generated_spec::ENGRAM_DIRECT_IO_CACHE_DEFAULT_BYTES_SSOT;
 
 impl EngramPolicy {
     pub(crate) fn parse_headroom_bytes(headroom_gib_env: Option<&str>) -> usize {
@@ -451,19 +447,17 @@ impl EngramPolicy {
             Some("resident") => Self::Resident,
             Some("mmap") => Self::Mapped,
             Some("direct") => Self::DirectIo,
-            _ => {
-                let usable_ram = mem_available.saturating_sub(headroom_bytes);
-                if usable_ram >= engram_bytes {
-                    Self::Pinned
-                } else {
-                    let usable_vram = free_vram_bytes.saturating_sub(vram_reserve_bytes);
-                    if usable_vram >= engram_bytes {
-                        Self::Vram
-                    } else {
-                        Self::Mapped
-                    }
-                }
-            }
+            _ => match crate::generated_low_ir::engram_policy_select_auto_1296_ir(
+                mem_available as u64,
+                headroom_bytes as u64,
+                engram_bytes as u64,
+                free_vram_bytes as u64,
+                vram_reserve_bytes as u64,
+            ) {
+                2 => Self::Pinned,
+                1 => Self::Vram,
+                _ => Self::Mapped,
+            },
         }
     }
 
@@ -690,7 +684,8 @@ fn discover_engram_cubin() -> Option<PathBuf> {
     None
 }
 
-pub(crate) const COMPACT16_PLE_BYTES: usize = 16 * 112; // 1,792 B/tok (5.71x < 10,240 B FP32)
+pub(crate) const COMPACT16_PLE_BYTES: usize =
+    crate::generated_spec::ENGRAM_COMPACT16_PLE_BYTES_SSOT; // 1,792 B/tok (5.71x < 10,240 B FP32)
 
 pub(crate) fn load_engram_cuda_module(
     ctx: &Arc<CudaContextHandle>,
@@ -1177,10 +1172,10 @@ impl DoubleBufferedPlePrefetcher {
         self.gpu_slot
     }
 
-    /// Staging slot reserved for host background prefetch (`(gpu_slot + 1) % 2 != gpu_slot`).
+    /// Staging slot reserved for host background prefetch (`(gpu_slot + 1) % 2 != gpu_slot`, Lean SSOT).
     #[inline]
     pub fn host_prefetch_slot(&self) -> usize {
-        (self.gpu_slot + 1) % 2
+        crate::generated_low_ir::engram_double_buf_next_slot_1296_ir(self.gpu_slot as u64) as usize
     }
 
     /// Invalidate any in-flight prefetch on cancellation or context boundary change.
@@ -1306,7 +1301,10 @@ impl DirectIoEngramCache {
         if self.max_rows == 0 {
             return Err("DirectIoEngramCache budget smaller than single row".into());
         }
-        if self.entries.len() >= self.max_rows {
+        if crate::generated_low_ir::engram_cache_should_evict_1296_ir(
+            self.entries.len() as u64,
+            self.max_rows as u64,
+        ) {
             if let Some((&lru_k, _)) = self.entries.iter().min_by_key(|(_, (t, _))| *t) {
                 self.entries.remove(&lru_k);
                 self.evictions += 1;
@@ -1323,12 +1321,12 @@ impl DirectIoEngramCache {
 pub struct Engram2BitPack;
 
 impl Engram2BitPack {
-    pub const GROUP_ELEMS: usize = 32;
-    pub const GROUP_BYTES: usize = 10; // 8 bytes codes + 2 bytes f16 scale
+    pub const GROUP_ELEMS: usize = crate::generated_spec::ENGRAM_2BIT_GROUP_ELEMS_SSOT;
+    pub const GROUP_BYTES: usize = crate::generated_spec::ENGRAM_2BIT_GROUP_BYTES_SSOT; // 8 bytes codes + 2 bytes f16 scale
 
     #[inline]
     pub fn packed_row_bytes(dim: usize) -> usize {
-        dim.div_ceil(Self::GROUP_ELEMS) * Self::GROUP_BYTES
+        crate::generated_low_ir::engram_2bit_packed_row_bytes_1296_ir(dim as u64) as usize
     }
 
     fn f32_to_f16_bits(v: f32) -> u16 {
@@ -1768,5 +1766,25 @@ mod tests {
         eprintln!(
             "[PASS] q38_engram_gather_65537_rows_0ulp_parity: 65,537 rows (> 65,535 grid.y limit) 0-ULP bit-identical"
         );
+    }
+
+    #[test]
+    fn red_green_1296_engram_policy_and_cache_ssot() {
+        use crate::generated_low_ir::*;
+        // Double-buffer slot exclusivity
+        assert_eq!(engram_double_buf_next_slot_1296_ir(0), 1);
+        assert_eq!(engram_double_buf_next_slot_1296_ir(1), 0);
+        // Direct-IO LRU cache eviction boundary
+        assert!(!engram_cache_should_evict_1296_ir(0, 4));
+        assert!(!engram_cache_should_evict_1296_ir(3, 4));
+        assert!(engram_cache_should_evict_1296_ir(4, 4));
+        assert!(engram_cache_should_evict_1296_ir(5, 4));
+        // Auto placement policy boundaries
+        assert_eq!(engram_policy_select_auto_1296_ir(16, 6, 10, 0, 0), 2);
+        assert_eq!(engram_policy_select_auto_1296_ir(15, 6, 10, 14, 4), 1);
+        assert_eq!(engram_policy_select_auto_1296_ir(15, 6, 10, 13, 4), 0);
+        // 2-bit packed row bytes
+        assert_eq!(Engram2BitPack::packed_row_bytes(128), 40);
+        assert_eq!(Engram2BitPack::packed_row_bytes(160), 50);
     }
 }

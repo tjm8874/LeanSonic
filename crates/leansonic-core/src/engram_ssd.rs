@@ -910,7 +910,7 @@ mod linux_iouring {
     unsafe impl Send for SsdIoUringEngine {}
 
     impl SsdIoUringEngine {
-        const SLOT_BYTES: usize = O_DIRECT_ALIGN * 2; // 8 KiB handles any 4 KiB-straddling <= 256 B row
+        const SLOT_BYTES: usize = crate::generated_spec::ENGRAM_IOURING_SLOT_BYTES_SSOT; // 8 KiB handles any 4 KiB-straddling <= 256 B row
 
         pub(super) fn new(qd: usize) -> Result<Self, String> {
             let qd = qd.clamp(1, MAX_VERIFY_IOURING_QD);
@@ -2122,9 +2122,19 @@ impl EngramSsdStore {
             ..
         } = &mut *sc;
 
-        let (io_bytes, peak_in_flight, used_iouring): (u64, usize, bool) = if n_misses < threshold
-            || workers <= 1
-        {
+        #[cfg(target_os = "linux")]
+        let uring_enabled = !self.uring_disabled.load(Ordering::Relaxed);
+        #[cfg(not(target_os = "linux"))]
+        let uring_enabled = false;
+        let dispatch_code = crate::generated_low_ir::engram_ssd_dispatch_mode_1296_ir(
+            mode == SsdVerifyGatherMode::IoUring,
+            n_misses as u64,
+            threshold as u64,
+            workers as u64,
+            self.all_odirect_active(),
+            uring_enabled,
+        );
+        let (io_bytes, peak_in_flight, used_iouring): (u64, usize, bool) = if dispatch_code == 0 {
             let mut tot = 0u64;
             for (mi, &(shard_idx, row_idx)) in unique_misses.iter().enumerate() {
                 let dst = &mut raw_buf[mi * rb..(mi + 1) * rb];
@@ -2148,10 +2158,7 @@ impl EngramSsdStore {
             #[cfg(target_os = "linux")]
             let mut uring_res: Option<Result<(u64, usize), String>> = None;
             #[cfg(target_os = "linux")]
-            if mode == SsdVerifyGatherMode::IoUring
-                && self.all_odirect_active()
-                && !self.uring_disabled.load(Ordering::Relaxed)
-            {
+            if dispatch_code == 2 {
                 let mut ug = self.uring.lock().unwrap();
                 if ug.as_ref().is_none_or(|u| u.qd() != workers) {
                     match linux_iouring::SsdIoUringEngine::new(workers) {
@@ -3439,5 +3446,55 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn red_green_1296_engram_ssd_dispatch_and_boundaries() {
+        use crate::generated_low_ir::engram_ssd_dispatch_mode_1296_ir;
+
+        // 4 KiB O_DIRECT alignment boundary checks (4095 / 4096 / 4097)
+        for off in [0u64, 1, 4095, 4096, 4097, 8191, 8192] {
+            for len in [128usize, 256] {
+                let (a_off, a_len, delta) = align_4k_range(off, len);
+                assert_eq!(a_off % 4096, 0);
+                assert_eq!(a_len % 4096, 0);
+                assert_eq!(a_off + delta as u64, off);
+                assert!(off + len as u64 <= a_off + a_len as u64);
+            }
+        }
+        // io_uring 64-bit user_data round-trip bijection
+        for (g, s, m) in [
+            (0u32, 0u16, 0u16),
+            (1, 63, 4095),
+            (u32::MAX, u16::MAX, u16::MAX),
+        ] {
+            let cookie = encode_iouring_user_data(g, s, m);
+            assert_eq!(decode_iouring_user_data(cookie), (g, s, m));
+        }
+        // Deterministic dispatch mode transitions
+        assert_eq!(
+            engram_ssd_dispatch_mode_1296_ir(true, 7, 8, 64, true, true),
+            0
+        );
+        assert_eq!(
+            engram_ssd_dispatch_mode_1296_ir(true, 8, 8, 1, true, true),
+            0
+        );
+        assert_eq!(
+            engram_ssd_dispatch_mode_1296_ir(true, 8, 8, 64, true, true),
+            2
+        );
+        assert_eq!(
+            engram_ssd_dispatch_mode_1296_ir(true, 8, 8, 64, false, true),
+            1
+        );
+        assert_eq!(
+            engram_ssd_dispatch_mode_1296_ir(true, 8, 8, 64, true, false),
+            1
+        );
+        assert_eq!(
+            engram_ssd_dispatch_mode_1296_ir(false, 8, 8, 8, true, true),
+            1
+        );
     }
 }

@@ -13,6 +13,7 @@ import LeanSonic.Proofs.Inkling2Mini
 import LeanSonic.Proofs.ServingAndPrompt
 import LeanSonic.Proofs.SpilledAndEngram
 import LeanSonic.Proofs.EngramPrefetch
+import LeanSonic.Proofs.EngramPleSsot1296
 import LeanSonic.Proofs.BasinKv
 import LeanSonic.Proofs.RooflineLaws
 import LeanSonic.Proofs.CertifiedHead
@@ -250,6 +251,35 @@ def emitRustSpec : String :=
     , "pub const ENGRAM_SSD_BF16_ROW_BYTES_SSOT: usize = " ++ toString engramSsdBf16RowBytesR2 ++ ";"
     , "pub const ENGRAM_SSD_MAX_ROW_BYTES_SSOT: usize = " ++ toString engramSsdMaxRowBytesR2 ++ ";"
     , "pub const ENGRAM_ANCHOR_HEADS_SSOT: usize = " ++ toString engramAnchorHeadsR2 ++ ";"
+    , "pub const ENGRAM_THP_PAGE_BYTES_SSOT: usize = " ++ toString thpPageBytes ++ ";"
+    , "pub const ENGRAM_IOURING_SLOT_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.EngramPleSsot1296.engramIoUringSlotBytes1296 ++ ";"
+    , "pub const PLE_Q4_GROUP_SSOT: usize = " ++ toString LeanSonic.Proofs.EngramPleSsot1296.pleQ4Group1296 ++ ";"
+    , "pub const PLE_Q4_BLOCK_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.EngramPleSsot1296.pleQ4BlockBytes1296 ++ ";"
+    , "pub const PLE_ROW_DIM_SSOT: usize = " ++ toString LeanSonic.Proofs.EngramPleSsot1296.pleRowDim1296 ++ ";"
+    , "pub const PLE_Q4_ROW_BLOCKS_SSOT: usize = " ++ toString LeanSonic.Proofs.EngramPleSsot1296.pleQ4RowBlocks1296 ++ ";"
+    , "pub const PLE_Q4_ROW_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.EngramPleSsot1296.pleQ4RowBytes1296 ++ ";"
+    , "pub const PLE_IQ4_NL_LUT_LEN_SSOT: usize = " ++ toString LeanSonic.Proofs.EngramPleSsot1296.pleIq4NlLutLen1296 ++ ";"
+    , "pub const PLE_IQ4_NL_QUANT_LUT_LEN_SSOT: usize = " ++ toString LeanSonic.Proofs.EngramPleSsot1296.pleIq4NlQuantLutLen1296 ++ ";"
+    , "pub const PLE_STREAM_CHUNK_ROWS_SSOT: usize = " ++ toString LeanSonic.Proofs.EngramPleSsot1296.pleStreamChunkRows1296 ++ ";"
+    , "pub const PLE_MAX_WORKERS_SSOT: usize = " ++ toString LeanSonic.Proofs.EngramPleSsot1296.pleMaxWorkers1296 ++ ";"
+    , "pub const ENGRAM_TILE_HEADER_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.EngramPleSsot1296.engramTileHeaderBytes1296 ++ ";"
+    , "pub const ENGRAM_TILE_ROWS_PER_TILE_SSOT: usize = " ++ toString LeanSonic.Proofs.EngramPleSsot1296.engramTileRowsPerTile1296 ++ ";"
+    , "pub const ENGRAM_TILE_MAX_DICT_ENTRIES_SSOT: usize = " ++ toString LeanSonic.Proofs.EngramPleSsot1296.engramTileMaxDictEntries1296 ++ ";"
+    , "pub const ENGRAM_TILE_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.EngramPleSsot1296.engramTileBytes1296 ++ ";"
+    , "pub const ENGRAM_TILE_WEIGHT_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.EngramPleSsot1296.engramTileWeightBytes1296 ++ ";"
+    , "pub const ENGRAM_TILE_ROW_WEIGHT_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.EngramPleSsot1296.engramTileRowWeightBytes1296 ++ ";"
+    , "pub const ENGRAM_TILE_PLANE_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.EngramPleSsot1296.engramTilePlaneBytes1296 ++ ";"
+    , "pub const ENGRAM_TILE_PARAMS_PER_ROW_SSOT: usize = " ++ toString LeanSonic.Proofs.EngramPleSsot1296.engramTileParamsPerRow1296 ++ ";"
+    , "pub const ENGRAM_TILE_INDEX_BITS_SSOT: usize = " ++ toString LeanSonic.Proofs.EngramPleSsot1296.engramTileIndexBits1296 ++ ";"
+    , "pub const ENGRAM_TILE_INDEX_MASK_SSOT: usize = " ++ toString LeanSonic.Proofs.EngramPleSsot1296.engramTileIndexMask1296 ++ ";"
+    , "pub const ENGRAM_AUTO_HEADROOM_DEFAULT_SSOT: usize = " ++ toString LeanSonic.Proofs.EngramPleSsot1296.engramAutoHeadroomDefault1296 ++ ";"
+    , "pub const ENGRAM_AUTO_VRAM_RESERVE_DEFAULT_SSOT: usize = " ++ toString LeanSonic.Proofs.EngramPleSsot1296.engramAutoVramReserveDefault1296 ++ ";"
+    , "pub const ENGRAM_PLE_BATCH_RING_SLOTS_SSOT: usize = " ++ toString LeanSonic.Proofs.EngramPleSsot1296.engramPleBatchRingSlots1296 ++ ";"
+    , "pub const ENGRAM_DIRECT_IO_CACHE_DEFAULT_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.EngramPleSsot1296.engramDirectIoCacheDefaultBytes1296 ++ ";"
+    , "pub const ENGRAM_COMPACT16_PLE_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.EngramPleSsot1296.engramCompact16PleBytes1296 ++ ";"
+    , "pub const ENGRAM_2BIT_GROUP_ELEMS_SSOT: usize = " ++ toString LeanSonic.Proofs.EngramPleSsot1296.engram2BitGroupElems1296 ++ ";"
+    , "pub const ENGRAM_2BIT_GROUP_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.EngramPleSsot1296.engram2BitGroupBytes1296 ++ ";"
+    , "pub const ENGRAM_DOUBLE_BUF_SLOTS_SSOT: usize = " ++ toString LeanSonic.Proofs.EngramPleSsot1296.engramDoubleBufSlots1296 ++ ";"
     , ""
     , "/// SSOT BasinKV O(1) sparse working-set & AuthorityKV constants (`BasinKv.lean`, Round 2)."
     , "pub const BASIN_KV_DEFAULT_WORKING_SET_SSOT: usize = " ++ toString LeanSonic.Proofs.BasinKv.basinDefaultWorkingSetR2 ++ ";"
@@ -2020,6 +2050,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.MuseGlimmerV381PerfSsot.museGlimmerV381PerfSsotFns ++
         LeanSonic.Proofs.MuseGlimmer16GbRecipe.museGlimmer16GbRecipeFns ++
         LeanSonic.Proofs.NemoChonkVerifyIdxShare1292.nemoChonkVerifyIdxShare1292Fns ++
+        LeanSonic.Proofs.EngramPleSsot1296.engramPleSsot1296Fns ++
         LeanSonic.Proofs.servingSpecTail1210Fns))
   IO.FS.writeFile perfLawsJsonPath LeanSonic.Core.PerfBound.emitPerfLawsSsotJson
   IO.println s!"[leansonic-gen] Verified proofs OK -> emitted {rsPath}, {cuhPath}, {cfgRsPath}, {cfgMdPath}, {featRsPath}, {skuRsPath}, {niRsPath}, {archMdPath}, {emitKernelPath}, {lowIrRsPath}, and {perfLawsJsonPath}"
