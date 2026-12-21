@@ -54,6 +54,7 @@ import LeanSonic.Proofs.CertHeadAndInk2MtpSsot1274
 import LeanSonic.Proofs.NemoChonkV381Ssot1285
 import LeanSonic.Proofs.MuseGlimmerV381PerfSsot
 import LeanSonic.Proofs.MuseGlimmer16GbRecipe
+import LeanSonic.Proofs.MuseGlimmerBasinStageReuse1298
 import LeanSonic.Proofs.NemoChonkVerifyIdxShare1292
 
 open LeanSonic
@@ -824,6 +825,10 @@ def emitRustSpec : String :=
     , "pub const MG_OFFLOAD_STAGING_SLOTS_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmer16GbRecipe.mgOffloadStagingSlots1293 ++ ";"
     , "pub const MG_16GB_TIER_THRESHOLD_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmer16GbRecipe.mg16GbTierThresholdBytes1293 ++ ";"
     , "pub const MG_16GB_RESERVE_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmer16GbRecipe.mg16GbReserveBytes1293 ++ ";"
+    , "pub const MG_BASIN_STAGE_REUSE_MAX_PINNED_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerBasinStageReuse1298.mgBasinStageReuseMaxPinned1298 ++ ";"
+    , "pub const MG_BASIN_STAGE_REUSE_MIN_STREAM_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerBasinStageReuse1298.mgBasinStageReuseMinStream1298 ++ ";"
+    , "pub const MG_BASIN_STAGE_HEADROOM_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerBasinStageReuse1298.mgBasinStageHeadroomBytes1298 ++ ";"
+    , "pub const MG_BASIN_STAGE_SLICE_ALIGN_SSOT: usize = " ++ toString LeanSonic.Proofs.MuseGlimmerBasinStageReuse1298.mgBasinStageSliceAlign1298 ++ ";"
     , "pub const NC_VERIFY_IDX_SHARE_MIN_POS_1292_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkVerifyIdxShare1292.ncVerifyIdxShareMinPos1292 ++ ";"
     , "pub const NC_VERIFY_IDX_SHARE_MAX_B_1292_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkVerifyIdxShare1292.ncVerifyIdxShareMaxB1292 ++ ";"
     , "pub const NC_VERIFY_IDX_SHARE_ALIGN_1292_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkVerifyIdxShare1292.ncVerifyIdxShareAlign1292 ++ ";"
@@ -2058,6 +2063,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.NemoChonkV381Ssot1285.nemoChonkV381Ssot1285Fns ++
         LeanSonic.Proofs.MuseGlimmerV381PerfSsot.museGlimmerV381PerfSsotFns ++
         LeanSonic.Proofs.MuseGlimmer16GbRecipe.museGlimmer16GbRecipeFns ++
+        LeanSonic.Proofs.MuseGlimmerBasinStageReuse1298.museGlimmerBasinStageReuse1298Fns ++
         LeanSonic.Proofs.NemoChonkVerifyIdxShare1292.nemoChonkVerifyIdxShare1292Fns ++
         LeanSonic.Proofs.EngramPleSsot1296.engramPleSsot1296Fns ++
         LeanSonic.Proofs.SpecVerify.PatternExtrap1297.patternExtrap1297Fns ++

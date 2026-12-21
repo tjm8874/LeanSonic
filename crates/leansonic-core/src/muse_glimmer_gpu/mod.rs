@@ -22,16 +22,19 @@ use crate::cuda_ffi::{
     CapturedGraphExec, CudaContextHandle, DeviceBuf, PinnedHostBuf,
 };
 use crate::generated_low_ir::{
-    mg_16gb_auto_resident_layers_1293_ir, mg_batch_max_slots_1236_ir, mg_batch_slots_valid_1236_ir,
-    mg_df2_adaptive_verify_k_v370_ir, mg_df2_qkv_grid_x_1256_ir, mg_df2_splitkv_align4_1272_ir,
-    mg_df2_splitkv_base_splits_1272_ir, mg_df2_splitkv_block_tiles_1272_ir,
-    mg_df2_splitkv_prune_eligible_1272_ir, mg_df2_splitkv_used_splits_1272_ir,
-    mg_df2_use_kv5l_gemv_1256_ir, mg_df2_verify_y_blocks_v370_ir, mg_full_attn_index_1236_ir,
-    mg_is_batched_mode_1236_ir, mg_is_df2_target_layer_1236_ir, mg_is_full_attn_1236_ir,
-    mg_is_single_row_1236_ir, mg_is_w4a4_batch128_1236_ir, mg_is_w4a4_batch16_1236_ir,
-    mg_is_w4a4_batch32_1236_ir, mg_is_w4a4_batch4_1236_ir, mg_is_w4a4_batch64_1236_ir,
-    mg_lt_pad16_v370_ir, mg_non_empty_1236_ir, mg_offload_stage_slot_1293_ir,
-    mg_pos_fits_ctx_1236_ir, mg_prefill_stop_after_last_kv_1262_ir, mg_sliding_attn_index_1236_ir,
+    mg_16gb_auto_resident_layers_1293_ir, mg_basin_stage_kv_offset_1298_ir,
+    mg_basin_stage_layer_mode_1298_ir, mg_basin_stage_pool_slot_offset_1298_ir,
+    mg_basin_stage_reuse_k_1298_ir, mg_basin_stage_stream_end_1298_ir, mg_batch_max_slots_1236_ir,
+    mg_batch_slots_valid_1236_ir, mg_df2_adaptive_verify_k_v370_ir, mg_df2_qkv_grid_x_1256_ir,
+    mg_df2_splitkv_align4_1272_ir, mg_df2_splitkv_base_splits_1272_ir,
+    mg_df2_splitkv_block_tiles_1272_ir, mg_df2_splitkv_prune_eligible_1272_ir,
+    mg_df2_splitkv_used_splits_1272_ir, mg_df2_use_kv5l_gemv_1256_ir,
+    mg_df2_verify_y_blocks_v370_ir, mg_full_attn_index_1236_ir, mg_is_batched_mode_1236_ir,
+    mg_is_df2_target_layer_1236_ir, mg_is_full_attn_1236_ir, mg_is_single_row_1236_ir,
+    mg_is_w4a4_batch128_1236_ir, mg_is_w4a4_batch16_1236_ir, mg_is_w4a4_batch32_1236_ir,
+    mg_is_w4a4_batch4_1236_ir, mg_is_w4a4_batch64_1236_ir, mg_lt_pad16_v370_ir,
+    mg_non_empty_1236_ir, mg_offload_stage_slot_1293_ir, mg_pos_fits_ctx_1236_ir,
+    mg_prefill_stop_after_last_kv_1262_ir, mg_sliding_attn_index_1236_ir,
     mg_slot_in_bounds_1236_ir, mg_solo_adaptive_select_bucket_1260_ir,
     mg_solo_verify_bucket_idx_1260_ir, mg_solo_verify_bucket_width_1260_ir,
     mg_splitkv_splits_1236_ir, mg_use_b16_splitk2_v370_ir, mg_use_basin_stage_1236_ir,
@@ -40,10 +43,11 @@ use crate::generated_low_ir::{
 };
 use crate::generated_spec::{
     MG_16GB_RESERVE_BYTES_SSOT, MG_16GB_TIER_THRESHOLD_BYTES_SSOT, MG_ARGMAX_TILES_SSOT,
-    MG_DF2_BATCH_LOGITS_CAP_SSOT, MG_D_SSOT, MG_EPS_NORM_SSOT, MG_EPS_POST_NORM_SSOT,
-    MG_FULL_LAYERS_SSOT, MG_FUSED_GATE_UP_DIM_SSOT, MG_FUSED_QKVG_DIM_SSOT, MG_HEADS_SSOT,
-    MG_HEAD_DIM_SSOT, MG_INTER_SSOT, MG_KV_DIM_SSOT, MG_KV_HEADS_SSOT, MG_LAYERS_SSOT,
-    MG_LAYER_UNIFIED_BYTES_SSOT, MG_MAX_CHUNK_SSOT, MG_MAX_SPLITKV_SPLITS_SSOT,
+    MG_BASIN_STAGE_HEADROOM_BYTES_SSOT, MG_BASIN_STAGE_REUSE_MAX_PINNED_SSOT,
+    MG_BASIN_STAGE_SLICE_ALIGN_SSOT, MG_DF2_BATCH_LOGITS_CAP_SSOT, MG_D_SSOT, MG_EPS_NORM_SSOT,
+    MG_EPS_POST_NORM_SSOT, MG_FULL_LAYERS_SSOT, MG_FUSED_GATE_UP_DIM_SSOT, MG_FUSED_QKVG_DIM_SSOT,
+    MG_HEADS_SSOT, MG_HEAD_DIM_SSOT, MG_INTER_SSOT, MG_KV_DIM_SSOT, MG_KV_HEADS_SSOT,
+    MG_LAYERS_SSOT, MG_LAYER_UNIFIED_BYTES_SSOT, MG_MAX_CHUNK_SSOT, MG_MAX_SPLITKV_SPLITS_SSOT,
     MG_MIN_SPLITKV_SPLITS_SSOT, MG_MLP_MID_LT_ROWS_SSOT, MG_NORM_BUF_ROWS_SSOT,
     MG_OFFLOAD_STAGING_SLOTS_SSOT, MG_Q_DIM_SSOT, MG_SOLO_ADAPTIVE_MIN_POS_SSOT,
     MG_SOLO_VERIFY_BUCKETS_SSOT, MG_SWA_LAYERS_SSOT, MG_SWA_RING_CAP_SSOT, MG_SWA_WINDOW_SSOT,
@@ -113,6 +117,48 @@ fn mg_fused_scale_argmax_enabled() -> bool {
         .ok()
         .as_deref()
         != Some("0")
+}
+
+#[inline]
+fn mg_basin_stage_reuse_env_enabled() -> bool {
+    !matches!(
+        std::env::var("LEANSONIC_MG_BASIN_STAGE_REUSE")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+/// Contiguous single-`DeviceBuf` GPU `basin_stage` holding 26 disjoint aligned K/V slices
+/// during prefill (`#1298`), transferred with zero extra allocation to `MgOffloadStager`
+/// after final D2H to pin up to `k <= 3` trailing offloaded layers during decode.
+struct MgBasinStagePool {
+    buf: DeviceBuf,
+    slice_bytes: usize,
+    k_ptrs: [CUdeviceptr; MG_FULL_LAYERS],
+    v_ptrs: [CUdeviceptr; MG_FULL_LAYERS],
+}
+
+impl MgBasinStagePool {
+    fn alloc_zeroed(ctx: &Arc<CudaContextHandle>, slice_bytes: usize) -> Result<Self, String> {
+        let total_bytes = MG_FULL_LAYERS * 2 * slice_bytes;
+        let buf = DeviceBuf::alloc_zeroed(ctx, total_bytes)?;
+        let mut k_ptrs = [0u64; MG_FULL_LAYERS];
+        let mut v_ptrs = [0u64; MG_FULL_LAYERS];
+        for fi in 0..MG_FULL_LAYERS {
+            k_ptrs[fi] =
+                buf.ptr + mg_basin_stage_kv_offset_1298_ir(fi as u64, false, slice_bytes as u64);
+            v_ptrs[fi] =
+                buf.ptr + mg_basin_stage_kv_offset_1298_ir(fi as u64, true, slice_bytes as u64);
+        }
+        Ok(Self {
+            buf,
+            slice_bytes,
+            k_ptrs,
+            v_ptrs,
+        })
+    }
 }
 
 enum GpuOrMappedStorage {
@@ -896,17 +942,48 @@ impl MgLayerWeightLoc {
     }
 }
 
-/// Async double-buffered H2D layer staging pool (`#1293`, `2` GPU slots + `CUevent` handoff).
+/// Active reclaimed-GPU `basin_stage` overlay for decode (`#1298`): owns the reclaimed single
+/// `DeviceBuf`, relocates `1` or `2` ping-pong transfer slots into it, and pins up to `k <= 3`
+/// trailing offloaded layers (`{51}`, `{50,51}`, or `{49,50,51}`) with `0 B` extra weight alloc.
+struct MgBasinStageReuse {
+    ctx: Arc<CudaContextHandle>,
+    _pool: DeviceBuf,
+    pinned_k: usize,
+    active_stage_ptrs: [CUdeviceptr; MG_OFFLOAD_STAGING_SLOTS_SSOT],
+    pinned_layer_ptrs: [CUdeviceptr; MG_BASIN_STAGE_REUSE_MAX_PINNED_SSOT],
+    ev_pin49_ready: CUevent,
+}
+
+impl Drop for MgBasinStageReuse {
+    fn drop(&mut self) {
+        let _ = self.ctx.bind_current();
+        let _ = self.ctx.sync_compute();
+        let _ = self.ctx.sync_h2d();
+        if !self.ev_pin49_ready.is_null() {
+            unsafe {
+                let _ = (self.ctx.api.cuEventDestroy_v2)(self.ev_pin49_ready);
+            }
+            self.ev_pin49_ready = core::ptr::null_mut();
+        }
+    }
+}
+
+/// Async double-buffered H2D layer staging pool (`#1293`, `2` GPU slots + `CUevent` handoff),
+/// extended with `#1298` zero-allocation reclaimed `basin_stage` trailing-layer pinning.
 struct MgOffloadStager {
     ctx: Arc<CudaContextHandle>,
     stage: [DeviceBuf; MG_OFFLOAD_STAGING_SLOTS_SSOT],
+    slot_stride: usize,
     ev_h2d_done: [CUevent; MG_OFFLOAD_STAGING_SLOTS_SSOT],
     ev_comp_done: [CUevent; MG_OFFLOAD_STAGING_SLOTS_SSOT],
+    basin_reuse: Option<MgBasinStageReuse>,
 }
 
 impl MgOffloadStager {
     fn new(ctx: &Arc<CudaContextHandle>, blob_bytes: usize) -> Result<Self, String> {
         const CU_EVENT_DISABLE_TIMING: u32 = 0x2;
+        let align = MG_BASIN_STAGE_SLICE_ALIGN_SSOT;
+        let slot_stride = blob_bytes.div_ceil(align) * align;
         let stage = [
             DeviceBuf::alloc_zeroed(ctx, blob_bytes)?,
             DeviceBuf::alloc_zeroed(ctx, blob_bytes)?,
@@ -930,9 +1007,16 @@ impl MgOffloadStager {
         Ok(Self {
             ctx: Arc::clone(ctx),
             stage,
+            slot_stride,
             ev_h2d_done,
             ev_comp_done,
+            basin_reuse: None,
         })
+    }
+
+    #[inline]
+    fn slot_stride_bytes(&self) -> usize {
+        self.slot_stride
     }
 
     #[inline]
@@ -941,7 +1025,167 @@ impl MgOffloadStager {
     }
 
     #[inline]
+    fn pinned_k(&self) -> usize {
+        self.basin_reuse.as_ref().map_or(0, |r| r.pinned_k)
+    }
+
+    #[inline]
+    fn active_stage_ptr(&self, slot: usize) -> CUdeviceptr {
+        self.basin_reuse
+            .as_ref()
+            .map_or(self.stage[slot].ptr, |r| r.active_stage_ptrs[slot])
+    }
+
+    /// Prepares a pending `#1298` reclaimed-stage placement from `pool` after final prefill sync
+    /// and full BasinKV D2H. For `k == 3`, kicks off ONE async H2D of layer `49` into `pool[2]`
+    /// so it overlaps completely with CPU BasinKV compaction. Does NOT publish until compaction
+    /// succeeds (`publish_basin_reuse`).
+    fn prepare_basin_reuse(
+        &self,
+        pool: DeviceBuf,
+        resident: usize,
+        layers: &[MgLayerWeightLoc],
+    ) -> Result<Option<MgBasinStageReuse>, String> {
+        const CU_EVENT_DISABLE_TIMING: u32 = 0x2;
+        let k = mg_basin_stage_reuse_k_1298_ir(
+            true,
+            pool.byte_len as u64,
+            self.slot_stride as u64,
+            resident as u64,
+            MG_LAYERS as u64,
+        ) as usize;
+        if k == 0 {
+            return Ok(None);
+        }
+        // Guarantee the final prefill chunk's H2D & compute have completely settled so
+        // `stage[slot_50]` and `stage[slot_51]` hold exact layers 50 and 51.
+        self.ctx.sync_compute()?;
+        self.ctx.sync_h2d()?;
+
+        let slot_50 = mg_offload_stage_slot_1293_ir(50, resident as u64) as usize;
+        let slot_51 = mg_offload_stage_slot_1293_ir(51, resident as u64) as usize;
+        let p0 = pool.ptr + mg_basin_stage_pool_slot_offset_1298_ir(0, self.slot_stride as u64);
+        let p1 = pool.ptr + mg_basin_stage_pool_slot_offset_1298_ir(1, self.slot_stride as u64);
+        let p2 = pool.ptr + mg_basin_stage_pool_slot_offset_1298_ir(2, self.slot_stride as u64);
+
+        let mut active_stage_ptrs = [self.stage[0].ptr, self.stage[1].ptr];
+        let mut pinned_layer_ptrs = [0u64; MG_BASIN_STAGE_REUSE_MAX_PINNED_SSOT];
+        let mut ev_pin49_ready: CUevent = core::ptr::null_mut();
+
+        match k {
+            1 => {
+                active_stage_ptrs[slot_51] = p0;
+                pinned_layer_ptrs[0] = self.stage[slot_51].ptr;
+            }
+            2 => {
+                active_stage_ptrs = [p0, p1];
+                pinned_layer_ptrs[0] = self.stage[slot_50].ptr;
+                pinned_layer_ptrs[1] = self.stage[slot_51].ptr;
+            }
+            3 => {
+                active_stage_ptrs = [p0, p1];
+                pinned_layer_ptrs[0] = p2;
+                pinned_layer_ptrs[1] = self.stage[slot_50].ptr;
+                pinned_layer_ptrs[2] = self.stage[slot_51].ptr;
+                let off49 = match layers.get(49) {
+                    Some(MgLayerWeightLoc::Offloaded(o)) => o,
+                    _ => return Err("mg_basin_stage_reuse: layer 49 is not offloaded".to_string()),
+                };
+                if off49.blob.byte_len > self.slot_stride {
+                    return Err(format!(
+                        "mg_basin_stage_reuse: layer 49 blob {} > slot_stride {}",
+                        off49.blob.byte_len, self.slot_stride
+                    ));
+                }
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuEventCreate)(&mut ev_pin49_ready, CU_EVENT_DISABLE_TIMING),
+                        "cuEventCreate(mg_pin49_ready)",
+                    )?;
+                    let copy_res = check_cu(
+                        (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                            p2,
+                            off49.blob.host_ptr.cast(),
+                            off49.blob.byte_len,
+                            self.ctx.h2d_stream,
+                        ),
+                        "cuMemcpyHtoDAsync(mg_pin49)",
+                    )
+                    .and_then(|()| {
+                        check_cu(
+                            (self.ctx.api.cuEventRecord)(ev_pin49_ready, self.ctx.h2d_stream),
+                            "cuEventRecord(mg_pin49_ready)",
+                        )
+                    });
+                    if let Err(e) = copy_res {
+                        let _ = self.ctx.sync_h2d();
+                        let _ = (self.ctx.api.cuEventDestroy_v2)(ev_pin49_ready);
+                        return Err(e);
+                    }
+                }
+            }
+            _ => unreachable!("Lean SSOT bounds k <= 3"),
+        }
+
+        Ok(Some(MgBasinStageReuse {
+            ctx: Arc::clone(&self.ctx),
+            _pool: pool,
+            pinned_k: k,
+            active_stage_ptrs,
+            pinned_layer_ptrs,
+            ev_pin49_ready,
+        }))
+    }
+
+    fn publish_basin_reuse(&mut self, reuse: MgBasinStageReuse) {
+        self.deactivate_basin_reuse();
+        self.basin_reuse = Some(reuse);
+    }
+
+    fn deactivate_basin_reuse(&mut self) {
+        if self.basin_reuse.is_some() {
+            let _ = self.ctx.bind_current();
+            let _ = self.ctx.sync_compute();
+            let _ = self.ctx.sync_h2d();
+            self.basin_reuse = None;
+        }
+    }
+
+    #[inline]
+    fn pinned_layer_ptr(
+        &self,
+        layer_idx: usize,
+        compute_stream: CUstream,
+    ) -> Result<CUdeviceptr, String> {
+        let r = self
+            .basin_reuse
+            .as_ref()
+            .ok_or("pinned_layer_ptr called without active basin_reuse")?;
+        let stream_end =
+            mg_basin_stage_stream_end_1298_ir(MG_LAYERS as u64, r.pinned_k as u64) as usize;
+        if layer_idx < stream_end || layer_idx >= MG_LAYERS {
+            return Err(format!(
+                "pinned_layer_ptr out of bounds: layer={layer_idx}, stream_end={stream_end}"
+            ));
+        }
+        let idx = layer_idx - stream_end;
+        if r.pinned_k == MG_BASIN_STAGE_REUSE_MAX_PINNED_SSOT
+            && idx == 0
+            && !r.ev_pin49_ready.is_null()
+        {
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuStreamWaitEvent)(compute_stream, r.ev_pin49_ready, 0),
+                    "cuStreamWaitEvent(mg_comp_wait_pin49)",
+                )?;
+            }
+        }
+        Ok(r.pinned_layer_ptrs[idx])
+    }
+
+    #[inline]
     fn prefetch(&self, offloaded: &MgOffloadedLayerHost, slot: usize) -> Result<(), String> {
+        let dst_ptr = self.active_stage_ptr(slot);
         unsafe {
             check_cu(
                 (self.ctx.api.cuStreamWaitEvent)(self.ctx.h2d_stream, self.ev_comp_done[slot], 0),
@@ -949,7 +1193,7 @@ impl MgOffloadStager {
             )?;
             check_cu(
                 (self.ctx.api.cuMemcpyHtoDAsync_v2)(
-                    self.stage[slot].ptr,
+                    dst_ptr,
                     offloaded.blob.host_ptr.cast(),
                     offloaded.blob.byte_len,
                     self.ctx.h2d_stream,
@@ -1183,6 +1427,9 @@ pub struct MuseGlimmerGpuEngine {
     full_step_meta: DeviceBuf,
     basin_stage_k: Option<Vec<GpuOrMappedBuf>>,
     basin_stage_v: Option<Vec<GpuOrMappedBuf>>,
+    basin_stage_pool: Option<MgBasinStagePool>,
+    basin_stage_reuse: bool,
+    last_basin_stage_was_gpu: bool,
     basin_q_last_buf: Option<DeviceBuf>,
     basin_slots: Vec<Vec<crate::basin_kv::BasinKvHostSlot>>,
     chunk_cap: usize,
@@ -1902,6 +2149,9 @@ impl MuseGlimmerGpuEngine {
             full_step_meta,
             basin_stage_k: None,
             basin_stage_v: None,
+            basin_stage_pool: None,
+            basin_stage_reuse: mg_basin_stage_reuse_env_enabled(),
+            last_basin_stage_was_gpu: false,
             basin_q_last_buf: None,
             basin_slots,
             chunk_cap,
@@ -1920,6 +2170,42 @@ impl MuseGlimmerGpuEngine {
             last_batched_df2_splits: (0, 0),
             df2: None,
         })
+    }
+
+    /// Toggles `#1298` reclaimed GPU `basin_stage` trailing-layer pinning (for same-binary ABBA).
+    pub fn set_basin_stage_reuse(&mut self, enable: bool) {
+        self.basin_stage_reuse = enable;
+        if !enable {
+            self.deactivate_basin_stage_reuse();
+        }
+    }
+
+    /// Number of trailing offloaded layers currently pinned in reclaimed GPU `basin_stage` (`0..=3`).
+    pub fn basin_stage_reuse_pinned_k(&self) -> usize {
+        self.offload_stager.as_ref().map_or(0, |s| s.pinned_k())
+    }
+
+    /// Whether the most recent BasinKV prefill used GPU VRAM staging (not Host-Mapped DDR).
+    pub fn last_basin_stage_was_gpu(&self) -> bool {
+        self.last_basin_stage_was_gpu
+    }
+
+    /// Current GPU `(free_bytes, total_bytes)` snapshot from CUDA driver.
+    pub fn vram_mem_info(&self) -> Result<(usize, usize), String> {
+        self.ctx.bind_current()?;
+        self.ctx.mem_info()
+    }
+
+    /// Number of permanently resident layers (`R <= 52`).
+    pub fn resident_layers(&self) -> usize {
+        self.resident_layers
+    }
+
+    fn deactivate_basin_stage_reuse(&mut self) {
+        if let Some(ref mut stager) = self.offload_stager {
+            stager.deactivate_basin_reuse();
+        }
+        self.basin_stage_pool = None;
     }
 
     /// Overrides the batched `DFlash-2` Split-KV pruning policy (`#1272`, used for A/B/D parity & ABBA testing).
@@ -1968,6 +2254,7 @@ impl MuseGlimmerGpuEngine {
 
     pub fn reset(&mut self) {
         let _ = self.ctx.bind_current();
+        self.deactivate_basin_stage_reuse();
         self.pos = 0;
         self.full_pos = 0;
         self.written_high_water = 0;
@@ -1994,6 +2281,9 @@ impl MuseGlimmerGpuEngine {
 
     pub fn reset_slot(&mut self, slot: usize) {
         let _ = self.ctx.bind_current();
+        if slot == 0 {
+            self.deactivate_basin_stage_reuse();
+        }
         if mg_slot_in_bounds_1236_ir(slot as u64, self.slot_pos.len() as u64) {
             self.slot_pos[slot] = 0;
         }
@@ -2039,6 +2329,7 @@ impl MuseGlimmerGpuEngine {
     /// Allocates contiguous multi-slot KV caches for `max_slots` (`1..=16`) concurrent requests.
     pub fn init_slots(&mut self, max_slots: usize) -> Result<(), String> {
         let _ = self.ctx.bind_current();
+        self.deactivate_basin_stage_reuse();
         let n = mg_batch_max_slots_1236_ir(max_slots as u64) as usize;
         if n == self.max_slots && (n == 1 || self.batch_logits_buf.is_some()) {
             for p in &mut self.slot_pos {
@@ -3449,21 +3740,35 @@ impl MuseGlimmerGpuEngine {
             )
         };
 
-        // Plan A (#1293): prime both async double-buffer staging slots before layer 0 so PCIe H2D
-        // of the first 2 offloaded layers overlaps completely with resident layers `0..resident-1`.
+        // Plan A (#1293) + #1298: prime both async double-buffer staging slots before layer 0 so
+        // PCIe H2D of the first 2 streaming offloaded layers (`R, R+1 < stream_end`) overlaps
+        // completely with resident layers `0..R-1`. Pinned trailing layers (`stream_end..52`)
+        // are NEVER re-transferred!
+        let pinned_k = self.offload_stager.as_ref().map_or(0, |s| s.pinned_k());
+        let stream_end =
+            mg_basin_stage_stream_end_1298_ir(MG_LAYERS as u64, pinned_k as u64) as usize;
         if let Some(ref stager) = self.offload_stager {
             for k in 0..MG_OFFLOAD_STAGING_SLOTS_SSOT {
                 let pre_l = self.resident_layers + k;
-                if let Some(MgLayerWeightLoc::Offloaded(off)) = self.layers.get(pre_l) {
-                    let slot =
-                        mg_offload_stage_slot_1293_ir(pre_l as u64, self.resident_layers as u64)
-                            as usize;
-                    stager.prefetch(off, slot)?;
+                if pre_l < stream_end {
+                    if let Some(MgLayerWeightLoc::Offloaded(off)) = self.layers.get(pre_l) {
+                        let slot = mg_offload_stage_slot_1293_ir(
+                            pre_l as u64,
+                            self.resident_layers as u64,
+                        ) as usize;
+                        stager.prefetch(off, slot)?;
+                    }
                 }
             }
         }
 
         for l in 0..MG_LAYERS {
+            let layer_mode = mg_basin_stage_layer_mode_1298_ir(
+                l as u64,
+                self.resident_layers as u64,
+                MG_LAYERS as u64,
+                pinned_k as u64,
+            );
             let (lw, offload_slot) = match &self.layers[l] {
                 MgLayerWeightLoc::Resident(res) => (res.as_view(), None),
                 MgLayerWeightLoc::Offloaded(off) => {
@@ -3471,10 +3776,16 @@ impl MuseGlimmerGpuEngine {
                         .offload_stager
                         .as_ref()
                         .ok_or("offload_stager missing for offloaded layer")?;
-                    let slot = mg_offload_stage_slot_1293_ir(l as u64, self.resident_layers as u64)
-                        as usize;
-                    stager.wait_ready(stream, slot)?;
-                    (off.view_in_stage(stager.stage[slot].ptr), Some(slot))
+                    if layer_mode == 2 {
+                        let base = stager.pinned_layer_ptr(l, stream)?;
+                        (off.view_in_stage(base), None)
+                    } else {
+                        let slot =
+                            mg_offload_stage_slot_1293_ir(l as u64, self.resident_layers as u64)
+                                as usize;
+                        stager.wait_ready(stream, slot)?;
+                        (off.view_in_stage(stager.active_stage_ptr(slot)), Some(slot))
+                    }
                 }
             };
             // 2a + 2b. input_layernorm (CenteredRMSNorm) + Q, K, V, Gate projections
@@ -3831,16 +4142,21 @@ impl MuseGlimmerGpuEngine {
             let (kc_ptr, vc_ptr, cache_cap) = if is_full {
                 let fi = mg_full_attn_index(l);
                 if use_basin_stage {
-                    let sk = self
-                        .basin_stage_k
-                        .as_ref()
-                        .ok_or("basin_stage_k not allocated")?;
-                    let sv = self
-                        .basin_stage_v
-                        .as_ref()
-                        .ok_or("basin_stage_v not allocated")?;
-                    let stage_cap = (sk[fi].byte_len / (MG_KV_DIM * 2)) as i32;
-                    (sk[fi].ptr, sv[fi].ptr, stage_cap)
+                    if let Some(ref pool) = self.basin_stage_pool {
+                        let stage_cap = (pool.slice_bytes / (MG_KV_DIM * 2)) as i32;
+                        (pool.k_ptrs[fi], pool.v_ptrs[fi], stage_cap)
+                    } else {
+                        let sk = self
+                            .basin_stage_k
+                            .as_ref()
+                            .ok_or("basin_stage_k not allocated")?;
+                        let sv = self
+                            .basin_stage_v
+                            .as_ref()
+                            .ok_or("basin_stage_v not allocated")?;
+                        let stage_cap = (sk[fi].byte_len / (MG_KV_DIM * 2)) as i32;
+                        (sk[fi].ptr, sv[fi].ptr, stage_cap)
+                    }
                 } else {
                     let off = if batched_slots {
                         0u64
@@ -5057,12 +5373,15 @@ impl MuseGlimmerGpuEngine {
                 }
             }
 
-            // Plan A (#1293): signal staging slot reuse and enqueue async H2D of layer `l + 2`.
+            // Plan A (#1293) + #1298: signal staging slot reuse and enqueue async H2D of layer
+            // `l + 2` strictly while `l + 2 < stream_end` (never overwrite pinned trailing layers!).
             if let (Some(stager), Some(slot)) = (self.offload_stager.as_ref(), offload_slot) {
                 stager.mark_done(stream, slot)?;
                 let next_l = l + MG_OFFLOAD_STAGING_SLOTS_SSOT;
-                if let Some(MgLayerWeightLoc::Offloaded(next_off)) = self.layers.get(next_l) {
-                    stager.prefetch(next_off, slot)?;
+                if next_l < stream_end {
+                    if let Some(MgLayerWeightLoc::Offloaded(next_off)) = self.layers.get(next_l) {
+                        stager.prefetch(next_off, slot)?;
+                    }
                 }
             }
         }
@@ -5271,6 +5590,19 @@ impl MuseGlimmerGpuEngine {
     /// Prefills `tokens` into a specific KV slot (`0..self.max_slots`) and returns the greedy next token.
     pub fn prefill_slot(&mut self, slot: usize, tokens: &[u32]) -> Result<u32, String> {
         let _ = self.ctx.bind_current();
+        self.deactivate_basin_stage_reuse();
+        let res = self.prefill_slot_inner(slot, tokens);
+        if res.is_err() {
+            self.deactivate_basin_stage_reuse();
+            if self.use_host_mapped {
+                self.basin_stage_k = None;
+                self.basin_stage_v = None;
+            }
+        }
+        res
+    }
+
+    fn prefill_slot_inner(&mut self, slot: usize, tokens: &[u32]) -> Result<u32, String> {
         if !mg_slot_in_bounds_1236_ir(slot as u64, self.max_slots as u64) {
             return Err(format!(
                 "prefill_slot: slot {slot} >= max_slots {}",
@@ -5309,7 +5641,7 @@ impl MuseGlimmerGpuEngine {
                 self.gpu_full_cap
             ));
         }
-        if use_basin_stage && self.basin_stage_k.is_none() {
+        if use_basin_stage && self.basin_stage_k.is_none() && self.basin_stage_pool.is_none() {
             let stage_cap = if self.use_host_mapped {
                 (cur_pos + tokens.len())
                     .max(self.chunk_cap)
@@ -5321,39 +5653,107 @@ impl MuseGlimmerGpuEngine {
             let total_stage_bytes = MG_FULL_LAYERS * 2 * stage_bytes;
             // Prefer GPU VRAM for `basin_stage` whenever it fits with >=192 MiB headroom (avoids
             // O(L^2) PCIe zero-copy FA2 reads on 16K prefill -> 6x faster!), and seamlessly spill
-            // to Host-Mapped pinned DDR for 32K–128K prompts so 16 GB GPUs never OOM (#1293).
-            let headroom: usize = 192 * 1024 * 1024;
+            // to Host-Mapped pinned DDR when VRAM is tight so 16 GB GPUs never OOM (#1293).
+            let headroom: usize = MG_BASIN_STAGE_HEADROOM_BYTES_SSOT;
             let stage_mapped = self
                 .ctx
                 .mem_info()
                 .map(|(f, _)| f < total_stage_bytes + headroom)
                 .unwrap_or(self.use_host_mapped);
-            let mut sk = Vec::with_capacity(MG_FULL_LAYERS);
-            let mut sv = Vec::with_capacity(MG_FULL_LAYERS);
-            for _ in 0..MG_FULL_LAYERS {
-                sk.push(GpuOrMappedBuf::alloc_zeroed_auto(
+            self.last_basin_stage_was_gpu = !stage_mapped;
+            let slot_stride = self
+                .offload_stager
+                .as_ref()
+                .map_or(0, |s| s.slot_stride_bytes());
+            let unified_swiz = self
+                .layers
+                .get(self.resident_layers)
+                .is_some_and(|l| l.has_qkvg_swiz());
+            let want_single_pool = self.basin_stage_reuse
+                && self.max_slots == 1
+                && !stage_mapped
+                && !self.use_graph
+                && self.offload_stager.is_some()
+                && unified_swiz
+                && mg_basin_stage_reuse_k_1298_ir(
+                    true,
+                    total_stage_bytes as u64,
+                    slot_stride as u64,
+                    self.resident_layers as u64,
+                    MG_LAYERS as u64,
+                ) > 0;
+            if want_single_pool {
+                match MgBasinStagePool::alloc_zeroed(&self.ctx, stage_bytes) {
+                    Ok(pool) => {
+                        self.basin_stage_pool = Some(pool);
+                        self.basin_q_last_buf = Some(DeviceBuf::alloc_zeroed(
+                            &self.ctx,
+                            MG_FULL_LAYERS * MG_HEADS * MG_HEAD_DIM * 4,
+                        )?);
+                        eprintln!(
+                            "[muse-glimmer-basinkv] allocated single-pool GPU prefill staging ({:.2} GiB for stage_cap={}, reuse_eligible=true)",
+                            total_stage_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                            stage_cap,
+                        );
+                    }
+                    Err(_) => {
+                        // Fall back cleanly to legacy 26-buffer staging if a contiguous block isn't available.
+                        let mut sk = Vec::with_capacity(MG_FULL_LAYERS);
+                        let mut sv = Vec::with_capacity(MG_FULL_LAYERS);
+                        for _ in 0..MG_FULL_LAYERS {
+                            sk.push(GpuOrMappedBuf::alloc_zeroed_auto(
+                                &self.ctx,
+                                stage_bytes,
+                                stage_mapped,
+                            )?);
+                            sv.push(GpuOrMappedBuf::alloc_zeroed_auto(
+                                &self.ctx,
+                                stage_bytes,
+                                stage_mapped,
+                            )?);
+                        }
+                        self.basin_stage_k = Some(sk);
+                        self.basin_stage_v = Some(sv);
+                        self.basin_q_last_buf = Some(DeviceBuf::alloc_zeroed(
+                            &self.ctx,
+                            MG_FULL_LAYERS * MG_HEADS * MG_HEAD_DIM * 4,
+                        )?);
+                    }
+                }
+            } else {
+                let mut sk = Vec::with_capacity(MG_FULL_LAYERS);
+                let mut sv = Vec::with_capacity(MG_FULL_LAYERS);
+                for _ in 0..MG_FULL_LAYERS {
+                    sk.push(GpuOrMappedBuf::alloc_zeroed_auto(
+                        &self.ctx,
+                        stage_bytes,
+                        stage_mapped,
+                    )?);
+                    sv.push(GpuOrMappedBuf::alloc_zeroed_auto(
+                        &self.ctx,
+                        stage_bytes,
+                        stage_mapped,
+                    )?);
+                }
+                self.basin_stage_k = Some(sk);
+                self.basin_stage_v = Some(sv);
+                self.basin_q_last_buf = Some(DeviceBuf::alloc_zeroed(
                     &self.ctx,
-                    stage_bytes,
-                    stage_mapped,
+                    MG_FULL_LAYERS * MG_HEADS * MG_HEAD_DIM * 4,
                 )?);
-                sv.push(GpuOrMappedBuf::alloc_zeroed_auto(
-                    &self.ctx,
-                    stage_bytes,
-                    stage_mapped,
-                )?);
+                eprintln!(
+                    "[muse-glimmer-basinkv] allocated shared prefill staging ({:.2} GiB for stage_cap={}, host_mapped={})",
+                    total_stage_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                    stage_cap,
+                    stage_mapped
+                );
             }
-            self.basin_stage_k = Some(sk);
-            self.basin_stage_v = Some(sv);
-            self.basin_q_last_buf = Some(DeviceBuf::alloc_zeroed(
-                &self.ctx,
-                MG_FULL_LAYERS * MG_HEADS * MG_HEAD_DIM * 4,
-            )?);
-            eprintln!(
-                "[muse-glimmer-basinkv] allocated shared prefill staging ({:.2} GiB for stage_cap={}, host_mapped={})",
-                total_stage_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                stage_cap,
-                stage_mapped
-            );
+        } else if use_basin_stage {
+            self.last_basin_stage_was_gpu = self.basin_stage_pool.is_some()
+                || self
+                    .basin_stage_k
+                    .as_ref()
+                    .is_some_and(|v| v.first().is_some_and(|b| b.vram_bytes() > 0));
         }
         // Issue #1235 / v3.7.0: skip leading overwritten DFlash-2 tap commits for ANY slot!
         let skip_df2_end = if cur_pos == 0
@@ -5432,26 +5832,65 @@ impl MuseGlimmerGpuEngine {
                     .unwrap()
                     .copy_to_host_bytes(qb)?;
             }
-            let sk = self.basin_stage_k.as_ref().unwrap();
-            let sv = self.basin_stage_v.as_ref().unwrap();
             let mut hk_all = vec![vec![0u16; n_toks * row_elems]; MG_FULL_LAYERS];
             let mut hv_all = vec![vec![0u16; n_toks * row_elems]; MG_FULL_LAYERS];
-            for fi in 0..MG_FULL_LAYERS {
-                let kb = unsafe {
-                    core::slice::from_raw_parts_mut(
-                        hk_all[fi].as_mut_ptr().cast::<u8>(),
-                        copy_bytes,
-                    )
-                };
-                let vb = unsafe {
-                    core::slice::from_raw_parts_mut(
-                        hv_all[fi].as_mut_ptr().cast::<u8>(),
-                        copy_bytes,
-                    )
-                };
-                sk[fi].copy_to_host_bytes(kb)?;
-                sv[fi].copy_to_host_bytes(vb)?;
+            if let Some(ref pool) = self.basin_stage_pool {
+                for fi in 0..MG_FULL_LAYERS {
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuMemcpyDtoH_v2)(
+                                hk_all[fi].as_mut_ptr().cast(),
+                                pool.k_ptrs[fi],
+                                copy_bytes,
+                            ),
+                            "cuMemcpyDtoH(basin_stage_pool_k)",
+                        )?;
+                        check_cu(
+                            (self.ctx.api.cuMemcpyDtoH_v2)(
+                                hv_all[fi].as_mut_ptr().cast(),
+                                pool.v_ptrs[fi],
+                                copy_bytes,
+                            ),
+                            "cuMemcpyDtoH(basin_stage_pool_v)",
+                        )?;
+                    }
+                }
+            } else {
+                let sk = self.basin_stage_k.as_ref().unwrap();
+                let sv = self.basin_stage_v.as_ref().unwrap();
+                for fi in 0..MG_FULL_LAYERS {
+                    let kb = unsafe {
+                        core::slice::from_raw_parts_mut(
+                            hk_all[fi].as_mut_ptr().cast::<u8>(),
+                            copy_bytes,
+                        )
+                    };
+                    let vb = unsafe {
+                        core::slice::from_raw_parts_mut(
+                            hv_all[fi].as_mut_ptr().cast::<u8>(),
+                            copy_bytes,
+                        )
+                    };
+                    sk[fi].copy_to_host_bytes(kb)?;
+                    sv[fi].copy_to_host_bytes(vb)?;
+                }
             }
+            // Issue #1298: all 13 layers of K/V are now on host; invalidate K/V views and transfer
+            // the single GPU `DeviceBuf` to `pending_reuse` BEFORE CPU compaction so layer-49 H2D
+            // (when `k == 3`) overlaps completely with the ~500 ms CPU compaction!
+            let pending_reuse = if let Some(pool) = self.basin_stage_pool.take() {
+                if self.basin_stage_reuse && self.max_slots == 1 && !self.use_graph {
+                    if let Some(ref stager) = self.offload_stager {
+                        stager.prepare_basin_reuse(pool.buf, self.resident_layers, &self.layers)?
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let mut out_k_all = vec![vec![0u16; cfg.working_set * row_elems]; MG_FULL_LAYERS];
             let mut out_v_all = vec![vec![0u16; cfg.working_set * row_elems]; MG_FULL_LAYERS];
             let mut eff_lens = [0usize; MG_FULL_LAYERS];
@@ -5545,6 +5984,18 @@ impl MuseGlimmerGpuEngine {
                 (MG_FULL_LAYERS * 2 * eff_len * row_elems * 2) as f64 / (1024.0 * 1024.0),
                 t_b.elapsed().as_secs_f64() * 1000.0
             );
+            if let Some(reuse) = pending_reuse {
+                let pk = reuse.pinned_k;
+                if let Some(ref mut stager) = self.offload_stager {
+                    stager.publish_basin_reuse(reuse);
+                    eprintln!(
+                        "[muse-glimmer-basinkv] #1298 reclaimed GPU stage for decode: pinned_k={pk} (streaming {}..{}, pinned {}..52, 0 B extra weight alloc)",
+                        self.resident_layers,
+                        MG_LAYERS - pk,
+                        MG_LAYERS - pk,
+                    );
+                }
+            }
             if self.use_host_mapped {
                 self.basin_stage_k = None;
                 self.basin_stage_v = None;
@@ -7294,5 +7745,428 @@ mod tests {
             let s1 = mg_offload_stage_slot_1293_ir(l + 1, r16);
             assert!(s0 < 2 && s1 < 2 && s0 != s1);
         }
+    }
+
+    /// Issue `#1298` Real Red→Green Unit & Exhaustive Schedule Test:
+    /// Verifies Lean 4 `LowRustIR` capacity/bounds/disjointness + simulates 1,188 `(R, k, iters)`
+    /// full-prefill -> pin -> decode-loop -> unpin -> full-prefill lifecycles (`1,241,192` layer
+    /// references, `0` slot/layer mismatches).
+    #[test]
+    fn red_green_1298_basin_stage_reuse_ssot_and_1188_exhaust() {
+        let stride = MG_LAYER_UNIFIED_BYTES_SSOT as u64;
+        // 16K (208 MiB) -> k=0, 32K (416 MiB) -> k=1, 64K (832 MiB) -> k=3
+        assert_eq!(
+            mg_basin_stage_reuse_k_1298_ir(true, 208 * 1024 * 1024, stride, 41, 52),
+            0
+        );
+        assert_eq!(
+            mg_basin_stage_reuse_k_1298_ir(true, 416 * 1024 * 1024, stride, 41, 52),
+            1
+        );
+        assert_eq!(
+            mg_basin_stage_reuse_k_1298_ir(true, 832 * 1024 * 1024, stride, 37, 52),
+            3
+        );
+        assert_eq!(
+            mg_basin_stage_reuse_k_1298_ir(false, 832 * 1024 * 1024, stride, 37, 52),
+            0
+        );
+        assert_eq!(
+            mg_basin_stage_reuse_k_1298_ir(true, 832 * 1024 * 1024, stride, 50, 52),
+            0
+        );
+        assert_eq!(
+            mg_basin_stage_reuse_k_1298_ir(true, 832 * 1024 * 1024, stride, 49, 52),
+            1
+        );
+        assert_eq!(
+            mg_basin_stage_reuse_k_1298_ir(true, 832 * 1024 * 1024, stride, 48, 52),
+            2
+        );
+        assert_eq!(
+            mg_basin_stage_reuse_k_1298_ir(true, 832 * 1024 * 1024, stride, 52, 52),
+            0
+        );
+
+        // Verify all 26 K/V slices are 256-aligned, strictly disjoint, and within 832 MiB.
+        let slice_b = 65_536u64 * (MG_KV_DIM as u64) * 2;
+        let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(26);
+        for fi in 0..MG_FULL_LAYERS as u64 {
+            for is_v in [false, true] {
+                let off = mg_basin_stage_kv_offset_1298_ir(fi, is_v, slice_b);
+                assert_eq!(off % (MG_BASIN_STAGE_SLICE_ALIGN_SSOT as u64), 0);
+                ranges.push((off, off + slice_b));
+            }
+        }
+        ranges.sort_unstable();
+        for w in ranges.windows(2) {
+            assert!(w[0].1 <= w[1].0);
+        }
+        assert_eq!(ranges.last().unwrap().1, 26 * slice_b);
+
+        // Exhaustive 2-slot double-buffer simulation across R=0..=50, k=0..=min(3, 50-R), iters in {1,2,3,16,64,128}.
+        let mut cases = 0usize;
+        let mut refs = 0usize;
+        for r in 0..=50usize {
+            let k_max = 3usize.min(50 - r);
+            for k in 0..=k_max {
+                for &iters in &[1usize, 2, 3, 16, 64, 128] {
+                    cases += 1;
+                    // Original 2 staging slots hold layer IDs; pool holds up to 3 relocated slots.
+                    let mut orig_slots = [usize::MAX; 2];
+                    let mut pool_slots = [usize::MAX; 3];
+                    let run_pass = |pinned_k: usize,
+                                    orig: &mut [usize; 2],
+                                    pool: &mut [usize; 3],
+                                    refs: &mut usize| {
+                        let stream_end =
+                            mg_basin_stage_stream_end_1298_ir(52, pinned_k as u64) as usize;
+                        let s50 = mg_offload_stage_slot_1293_ir(50, r as u64) as usize;
+                        let s51 = mg_offload_stage_slot_1293_ir(51, r as u64) as usize;
+                        // Helper to map active transfer slot (0|1) -> mutable ref in orig or pool
+                        let write_slot =
+                            |slot: usize, val: usize, o: &mut [usize; 2], p: &mut [usize; 3]| {
+                                match pinned_k {
+                                    0 => o[slot] = val,
+                                    1 => {
+                                        if slot == s51 {
+                                            p[0] = val;
+                                        } else {
+                                            o[slot] = val;
+                                        }
+                                    }
+                                    2 | 3 => p[slot] = val,
+                                    _ => unreachable!(),
+                                }
+                            };
+                        let read_slot = |slot: usize, o: &[usize; 2], p: &[usize; 3]| -> usize {
+                            match pinned_k {
+                                0 => o[slot],
+                                1 => {
+                                    if slot == s51 {
+                                        p[0]
+                                    } else {
+                                        o[slot]
+                                    }
+                                }
+                                2 | 3 => p[slot],
+                                _ => unreachable!(),
+                            }
+                        };
+                        // Initial prefetch of R and R+1 (< stream_end)
+                        for j in 0..2 {
+                            let pre_l = r + j;
+                            if pre_l < stream_end {
+                                let sl =
+                                    mg_offload_stage_slot_1293_ir(pre_l as u64, r as u64) as usize;
+                                write_slot(sl, pre_l, orig, pool);
+                            }
+                        }
+                        for l in 0..52usize {
+                            let mode = mg_basin_stage_layer_mode_1298_ir(
+                                l as u64,
+                                r as u64,
+                                52,
+                                pinned_k as u64,
+                            );
+                            if mode == 0 {
+                                assert!(l < r);
+                            } else if mode == 1 {
+                                *refs += 1;
+                                let sl = mg_offload_stage_slot_1293_ir(l as u64, r as u64) as usize;
+                                assert_eq!(read_slot(sl, orig, pool), l);
+                                if l + 2 < stream_end {
+                                    write_slot(sl, l + 2, orig, pool);
+                                }
+                            } else {
+                                assert_eq!(mode, 2);
+                                *refs += 1;
+                                let got = match (pinned_k, l) {
+                                    (1, 51) => orig[s51],
+                                    (2, 50) => orig[s50],
+                                    (2, 51) => orig[s51],
+                                    (3, 49) => pool[2],
+                                    (3, 50) => orig[s50],
+                                    (3, 51) => orig[s51],
+                                    _ => unreachable!(),
+                                };
+                                assert_eq!(got, l);
+                            }
+                        }
+                    };
+                    // 1. Normal full prefill pass (pinned_k = 0)
+                    run_pass(0, &mut orig_slots, &mut pool_slots, &mut refs);
+                    // 2. Pin trailing k layers (k=3 copies layer 49 once into pool[2])
+                    if k == 3 {
+                        pool_slots[2] = 49;
+                    }
+                    // 3. Repeated decode passes
+                    for _ in 0..iters {
+                        run_pass(k, &mut orig_slots, &mut pool_slots, &mut refs);
+                    }
+                    // 4. Unpin & run another normal pass
+                    run_pass(0, &mut orig_slots, &mut pool_slots, &mut refs);
+                }
+            }
+        }
+        assert_eq!(cases, 1188);
+        assert_eq!(refs, 1_241_192);
+    }
+
+    /// Issue `#1298` Real-GPU Verification, VRAM, Sanitizer & `N >= 6` Interleaved ABBA Harness
+    /// (Primary: `RTX 5070 Ti 16 GB`, Control: `RTX PRO 4500 32 GB` forced spill & 52L resident).
+    #[test]
+    #[ignore]
+    fn mg_1298_gpu_parity_vram_and_abba() {
+        let model_dir = std::env::var("MG_MODEL_DIR")
+            .unwrap_or_else(|_| "/models/muse-glimmer-1.5-30b-nvfp4".to_string());
+        let mode = std::env::var("MG_1298_MODE").unwrap_or_else(|_| "all".to_string());
+        let rounds: usize = std::env::var("MG_1298_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let prompt_len: usize = std::env::var("MG_1298_PROMPT")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(65_536);
+        let n_gen: usize = std::env::var("MG_1298_GEN")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(128);
+        let use_df2 = std::env::var("MG_1298_DF2").ok().as_deref() != Some("0");
+        let max_ctx = (prompt_len + n_gen + 256).max(4096);
+
+        let mut eng = MuseGlimmerGpuEngine::load_from_dir(Path::new(&model_dir), max_ctx)
+            .expect("load MuseGlimmerGpuEngine");
+        if use_df2 {
+            let loaded = eng
+                .load_dflash2_from_dir(Path::new(&model_dir))
+                .expect("load DFlash-2");
+            assert!(
+                loaded,
+                "DFlash-2 assistant dir not found next to {model_dir}"
+            );
+        }
+        let (free_init, total_vram) = eng.vram_mem_info().expect("mem_info");
+        println!(
+            "[1298-INIT] R={} df2={} max_ctx={} prompt={} gen={} rounds={} mode={} vram_free={:.1}/{:.1} MiB",
+            eng.resident_layers(),
+            eng.has_dflash2(),
+            max_ctx,
+            prompt_len,
+            n_gen,
+            rounds,
+            mode,
+            free_init as f64 / (1024.0 * 1024.0),
+            total_vram as f64 / (1024.0 * 1024.0),
+        );
+
+        let build_synth = |len: usize, seed: u32| -> Vec<u32> {
+            let mut v = Vec::with_capacity(len);
+            v.push(1);
+            let mut x = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            for _ in 1..len {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                v.push(1000 + ((x >> 12) % 30_000));
+            }
+            v
+        };
+        let cancel = AtomicBool::new(false);
+        let median_f64 = |xs: &mut [f64]| -> f64 {
+            xs.sort_by(|a, b| a.total_cmp(b));
+            let n = xs.len();
+            if n % 2 == 1 {
+                xs[n / 2]
+            } else {
+                0.5 * (xs[n / 2 - 1] + xs[n / 2])
+            }
+        };
+
+        let run_one = |eng: &mut MuseGlimmerGpuEngine,
+                       prompt: &[u32],
+                       gen: usize,
+                       enable_reuse: bool,
+                       with_df2: bool|
+         -> (Vec<u32>, f64, f64, f64, f64, usize, bool, f64, f64) {
+            eng.reset();
+            eng.set_basin_stage_reuse(enable_reuse);
+            let t_all = Instant::now();
+            let first = eng.prefill_slot(0, prompt).expect("prefill_slot");
+            let ttft_ms = t_all.elapsed().as_secs_f64() * 1000.0;
+            let (free_post_pf, total_b) = eng.vram_mem_info().expect("mem_info");
+            let used_post_pf_mib = (total_b - free_post_pf) as f64 / (1024.0 * 1024.0);
+            let pk = eng.basin_stage_reuse_pinned_k();
+            let was_gpu = eng.last_basin_stage_was_gpu();
+            let mut out = Vec::with_capacity(gen);
+            let t_dec = Instant::now();
+            let _ = eng
+                .decode_streaming(
+                    first,
+                    gen,
+                    with_df2 && eng.has_dflash2(),
+                    &[],
+                    &cancel,
+                    |t| out.push(t),
+                )
+                .expect("decode_streaming");
+            let dec_s = t_dec.elapsed().as_secs_f64();
+            let e2e_s = t_all.elapsed().as_secs_f64();
+            let tps = out.len() as f64 / dec_s;
+            eng.reset();
+            let (free_post_reset, _) = eng.vram_mem_info().expect("mem_info");
+            let used_post_reset_mib = (total_b - free_post_reset) as f64 / (1024.0 * 1024.0);
+            (
+                out,
+                ttft_ms,
+                tps,
+                dec_s * 1000.0,
+                e2e_s * 1000.0,
+                pk,
+                was_gpu,
+                used_post_pf_mib,
+                used_post_reset_mib,
+            )
+        };
+
+        let prompt = build_synth(prompt_len, 42);
+        if mode == "sanitizer" {
+            let (out_b, _, _, _, _, pk_b, gpu_b, pf_b, rst_b) =
+                run_one(&mut eng, &prompt, 16, true, use_df2);
+            println!(
+                "[1298-SAN] gen={} pk={pk_b} gpu={gpu_b} vram_pf={pf_b:.1}MiB vram_rst={rst_b:.1}MiB",
+                out_b.len(),
+            );
+            assert!(gpu_b, "sanitizer must exercise GPU stage");
+            assert!(pk_b > 0, "sanitizer must exercise pinned_k > 0");
+            return;
+        }
+        if mode == "nsys" {
+            // Single clean run of Arm B (reuse ON) for Nsight Systems weight H2D verification.
+            let enable = std::env::var("MG_1298_NSYS_ARM").ok().as_deref() != Some("A");
+            let (out, ttft, tps, dec_ms, e2e_ms, pk, was_gpu, pf_mib, rst_mib) =
+                run_one(&mut eng, &prompt, n_gen, enable, use_df2);
+            println!(
+                "[1298-NSYS] arm={} gen={} pk={pk} gpu={was_gpu} ttft={ttft:.1}ms dec={dec_ms:.1}ms ({tps:.2} tok/s) e2e={e2e_ms:.1}ms vram_pf={pf_mib:.1}MiB vram_rst={rst_mib:.1}MiB",
+                if enable { "B" } else { "A" },
+                out.len(),
+            );
+            return;
+        }
+
+        // 1. Parity + Cancel/Reset/Short-Long alternating checks
+        let (ids_a, _, _, _, _, pk_a, gpu_a, pf_a, rst_a) =
+            run_one(&mut eng, &prompt, n_gen, false, use_df2);
+        let (ids_b, _, _, _, _, pk_b, gpu_b, pf_b, rst_b) =
+            run_one(&mut eng, &prompt, n_gen, true, use_df2);
+        println!(
+            "[1298-PARITY] len={} gen={} eq={} pk={pk_a}->{pk_b} gpu={gpu_a}/{gpu_b} vram_pf={pf_a:.1}->{pf_b:.1}MiB vram_rst={rst_a:.1}->{rst_b:.1}MiB",
+            prompt.len(),
+            ids_a.len(),
+            ids_a == ids_b
+        );
+        assert_eq!(ids_a, ids_b, "1298 Arm A vs Arm B generated ID mismatch!");
+
+        // Short-long alternating + cancel-and-rerun check
+        let short_p = build_synth(256, 7);
+        let (s_a, _, _, _, _, _, _, _, _) = run_one(&mut eng, &short_p, 32, false, use_df2);
+        let (s_b, _, _, _, _, pk_s, _, _, _) = run_one(&mut eng, &short_p, 32, true, use_df2);
+        assert_eq!(s_a, s_b, "1298 short-after-long parity mismatch!");
+        assert_eq!(pk_s, 0, "short prompt must not pin stage");
+
+        // Mid-decode cancel followed immediately by clean re-run
+        {
+            eng.reset();
+            eng.set_basin_stage_reuse(true);
+            let first = eng.prefill_slot(0, &prompt).expect("cancel prefill");
+            let cancel_flag = AtomicBool::new(false);
+            let mut cnt = 0usize;
+            let _ = eng
+                .decode_streaming(
+                    first,
+                    64,
+                    use_df2 && eng.has_dflash2(),
+                    &[],
+                    &cancel_flag,
+                    |_| {
+                        cnt += 1;
+                        if cnt >= 4 {
+                            cancel_flag.store(true, Ordering::Relaxed);
+                        }
+                    },
+                )
+                .expect("cancel decode");
+            // Immediate clean rerun without manual reset (prefill_slot must cleanly deactivate reuse!)
+            let (ids_post_cancel, _, _, _, _, _, _, _, rst_c) =
+                run_one(&mut eng, &prompt, n_gen, true, use_df2);
+            assert_eq!(
+                ids_post_cancel, ids_a,
+                "1298 post-cancel rerun parity mismatch!"
+            );
+            println!(
+                "[1298-CANCEL] mid-decode cancel + immediate rerun PASS (vram_rst={rst_c:.1} MiB)"
+            );
+        }
+
+        if mode == "parity" {
+            return;
+        }
+
+        // 2. Interleaved N-round ABBA benchmark
+        let mut a_tps = Vec::new();
+        let mut b_tps = Vec::new();
+        let mut a_ttft = Vec::new();
+        let mut b_ttft = Vec::new();
+        let mut a_e2e = Vec::new();
+        let mut b_e2e = Vec::new();
+        let mut a_pf_mib = Vec::new();
+        let mut b_pf_mib = Vec::new();
+        let mut dec_wins = 0usize;
+        let mut e2e_wins = 0usize;
+        for r in 0..rounds {
+            let (oa1, ta1, tpsa1, _, ea1, _, ga1, pfa1, _) =
+                run_one(&mut eng, &prompt, n_gen, false, use_df2);
+            let (ob1, tb1, tpsb1, _, eb1, pkb1, gb1, pfb1, _) =
+                run_one(&mut eng, &prompt, n_gen, true, use_df2);
+            let (ob2, tb2, tpsb2, _, eb2, pkb2, gb2, pfb2, _) =
+                run_one(&mut eng, &prompt, n_gen, true, use_df2);
+            let (oa2, ta2, tpsa2, _, ea2, _, ga2, pfa2, _) =
+                run_one(&mut eng, &prompt, n_gen, false, use_df2);
+            assert_eq!(oa1, ob1, "ABBA round {r} mismatch #1");
+            assert_eq!(oa2, ob2, "ABBA round {r} mismatch #2");
+            assert_eq!(ga1, gb1, "GPU stage status differed between A and B");
+            assert_eq!(ga2, gb2, "GPU stage status differed between A and B");
+            if (tpsb1 + tpsb2) > (tpsa1 + tpsa2) {
+                dec_wins += 1;
+            }
+            if (eb1 + eb2) < (ea1 + ea2) {
+                e2e_wins += 1;
+            }
+            a_tps.extend_from_slice(&[tpsa1, tpsa2]);
+            b_tps.extend_from_slice(&[tpsb1, tpsb2]);
+            a_ttft.extend_from_slice(&[ta1, ta2]);
+            b_ttft.extend_from_slice(&[tb1, tb2]);
+            a_e2e.extend_from_slice(&[ea1, ea2]);
+            b_e2e.extend_from_slice(&[eb1, eb2]);
+            a_pf_mib.extend_from_slice(&[pfa1, pfa2]);
+            b_pf_mib.extend_from_slice(&[pfb1, pfb2]);
+            println!(
+                "[1298-R{r}] pk={pkb1}/{pkb2} gpu={ga1}/{gb1} dec={tpsa1:.2},{tpsa2:.2}->{tpsb1:.2},{tpsb2:.2} e2e={ea1:.0},{ea2:.0}->{eb1:.0},{eb2:.0}ms"
+            );
+        }
+        let ma_tps = median_f64(&mut a_tps);
+        let mb_tps = median_f64(&mut b_tps);
+        let ma_ttft = median_f64(&mut a_ttft);
+        let mb_ttft = median_f64(&mut b_ttft);
+        let ma_e2e = median_f64(&mut a_e2e);
+        let mb_e2e = median_f64(&mut b_e2e);
+        let ma_pf = median_f64(&mut a_pf_mib);
+        let mb_pf = median_f64(&mut b_pf_mib);
+        let d_tps = (mb_tps - ma_tps) / ma_tps * 100.0;
+        let d_ttft = (mb_ttft - ma_ttft) / ma_ttft * 100.0;
+        let d_e2e = (mb_e2e - ma_e2e) / ma_e2e * 100.0;
+        println!(
+            "[1298-ABBA] P={prompt_len} R={} gen={n_gen} df2={use_df2}: dec={ma_tps:.2}->{mb_tps:.2} tok/s ({d_tps:+.2}%, wins={dec_wins}/{rounds}) ttft={ma_ttft:.1}->{mb_ttft:.1}ms ({d_ttft:+.2}%) e2e={ma_e2e:.1}->{mb_e2e:.1}ms ({d_e2e:+.2}%, wins={e2e_wins}/{rounds}) vram_pf={ma_pf:.1}->{mb_pf:.1}MiB",
+            eng.resident_layers(),
+        );
     }
 }

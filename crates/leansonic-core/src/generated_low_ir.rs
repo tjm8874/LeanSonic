@@ -6641,6 +6641,46 @@ pub const fn mg_use_host_mapped_16gb_1293_ir(total_vram_bytes: u64, force_recipe
     (force_recipe || (((total_vram_bytes) < (21474836480u64)) || ((resident_layers) < (52u64))))
 }
 
+/// SSOT #1298: computes trailing pinned offloaded layers k in [0..3] fitting in reclaimed GPU basin_stage while keeping >=2 streaming layers.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_basin_stage_reuse_k_1298_ir(eligible: bool, pool_bytes: u64, slot_stride: u64, resident: u64, total_layers: u64) -> u64 {
+    (if ((!(eligible)) || (((slot_stride) == (0u64)) || (((total_layers) < (2u64)) || ((total_layers) <= ((resident).saturating_add(2u64)))))) { 0u64 } else { ({ let max_by_layers: u64 = ((total_layers).saturating_sub(2u64)).saturating_sub(resident); ({ let max_by_pool: u64 = (match (pool_bytes).checked_div(slot_stride) { Some(v) => v, None => 0u64 }); ({ let m1: u64 = ({ let _a = max_by_pool; let _b = max_by_layers; if _a <= _b { _a } else { _b } }); ({ let _a = 3u64; let _b = m1; if _a <= _b { _a } else { _b } }) }) }) }) })
+}
+
+/// SSOT #1298: exclusive upper bound (total_layers - pinned_k) for streaming offloaded layers.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_basin_stage_stream_end_1298_ir(total_layers: u64, pinned_k: u64) -> u64 {
+    (total_layers).saturating_sub(pinned_k)
+}
+
+/// SSOT #1298: layer execution mode (0=Resident, 1=Streaming offload, 2=Pinned in reclaimed stage).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_basin_stage_layer_mode_1298_ir(layer_idx: u64, resident: u64, total_layers: u64, pinned_k: u64) -> u64 {
+    (if ((layer_idx) < (resident)) { 0u64 } else { (if ((layer_idx) < ((total_layers).saturating_sub(pinned_k))) { 1u64 } else { 2u64 }) })
+}
+
+/// SSOT #1298: byte offset of full-layer K/V slice inside contiguous single-DeviceBuf GPU basin_stage.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_basin_stage_kv_offset_1298_ir(full_idx: u64, is_v: bool, slice_bytes: u64) -> u64 {
+    (((2u64).saturating_mul(full_idx)).saturating_add((if is_v { 1u64 } else { 0u64 }))).saturating_mul(slice_bytes)
+}
+
+/// SSOT #1298: byte offset of relocated weight slot inside reclaimed GPU basin_stage.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_basin_stage_pool_slot_offset_1298_ir(slot_idx: u64, slot_stride: u64) -> u64 {
+    (slot_idx).saturating_mul(slot_stride)
+}
+
 /// SSOT #1292: guards shared 4-row INT8 DSA Pass 1 indexer in NemoChonk MTP verify (0 B extra VRAM).
 #[inline]
 #[rustfmt::skip]
