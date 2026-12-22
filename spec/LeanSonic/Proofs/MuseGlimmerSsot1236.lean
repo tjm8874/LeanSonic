@@ -615,6 +615,35 @@ def irMgWideLmHeadUsesMlpGu1328Fn : FnDecl :=
     params := [("tile_rows", .u64)]
     body := .retBool (.lt (.lit 16) (.var "tile_rows")) }
 
+/-- `#1342`: Shared `splitkv_{o,m,l}` scratch row capacity (`64 splits × 16 rows = 1,024 rows`, `+0 B` VRAM). -/
+def mgSoloSplitKvCapRows1342 : Nat := 1024
+
+/-- `#1342`: Solo & wide-verify Split-KV split count (`0` means bypass Split-KV).
+    Extends `mg_gqa16_splitkv_part_tc` (`+0 B` VRAM) to `B = 1` SWA (replacing 16×-redundant scalar
+    `mg_gqa_attn_gate_f32`) and wide solo-verify CUDA Graphs (`B ∈ 17..=64`, replacing non-Split-KV
+    `mg_gqa_flash_attn_tc` / `mg_gqa16_flash_attn_prefill_tc` that caused the `64K → 128K` cliff). -/
+def irMgSoloSplitKvSplits1342Fn : FnDecl :=
+  let raw : U64Expr :=
+    .ite (.var "is_full") (.var "base_splits") (.min (.lit 16) (.var "base_splits"))
+  let legacyOk : BoolExpr :=
+    .or (.and (.le (.lit 2) (.var "b")) (.le (.var "b") (.lit 16)))
+        (.and (.var "is_full") (.eq (.var "b") (.lit 1)))
+  let wideOk : BoolExpr :=
+    .and (.var "allow_wide")
+         (.and (.le (.lit 1) (.var "b"))
+               (.and (.le (.var "b") (.lit 64))
+                     (.or (.le (.var "b") (.lit 16)) (.var "is_decode_graph"))))
+  let eligible : BoolExpr := .or legacyOk wideOk
+  { name := "mg_solo_splitkv_splits_1342_ir"
+    doc := "SSOT #1342: Returns Split-KV split count (0 = bypass) for Muse-Glimmer solo/wide-verify within existing 1024-row scratch (+0 B VRAM)."
+    params :=
+      [ ("b", .u64)
+      , ("is_full", .bool)
+      , ("is_decode_graph", .bool)
+      , ("base_splits", .u64)
+      , ("allow_wide", .bool) ]
+    body := .retU64 (.ite eligible (.min raw (.div (.lit mgSoloSplitKvCapRows1342) (.var "b"))) (.lit 0)) }
+
 def museGlimmerSsot1236Fns : List FnDecl :=
   [ irMgIsFullAttn1236Fn
   , irMgFullAttnIndex1236Fn
@@ -669,7 +698,8 @@ def museGlimmerSsot1236Fns : List FnDecl :=
   , irMgWideVerifyBucketWidth1311Fn
   , irMgShouldSkipNextDf2Draft1311Fn
   , irMgWideLmHeadTileRows1328Fn
-  , irMgWideLmHeadUsesMlpGu1328Fn ]
+  , irMgWideLmHeadUsesMlpGu1328Fn
+  , irMgSoloSplitKvSplits1342Fn ]
 
 -- ============================================================================
 -- 4. Universal LowRustIR Equivalence & Safety Proofs
@@ -1074,5 +1104,63 @@ theorem mg_wide_lm_head_unique_row_cover_1328 (tile r : Nat)
     localRow < tile ∧
     chunkIdx < 64 / tile := by
   rcases hTile with rfl | rfl | rfl <;> omega
+
+/-- `#1342`: Zero-OOB / `+0 B` VRAM theorem — for every input batch `b` and `base_splits`,
+    `mg_solo_splitkv_splits_1342_ir * b ≤ 1024 = MG_MAX_SPLITKV_SPLITS * DF2_BLOCK`,
+    so `splitkv_{o,m,l}` is never overrun across `B ∈ {1, 2, 4, 8, 16, 32, 64}`. -/
+theorem mg_solo_splitkv_splits_1342_zero_oob (b baseSplits : Nat)
+    (isFull isDecodeGraph allowWide : Bool) :
+    let env : Env :=
+      { u64Val := fun
+          | "b" => b
+          | "base_splits" => baseSplits
+          | _ => 0
+        boolVal := fun
+          | "is_full" => isFull
+          | "is_decode_graph" => isDecodeGraph
+          | "allow_wide" => allowWide
+          | _ => false }
+    let splits := evalU64 env (match irMgSoloSplitKvSplits1342Fn.body with
+      | .retU64 e => e | .retBool _ => .lit 0)
+    splits * b ≤ mgSoloSplitKvCapRows1342 := by
+  simp only [irMgSoloSplitKvSplits1342Fn, evalU64, evalBool, mgSoloSplitKvCapRows1342]
+  have h1024 : Nat.min u64MaxNat 1024 = 1024 := by decide
+  have h0 : Nat.min u64MaxNat 0 = 0 := by decide
+  simp only [h1024, h0]
+  split
+  · by_cases hb : b = 0
+    · simp [hb]
+    · simp only [beq_iff_eq, hb, ↓reduceIte]
+      exact Nat.le_trans
+        (Nat.mul_le_mul_right b (Nat.min_le_right _ _))
+        (Nat.div_mul_le_self 1024 b)
+  · simp
+
+/-- `#1342`: Exact tier verification on `RTX PRO 5000` (`base=55`) and `RTX PRO 4500` (`base=41`):
+    - `B=1` SWA -> `16` splits (`allow_wide=true`), `0` (`allow_wide=false` legacy fallback)
+    - `B=32` decode graph Global -> `32` splits (`256` CTAs), `0` (`allow_wide=false`)
+    - `B=64` decode graph Global -> `16` splits (`256` CTAs), `0` (`is_decode_graph=false` prefill!) -/
+theorem mg_solo_splitkv_splits_1342_wide_tiers :
+    let eval (b base : Nat) (isFull isDec allow : Bool) : Nat :=
+      let env : Env :=
+        { u64Val := fun | "b" => b | "base_splits" => base | _ => 0
+          boolVal := fun
+            | "is_full" => isFull
+            | "is_decode_graph" => isDec
+            | "allow_wide" => allow
+            | _ => false }
+      evalU64 env (match irMgSoloSplitKvSplits1342Fn.body with
+        | .retU64 e => e | .retBool _ => .lit 0)
+    eval 1  55 false true  true  = 16 ∧
+    eval 1  55 false true  false = 0  ∧
+    eval 1  55 true  true  true  = 55 ∧
+    eval 16 55 true  true  true  = 55 ∧
+    eval 32 55 true  true  true  = 32 ∧
+    eval 32 55 true  true  false = 0  ∧
+    eval 64 55 true  true  true  = 16 ∧
+    eval 64 55 true  false true  = 0  ∧
+    eval 32 41 true  true  true  = 32 ∧
+    eval 64 41 true  true  true  = 16 := by
+  decide
 
 end LeanSonic.Proofs.MuseGlimmerSsot1236

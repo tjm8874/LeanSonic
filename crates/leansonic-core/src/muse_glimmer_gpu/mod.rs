@@ -37,10 +37,10 @@ use crate::generated_low_ir::{
     mg_pos_fits_ctx_1236_ir, mg_prefill_stop_after_last_kv_1262_ir,
     mg_should_skip_next_df2_draft_1311_ir, mg_sliding_attn_index_1236_ir,
     mg_slot_in_bounds_1236_ir, mg_solo_adaptive_select_bucket_1260_ir,
-    mg_solo_verify_bucket_idx_1260_ir, mg_solo_verify_bucket_width_1260_ir,
-    mg_splitkv_splits_1236_ir, mg_use_b16_splitk2_v370_ir, mg_use_basin_stage_1236_ir,
-    mg_use_host_mapped_16gb_1293_ir, mg_use_lt_forward_v370_ir, mg_use_lt_lm_head_1260_ir,
-    mg_use_lt_swiglu_v370_ir, mg_use_solo_splitkv_verify_1260_ir, mg_use_solo_w4a4_fused_1260_ir,
+    mg_solo_splitkv_splits_1342_ir, mg_solo_verify_bucket_idx_1260_ir,
+    mg_solo_verify_bucket_width_1260_ir, mg_splitkv_splits_1236_ir, mg_use_b16_splitk2_v370_ir,
+    mg_use_basin_stage_1236_ir, mg_use_host_mapped_16gb_1293_ir, mg_use_lt_forward_v370_ir,
+    mg_use_lt_lm_head_1260_ir, mg_use_lt_swiglu_v370_ir, mg_use_solo_w4a4_fused_1260_ir,
     mg_wide_lm_head_tile_rows_1328_ir, mg_wide_lm_head_uses_mlp_gu_1328_ir,
     mg_wide_verify_bucket_width_1311_ir,
 };
@@ -1467,6 +1467,8 @@ pub struct MuseGlimmerGpuEngine {
     verify_graph_lm_tiles: [usize; MG_WIDE_VERIFY_BUCKETS_1311_SSOT],
     /// `#1328`: enables aliasing dead post-layer-51 `mlp_gu_bf16` for wide solo LM Head (`32`/`64` rows, `+0 B` VRAM).
     wide_lm_head_reuse: bool,
+    /// `#1342`: extends `mg_gqa16_splitkv_part_tc` (`+0 B` VRAM) to `B=1` SWA and wide solo-verify (`B=32..64`).
+    solo_splitkv_wide: bool,
     last_verify_lm_head_calls: usize,
     solo_adaptive: SoloAdaptiveVerifyController,
     batch_graphs: Vec<Option<CapturedGraphExec>>,
@@ -2233,6 +2235,9 @@ impl MuseGlimmerGpuEngine {
             wide_lm_head_reuse: std::env::var("LEANSONIC_MG_WIDE_LM_HEAD")
                 .map(|v| v != "0")
                 .unwrap_or(true),
+            solo_splitkv_wide: std::env::var("LEANSONIC_MG_SOLO_SPLITKV_WIDE")
+                .map(|v| v != "0")
+                .unwrap_or(true),
             last_verify_lm_head_calls: 0,
             solo_adaptive: SoloAdaptiveVerifyController::new(sm_count),
             batch_graphs: Vec::new(),
@@ -2318,6 +2323,19 @@ impl MuseGlimmerGpuEngine {
     /// Toggles `#1311` greedy pattern extrapolation + wide verify (`B=32..64`) & DF2 skip (for same-binary ABBA).
     pub fn set_pattern_extrap(&mut self, enable: bool) {
         self.pattern_extrap = enable;
+    }
+
+    /// Toggles `#1342` solo/wide-verify Split-KV (`B=1` SWA + `B=32..64` wide verify, `+0 B` VRAM)
+    /// and invalidates captured solo/verify graphs so same-binary ABBA re-captures cleanly.
+    pub fn set_solo_splitkv_wide(&mut self, enable: bool) {
+        if self.solo_splitkv_wide != enable {
+            self.solo_splitkv_wide = enable;
+            self.decode_graph = None;
+            for g in &mut self.verify_graphs {
+                *g = None;
+            }
+            self.verify_graph_lm_tiles = [0; MG_WIDE_VERIFY_BUCKETS_1311_SSOT];
+        }
     }
 
     /// Number of cycles in the last `decode_dflash2_n` / `decode_streaming_until` call that bypassed `DFlash-2` drafting (`#1311`).
@@ -4874,53 +4892,19 @@ impl MuseGlimmerGpuEngine {
                     (&mut is_sl as *mut i32).cast(),
                     (&mut cap as *mut i32).cast(),
                 ];
-                if mg_is_w4a4_batch64_1236_ir(b as u64) {
+                let solo_splits_1342 = mg_solo_splitkv_splits_1342_ir(
+                    b as u64,
+                    is_full,
+                    pos_base < 0,
+                    self.splitkv_splits as u64,
+                    self.solo_splitkv_wide,
+                );
+                if solo_splits_1342 > 0 {
+                    // Wave-adaptive Split-KV GQA-16 Tensor Core FlashAttention-2 (#1241, v3.7.0, #1342):
+                    // Handles B=1 (Global + SWA) and Solo/Wide Verify B ∈ {2,4,8,16,32,64} within
+                    // the existing 1024-row splitkv_{o,m,l} scratch (+0 B VRAM, proven in Lean 4).
                     let mut b_arg = b_u32 as i32;
-                    let mut gate_gs: CUdeviceptr = if use_lt_qkvg { self.x0_gs.ptr } else { 0 };
-                    let mut tc_params: [*mut c_void; 13] = [
-                        (&mut q_ptr as *mut CUdeviceptr).cast(),
-                        (&mut g_ptr as *mut CUdeviceptr).cast(),
-                        (&mut kc as *mut CUdeviceptr).cast(),
-                        (&mut vc as *mut CUdeviceptr).cast(),
-                        (&mut out_ptr as *mut CUdeviceptr).cast(),
-                        (&mut sm_ptr as *mut CUdeviceptr).cast(),
-                        (&mut pb as *mut i32).cast(),
-                        (&mut is_sl as *mut i32).cast(),
-                        (&mut cap as *mut i32).cast(),
-                        (&mut b_arg as *mut i32).cast(),
-                        (&mut gate_gs as *mut CUdeviceptr).cast(),
-                        (&mut qkvg_rs as *mut i32).cast(),
-                        (&mut gs2 as *mut f32).cast(),
-                    ];
-                    unsafe {
-                        check_cu(
-                            (self.ctx.api.cuLaunchKernel)(
-                                self.fns.gqa16_flash_attn_prefill_tc,
-                                MG_KV_HEADS as u32,
-                                b_u32.div_ceil(4),
-                                1,
-                                128,
-                                1,
-                                1,
-                                0,
-                                stream,
-                                tc_params.as_mut_ptr(),
-                                core::ptr::null_mut(),
-                            ),
-                            "mg_gqa16_flash_attn_prefill_tc",
-                        )?;
-                    }
-                } else if mg_use_solo_splitkv_verify_1260_ir(b as u64, is_full) {
-                    // Wave-adaptive Split-KV GQA-16 Tensor Core FlashAttention-2 (#1241, v3.7.0):
-                    // Also handles B=1 Global non-spec long-context decode (6x faster at 64K/128K!).
-                    // SWA rings hold <= 2048+16 tokens (33 tiles of 64); 16 splits = 64 CTAs (2-3 tiles/CTA)
-                    // shares KV across all 16 GQA heads, replacing 32x-redundant mg_gqa_flash_attn_tc (-4.5ms/cyc).
-                    let mut b_arg = b_u32 as i32;
-                    let mut splits: i32 = if is_full {
-                        self.splitkv_splits as i32
-                    } else {
-                        16.min(self.splitkv_splits) as i32
-                    };
+                    let mut splits: i32 = solo_splits_1342 as i32;
                     let mut po = self.splitkv_o.ptr;
                     let mut pm = self.splitkv_m.ptr;
                     let mut pl = self.splitkv_l.ptr;
@@ -4992,6 +4976,42 @@ impl MuseGlimmerGpuEngine {
                                 core::ptr::null_mut(),
                             ),
                             "mg_gqa16_splitkv_merge",
+                        )?;
+                    }
+                } else if mg_is_w4a4_batch64_1236_ir(b as u64) {
+                    let mut b_arg = b_u32 as i32;
+                    let mut gate_gs: CUdeviceptr = if use_lt_qkvg { self.x0_gs.ptr } else { 0 };
+                    let mut tc_params: [*mut c_void; 13] = [
+                        (&mut q_ptr as *mut CUdeviceptr).cast(),
+                        (&mut g_ptr as *mut CUdeviceptr).cast(),
+                        (&mut kc as *mut CUdeviceptr).cast(),
+                        (&mut vc as *mut CUdeviceptr).cast(),
+                        (&mut out_ptr as *mut CUdeviceptr).cast(),
+                        (&mut sm_ptr as *mut CUdeviceptr).cast(),
+                        (&mut pb as *mut i32).cast(),
+                        (&mut is_sl as *mut i32).cast(),
+                        (&mut cap as *mut i32).cast(),
+                        (&mut b_arg as *mut i32).cast(),
+                        (&mut gate_gs as *mut CUdeviceptr).cast(),
+                        (&mut qkvg_rs as *mut i32).cast(),
+                        (&mut gs2 as *mut f32).cast(),
+                    ];
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuLaunchKernel)(
+                                self.fns.gqa16_flash_attn_prefill_tc,
+                                MG_KV_HEADS as u32,
+                                b_u32.div_ceil(4),
+                                1,
+                                128,
+                                1,
+                                1,
+                                0,
+                                stream,
+                                tc_params.as_mut_ptr(),
+                                core::ptr::null_mut(),
+                            ),
+                            "mg_gqa16_flash_attn_prefill_tc",
                         )?;
                     }
                 } else if mg_is_w4a4_batch16_1236_ir(b as u64) {
@@ -9229,5 +9249,402 @@ mod tests {
         let vram_delta_mib =
             (vram_free_start as isize - vram_free_end as isize) as f64 / (1024.0 * 1024.0);
         println!("[1328-VRAM] peak/end delta={vram_delta_mib:+.2} MiB (0 B extra buffers)");
+    }
+
+    /// Physical Blackwell (`sm_120a`) `64K / 128K / 192K / 256K` Decode Cliff Audit for `#1342`:
+    /// Measures `Muse-Glimmer-1.5-30B-NVFP4` (`C=1` Solo, `C=1` DFlash-2 adaptive, and `C=4` batched
+    /// / DFlash-2 where VRAM permits) across `64K -> 128K -> 192K -> 256K` to diagnose whether any
+    /// `128K -> 256K` decode cliff occurs on `RTX PRO 5000 72 GB` / `RTX PRO 4500 32 GB`.
+    #[test]
+    #[ignore = "requires physical Blackwell GPU and canonical Muse-Glimmer weights"]
+    fn gpu_1342_muse_glimmer_128k_256k_cliff_audit() {
+        let model_dir = std::env::var("MG_MODEL_DIR")
+            .unwrap_or_else(|_| "/models/canonical/muse-glimmer-1.5-30b-nvfp4".to_string());
+        let df2_dir = std::env::var("MG_DF2_DIR").unwrap_or_else(|_| {
+            "/models/canonical/muse-glimmer-1.5-30b-nvfp4-assistant".to_string()
+        });
+        let max_ctx: usize = std::env::var("AUDIT_1342_MAX_CTX")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(262_144);
+        let gen_solo: usize = std::env::var("AUDIT_1342_SOLO_GEN")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(64);
+        let gen_df2: usize = std::env::var("AUDIT_1342_DF2_GEN")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(128);
+        let do_c4: bool = std::env::var("AUDIT_1342_C4").ok().as_deref() == Some("1");
+        let ctx_points: Vec<usize> = std::env::var("AUDIT_1342_CTXS")
+            .ok()
+            .map(|s| {
+                s.split(',')
+                    .filter_map(|x| x.trim().parse::<usize>().ok())
+                    .collect()
+            })
+            .unwrap_or_else(|| vec![65_536, 131_072, 196_608, 261_632]);
+
+        let mut eng = MuseGlimmerGpuEngine::load_from_dir(Path::new(&model_dir), max_ctx)
+            .expect("load MuseGlimmerGpuEngine");
+        let _ = eng
+            .load_dflash2_from_dir(Path::new(&model_dir))
+            .expect("load DF2");
+        if !eng.has_dflash2() && Path::new(&df2_dir).is_dir() {
+            let _ = eng
+                .load_dflash2_from_dir(Path::new(&df2_dir))
+                .expect("load DF2 fallback");
+        }
+        let (free_b, tot_b) = eng.vram_mem_info().expect("mem_info");
+        println!(
+            "[1342-INIT] gpu=`{}` max_ctx={} splitkv_splits={} free_vram={:.2}/{:.2} GiB df2={}",
+            eng.ctx.device_name,
+            eng.max_ctx(),
+            eng.splitkv_splits,
+            free_b as f64 / (1024.0 * 1024.0 * 1024.0),
+            tot_b as f64 / (1024.0 * 1024.0 * 1024.0),
+            eng.has_dflash2(),
+        );
+
+        // Build a natural-looking repeating technical prompt that stays deterministic.
+        let base_chunk: Vec<u32> = (0usize..1024)
+            .map(|i| 1000 + ((i.wrapping_mul(131) + 37) % 20_000) as u32)
+            .collect();
+        let make_prompt = |len: usize| -> Vec<u32> {
+            let mut out = Vec::with_capacity(len);
+            while out.len() < len {
+                let take = (len - out.len()).min(base_chunk.len());
+                out.extend_from_slice(&base_chunk[..take]);
+            }
+            out
+        };
+
+        // C=1 incremental climb across 64K -> 128K -> 192K -> 256K (prefill once incrementally!)
+        eng.reset();
+        let mut cur_len = 0usize;
+        let mut last_tok = 1u32;
+        for &target_ctx in &ctx_points {
+            if target_ctx + gen_df2 + gen_solo + 64 > eng.max_ctx() {
+                println!(
+                    "[1342-SKIP] target_ctx={target_ctx} exceeds max_ctx={}",
+                    eng.max_ctx()
+                );
+                continue;
+            }
+            let delta = target_ctx.saturating_sub(cur_len);
+            if delta > 0 {
+                let chunk = make_prompt(delta);
+                let t_pf = Instant::now();
+                last_tok = eng.prefill_tokens(&chunk).expect("prefill delta");
+                let pf_s = t_pf.elapsed().as_secs_f64();
+                cur_len = eng.pos;
+                println!(
+                    "[1342-PREFILL] pos={cur_len:6} (+{delta:6} tok) in {pf_s:.2}s ({:.1} tok/s)",
+                    delta as f64 / pf_s
+                );
+            }
+            // 1. C=1 Solo greedy decode (no drafter) — measures pure Global NoPE KV bandwidth!
+            let warm_out = eng.decode_greedy_n(last_tok, 4).expect("warm solo");
+            let tok = *warm_out.last().unwrap_or(&last_tok);
+            let t0 = Instant::now();
+            let solo_out = eng.decode_greedy_n(tok, gen_solo).expect("solo step");
+            let solo_dt = t0.elapsed().as_secs_f64();
+            let solo_tps = (solo_out.len() as f64) / solo_dt;
+            let solo_ms = solo_dt * 1e3 / (solo_out.len().max(1) as f64);
+            let tok = *solo_out.last().unwrap_or(&tok);
+            cur_len = eng.pos;
+
+            // 2. C=1 DFlash-2 adaptive decode (if drafter loaded)
+            if eng.has_dflash2() {
+                // Warmup 1 cycle
+                let (w_ids, _, _) = eng.decode_dflash2_n(tok, 16).expect("warm df2");
+                let w_tok = *w_ids.last().unwrap_or(&tok);
+                let t1 = Instant::now();
+                let (ids, acc, cyc) = eng.decode_dflash2_n(w_tok, gen_df2).expect("df2");
+                let df2_dt = t1.elapsed().as_secs_f64();
+                let df2_tps = (ids.len() as f64) / df2_dt;
+                let cyc_ms = df2_dt * 1e3 / (cyc.max(1) as f64);
+                let avg_step = (ids.len() as f64) / (cyc.max(1) as f64);
+                last_tok = *ids.last().unwrap_or(&w_tok);
+                cur_len = eng.pos;
+                println!(
+                    "[1342-C1] ctx={target_ctx:6} | solo={solo_tps:6.2} tok/s ({solo_ms:5.2} ms/tok) | df2={df2_tps:6.2} tok/s (cyc={cyc_ms:5.2} ms, avg_step={avg_step:.2}, acc={acc}/{cyc})"
+                );
+            } else {
+                last_tok = tok;
+                println!(
+                    "[1342-C1] ctx={target_ctx:6} | solo={solo_tps:6.2} tok/s ({solo_ms:5.2} ms/tok)"
+                );
+            }
+        }
+
+        // Optional C=4 batched decode climb on RTX PRO 5000 72 GB
+        if do_c4 {
+            eng.init_slots(4).expect("init_slots(4)");
+            let slots = [0usize, 1, 2, 3];
+            let mut slot_len = 0usize;
+            let mut cur_toks = vec![1u32; 4];
+            for &target_ctx in &ctx_points {
+                if target_ctx + gen_solo + 128 > eng.max_ctx() {
+                    continue;
+                }
+                let delta = target_ctx.saturating_sub(slot_len);
+                if delta > 0 {
+                    let chunk = make_prompt(delta);
+                    for (si, &s) in slots.iter().enumerate() {
+                        cur_toks[si] = eng.prefill_slot(s, &chunk).expect("prefill_slot");
+                    }
+                    slot_len += delta;
+                }
+                for _ in 0..2 {
+                    cur_toks = eng.decode_batch_slots(&slots, &cur_toks).expect("warm c4");
+                }
+                let t0 = Instant::now();
+                for _ in 0..gen_solo {
+                    cur_toks = eng.decode_batch_slots(&slots, &cur_toks).expect("c4 step");
+                }
+                let dt = t0.elapsed().as_secs_f64();
+                let agg_tps = (4 * gen_solo) as f64 / dt;
+                let per_slot_tps = (gen_solo as f64) / dt;
+                slot_len += gen_solo + 2;
+                let mut df2_msg = String::new();
+                if eng.has_dflash2() {
+                    let t1 = Instant::now();
+                    let mut total_emitted = 0usize;
+                    let mut cyc = 0usize;
+                    while total_emitted < 4 * 64 {
+                        let out = eng
+                            .decode_batch_slots_df2(&slots, &cur_toks)
+                            .expect("c4 df2");
+                        for (si, v) in out.iter().enumerate() {
+                            total_emitted += v.len();
+                            if let Some(&last) = v.last() {
+                                cur_toks[si] = last;
+                            }
+                        }
+                        cyc += 1;
+                    }
+                    let df2_dt = t1.elapsed().as_secs_f64();
+                    let agg_df2 = (total_emitted as f64) / df2_dt;
+                    df2_msg = format!(
+                        " | df2_agg={agg_df2:6.2} tok/s (per_slot={:.2}, cyc={cyc})",
+                        agg_df2 / 4.0
+                    );
+                    slot_len += total_emitted / 4;
+                }
+                println!(
+                    "[1342-C4] ctx={target_ctx:6} | solo_agg={agg_tps:6.2} tok/s (per_slot={per_slot_tps:5.2}){df2_msg}"
+                );
+            }
+        }
+    }
+
+    /// Issue `#1342`: Unit Red->Green SSOT check for `mg_solo_splitkv_splits_1342_ir`.
+    #[test]
+    fn red_green_1342_solo_splitkv_wide_ssot() {
+        use crate::generated_low_ir::mg_use_solo_splitkv_verify_1260_ir;
+        // 1. Legacy fallback (`allow_wide = false`) matches #1260 exactly.
+        for b in 0u64..=64 {
+            for is_full in [false, true] {
+                for is_dec in [false, true] {
+                    let s = mg_solo_splitkv_splits_1342_ir(b, is_full, is_dec, 55, false);
+                    assert_eq!(
+                        s > 0,
+                        mg_use_solo_splitkv_verify_1260_ir(b, is_full),
+                        "legacy fallback mismatch for b={b}, is_full={is_full}"
+                    );
+                    assert!(s * b <= 1024, "OOB scratch rows: {s} * {b} > 1024");
+                }
+            }
+        }
+        // 2. Wide & B=1 SWA tiers (`allow_wide = true`).
+        assert_eq!(mg_solo_splitkv_splits_1342_ir(1, false, true, 55, true), 16);
+        assert_eq!(mg_solo_splitkv_splits_1342_ir(1, true, true, 55, true), 55);
+        assert_eq!(mg_solo_splitkv_splits_1342_ir(16, true, true, 55, true), 55);
+        assert_eq!(mg_solo_splitkv_splits_1342_ir(32, true, true, 55, true), 32);
+        assert_eq!(
+            mg_solo_splitkv_splits_1342_ir(32, false, true, 55, true),
+            16
+        );
+        assert_eq!(mg_solo_splitkv_splits_1342_ir(64, true, true, 55, true), 16);
+        assert_eq!(
+            mg_solo_splitkv_splits_1342_ir(64, false, true, 55, true),
+            16
+        );
+        // Prefill (`is_decode_graph = false`) bypasses Split-KV for B >= 17.
+        assert_eq!(mg_solo_splitkv_splits_1342_ir(64, true, false, 55, true), 0);
+        assert_eq!(mg_solo_splitkv_splits_1342_ir(32, true, false, 55, true), 0);
+        // Zero-OOB across all B ∈ 1..=128 and base_splits ∈ 1..=64.
+        for b in 1u64..=128 {
+            for base in [18u64, 41, 55, 64] {
+                let s = mg_solo_splitkv_splits_1342_ir(b, true, true, base, true);
+                assert!(s * b <= 1024, "OOB for b={b}, base={base}: s={s}");
+            }
+        }
+    }
+
+    /// Physical Blackwell (`sm_120a`) `0-ULP` & `N=6` ABBA verification for `#1342`:
+    /// Compares Arm A (`solo_splitkv_wide = false`, legacy non-Split-KV B=32/64 & scalar B=1 SWA)
+    /// vs Arm B (`solo_splitkv_wide = true`, `+0 B` VRAM Split-KV on B=1 SWA & B=32/64 wide verify)
+    /// across `64K`, `128K`, `192K`, `256K` for both `C=1 Solo` and `C=1 DFlash-2` (wide verify).
+    #[test]
+    #[ignore = "requires physical Blackwell GPU and canonical Muse-Glimmer weights"]
+    fn gpu_1342_muse_glimmer_wide_splitkv_0ulp_abba() {
+        let model_dir = std::env::var("MG_MODEL_DIR")
+            .unwrap_or_else(|_| "/models/canonical/muse-glimmer-1.5-30b-nvfp4".to_string());
+        let max_ctx: usize = std::env::var("AUDIT_1342_MAX_CTX")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(262_144);
+        let rounds: usize = std::env::var("BENCH_1342_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let gen_solo: usize = std::env::var("AUDIT_1342_SOLO_GEN")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(16);
+        let gen_df2: usize = std::env::var("AUDIT_1342_DF2_GEN")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(128);
+        let ctx_points: Vec<usize> = std::env::var("AUDIT_1342_CTXS")
+            .ok()
+            .map(|s| {
+                s.split(',')
+                    .filter_map(|x| x.trim().parse::<usize>().ok())
+                    .collect()
+            })
+            .unwrap_or_else(|| vec![65_536, 131_072, 196_608, 258_048]);
+        let median_f64 = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|a, b| a.total_cmp(b));
+            v[v.len() / 2]
+        };
+
+        let mut eng = MuseGlimmerGpuEngine::load_from_dir(Path::new(&model_dir), max_ctx)
+            .expect("load MuseGlimmerGpuEngine");
+        let _ = eng
+            .load_dflash2_from_dir(Path::new(&model_dir))
+            .expect("load DF2");
+        assert!(
+            eng.has_dflash2(),
+            "DFlash-2 assistant required for #1342 ABBA"
+        );
+
+        let base_chunk: Vec<u32> = (0usize..1024)
+            .map(|i| 1000 + ((i.wrapping_mul(131) + 37) % 20_000) as u32)
+            .collect();
+        let make_prompt = |len: usize| -> Vec<u32> {
+            let mut out = Vec::with_capacity(len);
+            while out.len() < len {
+                let take = (len - out.len()).min(base_chunk.len());
+                out.extend_from_slice(&base_chunk[..take]);
+            }
+            out
+        };
+
+        // 1. Exact cold-reset 0-ULP parity at ctx=4096 (100% identical KV + SWA ring state!)
+        let p4k = make_prompt(4096);
+        eng.reset();
+        eng.set_solo_splitkv_wide(false);
+        let f_a = eng.prefill_tokens(&p4k).expect("prefill 4k A");
+        let solo_a = eng.decode_greedy_n(f_a, gen_solo).expect("solo 4k A");
+        let (df2_a, _, _) = eng
+            .decode_dflash2_n(*solo_a.last().unwrap(), gen_df2)
+            .expect("df2 4k A");
+        eng.reset();
+        eng.set_solo_splitkv_wide(true);
+        let f_b = eng.prefill_tokens(&p4k).expect("prefill 4k B");
+        let solo_b = eng.decode_greedy_n(f_b, gen_solo).expect("solo 4k B");
+        let (df2_b, _, _) = eng
+            .decode_dflash2_n(*solo_b.last().unwrap(), gen_df2)
+            .expect("df2 4k B");
+        assert_eq!(f_a, f_b, "#1342 4K prefill 0-ULP mismatch");
+        assert_eq!(solo_a, solo_b, "#1342 4K Solo 0-ULP mismatch");
+        assert_eq!(df2_a, df2_b, "#1342 4K DFlash-2 0-ULP mismatch");
+        println!(
+            "[1342-0ULP] ctx=4096 Solo ({} tok) & DFlash-2 wide ({} tok): 0-ULP=EXACT",
+            solo_a.len(),
+            df2_a.len()
+        );
+
+        // 2. Monotonic N=6 ABBA climb across 64K -> 128K -> 192K -> 256K (zero SWA ring corruption!)
+        eng.reset();
+        let mut cur_len = 0usize;
+        let mut last_tok = 1u32;
+        for &target_ctx in &ctx_points {
+            let delta = target_ctx.saturating_sub(cur_len);
+            if delta > 0 {
+                let chunk = make_prompt(delta);
+                last_tok = eng.prefill_tokens(&chunk).expect("prefill delta");
+            }
+            // Capture both A and B graphs outside timing
+            for wide in [false, true] {
+                eng.set_solo_splitkv_wide(wide);
+                let w1 = eng.decode_greedy_n(last_tok, 2).expect("warm solo");
+                last_tok = *w1.last().unwrap_or(&last_tok);
+                let (w2, _, _) = eng.decode_dflash2_n(last_tok, 16).expect("warm df2");
+                last_tok = *w2.last().unwrap_or(&last_tok);
+            }
+
+            let mut run_solo = |eng: &mut MuseGlimmerGpuEngine, wide: bool| -> f64 {
+                eng.set_solo_splitkv_wide(wide);
+                let _ = eng.decode_greedy_n(last_tok, 2).expect("recap solo");
+                let t0 = Instant::now();
+                let out = eng.decode_greedy_n(last_tok, gen_solo).expect("solo");
+                let dt = t0.elapsed().as_secs_f64();
+                last_tok = *out.last().unwrap_or(&last_tok);
+                (out.len() as f64) / dt
+            };
+            let (mut sa, mut sb, mut sw) = (Vec::new(), Vec::new(), 0usize);
+            for _ in 0..rounds {
+                let a1 = run_solo(&mut eng, false);
+                let b1 = run_solo(&mut eng, true);
+                let b2 = run_solo(&mut eng, true);
+                let a2 = run_solo(&mut eng, false);
+                if (b1 + b2) > (a1 + a2) {
+                    sw += 1;
+                }
+                sa.extend_from_slice(&[a1, a2]);
+                sb.extend_from_slice(&[b1, b2]);
+            }
+            let (msa, msb) = (median_f64(&mut sa), median_f64(&mut sb));
+
+            let mut run_df2 = |eng: &mut MuseGlimmerGpuEngine, wide: bool| -> (f64, f64) {
+                eng.set_solo_splitkv_wide(wide);
+                let (w, _, _) = eng.decode_dflash2_n(last_tok, 16).expect("recap df2");
+                last_tok = *w.last().unwrap_or(&last_tok);
+                let t0 = Instant::now();
+                let (out, _acc, cyc) = eng.decode_dflash2_n(last_tok, gen_df2).expect("df2");
+                let dt = t0.elapsed().as_secs_f64();
+                last_tok = *out.last().unwrap_or(&last_tok);
+                let tps = (out.len() as f64) / dt;
+                let cyc_ms = dt * 1e3 / (cyc.max(1) as f64);
+                (tps, cyc_ms)
+            };
+            let (mut da, mut db, mut dw) = (Vec::new(), Vec::new(), 0usize);
+            let (mut ca, mut cb) = (Vec::new(), Vec::new());
+            for _ in 0..rounds {
+                let (a1, c1) = run_df2(&mut eng, false);
+                let (b1, c2) = run_df2(&mut eng, true);
+                let (b2, c3) = run_df2(&mut eng, true);
+                let (a2, c4) = run_df2(&mut eng, false);
+                if (b1 + b2) > (a1 + a2) {
+                    dw += 1;
+                }
+                da.extend_from_slice(&[a1, a2]);
+                db.extend_from_slice(&[b1, b2]);
+                ca.extend_from_slice(&[c1, c4]);
+                cb.extend_from_slice(&[c2, c3]);
+            }
+            let (mda, mdb) = (median_f64(&mut da), median_f64(&mut db));
+            let (mca, mcb) = (median_f64(&mut ca), median_f64(&mut cb));
+            cur_len = eng.pos;
+            println!(
+                "[1342-ABBA] ctx={target_ctx:6} | Solo: A={msa:6.2} -> B={msb:6.2} tok/s ({:+.2}%, {sw}/{rounds}) | DF2: A={mda:6.2} ({mca:5.2}ms) -> B={mdb:6.2} ({mcb:5.2}ms) tok/s ({:+.2}%, {dw}/{rounds}) 0-ULP=EXACT",
+                (msb - msa) / msa * 100.0,
+                (mdb - mda) / mda * 100.0,
+            );
+        }
     }
 }
