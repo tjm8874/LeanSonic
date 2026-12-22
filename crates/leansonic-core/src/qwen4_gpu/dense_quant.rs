@@ -58,13 +58,23 @@ pub enum Q4DenseFmt {
 }
 
 impl Q4DenseFmt {
-    pub fn as_kernel_fmt(self) -> Option<i32> {
+    #[inline]
+    pub const fn to_ssot_id(self) -> u64 {
         match self {
-            Self::Bf16 => None,
-            Self::Q8 => Some(0),
-            Self::Q6 => Some(1),
-            Self::Q4 => Some(2),
-            Self::Fp8 => Some(3),
+            Self::Bf16 => crate::generated_spec::Q4_DENSE_FMT_BF16_ID_1336_SSOT,
+            Self::Q8 => crate::generated_spec::Q4_DENSE_FMT_Q8_ID_1336_SSOT,
+            Self::Q6 => crate::generated_spec::Q4_DENSE_FMT_Q6_ID_1336_SSOT,
+            Self::Q4 => crate::generated_spec::Q4_DENSE_FMT_Q4_ID_1336_SSOT,
+            Self::Fp8 => crate::generated_spec::Q4_DENSE_FMT_FP8_ID_1336_SSOT,
+        }
+    }
+
+    pub fn as_kernel_fmt(self) -> Option<i32> {
+        let kid = crate::generated_low_ir::q4_dense_kernel_fmt_by_id_1336_ir(self.to_ssot_id());
+        if kid == crate::generated_spec::Q4_DENSE_KERNEL_FMT_NONE_1336_SSOT {
+            None
+        } else {
+            Some(kid as i32)
         }
     }
 
@@ -218,12 +228,11 @@ impl Q4DenseQuantProfile {
     /// `3.617 GB` (`3,616,964,608 B`) Dense + Shared Expert + HC parameter groups under `self`.
     pub fn dense_shared_hc_gb_per_tok(self) -> f64 {
         fn mat_bytes(rows: usize, cols: usize, fmt: Q4DenseFmt) -> usize {
-            match fmt {
-                Q4DenseFmt::Bf16 => rows * cols * 2,
-                Q4DenseFmt::Q8 | Q4DenseFmt::Fp8 => rows * cols + rows * (cols / 128) * 2,
-                Q4DenseFmt::Q6 => rows * (cols / 2) + rows * (cols / 4) + rows * (cols / 128) * 2,
-                Q4DenseFmt::Q4 => rows * (cols / 2) + rows * (cols / 128) * 2,
-            }
+            crate::generated_low_ir::q4_dense_mat_bytes_1336_ir(
+                rows as u64,
+                cols as u64,
+                fmt.to_ssot_id(),
+            ) as usize
         }
         let gdn_in_b =
             30 * (mat_bytes(8192, 2048, self.gdn_in) + mat_bytes(4096, 2048, self.gdn_in));

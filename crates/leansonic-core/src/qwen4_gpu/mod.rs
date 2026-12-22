@@ -61,17 +61,20 @@ mod weights;
 use spilled::{load_tier_buf, solve_qwen4_moe_residency, TierBuf};
 use weights::{load_bf16_vram, load_dense};
 
-pub const Q4_D: usize = 2048;
-pub const Q4_HC_D: usize = 8192;
-pub const Q4_HC_LOW: usize = 256;
-pub const Q4_LAYERS: usize = 40;
-pub const Q4_VOCAB: usize = 248_320;
-pub const Q4_EXP: usize = 256;
-pub const Q4_TOP_K: usize = 8;
-pub const Q4_MOE_FF: usize = 512;
-pub const Q4_PLE_SHARDS: usize = 128;
-pub const Q4_PLE_SHARD_ROWS: i64 = 1_250_028;
-pub const Q4_PLE_EOS_ID: i64 = 248_044;
+use crate::generated_low_ir::{q4_gdn_wy_fp8_allowed_1336_ir, q4_is_qwen4_35b_dims_1336_ir};
+use crate::generated_spec as gs;
+
+pub const Q4_D: usize = gs::Q4_D_1336_SSOT;
+pub const Q4_HC_D: usize = gs::Q4_HC_D_1336_SSOT;
+pub const Q4_HC_LOW: usize = gs::Q4_HC_LOW_1336_SSOT;
+pub const Q4_LAYERS: usize = gs::Q4_LAYERS_1336_SSOT;
+pub const Q4_VOCAB: usize = gs::Q4_VOCAB_1336_SSOT;
+pub const Q4_EXP: usize = gs::Q4_EXP_1336_SSOT;
+pub const Q4_TOP_K: usize = gs::Q4_TOP_K_1336_SSOT;
+pub const Q4_MOE_FF: usize = gs::Q4_MOE_FF_1336_SSOT;
+pub const Q4_PLE_SHARDS: usize = gs::Q4_PLE_SHARDS_1336_SSOT;
+pub const Q4_PLE_SHARD_ROWS: i64 = gs::Q4_PLE_SHARD_ROWS_1336_SSOT;
+pub const Q4_PLE_EOS_ID: i64 = gs::Q4_PLE_EOS_ID_1336_SSOT;
 
 const CUDA_QWEN4_SRC: &str = include_str!("../../../../kernels/qwen4_sm120.cu");
 const Q4_PART_01_SRC: &str =
@@ -123,10 +126,13 @@ pub fn is_qwen4_35b_dir(dir: &Path) -> bool {
     let Ok(cfg) = std::fs::read_to_string(dir.join("config.json")) else {
         return false;
     };
+    let m = |p, v| if cfg.contains(p) { v as u64 } else { 0 };
     cfg.contains("\"qwen4_moe\"")
-        && cfg.contains("\"hidden_size\": 2048")
-        && cfg.contains("\"num_hidden_layers\": 40")
-        && cfg.contains("\"num_experts\": 256")
+        && q4_is_qwen4_35b_dims_1336_ir(
+            m("\"hidden_size\": 2048", Q4_D),
+            m("\"num_hidden_layers\": 40", Q4_LAYERS),
+            m("\"num_experts\": 256", Q4_EXP),
+        )
 }
 
 enum DenseWeight {
@@ -965,23 +971,18 @@ pub enum PrefillDenseNvfp4Mode {
     TwoTerm,
 }
 
-/// Fail-closed gate for Blackwell `sm_120+` GDN WY FP8 Tensor Core prefill (#645).
-///
-/// Requires:
-/// 1. Blackwell compute capability (`maj >= 12`, since `q4_mma_m16n8k32_fp8_ue8m0` is SM120+/SM121+ only),
-/// 2. `LEANSONIC_EXACT_CROSS_SKU_PARITY != 1` (strict cross-SKU parity forces FP16 WY), and
-/// 3. Opt-in `PrefillDenseNvfp4Mode` enabled.
+/// Fail-closed Blackwell `sm_120+` GDN WY FP8 TC prefill gate (#645, #1336 SSOT).
 #[inline]
 pub(crate) const fn gdn_wy_fp8_allowed(
     compute_cap: Option<(i32, i32)>,
     exact_cross_sku_parity: bool,
     prefill_dense_nvfp4_enabled: bool,
 ) -> bool {
-    let is_blackwell = match compute_cap {
-        Some((maj, _)) => maj >= 12,
-        None => false,
+    let (ok, maj) = match compute_cap {
+        Some((m, _)) if m >= 0 => (true, m as u64),
+        _ => (false, 0),
     };
-    is_blackwell && !exact_cross_sku_parity && prefill_dense_nvfp4_enabled
+    q4_gdn_wy_fp8_allowed_1336_ir(ok, maj, exact_cross_sku_parity, prefill_dense_nvfp4_enabled)
 }
 
 impl PrefillDenseNvfp4Mode {
@@ -1033,8 +1034,8 @@ struct Q4LayerPfW8 {
     shared: Option<Q4SharedPfW8>,
 }
 
-const Q4_PF_MAX_B: usize = 16384;
-const Q4_PF_MAX_B_72G: usize = 18432;
+const Q4_PF_MAX_B: usize = gs::Q4_PF_MAX_B_1336_SSOT;
+const Q4_PF_MAX_B_72G: usize = gs::Q4_PF_MAX_B_72G_1336_SSOT;
 
 /// Pre-warmed / lazily allocated scratch buffers for Batched Blackwell Tensor Core Prefill
 /// Non-owning aligned pointer view into `Q4PrefillScratch::_phase_arena` for strictly

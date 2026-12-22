@@ -7145,6 +7145,126 @@ pub const fn pattern_cycle_min_match_1297_ir(period: u64) -> u64 {
     ({ let _a = (2u64).saturating_mul(period); let _b = (period).saturating_add(2u64); if _a >= _b { _a } else { _b } })
 }
 
+/// SSOT #1336: fail-closed Blackwell sm_120+ GDN WY FP8 Tensor Core prefill gate.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_gdn_wy_fp8_allowed_1336_ir(has_cc: bool, cc_major: u64, exact_cross_sku_parity: bool, prefill_dense_nvfp4_enabled: bool) -> bool {
+    (has_cc && (((12u64) <= (cc_major)) && ((!(exact_cross_sku_parity)) && prefill_dense_nvfp4_enabled)))
+}
+
+/// SSOT #1336: verifies Qwen4-35B-A3B model geometry (2048, 40, 256).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_is_qwen4_35b_dims_1336_ir(hidden_size: u64, num_layers: u64, num_experts: u64) -> bool {
+    (((hidden_size) == (2048u64)) && (((num_layers) == (40u64)) && ((num_experts) == (256u64))))
+}
+
+/// SSOT #1336: verifies ragged prefill slot count is in 1..=32.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_ragged_slot_count_valid_1336_ir(n_slots: u64) -> bool {
+    (((0u64) < (n_slots)) && ((n_slots) <= (32u64)))
+}
+
+/// SSOT #1336: verifies ragged WY chunk64 (<=256) and conv tile16 (<=1024) counts fit in 32 KiB meta buffer.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_ragged_plan_counts_valid_1336_ir(n_chunks: u64, n_tiles16: u64) -> bool {
+    (((n_chunks) <= (256u64)) && ((n_tiles16) <= (1024u64)))
+}
+
+/// SSOT #1336: ragged WY chunk length min(rem, 64).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_ragged_chunk64_len_1336_ir(rem: u64) -> u64 {
+    ({ let _a = rem; let _b = 64u64; if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1336: ragged causal-conv tile length min(rem, 16).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_ragged_tile16_len_1336_ir(rem: u64) -> u64 {
+    ({ let _a = rem; let _b = 16u64; if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1336: injective Q4DenseFmt id -> CUDA kernel format id (255 = BF16/none).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_dense_kernel_fmt_by_id_1336_ir(fmt_id: u64) -> u64 {
+    (if ((fmt_id) == (1u64)) { 0u64 } else { (if ((fmt_id) == (2u64)) { 1u64 } else { (if ((fmt_id) == (3u64)) { 2u64 } else { (if ((fmt_id) == (4u64)) { 3u64 } else { 255u64 }) }) }) })
+}
+
+/// SSOT #1336: exact quantized matrix footprint in bytes for Q4DenseFmt.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_dense_mat_bytes_1336_ir(rows: u64, cols: u64, fmt_id: u64) -> u64 {
+    ({ let sc_bytes: u64 = ((rows).saturating_mul((match (cols).checked_div(128u64) { Some(v) => v, None => 0u64 }))).saturating_mul(2u64); (if ((fmt_id) == (0u64)) { ((rows).saturating_mul(cols)).saturating_mul(2u64) } else { (if (((fmt_id) == (1u64)) || ((fmt_id) == (4u64))) { ((rows).saturating_mul(cols)).saturating_add(sc_bytes) } else { (if ((fmt_id) == (2u64)) { (((rows).saturating_mul((match (cols).checked_div(2u64) { Some(v) => v, None => 0u64 }))).saturating_add((rows).saturating_mul((match (cols).checked_div(4u64) { Some(v) => v, None => 0u64 })))).saturating_add(sc_bytes) } else { ((rows).saturating_mul((match (cols).checked_div(2u64) { Some(v) => v, None => 0u64 }))).saturating_add(sc_bytes) }) }) }) })
+}
+
+/// SSOT #1336: overflow-free context capacity check pos + tok_len <= max_ctx.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_prefill_ctx_fits_1336_ir(pos: u64, tok_len: u64, max_ctx: u64) -> bool {
+    (((pos) <= (max_ctx)) && ((tok_len) <= ((max_ctx).saturating_sub(pos))))
+}
+
+/// SSOT #1336: validates CUDA grid.y / grid.z is within Blackwell hardware limit 1..=65535.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_grid_yz_valid_1336_ir(grid_dim: u64) -> bool {
+    (((0u64) < (grid_dim)) && ((grid_dim) <= (65535u64)))
+}
+
+/// SSOT #1336: computes prefill chunk cap keeping non-NVFP4 MoE grid.y = b * 8 <= 65535.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_prefill_chunk_cap_1336_ir(base_b: u64, loop_on: bool, loop_cap: u64, cap_non_nvfp4_moe: bool) -> u64 {
+    ({ let b0: u64 = (if loop_on { ({ let _a = base_b; let _b = loop_cap; if _a <= _b { _a } else { _b } }) } else { base_b }); (if cap_non_nvfp4_moe { ({ let _a = b0; let _b = 4096u64; if _a <= _b { _a } else { _b } }) } else { b0 }) })
+}
+
+/// SSOT #1336: computes 10-layer FLIST arena group end min(g0 + 10, total_layers).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_weights_flist_group_end_1336_ir(group_start: u64, total_layers: u64) -> u64 {
+    ({ let _a = (group_start).saturating_add(10u64); let _b = total_layers; if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1336: clamps #884 shared-prefill broadcast mode to 0..=2.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_bcast_mode_clamp_1336_ir(mode: u64) -> u64 {
+    ({ let _a = mode; let _b = 2u64; if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1336: verifies bounded-KV physical row capacity lies in [min_phys, i32::MAX].
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_bounded_kv_phys_cap_valid_1336_ir(phys_cap: u64, min_phys: u64, max_i32: u64) -> bool {
+    (((min_phys) <= (phys_cap)) && ((phys_cap) <= (max_i32)))
+}
+
+/// SSOT #1336: enables bounded-KV merge iff mode is merge and max_ctx > frame_cap.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_bounded_kv_should_enable_1336_ir(is_merge: bool, max_ctx: u64, frame_cap: u64) -> bool {
+    (is_merge && ((frame_cap) < (max_ctx)))
+}
+
 /// Caps speculative draft width k by rem_new - 1 and (when thinking with budget) rem_budget - 1 (#1210).
 #[inline]
 #[rustfmt::skip]

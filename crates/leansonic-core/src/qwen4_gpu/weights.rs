@@ -1028,9 +1028,12 @@ impl Qwen4GpuEngine {
             )>,
         > = Vec::new();
         if is_flist {
-            const FLIST_ARENA_GROUP: usize = 10;
+            const FLIST_ARENA_GROUP: usize = crate::generated_spec::Q4_FLIST_ARENA_GROUP_1336_SSOT;
             for g0 in (0..Q4_LAYERS).step_by(FLIST_ARENA_GROUP) {
-                let g1 = (g0 + FLIST_ARENA_GROUP).min(Q4_LAYERS);
+                let g1 = crate::generated_low_ir::q4_weights_flist_group_end_1336_ir(
+                    g0 as u64,
+                    Q4_LAYERS as u64,
+                ) as usize;
                 let res_in_group: Vec<usize> = (g0..g1).filter(|&l| layer_use_vram[l]).collect();
                 if res_in_group.is_empty() {
                     flist_group_arenas.push(None);

@@ -86,4 +86,5 @@ import LeanSonic.Proofs.NemoChonkElasticVram1303
 import LeanSonic.Proofs.NemoChonk16GbTuning1313
 import LeanSonic.Proofs.FfiBorrowContract
 import LeanSonic.Proofs.EngramPleSsot1296
+import LeanSonic.Proofs.Qwen4GpuCoreSsot
 import LeanSonic.Export.PlanFfi

@@ -39,7 +39,11 @@ impl Qwen4GpuEngine {
             return Err("forward_prefill called with empty token slice".to_string());
         }
         if ragged.is_none() {
-            if self.pos + tokens.len() > self.max_ctx {
+            if !crate::generated_low_ir::q4_prefill_ctx_fits_1336_ir(
+                self.pos as u64,
+                tokens.len() as u64,
+                self.max_ctx as u64,
+            ) {
                 return Err(format!(
                     "ContextLimitReached: pos {} + {} > max_ctx {}",
                     self.pos,
@@ -223,21 +227,18 @@ impl Qwen4GpuEngine {
         let active_passes = self.active_loop_passes();
         let max_b = {
             let base_b = self.pf_scratch.as_ref().unwrap().max_b;
-            let mut b_cap = if loop_on {
-                base_b.min(crate::qwen4_loop::Q4_LOOP_PF_CHUNK_CAP)
-            } else {
-                base_b
-            };
             // Non-NVFP4 MoE prefill kernels (`pf_quant_act_fp8_blk128`, `pf_moe_bf16_up_swiglu`,
             // `pf_flist_quant_act`) launch `gy = b * Q4_TOP_K`, which must stay `<= 65535` (#629).
             let has_non_nvfp4_moe = self
                 .layers
                 .first()
                 .is_some_and(|l| !matches!(l.moe, MoeWeightsGpu::Nvfp4 { .. }));
-            if self.is_flist || has_non_nvfp4_moe {
-                b_cap = b_cap.min(4096);
-            }
-            b_cap
+            crate::generated_low_ir::q4_prefill_chunk_cap_1336_ir(
+                base_b as u64,
+                loop_on,
+                crate::qwen4_loop::Q4_LOOP_PF_CHUNK_CAP as u64,
+                self.is_flist || has_non_nvfp4_moe,
+            ) as usize
         };
         if loop_on {
             let ctx_arc = Arc::clone(&self.ctx);

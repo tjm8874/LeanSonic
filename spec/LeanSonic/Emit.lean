@@ -59,6 +59,7 @@ import LeanSonic.Proofs.NemoChonkVerifyIdxShare1292
 import LeanSonic.Proofs.NemoChonkElasticVram1303
 import LeanSonic.Proofs.NemoChonk16GbTuning1313
 import LeanSonic.Proofs.FfiBorrowContract
+import LeanSonic.Proofs.Qwen4GpuCoreSsot
 
 open LeanSonic
 open LeanSonic.Proofs
@@ -891,6 +892,48 @@ def emitRustSpec : String :=
     , "pub const FFI_BORROW_PERM_FROZEN_1318_SSOT: u64 = " ++ toString LeanSonic.Proofs.FfiBorrowContract.ffiBorrowPermFrozen1318 ++ ";"
     , "pub const FFI_BORROW_PERM_DISABLED_1318_SSOT: u64 = " ++ toString LeanSonic.Proofs.FfiBorrowContract.ffiBorrowPermDisabled1318 ++ ";"
     , "pub const FFI_BORROW_MAX_INFLIGHT_SPANS_1318_SSOT: usize = " ++ toString LeanSonic.Proofs.FfiBorrowContract.ffiBorrowMaxInflightSpans1318 ++ ";"
+    , ""
+    , "/// SSOT Qwen4 Core GPU Cluster constants (`#1336`, Self-SSOT Audit #15)."
+    , "pub const Q4_D_1336_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4GpuCoreSsot.q4Dim1336 ++ ";"
+    , "pub const Q4_HC_D_1336_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4GpuCoreSsot.q4HcDim1336 ++ ";"
+    , "pub const Q4_HC_LOW_1336_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4GpuCoreSsot.q4HcLow1336 ++ ";"
+    , "pub const Q4_LAYERS_1336_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4GpuCoreSsot.q4Layers1336 ++ ";"
+    , "pub const Q4_GDN_LAYERS_1336_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4GpuCoreSsot.q4GdnLayers1336 ++ ";"
+    , "pub const Q4_QSA_LAYERS_1336_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4GpuCoreSsot.q4QsaLayers1336 ++ ";"
+    , "pub const Q4_QSA_LAYER_PERIOD_1336_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4GpuCoreSsot.q4QsaLayerPeriod1336 ++ ";"
+    , "pub const Q4_VOCAB_1336_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4GpuCoreSsot.q4Vocab1336 ++ ";"
+    , "pub const Q4_EXP_1336_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4GpuCoreSsot.q4Exp1336 ++ ";"
+    , "pub const Q4_TOP_K_1336_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4GpuCoreSsot.q4TopK1336 ++ ";"
+    , "pub const Q4_MOE_FF_1336_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4GpuCoreSsot.q4MoeFf1336 ++ ";"
+    , "pub const Q4_PLE_SHARDS_1336_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4GpuCoreSsot.q4PleShards1336 ++ ";"
+    , "pub const Q4_PLE_SHARD_ROWS_1336_SSOT: i64 = " ++ toString LeanSonic.Proofs.Qwen4GpuCoreSsot.q4PleShardRows1336 ++ ";"
+    , "pub const Q4_PLE_EOS_ID_1336_SSOT: i64 = " ++ toString LeanSonic.Proofs.Qwen4GpuCoreSsot.q4PleEosId1336 ++ ";"
+    , "pub const Q4_PF_MAX_B_1336_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4GpuCoreSsot.q4PfMaxB1336 ++ ";"
+    , "pub const Q4_PF_MAX_B_72G_1336_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4GpuCoreSsot.q4PfMaxB72g1336 ++ ";"
+    , "pub const Q4_PF_NON_NVFP4_MOE_CAP_B_1336_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4GpuCoreSsot.q4PfNonNvfp4MoeCapB1336 ++ ";"
+    , "pub const Q4_FLIST_ARENA_GROUP_1336_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4GpuCoreSsot.q4FlistArenaGroup1336 ++ ";"
+    , "pub const Q4_RAGGED_META_MAX_SLOTS_1336_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4GpuCoreSsot.q4RaggedMetaMaxSlots1336 ++ ";"
+    , "pub const Q4_RAGGED_META_MAX_CHUNKS_1336_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4GpuCoreSsot.q4RaggedMetaMaxChunks1336 ++ ";"
+    , "pub const Q4_RAGGED_META_MAX_TILES16_1336_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4GpuCoreSsot.q4RaggedMetaMaxTiles161336 ++ ";"
+    , "pub const Q4_RAGGED_META_OFF_SLOT_1336_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4GpuCoreSsot.q4RaggedMetaOffSlot1336 ++ ";"
+    , "pub const Q4_RAGGED_META_OFF_SLOT_CHUNKS_1336_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4GpuCoreSsot.q4RaggedMetaOffSlotChunks1336 ++ ";"
+    , "pub const Q4_RAGGED_META_OFF_HC_PTRS_1336_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4GpuCoreSsot.q4RaggedMetaOffHcPtrs1336 ++ ";"
+    , "pub const Q4_RAGGED_META_OFF_CHUNK_1336_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4GpuCoreSsot.q4RaggedMetaOffChunk1336 ++ ";"
+    , "pub const Q4_RAGGED_META_OFF_TILE16_1336_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4GpuCoreSsot.q4RaggedMetaOffTile161336 ++ ";"
+    , "pub const Q4_RAGGED_META_TOTAL_BYTES_1336_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4GpuCoreSsot.q4RaggedMetaTotalBytes1336 ++ ";"
+    , "pub const Q4_DENSE_BLK_1336_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4GpuCoreSsot.q4DenseBlk1336 ++ ";"
+    , "pub const Q4_DENSE_FMT_BF16_ID_1336_SSOT: u64 = " ++ toString LeanSonic.Proofs.Qwen4GpuCoreSsot.q4DenseFmtBf16Id1336 ++ ";"
+    , "pub const Q4_DENSE_FMT_Q8_ID_1336_SSOT: u64 = " ++ toString LeanSonic.Proofs.Qwen4GpuCoreSsot.q4DenseFmtQ8Id1336 ++ ";"
+    , "pub const Q4_DENSE_FMT_Q6_ID_1336_SSOT: u64 = " ++ toString LeanSonic.Proofs.Qwen4GpuCoreSsot.q4DenseFmtQ6Id1336 ++ ";"
+    , "pub const Q4_DENSE_FMT_Q4_ID_1336_SSOT: u64 = " ++ toString LeanSonic.Proofs.Qwen4GpuCoreSsot.q4DenseFmtQ4Id1336 ++ ";"
+    , "pub const Q4_DENSE_FMT_FP8_ID_1336_SSOT: u64 = " ++ toString LeanSonic.Proofs.Qwen4GpuCoreSsot.q4DenseFmtFp8Id1336 ++ ";"
+    , "pub const Q4_DENSE_KERNEL_FMT_NONE_1336_SSOT: u64 = " ++ toString LeanSonic.Proofs.Qwen4GpuCoreSsot.q4DenseKernelFmtNone1336 ++ ";"
+    , "pub const Q4_BCAST_MODE_MAX_1336_SSOT: u8 = " ++ toString LeanSonic.Proofs.Qwen4GpuCoreSsot.q4BcastModeMax1336 ++ ";"
+    , "pub const Q4_BCAST_MODE_UNINIT_1336_SSOT: u8 = " ++ toString LeanSonic.Proofs.Qwen4GpuCoreSsot.q4BcastModeUninit1336 ++ ";"
+    , "pub const Q4_BLACKWELL_MAX_GRID_YZ_1336_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4GpuCoreSsot.q4BlackwellMaxGridYz1336 ++ ";"
+    , "pub const Q4_GDN_CONV_REGION_BYTES_1336_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4GpuCoreSsot.q4GdnConvRegionBytes1336 ++ ";"
+    , "pub const Q4_GDN_SSM_REGION_BYTES_1336_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4GpuCoreSsot.q4GdnSsmRegionBytes1336 ++ ";"
+    , "pub const Q4_QSA_RING_REGION_BYTES_1336_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen4GpuCoreSsot.q4QsaRingRegionBytes1336 ++ ";"
     , ""
     , "/// SSOT Qwen3.8/Qwen4 Looped Adapter, DMTP & SuffixDrafter constants (`#1259`)."
     , "pub const Q38_LOOP_CORE_START_SSOT: usize = " ++ toString LeanSonic.Proofs.DmtpSuffixLoopSsot1259.q38LoopCoreStart1259 ++ ";"
@@ -2128,6 +2171,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.FfiBorrowContract.ffiBorrowContract1318Fns ++
         LeanSonic.Proofs.EngramPleSsot1296.engramPleSsot1296Fns ++
         LeanSonic.Proofs.SpecVerify.PatternExtrap1297.patternExtrap1297Fns ++
+        LeanSonic.Proofs.Qwen4GpuCoreSsot.qwen4GpuCoreSsot1336Fns ++
         LeanSonic.Proofs.servingSpecTail1210Fns))
   IO.FS.writeFile perfLawsJsonPath LeanSonic.Core.PerfBound.emitPerfLawsSsotJson
   IO.println s!"[leansonic-gen] Verified proofs OK -> emitted {rsPath}, {cuhPath}, {cfgRsPath}, {cfgMdPath}, {featRsPath}, {skuRsPath}, {niRsPath}, {archMdPath}, {emitKernelPath}, {lowIrRsPath}, and {perfLawsJsonPath}"

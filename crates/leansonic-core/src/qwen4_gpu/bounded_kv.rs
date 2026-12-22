@@ -12,7 +12,7 @@ use crate::cuda_ffi::{
     check_cu, CUdeviceptr, CUfunction, CudaContextHandle, DeviceBuf, VerifiedCuFunction,
 };
 
-use super::{launch_registry, AttnLayerGpu, Qwen4GpuEngine, Q4_LAYERS};
+use super::{launch_registry, AttnLayerGpu, Qwen4GpuEngine};
 
 /// Optional CUDA kernel handles for `#871` bounded-KV merging on Qwen4.
 pub(super) struct Q4BoundedKvFns {
@@ -90,7 +90,11 @@ impl Q4BoundedKvRuntime {
         let min_phys = frame
             .checked_phys_cap()
             .ok_or_else(|| format!("Q4BoundedKvRuntime: frame {frame:?} phys_cap overflow"))?;
-        if phys_cap < min_phys || phys_cap > i32::MAX as usize {
+        if !crate::generated_low_ir::q4_bounded_kv_phys_cap_valid_1336_ir(
+            phys_cap as u64,
+            min_phys as u64,
+            i32::MAX as u64,
+        ) {
             return Err(format!(
                 "Q4BoundedKvRuntime: invalid phys_cap={phys_cap} (expected [{min_phys} ..= {}])",
                 i32::MAX
@@ -104,7 +108,7 @@ impl Q4BoundedKvRuntime {
                 qsa_idx += 1;
             }
         }
-        debug_assert_eq!(qsa_idx, Q4_LAYERS / 4);
+        debug_assert_eq!(qsa_idx, crate::generated_spec::Q4_QSA_LAYERS_1336_SSOT);
 
         let meta_elems = phys_cap
             .checked_mul(2)
@@ -197,7 +201,11 @@ pub(super) fn resolve_qwen4_bounded_kv(
     let cap = frame
         .checked_capacity()
         .ok_or_else(|| format!("invalid BoundedMergeFrame {frame:?}: capacity overflow"))?;
-    if max_ctx <= cap {
+    if !crate::generated_low_ir::q4_bounded_kv_should_enable_1336_ir(
+        mode.is_merge(),
+        max_ctx as u64,
+        cap as u64,
+    ) {
         return Ok(None);
     }
     let phys_cap = frame

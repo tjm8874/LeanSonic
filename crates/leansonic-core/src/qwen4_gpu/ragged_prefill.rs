@@ -912,15 +912,24 @@ impl Q4PrefillScratch {
     }
 }
 
-pub(crate) const RAGGED_META_MAX_SLOTS: usize = 32;
-pub(crate) const RAGGED_META_MAX_CHUNKS: usize = 256;
-pub(crate) const RAGGED_META_MAX_TILES16: usize = 1024;
-pub(crate) const RAGGED_META_OFF_SLOT: usize = 0;
-pub(crate) const RAGGED_META_OFF_SLOT_CHUNKS: usize = 512;
-pub(crate) const RAGGED_META_OFF_HC_PTRS: usize = 768;
-pub(crate) const RAGGED_META_OFF_CHUNK: usize = 1024;
-pub(crate) const RAGGED_META_OFF_TILE16: usize = 5120;
-pub(crate) const RAGGED_META_TOTAL_BYTES: usize = 32 * 1024;
+pub(crate) const RAGGED_META_MAX_SLOTS: usize =
+    crate::generated_spec::Q4_RAGGED_META_MAX_SLOTS_1336_SSOT;
+pub(crate) const RAGGED_META_MAX_CHUNKS: usize =
+    crate::generated_spec::Q4_RAGGED_META_MAX_CHUNKS_1336_SSOT;
+pub(crate) const RAGGED_META_MAX_TILES16: usize =
+    crate::generated_spec::Q4_RAGGED_META_MAX_TILES16_1336_SSOT;
+pub(crate) const RAGGED_META_OFF_SLOT: usize =
+    crate::generated_spec::Q4_RAGGED_META_OFF_SLOT_1336_SSOT;
+pub(crate) const RAGGED_META_OFF_SLOT_CHUNKS: usize =
+    crate::generated_spec::Q4_RAGGED_META_OFF_SLOT_CHUNKS_1336_SSOT;
+pub(crate) const RAGGED_META_OFF_HC_PTRS: usize =
+    crate::generated_spec::Q4_RAGGED_META_OFF_HC_PTRS_1336_SSOT;
+pub(crate) const RAGGED_META_OFF_CHUNK: usize =
+    crate::generated_spec::Q4_RAGGED_META_OFF_CHUNK_1336_SSOT;
+pub(crate) const RAGGED_META_OFF_TILE16: usize =
+    crate::generated_spec::Q4_RAGGED_META_OFF_TILE16_1336_SSOT;
+pub(crate) const RAGGED_META_TOTAL_BYTES: usize =
+    crate::generated_spec::Q4_RAGGED_META_TOTAL_BYTES_1336_SSOT;
 
 /// Per-slot descriptor in a ragged multi-slot prefill wave (`Issue #755`), matching CUDA `int4`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -965,7 +974,7 @@ pub(crate) struct RaggedPrefillPlan {
 pub(crate) fn build_ragged_prefill_plan(
     segs: &[(usize, usize, usize)],
 ) -> Result<RaggedPrefillPlan, String> {
-    if segs.is_empty() || segs.len() > RAGGED_META_MAX_SLOTS {
+    if !crate::generated_low_ir::q4_ragged_slot_count_valid_1336_ir(segs.len() as u64) {
         return Err(format!(
             "build_ragged_prefill_plan: invalid slot count {} (expected 1..={})",
             segs.len(),
@@ -999,7 +1008,9 @@ pub(crate) fn build_ragged_prefill_plan(
         let chunk0 = chunk_meta.len();
         let mut local_t0 = 0usize;
         while local_t0 < len {
-            let c_len = (len - local_t0).min(64);
+            let c_len =
+                crate::generated_low_ir::q4_ragged_chunk64_len_1336_ir((len - local_t0) as u64)
+                    as usize;
             chunk_meta.push(RaggedTileMeta {
                 batch_idx: batch_idx as i32,
                 global_row0: (row_cursor + local_t0) as i32,
@@ -1014,7 +1025,8 @@ pub(crate) fn build_ragged_prefill_plan(
         });
         let mut t16 = 0usize;
         while t16 < len {
-            let t_len = (len - t16).min(16);
+            let t_len =
+                crate::generated_low_ir::q4_ragged_tile16_len_1336_ir((len - t16) as u64) as usize;
             tile16_meta.push(RaggedTileMeta {
                 batch_idx: batch_idx as i32,
                 global_row0: (row_cursor + t16) as i32,
@@ -1025,14 +1037,17 @@ pub(crate) fn build_ragged_prefill_plan(
         }
         row_cursor += len;
     }
-    if chunk_meta.len() > RAGGED_META_MAX_CHUNKS {
-        return Err(format!(
-            "build_ragged_prefill_plan: total chunks {} exceeds {}",
-            chunk_meta.len(),
-            RAGGED_META_MAX_CHUNKS
-        ));
-    }
-    if tile16_meta.len() > RAGGED_META_MAX_TILES16 {
+    if !crate::generated_low_ir::q4_ragged_plan_counts_valid_1336_ir(
+        chunk_meta.len() as u64,
+        tile16_meta.len() as u64,
+    ) {
+        if chunk_meta.len() > RAGGED_META_MAX_CHUNKS {
+            return Err(format!(
+                "build_ragged_prefill_plan: total chunks {} exceeds {}",
+                chunk_meta.len(),
+                RAGGED_META_MAX_CHUNKS
+            ));
+        }
         return Err(format!(
             "build_ragged_prefill_plan: total 16-tiles {} exceeds {}",
             tile16_meta.len(),
@@ -1986,5 +2001,111 @@ mod v3_bf16_tc_launch_planner_tests {
             plan_q4_bf16_dense_qsa_931_packed_ir(0, 0, u64::MAX, 1, 12),
             0
         );
+    }
+
+    #[test]
+    fn red_green_1336_qwen4_gpu_core_ssot_boundaries() {
+        use super::*;
+        use crate::generated_low_ir::{
+            q4_bcast_mode_clamp_1336_ir, q4_bounded_kv_phys_cap_valid_1336_ir,
+            q4_bounded_kv_should_enable_1336_ir, q4_dense_kernel_fmt_by_id_1336_ir,
+            q4_dense_mat_bytes_1336_ir, q4_grid_yz_valid_1336_ir, q4_is_qwen4_35b_dims_1336_ir,
+            q4_prefill_chunk_cap_1336_ir, q4_prefill_ctx_fits_1336_ir,
+            q4_ragged_plan_counts_valid_1336_ir, q4_ragged_slot_count_valid_1336_ir,
+            q4_weights_flist_group_end_1336_ir,
+        };
+        use crate::qwen4_gpu::dense_quant::{Q4DenseFmt, Q4DenseQuantProfile};
+
+        // 1. RaggedMeta layout non-overlap and 32 KiB bounds (compile-time checked)
+        const {
+            assert!(
+                RAGGED_META_OFF_SLOT + RAGGED_META_MAX_SLOTS * 16 <= RAGGED_META_OFF_SLOT_CHUNKS
+            );
+            assert!(
+                RAGGED_META_OFF_SLOT_CHUNKS + RAGGED_META_MAX_SLOTS * 8 <= RAGGED_META_OFF_HC_PTRS
+            );
+            assert!(RAGGED_META_OFF_HC_PTRS + RAGGED_META_MAX_SLOTS * 8 <= RAGGED_META_OFF_CHUNK);
+            assert!(RAGGED_META_OFF_CHUNK + RAGGED_META_MAX_CHUNKS * 16 <= RAGGED_META_OFF_TILE16);
+            assert!(
+                RAGGED_META_OFF_TILE16 + RAGGED_META_MAX_TILES16 * 16 <= RAGGED_META_TOTAL_BYTES
+            );
+        }
+        assert!(!q4_ragged_slot_count_valid_1336_ir(0));
+        assert!(q4_ragged_slot_count_valid_1336_ir(32));
+        assert!(!q4_ragged_slot_count_valid_1336_ir(33));
+        assert!(q4_ragged_plan_counts_valid_1336_ir(256, 1024));
+        assert!(!q4_ragged_plan_counts_valid_1336_ir(257, 1024));
+        assert!(!q4_ragged_plan_counts_valid_1336_ir(256, 1025));
+
+        // 2. Red-Green build_ragged_prefill_plan fault rejections: empty, duplicate slot, overflow
+        assert!(build_ragged_prefill_plan(&[]).is_err());
+        assert!(build_ragged_prefill_plan(&[(0, 0, 0)]).is_err());
+        assert!(build_ragged_prefill_plan(&[(3, 16, 0), (3, 16, 0)]).is_err());
+        let too_many_slots: Vec<(usize, usize, usize)> = (0..33).map(|i| (i, 1, 0)).collect();
+        assert!(build_ragged_prefill_plan(&too_many_slots).is_err());
+        // 16385 tokens in 1 slot -> 257 chunks (> 256) and 1025 tile16 (> 1024)
+        assert!(build_ragged_prefill_plan(&[(0, 16_385, 0)]).is_err());
+        let ok_plan = build_ragged_prefill_plan(&[(0, 65, 0), (1, 17, 10)]).unwrap();
+        assert_eq!(ok_plan.chunk_meta.len(), 3);
+        assert_eq!(ok_plan.tile16_meta.len(), 7);
+
+        // 3. Q4DenseFmt closed enum injectivity, invalid format rejection, and byte monotonicity
+        let fmts = [
+            Q4DenseFmt::Bf16,
+            Q4DenseFmt::Q8,
+            Q4DenseFmt::Q6,
+            Q4DenseFmt::Q4,
+            Q4DenseFmt::Fp8,
+        ];
+        for (i, &a) in fmts.iter().enumerate() {
+            for (j, &b) in fmts.iter().enumerate() {
+                assert_eq!(a.as_kernel_fmt() == b.as_kernel_fmt(), i == j);
+            }
+        }
+        assert_eq!(
+            q4_dense_kernel_fmt_by_id_1336_ir(99),
+            crate::generated_spec::Q4_DENSE_KERNEL_FMT_NONE_1336_SSOT
+        );
+        assert!(Q4DenseFmt::parse("invalid_fmt").is_err());
+        let b_q4 = q4_dense_mat_bytes_1336_ir(8192, 2048, Q4DenseFmt::Q4.to_ssot_id());
+        let b_q6 = q4_dense_mat_bytes_1336_ir(8192, 2048, Q4DenseFmt::Q6.to_ssot_id());
+        let b_q8 = q4_dense_mat_bytes_1336_ir(8192, 2048, Q4DenseFmt::Q8.to_ssot_id());
+        let b_fp8 = q4_dense_mat_bytes_1336_ir(8192, 2048, Q4DenseFmt::Fp8.to_ssot_id());
+        let b_bf16 = q4_dense_mat_bytes_1336_ir(8192, 2048, Q4DenseFmt::Bf16.to_ssot_id());
+        assert!(b_q4 < b_q6 && b_q6 < b_q8 && b_q8 == b_fp8 && b_fp8 < b_bf16);
+        assert!(
+            Q4DenseQuantProfile::preset_c_max().dense_shared_hc_gb_per_tok()
+                < Q4DenseQuantProfile::preset_a_q8().dense_shared_hc_gb_per_tok()
+        );
+
+        // 4. Blackwell grid.y > 65535 rejection, prefill chunk cap, GDN WY FP8, bcast & bounded_kv
+        assert!(!q4_grid_yz_valid_1336_ir(0));
+        assert!(q4_grid_yz_valid_1336_ir(65_535));
+        assert!(!q4_grid_yz_valid_1336_ir(65_536));
+        let capped = q4_prefill_chunk_cap_1336_ir(18_432, false, 4096, true);
+        assert_eq!(capped, 4096);
+        assert!(q4_grid_yz_valid_1336_ir(capped * Q4_TOP_K as u64));
+        assert!(gdn_wy_fp8_allowed(Some((12, 0)), false, true));
+        assert!(!gdn_wy_fp8_allowed(Some((9, 0)), false, true));
+        assert!(!gdn_wy_fp8_allowed(Some((12, 0)), true, true));
+        assert!(!gdn_wy_fp8_allowed(None, false, true));
+        assert!(q4_is_qwen4_35b_dims_1336_ir(2048, 40, 256));
+        assert!(!q4_is_qwen4_35b_dims_1336_ir(2048, 40, 128));
+        assert!(q4_prefill_ctx_fits_1336_ir(100, 50, 150));
+        assert!(!q4_prefill_ctx_fits_1336_ir(u64::MAX, 1, u64::MAX));
+        assert_eq!(q4_weights_flist_group_end_1336_ir(30, 40), 40);
+        assert_eq!(q4_bcast_mode_clamp_1336_ir(9), 2);
+        assert!(q4_bounded_kv_phys_cap_valid_1336_ir(
+            2064,
+            2064,
+            i32::MAX as u64
+        ));
+        assert!(!q4_bounded_kv_phys_cap_valid_1336_ir(
+            2063,
+            2064,
+            i32::MAX as u64
+        ));
+        assert!(q4_bounded_kv_should_enable_1336_ir(true, 32_768, 2048));
+        assert!(!q4_bounded_kv_should_enable_1336_ir(true, 2048, 2048));
     }
 }
