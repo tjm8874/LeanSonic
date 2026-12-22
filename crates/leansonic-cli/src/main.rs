@@ -2870,8 +2870,11 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn request_chat_turns_rendered_for_inkling(req: &GenerationRequest) -> Vec<(String, String)> {
-    req.structured_turns()
+pub(crate) fn request_chat_turns_rendered_for_inkling(
+    req: &GenerationRequest,
+) -> Vec<(String, String)> {
+    let mut tools_sys = String::new();
+    req.structured_turns_with_tools(&mut tools_sys)
         .into_iter()
         .map(|t| {
             if t.tool_calls.is_empty() {
@@ -2991,41 +2994,98 @@ impl ServingBackend for InklingGpuServingBackend {
         let mut dec = InklingChannelDecoder::new_for_effort(effort);
         let mut vis_cursor = 0usize;
         let mut think_cursor = 0usize;
-        let (generated, terminal_tok) = gpu.generate_greedy_tokens(
-            next,
-            max_new,
-            Some(TOK_END_SAMPLING),
-            &prompt_ids,
-            |tok_id| {
-                let _ch = dec.push_token_with(tok_id, |id| self.tok.decode_token_bytes(id));
-                if think_cursor < dec.reasoning_bytes.len() {
-                    let mut chunk_buf = Vec::new();
-                    if let Ok(consumed) =
-                        write_utf8_prefix(&mut chunk_buf, &dec.reasoning_bytes[think_cursor..])
-                    {
-                        if consumed > 0 {
-                            think_cursor += consumed;
-                            if let Ok(s) = std::str::from_utf8(&chunk_buf) {
-                                on_event(leansonic_core::serving::StreamDelta::Reasoning(s));
-                            }
+        let mut emit_ink_tok = |tok_id: u32| {
+            let _ch = dec.push_token_with(tok_id, |id| self.tok.decode_token_bytes(id));
+            if think_cursor < dec.reasoning_bytes.len() {
+                let mut chunk_buf = Vec::new();
+                if let Ok(consumed) =
+                    write_utf8_prefix(&mut chunk_buf, &dec.reasoning_bytes[think_cursor..])
+                {
+                    if consumed > 0 {
+                        think_cursor += consumed;
+                        if let Ok(s) = std::str::from_utf8(&chunk_buf) {
+                            on_event(leansonic_core::serving::StreamDelta::Reasoning(s));
                         }
                     }
                 }
-                if vis_cursor < dec.text_bytes.len() {
-                    let mut chunk_buf = Vec::new();
-                    if let Ok(consumed) =
-                        write_utf8_prefix(&mut chunk_buf, &dec.text_bytes[vis_cursor..])
-                    {
-                        if consumed > 0 {
-                            vis_cursor += consumed;
-                            if let Ok(s) = std::str::from_utf8(&chunk_buf) {
-                                on_event(leansonic_core::serving::StreamDelta::Visible(s));
-                            }
+            }
+            if vis_cursor < dec.text_bytes.len() {
+                let mut chunk_buf = Vec::new();
+                if let Ok(consumed) =
+                    write_utf8_prefix(&mut chunk_buf, &dec.text_bytes[vis_cursor..])
+                {
+                    if consumed > 0 {
+                        vis_cursor += consumed;
+                        if let Ok(s) = std::str::from_utf8(&chunk_buf) {
+                            on_event(leansonic_core::serving::StreamDelta::Visible(s));
                         }
                     }
                 }
-            },
-        )?;
+            }
+        };
+        let (generated, terminal_tok) = if req.reasoning_budget_tokens.is_some() {
+            // Issue `#1352`: Enforce exact `ReasoningBudgetGuard` on Inkling-2 C=1 serving.
+            let mut budget_guard =
+                leansonic_core::serving::ReasoningBudgetGuard::new(req.reasoning_budget_tokens);
+            let mut in_thinking = false;
+            let mut forbid_thinking =
+                req.thinking_disabled() || is_qwen_thinking_disabled_effort(effort);
+            let mut cur = next;
+            let mut generated = Vec::with_capacity(max_new);
+            let mut terminal_tok = cur;
+            while generated.len() < max_new {
+                if _cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                if cur == TOK_END_SAMPLING {
+                    terminal_tok = TOK_END_SAMPLING;
+                    break;
+                }
+                if cur == leansonic_core::tiktoken::TOK_CONTENT_THINKING {
+                    if forbid_thinking || budget_guard.is_closed() {
+                        forbid_thinking = true;
+                        in_thinking = false;
+                    } else {
+                        in_thinking = true;
+                    }
+                } else if cur == leansonic_core::tiktoken::TOK_CONTENT_TEXT {
+                    in_thinking = false;
+                } else if in_thinking {
+                    let (take, close_now) = budget_guard.accept_thinking_batch(1);
+                    if close_now {
+                        if take == 1 {
+                            generated.push(cur);
+                            emit_ink_tok(cur);
+                            if generated.len() >= max_new {
+                                terminal_tok = cur;
+                                break;
+                            }
+                            let _ = gpu.forward_greedy_token(cur)?;
+                        }
+                        cur = leansonic_core::tiktoken::TOK_CONTENT_TEXT;
+                        in_thinking = false;
+                        forbid_thinking = true;
+                        gpu.set_seq_forbid_thinking(0, true);
+                    }
+                }
+                generated.push(cur);
+                emit_ink_tok(cur);
+                terminal_tok = cur;
+                if generated.len() >= max_new {
+                    break;
+                }
+                cur = gpu.forward_greedy_token(cur)?;
+            }
+            (generated, terminal_tok)
+        } else {
+            gpu.generate_greedy_tokens(
+                next,
+                max_new,
+                Some(TOK_END_SAMPLING),
+                &prompt_ids,
+                emit_ink_tok,
+            )?
+        };
         if think_cursor < dec.reasoning_bytes.len() {
             let tail = String::from_utf8_lossy(&dec.reasoning_bytes[think_cursor..]);
             on_event(leansonic_core::serving::StreamDelta::Reasoning(&tail));
@@ -3124,9 +3184,11 @@ impl ServingBackend for QwenGpuServingBackend {
                 .unwrap_or(&self.default_effort)
         };
         let thinking_off = is_qwen_thinking_disabled_effort(effort);
+        let mut q38_tools_sys = String::new();
+        let q38_turns = req.structured_turns_with_tools(&mut q38_tools_sys);
         let (prompt_ids, role_spans) = self
             .tok
-            .encode_qwen38_chat_turns_structured_with_role_spans(&req.structured_turns(), effort);
+            .encode_qwen38_chat_turns_structured_with_role_spans(&q38_turns, effort);
         let max_new = req.max_tokens.clamp(1, 32768);
 
         let mut guard = self
@@ -3284,7 +3346,47 @@ impl ServingBackend for QwenGpuServingBackend {
             }
             emit_tok(tok_id);
         };
-        let generated = if let (Some(mtp), Some(dmtp)) = (mtp_opt.as_mut(), dmtp_opt.as_mut()) {
+        let generated = if req.reasoning_budget_tokens.is_some() {
+            // Issue `#1352`: Enforce exact `ReasoningBudgetGuard` on Qwen3.8 C=1 serving.
+            let mut budget_guard =
+                leansonic_core::serving::ReasoningBudgetGuard::new(req.reasoning_budget_tokens);
+            let mut in_thinking = !thinking_off;
+            let mut cur = next;
+            let mut out = Vec::with_capacity(max_new);
+            while out.len() < max_new {
+                if _cancel.load(std::sync::atomic::Ordering::Relaxed) || stops.contains(&cur) {
+                    break;
+                }
+                if cur == QWEN_TOK_THINK_OPEN {
+                    if !budget_guard.is_closed() {
+                        in_thinking = true;
+                    }
+                } else if cur == QWEN_TOK_THINK_CLOSE {
+                    in_thinking = false;
+                } else if in_thinking {
+                    let (take, close_now) = budget_guard.accept_thinking_batch(1);
+                    if close_now {
+                        if take == 1 {
+                            out.push(cur);
+                            on_tok(cur);
+                            if out.len() >= max_new {
+                                break;
+                            }
+                            let _ = gpu.forward_greedy_token(cur)?;
+                        }
+                        cur = QWEN_TOK_THINK_CLOSE;
+                        in_thinking = false;
+                    }
+                }
+                out.push(cur);
+                on_tok(cur);
+                if out.len() >= max_new {
+                    break;
+                }
+                cur = gpu.forward_greedy_token(cur)?;
+            }
+            out
+        } else if let (Some(mtp), Some(dmtp)) = (mtp_opt.as_mut(), dmtp_opt.as_mut()) {
             q38_dmtp_spec_decode_tokens_cancellable(
                 gpu,
                 mtp,
@@ -3416,7 +3518,8 @@ impl ServingBackend for Qwen4GpuServingBackend {
                 .as_deref()
                 .unwrap_or(&self.default_effort)
         };
-        let turns = req.structured_turns();
+        let mut tools_sys = String::new();
+        let turns = req.structured_turns_with_tools(&mut tools_sys);
         let prompt_ids = match self.prefix_token_cache.lock() {
             Ok(mut cache) => self
                 .tok
@@ -3493,7 +3596,8 @@ impl ServingBackend for Qwen4GpuServingBackend {
         let prompt_ids = match prepared_prompt_ids {
             Some(ids) => ids,
             None => {
-                let turns = req.structured_turns();
+                let mut tools_sys = String::new();
+                let turns = req.structured_turns_with_tools(&mut tools_sys);
                 match self.prefix_token_cache.lock() {
                     Ok(mut cache) => self
                         .tok
@@ -3609,6 +3713,10 @@ impl ServingBackend for Qwen4GpuServingBackend {
         let mut history = prompt_ids.clone();
         let mut hit_stop = false;
         let stops = [QWEN_TOK_IM_END, QWEN_TOK_ENDOFTEXT];
+        // Issue `#1352`: Enforce exact `ReasoningBudgetGuard` on Qwen4 C=1 serving.
+        let mut budget_guard =
+            leansonic_core::serving::ReasoningBudgetGuard::new(req.reasoning_budget_tokens);
+        let mut in_thinking = !thinking_off;
         while generated.len() < max_new {
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 break;
@@ -3616,6 +3724,41 @@ impl ServingBackend for Qwen4GpuServingBackend {
             if stops.contains(&next) {
                 hit_stop = true;
                 break;
+            }
+            if next == QWEN_TOK_THINK_OPEN {
+                if !budget_guard.is_closed() {
+                    in_thinking = true;
+                }
+            } else if next == QWEN_TOK_THINK_CLOSE {
+                in_thinking = false;
+            } else if in_thinking && req.reasoning_budget_tokens.is_some() {
+                let (take, close_now) = budget_guard.accept_thinking_batch(1);
+                if close_now {
+                    if take == 1 {
+                        generated.push(next);
+                        emit_tok(next);
+                        if generated.len() >= max_new
+                            || cancel.load(std::sync::atomic::Ordering::Relaxed)
+                        {
+                            break;
+                        }
+                        if !saved_prompt_end {
+                            cache.save_prompt_end(&mut gpu, slot_id, &prompt_ids);
+                            saved_prompt_end = true;
+                        }
+                        history.push(next);
+                        let _ = match gpu.forward_token(next, false) {
+                            Ok(t) => t,
+                            Err(e) => {
+                                cache.release_error(slot_id);
+                                return Err(e);
+                            }
+                        };
+                    }
+                    next = QWEN_TOK_THINK_CLOSE;
+                    in_thinking = false;
+                    gpu.set_forbid_thinking(true);
+                }
             }
             generated.push(next);
             emit_tok(next);
@@ -3639,7 +3782,10 @@ impl ServingBackend for Qwen4GpuServingBackend {
                 cache.save_prompt_end(&mut gpu, slot_id, &prompt_ids);
                 saved_prompt_end = true;
             }
-            if self.spec_k > 0 && !gpu.loop_active() {
+            if self.spec_k > 0
+                && !gpu.loop_active()
+                && !(in_thinking && req.reasoning_budget_tokens.is_some())
+            {
                 let rem = max_new - generated.len();
                 let burst_max = if gpu.has_dflash2()
                     && std::env::var("LEANSONIC_SUFFIX_BURST").ok().as_deref() != Some("0")

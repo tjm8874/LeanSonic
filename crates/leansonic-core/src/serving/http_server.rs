@@ -899,6 +899,25 @@ fn handle_http_connection_with_limits(
             let mut salt_ephemeral_guard =
                 SaltEphemeralReservationGuard::new(salt, is_named_session, salt_reserved_ephemeral);
 
+            // Issue `#1352`: Lean 4 fail-closed `response_format` gate — reject with HTTP 400
+            // BEFORE slot admission or SSE headers whenever a backend does not enforce
+            // `CompiledGrammar` (never silently return unconstrained HTTP 200 text).
+            if !crate::generated_low_ir::serving_response_format_admit_1352_ir(
+                req.response_format.is_some(),
+                backend.supports_response_format_grammar(),
+            ) {
+                salt_ephemeral_guard.release_with_outcome(SaltEphemeralOutcome::Failure, 0);
+                let pre_err = PreStreamError::unsupported_response_format(&backend.backend_label());
+                let payload = format!(
+                    "{{\"error\":{{\"message\":\"{}\",\"type\":\"{}\",\"code\":\"{}\"}}}}",
+                    json_escape(&pre_err.message),
+                    json_escape(pre_err.error_type),
+                    json_escape(pre_err.code),
+                );
+                write_json_response(&mut stream, "400 Bad Request", &payload);
+                return;
+            }
+
             // Pre-stream request validation & single-pass BPE preparation (#654, #752): reject
             // `context_length_exceeded` and invalid inputs with HTTP 400 + OpenAI error JSON
             // BEFORE acquiring a slot or sending any `HTTP/1.1 200 OK` SSE header byte, and retain
@@ -3168,5 +3187,148 @@ mod salt_http_tests {
                 && tc_inkling.contains("\"id\":\"chatcmpl-ink1-tc0\""),
             "Inkling JSON tool_calls must format into OpenAI tool_calls: {tc_inkling}"
         );
+    }
+
+    /// Real Red->Green test for Issue `#1352`:
+    /// 1. Un-wired backends (`supports_response_format_grammar() == false`) MUST reject valid
+    ///    `response_format` with HTTP 400 (`unsupported_response_format`) instead of silently
+    ///    returning HTTP 200 unconstrained text.
+    /// 2. Grammar-enabled backends (`supports_response_format_grammar() == true`) admit it.
+    /// 3. `structured_turns_with_tools` injects OpenAI `req.tools` declarations into the system
+    ///    turn when active and stays a 0-ULP no-op when `tools` is empty or `tool_choice == none`.
+    #[test]
+    fn red_green_1352_serving_parity_fail_closed_rf_and_tools() {
+        use super::{
+            format_openai_tools_system_block, OpenAiToolDef, SyntheticServingBackend, ToolChoice,
+        };
+        use crate::generated_low_ir::{
+            serving_response_format_admit_1352_ir, serving_tools_inject_active_1352_ir,
+        };
+
+        assert!(!serving_response_format_admit_1352_ir(true, false));
+        assert!(serving_response_format_admit_1352_ir(true, true));
+        assert!(serving_response_format_admit_1352_ir(false, false));
+        assert!(serving_response_format_admit_1352_ir(false, true));
+
+        // Real TCP round-trip against a backend inheriting the default `supports_response_format_grammar() == false`
+        // (matching all 5 un-wired GPU backends) MUST fail closed with HTTP 400 `unsupported_response_format`!
+        struct NoGrammarBackend;
+        impl ServingBackend for NoGrammarBackend {
+            fn backend_label(&self) -> String {
+                "no-grammar-gpu-mock".to_string()
+            }
+            fn model_ids(&self) -> Vec<String> {
+                vec!["inkling-2-mini".to_string()]
+            }
+            fn generate(
+                &self,
+                req: &GenerationRequest,
+                slot_id: usize,
+                on_delta: &mut dyn FnMut(&str),
+            ) -> Result<GenerationOutput, String> {
+                SyntheticServingBackend.generate(req, slot_id, on_delta)
+            }
+        }
+        assert!(!NoGrammarBackend.supports_response_format_grammar());
+        let backend: Arc<dyn ServingBackend> = Arc::new(NoGrammarBackend);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let leases = Arc::new(SlotLeaseManager::new());
+        let mib = 1024 * 1024;
+        let pool = crate::elastic_slot_pool::ElasticSlotPool::new(
+            16 * 1024 * mib,
+            10 * 1024 * mib,
+            512 * mib,
+            2 * 1024 * mib,
+            64 * mib,
+            12,
+        )
+        .expect("elastic slot pool");
+        let vram_ctrl = Arc::new(crate::elastic_slot_pool::BPauseController::new(pool));
+        let salt = Arc::new(SaltAdmissionController::new(AdmissionPolicy::Off, 1024));
+        let req_seq = Arc::new(AtomicU64::new(1));
+        let written_calls = Arc::new(std::sync::Mutex::new(WrittenToolCallCache::default()));
+        let reasoning_cache = Arc::new(std::sync::Mutex::new(ReasoningHistoryCache::default()));
+        let b_srv = Arc::clone(&backend);
+        let l_srv = Arc::clone(&leases);
+        let v_srv = Arc::clone(&vram_ctrl);
+        let s_srv = Arc::clone(&salt);
+        let q_srv = Arc::clone(&req_seq);
+        let w_srv = Arc::clone(&written_calls);
+        let r_srv = Arc::clone(&reasoning_cache);
+        let srv = std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                handle_http_connection(
+                    stream,
+                    &l_srv,
+                    &v_srv,
+                    &s_srv,
+                    &w_srv,
+                    &r_srv,
+                    &q_srv,
+                    "inkling-2-mini",
+                    b_srv.as_ref(),
+                );
+            }
+        });
+        let body = r#"{"model":"inkling-2-mini","messages":[{"role":"user","content":"hi"}],"max_tokens":8,"response_format":{"type":"json_object"}}"#;
+        let raw_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let mut client = std::net::TcpStream::connect(addr).expect("connect");
+        client.write_all(raw_req.as_bytes()).expect("write");
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).expect("read");
+        srv.join().expect("server thread");
+        assert!(
+            resp.starts_with("HTTP/1.1 400 Bad Request")
+                && resp.contains("unsupported_response_format"),
+            "non-grammar backend must fail closed with HTTP 400 unsupported_response_format, got:\n{resp}"
+        );
+
+        // OpenAI `req.tools` injection helper checks
+        let tools = vec![OpenAiToolDef {
+            name: "lookup_gpu".to_string(),
+            description: "Look up GPU telemetry".to_string(),
+            parameters_json: r#"{"type":"object","properties":{"gpu":{"type":"integer"}}}"#
+                .to_string(),
+        }];
+        assert!(serving_tools_inject_active_1352_ir(true, false));
+        assert!(!serving_tools_inject_active_1352_ir(true, true));
+        assert!(!serving_tools_inject_active_1352_ir(false, false));
+        assert!(format_openai_tools_system_block(&tools, Some(&ToolChoice::None)).is_none());
+        let blk =
+            format_openai_tools_system_block(&tools, Some(&ToolChoice::Auto)).expect("tools block");
+        assert!(blk.contains("<tools>") && blk.contains("lookup_gpu"));
+
+        let req = GenerationRequest {
+            model: "qwen4-35b-a3b".to_string(),
+            prompt: String::new(),
+            messages: vec![("user".to_string(), "check gpu 0".to_string())],
+            message_tool_calls: Vec::new(),
+            message_tool_call_ids: Vec::new(),
+            message_reasoning: Vec::new(),
+            tools,
+            max_tokens: 16,
+            stream: false,
+            reasoning_effort: None,
+            include_usage: false,
+            continuous_usage_stats: false,
+            reasoning_budget_tokens: None,
+            tool_choice: Some(ToolChoice::Required),
+            response_format: None,
+            temperature: 0.0,
+            top_p: 1.0,
+            seed: 42,
+            script_filter: None,
+        };
+        let mut sys_buf = String::new();
+        let turns = req.structured_turns_with_tools(&mut sys_buf);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].role, "system");
+        assert!(turns[0].content.contains("lookup_gpu"));
+        assert!(turns[0].content.contains("MUST call at least one"));
     }
 }

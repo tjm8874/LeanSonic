@@ -2220,7 +2220,8 @@ impl Qwen4BatchServingBackend {
     /// Encode request turns via `PrefixTokenCache`; `req.message_tool_calls` already carries
     /// exact-match `written_params` applied by the single HTTP-layer `WrittenToolCallCache` (`#946`).
     fn encode_request_turns(&self, req: &GenerationRequest, effort: &str) -> Vec<u32> {
-        let turns = req.structured_turns();
+        let mut tools_sys = String::new();
+        let turns = req.structured_turns_with_tools(&mut tools_sys);
         match self.prefix_cache.lock() {
             Ok(mut cache) => self
                 .tok
@@ -3674,6 +3675,10 @@ impl ServingBackend for Qwen4BatchServingBackend {
 
     fn model_ids(&self) -> Vec<String> {
         vec!["qwen4-35b-a3b".to_string()]
+    }
+
+    fn supports_response_format_grammar(&self) -> bool {
+        true
     }
 
     fn prepare_request(

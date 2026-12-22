@@ -23,8 +23,9 @@ use leansonic_core::generated_low_ir::{
 use leansonic_core::inkling2_gpu::{Inkling2GpuEngine, MAX_MS_ROWS};
 use leansonic_core::inkling2_mtp::{spec_copy_match, ContextCopyIndex};
 use leansonic_core::serving::{
-    FinishReason, GenerationOutput, GenerationRequest, OpenAiUsage, ReasoningBudgetGuard,
-    ServingBackend, StreamDelta,
+    eff_rem_at_admission, select_next_pending_prefill, FinishReason, GenerationOutput,
+    GenerationRequest, OpenAiUsage, PendingPrefillMeta, ReasoningBudgetGuard, ServingBackend,
+    StreamDelta, SHORT_FOLD_MAX_LONG_WAIT_ROUNDS,
 };
 use leansonic_core::sticky_slot::StickySlotTable;
 use leansonic_core::tiktoken::{
@@ -55,6 +56,7 @@ struct Job {
 struct PendingPrefill {
     seq: usize,
     prompt: Vec<u32>,
+    initial_cursor: usize,
     cursor: usize,
     completed_chunks: usize,
     max_new: usize,
@@ -387,6 +389,7 @@ fn scheduler(mut gpu: Inkling2GpuEngine, rx: Receiver<Job>, spec_k: usize) {
                     pending.push(PendingPrefill {
                         seq,
                         prompt: job.prompt,
+                        initial_cursor: acq.reuse_len,
                         cursor: acq.reuse_len,
                         completed_chunks: acq.reuse_len / chunk_len,
                         max_new: job.max_new,
@@ -407,10 +410,24 @@ fn scheduler(mut gpu: Inkling2GpuEngine, rx: Receiver<Job>, spec_k: usize) {
         let _ = drain_cancelled_pending(&mut pending, &mut slots, chunk_len);
         let _ = drain_cancelled_active(&mut active, &mut slots);
 
-        // Issue #326: Execute at most ONE prefill chunk (`PREFILL_CHUNK_TOKENS`) then YIELD
-        // to active Decode/Verify slots so streaming clients never suffer multi-second ITL freezes!
+        // Issue #326 + #1352 (`#1338` `eff_rem` selection): select next prefill chunk by Lean-verified
+        // admission `eff_rem` so short prompts preempt 16K/64K prefills without cyclic starvation,
+        // then YIELD to active Decode/Verify slots so streaming clients never suffer ITL freezes.
         if !pending.is_empty() {
-            let mut p = pending.remove(0);
+            let metas: Vec<PendingPrefillMeta> = pending
+                .iter()
+                .map(|p| PendingPrefillMeta {
+                    orig_len: p.prompt.len(),
+                    cursor: p.cursor,
+                    eff_rem: eff_rem_at_admission(p.prompt.len(), p.initial_cursor),
+                    has_yielded: p.completed_chunks > 0,
+                    wait_rounds: 0,
+                })
+                .collect();
+            let pick = select_next_pending_prefill(&metas, SHORT_FOLD_MAX_LONG_WAIT_ROUNDS)
+                .map(|(idx, _)| idx)
+                .unwrap_or(0);
+            let mut p = pending.remove(pick);
             if p.cancel.load(Ordering::Relaxed) {
                 if p.completed_chunks > 0 {
                     slots.release_cancelled_prefix_checkpoint(
@@ -704,16 +721,12 @@ impl ServingBackend for InklingBatchServingBackend {
             .reasoning_effort
             .as_deref()
             .unwrap_or(&self.default_effort);
-        let prompt_ids = if req.messages.is_empty() {
-            self.tok.format_inkling2_chat(&req.prompt, effort)
-        } else {
-            let turns: Vec<(&str, &str)> = req
-                .messages
-                .iter()
-                .map(|(r, c)| (r.as_str(), c.as_str()))
-                .collect();
-            self.tok.encode_inkling2_chat_turns(&turns, effort)
-        };
+        let ink_turns_owned = crate::request_chat_turns_rendered_for_inkling(req);
+        let ink_turns: Vec<(&str, &str)> = ink_turns_owned
+            .iter()
+            .map(|(r, c)| (r.as_str(), c.as_str()))
+            .collect();
+        let prompt_ids = self.tok.encode_inkling2_chat_turns(&ink_turns, effort);
         let max_new = req.max_tokens.clamp(1, 8192);
         if prompt_ids.len() + max_new > self.max_ctx {
             return Err(
@@ -778,16 +791,12 @@ impl ServingBackend for InklingBatchServingBackend {
         let prompt_ids = match prepared_prompt_ids {
             Some(ids) => ids,
             None => {
-                if req.messages.is_empty() {
-                    self.tok.format_inkling2_chat(&req.prompt, effort)
-                } else {
-                    let turns: Vec<(&str, &str)> = req
-                        .messages
-                        .iter()
-                        .map(|(r, c)| (r.as_str(), c.as_str()))
-                        .collect();
-                    self.tok.encode_inkling2_chat_turns(&turns, effort)
-                }
+                let ink_turns_owned = crate::request_chat_turns_rendered_for_inkling(req);
+                let ink_turns: Vec<(&str, &str)> = ink_turns_owned
+                    .iter()
+                    .map(|(r, c)| (r.as_str(), c.as_str()))
+                    .collect();
+                self.tok.encode_inkling2_chat_turns(&ink_turns, effort)
             }
         };
         let prompt_len = prompt_ids.len();
@@ -1002,6 +1011,7 @@ mod tests {
             PendingPrefill {
                 seq: acq_a.slot_id,
                 prompt: prompt_a,
+                initial_cursor: 0,
                 cursor: 0,
                 completed_chunks: 0,
                 max_new: 16,
@@ -1013,6 +1023,7 @@ mod tests {
             PendingPrefill {
                 seq: acq_b.slot_id,
                 prompt: prompt_b,
+                initial_cursor: 0,
                 cursor: 256,
                 completed_chunks: 1,
                 max_new: 16,
