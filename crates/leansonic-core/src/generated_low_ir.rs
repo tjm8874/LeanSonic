@@ -6969,6 +6969,30 @@ pub const fn ink2_split_i8_prefetch_u2_1347_ir(enabled: bool, is_int8: bool, has
     ((enabled && is_int8) && has_kernel)
 }
 
+/// Issue #1351: Returns 1 when Qwen4 DFlash-2 Split-KV empty-split pruning is enabled, else 0.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_df2_prune_empty_splits_1351_ir(enabled: bool) -> u64 {
+    (if enabled { 1u64 } else { 0u64 })
+}
+
+/// Issue #1351: Enables Qwen4 Resident-First MoE wave split when enabled, misses trigger PCIe DMA, hits > 0, and MXFP4/NVFP4 unified mode is active.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_moe_resident_first_1351_ir(enabled: bool, has_dma: bool, hits: u64, mxf4_mode: bool) -> bool {
+    (((enabled && has_dma) && ((0u64) < (hits))) && mxf4_mode)
+}
+
+/// Issue #1351: Enables Qwen3.8 B=1 Resident-First wave split when enabled and both VRAM-resident and PCIe-cold GPU experts are active.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_decode_resident_first_1351_ir(enabled: bool, n_vram_gpu: u64, n_pcie_gpu: u64) -> bool {
+    ((enabled && ((0u64) < (n_vram_gpu))) && ((0u64) < (n_pcie_gpu)))
+}
+
 /// SSOT #1303: true when GPU total VRAM is in (0, 20 GiB], activating the 16 GB NemoChonk recipe.
 #[inline]
 #[rustfmt::skip]

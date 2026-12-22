@@ -8,8 +8,8 @@
 
 use super::*;
 use crate::qwen38_cpu_moe::{
-    run_cpu_experts_parallel_0ulp, CpuDecodeExpertJob, CpuExpertJob, CpuIsaTier, CpuMoePool,
-    CpuPrefetchExpert, MAX_POOL_WARM, Z24_RECORD_BYTES,
+    CpuDecodeExpertJob, CpuExpertJob, CpuIsaTier, CpuMoePool, CpuPrefetchExpert, MAX_POOL_WARM,
+    Z24_RECORD_BYTES,
 };
 
 const EXPERT_TOTAL_BYTES: usize = crate::generated_spec::Q38_EXPERT_TOTAL_BYTES_SSOT; // 2,918,400 B
@@ -23,7 +23,7 @@ pub(super) struct HybridSpilledWorkspace {
     cap_rows: usize,
     isa_tier: CpuIsaTier,
     cpu_share: f64,
-    num_workers: usize,
+    pool: CpuMoePool,
     h_eoff: PinnedHostBuf,
     h_epairs: PinnedHostBuf,
     h_wts11: PinnedHostBuf,
@@ -121,7 +121,7 @@ impl HybridSpilledWorkspace {
             cap_rows,
             isa_tier,
             cpu_share,
-            num_workers,
+            pool: CpuMoePool::new(num_workers),
             h_eoff: PinnedHostBuf::alloc_uninit(ctx, (Q38_EXP + 1) * 4)?,
             h_epairs: PinnedHostBuf::alloc_uninit(ctx, cap_rows * Q38_TOP_K * 4)?,
             h_wts11: PinnedHostBuf::alloc_uninit(ctx, cap_rows * (Q38_TOP_K + 1) * 4)?,
@@ -418,7 +418,6 @@ impl Qwen38GpuEngine {
 
         // Step D: TRUE 3-WAY PARALLEL OVERLAP — Host CPU AVX workers || Async 2-Stage PCIe DMA || GPU IMMA!
         let isa_tier = ws.isa_tier;
-        let num_workers = ws.num_workers;
         let cpu_out_hptr = ws.h_cpu_out.host_ptr as usize;
         let cpu_slot10_hptr = ws.h_cpu_slot10.host_ptr as usize;
         let dma_ready = ws.dma_ready;
@@ -440,9 +439,14 @@ impl Qwen38GpuEngine {
         let mut dma_err: Result<(), String> = Ok(());
         let cpu_up_b = up_bases;
         let cpu_dn_b = dn_bases;
+        let pool_ref = &mut ws.pool;
+        let h_dma_ptrs = &ws.h_dma_ptrs;
+        let h_dma_tiles = &ws.h_dma_tiles;
+        let d_dma_ptrs = &ws.d_dma_ptrs;
+        let d_dma_tiles = &ws.d_dma_tiles;
         std::thread::scope(|scope| {
             let cpu_handle = scope.spawn(|| {
-                run_cpu_experts_parallel_0ulp(
+                pool_ref.run_prefill_experts_0ulp(
                     isa_tier,
                     &cpu_jobs,
                     cpu_up_b,
@@ -454,7 +458,6 @@ impl Qwen38GpuEngine {
                     wts11_h,
                     cpu_out_hptr,
                     cpu_slot10_hptr,
-                    num_workers,
                 );
             });
 
@@ -464,7 +467,7 @@ impl Qwen38GpuEngine {
                 let stage_base = dma_stage_base[slot];
                 let ptr_host = unsafe {
                     core::slice::from_raw_parts_mut(
-                        ws.h_dma_ptrs[slot].host_ptr.cast::<u64>(),
+                        h_dma_ptrs[slot].host_ptr.cast::<u64>(),
                         3 * Q38_EXP,
                     )
                 };
@@ -541,13 +544,13 @@ impl Qwen38GpuEngine {
                 unsafe {
                     core::ptr::copy_nonoverlapping(
                         batch_tiles.as_ptr().cast::<u8>(),
-                        ws.h_dma_tiles[slot].host_ptr,
+                        h_dma_tiles[slot].host_ptr,
                         bt_bytes,
                     );
                     if let Err(e) = check_cu(
                         (api.cuMemcpyHtoDAsync_v2)(
-                            ws.d_dma_ptrs[slot].ptr,
-                            ws.h_dma_ptrs[slot].host_ptr.cast(),
+                            d_dma_ptrs[slot].ptr,
+                            h_dma_ptrs[slot].host_ptr.cast(),
                             3 * Q38_EXP * 8,
                             copy_stream,
                         ),
@@ -556,8 +559,8 @@ impl Qwen38GpuEngine {
                     .and_then(|_| {
                         check_cu(
                             (api.cuMemcpyHtoDAsync_v2)(
-                                ws.d_dma_tiles[slot].ptr,
-                                ws.h_dma_tiles[slot].host_ptr.cast(),
+                                d_dma_tiles[slot].ptr,
+                                h_dma_tiles[slot].host_ptr.cast(),
                                 bt_bytes,
                                 copy_stream,
                             ),
@@ -581,10 +584,10 @@ impl Qwen38GpuEngine {
                     }
                 }
 
-                let mut d_g = ws.d_dma_ptrs[slot].ptr;
+                let mut d_g = d_dma_ptrs[slot].ptr;
                 let mut d_u = d_g + (Q38_EXP * 8) as u64;
                 let mut d_d = d_g + (2 * Q38_EXP * 8) as u64;
-                let mut d_t = ws.d_dma_tiles[slot].ptr;
+                let mut d_t = d_dma_tiles[slot].ptr;
                 let mut p_up = kargs![
                     d_g, zero_u64, zero_u64, d_u, zero_u64, zero_u64, up_b, d_x_i8, d_x_sc,
                     d_x_sum, d_t, ep_dev, d_act_i8, d_act_sc, d_act_sum
@@ -924,7 +927,7 @@ impl HybridDecodeB1Workspace {
             d_x_i8: DeviceBuf::alloc_uninit(ctx, Q38_D)?,
             d_x_sc: DeviceBuf::alloc_uninit(ctx, (Q38_D / 32) * 4)?,
             d_x_sum: DeviceBuf::alloc_uninit(ctx, (Q38_D / 32) * 4)?,
-            d_sel_ids10_gpu: DeviceBuf::alloc_uninit(ctx, Q38_TOP_K * 4)?,
+            d_sel_ids10_gpu: DeviceBuf::alloc_uninit(ctx, 2 * Q38_TOP_K * 4)?,
             d_act10_f32: DeviceBuf::alloc_uninit(ctx, Q38_TOP_K * Q38_MOE_FF * 4)?,
             d_act10_i8: DeviceBuf::alloc_uninit(ctx, Q38_TOP_K * Q38_MOE_FF)?,
             d_act10_sc: DeviceBuf::alloc_uninit(ctx, Q38_TOP_K * (Q38_MOE_FF / 32) * 4)?,
@@ -933,7 +936,7 @@ impl HybridDecodeB1Workspace {
             d_sh_gu_out: DeviceBuf::alloc_uninit(ctx, (2 * Q38_MOE_FF + 1) * 4)?,
             d_sh_act_f32: DeviceBuf::alloc_uninit(ctx, Q38_MOE_FF * 4)?,
             h_sel_ids10: PinnedHostBuf::alloc_uninit(ctx, Q38_TOP_K * 4)?,
-            h_sel_ids10_gpu: PinnedHostBuf::alloc_uninit(ctx, Q38_TOP_K * 4)?,
+            h_sel_ids10_gpu: PinnedHostBuf::alloc_uninit(ctx, 2 * Q38_TOP_K * 4)?,
             h_sel_wts11: PinnedHostBuf::alloc_uninit(ctx, (Q38_TOP_K + 1) * 4)?,
             h_x_i8: PinnedHostBuf::alloc_uninit(ctx, Q38_D)?,
             h_x_sc: PinnedHostBuf::alloc_uninit(ctx, (Q38_D / 32) * 4)?,
@@ -1033,18 +1036,21 @@ impl Qwen38GpuEngine {
         let sel_wts: &[f32] =
             unsafe { core::slice::from_raw_parts(ws.h_sel_wts11.host_ptr.cast(), Q38_TOP_K + 1) };
         let sel_ids_gpu_h: &mut [i32] = unsafe {
-            core::slice::from_raw_parts_mut(ws.h_sel_ids10_gpu.host_ptr.cast(), Q38_TOP_K)
+            core::slice::from_raw_parts_mut(ws.h_sel_ids10_gpu.host_ptr.cast(), 2 * Q38_TOP_K)
         };
 
         let mut cold_slots: [(usize, usize); Q38_TOP_K] = [(0, 0); Q38_TOP_K];
         let mut n_cold = 0usize;
-        let mut n_gpu = 0usize;
+        let mut n_vram_gpu = 0usize;
         for k in 0..Q38_TOP_K {
             let ex = sel_ids[k] as usize;
             if cold_host_ptrs[ex].0 == 0 {
                 sel_ids_gpu_h[k] = ex as i32;
-                n_gpu += 1;
+                sel_ids_gpu_h[Q38_TOP_K + k] = -1;
+                n_vram_gpu += 1;
             } else {
+                sel_ids_gpu_h[k] = -1;
+                sel_ids_gpu_h[Q38_TOP_K + k] = -1;
                 cold_slots[n_cold] = (k, ex);
                 n_cold += 1;
             }
@@ -1063,10 +1069,10 @@ impl Qwen38GpuEngine {
             w_rt: 0.0,
         }; Q38_TOP_K];
         let mut cpu_ex_ids: [usize; Q38_TOP_K] = [0; Q38_TOP_K];
+        let mut n_pcie_gpu = 0usize;
         for i in 0..n_cold {
             let (k, ex) = cold_slots[i];
             if i < n_cpu {
-                sel_ids_gpu_h[k] = -1;
                 cpu_ex_ids[i] = ex;
                 let (gp, up, dp) = cold_host_ptrs[ex];
                 cpu_jobs[i] = CpuDecodeExpertJob {
@@ -1077,20 +1083,39 @@ impl Qwen38GpuEngine {
                     w_rt: sel_wts[k],
                 };
             } else {
-                sel_ids_gpu_h[k] = ex as i32;
-                n_gpu += 1;
+                sel_ids_gpu_h[Q38_TOP_K + k] = ex as i32;
+                n_pcie_gpu += 1;
+            }
+        }
+        let n_gpu = n_vram_gpu + n_pcie_gpu;
+        let split_resident_first = crate::generated_low_ir::q38_decode_resident_first_1351_ir(
+            self.hot_env.moe_resident_first,
+            n_vram_gpu as u64,
+            n_pcie_gpu as u64,
+        );
+        if !split_resident_first {
+            // Merge PCIe-cold GPU slots into wave 0 `[0..10]` for single-wave launch.
+            for k in 0..Q38_TOP_K {
+                if sel_ids_gpu_h[Q38_TOP_K + k] >= 0 {
+                    sel_ids_gpu_h[k] = sel_ids_gpu_h[Q38_TOP_K + k];
+                }
             }
         }
 
         // Step 3: Enqueue GPU work (Shared Expert + GPU-assigned routed slots) asynchronously!
-        let mut d_sids_gpu = ws.d_sel_ids10_gpu.ptr;
+        let d_sids_gpu = ws.d_sel_ids10_gpu.ptr;
         if n_gpu > 0 {
+            let copy_bytes = if split_resident_first {
+                2 * Q38_TOP_K * 4
+            } else {
+                Q38_TOP_K * 4
+            };
             unsafe {
                 check_cu(
                     (self.ctx.api.cuMemcpyHtoDAsync_v2)(
                         d_sids_gpu,
                         ws.h_sel_ids10_gpu.host_ptr.cast(),
-                        Q38_TOP_K * 4,
+                        copy_bytes,
                         stream,
                     ),
                     "HtoD(sel_ids10_gpu)",
@@ -1149,59 +1174,73 @@ impl Qwen38GpuEngine {
             let mut d_act10_sc = ws.d_act10_sc.ptr;
             let mut d_act10_sum = ws.d_act10_sum.ptr;
 
-            let mut p_up = kargs![
-                gw_p,
-                glo_p,
-                ghi_p,
-                uw_p,
-                ulo_p,
-                uhi_p,
-                up_b,
-                d_x_i8,
-                d_x_sc,
-                d_x_sum,
-                d_sids_gpu,
-                d_act10_f32
-            ];
-            self.launch_kern(
-                stream,
-                gk.moe_decode_i8g32_up,
-                (80, Q38_TOP_K as u32),
-                256,
-                &mut p_up,
-                "q38_moe_decode_i8g32_z24_up",
-            )?;
+            // Issue #1351 (#1319 rollout): When both VRAM-resident and PCIe-cold GPU experts exist,
+            // launch Wave 1 (VRAM-resident hits) before Wave 2 (PCIe-cold GPU experts) so VRAM hits
+            // never stall behind PCIe reads (`0-ULP` identical per-slot `d_dpart10[k]` writes).
+            let wave_ptrs: [u64; 2] = [d_sids_gpu, d_sids_gpu + (Q38_TOP_K * 4) as u64];
+            let n_waves = if split_resident_first { 2 } else { 1 };
+            for &wave_sids in &wave_ptrs[..n_waves] {
+                let mut d_sids_wave = wave_sids;
+                let mut p_up = kargs![
+                    gw_p,
+                    glo_p,
+                    ghi_p,
+                    uw_p,
+                    ulo_p,
+                    uhi_p,
+                    up_b,
+                    d_x_i8,
+                    d_x_sc,
+                    d_x_sum,
+                    d_sids_wave,
+                    d_act10_f32
+                ];
+                self.launch_kern(
+                    stream,
+                    gk.moe_decode_i8g32_up,
+                    (80, Q38_TOP_K as u32),
+                    256,
+                    &mut p_up,
+                    "q38_moe_decode_i8g32_z24_up",
+                )?;
 
-            let mut p_qa = kargs![d_act10_f32, d_sids_gpu, d_act10_i8, d_act10_sc, d_act10_sum];
-            self.launch_kern(
-                stream,
-                gk.quantize_act10_g32_i8,
-                (Q38_TOP_K as u32, 1),
-                256,
-                &mut p_qa,
-                "q38_quantize_act10_g32_i8",
-            )?;
+                let mut p_qa = kargs![
+                    d_act10_f32,
+                    d_sids_wave,
+                    d_act10_i8,
+                    d_act10_sc,
+                    d_act10_sum
+                ];
+                self.launch_kern(
+                    stream,
+                    gk.quantize_act10_g32_i8,
+                    (Q38_TOP_K as u32, 1),
+                    256,
+                    &mut p_qa,
+                    "q38_quantize_act10_g32_i8",
+                )?;
 
-            let mut p_dn = kargs![
-                dw_p,
-                dlo_p,
-                dhi_p,
-                dn_b,
-                d_act10_i8,
-                d_act10_sc,
-                d_act10_sum,
-                d_sids_gpu,
-                swts_p,
-                d_dpart10
-            ];
-            self.launch_kern(
-                stream,
-                gk.moe_decode_i8g32_down,
-                (320, Q38_TOP_K as u32),
-                256,
-                &mut p_dn,
-                "q38_moe_decode_i8g32_z24_down",
-            )?;
+                let mut p_dn = kargs![
+                    dw_p,
+                    dlo_p,
+                    dhi_p,
+                    dn_b,
+                    d_act10_i8,
+                    d_act10_sc,
+                    d_act10_sum,
+                    d_sids_wave,
+                    swts_p,
+                    d_dpart10
+                ];
+                self.launch_kern(
+                    stream,
+                    gk.moe_decode_i8g32_down,
+                    (320, Q38_TOP_K as u32),
+                    256,
+                    &mut p_dn,
+                    "q38_moe_decode_i8g32_z24_down",
+                )?;
+            }
         }
 
         // Step 4: Execute CPU-assigned cold experts in parallel on DDR5 (OVERLAPPED with Step 3 GPU!)

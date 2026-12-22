@@ -2136,6 +2136,7 @@ pub(crate) struct Q38HotEnvCache {
     pub prefill_chunk_raw: Option<String>,
     pub prefill_early_stop: bool,
     pub qsa_prefetch_u4: bool,
+    pub moe_resident_first: bool,
 }
 
 impl Q38HotEnvCache {
@@ -2183,6 +2184,10 @@ impl Q38HotEnvCache {
                 .as_deref()
                 != Some("0"),
             qsa_prefetch_u4: std::env::var("LEANSONIC_Q38_QSA_PREFETCH_U4")
+                .ok()
+                .as_deref()
+                != Some("0"),
+            moe_resident_first: std::env::var("LEANSONIC_Q38_MOE_RESIDENT_FIRST")
                 .ok()
                 .as_deref()
                 != Some("0"),
@@ -2826,6 +2831,183 @@ mod cgroup_tests {
         let (ma, mb) = (median_f64(&mut ta), median_f64(&mut tb));
         println!(
             "[1347-ABBA] Qwen3.8 ctx={ctx_len} decode : A={ma:7.2} -> B={mb:7.2} tok/s ({:+.2}%, wins={wins}/{rounds}) 0-ULP=EXACT",
+            (mb - ma) / ma * 100.0
+        );
+    }
+
+    /// Issue `#1351`: Verify Lean 4 LowRustIR guards for Qwen4 DFlash-2 empty-split pruning,
+    /// Qwen4 Resident-First MoE, Qwen3.8 Resident-First MoE, and `0-ULP` parity of the
+    /// persistent `CpuMoePool::run_prefill_experts_0ulp` vs `run_cpu_experts_parallel_0ulp`.
+    #[test]
+    fn red_green_1351_resident_first_and_df2_prune_ssot() {
+        use crate::generated_low_ir::{
+            q38_decode_resident_first_1351_ir, q4_df2_prune_empty_splits_1351_ir,
+            q4_moe_resident_first_1351_ir,
+        };
+        assert_eq!(q4_df2_prune_empty_splits_1351_ir(false), 0);
+        assert_eq!(q4_df2_prune_empty_splits_1351_ir(true), 1);
+
+        assert!(q4_moe_resident_first_1351_ir(true, true, 1, true));
+        assert!(!q4_moe_resident_first_1351_ir(false, true, 4, true));
+        assert!(!q4_moe_resident_first_1351_ir(true, false, 4, true));
+        assert!(!q4_moe_resident_first_1351_ir(true, true, 0, true));
+        assert!(!q4_moe_resident_first_1351_ir(true, true, 4, false));
+
+        assert!(q38_decode_resident_first_1351_ir(true, 3, 2));
+        assert!(!q38_decode_resident_first_1351_ir(false, 3, 2));
+        assert!(!q38_decode_resident_first_1351_ir(true, 0, 2));
+        assert!(!q38_decode_resident_first_1351_ir(true, 3, 0));
+
+        // 0-ULP parity: CpuMoePool::run_prefill_experts_0ulp == run_cpu_experts_parallel_0ulp
+        use crate::qwen38_cpu_moe::{
+            quantize_row_g32_i8_f32, run_cpu_experts_parallel_0ulp, CpuExpertJob, CpuIsaTier,
+            CpuMoePool, Z24_RECORD_BYTES,
+        };
+        let mut rec = vec![0u8; Z24_RECORD_BYTES];
+        let mut rng = 0xCAFE_BABE_1351_0001_u64;
+        for b in &mut rec {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *b = (rng >> 56) as u8;
+        }
+        let b_count = 4usize;
+        let mut x_i8 = vec![0i8; b_count * Q38_D];
+        let mut x_sc = vec![0.0_f32; b_count * (Q38_D / 32)];
+        let mut x_sum = vec![0i32; b_count * (Q38_D / 32)];
+        for t in 0..b_count {
+            let mut x_f32 = vec![0.0_f32; Q38_D];
+            for (i, v) in x_f32.iter_mut().enumerate() {
+                *v = (((t * 97 + i * 17) % 251) as f32 - 125.0) * 0.01;
+            }
+            quantize_row_g32_i8_f32(
+                &x_f32,
+                &mut x_i8[t * Q38_D..(t + 1) * Q38_D],
+                &mut x_sc[t * (Q38_D / 32)..(t + 1) * (Q38_D / 32)],
+                &mut x_sum[t * (Q38_D / 32)..(t + 1) * (Q38_D / 32)],
+            );
+        }
+        let exp_pairs: Vec<i32> = (0..b_count as i32).map(|t| (t << 8) | 2).collect();
+        let sel_wts11 = vec![0.25_f32; b_count * 11];
+        let jobs = vec![
+            CpuExpertJob {
+                gate_ptr: rec.as_ptr(),
+                up_ptr: rec.as_ptr(),
+                down_ptr: rec.as_ptr(),
+                start: 0,
+                end: 2,
+                compact_off: 0,
+            },
+            CpuExpertJob {
+                gate_ptr: rec.as_ptr(),
+                up_ptr: rec.as_ptr(),
+                down_ptr: rec.as_ptr(),
+                start: 2,
+                end: 4,
+                compact_off: 2,
+            },
+        ];
+        let up_bases: u32 = 0x7676_7676;
+        let dn_bases: u32 = 0x0000_7676;
+        let tier = CpuIsaTier::detect();
+        let mut out_ref = vec![0u16; b_count * Q38_D];
+        let mut slot_ref = vec![0i32; b_count];
+        run_cpu_experts_parallel_0ulp(
+            tier,
+            &jobs,
+            up_bases,
+            dn_bases,
+            &exp_pairs,
+            &x_i8,
+            &x_sc,
+            &x_sum,
+            &sel_wts11,
+            out_ref.as_mut_ptr() as usize,
+            slot_ref.as_mut_ptr() as usize,
+            2,
+        );
+        let mut out_pool = vec![0u16; b_count * Q38_D];
+        let mut slot_pool = vec![0i32; b_count];
+        let mut pool = CpuMoePool::new(2);
+        pool.run_prefill_experts_0ulp(
+            tier,
+            &jobs,
+            up_bases,
+            dn_bases,
+            &exp_pairs,
+            &x_i8,
+            &x_sc,
+            &x_sum,
+            &sel_wts11,
+            out_pool.as_mut_ptr() as usize,
+            slot_pool.as_mut_ptr() as usize,
+        );
+        assert_eq!(slot_ref, slot_pool, "CpuMoePool prefill slot10 mismatch");
+        assert_eq!(
+            out_ref, out_pool,
+            "CpuMoePool prefill 0-ULP output mismatch"
+        );
+    }
+
+    /// Physical Blackwell (`sm_120a`) `0-ULP` & `N=6` ABBA verification for `#1351` Part A2:
+    /// Qwen3.8 `CalibratedMixed` offload Resident-First MoE B=1 decode (`#1319` rollout)
+    /// and persistent lock-free prefill CPU MoE pool.
+    #[test]
+    #[ignore = "requires physical Blackwell GPU (32GB offload) and canonical Qwen3.8 weights"]
+    fn gpu_1351_qwen38_hybrid_resident_first_0ulp_abba() {
+        let rounds: usize = std::env::var("BENCH_1351_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let gen_steps: usize = std::env::var("BENCH_1351_GEN")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(48);
+        let median_f64 = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|a, b| a.total_cmp(b));
+            v[v.len() / 2]
+        };
+        let dir = std::env::var("Q38_MODEL_DIR")
+            .unwrap_or_else(|_| "/models/canonical/qwen38-flist-3.5bpw".to_string());
+        let mut eng = Qwen38GpuEngine::load_from_dir(std::path::Path::new(&dir), 4096)
+            .expect("load Qwen38GpuEngine");
+        let prompt: Vec<u32> = (0usize..512)
+            .map(|i| 100 + ((i.wrapping_mul(131) + 17) % 30_000) as u32)
+            .collect();
+        let run_arm = |eng: &mut Qwen38GpuEngine, rf: bool, n_toks: usize| -> (f64, Vec<u32>) {
+            eng.hot_env.moe_resident_first = rf;
+            eng.reset().unwrap();
+            let (first, _) = eng.prefill_tokens(&prompt).unwrap();
+            let mut out = vec![first];
+            let mut cur = first;
+            let t0 = std::time::Instant::now();
+            for _ in 0..n_toks {
+                cur = eng.forward_greedy_token(cur).unwrap();
+                out.push(cur);
+            }
+            let tps = (n_toks as f64) / t0.elapsed().as_secs_f64();
+            (tps, out)
+        };
+        let (_, seq_a) = run_arm(&mut eng, false, 16);
+        let (_, seq_b) = run_arm(&mut eng, true, 16);
+        assert_eq!(seq_a, seq_b, "Qwen3.8 #1351 Resident-First 0-ULP mismatch!");
+
+        let (mut ta, mut tb, mut wins) = (Vec::new(), Vec::new(), 0usize);
+        for _ in 0..rounds {
+            let (a1, s1) = run_arm(&mut eng, false, gen_steps);
+            let (b1, s2) = run_arm(&mut eng, true, gen_steps);
+            let (b2, s3) = run_arm(&mut eng, true, gen_steps);
+            let (a2, s4) = run_arm(&mut eng, false, gen_steps);
+            assert_eq!(s1, s2);
+            assert_eq!(s2, s3);
+            assert_eq!(s3, s4);
+            if (b1 + b2) > (a1 + a2) {
+                wins += 1;
+            }
+            ta.extend_from_slice(&[a1, a2]);
+            tb.extend_from_slice(&[b1, b2]);
+        }
+        let (ma, mb) = (median_f64(&mut ta), median_f64(&mut tb));
+        println!(
+            "[1351-Q38-RF-ABBA] Qwen3.8 mixed decode ({gen_steps} tok): A={ma:7.2} -> B={mb:7.2} tok/s ({:+.2}%, wins={wins}/{rounds}) 0-ULP=EXACT",
             (mb - ma) / ma * 100.0
         );
     }

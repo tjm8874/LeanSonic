@@ -1162,10 +1162,87 @@ unsafe fn prefetch_range_4k_doorbell(
     false
 }
 
+struct PrefillBatch {
+    tier: CpuIsaTier,
+    jobs_ptr: *const CpuExpertJob,
+    n_jobs: usize,
+    g_sc_b: u32,
+    g_bi_b: u32,
+    u_sc_b: u32,
+    u_bi_b: u32,
+    d_sc_b: u32,
+    d_bi_b: u32,
+    exp_pairs_ptr: *const i32,
+    exp_pairs_len: usize,
+    x_i8_ptr: *const i8,
+    x_i8_len: usize,
+    x_sc_ptr: *const f32,
+    x_sc_len: usize,
+    x_sum_ptr: *const i32,
+    x_sum_len: usize,
+    sel_wts11_ptr: *const f32,
+    sel_wts11_len: usize,
+    out_f16_ptr: usize,
+    compact_slot10_ptr: usize,
+}
+
+impl Default for PrefillBatch {
+    fn default() -> Self {
+        Self {
+            tier: CpuIsaTier::Scalar,
+            jobs_ptr: core::ptr::null(),
+            n_jobs: 0,
+            g_sc_b: 0,
+            g_bi_b: 0,
+            u_sc_b: 0,
+            u_bi_b: 0,
+            d_sc_b: 0,
+            d_bi_b: 0,
+            exp_pairs_ptr: core::ptr::null(),
+            exp_pairs_len: 0,
+            x_i8_ptr: core::ptr::null(),
+            x_i8_len: 0,
+            x_sc_ptr: core::ptr::null(),
+            x_sc_len: 0,
+            x_sum_ptr: core::ptr::null(),
+            x_sum_len: 0,
+            sel_wts11_ptr: core::ptr::null(),
+            sel_wts11_len: 0,
+            out_f16_ptr: 0,
+            compact_slot10_ptr: 0,
+        }
+    }
+}
+
+struct PrefillWorkerScratch {
+    gate_buf: Vec<f32>,
+    up_buf: Vec<f32>,
+    act_f32: Vec<f32>,
+    act_i8: Vec<i8>,
+    act_sc: Vec<f32>,
+    act_sum: Vec<i32>,
+    dn_buf: Vec<f32>,
+}
+
+impl PrefillWorkerScratch {
+    fn new() -> Self {
+        Self {
+            gate_buf: vec![0.0_f32; 8 * Q38_MOE_FF],
+            up_buf: vec![0.0_f32; 8 * Q38_MOE_FF],
+            act_f32: vec![0.0_f32; Q38_MOE_FF],
+            act_i8: vec![0i8; 8 * Q38_MOE_FF],
+            act_sc: vec![0.0_f32; 8 * Q38_GROUPS32_DN],
+            act_sum: vec![0i32; 8 * Q38_GROUPS32_DN],
+            dn_buf: vec![0.0_f32; 8 * Q38_D],
+        }
+    }
+}
+
 struct PoolShared {
     n_workers: usize,
     active_workers: Arc<AtomicUsize>,
     cur_active: AtomicUsize,
+    mode: AtomicUsize, // 0 = DecodeB1, 1 = Prefill (#1351)
     epoch: AtomicUsize,
     shutdown: AtomicBool,
     parked_count: AtomicUsize,
@@ -1175,11 +1252,13 @@ struct PoolShared {
     up_done: AtomicUsize,
     phase2_ready: AtomicBool,
     next_dn: AtomicUsize,
+    next_prefill_job: AtomicUsize,
     workers_finished: AtomicUsize,
     pf_epoch: AtomicUsize,
     pf_count: AtomicUsize,
     pf_ptrs: [[AtomicUsize; 3]; MAX_POOL_WARM],
     batch: UnsafeCell<DecodeB1Batch>,
+    prefill_batch: UnsafeCell<PrefillBatch>,
 }
 
 unsafe impl Sync for PoolShared {}
@@ -1231,6 +1310,158 @@ impl PoolShared {
                     }
                 }
                 blk += nw;
+            }
+        }
+    }
+
+    #[inline]
+    fn execute_prefill_worker(&self, scratch: &mut Option<PrefillWorkerScratch>) {
+        let sc = scratch.get_or_insert_with(PrefillWorkerScratch::new);
+        let b = unsafe { &*self.prefill_batch.get() };
+        let jobs = unsafe { std::slice::from_raw_parts(b.jobs_ptr, b.n_jobs) };
+        let exp_pairs = unsafe { std::slice::from_raw_parts(b.exp_pairs_ptr, b.exp_pairs_len) };
+        let x_i8_all = unsafe { std::slice::from_raw_parts(b.x_i8_ptr, b.x_i8_len) };
+        let x_sc_all = unsafe { std::slice::from_raw_parts(b.x_sc_ptr, b.x_sc_len) };
+        let x_sum_all = unsafe { std::slice::from_raw_parts(b.x_sum_ptr, b.x_sum_len) };
+        let sel_wts11 = unsafe { std::slice::from_raw_parts(b.sel_wts11_ptr, b.sel_wts11_len) };
+        let dpart_base = b.out_f16_ptr as *mut u16;
+        let slot_base = b.compact_slot10_ptr as *mut i32;
+
+        loop {
+            let idx = self.next_prefill_job.fetch_add(1, Ordering::Relaxed);
+            if idx >= jobs.len() {
+                break;
+            }
+            let job = jobs[idx];
+            let gate_rec = unsafe { std::slice::from_raw_parts(job.gate_ptr, Z24_RECORD_BYTES) };
+            let up_rec = unsafe { std::slice::from_raw_parts(job.up_ptr, Z24_RECORD_BYTES) };
+            let down_rec = unsafe { std::slice::from_raw_parts(job.down_ptr, Z24_RECORD_BYTES) };
+
+            let mut pos = job.start;
+            while pos < job.end {
+                let blk = (job.end - pos).min(8);
+                let mut x_i8_ptrs: [&[i8]; 8] = [&[]; 8];
+                let mut x_sc_ptrs: [&[f32]; 8] = [&[]; 8];
+                let mut x_sum_ptrs: [&[i32]; 8] = [&[]; 8];
+                let mut toks = [0usize; 8];
+                let mut ks = [0usize; 8];
+
+                for bi in 0..blk {
+                    let pair = exp_pairs[pos + bi];
+                    let tok = (pair >> 8) as usize;
+                    let k = (pair & 255) as usize;
+                    toks[bi] = tok;
+                    ks[bi] = k;
+                    x_i8_ptrs[bi] = &x_i8_all[tok * Q38_D..(tok + 1) * Q38_D];
+                    x_sc_ptrs[bi] = &x_sc_all[tok * Q38_GROUPS32_UP..(tok + 1) * Q38_GROUPS32_UP];
+                    x_sum_ptrs[bi] = &x_sum_all[tok * Q38_GROUPS32_UP..(tok + 1) * Q38_GROUPS32_UP];
+                }
+
+                {
+                    let mut g_slices: Vec<&mut [f32]> = sc.gate_buf[..blk * Q38_MOE_FF]
+                        .as_chunks_mut::<Q38_MOE_FF>()
+                        .0
+                        .iter_mut()
+                        .map(|c| c.as_mut_slice())
+                        .collect();
+                    z24_proj_rows_0ulp(
+                        b.tier,
+                        gate_rec,
+                        b.g_sc_b,
+                        b.g_bi_b,
+                        Q38_MOE_FF,
+                        Q38_GROUPS32_UP,
+                        &x_i8_ptrs[..blk],
+                        &x_sc_ptrs[..blk],
+                        &x_sum_ptrs[..blk],
+                        &mut g_slices,
+                    );
+                }
+                {
+                    let mut u_slices: Vec<&mut [f32]> = sc.up_buf[..blk * Q38_MOE_FF]
+                        .as_chunks_mut::<Q38_MOE_FF>()
+                        .0
+                        .iter_mut()
+                        .map(|c| c.as_mut_slice())
+                        .collect();
+                    z24_proj_rows_0ulp(
+                        b.tier,
+                        up_rec,
+                        b.u_sc_b,
+                        b.u_bi_b,
+                        Q38_MOE_FF,
+                        Q38_GROUPS32_UP,
+                        &x_i8_ptrs[..blk],
+                        &x_sc_ptrs[..blk],
+                        &x_sum_ptrs[..blk],
+                        &mut u_slices,
+                    );
+                }
+
+                for bi in 0..blk {
+                    let goff = bi * Q38_MOE_FF;
+                    for c in 0..Q38_MOE_FF {
+                        sc.act_f32[c] = silu_0ulp(sc.gate_buf[goff + c]) * sc.up_buf[goff + c];
+                    }
+                    quantize_row_g32_i8_f32(
+                        &sc.act_f32,
+                        &mut sc.act_i8[bi * Q38_MOE_FF..(bi + 1) * Q38_MOE_FF],
+                        &mut sc.act_sc[bi * Q38_GROUPS32_DN..(bi + 1) * Q38_GROUPS32_DN],
+                        &mut sc.act_sum[bi * Q38_GROUPS32_DN..(bi + 1) * Q38_GROUPS32_DN],
+                    );
+                }
+
+                let mut a_i8_ptrs: [&[i8]; 8] = [&[]; 8];
+                let mut a_sc_ptrs: [&[f32]; 8] = [&[]; 8];
+                let mut a_sum_ptrs: [&[i32]; 8] = [&[]; 8];
+                for bi in 0..blk {
+                    a_i8_ptrs[bi] = &sc.act_i8[bi * Q38_MOE_FF..(bi + 1) * Q38_MOE_FF];
+                    a_sc_ptrs[bi] = &sc.act_sc[bi * Q38_GROUPS32_DN..(bi + 1) * Q38_GROUPS32_DN];
+                    a_sum_ptrs[bi] = &sc.act_sum[bi * Q38_GROUPS32_DN..(bi + 1) * Q38_GROUPS32_DN];
+                }
+
+                {
+                    let mut d_slices: Vec<&mut [f32]> = sc.dn_buf[..blk * Q38_D]
+                        .as_chunks_mut::<Q38_D>()
+                        .0
+                        .iter_mut()
+                        .map(|c| c.as_mut_slice())
+                        .collect();
+                    z24_proj_rows_0ulp(
+                        b.tier,
+                        down_rec,
+                        b.d_sc_b,
+                        b.d_bi_b,
+                        Q38_D,
+                        Q38_GROUPS32_DN,
+                        &a_i8_ptrs[..blk],
+                        &a_sc_ptrs[..blk],
+                        &a_sum_ptrs[..blk],
+                        &mut d_slices,
+                    );
+                }
+
+                for bi in 0..blk {
+                    let w_rt = sel_wts11[toks[bi] * 11 + ks[bi]];
+                    let slot10 = toks[bi] * Q38_TOP_K + ks[bi];
+                    let dst_row = if b.compact_slot10_ptr != 0 {
+                        let ci = job.compact_off + (pos - job.start) + bi;
+                        unsafe {
+                            *slot_base.add(ci) = slot10 as i32;
+                        }
+                        ci
+                    } else {
+                        slot10
+                    };
+                    let dst = unsafe { dpart_base.add(dst_row * Q38_D) };
+                    let src = &sc.dn_buf[bi * Q38_D..(bi + 1) * Q38_D];
+                    for (c, &val) in src.iter().enumerate().take(Q38_D) {
+                        unsafe {
+                            *dst.add(c) = f32_to_f16_0ulp(val * w_rt);
+                        }
+                    }
+                }
+                pos += blk;
             }
         }
     }
@@ -1382,6 +1613,7 @@ impl CpuMoePool {
             n_workers,
             active_workers,
             cur_active: AtomicUsize::new(n_workers),
+            mode: AtomicUsize::new(0),
             epoch: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
             parked_count: AtomicUsize::new(0),
@@ -1391,6 +1623,7 @@ impl CpuMoePool {
             up_done: AtomicUsize::new(0),
             phase2_ready: AtomicBool::new(false),
             next_dn: AtomicUsize::new(0),
+            next_prefill_job: AtomicUsize::new(0),
             workers_finished: AtomicUsize::new(0),
             pf_epoch: AtomicUsize::new(0),
             pf_count: AtomicUsize::new(0),
@@ -1402,6 +1635,7 @@ impl CpuMoePool {
                 ]
             }),
             batch: UnsafeCell::new(DecodeB1Batch::default()),
+            prefill_batch: UnsafeCell::new(PrefillBatch::default()),
         });
         let mut handles = Vec::with_capacity(n_bg);
         for bg_idx in 0..n_bg {
@@ -1410,6 +1644,7 @@ impl CpuMoePool {
             handles.push(std::thread::spawn(move || {
                 let mut seen_epoch = 0usize;
                 let mut seen_pf_epoch = 0usize;
+                let mut prefill_scratch: Option<PrefillWorkerScratch> = None;
                 loop {
                     let mut woke = false;
                     for _ in 0..16_384 {
@@ -1446,7 +1681,11 @@ impl CpuMoePool {
                     }
                     seen_epoch = s.epoch.load(Ordering::Acquire);
                     if worker_id < s.cur_active.load(Ordering::Acquire) {
-                        s.execute_worker();
+                        if s.mode.load(Ordering::Acquire) == 1 {
+                            s.execute_prefill_worker(&mut prefill_scratch);
+                        } else {
+                            s.execute_worker();
+                        }
                     }
                     s.workers_finished.fetch_add(1, Ordering::Release);
                 }
@@ -1549,6 +1788,7 @@ impl CpuMoePool {
             .load(Ordering::Acquire)
             .clamp(1, self.shared.n_workers);
         self.shared.cur_active.store(aw, Ordering::Release);
+        self.shared.mode.store(0, Ordering::Release);
         self.shared.next_up.store(0, Ordering::Relaxed);
         self.shared.up_done.store(0, Ordering::Relaxed);
         self.shared.phase2_ready.store(false, Ordering::Relaxed);
@@ -1564,6 +1804,79 @@ impl CpuMoePool {
         }
 
         self.shared.execute_worker();
+
+        let n_bg = self.handles.len();
+        while self.shared.workers_finished.load(Ordering::Acquire) < n_bg {
+            std::hint::spin_loop();
+        }
+    }
+
+    /// Issue #1351: Execute cold prefill MoE experts on the persistent lock-free worker pool with
+    /// reusable per-worker scratch buffers (eliminates per-layer `std::thread::scope` + heap `vec!`
+    /// churn while preserving `0-ULP` bit-exactness with `run_cpu_experts_parallel_0ulp`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_prefill_experts_0ulp(
+        &mut self,
+        tier: CpuIsaTier,
+        jobs: &[CpuExpertJob],
+        up_bases: u32,
+        dn_bases: u32,
+        exp_pairs: &[i32],
+        x_i8_all: &[i8],
+        x_sc_all: &[f32],
+        x_sum_all: &[i32],
+        sel_wts11: &[f32],
+        out_f16_ptr: usize,
+        compact_slot10_ptr: usize,
+    ) {
+        if jobs.is_empty() {
+            return;
+        }
+        unsafe {
+            let b = &mut *self.shared.prefill_batch.get();
+            b.tier = tier;
+            b.jobs_ptr = jobs.as_ptr();
+            b.n_jobs = jobs.len();
+            b.g_sc_b = up_bases & 0xFF;
+            b.g_bi_b = (up_bases >> 8) & 0xFF;
+            b.u_sc_b = (up_bases >> 16) & 0xFF;
+            b.u_bi_b = (up_bases >> 24) & 0xFF;
+            b.d_sc_b = dn_bases & 0xFF;
+            b.d_bi_b = (dn_bases >> 8) & 0xFF;
+            b.exp_pairs_ptr = exp_pairs.as_ptr();
+            b.exp_pairs_len = exp_pairs.len();
+            b.x_i8_ptr = x_i8_all.as_ptr();
+            b.x_i8_len = x_i8_all.len();
+            b.x_sc_ptr = x_sc_all.as_ptr();
+            b.x_sc_len = x_sc_all.len();
+            b.x_sum_ptr = x_sum_all.as_ptr();
+            b.x_sum_len = x_sum_all.len();
+            b.sel_wts11_ptr = sel_wts11.as_ptr();
+            b.sel_wts11_len = sel_wts11.len();
+            b.out_f16_ptr = out_f16_ptr;
+            b.compact_slot10_ptr = compact_slot10_ptr;
+        }
+        let aw = self
+            .shared
+            .active_workers
+            .load(Ordering::Acquire)
+            .clamp(1, self.shared.n_workers)
+            .min(jobs.len());
+        self.shared.cur_active.store(aw, Ordering::Release);
+        self.shared.mode.store(1, Ordering::Release);
+        self.shared.next_prefill_job.store(0, Ordering::Relaxed);
+        self.shared.workers_finished.store(0, Ordering::Relaxed);
+
+        self.cur_epoch += 1;
+        self.shared.epoch.store(self.cur_epoch, Ordering::SeqCst);
+        if self.shared.parked_count.load(Ordering::SeqCst) > 0 {
+            let mut guard = self.shared.park_mu.lock().unwrap();
+            *guard = self.cur_epoch;
+            self.shared.park_cv.notify_all();
+        }
+
+        let mut main_scratch: Option<PrefillWorkerScratch> = None;
+        self.shared.execute_prefill_worker(&mut main_scratch);
 
         let n_bg = self.handles.len();
         while self.shared.workers_finished.load(Ordering::Acquire) < n_bg {

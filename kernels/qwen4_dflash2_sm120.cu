@@ -828,18 +828,28 @@ extern "C" __global__ void __launch_bounds__(512, 2) q4_df2_attn_gqa8x8_split(
     int32_t kv_bf16,
     float* __restrict__ split_out,      // [16, 8, 16, 130]: [split, t, h, (m, l, o[128])]
     const int32_t* __restrict__ step_meta, // optional [anchor, pos0, lo, hi]
-    int32_t is_causal) {
+    int32_t is_causal,
+    int32_t prune_empty) {
     pdl_wait();
     pdl_trigger();
     const int32_t lo = (step_meta != nullptr) ? step_meta[2] : lo_arg;
     const int32_t hi = (step_meta != nullptr) ? step_meta[3] : hi_arg;
     constexpr int kSplits = 16;
     constexpr int kTile = 8;
+    const int sp = blockIdx.y;          // 0..15
+    const int total = hi - lo;
+    const int chunk = (total + kSplits - 1) / kSplits;
+    const int p_lo = lo + sp * chunk;
+    const int p_hi = min(hi, p_lo + chunk);
+    // Issue #1351 (#1272 rollout): skip empty splits before Q loads and split_out writes (0-ULP).
+    if (prune_empty && p_lo >= p_hi) {
+        return;
+    }
+
     __shared__ float4 s_k[kTile][32];   // 4,096 B
     __shared__ float4 s_v[kTile][32];   // 4,096 B (`8 KiB` SMEM -> 2 CTAs/SM!)
 
     const int kvh = blockIdx.x;         // 0..1
-    const int sp = blockIdx.y;          // 0..15
     const int tg = blockIdx.z;          // 0..1
     const int tid = threadIdx.x;
     const int warp = tid >> 5;          // 0..15
@@ -857,11 +867,6 @@ extern "C" __global__ void __launch_bounds__(512, 2) q4_df2_attn_gqa8x8_split(
     float o0x = 0.0f, o0y = 0.0f, o0z = 0.0f, o0w = 0.0f;
     float m1 = -1e30f, l1 = 0.0f;
     float o1x = 0.0f, o1y = 0.0f, o1z = 0.0f, o1w = 0.0f;
-
-    const int total = hi - lo;
-    const int chunk = (total + kSplits - 1) / kSplits;
-    const int p_lo = lo + sp * chunk;
-    const int p_hi = min(hi, p_lo + chunk);
 
     for (int base = p_lo; base < p_hi; base += kTile) {
         const int n_cur = min(kTile, p_hi - base);
@@ -949,14 +954,25 @@ extern "C" __global__ void __launch_bounds__(512, 2) q4_df2_attn_gqa8x8_split(
     dst1[2 + lane * 4 + 3] = o1w;
 }
 
-// 8c. Stage 2 Merge of 16 KV splits -> Q8_64 (`Grid (16, 8)`, Block `128`).
+// 8c. Stage 2 Merge of active KV splits -> Q8_64 (`Grid (16, 8)`, Block `128`).
 extern "C" __global__ void __launch_bounds__(128, 6) q4_df2_attn_gqa8x8_merge(
     const float* __restrict__ split_out, // [16, 8, 16, 130]
     uint32_t* __restrict__ xq,           // [8, 512]
-    float* __restrict__ xs) {            // [8, 32]
+    float* __restrict__ xs,              // [8, 32]
+    int32_t lo_arg,
+    int32_t hi_arg,
+    const int32_t* __restrict__ step_meta, // optional [anchor, pos0, lo, hi]
+    int32_t prune_empty) {
     pdl_wait();
     pdl_trigger();
     constexpr int kSplits = 16;
+    const int32_t lo = (step_meta != nullptr) ? step_meta[2] : lo_arg;
+    const int32_t hi = (step_meta != nullptr) ? step_meta[3] : hi_arg;
+    const int total = hi - lo;
+    const int chunk = (total + kSplits - 1) / kSplits;
+    const int active_splits = prune_empty
+        ? ((total > 0 && chunk > 0) ? min(kSplits, (total + chunk - 1) / chunk) : 0)
+        : kSplits;
     __shared__ float smem_out[128];
     const int h = blockIdx.x;            // 0..15
     const int t = blockIdx.y;            // 0..7
@@ -965,14 +981,12 @@ extern "C" __global__ void __launch_bounds__(128, 6) q4_df2_attn_gqa8x8_merge(
     const int lane = tid & 31;
 
     float m_max = -1e30f;
-    #pragma unroll
-    for (int sp = 0; sp < kSplits; ++sp) {
+    for (int sp = 0; sp < active_splits; ++sp) {
         const float* src = split_out + ((static_cast<size_t>(sp) * 8 + t) * 16 + h) * 130;
         if (src[1] > 0.0f) m_max = fmaxf(m_max, src[0]);
     }
     float den = 0.0f, num = 0.0f;
-    #pragma unroll
-    for (int sp = 0; sp < kSplits; ++sp) {
+    for (int sp = 0; sp < active_splits; ++sp) {
         const float* src = split_out + ((static_cast<size_t>(sp) * 8 + t) * 16 + h) * 130;
         const float sl = src[1];
         if (sl > 0.0f) {

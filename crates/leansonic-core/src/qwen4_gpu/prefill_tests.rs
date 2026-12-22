@@ -809,3 +809,84 @@ fn gpu_1347_qwen4_qsa_prefetch_u4_0ulp_abba() {
         (mb - ma) / ma * 100.0
     );
 }
+
+/// Physical Blackwell (`sm_120a`) `0-ULP` & `N=6` ABBA verification for `#1351` Part A1:
+/// Qwen4 unified NVFP4 offload Resident-First MoE wave split (`#1319` rollout).
+/// Run with `LEANSONIC_MAX_RESIDENT_LAYERS=12` (or `LEANSONIC_VRAM_BUDGET_MIB=16384`) to exercise
+/// mixed VRAM-hit + PCIe-miss unified cache waves.
+#[test]
+#[ignore = "requires physical Blackwell GPU and canonical Qwen4 weights"]
+fn gpu_1351_qwen4_resident_first_moe_0ulp_abba() {
+    let rounds: usize = std::env::var("BENCH_1351_ROUNDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(6);
+    let gen_steps: usize = std::env::var("BENCH_1351_GEN")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(64);
+    let median_f64 = |v: &mut Vec<f64>| -> f64 {
+        v.sort_by(|a, b| a.total_cmp(b));
+        v[v.len() / 2]
+    };
+    let dir = std::env::var("Q4_MODEL_DIR")
+        .unwrap_or_else(|_| "/models/canonical/qwen4-35b-a3b-nvfp4".to_string());
+    let mut eng = Qwen4GpuEngine::load_from_dir(std::path::Path::new(&dir), 4096)
+        .expect("load Qwen4GpuEngine");
+    let prompt: Vec<u32> = (0usize..256)
+        .map(|i| 100 + ((i.wrapping_mul(131) + 17) % 30_000) as u32)
+        .collect();
+    let run_arm =
+        |eng: &mut Qwen4GpuEngine, rf: bool, n_toks: usize| -> (f64, Vec<u32>, Vec<u32>) {
+            eng.hot_env.moe_resident_first = rf;
+            eng.reset_slot(0).unwrap();
+            let first = eng.prefill_slot_chunk(0, &prompt, true).unwrap();
+            let mut out = vec![first];
+            let mut cur = first;
+            let mut logits_bits = Vec::new();
+            let t0 = std::time::Instant::now();
+            for s in 0..n_toks {
+                cur = eng.forward_token(cur, s == 0).unwrap();
+                if s == 0 {
+                    let lg = eng.read_logits().unwrap();
+                    logits_bits = lg.iter().map(|v| v.to_bits()).collect();
+                }
+                out.push(cur);
+            }
+            let tps = (n_toks as f64) / t0.elapsed().as_secs_f64();
+            (tps, out, logits_bits)
+        };
+    // Warmup + exact 0-ULP parity (FP32 logits + 16 greedy tokens)
+    let (_, seq_a, lg_a) = run_arm(&mut eng, false, 16);
+    let (_, seq_b, lg_b) = run_arm(&mut eng, true, 16);
+    assert_eq!(
+        lg_a, lg_b,
+        "Qwen4 #1351 Resident-First 0-ULP logits mismatch!"
+    );
+    assert_eq!(
+        seq_a, seq_b,
+        "Qwen4 #1351 Resident-First 0-ULP token mismatch!"
+    );
+
+    // N=6 interleaved ABBA
+    let (mut ta, mut tb, mut wins) = (Vec::new(), Vec::new(), 0usize);
+    for _ in 0..rounds {
+        let (a1, s1, _) = run_arm(&mut eng, false, gen_steps);
+        let (b1, s2, _) = run_arm(&mut eng, true, gen_steps);
+        let (b2, s3, _) = run_arm(&mut eng, true, gen_steps);
+        let (a2, s4, _) = run_arm(&mut eng, false, gen_steps);
+        assert_eq!(s1, s2, "Qwen4 #1351 ABBA 0-ULP mismatch");
+        assert_eq!(s2, s3, "Qwen4 #1351 ABBA 0-ULP mismatch");
+        assert_eq!(s3, s4, "Qwen4 #1351 ABBA 0-ULP mismatch");
+        if (b1 + b2) > (a1 + a2) {
+            wins += 1;
+        }
+        ta.extend_from_slice(&[a1, a2]);
+        tb.extend_from_slice(&[b1, b2]);
+    }
+    let (ma, mb) = (median_f64(&mut ta), median_f64(&mut tb));
+    println!(
+        "[1351-Q4-RF-ABBA] Qwen4 offload decode ({gen_steps} tok): A={ma:7.2} -> B={mb:7.2} tok/s ({:+.2}%, wins={wins}/{rounds}) 0-ULP=EXACT",
+        (mb - ma) / ma * 100.0
+    );
+}
