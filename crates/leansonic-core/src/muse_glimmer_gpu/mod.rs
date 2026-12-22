@@ -120,10 +120,24 @@ fn mg_unified_swiz_enabled() -> bool {
 
 #[inline]
 fn mg_fused_scale_argmax_enabled() -> bool {
-    std::env::var("LEANSONIC_MG_FUSED_SCALE_ARGMAX")
-        .ok()
-        .as_deref()
-        != Some("0")
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("LEANSONIC_MG_FUSED_SCALE_ARGMAX")
+            .ok()
+            .as_deref()
+            != Some("0")
+    })
+}
+
+#[inline]
+fn mg_df2_skip_prefill_taps_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("LEANSONIC_MG_DF2_SKIP_PREFILL_TAPS")
+            .ok()
+            .as_deref()
+            != Some("0")
+    })
 }
 
 #[inline]
@@ -6039,10 +6053,7 @@ impl MuseGlimmerGpuEngine {
         // Issue #1235 / v3.7.0: skip leading overwritten DFlash-2 tap commits for ANY slot!
         let skip_df2_end = if cur_pos == 0
             && self.df2.as_ref().is_some_and(|d| d.slot_ctx_len(slot) == 0)
-            && std::env::var("LEANSONIC_MG_DF2_SKIP_PREFILL_TAPS")
-                .ok()
-                .as_deref()
-                != Some("0")
+            && mg_df2_skip_prefill_taps_enabled()
         {
             MuseGlimmerDflash2Gpu::prefill_skip_end(tokens.len(), self.chunk_cap)
         } else {

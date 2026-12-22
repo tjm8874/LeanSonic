@@ -831,13 +831,17 @@ pub struct NemoChonkGpuEngine {
     pattern_extrap: bool,
     // Issue #1331: 4-step KV prefetch unrolling for Split-KV DSA MQA decode (default true, 0-ULP exact).
     mqa_prefetch_u4: bool,
+    // Issue #1350: load-time cached hot-path env toggles (0 getenv calls in prefill/decode loops).
+    use_wy_gdp: bool,
+    pattern_max_b_override: Option<usize>,
+    mtp_depth: usize,
+    mtp_adaptive_tau: f32,
     prompt_history: Vec<u32>,
     ssm_parity: usize,
     verify_graphs: [[[Option<CapturedGraphExec>; 2]; 2]; 3],
     // Phase 2 (`#1270`) + `#1303`: Offload Clock-LFU runtime, Live OS Elastic VRAM controller,
     // DualSlotReplaySSM verify checkpoint, and Native 3-Token MTP
     cache_slots_per_layer: usize,
-    is_16gb_tier: bool,
     elastic_vram: Option<NcElasticVramController>,
     offload_rt: Option<NcOffloadRuntime>,
     verify_ckpt: Option<NcGdpVerifyCkpt>,
@@ -1646,11 +1650,33 @@ impl NemoChonkGpuEngine {
             ),
             pattern_extrap: pattern_extrap_env_enabled(),
             mqa_prefetch_u4: true,
+            use_wy_gdp: std::env::var("LEANSONIC_NC_GDP_WY").ok().as_deref() != Some("0"),
+            pattern_max_b_override: std::env::var("LEANSONIC_NC_PATTERN_MAX_B")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok()),
+            mtp_depth: std::env::var("LEANSONIC_NC_MTP_DEPTH")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(NC_MTP_DEPTH)
+                .clamp(1, NC_MTP_DEPTH),
+            mtp_adaptive_tau: {
+                let is_offloaded = offload_rt.is_some();
+                let default_tau: f32 = if is_16gb_tier && is_offloaded {
+                    (NC_MTP_ADAPTIVE_TAU_16GB_MILLI_1313_SSOT as f32) / 1000.0
+                } else if is_offloaded {
+                    3.5
+                } else {
+                    0.0
+                };
+                std::env::var("LEANSONIC_NC_MTP_ADAPTIVE_TAU")
+                    .ok()
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .unwrap_or(default_tau)
+            },
             prompt_history: Vec::new(),
             ssm_parity: 0,
             verify_graphs: Default::default(),
             cache_slots_per_layer,
-            is_16gb_tier,
             elastic_vram: elastic_vram_cfg.map(NcElasticVramController::new),
             offload_rt,
             verify_ckpt: None,
@@ -1701,11 +1727,17 @@ impl NemoChonkGpuEngine {
         } else {
             NC_PATTERN_VERIFY_MAX_B_RESIDENT_SSOT
         };
-        std::env::var("LEANSONIC_NC_PATTERN_MAX_B")
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
+        self.pattern_max_b_override
             .map(|v| v.clamp(NC_MTP_MAX_B, hw_max))
             .unwrap_or(hw_max)
+    }
+
+    pub fn set_mtp_depth(&mut self, depth: usize) {
+        self.mtp_depth = depth.clamp(1, NC_MTP_DEPTH);
+    }
+
+    pub fn set_mtp_adaptive_tau(&mut self, tau: f32) {
+        self.mtp_adaptive_tau = tau;
     }
 
     #[inline]
@@ -6442,29 +6474,15 @@ impl NemoChonkGpuEngine {
                     let _ = self.run_mtp_single_step(h_ptr, h_is_bf16, cur, mtp_kv_pos, false)?;
                 }
             } else {
-                // Fallback: draft up to `mtp_depth` (`1..=3`, env `LEANSONIC_NC_MTP_DEPTH`) tokens via native MTP!
-                let max_depth = std::env::var("LEANSONIC_NC_MTP_DEPTH")
-                    .ok()
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(NC_MTP_DEPTH)
-                    .clamp(1, NC_MTP_DEPTH);
+                // Fallback: draft up to `mtp_depth` (`1..=3`, cached at load time; Issue #1350) via native MTP!
+                let max_depth = self.mtp_depth;
                 let draft_n = max_depth.min(rem.saturating_sub(1));
                 cands.reserve(1 + draft_n);
                 cands.push(cur);
                 let mut draft_h = h_ptr;
                 let mut draft_h_bf16 = h_is_bf16;
                 let mut draft_tok = cur;
-                let default_tau: f32 = if self.is_16gb_tier && self.is_offloaded() {
-                    (NC_MTP_ADAPTIVE_TAU_16GB_MILLI_1313_SSOT as f32) / 1000.0
-                } else if self.is_offloaded() {
-                    3.5
-                } else {
-                    0.0
-                };
-                let adaptive_tau: f32 = std::env::var("LEANSONIC_NC_MTP_ADAPTIVE_TAU")
-                    .ok()
-                    .and_then(|s| s.parse::<f32>().ok())
-                    .unwrap_or(default_tau);
+                let adaptive_tau = self.mtp_adaptive_tau;
                 for d in 0..draft_n {
                     let (next_draft, margin) = self
                         .run_mtp_single_step(
@@ -7033,8 +7051,8 @@ mod tests {
             .map(|i| 1000 + ((i * 131 + 17) % 12000) as u32)
             .collect();
         if mode == "sanitizer" {
-            std::env::set_var("LEANSONIC_NC_MTP_DEPTH", "3");
-            std::env::set_var("LEANSONIC_NC_MTP_ADAPTIVE_TAU", "0.0");
+            eng.set_mtp_depth(3);
+            eng.set_mtp_adaptive_tau(0.0);
             eng.set_verify_idx_share(true);
             let first = eng
                 .prefill_macro_chunked(&dummy_64k[..2100], true)
@@ -7647,8 +7665,8 @@ mod tests {
                 if mode == "abba_64k_b4" && !label.contains("B4") {
                     continue;
                 }
-                std::env::set_var("LEANSONIC_NC_MTP_DEPTH", depth);
-                std::env::set_var("LEANSONIC_NC_MTP_ADAPTIVE_TAU", tau);
+                eng.set_mtp_depth(depth.parse::<usize>().unwrap_or(NC_MTP_DEPTH));
+                eng.set_mtp_adaptive_tau(tau.parse::<f32>().unwrap_or(0.0));
                 let run_one =
                     |eng: &mut NemoChonkGpuEngine, share: bool| -> (Vec<u32>, f64, f64, u64) {
                         eng.set_verify_idx_share(share);

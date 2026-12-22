@@ -2106,6 +2106,73 @@ pub struct Qwen38GpuEngine {
     pub dualslot_ssm: bool,
     /// Optional DMTP block-diffusion target layer tap hook (`#845`, `None` when DMTP disabled -> 0-ULP).
     pub(super) dmtp_taps: Option<Q38DmtpTapHook>,
+    /// Issue `#1350`: load-time cached hot-path env toggles (zero `getenv` in prefill/decode loops).
+    pub(super) hot_env: Q38HotEnvCache,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Q38HotEnvCache {
+    pub tc_b8_min_b: usize,
+    pub no_hc_i8: bool,
+    pub no_gdn_wy: bool,
+    pub no_gdnout_i8: bool,
+    pub no_qsa_i8: bool,
+    pub no_oproj_i8: bool,
+    pub router_b9: bool,
+    pub router_regx: bool,
+    pub moe_down_slices: Option<i32>,
+    pub moe_i8_min_rows: usize,
+    pub no_moe_i8: bool,
+    pub flist_gemv_max_b: usize,
+    pub flist_msplits: u32,
+    pub serial_prefill: bool,
+    pub hybrid_spilled_disabled: bool,
+    pub hybrid_decode_disabled: bool,
+    pub prefill_chunk_raw: Option<String>,
+}
+
+impl Q38HotEnvCache {
+    pub fn from_env() -> Self {
+        Self {
+            tc_b8_min_b: std::env::var("LEANSONIC_Q38_TC_B8_MIN_B")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(3),
+            no_hc_i8: std::env::var("LEANSONIC_NO_HC_I8").is_ok_and(|v| v == "1"),
+            no_gdn_wy: std::env::var("LEANSONIC_NO_GDN_WY").is_ok_and(|v| v == "1"),
+            no_gdnout_i8: std::env::var("LEANSONIC_NO_GDNOUT_I8").is_ok_and(|v| v == "1"),
+            no_qsa_i8: std::env::var("LEANSONIC_NO_QSA_I8").is_ok_and(|v| v == "1"),
+            no_oproj_i8: std::env::var("LEANSONIC_NO_OPROJ_I8").is_ok_and(|v| v == "1"),
+            router_b9: std::env::var("LEANSONIC_ROUTER_B9").map_or(true, |v| v != "0"),
+            router_regx: std::env::var("LEANSONIC_ROUTER_REGX").map_or(true, |v| v != "0"),
+            moe_down_slices: std::env::var("LEANSONIC_MOE_DOWN_SLICES")
+                .ok()
+                .and_then(|v| v.parse::<i32>().ok())
+                .filter(|&n| n == 2 || n == 4),
+            moe_i8_min_rows: std::env::var("LEANSONIC_MOE_I8_MIN_ROWS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(1024),
+            no_moe_i8: std::env::var("LEANSONIC_NO_MOE_I8").is_ok_and(|v| v == "1"),
+            flist_gemv_max_b: std::env::var("LEANSONIC_FLIST_GEMV_MAX_B")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(2),
+            flist_msplits: std::env::var("LEANSONIC_Q38_FLIST_MSPLITS")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .filter(|&v| (1..=32).contains(&v))
+                .unwrap_or(3),
+            serial_prefill: std::env::var("LEANSONIC_Q38_SERIAL_PREFILL")
+                .map(|v| v == "1")
+                .unwrap_or(false),
+            hybrid_spilled_disabled: std::env::var("LEANSONIC_HYBRID_SPILLED")
+                .is_ok_and(|v| v == "0"),
+            hybrid_decode_disabled: std::env::var("LEANSONIC_HYBRID_DECODE")
+                .is_ok_and(|v| v == "0"),
+            prefill_chunk_raw: std::env::var("Q38_PREFILL_CHUNK").ok(),
+        }
+    }
 }
 
 pub(super) struct Q38DmtpTapHook {
@@ -2458,5 +2525,76 @@ mod cgroup_tests {
             Some(16_106_127_360)
         );
         let _ = std::fs::remove_dir_all(&dir_v1);
+    }
+
+    /// Issue #1350: Verify `Q38HotEnvCache::from_env()` defaults and enforce zero hot-path
+    /// `std::env::var` regressions across Qwen3.8 / Mistral-5 / Muse-Glimmer / Qwen4 hot modules.
+    #[test]
+    fn red_green_1350_zero_hot_path_env_var() {
+        let cfg = Q38HotEnvCache::from_env();
+        assert!(cfg.tc_b8_min_b >= 1);
+        assert!((1..=32).contains(&cfg.flist_msplits));
+
+        // 1. Qwen3.8 per-layer/per-step hot modules must contain ZERO `std::env::var` calls.
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for rel in [
+            "qwen38_gpu/prefill_impl.rs",
+            "qwen38_gpu/moe_verify.rs",
+            "qwen38_gpu/decode.rs",
+            "qwen4_mtp.rs",
+        ] {
+            let body = std::fs::read_to_string(src_dir.join(rel)).expect(rel);
+            let prod = body.split("#[cfg(test)]").next().unwrap_or(&body);
+            assert!(
+                !prod.contains("env::var("),
+                "Issue #1350 regression: hot-path file `{rel}` must not call env::var in production code"
+            );
+        }
+
+        // 2. NemoChonk macro-prefill hot loop must not query `LEANSONIC_NC_GDP_WY` per subchunk.
+        let nc_pf = std::fs::read_to_string(src_dir.join("nemochonk_gpu/prefill_macro.rs"))
+            .expect("prefill_macro.rs");
+        assert!(
+            !nc_pf.contains("LEANSONIC_NC_GDP_WY"),
+            "Issue #1350 regression: prefill_macro.rs must read cached `self.use_wy_gdp`"
+        );
+
+        // 3. NemoChonk decode_mtp_streaming hot loop must not query MTP depth/tau via env::var.
+        let nc_mod =
+            std::fs::read_to_string(src_dir.join("nemochonk_gpu/mod.rs")).expect("nemochonk mod");
+        let nc_prod = nc_mod.split("#[cfg(test)]").next().unwrap_or(&nc_mod);
+        assert_eq!(
+            nc_prod.matches("LEANSONIC_NC_MTP_DEPTH").count(),
+            1,
+            "LEANSONIC_NC_MTP_DEPTH must only be read once at load time"
+        );
+        assert_eq!(
+            nc_prod.matches("LEANSONIC_NC_MTP_ADAPTIVE_TAU").count(),
+            1,
+            "LEANSONIC_NC_MTP_ADAPTIVE_TAU must only be read once at load time"
+        );
+        assert_eq!(
+            nc_prod.matches("LEANSONIC_NC_PATTERN_MAX_B").count(),
+            1,
+            "LEANSONIC_NC_PATTERN_MAX_B must only be read once at load time"
+        );
+
+        // 4. Qwen4 multiseq_verify must not read suffix burst env vars per verify step.
+        let q4_ms = std::fs::read_to_string(src_dir.join("qwen4_gpu/multiseq_verify.rs"))
+            .expect("multiseq_verify.rs");
+        let q4_ms_prod = q4_ms.split("#[cfg(test)]").next().unwrap_or(&q4_ms);
+        assert!(!q4_ms_prod.contains("LEANSONIC_SUFFIX_BURST"));
+        assert!(!q4_ms_prod.contains("LEANSONIC_SUFFIX_BATCH_MAX_C"));
+
+        // 5. Muse-Glimmer `mg_fused_scale_argmax_enabled` must cache via `OnceLock`.
+        let mg_mod = std::fs::read_to_string(src_dir.join("muse_glimmer_gpu/mod.rs"))
+            .expect("muse_glimmer mod");
+        let idx = mg_mod
+            .find("fn mg_fused_scale_argmax_enabled()")
+            .expect("mg_fused_scale_argmax_enabled");
+        assert!(
+            mg_mod[idx..idx + 220].contains("OnceLock"),
+            "mg_fused_scale_argmax_enabled must cache via OnceLock"
+        );
     }
 }

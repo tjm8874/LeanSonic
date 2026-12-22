@@ -43,10 +43,7 @@ impl Qwen38GpuEngine {
                 "q38_q4_gemv_b2",
             );
         }
-        let tc_min_b: usize = std::env::var("LEANSONIC_Q38_TC_B8_MIN_B")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(3);
+        let tc_min_b: usize = self.hot_env.tc_b8_min_b;
         if b_count >= tc_min_b && (cols & 31) == 0 {
             if let Some(f_tc) = self.fns.q4_gemm_b8_tc_bf16 {
                 let grid_x = (rows as u32).div_ceil(32);
@@ -376,7 +373,7 @@ impl Qwen38GpuEngine {
                 let do_i8 = do_pack
                     && b_count >= prefill::I8_TILE_MIN_ROWS
                     && bb.has_packed_mixed()
-                    && !std::env::var("LEANSONIC_NO_HC_I8").is_ok_and(|v| v == "1");
+                    && !self.hot_env.no_hc_i8;
                 let mut gam = next_gamma.unwrap_or(0);
                 let mut pk = if do_pack {
                     bb.pack_input_dst_ptr(hc_io)
@@ -824,8 +821,7 @@ impl Qwen38GpuEngine {
                         let gin_ptr = bb.gdn_in_ptr();
                         let qkv_c_base = bb.qkv_conv_ptr(sub_cap);
                         let next_ch3 = self.wide_prefill.as_ref().unwrap().conv_history.ptr;
-                        let use_wy_cfg =
-                            !std::env::var("LEANSONIC_NO_GDN_WY").is_ok_and(|v| v == "1");
+                        let use_wy_cfg = !self.hot_env.no_gdn_wy;
                         for s_off in (0..b_count).step_by(sub_cap) {
                             let s_len = (b_count - s_off).min(sub_cap);
                             let s_u32 = s_len as u32;
@@ -959,7 +955,7 @@ impl Qwen38GpuEngine {
                             let out_dst = bb.branch_out_ptr(b_count) + (s_off * Q38_D * 4) as u64;
                             if b_count >= prefill::I8_TILE_MIN_ROWS
                                 && self.fns.gdn_wy.is_some()
-                                && !std::env::var("LEANSONIC_NO_GDNOUT_I8").is_ok_and(|v| v == "1")
+                                && !self.hot_env.no_gdnout_i8
                             {
                                 let gout_i8 = self.quant_prefill_i8_to(
                                     stream,
@@ -1142,8 +1138,7 @@ impl Qwen38GpuEngine {
                                 &mut p_conv,
                                 "q38_gdn_conv_silu_seq_b",
                             )?;
-                            let use_wy = b_count >= 16
-                                && !std::env::var("LEANSONIC_NO_GDN_WY").is_ok_and(|v| v == "1");
+                            let use_wy = b_count >= 16 && !self.hot_env.no_gdn_wy;
                             let launched_wy =
                                 if let Some(gk) = self.fns.gdn_wy.as_ref().filter(|_| use_wy) {
                                     self.launch_gdn_wy_prefill(
@@ -1256,7 +1251,7 @@ impl Qwen38GpuEngine {
                             let s_u32 = s_len as u32;
                             if b_count >= prefill::I8_TILE_MIN_ROWS
                                 && self.fns.gdn_wy.is_some()
-                                && !std::env::var("LEANSONIC_NO_QSA_I8").is_ok_and(|v| v == "1")
+                                && !self.hot_env.no_qsa_i8
                             {
                                 // `Q + Q_gate + K + V` (`13,312` rows) in Group-64 `INT8`;
                                 // `idx_q + idx_k` (`640` rows) in FP16 for exact sparse block selection!
@@ -1447,7 +1442,7 @@ impl Qwen38GpuEngine {
                             let out_dst = bb.branch_out_ptr(b_count) + (s_off * Q38_D * 4) as u64;
                             if b_count >= prefill::I8_TILE_MIN_ROWS
                                 && self.fns.gdn_wy.is_some()
-                                && !std::env::var("LEANSONIC_NO_OPROJ_I8").is_ok_and(|v| v == "1")
+                                && !self.hot_env.no_oproj_i8
                             {
                                 let aout_i8 = self.quant_prefill_i8_to(
                                     stream,
@@ -1743,8 +1738,7 @@ impl Qwen38GpuEngine {
                     "q38_bf16_router_512",
                 )?;
             } else if let Some(f_b9) = self.fns.bf16_router_512_b9.filter(|_| {
-                (2..=9).contains(&b_count)
-                    && std::env::var("LEANSONIC_ROUTER_B9").map_or(true, |v| v != "0")
+                (2..=9).contains(&b_count) && self.hot_env.router_b9
             }) {
                 let mut p_rt = kargs![rw, mx, rlog, bc];
                 self.launch_kern(
@@ -1756,7 +1750,7 @@ impl Qwen38GpuEngine {
                     "q38_bf16_router_512_b9",
                 )?;
             } else if let Some(f_regx) = self.fns.bf16_router_512_regx.filter(|_| {
-                b_u32 >= 4 && std::env::var("LEANSONIC_ROUTER_REGX").map_or(true, |v| v != "0")
+                b_u32 >= 4 && self.hot_env.router_regx
             }) {
                 let mut p_rt = kargs![rw, mx, rlog, bc];
                 self.launch_kern(
@@ -2051,10 +2045,9 @@ impl Qwen38GpuEngine {
                                 false
                             };
                             if !hybrid_ran {
-                                let n_slices: i32 = std::env::var("LEANSONIC_MOE_DOWN_SLICES")
-                                    .ok()
-                                    .and_then(|v| v.parse::<i32>().ok())
-                                    .filter(|&n| n == 2 || n == 4)
+                                let n_slices: i32 = self
+                                    .hot_env
+                                    .moe_down_slices
                                     .unwrap_or(if b_count >= 2048 { 4 } else { 2 });
                                 let dpart_cols = Q38_D / (n_slices as usize);
                                 let (mut stage_vram_base, mut max_stage) =
@@ -2240,13 +2233,10 @@ impl Qwen38GpuEngine {
                                 }
                             }
                         } else {
-                            let moe_i8_min_rows = std::env::var("LEANSONIC_MOE_I8_MIN_ROWS")
-                                .ok()
-                                .and_then(|v| v.parse::<usize>().ok())
-                                .unwrap_or(1024);
+                            let moe_i8_min_rows = self.hot_env.moe_i8_min_rows;
                             let use_i8_tile96 = b_count >= moe_i8_min_rows
                                 && b_count >= prefill::I8_TILE_MIN_ROWS
-                                && !std::env::var("LEANSONIC_NO_MOE_I8").is_ok_and(|v| v == "1");
+                                && !self.hot_env.no_moe_i8;
                             let mut tile_tokens: i32 = if use_i8_tile96 { 112 } else { 64 };
                             let mut tiles_ptr = bb.wide_tiles_ptr();
                             let mut max_tiles =
@@ -2280,10 +2270,9 @@ impl Qwen38GpuEngine {
                                 )?;
 
                                 // Quarter (`640` cols = `50 MiB` FP16 inside `96 MiB` L2 at `b=4096`) or half (`1,280` cols) slices
-                                let n_slices: i32 = std::env::var("LEANSONIC_MOE_DOWN_SLICES")
-                                    .ok()
-                                    .and_then(|v| v.parse::<i32>().ok())
-                                    .filter(|&n| n == 2 || n == 4)
+                                let n_slices: i32 = self
+                                    .hot_env
+                                    .moe_down_slices
                                     .unwrap_or(if b_count >= 2048 { 4 } else { 2 });
                                 let mut slice_stride = (Q38_D as i32) / n_slices;
                                 let mut slice_cols4 = slice_stride / 4;

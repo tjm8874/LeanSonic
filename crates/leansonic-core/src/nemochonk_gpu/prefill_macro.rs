@@ -1865,9 +1865,7 @@ impl NemoChonkGpuEngine {
                                         stream,
                                     )?;
                                 }
-                                let use_wy_gdp =
-                                    std::env::var("LEANSONIC_NC_GDP_WY").ok().as_deref()
-                                        != Some("0");
+                                let use_wy_gdp = self.use_wy_gdp;
                                 if use_wy_gdp && sb >= 16 {
                                     // Stage 4C Chunked WY TF32 Tensor Core GDP r=3 (C=16, 32 steps vs 512!)
                                     // Reuses `sc.wave_mid_bf16` (32 MiB, idle during Mixer) for `W/U/T/G` (`<= 29.3 MiB`).

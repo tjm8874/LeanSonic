@@ -180,7 +180,7 @@ impl Qwen38GpuEngine {
         up_bases: u32,
         dn_bases: u32,
     ) -> Result<bool, String> {
-        if std::env::var("LEANSONIC_HYBRID_SPILLED").is_ok_and(|v| v == "0") || b_count < 128 {
+        if self.hot_env.hybrid_spilled_disabled || b_count < 128 {
             return Ok(false);
         }
 
@@ -949,7 +949,7 @@ impl Qwen38GpuEngine {
     pub(super) fn hybrid_decode_b1_enabled(&self) -> bool {
         self.mixed_expert_layers > 0
             && self.fns.gdn_wy.is_some()
-            && !std::env::var("LEANSONIC_HYBRID_DECODE").is_ok_and(|v| v == "0")
+            && !self.hot_env.hybrid_decode_disabled
     }
 
     /// Execute a `B = 1` spilled `Mixed` MoE decode layer using 5-Way `0-ULP`

@@ -11,11 +11,14 @@ pub(super) const MAX_PROMPT_ROWS: usize = crate::generated_spec::Q38_MAX_PROMPT_
 
 #[inline]
 pub(super) fn wide_min_rows(has_spilled: bool) -> usize {
-    std::env::var("LEANSONIC_Q38_WIDE_MIN_ROWS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .map(|n| n.max(16))
-        .unwrap_or(if has_spilled { Q38_MAX_BATCH + 1 } else { 32 })
+    static OVERRIDE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let ov = *OVERRIDE.get_or_init(|| {
+        std::env::var("LEANSONIC_Q38_WIDE_MIN_ROWS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|n| n.max(16))
+    });
+    ov.unwrap_or(if has_spilled { Q38_MAX_BATCH + 1 } else { 32 })
 }
 
 pub(crate) fn inline_cuda(source: &str) -> String {
@@ -206,7 +209,8 @@ impl Qwen38GpuEngine {
 
     #[inline]
     pub(super) fn use_mxfp8_dense_prefill() -> bool {
-        !std::env::var("LEANSONIC_MXFP8_PREFILL").is_ok_and(|v| v == "0")
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| !std::env::var("LEANSONIC_MXFP8_PREFILL").is_ok_and(|v| v == "0"))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -756,13 +760,13 @@ impl Qwen38GpuEngine {
         {
             return Ok(Q38_MAX_BATCH);
         }
-        let limit = match std::env::var("Q38_PREFILL_CHUNK") {
-            Ok(value) => value
+        let limit = match self.hot_env.prefill_chunk_raw.as_deref() {
+            Some(value) => value
                 .parse::<usize>()
                 .ok()
                 .filter(|n| *n == Q38_MAX_BATCH || (32..=MAX_PROMPT_ROWS).contains(n))
                 .ok_or("Q38_PREFILL_CHUNK must be 64 or 32..=16384")?,
-            Err(_) => {
+            None => {
                 if self.flist_fns.is_some() {
                     let (free_now, _) = self.ctx.mem_info()?;
                     let existing_wide = if self.wide_prefill.is_some() {
@@ -880,7 +884,7 @@ impl Qwen38GpuEngine {
         );
         let use_hc_i8 = bb.has_packed_mixed()
             && batch >= I8_TILE_MIN_ROWS
-            && !std::env::var("LEANSONIC_NO_HC_I8").is_ok_and(|v| v == "1");
+            && !self.hot_env.no_hc_i8;
         let mut hc_i8_ready = false;
         let packed_input = if refresh && batch >= WEIGHT_TILE_MIN_ROWS {
             if let Some(gk) = self.fns.gdn_wy.as_ref() {

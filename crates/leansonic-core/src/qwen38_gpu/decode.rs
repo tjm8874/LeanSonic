@@ -1212,9 +1212,7 @@ impl Qwen38GpuEngine {
         self.ensure_kv_capacity(needed)?;
         self.ctx.bind_current()?;
 
-        let force_serial = std::env::var("LEANSONIC_Q38_SERIAL_PREFILL")
-            .map(|v| v == "1")
-            .unwrap_or(false);
+        let force_serial = self.hot_env.serial_prefill;
 
         let use_batched = !force_serial
             && prompt_ids.len() > 1

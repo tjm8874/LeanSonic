@@ -2815,12 +2815,8 @@ impl Qwen4GpuEngine {
         } else {
             -1
         };
-        let env_step_tau = std::env::var("LEANSONIC_MTP_STEP_TAU")
-            .ok()
-            .and_then(|s| s.parse::<f32>().ok());
-        let env_cum_tau = std::env::var("LEANSONIC_MTP_TAU")
-            .ok()
-            .and_then(|s| s.parse::<f32>().ok());
+        let env_step_tau = self.hot_env.mtp_step_tau_override;
+        let env_cum_tau = self.hot_env.mtp_cum_tau_override;
         let (ema_acc, idx_ring_ptr, d_ring_snap_ptr, h_top1_dev_ptr, h_top1_ptr) = {
             let mtp = self.mtp.as_ref().unwrap();
             let ring_ptr = match &mtp.layer0.attn {
@@ -6568,7 +6564,7 @@ impl Qwen4GpuEngine {
             self.sampling_temp == 0.0 && !self.allow_bitset_active && self.active_slot == 0;
         let adaptive_greedy = greedy && self.dflash2.as_ref().is_some_and(|df| !df.fixed_k);
 
-        let suffix_burst_on = std::env::var("LEANSONIC_SUFFIX_BURST").ok().as_deref() != Some("0");
+        let suffix_burst_on = self.hot_env.suffix_burst_enabled;
         let exact_copy = if suffix_burst_on && self.dflash2.is_some() {
             if self.suffix_copy_cooldown > 0 {
                 self.suffix_copy_cooldown -= 1;
