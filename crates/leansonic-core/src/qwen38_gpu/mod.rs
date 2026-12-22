@@ -1161,6 +1161,7 @@ struct Qwen38KernelFns {
     qsa_score_blocks: CUfunction,
     qsa_select_top512: CUfunction,
     qsa_attn: CUfunction,
+    qsa_attn_u4: Option<CUfunction>,
     bf16_router_512: CUfunction,
     softmax_topk10: CUfunction,
     moe_up_swiglu11: CUfunction,
@@ -1189,6 +1190,7 @@ struct Qwen38KernelFns {
     qsa_score_blocks_batch: CUfunction,
     qsa_select_top512_batch: CUfunction,
     qsa_attn_batch: CUfunction,
+    qsa_attn_batch_u4: Option<CUfunction>,
     bf16_router_512_b4: CUfunction,
     bf16_router_512_b9: Option<CUfunction>,
     bf16_router_512_regx: Option<CUfunction>,
@@ -2133,6 +2135,7 @@ pub(crate) struct Q38HotEnvCache {
     pub hybrid_decode_disabled: bool,
     pub prefill_chunk_raw: Option<String>,
     pub prefill_early_stop: bool,
+    pub qsa_prefetch_u4: bool,
 }
 
 impl Q38HotEnvCache {
@@ -2176,6 +2179,10 @@ impl Q38HotEnvCache {
                 .is_ok_and(|v| v == "0"),
             prefill_chunk_raw: std::env::var("Q38_PREFILL_CHUNK").ok(),
             prefill_early_stop: std::env::var("LEANSONIC_PREFILL_EARLY_STOP")
+                .ok()
+                .as_deref()
+                != Some("0"),
+            qsa_prefetch_u4: std::env::var("LEANSONIC_Q38_QSA_PREFETCH_U4")
                 .ok()
                 .as_deref()
                 != Some("0"),
@@ -2294,6 +2301,7 @@ fn load_kernel_fns(ctx: &Arc<CudaContextHandle>) -> Result<Qwen38KernelFns, Stri
         qsa_score_blocks: get_fn("q38_qsa_score_blocks")?,
         qsa_select_top512: get_fn("q38_qsa_select_top512")?,
         qsa_attn: get_fn("q38_qsa_attn")?,
+        qsa_attn_u4: optional_module_function(ctx, module, "q38_qsa_attn_u4")?,
         bf16_router_512: get_fn("q38_bf16_router_512")?,
         softmax_topk10: get_fn("q38_softmax_topk10")?,
         moe_up_swiglu11: get_fn("q38_moe_up_swiglu11")?,
@@ -2322,6 +2330,7 @@ fn load_kernel_fns(ctx: &Arc<CudaContextHandle>) -> Result<Qwen38KernelFns, Stri
         qsa_score_blocks_batch: get_fn("q38_qsa_score_blocks_batch")?,
         qsa_select_top512_batch: get_fn("q38_qsa_select_top512_batch")?,
         qsa_attn_batch: get_fn("q38_qsa_attn_batch")?,
+        qsa_attn_batch_u4: optional_module_function(ctx, module, "q38_qsa_attn_batch_u4")?,
         bf16_router_512_b4: get_fn("q38_bf16_router_512_b4")?,
         bf16_router_512_b9: optional_module_function(ctx, module, "q38_bf16_router_512_b9")?,
         bf16_router_512_regx: optional_module_function(ctx, module, "q38_bf16_router_512_regx")?,
@@ -2717,6 +2726,106 @@ mod cgroup_tests {
         let (ma, mb) = (median_f64(&mut ta), median_f64(&mut tb));
         println!(
             "[1348-ABBA] Qwen3.8 16K prefill : A={ma:8.1} -> B={mb:8.1} tok/s ({:+.2}%, wins={wins}/{rounds}) 0-ULP=EXACT",
+            (mb - ma) / ma * 100.0
+        );
+    }
+
+    /// Issue `#1347` Lean 4 SSOT unit test: verify LowRustIR guards for Qwen4 (`0x200` flag),
+    /// Qwen3.8 QSA (`u4` prefetch), and Inkling-2 INT8 Split-KV (`u2` prefetch).
+    #[test]
+    fn red_green_1347_kv_prefetch_unroll_ssot() {
+        use crate::generated_low_ir::{
+            ink2_split_i8_prefetch_u2_1347_ir, q38_qsa_prefetch_u4_1347_ir,
+            q4_qsa_prefetch_u4_flag_1347_ir,
+        };
+        assert_eq!(q4_qsa_prefetch_u4_flag_1347_ir(false), 0);
+        assert_eq!(q4_qsa_prefetch_u4_flag_1347_ir(true), 0x200);
+        assert!(q38_qsa_prefetch_u4_1347_ir(true, true));
+        assert!(!q38_qsa_prefetch_u4_1347_ir(false, true));
+        assert!(!q38_qsa_prefetch_u4_1347_ir(true, false));
+        assert!(ink2_split_i8_prefetch_u2_1347_ir(true, true, true));
+        assert!(!ink2_split_i8_prefetch_u2_1347_ir(false, true, true));
+        assert!(!ink2_split_i8_prefetch_u2_1347_ir(true, false, true));
+        assert!(!ink2_split_i8_prefetch_u2_1347_ir(true, true, false));
+    }
+
+    /// Physical Blackwell (`sm_120a`) `0-ULP` & `N=6` ABBA verification for `#1347`:
+    /// Qwen3.8 QSA 4-step block-K prefetch (`q38_qsa_score_blocks_graph_u4`) at long context.
+    #[test]
+    #[ignore = "requires physical Blackwell GPU and canonical Qwen3.8 weights"]
+    fn gpu_1347_qwen38_qsa_prefetch_u4_0ulp_abba() {
+        let rounds: usize = std::env::var("BENCH_1347_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let ctx_len: usize = std::env::var("BENCH_1347_CTX")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(16384);
+        let gen_steps: usize = std::env::var("BENCH_1347_GEN")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(64);
+        let median_f64 = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|a, b| a.total_cmp(b));
+            v[v.len() / 2]
+        };
+        let dir = std::env::var("Q38_MODEL_DIR")
+            .unwrap_or_else(|_| "/models/canonical/qwen38-flist-3.5bpw".to_string());
+        let mut eng = Qwen38GpuEngine::load_from_dir(std::path::Path::new(&dir), ctx_len + 4096)
+            .expect("load Qwen38GpuEngine");
+        let prompt: Vec<u32> = (0usize..ctx_len)
+            .map(|i| 100 + ((i.wrapping_mul(131) + 17) % 30_000) as u32)
+            .collect();
+        let set_u4 = |eng: &mut Qwen38GpuEngine, on: bool| {
+            if eng.hot_env.qsa_prefetch_u4 != on {
+                eng.hot_env.qsa_prefetch_u4 = on;
+                eng.decode_graph = None;
+            }
+        };
+        let parity_run = |eng: &mut Qwen38GpuEngine, on: bool| -> Vec<u32> {
+            set_u4(eng, on);
+            eng.reset().unwrap();
+            let (first, _) = eng.prefill_tokens(&prompt).unwrap();
+            let mut out = vec![first];
+            let mut cur = first;
+            for _ in 0..16 {
+                cur = eng.forward_greedy_token(cur).unwrap();
+                out.push(cur);
+            }
+            out
+        };
+        let seq_a = parity_run(&mut eng, false);
+        let seq_b = parity_run(&mut eng, true);
+        assert_eq!(seq_a, seq_b, "Qwen3.8 #1347 0-ULP mismatch!");
+
+        let mut cur_tok = *seq_b.last().unwrap();
+        let mut measure_arm = |eng: &mut Qwen38GpuEngine, on: bool| -> f64 {
+            set_u4(eng, on);
+            for _ in 0..2 {
+                cur_tok = eng.forward_greedy_token(cur_tok).unwrap();
+            }
+            let t0 = std::time::Instant::now();
+            for _ in 0..gen_steps {
+                cur_tok = eng.forward_greedy_token(cur_tok).unwrap();
+            }
+            (gen_steps as f64) / t0.elapsed().as_secs_f64()
+        };
+        let (mut ta, mut tb, mut wins) = (Vec::new(), Vec::new(), 0usize);
+        for _ in 0..rounds {
+            let a1 = measure_arm(&mut eng, false);
+            let b1 = measure_arm(&mut eng, true);
+            let b2 = measure_arm(&mut eng, true);
+            let a2 = measure_arm(&mut eng, false);
+            if (b1 + b2) > (a1 + a2) {
+                wins += 1;
+            }
+            ta.extend_from_slice(&[a1, a2]);
+            tb.extend_from_slice(&[b1, b2]);
+        }
+        let (ma, mb) = (median_f64(&mut ta), median_f64(&mut tb));
+        println!(
+            "[1347-ABBA] Qwen3.8 ctx={ctx_len} decode : A={ma:7.2} -> B={mb:7.2} tok/s ({:+.2}%, wins={wins}/{rounds}) 0-ULP=EXACT",
             (mb - ma) / ma * 100.0
         );
     }

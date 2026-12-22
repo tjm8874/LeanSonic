@@ -6945,6 +6945,30 @@ pub const fn nc_nvfp4_lmhead_8r_eligible_1344_ir(is_nvfp4: bool, no_scratch: boo
     (((is_nvfp4 && no_scratch) && (enable_8r && ((m) == (262144u64)))) && ((((k) == (3072u64)) && ((mode) == (0u64))) && ((8u64) <= (b))))
 }
 
+/// Issue #1347: Returns `0x200` when Qwen4 QSA 4-step KV prefetch unrolling is enabled, else `0`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_qsa_prefetch_u4_flag_1347_ir(enabled: bool) -> u64 {
+    (if enabled { 512u64 } else { 0u64 })
+}
+
+/// Issue #1347: Enables Qwen3.8 QSA 4-step KV prefetch kernel when opted in and present in the cubin.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_qsa_prefetch_u4_1347_ir(enabled: bool, has_kernel: bool) -> bool {
+    (enabled && has_kernel)
+}
+
+/// Issue #1347: Enables Inkling-2 INT8 Split-KV kGroup=2 software-pipelined prefetch kernel when enabled, INT8 KV is active, and the kernel is present.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_split_i8_prefetch_u2_1347_ir(enabled: bool, is_int8: bool, has_kernel: bool) -> bool {
+    ((enabled && is_int8) && has_kernel)
+}
+
 /// SSOT #1303: true when GPU total VRAM is in (0, 20 GiB], activating the 16 GB NemoChonk recipe.
 #[inline]
 #[rustfmt::skip]

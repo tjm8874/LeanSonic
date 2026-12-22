@@ -142,6 +142,7 @@ pub(crate) struct Q4HotEnv {
     pub suffix_burst_enabled: bool,
     pub suffix_batch_max_c: usize,
     pub prefill_early_stop: bool,
+    pub qsa_prefetch_u4: bool,
 }
 
 impl Q4HotEnv {
@@ -168,6 +169,10 @@ impl Q4HotEnv {
                 .and_then(|v| v.trim().parse::<usize>().ok())
                 .unwrap_or(32),
             prefill_early_stop: std::env::var("LEANSONIC_PREFILL_EARLY_STOP")
+                .ok()
+                .as_deref()
+                != Some("0"),
+            qsa_prefetch_u4: std::env::var("LEANSONIC_Q4_QSA_PREFETCH_U4")
                 .ok()
                 .as_deref()
                 != Some("0"),

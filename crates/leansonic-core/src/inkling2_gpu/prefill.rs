@@ -313,6 +313,7 @@ impl Inkling2GpuEngine {
             gqa_rel_sink_attn: get_fn("ink2_gqa_rel_sink_attn")?,
             gqa_attn_split: get_fn("ink2_gqa_attn_split").ok(),
             gqa_attn_split_i8: get_fn("ink2_gqa_attn_split_i8").ok(),
+            gqa_attn_split_i8_u2: get_fn("ink2_gqa_attn_split_i8_u2").ok(),
             gqa_attn_split_dec: get_fn("ink2_gqa_attn_split_dec").ok(),
             gqa_attn_combine: get_fn("ink2_gqa_attn_combine").ok(),
             router_topk8: get_fn("ink2_router_topk8")?,
@@ -348,6 +349,7 @@ impl Inkling2GpuEngine {
             prep_qkv_and_cache_ms: get_fn("ink2_prep_qkv_and_cache_ms").ok(),
             gqa_attn_split_dec_ms: get_fn("ink2_gqa_attn_split_dec_ms").ok(),
             gqa_attn_split_i8_ms: get_fn("ink2_gqa_attn_split_i8_ms").ok(),
+            gqa_attn_split_i8_u2_ms: get_fn("ink2_gqa_attn_split_i8_u2_ms").ok(),
             gqa_attn_combine_q8_dyn_ms: get_fn("ink2_gqa_attn_combine_q8_dyn_ms").ok(),
             short_conv4_ms: get_fn("ink2_short_conv4_ms").ok(),
             short_conv4_save_ms: get_fn("ink2_short_conv4_save_ms").ok(),
@@ -1626,7 +1628,14 @@ impl Inkling2GpuEngine {
             (&mut po as *mut _) as *mut c_void,
         ];
         let g_u32 = g_split as u32;
-        let split_fn = if crate::generated_low_ir::ink2_is_int8_kv_1208_ir(pks) {
+        let is_i8_kv = crate::generated_low_ir::ink2_is_int8_kv_1208_ir(pks);
+        let split_fn = if crate::generated_low_ir::ink2_split_i8_prefetch_u2_1347_ir(
+            self.hot_env.split_i8_u2,
+            is_i8_kv,
+            self.fns.gqa_attn_split_i8_u2.is_some(),
+        ) {
+            self.fns.gqa_attn_split_i8_u2.unwrap()
+        } else if is_i8_kv {
             self.fns
                 .gqa_attn_split_i8
                 .ok_or("LEANSONIC_KV=int8 requires a cubin with ink2_gqa_attn_split_i8")?
@@ -1666,7 +1675,13 @@ impl Inkling2GpuEngine {
                 (&mut skb as *mut _) as *mut c_void,
                 (&mut ssf as *mut _) as *mut c_void,
             ];
-            let f = if crate::generated_low_ir::ink2_is_int8_kv_1208_ir(pks) {
+            let f = if crate::generated_low_ir::ink2_split_i8_prefetch_u2_1347_ir(
+                self.hot_env.split_i8_u2,
+                is_i8_kv,
+                self.fns.gqa_attn_split_i8_u2_ms.is_some(),
+            ) {
+                self.fns.gqa_attn_split_i8_u2_ms
+            } else if is_i8_kv {
                 self.fns.gqa_attn_split_i8_ms
             } else {
                 self.fns.gqa_attn_split_dec_ms

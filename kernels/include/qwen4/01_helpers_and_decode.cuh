@@ -199,6 +199,7 @@ __device__ __forceinline__ void fp8x4_e4m3_to_f32x4(
 }
 
 constexpr int kQ4KvFlagIntBase2Max = 0x100;
+constexpr int kQ4KvFlagPrefetchU4 = 0x200;
 constexpr float kQ4Log2E = 1.44269504088896340736f;
 
 __device__ __forceinline__ float ptx_exp(float x) {
@@ -2608,6 +2609,7 @@ __device__ __forceinline__ void q4_qsa_attn_decode_body(
     const int lane = tid & 31;               // 0..31 -> 8 dims/lane (32*8 = 256)
     const int hq = hkv * 8 + warp;
     const bool int_base2_max = (kv_int8 & kQ4KvFlagIntBase2Max) != 0;
+    const bool prefetch_u4 = (kv_int8 & kQ4KvFlagPrefetchU4) != 0;
     kv_int8 &= 0xFF;
 
     const int n_blocks = seq_len >> 2;
@@ -2638,26 +2640,23 @@ __device__ __forceinline__ void q4_qsa_attn_decode_body(
     float l = 0.0f;
     const float scale = 0.0625f;
 
+    auto resolve_t = [&](int it) -> int {
+        const int raw_t = use_sparse
+            ? ((it < 2048) ? (sel_blocks[it >> 2] * 4 + (it & 3)) : ((n_blocks << 2) + (it - 2048)))
+            : it;
+        return (tree_base_pos >= 0 && raw_t >= tree_base_pos)
+            ? (tree_base_pos + static_cast<int>(
+                (((raw_t - tree_base_pos) < 8)
+                    ? (anc_lo >> ((raw_t - tree_base_pos) * 4))
+                    : (anc_hi >> ((raw_t - tree_base_pos - 8) * 4))) & 0xFu))
+            : ((skip_d > 0 && raw_t > fork_pos) ? (raw_t + skip_d) : raw_t);
+    };
+
     // Zero-SMEM, zero-barrier 128-bit `uint4` coalesced per-lane KV sweep (`0-ULP` exact!):
     // Each lane `lane` (`0..31`) exclusively consumes elements `[lane * 8 .. lane * 8 + 7]`,
     // and all 8 Q-head warps in the CTA share the same `hkv` via L1 broadcast (`128 KiB` L1 intact).
     if (kv_int8 == 0) {
-        for (int it = i_beg; it < i_end; ++it) {
-            const int raw_t = use_sparse
-                ? ((it < 2048) ? (sel_blocks[it >> 2] * 4 + (it & 3)) : ((n_blocks << 2) + (it - 2048)))
-                : it;
-            const int t = (tree_base_pos >= 0 && raw_t >= tree_base_pos)
-                ? (tree_base_pos + static_cast<int>(
-                    (((raw_t - tree_base_pos) < 8)
-                        ? (anc_lo >> ((raw_t - tree_base_pos) * 4))
-                        : (anc_hi >> ((raw_t - tree_base_pos - 8) * 4))) & 0xFu))
-                : ((skip_d > 0 && raw_t > fork_pos) ? (raw_t + skip_d) : raw_t);
-            const size_t vec_idx = (static_cast<size_t>(t) * kQ4QsaNKV + hkv) * 32u + lane;
-            const void* kc_src = (USE_PREFIX && t < prefix_len) ? pk_cache : k_cache;
-            const void* vc_src = (USE_PREFIX && t < prefix_len) ? pv_cache : v_cache;
-            const uint4 ku4 = reinterpret_cast<const uint4*>(kc_src)[vec_idx];
-            const uint4 vu4 = reinterpret_cast<const uint4*>(vc_src)[vec_idx];
-
+        auto step_fp16 = [&](int t, const uint4& ku4, const uint4& vu4) {
             float dot = 0.0f;
             dot = fmaf(qv[0], f16_to_f32(ku4.x & 0xFFFFu), dot);
             dot = fmaf(qv[1], f16_to_f32(ku4.x >> 16),     dot);
@@ -2694,28 +2693,51 @@ __device__ __forceinline__ void q4_qsa_attn_decode_body(
             acc[7] = fmaf(acc[7], exp_old, exp_cur * f16_to_f32(vu4.w >> 16));
             l = fmaf(l, exp_old, exp_cur);
             m = m_new;
+        };
+        if (prefetch_u4) {
+            int it = i_beg;
+            for (; it + 3 < i_end; it += 4) {
+                const int t0 = resolve_t(it + 0);
+                const int t1 = resolve_t(it + 1);
+                const int t2 = resolve_t(it + 2);
+                const int t3 = resolve_t(it + 3);
+                const size_t vi0 = (static_cast<size_t>(t0) * kQ4QsaNKV + hkv) * 32u + lane;
+                const size_t vi1 = (static_cast<size_t>(t1) * kQ4QsaNKV + hkv) * 32u + lane;
+                const size_t vi2 = (static_cast<size_t>(t2) * kQ4QsaNKV + hkv) * 32u + lane;
+                const size_t vi3 = (static_cast<size_t>(t3) * kQ4QsaNKV + hkv) * 32u + lane;
+                const uint4 ku0 = reinterpret_cast<const uint4*>((USE_PREFIX && t0 < prefix_len) ? pk_cache : k_cache)[vi0];
+                const uint4 ku1 = reinterpret_cast<const uint4*>((USE_PREFIX && t1 < prefix_len) ? pk_cache : k_cache)[vi1];
+                const uint4 ku2 = reinterpret_cast<const uint4*>((USE_PREFIX && t2 < prefix_len) ? pk_cache : k_cache)[vi2];
+                const uint4 ku3 = reinterpret_cast<const uint4*>((USE_PREFIX && t3 < prefix_len) ? pk_cache : k_cache)[vi3];
+                const uint4 vu0 = reinterpret_cast<const uint4*>((USE_PREFIX && t0 < prefix_len) ? pv_cache : v_cache)[vi0];
+                step_fp16(t0, ku0, vu0);
+                const uint4 vu1 = reinterpret_cast<const uint4*>((USE_PREFIX && t1 < prefix_len) ? pv_cache : v_cache)[vi1];
+                step_fp16(t1, ku1, vu1);
+                const uint4 vu2 = reinterpret_cast<const uint4*>((USE_PREFIX && t2 < prefix_len) ? pv_cache : v_cache)[vi2];
+                step_fp16(t2, ku2, vu2);
+                const uint4 vu3 = reinterpret_cast<const uint4*>((USE_PREFIX && t3 < prefix_len) ? pv_cache : v_cache)[vi3];
+                step_fp16(t3, ku3, vu3);
+            }
+            for (; it < i_end; ++it) {
+                const int t = resolve_t(it);
+                const size_t vec_idx = (static_cast<size_t>(t) * kQ4QsaNKV + hkv) * 32u + lane;
+                const uint4 ku4 = reinterpret_cast<const uint4*>((USE_PREFIX && t < prefix_len) ? pk_cache : k_cache)[vec_idx];
+                const uint4 vu4 = reinterpret_cast<const uint4*>((USE_PREFIX && t < prefix_len) ? pv_cache : v_cache)[vec_idx];
+                step_fp16(t, ku4, vu4);
+            }
+        } else {
+            for (int it = i_beg; it < i_end; ++it) {
+                const int t = resolve_t(it);
+                const size_t vec_idx = (static_cast<size_t>(t) * kQ4QsaNKV + hkv) * 32u + lane;
+                const uint4 ku4 = reinterpret_cast<const uint4*>((USE_PREFIX && t < prefix_len) ? pk_cache : k_cache)[vec_idx];
+                const uint4 vu4 = reinterpret_cast<const uint4*>((USE_PREFIX && t < prefix_len) ? pv_cache : v_cache)[vec_idx];
+                step_fp16(t, ku4, vu4);
+            }
         }
     } else if (kv_int8 == 2) {
-        // In-place register-decoded NVFP4 QSA Sparse Decode (#543):
-        // 4 B/lane packed E2M1 load + 1 per-32-elem FP16 scale factored outside inner 8-elem dot/accum.
+        // In-place register-decoded NVFP4 QSA Sparse Decode (#543 + #1347 u4 prefetch):
         const int grp = lane >> 2;
-        for (int it = i_beg; it < i_end; ++it) {
-            const int raw_t = use_sparse
-                ? ((it < 2048) ? (sel_blocks[it >> 2] * 4 + (it & 3)) : ((n_blocks << 2) + (it - 2048)))
-                : it;
-            const int t = (tree_base_pos >= 0 && raw_t >= tree_base_pos)
-                ? (tree_base_pos + static_cast<int>(
-                    (((raw_t - tree_base_pos) < 8)
-                        ? (anc_lo >> ((raw_t - tree_base_pos) * 4))
-                        : (anc_hi >> ((raw_t - tree_base_pos - 8) * 4))) & 0xFu))
-                : ((skip_d > 0 && raw_t > fork_pos) ? (raw_t + skip_d) : raw_t);
-            const size_t hs = static_cast<size_t>(t) * kQ4QsaNKV + hkv;
-            const bool from_pfx = USE_PREFIX && (t < prefix_len);
-            const float ks = f16_to_f32((from_pfx ? pk_scales : k_scales)[hs * 8u + grp]);
-            const float vs = f16_to_f32((from_pfx ? pv_scales : v_scales)[hs * 8u + grp]);
-            const uint32_t kw = reinterpret_cast<const uint32_t*>(from_pfx ? pk_cache : k_cache)[hs * 32u + lane];
-            const uint32_t vw = reinterpret_cast<const uint32_t*>(from_pfx ? pv_cache : v_cache)[hs * 32u + lane];
-
+        auto step_fp4 = [&](int t, float ks, float vs, uint32_t kw, uint32_t vw) {
             float kf[8], vf[8];
             q4_e2m1x8_to_f32x8(kw, kf);
             float dot_raw = 0.0f;
@@ -2723,7 +2745,6 @@ __device__ __forceinline__ void q4_qsa_attn_decode_body(
             for (int i = 0; i < 8; ++i) {
                 dot_raw = fmaf(qv[i], kf[i], dot_raw);
             }
-
             float score = warp_sum(dot_raw * ks) * scale;
             if constexpr (USE_SLOT_BIAS) {
                 score += __ldg(&slot_bias[static_cast<size_t>(t) * kQ4QsaNKV + hkv]);
@@ -2740,7 +2761,6 @@ __device__ __forceinline__ void q4_qsa_attn_decode_body(
                 exp_cur = ptx_exp(score - m_new);
             }
             const float wv = exp_cur * vs;
-
             q4_e2m1x8_to_f32x8(vw, vf);
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
@@ -2748,25 +2768,52 @@ __device__ __forceinline__ void q4_qsa_attn_decode_body(
             }
             l = fmaf(l, exp_old, exp_cur);
             m = m_new;
+        };
+        if (prefetch_u4) {
+            int it = i_beg;
+            for (; it + 3 < i_end; it += 4) {
+                int ts[4];
+                float kss[4], vss[4];
+                uint32_t kws[4], vws[4];
+                #pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    ts[u] = resolve_t(it + u);
+                    const size_t hs = static_cast<size_t>(ts[u]) * kQ4QsaNKV + hkv;
+                    const bool from_pfx = USE_PREFIX && (ts[u] < prefix_len);
+                    kss[u] = f16_to_f32((from_pfx ? pk_scales : k_scales)[hs * 8u + grp]);
+                    vss[u] = f16_to_f32((from_pfx ? pv_scales : v_scales)[hs * 8u + grp]);
+                    kws[u] = reinterpret_cast<const uint32_t*>(from_pfx ? pk_cache : k_cache)[hs * 32u + lane];
+                    vws[u] = reinterpret_cast<const uint32_t*>(from_pfx ? pv_cache : v_cache)[hs * 32u + lane];
+                }
+                #pragma unroll
+                for (int u = 0; u < 4; ++u) step_fp4(ts[u], kss[u], vss[u], kws[u], vws[u]);
+            }
+            for (; it < i_end; ++it) {
+                const int t = resolve_t(it);
+                const size_t hs = static_cast<size_t>(t) * kQ4QsaNKV + hkv;
+                const bool from_pfx = USE_PREFIX && (t < prefix_len);
+                step_fp4(
+                    t,
+                    f16_to_f32((from_pfx ? pk_scales : k_scales)[hs * 8u + grp]),
+                    f16_to_f32((from_pfx ? pv_scales : v_scales)[hs * 8u + grp]),
+                    reinterpret_cast<const uint32_t*>(from_pfx ? pk_cache : k_cache)[hs * 32u + lane],
+                    reinterpret_cast<const uint32_t*>(from_pfx ? pv_cache : v_cache)[hs * 32u + lane]);
+            }
+        } else {
+            for (int it = i_beg; it < i_end; ++it) {
+                const int t = resolve_t(it);
+                const size_t hs = static_cast<size_t>(t) * kQ4QsaNKV + hkv;
+                const bool from_pfx = USE_PREFIX && (t < prefix_len);
+                step_fp4(
+                    t,
+                    f16_to_f32((from_pfx ? pk_scales : k_scales)[hs * 8u + grp]),
+                    f16_to_f32((from_pfx ? pv_scales : v_scales)[hs * 8u + grp]),
+                    reinterpret_cast<const uint32_t*>(from_pfx ? pk_cache : k_cache)[hs * 32u + lane],
+                    reinterpret_cast<const uint32_t*>(from_pfx ? pv_cache : v_cache)[hs * 32u + lane]);
+            }
         }
     } else {
-        for (int it = i_beg; it < i_end; ++it) {
-            const int raw_t = use_sparse
-                ? ((it < 2048) ? (sel_blocks[it >> 2] * 4 + (it & 3)) : ((n_blocks << 2) + (it - 2048)))
-                : it;
-            const int t = (tree_base_pos >= 0 && raw_t >= tree_base_pos)
-                ? (tree_base_pos + static_cast<int>(
-                    (((raw_t - tree_base_pos) < 8)
-                        ? (anc_lo >> ((raw_t - tree_base_pos) * 4))
-                        : (anc_hi >> ((raw_t - tree_base_pos - 8) * 4))) & 0xFu))
-                : ((skip_d > 0 && raw_t > fork_pos) ? (raw_t + skip_d) : raw_t);
-            const size_t hs = static_cast<size_t>(t) * kQ4QsaNKV + hkv;
-            const bool from_pfx = USE_PREFIX && (t < prefix_len);
-            const float ks = f16_to_f32((from_pfx ? pk_scales : k_scales)[hs]);
-            const float vs = f16_to_f32((from_pfx ? pv_scales : v_scales)[hs]);
-            const uint2 kw2 = reinterpret_cast<const uint2*>(from_pfx ? pk_cache : k_cache)[hs * 32u + lane];
-            const uint2 vw2 = reinterpret_cast<const uint2*>(from_pfx ? pv_cache : v_cache)[hs * 32u + lane];
-
+        auto step_i8 = [&](int t, float ks, float vs, uint2 kw2, uint2 vw2) {
             float dot = 0.0f;
             dot = fmaf(qv[0], static_cast<float>(static_cast<int8_t>(kw2.x & 0xFFu)) * ks,         dot);
             dot = fmaf(qv[1], static_cast<float>(static_cast<int8_t>((kw2.x >> 8) & 0xFFu)) * ks,  dot);
@@ -2804,6 +2851,49 @@ __device__ __forceinline__ void q4_qsa_attn_decode_body(
             acc[7] = fmaf(acc[7], exp_old, ev * static_cast<float>(static_cast<int8_t>((vw2.y >> 24) & 0xFFu)));
             l = fmaf(l, exp_old, exp_cur);
             m = m_new;
+        };
+        if (prefetch_u4) {
+            int it = i_beg;
+            for (; it + 3 < i_end; it += 4) {
+                int ts[4];
+                float kss[4], vss[4];
+                uint2 kw2s[4], vw2s[4];
+                #pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    ts[u] = resolve_t(it + u);
+                    const size_t hs = static_cast<size_t>(ts[u]) * kQ4QsaNKV + hkv;
+                    const bool from_pfx = USE_PREFIX && (ts[u] < prefix_len);
+                    kss[u] = f16_to_f32((from_pfx ? pk_scales : k_scales)[hs]);
+                    vss[u] = f16_to_f32((from_pfx ? pv_scales : v_scales)[hs]);
+                    kw2s[u] = reinterpret_cast<const uint2*>(from_pfx ? pk_cache : k_cache)[hs * 32u + lane];
+                    vw2s[u] = reinterpret_cast<const uint2*>(from_pfx ? pv_cache : v_cache)[hs * 32u + lane];
+                }
+                #pragma unroll
+                for (int u = 0; u < 4; ++u) step_i8(ts[u], kss[u], vss[u], kw2s[u], vw2s[u]);
+            }
+            for (; it < i_end; ++it) {
+                const int t = resolve_t(it);
+                const size_t hs = static_cast<size_t>(t) * kQ4QsaNKV + hkv;
+                const bool from_pfx = USE_PREFIX && (t < prefix_len);
+                step_i8(
+                    t,
+                    f16_to_f32((from_pfx ? pk_scales : k_scales)[hs]),
+                    f16_to_f32((from_pfx ? pv_scales : v_scales)[hs]),
+                    reinterpret_cast<const uint2*>(from_pfx ? pk_cache : k_cache)[hs * 32u + lane],
+                    reinterpret_cast<const uint2*>(from_pfx ? pv_cache : v_cache)[hs * 32u + lane]);
+            }
+        } else {
+            for (int it = i_beg; it < i_end; ++it) {
+                const int t = resolve_t(it);
+                const size_t hs = static_cast<size_t>(t) * kQ4QsaNKV + hkv;
+                const bool from_pfx = USE_PREFIX && (t < prefix_len);
+                step_i8(
+                    t,
+                    f16_to_f32((from_pfx ? pk_scales : k_scales)[hs]),
+                    f16_to_f32((from_pfx ? pv_scales : v_scales)[hs]),
+                    reinterpret_cast<const uint2*>(from_pfx ? pk_cache : k_cache)[hs * 32u + lane],
+                    reinterpret_cast<const uint2*>(from_pfx ? pv_cache : v_cache)[hs * 32u + lane]);
+            }
         }
     }
 
@@ -2934,6 +3024,7 @@ __device__ __forceinline__ void q4_qsa_attn_decode_dense_2q_body(
     float m1 = -__int_as_float(0x7f800000), l1 = 0.0f;
     const float scale = 0.0625f;
     const bool int_base2_max = (kv_int8 & kQ4KvFlagIntBase2Max) != 0;
+    const bool prefetch_u4 = (kv_int8 & kQ4KvFlagPrefetchU4) != 0;
     kv_int8 &= 0xFF;
 
     if (kv_int8 == 0) {

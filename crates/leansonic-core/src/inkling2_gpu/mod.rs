@@ -867,6 +867,7 @@ struct KernelFns {
     gqa_rel_sink_attn: CUfunction,
     gqa_attn_split: Option<CUfunction>,
     gqa_attn_split_i8: Option<CUfunction>,
+    gqa_attn_split_i8_u2: Option<CUfunction>,
     gqa_attn_split_dec: Option<CUfunction>,
     gqa_attn_combine: Option<CUfunction>,
     router_topk8: CUfunction,
@@ -904,6 +905,7 @@ struct KernelFns {
     prep_qkv_and_cache_ms: Option<CUfunction>,
     gqa_attn_split_dec_ms: Option<CUfunction>,
     gqa_attn_split_i8_ms: Option<CUfunction>,
+    gqa_attn_split_i8_u2_ms: Option<CUfunction>,
     gqa_attn_combine_q8_dyn_ms: Option<CUfunction>,
     short_conv4_ms: Option<CUfunction>,
     short_conv4_save_ms: Option<CUfunction>,
@@ -1544,6 +1546,7 @@ pub(super) struct Ink2HotEnv {
     pub draft_batch_unembed: bool,
     pub single_sweep_min_ctx: Option<usize>,
     pub no_verify_tc16: bool,
+    pub split_i8_u2: bool,
 }
 
 impl Ink2HotEnv {
@@ -1571,6 +1574,7 @@ impl Ink2HotEnv {
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok()),
             no_verify_tc16: std::env::var("LEANSONIC_NO_VERIFY_TC16").is_ok_and(|v| v == "1"),
+            split_i8_u2: std::env::var("LEANSONIC_INK2_SPLIT_I8_U2").ok().as_deref() == Some("1"),
         }
     }
 }
