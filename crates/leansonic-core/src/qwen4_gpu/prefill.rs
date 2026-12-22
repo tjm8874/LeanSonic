@@ -1649,6 +1649,25 @@ impl Qwen4GpuEngine {
                     snap_gdn,
                 )?;
 
+                // Issue `#1348` (`#1262` cross-model rollout): on non-final chunks when MTP/DF2/snap/
+                // ragged/loop/calib/stager do not consume final-layer hidden states, break right after
+                // L39 QSA attention/KV write (0-ULP bit-exact, skips L39 MoE + shared MLP + HC post).
+                if self.hot_env.prefill_early_stop
+                    && crate::generated_low_ir::q4_prefill_skip_final_mlp_1348_ir(
+                        l as u64,
+                        is_last_chunk,
+                        self.mtp.is_some(),
+                        df2_tail.is_some(),
+                        end_of_chunk_snap || in_chunk_snap_local.is_some(),
+                        ragged.is_some(),
+                        loop_on,
+                        self.moe_calib_capture.borrow().is_some(),
+                        chunk_uses_stager,
+                    )
+                {
+                    break;
+                }
+
                 // MLP HC norm + mix (folding attention branch)
                 {
                     let _nvtx_hc = crate::nvtx_range!("Qwen4::Prefill::L{:02}::HC_MLP", l);

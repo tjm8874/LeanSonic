@@ -436,6 +436,7 @@ impl Qwen38GpuEngine {
         bb: &Qwen38BatchBuffers,
         ckpt: Option<&Qwen38VerifyRowCkpt>,
         b_count: usize,
+        early_stop_final_mlp: bool,
     ) -> Result<(), String> {
         let b_u32 = b_count as u32;
         let mut bc = b_count as i32;
@@ -1680,6 +1681,20 @@ impl Qwen38GpuEngine {
                         }
                     }
                 }
+            }
+
+            // Issue `#1348` (`#1262` cross-model rollout): on non-final `prefill_tokens` chunks
+            // (`NoLogitsEarlyStop`) when DMTP taps and loop adapter are inactive, break right after
+            // L47 QSA attention/KV write (0-ULP exact, skips L47 512-expert MoE + shared MLP + HC).
+            if self.hot_env.prefill_early_stop
+                && crate::generated_low_ir::q38_prefill_skip_final_mlp_1348_ir(
+                    l_idx as u64,
+                    early_stop_final_mlp,
+                    self.dmtp_taps.as_ref().is_some_and(|h| h.enabled),
+                    loop_on,
+                )
+            {
+                break;
             }
 
             let mlp_packed =

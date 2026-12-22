@@ -1939,6 +1939,9 @@ struct Qwen38VerifyRowCkpt {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BatchLogitMode {
     NoLogits,
+    /// Issue `#1348`: non-final `prefill_tokens` chunk (no MTP consumer of final `d_b_hc`),
+    /// permitting Lean-verified early stop right after L47 QSA attention/KV write (`0-ULP`).
+    NoLogitsEarlyStop,
     LastLogitOnly,
     AllVerifyLogits,
 }
@@ -2129,6 +2132,7 @@ pub(crate) struct Q38HotEnvCache {
     pub hybrid_spilled_disabled: bool,
     pub hybrid_decode_disabled: bool,
     pub prefill_chunk_raw: Option<String>,
+    pub prefill_early_stop: bool,
 }
 
 impl Q38HotEnvCache {
@@ -2171,6 +2175,10 @@ impl Q38HotEnvCache {
             hybrid_decode_disabled: std::env::var("LEANSONIC_HYBRID_DECODE")
                 .is_ok_and(|v| v == "0"),
             prefill_chunk_raw: std::env::var("Q38_PREFILL_CHUNK").ok(),
+            prefill_early_stop: std::env::var("LEANSONIC_PREFILL_EARLY_STOP")
+                .ok()
+                .as_deref()
+                != Some("0"),
         }
     }
 }
@@ -2595,6 +2603,121 @@ mod cgroup_tests {
         assert!(
             mg_mod[idx..idx + 220].contains("OnceLock"),
             "mg_fused_scale_argmax_enabled must cache via OnceLock"
+        );
+    }
+
+    /// Issue `#1348` (`#1262` cross-model rollout): verify Lean 4 LowRustIR early-stop guards for
+    /// Qwen4 (L39), Qwen3.8 (L47), and Mistral-5-Nano (Block 39) fail closed on final chunks and
+    /// whenever MTP / DFlash2 / DMTP / loop / snap / ragged / calib / stager consume final states.
+    #[test]
+    fn red_green_1348_nonfinal_prefill_early_stop_ssot() {
+        use crate::generated_low_ir::{
+            nc_prefill_skip_final_dense_1348_ir, q38_prefill_skip_final_mlp_1348_ir,
+            q4_prefill_skip_final_mlp_1348_ir,
+        };
+
+        // Qwen4 L39
+        assert!(q4_prefill_skip_final_mlp_1348_ir(
+            39, false, false, false, false, false, false, false, false
+        ));
+        assert!(!q4_prefill_skip_final_mlp_1348_ir(
+            38, false, false, false, false, false, false, false, false
+        ));
+        assert!(!q4_prefill_skip_final_mlp_1348_ir(
+            39, true, false, false, false, false, false, false, false
+        ));
+        assert!(!q4_prefill_skip_final_mlp_1348_ir(
+            39, false, true, false, false, false, false, false, false
+        ));
+        assert!(!q4_prefill_skip_final_mlp_1348_ir(
+            39, false, false, true, false, false, false, false, false
+        ));
+        assert!(!q4_prefill_skip_final_mlp_1348_ir(
+            39, false, false, false, true, false, false, false, false
+        ));
+        assert!(!q4_prefill_skip_final_mlp_1348_ir(
+            39, false, false, false, false, true, false, false, false
+        ));
+        assert!(!q4_prefill_skip_final_mlp_1348_ir(
+            39, false, false, false, false, false, true, false, false
+        ));
+        assert!(!q4_prefill_skip_final_mlp_1348_ir(
+            39, false, false, false, false, false, false, true, false
+        ));
+        assert!(!q4_prefill_skip_final_mlp_1348_ir(
+            39, false, false, false, false, false, false, false, true
+        ));
+
+        // Qwen3.8 L47
+        assert!(q38_prefill_skip_final_mlp_1348_ir(47, true, false, false));
+        assert!(!q38_prefill_skip_final_mlp_1348_ir(46, true, false, false));
+        assert!(!q38_prefill_skip_final_mlp_1348_ir(47, false, false, false));
+        assert!(!q38_prefill_skip_final_mlp_1348_ir(47, true, true, false));
+        assert!(!q38_prefill_skip_final_mlp_1348_ir(47, true, false, true));
+
+        // Mistral-5-Nano Block 39
+        assert!(nc_prefill_skip_final_dense_1348_ir(39, false, false));
+        assert!(!nc_prefill_skip_final_dense_1348_ir(38, false, false));
+        assert!(!nc_prefill_skip_final_dense_1348_ir(39, true, false));
+        assert!(!nc_prefill_skip_final_dense_1348_ir(39, false, true));
+    }
+
+    /// Physical Blackwell (`sm_120a`) `0-ULP` & `N=6` ABBA verification for `#1348`
+    /// (`#1262` non-final prefill early-stop on Qwen3.8 L47).
+    #[test]
+    #[ignore = "requires physical Blackwell GPU and canonical Qwen3.8 weights"]
+    fn gpu_1348_qwen38_prefill_early_stop_0ulp_abba() {
+        let rounds: usize = std::env::var("BENCH_1348_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let median_f64 = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|a, b| a.total_cmp(b));
+            v[v.len() / 2]
+        };
+        let dir = std::env::var("Q38_MODEL_DIR")
+            .unwrap_or_else(|_| "/models/canonical/qwen38-flist-3.5bpw".to_string());
+        let mut eng = Qwen38GpuEngine::load_from_dir(std::path::Path::new(&dir), 32768)
+            .expect("load Qwen38GpuEngine");
+        let prompt: Vec<u32> = (0usize..16384)
+            .map(|i| 100 + ((i.wrapping_mul(131) + 17) % 30_000) as u32)
+            .collect();
+        let run = |eng: &mut Qwen38GpuEngine, on: bool| -> (f64, Vec<u32>) {
+            eng.hot_env.prefill_early_stop = on;
+            eng.reset().unwrap();
+            let (first, ms) = eng.prefill_tokens(&prompt).unwrap();
+            let tps = (prompt.len() as f64) / (ms * 1e-3);
+            let mut out = vec![first];
+            let mut cur = first;
+            for _ in 0..8 {
+                cur = eng.forward_greedy_token(cur).unwrap();
+                out.push(cur);
+            }
+            (tps, out)
+        };
+        let (_, seq_a) = run(&mut eng, false);
+        let (_, seq_b) = run(&mut eng, true);
+        assert_eq!(seq_a, seq_b, "Qwen3.8 #1348 0-ULP mismatch!");
+        let (mut ta, mut tb, mut wins) = (Vec::new(), Vec::new(), 0usize);
+        for _ in 0..rounds {
+            let (a1, s1) = run(&mut eng, false);
+            let (b1, s2) = run(&mut eng, true);
+            let (b2, s3) = run(&mut eng, true);
+            let (a2, s4) = run(&mut eng, false);
+            assert_eq!(s1, seq_a);
+            assert_eq!(s2, seq_a);
+            assert_eq!(s3, seq_a);
+            assert_eq!(s4, seq_a);
+            if (b1 + b2) > (a1 + a2) {
+                wins += 1;
+            }
+            ta.extend_from_slice(&[a1, a2]);
+            tb.extend_from_slice(&[b1, b2]);
+        }
+        let (ma, mb) = (median_f64(&mut ta), median_f64(&mut tb));
+        println!(
+            "[1348-ABBA] Qwen3.8 16K prefill : A={ma:8.1} -> B={mb:8.1} tok/s ({:+.2}%, wins={wins}/{rounds}) 0-ULP=EXACT",
+            (mb - ma) / ma * 100.0
         );
     }
 }
