@@ -381,6 +381,75 @@ theorem ir_hardening_guards_1238_exact (depth : Nat) (nonEmpty noNul noBackslash
   have h64 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat grammarMaxJsonSchemaDepth1238 = 64 := by decide
   simp [evalBool, evalU64, h64]
 
+/-! ## 7. Issue #1337: Fail-Closed JSON Schema Unsupported Constraint SSOT (`basalt#3897`) -/
+
+/-- Supported structural and annotation JSON Schema keywords handled by `grammar.rs`. -/
+def grammarSupportedSchemaKeywords1337 : List String :=
+  [ "$schema", "$id", "$defs", "definitions", "$ref", "$comment"
+  , "title", "description", "default", "examples"
+  , "const", "enum", "anyOf", "oneOf", "type"
+  , "properties", "required", "additionalProperties", "items" ]
+
+/-- Single-source-of-truth list of JSON Schema constraint keywords that `grammar.rs`
+    cannot currently enforce in its DFA/bitset compiler and MUST reject fail-closed
+    (HTTP 400) rather than silently degrading to `String` or `AnyJsonObject` (`#1337`). -/
+def grammarUnsupportedConstraintKeywords1337 : List String :=
+  [ "pattern", "minLength", "maxLength", "format", "contentEncoding", "contentMediaType"
+  , "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"
+  , "minItems", "maxItems", "uniqueItems", "prefixItems", "contains", "minContains", "maxContains"
+  , "minProperties", "maxProperties", "patternProperties", "propertyNames"
+  , "dependentRequired", "dependentSchemas", "dependencies"
+  , "unevaluatedProperties", "unevaluatedItems"
+  , "allOf", "not", "if", "then", "else" ]
+
+/-- Spec predicate: a JSON Schema node must be rejected fail-closed iff it contains at least one
+    unsupported constraint keyword OR a non-empty `additionalProperties` sub-schema object. -/
+def grammarRejectUnsupported1337Spec (unsupportedCount : Nat) (nonEmptyAddlPropsObj : Bool) : Bool :=
+  decide (0 < unsupportedCount) || nonEmptyAddlPropsObj
+
+def irGrammarRejectUnsupported1337Expr : BoolExpr :=
+  .or (.lt (.lit 0) (.var "unsupported_count")) (.var "non_empty_addl_props_obj")
+
+def irGrammarRejectUnsupported1337Fn : FnDecl :=
+  { name := "grammar_reject_unsupported_constraint_1337_ir"
+    doc := "Lean SSOT #1337: fail-closed reject when unsupported JSON Schema constraints or non-empty additionalProperties sub-schema are present."
+    params := [("unsupported_count", .u64), ("non_empty_addl_props_obj", .bool)]
+    body := .retBool irGrammarRejectUnsupported1337Expr }
+
+/-- Supported and unsupported JSON Schema keyword sets are strictly disjoint and duplicate-free (`#1337`). -/
+theorem grammar_schema_keywords_disjoint_and_nodup_1337 :
+    grammarSupportedSchemaKeywords1337.Nodup ∧
+    grammarUnsupportedConstraintKeywords1337.Nodup ∧
+    grammarUnsupportedConstraintKeywords1337.all (fun k => !grammarSupportedSchemaKeywords1337.contains k) = true ∧
+    grammarUnsupportedConstraintKeywords1337.length = 32 := by
+  decide
+
+/-- Fail-closed non-degradation theorem (`#1337`): any schema node with `unsupportedCount > 0`
+    or a non-empty `additionalProperties` object sub-schema is strictly rejected (`true`),
+    while clean supported nodes (`0`, `false`) are strictly admitted (`false`). -/
+theorem grammar_unsupported_constraint_fail_closed_1337
+    (unsupportedCount : Nat) (nonEmptyAddlPropsObj : Bool) :
+    (0 < unsupportedCount → grammarRejectUnsupported1337Spec unsupportedCount nonEmptyAddlPropsObj = true) ∧
+    (nonEmptyAddlPropsObj = true → grammarRejectUnsupported1337Spec unsupportedCount nonEmptyAddlPropsObj = true) ∧
+    (unsupportedCount = 0 → nonEmptyAddlPropsObj = false →
+      grammarRejectUnsupported1337Spec unsupportedCount nonEmptyAddlPropsObj = false) := by
+  unfold grammarRejectUnsupported1337Spec
+  refine ⟨fun h => ?_, fun h => ?_, fun h0 hf => ?_⟩
+  · simp [h]
+  · simp [h]
+  · simp [h0, hf]
+
+/-- Exact `LowRustIR` soundness for `grammar_reject_unsupported_constraint_1337_ir` (`#1337`). -/
+theorem ir_grammar_reject_unsupported_1337_exact
+    (unsupportedCount : Nat) (nonEmptyAddlPropsObj : Bool) :
+    evalBool
+      { u64Val := fun s => if s == "unsupported_count" then unsupportedCount else 0
+        boolVal := fun s => if s == "non_empty_addl_props_obj" then nonEmptyAddlPropsObj else false }
+      irGrammarRejectUnsupported1337Expr =
+    grammarRejectUnsupported1337Spec unsupportedCount nonEmptyAddlPropsObj := by
+  have h0 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 0 = 0 := by decide
+  simp [irGrammarRejectUnsupported1337Expr, grammarRejectUnsupported1337Spec, evalBool, evalU64, h0]
+
 def dflash2FlistGrammarSsot1153Fns : List FnDecl :=
   [ irDf2NonzeroLen1153Fn
   , irDf2IdxInBounds1153Fn
@@ -405,6 +474,7 @@ def dflash2FlistGrammarSsot1153Fns : List FnDecl :=
   , irGrammarBucketUsesSecondByte1153Fn
   , irGrammarByteIsPrintable1153Fn
   , irGrammarSchemaDepthExceeded1238Fn
-  , irShardNameSafe1238Fn ]
+  , irShardNameSafe1238Fn
+  , irGrammarRejectUnsupported1337Fn ]
 
 end LeanSonic.Proofs.Dflash2FlistGrammarSsot1153

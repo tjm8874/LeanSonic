@@ -463,6 +463,9 @@ def emitRustSpec : String :=
     , "pub const GRAMMAR_MAX_JSON_SCHEMA_REF_DEPTH_SSOT: usize = " ++ toString LeanSonic.Proofs.Dflash2FlistGrammarSsot1153.grammarMaxJsonSchemaRefDepth1153 ++ ";"
     , "pub const GRAMMAR_MAX_JSON_SCHEMA_DEPTH_SSOT: usize = " ++ toString LeanSonic.Proofs.Dflash2FlistGrammarSsot1153.grammarMaxJsonSchemaDepth1238 ++ ";"
     , "pub const GRAMMAR_SECOND_BYTE_INDEX_MIN_BUCKET_SSOT: usize = " ++ toString LeanSonic.Proofs.Dflash2FlistGrammarSsot1153.grammarSecondByteIndexMinBucket1153 ++ ";"
+    , "/// Issue #1337: Lean 4 SSOT list of unsupported JSON Schema constraint keywords (fail-closed HTTP 400)."
+    , "pub const GRAMMAR_UNSUPPORTED_SCHEMA_CONSTRAINTS_1337_SSOT: &[&str] = &[\n" ++
+        String.intercalate "\n" (LeanSonic.Proofs.Dflash2FlistGrammarSsot1153.grammarUnsupportedConstraintKeywords1337.map (fun s => "    \"" ++ s ++ "\",")) ++ "\n];"
     , ""
     , "// Issue #1146: REAP Binary Direct-Slice Expert Pruning & Opt-In Dynamic Routing Cutoff"
     , "pub const REAP_ROUTING_BPS_SCALE_SSOT: u64 = " ++ toString LeanSonic.Proofs.ReapExpertPruning1146.reapRoutingBpsScale1146 ++ ";"

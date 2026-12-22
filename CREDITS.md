@@ -1774,3 +1774,11 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   preserving exact sequential online-softmax reduction order, formally proved bit-exact (`0-ULP`)
   via ordered index-trace equivalence (`nc_dsa_mqa_unroll4_exact_trace_eq_1331`) in
   `spec/LeanSonic/Proofs/NemoChonkVerifyIdxShare1292.lean`; authored completely from scratch.
+- **Fail-Closed JSON Schema Constraint Rejection (`jesdga95/basalt` Issue `#3897`, MIT License; LeanSonic `#1337`):**
+  Clean-room problem-discovery credit for catching silent degradation of unsupported JSON Schema
+  constraint keywords (`pattern`, `minLength`, `minimum`, `allOf`, `not`, non-empty
+  `additionalProperties` sub-schema objects) to `String` / `AnyJsonObject` under HTTP 200.
+  LeanSonic's Lean 4 SSOT disjointness & fail-closed theorems
+  (`spec/LeanSonic/Proofs/ServingAndPrompt/Dflash2FlistGrammarSsot1153.lean`), one-way generated
+  `GRAMMAR_UNSUPPORTED_SCHEMA_CONSTRAINTS_1337_SSOT` / `grammar_reject_unsupported_constraint_1337_ir`,
+  and fail-closed `grammar.rs` rejection were authored completely from scratch; zero external code copied.
