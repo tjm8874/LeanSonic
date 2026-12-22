@@ -217,11 +217,13 @@ impl FfiProvenanceTracker {
             .get(&tag_id)
             .copied()
             .ok_or_else(|| format!("unregistered FFI provenance tag {tag_id}"))?;
-        let active_span = self.inflight.iter().find(|s| s.tag_id == tag_id).copied();
-        let (in_flight, span_is_mut) = match active_span {
-            Some(s) => (true, s.is_mut),
-            None => (false, false),
-        };
+        let (in_flight, span_is_mut) = self
+            .inflight
+            .iter()
+            .filter(|s| s.tag_id == tag_id)
+            .fold((false, false), |(_, any_mut), s| {
+                (true, any_mut || s.is_mut)
+            });
         if !ffi_reborrow_allowed_1318_ir(
             cur_perm.to_code(),
             in_flight,
