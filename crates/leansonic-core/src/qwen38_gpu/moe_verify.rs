@@ -1056,11 +1056,12 @@ impl Qwen38GpuEngine {
         } else {
             None
         };
-        self.enqueue_batch_48_layers(stream, bb, ckpt_ref, b_count)?;
+        let early_stop_final_mlp = mode == BatchLogitMode::NoLogitsEarlyStop;
+        self.enqueue_batch_48_layers(stream, bb, ckpt_ref, b_count, early_stop_final_mlp)?;
 
         let mut out_ids = Vec::new();
         match mode {
-            BatchLogitMode::NoLogits => {
+            BatchLogitMode::NoLogits | BatchLogitMode::NoLogitsEarlyStop => {
                 let (mut pos_p, mut delta) = (self.d_pos.ptr, b_count as i32);
                 let mut p_add = kargs![pos_p, delta];
                 self.launch_kern(

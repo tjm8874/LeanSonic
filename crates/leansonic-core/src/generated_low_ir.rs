@@ -5817,6 +5817,30 @@ pub const fn mg_prefill_stop_after_last_kv_1262_ir(prefill_kv_only: bool, run_lm
     (prefill_kv_only && ((!(run_lm_head)) && ((!(batched_slots)) && ((!(use_basin_stage)) && ((layer) == (51u64))))))
 }
 
+/// SSOT #1348: true iff Qwen4 non-final prefill chunk may break right after L39 QSA attention/KV write.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_prefill_skip_final_mlp_1348_ir(layer: u64, is_last_chunk: bool, has_mtp: bool, has_df2_tail: bool, has_snap: bool, is_ragged: bool, loop_on: bool, calib_on: bool, uses_stager: bool) -> bool {
+    (((layer) == (39u64)) && ((!(is_last_chunk)) && ((!(has_mtp)) && ((!(has_df2_tail)) && ((!(has_snap)) && ((!(is_ragged)) && ((!(loop_on)) && ((!(calib_on)) && (!(uses_stager))))))))))
+}
+
+/// SSOT #1348: true iff Qwen3.8 non-final prefill chunk (NoLogitsEarlyStop) may break right after L47 QSA attention/KV write.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_prefill_skip_final_mlp_1348_ir(layer: u64, early_stop_mode: bool, has_dmtp_taps: bool, loop_on: bool) -> bool {
+    (((layer) == (47u64)) && (early_stop_mode && ((!(has_dmtp_taps)) && (!(loop_on)))))
+}
+
+/// SSOT #1348: true iff NemoChonk non-final macro-prefill chunk may skip Block-39 Dense FFN after DSA KV write.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_prefill_skip_final_dense_1348_ir(block_idx: u64, is_last_macro: bool, sync_mtp_active: bool) -> bool {
+    (((block_idx) == (39u64)) && ((!(is_last_macro)) && (!(sync_mtp_active))))
+}
+
 /// SSOT #1260: routes solo verify buckets b in {2..16} (Global + SWA) and b == 1 (Global) to Split-KV TC attention.
 #[inline]
 #[rustfmt::skip]

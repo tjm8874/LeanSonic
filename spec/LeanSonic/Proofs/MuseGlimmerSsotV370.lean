@@ -320,6 +320,59 @@ def irMgPrefillStopAfterLastKv1262Fn : FnDecl :=
             (.and (.not (.var "use_basin_stage"))
               (.eq (.var "layer") (.lit (mgNumLayers - 1))))))) }
 
+/-- Issue `#1348`: Cross-model `#1262` non-final prefill final-layer early-stop for `Qwen4` (L39). -/
+def irQ4PrefillSkipFinalMlp1348Fn : FnDecl :=
+  { name := "q4_prefill_skip_final_mlp_1348_ir"
+    doc := "SSOT #1348: true iff Qwen4 non-final prefill chunk may break right after L39 QSA attention/KV write."
+    params :=
+      [ ("layer", .u64)
+      , ("is_last_chunk", .bool)
+      , ("has_mtp", .bool)
+      , ("has_df2_tail", .bool)
+      , ("has_snap", .bool)
+      , ("is_ragged", .bool)
+      , ("loop_on", .bool)
+      , ("calib_on", .bool)
+      , ("uses_stager", .bool) ]
+    body := .retBool
+      (.and (.eq (.var "layer") (.lit 39))
+        (.and (.not (.var "is_last_chunk"))
+          (.and (.not (.var "has_mtp"))
+            (.and (.not (.var "has_df2_tail"))
+              (.and (.not (.var "has_snap"))
+                (.and (.not (.var "is_ragged"))
+                  (.and (.not (.var "loop_on"))
+                    (.and (.not (.var "calib_on"))
+                      (.not (.var "uses_stager")))))))))) }
+
+/-- Issue `#1348`: Cross-model `#1262` non-final prefill final-layer early-stop for `Qwen3.8` (L47). -/
+def irQ38PrefillSkipFinalMlp1348Fn : FnDecl :=
+  { name := "q38_prefill_skip_final_mlp_1348_ir"
+    doc := "SSOT #1348: true iff Qwen3.8 non-final prefill chunk (NoLogitsEarlyStop) may break right after L47 QSA attention/KV write."
+    params :=
+      [ ("layer", .u64)
+      , ("early_stop_mode", .bool)
+      , ("has_dmtp_taps", .bool)
+      , ("loop_on", .bool) ]
+    body := .retBool
+      (.and (.eq (.var "layer") (.lit 47))
+        (.and (.var "early_stop_mode")
+          (.and (.not (.var "has_dmtp_taps"))
+            (.not (.var "loop_on"))))) }
+
+/-- Issue `#1348`: Cross-model `#1262` non-final macro-prefill final-block Dense FFN skip for `Mistral-5-Nano` (Block 39). -/
+def irNcPrefillSkipFinalDense1348Fn : FnDecl :=
+  { name := "nc_prefill_skip_final_dense_1348_ir"
+    doc := "SSOT #1348: true iff NemoChonk non-final macro-prefill chunk may skip Block-39 Dense FFN after DSA KV write."
+    params :=
+      [ ("block_idx", .u64)
+      , ("is_last_macro", .bool)
+      , ("sync_mtp_active", .bool) ]
+    body := .retBool
+      (.and (.eq (.var "block_idx") (.lit 39))
+        (.and (.not (.var "is_last_macro"))
+          (.not (.var "sync_mtp_active")))) }
+
 /-- Solo DFlash-2 Split-KV TC attention guard (`#1260`): routes all buckets `b ∈ {2,4,8,16}`
     on both Global and SWA layers (plus `b == 1` on Global) into `mg_gqa16_splitkv_part_tc`,
     halving Global KV cache reads (`grid.y = 1`) whenever `b <= 8`. -/
@@ -501,6 +554,9 @@ def museGlimmerSsotV370Fns : List FnDecl :=
   , irMgShouldDeferLongPromptV370Fn
   , irMgInterleaveBurstStepsV370Fn
   , irMgPrefillStopAfterLastKv1262Fn
+  , irQ4PrefillSkipFinalMlp1348Fn
+  , irQ38PrefillSkipFinalMlp1348Fn
+  , irNcPrefillSkipFinalDense1348Fn
   , irMgUseSoloSplitkvVerify1260Fn
   , irMgUseSoloW4a4Fused1260Fn
   , irMgUseLtLmHead1260Fn
@@ -746,6 +802,64 @@ theorem ir_mg_prefill_stop_strictly_after_all_df2_taps_1262 :
     ∀ t ∈ [1, 13, 25, 37, 49], t < mgNumLayers - 1 := by
   unfold mgNumLayers
   decide
+
+theorem ir_q4_prefill_skip_only_final_nonlast_1348 (env : Env)
+    (hOn : evalBool env (match irQ4PrefillSkipFinalMlp1348Fn.body with
+      | .retBool e => e | .retU64 _ => .lit false) = true) :
+    env.u64Val "layer" = 39 ∧
+    env.boolVal "is_last_chunk" = false ∧
+    env.boolVal "has_mtp" = false ∧
+    env.boolVal "has_df2_tail" = false ∧
+    env.boolVal "has_snap" = false ∧
+    env.boolVal "is_ragged" = false ∧
+    env.boolVal "loop_on" = false ∧
+    env.boolVal "calib_on" = false ∧
+    env.boolVal "uses_stager" = false := by
+  simp [irQ4PrefillSkipFinalMlp1348Fn, evalBool, evalU64, u64MaxNat] at hOn
+  rcases hOn with ⟨hL, hLast, hMtp, hDf2, hSnap, hRag, hLoop, hCal, hStg⟩
+  exact ⟨hL, hLast, hMtp, hDf2, hSnap, hRag, hLoop, hCal, hStg⟩
+
+theorem ir_q4_prefill_skip_blocked_on_last_or_mtp_1348 (env : Env)
+    (hBlock : env.boolVal "is_last_chunk" = true ∨ env.boolVal "has_mtp" = true ∨ env.boolVal "has_df2_tail" = true) :
+    evalBool env (match irQ4PrefillSkipFinalMlp1348Fn.body with
+      | .retBool e => e | .retU64 _ => .lit false) = false := by
+  simp only [irQ4PrefillSkipFinalMlp1348Fn, evalBool, evalU64, u64MaxNat]
+  rcases hBlock with h | h | h <;> simp [h]
+
+theorem ir_q38_prefill_skip_only_final_early_stop_1348 (env : Env)
+    (hOn : evalBool env (match irQ38PrefillSkipFinalMlp1348Fn.body with
+      | .retBool e => e | .retU64 _ => .lit false) = true) :
+    env.u64Val "layer" = 47 ∧
+    env.boolVal "early_stop_mode" = true ∧
+    env.boolVal "has_dmtp_taps" = false ∧
+    env.boolVal "loop_on" = false := by
+  simp [irQ38PrefillSkipFinalMlp1348Fn, evalBool, evalU64, u64MaxNat] at hOn
+  rcases hOn with ⟨hL, hMode, hDmtp, hLoop⟩
+  exact ⟨hL, hMode, hDmtp, hLoop⟩
+
+theorem ir_q38_prefill_skip_blocked_without_mode_or_dmtp_1348 (env : Env)
+    (hBlock : env.boolVal "early_stop_mode" = false ∨ env.boolVal "has_dmtp_taps" = true ∨ env.boolVal "loop_on" = true) :
+    evalBool env (match irQ38PrefillSkipFinalMlp1348Fn.body with
+      | .retBool e => e | .retU64 _ => .lit false) = false := by
+  simp only [irQ38PrefillSkipFinalMlp1348Fn, evalBool, evalU64, u64MaxNat]
+  rcases hBlock with h | h | h <;> simp [h]
+
+theorem ir_nc_prefill_skip_only_final_nonmtp_1348 (env : Env)
+    (hOn : evalBool env (match irNcPrefillSkipFinalDense1348Fn.body with
+      | .retBool e => e | .retU64 _ => .lit false) = true) :
+    env.u64Val "block_idx" = 39 ∧
+    env.boolVal "is_last_macro" = false ∧
+    env.boolVal "sync_mtp_active" = false := by
+  simp [irNcPrefillSkipFinalDense1348Fn, evalBool, evalU64, u64MaxNat] at hOn
+  rcases hOn with ⟨hB, hLast, hMtp⟩
+  exact ⟨hB, hLast, hMtp⟩
+
+theorem ir_nc_prefill_skip_blocked_on_last_or_mtp_1348 (env : Env)
+    (hBlock : env.boolVal "is_last_macro" = true ∨ env.boolVal "sync_mtp_active" = true) :
+    evalBool env (match irNcPrefillSkipFinalDense1348Fn.body with
+      | .retBool e => e | .retU64 _ => .lit false) = false := by
+  simp only [irNcPrefillSkipFinalDense1348Fn, evalBool, evalU64, u64MaxNat]
+  rcases hBlock with h | h <;> simp [h]
 
 theorem ir_mg_solo_verify_bucket_bounds_1260 (env : Env) :
     let w := evalU64 env (match irMgSoloVerifyBucketWidth1260Fn.body with

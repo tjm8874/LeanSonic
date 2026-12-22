@@ -1151,7 +1151,7 @@ impl Qwen38GpuEngine {
                 let g = CapturedGraphExec::capture(&self.ctx, |stream| {
                     let bb = self.batch_bufs.as_ref().unwrap();
                     let ckpt_ref = self.verify_ckpt.as_ref();
-                    self.enqueue_batch_48_layers(stream, bb, ckpt_ref, b)?;
+                    self.enqueue_batch_48_layers(stream, bb, ckpt_ref, b, false)?;
                     self.enqueue_verify_logits_tail(stream, bb, b)
                 })?;
                 if self.ssm_parity == 0 {
@@ -1238,7 +1238,7 @@ impl Qwen38GpuEngine {
                 let end = (cursor + width).min(n);
                 let slice = &prompt_ids[cursor..end];
                 if end < n {
-                    let _ = self.forward_batch_chunk(slice, BatchLogitMode::NoLogits)?;
+                    let _ = self.forward_batch_chunk(slice, BatchLogitMode::NoLogitsEarlyStop)?;
                 } else {
                     let out = self.forward_batch_chunk(slice, BatchLogitMode::LastLogitOnly)?;
                     if self.basin_kv.is_some() {

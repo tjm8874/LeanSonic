@@ -1980,6 +1980,19 @@ impl NemoChonkGpuEngine {
                         s += sb;
                     }
 
+                    // Issue `#1348` (`#1262` cross-model rollout): on non-final macro-chunks when
+                    // MTP KV sync is inactive, break right after Block-39 DSA KV/Indexer write
+                    // (0-ULP exact, skips Block-39 Dense FFN `w1/w2` + writeback on dead streams).
+                    let skip_final_dense = self.prefill_early_stop
+                        && crate::generated_low_ir::nc_prefill_skip_final_dense_1348_ir(
+                            bi as u64,
+                            is_last_macro,
+                            sync_mtp_kv && self.mtp.is_some(),
+                        );
+                    if skip_final_dense {
+                        break;
+                    }
+
                     // 2c. FFN (None / Dense / Wave-Grouped MoE TC + Overlapped Cold H2D!)
                     match &self.blocks[bi].ffn {
                         FfnGpu::None => {}

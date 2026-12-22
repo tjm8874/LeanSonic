@@ -844,6 +844,7 @@ pub struct NemoChonkGpuEngine {
     mtp_adaptive_tau: f32,
     // Issue #1346 / #1339: batched B-row Split-KV INT8 MQA u4 + merge in long-context MTP verify (0 B extra VRAM).
     verify_mqa_batch: bool,
+    prefill_early_stop: bool,
     prompt_history: Vec<u32>,
     ssm_parity: usize,
     verify_graphs: [[[Option<CapturedGraphExec>; 2]; 2]; 3],
@@ -1685,6 +1686,10 @@ impl NemoChonkGpuEngine {
                 std::env::var("LEANSONIC_NC_VERIFY_MQA_BATCH").as_deref(),
                 Ok("0") | Ok("false")
             ),
+            prefill_early_stop: std::env::var("LEANSONIC_PREFILL_EARLY_STOP")
+                .ok()
+                .as_deref()
+                != Some("0"),
             prompt_history: Vec::new(),
             ssm_parity: 0,
             verify_graphs: Default::default(),
@@ -1755,6 +1760,10 @@ impl NemoChonkGpuEngine {
 
     pub fn set_mtp_adaptive_tau(&mut self, tau: f32) {
         self.mtp_adaptive_tau = tau;
+    }
+
+    pub fn set_prefill_early_stop(&mut self, enable: bool) {
+        self.prefill_early_stop = enable;
     }
 
     #[inline]
@@ -9306,5 +9315,64 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Physical Blackwell (`sm_120a`) `0-ULP` & `N=6` ABBA verification for `#1348`
+    /// (`#1262` non-final prefill early-stop on Mistral-5-Nano Block 39).
+    #[test]
+    #[ignore = "requires physical Blackwell GPU and canonical Mistral-5-Nano weights"]
+    fn gpu_1348_nemochonk_prefill_early_stop_0ulp_abba() {
+        let rounds: usize = std::env::var("BENCH_1348_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let median_f64 = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|a, b| a.total_cmp(b));
+            v[v.len() / 2]
+        };
+        let dir = std::env::var("NC_MODEL_DIR")
+            .unwrap_or_else(|_| "/models/canonical/nemochonk-nano-95b-a7b-preview".to_string());
+        let mut eng = NemoChonkGpuEngine::load_from_dir(Path::new(&dir), 36864)
+            .expect("load NemoChonkGpuEngine");
+        let prompt: Vec<u32> = (0usize..32768)
+            .map(|i| 100 + ((i.wrapping_mul(131) + 17) % 30_000) as u32)
+            .collect();
+        let run = |eng: &mut NemoChonkGpuEngine, on: bool| -> (f64, Vec<u32>) {
+            eng.set_prefill_early_stop(on);
+            let t0 = Instant::now();
+            let first = eng.prefill_macro_chunked(&prompt, false).unwrap();
+            let tps = (prompt.len() as f64) / t0.elapsed().as_secs_f64();
+            let mut out = vec![first];
+            let mut cur = first;
+            for _ in 0..8 {
+                cur = eng.forward_token(cur, true).unwrap().unwrap();
+                out.push(cur);
+            }
+            (tps, out)
+        };
+        let (_, seq_a) = run(&mut eng, false);
+        let (_, seq_b) = run(&mut eng, true);
+        assert_eq!(seq_a, seq_b, "Mistral-5 #1348 0-ULP mismatch!");
+        let (mut ta, mut tb, mut wins) = (Vec::new(), Vec::new(), 0usize);
+        for _ in 0..rounds {
+            let (a1, s1) = run(&mut eng, false);
+            let (b1, s2) = run(&mut eng, true);
+            let (b2, s3) = run(&mut eng, true);
+            let (a2, s4) = run(&mut eng, false);
+            assert_eq!(s1, seq_a);
+            assert_eq!(s2, seq_a);
+            assert_eq!(s3, seq_a);
+            assert_eq!(s4, seq_a);
+            if (b1 + b2) > (a1 + a2) {
+                wins += 1;
+            }
+            ta.extend_from_slice(&[a1, a2]);
+            tb.extend_from_slice(&[b1, b2]);
+        }
+        let (ma, mb) = (median_f64(&mut ta), median_f64(&mut tb));
+        println!(
+            "[1348-ABBA] Mistral-5 32K prefill: A={ma:8.1} -> B={mb:8.1} tok/s ({:+.2}%, wins={wins}/{rounds}) 0-ULP=EXACT",
+            (mb - ma) / ma * 100.0
+        );
     }
 }
