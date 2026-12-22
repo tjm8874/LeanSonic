@@ -6657,6 +6657,30 @@ pub const fn serving_tools_inject_active_1352_ir(has_tools: bool, tool_choice_no
     (has_tools && (!(tool_choice_none)))
 }
 
+/// SSOT #1367: keep mid-conversation system/developer turns inline as [INST] once any non-system turn has appeared, preserving leading TOK_SYS Prefix Reuse.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_inline_system_role_1367_ir(is_system_role: bool, seen_non_system: bool) -> bool {
+    (is_system_role && seen_non_system)
+}
+
+/// SSOT #1367: token-ID-only Tekken v15 channel state transition (0=Visible, 1=Reasoning, 2=ToolName, 3=ToolArgs), immune to ordinary BPE literal strings.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_channel_next_state_1367_ir(cur_state: u64, tok: u64, tok_tool_calls: u64, tok_args: u64, tools_active: bool) -> u64 {
+    (if ((tok) == (34u64)) { 1u64 } else { (if ((tok) == (35u64)) { 0u64 } else { (if (tools_active && (((0u64) < (tok_tool_calls)) && ((tok) == (tok_tool_calls)))) { 2u64 } else { (if (((cur_state) == (2u64)) && (((0u64) < (tok_args)) && ((tok) == (tok_args)))) { 3u64 } else { cur_state }) }) }) })
+}
+
+/// SSOT #1367: select FinishReason::ToolCalls iff extracted tool_calls_json count > 0.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_finish_reason_tool_calls_1367_ir(tool_calls_count: u64) -> bool {
+    ((0u64) < (tool_calls_count))
+}
+
 /// SSOT #1274: CertifiedHead batch size bounds (`1 <= m <= max_m`).
 #[inline]
 #[rustfmt::skip]

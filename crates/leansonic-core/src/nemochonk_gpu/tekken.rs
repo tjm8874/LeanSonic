@@ -9,23 +9,38 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use crate::generated_low_ir::nc_tekken_is_stop_tok_1285_ir;
+use crate::generated_low_ir::{
+    nc_inline_system_role_1367_ir, nc_tekken_is_stop_tok_1285_ir,
+    serving_tools_inject_active_1352_ir,
+};
 use crate::generated_spec::{
     NC_TEKKEN_CLASS_LOWER_SSOT, NC_TEKKEN_CLASS_MARK_SSOT, NC_TEKKEN_CLASS_NUMBER_SSOT,
     NC_TEKKEN_CLASS_SPACE_SSOT, NC_TEKKEN_CLASS_UNCASED_SSOT, NC_TEKKEN_CLASS_UPPER_SSOT,
-    NC_TEKKEN_TOK_BOS_SSOT, NC_TEKKEN_TOK_EOS_SSOT, NC_TEKKEN_TOK_INST_END_SSOT,
+    NC_TEKKEN_TOK_ARGS_1367_SSOT, NC_TEKKEN_TOK_AVAILABLE_TOOLS_1367_SSOT,
+    NC_TEKKEN_TOK_AVAILABLE_TOOLS_END_1367_SSOT, NC_TEKKEN_TOK_BOS_SSOT,
+    NC_TEKKEN_TOK_CALL_ID_1367_SSOT, NC_TEKKEN_TOK_EOS_SSOT, NC_TEKKEN_TOK_INST_END_SSOT,
     NC_TEKKEN_TOK_INST_SSOT, NC_TEKKEN_TOK_MODEL_SETTINGS_END_SSOT,
     NC_TEKKEN_TOK_MODEL_SETTINGS_SSOT, NC_TEKKEN_TOK_SYS_END_SSOT, NC_TEKKEN_TOK_SYS_SSOT,
-    NC_TEKKEN_TOK_THINK_END_SSOT, NC_TEKKEN_TOK_THINK_SSOT, NC_TEKKEN_TOK_UNK_SSOT,
+    NC_TEKKEN_TOK_THINK_END_SSOT, NC_TEKKEN_TOK_THINK_SSOT, NC_TEKKEN_TOK_TOOL_CALLS_1367_SSOT,
+    NC_TEKKEN_TOK_TOOL_RESULTS_1367_SSOT, NC_TEKKEN_TOK_TOOL_RESULTS_END_1367_SSOT,
+    NC_TEKKEN_TOK_UNK_SSOT,
 };
+use crate::serving::{ChatTurnRef, OpenAiToolDef, ToolChoice};
 
 pub const TOK_UNK: u32 = NC_TEKKEN_TOK_UNK_SSOT;
 pub const TOK_BOS: u32 = NC_TEKKEN_TOK_BOS_SSOT;
 pub const TOK_EOS: u32 = NC_TEKKEN_TOK_EOS_SSOT;
 pub const TOK_INST: u32 = NC_TEKKEN_TOK_INST_SSOT;
 pub const TOK_INST_END: u32 = NC_TEKKEN_TOK_INST_END_SSOT;
+pub const TOK_AVAILABLE_TOOLS: u32 = NC_TEKKEN_TOK_AVAILABLE_TOOLS_1367_SSOT;
+pub const TOK_AVAILABLE_TOOLS_END: u32 = NC_TEKKEN_TOK_AVAILABLE_TOOLS_END_1367_SSOT;
+pub const TOK_TOOL_RESULTS: u32 = NC_TEKKEN_TOK_TOOL_RESULTS_1367_SSOT;
+pub const TOK_TOOL_RESULTS_END: u32 = NC_TEKKEN_TOK_TOOL_RESULTS_END_1367_SSOT;
+pub const TOK_TOOL_CALLS: u32 = NC_TEKKEN_TOK_TOOL_CALLS_1367_SSOT;
 pub const TOK_SYS: u32 = NC_TEKKEN_TOK_SYS_SSOT;
 pub const TOK_SYS_END: u32 = NC_TEKKEN_TOK_SYS_END_SSOT;
+pub const TOK_ARGS: u32 = NC_TEKKEN_TOK_ARGS_1367_SSOT;
+pub const TOK_CALL_ID: u32 = NC_TEKKEN_TOK_CALL_ID_1367_SSOT;
 pub const TOK_THINK: u32 = NC_TEKKEN_TOK_THINK_SSOT;
 pub const TOK_THINK_END: u32 = NC_TEKKEN_TOK_THINK_END_SSOT;
 pub const TOK_MODEL_SETTINGS: u32 = NC_TEKKEN_TOK_MODEL_SETTINGS_SSOT;
@@ -42,6 +57,8 @@ pub struct TekkenTokenizer {
     num_special: u32,
     /// Maps raw token byte slice -> BPE merge rank (`0..261143`). Final token ID = `rank + num_special`.
     encoder: HashMap<Box<[u8]>, u32>,
+    /// Maps Tekken `"special_tokens"` strings (e.g. `"[TOOL_CALLS]"`) -> exact special token ID (`#1367`).
+    special_ids: HashMap<String, u32>,
     /// Flat byte table for `0..vocab_size` decoding (`special_tokens` + `vocab`).
     decoder: Vec<std::ops::Range<usize>>,
     token_bytes: Vec<u8>,
@@ -61,6 +78,7 @@ impl TekkenTokenizer {
         let mut decoder = vec![0..0; vocab_size];
         let mut token_bytes = Vec::with_capacity(vocab_size * 6);
         let mut encoder = HashMap::with_capacity(vocab_size);
+        let mut special_ids: HashMap<String, u32> = HashMap::with_capacity(64);
 
         // 1. Parse `"special_tokens": [ ... ]`
         if let Some(sp_start) = raw.find("\"special_tokens\"") {
@@ -86,6 +104,7 @@ impl TekkenTokenizer {
                                     let s = token_bytes.len();
                                     token_bytes.extend_from_slice(tstr.as_bytes());
                                     decoder[idx] = s..token_bytes.len();
+                                    special_ids.entry(tstr).or_insert(rank);
                                 }
                             }
                             pos = end_obj + 1;
@@ -156,9 +175,47 @@ impl TekkenTokenizer {
         Ok(Self {
             num_special,
             encoder,
+            special_ids,
             decoder,
             token_bytes,
         })
+    }
+
+    pub fn special_token_id(&self, token_str: &str) -> Option<u32> {
+        self.special_ids.get(token_str).copied()
+    }
+
+    pub fn tok_available_tools(&self) -> u32 {
+        self.special_token_id("[AVAILABLE_TOOLS]")
+            .unwrap_or(TOK_AVAILABLE_TOOLS)
+    }
+
+    pub fn tok_available_tools_end(&self) -> u32 {
+        self.special_token_id("[/AVAILABLE_TOOLS]")
+            .unwrap_or(TOK_AVAILABLE_TOOLS_END)
+    }
+
+    pub fn tok_tool_results(&self) -> u32 {
+        self.special_token_id("[TOOL_RESULTS]")
+            .unwrap_or(TOK_TOOL_RESULTS)
+    }
+
+    pub fn tok_tool_results_end(&self) -> u32 {
+        self.special_token_id("[/TOOL_RESULTS]")
+            .unwrap_or(TOK_TOOL_RESULTS_END)
+    }
+
+    pub fn tok_tool_calls(&self) -> u32 {
+        self.special_token_id("[TOOL_CALLS]")
+            .unwrap_or(TOK_TOOL_CALLS)
+    }
+
+    pub fn tok_args(&self) -> u32 {
+        self.special_token_id("[ARGS]").unwrap_or(TOK_ARGS)
+    }
+
+    pub fn tok_call_id(&self) -> u32 {
+        self.special_token_id("[CALL_ID]").unwrap_or(TOK_CALL_ID)
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -197,30 +254,60 @@ impl TekkenTokenizer {
         self.encode_chat_turns(&[("user", user_text)], effort)
     }
 
-    /// Format a multi-turn OpenAI chat conversation matching `mistralai-NemoChonk.jinja` (`#1353`):
+    /// Format a multi-turn OpenAI chat conversation matching `mistralai-NemoChonk.jinja` (`#1353`, `#1367`):
     /// `<s>[MODEL_SETTINGS]{"reasoning_effort": "<effort>"}[/MODEL_SETTINGS]([SYSTEM_PROMPT]...[/SYSTEM_PROMPT])?([INST]...[/INST]<asst></s>)*[INST]...[/INST]`
+    ///
+    /// Leading consecutive `system`/`developer` turns fold into `[SYSTEM_PROMPT]...[/SYSTEM_PROMPT]`;
+    /// mid-conversation `system`/`developer` turns stay inline as `[INST]...[/INST]` via Lean SSOT
+    /// `nc_inline_system_role_1367_ir` so Prefix Reuse snapshots remain bit-identical (`basalt#3995`).
     pub fn encode_chat_turns(&self, turns: &[(&str, &str)], effort: &str) -> Vec<u32> {
+        let structured: Vec<ChatTurnRef<'_>> = turns
+            .iter()
+            .map(|&(role, content)| ChatTurnRef {
+                role,
+                content,
+                tool_calls: &[],
+                reasoning_content: "",
+            })
+            .collect();
+        self.encode_chat_turns_structured(&structured, &[], None, effort)
+    }
+
+    /// Structured Tekken v15 multi-turn encoder preserving OpenAI `tools` (`[AVAILABLE_TOOLS]`),
+    /// assistant `tool_calls` (`[TOOL_CALLS]name[ARGS]{...}`), historical `reasoning_content`,
+    /// real `[TOOL_RESULTS]`/`[/TOOL_RESULTS]` control tokens, and prefix-safe mid-conversation
+    /// `system`/`developer` placement (`#1367`).
+    pub fn encode_chat_turns_structured(
+        &self,
+        turns: &[ChatTurnRef<'_>],
+        tools: &[OpenAiToolDef],
+        tool_choice: Option<&ToolChoice>,
+        effort: &str,
+    ) -> Vec<u32> {
         let eff = match effort.trim().to_ascii_lowercase().as_str() {
             "none" | "off" | "low" | "minimal" => "low",
             "max" | "xhigh" => "max",
             _ => "high",
         };
         let settings = format!("{{\"reasoning_effort\": \"{eff}\"}}");
-        let total_chars: usize = turns.iter().map(|(_, c)| c.len()).sum();
-        let mut out = Vec::with_capacity(total_chars / 2 + 32);
+        let total_chars: usize = turns.iter().map(|t| t.content.len()).sum();
+        let mut out = Vec::with_capacity(total_chars / 2 + 64);
         out.push(TOK_BOS);
         out.push(TOK_MODEL_SETTINGS);
         out.extend(self.encode_ordinary(&settings));
         out.push(TOK_MODEL_SETTINGS_END);
 
+        let is_sys_role =
+            |r: &str| r.eq_ignore_ascii_case("system") || r.eq_ignore_ascii_case("developer");
+
+        // Only fold maximal leading consecutive `system`/`developer` turns into `TOK_SYS`.
+        let lead_sys_count = turns.iter().take_while(|t| is_sys_role(t.role)).count();
         let mut system_buf = String::new();
-        for &(role, content) in turns {
-            if role.eq_ignore_ascii_case("system") || role.eq_ignore_ascii_case("developer") {
-                if !system_buf.is_empty() && !content.is_empty() {
-                    system_buf.push_str("\n\n");
-                }
-                system_buf.push_str(content);
+        for t in &turns[..lead_sys_count] {
+            if !system_buf.is_empty() && !t.content.is_empty() {
+                system_buf.push_str("\n\n");
             }
+            system_buf.push_str(t.content);
         }
         if !system_buf.is_empty() {
             out.push(TOK_SYS);
@@ -228,23 +315,51 @@ impl TekkenTokenizer {
             out.push(TOK_SYS_END);
         }
 
-        for &(role, content) in turns {
-            if role.eq_ignore_ascii_case("system") || role.eq_ignore_ascii_case("developer") {
-                continue;
+        // Emit Tekken v15 `[AVAILABLE_TOOLS]...[\/AVAILABLE_TOOLS]` when tools are active (#1367).
+        let tool_choice_none = matches!(tool_choice, Some(ToolChoice::None));
+        if serving_tools_inject_active_1352_ir(!tools.is_empty(), tool_choice_none) {
+            let tools_json = format_tekken_available_tools_json(tools);
+            out.push(self.tok_available_tools());
+            out.extend(self.encode_ordinary(&tools_json));
+            out.push(self.tok_available_tools_end());
+        }
+
+        let mut seen_non_system = false;
+        for t in &turns[lead_sys_count..] {
+            let is_sys = is_sys_role(t.role);
+            if !is_sys {
+                seen_non_system = true;
             }
-            if role.eq_ignore_ascii_case("assistant") {
-                out.extend(self.encode_ordinary(content));
-                out.push(TOK_EOS);
-            } else {
-                // `user` or `tool` turn wrapped in `[INST]...[/INST]`
+            if nc_inline_system_role_1367_ir(is_sys, seen_non_system) {
+                // Keep mid-conversation `system`/`developer` turns inline as `[INST]...[/INST]`
+                // so the leading `TOK_SYS` prefix stays bit-identical for Prefix Reuse (#1367).
                 out.push(TOK_INST);
-                if role.eq_ignore_ascii_case("tool") {
-                    out.extend(self.encode_ordinary("[TOOL_RESULTS]"));
-                    out.extend(self.encode_ordinary(content));
-                    out.extend(self.encode_ordinary("[/TOOL_RESULTS]"));
-                } else {
-                    out.extend(self.encode_ordinary(content));
+                out.extend(self.encode_ordinary(t.content));
+                out.push(TOK_INST_END);
+            } else if t.role.eq_ignore_ascii_case("assistant") {
+                if !t.reasoning_content.is_empty() {
+                    out.push(TOK_THINK);
+                    out.extend(self.encode_ordinary(t.reasoning_content));
+                    out.push(TOK_THINK_END);
                 }
+                if !t.content.is_empty() {
+                    out.extend(self.encode_ordinary(t.content));
+                }
+                for tc in t.tool_calls {
+                    out.push(self.tok_tool_calls());
+                    out.extend(self.encode_ordinary(tc.name.trim()));
+                    out.push(self.tok_args());
+                    let args = tc.arguments.trim();
+                    out.extend(self.encode_ordinary(if args.is_empty() { "{}" } else { args }));
+                }
+                out.push(TOK_EOS);
+            } else if t.role.eq_ignore_ascii_case("tool") {
+                out.push(self.tok_tool_results());
+                out.extend(self.encode_ordinary(t.content));
+                out.push(self.tok_tool_results_end());
+            } else {
+                out.push(TOK_INST);
+                out.extend(self.encode_ordinary(t.content));
                 out.push(TOK_INST_END);
             }
         }
@@ -588,6 +703,44 @@ fn extract_json_string_field(s: &str, key: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn format_tekken_available_tools_json(tools: &[OpenAiToolDef]) -> String {
+    let mut out = String::with_capacity(tools.len() * 128 + 8);
+    out.push('[');
+    for (idx, tool) in tools.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let params = tool.parameters_json.trim();
+        let params_raw = if params.is_empty() { "{}" } else { params };
+        out.push_str("{\"type\":\"function\",\"function\":{\"name\":\"");
+        push_json_escaped(&mut out, &tool.name);
+        out.push_str("\",\"description\":\"");
+        push_json_escaped(&mut out, &tool.description);
+        out.push_str("\",\"parameters\":");
+        out.push_str(params_raw);
+        out.push_str("}}");
+    }
+    out.push(']');
+    out
+}
+
+fn push_json_escaped(out: &mut String, s: &str) {
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
 }
 
 fn decode_base64(input: &str) -> Option<Vec<u8>> {

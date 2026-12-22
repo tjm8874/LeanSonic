@@ -154,6 +154,74 @@ def irServingToolsInjectActive1352Fn : FnDecl :=
       , ("tool_choice_none", .bool) ]
     body := .retBool irServingToolsInjectActive1352Expr }
 
+-- ============================================================================
+-- 2b. `#1367` Mistral-5 / NemoChonk Tekken v15 Tool-Call Channel & Prefix-Safe System SSOT
+-- ============================================================================
+
+def ncTekkenTokAvailableTools1367 : Nat := 5
+def ncTekkenTokAvailableToolsEnd1367 : Nat := 6
+def ncTekkenTokToolResults1367 : Nat := 7
+def ncTekkenTokToolResultsEnd1367 : Nat := 8
+def ncTekkenTokToolCalls1367 : Nat := 9
+def ncTekkenTokArgs1367 : Nat := 32
+def ncTekkenTokCallId1367 : Nat := 33
+def ncTekkenTokThink1367 : Nat := 34
+def ncTekkenTokThinkEnd1367 : Nat := 35
+def ncTekkenNumSpecial1367 : Nat := 1000
+
+def ncChVisible1367 : Nat := 0
+def ncChReasoning1367 : Nat := 1
+def ncChToolName1367 : Nat := 2
+def ncChToolArgs1367 : Nat := 3
+
+def irNcInlineSystemRole1367Expr : BoolExpr :=
+  .and (.var "is_system_role") (.var "seen_non_system")
+
+def irNcInlineSystemRole1367Fn : FnDecl :=
+  { name := "nc_inline_system_role_1367_ir"
+    doc := "SSOT #1367: keep mid-conversation system/developer turns inline as [INST] once any non-system turn has appeared, preserving leading TOK_SYS Prefix Reuse."
+    params :=
+      [ ("is_system_role", .bool)
+      , ("seen_non_system", .bool) ]
+    body := .retBool irNcInlineSystemRole1367Expr }
+
+def irNcChannelNextState1367Expr : U64Expr :=
+  .ite (.eq (.var "tok") (.lit ncTekkenTokThink1367))
+    (.lit ncChReasoning1367)
+    (.ite (.eq (.var "tok") (.lit ncTekkenTokThinkEnd1367))
+      (.lit ncChVisible1367)
+      (.ite
+        (.and (.var "tools_active")
+          (.and (.lt (.lit 0) (.var "tok_tool_calls"))
+            (.eq (.var "tok") (.var "tok_tool_calls"))))
+        (.lit ncChToolName1367)
+        (.ite
+          (.and (.eq (.var "cur_state") (.lit ncChToolName1367))
+            (.and (.lt (.lit 0) (.var "tok_args"))
+              (.eq (.var "tok") (.var "tok_args"))))
+          (.lit ncChToolArgs1367)
+          (.var "cur_state"))))
+
+def irNcChannelNextState1367Fn : FnDecl :=
+  { name := "nc_channel_next_state_1367_ir"
+    doc := "SSOT #1367: token-ID-only Tekken v15 channel state transition (0=Visible, 1=Reasoning, 2=ToolName, 3=ToolArgs), immune to ordinary BPE literal strings."
+    params :=
+      [ ("cur_state", .u64)
+      , ("tok", .u64)
+      , ("tok_tool_calls", .u64)
+      , ("tok_args", .u64)
+      , ("tools_active", .bool) ]
+    body := .retU64 irNcChannelNextState1367Expr }
+
+def irNcFinishReasonToolCalls1367Expr : BoolExpr :=
+  .lt (.lit 0) (.var "tool_calls_count")
+
+def irNcFinishReasonToolCalls1367Fn : FnDecl :=
+  { name := "nc_finish_reason_tool_calls_1367_ir"
+    doc := "SSOT #1367: select FinishReason::ToolCalls iff extracted tool_calls_json count > 0."
+    params := [("tool_calls_count", .u64)]
+    body := .retBool irNcFinishReasonToolCalls1367Expr }
+
 def servingHardening1275_1276Fns : List FnDecl :=
   [ irThinkTextCloseAllowed1276Fn
   , irThinkFenceToggle1276Fn
@@ -161,7 +229,10 @@ def servingHardening1275_1276Fns : List FnDecl :=
   , irMgChannelNextStateWithBudget1275Fn
   , irMgBudgetAcceptCap1275Fn
   , irServingResponseFormatAdmit1352Fn
-  , irServingToolsInjectActive1352Fn ]
+  , irServingToolsInjectActive1352Fn
+  , irNcInlineSystemRole1367Fn
+  , irNcChannelNextState1367Fn
+  , irNcFinishReasonToolCalls1367Fn ]
 
 -- ============================================================================
 -- 3. Formal Safety & Equivalence Theorems (`0 sorry`, `0` custom axioms)
@@ -265,5 +336,84 @@ theorem ir_serving_tools_active_when_present_and_allowed_1352 (env : Env)
     (hAllow : env.boolVal "tool_choice_none" = false) :
     evalBool env irServingToolsInjectActive1352Expr = true := by
   simp [irServingToolsInjectActive1352Expr, evalBool, hTools, hAllow]
+
+-- ============================================================================
+-- 5. `#1367` Mistral-5 / NemoChonk Prefix-Reuse & Tool-Call Channel Theorems
+-- ============================================================================
+
+/-- Pure leading-system partition model mirroring `TekkenTokenizer::encode_chat_turns*`:
+    each turn is tagged `true` iff it is a `system`/`developer` role. Only the maximal leading
+    prefix of `true` entries enters `TOK_SYS ... TOK_SYS_END`; all remaining turns stay in-place. -/
+def ncLeadingSystemPrefix1367 : List Bool → List Bool
+  | [] => []
+  | true :: rest => true :: ncLeadingSystemPrefix1367 rest
+  | false :: _ => []
+
+/-- Prefix-Reuse Stability (`#1367` / `basalt#3995`): once any non-system turn (`false`) has
+    appeared in `prior`, appending ANY suffix `extra` (including mid-conversation `system` turns
+    after `role: "tool"`) leaves `ncLeadingSystemPrefix1367` strictly identical. -/
+theorem nc_turn_normalization_prefix_stable_1367 (prior extra : List Bool)
+    (hHasNonSys : false ∈ prior) :
+    ncLeadingSystemPrefix1367 (prior ++ extra) = ncLeadingSystemPrefix1367 prior := by
+  induction prior with
+  | nil => simp at hHasNonSys
+  | cons b rest ih =>
+    cases b with
+    | false =>
+      simp [ncLeadingSystemPrefix1367]
+    | true =>
+      have hRest : false ∈ rest := by
+        simpa using hHasNonSys
+      simp [ncLeadingSystemPrefix1367, ih hRest]
+
+theorem ir_nc_inline_system_role_exact_1367 (env : Env) :
+    evalBool env irNcInlineSystemRole1367Expr =
+      (env.boolVal "is_system_role" && env.boolVal "seen_non_system") := by
+  simp [irNcInlineSystemRole1367Expr, evalBool]
+
+/-- Token-ID Non-Interference (`#1367` / `tessera#4222`): any ordinary BPE token (`tok >= 1000`)
+    never triggers a spurious channel transition when special token IDs lie in `< 1000`. -/
+theorem ir_nc_channel_ordinary_bpe_no_spurious_transition_1367 (env : Env)
+    (hOrd : ncTekkenNumSpecial1367 ≤ env.u64Val "tok")
+    (hTc : env.u64Val "tok_tool_calls" < ncTekkenNumSpecial1367)
+    (hArgs : env.u64Val "tok_args" < ncTekkenNumSpecial1367) :
+    evalU64 env irNcChannelNextState1367Expr = env.u64Val "cur_state" := by
+  simp only [ncTekkenNumSpecial1367] at hOrd hTc hArgs
+  have h1 : env.u64Val "tok" ≠ 34 := by omega
+  have h2 : env.u64Val "tok" ≠ 35 := by omega
+  have h3 : env.u64Val "tok" ≠ env.u64Val "tok_tool_calls" := by omega
+  have h4 : env.u64Val "tok" ≠ env.u64Val "tok_args" := by omega
+  simp [irNcChannelNextState1367Expr, evalU64, evalBool, u64MaxNat,
+    ncTekkenTokThink1367, ncTekkenTokThinkEnd1367, h1, h2, h3, h4]
+
+/-- Tool-Call Entry (`#1367` / `TensorFold#11272`, `#11343`): when `tools_active = true` and
+    `tok = tok_tool_calls` (distinct from `TOK_THINK`/`TOK_THINK_END`), `nc_channel_next_state_1367_ir`
+    transitions deterministically to `ToolName` (`2`) from BOTH `Visible` (omitted `[THINK]`) and
+    unclosed `Reasoning`. -/
+theorem ir_nc_channel_tool_calls_from_visible_and_unclosed_think_1367 (env : Env)
+    (hTools : env.boolVal "tools_active" = true)
+    (hPos : 0 < env.u64Val "tok_tool_calls")
+    (hNeThink : env.u64Val "tok_tool_calls" ≠ ncTekkenTokThink1367)
+    (hNeThinkEnd : env.u64Val "tok_tool_calls" ≠ ncTekkenTokThinkEnd1367)
+    (hTok : env.u64Val "tok" = env.u64Val "tok_tool_calls") :
+    evalU64 env irNcChannelNextState1367Expr = ncChToolName1367 := by
+  simp only [irNcChannelNextState1367Expr, evalU64, evalBool, hTools, hTok, u64MaxNat,
+    ncTekkenTokThink1367, ncTekkenTokThinkEnd1367, ncChToolName1367] at hNeThink hNeThinkEnd ⊢
+  have h1 : decide (env.u64Val "tok_tool_calls" = 34) = false := decide_eq_false hNeThink
+  have h2 : decide (env.u64Val "tok_tool_calls" = 35) = false := decide_eq_false hNeThinkEnd
+  have h3 : decide (0 < env.u64Val "tok_tool_calls") = true := decide_eq_true hPos
+  simp [h1, h2, h3]
+
+theorem ir_nc_channel_state_bounded_1367 (env : Env)
+    (hCur : env.u64Val "cur_state" ≤ ncChToolArgs1367) :
+    evalU64 env irNcChannelNextState1367Expr ≤ ncChToolArgs1367 := by
+  simp [irNcChannelNextState1367Expr, evalU64, evalBool, u64MaxNat,
+    ncChVisible1367, ncChReasoning1367, ncChToolName1367, ncChToolArgs1367] at hCur ⊢
+  repeat (split <;> try omega)
+
+theorem ir_nc_finish_reason_tool_calls_iff_nonempty_1367 (env : Env) :
+    evalBool env irNcFinishReasonToolCalls1367Expr = true ↔
+      0 < env.u64Val "tool_calls_count" := by
+  simp [irNcFinishReasonToolCalls1367Expr, evalBool, evalU64]
 
 end LeanSonic.Proofs.ServingHardening1275_1276
