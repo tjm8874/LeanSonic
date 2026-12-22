@@ -1737,9 +1737,11 @@ impl Qwen38GpuEngine {
                     &mut p_rt,
                     "q38_bf16_router_512",
                 )?;
-            } else if let Some(f_b9) = self.fns.bf16_router_512_b9.filter(|_| {
-                (2..=9).contains(&b_count) && self.hot_env.router_b9
-            }) {
+            } else if let Some(f_b9) = self
+                .fns
+                .bf16_router_512_b9
+                .filter(|_| (2..=9).contains(&b_count) && self.hot_env.router_b9)
+            {
                 let mut p_rt = kargs![rw, mx, rlog, bc];
                 self.launch_kern(
                     stream,
@@ -1749,9 +1751,11 @@ impl Qwen38GpuEngine {
                     &mut p_rt,
                     "q38_bf16_router_512_b9",
                 )?;
-            } else if let Some(f_regx) = self.fns.bf16_router_512_regx.filter(|_| {
-                b_u32 >= 4 && self.hot_env.router_regx
-            }) {
+            } else if let Some(f_regx) = self
+                .fns
+                .bf16_router_512_regx
+                .filter(|_| b_u32 >= 4 && self.hot_env.router_regx)
+            {
                 let mut p_rt = kargs![rw, mx, rlog, bc];
                 self.launch_kern(
                     stream,

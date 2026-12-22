@@ -882,9 +882,8 @@ impl Qwen38GpuEngine {
             bb.hc_low_ptr(),
             batch as i32,
         );
-        let use_hc_i8 = bb.has_packed_mixed()
-            && batch >= I8_TILE_MIN_ROWS
-            && !self.hot_env.no_hc_i8;
+        let use_hc_i8 =
+            bb.has_packed_mixed() && batch >= I8_TILE_MIN_ROWS && !self.hot_env.no_hc_i8;
         let mut hc_i8_ready = false;
         let packed_input = if refresh && batch >= WEIGHT_TILE_MIN_ROWS {
             if let Some(gk) = self.fns.gdn_wy.as_ref() {
