@@ -1083,6 +1083,141 @@ extern "C" __global__ void nc_dsa_mqa_decode_split(
     }
 }
 
+__device__ __forceinline__ void nc_dsa_mqa_bf16_accum_step(
+    const float qv[8],
+    uint4 kv,
+    uint4 vv,
+    float& m_w,
+    float& l_w,
+    float acc[8]
+) {
+    float dot = 0.0f;
+    dot = fmaf(qv[0], __int_as_float(static_cast<int>(kv.x << 16)),         dot);
+    dot = fmaf(qv[1], __int_as_float(static_cast<int>(kv.x & 0xFFFF0000u)), dot);
+    dot = fmaf(qv[2], __int_as_float(static_cast<int>(kv.y << 16)),         dot);
+    dot = fmaf(qv[3], __int_as_float(static_cast<int>(kv.y & 0xFFFF0000u)), dot);
+    dot = fmaf(qv[4], __int_as_float(static_cast<int>(kv.z << 16)),         dot);
+    dot = fmaf(qv[5], __int_as_float(static_cast<int>(kv.z & 0xFFFF0000u)), dot);
+    dot = fmaf(qv[6], __int_as_float(static_cast<int>(kv.w << 16)),         dot);
+    dot = fmaf(qv[7], __int_as_float(static_cast<int>(kv.w & 0xFFFF0000u)), dot);
+    dot = nc_warp_sum(dot);
+
+    const float m_new = fmaxf(m_w, dot);
+    const float alpha = nc_fast_exp(m_w - m_new);
+    const float p = nc_fast_exp(dot - m_new);
+    l_w = l_w * alpha + p;
+    acc[0] = fmaf(p, __int_as_float(static_cast<int>(vv.x << 16)),         acc[0] * alpha);
+    acc[1] = fmaf(p, __int_as_float(static_cast<int>(vv.x & 0xFFFF0000u)), acc[1] * alpha);
+    acc[2] = fmaf(p, __int_as_float(static_cast<int>(vv.y << 16)),         acc[2] * alpha);
+    acc[3] = fmaf(p, __int_as_float(static_cast<int>(vv.y & 0xFFFF0000u)), acc[3] * alpha);
+    acc[4] = fmaf(p, __int_as_float(static_cast<int>(vv.z << 16)),         acc[4] * alpha);
+    acc[5] = fmaf(p, __int_as_float(static_cast<int>(vv.z & 0xFFFF0000u)), acc[5] * alpha);
+    acc[6] = fmaf(p, __int_as_float(static_cast<int>(vv.w << 16)),         acc[6] * alpha);
+    acc[7] = fmaf(p, __int_as_float(static_cast<int>(vv.w & 0xFFFF0000u)), acc[7] * alpha);
+    m_w = m_new;
+}
+
+// Issue #1331: 4-step KV-prefetch unrolled Split-KV BF16 MQA Decode (`0-ULP` bit-exact with 1-step).
+extern "C" __global__ void nc_dsa_mqa_decode_split_u4(
+    const float* __restrict__ q_raw,      // [16, 256] F32
+    const uint16_t* __restrict__ k_cache, // [max_ctx, 256] BF16
+    const uint16_t* __restrict__ v_cache, // [max_ctx, 256] BF16
+    const int* __restrict__ topk_idx,     // nullable
+    uint16_t* __restrict__ out_bf16,      // [16, 256] BF16 (used when n_splits == 1)
+    float* __restrict__ split_o,          // [n_splits, 16, 256] F32 (used when n_splits > 1)
+    float* __restrict__ split_ml,         // [n_splits, 16, 2] F32 (m, l)
+    const int* __restrict__ d_pos,        // nullable; CUDA Graph device pos
+    int n_attend_imm,
+    int n_splits
+) {
+    const int n_attend = (topk_idx == nullptr && d_pos != nullptr) ? (d_pos[0] + 1 + n_attend_imm) : n_attend_imm;
+    const int h = blockIdx.x;
+    const int sp = blockIdx.y;
+    if (h >= kNcDsaHeads || sp >= n_splits) return;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+
+    const float* qh = q_raw + h * 256 + lane * 8;
+    float qv[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) qv[j] = qh[j] * kNcDsaAttnScale;
+
+    const int chunk = (n_attend + n_splits - 1) / n_splits;
+    const int t_start = sp * chunk;
+    const int t_end = (t_start + chunk < n_attend) ? (t_start + chunk) : n_attend;
+
+    float m_w = -1.0e30f;
+    float l_w = 0.0f;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    int idx = t_start + warp;
+    for (; idx + 24 < t_end; idx += 32) {
+        const int pos0 = (topk_idx != nullptr) ? topk_idx[idx]      : idx;
+        const int pos1 = (topk_idx != nullptr) ? topk_idx[idx + 8]  : (idx + 8);
+        const int pos2 = (topk_idx != nullptr) ? topk_idx[idx + 16] : (idx + 16);
+        const int pos3 = (topk_idx != nullptr) ? topk_idx[idx + 24] : (idx + 24);
+
+        const uint4 kv0 = reinterpret_cast<const uint4*>(k_cache + static_cast<size_t>(pos0) * 256)[lane];
+        const uint4 vv0 = reinterpret_cast<const uint4*>(v_cache + static_cast<size_t>(pos0) * 256)[lane];
+        const uint4 kv1 = reinterpret_cast<const uint4*>(k_cache + static_cast<size_t>(pos1) * 256)[lane];
+        const uint4 vv1 = reinterpret_cast<const uint4*>(v_cache + static_cast<size_t>(pos1) * 256)[lane];
+        const uint4 kv2 = reinterpret_cast<const uint4*>(k_cache + static_cast<size_t>(pos2) * 256)[lane];
+        const uint4 vv2 = reinterpret_cast<const uint4*>(v_cache + static_cast<size_t>(pos2) * 256)[lane];
+        const uint4 kv3 = reinterpret_cast<const uint4*>(k_cache + static_cast<size_t>(pos3) * 256)[lane];
+        const uint4 vv3 = reinterpret_cast<const uint4*>(v_cache + static_cast<size_t>(pos3) * 256)[lane];
+
+        nc_dsa_mqa_bf16_accum_step(qv, kv0, vv0, m_w, l_w, acc);
+        nc_dsa_mqa_bf16_accum_step(qv, kv1, vv1, m_w, l_w, acc);
+        nc_dsa_mqa_bf16_accum_step(qv, kv2, vv2, m_w, l_w, acc);
+        nc_dsa_mqa_bf16_accum_step(qv, kv3, vv3, m_w, l_w, acc);
+    }
+    for (; idx < t_end; idx += 8) {
+        const int pos = (topk_idx != nullptr) ? topk_idx[idx] : idx;
+        const uint4 kv = reinterpret_cast<const uint4*>(k_cache + static_cast<size_t>(pos) * 256)[lane];
+        const uint4 vv = reinterpret_cast<const uint4*>(v_cache + static_cast<size_t>(pos) * 256)[lane];
+        nc_dsa_mqa_bf16_accum_step(qv, kv, vv, m_w, l_w, acc);
+    }
+
+    __shared__ float sm_m[8];
+    __shared__ float sm_l[8];
+    __shared__ float sm_o[8][256];
+    if (lane == 0) {
+        sm_m[warp] = m_w;
+        sm_l[warp] = l_w;
+    }
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        sm_o[warp][lane * 8 + j] = acc[j];
+    }
+    __syncthreads();
+
+    const int d = threadIdx.x;
+    float m_tot = -1.0e30f;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        if (sm_l[w] > 0.0f) m_tot = fmaxf(m_tot, sm_m[w]);
+    }
+    float l_tot = 0.0f;
+    float o_tot = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        if (sm_l[w] > 0.0f) {
+            const float sc = nc_fast_exp(sm_m[w] - m_tot);
+            l_tot += sm_l[w] * sc;
+            o_tot += sm_o[w][d] * sc;
+        }
+    }
+    if (n_splits == 1) {
+        out_bf16[h * 256 + d] = nc_f32_to_bf16_rn((l_tot > 0.0f) ? (o_tot / l_tot) : 0.0f);
+    } else {
+        split_o[(sp * kNcDsaHeads + h) * 256 + d] = o_tot;
+        if (d == 0) {
+            split_ml[(sp * kNcDsaHeads + h) * 2 + 0] = m_tot;
+            split_ml[(sp * kNcDsaHeads + h) * 2 + 1] = l_tot;
+        }
+    }
+}
+
 // Merge `n_splits` Split-KV partials -> out_bf16 [16, 256] (`grid = 16`, `block = 256`).
 extern "C" __global__ void nc_dsa_mqa_split_merge(
     const float* __restrict__ split_o,  // [n_splits, 16, 256]
@@ -3875,6 +4010,154 @@ extern "C" __global__ void nc_dsa_mqa_decode_split_int8(
         acc[6] = fmaf(pv, static_cast<float>(static_cast<int8_t>((vv.y >> 16) & 0xFFu)), acc[6] * alpha);
         acc[7] = fmaf(pv, static_cast<float>(static_cast<int8_t>((vv.y >> 24) & 0xFFu)), acc[7] * alpha);
         m_w = m_new;
+    }
+
+    __shared__ float sm_m[8], sm_l[8], sm_o[8][256];
+    if (lane == 0) {
+        sm_m[warp] = m_w;
+        sm_l[warp] = l_w;
+    }
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) sm_o[warp][lane * 8 + j] = acc[j];
+    __syncthreads();
+
+    const int d = threadIdx.x;
+    float m_tot = -1.0e30f;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) if (sm_l[w] > 0.0f) m_tot = fmaxf(m_tot, sm_m[w]);
+    float l_tot = 0.0f, o_tot = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        if (sm_l[w] > 0.0f) {
+            const float sc = nc_fast_exp(sm_m[w] - m_tot);
+            l_tot += sm_l[w] * sc;
+            o_tot += sm_o[w][d] * sc;
+        }
+    }
+    if (n_splits == 1) {
+        out_bf16[h * 256 + d] = nc_f32_to_bf16_rn((l_tot > 0.0f) ? (o_tot / l_tot) : 0.0f);
+    } else {
+        split_o[(sp * kNcDsaHeads + h) * 256 + d] = o_tot;
+        if (d == 0) {
+            split_ml[(sp * kNcDsaHeads + h) * 2 + 0] = m_tot;
+            split_ml[(sp * kNcDsaHeads + h) * 2 + 1] = l_tot;
+        }
+    }
+}
+
+__device__ __forceinline__ void nc_dsa_mqa_int8_accum_step(
+    const float qv[8],
+    uint2 kv,
+    uint2 vv,
+    float ks,
+    float vs,
+    float& m_w,
+    float& l_w,
+    float acc[8]
+) {
+    float dot = 0.0f;
+    dot = fmaf(qv[0], static_cast<float>(static_cast<int8_t>(kv.x & 0xFFu)),         dot);
+    dot = fmaf(qv[1], static_cast<float>(static_cast<int8_t>((kv.x >> 8) & 0xFFu)),  dot);
+    dot = fmaf(qv[2], static_cast<float>(static_cast<int8_t>((kv.x >> 16) & 0xFFu)), dot);
+    dot = fmaf(qv[3], static_cast<float>(static_cast<int8_t>((kv.x >> 24) & 0xFFu)), dot);
+    dot = fmaf(qv[4], static_cast<float>(static_cast<int8_t>(kv.y & 0xFFu)),         dot);
+    dot = fmaf(qv[5], static_cast<float>(static_cast<int8_t>((kv.y >> 8) & 0xFFu)),  dot);
+    dot = fmaf(qv[6], static_cast<float>(static_cast<int8_t>((kv.y >> 16) & 0xFFu)), dot);
+    dot = fmaf(qv[7], static_cast<float>(static_cast<int8_t>((kv.y >> 24) & 0xFFu)), dot);
+    dot = nc_warp_sum(dot) * ks;
+
+    const float m_new = fmaxf(m_w, dot);
+    const float alpha = nc_fast_exp(m_w - m_new);
+    const float p = nc_fast_exp(dot - m_new);
+    const float pv = p * vs;
+    l_w = l_w * alpha + p;
+    acc[0] = fmaf(pv, static_cast<float>(static_cast<int8_t>(vv.x & 0xFFu)),         acc[0] * alpha);
+    acc[1] = fmaf(pv, static_cast<float>(static_cast<int8_t>((vv.x >> 8) & 0xFFu)),  acc[1] * alpha);
+    acc[2] = fmaf(pv, static_cast<float>(static_cast<int8_t>((vv.x >> 16) & 0xFFu)), acc[2] * alpha);
+    acc[3] = fmaf(pv, static_cast<float>(static_cast<int8_t>((vv.x >> 24) & 0xFFu)), acc[3] * alpha);
+    acc[4] = fmaf(pv, static_cast<float>(static_cast<int8_t>(vv.y & 0xFFu)),         acc[4] * alpha);
+    acc[5] = fmaf(pv, static_cast<float>(static_cast<int8_t>((vv.y >> 8) & 0xFFu)),  acc[5] * alpha);
+    acc[6] = fmaf(pv, static_cast<float>(static_cast<int8_t>((vv.y >> 16) & 0xFFu)), acc[6] * alpha);
+    acc[7] = fmaf(pv, static_cast<float>(static_cast<int8_t>((vv.y >> 24) & 0xFFu)), acc[7] * alpha);
+    m_w = m_new;
+}
+
+// Issue #1331: 4-step KV-prefetch unrolled Split-KV INT8 MQA Decode (`0-ULP` bit-exact with 1-step!).
+// Prefetches 4 independent topk_idx + INT8 K/V + scale streams into registers before executing
+// sequential online-softmax accumulation -> hides 2-hop scattered 64K DRAM latency!
+extern "C" __global__ void nc_dsa_mqa_decode_split_int8_u4(
+    const float* __restrict__ q_raw,
+    const int8_t* __restrict__ k_cache,
+    const float* __restrict__ k_scale,
+    const int8_t* __restrict__ v_cache,
+    const float* __restrict__ v_scale,
+    const int* __restrict__ topk_idx,
+    uint16_t* __restrict__ out_bf16,
+    float* __restrict__ split_o,
+    float* __restrict__ split_ml,
+    const int* __restrict__ d_pos,
+    int n_attend_imm,
+    int n_splits
+) {
+    const int n_attend = (topk_idx == nullptr && d_pos != nullptr) ? (d_pos[0] + 1 + n_attend_imm) : n_attend_imm;
+    const int h = blockIdx.x;
+    const int sp = blockIdx.y;
+    if (h >= kNcDsaHeads || sp >= n_splits) return;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+
+    const float* qh = q_raw + h * 256 + lane * 8;
+    float qv[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) qv[j] = qh[j] * kNcDsaAttnScale;
+
+    const int chunk = (n_attend + n_splits - 1) / n_splits;
+    const int t_start = sp * chunk;
+    const int t_end = (t_start + chunk < n_attend) ? (t_start + chunk) : n_attend;
+
+    float m_w = -1.0e30f;
+    float l_w = 0.0f;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    int idx = t_start + warp;
+    for (; idx + 24 < t_end; idx += 32) {
+        const int pos0 = (topk_idx != nullptr) ? topk_idx[idx]      : idx;
+        const int pos1 = (topk_idx != nullptr) ? topk_idx[idx + 8]  : (idx + 8);
+        const int pos2 = (topk_idx != nullptr) ? topk_idx[idx + 16] : (idx + 16);
+        const int pos3 = (topk_idx != nullptr) ? topk_idx[idx + 24] : (idx + 24);
+
+        const uint2 kv0 = reinterpret_cast<const uint2*>(k_cache + static_cast<size_t>(pos0) * 256)[lane];
+        const uint2 vv0 = reinterpret_cast<const uint2*>(v_cache + static_cast<size_t>(pos0) * 256)[lane];
+        const float ks0 = k_scale[pos0];
+        const float vs0 = v_scale[pos0];
+
+        const uint2 kv1 = reinterpret_cast<const uint2*>(k_cache + static_cast<size_t>(pos1) * 256)[lane];
+        const uint2 vv1 = reinterpret_cast<const uint2*>(v_cache + static_cast<size_t>(pos1) * 256)[lane];
+        const float ks1 = k_scale[pos1];
+        const float vs1 = v_scale[pos1];
+
+        const uint2 kv2 = reinterpret_cast<const uint2*>(k_cache + static_cast<size_t>(pos2) * 256)[lane];
+        const uint2 vv2 = reinterpret_cast<const uint2*>(v_cache + static_cast<size_t>(pos2) * 256)[lane];
+        const float ks2 = k_scale[pos2];
+        const float vs2 = v_scale[pos2];
+
+        const uint2 kv3 = reinterpret_cast<const uint2*>(k_cache + static_cast<size_t>(pos3) * 256)[lane];
+        const uint2 vv3 = reinterpret_cast<const uint2*>(v_cache + static_cast<size_t>(pos3) * 256)[lane];
+        const float ks3 = k_scale[pos3];
+        const float vs3 = v_scale[pos3];
+
+        nc_dsa_mqa_int8_accum_step(qv, kv0, vv0, ks0, vs0, m_w, l_w, acc);
+        nc_dsa_mqa_int8_accum_step(qv, kv1, vv1, ks1, vs1, m_w, l_w, acc);
+        nc_dsa_mqa_int8_accum_step(qv, kv2, vv2, ks2, vs2, m_w, l_w, acc);
+        nc_dsa_mqa_int8_accum_step(qv, kv3, vv3, ks3, vs3, m_w, l_w, acc);
+    }
+    for (; idx < t_end; idx += 8) {
+        const int pos = (topk_idx != nullptr) ? topk_idx[idx] : idx;
+        const uint2 kv = reinterpret_cast<const uint2*>(k_cache + static_cast<size_t>(pos) * 256)[lane];
+        const uint2 vv = reinterpret_cast<const uint2*>(v_cache + static_cast<size_t>(pos) * 256)[lane];
+        const float ks = k_scale[pos];
+        const float vs = v_scale[pos];
+        nc_dsa_mqa_int8_accum_step(qv, kv, vv, ks, vs, m_w, l_w, acc);
     }
 
     __shared__ float sm_m[8], sm_l[8], sm_o[8][256];

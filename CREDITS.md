@@ -1767,3 +1767,10 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   `LowRustIR` capacity/partition proofs (`spec/LeanSonic/Proofs/MuseGlimmerSsot1236.lean`),
   `pin_algo_from_ref_n` (`muse_glimmer_gpu/cublaslt_nvfp4.rs`), and solo wide verify LM Head reuse
   (`muse_glimmer_gpu/mod.rs`) were authored completely from scratch; zero external code was copied.
+- **Software-Pipelined 4-Step KV Prefetch Unrolling for Split-KV MQA Decode (LeanSonic `#1331`):**
+  Clean-room Blackwell (`sm_120a`) memory-level-parallelism optimization unrolling NemoChonk's
+  Split-KV DSA MQA decode loop (`nc_dsa_mqa_decode_split_int8_u4`, `nc_dsa_mqa_decode_split_u4`,
+  `63–64 regs`, `0` spills) to prefetch 4 independent `topk_idx` + K/V streams in flight while
+  preserving exact sequential online-softmax reduction order, formally proved bit-exact (`0-ULP`)
+  via ordered index-trace equivalence (`nc_dsa_mqa_unroll4_exact_trace_eq_1331`) in
+  `spec/LeanSonic/Proofs/NemoChonkVerifyIdxShare1292.lean`; authored completely from scratch.

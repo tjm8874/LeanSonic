@@ -38,9 +38,10 @@ use crate::cuda_ffi::{
     CapturedGraphExec, CudaContextHandle, DeviceBuf,
 };
 use crate::generated_low_ir::{
-    nc_16gb_tier_active_1303_ir, nc_dsa_verify_idx_share_eligible_1292_ir,
-    nc_dsa_verify_idx_share_grid_x_1292_ir, nc_dual_split_promoted_byte_offset_1319_ir,
-    nc_dual_split_should_split_1319_ir, nc_mtp_can_speculate_1285_ir, nc_mxfp4_exp_to_e4m3_1270_ir,
+    nc_16gb_tier_active_1303_ir, nc_dsa_mqa_use_prefetch_u4_1331_ir,
+    nc_dsa_verify_idx_share_eligible_1292_ir, nc_dsa_verify_idx_share_grid_x_1292_ir,
+    nc_dual_split_promoted_byte_offset_1319_ir, nc_dual_split_should_split_1319_ir,
+    nc_mtp_can_speculate_1285_ir, nc_mxfp4_exp_to_e4m3_1270_ir,
     nc_offload_headroom_for_vram_1303_ir, pattern_extrap_enabled_1297_ir,
     pattern_verify_window_len_1297_ir,
 };
@@ -246,6 +247,7 @@ struct NcKernelFns {
     layernorm_3072: CUfunction,
     dsa_indexer_scores: CUfunction,
     dsa_mqa_decode_split: CUfunction,
+    dsa_mqa_decode_split_u4: CUfunction,
     dsa_mqa_split_merge: CUfunction,
     moe_router_topk10: CUfunction,
     moe_nvfp4_w1_clamped_relu2: CUfunction,
@@ -294,6 +296,7 @@ struct NcKernelFns {
     dsa_indexer_scores_hist_batch_int8: CUfunction,
     dsa_topk2048_select_batch: CUfunction,
     dsa_mqa_decode_split_int8: CUfunction,
+    dsa_mqa_decode_split_int8_u4: CUfunction,
     dsa_mqa_prefill_fused16_int8: CUfunction,
     quant_act_nvfp4_1term: CUfunction,
     nvfp4_tc_gemm_128x64: CUfunction,
@@ -353,6 +356,7 @@ impl NcKernelFns {
             layernorm_3072: get_fn("nc_layernorm_3072")?,
             dsa_indexer_scores: get_fn("nc_dsa_indexer_scores")?,
             dsa_mqa_decode_split: get_fn("nc_dsa_mqa_decode_split")?,
+            dsa_mqa_decode_split_u4: get_fn("nc_dsa_mqa_decode_split_u4")?,
             dsa_mqa_split_merge: get_fn("nc_dsa_mqa_split_merge")?,
             moe_router_topk10: get_fn("nc_moe_router_topk10")?,
             moe_nvfp4_w1_clamped_relu2: get_fn("nc_moe_nvfp4_w1_clamped_relu2")?,
@@ -398,6 +402,7 @@ impl NcKernelFns {
             dsa_indexer_scores_hist_batch_int8: get_fn("nc_dsa_indexer_scores_hist_batch_int8")?,
             dsa_topk2048_select_batch: get_fn("nc_dsa_topk2048_select_batch")?,
             dsa_mqa_decode_split_int8: get_fn("nc_dsa_mqa_decode_split_int8")?,
+            dsa_mqa_decode_split_int8_u4: get_fn("nc_dsa_mqa_decode_split_int8_u4")?,
             dsa_mqa_prefill_fused16_int8: get_fn("nc_dsa_mqa_prefill_fused16_int8")?,
             quant_act_nvfp4_1term: get_fn("nc_quant_act_nvfp4_1term")?,
             nvfp4_tc_gemm_128x64: get_fn("nc_nvfp4_tc_gemm_128x64")?,
@@ -824,6 +829,8 @@ pub struct NemoChonkGpuEngine {
     verify_idx_share: bool,
     // Issue #1297: zero-weight Repeat/Periodic-Cycle/Constant-Step/Periodic-Step pattern extrapolation + wide verify.
     pattern_extrap: bool,
+    // Issue #1331: 4-step KV prefetch unrolling for Split-KV DSA MQA decode (default true, 0-ULP exact).
+    mqa_prefetch_u4: bool,
     prompt_history: Vec<u32>,
     ssm_parity: usize,
     verify_graphs: [[[Option<CapturedGraphExec>; 2]; 2]; 3],
@@ -1638,6 +1645,7 @@ impl NemoChonkGpuEngine {
                 Ok("0") | Ok("false")
             ),
             pattern_extrap: pattern_extrap_env_enabled(),
+            mqa_prefetch_u4: true,
             prompt_history: Vec::new(),
             ssm_parity: 0,
             verify_graphs: Default::default(),
@@ -1671,6 +1679,15 @@ impl NemoChonkGpuEngine {
     /// Toggles `#1297` greedy Repeat/Periodic/Constant-Step pattern extrapolation (for same-binary A/B testing).
     pub fn set_pattern_extrap(&mut self, enable: bool) {
         self.pattern_extrap = enable;
+    }
+
+    /// Toggles `#1331` 4-step KV prefetch unrolling in Split-KV DSA MQA decode (for same-binary A/B testing).
+    pub fn set_mqa_prefetch_u4(&mut self, enable: bool) {
+        if self.mqa_prefetch_u4 != enable {
+            self.mqa_prefetch_u4 = enable;
+            self.decode_graph = None;
+            self.verify_graphs = Default::default();
+        }
     }
 
     /// Maximum speculative verify window `B` permitted for `#1297` pattern extrapolation.
@@ -2646,8 +2663,15 @@ impl NemoChonkGpuEngine {
                 (&mut p_na as *mut i32).cast(),
                 (&mut p_ns as *mut i32).cast(),
             ];
+            let use_u4 =
+                nc_dsa_mqa_use_prefetch_u4_1331_ir(self.mqa_prefetch_u4, n_splits.max(0) as u64);
+            let mqa_fn = if use_u4 {
+                self.fns.dsa_mqa_decode_split_int8_u4
+            } else {
+                self.fns.dsa_mqa_decode_split_int8
+            };
             self.launch(
-                self.fns.dsa_mqa_decode_split_int8,
+                mqa_fn,
                 (NC_DSA_HEADS as u32, n_splits as u32, 1),
                 (256, 1, 1),
                 &mut args,
@@ -2676,8 +2700,15 @@ impl NemoChonkGpuEngine {
                 (&mut p_na as *mut i32).cast(),
                 (&mut p_ns as *mut i32).cast(),
             ];
+            let use_u4 =
+                nc_dsa_mqa_use_prefetch_u4_1331_ir(self.mqa_prefetch_u4, n_splits.max(0) as u64);
+            let mqa_fn = if use_u4 {
+                self.fns.dsa_mqa_decode_split_u4
+            } else {
+                self.fns.dsa_mqa_decode_split
+            };
             self.launch(
-                self.fns.dsa_mqa_decode_split,
+                mqa_fn,
                 (NC_DSA_HEADS as u32, n_splits as u32, 1),
                 (256, 1, 1),
                 &mut args,
@@ -8211,6 +8242,442 @@ mod tests {
                 "[1303-ABBA-OVERHEAD] elastic_off={ma:.2} -> elastic_on={mb:.2} ({delta:+.2}%, wins={wins}/{rounds})"
             );
             eng.set_elastic_vram_config(orig_cfg);
+        }
+    }
+
+    /// Issue `#1331`: CPU differential test verifying Lean 4 LowRustIR planner
+    /// `nc_dsa_mqa_use_prefetch_u4_1331_ir` and exact ordered index-trace equivalence
+    /// between 1-step baseline and 4-step KV prefetch unrolling across all edge/tail lengths.
+    #[test]
+    fn nc_1331_mqa_prefetch_u4_ssot_and_trace_parity() {
+        assert!(!nc_dsa_mqa_use_prefetch_u4_1331_ir(false, 1));
+        assert!(!nc_dsa_mqa_use_prefetch_u4_1331_ir(false, 8));
+        assert!(!nc_dsa_mqa_use_prefetch_u4_1331_ir(true, 0));
+        assert!(nc_dsa_mqa_use_prefetch_u4_1331_ir(true, 1));
+        assert!(nc_dsa_mqa_use_prefetch_u4_1331_ir(true, 8));
+
+        for &n_splits in &[1usize, 4, 8] {
+            for n_attend in [
+                0usize, 1, 2, 7, 8, 9, 15, 16, 23, 24, 25, 31, 32, 33, 63, 64, 65, 255, 256, 257,
+                512, 2047, 2048,
+            ] {
+                let chunk = n_attend.div_ceil(n_splits);
+                for sp in 0..n_splits {
+                    let t_start = sp * chunk;
+                    let t_end = (t_start + chunk).min(n_attend);
+                    for warp in 0..8usize {
+                        let mut tr1 = Vec::new();
+                        let mut idx = t_start + warp;
+                        while idx < t_end {
+                            tr1.push(idx);
+                            idx += 8;
+                        }
+                        let mut tr4 = Vec::new();
+                        let mut idx4 = t_start + warp;
+                        while idx4 + 24 < t_end {
+                            tr4.push(idx4);
+                            tr4.push(idx4 + 8);
+                            tr4.push(idx4 + 16);
+                            tr4.push(idx4 + 24);
+                            idx4 += 32;
+                        }
+                        while idx4 < t_end {
+                            tr4.push(idx4);
+                            idx4 += 8;
+                        }
+                        assert_eq!(
+                            tr4, tr1,
+                            "trace mismatch n_attend={n_attend} n_splits={n_splits} sp={sp} warp={warp}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Issue `#1331`: Physical Blackwell 0-ULP parity (all edge/tail lengths),
+    /// CUDA Event microbenchmarks, same-binary interleaved ABBA (N=6) on 32K Solo & MTP,
+    /// and `NC_1331_MODE=sanitizer` mode for `compute-sanitizer memcheck/synccheck`.
+    #[test]
+    #[ignore = "requires physical Blackwell GPU and NemoChonk weights"]
+    fn nc_1331_gpu_mqa_u4_0ulp_and_abba() {
+        use crate::cuda_ffi::CUevent;
+        let model_dir = std::env::var("NC_1331_WEIGHTS")
+            .unwrap_or_else(|_| "/models/canonical/nemochonk-nano-95b-a7b-preview".to_string());
+        let max_ctx: usize = std::env::var("LEANSONIC_CTX")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(34000);
+        let rounds: usize = std::env::var("NC_1331_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let mode = std::env::var("NC_1331_MODE").unwrap_or_else(|_| "all".to_string());
+
+        let mut eng = NemoChonkGpuEngine::load_from_dir(Path::new(&model_dir), max_ctx)
+            .expect("load NemoChonkGpuEngine");
+        let stream = eng.ctx.compute_stream;
+        let dsa_idx = eng
+            .blocks
+            .iter()
+            .find_map(|b| match &b.mixer {
+                MixerGpu::Dsa(d) => Some(d.dsa_idx),
+                _ => None,
+            })
+            .unwrap();
+
+        let dummy_ctx: Vec<u32> = if !eng.kv_int8 {
+            (0..2048)
+                .map(|i| 1000 + ((i * 131 + 17) % 12000) as u32)
+                .collect()
+        } else if mode == "sanitizer" {
+            (0..2100)
+                .map(|i| 1000 + ((i * 131 + 17) % 12000) as u32)
+                .collect()
+        } else {
+            (0..32772)
+                .map(|i| 1000 + ((i * 131 + 17) % 12000) as u32)
+                .collect()
+        };
+        let first_prefill = if !eng.kv_int8 {
+            eng.prefill_tokens_with_mtp(&dummy_ctx)
+                .expect("bf16 prefill for #1331")
+        } else {
+            eng.prefill_macro_chunked(&dummy_ctx, true)
+                .expect("prefill for #1331")
+        };
+
+        let mut topk_host = vec![0i32; NC_DSA_TOPK];
+        let ctx_mod = dummy_ctx.len().min(32768);
+        for (i, slot) in topk_host.iter_mut().enumerate() {
+            *slot = ((i * 16 + ((i * 97) % 15)) % ctx_mod) as i32;
+        }
+        let tk_bytes = unsafe {
+            core::slice::from_raw_parts(topk_host.as_ptr().cast::<u8>(), topk_host.len() * 4)
+        };
+        eng.idx_topk_dev
+            .copy_from_host_bytes_fenced(tk_bytes)
+            .unwrap();
+
+        let out_u1 = DeviceBuf::alloc_zeroed(&eng.ctx, NC_DSA_HEADS * NC_DSA_HEAD_DIM * 2).unwrap();
+        let out_u4 = DeviceBuf::alloc_zeroed(&eng.ctx, NC_DSA_HEADS * NC_DSA_HEAD_DIM * 2).unwrap();
+
+        // Exhaustive 0-ULP edge/tail parity across n_attend & n_splits (dense + scattered topk_idx)
+        let nbytes = NC_DSA_HEADS * NC_DSA_HEAD_DIM * 2;
+        let mut h1 = vec![0u16; NC_DSA_HEADS * NC_DSA_HEAD_DIM];
+        let mut h4 = vec![0u16; NC_DSA_HEADS * NC_DSA_HEAD_DIM];
+        for &(n_attend, n_splits, use_topk) in &[
+            (1i32, 1i32, false),
+            (7, 1, false),
+            (8, 1, false),
+            (9, 1, false),
+            (24, 1, false),
+            (25, 1, false),
+            (31, 1, false),
+            (32, 1, false),
+            (33, 1, false),
+            (65, 1, false),
+            (255, 8, false),
+            (256, 8, false),
+            (512, 8, false),
+            (2047, 8, false),
+            (2048, 8, false),
+            (2048, 8, true),
+            (2048, 1, true),
+            (33, 1, true),
+        ] {
+            let tk_ptr = if use_topk { eng.idx_topk_dev.ptr } else { 0u64 };
+            eng.set_mqa_prefetch_u4(false);
+            unsafe {
+                eng.launch_dsa_mqa_decode_raw(
+                    &eng.dsa_kv[dsa_idx],
+                    eng.dsa_qkv_buf.ptr,
+                    tk_ptr,
+                    out_u1.ptr,
+                    0,
+                    n_attend,
+                    n_splits,
+                    stream,
+                )
+                .unwrap();
+            }
+            eng.set_mqa_prefetch_u4(true);
+            unsafe {
+                eng.launch_dsa_mqa_decode_raw(
+                    &eng.dsa_kv[dsa_idx],
+                    eng.dsa_qkv_buf.ptr,
+                    tk_ptr,
+                    out_u4.ptr,
+                    0,
+                    n_attend,
+                    n_splits,
+                    stream,
+                )
+                .unwrap();
+            }
+            eng.ctx.sync_compute().unwrap();
+            unsafe {
+                out_u1
+                    .copy_to_host_bytes(core::slice::from_raw_parts_mut(
+                        h1.as_mut_ptr().cast(),
+                        nbytes,
+                    ))
+                    .unwrap();
+                out_u4
+                    .copy_to_host_bytes(core::slice::from_raw_parts_mut(
+                        h4.as_mut_ptr().cast(),
+                        nbytes,
+                    ))
+                    .unwrap();
+            }
+            let diffs = h1.iter().zip(h4.iter()).filter(|(a, b)| a != b).count();
+            assert_eq!(
+                diffs, 0,
+                "#1331 0-ULP mismatch (kv_int8={}, n_attend={n_attend}, n_splits={n_splits}, topk={use_topk}): {diffs} diffs",
+                eng.kv_int8
+            );
+        }
+        println!(
+            "[1331-0ULP] PASS: 18 edge/tail + scattered Top-2048 cases (kv_int8={}) bit-exact 0-ULP!",
+            eng.kv_int8
+        );
+
+        if mode == "sanitizer" {
+            let cancel = AtomicBool::new(false);
+            eng.set_mqa_prefetch_u4(true);
+            let mut gen = Vec::new();
+            let (_, _, stats) = eng
+                .decode_mtp_streaming(
+                    first_prefill,
+                    12,
+                    &[],
+                    NcRollbackMode::DualSlotReplay,
+                    &cancel,
+                    |t| gen.push(t),
+                )
+                .expect("sanitizer mtp decode");
+            println!(
+                "[1331-SANITIZER] PASS: generated={} verify_steps={} kv_int8={}",
+                gen.len(),
+                stats.verify_steps,
+                eng.kv_int8
+            );
+            return;
+        }
+
+        // Microbenchmark (CUDA Events)
+        let mut ev0: CUevent = core::ptr::null_mut();
+        let mut ev1: CUevent = core::ptr::null_mut();
+        unsafe {
+            check_cu((eng.ctx.api.cuEventCreate)(&mut ev0, 0), "ev0").unwrap();
+            check_cu((eng.ctx.api.cuEventCreate)(&mut ev1, 0), "ev1").unwrap();
+        }
+        fn time_us<F: FnMut()>(
+            eng: &NemoChonkGpuEngine,
+            ev0: CUevent,
+            ev1: CUevent,
+            stream: CUstream,
+            iters: usize,
+            mut f: F,
+        ) -> f64 {
+            for _ in 0..8 {
+                f();
+            }
+            eng.ctx.sync_compute().unwrap();
+            let mut ms = 0.0f32;
+            let elap_fn = eng.ctx.api.cuEventElapsedTime.expect("cuEventElapsedTime");
+            unsafe {
+                check_cu((eng.ctx.api.cuEventRecord)(ev0, stream), "rec0").unwrap();
+                for _ in 0..iters {
+                    f();
+                }
+                check_cu((eng.ctx.api.cuEventRecord)(ev1, stream), "rec1").unwrap();
+                check_cu((eng.ctx.api.cuEventSynchronize)(ev1), "sync1").unwrap();
+                check_cu(elap_fn(&mut ms, ev0, ev1), "elap").unwrap();
+            }
+            (ms as f64) * 1000.0 / (iters as f64)
+        }
+        for &(label, topk_ptr, n_attend, n_splits) in &[
+            ("dense_2048_sp8", 0u64, 2048i32, NC_DSA_SPLIT_KV as i32),
+            (
+                "scatter32k_topk2048_sp8",
+                eng.idx_topk_dev.ptr,
+                2048i32,
+                NC_DSA_SPLIT_KV as i32,
+            ),
+            (
+                "scatter32k_topk2048_sp1",
+                eng.idx_topk_dev.ptr,
+                2048i32,
+                1i32,
+            ),
+            ("dense_512_sp8", 0u64, 512i32, NC_DSA_SPLIT_KV as i32),
+        ] {
+            let mut t1s = Vec::new();
+            let mut t4s = Vec::new();
+            for _ in 0..6 {
+                eng.set_mqa_prefetch_u4(false);
+                let a1 = time_us(&eng, ev0, ev1, stream, 200, || unsafe {
+                    eng.launch_dsa_mqa_decode_raw(
+                        &eng.dsa_kv[dsa_idx],
+                        eng.dsa_qkv_buf.ptr,
+                        topk_ptr,
+                        out_u1.ptr,
+                        0,
+                        n_attend,
+                        n_splits,
+                        stream,
+                    )
+                    .unwrap();
+                });
+                eng.set_mqa_prefetch_u4(true);
+                let b1 = time_us(&eng, ev0, ev1, stream, 200, || unsafe {
+                    eng.launch_dsa_mqa_decode_raw(
+                        &eng.dsa_kv[dsa_idx],
+                        eng.dsa_qkv_buf.ptr,
+                        topk_ptr,
+                        out_u4.ptr,
+                        0,
+                        n_attend,
+                        n_splits,
+                        stream,
+                    )
+                    .unwrap();
+                });
+                let b2 = time_us(&eng, ev0, ev1, stream, 200, || unsafe {
+                    eng.launch_dsa_mqa_decode_raw(
+                        &eng.dsa_kv[dsa_idx],
+                        eng.dsa_qkv_buf.ptr,
+                        topk_ptr,
+                        out_u4.ptr,
+                        0,
+                        n_attend,
+                        n_splits,
+                        stream,
+                    )
+                    .unwrap();
+                });
+                eng.set_mqa_prefetch_u4(false);
+                let a2 = time_us(&eng, ev0, ev1, stream, 200, || unsafe {
+                    eng.launch_dsa_mqa_decode_raw(
+                        &eng.dsa_kv[dsa_idx],
+                        eng.dsa_qkv_buf.ptr,
+                        topk_ptr,
+                        out_u1.ptr,
+                        0,
+                        n_attend,
+                        n_splits,
+                        stream,
+                    )
+                    .unwrap();
+                });
+                t1s.extend_from_slice(&[a1, a2]);
+                t4s.extend_from_slice(&[b1, b2]);
+            }
+            t1s.sort_by(|x, y| x.total_cmp(y));
+            t4s.sort_by(|x, y| x.total_cmp(y));
+            let m1 = t1s[t1s.len() / 2];
+            let m4 = t4s[t4s.len() / 2];
+            println!(
+                "[1331-MICRO kv_int8={}] {label:24}: u1={m1:6.2}us -> u4={m4:6.2}us ({:+.2}%, {:.2}x)",
+                eng.kv_int8,
+                (m4 - m1) / m1 * 100.0,
+                m1 / m4
+            );
+        }
+
+        if !eng.kv_int8 {
+            unsafe {
+                let _ = (eng.ctx.api.cuEventDestroy_v2)(ev0);
+                let _ = (eng.ctx.api.cuEventDestroy_v2)(ev1);
+            }
+            return;
+        }
+
+        // Interleaved N=rounds ABBA: 32K Solo Decode + 32K MTP Decode
+        let cancel = AtomicBool::new(false);
+        let run_solo_32k = |eng: &mut NemoChonkGpuEngine, enable_u4: bool| -> f64 {
+            eng.set_mqa_prefetch_u4(enable_u4);
+            let first = eng.prefill_macro_chunked(&dummy_ctx, false).unwrap();
+            let t0 = Instant::now();
+            let (em, _) = eng
+                .decode_streaming(first, 64, &[], &cancel, |_| {})
+                .unwrap();
+            (em as f64) / t0.elapsed().as_secs_f64()
+        };
+        let run_mtp_32k = |eng: &mut NemoChonkGpuEngine, enable_u4: bool| -> f64 {
+            eng.set_mqa_prefetch_u4(enable_u4);
+            let first = eng.prefill_macro_chunked(&dummy_ctx, true).unwrap();
+            let t0 = Instant::now();
+            let (em, _, _) = eng
+                .decode_mtp_streaming(
+                    first,
+                    96,
+                    &[],
+                    NcRollbackMode::DualSlotReplay,
+                    &cancel,
+                    |_| {},
+                )
+                .unwrap();
+            (em as f64) / t0.elapsed().as_secs_f64()
+        };
+
+        // Warmup
+        let _ = run_solo_32k(&mut eng, false);
+        let _ = run_solo_32k(&mut eng, true);
+        let mut sa = Vec::new();
+        let mut sb = Vec::new();
+        let mut sw = 0usize;
+        for _ in 0..rounds {
+            let a1 = run_solo_32k(&mut eng, false);
+            let b1 = run_solo_32k(&mut eng, true);
+            let b2 = run_solo_32k(&mut eng, true);
+            let a2 = run_solo_32k(&mut eng, false);
+            if (b1 + b2) > (a1 + a2) {
+                sw += 1;
+            }
+            sa.extend_from_slice(&[a1, a2]);
+            sb.extend_from_slice(&[b1, b2]);
+        }
+        sa.sort_by(|x, y| x.total_cmp(y));
+        sb.sort_by(|x, y| x.total_cmp(y));
+        let sma = sa[sa.len() / 2];
+        let smb = sb[sb.len() / 2];
+        println!(
+            "[1331-ABBA-32K-SOLO kv_int8={}] u1={sma:6.2} -> u4={smb:6.2} tok/s ({:+.2}%, wins={sw}/{rounds})",
+            eng.kv_int8,
+            (smb - sma) / sma * 100.0
+        );
+
+        let _ = run_mtp_32k(&mut eng, false);
+        let _ = run_mtp_32k(&mut eng, true);
+        let mut ma = Vec::new();
+        let mut mb = Vec::new();
+        let mut mw = 0usize;
+        for _ in 0..rounds {
+            let a1 = run_mtp_32k(&mut eng, false);
+            let b1 = run_mtp_32k(&mut eng, true);
+            let b2 = run_mtp_32k(&mut eng, true);
+            let a2 = run_mtp_32k(&mut eng, false);
+            if (b1 + b2) > (a1 + a2) {
+                mw += 1;
+            }
+            ma.extend_from_slice(&[a1, a2]);
+            mb.extend_from_slice(&[b1, b2]);
+        }
+        ma.sort_by(|x, y| x.total_cmp(y));
+        mb.sort_by(|x, y| x.total_cmp(y));
+        let mma = ma[ma.len() / 2];
+        let mmb = mb[mb.len() / 2];
+        println!(
+            "[1331-ABBA-32K-MTP  kv_int8={}] u1={mma:6.2} -> u4={mmb:6.2} tok/s ({:+.2}%, wins={mw}/{rounds})",
+            eng.kv_int8,
+            (mmb - mma) / mma * 100.0
+        );
+
+        unsafe {
+            let _ = (eng.ctx.api.cuEventDestroy_v2)(ev0);
+            let _ = (eng.ctx.api.cuEventDestroy_v2)(ev1);
         }
     }
 }
