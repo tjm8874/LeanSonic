@@ -1782,3 +1782,12 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   (`spec/LeanSonic/Proofs/ServingAndPrompt/Dflash2FlistGrammarSsot1153.lean`), one-way generated
   `GRAMMAR_UNSUPPORTED_SCHEMA_CONSTRAINTS_1337_SSOT` / `grammar_reject_unsupported_constraint_1337_ir`,
   and fail-closed `grammar.rs` rejection were authored completely from scratch; zero external code copied.
+- **Remaining-Token (`eff_rem`) Prefill Yield Scheduling & Unsplit Cached Deltas (`jesdga95/basalt` PR `#3961`, MIT License; LeanSonic `#1338`):**
+  Clean-room conceptual inspiration for ordering waiting prompts by remaining unprefilled tokens
+  rather than total prompt length so cached multi-turn deltas (`121K` total, `119K` cached -> `2K`
+  left) bypass cold multi-chunk prefills and avoid unnecessary chunk splits. LeanSonic's 2-tier
+  acyclic DAG & 1-chunk-completion Lean 4 proofs
+  (`spec/LeanSonic/Proofs/ServingAndPrompt/PrefillYieldSaltHostRam1081.lean`), `LowRustIR` codegen
+  (`eff_rem_at_admission_1338_ir`, `can_pass_yielded_by_eff_rem_1338_ir`,
+  `next_prefill_slice_len_eff_rem_1338_ir`), and `prefill_yield.rs` / `serve_qwen4.rs` integration
+  were authored completely from scratch; zero external code copied.

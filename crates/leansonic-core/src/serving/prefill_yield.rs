@@ -14,9 +14,10 @@
 
 use crate::generated_low_ir::{
     alone_prefill_slice_len_ir, can_fold_prefill_delta_ir, can_fold_short_within_budget_ir,
-    can_pass_yielded_long_ir, next_prefill_slice_len_ir, salt_overload_window_boost_ir,
-    short_fold_round_budget_ir, should_fold_short_prompt_ir, should_prioritize_long_prefill_ir,
-    should_yield_prefill_ir,
+    can_pass_yielded_by_eff_rem_1338_ir, can_pass_yielded_long_ir, eff_rem_at_admission_1338_ir,
+    next_prefill_slice_len_eff_rem_1338_ir, next_prefill_slice_len_ir,
+    salt_overload_window_boost_ir, short_fold_round_budget_ir, should_fold_short_prompt_ir,
+    should_prioritize_long_prefill_ir, should_yield_prefill_ir,
 };
 use crate::generated_spec::{
     DEFAULT_PREFILL_ALONE_CHUNK_ROWS_SSOT, DEFAULT_PREFILL_ALONE_MIN_TAIL_SSOT,
@@ -172,17 +173,72 @@ pub const fn next_prefill_slice_len(
     ) as usize
 }
 
+/// Computes fixed admission-time unprefilled remaining tokens `orig_len - initial_cursor`
+/// (`#1338`, `basalt#3961` Lean 4 `eff_rem_at_admission_1338_ir`).
+#[inline]
+pub const fn eff_rem_at_admission(orig_len: usize, initial_cursor: usize) -> usize {
+    eff_rem_at_admission_1338_ir(orig_len as u64, initial_cursor as u64) as usize
+}
+
+/// Computes the next prefill slice length using admission-time remaining tokens
+/// `eff_rem = prompt_len - initial_cursor` for the yield threshold (`#1338`, `basalt#3961`),
+/// so cached multi-turn deltas (`eff_rem <= 2 * chunk_rows`) are not unnecessarily split.
+#[inline]
+pub const fn next_prefill_slice_len_eff_rem(
+    active_decode_slots: usize,
+    prompt_len: usize,
+    initial_cursor: usize,
+    cursor: usize,
+    cfg: PrefillYieldConfig,
+) -> usize {
+    next_prefill_slice_len_eff_rem_1338_ir(
+        active_decode_slots as u64,
+        prompt_len as u64,
+        initial_cursor as u64,
+        cursor as u64,
+        cfg.chunk_rows as u64,
+        cfg.min_prompt_chunks as u64,
+        cfg.alone_chunk_rows as u64,
+        cfg.alone_min_tail as u64,
+    ) as usize
+}
+
 /// Overflow-free Half-Length Pass predicate (`Issue #773`, `#1081` Lean 4 `can_pass_yielded_long_ir`).
 #[inline]
 pub const fn can_pass_yielded_long(cand_orig_len: usize, yielded_orig_len: usize) -> bool {
     can_pass_yielded_long_ir(cand_orig_len as u64, yielded_orig_len as u64)
 }
 
-/// Lightweight scheduler metadata for a pending prefill entry (`Issue #773`, `#801`).
+/// 2-tier acyclic yielded-pass predicate (`Issue #1338`, `basalt#3961`):
+/// passes iff fixed admission `eff_rem` satisfies Half-Length Pass OR an unyielded 1-chunk
+/// delta (`rem <= chunk_rows`) satisfies Half-Length Pass against the head's current remaining tokens.
+#[inline]
+pub const fn can_pass_yielded_by_eff_rem(
+    cand_eff_rem: usize,
+    head_eff_rem: usize,
+    cand_rem: usize,
+    head_rem: usize,
+    chunk_rows: usize,
+    cand_has_yielded: bool,
+) -> bool {
+    can_pass_yielded_by_eff_rem_1338_ir(
+        cand_eff_rem as u64,
+        head_eff_rem as u64,
+        cand_rem as u64,
+        head_rem as u64,
+        chunk_rows as u64,
+        cand_has_yielded,
+    )
+}
+
+/// Lightweight scheduler metadata for a pending prefill entry (`Issue #773`, `#801`, `#1338`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PendingPrefillMeta {
     /// Original total prompt length (`prompt.len()`), fixed for the lifetime of the request.
     pub orig_len: usize,
+    /// Fixed admission-time unprefilled remaining tokens (`prompt.len() - initial_cursor`),
+    /// immutable across yielded chunks to preserve the acyclic half-length DAG (`#1338`).
+    pub eff_rem: usize,
     /// Current prefill cursor (`0` if unstarted, `reuse_len > 0` if prefix-restored, or yielded pos).
     pub cursor: usize,
     /// `true` iff this prompt has already executed at least one prefill chunk and yielded
@@ -233,10 +289,20 @@ pub fn select_next_pending_prefill(
             return Some((idx, true));
         }
 
-        // 2. Allow the first strictly half-length candidate `R` (`2 * orig_len(R) < orig_len(head)`)
+        // 2. Allow the first candidate `R` satisfying `#1338` 2-tier acyclic pass
+        //    (fixed admission `eff_rem` half-length DAG OR unyielded 1-chunk delta pass)
         //    to pass the yielded head prompt `A`.
+        let head_rem = head.orig_len.saturating_sub(head.cursor);
         for (idx, cand) in pending.iter().enumerate().skip(1) {
-            if can_pass_yielded_long(cand.orig_len, head.orig_len) {
+            let cand_rem = cand.orig_len.saturating_sub(cand.cursor);
+            if can_pass_yielded_by_eff_rem(
+                cand.eff_rem,
+                head.eff_rem,
+                cand_rem,
+                head_rem,
+                DEFAULT_PREFILL_YIELD_CHUNK,
+                cand.has_yielded,
+            ) {
                 return Some((idx, false));
             }
         }
@@ -264,11 +330,11 @@ pub fn select_next_pending_prefill(
 /// Computes the canonical re-insertion index for a yielded prompt (`has_yielded == true`) into
 /// `pending` so all yielded prompts stay strictly ahead of unyielded prompts (including
 /// prefix-cache-restored prompts with `cursor > 0 && !has_yielded`) and ordered
-/// shortest-original-length-first among yielded prompts (`Issue #773`, `#801`).
-pub fn yielded_reinsert_index(pending: &[PendingPrefillMeta], yielded_orig_len: usize) -> usize {
+/// shortest-admission-`eff_rem`-first among yielded prompts (`Issue #773`, `#801`, `#1338`).
+pub fn yielded_reinsert_index(pending: &[PendingPrefillMeta], yielded_eff_rem: usize) -> usize {
     pending
         .iter()
-        .position(|p| !p.has_yielded || p.orig_len >= yielded_orig_len)
+        .position(|p| !p.has_yielded || p.eff_rem >= yielded_eff_rem)
         .unwrap_or(pending.len())
 }
 
@@ -633,6 +699,7 @@ mod tests {
                 .iter()
                 .map(|e| PendingPrefillMeta {
                     orig_len: e.orig_len,
+                    eff_rem: e.orig_len,
                     cursor: e.cursor,
                     has_yielded: e.has_yielded,
                     wait_rounds: e.wait_rounds,
@@ -677,6 +744,7 @@ mod tests {
                     .iter()
                     .map(|e| PendingPrefillMeta {
                         orig_len: e.orig_len,
+                        eff_rem: e.orig_len,
                         cursor: e.cursor,
                         has_yielded: e.has_yielded,
                         wait_rounds: e.wait_rounds,
@@ -759,12 +827,14 @@ mod tests {
         let q_restored_head = vec![
             PendingPrefillMeta {
                 orig_len: 4_144,
+                eff_rem: 48,
                 cursor: 4_096,
                 has_yielded: false,
                 wait_rounds: 0,
             },
             PendingPrefillMeta {
                 orig_len: 20_000,
+                eff_rem: 20_000,
                 cursor: 0,
                 has_yielded: false,
                 wait_rounds: SHORT_FOLD_MAX_LONG_WAIT_ROUNDS,
@@ -779,17 +849,19 @@ mod tests {
         // Yielded prompt re-inserts strictly ahead of prefix-restored unyielded prompts (`ins == 0`)!
         assert_eq!(yielded_reinsert_index(&q_restored_head, 200_000), 0);
 
-        // Yielded head at index 0 blocks same-scale prefix-restored prompt (`2 * 180K >= 200K`)
+        // Yielded head at index 0 blocks same-scale prefix-restored prompt (`2 * 175.9K >= 200K`)
         // even if the restored prompt has `cursor > 0` and `wait_rounds >= 3`.
         let q_yielded_head = vec![
             PendingPrefillMeta {
                 orig_len: 200_000,
+                eff_rem: 200_000,
                 cursor: 65_536,
                 has_yielded: true,
                 wait_rounds: 0,
             },
             PendingPrefillMeta {
                 orig_len: 180_000,
+                eff_rem: 180_000 - 4_096,
                 cursor: 4_096,
                 has_yielded: false,
                 wait_rounds: 5,
@@ -857,5 +929,92 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Real Red->Green regression test for Issue `#1338` (`basalt#3961`):
+    /// 1. Cached 121K multi-turn (`119K` cached, `eff_rem = 2,000`) arriving behind a yielded
+    ///    185K cold prompt MUST immediately pass (pre-fix checked `2 * 121K < 185K == false`!).
+    /// 2. Cached 121K turn (`111K` cached, `eff_rem = 10,000 <= 2 * 8192`) MUST NOT be split
+    ///    into `8192 + 1808` (pre-fix checked `orig_len = 121K > 16384`!).
+    /// 3. Two same-scale yielded prompts NEVER ping-pong because `eff_rem` stays fixed at admission.
+    #[test]
+    fn red_green_1338_eff_rem_priority_and_unsplit_cached_delta() {
+        let cfg = PrefillYieldConfig::default();
+
+        // Case 1: basalt#3961 exact scenario (185K cold yielded + 121K with 119K cached -> rem=2K)
+        let q = vec![
+            PendingPrefillMeta {
+                orig_len: 185_000,
+                eff_rem: eff_rem_at_admission(185_000, 0),
+                cursor: 65_536,
+                has_yielded: true,
+                wait_rounds: 0,
+            },
+            PendingPrefillMeta {
+                orig_len: 121_000,
+                eff_rem: eff_rem_at_admission(121_000, 119_000),
+                cursor: 119_000,
+                has_yielded: false,
+                wait_rounds: 0,
+            },
+        ];
+        assert_eq!(q[1].eff_rem, 2_000);
+        assert_eq!(
+            select_next_pending_prefill(&q, SHORT_FOLD_MAX_LONG_WAIT_ROUNDS),
+            Some((1, false)),
+            "#1338: cached 121K (rem=2K) must overtake yielded 185K cold prefill immediately"
+        );
+        // And it completes in a single unsplit 2K slice!
+        assert_eq!(
+            next_prefill_slice_len_eff_rem(4, 121_000, 119_000, 119_000, cfg),
+            2_000
+        );
+
+        // Case 2: 121K with 111K cached (eff_rem = 10,000 <= 2 * 8,192 = 16,384) -> NO split!
+        assert_eq!(
+            next_prefill_slice_len_eff_rem(4, 121_000, 111_000, 111_000, cfg),
+            10_000,
+            "#1338: 10K cached delta must not split into 8192 + 1808"
+        );
+        // Contrast: cold 121K (initial_cursor = 0) still splits at 8,192 when decode slots active!
+        assert_eq!(next_prefill_slice_len_eff_rem(4, 121_000, 0, 0, cfg), 8_192);
+
+        // Case 3: Yielded re-insertion orders by fixed admission `eff_rem` (smaller eff_rem first)
+        let q_yielded = vec![PendingPrefillMeta {
+            orig_len: 185_000,
+            eff_rem: 185_000,
+            cursor: 65_536,
+            has_yielded: true,
+            wait_rounds: 0,
+        }];
+        assert_eq!(
+            yielded_reinsert_index(&q_yielded, eff_rem_at_admission(200_000, 160_000)),
+            0,
+            "yielded prompt with eff_rem=40K inserts ahead of eff_rem=185K"
+        );
+
+        // Case 4: Anti-ping-pong — two yielded prompts with eff_rem=200K and eff_rem=180K
+        // stay strictly ordered even after the 200K prompt advances past 150K (live rem=50K < 180K).
+        let q_no_pingpong = vec![
+            PendingPrefillMeta {
+                orig_len: 200_000,
+                eff_rem: 200_000,
+                cursor: 150_000,
+                has_yielded: true,
+                wait_rounds: 0,
+            },
+            PendingPrefillMeta {
+                orig_len: 180_000,
+                eff_rem: 180_000,
+                cursor: 8_192,
+                has_yielded: true,
+                wait_rounds: 0,
+            },
+        ];
+        assert_eq!(
+            select_next_pending_prefill(&q_no_pingpong, SHORT_FOLD_MAX_LONG_WAIT_ROUNDS),
+            Some((0, false)),
+            "same-scale yielded prompts must not ping-pong"
+        );
     }
 }
