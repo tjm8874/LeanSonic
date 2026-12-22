@@ -1748,6 +1748,10 @@ pub struct Inkling2GpuEngine {
     pub spec_accepted_total: usize,
     /// Verify rounds whose draft was a context copy (`LEANSONIC_SPEC_COPY`).
     pub spec_copy_rounds: usize,
+    /// Issue `#1349`: Greedy pattern extrapolation (`#1297`) toggle & telemetry (`0 B` extra VRAM).
+    pattern_extrap: bool,
+    pub spec_pattern_rounds: usize,
+    pub spec_pattern_accepted: usize,
     pub spec_verify_steps: usize,
     host_pos: usize,
     decode_graph: Option<CapturedGraphExec>,

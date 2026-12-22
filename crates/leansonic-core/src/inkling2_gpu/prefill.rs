@@ -699,6 +699,8 @@ impl Inkling2GpuEngine {
         self.spec_drafted_total = 0;
         self.spec_accepted_total = 0;
         self.spec_copy_rounds = 0;
+        self.spec_pattern_rounds = 0;
+        self.spec_pattern_accepted = 0;
         self.spec_verify_steps = 0;
         if let Some(ref mut d) = self.drafter {
             d.reset();

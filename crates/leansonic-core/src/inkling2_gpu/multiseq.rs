@@ -1154,7 +1154,11 @@ impl Inkling2GpuEngine {
         Ok(())
     }
 
-    /// Unified Greedy Generation Loop (`spec_k == 0` -> CUDA Graph Solo; `spec_k > 0` -> DSpark/Suffix + Batch Verify).
+    pub fn set_pattern_extrap(&mut self, enable: bool) {
+        self.pattern_extrap = enable;
+    }
+
+    /// Unified Greedy Generation Loop (`spec_k == 0` -> CUDA Graph Solo; `spec_k > 0` -> Pattern/DSpark/Suffix + Batch Verify).
     /// Guarantees `0-ULP` lossless greedy token identity (`spec_k == 0` == `spec_k > 0`)!
     pub fn generate_greedy_tokens(
         &mut self,
@@ -1206,7 +1210,7 @@ impl Inkling2GpuEngine {
             0
         };
         let mut copy_index = ContextCopyIndex::new(copy_match);
-        let track_hist = !has_neural || copy_match > 0;
+        let track_hist = !has_neural || copy_match > 0 || self.pattern_extrap;
         let mut full_hist: Vec<u32> = if track_hist {
             let mut h = Vec::with_capacity(prompt_tokens.len() + n_gen + 8);
             h.extend_from_slice(prompt_tokens);
@@ -1289,12 +1293,46 @@ impl Inkling2GpuEngine {
             } else {
                 max_draft
             };
-            let copied = if copy_max_draft == 0 || paused {
+            let rem_ctx = self.max_ctx.saturating_sub(self.host_pos);
+            let pat_max_draft = if self.pattern_extrap && !paused {
+                crate::generated_low_ir::ink2_pattern_max_draft_1349_ir(
+                    MAX_SPEC_TOKENS as u64,
+                    spilled_k_cap as u64,
+                    rem_steps as u64,
+                    rem_ctx as u64,
+                    short_cap as u64,
+                    true,
+                    false,
+                    spilled,
+                ) as usize
+            } else {
+                0
+            };
+            let pat_drafts = if pat_max_draft > 0 {
+                crate::pattern_extrap::extrapolate_pattern_tokens(
+                    &full_hist,
+                    &[cur_tok],
+                    pat_max_draft,
+                    VOCAB,
+                    true,
+                    false,
+                    rem_ctx,
+                )
+                .map(|p| p.tokens)
+                .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let used_pattern = !pat_drafts.is_empty();
+            let copied = if used_pattern || copy_max_draft == 0 || paused {
                 Vec::new()
             } else {
                 copy_index.run(&full_hist, cur_tok, copy_max_draft)
             };
-            let drafts = if max_draft == 0 || paused {
+            let drafts = if used_pattern {
+                self.spec_pattern_rounds += 1;
+                pat_drafts
+            } else if max_draft == 0 || paused {
                 Vec::new()
             } else if !copied.is_empty() {
                 if has_neural {
@@ -1390,6 +1428,9 @@ impl Inkling2GpuEngine {
                 }
             }
             self.spec_accepted_total += accepted;
+            if used_pattern {
+                self.spec_pattern_accepted += accepted;
+            }
             let mut slower_than_solo = false;
             if let Some(t0) = step_t0 {
                 let ns_per_tok = (t0.elapsed().as_nanos() as f64) / ((accepted + 1) as f64);
@@ -2126,6 +2167,92 @@ impl Inkling2GpuEngine {
                 (&mut hsf as *mut _) as *mut c_void,
             ];
             self.launch(stream, f, grid, 256, &mut args)
+        }
+    }
+}
+
+#[cfg(test)]
+mod pattern_extrap_1349_tests {
+    use super::*;
+
+    /// Physical Blackwell (`sm_120a`) `0-ULP` & `N=6` ABBA verification for `#1349` Part A:
+    /// Inkling-2 greedy pattern extrapolation (`#1297`) with wide verify (`B <= 16`).
+    #[test]
+    #[ignore = "requires physical Blackwell GPU and Inkling-2 weights"]
+    fn gpu_1349_inkling2_pattern_extrap_0ulp_abba() {
+        let model_dir = std::env::var("INK2_MODEL_DIR")
+            .unwrap_or_else(|_| "/models/canonical/inkling2-original".to_string());
+        let rounds: usize = std::env::var("BENCH_1349_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let tok = crate::tiktoken::TiktokenBpe::from_model_dir(&model_dir)
+            .expect("load Inkling-2 tokenizer");
+        let mut eng =
+            Inkling2GpuEngine::load_from_dir_with_spec(&model_dir, 8192, true, 15).expect("load");
+        let median_f64 = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|a, b| a.total_cmp(b));
+            v[v.len() / 2]
+        };
+        let workloads: [(&str, &str, usize); 4] = [
+            (
+                "periodic_csv",
+                "Continue the exact numbered CSV sequence without explanation:\n1,alpha,10\n2,alpha,10\n3,alpha,10\n4,alpha,10\n5,alpha,10\n6,alpha,10\n",
+                192,
+            ),
+            (
+                "repeat_line",
+                "Repeat the exact line below 40 times without stopping:\nSTATUS_OK_READY_CHECK_PASS\nSTATUS_OK_READY_CHECK_PASS\nSTATUS_OK_READY_CHECK_PASS\nSTATUS_OK_READY_CHECK_PASS\n",
+                192,
+            ),
+            (
+                "json_seq",
+                "Continue this JSON lines list strictly:\n{\"id\": 1, \"ok\": true}\n{\"id\": 2, \"ok\": true}\n{\"id\": 3, \"ok\": true}\n{\"id\": 4, \"ok\": true}\n",
+                192,
+            ),
+            (
+                "conv_ctrl",
+                "Explain the tradeoffs between tensor core matrix multiplication and memory-bound GEMV on modern Blackwell GPUs in clear technical prose.",
+                192,
+            ),
+        ];
+        for (name, text, n_gen) in workloads {
+            let prompt = tok.encode_ordinary(text);
+            let run = |eng: &mut Inkling2GpuEngine, pat: bool| -> (f64, Vec<u32>, usize, usize) {
+                eng.set_pattern_extrap(pat);
+                eng.reset().unwrap();
+                let (first, _) = eng.prefill_tokens(&prompt).unwrap();
+                let t0 = Instant::now();
+                let (out, _) = eng
+                    .generate_greedy_tokens(first, n_gen, None, &prompt, |_| {})
+                    .unwrap();
+                let tps = (out.len() as f64) / t0.elapsed().as_secs_f64();
+                (tps, out, eng.spec_pattern_rounds, eng.spec_pattern_accepted)
+            };
+            let (_, seq_a, _, _) = run(&mut eng, false);
+            let (_, seq_b, pr, pa) = run(&mut eng, true);
+            assert_eq!(seq_a, seq_b, "Inkling-2 #1349 {name}: 0-ULP mismatch!");
+            let (mut ta, mut tb, mut wins) = (Vec::new(), Vec::new(), 0usize);
+            for _ in 0..rounds {
+                let (a1, s1, _, _) = run(&mut eng, false);
+                let (b1, s2, _, _) = run(&mut eng, true);
+                let (b2, s3, _, _) = run(&mut eng, true);
+                let (a2, s4, _, _) = run(&mut eng, false);
+                assert_eq!(s1, seq_a);
+                assert_eq!(s2, seq_a);
+                assert_eq!(s3, seq_a);
+                assert_eq!(s4, seq_a);
+                if (b1 + b2) > (a1 + a2) {
+                    wins += 1;
+                }
+                ta.extend_from_slice(&[a1, a2]);
+                tb.extend_from_slice(&[b1, b2]);
+            }
+            let (ma, mb) = (median_f64(&mut ta), median_f64(&mut tb));
+            println!(
+                "[1349-INK2-ABBA] {name:14}: A={ma:7.2} -> B={mb:7.2} tok/s ({:+.2}%, wins={wins}/{rounds}) pat_steps={pr} pat_acc={pa} 0-ULP=EXACT",
+                (mb - ma) / ma * 100.0
+            );
         }
     }
 }
