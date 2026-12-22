@@ -66,6 +66,11 @@ pub const Q4_JSON_TOK_QUOTE_AFTER_SPACE_SSOT: u32 = 328;
 pub const Q4_JSON_TOK_KEY_AFTER_SPACE_SSOT: u32 = 5046;
 pub const Q4_JSON_TOK_KEY_OPEN_SSOT: u32 = 4754;
 pub const Q4_JSON_TOK_KEY_END_SSOT: u32 = 763;
+pub const Q4_DF2_META_SLOTS_1366_SSOT: usize = 8;
+pub const Q4_DF2_SLOT_BYTES_1366_SSOT: usize = 512;
+pub const Q4_DF2_GRAPH_CACHE_CAP_1366_SSOT: usize = 16;
+pub const Q4_DF2_NOTE_TAIL_MAX_1366_SSOT: usize = 16384;
+pub const Q4_MTP_SAMPLING_TOP_CANDS_1366_SSOT: usize = 16;
 
 /// SSOT Qwen3.8-Flash-Next architecture, Switch/Z24/Compact slab layout & MTP constants (`Issue #1117`).
 pub const Q38_D_SSOT: usize = 2560;

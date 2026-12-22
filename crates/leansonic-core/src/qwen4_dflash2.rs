@@ -513,8 +513,20 @@ unsafe impl Send for Q4Df2CommitBatchScratch {}
 unsafe impl Sync for Q4Df2CommitBatchScratch {}
 
 impl Q4Df2CommitBatchScratch {
-    const META_SLOTS: usize = 8;
-    const SLOT_BYTES: usize = 32 * 4 * 4;
+    const META_SLOTS: usize = crate::generated_spec::Q4_DF2_META_SLOTS_1366_SSOT;
+    const SLOT_BYTES: usize = crate::generated_spec::Q4_DF2_SLOT_BYTES_1366_SSOT;
+
+    /// Fail-closed Lean 4 SSOT metadata slot ring offset helper (`#1366`).
+    #[inline]
+    pub(crate) fn checked_meta_slot_offset(slot: usize) -> Result<usize, String> {
+        if !crate::generated_low_ir::df2_meta_slot_in_bounds_1366_ir(slot as u64) {
+            return Err(format!(
+                "DFlash2 commit meta slot {slot} out of bounds (META_SLOTS={})",
+                Self::META_SLOTS
+            ));
+        }
+        Ok(crate::generated_low_ir::df2_meta_slot_byte_offset_1366_ir(slot as u64) as usize)
+    }
 
     fn alloc(ctx: &Arc<CudaContextHandle>) -> Result<Self, String> {
         let rows = 32usize * Q4_DF2_BLOCK; // 256
@@ -1374,20 +1386,22 @@ impl Qwen4DFlash2Drafter {
         if !df2_nonzero_len_1153_ir(extra_cap as u64) {
             return Ok(());
         }
-        let tail = if tokens.len() > 16_384 {
-            &tokens[tokens.len() - 16_384..]
-        } else {
-            tokens
-        };
+        let tail_start =
+            crate::generated_low_ir::df2_note_tokens_tail_start_1366_ir(tokens.len() as u64)
+                as usize;
+        let tail = &tokens[tail_start..];
         let mut added: Vec<i32> = Vec::new();
-        for &tok in tail {
+        for &tok in tail
+            .iter()
+            .take(crate::generated_spec::Q4_DF2_NOTE_TAIL_MAX_1366_SSOT)
+        {
             let t = tok as usize;
             if t >= Q4_DF2_VOCAB_SSOT {
                 continue;
             }
             let w = t >> 6;
             let b = 1u64 << (t & 63);
-            if (cv.seen[w] & b) != 0 {
+            if df2_nonzero_len_1153_ir(cv.seen[w] & b) {
                 // Re-hit on an existing dynamic ring entry: saturate 2-bit CLOCK-2 counter!
                 let sl = cv.tok_to_slot[t];
                 if !df2_dims_match_1153_ir(sl as u64, u16::MAX as u64) {
@@ -1403,16 +1417,26 @@ impl Qwen4DFlash2Drafter {
         }
         if df2_exceeds_limit_1153_ir(added.len() as u64, extra_cap as u64) {
             let drop_cnt = added.len() - extra_cap;
-            for &ev in &added[..drop_cnt] {
+            for &ev in added[..drop_cnt]
+                .iter()
+                .take(crate::generated_spec::Q4_DF2_NOTE_TAIL_MAX_1366_SSOT)
+            {
                 let u = ev as usize;
                 cv.seen[u >> 6] &= !(1u64 << (u & 63));
             }
             added.drain(..drop_cnt);
         }
         let mut dirty_slots: Vec<usize> = Vec::with_capacity(added.len());
-        for &new_id in &added {
+        for &new_id in added
+            .iter()
+            .take(crate::generated_spec::Q4_DF2_NOTE_TAIL_MAX_1366_SSOT)
+        {
             let (slot, old_id) = cv.ring.insert_clock2(new_id);
-            if old_id >= 0 {
+            if crate::generated_low_ir::df2_compact_slot_valid_1366_ir(
+                old_id >= 0,
+                old_id.max(0) as u64,
+                Q4_DF2_VOCAB_SSOT as u64,
+            ) {
                 let u = old_id as usize;
                 cv.seen[u >> 6] &= !(1u64 << (u & 63));
                 cv.tok_to_slot[u] = u16::MAX;
@@ -1422,11 +1446,11 @@ impl Qwen4DFlash2Drafter {
         }
         dirty_slots.sort_unstable();
         dirty_slots.dedup();
-        let row_bytes = if self.head_is_q8 {
-            Q4_DF2_D
-        } else {
-            Q4_DF2_D / 2
-        };
+        let row_bytes = crate::generated_low_ir::q4_vf_select_u64_1366_ir(
+            self.head_is_q8,
+            Q4_DF2_D as u64,
+            (Q4_DF2_D / 2) as u64,
+        ) as usize;
         // Issue #767: Stage dirty CLOCK-2 ring IDs into host-pinned memory and upload via
         // `cuMemcpyHtoDAsync_v2` on `compute_stream` (ZERO legacy Stream-0 transfer or
         // `cuStreamSynchronize(null)` stall!). Synchronize `ev_ring_h2d` before overwriting
@@ -1618,7 +1642,11 @@ impl Qwen4DFlash2Drafter {
                 }
                 if !disable_compact_vocab {
                     for &old_id in &cv.ring.slots {
-                        if old_id >= 0 {
+                        if crate::generated_low_ir::df2_compact_slot_valid_1366_ir(
+                            old_id >= 0,
+                            old_id.max(0) as u64,
+                            Q4_DF2_VOCAB_SSOT as u64,
+                        ) {
                             cv.tok_to_slot[old_id as usize] = u16::MAX;
                         }
                     }
@@ -1853,14 +1881,15 @@ impl Qwen4DFlash2Drafter {
                 self.seq_state.len()
             ));
         }
-        let (src_end, src_lo) = if src_seq == self.cur {
+        let (src_end, src_lo) = if df2_dims_match_1153_ir(src_seq as u64, self.cur as u64) {
             (self.ctx_end, self.lo)
         } else {
             self.seq_state[src_seq]
         };
         let (eff_lo, start_slot, first_len, second_len) =
             df2_ring_active_segments(src_lo, src_end, Q4_DF2_RING, Q4_DF2_WINDOW);
-        let elem_bytes = if self.kv_bf16 { 2usize } else { 4usize };
+        let elem_bytes =
+            crate::generated_low_ir::q4_vf_select_u64_1366_ir(self.kv_bf16, 2, 4) as usize;
         let row_bytes = Q4_DF2_KV * elem_bytes;
 
         for &dst in dst_seqs {
@@ -2542,7 +2571,15 @@ impl Qwen4DFlash2Drafter {
             Df2Weight::Q4(_) => None,
         };
         let batch_env_on = self.prefill_batch_env;
-        if let (true, Some(fc_view)) = (batch_env_on && n_toks - r0 >= Q4_DF2_BLOCK, fc_q8) {
+        if let (true, Some(fc_view)) = (
+            crate::generated_low_ir::df2_commit_tap_batch_eligible_1366_ir(
+                batch_env_on,
+                fc_q8.is_some(),
+                n_toks as u64,
+                r0 as u64,
+            ),
+            fc_q8,
+        ) {
             let has_scr = self.batch_scr.is_some() || self.commit_batch_scr.is_some();
             let (total_mib, free_mib) = if has_scr {
                 (u64::MAX, u64::MAX)
@@ -2568,15 +2605,17 @@ impl Qwen4DFlash2Drafter {
                 let n_batches = (n_toks - r0) / Q4_DF2_BLOCK;
                 let total_calls = n_batches.div_ceil(32);
                 let use_batch_scr = self.batch_scr.is_some();
-                let need_sync = if use_batch_scr {
-                    self.batch_scr.as_ref().unwrap().commit_meta_cursor + total_calls
-                        > Q4Df2CommitBatchScratch::META_SLOTS
-                } else if let Some(cs) = self.commit_batch_scr.as_ref() {
-                    cs.meta_cursor + total_calls > Q4Df2CommitBatchScratch::META_SLOTS
-                } else {
-                    false
-                };
-                if need_sync {
+                let cur_cursor = self
+                    .batch_scr
+                    .as_ref()
+                    .map(|bs| bs.commit_meta_cursor)
+                    .or_else(|| self.commit_batch_scr.as_ref().map(|cs| cs.meta_cursor));
+                if cur_cursor.is_some_and(|cur| {
+                    df2_exceeds_limit_1153_ir(
+                        (cur + total_calls) as u64,
+                        Q4Df2CommitBatchScratch::META_SLOTS as u64,
+                    )
+                }) {
                     self.ctx.sync_compute()?;
                     if let Some(bs) = self.batch_scr.as_mut() {
                         bs.commit_meta_cursor = 0;
@@ -2587,17 +2626,20 @@ impl Qwen4DFlash2Drafter {
                 if self.batch_scr.is_some() || self.commit_batch_scr.is_some() {
                     let cur_seq = self.cur as i32;
                     let base_ctx = self.ctx_end;
-                    while n_toks - r0 >= Q4_DF2_BLOCK {
+                    while crate::generated_low_ir::df2_commit_batch_has_more_1366_ir(
+                        r0 as u64,
+                        n_toks as u64,
+                    ) {
                         let c = df2_commit_batch_count_1180_ir((n_toks - r0) as u64) as usize;
-                        if c == 0 {
+                        if !df2_nonzero_len_1153_ir(c as u64) {
                             break;
                         }
                         let (skp_ptr, xq_ptr, xs_ptr, d_meta_ptr, h_meta_ptr) = if use_batch_scr {
                             let bs = self.batch_scr.as_mut().unwrap();
                             let slot = bs.commit_meta_cursor;
+                            let off = Q4Df2CommitBatchScratch::checked_meta_slot_offset(slot)?;
                             bs.commit_meta_cursor =
                                 (slot + 1) % Q4Df2CommitBatchScratch::META_SLOTS;
-                            let off = slot * Q4Df2CommitBatchScratch::SLOT_BYTES;
                             (
                                 bs.skp.ptr,
                                 bs.xq.ptr,
@@ -2608,8 +2650,8 @@ impl Qwen4DFlash2Drafter {
                         } else {
                             let cs = self.commit_batch_scr.as_mut().unwrap();
                             let slot = cs.meta_cursor;
+                            let off = Q4Df2CommitBatchScratch::checked_meta_slot_offset(slot)?;
                             cs.meta_cursor = (slot + 1) % Q4Df2CommitBatchScratch::META_SLOTS;
-                            let off = slot * Q4Df2CommitBatchScratch::SLOT_BYTES;
                             (
                                 cs.skp.ptr,
                                 cs.xq.ptr,
@@ -2799,7 +2841,10 @@ impl Qwen4DFlash2Drafter {
             )
         };
 
-        if can_graph_c && bs.commit_graphs.len() < 16 {
+        if crate::generated_low_ir::df2_graph_cache_admit_1366_ir(
+            can_graph_c,
+            bs.commit_graphs.len() as u64,
+        ) {
             let ctx_clone = Arc::clone(&self.ctx);
             match CapturedGraphExec::capture(&ctx_clone, run_commit_body) {
                 Ok(g) => {
@@ -3251,18 +3296,18 @@ impl Qwen4DFlash2Drafter {
 
         // Draft head over positions 1..=n (`0.24 ms` shared `mxf4nvf4` Tensor Core scan over ALL `248,320` tokens!)
         let use_shared_cert = cert_head.is_some() && self.compact_vocab.is_none();
-        let head_rows = if use_shared_cert {
-            Q4_DF2_VOCAB
-        } else {
+        let head_rows = crate::generated_low_ir::q4_vf_select_u64_1366_ir(
+            use_shared_cert,
+            Q4_DF2_VOCAB as u64,
             self.compact_vocab
                 .as_ref()
-                .map_or(Q4_DF2_VOCAB, |cv| cv.cap)
-        };
-        let compact_ids_ptr = if use_shared_cert {
-            0
-        } else {
-            self.compact_vocab.as_ref().map_or(0, |cv| cv.ids.ptr)
-        };
+                .map_or(Q4_DF2_VOCAB, |cv| cv.cap) as u64,
+        ) as usize;
+        let compact_ids_ptr = crate::generated_low_ir::q4_vf_select_u64_1366_ir(
+            use_shared_cert,
+            0,
+            self.compact_vocab.as_ref().map_or(0, |cv| cv.ids.ptr),
+        );
         self.rmsnorm_quant(
             stream,
             s.x.ptr + (Q4_DF2_D * 4) as u64,
@@ -3270,7 +3315,7 @@ impl Qwen4DFlash2Drafter {
             0,
             &self.norm,
             n,
-            if use_shared_cert { s.xn.ptr } else { 0 },
+            crate::generated_low_ir::q4_vf_select_u64_1366_ir(use_shared_cert, s.xn.ptr, 0),
         )?;
         let logits_ptr = if let Some(cert) = cert_head.filter(|_| use_shared_cert) {
             if use_shortlist {
@@ -3313,16 +3358,20 @@ impl Qwen4DFlash2Drafter {
         {
             let shortlist_cert = use_shared_cert && use_shortlist;
             let n_chunks: usize =
-                if shortlist_cert || (!use_shared_cert && self.compact_vocab.is_some()) {
+                if crate::generated_low_ir::df2_head_use_compact_or_shortlist_1366_ir(
+                    shortlist_cert,
+                    use_shared_cert,
+                    self.compact_vocab.is_some(),
+                ) {
                     16
                 } else {
                     Q4_DF2_CHUNKS
                 };
-            let v_arg: i32 = if shortlist_cert {
-                -100_352
-            } else {
-                head_rows as i32
-            };
+            let v_arg: i32 = crate::generated_low_ir::q4_vf_select_u64_1366_ir(
+                shortlist_cert,
+                (-100_352i32) as u32 as u64,
+                head_rows as u64,
+            ) as u32 as i32;
             let (mut pl, mut v, mut cap, mut pp, mut pvids) = (
                 logits_ptr,
                 v_arg,
@@ -3336,7 +3385,8 @@ impl Qwen4DFlash2Drafter {
             let (mut pp, mut pc, mut pt, mut nc) =
                 (s.part.ptr, s.cand.ptr, s.tail.ptr, n_chunks as i32);
             let mut a = args![pp, pc, pt, nc];
-            let mblk = if n_chunks <= 32 { 32 } else { 256 };
+            let mblk =
+                crate::generated_low_ir::df2_merge_block_threads_1366_ir(n_chunks as u64) as u32;
             self.launch(stream, self.fns.top16_merge, (n as u32, 1, 1), mblk, &mut a)?;
         }
         let slot_off = (self.cur * 2048) as u64;
@@ -3405,7 +3455,10 @@ impl Qwen4DFlash2Drafter {
             let gkey = 1u32
                 | ((use_shortlist as u32) << 1)
                 | (((hi.saturating_sub(lo) > 512) as u32) << 2);
-            if self.draft_graph_key[self.cur][n] != gkey {
+            if crate::generated_low_ir::q4_mtp_graph_key_stale_1366_ir(
+                self.draft_graph_key[self.cur][n] as u64,
+                gkey as u64,
+            ) {
                 self.draft_graphs[self.cur][n] = None;
             }
             if let Some(g) = &self.draft_graphs[self.cur][n] {
@@ -3471,24 +3524,21 @@ impl Qwen4DFlash2Drafter {
 
     #[inline]
     fn effective_taus(&self, cf0: f32) -> (f32, f32, f32) {
-        if self.fixed_k {
-            (0.0f32, 0.0f32, 0.0f32)
-        } else if self.has_env_tau {
-            (self.step_tau, self.step_tau, self.tau)
-        } else if self.sampling_temp > 0.0 {
-            if self.gate.ema_acc >= 3.1 {
-                (0.08f32, 0.08f32, 0.02f32)
-            } else if self.gate.ema_acc >= 1.5 {
-                (0.24f32, 0.36f32, 0.16f32)
-            } else {
-                (0.28f32, 0.44f32, 0.24f32)
-            }
-        } else if self.gate.ema_acc >= 5.0 {
-            (0.05f32, 0.05f32, 0.01f32)
-        } else if self.gate.ema_acc >= 3.1 && cf0 >= 0.80 {
-            (0.12f32, 0.26f32, 0.14f32)
-        } else {
-            (0.50f32, 0.50f32, 0.30f32)
+        let ema_milli = (self.gate.ema_acc.max(0.0) * 1000.0) as u64;
+        match crate::generated_low_ir::df2_tau_regime_1366_ir(
+            self.fixed_k,
+            self.has_env_tau,
+            self.sampling_temp > 0.0,
+            ema_milli,
+        ) {
+            0 => (0.0f32, 0.0f32, 0.0f32),
+            1 => (self.step_tau, self.step_tau, self.tau),
+            2 => (0.08f32, 0.08f32, 0.02f32),
+            3 => (0.24f32, 0.36f32, 0.16f32),
+            4 => (0.28f32, 0.44f32, 0.24f32),
+            5 => (0.05f32, 0.05f32, 0.01f32),
+            _ if self.gate.ema_acc >= 3.1 && cf0 >= 0.80 => (0.12f32, 0.26f32, 0.14f32),
+            _ => (0.50f32, 0.50f32, 0.30f32),
         }
     }
 
@@ -3506,13 +3556,20 @@ impl Qwen4DFlash2Drafter {
             let conf_ptr = base.add(32).cast::<f32>();
             let cf0 = core::ptr::read_volatile(conf_ptr);
             let (eff_step0_tau, eff_tail_tau, eff_tau) = self.effective_taus(cf0);
-            for i in 0..n {
+            for i in 0..n.min(Q4_DF2_BLOCK_SSOT) {
                 let id = core::ptr::read_volatile(ids_ptr.add(i));
                 let cf = core::ptr::read_volatile(conf_ptr.add(i));
                 cum *= cf;
-                let req_step = if i == 0 { eff_step0_tau } else { eff_tail_tau };
-                if !(0..Q4_DF2_VOCAB_SSOT as i32).contains(&id)
-                    || cf < req_step
+                let req_step = if !df2_nonzero_len_1153_ir(i as u64) {
+                    eff_step0_tau
+                } else {
+                    eff_tail_tau
+                };
+                if !crate::generated_low_ir::df2_compact_slot_valid_1366_ir(
+                    id >= 0,
+                    id.max(0) as u64,
+                    Q4_DF2_VOCAB_SSOT as u64,
+                ) || cf < req_step
                     || (i > 0 && cum < eff_tau)
                 {
                     break;
@@ -3557,18 +3614,26 @@ impl Qwen4DFlash2Drafter {
                     }
                 }
             }
-            for i in 0..n {
+            for i in 0..n.min(Q4_DF2_BLOCK_SSOT) {
                 let id = core::ptr::read_volatile(ids_ptr.add(i));
                 let cf = core::ptr::read_volatile(conf_ptr.add(i));
-                if (0..Q4_DF2_VOCAB_SSOT as i32).contains(&id) {
+                if crate::generated_low_ir::df2_compact_slot_valid_1366_ir(
+                    id >= 0,
+                    id.max(0) as u64,
+                    Q4_DF2_VOCAB_SSOT as u64,
+                ) {
                     self.last_raw_marginals.push((id as u32, cf));
                 }
             }
-            for i in 0..n {
+            for i in 0..n.min(Q4_DF2_BLOCK_SSOT) {
                 let id = core::ptr::read_volatile(ids_ptr.add(i));
                 let cf = core::ptr::read_volatile(conf_ptr.add(i));
                 cum *= cf;
-                let req_step = if i == 0 { eff_step0_tau } else { eff_tail_tau };
+                let req_step = if df2_nonzero_len_1153_ir(i as u64) {
+                    eff_tail_tau
+                } else {
+                    eff_step0_tau
+                };
                 if !(0..Q4_DF2_VOCAB_SSOT as i32).contains(&id)
                     || cf < req_step
                     || (i > 0 && cum < eff_tau)
@@ -3576,9 +3641,11 @@ impl Qwen4DFlash2Drafter {
                     break;
                 }
                 if self.sampling_temp > 0.0 {
-                    let mut pmf = Vec::with_capacity(16);
+                    let mut pmf = Vec::with_capacity(
+                        crate::generated_spec::Q4_MTP_SAMPLING_TOP_CANDS_1366_SSOT,
+                    );
                     let q_row = q_base.add(i * 32);
-                    for c in 0..16 {
+                    for c in 0..crate::generated_spec::Q4_MTP_SAMPLING_TOP_CANDS_1366_SSOT {
                         let qid = core::ptr::read_volatile(q_row.add(c));
                         let qp = f32::from_bits(core::ptr::read_volatile(q_row.add(16 + c)) as u32);
                         if (0..Q4_DF2_VOCAB_SSOT as i32).contains(&qid) && qp > 0.0 {
@@ -3700,7 +3767,7 @@ impl Qwen4DFlash2Drafter {
                 for &sl in slots {
                     results.push(self.read_draft_tokens_for_slot(sl, n));
                 }
-                if self.cur != 0 {
+                if crate::generated_low_ir::df2_ring_slot_nonzero_1366_ir(self.cur as u64) {
                     self.select_seq(0)?;
                 }
                 return Ok(results);
@@ -4061,7 +4128,10 @@ impl Qwen4DFlash2Drafter {
             }
             Ok(())
         };
-        if can_graph_b && bs.graphs.len() < 16 {
+        if crate::generated_low_ir::df2_graph_cache_admit_1366_ir(
+            can_graph_b,
+            bs.graphs.len() as u64,
+        ) {
             let ctx_clone = Arc::clone(&self.ctx);
             let cap_res = CapturedGraphExec::capture(&ctx_clone, run_draft_body);
             match cap_res {
@@ -4085,7 +4155,7 @@ impl Qwen4DFlash2Drafter {
         for &sl in slots {
             results.push(self.read_draft_tokens_for_slot(sl, n));
         }
-        if self.cur != 0 {
+        if crate::generated_low_ir::df2_ring_slot_nonzero_1366_ir(self.cur as u64) {
             self.select_seq(0)?;
         }
         Ok(results)
@@ -4776,5 +4846,24 @@ mod df2_ring_park_tests_694 {
             let _ = (df2.ctx.api.cuEventDestroy_v2)(ev0);
             let _ = (df2.ctx.api.cuEventDestroy_v2)(ev1);
         }
+    }
+
+    #[test]
+    fn test_1366_checked_meta_slot_offset_fail_closed() {
+        for slot in 0..Q4Df2CommitBatchScratch::META_SLOTS {
+            assert_eq!(
+                Q4Df2CommitBatchScratch::checked_meta_slot_offset(slot).unwrap(),
+                slot * Q4Df2CommitBatchScratch::SLOT_BYTES
+            );
+        }
+        assert!(
+            Q4Df2CommitBatchScratch::checked_meta_slot_offset(Q4Df2CommitBatchScratch::META_SLOTS)
+                .is_err(),
+            "slot == META_SLOTS must fail closed"
+        );
+        assert!(
+            Q4Df2CommitBatchScratch::checked_meta_slot_offset(usize::MAX).is_err(),
+            "slot == usize::MAX must fail closed"
+        );
     }
 }

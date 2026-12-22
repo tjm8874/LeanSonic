@@ -41,6 +41,8 @@ import LeanSonic.Core.PerfBound
 import LeanSonic.Proofs.V3Foundation
 import LeanSonic.Proofs.Qwen4MultiseqSsot1115
 import LeanSonic.Proofs.Qwen4MtpSsot1116
+import LeanSonic.Proofs.SpecDecodeClusterSsot1366
+import LeanSonic.Proofs.SpecDecodeClusterTree1366
 import LeanSonic.Proofs.Qwen38Ssot1117
 import LeanSonic.Proofs.BytecodeSsot1198
 import LeanSonic.Proofs.Inkling2GpuSsot1208
@@ -150,6 +152,11 @@ def emitRustSpec : String :=
     , "pub const Q4_JSON_TOK_KEY_AFTER_SPACE_SSOT: u32 = " ++ toString LeanSonic.Proofs.Qwen4MtpSsot1116.q4JsonTokKeyAfterSpace1116 ++ ";"
     , "pub const Q4_JSON_TOK_KEY_OPEN_SSOT: u32 = " ++ toString LeanSonic.Proofs.Qwen4MtpSsot1116.q4JsonTokKeyOpen1116 ++ ";"
     , "pub const Q4_JSON_TOK_KEY_END_SSOT: u32 = " ++ toString LeanSonic.Proofs.Qwen4MtpSsot1116.q4JsonTokKeyEnd1116 ++ ";"
+    , "pub const Q4_DF2_META_SLOTS_1366_SSOT: usize = " ++ toString LeanSonic.Proofs.SpecDecodeClusterSsot1366.q4Df2MetaSlots1366 ++ ";"
+    , "pub const Q4_DF2_SLOT_BYTES_1366_SSOT: usize = " ++ toString LeanSonic.Proofs.SpecDecodeClusterSsot1366.q4Df2SlotBytes1366 ++ ";"
+    , "pub const Q4_DF2_GRAPH_CACHE_CAP_1366_SSOT: usize = " ++ toString LeanSonic.Proofs.SpecDecodeClusterSsot1366.q4Df2GraphCacheCap1366 ++ ";"
+    , "pub const Q4_DF2_NOTE_TAIL_MAX_1366_SSOT: usize = " ++ toString LeanSonic.Proofs.SpecDecodeClusterSsot1366.q4Df2NoteTailMax1366 ++ ";"
+    , "pub const Q4_MTP_SAMPLING_TOP_CANDS_1366_SSOT: usize = " ++ toString LeanSonic.Proofs.SpecDecodeClusterSsot1366.q4MtpSamplingTopCands1366 ++ ";"
     , ""
     , "/// SSOT Qwen3.8-Flash-Next architecture, Switch/Z24/Compact slab layout & MTP constants (`Issue #1117`)."
     , "pub const Q38_D_SSOT: usize = " ++ toString LeanSonic.Proofs.Qwen38Ssot1117.q38D1117 ++ ";"
@@ -2154,6 +2161,8 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.specRound2GuardLowRustIrFns ++
         LeanSonic.Proofs.Qwen4MultiseqSsot1115.qwen4MultiseqSsot1115Fns ++
         LeanSonic.Proofs.Qwen4MtpSsot1116.qwen4MtpSsot1116Fns ++
+        LeanSonic.Proofs.SpecDecodeClusterSsot1366.specDecodeClusterSsot1366Fns ++
+        LeanSonic.Proofs.SpecDecodeClusterTree1366.specDecodeClusterTree1366Fns ++
         LeanSonic.Proofs.Qwen38Ssot1117.qwen38Ssot1117Fns ++
         LeanSonic.Proofs.CpuAvxMoe.cpuAvxMoe1309Fns ++
         LeanSonic.Proofs.reasoningHistoryCache1130Fns ++

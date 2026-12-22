@@ -449,7 +449,7 @@ impl ExpertCache {
             self.last_use[slot] = self.clock;
             admitted += 1;
         }
-        if admitted > 0 {
+        if low_ir::df2_nonzero_len_1153_ir(admitted as u64) {
             unsafe {
                 check_cu(
                     (ctx.api.cuEventRecord)(self.copied, s),
@@ -1329,7 +1329,7 @@ impl Qwen38MtpDrafter {
             b.tok_pinned_off = 0;
             b.pos_pinned_off = 0;
         }
-        if prev_pos > 0 {
+        if low_ir::df2_nonzero_len_1153_ir(prev_pos as u64) {
             let clear_rows =
                 low_ir::q38_mtp_reset_clear_rows_1117_ir(prev_pos as u64, self.kv_cap as u64)
                     as usize;
@@ -1351,19 +1351,19 @@ impl Qwen38MtpDrafter {
     }
 
     pub fn ensure_kv_capacity(&mut self, needed: usize) -> Result<(), String> {
-        let cap_status = low_ir::q38_mtp_kv_cap_status_1117_ir(
+        match low_ir::q38_mtp_kv_cap_status_1117_ir(
             needed as u64,
             self.kv_cap as u64,
             self.max_ctx as u64,
-        );
-        if cap_status == 0 {
-            return Err(format!(
-                "MTP drafter requested {needed} tokens, exceeding max_ctx {}",
-                self.max_ctx
-            ));
-        }
-        if cap_status == 1 {
-            return Ok(());
+        ) {
+            0 => {
+                return Err(format!(
+                    "MTP drafter requested {needed} tokens, exceeding max_ctx {}",
+                    self.max_ctx
+                ));
+            }
+            1 => return Ok(()),
+            _ => {}
         }
         let new_cap =
             low_ir::q38_mtp_kv_new_cap_1117_ir(needed as u64, self.max_ctx as u64) as usize;
@@ -1374,7 +1374,7 @@ impl Qwen38MtpDrafter {
         let grow =
             |old: &mut DeviceBuf, new_bytes: usize, live_bytes: usize| -> Result<(), String> {
                 let mut next = DeviceBuf::alloc_zeroed(&self.ctx, new_bytes)?;
-                if live_bytes > 0 {
+                if low_ir::df2_nonzero_len_1153_ir(live_bytes as u64) {
                     unsafe {
                         check_cu(
                             (self.ctx.api.cuMemcpyDtoDAsync_v2)(next.ptr, old.ptr, live_bytes, s),
@@ -1720,7 +1720,10 @@ impl Qwen38MtpDrafter {
         embed: Q4Ref,
     ) -> Result<(), String> {
         if let Some(c) = self.compact.as_mut() {
-            for &t in toks {
+            for &t in toks
+                .iter()
+                .take(crate::generated_spec::Q38_MTP_WARM_ROWS_SSOT)
+            {
                 c.note(t);
             }
         }
@@ -1746,7 +1749,11 @@ impl Qwen38MtpDrafter {
             b.pos_pinned_off += 1;
             unsafe {
                 let tok_dst = (b.tok_pinned.host_ptr as *mut i32).add(tok_off);
-                for (i, &t) in toks.iter().enumerate() {
+                for (i, &t) in toks
+                    .iter()
+                    .take(crate::generated_spec::Q38_MTP_WARM_ROWS_SSOT)
+                    .enumerate()
+                {
                     *tok_dst.add(i) = t as i32;
                 }
                 let pos_dst = (b.pos_pinned.host_ptr as *mut i32).add(pos_off);
@@ -1778,7 +1785,10 @@ impl Qwen38MtpDrafter {
             }
             let (mut w, mut sc, mut bi, mut px, mut py) = (m.w, m.sc, m.bi, x, y);
             let (mut r, mut cl, mut bcount, mut md) = (m.rows, m.cols, bc as i32, 0i32);
-            if let Some(f_tc) = f.gemm_tc.filter(|_| bc >= 3 && (m.cols & 31) == 0) {
+            if let Some(f_tc) = f
+                .gemm_tc
+                .filter(|_| low_ir::q38_mtp_gemm_tc_eligible_1366_ir(bc as u64, m.cols as u64))
+            {
                 return me.launch(
                     s,
                     f_tc,
@@ -1800,7 +1810,7 @@ impl Qwen38MtpDrafter {
         // Input fusion: `fc_embedding(norm(embed(tok))) + fc_hidden(norm(hc))` per stream.
         let (mut ew, mut esc, mut ebi, mut ptok, mut pehc) =
             (embed.w, embed.sc, embed.bi, b.tok.ptr, b.ehc.ptr);
-        let embed_fn = if embed.bi == 0 {
+        let embed_fn = if low_ir::q38_mtp_embed_is_q8_1366_ir(embed.bi) {
             self.fns.embed_q8.expect("checked in step_kv_only_rows")
         } else {
             f.embed
@@ -1887,11 +1897,12 @@ impl Qwen38MtpDrafter {
                 (0u64, 0u64, 0u64, 0i32)
             };
             let (mut low, mut inj4, mut bc) = (b.low.ptr, b.inj4.ptr, n as i32);
+            let hc_cols = low_ir::q38_mtp_hc_grid_cols_1366_ir(has_inj as u64) as u32;
             if let Some(f_b9) = f.hc_down_b9 {
                 self.launch(
                     s,
                     f_b9,
-                    (if has_inj == 1 { 41 } else { 40 }, rows.div_ceil(5)),
+                    (hc_cols, rows.div_ceil(5)),
                     256,
                     &mut kargs![dw, dsc, dbi, iw, isc, ibi, nrm, low, inj4, bc, has_inj],
                     "q38_hc_down_inj_10k_b9(mtp warm)",
@@ -1900,7 +1911,7 @@ impl Qwen38MtpDrafter {
                 self.launch(
                     s,
                     f.hc_down_b4,
-                    (if has_inj == 1 { 41 } else { 40 }, rows.div_ceil(4)),
+                    (hc_cols, rows.div_ceil(4)),
                     256,
                     &mut kargs![dw, dsc, dbi, iw, isc, ibi, nrm, low, inj4, bc, has_inj],
                     "q38_hc_down_inj_10k_b4(mtp warm)",
@@ -2026,7 +2037,7 @@ impl Qwen38MtpDrafter {
         );
         self.launch(
             s,
-            if embed.bi == 0 {
+            if low_ir::q38_mtp_embed_is_q8_1366_ir(embed.bi) {
                 self.fns
                     .embed_q8
                     .ok_or("Q8 embedding missing from target cubin")?
@@ -2077,7 +2088,7 @@ impl Qwen38MtpDrafter {
                 "q38_q4_gemm_b8_tc_bf16(mtp fc_hid)",
             )?;
         } else {
-            for st in 0..Q38_HC {
+            for st in 0..crate::generated_spec::Q38_HC_SSOT {
                 let off = (st * Q38_D * 4) as u64;
                 self.q4(
                     s,
@@ -2140,7 +2151,7 @@ impl Qwen38MtpDrafter {
         if let (Some(qf), Some(qs)) = (self.fns.qsa_fast, self.qsa_fast_scratch.as_ref()) {
             let (mut sc_buf, mut sel_buf) = (self.d_scores.ptr, qs.sel_blocks.ptr);
             let mut zero_stride: i32 = 0;
-            if ((self.pos + 1) >> 2) > 512 {
+            if low_ir::q38_mtp_qsa_use_sparse_1366_ir(self.pos as u64) {
                 self.launch(
                     s,
                     qf.score_graph,
@@ -2183,8 +2194,9 @@ impl Qwen38MtpDrafter {
             )?;
         } else {
             let n_blocks = ((self.pos + 1) / 4) as i32;
-            let mut use_mask: i32 = i32::from(n_blocks > 512);
-            if use_mask == 1 {
+            let use_sparse = low_ir::q38_mtp_qsa_use_sparse_1366_ir(self.pos as u64);
+            let mut use_mask: i32 = i32::from(use_sparse);
+            if low_ir::q38_mtp_qsa_use_sparse_1366_ir(self.pos as u64) {
                 let (mut nb, mut sc, mut mk) = (n_blocks, self.d_scores.ptr, self.d_mask.ptr);
                 self.launch(
                     s,
@@ -2312,7 +2324,10 @@ impl Qwen38MtpDrafter {
 
         // Output: own mixer, shared LM head, greedy.
         self.hc_pre(s, &self.mixer)?;
-        if let (Some((gemv_rows, argmax_rows)), true) = (self.fns.compact, lm_head.bi != 0) {
+        if let (Some((gemv_rows, argmax_rows)), true) = (
+            self.fns.compact,
+            low_ir::q38_mtp_compact_active_1366_ir(true, lm_head.bi),
+        ) {
             if let Some(c) = self.compact.as_mut() {
                 let fallback = c.fallback;
                 c.flush(&self.ctx, s)?;
@@ -2352,7 +2367,7 @@ impl Qwen38MtpDrafter {
                 self.compact_fallbacks += 1;
             }
         }
-        if lm_head.bi == 0 {
+        if low_ir::q38_mtp_embed_is_q8_1366_ir(lm_head.bi) {
             let (mut w, mut sc, mut rows, mut cols) =
                 (lm_head.w, lm_head.sc, lm_head.rows, lm_head.cols);
             let (mut x, mut y) = (self.d_mixed.ptr, self.d_logits.ptr);
@@ -2537,9 +2552,9 @@ pub fn spec_reserve_verify(
     let free =
         |eng: &crate::qwen38_gpu::Qwen38GpuEngine| eng.cuda_ctx().mem_info().map_or(0, |(f, _)| f);
     let mut depths = Vec::new();
-    if adaptive && k_max >= 8 {
+    if low_ir::q38_spec_reserve_adaptive_wide_1366_ir(adaptive, k_max as u64) {
         let suffix_cap = crate::qwen38_gpu::Q38_MAX_VERIFY_BATCH - 1;
-        if suffix_cap > k_max {
+        if low_ir::q4_mtp_commit_has_more_1366_ir(k_max as u64, suffix_cap as u64) {
             depths.push(suffix_cap);
         }
     }
@@ -2609,7 +2624,7 @@ pub fn spec_prefill_prompt_with_early_token(
     need_initial_draft: bool,
     mut on_early_token: impl FnMut(u32),
 ) -> Result<(u32, u32, f64), String> {
-    if prompt.is_empty() {
+    if !low_ir::df2_nonzero_len_1153_ir(prompt.len() as u64) {
         return Err("spec_prefill_prompt requires at least 1 token".into());
     }
     if !eng.supports_batched_verify() {
@@ -2650,7 +2665,7 @@ pub fn spec_prefill_prompt_with_early_token(
         // the prompt's last row also drafts the first token.
         let start = c * width;
         let kv_rows = low_ir::q38_mtp_prefill_kv_rows_1117_ir(chunk.len() as u64, is_last) as usize;
-        if kv_rows > 0 {
+        if low_ir::df2_nonzero_len_1153_ir(kv_rows as u64) {
             let next = &prompt[start + 1..start + 1 + kv_rows];
             if serial_warm {
                 for (r, &t) in next.iter().enumerate() {
@@ -2696,7 +2711,8 @@ pub fn spec_decode_tokens(
     if !eng.supports_batched_verify() {
         return Err("speculative decode requires Z24 batched verify engine".into());
     }
-    if max_new_tokens == 0 || stop_tokens.contains(&first_tok) {
+    if !low_ir::q38_spec_can_run_1366_ir(max_new_tokens as u64, 0, stop_tokens.contains(&first_tok))
+    {
         return Ok(Vec::new());
     }
     let row = |eng: &crate::qwen38_gpu::Qwen38GpuEngine, r: usize| {
@@ -2709,7 +2725,11 @@ pub fn spec_decode_tokens(
     let mut out = Vec::with_capacity(max_new_tokens + k + 1);
     let mut seq = Vec::with_capacity(k + 1);
     let push_emit = |out: &mut Vec<u32>, tok: u32, on_token: &mut dyn FnMut(u32)| -> bool {
-        if out.len() >= max_new_tokens || stop_tokens.contains(&tok) {
+        if !low_ir::q38_spec_can_run_1366_ir(
+            max_new_tokens as u64,
+            out.len() as u64,
+            stop_tokens.contains(&tok),
+        ) {
             return true;
         }
         out.push(tok);
@@ -2717,11 +2737,12 @@ pub fn spec_decode_tokens(
         out.len() >= max_new_tokens
     };
 
-    while out.len() < max_new_tokens {
-        if stop_tokens.contains(&cur) {
-            break;
-        }
-        if out.len() + 1 == max_new_tokens {
+    while low_ir::q38_spec_can_run_1366_ir(
+        max_new_tokens as u64,
+        out.len() as u64,
+        stop_tokens.contains(&cur),
+    ) {
+        if low_ir::q38_spec_is_final_tok_1366_ir(out.len() as u64, max_new_tokens as u64) {
             let _ = push_emit(&mut out, cur, &mut on_token);
             break;
         }
@@ -2732,7 +2753,7 @@ pub fn spec_decode_tokens(
         seq.push(cur);
         seq.push(draft);
         let kk = k.min(max_new_tokens - out.len() - 1).max(1);
-        for _ in 1..kk {
+        for _ in 1..kk.min(crate::generated_spec::Q38_MAX_VERIFY_BATCH_SSOT) {
             let d = mtp.step(mtp.hc_out(), *seq.last().unwrap(), embed, lm_head)?;
             seq.push(d);
         }
@@ -2743,18 +2764,26 @@ pub fn spec_decode_tokens(
         let t_extend = std::time::Instant::now();
         stats.record_verify(seq.len(), (t_extend - t_verify).as_secs_f64() * 1e3);
         let mut a = 0usize;
-        while a + 1 < seq.len() && ver[a] == seq[a + 1] {
+        while low_ir::q38_spec_accept_continues_1366_ir(
+            a as u64,
+            seq.len() as u64,
+            a + 1 < seq.len() && ver[a] == seq[a + 1],
+        ) {
             a += 1;
         }
         stats.accepted += a;
-        if stats.accept_hist.len() <= a {
+        if low_ir::q38_spec_hist_needs_grow_1366_ir(stats.accept_hist.len() as u64, a as u64) {
             stats.accept_hist.resize(a + 1, 0);
         }
         stats.accept_hist[a] += 1;
 
         let mut stopped = false;
         let mut commit_row = a;
-        for (idx, &tok) in seq[..=a].iter().enumerate() {
+        for (idx, &tok) in seq[..=a]
+            .iter()
+            .take(crate::generated_spec::Q38_MAX_VERIFY_BATCH_SSOT)
+            .enumerate()
+        {
             if push_emit(&mut out, tok, &mut on_token) {
                 stopped = true;
                 commit_row = idx.saturating_sub(1);
@@ -2762,7 +2791,7 @@ pub fn spec_decode_tokens(
             }
         }
         let next = ver[a];
-        if commit_row + 1 < seq.len() {
+        if low_ir::q38_spec_commit_has_tail_1366_ir(commit_row as u64, seq.len() as u64) {
             stats.rollbacks += 1;
         }
         eng.commit_or_rollback_verify_row(commit_row)?;
@@ -2816,7 +2845,8 @@ pub fn spec_decode_tokens_auto(
     if !eng.supports_batched_verify() {
         return Err("speculative decode requires Z24 batched verify engine".into());
     }
-    if max_new_tokens == 0 || stop_tokens.contains(&first_tok) {
+    if !low_ir::q38_spec_can_run_1366_ir(max_new_tokens as u64, 0, stop_tokens.contains(&first_tok))
+    {
         return Ok(Vec::new());
     }
     let row = |eng: &crate::qwen38_gpu::Qwen38GpuEngine, r: usize| {
@@ -2839,7 +2869,11 @@ pub fn spec_decode_tokens_auto(
     let mut out = Vec::with_capacity(max_new_tokens + Q38_MAX_VERIFY_BATCH);
     let mut seq = Vec::with_capacity(Q38_MAX_VERIFY_BATCH);
     let push_emit = |out: &mut Vec<u32>, tok: u32, on_token: &mut dyn FnMut(u32)| -> bool {
-        if out.len() >= max_new_tokens || stop_tokens.contains(&tok) {
+        if !low_ir::q38_spec_can_run_1366_ir(
+            max_new_tokens as u64,
+            out.len() as u64,
+            stop_tokens.contains(&tok),
+        ) {
             return true;
         }
         out.push(tok);
@@ -2849,11 +2883,12 @@ pub fn spec_decode_tokens_auto(
     // `cur` is known but not yet emitted; the suffix context includes it.
     suffix.push(cur);
 
-    while out.len() < max_new_tokens {
-        if stop_tokens.contains(&cur) {
-            break;
-        }
-        if out.len() + 1 == max_new_tokens {
+    while low_ir::q38_spec_can_run_1366_ir(
+        max_new_tokens as u64,
+        out.len() as u64,
+        stop_tokens.contains(&cur),
+    ) {
+        if low_ir::q38_spec_is_final_tok_1366_ir(out.len() as u64, max_new_tokens as u64) {
             let _ = push_emit(&mut out, cur, &mut on_token);
             break;
         }
@@ -2872,7 +2907,11 @@ pub fn spec_decode_tokens_auto(
             loop {
                 let k = drafts.mtp_confs.len() + 1;
                 let p = policy.mtp_p(k - 1, c);
-                if k > cap || !policy.keep_mtp_draft(k, tokens, p_all * p) {
+                if !low_ir::q38_spec_draft_within_cap_1366_ir(
+                    drafts.mtp_confs.len() as u64,
+                    cap as u64,
+                ) || !policy.keep_mtp_draft(k, tokens, p_all * p)
+                {
                     break;
                 }
                 p_all *= p;
@@ -2881,7 +2920,9 @@ pub fn spec_decode_tokens_auto(
                 drafts.mtp_confs.push(c);
                 // Only pay for the next drafter step if a draft as confident as this one would
                 // still be kept.
-                if k + 1 > cap || !policy.keep_mtp_draft(k + 1, tokens, p_all * p) {
+                if !low_ir::q38_spec_draft_within_cap_1366_ir(k as u64, cap as u64)
+                    || !policy.keep_mtp_draft(k + 1, tokens, p_all * p)
+                {
                     break;
                 }
                 d = mtp.step(mtp.hc_out(), d, embed, lm_head)?;
@@ -2889,7 +2930,7 @@ pub fn spec_decode_tokens_auto(
             }
             // Lookup chain: copied tokens (or greedy pattern extrapolation `#1297`) that continue `.. cur, d1..dk`.
             let room = cap - drafts.mtp_confs.len();
-            if room > 0 {
+            if low_ir::df2_nonzero_len_1153_ir(room as u64) {
                 if let Some((prop, anchor_opt)) = suffix.propose_with_anchor_or_pattern(
                     &seq[1..],
                     room,
@@ -2899,7 +2940,7 @@ pub fn spec_decode_tokens_auto(
                     max_new_tokens.saturating_sub(out.len()),
                 ) {
                     let l = policy.chain_len(&prop, drafts.mtp_confs.len(), room, tokens, p_all);
-                    if l > 0 {
+                    if low_ir::df2_nonzero_len_1153_ir(l as u64) {
                         seq.extend_from_slice(&prop.tokens[..l]);
                         drafts.suffix = Some((suffix_tier(prop.match_len), l));
                         stats.suffix_drafted += l;
@@ -2924,7 +2965,11 @@ pub fn spec_decode_tokens_auto(
         let t_extend = std::time::Instant::now();
         stats.record_verify(seq.len(), (t_extend - t_verify).as_secs_f64() * 1e3);
         let mut a = 0usize;
-        while a + 1 < seq.len() && ver[a] == seq[a + 1] {
+        while low_ir::q38_spec_accept_continues_1366_ir(
+            a as u64,
+            seq.len() as u64,
+            a + 1 < seq.len() && ver[a] == seq[a + 1],
+        ) {
             a += 1;
         }
         stats.accepted += a;
@@ -2932,14 +2977,18 @@ pub fn spec_decode_tokens_auto(
         if let (Some((d1, c1)), true) = (first, drafts.mtp_confs.is_empty()) {
             policy.observe_first(c1, ver[0] == d1);
         }
-        if stats.accept_hist.len() <= a {
+        if low_ir::q38_spec_hist_needs_grow_1366_ir(stats.accept_hist.len() as u64, a as u64) {
             stats.accept_hist.resize(a + 1, 0);
         }
         stats.accept_hist[a] += 1;
 
         let mut stopped = false;
         let mut commit_row = a;
-        for (idx, &tok) in seq[..=a].iter().enumerate() {
+        for (idx, &tok) in seq[..=a]
+            .iter()
+            .take(crate::generated_spec::Q38_MAX_VERIFY_BATCH_SSOT)
+            .enumerate()
+        {
             if push_emit(&mut out, tok, &mut on_token) {
                 stopped = true;
                 commit_row = idx.saturating_sub(1);
@@ -2947,7 +2996,7 @@ pub fn spec_decode_tokens_auto(
             }
         }
         let next = ver[a];
-        if commit_row + 1 < seq.len() {
+        if low_ir::q38_spec_commit_has_tail_1366_ir(commit_row as u64, seq.len() as u64) {
             stats.rollbacks += 1;
         }
         eng.commit_or_rollback_verify_row(commit_row)?;
@@ -2981,7 +3030,7 @@ pub fn spec_decode_tokens_auto(
         }
         match (copy_len, proposal) {
             (Some(l), Some(p)) => {
-                if a >= 1 {
+                if low_ir::df2_nonzero_len_1153_ir(a as u64) {
                     let mut kv_toks = [0u32; Q38_MAX_VERIFY_BATCH];
                     kv_toks[..a].copy_from_slice(&seq[1..=a]);
                     kv_toks[a] = next;
@@ -3001,23 +3050,31 @@ pub fn spec_decode_tokens_auto(
                 first = None;
             }
             _ => {
-                if a >= 2 {
-                    mtp.step_kv_only_rows_with_engine(
-                        eng,
-                        row(eng, 0)?,
-                        &seq[1..=a],
-                        embed,
-                        lm_head,
-                    )?;
-                } else if a == 1 {
-                    mtp.step_kv_only(row(eng, 0)?, seq[1], embed, lm_head)?;
+                match low_ir::q38_mtp_extend_mode_1117_ir(a as u64) {
+                    2 => {
+                        mtp.step_kv_only_rows_with_engine(
+                            eng,
+                            row(eng, 0)?,
+                            &seq[1..=a],
+                            embed,
+                            lm_head,
+                        )?;
+                    }
+                    1 => {
+                        mtp.step_kv_only(row(eng, 0)?, seq[1], embed, lm_head)?;
+                    }
+                    _ => {}
                 }
                 let d = mtp.step(row(eng, a)?, next, embed, lm_head)?;
                 first = Some((d, mtp.last_conf()));
             }
         }
         stats.extend_ms += t_extend.elapsed().as_secs_f64() * 1e3;
-        let cycle_ms = if verify_was_cold {
+        let cycle_ms = if low_ir::df2_nonzero_len_1153_ir(low_ir::q4_vf_select_u64_1366_ir(
+            verify_was_cold,
+            1,
+            0,
+        )) {
             f64::NAN
         } else {
             t_cycle.elapsed().as_secs_f64() * 1e3
@@ -3079,7 +3136,8 @@ pub fn spec_decode_tokens_sampled(
     if !eng.supports_batched_verify() {
         return Err("speculative decode requires Z24 batched verify engine".into());
     }
-    if max_new_tokens == 0 || stop_tokens.contains(&first_tok) {
+    if !low_ir::q38_spec_can_run_1366_ir(max_new_tokens as u64, 0, stop_tokens.contains(&first_tok))
+    {
         return Ok(Vec::new());
     }
     let row = |eng: &crate::qwen38_gpu::Qwen38GpuEngine, r: usize| {
@@ -3103,7 +3161,11 @@ pub fn spec_decode_tokens_sampled(
     let (mut cur_d, mut cur_q_prob) =
         sample_from_sparse(&cur_q, counter_uniform_f64(sampling.seed, step_counter, 0));
     let mut push_emit = |out: &mut Vec<u32>, tok: u32| -> bool {
-        if out.len() >= max_new_tokens || stop_tokens.contains(&tok) {
+        if !low_ir::q38_spec_can_run_1366_ir(
+            max_new_tokens as u64,
+            out.len() as u64,
+            stop_tokens.contains(&tok),
+        ) {
             return true;
         }
         out.push(tok);
@@ -3111,11 +3173,12 @@ pub fn spec_decode_tokens_sampled(
         out.len() >= max_new_tokens
     };
 
-    while out.len() < max_new_tokens {
-        if stop_tokens.contains(&cur) {
-            break;
-        }
-        if out.len() + 1 == max_new_tokens {
+    while low_ir::q38_spec_can_run_1366_ir(
+        max_new_tokens as u64,
+        out.len() as u64,
+        stop_tokens.contains(&cur),
+    ) {
+        if low_ir::q38_spec_is_final_tok_1366_ir(out.len() as u64, max_new_tokens as u64) {
             let _ = push_emit(&mut out, cur);
             break;
         }
@@ -3135,7 +3198,9 @@ pub fn spec_decode_tokens_sampled(
         loop {
             let k = drafts.mtp_confs.len() + 1;
             let p = policy.mtp_p(k - 1, c);
-            if k > cap || !policy.keep_mtp_draft(k, tokens, p_all * p) {
+            if !low_ir::q38_spec_draft_within_cap_1366_ir(drafts.mtp_confs.len() as u64, cap as u64)
+                || !policy.keep_mtp_draft(k, tokens, p_all * p)
+            {
                 break;
             }
             p_all *= p;
@@ -3143,7 +3208,9 @@ pub fn spec_decode_tokens_sampled(
             seq.push(d);
             draft_qs.push(q_dist);
             drafts.mtp_confs.push(c);
-            if k + 1 > cap || !policy.keep_mtp_draft(k + 1, tokens, p_all * p) {
+            if !low_ir::q38_spec_draft_within_cap_1366_ir(k as u64, cap as u64)
+                || !policy.keep_mtp_draft(k + 1, tokens, p_all * p)
+            {
                 break;
             }
             let _ = mtp.step(mtp.hc_out(), d, embed, lm_head)?;
@@ -3166,7 +3233,11 @@ pub fn spec_decode_tokens_sampled(
         // Exact Leviathan rejection verification across positions `0..draft_qs.len()`
         let mut a = 0usize;
         let mut next_tok = None;
-        for (pos, q_pos) in draft_qs.iter().enumerate() {
+        for (pos, q_pos) in draft_qs
+            .iter()
+            .take(crate::generated_spec::Q38_MAX_VERIFY_BATCH_SSOT)
+            .enumerate()
+        {
             eng.copy_verify_logits_row(pos, &mut row_logits)?;
             let p_pos = truncated_distribution(&row_logits, sampling);
             let u_acc = counter_uniform_f64(sampling.seed, step_counter + pos as u64, 1);
@@ -3191,21 +3262,25 @@ pub fn spec_decode_tokens_sampled(
         };
 
         stats.accepted += a;
-        if stats.accept_hist.len() <= a {
+        if low_ir::q38_spec_hist_needs_grow_1366_ir(stats.accept_hist.len() as u64, a as u64) {
             stats.accept_hist.resize(a + 1, 0);
         }
         stats.accept_hist[a] += 1;
 
         let mut stopped = false;
         let mut commit_row = a;
-        for (idx, &tok) in seq[..=a].iter().enumerate() {
+        for (idx, &tok) in seq[..=a]
+            .iter()
+            .take(crate::generated_spec::Q38_MAX_VERIFY_BATCH_SSOT)
+            .enumerate()
+        {
             if push_emit(&mut out, tok) {
                 stopped = true;
                 commit_row = idx.saturating_sub(1);
                 break;
             }
         }
-        if commit_row + 1 < seq.len() {
+        if low_ir::q38_spec_commit_has_tail_1366_ir(commit_row as u64, seq.len() as u64) {
             stats.rollbacks += 1;
         }
         eng.commit_or_rollback_verify_row(commit_row)?;
@@ -3229,7 +3304,11 @@ pub fn spec_decode_tokens_sampled(
         cur_d = nd;
         cur_q_prob = nprob;
         stats.extend_ms += t_extend.elapsed().as_secs_f64() * 1e3;
-        let cycle_ms = if verify_was_cold {
+        let cycle_ms = if low_ir::df2_nonzero_len_1153_ir(low_ir::q4_vf_select_u64_1366_ir(
+            verify_was_cold,
+            1,
+            0,
+        )) {
             f64::NAN
         } else {
             t_cycle.elapsed().as_secs_f64() * 1e3
