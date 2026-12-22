@@ -222,6 +222,41 @@ def irNcFinishReasonToolCalls1367Fn : FnDecl :=
     params := [("tool_calls_count", .u64)]
     body := .retBool irNcFinishReasonToolCalls1367Expr }
 
+-- ============================================================================
+-- 2c. `#1368` NemoChonk Grammar Constrained GPU Argmax Short-Circuit (1 MiB -> 1 KiB)
+-- ============================================================================
+
+def ncArgmaxVocab1368 : Nat := 262144
+def ncArgmaxBlockElems1368 : Nat := 1024
+def ncArgmaxBlocks1368 : Nat := 256
+def ncF32ExpDiv1368 : Nat := 8388608   -- 2^23
+def ncF32ExpMod1368 : Nat := 256       -- 2^8
+
+def irNcGrammarArgmaxBlockIdx1368Expr : U64Expr :=
+  .div (.var "cand_id") (.lit ncArgmaxBlockElems1368)
+
+def irNcGrammarArgmaxBlockIdx1368Fn : FnDecl :=
+  { name := "nc_grammar_argmax_block_idx_1368_ir"
+    doc := "SSOT #1368: map candidate token ID `cand_id` to its 1024-token `argmax_vals` block index (`cand_id >> 10`)."
+    params := [("cand_id", .u64)]
+    body := .retU64 irNcGrammarArgmaxBlockIdx1368Expr }
+
+def irNcGrammarFastArgmaxOk1368Expr : BoolExpr :=
+  let expExpr : U64Expr := .mod (.div (.var "val_f32_bits") (.lit ncF32ExpDiv1368)) (.lit ncF32ExpMod1368)
+  .and (.lt (.var "cand_id") (.var "vocab_size"))
+    (.and (.var "is_allowed")
+      (.and (.le (.lit 1) expExpr) (.le expExpr (.lit 254))))
+
+def irNcGrammarFastArgmaxOk1368Fn : FnDecl :=
+  { name := "nc_grammar_fast_argmax_ok_1368_ir"
+    doc := "SSOT #1368: permit 1 KiB GPU argmax short-circuit iff cand_id < vocab_size, grammar allows cand_id, and block max FP32 exponent is finite normal (1..=254, FTZ-safe)."
+    params :=
+      [ ("cand_id", .u64)
+      , ("vocab_size", .u64)
+      , ("is_allowed", .bool)
+      , ("val_f32_bits", .u64) ]
+    body := .retBool irNcGrammarFastArgmaxOk1368Expr }
+
 def servingHardening1275_1276Fns : List FnDecl :=
   [ irThinkTextCloseAllowed1276Fn
   , irThinkFenceToggle1276Fn
@@ -232,7 +267,9 @@ def servingHardening1275_1276Fns : List FnDecl :=
   , irServingToolsInjectActive1352Fn
   , irNcInlineSystemRole1367Fn
   , irNcChannelNextState1367Fn
-  , irNcFinishReasonToolCalls1367Fn ]
+  , irNcFinishReasonToolCalls1367Fn
+  , irNcGrammarArgmaxBlockIdx1368Fn
+  , irNcGrammarFastArgmaxOk1368Fn ]
 
 -- ============================================================================
 -- 3. Formal Safety & Equivalence Theorems (`0 sorry`, `0` custom axioms)
@@ -415,5 +452,48 @@ theorem ir_nc_finish_reason_tool_calls_iff_nonempty_1367 (env : Env) :
     evalBool env irNcFinishReasonToolCalls1367Expr = true ↔
       0 < env.u64Val "tool_calls_count" := by
   simp [irNcFinishReasonToolCalls1367Expr, evalBool, evalU64]
+
+-- ============================================================================
+-- 6. `#1368` NemoChonk Grammar Argmax Short-Circuit Correctness & FTZ Guard Proofs
+-- ============================================================================
+
+/-- Tie-broken argmax dominance: candidate `a` beats-or-equals `b` under `(score, smallest-id)`. -/
+def ncArgmaxGe1368 (score : Nat → Int) (a b : Nat) : Prop :=
+  score b < score a ∨ (score a = score b ∧ a ≤ b)
+
+/-- Subset Argmax Preservation (`#1368`): if `best < V` is the unique global tie-broken maximum
+    over `[0..V)` and `allow best = true`, then `best` is also the exact tie-broken maximum over
+    every allowed candidate `{i < V | allow i = true}` (independent of subset cardinality). -/
+theorem nc_grammar_subset_argmax_exact_1368
+    (score : Nat → Int) (allow : Nat → Bool) (V best : Nat)
+    (hGlobal : ∀ i, i < V → ncArgmaxGe1368 score best i)
+    (hAllowBest : allow best = true) :
+    allow best = true ∧ ∀ i, i < V → allow i = true → ncArgmaxGe1368 score best i := by
+  exact ⟨hAllowBest, fun i hi _ => hGlobal i hi⟩
+
+theorem ir_nc_grammar_argmax_block_in_bounds_1368 (env : Env)
+    (hCand : env.u64Val "cand_id" < ncArgmaxVocab1368) :
+    evalU64 env irNcGrammarArgmaxBlockIdx1368Expr < ncArgmaxBlocks1368 := by
+  simp [irNcGrammarArgmaxBlockIdx1368Expr, evalU64, u64MaxNat,
+    ncArgmaxVocab1368, ncArgmaxBlockElems1368, ncArgmaxBlocks1368] at hCand ⊢
+  omega
+
+theorem ir_nc_grammar_fast_argmax_rejects_non_normal_1368 (env : Env)
+    (hBadExp :
+      (env.u64Val "val_f32_bits" / ncF32ExpDiv1368) % ncF32ExpMod1368 = 0 ∨
+      (env.u64Val "val_f32_bits" / ncF32ExpDiv1368) % ncF32ExpMod1368 = 255) :
+    evalBool env irNcGrammarFastArgmaxOk1368Expr = false := by
+  simp [irNcGrammarFastArgmaxOk1368Expr, evalBool, evalU64, u64MaxNat,
+    ncF32ExpDiv1368, ncF32ExpMod1368] at hBadExp ⊢
+  rcases hBadExp with h0 | h255 <;> intro _ _ _ <;> omega
+
+theorem ir_nc_grammar_fast_argmax_rejects_disallowed_or_oob_1368 (env : Env)
+    (hFail : env.boolVal "is_allowed" = false ∨ env.u64Val "vocab_size" ≤ env.u64Val "cand_id") :
+    evalBool env irNcGrammarFastArgmaxOk1368Expr = false := by
+  simp [irNcGrammarFastArgmaxOk1368Expr, evalBool, evalU64]
+  rcases hFail with hNo | hOob
+  · simp [hNo]
+  · intro hlt
+    exact absurd (of_decide_eq_true hlt) (by omega)
 
 end LeanSonic.Proofs.ServingHardening1275_1276

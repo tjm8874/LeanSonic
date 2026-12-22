@@ -2187,6 +2187,15 @@ impl NemoChonkGpuEngine {
         Ok(out)
     }
 
+    /// Copy the existing 256 per-1024-token block max FP32 values (`1,024 B`, zero heap alloc,
+    /// `+0 B` VRAM) produced by `nc_argmax_stage1` to host (`#1368` FTZ-safe grammar short-circuit).
+    pub fn read_argmax_block_vals(
+        &self,
+        dst: &mut [f32; crate::generated_spec::NC_ARGMAX_BLOCKS_1368_SSOT],
+    ) -> Result<(), String> {
+        self.argmax_vals.copy_to_host_f32(dst)
+    }
+
     /// Snapshot the 32-layer GDP recurrent state (~24.6 MiB host RAM, `+0 B` VRAM) for
     /// `0-ULP` multi-turn `C=1` Prefix Reuse (`#1353`) while retaining the 8-layer DSA KV cache in VRAM.
     pub fn snapshot_prefix_state(

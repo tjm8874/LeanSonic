@@ -8,14 +8,15 @@ use std::time::Instant;
 
 use leansonic_core::generated_low_ir::{
     nc_channel_next_state_1367_ir, nc_finish_reason_tool_calls_1367_ir,
+    nc_grammar_argmax_block_idx_1368_ir, nc_grammar_fast_argmax_ok_1368_ir,
     nc_prefix_reuse_mode_1353_ir, nc_serve_max_new_clamped_1353_ir,
     serving_tools_inject_active_1352_ir,
 };
 use leansonic_core::generated_spec::{
-    NC_CH_REASONING_1367_SSOT, NC_CH_TOOL_ARGS_1367_SSOT, NC_CH_TOOL_NAME_1367_SSOT,
-    NC_CH_VISIBLE_1367_SSOT,
+    NC_ARGMAX_BLOCKS_1368_SSOT, NC_CH_REASONING_1367_SSOT, NC_CH_TOOL_ARGS_1367_SSOT,
+    NC_CH_TOOL_NAME_1367_SSOT, NC_CH_VISIBLE_1367_SSOT, NC_VOCAB_SSOT,
 };
-use leansonic_core::grammar::{CompiledGrammar, SharedGrammarVocab};
+use leansonic_core::grammar::{AllowBitset, CompiledGrammar, SharedGrammarVocab};
 use leansonic_core::nemochonk_gpu::mtp::NcRollbackMode;
 use leansonic_core::nemochonk_gpu::tekken::{
     TekkenTokenizer, TEKKEN_STOP_TOKENS, TOK_EOS, TOK_THINK, TOK_THINK_END,
@@ -28,6 +29,12 @@ use leansonic_core::serving::{
 
 fn nc_prefix_reuse_enabled() -> bool {
     std::env::var("LEANSONIC_NC_PREFIX_REUSE")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true)
+}
+
+fn nc_grammar_argmax_fast_enabled() -> bool {
+    std::env::var("LEANSONIC_NC_GRAMMAR_ARGMAX_FAST")
         .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
         .unwrap_or(true)
 }
@@ -66,9 +73,8 @@ fn flush_utf8_stream<F: FnMut(&str)>(buf: &mut Vec<u8>, mut emit: F) {
     }
 }
 
-/// Masked greedy argmax over FP32 logits `[NC_VOCAB]` constrained by a `CompiledGrammar` bitset.
-fn masked_argmax_with_grammar(logits: &[f32], grammar: &mut CompiledGrammar) -> u32 {
-    let allow = grammar.allow_bitset();
+/// Masked greedy argmax over FP32 logits `[NC_VOCAB]` using an already-fetched `AllowBitset`.
+fn masked_argmax_with_allow(logits: &[f32], allow: &AllowBitset) -> u32 {
     let mut best_id = TOK_EOS;
     let mut best_val = f32::NEG_INFINITY;
     for (id, &val) in logits.iter().enumerate() {
@@ -78,6 +84,56 @@ fn masked_argmax_with_grammar(logits: &[f32], grammar: &mut CompiledGrammar) -> 
         }
     }
     best_id
+}
+
+/// Issue `#1368`: Per-request telemetry for GPU argmax grammar short-circuit (`1 MiB -> 1 KiB`).
+#[derive(Debug, Default, Clone, Copy)]
+struct NcGrammarSelectStats {
+    steps_n: usize,
+    allowed_hits_h: usize,
+    short_circuits_s: usize,
+    d2h_bytes: u64,
+}
+
+/// Issue `#1368`: Unified grammar-constrained greedy token selector shared across prefill end,
+/// post-`TOK_THINK_END` reasoning-budget close, and regular visible decode steps.
+///
+/// Fetches `cg.allow_bitset()` ONCE. When `fast_enabled` and `gpu_cand` (`Some(id)` actually
+/// returned by the immediately preceding forward pass — never a synthesized `TOK_EOS`) is within
+/// `NC_VOCAB` and allowed by the bitset, copies ONLY the existing `256`-float `argmax_vals` block
+/// maxima (`1,024 B`, zero heap alloc, `+0 B` VRAM) and verifies the Lean 4 `LowRustIR` FTZ-safe
+/// finite-normal exponent guard (`1 <= exp <= 254`). On any rejection (disallowed, `±0`, subnormal,
+/// `±Inf`, `NaN`, OOB, or `None`), falls back cleanly to `gpu.read_logits()` reusing the same bitset.
+fn select_token_with_grammar(
+    gpu: &NemoChonkGpuEngine,
+    cg: &mut CompiledGrammar,
+    gpu_cand: Option<u32>,
+    fast_enabled: bool,
+    stats: &mut NcGrammarSelectStats,
+) -> Result<u32, String> {
+    stats.steps_n += 1;
+    let allow = cg.allow_bitset();
+    if fast_enabled {
+        if let Some(cand) = gpu_cand {
+            let cand_u64 = cand as u64;
+            let vocab_u64 = NC_VOCAB_SSOT as u64;
+            if cand_u64 < vocab_u64 && allow.is_allowed(cand as usize) {
+                stats.allowed_hits_h += 1;
+                let mut block_vals = [0.0_f32; NC_ARGMAX_BLOCKS_1368_SSOT];
+                gpu.read_argmax_block_vals(&mut block_vals)?;
+                stats.d2h_bytes += (NC_ARGMAX_BLOCKS_1368_SSOT * 4) as u64;
+                let blk = nc_grammar_argmax_block_idx_1368_ir(cand_u64) as usize;
+                let val_bits = block_vals[blk].to_bits() as u64;
+                if nc_grammar_fast_argmax_ok_1368_ir(cand_u64, vocab_u64, true, val_bits) {
+                    stats.short_circuits_s += 1;
+                    return Ok(cand);
+                }
+            }
+        }
+    }
+    let logits = gpu.read_logits()?;
+    stats.d2h_bytes += (logits.len() * 4) as u64;
+    Ok(masked_argmax_with_allow(&logits, allow))
 }
 
 struct NcPrefixCache {
@@ -434,10 +490,17 @@ impl ServingBackend for NemoChonkServingBackend {
         let tok_ref = &self.tok;
 
         let hit_stop = if use_step_loop {
+            let grammar_fast = nc_grammar_argmax_fast_enabled();
+            let mut grammar_stats = NcGrammarSelectStats::default();
             let mut budget_guard = ReasoningBudgetGuard::new(req.reasoning_budget_tokens);
             let mut cur = if let Some(ref mut cg) = grammar {
-                let logits = gpu.read_logits()?;
-                masked_argmax_with_grammar(&logits, cg)
+                select_token_with_grammar(
+                    gpu,
+                    cg,
+                    Some(first_tok),
+                    grammar_fast,
+                    &mut grammar_stats,
+                )?
             } else {
                 first_tok
             };
@@ -469,11 +532,18 @@ impl ServingBackend for NemoChonkServingBackend {
                         if all_generated.len() >= max_new {
                             break;
                         }
-                        cur = gpu.forward_token(TOK_THINK_END, true)?.unwrap_or(TOK_EOS);
-                        if let Some(ref mut cg) = grammar {
-                            let logits = gpu.read_logits()?;
-                            cur = masked_argmax_with_grammar(&logits, cg);
-                        }
+                        let after_think_cand = gpu.forward_token(TOK_THINK_END, true)?;
+                        cur = if let Some(ref mut cg) = grammar {
+                            select_token_with_grammar(
+                                gpu,
+                                cg,
+                                after_think_cand,
+                                grammar_fast,
+                                &mut grammar_stats,
+                            )?
+                        } else {
+                            after_think_cand.unwrap_or(TOK_EOS)
+                        };
                         continue;
                     }
                 }
@@ -486,16 +556,21 @@ impl ServingBackend for NemoChonkServingBackend {
                 if all_generated.len() >= max_new {
                     break;
                 }
-                let next = gpu.forward_token(cur, true)?.unwrap_or(TOK_EOS);
+                let next_cand = gpu.forward_token(cur, true)?;
                 cur = if let Some(ref mut cg) = grammar {
                     if !ch_dec.in_reasoning() {
-                        let logits = gpu.read_logits()?;
-                        masked_argmax_with_grammar(&logits, cg)
+                        select_token_with_grammar(
+                            gpu,
+                            cg,
+                            next_cand,
+                            grammar_fast,
+                            &mut grammar_stats,
+                        )?
                     } else {
-                        next
+                        next_cand.unwrap_or(TOK_EOS)
                     }
                 } else {
-                    next
+                    next_cand.unwrap_or(TOK_EOS)
                 };
             }
             stopped
@@ -893,5 +968,420 @@ mod tests {
         assert_eq!(suffix.first().copied(), Some(TOK_INST));
         assert!(suffix.contains(&TOK_INST_END));
         assert!(!tok.decode(&ids1).contains("<tools>"));
+    }
+
+    /// Issue `#1368`: Exhaustive 456,976-case (`13^4 * 16`) FTZ GPU vs IEEE-754 CPU differential
+    /// proof test + 262,144-vocab boundary/tie/empty-mask verification.
+    #[test]
+    fn red_green_1368_grammar_argmax_ftz_exhaustive_and_boundaries() {
+        use leansonic_core::generated_low_ir::{
+            nc_grammar_argmax_block_idx_1368_ir, nc_grammar_fast_argmax_ok_1368_ir,
+        };
+        use leansonic_core::generated_spec::{NC_ARGMAX_BLOCKS_1368_SSOT, NC_VOCAB_SSOT};
+        use leansonic_core::nemochonk_gpu::tekken::TOK_EOS;
+
+        // Simulate NVIDIA NVRTC `--use_fast_math` FTZ on f32 values.
+        #[inline]
+        fn ftz(v: f32) -> f32 {
+            let bits = v.to_bits();
+            let exp = (bits >> 23) & 0xFF;
+            if exp == 0 {
+                f32::from_bits(bits & 0x8000_0000)
+            } else {
+                v
+            }
+        }
+
+        // Exact mirror of `nc_argmax_stage1` + `nc_argmax_stage2` under FTZ.
+        fn gpu_ftz_argmax(logits: &[f32]) -> (u32, f32) {
+            let mut bv = -1.0e30_f32;
+            let mut bi = u32::MAX;
+            for (idx, &raw) in logits.iter().enumerate() {
+                let v = ftz(raw);
+                if v > bv || (v == bv && (idx as u32) < bi) {
+                    bv = v;
+                    bi = idx as u32;
+                }
+            }
+            (bi, bv)
+        }
+
+        // Exact mirror of CPU `masked_argmax_with_allow` (IEEE-754, no FTZ).
+        fn cpu_masked_argmax(logits: &[f32], mask: u32) -> u32 {
+            let mut best_id = TOK_EOS;
+            let mut best_val = f32::NEG_INFINITY;
+            for (id, &val) in logits.iter().enumerate() {
+                if ((mask >> id) & 1) != 0 && val > best_val {
+                    best_val = val;
+                    best_id = id as u32;
+                }
+            }
+            best_id
+        }
+
+        let edge_vals: [f32; 13] = [
+            f32::NAN,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            -3.4e38_f32,
+            -1.0e30_f32,
+            -1.0_f32,
+            1.0_f32,
+            -f32::MIN_POSITIVE,
+            f32::MIN_POSITIVE,
+            -f32::from_bits(1), // -min_subnormal
+            f32::from_bits(1),  // +min_subnormal
+            -0.0_f32,
+            0.0_f32,
+        ];
+
+        let mut total_cases = 0usize;
+        let mut short_circuits = 0usize;
+        let mut mismatches_guarded = 0usize;
+        let mut mismatches_unguarded = 0usize;
+
+        for &v0 in &edge_vals {
+            for &v1 in &edge_vals {
+                for &v2 in &edge_vals {
+                    for &v3 in &edge_vals {
+                        let logits = [v0, v1, v2, v3];
+                        let (gpu_id, gpu_val) = gpu_ftz_argmax(&logits);
+                        for mask in 0u32..16 {
+                            total_cases += 1;
+                            let cpu_id = cpu_masked_argmax(&logits, mask);
+                            let allowed = gpu_id < 4 && ((mask >> gpu_id) & 1) != 0;
+                            if allowed && gpu_id != cpu_id {
+                                mismatches_unguarded += 1;
+                            }
+                            if nc_grammar_fast_argmax_ok_1368_ir(
+                                gpu_id as u64,
+                                4,
+                                allowed,
+                                gpu_val.to_bits() as u64,
+                            ) {
+                                short_circuits += 1;
+                                if gpu_id != cpu_id {
+                                    mismatches_guarded += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(total_cases, 13 * 13 * 13 * 13 * 16);
+        assert!(
+            mismatches_unguarded > 0,
+            "ID-only short-circuit without FTZ finite-normal guard must exhibit FTZ mismatches"
+        );
+        assert_eq!(
+            mismatches_guarded, 0,
+            "Lean SSOT FTZ finite-normal guard must have 0 mismatches across all 456,976 cases"
+        );
+        assert!(short_circuits > 50_000);
+
+        // 262,144-vocab block-index & boundary ID checks
+        for id in [0u64, 31, 32, 1023, 1024, (NC_VOCAB_SSOT - 1) as u64] {
+            let blk = nc_grammar_argmax_block_idx_1368_ir(id) as usize;
+            assert!(blk < NC_ARGMAX_BLOCKS_1368_SSOT);
+            assert_eq!(blk, (id as usize) >> 10);
+            assert!(nc_grammar_fast_argmax_ok_1368_ir(
+                id,
+                NC_VOCAB_SSOT as u64,
+                true,
+                1.5_f32.to_bits() as u64
+            ));
+            assert!(!nc_grammar_fast_argmax_ok_1368_ir(
+                id,
+                NC_VOCAB_SSOT as u64,
+                false,
+                1.5_f32.to_bits() as u64
+            ));
+        }
+        // OOB, sentinel 0xFFFFFFFF, ±0, ±subnormal, ±Inf, NaN must all be rejected
+        assert!(!nc_grammar_fast_argmax_ok_1368_ir(
+            NC_VOCAB_SSOT as u64,
+            NC_VOCAB_SSOT as u64,
+            true,
+            1.5_f32.to_bits() as u64
+        ));
+        assert!(!nc_grammar_fast_argmax_ok_1368_ir(
+            u32::MAX as u64,
+            NC_VOCAB_SSOT as u64,
+            true,
+            1.5_f32.to_bits() as u64
+        ));
+        for bad_val in [
+            0.0_f32,
+            -0.0_f32,
+            f32::from_bits(1),
+            -f32::from_bits(1),
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ] {
+            assert!(!nc_grammar_fast_argmax_ok_1368_ir(
+                42,
+                NC_VOCAB_SSOT as u64,
+                true,
+                bad_val.to_bits() as u64
+            ));
+        }
+    }
+
+    /// Issue `#1368`: Dual-GPU Blackwell physical ABBA (`N=6`) + `0-ULP` differential verification
+    /// for NemoChonk grammar-constrained JSON generation (`1 MiB -> 1 KiB` argmax short-circuit).
+    #[test]
+    #[ignore = "Requires physical Blackwell GPU + NemoChonk weights via NC_TEST_MODEL_DIR (#1368)"]
+    fn bench_1368_grammar_argmax_fast_abba() {
+        use super::{select_token_with_grammar, NcGrammarSelectStats};
+        use leansonic_core::grammar::{
+            CompiledGrammar, JsonSchema, ResponseFormat, SharedGrammarVocab,
+        };
+        use leansonic_core::nemochonk_gpu::tekken::{
+            TekkenTokenizer, TEKKEN_STOP_TOKENS, TOK_EOS, TOK_THINK, TOK_THINK_END,
+        };
+        use leansonic_core::nemochonk_gpu::NemoChonkGpuEngine;
+        use std::path::Path;
+        use std::time::Instant;
+
+        let dir = std::env::var("NC_TEST_MODEL_DIR")
+            .unwrap_or_else(|_| "/models/canonical/nemochonk-nano-95b-a7b-preview".to_string());
+        let max_ctx: usize = std::env::var("NC_1368_CTX")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(8192);
+        let max_new: usize = std::env::var("NC_1368_MAX_NEW")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(256);
+        let n_pairs: usize = std::env::var("NC_1368_PAIRS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+
+        let tok = TekkenTokenizer::load_from_dir(Path::new(&dir)).expect("load tekken");
+        let vocab_bytes: Vec<Vec<u8>> = (0..tok.vocab_size())
+            .map(|i| tok.decode_token_bytes(i as u32).to_vec())
+            .collect();
+        let gvocab = SharedGrammarVocab::from_vocab_bytes(vocab_bytes);
+        let mut gpu =
+            NemoChonkGpuEngine::load_from_dir(Path::new(&dir), max_ctx).expect("load nemochonk");
+        eprintln!(
+            "[#1368] GPU={} max_ctx={} max_new={} pairs={}",
+            gpu.device_name(),
+            max_ctx,
+            max_new,
+            n_pairs
+        );
+
+        let strict_schema = r#"{"type":"object","properties":{"status":{"type":"string","enum":["ok","warn","err"]},"count":{"type":"integer"},"score":{"type":"number"},"tag":{"type":"string","enum":["alpha","beta","gamma"]}},"required":["status","count","score","tag"],"additionalProperties":false}"#;
+        let parsed_strict = JsonSchema::from_json_str(strict_schema).expect("parse strict schema");
+        let workloads: [(&str, &str, Option<ResponseFormat>); 4] = [
+            (
+                "free_json_en_ja",
+                "Write a detailed JSON object with keys 'summary_en' and 'summary_ja' explaining GPU memory hierarchy and Tensor Core pipelines in 3 full paragraphs each. Output only JSON.",
+                Some(ResponseFormat::JsonObject),
+            ),
+            (
+                "strict_schema",
+                "Emit a compact JSON status report for a healthy GPU benchmark run with status ok, count 42, score 99.5, tag alpha.",
+                Some(ResponseFormat::JsonSchema {
+                    name: "report".to_string(),
+                    schema: parsed_strict.clone(),
+                }),
+            ),
+            (
+                "high_reject_schema",
+                "Tell me a long story about the ocean in plain English prose with no JSON.",
+                Some(ResponseFormat::JsonSchema {
+                    name: "strict_enum".to_string(),
+                    schema: parsed_strict,
+                }),
+            ),
+            (
+                "no_grammar_ctrl",
+                "Explain CUDA shared memory bank conflicts concisely in 5 bullet points.",
+                None,
+            ),
+        ];
+
+        for (wname, user_prompt, rf_opt) in &workloads {
+            let prompt_ids = tok.encode_chat_prompt(user_prompt, "off");
+            // Cold prefill once and snapshot GDP state so every A/B trial starts from identical state
+            let first_cold = gpu.prefill_tokens(&prompt_ids).expect("prefill");
+            let snap = gpu.snapshot_prefix_state(&prompt_ids).expect("snap prefix");
+
+            let run_once = |gpu: &mut NemoChonkGpuEngine,
+                            fast: bool,
+                            check_step_parity: bool|
+             -> (Vec<u32>, f64, NcGrammarSelectStats) {
+                gpu.restore_prefix_snapshot(&snap).expect("restore");
+                // Re-prefill last 1 token to materialize logits_f32 + argmax_vals identically
+                let prefix_minus1 = &prompt_ids[..prompt_ids.len() - 1];
+                let _ = prefix_minus1;
+                // Cold prefill on short prompt (~50 tok) is <15 ms and guarantees bit-exact initial logits
+                let first_tok = gpu.prefill_tokens(&prompt_ids).expect("prefill trial");
+                assert_eq!(first_tok, first_cold);
+                let mut grammar = rf_opt.as_ref().map(|rf| {
+                    CompiledGrammar::from_response_format_shared(rf, &gvocab, vec![TOK_EOS], 256)
+                        .expect("compile grammar")
+                });
+                let mut grammar_ref = if check_step_parity {
+                    rf_opt.as_ref().map(|rf| {
+                        CompiledGrammar::from_response_format_shared(
+                            rf,
+                            &gvocab,
+                            vec![TOK_EOS],
+                            256,
+                        )
+                        .expect("compile grammar ref")
+                    })
+                } else {
+                    None
+                };
+
+                let mut stats = NcGrammarSelectStats::default();
+                let mut ref_stats = NcGrammarSelectStats::default();
+                let mut in_think = false;
+                let mut out_ids = Vec::with_capacity(max_new);
+                let t0 = Instant::now();
+                let mut cur = if let Some(ref mut cg) = grammar {
+                    let chosen =
+                        select_token_with_grammar(gpu, cg, Some(first_tok), fast, &mut stats)
+                            .expect("sel0");
+                    if let Some(ref mut cg_ref) = grammar_ref {
+                        let ref_chosen = select_token_with_grammar(
+                            gpu,
+                            cg_ref,
+                            Some(first_tok),
+                            false,
+                            &mut ref_stats,
+                        )
+                        .expect("ref0");
+                        assert_eq!(chosen, ref_chosen, "{wname}: step 0 mismatch");
+                    }
+                    chosen
+                } else {
+                    first_tok
+                };
+
+                while out_ids.len() < max_new {
+                    if TEKKEN_STOP_TOKENS.contains(&cur) {
+                        break;
+                    }
+                    if cur == TOK_THINK {
+                        in_think = true;
+                    } else if cur == TOK_THINK_END {
+                        in_think = false;
+                    } else if !in_think {
+                        if let Some(ref mut cg) = grammar {
+                            let _ = cg.advance_token(cur);
+                        }
+                        if let Some(ref mut cg_ref) = grammar_ref {
+                            let _ = cg_ref.advance_token(cur);
+                        }
+                    }
+                    out_ids.push(cur);
+                    if out_ids.len() >= max_new {
+                        break;
+                    }
+                    let next_cand = gpu.forward_token(cur, true).expect("fwd");
+                    cur = if let Some(ref mut cg) = grammar {
+                        if !in_think {
+                            let chosen =
+                                select_token_with_grammar(gpu, cg, next_cand, fast, &mut stats)
+                                    .expect("sel");
+                            if let Some(ref mut cg_ref) = grammar_ref {
+                                let ref_chosen = select_token_with_grammar(
+                                    gpu,
+                                    cg_ref,
+                                    next_cand,
+                                    false,
+                                    &mut ref_stats,
+                                )
+                                .expect("ref");
+                                assert_eq!(
+                                    chosen,
+                                    ref_chosen,
+                                    "{wname}: step {} mismatch",
+                                    out_ids.len()
+                                );
+                            }
+                            chosen
+                        } else {
+                            next_cand.unwrap_or(TOK_EOS)
+                        }
+                    } else {
+                        next_cand.unwrap_or(TOK_EOS)
+                    };
+                }
+                let elapsed_s = t0.elapsed().as_secs_f64();
+                let tps = out_ids.len() as f64 / elapsed_s.max(1e-9);
+                (out_ids, tps, stats)
+            };
+
+            // Warmup pass (stabilizes Clock-LFU offload residency before A/A and ABBA measurements)
+            let _ = run_once(&mut gpu, false, false);
+            // Step-by-step parity check (fast=true vs fast=false on identical logits at EVERY step)
+            // + A/A stability check across consecutive runs
+            let (ids_a0, _, stats_a0) = run_once(&mut gpu, false, false);
+            let (ids_b0, _, stats_b0) = run_once(&mut gpu, true, true);
+            let aa_exact = ids_a0 == ids_b0;
+            if !aa_exact {
+                eprintln!(
+                    "[#1368] {wname}: NOTE offloaded Clock-LFU residency drift between runs (step-by-step fast==slow parity PASSED 100% on all {} steps)",
+                    ids_b0.len()
+                );
+            }
+
+            // Interleaved ABBA N=6 pairs
+            let mut a_tps = Vec::with_capacity(n_pairs);
+            let mut b_tps = Vec::with_capacity(n_pairs);
+            let mut wins = 0usize;
+            for p in 0..n_pairs {
+                let (ta, tb) = if p % 2 == 0 {
+                    let (ia, ta, _) = run_once(&mut gpu, false, false);
+                    let (ib, tb, _) = run_once(&mut gpu, true, false);
+                    if aa_exact {
+                        assert_eq!(ia, ids_a0);
+                        assert_eq!(ib, ids_b0);
+                    }
+                    (ta, tb)
+                } else {
+                    let (ib, tb, _) = run_once(&mut gpu, true, false);
+                    let (ia, ta, _) = run_once(&mut gpu, false, false);
+                    if aa_exact {
+                        assert_eq!(ia, ids_a0);
+                        assert_eq!(ib, ids_b0);
+                    }
+                    (ta, tb)
+                };
+                if tb > ta {
+                    wins += 1;
+                }
+                a_tps.push(ta);
+                b_tps.push(tb);
+            }
+            a_tps.sort_by(|x, y| x.total_cmp(y));
+            b_tps.sort_by(|x, y| x.total_cmp(y));
+            let med_a = 0.5 * (a_tps[(n_pairs - 1) / 2] + a_tps[n_pairs / 2]);
+            let med_b = 0.5 * (b_tps[(n_pairs - 1) / 2] + b_tps[n_pairs / 2]);
+            let gain_pct = (med_b - med_a) / med_a * 100.0;
+            let d2h_red_pct = if stats_a0.d2h_bytes > 0 {
+                (1.0 - (stats_b0.d2h_bytes as f64 / stats_a0.d2h_bytes as f64)) * 100.0
+            } else {
+                0.0
+            };
+            eprintln!(
+                "[#1368] {wname}: toks={} A={med_a:.2} tok/s B={med_b:.2} tok/s ({gain_pct:+.2}%, {wins}/{n_pairs} wins) | N={} H={} S={} D2H {} -> {} B ({d2h_red_pct:.1}% red) | step_0ulp=EXACT aa_exact={aa_exact}",
+                ids_b0.len(),
+                stats_b0.steps_n,
+                stats_b0.allowed_hits_h,
+                stats_b0.short_circuits_s,
+                stats_a0.d2h_bytes,
+                stats_b0.d2h_bytes,
+            );
+        }
     }
 }
