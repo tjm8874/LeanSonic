@@ -89,4 +89,5 @@ import LeanSonic.Proofs.EngramPleSsot1296
 import LeanSonic.Proofs.Qwen4GpuCoreSsot
 import LeanSonic.Proofs.SpecDecodeClusterSsot1366
 import LeanSonic.Proofs.SpecDecodeClusterTree1366
+import LeanSonic.Proofs.ModelOptSynthesis
 import LeanSonic.Export.PlanFfi

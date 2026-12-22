@@ -1,6 +1,7 @@
 mod cmd_tools;
 use cmd_tools::{
     cmd_collect_calib, cmd_dump_config, cmd_impact, cmd_init_config, cmd_quantize_flist,
+    cmd_strategy,
 };
 
 mod bench_matrix;
@@ -108,6 +109,7 @@ fn print_help() {
     println!("  leansonic init-config --preset <16gb-qwen4|16gb-inkling|32gb-inkling|72gb-qwen38> [--output <config.json>]");
     println!("  leansonic dump-config [--config <config.json>] [--preset <name>] [--sha256-only]");
     println!("  leansonic impact [--diff <base>..HEAD | --files <f1,f2,...> | --trace-kernel <name>] [--audit] [--json]");
+    println!("  leansonic strategy --model <dir|config.json|slug> [--sku <5070ti|pro4500|pro5000|gb10> | --vram-gib <N>] [--geforce] [--kv <bf16|int8|nvfp4>] [--non-greedy] [--grammar-conflict] [--json]");
     println!("  leansonic --audit-sku-portability");
     println!("  leansonic --config <config.json> <subcommand> [CLI overrides...]");
     println!(
@@ -4939,6 +4941,15 @@ fn main() -> ExitCode {
     // global inference flag parsing consumes those flags.
     if raw_args.get(1).map(|s| s.as_str()) == Some("reap-prune") {
         return match cmd_reap_prune(&raw_args[2..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("[ERROR] {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if raw_args.get(1).map(|s| s.as_str()) == Some("strategy") {
+        return match cmd_strategy(&raw_args[2..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("[ERROR] {e}");

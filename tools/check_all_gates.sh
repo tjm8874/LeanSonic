@@ -41,6 +41,7 @@ if command -v lake >/dev/null 2>&1; then
     crates/leansonic-core/src/generated_feature_contracts.rs \
     crates/leansonic-core/src/generated_sku_portability.rs \
     crates/leansonic-core/src/generated_non_interference.rs \
+    crates/leansonic-core/src/generated_opt_strategy.rs \
     crates/leansonic-core/src/generated_low_ir.rs \
     crates/leansonic-tuner/perf_laws.ssot.json \
     kernels/include/leansonic_verified.cuh \
