@@ -1881,6 +1881,30 @@ pub const fn should_trim_heap_ir(destroyed_bytes: u64) -> bool {
     ((8388608u64) <= (destroyed_bytes))
 }
 
+/// SSOT #1338 fixed admission-time unprefilled remaining tokens orig_len.saturating_sub(initial_cursor).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn eff_rem_at_admission_1338_ir(orig_len: u64, initial_cursor: u64) -> u64 {
+    (orig_len).saturating_sub(initial_cursor)
+}
+
+/// SSOT #1338 2-tier acyclic yielded-pass guard: fixed eff_rem half-length DAG OR 1-chunk unyielded delta pass.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn can_pass_yielded_by_eff_rem_1338_ir(cand_eff_rem: u64, head_eff_rem: u64, cand_rem: u64, head_rem: u64, chunk_rows: u64, cand_has_yielded: bool) -> bool {
+    ((((0u64) < (cand_eff_rem)) && (((cand_eff_rem) < (head_eff_rem)) && ((cand_eff_rem) < ((head_eff_rem).saturating_sub(cand_eff_rem))))) || ((!(cand_has_yielded)) && (((cand_rem) <= (chunk_rows)) && (((0u64) < (cand_rem)) && (((cand_rem) < (head_rem)) && ((cand_rem) < ((head_rem).saturating_sub(cand_rem))))))))
+}
+
+/// SSOT #1338 next prefill slice length using admission eff_rem = prompt_len - initial_cursor for yield threshold.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn next_prefill_slice_len_eff_rem_1338_ir(active_decode_slots: u64, prompt_len: u64, initial_cursor: u64, cursor: u64, chunk_rows: u64, min_prompt_chunks: u64, alone_chunk_rows: u64, alone_min_tail: u64) -> u64 {
+    (if ((prompt_len) <= (cursor)) { 0u64 } else { ({ let rem: u64 = (prompt_len).saturating_sub(cursor); ({ let eff_rem: u64 = (prompt_len).saturating_sub(initial_cursor); (if (((0u64) < (chunk_rows)) && (((0u64) < (active_decode_slots)) && (((chunk_rows).saturating_mul(min_prompt_chunks)) < (eff_rem)))) { ({ let _a = chunk_rows; let _b = rem; if _a <= _b { _a } else { _b } }) } else { (if (((0u64) < (chunk_rows)) && (((active_decode_slots) == (0u64)) && ((0u64) < (alone_chunk_rows)))) { (if (((alone_chunk_rows) < (rem)) && ((alone_min_tail) < ((rem).saturating_sub(alone_chunk_rows)))) { alone_chunk_rows } else { rem }) } else { rem }) }) }) }) })
+}
+
 /// SSOT #1083 overflow-free record bounds check (off + 56 + payload_len <= file_len).
 #[inline]
 #[rustfmt::skip]

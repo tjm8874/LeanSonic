@@ -32,11 +32,12 @@ use leansonic_core::qwen_bpe::{
     QWEN_TOK_THINK_OPEN,
 };
 use leansonic_core::serving::{
-    can_fold_prefill_delta, can_fold_short_within_budget, next_prefill_slice_len,
-    select_next_pending_prefill, short_fold_round_budget, yielded_reinsert_index, FinishReason,
-    GenerationOutput, GenerationRequest, OpenAiUsage, PendingPrefillMeta, PrefillYieldConfig,
-    PrefillYieldStats, ReasoningBudgetGuard, ServingBackend, StreamDelta,
-    DEFAULT_SHORT_FOLD_MIXED_BUDGET_TOKS, SHORT_FOLD_MAX_LONG_WAIT_ROUNDS,
+    can_fold_prefill_delta, can_fold_short_within_budget, eff_rem_at_admission,
+    next_prefill_slice_len_eff_rem, select_next_pending_prefill, short_fold_round_budget,
+    yielded_reinsert_index, FinishReason, GenerationOutput, GenerationRequest, OpenAiUsage,
+    PendingPrefillMeta, PrefillYieldConfig, PrefillYieldStats, ReasoningBudgetGuard,
+    ServingBackend, StreamDelta, DEFAULT_SHORT_FOLD_MIXED_BUDGET_TOKS,
+    SHORT_FOLD_MAX_LONG_WAIT_ROUNDS,
 };
 #[cfg(test)]
 use leansonic_core::sticky_slot::prompt_park_exceeds_total_budget;
@@ -1918,6 +1919,7 @@ struct Q4PendingPrefill {
     leader_gen: u64,
     slot: usize,
     prompt: Vec<u32>,
+    initial_cursor: usize,
     cursor: usize,
     has_yielded: bool,
     tail_only_prefill: bool,
@@ -2699,6 +2701,7 @@ fn qwen4_scheduler_with_cache(
                         leader_gen,
                         slot,
                         prompt: eff_prompt,
+                        initial_cursor: reuse_len,
                         cursor: reuse_len,
                         has_yielded: false,
                         tail_only_prefill,
@@ -2905,6 +2908,7 @@ fn qwen4_scheduler_with_cache(
                         leader_gen,
                         slot,
                         prompt: eff_prompt,
+                        initial_cursor: reuse_len,
                         cursor: reuse_len,
                         has_yielded: false,
                         tail_only_prefill,
@@ -2958,6 +2962,7 @@ fn qwen4_scheduler_with_cache(
             .iter()
             .map(|p| PendingPrefillMeta {
                 orig_len: p.prompt.len(),
+                eff_rem: eff_rem_at_admission(p.prompt.len(), p.initial_cursor),
                 cursor: p.cursor,
                 has_yielded: p.has_yielded,
                 wait_rounds: p.wait_rounds,
@@ -3126,6 +3131,7 @@ fn qwen4_scheduler_with_cache(
                 .iter()
                 .map(|p| PendingPrefillMeta {
                     orig_len: p.prompt.len(),
+                    eff_rem: eff_rem_at_admission(p.prompt.len(), p.initial_cursor),
                     cursor: p.cursor,
                     has_yielded: p.has_yielded,
                     wait_rounds: p.wait_rounds,
@@ -3249,8 +3255,13 @@ fn qwen4_scheduler_with_cache(
                     }
                 }
             }
-            let step_len =
-                next_prefill_slice_len(active.len(), p.prompt.len(), p.cursor, yield_cfg);
+            let step_len = next_prefill_slice_len_eff_rem(
+                active.len(),
+                p.prompt.len(),
+                p.initial_cursor,
+                p.cursor,
+                yield_cfg,
+            );
             let raw_end = (p.cursor + step_len).min(p.prompt.len());
             let next_ckpt = p.next_ckpt_pos();
             let end = match next_ckpt {
@@ -3377,12 +3388,16 @@ fn qwen4_scheduler_with_cache(
                             .iter()
                             .map(|w| PendingPrefillMeta {
                                 orig_len: w.prompt.len(),
+                                eff_rem: eff_rem_at_admission(w.prompt.len(), w.initial_cursor),
                                 cursor: w.cursor,
                                 has_yielded: w.has_yielded,
                                 wait_rounds: w.wait_rounds,
                             })
                             .collect();
-                        let ins_idx = yielded_reinsert_index(&rem_metas, p.prompt.len());
+                        let ins_idx = yielded_reinsert_index(
+                            &rem_metas,
+                            eff_rem_at_admission(p.prompt.len(), p.initial_cursor),
+                        );
                         pending.insert(ins_idx, p);
                     }
                 }
@@ -4076,7 +4091,8 @@ pub fn cmd_bench_prefill_yield(args: &[String]) -> Result<(), String> {
 
     while done_decode_steps < decode_steps || cursor < long_prompt.len() {
         if cursor < long_prompt.len() {
-            let step_len = next_prefill_slice_len(decode_slots, long_prompt.len(), cursor, cfg);
+            let step_len =
+                next_prefill_slice_len_eff_rem(decode_slots, long_prompt.len(), 0, cursor, cfg);
             let end = (cursor + step_len).min(long_prompt.len());
             let is_last = end >= long_prompt.len();
             let t_pf = Instant::now();
@@ -5831,12 +5847,14 @@ mod qwen4_668_tests {
         let queue1 = vec![
             PendingPrefillMeta {
                 orig_len: 262_144,
+                eff_rem: 262_144,
                 cursor: s0,
                 has_yielded: true,
                 wait_rounds: 0,
             },
             PendingPrefillMeta {
                 orig_len: 2_048,
+                eff_rem: 2_048,
                 cursor: 0,
                 has_yielded: false,
                 wait_rounds: 0,
@@ -5856,6 +5874,7 @@ mod qwen4_668_tests {
                 "A",
                 PendingPrefillMeta {
                     orig_len: 200_000,
+                    eff_rem: 200_000,
                     cursor: 65_536,
                     has_yielded: true,
                     wait_rounds: 0,
@@ -5865,6 +5884,7 @@ mod qwen4_668_tests {
                 "B",
                 PendingPrefillMeta {
                     orig_len: 180_000,
+                    eff_rem: 180_000,
                     cursor: 0,
                     has_yielded: false,
                     wait_rounds: 4,
@@ -5874,6 +5894,7 @@ mod qwen4_668_tests {
                 "S_cancel",
                 PendingPrefillMeta {
                     orig_len: 1_024,
+                    eff_rem: 1_024,
                     cursor: 0,
                     has_yielded: false,
                     wait_rounds: 0,

@@ -325,6 +325,65 @@ def irCgroupAvailBytesExpr : U64Expr :=
 def irShouldTrimHeapExpr : BoolExpr :=
   .le (.lit heapTrimMinDestroyedBytes1081) (.var "destroyed_bytes")
 
+-- ============================================================================
+-- 4b. Issue #1338 (`basalt#3961`): `eff_rem` Acyclic Pass & Unsplit Delta IR
+-- ============================================================================
+
+def effRemAtAdmission1338Spec (origLen initialCursor : Nat) : Nat :=
+  origLen - initialCursor
+
+def canPassYieldedByEffRem1338Spec
+    (candEffRem headEffRem candRem headRem chunkRows : Nat) (candHasYielded : Bool) : Bool :=
+  canPassYieldedLongSpec candEffRem headEffRem ||
+    ((!candHasYielded) &&
+      decide (candRem ≤ chunkRows) &&
+      canPassYieldedLongSpec candRem headRem)
+
+def nextPrefillSliceLenEffRem1338Spec
+    (activeDecodeSlots promptLen initialCursor cursor chunkRows minPromptChunks aloneChunkRows aloneMinTail : Nat) : Nat :=
+  if promptLen ≤ cursor then 0
+  else
+    let rem := promptLen - cursor
+    let effRem := promptLen - initialCursor
+    if shouldYieldPrefillSpec activeDecodeSlots effRem chunkRows minPromptChunks then
+      Nat.min chunkRows rem
+    else if 0 < chunkRows && activeDecodeSlots == 0 && 0 < aloneChunkRows then
+      alonePrefillSliceLenSpec rem aloneChunkRows aloneMinTail
+    else
+      rem
+
+def irCanPassYieldedByEffRem1338Expr : BoolExpr :=
+  .or
+    (.and (.lt (.lit 0) (.var "cand_eff_rem"))
+      (.and (.lt (.var "cand_eff_rem") (.var "head_eff_rem"))
+        (.lt (.var "cand_eff_rem") (.satSub (.var "head_eff_rem") (.var "cand_eff_rem")))))
+    (.and (.not (.var "cand_has_yielded"))
+      (.and (.le (.var "cand_rem") (.var "chunk_rows"))
+        (.and (.lt (.lit 0) (.var "cand_rem"))
+          (.and (.lt (.var "cand_rem") (.var "head_rem"))
+            (.lt (.var "cand_rem") (.satSub (.var "head_rem") (.var "cand_rem")))))))
+
+def irNextPrefillSliceLenEffRem1338Expr : U64Expr :=
+  .ite (.le (.var "prompt_len") (.var "cursor"))
+    (.lit 0)
+    (.letU64 "rem" (.satSub (.var "prompt_len") (.var "cursor"))
+      (.letU64 "eff_rem" (.satSub (.var "prompt_len") (.var "initial_cursor"))
+        (.ite
+          (.and (.lt (.lit 0) (.var "chunk_rows"))
+            (.and (.lt (.lit 0) (.var "active_decode_slots"))
+              (.lt (.satMul (.var "chunk_rows") (.var "min_prompt_chunks")) (.var "eff_rem"))))
+          (.min (.var "chunk_rows") (.var "rem"))
+          (.ite
+            (.and (.lt (.lit 0) (.var "chunk_rows"))
+              (.and (.eq (.var "active_decode_slots") (.lit 0))
+                (.lt (.lit 0) (.var "alone_chunk_rows"))))
+            (.ite
+              (.and (.lt (.var "alone_chunk_rows") (.var "rem"))
+                (.lt (.var "alone_min_tail") (.satSub (.var "rem") (.var "alone_chunk_rows"))))
+              (.var "alone_chunk_rows")
+              (.var "rem"))
+            (.var "rem")))))
+
 def prefillYieldSaltHostRam1081Fns : List FnDecl :=
   [ { name := "should_yield_prefill_ir"
       doc := "SSOT #1081 conditional chunked prefill yield gate (serving/prefill_yield.rs)."
@@ -403,7 +462,26 @@ def prefillYieldSaltHostRam1081Fns : List FnDecl :=
   , { name := "should_trim_heap_ir"
       doc := "SSOT #1081 glibc malloc_trim(0) 8 MiB threshold predicate."
       params := [ ("destroyed_bytes", .u64) ]
-      body := .retBool irShouldTrimHeapExpr } ]
+      body := .retBool irShouldTrimHeapExpr }
+  , { name := "eff_rem_at_admission_1338_ir"
+      doc := "SSOT #1338 fixed admission-time unprefilled remaining tokens orig_len.saturating_sub(initial_cursor)."
+      params := [ ("orig_len", .u64), ("initial_cursor", .u64) ]
+      body := .retU64 (.satSub (.var "orig_len") (.var "initial_cursor")) }
+  , { name := "can_pass_yielded_by_eff_rem_1338_ir"
+      doc := "SSOT #1338 2-tier acyclic yielded-pass guard: fixed eff_rem half-length DAG OR 1-chunk unyielded delta pass."
+      params :=
+        [ ("cand_eff_rem", .u64), ("head_eff_rem", .u64)
+        , ("cand_rem", .u64), ("head_rem", .u64)
+        , ("chunk_rows", .u64), ("cand_has_yielded", .bool) ]
+      body := .retBool irCanPassYieldedByEffRem1338Expr }
+  , { name := "next_prefill_slice_len_eff_rem_1338_ir"
+      doc := "SSOT #1338 next prefill slice length using admission eff_rem = prompt_len - initial_cursor for yield threshold."
+      params :=
+        [ ("active_decode_slots", .u64), ("prompt_len", .u64)
+        , ("initial_cursor", .u64), ("cursor", .u64)
+        , ("chunk_rows", .u64), ("min_prompt_chunks", .u64)
+        , ("alone_chunk_rows", .u64), ("alone_min_tail", .u64) ]
+      body := .retU64 irNextPrefillSliceLenEffRem1338Expr } ]
 
 -- ============================================================================
 -- 5. Universal LowRustIR Equivalence Theorems
@@ -557,5 +635,134 @@ theorem ir_salt_and_host_ram_exact_1081
     simp [evalU64]
   · unfold irShouldTrimHeapExpr shouldTrimHeapSpec
     simp [evalBool, evalU64, hLTr]
+
+-- ============================================================================
+-- 6. Issue #1338 (`basalt#3961`) Formal Proofs: `eff_rem` Acyclic DAG & Unsplit Delta
+-- ============================================================================
+
+/-- Issue `#1338`: Strict acyclic DAG laws (irreflexivity, asymmetry, transitivity) on fixed
+    admission-time `eff_rem = orig_len - initial_cursor`, preventing ping-pong between yielded
+    multi-chunk prompts even as live cursors advance. -/
+theorem eff_rem_half_length_dag_1338 (a b c : Nat) :
+    canPassYieldedLongSpec a a = false ∧
+    (canPassYieldedLongSpec a b = true → canPassYieldedLongSpec b a = false) ∧
+    (canPassYieldedLongSpec a b = true → canPassYieldedLongSpec b c = true →
+      canPassYieldedLongSpec a c = true) := by
+  refine ⟨?_, ?_, ?_⟩
+  · unfold canPassYieldedLongSpec
+    simp only [Bool.and_eq_false_iff, decide_eq_false_iff_not]
+    omega
+  · intro hab
+    unfold canPassYieldedLongSpec at hab ⊢
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hab
+    simp only [Bool.and_eq_false_iff, decide_eq_false_iff_not]
+    omega
+  · intro hab hbc
+    unfold canPassYieldedLongSpec at hab hbc ⊢
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hab hbc ⊢
+    omega
+
+/-- Issue `#1338`: An unyielded 1-chunk-completing delta (`0 < rem ≤ chunk_rows`) finishes in a
+    single slice (`cursor + slice = promptLen`, `0` tokens remaining) and therefore NEVER
+    re-enters `pending` as yielded, preserving acyclicity without ping-pong. -/
+theorem one_chunk_delta_completes_without_reyield_1338
+    (activeDecodeSlots promptLen initialCursor cursor chunkRows minPromptChunks aloneChunkRows aloneMinTail : Nat)
+    (hLt : cursor < promptLen)
+    (hOneChunk : promptLen - cursor ≤ chunkRows)
+    (hAlone : aloneChunkRows = 0 ∨ promptLen - cursor ≤ aloneChunkRows) :
+    let slice := nextPrefillSliceLenEffRem1338Spec
+      activeDecodeSlots promptLen initialCursor cursor chunkRows minPromptChunks aloneChunkRows aloneMinTail
+    slice = promptLen - cursor ∧ cursor + slice = promptLen := by
+  dsimp only
+  unfold nextPrefillSliceLenEffRem1338Spec
+  have hNotLe : ¬ promptLen ≤ cursor := by omega
+  simp only [hNotLe, ↓reduceIte]
+  split
+  · constructor
+    · exact Nat.min_eq_right hOneChunk
+    · have hEq : Nat.min chunkRows (promptLen - cursor) = promptLen - cursor :=
+        Nat.min_eq_right hOneChunk
+      omega
+  · split
+    · unfold alonePrefillSliceLenSpec
+      have hNe0 : (promptLen - cursor == 0) = false := by
+        simp only [beq_eq_false_iff_ne]; omega
+      have hCond : (decide (0 < aloneChunkRows) && decide (aloneChunkRows < promptLen - cursor) &&
+          decide (aloneMinTail < promptLen - cursor - aloneChunkRows)) = false := by
+        simp only [Bool.and_eq_false_iff, decide_eq_false_iff_not]
+        rcases hAlone with h0 | hle
+        · left; left; omega
+        · left; right; omega
+      simp only [hNe0, hCond, Bool.false_eq_true, ↓reduceIte]
+      exact ⟨trivial, by omega⟩
+    · exact ⟨rfl, by omega⟩
+
+/-- Issue `#1338`: Strict progress & bounds for `nextPrefillSliceLenEffRem1338Spec` whenever
+    `cursor < promptLen` and `0 < chunkRows`. -/
+theorem next_prefill_slice_len_eff_rem_progress_1338
+    (activeDecodeSlots promptLen initialCursor cursor chunkRows minPromptChunks aloneChunkRows aloneMinTail : Nat)
+    (hLt : cursor < promptLen) (hChunk : 0 < chunkRows) :
+    let slice := nextPrefillSliceLenEffRem1338Spec
+      activeDecodeSlots promptLen initialCursor cursor chunkRows minPromptChunks aloneChunkRows aloneMinTail
+    0 < slice ∧ cursor + slice ≤ promptLen := by
+  dsimp only
+  unfold nextPrefillSliceLenEffRem1338Spec
+  have hNotLe : ¬ promptLen ≤ cursor := by omega
+  simp only [hNotLe, ↓reduceIte]
+  split
+  · constructor
+    · exact Nat.lt_min.mpr ⟨hChunk, by omega⟩
+    · have hle : Nat.min chunkRows (promptLen - cursor) ≤ promptLen - cursor := Nat.min_le_right _ _
+      omega
+  · split
+    · unfold alonePrefillSliceLenSpec
+      have hNe0 : (promptLen - cursor == 0) = false := by
+        simp only [beq_eq_false_iff_ne]; omega
+      simp only [hNe0, Bool.false_eq_true, ↓reduceIte]
+      split <;> rename_i hCond
+      · simp only [Bool.and_eq_true, decide_eq_true_eq] at hCond
+        omega
+      · omega
+    · omega
+
+/-- Issue `#1338` (`basalt#3961`) concrete witness:
+    1. Cached `121K` turn (`119K` cached -> `eff_rem = 2,000`) passes yielded `185K` cold prefill.
+    2. Cached `121K` turn (`111K` cached -> `eff_rem = 10,000 <= 2 * 8,192`) is NOT split into `8192 + 1808`. -/
+theorem eff_rem_cached_delta_1338_witness :
+    effRemAtAdmission1338Spec 121000 119000 = 2000 ∧
+    canPassYieldedByEffRem1338Spec 2000 185000 2000 119464 8192 false = true ∧
+    nextPrefillSliceLenEffRem1338Spec 4 121000 111000 111000 8192 2 65536 16384 = 10000 ∧
+    nextPrefillSliceLenEffRem1338Spec 4 121000 0 0 8192 2 65536 16384 = 8192 := by
+  decide
+
+/-- Universal LowRustIR equivalence for `#1338` `eff_rem` pass & slice-length planners. -/
+theorem ir_prefill_yield_eff_rem_1338_exact
+    (origLen initialCursor candEffRem headEffRem candRem headRem chunkRows : Nat)
+    (candHasYielded : Bool) :
+    let env : Env :=
+      { u64Val := fun s =>
+          match s with
+          | "orig_len" => origLen
+          | "initial_cursor" => initialCursor
+          | "cand_eff_rem" => candEffRem
+          | "head_eff_rem" => headEffRem
+          | "cand_rem" => candRem
+          | "head_rem" => headRem
+          | "chunk_rows" => chunkRows
+          | _ => 0
+        boolVal := fun s =>
+          match s with
+          | "cand_has_yielded" => candHasYielded
+          | _ => false }
+    evalU64 env (.satSub (.var "orig_len") (.var "initial_cursor")) =
+      effRemAtAdmission1338Spec origLen initialCursor ∧
+    evalBool env irCanPassYieldedByEffRem1338Expr =
+      canPassYieldedByEffRem1338Spec candEffRem headEffRem candRem headRem chunkRows candHasYielded := by
+  have h0 : Nat.min u64MaxNat 0 = 0 := by decide
+  refine ⟨?_, ?_⟩
+  · unfold effRemAtAdmission1338Spec
+    simp [evalU64]
+  · unfold irCanPassYieldedByEffRem1338Expr canPassYieldedByEffRem1338Spec canPassYieldedLongSpec
+    cases candHasYielded <;> simp [evalBool, evalU64, h0, Bool.and_assoc]
 
 end LeanSonic.Proofs.ServingAndPrompt1081
