@@ -12,21 +12,22 @@ use crate::cuda_ffi::{check_cu, CUdeviceptr};
 
 use super::*;
 
-static SHARED_PREFILL_BCAST_MODE_884: AtomicU8 = AtomicU8::new(255);
+static SHARED_PREFILL_BCAST_MODE_884: AtomicU8 =
+    AtomicU8::new(crate::generated_spec::Q4_BCAST_MODE_UNINIT_1336_SSOT);
 static SHARED_PREFILL_BCAST_EVENT_TIMING_884: AtomicBool = AtomicBool::new(false);
 static LAST_BCAST_EVENT_US_884: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 pub(super) fn shared_prefill_bcast_mode_884() -> u8 {
     let cur = SHARED_PREFILL_BCAST_MODE_884.load(Ordering::Relaxed);
-    if cur != 255 {
+    if cur != crate::generated_spec::Q4_BCAST_MODE_UNINIT_1336_SSOT {
         return cur;
     }
     let v = match std::env::var("LEANSONIC_Q4_BCAST_MODE").ok().as_deref() {
         Some("0" | "d2d" | "legacy") => 0,
         Some("1" | "small" | "b" | "B") => 1,
-        Some("2" | "full" | "c" | "C") => 2,
-        _ => 2,
+        Some("2" | "full" | "c" | "C") => crate::generated_spec::Q4_BCAST_MODE_MAX_1336_SSOT,
+        _ => crate::generated_spec::Q4_BCAST_MODE_MAX_1336_SSOT,
     };
     SHARED_PREFILL_BCAST_MODE_884.store(v, Ordering::Relaxed);
     v
@@ -35,7 +36,8 @@ pub(super) fn shared_prefill_bcast_mode_884() -> u8 {
 #[allow(dead_code)]
 #[inline]
 pub(super) fn set_shared_prefill_bcast_mode_884(mode: u8) {
-    SHARED_PREFILL_BCAST_MODE_884.store(mode.min(2), Ordering::Relaxed);
+    let clamped = crate::generated_low_ir::q4_bcast_mode_clamp_1336_ir(mode as u64) as u8;
+    SHARED_PREFILL_BCAST_MODE_884.store(clamped, Ordering::Relaxed);
 }
 
 #[inline]
@@ -129,7 +131,7 @@ impl Qwen4GpuEngine {
                                         d2d(
                                             conv_state.ptr,
                                             owner_gdn_conv[gi],
-                                            4 * 8192 * 4,
+                                            crate::generated_spec::Q4_GDN_CONV_REGION_BYTES_1336_SSOT,
                                             stream,
                                         ),
                                         "DtoD(pfx_gdn_conv)",
@@ -138,7 +140,7 @@ impl Qwen4GpuEngine {
                                         d2d(
                                             ssm_state.ptr,
                                             owner_gdn_ssm[gi],
-                                            32 * 128 * 128 * 4,
+                                            crate::generated_spec::Q4_GDN_SSM_REGION_BYTES_1336_SSOT,
                                             stream,
                                         ),
                                         "DtoD(pfx_gdn_ssm)",
@@ -152,7 +154,7 @@ impl Qwen4GpuEngine {
                                         d2d(
                                             idx_raw_k_ring.ptr,
                                             owner_qsa_ring[qi],
-                                            4 * 128 * 4,
+                                            crate::generated_spec::Q4_QSA_RING_REGION_BYTES_1336_SSOT,
                                             stream,
                                         ),
                                         "DtoD(pfx_qsa_ring)",

@@ -20,7 +20,13 @@ impl Qwen4GpuEngine {
         let mut eo = exp_offsets;
         let mut et = exp_tok_idx;
         let mut es = exp_slot_idx;
-        let mut pairs = (b * Q4_TOP_K) as i32;
+        let pairs_u = b.saturating_mul(Q4_TOP_K);
+        if !crate::generated_low_ir::q4_grid_yz_valid_1336_ir(pairs_u.div_ceil(256).max(1) as u64) {
+            return Err(format!(
+                "pf_launch_moe_group_sort: invalid pair grid for b={b}"
+            ));
+        }
+        let mut pairs = pairs_u as i32;
         if b >= 512 && scratch_part_cnt != 0 {
             let mut pc = scratch_part_cnt;
             let mut nc = 64i32;
