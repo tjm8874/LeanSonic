@@ -1,4 +1,4 @@
-//! CLI tooling subcommands (`quantize-flist`, `collect-calib`, `init-config`, `dump-config`, split in Issue #458).
+//! CLI tooling subcommands (`quantize-flist`, `collect-calib`, `init-config`, `dump-config`, `impact`, `strategy`, split in Issue #458).
 
 use std::path::Path;
 
@@ -691,6 +691,109 @@ pub(crate) fn cmd_impact(args: &[String]) -> Result<(), String> {
             );
             println!("Required Test Obligations   : {}", ob_strs.join(", "));
         }
+    }
+    Ok(())
+}
+
+/// `leansonic strategy --model <dir|config.json|slug> [--sku <5070ti|pro4500|pro5000|gb10> | --vram-gib <N>] [--geforce] [--kv <bf16|int8|nvfp4>] [--non-greedy] [--grammar-conflict] [--json]` (`Issue #1374`).
+pub(crate) fn cmd_strategy(args: &[String]) -> Result<(), String> {
+    use leansonic_core::opt_strategy::{
+        synthesize_strategy, KvPrecisionMode, ModelArchTraits, SkuTarget,
+    };
+
+    let mut model_arg: Option<String> = None;
+    let mut sku_slug: Option<String> = None;
+    let mut vram_gib: Option<u64> = None;
+    let mut is_geforce: Option<bool> = None;
+    let mut kv_mode = KvPrecisionMode::Bf16;
+    let mut is_greedy = true;
+    let mut has_grammar_conflict = false;
+    let mut emit_json = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model" | "-m" | "--weights" | "-w" => {
+                i += 1;
+                model_arg = Some(args.get(i).cloned().ok_or(
+                    "missing value after --model (expected dir, config.json, or canonical slug)",
+                )?);
+            }
+            "--sku" => {
+                i += 1;
+                sku_slug =
+                    Some(args.get(i).cloned().ok_or(
+                        "missing value after --sku (expected 5070ti|pro4500|pro5000|gb10)",
+                    )?);
+            }
+            "--vram-gib" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing integer GiB after --vram-gib")?;
+                let gib = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --vram-gib integer `{raw}`"))?;
+                if gib == 0 {
+                    return Err("--vram-gib must be >= 1".to_string());
+                }
+                vram_gib = Some(gib);
+            }
+            "--geforce" => {
+                is_geforce = Some(true);
+            }
+            "--pro" => {
+                is_geforce = Some(false);
+            }
+            "--kv" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("missing value after --kv (expected bf16|int8|nvfp4)")?;
+                kv_mode = KvPrecisionMode::parse(raw)?;
+            }
+            "--non-greedy" => {
+                is_greedy = false;
+            }
+            "--grammar-conflict" => {
+                has_grammar_conflict = true;
+            }
+            "--json" => {
+                emit_json = true;
+            }
+            "--help" | "-h" => {
+                println!("Usage: leansonic strategy --model <dir|config.json|slug> [--sku <5070ti|pro4500|pro5000|gb10> | --vram-gib <N>] [--geforce|--pro] [--kv <bf16|int8|nvfp4>] [--non-greedy] [--grammar-conflict] [--json]");
+                return Ok(());
+            }
+            other => return Err(format!("unrecognized `strategy` option `{other}`")),
+        }
+        i += 1;
+    }
+
+    let model_spec = model_arg.ok_or(
+        "missing required `--model <dir|config.json|slug>` (canonical slugs: qwen4, qwen38, inkling2, muse-glimmer, mistral-5-nano)",
+    )?;
+    let (traits, _canonical, _source) = ModelArchTraits::from_model_arg(&model_spec)?;
+
+    let mut sku = if let Some(slug) = sku_slug {
+        SkuTarget::from_sku_slug(&slug).ok_or_else(|| {
+            format!("unknown --sku `{slug}` (expected 5070ti|pro4500|pro5000|gb10)")
+        })?
+    } else if let Some(gib) = vram_gib {
+        SkuTarget::from_vram_gib(gib, is_geforce.unwrap_or(false))
+    } else {
+        SkuTarget::detect_host_or_default()
+    };
+    if let Some(gf) = is_geforce {
+        sku.is_half_rate_geforce = gf;
+    }
+
+    let strategy = synthesize_strategy(&traits, &sku, kv_mode, is_greedy, has_grammar_conflict);
+    if !strategy.conflict_free {
+        return Err("synthesized strategy failed Lean 4 conflict-free invariant".to_string());
+    }
+    if emit_json {
+        println!("{}", strategy.to_json());
+    } else {
+        println!("{}", strategy.to_human_report());
     }
     Ok(())
 }

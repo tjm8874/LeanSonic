@@ -8137,6 +8137,30 @@ pub const fn q4_bounded_kv_should_enable_1336_ir(is_merge: bool, max_ctx: u64, f
     (is_merge && ((frame_cap) < (max_ctx)))
 }
 
+/// Synthesize deterministic 0-ULP Blackwell optimization bitmask (bits 0..18) from ModelArchTraits x SKU x runtime mode (#1374).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn synthesize_opt_mask_ir(num_layers: u64, has_recurrent_mixer: bool, has_sparse_topk_attn: bool, has_sliding_window_attn: bool, has_full_global_gqa: bool, has_multi_stream_residual: bool, is_routed_moe: bool, vocab_size: u64, has_ple_engram: bool, has_native_mtp: bool, has_dflash2: bool, total_weight_bytes: u64, usable_vram_bytes: u64, is_half_rate_geforce: bool, kv_mode: u64, is_greedy: bool, has_grammar_conflict: bool) -> u64 {
+    (((if has_recurrent_mixer { 1u64 } else { 0u64 })) | ((((if has_recurrent_mixer { 2u64 } else { 0u64 })) | ((((if has_recurrent_mixer { 4u64 } else { 0u64 })) | ((((if has_recurrent_mixer { 8u64 } else { 0u64 })) | ((((if (has_recurrent_mixer && ((kv_mode) == (2u64))) { 16u64 } else { 0u64 })) | ((((if has_sparse_topk_attn { 32u64 } else { 0u64 })) | ((((if has_sparse_topk_attn { 64u64 } else { 0u64 })) | ((((if (has_sparse_topk_attn && (has_native_mtp || has_dflash2)) { 128u64 } else { 0u64 })) | ((((if (has_sliding_window_attn && has_full_global_gqa) { 256u64 } else { 0u64 })) | ((((if ((2u64) <= (num_layers)) { 512u64 } else { 0u64 })) | ((((if has_dflash2 { 1024u64 } else { 0u64 })) | ((((if ((((131072u64) <= (vocab_size)) && is_greedy) && (!(has_grammar_conflict))) { 2048u64 } else { 0u64 })) | ((((if (is_greedy && (!(has_grammar_conflict))) { 4096u64 } else { 0u64 })) | ((((if (has_native_mtp || has_dflash2) { 8192u64 } else { 0u64 })) | ((((if true { 16384u64 } else { 0u64 })) | ((((if (is_routed_moe && ((usable_vram_bytes) < (total_weight_bytes))) { 32768u64 } else { 0u64 })) | ((((if has_ple_engram { 65536u64 } else { 0u64 })) | ((((if has_multi_stream_residual { 131072u64 } else { 0u64 })) | ((if is_half_rate_geforce { 262144u64 } else { 0u64 })))))))))))))))))))))))))))))))))))))
+}
+
+/// Fail-closed validator rejecting forbidden optimization/anti-pattern combinations (#1374).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn check_opt_mask_conflict_free_1374_ir(mask: u64, has_recurrent_mixer: bool, has_dflash2: bool, is_routed_moe: bool, is_half_rate_geforce: bool, kv_mode: u64, is_greedy: bool, has_grammar_conflict: bool) -> bool {
+    ((((kv_mode) != (2u64)) || (((((mask) & (33554432u64))) == (0u64)) && ((!(has_recurrent_mixer)) || ((((mask) & (16u64))) != (0u64))))) && (((is_greedy && (!(has_grammar_conflict))) || (((((mask) & (4096u64))) == (0u64)) && ((((mask) & (2048u64))) == (0u64)))) && ((has_dflash2 || ((((mask) & (1024u64))) == (0u64))) && (((!(is_half_rate_geforce)) || (((((mask) & (67108864u64))) == (0u64)) && ((((mask) & (262144u64))) != (0u64)))) && ((if has_recurrent_mixer { ((((mask) & (2u64))) != (0u64)) } else { (((((mask) & (1u64))) == (0u64)) && ((((mask) & (2u64))) == (0u64))) }) && (is_routed_moe || ((((mask) & (32768u64))) == (0u64))))))))
+}
+
+/// Verify every missing required pass is explicitly accounted for in known_backlog_mask (#1374).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn check_backlog_ratchet_1374_ir(required_mask: u64, implemented_mask: u64, known_backlog_mask: u64) -> bool {
+    ((((required_mask) & (((required_mask) ^ (((required_mask) & (((implemented_mask) | (known_backlog_mask))))))))) == (0u64))
+}
+
 /// Caps speculative draft width k by rem_new - 1 and (when thinking with budget) rem_budget - 1 (#1210).
 #[inline]
 #[rustfmt::skip]
