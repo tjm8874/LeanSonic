@@ -86,6 +86,40 @@ REQUIRED_THEOREMS = [
     "LeanSonic.Proofs.VramAdmissionRefinement.rust_ledger_try_reserve_rejects_u64_max_overflow_counterexample",
     "LeanSonic.Proofs.VramAdmissionRefinement.rust_ledger_try_reserve_sound",
     "LeanSonic.Proofs.VramAdmissionRefinement.rust_ledger_release_exact_and_preserves_budget",
+    # BorrowSanitizer FFI Pointer Provenance & Tree Borrows (#1318)
+    "LeanSonic.Proofs.FfiBorrowContract.borrowPerm_roundtrip",
+    "LeanSonic.Proofs.FfiBorrowContract.ffiSpansNonAliasing_sound_disjoint",
+    "LeanSonic.Proofs.FfiBorrowContract.ffiSpansNonAliasing_overlap_mut_rejected",
+    "LeanSonic.Proofs.FfiBorrowContract.treeBorrow_protected_inflight_foreign_write_ub",
+    "LeanSonic.Proofs.FfiBorrowContract.ffiReborrow_inflight_mut_reborrow_rejected",
+    # Blackwell PTX Sync Contracts (#1326)
+    "LeanSonic.Proofs.PtxSyncContracts1326.pdl_immutable_overlap_before_wait_safe_1326",
+    "LeanSonic.Proofs.PtxSyncContracts1326.pdl_mutation_dependent_read_before_wait_rejected_1326",
+    "LeanSonic.Proofs.PtxSyncContracts1326.proxy_generic_to_async_with_cta_fence_safe_1326",
+    "LeanSonic.Proofs.PtxSyncContracts1326.mbar_full_lifecycle_init_bulk_wait_inval_reinit_safe_1326",
+    # Expanded-PTX CFG CTA Uniformity & WHNF O(N/16) (#1327)
+    "LeanSonic.Proofs.PtxCfgUniformityWhnf1327.cfg_uniformity_barrier_requires_uniform_block_1327",
+    "LeanSonic.Proofs.PtxCfgUniformityWhnf1327.cfg_uniformity_divergent_early_return_prevents_meet_1327",
+    "LeanSonic.Proofs.PtxCfgUniformityWhnf1327.clean_diamond_cfg_certified_1327",
+    "LeanSonic.Proofs.PtxCfgUniformityWhnf1327.cfg_whnf_256_blocks_rfl_1327",
+    # Qwen4 Core GPU SSOT (#1336)
+    "LeanSonic.Proofs.Qwen4GpuCoreSsot.q4_ragged_meta_disjoint_and_bounded_1336",
+    "LeanSonic.Proofs.Qwen4GpuCoreSsot.q4_dense_fmt_closed_and_injective_1336",
+    "LeanSonic.Proofs.Qwen4GpuCoreSsot.q4_prefill_chunk_cap_grid_y_safe_1336",
+    # Fail-Closed JSON Schema Grammar (#1337) & eff_rem Scheduler (#1338)
+    "LeanSonic.Proofs.Dflash2FlistGrammarSsot1153.grammar_schema_keywords_disjoint_and_nodup_1337",
+    "LeanSonic.Proofs.Dflash2FlistGrammarSsot1153.grammar_unsupported_constraint_fail_closed_1337",
+    "LeanSonic.Proofs.ServingAndPrompt1081.eff_rem_half_length_dag_1338",
+    "LeanSonic.Proofs.ServingAndPrompt1081.one_chunk_delta_completes_without_reyield_1338",
+    # Muse-Glimmer SSOT, 16 GB Double-Buffer Offload & 256K Cliff Guard (#1236, #1293, #1342)
+    "LeanSonic.Proofs.MuseGlimmerSsot1236.mg_swizzle_offset_in_bounds_1236",
+    "LeanSonic.Proofs.MuseGlimmer16GbRecipe.mg_offload_double_buf_adjacent_disjoint_1293",
+    "LeanSonic.Proofs.MuseGlimmerSsot1236.mg_solo_splitkv_splits_1342_zero_oob",
+    # Mistral-5 / NemoChonk 16 GB Tuning, Deterministic Top-K, Unroll4 & Prefix Reuse (#1292, #1313, #1331, #1346, #1353)
+    "LeanSonic.Proofs.NemoChonk16GbTuning1313.nc_elastic_grow_safe_prevents_immediate_shrink_1308",
+    "LeanSonic.Proofs.NemoChonkVerifyIdxShare1292.nc_pass2_det_tile_cover_and_order_1346",
+    "LeanSonic.Proofs.NemoChonkVerifyIdxShare1292.nc_dsa_mqa_unroll4_exact_trace_eq_1331",
+    "LeanSonic.Proofs.NemoChonkVerifyIdxShare1292.nc_prefix_reuse_mode_safe_1353",
 ]
 
 ASSUMED_UNPROVED_OPTIMIZATIONS = [

@@ -27,10 +27,11 @@ extracted_functions = []
 
 [thresholds]
 # Strict fail-closed floors on Critical Domain (`generated_*.rs`, `vram_admission.rs`, `spec_*.rs`, `leansonic_verified.cuh`).
-# Combined with `--baseline ci/lean_coverage_baseline.json --ratchet` so coverage can only move upward.
-min_const_ssot_pct = 90.0
-min_const_verified_pct = 90.0
-min_fn_ssot_wired_pct = 6.0
-min_fn_verified_pct = 11.0
-min_decision_guarded_pct = 2.0
-min_decision_verified_pct = 14.0
+# Ratcheted to 100.0% on all 3 axes (893/893 consts, 1,036/1,036 fns, 1,276/1,276 decisions at v3.8.2+)
+# and combined with `--baseline ci/lean_coverage_baseline.json --ratchet` so coverage can only move upward.
+min_const_ssot_pct = 100.0
+min_const_verified_pct = 100.0
+min_fn_ssot_wired_pct = 100.0
+min_fn_verified_pct = 100.0
+min_decision_guarded_pct = 100.0
+min_decision_verified_pct = 100.0

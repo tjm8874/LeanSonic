@@ -3,8 +3,8 @@
   "theorem_count": 9263,
   "module_count": 140,
   "emit_kernel_theorem_count": 57,
-  "locked_theorem_count": 249,
-  "theorem_locks_sha256": "9b599eb5baf5821ebc568411a618b28dbb189adfa2c7d49dd1ad98a73fd2c928",
+  "locked_theorem_count": 276,
+  "theorem_locks_sha256": "331fa50ded998c4ca5b34669834f959a25ed4bea9dbf30569866d849eb5edaeb",
   "allowed_axioms": [
     "Classical.choice",
     "Quot.sound",

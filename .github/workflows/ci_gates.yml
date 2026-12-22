@@ -124,7 +124,12 @@ jobs:
           lake build
           lake exe leansonic-gen ..
           cd ..
-          python3 ci/check_lean_axioms.py
+          GATE1_OUT="$(python3 ci/check_lean_axioms.py)"
+          echo "$GATE1_OUT"
+          EXPECTED_LEAN_THEOREMS="$(printf '%s\n' "$GATE1_OUT" | sed -n 's/.*Audited ALL \([0-9][0-9]*\) Lean 4 theorems.*/\1/p' | tail -n 1)"
+          python3 tools/check_hygiene.py --self-test
+          python3 tools/check_hygiene.py --all --expected-lean-theorems "$EXPECTED_LEAN_THEOREMS"
+          python3 tools/render_release_notes.py --self-test
           python3 ci/verify_independent_kernels.py --self-test
           python3 ci/verify_independent_kernels.py
           git diff --exit-code \
@@ -275,6 +280,8 @@ jobs:
           python3 tools/audit_ptx_lean.py
           python3 tools/audit_constant_provenance.py --self-test
           python3 tools/audit_constant_provenance.py
+          python3 tools/audit_ffi_aliasing.py --self-test
+          python3 tools/audit_ffi_aliasing.py
           python3 ci/abba_stat_gate.py --self-test
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
