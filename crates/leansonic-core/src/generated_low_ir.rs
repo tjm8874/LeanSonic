@@ -6681,6 +6681,22 @@ pub const fn nc_finish_reason_tool_calls_1367_ir(tool_calls_count: u64) -> bool 
     ((0u64) < (tool_calls_count))
 }
 
+/// SSOT #1368: map candidate token ID `cand_id` to its 1024-token `argmax_vals` block index (`cand_id >> 10`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_grammar_argmax_block_idx_1368_ir(cand_id: u64) -> u64 {
+    (match (cand_id).checked_div(1024u64) { Some(v) => v, None => 0u64 })
+}
+
+/// SSOT #1368: permit 1 KiB GPU argmax short-circuit iff cand_id < vocab_size, grammar allows cand_id, and block max FP32 exponent is finite normal (1..=254, FTZ-safe).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_grammar_fast_argmax_ok_1368_ir(cand_id: u64, vocab_size: u64, is_allowed: bool, val_f32_bits: u64) -> bool {
+    (((cand_id) < (vocab_size)) && (is_allowed && (((1u64) <= ((match ((match (val_f32_bits).checked_div(8388608u64) { Some(v) => v, None => 0u64 })).checked_rem(256u64) { Some(v) => v, None => 0u64 }))) && (((match ((match (val_f32_bits).checked_div(8388608u64) { Some(v) => v, None => 0u64 })).checked_rem(256u64) { Some(v) => v, None => 0u64 })) <= (254u64)))))
+}
+
 /// SSOT #1274: CertifiedHead batch size bounds (`1 <= m <= max_m`).
 #[inline]
 #[rustfmt::skip]

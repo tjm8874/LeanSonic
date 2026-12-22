@@ -1817,3 +1817,11 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   (`spec/LeanSonic/Proofs/ServingHardening1275_1276.lean`), `TekkenTokenizer::encode_chat_turns_structured`
   (`tekken.rs`), and `NcChannelDecoder` (`serve_nemochonk.rs`) were authored completely from scratch;
   zero external code was copied.
+- **FTZ-Safe Grammar-Constrained GPU Argmax Short-Circuit (`1 MiB -> 1 KiB`, LeanSonic `#1368`):**
+  Clean-room optimization inspired conceptually by constrained-decoding fast-path literature
+  (XGrammar `arXiv:2411.15100`, `arXiv:2502.05111`) and permissive-licensed references
+  (`jesdga95/basalt` MIT, `Niko1221/Strata#9244` MIT, `vLLM#75517` Apache-2.0, `SGLang#59722`
+  Apache-2.0). LeanSonic's subset-argmax preservation theorem, FTZ finite-normal exponent
+  `LowRustIR` guard (`spec/LeanSonic/Proofs/ServingHardening1275_1276.lean`), 1 KiB `argmax_vals`
+  readback (`nemochonk_gpu/mod.rs`), and `select_token_with_grammar` (`serve_nemochonk.rs`) were
+  authored completely from scratch; zero external code was copied.
