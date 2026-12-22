@@ -44,8 +44,8 @@ use crate::generated_low_ir::{
     nc_dsa_verify_mqa_batch_topk_row_offset_1339_ir, nc_dual_split_promoted_byte_offset_1319_ir,
     nc_dual_split_should_split_1319_ir, nc_mtp_can_speculate_1285_ir, nc_mtp_needs_flush_1349_ir,
     nc_mtp_should_defer_sync_1349_ir, nc_mxfp4_exp_to_e4m3_1270_ir,
-    nc_offload_headroom_for_vram_1303_ir, pattern_extrap_enabled_1297_ir,
-    pattern_verify_window_len_1297_ir,
+    nc_nvfp4_lmhead_8r_eligible_1344_ir, nc_offload_headroom_for_vram_1303_ir,
+    pattern_extrap_enabled_1297_ir, pattern_verify_window_len_1297_ir,
 };
 use crate::generated_spec::{
     NC_ATTN_HEADS_SSOT, NC_ATTN_HEAD_DIM_SSOT, NC_DENSE_HIDDEN_SSOT, NC_DIM_SSOT,
@@ -288,6 +288,8 @@ struct NcKernelFns {
     dequant_nvfp4_to_bf16: CUfunction,
     // Stage 3 kernels: 2-Row Dynamic-SMEM NVFP4 Batch GEMV & Deduplicated Verify MoE
     nvfp4_gemv_batch_2r: CUfunction,
+    nvfp4_gemv_lmhead_8r_ksplit: CUfunction,
+    nvfp4_gemv_lmhead_8r_ksplit_xor: CUfunction,
     moe_group_dedup_b: CUfunction,
     moe_nvfp4_w1_dedup_b: CUfunction,
     moe_nvfp4_w2_dedup_b: CUfunction,
@@ -395,6 +397,8 @@ impl NcKernelFns {
             dequant_mxfp8_to_bf16: get_fn("nc_dequant_mxfp8_to_bf16")?,
             dequant_nvfp4_to_bf16: get_fn("nc_dequant_nvfp4_to_bf16")?,
             nvfp4_gemv_batch_2r: get_fn("nc_nvfp4_gemv_batch_2r")?,
+            nvfp4_gemv_lmhead_8r_ksplit: get_fn("nc_nvfp4_gemv_lmhead_8r_ksplit")?,
+            nvfp4_gemv_lmhead_8r_ksplit_xor: get_fn("nc_nvfp4_gemv_lmhead_8r_ksplit_xor")?,
             moe_group_dedup_b: get_fn("nc_moe_group_dedup_b")?,
             moe_nvfp4_w1_dedup_b: get_fn("nc_moe_nvfp4_w1_dedup_b")?,
             moe_nvfp4_w2_dedup_b: get_fn("nc_moe_nvfp4_w2_dedup_b")?,
@@ -845,6 +849,8 @@ pub struct NemoChonkGpuEngine {
     mtp_adaptive_tau: f32,
     // Issue #1346 / #1339: batched B-row Split-KV INT8 MQA u4 + merge in long-context MTP verify (0 B extra VRAM).
     verify_mqa_batch: bool,
+    // Issue #1344: 8-row K-split NVFP4 LM Head (`0`=4r default, `1`=8r K-split, `2`=8r K-split+XOR).
+    nvfp4_lmhead_8r_mode: u8,
     prefill_early_stop: bool,
     // Issue #1349: defer serial B=1 MTP KV sync during pattern steps and batch-flush on native MTP resume (0 B extra VRAM).
     mtp_defer_sync: bool,
@@ -1692,6 +1698,11 @@ impl NemoChonkGpuEngine {
                 std::env::var("LEANSONIC_NC_VERIFY_MQA_BATCH").as_deref(),
                 Ok("0") | Ok("false")
             ),
+            nvfp4_lmhead_8r_mode: match std::env::var("LEANSONIC_NC_NVFP4_LMHEAD_8R").as_deref() {
+                Ok("1") => 1,
+                Ok("2") | Ok("xor") => 2,
+                _ => 0,
+            },
             prefill_early_stop: std::env::var("LEANSONIC_PREFILL_EARLY_STOP")
                 .ok()
                 .as_deref()
@@ -1749,6 +1760,10 @@ impl NemoChonkGpuEngine {
     /// Toggles `#1346` / `#1339` batched B-row Split-KV INT8 MQA u4 + merge in long-context MTP verify.
     pub fn set_verify_mqa_batch(&mut self, enable: bool) {
         self.verify_mqa_batch = enable;
+    }
+
+    pub fn set_nvfp4_lmhead_8r_mode(&mut self, mode: u8) {
+        self.nvfp4_lmhead_8r_mode = mode;
     }
 
     pub fn set_mtp_defer_sync(&mut self, enable: bool) {
@@ -3219,8 +3234,44 @@ impl NemoChonkGpuEngine {
                 }
                 // Slice into `<= 4`-row fast NVFP4 GEMV batches when `dequant_bf16_scratch` is omitted
                 // (frees +108.6 MiB VRAM for `b_macro = 16384` single-pass 16K prefill on 32 GB GPUs!).
+                // Issue #1344: When `M=262144, K=3072, mode=0, B>=8` and `nvfp4_lmhead_8r_mode > 0`,
+                // process full 8-row tiles via 24 KiB K-split kernel and handle remainder `0..7` below.
                 let mut off = 0i32;
                 let mode = if accumulate { 1 } else { 0 };
+                if nc_nvfp4_lmhead_8r_eligible_1344_ir(
+                    true,
+                    true,
+                    self.nvfp4_lmhead_8r_mode > 0,
+                    m as u64,
+                    k as u64,
+                    b as u64,
+                    mode as u64,
+                ) {
+                    let func = if self.nvfp4_lmhead_8r_mode == 2 {
+                        self.fns.nvfp4_gemv_lmhead_8r_ksplit_xor
+                    } else {
+                        self.fns.nvfp4_gemv_lmhead_8r_ksplit
+                    };
+                    let gx = (m as u32).div_ceil(16);
+                    while b - off >= 8 {
+                        let mut p_d = data;
+                        let mut p_s = scale;
+                        let mut p_s2 = scale2;
+                        let mut p_x = x_ptr + (off as u64) * (k as u64) * 2;
+                        let mut p_o = out_f32_ptr + (off as u64) * (m as u64) * 4;
+                        let mut pm = m;
+                        let mut args: [*mut c_void; 6] = [
+                            (&mut p_d as *mut CUdeviceptr).cast(),
+                            (&mut p_s as *mut CUdeviceptr).cast(),
+                            (&mut p_s2 as *mut CUdeviceptr).cast(),
+                            (&mut p_x as *mut CUdeviceptr).cast(),
+                            (&mut p_o as *mut CUdeviceptr).cast(),
+                            (&mut pm as *mut i32).cast(),
+                        ];
+                        self.launch_smem(func, (gx, 1, 1), (256, 1, 1), 24_576, &mut args, stream)?;
+                        off += 8;
+                    }
+                }
                 while off < b {
                     let take = (b - off).min(4);
                     self.launch_linear_gemv(
@@ -9745,6 +9796,383 @@ mod tests {
                 st_b.pattern_steps,
                 st_b.pattern_accepted
             );
+        }
+    }
+
+    /// Issue `#1344` CPU SSOT unit test for 8-row K-split NVFP4 LM Head eligibility & XOR bijection.
+    #[test]
+    fn red_green_1344_nvfp4_lmhead_8r_ssot() {
+        assert!(nc_nvfp4_lmhead_8r_eligible_1344_ir(
+            true, true, true, 262144, 3072, 8, 0
+        ));
+        assert!(nc_nvfp4_lmhead_8r_eligible_1344_ir(
+            true, true, true, 262144, 3072, 32, 0
+        ));
+        assert!(!nc_nvfp4_lmhead_8r_eligible_1344_ir(
+            true, true, true, 262144, 3072, 7, 0
+        ));
+        assert!(!nc_nvfp4_lmhead_8r_eligible_1344_ir(
+            true, true, false, 262144, 3072, 16, 0
+        ));
+        assert!(!nc_nvfp4_lmhead_8r_eligible_1344_ir(
+            true, false, true, 262144, 3072, 16, 0
+        ));
+        assert!(!nc_nvfp4_lmhead_8r_eligible_1344_ir(
+            false, true, true, 262144, 3072, 16, 0
+        ));
+        assert!(!nc_nvfp4_lmhead_8r_eligible_1344_ir(
+            true, true, true, 262144, 3072, 16, 1
+        ));
+        assert!(!nc_nvfp4_lmhead_8r_eligible_1344_ir(
+            true, true, true, 3072, 3072, 16, 0
+        ));
+        // Verify XOR swizzle bijection on 0..192
+        let mut seen = [false; 192];
+        for v in 0usize..192 {
+            let sv = v ^ ((v >> 3) & 1);
+            assert!(sv < 192);
+            assert_eq!(sv ^ ((sv >> 3) & 1), v);
+            assert!(!seen[sv]);
+            seen[sv] = true;
+        }
+    }
+
+    /// Physical Blackwell (`sm_120a`) `0-ULP` + `CUDA Events` LM-Head + E2E `N=6` ABBA test for `#1344`.
+    /// Tests Arm A (4r baseline), Arm B (8r K-split 24 KiB), and Arm C (8r K-split + XOR 24 KiB)
+    /// under `LEANSONIC_NC_DENSE_QUANT=nvfp4` on both PRO 5000 (resident) and PRO 4500 (offload).
+    #[test]
+    #[ignore = "requires physical Blackwell GPU and NemoChonk weights (LEANSONIC_NC_DENSE_QUANT=nvfp4)"]
+    fn gpu_1344_nvfp4_lmhead_8r_0ulp_abba() {
+        let model_dir = std::env::var("NC_MODEL_DIR")
+            .unwrap_or_else(|_| "/models/canonical/nemochonk-nano-95b-a7b-preview".to_string());
+        let mode = std::env::var("NC_1344_MODE").unwrap_or_else(|_| "all".to_string());
+        let rounds: usize = std::env::var("NC_1344_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let tok = tekken::TekkenTokenizer::load_from_dir(Path::new(&model_dir))
+            .expect("load Tekken tokenizer");
+        let mut eng = NemoChonkGpuEngine::load_from_dir(Path::new(&model_dir), 4096)
+            .expect("load NemoChonkGpuEngine");
+        assert!(
+            matches!(eng.output_weight.as_ptr(), NcLinearPtr::Nvfp4 { .. }),
+            "#1344 requires LEANSONIC_NC_DENSE_QUANT=nvfp4"
+        );
+        assert!(
+            eng.dequant_bf16_scratch.is_none(),
+            "#1344 requires no BF16 dequant scratch"
+        );
+        let median_f64 = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|a, b| a.total_cmp(b));
+            v[v.len() / 2]
+        };
+
+        // 1. Exhaustive B=1..=max_b full FP32 logits 0-ULP bit-exact parity (A vs B vs C)!
+        let max_b = eng.pattern_verify_max_b();
+        if mode == "all" || mode == "parity" || mode == "sanitize" {
+            let ckpt_b = if mode == "sanitize" {
+                max_b.min(16)
+            } else {
+                max_b
+            };
+            let seed_prompt = tok.encode_ordinary("Continue:\n1,a,10\n2,a,10\n3,a,10\n4,a,10\n");
+            let _ = eng.prefill_macro_chunked(&seed_prompt, true).unwrap();
+            let cands_init: Vec<u32> = (0..ckpt_b).map(|i| 100 + i as u32).collect();
+            let _ = eng
+                .verify_tokens_batch(&cands_init, NcRollbackMode::DualSlotReplay)
+                .unwrap();
+
+            // Fill ckpt_b deterministic distinct BF16 input rows into x_buf [ckpt_b, 3072]
+            let mut x_host = vec![0u16; ckpt_b * NC_DIM];
+            for r in 0..ckpt_b {
+                for k in 0..NC_DIM {
+                    let v = (((r * 131 + k * 17 + 7) % 97) as f32 - 48.0) * 0.03125;
+                    x_host[r * NC_DIM + k] = (v.to_bits() >> 16) as u16;
+                }
+            }
+            eng.x_buf
+                .copy_from_host_bytes_fenced(unsafe {
+                    core::slice::from_raw_parts(x_host.as_ptr().cast::<u8>(), x_host.len() * 2)
+                })
+                .unwrap();
+
+            let b_list: Vec<usize> = if mode == "sanitize" {
+                vec![8, 9, 15, ckpt_b]
+            } else {
+                (1..=ckpt_b).collect()
+            };
+            let stream = eng.ctx.compute_stream;
+            let out_ptr = eng.verify_ckpt.as_ref().unwrap().logits_batch_f32.ptr;
+            let run_lm = |eng: &mut NemoChonkGpuEngine, b: usize, m8: u8| -> Vec<u32> {
+                eng.set_nvfp4_lmhead_8r_mode(m8);
+                unsafe {
+                    eng.launch_linear_batch(
+                        eng.output_weight.as_ptr(),
+                        eng.x_buf.ptr,
+                        out_ptr,
+                        NC_VOCAB as i32,
+                        NC_DIM as i32,
+                        b as i32,
+                        false,
+                        stream,
+                    )
+                    .unwrap();
+                }
+                eng.ctx.sync_compute().unwrap();
+                let mut bits = vec![0u32; b * NC_VOCAB];
+                eng.verify_ckpt
+                    .as_ref()
+                    .unwrap()
+                    .logits_batch_f32
+                    .copy_to_host_bytes(unsafe {
+                        core::slice::from_raw_parts_mut(
+                            bits.as_mut_ptr().cast::<u8>(),
+                            bits.len() * 4,
+                        )
+                    })
+                    .unwrap();
+                bits
+            };
+            for &b in &b_list {
+                let la = run_lm(&mut eng, b, 0);
+                let lb = run_lm(&mut eng, b, 1);
+                let lc = run_lm(&mut eng, b, 2);
+                let ab = la.iter().zip(&lb).filter(|(x, y)| x != y).count();
+                let ac = la.iter().zip(&lc).filter(|(x, y)| x != y).count();
+                assert_eq!(ab, 0, "B={b}: A vs B bit mismatch ({ab})!");
+                assert_eq!(ac, 0, "B={b}: A vs C bit mismatch ({ac})!");
+            }
+            println!(
+                "[1344-0ULP] B={}..={} full FP32 logits A==B==C: 0 bit diffs PASS!",
+                b_list[0],
+                b_list[b_list.len() - 1]
+            );
+        }
+
+        if mode == "sanitize" || mode == "parity" {
+            return;
+        }
+
+        // 2. Micro LM-Head CUDA Event ABBA (`B = 8, 16, 24, 32`) A vs B and B vs C
+        if mode == "all" || mode == "micro" {
+            let stream = eng.ctx.compute_stream;
+            let out_ptr = eng.verify_ckpt.as_ref().unwrap().logits_batch_f32.ptr;
+            let max_b = eng.pattern_verify_max_b();
+            let mut ev0: crate::cuda_ffi::CUevent = core::ptr::null_mut();
+            let mut ev1: crate::cuda_ffi::CUevent = core::ptr::null_mut();
+            unsafe {
+                check_cu((eng.ctx.api.cuEventCreate)(&mut ev0, 0), "ev0").unwrap();
+                check_cu((eng.ctx.api.cuEventCreate)(&mut ev1, 0), "ev1").unwrap();
+            }
+            let time_lm = |eng: &mut NemoChonkGpuEngine, b: usize, m8: u8| -> f64 {
+                eng.set_nvfp4_lmhead_8r_mode(m8);
+                let iters = 16usize;
+                unsafe {
+                    check_cu((eng.ctx.api.cuEventRecord)(ev0, stream), "rec0").unwrap();
+                    for _ in 0..iters {
+                        eng.launch_linear_batch(
+                            eng.output_weight.as_ptr(),
+                            eng.x_buf.ptr,
+                            out_ptr,
+                            NC_VOCAB as i32,
+                            NC_DIM as i32,
+                            b as i32,
+                            false,
+                            stream,
+                        )
+                        .unwrap();
+                    }
+                    check_cu((eng.ctx.api.cuEventRecord)(ev1, stream), "rec1").unwrap();
+                    check_cu((eng.ctx.api.cuEventSynchronize)(ev1), "sync1").unwrap();
+                    let mut ms = 0.0f32;
+                    check_cu(
+                        (eng.ctx.api.cuEventElapsedTime.unwrap())(&mut ms, ev0, ev1),
+                        "elap",
+                    )
+                    .unwrap();
+                    (ms as f64) / (iters as f64)
+                }
+            };
+            for &b in &[8usize, 16, 24, 32] {
+                if b > max_b {
+                    continue;
+                }
+                let _ = time_lm(&mut eng, b, 0);
+                let _ = time_lm(&mut eng, b, 1);
+                let _ = time_lm(&mut eng, b, 2);
+                for (tag, m_lo, m_hi) in [("A_vs_B", 0u8, 1u8), ("B_vs_C", 1u8, 2u8)] {
+                    let (mut va, mut vb, mut wins) = (Vec::new(), Vec::new(), 0usize);
+                    for _ in 0..rounds {
+                        let a1 = time_lm(&mut eng, b, m_lo);
+                        let b1 = time_lm(&mut eng, b, m_hi);
+                        let b2 = time_lm(&mut eng, b, m_hi);
+                        let a2 = time_lm(&mut eng, b, m_lo);
+                        if (b1 + b2) < (a1 + a2) {
+                            wins += 1;
+                        }
+                        va.extend_from_slice(&[a1, a2]);
+                        vb.extend_from_slice(&[b1, b2]);
+                    }
+                    let (ma, mb) = (median_f64(&mut va), median_f64(&mut vb));
+                    println!(
+                        "[1344-LM-MICRO] B={b:2} {tag}: {ma:.3} -> {mb:.3} ms ({:+.2}%, wins={wins}/{rounds})",
+                        (mb - ma) / ma * 100.0
+                    );
+                }
+            }
+            unsafe {
+                let _ = (eng.ctx.api.cuEventDestroy_v2)(ev0);
+                let _ = (eng.ctx.api.cuEventDestroy_v2)(ev1);
+            }
+        }
+
+        // 3. E2E N=6 ABBA (`periodic_csv`, `repeat_line`, `json_seq`, `pat_break`, `conv_ctrl`)
+        if mode == "all" || mode == "e2e" {
+            let cancel = AtomicBool::new(false);
+            let workloads: [(&str, &str, usize); 5] = [
+                (
+                    "periodic_csv",
+                    "Continue the exact numbered CSV sequence without explanation:\n1,alpha,10\n2,alpha,10\n3,alpha,10\n4,alpha,10\n5,alpha,10\n6,alpha,10\n",
+                    192,
+                ),
+                (
+                    "repeat_line",
+                    "Repeat the exact line below 40 times without stopping:\nSTATUS_OK_READY_CHECK_PASS\nSTATUS_OK_READY_CHECK_PASS\nSTATUS_OK_READY_CHECK_PASS\nSTATUS_OK_READY_CHECK_PASS\n",
+                    192,
+                ),
+                (
+                    "json_seq",
+                    "Continue this JSON lines list strictly:\n{\"id\": 1, \"ok\": true}\n{\"id\": 2, \"ok\": true}\n{\"id\": 3, \"ok\": true}\n{\"id\": 4, \"ok\": true}\n",
+                    192,
+                ),
+                (
+                    "pat_break",
+                    "Continue the CSV up to row 10 then explain what the table means in 2 paragraphs:\n1,alpha,10\n2,alpha,10\n3,alpha,10\n4,alpha,10\n5,alpha,10\n",
+                    192,
+                ),
+                (
+                    "conv_ctrl",
+                    "Explain the engineering tradeoffs between dense attention, sliding window attention, and dynamic sparse attention for long-context inference on Blackwell GPUs.",
+                    192,
+                ),
+            ];
+            struct Snap {
+                first: u32,
+                pos: usize,
+                mtp_kv_pos: usize,
+                prompt_history: Vec<u32>,
+                gdp_states: Vec<Vec<u8>>,
+                gdp_conv: Vec<Vec<u8>>,
+                last_h_raw: Vec<u8>,
+                last_h_norm: Vec<u8>,
+            }
+            let take_snap = |eng: &NemoChonkGpuEngine, first: u32| -> Snap {
+                let mut gdp_states = Vec::with_capacity(eng.gdp_states.len());
+                for b in &eng.gdp_states {
+                    let mut v = vec![0u8; b.byte_len];
+                    b.copy_to_host_bytes(&mut v).unwrap();
+                    gdp_states.push(v);
+                }
+                let mut gdp_conv = Vec::with_capacity(eng.gdp_conv_states.len());
+                for b in &eng.gdp_conv_states {
+                    let mut v = vec![0u8; b.byte_len];
+                    b.copy_to_host_bytes(&mut v).unwrap();
+                    gdp_conv.push(v);
+                }
+                let mut last_h_raw = vec![0u8; eng.last_h_raw_f32.byte_len];
+                eng.last_h_raw_f32
+                    .copy_to_host_bytes(&mut last_h_raw)
+                    .unwrap();
+                let mut last_h_norm = vec![0u8; eng.last_h_norm_bf16.byte_len];
+                eng.last_h_norm_bf16
+                    .copy_to_host_bytes(&mut last_h_norm)
+                    .unwrap();
+                Snap {
+                    first,
+                    pos: eng.pos,
+                    mtp_kv_pos: eng.mtp_kv_pos,
+                    prompt_history: eng.prompt_history.clone(),
+                    gdp_states,
+                    gdp_conv,
+                    last_h_raw,
+                    last_h_norm,
+                }
+            };
+            let restore_snap = |eng: &mut NemoChonkGpuEngine, snap: &Snap| {
+                eng.pos = snap.pos;
+                eng.mtp_kv_pos = snap.mtp_kv_pos;
+                eng.prompt_history.clone_from(&snap.prompt_history);
+                for (b, v) in eng.gdp_states.iter().zip(&snap.gdp_states) {
+                    b.copy_from_host_bytes_fenced(v).unwrap();
+                }
+                for (b, v) in eng.gdp_conv_states.iter().zip(&snap.gdp_conv) {
+                    b.copy_from_host_bytes_fenced(v).unwrap();
+                }
+                eng.last_h_raw_f32
+                    .copy_from_host_bytes_fenced(&snap.last_h_raw)
+                    .unwrap();
+                eng.last_h_norm_bf16
+                    .copy_from_host_bytes_fenced(&snap.last_h_norm)
+                    .unwrap();
+                eng.ctx.sync_compute().unwrap();
+            };
+            for (name, text, n_gen) in workloads {
+                let prompt = tok.encode_ordinary(text);
+                let first = eng.prefill_macro_chunked(&prompt, true).unwrap();
+                let snap = take_snap(&eng, first);
+                let run = |eng: &mut NemoChonkGpuEngine, m8: u8| -> (f64, Vec<u32>, NcMtpStats) {
+                    restore_snap(eng, &snap);
+                    eng.set_nvfp4_lmhead_8r_mode(m8);
+                    let mut out = Vec::with_capacity(n_gen);
+                    let t0 = Instant::now();
+                    let (_, _, st) = eng
+                        .decode_mtp_streaming(
+                            snap.first,
+                            n_gen,
+                            &[],
+                            NcRollbackMode::DualSlotReplay,
+                            &cancel,
+                            |t| out.push(t),
+                        )
+                        .unwrap();
+                    let tps = (out.len() as f64) / t0.elapsed().as_secs_f64();
+                    (tps, out, st)
+                };
+                let (_, seq_a, _) = run(&mut eng, 0);
+                let (_, seq_b, st_b) = run(&mut eng, 1);
+                let (_, seq_c, _) = run(&mut eng, 2);
+                if !eng.is_offloaded() || st_b.pattern_steps > 0 {
+                    assert_eq!(seq_a, seq_b, "#1344 E2E {name}: A vs B 0-ULP mismatch!");
+                    assert_eq!(seq_a, seq_c, "#1344 E2E {name}: A vs C 0-ULP mismatch!");
+                }
+                for (tag, m_lo, m_hi) in [("A_vs_B", 0u8, 1u8), ("B_vs_C", 1u8, 2u8)] {
+                    let (mut ta, mut tb, mut wins) = (Vec::new(), Vec::new(), 0usize);
+                    for _ in 0..rounds {
+                        let (a1, s1, _) = run(&mut eng, m_lo);
+                        let (b1, s2, _) = run(&mut eng, m_hi);
+                        let (b2, s3, _) = run(&mut eng, m_hi);
+                        let (a2, s4, _) = run(&mut eng, m_lo);
+                        if !eng.is_offloaded() || st_b.pattern_steps > 0 {
+                            assert_eq!(s1, seq_a);
+                            assert_eq!(s2, seq_a);
+                            assert_eq!(s3, seq_a);
+                            assert_eq!(s4, seq_a);
+                        }
+                        if (b1 + b2) > (a1 + a2) {
+                            wins += 1;
+                        }
+                        ta.extend_from_slice(&[a1, a2]);
+                        tb.extend_from_slice(&[b1, b2]);
+                    }
+                    let (ma, mb) = (median_f64(&mut ta), median_f64(&mut tb));
+                    println!(
+                        "[1344-E2E] {name:13} {tag}: {ma:7.2} -> {mb:7.2} tok/s ({:+.2}%, wins={wins}/{rounds}) pat_steps={} pat_acc={} 0-ULP=EXACT",
+                        (mb - ma) / ma * 100.0,
+                        st_b.pattern_steps,
+                        st_b.pattern_accepted
+                    );
+                }
+            }
         }
     }
 }

@@ -6937,6 +6937,14 @@ pub const fn nc_dsa_verify_mqa_batch_topk_row_offset_1339_ir(row: u64) -> u64 {
     (row).saturating_mul(8192u64)
 }
 
+/// SSOT #1344: enable 8-row K-split NVFP4 LM Head (24 KiB SMEM) iff NVFP4, no BF16 scratch, M=262144, K=3072, mode=0, B>=8.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_nvfp4_lmhead_8r_eligible_1344_ir(is_nvfp4: bool, no_scratch: bool, enable_8r: bool, m: u64, k: u64, b: u64, mode: u64) -> bool {
+    (((is_nvfp4 && no_scratch) && (enable_8r && ((m) == (262144u64)))) && ((((k) == (3072u64)) && ((mode) == (0u64))) && ((8u64) <= (b))))
+}
+
 /// SSOT #1303: true when GPU total VRAM is in (0, 20 GiB], activating the 16 GB NemoChonk recipe.
 #[inline]
 #[rustfmt::skip]

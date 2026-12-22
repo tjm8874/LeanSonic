@@ -1798,3 +1798,11 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   merge kernels (`nc_dsa_mqa_decode_split_int8_u4_batch`, `nc_dsa_mqa_decode_merge_batch`) eliminating
   `40 * 2 * (B - 1) = 240` launches per verify step, formally proved in
   `spec/LeanSonic/Proofs/NemoChonkVerifyIdxShare1292.lean`; authored completely from scratch.
+- **8-Token K-Split NVFP4 LM Head (`24 KiB` SMEM) & XOR Shared-Memory Swizzle Investigation (LeanSonic `#1344`):**
+  Clean-room Blackwell (`sm_120a`) opt-in evaluation (`LEANSONIC_NC_NVFP4_LMHEAD_8R=1|2`, default
+  OFF per E2E adoption criteria) inspired conceptually by public papers (MARLIN `arXiv:2408.11743`,
+  FlashDecoding++ `arXiv:2311.01282`) and permissive-licensed references (`Strata #10138`,
+  `jesdga95/basalt #3280` MIT, `vLLM #72783` Apache-2.0, `SGLang #58132` Apache-2.0). LeanSonic's
+  `nc_nvfp4_gemv_lmhead_8r_ksplit[_xor]` kernels and Lean 4 proofs
+  (`spec/LeanSonic/Proofs/NemoChonkVerifyIdxShare1292.lean`) were authored completely from scratch;
+  zero external code was copied.

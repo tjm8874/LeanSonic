@@ -488,12 +488,113 @@ theorem ir_nc_verify_mqa_batch_1339_exact
   · unfold irNcDsaVerifyMqaBatchTopkRowOffset1339Expr
     simp only [evalU64, LeanSonic.Core.HardwareAxioms.satMul64, hLTk, Nat.min_eq_right hBoundTkR]
 
+-- ============================================================================
+-- Issue #1344: NemoChonk 8-Row K-Split NVFP4 LM Head (24 KiB SMEM, 0-ULP)
+-- ============================================================================
+
+def ncNvfp4LmHead8rVocab1344 : Nat := 262144
+def ncNvfp4LmHead8rDim1344 : Nat := 3072
+def ncNvfp4LmHead8rTileB1344 : Nat := 8
+def ncNvfp4LmHead8rHalfK1344 : Nat := 1536
+def ncNvfp4LmHead8rSmemBytes1344 : Nat := 24576
+
+def ncNvfp4LmHead8rEligible1344Spec
+    (isNvfp4 noScratch enable8r : Bool) (m k b mode : Nat) : Bool :=
+  isNvfp4 && noScratch && enable8r &&
+  decide (m = ncNvfp4LmHead8rVocab1344) &&
+  decide (k = ncNvfp4LmHead8rDim1344) &&
+  decide (mode = 0) &&
+  decide (ncNvfp4LmHead8rTileB1344 ≤ b)
+
+def irNcNvfp4LmHead8rEligible1344Expr : BoolExpr :=
+  .and
+    (.and (.and (.var "is_nvfp4") (.var "no_scratch"))
+          (.and (.var "enable_8r") (.eq (.var "m") (.lit ncNvfp4LmHead8rVocab1344))))
+    (.and (.and (.eq (.var "k") (.lit ncNvfp4LmHead8rDim1344)) (.eq (.var "mode") (.lit 0)))
+          (.le (.lit ncNvfp4LmHead8rTileB1344) (.var "b")))
+
+def irNcNvfp4LmHead8rEligible1344Fn : FnDecl :=
+  { name := "nc_nvfp4_lmhead_8r_eligible_1344_ir"
+    doc := "SSOT #1344: enable 8-row K-split NVFP4 LM Head (24 KiB SMEM) iff NVFP4, no BF16 scratch, M=262144, K=3072, mode=0, B>=8."
+    params :=
+      [ ("is_nvfp4", .bool), ("no_scratch", .bool), ("enable_8r", .bool)
+      , ("m", .u64), ("k", .u64), ("b", .u64), ("mode", .u64) ]
+    body := .retBool irNcNvfp4LmHead8rEligible1344Expr }
+
+/-- **8-Row K-Split SMEM Budget & Exact Row-Tile Partition Theorem (`#1344`)**:
+    Two `K/2 = 1536` phases reuse exactly `8 * 1536 * 2 = 24,576 B` (`24 KiB <= 64 KiB` carveout),
+    and slicing `b` into `8`-row tiles plus a `< 8` tail covers `0..b` without overlap or gap. -/
+theorem nc_nvfp4_lmhead_8r_smem_and_partition_1344 (b : Nat) :
+    ncNvfp4LmHead8rTileB1344 * ncNvfp4LmHead8rHalfK1344 * 2 = ncNvfp4LmHead8rSmemBytes1344 ∧
+    ncNvfp4LmHead8rSmemBytes1344 ≤ 65536 ∧
+    (b / 8) * 8 + (b % 8) = b ∧
+    b % 8 < 8 := by
+  refine ⟨by decide, by decide, ?_, Nat.mod_lt b (by decide)⟩
+  have h := Nat.div_add_mod b 8
+  omega
+
+/-- **Exact 6-Superblock Visit Order Preservation Theorem (`#1344`, `0-ULP`)**:
+    For every warp lane `0 ≤ lane < 32`, visiting `(p = 0, j = 0..2)` then `(p = 1, j = 0..2)`
+    via `sb = 96 * p + lane + 32 * j` produces the exact 6-element sequence
+    `[lane, lane+32, lane+64, lane+96, lane+128, lane+160]` of the baseline `for (sb = lane; sb < 192; sb += 32)` loop. -/
+theorem nc_nvfp4_lmhead_8r_sb_order_exact_1344 (lane : Nat) :
+    [ 96 * 0 + lane + 32 * 0, 96 * 0 + lane + 32 * 1, 96 * 0 + lane + 32 * 2
+    , 96 * 1 + lane + 32 * 0, 96 * 1 + lane + 32 * 1, 96 * 1 + lane + 32 * 2 ] =
+    [ lane, lane + 32, lane + 64, lane + 96, lane + 128, lane + 160 ] := by
+  simp only [List.cons.injEq, and_true]
+  omega
+
+/-- **XOR SMEM Swizzle Involution & In-Bounds Bijection Theorem (`#1344`)**:
+    `swiz(v) = v ^ ((v >> 3) & 1)` flips bit 0 whenever bit 3 (`(v / 8) % 2`) is 1.
+    Because `192 = 96 * 2` is even and bit 0 does not alter `v / 8`, `swiz` is a self-inverse
+    bijection on `0 ≤ v < 192` (`swiz v < 192` and `swiz (swiz v) = v`). -/
+def ncNvfp4LmHead8rXorSwiz1344 (v : Nat) : Nat :=
+  if (v / 8) % 2 = 1 then
+    if v % 2 = 0 then v + 1 else v - 1
+  else
+    v
+
+theorem nc_nvfp4_lmhead_8r_xor_bijection_1344 (v : Nat) (hv : v < 192) :
+    ncNvfp4LmHead8rXorSwiz1344 v < 192 ∧
+    ncNvfp4LmHead8rXorSwiz1344 (ncNvfp4LmHead8rXorSwiz1344 v) = v := by
+  unfold ncNvfp4LmHead8rXorSwiz1344
+  by_cases h1 : (v / 8) % 2 = 1
+  · by_cases h2 : v % 2 = 0
+    · have h1' : ((v + 1) / 8) % 2 = 1 := by omega
+      have h2' : (v + 1) % 2 ≠ 0 := by omega
+      simp [h1, h2, h1', h2']
+      omega
+    · have h1' : ((v - 1) / 8) % 2 = 1 := by omega
+      have h2' : (v - 1) % 2 = 0 := by omega
+      simp [h1, h2, h1', h2']
+      omega
+  · simp [h1, hv]
+
+theorem ir_nc_nvfp4_lmhead_8r_eligible_1344_exact
+    (isNvfp4 noScratch enable8r : Bool) (m k b mode : Nat) :
+    let env : Env :=
+      { u64Val := fun s =>
+          match s with
+          | "m" => m | "k" => k | "b" => b | "mode" => mode | _ => 0
+        boolVal := fun s =>
+          match s with
+          | "is_nvfp4" => isNvfp4 | "no_scratch" => noScratch | "enable_8r" => enable8r | _ => false }
+    evalBool env irNcNvfp4LmHead8rEligible1344Expr =
+      ncNvfp4LmHead8rEligible1344Spec isNvfp4 noScratch enable8r m k b mode := by
+  have hV : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat ncNvfp4LmHead8rVocab1344 = ncNvfp4LmHead8rVocab1344 := by decide
+  have hD : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat ncNvfp4LmHead8rDim1344 = ncNvfp4LmHead8rDim1344 := by decide
+  have hB : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat ncNvfp4LmHead8rTileB1344 = ncNvfp4LmHead8rTileB1344 := by decide
+  have h0 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 0 = 0 := by decide
+  unfold irNcNvfp4LmHead8rEligible1344Expr ncNvfp4LmHead8rEligible1344Spec
+  simp only [evalBool, evalU64, hV, hD, hB, h0, Bool.and_assoc]
+
 def nemoChonkVerifyIdxShare1292Fns : List FnDecl :=
   [ irNcDsaVerifyIdxShareEligible1292Fn
   , irNcDsaVerifyIdxShareGridX1292Fn
   , irNcDsaMqaUsePrefetchU41331Fn
   , irNcDsaVerifyMqaBatchEligible1339Fn
   , irNcDsaVerifyMqaBatchSplitMlOffset1339Fn
-  , irNcDsaVerifyMqaBatchTopkRowOffset1339Fn ]
+  , irNcDsaVerifyMqaBatchTopkRowOffset1339Fn
+  , irNcNvfp4LmHead8rEligible1344Fn ]
 
 end LeanSonic.Proofs.NemoChonkVerifyIdxShare1292
