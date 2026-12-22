@@ -209,3 +209,59 @@ fn differential_1318_exhaustive_lean_ir_spec_parity() {
         );
     }
 }
+
+#[test]
+fn red_green_1369_same_tag_two_transfers_reborrow_order_independent() {
+    // Issue #1369: registering two disjoint transfers under the same tag must aggregate
+    // `in_flight` and `any_mut` across ALL active spans for that tag, independent of
+    // registration order (RO->RW, RW->RO, RO->RO) across unsynced, sync-1, sync-2, and both-synced.
+    let pairs = [
+        ("ro_then_rw", false, true),
+        ("rw_then_ro", true, false),
+        ("ro_then_ro", false, false),
+    ];
+    let sync_schedules: &[(&str, &[u64])] = &[
+        ("unsynced", &[]),
+        ("sync_stream_1", &[1]),
+        ("sync_stream_2", &[2]),
+        ("sync_both", &[1, 2]),
+    ];
+
+    for (label, m1, m2) in pairs {
+        for (sched_name, streams_to_sync) in sync_schedules {
+            let mut tracker = FfiProvenanceTracker::new();
+            let tag = tracker.register_tag(BorrowPerm::Reserved);
+            tracker
+                .begin_async_dma(tag, 4096, 64, m1, 1)
+                .expect("first disjoint span");
+            tracker
+                .begin_async_dma(tag, 4160, 64, m2, 2)
+                .expect("second disjoint span");
+
+            for &sid in *streams_to_sync {
+                tracker.sync_stream(sid);
+            }
+
+            let s1_active = !streams_to_sync.contains(&1);
+            let s2_active = !streams_to_sync.contains(&2);
+            let cur_perm = tracker.tag_perm(tag).unwrap().to_code();
+            let expect_shared_ok = (!s1_active
+                || ffi_reborrow_allowed_1318_ir(cur_perm, true, m1, false))
+                && (!s2_active || ffi_reborrow_allowed_1318_ir(cur_perm, true, m2, false));
+
+            let res = tracker.reborrow_host(tag, false);
+            assert_eq!(
+                res.is_ok(),
+                expect_shared_ok,
+                "case ({label}, {sched_name}): got {res:?}, expected ok={expect_shared_ok}"
+            );
+            if !expect_shared_ok {
+                assert_eq!(
+                    tracker.tag_perm(tag),
+                    Some(BorrowPerm::Disabled),
+                    "rejected in-flight reborrow must disable tag ({label}, {sched_name})"
+                );
+            }
+        }
+    }
+}
