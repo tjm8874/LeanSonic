@@ -286,9 +286,214 @@ theorem nc_dsa_mqa_unroll4_mlp_witness_1331 :
     topkSplit8Chunk / tokensPerWave = 8 := by
   decide
 
+-- ============================================================================
+-- 5. Issue #1346 + #1339: Deterministic Prefix-Sum Pass 2 & Batched Verify MQA
+-- ============================================================================
+
+def ncPass2DetTileKeys1346 : Nat := 1024
+def ncPass2DetWarps1346 : Nat := 8
+def ncPass2DetSmemSlotU321346 : Nat := 16
+def ncPass2DetSmemDbU321346 : Nat := 32
+
+def ncVerifyMqaBatchSplits1339 : Nat := 8
+def ncVerifyMqaBatchQStrideF321339 : Nat := 4608
+def ncVerifyMqaBatchOutStrideBf161339 : Nat := 4096
+def ncVerifyMqaBatchSplitORowBytes1339 : Nat := 131072
+def ncVerifyMqaBatchSplitMlRowBytes1339 : Nat := 1024
+def ncVerifyMqaBatchScratchRowBytes1339 : Nat := 132096
+def ncVerifyMqaBatchAlignBytes1339 : Nat := 256
+def ncVerifyMqaBatchTopkRowBytes1339 : Nat := 8192
+
+/-- Issue `#1346`: Deterministic 1024-key tiled Pass-2 compaction geometry, double-buffer SMEM
+    disjointness inside dead `s_blk_sum[256]` (`32 <= 256`, `0 B` extra SMEM / `0 B` extra VRAM),
+    and strictly ascending key-index order across `(tile, tid, j)`. -/
+theorem nc_pass2_det_tile_cover_and_order_1346
+    (seqLen tile1 tile2 tid1 tid2 j1 j2 : Nat)
+    (hTid1 : tid1 < 256) (hTid2 : tid2 < 256)
+    (hJ1 : j1 < 4) (hJ2 : j2 < 4) :
+    let nTiles := (seqLen + 1023) / ncPass2DetTileKeys1346
+    let k1 := tile1 * ncPass2DetTileKeys1346 + tid1 * 4 + j1
+    let k2 := tile2 * ncPass2DetTileKeys1346 + tid2 * 4 + j2
+    ncPass2DetSmemDbU321346 ≤ 256 ∧
+    2 * ncPass2DetSmemSlotU321346 = ncPass2DetSmemDbU321346 ∧
+    seqLen ≤ nTiles * ncPass2DetTileKeys1346 ∧
+    (tile1 < tile2 → k1 < k2) ∧
+    (tile1 = tile2 → tid1 < tid2 → k1 < k2) ∧
+    (tile1 = tile2 → tid1 = tid2 → j1 < j2 → k1 < k2) := by
+  dsimp only
+  unfold ncPass2DetTileKeys1346 ncPass2DetSmemSlotU321346 ncPass2DetSmemDbU321346
+  refine ⟨by omega, by omega, by omega, ?_, ?_, ?_⟩
+  · intro hlt; omega
+  · intro heq hlt; subst heq; omega
+  · intro h1 h2 hlt; subst h1; subst h2; omega
+
+/-- Issue `#1346`: Strict-bin keys (`[0, nStrict)`) and tie-bin keys (`[nStrict, 2048)`) occupy
+    strictly disjoint output ranges with `nStrict + tieBudget = 2048`, ensuring deterministic
+    lowest-`t` tie selection and exact 2048-element output without `atomicAdd`. -/
+theorem nc_pass2_det_strict_and_tie_disjoint_1346
+    (nStrict tieBudget sPos tPos : Nat)
+    (hSum : nStrict + tieBudget = 2048)
+    (hS : sPos < nStrict) (hT : tPos < tieBudget) :
+    sPos < nStrict + tPos ∧ nStrict + tPos < 2048 := by
+  omega
+
+def ncDsaVerifyMqaBatchEligible1339Spec
+    (enable useSharedIdx useU4 waveMidAligned idxTopkAligned : Bool)
+    (nSplits b waveMidBytes idxTopkBytes : Nat) : Bool :=
+  enable &&
+    useSharedIdx &&
+    useU4 &&
+    decide (nSplits = ncVerifyMqaBatchSplits1339) &&
+    decide (2 ≤ b) &&
+    decide (b ≤ ncVerifyIdxShareMaxB1292) &&
+    waveMidAligned &&
+    idxTopkAligned &&
+    decide (b * ncVerifyMqaBatchScratchRowBytes1339 ≤ waveMidBytes) &&
+    decide (b * ncVerifyMqaBatchTopkRowBytes1339 ≤ idxTopkBytes)
+
+def irNcDsaVerifyMqaBatchEligible1339Expr : BoolExpr :=
+  .and (.var "enable")
+    (.and (.var "use_shared_idx")
+      (.and (.var "use_u4")
+        (.and (.eq (.var "n_splits") (.lit ncVerifyMqaBatchSplits1339))
+          (.and (.le (.lit 2) (.var "b"))
+            (.and (.le (.var "b") (.lit ncVerifyIdxShareMaxB1292))
+              (.and (.var "wave_mid_aligned_256")
+                (.and (.var "idx_topk_aligned_256")
+                  (.and (.le (.satMul (.var "b") (.lit ncVerifyMqaBatchScratchRowBytes1339)) (.var "wave_mid_bytes"))
+                    (.le (.satMul (.var "b") (.lit ncVerifyMqaBatchTopkRowBytes1339)) (.var "idx_topk_bytes"))))))))))
+
+def irNcDsaVerifyMqaBatchEligible1339Fn : FnDecl :=
+  { name := "nc_dsa_verify_mqa_batch_eligible_1339_ir"
+    doc := "SSOT #1346/#1339: guards batched B-row Split-KV INT8 MQA u4 + merge in NemoChonk MTP verify (0 B extra VRAM)."
+    params :=
+      [ ("enable", .bool)
+      , ("use_shared_idx", .bool)
+      , ("use_u4", .bool)
+      , ("n_splits", .u64)
+      , ("b", .u64)
+      , ("wave_mid_bytes", .u64)
+      , ("wave_mid_aligned_256", .bool)
+      , ("idx_topk_bytes", .u64)
+      , ("idx_topk_aligned_256", .bool) ]
+    body := .retBool irNcDsaVerifyMqaBatchEligible1339Expr }
+
+def irNcDsaVerifyMqaBatchSplitMlOffset1339Expr : U64Expr :=
+  .satMul (.var "b") (.lit ncVerifyMqaBatchSplitORowBytes1339)
+
+def irNcDsaVerifyMqaBatchSplitMlOffset1339Fn : FnDecl :=
+  { name := "nc_dsa_verify_mqa_batch_split_ml_offset_1339_ir"
+    doc := "SSOT #1346/#1339: byte offset of batched split_ml immediately after B rows of split_o inside idle wave_mid_bf16."
+    params := [ ("b", .u64) ]
+    body := .retU64 irNcDsaVerifyMqaBatchSplitMlOffset1339Expr }
+
+def irNcDsaVerifyMqaBatchTopkRowOffset1339Expr : U64Expr :=
+  .satMul (.var "row") (.lit ncVerifyMqaBatchTopkRowBytes1339)
+
+def irNcDsaVerifyMqaBatchTopkRowOffset1339Fn : FnDecl :=
+  { name := "nc_dsa_verify_mqa_batch_topk_row_offset_1339_ir"
+    doc := "SSOT #1346/#1339: byte offset of verify row t's Top-2048 IDs inside idle idx_topk_sub."
+    params := [ ("row", .u64) ]
+    body := .retU64 irNcDsaVerifyMqaBatchTopkRowOffset1339Expr }
+
+theorem nc_verify_mqa_batch_scratch_disjoint_and_aligned_1339
+    (b t1 t2 : Nat)
+    (hBMin : 2 ≤ b) (hBMax : b ≤ ncVerifyIdxShareMaxB1292)
+    (h12 : t1 < t2) (h2 : t2 < b) :
+    let splitORow := ncVerifyMqaBatchSplitORowBytes1339
+    let splitMlRow := ncVerifyMqaBatchSplitMlRowBytes1339
+    let topkRow := ncVerifyMqaBatchTopkRowBytes1339
+    let splitMlBase := b * splitORow
+    t1 * splitORow + splitORow ≤ t2 * splitORow ∧
+    t2 * splitORow + splitORow ≤ splitMlBase ∧
+    splitMlBase + t1 * splitMlRow + splitMlRow ≤ splitMlBase + t2 * splitMlRow ∧
+    splitMlBase + b * splitMlRow = b * ncVerifyMqaBatchScratchRowBytes1339 ∧
+    b * ncVerifyMqaBatchScratchRowBytes1339 ≤ 528384 ∧
+    (t1 * splitORow) % ncVerifyMqaBatchAlignBytes1339 = 0 ∧
+    (splitMlBase + t1 * splitMlRow) % ncVerifyMqaBatchAlignBytes1339 = 0 ∧
+    t1 * topkRow + topkRow ≤ t2 * topkRow ∧
+    b * topkRow ≤ 32768 := by
+  dsimp only
+  unfold ncVerifyIdxShareMaxB1292 at hBMax
+  unfold ncVerifyMqaBatchSplitORowBytes1339 ncVerifyMqaBatchSplitMlRowBytes1339
+    ncVerifyMqaBatchScratchRowBytes1339 ncVerifyMqaBatchAlignBytes1339 ncVerifyMqaBatchTopkRowBytes1339
+  omega
+
+theorem nc_verify_mqa_batch_trace_and_launch_reduction_1339 (idx t_end : Nat) :
+    mqaWarpTrace4 idx t_end = mqaWarpTrace1 idx t_end ∧
+    (8 * 2 * 2 = 32 ∧ 8 * 2 = 16) ∧
+    (8 * 2 * 3 = 48 ∧ 8 * 2 = 16) ∧
+    (8 * 2 * 4 = 64 ∧ 8 * 2 = 16) ∧
+    (4 * (16 * 8) = 512 ∧ 4 * 16 = 64) := by
+  refine ⟨nc_dsa_mqa_unroll4_exact_trace_eq_1331 idx t_end, ?_⟩
+  decide
+
+theorem ir_nc_verify_mqa_batch_1339_exact
+    (enable useSharedIdx useU4 waveMidAligned idxTopkAligned : Bool)
+    (nSplits b waveMidBytes idxTopkBytes row : Nat)
+    (hb : b ≤ ncVerifyIdxShareMaxB1292)
+    (hrow : row ≤ ncVerifyIdxShareMaxB1292) :
+    let env : Env :=
+      { u64Val := fun s =>
+          match s with
+          | "n_splits" => nSplits
+          | "b" => b
+          | "wave_mid_bytes" => waveMidBytes
+          | "idx_topk_bytes" => idxTopkBytes
+          | "row" => row
+          | _ => 0
+        boolVal := fun s =>
+          match s with
+          | "enable" => enable
+          | "use_shared_idx" => useSharedIdx
+          | "use_u4" => useU4
+          | "wave_mid_aligned_256" => waveMidAligned
+          | "idx_topk_aligned_256" => idxTopkAligned
+          | _ => false }
+    evalBool env irNcDsaVerifyMqaBatchEligible1339Expr =
+      ncDsaVerifyMqaBatchEligible1339Spec enable useSharedIdx useU4 waveMidAligned idxTopkAligned
+        nSplits b waveMidBytes idxTopkBytes ∧
+    evalU64 env irNcDsaVerifyMqaBatchSplitMlOffset1339Expr =
+      b * ncVerifyMqaBatchSplitORowBytes1339 ∧
+    evalU64 env irNcDsaVerifyMqaBatchTopkRowOffset1339Expr =
+      row * ncVerifyMqaBatchTopkRowBytes1339 := by
+  have hL2 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 2 = 2 := by decide
+  have hL4 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat ncVerifyIdxShareMaxB1292 = ncVerifyIdxShareMaxB1292 := by decide
+  have hL8 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat ncVerifyMqaBatchSplits1339 = ncVerifyMqaBatchSplits1339 := by decide
+  have hLScr : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat ncVerifyMqaBatchScratchRowBytes1339 = ncVerifyMqaBatchScratchRowBytes1339 := by decide
+  have hLSo : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat ncVerifyMqaBatchSplitORowBytes1339 = ncVerifyMqaBatchSplitORowBytes1339 := by decide
+  have hLTk : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat ncVerifyMqaBatchTopkRowBytes1339 = ncVerifyMqaBatchTopkRowBytes1339 := by decide
+  have hBoundScr : b * ncVerifyMqaBatchScratchRowBytes1339 ≤ LeanSonic.Core.HardwareAxioms.u64MaxNat := by
+    unfold ncVerifyIdxShareMaxB1292 at hb
+    unfold ncVerifyMqaBatchScratchRowBytes1339 LeanSonic.Core.HardwareAxioms.u64MaxNat
+    omega
+  have hBoundSo : b * ncVerifyMqaBatchSplitORowBytes1339 ≤ LeanSonic.Core.HardwareAxioms.u64MaxNat := by
+    unfold ncVerifyIdxShareMaxB1292 at hb
+    unfold ncVerifyMqaBatchSplitORowBytes1339 LeanSonic.Core.HardwareAxioms.u64MaxNat
+    omega
+  have hBoundTkB : b * ncVerifyMqaBatchTopkRowBytes1339 ≤ LeanSonic.Core.HardwareAxioms.u64MaxNat := by
+    unfold ncVerifyIdxShareMaxB1292 at hb
+    unfold ncVerifyMqaBatchTopkRowBytes1339 LeanSonic.Core.HardwareAxioms.u64MaxNat
+    omega
+  have hBoundTkR : row * ncVerifyMqaBatchTopkRowBytes1339 ≤ LeanSonic.Core.HardwareAxioms.u64MaxNat := by
+    unfold ncVerifyIdxShareMaxB1292 at hrow
+    unfold ncVerifyMqaBatchTopkRowBytes1339 LeanSonic.Core.HardwareAxioms.u64MaxNat
+    omega
+  refine ⟨?_, ?_, ?_⟩
+  · unfold irNcDsaVerifyMqaBatchEligible1339Expr ncDsaVerifyMqaBatchEligible1339Spec
+    simp only [evalBool, evalU64, LeanSonic.Core.HardwareAxioms.satMul64, hL2, hL4, hL8, hLScr, hLTk,
+      Nat.min_eq_right hBoundScr, Nat.min_eq_right hBoundTkB, Bool.and_assoc]
+  · unfold irNcDsaVerifyMqaBatchSplitMlOffset1339Expr
+    simp only [evalU64, LeanSonic.Core.HardwareAxioms.satMul64, hLSo, Nat.min_eq_right hBoundSo]
+  · unfold irNcDsaVerifyMqaBatchTopkRowOffset1339Expr
+    simp only [evalU64, LeanSonic.Core.HardwareAxioms.satMul64, hLTk, Nat.min_eq_right hBoundTkR]
+
 def nemoChonkVerifyIdxShare1292Fns : List FnDecl :=
   [ irNcDsaVerifyIdxShareEligible1292Fn
   , irNcDsaVerifyIdxShareGridX1292Fn
-  , irNcDsaMqaUsePrefetchU41331Fn ]
+  , irNcDsaMqaUsePrefetchU41331Fn
+  , irNcDsaVerifyMqaBatchEligible1339Fn
+  , irNcDsaVerifyMqaBatchSplitMlOffset1339Fn
+  , irNcDsaVerifyMqaBatchTopkRowOffset1339Fn ]
 
 end LeanSonic.Proofs.NemoChonkVerifyIdxShare1292

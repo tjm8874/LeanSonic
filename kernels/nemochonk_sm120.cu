@@ -3904,42 +3904,97 @@ extern "C" __global__ void nc_dsa_topk2048_select_batch(
 
     const uint32_t tb = s_thresh_bin;
     const float* score_row = scores + static_cast<size_t>(b) * score_stride;
-    __shared__ uint32_t s_write_strict;
-    __shared__ uint32_t s_write_tie;
-    if (tid == 0) {
-        s_write_strict = 0;
-        s_write_tie = static_cast<uint32_t>(kNcDsaTopK) - s_tie_budget;
-    }
-    __syncthreads();
-
-    const int n4 = seq_len >> 2;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const bool aligned16 = (reinterpret_cast<unsigned long long>(score_row) & 15ULL) == 0ULL;
     const float4* s4 = reinterpret_cast<const float4*>(score_row);
-    for (int i = tid; i < n4; i += 256) {
-        const float4 v = s4[i];
-        const int t0 = i << 2;
-        const float vals[4] = {v.x, v.y, v.z, v.w};
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const uint32_t bin = nc_float_to_sortable_u32(vals[j]) >> 21;
-            if (bin > tb) {
-                const uint32_t pos = atomicAdd(&s_write_strict, 1u);
-                if (pos < static_cast<uint32_t>(kNcDsaTopK)) out_row[pos] = t0 + j;
-            } else if (bin == tb) {
-                const uint32_t pos = atomicAdd(&s_write_tie, 1u);
-                if (pos < static_cast<uint32_t>(kNcDsaTopK)) out_row[pos] = t0 + j;
+    // Issue #1346: Deterministic 1024-key tiled warp/block prefix-sum compaction (zero atomicAdd,
+    // 0 B extra SMEM via double-buffered slots in dead `s_blk_sum[0..31]`, strictly ascending `t`!).
+    uint32_t base_strict = 0u;
+    uint32_t base_tie = static_cast<uint32_t>(kNcDsaTopK) - s_tie_budget;
+    const int n_tiles = (seq_len + 1023) >> 10;
+    for (int tile = 0; tile < n_tiles; ++tile) {
+        const int t0 = (tile << 10) + (tid << 2);
+        uint32_t smask = 0u;
+        uint32_t tmask = 0u;
+        if (aligned16 && t0 + 4 <= seq_len) {
+            const float4 v = s4[t0 >> 2];
+            const float vals[4] = {v.x, v.y, v.z, v.w};
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t bin = nc_float_to_sortable_u32(vals[j]) >> 21;
+                if (bin > tb) {
+                    smask |= (1u << j);
+                } else if (bin == tb) {
+                    tmask |= (1u << j);
+                }
+            }
+        } else if (t0 < seq_len) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (t0 + j < seq_len) {
+                    const uint32_t bin = nc_float_to_sortable_u32(score_row[t0 + j]) >> 21;
+                    if (bin > tb) {
+                        smask |= (1u << j);
+                    } else if (bin == tb) {
+                        tmask |= (1u << j);
+                    }
+                }
             }
         }
-    }
-    const int tail_t = (n4 << 2) + tid;
-    if (tail_t < seq_len) {
-        const uint32_t bin = nc_float_to_sortable_u32(score_row[tail_t]) >> 21;
-        if (bin > tb) {
-            const uint32_t pos = atomicAdd(&s_write_strict, 1u);
-            if (pos < static_cast<uint32_t>(kNcDsaTopK)) out_row[pos] = tail_t;
-        } else if (bin == tb) {
-            const uint32_t pos = atomicAdd(&s_write_tie, 1u);
-            if (pos < static_cast<uint32_t>(kNcDsaTopK)) out_row[pos] = tail_t;
+        const uint32_t sc = static_cast<uint32_t>(__popc(smask));
+        const uint32_t tc = static_cast<uint32_t>(__popc(tmask));
+        uint32_t sw = sc;
+        uint32_t tw = tc;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const uint32_t us = __shfl_up_sync(0xFFFFFFFFu, sw, off);
+            const uint32_t ut = __shfl_up_sync(0xFFFFFFFFu, tw, off);
+            if (lane >= off) {
+                sw += us;
+                tw += ut;
+            }
         }
+        const uint32_t s_excl_warp = sw - sc;
+        const uint32_t t_excl_warp = tw - tc;
+        const int db_off = (tile & 1) << 4;
+        if (lane == 31) {
+            s_blk_sum[db_off + warp] = sw;
+            s_blk_sum[db_off + 8 + warp] = tw;
+        }
+        __syncthreads();
+
+        uint32_t s_warp_base = base_strict;
+        uint32_t t_warp_base = base_tie;
+        uint32_t s_tile_tot = 0u;
+        uint32_t t_tile_tot = 0u;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            const uint32_t ws = s_blk_sum[db_off + w];
+            const uint32_t wt = s_blk_sum[db_off + 8 + w];
+            if (w < warp) {
+                s_warp_base += ws;
+                t_warp_base += wt;
+            }
+            s_tile_tot += ws;
+            t_tile_tot += wt;
+        }
+        if ((smask | tmask) != 0u) {
+            uint32_t sp = s_warp_base + s_excl_warp;
+            uint32_t tp = t_warp_base + t_excl_warp;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (smask & (1u << j)) {
+                    if (sp < static_cast<uint32_t>(kNcDsaTopK)) out_row[sp] = t0 + j;
+                    ++sp;
+                } else if (tmask & (1u << j)) {
+                    if (tp < static_cast<uint32_t>(kNcDsaTopK)) out_row[tp] = t0 + j;
+                    ++tp;
+                }
+            }
+        }
+        base_strict += s_tile_tot;
+        base_tie += t_tile_tot;
     }
 }
 
@@ -4191,6 +4246,152 @@ extern "C" __global__ void nc_dsa_mqa_decode_split_int8_u4(
             split_ml[(sp * kNcDsaHeads + h) * 2 + 1] = l_tot;
         }
     }
+}
+
+// Issue #1346 / #1339: Batched B-row Split-KV INT8 MQA Decode (`u4` 4-step KV prefetch) for MTP verify.
+// Grid: `(16, n_splits, B)`, Block: `256`. Preserves exact per-row `u4` reduction order (`0-ULP`
+// bit-exact with single-row `nc_dsa_mqa_decode_split_int8_u4`) while cutting 8-layer split launches
+// from `32 -> 8` at `B = 4` and reusing idle `wave_mid_bf16` + `idx_topk_sub` (`0 B` extra VRAM).
+extern "C" __global__ void nc_dsa_mqa_decode_split_int8_u4_batch(
+    const float* __restrict__ qkv_raw,    // [B, 4608] F32
+    const int8_t* __restrict__ k_cache,   // [max_ctx, 256] I8
+    const float* __restrict__ k_scale,    // [max_ctx] F32
+    const int8_t* __restrict__ v_cache,   // [max_ctx, 256] I8
+    const float* __restrict__ v_scale,    // [max_ctx] F32
+    const int* __restrict__ topk_idx,     // [B, 2048] I32 (non-null)
+    float* __restrict__ split_o,          // [B, n_splits, 16, 256] F32
+    float* __restrict__ split_ml,         // [B, n_splits, 16, 2] F32
+    int n_attend,
+    int n_splits,
+    int B
+) {
+    const int h = blockIdx.x;
+    const int sp = blockIdx.y;
+    const int t = blockIdx.z;
+    if (h >= kNcDsaHeads || sp >= n_splits || t >= B) return;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+
+    const float* qh = qkv_raw + static_cast<size_t>(t) * 4608 + h * 256 + lane * 8;
+    const int* row_topk = topk_idx + static_cast<size_t>(t) * kNcDsaTopK;
+    float qv[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) qv[j] = qh[j] * kNcDsaAttnScale;
+
+    const int chunk = (n_attend + n_splits - 1) / n_splits;
+    const int t_start = sp * chunk;
+    const int t_end = (t_start + chunk < n_attend) ? (t_start + chunk) : n_attend;
+
+    float m_w = -1.0e30f;
+    float l_w = 0.0f;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    int idx = t_start + warp;
+    for (; idx + 24 < t_end; idx += 32) {
+        const int pos0 = row_topk[idx];
+        const int pos1 = row_topk[idx + 8];
+        const int pos2 = row_topk[idx + 16];
+        const int pos3 = row_topk[idx + 24];
+
+        const uint2 kv0 = reinterpret_cast<const uint2*>(k_cache + static_cast<size_t>(pos0) * 256)[lane];
+        const uint2 vv0 = reinterpret_cast<const uint2*>(v_cache + static_cast<size_t>(pos0) * 256)[lane];
+        const float ks0 = k_scale[pos0];
+        const float vs0 = v_scale[pos0];
+
+        const uint2 kv1 = reinterpret_cast<const uint2*>(k_cache + static_cast<size_t>(pos1) * 256)[lane];
+        const uint2 vv1 = reinterpret_cast<const uint2*>(v_cache + static_cast<size_t>(pos1) * 256)[lane];
+        const float ks1 = k_scale[pos1];
+        const float vs1 = v_scale[pos1];
+
+        const uint2 kv2 = reinterpret_cast<const uint2*>(k_cache + static_cast<size_t>(pos2) * 256)[lane];
+        const uint2 vv2 = reinterpret_cast<const uint2*>(v_cache + static_cast<size_t>(pos2) * 256)[lane];
+        const float ks2 = k_scale[pos2];
+        const float vs2 = v_scale[pos2];
+
+        const uint2 kv3 = reinterpret_cast<const uint2*>(k_cache + static_cast<size_t>(pos3) * 256)[lane];
+        const uint2 vv3 = reinterpret_cast<const uint2*>(v_cache + static_cast<size_t>(pos3) * 256)[lane];
+        const float ks3 = k_scale[pos3];
+        const float vs3 = v_scale[pos3];
+
+        nc_dsa_mqa_int8_accum_step(qv, kv0, vv0, ks0, vs0, m_w, l_w, acc);
+        nc_dsa_mqa_int8_accum_step(qv, kv1, vv1, ks1, vs1, m_w, l_w, acc);
+        nc_dsa_mqa_int8_accum_step(qv, kv2, vv2, ks2, vs2, m_w, l_w, acc);
+        nc_dsa_mqa_int8_accum_step(qv, kv3, vv3, ks3, vs3, m_w, l_w, acc);
+    }
+    for (; idx < t_end; idx += 8) {
+        const int pos = row_topk[idx];
+        const uint2 kv = reinterpret_cast<const uint2*>(k_cache + static_cast<size_t>(pos) * 256)[lane];
+        const uint2 vv = reinterpret_cast<const uint2*>(v_cache + static_cast<size_t>(pos) * 256)[lane];
+        const float ks = k_scale[pos];
+        const float vs = v_scale[pos];
+        nc_dsa_mqa_int8_accum_step(qv, kv, vv, ks, vs, m_w, l_w, acc);
+    }
+
+    __shared__ float sm_m[8], sm_l[8], sm_o[8][256];
+    if (lane == 0) {
+        sm_m[warp] = m_w;
+        sm_l[warp] = l_w;
+    }
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) sm_o[warp][lane * 8 + j] = acc[j];
+    __syncthreads();
+
+    const int d = threadIdx.x;
+    float m_tot = -1.0e30f;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) if (sm_l[w] > 0.0f) m_tot = fmaxf(m_tot, sm_m[w]);
+    float l_tot = 0.0f, o_tot = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        if (sm_l[w] > 0.0f) {
+            const float sc = nc_fast_exp(sm_m[w] - m_tot);
+            l_tot += sm_l[w] * sc;
+            o_tot += sm_o[w][d] * sc;
+        }
+    }
+    const size_t sp_head = (static_cast<size_t>(t) * static_cast<size_t>(n_splits) + static_cast<size_t>(sp))
+        * static_cast<size_t>(kNcDsaHeads) + static_cast<size_t>(h);
+    split_o[sp_head * 256 + d] = o_tot;
+    if (d == 0) {
+        split_ml[sp_head * 2 + 0] = m_tot;
+        split_ml[sp_head * 2 + 1] = l_tot;
+    }
+}
+
+// Issue #1346 / #1339: Batched B-row Split-KV merge (`grid = (16, 1, B)`, `block = 256`).
+extern "C" __global__ void nc_dsa_mqa_split_merge_batch(
+    const float* __restrict__ split_o,    // [B, n_splits, 16, 256] F32
+    const float* __restrict__ split_ml,   // [B, n_splits, 16, 2] F32
+    uint16_t* __restrict__ out_bf16,      // [B, 4096] BF16
+    int n_splits,
+    int B
+) {
+    const int h = blockIdx.x;
+    const int t = blockIdx.z;
+    const int d = threadIdx.x;
+    if (h >= kNcDsaHeads || t >= B) return;
+    const size_t row_base = static_cast<size_t>(t) * static_cast<size_t>(n_splits);
+    float m_tot = -1.0e30f;
+    for (int sp = 0; sp < n_splits; ++sp) {
+        const size_t sp_head = (row_base + static_cast<size_t>(sp)) * static_cast<size_t>(kNcDsaHeads) + static_cast<size_t>(h);
+        const float l = split_ml[sp_head * 2 + 1];
+        if (l > 0.0f) {
+            m_tot = fmaxf(m_tot, split_ml[sp_head * 2 + 0]);
+        }
+    }
+    float l_tot = 0.0f;
+    float o_tot = 0.0f;
+    for (int sp = 0; sp < n_splits; ++sp) {
+        const size_t sp_head = (row_base + static_cast<size_t>(sp)) * static_cast<size_t>(kNcDsaHeads) + static_cast<size_t>(h);
+        const float l = split_ml[sp_head * 2 + 1];
+        if (l > 0.0f) {
+            const float sc = nc_fast_exp(split_ml[sp_head * 2 + 0] - m_tot);
+            l_tot += l * sc;
+            o_tot += split_o[sp_head * 256 + d] * sc;
+        }
+    }
+    out_bf16[static_cast<size_t>(t) * 4096 + h * 256 + d] =
+        nc_f32_to_bf16_rn((l_tot > 0.0f) ? (o_tot / l_tot) : 0.0f);
 }
 
 // 16-Head-Fused Tensor Core (`mma.m16n8k16`) INT8 Sparse/Dense MQA Prefill!

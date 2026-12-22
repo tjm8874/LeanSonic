@@ -40,8 +40,9 @@ use crate::cuda_ffi::{
 use crate::generated_low_ir::{
     nc_16gb_tier_active_1303_ir, nc_dsa_mqa_use_prefetch_u4_1331_ir,
     nc_dsa_verify_idx_share_eligible_1292_ir, nc_dsa_verify_idx_share_grid_x_1292_ir,
-    nc_dual_split_promoted_byte_offset_1319_ir, nc_dual_split_should_split_1319_ir,
-    nc_mtp_can_speculate_1285_ir, nc_mxfp4_exp_to_e4m3_1270_ir,
+    nc_dsa_verify_mqa_batch_eligible_1339_ir, nc_dsa_verify_mqa_batch_split_ml_offset_1339_ir,
+    nc_dsa_verify_mqa_batch_topk_row_offset_1339_ir, nc_dual_split_promoted_byte_offset_1319_ir,
+    nc_dual_split_should_split_1319_ir, nc_mtp_can_speculate_1285_ir, nc_mxfp4_exp_to_e4m3_1270_ir,
     nc_offload_headroom_for_vram_1303_ir, pattern_extrap_enabled_1297_ir,
     pattern_verify_window_len_1297_ir,
 };
@@ -55,7 +56,8 @@ use crate::generated_spec::{
     NC_GDP_V_TOTAL_SSOT, NC_MOE_LAYERS_SSOT, NC_MTP_ADAPTIVE_TAU_16GB_MILLI_1313_SSOT,
     NC_NUM_EXPERTS_SSOT, NC_NUM_RESIDUALS_SSOT, NC_PATTERN_VERIFY_MAX_B_OFFLOAD_SSOT,
     NC_PATTERN_VERIFY_MAX_B_RESIDENT_SSOT, NC_PREFILL_CHUNK_SSOT, NC_TOP_K_SSOT,
-    NC_VERIFY_IDX_HIST_BINS_1292_SSOT, NC_VOCAB_SSOT, NC_WIDE_MAX_FORGET_SSOT,
+    NC_VERIFY_IDX_HIST_BINS_1292_SSOT, NC_VERIFY_MQA_BATCH_ALIGN_BYTES_1339_SSOT, NC_VOCAB_SSOT,
+    NC_WIDE_MAX_FORGET_SSOT,
 };
 use crate::muse_glimmer_gpu::cublaslt_nvfp4::CublasLtNvfp4;
 use crate::pattern_extrap::{extrapolate_pattern_tokens, pattern_extrap_env_enabled};
@@ -297,6 +299,8 @@ struct NcKernelFns {
     dsa_topk2048_select_batch: CUfunction,
     dsa_mqa_decode_split_int8: CUfunction,
     dsa_mqa_decode_split_int8_u4: CUfunction,
+    dsa_mqa_decode_split_int8_u4_batch: CUfunction,
+    dsa_mqa_split_merge_batch: CUfunction,
     dsa_mqa_prefill_fused16_int8: CUfunction,
     quant_act_nvfp4_1term: CUfunction,
     nvfp4_tc_gemm_128x64: CUfunction,
@@ -403,6 +407,8 @@ impl NcKernelFns {
             dsa_topk2048_select_batch: get_fn("nc_dsa_topk2048_select_batch")?,
             dsa_mqa_decode_split_int8: get_fn("nc_dsa_mqa_decode_split_int8")?,
             dsa_mqa_decode_split_int8_u4: get_fn("nc_dsa_mqa_decode_split_int8_u4")?,
+            dsa_mqa_decode_split_int8_u4_batch: get_fn("nc_dsa_mqa_decode_split_int8_u4_batch")?,
+            dsa_mqa_split_merge_batch: get_fn("nc_dsa_mqa_split_merge_batch")?,
             dsa_mqa_prefill_fused16_int8: get_fn("nc_dsa_mqa_prefill_fused16_int8")?,
             quant_act_nvfp4_1term: get_fn("nc_quant_act_nvfp4_1term")?,
             nvfp4_tc_gemm_128x64: get_fn("nc_nvfp4_tc_gemm_128x64")?,
@@ -836,6 +842,8 @@ pub struct NemoChonkGpuEngine {
     pattern_max_b_override: Option<usize>,
     mtp_depth: usize,
     mtp_adaptive_tau: f32,
+    // Issue #1346 / #1339: batched B-row Split-KV INT8 MQA u4 + merge in long-context MTP verify (0 B extra VRAM).
+    verify_mqa_batch: bool,
     prompt_history: Vec<u32>,
     ssm_parity: usize,
     verify_graphs: [[[Option<CapturedGraphExec>; 2]; 2]; 3],
@@ -1673,6 +1681,10 @@ impl NemoChonkGpuEngine {
                     .and_then(|s| s.parse::<f32>().ok())
                     .unwrap_or(default_tau)
             },
+            verify_mqa_batch: !matches!(
+                std::env::var("LEANSONIC_NC_VERIFY_MQA_BATCH").as_deref(),
+                Ok("0") | Ok("false")
+            ),
             prompt_history: Vec::new(),
             ssm_parity: 0,
             verify_graphs: Default::default(),
@@ -1714,6 +1726,11 @@ impl NemoChonkGpuEngine {
             self.decode_graph = None;
             self.verify_graphs = Default::default();
         }
+    }
+
+    /// Toggles `#1346` / `#1339` batched B-row Split-KV INT8 MQA u4 + merge in long-context MTP verify.
+    pub fn set_verify_mqa_batch(&mut self, enable: bool) {
+        self.verify_mqa_batch = enable;
     }
 
     /// Maximum speculative verify window `B` permitted for `#1297` pattern extrapolation.
@@ -2622,19 +2639,19 @@ impl NemoChonkGpuEngine {
         )
     }
 
-    /// Issue `#1292`: Per-row Pass 2 Top-2048 selection consuming row `row_idx` of `sc.idx_scores_sub`
-    /// and `sc.idx_hist_sub` into `self.idx_topk_dev` with `B = 1`, `pos0 = pos_row`.
-    pub(crate) unsafe fn launch_dsa_indexer_pass2_row_raw(
+    /// Issue `#1292` / `#1346`: Per-row Pass 2 deterministic Top-2048 selection into `dst_topk`.
+    pub(crate) unsafe fn launch_dsa_indexer_pass2_row_to_raw(
         &self,
         sc: &NcMacroPrefillScratch,
         pos_row: usize,
         row_idx: usize,
+        dst_topk: CUdeviceptr,
         stream: CUstream,
     ) -> Result<(CUdeviceptr, i32), String> {
         let mut p_sc = sc.idx_scores_sub.ptr + (row_idx * sc.max_ctx_alloc * 4) as u64;
         let mut p_h =
             sc.idx_hist_sub.ptr + (row_idx * NC_VERIFY_IDX_HIST_BINS_1292_SSOT * 4) as u64;
-        let mut p_tk = self.idx_topk_dev.ptr;
+        let mut p_tk = dst_topk;
         let mut p_p0 = pos_row as i32;
         let mut pb = 1i32;
         let mut pstr = sc.max_ctx_alloc as i32;
@@ -2653,7 +2670,91 @@ impl NemoChonkGpuEngine {
             &mut args,
             stream,
         )?;
-        Ok((self.idx_topk_dev.ptr, NC_DSA_TOPK as i32))
+        Ok((dst_topk, NC_DSA_TOPK as i32))
+    }
+
+    /// Issue `#1292`: Per-row Pass 2 Top-2048 selection into `self.idx_topk_dev`.
+    pub(crate) unsafe fn launch_dsa_indexer_pass2_row_raw(
+        &self,
+        sc: &NcMacroPrefillScratch,
+        pos_row: usize,
+        row_idx: usize,
+        stream: CUstream,
+    ) -> Result<(CUdeviceptr, i32), String> {
+        self.launch_dsa_indexer_pass2_row_to_raw(
+            sc,
+            pos_row,
+            row_idx,
+            self.idx_topk_dev.ptr,
+            stream,
+        )
+    }
+
+    /// Issue `#1346` / `#1339`: Batched B-row Split-KV INT8 MQA (`u4`) + merge (`0 B` extra VRAM).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn launch_dsa_mqa_decode_batch_raw(
+        &self,
+        kv: &NcDsaKvLayer,
+        qkv_ptr: CUdeviceptr,
+        topk_sub_ptr: CUdeviceptr,
+        out_ptr: CUdeviceptr,
+        split_o_ptr: CUdeviceptr,
+        split_ml_ptr: CUdeviceptr,
+        n_attend: i32,
+        n_splits: i32,
+        b: usize,
+        stream: CUstream,
+    ) -> Result<(), String> {
+        let mut p_q = qkv_ptr;
+        let mut p_kc = kv.k_cache.ptr;
+        let mut p_ks = kv.k_scale.as_ref().unwrap().ptr;
+        let mut p_vc = kv.v_cache.ptr;
+        let mut p_vs = kv.v_scale.as_ref().unwrap().ptr;
+        let mut p_tk = topk_sub_ptr;
+        let mut p_so = split_o_ptr;
+        let mut p_sml = split_ml_ptr;
+        let mut p_na = n_attend;
+        let mut p_ns = n_splits;
+        let mut p_b = b as i32;
+        let mut args: [*mut c_void; 11] = [
+            (&mut p_q as *mut CUdeviceptr).cast(),
+            (&mut p_kc as *mut CUdeviceptr).cast(),
+            (&mut p_ks as *mut CUdeviceptr).cast(),
+            (&mut p_vc as *mut CUdeviceptr).cast(),
+            (&mut p_vs as *mut CUdeviceptr).cast(),
+            (&mut p_tk as *mut CUdeviceptr).cast(),
+            (&mut p_so as *mut CUdeviceptr).cast(),
+            (&mut p_sml as *mut CUdeviceptr).cast(),
+            (&mut p_na as *mut i32).cast(),
+            (&mut p_ns as *mut i32).cast(),
+            (&mut p_b as *mut i32).cast(),
+        ];
+        self.launch(
+            self.fns.dsa_mqa_decode_split_int8_u4_batch,
+            (NC_DSA_HEADS as u32, n_splits as u32, b as u32),
+            (256, 1, 1),
+            &mut args,
+            stream,
+        )?;
+        let mut p_so2 = split_o_ptr;
+        let mut p_sml2 = split_ml_ptr;
+        let mut p_o2 = out_ptr;
+        let mut p_ns2 = n_splits;
+        let mut p_b2 = b as i32;
+        let mut margs: [*mut c_void; 5] = [
+            (&mut p_so2 as *mut CUdeviceptr).cast(),
+            (&mut p_sml2 as *mut CUdeviceptr).cast(),
+            (&mut p_o2 as *mut CUdeviceptr).cast(),
+            (&mut p_ns2 as *mut i32).cast(),
+            (&mut p_b2 as *mut i32).cast(),
+        ];
+        self.launch(
+            self.fns.dsa_mqa_split_merge_batch,
+            (NC_DSA_HEADS as u32, 1, b as u32),
+            (256, 1, 1),
+            &mut margs,
+            stream,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5377,38 +5478,84 @@ impl NemoChonkGpuEngine {
                                     stream,
                                 )?;
                             }
-                            for t in 0..b {
-                                let seq_t = pos0 + t + 1;
-                                let (tk_ptr, n_att) = if use_shared_idx {
-                                    self.launch_dsa_indexer_pass2_row_raw(
-                                        macro_sc.unwrap(),
+                            let align_mask = (NC_VERIFY_MQA_BATCH_ALIGN_BYTES_1339_SSOT - 1) as u64;
+                            let use_mqa_batch = nc_dsa_verify_mqa_batch_eligible_1339_ir(
+                                self.verify_mqa_batch,
+                                use_shared_idx,
+                                nc_dsa_mqa_use_prefetch_u4_1331_ir(
+                                    self.mqa_prefetch_u4,
+                                    n_splits.max(0) as u64,
+                                ),
+                                n_splits.max(0) as u64,
+                                b as u64,
+                                macro_sc.map_or(0, |sc| sc.wave_mid_bf16.byte_len as u64),
+                                macro_sc.is_some_and(|sc| (sc.wave_mid_bf16.ptr & align_mask) == 0),
+                                macro_sc.map_or(0, |sc| sc.idx_topk_sub.byte_len as u64),
+                                macro_sc.is_some_and(|sc| (sc.idx_topk_sub.ptr & align_mask) == 0),
+                            );
+                            if use_mqa_batch {
+                                let sc = macro_sc.unwrap();
+                                for t in 0..b {
+                                    let dst_topk = sc.idx_topk_sub.ptr
+                                        + nc_dsa_verify_mqa_batch_topk_row_offset_1339_ir(t as u64);
+                                    let _ = self.launch_dsa_indexer_pass2_row_to_raw(
+                                        sc,
                                         pos0 + t,
                                         t,
+                                        dst_topk,
                                         stream,
-                                    )?
-                                } else if !use_dev_pos && seq_t > NC_DSA_TOPK {
-                                    self.launch_dsa_indexer_single_raw(
-                                        kv,
-                                        dsa,
-                                        self.x_buf.ptr + (t * NC_DIM * 2) as u64,
-                                        seq_t,
-                                        stream,
-                                    )?
-                                } else {
-                                    (0u64, if use_dev_pos { t as i32 } else { seq_t as i32 })
-                                };
-                                self.launch_dsa_mqa_decode_raw(
+                                    )?;
+                                }
+                                let split_o_ptr = sc.wave_mid_bf16.ptr;
+                                let split_ml_ptr = sc.wave_mid_bf16.ptr
+                                    + nc_dsa_verify_mqa_batch_split_ml_offset_1339_ir(b as u64);
+                                self.launch_dsa_mqa_decode_batch_raw(
                                     kv,
-                                    self.dsa_qkv_buf.ptr
-                                        + (t * (NC_DSA_HEADS * NC_DSA_HEAD_DIM + 512) * 4) as u64,
-                                    tk_ptr,
-                                    self.dsa_out_bf16.ptr
-                                        + (t * NC_DSA_HEADS * NC_DSA_HEAD_DIM * 2) as u64,
-                                    if tk_ptr == 0 { d_pos_ptr } else { 0 },
-                                    n_att,
+                                    self.dsa_qkv_buf.ptr,
+                                    sc.idx_topk_sub.ptr,
+                                    self.dsa_out_bf16.ptr,
+                                    split_o_ptr,
+                                    split_ml_ptr,
+                                    NC_DSA_TOPK as i32,
                                     n_splits,
+                                    b,
                                     stream,
                                 )?;
+                            } else {
+                                for t in 0..b {
+                                    let seq_t = pos0 + t + 1;
+                                    let (tk_ptr, n_att) = if use_shared_idx {
+                                        self.launch_dsa_indexer_pass2_row_raw(
+                                            macro_sc.unwrap(),
+                                            pos0 + t,
+                                            t,
+                                            stream,
+                                        )?
+                                    } else if !use_dev_pos && seq_t > NC_DSA_TOPK {
+                                        self.launch_dsa_indexer_single_raw(
+                                            kv,
+                                            dsa,
+                                            self.x_buf.ptr + (t * NC_DIM * 2) as u64,
+                                            seq_t,
+                                            stream,
+                                        )?
+                                    } else {
+                                        (0u64, if use_dev_pos { t as i32 } else { seq_t as i32 })
+                                    };
+                                    self.launch_dsa_mqa_decode_raw(
+                                        kv,
+                                        self.dsa_qkv_buf.ptr
+                                            + (t * (NC_DSA_HEADS * NC_DSA_HEAD_DIM + 512) * 4)
+                                                as u64,
+                                        tk_ptr,
+                                        self.dsa_out_bf16.ptr
+                                            + (t * NC_DSA_HEADS * NC_DSA_HEAD_DIM * 2) as u64,
+                                        if tk_ptr == 0 { d_pos_ptr } else { 0 },
+                                        n_att,
+                                        n_splits,
+                                        stream,
+                                    )?;
+                                }
                             }
                         } else if self.dsa_kv[dsa.dsa_idx].is_int8() {
                             let kv = &self.dsa_kv[dsa.dsa_idx];
@@ -8696,6 +8843,468 @@ mod tests {
         unsafe {
             let _ = (eng.ctx.api.cuEventDestroy_v2)(ev0);
             let _ = (eng.ctx.api.cuEventDestroy_v2)(ev1);
+        }
+    }
+
+    #[test]
+    fn red_green_1346_det_pass2_and_verify_mqa_batch_ssot() {
+        use crate::generated_spec::{
+            NC_PASS2_DET_TILE_KEYS_1346_SSOT, NC_VERIFY_MQA_BATCH_OUT_STRIDE_BF16_1339_SSOT,
+            NC_VERIFY_MQA_BATCH_Q_STRIDE_F32_1339_SSOT, NC_VERIFY_MQA_BATCH_SPLITS_1339_SSOT,
+            NC_VERIFY_MQA_BATCH_SPLIT_ML_ROW_BYTES_1339_SSOT,
+            NC_VERIFY_MQA_BATCH_SPLIT_O_ROW_BYTES_1339_SSOT,
+            NC_VERIFY_MQA_BATCH_TOPK_ROW_BYTES_1339_SSOT,
+        };
+        assert_eq!(NC_PASS2_DET_TILE_KEYS_1346_SSOT, 1024);
+        assert_eq!(NC_VERIFY_MQA_BATCH_SPLITS_1339_SSOT, 8);
+        assert_eq!(NC_VERIFY_MQA_BATCH_Q_STRIDE_F32_1339_SSOT, 4608);
+        assert_eq!(NC_VERIFY_MQA_BATCH_OUT_STRIDE_BF16_1339_SSOT, 4096);
+        assert_eq!(NC_VERIFY_MQA_BATCH_SPLIT_O_ROW_BYTES_1339_SSOT, 131_072);
+        assert_eq!(NC_VERIFY_MQA_BATCH_SPLIT_ML_ROW_BYTES_1339_SSOT, 1_024);
+        assert_eq!(NC_VERIFY_MQA_BATCH_TOPK_ROW_BYTES_1339_SSOT, 8_192);
+        assert_eq!(NC_VERIFY_MQA_BATCH_ALIGN_BYTES_1339_SSOT, 256);
+
+        let wave_ok = 32u64 * 1024 * 1024;
+        let topk_ok = 4u64 * 1024 * 1024;
+        for b in 2u64..=4 {
+            assert!(nc_dsa_verify_mqa_batch_eligible_1339_ir(
+                true, true, true, 8, b, wave_ok, true, topk_ok, true
+            ));
+            let ml_off = nc_dsa_verify_mqa_batch_split_ml_offset_1339_ir(b);
+            assert_eq!(ml_off, b * 131_072);
+            assert_eq!(ml_off % 256, 0);
+            assert!(ml_off + b * 1024 <= 528_384);
+        }
+        for r in 0u64..4 {
+            assert_eq!(
+                nc_dsa_verify_mqa_batch_topk_row_offset_1339_ir(r),
+                r * 8_192
+            );
+        }
+        // Fail-closed boundaries
+        assert!(!nc_dsa_verify_mqa_batch_eligible_1339_ir(
+            false, true, true, 8, 4, wave_ok, true, topk_ok, true
+        ));
+        assert!(!nc_dsa_verify_mqa_batch_eligible_1339_ir(
+            true, false, true, 8, 4, wave_ok, true, topk_ok, true
+        ));
+        assert!(!nc_dsa_verify_mqa_batch_eligible_1339_ir(
+            true, true, false, 8, 4, wave_ok, true, topk_ok, true
+        ));
+        assert!(!nc_dsa_verify_mqa_batch_eligible_1339_ir(
+            true, true, true, 1, 4, wave_ok, true, topk_ok, true
+        ));
+        assert!(!nc_dsa_verify_mqa_batch_eligible_1339_ir(
+            true, true, true, 8, 1, wave_ok, true, topk_ok, true
+        ));
+        assert!(!nc_dsa_verify_mqa_batch_eligible_1339_ir(
+            true, true, true, 8, 5, wave_ok, true, topk_ok, true
+        ));
+        assert!(!nc_dsa_verify_mqa_batch_eligible_1339_ir(
+            true, true, true, 8, 4, 528_383, true, topk_ok, true
+        ));
+        assert!(!nc_dsa_verify_mqa_batch_eligible_1339_ir(
+            true, true, true, 8, 4, wave_ok, false, topk_ok, true
+        ));
+        assert!(!nc_dsa_verify_mqa_batch_eligible_1339_ir(
+            true, true, true, 8, 4, wave_ok, true, 32_767, true
+        ));
+        assert!(!nc_dsa_verify_mqa_batch_eligible_1339_ir(
+            true, true, true, 8, 4, wave_ok, true, topk_ok, false
+        ));
+    }
+
+    /// Physical Blackwell (`sm_120a`) verification & ABBA benchmark harness for `#1346` + `#1339`.
+    /// Asserts **0-ULP bit-exactness** on A/A, B/B, AND A/B real-path logits (deterministic Pass 2!)
+    /// and measures `N=6` ABBA on RTX PRO 5000 & PRO 4500.
+    #[test]
+    #[ignore = "requires physical Blackwell GPU and NemoChonk weights"]
+    fn gpu_1346_det_pass2_and_mqa_batch_0ulp_abba() {
+        let model_dir = std::env::var("NC_MODEL_DIR")
+            .unwrap_or_else(|_| "/models/canonical/nemochonk-nano-95b-a7b-preview".to_string());
+        let mode = std::env::var("NC_1346_MODE").unwrap_or_else(|_| "all".to_string());
+        let max_ctx = std::env::var("LEANSONIC_CTX")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(66560);
+        let rounds = std::env::var("NC_1346_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(6);
+
+        let mut eng = NemoChonkGpuEngine::load_from_dir(Path::new(&model_dir), max_ctx)
+            .expect("load NemoChonkGpuEngine");
+        assert!(eng.kv_int8, "Issue #1346 requires LEANSONIC_NC_KV_INT8=1");
+
+        let median_f64 = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|a, b| a.total_cmp(b));
+            v[v.len() / 2]
+        };
+
+        let seed_len = if mode == "sanitize" { 4096 } else { 16400 };
+        let dummy_seed: Vec<u32> = (0usize..seed_len)
+            .map(|i| 100 + ((i.wrapping_mul(131) + 17) % 30_000) as u32)
+            .collect();
+
+        // 1. Real-path A/A, B/B, and A/B strict 0-ULP logits & Pass-2 ID order parity!
+        if mode == "all" || mode == "parity" || mode == "sanitize" {
+            let cands = [1234u32, 5678, 9012, 3456];
+            let p_list: &[usize] = if mode == "sanitize" {
+                &[2047, 2048, 3072]
+            } else {
+                &[2047, 2048, 2303, 2304, 16384]
+            };
+            for &p_len in p_list {
+                let _ = eng
+                    .prefill_macro_chunked(&dummy_seed[..p_len], false)
+                    .unwrap();
+                let run_v = |eng: &mut NemoChonkGpuEngine, batch: bool| -> (Vec<u32>, Vec<u32>) {
+                    eng.pos = p_len;
+                    eng.set_verify_idx_share(true);
+                    eng.set_verify_mqa_batch(batch);
+                    let preds = eng
+                        .verify_tokens_batch(&cands, NcRollbackMode::ReadOnlyReplay)
+                        .unwrap();
+                    let ckpt = eng.verify_ckpt.as_ref().unwrap();
+                    let mut logits_bits = vec![0u32; cands.len() * NC_VOCAB];
+                    ckpt.logits_batch_f32
+                        .copy_to_host_bytes(unsafe {
+                            core::slice::from_raw_parts_mut(
+                                logits_bits.as_mut_ptr().cast::<u8>(),
+                                logits_bits.len() * 4,
+                            )
+                        })
+                        .unwrap();
+                    (preds, logits_bits)
+                };
+                let (pa1, la1) = run_v(&mut eng, false);
+                let (pa2, la2) = run_v(&mut eng, false);
+                let (pb1, lb1) = run_v(&mut eng, true);
+                let (pb2, lb2) = run_v(&mut eng, true);
+                let aa_bits = la1.iter().zip(la2.iter()).filter(|(x, y)| x != y).count();
+                let bb_bits = lb1.iter().zip(lb2.iter()).filter(|(x, y)| x != y).count();
+                let ab_bits = la1.iter().zip(lb1.iter()).filter(|(x, y)| x != y).count();
+                println!(
+                    "[1346-REAL-0ULP] P={p_len} B=4 preds(AA={},BB={},AB={}) bit_diffs(A/A={aa_bits}, B/B={bb_bits}, A/B={ab_bits}) / {}",
+                    pa1 == pa2,
+                    pb1 == pb2,
+                    pa1 == pb1,
+                    la1.len()
+                );
+                assert_eq!(aa_bits, 0, "P={p_len}: Pass-2 A/A MUST be 0-ULP bit-exact!");
+                assert_eq!(bb_bits, 0, "P={p_len}: Pass-2 B/B MUST be 0-ULP bit-exact!");
+                assert_eq!(
+                    ab_bits, 0,
+                    "P={p_len}: A/B batched MQA MUST be 0-ULP bit-exact!"
+                );
+                assert_eq!(pa1, pb1, "P={p_len}: A/B predictions must match!");
+            }
+
+            // Tie-heavy synthetic Pass-2 stress check: all scores identical -> must pick 0..2048 strictly ascending!
+            let sc = eng.macro_prefill.as_ref().unwrap();
+            let stream = eng.ctx.compute_stream;
+            let seq_tie = 4096usize;
+            let tie_scores = vec![1.25f32; seq_tie];
+            sc.idx_scores_sub
+                .copy_from_host_bytes_fenced(unsafe {
+                    core::slice::from_raw_parts(
+                        tie_scores.as_ptr().cast::<u8>(),
+                        tie_scores.len() * 4,
+                    )
+                })
+                .unwrap();
+            let mut tie_hist = vec![0u32; 2048];
+            let b_val = ((1.25f32.to_bits() ^ 0x8000_0000) >> 21) as usize;
+            tie_hist[b_val] = seq_tie as u32;
+            sc.idx_hist_sub
+                .copy_from_host_bytes_fenced(unsafe {
+                    core::slice::from_raw_parts(tie_hist.as_ptr().cast::<u8>(), tie_hist.len() * 4)
+                })
+                .unwrap();
+            unsafe {
+                let _ = eng
+                    .launch_dsa_indexer_pass2_row_to_raw(
+                        sc,
+                        seq_tie - 1,
+                        0,
+                        sc.idx_topk_sub.ptr,
+                        stream,
+                    )
+                    .unwrap();
+            }
+            eng.ctx.sync_compute().unwrap();
+            let mut got_tk = vec![0i32; NC_DSA_TOPK];
+            sc.idx_topk_sub
+                .copy_to_host_bytes(unsafe {
+                    core::slice::from_raw_parts_mut(
+                        got_tk.as_mut_ptr().cast::<u8>(),
+                        got_tk.len() * 4,
+                    )
+                })
+                .unwrap();
+            for (i, &v) in got_tk.iter().enumerate() {
+                assert_eq!(
+                    v, i as i32,
+                    "tie-heavy deterministic lowest-t check failed at {i}"
+                );
+            }
+            println!("[1346-TIE-STRESS] 4096-way tie -> exact ascending 0..2048 PASS!");
+        }
+
+        if mode == "sanitize" || mode == "parity" {
+            return;
+        }
+
+        // 2. Real E2E N=6 ABBA on Conv + JSON (32K depth 3 tau=0.0 main, plus 16K/64K/solo/512)
+        if mode == "all" || mode == "abba" {
+            let tok = tekken::TekkenTokenizer::load_from_dir(Path::new(&model_dir))
+                .expect("load Tekken tokenizer");
+            let conv_base = "Explain the engineering tradeoffs between dense attention, sliding window attention, and dynamic sparse attention for long-context inference on Blackwell GPUs. ";
+            let json_base = "Generate a valid JSON array of 20 server inventory entries with fields id, host, gpu, vram_gb, region, status, and cost_usd. Output JSON only. ";
+            let build_prompt = |base: &str, target_len: usize| -> Vec<u32> {
+                let chunk = tok.encode_ordinary(base);
+                let mut ids = Vec::with_capacity(target_len);
+                ids.push(1);
+                while ids.len() < target_len {
+                    let take = (target_len - ids.len()).min(chunk.len());
+                    ids.extend_from_slice(&chunk[..take]);
+                }
+                ids
+            };
+            let cancel = AtomicBool::new(false);
+            let gen_toks = std::env::var("NC_1346_GEN")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(256);
+
+            // Snapshot post-prefill recurrent/MTP state (`~30 MiB` host copy) ONCE per workload so
+            // every ABBA arm (`A1, B1, B2, A2`) starts from the bit-exact same prefilled KV/GDP/MTP
+            // state (eliminating pre-existing `prefill_macro_chunked` MoE W2 `atomicAdd` 1-ULP noise!).
+            struct PrefillSnap {
+                first: u32,
+                pos: usize,
+                mtp_kv_pos: usize,
+                ssm_parity: usize,
+                prompt_history: Vec<u32>,
+                gdp_states: Vec<Vec<u8>>,
+                gdp_conv: Vec<Vec<u8>>,
+                last_h_raw: Vec<u8>,
+                last_h_norm: Vec<u8>,
+            }
+            let capture_snap =
+                |eng: &mut NemoChonkGpuEngine, prompt: &[u32], mtp: bool| -> PrefillSnap {
+                    let first = eng.prefill_macro_chunked(prompt, mtp).unwrap();
+                    eng.ctx.sync_compute().unwrap();
+                    let mut gdp_states = Vec::with_capacity(eng.gdp_states.len());
+                    for b in &eng.gdp_states {
+                        let mut v = vec![0u8; b.byte_len];
+                        b.copy_to_host_bytes(&mut v).unwrap();
+                        gdp_states.push(v);
+                    }
+                    let mut gdp_conv = Vec::with_capacity(eng.gdp_conv_states.len());
+                    for b in &eng.gdp_conv_states {
+                        let mut v = vec![0u8; b.byte_len];
+                        b.copy_to_host_bytes(&mut v).unwrap();
+                        gdp_conv.push(v);
+                    }
+                    let mut last_h_raw = vec![0u8; eng.last_h_raw_f32.byte_len];
+                    eng.last_h_raw_f32
+                        .copy_to_host_bytes(&mut last_h_raw)
+                        .unwrap();
+                    let mut last_h_norm = vec![0u8; eng.last_h_norm_bf16.byte_len];
+                    eng.last_h_norm_bf16
+                        .copy_to_host_bytes(&mut last_h_norm)
+                        .unwrap();
+                    PrefillSnap {
+                        first,
+                        pos: eng.pos,
+                        mtp_kv_pos: eng.mtp_kv_pos,
+                        ssm_parity: eng.ssm_parity,
+                        prompt_history: eng.prompt_history.clone(),
+                        gdp_states,
+                        gdp_conv,
+                        last_h_raw,
+                        last_h_norm,
+                    }
+                };
+            let restore_snap = |eng: &mut NemoChonkGpuEngine, snap: &PrefillSnap| {
+                eng.pos = snap.pos;
+                eng.mtp_kv_pos = snap.mtp_kv_pos;
+                eng.ssm_parity = snap.ssm_parity;
+                eng.prompt_history.clear();
+                eng.prompt_history.extend_from_slice(&snap.prompt_history);
+                for (b, v) in eng.gdp_states.iter().zip(snap.gdp_states.iter()) {
+                    b.copy_from_host_bytes_fenced(v).unwrap();
+                }
+                for (b, v) in eng.gdp_conv_states.iter().zip(snap.gdp_conv.iter()) {
+                    b.copy_from_host_bytes_fenced(v).unwrap();
+                }
+                eng.last_h_raw_f32
+                    .copy_from_host_bytes_fenced(&snap.last_h_raw)
+                    .unwrap();
+                eng.last_h_norm_bf16
+                    .copy_from_host_bytes_fenced(&snap.last_h_norm)
+                    .unwrap();
+                eng.ctx.sync_compute().unwrap();
+            };
+
+            let run_one = |eng: &mut NemoChonkGpuEngine,
+                           snap: &PrefillSnap,
+                           batch: bool,
+                           mtp: bool|
+             -> (f64, f64, Vec<u32>, Option<NcMtpStats>) {
+                restore_snap(eng, snap);
+                eng.set_verify_idx_share(true);
+                eng.set_verify_mqa_batch(batch);
+                let first = snap.first;
+                let mut out_ids = Vec::with_capacity(gen_toks + 1);
+                out_ids.push(first);
+                let mut itls = Vec::with_capacity(gen_toks);
+                let mut prev = Instant::now();
+                let t0 = prev;
+                if mtp {
+                    let (em, _stopped, stats) = eng
+                        .decode_mtp_streaming(
+                            first,
+                            gen_toks,
+                            &[],
+                            NcRollbackMode::DualSlotReplay,
+                            &cancel,
+                            |id| {
+                                let now = Instant::now();
+                                itls.push(now.duration_since(prev).as_secs_f64() * 1e3);
+                                prev = now;
+                                out_ids.push(id);
+                            },
+                        )
+                        .unwrap();
+                    let tps = (em as f64) / t0.elapsed().as_secs_f64();
+                    itls.sort_by(|a, b| a.total_cmp(b));
+                    let p95 = itls[(itls.len() * 95 / 100).min(itls.len().saturating_sub(1))];
+                    (tps, p95, out_ids, Some(stats))
+                } else {
+                    let (em, _) = eng
+                        .decode_streaming(first, gen_toks, &[], &cancel, |id| {
+                            let now = Instant::now();
+                            itls.push(now.duration_since(prev).as_secs_f64() * 1e3);
+                            prev = now;
+                            out_ids.push(id);
+                        })
+                        .unwrap();
+                    let tps = (em as f64) / t0.elapsed().as_secs_f64();
+                    itls.sort_by(|a, b| a.total_cmp(b));
+                    let p95 = itls[(itls.len() * 95 / 100).min(itls.len().saturating_sub(1))];
+                    (tps, p95, out_ids, None)
+                }
+            };
+
+            let cases: &[(&str, &str, usize, bool)] = &[
+                ("32K_conv_mtp", conv_base, 32768, true),
+                ("32K_json_mtp", json_base, 32768, true),
+                ("16K_conv_mtp", conv_base, 16384, true),
+                ("64K_conv_mtp", conv_base, 65000, true),
+                ("32K_conv_solo", conv_base, 32768, false),
+            ];
+            for &(name, base, plen, mtp) in cases {
+                if plen + gen_toks + 16 > max_ctx {
+                    continue;
+                }
+                let prompt = build_prompt(base, plen);
+                let snap = capture_snap(&mut eng, &prompt, mtp);
+                // Warm Clock-LFU expert cache on offloaded GPUs (PRO 4500) before A/B baseline check
+                if eng.is_offloaded() {
+                    let _ = run_one(&mut eng, &snap, false, mtp);
+                }
+                let (_, _, seq_a0, st_a0) = run_one(&mut eng, &snap, false, mtp);
+                let (_, _, seq_b0, st_b0) = run_one(&mut eng, &snap, true, mtp);
+                assert_eq!(seq_a0, seq_b0, "{name}: A/B generated sequence mismatch!");
+                if !eng.is_offloaded() {
+                    if let (Some(sa), Some(sb)) = (st_a0, st_b0) {
+                        assert_eq!(
+                            sa.verify_steps, sb.verify_steps,
+                            "{name}: A/B verify_steps mismatch (deterministic Pass 2 invariant!)"
+                        );
+                    }
+                }
+                let mut ta = Vec::new();
+                let mut tb = Vec::new();
+                let mut va = Vec::new();
+                let mut vb = Vec::new();
+                let mut pa = Vec::new();
+                let mut pb = Vec::new();
+                let mut wins = 0usize;
+                let mut v_wins = 0usize;
+                for _ in 0..rounds {
+                    let (a1, p1, sa1, sta1) = run_one(&mut eng, &snap, false, mtp);
+                    let (b1, q1, sb1, stb1) = run_one(&mut eng, &snap, true, mtp);
+                    let (b2, q2, sb2, stb2) = run_one(&mut eng, &snap, true, mtp);
+                    let (a2, p2, sa2, sta2) = run_one(&mut eng, &snap, false, mtp);
+                    assert_eq!(sa1, seq_a0, "{name}: A/A sequence drift!");
+                    assert_eq!(sa2, seq_a0, "{name}: A/A sequence drift!");
+                    assert_eq!(sb1, seq_a0, "{name}: A/B sequence drift!");
+                    assert_eq!(sb2, seq_a0, "{name}: A/B sequence drift!");
+                    if !eng.is_offloaded() {
+                        if let (Some(s0), Some(s1), Some(s2), Some(s3), Some(s4)) =
+                            (st_a0, sta1, sta2, stb1, stb2)
+                        {
+                            assert_eq!(
+                                s1.verify_steps, s0.verify_steps,
+                                "{name}: A1 verify_steps drift!"
+                            );
+                            assert_eq!(
+                                s2.verify_steps, s0.verify_steps,
+                                "{name}: A2 verify_steps drift!"
+                            );
+                            assert_eq!(
+                                s3.verify_steps, s0.verify_steps,
+                                "{name}: B1 verify_steps drift!"
+                            );
+                            assert_eq!(
+                                s4.verify_steps, s0.verify_steps,
+                                "{name}: B2 verify_steps drift!"
+                            );
+                        }
+                    }
+                    if (b1 + b2) > (a1 + a2) {
+                        wins += 1;
+                    }
+                    let va1 = sta1.map_or(0.0, |s| s.verify_ms);
+                    let va2 = sta2.map_or(0.0, |s| s.verify_ms);
+                    let vb1 = stb1.map_or(0.0, |s| s.verify_ms);
+                    let vb2 = stb2.map_or(0.0, |s| s.verify_ms);
+                    if (vb1 + vb2) < (va1 + va2) {
+                        v_wins += 1;
+                    }
+                    ta.extend_from_slice(&[a1, a2]);
+                    tb.extend_from_slice(&[b1, b2]);
+                    va.extend_from_slice(&[va1, va2]);
+                    vb.extend_from_slice(&[vb1, vb2]);
+                    pa.extend_from_slice(&[p1, p2]);
+                    pb.extend_from_slice(&[q1, q2]);
+                }
+                let ma = median_f64(&mut ta);
+                let mb = median_f64(&mut tb);
+                let mva = median_f64(&mut va);
+                let mvb = median_f64(&mut vb);
+                let p95a = median_f64(&mut pa);
+                let p95b = median_f64(&mut pb);
+                let st_str = st_a0.map_or_else(
+                    || "solo".to_string(),
+                    |s| {
+                        format!(
+                            "verify_ms={mva:.2}->{mvb:.2}({:+.2}%,vw={v_wins}/{rounds}) steps={} avg_acc={:.2}",
+                            (mvb - mva) / mva.max(1e-6) * 100.0,
+                            s.verify_steps,
+                            s.avg_tokens_per_step()
+                        )
+                    },
+                );
+                println!(
+                    "[1346-ABBA] {name:14}: A={ma:6.2} -> B={mb:6.2} tok/s ({:+.2}%, wins={wins}/{rounds}) p95_itl={p95a:.2}->{p95b:.2}ms ({:+.2}%) {st_str}",
+                    (mb - ma) / ma * 100.0,
+                    (p95b - p95a) / p95a.max(1e-6) * 100.0
+                );
+            }
         }
     }
 }
