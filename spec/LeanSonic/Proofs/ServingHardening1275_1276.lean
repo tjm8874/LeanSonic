@@ -480,8 +480,8 @@ theorem ir_nc_grammar_argmax_block_in_bounds_1368 (env : Env)
 
 theorem ir_nc_grammar_fast_argmax_rejects_non_normal_1368 (env : Env)
     (hBadExp :
-      (env.u64Val "val_f32_bits" / ncF32ExpDiv1368) % ncF32ExpMod1368 = 0 ∨
-      (env.u64Val "val_f32_bits" / ncF32ExpDiv1368) % ncF32ExpMod1368 = 255) :
+      (env.u64Val "val_f32_bits" / 8388608) % 256 = 0 ∨
+      (env.u64Val "val_f32_bits" / 8388608) % 256 = 255) :
     evalBool env irNcGrammarFastArgmaxOk1368Expr = false := by
   simp [irNcGrammarFastArgmaxOk1368Expr, evalBool, evalU64, u64MaxNat,
     ncF32ExpDiv1368, ncF32ExpMod1368] at hBadExp ⊢
