@@ -7209,6 +7209,30 @@ pub const fn pattern_cycle_min_match_1297_ir(period: u64) -> u64 {
     ({ let _a = (2u64).saturating_mul(period); let _b = (period).saturating_add(2u64); if _a >= _b { _a } else { _b } })
 }
 
+/// SSOT #1349: bounded Inkling-2 greedy pattern draft cap (`0` if non-greedy, grammar-conflict, or <2 rem).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_pattern_max_draft_1349_ir(max_spec_tokens: u64, spilled_cap: u64, rem_steps: u64, rem_ctx: u64, short_cap: u64, is_greedy: bool, has_grammar_conflict: bool, is_spilled: bool) -> u64 {
+    (if (((is_greedy && (!(has_grammar_conflict))) && ((2u64) <= (max_spec_tokens))) && (((2u64) <= (rem_steps)) && ((2u64) <= (rem_ctx)))) { ({ let base_cap: u64 = (max_spec_tokens).saturating_sub(1u64); ({ let tier_cap: u64 = (if is_spilled { ({ let _a = spilled_cap; let _b = base_cap; if _a <= _b { _a } else { _b } }) } else { base_cap }); ({ let _a = tier_cap; let _b = ({ let _a = (rem_steps).saturating_sub(1u64); let _b = ({ let _a = (rem_ctx).saturating_sub(1u64); let _b = short_cap; if _a <= _b { _a } else { _b } }); if _a <= _b { _a } else { _b } }); if _a <= _b { _a } else { _b } }) }) }) } else { 0u64 })
+}
+
+/// SSOT #1349: defer serial B=1 MTP KV sync during NemoChonk pattern steps when macro scratch is present.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_mtp_should_defer_sync_1349_ir(used_pattern: bool, has_macro_scratch: bool, pending_len: u64, max_batch: u64) -> bool {
+    ((used_pattern && has_macro_scratch) && ((pending_len) < (max_batch)))
+}
+
+/// SSOT #1349: force batched MTP KV catch-up flush before native MTP resumes or when pending queue is full.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_mtp_needs_flush_1349_ir(used_pattern: bool, pending_len: u64, max_batch: u64) -> bool {
+    (((0u64) < (pending_len)) && ((!(used_pattern)) || ((max_batch) <= (pending_len))))
+}
+
 /// SSOT #1336: fail-closed Blackwell sm_120+ GDN WY FP8 Tensor Core prefill gate.
 #[inline]
 #[rustfmt::skip]

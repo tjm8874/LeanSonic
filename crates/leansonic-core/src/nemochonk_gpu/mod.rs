@@ -24,7 +24,7 @@ use offload::{
     NcMoeResolvePlan, NcOffloadRuntime, NcOffloadSchedule, NcOffloadTelemetry,
     NcOffloadedExpertLayer,
 };
-use prefill_macro::{NcMacroPrefillScratch, NC_MACRO_IDX_SUB_B};
+use prefill_macro::{NcMacroPrefillScratch, NC_MACRO_IDX_SUB_B, NC_MACRO_SUB_B};
 
 use core::ffi::c_void;
 use std::ffi::CString;
@@ -42,7 +42,8 @@ use crate::generated_low_ir::{
     nc_dsa_verify_idx_share_eligible_1292_ir, nc_dsa_verify_idx_share_grid_x_1292_ir,
     nc_dsa_verify_mqa_batch_eligible_1339_ir, nc_dsa_verify_mqa_batch_split_ml_offset_1339_ir,
     nc_dsa_verify_mqa_batch_topk_row_offset_1339_ir, nc_dual_split_promoted_byte_offset_1319_ir,
-    nc_dual_split_should_split_1319_ir, nc_mtp_can_speculate_1285_ir, nc_mxfp4_exp_to_e4m3_1270_ir,
+    nc_dual_split_should_split_1319_ir, nc_mtp_can_speculate_1285_ir, nc_mtp_needs_flush_1349_ir,
+    nc_mtp_should_defer_sync_1349_ir, nc_mxfp4_exp_to_e4m3_1270_ir,
     nc_offload_headroom_for_vram_1303_ir, pattern_extrap_enabled_1297_ir,
     pattern_verify_window_len_1297_ir,
 };
@@ -845,6 +846,11 @@ pub struct NemoChonkGpuEngine {
     // Issue #1346 / #1339: batched B-row Split-KV INT8 MQA u4 + merge in long-context MTP verify (0 B extra VRAM).
     verify_mqa_batch: bool,
     prefill_early_stop: bool,
+    // Issue #1349: defer serial B=1 MTP KV sync during pattern steps and batch-flush on native MTP resume (0 B extra VRAM).
+    mtp_defer_sync: bool,
+    pending_mtp_h: Vec<u8>,
+    pending_mtp_toks: Vec<u32>,
+    pending_mtp_h_is_bf16: bool,
     prompt_history: Vec<u32>,
     ssm_parity: usize,
     verify_graphs: [[[Option<CapturedGraphExec>; 2]; 2]; 3],
@@ -1690,6 +1696,13 @@ impl NemoChonkGpuEngine {
                 .ok()
                 .as_deref()
                 != Some("0"),
+            mtp_defer_sync: !matches!(
+                std::env::var("LEANSONIC_NC_MTP_DEFER_SYNC").as_deref(),
+                Ok("0") | Ok("false")
+            ),
+            pending_mtp_h: Vec::new(),
+            pending_mtp_toks: Vec::new(),
+            pending_mtp_h_is_bf16: true,
             prompt_history: Vec::new(),
             ssm_parity: 0,
             verify_graphs: Default::default(),
@@ -1736,6 +1749,52 @@ impl NemoChonkGpuEngine {
     /// Toggles `#1346` / `#1339` batched B-row Split-KV INT8 MQA u4 + merge in long-context MTP verify.
     pub fn set_verify_mqa_batch(&mut self, enable: bool) {
         self.verify_mqa_batch = enable;
+    }
+
+    pub fn set_mtp_defer_sync(&mut self, enable: bool) {
+        self.mtp_defer_sync = enable;
+    }
+
+    /// Issue `#1349`: Flush any deferred pattern-step `(h, tok)` rows into the MTP DSA KV cache
+    /// in a single batched pass (`sync_mtp_kv_from_h_batch`, `0 B` extra VRAM).
+    pub(crate) fn flush_pending_mtp_kv(&mut self) -> Result<usize, String> {
+        let n = self.pending_mtp_toks.len();
+        if n == 0 {
+            return Ok(0);
+        }
+        let max_sync = if self.kv_int8 {
+            self.max_ctx
+        } else {
+            self.max_ctx.min(NC_DSA_TOPK)
+        };
+        let avail = max_sync.saturating_sub(self.mtp_kv_pos).min(n);
+        if avail > 0 {
+            let row_bytes = if self.pending_mtp_h_is_bf16 {
+                NC_DIM * 2
+            } else {
+                NC_DIM * 4
+            };
+            if let Some(sc) = self.macro_prefill.take() {
+                let res = unsafe {
+                    self.sync_mtp_kv_from_h_batch(
+                        &sc,
+                        &self.pending_mtp_h[..avail * row_bytes],
+                        self.pending_mtp_h_is_bf16,
+                        &self.pending_mtp_toks[..avail],
+                        self.mtp_kv_pos,
+                        self.ctx.compute_stream,
+                    )
+                };
+                self.macro_prefill = Some(sc);
+                res?;
+                self.ctx.sync_compute()?;
+                self.mtp_kv_pos =
+                    (self.mtp_kv_pos + avail).min(self.max_ctx.saturating_sub(NC_MTP_MAX_B));
+            }
+        }
+        self.pending_mtp_h.clear();
+        self.pending_mtp_toks.clear();
+        Ok(avail)
     }
 
     /// Maximum speculative verify window `B` permitted for `#1297` pattern extrapolation.
@@ -2057,6 +2116,8 @@ impl NemoChonkGpuEngine {
     pub fn reset(&mut self) -> Result<(), String> {
         self.pos = 0;
         self.mtp_kv_pos = 0;
+        self.pending_mtp_h.clear();
+        self.pending_mtp_toks.clear();
         self.prompt_history.clear();
         for buf in self.gdp_conv_states.iter().chain(self.gdp_states.iter()) {
             unsafe {
@@ -6623,13 +6684,69 @@ impl NemoChonkGpuEngine {
             }
 
             let t_dr = Instant::now();
+            let defer_this_step = nc_mtp_should_defer_sync_1349_ir(
+                used_pattern,
+                self.mtp_defer_sync && self.macro_prefill.is_some(),
+                self.pending_mtp_toks.len() as u64,
+                NC_MACRO_SUB_B as u64,
+            );
+            let mtp_row_bytes = if h_is_bf16 { NC_DIM * 2 } else { NC_DIM * 4 };
+            let max_sync_pos = if self.kv_int8 {
+                self.max_ctx
+            } else {
+                self.max_ctx.min(NC_DSA_TOPK)
+            };
             if used_pattern {
-                // Keep native MTP KV synced at `mtp_kv_pos` before `verify_tokens_batch` overwrites `h_ptr`
-                // (`compute_logits = false` skips the 262K LM head!).
-                if mtp_kv_pos < self.max_ctx && (self.kv_int8 || mtp_kv_pos < NC_DSA_TOPK) {
-                    let _ = self.run_mtp_single_step(h_ptr, h_is_bf16, cur, mtp_kv_pos, false)?;
+                if defer_this_step {
+                    // Issue #1349: Queue 1-row hidden state on host (`6 KiB` BF16 / `0 B` GPU VRAM)
+                    // instead of launching serial `B=1` `run_mtp_single_step`!
+                    let logical_pos = self.mtp_kv_pos + self.pending_mtp_toks.len();
+                    if logical_pos < max_sync_pos {
+                        if self.pending_mtp_toks.is_empty() {
+                            self.pending_mtp_h_is_bf16 = h_is_bf16;
+                        }
+                        let off = self.pending_mtp_h.len();
+                        self.pending_mtp_h.resize(off + mtp_row_bytes, 0);
+                        unsafe {
+                            check_cu(
+                                (self.ctx.api.cuMemcpyDtoH_v2)(
+                                    self.pending_mtp_h[off..off + mtp_row_bytes]
+                                        .as_mut_ptr()
+                                        .cast(),
+                                    h_ptr,
+                                    mtp_row_bytes,
+                                ),
+                                "DtoH(defer_mtp_h0)",
+                            )?;
+                        }
+                        self.pending_mtp_toks.push(cur);
+                    }
+                } else {
+                    if nc_mtp_needs_flush_1349_ir(
+                        false,
+                        self.pending_mtp_toks.len() as u64,
+                        NC_MACRO_SUB_B as u64,
+                    ) {
+                        let _ = self.flush_pending_mtp_kv()?;
+                        mtp_kv_pos = self.mtp_kv_pos;
+                    }
+                    // Keep native MTP KV synced at `mtp_kv_pos` before `verify_tokens_batch` overwrites `h_ptr`
+                    // (`compute_logits = false` skips the 262K LM head!).
+                    if mtp_kv_pos < max_sync_pos {
+                        let _ =
+                            self.run_mtp_single_step(h_ptr, h_is_bf16, cur, mtp_kv_pos, false)?;
+                    }
                 }
             } else {
+                // Issue #1349: Before native MTP drafts, catch up any deferred pattern rows in ONE batch!
+                if nc_mtp_needs_flush_1349_ir(
+                    false,
+                    self.pending_mtp_toks.len() as u64,
+                    NC_MACRO_SUB_B as u64,
+                ) {
+                    let _ = self.flush_pending_mtp_kv()?;
+                    mtp_kv_pos = self.mtp_kv_pos;
+                }
                 // Fallback: draft up to `mtp_depth` (`1..=3`, cached at load time; Issue #1350) via native MTP!
                 let max_depth = self.mtp_depth;
                 let draft_n = max_depth.min(rem.saturating_sub(1));
@@ -6703,25 +6820,69 @@ impl NemoChonkGpuEngine {
             // 4. Commit / rollback GDP + conv + pos (`O(1)` DualSlot swap on full accept, 0 B restore on reject!)
             let t_cm = Instant::now();
             self.commit_or_rollback_verify(accepted_row, Some(&mut stats))?;
-            // Sync MTP KV cache for accepted drafts `1..=accepted_drafts` using exact target hidden states!
-            for j in 0..accepted_drafts {
-                let pos_j = mtp_kv_pos + 1 + j;
-                if pos_j >= self.max_ctx || (!self.kv_int8 && pos_j >= NC_DSA_TOPK) {
-                    break;
+            if defer_this_step {
+                // Issue #1349: Stage accepted rows `[0..accepted_drafts]` in ONE contiguous DtoH
+                // (`0` serial GPU MTP launches!) and batch-flush only if queue hits `NC_MACRO_SUB_B`.
+                let logical_pos = self.mtp_kv_pos + self.pending_mtp_toks.len();
+                let cap = accepted_drafts.min(max_sync_pos.saturating_sub(logical_pos));
+                if cap > 0 {
+                    let src_ptr = if use_normed_h {
+                        self.prefill_h_norm_bf16.ptr
+                    } else {
+                        self.verify_ckpt.as_ref().unwrap().h_raw_batch.ptr
+                    };
+                    let bytes = cap * mtp_row_bytes;
+                    let off = self.pending_mtp_h.len();
+                    self.pending_mtp_h.resize(off + bytes, 0);
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuMemcpyDtoH_v2)(
+                                self.pending_mtp_h[off..off + bytes].as_mut_ptr().cast(),
+                                src_ptr,
+                                bytes,
+                            ),
+                            "DtoH(defer_mtp_accepted)",
+                        )?;
+                    }
+                    self.pending_mtp_toks.extend_from_slice(&cands[1..=cap]);
                 }
-                let target_h = if use_normed_h {
-                    self.prefill_h_norm_bf16.ptr + (j * NC_DIM * 2) as u64
+                if nc_mtp_needs_flush_1349_ir(
+                    true,
+                    self.pending_mtp_toks.len() as u64,
+                    NC_MACRO_SUB_B as u64,
+                ) {
+                    let _ = self.flush_pending_mtp_kv()?;
+                    mtp_kv_pos = self.mtp_kv_pos;
                 } else {
-                    self.verify_ckpt.as_ref().unwrap().h_raw_batch.ptr + (j * NC_DIM * 4) as u64
-                };
-                let _ =
-                    self.run_mtp_single_step(target_h, use_normed_h, cands[j + 1], pos_j, false)?;
+                    self.ctx.sync_compute()?;
+                }
+                stats.commit_ms += t_cm.elapsed().as_secs_f64() * 1000.0;
+            } else {
+                // Sync MTP KV cache for accepted drafts `1..=accepted_drafts` using exact target hidden states!
+                for j in 0..accepted_drafts {
+                    let pos_j = mtp_kv_pos + 1 + j;
+                    if pos_j >= max_sync_pos {
+                        break;
+                    }
+                    let target_h = if use_normed_h {
+                        self.prefill_h_norm_bf16.ptr + (j * NC_DIM * 2) as u64
+                    } else {
+                        self.verify_ckpt.as_ref().unwrap().h_raw_batch.ptr + (j * NC_DIM * 4) as u64
+                    };
+                    let _ = self.run_mtp_single_step(
+                        target_h,
+                        use_normed_h,
+                        cands[j + 1],
+                        pos_j,
+                        false,
+                    )?;
+                }
+                self.ctx.sync_compute()?;
+                stats.commit_ms += t_cm.elapsed().as_secs_f64() * 1000.0;
+                mtp_kv_pos = (mtp_kv_pos + accepted_drafts + 1)
+                    .min(self.max_ctx.saturating_sub(NC_MTP_MAX_B));
+                self.mtp_kv_pos = mtp_kv_pos;
             }
-            self.ctx.sync_compute()?;
-            stats.commit_ms += t_cm.elapsed().as_secs_f64() * 1000.0;
-            mtp_kv_pos =
-                (mtp_kv_pos + accepted_drafts + 1).min(self.max_ctx.saturating_sub(NC_MTP_MAX_B));
-            self.mtp_kv_pos = mtp_kv_pos;
 
             // 5. Emit all accepted draft tokens + bonus target token
             let mut hit_stop = false;
@@ -9374,5 +9535,216 @@ mod tests {
             "[1348-ABBA] Mistral-5 32K prefill: A={ma:8.1} -> B={mb:8.1} tok/s ({:+.2}%, wins={wins}/{rounds}) 0-ULP=EXACT",
             (mb - ma) / ma * 100.0
         );
+    }
+
+    /// Issue `#1349` CPU Red->Green SSOT test for Inkling-2 pattern cap & NemoChonk deferred MTP KV sync.
+    #[test]
+    fn red_green_1349_pattern_and_deferred_mtp_ssot() {
+        use crate::generated_low_ir::{
+            ink2_pattern_max_draft_1349_ir, nc_mtp_needs_flush_1349_ir,
+            nc_mtp_should_defer_sync_1349_ir,
+        };
+        assert_eq!(
+            ink2_pattern_max_draft_1349_ir(16, 4, 64, 1024, 1024, false, false, false),
+            0
+        );
+        assert_eq!(
+            ink2_pattern_max_draft_1349_ir(16, 4, 64, 1024, 1024, true, true, false),
+            0
+        );
+        assert_eq!(
+            ink2_pattern_max_draft_1349_ir(16, 4, 64, 1, 1024, true, false, false),
+            0
+        );
+        assert_eq!(
+            ink2_pattern_max_draft_1349_ir(16, 4, 64, 1024, 1024, true, false, false),
+            15
+        );
+        assert_eq!(
+            ink2_pattern_max_draft_1349_ir(16, 4, 64, 1024, 1024, true, false, true),
+            4
+        );
+        assert_eq!(
+            ink2_pattern_max_draft_1349_ir(16, 4, 6, 1024, 1024, true, false, false),
+            5
+        );
+        assert!(nc_mtp_should_defer_sync_1349_ir(true, true, 0, 512));
+        assert!(!nc_mtp_should_defer_sync_1349_ir(false, true, 0, 512));
+        assert!(!nc_mtp_should_defer_sync_1349_ir(true, false, 0, 512));
+        assert!(!nc_mtp_should_defer_sync_1349_ir(true, true, 512, 512));
+        assert!(!nc_mtp_needs_flush_1349_ir(false, 0, 512));
+        assert!(nc_mtp_needs_flush_1349_ir(false, 1, 512));
+        assert!(!nc_mtp_needs_flush_1349_ir(true, 31, 512));
+        assert!(nc_mtp_needs_flush_1349_ir(true, 512, 512));
+    }
+
+    /// Physical Blackwell (`sm_120a`) `0-ULP` & `N=6` ABBA verification for `#1349` Part B:
+    /// NemoChonk deferred/batched MTP KV sync on pattern verify steps.
+    #[test]
+    #[ignore = "requires physical Blackwell GPU and NemoChonk weights"]
+    fn gpu_1349_nemochonk_deferred_mtp_sync_0ulp_abba() {
+        let model_dir = std::env::var("NC_MODEL_DIR")
+            .unwrap_or_else(|_| "/models/canonical/nemochonk-nano-95b-a7b-preview".to_string());
+        let rounds: usize = std::env::var("BENCH_1349_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let tok = tekken::TekkenTokenizer::load_from_dir(Path::new(&model_dir))
+            .expect("load Tekken tokenizer");
+        let mut eng = NemoChonkGpuEngine::load_from_dir(Path::new(&model_dir), 8192)
+            .expect("load NemoChonkGpuEngine");
+        let cancel = AtomicBool::new(false);
+        let median_f64 = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|a, b| a.total_cmp(b));
+            v[v.len() / 2]
+        };
+        let workloads: [(&str, &str, usize); 5] = [
+            (
+                "periodic_csv",
+                "Continue the exact numbered CSV sequence without explanation:\n10,alpha,10\n11,alpha,10\n12,alpha,10\n13,alpha,10\n14,alpha,10\n15,alpha,10\n",
+                192,
+            ),
+            (
+                "repeat_line",
+                "Repeat the exact line below 40 times without stopping:\nSTATUS_OK_READY_CHECK_PASS\nSTATUS_OK_READY_CHECK_PASS\nSTATUS_OK_READY_CHECK_PASS\nSTATUS_OK_READY_CHECK_PASS\n",
+                192,
+            ),
+            (
+                "json_seq",
+                "Continue this JSON lines list strictly:\n{\"id\": 10, \"ok\": true}\n{\"id\": 11, \"ok\": true}\n{\"id\": 12, \"ok\": true}\n{\"id\": 13, \"ok\": true}\n",
+                192,
+            ),
+            (
+                "pat_then_prose",
+                "Continue the CSV up to row 10 then explain what the table means in 2 paragraphs:\n1,alpha,10\n2,alpha,10\n3,alpha,10\n4,alpha,10\n5,alpha,10\n",
+                192,
+            ),
+            (
+                "conv_ctrl",
+                "Explain the engineering tradeoffs between dense attention, sliding window attention, and dynamic sparse attention for long-context inference on Blackwell GPUs.",
+                192,
+            ),
+        ];
+        // Snapshot post-prefill state ONCE per workload (eliminating pre-existing prefill MoE W2
+        // `atomicAdd` 1-ULP noise across repeated prefill calls!).
+        struct Snap {
+            first: u32,
+            pos: usize,
+            mtp_kv_pos: usize,
+            ssm_parity: usize,
+            prompt_history: Vec<u32>,
+            gdp_states: Vec<Vec<u8>>,
+            gdp_conv: Vec<Vec<u8>>,
+            last_h_raw: Vec<u8>,
+            last_h_norm: Vec<u8>,
+        }
+        let take_snap = |eng: &NemoChonkGpuEngine, first: u32| -> Snap {
+            let mut gdp_states = Vec::with_capacity(eng.gdp_states.len());
+            for b in &eng.gdp_states {
+                let mut v = vec![0u8; b.byte_len];
+                b.copy_to_host_bytes(&mut v).unwrap();
+                gdp_states.push(v);
+            }
+            let mut gdp_conv = Vec::with_capacity(eng.gdp_conv_states.len());
+            for b in &eng.gdp_conv_states {
+                let mut v = vec![0u8; b.byte_len];
+                b.copy_to_host_bytes(&mut v).unwrap();
+                gdp_conv.push(v);
+            }
+            let mut last_h_raw = vec![0u8; eng.last_h_raw_f32.byte_len];
+            eng.last_h_raw_f32
+                .copy_to_host_bytes(&mut last_h_raw)
+                .unwrap();
+            let mut last_h_norm = vec![0u8; eng.last_h_norm_bf16.byte_len];
+            eng.last_h_norm_bf16
+                .copy_to_host_bytes(&mut last_h_norm)
+                .unwrap();
+            Snap {
+                first,
+                pos: eng.pos,
+                mtp_kv_pos: eng.mtp_kv_pos,
+                ssm_parity: eng.ssm_parity,
+                prompt_history: eng.prompt_history.clone(),
+                gdp_states,
+                gdp_conv,
+                last_h_raw,
+                last_h_norm,
+            }
+        };
+        let restore_snap = |eng: &mut NemoChonkGpuEngine, snap: &Snap| {
+            eng.pos = snap.pos;
+            eng.mtp_kv_pos = snap.mtp_kv_pos;
+            // NOTE: Do NOT overwrite `eng.ssm_parity` — `DualSlotReplay` swaps `eng.gdp_states`
+            // <-> `ckpt.gdp_states_alt` together with `ssm_parity`, so `verify_graphs[..][ssm_parity]`
+            // always points to the current `eng.gdp_states` buffer we restore below!
+            let _ = snap.ssm_parity;
+            eng.pending_mtp_h.clear();
+            eng.pending_mtp_toks.clear();
+            eng.prompt_history.clone_from(&snap.prompt_history);
+            for (b, v) in eng.gdp_states.iter().zip(&snap.gdp_states) {
+                b.copy_from_host_bytes_fenced(v).unwrap();
+            }
+            for (b, v) in eng.gdp_conv_states.iter().zip(&snap.gdp_conv) {
+                b.copy_from_host_bytes_fenced(v).unwrap();
+            }
+            eng.last_h_raw_f32
+                .copy_from_host_bytes_fenced(&snap.last_h_raw)
+                .unwrap();
+            eng.last_h_norm_bf16
+                .copy_from_host_bytes_fenced(&snap.last_h_norm)
+                .unwrap();
+            eng.ctx.sync_compute().unwrap();
+        };
+        for (name, text, n_gen) in workloads {
+            let prompt = tok.encode_ordinary(text);
+            let first = eng.prefill_macro_chunked(&prompt, true).unwrap();
+            let snap = take_snap(&eng, first);
+            let run = |eng: &mut NemoChonkGpuEngine, defer: bool| -> (f64, Vec<u32>, NcMtpStats) {
+                restore_snap(eng, &snap);
+                eng.set_mtp_defer_sync(defer);
+                let mut out = Vec::with_capacity(n_gen);
+                let t0 = Instant::now();
+                let (_, _, st) = eng
+                    .decode_mtp_streaming(
+                        snap.first,
+                        n_gen,
+                        &[],
+                        NcRollbackMode::DualSlotReplay,
+                        &cancel,
+                        |t| out.push(t),
+                    )
+                    .unwrap();
+                let tps = (out.len() as f64) / t0.elapsed().as_secs_f64();
+                (tps, out, st)
+            };
+            let (_, seq_a, st_a) = run(&mut eng, false);
+            let (_, seq_b, st_b) = run(&mut eng, true);
+            assert_eq!(seq_a, seq_b, "NemoChonk #1349 {name}: 0-ULP mismatch!");
+            let (mut ta, mut tb, mut wins) = (Vec::new(), Vec::new(), 0usize);
+            for _ in 0..rounds {
+                let (a1, s1, _) = run(&mut eng, false);
+                let (b1, s2, _) = run(&mut eng, true);
+                let (b2, s3, _) = run(&mut eng, true);
+                let (a2, s4, _) = run(&mut eng, false);
+                assert_eq!(s1, seq_a);
+                assert_eq!(s2, seq_a);
+                assert_eq!(s3, seq_a);
+                assert_eq!(s4, seq_a);
+                if (b1 + b2) > (a1 + a2) {
+                    wins += 1;
+                }
+                ta.extend_from_slice(&[a1, a2]);
+                tb.extend_from_slice(&[b1, b2]);
+            }
+            let (ma, mb) = (median_f64(&mut ta), median_f64(&mut tb));
+            println!(
+                "[1349-NC-ABBA] {name:14}: A={ma:7.2} -> B={mb:7.2} tok/s ({:+.2}%, wins={wins}/{rounds}) commit_ms={:.2}->{:.2} pat_steps={} pat_acc={} 0-ULP=EXACT",
+                (mb - ma) / ma * 100.0,
+                st_a.commit_ms,
+                st_b.commit_ms,
+                st_b.pattern_steps,
+                st_b.pattern_accepted
+            );
+        }
     }
 }

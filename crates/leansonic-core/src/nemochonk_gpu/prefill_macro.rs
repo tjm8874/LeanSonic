@@ -1506,6 +1506,215 @@ impl NemoChonkGpuEngine {
         Ok(())
     }
 
+    /// Issue `#1349` Part B: Batched MTP KV-only catch-up flush from deferred host hidden states
+    /// (`h_host_bytes` = `[n_sync, NC_DIM]` BF16 or F32, `next_tok_ids` = `[n_sync]`).
+    /// Reuses existing `sc` macro scratch (`0 B` extra VRAM!) to replace up to `32` serial `B=1`
+    /// `run_mtp_single_step` launches per pattern verify step with a single batched flush when
+    /// returning to native MTP.
+    pub(crate) unsafe fn sync_mtp_kv_from_h_batch(
+        &self,
+        sc: &NcMacroPrefillScratch,
+        h_host_bytes: &[u8],
+        h_is_bf16: bool,
+        next_tok_ids: &[u32],
+        kv_pos0: usize,
+        stream: CUstream,
+    ) -> Result<(), String> {
+        let mtp = match self.mtp.as_ref() {
+            Some(m) => m,
+            None => return Ok(()),
+        };
+        let n_sync = next_tok_ids.len();
+        if n_sync == 0 {
+            return Ok(());
+        }
+        let row_bytes = if h_is_bf16 { NC_DIM * 2 } else { NC_DIM * 4 };
+        debug_assert_eq!(h_host_bytes.len(), n_sync * row_bytes);
+        let mut s = 0usize;
+        while s < n_sync {
+            let sb = (n_sync - s).min(NC_MACRO_SUB_B);
+            let h_dev_ptr = if h_is_bf16 {
+                sc.x_sub.ptr
+            } else {
+                sc.streams_macro.ptr
+            };
+            let h_slice = &h_host_bytes[s * row_bytes..(s + sb) * row_bytes];
+            check_cu(
+                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                    h_dev_ptr,
+                    h_slice.as_ptr().cast(),
+                    h_slice.len(),
+                    stream,
+                ),
+                "HtoD(deferred_mtp_h)",
+            )?;
+            let tok_bytes =
+                core::slice::from_raw_parts(next_tok_ids[s..s + sb].as_ptr().cast::<u8>(), sb * 4);
+            check_cu(
+                (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                    sc.tok_ids_macro.ptr,
+                    tok_bytes.as_ptr().cast(),
+                    tok_bytes.len(),
+                    stream,
+                ),
+                "HtoD(deferred_mtp_toks)",
+            )?;
+            {
+                let mut p_h = h_dev_ptr;
+                let mut p_emb = self.tok_embd.dev_ptr();
+                let mut p_ids = sc.tok_ids_macro.ptr;
+                let mut p_nh = mtp.mtp_norm_h.ptr;
+                let mut p_ne = mtp.mtp_norm_e.ptr;
+                let mut p_out = sc.mtp_concat_sub.ptr;
+                let mut eps = NC_EPS_RMS;
+                let mut ef = i32::from(mtp.e_first);
+                let mut hbf = i32::from(h_is_bf16);
+                let mut pb = sb as i32;
+                let mut args: [*mut c_void; 10] = [
+                    (&mut p_h as *mut CUdeviceptr).cast(),
+                    (&mut p_emb as *mut CUdeviceptr).cast(),
+                    (&mut p_ids as *mut CUdeviceptr).cast(),
+                    (&mut p_nh as *mut CUdeviceptr).cast(),
+                    (&mut p_ne as *mut CUdeviceptr).cast(),
+                    (&mut p_out as *mut CUdeviceptr).cast(),
+                    (&mut eps as *mut f32).cast(),
+                    (&mut ef as *mut i32).cast(),
+                    (&mut hbf as *mut i32).cast(),
+                    (&mut pb as *mut i32).cast(),
+                ];
+                self.launch_raw(
+                    self.fns.mtp_concat_norm_batch,
+                    (sb as u32, 1, 1),
+                    (256, 1, 1),
+                    &mut args,
+                    stream,
+                )?;
+            }
+            self.launch_linear_macro_tc(
+                sc,
+                mtp.mtp_linear.as_ptr(),
+                sc.mtp_concat_sub.ptr,
+                sc.mtp_x_f32_sub.ptr,
+                NC_DIM as i32,
+                (2 * NC_DIM) as i32,
+                sb as i32,
+                0,
+                stream,
+            )?;
+            {
+                let mut p_src = sc.mtp_x_f32_sub.ptr;
+                let mut p_nw = mtp.attn_norm_w.ptr;
+                let mut p_dst = sc.x_sub.ptr;
+                let mut eps = NC_EPS_RMS;
+                let mut pb = sb as i32;
+                let mut args: [*mut c_void; 5] = [
+                    (&mut p_src as *mut CUdeviceptr).cast(),
+                    (&mut p_nw as *mut CUdeviceptr).cast(),
+                    (&mut p_dst as *mut CUdeviceptr).cast(),
+                    (&mut eps as *mut f32).cast(),
+                    (&mut pb as *mut i32).cast(),
+                ];
+                self.launch_raw(
+                    self.fns.rmsnorm_3072_f32_to_bf16_batch,
+                    (sb as u32, 1, 1),
+                    (256, 1, 1),
+                    &mut args,
+                    stream,
+                )?;
+            }
+            self.launch_linear_macro_tc(
+                sc,
+                mtp.dsa.w_qkv.as_ptr(),
+                sc.x_sub.ptr,
+                sc.dsa_qkv_sub.ptr,
+                (NC_DSA_HEADS * NC_DSA_HEAD_DIM + 512) as i32,
+                NC_DIM as i32,
+                sb as i32,
+                0,
+                stream,
+            )?;
+            self.launch_bf16_linear_batch_raw(
+                mtp.dsa.idx_wk.ptr,
+                sc.x_sub.ptr,
+                sc.idx_k_sub.ptr,
+                NC_DSA_IDX_DIM as i32,
+                NC_DIM as i32,
+                sb as i32,
+                false,
+                stream,
+            )?;
+            if mtp.kv.is_int8() {
+                let mut p_qkv = sc.dsa_qkv_sub.ptr;
+                let mut p_ikr = sc.idx_k_sub.ptr;
+                let mut p_knw = mtp.dsa.idx_k_norm_w.ptr;
+                let mut p_knb = mtp.dsa.idx_k_norm_b.ptr;
+                let mut p_kc = mtp.kv.k_cache.ptr;
+                let mut p_ks = mtp.kv.k_scale.as_ref().unwrap().ptr;
+                let mut p_vc = mtp.kv.v_cache.ptr;
+                let mut p_vs = mtp.kv.v_scale.as_ref().unwrap().ptr;
+                let mut p_ik = mtp.kv.idx_k_cache.ptr;
+                let mut p_iks = mtp.kv.idx_k_scale.as_ref().unwrap().ptr;
+                let mut p_dp: CUdeviceptr = 0;
+                let mut p_pos0 = (kv_pos0 + s) as i32;
+                let mut pb = sb as i32;
+                let mut args: [*mut c_void; 13] = [
+                    (&mut p_qkv as *mut CUdeviceptr).cast(),
+                    (&mut p_ikr as *mut CUdeviceptr).cast(),
+                    (&mut p_knw as *mut CUdeviceptr).cast(),
+                    (&mut p_knb as *mut CUdeviceptr).cast(),
+                    (&mut p_kc as *mut CUdeviceptr).cast(),
+                    (&mut p_ks as *mut CUdeviceptr).cast(),
+                    (&mut p_vc as *mut CUdeviceptr).cast(),
+                    (&mut p_vs as *mut CUdeviceptr).cast(),
+                    (&mut p_ik as *mut CUdeviceptr).cast(),
+                    (&mut p_iks as *mut CUdeviceptr).cast(),
+                    (&mut p_dp as *mut CUdeviceptr).cast(),
+                    (&mut p_pos0 as *mut i32).cast(),
+                    (&mut pb as *mut i32).cast(),
+                ];
+                self.launch_raw(
+                    self.fns.dsa_kv_and_idx_k_store_batch_int8,
+                    (sb as u32, 1, 1),
+                    (256, 1, 1),
+                    &mut args,
+                    stream,
+                )?;
+            } else {
+                let mut p_qkv = sc.dsa_qkv_sub.ptr;
+                let mut p_ikr = sc.idx_k_sub.ptr;
+                let mut p_knw = mtp.dsa.idx_k_norm_w.ptr;
+                let mut p_knb = mtp.dsa.idx_k_norm_b.ptr;
+                let mut p_kc = mtp.kv.k_cache.ptr;
+                let mut p_vc = mtp.kv.v_cache.ptr;
+                let mut p_ik = mtp.kv.idx_k_cache.ptr;
+                let mut p_dp: CUdeviceptr = 0;
+                let mut p_pos0 = (kv_pos0 + s) as i32;
+                let mut pb = sb as i32;
+                let mut args: [*mut c_void; 10] = [
+                    (&mut p_qkv as *mut CUdeviceptr).cast(),
+                    (&mut p_ikr as *mut CUdeviceptr).cast(),
+                    (&mut p_knw as *mut CUdeviceptr).cast(),
+                    (&mut p_knb as *mut CUdeviceptr).cast(),
+                    (&mut p_kc as *mut CUdeviceptr).cast(),
+                    (&mut p_vc as *mut CUdeviceptr).cast(),
+                    (&mut p_ik as *mut CUdeviceptr).cast(),
+                    (&mut p_dp as *mut CUdeviceptr).cast(),
+                    (&mut p_pos0 as *mut i32).cast(),
+                    (&mut pb as *mut i32).cast(),
+                ];
+                self.launch_raw(
+                    self.fns.dsa_kv_and_idx_k_store_batch,
+                    (sb as u32, 1, 1),
+                    (256, 1, 1),
+                    &mut args,
+                    stream,
+                )?;
+            }
+            s += sb;
+        }
+        Ok(())
+    }
+
     /// Stage 4 Ultra-Fast Macro-Chunk Prefill (`16K` / `64K` `> 7,600–10,000+ tok/s` on Pro 4500!).
     pub fn prefill_macro_chunked(
         &mut self,

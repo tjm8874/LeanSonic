@@ -94,6 +94,52 @@ def irPatternVerifyWindowLen1297 : U64Expr :=
 def irPatternCycleMinMatch1297 : U64Expr :=
   .max (.satMul (.lit 2) (.var "period")) (.satAdd (.var "period") (.lit 2))
 
+-- ============================================================================
+-- 3b. Issue #1349: Inkling-2 Pattern Cap & NemoChonk Deferred MTP KV Sync
+-- ============================================================================
+
+def ink2PatternMaxDraftSpec1349
+    (maxSpecTokens spilledCap remSteps remCtx shortCap : Nat)
+    (isGreedy hasGrammarConflict isSpilled : Bool) : Nat :=
+  if isGreedy && (!hasGrammarConflict) && decide (2 ≤ maxSpecTokens) &&
+     decide (2 ≤ remSteps) && decide (2 ≤ remCtx) then
+    let baseCap := maxSpecTokens - 1
+    let tierCap := if isSpilled then Nat.min spilledCap baseCap else baseCap
+    Nat.min tierCap (Nat.min (remSteps - 1) (Nat.min (remCtx - 1) shortCap))
+  else
+    0
+
+def ncMtpShouldDeferSyncSpec1349
+    (usedPattern hasMacroScratch : Bool) (pendingLen maxBatch : Nat) : Bool :=
+  usedPattern && hasMacroScratch && decide (pendingLen < maxBatch)
+
+def ncMtpNeedsFlushSpec1349
+    (usedPattern : Bool) (pendingLen maxBatch : Nat) : Bool :=
+  decide (0 < pendingLen) && ((!usedPattern) || decide (maxBatch ≤ pendingLen))
+
+def irInk2PatternMaxDraft1349 : U64Expr :=
+  .ite
+    (.and
+      (.and (.and (.var "is_greedy") (.not (.var "has_grammar_conflict")))
+            (.le (.lit 2) (.var "max_spec_tokens")))
+      (.and (.le (.lit 2) (.var "rem_steps"))
+            (.le (.lit 2) (.var "rem_ctx"))))
+    (.letU64 "base_cap" (.satSub (.var "max_spec_tokens") (.lit 1))
+      (.letU64 "tier_cap"
+        (.ite (.var "is_spilled") (.min (.var "spilled_cap") (.var "base_cap")) (.var "base_cap"))
+        (.min (.var "tier_cap")
+          (.min (.satSub (.var "rem_steps") (.lit 1))
+            (.min (.satSub (.var "rem_ctx") (.lit 1)) (.var "short_cap"))))))
+    (.lit 0)
+
+def irNcMtpShouldDeferSync1349 : BoolExpr :=
+  .and (.and (.var "used_pattern") (.var "has_macro_scratch"))
+       (.lt (.var "pending_len") (.var "max_batch"))
+
+def irNcMtpNeedsFlush1349 : BoolExpr :=
+  .and (.lt (.lit 0) (.var "pending_len"))
+       (.or (.not (.var "used_pattern")) (.le (.var "max_batch") (.var "pending_len")))
+
 def patternExtrap1297Fns : List FnDecl :=
   [ { name := "pattern_extrap_enabled_1297_ir"
       doc := "SSOT #1297: fail-closed greedy/grammar/ctx guard for pattern extrapolation (`!is_greedy => false`)."
@@ -115,6 +161,27 @@ def patternExtrap1297Fns : List FnDecl :=
       doc := "SSOT #1297: minimum confirmed suffix length `max(2 * period, period + 2)` for periodic cycle."
       params := [("period", .u64)]
       body := .retU64 irPatternCycleMinMatch1297 }
+  , { name := "ink2_pattern_max_draft_1349_ir"
+      doc := "SSOT #1349: bounded Inkling-2 greedy pattern draft cap (`0` if non-greedy, grammar-conflict, or <2 rem)."
+      params :=
+        [ ("max_spec_tokens", .u64)
+        , ("spilled_cap", .u64)
+        , ("rem_steps", .u64)
+        , ("rem_ctx", .u64)
+        , ("short_cap", .u64)
+        , ("is_greedy", .bool)
+        , ("has_grammar_conflict", .bool)
+        , ("is_spilled", .bool)
+        ]
+      body := .retU64 irInk2PatternMaxDraft1349 }
+  , { name := "nc_mtp_should_defer_sync_1349_ir"
+      doc := "SSOT #1349: defer serial B=1 MTP KV sync during NemoChonk pattern steps when macro scratch is present."
+      params := [("used_pattern", .bool), ("has_macro_scratch", .bool), ("pending_len", .u64), ("max_batch", .u64)]
+      body := .retBool irNcMtpShouldDeferSync1349 }
+  , { name := "nc_mtp_needs_flush_1349_ir"
+      doc := "SSOT #1349: force batched MTP KV catch-up flush before native MTP resumes or when pending queue is full."
+      params := [("used_pattern", .bool), ("pending_len", .u64), ("max_batch", .u64)]
+      body := .retBool irNcMtpNeedsFlush1349 }
   ]
 
 -- ============================================================================
@@ -221,5 +288,122 @@ theorem ir_pattern_extrap_1297_exact
       LeanSonic.Core.HardwareAxioms.u64MaxNat, Env.bindU64, evalU64]
   · simp [irPatternCycleMinMatch1297, patternCycleMinMatchSpec1297,
       LeanSonic.Core.HardwareAxioms.u64MaxNat, evalU64]
+
+-- ============================================================================
+-- 5. Issue #1349 Formal Proofs: Inkling-2 Pattern Cap & NemoChonk Deferred MTP
+-- ============================================================================
+
+/-- **Inkling-2 Non-Greedy / Grammar Conflict / Context-Exhausted Fail-Closed Theorem (`#1349`)**. -/
+theorem ink2_pattern_max_draft_non_greedy_zero_1349
+    (maxSpecTokens spilledCap remSteps remCtx shortCap : Nat)
+    (isGreedy hasGrammarConflict isSpilled : Bool) :
+    (isGreedy = false →
+      ink2PatternMaxDraftSpec1349 maxSpecTokens spilledCap remSteps remCtx shortCap
+        isGreedy hasGrammarConflict isSpilled = 0) ∧
+    (hasGrammarConflict = true →
+      ink2PatternMaxDraftSpec1349 maxSpecTokens spilledCap remSteps remCtx shortCap
+        isGreedy hasGrammarConflict isSpilled = 0) ∧
+    (remCtx < 2 →
+      ink2PatternMaxDraftSpec1349 maxSpecTokens spilledCap remSteps remCtx shortCap
+        isGreedy hasGrammarConflict isSpilled = 0) := by
+  unfold ink2PatternMaxDraftSpec1349
+  refine ⟨?_, ?_, ?_⟩
+  · intro h; simp [h]
+  · intro h; simp [h]
+  · intro h
+    have hNot : ¬ 2 ≤ remCtx := Nat.not_le_of_lt h
+    simp [hNot]
+
+/-- **Inkling-2 Pattern Draft Window Bound Theorem (`#1349`)**:
+    When `maxSpecTokens ≥ 2`, `remSteps ≥ 2`, `remCtx ≥ 2`, the resulting draft length `d`
+    satisfies `1 + d ≤ maxSpecTokens`, `1 + d ≤ remSteps`, `1 + d ≤ remCtx`, and `d ≤ shortCap`. -/
+theorem ink2_pattern_max_draft_bounds_1349
+    (maxSpecTokens spilledCap remSteps remCtx shortCap : Nat)
+    (isGreedy hasGrammarConflict isSpilled : Bool)
+    (hMs : 2 ≤ maxSpecTokens) (hRs : 2 ≤ remSteps) (hRc : 2 ≤ remCtx) :
+    let d := ink2PatternMaxDraftSpec1349 maxSpecTokens spilledCap remSteps remCtx shortCap
+               isGreedy hasGrammarConflict isSpilled
+    1 + d ≤ maxSpecTokens ∧ 1 + d ≤ remSteps ∧ 1 + d ≤ remCtx ∧ d ≤ shortCap := by
+  unfold ink2PatternMaxDraftSpec1349
+  dsimp only
+  by_cases hEn : isGreedy && (!hasGrammarConflict) && decide (2 ≤ maxSpecTokens) &&
+                 decide (2 ≤ remSteps) && decide (2 ≤ remCtx)
+  · simp only [hEn, ↓reduceIte]
+    have hTierLe : (if isSpilled then Nat.min spilledCap (maxSpecTokens - 1) else maxSpecTokens - 1) ≤ maxSpecTokens - 1 := by
+      cases isSpilled <;> simp [Nat.min_le_right]
+    have hD1 : Nat.min (if isSpilled then Nat.min spilledCap (maxSpecTokens - 1) else maxSpecTokens - 1)
+                 (Nat.min (remSteps - 1) (Nat.min (remCtx - 1) shortCap)) ≤ maxSpecTokens - 1 :=
+      Nat.le_trans (Nat.min_le_left _ _) hTierLe
+    have hD2 : Nat.min (if isSpilled then Nat.min spilledCap (maxSpecTokens - 1) else maxSpecTokens - 1)
+                 (Nat.min (remSteps - 1) (Nat.min (remCtx - 1) shortCap)) ≤ remSteps - 1 :=
+      Nat.le_trans (Nat.min_le_right _ _) (Nat.min_le_left _ _)
+    have hD3 : Nat.min (if isSpilled then Nat.min spilledCap (maxSpecTokens - 1) else maxSpecTokens - 1)
+                 (Nat.min (remSteps - 1) (Nat.min (remCtx - 1) shortCap)) ≤ remCtx - 1 :=
+      Nat.le_trans (Nat.min_le_right _ _) (Nat.le_trans (Nat.min_le_right _ _) (Nat.min_le_left _ _))
+    have hD4 : Nat.min (if isSpilled then Nat.min spilledCap (maxSpecTokens - 1) else maxSpecTokens - 1)
+                 (Nat.min (remSteps - 1) (Nat.min (remCtx - 1) shortCap)) ≤ shortCap :=
+      Nat.le_trans (Nat.min_le_right _ _) (Nat.le_trans (Nat.min_le_right _ _) (Nat.min_le_right _ _))
+    omega
+  · simp [hEn]
+    omega
+
+/-- **NemoChonk Deferred MTP KV Cursor Conservation Theorem (`#1349`)**:
+    Deferring `k` committed tokens keeps `kvPos + (pendingLen + k) = (kvPos + pendingLen) + k ≤ targetPos + k`
+    and `kvPos ≤ targetPos + k`. -/
+theorem nc_mtp_defer_preserves_cursor_1349
+    (kvPos pendingLen targetPos k : Nat)
+    (hInv : kvPos + pendingLen ≤ targetPos) :
+    kvPos + (pendingLen + k) ≤ targetPos + k ∧ kvPos ≤ targetPos + k := by
+  omega
+
+/-- **NemoChonk Batched MTP KV Catch-Up Exactness Theorem (`#1349`)**:
+    Flushing all `pendingLen` deferred tokens yields `kvPos' = kvPos + pendingLen = committedPos`
+    with `pendingLen' = 0` before native MTP drafting resumes. -/
+theorem nc_mtp_flush_catches_up_exact_1349
+    (kvPos pendingLen committedPos : Nat)
+    (hExact : kvPos + pendingLen = committedPos) :
+    let kvPos' := kvPos + pendingLen
+    let pendingLen' := 0
+    kvPos' = committedPos ∧ kvPos' + pendingLen' = committedPos := by
+  dsimp only
+  omega
+
+/-- **NemoChonk Native MTP Resume Forces Catch-Up Flush Theorem (`#1349`)**:
+    Whenever `usedPattern = false` (returning to native MTP) and `pendingLen > 0`,
+    `ncMtpNeedsFlushSpec1349` is unconditionally `true`. -/
+theorem nc_mtp_non_pattern_forces_flush_1349
+    (pendingLen maxBatch : Nat) (hPos : 0 < pendingLen) :
+    ncMtpNeedsFlushSpec1349 false pendingLen maxBatch = true := by
+  unfold ncMtpNeedsFlushSpec1349
+  simp [hPos]
+
+/-- **LowRustIR Evaluation Soundness for all 3 `#1349` Functions**: -/
+theorem ir_pattern_extrap_1349_exact
+    (maxSpecTokens spilledCap remSteps remCtx shortCap pendingLen maxBatch : Nat)
+    (isGreedy hasGrammarConflict isSpilled usedPattern hasMacroScratch : Bool) :
+    let env : Env :=
+      { u64Val := fun s =>
+          match s with
+          | "max_spec_tokens" => maxSpecTokens | "spilled_cap" => spilledCap
+          | "rem_steps" => remSteps | "rem_ctx" => remCtx | "short_cap" => shortCap
+          | "pending_len" => pendingLen | "max_batch" => maxBatch | _ => 0
+        boolVal := fun s =>
+          match s with
+          | "is_greedy" => isGreedy | "has_grammar_conflict" => hasGrammarConflict
+          | "is_spilled" => isSpilled | "used_pattern" => usedPattern
+          | "has_macro_scratch" => hasMacroScratch | _ => false }
+    evalU64 env irInk2PatternMaxDraft1349 =
+      ink2PatternMaxDraftSpec1349 maxSpecTokens spilledCap remSteps remCtx shortCap
+        isGreedy hasGrammarConflict isSpilled ∧
+    evalBool env irNcMtpShouldDeferSync1349 =
+      ncMtpShouldDeferSyncSpec1349 usedPattern hasMacroScratch pendingLen maxBatch ∧
+    evalBool env irNcMtpNeedsFlush1349 =
+      ncMtpNeedsFlushSpec1349 usedPattern pendingLen maxBatch := by
+  refine ⟨?_, ?_, ?_⟩
+  · cases isGreedy <;> cases hasGrammarConflict <;> cases isSpilled <;>
+      simp [irInk2PatternMaxDraft1349, ink2PatternMaxDraftSpec1349,
+        LeanSonic.Core.HardwareAxioms.u64MaxNat, Env.bindU64, evalU64, evalBool, and_assoc]
+  · simp [irNcMtpShouldDeferSync1349, ncMtpShouldDeferSyncSpec1349, evalBool, evalU64]
+  · simp [irNcMtpNeedsFlush1349, ncMtpNeedsFlushSpec1349, evalBool, evalU64]
 
 end LeanSonic.Proofs.SpecVerify.PatternExtrap1297
