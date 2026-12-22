@@ -1985,7 +1985,67 @@ impl Qwen4GpuEngine {
                 return Err(err);
             }
         }
-        let ids_res = if need_remapped {
+        let use_resident_first = crate::generated_low_ir::q4_moe_resident_first_1351_ir(
+            self.hot_env.moe_resident_first,
+            has_dma,
+            hits as u64,
+            !fp32_exact,
+        );
+        let mut rf_ptrs: Option<(CUdeviceptr, CUdeviceptr)> = None;
+        let ids_res = if use_resident_first {
+            let mut is_miss = [false; Q4_NUM_EXPERTS];
+            for &(eu, _) in to_dma {
+                is_miss[eu] = true;
+            }
+            if need_remapped {
+                // `b == 1`: `[0..8]` = full remapped (kept intact for final reduce),
+                // `[8..16]` = hit-only remapped (miss slots = `-1`), `[16..24]` = miss-only remapped.
+                let n = remapped.len();
+                unsafe {
+                    core::ptr::copy_nonoverlapping(remapped.as_ptr(), h_remapped_ptr, n);
+                    for k in 0..n {
+                        let ex = top8_host[k] as usize;
+                        let miss = ex < Q4_NUM_EXPERTS && is_miss[ex];
+                        *h_remapped_ptr.add(n + k) = if miss { -1 } else { remapped[k] };
+                        *h_remapped_ptr.add(2 * n + k) = if miss { remapped[k] } else { -1 };
+                    }
+                    rf_ptrs = Some((d_remapped + (n * 4) as u64, d_remapped + (2 * n * 4) as u64));
+                    check_cu(
+                        (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                            d_remapped,
+                            h_remapped_ptr.cast(),
+                            3 * n * 4,
+                            self.ctx.compute_stream,
+                        ),
+                        "HtoDAsync(unified_remapped_rf)",
+                    )
+                }
+            } else {
+                // `b >= 2`: pack `[0..256]` hit-only LUT and `[256..512]` miss-only LUT into
+                // the already-allocated `1024`-i32 `d_remapped_ids` buffer (`0 B` extra VRAM).
+                unsafe {
+                    let layer_lut = core::slice::from_raw_parts(
+                        h_lut_ptr.add(li * Q4_NUM_EXPERTS),
+                        Q4_NUM_EXPERTS,
+                    );
+                    for e in 0..Q4_NUM_EXPERTS {
+                        let sl = layer_lut[e];
+                        *h_remapped_ptr.add(e) = if is_miss[e] { -1 } else { sl };
+                        *h_remapped_ptr.add(Q4_NUM_EXPERTS + e) = if is_miss[e] { sl } else { -1 };
+                    }
+                    rf_ptrs = Some((d_remapped, d_remapped + (Q4_NUM_EXPERTS * 4) as u64));
+                    check_cu(
+                        (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                            d_remapped,
+                            h_remapped_ptr.cast(),
+                            2 * Q4_NUM_EXPERTS * 4,
+                            self.ctx.compute_stream,
+                        ),
+                        "HtoDAsync(unified_lut_rf)",
+                    )
+                }
+            }
+        } else if need_remapped {
             unsafe {
                 core::ptr::copy_nonoverlapping(remapped.as_ptr(), h_remapped_ptr, remapped.len());
                 check_cu(
@@ -2103,6 +2163,7 @@ impl Qwen4GpuEngine {
                 pf_branch,
                 c,
                 has_dma.then_some((ev_gu, ev_dn)),
+                rf_ptrs,
             )?;
         }
         if let Some(bc) = self.bevy_cache.borrow_mut().as_mut() {
@@ -2143,6 +2204,7 @@ impl Qwen4GpuEngine {
         branch_out_ptr: CUdeviceptr,
         b: usize,
         dma_events: Option<(CUevent, CUevent)>,
+        resident_first: Option<(CUdeviceptr, CUdeviceptr)>,
     ) -> Result<(), String> {
         let n_pairs = b * Q4_TOP_K;
         let max_units8 = if b == 1 {
@@ -2188,128 +2250,401 @@ impl Qwen4GpuEngine {
             ];
             self.launch_pdl(self.fns.pf_quant_nvfp4_2term, b as u32, 1, 128, &mut aq)?;
         }
-        if let Some((ev_gu, _)) = dma_events {
+        if let (Some((ev_gu, ev_dn)), Some((rf_hits_ptr, rf_misses_ptr))) =
+            (dma_events, resident_first)
+        {
+            // Issue #1351 (#1319 rollout): Resident-First Wave 1 executes VRAM-hit experts (W1 + quant + W2)
+            // BEFORE waiting on PCIe H2D (`ev_gu`/`ev_dn`), overlapping hit compute with miss transfer (`0-ULP`).
+            let (et_w1, lut_w1, et_w2, lut_w2) = if b == 1 {
+                (rf_hits_ptr, 0u64, rf_misses_ptr, 0u64)
+            } else {
+                (eff_et, rf_hits_ptr, eff_et, rf_misses_ptr)
+            };
+            // Wave 1 (Resident VRAM hits): UP -> QUANT -> DOWN (no PCIe event wait!)
+            {
+                let (
+                    mut gu,
+                    mut gusc,
+                    mut gusc2,
+                    mut xc,
+                    mut xs,
+                    mut xg,
+                    mut eo,
+                    mut et,
+                    mut es,
+                    mut mb,
+                    mut lut,
+                ) = (
+                    gate_up,
+                    gate_up_sc,
+                    gate_up_sc2,
+                    x_codes,
+                    x_sc,
+                    x_gs,
+                    eff_eo,
+                    et_w1,
+                    eff_es,
+                    mid_buf_ptr,
+                    lut_w1,
+                );
+                let mut a1: [*mut c_void; 11] = [
+                    (&mut gu as *mut CUdeviceptr).cast(),
+                    (&mut gusc as *mut CUdeviceptr).cast(),
+                    (&mut gusc2 as *mut CUdeviceptr).cast(),
+                    (&mut xc as *mut CUdeviceptr).cast(),
+                    (&mut xs as *mut CUdeviceptr).cast(),
+                    (&mut xg as *mut CUdeviceptr).cast(),
+                    (&mut eo as *mut CUdeviceptr).cast(),
+                    (&mut et as *mut CUdeviceptr).cast(),
+                    (&mut es as *mut CUdeviceptr).cast(),
+                    (&mut mb as *mut CUdeviceptr).cast(),
+                    (&mut lut as *mut CUdeviceptr).cast(),
+                ];
+                self.launch_pdl(
+                    self.fns.vf_moe_nvfp4_up_mxf4_n8,
+                    (Q4_MOE_FF / 64) as u32,
+                    max_units8,
+                    128,
+                    &mut a1,
+                )?;
+            }
+            {
+                let (mut sp, mut oc, mut os, mut og, mut nr, mut cl, mut bf) = (
+                    mid_buf_ptr,
+                    mid_codes,
+                    mid_sc,
+                    mid_gs,
+                    n_pairs as i32,
+                    Q4_MOE_FF as i32,
+                    1i32,
+                );
+                let mut aq: [*mut c_void; 7] = [
+                    (&mut sp as *mut CUdeviceptr).cast(),
+                    (&mut oc as *mut CUdeviceptr).cast(),
+                    (&mut os as *mut CUdeviceptr).cast(),
+                    (&mut og as *mut CUdeviceptr).cast(),
+                    (&mut nr as *mut i32).cast(),
+                    (&mut cl as *mut i32).cast(),
+                    (&mut bf as *mut i32).cast(),
+                ];
+                self.launch_pdl(
+                    self.fns.pf_quant_nvfp4_2term,
+                    (n_pairs as u32).div_ceil(4),
+                    1,
+                    128,
+                    &mut aq,
+                )?;
+            }
+            {
+                let (
+                    mut dn,
+                    mut dnsc,
+                    mut mc,
+                    mut ms,
+                    mut mg,
+                    mut eo,
+                    mut et,
+                    mut es,
+                    mut bp,
+                    mut lut,
+                ) = (
+                    down,
+                    down_sc,
+                    mid_codes,
+                    mid_sc,
+                    mid_gs,
+                    eff_eo,
+                    et_w1,
+                    eff_es,
+                    down_part_ptr,
+                    lut_w1,
+                );
+                let mut a2: [*mut c_void; 10] = [
+                    (&mut dn as *mut CUdeviceptr).cast(),
+                    (&mut dnsc as *mut CUdeviceptr).cast(),
+                    (&mut mc as *mut CUdeviceptr).cast(),
+                    (&mut ms as *mut CUdeviceptr).cast(),
+                    (&mut mg as *mut CUdeviceptr).cast(),
+                    (&mut eo as *mut CUdeviceptr).cast(),
+                    (&mut et as *mut CUdeviceptr).cast(),
+                    (&mut es as *mut CUdeviceptr).cast(),
+                    (&mut bp as *mut CUdeviceptr).cast(),
+                    (&mut lut as *mut CUdeviceptr).cast(),
+                ];
+                self.launch_pdl(
+                    self.fns.vf_moe_nvfp4_down_mxf4_n8,
+                    (Q4_D / 64) as u32,
+                    max_units8,
+                    128,
+                    &mut a2,
+                )?;
+            }
+            // Wave 2 (PCIe misses): wait ev_gu -> UP -> QUANT -> wait ev_dn -> DOWN
             unsafe {
                 check_cu(
                     (self.ctx.api.cuStreamWaitEvent)(self.ctx.compute_stream, ev_gu, 0),
-                    "cuStreamWaitEvent(unified_mxf4_gu)",
+                    "cuStreamWaitEvent(unified_mxf4_gu_rf)",
                 )?;
             }
-        }
-        {
-            let (
-                mut gu,
-                mut gusc,
-                mut gusc2,
-                mut xc,
-                mut xs,
-                mut xg,
-                mut eo,
-                mut et,
-                mut es,
-                mut mb,
-                mut lut,
-            ) = (
-                gate_up,
-                gate_up_sc,
-                gate_up_sc2,
-                x_codes,
-                x_sc,
-                x_gs,
-                eff_eo,
-                eff_et,
-                eff_es,
-                mid_buf_ptr,
-                slot_lut_ptr,
-            );
-            let mut a1: [*mut c_void; 11] = [
-                (&mut gu as *mut CUdeviceptr).cast(),
-                (&mut gusc as *mut CUdeviceptr).cast(),
-                (&mut gusc2 as *mut CUdeviceptr).cast(),
-                (&mut xc as *mut CUdeviceptr).cast(),
-                (&mut xs as *mut CUdeviceptr).cast(),
-                (&mut xg as *mut CUdeviceptr).cast(),
-                (&mut eo as *mut CUdeviceptr).cast(),
-                (&mut et as *mut CUdeviceptr).cast(),
-                (&mut es as *mut CUdeviceptr).cast(),
-                (&mut mb as *mut CUdeviceptr).cast(),
-                (&mut lut as *mut CUdeviceptr).cast(),
-            ];
-            self.launch_pdl(
-                self.fns.vf_moe_nvfp4_up_mxf4_n8,
-                (Q4_MOE_FF / 64) as u32,
-                max_units8,
-                128,
-                &mut a1,
-            )?;
-        }
-        {
-            let (mut sp, mut oc, mut os, mut og, mut nr, mut cl, mut bf) = (
-                mid_buf_ptr,
-                mid_codes,
-                mid_sc,
-                mid_gs,
-                n_pairs as i32,
-                Q4_MOE_FF as i32,
-                1i32,
-            );
-            let mut aq: [*mut c_void; 7] = [
-                (&mut sp as *mut CUdeviceptr).cast(),
-                (&mut oc as *mut CUdeviceptr).cast(),
-                (&mut os as *mut CUdeviceptr).cast(),
-                (&mut og as *mut CUdeviceptr).cast(),
-                (&mut nr as *mut i32).cast(),
-                (&mut cl as *mut i32).cast(),
-                (&mut bf as *mut i32).cast(),
-            ];
-            self.launch_pdl(
-                self.fns.pf_quant_nvfp4_2term,
-                (n_pairs as u32).div_ceil(4),
-                1,
-                128,
-                &mut aq,
-            )?;
-        }
-        if let Some((_, ev_dn)) = dma_events {
+            {
+                let (
+                    mut gu,
+                    mut gusc,
+                    mut gusc2,
+                    mut xc,
+                    mut xs,
+                    mut xg,
+                    mut eo,
+                    mut et,
+                    mut es,
+                    mut mb,
+                    mut lut,
+                ) = (
+                    gate_up,
+                    gate_up_sc,
+                    gate_up_sc2,
+                    x_codes,
+                    x_sc,
+                    x_gs,
+                    eff_eo,
+                    et_w2,
+                    eff_es,
+                    mid_buf_ptr,
+                    lut_w2,
+                );
+                let mut a1: [*mut c_void; 11] = [
+                    (&mut gu as *mut CUdeviceptr).cast(),
+                    (&mut gusc as *mut CUdeviceptr).cast(),
+                    (&mut gusc2 as *mut CUdeviceptr).cast(),
+                    (&mut xc as *mut CUdeviceptr).cast(),
+                    (&mut xs as *mut CUdeviceptr).cast(),
+                    (&mut xg as *mut CUdeviceptr).cast(),
+                    (&mut eo as *mut CUdeviceptr).cast(),
+                    (&mut et as *mut CUdeviceptr).cast(),
+                    (&mut es as *mut CUdeviceptr).cast(),
+                    (&mut mb as *mut CUdeviceptr).cast(),
+                    (&mut lut as *mut CUdeviceptr).cast(),
+                ];
+                self.launch_pdl(
+                    self.fns.vf_moe_nvfp4_up_mxf4_n8,
+                    (Q4_MOE_FF / 64) as u32,
+                    max_units8,
+                    128,
+                    &mut a1,
+                )?;
+            }
+            {
+                let (mut sp, mut oc, mut os, mut og, mut nr, mut cl, mut bf) = (
+                    mid_buf_ptr,
+                    mid_codes,
+                    mid_sc,
+                    mid_gs,
+                    n_pairs as i32,
+                    Q4_MOE_FF as i32,
+                    1i32,
+                );
+                let mut aq: [*mut c_void; 7] = [
+                    (&mut sp as *mut CUdeviceptr).cast(),
+                    (&mut oc as *mut CUdeviceptr).cast(),
+                    (&mut os as *mut CUdeviceptr).cast(),
+                    (&mut og as *mut CUdeviceptr).cast(),
+                    (&mut nr as *mut i32).cast(),
+                    (&mut cl as *mut i32).cast(),
+                    (&mut bf as *mut i32).cast(),
+                ];
+                self.launch_pdl(
+                    self.fns.pf_quant_nvfp4_2term,
+                    (n_pairs as u32).div_ceil(4),
+                    1,
+                    128,
+                    &mut aq,
+                )?;
+            }
             unsafe {
                 check_cu(
                     (self.ctx.api.cuStreamWaitEvent)(self.ctx.compute_stream, ev_dn, 0),
-                    "cuStreamWaitEvent(unified_mxf4_dn)",
+                    "cuStreamWaitEvent(unified_mxf4_dn_rf)",
                 )?;
             }
-        }
-        {
-            let (mut dn, mut dnsc, mut mc, mut ms, mut mg, mut eo, mut et, mut es, mut bp, mut lut) = (
-                down,
-                down_sc,
-                mid_codes,
-                mid_sc,
-                mid_gs,
-                eff_eo,
-                eff_et,
-                eff_es,
-                down_part_ptr,
-                slot_lut_ptr,
-            );
-            let mut a2: [*mut c_void; 10] = [
-                (&mut dn as *mut CUdeviceptr).cast(),
-                (&mut dnsc as *mut CUdeviceptr).cast(),
-                (&mut mc as *mut CUdeviceptr).cast(),
-                (&mut ms as *mut CUdeviceptr).cast(),
-                (&mut mg as *mut CUdeviceptr).cast(),
-                (&mut eo as *mut CUdeviceptr).cast(),
-                (&mut et as *mut CUdeviceptr).cast(),
-                (&mut es as *mut CUdeviceptr).cast(),
-                (&mut bp as *mut CUdeviceptr).cast(),
-                (&mut lut as *mut CUdeviceptr).cast(),
-            ];
-            self.launch_pdl(
-                self.fns.vf_moe_nvfp4_down_mxf4_n8,
-                (Q4_D / 64) as u32,
-                max_units8,
-                128,
-                &mut a2,
-            )?;
+            {
+                let (
+                    mut dn,
+                    mut dnsc,
+                    mut mc,
+                    mut ms,
+                    mut mg,
+                    mut eo,
+                    mut et,
+                    mut es,
+                    mut bp,
+                    mut lut,
+                ) = (
+                    down,
+                    down_sc,
+                    mid_codes,
+                    mid_sc,
+                    mid_gs,
+                    eff_eo,
+                    et_w2,
+                    eff_es,
+                    down_part_ptr,
+                    lut_w2,
+                );
+                let mut a2: [*mut c_void; 10] = [
+                    (&mut dn as *mut CUdeviceptr).cast(),
+                    (&mut dnsc as *mut CUdeviceptr).cast(),
+                    (&mut mc as *mut CUdeviceptr).cast(),
+                    (&mut ms as *mut CUdeviceptr).cast(),
+                    (&mut mg as *mut CUdeviceptr).cast(),
+                    (&mut eo as *mut CUdeviceptr).cast(),
+                    (&mut et as *mut CUdeviceptr).cast(),
+                    (&mut es as *mut CUdeviceptr).cast(),
+                    (&mut bp as *mut CUdeviceptr).cast(),
+                    (&mut lut as *mut CUdeviceptr).cast(),
+                ];
+                self.launch_pdl(
+                    self.fns.vf_moe_nvfp4_down_mxf4_n8,
+                    (Q4_D / 64) as u32,
+                    max_units8,
+                    128,
+                    &mut a2,
+                )?;
+            }
+        } else {
+            if let Some((ev_gu, _)) = dma_events {
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuStreamWaitEvent)(self.ctx.compute_stream, ev_gu, 0),
+                        "cuStreamWaitEvent(unified_mxf4_gu)",
+                    )?;
+                }
+            }
+            {
+                let (
+                    mut gu,
+                    mut gusc,
+                    mut gusc2,
+                    mut xc,
+                    mut xs,
+                    mut xg,
+                    mut eo,
+                    mut et,
+                    mut es,
+                    mut mb,
+                    mut lut,
+                ) = (
+                    gate_up,
+                    gate_up_sc,
+                    gate_up_sc2,
+                    x_codes,
+                    x_sc,
+                    x_gs,
+                    eff_eo,
+                    eff_et,
+                    eff_es,
+                    mid_buf_ptr,
+                    slot_lut_ptr,
+                );
+                let mut a1: [*mut c_void; 11] = [
+                    (&mut gu as *mut CUdeviceptr).cast(),
+                    (&mut gusc as *mut CUdeviceptr).cast(),
+                    (&mut gusc2 as *mut CUdeviceptr).cast(),
+                    (&mut xc as *mut CUdeviceptr).cast(),
+                    (&mut xs as *mut CUdeviceptr).cast(),
+                    (&mut xg as *mut CUdeviceptr).cast(),
+                    (&mut eo as *mut CUdeviceptr).cast(),
+                    (&mut et as *mut CUdeviceptr).cast(),
+                    (&mut es as *mut CUdeviceptr).cast(),
+                    (&mut mb as *mut CUdeviceptr).cast(),
+                    (&mut lut as *mut CUdeviceptr).cast(),
+                ];
+                self.launch_pdl(
+                    self.fns.vf_moe_nvfp4_up_mxf4_n8,
+                    (Q4_MOE_FF / 64) as u32,
+                    max_units8,
+                    128,
+                    &mut a1,
+                )?;
+            }
+            {
+                let (mut sp, mut oc, mut os, mut og, mut nr, mut cl, mut bf) = (
+                    mid_buf_ptr,
+                    mid_codes,
+                    mid_sc,
+                    mid_gs,
+                    n_pairs as i32,
+                    Q4_MOE_FF as i32,
+                    1i32,
+                );
+                let mut aq: [*mut c_void; 7] = [
+                    (&mut sp as *mut CUdeviceptr).cast(),
+                    (&mut oc as *mut CUdeviceptr).cast(),
+                    (&mut os as *mut CUdeviceptr).cast(),
+                    (&mut og as *mut CUdeviceptr).cast(),
+                    (&mut nr as *mut i32).cast(),
+                    (&mut cl as *mut i32).cast(),
+                    (&mut bf as *mut i32).cast(),
+                ];
+                self.launch_pdl(
+                    self.fns.pf_quant_nvfp4_2term,
+                    (n_pairs as u32).div_ceil(4),
+                    1,
+                    128,
+                    &mut aq,
+                )?;
+            }
+            if let Some((_, ev_dn)) = dma_events {
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuStreamWaitEvent)(self.ctx.compute_stream, ev_dn, 0),
+                        "cuStreamWaitEvent(unified_mxf4_dn)",
+                    )?;
+                }
+            }
+            {
+                let (
+                    mut dn,
+                    mut dnsc,
+                    mut mc,
+                    mut ms,
+                    mut mg,
+                    mut eo,
+                    mut et,
+                    mut es,
+                    mut bp,
+                    mut lut,
+                ) = (
+                    down,
+                    down_sc,
+                    mid_codes,
+                    mid_sc,
+                    mid_gs,
+                    eff_eo,
+                    eff_et,
+                    eff_es,
+                    down_part_ptr,
+                    slot_lut_ptr,
+                );
+                let mut a2: [*mut c_void; 10] = [
+                    (&mut dn as *mut CUdeviceptr).cast(),
+                    (&mut dnsc as *mut CUdeviceptr).cast(),
+                    (&mut mc as *mut CUdeviceptr).cast(),
+                    (&mut ms as *mut CUdeviceptr).cast(),
+                    (&mut mg as *mut CUdeviceptr).cast(),
+                    (&mut eo as *mut CUdeviceptr).cast(),
+                    (&mut et as *mut CUdeviceptr).cast(),
+                    (&mut es as *mut CUdeviceptr).cast(),
+                    (&mut bp as *mut CUdeviceptr).cast(),
+                    (&mut lut as *mut CUdeviceptr).cast(),
+                ];
+                self.launch_pdl(
+                    self.fns.vf_moe_nvfp4_down_mxf4_n8,
+                    (Q4_D / 64) as u32,
+                    max_units8,
+                    128,
+                    &mut a2,
+                )?;
+            }
         }
         if slot_lut_ptr != 0 {
             let (mut bp, mut tw, mut ti, mut dsc2, mut so, mut sg, mut bo, mut lut) = (

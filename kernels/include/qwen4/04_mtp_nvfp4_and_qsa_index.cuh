@@ -1977,6 +1977,8 @@ extern "C" __global__ void __launch_bounds__(128, 4) q4_vf_moe_nvfp4_up_mxf4_n8(
         __syncthreads();
 
         const int w_exp = (!solo_direct && slot_lut != nullptr) ? slot_lut[exp] : exp;
+        // Issue #1351 (#1319 rollout): skip masked slots (`< 0`) so Resident-First wave 1 & miss wave 2 partition cleanly (`0-ULP`).
+        if (w_exp < 0) continue;
         const float g_sc2 = gate_up_sc2[w_exp * 2 + 0];
         const float u_sc2 = gate_up_sc2[w_exp * 2 + 1];
 
@@ -2190,6 +2192,8 @@ extern "C" __global__ void __launch_bounds__(128, 5) q4_vf_moe_nvfp4_down_mxf4_n
         const int w_loc = tid >> 1;     // 0..63
         const int wq2 = tid & 1;        // 0..1
         const int w_exp = (!solo_direct && slot_lut != nullptr) ? slot_lut[exp] : exp;
+        // Issue #1351 (#1319 rollout): skip masked slots (`< 0`) so Resident-First wave 1 & miss wave 2 partition cleanly (`0-ULP`).
+        if (w_exp < 0) continue;
         const size_t w_row_glob = static_cast<size_t>(w_exp) * kQ4D + static_cast<size_t>(bn + w_loc);
         const int w_swz = wq2 ^ ((w_loc >> 2) & 1);
         const size_t wsc_row_glob = (tid < 64) ? (static_cast<size_t>(w_exp) * kQ4D + static_cast<size_t>(bn + tid)) : 0u;

@@ -663,6 +663,7 @@ pub struct Qwen4DFlash2Drafter {
     pub step_tau: f32,
     has_env_tau: bool,
     pub is_causal: bool,
+    pub prune_empty_splits: bool,
     pub sampling_temp: f32,
     pub sampling_top_p: f32,
     pub sampling_seed: u64,
@@ -1070,6 +1071,10 @@ impl Qwen4DFlash2Drafter {
             is_causal: std::env::var("LEANSONIC_DF2_CAUSAL")
                 .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
                 .unwrap_or(true),
+            prune_empty_splits: std::env::var("LEANSONIC_Q4_DF2_PRUNE_EMPTY_SPLITS")
+                .ok()
+                .as_deref()
+                != Some("0"),
             sampling_temp: 0.0,
             sampling_top_p: 1.0,
             sampling_seed: 42,
@@ -3198,9 +3203,12 @@ impl Qwen4DFlash2Drafter {
                 let mut psm = step_meta_ptr;
                 if df2_exceeds_limit_1153_ir(hi.saturating_sub(lo) as u64, Q4_DF2_DYN_SSOT as u64) {
                     let mut psp = s.attn_split.ptr;
-                    let mut a1 = args![pq, kr, vr, plo, phi, cap, kb, psp, psm, ic];
+                    let mut pe: i32 = crate::generated_low_ir::q4_df2_prune_empty_splits_1351_ir(
+                        self.prune_empty_splits,
+                    ) as i32;
+                    let mut a1 = args![pq, kr, vr, plo, phi, cap, kb, psp, psm, ic, pe];
                     self.launch(stream, self.fns.attn_gqa8x8_split, (2, 16, 2), 512, &mut a1)?;
-                    let mut a2 = args![psp, pxq, pxs];
+                    let mut a2 = args![psp, pxq, pxs, plo, phi, psm, pe];
                     self.launch(
                         stream,
                         self.fns.attn_gqa8x8_merge,
@@ -4600,6 +4608,173 @@ mod df2_ring_park_tests_694 {
                 am - bm,
                 (am / bm - 1.0) * 100.0
             );
+        }
+    }
+
+    /// Physical Blackwell (`sm_120a`) `0-ULP` & `N=6` ABBA verification for `#1351` Part B:
+    /// Qwen4 DFlash-2 Split-KV empty-split pruning (`#1272` rollout) across short/empty-split
+    /// and full-split KV ranges (`total ∈ {9, 17, 40, 120, 200, 520, 1024, 2048}`).
+    #[test]
+    #[ignore = "requires physical Blackwell GPU and canonical Qwen4 + DFlash2 weights"]
+    fn gpu_1351_qwen4_df2_prune_empty_splits_0ulp_abba() {
+        use std::path::Path;
+        let wdir = std::env::var("Q4_MODEL_DIR")
+            .unwrap_or_else(|_| "/models/canonical/qwen4-35b-a3b-nvfp4".to_string());
+        let df2_dir = std::env::var("Q4_DF2_DIR")
+            .unwrap_or_else(|_| "/models/canonical/qwen4-35b-a3b-dflash2".to_string());
+        let rounds: usize = std::env::var("BENCH_1351_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let mut eng = crate::qwen4_gpu::Qwen4GpuEngine::load_from_dir(Path::new(&wdir), 4096)
+            .expect("load Q4");
+        let _ = eng
+            .load_dflash2(Some(Path::new(&df2_dir)))
+            .expect("load_dflash2");
+        let df2 = eng.dflash2.as_mut().expect("dflash2");
+        let stream = df2.ctx.compute_stream;
+        // Fill Q, K, V with deterministic non-zero floats/bf16.
+        let q_len = Q4_DF2_BLOCK * Q4_DF2_Q;
+        let mut q_host = vec![0.0f32; q_len];
+        for (i, v) in q_host.iter_mut().enumerate() {
+            *v = (((i.wrapping_mul(2654435761) >> 16) & 0xFFFF) as f32 / 32768.0 - 1.0) * 0.25;
+        }
+        let q_bytes: &[u8] =
+            unsafe { core::slice::from_raw_parts(q_host.as_ptr().cast(), q_len * 4) };
+        df2.scr.q.copy_from_host_bytes_fenced(q_bytes).unwrap();
+        let kv_bytes = df2.k_ring_all.byte_len;
+        let mut kv_host = vec![0u8; kv_bytes];
+        for (i, chunk) in kv_host.chunks_exact_mut(4).enumerate() {
+            let v = (((i.wrapping_mul(1103515245) >> 16) & 0xFFFF) as f32 / 32768.0 - 1.0) * 0.2;
+            if df2.kv_bf16 {
+                let b0 = (v.to_bits() >> 16) as u16;
+                let b1 = ((-v).to_bits() >> 16) as u16;
+                chunk[0..2].copy_from_slice(&b0.to_le_bytes());
+                chunk[2..4].copy_from_slice(&b1.to_le_bytes());
+            } else {
+                chunk.copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        df2.k_ring_all
+            .copy_from_host_bytes_fenced(&kv_host)
+            .unwrap();
+        df2.v_ring_all
+            .copy_from_host_bytes_fenced(&kv_host)
+            .unwrap();
+
+        let launch_pair = |df2: &Qwen4DFlash2Drafter, total: i32, prune: i32| {
+            let mut pq = df2.scr.q.ptr;
+            let mut kr = df2.k_ring_all.ptr;
+            let mut vr = df2.v_ring_all.ptr;
+            let (mut plo, mut phi, mut cap) = (0i32, total, Q4_DF2_RING as i32);
+            let (mut pxq, mut pxs, mut kb) = (df2.scr.xq.ptr, df2.scr.xs.ptr, df2.kv_bf16 as i32);
+            let (mut ic, mut psm, mut pe) = (df2.is_causal as i32, 0u64, prune);
+            let mut psp = df2.scr.attn_split.ptr;
+            let mut a1 = args![pq, kr, vr, plo, phi, cap, kb, psp, psm, ic, pe];
+            df2.launch(stream, df2.fns.attn_gqa8x8_split, (2, 16, 2), 512, &mut a1)
+                .unwrap();
+            let mut a2 = args![psp, pxq, pxs, plo, phi, psm, pe];
+            df2.launch(
+                stream,
+                df2.fns.attn_gqa8x8_merge,
+                (16, Q4_DF2_BLOCK as u32, 1),
+                128,
+                &mut a2,
+            )
+            .unwrap();
+        };
+
+        let xq_len = Q4_DF2_BLOCK * (Q4_DF2_Q / 4) * 4;
+        let xs_len = Q4_DF2_BLOCK * (Q4_DF2_Q / 64) * 4;
+        let mut xq_a = vec![0u8; xq_len];
+        let mut xs_a = vec![0u8; xs_len];
+        let mut xq_b = vec![0u8; xq_len];
+        let mut xs_b = vec![0u8; xs_len];
+
+        let mut ev0: CUevent = core::ptr::null_mut();
+        let mut ev1: CUevent = core::ptr::null_mut();
+        unsafe {
+            check_cu((df2.ctx.api.cuEventCreate)(&mut ev0, 0), "ev0").unwrap();
+            check_cu((df2.ctx.api.cuEventCreate)(&mut ev1, 0), "ev1").unwrap();
+        }
+        let median_f64 = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|a, b| a.total_cmp(b));
+            v[v.len() / 2]
+        };
+
+        for &total in &[9i32, 17, 40, 120, 200, 520, 1024, 2048] {
+            // Poison split_out before pruned run to prove empty splits are NEVER read by merge!
+            let poison = vec![0x7Fu8; df2.scr.attn_split.byte_len];
+            df2.scr
+                .attn_split
+                .copy_from_host_bytes_fenced(&poison)
+                .unwrap();
+            launch_pair(df2, total, 0);
+            df2.ctx.sync_stream(stream).unwrap();
+            df2.scr.xq.copy_to_host_bytes(&mut xq_a).unwrap();
+            df2.scr.xs.copy_to_host_bytes(&mut xs_a).unwrap();
+
+            df2.scr
+                .attn_split
+                .copy_from_host_bytes_fenced(&poison)
+                .unwrap();
+            launch_pair(df2, total, 1);
+            df2.ctx.sync_stream(stream).unwrap();
+            df2.scr.xq.copy_to_host_bytes(&mut xq_b).unwrap();
+            df2.scr.xs.copy_to_host_bytes(&mut xs_b).unwrap();
+            assert_eq!(
+                xq_a, xq_b,
+                "Qwen4 DF2 #1351 total={total} xq 0-ULP mismatch!"
+            );
+            assert_eq!(
+                xs_a, xs_b,
+                "Qwen4 DF2 #1351 total={total} xs 0-ULP mismatch!"
+            );
+
+            let time_arm = |prune: i32| -> f64 {
+                for _ in 0..8 {
+                    launch_pair(df2, total, prune);
+                }
+                df2.ctx.sync_stream(stream).unwrap();
+                unsafe {
+                    check_cu((df2.ctx.api.cuEventRecord)(ev0, stream), "rec0").unwrap();
+                }
+                for _ in 0..100 {
+                    launch_pair(df2, total, prune);
+                }
+                unsafe {
+                    check_cu((df2.ctx.api.cuEventRecord)(ev1, stream), "rec1").unwrap();
+                    check_cu((df2.ctx.api.cuEventSynchronize)(ev1), "sync1").unwrap();
+                    let mut ms = 0.0f32;
+                    check_cu(
+                        (df2.ctx.api.cuEventElapsedTime.unwrap())(&mut ms, ev0, ev1),
+                        "elap",
+                    )
+                    .unwrap();
+                    (ms as f64) * 10.0 // us per call (100 calls -> *1000/100 = *10)
+                }
+            };
+            let (mut ta, mut tb, mut wins) = (Vec::new(), Vec::new(), 0usize);
+            for _ in 0..rounds {
+                let a1 = time_arm(0);
+                let b1 = time_arm(1);
+                let b2 = time_arm(1);
+                let a2 = time_arm(0);
+                if (b1 + b2) < (a1 + a2) {
+                    wins += 1;
+                }
+                ta.extend_from_slice(&[a1, a2]);
+                tb.extend_from_slice(&[b1, b2]);
+            }
+            let (ma, mb) = (median_f64(&mut ta), median_f64(&mut tb));
+            println!(
+                "[1351-DF2-PRUNE-ABBA] total={total:4}: A={ma:6.2}us -> B={mb:6.2}us ({:+.2}%, wins={wins}/{rounds}) 0-ULP=EXACT",
+                (mb - ma) / ma * 100.0
+            );
+        }
+        unsafe {
+            let _ = (df2.ctx.api.cuEventDestroy_v2)(ev0);
+            let _ = (df2.ctx.api.cuEventDestroy_v2)(ev1);
         }
     }
 }
