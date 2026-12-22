@@ -447,9 +447,44 @@
       "closure_sha256": "0b1fccc68062da0560256f5a669ef8db589c63795d82b018e518c42b9fd89c27"
     },
     {
+      "theorem": "LeanSonic.Proofs.Dflash2FlistGrammarSsot1153.grammar_schema_keywords_disjoint_and_nodup_1337",
+      "statement_sha256": "7d4f95dbbabcb4b5984b97c3a515afb7740943a57a621a4721a163934be69606",
+      "closure_sha256": "cc8d49112e5ecb97921ca8feaabac886c950499f91eae8d88d6db4a1d241a329"
+    },
+    {
+      "theorem": "LeanSonic.Proofs.Dflash2FlistGrammarSsot1153.grammar_unsupported_constraint_fail_closed_1337",
+      "statement_sha256": "f0dd82d66cc5d4c95c6b84571155294f17c4f38e3f6f5d31c48ee80f0da3242b",
+      "closure_sha256": "6f238d3a809e68df9dc060c3353a6d68af3a02d3c2a7615ec21d20d6fd018a89"
+    },
+    {
       "theorem": "LeanSonic.Proofs.FeatureZeroUlpContract.disabled_semantic_feature_is_identity",
       "statement_sha256": "0e4d743513b2ef7e0d3de7ea0031517fdf7ca3c138a3fd7ee115db1ffa21edde",
       "closure_sha256": "e66bc30012df0ac23ef0331bb538819b68b3c10a96bebda551220c630828aee3"
+    },
+    {
+      "theorem": "LeanSonic.Proofs.FfiBorrowContract.borrowPerm_roundtrip",
+      "statement_sha256": "1f53a44dedbe9086a64d19526b0db5a5fe357d619e73b047dc3752c37fad9642",
+      "closure_sha256": "2a4824e53a5563020dfd174459001a026c6e8f71892a9692044175f9964252b9"
+    },
+    {
+      "theorem": "LeanSonic.Proofs.FfiBorrowContract.ffiReborrow_inflight_mut_reborrow_rejected",
+      "statement_sha256": "c2c62d6a83ccc686e6cec9141e1a10d6a2898f90f2270c8c5f29dfa0506f1bea",
+      "closure_sha256": "6cedc2320f953a613716170f36be6c147ac4665bbb4753e6b68d32cdb13549f0"
+    },
+    {
+      "theorem": "LeanSonic.Proofs.FfiBorrowContract.ffiSpansNonAliasing_overlap_mut_rejected",
+      "statement_sha256": "d2241de224e5cf02f354cbf34ed9d1afd80565859cf0bdf0194b12b2f9619345",
+      "closure_sha256": "6e0fc0bb9f91a7c68fd470af52002e6582be33ad2ad8910e6c016624ed16889a"
+    },
+    {
+      "theorem": "LeanSonic.Proofs.FfiBorrowContract.ffiSpansNonAliasing_sound_disjoint",
+      "statement_sha256": "7df3c4e610f1448342d0b8ba6b3940df10916e797f80ca163a1aa39c0c098980",
+      "closure_sha256": "ff02cf4abbe461bcd5068189913684feb7c97410600e325b16e7dfc99a032405"
+    },
+    {
+      "theorem": "LeanSonic.Proofs.FfiBorrowContract.treeBorrow_protected_inflight_foreign_write_ub",
+      "statement_sha256": "94f1323b7c2ce9d386766b9c2f4ec64e72bb975228b4f880da3b693b00d22797",
+      "closure_sha256": "ce0b934791d8701680acd6336c27b57a9b8e8d7336efc34cc3ca0c296ee65d2e"
     },
     {
       "theorem": "LeanSonic.Proofs.GrammarBitset.masked_argmax_sound",
@@ -507,6 +542,21 @@
       "closure_sha256": "9aab4f131a174f3544faccdebb88d07452d179af1ceed184406bf372643bd566"
     },
     {
+      "theorem": "LeanSonic.Proofs.MuseGlimmer16GbRecipe.mg_offload_double_buf_adjacent_disjoint_1293",
+      "statement_sha256": "e9635ce3c6897705ecf717e5971a171da3b49588fb487294107a00922098add1",
+      "closure_sha256": "4d437bdf9859fedd62dff9f418557de87ac4c0b135dbbfbb03b10f4bb2add71b"
+    },
+    {
+      "theorem": "LeanSonic.Proofs.MuseGlimmerSsot1236.mg_solo_splitkv_splits_1342_zero_oob",
+      "statement_sha256": "3b6068baa152026f5285d83ea21845a38edfb88338ae539e8f2192f9a3b030c4",
+      "closure_sha256": "8131665bbfede1eea11d988b61b949536ecde2878e8309cb0e0c2d3c18c00625"
+    },
+    {
+      "theorem": "LeanSonic.Proofs.MuseGlimmerSsot1236.mg_swizzle_offset_in_bounds_1236",
+      "statement_sha256": "ebbab41bca721253526b9f90296136cb028ff5853049bf133b306aab6ab15658",
+      "closure_sha256": "d90013b583ddfba9021b06dc9e028f94eac52b899c2d22d7fa97459915d2c930"
+    },
+    {
       "theorem": "LeanSonic.Proofs.NemoChonk.nc_gdp_state_exact_24mib_1270",
       "statement_sha256": "54e2cd21bdc202104d08eed3e3d82f3b1aba3c1234b4660598b1da84dc6d31ed",
       "closure_sha256": "054cc179c4bf8e12cc5b2d28c98db4299bd932f5e4197aa71857a71871b43fd6"
@@ -520,6 +570,66 @@
       "theorem": "LeanSonic.Proofs.NemoChonk.nc_mxfp4_to_nvfp4_exact_identity_1270",
       "statement_sha256": "2cd3ae28edfa20361eea1b70346c10c34adafb1c977ae49395966558bc1e57a9",
       "closure_sha256": "d64a4cffbfcab86dd119726129fe1b6baa5f353304753eebd83d7115130fa0eb"
+    },
+    {
+      "theorem": "LeanSonic.Proofs.NemoChonk16GbTuning1313.nc_elastic_grow_safe_prevents_immediate_shrink_1308",
+      "statement_sha256": "14ac9ea7b686fa0da69948377af5307ac0c2f19a0550a8aef7a394da1d95bc52",
+      "closure_sha256": "a21b2ff042a96469028328017dde5874a0257d5a2ba1c6e45e981bf333bbe22b"
+    },
+    {
+      "theorem": "LeanSonic.Proofs.NemoChonkVerifyIdxShare1292.nc_dsa_mqa_unroll4_exact_trace_eq_1331",
+      "statement_sha256": "17932defdf05d3a2d43b18788abb947690a7e88160154ffe41444483bdc12a43",
+      "closure_sha256": "0c48bc049e5365799fc3bef4aebd3b19ddbd84bdf06fa680bc4fc0359bdff347"
+    },
+    {
+      "theorem": "LeanSonic.Proofs.NemoChonkVerifyIdxShare1292.nc_pass2_det_tile_cover_and_order_1346",
+      "statement_sha256": "c2dc1f60053dbb5a1f4b4a78fd0b9cc1b82d8748f2541c3c638d4bcc3996c48d",
+      "closure_sha256": "2fe58d42702b6af3141a250642330385f6ab1013f6a34e5b66123b883fb9f3cf"
+    },
+    {
+      "theorem": "LeanSonic.Proofs.NemoChonkVerifyIdxShare1292.nc_prefix_reuse_mode_safe_1353",
+      "statement_sha256": "a592aec53c53b84624c010c35c3298eabef382d5c4a3ab606802cec5d6fac978",
+      "closure_sha256": "a14f8b43c50037fc6f91c97fdfdc64fc2c935b46cf7407c217437bda691a9be9"
+    },
+    {
+      "theorem": "LeanSonic.Proofs.PtxCfgUniformityWhnf1327.cfg_uniformity_barrier_requires_uniform_block_1327",
+      "statement_sha256": "1c4bcf692291b8a2408ffd5d078088bda894161a7ad187ecd67f7d3cd91e3c68",
+      "closure_sha256": "904fbf4551856f34a0f8bb1e1b6f64c111ce6fd4922ce90fbb971fdd15fb47d6"
+    },
+    {
+      "theorem": "LeanSonic.Proofs.PtxCfgUniformityWhnf1327.cfg_uniformity_divergent_early_return_prevents_meet_1327",
+      "statement_sha256": "e84ab15e03dd1bb643ef0eedf623e8f64287a83fe3cda36c389a733c82637ca0",
+      "closure_sha256": "8241990413080507398fc783ec6ec9992637915d1dbea8627a2c2a036ad2e24c"
+    },
+    {
+      "theorem": "LeanSonic.Proofs.PtxCfgUniformityWhnf1327.cfg_whnf_256_blocks_rfl_1327",
+      "statement_sha256": "045acc2a8501a200ee793c0e35ac50eb864aeb16112e9226a89cc5a5ea9ff18a",
+      "closure_sha256": "78b75e738c50c6f5b32d88132570570a8b6528f394d8d21d49882fa7be82c8ce"
+    },
+    {
+      "theorem": "LeanSonic.Proofs.PtxCfgUniformityWhnf1327.clean_diamond_cfg_certified_1327",
+      "statement_sha256": "f7770745e6451d70d0f342f15e03ce22862fc7d01a5e416ccb83a24f4c3d5957",
+      "closure_sha256": "80d7b8750901422cef3bd5371b98d5253c11d3a9c5e80e10f43921d28d5d8987"
+    },
+    {
+      "theorem": "LeanSonic.Proofs.PtxSyncContracts1326.mbar_full_lifecycle_init_bulk_wait_inval_reinit_safe_1326",
+      "statement_sha256": "bfd4013c763a2f9490b592ce97afdb8b27f80bc2880233ee531ba725aeb55e03",
+      "closure_sha256": "7ba7a72c32b198cf910b651b6e8820e4823033a8e7cde3b7999ec7d6a3f58fd8"
+    },
+    {
+      "theorem": "LeanSonic.Proofs.PtxSyncContracts1326.pdl_immutable_overlap_before_wait_safe_1326",
+      "statement_sha256": "629f3092e12e81dfa7a1f1ef9985d3ef5ba151c019976c95733925d0df22e450",
+      "closure_sha256": "c2d00599b4d558c9e04c9ff5fec82ee798f001e1e05597ecdfac09e6cd024ea1"
+    },
+    {
+      "theorem": "LeanSonic.Proofs.PtxSyncContracts1326.pdl_mutation_dependent_read_before_wait_rejected_1326",
+      "statement_sha256": "a317c171788a8f68938abe71791d83359b3fbee85fab2738679470a2ec25f114",
+      "closure_sha256": "4a63ac6c2309b4f1727b1a1397b24d17256edc66571b67672fba1bc53569b75c"
+    },
+    {
+      "theorem": "LeanSonic.Proofs.PtxSyncContracts1326.proxy_generic_to_async_with_cta_fence_safe_1326",
+      "statement_sha256": "219ec336a389f2da31db2cad30eea3be897ae090c8e70e52e35986f5b7c12ab6",
+      "closure_sha256": "2e980d3e9021e3c8c271fa3c06e1db954d637a86fecde0bc6b3f87b6c721bba0"
     },
     {
       "theorem": "LeanSonic.Proofs.Qwen38DenseQ8.launch_resources_valid",
@@ -627,6 +737,21 @@
       "closure_sha256": "4ee80178ee38119b24b88f6305c4076f78f22cfcfead05f8202f74c06dcd5033"
     },
     {
+      "theorem": "LeanSonic.Proofs.Qwen4GpuCoreSsot.q4_dense_fmt_closed_and_injective_1336",
+      "statement_sha256": "eb44bd03f15980ca4e2c4fe812190e0c139fe425b3cd4ea9d76407b8e0749884",
+      "closure_sha256": "3c0d80615b3e44fc89363d6d7b349aada8c5661af3d4dbdf79e39b9c1fa54f6e"
+    },
+    {
+      "theorem": "LeanSonic.Proofs.Qwen4GpuCoreSsot.q4_prefill_chunk_cap_grid_y_safe_1336",
+      "statement_sha256": "3953bb468c25ed75bd18c6101f1e80cf35656a39143501520789dfb3d548eebf",
+      "closure_sha256": "4d2964d4f55cf38dffa01d5b4a0c938de3b6eb4343f1d144e88fdc126c3c50a4"
+    },
+    {
+      "theorem": "LeanSonic.Proofs.Qwen4GpuCoreSsot.q4_ragged_meta_disjoint_and_bounded_1336",
+      "statement_sha256": "0ff69132522ef6c637356d39c92da07006a33644dda4350dbb725b3164febff9",
+      "closure_sha256": "c4900a7c8900c52ae53843daa3d9577b07c7a98a434891703ff4fdf6481ab11b"
+    },
+    {
       "theorem": "LeanSonic.Proofs.Qwen4LoopedAdapter.q4_loop_t3_vram_admission_three_backends",
       "statement_sha256": "64455cbd5955be75aff73fbcad1e0f950578e2ef5de0faf8509e8d7842b5714a",
       "closure_sha256": "9a4bd9f63691c49d772b085723c5015c1cee6ba9ee712bd543688b3e10e8c396"
@@ -655,6 +780,16 @@
       "theorem": "LeanSonic.Proofs.RooflineLaws.spec_throughput_improves_iff",
       "statement_sha256": "25d4808654cb75ea91729c70599e7197ad0ad1ee1c3b8f2b114306e7323cffc5",
       "closure_sha256": "3b02de284d454f34e5598a71cf8a42c08374429255d62e070c44e8e3fb1368c5"
+    },
+    {
+      "theorem": "LeanSonic.Proofs.ServingAndPrompt1081.eff_rem_half_length_dag_1338",
+      "statement_sha256": "adb80febf4f05f06b025955a0c4b1d8b2f33e609e9824522a83fb80163a59a94",
+      "closure_sha256": "5a4d25a31cc5c071bf009696c641fc6a3051b5841a45a778cc5bec6e911871f6"
+    },
+    {
+      "theorem": "LeanSonic.Proofs.ServingAndPrompt1081.one_chunk_delta_completes_without_reyield_1338",
+      "statement_sha256": "294dcae0ad839082b9f2c048e8fb7bbd266b274ff0c284cc182017fef0a97bce",
+      "closure_sha256": "732f3701125b7e52c0e40b3c6c7b58770ebc27af249c23071156779f29beac3f"
     },
     {
       "theorem": "LeanSonic.Proofs.V3Foundation.adaptive_suffix_burst_k_928_bounded_and_monotone",

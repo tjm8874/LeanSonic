@@ -309,8 +309,7 @@ def ncVerifyMqaBatchTopkRowBytes1339 : Nat := 8192
     and strictly ascending key-index order across `(tile, tid, j)`. -/
 theorem nc_pass2_det_tile_cover_and_order_1346
     (seqLen tile1 tile2 tid1 tid2 j1 j2 : Nat)
-    (hTid1 : tid1 < 256) (hTid2 : tid2 < 256)
-    (hJ1 : j1 < 4) (hJ2 : j2 < 4) :
+    (hTid1 : tid1 < 256) (hJ1 : j1 < 4) :
     let nTiles := (seqLen + 1023) / ncPass2DetTileKeys1346
     let k1 := tile1 * ncPass2DetTileKeys1346 + tid1 * 4 + j1
     let k2 := tile2 * ncPass2DetTileKeys1346 + tid2 * 4 + j2
