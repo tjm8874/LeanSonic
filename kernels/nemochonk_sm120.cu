@@ -3298,6 +3298,123 @@ extern "C" __global__ void nc_nvfp4_gemv_batch_2r(
     }
 }
 
+// Issue #1344: 8-Token K-Split NVFP4 LM Head (`M=262144`, `K=3072`, `B=8`, `mode=0`).
+// Splits `K=3072` into two `K_half=1536` phases reusing `8 * 1536 * 2 = 24 KiB` dynamic SMEM
+// (identical to `B=4`!) while halving NVFP4 weight bandwidth (16,384 CTAs, 2 vocab rows/warp).
+// Preserves exact 6-superblock `sb` visit order (`lane, lane+32, ..., lane+160`), `fmaf`, `warp_sum`,
+// and `scale2` multiplication for `0-ULP` bit-exactness against `nc_nvfp4_gemv_batch_2r`.
+template <bool USE_XOR>
+__device__ __forceinline__ void nc_nvfp4_gemv_lmhead_8r_ksplit_impl(
+    const uint8_t* __restrict__ W_data,
+    const uint8_t* __restrict__ W_scale,
+    const float* __restrict__ W_scale2,
+    const uint16_t* __restrict__ X,
+    float* __restrict__ out,
+    int M
+) {
+    extern __shared__ uint4 s_x[]; // [8, 192] uint4 FP16 = 24,576 B (24 KiB)
+    constexpr int kHalfU4 = 192;   // 1536 / 8
+    constexpr int kFullU4 = 384;   // 3072 / 8
+    constexpr int kNumK4 = 48;     // (3072 / 16) / 4 = 192 / 4
+
+    const int tid = threadIdx.x;   // 0..255 (8 warps = 16 vocab rows/CTA)
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int row0 = (blockIdx.x * 8 + warp) * 2;
+    const bool active = (row0 < M);
+
+    const uint4* x_src = reinterpret_cast<const uint4*>(X);
+    const uint2* w0 = active
+        ? reinterpret_cast<const uint2*>(W_data + static_cast<uint64_t>(row0) * 1536u)
+        : nullptr;
+    const uint2* w1 = active
+        ? reinterpret_cast<const uint2*>(W_data + static_cast<uint64_t>(row0 + 1) * 1536u)
+        : nullptr;
+
+    float a0[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float a1[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    #pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        // Cooperative load of 8 * 192 = 1536 uint4 (6 uint4/thread) -> 24 KiB SMEM.
+        #pragma unroll
+        for (int c = 0; c < 6; ++c) {
+            const int idx = tid + c * 256;
+            const int r = idx / kHalfU4;
+            const int v = idx - r * kHalfU4;
+            const int sv = USE_XOR ? (v ^ ((v >> 3) & 1)) : v;
+            s_x[r * kHalfU4 + sv] = nc_bf16_u4_to_f16_u4(x_src[r * kFullU4 + p * kHalfU4 + v]);
+        }
+        __syncthreads();
+
+        if (active) {
+            #pragma unroll
+            for (int j = 0; j < 3; ++j) {
+                const int local_sb = lane + 32 * j;
+                const int sb = 96 * p + local_sb;
+                const uint2 wv0 = w0[sb];
+                const uint2 wv1 = w1[sb];
+                const float sc0 = nc_ue4m3_to_f32(W_scale[nc_swizzle_sc_off(row0, sb, kNumK4)]);
+                const float sc1 = nc_ue4m3_to_f32(W_scale[nc_swizzle_sc_off(row0 + 1, sb, kNumK4)]);
+                const int v0 = local_sb * 2;
+                const int v1 = v0 + 1;
+                const int sv0 = USE_XOR ? (v0 ^ ((v0 >> 3) & 1)) : v0;
+                const int sv1 = USE_XOR ? (v1 ^ ((v1 >> 3) & 1)) : v1;
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const uint4 x0 = s_x[r * kHalfU4 + sv0];
+                    const uint4 x1 = s_x[r * kHalfU4 + sv1];
+                    a0[r] = fmaf(nc_dot16_e2m1_h2_f32(wv0, x0, x1), sc0, a0[r]);
+                    a1[r] = fmaf(nc_dot16_e2m1_h2_f32(wv1, x0, x1), sc1, a1[r]);
+                }
+            }
+        }
+        if (p == 0) {
+            __syncthreads();
+        }
+    }
+
+    if (!active) return;
+
+    const float s2_0 = W_scale2[row0];
+    const float s2_1 = W_scale2[row0 + 1];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        a0[r] = nc_warp_sum(a0[r]) * s2_0;
+        a1[r] = nc_warp_sum(a1[r]) * s2_1;
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const uint64_t idx = static_cast<uint64_t>(r) * M + row0;
+            out[idx]     = a0[r];
+            out[idx + 1] = a1[r];
+        }
+    }
+}
+
+extern "C" __global__ void nc_nvfp4_gemv_lmhead_8r_ksplit(
+    const uint8_t* __restrict__ W_data,
+    const uint8_t* __restrict__ W_scale,
+    const float* __restrict__ W_scale2,
+    const uint16_t* __restrict__ X,
+    float* __restrict__ out,
+    int M
+) {
+    nc_nvfp4_gemv_lmhead_8r_ksplit_impl<false>(W_data, W_scale, W_scale2, X, out, M);
+}
+
+extern "C" __global__ void nc_nvfp4_gemv_lmhead_8r_ksplit_xor(
+    const uint8_t* __restrict__ W_data,
+    const uint8_t* __restrict__ W_scale,
+    const float* __restrict__ W_scale2,
+    const uint16_t* __restrict__ X,
+    float* __restrict__ out,
+    int M
+) {
+    nc_nvfp4_gemv_lmhead_8r_ksplit_impl<true>(W_data, W_scale, W_scale2, X, out, M);
+}
+
 // GPU-side Expert Deduplication for `2 <= B <= 4` speculative verify (1 CTA of 64 threads, < 2 us!).
 // Deduplicates `slot_ids[B * 10]` (skipping `< 0` CPU-offloaded slots!) into static-size `[B * 10]`
 // Fast 1-warp `__shared__` GPU-Side Deduplication for Multi-Token Verify MoE (`B = 1..4`).
