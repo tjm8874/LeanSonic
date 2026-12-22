@@ -1791,3 +1791,10 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   (`eff_rem_at_admission_1338_ir`, `can_pass_yielded_by_eff_rem_1338_ir`,
   `next_prefill_slice_len_eff_rem_1338_ir`), and `prefill_yield.rs` / `serve_qwen4.rs` integration
   were authored completely from scratch; zero external code copied.
+- **Deterministic Pass-2 Tiled Prefix-Sum Top-K Compaction & Batched Split-KV MQA Verify (LeanSonic `#1346` / `#1339`):**
+  Clean-room Blackwell (`sm_120a`) deterministic Top-2048 compaction replacing atomic output
+  scattering with a 2-phase tiled prefix-sum scatter (`nc_dsa_indexer_topk_pass2_det`, `36 regs`,
+  `0` spills, `0 B` extra SMEM/VRAM) paired with `B`-token batched Split-KV INT8 MQA (`u4`) and
+  merge kernels (`nc_dsa_mqa_decode_split_int8_u4_batch`, `nc_dsa_mqa_decode_merge_batch`) eliminating
+  `40 * 2 * (B - 1) = 240` launches per verify step, formally proved in
+  `spec/LeanSonic/Proofs/NemoChonkVerifyIdxShare1292.lean`; authored completely from scratch.

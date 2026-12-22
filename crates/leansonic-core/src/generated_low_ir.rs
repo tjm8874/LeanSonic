@@ -6889,6 +6889,30 @@ pub const fn nc_dsa_mqa_use_prefetch_u4_1331_ir(enable: bool, n_splits: u64) -> 
     (enable && ((0u64) < (n_splits)))
 }
 
+/// SSOT #1346/#1339: guards batched B-row Split-KV INT8 MQA u4 + merge in NemoChonk MTP verify (0 B extra VRAM).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_dsa_verify_mqa_batch_eligible_1339_ir(enable: bool, use_shared_idx: bool, use_u4: bool, n_splits: u64, b: u64, wave_mid_bytes: u64, wave_mid_aligned_256: bool, idx_topk_bytes: u64, idx_topk_aligned_256: bool) -> bool {
+    (enable && (use_shared_idx && (use_u4 && (((n_splits) == (8u64)) && (((2u64) <= (b)) && (((b) <= (4u64)) && (wave_mid_aligned_256 && (idx_topk_aligned_256 && ((((b).saturating_mul(132096u64)) <= (wave_mid_bytes)) && (((b).saturating_mul(8192u64)) <= (idx_topk_bytes)))))))))))
+}
+
+/// SSOT #1346/#1339: byte offset of batched split_ml immediately after B rows of split_o inside idle wave_mid_bf16.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_dsa_verify_mqa_batch_split_ml_offset_1339_ir(b: u64) -> u64 {
+    (b).saturating_mul(131072u64)
+}
+
+/// SSOT #1346/#1339: byte offset of verify row t's Top-2048 IDs inside idle idx_topk_sub.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_dsa_verify_mqa_batch_topk_row_offset_1339_ir(row: u64) -> u64 {
+    (row).saturating_mul(8192u64)
+}
+
 /// SSOT #1303: true when GPU total VRAM is in (0, 20 GiB], activating the 16 GB NemoChonk recipe.
 #[inline]
 #[rustfmt::skip]
