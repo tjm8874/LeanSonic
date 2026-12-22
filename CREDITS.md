@@ -1806,3 +1806,14 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   `nc_nvfp4_gemv_lmhead_8r_ksplit[_xor]` kernels and Lean 4 proofs
   (`spec/LeanSonic/Proofs/NemoChonkVerifyIdxShare1292.lean`) were authored completely from scratch;
   zero external code was copied.
+- **Mistral-5 / Tekken v15 Tool-Call Extraction & Prefix-Safe Mid-Conversation System Placement (`jesdga95/basalt` `#3995` / `PR #4001` MIT, `ashhart/TensorFold` `#11272` / `PR #11343` Apache-2.0, `kindlingai/tessera` `#4222` MIT; LeanSonic `#1367`):**
+  Clean-room problem-discovery credit for preventing mid-conversation `system`/`developer` turns
+  (especially after `role: "tool"`) from hoisting into the leading `[SYSTEM_PROMPT]` header and
+  invalidating Prefix Reuse, encoding OpenAI `tools`/`tool_calls`/`tool` results with Tekken v15
+  special control token IDs (`[AVAILABLE_TOOLS]`, `[TOOL_CALLS]`, `[ARGS]`, `[TOOL_RESULTS]`),
+  and extracting `[TOOL_CALLS]` deterministically from both omitted-`[THINK]` and unclosed-`[THINK]`
+  outputs while preserving token-ID-only immunity against literal `"[/THINK]"` text. LeanSonic's
+  Lean 4 SSOT prefix-stability & channel-state proofs
+  (`spec/LeanSonic/Proofs/ServingHardening1275_1276.lean`), `TekkenTokenizer::encode_chat_turns_structured`
+  (`tekken.rs`), and `NcChannelDecoder` (`serve_nemochonk.rs`) were authored completely from scratch;
+  zero external code was copied.
