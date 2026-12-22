@@ -132,12 +132,36 @@ def irMgBudgetAcceptCap1275Fn : FnDecl :=
       , ("in_reasoning", .bool) ]
     body := .retU64 irMgBudgetAcceptCap1275Expr }
 
+def irServingResponseFormatAdmit1352Expr : BoolExpr :=
+  .or (.not (.var "has_response_format")) (.var "backend_supports_grammar")
+
+def irServingResponseFormatAdmit1352Fn : FnDecl :=
+  { name := "serving_response_format_admit_1352_ir"
+    doc := "SSOT #1352: fail-closed admission gate — reject response_format with HTTP 400 unless backend enforces CompiledGrammar."
+    params :=
+      [ ("has_response_format", .bool)
+      , ("backend_supports_grammar", .bool) ]
+    body := .retBool irServingResponseFormatAdmit1352Expr }
+
+def irServingToolsInjectActive1352Expr : BoolExpr :=
+  .and (.var "has_tools") (.not (.var "tool_choice_none"))
+
+def irServingToolsInjectActive1352Fn : FnDecl :=
+  { name := "serving_tools_inject_active_1352_ir"
+    doc := "SSOT #1352: inject OpenAI req.tools declarations into system prompt iff tools are non-empty and tool_choice != none."
+    params :=
+      [ ("has_tools", .bool)
+      , ("tool_choice_none", .bool) ]
+    body := .retBool irServingToolsInjectActive1352Expr }
+
 def servingHardening1275_1276Fns : List FnDecl :=
   [ irThinkTextCloseAllowed1276Fn
   , irThinkFenceToggle1276Fn
   , irThinkInlineCodeToggle1276Fn
   , irMgChannelNextStateWithBudget1275Fn
-  , irMgBudgetAcceptCap1275Fn ]
+  , irMgBudgetAcceptCap1275Fn
+  , irServingResponseFormatAdmit1352Fn
+  , irServingToolsInjectActive1352Fn ]
 
 -- ============================================================================
 -- 3. Formal Safety & Equivalence Theorems (`0 sorry`, `0` custom axioms)
@@ -210,5 +234,36 @@ theorem ir_mg_budget_accept_cap_unbounded_1275 (env : Env)
     (hNo : env.boolVal "has_budget" = false) :
     evalU64 env irMgBudgetAcceptCap1275Expr = env.u64Val "batch_len" := by
   simp [irMgBudgetAcceptCap1275Expr, evalU64, evalBool, hNo]
+
+-- ============================================================================
+-- 4. `#1352` 5-Model Serving Parity Theorems (`response_format` Fail-Closed & `req.tools`)
+-- ============================================================================
+
+theorem ir_serving_response_format_fail_closed_1352 (env : Env)
+    (hRf : env.boolVal "has_response_format" = true)
+    (hNoGram : env.boolVal "backend_supports_grammar" = false) :
+    evalBool env irServingResponseFormatAdmit1352Expr = false := by
+  simp [irServingResponseFormatAdmit1352Expr, evalBool, hRf, hNoGram]
+
+theorem ir_serving_response_format_supported_admitted_1352 (env : Env)
+    (hGram : env.boolVal "backend_supports_grammar" = true) :
+    evalBool env irServingResponseFormatAdmit1352Expr = true := by
+  simp [irServingResponseFormatAdmit1352Expr, evalBool, hGram]
+
+theorem ir_serving_response_format_none_always_admitted_1352 (env : Env)
+    (hNoRf : env.boolVal "has_response_format" = false) :
+    evalBool env irServingResponseFormatAdmit1352Expr = true := by
+  simp [irServingResponseFormatAdmit1352Expr, evalBool, hNoRf]
+
+theorem ir_serving_tools_none_blocks_injection_1352 (env : Env)
+    (hNone : env.boolVal "tool_choice_none" = true) :
+    evalBool env irServingToolsInjectActive1352Expr = false := by
+  simp [irServingToolsInjectActive1352Expr, evalBool, hNone]
+
+theorem ir_serving_tools_active_when_present_and_allowed_1352 (env : Env)
+    (hTools : env.boolVal "has_tools" = true)
+    (hAllow : env.boolVal "tool_choice_none" = false) :
+    evalBool env irServingToolsInjectActive1352Expr = true := by
+  simp [irServingToolsInjectActive1352Expr, evalBool, hTools, hAllow]
 
 end LeanSonic.Proofs.ServingHardening1275_1276

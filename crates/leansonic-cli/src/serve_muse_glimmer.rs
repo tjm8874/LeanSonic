@@ -28,8 +28,10 @@ use leansonic_core::generated_spec::{
 use leansonic_core::muse_glimmer_gpu::MuseGlimmerGpuEngine;
 use leansonic_core::qwen_bpe::QwenBpeTokenizer;
 use leansonic_core::serving::{
-    json_escape, ChatToolCall, FinishReason, GenerationOutput, GenerationRequest, OpenAiToolDef,
-    OpenAiUsage, PreStreamError, ReasoningBudgetGuard, ServingBackend, StreamDelta, ToolChoice,
+    eff_rem_at_admission, json_escape, select_next_pending_prefill, ChatToolCall, FinishReason,
+    GenerationOutput, GenerationRequest, OpenAiToolDef, OpenAiUsage, PendingPrefillMeta,
+    PreStreamError, ReasoningBudgetGuard, ServingBackend, StreamDelta, ToolChoice,
+    SHORT_FOLD_MAX_LONG_WAIT_ROUNDS,
 };
 
 // Special token IDs from Lean 4 SSOT (`MuseGlimmerSsot1236.lean`, verified against `tokenizer.json`)
@@ -1334,19 +1336,31 @@ fn spawn_mg_batch_scheduler(
                 }
             }
 
-            // Interleaved admission (v3.7.0 Lever 5a): batch-admit short prompts immediately so
-            // C=4/C=16 short runs at full concurrency, but admit at most ONE long prompt (> 512 tok)
-            // per tick so active slots immediately flush their channel headers & stream tokens
-            // instead of stalling behind pending 16K/64K prefills (-45% Avg TTFT!).
+            // Interleaved admission (v3.7.0 Lever 5a + `#1352` `#1338` `eff_rem` short-prompt priority):
+            // select next pending job by Lean-verified `eff_rem` (short prompts preempt queued 16K/64K
+            // prefills without starvation), while admitting at most ONE long prompt (> 512 tok) per tick.
             let mut admitted_long = false;
             while mg_can_dispatch_slot_1236_ir(pending.len() as u64, free_slots.len() as u64) {
+                let metas: Vec<PendingPrefillMeta> = pending
+                    .iter()
+                    .map(|j| PendingPrefillMeta {
+                        orig_len: j.prompt.len(),
+                        cursor: 0,
+                        eff_rem: eff_rem_at_admission(j.prompt.len(), 0),
+                        has_yielded: mg_is_long_prompt_v370_ir(j.prompt.len() as u64),
+                        wait_rounds: 0,
+                    })
+                    .collect();
+                let next_idx = select_next_pending_prefill(&metas, SHORT_FOLD_MAX_LONG_WAIT_ROUNDS)
+                    .map(|(idx, _)| idx)
+                    .unwrap_or(0);
                 if mg_should_defer_long_prompt_v370_ir(
                     admitted_long,
-                    pending[0].prompt.len() as u64,
+                    pending[next_idx].prompt.len() as u64,
                 ) {
                     break;
                 }
-                let job = pending.remove(0);
+                let job = pending.remove(next_idx);
                 if job.cancel.load(Ordering::Relaxed) {
                     let _ = job.events.send(MgBatchEvent::Done(false));
                     continue;

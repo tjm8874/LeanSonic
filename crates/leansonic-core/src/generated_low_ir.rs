@@ -6609,6 +6609,22 @@ pub const fn mg_budget_accept_cap_1275_ir(batch_len: u64, has_budget: bool, rem_
     (if (has_budget && in_reasoning) { ({ let _a = batch_len; let _b = rem_thinking; if _a <= _b { _a } else { _b } }) } else { batch_len })
 }
 
+/// SSOT #1352: fail-closed admission gate — reject response_format with HTTP 400 unless backend enforces CompiledGrammar.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn serving_response_format_admit_1352_ir(has_response_format: bool, backend_supports_grammar: bool) -> bool {
+    ((!(has_response_format)) || backend_supports_grammar)
+}
+
+/// SSOT #1352: inject OpenAI req.tools declarations into system prompt iff tools are non-empty and tool_choice != none.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn serving_tools_inject_active_1352_ir(has_tools: bool, tool_choice_none: bool) -> bool {
+    (has_tools && (!(tool_choice_none)))
+}
+
 /// SSOT #1274: CertifiedHead batch size bounds (`1 <= m <= max_m`).
 #[inline]
 #[rustfmt::skip]

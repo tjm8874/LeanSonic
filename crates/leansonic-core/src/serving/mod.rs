@@ -1902,6 +1902,92 @@ impl GenerationRequest {
             })
             .collect()
     }
+
+    /// Issue `#1352`: Returns structured chat turns with OpenAI `req.tools` declarations injected
+    /// into the system turn when `serving_tools_inject_active_1352_ir` is true (`0-ULP` no-op
+    /// when `req.tools` is empty or `tool_choice == "none"`).
+    pub fn structured_turns_with_tools<'a>(
+        &'a self,
+        merged_system_buf: &'a mut String,
+    ) -> Vec<ChatTurnRef<'a>> {
+        let mut turns = self.structured_turns();
+        let Some(tools_block) =
+            format_openai_tools_system_block(&self.tools, self.tool_choice.as_ref())
+        else {
+            return turns;
+        };
+        if let Some(first) = turns.first_mut() {
+            if first.role.eq_ignore_ascii_case("system")
+                || first.role.eq_ignore_ascii_case("developer")
+            {
+                merged_system_buf.clear();
+                if !first.content.trim().is_empty() {
+                    merged_system_buf.push_str(first.content);
+                    merged_system_buf.push_str("\n\n");
+                }
+                merged_system_buf.push_str(&tools_block);
+                first.content = merged_system_buf.as_str();
+                return turns;
+            }
+        }
+        merged_system_buf.clear();
+        merged_system_buf.push_str(&tools_block);
+        turns.insert(
+            0,
+            ChatTurnRef {
+                role: "system",
+                content: merged_system_buf.as_str(),
+                tool_calls: &[],
+                reasoning_content: "",
+            },
+        );
+        turns
+    }
+}
+
+/// Issue `#1352`: Canonical OpenAI `req.tools` system-prompt block shared across Qwen4, Qwen3.8,
+/// and Inkling-2 backends, gated by Lean 4 `serving_tools_inject_active_1352_ir`.
+pub fn format_openai_tools_system_block(
+    tools: &[OpenAiToolDef],
+    tool_choice: Option<&ToolChoice>,
+) -> Option<String> {
+    let active = crate::generated_low_ir::serving_tools_inject_active_1352_ir(
+        !tools.is_empty(),
+        matches!(tool_choice, Some(ToolChoice::None)),
+    );
+    if !active {
+        return None;
+    }
+    let mut out = String::from(
+        "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
+         You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+    );
+    for t in tools {
+        let params = if t.parameters_json.trim().is_empty() {
+            "{}"
+        } else {
+            t.parameters_json.trim()
+        };
+        out.push_str(&format!(
+            "{{\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"description\":\"{}\",\"parameters\":{}}}}}\n",
+            json_escape(&t.name),
+            json_escape(&t.description),
+            params,
+        ));
+    }
+    out.push_str(
+        "</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n\
+         <tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>",
+    );
+    if let Some(ToolChoice::NamedFunction(name)) = tool_choice {
+        out.push_str(&format!(
+            "\n\nYou MUST call the function `{}`.",
+            json_escape(name)
+        ));
+    } else if matches!(tool_choice, Some(ToolChoice::Required)) {
+        out.push_str("\n\nYou MUST call at least one of the provided functions.");
+    }
+    Some(out)
 }
 
 #[derive(Debug, Clone)]
@@ -1953,6 +2039,15 @@ impl PreStreamError {
             message: message.into(),
         }
     }
+
+    pub fn unsupported_response_format(backend_label: &str) -> Self {
+        Self::invalid_request(
+            "unsupported_response_format",
+            format!(
+                "backend `{backend_label}` does not support grammar-constrained `response_format`; failing closed instead of returning unconstrained text"
+            ),
+        )
+    }
 }
 
 /// Pluggable execution backend for `leansonic serve` (`SyntheticServingBackend` for CPU `0-ULP`
@@ -1960,6 +2055,12 @@ impl PreStreamError {
 pub trait ServingBackend: Send + Sync {
     fn backend_label(&self) -> String;
     fn model_ids(&self) -> Vec<String>;
+    /// Issue `#1352`: Whether this backend actually compiles & applies `CompiledGrammar` for
+    /// `req.response_format`. Defaults to `false` so un-wired backends fail closed (`HTTP 400`)
+    /// via Lean 4 `serving_response_format_admit_1352_ir` instead of silently returning free text.
+    fn supports_response_format_grammar(&self) -> bool {
+        false
+    }
     /// Lightweight pre-stream request admission check executed BEFORE `HTTP/1.1 200 OK` SSE headers
     /// are written (`#654`). Backends enforcing `max_ctx` override this so `stream: true` requests
     /// exceeding context length fail fast with `HTTP 400` + `"code":"context_length_exceeded"`.
@@ -2031,6 +2132,10 @@ impl ServingBackend for SyntheticServingBackend {
             "inkling-2-mini".to_string(),
             "qwen3.8-flash-next".to_string(),
         ]
+    }
+
+    fn supports_response_format_grammar(&self) -> bool {
+        true
     }
 
     fn generate(
