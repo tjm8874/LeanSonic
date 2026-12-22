@@ -606,14 +606,17 @@ impl Qwen4GpuEngine {
         }
     }
 
-    /// Returns `kv_mode` OR-ed with `Q4_KV_FLAG_INT_BASE2_MAX` when Track 1 is enabled.
+    /// Returns `kv_mode` OR-ed with `Q4_KV_FLAG_INT_BASE2_MAX` (Track 1) and `#1347` `0x200` (`u4` prefetch).
     #[inline]
     pub(crate) fn qsa_kv_flags(&self) -> i32 {
-        if self.qsa_int_base2_max {
+        let base = if self.qsa_int_base2_max {
             self.kv_mode | Q4_KV_FLAG_INT_BASE2_MAX
         } else {
             self.kv_mode
-        }
+        };
+        base | (crate::generated_low_ir::q4_qsa_prefetch_u4_flag_1347_ir(
+            self.hot_env.qsa_prefetch_u4,
+        ) as i32)
     }
 
     /// Packs `q4_qsa_attn_reduce`'s trailing `flags` parameter:

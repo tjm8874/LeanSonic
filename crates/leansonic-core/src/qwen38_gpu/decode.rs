@@ -2279,14 +2279,16 @@ impl Qwen38GpuEngine {
 
                         let (mut mask_p, mut aout) = (self.d_qsa_mask.ptr, self.d_attn_out.ptr);
                         let mut p_attn = kargs![qrot, qgate, kc, vc, mask_p, pos_p, use_mask, aout];
-                        self.launch_kern(
-                            stream,
-                            self.fns.qsa_attn,
-                            (24, 1),
-                            256,
-                            &mut p_attn,
-                            "q38_qsa_attn",
-                        )?;
+                        let (attn_fn, attn_name) =
+                            if crate::generated_low_ir::q38_qsa_prefetch_u4_1347_ir(
+                                self.hot_env.qsa_prefetch_u4,
+                                self.fns.qsa_attn_u4.is_some(),
+                            ) {
+                                (self.fns.qsa_attn_u4.unwrap(), "q38_qsa_attn_u4")
+                            } else {
+                                (self.fns.qsa_attn, "q38_qsa_attn")
+                            };
+                        self.launch_kern(stream, attn_fn, (24, 1), 256, &mut p_attn, attn_name)?;
                     }
                     self.launch_dense_projection(
                         stream,

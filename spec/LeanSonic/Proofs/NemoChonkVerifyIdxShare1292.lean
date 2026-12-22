@@ -588,6 +588,187 @@ theorem ir_nc_nvfp4_lmhead_8r_eligible_1344_exact
   unfold irNcNvfp4LmHead8rEligible1344Expr ncNvfp4LmHead8rEligible1344Spec
   simp only [evalBool, evalU64, hV, hD, hB, h0, Bool.and_assoc]
 
+/-! ## Issue `#1347`: Cross-Model `#1331` KV Prefetch Unrolling (`Qwen4 QSA`, `Qwen3.8 QSA`, `Inkling-2 INT8 Split-KV`) -/
+
+/-- Bit flag `0x200` (`512`) passed in `q4_qsa_attn_decode`'s `kv_mode` word to enable 4-step KV prefetch (`#1347`). -/
+def q4KvFlagPrefetchU41347 : Nat := 512
+
+/-- `Qwen4 QSA` and `Qwen3.8 QSA` KV prefetch unroll factor (`4` steps in flight, `<= 64` regs). -/
+def qsaPrefetchGroupU41347 : Nat := 4
+
+/-- `Inkling-2` INT8 Split-KV software-pipeline group width (`2` rows/group × 2 stages = `4` rows in flight, `<= 64` regs). -/
+def ink2SplitI8PrefetchGroup1347 : Nat := 2
+
+/-- **Bit-Flag Non-Collision Theorem (`#1347`)**:
+    `0x200` (`512`) is strictly disjoint from `kv_mode ∈ {0, 1, 2}` and `Q4_KV_FLAG_INT_BASE2_MAX = 0x100` (`256`). -/
+theorem q4_kv_flag_prefetch_u4_disjoint_1347 (kvMode : Nat) (hMode : kvMode ≤ 2) :
+    kvMode < 256 ∧ 256 < q4KvFlagPrefetchU41347 ∧
+    (kvMode + 256) < q4KvFlagPrefetchU41347 ∧
+    q4KvFlagPrefetchU41347 % 256 = 0 := by
+  unfold q4KvFlagPrefetchU41347
+  omega
+
+/-- Generic strided visit trace stepping by `step` from `cur` up to `< bound` with fuel `fuel`. -/
+def kvStrideTrace11347 : Nat → Nat → Nat → Nat → List Nat
+  | 0, _, _, _ => []
+  | fuel + 1, cur, step, bound =>
+      if cur < bound then cur :: kvStrideTrace11347 fuel (cur + step) step bound else []
+
+/-- 2-step unrolled strided visit trace (`step * 2` per outer iteration, preserving exact order). -/
+def kvStrideTrace21347 : Nat → Nat → Nat → Nat → List Nat
+  | 0, _, _, _ => []
+  | fuel + 1, cur, step, bound =>
+      if cur + step < bound then
+        cur :: (cur + step) :: kvStrideTrace21347 fuel (cur + 2 * step) step bound
+      else
+        kvStrideTrace11347 (fuel + 1) cur step bound
+
+/-- 4-step unrolled strided visit trace (`step * 4` per outer iteration, preserving exact order). -/
+def kvStrideTrace41347 : Nat → Nat → Nat → Nat → List Nat
+  | 0, _, _, _ => []
+  | fuel + 1, cur, step, bound =>
+      if cur + 3 * step < bound then
+        cur :: (cur + step) :: (cur + 2 * step) :: (cur + 3 * step) ::
+          kvStrideTrace41347 fuel (cur + 4 * step) step bound
+      else
+        kvStrideTrace11347 (fuel + 1) cur step bound
+
+/-- Fuel-irrelevance lemma for `kvStrideTrace11347`: once `bound ≤ cur + f * step`,
+    one extra step of fuel produces the identical index trace. -/
+theorem kv_stride_trace1_fuel_irrel_1347 (f cur step bound : Nat) (_hStep : 0 < step)
+    (hFuel : bound ≤ cur + f * step) :
+    kvStrideTrace11347 (f + 1) cur step bound = kvStrideTrace11347 f cur step bound := by
+  induction f generalizing cur with
+  | zero =>
+      have hDone : ¬ (cur < bound) := by simpa using hFuel
+      simp [kvStrideTrace11347, hDone]
+  | succ m ih =>
+      by_cases hCur : cur < bound
+      · have hMul : (m + 1) * step = m * step + step := by rw [Nat.add_mul, Nat.one_mul]
+        have hNext : bound ≤ (cur + step) + m * step := by omega
+        simp only [kvStrideTrace11347, hCur, ↓reduceIte]
+        exact congrArg (List.cons cur) (ih (cur + step) hNext)
+      · simp [kvStrideTrace11347, hCur]
+
+/-- **Exact Order Preservation for 2-Step Unrolled KV Prefetch (`#1347`, `0-ULP`)**:
+    For every starting index `cur`, positive `step`, `bound`, and sufficient fuel `n`,
+    2-step unrolling visits the exact same ordered list of KV indices as 1-step iteration. -/
+theorem kv_stride_trace2_eq_1_1347 (n cur step bound : Nat) (hStep : 0 < step)
+    (hFuel : bound ≤ cur + n * step) :
+    kvStrideTrace21347 n cur step bound = kvStrideTrace11347 n cur step bound := by
+  induction n generalizing cur with
+  | zero => simp [kvStrideTrace21347, kvStrideTrace11347]
+  | succ k ih =>
+      unfold kvStrideTrace21347
+      split
+      · rename_i h2
+        have h1 : cur < bound := by omega
+        cases k with
+        | zero =>
+            have hContra : bound ≤ cur + step := by simpa using hFuel
+            omega
+        | succ k' =>
+            have hMul2 : (k' + 1 + 1) * step = k' * step + 2 * step := by
+              rw [Nat.add_mul, Nat.add_mul, Nat.one_mul]
+              omega
+            have hFuel' : bound ≤ (cur + 2 * step) + k' * step := by omega
+            have hFuel1 : bound ≤ (cur + 2 * step) + (k' + 1) * step := by
+              have hMul1 : (k' + 1) * step = k' * step + step := by rw [Nat.add_mul, Nat.one_mul]
+              omega
+            have hEqNext : cur + step + step = cur + 2 * step := by omega
+            have hStep1 : kvStrideTrace11347 (k' + 2) cur step bound =
+                cur :: (cur + step) :: kvStrideTrace11347 k' (cur + 2 * step) step bound := by
+              simp [kvStrideTrace11347, h1, h2, hEqNext]
+            rw [hStep1, ih (cur + 2 * step) hFuel1,
+              kv_stride_trace1_fuel_irrel_1347 k' (cur + 2 * step) step bound hStep hFuel']
+      · rfl
+
+/-- **Exact 4-Step Unroll Arithmetic Identity (`#1347`, `0-ULP`)**:
+    When `cur + 3 * step < bound`, all four indices `cur + 0..3 * step` are strictly in bounds
+    and identical to four consecutive `+ step` advances. -/
+theorem kv_stride_u4_inbounds_exact_1347 (cur step bound : Nat) (hStep : 0 < step)
+    (h4 : cur + 3 * step < bound) :
+    cur < bound ∧
+    cur + step < bound ∧
+    cur + 2 * step < bound ∧
+    cur + 3 * step < bound ∧
+    [cur, cur + step, cur + step + step, cur + step + step + step] =
+    [cur, cur + step, cur + 2 * step, cur + 3 * step] := by
+  refine ⟨by omega, by omega, by omega, h4, ?_⟩
+  have h2 : cur + step + step = cur + 2 * step := by omega
+  have h3 : cur + 2 * step + step = cur + 3 * step := by omega
+  rw [h2, h3]
+
+/-- LowRustIR guard for `Qwen4 QSA` `0x200` prefetch flag (`#1347`). -/
+def q4QsaPrefetchU4Flag1347Spec (enabled : Bool) : Nat :=
+  if enabled then q4KvFlagPrefetchU41347 else 0
+
+def irQ4QsaPrefetchU4Flag1347Expr : U64Expr :=
+  .ite (.var "enabled") (.lit q4KvFlagPrefetchU41347) (.lit 0)
+
+def irQ4QsaPrefetchU4Flag1347Fn : FnDecl :=
+  { name := "q4_qsa_prefetch_u4_flag_1347_ir"
+    doc := "Issue #1347: Returns `0x200` when Qwen4 QSA 4-step KV prefetch unrolling is enabled, else `0`."
+    params := [ ("enabled", .bool) ]
+    body := .retU64 irQ4QsaPrefetchU4Flag1347Expr }
+
+/-- LowRustIR dispatch guard for `Qwen3.8 QSA` 4-step prefetch unrolling (`#1347`). -/
+def q38QsaPrefetchU41347Spec (enabled hasKernel : Bool) : Bool :=
+  enabled && hasKernel
+
+def irQ38QsaPrefetchU41347Expr : BoolExpr :=
+  .and (.var "enabled") (.var "has_kernel")
+
+def irQ38QsaPrefetchU41347Fn : FnDecl :=
+  { name := "q38_qsa_prefetch_u4_1347_ir"
+    doc := "Issue #1347: Enables Qwen3.8 QSA 4-step KV prefetch kernel when opted in and present in the cubin."
+    params := [ ("enabled", .bool), ("has_kernel", .bool) ]
+    body := .retBool irQ38QsaPrefetchU41347Expr }
+
+/-- LowRustIR dispatch guard for `Inkling-2` INT8 Split-KV `kGroup=2` prefetch (`#1347`). -/
+def ink2SplitI8PrefetchU21347Spec (enabled isInt8 hasKernel : Bool) : Bool :=
+  enabled && isInt8 && hasKernel
+
+def irInk2SplitI8PrefetchU21347Expr : BoolExpr :=
+  .and (.and (.var "enabled") (.var "is_int8")) (.var "has_kernel")
+
+def irInk2SplitI8PrefetchU21347Fn : FnDecl :=
+  { name := "ink2_split_i8_prefetch_u2_1347_ir"
+    doc := "Issue #1347: Enables Inkling-2 INT8 Split-KV kGroup=2 software-pipelined prefetch kernel when enabled, INT8 KV is active, and the kernel is present."
+    params := [ ("enabled", .bool), ("is_int8", .bool), ("has_kernel", .bool) ]
+    body := .retBool irInk2SplitI8PrefetchU21347Expr }
+
+theorem ir_q4_qsa_prefetch_u4_flag_1347_exact (enabled : Bool) :
+    let env : Env :=
+      { u64Val := fun _ => 0
+        boolVal := fun s => match s with | "enabled" => enabled | _ => false }
+    evalU64 env irQ4QsaPrefetchU4Flag1347Expr = q4QsaPrefetchU4Flag1347Spec enabled := by
+  cases enabled <;> decide
+
+theorem ir_q38_qsa_prefetch_u4_1347_exact (enabled hasKernel : Bool) :
+    let env : Env :=
+      { u64Val := fun _ => 0
+        boolVal := fun s =>
+          match s with
+          | "enabled" => enabled
+          | "has_kernel" => hasKernel
+          | _ => false }
+    evalBool env irQ38QsaPrefetchU41347Expr = q38QsaPrefetchU41347Spec enabled hasKernel := by
+  cases enabled <;> cases hasKernel <;> decide
+
+theorem ir_ink2_split_i8_prefetch_u2_1347_exact (enabled isInt8 hasKernel : Bool) :
+    let env : Env :=
+      { u64Val := fun _ => 0
+        boolVal := fun s =>
+          match s with
+          | "enabled" => enabled
+          | "is_int8" => isInt8
+          | "has_kernel" => hasKernel
+          | _ => false }
+    evalBool env irInk2SplitI8PrefetchU21347Expr =
+      ink2SplitI8PrefetchU21347Spec enabled isInt8 hasKernel := by
+  cases enabled <;> cases isInt8 <;> cases hasKernel <;> decide
+
 def nemoChonkVerifyIdxShare1292Fns : List FnDecl :=
   [ irNcDsaVerifyIdxShareEligible1292Fn
   , irNcDsaVerifyIdxShareGridX1292Fn
@@ -595,6 +776,9 @@ def nemoChonkVerifyIdxShare1292Fns : List FnDecl :=
   , irNcDsaVerifyMqaBatchEligible1339Fn
   , irNcDsaVerifyMqaBatchSplitMlOffset1339Fn
   , irNcDsaVerifyMqaBatchTopkRowOffset1339Fn
-  , irNcNvfp4LmHead8rEligible1344Fn ]
+  , irNcNvfp4LmHead8rEligible1344Fn
+  , irQ4QsaPrefetchU4Flag1347Fn
+  , irQ38QsaPrefetchU41347Fn
+  , irInk2SplitI8PrefetchU21347Fn ]
 
 end LeanSonic.Proofs.NemoChonkVerifyIdxShare1292

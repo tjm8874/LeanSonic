@@ -18,6 +18,7 @@ pub(super) fn kv_int8_requested() -> bool {
 pub(super) struct QsaFastKernels {
     pub(super) prep_i8: CUfunction,
     pub(super) score_graph: CUfunction,
+    pub(super) score_graph_u4: Option<CUfunction>,
     pub(super) select_compact: CUfunction,
     pub(super) attn_split_i8: CUfunction,
     pub(super) attn_reduce: CUfunction,
@@ -66,6 +67,7 @@ impl QsaFastKernels {
                     Some(Self {
                         prep_i8,
                         score_graph,
+                        score_graph_u4: get("q38_qsa_score_blocks_graph_u4")?,
                         select_compact,
                         attn_split_i8,
                         attn_reduce,
@@ -175,14 +177,16 @@ impl Qwen38GpuEngine {
         let (mut sc_buf, mut sel_buf) = (self.d_qsa_scores.ptr, scratch.sel_blocks.ptr);
         let mut zero_stride: i32 = 0;
         let mut p_sc = kargs![iq, ibk, pos_p, zero_stride, sc_buf];
-        self.launch_kern(
-            stream,
-            qk.score_graph,
-            (110, 1),
-            256,
-            &mut p_sc,
-            "q38_qsa_score_blocks_graph",
-        )?;
+        let use_u4 = crate::generated_low_ir::q38_qsa_prefetch_u4_1347_ir(
+            self.hot_env.qsa_prefetch_u4,
+            qk.score_graph_u4.is_some(),
+        );
+        let (sc_fn, sc_name) = if use_u4 {
+            (qk.score_graph_u4.unwrap(), "q38_qsa_score_blocks_graph_u4")
+        } else {
+            (qk.score_graph, "q38_qsa_score_blocks_graph")
+        };
+        self.launch_kern(stream, sc_fn, (110, 1), 256, &mut p_sc, sc_name)?;
 
         let mut p_sel = kargs![sc_buf, pos_p, sel_buf];
         self.launch_kern(
@@ -313,14 +317,16 @@ impl Qwen38GpuEngine {
         if !bb.alias_wide && b_count <= Q38_MAX_VERIFY_BATCH {
             // `0-ULP` Solo-identical CUDA-Graph-safe path for `T = 1..8` speculative verify!
             let mut p_sc = kargs![iq, ibk, pos_p, mstride, sc_b];
-            self.launch_kern(
-                stream,
-                qk.score_graph,
-                (110, b_u32),
-                256,
-                &mut p_sc,
-                "q38_qsa_score_blocks_graph",
-            )?;
+            let use_u4 = crate::generated_low_ir::q38_qsa_prefetch_u4_1347_ir(
+                self.hot_env.qsa_prefetch_u4,
+                qk.score_graph_u4.is_some(),
+            );
+            let (sc_fn, sc_name) = if use_u4 {
+                (qk.score_graph_u4.unwrap(), "q38_qsa_score_blocks_graph_u4")
+            } else {
+                (qk.score_graph, "q38_qsa_score_blocks_graph")
+            };
+            self.launch_kern(stream, sc_fn, (110, b_u32), 256, &mut p_sc, sc_name)?;
 
             let mut p_sel = kargs![sc_b, pos_p, mstride, sel_b];
             self.launch_kern(

@@ -717,3 +717,95 @@ fn gpu_1348_qwen4_prefill_early_stop_0ulp_abba() {
         (mb - ma) / ma * 100.0
     );
 }
+
+/// Physical Blackwell (`sm_120a`) `0-ULP` & `N=6` ABBA verification for `#1347`:
+/// Qwen4 QSA 4-step KV prefetch unrolling (`kQ4KvFlagPrefetchU4 = 0x200`) at long context.
+#[test]
+#[ignore = "requires physical Blackwell GPU and canonical Qwen4 weights"]
+fn gpu_1347_qwen4_qsa_prefetch_u4_0ulp_abba() {
+    let rounds: usize = std::env::var("BENCH_1347_ROUNDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(6);
+    let ctx_len: usize = std::env::var("BENCH_1347_CTX")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(16384);
+    let gen_steps: usize = std::env::var("BENCH_1347_GEN")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(64);
+    let median_f64 = |v: &mut Vec<f64>| -> f64 {
+        v.sort_by(|a, b| a.total_cmp(b));
+        v[v.len() / 2]
+    };
+    let dir = std::env::var("Q4_MODEL_DIR")
+        .unwrap_or_else(|_| "/models/canonical/qwen4-35b-a3b-nvfp4".to_string());
+    let mut eng = Qwen4GpuEngine::load_from_dir(std::path::Path::new(&dir), ctx_len + 4096)
+        .expect("load Qwen4GpuEngine");
+    let prompt: Vec<u32> = (0usize..ctx_len)
+        .map(|i| 100 + ((i.wrapping_mul(131) + 17) % 30_000) as u32)
+        .collect();
+    let set_u4 = |eng: &mut Qwen4GpuEngine, on: bool| {
+        if eng.hot_env.qsa_prefetch_u4 != on {
+            eng.hot_env.qsa_prefetch_u4 = on;
+            eng.decode_graph_logits = [None, None];
+            eng.decode_graph_nologits = [None, None];
+        }
+    };
+    // 1. Exact 0-ULP verification on identical KV state (logits + 16 greedy tokens).
+    let parity_run = |eng: &mut Qwen4GpuEngine, on: bool| -> (Vec<u32>, Vec<u32>) {
+        set_u4(eng, on);
+        eng.reset_slot(0).unwrap();
+        let first = eng.prefill_slot_chunk(0, &prompt, true).unwrap();
+        let mut out = vec![first];
+        let mut cur = first;
+        let mut logits_bits = Vec::new();
+        for s in 0..16 {
+            cur = eng.forward_token(cur, s == 0).unwrap();
+            if s == 0 {
+                let lg = eng.read_logits().unwrap();
+                logits_bits = lg.iter().map(|v| v.to_bits()).collect();
+            }
+            out.push(cur);
+        }
+        (out, logits_bits)
+    };
+    let (seq_a, lg_a) = parity_run(&mut eng, false);
+    let (seq_b, lg_b) = parity_run(&mut eng, true);
+    assert_eq!(lg_a, lg_b, "Qwen4 #1347 0-ULP FP32 logits mismatch!");
+    assert_eq!(seq_a, seq_b, "Qwen4 #1347 0-ULP token sequence mismatch!");
+
+    // 2. Symmetric N=6 ABBA decode timing on warm long-context KV cache.
+    let mut cur_tok = *seq_b.last().unwrap();
+    let mut measure_arm = |eng: &mut Qwen4GpuEngine, on: bool| -> f64 {
+        set_u4(eng, on);
+        // Warmup 2 steps (captures CUDA graph for this mode)
+        for _ in 0..2 {
+            cur_tok = eng.forward_token(cur_tok, false).unwrap();
+        }
+        let t0 = std::time::Instant::now();
+        for _ in 0..gen_steps {
+            cur_tok = eng.forward_token(cur_tok, false).unwrap();
+        }
+        (gen_steps as f64) / t0.elapsed().as_secs_f64()
+    };
+    let (mut ta, mut tb, mut wins) = (Vec::new(), Vec::new(), 0usize);
+    for _ in 0..rounds {
+        let a1 = measure_arm(&mut eng, false);
+        let b1 = measure_arm(&mut eng, true);
+        let b2 = measure_arm(&mut eng, true);
+        let a2 = measure_arm(&mut eng, false);
+        if (b1 + b2) > (a1 + a2) {
+            wins += 1;
+        }
+        ta.extend_from_slice(&[a1, a2]);
+        tb.extend_from_slice(&[b1, b2]);
+    }
+    let (ma, mb) = (median_f64(&mut ta), median_f64(&mut tb));
+    println!(
+        "[1347-ABBA] Qwen4 ctx={ctx_len} kv_mode={} decode: A={ma:7.2} -> B={mb:7.2} tok/s ({:+.2}%, wins={wins}/{rounds}) 0-ULP=EXACT",
+        eng.kv_mode,
+        (mb - ma) / ma * 100.0
+    );
+}

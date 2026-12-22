@@ -1430,13 +1430,25 @@ impl Qwen38GpuEngine {
                                 let mut aout = bb.qsa_out_ptr();
                                 let mut p_attn =
                                     kargs![qrot, qgate, kc, vc, mask_b, pos_p, mstride, aout];
+                                let (attn_fn, attn_name) =
+                                    if crate::generated_low_ir::q38_qsa_prefetch_u4_1347_ir(
+                                        self.hot_env.qsa_prefetch_u4,
+                                        self.fns.qsa_attn_batch_u4.is_some(),
+                                    ) {
+                                        (
+                                            self.fns.qsa_attn_batch_u4.unwrap(),
+                                            "q38_qsa_attn_batch_u4",
+                                        )
+                                    } else {
+                                        (self.fns.qsa_attn_batch, "q38_qsa_attn_batch")
+                                    };
                                 self.launch_kern(
                                     stream,
-                                    self.fns.qsa_attn_batch,
+                                    attn_fn,
                                     (24, s_u32),
                                     256,
                                     &mut p_attn,
-                                    "q38_qsa_attn_batch",
+                                    attn_name,
                                 )?;
                             }
                             let aout_ptr = bb.qsa_out_ptr();
@@ -1648,13 +1660,22 @@ impl Qwen38GpuEngine {
                             let mut aout = bb.qsa_out_ptr();
                             let mut p_attn =
                                 kargs![qrot, qgate, kc, vc, mask_b, pos_p, mstride, aout];
+                            let (attn_fn, attn_name) =
+                                if crate::generated_low_ir::q38_qsa_prefetch_u4_1347_ir(
+                                    self.hot_env.qsa_prefetch_u4,
+                                    self.fns.qsa_attn_batch_u4.is_some(),
+                                ) {
+                                    (self.fns.qsa_attn_batch_u4.unwrap(), "q38_qsa_attn_batch_u4")
+                                } else {
+                                    (self.fns.qsa_attn_batch, "q38_qsa_attn_batch")
+                                };
                             self.launch_kern(
                                 stream,
-                                self.fns.qsa_attn_batch,
+                                attn_fn,
                                 (24, b_u32),
                                 256,
                                 &mut p_attn,
-                                "q38_qsa_attn_batch",
+                                attn_name,
                             )?;
                         }
                         self.launch_dense_projection(

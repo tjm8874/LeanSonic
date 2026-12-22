@@ -1416,6 +1416,126 @@ extern "C" __global__ void q38_qsa_attn(
     pdl_trigger();
 }
 
+// Issue #1347: 4-step KV prefetch unrolling (`u4`, `0-ULP` exact order, `<= 64 regs / 0 spills`) for `q38_qsa_attn`.
+extern "C" __global__ void __launch_bounds__(256, 4) q38_qsa_attn_u4(
+    const float* q_rot,
+    const float* q_gate,
+    const uint4* k_cache_u128,
+    const uint4* v_cache_u128,
+    const int32_t* block_mask,
+    const int32_t* pos_ptr,
+    int32_t use_mask,
+    float* attn_out) {
+    __shared__ float smem_m[8];
+    __shared__ float smem_l[8];
+    __shared__ float smem_o[8][256];
+
+    const int h = blockIdx.x;
+    const int kvh = h / 12;
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+
+    pdl_wait();
+    const int pos = *pos_ptr;
+    const int n = pos + 1;
+    const int complete_toks = (n >> 2) << 2;
+
+    const float* qh = q_rot + h * 256 + lane * 8;
+    const float scale = 0.0625f;
+    const float q0 = qh[0] * scale, q1 = qh[1] * scale, q2 = qh[2] * scale, q3 = qh[3] * scale;
+    const float q4 = qh[4] * scale, q5 = qh[5] * scale, q6 = qh[6] * scale, q7 = qh[7] * scale;
+
+    float m_w = -1e30f;
+    float l_w = 0.0f;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    float o4 = 0.0f, o5 = 0.0f, o6 = 0.0f, o7 = 0.0f;
+
+    auto step_kv = [&](const uint4 kp, size_t off) {
+        float dot = q0 * fp16_bits_to_f32(static_cast<uint16_t>(kp.x & 0xFFFFu))
+                  + q1 * fp16_bits_to_f32(static_cast<uint16_t>(kp.x >> 16))
+                  + q2 * fp16_bits_to_f32(static_cast<uint16_t>(kp.y & 0xFFFFu))
+                  + q3 * fp16_bits_to_f32(static_cast<uint16_t>(kp.y >> 16))
+                  + q4 * fp16_bits_to_f32(static_cast<uint16_t>(kp.z & 0xFFFFu))
+                  + q5 * fp16_bits_to_f32(static_cast<uint16_t>(kp.z >> 16))
+                  + q6 * fp16_bits_to_f32(static_cast<uint16_t>(kp.w & 0xFFFFu))
+                  + q7 * fp16_bits_to_f32(static_cast<uint16_t>(kp.w >> 16));
+        dot = warp_sum(dot);
+        float m_new = (dot > m_w) ? dot : m_w;
+        float alpha = (l_w == 0.0f) ? 0.0f : ptx_exp(m_w - m_new);
+        float p = ptx_exp(dot - m_new);
+        l_w = l_w * alpha + p;
+        m_w = m_new;
+        uint4 vp = v_cache_u128[off];
+        o0 = o0 * alpha + p * fp16_bits_to_f32(static_cast<uint16_t>(vp.x & 0xFFFFu));
+        o1 = o1 * alpha + p * fp16_bits_to_f32(static_cast<uint16_t>(vp.x >> 16));
+        o2 = o2 * alpha + p * fp16_bits_to_f32(static_cast<uint16_t>(vp.y & 0xFFFFu));
+        o3 = o3 * alpha + p * fp16_bits_to_f32(static_cast<uint16_t>(vp.y >> 16));
+        o4 = o4 * alpha + p * fp16_bits_to_f32(static_cast<uint16_t>(vp.z & 0xFFFFu));
+        o5 = o5 * alpha + p * fp16_bits_to_f32(static_cast<uint16_t>(vp.z >> 16));
+        o6 = o6 * alpha + p * fp16_bits_to_f32(static_cast<uint16_t>(vp.w & 0xFFFFu));
+        o7 = o7 * alpha + p * fp16_bits_to_f32(static_cast<uint16_t>(vp.w >> 16));
+    };
+
+    int j = warp_id;
+    while (j < n) {
+        size_t off0 = 0, off1 = 0, off2 = 0, off3 = 0;
+        int cnt = 0;
+        while (j < n && cnt < 4) {
+            if (!(use_mask && j < complete_toks && block_mask[j >> 2] == 0)) {
+                size_t o = (static_cast<size_t>(j) * 2u + kvh) * 32u + lane;
+                if (cnt == 0) off0 = o;
+                else if (cnt == 1) off1 = o;
+                else if (cnt == 2) off2 = o;
+                else off3 = o;
+                ++cnt;
+            }
+            j += 8;
+        }
+        if (cnt == 0) break;
+        uint4 kp0 = k_cache_u128[off0];
+        uint4 kp1 = (cnt > 1) ? k_cache_u128[off1] : kp0;
+        uint4 kp2 = (cnt > 2) ? k_cache_u128[off2] : kp0;
+        uint4 kp3 = (cnt > 3) ? k_cache_u128[off3] : kp0;
+        step_kv(kp0, off0);
+        if (cnt > 1) step_kv(kp1, off1);
+        if (cnt > 2) step_kv(kp2, off2);
+        if (cnt > 3) step_kv(kp3, off3);
+    }
+
+    if (lane == 0) {
+        smem_m[warp_id] = m_w;
+        smem_l[warp_id] = l_w;
+    }
+    const int base_d = lane * 8;
+    smem_o[warp_id][base_d + 0] = o0;
+    smem_o[warp_id][base_d + 1] = o1;
+    smem_o[warp_id][base_d + 2] = o2;
+    smem_o[warp_id][base_d + 3] = o3;
+    smem_o[warp_id][base_d + 4] = o4;
+    smem_o[warp_id][base_d + 5] = o5;
+    smem_o[warp_id][base_d + 6] = o6;
+    smem_o[warp_id][base_d + 7] = o7;
+    __syncthreads();
+
+    float m_max = smem_m[0];
+    #pragma unroll
+    for (int w = 1; w < 8; ++w) {
+        if (smem_m[w] > m_max) m_max = smem_m[w];
+    }
+    float denom = 0.0f;
+    float sum_d = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        float s = (smem_l[w] > 0.0f) ? ptx_exp(smem_m[w] - m_max) : 0.0f;
+        denom += smem_l[w] * s;
+        sum_d += smem_o[w][tid] * s;
+    }
+    float g = ptx_sigmoid(q_gate[h * 256 + tid]);
+    attn_out[h * 256 + tid] = (sum_d * ptx_rcp(fmaxf(denom, 1e-20f))) * g;
+    pdl_trigger();
+}
+
 // ----------------------------------------------------------------------------
 // 7. `512`-Expert BF16 Router + Exact Softmax Top-10 + Unified `k = 0..10` MoE
 // ----------------------------------------------------------------------------
@@ -3670,6 +3790,129 @@ extern "C" __global__ void q38_qsa_attn_batch(
         o5 = o5 * alpha + p * fp16_bits_to_f32(static_cast<uint16_t>(vp.z >> 16));
         o6 = o6 * alpha + p * fp16_bits_to_f32(static_cast<uint16_t>(vp.w & 0xFFFFu));
         o7 = o7 * alpha + p * fp16_bits_to_f32(static_cast<uint16_t>(vp.w >> 16));
+    }
+
+    if (lane == 0) {
+        smem_m[warp_id] = m_w;
+        smem_l[warp_id] = l_w;
+    }
+    const int base_d = lane * 8;
+    smem_o[warp_id][base_d + 0] = o0;
+    smem_o[warp_id][base_d + 1] = o1;
+    smem_o[warp_id][base_d + 2] = o2;
+    smem_o[warp_id][base_d + 3] = o3;
+    smem_o[warp_id][base_d + 4] = o4;
+    smem_o[warp_id][base_d + 5] = o5;
+    smem_o[warp_id][base_d + 6] = o6;
+    smem_o[warp_id][base_d + 7] = o7;
+    __syncthreads();
+
+    float m_max = smem_m[0];
+    #pragma unroll
+    for (int w = 1; w < 8; ++w) {
+        if (smem_m[w] > m_max) m_max = smem_m[w];
+    }
+    float denom = 0.0f;
+    float sum_d = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        float s = (smem_l[w] > 0.0f) ? ptx_exp(smem_m[w] - m_max) : 0.0f;
+        denom += smem_l[w] * s;
+        sum_d += smem_o[w][tid] * s;
+    }
+    float g = ptx_sigmoid(q_gate_batch[static_cast<size_t>(b_tok) * 6144u + h * 256 + tid]);
+    attn_out_batch[static_cast<size_t>(b_tok) * 6144u + h * 256 + tid] = (sum_d * ptx_rcp(fmaxf(denom, 1e-20f))) * g;
+    pdl_trigger();
+}
+
+// Issue #1347: 4-step KV prefetch unrolling (`u4`, `0-ULP` exact order, `<= 64 regs / 0 spills`) for `q38_qsa_attn_batch`.
+extern "C" __global__ void __launch_bounds__(256, 4) q38_qsa_attn_batch_u4(
+    const float* q_rot_batch,
+    const float* q_gate_batch,
+    const uint4* k_cache_u128,
+    const uint4* v_cache_u128,
+    const int32_t* block_mask_batch,
+    const int32_t* pos0_ptr,
+    int32_t mask_stride,
+    float* attn_out_batch) {
+    __shared__ float smem_m[8];
+    __shared__ float smem_l[8];
+    __shared__ float smem_o[8][256];
+
+    const int h = blockIdx.x;
+    const int b_tok = blockIdx.y;
+    const int kvh = h / 12;
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+
+    pdl_wait();
+    const int pos = *pos0_ptr + b_tok;
+    const int n = pos + 1;
+    const int complete_toks = (n >> 2) << 2;
+    const int use_mask = ((n >> 2) > 512) ? 1 : 0;
+    const int32_t* block_mask = block_mask_batch + static_cast<size_t>(b_tok) * mask_stride;
+
+    const float* qh = q_rot_batch + static_cast<size_t>(b_tok) * 6144u + h * 256 + lane * 8;
+    const float scale = 0.0625f;
+    const float q0 = qh[0] * scale, q1 = qh[1] * scale, q2 = qh[2] * scale, q3 = qh[3] * scale;
+    const float q4 = qh[4] * scale, q5 = qh[5] * scale, q6 = qh[6] * scale, q7 = qh[7] * scale;
+
+    float m_w = -1e30f;
+    float l_w = 0.0f;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    float o4 = 0.0f, o5 = 0.0f, o6 = 0.0f, o7 = 0.0f;
+
+    auto step_kv = [&](const uint4 kp, size_t off) {
+        float dot = q0 * fp16_bits_to_f32(static_cast<uint16_t>(kp.x & 0xFFFFu))
+                  + q1 * fp16_bits_to_f32(static_cast<uint16_t>(kp.x >> 16))
+                  + q2 * fp16_bits_to_f32(static_cast<uint16_t>(kp.y & 0xFFFFu))
+                  + q3 * fp16_bits_to_f32(static_cast<uint16_t>(kp.y >> 16))
+                  + q4 * fp16_bits_to_f32(static_cast<uint16_t>(kp.z & 0xFFFFu))
+                  + q5 * fp16_bits_to_f32(static_cast<uint16_t>(kp.z >> 16))
+                  + q6 * fp16_bits_to_f32(static_cast<uint16_t>(kp.w & 0xFFFFu))
+                  + q7 * fp16_bits_to_f32(static_cast<uint16_t>(kp.w >> 16));
+        dot = warp_sum(dot);
+        float m_new = (dot > m_w) ? dot : m_w;
+        float alpha = (l_w == 0.0f) ? 0.0f : ptx_exp(m_w - m_new);
+        float p = ptx_exp(dot - m_new);
+        l_w = l_w * alpha + p;
+        m_w = m_new;
+        uint4 vp = v_cache_u128[off];
+        o0 = o0 * alpha + p * fp16_bits_to_f32(static_cast<uint16_t>(vp.x & 0xFFFFu));
+        o1 = o1 * alpha + p * fp16_bits_to_f32(static_cast<uint16_t>(vp.x >> 16));
+        o2 = o2 * alpha + p * fp16_bits_to_f32(static_cast<uint16_t>(vp.y & 0xFFFFu));
+        o3 = o3 * alpha + p * fp16_bits_to_f32(static_cast<uint16_t>(vp.y >> 16));
+        o4 = o4 * alpha + p * fp16_bits_to_f32(static_cast<uint16_t>(vp.z & 0xFFFFu));
+        o5 = o5 * alpha + p * fp16_bits_to_f32(static_cast<uint16_t>(vp.z >> 16));
+        o6 = o6 * alpha + p * fp16_bits_to_f32(static_cast<uint16_t>(vp.w & 0xFFFFu));
+        o7 = o7 * alpha + p * fp16_bits_to_f32(static_cast<uint16_t>(vp.w >> 16));
+    };
+
+    int j = warp_id;
+    while (j < n) {
+        size_t off0 = 0, off1 = 0, off2 = 0, off3 = 0;
+        int cnt = 0;
+        while (j < n && cnt < 4) {
+            if (!(use_mask && j < complete_toks && block_mask[j >> 2] == 0)) {
+                size_t o = (static_cast<size_t>(j) * 2u + kvh) * 32u + lane;
+                if (cnt == 0) off0 = o;
+                else if (cnt == 1) off1 = o;
+                else if (cnt == 2) off2 = o;
+                else off3 = o;
+                ++cnt;
+            }
+            j += 8;
+        }
+        if (cnt == 0) break;
+        uint4 kp0 = k_cache_u128[off0];
+        uint4 kp1 = (cnt > 1) ? k_cache_u128[off1] : kp0;
+        uint4 kp2 = (cnt > 2) ? k_cache_u128[off2] : kp0;
+        uint4 kp3 = (cnt > 3) ? k_cache_u128[off3] : kp0;
+        step_kv(kp0, off0);
+        if (cnt > 1) step_kv(kp1, off1);
+        if (cnt > 2) step_kv(kp2, off2);
+        if (cnt > 3) step_kv(kp3, off3);
     }
 
     if (lane == 0) {

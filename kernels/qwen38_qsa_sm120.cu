@@ -1136,6 +1136,67 @@ extern "C" __global__ __launch_bounds__(256) void q38_qsa_score_blocks_graph(
     q38_qsa::pdl_trigger();
 }
 
+// 2b. Issue #1347: 4-step Block-K Prefetch Unrolled QSA Block Scorer (`u4`, `<= 64 regs / 0 spills`, `0-ULP`)
+extern "C" __global__ __launch_bounds__(256, 4) void q38_qsa_score_blocks_graph_u4(
+    const float4* idx_q4_batch,                 // [B, 4, 32]
+    const float4* block_k4_cache,               // [max_blocks, 32]
+    const int32_t* pos0_ptr,
+    int32_t mask_stride,
+    float* block_scores_batch) {                // [B, mask_stride]
+    __shared__ float4 smem_q4[4][33];
+
+    const int b_tok = blockIdx.y;
+    q38_qsa::pdl_wait();
+    const int n_blocks = (*pos0_ptr + b_tok + 1) >> 2;
+    if (n_blocks > 512) {
+        const float4* idx_q4 = idx_q4_batch + static_cast<size_t>(b_tok) * 128u;
+        float* block_scores = block_scores_batch + static_cast<size_t>(b_tok) * static_cast<size_t>(mask_stride);
+        const int tid = threadIdx.x;
+        if (tid < 128) {
+            smem_q4[tid >> 5][tid & 31] = idx_q4[tid];
+        }
+        __syncthreads();
+
+        const int warp_id = tid >> 5;
+        const int lane = tid & 31;
+        const int stride = gridDim.x * 8;
+        const float4 qv0 = smem_q4[0][lane];
+        const float4 qv1 = smem_q4[1][lane];
+        const float4 qv2 = smem_q4[2][lane];
+        const float4 qv3 = smem_q4[3][lane];
+        auto score_one = [&](int b_idx, const float4 bk) {
+            float s_tot = 0.0f;
+            float d0 = q38_qsa::warp_sum(qv0.x * bk.x + qv0.y * bk.y + qv0.z * bk.z + qv0.w * bk.w);
+            if (d0 > 0.0f) s_tot += d0;
+            float d1 = q38_qsa::warp_sum(qv1.x * bk.x + qv1.y * bk.y + qv1.z * bk.z + qv1.w * bk.w);
+            if (d1 > 0.0f) s_tot += d1;
+            float d2 = q38_qsa::warp_sum(qv2.x * bk.x + qv2.y * bk.y + qv2.z * bk.z + qv2.w * bk.w);
+            if (d2 > 0.0f) s_tot += d2;
+            float d3 = q38_qsa::warp_sum(qv3.x * bk.x + qv3.y * bk.y + qv3.z * bk.z + qv3.w * bk.w);
+            if (d3 > 0.0f) s_tot += d3;
+            if (lane == 0) {
+                block_scores[b_idx] = s_tot * 0.08838834764831845f;
+            }
+        };
+        int b = blockIdx.x * 8 + warp_id;
+        for (; b + 3 * stride < n_blocks; b += 4 * stride) {
+            const float4 bk0 = block_k4_cache[static_cast<size_t>(b) * 32u + lane];
+            const float4 bk1 = block_k4_cache[static_cast<size_t>(b + stride) * 32u + lane];
+            const float4 bk2 = block_k4_cache[static_cast<size_t>(b + 2 * stride) * 32u + lane];
+            const float4 bk3 = block_k4_cache[static_cast<size_t>(b + 3 * stride) * 32u + lane];
+            score_one(b, bk0);
+            score_one(b + stride, bk1);
+            score_one(b + 2 * stride, bk2);
+            score_one(b + 3 * stride, bk3);
+        }
+        for (; b < n_blocks; b += stride) {
+            const float4 bk = block_k4_cache[static_cast<size_t>(b) * 32u + lane];
+            score_one(b, bk);
+        }
+    }
+    q38_qsa::pdl_trigger();
+}
+
 // 3. Fixed-Grid `(1, 1)` CUDA-Graph-Safe Single-Read Radix Top-512 Compact Selector (`Block 256`)
 extern "C" __global__ __launch_bounds__(256) void q38_qsa_select_top512_compact(
     const float* scores,                        // [max_blocks]
