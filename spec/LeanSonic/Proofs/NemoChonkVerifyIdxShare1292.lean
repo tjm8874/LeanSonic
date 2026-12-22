@@ -892,6 +892,214 @@ theorem ir_q38_decode_resident_first_1351_exact
   unfold irQ38DecodeResidentFirst1351Expr q38DecodeResidentFirst1351Spec
   simp only [evalBool, evalU64, h0, Bool.and_assoc]
 
+/-! ## Issue `#1353`: Mistral-5-Nano HTTP `serve` & Cross-Model `C=1` Multi-Turn `0-ULP` Prefix Reuse -/
+
+/-- `#1353`: Inkling-2 `C=1` sticky-slot exact prefix reuse guard.
+    Reuses `lcp` tokens iff reuse is enabled, BasinKV is off, `0 < lcp = cur_pos`, and `lcp < prompt_len`
+    (leaving at least 1 delta token to compute fresh logits). -/
+def irInk2C1PrefixReuseLen1353Expr : U64Expr :=
+  .ite
+    (.and (.var "allow_reuse")
+      (.and (.not (.var "basin_on"))
+        (.and (.lt (.lit 0) (.var "lcp"))
+          (.and (.eq (.var "lcp") (.var "cur_pos"))
+                (.lt (.var "lcp") (.var "prompt_len"))))))
+    (.var "lcp")
+    (.lit 0)
+
+def irInk2C1PrefixReuseLen1353Fn : FnDecl :=
+  { name := "ink2_c1_prefix_reuse_len_1353_ir"
+    doc := "Issue #1353: Returns Inkling-2 C=1 exact prefix reuse length (0 = cold reset, guaranteed < prompt_len)."
+    params :=
+      [ ("lcp", .u64)
+      , ("cur_pos", .u64)
+      , ("prompt_len", .u64)
+      , ("basin_on", .bool)
+      , ("allow_reuse", .bool) ]
+    body := .retU64 irInk2C1PrefixReuseLen1353Expr }
+
+/-- `#1353`: Qwen3.8 `C=1` multi-turn prefix reuse mode:
+    - `1`: exact in-place continuation (`lcp = cur_pos < prompt_len`, drafters synced, loop unchanged)
+    - `2`: host recurrent snapshot rewind (`0 < snap_pos ≤ lcp < prompt_len`, loop unchanged)
+    - `0`: cold reset from position 0. -/
+def irQ38C1PrefixReuseMode1353Expr : U64Expr :=
+  let exactOk : BoolExpr :=
+    .and (.var "allow_reuse")
+      (.and (.not (.var "loop_changed"))
+        (.and (.lt (.lit 0) (.var "lcp"))
+          (.and (.eq (.var "lcp") (.var "cur_pos"))
+            (.and (.lt (.var "lcp") (.var "prompt_len"))
+              (.and (.var "mtp_ok") (.var "dmtp_ok"))))))
+  let snapOk : BoolExpr :=
+    .and (.var "allow_reuse")
+      (.and (.not (.var "loop_changed"))
+        (.and (.lt (.lit 0) (.var "snap_pos"))
+          (.and (.le (.var "snap_pos") (.var "lcp"))
+                (.lt (.var "snap_pos") (.var "prompt_len")))))
+  .ite exactOk (.lit 1) (.ite snapOk (.lit 2) (.lit 0))
+
+def irQ38C1PrefixReuseMode1353Fn : FnDecl :=
+  { name := "q38_c1_prefix_reuse_mode_1353_ir"
+    doc := "Issue #1353: Qwen3.8 C=1 prefix reuse mode (0=cold reset, 1=exact continuation, 2=host recurrent snapshot restore)."
+    params :=
+      [ ("lcp", .u64)
+      , ("cur_pos", .u64)
+      , ("snap_pos", .u64)
+      , ("prompt_len", .u64)
+      , ("loop_changed", .bool)
+      , ("mtp_ok", .bool)
+      , ("dmtp_ok", .bool)
+      , ("allow_reuse", .bool) ]
+    body := .retU64 irQ38C1PrefixReuseMode1353Expr }
+
+/-- `#1353`: Mistral-5-Nano (`NemoChonk`) `C=1` multi-turn prefix reuse mode:
+    - `1`: exact in-place continuation (`0 < lcp = cur_pos < prompt_len`)
+    - `2`: `~24.6 MiB` host 32-layer GDP snapshot restore + 8-layer DSA KV retention (`0 < snap_pos ≤ lcp < prompt_len`)
+    - `0`: cold reset. -/
+def irNcPrefixReuseMode1353Expr : U64Expr :=
+  let exactOk : BoolExpr :=
+    .and (.var "allow_reuse")
+      (.and (.lt (.lit 0) (.var "lcp"))
+        (.and (.eq (.var "lcp") (.var "cur_pos"))
+              (.lt (.var "lcp") (.var "prompt_len"))))
+  let snapOk : BoolExpr :=
+    .and (.var "allow_reuse")
+      (.and (.lt (.lit 0) (.var "snap_pos"))
+        (.and (.le (.var "snap_pos") (.var "lcp"))
+              (.lt (.var "snap_pos") (.var "prompt_len"))))
+  .ite exactOk (.lit 1) (.ite snapOk (.lit 2) (.lit 0))
+
+def irNcPrefixReuseMode1353Fn : FnDecl :=
+  { name := "nc_prefix_reuse_mode_1353_ir"
+    doc := "Issue #1353: NemoChonk C=1 prefix reuse mode (0=cold reset, 1=exact continuation, 2=host GDP snapshot restore)."
+    params :=
+      [ ("lcp", .u64)
+      , ("cur_pos", .u64)
+      , ("snap_pos", .u64)
+      , ("prompt_len", .u64)
+      , ("allow_reuse", .bool) ]
+    body := .retU64 irNcPrefixReuseMode1353Expr }
+
+/-- `#1353`: Mistral-5-Nano HTTP `serve` completion budget clamp (`0` if `prompt_len ≥ max_ctx`, else `clamp(req_max, 1, min(16384, max_ctx - prompt_len))`). -/
+def irNcServeMaxNewClamped1353Expr : U64Expr :=
+  let rem : U64Expr := .satSub (.var "max_ctx") (.var "prompt_len")
+  let cap : U64Expr := .min (.lit 16384) rem
+  let clamped : U64Expr := .min (.max (.var "req_max") (.lit 1)) cap
+  .ite (.lt (.var "prompt_len") (.var "max_ctx")) clamped (.lit 0)
+
+def irNcServeMaxNewClamped1353Fn : FnDecl :=
+  { name := "nc_serve_max_new_clamped_1353_ir"
+    doc := "Issue #1353: Clamps NemoChonk serve max_tokens into 1..=min(16384, max_ctx - prompt_len) (or 0 when prompt >= max_ctx)."
+    params :=
+      [ ("req_max", .u64)
+      , ("max_ctx", .u64)
+      , ("prompt_len", .u64) ]
+    body := .retU64 irNcServeMaxNewClamped1353Expr }
+
+theorem ink2_c1_prefix_reuse_strict_1353 (lcp curPos promptLen : Nat) (basinOn allowReuse : Bool) :
+    let env : Env :=
+      { u64Val := fun
+          | "lcp" => lcp
+          | "cur_pos" => curPos
+          | "prompt_len" => promptLen
+          | _ => 0
+        boolVal := fun
+          | "basin_on" => basinOn
+          | "allow_reuse" => allowReuse
+          | _ => false }
+    let r := evalU64 env irInk2C1PrefixReuseLen1353Expr
+    r = 0 ∨ (r = curPos ∧ r < promptLen) := by
+  simp only [irInk2C1PrefixReuseLen1353Expr, evalU64, evalBool]
+  have h0 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 0 = 0 := by decide
+  simp only [h0]
+  split
+  · rename_i h
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    exact Or.inr ⟨h.2.2.2.1, h.2.2.2.2⟩
+  · exact Or.inl rfl
+
+theorem q38_c1_prefix_reuse_mode_safe_1353
+    (lcp curPos snapPos promptLen : Nat) (loopChanged mtpOk dmtpOk allowReuse : Bool) :
+    let env : Env :=
+      { u64Val := fun
+          | "lcp" => lcp
+          | "cur_pos" => curPos
+          | "snap_pos" => snapPos
+          | "prompt_len" => promptLen
+          | _ => 0
+        boolVal := fun
+          | "loop_changed" => loopChanged
+          | "mtp_ok" => mtpOk
+          | "dmtp_ok" => dmtpOk
+          | "allow_reuse" => allowReuse
+          | _ => false }
+    let m := evalU64 env irQ38C1PrefixReuseMode1353Expr
+    m = 0 ∨ (m = 1 ∧ lcp = curPos ∧ lcp < promptLen) ∨ (m = 2 ∧ snapPos ≤ lcp ∧ snapPos < promptLen) := by
+  simp only [irQ38C1PrefixReuseMode1353Expr, evalU64, evalBool]
+  have h0 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 0 = 0 := by decide
+  have h1 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 1 = 1 := by decide
+  have h2 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 2 = 2 := by decide
+  simp only [h0, h1, h2]
+  split
+  · rename_i h
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    exact Or.inr (Or.inl ⟨rfl, h.2.2.2.1, h.2.2.2.2.1⟩)
+  · split
+    · rename_i h
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+      exact Or.inr (Or.inr ⟨rfl, h.2.2.2.1, h.2.2.2.2⟩)
+    · exact Or.inl rfl
+
+theorem nc_prefix_reuse_mode_safe_1353
+    (lcp curPos snapPos promptLen : Nat) (allowReuse : Bool) :
+    let env : Env :=
+      { u64Val := fun
+          | "lcp" => lcp
+          | "cur_pos" => curPos
+          | "snap_pos" => snapPos
+          | "prompt_len" => promptLen
+          | _ => 0
+        boolVal := fun
+          | "allow_reuse" => allowReuse
+          | _ => false }
+    let m := evalU64 env irNcPrefixReuseMode1353Expr
+    m = 0 ∨ (m = 1 ∧ lcp = curPos ∧ lcp < promptLen) ∨ (m = 2 ∧ snapPos ≤ lcp ∧ snapPos < promptLen) := by
+  simp only [irNcPrefixReuseMode1353Expr, evalU64, evalBool]
+  have h0 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 0 = 0 := by decide
+  have h1 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 1 = 1 := by decide
+  have h2 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 2 = 2 := by decide
+  simp only [h0, h1, h2]
+  split
+  · rename_i h
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    exact Or.inr (Or.inl ⟨rfl, h.2.2.1, h.2.2.2⟩)
+  · split
+    · rename_i h
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+      exact Or.inr (Or.inr ⟨rfl, h.2.2.1, h.2.2.2⟩)
+    · exact Or.inl rfl
+
+theorem nc_serve_max_new_fits_ctx_1353 (reqMax maxCtx promptLen : Nat) :
+    let env : Env :=
+      { u64Val := fun
+          | "req_max" => reqMax
+          | "max_ctx" => maxCtx
+          | "prompt_len" => promptLen
+          | _ => 0
+        boolVal := fun _ => false }
+    let out := evalU64 env irNcServeMaxNewClamped1353Expr
+    out ≤ maxCtx - promptLen ∧ out ≤ 16384 := by
+  simp only [irNcServeMaxNewClamped1353Expr, evalU64, evalBool]
+  have h0 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 0 = 0 := by decide
+  have h1 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 1 = 1 := by decide
+  have h16 : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 16384 = 16384 := by decide
+  simp only [h0, h1, h16]
+  split
+  · constructor
+    · exact Nat.le_trans (Nat.min_le_right _ _) (Nat.min_le_right _ _)
+    · exact Nat.le_trans (Nat.min_le_right _ _) (Nat.min_le_left _ _)
+  · omega
+
 def nemoChonkVerifyIdxShare1292Fns : List FnDecl :=
   [ irNcDsaVerifyIdxShareEligible1292Fn
   , irNcDsaVerifyIdxShareGridX1292Fn
@@ -905,6 +1113,10 @@ def nemoChonkVerifyIdxShare1292Fns : List FnDecl :=
   , irInk2SplitI8PrefetchU21347Fn
   , irQ4Df2PruneEmptySplits1351Fn
   , irQ4MoeResidentFirst1351Fn
-  , irQ38DecodeResidentFirst1351Fn ]
+  , irQ38DecodeResidentFirst1351Fn
+  , irInk2C1PrefixReuseLen1353Fn
+  , irQ38C1PrefixReuseMode1353Fn
+  , irNcPrefixReuseMode1353Fn
+  , irNcServeMaxNewClamped1353Fn ]
 
 end LeanSonic.Proofs.NemoChonkVerifyIdxShare1292

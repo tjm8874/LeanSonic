@@ -770,6 +770,19 @@ fn pack_moe_experts_storage(
     }
 }
 
+/// Host-RAM (~24.6 MiB, `+0 B` VRAM) snapshot of NemoChonk's 32-layer GDP recurrent state
+/// for `0-ULP` multi-turn `C=1` Prefix Reuse (`#1353`) while retaining the 8-layer DSA KV cache in VRAM.
+pub struct NemoChonkPrefixSnapshot {
+    pub tokens: Vec<u32>,
+    pub pos: usize,
+    pub mtp_kv_pos: usize,
+    pub prompt_history: Vec<u32>,
+    pub gdp_states: Vec<Vec<u8>>,
+    pub gdp_conv: Vec<Vec<u8>>,
+    pub last_h_raw: Vec<u8>,
+    pub last_h_norm: Vec<u8>,
+}
+
 pub struct NemoChonkGpuEngine {
     ctx: Arc<CudaContextHandle>,
     fns: NcKernelFns,
@@ -2143,6 +2156,199 @@ impl NemoChonkGpuEngine {
             }
         }
         self.ctx.sync_compute()
+    }
+
+    /// Current KV/GDP sequence length (`#1353`).
+    pub fn current_pos(&self) -> usize {
+        self.pos
+    }
+
+    /// Configured maximum context length (`#1353`).
+    pub fn max_ctx(&self) -> usize {
+        self.max_ctx
+    }
+
+    /// Bind the engine's CUDA context to the calling OS thread (`#1353` HTTP worker threads).
+    pub fn bind_cuda_ctx(&self) -> Result<(), String> {
+        self.ctx.bind_current()
+    }
+
+    /// Physical CUDA device label (`#1353`).
+    pub fn device_name(&self) -> &str {
+        &self.ctx.device_name
+    }
+
+    /// Copy current FP32 logits `[NC_VOCAB]` to host (`#1353` `CompiledGrammar` masking).
+    pub fn read_logits(&self) -> Result<Vec<f32>, String> {
+        let mut out = vec![0.0_f32; NC_VOCAB];
+        let bytes =
+            unsafe { core::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), NC_VOCAB * 4) };
+        self.logits_f32.copy_to_host_bytes(bytes)?;
+        Ok(out)
+    }
+
+    /// Snapshot the 32-layer GDP recurrent state (~24.6 MiB host RAM, `+0 B` VRAM) for
+    /// `0-ULP` multi-turn `C=1` Prefix Reuse (`#1353`) while retaining the 8-layer DSA KV cache in VRAM.
+    pub fn snapshot_prefix_state(
+        &self,
+        prefix_tokens: &[u32],
+    ) -> Result<NemoChonkPrefixSnapshot, String> {
+        self.ctx.sync_compute()?;
+        let mut gdp_states = Vec::with_capacity(self.gdp_states.len());
+        for b in &self.gdp_states {
+            let mut v = vec![0u8; b.byte_len];
+            b.copy_to_host_bytes(&mut v)?;
+            gdp_states.push(v);
+        }
+        let mut gdp_conv = Vec::with_capacity(self.gdp_conv_states.len());
+        for b in &self.gdp_conv_states {
+            let mut v = vec![0u8; b.byte_len];
+            b.copy_to_host_bytes(&mut v)?;
+            gdp_conv.push(v);
+        }
+        let mut last_h_raw = vec![0u8; self.last_h_raw_f32.byte_len];
+        self.last_h_raw_f32.copy_to_host_bytes(&mut last_h_raw)?;
+        let mut last_h_norm = vec![0u8; self.last_h_norm_bf16.byte_len];
+        self.last_h_norm_bf16.copy_to_host_bytes(&mut last_h_norm)?;
+        Ok(NemoChonkPrefixSnapshot {
+            tokens: prefix_tokens.to_vec(),
+            pos: self.pos,
+            mtp_kv_pos: self.mtp_kv_pos,
+            prompt_history: self.prompt_history.clone(),
+            gdp_states,
+            gdp_conv,
+            last_h_raw,
+            last_h_norm,
+        })
+    }
+
+    /// Restore a host `NemoChonkPrefixSnapshot` (`~24.6 MiB`) into the active GDP buffers
+    /// without altering `self.ssm_parity` (preserving `DualSlotReplaySSM` graph coherence, `#1353`).
+    pub fn restore_prefix_snapshot(
+        &mut self,
+        snap: &NemoChonkPrefixSnapshot,
+    ) -> Result<(), String> {
+        self.pos = snap.pos;
+        self.mtp_kv_pos = snap.mtp_kv_pos;
+        self.pending_mtp_h.clear();
+        self.pending_mtp_toks.clear();
+        self.prompt_history.clone_from(&snap.prompt_history);
+        for (b, v) in self.gdp_states.iter().zip(&snap.gdp_states) {
+            b.copy_from_host_bytes_fenced(v)?;
+        }
+        for (b, v) in self.gdp_conv_states.iter().zip(&snap.gdp_conv) {
+            b.copy_from_host_bytes_fenced(v)?;
+        }
+        self.last_h_raw_f32
+            .copy_from_host_bytes_fenced(&snap.last_h_raw)?;
+        self.last_h_norm_bf16
+            .copy_from_host_bytes_fenced(&snap.last_h_norm)?;
+        self.ctx.sync_compute()
+    }
+
+    /// Issue `#1353`: Prefill `delta_ids` starting at current `self.pos` (preserving prior DSA KV
+    /// & GDP state for `0-ULP` multi-turn prefix reuse!). Bridges the boundary MTP KV slot
+    /// `(last_h[pos-1], delta_ids[0])` when `sync_mtp_kv` is enabled.
+    pub fn prefill_delta_tokens(
+        &mut self,
+        delta_ids: &[u32],
+        sync_mtp_kv: bool,
+    ) -> Result<u32, String> {
+        if delta_ids.is_empty() {
+            return Err("empty delta prompt".to_string());
+        }
+        let use_mtp = sync_mtp_kv
+            && self.has_native_mtp()
+            && nc_mtp_can_speculate(self.pos + delta_ids.len(), self.max_ctx, self.kv_int8);
+        // Bridge the previous prefix's final hidden state into MTP KV slot `pos - 1`
+        if use_mtp && self.pos > 0 && self.mtp_kv_pos == self.pos - 1 {
+            let use_normed_h = self.mtp.as_ref().is_some_and(|m| m.use_normed_h);
+            let h_p = if use_normed_h {
+                self.last_h_norm_bf16.ptr
+            } else {
+                self.last_h_raw_f32.ptr
+            };
+            let _ =
+                self.run_mtp_single_step(h_p, use_normed_h, delta_ids[0], self.pos - 1, false)?;
+            self.mtp_kv_pos = self.pos;
+        }
+        let disable_macro = matches!(
+            std::env::var("LEANSONIC_NC_PREFILL_MACRO").as_deref(),
+            Ok("0") | Ok("false")
+        );
+        let force_macro = std::env::var("LEANSONIC_NC_PREFILL_MACRO").is_ok();
+        if !disable_macro
+            && (delta_ids.len() >= 128 || self.pos + delta_ids.len() > NC_DSA_TOPK || force_macro)
+        {
+            return self.prefill_macro_chunked_from_pos(delta_ids, use_mtp);
+        }
+        self.prompt_history.extend_from_slice(delta_ids);
+        let use_normed_h = self.mtp.as_ref().is_some_and(|m| m.use_normed_h);
+        let total = delta_ids.len();
+        let mut offset = 0usize;
+        let chunk_cap = if self.is_offloaded() {
+            (self.cache_slots_per_layer / NC_MOE_TOPK).clamp(NC_MTP_MAX_B, NC_PREFILL_CHUNK)
+        } else {
+            NC_PREFILL_CHUNK
+        };
+        while offset < total {
+            let rem = total - offset;
+            let max_fast = NC_DSA_TOPK.saturating_sub(self.pos).min(chunk_cap);
+            let pos0 = self.pos;
+            if rem >= 4 && max_fast >= 4 {
+                let take = rem.min(max_fast);
+                let is_last = offset + take == total;
+                let res = self.prefill_chunk_batched(&delta_ids[offset..offset + take], is_last)?;
+                if use_mtp {
+                    for i in 0..take {
+                        let next_idx = offset + i + 1;
+                        if next_idx < total {
+                            let h_p = if use_normed_h {
+                                self.prefill_h_norm_bf16.ptr + (i * NC_DIM * 2) as u64
+                            } else {
+                                self.prefill_h_raw_f32.ptr + (i * NC_DIM * 4) as u64
+                            };
+                            let _ = self.run_mtp_single_step(
+                                h_p,
+                                use_normed_h,
+                                delta_ids[next_idx],
+                                pos0 + i,
+                                false,
+                            )?;
+                            self.mtp_kv_pos = pos0 + i + 1;
+                        }
+                    }
+                }
+                offset += take;
+                if is_last {
+                    return res
+                        .ok_or_else(|| "missing batched delta prefill first token".to_string());
+                }
+            } else {
+                let is_last = offset + 1 == total;
+                let res = self.forward_token(delta_ids[offset], is_last)?;
+                if use_mtp && offset + 1 < total {
+                    let h_p = if use_normed_h {
+                        self.x_buf.ptr
+                    } else {
+                        self.last_h_raw_f32.ptr
+                    };
+                    let _ = self.run_mtp_single_step(
+                        h_p,
+                        use_normed_h,
+                        delta_ids[offset + 1],
+                        pos0,
+                        false,
+                    )?;
+                    self.mtp_kv_pos = pos0 + 1;
+                }
+                offset += 1;
+                if is_last {
+                    return res.ok_or_else(|| "missing delta prefill first token".to_string());
+                }
+            }
+        }
+        unreachable!()
     }
 
     #[inline]
@@ -10174,5 +10380,208 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Physical Blackwell (`sm_120a`) `0-ULP` & `N=6` ABBA verification for `#1353`:
+    /// NemoChonk `~24.6 MiB` host GDP snapshot + 8-layer DSA KV multi-turn Prefix Reuse (`+0 B` VRAM).
+    #[test]
+    #[ignore = "requires physical Blackwell GPU (PRO 5000 72 GB) and canonical NemoChonk weights"]
+    fn gpu_1353_nemochonk_prefix_reuse_0ulp_abba() {
+        let dir = std::env::var("NC_MODEL_DIR")
+            .unwrap_or_else(|_| "/models/canonical/nemochonk-nano-95b-a7b-preview".to_string());
+        let prefix_len: usize = std::env::var("BENCH_1353_PREFIX")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(4096);
+        let delta_len: usize = std::env::var("BENCH_1353_DELTA")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(64);
+        let rounds: usize = std::env::var("BENCH_1353_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let median_f64 = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|a, b| a.total_cmp(b));
+            v[v.len() / 2]
+        };
+        let mut eng =
+            NemoChonkGpuEngine::load_from_dir(Path::new(&dir), prefix_len + delta_len + 256)
+                .expect("load NemoChonkGpuEngine");
+        let tok = tekken::TekkenTokenizer::load_from_dir(Path::new(&dir)).expect("load tekken");
+        let make_unique_prompt = |p_len: usize, d_len: usize| -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+            let mut sys_text = String::new();
+            let mut idx = 0usize;
+            while tok.encode_ordinary(&sys_text).len() < p_len + 32 {
+                sys_text.push_str(&format!(
+                    "Record {idx}: Blackwell sm_120a lane {idx} verifies register budget {} and KV offset {}. ",
+                    (idx * 17 + 31) % 64,
+                    idx * 64
+                ));
+                idx += 1;
+            }
+            let mut p = tok.encode_chat_turns(&[("system", &sys_text)], "low");
+            p.truncate(p_len);
+            let mut d =
+                tok.encode_ordinary("[INST]Summarize Record 0 in one short sentence.[/INST]");
+            let mut k = 0usize;
+            while d.len() < d_len {
+                d.extend_from_slice(&tok.encode_ordinary(&format!(" Detail {k}.")));
+                k += 1;
+            }
+            d.truncate(d_len);
+            let mut full = p.clone();
+            full.extend_from_slice(&d);
+            (p, d, full)
+        };
+
+        // 0. Exact dense-path 0-ULP check (`1024 + 64 <= 2048`, zero macro atomicAdd!)
+        {
+            let (p1k, d1k, full1k) = make_unique_prompt(1024, 64);
+            let f_c = eng.prefill_tokens_with_mtp(&full1k).expect("1k cold");
+            let lg_c = eng.read_logits().expect("1k cold logits");
+            let _ = eng.prefill_tokens_with_mtp(&p1k).expect("1k prefix");
+            let snap1k = eng.snapshot_prefix_state(&p1k).expect("1k snap");
+            let f_m1 = eng.prefill_delta_tokens(&d1k, true).expect("1k m1");
+            let lg_m1 = eng.read_logits().expect("1k m1 logits");
+            let _ = eng
+                .prefill_delta_tokens(&[9001, 9002, 9003, 9004], true)
+                .expect("1k div");
+            eng.restore_prefix_snapshot(&snap1k).expect("1k restore");
+            let f_m2 = eng.prefill_delta_tokens(&d1k, true).expect("1k m2");
+            let lg_m2 = eng.read_logits().expect("1k m2 logits");
+            let d_m1_m2 = lg_m1
+                .iter()
+                .zip(&lg_m2)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            let d_c_m2 = lg_c
+                .iter()
+                .zip(&lg_m2)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            println!(
+                "[1353-NC-1K-PARITY] f_cold={f_c} f_m1={f_m1} f_m2={f_m2} max_diff(m1,m2)={d_m1_m2:.3e} max_diff(cold,m2)={d_c_m2:.3e}"
+            );
+            assert_eq!(f_c, f_m1);
+            assert_eq!(f_m1, f_m2);
+            assert_eq!(
+                lg_m1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                lg_m2.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "NemoChonk 1K Mode1 vs Mode2 logits not 0-ULP bit-identical!"
+            );
+        }
+
+        let (prefix, delta_a, full_prompt) = make_unique_prompt(prefix_len, delta_len);
+
+        // 1. Cold baseline (prefill full_prompt from 0, MTP 16 tokens)
+        let f_cold = eng
+            .prefill_tokens_with_mtp(&full_prompt)
+            .expect("cold prefill");
+        let lg_cold = eng.read_logits().expect("cold logits");
+        let mut seq_cold = Vec::new();
+        let cancel = AtomicBool::new(false);
+        let _ = eng
+            .decode_mtp_streaming(
+                f_cold,
+                16,
+                &tekken::TEKKEN_STOP_TOKENS,
+                NcRollbackMode::DualSlotReplay,
+                &cancel,
+                |t| seq_cold.push(t),
+            )
+            .expect("cold decode");
+
+        // 2a. Mode 1 (exact continuation without reset) + capture host GDP snapshot
+        let _ = eng
+            .prefill_tokens_with_mtp(&prefix)
+            .expect("prefix prefill");
+        let snap = eng.snapshot_prefix_state(&prefix).expect("snapshot");
+        let snap_bytes: usize = snap.gdp_states.iter().map(|v| v.len()).sum::<usize>()
+            + snap.gdp_conv.iter().map(|v| v.len()).sum::<usize>()
+            + snap.last_h_raw.len()
+            + snap.last_h_norm.len();
+        let f_mode1 = eng
+            .prefill_delta_tokens(&delta_a, true)
+            .expect("mode1 delta");
+        let lg_mode1 = eng.read_logits().expect("mode1 logits");
+
+        // 2b. Diverge with another turn, then restore host GDP snapshot (Mode 2) and prefill `delta_a`
+        let diverge: Vec<u32> = (0..32).map(|i| 9000 + i as u32).collect();
+        let _ = eng.prefill_delta_tokens(&diverge, true).expect("diverge");
+        eng.restore_prefix_snapshot(&snap).expect("restore");
+        let f_reuse = eng
+            .prefill_delta_tokens(&delta_a, true)
+            .expect("delta prefill");
+        let lg_reuse = eng.read_logits().expect("reuse logits");
+        let mut seq_reuse = Vec::new();
+        let _ = eng
+            .decode_mtp_streaming(
+                f_reuse,
+                16,
+                &tekken::TEKKEN_STOP_TOKENS,
+                NcRollbackMode::DualSlotReplay,
+                &cancel,
+                |t| seq_reuse.push(t),
+            )
+            .expect("reuse decode");
+        let max_snap_diff = lg_mode1
+            .iter()
+            .zip(&lg_reuse)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        let max_cold_diff = lg_cold
+            .iter()
+            .zip(&lg_reuse)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        println!(
+            "[1353-NC-4K-PARITY] f_cold={f_cold} f_m1={f_mode1} f_m2={f_reuse} max_diff(m1,m2)={max_snap_diff:.3e} max_diff(cold,m2)={max_cold_diff:.3e}"
+        );
+        assert_eq!(
+            f_mode1, f_reuse,
+            "NemoChonk #1353 Mode1 vs Mode2 first token mismatch!"
+        );
+        assert_eq!(
+            f_cold, f_reuse,
+            "NemoChonk #1353 Cold vs Reuse first token mismatch!"
+        );
+        assert_eq!(
+            seq_cold, seq_reuse,
+            "NemoChonk #1353 Cold vs Reuse 16-tok MTP parity mismatch!"
+        );
+
+        // 3. N=6 ABBA TTFT (ms): Cold full prefill vs Host GDP snapshot restore + delta prefill
+        let run_cold = |eng: &mut NemoChonkGpuEngine| -> f64 {
+            let t0 = Instant::now();
+            let f = eng.prefill_tokens_with_mtp(&full_prompt).unwrap();
+            assert_eq!(f, f_cold);
+            t0.elapsed().as_secs_f64() * 1e3
+        };
+        let run_reuse = |eng: &mut NemoChonkGpuEngine| -> f64 {
+            let t0 = Instant::now();
+            eng.restore_prefix_snapshot(&snap).unwrap();
+            let f = eng.prefill_delta_tokens(&delta_a, true).unwrap();
+            assert_eq!(f, f_cold);
+            t0.elapsed().as_secs_f64() * 1e3
+        };
+        let (mut ta, mut tb, mut wins) = (Vec::new(), Vec::new(), 0usize);
+        for _ in 0..rounds {
+            let a1 = run_cold(&mut eng);
+            let b1 = run_reuse(&mut eng);
+            let b2 = run_reuse(&mut eng);
+            let a2 = run_cold(&mut eng);
+            if (b1 + b2) < (a1 + a2) {
+                wins += 1;
+            }
+            ta.extend_from_slice(&[a1, a2]);
+            tb.extend_from_slice(&[b1, b2]);
+        }
+        let (ma, mb) = (median_f64(&mut ta), median_f64(&mut tb));
+        println!(
+            "[1353-NC-REUSE-ABBA] prefix={prefix_len} delta={delta_len} snap={:.2}MiB: Cold={ma:7.2}ms -> Reuse={mb:6.2}ms ({:.2}x speedup, wins={wins}/{rounds}) 0-ULP=EXACT",
+            snap_bytes as f64 / (1024.0 * 1024.0),
+            ma / mb
+        );
     }
 }

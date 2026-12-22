@@ -10,6 +10,7 @@ mod eval_memt;
 mod multiseq;
 mod serve_batch;
 mod serve_muse_glimmer;
+mod serve_nemochonk;
 mod serve_qwen4;
 
 use std::env;
@@ -2914,7 +2915,10 @@ fn request_chat_turns(req: &GenerationRequest) -> Vec<(&str, &str)> {
 }
 
 struct InklingGpuServingBackend {
-    gpu: Mutex<Inkling2GpuEngine>,
+    gpu: Mutex<(
+        Inkling2GpuEngine,
+        leansonic_core::sticky_slot::StickySlotTable,
+    )>,
     tok: TiktokenBpe,
     device_name: String,
     spec_k: usize,
@@ -2976,13 +2980,35 @@ impl ServingBackend for InklingGpuServingBackend {
             .encode_inkling2_chat_turns_with_role_spans(&ink_turns, effort);
         let max_new = req.max_tokens.clamp(1, 8192);
 
-        let mut gpu = self
+        let mut guard = self
             .gpu
             .lock()
             .map_err(|_| "GPU engine mutex poisoned".to_string())?;
-        gpu.reset()?;
+        let (gpu, slots) = &mut *guard;
+        gpu.ctx.bind_current()?;
+        let allow_reuse = env::var("LEANSONIC_INK2_PREFIX_REUSE")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+        let acq =
+            slots
+                .acquire(&prompt_ids)
+                .unwrap_or(leansonic_core::sticky_slot::SlotAcquisition {
+                    slot_id: 0,
+                    reuse_len: 0,
+                });
+        let reuse_len = leansonic_core::generated_low_ir::ink2_c1_prefix_reuse_len_1353_ir(
+            acq.reuse_len as u64,
+            gpu.current_pos() as u64,
+            prompt_ids.len() as u64,
+            gpu.basin_kv_enabled(),
+            allow_reuse,
+        ) as usize;
+        if reuse_len == 0 {
+            gpu.reset()?;
+        }
         gpu.set_basin_kv_authority_spans(&role_spans);
         if prompt_ids.len() + max_new > gpu.max_ctx {
+            slots.release_free(0);
             return Err(format!(
                 "prompt_tokens ({}) + max_tokens ({max_new}) exceeds server max_ctx ({})",
                 prompt_ids.len(),
@@ -2990,7 +3016,14 @@ impl ServingBackend for InklingGpuServingBackend {
             ));
         }
 
-        let (next, _prefill_ms) = gpu.prefill_tokens(&prompt_ids)?;
+        let delta_prompt = &prompt_ids[reuse_len..];
+        let (next, _prefill_ms) = match gpu.prefill_tokens(delta_prompt) {
+            Ok(v) => v,
+            Err(e) => {
+                slots.release_free(0);
+                return Err(e);
+            }
+        };
         let mut dec = InklingChannelDecoder::new_for_effort(effort);
         let mut vis_cursor = 0usize;
         let mut think_cursor = 0usize;
@@ -3095,6 +3128,16 @@ impl ServingBackend for InklingGpuServingBackend {
             on_event(leansonic_core::serving::StreamDelta::Visible(&tail));
         }
 
+        // Record exact committed prefix in VRAM for C=1 sticky-slot multi-turn reuse (#1353).
+        if allow_reuse && !_cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            let mut committed = Vec::with_capacity(prompt_ids.len() + generated.len());
+            committed.extend_from_slice(&prompt_ids);
+            committed.extend_from_slice(&generated);
+            committed.truncate(gpu.current_pos());
+            slots.release_cached(0, committed);
+        } else {
+            slots.release_free(0);
+        }
         let hit_stop =
             terminal_tok == TOK_END_SAMPLING || (max_new > 0 && generated.len() < max_new);
         let finish_reason = if hit_stop {
@@ -3102,7 +3145,7 @@ impl ServingBackend for InklingGpuServingBackend {
         } else {
             FinishReason::Length
         };
-        let usage = OpenAiUsage::new(prompt_ids.len(), generated.len());
+        let usage = OpenAiUsage::with_cached_tokens(prompt_ids.len(), generated.len(), reuse_len);
         Ok(GenerationOutput {
             model: "inkling-2-mini".to_string(),
             text: String::from_utf8_lossy(&dec.text_bytes).into_owned(),
@@ -3110,7 +3153,7 @@ impl ServingBackend for InklingGpuServingBackend {
             tool_calls_json: dec.tool_calls_json(),
             token_ids: generated.into_iter().map(|t| t as usize).collect(),
             step_logit_bits: Vec::new(),
-            prefill_chunks_executed: prompt_ids.len().div_ceil(PREFILL_CHUNK_TOKENS),
+            prefill_chunks_executed: delta_prompt.len().div_ceil(PREFILL_CHUNK_TOKENS),
             finish_reason,
             usage,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
@@ -3118,13 +3161,16 @@ impl ServingBackend for InklingGpuServingBackend {
     }
 }
 
+type Qwen38ServeState = (
+    Qwen38GpuEngine,
+    Option<Qwen38MtpDrafter>,
+    Option<Qwen38DmtpDrafter>,
+    leansonic_core::sticky_slot::StickySlotTable,
+    Option<leansonic_core::qwen38_gpu::Qwen38HostRecurrentSnapshot>,
+);
+
 struct QwenGpuServingBackend {
-    gpu: Mutex<(
-        Qwen38GpuEngine,
-        Option<Qwen38MtpDrafter>,
-        Option<Qwen38DmtpDrafter>,
-        leansonic_core::sticky_slot::StickySlotTable,
-    )>,
+    gpu: Mutex<Qwen38ServeState>,
     tok: QwenBpeTokenizer,
     device_name: String,
     spec_k: usize,
@@ -3195,11 +3241,14 @@ impl ServingBackend for QwenGpuServingBackend {
             .gpu
             .lock()
             .map_err(|_| "GPU engine mutex poisoned".to_string())?;
-        let (gpu, mtp_opt, dmtp_opt, slots) = &mut *guard;
+        let (gpu, mtp_opt, dmtp_opt, slots, host_snap_opt) = &mut *guard;
         let prev_loop = gpu.loop_active();
         gpu.ctx.bind_current()?;
         gpu.set_loop_passes_for_thinking(!thinking_off)?;
         let loop_changed = prev_loop != gpu.loop_active();
+        let allow_reuse = env::var("LEANSONIC_Q38_PREFIX_REUSE")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
         let acq =
             slots
                 .acquire(&prompt_ids)
@@ -3213,22 +3262,53 @@ impl ServingBackend for QwenGpuServingBackend {
         let dmtp_synced = dmtp_opt
             .as_ref()
             .is_none_or(|d| d.ring_state().1 == acq.reuse_len);
-        let reuse_len = if !loop_changed
-            && acq.reuse_len > 0
-            && gpu.current_pos() == acq.reuse_len
-            && mtp_synced
-            && dmtp_synced
-        {
-            acq.reuse_len
-        } else {
-            gpu.reset()?;
-            if let Some(mtp) = mtp_opt.as_mut() {
-                mtp.reset();
+        let snap_pos = host_snap_opt
+            .as_ref()
+            .filter(|s| {
+                s.tokens
+                    .iter()
+                    .zip(prompt_ids.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count()
+                    >= s.saved_pos
+            })
+            .map_or(0, |s| s.saved_pos);
+        let lcp_effective = acq.reuse_len.max(snap_pos);
+        let reuse_mode = leansonic_core::generated_low_ir::q38_c1_prefix_reuse_mode_1353_ir(
+            lcp_effective as u64,
+            gpu.current_pos() as u64,
+            snap_pos as u64,
+            prompt_ids.len() as u64,
+            loop_changed,
+            mtp_synced,
+            dmtp_synced,
+            allow_reuse,
+        );
+        let reuse_len = match reuse_mode {
+            1 => acq.reuse_len,
+            2 => {
+                // Issue #1353: Rewind via +0 B VRAM host PLE+GDN recurrent snapshot while retaining QSA KV!
+                let snap = host_snap_opt.as_ref().expect("snap verified by Lean IR");
+                let rlen = snap.saved_pos;
+                gpu.restore_recurrent_state_host(snap)?;
+                if let Some(mtp) = mtp_opt.as_mut() {
+                    mtp.rewind(rlen);
+                }
+                if let Some(dmtp) = dmtp_opt.as_mut() {
+                    dmtp.rewind(rlen);
+                }
+                rlen
             }
-            if let Some(dmtp) = dmtp_opt.as_mut() {
-                dmtp.reset();
+            _ => {
+                gpu.reset()?;
+                if let Some(mtp) = mtp_opt.as_mut() {
+                    mtp.reset();
+                }
+                if let Some(dmtp) = dmtp_opt.as_mut() {
+                    dmtp.reset();
+                }
+                0
             }
-            0
         };
         gpu.set_basin_kv_authority_spans(&role_spans);
         if prompt_ids.len() + max_new > gpu.max_ctx {
@@ -3339,6 +3419,13 @@ impl ServingBackend for QwenGpuServingBackend {
             };
             (n0, 0, p_ms)
         };
+        // Issue #1353: Snapshot prompt-end PLE+GDN recurrent state to host RAM (+0 B VRAM)
+        // so branching/shared-system-prompt turns rewind cleanly without resetting to 0!
+        if allow_reuse {
+            if let Ok(snap) = gpu.snapshot_recurrent_state_host(&prompt_ids) {
+                *host_snap_opt = Some(snap);
+            }
+        }
         let mut on_tok = |tok_id: u32| {
             if early_emitted_first {
                 early_emitted_first = false;
@@ -3461,7 +3548,7 @@ impl ServingBackend for QwenGpuServingBackend {
         } else {
             FinishReason::Length
         };
-        let usage = OpenAiUsage::new(prompt_ids.len(), generated.len());
+        let usage = OpenAiUsage::with_cached_tokens(prompt_ids.len(), generated.len(), reuse_len);
         Ok(GenerationOutput {
             model: "qwen3.8-flash-next".to_string(),
             text: String::from_utf8_lossy(&dec.text_bytes).into_owned(),
@@ -4149,6 +4236,32 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
             )
             .map_err(|e| format!("server I/O error: {e}"));
         }
+        if is_nemochonk_dir(dir) {
+            let tok = TekkenTokenizer::load_from_dir(dir)
+                .map_err(|e| format!("load tekken.json from {}: {e}", dir.display()))?;
+            let max_ctx = env::var("LEANSONIC_CTX")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(16384);
+            if max_ctx > 2048 && env::var("LEANSONIC_NC_KV_INT8").is_err() {
+                env::set_var("LEANSONIC_NC_KV_INT8", "1");
+            }
+            let gpu = NemoChonkGpuEngine::load_from_dir(dir, max_ctx)?;
+            let want_mtp = spec_auto || spec_opt != Some(0);
+            let backend: Arc<dyn ServingBackend> = Arc::new(
+                serve_nemochonk::NemoChonkServingBackend::new(gpu, tok, effort, want_mtp),
+            );
+            let salt_cap = max_ctx.saturating_mul(16);
+            return leansonic_core::serving::serve_openai_http_with_backend_and_admission(
+                &host,
+                port,
+                "nemochonk-nano-95b-a7b-preview",
+                backend,
+                admission_policy,
+                salt_cap,
+            )
+            .map_err(|e| format!("server I/O error: {e}"));
+        }
         if is_qwen4_35b_dir(dir) {
             let tok_path = if dir.join("tokenizer.json").exists() {
                 dir.join("tokenizer.json")
@@ -4332,6 +4445,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                     mtp_opt,
                     dmtp_opt,
                     leansonic_core::sticky_slot::StickySlotTable::new(1),
+                    None,
                 )),
                 tok,
                 device_name,
@@ -4406,7 +4520,7 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
         maybe_attach_memt_from_env(&mut gpu)?;
         let device_name = gpu.ctx.device_name.clone();
         let backend: Arc<dyn ServingBackend> = Arc::new(InklingGpuServingBackend {
-            gpu: Mutex::new(gpu),
+            gpu: Mutex::new((gpu, leansonic_core::sticky_slot::StickySlotTable::new(1))),
             tok,
             device_name,
             spec_k,

@@ -7001,6 +7001,38 @@ pub const fn q38_decode_resident_first_1351_ir(enabled: bool, n_vram_gpu: u64, n
     ((enabled && ((0u64) < (n_vram_gpu))) && ((0u64) < (n_pcie_gpu)))
 }
 
+/// Issue #1353: Returns Inkling-2 C=1 exact prefix reuse length (0 = cold reset, guaranteed < prompt_len).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ink2_c1_prefix_reuse_len_1353_ir(lcp: u64, cur_pos: u64, prompt_len: u64, basin_on: bool, allow_reuse: bool) -> u64 {
+    (if (allow_reuse && ((!(basin_on)) && (((0u64) < (lcp)) && (((lcp) == (cur_pos)) && ((lcp) < (prompt_len)))))) { lcp } else { 0u64 })
+}
+
+/// Issue #1353: Qwen3.8 C=1 prefix reuse mode (0=cold reset, 1=exact continuation, 2=host recurrent snapshot restore).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q38_c1_prefix_reuse_mode_1353_ir(lcp: u64, cur_pos: u64, snap_pos: u64, prompt_len: u64, loop_changed: bool, mtp_ok: bool, dmtp_ok: bool, allow_reuse: bool) -> u64 {
+    (if (allow_reuse && ((!(loop_changed)) && (((0u64) < (lcp)) && (((lcp) == (cur_pos)) && (((lcp) < (prompt_len)) && (mtp_ok && dmtp_ok)))))) { 1u64 } else { (if (allow_reuse && ((!(loop_changed)) && (((0u64) < (snap_pos)) && (((snap_pos) <= (lcp)) && ((snap_pos) < (prompt_len)))))) { 2u64 } else { 0u64 }) })
+}
+
+/// Issue #1353: NemoChonk C=1 prefix reuse mode (0=cold reset, 1=exact continuation, 2=host GDP snapshot restore).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_prefix_reuse_mode_1353_ir(lcp: u64, cur_pos: u64, snap_pos: u64, prompt_len: u64, allow_reuse: bool) -> u64 {
+    (if (allow_reuse && (((0u64) < (lcp)) && (((lcp) == (cur_pos)) && ((lcp) < (prompt_len))))) { 1u64 } else { (if (allow_reuse && (((0u64) < (snap_pos)) && (((snap_pos) <= (lcp)) && ((snap_pos) < (prompt_len))))) { 2u64 } else { 0u64 }) })
+}
+
+/// Issue #1353: Clamps NemoChonk serve max_tokens into 1..=min(16384, max_ctx - prompt_len) (or 0 when prompt >= max_ctx).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_serve_max_new_clamped_1353_ir(req_max: u64, max_ctx: u64, prompt_len: u64) -> u64 {
+    (if ((prompt_len) < (max_ctx)) { ({ let _a = ({ let _a = req_max; let _b = 1u64; if _a >= _b { _a } else { _b } }); let _b = ({ let _a = 16384u64; let _b = (max_ctx).saturating_sub(prompt_len); if _a <= _b { _a } else { _b } }); if _a <= _b { _a } else { _b } }) } else { 0u64 })
+}
+
 /// SSOT #1303: true when GPU total VRAM is in (0, 20 GiB], activating the 16 GB NemoChonk recipe.
 #[inline]
 #[rustfmt::skip]
