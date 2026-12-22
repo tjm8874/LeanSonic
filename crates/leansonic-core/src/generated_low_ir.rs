@@ -7073,6 +7073,14 @@ pub const fn nc_serve_max_new_clamped_1353_ir(req_max: u64, max_ctx: u64, prompt
     (if ((prompt_len) < (max_ctx)) { ({ let _a = ({ let _a = req_max; let _b = 1u64; if _a >= _b { _a } else { _b } }); let _b = ({ let _a = 16384u64; let _b = (max_ctx).saturating_sub(prompt_len); if _a <= _b { _a } else { _b } }); if _a <= _b { _a } else { _b } }) } else { 0u64 })
 }
 
+/// SSOT #1364: guards single grid=(B,1,1) row-parallel Pass-2 deterministic Top-2048 launch inside use_mqa_batch (0 B extra VRAM, i32-safe stride & causal length).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_dsa_verify_pass2_batch_eligible_1364_ir(enable: bool, use_mqa_batch: bool, pos0: u64, b: u64, score_stride: u64) -> bool {
+    (enable && (use_mqa_batch && (((2u64) <= (b)) && (((b) <= (4u64)) && ((((pos0).saturating_add(b)) <= (score_stride)) && ((score_stride) <= (2147483647u64)))))))
+}
+
 /// SSOT #1303: true when GPU total VRAM is in (0, 20 GiB], activating the 16 GB NemoChonk recipe.
 #[inline]
 #[rustfmt::skip]

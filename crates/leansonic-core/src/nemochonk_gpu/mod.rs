@@ -41,11 +41,12 @@ use crate::generated_low_ir::{
     nc_16gb_tier_active_1303_ir, nc_dsa_mqa_use_prefetch_u4_1331_ir,
     nc_dsa_verify_idx_share_eligible_1292_ir, nc_dsa_verify_idx_share_grid_x_1292_ir,
     nc_dsa_verify_mqa_batch_eligible_1339_ir, nc_dsa_verify_mqa_batch_split_ml_offset_1339_ir,
-    nc_dsa_verify_mqa_batch_topk_row_offset_1339_ir, nc_dual_split_promoted_byte_offset_1319_ir,
-    nc_dual_split_should_split_1319_ir, nc_mtp_can_speculate_1285_ir, nc_mtp_needs_flush_1349_ir,
-    nc_mtp_should_defer_sync_1349_ir, nc_mxfp4_exp_to_e4m3_1270_ir,
-    nc_nvfp4_lmhead_8r_eligible_1344_ir, nc_offload_headroom_for_vram_1303_ir,
-    pattern_extrap_enabled_1297_ir, pattern_verify_window_len_1297_ir,
+    nc_dsa_verify_mqa_batch_topk_row_offset_1339_ir, nc_dsa_verify_pass2_batch_eligible_1364_ir,
+    nc_dual_split_promoted_byte_offset_1319_ir, nc_dual_split_should_split_1319_ir,
+    nc_mtp_can_speculate_1285_ir, nc_mtp_needs_flush_1349_ir, nc_mtp_should_defer_sync_1349_ir,
+    nc_mxfp4_exp_to_e4m3_1270_ir, nc_nvfp4_lmhead_8r_eligible_1344_ir,
+    nc_offload_headroom_for_vram_1303_ir, pattern_extrap_enabled_1297_ir,
+    pattern_verify_window_len_1297_ir,
 };
 use crate::generated_spec::{
     NC_ATTN_HEADS_SSOT, NC_ATTN_HEAD_DIM_SSOT, NC_DENSE_HIDDEN_SSOT, NC_DIM_SSOT,
@@ -862,6 +863,8 @@ pub struct NemoChonkGpuEngine {
     mtp_adaptive_tau: f32,
     // Issue #1346 / #1339: batched B-row Split-KV INT8 MQA u4 + merge in long-context MTP verify (0 B extra VRAM).
     verify_mqa_batch: bool,
+    // Issue #1364: row-parallel grid=(B,1,1) Pass-2 deterministic Top-2048 launch inside use_mqa_batch (32 -> 8 launches/step).
+    verify_pass2_batch: bool,
     // Issue #1344: 8-row K-split NVFP4 LM Head (`0`=4r default, `1`=8r K-split, `2`=8r K-split+XOR).
     nvfp4_lmhead_8r_mode: u8,
     prefill_early_stop: bool,
@@ -1711,6 +1714,10 @@ impl NemoChonkGpuEngine {
                 std::env::var("LEANSONIC_NC_VERIFY_MQA_BATCH").as_deref(),
                 Ok("0") | Ok("false")
             ),
+            verify_pass2_batch: !matches!(
+                std::env::var("LEANSONIC_NC_VERIFY_PASS2_BATCH").as_deref(),
+                Ok("0") | Ok("false")
+            ),
             nvfp4_lmhead_8r_mode: match std::env::var("LEANSONIC_NC_NVFP4_LMHEAD_8R").as_deref() {
                 Ok("1") => 1,
                 Ok("2") | Ok("xor") => 2,
@@ -1773,6 +1780,11 @@ impl NemoChonkGpuEngine {
     /// Toggles `#1346` / `#1339` batched B-row Split-KV INT8 MQA u4 + merge in long-context MTP verify.
     pub fn set_verify_mqa_batch(&mut self, enable: bool) {
         self.verify_mqa_batch = enable;
+    }
+
+    /// Toggles `#1364` row-parallel `grid=(B,1,1)` Pass-2 deterministic Top-2048 launch (same-binary ABBA).
+    pub fn set_verify_pass2_batch(&mut self, enable: bool) {
+        self.verify_pass2_batch = enable;
     }
 
     pub fn set_nvfp4_lmhead_8r_mode(&mut self, mode: u8) {
@@ -2934,6 +2946,38 @@ impl NemoChonkGpuEngine {
             self.fns.dsa_indexer_scores_hist_batch_int8,
             (grid_x, 1, 1),
             (128, 1, 1),
+            &mut args,
+            stream,
+        )
+    }
+
+    /// Issue `#1364`: Single `grid=(B,1,1)` row-parallel Pass-2 deterministic Top-2048 launch
+    /// across all `B` verify rows into `sc.idx_topk_sub` (`0 B` extra VRAM, `0` kernel changes).
+    pub(crate) unsafe fn launch_dsa_indexer_pass2_batch_raw(
+        &self,
+        sc: &NcMacroPrefillScratch,
+        pos0: usize,
+        b: usize,
+        stream: CUstream,
+    ) -> Result<(), String> {
+        let mut p_sc = sc.idx_scores_sub.ptr;
+        let mut p_h = sc.idx_hist_sub.ptr;
+        let mut p_tk = sc.idx_topk_sub.ptr;
+        let mut p_p0 = pos0 as i32;
+        let mut pb = b as i32;
+        let mut pstr = sc.max_ctx_alloc as i32;
+        let mut args: [*mut c_void; 6] = [
+            (&mut p_sc as *mut CUdeviceptr).cast(),
+            (&mut p_h as *mut CUdeviceptr).cast(),
+            (&mut p_tk as *mut CUdeviceptr).cast(),
+            (&mut p_p0 as *mut i32).cast(),
+            (&mut pb as *mut i32).cast(),
+            (&mut pstr as *mut i32).cast(),
+        ];
+        self.launch(
+            self.fns.dsa_topk2048_select_batch,
+            (b as u32, 1, 1),
+            (256, 1, 1),
             &mut args,
             stream,
         )
@@ -5831,16 +5875,28 @@ impl NemoChonkGpuEngine {
                             );
                             if use_mqa_batch {
                                 let sc = macro_sc.unwrap();
-                                for t in 0..b {
-                                    let dst_topk = sc.idx_topk_sub.ptr
-                                        + nc_dsa_verify_mqa_batch_topk_row_offset_1339_ir(t as u64);
-                                    let _ = self.launch_dsa_indexer_pass2_row_to_raw(
-                                        sc,
-                                        pos0 + t,
-                                        t,
-                                        dst_topk,
-                                        stream,
-                                    )?;
+                                if nc_dsa_verify_pass2_batch_eligible_1364_ir(
+                                    self.verify_pass2_batch,
+                                    use_mqa_batch,
+                                    pos0 as u64,
+                                    b as u64,
+                                    sc.max_ctx_alloc as u64,
+                                ) {
+                                    self.launch_dsa_indexer_pass2_batch_raw(sc, pos0, b, stream)?;
+                                } else {
+                                    for t in 0..b {
+                                        let dst_topk = sc.idx_topk_sub.ptr
+                                            + nc_dsa_verify_mqa_batch_topk_row_offset_1339_ir(
+                                                t as u64,
+                                            );
+                                        let _ = self.launch_dsa_indexer_pass2_row_to_raw(
+                                            sc,
+                                            pos0 + t,
+                                            t,
+                                            dst_topk,
+                                            stream,
+                                        )?;
+                                    }
                                 }
                                 let split_o_ptr = sc.wave_mid_bf16.ptr;
                                 let split_ml_ptr = sc.wave_mid_bf16.ptr
@@ -9741,6 +9797,533 @@ mod tests {
                     (p95b - p95a) / p95a.max(1e-6) * 100.0
                 );
             }
+        }
+    }
+
+    /// CPU unit verification of `#1364` Lean 4 `LowRustIR` row-parallel Pass-2 batching guard.
+    #[test]
+    fn cpu_1364_pass2_batch_ssot_guards() {
+        assert!(nc_dsa_verify_pass2_batch_eligible_1364_ir(
+            true, true, 32768, 4, 66560
+        ));
+        assert!(nc_dsa_verify_pass2_batch_eligible_1364_ir(
+            true, true, 2048, 2, 4096
+        ));
+        assert!(!nc_dsa_verify_pass2_batch_eligible_1364_ir(
+            false, true, 32768, 4, 66560
+        ));
+        assert!(!nc_dsa_verify_pass2_batch_eligible_1364_ir(
+            true, false, 32768, 4, 66560
+        ));
+        assert!(!nc_dsa_verify_pass2_batch_eligible_1364_ir(
+            true, true, 32768, 1, 66560
+        ));
+        assert!(!nc_dsa_verify_pass2_batch_eligible_1364_ir(
+            true, true, 32768, 5, 66560
+        ));
+        assert!(!nc_dsa_verify_pass2_batch_eligible_1364_ir(
+            true, true, 66557, 4, 66560
+        ));
+        assert!(!nc_dsa_verify_pass2_batch_eligible_1364_ir(
+            true,
+            true,
+            32768,
+            4,
+            (i32::MAX as u64) + 1
+        ));
+    }
+
+    /// Physical Blackwell (`sm_120a`) `0-ULP`, CUDA Events micro (`32K, B=4`), and `N=6` E2E ABBA
+    /// verification for `#1364` (row-parallel `grid=(B,1,1)` Pass-2 Top-2048 launch, 32 -> 8).
+    /// Both A and B fix `idx_share=ON`, `u4=ON`, `mqa_batch=ON` and toggle ONLY `verify_pass2_batch`.
+    #[test]
+    #[ignore = "requires physical Blackwell GPU and NemoChonk weights"]
+    fn gpu_1364_pass2_row_parallel_0ulp_abba() {
+        let model_dir = std::env::var("NC_MODEL_DIR")
+            .unwrap_or_else(|_| "/models/canonical/nemochonk-nano-95b-a7b-preview".to_string());
+        let mode = std::env::var("NC_1364_MODE").unwrap_or_else(|_| "all".to_string());
+        let max_ctx = std::env::var("LEANSONIC_CTX")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(66560);
+        let rounds = std::env::var("NC_1364_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(6);
+
+        let mut eng = NemoChonkGpuEngine::load_from_dir(Path::new(&model_dir), max_ctx)
+            .expect("load NemoChonkGpuEngine");
+        assert!(eng.kv_int8, "Issue #1364 requires LEANSONIC_NC_KV_INT8=1");
+
+        let median_f64 = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|a, b| a.total_cmp(b));
+            0.5 * (v[(v.len() - 1) / 2] + v[v.len() / 2])
+        };
+
+        // 1. Multi-row synthetic tie / neighbor-tie / 1024-boundary / future-key max-value injection
+        //    comparing B sequential launches (A) vs single grid=(B,1,1) launch (B).
+        if mode == "all" || mode == "parity" || mode == "sanitize" || mode == "micro" {
+            if eng.macro_prefill.is_none() {
+                let sc = NcMacroPrefillScratch::alloc(
+                    &eng.ctx,
+                    eng.max_ctx,
+                    eng.is_offloaded(),
+                    eng.max_ctx,
+                )
+                .unwrap();
+                eng.macro_prefill = Some(sc);
+            }
+            let sc = eng.macro_prefill.as_ref().unwrap();
+            let stream = eng.ctx.compute_stream;
+            let stride = sc.max_ctx_alloc;
+
+            let float_to_bin = |v: f32| -> usize {
+                let u = v.to_bits();
+                let ordered = if (u & 0x8000_0000) != 0 {
+                    !u
+                } else {
+                    u ^ 0x8000_0000
+                };
+                (ordered >> 21) as usize
+            };
+
+            let stress_pos0s: &[usize] = if mode == "sanitize" {
+                &[2048, 3071]
+            } else {
+                &[2048, 3071, 4096, 32768]
+            };
+
+            for &pos0 in stress_pos0s {
+                if pos0 + 4 >= stride {
+                    continue;
+                }
+                for b in [2usize, 3, 4] {
+                    let mut scores = vec![0.0f32; b * stride];
+                    let mut hists = vec![0u32; b * NC_VERIFY_IDX_HIST_BINS_1292_SSOT];
+                    for row in 0..b {
+                        let seq_len = pos0 + row + 1;
+                        let srow = &mut scores[row * stride..(row + 1) * stride];
+                        let hrow = &mut hists[row * 2048..(row + 1) * 2048];
+                        // Row 0: all ties; Row 1: threshold bin heavy collision; Row 2/3: mixed + future max injection
+                        for (k, slot) in srow.iter_mut().enumerate().take(seq_len) {
+                            let val = match row % 3 {
+                                0 => 1.25f32,
+                                1 => {
+                                    if k % 3 == 0 {
+                                        2.5f32
+                                    } else {
+                                        1.5f32
+                                    }
+                                }
+                                _ => ((k % 37) as f32) * 0.125 - 1.0,
+                            };
+                            *slot = val;
+                            hrow[float_to_bin(val)] += 1;
+                        }
+                        // Poison future keys [seq_len..stride) with huge finite score (+1e6) to verify strict causal bound
+                        for slot in srow
+                            .iter_mut()
+                            .take((seq_len + 64).min(stride))
+                            .skip(seq_len)
+                        {
+                            *slot = 1.0e6f32;
+                        }
+                    }
+                    sc.idx_scores_sub
+                        .copy_from_host_bytes_fenced(unsafe {
+                            core::slice::from_raw_parts(
+                                scores.as_ptr().cast::<u8>(),
+                                scores.len() * 4,
+                            )
+                        })
+                        .unwrap();
+                    sc.idx_hist_sub
+                        .copy_from_host_bytes_fenced(unsafe {
+                            core::slice::from_raw_parts(
+                                hists.as_ptr().cast::<u8>(),
+                                hists.len() * 4,
+                            )
+                        })
+                        .unwrap();
+
+                    // Run A: B sequential launches
+                    let mut out_a = vec![-1i32; b * NC_DSA_TOPK];
+                    unsafe {
+                        for t in 0..b {
+                            let dst_topk = sc.idx_topk_sub.ptr
+                                + nc_dsa_verify_mqa_batch_topk_row_offset_1339_ir(t as u64);
+                            let _ = eng
+                                .launch_dsa_indexer_pass2_row_to_raw(
+                                    sc,
+                                    pos0 + t,
+                                    t,
+                                    dst_topk,
+                                    stream,
+                                )
+                                .unwrap();
+                        }
+                    }
+                    eng.ctx.sync_compute().unwrap();
+                    sc.idx_topk_sub
+                        .copy_to_host_bytes(unsafe {
+                            core::slice::from_raw_parts_mut(
+                                out_a.as_mut_ptr().cast::<u8>(),
+                                out_a.len() * 4,
+                            )
+                        })
+                        .unwrap();
+
+                    // Clear output buffer then run B: single grid=(B,1,1) launch
+                    let zeros = vec![0u8; b * NC_DSA_TOPK * 4];
+                    sc.idx_topk_sub.copy_from_host_bytes_fenced(&zeros).unwrap();
+                    let mut out_b = vec![-1i32; b * NC_DSA_TOPK];
+                    unsafe {
+                        eng.launch_dsa_indexer_pass2_batch_raw(sc, pos0, b, stream)
+                            .unwrap();
+                    }
+                    eng.ctx.sync_compute().unwrap();
+                    sc.idx_topk_sub
+                        .copy_to_host_bytes(unsafe {
+                            core::slice::from_raw_parts_mut(
+                                out_b.as_mut_ptr().cast::<u8>(),
+                                out_b.len() * 4,
+                            )
+                        })
+                        .unwrap();
+
+                    assert_eq!(
+                        out_a, out_b,
+                        "[1364-SYNTH] pos0={pos0} b={b} ordered Top-2048 mismatch!"
+                    );
+                    // Verify no future key leaked into any row
+                    for row in 0..b {
+                        let seq_len = (pos0 + row + 1) as i32;
+                        for &id in &out_b[row * NC_DSA_TOPK..(row + 1) * NC_DSA_TOPK] {
+                            assert!(
+                                id >= 0 && id < seq_len,
+                                "[1364-SYNTH] pos0={pos0} b={b} row={row} OOB/future key id={id} >= seq_len={seq_len}"
+                            );
+                        }
+                    }
+                }
+            }
+            println!("[1364-SYNTH] multi-row tie/collision/future-poison bit-exact 0-ULP PASS!");
+
+            // Fixed 32K, B=4 Pass-2 micro ABBA with CUDA Events (50 iters per arm, N=6 pairs)
+            if (mode == "all" || mode == "micro") && 32772 < stride {
+                let b = 4usize;
+                let pos0 = 32768usize;
+                let iters = 50usize;
+                let mut ev_s: crate::cuda_ffi::CUevent = core::ptr::null_mut();
+                let mut ev_e: crate::cuda_ffi::CUevent = core::ptr::null_mut();
+                unsafe {
+                    check_cu((eng.ctx.api.cuEventCreate)(&mut ev_s, 0), "ev_s").unwrap();
+                    check_cu((eng.ctx.api.cuEventCreate)(&mut ev_e, 0), "ev_e").unwrap();
+                }
+                let time_arm = |batched: bool| -> f64 {
+                    unsafe {
+                        check_cu((eng.ctx.api.cuEventRecord)(ev_s, stream), "rec_s").unwrap();
+                        for _ in 0..iters {
+                            if batched {
+                                eng.launch_dsa_indexer_pass2_batch_raw(sc, pos0, b, stream)
+                                    .unwrap();
+                            } else {
+                                for t in 0..b {
+                                    let dst_topk = sc.idx_topk_sub.ptr
+                                        + nc_dsa_verify_mqa_batch_topk_row_offset_1339_ir(t as u64);
+                                    let _ = eng
+                                        .launch_dsa_indexer_pass2_row_to_raw(
+                                            sc,
+                                            pos0 + t,
+                                            t,
+                                            dst_topk,
+                                            stream,
+                                        )
+                                        .unwrap();
+                                }
+                            }
+                        }
+                        check_cu((eng.ctx.api.cuEventRecord)(ev_e, stream), "rec_e").unwrap();
+                        check_cu((eng.ctx.api.cuEventSynchronize)(ev_e), "sync_e").unwrap();
+                        let mut ms = 0.0f32;
+                        check_cu(
+                            (eng.ctx.api.cuEventElapsedTime.expect("cuEventElapsedTime"))(
+                                &mut ms, ev_s, ev_e,
+                            ),
+                            "el",
+                        )
+                        .unwrap();
+                        (ms as f64) * 1000.0 / (iters as f64)
+                    }
+                };
+                let _ = time_arm(false);
+                let _ = time_arm(true);
+                let mut a_us = Vec::new();
+                let mut b_us = Vec::new();
+                let mut mw = 0usize;
+                for _ in 0..rounds {
+                    let a1 = time_arm(false);
+                    let b1 = time_arm(true);
+                    let b2 = time_arm(true);
+                    let a2 = time_arm(false);
+                    if (b1 + b2) < (a1 + a2) {
+                        mw += 1;
+                    }
+                    a_us.extend_from_slice(&[a1, a2]);
+                    b_us.extend_from_slice(&[b1, b2]);
+                }
+                unsafe {
+                    let _ = (eng.ctx.api.cuEventDestroy_v2)(ev_s);
+                    let _ = (eng.ctx.api.cuEventDestroy_v2)(ev_e);
+                }
+                let ma = median_f64(&mut a_us);
+                let mb = median_f64(&mut b_us);
+                println!(
+                    "[1364-MICRO] 32K B=4 Pass-2: A={ma:.2} us -> B={mb:.2} us ({:+.2}%, {mw}/{rounds} wins)",
+                    (mb - ma) / ma * 100.0
+                );
+            }
+        }
+
+        if mode == "sanitize" || mode == "micro" {
+            return;
+        }
+
+        // 2. Real-path A/A, B/B, A/B 0-ULP FP32 logits parity + N=6 E2E ABBA
+        //    (idx_share=ON, u4=ON, mqa_batch=ON on BOTH sides; toggle ONLY verify_pass2_batch!)
+        let tok = tekken::TekkenTokenizer::load_from_dir(Path::new(&model_dir))
+            .expect("load Tekken tokenizer");
+        let conv_base = "Explain the engineering tradeoffs between dense attention, sliding window attention, and dynamic sparse attention for long-context inference on Blackwell GPUs. ";
+        let json_base = "Generate a valid JSON array of 20 server inventory entries with fields id, host, gpu, vram_gb, region, status, and cost_usd. Output JSON only. ";
+        let build_prompt = |base: &str, target_len: usize| -> Vec<u32> {
+            let chunk = tok.encode_ordinary(base);
+            let mut ids = Vec::with_capacity(target_len);
+            ids.push(1);
+            while ids.len() < target_len {
+                let take = (target_len - ids.len()).min(chunk.len());
+                ids.extend_from_slice(&chunk[..take]);
+            }
+            ids
+        };
+        let gen_toks = std::env::var("NC_1364_GEN")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(256);
+        let cancel = AtomicBool::new(false);
+
+        // Real-path 0-ULP verify logits check at 32K
+        if (mode == "all" || mode == "parity") && 32784 <= max_ctx {
+            let p32 = build_prompt(conv_base, 32768);
+            let first = eng.prefill_macro_chunked(&p32, true).unwrap();
+            let cands = [first, 1000u32, 1001, 1002];
+            let is_offloaded_v = eng.is_offloaded();
+            let mut run_v = |p2_batch: bool| -> (Vec<u32>, Vec<u32>) {
+                eng.pos = 32768;
+                eng.set_verify_idx_share(true);
+                eng.set_verify_mqa_batch(true);
+                eng.set_verify_pass2_batch(p2_batch);
+                let preds = eng
+                    .verify_tokens_batch(&cands, NcRollbackMode::ReadOnlyReplay)
+                    .unwrap();
+                eng.ctx.sync_compute().unwrap();
+                let ckpt = eng.verify_ckpt.as_ref().unwrap();
+                let mut lbits = vec![0u32; cands.len() * NC_VOCAB];
+                ckpt.logits_batch_f32
+                    .copy_to_host_bytes(unsafe {
+                        core::slice::from_raw_parts_mut(
+                            lbits.as_mut_ptr().cast::<u8>(),
+                            lbits.len() * 4,
+                        )
+                    })
+                    .unwrap();
+                (preds, lbits)
+            };
+            if is_offloaded_v {
+                let _ = run_v(false);
+            }
+            let (pa1, la1) = run_v(false);
+            let (pa2, la2) = run_v(false);
+            let (pb1, lb1) = run_v(true);
+            let (pb2, lb2) = run_v(true);
+            let aa = la1.iter().zip(la2.iter()).filter(|(x, y)| x != y).count();
+            let bb = lb1.iter().zip(lb2.iter()).filter(|(x, y)| x != y).count();
+            let ab = la1.iter().zip(lb1.iter()).filter(|(x, y)| x != y).count();
+            println!(
+                "[1364-REAL-0ULP] P=32768 B=4 preds(AA={},BB={},AB={}) bit_diffs(A/A={aa}, B/B={bb}, A/B={ab})",
+                pa1 == pa2,
+                pb1 == pb2,
+                pa1 == pb1
+            );
+            if !is_offloaded_v {
+                assert_eq!(aa, 0);
+                assert_eq!(bb, 0);
+                assert_eq!(ab, 0);
+            }
+            assert_eq!(pa1, pa2);
+            assert_eq!(pb1, pb2);
+            assert_eq!(pa1, pb1);
+        }
+
+        if mode == "parity" {
+            return;
+        }
+
+        // E2E N=6 ABBA across 32K conv/json, 16K conv, 65K conv, 32K solo
+        let cases: &[(&str, &str, usize, bool)] = &[
+            ("32K_conv_mtp", conv_base, 32768, true),
+            ("32K_json_mtp", json_base, 32768, true),
+            ("16K_conv_mtp", conv_base, 16384, true),
+            ("64K_conv_mtp", conv_base, 65000, true),
+            ("32K_conv_solo", conv_base, 32768, false),
+        ];
+        let case_filter = std::env::var("NC_1364_CASES").ok();
+        for &(name, base, plen, mtp) in cases {
+            if let Some(ref f) = case_filter {
+                if !f.split(',').any(|k| k.trim() == name) {
+                    continue;
+                }
+            }
+            if plen + gen_toks + 16 > max_ctx {
+                continue;
+            }
+            let prompt = build_prompt(base, plen);
+            let first = eng.prefill_macro_chunked(&prompt, mtp).unwrap();
+            let snap = eng.snapshot_prefix_state(&prompt).unwrap();
+            let mtp_kv_pos_0 = eng.mtp_kv_pos;
+            let mut last_h_raw = vec![0u8; eng.last_h_raw_f32.byte_len];
+            eng.last_h_raw_f32
+                .copy_to_host_bytes(&mut last_h_raw)
+                .unwrap();
+            let mut last_h_norm = vec![0u8; eng.last_h_norm_bf16.byte_len];
+            eng.last_h_norm_bf16
+                .copy_to_host_bytes(&mut last_h_norm)
+                .unwrap();
+
+            let run_one = |eng: &mut NemoChonkGpuEngine,
+                           p2_batch: bool|
+             -> (f64, f64, Vec<u32>, Option<NcMtpStats>) {
+                eng.restore_prefix_snapshot(&snap).unwrap();
+                eng.mtp_kv_pos = mtp_kv_pos_0;
+                eng.last_h_raw_f32
+                    .copy_from_host_bytes_fenced(&last_h_raw)
+                    .unwrap();
+                eng.last_h_norm_bf16
+                    .copy_from_host_bytes_fenced(&last_h_norm)
+                    .unwrap();
+                eng.ctx.sync_compute().unwrap();
+                eng.set_verify_idx_share(true);
+                eng.set_verify_mqa_batch(true);
+                eng.set_verify_pass2_batch(p2_batch);
+                let mut out_ids = Vec::with_capacity(gen_toks + 1);
+                out_ids.push(first);
+                let mut itls = Vec::with_capacity(gen_toks);
+                let mut prev = Instant::now();
+                let t0 = prev;
+                if mtp {
+                    let (em, _stopped, stats) = eng
+                        .decode_mtp_streaming(
+                            first,
+                            gen_toks,
+                            &[],
+                            NcRollbackMode::DualSlotReplay,
+                            &cancel,
+                            |id| {
+                                let now = Instant::now();
+                                itls.push(now.duration_since(prev).as_secs_f64() * 1000.0);
+                                prev = now;
+                                out_ids.push(id);
+                            },
+                        )
+                        .unwrap();
+                    let tps = (em as f64) / t0.elapsed().as_secs_f64();
+                    itls.sort_by(|a, b| a.total_cmp(b));
+                    let p95 = itls
+                        [(itls.len().saturating_mul(95) / 100).min(itls.len().saturating_sub(1))];
+                    (tps, p95, out_ids, Some(stats))
+                } else {
+                    let (em, _stopped) = eng
+                        .decode_streaming(first, gen_toks, &[], &cancel, |id| {
+                            let now = Instant::now();
+                            itls.push(now.duration_since(prev).as_secs_f64() * 1000.0);
+                            prev = now;
+                            out_ids.push(id);
+                        })
+                        .unwrap();
+                    let tps = (em as f64) / t0.elapsed().as_secs_f64();
+                    itls.sort_by(|a, b| a.total_cmp(b));
+                    let p95 = itls
+                        [(itls.len().saturating_mul(95) / 100).min(itls.len().saturating_sub(1))];
+                    (tps, p95, out_ids, None)
+                }
+            };
+
+            if eng.is_offloaded() {
+                let _ = run_one(&mut eng, false);
+            }
+            let (_, _, seq_a0, st_a0) = run_one(&mut eng, false);
+            let (_, _, seq_b0, _) = run_one(&mut eng, true);
+            let mut all_exact = seq_a0 == seq_b0;
+            if !eng.is_offloaded() {
+                assert_eq!(seq_a0, seq_b0, "{name}: A/B generated sequence mismatch!");
+            }
+
+            let mut ta = Vec::new();
+            let mut tb = Vec::new();
+            let mut va = Vec::new();
+            let mut vb = Vec::new();
+            let mut pa = Vec::new();
+            let mut pb = Vec::new();
+            let mut wins = 0usize;
+            for _ in 0..rounds {
+                let (a1, p1, sa1, sta1) = run_one(&mut eng, false);
+                let (b1, q1, sb1, stb1) = run_one(&mut eng, true);
+                let (b2, q2, sb2, stb2) = run_one(&mut eng, true);
+                let (a2, p2, sa2, sta2) = run_one(&mut eng, false);
+                if !eng.is_offloaded() {
+                    assert_eq!(sa1, seq_a0);
+                    assert_eq!(sa2, seq_a0);
+                    assert_eq!(sb1, seq_a0);
+                    assert_eq!(sb2, seq_a0);
+                } else if sa1 != seq_a0 || sa2 != seq_a0 || sb1 != seq_a0 || sb2 != seq_a0 {
+                    all_exact = false;
+                }
+                if (b1 + b2) > (a1 + a2) {
+                    wins += 1;
+                }
+                ta.extend_from_slice(&[a1, a2]);
+                tb.extend_from_slice(&[b1, b2]);
+                va.extend_from_slice(&[
+                    sta1.map_or(0.0, |s| s.verify_ms),
+                    sta2.map_or(0.0, |s| s.verify_ms),
+                ]);
+                vb.extend_from_slice(&[
+                    stb1.map_or(0.0, |s| s.verify_ms),
+                    stb2.map_or(0.0, |s| s.verify_ms),
+                ]);
+                pa.extend_from_slice(&[p1, p2]);
+                pb.extend_from_slice(&[q1, q2]);
+            }
+            let ma = median_f64(&mut ta);
+            let mb = median_f64(&mut tb);
+            let mva = median_f64(&mut va);
+            let mvb = median_f64(&mut vb);
+            let p95a = median_f64(&mut pa);
+            let p95b = median_f64(&mut pb);
+            let st_str = st_a0.map_or_else(
+                || "solo".to_string(),
+                |s| {
+                    format!(
+                        "verify_ms={mva:.2}->{mvb:.2}({:+.2}%) steps={}",
+                        (mvb - mva) / mva.max(1e-6) * 100.0,
+                        s.verify_steps
+                    )
+                },
+            );
+            println!(
+                "[1364-ABBA] {name:14}: A={ma:6.2} -> B={mb:6.2} tok/s ({:+.2}%, wins={wins}/{rounds}, exact={all_exact}) p95_itl={p95a:.2}->{p95b:.2}ms ({:+.2}%) {st_str}",
+                (mb - ma) / ma * 100.0,
+                (p95b - p95a) / p95a.max(1e-6) * 100.0
+            );
         }
     }
 

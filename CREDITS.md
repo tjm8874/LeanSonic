@@ -1825,3 +1825,13 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   `LowRustIR` guard (`spec/LeanSonic/Proofs/ServingHardening1275_1276.lean`), 1 KiB `argmax_vals`
   readback (`nemochonk_gpu/mod.rs`), and `select_token_with_grammar` (`serve_nemochonk.rs`) were
   authored completely from scratch; zero external code was copied.
+- **Row-Parallel Pass-2 Deterministic Top-2048 Launch Batching for NemoChonk MTP Verify (LeanSonic `#1364`):**
+  Clean-room launch-side batching replacing `B` sequential `grid=(1,1,1)` Pass-2 launches inside
+  `use_mqa_batch` with a single `grid=(B,1,1)` launch (`32 -> 8` launches across 8 DSA layers at
+  `B=4`, `+0 B` VRAM, `0` kernel changes, `0-ULP`), compared conceptually against permissive
+  references (`Niko1221/Strata#10687` MIT, `jesdga95/basalt#3206` MIT, `vLLM#72427`/`#70388`
+  Apache-2.0, `SGLang#59563` Apache-2.0, RadiK `arXiv:2501.14336`, Detent `arXiv:2611.10611`).
+  LeanSonic's Lean 4 offset-equivalence & launch-count proof
+  (`spec/LeanSonic/Proofs/NemoChonkVerifyIdxShare1292.lean`), `nc_dsa_verify_pass2_batch_eligible_1364_ir`
+  guard, and `launch_dsa_indexer_pass2_batch_raw` wiring (`nemochonk_gpu/mod.rs`) were authored
+  completely from scratch; zero external code was copied.
