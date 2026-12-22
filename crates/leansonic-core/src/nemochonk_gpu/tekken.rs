@@ -194,20 +194,60 @@ impl TekkenTokenizer {
     /// Format a single-turn user prompt matching `mistralai-NemoChonk.jinja`:
     /// `<s>[MODEL_SETTINGS]{"reasoning_effort": "<effort>"}[/MODEL_SETTINGS][INST]<user>[/INST]`
     pub fn encode_chat_prompt(&self, user_text: &str, effort: &str) -> Vec<u32> {
+        self.encode_chat_turns(&[("user", user_text)], effort)
+    }
+
+    /// Format a multi-turn OpenAI chat conversation matching `mistralai-NemoChonk.jinja` (`#1353`):
+    /// `<s>[MODEL_SETTINGS]{"reasoning_effort": "<effort>"}[/MODEL_SETTINGS]([SYSTEM_PROMPT]...[/SYSTEM_PROMPT])?([INST]...[/INST]<asst></s>)*[INST]...[/INST]`
+    pub fn encode_chat_turns(&self, turns: &[(&str, &str)], effort: &str) -> Vec<u32> {
         let eff = match effort.trim().to_ascii_lowercase().as_str() {
             "none" | "off" | "low" | "minimal" => "low",
             "max" | "xhigh" => "max",
             _ => "high",
         };
         let settings = format!("{{\"reasoning_effort\": \"{eff}\"}}");
-        let mut out = Vec::with_capacity(user_text.len() / 2 + 16);
+        let total_chars: usize = turns.iter().map(|(_, c)| c.len()).sum();
+        let mut out = Vec::with_capacity(total_chars / 2 + 32);
         out.push(TOK_BOS);
         out.push(TOK_MODEL_SETTINGS);
         out.extend(self.encode_ordinary(&settings));
         out.push(TOK_MODEL_SETTINGS_END);
-        out.push(TOK_INST);
-        out.extend(self.encode_ordinary(user_text));
-        out.push(TOK_INST_END);
+
+        let mut system_buf = String::new();
+        for &(role, content) in turns {
+            if role.eq_ignore_ascii_case("system") || role.eq_ignore_ascii_case("developer") {
+                if !system_buf.is_empty() && !content.is_empty() {
+                    system_buf.push_str("\n\n");
+                }
+                system_buf.push_str(content);
+            }
+        }
+        if !system_buf.is_empty() {
+            out.push(TOK_SYS);
+            out.extend(self.encode_ordinary(&system_buf));
+            out.push(TOK_SYS_END);
+        }
+
+        for &(role, content) in turns {
+            if role.eq_ignore_ascii_case("system") || role.eq_ignore_ascii_case("developer") {
+                continue;
+            }
+            if role.eq_ignore_ascii_case("assistant") {
+                out.extend(self.encode_ordinary(content));
+                out.push(TOK_EOS);
+            } else {
+                // `user` or `tool` turn wrapped in `[INST]...[/INST]`
+                out.push(TOK_INST);
+                if role.eq_ignore_ascii_case("tool") {
+                    out.extend(self.encode_ordinary("[TOOL_RESULTS]"));
+                    out.extend(self.encode_ordinary(content));
+                    out.extend(self.encode_ordinary("[/TOOL_RESULTS]"));
+                } else {
+                    out.extend(self.encode_ordinary(content));
+                }
+                out.push(TOK_INST_END);
+            }
+        }
         out
     }
 

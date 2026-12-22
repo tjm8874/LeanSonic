@@ -1069,3 +1069,109 @@ fn red_green_1208_inkling2_ssot_boundaries_and_parity() {
         }
     }
 }
+
+/// Physical Blackwell (`sm_120a`) `0-ULP` & `N=6` ABBA verification for `#1353`:
+/// Inkling-2 `C=1` sticky-slot exact prefix reuse (`ink2_c1_prefix_reuse_len_1353_ir`).
+#[test]
+#[ignore = "requires physical Blackwell GPU and canonical Inkling-2 weights"]
+fn gpu_1353_inkling2_c1_prefix_reuse_0ulp_abba() {
+    use super::Inkling2GpuEngine;
+    use std::path::Path;
+    use std::time::Instant;
+    let dir = std::env::var("INK2_MODEL_DIR")
+        .unwrap_or_else(|_| "/models/canonical/inkling2-original".to_string());
+    let prefix_len: usize = std::env::var("BENCH_1353_PREFIX")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(4096);
+    let delta_len: usize = std::env::var("BENCH_1353_DELTA")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(64);
+    let rounds: usize = std::env::var("BENCH_1353_ROUNDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(6);
+    let median_f64 = |v: &mut Vec<f64>| -> f64 {
+        v.sort_by(|a, b| a.total_cmp(b));
+        v[v.len() / 2]
+    };
+    let mut eng =
+        Inkling2GpuEngine::load_from_dir(Path::new(&dir), prefix_len + delta_len + 256, true)
+            .expect("load Inkling2GpuEngine");
+    let prefix: Vec<u32> = (0..prefix_len)
+        .map(|i| 100 + ((i.wrapping_mul(131) + 17) % 30_000) as u32)
+        .collect();
+    let delta: Vec<u32> = (0..delta_len)
+        .map(|i| 200 + ((i.wrapping_mul(97) + 31) % 30_000) as u32)
+        .collect();
+    let mut full_prompt = prefix.clone();
+    full_prompt.extend_from_slice(&delta);
+
+    // 1. Cold full prefill baseline
+    eng.reset().unwrap();
+    let (f_cold, _) = eng.prefill_tokens(&full_prompt).unwrap();
+    let mut seq_cold = vec![f_cold];
+    let mut cur = f_cold;
+    for _ in 0..16 {
+        cur = eng.forward_greedy_token(cur).unwrap();
+        seq_cold.push(cur);
+    }
+
+    // 2. Prefix prefill -> exact C=1 continuation (skip reset!) -> delta prefill
+    eng.reset().unwrap();
+    let _ = eng.prefill_tokens(&prefix).unwrap();
+    let reuse = crate::generated_low_ir::ink2_c1_prefix_reuse_len_1353_ir(
+        prefix.len() as u64,
+        eng.current_pos() as u64,
+        full_prompt.len() as u64,
+        eng.basin_kv_enabled(),
+        true,
+    ) as usize;
+    assert_eq!(reuse, prefix.len());
+    let (f_reuse, _) = eng.prefill_tokens(&full_prompt[reuse..]).unwrap();
+    let mut seq_reuse = vec![f_reuse];
+    let mut cur_r = f_reuse;
+    for _ in 0..16 {
+        cur_r = eng.forward_greedy_token(cur_r).unwrap();
+        seq_reuse.push(cur_r);
+    }
+    assert_eq!(
+        seq_cold, seq_reuse,
+        "Inkling-2 #1353 C=1 prefix reuse 0-ULP mismatch!"
+    );
+
+    // 3. N=6 ABBA TTFT (ms): Cold full prefill vs Exact C=1 continuation
+    let run_cold = |eng: &mut Inkling2GpuEngine| -> f64 {
+        let t0 = Instant::now();
+        eng.reset().unwrap();
+        let (f, _) = eng.prefill_tokens(&full_prompt).unwrap();
+        assert_eq!(f, f_cold);
+        t0.elapsed().as_secs_f64() * 1e3
+    };
+    let run_reuse = |eng: &mut Inkling2GpuEngine| -> f64 {
+        eng.reset().unwrap();
+        let _ = eng.prefill_tokens(&prefix).unwrap();
+        let t0 = Instant::now();
+        let (f, _) = eng.prefill_tokens(&delta).unwrap();
+        assert_eq!(f, f_cold);
+        t0.elapsed().as_secs_f64() * 1e3
+    };
+    let (mut ta, mut tb, mut wins) = (Vec::new(), Vec::new(), 0usize);
+    for _ in 0..rounds {
+        let a1 = run_cold(&mut eng);
+        let b1 = run_reuse(&mut eng);
+        let b2 = run_reuse(&mut eng);
+        let a2 = run_cold(&mut eng);
+        if (b1 + b2) < (a1 + a2) {
+            wins += 1;
+        }
+        ta.extend_from_slice(&[a1, a2]);
+        tb.extend_from_slice(&[b1, b2]);
+    }
+    let (ma, mb) = (median_f64(&mut ta), median_f64(&mut tb));
+    println!(
+        "[1353-INK2-REUSE-ABBA] prefix={prefix_len} delta={delta_len}: Cold={ma:7.2}ms -> Reuse={mb:6.2}ms ({:.2}x speedup, wins={wins}/{rounds}) 0-ULP=EXACT",
+        ma / mb
+    );
+}

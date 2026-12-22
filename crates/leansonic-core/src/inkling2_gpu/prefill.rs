@@ -693,6 +693,14 @@ impl Inkling2GpuEngine {
         }
     }
 
+    pub fn current_pos(&self) -> usize {
+        self.host_pos
+    }
+
+    pub fn basin_kv_enabled(&self) -> bool {
+        self.basin_kv.is_some()
+    }
+
     pub fn reset(&mut self) -> Result<(), String> {
         self.ctx.bind_current()?;
         self.ctx.sync_compute()?;

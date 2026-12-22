@@ -1855,6 +1855,18 @@ pub struct Qwen38RecurrentSnapshot {
     pub saved_prev1: i64,
 }
 
+/// Issue `#1353`: Host-RAM (`+0 B` VRAM) snapshot of Qwen3.8 PLE + 36-layer GDN recurrent state
+/// for `0-ULP` multi-turn `C=1` prefix reuse on conversation branching or shared system prompts.
+pub struct Qwen38HostRecurrentSnapshot {
+    pub tokens: Vec<u32>,
+    ple_hist9: Option<Vec<u8>>,
+    gdn_conv_hists: Vec<Vec<u8>>,
+    gdn_states: Vec<Vec<u8>>,
+    pub saved_pos: usize,
+    pub saved_prev2: i64,
+    pub saved_prev1: i64,
+}
+
 enum VerifyCkptSlab {
     Vram(DeviceBuf),
     HostMapped(PinnedHostBuf),
@@ -3009,6 +3021,104 @@ mod cgroup_tests {
         println!(
             "[1351-Q38-RF-ABBA] Qwen3.8 mixed decode ({gen_steps} tok): A={ma:7.2} -> B={mb:7.2} tok/s ({:+.2}%, wins={wins}/{rounds}) 0-ULP=EXACT",
             (mb - ma) / ma * 100.0
+        );
+    }
+
+    /// Physical Blackwell (`sm_120a`) `0-ULP` & `N=6` ABBA verification for `#1353`:
+    /// Qwen3.8 `C=1` host PLE+GDN recurrent snapshot restore (`+0 B` VRAM) on branching turns.
+    #[test]
+    #[ignore = "requires physical Blackwell GPU and canonical Qwen3.8 weights"]
+    fn gpu_1353_qwen38_host_snap_prefix_reuse_0ulp_abba() {
+        let dir = std::env::var("Q38_MODEL_DIR")
+            .unwrap_or_else(|_| "/models/canonical/qwen38-flist-3.5bpw".to_string());
+        let prefix_len: usize = std::env::var("BENCH_1353_PREFIX")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(4096);
+        let delta_len: usize = std::env::var("BENCH_1353_DELTA")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(64);
+        let rounds: usize = std::env::var("BENCH_1353_ROUNDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let median_f64 = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|a, b| a.total_cmp(b));
+            v[v.len() / 2]
+        };
+        let mut eng = Qwen38GpuEngine::load_from_dir(Path::new(&dir), prefix_len + delta_len + 256)
+            .expect("load Qwen38GpuEngine");
+        let prefix: Vec<u32> = (0..prefix_len)
+            .map(|i| 100 + ((i.wrapping_mul(131) + 17) % 30_000) as u32)
+            .collect();
+        let delta: Vec<u32> = (0..delta_len)
+            .map(|i| 200 + ((i.wrapping_mul(97) + 31) % 30_000) as u32)
+            .collect();
+        let mut full_prompt = prefix.clone();
+        full_prompt.extend_from_slice(&delta);
+
+        // 1. Cold full prefill baseline
+        eng.reset().unwrap();
+        let (f_cold, _) = eng.prefill_tokens(&full_prompt).unwrap();
+        let mut seq_cold = vec![f_cold];
+        let mut cur = f_cold;
+        for _ in 0..16 {
+            cur = eng.forward_greedy_token(cur).unwrap();
+            seq_cold.push(cur);
+        }
+
+        // 2. Prefix prefill -> host snapshot (+0 B VRAM) -> diverge -> restore -> delta prefill
+        eng.reset().unwrap();
+        let _ = eng.prefill_tokens(&prefix).unwrap();
+        let snap = eng.snapshot_recurrent_state_host(&prefix).unwrap();
+        let diverge: Vec<u32> = (0..32).map(|i| 5000 + i as u32).collect();
+        let _ = eng.prefill_tokens(&diverge).unwrap();
+
+        eng.restore_recurrent_state_host(&snap).unwrap();
+        let (f_reuse, _) = eng.prefill_tokens(&delta).unwrap();
+        let mut seq_reuse = vec![f_reuse];
+        let mut cur_r = f_reuse;
+        for _ in 0..16 {
+            cur_r = eng.forward_greedy_token(cur_r).unwrap();
+            seq_reuse.push(cur_r);
+        }
+        assert_eq!(
+            seq_cold, seq_reuse,
+            "Qwen3.8 #1353 host snapshot 0-ULP mismatch!"
+        );
+
+        // 3. N=6 ABBA TTFT (ms)
+        let run_cold = |eng: &mut Qwen38GpuEngine| -> f64 {
+            let t0 = std::time::Instant::now();
+            eng.reset().unwrap();
+            let (f, _) = eng.prefill_tokens(&full_prompt).unwrap();
+            assert_eq!(f, f_cold);
+            t0.elapsed().as_secs_f64() * 1e3
+        };
+        let run_reuse = |eng: &mut Qwen38GpuEngine| -> f64 {
+            let t0 = std::time::Instant::now();
+            eng.restore_recurrent_state_host(&snap).unwrap();
+            let (f, _) = eng.prefill_tokens(&delta).unwrap();
+            assert_eq!(f, f_cold);
+            t0.elapsed().as_secs_f64() * 1e3
+        };
+        let (mut ta, mut tb, mut wins) = (Vec::new(), Vec::new(), 0usize);
+        for _ in 0..rounds {
+            let a1 = run_cold(&mut eng);
+            let b1 = run_reuse(&mut eng);
+            let b2 = run_reuse(&mut eng);
+            let a2 = run_cold(&mut eng);
+            if (b1 + b2) < (a1 + a2) {
+                wins += 1;
+            }
+            ta.extend_from_slice(&[a1, a2]);
+            tb.extend_from_slice(&[b1, b2]);
+        }
+        let (ma, mb) = (median_f64(&mut ta), median_f64(&mut tb));
+        println!(
+            "[1353-Q38-REUSE-ABBA] prefix={prefix_len} delta={delta_len}: Cold={ma:7.2}ms -> Reuse={mb:6.2}ms ({:.2}x speedup, wins={wins}/{rounds}) 0-ULP=EXACT",
+            ma / mb
         );
     }
 }

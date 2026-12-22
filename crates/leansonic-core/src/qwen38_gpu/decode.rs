@@ -515,6 +515,81 @@ impl Qwen38GpuEngine {
             .copy_from_host_bytes_fenced(&pos_i32.to_le_bytes())
     }
 
+    /// Issue `#1353`: Host-RAM snapshot (`+0 B` VRAM) of Qwen3.8 PLE + 36-layer GDN recurrent state
+    /// so `C=1` multi-turn serving can rewind on conversation branching or shared-system-prompt hits
+    /// without resetting to position 0 (`0-ULP`).
+    pub fn snapshot_recurrent_state_host(
+        &self,
+        prefix_tokens: &[u32],
+    ) -> Result<Qwen38HostRecurrentSnapshot, String> {
+        self.ctx.sync_compute()?;
+        let mut ple_hist9: Option<Vec<u8>> = None;
+        let mut gdn_conv_hists = Vec::with_capacity(36);
+        let mut gdn_states = Vec::with_capacity(36);
+        for l in &self.layers {
+            if let Some(ple) = &l.ple {
+                let mut v = vec![0u8; ple.hist9.byte_len];
+                ple.hist9.copy_to_host_bytes(&mut v)?;
+                ple_hist9 = Some(v);
+            }
+            if let AttentionBranchGpu::Gdn {
+                conv_hist3,
+                state_f32,
+                ..
+            } = &l.attn
+            {
+                let mut ch = vec![0u8; conv_hist3.byte_len];
+                conv_hist3.copy_to_host_bytes(&mut ch)?;
+                gdn_conv_hists.push(ch);
+                let mut st = vec![0u8; state_f32.byte_len];
+                state_f32.copy_to_host_bytes(&mut st)?;
+                gdn_states.push(st);
+            }
+        }
+        Ok(Qwen38HostRecurrentSnapshot {
+            tokens: prefix_tokens.to_vec(),
+            ple_hist9,
+            gdn_conv_hists,
+            gdn_states,
+            saved_pos: self.host_pos,
+            saved_prev2: self.ple_prev2,
+            saved_prev1: self.ple_prev1,
+        })
+    }
+
+    /// Issue `#1353`: Restore host-RAM recurrent snapshot (`+0 B` VRAM) into active PLE/GDN buffers
+    /// while retaining all 12-layer QSA KV entries `0..snap.saved_pos` in VRAM (`0-ULP`).
+    pub fn restore_recurrent_state_host(
+        &mut self,
+        snap: &Qwen38HostRecurrentSnapshot,
+    ) -> Result<(), String> {
+        self.host_pos = snap.saved_pos;
+        self.ple_prev2 = snap.saved_prev2;
+        self.ple_prev1 = snap.saved_prev1;
+        let pos_i32 = snap.saved_pos as i32;
+        let mut gdn_idx = 0usize;
+        for l in &self.layers {
+            if let Some(ple) = &l.ple {
+                if let Some(ref bytes) = snap.ple_hist9 {
+                    ple.hist9.copy_from_host_bytes_fenced(bytes)?;
+                }
+            }
+            if let AttentionBranchGpu::Gdn {
+                conv_hist3,
+                state_f32,
+                ..
+            } = &l.attn
+            {
+                conv_hist3.copy_from_host_bytes_fenced(&snap.gdn_conv_hists[gdn_idx])?;
+                state_f32.copy_from_host_bytes_fenced(&snap.gdn_states[gdn_idx])?;
+                gdn_idx += 1;
+            }
+        }
+        self.d_pos
+            .copy_from_host_bytes_fenced(&pos_i32.to_le_bytes())?;
+        self.ctx.sync_compute()
+    }
+
     pub(super) fn ensure_batch_buffers(&mut self) -> Result<(), String> {
         if self.batch_bufs.is_none() {
             let mask_stride = (self.kv_cap / 4) + 16;

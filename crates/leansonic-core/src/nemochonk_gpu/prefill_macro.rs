@@ -1732,8 +1732,28 @@ impl NemoChonkGpuEngine {
             ));
         }
         self.reset()?;
-        self.prompt_history.clear();
-        self.prompt_history.extend_from_slice(prompt_ids);
+        self.prefill_macro_chunked_from_pos(prompt_ids, sync_mtp_kv)
+    }
+
+    /// Issue `#1353`: Macro-Chunk delta prefill starting at current `self.pos` without calling `reset()`.
+    /// Preserves all 8-layer DSA KV entries `0..self.pos` and 32-layer GDP states in place (`0-ULP`).
+    pub fn prefill_macro_chunked_from_pos(
+        &mut self,
+        delta_ids: &[u32],
+        sync_mtp_kv: bool,
+    ) -> Result<u32, String> {
+        let total = delta_ids.len();
+        if total == 0 {
+            return Err("empty delta prompt".to_string());
+        }
+        if self.pos + total > self.max_ctx {
+            return Err(format!(
+                "prompt length {} exceeds engine max_ctx {}",
+                self.pos + total,
+                self.max_ctx
+            ));
+        }
+        self.prompt_history.extend_from_slice(delta_ids);
 
         // Ensure lazy macro-prefill scratch is allocated and sized appropriately.
         let need_alloc = match self.macro_prefill.as_ref() {
@@ -1741,8 +1761,12 @@ impl NemoChonkGpuEngine {
             Some(sc) => sc.max_ctx_alloc < self.max_ctx,
         };
         if need_alloc {
-            let sc =
-                NcMacroPrefillScratch::alloc(&self.ctx, self.max_ctx, self.is_offloaded(), total)?;
+            let sc = NcMacroPrefillScratch::alloc(
+                &self.ctx,
+                self.max_ctx,
+                self.is_offloaded(),
+                self.pos + total,
+            )?;
             eprintln!(
                 "[nemochonk] Stage 4 macro-prefill scratch allocated (b_macro={}, kv={}, max_ctx={}, cold_ring={}, cublaslt_nvfp4={})",
                 sc.b_macro,
@@ -1755,7 +1779,7 @@ impl NemoChonkGpuEngine {
         }
 
         let sc = self.macro_prefill.take().unwrap();
-        let res = self.prefill_macro_chunked_inner(&sc, prompt_ids, sync_mtp_kv);
+        let res = self.prefill_macro_chunked_inner(&sc, delta_ids, sync_mtp_kv);
         self.macro_prefill = Some(sc);
         res
     }
@@ -2517,7 +2541,7 @@ impl NemoChonkGpuEngine {
                     }
                 }
 
-                // 3. Optional Batched MTP KV-only sync for prompt positions `offset..offset+n_sync`
+                // 3. Optional Batched MTP KV-only sync for prompt positions `pos0..pos0+n_sync`
                 if sync_mtp_kv && self.mtp.is_some() {
                     let n_sync = if is_last_macro {
                         cur_b.saturating_sub(1)
@@ -2528,10 +2552,10 @@ impl NemoChonkGpuEngine {
                         self.sync_mtp_kv_macro_batch(
                             sc,
                             &prompt_ids[offset + 1..offset + 1 + n_sync],
-                            offset,
+                            pos0,
                             stream,
                         )?;
-                        self.mtp_kv_pos = offset + n_sync;
+                        self.mtp_kv_pos = pos0 + n_sync;
                     }
                 }
 
