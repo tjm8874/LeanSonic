@@ -2862,11 +2862,8 @@ impl Qwen4GpuEngine {
         let embed_ptr = self.embed_tokens.dev_ptr();
         let mut all_toks: Vec<[u32; 8]> = vec![[0u32; 8]; c];
         let mut max_drafted = 1usize;
-        let suffix_burst_on = std::env::var("LEANSONIC_SUFFIX_BURST").ok().as_deref() != Some("0");
-        let suffix_batch_max_c: usize = std::env::var("LEANSONIC_SUFFIX_BATCH_MAX_C")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(32);
+        let suffix_burst_on = self.hot_env.suffix_burst_enabled;
+        let suffix_batch_max_c = self.hot_env.suffix_batch_max_c;
         let (all_suffix_hit, suffix_overlay) = if suffix_burst_on {
             if let Some(hists) = histories {
                 super::mtp::try_batch_suffix_overlay_912(

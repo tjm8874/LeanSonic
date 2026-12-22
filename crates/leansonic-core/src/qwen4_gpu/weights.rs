@@ -129,7 +129,7 @@ pub(super) fn load_hc(
     })
 }
 
-/// Load-time cache of hot-path Qwen4 prefill environment toggles (`#1224`).
+/// Load-time cache of hot-path Qwen4 prefill/decode environment toggles (`#1224`, `#1350`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Q4HotEnv {
     pub pf_hc_bf16: bool,
@@ -137,6 +137,10 @@ pub(crate) struct Q4HotEnv {
     pub pf_chunk_32g: bool,
     pub pf_w4a4_up_1term: bool,
     pub pf_gdn_bf16: bool,
+    pub mtp_step_tau_override: Option<f32>,
+    pub mtp_cum_tau_override: Option<f32>,
+    pub suffix_burst_enabled: bool,
+    pub suffix_batch_max_c: usize,
 }
 
 impl Q4HotEnv {
@@ -150,6 +154,18 @@ impl Q4HotEnv {
                 .as_deref()
                 == Some("1"),
             pf_gdn_bf16: std::env::var("LEANSONIC_Q4_PF_GDN_BF16").ok().as_deref() != Some("0"),
+            mtp_step_tau_override: std::env::var("LEANSONIC_MTP_STEP_TAU")
+                .ok()
+                .and_then(|s| s.parse::<f32>().ok()),
+            mtp_cum_tau_override: std::env::var("LEANSONIC_MTP_TAU")
+                .ok()
+                .and_then(|s| s.parse::<f32>().ok()),
+            suffix_burst_enabled: std::env::var("LEANSONIC_SUFFIX_BURST").ok().as_deref()
+                != Some("0"),
+            suffix_batch_max_c: std::env::var("LEANSONIC_SUFFIX_BATCH_MAX_C")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(32),
         }
     }
 }

@@ -859,7 +859,7 @@ fn bench_suffix_drafter_841_abba() {
             oracle.push(cur);
         }
         // C=1 suffix burst ON
-        std::env::set_var("LEANSONIC_SUFFIX_BURST", "1");
+        eng.hot_env.suffix_burst_enabled = true;
         eng.reset_slot(0).unwrap();
         let mut cur = eng.prefill_slot_chunk(0, &p, true).unwrap();
         let mut hist = p.clone();
@@ -901,7 +901,7 @@ fn bench_suffix_drafter_841_abba() {
 
             let run_c1 =
                 |eng: &mut Qwen4GpuEngine, burst_on: bool| -> (f64, f64, usize, usize, Vec<u32>) {
-                    std::env::set_var("LEANSONIC_SUFFIX_BURST", if burst_on { "1" } else { "0" });
+                    eng.hot_env.suffix_burst_enabled = burst_on;
                     eng.reset_slot(0).unwrap();
                     let mut cur = eng.prefill_slot_chunk(0, &p, true).unwrap();
                     let mut hist = p.clone();
@@ -990,8 +990,8 @@ fn bench_suffix_drafter_841_abba() {
             let slots: Vec<usize> = (0..c).collect();
 
             let run_cm = |eng: &mut Qwen4GpuEngine, burst_on: bool| -> (f64, f64, Vec<Vec<u32>>) {
-                std::env::set_var("LEANSONIC_SUFFIX_BURST", if burst_on { "1" } else { "0" });
-                std::env::set_var("LEANSONIC_SUFFIX_BATCH_MAX_C", c.to_string());
+                eng.hot_env.suffix_burst_enabled = burst_on;
+                eng.hot_env.suffix_batch_max_c = c;
                 let mut cur_toks = vec![0u32; c];
                 let mut hists: Vec<Vec<u32>> = prompts.clone();
                 let mut outs: Vec<Vec<u32>> = vec![Vec::with_capacity(gen_toks + 8); c];

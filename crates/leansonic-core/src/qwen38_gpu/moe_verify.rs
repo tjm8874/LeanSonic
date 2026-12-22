@@ -602,10 +602,7 @@ impl Qwen38GpuEngine {
         let mut ng5_w2: i32 = if w2.u8_group_scales { -5 } else { 5 };
         let (mut eoff, mut epairs) = (bb.d_b_exp_offsets.ptr, bb.d_b_exp_pairs.ptr);
 
-        let gemv_max_b: usize = std::env::var("LEANSONIC_FLIST_GEMV_MAX_B")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(2);
+        let gemv_max_b: usize = self.hot_env.flist_gemv_max_b;
         if b_count <= gemv_max_b {
             let mut p_w13 = kargs![
                 w13_c, w13_o, w13_h, w13_sh, w13_sc, lut_p, sids, x_q, x_sc, r1280, ng20_w13, tk10,
@@ -718,11 +715,7 @@ impl Qwen38GpuEngine {
                 false,
             );
             if w_i8 != 0 && sh_i32 != 0 && flist_mode == 1 {
-                let m_splits = std::env::var("LEANSONIC_Q38_FLIST_MSPLITS")
-                    .ok()
-                    .and_then(|v| v.parse::<u32>().ok())
-                    .filter(|&v| (1..=32).contains(&v))
-                    .unwrap_or(3);
+                let m_splits = self.hot_env.flist_msplits;
                 let n_pairs = b_count * Q38_TOP_K;
                 let mut np_i32 = n_pairs as i32;
 
