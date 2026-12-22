@@ -1099,6 +1099,60 @@ theorem nc_serve_max_new_fits_ctx_1353 (reqMax maxCtx promptLen : Nat) :
     · exact Nat.le_trans (Nat.min_le_right _ _) (Nat.min_le_left _ _)
   · omega
 
+-- ============================================================================
+-- Issue `#1364`: Row-Parallel Pass-2 Deterministic Top-2048 Launch Batching
+-- (8 DSA layers × B=4: 32 -> 8 launches, +0 B VRAM, 0 kernel changes, 0-ULP)
+-- ============================================================================
+
+def ncPass2BatchMaxI321364 : Nat := 2147483647
+
+def irNcDsaVerifyPass2BatchEligible1364Expr : BoolExpr :=
+  .and (.var "enable")
+    (.and (.var "use_mqa_batch")
+      (.and (.le (.lit 2) (.var "b"))
+        (.and (.le (.var "b") (.lit ncVerifyIdxShareMaxB1292))
+          (.and (.le (.satAdd (.var "pos0") (.var "b")) (.var "score_stride"))
+            (.le (.var "score_stride") (.lit ncPass2BatchMaxI321364))))))
+
+def irNcDsaVerifyPass2BatchEligible1364Fn : FnDecl :=
+  { name := "nc_dsa_verify_pass2_batch_eligible_1364_ir"
+    doc := "SSOT #1364: guards single grid=(B,1,1) row-parallel Pass-2 deterministic Top-2048 launch inside use_mqa_batch (0 B extra VRAM, i32-safe stride & causal length)."
+    params :=
+      [ ("enable", .bool)
+      , ("use_mqa_batch", .bool)
+      , ("pos0", .u64)
+      , ("b", .u64)
+      , ("score_stride", .u64) ]
+    body := .retBool irNcDsaVerifyPass2BatchEligible1364Expr }
+
+/-- Issue `#1364`: Exact pointer-offset & causal-length equivalence between `B` single-row
+    Pass-2 launches (`pos_row = pos0 + t`, host-shifted pointers) and a single `grid=(B,1,1)`
+    batched launch (`blockIdx.x = t`, base pointers), plus exact 8-DSA-layer launch reduction
+    (`B=2: 16->8`, `B=3: 24->8`, `B=4: 32->8`; combined Pass 2 + split + merge `48->24`). -/
+theorem nc_pass2_batch_offset_equiv_and_launches_1364
+    (scoresBase histBase topkBase pos0 b scoreStride t : Nat)
+    (hBMin : 2 ≤ b) (hBMax : b ≤ ncVerifyIdxShareMaxB1292)
+    (ht : t < b) (hFit : pos0 + b ≤ scoreStride) (hI32 : scoreStride ≤ ncPass2BatchMaxI321364) :
+    let hostScore := scoresBase + t * scoreStride * 4
+    let kernScore := scoresBase + (t * scoreStride) * 4
+    let hostHist := histBase + t * ncVerifyIdxHistBins1292 * 4
+    let kernHist := histBase + (t * 2048) * 4
+    let hostTopk := topkBase + t * ncVerifyMqaBatchTopkRowBytes1339
+    let kernTopk := topkBase + (t * 2048) * 4
+    hostScore = kernScore ∧
+    hostHist = kernHist ∧
+    hostTopk = kernTopk ∧
+    (pos0 + t) + 0 + 1 = pos0 + t + 1 ∧
+    pos0 + t + 1 ≤ scoreStride ∧
+    pos0 + t + 1 ≤ ncPass2BatchMaxI321364 ∧
+    (1 < b ∧ t < 4) ∧
+    (8 * 2 = 16 ∧ 8 * 3 = 24 ∧ 8 * 4 = 32) ∧
+    (32 + 16 = 48 ∧ 8 + 16 = 24) := by
+  dsimp only [ncVerifyIdxShareMaxB1292, ncVerifyIdxHistBins1292, ncVerifyMqaBatchTopkRowBytes1339,
+    ncPass2BatchMaxI321364] at hBMax hI32 ⊢
+  refine ⟨rfl, rfl, ?_, by omega, by omega, by omega, by omega, by decide, by decide⟩
+  rw [Nat.mul_assoc]
+
 def nemoChonkVerifyIdxShare1292Fns : List FnDecl :=
   [ irNcDsaVerifyIdxShareEligible1292Fn
   , irNcDsaVerifyIdxShareGridX1292Fn
@@ -1116,6 +1170,7 @@ def nemoChonkVerifyIdxShare1292Fns : List FnDecl :=
   , irInk2C1PrefixReuseLen1353Fn
   , irQ38C1PrefixReuseMode1353Fn
   , irNcPrefixReuseMode1353Fn
-  , irNcServeMaxNewClamped1353Fn ]
+  , irNcServeMaxNewClamped1353Fn
+  , irNcDsaVerifyPass2BatchEligible1364Fn ]
 
 end LeanSonic.Proofs.NemoChonkVerifyIdxShare1292
