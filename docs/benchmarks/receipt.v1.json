@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "theorem_count": 9562,
+  "theorem_count": 9619,
   "module_count": 143,
   "emit_kernel_theorem_count": 57,
   "locked_theorem_count": 276,
@@ -685,6 +685,9 @@
     "NC_CH_TOOL_ARGS_1367_SSOT",
     "NC_ARGMAX_BLOCK_ELEMS_1368_SSOT",
     "NC_ARGMAX_BLOCKS_1368_SSOT",
+    "NC_GRAMMAR_MASK_WORDS_1381_SSOT",
+    "NC_GRAMMAR_MASK_BYTES_1381_SSOT",
+    "NC_GRAMMAR_PARTIAL_BYTES_1381_SSOT",
     "NC_TEKKEN_CLASS_UPPER_SSOT",
     "NC_TEKKEN_CLASS_LOWER_SSOT",
     "NC_TEKKEN_CLASS_UNCASED_SSOT",

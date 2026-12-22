@@ -258,6 +258,7 @@ struct NcKernelFns {
     moe_nvfp4_w2_part: CUfunction,
     moe_w2_reduce_rmsnorm_768: CUfunction,
     argmax_stage1: CUfunction,
+    grammar_masked_argmax_stage1: CUfunction,
     argmax_stage2: CUfunction,
     // Batched prefill kernels
     embed_wide_init_batch: CUfunction,
@@ -371,6 +372,7 @@ impl NcKernelFns {
             moe_nvfp4_w2_part: get_fn("nc_moe_nvfp4_w2_part")?,
             moe_w2_reduce_rmsnorm_768: get_fn("nc_moe_w2_reduce_rmsnorm_768")?,
             argmax_stage1: get_fn("nc_argmax_stage1")?,
+            grammar_masked_argmax_stage1: get_fn("nc_grammar_masked_argmax_stage1")?,
             argmax_stage2: get_fn("nc_argmax_stage2")?,
             embed_wide_init_batch: get_fn("nc_embed_wide_init_batch")?,
             clamped_relu2_f32_to_bf16: get_fn("nc_clamped_relu2_f32_to_bf16")?,
@@ -2206,6 +2208,102 @@ impl NemoChonkGpuEngine {
         dst: &mut [f32; crate::generated_spec::NC_ARGMAX_BLOCKS_1368_SSOT],
     ) -> Result<(), String> {
         self.argmax_vals.copy_to_host_f32(dst)
+    }
+
+    /// Issue `#1381`: Zero-allocation GPU masked argmax for rejected grammar steps (`+0 B` VRAM).
+    ///
+    /// Borrows the leading `32 KiB` of `dsa_qkv_buf` for the packed `AllowBitset` (`8,192 × u32`)
+    /// and the leading `2 KiB` of `dsa_out_bf16` for per-CTA `uint64_t` sortable max keys (`256 × u64`).
+    /// Reads `logits_f32` strictly read-only (`0`-bit mutation) using FTZ-immune integer rank keys
+    /// matching CPU ascending `val > best_val` scan (ties -> smallest ID, empty -> `eos_id`).
+    ///
+    /// Returns `Ok(None)` if Lean 4 SSOT eligibility (`nc_grammar_gpu_masked_eligible_1381_ir`) does
+    /// not hold (caller safely falls back to `read_logits()`). Otherwise returns
+    /// `Ok(Some((chosen_id, h2d_bytes, d2h_bytes, h2d_ns, gpu_ns, d2h_ns, cpu_ns)))`.
+    #[allow(clippy::type_complexity)]
+    pub fn grammar_masked_argmax_u64(
+        &self,
+        allow_words: &[u32],
+        eos_id: u32,
+    ) -> Result<Option<(u32, u64, u64, u64, u64, u64, u64)>, String> {
+        use crate::generated_low_ir::{
+            nc_grammar_decode_u64_key_1381_ir, nc_grammar_gpu_masked_eligible_1381_ir,
+        };
+        use crate::generated_spec::{
+            NC_ARGMAX_BLOCKS_1368_SSOT, NC_GRAMMAR_MASK_BYTES_1381_SSOT,
+            NC_GRAMMAR_PARTIAL_BYTES_1381_SSOT,
+        };
+        use std::time::Instant;
+
+        if !nc_grammar_gpu_masked_eligible_1381_ir(
+            NC_VOCAB as u64,
+            allow_words.len() as u64,
+            self.dsa_qkv_buf.byte_len as u64,
+            self.dsa_out_bf16.byte_len as u64,
+            self.dsa_qkv_buf.ptr % 8,
+            self.dsa_out_bf16.ptr % 8,
+        ) {
+            return Ok(None);
+        }
+
+        // Ensure prior forward pass using `dsa_qkv_buf` / `dsa_out_bf16` has fully retired before
+        // overwriting scratch with the 32 KiB allow-bitset (eliminates any WAW race).
+        let t0 = Instant::now();
+        self.ctx.sync_compute()?;
+        let mask_bytes: &[u8] = unsafe {
+            core::slice::from_raw_parts(
+                allow_words.as_ptr().cast::<u8>(),
+                NC_GRAMMAR_MASK_BYTES_1381_SSOT,
+            )
+        };
+        self.dsa_qkv_buf.copy_from_host_bytes_fenced(mask_bytes)?;
+        let t1 = Instant::now();
+
+        let mut p_logits = self.logits_f32.ptr;
+        let mut p_mask = self.dsa_qkv_buf.ptr;
+        let mut p_out = self.dsa_out_bf16.ptr;
+        let mut pv = NC_VOCAB as i32;
+        let mut args: [*mut c_void; 4] = [
+            (&mut p_logits as *mut CUdeviceptr).cast(),
+            (&mut p_mask as *mut CUdeviceptr).cast(),
+            (&mut p_out as *mut CUdeviceptr).cast(),
+            (&mut pv as *mut i32).cast(),
+        ];
+        unsafe {
+            self.launch(
+                self.fns.grammar_masked_argmax_stage1,
+                (NC_ARGMAX_BLOCKS_1368_SSOT as u32, 1, 1),
+                (256, 1, 1),
+                &mut args,
+                self.ctx.compute_stream,
+            )?;
+        }
+        self.ctx.sync_compute()?;
+        let t2 = Instant::now();
+
+        let mut block_keys = [0u64; NC_ARGMAX_BLOCKS_1368_SSOT];
+        let out_bytes: &mut [u8] = unsafe {
+            core::slice::from_raw_parts_mut(
+                block_keys.as_mut_ptr().cast::<u8>(),
+                NC_GRAMMAR_PARTIAL_BYTES_1381_SSOT,
+            )
+        };
+        self.dsa_out_bf16.copy_to_host_bytes(out_bytes)?;
+        let t3 = Instant::now();
+
+        let best_key = block_keys.into_iter().max().unwrap_or(0);
+        let chosen = nc_grammar_decode_u64_key_1381_ir(best_key, eos_id as u64) as u32;
+        let t4 = Instant::now();
+
+        Ok(Some((
+            chosen,
+            NC_GRAMMAR_MASK_BYTES_1381_SSOT as u64,
+            NC_GRAMMAR_PARTIAL_BYTES_1381_SSOT as u64,
+            (t1 - t0).as_nanos() as u64,
+            (t2 - t1).as_nanos() as u64,
+            (t3 - t2).as_nanos() as u64,
+            (t4 - t3).as_nanos() as u64,
+        )))
     }
 
     /// Snapshot the 32-layer GDP recurrent state (~24.6 MiB host RAM, `+0 B` VRAM) for
@@ -11175,5 +11273,198 @@ mod tests {
             snap_bytes as f64 / (1024.0 * 1024.0),
             ma / mb
         );
+    }
+
+    /// Issue `#1381`: Weight-free direct Blackwell GPU kernel verification for
+    /// `nc_grammar_masked_argmax_stage1` (FTZ-immune integer sortable key, `0`-bit logits
+    /// immutability, empty mask, signed zero, subnormals, `±Inf`, `NaN`, `< -1e30`, cross-block
+    /// ties, and 262,144-vocab random sweeps — runnable under `memcheck --padding 65536`,
+    /// `racecheck`, and `synccheck` in <10s).
+    #[test]
+    #[ignore = "Requires physical Blackwell GPU (#1381)"]
+    fn test_1381_grammar_masked_argmax_gpu_kernel_exact() {
+        use crate::generated_low_ir::nc_grammar_decode_u64_key_1381_ir;
+        use crate::generated_spec::{
+            NC_ARGMAX_BLOCKS_1368_SSOT, NC_GRAMMAR_MASK_BYTES_1381_SSOT,
+            NC_GRAMMAR_MASK_WORDS_1381_SSOT, NC_GRAMMAR_PARTIAL_BYTES_1381_SSOT,
+        };
+        use crate::grammar::AllowBitset;
+
+        let ctx = CudaContextHandle::init(0).expect("init cuda");
+        let fns = NcKernelFns::compile(&ctx).expect("compile nemochonk_sm120");
+        let logits_dev = DeviceBuf::alloc_zeroed(&ctx, NC_VOCAB * 4).expect("alloc logits");
+        let mask_dev =
+            DeviceBuf::alloc_zeroed(&ctx, NC_GRAMMAR_MASK_BYTES_1381_SSOT).expect("alloc mask");
+        let out_dev =
+            DeviceBuf::alloc_zeroed(&ctx, NC_GRAMMAR_PARTIAL_BYTES_1381_SSOT).expect("alloc out");
+        let eos_id = tekken::TOK_EOS;
+
+        let run_case = |label: &str, logits: &[f32], allow: &AllowBitset| {
+            assert_eq!(logits.len(), NC_VOCAB);
+            assert_eq!(allow.as_u32_slice().len(), NC_GRAMMAR_MASK_WORDS_1381_SSOT);
+            let logits_bytes: &[u8] =
+                unsafe { core::slice::from_raw_parts(logits.as_ptr().cast::<u8>(), NC_VOCAB * 4) };
+            let mask_bytes: &[u8] = unsafe {
+                core::slice::from_raw_parts(
+                    allow.as_u32_slice().as_ptr().cast::<u8>(),
+                    NC_GRAMMAR_MASK_BYTES_1381_SSOT,
+                )
+            };
+            // Poison output buffer with non-zero bytes to prove empty blocks overwrite with 0ULL!
+            let poison = vec![0xFFu8; NC_GRAMMAR_PARTIAL_BYTES_1381_SSOT];
+            logits_dev
+                .copy_from_host_bytes_fenced(logits_bytes)
+                .expect("h2d logits");
+            mask_dev
+                .copy_from_host_bytes_fenced(mask_bytes)
+                .expect("h2d mask");
+            out_dev
+                .copy_from_host_bytes_fenced(&poison)
+                .expect("h2d poison");
+
+            let mut p_l = logits_dev.ptr;
+            let mut p_m = mask_dev.ptr;
+            let mut p_o = out_dev.ptr;
+            let mut pv = NC_VOCAB as i32;
+            let mut args: [*mut c_void; 4] = [
+                (&mut p_l as *mut CUdeviceptr).cast(),
+                (&mut p_m as *mut CUdeviceptr).cast(),
+                (&mut p_o as *mut CUdeviceptr).cast(),
+                (&mut pv as *mut i32).cast(),
+            ];
+            unsafe {
+                check_cu(
+                    (ctx.api.cuLaunchKernel)(
+                        fns.grammar_masked_argmax_stage1,
+                        NC_ARGMAX_BLOCKS_1368_SSOT as u32,
+                        1,
+                        1,
+                        256,
+                        1,
+                        1,
+                        0,
+                        ctx.compute_stream,
+                        args.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ),
+                    "cuLaunchKernel(nc_grammar_masked_argmax_stage1)",
+                )
+                .expect("launch");
+            }
+            ctx.sync_compute().expect("sync");
+
+            let mut block_keys = [0u64; NC_ARGMAX_BLOCKS_1368_SSOT];
+            let out_bytes: &mut [u8] = unsafe {
+                core::slice::from_raw_parts_mut(
+                    block_keys.as_mut_ptr().cast::<u8>(),
+                    NC_GRAMMAR_PARTIAL_BYTES_1381_SSOT,
+                )
+            };
+            out_dev.copy_to_host_bytes(out_bytes).expect("d2h out");
+            let best_key = block_keys.into_iter().max().unwrap_or(0);
+            let gpu_id = nc_grammar_decode_u64_key_1381_ir(best_key, eos_id as u64) as u32;
+
+            // Verify 0-bit mutation of logits_dev
+            let mut logits_after = vec![0.0_f32; NC_VOCAB];
+            let after_bytes: &mut [u8] = unsafe {
+                core::slice::from_raw_parts_mut(
+                    logits_after.as_mut_ptr().cast::<u8>(),
+                    NC_VOCAB * 4,
+                )
+            };
+            logits_dev
+                .copy_to_host_bytes(after_bytes)
+                .expect("d2h logits verify");
+            assert!(
+                logits
+                    .iter()
+                    .zip(logits_after.iter())
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "{label}: logits_dev mutated!"
+            );
+
+            // Exact CPU ascending `val > best_val` reference
+            let mut cpu_id = eos_id;
+            let mut cpu_best = f32::NEG_INFINITY;
+            for (id, &val) in logits.iter().enumerate() {
+                if allow.is_allowed(id) && val > cpu_best {
+                    cpu_best = val;
+                    cpu_id = id as u32;
+                }
+            }
+            assert_eq!(gpu_id, cpu_id, "{label}: GPU={gpu_id} != CPU={cpu_id}");
+        };
+
+        // Case 1: Empty mask with poisoned out buffer -> must return TOK_EOS
+        let mut lg = vec![1.0_f32; NC_VOCAB];
+        let empty = AllowBitset::new_empty(NC_VOCAB);
+        run_case("empty_mask", &lg, &empty);
+
+        // Case 2: Only NaN and -Inf allowed -> must return TOK_EOS
+        lg.fill(f32::NAN);
+        lg[0] = f32::NEG_INFINITY;
+        lg[NC_VOCAB - 1] = f32::NEG_INFINITY;
+        let all = AllowBitset::new_all(NC_VOCAB);
+        run_case("all_nan_neginf", &lg, &all);
+
+        // Case 3: Subnormal vs -0.0 vs +0.0 under NVRTC --use_fast_math FTZ!
+        lg.fill(f32::NEG_INFINITY);
+        lg[1023] = -f32::from_bits(1); // -min_subnormal
+        lg[1024] = -0.0_f32;
+        lg[2048] = 0.0_f32;
+        lg[262143] = f32::from_bits(1); // +min_subnormal (MUST beat ±0.0 even under FTZ!)
+        let mut m_sub = AllowBitset::new_empty(NC_VOCAB);
+        for id in [1023, 1024, 2048, 262143] {
+            m_sub.allow(id);
+        }
+        run_case("ftz_subnormal_beats_zero", &lg, &m_sub);
+
+        // Case 4: -0.0 at id=1024 ties +0.0 at id=2048 -> smallest ID (1024) MUST win!
+        m_sub.disallow(262143);
+        run_case("neg_zero_pos_zero_tie_smallest_id", &lg, &m_sub);
+
+        // Case 5: Extreme negative < -1e30 (beats -Inf even though legacy nc_argmax_stage1 used -1e30)
+        lg.fill(f32::NEG_INFINITY);
+        lg[131072] = -3.4e38_f32;
+        lg[200000] = -2.0e38_f32;
+        let mut m_neg = AllowBitset::new_empty(NC_VOCAB);
+        m_neg.allow(131072);
+        m_neg.allow(200000);
+        run_case("below_minus_1e30", &lg, &m_neg);
+
+        // Case 6: +Inf beats finite, ties smallest ID
+        lg[512] = f32::INFINITY;
+        lg[99999] = f32::INFINITY;
+        m_neg.allow(512);
+        m_neg.allow(99999);
+        run_case("pos_inf_tie_smallest_id", &lg, &m_neg);
+
+        // Case 7: 16 deterministic pseudorandom 262,144-vocab sparse/dense sweeps
+        let mut state = 0x1381_DEAD_BEEF_CAFEu64;
+        let mut next_u64 = || -> u64 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for trial in 0..16 {
+            let mut allow = AllowBitset::new_empty(NC_VOCAB);
+            for (i, slot) in lg.iter_mut().enumerate() {
+                let r = next_u64();
+                *slot = match r & 0xF {
+                    0 => f32::NAN,
+                    1 => f32::NEG_INFINITY,
+                    2 => -0.0_f32,
+                    3 => 0.0_f32,
+                    4 => f32::from_bits(((r >> 8) as u32) & 0x007F_FFFF), // subnormal
+                    _ => ((r as i32) as f32) * 1.0e-7,
+                };
+                if (r >> 56) < (if trial % 2 == 0 { 8 } else { 128 }) {
+                    allow.allow(i);
+                }
+            }
+            run_case(&format!("random_sweep_{trial}"), &lg, &allow);
+        }
+        println!("[#1381] test_1381_grammar_masked_argmax_gpu_kernel_exact: ALL 22 GPU cases PASS (0-ULP, 0-bit logits mut)");
     }
 }
