@@ -1520,6 +1520,68 @@ extern "C" __global__ void nc_argmax_stage1(
     }
 }
 
+// Issue #1381: FTZ-immune integer sortable-key grammar-masked argmax stage 1.
+// Reads raw IEEE-754 FP32 bits strictly read-only (0-bit mutation to `logits_bits`),
+// packs valid allowed candidates into `(uint64_t(rank) << 32) | uint64_t(~id)` where:
+//   - `-0.0` normalizes to `+0.0` (`0x00000000`)
+//   - `NaN` (`(u & 0x7FFFFFFF) > 0x7F800000`) and `-Inf` (`0xFF800000`) map to key `0`
+//   - finite negative maps to `rank = ~u` (`0x00800000..=0x7FFFFFFE`)
+//   - non-negative (incl. `+0.0`, subnormals, `+Inf`) maps to `rank = u | 0x80000000`
+// Guarantees bit-exact 0-ULP equivalence with CPU ascending `val > best_val` scan (ties -> smallest ID),
+// even under NVRTC `--use_fast_math` FTZ. Always writes `block_keys[blockIdx.x]` (0 if empty).
+extern "C" __global__ void nc_grammar_masked_argmax_stage1(
+    const uint32_t* __restrict__ logits_bits, // [V] raw f32 bits (read-only)
+    const uint32_t* __restrict__ allow_words, // [V/32] packed AllowBitset u32 words
+    uint64_t* __restrict__ block_keys,        // [256] per-CTA max sortable key (0 = none)
+    int V
+) {
+    const int tid = threadIdx.x;
+    const int base = blockIdx.x * 1024;
+    uint64_t best = 0ULL;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int idx = base + j * 256 + tid;
+        if (idx < V) {
+            const uint32_t w = allow_words[static_cast<uint32_t>(idx) >> 5];
+            if ((w & (1u << (static_cast<uint32_t>(idx) & 31u))) != 0u) {
+                uint32_t u = logits_bits[idx];
+                if (u == 0x80000000u) u = 0u;
+                const uint32_t mag = u & 0x7FFFFFFFu;
+                if (mag <= 0x7F800000u && u != 0xFF800000u) {
+                    const uint32_t rank = (u & 0x80000000u) ? (~u) : (u | 0x80000000u);
+                    const uint64_t key =
+                        (static_cast<uint64_t>(rank) << 32) |
+                        static_cast<uint64_t>(~static_cast<uint32_t>(idx));
+                    if (key > best) best = key;
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const uint64_t ok = __shfl_xor_sync(0xFFFFFFFFu, best, off);
+        if (ok > best) best = ok;
+    }
+    __shared__ uint64_t sk[8];
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    if (lane == 0) {
+        sk[warp] = best;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        uint64_t wk = (lane < 8) ? sk[lane] : 0ULL;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            const uint64_t ok = __shfl_xor_sync(0xFFFFFFFFu, wk, off);
+            if (ok > wk) wk = ok;
+        }
+        if (lane == 0) {
+            block_keys[blockIdx.x] = wk;
+        }
+    }
+}
+
 extern "C" __global__ void nc_argmax_stage2(
     const float* __restrict__ block_vals,
     const uint32_t* __restrict__ block_ids,

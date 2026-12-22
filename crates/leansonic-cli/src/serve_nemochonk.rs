@@ -39,6 +39,12 @@ fn nc_grammar_argmax_fast_enabled() -> bool {
         .unwrap_or(true)
 }
 
+fn nc_grammar_gpu_masked_enabled() -> bool {
+    std::env::var("LEANSONIC_NC_GRAMMAR_GPU_MASKED")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true)
+}
+
 #[inline]
 fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
@@ -86,29 +92,38 @@ fn masked_argmax_with_allow(logits: &[f32], allow: &AllowBitset) -> u32 {
     best_id
 }
 
-/// Issue `#1368`: Per-request telemetry for GPU argmax grammar short-circuit (`1 MiB -> 1 KiB`).
+/// Issue `#1368` / `#1381`: Per-request telemetry for GPU argmax grammar short-circuit
+/// (`1 MiB -> 1 KiB`) and rejected-step GPU masked argmax (`1 MiB -> 32 KiB H2D + 2 KiB D2H`).
 #[derive(Debug, Default, Clone, Copy)]
 struct NcGrammarSelectStats {
     steps_n: usize,
     allowed_hits_h: usize,
     short_circuits_s: usize,
+    gpu_masked_m: usize,
+    h2d_bytes: u64,
     d2h_bytes: u64,
+    h2d_ns: u64,
+    gpu_ns: u64,
+    d2h_ns: u64,
+    cpu_ns: u64,
 }
 
-/// Issue `#1368`: Unified grammar-constrained greedy token selector shared across prefill end,
-/// post-`TOK_THINK_END` reasoning-budget close, and regular visible decode steps.
+/// Issue `#1368` / `#1381`: Unified grammar-constrained greedy token selector shared across
+/// prefill end, post-`TOK_THINK_END` reasoning-budget close, and regular visible decode steps.
 ///
-/// Fetches `cg.allow_bitset()` ONCE. When `fast_enabled` and `gpu_cand` (`Some(id)` actually
-/// returned by the immediately preceding forward pass — never a synthesized `TOK_EOS`) is within
-/// `NC_VOCAB` and allowed by the bitset, copies ONLY the existing `256`-float `argmax_vals` block
-/// maxima (`1,024 B`, zero heap alloc, `+0 B` VRAM) and verifies the Lean 4 `LowRustIR` FTZ-safe
-/// finite-normal exponent guard (`1 <= exp <= 254`). On any rejection (disallowed, `±0`, subnormal,
-/// `±Inf`, `NaN`, OOB, or `None`), falls back cleanly to `gpu.read_logits()` reusing the same bitset.
+/// 1. Fetches `cg.allow_bitset()` ONCE.
+/// 2. (`#1368`) When `fast_enabled` and `gpu_cand` is allowed and finite-normal (`1 <= exp <= 254`),
+///    reads only `argmax_vals` (`1 KiB`) and short-circuits.
+/// 3. (`#1381`) On rejection, when `gpu_masked_enabled`, borrows `dsa_qkv_buf` (`32 KiB`) and
+///    `dsa_out_bf16` (`2 KiB`) (`+0 B` VRAM, `0`-bit logits mutation) to compute FTZ-immune
+///    integer-sortable-key partial maxima on GPU (`256 × u64`) and reduces on CPU.
+/// 4. Falls back cleanly to `gpu.read_logits()` if disabled or ineligible.
 fn select_token_with_grammar(
     gpu: &NemoChonkGpuEngine,
     cg: &mut CompiledGrammar,
     gpu_cand: Option<u32>,
     fast_enabled: bool,
+    gpu_masked_enabled: bool,
     stats: &mut NcGrammarSelectStats,
 ) -> Result<u32, String> {
     stats.steps_n += 1;
@@ -119,21 +134,45 @@ fn select_token_with_grammar(
             let vocab_u64 = NC_VOCAB_SSOT as u64;
             if cand_u64 < vocab_u64 && allow.is_allowed(cand as usize) {
                 stats.allowed_hits_h += 1;
+                let td0 = Instant::now();
                 let mut block_vals = [0.0_f32; NC_ARGMAX_BLOCKS_1368_SSOT];
                 gpu.read_argmax_block_vals(&mut block_vals)?;
+                stats.d2h_ns += td0.elapsed().as_nanos() as u64;
                 stats.d2h_bytes += (NC_ARGMAX_BLOCKS_1368_SSOT * 4) as u64;
+                let tc0 = Instant::now();
                 let blk = nc_grammar_argmax_block_idx_1368_ir(cand_u64) as usize;
                 let val_bits = block_vals[blk].to_bits() as u64;
-                if nc_grammar_fast_argmax_ok_1368_ir(cand_u64, vocab_u64, true, val_bits) {
+                let ok = nc_grammar_fast_argmax_ok_1368_ir(cand_u64, vocab_u64, true, val_bits);
+                stats.cpu_ns += tc0.elapsed().as_nanos() as u64;
+                if ok {
                     stats.short_circuits_s += 1;
                     return Ok(cand);
                 }
             }
         }
     }
+    if gpu_masked_enabled {
+        if let Some((tok, h2d_b, d2h_b, h2d_ns, gpu_ns, d2h_ns, cpu_ns)) =
+            gpu.grammar_masked_argmax_u64(allow.as_u32_slice(), TOK_EOS)?
+        {
+            stats.gpu_masked_m += 1;
+            stats.h2d_bytes += h2d_b;
+            stats.d2h_bytes += d2h_b;
+            stats.h2d_ns += h2d_ns;
+            stats.gpu_ns += gpu_ns;
+            stats.d2h_ns += d2h_ns;
+            stats.cpu_ns += cpu_ns;
+            return Ok(tok);
+        }
+    }
+    let td0 = Instant::now();
     let logits = gpu.read_logits()?;
+    stats.d2h_ns += td0.elapsed().as_nanos() as u64;
     stats.d2h_bytes += (logits.len() * 4) as u64;
-    Ok(masked_argmax_with_allow(&logits, allow))
+    let tc0 = Instant::now();
+    let tok = masked_argmax_with_allow(&logits, allow);
+    stats.cpu_ns += tc0.elapsed().as_nanos() as u64;
+    Ok(tok)
 }
 
 struct NcPrefixCache {
@@ -491,6 +530,7 @@ impl ServingBackend for NemoChonkServingBackend {
 
         let hit_stop = if use_step_loop {
             let grammar_fast = nc_grammar_argmax_fast_enabled();
+            let grammar_gpu_masked = nc_grammar_gpu_masked_enabled();
             let mut grammar_stats = NcGrammarSelectStats::default();
             let mut budget_guard = ReasoningBudgetGuard::new(req.reasoning_budget_tokens);
             let mut cur = if let Some(ref mut cg) = grammar {
@@ -499,6 +539,7 @@ impl ServingBackend for NemoChonkServingBackend {
                     cg,
                     Some(first_tok),
                     grammar_fast,
+                    grammar_gpu_masked,
                     &mut grammar_stats,
                 )?
             } else {
@@ -539,6 +580,7 @@ impl ServingBackend for NemoChonkServingBackend {
                                 cg,
                                 after_think_cand,
                                 grammar_fast,
+                                grammar_gpu_masked,
                                 &mut grammar_stats,
                             )?
                         } else {
@@ -564,6 +606,7 @@ impl ServingBackend for NemoChonkServingBackend {
                             cg,
                             next_cand,
                             grammar_fast,
+                            grammar_gpu_masked,
                             &mut grammar_stats,
                         )?
                     } else {
@@ -1247,14 +1290,21 @@ mod tests {
                 let mut out_ids = Vec::with_capacity(max_new);
                 let t0 = Instant::now();
                 let mut cur = if let Some(ref mut cg) = grammar {
-                    let chosen =
-                        select_token_with_grammar(gpu, cg, Some(first_tok), fast, &mut stats)
-                            .expect("sel0");
+                    let chosen = select_token_with_grammar(
+                        gpu,
+                        cg,
+                        Some(first_tok),
+                        fast,
+                        false,
+                        &mut stats,
+                    )
+                    .expect("sel0");
                     if let Some(ref mut cg_ref) = grammar_ref {
                         let ref_chosen = select_token_with_grammar(
                             gpu,
                             cg_ref,
                             Some(first_tok),
+                            false,
                             false,
                             &mut ref_stats,
                         )
@@ -1289,14 +1339,16 @@ mod tests {
                     let next_cand = gpu.forward_token(cur, true).expect("fwd");
                     cur = if let Some(ref mut cg) = grammar {
                         if !in_think {
-                            let chosen =
-                                select_token_with_grammar(gpu, cg, next_cand, fast, &mut stats)
-                                    .expect("sel");
+                            let chosen = select_token_with_grammar(
+                                gpu, cg, next_cand, fast, false, &mut stats,
+                            )
+                            .expect("sel");
                             if let Some(ref mut cg_ref) = grammar_ref {
                                 let ref_chosen = select_token_with_grammar(
                                     gpu,
                                     cg_ref,
                                     next_cand,
+                                    false,
                                     false,
                                     &mut ref_stats,
                                 )
@@ -1381,6 +1433,521 @@ mod tests {
                 stats_b0.short_circuits_s,
                 stats_a0.d2h_bytes,
                 stats_b0.d2h_bytes,
+            );
+        }
+    }
+
+    /// Issue `#1381`: Exhaustive CPU equivalence check of integer sortable-key GPU masked argmax
+    /// across `15^4 × 16 = 810,000` edge-case combinations (signed zero, subnormals, `±Inf`, `NaN`,
+    /// `< -1e30`, finite normals) plus 262,144-vocab 256-block split boundary/tie/empty checks
+    /// and Lean 4 `LowRustIR` eligibility/decode guards.
+    #[test]
+    fn red_green_1381_grammar_u64_key_exhaustive_and_boundaries() {
+        use leansonic_core::generated_low_ir::{
+            nc_grammar_decode_u64_key_1381_ir, nc_grammar_gpu_masked_eligible_1381_ir,
+        };
+        use leansonic_core::generated_spec::{
+            NC_ARGMAX_BLOCKS_1368_SSOT, NC_GRAMMAR_MASK_BYTES_1381_SSOT,
+            NC_GRAMMAR_MASK_WORDS_1381_SSOT, NC_GRAMMAR_PARTIAL_BYTES_1381_SSOT, NC_VOCAB_SSOT,
+        };
+        use leansonic_core::grammar::AllowBitset;
+        use leansonic_core::nemochonk_gpu::tekken::TOK_EOS;
+
+        // Exact Rust mirror of CUDA `nc_grammar_masked_argmax_stage1` integer key mapping
+        let pack_u64_key = |allowed: bool, val: f32, id: u32| -> u64 {
+            if !allowed {
+                return 0;
+            }
+            let mut u = val.to_bits();
+            if u == 0x8000_0000 {
+                u = 0;
+            }
+            let mag = u & 0x7FFF_FFFF;
+            if mag <= 0x7F80_0000 && u != 0xFF80_0000 {
+                let rank = if (u & 0x8000_0000) != 0 {
+                    !u
+                } else {
+                    u | 0x8000_0000
+                };
+                ((rank as u64) << 32) | ((!id) as u64)
+            } else {
+                0
+            }
+        };
+
+        // 1. Lean 4 LowRustIR eligibility boundaries
+        assert!(nc_grammar_gpu_masked_eligible_1381_ir(
+            NC_VOCAB_SSOT as u64,
+            NC_GRAMMAR_MASK_WORDS_1381_SSOT as u64,
+            NC_GRAMMAR_MASK_BYTES_1381_SSOT as u64,
+            NC_GRAMMAR_PARTIAL_BYTES_1381_SSOT as u64,
+            0,
+            0,
+        ));
+        assert!(!nc_grammar_gpu_masked_eligible_1381_ir(
+            NC_VOCAB_SSOT as u64,
+            NC_GRAMMAR_MASK_WORDS_1381_SSOT as u64 - 1,
+            NC_GRAMMAR_MASK_BYTES_1381_SSOT as u64,
+            NC_GRAMMAR_PARTIAL_BYTES_1381_SSOT as u64,
+            0,
+            0,
+        ));
+        assert!(!nc_grammar_gpu_masked_eligible_1381_ir(
+            NC_VOCAB_SSOT as u64,
+            NC_GRAMMAR_MASK_WORDS_1381_SSOT as u64,
+            NC_GRAMMAR_MASK_BYTES_1381_SSOT as u64 - 1,
+            NC_GRAMMAR_PARTIAL_BYTES_1381_SSOT as u64,
+            0,
+            0,
+        ));
+        assert!(!nc_grammar_gpu_masked_eligible_1381_ir(
+            NC_VOCAB_SSOT as u64,
+            NC_GRAMMAR_MASK_WORDS_1381_SSOT as u64,
+            NC_GRAMMAR_MASK_BYTES_1381_SSOT as u64,
+            NC_GRAMMAR_PARTIAL_BYTES_1381_SSOT as u64,
+            4,
+            0,
+        ));
+
+        // 2. Exhaustive 15^4 × 16 = 810,000 edge-value combinations
+        let vals: [f32; 15] = [
+            f32::NAN,
+            f32::from_bits(0x7FC0_0001), // quiet NaN payload
+            f32::NEG_INFINITY,
+            -3.4e38_f32,
+            -1.0e30_f32,
+            -1.0_f32,
+            -f32::MIN_POSITIVE,
+            -f32::from_bits(1), // -min_subnormal
+            -0.0_f32,
+            0.0_f32,
+            f32::from_bits(1),           // +min_subnormal
+            f32::from_bits(0x007F_FFFF), // +max_subnormal
+            f32::MIN_POSITIVE,
+            1.0_f32,
+            f32::INFINITY,
+        ];
+        let mut checked = 0usize;
+        for &v0 in &vals {
+            for &v1 in &vals {
+                for &v2 in &vals {
+                    for &v3 in &vals {
+                        let arr = [v0, v1, v2, v3];
+                        for mask in 0u8..16 {
+                            // CPU ascending `val > best_val` reference
+                            let mut cpu_id = TOK_EOS;
+                            let mut cpu_best = f32::NEG_INFINITY;
+                            let mut gpu_best_key = 0u64;
+                            for (i, &v) in arr.iter().enumerate() {
+                                let allowed = ((mask >> i) & 1) != 0;
+                                if allowed && v > cpu_best {
+                                    cpu_best = v;
+                                    cpu_id = i as u32;
+                                }
+                                let k = pack_u64_key(allowed, v, i as u32);
+                                if k > gpu_best_key {
+                                    gpu_best_key = k;
+                                }
+                            }
+                            let gpu_id =
+                                nc_grammar_decode_u64_key_1381_ir(gpu_best_key, TOK_EOS as u64)
+                                    as u32;
+                            assert_eq!(gpu_id, cpu_id, "mismatch on arr={arr:?} mask={mask:04b}");
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 810_000);
+
+        // 3. Full 262,144-vocab 256-block split equivalence (ties, boundaries, empty mask)
+        let mut logits = vec![f32::NEG_INFINITY; NC_VOCAB_SSOT];
+        let mut allow = AllowBitset::new_empty(NC_VOCAB_SSOT);
+        // Empty mask -> TOK_EOS
+        let empty_key = (0..NC_ARGMAX_BLOCKS_1368_SSOT)
+            .map(|b| {
+                (0..1024)
+                    .map(|j| {
+                        let id = b * 1024 + j;
+                        pack_u64_key(allow.is_allowed(id), logits[id], id as u32)
+                    })
+                    .max()
+                    .unwrap_or(0)
+            })
+            .max()
+            .unwrap_or(0);
+        assert_eq!(
+            nc_grammar_decode_u64_key_1381_ir(empty_key, TOK_EOS as u64) as u32,
+            TOK_EOS
+        );
+
+        // Cross-block tie between -0.0 at block 10 (id=10240) and +0.0 at block 255 (id=262143)
+        logits[10240] = -0.0_f32;
+        logits[262143] = 0.0_f32;
+        allow.allow(10240);
+        allow.allow(262143);
+        let cpu_tie = super::masked_argmax_with_allow(&logits, &allow);
+        let gpu_tie_key = (0..NC_ARGMAX_BLOCKS_1368_SSOT)
+            .map(|b| {
+                (0..1024)
+                    .map(|j| {
+                        let id = b * 1024 + j;
+                        pack_u64_key(allow.is_allowed(id), logits[id], id as u32)
+                    })
+                    .max()
+                    .unwrap_or(0)
+            })
+            .max()
+            .unwrap_or(0);
+        let gpu_tie = nc_grammar_decode_u64_key_1381_ir(gpu_tie_key, TOK_EOS as u64) as u32;
+        assert_eq!(gpu_tie, 10240);
+        assert_eq!(gpu_tie, cpu_tie);
+
+        // Subnormal beating -0.0 at last valid vocab index 262143
+        logits[262143] = f32::from_bits(1);
+        let cpu_sub = super::masked_argmax_with_allow(&logits, &allow);
+        let gpu_sub_key = (0..NC_ARGMAX_BLOCKS_1368_SSOT)
+            .map(|b| {
+                (0..1024)
+                    .map(|j| {
+                        let id = b * 1024 + j;
+                        pack_u64_key(allow.is_allowed(id), logits[id], id as u32)
+                    })
+                    .max()
+                    .unwrap_or(0)
+            })
+            .max()
+            .unwrap_or(0);
+        let gpu_sub = nc_grammar_decode_u64_key_1381_ir(gpu_sub_key, TOK_EOS as u64) as u32;
+        assert_eq!(gpu_sub, 262143);
+        assert_eq!(gpu_sub, cpu_sub);
+    }
+
+    /// Issue `#1381`: Dual-GPU Blackwell physical ABBA (`N=6`) + 0-bit logits immutability +
+    /// A/A, B/B, A/B exact parity + directional bytes & stage timing benchmark.
+    ///
+    /// Arm A = current `#1368` ON (`fast=true, gpu_masked=false`)
+    /// Arm B = `#1368` ON + `#1381` rejected-step GPU masked argmax (`fast=true, gpu_masked=true`)
+    /// Ref   = CPU full-vocab scan (`fast=false, gpu_masked=false`)
+    #[test]
+    #[ignore = "Requires physical Blackwell GPU + NemoChonk weights via NC_TEST_MODEL_DIR (#1381)"]
+    fn bench_1381_grammar_gpu_masked_abba() {
+        use super::{select_token_with_grammar, NcGrammarSelectStats};
+        use leansonic_core::grammar::{
+            AllowBitset, CompiledGrammar, JsonSchema, ResponseFormat, SharedGrammarVocab,
+        };
+        use leansonic_core::nemochonk_gpu::tekken::{
+            TekkenTokenizer, TEKKEN_STOP_TOKENS, TOK_EOS, TOK_THINK, TOK_THINK_END,
+        };
+        use leansonic_core::nemochonk_gpu::NemoChonkGpuEngine;
+        use std::path::Path;
+        use std::time::Instant;
+
+        let dir = std::env::var("NC_TEST_MODEL_DIR")
+            .unwrap_or_else(|_| "/models/canonical/nemochonk-nano-95b-a7b-preview".to_string());
+        let max_ctx: usize = std::env::var("NC_1381_CTX")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(8192);
+        let max_new: usize = std::env::var("NC_1381_MAX_NEW")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(256);
+        let n_pairs: usize = std::env::var("NC_1381_PAIRS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+
+        let tok = TekkenTokenizer::load_from_dir(Path::new(&dir)).expect("load tekken");
+        let vocab_bytes: Vec<Vec<u8>> = (0..tok.vocab_size())
+            .map(|i| tok.decode_token_bytes(i as u32).to_vec())
+            .collect();
+        let gvocab = SharedGrammarVocab::from_vocab_bytes(vocab_bytes);
+        let mut gpu =
+            NemoChonkGpuEngine::load_from_dir(Path::new(&dir), max_ctx).expect("load nemochonk");
+        eprintln!(
+            "[#1381] GPU={} max_ctx={} max_new={} pairs={}",
+            gpu.device_name(),
+            max_ctx,
+            max_new,
+            n_pairs
+        );
+
+        let strict_schema = r#"{"type":"object","properties":{"status":{"type":"string","enum":["ok","warn","err"]},"count":{"type":"integer"},"score":{"type":"number"},"tag":{"type":"string","enum":["alpha","beta","gamma"]}},"required":["status","count","score","tag"],"additionalProperties":false}"#;
+        let long_enum_schema = r#"{"type":"object","properties":{"items":{"type":"array","items":{"type":"string","enum":["red_cobalt","blue_indigo","green_emerald","amber_ochre","violet_plum","silver_slate","copper_bronze","ivory_pearl"]}},"verdict":{"type":"string","enum":["accept","reject","defer"]}},"required":["items","verdict"],"additionalProperties":false}"#;
+        let parsed_strict = JsonSchema::from_json_str(strict_schema).expect("parse strict");
+        let parsed_long_enum =
+            JsonSchema::from_json_str(long_enum_schema).expect("parse long enum");
+
+        let workloads: [(&str, &str, Option<ResponseFormat>); 5] = [
+            (
+                "free_json_en_ja",
+                "Write a detailed JSON object with keys 'summary_en' and 'summary_ja' explaining GPU memory hierarchy and Tensor Core pipelines in 3 full paragraphs each. Output only JSON.",
+                Some(ResponseFormat::JsonObject),
+            ),
+            (
+                "strict_schema",
+                "Emit a compact JSON status report for a healthy GPU benchmark run with status ok, count 42, score 99.5, tag alpha.",
+                Some(ResponseFormat::JsonSchema {
+                    name: "report".to_string(),
+                    schema: parsed_strict.clone(),
+                }),
+            ),
+            (
+                "high_reject_schema",
+                "Tell me a long story about the ocean in plain English prose with no JSON.",
+                Some(ResponseFormat::JsonSchema {
+                    name: "strict_enum".to_string(),
+                    schema: parsed_strict,
+                }),
+            ),
+            (
+                "long_enum_array",
+                "Write a poem about autumn wind in Japanese haiku form without any JSON or brackets.",
+                Some(ResponseFormat::JsonSchema {
+                    name: "palette_list".to_string(),
+                    schema: parsed_long_enum,
+                }),
+            ),
+            (
+                "no_grammar_ctrl",
+                "Explain CUDA shared memory bank conflicts concisely in 5 bullet points.",
+                None,
+            ),
+        ];
+
+        // Empty-set GPU test: verify all-zero AllowBitset returns TOK_EOS and 0-bit logits mutation
+        {
+            let probe_ids = tok.encode_chat_prompt("Hello", "off");
+            let _ = gpu.prefill_tokens(&probe_ids).expect("empty probe prefill");
+            let logits_before = gpu.read_logits().expect("logits before");
+            let empty_allow = AllowBitset::new_empty(tok.vocab_size());
+            let (empty_id, h2d_b, d2h_b, ..) = gpu
+                .grammar_masked_argmax_u64(empty_allow.as_u32_slice(), TOK_EOS)
+                .expect("empty gpu masked")
+                .expect("eligible");
+            let logits_after = gpu.read_logits().expect("logits after");
+            assert_eq!(empty_id, TOK_EOS, "empty mask must return TOK_EOS");
+            assert_eq!(h2d_b, 32768);
+            assert_eq!(d2h_b, 2048);
+            assert!(
+                logits_before
+                    .iter()
+                    .zip(logits_after.iter())
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "GPU masked argmax must leave logits_f32 0-bit unchanged"
+            );
+            eprintln!("[#1381] empty_mask_gpu=PASS (id={empty_id}, logits_mut=0 bits)");
+        }
+
+        for (wname, user_prompt, rf_opt) in &workloads {
+            let prompt_ids = tok.encode_chat_prompt(user_prompt, "off");
+            let run_once = |gpu: &mut NemoChonkGpuEngine,
+                            gpu_masked: bool,
+                            verify_every_step: bool|
+             -> (Vec<u32>, f64, f64, f64, NcGrammarSelectStats) {
+                let t_start = Instant::now();
+                let first_tok = gpu.prefill_tokens(&prompt_ids).expect("prefill trial");
+                let mut grammar = rf_opt.as_ref().map(|rf| {
+                    CompiledGrammar::from_response_format_shared(rf, &gvocab, vec![TOK_EOS], 256)
+                        .expect("compile grammar")
+                });
+                let mut grammar_ref = if verify_every_step {
+                    rf_opt.as_ref().map(|rf| {
+                        CompiledGrammar::from_response_format_shared(
+                            rf,
+                            &gvocab,
+                            vec![TOK_EOS],
+                            256,
+                        )
+                        .expect("compile grammar ref")
+                    })
+                } else {
+                    None
+                };
+
+                let mut stats = NcGrammarSelectStats::default();
+                let mut ref_stats = NcGrammarSelectStats::default();
+                let mut in_think = false;
+                let mut out_ids = Vec::with_capacity(max_new);
+                let mut itl_ms: Vec<f64> = Vec::with_capacity(max_new);
+
+                let mut check_sel = |gpu: &NemoChonkGpuEngine,
+                                     cg: &mut CompiledGrammar,
+                                     cg_ref: &mut Option<CompiledGrammar>,
+                                     cand: Option<u32>,
+                                     step: usize,
+                                     stats: &mut NcGrammarSelectStats|
+                 -> u32 {
+                    let logits_before = if verify_every_step {
+                        Some(gpu.read_logits().expect("logits before"))
+                    } else {
+                        None
+                    };
+                    let chosen = select_token_with_grammar(gpu, cg, cand, true, gpu_masked, stats)
+                        .expect("sel");
+                    if let Some(ref mut ref_g) = cg_ref {
+                        let logits_after = gpu.read_logits().expect("logits after");
+                        let before = logits_before.as_ref().unwrap();
+                        assert!(
+                            before
+                                .iter()
+                                .zip(logits_after.iter())
+                                .all(|(a, b)| a.to_bits() == b.to_bits()),
+                            "{wname} step {step}: logits mutated!"
+                        );
+                        let ref_chosen = select_token_with_grammar(
+                            gpu,
+                            ref_g,
+                            cand,
+                            false,
+                            false,
+                            &mut ref_stats,
+                        )
+                        .expect("ref");
+                        assert_eq!(
+                            chosen, ref_chosen,
+                            "{wname} step {step}: gpu_masked={gpu_masked} != cpu ref"
+                        );
+                    }
+                    chosen
+                };
+
+                let mut cur = if let Some(ref mut cg) = grammar {
+                    check_sel(gpu, cg, &mut grammar_ref, Some(first_tok), 0, &mut stats)
+                } else {
+                    first_tok
+                };
+                let ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+                let t_dec = Instant::now();
+                let mut t_prev = t_dec;
+
+                while out_ids.len() < max_new {
+                    if TEKKEN_STOP_TOKENS.contains(&cur) {
+                        break;
+                    }
+                    if cur == TOK_THINK {
+                        in_think = true;
+                    } else if cur == TOK_THINK_END {
+                        in_think = false;
+                    } else if !in_think {
+                        if let Some(ref mut cg) = grammar {
+                            let _ = cg.advance_token(cur);
+                        }
+                        if let Some(ref mut cg_ref) = grammar_ref {
+                            let _ = cg_ref.advance_token(cur);
+                        }
+                    }
+                    out_ids.push(cur);
+                    if out_ids.len() >= max_new {
+                        break;
+                    }
+                    let next_cand = gpu.forward_token(cur, true).expect("fwd");
+                    cur = if let Some(ref mut cg) = grammar {
+                        if !in_think {
+                            check_sel(
+                                gpu,
+                                cg,
+                                &mut grammar_ref,
+                                next_cand,
+                                out_ids.len(),
+                                &mut stats,
+                            )
+                        } else {
+                            next_cand.unwrap_or(TOK_EOS)
+                        }
+                    } else {
+                        next_cand.unwrap_or(TOK_EOS)
+                    };
+                    let now = Instant::now();
+                    itl_ms.push((now - t_prev).as_secs_f64() * 1000.0);
+                    t_prev = now;
+                }
+                let elapsed_s = t_dec.elapsed().as_secs_f64();
+                let tps = out_ids.len() as f64 / elapsed_s.max(1e-9);
+                itl_ms.sort_by(|x, y| x.total_cmp(y));
+                let p95_itl = if itl_ms.is_empty() {
+                    0.0
+                } else {
+                    let idx = ((itl_ms.len() as f64 * 0.95).ceil() as usize)
+                        .saturating_sub(1)
+                        .min(itl_ms.len() - 1);
+                    itl_ms[idx]
+                };
+                (out_ids, tps, ttft_ms, p95_itl, stats)
+            };
+
+            // Warmup + separate A/A, B/B, A/B + step-by-step logits immutability & Ref parity
+            let _ = run_once(&mut gpu, false, false);
+            let (ia1, _, _, _, stats_a0) = run_once(&mut gpu, false, false);
+            let (ia2, _, _, _, _) = run_once(&mut gpu, false, false);
+            let (ib1, _, _, _, stats_b0) = run_once(&mut gpu, true, true);
+            let (ib2, _, _, _, _) = run_once(&mut gpu, true, false);
+            let aa_exact = ia1 == ia2;
+            let bb_exact = ib1 == ib2;
+            let ab_exact = ia1 == ib1;
+
+            let mut a_tps = Vec::with_capacity(n_pairs);
+            let mut b_tps = Vec::with_capacity(n_pairs);
+            let mut a_ttft = Vec::with_capacity(n_pairs);
+            let mut b_ttft = Vec::with_capacity(n_pairs);
+            let mut a_p95 = Vec::with_capacity(n_pairs);
+            let mut b_p95 = Vec::with_capacity(n_pairs);
+            let mut wins = 0usize;
+            for p in 0..n_pairs {
+                let ((ta, tta, p95a), (tb, ttb, p95b)) = if p % 2 == 0 {
+                    let (_, ta, tta, p95a, _) = run_once(&mut gpu, false, false);
+                    let (_, tb, ttb, p95b, _) = run_once(&mut gpu, true, false);
+                    ((ta, tta, p95a), (tb, ttb, p95b))
+                } else {
+                    let (_, tb, ttb, p95b, _) = run_once(&mut gpu, true, false);
+                    let (_, ta, tta, p95a, _) = run_once(&mut gpu, false, false);
+                    ((ta, tta, p95a), (tb, ttb, p95b))
+                };
+                if tb > ta {
+                    wins += 1;
+                }
+                a_tps.push(ta);
+                b_tps.push(tb);
+                a_ttft.push(tta);
+                b_ttft.push(ttb);
+                a_p95.push(p95a);
+                b_p95.push(p95b);
+            }
+            let med = |v: &mut [f64]| -> f64 {
+                v.sort_by(|x, y| x.total_cmp(y));
+                0.5 * (v[(v.len() - 1) / 2] + v[v.len() / 2])
+            };
+            let med_a = med(&mut a_tps);
+            let med_b = med(&mut b_tps);
+            let gain_pct = (med_b - med_a) / med_a * 100.0;
+            let ttft_a = med(&mut a_ttft);
+            let ttft_b = med(&mut b_ttft);
+            let p95_a = med(&mut a_p95);
+            let p95_b = med(&mut b_p95);
+            let a_tot_bytes = stats_a0.h2d_bytes + stats_a0.d2h_bytes;
+            let b_tot_bytes = stats_b0.h2d_bytes + stats_b0.d2h_bytes;
+            let bytes_red_pct = if a_tot_bytes > 0 {
+                (1.0 - (b_tot_bytes as f64 / a_tot_bytes as f64)) * 100.0
+            } else {
+                0.0
+            };
+            eprintln!(
+                "[#1381] {wname}: toks={} A={med_a:.2} B={med_b:.2} ({gain_pct:+.2}%, {wins}/{n_pairs} wins) | TTFT {ttft_a:.2}->{ttft_b:.2}ms p95ITL {p95_a:.3}->{p95_b:.3}ms | N={} H={} S={} M={} | bytes A(H2D={},D2H={}) -> B(H2D={},D2H={}) ({bytes_red_pct:.1}% red) | B_us(h2d={:.0},gpu={:.0},d2h={:.0},cpu={:.0}) | step_0ulp=EXACT logits_mut=0 AA={aa_exact} BB={bb_exact} AB={ab_exact}",
+                ib1.len(),
+                stats_b0.steps_n,
+                stats_b0.allowed_hits_h,
+                stats_b0.short_circuits_s,
+                stats_b0.gpu_masked_m,
+                stats_a0.h2d_bytes,
+                stats_a0.d2h_bytes,
+                stats_b0.h2d_bytes,
+                stats_b0.d2h_bytes,
+                stats_b0.h2d_ns as f64 / 1000.0,
+                stats_b0.gpu_ns as f64 / 1000.0,
+                stats_b0.d2h_ns as f64 / 1000.0,
+                stats_b0.cpu_ns as f64 / 1000.0,
             );
         }
     }

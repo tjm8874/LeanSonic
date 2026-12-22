@@ -257,6 +257,49 @@ def irNcGrammarFastArgmaxOk1368Fn : FnDecl :=
       , ("val_f32_bits", .u64) ]
     body := .retBool irNcGrammarFastArgmaxOk1368Expr }
 
+-- ============================================================================
+-- 2d. `#1381` NemoChonk Rejected Grammar GPU Masked Argmax (32 KiB H2D + 2 KiB D2H)
+-- ============================================================================
+
+def ncGrammarMaskWords1381 : Nat := 8192        -- 262144 / 32
+def ncGrammarMaskBytes1381 : Nat := 32768       -- 8192 * 4
+def ncGrammarPartialBytes1381 : Nat := 2048     -- 256 * 8
+def ncGrammarF32NegZero1381 : Nat := 2147483648 -- 0x8000_0000
+def ncGrammarF32Inf1381 : Nat := 2139095040     -- 0x7F80_0000
+def ncGrammarF32NegInf1381 : Nat := 4286578688  -- 0xFF80_0000
+def ncGrammarU32Max1381 : Nat := 4294967295     -- 0xFFFF_FFFF
+
+def irNcGrammarGpuMaskedEligible1381Expr : BoolExpr :=
+  .and (.eq (.var "vocab_size") (.lit ncArgmaxVocab1368))
+    (.and (.eq (.var "mask_words") (.lit ncGrammarMaskWords1381))
+      (.and (.le (.lit ncGrammarMaskBytes1381) (.var "mask_buf_bytes"))
+        (.and (.le (.lit ncGrammarPartialBytes1381) (.var "out_buf_bytes"))
+          (.and (.eq (.var "mask_ptr_mod8") (.lit 0))
+            (.eq (.var "out_ptr_mod8") (.lit 0))))))
+
+def irNcGrammarGpuMaskedEligible1381Fn : FnDecl :=
+  { name := "nc_grammar_gpu_masked_eligible_1381_ir"
+    doc := "SSOT #1381: allow zero-alloc GPU masked argmax (32 KiB mask + 2 KiB partial keys) iff vocab/words/scratch-size/8B-alignment all hold."
+    params :=
+      [ ("vocab_size", .u64)
+      , ("mask_words", .u64)
+      , ("mask_buf_bytes", .u64)
+      , ("out_buf_bytes", .u64)
+      , ("mask_ptr_mod8", .u64)
+      , ("out_ptr_mod8", .u64) ]
+    body := .retBool irNcGrammarGpuMaskedEligible1381Expr }
+
+def irNcGrammarDecodeU64Key1381Expr : U64Expr :=
+  .ite (.eq (.var "best_key") (.lit 0))
+    (.var "eos_id")
+    (.satSub (.lit ncGrammarU32Max1381) (.bitAnd (.var "best_key") (.lit ncGrammarU32Max1381)))
+
+def irNcGrammarDecodeU64Key1381Fn : FnDecl :=
+  { name := "nc_grammar_decode_u64_key_1381_ir"
+    doc := "SSOT #1381: decode packed uint64 sortable-key max into winning token ID (or eos_id when key == 0)."
+    params := [("best_key", .u64), ("eos_id", .u64)]
+    body := .retU64 irNcGrammarDecodeU64Key1381Expr }
+
 def servingHardening1275_1276Fns : List FnDecl :=
   [ irThinkTextCloseAllowed1276Fn
   , irThinkFenceToggle1276Fn
@@ -269,7 +312,9 @@ def servingHardening1275_1276Fns : List FnDecl :=
   , irNcChannelNextState1367Fn
   , irNcFinishReasonToolCalls1367Fn
   , irNcGrammarArgmaxBlockIdx1368Fn
-  , irNcGrammarFastArgmaxOk1368Fn ]
+  , irNcGrammarFastArgmaxOk1368Fn
+  , irNcGrammarGpuMaskedEligible1381Fn
+  , irNcGrammarDecodeU64Key1381Fn ]
 
 -- ============================================================================
 -- 3. Formal Safety & Equivalence Theorems (`0 sorry`, `0` custom axioms)
@@ -495,5 +540,173 @@ theorem ir_nc_grammar_fast_argmax_rejects_disallowed_or_oob_1368 (env : Env)
   · simp [hNo]
   · intro hlt
     exact absurd (of_decide_eq_true hlt) (by omega)
+
+-- ============================================================================
+-- 7. `#1381` NemoChonk Integer Sortable-Key GPU Masked Argmax Proofs
+-- ============================================================================
+
+/-- Pure integer IEEE-754 f32-bit -> sortable rank mapping (`#1381`, FTZ-immune):
+    - `-0.0` (`0x8000_0000`) normalizes to `+0.0` (`0x0000_0000`).
+    - `NaN` (`mag > 0x7F80_0000`) and `-Inf` (`0xFF80_0000`) map to invalid rank `0`.
+    - Finite negative (`0x8000_0001..=0xFF7F_FFFF`) maps to `~u = 0xFFFF_FFFF - u` (`0x0080_0000..=0x7FFF_FFFE`).
+    - Non-negative (`0x0000_0000..=0x7F80_0000`, incl. `+0.0`, subnormals, `+Inf`) maps to `u + 0x8000_0000` (`0x8000_0000..=0xFF80_0000`). -/
+def ncGrammarF32ToRank1381 (u : Nat) : Nat :=
+  let u' := if u = ncGrammarF32NegZero1381 then 0 else u
+  let mag := u' % ncGrammarF32NegZero1381
+  if mag > ncGrammarF32Inf1381 ∨ u' = ncGrammarF32NegInf1381 then 0
+  else if u' ≥ ncGrammarF32NegZero1381 then ncGrammarU32Max1381 - u'
+  else u' + ncGrammarF32NegZero1381
+
+/-- Packed 64-bit sortable key: `(rank << 32) | (~id)` for valid allowed candidates, `0` otherwise. -/
+def ncGrammarPackKey1381 (allowed : Bool) (u id : Nat) : Nat :=
+  if !allowed then 0
+  else
+    let r := ncGrammarF32ToRank1381 u
+    if r = 0 then 0 else r * 4294967296 + (ncGrammarU32Max1381 - id)
+
+/-- Decode packed 64-bit max key back to winning token ID (`eosId` if key = 0). -/
+def ncGrammarDecodeId1381 (key eosId : Nat) : Nat :=
+  if key = 0 then eosId else ncGrammarU32Max1381 - (key % 4294967296)
+
+/-- Reduction max over a list of `Nat` keys (empty -> `0`). -/
+def ncGrammarListMax1381 : List Nat → Nat
+  | [] => 0
+  | x :: xs => max x (ncGrammarListMax1381 xs)
+
+theorem nc_grammar_rank_neg_zero_eq_pos_zero_1381 :
+    ncGrammarF32ToRank1381 ncGrammarF32NegZero1381 = ncGrammarF32ToRank1381 0 := by
+  decide
+
+theorem nc_grammar_rank_invalid_nan_or_neginf_1381 (u : Nat) (_hu : u ≤ ncGrammarU32Max1381)
+    (hBad : u % 2147483648 > ncGrammarF32Inf1381 ∨ u = ncGrammarF32NegInf1381) :
+    ncGrammarF32ToRank1381 u = 0 := by
+  unfold ncGrammarF32ToRank1381
+  simp only [ncGrammarF32NegZero1381, ncGrammarF32Inf1381, ncGrammarF32NegInf1381,
+    ncGrammarU32Max1381] at _hu hBad ⊢
+  have hne0 : u ≠ 2147483648 := by omega
+  simp [hne0, hBad]
+
+theorem nc_grammar_rank_pos_when_valid_1381 (u : Nat) (hu : u ≤ ncGrammarU32Max1381)
+    (hNotNan : u % 2147483648 ≤ ncGrammarF32Inf1381)
+    (hNotNegInf : u ≠ ncGrammarF32NegInf1381) :
+    0 < ncGrammarF32ToRank1381 u := by
+  unfold ncGrammarF32ToRank1381
+  simp only [ncGrammarF32NegZero1381, ncGrammarF32Inf1381, ncGrammarF32NegInf1381,
+    ncGrammarU32Max1381] at hu hNotNan hNotNegInf ⊢
+  by_cases h0 : u = 2147483648
+  · subst h0; decide
+  · simp only [h0, ↓reduceIte]
+    have hnot : ¬ (u % 2147483648 > 2139095040 ∨ u = 4286578688) := by omega
+    simp only [hnot, ↓reduceIte]
+    split <;> omega
+
+theorem nc_grammar_rank_strict_mono_nonneg_1381 (a b : Nat)
+    (ha : a < b) (hb : b ≤ ncGrammarF32Inf1381) :
+    ncGrammarF32ToRank1381 a < ncGrammarF32ToRank1381 b := by
+  unfold ncGrammarF32ToRank1381
+  simp only [ncGrammarF32NegZero1381, ncGrammarF32Inf1381, ncGrammarF32NegInf1381,
+    ncGrammarU32Max1381] at ha hb ⊢
+  have ha0 : a ≠ 2147483648 := by omega
+  have hb0 : b ≠ 2147483648 := by omega
+  have ha_ok : ¬ (a % 2147483648 > 2139095040 ∨ a = 4286578688) := by omega
+  have hb_ok : ¬ (b % 2147483648 > 2139095040 ∨ b = 4286578688) := by omega
+  have ha_ge : ¬ (a ≥ 2147483648) := by omega
+  have hb_ge : ¬ (b ≥ 2147483648) := by omega
+  simp [ha0, hb0, ha_ok, hb_ok, ha_ge, hb_ge]
+  omega
+
+theorem nc_grammar_rank_strict_mono_neg_1381 (a b : Nat)
+    (hb_lo : ncGrammarF32NegZero1381 < b) (hba : b < a) (ha_hi : a < ncGrammarF32NegInf1381) :
+    ncGrammarF32ToRank1381 a < ncGrammarF32ToRank1381 b := by
+  unfold ncGrammarF32ToRank1381
+  simp only [ncGrammarF32NegZero1381, ncGrammarF32Inf1381, ncGrammarF32NegInf1381,
+    ncGrammarU32Max1381] at hb_lo hba ha_hi ⊢
+  have ha0 : a ≠ 2147483648 := by omega
+  have hb0 : b ≠ 2147483648 := by omega
+  have ha_ok : ¬ (a % 2147483648 > 2139095040 ∨ a = 4286578688) := by omega
+  have hb_ok : ¬ (b % 2147483648 > 2139095040 ∨ b = 4286578688) := by omega
+  have ha_ge : a ≥ 2147483648 := by omega
+  have hb_ge : b ≥ 2147483648 := by omega
+  simp [ha0, hb0, ha_ok, hb_ok, ha_ge, hb_ge]
+  omega
+
+theorem nc_grammar_rank_neg_lt_nonneg_1381 (a b : Nat)
+    (ha_lo : ncGrammarF32NegZero1381 < a) (ha_hi : a < ncGrammarF32NegInf1381)
+    (hb : b ≤ ncGrammarF32Inf1381) :
+    ncGrammarF32ToRank1381 a < ncGrammarF32ToRank1381 b := by
+  unfold ncGrammarF32ToRank1381
+  simp only [ncGrammarF32NegZero1381, ncGrammarF32Inf1381, ncGrammarF32NegInf1381,
+    ncGrammarU32Max1381] at ha_lo ha_hi hb ⊢
+  have ha0 : a ≠ 2147483648 := by omega
+  have hb0 : b ≠ 2147483648 := by omega
+  have ha_ok : ¬ (a % 2147483648 > 2139095040 ∨ a = 4286578688) := by omega
+  have hb_ok : ¬ (b % 2147483648 > 2139095040 ∨ b = 4286578688) := by omega
+  have ha_ge : a ≥ 2147483648 := by omega
+  have hb_ge : ¬ (b ≥ 2147483648) := by omega
+  simp [ha0, hb0, ha_ok, hb_ok, ha_ge, hb_ge]
+  omega
+
+theorem nc_grammar_pack_key_tiebreak_smallest_id_1381 (u id1 id2 : Nat)
+    (hr : 0 < ncGrammarF32ToRank1381 u)
+    (hlt : id1 < id2) (hid2 : id2 ≤ ncGrammarU32Max1381) :
+    ncGrammarPackKey1381 true u id2 < ncGrammarPackKey1381 true u id1 := by
+  unfold ncGrammarPackKey1381
+  have hr0 : ncGrammarF32ToRank1381 u ≠ 0 := by omega
+  simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hr0, ncGrammarU32Max1381] at hid2 ⊢
+  omega
+
+theorem nc_grammar_pack_key_score_dominates_id_1381 (u1 u2 id1 id2 : Nat)
+    (hr1 : 0 < ncGrammarF32ToRank1381 u1)
+    (hrlt : ncGrammarF32ToRank1381 u1 < ncGrammarF32ToRank1381 u2)
+    (hid1 : id1 ≤ ncGrammarU32Max1381) (hid2 : id2 ≤ ncGrammarU32Max1381) :
+    ncGrammarPackKey1381 true u1 id1 < ncGrammarPackKey1381 true u2 id2 := by
+  unfold ncGrammarPackKey1381
+  have h1 : ncGrammarF32ToRank1381 u1 ≠ 0 := by omega
+  have h2 : ncGrammarF32ToRank1381 u2 ≠ 0 := by omega
+  simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, h1, h2, ncGrammarU32Max1381] at hid1 hid2 ⊢
+  omega
+
+theorem nc_grammar_decode_roundtrip_1381 (u id eosId : Nat)
+    (hr : 0 < ncGrammarF32ToRank1381 u) (hid : id ≤ ncGrammarU32Max1381) :
+    ncGrammarDecodeId1381 (ncGrammarPackKey1381 true u id) eosId = id := by
+  unfold ncGrammarPackKey1381 ncGrammarDecodeId1381
+  have hr0 : ncGrammarF32ToRank1381 u ≠ 0 := by omega
+  simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hr0, ncGrammarU32Max1381] at hid ⊢
+  have hpos : ncGrammarF32ToRank1381 u * 4294967296 + (4294967295 - id) ≠ 0 := by omega
+  simp only [hpos, ↓reduceIte]
+  omega
+
+theorem nc_grammar_decode_zero_returns_eos_1381 (eosId : Nat) :
+    ncGrammarDecodeId1381 0 eosId = eosId := rfl
+
+theorem nc_grammar_block_max_eq_seq_max_1381 (xs ys : List Nat) :
+    max (ncGrammarListMax1381 xs) (ncGrammarListMax1381 ys) =
+      ncGrammarListMax1381 (xs ++ ys) := by
+  induction xs with
+  | nil => simp [ncGrammarListMax1381]
+  | cons a rest ih =>
+    simp [ncGrammarListMax1381, ← ih, Nat.max_assoc]
+
+theorem ir_nc_grammar_gpu_masked_eligible_bounds_1381 (env : Env)
+    (hOk : evalBool env irNcGrammarGpuMaskedEligible1381Expr = true) :
+    env.u64Val "vocab_size" = ncArgmaxVocab1368 ∧
+    env.u64Val "mask_words" = ncGrammarMaskWords1381 ∧
+    ncGrammarMaskBytes1381 ≤ env.u64Val "mask_buf_bytes" ∧
+    ncGrammarPartialBytes1381 ≤ env.u64Val "out_buf_bytes" ∧
+    env.u64Val "mask_ptr_mod8" = 0 ∧
+    env.u64Val "out_ptr_mod8" = 0 := by
+  simp [irNcGrammarGpuMaskedEligible1381Expr, evalBool, evalU64, u64MaxNat,
+    ncArgmaxVocab1368, ncGrammarMaskWords1381, ncGrammarMaskBytes1381,
+    ncGrammarPartialBytes1381] at hOk ⊢
+  omega
+
+theorem ir_nc_grammar_decode_u64_key_zero_eos_1381 (env : Env)
+    (hZero : env.u64Val "best_key" = 0) :
+    evalU64 env irNcGrammarDecodeU64Key1381Expr = env.u64Val "eos_id" := by
+  simp [irNcGrammarDecodeU64Key1381Expr, evalU64, evalBool, hZero]
+
+theorem nc_grammar_payload_reduction_gt_96pct_1381 :
+    (ncGrammarMaskBytes1381 + ncGrammarPartialBytes1381) * 30 < ncArgmaxVocab1368 * 4 := by
+  decide
 
 end LeanSonic.Proofs.ServingHardening1275_1276

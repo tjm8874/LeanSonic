@@ -7337,6 +7337,22 @@ pub const fn nc_grammar_fast_argmax_ok_1368_ir(cand_id: u64, vocab_size: u64, is
     (((cand_id) < (vocab_size)) && (is_allowed && (((1u64) <= ((match ((match (val_f32_bits).checked_div(8388608u64) { Some(v) => v, None => 0u64 })).checked_rem(256u64) { Some(v) => v, None => 0u64 }))) && (((match ((match (val_f32_bits).checked_div(8388608u64) { Some(v) => v, None => 0u64 })).checked_rem(256u64) { Some(v) => v, None => 0u64 })) <= (254u64)))))
 }
 
+/// SSOT #1381: allow zero-alloc GPU masked argmax (32 KiB mask + 2 KiB partial keys) iff vocab/words/scratch-size/8B-alignment all hold.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_grammar_gpu_masked_eligible_1381_ir(vocab_size: u64, mask_words: u64, mask_buf_bytes: u64, out_buf_bytes: u64, mask_ptr_mod8: u64, out_ptr_mod8: u64) -> bool {
+    (((vocab_size) == (262144u64)) && (((mask_words) == (8192u64)) && (((32768u64) <= (mask_buf_bytes)) && (((2048u64) <= (out_buf_bytes)) && (((mask_ptr_mod8) == (0u64)) && ((out_ptr_mod8) == (0u64)))))))
+}
+
+/// SSOT #1381: decode packed uint64 sortable-key max into winning token ID (or eos_id when key == 0).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_grammar_decode_u64_key_1381_ir(best_key: u64, eos_id: u64) -> u64 {
+    (if ((best_key) == (0u64)) { eos_id } else { (4294967295u64).saturating_sub(((best_key) & (4294967295u64))) })
+}
+
 /// SSOT #1274: CertifiedHead batch size bounds (`1 <= m <= max_m`).
 #[inline]
 #[rustfmt::skip]
