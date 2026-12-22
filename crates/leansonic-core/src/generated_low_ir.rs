@@ -3969,6 +3969,14 @@ pub const fn shard_name_is_safe_1238_ir(non_empty: bool, no_nul: bool, no_backsl
     ((non_empty && no_nul) && (no_backslash && all_normal))
 }
 
+/// Lean SSOT #1337: fail-closed reject when unsupported JSON Schema constraints or non-empty additionalProperties sub-schema are present.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn grammar_reject_unsupported_constraint_1337_ir(unsupported_count: u64, non_empty_addl_props_obj: bool) -> bool {
+    (((0u64) < (unsupported_count)) || non_empty_addl_props_obj)
+}
+
 /// Lean SSOT #1146: validate REAP binary direct-slice expert pruning plan (0 < top_k <= kept_experts <= num_experts && stride_bytes > 0).
 #[inline]
 #[rustfmt::skip]

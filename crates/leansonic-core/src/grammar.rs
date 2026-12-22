@@ -22,7 +22,8 @@ use std::sync::Arc;
 use crate::generated_low_ir::{
     grammar_byte_is_printable_1153_ir, grammar_eq_u64_1153_ir, grammar_exceeds_limit_1153_ir,
     grammar_idx_in_bounds_1153_ir, grammar_nonzero_len_1153_ir, grammar_reached_limit_1153_ir,
-    grammar_schema_depth_exceeded_1238_ir, grammar_within_limit_1153_ir,
+    grammar_reject_unsupported_constraint_1337_ir, grammar_schema_depth_exceeded_1238_ir,
+    grammar_within_limit_1153_ir,
 };
 
 // ---------------------------------------------------------------------------
@@ -617,6 +618,25 @@ impl JsonSchema {
                 "JSON Schema nesting exceeded max depth ({})",
                 crate::generated_spec::GRAMMAR_MAX_JSON_SCHEMA_DEPTH_SSOT
             ));
+        }
+        // Issue #1337 (basalt#3897 self-audit): fail closed on unsupported JSON Schema
+        // constraint keywords and non-empty `additionalProperties` sub-schema objects
+        // instead of silently degrading to `String` or `AnyJsonObject` (HTTP 200).
+        let first_unsupported: Option<&str> =
+            crate::generated_spec::GRAMMAR_UNSUPPORTED_SCHEMA_CONSTRAINTS_1337_SSOT
+                .iter()
+                .copied()
+                .find(|kw| val.get(kw).is_some());
+        let non_empty_addl_props_obj = match val.get("additionalProperties") {
+            Some(JVal::Obj(kvs)) => grammar_nonzero_len_1153_ir(kvs.len() as u64),
+            _ => false,
+        };
+        if grammar_reject_unsupported_constraint_1337_ir(
+            u64::from(first_unsupported.is_some()),
+            non_empty_addl_props_obj,
+        ) {
+            let detail = first_unsupported.unwrap_or("additionalProperties (sub-schema object)");
+            return Err(format!("unsupported JSON Schema constraint `{detail}`"));
         }
         if let Some(ref_val) = val.get("$ref") {
             let ref_str = ref_val
@@ -5862,6 +5882,94 @@ mod tests {
         assert!(
             JsonSchema::from_json_str(&s_any).is_err(),
             "deep anyOf nesting must fail closed"
+        );
+    }
+
+    #[test]
+    fn red_green_1337_unsupported_json_schema_constraints_fail_closed() {
+        // Real Red->Green cases from basalt#3897 / Issue #1337: pre-fix silently returned Ok(...)
+        // and degraded to String / AnyJsonObject; post-fix MUST return Err (HTTP 400).
+        let bad_schemas = [
+            // Exact basalt#3897 reproducer
+            (
+                "pattern",
+                r#"{"type":"object","properties":{"code":{"type":"string","pattern":"^[a-z]+ [a-z]+$"}},"required":["code"],"additionalProperties":false}"#,
+            ),
+            ("minLength", r#"{"type":"string","minLength":3}"#),
+            ("maxLength", r#"{"type":"string","maxLength":10}"#),
+            ("format", r#"{"type":"string","format":"email"}"#),
+            ("minimum", r#"{"type":"integer","minimum":1,"maximum":100}"#),
+            ("multipleOf", r#"{"type":"number","multipleOf":0.5}"#),
+            (
+                "minItems",
+                r#"{"type":"array","items":{"type":"string"},"minItems":2}"#,
+            ),
+            (
+                "uniqueItems",
+                r#"{"type":"array","items":{"type":"integer"},"uniqueItems":true}"#,
+            ),
+            (
+                "allOf",
+                r#"{"allOf":[{"type":"object","properties":{"a":{"type":"string"}}}]}"#,
+            ),
+            ("not", r#"{"not":{"type":"null"}}"#),
+            (
+                "if",
+                r#"{"if":{"type":"object"},"then":{"type":"object"},"else":{"type":"object"}}"#,
+            ),
+            (
+                "additionalProperties (sub-schema object)",
+                r#"{"type":"object","properties":{"a":{"type":"string"}},"additionalProperties":{"type":"integer"}}"#,
+            ),
+            (
+                "patternProperties",
+                r#"{"type":"object","patternProperties":{"^S_":{"type":"string"}}}"#,
+            ),
+            ("minProperties", r#"{"type":"object","minProperties":1}"#),
+        ];
+        for (expected_kw, raw) in bad_schemas {
+            let err = match JsonSchema::from_json_str(raw) {
+                Ok(v) => panic!(
+                    "#1337 must reject unsupported constraint `{expected_kw}`: {raw} (got {v:?})"
+                ),
+                Err(e) => e,
+            };
+            assert!(
+                err.contains(expected_kw),
+                "error `{err}` should mention `{expected_kw}`"
+            );
+            let rf = format!(
+                r#"{{"type":"json_schema","json_schema":{{"name":"t","strict":true,"schema":{raw}}}}}"#
+            );
+            assert!(
+                parse_response_format_str(&rf).is_err(),
+                "parse_response_format_str must fail closed for `{expected_kw}`"
+            );
+        }
+
+        // Non-interference: empty `{}` additionalProperties and annotation keywords MUST stay allowed!
+        let good_schemas = [
+            r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","title":"Resp","description":"desc","type":"object","properties":{"a":{"type":"string","description":"field"}},"required":["a"],"additionalProperties":false}"#,
+            r#"{"type":"object","properties":{"a":{"type":"integer"}},"additionalProperties":{}}"#,
+            r##"{"$defs":{"num":{"type":"integer"}},"type":"object","properties":{"x":{"$ref":"#/$defs/num"}},"required":["x"],"additionalProperties":false}"##,
+            r#"{"anyOf":[{"type":"string"},{"type":"null"}]}"#,
+            r#"{"type":["string","null"]}"#,
+            r#"{"enum":["red","green","blue"]}"#,
+            r#"{"const":"ok"}"#,
+        ];
+        for raw in good_schemas {
+            if let Err(e) = JsonSchema::from_json_str(raw) {
+                panic!("supported schema must pass: {raw} (err={e})");
+            }
+        }
+
+        assert!(!grammar_reject_unsupported_constraint_1337_ir(0, false));
+        assert!(grammar_reject_unsupported_constraint_1337_ir(1, false));
+        assert!(grammar_reject_unsupported_constraint_1337_ir(0, true));
+        assert!(grammar_reject_unsupported_constraint_1337_ir(2, true));
+        assert_eq!(
+            crate::generated_spec::GRAMMAR_UNSUPPORTED_SCHEMA_CONSTRAINTS_1337_SSOT.len(),
+            32
         );
     }
 }

@@ -380,6 +380,41 @@ pub const FLIST_DAMP_RATIO_PCT_SSOT: usize = 10;
 pub const GRAMMAR_MAX_JSON_SCHEMA_REF_DEPTH_SSOT: usize = 32;
 pub const GRAMMAR_MAX_JSON_SCHEMA_DEPTH_SSOT: usize = 64;
 pub const GRAMMAR_SECOND_BYTE_INDEX_MIN_BUCKET_SSOT: usize = 2048;
+/// Issue #1337: Lean 4 SSOT list of unsupported JSON Schema constraint keywords (fail-closed HTTP 400).
+pub const GRAMMAR_UNSUPPORTED_SCHEMA_CONSTRAINTS_1337_SSOT: &[&str] = &[
+    "pattern",
+    "minLength",
+    "maxLength",
+    "format",
+    "contentEncoding",
+    "contentMediaType",
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "multipleOf",
+    "minItems",
+    "maxItems",
+    "uniqueItems",
+    "prefixItems",
+    "contains",
+    "minContains",
+    "maxContains",
+    "minProperties",
+    "maxProperties",
+    "patternProperties",
+    "propertyNames",
+    "dependentRequired",
+    "dependentSchemas",
+    "dependencies",
+    "unevaluatedProperties",
+    "unevaluatedItems",
+    "allOf",
+    "not",
+    "if",
+    "then",
+    "else",
+];
 
 // Issue #1146: REAP Binary Direct-Slice Expert Pruning & Opt-In Dynamic Routing Cutoff
 pub const REAP_ROUTING_BPS_SCALE_SSOT: u64 = 10000;
