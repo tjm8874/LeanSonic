@@ -6833,6 +6833,14 @@ pub const fn nc_dsa_verify_idx_share_grid_x_1292_ir(pos0: u64, b: u64) -> u64 {
     (match (((pos0).saturating_add(b)).saturating_add(255u64)).checked_div(256u64) { Some(v) => v, None => 0u64 })
 }
 
+/// SSOT #1331: selects 4-step KV prefetch unrolled Split-KV DSA MQA decode (0-ULP bit-exact).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_dsa_mqa_use_prefetch_u4_1331_ir(enable: bool, n_splits: u64) -> bool {
+    (enable && ((0u64) < (n_splits)))
+}
+
 /// SSOT #1303: true when GPU total VRAM is in (0, 20 GiB], activating the 16 GB NemoChonk recipe.
 #[inline]
 #[rustfmt::skip]
