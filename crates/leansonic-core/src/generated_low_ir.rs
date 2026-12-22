@@ -5657,6 +5657,14 @@ pub const fn mg_wide_lm_head_uses_mlp_gu_1328_ir(tile_rows: u64) -> bool {
     ((16u64) < (tile_rows))
 }
 
+/// SSOT #1342: Returns Split-KV split count (0 = bypass) for Muse-Glimmer solo/wide-verify within existing 1024-row scratch (+0 B VRAM).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_solo_splitkv_splits_1342_ir(b: u64, is_full: bool, is_decode_graph: bool, base_splits: u64, allow_wide: bool) -> u64 {
+    (if (((((2u64) <= (b)) && ((b) <= (16u64))) || (is_full && ((b) == (1u64)))) || (allow_wide && (((1u64) <= (b)) && (((b) <= (64u64)) && (((b) <= (16u64)) || is_decode_graph))))) { ({ let _a = (if is_full { base_splits } else { ({ let _a = 16u64; let _b = base_splits; if _a <= _b { _a } else { _b } }) }); let _b = (match (1024u64).checked_div(b) { Some(v) => v, None => 0u64 }); if _a <= _b { _a } else { _b } }) } else { 0u64 })
+}
+
 /// Adaptive multi-slot DFlash-2 block length (`16/8/4`), keeping `C * verify_k <= 64`.
 #[inline]
 #[rustfmt::skip]
