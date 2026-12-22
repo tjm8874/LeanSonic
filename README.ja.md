@@ -6,9 +6,9 @@ LeanSonic は、NVIDIA Blackwell GPU（`sm_120a` / `sm_121a`）向けに構築�
 
 ---
 
-## 最新 Blackwell 実測ベンチマーク（`v3.8.2`, `sm_120a`）
+## 最新 Blackwell 実測ベンチマーク（`v3.8.2+` / `main`, `sm_120a`）
 
-`compute-sanitizer --padding 65536`（`0 errors`）・`9,074` 本の Lean 4 定理（`140` モジュール・`0 sorry`・独自公理 `0`・モジュラリティ警告 `0`・Critical Domain 全4軸 `100.0%` 検証済 / マジック `0`・忠実度変異 `109/109` 撃墜）・**`0-ULP` 貪欲/Top-K 一致**（`Solo == MTP == DFlash2 == C=1..32 pc=6 == DMTP == --engram-ssd == JSON Grammar`）・**`v3.7.0` `Muse-Glimmer-1.5-30B-NVFP4` 3 エンジン直接対決 `17/17` 全勝**（公式 `muse-inference v0.1.0rc6`・`Basalt v0.10.0` 比、`RTX PRO 5000 72 GB` **`9/9`**・`RTX PRO 4500 32 GB` **`8/8`**、[`v3.7.0` レポート](./docs/releases/v3.7.0_report.ja.md)、`2026-12-19`）、および `Qwen4-35B-A3B` vs `Basalt v0.8.0 bb70ebecd4` 対決（`PRO 5000`: `NVFP4` **`8/8`**・`INT8` **`7/8`** 計 **`15/16`**、`PRO 4500`: **`5/6`** [`v3.6.0` 対決](./docs/benchmarks/rival_basalt_080_qwen4_20261218.md)）＋ 実機 `RTX 5070 Ti 16 GB`（[`2026-12-16`](./docs/benchmarks/rival_basalt_080_qwen4_20261216.md)）で検証済みです。
+現行 `main` で検証済み（`9,074` 本の Lean 4 定理 / `140` モジュール；`v3.8.2` タグ時点の固定スナップショットは下表「最新リリース」を参照）：`compute-sanitizer --padding 65536`（`0 errors`・`0 sorry`・独自公理 `0`・モジュラリティ警告 `0`・Critical Domain 全4軸 `100.0%` 検証済 / マジック `0`・忠実度変異 `109/109` 撃墜）・**`0-ULP` 貪欲/Top-K 一致**（`Solo == MTP == DFlash2 == C=1..32 pc=6 == DMTP == --engram-ssd == JSON Grammar`）・**`v3.7.0` `Muse-Glimmer-1.5-30B-NVFP4` 3 エンジン直接対決 `17/17` 全勝**（公式 `muse-inference v0.1.0rc6`・`Basalt v0.10.0` 比、`RTX PRO 5000 72 GB` **`9/9`**・`RTX PRO 4500 32 GB` **`8/8`**、[`v3.7.0` レポート](./docs/releases/v3.7.0_report.ja.md)、`2026-12-19`）、および `Qwen4-35B-A3B` vs `Basalt v0.8.0 bb70ebecd4` 対決（`PRO 5000`: `NVFP4` **`8/8`**・`INT8` **`7/8`** 計 **`15/16`**、`PRO 4500`: **`5/6`** [`v3.6.0` 対決](./docs/benchmarks/rival_basalt_080_qwen4_20261218.md)）＋ 実機 `RTX 5070 Ti 16 GB`（[`2026-12-16`](./docs/benchmarks/rival_basalt_080_qwen4_20261216.md)）で検証済みです。
 *用語凡例：* **NVFP4**＝Blackwell 4-bit FP4 重み/KV · **DFlash2**＝5 層ブロック拡散投機ドラフター · **DMTP**＝`Qwen3.8` ブロック拡散ドラフター（追加頭 VRAM `0 B`） · **Engram SSD**＝`O_DIRECT`/`io_uring` NVMe 配置 · **0-ULP**＝単独デコードとのビット完全一致。
 
 ### 1. ワークステーション帯（`NVIDIA RTX PRO 5000 72 GB` / `32 GB` Blackwell）
@@ -29,9 +29,9 @@ LeanSonic は、NVIDIA Blackwell GPU（`sm_120a` / `sm_121a`）向けに構築�
   - **`Basalt v0.8.0` 優位項目（`Qwen4`）**: `PRO 5000 INT8` `conv`（`511.9` vs `488.3`；窓時間は `5.02` vs `5.23 ms/w` と LeanSonic 高速で差は窓数）、`PRO 4500 INT8` `conv`（`396.8` vs `389.8`）、既定 `0-ULP` `16K/64K NVFP4`（`27,766` vs `27,720` / `26,560` vs `26,096`）、および `16 GB` `Official NVFP4`（`#1191` オプトイン統合キャッシュ）。
 - **再現手順 ＆ 詳細レシート**: **[1 コマンド再現 (`tools/repro_headline.sh`)](./docs/benchmarks/README.md)** · [**`v3.8.0` `Mistral-5-Nano`**](./docs/releases/v3.8.0_report.ja.md)（[レシート](./docs/benchmarks/nemochonk_pro4500_basalt490_20261220.md)）· [**`v3.7.0` Muse-Glimmer**](./docs/releases/v3.7.0_report.ja.md)（[`PRO 5000`](./docs/benchmarks/muse_glimmer_3way_v370_pro5000.json) / [`PRO 4500`](./docs/benchmarks/muse_glimmer_3way_v370_pro4500.json)）· [**`v3.6.0` `Qwen4`**](./docs/benchmarks/rival_basalt_080_qwen4_20261218.md) · [**`v3.5.0`**](./docs/benchmarks/rival_basalt_080_qwen4_20261217_v350.md) · [**`v3.4.0`**](./docs/benchmarks/rival_basalt_080_qwen4_20261217.md)。
 
-### 2. 実機 16 GB コンシューマー帯（`NVIDIA GeForce RTX 5070 Ti 16 GB`, `v3.3.0〜v3.8.1`）
+### 2. 実機 16 GB コンシューマー帯（`NVIDIA GeForce RTX 5070 Ti 16 GB`, `v3.3.0〜v3.8.2`）
 
-実機 `RTX 5070 Ti 16 GB`（デスクトップ VRAM `583 MiB` 占有下・全点 `0-ULP`・`0 OOM`・`memcheck 0 errors`）で 3 モードを実証済み：**ゼロスピル高速（`Qwen4 FLIST 3.0 bpw` `40/40 VRAM` — `DFlash2` `499.4 tok/s`, `C=4` `510.5`, `16K` Prefill `11,499`）**、**最高精度＆超長文脈（`Qwen4` 公式 `NVFP4` `26/40 VRAM` — Solo `190.9`, `C=4` `497.9`, `16K` `10,195`, VMM CoW `9.56×`, `BF16` Engram SSD + BasinKV `2M〜20M`）**、および **`Muse-Glimmer-1.5-30B-NVFP4`（[16 GB レシピ](./docs/MUSE_GLIMMER_16GB_RECIPE.ja.md)：`41/52` 非同期退避＋`DFlash2`＋`BasinKV`、ピーク `14.56 GiB`、`16K` `3,165` / `64K` `2,273 tok/s`、`#1298` `64K` Decode `91.8〜121.8 tok/s`）**：
+実機 `RTX 5070 Ti 16 GB`（デスクトップ VRAM `583 MiB` 占有下・全点 `0-ULP`・`0 OOM`・`memcheck 0 errors`）で 4 モードを実証済み：**ゼロスピル高速（`Qwen4 FLIST 3.0 bpw` `40/40 VRAM` — `DFlash2` `499.4 tok/s`, `C=4` `510.5`, `16K` Prefill `11,499`）**、**最高精度＆超長文脈（`Qwen4` 公式 `NVFP4` `26/40 VRAM` — Solo `190.9`, `C=4` `497.9`, `16K` `10,195`, VMM CoW `9.56×`, `BF16` Engram SSD + BasinKV `2M〜20M`）**、**`Muse-Glimmer-1.5-30B-NVFP4`（[16 GB レシピ](./docs/MUSE_GLIMMER_16GB_RECIPE.ja.md)：`41/52` 非同期退避＋`DFlash2`＋`BasinKV`、ピーク `14.56 GiB`、`16K` `3,165` / `64K` `2,273 tok/s`、`#1298` `64K` Decode `91.8〜121.8 tok/s`）**、および **`Mistral-5-Nano`（`95B-A7B`、Elastic VMM＋Dual-Bus＋`#1319` 常駐先行：`12.86 GiB`・`119/512` スロット・`16K` `6,256` / `64K` `6,094 tok/s`・初回 `7.88×`）**：
 
 ![RTX 5070 Ti 16GB v3.3.0 ベンチマークインフォグラフィック](./docs/benchmarks/rtx5070ti_16gb_v330.ja.svg)
 
@@ -46,9 +46,9 @@ LeanSonic は、NVIDIA Blackwell GPU（`sm_120a` / `sm_121a`）向けに構築�
 | :--- | :---: | :---: | :---: |
 | Real `RTX 5070 Ti` Speed (`Official NVFP4`, `v3.3.0`) | **`10,195 tok/s`** (`16K` `auto` / `10,167` `0-ULP`) | **`190.9 tok/s`** Solo (`583 MiB` desktop) | **`497.9 tok/s`** 共有 `C=4` (`0 OOM`) |
 | **`Muse-Glimmer-1.5-30B`** + `DFlash2` + `BasinKV`（[**16 GB レシピ**](./docs/MUSE_GLIMMER_16GB_RECIPE.ja.md)） | **`3,165 tok/s`** (`16K`) / **`2,273`** (`64K`) | **`35.9–43.2 tok/s`** Code・**`64.0–77.8`** JSON | ピーク **`14.56 GiB`** (`41/52`, `0-ULP`) |
-| **`Mistral-5-Nano` (`95B-A7B`)** + Elastic VMM（[`#1313`](./docs/benchmarks/nc_1313_16gb_tuning_loop_20261221.md)） | **`6,256 tok/s`** (`16K`) / **`6,094`** (`64K`) | **`127.0`** 会話・**`151.5`** JSON・**`118.4`** 散文 | **`12.86 GiB`** (`119/512`, Dual-Bus) |
+| **`Mistral-5-Nano` (`95B-A7B`)** + Elastic VMM（[`#1313`](./docs/benchmarks/nc_1313_16gb_tuning_loop_20261221.md) / [`#1319`](./docs/benchmarks/nc_1319_dual_bus_resident_first_20261221.md)） | **`6,256 tok/s`** (`16K`) / **`6,094`** (`64K`) | **`124.9`** 会話・**`146.8`** JSON・**`128.9`** 散文 *（warm `N=3` ABBA；cold `120.5/134.7/119.4`）* | **`12.86 GiB`** (`119/512`, Dual-Bus＋常駐先行) |
 
-*（注：並列コンテキスト上限は公式 `NVFP4` Bevy Spill + BasinKV + `--engram-ssd` 基準。詳細は [`rival_basalt_080_qwen4_20261216.md`](./docs/benchmarks/rival_basalt_080_qwen4_20261216.md) および [`rtx5070ti_16gb_comprehensive_768_20261213.md`](./docs/benchmarks/rtx5070ti_16gb_comprehensive_768_20261213.md) を参照。`FLIST 3.0 bpw` は `40/40 VRAM` Zero-Spill のため主メモリ余裕はさらに大きくなります。）*
+*（注：並列コンテキスト上限は公式 `NVFP4` Bevy Spill + BasinKV + `--engram-ssd` 基準。詳細は [`rival_basalt_080_qwen4_20261216.md`](./docs/benchmarks/rival_basalt_080_qwen4_20261216.md) および [`rtx5070ti_16gb_comprehensive_768_20261213.md`](./docs/benchmarks/rtx5070ti_16gb_comprehensive_768_20261213.md) を参照。`FLIST 3.0 bpw` は `40/40 VRAM` Zero-Spill のため主メモリ余裕はさらに大きくなります。`Mistral-5-Nano` 16 GB 行は Prefill に [`#1313`](./docs/benchmarks/nc_1313_16gb_tuning_loop_20261221.md)（`16K`/`64K` 定常）、Decode に `v3.8.2` 最終アイドル `N=3` ABBA レシート [`#1319`](./docs/benchmarks/nc_1319_dual_bus_resident_first_20261221.md)（`#1313` 比 `27/27` 全勝；単発 `#1313` チューニング時のピークは `127.0`/`151.5`/`118.4`）を採用しています。）*
 
 ---
 
