@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "theorem_count": 9826,
+  "theorem_count": 9835,
   "module_count": 145,
   "emit_kernel_theorem_count": 57,
   "locked_theorem_count": 276,
@@ -723,6 +723,8 @@
     "NC_OUT_PROJ_GREEDY_ID_ONLY_1398_SSOT",
     "NC_OUT_PROJ_FULL_LOGITS_1398_SSOT",
     "NC_CERT_HEAD_FAULT_FORCE_OVERFLOW_1398_SSOT",
+    "NC_CERT_HEAD_PER_ROW_CAP_1402_SSOT",
+    "NC_CERT_HEAD_POOL_CAP_1402_SSOT",
     "NC_TEKKEN_CLASS_UPPER_SSOT",
     "NC_TEKKEN_CLASS_LOWER_SSOT",
     "NC_TEKKEN_CLASS_UNCASED_SSOT",
