@@ -54,6 +54,7 @@ import LeanSonic.Proofs.DmtpSuffixLoopSsot1259
 import LeanSonic.Proofs.ServingHardening1275_1276
 import LeanSonic.Proofs.NemoChonkClusterSsot1387
 import LeanSonic.Proofs.NemoChonkLongCertHead1398
+import LeanSonic.Proofs.MultiseqClusterSsot1403
 import LeanSonic.Proofs.CertHeadAndInk2MtpSsot1274
 import LeanSonic.Proofs.NemoChonkV381Ssot1285
 import LeanSonic.Proofs.MuseGlimmerV381PerfSsot
@@ -323,6 +324,41 @@ def emitRustSpec : String :=
     , "pub const BASIN_KV_DEFAULT_Q38_LOCAL_WINDOW_SSOT: usize = " ++ toString LeanSonic.Proofs.BasinKv.basinDefaultQ38LocalWindowR2 ++ ";"
     , "pub const BASIN_KV_DEFAULT_BLOCK_SIZE_SSOT: usize = " ++ toString LeanSonic.Proofs.BasinKv.basinDefaultBlockSizeR2 ++ ";"
     , "pub const BASIN_KV_DEFAULT_HOST_BUDGET_BYTES_SSOT: usize = " ++ toString LeanSonic.Proofs.BasinKv.basinDefaultHostBudgetBytesR2 ++ ";"
+    , "/// SSOT #1403: BasinKV NVFP4 QSA & Multi-Slot Continuous Batching cluster constants."
+    , "pub const BASIN_KV_Q4_NVFP4_BYTES_PER_TOK_1403_SSOT: usize = " ++ toString LeanSonic.Proofs.MultiseqClusterSsot1403.basinQ4Nvfp4BytesPerTok1403 ++ ";"
+    , "pub const BASIN_KV_Q4_HOT_BASIN_BYTES_PER_SEQ_1403_SSOT: usize = " ++ toString LeanSonic.Proofs.MultiseqClusterSsot1403.basinQ4HotBasinBytesPerSeq1403 ++ ";"
+    , "pub const BASIN_KV_Q4_NVFP4_CODE_BYTES_PER_HEAD_1403_SSOT: usize = " ++ toString LeanSonic.Proofs.MultiseqClusterSsot1403.basinQ4Nvfp4CodeBytesPerHead1403 ++ ";"
+    , "pub const BASIN_KV_Q4_NVFP4_SCALES_PER_HEAD_1403_SSOT: usize = " ++ toString LeanSonic.Proofs.MultiseqClusterSsot1403.basinQ4Nvfp4ScalesPerHead1403 ++ ";"
+    , "pub const BASIN_KV_ALPHA_NUM_1403_SSOT: f32 = " ++ toString LeanSonic.Proofs.MultiseqClusterSsot1403.basinAlphaNum1403 ++ ".0;"
+    , "pub const BASIN_KV_ALPHA_DEN_1403_SSOT: f32 = " ++ toString LeanSonic.Proofs.MultiseqClusterSsot1403.basinAlphaDen1403 ++ ".0;"
+    , "pub const BASIN_KV_SYMI4_MAX_1403_SSOT: f32 = " ++ toString LeanSonic.Proofs.MultiseqClusterSsot1403.basinSymI4Max1403 ++ ".0;"
+    , "pub const BASIN_KV_SYMI4_BIAS_1403_SSOT: i32 = " ++ toString LeanSonic.Proofs.MultiseqClusterSsot1403.basinSymI4Bias1403 ++ ";"
+    , "pub const BASIN_KV_SYMI8_MAX_1403_SSOT: f32 = " ++ toString LeanSonic.Proofs.MultiseqClusterSsot1403.basinSymI8Max1403 ++ ".0;"
+    , "pub const BASIN_KV_SPHERE_META_BYTES_1403_SSOT: usize = " ++ toString LeanSonic.Proofs.MultiseqClusterSsot1403.basinSphereMetaBytes1403 ++ ";"
+    , "pub const BASIN_KV_SCALE_BYTES_1403_SSOT: usize = " ++ toString LeanSonic.Proofs.MultiseqClusterSsot1403.basinScaleBytes1403 ++ ";"
+    , "pub const BASIN_KV_F32_EXP_INF_NAN_1403_SSOT: u32 = " ++ toString LeanSonic.Proofs.MultiseqClusterSsot1403.basinF32ExpInfNan1403 ++ ";"
+    , "pub const MS_MAX_SLOTS_1403_SSOT: usize = " ++ toString LeanSonic.Proofs.MultiseqClusterSsot1403.msMaxSlots1403 ++ ";"
+    , "pub const MS_MAX_BATCH_ROWS_1403_SSOT: usize = " ++ toString LeanSonic.Proofs.MultiseqClusterSsot1403.msMaxBatchRows1403 ++ ";"
+    , "pub const MS_Q4_GDN_LAYERS_1403_SSOT: usize = " ++ toString LeanSonic.Proofs.MultiseqClusterSsot1403.msQ4GdnLayers1403 ++ ";"
+    , "pub const MS_Q4_QSA_LAYERS_1403_SSOT: usize = " ++ toString LeanSonic.Proofs.MultiseqClusterSsot1403.msQ4QsaLayers1403 ++ ";"
+    , "pub const MS_Q4_DF2_MAX_DRAFT_1403_SSOT: usize = " ++ toString LeanSonic.Proofs.MultiseqClusterSsot1403.msQ4Df2MaxDraft1403 ++ ";"
+    , "pub const MS_Q4_MTP_MAX_DRAFT_1403_SSOT: usize = " ++ toString LeanSonic.Proofs.MultiseqClusterSsot1403.msQ4MtpMaxDraft1403 ++ ";"
+    , "pub const MS_Q4_SUFFIX_BURST_MIN_1403_SSOT: usize = " ++ toString LeanSonic.Proofs.MultiseqClusterSsot1403.msQ4SuffixBurstMin1403 ++ ";"
+    , "pub const MS_Q38_SPEC_MIN_K_1403_SSOT: usize = " ++ toString LeanSonic.Proofs.MultiseqClusterSsot1403.msQ38SpecMinK1403 ++ ";"
+    , "pub const MS_Q38_SPEC_MAX_K_1403_SSOT: usize = " ++ toString LeanSonic.Proofs.MultiseqClusterSsot1403.msQ38SpecMaxK1403 ++ ";"
+    , "pub const MS_BPAUSE_DEFAULT_RESERVE_MIB_1403_SSOT: usize = " ++ toString LeanSonic.Proofs.MultiseqClusterSsot1403.msBpauseDefaultReserveMib1403 ++ ";"
+    , "pub const MS_BPAUSE_POOL_SLOTS_1403_SSOT: usize = " ++ toString LeanSonic.Proofs.MultiseqClusterSsot1403.msBpausePoolSlots1403 ++ ";"
+    , "pub const MS_Q4_DECODE_LOGITS_MIN_SLOTS_1403_SSOT: usize = " ++ toString LeanSonic.Proofs.MultiseqClusterSsot1403.msQ4DecodeLogitsMinSlots1403 ++ ";"
+    , "pub const MS_Q4_SLOT_PTRS_STRIDE_1403_SSOT: usize = " ++ toString LeanSonic.Proofs.MultiseqClusterSsot1403.msQ4SlotPtrsStride1403 ++ ";"
+    , "pub const MS_Q4_QSA_IDX_DIM_1403_SSOT: usize = " ++ toString LeanSonic.Proofs.MultiseqClusterSsot1403.msQ4QsaIdxDim1403 ++ ";"
+    , "pub const MS_Q4_QSA_TOP_BLOCKS_1403_SSOT: usize = " ++ toString LeanSonic.Proofs.MultiseqClusterSsot1403.msQ4QsaTopBlocks1403 ++ ";"
+    , "pub const MS_Q4_PREFILL_CTX_MARGIN_1403_SSOT: usize = " ++ toString LeanSonic.Proofs.MultiseqClusterSsot1403.msQ4PrefillCtxMargin1403 ++ ";"
+    , "pub const MS_Q4_DEFAULT_CTX_1403_SSOT: usize = " ++ toString LeanSonic.Proofs.MultiseqClusterSsot1403.msQ4DefaultCtx1403 ++ ";"
+    , "pub const MS_Q4_CKPT_MIN_HEADER_BYTES_1403_SSOT: usize = " ++ toString LeanSonic.Proofs.MultiseqClusterSsot1403.msQ4CkptMinHeaderBytes1403 ++ ";"
+    , "pub const MS_Q4_KVPK_HEADER_BYTES_1403_SSOT: usize = " ++ toString LeanSonic.Proofs.MultiseqClusterSsot1403.msQ4KvpkHeaderBytes1403 ++ ";"
+    , "pub const MS_Q4_RECP_HEADER_BYTES_1403_SSOT: usize = " ++ toString LeanSonic.Proofs.MultiseqClusterSsot1403.msQ4RecpHeaderBytes1403 ++ ";"
+    , "pub const MS_Q4_CKPT_BUCKET_TOKENS_1403_SSOT: usize = " ++ toString LeanSonic.Proofs.MultiseqClusterSsot1403.msQ4CkptBucketTokens1403 ++ ";"
+    , "pub const MS_Q4_IDX_BLOCK_BYTES_1403_SSOT: usize = " ++ toString LeanSonic.Proofs.MultiseqClusterSsot1403.msQ4IdxBlockBytes1403 ++ ";"
     , "pub const BASIN_KV_AUTHORITY_MAX_PROTECTED_FRAC_DEN_SSOT: usize = " ++ toString LeanSonic.Proofs.BasinKv.basinAuthorityMaxProtectedFracDenR2 ++ ";"
     , ""
     , "/// SSOT NVMe prefix-cache & streaming eviction constants (`Issue #1022`)."
@@ -2353,6 +2389,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.BasinKv.basinKvLowRustIrR2Fns ++
         LeanSonic.Proofs.specRound2GuardLowRustIrFns ++
         LeanSonic.Proofs.Qwen4MultiseqSsot1115.qwen4MultiseqSsot1115Fns ++
+        LeanSonic.Proofs.MultiseqClusterSsot1403.multiseqClusterSsot1403Fns ++
         LeanSonic.Proofs.Qwen4MtpSsot1116.qwen4MtpSsot1116Fns ++
         LeanSonic.Proofs.SpecDecodeClusterSsot1366.specDecodeClusterSsot1366Fns ++
         LeanSonic.Proofs.SpecDecodeClusterTree1366.specDecodeClusterTree1366Fns ++

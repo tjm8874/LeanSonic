@@ -51,7 +51,7 @@ impl Q4SharedPrefixState {
                 return None;
             }
             mask |= 1u64 << s;
-            if s == owner_slot {
+            if low_ir::ms_eq_u64_1403_ir(s as u64, owner_slot as u64) {
                 has_owner = true;
             }
         }
@@ -178,7 +178,7 @@ impl Qwen4GpuEngine {
         CUdeviceptr,
         CUdeviceptr,
     ) {
-        if owner_slot == 0 {
+        if !low_ir::ms_slot_is_extra_1115_ir(owner_slot as u64) {
             let mut cur_qi = 0usize;
             for layer in &self.layers {
                 if let AttnLayerGpu::Qsa {
@@ -190,7 +190,7 @@ impl Qwen4GpuEngine {
                     ..
                 } = &layer.attn
                 {
-                    if cur_qi == qi {
+                    if low_ir::ms_eq_u64_1403_ir(cur_qi as u64, qi as u64) {
                         return (
                             k_cache.ptr,
                             v_cache.ptr,
@@ -223,27 +223,27 @@ impl Qwen4GpuEngine {
         dst_slot: usize,
         prefix_len: usize,
     ) -> Result<(), String> {
-        if src_slot == dst_slot || prefix_len == 0 {
+        if !low_ir::ms_shared_prefix_copy_needed_1403_ir(
+            src_slot as u64,
+            dst_slot as u64,
+            prefix_len as u64,
+        ) {
             return Ok(());
         }
         self.ensure_slot_kv_rw(dst_slot, 0, prefix_len)?;
-        let kv_slice_bytes = match self.kv_mode {
-            2 => prefix_len * 2 * 128,
-            1 => prefix_len * 2 * 256,
-            _ => prefix_len * 2 * 256 * 2,
-        };
-        let sc_slice_bytes = match self.kv_mode {
-            2 => prefix_len * 2 * 8 * 2,
-            1 => prefix_len * 4,
-            _ => 0,
-        };
-        let blk_slice_bytes = (prefix_len / 4) * 128 * 2;
+        let kv_slice_bytes =
+            prefix_len * (low_ir::ms_kv_row_bytes_1115_ir(self.kv_mode as u64) as usize);
+        let sc_slice_bytes =
+            prefix_len * (low_ir::ms_kv_scale_row_bytes_1115_ir(self.kv_mode as u64) as usize);
+        let blk_slice_bytes =
+            (prefix_len / 4) * crate::generated_spec::MS_Q4_IDX_BLOCK_BYTES_1403_SSOT;
         let qsa_count = self
             .layers
             .iter()
             .filter(|l| matches!(l.attn, AttnLayerGpu::Qsa { .. }))
             .count();
-        for qi in 0..qsa_count {
+        let mut qi = 0usize;
+        while low_ir::ms_lt_u64_1403_ir(qi as u64, qsa_count as u64) {
             let (sk, sv, sks, svs, sib) = self.qsa_prefix_ptrs(src_slot, qi);
             let (dk, dv, dks, dvs, dib) = self.qsa_prefix_ptrs(dst_slot, qi);
             unsafe {
@@ -265,7 +265,7 @@ impl Qwen4GpuEngine {
                     ),
                     "DtoD(qsa_prefix_v)",
                 )?;
-                if sc_slice_bytes > 0 && sks != 0 && dks != 0 {
+                if low_ir::ms_kv_copy_ptrs_valid_1403_ir(sc_slice_bytes as u64, sks, dks) {
                     check_cu(
                         (self.ctx.api.cuMemcpyDtoDAsync_v2)(
                             dks,
@@ -285,7 +285,7 @@ impl Qwen4GpuEngine {
                         "DtoD(qsa_prefix_vs)",
                     )?;
                 }
-                if blk_slice_bytes > 0 {
+                if low_ir::ms_count_pos_1403_ir(blk_slice_bytes as u64) {
                     check_cu(
                         (self.ctx.api.cuMemcpyDtoDAsync_v2)(
                             dib,
@@ -297,6 +297,7 @@ impl Qwen4GpuEngine {
                     )?;
                 }
             }
+            qi += 1;
         }
         Ok(())
     }
@@ -336,7 +337,8 @@ impl Qwen4GpuEngine {
         slot: usize,
     ) -> Result<(), String> {
         let info = self.shared_prefix.as_ref().and_then(|sp| {
-            if sp.is_attached(slot) && sp.owner_slot != slot {
+            if sp.is_attached(slot) && !low_ir::ms_eq_u64_1403_ir(sp.owner_slot as u64, slot as u64)
+            {
                 Some((sp.owner_slot, sp.prefix_len))
             } else {
                 None
@@ -364,17 +366,26 @@ impl Qwen4GpuEngine {
         prompts: &[&[u32]],
     ) -> Result<(Vec<u32>, usize), String> {
         let c = slots.len();
-        if c == 0 || c != prompts.len() {
+        if !low_ir::ms_count_pos_1403_ir(c as u64)
+            || !low_ir::ms_eq_u64_1403_ir(c as u64, prompts.len() as u64)
+        {
             return Err(format!(
                 "prefill_slots_shared_prefix: mismatched slots ({c}) vs prompts ({})",
                 prompts.len()
             ));
         }
-        if c == 1 {
+        if low_ir::ms_batch_is_solo_1403_ir(c as u64) {
             let tok = self.prefill_slot(slots[0], prompts[0])?;
             return Ok((vec![tok], prompts[0].len()));
         }
-        if c > 32 || slots.iter().any(|&s| s >= self.num_slots()) {
+        if !low_ir::ms_shared_prefix_prefill_valid_1403_ir(
+            c as u64,
+            prompts.len() as u64,
+            self.num_slots() as u64,
+        ) || slots
+            .iter()
+            .any(|&s| !low_ir::ms_slot_in_bounds_1115_ir(s as u64, self.num_slots() as u64))
+        {
             return Err(format!(
                 "prefill_slots_shared_prefix: invalid slots for num_slots={}",
                 self.num_slots()
@@ -382,12 +393,15 @@ impl Qwen4GpuEngine {
         }
         let mut seen = 0u64;
         for &s in slots {
-            if (seen & (1u64 << s)) != 0 {
+            if low_ir::ms_shared_prefix_slot_dup_1403_ir(seen, s as u64) {
                 return Err(format!("prefill_slots_shared_prefix: duplicate slot {s}"));
             }
             seen |= 1u64 << s;
         }
-        if prompts.iter().any(|p| p.is_empty()) {
+        if prompts
+            .iter()
+            .any(|p| !low_ir::ms_count_pos_1403_ir(p.len() as u64))
+        {
             return Err("prefill_slots_shared_prefix: empty prompt".into());
         }
 
@@ -396,12 +410,12 @@ impl Qwen4GpuEngine {
         let p0 = prompts[0];
         for p in &prompts[1..] {
             let mut k = 0usize;
-            while k < prefix_len && p0[k] == p[k] {
+            while low_ir::ms_lt_u64_1403_ir(k as u64, prefix_len as u64) && p0[k] == p[k] {
                 k += 1;
             }
             prefix_len = k;
         }
-        if prefix_len == 0 {
+        if !low_ir::ms_count_pos_1403_ir(prefix_len as u64) {
             let mut out = Vec::with_capacity(c);
             for (&sl, &p) in slots.iter().zip(prompts) {
                 out.push(self.prefill_slot(sl, p)?);
@@ -420,7 +434,7 @@ impl Qwen4GpuEngine {
             // detach all non-owners before `old_owner` -> 0 QSA KV owner promotions & 0 stalls.
             self.ctx.sync_compute()?;
             for &sl in slots {
-                if sl != old_owner {
+                if !low_ir::ms_eq_u64_1403_ir(sl as u64, old_owner as u64) {
                     self.detach_slot_shared_prefix(sl)?;
                 }
             }
@@ -436,34 +450,38 @@ impl Qwen4GpuEngine {
         let owner_tok = self.prefill_slot(owner, &p0[..prefix_len])?;
 
         // 2. Collect owner's recurrent state pointers + scalars (slot 0 lives in primary buffers).
-        let (owner_pos, owner_ple1, owner_ple2, owner_hc, owner_ple_conv) = if owner == 0 {
-            let ple_ptr = self.layers[1]
-                .ple
-                .as_ref()
-                .ok_or("missing L1 PLE")?
-                .conv_hist4
-                .ptr;
-            (
-                self.pos,
-                self.ple_prev1,
-                self.ple_prev2,
-                self.d_hc.ptr,
-                ple_ptr,
-            )
-        } else {
-            let st = &self.extra_slots[owner - 1];
-            (
-                st.pos,
-                st.ple_prev1,
-                st.ple_prev2,
-                st.d_hc.ptr,
-                st.ple_conv_hist4.ptr,
-            )
-        };
-        let mut owner_gdn_conv = Vec::with_capacity(30);
-        let mut owner_gdn_ssm = Vec::with_capacity(30);
-        let mut owner_qsa_ring = Vec::with_capacity(10);
-        if owner == 0 {
+        let (owner_pos, owner_ple1, owner_ple2, owner_hc, owner_ple_conv) =
+            if !low_ir::ms_slot_is_extra_1115_ir(owner as u64) {
+                let ple_ptr = self.layers[1]
+                    .ple
+                    .as_ref()
+                    .ok_or("missing L1 PLE")?
+                    .conv_hist4
+                    .ptr;
+                (
+                    self.pos,
+                    self.ple_prev1,
+                    self.ple_prev2,
+                    self.d_hc.ptr,
+                    ple_ptr,
+                )
+            } else {
+                let st = &self.extra_slots[owner - 1];
+                (
+                    st.pos,
+                    st.ple_prev1,
+                    st.ple_prev2,
+                    st.d_hc.ptr,
+                    st.ple_conv_hist4.ptr,
+                )
+            };
+        let mut owner_gdn_conv =
+            Vec::with_capacity(crate::generated_spec::MS_Q4_GDN_LAYERS_1403_SSOT);
+        let mut owner_gdn_ssm =
+            Vec::with_capacity(crate::generated_spec::MS_Q4_GDN_LAYERS_1403_SSOT);
+        let mut owner_qsa_ring =
+            Vec::with_capacity(crate::generated_spec::MS_Q4_QSA_LAYERS_1403_SSOT);
+        if !low_ir::ms_slot_is_extra_1115_ir(owner as u64) {
             for layer in &self.layers {
                 match &layer.attn {
                     AttnLayerGpu::Gdn {
@@ -515,39 +533,59 @@ impl Qwen4GpuEngine {
             .max()
             .unwrap_or(0);
         let suffix_mode = self.shared_suffix_lm_head_mode_911();
-        let all_steps_ge2 = max_suffix > 1
-            && (0..max_suffix)
-                .all(|st| prompts.iter().filter(|p| prefix_len + st < p.len()).count() >= 2);
-        let eligible_911 = suffix_mode != 0
+        let all_steps_ge2 = low_ir::ms_multi_slot_active_1403_ir(max_suffix as u64)
+            && (0..max_suffix).all(|st| {
+                let n_part = prompts
+                    .iter()
+                    .filter(|p| {
+                        low_ir::ms_shared_prefix_suffix_active_1403_ir(
+                            prefix_len as u64,
+                            st as u64,
+                            p.len() as u64,
+                        )
+                    })
+                    .count();
+                low_ir::ms_multi_slot_active_1403_ir(n_part as u64)
+            });
+        let eligible_911 = low_ir::ms_count_pos_1403_ir(suffix_mode as u64)
             && all_steps_ge2
             && self.sampling_temp == 0.0
             && !self.any_slot_mask_active(slots)
             && !self.certified_rounding
             && matches!(self.lm_head, DenseWeight::Bf16(_));
 
-        if eligible_911 && suffix_mode == 2 {
+        if eligible_911 && low_ir::ms_eq_u64_1403_ir(suffix_mode as u64, 2) {
             // Arm C (`#911`): collect each non-empty slot's final FP32 row into `suffix_tail_buf_911`
             // and project all non-empty slots in ONE final batched LM Head + D2H call.
             let mut nonempty_orig_idx = Vec::with_capacity(c);
             let mut nonempty_slots = Vec::with_capacity(c);
-            let mut orig_to_compact = [usize::MAX; 32];
+            let mut orig_to_compact = [usize::MAX; crate::generated_spec::MS_MAX_SLOTS_1403_SSOT];
             for (idx, (&sl, &p)) in slots.iter().zip(prompts).enumerate() {
-                if p.len() > prefix_len {
+                if low_ir::ms_lt_u64_1403_ir(prefix_len as u64, p.len() as u64) {
                     orig_to_compact[idx] = nonempty_slots.len();
                     nonempty_orig_idx.push(idx);
                     nonempty_slots.push(sl);
                 }
             }
-            for step in 0..max_suffix {
+            let mut step = 0usize;
+            while low_ir::ms_lt_u64_1403_ir(step as u64, max_suffix as u64) {
                 let mut step_slots = Vec::new();
                 let mut step_toks = Vec::new();
                 let mut finishing = Vec::new();
                 for (idx, (&sl, &p)) in slots.iter().zip(prompts).enumerate() {
-                    if prefix_len + step < p.len() {
+                    if low_ir::ms_shared_prefix_suffix_active_1403_ir(
+                        prefix_len as u64,
+                        step as u64,
+                        p.len() as u64,
+                    ) {
                         let local_s = step_slots.len();
                         step_slots.push(sl);
                         step_toks.push(p[prefix_len + step]);
-                        if prefix_len + step + 1 == p.len() {
+                        if low_ir::ms_shared_prefix_suffix_last_1403_ir(
+                            prefix_len as u64,
+                            step as u64,
+                            p.len() as u64,
+                        ) {
                             finishing.push((local_s, orig_to_compact[idx]));
                         }
                     }
@@ -559,25 +597,35 @@ impl Qwen4GpuEngine {
                         finishing: &finishing,
                     },
                 )?;
+                step += 1;
             }
             let preds = self.run_deferred_suffix_lm_head_911(&nonempty_slots)?;
             for (orig_idx, pred) in nonempty_orig_idx.into_iter().zip(preds) {
                 out_toks[orig_idx] = pred;
             }
-        } else if eligible_911 && suffix_mode == 1 {
+        } else if eligible_911 && low_ir::ms_eq_u64_1403_ir(suffix_mode as u64, 1) {
             // Arm B (`#911`): project ONLY rows finishing on each step (skip intermediate rows).
-            for step in 0..max_suffix {
+            let mut step = 0usize;
+            while low_ir::ms_lt_u64_1403_ir(step as u64, max_suffix as u64) {
                 let mut step_slots = Vec::new();
                 let mut step_toks = Vec::new();
                 let mut finishing = Vec::new();
                 let mut finishing_slots = Vec::new();
                 let mut finishing_orig = Vec::new();
                 for (idx, (&sl, &p)) in slots.iter().zip(prompts).enumerate() {
-                    if prefix_len + step < p.len() {
+                    if low_ir::ms_shared_prefix_suffix_active_1403_ir(
+                        prefix_len as u64,
+                        step as u64,
+                        p.len() as u64,
+                    ) {
                         let local_s = step_slots.len();
                         step_slots.push(sl);
                         step_toks.push(p[prefix_len + step]);
-                        if prefix_len + step + 1 == p.len() {
+                        if low_ir::ms_shared_prefix_suffix_last_1403_ir(
+                            prefix_len as u64,
+                            step as u64,
+                            p.len() as u64,
+                        ) {
                             finishing.push((local_s, 0));
                             finishing_slots.push(sl);
                             finishing_orig.push(idx);
@@ -595,14 +643,20 @@ impl Qwen4GpuEngine {
                 for (orig_idx, pred) in finishing_orig.into_iter().zip(preds) {
                     out_toks[orig_idx] = pred;
                 }
+                step += 1;
             }
         } else {
-            for step in 0..max_suffix {
+            let mut step = 0usize;
+            while low_ir::ms_lt_u64_1403_ir(step as u64, max_suffix as u64) {
                 let mut step_indices = Vec::new();
                 let mut step_slots = Vec::new();
                 let mut step_toks = Vec::new();
                 for (idx, (&sl, &p)) in slots.iter().zip(prompts).enumerate() {
-                    if prefix_len + step < p.len() {
+                    if low_ir::ms_shared_prefix_suffix_active_1403_ir(
+                        prefix_len as u64,
+                        step as u64,
+                        p.len() as u64,
+                    ) {
                         step_indices.push(idx);
                         step_slots.push(sl);
                         step_toks.push(p[prefix_len + step]);
@@ -612,6 +666,7 @@ impl Qwen4GpuEngine {
                 for (idx, pred) in step_indices.into_iter().zip(preds) {
                     out_toks[idx] = pred;
                 }
+                step += 1;
             }
         }
         Ok((out_toks, prefix_len))
@@ -732,7 +787,11 @@ impl Qwen4GpuEngine {
         if self.dflash2.is_none() {
             return false;
         }
+        let n_slots = self.num_slots();
         slots.iter().all(|&sl| {
+            if !low_ir::ms_slot_in_bounds_1115_ir(sl as u64, n_slots as u64) {
+                return false;
+            }
             let p = if !low_ir::ms_slot_is_extra_1115_ir(sl as u64) {
                 self.pos
             } else {
@@ -783,12 +842,12 @@ impl Qwen4GpuEngine {
         cur_tok: u32,
         max_k: usize,
     ) -> Result<Vec<u32>, String> {
-        if slot >= self.num_slots() {
+        if !low_ir::ms_slot_in_bounds_1115_ir(slot as u64, self.num_slots() as u64) {
             return Err(format!("spec_decode_slot_solo: slot {slot} out of range"));
         }
         self.wait_pending_gdn_commit()?;
         self.materialize_and_detach_slot_shared_prefix(slot)?;
-        if slot != 0 {
+        if low_ir::ms_slot_is_extra_1115_ir(slot as u64) {
             if let Some(df2) = &mut self.dflash2 {
                 df2.select_seq(slot)?;
             }
@@ -797,7 +856,7 @@ impl Qwen4GpuEngine {
         let res = self
             .spec_decode_step(history, cur_tok, max_k)
             .map(|(emitted, _, _, _)| emitted);
-        if slot != 0 {
+        if low_ir::ms_slot_is_extra_1115_ir(slot as u64) {
             self.swap_slot_state(slot);
             if let Some(df2) = &mut self.dflash2 {
                 let _ = df2.select_seq(0);
@@ -892,20 +951,25 @@ impl Qwen4GpuEngine {
         if let Some(ssd_store) = ssd_direct {
             let mut ssd_reqs = [(0usize, 0usize); crate::engram_ssd::MAX_VERIFY_WINDOW_REFS];
             for (si, &sl) in slots.iter().enumerate() {
-                let (mut p1, mut p2, pos0) = if sl == 0 {
+                let (mut p1, mut p2, pos0) = if !low_ir::ms_slot_is_extra_1115_ir(sl as u64) {
                     (self.ple_prev1, self.ple_prev2, self.pos)
                 } else {
                     let st = &self.extra_slots[sl - 1];
                     (st.ple_prev1, st.ple_prev2, st.pos)
                 };
-                if pos0 + m_per > self.max_ctx {
+                if !low_ir::ms_verify_slot_window_fits_1403_ir(
+                    pos0 as u64,
+                    m_per as u64,
+                    self.max_ctx as u64,
+                ) {
                     return Err(format!(
                         "slot {sl} pos {pos0}+{m_per} > max_ctx {}",
                         self.max_ctx
                     ));
                 }
                 slot_pos0_arr[si] = pos0 as i32;
-                for t in 0..m_per {
+                let mut t = 0usize;
+                while low_ir::ms_lt_u64_1403_ir(t as u64, m_per as u64) {
                     let row = si * m_per + t;
                     let tok = slot_tokens[si][t];
                     let s0 = tok as i64;
@@ -917,8 +981,9 @@ impl Qwen4GpuEngine {
                     h_tok_meta[row] = tok as i32;
                     h_tok_meta[256 + row * 2] = tok as i32;
                     h_tok_meta[256 + row * 2 + 1] = (pos0 + t) as i32;
-                    for h in 0..16usize {
-                        let mixed = if h < 8 {
+                    let mut h = 0usize;
+                    while low_ir::ms_lt_u64_1403_ir(h as u64, 16) {
+                        let mixed = if low_ir::ms_lt_u64_1403_ir(h as u64, 8) {
                             s0.wrapping_mul(ple_m[0]) ^ s1.wrapping_mul(ple_m[1])
                         } else {
                             s0.wrapping_mul(ple_m[0])
@@ -929,27 +994,34 @@ impl Qwen4GpuEngine {
                         let shard_idx = (gid / Q4_PLE_SHARD_ROWS) as usize;
                         let row_idx = (gid % Q4_PLE_SHARD_ROWS) as usize;
                         ssd_reqs[row * 16 + h] = (shard_idx, row_idx);
+                        h += 1;
                     }
+                    t += 1;
                 }
             }
             // Fail-closed: returns Err BEFORE any H2D, GPU graph launch, or slot history commit.
             ssd_store.gather_verify_window_f32(&ssd_reqs[..b * 16], &fp8_lut, ple_host)?;
         } else {
             for (si, &sl) in slots.iter().enumerate() {
-                let (mut p1, mut p2, pos0) = if sl == 0 {
+                let (mut p1, mut p2, pos0) = if !low_ir::ms_slot_is_extra_1115_ir(sl as u64) {
                     (self.ple_prev1, self.ple_prev2, self.pos)
                 } else {
                     let st = &self.extra_slots[sl - 1];
                     (st.ple_prev1, st.ple_prev2, st.pos)
                 };
-                if pos0 + m_per > self.max_ctx {
+                if !low_ir::ms_verify_slot_window_fits_1403_ir(
+                    pos0 as u64,
+                    m_per as u64,
+                    self.max_ctx as u64,
+                ) {
                     return Err(format!(
                         "slot {sl} pos {pos0}+{m_per} > max_ctx {}",
                         self.max_ctx
                     ));
                 }
                 slot_pos0_arr[si] = pos0 as i32;
-                for t in 0..m_per {
+                let mut t = 0usize;
+                while low_ir::ms_lt_u64_1403_ir(t as u64, m_per as u64) {
                     let row = si * m_per + t;
                     let tok = slot_tokens[si][t];
                     let s0 = tok as i64;
@@ -962,8 +1034,9 @@ impl Qwen4GpuEngine {
                     h_tok_meta[256 + row * 2] = tok as i32;
                     h_tok_meta[256 + row * 2 + 1] = (pos0 + t) as i32;
                     let dst = &mut ple_host[row * Q4_D..(row + 1) * Q4_D];
-                    for h in 0..16usize {
-                        let mixed = if h < 8 {
+                    let mut h = 0usize;
+                    while low_ir::ms_lt_u64_1403_ir(h as u64, 16) {
+                        let mixed = if low_ir::ms_lt_u64_1403_ir(h as u64, 8) {
                             s0.wrapping_mul(ple_m[0]) ^ s1.wrapping_mul(ple_m[1])
                         } else {
                             s0.wrapping_mul(ple_m[0])
@@ -978,21 +1051,27 @@ impl Qwen4GpuEngine {
                             let (data, is_fp8) = shards[shard_idx];
                             if is_fp8 {
                                 let row_u8 = &data[row_idx * 128..(row_idx + 1) * 128];
-                                for j in 0..128 {
+                                let mut j = 0usize;
+                                while low_ir::ms_lt_u64_1403_ir(j as u64, 128) {
                                     out_h[j] = fp8_lut[row_u8[j] as usize];
+                                    j += 1;
                                 }
                             } else {
                                 let off = row_idx * 256;
                                 let row_b = &data[off..off + 256];
-                                for j in 0..128 {
+                                let mut j = 0usize;
+                                while low_ir::ms_lt_u64_1403_ir(j as u64, 128) {
                                     let u = u16::from_le_bytes([row_b[j * 2], row_b[j * 2 + 1]]);
                                     out_h[j] = f32::from_bits((u as u32) << 16);
+                                    j += 1;
                                 }
                             }
                         } else {
                             ple_ref.read_row_f32(&self.sharded, shard_idx, row_idx, out_h)?;
                         }
+                        h += 1;
                     }
+                    t += 1;
                 }
             }
         }
@@ -1044,17 +1123,22 @@ impl Qwen4GpuEngine {
                 core::slice::from_raw_parts_mut(ms_scr.h_slot_ptrs.host_ptr as *mut u64, 121 * 32)
             };
             if let Some(ple) = &self.layers[1].ple {
-                for (s, &sl) in slots.iter().enumerate().take(c) {
-                    h_ptrs[s] = if sl == 0 {
+                let mut s = 0usize;
+                while low_ir::ms_lt_u64_1403_ir(s as u64, c as u64) {
+                    let sl = slots[s];
+                    h_ptrs[s] = if !low_ir::ms_slot_is_extra_1115_ir(sl as u64) {
                         ple.conv_hist4.ptr
                     } else {
                         self.extra_slots[sl - 1].ple_conv_hist4.ptr
                     };
+                    s += 1;
                 }
             }
             let mut gi_p = 0usize;
             let mut qi_p = 0usize;
-            for layer in &self.layers {
+            let mut li_p = 0usize;
+            while low_ir::ms_lt_u64_1403_ir(li_p as u64, self.layers.len() as u64) {
+                let layer = &self.layers[li_p];
                 match &layer.attn {
                     AttnLayerGpu::Gdn {
                         conv_state,
@@ -1062,17 +1146,21 @@ impl Qwen4GpuEngine {
                         ..
                     } => {
                         let base = (1 + gi_p * 2) * 32;
-                        for (s, &sl) in slots.iter().enumerate().take(c) {
-                            h_ptrs[base + s] = if sl == 0 {
+                        let mut s = 0usize;
+                        while low_ir::ms_lt_u64_1403_ir(s as u64, c as u64) {
+                            let sl = slots[s];
+                            h_ptrs[base + s] = if !low_ir::ms_slot_is_extra_1115_ir(sl as u64) {
                                 conv_state.ptr
                             } else {
                                 self.extra_slots[sl - 1].gdn_conv[gi_p].ptr
                             };
-                            h_ptrs[base + 32 + s] = if sl == 0 {
+                            h_ptrs[base + 32 + s] = if !low_ir::ms_slot_is_extra_1115_ir(sl as u64)
+                            {
                                 ssm_state.ptr
                             } else {
                                 self.extra_slots[sl - 1].gdn_ssm[gi_p].ptr
                             };
+                            s += 1;
                         }
                         gi_p += 1;
                     }
@@ -1086,8 +1174,10 @@ impl Qwen4GpuEngine {
                         ..
                     } => {
                         let base = (61 + qi_p * 6) * 32;
-                        for (s, &sl) in slots.iter().enumerate().take(c) {
-                            if sl == 0 {
+                        let mut s = 0usize;
+                        while low_ir::ms_lt_u64_1403_ir(s as u64, c as u64) {
+                            let sl = slots[s];
+                            if !low_ir::ms_slot_is_extra_1115_ir(sl as u64) {
                                 h_ptrs[base + s] = k_cache.ptr;
                                 h_ptrs[base + 32 + s] = v_cache.ptr;
                                 h_ptrs[base + 64 + s] =
@@ -1107,10 +1197,12 @@ impl Qwen4GpuEngine {
                                 h_ptrs[base + 128 + s] = es.qsa_idx_ring[qi_p].ptr;
                                 h_ptrs[base + 160 + s] = es.qsa_idx_blk[qi_p].ptr;
                             }
+                            s += 1;
                         }
                         qi_p += 1;
                     }
                 }
+                li_p += 1;
             }
         }
         let vsnap = self.ms_verify_snap.as_ref().unwrap();
@@ -1125,8 +1217,10 @@ impl Qwen4GpuEngine {
         let d_gdn_meta_u64 = vsnap.d_gdn_meta_u64.ptr;
         let h_slot_meta_ptr = vsnap.h_slot_meta.host_ptr as *mut i32;
         unsafe {
-            for (si, &p0) in slot_pos0_arr.iter().enumerate().take(c) {
-                *h_slot_meta_ptr.add(si) = p0;
+            let mut si = 0usize;
+            while low_ir::ms_lt_u64_1403_ir(si as u64, c as u64) {
+                *h_slot_meta_ptr.add(si) = slot_pos0_arr[si];
+                si += 1;
             }
             check_cu(
                 (self.ctx.api.cuMemcpyHtoDAsync_v2)(
@@ -1172,7 +1266,12 @@ impl Qwen4GpuEngine {
         };
         let any_sparse = slots.iter().any(|&sl| self.slot_pos(sl) + m_per > 2048);
         if let Some(df2) = &mut self.dflash2 {
-            if c >= 2 && m_per == crate::qwen4_dflash2::Q4_DF2_BLOCK {
+            if low_ir::ms_multi_slot_active_1403_ir(c as u64)
+                && low_ir::ms_eq_u64_1403_ir(
+                    m_per as u64,
+                    crate::qwen4_dflash2::Q4_DF2_BLOCK as u64,
+                )
+            {
                 df2.ensure_batch_scratch()?;
             }
         }
@@ -1784,7 +1883,8 @@ impl Qwen4GpuEngine {
                             let m_u = (m_i32 as usize).max(1);
                             let chunk_cap = if any_sparse { 32 } else { ms_scr.split_rows };
                             let rows_per_chunk = (chunk_cap / m_u).max(1) * m_u;
-                            for r0 in (0..b).step_by(rows_per_chunk) {
+                            let mut r0 = 0usize;
+                            while low_ir::ms_lt_u64_1403_ir(r0 as u64, b as u64) {
                                 let sub = (b - r0).min(rows_per_chunk);
                                 let mut sel_ptr: CUdeviceptr = 0;
                                 if any_sparse && index_qk_proj.is_some() {
@@ -1805,7 +1905,7 @@ impl Qwen4GpuEngine {
                                     ];
                                     let n_slots_sub = sub / m_u;
                                     let q_groups_per_slot = m_u.div_ceil(8);
-                                    if pfx_len > 0 {
+                                    if low_ir::ms_count_pos_1403_ir(pfx_len as u64) {
                                         let (_, _, _, _, mut pfx_ibk) =
                                             self.qsa_prefix_ptrs(pfx_owner, qi);
                                         let mut pfx_blks = (pfx_len / 4) as i32;
@@ -1870,14 +1970,15 @@ impl Qwen4GpuEngine {
                                     (&mut ki8 as *mut i32).cast(),
                                     (&mut sel_ptr as *mut CUdeviceptr).cast(),
                                 ];
-                                let (mut pk, mut pv, mut pks, mut pvs, _) = if pfx_len > 0 {
-                                    self.qsa_prefix_ptrs(pfx_owner, qi)
-                                } else {
-                                    (0, 0, 0, 0, 0)
-                                };
+                                let (mut pk, mut pv, mut pks, mut pvs, _) =
+                                    if low_ir::ms_count_pos_1403_ir(pfx_len as u64) {
+                                        self.qsa_prefix_ptrs(pfx_owner, qi)
+                                    } else {
+                                        (0, 0, 0, 0, 0)
+                                    };
                                 let mut plen_i32 = pfx_len as i32;
                                 if any_sparse && self.use_qsa_nvfp4_tc_decode() {
-                                    if pfx_len > 0 {
+                                    if low_ir::ms_count_pos_1403_ir(pfx_len as u64) {
                                         let mut ap: [*mut c_void; 17] = [
                                             (&mut qo as *mut CUdeviceptr).cast(),
                                             (&mut kc_ptrs as *mut CUdeviceptr).cast(),
@@ -1915,7 +2016,10 @@ impl Qwen4GpuEngine {
                                             &mut a2,
                                         )?;
                                     }
-                                } else if !any_sparse && m_u >= 4 && m_u.is_multiple_of(4) {
+                                } else if !any_sparse
+                                    && !low_ir::ms_lt_u64_1403_ir(m_u as u64, 4)
+                                    && m_u.is_multiple_of(4)
+                                {
                                     let mut a4: [*mut c_void; 16] = [
                                         (&mut qo as *mut CUdeviceptr).cast(),
                                         (&mut kc_ptrs as *mut CUdeviceptr).cast(),
@@ -1943,8 +2047,8 @@ impl Qwen4GpuEngine {
                                         &mut a4,
                                     )?;
                                 } else if !any_sparse
-                                    && pfx_len == 0
-                                    && m_u >= 2
+                                    && !low_ir::ms_count_pos_1403_ir(pfx_len as u64)
+                                    && !low_ir::ms_lt_u64_1403_ir(m_u as u64, 2)
                                     && m_u.is_multiple_of(2)
                                 {
                                     self.launch_pdl_3d(
@@ -1955,7 +2059,7 @@ impl Qwen4GpuEngine {
                                         256,
                                         &mut a2[..11],
                                     )?;
-                                } else if pfx_len > 0 {
+                                } else if low_ir::ms_count_pos_1403_ir(pfx_len as u64) {
                                     let mut ap: [*mut c_void; 17] = [
                                         (&mut qo as *mut CUdeviceptr).cast(),
                                         (&mut kc_ptrs as *mut CUdeviceptr).cast(),
@@ -2022,6 +2126,7 @@ impl Qwen4GpuEngine {
                                     256,
                                     &mut a3,
                                 )?;
+                                r0 += rows_per_chunk;
                             }
                             if let Some(pf_ref) = self.pf_scratch.as_ref() {
                                 if fuse_qsa_i8 {
@@ -2443,7 +2548,8 @@ impl Qwen4GpuEngine {
                     .enqueue_batch_slots_lm_head(slots, m_per, pf_x, argmax_c4, chunk_lim, true)?;
                 if !used_cert {
                     let logits_c4 = self.d_logits_c4.as_ref().ok_or("missing d_logits_c4")?.ptr;
-                    for off in (0..b).step_by(32) {
+                    let mut off = 0usize;
+                    while low_ir::ms_lt_u64_1403_ir(off as u64, b as u64) {
                         let sub = (b - off).min(32);
                         self.lm_head_launch(pf_x + (off * Q4_D * 4) as u64, logits_c4, sub as i32)?;
                         let mut lg = logits_c4;
@@ -2453,6 +2559,7 @@ impl Qwen4GpuEngine {
                             (&mut out as *mut CUdeviceptr).cast(),
                         ];
                         self.launch(self.fns.argmax_vocab, 1, sub as u32, 256, &mut a)?;
+                        off += 32;
                     }
                 }
                 if df2_aux_forked {
@@ -2507,27 +2614,35 @@ impl Qwen4GpuEngine {
 
         let mut results: Vec<(Vec<u32>, usize)> = Vec::with_capacity(c);
         let mut keeps = [1i32; 32];
-        for si in 0..c {
+        let mut si = 0usize;
+        while low_ir::ms_lt_u64_1403_ir(si as u64, c as u64) {
             let toks = slot_tokens[si];
             let base = si * m_per;
             let mut emitted = Vec::with_capacity(m_per);
             let mut k_keep = 0usize;
-            for j in 0..m_per {
+            let mut j = 0usize;
+            while low_ir::ms_lt_u64_1403_ir(j as u64, m_per as u64) {
                 let p = preds[base + j] as u32;
                 emitted.push(p);
                 k_keep = j + 1;
-                if j + 1 < m_per && p != toks[j + 1] {
+                if low_ir::ms_lt_u64_1403_ir((j + 1) as u64, m_per as u64)
+                    && !low_ir::ms_eq_u64_1403_ir(p as u64, toks[j + 1] as u64)
+                {
                     break;
                 }
+                j += 1;
             }
             keeps[si] = k_keep as i32;
             results.push((emitted, k_keep));
+            si += 1;
         }
 
         // 5. Commit accepted prefix `k_keep[si]` across PLE, 30 GDN layers, DFlash2 taps, and slot state!
         unsafe {
-            for (si, &kp) in keeps.iter().enumerate().take(c) {
-                *h_slot_meta_ptr.add(32 + si) = kp;
+            let mut si = 0usize;
+            while low_ir::ms_lt_u64_1403_ir(si as u64, c as u64) {
+                *h_slot_meta_ptr.add(32 + si) = keeps[si];
+                si += 1;
             }
             check_cu(
                 (self.ctx.api.cuMemcpyHtoDAsync_v2)(
@@ -2786,10 +2901,12 @@ impl Qwen4GpuEngine {
         if let Some(df2) = &mut self.dflash2 {
             df2.commit_tap_range_batch(slots, m_per, &keeps[..c])?;
         }
-        for (si, &sl) in slots.iter().enumerate() {
+        let mut si = 0usize;
+        while low_ir::ms_lt_u64_1403_ir(si as u64, c as u64) {
+            let sl = slots[si];
             let kk = keeps[si] as usize;
             let (p1_new, p2_new) = ple_hist_after[si][kk - 1];
-            let dst_hc = if sl == 0 {
+            let dst_hc = if !low_ir::ms_slot_is_extra_1115_ir(sl as u64) {
                 self.pos += kk;
                 self.has_decode_tokens = true;
                 self.ple_prev1 = p1_new;
@@ -2814,6 +2931,7 @@ impl Qwen4GpuEngine {
                     "DtoD(ms_vf_hc_keep)",
                 )?;
             }
+            si += 1;
         }
         Ok(results)
     }
@@ -2888,13 +3006,17 @@ impl Qwen4GpuEngine {
             }
         };
         if all_suffix_hit {
-            for (si, toks_opt) in suffix_overlay.into_iter().enumerate() {
-                let toks = toks_opt.unwrap_or_default();
+            let mut si = 0usize;
+            while low_ir::ms_lt_u64_1403_ir(si as u64, suffix_overlay.len() as u64) {
+                let toks = suffix_overlay[si].as_deref().unwrap_or(&[]);
                 max_drafted = max_drafted.max(toks.len());
                 all_toks[si][0] = cur_toks[si];
-                for j in 0..k {
+                let mut j = 0usize;
+                while low_ir::ms_lt_u64_1403_ir(j as u64, k as u64) {
                     all_toks[si][1 + j] = toks.get(j).copied().unwrap_or(cur_toks[si]);
+                    j += 1;
                 }
+                si += 1;
             }
         } else {
             let mode_923 = self.slot_masks.partial_suffix_mode_923;
@@ -2916,7 +3038,9 @@ impl Qwen4GpuEngine {
                 )?;
             } else {
                 let mut ns = [0usize; 32];
-                for (si, &sl) in slots.iter().enumerate() {
+                let mut si = 0usize;
+                while low_ir::ms_lt_u64_1403_ir(si as u64, c as u64) {
+                    let sl = slots[si];
                     df2.select_seq(sl)?;
                     ns[si] = df2.enqueue_draft_nosync(
                         embed_ptr,
@@ -2926,9 +3050,12 @@ impl Qwen4GpuEngine {
                         k,
                         false,
                     )?;
+                    si += 1;
                 }
                 self.ctx.sync_compute()?;
-                for (si, &sl) in slots.iter().enumerate() {
+                let mut si = 0usize;
+                while low_ir::ms_lt_u64_1403_ir(si as u64, c as u64) {
+                    let sl = slots[si];
                     df2.select_seq(sl)?;
                     let (toks, _, _, _) = df2.read_draft_out_after_sync(ns[si]);
                     let chosen = suffix_overlay
@@ -2937,9 +3064,12 @@ impl Qwen4GpuEngine {
                         .unwrap_or(toks.as_slice());
                     max_drafted = max_drafted.max(chosen.len());
                     all_toks[si][0] = cur_toks[si];
-                    for j in 0..k {
+                    let mut j = 0usize;
+                    while low_ir::ms_lt_u64_1403_ir(j as u64, k as u64) {
                         all_toks[si][1 + j] = chosen.get(j).copied().unwrap_or(cur_toks[si]);
+                        j += 1;
                     }
+                    si += 1;
                 }
                 df2.select_seq(0)?;
             }
@@ -2960,290 +3090,6 @@ impl Qwen4GpuEngine {
     /// Queries `(free_vram_bytes, total_vram_bytes)` on this engine's CUDA context (`#861`).
     pub fn vram_mem_info(&self) -> Result<(usize, usize), String> {
         self.ctx.mem_info()
-    }
-
-    /// Streams an evicted slot's full `[0..pos)` QSA KV + non-KV state directly from GPU to
-    /// `StreamingDiskParkStore` in `<= 32 MiB` bounded staging chunks (`#846`), avoiding any
-    /// multi-GiB Host-RAM snapshot materialization while emitting bit-exact `Q4KVPK01 || Q4RECP01`
-    /// wire bytes (`0-ULP` identical to `park_slot_snapshot_with_buf`).
-    pub fn stream_park_slot_to_disk(
-        &mut self,
-        slot: usize,
-        mode: crate::sticky_slot::GdnRestQuantMode,
-        store: &mut crate::nvme_prefix_cache::StreamingDiskParkStore,
-        key: crate::sticky_slot::PromptParkKey,
-        tokens: Vec<u32>,
-        on_yield: impl FnMut(crate::nvme_prefix_cache::StreamingEvictProgress) -> Result<(), String>,
-    ) -> Result<crate::nvme_prefix_cache::StreamingEvictReceipt, String> {
-        if !low_ir::ms_slot_in_bounds_1115_ir(slot as u64, self.num_slots() as u64) {
-            return Err(format!("slot {slot} out of range"));
-        }
-        self.ctx.bind_current()?;
-        self.sync_pending_gdn_commit()?;
-        self.ctx.sync_compute()?;
-        if low_ir::ms_needs_canonical_ssm_parity_1115_ir(self.ssm_parity as u64) {
-            self.ensure_canonical_ssm_parity()?;
-        }
-        if low_ir::ms_slot_is_extra_1115_ir(slot as u64) {
-            if let Some(df2) = &mut self.dflash2 {
-                let _ = df2.select_seq(slot);
-            }
-            self.swap_slot_state(slot);
-        }
-
-        enum StreamSeg {
-            Host(Vec<u8>),
-            Device { ptr: CUdeviceptr, len: usize },
-        }
-        impl StreamSeg {
-            fn len(&self) -> usize {
-                match self {
-                    Self::Host(v) => v.len(),
-                    Self::Device { len, .. } => *len,
-                }
-            }
-        }
-
-        let res = (|| -> Result<crate::nvme_prefix_cache::StreamingEvictReceipt, String> {
-            let pos = self.pos;
-            let row_bytes = match self.kv_mode {
-                2 => 2 * 128,
-                1 => 2 * 256,
-                _ => 2 * 256 * 2,
-            };
-            let sc_row_bytes = match self.kv_mode {
-                2 => 2 * 8 * 2,
-                1 => 4,
-                _ => 0,
-            };
-            let kv_slice_bytes = pos
-                .checked_mul(row_bytes)
-                .ok_or_else(|| "Q4KVPK01 kv_slice_bytes overflow".to_string())?;
-            let sc_slice_bytes = pos
-                .checked_mul(sc_row_bytes)
-                .ok_or_else(|| "Q4KVPK01 sc_slice_bytes overflow".to_string())?;
-            let blk_slice_bytes = (pos >> 2)
-                .checked_mul(256)
-                .ok_or_else(|| "Q4KVPK01 blk_slice_bytes overflow".to_string())?;
-
-            let mut qsa_layers = 0usize;
-            let mut scale_slices = 0usize;
-            for layer in &self.layers {
-                if let AttnLayerGpu::Qsa {
-                    k_scales, v_scales, ..
-                } = &layer.attn
-                {
-                    qsa_layers += 1;
-                    if sc_slice_bytes > 0 {
-                        if k_scales.is_some() {
-                            scale_slices += 1;
-                        }
-                        if v_scales.is_some() {
-                            scale_slices += 1;
-                        }
-                    }
-                }
-            }
-            let kv_exact_bytes = crate::sticky_slot::qwen4_park_kv_exact_bytes(
-                pos,
-                qsa_layers,
-                scale_slices,
-                self.kv_mode as u32,
-            )
-            .ok_or_else(|| "Q4KVPK01 snapshot byte size overflow".to_string())?;
-
-            let mut segs: Vec<StreamSeg> = Vec::with_capacity(qsa_layers * 5 + 36);
-            let mut kv_hdr = Vec::with_capacity(24);
-            kv_hdr.extend_from_slice(b"Q4KVPK01");
-            kv_hdr.extend_from_slice(&(pos as u64).to_le_bytes());
-            kv_hdr.extend_from_slice(&(self.kv_mode as u32).to_le_bytes());
-            kv_hdr.extend_from_slice(&(qsa_layers as u32).to_le_bytes());
-            segs.push(StreamSeg::Host(kv_hdr));
-
-            for layer in &self.layers {
-                if let AttnLayerGpu::Qsa {
-                    k_cache,
-                    v_cache,
-                    k_scales,
-                    v_scales,
-                    idx_block_k,
-                    ..
-                } = &layer.attn
-                {
-                    if kv_slice_bytes > 0 {
-                        segs.push(StreamSeg::Device {
-                            ptr: k_cache.ptr,
-                            len: kv_slice_bytes,
-                        });
-                        segs.push(StreamSeg::Device {
-                            ptr: v_cache.ptr,
-                            len: kv_slice_bytes,
-                        });
-                    }
-                    if sc_slice_bytes > 0 {
-                        if let Some(ks) = k_scales {
-                            segs.push(StreamSeg::Device {
-                                ptr: ks.ptr,
-                                len: sc_slice_bytes,
-                            });
-                        }
-                        if let Some(vs) = v_scales {
-                            segs.push(StreamSeg::Device {
-                                ptr: vs.ptr,
-                                len: sc_slice_bytes,
-                            });
-                        }
-                    }
-                    if blk_slice_bytes > 0 {
-                        segs.push(StreamSeg::Device {
-                            ptr: idx_block_k.ptr,
-                            len: blk_slice_bytes,
-                        });
-                    }
-                }
-            }
-
-            // Build `Q4RECP01` segments without allocating the 60 MiB ExactFp32 `ssm_blob`!
-            let (conv_f32, extra) = self.capture_active_conv_and_extra()?;
-            let df2_ring_blob = if let Some(df2) = &self.dflash2 {
-                df2.snapshot_cur_seq_ring()?
-            } else {
-                Vec::new()
-            };
-            let rec_exact_bytes: usize;
-            if mode == crate::sticky_slot::GdnRestQuantMode::ExactFp32 {
-                let layer_bytes = mode.compressed_bytes(32 * 128, 128);
-                let gdn_ptrs: Vec<CUdeviceptr> = self
-                    .layers
-                    .iter()
-                    .filter_map(|l| match &l.attn {
-                        AttnLayerGpu::Gdn { ssm_state, .. } => Some(ssm_state.ptr),
-                        _ => None,
-                    })
-                    .collect();
-                let ssm_bytes = gdn_ptrs
-                    .len()
-                    .checked_mul(layer_bytes)
-                    .ok_or_else(|| "Q4RECP01 ssm_bytes overflow".to_string())?;
-                rec_exact_bytes = crate::sticky_slot::qwen4_park_rec_exact_bytes(
-                    ssm_bytes,
-                    conv_f32.len(),
-                    extra.len(),
-                    df2_ring_blob.len(),
-                )
-                .ok_or_else(|| "Q4RECP01 snapshot byte size overflow".to_string())?;
-                let mut rec_hdr = Vec::with_capacity(16);
-                rec_hdr.extend_from_slice(b"Q4RECP01");
-                rec_hdr.extend_from_slice(&(ssm_bytes as u64).to_le_bytes());
-                segs.push(StreamSeg::Host(rec_hdr));
-                for ptr in gdn_ptrs {
-                    segs.push(StreamSeg::Device {
-                        ptr,
-                        len: layer_bytes,
-                    });
-                }
-            } else {
-                let (ssm_blob, _) = self.park_gdn_states_resting(mode)?;
-                rec_exact_bytes = crate::sticky_slot::qwen4_park_rec_exact_bytes(
-                    ssm_blob.len(),
-                    conv_f32.len(),
-                    extra.len(),
-                    df2_ring_blob.len(),
-                )
-                .ok_or_else(|| "Q4RECP01 snapshot byte size overflow".to_string())?;
-                let mut rec_hdr = Vec::with_capacity(16);
-                rec_hdr.extend_from_slice(b"Q4RECP01");
-                rec_hdr.extend_from_slice(&(ssm_blob.len() as u64).to_le_bytes());
-                segs.push(StreamSeg::Host(rec_hdr));
-                segs.push(StreamSeg::Host(ssm_blob));
-            }
-
-            let tail_cap = 16
-                + conv_f32.len() * 4
-                + extra.len()
-                + if df2_ring_blob.is_empty() {
-                    0
-                } else {
-                    8 + df2_ring_blob.len()
-                };
-            let mut rec_tail = Vec::with_capacity(tail_cap);
-            rec_tail.extend_from_slice(&((conv_f32.len() * 4) as u64).to_le_bytes());
-            for &v in &conv_f32 {
-                rec_tail.extend_from_slice(&v.to_le_bytes());
-            }
-            rec_tail.extend_from_slice(&(extra.len() as u64).to_le_bytes());
-            rec_tail.extend_from_slice(&extra);
-            if !df2_ring_blob.is_empty() {
-                rec_tail.extend_from_slice(&(df2_ring_blob.len() as u64).to_le_bytes());
-                rec_tail.extend_from_slice(&df2_ring_blob);
-            }
-            segs.push(StreamSeg::Host(rec_tail));
-
-            // Precompute prefix offsets for O(log N) chunk-slice lookups across segments.
-            let mut seg_starts = Vec::with_capacity(segs.len());
-            let mut cursor = 0usize;
-            for seg in &segs {
-                seg_starts.push(cursor);
-                cursor = cursor
-                    .checked_add(seg.len())
-                    .ok_or_else(|| "stream_park_slot_to_disk byte offset overflow".to_string())?;
-            }
-            debug_assert_eq!(cursor, kv_exact_bytes + rec_exact_bytes);
-
-            let pure_prefill_verified = !self.slot_has_decode_tokens(0);
-            let api_d2h = self.ctx.api.cuMemcpyDtoH_v2;
-            store.stream_park_seekable_byte_stream_with_checkpoints_and_purity(
-                key,
-                tokens,
-                kv_exact_bytes,
-                rec_exact_bytes,
-                &[],
-                pure_prefill_verified,
-                |mut stream_off, dst| {
-                    let mut dst_off = 0usize;
-                    let mut seg_idx = seg_starts
-                        .partition_point(|&s| s <= stream_off)
-                        .saturating_sub(1);
-                    while dst_off < dst.len() {
-                        let seg = &segs[seg_idx];
-                        let seg_off = stream_off - seg_starts[seg_idx];
-                        let avail = seg.len() - seg_off;
-                        let take = (dst.len() - dst_off).min(avail);
-                        match seg {
-                            StreamSeg::Host(buf) => {
-                                dst[dst_off..dst_off + take]
-                                    .copy_from_slice(&buf[seg_off..seg_off + take]);
-                            }
-                            StreamSeg::Device { ptr, .. } => unsafe {
-                                check_cu(
-                                    (api_d2h)(
-                                        dst[dst_off..dst_off + take].as_mut_ptr().cast(),
-                                        ptr + seg_off as u64,
-                                        take,
-                                    ),
-                                    "cuMemcpyDtoH(q4_stream_disk_park)",
-                                )?;
-                            },
-                        }
-                        dst_off += take;
-                        stream_off += take;
-                        if seg_off + take == seg.len() {
-                            seg_idx += 1;
-                        }
-                    }
-                    Ok(())
-                },
-                on_yield,
-            )
-        })();
-
-        if slot != 0 {
-            self.swap_slot_state(slot);
-            if let Some(df2) = &mut self.dflash2 {
-                let _ = df2.select_seq(0);
-            }
-        }
-        res
     }
 }
 

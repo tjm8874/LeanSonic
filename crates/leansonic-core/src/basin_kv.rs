@@ -27,8 +27,9 @@ pub const DEFAULT_Q38_LOCAL_WINDOW: usize =
     crate::generated_spec::BASIN_KV_DEFAULT_Q38_LOCAL_WINDOW_SSOT;
 /// Default sparse block granularity (`32` tokens/block, `BasinKv.lean` SSOT).
 pub const DEFAULT_BLOCK_SIZE: usize = crate::generated_spec::BASIN_KV_DEFAULT_BLOCK_SIZE_SSOT;
-/// Default Partial-RoPE / NoPE subspace radius weight (`alpha = 0.25`).
-pub const DEFAULT_ALPHA: f32 = 0.25;
+/// Default Partial-RoPE / NoPE subspace radius weight (`alpha = 1/4 = 0.25`, `BasinKv.lean` SSOT).
+pub const DEFAULT_ALPHA: f32 = crate::generated_spec::BASIN_KV_ALPHA_NUM_1403_SSOT
+    / crate::generated_spec::BASIN_KV_ALPHA_DEN_1403_SSOT;
 /// Default Host RAM offload budget (`8 GiB`, `BasinKv.lean` SSOT).
 pub const DEFAULT_HOST_BUDGET_BYTES: usize =
     crate::generated_spec::BASIN_KV_DEFAULT_HOST_BUDGET_BYTES_SSOT;
@@ -101,28 +102,39 @@ impl AuthorityKvMask {
         let mut has_demoted = vec![false; n_blocks];
 
         for span in spans {
-            if span.start >= span.end {
+            if !crate::generated_low_ir::basin_span_nonempty_1403_ir(
+                span.start as u64,
+                span.end as u64,
+            ) {
                 continue;
             }
             let b0 = span.start / bs;
             let b1 = (span.end - 1) / bs;
-            for blk in b0..=b1 {
+            let mut blk = b0;
+            while crate::generated_low_ir::basin_bound_lt_1403_ir(blk as u64, (b1 + 1) as u64) {
                 match span.tier {
                     AuthorityTier::Protected => has_protected[blk] = true,
                     AuthorityTier::Normal => has_normal[blk] = true,
                     AuthorityTier::Demoted => has_demoted[blk] = true,
                 }
+                blk += 1;
             }
         }
 
         let mut protected_blocks = Vec::new();
         let mut demoted_blocks = Vec::new();
-        for blk in 0..n_blocks {
-            if has_protected[blk] {
-                protected_blocks.push(blk);
-            } else if has_demoted[blk] && !has_normal[blk] {
-                demoted_blocks.push(blk);
+        let mut blk = 0usize;
+        while crate::generated_low_ir::basin_bound_lt_1403_ir(blk as u64, n_blocks as u64) {
+            match crate::generated_low_ir::basin_authority_block_class_1403_ir(
+                has_protected[blk],
+                has_demoted[blk],
+                has_normal[blk],
+            ) {
+                1 => protected_blocks.push(blk),
+                2 => demoted_blocks.push(blk),
+                _ => {}
             }
+            blk += 1;
         }
 
         Self {
@@ -158,7 +170,13 @@ impl AuthorityKvMask {
         self.protected_blocks
             .iter()
             .copied()
-            .filter(|&blk| blk >= sink_blocks && blk < cand_end)
+            .filter(|&blk| {
+                crate::generated_low_ir::basin_authority_cand_in_range_1403_ir(
+                    blk as u64,
+                    sink_blocks as u64,
+                    cand_end as u64,
+                )
+            })
             .take(cap)
             .collect()
     }
@@ -330,10 +348,12 @@ pub fn nextafter_neg_inf(x: f32) -> f32 {
 /// Sweeps right-to-left (`b = n-2 ..= 0`) so each block `b` propagates strictly 1 hop to `b + 1`
 /// (preventing multi-hop cascading), matching `BasinKv.lean`'s `propagateOneHop`.
 pub fn propagate_one_hop_f32(scores: &mut [f32]) {
-    if scores.len() < 2 {
+    if !crate::generated_low_ir::basin_one_hop_applicable_1403_ir(scores.len() as u64) {
         return;
     }
-    for b in (0..scores.len() - 1).rev() {
+    let mut b = scores.len() - 1;
+    while crate::generated_low_ir::basin_bound_lt_1403_ir(0, b as u64) {
+        b -= 1;
         let boosted = nextafter_neg_inf(scores[b]);
         if boosted > scores[b + 1] {
             scores[b + 1] = boosted;
@@ -347,23 +367,28 @@ pub fn fwht_orthonormal(x: &mut [f32]) {
     let n = x.len();
     debug_assert!(n.is_power_of_two() && n >= 2);
     let mut h = 1usize;
-    while h < n {
+    while crate::generated_low_ir::basin_bound_lt_1403_ir(h as u64, n as u64) {
         let step = h << 1;
         let mut i = 0usize;
-        while i < n {
-            for j in i..i + h {
+        while crate::generated_low_ir::basin_bound_lt_1403_ir(i as u64, n as u64) {
+            let mut j = i;
+            let j_end = i + h;
+            while crate::generated_low_ir::basin_bound_lt_1403_ir(j as u64, j_end as u64) {
                 let u = x[j];
                 let v = x[j + h];
                 x[j] = u + v;
                 x[j + h] = u - v;
+                j += 1;
             }
             i += step;
         }
         h = step;
     }
     let inv_sqrt = 1.0f32 / (n as f32).sqrt();
-    for v in x.iter_mut() {
-        *v *= inv_sqrt;
+    let mut xi = 0usize;
+    while crate::generated_low_ir::basin_bound_lt_1403_ir(xi as u64, x.len() as u64) {
+        x[xi] *= inv_sqrt;
+        xi += 1;
     }
 }
 
@@ -371,19 +396,25 @@ pub fn fwht_orthonormal(x: &mut [f32]) {
 #[inline]
 fn quantize_sym_i4(src: &[f32], out_packed: &mut [u8]) -> f32 {
     let mut amax = 0.0f32;
-    for &v in src {
-        amax = amax.max(v.abs());
+    let mut si = 0usize;
+    while crate::generated_low_ir::basin_bound_lt_1403_ir(si as u64, src.len() as u64) {
+        amax = amax.max(src[si].abs());
+        si += 1;
     }
     if !amax.is_finite() || amax <= 1e-30 {
         out_packed.fill(0x88);
         return 0.0;
     }
-    let scale = amax / 7.0;
-    let inv = 7.0 / amax;
-    for (i, dst) in out_packed.iter_mut().enumerate() {
-        let q0 = (src[2 * i] * inv).round().clamp(-7.0, 7.0) as i32 + 8;
-        let q1 = (src[2 * i + 1] * inv).round().clamp(-7.0, 7.0) as i32 + 8;
-        *dst = ((q0 as u8) & 0x0F) | (((q1 as u8) & 0x0F) << 4);
+    let max_q = crate::generated_spec::BASIN_KV_SYMI4_MAX_1403_SSOT;
+    let bias = crate::generated_spec::BASIN_KV_SYMI4_BIAS_1403_SSOT;
+    let scale = amax / max_q;
+    let inv = max_q / amax;
+    let mut i = 0usize;
+    while crate::generated_low_ir::basin_bound_lt_1403_ir(i as u64, out_packed.len() as u64) {
+        let q0 = (src[2 * i] * inv).round().clamp(-max_q, max_q) as i32 + bias;
+        let q1 = (src[2 * i + 1] * inv).round().clamp(-max_q, max_q) as i32 + bias;
+        out_packed[i] = ((q0 as u8) & 0x0F) | (((q1 as u8) & 0x0F) << 4);
+        i += 1;
     }
     scale
 }
@@ -394,11 +425,15 @@ fn dot_f32_sym_i4(q: &[f32], packed: &[u8], scale: f32) -> f32 {
     if scale == 0.0 {
         return 0.0;
     }
+    let bias = crate::generated_spec::BASIN_KV_SYMI4_BIAS_1403_SSOT;
     let mut acc = 0.0f32;
-    for (i, &byte) in packed.iter().enumerate() {
-        let c0 = ((byte & 0x0F) as i32 - 8) as f32;
-        let c1 = (((byte >> 4) & 0x0F) as i32 - 8) as f32;
+    let mut i = 0usize;
+    while crate::generated_low_ir::basin_bound_lt_1403_ir(i as u64, packed.len() as u64) {
+        let byte = packed[i];
+        let c0 = ((byte & 0x0F) as i32 - bias) as f32;
+        let c1 = (((byte >> 4) & 0x0F) as i32 - bias) as f32;
         acc += q[2 * i] * c0 + q[2 * i + 1] * c1;
+        i += 1;
     }
     acc * scale
 }
@@ -427,29 +462,47 @@ impl SphereBlock {
         } else {
             1.0 / (keys.len() as f32)
         };
-        for k in keys {
-            for (c, &v) in centroid.iter_mut().zip(k.iter()) {
-                *c += v;
+        let mut ki = 0usize;
+        while crate::generated_low_ir::basin_bound_lt_1403_ir(ki as u64, keys.len() as u64) {
+            let k = keys[ki];
+            let mut ci = 0usize;
+            while crate::generated_low_ir::basin_bound_lt_1403_ir(
+                ci as u64,
+                centroid.len().min(k.len()) as u64,
+            ) {
+                centroid[ci] += k[ci];
+                ci += 1;
             }
+            ki += 1;
         }
-        for c in &mut centroid {
-            *c *= inv_n;
+        let mut ci = 0usize;
+        while crate::generated_low_ir::basin_bound_lt_1403_ir(ci as u64, centroid.len() as u64) {
+            centroid[ci] *= inv_n;
+            ci += 1;
         }
         let mut r_rope = 0.0f32;
         let mut r_nope = 0.0f32;
-        for k in keys {
+        let rope_lim = rope_dim.min(head_dim);
+        let mut ki = 0usize;
+        while crate::generated_low_ir::basin_bound_lt_1403_ir(ki as u64, keys.len() as u64) {
+            let k = keys[ki];
             let mut d2_rope = 0.0f32;
-            for i in 0..rope_dim.min(head_dim) {
+            let mut i = 0usize;
+            while crate::generated_low_ir::basin_bound_lt_1403_ir(i as u64, rope_lim as u64) {
                 let d = k[i] - centroid[i];
                 d2_rope += d * d;
+                i += 1;
             }
             let mut d2_nope = 0.0f32;
-            for i in rope_dim.min(head_dim)..head_dim {
-                let d = k[i] - centroid[i];
+            let mut j = rope_lim;
+            while crate::generated_low_ir::basin_bound_lt_1403_ir(j as u64, head_dim as u64) {
+                let d = k[j] - centroid[j];
                 d2_nope += d * d;
+                j += 1;
             }
             r_rope = r_rope.max(d2_rope.sqrt());
             r_nope = r_nope.max(d2_nope.sqrt());
+            ki += 1;
         }
         fwht_orthonormal(&mut centroid);
         let mut centroid_q4 = vec![0u8; head_dim / 2];
@@ -482,7 +535,7 @@ pub fn f32_to_bf16_bits(x: f32) -> u16 {
     let bits = x.to_bits();
     let exp = (bits >> 23) & 0xFF;
     let frac = bits & 0x007F_FFFF;
-    if exp == 255 && frac != 0 {
+    if exp == crate::generated_spec::BASIN_KV_F32_EXP_INF_NAN_1403_SSOT && frac != 0 {
         return ((bits >> 16) as u16) | 0x0040;
     }
     let lsb = (bits >> 16) & 1;
@@ -496,24 +549,24 @@ pub fn f16_bits_to_f32(h: u16) -> f32 {
     let sign = ((h as u32) & 0x8000) << 16;
     let exp = ((h as u32) >> 10) & 0x1F;
     let frac = (h as u32) & 0x03FF;
-    let bits = if exp == 0 {
-        if frac == 0 {
-            sign
-        } else {
-            // Subnormal binary16
-            let mut e = 127 - 14;
-            let mut f = frac;
-            while (f & 0x0400) == 0 {
-                f <<= 1;
-                e -= 1;
+    let bits = match crate::generated_low_ir::basin_f16_exp_class_1403_ir(exp as u64) {
+        0 => {
+            if !crate::generated_low_ir::basin_bound_lt_1403_ir(0, frac as u64) {
+                sign
+            } else {
+                // Subnormal binary16
+                let mut e = 127 - 14;
+                let mut f = frac;
+                while (f & 0x0400) == 0 {
+                    f <<= 1;
+                    e -= 1;
+                }
+                f &= 0x03FF;
+                sign | (e << 23) | (f << 13)
             }
-            f &= 0x03FF;
-            sign | (e << 23) | (f << 13)
         }
-    } else if exp == 31 {
-        sign | 0x7F80_0000 | (frac << 13)
-    } else {
-        sign | ((exp + (127 - 15)) << 23) | (frac << 13)
+        1 => sign | 0x7F80_0000 | (frac << 13),
+        _ => sign | ((exp + (127 - 15)) << 23) | (frac << 13),
     };
     f32::from_bits(bits)
 }
@@ -525,14 +578,17 @@ pub fn f32_to_f16_bits(x: f32) -> u16 {
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exp = ((bits >> 23) & 0xFF) as i32;
     let frac = bits & 0x007F_FFFF;
-    if exp == 255 {
-        if frac != 0 {
+    if crate::generated_low_ir::ms_eq_u64_1403_ir(
+        exp as u64,
+        crate::generated_spec::BASIN_KV_F32_EXP_INF_NAN_1403_SSOT as u64,
+    ) {
+        if crate::generated_low_ir::ms_count_pos_1403_ir(frac as u64) {
             return sign | 0x7E00;
         }
         return sign | 0x7C00;
     }
     let new_exp = exp - 127 + 15;
-    if new_exp >= 31 {
+    if !crate::generated_low_ir::basin_bound_lt_1403_ir(new_exp.max(0) as u64, 31) {
         return sign | 0x7C00;
     }
     if new_exp <= 0 {
@@ -546,9 +602,9 @@ pub fn f32_to_f16_bits(x: f32) -> u16 {
         return sign | (rounded as u16);
     }
     let rounded = frac + 0x0000_0FFF + ((frac >> 13) & 1);
-    if rounded >= 0x0080_0000 {
+    if !crate::generated_low_ir::basin_bound_lt_1403_ir(rounded as u64, 0x0080_0000) {
         let e = new_exp + 1;
-        if e >= 31 {
+        if !crate::generated_low_ir::basin_bound_lt_1403_ir(e as u64, 31) {
             return sign | 0x7C00;
         }
         return sign | ((e as u16) << 10);
@@ -630,8 +686,10 @@ impl BasinKvHostSlot {
     /// Current Host RAM footprint in bytes (codes + scales + `SphereIndex`).
     pub fn host_bytes_used(&self) -> usize {
         let code_bytes = self.k_codes.len() + self.v_codes.len();
-        let scale_bytes = (self.k_scales.len() + self.v_scales.len()) * 4;
-        let idx_bytes = self.sphere_blocks.len() * (self.head_dim / 2 + 12);
+        let scale_bytes = (self.k_scales.len() + self.v_scales.len())
+            * crate::generated_spec::BASIN_KV_SCALE_BYTES_1403_SSOT;
+        let idx_bytes = self.sphere_blocks.len()
+            * (self.head_dim / 2 + crate::generated_spec::BASIN_KV_SPHERE_META_BYTES_1403_SSOT);
         code_bytes + scale_bytes + idx_bytes
     }
 
@@ -656,8 +714,14 @@ impl BasinKvHostSlot {
         debug_assert_eq!(v_f16.len(), n_toks * row_elems);
 
         let per_tok_code_bytes = self.n_kv * self.head_code_bytes();
-        let add_bytes = n_toks * (2 * per_tok_code_bytes + 2 * self.n_kv * 4);
-        if self.host_bytes_used().saturating_add(add_bytes) > self.cfg.host_budget_bytes {
+        let add_bytes = n_toks
+            * (2 * per_tok_code_bytes
+                + 2 * self.n_kv * crate::generated_spec::BASIN_KV_SCALE_BYTES_1403_SSOT);
+        if !crate::generated_low_ir::basin_host_budget_fits_1403_ir(
+            self.host_bytes_used() as u64,
+            add_bytes as u64,
+            self.cfg.host_budget_bytes as u64,
+        ) {
             return Err(format!(
                 "BasinKV host RAM budget exceeded ({} + {} > {} bytes)",
                 self.host_bytes_used(),
@@ -675,17 +739,24 @@ impl BasinKvHostSlot {
         let mut tmp_v = vec![0.0f32; self.head_dim];
         let mut qbuf = vec![0u8; self.head_code_bytes()];
 
-        for t in 0..n_toks {
+        let mut t = 0usize;
+        while crate::generated_low_ir::basin_bound_lt_1403_ir(t as u64, n_toks as u64) {
             let row_off = t * row_elems;
             let pend_off = self.pending_count * row_elems;
-            for h in 0..self.n_kv {
+            let mut h = 0usize;
+            while crate::generated_low_ir::basin_bound_lt_1403_ir(h as u64, self.n_kv as u64) {
                 let h_off = row_off + h * self.head_dim;
-                for d in 0..self.head_dim {
+                let mut d = 0usize;
+                while crate::generated_low_ir::basin_bound_lt_1403_ir(
+                    d as u64,
+                    self.head_dim as u64,
+                ) {
                     let kf = f16_bits_to_f32(k_f16[h_off + d]);
                     let vf = f16_bits_to_f32(v_f16[h_off + d]);
                     tmp_k[d] = kf;
                     tmp_v[d] = vf;
                     self.pending_k_f32[pend_off + h * self.head_dim + d] = kf;
+                    d += 1;
                 }
                 let ks = self.encode_vec(&mut tmp_k, &mut qbuf);
                 self.k_codes.extend_from_slice(&qbuf);
@@ -694,26 +765,38 @@ impl BasinKvHostSlot {
                 let vs = self.encode_vec(&mut tmp_v, &mut qbuf);
                 self.v_codes.extend_from_slice(&qbuf);
                 self.v_scales.push(vs);
+                h += 1;
             }
             self.total_tokens += 1;
             self.pending_count += 1;
 
-            if self.pending_count == self.cfg.block_size {
+            if crate::generated_low_ir::basin_pending_block_ready_1403_ir(
+                self.pending_count as u64,
+                self.cfg.block_size as u64,
+            ) {
                 let mut refs: Vec<&[f32]> = Vec::with_capacity(self.cfg.block_size);
-                for h in 0..self.n_kv {
+                let mut h = 0usize;
+                while crate::generated_low_ir::basin_bound_lt_1403_ir(h as u64, self.n_kv as u64) {
                     refs.clear();
-                    for bt in 0..self.cfg.block_size {
+                    let mut bt = 0usize;
+                    while crate::generated_low_ir::basin_bound_lt_1403_ir(
+                        bt as u64,
+                        self.cfg.block_size as u64,
+                    ) {
                         let start = (bt * self.n_kv + h) * self.head_dim;
                         refs.push(&self.pending_k_f32[start..start + self.head_dim]);
+                        bt += 1;
                     }
                     self.sphere_blocks.push(SphereBlock::build(
                         &refs,
                         self.head_dim,
                         self.rope_dim,
                     ));
+                    h += 1;
                 }
                 self.pending_count = 0;
             }
+            t += 1;
         }
         Ok(())
     }
@@ -723,17 +806,23 @@ impl BasinKvHostSlot {
         match self.cfg.host_format {
             HostKvFormat::Int8 => {
                 let mut amax = 0.0f32;
-                for &v in vec.iter() {
-                    amax = amax.max(v.abs());
+                let mut vi = 0usize;
+                while crate::generated_low_ir::basin_bound_lt_1403_ir(vi as u64, vec.len() as u64) {
+                    amax = amax.max(vec[vi].abs());
+                    vi += 1;
                 }
                 if !amax.is_finite() || amax <= 1e-30 {
                     out.fill(0);
                     return 0.0;
                 }
-                let scale = amax / 127.0;
-                let inv = 127.0 / amax;
-                for (dst, &v) in out.iter_mut().zip(vec.iter()) {
-                    *dst = (v * inv).round().clamp(-127.0, 127.0) as i8 as u8;
+                let max_i8 = crate::generated_spec::BASIN_KV_SYMI8_MAX_1403_SSOT;
+                let scale = amax / max_i8;
+                let inv = max_i8 / amax;
+                let mut vi = 0usize;
+                let lim = out.len().min(vec.len());
+                while crate::generated_low_ir::basin_bound_lt_1403_ir(vi as u64, lim as u64) {
+                    out[vi] = (vec[vi] * inv).round().clamp(-max_i8, max_i8) as i8 as u8;
+                    vi += 1;
                 }
                 scale
             }
@@ -752,19 +841,30 @@ impl BasinKvHostSlot {
         }
         match self.cfg.host_format {
             HostKvFormat::Int8 => {
-                for (dst, &c) in out_f16.iter_mut().zip(codes.iter()) {
-                    *dst = f32_to_f16_bits((c as i8) as f32 * scale);
+                let lim = out_f16.len().min(codes.len());
+                let mut i = 0usize;
+                while crate::generated_low_ir::basin_bound_lt_1403_ir(i as u64, lim as u64) {
+                    out_f16[i] = f32_to_f16_bits((codes[i] as i8) as f32 * scale);
+                    i += 1;
                 }
             }
             HostKvFormat::WhtInt4 => {
-                for (i, &byte) in codes.iter().enumerate() {
-                    tmp[2 * i] = ((byte & 0x0F) as i32 - 8) as f32 * scale;
-                    tmp[2 * i + 1] = (((byte >> 4) & 0x0F) as i32 - 8) as f32 * scale;
+                let bias = crate::generated_spec::BASIN_KV_SYMI4_BIAS_1403_SSOT;
+                let mut i = 0usize;
+                while crate::generated_low_ir::basin_bound_lt_1403_ir(i as u64, codes.len() as u64)
+                {
+                    let byte = codes[i];
+                    tmp[2 * i] = ((byte & 0x0F) as i32 - bias) as f32 * scale;
+                    tmp[2 * i + 1] = (((byte >> 4) & 0x0F) as i32 - bias) as f32 * scale;
+                    i += 1;
                 }
                 // WHT is self-inverse (orthonormal): applying FWHT recovers original space.
                 fwht_orthonormal(tmp);
-                for (dst, &v) in out_f16.iter_mut().zip(tmp.iter()) {
-                    *dst = f32_to_f16_bits(v);
+                let lim = out_f16.len().min(tmp.len());
+                let mut i = 0usize;
+                while crate::generated_low_ir::basin_bound_lt_1403_ir(i as u64, lim as u64) {
+                    out_f16[i] = f32_to_f16_bits(tmp[i]);
+                    i += 1;
                 }
             }
         }
@@ -790,12 +890,15 @@ impl BasinKvHostSlot {
             self.sphere_blocks.len() as u64,
             self.n_kv as u64,
         ) as usize;
-        if cand_end <= sink_blocks {
+        if !crate::generated_low_ir::basin_cand_range_nonempty_1403_ir(
+            sink_blocks as u64,
+            cand_end as u64,
+        ) {
             return;
         }
         let n_cand = cand_end - sink_blocks;
         let k_keep = self.cfg.sparse_blocks().min(n_cand);
-        if k_keep == 0 {
+        if !crate::generated_low_ir::basin_bound_lt_1403_ir(0, k_keep as u64) {
             return;
         }
 
@@ -803,20 +906,27 @@ impl BasinKvHostSlot {
         let mut q_wht = vec![vec![0.0f32; self.head_dim]; self.n_kv];
         let mut q_rn = vec![0.0f32; self.n_kv];
         let mut q_nn = vec![0.0f32; self.n_kv];
-        for h in 0..self.n_kv {
+        let mut h = 0usize;
+        while crate::generated_low_ir::basin_bound_lt_1403_ir(h as u64, self.n_kv as u64) {
             let q = &q_per_kv_head[h];
+            let rope_lim = self.rope_dim.min(self.head_dim);
             let mut r2 = 0.0f32;
-            for &v in &q[..self.rope_dim.min(self.head_dim)] {
-                r2 += v * v;
+            let mut i = 0usize;
+            while crate::generated_low_ir::basin_bound_lt_1403_ir(i as u64, rope_lim as u64) {
+                r2 += q[i] * q[i];
+                i += 1;
             }
             let mut n2 = 0.0f32;
-            for &v in &q[self.rope_dim.min(self.head_dim)..self.head_dim] {
-                n2 += v * v;
+            let mut i = rope_lim;
+            while crate::generated_low_ir::basin_bound_lt_1403_ir(i as u64, self.head_dim as u64) {
+                n2 += q[i] * q[i];
+                i += 1;
             }
             q_rn[h] = r2.sqrt();
             q_nn[h] = n2.sqrt();
             q_wht[h].copy_from_slice(q);
             fwht_orthonormal(&mut q_wht[h]);
+            h += 1;
         }
 
         // Per-head SphereIndex scoring + 1-Hop propagation + balanced per-head Top-K union:
@@ -824,25 +934,33 @@ impl BasinKvHostSlot {
         // ||Q|| norms) receives dedicated slots in the fixed GPU sparse budget.
         let mut per_head_scores = vec![vec![f32::NEG_INFINITY; n_cand]; self.n_kv];
         let mut per_head_order = vec![vec![0usize; n_cand]; self.n_kv];
-        for h in 0..self.n_kv {
+        let mut h = 0usize;
+        while crate::generated_low_ir::basin_bound_lt_1403_ir(h as u64, self.n_kv as u64) {
             let scores = &mut per_head_scores[h];
-            for (ci, sc) in scores.iter_mut().enumerate() {
+            let mut ci = 0usize;
+            while crate::generated_low_ir::basin_bound_lt_1403_ir(ci as u64, scores.len() as u64) {
                 let blk = sink_blocks + ci;
-                *sc = self.sphere_blocks[blk * self.n_kv + h].score(
+                scores[ci] = self.sphere_blocks[blk * self.n_kv + h].score(
                     &q_wht[h],
                     q_rn[h],
                     q_nn[h],
                     self.cfg.alpha,
                 );
+                ci += 1;
             }
             propagate_one_hop_f32(scores);
 
             let ord = &mut per_head_order[h];
-            for (i, slot) in ord.iter_mut().enumerate() {
-                *slot = i;
+            let mut i = 0usize;
+            while crate::generated_low_ir::basin_bound_lt_1403_ir(i as u64, ord.len() as u64) {
+                ord[i] = i;
+                i += 1;
             }
             let head_pick = k_keep.min(n_cand);
-            if head_pick < n_cand {
+            if crate::generated_low_ir::basin_select_partial_1403_ir(
+                head_pick as u64,
+                n_cand as u64,
+            ) {
                 ord.select_nth_unstable_by(head_pick - 1, |&a, &b| {
                     scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b))
                 });
@@ -854,6 +972,7 @@ impl BasinKvHostSlot {
                     scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b))
                 });
             }
+            h += 1;
         }
 
         let mut chosen = vec![false; n_cand];
@@ -871,47 +990,77 @@ impl BasinKvHostSlot {
             // 2. Fill remaining sparse budget with non-demoted (`Normal`) blocks first so
             //    `Demoted` (`tool`) blocks are evicted strictly before `Normal` blocks.
             let mut rank = 0usize;
-            while out_blocks.len() < k_keep && rank < n_cand {
-                for ord in per_head_order.iter().take(self.n_kv) {
-                    if out_blocks.len() >= k_keep {
+            while crate::generated_low_ir::basin_need_more_blocks_1403_ir(
+                out_blocks.len() as u64,
+                k_keep as u64,
+                rank as u64,
+                n_cand as u64,
+            ) {
+                let mut hi = 0usize;
+                while crate::generated_low_ir::basin_bound_lt_1403_ir(hi as u64, self.n_kv as u64) {
+                    if !crate::generated_low_ir::basin_bound_lt_1403_ir(
+                        out_blocks.len() as u64,
+                        k_keep as u64,
+                    ) {
                         break;
                     }
-                    let ci = ord[rank];
+                    let ci = per_head_order[hi][rank];
                     let blk = sink_blocks + ci;
                     if !chosen[ci] && !mask.is_demoted_block(blk) {
                         chosen[ci] = true;
                         out_blocks.push(blk);
                     }
+                    hi += 1;
                 }
                 rank += 1;
             }
             // 3. If sparse capacity remains, admit highest-scoring `Demoted` (`tool`) blocks.
             let mut rank = 0usize;
-            while out_blocks.len() < k_keep && rank < n_cand {
-                for ord in per_head_order.iter().take(self.n_kv) {
-                    if out_blocks.len() >= k_keep {
+            while crate::generated_low_ir::basin_need_more_blocks_1403_ir(
+                out_blocks.len() as u64,
+                k_keep as u64,
+                rank as u64,
+                n_cand as u64,
+            ) {
+                let mut hi = 0usize;
+                while crate::generated_low_ir::basin_bound_lt_1403_ir(hi as u64, self.n_kv as u64) {
+                    if !crate::generated_low_ir::basin_bound_lt_1403_ir(
+                        out_blocks.len() as u64,
+                        k_keep as u64,
+                    ) {
                         break;
                     }
-                    let ci = ord[rank];
+                    let ci = per_head_order[hi][rank];
                     if !chosen[ci] {
                         chosen[ci] = true;
                         out_blocks.push(sink_blocks + ci);
                     }
+                    hi += 1;
                 }
                 rank += 1;
             }
         } else {
             let mut rank = 0usize;
-            while out_blocks.len() < k_keep && rank < n_cand {
-                for ord in per_head_order.iter().take(self.n_kv) {
-                    if out_blocks.len() >= k_keep {
+            while crate::generated_low_ir::basin_need_more_blocks_1403_ir(
+                out_blocks.len() as u64,
+                k_keep as u64,
+                rank as u64,
+                n_cand as u64,
+            ) {
+                let mut hi = 0usize;
+                while crate::generated_low_ir::basin_bound_lt_1403_ir(hi as u64, self.n_kv as u64) {
+                    if !crate::generated_low_ir::basin_bound_lt_1403_ir(
+                        out_blocks.len() as u64,
+                        k_keep as u64,
+                    ) {
                         break;
                     }
-                    let ci = ord[rank];
+                    let ci = per_head_order[hi][rank];
                     if !chosen[ci] {
                         chosen[ci] = true;
                         out_blocks.push(sink_blocks + ci);
                     }
+                    hi += 1;
                 }
                 rank += 1;
             }
@@ -932,8 +1081,14 @@ impl BasinKvHostSlot {
         debug_assert_eq!(v_bf16.len(), n_toks * row_elems);
 
         let per_tok_code_bytes = self.n_kv * self.head_code_bytes();
-        let add_bytes = n_toks * (2 * per_tok_code_bytes + 2 * self.n_kv * 4);
-        if self.host_bytes_used().saturating_add(add_bytes) > self.cfg.host_budget_bytes {
+        let add_bytes = n_toks
+            * (2 * per_tok_code_bytes
+                + 2 * self.n_kv * crate::generated_spec::BASIN_KV_SCALE_BYTES_1403_SSOT);
+        if !crate::generated_low_ir::basin_host_budget_fits_1403_ir(
+            self.host_bytes_used() as u64,
+            add_bytes as u64,
+            self.cfg.host_budget_bytes as u64,
+        ) {
             return Err(format!(
                 "BasinKV host RAM budget exceeded ({} + {} > {} bytes)",
                 self.host_bytes_used(),
@@ -951,17 +1106,24 @@ impl BasinKvHostSlot {
         let mut tmp_v = vec![0.0f32; self.head_dim];
         let mut qbuf = vec![0u8; self.head_code_bytes()];
 
-        for t in 0..n_toks {
+        let mut t = 0usize;
+        while crate::generated_low_ir::basin_bound_lt_1403_ir(t as u64, n_toks as u64) {
             let row_off = t * row_elems;
             let pend_off = self.pending_count * row_elems;
-            for h in 0..self.n_kv {
+            let mut h = 0usize;
+            while crate::generated_low_ir::basin_bound_lt_1403_ir(h as u64, self.n_kv as u64) {
                 let h_off = row_off + h * self.head_dim;
-                for d in 0..self.head_dim {
+                let mut d = 0usize;
+                while crate::generated_low_ir::basin_bound_lt_1403_ir(
+                    d as u64,
+                    self.head_dim as u64,
+                ) {
                     let kf = bf16_bits_to_f32(k_bf16[h_off + d]);
                     let vf = bf16_bits_to_f32(v_bf16[h_off + d]);
                     tmp_k[d] = kf;
                     tmp_v[d] = vf;
                     self.pending_k_f32[pend_off + h * self.head_dim + d] = kf;
+                    d += 1;
                 }
                 let ks = self.encode_vec(&mut tmp_k, &mut qbuf);
                 self.k_codes.extend_from_slice(&qbuf);
@@ -970,26 +1132,38 @@ impl BasinKvHostSlot {
                 let vs = self.encode_vec(&mut tmp_v, &mut qbuf);
                 self.v_codes.extend_from_slice(&qbuf);
                 self.v_scales.push(vs);
+                h += 1;
             }
             self.total_tokens += 1;
             self.pending_count += 1;
 
-            if self.pending_count == self.cfg.block_size {
+            if crate::generated_low_ir::basin_pending_block_ready_1403_ir(
+                self.pending_count as u64,
+                self.cfg.block_size as u64,
+            ) {
                 let mut refs: Vec<&[f32]> = Vec::with_capacity(self.cfg.block_size);
-                for h in 0..self.n_kv {
+                let mut h = 0usize;
+                while crate::generated_low_ir::basin_bound_lt_1403_ir(h as u64, self.n_kv as u64) {
                     refs.clear();
-                    for bt in 0..self.cfg.block_size {
+                    let mut bt = 0usize;
+                    while crate::generated_low_ir::basin_bound_lt_1403_ir(
+                        bt as u64,
+                        self.cfg.block_size as u64,
+                    ) {
                         let start = (bt * self.n_kv + h) * self.head_dim;
                         refs.push(&self.pending_k_f32[start..start + self.head_dim]);
+                        bt += 1;
                     }
                     self.sphere_blocks.push(SphereBlock::build(
                         &refs,
                         self.head_dim,
                         self.rope_dim,
                     ));
+                    h += 1;
                 }
                 self.pending_count = 0;
             }
+            t += 1;
         }
         Ok(())
     }
@@ -1002,18 +1176,29 @@ impl BasinKvHostSlot {
         }
         match self.cfg.host_format {
             HostKvFormat::Int8 => {
-                for (dst, &c) in out_bf16.iter_mut().zip(codes.iter()) {
-                    *dst = f32_to_bf16_bits((c as i8) as f32 * scale);
+                let lim = out_bf16.len().min(codes.len());
+                let mut i = 0usize;
+                while crate::generated_low_ir::basin_bound_lt_1403_ir(i as u64, lim as u64) {
+                    out_bf16[i] = f32_to_bf16_bits((codes[i] as i8) as f32 * scale);
+                    i += 1;
                 }
             }
             HostKvFormat::WhtInt4 => {
-                for (i, &byte) in codes.iter().enumerate() {
-                    tmp[2 * i] = ((byte & 0x0F) as i32 - 8) as f32 * scale;
-                    tmp[2 * i + 1] = (((byte >> 4) & 0x0F) as i32 - 8) as f32 * scale;
+                let bias = crate::generated_spec::BASIN_KV_SYMI4_BIAS_1403_SSOT;
+                let mut i = 0usize;
+                while crate::generated_low_ir::basin_bound_lt_1403_ir(i as u64, codes.len() as u64)
+                {
+                    let byte = codes[i];
+                    tmp[2 * i] = ((byte & 0x0F) as i32 - bias) as f32 * scale;
+                    tmp[2 * i + 1] = (((byte >> 4) & 0x0F) as i32 - bias) as f32 * scale;
+                    i += 1;
                 }
                 fwht_orthonormal(tmp);
-                for (dst, &v) in out_bf16.iter_mut().zip(tmp.iter()) {
-                    *dst = f32_to_bf16_bits(v);
+                let lim = out_bf16.len().min(tmp.len());
+                let mut i = 0usize;
+                while crate::generated_low_ir::basin_bound_lt_1403_ir(i as u64, lim as u64) {
+                    out_bf16[i] = f32_to_bf16_bits(tmp[i]);
+                    i += 1;
                 }
             }
         }
@@ -1035,7 +1220,8 @@ impl BasinKvHostSlot {
 
         let mut copy_token = |src_tok: usize, dst_idx: usize| {
             let dst_base = dst_idx * row_elems;
-            for h in 0..self.n_kv {
+            let mut h = 0usize;
+            while crate::generated_low_ir::basin_bound_lt_1403_ir(h as u64, self.n_kv as u64) {
                 let th = src_tok * self.n_kv + h;
                 let c_off = th * h_bytes;
                 let d_off = dst_base + h * self.head_dim;
@@ -1051,31 +1237,54 @@ impl BasinKvHostSlot {
                     &mut tmp,
                     &mut out_v_bf16[d_off..d_off + self.head_dim],
                 );
+                h += 1;
             }
         };
 
         let sinks = self.cfg.sinks.min(total_tokens);
-        for t in 0..sinks {
-            copy_token(t, dst_tok);
-            dst_tok += 1;
-        }
-        let bs = self.cfg.block_size;
-        let local_start = total_tokens.saturating_sub(self.cfg.local_window);
-        for &blk in selected_blocks {
-            let t0 = blk * bs;
-            let t1 = (t0 + bs).min(local_start);
-            for t in t0..t1 {
-                if dst_tok < self.cfg.working_set {
-                    copy_token(t, dst_tok);
-                    dst_tok += 1;
-                }
-            }
-        }
-        for t in local_start.max(sinks)..total_tokens {
-            if dst_tok < self.cfg.working_set {
+        let mut t = 0usize;
+        while crate::generated_low_ir::basin_bound_lt_1403_ir(t as u64, sinks as u64) {
+            if crate::generated_low_ir::basin_working_set_slot_fits_1403_ir(
+                dst_tok as u64,
+                self.cfg.working_set as u64,
+            ) {
                 copy_token(t, dst_tok);
                 dst_tok += 1;
             }
+            t += 1;
+        }
+        let bs = self.cfg.block_size;
+        let local_start = total_tokens.saturating_sub(self.cfg.local_window);
+        let mut bi = 0usize;
+        while crate::generated_low_ir::basin_bound_lt_1403_ir(
+            bi as u64,
+            selected_blocks.len() as u64,
+        ) {
+            let blk = selected_blocks[bi];
+            let mut t = blk * bs;
+            let t1 = (t + bs).min(local_start);
+            while crate::generated_low_ir::basin_bound_lt_1403_ir(t as u64, t1 as u64) {
+                if crate::generated_low_ir::basin_working_set_slot_fits_1403_ir(
+                    dst_tok as u64,
+                    self.cfg.working_set as u64,
+                ) {
+                    copy_token(t, dst_tok);
+                    dst_tok += 1;
+                }
+                t += 1;
+            }
+            bi += 1;
+        }
+        let mut t = local_start.max(sinks);
+        while crate::generated_low_ir::basin_bound_lt_1403_ir(t as u64, total_tokens as u64) {
+            if crate::generated_low_ir::basin_working_set_slot_fits_1403_ir(
+                dst_tok as u64,
+                self.cfg.working_set as u64,
+            ) {
+                copy_token(t, dst_tok);
+                dst_tok += 1;
+            }
+            t += 1;
         }
         dst_tok
     }
@@ -1096,7 +1305,8 @@ impl BasinKvHostSlot {
 
         let mut copy_token = |src_tok: usize, dst_idx: usize| {
             let dst_base = dst_idx * row_elems;
-            for h in 0..self.n_kv {
+            let mut h = 0usize;
+            while crate::generated_low_ir::basin_bound_lt_1403_ir(h as u64, self.n_kv as u64) {
                 let th = src_tok * self.n_kv + h;
                 let c_off = th * h_bytes;
                 let d_off = dst_base + h * self.head_dim;
@@ -1112,34 +1322,57 @@ impl BasinKvHostSlot {
                     &mut tmp,
                     &mut out_v_f16[d_off..d_off + self.head_dim],
                 );
+                h += 1;
             }
         };
 
         // 1. Sinks `[0 .. sinks)`
         let sinks = self.cfg.sinks.min(total_tokens);
-        for t in 0..sinks {
-            copy_token(t, dst_tok);
-            dst_tok += 1;
+        let mut t = 0usize;
+        while crate::generated_low_ir::basin_bound_lt_1403_ir(t as u64, sinks as u64) {
+            if crate::generated_low_ir::basin_working_set_slot_fits_1403_ir(
+                dst_tok as u64,
+                self.cfg.working_set as u64,
+            ) {
+                copy_token(t, dst_tok);
+                dst_tok += 1;
+            }
+            t += 1;
         }
         // 2. Selected Top-K Sparse blocks (chronological order)
         let bs = self.cfg.block_size;
         let local_start = total_tokens.saturating_sub(self.cfg.local_window);
-        for &blk in selected_blocks {
-            let t0 = blk * bs;
-            let t1 = (t0 + bs).min(local_start);
-            for t in t0..t1 {
-                if dst_tok < self.cfg.working_set {
+        let mut bi = 0usize;
+        while crate::generated_low_ir::basin_bound_lt_1403_ir(
+            bi as u64,
+            selected_blocks.len() as u64,
+        ) {
+            let blk = selected_blocks[bi];
+            let mut t = blk * bs;
+            let t1 = (t + bs).min(local_start);
+            while crate::generated_low_ir::basin_bound_lt_1403_ir(t as u64, t1 as u64) {
+                if crate::generated_low_ir::basin_working_set_slot_fits_1403_ir(
+                    dst_tok as u64,
+                    self.cfg.working_set as u64,
+                ) {
                     copy_token(t, dst_tok);
                     dst_tok += 1;
                 }
+                t += 1;
             }
+            bi += 1;
         }
         // 3. Exact Local window `[local_start .. total_tokens)` (100% covers `kExtent = 1024`)
-        for t in local_start.max(sinks)..total_tokens {
-            if dst_tok < self.cfg.working_set {
+        let mut t = local_start.max(sinks);
+        while crate::generated_low_ir::basin_bound_lt_1403_ir(t as u64, total_tokens as u64) {
+            if crate::generated_low_ir::basin_working_set_slot_fits_1403_ir(
+                dst_tok as u64,
+                self.cfg.working_set as u64,
+            ) {
                 copy_token(t, dst_tok);
                 dst_tok += 1;
             }
+            t += 1;
         }
         dst_tok
     }
@@ -1492,11 +1725,13 @@ pub struct Nvfp4QsaBasinStore {
 }
 
 impl Nvfp4QsaBasinStore {
-    /// Exact Qwen4-35B-A3B Zero-Transcode NVFP4 QSA bytes per token (`10 * 2 * (128 + 16) * 2`).
-    pub const BYTES_PER_TOKEN_Q4: usize = 5_760;
+    /// Exact Qwen4-35B-A3B Zero-Transcode NVFP4 QSA bytes per token (`10 * 2 * (128 + 16) * 2`, `BasinKv.lean` SSOT).
+    pub const BYTES_PER_TOKEN_Q4: usize =
+        crate::generated_spec::BASIN_KV_Q4_NVFP4_BYTES_PER_TOK_1403_SSOT;
 
-    /// Hot Basin VRAM bytes per sequence at `W = 2,048` (`11.25 MiB/seq` vs `40.0 MiB/seq` FP16).
-    pub const HOT_BASIN_BYTES_PER_SEQ_Q4: usize = 2048 * Self::BYTES_PER_TOKEN_Q4;
+    /// Hot Basin VRAM bytes per sequence at `W = 2,048` (`11.25 MiB/seq` vs `40.0 MiB/seq` FP16, `BasinKv.lean` SSOT).
+    pub const HOT_BASIN_BYTES_PER_SEQ_Q4: usize =
+        crate::generated_spec::BASIN_KV_Q4_HOT_BASIN_BYTES_PER_SEQ_1403_SSOT;
 
     pub fn new(n_qsa_layers: usize, n_kv: usize, host_budget_bytes: usize) -> Self {
         Self {
@@ -1512,10 +1747,12 @@ impl Nvfp4QsaBasinStore {
 
     pub fn host_bytes_used(&self) -> usize {
         let mut tot = 0usize;
-        for l in 0..self.n_qsa_layers {
+        let mut l = 0usize;
+        while crate::generated_low_ir::basin_bound_lt_1403_ir(l as u64, self.n_qsa_layers as u64) {
             tot += self.k_codes[l].len()
                 + self.v_codes[l].len()
                 + (self.k_scales[l].len() + self.v_scales[l].len()) * 2;
+            l += 1;
         }
         tot
     }
@@ -1528,18 +1765,27 @@ impl Nvfp4QsaBasinStore {
         k_scales: &[u16],
         v_scales: &[u16],
     ) -> Result<(), String> {
-        let c_len = self.n_kv * 128;
-        let s_len = self.n_kv * 8;
-        if qsa_layer >= self.n_qsa_layers
-            || k_codes.len() != c_len
-            || v_codes.len() != c_len
-            || k_scales.len() != s_len
-            || v_scales.len() != s_len
-        {
+        let c_len =
+            self.n_kv * crate::generated_spec::BASIN_KV_Q4_NVFP4_CODE_BYTES_PER_HEAD_1403_SSOT;
+        let s_len = self.n_kv * crate::generated_spec::BASIN_KV_Q4_NVFP4_SCALES_PER_HEAD_1403_SSOT;
+        if !crate::generated_low_ir::basin_nvfp4_push_valid_1403_ir(
+            qsa_layer as u64,
+            self.n_qsa_layers as u64,
+            k_codes.len() as u64,
+            v_codes.len() as u64,
+            c_len as u64,
+            k_scales.len() as u64,
+            v_scales.len() as u64,
+            s_len as u64,
+        ) {
             return Err("Nvfp4QsaBasinStore::push_packed_token shape mismatch".to_string());
         }
-        let add_bytes = c_len * 2 + s_len * 4;
-        if self.host_bytes_used().saturating_add(add_bytes) > self.host_budget_bytes {
+        let add_bytes = c_len * 2 + s_len * crate::generated_spec::BASIN_KV_SCALE_BYTES_1403_SSOT;
+        if !crate::generated_low_ir::basin_host_budget_fits_1403_ir(
+            self.host_bytes_used() as u64,
+            add_bytes as u64,
+            self.host_budget_bytes as u64,
+        ) {
             return Err("Nvfp4QsaBasinStore host RAM budget exceeded".to_string());
         }
         self.k_codes[qsa_layer].extend_from_slice(k_codes);
@@ -1555,15 +1801,32 @@ impl Nvfp4QsaBasinStore {
         qsa_layer: usize,
         tok_idx: usize,
     ) -> Option<(&[u8], &[u8], &[u16], &[u16])> {
-        if qsa_layer >= self.n_qsa_layers {
-            return None;
-        }
-        let c_len = self.n_kv * 128;
-        let s_len = self.n_kv * 8;
+        let c_len =
+            self.n_kv * crate::generated_spec::BASIN_KV_Q4_NVFP4_CODE_BYTES_PER_HEAD_1403_SSOT;
+        let s_len = self.n_kv * crate::generated_spec::BASIN_KV_Q4_NVFP4_SCALES_PER_HEAD_1403_SSOT;
         let c0 = tok_idx.checked_mul(c_len)?;
         let s0 = tok_idx.checked_mul(s_len)?;
-        if c0 + c_len > self.k_codes[qsa_layer].len() || s0 + s_len > self.k_scales[qsa_layer].len()
-        {
+        let (k_len, s_tot) = if crate::generated_low_ir::basin_bound_lt_1403_ir(
+            qsa_layer as u64,
+            self.n_qsa_layers as u64,
+        ) {
+            (
+                self.k_codes[qsa_layer].len(),
+                self.k_scales[qsa_layer].len(),
+            )
+        } else {
+            return None;
+        };
+        if !crate::generated_low_ir::basin_nvfp4_fetch_in_bounds_1403_ir(
+            qsa_layer as u64,
+            self.n_qsa_layers as u64,
+            c0 as u64,
+            c_len as u64,
+            k_len as u64,
+            s0 as u64,
+            s_len as u64,
+            s_tot as u64,
+        ) {
             return None;
         }
         Some((
@@ -1627,5 +1890,60 @@ mod round2_ssot_tests {
                 slot.materialize_working_set_f16(&out, slot.total_tokens, &mut k_gpu, &mut v_gpu);
             assert_eq!(eff, 1);
         }
+    }
+
+    /// Issue `#1403` Gate 5 Red->Green fail-closed boundary tests:
+    /// 1. `working_set` overflow (`sinks > working_set`) never writes beyond `working_set`.
+    /// 2. `AuthorityKV > W / 4` cap strictly bounds pinned protected blocks to `(W / 4) / block_size`.
+    /// 3. Host RAM budget overflow and invalid `Nvfp4QsaBasinStore` layer/shape reject fail-closed.
+    #[test]
+    fn red_green_1403_basin_working_set_and_authority_cap() {
+        // 1. Sinks larger than working_set must NEVER panic or exceed working_set!
+        let mut small_ws = BasinKvConfig::ink2_default(true);
+        small_ws.working_set = 16;
+        small_ws.sinks = 64; // > working_set!
+        small_ws.local_window = 16;
+        small_ws.block_size = 8;
+        let mut slot = BasinKvHostSlot::new(small_ws, 1, 16, 0);
+        let k_in = vec![0x3C00u16; 48 * 16];
+        let v_in = vec![0x3C00u16; 48 * 16];
+        slot.append_f16_rows(&k_in, &v_in, 48).unwrap();
+        let mut out_k = vec![0u16; small_ws.working_set * 16];
+        let mut out_v = vec![0u16; small_ws.working_set * 16];
+        let eff_f16 = slot.materialize_working_set_f16(&[0, 1, 2], 48, &mut out_k, &mut out_v);
+        assert_eq!(eff_f16, small_ws.working_set);
+        let eff_bf16 = slot.materialize_working_set_bf16(&[0, 1, 2], 48, &mut out_k, &mut out_v);
+        assert_eq!(eff_bf16, small_ws.working_set);
+
+        // 2. AuthorityKV > W/4 cap: W=512, bs=32 -> max protected = (512/4)/32 = 4 blocks even if 12 protected!
+        let spans = vec![RoleSpan {
+            start: 64,
+            end: 64 + 12 * 32,
+            tier: AuthorityTier::Protected,
+        }];
+        let mask = AuthorityKvMask::from_role_spans(&spans, 512, 32);
+        assert_eq!(mask.max_protected_blocks, 4);
+        let pinned = mask.capped_protected_candidates(2, 20, 10);
+        assert_eq!(pinned.len(), 4);
+        assert!(pinned.len() * 32 <= 512 / 4);
+
+        // 3. Host RAM budget fail-closed & Nvfp4QsaBasinStore out-of-bounds layer fail-closed
+        let mut tiny_budget = BasinKvConfig::ink2_default(true);
+        tiny_budget.host_budget_bytes = 64;
+        let mut bslot = BasinKvHostSlot::new(tiny_budget, 2, 128, 0);
+        assert!(bslot
+            .append_f16_rows(&vec![0u16; 256], &vec![0u16; 256], 1)
+            .is_err());
+
+        let mut nv = Nvfp4QsaBasinStore::new(10, 2, 1024);
+        assert!(nv
+            .push_packed_token(10, &[0u8; 256], &[0u8; 256], &[0u16; 16], &[0u16; 16])
+            .is_err());
+        assert!(nv.fetch_packed_token(10, 0).is_none());
+        assert!(nv.fetch_packed_token(0, 0).is_none());
+        nv.push_packed_token(0, &[1u8; 256], &[2u8; 256], &[3u16; 16], &[4u16; 16])
+            .unwrap();
+        assert!(nv.fetch_packed_token(0, 0).is_some());
+        assert!(nv.fetch_packed_token(0, 1).is_none());
     }
 }

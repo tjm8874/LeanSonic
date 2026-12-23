@@ -39,6 +39,7 @@ pub mod launch_registry;
 #[path = "../qwen4_mtp.rs"]
 mod mtp;
 mod multiseq;
+mod multiseq_park;
 mod multiseq_verify;
 mod ragged_prefill;
 mod slot_masks_897;

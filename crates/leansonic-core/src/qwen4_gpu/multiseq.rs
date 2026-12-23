@@ -34,7 +34,7 @@ impl Qwen4GpuEngine {
             (&mut cs as *mut i32).cast(),
             (&mut po as *mut i32).cast(),
         ];
-        if rows <= 512 && cols >= 2048 {
+        if low_ir::ms_gemv_use_small_c4_1403_ir(rows.max(0) as u64, cols.max(0) as u64) {
             self.launch(self.fns.bf16_gemv_small_c4, rows as u32, 1, 256, &mut args)
         } else {
             self.launch(
@@ -131,15 +131,18 @@ impl Qwen4GpuEngine {
             self.use_mxf4_moe_decode = true;
         }
         let need_extra = n_slots - 1;
-        while self.extra_slots.len() < need_extra {
-            let mut gdn_conv = Vec::with_capacity(30);
-            let mut gdn_ssm = Vec::with_capacity(30);
-            let mut qsa_k = Vec::with_capacity(10);
-            let mut qsa_v = Vec::with_capacity(10);
-            let mut qsa_ks = Vec::with_capacity(10);
-            let mut qsa_vs = Vec::with_capacity(10);
-            let mut qsa_idx_ring = Vec::with_capacity(10);
-            let mut qsa_idx_blk = Vec::with_capacity(10);
+        while low_ir::ms_lt_u64_1403_ir(self.extra_slots.len() as u64, need_extra as u64) {
+            let mut gdn_conv =
+                Vec::with_capacity(crate::generated_spec::MS_Q4_GDN_LAYERS_1403_SSOT);
+            let mut gdn_ssm = Vec::with_capacity(crate::generated_spec::MS_Q4_GDN_LAYERS_1403_SSOT);
+            let mut qsa_k = Vec::with_capacity(crate::generated_spec::MS_Q4_QSA_LAYERS_1403_SSOT);
+            let mut qsa_v = Vec::with_capacity(crate::generated_spec::MS_Q4_QSA_LAYERS_1403_SSOT);
+            let mut qsa_ks = Vec::with_capacity(crate::generated_spec::MS_Q4_QSA_LAYERS_1403_SSOT);
+            let mut qsa_vs = Vec::with_capacity(crate::generated_spec::MS_Q4_QSA_LAYERS_1403_SSOT);
+            let mut qsa_idx_ring =
+                Vec::with_capacity(crate::generated_spec::MS_Q4_QSA_LAYERS_1403_SSOT);
+            let mut qsa_idx_blk =
+                Vec::with_capacity(crate::generated_spec::MS_Q4_QSA_LAYERS_1403_SSOT);
             let kv_bytes =
                 self.max_ctx * (low_ir::ms_kv_row_bytes_1115_ir(self.kv_mode as u64) as usize);
             let kv_scale_bytes = self.max_ctx
@@ -163,9 +166,14 @@ impl Qwen4GpuEngine {
                     AttnLayerGpu::Qsa { .. } => {
                         qsa_k.push(alloc_kv(kv_bytes)?);
                         qsa_v.push(alloc_kv(kv_bytes)?);
-                        qsa_idx_ring.push(DeviceBuf::alloc_zeroed(&self.ctx, 4 * 128 * 4)?);
-                        qsa_idx_blk.push(alloc_kv(max_idx_blocks * 128 * 2)?);
-                        if kv_scale_bytes > 0 {
+                        qsa_idx_ring.push(DeviceBuf::alloc_zeroed(
+                            &self.ctx,
+                            4 * crate::generated_spec::MS_Q4_QSA_IDX_DIM_1403_SSOT * 4,
+                        )?);
+                        qsa_idx_blk.push(alloc_kv(
+                            max_idx_blocks * crate::generated_spec::MS_Q4_QSA_IDX_DIM_1403_SSOT * 2,
+                        )?);
+                        if low_ir::ms_count_pos_1403_ir(kv_scale_bytes as u64) {
                             qsa_ks.push(Some(alloc_kv(kv_scale_bytes)?));
                             qsa_vs.push(Some(alloc_kv(kv_scale_bytes)?));
                         } else {
@@ -203,15 +211,18 @@ impl Qwen4GpuEngine {
         if self.mtp.is_some() {
             self.ensure_extra_slots_mtp_kv()?;
         }
-        if n_slots > 1 {
+        if low_ir::ms_multi_slot_active_1403_ir(n_slots as u64) {
             if self.pf_scratch.is_none() {
                 self.pf_scratch = Some(Q4PrefillScratch::alloc_for_verify(
                     &self.ctx,
                     self.spilled_layers,
-                    n_slots.max(32),
+                    n_slots.max(crate::generated_spec::MS_MAX_SLOTS_1403_SSOT),
                 )?);
             }
-            let need_logits_bytes = n_slots.max(16) * Q4_VOCAB * 4;
+            let need_logits_bytes = n_slots
+                .max(crate::generated_spec::MS_Q4_DECODE_LOGITS_MIN_SLOTS_1403_SSOT)
+                * Q4_VOCAB
+                * 4;
             if self
                 .d_logits_c4
                 .as_ref()
@@ -219,7 +230,7 @@ impl Qwen4GpuEngine {
             {
                 self.d_logits_c4 = Some(DeviceBuf::alloc_zeroed(&self.ctx, need_logits_bytes)?);
             }
-            let need_argmax_bytes = 256 * 4;
+            let need_argmax_bytes = crate::generated_spec::MS_MAX_BATCH_ROWS_1403_SSOT * 4;
             if self
                 .d_argmax_c4
                 .as_ref()
@@ -228,9 +239,11 @@ impl Qwen4GpuEngine {
                 self.d_argmax_c4 = Some(DeviceBuf::alloc_zeroed(&self.ctx, need_argmax_bytes)?);
             }
             if self.ms_decode_scratch.is_none() {
-                let ptr_bytes = 121 * 32 * 8;
-                let max_blocks = (self.max_ctx >> 2) + 16;
-                let split_rows = if n_slots >= 16 { 64 } else { 32 };
+                let ptr_bytes = crate::generated_spec::MS_Q4_SLOT_PTRS_STRIDE_1403_SSOT
+                    * crate::generated_spec::MS_MAX_SLOTS_1403_SSOT
+                    * 8;
+                let max_blocks = low_ir::ms_kv_idx_blocks_1115_ir(self.max_ctx as u64) as usize;
+                let split_rows = low_ir::ms_split_rows_for_slots_1403_ir(n_slots as u64) as usize;
                 self.ms_decode_scratch = Some(Q4MsDecodeScratch {
                     h_slot_ptrs: PinnedHostBuf::alloc_zeroed(&self.ctx, ptr_bytes)?,
                     d_slot_ptrs: DeviceBuf::alloc_zeroed(&self.ctx, ptr_bytes)?,
@@ -242,9 +255,23 @@ impl Qwen4GpuEngine {
                     )?,
                     d_split_ml: DeviceBuf::alloc_zeroed(&self.ctx, split_rows * 32 * 16 * 2 * 4)?,
                     split_rows,
-                    d_idx_q: DeviceBuf::alloc_zeroed(&self.ctx, 32 * 4 * 128 * 4)?,
-                    d_idx_scores: DeviceBuf::alloc_zeroed(&self.ctx, 32 * max_blocks * 4)?,
-                    d_sel_blocks: DeviceBuf::alloc_zeroed(&self.ctx, 32 * 512 * 4)?,
+                    d_idx_q: DeviceBuf::alloc_zeroed(
+                        &self.ctx,
+                        crate::generated_spec::MS_MAX_SLOTS_1403_SSOT
+                            * 4
+                            * crate::generated_spec::MS_Q4_QSA_IDX_DIM_1403_SSOT
+                            * 4,
+                    )?,
+                    d_idx_scores: DeviceBuf::alloc_zeroed(
+                        &self.ctx,
+                        crate::generated_spec::MS_MAX_SLOTS_1403_SSOT * max_blocks * 4,
+                    )?,
+                    d_sel_blocks: DeviceBuf::alloc_zeroed(
+                        &self.ctx,
+                        crate::generated_spec::MS_MAX_SLOTS_1403_SSOT
+                            * crate::generated_spec::MS_Q4_QSA_TOP_BLOCKS_1403_SSOT
+                            * 4,
+                    )?,
                 });
             }
         }
@@ -252,27 +279,24 @@ impl Qwen4GpuEngine {
     }
 
     pub(crate) fn ensure_extra_slots_mtp_kv(&mut self) -> Result<(), String> {
-        let kv_bytes = match self.kv_mode {
-            2 => self.max_ctx * 2 * 128,
-            1 => self.max_ctx * 2 * 256,
-            _ => self.max_ctx * 2 * 256 * 2,
-        };
-        let kv_scale_bytes = match self.kv_mode {
-            2 => self.max_ctx * 2 * 8 * 2,
-            1 => self.max_ctx * 4,
-            _ => 0,
-        };
-        let max_idx_blocks = (self.max_ctx >> 2) + 16;
+        let kv_bytes =
+            self.max_ctx * (low_ir::ms_kv_row_bytes_1115_ir(self.kv_mode as u64) as usize);
+        let kv_scale_bytes =
+            self.max_ctx * (low_ir::ms_kv_scale_row_bytes_1115_ir(self.kv_mode as u64) as usize);
+        let max_idx_blocks = low_ir::ms_kv_idx_blocks_1115_ir(self.max_ctx as u64) as usize;
         for s in &mut self.extra_slots {
             if s.mtp_k.is_none() {
                 s.mtp_k = Some(DeviceBuf::alloc_zeroed(&self.ctx, kv_bytes)?);
                 s.mtp_v = Some(DeviceBuf::alloc_zeroed(&self.ctx, kv_bytes)?);
-                s.mtp_idx_ring = Some(DeviceBuf::alloc_zeroed(&self.ctx, 4 * 128 * 4)?);
+                s.mtp_idx_ring = Some(DeviceBuf::alloc_zeroed(
+                    &self.ctx,
+                    4 * crate::generated_spec::MS_Q4_QSA_IDX_DIM_1403_SSOT * 4,
+                )?);
                 s.mtp_idx_blk = Some(DeviceBuf::alloc_zeroed(
                     &self.ctx,
-                    max_idx_blocks * 128 * 2,
+                    max_idx_blocks * crate::generated_spec::MS_Q4_QSA_IDX_DIM_1403_SSOT * 2,
                 )?);
-                if kv_scale_bytes > 0 {
+                if low_ir::ms_count_pos_1403_ir(kv_scale_bytes as u64) {
                     s.mtp_ks = Some(DeviceBuf::alloc_zeroed(&self.ctx, kv_scale_bytes)?);
                     s.mtp_vs = Some(DeviceBuf::alloc_zeroed(&self.ctx, kv_scale_bytes)?);
                 }
@@ -502,16 +526,18 @@ impl Qwen4GpuEngine {
     ) -> Result<Vec<u32>, String> {
         self.wait_pending_gdn_commit()?;
         let c = slot_toks.len();
-        if c == 0 {
+        if !low_ir::ms_count_pos_1403_ir(c as u64) {
             return Ok(Vec::new());
         }
-        if slots.len() != c {
+        if !low_ir::ms_eq_u64_1403_ir(slots.len() as u64, c as u64) {
             return Err("forward_batch_decode_slots: slots.len() != slot_toks.len()".into());
         }
         let pfx_info = self.shared_prefix_for_slots(slots);
-        if c == 1 && pfx_info.is_none_or(|(owner, _)| owner == slots[0]) {
+        if low_ir::ms_batch_is_solo_1403_ir(c as u64)
+            && pfx_info.is_none_or(|(owner, _)| owner == slots[0])
+        {
             let sl = slots[0];
-            if sl == 0 {
+            if !low_ir::ms_slot_is_extra_1115_ir(sl as u64) {
                 return Ok(vec![self.forward_token(slot_toks[0], true)?]);
             }
             if let Some(df2) = &mut self.dflash2 {
@@ -568,7 +594,7 @@ impl Qwen4GpuEngine {
         let mut meta_ptrs = [0u64; 32];
         for (i, &sl) in slots.iter().enumerate() {
             let tok = slot_toks[i];
-            let (s0, s1, s2, cur_pos) = if sl == 0 {
+            let (s0, s1, s2, cur_pos) = if !low_ir::ms_slot_is_extra_1115_ir(sl as u64) {
                 let s0 = tok as i64;
                 let s1 = self.ple_prev1;
                 let s2 = self.ple_prev2;
@@ -590,7 +616,7 @@ impl Qwen4GpuEngine {
                 st.has_decode_tokens = true;
                 (s0, s1, s2, p)
             };
-            if cur_pos >= self.max_ctx {
+            if !low_ir::ms_slot_pos_in_ctx_1403_ir(cur_pos as u64, self.max_ctx as u64) {
                 return Err(format!(
                     "slot {sl} pos {cur_pos} >= max_ctx {}",
                     self.max_ctx
@@ -601,8 +627,9 @@ impl Qwen4GpuEngine {
             h_tok_meta[32 + i * 2] = tok as i32;
             h_tok_meta[32 + i * 2 + 1] = cur_pos as i32;
             let dst = &mut ple_host[i * Q4_D..(i + 1) * Q4_D];
-            for h in 0..16usize {
-                let mixed = if h < 8 {
+            let mut h = 0usize;
+            while low_ir::ms_lt_u64_1403_ir(h as u64, 16) {
+                let mixed = if low_ir::ms_lt_u64_1403_ir(h as u64, 8) {
                     s0.wrapping_mul(m[0]) ^ s1.wrapping_mul(m[1])
                 } else {
                     s0.wrapping_mul(m[0]) ^ s1.wrapping_mul(m[1]) ^ s2.wrapping_mul(m[2])
@@ -617,6 +644,7 @@ impl Qwen4GpuEngine {
                     row_idx,
                     &mut dst[h * 128..(h + 1) * 128],
                 )?;
+                h += 1;
             }
         }
 
@@ -670,17 +698,22 @@ impl Qwen4GpuEngine {
                 core::slice::from_raw_parts_mut(ms_scr.h_slot_ptrs.host_ptr as *mut u64, 121 * 32)
             };
             if let Some(ple) = &self.layers[1].ple {
-                for (s, &sl) in slots.iter().enumerate().take(c) {
-                    h_ptrs[s] = if sl == 0 {
+                let mut s = 0usize;
+                while low_ir::ms_lt_u64_1403_ir(s as u64, c as u64) {
+                    let sl = slots[s];
+                    h_ptrs[s] = if !low_ir::ms_slot_is_extra_1115_ir(sl as u64) {
                         ple.conv_hist4.ptr
                     } else {
                         self.extra_slots[sl - 1].ple_conv_hist4.ptr
                     };
+                    s += 1;
                 }
             }
             let mut gi_p = 0usize;
             let mut qi_p = 0usize;
-            for layer in &self.layers {
+            let mut li_p = 0usize;
+            while low_ir::ms_lt_u64_1403_ir(li_p as u64, self.layers.len() as u64) {
+                let layer = &self.layers[li_p];
                 match &layer.attn {
                     AttnLayerGpu::Gdn {
                         conv_state,
@@ -688,17 +721,21 @@ impl Qwen4GpuEngine {
                         ..
                     } => {
                         let base = (1 + gi_p * 2) * 32;
-                        for (s, &sl) in slots.iter().enumerate().take(c) {
-                            h_ptrs[base + s] = if sl == 0 {
+                        let mut s = 0usize;
+                        while low_ir::ms_lt_u64_1403_ir(s as u64, c as u64) {
+                            let sl = slots[s];
+                            h_ptrs[base + s] = if !low_ir::ms_slot_is_extra_1115_ir(sl as u64) {
                                 conv_state.ptr
                             } else {
                                 self.extra_slots[sl - 1].gdn_conv[gi_p].ptr
                             };
-                            h_ptrs[base + 32 + s] = if sl == 0 {
+                            h_ptrs[base + 32 + s] = if !low_ir::ms_slot_is_extra_1115_ir(sl as u64)
+                            {
                                 ssm_state.ptr
                             } else {
                                 self.extra_slots[sl - 1].gdn_ssm[gi_p].ptr
                             };
+                            s += 1;
                         }
                         gi_p += 1;
                     }
@@ -712,8 +749,10 @@ impl Qwen4GpuEngine {
                         ..
                     } => {
                         let base = (61 + qi_p * 6) * 32;
-                        for (s, &sl) in slots.iter().enumerate().take(c) {
-                            if sl == 0 {
+                        let mut s = 0usize;
+                        while low_ir::ms_lt_u64_1403_ir(s as u64, c as u64) {
+                            let sl = slots[s];
+                            if !low_ir::ms_slot_is_extra_1115_ir(sl as u64) {
                                 h_ptrs[base + s] = k_cache.ptr;
                                 h_ptrs[base + 32 + s] = v_cache.ptr;
                                 h_ptrs[base + 64 + s] =
@@ -733,10 +772,12 @@ impl Qwen4GpuEngine {
                                 h_ptrs[base + 128 + s] = es.qsa_idx_ring[qi_p].ptr;
                                 h_ptrs[base + 160 + s] = es.qsa_idx_blk[qi_p].ptr;
                             }
+                            s += 1;
                         }
                         qi_p += 1;
                     }
                 }
+                li_p += 1;
             }
         }
         let _ = meta_ptrs;
@@ -2294,7 +2335,7 @@ impl Qwen4GpuEngine {
         Ok((ssm_blob, conv_f32, n_rows, cols, extra))
     }
 
-    fn restore_active_non_kv_state(
+    pub(super) fn restore_active_non_kv_state(
         &mut self,
         ssm_blob: &[u8],
         conv_f32: &[f32],
@@ -2302,12 +2343,17 @@ impl Qwen4GpuEngine {
         extra: &[u8],
         allow_gt_pos: bool,
     ) -> Result<usize, String> {
-        if extra.len() < 8 + 6 * 8 || &extra[..8] != b"Q4CKPT01" {
+        if !low_ir::ms_ckpt_read_fits_1403_ir(
+            0,
+            crate::generated_spec::MS_Q4_CKPT_MIN_HEADER_BYTES_1403_SSOT as u64,
+            extra.len() as u64,
+        ) || &extra[..8] != b"Q4CKPT01"
+        {
             return Err("invalid Q4CKPT01 header".into());
         }
         let mut cur = 8usize;
         let read_u64 = |buf: &[u8], c: &mut usize| -> Result<u64, String> {
-            if *c + 8 > buf.len() {
+            if !low_ir::ms_ckpt_read_fits_1403_ir(*c as u64, 8, buf.len() as u64) {
                 return Err("truncated Q4CKPT01 u64".into());
             }
             let v = u64::from_le_bytes(buf[*c..*c + 8].try_into().unwrap());
@@ -2315,7 +2361,7 @@ impl Qwen4GpuEngine {
             Ok(v)
         };
         let read_i64 = |buf: &[u8], c: &mut usize| -> Result<i64, String> {
-            if *c + 8 > buf.len() {
+            if !low_ir::ms_ckpt_read_fits_1403_ir(*c as u64, 8, buf.len() as u64) {
                 return Err("truncated Q4CKPT01 i64".into());
             }
             let v = i64::from_le_bytes(buf[*c..*c + 8].try_into().unwrap());
@@ -2323,7 +2369,7 @@ impl Qwen4GpuEngine {
             Ok(v)
         };
         let read_u32 = |buf: &[u8], c: &mut usize| -> Result<u32, String> {
-            if *c + 4 > buf.len() {
+            if !low_ir::ms_ckpt_read_fits_1403_ir(*c as u64, 4, buf.len() as u64) {
                 return Err("truncated Q4CKPT01 u32".into());
             }
             let v = u32::from_le_bytes(buf[*c..*c + 4].try_into().unwrap());
@@ -2338,7 +2384,11 @@ impl Qwen4GpuEngine {
         let df2_lo = read_u64(extra, &mut cur)? as usize;
         let mtp_pos = read_u64(extra, &mut cur)? as usize;
 
-        if !allow_gt_pos && target_pos > self.pos {
+        if !low_ir::ms_ckpt_target_pos_valid_1403_ir(
+            allow_gt_pos,
+            target_pos as u64,
+            self.pos as u64,
+        ) {
             return Err(format!(
                 "Q4 checkpoint target_pos ({target_pos}) > slot pos ({})",
                 self.pos
@@ -2352,7 +2402,11 @@ impl Qwen4GpuEngine {
         for layer in &self.layers {
             if let AttnLayerGpu::Gdn { conv_state, .. } = &layer.attn {
                 let n = conv_state.byte_len / 4;
-                if conv_off + n > conv_f32.len() {
+                if !low_ir::ms_ckpt_read_fits_1403_ir(
+                    conv_off as u64,
+                    n as u64,
+                    conv_f32.len() as u64,
+                ) {
                     return Err("Q4 checkpoint conv_f32 truncated".into());
                 }
                 unsafe {
@@ -2370,7 +2424,9 @@ impl Qwen4GpuEngine {
         }
 
         let hc_len = read_u64(extra, &mut cur)? as usize;
-        if hc_len != self.d_hc.byte_len || cur + hc_len > extra.len() {
+        if !low_ir::ms_eq_u64_1403_ir(hc_len as u64, self.d_hc.byte_len as u64)
+            || !low_ir::ms_ckpt_read_fits_1403_ir(cur as u64, hc_len as u64, extra.len() as u64)
+        {
             return Err("Q4 checkpoint d_hc len mismatch".into());
         }
         unsafe {
@@ -2390,7 +2446,13 @@ impl Qwen4GpuEngine {
         for layer in &self.layers {
             if let Some(ple) = &layer.ple {
                 let len = read_u64(extra, &mut cur)? as usize;
-                if len != ple.conv_hist4.byte_len || cur + len > extra.len() {
+                if !low_ir::ms_eq_u64_1403_ir(len as u64, ple.conv_hist4.byte_len as u64)
+                    || !low_ir::ms_ckpt_read_fits_1403_ir(
+                        cur as u64,
+                        len as u64,
+                        extra.len() as u64,
+                    )
+                {
                     return Err("Q4 checkpoint ple_conv_hist4 len mismatch".into());
                 }
                 unsafe {
@@ -2407,7 +2469,7 @@ impl Qwen4GpuEngine {
                 seen_ple += 1;
             }
         }
-        if seen_ple != ple_cnt {
+        if !low_ir::ms_eq_u64_1403_ir(seen_ple as u64, ple_cnt as u64) {
             return Err("Q4 checkpoint ple count mismatch".into());
         }
 
@@ -2421,7 +2483,13 @@ impl Qwen4GpuEngine {
             } = &layer.attn
             {
                 let len = read_u64(extra, &mut cur)? as usize;
-                if len != idx_raw_k_ring.byte_len || cur + len > extra.len() {
+                if !low_ir::ms_eq_u64_1403_ir(len as u64, idx_raw_k_ring.byte_len as u64)
+                    || !low_ir::ms_ckpt_read_fits_1403_ir(
+                        cur as u64,
+                        len as u64,
+                        extra.len() as u64,
+                    )
+                {
                     return Err("Q4 checkpoint idx_raw_k_ring len mismatch".into());
                 }
                 unsafe {
@@ -2435,12 +2503,13 @@ impl Qwen4GpuEngine {
                     )?;
                 }
                 // Zero any idx_block_k blocks at or after `target_pos >> 2` written beyond `target_pos`.
-                if !allow_gt_pos && old_pos >= target_pos {
+                if !allow_gt_pos && !low_ir::ms_lt_u64_1403_ir(old_pos as u64, target_pos as u64) {
+                    let blk_bytes = crate::generated_spec::MS_Q4_IDX_BLOCK_BYTES_1403_SSOT;
                     let start_blk = target_pos >> 2;
-                    let end_blk = ((old_pos >> 2) + 2).min(idx_block_k.byte_len / 256);
-                    if end_blk > start_blk {
-                        let byte_off = start_blk * 256;
-                        let byte_len = (end_blk - start_blk) * 256;
+                    let end_blk = ((old_pos >> 2) + 2).min(idx_block_k.byte_len / blk_bytes);
+                    if low_ir::ms_lt_u64_1403_ir(start_blk as u64, end_blk as u64) {
+                        let byte_off = start_blk * blk_bytes;
+                        let byte_len = (end_blk - start_blk) * blk_bytes;
                         idx_block_k.zero_rw_range(byte_off, byte_off + byte_len)?;
                     }
                 }
@@ -2448,7 +2517,7 @@ impl Qwen4GpuEngine {
                 seen_qsa += 1;
             }
         }
-        if seen_qsa != qsa_cnt {
+        if !low_ir::ms_eq_u64_1403_ir(seen_qsa as u64, qsa_cnt as u64) {
             return Err("Q4 checkpoint qsa count mismatch".into());
         }
 
@@ -2533,22 +2602,24 @@ impl Qwen4GpuEngine {
         store: &mut crate::sticky_slot::GdnPromptEndStore,
         role: crate::sticky_slot::GdnCheckpointRole,
     ) -> Result<(), String> {
-        if slot >= self.num_slots() || prompt.is_empty() {
+        if !low_ir::ms_slot_in_bounds_1115_ir(slot as u64, self.num_slots() as u64)
+            || !low_ir::ms_count_pos_1403_ir(prompt.len() as u64)
+        {
             return Ok(());
         }
         self.ctx.bind_current()?;
         self.sync_pending_gdn_commit()?;
         self.ctx.sync_compute()?;
-        if self.ssm_parity != 0 {
+        if low_ir::ms_needs_canonical_ssm_parity_1115_ir(self.ssm_parity as u64) {
             self.ensure_canonical_ssm_parity()?;
         }
-        if slot != 0 {
+        if low_ir::ms_slot_is_extra_1115_ir(slot as u64) {
             if let Some(df2) = &mut self.dflash2 {
                 let _ = df2.select_seq(slot);
             }
             self.swap_slot_state(slot);
         }
-        let res = if self.pos == prompt.len() {
+        let res = if low_ir::ms_eq_u64_1403_ir(self.pos as u64, prompt.len() as u64) {
             self.capture_active_non_kv_state(mode)
         } else {
             Err(format!(
@@ -2557,7 +2628,7 @@ impl Qwen4GpuEngine {
                 prompt.len()
             ))
         };
-        if slot != 0 {
+        if low_ir::ms_slot_is_extra_1115_ir(slot as u64) {
             self.swap_slot_state(slot);
             if let Some(df2) = &mut self.dflash2 {
                 let _ = df2.select_seq(0);
@@ -2588,16 +2659,16 @@ impl Qwen4GpuEngine {
         slot: usize,
         ckpt: &crate::sticky_slot::GdnPromptEndCheckpoint,
     ) -> Result<usize, String> {
-        if slot >= self.num_slots() {
+        if !low_ir::ms_slot_in_bounds_1115_ir(slot as u64, self.num_slots() as u64) {
             return Err(format!("slot {slot} out of range"));
         }
         self.ctx.bind_current()?;
         self.sync_pending_gdn_commit()?;
         self.ctx.sync_compute()?;
-        if self.ssm_parity != 0 {
+        if low_ir::ms_needs_canonical_ssm_parity_1115_ir(self.ssm_parity as u64) {
             self.ensure_canonical_ssm_parity()?;
         }
-        if slot != 0 {
+        if low_ir::ms_slot_is_extra_1115_ir(slot as u64) {
             if let Some(df2) = &mut self.dflash2 {
                 let _ = df2.select_seq(slot);
             }
@@ -2615,7 +2686,7 @@ impl Qwen4GpuEngine {
                 false,
             )
         });
-        if slot != 0 {
+        if low_ir::ms_slot_is_extra_1115_ir(slot as u64) {
             self.swap_slot_state(slot);
             if let Some(df2) = &mut self.dflash2 {
                 let _ = df2.select_seq(0);
@@ -2689,10 +2760,11 @@ impl Qwen4GpuEngine {
         }
         let (ks0, ks1, ss0, ss1, bs0, bs1) = self.kv_slice_byte_bounds(start_pos, end_pos);
         let es = &mut self.extra_slots[slot - 1];
-        for qi in 0..es.qsa_k.len() {
+        let mut qi = 0usize;
+        while low_ir::ms_lt_u64_1403_ir(qi as u64, es.qsa_k.len() as u64) {
             es.qsa_k[qi].vmm_ensure_rw_range(ks0, ks1)?;
             es.qsa_v[qi].vmm_ensure_rw_range(ks0, ks1)?;
-            if ss1 > ss0 {
+            if low_ir::ms_kv_has_scale_range_1115_ir(ss0 as u64, ss1 as u64) {
                 if let Some(ks) = &mut es.qsa_ks[qi] {
                     ks.vmm_ensure_rw_range(ss0, ss1)?;
                 }
@@ -2701,6 +2773,7 @@ impl Qwen4GpuEngine {
                 }
             }
             es.qsa_idx_blk[qi].vmm_ensure_rw_range(bs0, bs1)?;
+            qi += 1;
         }
         Ok(())
     }
@@ -2797,8 +2870,11 @@ impl Qwen4GpuEngine {
                 idx_block_k.vmm_collect_handles(&mut handles);
             }
         }
-        for es in &self.extra_slots {
-            for qi in 0..es.qsa_k.len() {
+        let mut es_i = 0usize;
+        while low_ir::ms_lt_u64_1403_ir(es_i as u64, self.extra_slots.len() as u64) {
+            let es = &self.extra_slots[es_i];
+            let mut qi = 0usize;
+            while low_ir::ms_lt_u64_1403_ir(qi as u64, es.qsa_k.len() as u64) {
                 es.qsa_k[qi].vmm_collect_handles(&mut handles);
                 es.qsa_v[qi].vmm_collect_handles(&mut handles);
                 if let Some(ks) = &es.qsa_ks[qi] {
@@ -2808,13 +2884,18 @@ impl Qwen4GpuEngine {
                     vs.vmm_collect_handles(&mut handles);
                 }
                 es.qsa_idx_blk[qi].vmm_collect_handles(&mut handles);
+                qi += 1;
             }
+            es_i += 1;
         }
         let mut uniq = std::collections::HashMap::<u64, usize>::new();
         let mut logical = 0usize;
-        for (h, sz) in handles {
+        let mut hi = 0usize;
+        while low_ir::ms_lt_u64_1403_ir(hi as u64, handles.len() as u64) {
+            let (h, sz) = handles[hi];
             logical = logical.saturating_add(sz);
             uniq.entry(h).or_insert(sz);
+            hi += 1;
         }
         let unique: usize = uniq.values().copied().sum();
         (unique, logical, logical.saturating_sub(unique))
@@ -2834,18 +2915,23 @@ impl Qwen4GpuEngine {
         dst_slot: usize,
         ckpt: &crate::sticky_slot::GdnPromptEndCheckpoint,
     ) -> Result<usize, String> {
-        if src_slot >= self.num_slots() || dst_slot >= self.num_slots() {
+        let n_slots = self.num_slots();
+        if !low_ir::ms_slot_in_bounds_1115_ir(src_slot as u64, n_slots as u64)
+            || !low_ir::ms_slot_in_bounds_1115_ir(dst_slot as u64, n_slots as u64)
+        {
             return Err(format!(
-                "clone_slot_prefix_from_checkpoint: slot out of range (src={src_slot}, dst={dst_slot}, n={})",
-                self.num_slots()
+                "clone_slot_prefix_from_checkpoint: slot out of range (src={src_slot}, dst={dst_slot}, n={n_slots})"
             ));
         }
-        if src_slot == dst_slot {
+        if low_ir::ms_eq_u64_1403_ir(src_slot as u64, dst_slot as u64) {
             return Err("clone_slot_prefix_from_checkpoint: src_slot == dst_slot".into());
         }
         let target_pos = ckpt.prompt_end_pos;
         let src_pos = self.slot_pos(src_slot);
-        if target_pos == 0 || target_pos > src_pos || target_pos > self.max_ctx {
+        if !low_ir::ms_count_pos_1403_ir(target_pos as u64)
+            || low_ir::ms_lt_u64_1403_ir(src_pos as u64, target_pos as u64)
+            || low_ir::ms_lt_u64_1403_ir(self.max_ctx as u64, target_pos as u64)
+        {
             return Err(format!(
                 "clone_slot_prefix_from_checkpoint: invalid target_pos={target_pos} (src_pos={src_pos}, max_ctx={})",
                 self.max_ctx
@@ -2855,7 +2941,7 @@ impl Qwen4GpuEngine {
         self.ctx.bind_current()?;
         self.sync_pending_gdn_commit()?;
         self.ctx.sync_compute()?;
-        if self.ssm_parity != 0 {
+        if low_ir::ms_needs_canonical_ssm_parity_1115_ir(self.ssm_parity as u64) {
             self.ensure_canonical_ssm_parity()?;
         }
 
@@ -2888,7 +2974,7 @@ impl Qwen4GpuEngine {
         let mut d2d_fallbacks: Vec<(CUdeviceptr, CUdeviceptr, usize)> = Vec::new();
         let mut share_or_queue =
             |dst: &mut DeviceBuf, src: &mut DeviceBuf, bytes: usize| -> Result<(), String> {
-                if bytes == 0 {
+                if !low_ir::ms_count_pos_1403_ir(bytes as u64) {
                     return Ok(());
                 }
                 if dst.vmm_share_prefix_from(src, bytes)?.is_none() {
@@ -2898,7 +2984,8 @@ impl Qwen4GpuEngine {
             };
 
         let mut qi = 0usize;
-        for layer in &mut self.layers {
+        let mut li = 0usize;
+        while low_ir::ms_lt_u64_1403_ir(li as u64, self.layers.len() as u64) {
             if let AttnLayerGpu::Qsa {
                 k_cache,
                 v_cache,
@@ -2906,13 +2993,13 @@ impl Qwen4GpuEngine {
                 v_scales,
                 idx_block_k,
                 ..
-            } = &mut layer.attn
+            } = &mut self.layers[li].attn
             {
-                if src_slot == 0 {
+                if !low_ir::ms_slot_is_extra_1115_ir(src_slot as u64) {
                     let d = &mut self.extra_slots[dst_slot - 1];
                     share_or_queue(&mut d.qsa_k[qi], k_cache, kv_slice_bytes)?;
                     share_or_queue(&mut d.qsa_v[qi], v_cache, kv_slice_bytes)?;
-                    if sc_slice_bytes > 0 {
+                    if low_ir::ms_count_pos_1403_ir(sc_slice_bytes as u64) {
                         if let (Some(db), Some(sb)) = (&mut d.qsa_ks[qi], k_scales) {
                             share_or_queue(db, sb, sc_slice_bytes)?;
                         }
@@ -2921,11 +3008,11 @@ impl Qwen4GpuEngine {
                         }
                     }
                     share_or_queue(&mut d.qsa_idx_blk[qi], idx_block_k, blk_slice_bytes)?;
-                } else if dst_slot == 0 {
+                } else if !low_ir::ms_slot_is_extra_1115_ir(dst_slot as u64) {
                     let s = &mut self.extra_slots[src_slot - 1];
                     share_or_queue(k_cache, &mut s.qsa_k[qi], kv_slice_bytes)?;
                     share_or_queue(v_cache, &mut s.qsa_v[qi], kv_slice_bytes)?;
-                    if sc_slice_bytes > 0 {
+                    if low_ir::ms_count_pos_1403_ir(sc_slice_bytes as u64) {
                         if let (Some(db), Some(sb)) = (k_scales, &mut s.qsa_ks[qi]) {
                             share_or_queue(db, sb, sc_slice_bytes)?;
                         }
@@ -2936,7 +3023,7 @@ impl Qwen4GpuEngine {
                     share_or_queue(idx_block_k, &mut s.qsa_idx_blk[qi], blk_slice_bytes)?;
                 } else {
                     let (si, di) = (src_slot - 1, dst_slot - 1);
-                    let (s_slot, d_slot) = if si < di {
+                    let (s_slot, d_slot) = if low_ir::ms_lt_u64_1403_ir(si as u64, di as u64) {
                         let (left, right) = self.extra_slots.split_at_mut(di);
                         (&mut left[si], &mut right[0])
                     } else {
@@ -2945,7 +3032,7 @@ impl Qwen4GpuEngine {
                     };
                     share_or_queue(&mut d_slot.qsa_k[qi], &mut s_slot.qsa_k[qi], kv_slice_bytes)?;
                     share_or_queue(&mut d_slot.qsa_v[qi], &mut s_slot.qsa_v[qi], kv_slice_bytes)?;
-                    if sc_slice_bytes > 0 {
+                    if low_ir::ms_count_pos_1403_ir(sc_slice_bytes as u64) {
                         if let (Some(db), Some(sb)) =
                             (&mut d_slot.qsa_ks[qi], &mut s_slot.qsa_ks[qi])
                         {
@@ -2965,10 +3052,14 @@ impl Qwen4GpuEngine {
                 }
                 qi += 1;
             }
+            li += 1;
         }
 
-        for (dst_ptr, src_ptr, len) in d2d_fallbacks {
-            if len == 0 {
+        let mut fi = 0usize;
+        while low_ir::ms_lt_u64_1403_ir(fi as u64, d2d_fallbacks.len() as u64) {
+            let (dst_ptr, src_ptr, len) = d2d_fallbacks[fi];
+            fi += 1;
+            if !low_ir::ms_count_pos_1403_ir(len as u64) {
                 continue;
             }
             unsafe {
@@ -2985,7 +3076,7 @@ impl Qwen4GpuEngine {
         }
         self.ctx.sync_compute()?;
 
-        if dst_slot != 0 {
+        if low_ir::ms_slot_is_extra_1115_ir(dst_slot as u64) {
             if let Some(df2) = &mut self.dflash2 {
                 let _ = df2.select_seq(dst_slot);
             }
@@ -3003,7 +3094,7 @@ impl Qwen4GpuEngine {
             mtp.committed_pos = 0;
             mtp.pending_toks.clear();
         }
-        if dst_slot != 0 {
+        if low_ir::ms_slot_is_extra_1115_ir(dst_slot as u64) {
             self.swap_slot_state(dst_slot);
             if let Some(df2) = &mut self.dflash2 {
                 let _ = df2.select_seq(0);
@@ -3011,472 +3102,6 @@ impl Qwen4GpuEngine {
         }
         res
     }
-
-    /// Returns a sound zero-GPU-read lower bound on the serialized byte size of `park_slot_snapshot`
-    /// for `slot` (`#688`), counting only mandatory QSA K/V + block-index slices.
-    pub fn park_slot_snapshot_lower_bound_bytes(&self, slot: usize) -> Option<usize> {
-        let pos = self.slot_pos(slot);
-        let qsa_layers = self
-            .layers
-            .iter()
-            .filter(|l| matches!(l.attn, AttnLayerGpu::Qsa { .. }))
-            .count();
-        crate::sticky_slot::qwen4_park_kv_lower_bound_bytes(pos, qsa_layers, self.kv_mode as u32)
-    }
-
-    /// Parks an evicted slot's full `[0..pos)` QSA KV + non-KV state into a Host-RAM
-    /// `ParkedPromptSnapshot` for `PromptParkPool` (Issue #668 Track 1).
-    pub fn park_slot_snapshot(
-        &mut self,
-        slot: usize,
-        mode: crate::sticky_slot::GdnRestQuantMode,
-    ) -> Result<crate::sticky_slot::ParkedPromptSnapshot, String> {
-        self.park_slot_snapshot_with_buf(slot, mode, None)
-    }
-
-    /// Prepares a cleared pageable host `kv_bytes` buffer for exact-sized D2H capture (`#812`).
-    /// Reuses `spare` directly when `exact_bytes <= cap <= exact_bytes + max(exact_bytes/8, 16 MiB)`
-    /// (`0` faults) or via `try_reserve_exact(exact_bytes)` on slight growth (`cap < exact_bytes`
-    /// with `exact_bytes - cap <= max(cap/4, 16 MiB)`, keeping mapped pages via `mremap` on Linux).
-    /// Drops `spare` and falls back to fresh `Vec::new() + try_reserve_exact` on size mismatch.
-    pub(crate) fn prepare_reusable_kv_buf(
-        spare: Option<Vec<u8>>,
-        exact_bytes: usize,
-    ) -> Result<(Vec<u8>, bool), String> {
-        const MIN_SLACK_BYTES: usize = low_ir::ms_kv_min_slack_bytes_1115_ir() as usize;
-        if let Some(mut buf) = spare {
-            buf.clear();
-            let cap = buf.capacity();
-            if low_ir::ms_reusable_kv_buf_direct_ok_1115_ir(
-                cap as u64,
-                exact_bytes as u64,
-                MIN_SLACK_BYTES as u64,
-            ) {
-                return Ok((buf, true));
-            } else if low_ir::ms_reusable_kv_buf_grow_ok_1115_ir(
-                cap as u64,
-                exact_bytes as u64,
-                MIN_SLACK_BYTES as u64,
-            ) {
-                buf.try_reserve_exact(exact_bytes).map_err(|e| {
-                    format!("Q4KVPK01 host buffer grow failed ({exact_bytes} B): {e}")
-                })?;
-                return Ok((buf, true));
-            }
-            drop(buf);
-        }
-        let mut kv_bytes = Vec::new();
-        kv_bytes
-            .try_reserve_exact(exact_bytes)
-            .map_err(|e| format!("Q4KVPK01 host allocation failed ({exact_bytes} B): {e}"))?;
-        Ok((kv_bytes, false))
-    }
-
-    /// Parks an evicted slot's full `[0..pos)` QSA KV + non-KV state into a Host-RAM
-    /// `ParkedPromptSnapshot`, optionally reusing a cleared pageable `kv_bytes` buffer from
-    /// `PromptParkPool` (`#812`) and directly D2H-streaming ExactFp32 GDN SSM states into
-    /// `Q4RECP01` (`#843`).
-    pub fn park_slot_snapshot_with_buf(
-        &mut self,
-        slot: usize,
-        mode: crate::sticky_slot::GdnRestQuantMode,
-        spare_kv_buf: Option<Vec<u8>>,
-    ) -> Result<crate::sticky_slot::ParkedPromptSnapshot, String> {
-        self.park_slot_snapshot_with_buf_strategy(
-            slot,
-            mode,
-            spare_kv_buf,
-            super::gdn_qsa::Q4Recp01Fp32Strategy::DirectUninit,
-        )
-        .map(|(snap, _)| snap)
-    }
-
-    /// Strategy-parameterized entry point for `park_slot_snapshot_with_buf` returning separated
-    /// `Q4RECP01` capture timings (`#843` ABBA benchmarking and parity audits).
-    pub fn park_slot_snapshot_with_buf_strategy(
-        &mut self,
-        slot: usize,
-        mode: crate::sticky_slot::GdnRestQuantMode,
-        spare_kv_buf: Option<Vec<u8>>,
-        strategy: super::gdn_qsa::Q4Recp01Fp32Strategy,
-    ) -> Result<
-        (
-            crate::sticky_slot::ParkedPromptSnapshot,
-            super::gdn_qsa::Q4Recp01CaptureBreakdown,
-        ),
-        String,
-    > {
-        if slot >= self.num_slots() {
-            return Err(format!("slot {slot} out of range"));
-        }
-        self.ctx.bind_current()?;
-        self.sync_pending_gdn_commit()?;
-        self.ctx.sync_compute()?;
-        if self.ssm_parity != 0 {
-            self.ensure_canonical_ssm_parity()?;
-        }
-        if slot != 0 {
-            if let Some(df2) = &mut self.dflash2 {
-                let _ = df2.select_seq(slot);
-            }
-            self.swap_slot_state(slot);
-        }
-        let res = (|| -> Result<
-            (
-                crate::sticky_slot::ParkedPromptSnapshot,
-                super::gdn_qsa::Q4Recp01CaptureBreakdown,
-            ),
-            String,
-        > {
-            let pos = self.pos;
-            let row_bytes = match self.kv_mode {
-                2 => 2 * 128,
-                1 => 2 * 256,
-                _ => 2 * 256 * 2,
-            };
-            let sc_row_bytes = match self.kv_mode {
-                2 => 2 * 8 * 2,
-                1 => 4,
-                _ => 0,
-            };
-            let kv_slice_bytes = pos
-                .checked_mul(row_bytes)
-                .ok_or_else(|| "Q4KVPK01 kv_slice_bytes overflow".to_string())?;
-            let sc_slice_bytes = pos
-                .checked_mul(sc_row_bytes)
-                .ok_or_else(|| "Q4KVPK01 sc_slice_bytes overflow".to_string())?;
-            let blk_slice_bytes = (pos >> 2)
-                .checked_mul(256)
-                .ok_or_else(|| "Q4KVPK01 blk_slice_bytes overflow".to_string())?;
-            let mut qsa_layers = 0usize;
-            let mut scale_slices = 0usize;
-            for layer in &self.layers {
-                if let AttnLayerGpu::Qsa {
-                    k_scales, v_scales, ..
-                } = &layer.attn
-                {
-                    qsa_layers += 1;
-                    if sc_slice_bytes > 0 {
-                        if k_scales.is_some() {
-                            scale_slices += 1;
-                        }
-                        if v_scales.is_some() {
-                            scale_slices += 1;
-                        }
-                    }
-                }
-            }
-            // Issue #736 / #812: Exact 24 B header + checked payload reservation, reusing a
-            // cleared previously-restored `kv_bytes` buffer when size-compatible to eliminate
-            // 64K first-touch minor page faults while keeping identical wire bytes.
-            let kv_exact_bytes = crate::sticky_slot::qwen4_park_kv_exact_bytes(
-                pos,
-                qsa_layers,
-                scale_slices,
-                self.kv_mode as u32,
-            )
-            .ok_or_else(|| "Q4KVPK01 snapshot byte size overflow".to_string())?;
-            let (mut kv_bytes, _reused) =
-                Self::prepare_reusable_kv_buf(spare_kv_buf, kv_exact_bytes)?;
-            kv_bytes.extend_from_slice(b"Q4KVPK01");
-            kv_bytes.extend_from_slice(&(pos as u64).to_le_bytes());
-            kv_bytes.extend_from_slice(&(self.kv_mode as u32).to_le_bytes());
-            kv_bytes.extend_from_slice(&(qsa_layers as u32).to_le_bytes());
-            for layer in &self.layers {
-                if let AttnLayerGpu::Qsa {
-                    k_cache,
-                    v_cache,
-                    k_scales,
-                    v_scales,
-                    idx_block_k,
-                    ..
-                } = &layer.attn
-                {
-                    let append_d2h =
-                        |dst: &mut Vec<u8>, ptr: CUdeviceptr, len: usize| -> Result<(), String> {
-                            append_uninit_exact_with(dst, len, |out_ptr, n| unsafe {
-                                // CUDA Driver API guarantee: `cuMemcpyDtoH_v2` to pageable host
-                                // memory is synchronous and writes all `n` bytes before returning
-                                // `CUDA_SUCCESS`.
-                                check_cu(
-                                    (self.ctx.api.cuMemcpyDtoH_v2)(out_ptr.cast(), ptr, n),
-                                    "cuMemcpyDtoH(q4_park_kv)",
-                                )
-                            })
-                        };
-                    append_d2h(&mut kv_bytes, k_cache.ptr, kv_slice_bytes)?;
-                    append_d2h(&mut kv_bytes, v_cache.ptr, kv_slice_bytes)?;
-                    if sc_slice_bytes > 0 {
-                        if let Some(ks) = k_scales {
-                            append_d2h(&mut kv_bytes, ks.ptr, sc_slice_bytes)?;
-                        }
-                        if let Some(vs) = v_scales {
-                            append_d2h(&mut kv_bytes, vs.ptr, sc_slice_bytes)?;
-                        }
-                    }
-                    append_d2h(&mut kv_bytes, idx_block_k.ptr, blk_slice_bytes)?;
-                }
-            }
-            debug_assert_eq!(kv_bytes.len(), kv_exact_bytes);
-            let (rec, bd) = self.capture_q4recp01_active_slot(mode, strategy)?;
-            Ok((
-                crate::sticky_slot::ParkedPromptSnapshot {
-                    kv_bytes,
-                    recurrent_bytes: rec,
-                },
-                bd,
-            ))
-        })();
-        if slot != 0 {
-            self.swap_slot_state(slot);
-            if let Some(df2) = &mut self.dflash2 {
-                let _ = df2.select_seq(0);
-            }
-        }
-        res
-    }
-
-    /// Restores a Host-RAM `ParkedPromptSnapshot` into `slot` (`0..num_slots()`, Issue #668 Track 1).
-    pub fn restore_slot_snapshot(
-        &mut self,
-        slot: usize,
-        snap: &crate::sticky_slot::ParkedPromptSnapshot,
-        mode: crate::sticky_slot::GdnRestQuantMode,
-    ) -> Result<usize, String> {
-        if slot >= self.num_slots() {
-            return Err(format!("slot {slot} out of range"));
-        }
-        self.reset_slot(slot)?;
-        self.ctx.bind_current()?;
-        if slot != 0 {
-            if let Some(df2) = &mut self.dflash2 {
-                let _ = df2.select_seq(slot);
-            }
-            self.swap_slot_state(slot);
-        }
-        let res = (|| -> Result<usize, String> {
-            let kv = &snap.kv_bytes;
-            if kv.len() < 24 || &kv[..8] != b"Q4KVPK01" {
-                return Err("invalid Q4KVPK01 header".into());
-            }
-            let pos = u64::from_le_bytes(kv[8..16].try_into().unwrap()) as usize;
-            let kv_mode = u32::from_le_bytes(kv[16..20].try_into().unwrap()) as i32;
-            let qsa_layers = u32::from_le_bytes(kv[20..24].try_into().unwrap()) as usize;
-            if kv_mode != self.kv_mode || pos > self.max_ctx {
-                return Err(format!(
-                    "Q4KVPK01 mismatch: kv_mode={kv_mode} (cur={}), pos={pos} (max={})",
-                    self.kv_mode, self.max_ctx
-                ));
-            }
-            let row_bytes = match self.kv_mode {
-                2 => 2 * 128,
-                1 => 2 * 256,
-                _ => 2 * 256 * 2,
-            };
-            let sc_row_bytes = match self.kv_mode {
-                2 => 2 * 8 * 2,
-                1 => 4,
-                _ => 0,
-            };
-            let kv_slice_bytes = pos * row_bytes;
-            let sc_slice_bytes = pos * sc_row_bytes;
-            let blk_slice_bytes = (pos >> 2) * 256;
-            self.ensure_active_slot_kv_rw(0, pos)?;
-            let mut cur = 24usize;
-            let mut seen_qsa = 0usize;
-            for layer in &self.layers {
-                if let AttnLayerGpu::Qsa {
-                    k_cache,
-                    v_cache,
-                    k_scales,
-                    v_scales,
-                    idx_block_k,
-                    ..
-                } = &layer.attn
-                {
-                    let copy_h2d =
-                        |ptr: CUdeviceptr, len: usize, c: &mut usize| -> Result<(), String> {
-                            if len == 0 {
-                                return Ok(());
-                            }
-                            if *c + len > kv.len() {
-                                return Err("Q4KVPK01 truncated".into());
-                            }
-                            unsafe {
-                                check_cu(
-                                    (self.ctx.api.cuMemcpyHtoD_v2)(
-                                        ptr,
-                                        kv[*c..*c + len].as_ptr().cast(),
-                                        len,
-                                    ),
-                                    "cuMemcpyHtoD(q4_restore_kv)",
-                                )?;
-                            }
-                            *c += len;
-                            Ok(())
-                        };
-                    copy_h2d(k_cache.ptr, kv_slice_bytes, &mut cur)?;
-                    copy_h2d(v_cache.ptr, kv_slice_bytes, &mut cur)?;
-                    if sc_slice_bytes > 0 {
-                        if let Some(ks) = k_scales {
-                            copy_h2d(ks.ptr, sc_slice_bytes, &mut cur)?;
-                        }
-                        if let Some(vs) = v_scales {
-                            copy_h2d(vs.ptr, sc_slice_bytes, &mut cur)?;
-                        }
-                    }
-                    copy_h2d(idx_block_k.ptr, blk_slice_bytes, &mut cur)?;
-                    seen_qsa += 1;
-                }
-            }
-            if seen_qsa != qsa_layers {
-                return Err("Q4KVPK01 layer count mismatch".into());
-            }
-
-            let rec = &snap.recurrent_bytes;
-            if rec.len() < 16 || &rec[..8] != b"Q4RECP01" {
-                return Err("invalid Q4RECP01 header".into());
-            }
-            let checked_end =
-                |off: usize, len_u64: u64, trailer: usize, what: &str| -> Result<usize, String> {
-                    let len = usize::try_from(len_u64)
-                        .map_err(|_| format!("Q4RECP01 {what} length overflow"))?;
-                    let end = off
-                        .checked_add(len)
-                        .ok_or_else(|| format!("Q4RECP01 {what} offset overflow"))?;
-                    let need = end
-                        .checked_add(trailer)
-                        .ok_or_else(|| format!("Q4RECP01 {what} trailer overflow"))?;
-                    if need > rec.len() {
-                        return Err(format!("Q4RECP01 {what} truncated"));
-                    }
-                    Ok(end)
-                };
-            let mut rc = 8usize;
-            let ssm_len_u64 = u64::from_le_bytes(rec[rc..rc + 8].try_into().unwrap());
-            rc += 8;
-            let ssm_end = checked_end(rc, ssm_len_u64, 8, "ssm")?;
-            let ssm_blob = &rec[rc..ssm_end];
-            rc = ssm_end;
-            let conv_bytes_u64 = u64::from_le_bytes(rec[rc..rc + 8].try_into().unwrap());
-            rc += 8;
-            let conv_end = checked_end(rc, conv_bytes_u64, 8, "conv")?;
-            let conv_bytes = conv_end - rc;
-            if !conv_bytes.is_multiple_of(4) {
-                return Err("Q4RECP01 conv truncated".into());
-            }
-            let conv_f32: Vec<f32> = rec[rc..conv_end]
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| f32::from_le_bytes(*c))
-                .collect();
-            rc = conv_end;
-            let extra_len_u64 = u64::from_le_bytes(rec[rc..rc + 8].try_into().unwrap());
-            rc += 8;
-            let extra_end = checked_end(rc, extra_len_u64, 0, "extra")?;
-            let extra = &rec[rc..extra_end];
-            rc = extra_end;
-            let restored =
-                self.restore_active_non_kv_state(ssm_blob, &conv_f32, mode, extra, true)?;
-            // Issue #694: Restore optional trailing `Q4DF2R01` DFlash 2 KV ring if present
-            // (fail-closed: missing or mismatched ring leaves `lo = restored` safe).
-            if let Some(df2) = &mut self.dflash2 {
-                if rec.len().saturating_sub(rc) >= 8 {
-                    let ring_len_u64 = u64::from_le_bytes(rec[rc..rc + 8].try_into().unwrap());
-                    rc += 8;
-                    if let Ok(ring_end) = checked_end(rc, ring_len_u64, 0, "ring") {
-                        let _ = df2.restore_cur_seq_ring(restored, &rec[rc..ring_end])?;
-                    }
-                }
-            }
-            Ok(restored)
-        })();
-        if slot != 0 {
-            self.swap_slot_state(slot);
-            if let Some(df2) = &mut self.dflash2 {
-                let _ = df2.select_seq(0);
-            }
-        }
-        res
-    }
-
-    /// Audits DFlash 2 ring `(ctx_end, lo)` alignment against `self.slot_pos(slot)` (`#694`).
-    /// On any mismatch (e.g. cancelled chunked prefill reuse or solo prefix switch), fails closed
-    /// by clamping `lo = target_pos` so stale ring slots are never referenced.
-    pub fn audit_dflash2_slot_alignment(&mut self, slot: usize) -> bool {
-        let target_pos = self.slot_pos(slot);
-        let Some(df2) = &mut self.dflash2 else {
-            return true;
-        };
-        if low_ir::ms_slot_is_extra_1115_ir(slot as u64) && df2.select_seq(slot).is_err() {
-            return false;
-        }
-        let ok = df2.audit_cur_seq_alignment(target_pos);
-        if low_ir::ms_slot_is_extra_1115_ir(slot as u64) {
-            let _ = df2.select_seq(0);
-        }
-        ok
-    }
-
-    /// Returns `(ctx_end, lo)` of `slot`'s DFlash 2 KV ring if DFlash 2 is loaded (`#694`).
-    pub fn dflash2_slot_ring_state(&mut self, slot: usize) -> Option<(usize, usize)> {
-        let df2 = self.dflash2.as_mut()?;
-        if low_ir::ms_slot_is_extra_1115_ir(slot as u64) && df2.select_seq(slot).is_err() {
-            return None;
-        }
-        let st = df2.cur_seq_state();
-        if low_ir::ms_slot_is_extra_1115_ir(slot as u64) {
-            let _ = df2.select_seq(0);
-        }
-        Some(st)
-    }
 }
 
-/// Appends `len` bytes into `dst`'s pre-reserved spare capacity by invoking `write_fn` directly on
-/// the uninitialized tail pointer, advancing `dst.len()` via `set_len` **only** after `write_fn`
-/// returns `Ok(())` (Issue `#746`).
-///
-/// Safety / fail-closed invariants:
-/// - `len == 0`: skips without mutating `dst` or calling `write_fn`.
-/// - Checked `dst.len().checked_add(len)` guards against `usize` overflow.
-/// - Requires `dst.spare_capacity_mut().len() >= len` (no hidden reallocation).
-/// - Never creates `&mut [u8]` over uninitialized bytes; passes raw `*mut u8` from `MaybeUninit<u8>`.
-/// - On error (including partial writes before `write_fn` returns `Err`), `dst.len()` and existing
-///   bytes `dst[..st]` remain unchanged and no uninitialized/partial tail is exposed.
-pub(crate) fn append_uninit_exact_with<F>(
-    dst: &mut Vec<u8>,
-    len: usize,
-    write_fn: F,
-) -> Result<(), String>
-where
-    F: FnOnce(*mut u8, usize) -> Result<(), String>,
-{
-    if len == 0 {
-        return Ok(());
-    }
-    let st = dst.len();
-    let new_len = st
-        .checked_add(len)
-        .ok_or_else(|| format!("Q4KVPK01 append length overflow ({st} + {len})"))?;
-    let spare = dst.spare_capacity_mut();
-    if spare.len() < len {
-        return Err(format!(
-            "Q4KVPK01 insufficient reserved capacity: need {len} B, spare {} B (len={st}, cap={})",
-            spare.len(),
-            dst.capacity()
-        ));
-    }
-    let out_ptr = spare.as_mut_ptr().cast::<u8>();
-    write_fn(out_ptr, len)?;
-    // SAFETY: `spare.len() >= len`, `new_len == st + len <= dst.capacity()`, and `write_fn`
-    // returned `Ok(())` after synchronously initializing all `len` bytes starting at `out_ptr`.
-    unsafe {
-        dst.set_len(new_len);
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-#[path = "multiseq_tests.rs"]
-mod park_d2h_uninit_tests_746;
+pub(crate) use super::multiseq_park::append_uninit_exact_with;
