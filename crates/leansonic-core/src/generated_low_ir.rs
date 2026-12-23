@@ -7393,6 +7393,14 @@ pub const fn http_reconcile_finish_reason_1389_ir(raw_finish_code: u64, valid_to
     (if ((raw_finish_code) == (2u64)) { (if ((0u64) < (valid_tool_calls_count)) { 2u64 } else { (if hit_max_tokens { 1u64 } else { 0u64 }) }) } else { raw_finish_code })
 }
 
+/// SSOT #1390: allow exact-length resend (delta=0) skipping cold prefill and re-save iff cold-originated valid pinned slot, prior clean completion, live DSA/MTP KV alignment, unconstrained greedy, in-vocab first_tok, and prompt_len <= max_det_len all hold.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_prefix_exact_resend_eligible_1390_ir(allow_exact_resend: bool, slot_valid_cold_completed: bool, exact_ids_and_gen_match: bool, unconstrained_greedy_both: bool, mtp_state_aligned: bool, prompt_len: u64, slot_pos: u64, lcp_live: u64, cur_pos: u64, first_tok: u64, max_det_len: u64) -> bool {
+    (allow_exact_resend && (slot_valid_cold_completed && (exact_ids_and_gen_match && (unconstrained_greedy_both && (mtp_state_aligned && (((0u64) < (prompt_len)) && (((slot_pos) == (prompt_len)) && (((prompt_len) <= (lcp_live)) && (((prompt_len) <= (cur_pos)) && (((first_tok) < (262144u64)) && ((prompt_len) <= (max_det_len))))))))))))
+}
+
 /// SSOT #1274: CertifiedHead batch size bounds (`1 <= m <= max_m`).
 #[inline]
 #[rustfmt::skip]
