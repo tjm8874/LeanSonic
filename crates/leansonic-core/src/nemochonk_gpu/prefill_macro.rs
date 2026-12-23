@@ -2658,6 +2658,7 @@ impl NemoChonkGpuEngine {
                         )?;
                     }
                     self.ctx.sync_compute()?;
+                    self.logits_valid = true;
                     let mut out_bytes = [0u8; 4];
                     self.out_tok_dev.copy_to_host_bytes(&mut out_bytes)?;
                     // Issue #1303: On tight-VRAM GPUs (`free < low_wm`), immediately release

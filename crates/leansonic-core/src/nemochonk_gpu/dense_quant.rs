@@ -162,6 +162,14 @@ impl NcLinearWeight {
         }
     }
 
+    pub fn format_label(&self) -> &'static str {
+        match self {
+            Self::Bf16(_) => "bf16",
+            Self::Mxfp8 { .. } => "mxfp8",
+            Self::Nvfp4 { .. } => "nvfp4",
+        }
+    }
+
     pub fn bf16_ptr(&self) -> Option<u64> {
         debug_assert!(nc_dense_quant_dims_valid_1285_ir(1, 32, 32));
         match self {

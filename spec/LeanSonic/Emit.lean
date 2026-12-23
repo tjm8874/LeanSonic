@@ -53,6 +53,7 @@ import LeanSonic.Proofs.NemoChonk
 import LeanSonic.Proofs.DmtpSuffixLoopSsot1259
 import LeanSonic.Proofs.ServingHardening1275_1276
 import LeanSonic.Proofs.NemoChonkClusterSsot1387
+import LeanSonic.Proofs.NemoChonkLongCertHead1398
 import LeanSonic.Proofs.CertHeadAndInk2MtpSsot1274
 import LeanSonic.Proofs.NemoChonkV381Ssot1285
 import LeanSonic.Proofs.MuseGlimmerV381PerfSsot
@@ -897,6 +898,10 @@ def emitRustSpec : String :=
     , "pub const NC_TEKKEN_DIGIT_GROUP_1387_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkClusterSsot1387.ncTekkenDigitGroup1387 ++ ";"
     , "pub const NC_BG_PROMOTE_16GB_1387_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkClusterSsot1387.ncBgPromote16gb1387 ++ ";"
     , "pub const NC_BG_PROMOTE_DEFAULT_1387_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkClusterSsot1387.ncBgPromoteDefault1387 ++ ";"
+    , "pub const NC_OUT_PROJ_NONE_1398_SSOT: u64 = " ++ toString LeanSonic.Proofs.NemoChonkLongCertHead1398.ncOutProjNone1398 ++ ";"
+    , "pub const NC_OUT_PROJ_GREEDY_ID_ONLY_1398_SSOT: u64 = " ++ toString LeanSonic.Proofs.NemoChonkLongCertHead1398.ncOutProjGreedyIdOnly1398 ++ ";"
+    , "pub const NC_OUT_PROJ_FULL_LOGITS_1398_SSOT: u64 = " ++ toString LeanSonic.Proofs.NemoChonkLongCertHead1398.ncOutProjFullLogits1398 ++ ";"
+    , "pub const NC_CERT_HEAD_FAULT_FORCE_OVERFLOW_1398_SSOT: i32 = " ++ toString LeanSonic.Proofs.NemoChonkLongCertHead1398.ncCertHeadFaultForceOverflow1398 ++ ";"
     , "pub const NC_TEKKEN_CLASS_UPPER_SSOT: u8 = " ++ toString LeanSonic.Proofs.NemoChonkV381Ssot1285.ncTekkenClassUpper1285 ++ ";"
     , "pub const NC_TEKKEN_CLASS_LOWER_SSOT: u8 = " ++ toString LeanSonic.Proofs.NemoChonkV381Ssot1285.ncTekkenClassLower1285 ++ ";"
     , "pub const NC_TEKKEN_CLASS_UNCASED_SSOT: u8 = " ++ toString LeanSonic.Proofs.NemoChonkV381Ssot1285.ncTekkenClassUncased1285 ++ ";"
@@ -2378,6 +2383,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.Qwen4GpuCoreSsot.qwen4GpuCoreSsot1336Fns ++
         LeanSonic.Proofs.ModelOptSynthesis.modelOptSynthesis1374Fns ++
         LeanSonic.Proofs.NemoChonkClusterSsot1387.nemoChonkClusterSsot1387Fns ++
+        LeanSonic.Proofs.NemoChonkLongCertHead1398.nemoChonkLongCertHead1398Fns ++
         LeanSonic.Proofs.servingSpecTail1210Fns))
   IO.FS.writeFile perfLawsJsonPath LeanSonic.Core.PerfBound.emitPerfLawsSsotJson
   IO.println s!"[leansonic-gen] Verified proofs OK -> emitted {rsPath}, {cuhPath}, {cfgRsPath}, {cfgMdPath}, {featRsPath}, {skuRsPath}, {niRsPath}, {optStratRsPath}, {archMdPath}, {emitKernelPath}, {lowIrRsPath}, and {perfLawsJsonPath}"

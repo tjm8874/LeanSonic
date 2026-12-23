@@ -41,18 +41,20 @@ use crate::cuda_ffi::{
 use crate::generated_low_ir::{
     nc_16gb_tier_active_1303_ir, nc_batch_ctx_valid_1387_ir, nc_batch_use_gemv_1387_ir,
     nc_batch_use_verify_dedup_1387_ir, nc_bf16_batch_use_lt_1387_ir, nc_bf16_gemv_m1_fast_1387_ir,
-    nc_block_has_next_1387_ir, nc_cert_head_verify_eligible_1387_ir, nc_cursor_has_more_1387_ir,
-    nc_decode_graph_eligible_1387_ir, nc_decode_pos_valid_1387_ir, nc_dsa_kv_store_single_1387_ir,
-    nc_dsa_mqa_needs_reduce_1387_ir, nc_dsa_mqa_use_prefetch_u4_1331_ir,
-    nc_dsa_use_split_kv_1387_ir, nc_dsa_use_topk_1387_ir, nc_dsa_verify_idx_share_eligible_1292_ir,
-    nc_dsa_verify_idx_share_grid_x_1292_ir, nc_dsa_verify_mqa_batch_eligible_1339_ir,
-    nc_dsa_verify_mqa_batch_split_ml_offset_1339_ir,
+    nc_block_has_next_1387_ir, nc_cert_head_single_token_eligible_1398_ir,
+    nc_cert_head_uses_dev_pos_1398_ir, nc_cert_head_verify_eligible_1387_ir,
+    nc_cursor_has_more_1387_ir, nc_decode_graph_eligible_1387_ir, nc_decode_pos_valid_1387_ir,
+    nc_dsa_kv_store_single_1387_ir, nc_dsa_mqa_needs_reduce_1387_ir,
+    nc_dsa_mqa_use_prefetch_u4_1331_ir, nc_dsa_use_split_kv_1387_ir, nc_dsa_use_topk_1387_ir,
+    nc_dsa_verify_idx_share_eligible_1292_ir, nc_dsa_verify_idx_share_grid_x_1292_ir,
+    nc_dsa_verify_mqa_batch_eligible_1339_ir, nc_dsa_verify_mqa_batch_split_ml_offset_1339_ir,
     nc_dsa_verify_mqa_batch_topk_row_offset_1339_ir, nc_dsa_verify_pass2_batch_eligible_1364_ir,
     nc_dual_split_promoted_byte_offset_1319_ir, nc_dual_split_should_split_1319_ir,
     nc_elastic_resize_needed_1387_ir, nc_fast_prefill_chunk_eligible_1387_ir,
-    nc_gemv_warps_per_cta_1387_ir, nc_model_layer_counts_valid_1387_ir,
-    nc_mtp_bridge_kv_ready_1387_ir, nc_mtp_can_speculate_1285_ir, nc_mtp_depth_idx_valid_1387_ir,
-    nc_mtp_needs_flush_1349_ir, nc_mtp_should_defer_sync_1349_ir, nc_mtp_skip_logits_1387_ir,
+    nc_gemv_warps_per_cta_1387_ir, nc_logits_valid_after_single_step_1398_ir,
+    nc_model_layer_counts_valid_1387_ir, nc_mtp_bridge_kv_ready_1387_ir,
+    nc_mtp_can_speculate_1285_ir, nc_mtp_depth_idx_valid_1387_ir, nc_mtp_needs_flush_1349_ir,
+    nc_mtp_should_defer_sync_1349_ir, nc_mtp_skip_logits_1387_ir,
     nc_mtp_step_fallback_solo_1387_ir, nc_mxfp4_exp_to_e4m3_1270_ir, nc_nvfp4_batch_has8_1387_ir,
     nc_nvfp4_gemv_m1_fast_1387_ir, nc_nvfp4_gemv_small_batch_1387_ir,
     nc_nvfp4_lmhead_8r_eligible_1344_ir, nc_offload_all_resident_1387_ir,
@@ -63,19 +65,20 @@ use crate::generated_low_ir::{
     nc_wide_conn_valid_1387_ir, pattern_extrap_enabled_1297_ir, pattern_verify_window_len_1297_ir,
 };
 use crate::generated_spec::{
-    NC_ATTN_HEADS_SSOT, NC_ATTN_HEAD_DIM_SSOT, NC_DENSE_HIDDEN_SSOT, NC_DIM_SSOT,
-    NC_DSA_IDX_DIM_SSOT, NC_DSA_IDX_HEADS_SSOT, NC_DSA_LAYERS_SSOT, NC_DSA_SPLIT_KV_SSOT,
-    NC_DSA_TOPK_SSOT, NC_ELASTIC_ACTION_GROW_1303_SSOT, NC_ELASTIC_ACTION_SHRINK_1303_SSOT,
-    NC_EPS_IDX_LN_SSOT, NC_EPS_RMS_SSOT, NC_EXPERT_HIDDEN_SSOT, NC_EXPERT_LATENT_SSOT,
-    NC_GDP_CONV_CH_SSOT, NC_GDP_CONV_K_SSOT, NC_GDP_HEADS_SSOT, NC_GDP_HOUSEHOLDER_SSOT,
-    NC_GDP_IN_ROWS_SSOT, NC_GDP_LAYERS_SSOT, NC_GDP_QK_DIM_SSOT, NC_GDP_V_DIM_SSOT,
-    NC_GDP_V_TOTAL_SSOT, NC_KV_BYTES_PER_TOK_BF16_1387_SSOT, NC_KV_BYTES_PER_TOK_INT8_1387_SSOT,
-    NC_KV_RESERVE_THRESHOLD_1387_SSOT, NC_MOE_LAYERS_SSOT,
+    NC_ATTN_HEADS_SSOT, NC_ATTN_HEAD_DIM_SSOT, NC_CERT_HEAD_FAULT_FORCE_OVERFLOW_1398_SSOT,
+    NC_DENSE_HIDDEN_SSOT, NC_DIM_SSOT, NC_DSA_IDX_DIM_SSOT, NC_DSA_IDX_HEADS_SSOT,
+    NC_DSA_LAYERS_SSOT, NC_DSA_SPLIT_KV_SSOT, NC_DSA_TOPK_SSOT, NC_ELASTIC_ACTION_GROW_1303_SSOT,
+    NC_ELASTIC_ACTION_SHRINK_1303_SSOT, NC_EPS_IDX_LN_SSOT, NC_EPS_RMS_SSOT, NC_EXPERT_HIDDEN_SSOT,
+    NC_EXPERT_LATENT_SSOT, NC_GDP_CONV_CH_SSOT, NC_GDP_CONV_K_SSOT, NC_GDP_HEADS_SSOT,
+    NC_GDP_HOUSEHOLDER_SSOT, NC_GDP_IN_ROWS_SSOT, NC_GDP_LAYERS_SSOT, NC_GDP_QK_DIM_SSOT,
+    NC_GDP_V_DIM_SSOT, NC_GDP_V_TOTAL_SSOT, NC_KV_BYTES_PER_TOK_BF16_1387_SSOT,
+    NC_KV_BYTES_PER_TOK_INT8_1387_SSOT, NC_KV_RESERVE_THRESHOLD_1387_SSOT, NC_MOE_LAYERS_SSOT,
     NC_MTP_ADAPTIVE_TAU_16GB_MILLI_1313_SSOT, NC_MTP_VERIFY_MAX_B_SSOT, NC_NUM_BLOCKS_SSOT,
-    NC_NUM_EXPERTS_SSOT, NC_NUM_RESIDUALS_SSOT, NC_PATTERN_VERIFY_MAX_B_OFFLOAD_SSOT,
-    NC_PATTERN_VERIFY_MAX_B_RESIDENT_SSOT, NC_PREFILL_CHUNK_SSOT, NC_TOP_K_SSOT,
-    NC_VERIFY_IDX_HIST_BINS_1292_SSOT, NC_VERIFY_MQA_BATCH_ALIGN_BYTES_1339_SSOT, NC_VOCAB_SSOT,
-    NC_WIDE_MAX_FORGET_SSOT,
+    NC_NUM_EXPERTS_SSOT, NC_NUM_RESIDUALS_SSOT, NC_OUT_PROJ_FULL_LOGITS_1398_SSOT,
+    NC_OUT_PROJ_GREEDY_ID_ONLY_1398_SSOT, NC_OUT_PROJ_NONE_1398_SSOT,
+    NC_PATTERN_VERIFY_MAX_B_OFFLOAD_SSOT, NC_PATTERN_VERIFY_MAX_B_RESIDENT_SSOT,
+    NC_PREFILL_CHUNK_SSOT, NC_TOP_K_SSOT, NC_VERIFY_IDX_HIST_BINS_1292_SSOT,
+    NC_VERIFY_MQA_BATCH_ALIGN_BYTES_1339_SSOT, NC_VOCAB_SSOT, NC_WIDE_MAX_FORGET_SSOT,
 };
 use crate::muse_glimmer_gpu::cublaslt_nvfp4::CublasLtNvfp4;
 use crate::pattern_extrap::{extrapolate_pattern_tokens, pattern_extrap_env_enabled};
@@ -988,6 +991,25 @@ impl NemoChonkPinnedPrefixSlot {
     }
 }
 
+/// Issue `#1398`: Single-token output projection requirement decoupled from `use_dev_state`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NcOutputProjMode {
+    None,
+    GreedyIdOnly,
+    FullLogits,
+}
+
+impl NcOutputProjMode {
+    #[inline]
+    fn to_u64(self) -> u64 {
+        match self {
+            Self::None => NC_OUT_PROJ_NONE_1398_SSOT,
+            Self::GreedyIdOnly => NC_OUT_PROJ_GREEDY_ID_ONLY_1398_SSOT,
+            Self::FullLogits => NC_OUT_PROJ_FULL_LOGITS_1398_SSOT,
+        }
+    }
+}
+
 pub struct NemoChonkGpuEngine {
     ctx: Arc<CudaContextHandle>,
     fns: NcKernelFns,
@@ -1000,6 +1022,12 @@ pub struct NemoChonkGpuEngine {
     output_weight: NcLinearWeight, // [262144, 3072] BF16 / MXFP8 / NVFP4
     cert_head: Option<cert_head::NcCertHeadGpu>, // Issue #1388: 0-ULP Cauchy-Schwarz Certified LM Head
     cert_head_enabled: bool,
+    cert_head_non_graph_enabled: bool, // Issue #1398: non-graph GreedyIdOnly CertHead (`pos >= 2048` / `--no-graph`)
+    cert_head_force_overflow: bool, // Issue #1398: Gate 5 forced-overflow test hook (`fault_mode=7`)
+    logits_valid: bool, // Issue #1398: fail-closed validity flag for `logits_f32` / `argmax_vals`
+    diag_graph_cert_head_steps: u64,
+    diag_non_graph_cert_head_steps: u64,
+    diag_full_vocab_steps: u64,
     #[allow(dead_code)]
     dense_quant: NcDenseQuantMode,
     dequant_bf16_scratch: Option<DeviceBuf>, // [18528, 3072] BF16 (~108.6 MiB) for quantized prefill TC
@@ -1842,11 +1870,20 @@ impl NemoChonkGpuEngine {
             offload_rt.is_some(),
         )?;
         let cert_head_enabled = cert_head.is_some();
+        let cert_head_non_graph_enabled = cert_head_enabled
+            && !matches!(
+                std::env::var("LEANSONIC_NC_NON_GRAPH_CERT_HEAD").as_deref(),
+                Ok("0") | Ok("false")
+            );
         if cert_head_enabled {
             eprintln!(
-                "[nemochonk] Issue #1388 CertHead enabled (head={}, proxy={:.1} MiB, 0-ULP)",
+                "[nemochonk] Issue #1388/#1398 CertHead enabled (dense_cfg={}, output_weight={}, output_bytes={}, proxy={:.1} MiB, non_graph={}, cert_head_active={}, 0-ULP)",
                 dense_quant.label(),
+                output_weight.format_label(),
+                output_weight.vram_bytes(),
                 cert_head::NcCertHeadGpu::required_vram_bytes() as f64 / (1024.0 * 1024.0),
+                cert_head_non_graph_enabled,
+                cert_head_enabled,
             );
         }
 
@@ -1861,6 +1898,12 @@ impl NemoChonkGpuEngine {
             output_weight,
             cert_head,
             cert_head_enabled,
+            cert_head_non_graph_enabled,
+            cert_head_force_overflow: false,
+            logits_valid: false,
+            diag_graph_cert_head_steps: 0,
+            diag_non_graph_cert_head_steps: 0,
+            diag_full_vocab_steps: 0,
             dense_quant,
             dequant_bf16_scratch,
             out_margin_dev,
@@ -2132,6 +2175,63 @@ impl NemoChonkGpuEngine {
         self.cert_head_enabled = enabled && self.cert_head.is_some();
         self.decode_graph = None;
         self.verify_graphs = Default::default();
+    }
+
+    /// Issue `#1398`: Returns `true` iff non-graph `GreedyIdOnly` CertHead is active (`pos >= 2048` / `--no-graph`).
+    pub fn cert_head_non_graph_active(&self) -> bool {
+        self.cert_head_active() && self.cert_head_non_graph_enabled
+    }
+
+    /// Issue `#1398`: Toggle ONLY the non-graph `GreedyIdOnly` CertHead route while keeping
+    /// the same resident CertHead proxy table and CUDA Graph CertHead unchanged (for clean A/B).
+    pub fn set_cert_head_non_graph_enabled(&mut self, enabled: bool) {
+        self.cert_head_non_graph_enabled = enabled && self.cert_head.is_some();
+    }
+
+    /// Issue `#1398`: Test-only forced-overflow switch (`fault_mode=7` -> full-vocab exact fallback).
+    pub fn set_cert_head_force_overflow_for_test(&mut self, force: bool) {
+        self.cert_head_force_overflow = force;
+        self.decode_graph = None;
+    }
+
+    /// Issue `#1398`: Effective storage format label of `output_weight` (`"bf16"`, `"mxfp8"`, `"nvfp4"`).
+    pub fn output_weight_format_label(&self) -> &'static str {
+        self.output_weight.format_label()
+    }
+
+    /// Issue `#1398`: Exact VRAM bytes backing `output_weight`.
+    pub fn output_weight_vram_bytes(&self) -> usize {
+        self.output_weight.vram_bytes()
+    }
+
+    /// Issue `#1398`: Returns `true` iff `logits_f32` and `argmax_vals` hold current full-vocab scores.
+    pub fn logits_valid(&self) -> bool {
+        self.logits_valid
+    }
+
+    /// Issue `#1398`: Reset per-route single-token projection counters.
+    pub fn reset_proj_counters(&mut self) {
+        self.diag_graph_cert_head_steps = 0;
+        self.diag_non_graph_cert_head_steps = 0;
+        self.diag_full_vocab_steps = 0;
+    }
+
+    /// Issue `#1398`: Return `(graph_cert_head_steps, non_graph_cert_head_steps, full_vocab_steps)`.
+    pub fn proj_counters(&self) -> (u64, u64, u64) {
+        (
+            self.diag_graph_cert_head_steps,
+            self.diag_non_graph_cert_head_steps,
+            self.diag_full_vocab_steps,
+        )
+    }
+
+    /// Issue `#1398`: Verification-only readback of `(suspect_count, winner_id, winner_score_f32_bits)`
+    /// from the most recent `CertHead` greedy step.
+    pub fn read_last_cert_head_greedy_diag(&self) -> Result<Option<(i32, u32, u32)>, String> {
+        let Some(ref ch) = self.cert_head else {
+            return Ok(None);
+        };
+        ch.read_last_greedy_m0_diag().map(Some)
     }
 
     /// Issue `#1388`: Run `0-ULP` Certified Top-K (`1 <= k <= 64`) on the current `x_buf[0]` hidden state.
@@ -2440,6 +2540,7 @@ impl NemoChonkGpuEngine {
     pub fn reset(&mut self) -> Result<(), String> {
         self.pos = 0;
         self.mtp_kv_pos = 0;
+        self.logits_valid = false;
         self.pending_mtp_h.clear();
         self.pending_mtp_toks.clear();
         self.prompt_history.clear();
@@ -2476,6 +2577,12 @@ impl NemoChonkGpuEngine {
 
     /// Copy current FP32 logits `[NC_VOCAB]` to host (`#1353` `CompiledGrammar` masking).
     pub fn read_logits(&self) -> Result<Vec<f32>, String> {
+        if !self.logits_valid {
+            return Err(
+                "logits_f32 invalid after ID-only/non-logits step; call forward_token(_, true) or prefill first"
+                    .to_string(),
+            );
+        }
         let mut out = vec![0.0_f32; NC_VOCAB];
         let bytes =
             unsafe { core::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), NC_VOCAB * 4) };
@@ -2489,6 +2596,12 @@ impl NemoChonkGpuEngine {
         &self,
         dst: &mut [f32; crate::generated_spec::NC_ARGMAX_BLOCKS_1368_SSOT],
     ) -> Result<(), String> {
+        if !self.logits_valid {
+            return Err(
+                "argmax_vals invalid after ID-only/non-logits step; call forward_token(_, true) or prefill first"
+                    .to_string(),
+            );
+        }
         self.argmax_vals.copy_to_host_f32(dst)
     }
 
@@ -2517,6 +2630,12 @@ impl NemoChonkGpuEngine {
         };
         use std::time::Instant;
 
+        if !self.logits_valid {
+            return Err(
+                "logits_f32 invalid after ID-only/non-logits step; call forward_token(_, true) or prefill first"
+                    .to_string(),
+            );
+        }
         if !nc_grammar_gpu_masked_eligible_1381_ir(
             NC_VOCAB as u64,
             allow_words.len() as u64,
@@ -2631,6 +2750,7 @@ impl NemoChonkGpuEngine {
     ) -> Result<(), String> {
         self.pos = snap.pos;
         self.mtp_kv_pos = snap.mtp_kv_pos;
+        self.logits_valid = false;
         self.pending_mtp_h.clear();
         self.pending_mtp_toks.clear();
         self.prompt_history.clone_from(&snap.prompt_history);
@@ -2944,6 +3064,7 @@ impl NemoChonkGpuEngine {
             }
         };
 
+        self.logits_valid = false;
         let stream = self.ctx.compute_stream;
         let mut ev0: CUevent = core::ptr::null_mut();
         let mut ev1: CUevent = core::ptr::null_mut();
@@ -4555,15 +4676,16 @@ impl NemoChonkGpuEngine {
     /// Record a full single-token forward pass on `stream`.
     /// When `use_dev_state` is true (CUDA Graph capture mode), reads `tok_id` from `out_tok_dev`
     /// and `pos` from `d_pos_dev`, assumes `pos < NC_DSA_TOPK`, and increments `d_pos_dev` inside
-    /// `nc_argmax_stage2` so the captured graph replays across all decode steps with ZERO host copies!
+    /// `nc_argmax_stage2` / `CertHead` so the captured graph replays across all decode steps with ZERO host copies!
+    /// Returns `Ok(true)` iff the `0-ULP` Certified Proxy LM Head (`CertHead`) executed.
     fn record_single_token_on_stream(
         &self,
         stream: CUstream,
         use_dev_state: bool,
         token_id_imm: u32,
         pos_imm: usize,
-        compute_logits: bool,
-    ) -> Result<(), String> {
+        proj_mode: NcOutputProjMode,
+    ) -> Result<bool, String> {
         let seq_len = pos_imm + 1;
         let d_pos_ptr: CUdeviceptr = if use_dev_state { self.d_pos_dev.ptr } else { 0 };
         let d_tok_ptr: CUdeviceptr = if use_dev_state {
@@ -5064,23 +5186,41 @@ impl NemoChonkGpuEngine {
                 }
             }
 
-            if nc_mtp_skip_logits_1387_ir(compute_logits) {
-                return Ok(());
+            if nc_mtp_skip_logits_1387_ir(proj_mode != NcOutputProjMode::None) {
+                return Ok(false);
             }
 
-            // Issue #1388: CUDA-Graph-safe 0-ULP Certified Proxy LM Head (`3.53x` less DRAM vs BF16)
-            // used in Graph decode (`use_dev_state == true`) where caller does not read `logits_f32`.
-            if nc_cert_head_verify_eligible_1387_ir(use_dev_state && self.cert_head_enabled, 1) {
+            // Issue #1388 / #1398: 0-ULP Certified Proxy LM Head (`3.53x` less DRAM vs BF16)
+            // decoupled from `use_dev_state` so BOTH Graph (`pos < 2048`) AND host-stepped long-context
+            // `GreedyIdOnly` decode (`pos >= 2048` / `--no-graph`, preserving DSA Top-2048 indexer!)
+            // use `CertHead` while `FullLogits` consumers always execute full-vocab GEMV.
+            if nc_cert_head_single_token_eligible_1398_ir(
+                !self.is_offloaded(),
+                self.cert_head_enabled,
+                proj_mode.to_u64(),
+                use_dev_state,
+                self.cert_head_non_graph_enabled,
+            ) {
                 if let Some(ref ch) = self.cert_head {
+                    let ch_d_pos = if nc_cert_head_uses_dev_pos_1398_ir(use_dev_state) {
+                        d_pos_ptr
+                    } else {
+                        0
+                    };
+                    let fm = if self.cert_head_force_overflow {
+                        NC_CERT_HEAD_FAULT_FORCE_OVERFLOW_1398_SSOT
+                    } else {
+                        0
+                    };
                     ch.enqueue_greedy(
                         self.x_buf.ptr,
                         self.out_tok_dev.ptr,
-                        d_pos_ptr,
+                        ch_d_pos,
                         1,
-                        0,
+                        fm,
                         stream,
                     )?;
-                    return Ok(());
+                    return Ok(true);
                 }
             }
 
@@ -5139,12 +5279,13 @@ impl NemoChonkGpuEngine {
                 )?;
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Execute one token forward pass through all 40 blocks, updating GDP recurrent states and
     /// DSA KV/Indexer caches at `self.pos`. If `compute_logits` is true, runs final readout +
-    /// FP32 LM head + deterministic argmax and returns `Some(next_token_id)`.
+    /// full-vocab FP32 LM head + deterministic argmax and returns `Some(next_token_id)` with
+    /// `self.logits_valid = true`.
     pub fn forward_token(
         &mut self,
         token_id: u32,
@@ -5159,21 +5300,71 @@ impl NemoChonkGpuEngine {
         if self.is_offloaded() {
             return self.forward_token_offloaded(token_id, compute_logits);
         }
-        self.record_single_token_on_stream(
+        let proj_mode = if compute_logits {
+            NcOutputProjMode::FullLogits
+        } else {
+            NcOutputProjMode::None
+        };
+        let used_ch = self.record_single_token_on_stream(
             self.ctx.compute_stream,
             false,
             token_id,
             self.pos,
-            compute_logits,
+            proj_mode,
         )?;
         self.pos += 1;
+        self.logits_valid = nc_logits_valid_after_single_step_1398_ir(proj_mode.to_u64(), used_ch);
         if nc_mtp_skip_logits_1387_ir(compute_logits) {
             return Ok(None);
         }
+        self.diag_full_vocab_steps += 1;
         self.ctx.sync_compute()?;
         let mut out_bytes = [0u8; 4];
         self.out_tok_dev.copy_to_host_bytes(&mut out_bytes)?;
         Ok(Some(u32::from_le_bytes(out_bytes)))
+    }
+
+    /// Issue `#1398`: Internal single-token forward pass for greedy ID-only consumers
+    /// (`decode_streaming` outside CUDA Graph and `decode_mtp_streaming` solo fallback).
+    /// Keeps `use_dev_state = false` (preserving long-context DSA Top-2048 indexer) while
+    /// allowing resident `CertHead` with `d_pos_dev_ptr = 0`, host `self.pos += 1`, and
+    /// fail-closed `self.logits_valid = false`.
+    fn forward_token_greedy_id_only(&mut self, token_id: u32) -> Result<u32, String> {
+        if !nc_decode_pos_valid_1387_ir(self.pos as u64, self.max_ctx as u64) {
+            return Err(format!(
+                "context length {} exceeded max_ctx {}",
+                self.pos, self.max_ctx
+            ));
+        }
+        if self.is_offloaded() {
+            let tok = self
+                .forward_token_offloaded(token_id, true)?
+                .ok_or_else(|| "missing offloaded decode token".to_string())?;
+            self.logits_valid = nc_logits_valid_after_single_step_1398_ir(
+                NcOutputProjMode::GreedyIdOnly.to_u64(),
+                false,
+            );
+            return Ok(tok);
+        }
+        let proj_mode = NcOutputProjMode::GreedyIdOnly;
+        let used_ch = self.record_single_token_on_stream(
+            self.ctx.compute_stream,
+            false,
+            token_id,
+            self.pos,
+            proj_mode,
+        )?;
+        self.pos += 1;
+        self.logits_valid = nc_logits_valid_after_single_step_1398_ir(proj_mode.to_u64(), used_ch);
+        if used_ch {
+            self.diag_non_graph_cert_head_steps += 1;
+        } else {
+            self.diag_full_vocab_steps += 1;
+        }
+        self.ctx.sync_compute()?;
+        let mut out_bytes = [0u8; 4];
+        self.out_tok_dev.copy_to_host_bytes(&mut out_bytes)?;
+        Ok(u32::from_le_bytes(out_bytes))
     }
 
     /// Single-token forward pass for 24–32 GB Offloaded MoE (`RTX PRO 4500 32GB`), supporting
@@ -6055,6 +6246,7 @@ impl NemoChonkGpuEngine {
 
             self.pos += 1;
             if !compute_logits {
+                self.logits_valid = false;
                 return Ok(None);
             }
             self.launch_linear_gemv(
@@ -6110,6 +6302,8 @@ impl NemoChonkGpuEngine {
             }
         }
         self.ctx.sync_compute()?;
+        self.logits_valid = true;
+        self.diag_full_vocab_steps += 1;
         let mut out_bytes = [0u8; 4];
         self.out_tok_dev.copy_to_host_bytes(&mut out_bytes)?;
         Ok(Some(u32::from_le_bytes(out_bytes)))
@@ -6243,6 +6437,7 @@ impl NemoChonkGpuEngine {
             ckpt.last_mode = vmode;
             self.pos = pos0 + b;
             self.ctx.sync_compute()?;
+            self.logits_valid = false;
             let mut raw = vec![0u8; b * 4];
             self.verify_ckpt
                 .as_ref()
@@ -6258,6 +6453,7 @@ impl NemoChonkGpuEngine {
 
         self.pos += b;
         if !compute_last_logits {
+            self.logits_valid = false;
             return Ok(Vec::new());
         }
 
@@ -6318,6 +6514,7 @@ impl NemoChonkGpuEngine {
             }
         }
         self.ctx.sync_compute()?;
+        self.logits_valid = true;
         let mut out_bytes = [0u8; 4];
         self.out_tok_dev.copy_to_host_bytes(&mut out_bytes)?;
         Ok(vec![u32::from_le_bytes(out_bytes)])
@@ -7780,9 +7977,7 @@ impl NemoChonkGpuEngine {
                 rem as u64,
                 nc_mtp_can_speculate(self.pos, self.max_ctx, self.kv_int8),
             ) {
-                cur = self
-                    .forward_token(cur, true)?
-                    .ok_or("missing fallback decode token")?;
+                cur = self.forward_token_greedy_id_only(cur)?;
                 if stop_tokens.contains(&cur) {
                     return Ok((emitted, true, stats));
                 }
@@ -8254,7 +8449,14 @@ impl NemoChonkGpuEngine {
                 .copy_from_host_bytes_fenced(&first_tok.to_le_bytes())?;
             if self.decode_graph.is_none() {
                 let graph = CapturedGraphExec::capture(&self.ctx, |stream| {
-                    self.record_single_token_on_stream(stream, true, 0, 0, true)
+                    self.record_single_token_on_stream(
+                        stream,
+                        true,
+                        0,
+                        0,
+                        NcOutputProjMode::GreedyIdOnly,
+                    )
+                    .map(|_| ())
                 })?;
                 self.decode_graph = Some(graph);
             }
@@ -8285,15 +8487,29 @@ impl NemoChonkGpuEngine {
                 self.decode_graph.as_ref().unwrap().replay()?;
                 self.ctx.sync_compute()?;
                 self.pos += 1;
+                let graph_used_ch = nc_cert_head_single_token_eligible_1398_ir(
+                    !self.is_offloaded(),
+                    self.cert_head_enabled,
+                    NcOutputProjMode::GreedyIdOnly.to_u64(),
+                    true,
+                    self.cert_head_non_graph_enabled,
+                );
+                self.logits_valid = nc_logits_valid_after_single_step_1398_ir(
+                    NcOutputProjMode::GreedyIdOnly.to_u64(),
+                    graph_used_ch,
+                );
+                if graph_used_ch {
+                    self.diag_graph_cert_head_steps += 1;
+                } else {
+                    self.diag_full_vocab_steps += 1;
+                }
                 let mut out_bytes = [0u8; 4];
                 self.out_tok_dev.copy_to_host_bytes(&mut out_bytes)?;
                 cur = u32::from_le_bytes(out_bytes);
             } else {
                 // Issue #1303: Step-boundary-only live OS free-VRAM Elastic VMM check (`0-ULP` invariant).
                 let _ = self.poll_elastic_vram_step_boundary()?;
-                cur = self
-                    .forward_token(cur, true)?
-                    .ok_or_else(|| "missing decode token".to_string())?;
+                cur = self.forward_token_greedy_id_only(cur)?;
             }
         }
         Ok((emitted, false))
@@ -12548,6 +12764,604 @@ mod tests {
         eprintln!(
             "[#1388] MTP Verify (DualSlotReplay, 128 tok, 0-ULP=EXACT): A={m_ma:.2} -> B={m_mb:.2} tok/s ({:+.2}%, {mwins}/{n_pairs} wins)",
             (m_mb - m_ma) / m_ma * 100.0
+        );
+    }
+
+    /// Issue `#1398`: Exhaustive CPU verification of Lean 4 SSOT `LowRustIR` guards,
+    /// projection-mode decoupling, `logits_valid` fail-closed transitions, and exact
+    /// `P=1..8064` static boundary counts.
+    #[test]
+    fn test_1398_cert_head_long_context_ir_and_state_invariants() {
+        // 1. Exhaustive truth table over all 5 boolean/enum inputs.
+        for resident in [false, true] {
+            for ch_en in [false, true] {
+                for proj_mode in [
+                    NC_OUT_PROJ_NONE_1398_SSOT,
+                    NC_OUT_PROJ_GREEDY_ID_ONLY_1398_SSOT,
+                    NC_OUT_PROJ_FULL_LOGITS_1398_SSOT,
+                    3u64,
+                ] {
+                    for use_dev_state in [false, true] {
+                        for allow_non_graph in [false, true] {
+                            let got = nc_cert_head_single_token_eligible_1398_ir(
+                                resident,
+                                ch_en,
+                                proj_mode,
+                                use_dev_state,
+                                allow_non_graph,
+                            );
+                            let expected = resident
+                                && ch_en
+                                && proj_mode == NC_OUT_PROJ_GREEDY_ID_ONLY_1398_SSOT
+                                && (use_dev_state || allow_non_graph);
+                            assert_eq!(got, expected);
+                            if proj_mode != NC_OUT_PROJ_GREEDY_ID_ONLY_1398_SSOT {
+                                assert!(!got, "non-GreedyIdOnly must NEVER enter CertHead");
+                            }
+                            if !resident || !ch_en {
+                                assert!(!got, "offload/disabled must NEVER enter CertHead");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Logits validity & dev-pos mutual exclusion invariants.
+        for proj_mode in [
+            NC_OUT_PROJ_NONE_1398_SSOT,
+            NC_OUT_PROJ_GREEDY_ID_ONLY_1398_SSOT,
+            NC_OUT_PROJ_FULL_LOGITS_1398_SSOT,
+        ] {
+            for used_ch in [false, true] {
+                let valid = nc_logits_valid_after_single_step_1398_ir(proj_mode, used_ch);
+                assert_eq!(
+                    valid,
+                    proj_mode == NC_OUT_PROJ_FULL_LOGITS_1398_SSOT && !used_ch
+                );
+            }
+        }
+        assert!(!nc_cert_head_uses_dev_pos_1398_ir(false));
+        assert!(nc_cert_head_uses_dev_pos_1398_ir(true));
+        // Real Red->Green regression check for #1387 offload resident threshold (`512`, not `64`!):
+        assert!(!nc_offload_all_resident_1387_ir(64));
+        assert!(!nc_offload_all_resident_1387_ir(291));
+        assert!(!nc_offload_all_resident_1387_ir(511));
+        assert!(nc_offload_all_resident_1387_ir(512));
+
+        // 3. Reproduce the 1,024,128-step boundary table across P=1..=8064 (gen=128 -> 127 steps).
+        let mut total_steps = 0usize;
+        for p in 1usize..=8064 {
+            let mut graph_ch = 0usize;
+            let mut nongraph_a_full = 0usize;
+            let mut nongraph_b_ch = 0usize;
+            let graph_synced = nc_decode_graph_eligible_1387_ir(true, true, p as u64);
+            for step in 0usize..127 {
+                let pos = p + step;
+                let use_graph = nc_decode_graph_eligible_1387_ir(true, graph_synced, pos as u64);
+                if use_graph {
+                    assert!(nc_cert_head_single_token_eligible_1398_ir(
+                        true,
+                        true,
+                        NC_OUT_PROJ_GREEDY_ID_ONLY_1398_SSOT,
+                        true,
+                        false
+                    ));
+                    graph_ch += 1;
+                } else {
+                    if !nc_cert_head_single_token_eligible_1398_ir(
+                        true,
+                        true,
+                        NC_OUT_PROJ_GREEDY_ID_ONLY_1398_SSOT,
+                        false,
+                        false,
+                    ) {
+                        nongraph_a_full += 1;
+                    }
+                    if nc_cert_head_single_token_eligible_1398_ir(
+                        true,
+                        true,
+                        NC_OUT_PROJ_GREEDY_ID_ONLY_1398_SSOT,
+                        false,
+                        true,
+                    ) {
+                        nongraph_b_ch += 1;
+                    }
+                }
+                total_steps += 1;
+            }
+            let expected_outside = (p + 127).saturating_sub(2048).min(127);
+            assert_eq!(nongraph_a_full, expected_outside);
+            assert_eq!(nongraph_b_ch, expected_outside);
+            assert_eq!(graph_ch + nongraph_b_ch, 127);
+        }
+        assert_eq!(total_steps, 1_024_128);
+    }
+
+    /// Issue `#1398`: Real-weights Blackwell 0-ULP + 1,000-step + boundary + forced-overflow +
+    /// stale-logits-guard + N=6 ABBA + cold-AA + MTP-fallback verification suite.
+    #[test]
+    #[ignore]
+    fn bench_1398_nc_long_cert_head_0ulp_and_abba() {
+        let dir = std::env::var("NC_TEST_WEIGHTS_DIR")
+            .unwrap_or_else(|_| "/models/canonical/nemochonk-nano-95b-a7b-preview".to_string());
+        let ctx_len: usize = std::env::var("LEANSONIC_CTX")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(8192);
+        let n_pairs: usize = std::env::var("NC_1398_PAIRS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let suite = std::env::var("NC_1398_SUITE").unwrap_or_else(|_| "full".to_string());
+
+        let mut eng =
+            NemoChonkGpuEngine::load_from_dir(Path::new(&dir), ctx_len).expect("load NemoChonk");
+        let vram_loaded_free = eng.free_vram_bytes().expect("free_vram_bytes");
+        eprintln!(
+            "[#1398] device={} offload={} ctx={} kv_int8={} output_weight={} output_bytes={} cert_head_active={} non_graph_active={} free_vram={:.2} MiB",
+            eng.device_name(),
+            eng.is_offloaded(),
+            eng.max_ctx(),
+            eng.kv_int8,
+            eng.output_weight_format_label(),
+            eng.output_weight_vram_bytes(),
+            eng.cert_head_active(),
+            eng.cert_head_non_graph_active(),
+            vram_loaded_free as f64 / (1024.0 * 1024.0),
+        );
+
+        let make_prompt = |len: usize, seed: u32| -> Vec<u32> {
+            let mut v = Vec::with_capacity(len);
+            v.push(1u32); // BOS
+            let mut x = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            for i in 1..len {
+                x = x
+                    .wrapping_mul(1664525)
+                    .wrapping_add(1013904223 ^ (i as u32));
+                v.push(1000 + (x % 32000));
+            }
+            v
+        };
+
+        let med = |mut v: Vec<f64>| -> f64 {
+            v.sort_by(|x, y| x.total_cmp(y));
+            0.5 * (v[(v.len() - 1) / 2] + v[v.len() / 2])
+        };
+
+        let p95 = |mut v: Vec<f64>| -> f64 {
+            v.sort_by(|x, y| x.total_cmp(y));
+            let idx = ((v.len() as f64 * 0.95).ceil() as usize)
+                .saturating_sub(1)
+                .min(v.len().saturating_sub(1));
+            v[idx]
+        };
+
+        // ---- Sanitizer-friendly quick correctness path (`NC_1398_SUITE=sanitizer`) ----
+        if suite == "sanitizer" {
+            let p_cross = make_prompt(2044, 1398);
+            let f_ref = eng.prefill_tokens(&p_cross).expect("prefill ref");
+            let snap_cross = eng.snapshot_prefix_state(&p_cross).expect("snap cross");
+            eng.set_cert_head_non_graph_enabled(false);
+            let mut ref_ids = Vec::new();
+            let cancel = AtomicBool::new(false);
+            let _ = eng
+                .decode_streaming(f_ref, 12, &[], &cancel, |t| ref_ids.push(t))
+                .expect("ref decode");
+
+            eng.restore_prefix_snapshot(&snap_cross)
+                .expect("restore cross b");
+            eng.set_cert_head_non_graph_enabled(true);
+            eng.reset_proj_counters();
+            let mut b_ids = Vec::new();
+            let _ = eng
+                .decode_streaming(f_ref, 12, &[], &cancel, |t| b_ids.push(t))
+                .expect("b decode");
+            assert_eq!(ref_ids, b_ids, "sanitizer boundary crossing 0-ULP mismatch");
+            let (g_ch, ng_ch, fv) = eng.proj_counters();
+            eprintln!("[#1398 sanitizer] P=2044 gen=12: 0-ULP EXACT, counters=(graph_ch={g_ch}, ng_ch={ng_ch}, full={fv})");
+            if !eng.is_offloaded() && eng.cert_head_active() {
+                assert_eq!(g_ch, 4);
+                assert_eq!(ng_ch, 7);
+                assert_eq!(fv, 0);
+            }
+            // Stale logits must fail closed after ID-only step!
+            assert!(!eng.logits_valid());
+            assert!(eng.read_logits().is_err());
+            let mut blk = [0.0f32; crate::generated_spec::NC_ARGMAX_BLOCKS_1368_SSOT];
+            assert!(eng.read_argmax_block_vals(&mut blk).is_err());
+            let dummy_mask = vec![0xFFFF_FFFFu32; NC_VOCAB / 32];
+            assert!(eng.grammar_masked_argmax_u64(&dummy_mask, 2).is_err());
+
+            // Forced overflow (`fault_mode=7`) exactness check
+            eng.restore_prefix_snapshot(&snap_cross)
+                .expect("restore cross ov");
+            eng.set_cert_head_force_overflow_for_test(true);
+            let mut ov_ids = Vec::new();
+            let _ = eng
+                .decode_streaming(f_ref, 12, &[], &cancel, |t| ov_ids.push(t))
+                .expect("ov decode");
+            eng.set_cert_head_force_overflow_for_test(false);
+            assert_eq!(ref_ids, ov_ids, "forced overflow 0-ULP mismatch");
+
+            // Immediate switch back to grammar / full-logits path (`forward_token(_, true)`)
+            let next_tok = eng
+                .forward_token(*b_ids.last().unwrap(), true)
+                .expect("full logits step")
+                .unwrap();
+            assert!(eng.logits_valid());
+            let full_l = eng.read_logits().expect("read_logits after full step");
+            assert_eq!(full_l.len(), NC_VOCAB);
+            eng.read_argmax_block_vals(&mut blk)
+                .expect("read_argmax_block_vals");
+            let _ = eng
+                .grammar_masked_argmax_u64(&dummy_mask, 2)
+                .expect("grammar_masked_argmax_u64");
+            eprintln!("[#1398 sanitizer] forced_overflow + stale_logits_guard + grammar_switch PASS (next_tok={next_tok})");
+            return;
+        }
+
+        // ---- 1. Exact step-by-step winner score-bits + full-vocab + stale-logits + cancel + grammar switch ----
+        if suite != "mtp" {
+            let p_long = make_prompt(2050, 77);
+            let first_ref = eng.prefill_tokens(&p_long).expect("prefill ref 2050");
+            assert!(eng.logits_valid());
+            let snap_pf = eng.snapshot_prefix_state(&p_long).expect("snap pf 2050");
+            let mut cur_ref = first_ref;
+            let mut ref_toks = Vec::with_capacity(16);
+            let mut ref_score_bits = Vec::with_capacity(16);
+            for _ in 0..16 {
+                let nxt = eng.forward_token(cur_ref, true).expect("ref fwd").unwrap();
+                let logits = eng.read_logits().expect("ref logits");
+                ref_toks.push(nxt);
+                ref_score_bits.push(logits[nxt as usize].to_bits());
+                cur_ref = nxt;
+            }
+            let snap_ref = eng.snapshot_prefix_state(&p_long).expect("snap ref");
+
+            eng.restore_prefix_snapshot(&snap_pf)
+                .expect("restore pf 2050");
+            eng.set_cert_head_non_graph_enabled(true);
+            eng.reset_proj_counters();
+            let mut cur_ch = first_ref;
+            let mut ch_toks = Vec::with_capacity(16);
+            let mut ch_score_bits = Vec::with_capacity(16);
+            let mut max_sus = 0i32;
+            let mut sum_sus = 0i64;
+            let mut overflows = 0usize;
+            for _ in 0..16 {
+                let nxt = eng
+                    .forward_token_greedy_id_only(cur_ch)
+                    .expect("ch id only");
+                assert!(
+                    !eng.logits_valid(),
+                    "ID-only step must invalidate logits_f32"
+                );
+                assert!(
+                    eng.read_logits().is_err(),
+                    "stale read_logits must fail closed"
+                );
+                if !eng.is_offloaded() && eng.cert_head_active() {
+                    let (sus, win_id, win_bits) = eng
+                        .read_last_cert_head_greedy_diag()
+                        .expect("diag")
+                        .expect("ch present");
+                    assert_eq!(win_id, nxt);
+                    ch_score_bits.push(win_bits);
+                    max_sus = max_sus.max(sus);
+                    sum_sus += sus as i64;
+                    if sus as usize > crate::generated_spec::NC_CERT_HEAD_MAX_SUSPECTS_1388_SSOT {
+                        overflows += 1;
+                    }
+                }
+                ch_toks.push(nxt);
+                cur_ch = nxt;
+            }
+            let snap_ch = eng.snapshot_prefix_state(&p_long).expect("snap ch");
+            assert_eq!(
+                ref_toks, ch_toks,
+                "16-step non-graph CertHead token ID mismatch"
+            );
+            if !eng.is_offloaded() && eng.cert_head_active() {
+                assert_eq!(
+                    ref_score_bits, ch_score_bits,
+                    "16-step non-graph CertHead winner FP32 score bits mismatch!"
+                );
+            }
+            assert_eq!(snap_ref.pos, snap_ch.pos);
+            assert_eq!(
+                snap_ref.gdp_states, snap_ch.gdp_states,
+                "GDP recurrent state drift!"
+            );
+            assert_eq!(snap_ref.gdp_conv, snap_ch.gdp_conv, "GDP conv state drift!");
+
+            // Switch immediately to full-logits / grammar after ID-only steps and verify 0-ULP full vocab!
+            let full_a_tok = eng
+                .forward_token(cur_ch, true)
+                .expect("post-ch full")
+                .unwrap();
+            assert!(eng.logits_valid());
+            let full_a_logits = eng.read_logits().expect("post-ch logits");
+            // Restore ref snapshot and compare full-vocab logits 0-ULP!
+            eng.restore_prefix_snapshot(&snap_ref).expect("restore ref");
+            assert!(!eng.logits_valid());
+            let full_b_tok = eng
+                .forward_token(cur_ref, true)
+                .expect("post-ref full")
+                .unwrap();
+            let full_b_logits = eng.read_logits().expect("post-ref logits");
+            assert_eq!(full_a_tok, full_b_tok);
+            assert_eq!(
+                full_a_logits
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                full_b_logits
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>(),
+                "full-vocab 0-ULP mismatch after switching from CertHead ID-only to FullLogits!"
+            );
+            eprintln!(
+                "[#1398] Step-level 0-ULP + winner_score_bits + GDP_state + grammar_switch PASS (avg_sus={:.1}, max_sus={max_sus}, overflows={overflows})",
+                sum_sus as f64 / 16.0
+            );
+        }
+
+        // ---- 2. 1,024-step long-context parity crossing P=2048 + forced overflow + cancel ----
+        if !eng.is_offloaded() && eng.cert_head_active() && suite == "full" {
+            let p_1k = make_prompt(2000, 13981);
+            let cancel = AtomicBool::new(false);
+            let f_a = eng.prefill_tokens(&p_1k).expect("prefill 1k A");
+            let snap_1k = eng.snapshot_prefix_state(&p_1k).expect("snap 1k");
+            eng.set_cert_head_non_graph_enabled(false);
+            let mut ids_a = Vec::with_capacity(1024);
+            let _ = eng
+                .decode_streaming(f_a, 1024, &[], &cancel, |t| ids_a.push(t))
+                .expect("dec 1k A");
+            let pos_a = eng.current_pos();
+
+            eng.restore_prefix_snapshot(&snap_1k).expect("restore 1k B");
+            eng.set_cert_head_non_graph_enabled(true);
+            eng.reset_proj_counters();
+            let mut ids_b = Vec::with_capacity(1024);
+            let _ = eng
+                .decode_streaming(f_a, 1024, &[], &cancel, |t| ids_b.push(t))
+                .expect("dec 1k B");
+            let pos_b = eng.current_pos();
+            let (g_ch, ng_ch, fv) = eng.proj_counters();
+            assert_eq!(ids_a, ids_b, "1,024-step boundary-crossing 0-ULP mismatch!");
+            assert_eq!(pos_a, pos_b);
+            assert_eq!(g_ch, 48);
+            assert_eq!(ng_ch, 975);
+            assert_eq!(fv, 0);
+
+            // Forced overflow on 64 steps across boundary
+            eng.restore_prefix_snapshot(&snap_1k)
+                .expect("restore 1k ov");
+            eng.set_cert_head_force_overflow_for_test(true);
+            let mut ids_ov = Vec::with_capacity(64);
+            let _ = eng
+                .decode_streaming(f_a, 64, &[], &cancel, |t| ids_ov.push(t))
+                .expect("dec ov");
+            eng.set_cert_head_force_overflow_for_test(false);
+            assert_eq!(
+                &ids_a[..64],
+                &ids_ov[..64],
+                "forced overflow 64-step 0-ULP mismatch!"
+            );
+
+            // Cancel mid-stream check
+            eng.restore_prefix_snapshot(&snap_1k)
+                .expect("restore 1k cancel");
+            let cancel_flag = AtomicBool::new(false);
+            let mut ids_c = Vec::new();
+            let (em, stopped) = eng
+                .decode_streaming(f_a, 128, &[], &cancel_flag, |t| {
+                    ids_c.push(t);
+                    if ids_c.len() == 60 {
+                        cancel_flag.store(true, Ordering::Relaxed);
+                    }
+                })
+                .expect("dec cancel");
+            assert_eq!(em, 60);
+            assert!(!stopped);
+            assert_eq!(&ids_a[..60], &ids_c[..60]);
+            eprintln!("[#1398] 1,024-step 0-ULP + forced_overflow + cancel PASS (g_ch={g_ch}, ng_ch={ng_ch}, fv={fv})");
+        }
+
+        // Helper: run decode_streaming from a fixed post-prefill snapshot (exact decode / p95 ITL)
+        let run_solo_from_snap = |eng: &mut NemoChonkGpuEngine,
+                                  snap: &NemoChonkPrefixSnapshot,
+                                  first: u32,
+                                  gen: usize,
+                                  allow_ng: bool,
+                                  use_graph: bool|
+         -> (Vec<u32>, f64, f64, (u64, u64, u64)) {
+            eng.restore_prefix_snapshot(snap).expect("restore snap");
+            eng.set_use_graph(use_graph);
+            eng.set_cert_head_non_graph_enabled(allow_ng);
+            eng.reset_proj_counters();
+            let cancel = AtomicBool::new(false);
+            let mut ids = Vec::with_capacity(gen);
+            let mut itls = Vec::with_capacity(gen);
+            let t_dec0 = Instant::now();
+            let mut t_prev = t_dec0;
+            let _ = eng
+                .decode_streaming(first, gen, &[], &cancel, |t| {
+                    let now = Instant::now();
+                    if !ids.is_empty() {
+                        itls.push(now.duration_since(t_prev).as_secs_f64() * 1e3);
+                    }
+                    t_prev = now;
+                    ids.push(t);
+                })
+                .expect("decode");
+            let dec_s = t_dec0.elapsed().as_secs_f64().max(1e-9);
+            let tps = ids.len() as f64 / dec_s;
+            let p95_itl = if itls.is_empty() { 0.0 } else { p95(itls) };
+            (ids, tps, p95_itl, eng.proj_counters())
+        };
+
+        let run_abba = |eng: &mut NemoChonkGpuEngine,
+                        label: &str,
+                        p_len: usize,
+                        gen: usize,
+                        use_graph: bool,
+                        pairs: usize| {
+            let prompt = make_prompt(p_len, 139800 + p_len as u32);
+            // Independent cold AA TTFT + decode check (Arm A vs Arm A)
+            eng.set_use_graph(use_graph);
+            eng.set_cert_head_non_graph_enabled(false);
+            let t_pf_a1 = Instant::now();
+            let first = eng.prefill_tokens(&prompt).expect("cold prefill 1");
+            let ttft_a1 = t_pf_a1.elapsed().as_secs_f64() * 1e3;
+            let snap = eng.snapshot_prefix_state(&prompt).expect("snap prompt");
+            let (ids_a1, tps_a1, _, cnt_a) =
+                run_solo_from_snap(eng, &snap, first, gen, false, use_graph);
+            let (ids_a2, tps_a2, _, _) =
+                run_solo_from_snap(eng, &snap, first, gen, false, use_graph);
+            let (ids_b1, _, _, cnt_b) = run_solo_from_snap(eng, &snap, first, gen, true, use_graph);
+            assert_eq!(ids_a1, ids_a2, "{label}: fixed-snapshot AA mismatch!");
+            assert_eq!(
+                ids_a1, ids_b1,
+                "{label}: fixed-snapshot 0-ULP A vs B mismatch!"
+            );
+            let aa_diff_pct = (tps_a2 - tps_a1) / tps_a1 * 100.0;
+
+            let vram_after_a = eng.free_vram_bytes().unwrap_or(0);
+            let mut va = Vec::with_capacity(pairs);
+            let mut vb = Vec::with_capacity(pairs);
+            let mut ta_p95 = Vec::with_capacity(pairs);
+            let mut tb_p95 = Vec::with_capacity(pairs);
+            let mut wins = 0usize;
+            for p in 0..pairs {
+                let (ra, rb) = if p % 2 == 0 {
+                    let a = run_solo_from_snap(eng, &snap, first, gen, false, use_graph);
+                    let b = run_solo_from_snap(eng, &snap, first, gen, true, use_graph);
+                    (a, b)
+                } else {
+                    let b = run_solo_from_snap(eng, &snap, first, gen, true, use_graph);
+                    let a = run_solo_from_snap(eng, &snap, first, gen, false, use_graph);
+                    (a, b)
+                };
+                assert_eq!(ra.0, rb.0, "{label}: pair {p} 0-ULP mismatch!");
+                if rb.1 > ra.1 {
+                    wins += 1;
+                }
+                va.push(ra.1);
+                vb.push(rb.1);
+                ta_p95.push(ra.2);
+                tb_p95.push(rb.2);
+            }
+            let vram_after_b = eng.free_vram_bytes().unwrap_or(0);
+            // Measure TTFT non-regression (1 cold prefill with allow_ng=true)
+            eng.set_cert_head_non_graph_enabled(true);
+            let t_pf_b1 = Instant::now();
+            let _ = eng.prefill_tokens(&prompt).expect("cold prefill b");
+            let ttft_b1 = t_pf_b1.elapsed().as_secs_f64() * 1e3;
+
+            let ma = med(va);
+            let mb = med(vb);
+            let m_p95_a = med(ta_p95);
+            let m_p95_b = med(tb_p95);
+            eprintln!(
+                "[#1398 ABBA {label}] P={p_len} gen={gen} graph={use_graph} | A={ma:.2} -> B={mb:.2} tok/s ({:+.2}%, {wins}/{pairs} wins) | TTFT {ttft_a1:.2}->{ttft_b1:.2} ms ({:+.2}%) | p95_ITL {m_p95_a:.3}->{m_p95_b:.3} ms ({:+.2}%) | vram_AB_delta={:+} B | cntA={cnt_a:?} cntB={cnt_b:?} | snapAA=true({aa_diff_pct:+.2}%)",
+                (mb - ma) / ma * 100.0,
+                (ttft_b1 - ttft_a1) / ttft_a1 * 100.0,
+                if m_p95_a > 0.0 { (m_p95_b - m_p95_a) / m_p95_a * 100.0 } else { 0.0 },
+                vram_after_a as i64 - vram_after_b as i64,
+            );
+        };
+
+        // ---- 3. Primary P=4096 + Boundary Matrix + No-Graph ----
+        if suite != "mtp" {
+            run_abba(&mut eng, "PRIMARY_P4096", 4096, 128, true, n_pairs);
+        }
+        if suite == "full" {
+            for &p_len in &[127usize, 1921, 1922, 2047, 2048, 7936] {
+                run_abba(&mut eng, &format!("BOUNDARY_P{p_len}"), p_len, 128, true, 3);
+            }
+            run_abba(&mut eng, "NOGRAPH_P127", 127, 128, false, n_pairs);
+            run_abba(&mut eng, "NOGRAPH_P4096", 4096, 128, false, 3);
+        }
+
+        // ---- 4. MTP Solo Fallback (`BF16 KV` P=2044/2045/4096, or `INT8 KV` normal MTP) ----
+        if suite == "mtp" || suite == "full" {
+            let run_mtp_from_snap = |eng: &mut NemoChonkGpuEngine,
+                                     snap: &NemoChonkPrefixSnapshot,
+                                     first: u32,
+                                     gen: usize,
+                                     allow_ng: bool|
+             -> (Vec<u32>, f64, (u64, u64, u64)) {
+                eng.restore_prefix_snapshot(snap).expect("restore mtp snap");
+                eng.set_use_graph(true);
+                eng.set_cert_head_non_graph_enabled(allow_ng);
+                eng.reset_proj_counters();
+                let cancel = AtomicBool::new(false);
+                let mut ids = Vec::with_capacity(gen);
+                let t0 = Instant::now();
+                let _ = eng
+                    .decode_mtp_streaming(
+                        first,
+                        gen,
+                        &[],
+                        mtp::NcRollbackMode::DualSlotReplay,
+                        &cancel,
+                        |t| ids.push(t),
+                    )
+                    .expect("mtp decode");
+                let tps = ids.len() as f64 / t0.elapsed().as_secs_f64().max(1e-9);
+                (ids, tps, eng.proj_counters())
+            };
+            let mtp_prompts: &[usize] = if eng.kv_int8 {
+                &[4096]
+            } else {
+                &[2044, 2045, 4096]
+            };
+            for &p_len in mtp_prompts {
+                let prompt = make_prompt(p_len, 239800 + p_len as u32);
+                let first = eng.prefill_tokens_with_mtp(&prompt).expect("mtp prefill");
+                let snap = eng.snapshot_prefix_state(&prompt).expect("mtp snap");
+                let (ia, _, ca) = run_mtp_from_snap(&mut eng, &snap, first, 128, false);
+                let (ib, _, cb) = run_mtp_from_snap(&mut eng, &snap, first, 128, true);
+                assert_eq!(ia, ib, "MTP P={p_len} 0-ULP mismatch!");
+                let mut va = Vec::new();
+                let mut vb = Vec::new();
+                let mut wins = 0usize;
+                for p in 0..n_pairs {
+                    let (ta, tb) = if p % 2 == 0 {
+                        (
+                            run_mtp_from_snap(&mut eng, &snap, first, 128, false).1,
+                            run_mtp_from_snap(&mut eng, &snap, first, 128, true).1,
+                        )
+                    } else {
+                        let tb = run_mtp_from_snap(&mut eng, &snap, first, 128, true).1;
+                        let ta = run_mtp_from_snap(&mut eng, &snap, first, 128, false).1;
+                        (ta, tb)
+                    };
+                    if tb > ta {
+                        wins += 1;
+                    }
+                    va.push(ta);
+                    vb.push(tb);
+                }
+                let ma = med(va);
+                let mb = med(vb);
+                eprintln!(
+                    "[#1398 MTP kv_int8={}] P={p_len} gen=128 | A={ma:.2} -> B={mb:.2} tok/s ({:+.2}%, {wins}/{n_pairs} wins) | cntA={ca:?} cntB={cb:?}",
+                    eng.kv_int8,
+                    (mb - ma) / ma * 100.0
+                );
+            }
+        }
+
+        let vram_end_free = eng.free_vram_bytes().expect("free_vram_bytes end");
+        eprintln!(
+            "[#1398 VRAM] loaded_free={:.2} MiB -> end_free={:.2} MiB (delta={:+.0} B)",
+            vram_loaded_free as f64 / (1024.0 * 1024.0),
+            vram_end_free as f64 / (1024.0 * 1024.0),
+            (vram_loaded_free as i64 - vram_end_free as i64) as f64,
         );
     }
 }

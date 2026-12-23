@@ -490,6 +490,30 @@ impl NcCertHeadGpu {
         Ok(())
     }
 
+    /// Verification/telemetry-only readback of `(suspect_count, winner_id, winner_score_f32_bits)`
+    /// for `m = 0` from the last `enqueue_greedy` invocation (never called on the hot path).
+    pub fn read_last_greedy_m0_diag(&self) -> Result<(i32, u32, u32), String> {
+        self.ctx.sync_compute()?;
+        let mut cnt_bytes = [0u8; 4];
+        self.d_suspect_count.copy_to_host_bytes(&mut cnt_bytes)?;
+        let cnt = i32::from_le_bytes(cnt_bytes);
+        let mut best_bytes = [0u8; 8];
+        self.d_final_best.copy_to_host_bytes(&mut best_bytes)?;
+        let win_key = u64::from_le_bytes(best_bytes);
+        let hi = (win_key >> 32) as u32;
+        let score_bits = if (hi & 0x8000_0000) != 0 {
+            hi & 0x7FFF_FFFF
+        } else {
+            !hi
+        };
+        let winner_id = if win_key == 0 {
+            0u32
+        } else {
+            0xFFFF_FFFFu32.wrapping_sub((win_key & 0xFFFF_FFFF) as u32)
+        };
+        Ok((cnt, winner_id, score_bits))
+    }
+
     fn readback_shortlist(&self) -> Result<Option<NcCertShortlist>, String> {
         self.ctx.sync_compute()?;
         let mut cnt_bytes = [0u8; 4];
