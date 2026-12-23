@@ -698,7 +698,7 @@ pub(crate) fn cmd_impact(args: &[String]) -> Result<(), String> {
 /// `leansonic strategy --model <dir|config.json|slug> [--sku <5070ti|pro4500|pro5000|gb10> | --vram-gib <N>] [--geforce] [--kv <bf16|int8|nvfp4>] [--non-greedy] [--grammar-conflict] [--json]` (`Issue #1374`).
 pub(crate) fn cmd_strategy(args: &[String]) -> Result<(), String> {
     use leansonic_core::opt_strategy::{
-        synthesize_strategy, KvPrecisionMode, ModelArchTraits, SkuTarget,
+        synthesize_strategy_with_canonical, KvPrecisionMode, ModelArchTraits, SkuTarget,
     };
 
     let mut model_arg: Option<String> = None;
@@ -771,7 +771,7 @@ pub(crate) fn cmd_strategy(args: &[String]) -> Result<(), String> {
     let model_spec = model_arg.ok_or(
         "missing required `--model <dir|config.json|slug>` (canonical slugs: qwen4, qwen38, inkling2, muse-glimmer, mistral-5-nano)",
     )?;
-    let (traits, _canonical, _source) = ModelArchTraits::from_model_arg(&model_spec)?;
+    let (traits, canonical, _source) = ModelArchTraits::from_model_arg(&model_spec)?;
 
     let mut sku = if let Some(slug) = sku_slug {
         SkuTarget::from_sku_slug(&slug).ok_or_else(|| {
@@ -786,7 +786,14 @@ pub(crate) fn cmd_strategy(args: &[String]) -> Result<(), String> {
         sku.is_half_rate_geforce = gf;
     }
 
-    let strategy = synthesize_strategy(&traits, &sku, kv_mode, is_greedy, has_grammar_conflict);
+    let strategy = synthesize_strategy_with_canonical(
+        &traits,
+        canonical,
+        &sku,
+        kv_mode,
+        is_greedy,
+        has_grammar_conflict,
+    );
     if !strategy.conflict_free {
         return Err("synthesized strategy failed Lean 4 conflict-free invariant".to_string());
     }

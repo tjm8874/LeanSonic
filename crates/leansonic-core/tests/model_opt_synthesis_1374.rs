@@ -20,7 +20,8 @@ use leansonic_core::generated_opt_strategy::{
 };
 use leansonic_core::opt_strategy::{
     check_all_60_cells_parity, synthesize_canonical_default, synthesize_strategy,
-    validate_opt_mask_conflict_free, KvPrecisionMode, ModelArchTraits, ResidualTrait, SkuTarget,
+    synthesize_strategy_with_canonical, validate_opt_mask_conflict_free, KvPrecisionMode,
+    ModelArchTraits, ResidualTrait, SkuTarget,
 };
 
 fn synthetic_hf_config_json(slug: &str) -> &'static str {
@@ -141,7 +142,14 @@ fn gate3_60_cell_three_way_parity_lean_ir_and_config_json() {
         );
 
         let sku = SkuTarget::from_ref_sku(sku_spec);
-        let strategy = synthesize_strategy(&parsed_traits, &sku, kv, true, false);
+        let strategy = synthesize_strategy_with_canonical(
+            &parsed_traits,
+            matched_canonical,
+            &sku,
+            kv,
+            true,
+            false,
+        );
         assert_eq!(
             strategy.synthesized_mask,
             lean_mask,
@@ -422,4 +430,99 @@ fn gate5_fail_closed_forbidden_pairs_and_backlog_ratchet_mutants() {
     assert!(check_opt_mask_conflict_free_1374_ir(
         ir_mask, true, true, true, true, 2, true, false
     ));
+}
+
+/// Gate 5 Real Red->Green (Issue #1407):
+/// Canonical attribution must be propagated from structural model detection,
+/// NEVER spoofed or dropped via `display_name` / `_name_or_path`.
+#[test]
+fn gate5_canonical_identity_never_spoofed_or_lost_by_display_name_1407() {
+    let sku_pro4500 = SkuTarget::from_ref_sku(&REFERENCE_4_SKUS_1374[1]);
+
+    // Counterexample 1: Unknown model whose `_name_or_path` collides with Qwen4 display_name
+    let spoofed_json = r#"{
+        "model_type": "future6",
+        "_name_or_path": "Qwen4-35B-A3B",
+        "num_hidden_layers": 32,
+        "vocab_size": 200000,
+        "num_local_experts": 64,
+        "num_experts_per_tok": 4,
+        "layer_types": ["full_attention"],
+        "total_weight_bytes": 40000000000
+    }"#;
+    let (spoofed_traits, spoofed_canonical) =
+        ModelArchTraits::from_config_json_str(spoofed_json, None).expect("parse spoofed json");
+    assert_eq!(spoofed_traits.display_name, "Qwen4-35B-A3B");
+    assert!(
+        spoofed_canonical.is_none(),
+        "unknown model_type must not match canonical catalog"
+    );
+    let spoofed_strat = synthesize_strategy_with_canonical(
+        &spoofed_traits,
+        spoofed_canonical,
+        &sku_pro4500,
+        KvPrecisionMode::Nvfp4Hadamard,
+        true,
+        false,
+    );
+    assert!(spoofed_strat.canonical_spec.is_none());
+    assert!(spoofed_strat.ratchet_status().is_none());
+    let spoofed_out = spoofed_strat.to_json();
+    assert!(
+        spoofed_out.contains("\"ratchet\":null"),
+        "spoofed unknown model must emit null ratchet: {spoofed_out}"
+    );
+    assert!(
+        !spoofed_out.contains("\"canonical_slug\":\"qwen4\""),
+        "spoofed unknown model must never claim canonical_slug qwen4: {spoofed_out}"
+    );
+    // Direct `synthesize_strategy` is also fail-closed and never matches by display_name.
+    let direct_spoof = synthesize_strategy(
+        &spoofed_traits,
+        &sku_pro4500,
+        KvPrecisionMode::Nvfp4Hadamard,
+        true,
+        false,
+    );
+    assert!(direct_spoof.canonical_spec.is_none());
+    assert!(direct_spoof.ratchet_status().is_none());
+
+    // Counterexample 2: Real canonical Qwen4 with a namespaced `_name_or_path` ("org/Qwen4-35B-A3B")
+    let namespaced_qwen4_json = r#"{
+        "model_type": "qwen4_exp",
+        "architectures": ["Qwen4ExpForCausalLM"],
+        "_name_or_path": "org/Qwen4-35B-A3B",
+        "num_hidden_layers": 40,
+        "vocab_size": 248320,
+        "num_local_experts": 256,
+        "num_experts_per_tok": 8,
+        "layer_types": ["gated_delta_net", "qsa"],
+        "hc_streams": 4,
+        "hc_rank": 128,
+        "has_ple_engram": true,
+        "num_nextn_predict_layers": 1,
+        "has_dflash2": true,
+        "total_weight_bytes": 21582210662
+    }"#;
+    let (qwen4_traits, qwen4_canonical) =
+        ModelArchTraits::from_config_json_str(namespaced_qwen4_json, None)
+            .expect("parse namespaced qwen4 json");
+    assert_eq!(qwen4_traits.display_name, "org/Qwen4-35B-A3B");
+    assert_eq!(qwen4_canonical.map(|c| c.slug), Some("qwen4"));
+    let qwen4_strat = synthesize_strategy_with_canonical(
+        &qwen4_traits,
+        qwen4_canonical,
+        &sku_pro4500,
+        KvPrecisionMode::Nvfp4Hadamard,
+        true,
+        false,
+    );
+    assert_eq!(qwen4_strat.canonical_spec.map(|c| c.slug), Some("qwen4"));
+    let ratchet = qwen4_strat
+        .ratchet_status()
+        .expect("canonical qwen4 with org/ prefix must retain ratchet report");
+    assert!(ratchet.ratchet_ok);
+    let qwen4_out = qwen4_strat.to_json();
+    assert!(qwen4_out.contains("\"canonical_slug\":\"qwen4\""));
+    assert!(qwen4_out.contains("\"ratchet_ok\":true"));
 }
