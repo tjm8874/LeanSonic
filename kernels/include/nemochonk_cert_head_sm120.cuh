@@ -1107,12 +1107,16 @@ extern "C" __global__ void __launch_bounds__(256, 6) nc_cert_head_prune_ballot(
     int32_t* __restrict__ suspect_rows,
     int32_t* __restrict__ suspect_count,
     int32_t keep_seeds,
-    int32_t fault_mode) {
+    int32_t fault_mode,
+    int32_t max_suspects) {
     using namespace nc_cert_head;
 
     const int m = static_cast<int>(blockIdx.y);
     const int tid = threadIdx.x;
     const int lane = tid & 31;
+    const int32_t eff_cap = (max_suspects >= kNcChMaxSuspects && max_suspects <= kNcVocab && gridDim.y == 1)
+        ? max_suspects
+        : kNcChMaxSuspects;
 
     if (fault_mode == 5 && blockIdx.x == 0 && m == 0) {
         if (tid == 0) suspect_count[16384] = 1;
@@ -1149,7 +1153,7 @@ extern "C" __global__ void __launch_bounds__(256, 6) nc_cert_head_prune_ballot(
             out_base = __shfl_sync(0xFFFFFFFFu, out_base, leader);
             if (keep) {
                 const int slot = out_base + __popc(mask & ((1u << lane) - 1u));
-                if (slot < static_cast<int>(kNcChMaxSuspects)) {
+                if (slot < static_cast<int>(eff_cap)) {
                     sus_dst[slot] = v;
                 }
             }
@@ -1172,7 +1176,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) nc_cert_head_exact_verify_g
     int32_t* __restrict__ retired_ctas,
     uint32_t* __restrict__ out_tokens,
     int32_t* __restrict__ d_pos_dev,
-    int32_t fault_mode) {
+    int32_t fault_mode,
+    int32_t max_suspects) {
     using namespace nc_cert_head;
     __shared__ uint4 sm_x_u4[384];      // 6,144 B
     __shared__ uint64_t sm_warp_best[8]; //    64 B
@@ -1183,25 +1188,27 @@ extern "C" __global__ void __launch_bounds__(256, 2) nc_cert_head_exact_verify_g
     const int lane = tid & 31;
     const int total_warps = static_cast<int>(gridDim.x) * 8;
     const int global_warp = static_cast<int>(blockIdx.x) * 8 + warp_id;
+    const int32_t eff_cap = (max_suspects >= kNcChMaxSuspects && max_suspects <= kNcVocab && gridDim.y == 1)
+        ? max_suspects
+        : kNcChMaxSuspects;
 
     if (fault_mode == 6 && blockIdx.x == 0 && m == 0) {
         if (tid == 0) out_tokens[16384] = 0u;
         return;
     }
 
-    const int32_t cnt = (fault_mode == 7)
-        ? (static_cast<int32_t>(kNcChMaxSuspects) + 1)
-        : suspect_count[m];
+    const bool force_full = (fault_mode == 7);
+    const int32_t cnt = suspect_count[m];
     uint64_t warp_best = 0ULL;
 
-    if (cnt > 0) {
+    if (force_full || cnt > 0) {
         const uint4* src_x4 = reinterpret_cast<const uint4*>(
             x_bf16 + static_cast<size_t>(m) * kNcDim);
         sm_x_u4[tid] = src_x4[tid];
         if (tid + 256 < 384) sm_x_u4[tid + 256] = src_x4[tid + 256];
         __syncthreads();
 
-        if (cnt <= kNcChMaxSuspects) {
+        if (!force_full && cnt <= eff_cap) {
             const int32_t* sus = suspect_rows + static_cast<size_t>(m) * kNcChMaxSuspects;
             for (int idx = global_warp; idx < cnt; idx += total_warps) {
                 const int32_t v = sus[idx];

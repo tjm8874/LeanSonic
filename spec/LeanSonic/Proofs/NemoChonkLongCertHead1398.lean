@@ -31,6 +31,8 @@ def ncOutProjNone1398 : Nat := 0
 def ncOutProjGreedyIdOnly1398 : Nat := 1
 def ncOutProjFullLogits1398 : Nat := 2
 def ncCertHeadFaultForceOverflow1398 : Nat := 7
+def ncCertHeadPerRowCap1402 : Nat := 16384
+def ncCertHeadPoolCap1402 : Nat := 262144 -- 16 * 16384 (`+0 B` VRAM reuse for `M = 1`)
 
 -- ============================================================================
 -- 2. Pure Lean Specifications
@@ -50,6 +52,12 @@ def ncLogitsValidAfterSingleStepSpec1398
 
 def ncCertHeadUsesDevPosSpec1398 (useDevState : Bool) : Bool :=
   useDevState
+
+def ncCertHeadEffectiveMaxSuspectsSpec1402 (m singleRowCap : Nat) : Nat :=
+  if m = 1 ∧ ncCertHeadPerRowCap1402 ≤ singleRowCap ∧ singleRowCap ≤ ncCertHeadPoolCap1402 then
+    singleRowCap
+  else
+    ncCertHeadPerRowCap1402
 
 -- ============================================================================
 -- 3. LowRustIR Codegen Definitions (`generated_low_ir.rs`)
@@ -91,10 +99,25 @@ def irNcCertHeadUsesDevPos1398Fn : FnDecl :=
     params := [("use_dev_state", .bool)]
     body := .retBool irNcCertHeadUsesDevPos1398Expr }
 
+def irNcCertHeadEffectiveMaxSuspects1402Expr : U64Expr :=
+  .ite
+    (.and (.eq (.var "m") (.lit 1))
+      (.and (.le (.lit ncCertHeadPerRowCap1402) (.var "single_row_cap"))
+        (.le (.var "single_row_cap") (.lit ncCertHeadPoolCap1402))))
+    (.var "single_row_cap")
+    (.lit ncCertHeadPerRowCap1402)
+
+def irNcCertHeadEffectiveMaxSuspects1402Fn : FnDecl :=
+  { name := "nc_cert_head_effective_max_suspects_1402_ir"
+    doc := "SSOT #1402: returns single_row_cap in [16384, 262144] iff m == 1, else 16384 so d_suspect_rows[16*16384] never overflows or aliases (+0 B VRAM)."
+    params := [("m", .u64), ("single_row_cap", .u64)]
+    body := .retU64 irNcCertHeadEffectiveMaxSuspects1402Expr }
+
 def nemoChonkLongCertHead1398Fns : List FnDecl :=
   [ irNcCertHeadSingleTokenEligible1398Fn
   , irNcLogitsValidAfterSingleStep1398Fn
-  , irNcCertHeadUsesDevPos1398Fn ]
+  , irNcCertHeadUsesDevPos1398Fn
+  , irNcCertHeadEffectiveMaxSuspects1402Fn ]
 
 -- ============================================================================
 -- 4. Constructive Safety & Soundness Theorems (`0 sorry`, `0` custom axioms)
@@ -181,5 +204,39 @@ theorem nc_cert_head_1398_ir_sound
   · simp [evalBool, evalU64, irNcLogitsValidAfterSingleStep1398Expr,
       ncLogitsValidAfterSingleStepSpec1398, h2]
   · rfl
+
+theorem nc_cert_head_pool_cap_exact_1402 :
+    16 * ncCertHeadPerRowCap1402 = ncCertHeadPoolCap1402 := by
+  decide
+
+theorem nc_cert_head_max_suspects_zero_oob_1402 (m singleRowCap : Nat)
+    (hm1 : 1 ≤ m) (hm16 : m ≤ 16) :
+    (m - 1) * ncCertHeadPerRowCap1402 +
+      ncCertHeadEffectiveMaxSuspectsSpec1402 m singleRowCap ≤ ncCertHeadPoolCap1402 := by
+  unfold ncCertHeadEffectiveMaxSuspectsSpec1402 ncCertHeadPerRowCap1402 ncCertHeadPoolCap1402
+  split <;> omega
+
+theorem nc_cert_head_multi_row_disjoint_1402 (m singleRowCap : Nat) (hMulti : 1 < m) :
+    ncCertHeadEffectiveMaxSuspectsSpec1402 m singleRowCap = ncCertHeadPerRowCap1402 := by
+  unfold ncCertHeadEffectiveMaxSuspectsSpec1402
+  have hNe : ¬(m = 1 ∧ ncCertHeadPerRowCap1402 ≤ singleRowCap ∧ singleRowCap ≤ ncCertHeadPoolCap1402) := by
+    omega
+  simp [hNe]
+
+theorem nc_cert_head_1402_ir_sound (env : Env) :
+    evalU64 env irNcCertHeadEffectiveMaxSuspects1402Expr =
+      ncCertHeadEffectiveMaxSuspectsSpec1402 (env.u64Val "m") (env.u64Val "single_row_cap") := by
+  have h1 : Core.HardwareAxioms.u64MaxNat.min 1 = 1 := by decide
+  have h16k : Core.HardwareAxioms.u64MaxNat.min ncCertHeadPerRowCap1402 = ncCertHeadPerRowCap1402 := by decide
+  have h256k : Core.HardwareAxioms.u64MaxNat.min ncCertHeadPoolCap1402 = ncCertHeadPoolCap1402 := by decide
+  simp only [evalU64, evalBool, irNcCertHeadEffectiveMaxSuspects1402Expr,
+    ncCertHeadEffectiveMaxSuspectsSpec1402, h1, h16k, h256k]
+  by_cases hm : env.u64Val "m" = 1
+  · by_cases hLo : ncCertHeadPerRowCap1402 ≤ env.u64Val "single_row_cap"
+    · by_cases hHi : env.u64Val "single_row_cap" ≤ ncCertHeadPoolCap1402
+      · simp [hm, hLo, hHi]
+      · simp [hm, hLo, hHi]
+    · simp [hm, hLo]
+  · simp [hm]
 
 end LeanSonic.Proofs.NemoChonkLongCertHead1398

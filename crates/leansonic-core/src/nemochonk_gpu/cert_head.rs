@@ -19,11 +19,14 @@ use crate::cuda_ffi::{
     check_cu, compile_cuda_to_ptx_nvrtc, CUdeviceptr, CUfunction, CUmodule, CUstream,
     CudaContextHandle, DeviceBuf,
 };
-use crate::generated_low_ir::{nc_cert_head_eligible_1388_ir, nc_cert_head_minp_eligible_1388_ir};
+use crate::generated_low_ir::{
+    nc_cert_head_effective_max_suspects_1402_ir, nc_cert_head_eligible_1388_ir,
+    nc_cert_head_minp_eligible_1388_ir,
+};
 use crate::generated_spec::{
     NC_CERT_HEAD_DIM_1388_SSOT, NC_CERT_HEAD_MAX_M_1388_SSOT, NC_CERT_HEAD_MAX_SUSPECTS_1388_SSOT,
-    NC_CERT_HEAD_N64_1388_SSOT, NC_CERT_HEAD_NB16_1388_SSOT, NC_CERT_HEAD_TOPK_MAX_1388_SSOT,
-    NC_CERT_HEAD_VOCAB_1388_SSOT, NC_CERT_HEAD_VTILES16_1388_SSOT,
+    NC_CERT_HEAD_N64_1388_SSOT, NC_CERT_HEAD_NB16_1388_SSOT, NC_CERT_HEAD_POOL_CAP_1402_SSOT,
+    NC_CERT_HEAD_TOPK_MAX_1388_SSOT, NC_CERT_HEAD_VOCAB_1388_SSOT, NC_CERT_HEAD_VTILES16_1388_SSOT,
 };
 
 use super::dense_quant::NcLinearPtr;
@@ -81,6 +84,7 @@ pub struct NcCertHeadGpu {
     d_suspect_count: DeviceBuf,
     d_retired_ctas: DeviceBuf,
     d_shortlist_scores: DeviceBuf,
+    single_row_max_suspects: usize,
 }
 
 /// Computes an outward-rounded upper bound `Δ_ru >= T * (-ln(min_p)) + eps_round` in FP32
@@ -230,6 +234,7 @@ impl NcCertHeadGpu {
             d_suspect_count,
             d_retired_ctas,
             d_shortlist_scores,
+            single_row_max_suspects: NC_CERT_HEAD_POOL_CAP_1402_SSOT,
         };
         ch.calibrate_on_gpu(0)?;
         ctx.sync_compute()?;
@@ -375,6 +380,17 @@ impl NcCertHeadGpu {
         Ok(())
     }
 
+    /// Issue `#1402`: Configure single-row (`M = 1`) greedy suspect cap within `[16384, 262144]`
+    /// reusing the existing `16 * 16384` `d_suspect_rows` pool (`+0 B` VRAM).
+    pub fn set_single_row_max_suspects(&mut self, cap: usize) {
+        self.single_row_max_suspects =
+            nc_cert_head_effective_max_suspects_1402_ir(1, cap as u64) as usize;
+    }
+
+    pub fn single_row_max_suspects(&self) -> usize {
+        self.single_row_max_suspects
+    }
+
     /// CUDA-Graph-safe `0-ULP` Greedy (`K = 1`) LM Head for `M = 1..=16` BF16 hidden states.
     /// Writes winning token IDs (`u32`) to `out_tokens_ptr`, and optionally increments `*d_pos_dev`
     /// when `d_pos_dev != 0` (matching `nc_argmax_stage2` in CUDA Graph single-token decode).
@@ -423,6 +439,10 @@ impl NcCertHeadGpu {
                 stream,
             )?;
         }
+        let eff_max_sus = nc_cert_head_effective_max_suspects_1402_ir(
+            m as u64,
+            self.single_row_max_suspects as u64,
+        ) as i32;
         // Stage 3: Cauchy-Schwarz ballot prune (`256 * 1024 = 262,144`)
         {
             let mut hd = self.d_hat_d.ptr;
@@ -434,7 +454,8 @@ impl NcCertHeadGpu {
             let mut sc = self.d_suspect_count.ptr;
             let mut ks = 0i32;
             let mut fm = fault_mode;
-            let mut args: [*mut c_void; 9] = [
+            let mut ms = eff_max_sus;
+            let mut args: [*mut c_void; 10] = [
                 (&mut hd as *mut CUdeviceptr).cast(),
                 (&mut bd as *mut CUdeviceptr).cast(),
                 (&mut nd as *mut CUdeviceptr).cast(),
@@ -444,6 +465,7 @@ impl NcCertHeadGpu {
                 (&mut sc as *mut CUdeviceptr).cast(),
                 (&mut ks as *mut i32).cast(),
                 (&mut fm as *mut i32).cast(),
+                (&mut ms as *mut i32).cast(),
             ];
             self.launch_raw(
                 self.fns.prune_ballot,
@@ -466,7 +488,8 @@ impl NcCertHeadGpu {
             let mut ot = out_tokens_ptr;
             let mut dp = d_pos_dev_ptr;
             let mut fm = fault_mode;
-            let mut args: [*mut c_void; 11] = [
+            let mut ms = eff_max_sus;
+            let mut args: [*mut c_void; 12] = [
                 (&mut wd as *mut CUdeviceptr).cast(),
                 (&mut ws as *mut CUdeviceptr).cast(),
                 (&mut hm as *mut i32).cast(),
@@ -478,6 +501,7 @@ impl NcCertHeadGpu {
                 (&mut ot as *mut CUdeviceptr).cast(),
                 (&mut dp as *mut CUdeviceptr).cast(),
                 (&mut fm as *mut i32).cast(),
+                (&mut ms as *mut i32).cast(),
             ];
             self.launch_raw(
                 self.fns.exact_verify_greedy,
@@ -588,7 +612,8 @@ impl NcCertHeadGpu {
             let mut sc = self.d_suspect_count.ptr;
             let mut ks = 1i32;
             let mut fm = 0i32;
-            let mut args: [*mut c_void; 9] = [
+            let mut ms = NC_CH_MAX_SUSPECTS as i32;
+            let mut args: [*mut c_void; 10] = [
                 (&mut hd as *mut CUdeviceptr).cast(),
                 (&mut bd as *mut CUdeviceptr).cast(),
                 (&mut nd as *mut CUdeviceptr).cast(),
@@ -598,6 +623,7 @@ impl NcCertHeadGpu {
                 (&mut sc as *mut CUdeviceptr).cast(),
                 (&mut ks as *mut i32).cast(),
                 (&mut fm as *mut i32).cast(),
+                (&mut ms as *mut i32).cast(),
             ];
             self.launch_raw(
                 self.fns.prune_ballot,
@@ -713,7 +739,8 @@ impl NcCertHeadGpu {
             let mut sc = self.d_suspect_count.ptr;
             let mut ks = 1i32;
             let mut fm = 0i32;
-            let mut args: [*mut c_void; 9] = [
+            let mut ms = NC_CH_MAX_SUSPECTS as i32;
+            let mut args: [*mut c_void; 10] = [
                 (&mut hd as *mut CUdeviceptr).cast(),
                 (&mut bd as *mut CUdeviceptr).cast(),
                 (&mut nd as *mut CUdeviceptr).cast(),
@@ -723,6 +750,7 @@ impl NcCertHeadGpu {
                 (&mut sc as *mut CUdeviceptr).cast(),
                 (&mut ks as *mut i32).cast(),
                 (&mut fm as *mut i32).cast(),
+                (&mut ms as *mut i32).cast(),
             ];
             self.launch_raw(
                 self.fns.prune_ballot,
@@ -891,6 +919,40 @@ mod tests {
         }
         assert!(compute_min_p_gap_ru(0.0, 0.005).is_err());
         assert!(compute_min_p_gap_ru(1.0, 0.0005).is_err());
+
+        // Issue #1402: M=1 dynamic pool cap (`+0 B` VRAM) & multi-row disjointness SSOT checks
+        assert_eq!(
+            crate::generated_spec::NC_CERT_HEAD_PER_ROW_CAP_1402_SSOT,
+            16_384
+        );
+        assert_eq!(
+            NC_CERT_HEAD_POOL_CAP_1402_SSOT,
+            NC_CH_MAX_M * NC_CH_MAX_SUSPECTS
+        );
+        assert_eq!(
+            nc_cert_head_effective_max_suspects_1402_ir(1, 262_144),
+            262_144
+        );
+        assert_eq!(
+            nc_cert_head_effective_max_suspects_1402_ir(1, 131_072),
+            131_072
+        );
+        assert_eq!(
+            nc_cert_head_effective_max_suspects_1402_ir(1, 65_536),
+            65_536
+        );
+        // Out-of-range single_row_cap or M > 1 MUST clamp back to 16,384 (zero OOB / disjoint)
+        assert_eq!(
+            nc_cert_head_effective_max_suspects_1402_ir(1, 262_145),
+            16_384
+        );
+        assert_eq!(nc_cert_head_effective_max_suspects_1402_ir(1, 0), 16_384);
+        for m in 2..=16u64 {
+            assert_eq!(
+                nc_cert_head_effective_max_suspects_1402_ir(m, 262_144),
+                16_384
+            );
+        }
     }
 
     /// Gate 5 weight-free Blackwell GPU test for Issue `#1388`:

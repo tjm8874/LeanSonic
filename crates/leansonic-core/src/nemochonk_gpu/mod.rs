@@ -2194,6 +2194,20 @@ impl NemoChonkGpuEngine {
         self.decode_graph = None;
     }
 
+    /// Issue `#1402`: Configure single-row (`M = 1`) greedy `CertHead` suspect cap (`16384..=262144`).
+    pub fn set_cert_head_m1_max_suspects(&mut self, cap: usize) {
+        if let Some(ref mut ch) = self.cert_head {
+            ch.set_single_row_max_suspects(cap);
+            self.decode_graph = None;
+        }
+    }
+
+    pub fn cert_head_m1_max_suspects(&self) -> usize {
+        self.cert_head
+            .as_ref()
+            .map_or(0, |ch| ch.single_row_max_suspects())
+    }
+
     /// Issue `#1398`: Effective storage format label of `output_weight` (`"bf16"`, `"mxfp8"`, `"nvfp4"`).
     pub fn output_weight_format_label(&self) -> &'static str {
         self.output_weight.format_label()
@@ -12876,6 +12890,265 @@ mod tests {
             assert_eq!(graph_ch + nongraph_b_ch, 127);
         }
         assert_eq!(total_steps, 1_024_128);
+    }
+
+    /// Issue `#1402`: Empirical suspect-count distribution survey & N=6 ABBA comparing
+    /// `M=1` greedy `max_suspects = 16,384` vs `65,536 / 131,072 / 262,144` on real Blackwell weights.
+    #[test]
+    #[ignore]
+    fn bench_1402_nc_cert_head_m1_cap_audit() {
+        let dir = std::env::var("NC_TEST_WEIGHTS_DIR")
+            .unwrap_or_else(|_| "/models/canonical/nemochonk-nano-95b-a7b-preview".to_string());
+        let ctx_len: usize = std::env::var("LEANSONIC_CTX")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(8192);
+        let n_pairs: usize = std::env::var("NC_1402_PAIRS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let gen_steps: usize = std::env::var("NC_1402_STEPS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(64);
+
+        let mut eng =
+            NemoChonkGpuEngine::load_from_dir(Path::new(&dir), ctx_len).expect("load NemoChonk");
+        eprintln!(
+            "[#1402] device={} offload={} ctx={} output_weight={} cert_head_active={} non_graph_active={}",
+            eng.device_name(),
+            eng.is_offloaded(),
+            eng.max_ctx(),
+            eng.output_weight_format_label(),
+            eng.cert_head_active(),
+            eng.cert_head_non_graph_active(),
+        );
+        assert!(
+            eng.cert_head_active(),
+            "#1402 requires active CertHead (BF16 or MXFP8 output_weight)"
+        );
+
+        let make_prompt = |len: usize, seed: u32| -> Vec<u32> {
+            let mut v = Vec::with_capacity(len);
+            v.push(1u32);
+            let mut x = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            for i in 1..len {
+                x = x
+                    .wrapping_mul(1664525)
+                    .wrapping_add(1013904223 ^ (i as u32));
+                v.push(1000 + (x % 32000));
+            }
+            v
+        };
+        let pct = |sorted: &[f64], q: f64| -> f64 {
+            if sorted.is_empty() {
+                return 0.0;
+            }
+            let idx = ((sorted.len() as f64 * q).ceil() as usize)
+                .saturating_sub(1)
+                .min(sorted.len() - 1);
+            sorted[idx]
+        };
+
+        // 1. Survey suspect_count distribution across primary + control prompt lengths & 20 seeds
+        eprintln!("\n=== [#1402] Part 1: Suspect-Count Distribution Survey (M=1 Greedy) ===");
+        let survey_specs: &[(&str, usize, &[u32], usize)] = &[
+            ("P=127_s77", 127, &[77, 101, 202, 303, 404], 64),
+            (
+                "P=2047_multi",
+                2047,
+                &[77, 101, 202, 303, 404, 505, 606, 707],
+                64,
+            ),
+            (
+                "P=2048_multi",
+                2048,
+                &[77, 101, 202, 303, 404, 505, 606, 707],
+                64,
+            ),
+            ("P=4096_multi", 4096, &[77, 101, 202, 303, 404], 64),
+            (
+                "P=7936_multi",
+                7936,
+                &[77, 101, 202, 303, 404, 505, 606, 707],
+                64,
+            ),
+        ];
+        eng.set_cert_head_non_graph_enabled(true);
+        eng.set_cert_head_m1_max_suspects(16384);
+        let mut all_ov_counts: Vec<i32> = Vec::new();
+        for &(label, plen, seeds, steps) in survey_specs {
+            let mut counts: Vec<i32> = Vec::new();
+            let mut gt16k = 0usize;
+            let mut gt64k = 0usize;
+            let mut gt128k = 0usize;
+            let mut gt200k = 0usize;
+            for &sd in seeds {
+                let prompt = make_prompt(plen, sd);
+                let mut cur = eng.prefill_tokens(&prompt).expect("prefill survey");
+                for _ in 0..steps {
+                    let nxt = eng.forward_token_greedy_id_only(cur).expect("step survey");
+                    if let Ok(Some((sus, _, _))) = eng.read_last_cert_head_greedy_diag() {
+                        counts.push(sus);
+                        if sus > 16384 {
+                            gt16k += 1;
+                            all_ov_counts.push(sus);
+                        }
+                        if sus > 65536 {
+                            gt64k += 1;
+                        }
+                        if sus > 131072 {
+                            gt128k += 1;
+                        }
+                        if sus > 200000 {
+                            gt200k += 1;
+                        }
+                    }
+                    cur = nxt;
+                }
+            }
+            counts.sort_unstable();
+            let n = counts.len();
+            let c_f: Vec<f64> = counts.iter().map(|&x| x as f64).collect();
+            eprintln!(
+                "  [{label}] n={n} min={} p50={:.0} p90={:.0} p95={:.0} p99={:.0} max={} | >16K={gt16k} ({:.1}%) >64K={gt64k} ({:.1}%) >128K={gt128k} ({:.1}%) >200K={gt200k} ({:.1}%)",
+                counts.first().copied().unwrap_or(0),
+                pct(&c_f, 0.50),
+                pct(&c_f, 0.90),
+                pct(&c_f, 0.95),
+                pct(&c_f, 0.99),
+                counts.last().copied().unwrap_or(0),
+                100.0 * gt16k as f64 / n.max(1) as f64,
+                100.0 * gt64k as f64 / n.max(1) as f64,
+                100.0 * gt128k as f64 / n.max(1) as f64,
+                100.0 * gt200k as f64 / n.max(1) as f64,
+            );
+        }
+        all_ov_counts.sort_unstable();
+        if !all_ov_counts.is_empty() {
+            let ov_f: Vec<f64> = all_ov_counts.iter().map(|&x| x as f64).collect();
+            let in_16_64 = all_ov_counts.iter().filter(|&&c| c <= 65536).count();
+            let in_64_128 = all_ov_counts
+                .iter()
+                .filter(|&&c| c > 65536 && c <= 131072)
+                .count();
+            let in_128_262 = all_ov_counts.iter().filter(|&&c| c > 131072).count();
+            eprintln!(
+                "  [OVERFLOW_DIST >16K] total={} min={} p25={:.0} p50={:.0} p75={:.0} p95={:.0} max={} | (16K,64K]={in_16_64} (64K,128K]={in_64_128} (128K,262K]={in_128_262}",
+                all_ov_counts.len(),
+                all_ov_counts[0],
+                pct(&ov_f, 0.25),
+                pct(&ov_f, 0.50),
+                pct(&ov_f, 0.75),
+                pct(&ov_f, 0.95),
+                *all_ov_counts.last().unwrap(),
+            );
+        }
+
+        // 2. 0-ULP Parity across all caps + forced_overflow (`fault_mode=7`)
+        eprintln!("\n=== [#1402] Part 2: 0-ULP Parity & fault_mode=7 Verification ===");
+        {
+            let p = make_prompt(2047, 77);
+            let f0 = eng.prefill_tokens(&p).expect("pf parity");
+            let snap = eng.snapshot_prefix_state(&p).expect("snap parity");
+            let mut ref_ids = Vec::with_capacity(64);
+            let cancel = AtomicBool::new(false);
+            eng.set_cert_head_m1_max_suspects(16384);
+            let _ = eng
+                .decode_streaming(f0, 64, &[], &cancel, |t| ref_ids.push(t))
+                .expect("ref 16384");
+            for &cap in &[65536usize, 131072, 262144] {
+                eng.restore_prefix_snapshot(&snap).expect("restore");
+                eng.set_cert_head_m1_max_suspects(cap);
+                let mut got = Vec::with_capacity(64);
+                let _ = eng
+                    .decode_streaming(f0, 64, &[], &cancel, |t| got.push(t))
+                    .expect("cap decode");
+                assert_eq!(ref_ids, got, "0-ULP mismatch at cap={cap}");
+            }
+            // Verify fault_mode=7 forces full-vocab even when cap=262144!
+            eng.restore_prefix_snapshot(&snap).expect("restore fm7");
+            eng.set_cert_head_m1_max_suspects(262144);
+            eng.set_cert_head_force_overflow_for_test(true);
+            let mut fm7 = Vec::with_capacity(64);
+            let _ = eng
+                .decode_streaming(f0, 64, &[], &cancel, |t| fm7.push(t))
+                .expect("fm7 decode");
+            eng.set_cert_head_force_overflow_for_test(false);
+            assert_eq!(ref_ids, fm7, "0-ULP mismatch at cap=262144 + fault_mode=7");
+            eprintln!("  [0-ULP] P=2047 gen=64: 16384 == 65536 == 131072 == 262144 == fault_mode=7 (100% BIT-EXACT)");
+        }
+
+        // 3. Interleaved N=6 ABBA (`A=16384` vs `B in {65536, 131072, 262144}`)
+        eprintln!("\n=== [#1402] Part 3: N={n_pairs} Interleaved ABBA (gen={gen_steps}) ===");
+        let abba_cases: &[(&str, usize, u32)] = &[
+            ("P=2047_s77", 2047, 77),
+            ("P=2048_s77", 2048, 77),
+            ("P=7936_s77", 7936, 77),
+            ("P=2048_s202", 2048, 202),
+            ("P=127_s77", 127, 77),
+            ("P=4096_s77", 4096, 77),
+        ];
+        for &(label, plen, sd) in abba_cases {
+            let prompt = make_prompt(plen, sd);
+            let f0 = eng.prefill_tokens(&prompt).expect("pf abba");
+            let snap = eng.snapshot_prefix_state(&prompt).expect("snap abba");
+            let run_once = |eng: &mut NemoChonkGpuEngine, cap: usize| -> (f64, f64, f64) {
+                eng.restore_prefix_snapshot(&snap).expect("restore");
+                eng.set_cert_head_m1_max_suspects(cap);
+                let mut cur = f0;
+                let mut itls = Vec::with_capacity(gen_steps);
+                let t_all = std::time::Instant::now();
+                for _ in 0..gen_steps {
+                    let ts = std::time::Instant::now();
+                    cur = eng.forward_token_greedy_id_only(cur).expect("step");
+                    itls.push(ts.elapsed().as_secs_f64() * 1000.0);
+                }
+                let tot_s = t_all.elapsed().as_secs_f64();
+                itls.sort_by(|a, b| a.total_cmp(b));
+                (gen_steps as f64 / tot_s, pct(&itls, 0.50), pct(&itls, 0.95))
+            };
+            // Warmup
+            let _ = run_once(&mut eng, 16384);
+            for &b_cap in &[65536usize, 131072, 262144] {
+                let mut a_tps = Vec::new();
+                let mut b_tps = Vec::new();
+                let mut a_p95 = Vec::new();
+                let mut b_p95 = Vec::new();
+                let mut p95_wins = 0usize;
+                for pair in 0..n_pairs {
+                    let (ra, rb) = if pair % 2 == 0 {
+                        let a = run_once(&mut eng, 16384);
+                        let b = run_once(&mut eng, b_cap);
+                        (a, b)
+                    } else {
+                        let b = run_once(&mut eng, b_cap);
+                        let a = run_once(&mut eng, 16384);
+                        (a, b)
+                    };
+                    a_tps.push(ra.0);
+                    b_tps.push(rb.0);
+                    a_p95.push(ra.2);
+                    b_p95.push(rb.2);
+                    if rb.2 < ra.2 {
+                        p95_wins += 1;
+                    }
+                }
+                a_tps.sort_by(|x, y| x.total_cmp(y));
+                b_tps.sort_by(|x, y| x.total_cmp(y));
+                a_p95.sort_by(|x, y| x.total_cmp(y));
+                b_p95.sort_by(|x, y| x.total_cmp(y));
+                let ma_tps = pct(&a_tps, 0.50);
+                let mb_tps = pct(&b_tps, 0.50);
+                let ma_p95 = pct(&a_p95, 0.50);
+                let mb_p95 = pct(&b_p95, 0.50);
+                let d_tps = (mb_tps - ma_tps) / ma_tps * 100.0;
+                let d_p95 = (mb_p95 - ma_p95) / ma_p95 * 100.0;
+                eprintln!(
+                    "  [{label}] cap=16384 vs {b_cap}: tok/s {ma_tps:.2} -> {mb_tps:.2} ({d_tps:+.2}%) | p95_ITL {ma_p95:.2} -> {mb_p95:.2} ms ({d_p95:+.2}%, wins={p95_wins}/{n_pairs})"
+                );
+            }
+        }
     }
 
     /// Issue `#1398`: Real-weights Blackwell 0-ULP + 1,000-step + boundary + forced-overflow +

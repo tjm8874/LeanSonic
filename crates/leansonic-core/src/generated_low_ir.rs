@@ -8953,6 +8953,14 @@ pub const fn nc_cert_head_uses_dev_pos_1398_ir(use_dev_state: bool) -> bool {
     use_dev_state
 }
 
+/// SSOT #1402: returns single_row_cap in [16384, 262144] iff m == 1, else 16384 so d_suspect_rows[16*16384] never overflows or aliases (+0 B VRAM).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_cert_head_effective_max_suspects_1402_ir(m: u64, single_row_cap: u64) -> u64 {
+    (if (((m) == (1u64)) && (((16384u64) <= (single_row_cap)) && ((single_row_cap) <= (262144u64)))) { single_row_cap } else { 16384u64 })
+}
+
 /// Caps speculative draft width k by rem_new - 1 and (when thinking with budget) rem_budget - 1 (#1210).
 #[inline]
 #[rustfmt::skip]
