@@ -8393,12 +8393,12 @@ pub const fn nc_offload_wait_dma_before_moe_1387_ir(had_blocking_dma: bool, defe
     (had_blocking_dma && (!(defer_split)))
 }
 
-/// SSOT #1387: checks whether all 64 MoE experts fit resident in VRAM (cache_slots >= 64).
+/// SSOT #1387: checks whether all 512 MoE experts fit resident in VRAM (cache_slots >= 512).
 #[inline]
 #[rustfmt::skip]
 #[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
 pub const fn nc_offload_all_resident_1387_ir(cache_slots: u64) -> bool {
-    ((64u64) <= (cache_slots))
+    ((512u64) <= (cache_slots))
 }
 
 /// SSOT #1387: fail-closed prefill range guard (total > 0 && pos + total <= max_ctx).
@@ -8895,6 +8895,30 @@ pub const fn nc_prefix_copy_is_legacy_1387_ir(mode_code: u64) -> bool {
 #[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
 pub const fn nc_prefill_is_last_chunk_1387_ir(end_off: u64, total: u64) -> bool {
     ((end_off) == (total))
+}
+
+/// SSOT #1398: gates single-token CertHead on resident && cert_head_enabled && proj_mode == GreedyIdOnly && (use_dev_state || allow_non_graph).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_cert_head_single_token_eligible_1398_ir(resident: bool, cert_head_enabled: bool, proj_mode: u64, use_dev_state: bool, allow_non_graph: bool) -> bool {
+    (resident && (cert_head_enabled && (((proj_mode) == (1u64)) && (use_dev_state || allow_non_graph))))
+}
+
+/// SSOT #1398: full-vocab logits_f32 and argmax_vals are valid after a single step iff proj_mode == FullLogits && !used_cert_head.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_logits_valid_after_single_step_1398_ir(proj_mode: u64, used_cert_head: bool) -> bool {
+    (((proj_mode) == (2u64)) && (!(used_cert_head)))
+}
+
+/// SSOT #1398: passes non-null d_pos_dev pointer to CertHead only when use_dev_state == true (host advances pos otherwise).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_cert_head_uses_dev_pos_1398_ir(use_dev_state: bool) -> bool {
+    use_dev_state
 }
 
 /// Caps speculative draft width k by rem_new - 1 and (when thinking with budget) rem_budget - 1 (#1210).

@@ -1189,7 +1189,9 @@ extern "C" __global__ void __launch_bounds__(256, 2) nc_cert_head_exact_verify_g
         return;
     }
 
-    const int32_t cnt = suspect_count[m];
+    const int32_t cnt = (fault_mode == 7)
+        ? (static_cast<int32_t>(kNcChMaxSuspects) + 1)
+        : suspect_count[m];
     uint64_t warp_best = 0ULL;
 
     if (cnt > 0) {

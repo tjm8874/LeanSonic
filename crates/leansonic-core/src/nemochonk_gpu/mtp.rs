@@ -1175,6 +1175,7 @@ impl NemoChonkGpuEngine {
             if nc_mtp_skip_logits_1387_ir(compute_logits) {
                 return Ok(None);
             }
+            self.logits_valid = false;
             if nc_mtp_cert_head_eligible_1387_ir(
                 self.cert_head_active(),
                 self.mtp_adaptive_tau <= 0.0,

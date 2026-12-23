@@ -1851,3 +1851,13 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   (`knownBacklogMask .nemoChonk = 0`), Blackwell `mxf4nvf4` kernels (`kernels/include/nemochonk_cert_head_sm120.cuh`),
   and Rust integration (`crates/leansonic-core/src/nemochonk_gpu/cert_head.rs`) were authored
   completely from scratch; zero external code was copied.
+- **NemoChonk Non-Graph Long-Context Greedy `CertHead` Decoupling & Fail-Closed Logits Validity (`#1398`):**
+  Clean-room output-consumer projection-mode decoupling (`None` / `GreedyIdOnly` / `FullLogits`)
+  and stale-logits validity fencing, conceptually compared against permissive references
+  (`jesdga95/basalt#4079` MIT, `vllm-project/vllm#60566` / RFC `#76755` Apache-2.0,
+  `Niko1221/Strata#10776` / `#9151` MIT, `sgl-project/sglang#55250` Apache-2.0,
+  "To Index or Not to Index" `arXiv:1706.01449`, "FlashSampling" `arXiv:2603.15854`).
+  LeanSonic's Lean 4 SSOT proofs (`spec/LeanSonic/Proofs/NemoChonkLongCertHead1398.lean`),
+  `forward_token_greedy_id_only` routing, and fail-closed `logits_valid` guards
+  (`crates/leansonic-core/src/nemochonk_gpu/mod.rs`) were authored completely from scratch;
+  zero external code was copied.

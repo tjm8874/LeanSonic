@@ -11,6 +11,7 @@
 -/
 
 import LeanSonic.Core.LowRustIR
+import LeanSonic.Proofs.NemoChonk
 
 namespace LeanSonic.Proofs.NemoChonkClusterSsot1387
 
@@ -69,7 +70,7 @@ def ncNumBlocks1387 : Nat := 40
 def ncGdpLayers1387 : Nat := 32
 def ncDsaLayers1387 : Nat := 8
 def ncMoeLayers1387 : Nat := 28
-def ncNumExperts1387 : Nat := 64
+def ncNumExperts1387 : Nat := LeanSonic.Proofs.NemoChonk.ncNumExperts
 def ncDsaTopK1387 : Nat := 2048
 def ncDenseHidden1387 : Nat := 12288
 def ncLayerMaxTiles1387 : Nat := 1024
@@ -485,7 +486,7 @@ def irNcOffloadAllResident1387Expr : BoolExpr :=
 
 def irNcOffloadAllResident1387Fn : FnDecl :=
   { name := "nc_offload_all_resident_1387_ir"
-    doc := "SSOT #1387: checks whether all 64 MoE experts fit resident in VRAM (cache_slots >= 64)."
+    doc := "SSOT #1387: checks whether all 512 MoE experts fit resident in VRAM (cache_slots >= 512)."
     params := [("cache_slots", .u64)]
     body := .retBool irNcOffloadAllResident1387Expr }
 
