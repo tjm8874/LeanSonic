@@ -4080,6 +4080,161 @@ extern "C" __global__ void nc_dsa_indexer_scores_hist_batch_int8(
     }
 }
 
+// Issue #1416: Single-Row (`B=1`) Long-Context INT8 DSA Pass 1 Transposed 16-Key x 4-Head MMA!
+// Assigns 16 INT8 keys to A (`[16 x 16]`) and 4 Q heads + 4 zeros to B (`[16 x 8]`), halving
+// `mma.sync.m16n8k16` count (`256 -> 128` per 256 keys), eliminating BOTH `s_dots` AND `s_k` SMEM
+// (`2,192 B` total SMEM -> 100% occupancy!) via 128-bit coalesced `LDG.E.128` direct-to-register
+// unpack + `__shfl_sync`, and warp-aggregating histogram atomics via `__match_any_sync` (`+0 B` VRAM).
+// Grid: `(ceil(seq_len / 256), 1, 1)`, Block: `128` (`4` warps, `4` iters x `16` keys/warp = `256` keys/CTA).
+extern "C" __global__ void nc_dsa_indexer_scores_hist_single_16x4_int8(
+    const float* __restrict__ q_idx,       // [4, 128] F32
+    const float* __restrict__ w_idx,       // [4] F32
+    const int8_t* __restrict__ idx_k_i8,   // [max_ctx, 128] I8
+    const float* __restrict__ idx_k_scale, // [max_ctx] F32
+    float* __restrict__ scores,            // [score_stride] F32
+    uint32_t* __restrict__ hist,           // [2048] U32 (zeroed before launch)
+    int seq_len
+) {
+    const int t_cta_base = blockIdx.x * 256;
+    if (t_cta_base >= seq_len) return;
+
+    const int tid = threadIdx.x; // 0..127
+    const int warp = tid >> 5;   // 0..3
+    const int lane = tid & 31;   // 0..31
+    const int g = lane >> 2;     // 0..7
+    const int u = lane & 3;      // 0..3
+
+    // ONLY 2,176 B + 16 B = 2,192 B SMEM (ZERO s_k, ZERO s_dots, 100% SM occupancy!)
+    __shared__ uint16_t s_q[8][136];
+    __shared__ float s_w[4];
+
+    for (int idx = tid; idx < 8 * 128; idx += 128) {
+        const int row = idx >> 7; // 0..7
+        const int d = idx & 127;
+        s_q[row][d] = (row < 4) ? nc_f32_to_f16_rn(q_idx[row * 128 + d]) : 0u;
+    }
+    if (tid < 4) {
+        s_w[tid] = w_idx[tid] * kNcIdxWScale;
+    }
+    __syncthreads();
+
+    // Preload all 8 K-slices of Q (`B` operand) once per CTA into registers.
+    unsigned qb0[8], qb1[8];
+    #pragma unroll
+    for (int k_step = 0; k_step < 8; ++k_step) {
+        const int ks = k_step * 16;
+        const void* pb = &s_q[lane & 7][ks + (((lane >> 3) & 1) * 8)];
+        asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+            : "=r"(qb0[k_step]), "=r"(qb1[k_step])
+            : "r"(static_cast<uint32_t>(__cvta_generic_to_shared(pb))));
+    }
+    const float w0 = s_w[0];
+    const float w1 = s_w[1];
+    const float w2 = s_w[2];
+    const float w3 = s_w[3];
+
+    const uint32_t perm_sel = (u & 1) ? 0x7632u : 0x5410u;
+
+    for (int r = 0; r < 4; ++r) {
+        const int t_warp = t_cta_base + r * 64 + warp * 16;
+        if (t_warp >= seq_len) break; // warp-uniform early exit!
+        const int live_k = min(16, seq_len - t_warp);
+
+        // 4 coalesced 128-bit (`uint4`) global loads per lane = ALL 16 keys x 128 B at 100% L2 sector efficiency!
+        const bool v0 = (g < live_k);
+        const bool v8 = (g + 8 < live_k);
+        const uint4* p0 = reinterpret_cast<const uint4*>(
+            idx_k_i8 + static_cast<size_t>(t_warp + g) * 128);
+        const uint4* p8 = reinterpret_cast<const uint4*>(
+            idx_k_i8 + static_cast<size_t>(t_warp + g + 8) * 128);
+        const uint4 k0_lo = v0 ? p0[u]     : make_uint4(0u, 0u, 0u, 0u);
+        const uint4 k0_hi = v0 ? p0[4 + u] : make_uint4(0u, 0u, 0u, 0u);
+        const uint4 k8_lo = v8 ? p8[u]     : make_uint4(0u, 0u, 0u, 0u);
+        const uint4 k8_hi = v8 ? p8[4 + u] : make_uint4(0u, 0u, 0u, 0u);
+
+        // 8 `mma.m16n8k16` across K = 0, 16, ..., 112 directly from registers (ZERO s_k SMEM, ZERO sync!)
+        float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int src = (g << 2) | s;
+            const uint32_t x0 = __shfl_sync(0xffffffffu, k0_lo.x, src);
+            const uint32_t y0 = __shfl_sync(0xffffffffu, k0_lo.y, src);
+            const uint32_t z0 = __shfl_sync(0xffffffffu, k0_lo.z, src);
+            const uint32_t w0_k = __shfl_sync(0xffffffffu, k0_lo.w, src);
+            const uint32_t pk0 = __byte_perm((u < 2) ? x0 : y0, (u < 2) ? z0 : w0_k, perm_sel);
+            unsigned a0, a1, a2, a3;
+            nc_i8x4_to_f16x4(pk0, a0, a2);
+
+            const uint32_t x8 = __shfl_sync(0xffffffffu, k8_lo.x, src);
+            const uint32_t y8 = __shfl_sync(0xffffffffu, k8_lo.y, src);
+            const uint32_t z8 = __shfl_sync(0xffffffffu, k8_lo.z, src);
+            const uint32_t w8_k = __shfl_sync(0xffffffffu, k8_lo.w, src);
+            const uint32_t pk8 = __byte_perm((u < 2) ? x8 : y8, (u < 2) ? z8 : w8_k, perm_sel);
+            nc_i8x4_to_f16x4(pk8, a1, a3);
+
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(qb0[s]), "r"(qb1[s]));
+        }
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int src = (g << 2) | s;
+            const uint32_t x0 = __shfl_sync(0xffffffffu, k0_hi.x, src);
+            const uint32_t y0 = __shfl_sync(0xffffffffu, k0_hi.y, src);
+            const uint32_t z0 = __shfl_sync(0xffffffffu, k0_hi.z, src);
+            const uint32_t w0_k = __shfl_sync(0xffffffffu, k0_hi.w, src);
+            const uint32_t pk0 = __byte_perm((u < 2) ? x0 : y0, (u < 2) ? z0 : w0_k, perm_sel);
+            unsigned a0, a1, a2, a3;
+            nc_i8x4_to_f16x4(pk0, a0, a2);
+
+            const uint32_t x8 = __shfl_sync(0xffffffffu, k8_hi.x, src);
+            const uint32_t y8 = __shfl_sync(0xffffffffu, k8_hi.y, src);
+            const uint32_t z8 = __shfl_sync(0xffffffffu, k8_hi.z, src);
+            const uint32_t w8_k = __shfl_sync(0xffffffffu, k8_hi.w, src);
+            const uint32_t pk8 = __byte_perm((u < 2) ? x8 : y8, (u < 2) ? z8 : w8_k, perm_sel);
+            nc_i8x4_to_f16x4(pk8, a1, a3);
+
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(qb0[4 + s]), "r"(qb1[4 + s]));
+        }
+
+        // Uniform warp shuffle exchanging heads {0,1} <-> {2,3} between u=0 and u=1
+        const float d0_h2 = __shfl_xor_sync(0xffffffffu, c0, 1);
+        const float d0_h3 = __shfl_xor_sync(0xffffffffu, c1, 1);
+        const float d8_h0 = __shfl_xor_sync(0xffffffffu, c2, 1);
+        const float d8_h1 = __shfl_xor_sync(0xffffffffu, c3, 1);
+
+        const int key_off = g + (u << 3);
+        const bool active_key = (u < 2) && (key_off < live_k);
+        uint32_t bin = 0u;
+        if (active_key) {
+            const int t = t_warp + key_off;
+            const float h0 = (u == 0) ? c0 : d8_h0;
+            const float h1 = (u == 0) ? c1 : d8_h1;
+            const float h2 = (u == 0) ? d0_h2 : c2;
+            const float h3 = (u == 0) ? d0_h3 : c3;
+            float tot = 0.0f;
+            if (h0 > 0.0f) tot = fmaf(w0, h0, tot);
+            if (h1 > 0.0f) tot = fmaf(w1, h1, tot);
+            if (h2 > 0.0f) tot = fmaf(w2, h2, tot);
+            if (h3 > 0.0f) tot = fmaf(w3, h3, tot);
+            tot *= idx_k_scale[t];
+            scores[t] = tot;
+            bin = nc_float_to_sortable_u32(tot) >> 21;
+        }
+        // Warp-aggregated exact histogram update (eliminates intra-warp L2 atomic contention!)
+        const uint32_t active_mask = __ballot_sync(0xffffffffu, active_key);
+        if (active_key) {
+            const uint32_t peer_mask = __match_any_sync(active_mask, bin);
+            const int leader = __ffs(peer_mask) - 1;
+            if (lane == leader) {
+                atomicAdd(&hist[bin], static_cast<uint32_t>(__popc(peer_mask)));
+            }
+        }
+    }
+}
+
 // Batched Lightning Indexer Pass 2: selects top-2048 indices per query `b` using 2048-bin histogram
 // on GPU (`grid = B`, `block = 256`, `float4` vectorized scan + warp-parallel prefix, ZERO host sync!).
 extern "C" __global__ void nc_dsa_topk2048_select_batch(

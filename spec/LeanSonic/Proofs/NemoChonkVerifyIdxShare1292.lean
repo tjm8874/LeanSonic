@@ -1226,6 +1226,104 @@ theorem nc_dsa_par_topk_chunk_counts_disjoint_1404 (b1 b2 c1 c2 : Nat)
   dsimp only [ncDsaParTopkMaxB1404, ncDsaParTopkMaxChunks1404] at hb2 hc1 hc2 ⊢
   omega
 
+-- ============================================================================
+-- 9. Issue #1416: Single-Row INT8 DSA Pass 1 Transposed 16-Key x 4-Head MMA
+-- ============================================================================
+
+def ncDsaPass1Single16x4KeysPerCta1416 : Nat := 256
+def ncDsaPass1Single16x4Threads1416 : Nat := 128
+def ncDsaPass1Single16x4Warps1416 : Nat := 4
+def ncDsaPass1Single16x4Iters1416 : Nat := 4
+def ncDsaPass1Single16x4MinSeq1416 : Nat := 32768
+def ncDsaPass1Single16x4SmemBytes1416 : Nat := 2192 -- s_q[8][136]*2 + s_w[4]*4 (ZERO s_k / s_dots!)
+
+def irNcDsaPass1Single16x4Eligible1416Expr : BoolExpr :=
+  .and (.var "enable")
+    (.and (.var "is_single_decode")
+      (.and (.var "kv_int8")
+        (.and (.le (.lit ncDsaPass1Single16x4MinSeq1416) (.var "seq_len"))
+          (.le (.var "seq_len") (.var "score_stride")))))
+
+def irNcDsaPass1Single16x4Eligible1416Fn : FnDecl :=
+  { name := "nc_dsa_pass1_single_16x4_eligible_1416_ir"
+    doc := "SSOT #1416: enables 16-key x 4-head single-row INT8 DSA Pass 1 iff enable && is_single_decode && kv_int8 && 32768 <= seq_len <= score_stride."
+    params :=
+      [ ("enable", .bool)
+      , ("is_single_decode", .bool)
+      , ("kv_int8", .bool)
+      , ("seq_len", .u64)
+      , ("score_stride", .u64) ]
+    body := .retBool irNcDsaPass1Single16x4Eligible1416Expr }
+
+def irNcDsaPass1Single16x4GridX1416Expr : U64Expr :=
+  .div (.satAdd (.var "seq_len") (.lit 255)) (.lit ncDsaPass1Single16x4KeysPerCta1416)
+
+def irNcDsaPass1Single16x4GridX1416Fn : FnDecl :=
+  { name := "nc_dsa_pass1_single_16x4_grid_x_1416_ir"
+    doc := "SSOT #1416: CTA grid X count ceil(seq_len / 256) for 16-key x 4-head Pass 1 kernel."
+    params := [("seq_len", .u64)]
+    body := .retU64 irNcDsaPass1Single16x4GridX1416Expr }
+
+theorem nc_dsa_pass1_single_16x4_tile_cover_and_disjoint_1416
+    (seqLen t cta1 cta2 iter1 iter2 warp1 warp2 row1 row2 : Nat)
+    (ht : t < seqLen)
+    (hi1 : iter1 < ncDsaPass1Single16x4Iters1416) (hi2 : iter2 < ncDsaPass1Single16x4Iters1416)
+    (hw1 : warp1 < ncDsaPass1Single16x4Warps1416) (hw2 : warp2 < ncDsaPass1Single16x4Warps1416)
+    (hr1 : row1 < 16) (hr2 : row2 < 16) :
+    let gridX := (seqLen + 255) / ncDsaPass1Single16x4KeysPerCta1416
+    let cta := t / ncDsaPass1Single16x4KeysPerCta1416
+    let rem := t % ncDsaPass1Single16x4KeysPerCta1416
+    let iter := rem / 64
+    let warp := (rem % 64) / 16
+    let row := rem % 16
+    cta < gridX ∧
+    iter < ncDsaPass1Single16x4Iters1416 ∧
+    warp < ncDsaPass1Single16x4Warps1416 ∧
+    row < 16 ∧
+    256 * cta + 64 * iter + 16 * warp + row = t ∧
+    (256 * cta1 + 64 * iter1 + 16 * warp1 + row1 =
+      256 * cta2 + 64 * iter2 + 16 * warp2 + row2 →
+      cta1 = cta2 ∧ iter1 = iter2 ∧ warp1 = warp2 ∧ row1 = row2) ∧
+    (8 * 136 * 2 + 4 * 4 = ncDsaPass1Single16x4SmemBytes1416) ∧
+    (ncDsaPass1Single16x4SmemBytes1416 < 4096) ∧
+    (16 * 8 = 128 ∧ 8 * 4 * 8 = 256) := by
+  dsimp only [ncDsaPass1Single16x4KeysPerCta1416, ncDsaPass1Single16x4Iters1416,
+    ncDsaPass1Single16x4Warps1416, ncDsaPass1Single16x4SmemBytes1416] at hi1 hi2 hw1 hw2 ⊢
+  refine ⟨by omega, by omega, by omega, by omega, by omega, ?_, by decide, by decide, by decide⟩
+  intro heq
+  omega
+
+theorem nc_dsa_pass1_single_16x4_frag_bijection_1416
+    (g1 g2 u1 u2 c1 c2 : Nat)
+    (hg1 : g1 < 8) (hg2 : g2 < 8)
+    (hu1 : u1 < 2) (_hu2 : u2 < 2)
+    (hc1 : c1 < 2) (hc2 : c2 < 2) :
+    let key1 := g1 + 8 * u1
+    let key2 := g2 + 8 * u2
+    let head1 := 2 * u1 + c1
+    let head2 := 2 * u2 + c2
+    key1 < 16 ∧
+    head1 < 4 ∧
+    (key1 = key2 → g1 = g2 ∧ u1 = u2) ∧
+    (head1 = head2 → u1 = u2 ∧ c1 = c2) := by
+  dsimp only
+  refine ⟨by omega, by omega, ?_, ?_⟩
+  · intro heq; omega
+  · intro heq; omega
+
+theorem ir_nc_dsa_pass1_single_16x4_eligible_sound_1416 (env : Env)
+    (hOk : evalBool env irNcDsaPass1Single16x4Eligible1416Expr = true) :
+    env.boolVal "enable" = true ∧
+    env.boolVal "is_single_decode" = true ∧
+    env.boolVal "kv_int8" = true ∧
+    ncDsaPass1Single16x4MinSeq1416 ≤ env.u64Val "seq_len" ∧
+    env.u64Val "seq_len" ≤ env.u64Val "score_stride" := by
+  have hMin : Nat.min LeanSonic.Core.HardwareAxioms.u64MaxNat 32768 = 32768 := by decide
+  simp [irNcDsaPass1Single16x4Eligible1416Expr, evalBool, evalU64,
+    ncDsaPass1Single16x4MinSeq1416, hMin] at hOk ⊢
+  rcases hOk with ⟨h1, h2, h3, h4, h5⟩
+  exact ⟨h1, h2, h3, h4, of_decide_eq_true h5⟩
+
 def nemoChonkVerifyIdxShare1292Fns : List FnDecl :=
   [ irNcDsaVerifyIdxShareEligible1292Fn
   , irNcDsaVerifyIdxShareGridX1292Fn
@@ -1246,6 +1344,8 @@ def nemoChonkVerifyIdxShare1292Fns : List FnDecl :=
   , irNcServeMaxNewClamped1353Fn
   , irNcDsaVerifyPass2BatchEligible1364Fn
   , irNcDsaParTopkEligible1404Fn
-  , irNcDsaParTopkNChunks1404Fn ]
+  , irNcDsaParTopkNChunks1404Fn
+  , irNcDsaPass1Single16x4Eligible1416Fn
+  , irNcDsaPass1Single16x4GridX1416Fn ]
 
 end LeanSonic.Proofs.NemoChonkVerifyIdxShare1292

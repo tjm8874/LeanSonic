@@ -8185,6 +8185,22 @@ pub const fn nc_dsa_par_topk_n_chunks_1404_ir(max_seq_len: u64) -> u64 {
     (match ((max_seq_len).saturating_add(4095u64)).checked_div(4096u64) { Some(v) => v, None => 0u64 })
 }
 
+/// SSOT #1416: enables 16-key x 4-head single-row INT8 DSA Pass 1 iff enable && is_single_decode && kv_int8 && 32768 <= seq_len <= score_stride.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_dsa_pass1_single_16x4_eligible_1416_ir(enable: bool, is_single_decode: bool, kv_int8: bool, seq_len: u64, score_stride: u64) -> bool {
+    (enable && (is_single_decode && (kv_int8 && (((32768u64) <= (seq_len)) && ((seq_len) <= (score_stride))))))
+}
+
+/// SSOT #1416: CTA grid X count ceil(seq_len / 256) for 16-key x 4-head Pass 1 kernel.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_dsa_pass1_single_16x4_grid_x_1416_ir(seq_len: u64) -> u64 {
+    (match ((seq_len).saturating_add(255u64)).checked_div(256u64) { Some(v) => v, None => 0u64 })
+}
+
 /// SSOT #1303: true when GPU total VRAM is in (0, 20 GiB], activating the 16 GB NemoChonk recipe.
 #[inline]
 #[rustfmt::skip]
