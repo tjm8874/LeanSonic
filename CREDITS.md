@@ -1875,3 +1875,5 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   `inkling_channel_next_answer_complete_with_tools_1405_ir`) and serving guards in
   `crates/leansonic-core/src/muse_glimmer_gpu/mod.rs`, `crates/leansonic-cli/src/serve_muse_glimmer.rs`,
   `crates/leansonic-cli/src/main.rs`, and `crates/leansonic-cli/src/serve_batch.rs`; zero external code was copied.
+- **Mistral-5 / NemoChonk Chunk-Parallel `0-ULP` Exact Top-2048 DSA Pass 2 (`Niko1221/Strata#11136` MIT; LeanSonic `#1404`):**
+  Clean-room conceptual inspiration from `Niko1221/Strata#11136` (`MIT License`, chunk-parallel long-context Top-K selection). LeanSonic's DSMEM-free, CUDA-Graph-safe 3-stage `4,096`-key chunk-parallel kernels (`nc_dsa_topk2048_find_thresh_batch`, `nc_dsa_topk2048_par_count_batch`, `nc_dsa_topk2048_par_scatter_batch` with `u16x2` packed chunk counts in `8,256 B` `< 16 KiB` scratch and `O(1)` empty/tie-saturated chunk early exit) and Lean 4 SSOT proofs (`spec/LeanSonic/Proofs/NemoChonkVerifyIdxShare1292.lean`) were authored completely from scratch; zero external code was copied.

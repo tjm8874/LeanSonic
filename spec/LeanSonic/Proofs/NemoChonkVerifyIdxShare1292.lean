@@ -1153,6 +1153,79 @@ theorem nc_pass2_batch_offset_equiv_and_launches_1364
   refine ⟨rfl, rfl, ?_, by omega, by omega, by omega, by omega, by decide, by decide⟩
   rw [Nat.mul_assoc]
 
+-- ============================================================================
+-- 8. Issue #1404: Chunk-Parallel 0-ULP Deterministic Exact Top-2048 (Strata#11136)
+-- ============================================================================
+
+def ncDsaParTopkChunkKeys1404 : Nat := 4096
+def ncDsaParTopkMinSeq1404 : Nat := 16384
+def ncDsaParTopkMaxB1404 : Nat := 8
+def ncDsaParTopkMaxChunks1404 : Nat := 256
+def ncDsaParTopkMaxSeq1404 : Nat := 1048576   -- 256 * 4096 (1M tokens)
+def ncDsaParTopkThreshBytes1404 : Nat := 64   -- 8 * (2 * 4 B)
+def ncDsaParTopkScratchBytes1404 : Nat := 8256 -- 64 + 8 * 256 * 4 B (< 16 KiB)
+
+def irNcDsaParTopkEligible1404Expr : BoolExpr :=
+  .and (.var "enable")
+    (.and (.le (.lit 1) (.var "b"))
+      (.and (.le (.var "b") (.lit ncDsaParTopkMaxB1404))
+        (.and (.lt (.lit ncDsaParTopkMinSeq1404) (.var "max_seq_len"))
+          (.and (.le (.var "max_seq_len") (.lit ncDsaParTopkMaxSeq1404))
+            (.le (.var "max_seq_len") (.var "score_stride"))))))
+
+def irNcDsaParTopkEligible1404Fn : FnDecl :=
+  { name := "nc_dsa_par_topk_eligible_1404_ir"
+    doc := "SSOT #1404: enables multi-CTA chunk-parallel 0-ULP Top-2048 iff enable && 1 <= b <= 8 && 16384 < max_seq_len <= 1048576 && max_seq_len <= score_stride."
+    params :=
+      [ ("enable", .bool)
+      , ("max_seq_len", .u64)
+      , ("b", .u64)
+      , ("score_stride", .u64) ]
+    body := .retBool irNcDsaParTopkEligible1404Expr }
+
+def irNcDsaParTopkNChunks1404Expr : U64Expr :=
+  .div (.satAdd (.var "max_seq_len") (.lit 4095)) (.lit ncDsaParTopkChunkKeys1404)
+
+def irNcDsaParTopkNChunks1404Fn : FnDecl :=
+  { name := "nc_dsa_par_topk_n_chunks_1404_ir"
+    doc := "SSOT #1404: computes chunk count ceil(max_seq_len / 4096) for chunk-parallel Top-2048."
+    params := [("max_seq_len", .u64)]
+    body := .retU64 irNcDsaParTopkNChunks1404Expr }
+
+theorem nc_dsa_par_topk_pack_u16_lossless_1404 (sc tc : Nat)
+    (hsc : sc ≤ ncDsaParTopkChunkKeys1404) (_htc : tc ≤ ncDsaParTopkChunkKeys1404) :
+    let packed := sc + tc * 65536
+    packed % 65536 = sc ∧ packed / 65536 = tc := by
+  dsimp only [ncDsaParTopkChunkKeys1404] at hsc ⊢
+  omega
+
+theorem nc_dsa_par_topk_scratch_under_16kib_1404 :
+    ncDsaParTopkMaxB1404 * 8 = ncDsaParTopkThreshBytes1404 ∧
+    ncDsaParTopkThreshBytes1404 + ncDsaParTopkMaxB1404 * ncDsaParTopkMaxChunks1404 * 4 =
+      ncDsaParTopkScratchBytes1404 ∧
+    ncDsaParTopkScratchBytes1404 < 16384 ∧
+    ncDsaParTopkMaxChunks1404 * ncDsaParTopkChunkKeys1404 = ncDsaParTopkMaxSeq1404 := by
+  decide
+
+theorem nc_dsa_par_topk_chunks_cover_seq_1404 (seqLen t : Nat)
+    (hMax : seqLen ≤ ncDsaParTopkMaxSeq1404) (ht : t < seqLen) :
+    let nChunks := (seqLen + 4095) / ncDsaParTopkChunkKeys1404
+    let c := t / ncDsaParTopkChunkKeys1404
+    let loc := t % ncDsaParTopkChunkKeys1404
+    nChunks ≤ ncDsaParTopkMaxChunks1404 ∧
+    c < nChunks ∧
+    c * ncDsaParTopkChunkKeys1404 + loc = t := by
+  dsimp only [ncDsaParTopkMaxSeq1404, ncDsaParTopkChunkKeys1404, ncDsaParTopkMaxChunks1404] at hMax ⊢
+  omega
+
+theorem nc_dsa_par_topk_chunk_counts_disjoint_1404 (b1 b2 c1 c2 : Nat)
+    (h12 : b1 < b2) (hb2 : b2 < ncDsaParTopkMaxB1404)
+    (hc1 : c1 < ncDsaParTopkMaxChunks1404) (hc2 : c2 < ncDsaParTopkMaxChunks1404) :
+    b1 * ncDsaParTopkMaxChunks1404 + c1 < b2 * ncDsaParTopkMaxChunks1404 + c2 ∧
+    b2 * ncDsaParTopkMaxChunks1404 + c2 < ncDsaParTopkMaxB1404 * ncDsaParTopkMaxChunks1404 := by
+  dsimp only [ncDsaParTopkMaxB1404, ncDsaParTopkMaxChunks1404] at hb2 hc1 hc2 ⊢
+  omega
+
 def nemoChonkVerifyIdxShare1292Fns : List FnDecl :=
   [ irNcDsaVerifyIdxShareEligible1292Fn
   , irNcDsaVerifyIdxShareGridX1292Fn
@@ -1171,6 +1244,8 @@ def nemoChonkVerifyIdxShare1292Fns : List FnDecl :=
   , irQ38C1PrefixReuseMode1353Fn
   , irNcPrefixReuseMode1353Fn
   , irNcServeMaxNewClamped1353Fn
-  , irNcDsaVerifyPass2BatchEligible1364Fn ]
+  , irNcDsaVerifyPass2BatchEligible1364Fn
+  , irNcDsaParTopkEligible1404Fn
+  , irNcDsaParTopkNChunks1404Fn ]
 
 end LeanSonic.Proofs.NemoChonkVerifyIdxShare1292
