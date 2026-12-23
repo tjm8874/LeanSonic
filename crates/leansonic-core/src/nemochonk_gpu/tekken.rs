@@ -10,16 +10,20 @@ use std::io;
 use std::path::Path;
 
 use crate::generated_low_ir::{
-    nc_inline_system_role_1367_ir, nc_tekken_is_stop_tok_1285_ir,
-    serving_tools_inject_active_1352_ir,
+    nc_cursor_has_more_1387_ir, nc_inline_system_role_1367_ir, nc_prefill_is_last_chunk_1387_ir,
+    nc_tekken_base64_emit_byte_1387_ir, nc_tekken_bpe_can_merge_1387_ir,
+    nc_tekken_is_stop_tok_1285_ir, nc_tekken_json_ctrl_escape_1387_ir,
+    nc_tekken_text_nonempty_1387_ir, nc_tekken_turn_emit_sep_1387_ir,
+    nc_tekken_use_long_merge_1387_ir, nc_tekken_vocab_valid_1387_ir,
+    nc_tekken_ws_split_prev_1387_ir, serving_tools_inject_active_1352_ir,
 };
 use crate::generated_spec::{
     NC_TEKKEN_CLASS_LOWER_SSOT, NC_TEKKEN_CLASS_MARK_SSOT, NC_TEKKEN_CLASS_NUMBER_SSOT,
     NC_TEKKEN_CLASS_SPACE_SSOT, NC_TEKKEN_CLASS_UNCASED_SSOT, NC_TEKKEN_CLASS_UPPER_SSOT,
-    NC_TEKKEN_TOK_ARGS_1367_SSOT, NC_TEKKEN_TOK_AVAILABLE_TOOLS_1367_SSOT,
-    NC_TEKKEN_TOK_AVAILABLE_TOOLS_END_1367_SSOT, NC_TEKKEN_TOK_BOS_SSOT,
-    NC_TEKKEN_TOK_CALL_ID_1367_SSOT, NC_TEKKEN_TOK_EOS_SSOT, NC_TEKKEN_TOK_INST_END_SSOT,
-    NC_TEKKEN_TOK_INST_SSOT, NC_TEKKEN_TOK_MODEL_SETTINGS_END_SSOT,
+    NC_TEKKEN_DIGIT_GROUP_1387_SSOT, NC_TEKKEN_TOK_ARGS_1367_SSOT,
+    NC_TEKKEN_TOK_AVAILABLE_TOOLS_1367_SSOT, NC_TEKKEN_TOK_AVAILABLE_TOOLS_END_1367_SSOT,
+    NC_TEKKEN_TOK_BOS_SSOT, NC_TEKKEN_TOK_CALL_ID_1367_SSOT, NC_TEKKEN_TOK_EOS_SSOT,
+    NC_TEKKEN_TOK_INST_END_SSOT, NC_TEKKEN_TOK_INST_SSOT, NC_TEKKEN_TOK_MODEL_SETTINGS_END_SSOT,
     NC_TEKKEN_TOK_MODEL_SETTINGS_SSOT, NC_TEKKEN_TOK_SYS_END_SSOT, NC_TEKKEN_TOK_SYS_SSOT,
     NC_TEKKEN_TOK_THINK_END_SSOT, NC_TEKKEN_TOK_THINK_SSOT, NC_TEKKEN_TOK_TOOL_CALLS_1367_SSOT,
     NC_TEKKEN_TOK_TOOL_RESULTS_1367_SSOT, NC_TEKKEN_TOK_TOOL_RESULTS_END_1367_SSOT,
@@ -85,11 +89,15 @@ impl TekkenTokenizer {
             if let Some(arr_start) = raw[sp_start..].find('[') {
                 let mut pos = sp_start + arr_start + 1;
                 let bytes = raw.as_bytes();
-                while pos < bytes.len() {
-                    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                while nc_cursor_has_more_1387_ir(pos as u64, bytes.len() as u64) {
+                    while nc_cursor_has_more_1387_ir(pos as u64, bytes.len() as u64)
+                        && bytes[pos].is_ascii_whitespace()
+                    {
                         pos += 1;
                     }
-                    if pos >= bytes.len() || bytes[pos] == b']' {
+                    if !nc_cursor_has_more_1387_ir(pos as u64, bytes.len() as u64)
+                        || bytes[pos] == b']'
+                    {
                         break;
                     }
                     if bytes[pos] == b'{' {
@@ -100,7 +108,7 @@ impl TekkenTokenizer {
                                 extract_json_string_field(obj, "\"token_str\""),
                             ) {
                                 let idx = rank as usize;
-                                if idx < decoder.len() {
+                                if nc_cursor_has_more_1387_ir(idx as u64, decoder.len() as u64) {
                                     let s = token_bytes.len();
                                     token_bytes.extend_from_slice(tstr.as_bytes());
                                     decoder[idx] = s..token_bytes.len();
@@ -130,11 +138,13 @@ impl TekkenTokenizer {
         })?;
         let mut pos = vocab_key + arr_off + 1;
         let bytes = raw.as_bytes();
-        while pos < bytes.len() {
-            while pos < bytes.len() && (bytes[pos].is_ascii_whitespace() || bytes[pos] == b',') {
+        while nc_cursor_has_more_1387_ir(pos as u64, bytes.len() as u64) {
+            while nc_cursor_has_more_1387_ir(pos as u64, bytes.len() as u64)
+                && (bytes[pos].is_ascii_whitespace() || bytes[pos] == b',')
+            {
                 pos += 1;
             }
-            if pos >= bytes.len() || bytes[pos] == b']' {
+            if !nc_cursor_has_more_1387_ir(pos as u64, bytes.len() as u64) || bytes[pos] == b']' {
                 break;
             }
             if bytes[pos] == b'{' {
@@ -148,7 +158,7 @@ impl TekkenTokenizer {
                 ) {
                     if let Some(decoded) = decode_base64(&b64) {
                         let tok_id = (num_special + rank) as usize;
-                        if tok_id < decoder.len() {
+                        if nc_cursor_has_more_1387_ir(tok_id as u64, decoder.len() as u64) {
                             let s = token_bytes.len();
                             token_bytes.extend_from_slice(&decoded);
                             decoder[tok_id] = s..token_bytes.len();
@@ -162,7 +172,7 @@ impl TekkenTokenizer {
             }
         }
 
-        if encoder.len() < 256 {
+        if !nc_tekken_vocab_valid_1387_ir(encoder.len() as u64) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -238,7 +248,7 @@ impl TekkenTokenizer {
     }
 
     pub fn encode_ordinary(&self, text: &str) -> Vec<u32> {
-        if text.is_empty() {
+        if !nc_tekken_text_nonempty_1387_ir(text.len() as u64) {
             return Vec::new();
         }
         let mut out = Vec::new();
@@ -304,12 +314,12 @@ impl TekkenTokenizer {
         let lead_sys_count = turns.iter().take_while(|t| is_sys_role(t.role)).count();
         let mut system_buf = String::new();
         for t in &turns[..lead_sys_count] {
-            if !system_buf.is_empty() && !t.content.is_empty() {
+            if nc_tekken_turn_emit_sep_1387_ir(system_buf.len() as u64, t.content.len() as u64) {
                 system_buf.push_str("\n\n");
             }
             system_buf.push_str(t.content);
         }
-        if !system_buf.is_empty() {
+        if nc_tekken_text_nonempty_1387_ir(system_buf.len() as u64) {
             out.push(TOK_SYS);
             out.extend(self.encode_ordinary(&system_buf));
             out.push(TOK_SYS_END);
@@ -337,12 +347,12 @@ impl TekkenTokenizer {
                 out.extend(self.encode_ordinary(t.content));
                 out.push(TOK_INST_END);
             } else if t.role.eq_ignore_ascii_case("assistant") {
-                if !t.reasoning_content.is_empty() {
+                if nc_tekken_text_nonempty_1387_ir(t.reasoning_content.len() as u64) {
                     out.push(TOK_THINK);
                     out.extend(self.encode_ordinary(t.reasoning_content));
                     out.push(TOK_THINK_END);
                 }
-                if !t.content.is_empty() {
+                if nc_tekken_text_nonempty_1387_ir(t.content.len() as u64) {
                     out.extend(self.encode_ordinary(t.content));
                 }
                 for tc in t.tool_calls {
@@ -350,7 +360,13 @@ impl TekkenTokenizer {
                     out.extend(self.encode_ordinary(tc.name.trim()));
                     out.push(self.tok_args());
                     let args = tc.arguments.trim();
-                    out.extend(self.encode_ordinary(if args.is_empty() { "{}" } else { args }));
+                    out.extend(self.encode_ordinary(
+                        if !nc_tekken_text_nonempty_1387_ir(args.len() as u64) {
+                            "{}"
+                        } else {
+                            args
+                        },
+                    ));
                 }
                 out.push(TOK_EOS);
             } else if t.role.eq_ignore_ascii_case("tool") {
@@ -371,24 +387,24 @@ impl TekkenTokenizer {
             out.push(rank + self.num_special);
             return;
         }
-        if piece.len() >= 128 {
+        if nc_tekken_use_long_merge_1387_ir(piece.len() as u64) {
             self.merge_long_piece(piece, out);
             return;
         }
         let mut parts: Vec<(usize, usize)> = (0..piece.len()).map(|i| (i, i + 1)).collect();
-        while parts.len() > 1 {
+        while nc_tekken_bpe_can_merge_1387_ir(parts.len() as u64) {
             let mut best_rank = u32::MAX;
             let mut best_idx = usize::MAX;
             for idx in 0..(parts.len() - 1) {
                 let merged = &piece[parts[idx].0..parts[idx + 1].1];
                 if let Some(&rank) = self.encoder.get(merged) {
-                    if rank < best_rank {
+                    if nc_cursor_has_more_1387_ir(rank as u64, best_rank as u64) {
                         best_rank = rank;
                         best_idx = idx;
                     }
                 }
             }
-            if best_idx == usize::MAX {
+            if nc_prefill_is_last_chunk_1387_ir(best_idx as u64, usize::MAX as u64) {
                 break;
             }
             parts[best_idx].1 = parts[best_idx + 1].1;
@@ -420,16 +436,16 @@ impl TekkenTokenizer {
             }
             next[left] = end;
             next[mid] = mid;
-            if end < n {
+            if nc_cursor_has_more_1387_ir(end as u64, n as u64) {
                 prev[end] = left;
                 queue.extend(candidate(left, end, next[end]));
             }
-            if left > 0 {
+            if nc_cursor_has_more_1387_ir(0, left as u64) {
                 queue.extend(candidate(prev[left], left, end));
             }
         }
         let mut start = 0;
-        while start < n {
+        while nc_cursor_has_more_1387_ir(start as u64, n as u64) {
             let end = next[start];
             if let Some(&rank) = self.encoder.get(&piece[start..end]) {
                 out.push(rank + self.num_special);
@@ -485,7 +501,7 @@ fn word_len(s: &str, require_lower: bool) -> Option<usize> {
             last_shared = Some(end);
         }
     }
-    if !require_lower && end == 0 {
+    if !require_lower && !nc_tekken_text_nonempty_1387_ir(end as u64) {
         return None;
     }
     let upper_end = end;
@@ -495,7 +511,7 @@ fn word_len(s: &str, require_lower: bool) -> Option<usize> {
     {
         end += c.len_utf8();
     }
-    if require_lower && end == upper_end {
+    if require_lower && nc_prefill_is_last_chunk_1387_ir(end as u64, upper_end as u64) {
         last_shared
     } else {
         Some(end)
@@ -537,8 +553,8 @@ fn next_tekken_piece(s: &str) -> usize {
             count += 1;
             ends.push(i + c.len_utf8());
         }
-        let take = match count % 3 {
-            0 => 3,
+        let take = match count % NC_TEKKEN_DIGIT_GROUP_1387_SSOT {
+            0 => NC_TEKKEN_DIGIT_GROUP_1387_SSOT,
             r => r,
         };
         return ends[take - 1];
@@ -553,7 +569,7 @@ fn next_tekken_piece(s: &str) -> usize {
         }
         end += c.len_utf8();
     }
-    if end > punct_off {
+    if nc_cursor_has_more_1387_ir(punct_off as u64, end as u64) {
         for c in s[end..].chars() {
             if !matches!(c, '\r' | '\n' | '/') {
                 break;
@@ -576,11 +592,11 @@ fn next_tekken_piece(s: &str) -> usize {
             last_nl = ws_end;
         }
     }
-    if last_nl > 0 {
+    if nc_tekken_text_nonempty_1387_ir(last_nl as u64) {
         return last_nl;
     }
-    if ws_end > 0 {
-        if ws_end < s.len() && prev_ws_end > 0 {
+    if nc_tekken_text_nonempty_1387_ir(ws_end as u64) {
+        if nc_tekken_ws_split_prev_1387_ir(ws_end as u64, s.len() as u64, prev_ws_end as u64) {
             return prev_ws_end;
         }
         return ws_end;
@@ -590,7 +606,7 @@ fn next_tekken_piece(s: &str) -> usize {
 
 fn split_tekken_pieces(mut text: &str) -> Vec<&str> {
     let mut out = Vec::new();
-    while !text.is_empty() {
+    while nc_tekken_text_nonempty_1387_ir(text.len() as u64) {
         let n = next_tekken_piece(text);
         out.push(&text[..n]);
         text = &text[n..];
@@ -605,7 +621,7 @@ fn find_matching_brace(s: &str, open_pos: usize) -> Option<usize> {
     let mut depth = 0i32;
     let mut in_str = false;
     let mut i = open_pos;
-    while i < bytes.len() {
+    while nc_cursor_has_more_1387_ir(i as u64, bytes.len() as u64) {
         let b = bytes[i];
         if in_str {
             if b == b'\\' {
@@ -621,7 +637,7 @@ fn find_matching_brace(s: &str, open_pos: usize) -> Option<usize> {
                 b'{' => depth += 1,
                 b'}' => {
                     depth -= 1;
-                    if depth == 0 {
+                    if !nc_tekken_text_nonempty_1387_ir(depth.max(0) as u64) {
                         return Some(i);
                     }
                 }
@@ -638,7 +654,7 @@ fn extract_u32_field(s: &str, key: &str) -> Option<u32> {
     let rest = s[pos..].trim_start();
     let rest = rest.strip_prefix(':')?.trim_start();
     let end = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
-    if end == 0 {
+    if !nc_cursor_has_more_1387_ir(0, end as u64) {
         return None;
     }
     rest[..end].parse().ok()
@@ -653,12 +669,12 @@ fn extract_json_string_field(s: &str, key: &str) -> Option<String> {
     }
     let mut out = String::new();
     let mut i = 1;
-    while i < bytes.len() {
+    while nc_cursor_has_more_1387_ir(i as u64, bytes.len() as u64) {
         let b = bytes[i];
         if b == b'"' {
             return Some(out);
         }
-        if b == b'\\' && i + 1 < bytes.len() {
+        if b == b'\\' && nc_cursor_has_more_1387_ir((i + 1) as u64, bytes.len() as u64) {
             match bytes[i + 1] {
                 b'"' => {
                     out.push('"');
@@ -684,7 +700,7 @@ fn extract_json_string_field(s: &str, key: &str) -> Option<String> {
                     out.push('\t');
                     i += 2;
                 }
-                b'u' if i + 5 < bytes.len() => {
+                b'u' if nc_cursor_has_more_1387_ir((i + 5) as u64, bytes.len() as u64) => {
                     if let Ok(code) = u32::from_str_radix(&rest[i + 2..i + 6], 16) {
                         if let Some(ch) = char::from_u32(code) {
                             out.push(ch);
@@ -709,11 +725,15 @@ fn format_tekken_available_tools_json(tools: &[OpenAiToolDef]) -> String {
     let mut out = String::with_capacity(tools.len() * 128 + 8);
     out.push('[');
     for (idx, tool) in tools.iter().enumerate() {
-        if idx > 0 {
+        if nc_tekken_text_nonempty_1387_ir(idx as u64) {
             out.push(',');
         }
         let params = tool.parameters_json.trim();
-        let params_raw = if params.is_empty() { "{}" } else { params };
+        let params_raw = if !nc_tekken_text_nonempty_1387_ir(params.len() as u64) {
+            "{}"
+        } else {
+            params
+        };
         out.push_str("{\"type\":\"function\",\"function\":{\"name\":\"");
         push_json_escaped(&mut out, &tool.name);
         out.push_str("\",\"description\":\"");
@@ -734,7 +754,7 @@ fn push_json_escaped(out: &mut String, s: &str) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
+            c if nc_tekken_json_ctrl_escape_1387_ir(c as u64) => {
                 use std::fmt::Write as _;
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }
@@ -759,7 +779,7 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
         };
         buf = (buf << 6) | val;
         bits += 6;
-        if bits >= 8 {
+        if nc_tekken_base64_emit_byte_1387_ir(bits as u64) {
             bits -= 8;
             out.push(((buf >> bits) & 0xFF) as u8);
         }

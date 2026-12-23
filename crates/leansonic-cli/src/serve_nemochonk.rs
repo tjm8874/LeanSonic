@@ -7,20 +7,26 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use leansonic_core::generated_low_ir::{
-    nc_channel_next_state_1367_ir, nc_finish_reason_tool_calls_1367_ir,
+    nc_channel_next_state_1367_ir, nc_cursor_has_more_1387_ir, nc_finish_reason_tool_calls_1367_ir,
     nc_grammar_argmax_block_idx_1368_ir, nc_grammar_fast_argmax_ok_1368_ir,
+    nc_prefill_is_last_chunk_1387_ir, nc_prefix_copy_is_legacy_1387_ir,
     nc_prefix_exact_resend_eligible_1390_ir, nc_prefix_reuse_mode_1353_ir,
-    nc_serve_max_new_clamped_1353_ir, serving_tools_inject_active_1352_ir,
+    nc_serve_budget_check_active_1387_ir, nc_serve_grammar_cand_valid_1387_ir,
+    nc_serve_grammar_track_visible_1387_ir, nc_serve_max_new_clamped_1353_ir,
+    nc_serve_prefix_pinned_eligible_1387_ir, nc_serve_save_prefix_eligible_1387_ir,
+    nc_serve_take_one_1387_ir, nc_tekken_is_stop_tok_1285_ir, nc_tekken_json_ctrl_escape_1387_ir,
+    nc_tekken_text_nonempty_1387_ir, serving_tools_inject_active_1352_ir,
 };
 use leansonic_core::generated_spec::{
     NC_ARGMAX_BLOCKS_1368_SSOT, NC_CH_REASONING_1367_SSOT, NC_CH_TOOL_ARGS_1367_SSOT,
     NC_CH_TOOL_NAME_1367_SSOT, NC_CH_VISIBLE_1367_SSOT,
-    NC_PREFIX_EXACT_RESEND_MAX_NON_MACRO_1390_SSOT, NC_VOCAB_SSOT,
+    NC_PREFIX_EXACT_RESEND_MAX_NON_MACRO_1390_SSOT, NC_TEKKEN_TOK_THINK_END_SSOT,
+    NC_TEKKEN_TOK_THINK_SSOT, NC_VOCAB_SSOT,
 };
 use leansonic_core::grammar::{AllowBitset, CompiledGrammar, SharedGrammarVocab};
 use leansonic_core::nemochonk_gpu::mtp::NcRollbackMode;
 use leansonic_core::nemochonk_gpu::tekken::{
-    TekkenTokenizer, TEKKEN_STOP_TOKENS, TOK_EOS, TOK_THINK, TOK_THINK_END,
+    TekkenTokenizer, TEKKEN_STOP_TOKENS, TOK_EOS, TOK_THINK_END,
 };
 use leansonic_core::nemochonk_gpu::{
     NcPrefixCopyMode, NemoChonkGpuEngine, NemoChonkPinnedPrefixSlot, NemoChonkPrefixSnapshot,
@@ -71,17 +77,17 @@ fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
 
 /// UTF-8 safe streaming flush helper for Tekken token byte chunks.
 fn flush_utf8_stream<F: FnMut(&str)>(buf: &mut Vec<u8>, mut emit: F) {
-    while !buf.is_empty() {
+    while nc_tekken_text_nonempty_1387_ir(buf.len() as u64) {
         match std::str::from_utf8(buf) {
             Ok(s) => {
-                if !s.is_empty() {
+                if nc_tekken_text_nonempty_1387_ir(s.len() as u64) {
                     emit(s);
                 }
                 buf.clear();
             }
             Err(e) => {
                 let valid = e.valid_up_to();
-                if valid > 0 {
+                if nc_tekken_text_nonempty_1387_ir(valid as u64) {
                     if let Ok(s) = std::str::from_utf8(&buf[..valid]) {
                         emit(s);
                     }
@@ -151,7 +157,11 @@ fn select_token_with_grammar(
         if let Some(cand) = gpu_cand {
             let cand_u64 = cand as u64;
             let vocab_u64 = NC_VOCAB_SSOT as u64;
-            if cand_u64 < vocab_u64 && allow.is_allowed(cand as usize) {
+            if nc_serve_grammar_cand_valid_1387_ir(
+                cand_u64,
+                vocab_u64,
+                allow.is_allowed(cand as usize),
+            ) {
                 stats.allowed_hits_h += 1;
                 let td0 = Instant::now();
                 let mut block_vals = [0.0_f32; NC_ARGMAX_BLOCKS_1368_SSOT];
@@ -161,12 +171,12 @@ fn select_token_with_grammar(
                 let tc0 = Instant::now();
                 let blk = nc_grammar_argmax_block_idx_1368_ir(cand_u64) as usize;
                 let val_bits = block_vals[blk].to_bits() as u64;
-                let ok = nc_grammar_fast_argmax_ok_1368_ir(cand_u64, vocab_u64, true, val_bits);
-                stats.cpu_ns += tc0.elapsed().as_nanos() as u64;
-                if ok {
+                if nc_grammar_fast_argmax_ok_1368_ir(cand_u64, vocab_u64, true, val_bits) {
+                    stats.cpu_ns += tc0.elapsed().as_nanos() as u64;
                     stats.short_circuits_s += 1;
                     return Ok(cand);
                 }
+                stats.cpu_ns += tc0.elapsed().as_nanos() as u64;
             }
         }
     }
@@ -266,7 +276,7 @@ impl NcPrefixCache {
     }
 
     fn snap_pos_for(&self, prompt_ids: &[u32]) -> usize {
-        if self.pinned_slot.valid
+        if nc_serve_prefix_pinned_eligible_1387_ir(self.pinned_slot.valid, false)
             && common_prefix_len(&self.pinned_slot.tokens, prompt_ids) >= self.pinned_slot.pos
         {
             return self.pinned_slot.pos;
@@ -282,7 +292,10 @@ impl NcPrefixCache {
         gpu: &mut NemoChonkGpuEngine,
         copy_mode: NcPrefixCopyMode,
     ) -> Result<usize, String> {
-        if self.pinned_slot.valid && copy_mode != NcPrefixCopyMode::LegacySync {
+        if nc_serve_prefix_pinned_eligible_1387_ir(
+            self.pinned_slot.valid,
+            copy_mode == NcPrefixCopyMode::LegacySync,
+        ) {
             let rlen = self.pinned_slot.pos;
             gpu.restore_prefix_from_slot(&self.pinned_slot, copy_mode, false)?;
             return Ok(rlen);
@@ -301,7 +314,12 @@ impl NcPrefixCache {
         prompt_ids: &[u32],
         copy_mode: NcPrefixCopyMode,
     ) {
-        if copy_mode == NcPrefixCopyMode::LegacySync {
+        let mode_code = match copy_mode {
+            NcPrefixCopyMode::LegacySync => 0u64,
+            NcPrefixCopyMode::PinnedAsync => 1u64,
+            NcPrefixCopyMode::PinnedBatch => 2u64,
+        };
+        if nc_prefix_copy_is_legacy_1387_ir(mode_code) {
             self.pinned_slot.invalidate();
             self.prompt_snap = gpu.snapshot_prefix_state(prompt_ids).ok();
             return;
@@ -338,7 +356,7 @@ impl NemoChonkServingBackend {
     ) -> Self {
         let vocab_size = tok.vocab_size();
         let mut vocab_bytes: Vec<Vec<u8>> = Vec::with_capacity(vocab_size);
-        for id in 0..vocab_size {
+        for id in 0..vocab_size.min(NC_VOCAB_SSOT) {
             vocab_bytes.push(tok.decode_token_bytes(id as u32).to_vec());
         }
         let grammar_vocab = Arc::new(SharedGrammarVocab::from_vocab_bytes(vocab_bytes));
@@ -365,7 +383,7 @@ impl NemoChonkServingBackend {
                 .unwrap_or_else(|| self.default_effort.clone())
         };
         let structured = req.structured_turns();
-        let ids = if structured.is_empty() {
+        let ids = if !nc_tekken_text_nonempty_1387_ir(structured.len() as u64) {
             self.tok.encode_chat_prompt(&req.prompt, &effort)
         } else {
             self.tok.encode_chat_turns_structured(
@@ -422,7 +440,7 @@ impl NcChannelDecoder {
         let name = name_str.trim();
         let args_str = String::from_utf8_lossy(&self.cur_tool_args);
         let args_trimmed = args_str.trim();
-        let args_val = if args_trimmed.is_empty() {
+        let args_val = if !nc_tekken_text_nonempty_1387_ir(args_trimmed.len() as u64) {
             "{}"
         } else {
             args_trimmed
@@ -462,12 +480,12 @@ impl NcChannelDecoder {
             self.tok_args as u64,
             self.tools_active,
         );
-        if tok_id == TOK_THINK {
+        if tok_id == NC_TEKKEN_TOK_THINK_SSOT {
             flush_utf8_stream(&mut self.vis_utf8, |s| on_ev(StreamDelta::Visible(s)));
             self.state = next_state;
             return;
         }
-        if tok_id == TOK_THINK_END {
+        if tok_id == NC_TEKKEN_TOK_THINK_END_SSOT {
             flush_utf8_stream(&mut self.think_utf8, |s| on_ev(StreamDelta::Reasoning(s)));
             self.state = next_state;
             return;
@@ -514,7 +532,7 @@ fn push_nc_json_escaped(out: &mut String, s: &str) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
+            c if nc_tekken_json_ctrl_escape_1387_ir(c as u64) => {
                 use std::fmt::Write as _;
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }
@@ -575,7 +593,7 @@ impl ServingBackend for NemoChonkServingBackend {
             self.max_ctx as u64,
             prompt_len as u64,
         ) as usize;
-        if max_new == 0 {
+        if !nc_cursor_has_more_1387_ir(0, max_new as u64) {
             return Err(format!(
                 "prompt_tokens ({prompt_len}) exceeds server max_ctx ({})",
                 self.max_ctx
@@ -619,82 +637,85 @@ impl ServingBackend for NemoChonkServingBackend {
             NC_PREFIX_EXACT_RESEND_MAX_NON_MACRO_1390_SSOT,
         );
 
-        let (reuse_len, first_tok, exact_resend_hit, from_cold) =
-            if let Some(saved_first) = exact_resend_cand {
-                // Fail-closed: clear prev_completed_ok while executing; re-publish ONLY on clean finish.
-                cache.pinned_slot.mark_prev_completed_ok(false);
-                match cache.restore_into(gpu, copy_mode) {
-                    Ok(rlen) if rlen == prompt_len => (rlen, saved_first, true, false),
-                    _ => {
-                        // Restore failure -> discard partial state, bump generation, fall back to cold prefill.
-                        cache.invalidate_live();
-                        cache.pinned_slot.invalidate();
-                        cache.prompt_snap = None;
-                        cache.engine_gen = cache.engine_gen.wrapping_add(1);
-                        let tok = if use_mtp_for_req {
-                            gpu.prefill_tokens_with_mtp(&prompt_ids)?
-                        } else {
-                            gpu.prefill_tokens(&prompt_ids)?
-                        };
-                        (0, tok, false, true)
-                    }
+        let (reuse_len, first_tok, exact_resend_hit, from_cold) = if let Some(saved_first) =
+            exact_resend_cand
+        {
+            // Fail-closed: clear prev_completed_ok while executing; re-publish ONLY on clean finish.
+            cache.pinned_slot.mark_prev_completed_ok(false);
+            match cache.restore_into(gpu, copy_mode) {
+                Ok(rlen) if nc_prefill_is_last_chunk_1387_ir(rlen as u64, prompt_len as u64) => {
+                    (rlen, saved_first, true, false)
                 }
-            } else {
-                let snap_pos = cache.snap_pos_for(&prompt_ids);
-                let mode = nc_prefix_reuse_mode_1353_ir(
-                    lcp_live as u64,
-                    gpu.current_pos() as u64,
-                    snap_pos as u64,
-                    prompt_len as u64,
-                    allow_reuse,
-                );
-                match mode {
-                    1 => {
-                        // Mode 1: Exact in-place continuation (live KV + GDP already at `lcp_live`)
-                        let delta = &prompt_ids[lcp_live..];
-                        let tok = gpu.prefill_delta_tokens(delta, use_mtp_for_req)?;
-                        (lcp_live, tok, false, false)
-                    }
-                    2 => {
-                        // Mode 2: Restore 30.205 MiB host GDP snapshot (Arm A/B/C) + retain 8-layer DSA KV in VRAM!
-                        // On restore error, invalidate partial state and safely fall back to cold prefill.
-                        match cache.restore_into(gpu, copy_mode) {
-                            Ok(rlen) => {
-                                let delta = &prompt_ids[rlen..];
-                                let tok = gpu.prefill_delta_tokens(delta, use_mtp_for_req)?;
-                                (rlen, tok, false, false)
-                            }
-                            Err(_) => {
-                                cache.invalidate_live();
-                                cache.pinned_slot.invalidate();
-                                cache.prompt_snap = None;
-                                cache.engine_gen = cache.engine_gen.wrapping_add(1);
-                                let tok = if use_mtp_for_req {
-                                    gpu.prefill_tokens_with_mtp(&prompt_ids)?
-                                } else {
-                                    gpu.prefill_tokens(&prompt_ids)?
-                                };
-                                (0, tok, false, true)
-                            }
+                _ => {
+                    // Restore failure -> discard partial state, bump generation, fall back to cold prefill.
+                    cache.invalidate_live();
+                    cache.pinned_slot.invalidate();
+                    cache.prompt_snap = None;
+                    cache.engine_gen = cache.engine_gen.wrapping_add(1);
+                    let tok = if use_mtp_for_req {
+                        gpu.prefill_tokens_with_mtp(&prompt_ids)?
+                    } else {
+                        gpu.prefill_tokens(&prompt_ids)?
+                    };
+                    (0, tok, false, true)
+                }
+            }
+        } else {
+            let snap_pos = cache.snap_pos_for(&prompt_ids);
+            let mode = nc_prefix_reuse_mode_1353_ir(
+                lcp_live as u64,
+                gpu.current_pos() as u64,
+                snap_pos as u64,
+                prompt_len as u64,
+                allow_reuse,
+            );
+            match mode {
+                1 => {
+                    // Mode 1: Exact in-place continuation (live KV + GDP already at `lcp_live`)
+                    let delta = &prompt_ids[lcp_live..];
+                    let tok = gpu.prefill_delta_tokens(delta, use_mtp_for_req)?;
+                    (lcp_live, tok, false, false)
+                }
+                2 => {
+                    // Mode 2: Restore 30.205 MiB host GDP snapshot (Arm A/B/C) + retain 8-layer DSA KV in VRAM!
+                    // On restore error, invalidate partial state and safely fall back to cold prefill.
+                    match cache.restore_into(gpu, copy_mode) {
+                        Ok(rlen) => {
+                            let delta = &prompt_ids[rlen..];
+                            let tok = gpu.prefill_delta_tokens(delta, use_mtp_for_req)?;
+                            (rlen, tok, false, false)
+                        }
+                        Err(_) => {
+                            cache.invalidate_live();
+                            cache.pinned_slot.invalidate();
+                            cache.prompt_snap = None;
+                            cache.engine_gen = cache.engine_gen.wrapping_add(1);
+                            let tok = if use_mtp_for_req {
+                                gpu.prefill_tokens_with_mtp(&prompt_ids)?
+                            } else {
+                                gpu.prefill_tokens(&prompt_ids)?
+                            };
+                            (0, tok, false, true)
                         }
                     }
-                    _ => {
-                        // Mode 0: Cold prefill from position 0
-                        cache.invalidate_live();
-                        cache.engine_gen = cache.engine_gen.wrapping_add(1);
-                        let tok = if use_mtp_for_req {
-                            gpu.prefill_tokens_with_mtp(&prompt_ids)?
-                        } else {
-                            gpu.prefill_tokens(&prompt_ids)?
-                        };
-                        (0, tok, false, true)
-                    }
                 }
-            };
+                _ => {
+                    // Mode 0: Cold prefill from position 0
+                    cache.invalidate_live();
+                    cache.engine_gen = cache.engine_gen.wrapping_add(1);
+                    let tok = if use_mtp_for_req {
+                        gpu.prefill_tokens_with_mtp(&prompt_ids)?
+                    } else {
+                        gpu.prefill_tokens(&prompt_ids)?
+                    };
+                    (0, tok, false, true)
+                }
+            }
+        };
 
         // Snapshot prompt-end GDP state (`31,672,320 B`, `+0 B` VRAM) for subsequent turns;
         // skipped completely (`0` D2H) on `#1390` exact-resend hits because the slot is already identical!
-        if allow_reuse && !exact_resend_hit {
+        if nc_serve_save_prefix_eligible_1387_ir(allow_reuse, exact_resend_hit, false) {
             cache.save_from(gpu, &prompt_ids, copy_mode);
             cache.pinned_slot.publish_exact_resend_meta(
                 first_tok,
@@ -731,31 +752,35 @@ impl ServingBackend for NemoChonkServingBackend {
                 first_tok
             };
             let mut stopped = false;
-            while all_generated.len() < max_new {
+            while nc_cursor_has_more_1387_ir(all_generated.len() as u64, max_new as u64) {
                 if cancel.load(Ordering::Relaxed) {
                     break;
                 }
-                if TEKKEN_STOP_TOKENS.contains(&cur) {
+                if nc_tekken_is_stop_tok_1285_ir(cur as u64) {
                     stopped = true;
                     break;
                 }
                 // Check reasoning budget when inside `[THINK]`
-                if ch_dec.in_reasoning()
-                    && cur != TOK_THINK_END
-                    && req.reasoning_budget_tokens.is_some()
-                {
+                if nc_serve_budget_check_active_1387_ir(
+                    ch_dec.in_reasoning(),
+                    cur as u64,
+                    req.reasoning_budget_tokens.is_some(),
+                ) {
                     let (take, close_now) = budget_guard.accept_thinking_batch(1);
                     if close_now {
-                        if take == 1 {
+                        if nc_serve_take_one_1387_ir(take as u64) {
                             ch_dec.push_tok(cur, tok_ref, &mut all_generated, on_event);
-                            if all_generated.len() >= max_new {
+                            if !nc_cursor_has_more_1387_ir(
+                                all_generated.len() as u64,
+                                max_new as u64,
+                            ) {
                                 break;
                             }
                             let _ = gpu.forward_token(cur, false)?;
                         }
                         // Inject `TOK_THINK_END` to force immediate visible answer
                         ch_dec.push_tok(TOK_THINK_END, tok_ref, &mut all_generated, on_event);
-                        if all_generated.len() >= max_new {
+                        if !nc_cursor_has_more_1387_ir(all_generated.len() as u64, max_new as u64) {
                             break;
                         }
                         let after_think_cand = gpu.forward_token(TOK_THINK_END, true)?;
@@ -775,12 +800,12 @@ impl ServingBackend for NemoChonkServingBackend {
                     }
                 }
                 if let Some(ref mut cg) = grammar {
-                    if !ch_dec.in_reasoning() && cur != TOK_THINK && cur != TOK_THINK_END {
+                    if nc_serve_grammar_track_visible_1387_ir(ch_dec.in_reasoning(), cur as u64) {
                         let _ = cg.advance_token(cur);
                     }
                 }
                 ch_dec.push_tok(cur, tok_ref, &mut all_generated, on_event);
-                if all_generated.len() >= max_new {
+                if !nc_cursor_has_more_1387_ir(all_generated.len() as u64, max_new as u64) {
                     break;
                 }
                 let next_cand = gpu.forward_token(cur, true)?;
@@ -823,7 +848,8 @@ impl ServingBackend for NemoChonkServingBackend {
         ch_dec.finish(on_event);
 
         // Record live token history for exact continuation reuse on the next turn
-        if allow_reuse && !cancel.load(Ordering::Relaxed) {
+        if nc_serve_save_prefix_eligible_1387_ir(allow_reuse, false, cancel.load(Ordering::Relaxed))
+        {
             cache.live_tokens.clear();
             cache.live_tokens.extend_from_slice(&prompt_ids);
             // Only the tokens actually fed into `gpu` beyond `prompt_ids` are in live KV

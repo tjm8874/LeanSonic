@@ -14,7 +14,17 @@
 use std::sync::Arc;
 
 use crate::cuda_ffi::{CudaContextHandle, DeviceBuf, PinnedHostBuf};
-use crate::generated_low_ir::nc_dense_quant_dims_valid_1285_ir;
+use crate::generated_low_ir::{
+    nc_cursor_has_more_1387_ir, nc_dense_quant_dims_valid_1285_ir, nc_dense_quant_eff_mode_1387_ir,
+    nc_dense_quant_mxfp8_qscale_valid_1387_ir, nc_dense_quant_mxfp8_valid_1387_ir,
+    nc_dense_quant_nvfp4_valid_1387_ir, nc_e2m1_mag_from_q4_1387_ir, nc_e4m3_is_sat_1387_ir,
+    nc_e4m3_man_carry_1387_ir, nc_e4m3_round_up_1387_ir, nc_ratio_denom_valid_1387_ir,
+    nc_tekken_text_nonempty_1387_ir,
+};
+use crate::generated_spec::{
+    NC_E4M3_SIGN_MASK_1387_SSOT, NC_MXFP8_GROUP_1387_SSOT, NC_NVFP4_GROUP_1387_SSOT,
+    NC_NVFP4_PAIRS_PER_GROUP_1387_SSOT,
+};
 use crate::muse_glimmer_gpu::cublaslt_nvfp4::swizzle_nvfp4_scales_host;
 
 /// Dense weight quantization profile (`LEANSONIC_NC_DENSE_QUANT`).
@@ -169,18 +179,29 @@ impl NcLinearWeight {
         mode: NcDenseQuantMode,
         is_lm_head: bool,
     ) -> Result<Self, String> {
-        let eff_mode = match (mode, is_lm_head) {
-            (NcDenseQuantMode::Bf16, _) => NcDenseQuantMode::Bf16,
-            (NcDenseQuantMode::Mxfp8, _) => {
+        let mode_code = match mode {
+            NcDenseQuantMode::Bf16 => 0u64,
+            NcDenseQuantMode::Mxfp8 => 1u64,
+            NcDenseQuantMode::Nvfp4 => 2u64,
+            NcDenseQuantMode::Nvfp4TrunkFp8Head => 3u64,
+        };
+        let eff_code = match mode {
+            NcDenseQuantMode::Bf16 => 0u64,
+            NcDenseQuantMode::Mxfp8 => {
                 if qscale_f32.is_some() {
-                    NcDenseQuantMode::Mxfp8
+                    nc_dense_quant_eff_mode_1387_ir(mode_code, is_lm_head, true)
                 } else {
-                    NcDenseQuantMode::Bf16
+                    0u64
                 }
             }
-            (NcDenseQuantMode::Nvfp4TrunkFp8Head, true) => NcDenseQuantMode::Mxfp8,
-            (NcDenseQuantMode::Nvfp4TrunkFp8Head, false) => NcDenseQuantMode::Nvfp4,
-            (NcDenseQuantMode::Nvfp4, _) => NcDenseQuantMode::Nvfp4,
+            NcDenseQuantMode::Nvfp4 | NcDenseQuantMode::Nvfp4TrunkFp8Head => {
+                nc_dense_quant_eff_mode_1387_ir(mode_code, is_lm_head, false)
+            }
+        };
+        let eff_mode = match eff_code {
+            0 => NcDenseQuantMode::Bf16,
+            1 => NcDenseQuantMode::Mxfp8,
+            _ => NcDenseQuantMode::Nvfp4,
         };
 
         match eff_mode {
@@ -281,14 +302,14 @@ pub fn f32_to_e4m3_rn(x: f32) -> u8 {
     let half = 1u32 << 19;
     let rem = frac & 0xFFFFF;
     let mut man = frac >> 20;
-    if rem > half || (rem == half && (man & 1) != 0) {
+    if nc_e4m3_round_up_1387_ir(rem as u64, half as u64, man as u64) {
         man += 1;
-        if man == 8 {
+        if nc_e4m3_man_carry_1387_ir(man as u64) {
             man = 0;
             exp_e4 += 1;
         }
     }
-    if exp_e4 >= 15 && man >= 7 {
+    if nc_e4m3_is_sat_1387_ir(exp_e4.max(0) as u64, man as u64) {
         return sign | 0x7Eu8;
     }
     sign | (((exp_e4 as u8) << 3) | (man as u8))
@@ -296,10 +317,14 @@ pub fn f32_to_e4m3_rn(x: f32) -> u8 {
 
 #[inline]
 pub fn decode_e4m3(b: u8) -> f32 {
-    let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+    let sign = if (b & NC_E4M3_SIGN_MASK_1387_SSOT) != 0 {
+        -1.0f32
+    } else {
+        1.0f32
+    };
     let exp = ((b >> 3) & 0x0F) as u32;
     let man = (b & 0x07) as u32;
-    let mag = if exp == 0 {
+    let mag = if !nc_ratio_denom_valid_1387_ir(exp as u64) {
         (man as f32) / 512.0
     } else {
         f32::from_bits(((exp + 120) << 23) | (man << 20))
@@ -317,25 +342,11 @@ pub fn f32_to_ue4m3_rn(ax: f32) -> u8 {
 pub fn f32_to_e2m1_nibble(x: f32) -> u8 {
     let sign = if x.is_sign_negative() { 0x08u8 } else { 0u8 };
     let a = x.abs();
-    // Midpoints between {0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0}:
-    // 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0
-    let mag = if a < 0.25 {
-        0u8
-    } else if a < 0.75 {
-        1u8
-    } else if a < 1.25 {
-        2u8
-    } else if a < 1.75 {
-        3u8
-    } else if a < 2.5 {
-        4u8
-    } else if a < 3.5 {
-        5u8
-    } else if a < 5.0 {
-        6u8
-    } else {
-        7u8
-    };
+    // Exact quarter-integer scaling (`4.0 = 2^2` has 0-ULP rounding in IEEE 754 binary32):
+    // maps midpoints {0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0} -> {1, 3, 5, 7, 10, 14, 20}
+    // into Lean 4 SSOT `nc_e2m1_mag_from_q4_1387_ir` (proven `<= 7`).
+    let q4 = (a.min(5.0) * 4.0) as u64;
+    let mag = nc_e2m1_mag_from_q4_1387_ir(q4) as u8;
     sign | mag
 }
 
@@ -348,12 +359,12 @@ pub fn quantize_bf16_to_mxfp8_host(
     m: usize,
     k: usize,
 ) -> Result<(Vec<u8>, Vec<u8>), String> {
-    if !k.is_multiple_of(32) || raw_bf16.len() != m * k * 2 {
+    if !nc_dense_quant_mxfp8_valid_1387_ir(m as u64, k as u64, raw_bf16.len() as u64) {
         return Err(format!("bad MXFP8 shape [{m}, {k}] len={}", raw_bf16.len()));
     }
-    let nb = k / 32;
+    let nb = k / NC_MXFP8_GROUP_1387_SSOT;
     if let Some(qs) = qscale_f32 {
-        if qs.len() != m * nb * 4 {
+        if !nc_dense_quant_mxfp8_qscale_valid_1387_ir(m as u64, k as u64, qs.len() as u64) {
             return Err(format!("bad qscale len {} != {}", qs.len(), m * nb * 4));
         }
     }
@@ -369,7 +380,7 @@ pub fn quantize_bf16_to_mxfp8_host(
         let mut d_rest = data.as_mut_slice();
         let mut s_rest = scale.as_mut_slice();
         let mut r_start = 0usize;
-        while r_start < m {
+        while nc_cursor_has_more_1387_ir(r_start as u64, m as u64) {
             let count = rows_per.min(m - r_start);
             let (d_part, d_tail) = d_rest.split_at_mut(count * k);
             let (s_part, s_tail) = s_rest.split_at_mut(count * nb);
@@ -384,10 +395,10 @@ pub fn quantize_bf16_to_mxfp8_host(
                     let w_off = row * k * 2;
                     let q_off = row * nb * 4;
                     for (b, s_slot) in s_row.iter_mut().enumerate().take(nb) {
-                        let mut vals = [0.0f32; 32];
+                        let mut vals = [0.0f32; NC_MXFP8_GROUP_1387_SSOT];
                         let mut amax = 0.0f32;
-                        let base = w_off + b * 64;
-                        for j in 0..32 {
+                        let base = w_off + b * (NC_MXFP8_GROUP_1387_SSOT * 2);
+                        for j in 0..NC_MXFP8_GROUP_1387_SSOT {
                             let u = u16::from_le_bytes([
                                 raw_bf16[base + j * 2],
                                 raw_bf16[base + j * 2 + 1],
@@ -410,7 +421,7 @@ pub fn quantize_bf16_to_mxfp8_host(
                             let raw_sc = amax / 448.0;
                             let bits = raw_sc.to_bits();
                             let mut e = ((bits >> 23) & 0xFF) as i32;
-                            if (bits & 0x7FFFFF) != 0 {
+                            if nc_tekken_text_nonempty_1387_ir((bits & 0x7FFFFF) as u64) {
                                 e += 1;
                             }
                             let e_u8 = e.clamp(1, 254) as u8;
@@ -420,8 +431,8 @@ pub fn quantize_bf16_to_mxfp8_host(
                             (0u8, 0.0f32)
                         };
                         *s_slot = sb;
-                        let d0 = b * 32;
-                        for j in 0..32 {
+                        let d0 = b * NC_MXFP8_GROUP_1387_SSOT;
+                        for j in 0..NC_MXFP8_GROUP_1387_SSOT {
                             d_row[d0 + j] = f32_to_e4m3_rn(vals[j] * inv_sc);
                         }
                     }
@@ -440,10 +451,10 @@ pub fn quantize_bf16_to_nvfp4_host(
     m: usize,
     k: usize,
 ) -> Result<(Vec<u8>, Vec<u8>, Vec<f32>), String> {
-    if !k.is_multiple_of(16) || raw_bf16.len() != m * k * 2 {
+    if !nc_dense_quant_nvfp4_valid_1387_ir(m as u64, k as u64, raw_bf16.len() as u64) {
         return Err(format!("bad NVFP4 shape [{m}, {k}] len={}", raw_bf16.len()));
     }
-    let n_sb = k / 16;
+    let n_sb = k / NC_NVFP4_GROUP_1387_SSOT;
     let row_data_bytes = k / 2;
     let mut data = vec![0u8; m * row_data_bytes];
     let mut scale = vec![0u8; m * n_sb];
@@ -459,7 +470,7 @@ pub fn quantize_bf16_to_nvfp4_host(
         let mut s_rest = scale.as_mut_slice();
         let mut s2_rest = scale2.as_mut_slice();
         let mut r_start = 0usize;
-        while r_start < m {
+        while nc_cursor_has_more_1387_ir(r_start as u64, m as u64) {
             let count = rows_per.min(m - r_start);
             let (d_part, d_tail) = d_rest.split_at_mut(count * row_data_bytes);
             let (s_part, s_tail) = s_rest.split_at_mut(count * n_sb);
@@ -492,10 +503,10 @@ pub fn quantize_bf16_to_nvfp4_host(
                     let inv_s2_6 = 1.0 / (6.0 * s2);
 
                     for (sb, s_slot) in s_row.iter_mut().enumerate().take(n_sb) {
-                        let mut vals = [0.0f32; 16];
+                        let mut vals = [0.0f32; NC_NVFP4_GROUP_1387_SSOT];
                         let mut bmax = 0.0f32;
-                        let base = w_off + sb * 32;
-                        for j in 0..16 {
+                        let base = w_off + sb * (NC_NVFP4_GROUP_1387_SSOT * 2);
+                        for j in 0..NC_NVFP4_GROUP_1387_SSOT {
                             let u = u16::from_le_bytes([
                                 raw_bf16[base + j * 2],
                                 raw_bf16[base + j * 2 + 1],
@@ -508,8 +519,8 @@ pub fn quantize_bf16_to_nvfp4_host(
                         *s_slot = su8;
                         let eff = decode_e4m3(su8) * s2;
                         let inv_eff = if eff > 0.0 { 1.0 / eff } else { 0.0 };
-                        let d0 = sb * 8;
-                        for pair in 0..8 {
+                        let d0 = sb * NC_NVFP4_PAIRS_PER_GROUP_1387_SSOT;
+                        for pair in 0..NC_NVFP4_PAIRS_PER_GROUP_1387_SSOT {
                             let n0 = f32_to_e2m1_nibble(vals[pair * 2] * inv_eff);
                             let n1 = f32_to_e2m1_nibble(vals[pair * 2 + 1] * inv_eff);
                             d_row[d0 + pair] = n0 | (n1 << 4);
@@ -527,6 +538,101 @@ pub fn quantize_bf16_to_nvfp4_host(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn red_green_1387_nemochonk_cluster_ssot_guards() {
+        use crate::generated_low_ir::*;
+
+        // 1. E2M1 quarter-integer midpoint bit-exact parity across all 7 thresholds (+ negative signs)
+        let ref_e2m1 = |x: f32| -> u8 {
+            let sign = if x.is_sign_negative() { 0x08u8 } else { 0u8 };
+            let a = x.abs();
+            let mag = if a < 0.25 {
+                0
+            } else if a < 0.75 {
+                1
+            } else if a < 1.25 {
+                2
+            } else if a < 1.75 {
+                3
+            } else if a < 2.5 {
+                4
+            } else if a < 3.5 {
+                5
+            } else if a < 5.0 {
+                6
+            } else {
+                7
+            };
+            sign | mag
+        };
+        let probes = [
+            0.0f32, 0.249_999, 0.25, 0.749_999, 0.75, 1.249_999, 1.25, 1.749_999, 1.75, 2.499_999,
+            2.5, 3.499_999, 3.5, 4.999_999, 5.0, 6.0, 1000.0,
+        ];
+        for &p in &probes {
+            assert_eq!(f32_to_e2m1_nibble(p), ref_e2m1(p), "E2M1 mismatch at +{p}");
+            assert_eq!(
+                f32_to_e2m1_nibble(-p),
+                ref_e2m1(-p),
+                "E2M1 mismatch at -{p}"
+            );
+        }
+
+        // 2. Dense quant alignment & effective mode guards (fail-closed on k == 0 or unaligned k)
+        assert!(!nc_dense_quant_mxfp8_valid_1387_ir(4, 0, 0));
+        assert!(!nc_dense_quant_mxfp8_valid_1387_ir(4, 16, 128));
+        assert!(nc_dense_quant_mxfp8_valid_1387_ir(4, 32, 256));
+        assert!(!nc_dense_quant_nvfp4_valid_1387_ir(4, 0, 0));
+        assert!(!nc_dense_quant_nvfp4_valid_1387_ir(4, 8, 64));
+        assert!(nc_dense_quant_nvfp4_valid_1387_ir(4, 16, 128));
+        assert_eq!(nc_dense_quant_eff_mode_1387_ir(3, true, false), 1); // LM head -> MXFP8
+        assert_eq!(nc_dense_quant_eff_mode_1387_ir(3, false, false), 2); // trunk -> NVFP4
+        assert_eq!(nc_dense_quant_eff_mode_1387_ir(0, false, true), 1); // qscale forces MXFP8
+        assert!(quantize_bf16_to_mxfp8_host(&[0u8; 32], None, 1, 16).is_err());
+        assert!(quantize_bf16_to_nvfp4_host(&[0u8; 16], 1, 8).is_err());
+
+        // 3. max_ctx overflow & seq_len == 0 fail-closed guards
+        assert!(!nc_decode_pos_valid_1387_ir(4096, 4096));
+        assert!(nc_decode_pos_valid_1387_ir(4095, 4096));
+        assert!(!nc_prefill_ctx_valid_1387_ir(0, 0, 4096));
+        assert!(!nc_prefill_ctx_valid_1387_ir(4000, 100, 4096));
+        assert!(nc_prefill_ctx_valid_1387_ir(4000, 96, 4096));
+        assert!(!nc_batch_ctx_valid_1387_ir(2040, 16, 4096, false)); // non-verify > 2048
+        assert!(nc_batch_ctx_valid_1387_ir(2040, 16, 4096, true)); // verify allowed <= max_ctx
+        assert!(!nc_batch_ctx_valid_1387_ir(0, 0, 4096, true)); // b == 0 rejected
+
+        // 4. Offload slot exhaustion & VMM shrink/grow disjointness
+        assert!(nc_offload_need_spill_1387_ir(33, 32));
+        assert!(!nc_offload_need_spill_1387_ir(32, 32));
+        assert!(!nc_offload_slot_resident_1387_ir(0)); // slot = -1 -> slot+1 = 0
+        assert!(nc_offload_slot_resident_1387_ir(1)); // slot = 0 -> slot+1 = 1
+        assert!(!nc_offload_elastic_can_shrink_1387_ir(16, 32, false));
+        assert!(nc_offload_elastic_can_shrink_1387_ir(16, 32, true));
+        assert!(!nc_offload_elastic_can_grow_1387_ir(16, 32, true));
+        assert!(nc_offload_elastic_can_grow_1387_ir(48, 32, true));
+
+        // 5. MTP verify commit bounds, DualSlot swap/replay disjointness, macro grid.y cap
+        assert!(!nc_verify_commit_valid_1387_ir(0, 0));
+        assert!(!nc_verify_commit_valid_1387_ir(4, 4));
+        assert!(nc_verify_commit_valid_1387_ir(4, 3));
+        assert!(nc_rollback_is_swap_1387_ir(0) && !nc_rollback_is_replay_1387_ir(0));
+        assert!(nc_rollback_is_replay_1387_ir(1) && !nc_rollback_is_swap_1387_ir(1));
+        assert!(!nc_macro_grid_y_valid_1387_ir(0));
+        assert!(nc_macro_grid_y_valid_1387_ir(65535));
+        assert!(!nc_macro_grid_y_valid_1387_ir(65536));
+
+        // 6. Tekken BPE non-underflow & Serve grammar/reasoning boundary guards
+        assert!(!nc_tekken_bpe_can_merge_1387_ir(0));
+        assert!(!nc_tekken_bpe_can_merge_1387_ir(1));
+        assert!(nc_tekken_bpe_can_merge_1387_ir(2));
+        assert!(!nc_serve_grammar_track_visible_1387_ir(true, 100));
+        assert!(!nc_serve_grammar_track_visible_1387_ir(false, 32));
+        assert!(!nc_serve_grammar_track_visible_1387_ir(false, 33));
+        assert!(nc_serve_grammar_track_visible_1387_ir(false, 100));
+        assert!(!nc_serve_budget_check_active_1387_ir(true, 33, true));
+        assert!(nc_serve_budget_check_active_1387_ir(true, 100, true));
+    }
 
     #[test]
     fn mxfp8_official_qscale_roundtrip_is_bit_exact() {

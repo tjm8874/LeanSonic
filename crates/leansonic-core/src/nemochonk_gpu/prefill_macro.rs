@@ -12,11 +12,19 @@ use crate::cuda_ffi::{
     check_cu, CUdeviceptr, CUevent, CUstream, CudaContextHandle, DeviceBuf, PinnedHostBuf,
 };
 use crate::generated_low_ir::{
-    nc_macro_cold_wave_exp_fits_1285_ir, nc_macro_sub_batch_len_1285_ir,
-    nc_macro_tile_fits_1285_ir, nc_macro_wave_pair_fits_1285_ir,
+    nc_cursor_has_more_1387_ir, nc_dsa_use_topk_1387_ir, nc_macro_cold_prefetch_has_next_1387_ir,
+    nc_macro_cold_wave_exp_fits_1285_ir, nc_macro_grid_y_valid_1387_ir,
+    nc_macro_layer_tiles_overflow_1387_ir, nc_macro_sub_batch_len_1285_ir,
+    nc_macro_tc_bf16_eligible_1387_ir, nc_macro_tc_nvfp4_eligible_1387_ir,
+    nc_macro_tile_fits_1285_ir, nc_macro_wave_nonempty_1387_ir, nc_macro_wave_pair_fits_1285_ir,
+    nc_macro_wy_gdp_eligible_1387_ir, nc_offload_slot_resident_1387_ir,
+    nc_prefill_ctx_valid_1387_ir, nc_prefill_is_last_chunk_1387_ir,
+    nc_prefill_skip_final_dense_1348_ir, nc_tekken_text_nonempty_1387_ir,
 };
 use crate::generated_spec::{
-    NC_COLD_WAVE_EXPS_SSOT, NC_LAYER_MAX_TILES_SSOT, NC_MACRO_IDX_SUB_B_SSOT, NC_MACRO_SUB_B_SSOT,
+    NC_COLD_WAVE_EXPS_SSOT, NC_LAYER_MAX_TILES_SSOT, NC_MACRO_B_LARGE_1387_SSOT,
+    NC_MACRO_B_MED_1387_SSOT, NC_MACRO_B_SMALL_1387_SSOT, NC_MACRO_B_XL_1387_SSOT,
+    NC_MACRO_IDX_SUB_B_SSOT, NC_MACRO_SUB_B_SSOT, NC_NUM_BLOCKS_SSOT, NC_NUM_EXPERTS_SSOT,
     NC_WAVE_MAX_PAIRS_SSOT, NC_WAVE_MAX_TILES_SSOT,
 };
 
@@ -142,7 +150,7 @@ unsafe impl Send for NcMacroPrefillScratch {}
 impl Drop for NcColdStageRing {
     fn drop(&mut self) {
         unsafe {
-            for i in 0..self.n_slots {
+            for i in 0..self.n_slots.min(NC_COLD_WAVE_EXPS_SSOT) {
                 let _ = (self.ctx.api.cuEventDestroy_v2)(self.ev_ready[i]);
                 let _ = (self.ctx.api.cuEventDestroy_v2)(self.ev_consumed[i]);
             }
@@ -165,7 +173,7 @@ impl NcColdStageRing {
         let mut ev_ready = vec![core::ptr::null_mut(); n_slots];
         let mut ev_consumed = vec![core::ptr::null_mut(); n_slots];
         unsafe {
-            for i in 0..n_slots {
+            for i in 0..n_slots.min(NC_COLD_WAVE_EXPS_SSOT) {
                 check_cu(
                     (ctx.api.cuEventCreate)(&mut ev_ready[i], 0x2),
                     "cuEventCreate(cold_ready)",
@@ -182,7 +190,7 @@ impl NcColdStageRing {
         let mut w2_data = Vec::with_capacity(n_slots);
         let mut w2_scale = Vec::with_capacity(n_slots);
         let mut w2_scale2 = Vec::with_capacity(n_slots);
-        for _ in 0..n_slots {
+        for _ in 0..n_slots.min(NC_COLD_WAVE_EXPS_SSOT) {
             w1_data.push(DeviceBuf::alloc_zeroed(
                 ctx,
                 NC_COLD_WAVE_EXPS * NC_W1_DATA_STRIDE,
@@ -298,12 +306,14 @@ impl NcMacroPrefillScratch {
         let base_fixed: usize = 172 * 1024 * 1024 + (NC_MACRO_IDX_SUB_B * max_ctx * 4);
         // Choose `n_stage_slots` in {8, 6, 4, 2} while keeping the desired macro window intact
         // (`#1303`: respect actual `free_bytes` even for `desired_tokens < 12288` on 16 GB GPUs!).
-        let desired_macro_b = if desired_tokens <= 4096 {
-            desired_tokens.next_multiple_of(NC_MACRO_SUB_B).min(4096)
-        } else if desired_tokens >= 12288 {
-            16384
+        let desired_macro_b = if desired_tokens <= NC_MACRO_B_SMALL_1387_SSOT {
+            desired_tokens
+                .next_multiple_of(NC_MACRO_SUB_B_SSOT)
+                .min(NC_MACRO_B_SMALL_1387_SSOT)
+        } else if desired_tokens >= NC_MACRO_B_LARGE_1387_SSOT {
+            NC_MACRO_B_XL_1387_SSOT
         } else {
-            8192
+            NC_MACRO_B_MED_1387_SSOT
         };
         let desired_macro_bytes: usize = desired_macro_b * 45 * 1024;
         let slot_bytes = NcColdStageRing::bytes_per_slot();
@@ -313,7 +323,10 @@ impl NcMacroPrefillScratch {
             let mut chosen = 2usize;
             for cand in [8usize, 6, 4, 2] {
                 let need = base_fixed + cand * slot_bytes + 48 * 1024 * 1024;
-                if free_bytes >= need + desired_macro_bytes {
+                if !nc_cursor_has_more_1387_ir(
+                    free_bytes as u64,
+                    (need + desired_macro_bytes) as u64,
+                ) {
                     chosen = cand;
                     break;
                 }
@@ -323,15 +336,20 @@ impl NcMacroPrefillScratch {
         let fixed_bytes = base_fixed + n_stage_slots * slot_bytes;
         let avail_for_macro = free_bytes.saturating_sub(fixed_bytes + 48 * 1024 * 1024);
         // Per macro token: streams(36 KiB) + latent_in/out/bf16(7.5 KiB) + top/sorted(0.16 KiB) ≈ 44 KiB
-        let max_by_vram = ((avail_for_macro / (45 * 1024)) / NC_MACRO_SUB_B) * NC_MACRO_SUB_B;
-        let auto_b = if desired_tokens <= 4096 {
-            desired_tokens.next_multiple_of(NC_MACRO_SUB_B).min(4096)
-        } else if max_by_vram >= 16384 && desired_tokens >= 12288 {
-            16384
-        } else if max_by_vram >= 8192 {
-            8192
-        } else if max_by_vram >= 4096 {
-            4096
+        let max_by_vram =
+            ((avail_for_macro / (45 * 1024)) / NC_MACRO_SUB_B_SSOT) * NC_MACRO_SUB_B_SSOT;
+        let auto_b = if desired_tokens <= NC_MACRO_B_SMALL_1387_SSOT {
+            desired_tokens
+                .next_multiple_of(NC_MACRO_SUB_B_SSOT)
+                .min(NC_MACRO_B_SMALL_1387_SSOT)
+        } else if max_by_vram >= NC_MACRO_B_XL_1387_SSOT
+            && desired_tokens >= NC_MACRO_B_LARGE_1387_SSOT
+        {
+            NC_MACRO_B_XL_1387_SSOT
+        } else if max_by_vram >= NC_MACRO_B_MED_1387_SSOT {
+            NC_MACRO_B_MED_1387_SSOT
+        } else if max_by_vram >= NC_MACRO_B_SMALL_1387_SSOT {
+            NC_MACRO_B_SMALL_1387_SSOT
         } else {
             max_by_vram.clamp(1024, 2048)
         };
@@ -438,16 +456,16 @@ fn build_moe_waves(
         tiles: Vec::with_capacity(128),
     };
 
-    for e in 0..NC_MOE_EXPERTS {
+    for e in 0..NC_NUM_EXPERTS_SSOT {
         let total_c = exp_counts[e].max(0) as usize;
-        if total_c == 0 {
+        if !nc_cursor_has_more_1387_ir(0, total_c as u64) {
             continue;
         }
         let base_off = exp_offsets[e] as usize;
         let slot_opt = match slot_of_expert {
             Some(map) => {
                 let s = map[e];
-                if s >= 0 {
+                if nc_offload_slot_resident_1387_ir((s + 1) as u64) {
                     Some(s as i32)
                 } else {
                     None
@@ -459,7 +477,7 @@ fn build_moe_waves(
         if let Some(res_slot) = slot_opt {
             let mut rem = total_c;
             let mut sub_off = 0usize;
-            while rem > 0 {
+            while nc_cursor_has_more_1387_ir(0, rem as u64) {
                 let take =
                     nc_macro_sub_batch_len_1285_ir(rem as u64, NC_WAVE_MAX_PAIRS as u64) as usize;
                 let need_tiles = take.div_ceil(64);
@@ -483,7 +501,7 @@ fn build_moe_waves(
                     cur_res.gpos.push((gbase + i) as i32);
                 }
                 let mut t = 0usize;
-                while t < take {
+                while nc_cursor_has_more_1387_ir(t as u64, take as u64) {
                     let live = (take - t).min(64);
                     cur_res.tiles.push(NcMoeWaveTileDesc {
                         local_slot: res_slot,
@@ -499,7 +517,7 @@ fn build_moe_waves(
         } else {
             let mut rem = total_c;
             let mut sub_off = 0usize;
-            while rem > 0 {
+            while nc_cursor_has_more_1387_ir(0, rem as u64) {
                 let take =
                     nc_macro_sub_batch_len_1285_ir(rem as u64, NC_WAVE_MAX_PAIRS as u64) as usize;
                 let need_tiles = take.div_ceil(64);
@@ -536,7 +554,7 @@ fn build_moe_waves(
                     cur_cold.gpos.push((gbase + i) as i32);
                 }
                 let mut t = 0usize;
-                while t < take {
+                while nc_cursor_has_more_1387_ir(t as u64, take as u64) {
                     let live = (take - t).min(64);
                     cur_cold.tiles.push(NcMoeWaveTileDesc {
                         local_slot,
@@ -551,10 +569,10 @@ fn build_moe_waves(
             }
         }
     }
-    if !cur_res.gpos.is_empty() {
+    if nc_tekken_text_nonempty_1387_ir(cur_res.gpos.len() as u64) {
         res_waves.push(cur_res);
     }
-    if !cur_cold.gpos.is_empty() {
+    if nc_tekken_text_nonempty_1387_ir(cur_cold.gpos.len() as u64) {
         cold_waves.push(cur_cold);
     }
     (res_waves, cold_waves)
@@ -585,7 +603,7 @@ impl NemoChonkGpuEngine {
         {
             // Fast path A (Stage 4C): `cuBLASLt` NVFP4 (`CUDA_R_4F_E2M1` + `VEC16_UE4M3`) TC GEMM!
             // Uses `sc.gdp_in_sub` (36 MiB, idle during FFN/accum/relu2!) as F32 scratch when out_mode != 0.
-            if b >= 64
+            if nc_macro_tc_nvfp4_eligible_1387_ir(b.max(0) as u64)
                 && (b % 16) == 0
                 && (m % 4) == 0
                 && (k % 64) == 0
@@ -618,7 +636,7 @@ impl NemoChonkGpuEngine {
                         )?;
                     }
                     // 2. Blackwell `cuBLASLt` NVFP4 TC GEMM -> F32
-                    let raw_f32_ptr = if out_mode == 0 {
+                    let raw_f32_ptr = if !nc_tekken_text_nonempty_1387_ir(out_mode.max(0) as u64) {
                         out_ptr
                     } else {
                         sc.gdp_in_sub.ptr
@@ -668,7 +686,7 @@ impl NemoChonkGpuEngine {
                     }
                 }
             }
-            if b >= 32 && (k % 64) == 0 && (k as usize) <= NC_HIDDEN_DIM {
+            if nc_macro_tc_bf16_eligible_1387_ir(b.max(0) as u64, k.max(0) as u64) {
                 // 1. Quantize `[b, k]` BF16 -> 1-term NVFP4 TC activation layout
                 {
                     let mut p_x = x_bf16_ptr;
@@ -915,7 +933,7 @@ impl NemoChonkGpuEngine {
                 stream,
             )?;
 
-            if pos_sub + sb <= NC_DSA_TOPK {
+            if !nc_dsa_use_topk_1387_ir((pos_sub + sb) as u64) {
                 // Dense causal 16-head-fused INT8 MQA (`16x` KV reuse!)
                 let mut p_qkv2 = sc.dsa_qkv_sub.ptr;
                 let mut p_kc2 = kv.k_cache.ptr;
@@ -948,7 +966,7 @@ impl NemoChonkGpuEngine {
                 // Long context (`> 2048`): GPU 2-Pass 11-bit Radix Top-2048 Lightning Indexer +
                 // 16-Head-Fused Sparse INT8 MQA (`0` host syncs, L2-resident up to `64K`!)
                 let mut off = 0usize;
-                while off < sb {
+                while nc_cursor_has_more_1387_ir(off as u64, sb as u64) {
                     let iq = (sb - off).min(NC_MACRO_IDX_SUB_B);
                     let cur_pos0 = pos_sub + off;
                     let max_seq = cur_pos0 + iq;
@@ -1090,7 +1108,7 @@ impl NemoChonkGpuEngine {
             }
         } else {
             // BF16 KV fallback (used only when `max_ctx <= 8192` and `LEANSONIC_NC_KV_INT8=0`)
-            if pos_sub + sb > NC_DSA_TOPK {
+            if nc_dsa_use_topk_1387_ir((pos_sub + sb) as u64) {
                 return Err(
                     "BF16 KV macro prefill requires INT8 KV (`LEANSONIC_NC_KV_INT8=1`) for ctx > 2048"
                         .to_string(),
@@ -1177,9 +1195,10 @@ impl NemoChonkGpuEngine {
         n_tiles: usize,
         stream: CUstream,
     ) -> Result<(), String> {
-        if n_pairs == 0 || n_tiles == 0 {
+        if !nc_macro_wave_nonempty_1387_ir(n_pairs as u64, n_tiles as u64) {
             return Ok(());
         }
+        debug_assert!(nc_macro_grid_y_valid_1387_ir(n_tiles as u64));
 
         // 1. Gather & quantize latent_in [n_pairs, 768] F32 -> NVFP4 TC layout
         {
@@ -1312,11 +1331,11 @@ impl NemoChonkGpuEngine {
             None => return Ok(()),
         };
         let n_sync = next_tok_ids.len();
-        if n_sync == 0 {
+        if !nc_cursor_has_more_1387_ir(0, n_sync as u64) {
             return Ok(());
         }
         let mut s = 0usize;
-        while s < n_sync {
+        while nc_cursor_has_more_1387_ir(s as u64, n_sync as u64) {
             let sb = (n_sync - s).min(NC_MACRO_SUB_B);
             let streams_sub = sc.streams_macro.ptr + (s * NC_STREAMS * NC_DIM * 4) as u64;
             // 1. Final Wide Read + RMSNorm -> x_sub [sb, 3072] BF16 (h_norm for MTP!)
@@ -1525,13 +1544,13 @@ impl NemoChonkGpuEngine {
             None => return Ok(()),
         };
         let n_sync = next_tok_ids.len();
-        if n_sync == 0 {
+        if !nc_cursor_has_more_1387_ir(0, n_sync as u64) {
             return Ok(());
         }
         let row_bytes = if h_is_bf16 { NC_DIM * 2 } else { NC_DIM * 4 };
         debug_assert_eq!(h_host_bytes.len(), n_sync * row_bytes);
         let mut s = 0usize;
-        while s < n_sync {
+        while nc_cursor_has_more_1387_ir(s as u64, n_sync as u64) {
             let sb = (n_sync - s).min(NC_MACRO_SUB_B);
             let h_dev_ptr = if h_is_bf16 {
                 sc.x_sub.ptr
@@ -1722,12 +1741,9 @@ impl NemoChonkGpuEngine {
         sync_mtp_kv: bool,
     ) -> Result<u32, String> {
         let total = prompt_ids.len();
-        if total == 0 {
-            return Err("empty prompt".to_string());
-        }
-        if total > self.max_ctx {
+        if !nc_prefill_ctx_valid_1387_ir(0, total as u64, self.max_ctx as u64) {
             return Err(format!(
-                "prompt length {total} exceeds engine max_ctx {}",
+                "invalid prompt length {total} for engine max_ctx {}",
                 self.max_ctx
             ));
         }
@@ -1743,14 +1759,10 @@ impl NemoChonkGpuEngine {
         sync_mtp_kv: bool,
     ) -> Result<u32, String> {
         let total = delta_ids.len();
-        if total == 0 {
-            return Err("empty delta prompt".to_string());
-        }
-        if self.pos + total > self.max_ctx {
+        if !nc_prefill_ctx_valid_1387_ir(self.pos as u64, total as u64, self.max_ctx as u64) {
             return Err(format!(
-                "prompt length {} exceeds engine max_ctx {}",
-                self.pos + total,
-                self.max_ctx
+                "invalid delta prompt length {total} at pos {} for engine max_ctx {}",
+                self.pos, self.max_ctx
             ));
         }
         self.prompt_history.extend_from_slice(delta_ids);
@@ -1795,7 +1807,7 @@ impl NemoChonkGpuEngine {
         let h2d = self.ctx.h2d_stream;
         let mut offset = 0usize;
 
-        while offset < total {
+        while nc_cursor_has_more_1387_ir(offset as u64, total as u64) {
             let cur_b = (total - offset).min(sc.b_macro);
             let pos0 = self.pos;
             let is_last_macro = offset + cur_b == total;
@@ -1836,8 +1848,8 @@ impl NemoChonkGpuEngine {
                 }
 
                 // 2. Process all 40 blocks across the entire `cur_b` macro-chunk!
-                let n_blocks = self.blocks.len();
-                for bi in 0..n_blocks {
+                let n_blocks = self.blocks.len().min(NC_NUM_BLOCKS_SSOT);
+                for bi in 0..n_blocks.min(NC_NUM_BLOCKS_SSOT) {
                     let attn_conn = self.blocks[bi].attn_conn;
                     let attn_norm_ptr = self.blocks[bi].attn_norm_w.ptr;
 
@@ -1852,7 +1864,7 @@ impl NemoChonkGpuEngine {
 
                             // Sub-chunked shortcut read + w_gate_down + topk10 + extract_latent_in
                             let mut s = 0usize;
-                            while s < cur_b {
+                            while nc_cursor_has_more_1387_ir(s as u64, cur_b as u64) {
                                 let sb = (cur_b - s).min(NC_MACRO_SUB_B);
                                 let str_s =
                                     sc.streams_macro.ptr + (s * NC_STREAMS * NC_DIM * 4) as u64;
@@ -1965,7 +1977,7 @@ impl NemoChonkGpuEngine {
                                 NC_MOE_EXPERTS,
                             );
                             let mut acc_off = 0i32;
-                            for e in 0..NC_MOE_EXPERTS {
+                            for e in 0..NC_NUM_EXPERTS_SSOT {
                                 offsets[e] = acc_off;
                                 acc_off += counts[e];
                             }
@@ -2030,7 +2042,7 @@ impl NemoChonkGpuEngine {
 
                     // 2b. Mixer (GDP r=3 or DSA INT8 Sparse MQA) in `sub_b = 512` chunks
                     let mut s = 0usize;
-                    while s < cur_b {
+                    while nc_cursor_has_more_1387_ir(s as u64, cur_b as u64) {
                         let sb = (cur_b - s).min(NC_MACRO_SUB_B);
                         let str_s = sc.streams_macro.ptr + (s * NC_STREAMS * NC_DIM * 4) as u64;
                         self.launch_wide_read_macro(
@@ -2099,7 +2111,7 @@ impl NemoChonkGpuEngine {
                                     )?;
                                 }
                                 let use_wy_gdp = self.use_wy_gdp;
-                                if use_wy_gdp && sb >= 16 {
+                                if nc_macro_wy_gdp_eligible_1387_ir(use_wy_gdp, sb as u64) {
                                     // Stage 4C Chunked WY TF32 Tensor Core GDP r=3 (C=16, 32 steps vs 512!)
                                     // Reuses `sc.wave_mid_bf16` (32 MiB, idle during Mixer) for `W/U/T/G` (`<= 29.3 MiB`).
                                     let n_chunks = (sb as u32).div_ceil(16);
@@ -2216,13 +2228,13 @@ impl NemoChonkGpuEngine {
                     // Issue `#1348` (`#1262` cross-model rollout): on non-final macro-chunks when
                     // MTP KV sync is inactive, break right after Block-39 DSA KV/Indexer write
                     // (0-ULP exact, skips Block-39 Dense FFN `w1/w2` + writeback on dead streams).
-                    let skip_final_dense = self.prefill_early_stop
-                        && crate::generated_low_ir::nc_prefill_skip_final_dense_1348_ir(
+                    if self.prefill_early_stop
+                        && nc_prefill_skip_final_dense_1348_ir(
                             bi as u64,
                             is_last_macro,
                             sync_mtp_kv && self.mtp.is_some(),
-                        );
-                    if skip_final_dense {
+                        )
+                    {
                         break;
                     }
 
@@ -2231,7 +2243,7 @@ impl NemoChonkGpuEngine {
                         FfnGpu::None => {}
                         FfnGpu::Dense(dense) => {
                             let mut s = 0usize;
-                            while s < cur_b {
+                            while nc_cursor_has_more_1387_ir(s as u64, cur_b as u64) {
                                 let sb = (cur_b - s).min(NC_MACRO_SUB_B);
                                 let str_s =
                                     sc.streams_macro.ptr + (s * NC_STREAMS * NC_DIM * 4) as u64;
@@ -2330,12 +2342,12 @@ impl NemoChonkGpuEngine {
                                 tile_cursor += cw.tiles.len();
                                 cold_spans.push((g_off, cw.gpos.len(), t_off, cw.tiles.len()));
                             }
-                            if tile_cursor > NC_LAYER_MAX_TILES {
+                            if nc_macro_layer_tiles_overflow_1387_ir(tile_cursor as u64) {
                                 return Err(format!(
                                     "layer MoE tile count {tile_cursor} exceeds NC_LAYER_MAX_TILES {NC_LAYER_MAX_TILES}"
                                 ));
                             }
-                            if gpos_cursor > 0 {
+                            if nc_cursor_has_more_1387_ir(0, gpos_cursor as u64) {
                                 check_cu(
                                     (self.ctx.api.cuMemcpyHtoDAsync_v2)(
                                         sc.layer_wave_gpos.ptr,
@@ -2346,7 +2358,7 @@ impl NemoChonkGpuEngine {
                                     "HtoD(layer_wave_gpos)",
                                 )?;
                             }
-                            if tile_cursor > 0 {
+                            if nc_cursor_has_more_1387_ir(0, tile_cursor as u64) {
                                 check_cu(
                                     (self.ctx.api.cuMemcpyHtoDAsync_v2)(
                                         sc.layer_wave_tiles.ptr,
@@ -2395,7 +2407,11 @@ impl NemoChonkGpuEngine {
                                         ct_len,
                                         stream,
                                     )?;
-                                    if cw + ns < n_cold {
+                                    if nc_macro_cold_prefetch_has_next_1387_ir(
+                                        cw as u64,
+                                        ns as u64,
+                                        n_cold as u64,
+                                    ) {
                                         check_cu(
                                             (self.ctx.api.cuEventRecord)(
                                                 stage.ev_consumed[buf_idx],
@@ -2419,7 +2435,13 @@ impl NemoChonkGpuEngine {
                                     }
                                     // Interleave resident wave(s) while `h2d_stream` streams future cold waves!
                                     let target_rw = ((cw + 1) * n_res) / n_cold.max(1);
-                                    while rw_idx < target_rw && rw_idx < n_res {
+                                    while nc_cursor_has_more_1387_ir(
+                                        rw_idx as u64,
+                                        target_rw as u64,
+                                    ) && nc_cursor_has_more_1387_ir(
+                                        rw_idx as u64,
+                                        n_res as u64,
+                                    ) {
                                         let (rg_off, rg_len, rt_off, rt_len) = res_spans[rw_idx];
                                         self.run_moe_wave_tc(
                                             sc,
@@ -2439,7 +2461,7 @@ impl NemoChonkGpuEngine {
                                     }
                                 }
                             }
-                            while rw_idx < n_res {
+                            while nc_cursor_has_more_1387_ir(rw_idx as u64, n_res as u64) {
                                 let (rg_off, rg_len, rt_off, rt_len) = res_spans[rw_idx];
                                 self.run_moe_wave_tc(
                                     sc,
@@ -2483,7 +2505,7 @@ impl NemoChonkGpuEngine {
 
                             // Sub-chunked Shared Expert + routed_up_proj (accum) + Wide Write!
                             let mut s = 0usize;
-                            while s < cur_b {
+                            while nc_cursor_has_more_1387_ir(s as u64, cur_b as u64) {
                                 let sb = (cur_b - s).min(NC_MACRO_SUB_B);
                                 let str_s =
                                     sc.streams_macro.ptr + (s * NC_STREAMS * NC_DIM * 4) as u64;
@@ -2548,7 +2570,7 @@ impl NemoChonkGpuEngine {
                     } else {
                         cur_b
                     };
-                    if n_sync > 0 {
+                    if nc_cursor_has_more_1387_ir(0, n_sync as u64) {
                         self.sync_mtp_kv_macro_batch(
                             sc,
                             &prompt_ids[offset + 1..offset + 1 + n_sync],
@@ -2563,7 +2585,7 @@ impl NemoChonkGpuEngine {
                 offset += cur_b;
 
                 // 4. On last macro-chunk, compute final readout + LM Head + Argmax on the LAST token!
-                if is_last_macro {
+                if nc_prefill_is_last_chunk_1387_ir(offset as u64, total as u64) {
                     let last_stream_ptr =
                         sc.streams_macro.ptr + ((cur_b - 1) * NC_STREAMS * NC_DIM * 4) as u64;
                     self.launch_wide_read_macro(

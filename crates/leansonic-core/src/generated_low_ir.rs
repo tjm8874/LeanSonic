@@ -8241,6 +8241,662 @@ pub const fn check_backlog_ratchet_1374_ir(required_mask: u64, implemented_mask:
     ((((required_mask) & (((required_mask) ^ (((required_mask) & (((implemented_mask) | (known_backlog_mask))))))))) == (0u64))
 }
 
+/// SSOT #1387: fail-closed MXFP8 dense quantization shape guard (k > 0, k % 32 == 0, raw_len == m*k*2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_dense_quant_mxfp8_valid_1387_ir(m: u64, k: u64, raw_len: u64) -> bool {
+    (((0u64) < (k)) && ((((match (k).checked_rem(32u64) { Some(v) => v, None => 0u64 })) == (0u64)) && ((raw_len) == (((m).saturating_mul(k)).saturating_mul(2u64)))))
+}
+
+/// SSOT #1387: validates MXFP8 per-block qscale byte length == m * (k / 32) * 4.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_dense_quant_mxfp8_qscale_valid_1387_ir(m: u64, k: u64, qs_len: u64) -> bool {
+    ((qs_len) == (((m).saturating_mul((match (k).checked_div(32u64) { Some(v) => v, None => 0u64 }))).saturating_mul(4u64)))
+}
+
+/// SSOT #1387: fail-closed NVFP4 dense quantization shape guard (k > 0, k % 16 == 0, raw_len == m*k*2).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_dense_quant_nvfp4_valid_1387_ir(m: u64, k: u64, raw_len: u64) -> bool {
+    (((0u64) < (k)) && ((((match (k).checked_rem(16u64) { Some(v) => v, None => 0u64 })) == (0u64)) && ((raw_len) == (((m).saturating_mul(k)).saturating_mul(2u64)))))
+}
+
+/// SSOT #1387: resolves effective NcDenseQuantMode (0=Bf16, 1=Mxfp8, 2=Nvfp4; qscale forces Mxfp8; mode 3 uses Mxfp8 on LM head else Nvfp4).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_dense_quant_eff_mode_1387_ir(mode_code: u64, is_lm_head: bool, has_qscale: bool) -> u64 {
+    (if has_qscale { 1u64 } else { (if ((mode_code) == (3u64)) { (if is_lm_head { 1u64 } else { 2u64 }) } else { ({ let _a = mode_code; let _b = 2u64; if _a <= _b { _a } else { _b } }) }) })
+}
+
+/// SSOT #1387: IEEE round-to-nearest-even carry predicate for FP8 E4M3 quantization.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_e4m3_round_up_1387_ir(rem: u64, half: u64, man: u64) -> bool {
+    (((half) < (rem)) || (((rem) == (half)) && (((match (man).checked_rem(2u64) { Some(v) => v, None => 0u64 })) != (0u64))))
+}
+
+/// SSOT #1387: detects FP8 E4M3FN saturation ceiling (exp >= 15 && man >= 7 -> 0x7E).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_e4m3_is_sat_1387_ir(exp_e4: u64, man: u64) -> bool {
+    (((15u64) <= (exp_e4)) && ((7u64) <= (man)))
+}
+
+/// SSOT #1387: detects E4M3 3-bit mantissa carry overflow (man == 8).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_e4m3_man_carry_1387_ir(man: u64) -> bool {
+    ((man) == (8u64))
+}
+
+/// SSOT #1387: bounded loop cursor guard (cursor < total) preventing underflow or OOB iteration.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_cursor_has_more_1387_ir(cursor: u64, total: u64) -> bool {
+    ((cursor) < (total))
+}
+
+/// SSOT #1387: fail-closed slot residency check (slot_plus1 > 0 iff signed slot >= 0).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_offload_slot_resident_1387_ir(slot_plus1: u64) -> bool {
+    ((0u64) < (slot_plus1))
+}
+
+/// SSOT #1387: detects offload slot exhaustion when unique requested experts exceed cap_slots.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_offload_need_spill_1387_ir(unique_req: u64, cap_slots: u64) -> bool {
+    ((cap_slots) < (unique_req))
+}
+
+/// SSOT #1387: strict Clock-LFU eviction victim ordering (score < best_score).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_offload_evict_better_1387_ir(score: u64, best_score: u64) -> bool {
+    ((score) < (best_score))
+}
+
+/// SSOT #1387: gates elastic VRAM sampling on enabled && cooldown_rem == 0.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_offload_elastic_should_sample_1387_ir(enabled: bool, cooldown_rem: u64) -> bool {
+    (enabled && ((cooldown_rem) == (0u64)))
+}
+
+/// SSOT #1387: fail-closed VMM shrink guard requiring vmm_backed && target < cap_slots.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_offload_elastic_can_shrink_1387_ir(target: u64, cap_slots: u64, vmm_backed: bool) -> bool {
+    (vmm_backed && ((target) < (cap_slots)))
+}
+
+/// SSOT #1387: fail-closed VMM grow guard requiring vmm_backed && cap_slots < target.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_offload_elastic_can_grow_1387_ir(target: u64, cap_slots: u64, vmm_backed: bool) -> bool {
+    (vmm_backed && ((cap_slots) < (target)))
+}
+
+/// SSOT #1387: enables hybrid AVX2 CPU cold-expert path when cpu_cold_moe && b <= 4 && pointers valid.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_offload_cpu_cold_eligible_1387_ir(cpu_cold_moe: bool, b: u64, has_ptrs: bool) -> bool {
+    (cpu_cold_moe && (((b) <= (4u64)) && has_ptrs))
+}
+
+/// SSOT #1387: bounds background promotion queue to q_len < bg_max when no synchronous PCIe promotion fired.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_offload_bg_promote_allow_1387_ir(pcie_promoted: u64, q_len: u64, bg_max: u64) -> bool {
+    (((pcie_promoted) == (0u64)) && ((q_len) < (bg_max)))
+}
+
+/// SSOT #1387: background promotion hysteresis guard (victim_hits == 0 || cold_hits >= max(victim_hits, 2)).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_offload_bg_promote_worthy_1387_ir(cold_hits: u64, victim_hits: u64) -> bool {
+    (((victim_hits) == (0u64)) || ((({ let _a = victim_hits; let _b = 2u64; if _a >= _b { _a } else { _b } })) <= (cold_hits)))
+}
+
+/// SSOT #1387: activates resident-first dual-split when mode == 2 and 0 < pcie_promoted < u_cnt.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_offload_dual_split_active_1387_ir(dual_split_mode: u64, pcie_promoted: u64, u_cnt: u64) -> bool {
+    (((dual_split_mode) == (2u64)) && (((0u64) < (pcie_promoted)) && ((pcie_promoted) < (u_cnt))))
+}
+
+/// SSOT #1387: synchronizes H2D DMA before MoE unless deferred for resident-first split.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_offload_wait_dma_before_moe_1387_ir(had_blocking_dma: bool, defer_split: bool) -> bool {
+    (had_blocking_dma && (!(defer_split)))
+}
+
+/// SSOT #1387: checks whether all 64 MoE experts fit resident in VRAM (cache_slots >= 64).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_offload_all_resident_1387_ir(cache_slots: u64) -> bool {
+    ((64u64) <= (cache_slots))
+}
+
+/// SSOT #1387: fail-closed prefill range guard (total > 0 && pos + total <= max_ctx).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_prefill_ctx_valid_1387_ir(pos: u64, total: u64, max_ctx: u64) -> bool {
+    (((0u64) < (total)) && (((pos).saturating_add(total)) <= (max_ctx)))
+}
+
+/// SSOT #1387: switches DSA from dense causal attention to Top-2048 sparse indexer when seq_len > 2048.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_dsa_use_topk_1387_ir(seq_len: u64) -> bool {
+    ((2048u64) < (seq_len))
+}
+
+/// SSOT #1387: selects Split-KV DSA attention when attended keys >= 256.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_dsa_use_split_kv_1387_ir(n_attend: u64) -> bool {
+    ((256u64) <= (n_attend))
+}
+
+/// SSOT #1387: routes macro-prefill NVFP4 linear projection to cuBLASLt Tensor Core when b >= 64.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_macro_tc_nvfp4_eligible_1387_ir(b: u64) -> bool {
+    ((64u64) <= (b))
+}
+
+/// SSOT #1387: routes macro-prefill BF16 projection to TC kernel when b >= 32, k % 64 == 0, k <= 12288.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_macro_tc_bf16_eligible_1387_ir(b: u64, k: u64) -> bool {
+    (((32u64) <= (b)) && ((((match (k).checked_rem(64u64) { Some(v) => v, None => 0u64 })) == (0u64)) && ((k) <= (12288u64))))
+}
+
+/// SSOT #1387: guards MoE wave kernel launch against empty pair/tile dispatch.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_macro_wave_nonempty_1387_ir(n_pairs: u64, n_tiles: u64) -> bool {
+    (((0u64) < (n_pairs)) && ((0u64) < (n_tiles)))
+}
+
+/// SSOT #1387: selects WY-chunked GDP macro prefill kernel when enabled && sb >= 16.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_macro_wy_gdp_eligible_1387_ir(use_wy: bool, sb: u64) -> bool {
+    (use_wy && ((16u64) <= (sb)))
+}
+
+/// SSOT #1387: fail-closed guard checking layer MoE tile cursor against NC_LAYER_MAX_TILES (1024).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_macro_layer_tiles_overflow_1387_ir(tile_cursor: u64) -> bool {
+    ((1024u64) < (tile_cursor))
+}
+
+/// SSOT #1387: fail-closed CUDA grid.y hardware ceiling guard (1 <= grid_y <= 65535).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_macro_grid_y_valid_1387_ir(grid_y: u64) -> bool {
+    (((0u64) < (grid_y)) && ((grid_y) <= (65535u64)))
+}
+
+/// SSOT #1387: guards asynchronous next cold-wave H2D prefetch (cw + n_slots < n_cold).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_macro_cold_prefetch_has_next_1387_ir(cw: u64, n_slots: u64, n_cold: u64) -> bool {
+    (((cw).saturating_add(n_slots)) < (n_cold))
+}
+
+/// SSOT #1387: guards verify checkpoint reallocation strictly when cur_cap < need_cap.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_verify_ckpt_needs_grow_1387_ir(need_cap: u64, cur_cap: u64) -> bool {
+    ((cur_cap) < (need_cap))
+}
+
+/// SSOT #1387: fail-closed verify commit/rollback bounds check (last_b > 0 && accepted_row < last_b).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_verify_commit_valid_1387_ir(last_b: u64, accepted_row: u64) -> bool {
+    (((0u64) < (last_b)) && ((accepted_row) < (last_b)))
+}
+
+/// SSOT #1387: enables CertHead on MTP draft LM head when active and adaptive early-stop margin is unused.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_mtp_cert_head_eligible_1387_ir(cert_head_active: bool, adaptive_tau_zero: bool) -> bool {
+    (cert_head_active && adaptive_tau_zero)
+}
+
+/// SSOT #1387: validates Tekken v15 byte-level BPE base vocabulary (>= 256 entries).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_tekken_vocab_valid_1387_ir(encoder_len: u64) -> bool {
+    ((256u64) <= (encoder_len))
+}
+
+/// SSOT #1387: dispatches heap-based O(N log N) BPE merge when piece_len >= 128 bytes.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_tekken_use_long_merge_1387_ir(piece_len: u64) -> bool {
+    ((128u64) <= (piece_len))
+}
+
+/// SSOT #1387: BPE merge loop guard (parts_len > 1) ensuring parts_len - 1 cannot underflow.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_tekken_bpe_can_merge_1387_ir(parts_len: u64) -> bool {
+    ((1u64) < (parts_len))
+}
+
+/// SSOT #1387: RFC 8259 control character escape guard (codepoint < 0x20).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_tekken_json_ctrl_escape_1387_ir(codepoint: u64) -> bool {
+    ((codepoint) < (32u64))
+}
+
+/// SSOT #1387: base64 accumulator byte emission guard (bits >= 8).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_tekken_base64_emit_byte_1387_ir(bits: u64) -> bool {
+    ((8u64) <= (bits))
+}
+
+/// SSOT #1387: fail-closed grammar token candidate check (cand < vocab && allowed).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_serve_grammar_cand_valid_1387_ir(cand: u64, vocab: u64, allowed: bool) -> bool {
+    (((cand) < (vocab)) && allowed)
+}
+
+/// SSOT #1387: routes prefix restore through pinned GDP slot when valid and not LegacySync.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_serve_prefix_pinned_eligible_1387_ir(slot_valid: bool, is_legacy_sync: bool) -> bool {
+    (slot_valid && (!(is_legacy_sync)))
+}
+
+/// SSOT #1387: gates prefix cache save on allow_reuse && !exact_resend_hit && !cancelled.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_serve_save_prefix_eligible_1387_ir(allow_reuse: bool, exact_resend_hit: bool, cancelled: bool) -> bool {
+    (allow_reuse && ((!(exact_resend_hit)) && (!(cancelled))))
+}
+
+/// SSOT #1387: advances JSON grammar state only on visible non-think tokens.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_serve_grammar_track_visible_1387_ir(in_reasoning: bool, tok: u64) -> bool {
+    ((!(in_reasoning)) && (((tok) != (32u64)) && ((tok) != (33u64))))
+}
+
+/// SSOT #1387: fail-closed single-token decode position bound (pos < max_ctx).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_decode_pos_valid_1387_ir(pos: u64, max_ctx: u64) -> bool {
+    ((pos) < (max_ctx))
+}
+
+/// SSOT #1387: guards CUDA-graph single-token decode (use_graph && graph_synced && pos < 2048).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_decode_graph_eligible_1387_ir(use_graph: bool, graph_synced: bool, pos: u64) -> bool {
+    (use_graph && (graph_synced && ((pos) < (2048u64))))
+}
+
+/// SSOT #1387: fail-closed batch forward bounds (b > 0, pos0+b <= max_ctx, non-verify <= 2048).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_batch_ctx_valid_1387_ir(pos0: u64, b: u64, max_ctx: u64, is_verify: bool) -> bool {
+    (((0u64) < (b)) && ((((pos0).saturating_add(b)) <= (max_ctx)) && (is_verify || (((pos0).saturating_add(b)) <= (2048u64)))))
+}
+
+/// SSOT #1387: dispatches 2-row BF16 GEMV when b == 1, m >= 3072, m % 16 == 0.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_bf16_gemv_m1_fast_1387_ir(b: u64, m: u64) -> bool {
+    (((b) == (1u64)) && (((3072u64) <= (m)) && (((match (m).checked_rem(16u64) { Some(v) => v, None => 0u64 })) == (0u64))))
+}
+
+/// SSOT #1387: dispatches single-read weight-sharing GEMV for 2 <= b <= 4.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_small_batch_wshare_1387_ir(b: u64) -> bool {
+    (((2u64) <= (b)) && ((b) <= (4u64)))
+}
+
+/// SSOT #1387: adaptive warps/CTA schedule (m <= 256 -> 1, m <= 1536 -> 4, else 8).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_gemv_warps_per_cta_1387_ir(m: u64) -> u64 {
+    (if ((m) <= (256u64)) { 1u64 } else { (if ((m) <= (1536u64)) { 4u64 } else { 8u64 }) })
+}
+
+/// SSOT #1387: dispatches 2-row NVFP4 GEMV when b == 1, m >= 3072, m % 16 == 0, k <= 4096.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_nvfp4_gemv_m1_fast_1387_ir(b: u64, m: u64, k: u64) -> bool {
+    ((((b) == (1u64)) && (((3072u64) <= (m)) && (((match (m).checked_rem(16u64) { Some(v) => v, None => 0u64 })) == (0u64)))) && ((k) <= (4096u64)))
+}
+
+/// SSOT #1387: dispatches weight-sharing NVFP4 GEMV when 2 <= b <= 4, m >= 3072, m % 16 == 0, k <= 4096.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_nvfp4_gemv_small_batch_1387_ir(b: u64, m: u64, k: u64) -> bool {
+    ((((2u64) <= (b)) && ((b) <= (4u64))) && (((3072u64) <= (m)) && ((((match (m).checked_rem(16u64) { Some(v) => v, None => 0u64 })) == (0u64)) && ((k) <= (4096u64)))))
+}
+
+/// SSOT #1387: routes BF16 batched linear to cuBLASLt when b >= 8.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_bf16_batch_use_lt_1387_ir(b: u64) -> bool {
+    ((8u64) <= (b))
+}
+
+/// SSOT #1387: routes small-batch linear (b <= 4) to custom GEMV kernel.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_batch_use_gemv_1387_ir(b: u64) -> bool {
+    ((b) <= (4u64))
+}
+
+/// SSOT #1387: enables MoE expert deduplication for speculative verify batches (2 <= b <= 32).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_batch_use_verify_dedup_1387_ir(b: u64) -> bool {
+    (((2u64) <= (b)) && ((b) <= (32u64)))
+}
+
+/// SSOT #1387: safe next-block lookahead index guard (bi + 1 < n_blocks).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_block_has_next_1387_ir(bi: u64, n_blocks: u64) -> bool {
+    (((bi).saturating_add(1u64)) < (n_blocks))
+}
+
+/// SSOT #1387: verifies NemoChonk-Nano hybrid topology (32 GDP, 8 DSA, 28 MoE).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_model_layer_counts_valid_1387_ir(gdp: u64, dsa: u64, moe: u64) -> bool {
+    (((gdp) == (32u64)) && (((dsa) == (8u64)) && ((moe) == (28u64))))
+}
+
+/// SSOT #1387: enables batched fast-prefill chunk when rem >= 4 && max_fast >= 4.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_fast_prefill_chunk_eligible_1387_ir(rem: u64, max_fast: u64) -> bool {
+    (((4u64) <= (rem)) && ((4u64) <= (max_fast)))
+}
+
+/// SSOT #1387: guards elastic VRAM resize strictly to offloaded engines with target_slots != cur_slots.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_elastic_resize_needed_1387_ir(is_offloaded: bool, target_slots: u64, cur_slots: u64) -> bool {
+    (is_offloaded && ((target_slots) != (cur_slots)))
+}
+
+/// SSOT #1387: verifies wide-residual connection arity == 3 for read, return, and weight vectors.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_wide_conn_valid_1387_ir(r_len: u64, ret_len: u64, w_len: u64) -> bool {
+    (((r_len) == (3u64)) && (((ret_len) == (3u64)) && ((w_len) == (3u64))))
+}
+
+/// SSOT #1387: gates CertHead verify batch launch strictly to enabled && 1 <= b <= 16.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_cert_head_verify_eligible_1387_ir(enabled: bool, b: u64) -> bool {
+    (enabled && (((0u64) < (b)) && ((b) <= (16u64))))
+}
+
+/// SSOT #1387: guards 8-row unrolled NVFP4 LM-head batch loop (b - off >= 8).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_nvfp4_batch_has8_1387_ir(b: u64, off: u64) -> bool {
+    ((8u64) <= ((b).saturating_sub(off)))
+}
+
+/// SSOT #1387: exact FP4 E2M1 magnitude nibble (0..=7) from floor(4 * |x|) over quarter-integer midpoints.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_e2m1_mag_from_q4_1387_ir(q4: u64) -> u64 {
+    (if ((q4) < (1u64)) { 0u64 } else { (if ((q4) < (3u64)) { 1u64 } else { (if ((q4) < (5u64)) { 2u64 } else { (if ((q4) < (7u64)) { 3u64 } else { (if ((q4) < (10u64)) { 4u64 } else { (if ((q4) < (14u64)) { 5u64 } else { (if ((q4) < (20u64)) { 6u64 } else { 7u64 }) }) }) }) }) }) })
+}
+
+/// SSOT #1387: non-zero denominator guard preventing divide-by-zero in telemetry rates.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_ratio_denom_valid_1387_ir(denom: u64) -> bool {
+    ((0u64) < (denom))
+}
+
+/// SSOT #1387: DualSlot O(1) swap action predicate (action == 0).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_rollback_is_swap_1387_ir(action: u64) -> bool {
+    ((action) == (0u64))
+}
+
+/// SSOT #1387: compact GDP replay commit action predicate (action == 1).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_rollback_is_replay_1387_ir(action: u64) -> bool {
+    ((action) == (1u64))
+}
+
+/// SSOT #1387: guards offloaded GPU MoE dispatch on gpu_uniq_cnt > 0.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_offload_has_gpu_work_1387_ir(gpu_uniq_cnt: u64) -> bool {
+    ((0u64) < (gpu_uniq_cnt))
+}
+
+/// SSOT #1387: routes offload wave to hybrid CPU+PCIe path when cpu_cold_moe && b <= 4 && (misses - k_pcie) <= cpu_max_misses.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_offload_route_hybrid_1387_ir(cpu_cold_moe: bool, b: u64, unique_misses: u64, k_pcie: u64, cpu_max_misses: u64) -> bool {
+    (cpu_cold_moe && (((b) <= (4u64)) && (((unique_misses).saturating_sub(k_pcie)) <= (cpu_max_misses))))
+}
+
+/// SSOT #1387: enables shortcut MoE router lookahead strictly when lookahead && is_offloaded.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_offload_lookahead_active_1387_ir(lookahead: bool, is_offloaded: bool) -> bool {
+    (lookahead && is_offloaded)
+}
+
+/// SSOT #1387: synchronizes lookahead W2 DMA strictly when offloaded && lookahead_fired && had_blocking_dma.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_offload_dma_wait_lookahead_1387_ir(m_is_off: bool, lookahead_fired: bool, had_blocking_dma: bool) -> bool {
+    (m_is_off && (lookahead_fired && had_blocking_dma))
+}
+
+/// SSOT #1387: dispatches macro-chunked prefill when !disable && (len >= 128 || end_pos > 2048 || force).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_prefill_use_macro_1387_ir(disable_macro: bool, force_macro: bool, len: u64, end_pos: u64) -> bool {
+    ((!(disable_macro)) && (((128u64) <= (len)) || (((2048u64) < (end_pos)) || force_macro)))
+}
+
+/// SSOT #1387: skips 262K LM head during KV-only history sync (!compute_logits).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_mtp_skip_logits_1387_ir(compute_logits: bool) -> bool {
+    (!(compute_logits))
+}
+
+/// SSOT #1387: bounds MTP depth telemetry bucket index to d < 3.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_mtp_depth_idx_valid_1387_ir(d: u64) -> bool {
+    ((d) < (3u64))
+}
+
+/// SSOT #1387: checks MTP KV prefix bridge readiness (use_mtp && pos > 0 && mtp_kv_pos + 1 == pos).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_mtp_bridge_kv_ready_1387_ir(use_mtp: bool, pos: u64, mtp_kv_pos: u64) -> bool {
+    (use_mtp && (((0u64) < (pos)) && (((mtp_kv_pos).saturating_add(1u64)) == (pos))))
+}
+
+/// SSOT #1387: falls back to single-token decode when rem <= 1 || !can_spec.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_mtp_step_fallback_solo_1387_ir(rem: u64, can_spec: bool) -> bool {
+    (((rem) <= (1u64)) || (!(can_spec)))
+}
+
+/// SSOT #1387: selects single-token DSA KV store kernel when b == 1.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_dsa_kv_store_single_1387_ir(b: u64) -> bool {
+    ((b) == (1u64))
+}
+
+/// SSOT #1387: launches Split-KV MQA reduction pass strictly when n_splits > 1.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_dsa_mqa_needs_reduce_1387_ir(n_splits: u64) -> bool {
+    ((1u64) < (n_splits))
+}
+
+/// SSOT #1387: non-empty text/slice length guard (len > 0).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_tekken_text_nonempty_1387_ir(len: u64) -> bool {
+    ((0u64) < (len))
+}
+
+/// SSOT #1387: inserts system turn separator strictly when both accumulated buffer and turn content are non-empty.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_tekken_turn_emit_sep_1387_ir(buf_len: u64, content_len: u64) -> bool {
+    (((0u64) < (buf_len)) && ((0u64) < (content_len)))
+}
+
+/// SSOT #1387: Tekken pre-tokenizer trailing-space split guard (ws_end < s_len && prev_ws_end > 0).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_tekken_ws_split_prev_1387_ir(ws_end: u64, s_len: u64, prev_ws_end: u64) -> bool {
+    (((ws_end) < (s_len)) && ((0u64) < (prev_ws_end)))
+}
+
+/// SSOT #1387: gates reasoning-budget enforcement to in_reasoning && tok != TOK_THINK_END && has_budget.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_serve_budget_check_active_1387_ir(in_reasoning: bool, tok: u64, has_budget: bool) -> bool {
+    (in_reasoning && (((tok) != (33u64)) && has_budget))
+}
+
+/// SSOT #1387: checks single-token budget acceptance (take == 1).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_serve_take_one_1387_ir(take: u64) -> bool {
+    ((take) == (1u64))
+}
+
+/// SSOT #1387: identifies LegacySync prefix copy mode (mode_code == 0).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_prefix_copy_is_legacy_1387_ir(mode_code: u64) -> bool {
+    ((mode_code) == (0u64))
+}
+
+/// SSOT #1387: identifies final prefill chunk (end_off == total) for readout + LM head emission.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_prefill_is_last_chunk_1387_ir(end_off: u64, total: u64) -> bool {
+    ((end_off) == (total))
+}
+
 /// Caps speculative draft width k by rem_new - 1 and (when thinking with budget) rem_budget - 1 (#1210).
 #[inline]
 #[rustfmt::skip]
