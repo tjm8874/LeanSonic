@@ -544,6 +544,64 @@ def irInklingChannelNextAnswerCompleteWithTools1405Fn : FnDecl :=
       , ("tools_active", .bool) ]
     body := .retBool irInklingChannelNextAnswerCompleteWithTools1405Expr }
 
+-- ============================================================================
+-- 2j. `#1406` NemoChonk Grammar-Masked 2-Row NVFP4 LM Head Warp-Skip SSOT
+-- ============================================================================
+
+def ncNvfp4MaskedGemvRowsPerCta1406 : Nat := 16
+def ncNvfp4MaskedGemvRowsPerWarp1406 : Nat := 2
+def ncNvfp4MaskedGemvWarpsPerCta1406 : Nat := 8
+def ncNvfp4MaskedGemvTotalPairs1406 : Nat := 131072
+def ncNvfp4MaskedGemvMaxPairs1406 : Nat := 65536
+def ncNvfp4MaskedGemvNumCtas1406 : Nat := 16384
+def ncNvfp4MaskedGemvPairBytes1406 : Nat := 3464
+
+def irNcNvfp4MaskedGemvEligible1406Expr : BoolExpr :=
+  .and (.var "enabled")
+    (.and (.var "is_output_nvfp4")
+      (.and (.le (.var "active_pairs") (.var "max_pairs"))
+        (.and (.le (.var "max_pairs") (.lit ncNvfp4MaskedGemvTotalPairs1406))
+          (.and (.eq (.var "vocab_size") (.lit ncArgmaxVocab1368))
+            (.and (.eq (.var "mask_words") (.lit ncGrammarMaskWords1381))
+              (.and (.le (.lit ncGrammarMaskBytes1381) (.var "mask_buf_bytes"))
+                (.and (.le (.lit ncGrammarPartialBytes1381) (.var "out_buf_bytes"))
+                  (.and (.eq (.var "mask_ptr_mod8") (.lit 0))
+                    (.eq (.var "out_ptr_mod8") (.lit 0))))))))))
+
+def irNcNvfp4MaskedGemvEligible1406Fn : FnDecl :=
+  { name := "nc_nvfp4_masked_gemv_eligible_1406_ir"
+    doc := "SSOT #1406: allow grammar-mask-aware 2-row NVFP4 LM head warp-skip iff enabled, effective output_weight is NVFP4, active_pairs <= max_pairs <= 131072, vocab=262144, mask_words=8192, and borrowed DSA scratch buffers meet size/8B alignment."
+    params :=
+      [ ("enabled", .bool)
+      , ("is_output_nvfp4", .bool)
+      , ("active_pairs", .u64)
+      , ("max_pairs", .u64)
+      , ("vocab_size", .u64)
+      , ("mask_words", .u64)
+      , ("mask_buf_bytes", .u64)
+      , ("out_buf_bytes", .u64)
+      , ("mask_ptr_mod8", .u64)
+      , ("out_ptr_mod8", .u64) ]
+    body := .retBool irNcNvfp4MaskedGemvEligible1406Expr }
+
+def irNcNvfp4MaskedGemvWordIdx1406Expr : U64Expr :=
+  .div (.var "cta") (.lit 2)
+
+def irNcNvfp4MaskedGemvWordIdx1406Fn : FnDecl :=
+  { name := "nc_nvfp4_masked_gemv_word_idx_1406_ir"
+    doc := "SSOT #1406: u32 allow_words index read by CTA `cta` (16 rows/CTA -> 2 CTAs/u32 word)."
+    params := [("cta", .u64)]
+    body := .retU64 irNcNvfp4MaskedGemvWordIdx1406Expr }
+
+def irNcNvfp4MaskedGemvHalfShift1406Expr : U64Expr :=
+  .satMul (.mod (.var "cta") (.lit 2)) (.lit ncNvfp4MaskedGemvRowsPerCta1406)
+
+def irNcNvfp4MaskedGemvHalfShift1406Fn : FnDecl :=
+  { name := "nc_nvfp4_masked_gemv_half_shift_1406_ir"
+    doc := "SSOT #1406: bit shift (0 or 16) selecting CTA `cta`'s 16-bit halfword inside allow_words[cta/2]."
+    params := [("cta", .u64)]
+    body := .retU64 irNcNvfp4MaskedGemvHalfShift1406Expr }
+
 def servingHardening1275_1276Fns : List FnDecl :=
   [ irThinkTextCloseAllowed1276Fn
   , irThinkFenceToggle1276Fn
@@ -570,7 +628,10 @@ def servingHardening1275_1276Fns : List FnDecl :=
   , irMgBudgetCloseFitsBounds1405Fn
   , irInklingChannelEmitTargetWithTools1405Fn
   , irInklingChannelAcceptToolOpen1405Fn
-  , irInklingChannelNextAnswerCompleteWithTools1405Fn ]
+  , irInklingChannelNextAnswerCompleteWithTools1405Fn
+  , irNcNvfp4MaskedGemvEligible1406Fn
+  , irNcNvfp4MaskedGemvWordIdx1406Fn
+  , irNcNvfp4MaskedGemvHalfShift1406Fn ]
 
 -- ============================================================================
 -- 3. Formal Safety & Equivalence Theorems (`0 sorry`, `0` custom axioms)
@@ -1222,5 +1283,72 @@ theorem ir_inkling_accept_tool_open_false_when_inactive_1405 (env : Env)
     (hInactive : env.boolVal "tools_active" = false) :
     evalBool env irInklingChannelAcceptToolOpen1405Expr = false := by
   simp [irInklingChannelAcceptToolOpen1405Expr, evalBool, hInactive]
+
+-- ============================================================================
+-- 8. `#1406` NemoChonk Grammar-Masked 2-Row NVFP4 LM Head Warp-Skip Proofs
+-- ============================================================================
+
+theorem nc_nvfp4_masked_gemv_dims_exact_1406 :
+    ncNvfp4MaskedGemvNumCtas1406 * ncNvfp4MaskedGemvRowsPerCta1406 = ncArgmaxVocab1368 ∧
+    ncNvfp4MaskedGemvTotalPairs1406 * ncNvfp4MaskedGemvRowsPerWarp1406 = ncArgmaxVocab1368 ∧
+    ncNvfp4MaskedGemvWarpsPerCta1406 * ncNvfp4MaskedGemvRowsPerWarp1406 =
+      ncNvfp4MaskedGemvRowsPerCta1406 ∧
+    ncNvfp4MaskedGemvNumCtas1406 / 2 = ncGrammarMaskWords1381 := by
+  decide
+
+theorem nc_nvfp4_masked_gemv_bit_mapping_exact_1406 (tok : Nat)
+    (ht : tok < ncArgmaxVocab1368) :
+    let cta := tok / ncNvfp4MaskedGemvRowsPerCta1406
+    let warp := (tok % ncNvfp4MaskedGemvRowsPerCta1406) / ncNvfp4MaskedGemvRowsPerWarp1406
+    let sub := tok % ncNvfp4MaskedGemvRowsPerWarp1406
+    cta < ncNvfp4MaskedGemvNumCtas1406 ∧
+    cta / 2 = tok / 32 ∧
+    cta / 2 < ncGrammarMaskWords1381 ∧
+    (cta % 2) * ncNvfp4MaskedGemvRowsPerCta1406 + warp * ncNvfp4MaskedGemvRowsPerWarp1406 + sub =
+      tok % 32 ∧
+    (cta * ncNvfp4MaskedGemvWarpsPerCta1406 + warp) * ncNvfp4MaskedGemvRowsPerWarp1406 + sub =
+      tok := by
+  simp only [ncArgmaxVocab1368, ncNvfp4MaskedGemvRowsPerCta1406, ncNvfp4MaskedGemvRowsPerWarp1406,
+    ncNvfp4MaskedGemvWarpsPerCta1406, ncNvfp4MaskedGemvNumCtas1406, ncGrammarMaskWords1381] at ht ⊢
+  omega
+
+theorem ir_nc_nvfp4_masked_gemv_word_in_bounds_1406 (env : Env)
+    (hCta : env.u64Val "cta" < ncNvfp4MaskedGemvNumCtas1406) :
+    evalU64 env irNcNvfp4MaskedGemvWordIdx1406Expr < ncGrammarMaskWords1381 := by
+  simp [irNcNvfp4MaskedGemvWordIdx1406Expr, evalU64, u64MaxNat,
+    ncNvfp4MaskedGemvNumCtas1406, ncGrammarMaskWords1381] at hCta ⊢
+  omega
+
+theorem ir_nc_nvfp4_masked_gemv_eligible_sound_1406 (env : Env)
+    (hOk : evalBool env irNcNvfp4MaskedGemvEligible1406Expr = true) :
+    env.boolVal "enabled" = true ∧
+    env.boolVal "is_output_nvfp4" = true ∧
+    env.u64Val "active_pairs" ≤ env.u64Val "max_pairs" ∧
+    env.u64Val "max_pairs" ≤ ncNvfp4MaskedGemvTotalPairs1406 ∧
+    env.u64Val "vocab_size" = ncArgmaxVocab1368 ∧
+    env.u64Val "mask_words" = ncGrammarMaskWords1381 ∧
+    ncGrammarMaskBytes1381 ≤ env.u64Val "mask_buf_bytes" ∧
+    ncGrammarPartialBytes1381 ≤ env.u64Val "out_buf_bytes" ∧
+    env.u64Val "mask_ptr_mod8" = 0 ∧
+    env.u64Val "out_ptr_mod8" = 0 := by
+  simp [irNcNvfp4MaskedGemvEligible1406Expr, evalBool, evalU64, u64MaxNat,
+    ncNvfp4MaskedGemvTotalPairs1406, ncArgmaxVocab1368, ncGrammarMaskWords1381,
+    ncGrammarMaskBytes1381, ncGrammarPartialBytes1381] at hOk ⊢
+  rcases hOk with ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10⟩
+  exact ⟨h1, h2, of_decide_eq_true h3, h4, h5, h6, h7, h8, h9, h10⟩
+
+theorem ir_nc_nvfp4_masked_gemv_rejects_ineligible_1406 (env : Env)
+    (hFail :
+      env.boolVal "enabled" = false ∨
+      env.boolVal "is_output_nvfp4" = false ∨
+      env.u64Val "max_pairs" < env.u64Val "active_pairs") :
+    evalBool env irNcNvfp4MaskedGemvEligible1406Expr = false := by
+  cases h : evalBool env irNcNvfp4MaskedGemvEligible1406Expr
+  · rfl
+  · have hSound := ir_nc_nvfp4_masked_gemv_eligible_sound_1406 env h
+    rcases hFail with hEn | hNv | hDense
+    · simp [hEn] at hSound
+    · simp [hNv] at hSound
+    · omega
 
 end LeanSonic.Proofs.ServingHardening1275_1276
