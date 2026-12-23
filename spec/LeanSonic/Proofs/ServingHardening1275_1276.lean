@@ -300,6 +300,72 @@ def irNcGrammarDecodeU64Key1381Fn : FnDecl :=
     params := [("best_key", .u64), ("eos_id", .u64)]
     body := .retU64 irNcGrammarDecodeU64Key1381Expr }
 
+-- ============================================================================
+-- 2e. `#1385` NemoChonk 66-Region Pinned/Batch Prefix Snapshot Layout SSOT
+-- ============================================================================
+
+def ncPrefixGdpLayers1385 : Nat := 32
+def ncPrefixGdpStateBytes1385 : Nat := 786432       -- 24 * 64 * 128 * 4
+def ncPrefixGdpConvBytes1385 : Nat := 202752        -- 16896 * 3 * 4
+def ncPrefixLastHRawBytes1385 : Nat := 12288        -- 3072 * 4
+def ncPrefixLastHNormBytes1385 : Nat := 6144        -- 3072 * 2
+def ncPrefixRegionCount1385 : Nat := 66             -- 32 + 32 + 1 + 1
+def ncPrefixConvBaseOffset1385 : Nat := 25165824    -- 32 * 786432
+def ncPrefixLastHRawOffset1385 : Nat := 31653888    -- 25165824 + 32 * 202752
+def ncPrefixLastHNormOffset1385 : Nat := 31666176   -- 31653888 + 12288
+def ncPrefixTotalBytes1385 : Nat := 31672320        -- 31666176 + 6144 (30.205 MiB)
+
+def irNcPrefixRegionOffset1385Expr : U64Expr :=
+  .ite (.lt (.var "idx") (.lit ncPrefixGdpLayers1385))
+    (.satMul (.var "idx") (.lit ncPrefixGdpStateBytes1385))
+    (.ite (.lt (.var "idx") (.lit 64))
+      (.satAdd (.lit ncPrefixConvBaseOffset1385)
+        (.satMul (.satSub (.var "idx") (.lit ncPrefixGdpLayers1385)) (.lit ncPrefixGdpConvBytes1385)))
+      (.ite (.eq (.var "idx") (.lit 64))
+        (.lit ncPrefixLastHRawOffset1385)
+        (.ite (.eq (.var "idx") (.lit 65))
+          (.lit ncPrefixLastHNormOffset1385)
+          (.lit ncPrefixTotalBytes1385))))
+
+def irNcPrefixRegionOffset1385Fn : FnDecl :=
+  { name := "nc_prefix_region_offset_1385_ir"
+    doc := "SSOT #1385: byte offset of region `idx` (0..65) in the 31,672,320 B contiguous pinned prefix buffer."
+    params := [("idx", .u64)]
+    body := .retU64 irNcPrefixRegionOffset1385Expr }
+
+def irNcPrefixRegionLen1385Expr : U64Expr :=
+  .ite (.lt (.var "idx") (.lit ncPrefixGdpLayers1385))
+    (.lit ncPrefixGdpStateBytes1385)
+    (.ite (.lt (.var "idx") (.lit 64))
+      (.lit ncPrefixGdpConvBytes1385)
+      (.ite (.eq (.var "idx") (.lit 64))
+        (.lit ncPrefixLastHRawBytes1385)
+        (.ite (.eq (.var "idx") (.lit 65))
+          (.lit ncPrefixLastHNormBytes1385)
+          (.lit 0))))
+
+def irNcPrefixRegionLen1385Fn : FnDecl :=
+  { name := "nc_prefix_region_len_1385_ir"
+    doc := "SSOT #1385: exact byte length of region `idx` (0..65) in NemoChonk GDP prefix snapshot."
+    params := [("idx", .u64)]
+    body := .retU64 irNcPrefixRegionLen1385Expr }
+
+def irNcPrefixBatchEligible1385Expr : BoolExpr :=
+  .and (.eq (.var "gdp_count") (.lit ncPrefixGdpLayers1385))
+    (.and (.eq (.var "conv_count") (.lit ncPrefixGdpLayers1385))
+      (.and (.eq (.var "total_bytes") (.lit ncPrefixTotalBytes1385))
+        (.le (.lit ncPrefixTotalBytes1385) (.var "pinned_bytes"))))
+
+def irNcPrefixBatchEligible1385Fn : FnDecl :=
+  { name := "nc_prefix_batch_eligible_1385_ir"
+    doc := "SSOT #1385: verify 32 GDP + 32 conv + 2 last_h regions fit cleanly inside the reusable 31,672,320 B PinnedHostBuf."
+    params :=
+      [ ("gdp_count", .u64)
+      , ("conv_count", .u64)
+      , ("pinned_bytes", .u64)
+      , ("total_bytes", .u64) ]
+    body := .retBool irNcPrefixBatchEligible1385Expr }
+
 def servingHardening1275_1276Fns : List FnDecl :=
   [ irThinkTextCloseAllowed1276Fn
   , irThinkFenceToggle1276Fn
@@ -314,7 +380,10 @@ def servingHardening1275_1276Fns : List FnDecl :=
   , irNcGrammarArgmaxBlockIdx1368Fn
   , irNcGrammarFastArgmaxOk1368Fn
   , irNcGrammarGpuMaskedEligible1381Fn
-  , irNcGrammarDecodeU64Key1381Fn ]
+  , irNcGrammarDecodeU64Key1381Fn
+  , irNcPrefixRegionOffset1385Fn
+  , irNcPrefixRegionLen1385Fn
+  , irNcPrefixBatchEligible1385Fn ]
 
 -- ============================================================================
 -- 3. Formal Safety & Equivalence Theorems (`0 sorry`, `0` custom axioms)
@@ -708,5 +777,100 @@ theorem ir_nc_grammar_decode_u64_key_zero_eos_1381 (env : Env)
 theorem nc_grammar_payload_reduction_gt_96pct_1381 :
     (ncGrammarMaskBytes1381 + ncGrammarPartialBytes1381) * 30 < ncArgmaxVocab1368 * 4 := by
   decide
+
+-- ============================================================================
+-- 8. `#1385` NemoChonk 66-Region Contiguous Pinned/Batch Snapshot Layout Proofs
+-- ============================================================================
+
+def ncPrefixRegionOffsetSpec1385 (idx : Nat) : Nat :=
+  if idx < 32 then idx * ncPrefixGdpStateBytes1385
+  else if idx < 64 then ncPrefixConvBaseOffset1385 + (idx - 32) * ncPrefixGdpConvBytes1385
+  else if idx = 64 then ncPrefixLastHRawOffset1385
+  else if idx = 65 then ncPrefixLastHNormOffset1385
+  else ncPrefixTotalBytes1385
+
+def ncPrefixRegionLenSpec1385 (idx : Nat) : Nat :=
+  if idx < 32 then ncPrefixGdpStateBytes1385
+  else if idx < 64 then ncPrefixGdpConvBytes1385
+  else if idx = 64 then ncPrefixLastHRawBytes1385
+  else if idx = 65 then ncPrefixLastHNormBytes1385
+  else 0
+
+theorem nc_prefix_layout_total_exact_1385 :
+    32 * ncPrefixGdpStateBytes1385 + 32 * ncPrefixGdpConvBytes1385 +
+      ncPrefixLastHRawBytes1385 + ncPrefixLastHNormBytes1385 = ncPrefixTotalBytes1385 := by
+  decide
+
+theorem nc_prefix_region_contiguous_1385 (i : Nat) (hi : i < ncPrefixRegionCount1385) :
+    ncPrefixRegionOffsetSpec1385 i + ncPrefixRegionLenSpec1385 i =
+      ncPrefixRegionOffsetSpec1385 (i + 1) := by
+  unfold ncPrefixRegionOffsetSpec1385 ncPrefixRegionLenSpec1385
+  simp only [ncPrefixRegionCount1385, ncPrefixGdpStateBytes1385, ncPrefixGdpConvBytes1385,
+    ncPrefixLastHRawBytes1385, ncPrefixLastHNormBytes1385, ncPrefixConvBaseOffset1385,
+    ncPrefixLastHRawOffset1385, ncPrefixLastHNormOffset1385, ncPrefixTotalBytes1385] at hi ⊢
+  repeat (split <;> try omega)
+
+theorem nc_prefix_region_disjoint_1385 (i j : Nat) (hij : i < j) (hj : j < ncPrefixRegionCount1385) :
+    ncPrefixRegionOffsetSpec1385 i + ncPrefixRegionLenSpec1385 i ≤
+      ncPrefixRegionOffsetSpec1385 j := by
+  unfold ncPrefixRegionOffsetSpec1385 ncPrefixRegionLenSpec1385
+  simp only [ncPrefixRegionCount1385, ncPrefixGdpStateBytes1385, ncPrefixGdpConvBytes1385,
+    ncPrefixLastHRawBytes1385, ncPrefixLastHNormBytes1385, ncPrefixConvBaseOffset1385,
+    ncPrefixLastHRawOffset1385, ncPrefixLastHNormOffset1385, ncPrefixTotalBytes1385] at hij hj ⊢
+  repeat (split <;> try omega)
+
+theorem nc_prefix_region_in_bounds_and_nonempty_1385 (i : Nat) (hi : i < ncPrefixRegionCount1385) :
+    0 < ncPrefixRegionLenSpec1385 i ∧
+    ncPrefixRegionOffsetSpec1385 i + ncPrefixRegionLenSpec1385 i ≤ ncPrefixTotalBytes1385 := by
+  unfold ncPrefixRegionOffsetSpec1385 ncPrefixRegionLenSpec1385
+  simp only [ncPrefixRegionCount1385, ncPrefixGdpStateBytes1385, ncPrefixGdpConvBytes1385,
+    ncPrefixLastHRawBytes1385, ncPrefixLastHNormBytes1385, ncPrefixConvBaseOffset1385,
+    ncPrefixLastHRawOffset1385, ncPrefixLastHNormOffset1385, ncPrefixTotalBytes1385] at hi ⊢
+  repeat (split <;> try omega)
+
+theorem nc_prefix_region_aligned_64_1385 (i : Nat) (_hi : i < ncPrefixRegionCount1385) :
+    ncPrefixRegionOffsetSpec1385 i % 64 = 0 ∧ ncPrefixRegionLenSpec1385 i % 64 = 0 := by
+  unfold ncPrefixRegionOffsetSpec1385 ncPrefixRegionLenSpec1385
+  simp only [ncPrefixRegionCount1385, ncPrefixGdpStateBytes1385, ncPrefixGdpConvBytes1385,
+    ncPrefixLastHRawBytes1385, ncPrefixLastHNormBytes1385, ncPrefixConvBaseOffset1385,
+    ncPrefixLastHRawOffset1385, ncPrefixLastHNormOffset1385, ncPrefixTotalBytes1385] at _hi ⊢
+  repeat (split <;> try omega)
+
+theorem ir_nc_prefix_region_offset_exact_1385 (env : Env)
+    (hi : env.u64Val "idx" < ncPrefixRegionCount1385) :
+    evalU64 env irNcPrefixRegionOffset1385Expr = ncPrefixRegionOffsetSpec1385 (env.u64Val "idx") := by
+  unfold ncPrefixRegionOffsetSpec1385
+  simp only [irNcPrefixRegionOffset1385Expr, evalU64, evalBool, u64MaxNat, satAdd64, satMul64,
+    ncPrefixRegionCount1385, ncPrefixGdpLayers1385, ncPrefixGdpStateBytes1385,
+    ncPrefixGdpConvBytes1385, ncPrefixConvBaseOffset1385, ncPrefixLastHRawOffset1385,
+    ncPrefixLastHNormOffset1385, ncPrefixTotalBytes1385] at hi ⊢
+  by_cases h1 : env.u64Val "idx" < 32
+  · simp [h1, Nat.min_def]; omega
+  · by_cases h2 : env.u64Val "idx" < 64
+    · simp [h1, h2, Nat.min_def]; repeat (split <;> try omega)
+    · by_cases h3 : env.u64Val "idx" = 64
+      · simp [h3]
+      · by_cases h4 : env.u64Val "idx" = 65
+        · simp [h4]
+        · omega
+
+theorem ir_nc_prefix_region_len_exact_1385 (env : Env)
+    (_hi : env.u64Val "idx" < ncPrefixRegionCount1385) :
+    evalU64 env irNcPrefixRegionLen1385Expr = ncPrefixRegionLenSpec1385 (env.u64Val "idx") := by
+  unfold ncPrefixRegionLenSpec1385
+  simp [irNcPrefixRegionLen1385Expr, evalU64, evalBool, u64MaxNat,
+    ncPrefixRegionCount1385, ncPrefixGdpLayers1385, ncPrefixGdpStateBytes1385,
+    ncPrefixGdpConvBytes1385, ncPrefixLastHRawBytes1385, ncPrefixLastHNormBytes1385] at _hi ⊢
+  repeat (split <;> try omega)
+
+theorem ir_nc_prefix_batch_eligible_sound_1385 (env : Env)
+    (hOk : evalBool env irNcPrefixBatchEligible1385Expr = true) :
+    env.u64Val "gdp_count" = ncPrefixGdpLayers1385 ∧
+    env.u64Val "conv_count" = ncPrefixGdpLayers1385 ∧
+    env.u64Val "total_bytes" = ncPrefixTotalBytes1385 ∧
+    ncPrefixTotalBytes1385 ≤ env.u64Val "pinned_bytes" := by
+  simp [irNcPrefixBatchEligible1385Expr, evalBool, evalU64, u64MaxNat,
+    ncPrefixGdpLayers1385, ncPrefixTotalBytes1385] at hOk ⊢
+  omega
 
 end LeanSonic.Proofs.ServingHardening1275_1276

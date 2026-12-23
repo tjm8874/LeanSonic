@@ -7353,6 +7353,30 @@ pub const fn nc_grammar_decode_u64_key_1381_ir(best_key: u64, eos_id: u64) -> u6
     (if ((best_key) == (0u64)) { eos_id } else { (4294967295u64).saturating_sub(((best_key) & (4294967295u64))) })
 }
 
+/// SSOT #1385: byte offset of region `idx` (0..65) in the 31,672,320 B contiguous pinned prefix buffer.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_prefix_region_offset_1385_ir(idx: u64) -> u64 {
+    (if ((idx) < (32u64)) { (idx).saturating_mul(786432u64) } else { (if ((idx) < (64u64)) { (25165824u64).saturating_add(((idx).saturating_sub(32u64)).saturating_mul(202752u64)) } else { (if ((idx) == (64u64)) { 31653888u64 } else { (if ((idx) == (65u64)) { 31666176u64 } else { 31672320u64 }) }) }) })
+}
+
+/// SSOT #1385: exact byte length of region `idx` (0..65) in NemoChonk GDP prefix snapshot.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_prefix_region_len_1385_ir(idx: u64) -> u64 {
+    (if ((idx) < (32u64)) { 786432u64 } else { (if ((idx) < (64u64)) { 202752u64 } else { (if ((idx) == (64u64)) { 12288u64 } else { (if ((idx) == (65u64)) { 6144u64 } else { 0u64 }) }) }) })
+}
+
+/// SSOT #1385: verify 32 GDP + 32 conv + 2 last_h regions fit cleanly inside the reusable 31,672,320 B PinnedHostBuf.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_prefix_batch_eligible_1385_ir(gdp_count: u64, conv_count: u64, pinned_bytes: u64, total_bytes: u64) -> bool {
+    (((gdp_count) == (32u64)) && (((conv_count) == (32u64)) && (((total_bytes) == (31672320u64)) && ((31672320u64) <= (pinned_bytes)))))
+}
+
 /// SSOT #1274: CertifiedHead batch size bounds (`1 <= m <= max_m`).
 #[inline]
 #[rustfmt::skip]
