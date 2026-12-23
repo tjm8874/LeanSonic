@@ -52,6 +52,7 @@ import LeanSonic.Proofs.MuseGlimmerSsotV370
 import LeanSonic.Proofs.NemoChonk
 import LeanSonic.Proofs.DmtpSuffixLoopSsot1259
 import LeanSonic.Proofs.ServingHardening1275_1276
+import LeanSonic.Proofs.NemoChonkClusterSsot1387
 import LeanSonic.Proofs.CertHeadAndInk2MtpSsot1274
 import LeanSonic.Proofs.NemoChonkV381Ssot1285
 import LeanSonic.Proofs.MuseGlimmerV381PerfSsot
@@ -881,6 +882,21 @@ def emitRustSpec : String :=
     , "pub const NC_CERT_HEAD_MAX_M_1388_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingHardening1275_1276.ncCertHeadMaxM1388 ++ ";"
     , "pub const NC_CERT_HEAD_MAX_SUSPECTS_1388_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingHardening1275_1276.ncCertHeadMaxSuspects1388 ++ ";"
     , "pub const NC_CERT_HEAD_TOPK_MAX_1388_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingHardening1275_1276.ncCertHeadTopKMax1388 ++ ";"
+    , "pub const NC_MXFP8_GROUP_1387_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkClusterSsot1387.ncMxfp8Group1387 ++ ";"
+    , "pub const NC_NVFP4_GROUP_1387_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkClusterSsot1387.ncNvfp4Group1387 ++ ";"
+    , "pub const NC_NVFP4_PAIRS_PER_GROUP_1387_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkClusterSsot1387.ncNvfp4PairsPerGroup1387 ++ ";"
+    , "pub const NC_E4M3_SIGN_MASK_1387_SSOT: u8 = " ++ toString LeanSonic.Proofs.NemoChonkClusterSsot1387.ncE4m3SignMask1387 ++ ";"
+    , "pub const NC_MACRO_B_SMALL_1387_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkClusterSsot1387.ncMacroBSmall1387 ++ ";"
+    , "pub const NC_MACRO_B_MED_1387_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkClusterSsot1387.ncMacroBMed1387 ++ ";"
+    , "pub const NC_MACRO_B_LARGE_1387_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkClusterSsot1387.ncMacroBLarge1387 ++ ";"
+    , "pub const NC_MACRO_B_XL_1387_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkClusterSsot1387.ncMacroBXl1387 ++ ";"
+    , "pub const NC_CUDA_GRID_Y_MAX_1387_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkClusterSsot1387.ncCudaGridYMax1387 ++ ";"
+    , "pub const NC_KV_BYTES_PER_TOK_INT8_1387_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkClusterSsot1387.ncKvBytesPerTokInt81387 ++ ";"
+    , "pub const NC_KV_BYTES_PER_TOK_BF16_1387_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkClusterSsot1387.ncKvBytesPerTokBf161387 ++ ";"
+    , "pub const NC_KV_RESERVE_THRESHOLD_1387_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkClusterSsot1387.ncKvReserveThreshold1387 ++ ";"
+    , "pub const NC_TEKKEN_DIGIT_GROUP_1387_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkClusterSsot1387.ncTekkenDigitGroup1387 ++ ";"
+    , "pub const NC_BG_PROMOTE_16GB_1387_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkClusterSsot1387.ncBgPromote16gb1387 ++ ";"
+    , "pub const NC_BG_PROMOTE_DEFAULT_1387_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkClusterSsot1387.ncBgPromoteDefault1387 ++ ";"
     , "pub const NC_TEKKEN_CLASS_UPPER_SSOT: u8 = " ++ toString LeanSonic.Proofs.NemoChonkV381Ssot1285.ncTekkenClassUpper1285 ++ ";"
     , "pub const NC_TEKKEN_CLASS_LOWER_SSOT: u8 = " ++ toString LeanSonic.Proofs.NemoChonkV381Ssot1285.ncTekkenClassLower1285 ++ ";"
     , "pub const NC_TEKKEN_CLASS_UNCASED_SSOT: u8 = " ++ toString LeanSonic.Proofs.NemoChonkV381Ssot1285.ncTekkenClassUncased1285 ++ ";"
@@ -2361,6 +2377,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.SpecVerify.PatternExtrap1297.patternExtrap1297Fns ++
         LeanSonic.Proofs.Qwen4GpuCoreSsot.qwen4GpuCoreSsot1336Fns ++
         LeanSonic.Proofs.ModelOptSynthesis.modelOptSynthesis1374Fns ++
+        LeanSonic.Proofs.NemoChonkClusterSsot1387.nemoChonkClusterSsot1387Fns ++
         LeanSonic.Proofs.servingSpecTail1210Fns))
   IO.FS.writeFile perfLawsJsonPath LeanSonic.Core.PerfBound.emitPerfLawsSsotJson
   IO.println s!"[leansonic-gen] Verified proofs OK -> emitted {rsPath}, {cuhPath}, {cfgRsPath}, {cfgMdPath}, {featRsPath}, {skuRsPath}, {niRsPath}, {optStratRsPath}, {archMdPath}, {emitKernelPath}, {lowIrRsPath}, and {perfLawsJsonPath}"

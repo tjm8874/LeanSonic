@@ -12,14 +12,19 @@ use core::ffi::c_void;
 use std::sync::Arc;
 
 use crate::cuda_ffi::{check_cu, CUdeviceptr, CudaContextHandle, DeviceBuf};
-use crate::generated_low_ir::nc_gdp_rollback_action_1270_ir;
 use crate::generated_low_ir::{
+    nc_dsa_use_split_kv_1387_ir, nc_dsa_use_topk_1387_ir,
     nc_dual_split_promoted_byte_offset_1319_ir, nc_dual_split_should_split_1319_ir,
+    nc_gdp_rollback_action_1270_ir, nc_mtp_cert_head_eligible_1387_ir, nc_mtp_skip_logits_1387_ir,
+    nc_offload_all_resident_1387_ir, nc_offload_has_gpu_work_1387_ir,
+    nc_offload_wait_dma_before_moe_1387_ir, nc_ratio_denom_valid_1387_ir,
+    nc_rollback_is_replay_1387_ir, nc_rollback_is_swap_1387_ir, nc_verify_ckpt_needs_grow_1387_ir,
+    nc_verify_commit_valid_1387_ir,
 };
 use crate::generated_spec::{
-    NC_GDP_REPLAY_FLOATS_PER_TOK_SSOT, NC_MTP_DEPTH_SSOT, NC_MTP_KV_ROWS_1304_SSOT,
-    NC_MTP_KV_ROW_OFFSET_1304_SSOT, NC_MTP_VERIFY_MAX_B_SSOT, NC_PATTERN_VERIFY_MAX_B_OFFLOAD_SSOT,
-    NC_PATTERN_VERIFY_MAX_B_RESIDENT_SSOT,
+    NC_GDP_LAYERS_SSOT, NC_GDP_REPLAY_FLOATS_PER_TOK_SSOT, NC_MTP_DEPTH_SSOT,
+    NC_MTP_KV_ROWS_1304_SSOT, NC_MTP_KV_ROW_OFFSET_1304_SSOT, NC_MTP_VERIFY_MAX_B_SSOT,
+    NC_PATTERN_VERIFY_MAX_B_OFFLOAD_SSOT, NC_PATTERN_VERIFY_MAX_B_RESIDENT_SSOT,
 };
 use crate::safetensors::ShardedSafeTensors;
 
@@ -30,9 +35,9 @@ use super::offload::{
 };
 use super::{
     DsaMixerGpu, NcDsaKvLayer, NemoChonkGpuEngine, NC_DIM, NC_DSA_HEADS, NC_DSA_HEAD_DIM,
-    NC_DSA_IDX_DIM, NC_DSA_IDX_HEADS, NC_DSA_SPLIT_KV, NC_DSA_TOPK, NC_EPS_RMS, NC_GDP_CONV_CH,
-    NC_GDP_DK, NC_GDP_DV, NC_GDP_HEADS, NC_GDP_LAYERS, NC_MOE_EXPERTS, NC_MOE_HIDDEN,
-    NC_MOE_LATENT, NC_MOE_TOPK, NC_VOCAB,
+    NC_DSA_IDX_DIM, NC_DSA_IDX_HEADS, NC_DSA_SPLIT_KV, NC_EPS_RMS, NC_GDP_CONV_CH, NC_GDP_DK,
+    NC_GDP_DV, NC_GDP_HEADS, NC_GDP_LAYERS, NC_MOE_EXPERTS, NC_MOE_HIDDEN, NC_MOE_LATENT,
+    NC_MOE_TOPK, NC_VOCAB,
 };
 
 pub const NC_MTP_DEPTH: usize = NC_MTP_DEPTH_SSOT; // 3
@@ -85,7 +90,7 @@ pub struct NcMtpStats {
 
 impl NcMtpStats {
     pub fn accept_rate_pct(&self) -> f64 {
-        if self.total_drafted == 0 {
+        if !nc_ratio_denom_valid_1387_ir(self.total_drafted) {
             0.0
         } else {
             (self.total_accepted as f64) * 100.0 / (self.total_drafted as f64)
@@ -93,7 +98,7 @@ impl NcMtpStats {
     }
 
     pub fn avg_tokens_per_step(&self) -> f64 {
-        if self.verify_steps == 0 {
+        if !nc_ratio_denom_valid_1387_ir(self.verify_steps) {
             1.0
         } else {
             (self.total_tokens_emitted as f64) / (self.verify_steps as f64)
@@ -131,7 +136,7 @@ impl NcGdpVerifyCkpt {
         let mut gdp_conv_alt = Vec::with_capacity(NC_GDP_LAYERS);
         let mut gdp_replay_bufs = Vec::with_capacity(NC_GDP_LAYERS);
         let mut gdp_conv_replay = Vec::with_capacity(NC_GDP_LAYERS);
-        for _ in 0..NC_GDP_LAYERS {
+        for _ in 0..NC_GDP_LAYERS_SSOT {
             gdp_states_alt.push(DeviceBuf::alloc_zeroed(
                 ctx,
                 NC_GDP_HEADS * NC_GDP_DV * NC_GDP_DK * 4,
@@ -163,12 +168,12 @@ impl NcGdpVerifyCkpt {
     /// Grows only the `B`-proportional verify scratch buffers to `new_cap` (`#1297`), keeping
     /// the 32-layer `gdp_states_alt` / `gdp_conv_alt` buffers intact.
     pub fn grow_to(&mut self, ctx: &Arc<CudaContextHandle>, new_cap: usize) -> Result<(), String> {
-        if new_cap <= self.cap_b {
+        if !nc_verify_ckpt_needs_grow_1387_ir(new_cap as u64, self.cap_b as u64) {
             return Ok(());
         }
-        let mut new_replay = Vec::with_capacity(NC_GDP_LAYERS);
-        let mut new_conv_replay = Vec::with_capacity(NC_GDP_LAYERS);
-        for _ in 0..NC_GDP_LAYERS {
+        let mut new_replay = Vec::with_capacity(NC_GDP_LAYERS_SSOT);
+        let mut new_conv_replay = Vec::with_capacity(NC_GDP_LAYERS_SSOT);
+        for _ in 0..NC_GDP_LAYERS_SSOT {
             new_replay.push(DeviceBuf::alloc_zeroed(
                 ctx,
                 new_cap * NC_GDP_REPLAY_FLOATS * 4,
@@ -388,7 +393,7 @@ impl NcMtpLayerGpu {
             NC_MOE_HIDDEN / 2,
             NC_MOE_HIDDEN / 32,
         )?;
-        let experts = if cache_slots >= NC_MOE_EXPERTS {
+        let experts = if nc_offload_all_resident_1387_ir(cache_slots as u64) {
             let s2_w1 = unsafe {
                 core::slice::from_raw_parts(w1_s2.as_ptr().cast::<u8>(), w1_s2.len() * 4)
             };
@@ -464,7 +469,7 @@ impl NemoChonkGpuEngine {
         if self.verify_ckpt.is_none() {
             self.verify_ckpt = Some(NcGdpVerifyCkpt::alloc_with_cap(&self.ctx, cap)?);
         } else if let Some(ref mut ckpt) = self.verify_ckpt {
-            if cap > ckpt.cap_b {
+            if nc_verify_ckpt_needs_grow_1387_ir(cap as u64, ckpt.cap_b as u64) {
                 ckpt.grow_to(&self.ctx, cap)?;
                 // Reallocating `verify_ckpt` invalidates captured `verify_graphs` device pointers.
                 self.verify_graphs = Default::default();
@@ -677,10 +682,10 @@ impl NemoChonkGpuEngine {
             )?;
             // KV-only fast path (`!compute_logits`): K/V/idx_K caches are now updated at `kv_pos`;
             // skip DSA attention, router, 10 routed MoE experts, shared FFN, and LM head (~18x faster)!
-            if !compute_logits {
+            if nc_mtp_skip_logits_1387_ir(compute_logits) {
                 return Ok(None);
             }
-            let (topk_ptr, n_attend) = if seq_len > NC_DSA_TOPK {
+            let (topk_ptr, n_attend) = if nc_dsa_use_topk_1387_ir(seq_len as u64) {
                 self.launch_dsa_indexer_single_raw(
                     &mtp.kv,
                     &mtp.dsa,
@@ -691,7 +696,7 @@ impl NemoChonkGpuEngine {
             } else {
                 (0u64, seq_len as i32)
             };
-            let n_splits: i32 = if n_attend >= 256 {
+            let n_splits: i32 = if nc_dsa_use_split_kv_1387_ir(n_attend.max(0) as u64) {
                 NC_DSA_SPLIT_KV as i32
             } else {
                 1
@@ -785,7 +790,10 @@ impl NemoChonkGpuEngine {
                         mtp_plan.gpu_resident_cnt as u64,
                         mtp_plan.gpu_promoted_cnt as u64,
                     );
-                    if mtp_plan.had_blocking_dma && !split_resident_first {
+                    if nc_offload_wait_dma_before_moe_1387_ir(
+                        mtp_plan.had_blocking_dma,
+                        split_resident_first,
+                    ) {
                         rt.wait_w1_on_compute(stream)?;
                     }
                     rt.d_slot_ids.ptr
@@ -957,7 +965,7 @@ impl NemoChonkGpuEngine {
                             stream,
                         )?;
                     }
-                } else if mtp_plan.gpu_uniq_cnt > 0 {
+                } else if nc_offload_has_gpu_work_1387_ir(mtp_plan.gpu_uniq_cnt as u64) {
                     let rt = self.offload_rt.as_ref().unwrap();
                     let (uid_ptr, umk_ptr, usl_ptr) = (
                         rt.d_uniq_ids_ptr(),
@@ -1164,11 +1172,13 @@ impl NemoChonkGpuEngine {
                 )?;
             }
 
-            if !compute_logits {
+            if nc_mtp_skip_logits_1387_ir(compute_logits) {
                 return Ok(None);
             }
-            let use_cert_head = self.cert_head_active() && self.mtp_adaptive_tau <= 0.0;
-            if use_cert_head {
+            if nc_mtp_cert_head_eligible_1387_ir(
+                self.cert_head_active(),
+                self.mtp_adaptive_tau <= 0.0,
+            ) {
                 // Issue #1388: `0-ULP` Cauchy-Schwarz Certified Proxy LM Head for MTP draft step
                 // (saves `1.61 GB -> 453 MiB` BF16 / `830 MB -> 453 MiB` MXFP8 LM-head read per draft).
                 if let Some(ch) = self.cert_head.as_ref() {
@@ -1232,7 +1242,10 @@ impl NemoChonkGpuEngine {
         self.ctx.sync_compute()?;
         let mut out_bytes = [0u8; 4];
         self.out_tok_dev.copy_to_host_bytes(&mut out_bytes)?;
-        let margin = if self.cert_head_active() && self.mtp_adaptive_tau <= 0.0 {
+        let margin = if nc_mtp_cert_head_eligible_1387_ir(
+            self.cert_head_active(),
+            self.mtp_adaptive_tau <= 0.0,
+        ) {
             0.0f32
         } else {
             let mut m_bytes = [0u8; 4];
@@ -1256,7 +1269,7 @@ impl NemoChonkGpuEngine {
                 .ok_or("commit_or_rollback_verify called before verify_tokens_batch")?;
             (ckpt.last_pos0, ckpt.last_b, ckpt.last_mode)
         };
-        if last_b == 0 || accepted_row >= last_b {
+        if !nc_verify_commit_valid_1387_ir(last_b as u64, accepted_row as u64) {
             return Err(format!(
                 "invalid commit accepted_row={accepted_row} for last_b={last_b}"
             ));
@@ -1273,7 +1286,7 @@ impl NemoChonkGpuEngine {
                 // Full accept: done; partial reject: DtoD restore `30.2 MiB` + compact replay `k_steps`!
                 if !full_accept {
                     let ckpt = self.verify_ckpt.as_ref().unwrap();
-                    for gi in 0..NC_GDP_LAYERS {
+                    for gi in 0..NC_GDP_LAYERS_SSOT {
                         unsafe {
                             check_cu(
                                 (self.ctx.api.cuMemcpyDtoDAsync_v2)(
@@ -1331,10 +1344,10 @@ impl NemoChonkGpuEngine {
                 }
             }
             NcRollbackMode::DualSlotReplay | NcRollbackMode::ReadOnlyReplay => {
-                if action == 0 {
+                if nc_rollback_is_swap_1387_ir(action) {
                     // O(1) DualSlot pointer swap: 0 B DtoD copy, 0 kernels!
                     let ckpt = self.verify_ckpt.as_mut().unwrap();
-                    for gi in 0..NC_GDP_LAYERS {
+                    for gi in 0..NC_GDP_LAYERS_SSOT {
                         core::mem::swap(&mut self.gdp_states[gi], &mut ckpt.gdp_states_alt[gi]);
                         core::mem::swap(&mut self.gdp_conv_states[gi], &mut ckpt.gdp_conv_alt[gi]);
                     }
@@ -1344,10 +1357,10 @@ impl NemoChonkGpuEngine {
                     if let Some(st) = stats {
                         st.swap_commits += 1;
                     }
-                } else if action == 1 {
+                } else if nc_rollback_is_replay_1387_ir(action) {
                     // `gdp_states` & `gdp_conv_states` are ALREADY untouched at `pos0` (0 B restore!).
                     let ckpt = self.verify_ckpt.as_ref().unwrap();
-                    for gi in 0..NC_GDP_LAYERS {
+                    for gi in 0..NC_GDP_LAYERS_SSOT {
                         unsafe {
                             let mut p_cr = ckpt.gdp_conv_replay[gi].ptr;
                             let mut p_cs = self.gdp_conv_states[gi].ptr;

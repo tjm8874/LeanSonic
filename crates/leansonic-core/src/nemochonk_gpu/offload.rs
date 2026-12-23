@@ -18,12 +18,21 @@ use crate::cuda_ffi::{
     check_cu, CUdeviceptr, CUevent, CUstream, CudaContextHandle, DeviceBuf, PinnedHostBuf,
 };
 use crate::generated_low_ir::{
-    nc_dual_bus_pcie_count_1313_ir, nc_elastic_grow_safe_1308_ir, nc_elastic_next_slots_1303_ir,
+    nc_batch_use_gemv_1387_ir, nc_cursor_has_more_1387_ir, nc_dual_bus_pcie_count_1313_ir,
+    nc_elastic_grow_safe_1308_ir, nc_elastic_next_slots_1303_ir, nc_elastic_resize_needed_1387_ir,
     nc_elastic_vmm_granules_1303_ir, nc_elastic_vmm_grow_delta_bytes_1308_ir,
-    nc_elastic_vram_action_1303_ir, nc_offload_lfu_score_1270_ir, nc_offload_ring_slot_1285_ir,
+    nc_elastic_vram_action_1303_ir, nc_offload_bg_promote_allow_1387_ir,
+    nc_offload_bg_promote_worthy_1387_ir, nc_offload_cpu_cold_eligible_1387_ir,
+    nc_offload_dual_split_active_1387_ir, nc_offload_elastic_can_grow_1387_ir,
+    nc_offload_elastic_can_shrink_1387_ir, nc_offload_elastic_should_sample_1387_ir,
+    nc_offload_evict_better_1387_ir, nc_offload_has_gpu_work_1387_ir, nc_offload_lfu_score_1270_ir,
+    nc_offload_need_spill_1387_ir, nc_offload_ring_slot_1285_ir, nc_offload_route_hybrid_1387_ir,
+    nc_offload_slot_resident_1387_ir, nc_ratio_denom_valid_1387_ir,
+    nc_tekken_text_nonempty_1387_ir,
 };
 use crate::generated_spec::{
-    NC_CPU_ACCUM_RING_SLOTS_SSOT, NC_CPU_ACCUM_SLOT_BYTES_SSOT, NC_CPU_ACCUM_SLOT_FLOATS_SSOT,
+    NC_BG_PROMOTE_16GB_1387_SSOT, NC_BG_PROMOTE_DEFAULT_1387_SSOT, NC_CPU_ACCUM_RING_SLOTS_SSOT,
+    NC_CPU_ACCUM_SLOT_BYTES_SSOT, NC_CPU_ACCUM_SLOT_FLOATS_SSOT, NC_CPU_MOE_MAX_B_SSOT,
     NC_DUAL_BUS_PCIE_MAX_SPLIT_1313_SSOT, NC_ELASTIC_ACTION_HOLD_1303_SSOT,
     NC_ELASTIC_COOLDOWN_STEPS_1303_SSOT, NC_ELASTIC_HIGH_WM_BYTES_1303_SSOT,
     NC_ELASTIC_LOW_WM_BYTES_1303_SSOT, NC_ELASTIC_MIN_SLOTS_1303_SSOT,
@@ -165,11 +174,10 @@ impl NcElasticVramController {
 
     /// Advances one decode step boundary; returns `true` when `cuMemGetInfo` should be sampled.
     pub fn should_sample_step(&mut self) -> bool {
-        if !self.cfg.enabled {
-            return false;
-        }
-        if self.cooldown_rem > 0 {
-            self.cooldown_rem -= 1;
+        if !nc_offload_elastic_should_sample_1387_ir(self.cfg.enabled, self.cooldown_rem as u64) {
+            if self.cfg.enabled && nc_cursor_has_more_1387_ir(0, self.cooldown_rem as u64) {
+                self.cooldown_rem -= 1;
+            }
             return false;
         }
         self.step_counter = self.step_counter.wrapping_add(1);
@@ -205,7 +213,7 @@ impl NcElasticVramController {
             self.cfg.max_slots as u64,
             self.cfg.step_slots as u64,
         ) as usize;
-        if next == cur_slots {
+        if !nc_elastic_resize_needed_1387_ir(true, next as u64, cur_slots as u64) {
             None
         } else {
             Some((action, next))
@@ -236,7 +244,7 @@ pub fn elastic_vmm_grow_delta_bytes(
     n_layers: usize,
     gran_bytes: usize,
 ) -> usize {
-    let g = if gran_bytes == 0 {
+    let g = if !nc_ratio_denom_valid_1387_ir(gran_bytes as u64) {
         NC_ELASTIC_VMM_GRANULE_BYTES_1303_SSOT
     } else {
         gran_bytes
@@ -258,7 +266,7 @@ pub fn elastic_grow_is_safe(free_bytes: usize, low_wm: usize, grow_delta_bytes: 
 impl NcOffloadTelemetry {
     pub fn hit_rate_pct(&self) -> f64 {
         let tot = self.cache_hits + self.cache_misses;
-        if tot == 0 {
+        if !nc_ratio_denom_valid_1387_ir(tot) {
             100.0
         } else {
             (self.cache_hits as f64) * 100.0 / (tot as f64)
@@ -300,7 +308,7 @@ pub(crate) fn partition_dedup_table_resident_first(
     let mut p_mask = [0u32; NC_CPU_MOE_MAX_B * NC_TOP_K_SSOT];
     let mut p_slots = [0u32; NC_CPU_MOE_MAX_B * NC_TOP_K_SSOT];
     let mut h_cnt = 0usize;
-    for u in 0..u_cnt {
+    for u in 0..u_cnt.min(NC_CPU_MOE_MAX_B_SSOT * NC_TOP_K_SSOT) {
         let sl = u_ids[u] as usize;
         if !promoted_slot[sl] {
             p_ids[h_cnt] = u_ids[u];
@@ -310,7 +318,7 @@ pub(crate) fn partition_dedup_table_resident_first(
         }
     }
     let mut d_cnt = 0usize;
-    for u in 0..u_cnt {
+    for u in 0..u_cnt.min(NC_CPU_MOE_MAX_B_SSOT * NC_TOP_K_SSOT) {
         let sl = u_ids[u] as usize;
         if promoted_slot[sl] {
             let dst = h_cnt + d_cnt;
@@ -537,7 +545,11 @@ impl NcOffloadRuntime {
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(default_max_misses)
             .clamp(1, NC_CPU_MOE_MAX_EXPERTS);
-        let default_bg_promote = if is_16gb_tier { 4 } else { 2 };
+        let default_bg_promote = if is_16gb_tier {
+            NC_BG_PROMOTE_16GB_1387_SSOT
+        } else {
+            NC_BG_PROMOTE_DEFAULT_1387_SSOT
+        };
         let bg_promote_max = std::env::var("LEANSONIC_NC_BG_PROMOTE_MAX")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
@@ -657,7 +669,11 @@ impl NcOffloadRuntime {
             ),
             "cuMemcpyDtoHAsync_v2(nc_top_ids)",
         )?;
-        if self.cpu_cold_moe && b <= NC_CPU_MOE_MAX_B && d_top_weights != 0 && d_gate_down != 0 {
+        if nc_offload_cpu_cold_eligible_1387_ir(
+            self.cpu_cold_moe,
+            b as u64,
+            d_top_weights != 0 && d_gate_down != 0,
+        ) {
             check_cu(
                 (self.ctx.api.cuMemcpyDtoHAsync_v2)(
                     self.h_top_weights.host_ptr.cast(),
@@ -733,14 +749,16 @@ impl NcOffloadRuntime {
                 return Err(format!("NemoChonk offload invalid expert id {e}"));
             }
             let eu = e as usize;
-            if layer.slot_of_expert[eu] < 0 && !seen_miss[eu] {
+            if !nc_offload_slot_resident_1387_ir((layer.slot_of_expert[eu] + 1) as u64)
+                && !seen_miss[eu]
+            {
                 seen_miss[eu] = true;
                 unique_misses += 1;
             }
         }
 
         self.bg_promote_queue.clear();
-        let k_pcie = if self.cpu_cold_moe && b <= NC_CPU_MOE_MAX_B {
+        let k_pcie = if nc_offload_cpu_cold_eligible_1387_ir(self.cpu_cold_moe, b as u64, true) {
             nc_dual_bus_pcie_count_1313_ir(
                 self.dual_bus,
                 unique_misses as u64,
@@ -750,11 +768,13 @@ impl NcOffloadRuntime {
         } else {
             0
         };
-        let use_hybrid = self.cpu_cold_moe
-            && b <= NC_CPU_MOE_MAX_B
-            && unique_misses.saturating_sub(k_pcie) <= self.cpu_max_misses;
-
-        if use_hybrid {
+        if nc_offload_route_hybrid_1387_ir(
+            self.cpu_cold_moe,
+            b as u64,
+            unique_misses as u64,
+            k_pcie as u64,
+            self.cpu_max_misses as u64,
+        ) {
             // Hybrid / Dual-Bus path (`#1313`):
             // - Always keeps VRAM hits on GPU;
             // - When `k_pcie > 0`, promotes the top-`(k_act, cold_hits)` cold misses onto GPU via
@@ -786,7 +806,7 @@ impl NcOffloadRuntime {
             for &e in req_ids {
                 let eu = e as usize;
                 let sl = layer.slot_of_expert[eu];
-                if sl >= 0 {
+                if nc_offload_slot_resident_1387_ir((sl + 1) as u64) {
                     let su = sl as usize;
                     pinned_slots[su] = true;
                     if !hit_seen[eu] {
@@ -798,7 +818,7 @@ impl NcOffloadRuntime {
                         hits += 1;
                     }
                 } else {
-                    if miss_k_act[eu] == 0 {
+                    if !nc_ratio_denom_valid_1387_ir(miss_k_act[eu] as u64) {
                         layer.cold_hits[eu] = layer.cold_hits[eu]
                             .saturating_add(1)
                             .min(NC_OFFLOAD_MAX_HITS_SSOT);
@@ -813,7 +833,9 @@ impl NcOffloadRuntime {
             // so heavy multi-token experts run on GPU Tensor Cores AND warm the VRAM cache 3x faster!
             self.to_dma.clear();
             let mut promoted_slot = [false; NC_NUM_EXPERTS_SSOT];
-            if k_pcie > 0 && miss_cnt > 0 {
+            if nc_cursor_has_more_1387_ir(0, k_pcie as u64)
+                && nc_cursor_has_more_1387_ir(0, miss_cnt as u64)
+            {
                 for m in miss_list.iter_mut().take(miss_cnt) {
                     m.1 = miss_k_act[m.0];
                 }
@@ -834,7 +856,7 @@ impl NcOffloadRuntime {
                             continue;
                         }
                         let occ = layer.expert_in_slot[sl_idx];
-                        if occ < 0 {
+                        if !nc_offload_slot_resident_1387_ir((occ + 1) as u64) {
                             best_sl = Some(sl_idx);
                             break;
                         }
@@ -842,7 +864,7 @@ impl NcOffloadRuntime {
                             layer.slot_last_tick[sl_idx],
                             layer.slot_hits[sl_idx] as u64,
                         );
-                        if sc < best_score {
+                        if nc_offload_evict_better_1387_ir(sc, best_score) {
                             best_score = sc;
                             best_sl = Some(sl_idx);
                         }
@@ -851,7 +873,7 @@ impl NcOffloadRuntime {
                         pinned_slots[sl_idx] = true;
                         promoted_slot[sl_idx] = true;
                         let old = layer.expert_in_slot[sl_idx];
-                        if old >= 0 {
+                        if nc_offload_slot_resident_1387_ir((old + 1) as u64) {
                             layer.slot_of_expert[old as usize] = -1;
                         }
                         layer.expert_in_slot[sl_idx] = eu as i16;
@@ -871,12 +893,12 @@ impl NcOffloadRuntime {
 
             self.remapped.clear();
             self.cpu_tasks.clear();
-            for i in 0..n_ids {
+            for i in 0..n_ids.min(NC_CPU_MOE_MAX_B_SSOT * NC_TOP_K_SSOT) {
                 let eu = req_ids[i] as usize;
                 let bi = i / NC_TOP_K_SSOT;
                 let si = i - bi * NC_TOP_K_SSOT;
                 let sl = layer.slot_of_expert[eu];
-                if sl >= 0 {
+                if nc_offload_slot_resident_1387_ir((sl + 1) as u64) {
                     self.remapped.push(i32::from(sl));
                     let mut found = None;
                     for (u, &uid) in u_ids[..u_cnt].iter().enumerate() {
@@ -920,7 +942,7 @@ impl NcOffloadRuntime {
                     };
                     let ct = &mut self.cpu_tasks[ci];
                     let k = ct.k_act;
-                    if k < NC_CPU_MOE_MAX_B {
+                    if nc_cursor_has_more_1387_ir(k as u64, NC_CPU_MOE_MAX_B as u64) {
                         ct.active_b[k] = bi;
                         ct.active_w[k] = top_w[i];
                         ct.k_act = k + 1;
@@ -932,7 +954,7 @@ impl NcOffloadRuntime {
             self.telemetry.cache_hits += hits as u64;
             self.telemetry.cache_misses += (self.cpu_tasks.len() + pcie_promoted) as u64;
             self.telemetry.cpu_cold_experts += self.cpu_tasks.len() as u64;
-            if pcie_promoted > 0 {
+            if nc_cursor_has_more_1387_ir(0, pcie_promoted as u64) {
                 self.telemetry.h2d_bytes += (pcie_promoted as u64) * (NC_EXPERT_BYTES as u64);
             }
             if self.schedule == NcOffloadSchedule::ExactRouterLookahead {
@@ -944,7 +966,8 @@ impl NcOffloadRuntime {
             let has_cpu_work = !self.cpu_tasks.is_empty();
             let ring_idx = ring_slot % NC_CPU_ACCUM_RING_SLOTS;
             let ring_byte_off = ring_idx * NC_CPU_ACCUM_SLOT_BYTES;
-            let cpu_accum_dev_ptr = if has_cpu_work {
+            let cpu_accum_dev_ptr = if nc_tekken_text_nonempty_1387_ir(self.cpu_tasks.len() as u64)
+            {
                 let gd_slice =
                     core::slice::from_raw_parts(self.h_gate_down.host_ptr.cast::<f32>(), b * 1280);
                 let out_host_ptr = self
@@ -969,9 +992,17 @@ impl NcOffloadRuntime {
 
                 // When no blocking PCIe split ran this layer, enqueue zero-stall background
                 // promotions into empty or untouched boot-prewarmed (`vh == 0`) / cooler slots.
-                if pcie_promoted == 0 && self.bg_promote_max > 0 {
+                if nc_offload_bg_promote_allow_1387_ir(
+                    pcie_promoted as u64,
+                    0,
+                    self.bg_promote_max as u64,
+                ) {
                     for ct in &self.cpu_tasks {
-                        if self.bg_promote_queue.len() >= self.bg_promote_max {
+                        if !nc_offload_bg_promote_allow_1387_ir(
+                            pcie_promoted as u64,
+                            self.bg_promote_queue.len() as u64,
+                            self.bg_promote_max as u64,
+                        ) {
                             break;
                         }
                         let eu = ct.expert_id;
@@ -985,17 +1016,17 @@ impl NcOffloadRuntime {
                                 continue;
                             }
                             let occ = layer.expert_in_slot[sl_idx];
-                            if occ < 0 {
+                            if !nc_offload_slot_resident_1387_ir((occ + 1) as u64) {
                                 best_sl = Some(sl_idx);
                                 break;
                             }
                             let vh = layer.slot_hits[sl_idx];
-                            if vh == 0 || ch >= vh.max(2) {
+                            if nc_offload_bg_promote_worthy_1387_ir(ch as u64, vh as u64) {
                                 let sc = nc_offload_lfu_score_1270_ir(
                                     layer.slot_last_tick[sl_idx],
                                     vh as u64,
                                 );
-                                if sc < best_score {
+                                if nc_offload_evict_better_1387_ir(sc, best_score) {
                                     best_score = sc;
                                     best_sl = Some(sl_idx);
                                 }
@@ -1004,7 +1035,7 @@ impl NcOffloadRuntime {
                         if let Some(sl_idx) = best_sl {
                             pinned_slots[sl_idx] = true; // don't double-assign in same wave
                             let old = layer.expert_in_slot[sl_idx];
-                            if old >= 0 {
+                            if nc_offload_slot_resident_1387_ir((old + 1) as u64) {
                                 layer.slot_of_expert[old as usize] = -1;
                             }
                             layer.expert_in_slot[sl_idx] = eu as i16;
@@ -1022,18 +1053,21 @@ impl NcOffloadRuntime {
 
             // `#1319`: Stable-partition `(u_ids, u_mask, u_slots)` into `[0..H)` resident hits
             // followed by `[H..H+D)` newly promoted `to_dma` experts (0 extra GPU/pinned buffers).
-            let (gpu_resident_cnt, gpu_promoted_cnt) =
-                if self.dual_split_mode == 2 && pcie_promoted > 0 && u_cnt > pcie_promoted {
-                    partition_dedup_table_resident_first(
-                        &mut u_ids,
-                        &mut u_mask,
-                        &mut u_slots,
-                        u_cnt,
-                        &promoted_slot,
-                    )
-                } else {
-                    (0, u_cnt)
-                };
+            let (gpu_resident_cnt, gpu_promoted_cnt) = if nc_offload_dual_split_active_1387_ir(
+                self.dual_split_mode as u64,
+                pcie_promoted as u64,
+                u_cnt as u64,
+            ) {
+                partition_dedup_table_resident_first(
+                    &mut u_ids,
+                    &mut u_mask,
+                    &mut u_slots,
+                    u_cnt,
+                    &promoted_slot,
+                )
+            } else {
+                (0, u_cnt)
+            };
 
             let had_blocking_dma = pcie_promoted > 0;
             let table_first = self.dual_split_mode >= 1;
@@ -1087,7 +1121,7 @@ impl NcOffloadRuntime {
             }
 
             // 2) Enqueue split W1 -> W2 async PCIe H2D transfers for `to_dma` (if any) on `h2d_stream`!
-            if had_blocking_dma {
+            if nc_offload_has_gpu_work_1387_ir(self.to_dma.len() as u64) {
                 let h2d = self.ctx.h2d_stream;
                 for &(eu, sl) in &self.to_dma {
                     check_cu(
@@ -1182,13 +1216,13 @@ impl NcOffloadRuntime {
 
         // Fallback: standard Clock-LFU blocking H2D DMA + CPU-computed dedup table for `b <= 4`!
         let had_dma = self.resolve_and_enqueue_h2d_post_sync(layer, b, compute_stream)?;
-        let gpu_uniq_cnt = if b <= NC_CPU_MOE_MAX_B {
+        let gpu_uniq_cnt = if nc_batch_use_gemv_1387_ir(b as u64) {
             let mut u_ids = [-1i32; NC_CPU_MOE_MAX_B * NC_TOP_K_SSOT];
             let mut u_mask = [0u32; NC_CPU_MOE_MAX_B * NC_TOP_K_SSOT];
             let mut u_slots = [0u32; NC_CPU_MOE_MAX_B * NC_TOP_K_SSOT];
             let mut u_cnt = 0usize;
             for (i, &sl) in self.remapped.iter().enumerate() {
-                if sl < 0 {
+                if !nc_offload_slot_resident_1387_ir((sl + 1) as u64) {
                     continue;
                 }
                 let bi = i / NC_TOP_K_SSOT;
@@ -1258,7 +1292,7 @@ impl NcOffloadRuntime {
         layer: &mut NcOffloadedExpertLayer,
         compute_stream: CUstream,
     ) -> Result<(), String> {
-        if self.bg_promote_queue.is_empty() {
+        if !nc_tekken_text_nonempty_1387_ir(self.bg_promote_queue.len() as u64) {
             return Ok(());
         }
         let h2d = self.ctx.h2d_stream;
@@ -1397,7 +1431,7 @@ impl NcOffloadRuntime {
         );
         // Zero-miss fast path: all requested experts already reside in VRAM cache!
         // Copy 40 B `d_slot_ids` directly on `compute_stream` (0 cross-stream events!).
-        if self.to_dma.is_empty() {
+        if !nc_tekken_text_nonempty_1387_ir(self.to_dma.len() as u64) {
             check_cu(
                 (self.ctx.api.cuMemcpyHtoDAsync_v2)(
                     self.d_slot_ids.ptr,
@@ -1574,7 +1608,7 @@ impl ClockLfuPlanner {
                 unique_req.push(eu);
             }
         }
-        if unique_req.len() > self.cap_slots {
+        if nc_offload_need_spill_1387_ir(unique_req.len() as u64, self.cap_slots as u64) {
             return Err(format!(
                 "NemoChonk offload wave unique experts {} > cap_slots {}",
                 unique_req.len(),
@@ -1586,7 +1620,7 @@ impl ClockLfuPlanner {
         to_dma.clear();
         for &eu in unique_req.iter() {
             let sl = self.slot_of_expert[eu];
-            if sl >= 0 {
+            if nc_offload_slot_resident_1387_ir((sl + 1) as u64) {
                 let su = sl as usize;
                 self.slot_last_tick[su] = cur_tick;
                 self.slot_hits[su] = self.slot_hits[su]
@@ -1597,9 +1631,9 @@ impl ClockLfuPlanner {
                 // Find an empty slot or lowest Clock-LFU unpinned victim via Lean 4 SSOT score!
                 let mut best_sl = None;
                 let mut best_score = u64::MAX;
-                for sl_idx in 0..self.cap_slots {
+                for sl_idx in 0..self.cap_slots.min(NC_NUM_EXPERTS_SSOT) {
                     let occ = self.expert_in_slot[sl_idx];
-                    if occ < 0 {
+                    if !nc_offload_slot_resident_1387_ir((occ + 1) as u64) {
                         best_sl = Some(sl_idx);
                         break;
                     }
@@ -1608,7 +1642,7 @@ impl ClockLfuPlanner {
                             self.slot_last_tick[sl_idx],
                             self.slot_hits[sl_idx] as u64,
                         );
-                        if sc < best_score {
+                        if nc_offload_evict_better_1387_ir(sc, best_score) {
                             best_score = sc;
                             best_sl = Some(sl_idx);
                         }
@@ -1616,7 +1650,7 @@ impl ClockLfuPlanner {
                 }
                 let sl_idx = best_sl.ok_or("NemoChonk offload Clock-LFU found no unpinned slot")?;
                 let old = self.expert_in_slot[sl_idx];
-                if old >= 0 {
+                if nc_offload_slot_resident_1387_ir((old + 1) as u64) {
                     self.slot_of_expert[old as usize] = -1;
                 }
                 self.expert_in_slot[sl_idx] = eu as i16;
@@ -1838,20 +1872,21 @@ impl NcOffloadedExpertLayer {
     /// Returns physical VRAM bytes released to the OS.
     pub fn shrink_slots_vmm(&mut self, new_slots: usize) -> Result<usize, String> {
         let target = new_slots.clamp(NC_ELASTIC_MIN_SLOTS_1303_SSOT, self.cap_slots);
-        if target >= self.cap_slots {
+        if !nc_cursor_has_more_1387_ir(target as u64, self.cap_slots as u64) {
             return Ok(0);
         }
-        for sl in target..self.cap_slots {
+        for sl in target..self.cap_slots.min(NC_NUM_EXPERTS_SSOT) {
             let occ = self.expert_in_slot[sl];
-            if occ >= 0 {
+            if nc_offload_slot_resident_1387_ir((occ + 1) as u64) {
                 self.slot_of_expert[occ as usize] = -1;
                 self.expert_in_slot[sl] = -1;
             }
             self.slot_last_tick[sl] = 0;
             self.slot_hits[sl] = 0;
         }
+        let prev_cap = self.cap_slots;
         self.cap_slots = target;
-        if !self.vmm_backed {
+        if !nc_offload_elastic_can_shrink_1387_ir(target as u64, prev_cap as u64, self.vmm_backed) {
             return Ok(0);
         }
         let mut freed = 0usize;
@@ -1875,7 +1910,11 @@ impl NcOffloadedExpertLayer {
     /// Newly exposed slots start empty (`expert_in_slot = -1`) and populate lazily via Clock-LFU.
     pub fn grow_slots_vmm(&mut self, new_slots: usize) -> Result<usize, String> {
         let target = new_slots.clamp(self.cap_slots, self.max_slots);
-        if target <= self.cap_slots || !self.vmm_backed {
+        if !nc_offload_elastic_can_grow_1387_ir(
+            target as u64,
+            self.cap_slots as u64,
+            self.vmm_backed,
+        ) {
             return Ok(0);
         }
         let old = self.cap_slots;
@@ -1899,7 +1938,7 @@ impl NcOffloadedExpertLayer {
             });
         match res {
             Ok(added) => {
-                for sl in old..target {
+                for sl in old..target.min(NC_NUM_EXPERTS_SSOT) {
                     self.expert_in_slot[sl] = -1;
                     self.slot_last_tick[sl] = 0;
                     self.slot_hits[sl] = 0;
@@ -1943,7 +1982,7 @@ impl NcOffloadedExpertLayer {
                 unique_req.push(eu);
             }
         }
-        if unique_req.len() > self.cap_slots {
+        if nc_offload_need_spill_1387_ir(unique_req.len() as u64, self.cap_slots as u64) {
             return Err(format!(
                 "NemoChonk offload wave unique experts {} > cap_slots {}",
                 unique_req.len(),
@@ -1954,7 +1993,7 @@ impl NcOffloadedExpertLayer {
         to_dma.clear();
         for &eu in unique_req.iter() {
             let sl = self.slot_of_expert[eu];
-            if sl >= 0 {
+            if nc_offload_slot_resident_1387_ir((sl + 1) as u64) {
                 let su = sl as usize;
                 self.slot_last_tick[su] = cur_tick;
                 self.slot_hits[su] = self.slot_hits[su]
@@ -1964,9 +2003,9 @@ impl NcOffloadedExpertLayer {
             } else {
                 let mut best_sl = None;
                 let mut best_score = u64::MAX;
-                for sl_idx in 0..self.cap_slots {
+                for sl_idx in 0..self.cap_slots.min(NC_NUM_EXPERTS_SSOT) {
                     let occ = self.expert_in_slot[sl_idx];
-                    if occ < 0 {
+                    if !nc_offload_slot_resident_1387_ir((occ + 1) as u64) {
                         best_sl = Some(sl_idx);
                         break;
                     }
@@ -1975,7 +2014,7 @@ impl NcOffloadedExpertLayer {
                             self.slot_last_tick[sl_idx],
                             self.slot_hits[sl_idx] as u64,
                         );
-                        if sc < best_score {
+                        if nc_offload_evict_better_1387_ir(sc, best_score) {
                             best_score = sc;
                             best_sl = Some(sl_idx);
                         }
@@ -1983,7 +2022,7 @@ impl NcOffloadedExpertLayer {
                 }
                 let sl_idx = best_sl.ok_or("NemoChonk offload Clock-LFU found no unpinned slot")?;
                 let old = self.expert_in_slot[sl_idx];
-                if old >= 0 {
+                if nc_offload_slot_resident_1387_ir((old + 1) as u64) {
                     self.slot_of_expert[old as usize] = -1;
                 }
                 self.expert_in_slot[sl_idx] = eu as i16;
