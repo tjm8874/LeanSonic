@@ -3175,6 +3175,67 @@ extern "C" __global__ void nc_nvfp4_gemv_2r(
     }
 }
 
+// Issue #1406: Grammar-mask-aware 2-Row NVFP4 LM Head GEMV (`B = 1`, `mode = 0` FP32, `M % 16 == 0`, `K <= 4096`).
+// Each CTA covers 16 output rows (`[16*cta .. 16*cta+15]`) mapped to halfword `h` of `allow_words[cta >> 1]`.
+// - CTA-uniform early exit BEFORE loading `s_x` or `__syncthreads()` when `h == 0` (all 16 rows forbidden).
+// - Warp-uniform early exit AFTER `__syncthreads()` when `((h >> (2*warp)) & 3) == 0` (both rows forbidden).
+// - Active warps execute the EXACT same FP32 FMA & warp-sum order as `nc_nvfp4_gemv_2r` (0-ULP on every allowed row).
+// - Forbidden rows are untouched and never read by `#1381` `nc_grammar_masked_argmax_stage1`.
+// - `force_all_warps != 0` runs all warps as an A/B diagnostic control isolating short-circuit loss vs warp-skip gain.
+extern "C" __global__ void nc_nvfp4_gemv_2r_masked(
+    const uint8_t* __restrict__ W_data,
+    const uint8_t* __restrict__ W_scale,
+    const float* __restrict__ W_scale2,
+    const uint16_t* __restrict__ X,
+    const uint32_t* __restrict__ allow_words,
+    float* __restrict__ out,
+    int M,
+    int K,
+    int force_all_warps
+) {
+    const uint32_t cta = blockIdx.x;
+    const uint32_t word = allow_words[cta >> 1];
+    const uint32_t h = (word >> ((cta & 1u) << 4)) & 0xFFFFu;
+    if (!force_all_warps && h == 0u) return;
+
+    const int tid = threadIdx.x; // 0..255 (8 warps = 16 output rows/CTA)
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int row0 = (static_cast<int>(cta) * 8 + warp) * 2;
+
+    __shared__ uint4 s_x[512]; // 8 KiB SMEM (supports K <= 4096)
+    const int n_vec8 = K >> 3;
+    const uint4* x_src = reinterpret_cast<const uint4*>(X);
+    for (int idx = tid; idx < n_vec8; idx += 256) {
+        s_x[idx] = nc_bf16_u4_to_f16_u4(x_src[idx]);
+    }
+    __syncthreads();
+
+    if (row0 >= M) return;
+    if (!force_all_warps && (((h >> (warp << 1)) & 3u) == 0u)) return;
+
+    const int n_sb = K >> 4;
+    const int num_k4 = (n_sb + 3) >> 2;
+    const uint2* w0 = reinterpret_cast<const uint2*>(W_data + static_cast<uint64_t>(row0) * (K >> 1));
+    const uint2* w1 = reinterpret_cast<const uint2*>(W_data + static_cast<uint64_t>(row0 + 1) * (K >> 1));
+
+    float a0 = 0.0f, a1 = 0.0f;
+    for (int sb = lane; sb < n_sb; sb += 32) {
+        const uint4 x0 = s_x[sb * 2];
+        const uint4 x1 = s_x[sb * 2 + 1];
+        a0 = fmaf(nc_dot16_e2m1_h2_f32(w0[sb], x0, x1), nc_ue4m3_to_f32(W_scale[nc_swizzle_sc_off(row0, sb, num_k4)]), a0);
+        a1 = fmaf(nc_dot16_e2m1_h2_f32(w1[sb], x0, x1), nc_ue4m3_to_f32(W_scale[nc_swizzle_sc_off(row0 + 1, sb, num_k4)]), a1);
+    }
+
+    a0 = nc_warp_sum(a0) * W_scale2[row0];
+    a1 = nc_warp_sum(a1) * W_scale2[row0 + 1];
+
+    if (lane == 0) {
+        out[row0]     = a0;
+        out[row0 + 1] = a1;
+    }
+}
+
 // Compute top1/top2 confidence margin alongside `argmax_stage2` (for Adaptive MTP Draft Depth `1..3`).
 extern "C" __global__ void nc_argmax_stage2_margin(
     const float* __restrict__ block_vals,

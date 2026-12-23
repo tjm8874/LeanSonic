@@ -7449,6 +7449,30 @@ pub const fn inkling_channel_next_answer_complete_with_tools_1405_ir(channel: u6
     (if (((tok_id) == (200010u64)) || (tools_active && ((tok_id) == (200005u64)))) { (answer_complete || ((channel) == (2u64))) } else { answer_complete })
 }
 
+/// SSOT #1406: allow grammar-mask-aware 2-row NVFP4 LM head warp-skip iff enabled, effective output_weight is NVFP4, active_pairs <= max_pairs <= 131072, vocab=262144, mask_words=8192, and borrowed DSA scratch buffers meet size/8B alignment.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_nvfp4_masked_gemv_eligible_1406_ir(enabled: bool, is_output_nvfp4: bool, active_pairs: u64, max_pairs: u64, vocab_size: u64, mask_words: u64, mask_buf_bytes: u64, out_buf_bytes: u64, mask_ptr_mod8: u64, out_ptr_mod8: u64) -> bool {
+    (enabled && (is_output_nvfp4 && (((active_pairs) <= (max_pairs)) && (((max_pairs) <= (131072u64)) && (((vocab_size) == (262144u64)) && (((mask_words) == (8192u64)) && (((32768u64) <= (mask_buf_bytes)) && (((2048u64) <= (out_buf_bytes)) && (((mask_ptr_mod8) == (0u64)) && ((out_ptr_mod8) == (0u64)))))))))))
+}
+
+/// SSOT #1406: u32 allow_words index read by CTA `cta` (16 rows/CTA -> 2 CTAs/u32 word).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_nvfp4_masked_gemv_word_idx_1406_ir(cta: u64) -> u64 {
+    (match (cta).checked_div(2u64) { Some(v) => v, None => 0u64 })
+}
+
+/// SSOT #1406: bit shift (0 or 16) selecting CTA `cta`'s 16-bit halfword inside allow_words[cta/2].
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_nvfp4_masked_gemv_half_shift_1406_ir(cta: u64) -> u64 {
+    ((match (cta).checked_rem(2u64) { Some(v) => v, None => 0u64 })).saturating_mul(16u64)
+}
+
 /// SSOT #1274: CertifiedHead batch size bounds (`1 <= m <= max_m`).
 #[inline]
 #[rustfmt::skip]

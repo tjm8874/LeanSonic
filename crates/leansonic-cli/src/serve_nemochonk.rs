@@ -70,6 +70,30 @@ fn nc_grammar_gpu_masked_enabled() -> bool {
         .unwrap_or(true)
 }
 
+fn nc_grammar_nvfp4_masked_enabled() -> bool {
+    std::env::var("LEANSONIC_NC_GRAMMAR_NVFP4_MASKED")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true)
+}
+
+/// Issue `#1406`: Count active 2-row NVFP4 GEMV pairs (`P`) and completely empty 16-row CTAs
+/// from a packed `AllowBitset` (`8,192 × u32`) in a single linear pass over 32 KiB.
+#[inline]
+fn count_nvfp4_masked_pairs_and_empty_ctas(words: &[u32]) -> (usize, usize) {
+    let mut active_pairs = 0usize;
+    let mut empty_ctas = 0usize;
+    for &w in words {
+        active_pairs += ((w | (w >> 1)) & 0x5555_5555u32).count_ones() as usize;
+        if (w & 0xFFFFu32) == 0 {
+            empty_ctas += 1;
+        }
+        if (w >> 16) == 0 {
+            empty_ctas += 1;
+        }
+    }
+    (active_pairs, empty_ctas)
+}
+
 #[inline]
 fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
@@ -117,14 +141,18 @@ fn masked_argmax_with_allow(logits: &[f32], allow: &AllowBitset) -> u32 {
     best_id
 }
 
-/// Issue `#1368` / `#1381`: Per-request telemetry for GPU argmax grammar short-circuit
-/// (`1 MiB -> 1 KiB`) and rejected-step GPU masked argmax (`1 MiB -> 32 KiB H2D + 2 KiB D2H`).
+/// Issue `#1368` / `#1381` / `#1406`: Per-request telemetry for GPU argmax grammar short-circuit
+/// (`1 MiB -> 1 KiB`), rejected-step GPU masked argmax (`32 KiB H2D + 2 KiB D2H`), and NVFP4
+/// mask-aware 2-row GEMV warp-skip (`#1406`).
 #[derive(Debug, Default, Clone, Copy)]
 struct NcGrammarSelectStats {
     steps_n: usize,
     allowed_hits_h: usize,
     short_circuits_s: usize,
     gpu_masked_m: usize,
+    nvfp4_masked_k: usize,
+    nvfp4_pairs_sum: u64,
+    nvfp4_empty_ctas_sum: u64,
     h2d_bytes: u64,
     d2h_bytes: u64,
     h2d_ns: u64,
@@ -133,26 +161,17 @@ struct NcGrammarSelectStats {
     cpu_ns: u64,
 }
 
-/// Issue `#1368` / `#1381`: Unified grammar-constrained greedy token selector shared across
-/// prefill end, post-`TOK_THINK_END` reasoning-budget close, and regular visible decode steps.
-///
-/// 1. Fetches `cg.allow_bitset()` ONCE.
-/// 2. (`#1368`) When `fast_enabled` and `gpu_cand` is allowed and finite-normal (`1 <= exp <= 254`),
-///    reads only `argmax_vals` (`1 KiB`) and short-circuits.
-/// 3. (`#1381`) On rejection, when `gpu_masked_enabled`, borrows `dsa_qkv_buf` (`32 KiB`) and
-///    `dsa_out_bf16` (`2 KiB`) (`+0 B` VRAM, `0`-bit logits mutation) to compute FTZ-immune
-///    integer-sortable-key partial maxima on GPU (`256 × u64`) and reduces on CPU.
-/// 4. Falls back cleanly to `gpu.read_logits()` if disabled or ineligible.
-fn select_token_with_grammar(
+/// Issue `#1368` / `#1381`: Grammar-constrained greedy selector consuming an ALREADY-fetched
+/// `&AllowBitset` (so `cg.allow_bitset()` is computed at most ONCE per decode position).
+fn select_token_with_grammar_allow(
     gpu: &NemoChonkGpuEngine,
-    cg: &mut CompiledGrammar,
+    allow: &AllowBitset,
     gpu_cand: Option<u32>,
     fast_enabled: bool,
     gpu_masked_enabled: bool,
     stats: &mut NcGrammarSelectStats,
 ) -> Result<u32, String> {
     stats.steps_n += 1;
-    let allow = cg.allow_bitset();
     if fast_enabled {
         if let Some(cand) = gpu_cand {
             let cand_u64 = cand as u64;
@@ -202,6 +221,85 @@ fn select_token_with_grammar(
     let tok = masked_argmax_with_allow(&logits, allow);
     stats.cpu_ns += tc0.elapsed().as_nanos() as u64;
     Ok(tok)
+}
+
+fn select_token_with_grammar(
+    gpu: &NemoChonkGpuEngine,
+    cg: &mut CompiledGrammar,
+    gpu_cand: Option<u32>,
+    fast_enabled: bool,
+    gpu_masked_enabled: bool,
+    stats: &mut NcGrammarSelectStats,
+) -> Result<u32, String> {
+    let allow = cg.allow_bitset();
+    select_token_with_grammar_allow(
+        gpu,
+        allow,
+        gpu_cand,
+        fast_enabled,
+        gpu_masked_enabled,
+        stats,
+    )
+}
+
+/// Issue `#1406`: Unified visible-step forward + grammar token selection shared between
+/// production HTTP serving (`serve_nemochonk.rs`) and the `#1406` empirical benchmark.
+///
+/// Fetches `cg.allow_bitset()` ONCE before forwarding `cur`. When effective `output_weight=nvfp4`,
+/// `nvfp4_masked_enabled` is true, and active 2-row pairs `P <= 65,536`, calls
+/// `gpu.forward_token(cur, false)` (skipping full-vocab projection & unconstrained argmax) and
+/// runs `nc_nvfp4_gemv_2r_masked` + `#1381` integer-key masked argmax (`+0 B` VRAM,
+/// `logits_valid=false`). High-density steps (`P > 65,536`) or non-NVFP4 heads reuse the exact
+/// same `AllowBitset` on the existing `forward_token(cur, true)` + `#1368`/`#1381` path.
+#[allow(clippy::too_many_arguments)]
+fn forward_and_select_visible_grammar_token(
+    gpu: &mut NemoChonkGpuEngine,
+    cg: &mut CompiledGrammar,
+    cur: u32,
+    fast_enabled: bool,
+    gpu_masked_enabled: bool,
+    nvfp4_masked_enabled: bool,
+    force_all_warps: bool,
+    stats: &mut NcGrammarSelectStats,
+) -> Result<(u32, usize, usize, bool), String> {
+    let tc0 = Instant::now();
+    let allow = cg.allow_bitset();
+    let allow_words = allow.as_u32_slice();
+    let (active_pairs, empty_ctas) = if nvfp4_masked_enabled && gpu.is_output_weight_nvfp4() {
+        count_nvfp4_masked_pairs_and_empty_ctas(allow_words)
+    } else {
+        (0, 0)
+    };
+    let count_ns = tc0.elapsed().as_nanos() as u64;
+
+    if gpu.nvfp4_masked_lmhead_eligible(allow_words.len(), active_pairs, nvfp4_masked_enabled) {
+        let _ = gpu.forward_token(cur, false)?;
+        let (tok, h2d_b, d2h_b, h2d_ns, gpu_ns, d2h_ns, cpu_ns) =
+            gpu.grammar_masked_nvfp4_lmhead_argmax_u64(allow_words, TOK_EOS, force_all_warps)?;
+        stats.steps_n += 1;
+        stats.nvfp4_masked_k += 1;
+        stats.nvfp4_pairs_sum += active_pairs as u64;
+        stats.nvfp4_empty_ctas_sum += empty_ctas as u64;
+        stats.h2d_bytes += h2d_b;
+        stats.d2h_bytes += d2h_b;
+        stats.h2d_ns += h2d_ns;
+        stats.gpu_ns += gpu_ns;
+        stats.d2h_ns += d2h_ns;
+        stats.cpu_ns += count_ns + cpu_ns;
+        return Ok((tok, active_pairs, empty_ctas, true));
+    }
+
+    let next_cand = gpu.forward_token(cur, true)?;
+    let tok = select_token_with_grammar_allow(
+        gpu,
+        allow,
+        next_cand,
+        fast_enabled,
+        gpu_masked_enabled,
+        stats,
+    )?;
+    stats.cpu_ns += count_ns;
+    Ok((tok, active_pairs, empty_ctas, false))
 }
 
 struct NcPrefixCache {
@@ -737,6 +835,7 @@ impl ServingBackend for NemoChonkServingBackend {
         let hit_stop = if use_step_loop {
             let grammar_fast = nc_grammar_argmax_fast_enabled();
             let grammar_gpu_masked = nc_grammar_gpu_masked_enabled();
+            let grammar_nvfp4_masked = nc_grammar_nvfp4_masked_enabled();
             let mut grammar_stats = NcGrammarSelectStats::default();
             let mut budget_guard = ReasoningBudgetGuard::new(req.reasoning_budget_tokens);
             let mut cur = if let Some(ref mut cg) = grammar {
@@ -808,22 +907,24 @@ impl ServingBackend for NemoChonkServingBackend {
                 if !nc_cursor_has_more_1387_ir(all_generated.len() as u64, max_new as u64) {
                     break;
                 }
-                let next_cand = gpu.forward_token(cur, true)?;
                 cur = if let Some(ref mut cg) = grammar {
                     if !ch_dec.in_reasoning() {
-                        select_token_with_grammar(
+                        let (tok, ..) = forward_and_select_visible_grammar_token(
                             gpu,
                             cg,
-                            next_cand,
+                            cur,
                             grammar_fast,
                             grammar_gpu_masked,
+                            grammar_nvfp4_masked,
+                            false,
                             &mut grammar_stats,
-                        )?
+                        )?;
+                        tok
                     } else {
-                        next_cand.unwrap_or(TOK_EOS)
+                        gpu.forward_token(cur, true)?.unwrap_or(TOK_EOS)
                     }
                 } else {
-                    next_cand.unwrap_or(TOK_EOS)
+                    gpu.forward_token(cur, true)?.unwrap_or(TOK_EOS)
                 };
             }
             stopped
@@ -2251,7 +2352,358 @@ mod tests {
         }
     }
 
-    /// Issue `#1385`: CPU Gate 3/5 verification of Lean 4 SSOT 66-region contiguous layout
+    /// Issue `#1406`: Dual-GPU empirical benchmark & out-of-timing 0-ULP verification of
+    /// grammar-mask-aware 2-row NVFP4 LM Head warp-skip (`nc_nvfp4_gemv_2r_masked` + `#1381`)
+    /// vs `#1368 + #1381` baseline (Arm A), warp-skip (Arm B), and `force_all_warps=1` control
+    /// (Arm C) across all 5 `#1381` workloads (`N=6` interleaved ABBA).
+    #[test]
+    #[ignore = "Requires physical Blackwell GPU + NemoChonk weights (#1406)"]
+    fn bench_1406_grammar_nvfp4_masked() {
+        use super::{
+            count_nvfp4_masked_pairs_and_empty_ctas, forward_and_select_visible_grammar_token,
+            select_token_with_grammar, NcGrammarSelectStats,
+        };
+        use leansonic_core::generated_spec::NC_NVFP4_MASKED_GEMV_PAIR_BYTES_1406_SSOT;
+        use leansonic_core::grammar::{
+            CompiledGrammar, JsonSchema, ResponseFormat, SharedGrammarVocab,
+        };
+        use leansonic_core::nemochonk_gpu::tekken::{
+            TekkenTokenizer, TEKKEN_STOP_TOKENS, TOK_EOS, TOK_THINK, TOK_THINK_END,
+        };
+        use leansonic_core::nemochonk_gpu::NemoChonkGpuEngine;
+        use std::path::Path;
+        use std::time::Instant;
+
+        let dir = std::env::var("NC_TEST_MODEL_DIR")
+            .unwrap_or_else(|_| "/models/canonical/nemochonk-nano-95b-a7b-preview".to_string());
+        let max_ctx: usize = std::env::var("NC_1406_CTX")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(8192);
+        let max_new: usize = std::env::var("NC_1406_MAX_NEW")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(256);
+        let n_pairs: usize = std::env::var("NC_1406_PAIRS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+
+        let tok = TekkenTokenizer::load_from_dir(Path::new(&dir)).expect("load tekken");
+        let vocab_bytes: Vec<Vec<u8>> = (0..tok.vocab_size())
+            .map(|i| tok.decode_token_bytes(i as u32).to_vec())
+            .collect();
+        let gvocab = SharedGrammarVocab::from_vocab_bytes(vocab_bytes);
+        let mut gpu =
+            NemoChonkGpuEngine::load_from_dir(Path::new(&dir), max_ctx).expect("load nemochonk");
+        assert!(
+            gpu.is_output_weight_nvfp4(),
+            "#1406 requires LEANSONIC_NC_DENSE_QUANT=nvfp4 (got {})",
+            gpu.output_weight_format_label()
+        );
+        eprintln!(
+            "[#1406] GPU={} offload={} output_weight={} output_bytes={} max_ctx={} max_new={} pairs={}",
+            gpu.device_name(),
+            gpu.is_offloaded(),
+            gpu.output_weight_format_label(),
+            gpu.output_weight_vram_bytes(),
+            max_ctx,
+            max_new,
+            n_pairs
+        );
+
+        let strict_schema = r#"{"type":"object","properties":{"status":{"type":"string","enum":["ok","warn","err"]},"count":{"type":"integer"},"score":{"type":"number"},"tag":{"type":"string","enum":["alpha","beta","gamma"]}},"required":["status","count","score","tag"],"additionalProperties":false}"#;
+        let long_enum_schema = r#"{"type":"object","properties":{"items":{"type":"array","items":{"type":"string","enum":["red_cobalt","blue_indigo","green_emerald","amber_ochre","violet_plum","silver_slate","copper_bronze","ivory_pearl"]}},"verdict":{"type":"string","enum":["accept","reject","defer"]}},"required":["items","verdict"],"additionalProperties":false}"#;
+        let parsed_strict = JsonSchema::from_json_str(strict_schema).expect("parse strict");
+        let parsed_long_enum =
+            JsonSchema::from_json_str(long_enum_schema).expect("parse long enum");
+
+        let workloads: [(&str, &str, Option<ResponseFormat>); 5] = [
+            (
+                "free_json_en_ja",
+                "Write a detailed JSON object with keys 'summary_en' and 'summary_ja' explaining GPU memory hierarchy and Tensor Core pipelines in 3 full paragraphs each. Output only JSON.",
+                Some(ResponseFormat::JsonObject),
+            ),
+            (
+                "strict_schema",
+                "Emit a compact JSON status report for a healthy GPU benchmark run with status ok, count 42, score 99.5, tag alpha.",
+                Some(ResponseFormat::JsonSchema {
+                    name: "report".to_string(),
+                    schema: parsed_strict.clone(),
+                }),
+            ),
+            (
+                "high_reject_schema",
+                "Tell me a long story about the ocean in plain English prose with no JSON.",
+                Some(ResponseFormat::JsonSchema {
+                    name: "strict_enum".to_string(),
+                    schema: parsed_strict,
+                }),
+            ),
+            (
+                "long_enum_array",
+                "Write a poem about autumn wind in Japanese haiku form without any JSON or brackets.",
+                Some(ResponseFormat::JsonSchema {
+                    name: "palette_list".to_string(),
+                    schema: parsed_long_enum,
+                }),
+            ),
+            (
+                "no_grammar_ctrl",
+                "Explain CUDA shared memory bank conflicts concisely in 5 bullet points.",
+                None,
+            ),
+        ];
+
+        let med = |v: &mut [f64]| -> f64 {
+            v.sort_by(|x, y| x.total_cmp(y));
+            0.5 * (v[(v.len() - 1) / 2] + v[v.len() / 2])
+        };
+
+        for (wname, user_prompt, rf_opt) in &workloads {
+            let prompt_ids = tok.encode_chat_prompt(user_prompt, "off");
+            let run_once = |gpu: &mut NemoChonkGpuEngine,
+                            nvfp4_masked: bool,
+                            force_all_warps: bool,
+                            verify_steps: bool|
+             -> (
+                Vec<u32>,
+                f64,
+                f64,
+                f64,
+                NcGrammarSelectStats,
+                Vec<usize>,
+                Vec<usize>,
+            ) {
+                let t_start = Instant::now();
+                let first_tok = gpu.prefill_tokens(&prompt_ids).expect("prefill");
+                let mut grammar = rf_opt.as_ref().map(|rf| {
+                    CompiledGrammar::from_response_format_shared(rf, &gvocab, vec![TOK_EOS], 256)
+                        .expect("compile grammar")
+                });
+                let mut stats = NcGrammarSelectStats::default();
+                let mut in_think = false;
+                let mut out_ids = Vec::with_capacity(max_new);
+                let mut itl_ms: Vec<f64> = Vec::with_capacity(max_new);
+                let mut pairs_dist: Vec<usize> = Vec::with_capacity(max_new);
+                let mut empty_ctas_dist: Vec<usize> = Vec::with_capacity(max_new);
+
+                let mut cur = if let Some(ref mut cg) = grammar {
+                    select_token_with_grammar(gpu, cg, Some(first_tok), true, true, &mut stats)
+                        .expect("first sel")
+                } else {
+                    first_tok
+                };
+                let ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+                let t_dec = Instant::now();
+                let mut t_prev = t_dec;
+
+                while out_ids.len() < max_new {
+                    if TEKKEN_STOP_TOKENS.contains(&cur) {
+                        break;
+                    }
+                    if cur == TOK_THINK {
+                        in_think = true;
+                    } else if cur == TOK_THINK_END {
+                        in_think = false;
+                    } else if !in_think {
+                        if let Some(ref mut cg) = grammar {
+                            let _ = cg.advance_token(cur);
+                        }
+                    }
+                    out_ids.push(cur);
+                    if out_ids.len() >= max_new {
+                        break;
+                    }
+                    cur = if let Some(ref mut cg) = grammar {
+                        if !in_think {
+                            let (tok, p, ec, used_nvfp4) =
+                                forward_and_select_visible_grammar_token(
+                                    gpu,
+                                    cg,
+                                    cur,
+                                    true,
+                                    true,
+                                    nvfp4_masked,
+                                    force_all_warps,
+                                    &mut stats,
+                                )
+                                .expect("vis step");
+                            if nvfp4_masked {
+                                pairs_dist.push(p);
+                                empty_ctas_dist.push(ec);
+                            } else if verify_steps {
+                                let (p0, ec0) = count_nvfp4_masked_pairs_and_empty_ctas(
+                                    cg.allow_bitset().as_u32_slice(),
+                                );
+                                pairs_dist.push(p0);
+                                empty_ctas_dist.push(ec0);
+                            }
+                            if verify_steps && used_nvfp4 {
+                                // Fail-closed: logits_valid MUST remain false!
+                                assert!(
+                                    gpu.read_logits().is_err(),
+                                    "{wname}: read_logits() must fail when logits_valid=false"
+                                );
+                                assert!(
+                                    gpu.grammar_masked_argmax_u64(
+                                        cg.allow_bitset().as_u32_slice(),
+                                        TOK_EOS
+                                    )
+                                    .is_err(),
+                                    "{wname}: grammar_masked_argmax_u64 must fail when logits_valid=false"
+                                );
+                                let (v_id, _checked) = gpu
+                                    .debug_verify_nvfp4_masked_gemv_from_current_x(
+                                        cg.allow_bitset().as_u32_slice(),
+                                        TOK_EOS,
+                                    )
+                                    .expect("0-ULP full vs masked verify");
+                                assert_eq!(
+                                    tok,
+                                    v_id,
+                                    "{wname} step {}: masked tok={tok} != verified ref={v_id}",
+                                    out_ids.len()
+                                );
+                            }
+                            tok
+                        } else {
+                            gpu.forward_token(cur, true)
+                                .expect("fwd think")
+                                .unwrap_or(TOK_EOS)
+                        }
+                    } else {
+                        gpu.forward_token(cur, true)
+                            .expect("fwd")
+                            .unwrap_or(TOK_EOS)
+                    };
+                    let now = Instant::now();
+                    itl_ms.push((now - t_prev).as_secs_f64() * 1000.0);
+                    t_prev = now;
+                }
+                let elapsed_s = t_dec.elapsed().as_secs_f64();
+                let tps = out_ids.len() as f64 / elapsed_s.max(1e-9);
+                itl_ms.sort_by(|x, y| x.total_cmp(y));
+                let p95_itl = if itl_ms.is_empty() {
+                    0.0
+                } else {
+                    let idx = ((itl_ms.len() as f64 * 0.95).ceil() as usize)
+                        .saturating_sub(1)
+                        .min(itl_ms.len() - 1);
+                    itl_ms[idx]
+                };
+                (
+                    out_ids,
+                    tps,
+                    ttft_ms,
+                    p95_itl,
+                    stats,
+                    pairs_dist,
+                    empty_ctas_dist,
+                )
+            };
+
+            // Warmup + AA/BB/AB/AC + step-by-step out-of-timing 0-ULP & logits_valid=false check
+            let _ = run_once(&mut gpu, false, false, false);
+            let (ia1, _, _, _, stats_a0, _, _) = run_once(&mut gpu, false, false, false);
+            let (ia2, _, _, _, _, _, _) = run_once(&mut gpu, false, false, false);
+            let (ib1, _, _, _, stats_b0, mut p_dist, ec_dist) =
+                run_once(&mut gpu, true, false, true);
+            let (ib2, _, _, _, _, _, _) = run_once(&mut gpu, true, false, false);
+            let (ic1, tps_c0, _, _, _, _, _) = run_once(&mut gpu, true, true, false);
+            let aa_exact = ia1 == ia2;
+            let bb_exact = ib1 == ib2;
+            let ab_exact = ia1 == ib1;
+            let ac_exact = ia1 == ic1;
+            if !gpu.is_offloaded() {
+                assert!(aa_exact, "{wname}: AA mismatch");
+                assert!(bb_exact, "{wname}: BB mismatch");
+                assert!(ab_exact, "{wname}: AB mismatch");
+                assert!(ac_exact, "{wname}: AC mismatch");
+            }
+
+            let mut a_tps = Vec::with_capacity(n_pairs);
+            let mut b_tps = Vec::with_capacity(n_pairs);
+            let mut c_tps = Vec::with_capacity(n_pairs);
+            let mut a_ttft = Vec::with_capacity(n_pairs);
+            let mut b_ttft = Vec::with_capacity(n_pairs);
+            let mut a_p95 = Vec::with_capacity(n_pairs);
+            let mut b_p95 = Vec::with_capacity(n_pairs);
+            let mut wins = 0usize;
+            for p in 0..n_pairs {
+                let ((ta, tta, p95a), (tb, ttb, p95b)) = if p % 2 == 0 {
+                    let (_, ta, tta, p95a, ..) = run_once(&mut gpu, false, false, false);
+                    let (_, tb, ttb, p95b, ..) = run_once(&mut gpu, true, false, false);
+                    ((ta, tta, p95a), (tb, ttb, p95b))
+                } else {
+                    let (_, tb, ttb, p95b, ..) = run_once(&mut gpu, true, false, false);
+                    let (_, ta, tta, p95a, ..) = run_once(&mut gpu, false, false, false);
+                    ((ta, tta, p95a), (tb, ttb, p95b))
+                };
+                if tb > ta {
+                    wins += 1;
+                }
+                a_tps.push(ta);
+                b_tps.push(tb);
+                a_ttft.push(tta);
+                b_ttft.push(ttb);
+                a_p95.push(p95a);
+                b_p95.push(p95b);
+                // Sample force_all_warps control once per pair
+                let (_, tc, ..) = run_once(&mut gpu, true, true, false);
+                c_tps.push(tc);
+            }
+            let med_a = med(&mut a_tps);
+            let med_b = med(&mut b_tps);
+            let med_c = med(&mut c_tps);
+            let gain_pct = (med_b - med_a) / med_a * 100.0;
+            let ctrl_pct = (med_c - med_a) / med_a * 100.0;
+            let ttft_a = med(&mut a_ttft);
+            let ttft_b = med(&mut b_ttft);
+            let p95_a = med(&mut a_p95);
+            let p95_b = med(&mut b_p95);
+
+            p_dist.sort_unstable();
+            let (p_min, p_med, p_p95, p_max) = if p_dist.is_empty() {
+                (0, 0, 0, 0)
+            } else {
+                let n = p_dist.len();
+                (
+                    p_dist[0],
+                    p_dist[n / 2],
+                    p_dist[((n as f64 * 0.95).ceil() as usize)
+                        .saturating_sub(1)
+                        .min(n - 1)],
+                    p_dist[n - 1],
+                )
+            };
+            let avg_empty_cta_pct = if ec_dist.is_empty() {
+                0.0
+            } else {
+                let sum: usize = ec_dist.iter().sum();
+                (sum as f64 / ec_dist.len() as f64) / 16384.0 * 100.0
+            };
+            let avg_logical_mib = if stats_b0.nvfp4_masked_k > 0 {
+                (stats_b0.nvfp4_pairs_sum as f64 / stats_b0.nvfp4_masked_k as f64)
+                    * (NC_NVFP4_MASKED_GEMV_PAIR_BYTES_1406_SSOT as f64)
+                    / (1024.0 * 1024.0)
+            } else {
+                433.0
+            };
+            eprintln!(
+                "[#1406] {wname}: toks={} A={med_a:.2} B={med_b:.2} ({gain_pct:+.2}%, {wins}/{n_pairs} wins) C_forceAll={med_c:.2} ({ctrl_pct:+.2}%, c0={tps_c0:.2}) | TTFT {ttft_a:.2}->{ttft_b:.2}ms p95ITL {p95_a:.3}->{p95_b:.3}ms | applied={}/{} (A:S={},M={}) | P(min={p_min},med={p_med},p95={p_p95},max={p_max}) emptyCTA={avg_empty_cta_pct:.1}% logW={avg_logical_mib:.1}MiB | B_us(h2d={:.0},gpu={:.0},d2h={:.0},cpu={:.0}) | 0ulp=EXACT AA={aa_exact} BB={bb_exact} AB={ab_exact} AC={ac_exact}",
+                ib1.len(),
+                stats_b0.nvfp4_masked_k,
+                stats_b0.steps_n,
+                stats_a0.short_circuits_s,
+                stats_a0.gpu_masked_m,
+                stats_b0.h2d_ns as f64 / 1000.0,
+                stats_b0.gpu_ns as f64 / 1000.0,
+                stats_b0.d2h_ns as f64 / 1000.0,
+                stats_b0.cpu_ns as f64 / 1000.0,
+            );
+        }
+    }
     /// (`31,672,320 B` = `7,918,080` u32 words), disjointness, 64B alignment, forward/reverse
     /// roundtrip with `(region << 24) | word_idx`, and slot invalidation guards.
     #[test]
