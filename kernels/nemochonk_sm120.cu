@@ -4177,6 +4177,289 @@ extern "C" __global__ void nc_dsa_topk2048_select_batch(
     }
 }
 
+// ============================================================================
+// Issue #1404 (Strata#11136 clean-room): Chunk-Parallel 0-ULP Exact Top-2048
+// DSMEM-free, CUDA-Graph-safe, < 16 KiB pre-allocated scratch (`8,256 B` for
+// `B <= 8`, `seq_len <= 1,048,576`, `chunk = 4096`), 100% bit-identical index
+// order & tie-breaking vs single-CTA `nc_dsa_topk2048_select_batch`.
+// ============================================================================
+
+// Stage 0: Find exact threshold bin & tie budget per query row (`grid=(B,1,1)`, `block=256`).
+extern "C" __global__ void __launch_bounds__(256, 2) nc_dsa_topk2048_find_thresh_batch(
+    const uint32_t* __restrict__ hist,   // [B, 2048] U32
+    uint2* __restrict__ thresh_out,      // [B] (thresh_bin, tie_budget)
+    int B
+) {
+    const int b = blockIdx.x;
+    if (b >= B) return;
+    const int tid = threadIdx.x;
+    const uint32_t* hist_row = hist + static_cast<size_t>(b) * 2048;
+    __shared__ uint32_t s_hist[2048];
+    __shared__ uint32_t s_blk_sum[256];
+    uint32_t local_sum = 0u;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int bin = 2047 - (tid * 8 + i);
+        const uint32_t c = hist_row[bin];
+        s_hist[bin] = c;
+        local_sum += c;
+    }
+    s_blk_sum[tid] = local_sum;
+    __syncthreads();
+
+    if (tid == 0) {
+        uint32_t cum = 0u;
+        int tb = 0;
+        for (int g = 0; g < 256; ++g) {
+            const uint32_t gs = s_blk_sum[g];
+            if (cum + gs >= static_cast<uint32_t>(kNcDsaTopK)) {
+                for (int i = 0; i < 8; ++i) {
+                    const int bin = 2047 - (g * 8 + i);
+                    const uint32_t c = s_hist[bin];
+                    if (cum + c >= static_cast<uint32_t>(kNcDsaTopK)) {
+                        tb = bin;
+                        break;
+                    }
+                    cum += c;
+                }
+                break;
+            }
+            cum += gs;
+        }
+        thresh_out[b] = make_uint2(static_cast<uint32_t>(tb), static_cast<uint32_t>(kNcDsaTopK) - cum);
+    }
+}
+
+// Stage 1: Chunk-parallel exact (strict_cnt, tie_cnt) count (`grid=(n_chunks, B, 1)`, `block=256`).
+extern "C" __global__ void __launch_bounds__(256, 4) nc_dsa_topk2048_par_count_batch(
+    const float* __restrict__ scores,    // [B, score_stride] F32
+    const uint2* __restrict__ thresh_in, // [B] (thresh_bin, tie_budget)
+    uint32_t* __restrict__ chunk_counts, // [B, 256] packed u16 (strict | (tie << 16))
+    int pos0,
+    int B,
+    int score_stride
+) {
+    const int c = blockIdx.x;
+    const int b = blockIdx.y;
+    if (b >= B || c >= 256) return;
+    const int tid = threadIdx.x;
+    const int seq_len = pos0 + b + 1;
+    const int chunk_base = c << 12; // c * 4096
+    if (chunk_base >= seq_len) {
+        if (tid == 0) chunk_counts[b * 256 + c] = 0u;
+        return;
+    }
+
+    const uint32_t tb = thresh_in[b].x;
+    const float* score_row = scores + static_cast<size_t>(b) * score_stride;
+    const bool aligned16 = (reinterpret_cast<unsigned long long>(score_row) & 15ULL) == 0ULL;
+    const float4* s4 = reinterpret_cast<const float4*>(score_row);
+    uint32_t sc = 0u;
+    uint32_t tc = 0u;
+
+    #pragma unroll
+    for (int local_tile = 0; local_tile < 4; ++local_tile) {
+        const int t0 = chunk_base + (local_tile << 10) + (tid << 2);
+        if (aligned16 && t0 + 4 <= seq_len) {
+            const float4 v = s4[t0 >> 2];
+            const float vals[4] = {v.x, v.y, v.z, v.w};
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t bin = nc_float_to_sortable_u32(vals[j]) >> 21;
+                if (bin > tb) ++sc;
+                else if (bin == tb) ++tc;
+            }
+        } else if (t0 < seq_len) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (t0 + j < seq_len) {
+                    const uint32_t bin = nc_float_to_sortable_u32(score_row[t0 + j]) >> 21;
+                    if (bin > tb) ++sc;
+                    else if (bin == tb) ++tc;
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sc += __shfl_down_sync(0xFFFFFFFFu, sc, off);
+        tc += __shfl_down_sync(0xFFFFFFFFu, tc, off);
+    }
+    __shared__ uint32_t s_sum[16];
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    if (lane == 0) {
+        s_sum[warp] = sc;
+        s_sum[8 + warp] = tc;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        uint32_t s_tot = 0u;
+        uint32_t t_tot = 0u;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            s_tot += s_sum[w];
+            t_tot += s_sum[8 + w];
+        }
+        chunk_counts[b * 256 + c] = (s_tot & 0xFFFFu) | ((t_tot & 0xFFFFu) << 16);
+    }
+}
+
+// Stage 2: Chunk-parallel deterministic prefix-sum scatter (`grid=(n_chunks, B, 1)`, `block=256`).
+// Empty or tie-saturated chunks exit in O(1) without touching global `scores`.
+extern "C" __global__ void __launch_bounds__(256, 4) nc_dsa_topk2048_par_scatter_batch(
+    const float* __restrict__ scores,      // [B, score_stride] F32
+    const uint2* __restrict__ thresh_in,   // [B] (thresh_bin, tie_budget)
+    const uint32_t* __restrict__ chunk_counts, // [B, 256] packed u16
+    int* __restrict__ topk_idx,            // [B, 2048] I32
+    int pos0,
+    int B,
+    int score_stride
+) {
+    const int c = blockIdx.x;
+    const int b = blockIdx.y;
+    if (b >= B || c >= 256) return;
+    const int tid = threadIdx.x;
+    const int seq_len = pos0 + b + 1;
+    if (seq_len <= kNcDsaTopK) {
+        if (c == 0) {
+            int* out_row = topk_idx + static_cast<size_t>(b) * kNcDsaTopK;
+            for (int t = tid; t < seq_len; t += 256) out_row[t] = t;
+        }
+        return;
+    }
+    const uint32_t my_packed = chunk_counts[b * 256 + c];
+    if (my_packed == 0u) return;
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int chunk_base = c << 12;
+    const uint2 th = thresh_in[b];
+    const uint32_t tb = th.x;
+    const uint32_t tie_budget = th.y;
+
+    // Exact exclusive chunk prefix sum over `0..c-1` (`c < 256 = blockDim.x`, L2-hot).
+    const uint32_t pk = (tid < c) ? chunk_counts[b * 256 + tid] : 0u;
+    uint32_t ps = pk & 0xFFFFu;
+    uint32_t pt = pk >> 16;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        ps += __shfl_down_sync(0xFFFFFFFFu, ps, off);
+        pt += __shfl_down_sync(0xFFFFFFFFu, pt, off);
+    }
+    __shared__ uint32_t s_blk_sum[32];
+    if (lane == 0) {
+        s_blk_sum[warp] = ps;
+        s_blk_sum[8 + warp] = pt;
+    }
+    __syncthreads();
+
+    uint32_t prev_strict = 0u;
+    uint32_t prev_tie = 0u;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        prev_strict += s_blk_sum[w];
+        prev_tie += s_blk_sum[8 + w];
+    }
+    uint32_t base_strict = prev_strict;
+    uint32_t base_tie = (static_cast<uint32_t>(kNcDsaTopK) - tie_budget) + prev_tie;
+    if ((my_packed & 0xFFFFu) == 0u && base_tie >= static_cast<uint32_t>(kNcDsaTopK)) {
+        return;
+    }
+    __syncthreads();
+
+    const float* score_row = scores + static_cast<size_t>(b) * score_stride;
+    int* out_row = topk_idx + static_cast<size_t>(b) * kNcDsaTopK;
+    const bool aligned16 = (reinterpret_cast<unsigned long long>(score_row) & 15ULL) == 0ULL;
+    const float4* s4 = reinterpret_cast<const float4*>(score_row);
+
+    #pragma unroll
+    for (int local_tile = 0; local_tile < 4; ++local_tile) {
+        const int t0 = chunk_base + (local_tile << 10) + (tid << 2);
+        uint32_t smask = 0u;
+        uint32_t tmask = 0u;
+        if (aligned16 && t0 + 4 <= seq_len) {
+            const float4 v = s4[t0 >> 2];
+            const float vals[4] = {v.x, v.y, v.z, v.w};
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t bin = nc_float_to_sortable_u32(vals[j]) >> 21;
+                if (bin > tb) {
+                    smask |= (1u << j);
+                } else if (bin == tb) {
+                    tmask |= (1u << j);
+                }
+            }
+        } else if (t0 < seq_len) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (t0 + j < seq_len) {
+                    const uint32_t bin = nc_float_to_sortable_u32(score_row[t0 + j]) >> 21;
+                    if (bin > tb) {
+                        smask |= (1u << j);
+                    } else if (bin == tb) {
+                        tmask |= (1u << j);
+                    }
+                }
+            }
+        }
+        const uint32_t sc = static_cast<uint32_t>(__popc(smask));
+        const uint32_t tc = static_cast<uint32_t>(__popc(tmask));
+        uint32_t sw = sc;
+        uint32_t tw = tc;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const uint32_t us = __shfl_up_sync(0xFFFFFFFFu, sw, off);
+            const uint32_t ut = __shfl_up_sync(0xFFFFFFFFu, tw, off);
+            if (lane >= off) {
+                sw += us;
+                tw += ut;
+            }
+        }
+        const uint32_t s_excl_warp = sw - sc;
+        const uint32_t t_excl_warp = tw - tc;
+        const int db_off = (local_tile & 1) << 4;
+        if (lane == 31) {
+            s_blk_sum[db_off + warp] = sw;
+            s_blk_sum[db_off + 8 + warp] = tw;
+        }
+        __syncthreads();
+
+        uint32_t s_warp_base = base_strict;
+        uint32_t t_warp_base = base_tie;
+        uint32_t s_tile_tot = 0u;
+        uint32_t t_tile_tot = 0u;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            const uint32_t ws = s_blk_sum[db_off + w];
+            const uint32_t wt = s_blk_sum[db_off + 8 + w];
+            if (w < warp) {
+                s_warp_base += ws;
+                t_warp_base += wt;
+            }
+            s_tile_tot += ws;
+            t_tile_tot += wt;
+        }
+        if ((smask | tmask) != 0u) {
+            uint32_t sp = s_warp_base + s_excl_warp;
+            uint32_t tp = t_warp_base + t_excl_warp;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (smask & (1u << j)) {
+                    if (sp < static_cast<uint32_t>(kNcDsaTopK)) out_row[sp] = t0 + j;
+                    ++sp;
+                } else if (tmask & (1u << j)) {
+                    if (tp < static_cast<uint32_t>(kNcDsaTopK)) out_row[tp] = t0 + j;
+                    ++tp;
+                }
+            }
+        }
+        base_strict += s_tile_tot;
+        base_tie += t_tile_tot;
+    }
+}
+
 // Split-KV INT8 MQA Decode (`grid = (16, n_splits)`, `block = 256`, `2x` less KV bandwidth!).
 extern "C" __global__ void nc_dsa_mqa_decode_split_int8(
     const float* __restrict__ q_raw,      // [16, 256] F32

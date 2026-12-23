@@ -7833,6 +7833,22 @@ pub const fn nc_dsa_verify_pass2_batch_eligible_1364_ir(enable: bool, use_mqa_ba
     (enable && (use_mqa_batch && (((2u64) <= (b)) && (((b) <= (4u64)) && ((((pos0).saturating_add(b)) <= (score_stride)) && ((score_stride) <= (2147483647u64)))))))
 }
 
+/// SSOT #1404: enables multi-CTA chunk-parallel 0-ULP Top-2048 iff enable && 1 <= b <= 8 && 16384 < max_seq_len <= 1048576 && max_seq_len <= score_stride.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_dsa_par_topk_eligible_1404_ir(enable: bool, max_seq_len: u64, b: u64, score_stride: u64) -> bool {
+    (enable && (((1u64) <= (b)) && (((b) <= (8u64)) && (((16384u64) < (max_seq_len)) && (((max_seq_len) <= (1048576u64)) && ((max_seq_len) <= (score_stride)))))))
+}
+
+/// SSOT #1404: computes chunk count ceil(max_seq_len / 4096) for chunk-parallel Top-2048.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_dsa_par_topk_n_chunks_1404_ir(max_seq_len: u64) -> u64 {
+    (match ((max_seq_len).saturating_add(4095u64)).checked_div(4096u64) { Some(v) => v, None => 0u64 })
+}
+
 /// SSOT #1303: true when GPU total VRAM is in (0, 20 GiB], activating the 16 GB NemoChonk recipe.
 #[inline]
 #[rustfmt::skip]
