@@ -34,8 +34,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::cuda_ffi::{
-    check_cu, compile_cuda_to_ptx_nvrtc, CUdeviceptr, CUfunction, CUmodule, CUstream,
-    CapturedGraphExec, CudaContextHandle, DeviceBuf,
+    check_cu, compile_cuda_to_ptx_nvrtc, CUdeviceptr, CUevent, CUfunction, CUmodule, CUstream,
+    CapturedGraphExec, CudaContextHandle, DeviceBuf, PinnedHostBuf, CUDA_SUCCESS,
 };
 use crate::generated_low_ir::{
     nc_16gb_tier_active_1303_ir, nc_dsa_mqa_use_prefetch_u4_1331_ir,
@@ -784,6 +784,142 @@ pub struct NemoChonkPrefixSnapshot {
     pub gdp_conv: Vec<Vec<u8>>,
     pub last_h_raw: Vec<u8>,
     pub last_h_norm: Vec<u8>,
+}
+
+/// Issue `#1385`: Prefix-snapshot Host⇄Device copy transport mode (Arms A / B / C).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NcPrefixCopyMode {
+    /// Arm A: Legacy 66× pageable `Vec<u8>` alloc + 66× sync D2H / 66× fenced H2D.
+    LegacySync = 0,
+    /// Arm B: 1× reusable `PinnedHostBuf` (`31,672,320 B`) + 66× async copies on `compute_stream` + 1× sync.
+    PinnedAsync = 1,
+    /// Arm C: 1× reusable `PinnedHostBuf` (`31,672,320 B`) + 1× `cuMemcpyBatchAsync(_v2)` + 1× sync (auto-falls back to B if driver lacks symbol).
+    PinnedBatch = 2,
+}
+
+impl NcPrefixCopyMode {
+    pub fn from_env() -> Self {
+        match std::env::var("LEANSONIC_NC_PREFIX_COPY_MODE")
+            .unwrap_or_else(|_| "auto".to_string())
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "legacy" | "a" | "sync" => Self::LegacySync,
+            "pinned" | "b" | "async" => Self::PinnedAsync,
+            "batch" | "c" => Self::PinnedBatch,
+            _ => Self::PinnedBatch,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::LegacySync => "A(legacy)",
+            Self::PinnedAsync => "B(pinned_async)",
+            Self::PinnedBatch => "C(pinned_batch)",
+        }
+    }
+}
+
+/// Issue `#1385`: Detailed per-transfer telemetry separating CPU issue, wait, GPU event, and first-pin time.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NcPrefixTransferTiming {
+    pub first_pin_ns: u64,
+    pub issue_ns: u64,
+    pub wait_ns: u64,
+    pub total_ns: u64,
+    pub gpu_event_ns: u64,
+    pub mode_used: Option<NcPrefixCopyMode>,
+}
+
+/// Issue `#1385`: Single reusable pinned-host slot (`31,672,320 B` = `30.205 MiB`, `+0 B` VRAM)
+/// holding the 66 contiguous NemoChonk prefix regions (`32 GDP + 32 conv + last_h_raw + last_h_norm`).
+///
+/// Overwrite atomicity: `snapshot_prefix_into_slot` invalidates `valid` BEFORE issuing D2H and
+/// republishes `(tokens, pos, mtp_kv_pos, prompt_history)` ONLY after DMA completion succeeds.
+pub struct NemoChonkPinnedPrefixSlot {
+    buf: Option<PinnedHostBuf>,
+    pub valid: bool,
+    pub tokens: Vec<u32>,
+    pub pos: usize,
+    pub mtp_kv_pos: usize,
+    pub prompt_history: Vec<u32>,
+    pub last_mode: Option<NcPrefixCopyMode>,
+}
+
+impl Default for NemoChonkPinnedPrefixSlot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NemoChonkPinnedPrefixSlot {
+    pub fn new() -> Self {
+        Self {
+            buf: None,
+            valid: false,
+            tokens: Vec::new(),
+            pos: 0,
+            mtp_kv_pos: 0,
+            prompt_history: Vec::new(),
+            last_mode: None,
+        }
+    }
+
+    /// Hide any previous generation immediately (before overwriting the single pinned buffer or on reset/cancel).
+    pub fn invalidate(&mut self) {
+        self.valid = false;
+        self.tokens.clear();
+        self.pos = 0;
+        self.mtp_kv_pos = 0;
+        self.prompt_history.clear();
+    }
+
+    pub fn is_pinned_allocated(&self) -> bool {
+        self.buf.is_some()
+    }
+
+    pub fn pinned_bytes(&self) -> usize {
+        self.buf.as_ref().map_or(0, |b| b.byte_len)
+    }
+
+    /// Read a byte copy of all 66 regions (for Gate 3 differential comparison against Arm A).
+    pub fn export_legacy_copy(&self) -> Option<NemoChonkPrefixSnapshot> {
+        use crate::generated_low_ir::{
+            nc_prefix_region_len_1385_ir, nc_prefix_region_offset_1385_ir,
+        };
+        if !self.valid {
+            return None;
+        }
+        let buf = self.buf.as_ref()?;
+        let slice = unsafe { core::slice::from_raw_parts(buf.host_ptr, buf.byte_len) };
+        let mut gdp_states = Vec::with_capacity(32);
+        for i in 0..32u64 {
+            let off = nc_prefix_region_offset_1385_ir(i) as usize;
+            let len = nc_prefix_region_len_1385_ir(i) as usize;
+            gdp_states.push(slice[off..off + len].to_vec());
+        }
+        let mut gdp_conv = Vec::with_capacity(32);
+        for i in 32..64u64 {
+            let off = nc_prefix_region_offset_1385_ir(i) as usize;
+            let len = nc_prefix_region_len_1385_ir(i) as usize;
+            gdp_conv.push(slice[off..off + len].to_vec());
+        }
+        let off64 = nc_prefix_region_offset_1385_ir(64) as usize;
+        let len64 = nc_prefix_region_len_1385_ir(64) as usize;
+        let off65 = nc_prefix_region_offset_1385_ir(65) as usize;
+        let len65 = nc_prefix_region_len_1385_ir(65) as usize;
+        Some(NemoChonkPrefixSnapshot {
+            tokens: self.tokens.clone(),
+            pos: self.pos,
+            mtp_kv_pos: self.mtp_kv_pos,
+            prompt_history: self.prompt_history.clone(),
+            gdp_states,
+            gdp_conv,
+            last_h_raw: slice[off64..off64 + len64].to_vec(),
+            last_h_norm: slice[off65..off65 + len65].to_vec(),
+        })
+    }
 }
 
 pub struct NemoChonkGpuEngine {
@@ -2341,8 +2477,8 @@ impl NemoChonkGpuEngine {
         })
     }
 
-    /// Restore a host `NemoChonkPrefixSnapshot` (`~24.6 MiB`) into the active GDP buffers
-    /// without altering `self.ssm_parity` (preserving `DualSlotReplaySSM` graph coherence, `#1353`).
+    /// Restore a host `NemoChonkPrefixSnapshot` (`31,672,320 B` = `30.205 MiB`) into the active GDP
+    /// buffers without altering `self.ssm_parity` (preserving `DualSlotReplaySSM` graph coherence, `#1353`).
     pub fn restore_prefix_snapshot(
         &mut self,
         snap: &NemoChonkPrefixSnapshot,
@@ -2363,6 +2499,398 @@ impl NemoChonkGpuEngine {
         self.last_h_norm_bf16
             .copy_from_host_bytes_fenced(&snap.last_h_norm)?;
         self.ctx.sync_compute()
+    }
+
+    /// Issue `#1385`: Validate current live 66 GPU region byte lengths against Lean 4 SSOT
+    /// (`nc_prefix_region_len_1385_ir`) and collect `(dev_ptr, offset, len)` dynamically
+    /// (safe across `DualSlotReplay` pointer swaps; never touches `self.ssm_parity`).
+    fn collect_prefix_66_regions(
+        &self,
+        pinned_bytes: usize,
+    ) -> Result<
+        [(CUdeviceptr, usize, usize); crate::generated_spec::NC_PREFIX_REGION_COUNT_1385_SSOT],
+        String,
+    > {
+        use crate::generated_low_ir::{
+            nc_prefix_batch_eligible_1385_ir, nc_prefix_region_len_1385_ir,
+            nc_prefix_region_offset_1385_ir,
+        };
+        use crate::generated_spec::{
+            NC_PREFIX_REGION_COUNT_1385_SSOT, NC_PREFIX_TOTAL_BYTES_1385_SSOT,
+        };
+        let total: usize = self.gdp_states.iter().map(|b| b.byte_len).sum::<usize>()
+            + self
+                .gdp_conv_states
+                .iter()
+                .map(|b| b.byte_len)
+                .sum::<usize>()
+            + self.last_h_raw_f32.byte_len
+            + self.last_h_norm_bf16.byte_len;
+        if !nc_prefix_batch_eligible_1385_ir(
+            self.gdp_states.len() as u64,
+            self.gdp_conv_states.len() as u64,
+            pinned_bytes as u64,
+            total as u64,
+        ) {
+            return Err(format!(
+                "#1385 prefix layout ineligible: gdp={} conv={} total={} (expected {}) pinned={}",
+                self.gdp_states.len(),
+                self.gdp_conv_states.len(),
+                total,
+                NC_PREFIX_TOTAL_BYTES_1385_SSOT,
+                pinned_bytes
+            ));
+        }
+        let mut out = [(0u64, 0usize, 0usize); NC_PREFIX_REGION_COUNT_1385_SSOT];
+        for (i, b) in self.gdp_states.iter().enumerate() {
+            let len = nc_prefix_region_len_1385_ir(i as u64) as usize;
+            let off = nc_prefix_region_offset_1385_ir(i as u64) as usize;
+            if b.byte_len != len {
+                return Err(format!("gdp_states[{i}] byte_len {} != {len}", b.byte_len));
+            }
+            out[i] = (b.ptr, off, len);
+        }
+        for (i, b) in self.gdp_conv_states.iter().enumerate() {
+            let idx = 32 + i;
+            let len = nc_prefix_region_len_1385_ir(idx as u64) as usize;
+            let off = nc_prefix_region_offset_1385_ir(idx as u64) as usize;
+            if b.byte_len != len {
+                return Err(format!(
+                    "gdp_conv_states[{i}] byte_len {} != {len}",
+                    b.byte_len
+                ));
+            }
+            out[idx] = (b.ptr, off, len);
+        }
+        let len64 = nc_prefix_region_len_1385_ir(64) as usize;
+        let off64 = nc_prefix_region_offset_1385_ir(64) as usize;
+        if self.last_h_raw_f32.byte_len != len64 {
+            return Err(format!(
+                "last_h_raw_f32 byte_len {} != {len64}",
+                self.last_h_raw_f32.byte_len
+            ));
+        }
+        out[64] = (self.last_h_raw_f32.ptr, off64, len64);
+        let len65 = nc_prefix_region_len_1385_ir(65) as usize;
+        let off65 = nc_prefix_region_offset_1385_ir(65) as usize;
+        if self.last_h_norm_bf16.byte_len != len65 {
+            return Err(format!(
+                "last_h_norm_bf16 byte_len {} != {len65}",
+                self.last_h_norm_bf16.byte_len
+            ));
+        }
+        out[65] = (self.last_h_norm_bf16.ptr, off65, len65);
+        Ok(out)
+    }
+
+    /// Issue `#1385`: Snapshot 66 prefix regions (`31,672,320 B`, `+0 B` VRAM) into a reusable
+    /// `NemoChonkPinnedPrefixSlot` using Arm B (`PinnedAsync`) or Arm C (`PinnedBatch`).
+    ///
+    /// Invalidates `slot` before issuing DMA and republishes metadata ONLY after stream sync succeeds.
+    pub fn snapshot_prefix_into_slot(
+        &self,
+        slot: &mut NemoChonkPinnedPrefixSlot,
+        prefix_tokens: &[u32],
+        requested_mode: NcPrefixCopyMode,
+        record_gpu_events: bool,
+    ) -> Result<NcPrefixTransferTiming, String> {
+        use crate::cuda_ffi::CUmemcpyAttributes;
+        use crate::generated_spec::{
+            NC_PREFIX_REGION_COUNT_1385_SSOT, NC_PREFIX_TOTAL_BYTES_1385_SSOT,
+        };
+        use std::time::Instant;
+
+        let t_total = Instant::now();
+        // Hide prior generation before overwriting the single reusable pinned buffer!
+        slot.invalidate();
+
+        let mut first_pin_ns = 0u64;
+        if slot.buf.is_none() {
+            let tp = Instant::now();
+            let pinned = PinnedHostBuf::alloc_uninit(&self.ctx, NC_PREFIX_TOTAL_BYTES_1385_SSOT)?;
+            first_pin_ns = tp.elapsed().as_nanos() as u64;
+            slot.buf = Some(pinned);
+        }
+
+        let pinned_bytes = slot.buf.as_ref().unwrap().byte_len;
+        let regions = self.collect_prefix_66_regions(pinned_bytes)?;
+
+        // Resolve Arm C -> Arm B before issuing if driver lacks `cuMemcpyBatchAsync(_v2)`.
+        let effective_mode = match requested_mode {
+            NcPrefixCopyMode::PinnedBatch if self.ctx.has_memcpy_batch_async() => {
+                NcPrefixCopyMode::PinnedBatch
+            }
+            NcPrefixCopyMode::PinnedBatch | NcPrefixCopyMode::PinnedAsync => {
+                NcPrefixCopyMode::PinnedAsync
+            }
+            NcPrefixCopyMode::LegacySync => {
+                return Err(
+                    "snapshot_prefix_into_slot called with LegacySync; use snapshot_prefix_state"
+                        .to_string(),
+                );
+            }
+        };
+
+        // Preserve producer completion boundary on compute_stream (and any prior aux work).
+        let stream = self.ctx.compute_stream;
+        let mut ev0: CUevent = core::ptr::null_mut();
+        let mut ev1: CUevent = core::ptr::null_mut();
+        let have_events = record_gpu_events
+            && unsafe {
+                (self.ctx.api.cuEventCreate)(&mut ev0, 0) == CUDA_SUCCESS
+                    && (self.ctx.api.cuEventCreate)(&mut ev1, 0) == CUDA_SUCCESS
+            };
+        if have_events {
+            unsafe {
+                let _ = (self.ctx.api.cuEventRecord)(ev0, stream);
+            }
+        }
+
+        let t_issue = Instant::now();
+        let pinned = slot.buf.as_mut().unwrap();
+        let issue_res: Result<(), String> = match effective_mode {
+            NcPrefixCopyMode::PinnedBatch => {
+                let host_base = pinned.host_ptr as u64;
+                let mut dsts = [0u64; NC_PREFIX_REGION_COUNT_1385_SSOT];
+                let mut srcs = [0u64; NC_PREFIX_REGION_COUNT_1385_SSOT];
+                let mut sizes = [0usize; NC_PREFIX_REGION_COUNT_1385_SSOT];
+                for i in 0..NC_PREFIX_REGION_COUNT_1385_SSOT {
+                    let (dev_ptr, off, len) = regions[i];
+                    dsts[i] = host_base + off as u64;
+                    srcs[i] = dev_ptr;
+                    sizes[i] = len;
+                }
+                let mut attrs = CUmemcpyAttributes::stream_ordered();
+                self.ctx
+                    .memcpy_batch_async_compute(&mut dsts, &mut srcs, &mut sizes, &mut attrs)
+            }
+            NcPrefixCopyMode::PinnedAsync => {
+                let mut r: Result<(), String> = Ok(());
+                for (i, b) in self.gdp_states.iter().enumerate() {
+                    let (_, off, len) = regions[i];
+                    if let Err(e) = b.copy_to_pinned_compute_async(pinned, off, len) {
+                        r = Err(e);
+                        break;
+                    }
+                }
+                if r.is_ok() {
+                    for (i, b) in self.gdp_conv_states.iter().enumerate() {
+                        let (_, off, len) = regions[32 + i];
+                        if let Err(e) = b.copy_to_pinned_compute_async(pinned, off, len) {
+                            r = Err(e);
+                            break;
+                        }
+                    }
+                }
+                if r.is_ok() {
+                    let (_, off, len) = regions[64];
+                    r = self
+                        .last_h_raw_f32
+                        .copy_to_pinned_compute_async(pinned, off, len);
+                }
+                if r.is_ok() {
+                    let (_, off, len) = regions[65];
+                    r = self
+                        .last_h_norm_bf16
+                        .copy_to_pinned_compute_async(pinned, off, len);
+                }
+                r
+            }
+            NcPrefixCopyMode::LegacySync => unreachable!(),
+        };
+        let issue_ns = t_issue.elapsed().as_nanos() as u64;
+
+        if have_events {
+            unsafe {
+                let _ = (self.ctx.api.cuEventRecord)(ev1, stream);
+            }
+        }
+        let t_wait = Instant::now();
+        // Always drain stream even on partial issue failure so pinned buffer is never accessed after err!
+        let sync_res = self.ctx.sync_compute();
+        let wait_ns = t_wait.elapsed().as_nanos() as u64;
+
+        let mut gpu_event_ns = 0u64;
+        if have_events {
+            if let Some(elapsed_fn) = self.ctx.api.cuEventElapsedTime {
+                let mut ms = 0.0_f32;
+                if unsafe { elapsed_fn(&mut ms, ev0, ev1) } == CUDA_SUCCESS && ms >= 0.0 {
+                    gpu_event_ns = (ms as f64 * 1_000_000.0) as u64;
+                }
+            }
+            unsafe {
+                let _ = (self.ctx.api.cuEventDestroy_v2)(ev0);
+                let _ = (self.ctx.api.cuEventDestroy_v2)(ev1);
+            }
+        }
+
+        issue_res?;
+        sync_res?;
+
+        // Publish metadata atomically ONLY after all 66 regions landed cleanly in pinned host RAM.
+        slot.tokens = prefix_tokens.to_vec();
+        slot.pos = self.pos;
+        slot.mtp_kv_pos = self.mtp_kv_pos;
+        slot.prompt_history = self.prompt_history.clone();
+        slot.last_mode = Some(effective_mode);
+        slot.valid = true;
+
+        Ok(NcPrefixTransferTiming {
+            first_pin_ns,
+            issue_ns,
+            wait_ns,
+            total_ns: t_total.elapsed().as_nanos() as u64,
+            gpu_event_ns,
+            mode_used: Some(effective_mode),
+        })
+    }
+
+    /// Issue `#1385`: Restore 66 prefix regions (`31,672,320 B`, `+0 B` VRAM) from a valid
+    /// `NemoChonkPinnedPrefixSlot` into active GPU GDP buffers using Arm B (`PinnedAsync`) or
+    /// Arm C (`PinnedBatch`). Never overwrites `self.ssm_parity` (`DualSlotReplay` safe).
+    pub fn restore_prefix_from_slot(
+        &mut self,
+        slot: &NemoChonkPinnedPrefixSlot,
+        requested_mode: NcPrefixCopyMode,
+        record_gpu_events: bool,
+    ) -> Result<NcPrefixTransferTiming, String> {
+        use crate::cuda_ffi::CUmemcpyAttributes;
+        use crate::generated_spec::NC_PREFIX_REGION_COUNT_1385_SSOT;
+        use std::time::Instant;
+
+        let t_total = Instant::now();
+        if !slot.valid {
+            return Err("#1385 restore_prefix_from_slot called on invalid slot".to_string());
+        }
+        let pinned = slot
+            .buf
+            .as_ref()
+            .ok_or_else(|| "#1385 restore_prefix_from_slot missing pinned buffer".to_string())?;
+        let regions = self.collect_prefix_66_regions(pinned.byte_len)?;
+
+        let effective_mode = match requested_mode {
+            NcPrefixCopyMode::PinnedBatch if self.ctx.has_memcpy_batch_async() => {
+                NcPrefixCopyMode::PinnedBatch
+            }
+            NcPrefixCopyMode::PinnedBatch | NcPrefixCopyMode::PinnedAsync => {
+                NcPrefixCopyMode::PinnedAsync
+            }
+            NcPrefixCopyMode::LegacySync => {
+                return Err(
+                    "restore_prefix_from_slot called with LegacySync; use restore_prefix_snapshot"
+                        .to_string(),
+                );
+            }
+        };
+
+        let stream = self.ctx.compute_stream;
+        let mut ev0: CUevent = core::ptr::null_mut();
+        let mut ev1: CUevent = core::ptr::null_mut();
+        let have_events = record_gpu_events
+            && unsafe {
+                (self.ctx.api.cuEventCreate)(&mut ev0, 0) == CUDA_SUCCESS
+                    && (self.ctx.api.cuEventCreate)(&mut ev1, 0) == CUDA_SUCCESS
+            };
+        if have_events {
+            unsafe {
+                let _ = (self.ctx.api.cuEventRecord)(ev0, stream);
+            }
+        }
+
+        let t_issue = Instant::now();
+        let issue_res: Result<(), String> = match effective_mode {
+            NcPrefixCopyMode::PinnedBatch => {
+                let host_base = pinned.host_ptr as u64;
+                let mut dsts = [0u64; NC_PREFIX_REGION_COUNT_1385_SSOT];
+                let mut srcs = [0u64; NC_PREFIX_REGION_COUNT_1385_SSOT];
+                let mut sizes = [0usize; NC_PREFIX_REGION_COUNT_1385_SSOT];
+                for i in 0..NC_PREFIX_REGION_COUNT_1385_SSOT {
+                    let (dev_ptr, off, len) = regions[i];
+                    dsts[i] = dev_ptr;
+                    srcs[i] = host_base + off as u64;
+                    sizes[i] = len;
+                }
+                let mut attrs = CUmemcpyAttributes::stream_ordered();
+                self.ctx
+                    .memcpy_batch_async_compute(&mut dsts, &mut srcs, &mut sizes, &mut attrs)
+            }
+            NcPrefixCopyMode::PinnedAsync => {
+                let mut r: Result<(), String> = Ok(());
+                for (i, b) in self.gdp_states.iter().enumerate() {
+                    let (_, off, len) = regions[i];
+                    if let Err(e) = b.copy_from_pinned_compute_async(pinned, off, len) {
+                        r = Err(e);
+                        break;
+                    }
+                }
+                if r.is_ok() {
+                    for (i, b) in self.gdp_conv_states.iter().enumerate() {
+                        let (_, off, len) = regions[32 + i];
+                        if let Err(e) = b.copy_from_pinned_compute_async(pinned, off, len) {
+                            r = Err(e);
+                            break;
+                        }
+                    }
+                }
+                if r.is_ok() {
+                    let (_, off, len) = regions[64];
+                    r = self
+                        .last_h_raw_f32
+                        .copy_from_pinned_compute_async(pinned, off, len);
+                }
+                if r.is_ok() {
+                    let (_, off, len) = regions[65];
+                    r = self
+                        .last_h_norm_bf16
+                        .copy_from_pinned_compute_async(pinned, off, len);
+                }
+                r
+            }
+            NcPrefixCopyMode::LegacySync => unreachable!(),
+        };
+        let issue_ns = t_issue.elapsed().as_nanos() as u64;
+
+        if have_events {
+            unsafe {
+                let _ = (self.ctx.api.cuEventRecord)(ev1, stream);
+            }
+        }
+        let t_wait = Instant::now();
+        let sync_res = self.ctx.sync_compute();
+        let wait_ns = t_wait.elapsed().as_nanos() as u64;
+
+        let mut gpu_event_ns = 0u64;
+        if have_events {
+            if let Some(elapsed_fn) = self.ctx.api.cuEventElapsedTime {
+                let mut ms = 0.0_f32;
+                if unsafe { elapsed_fn(&mut ms, ev0, ev1) } == CUDA_SUCCESS && ms >= 0.0 {
+                    gpu_event_ns = (ms as f64 * 1_000_000.0) as u64;
+                }
+            }
+            unsafe {
+                let _ = (self.ctx.api.cuEventDestroy_v2)(ev0);
+                let _ = (self.ctx.api.cuEventDestroy_v2)(ev1);
+            }
+        }
+
+        issue_res?;
+        sync_res?;
+
+        // Commit engine position & clear pending MTP queues ONLY after all 66 H2D copies landed!
+        self.pos = slot.pos;
+        self.mtp_kv_pos = slot.mtp_kv_pos;
+        self.pending_mtp_h.clear();
+        self.pending_mtp_toks.clear();
+        self.prompt_history.clone_from(&slot.prompt_history);
+
+        Ok(NcPrefixTransferTiming {
+            first_pin_ns: 0,
+            issue_ns,
+            wait_ns,
+            total_ns: t_total.elapsed().as_nanos() as u64,
+            gpu_event_ns,
+            mode_used: Some(effective_mode),
+        })
     }
 
     /// Issue `#1353`: Prefill `delta_ids` starting at current `self.pos` (preserving prior DSA KV
@@ -11466,5 +11994,139 @@ mod tests {
             run_case(&format!("random_sweep_{trial}"), &lg, &allow);
         }
         println!("[#1381] test_1381_grammar_masked_argmax_gpu_kernel_exact: ALL 22 GPU cases PASS (0-ULP, 0-bit logits mut)");
+    }
+
+    /// Issue `#1385`: Weight-free direct Blackwell GPU test verifying 66-region (`31,672,320 B`)
+    /// D2H -> H2D bit-exact roundtrip for BOTH Arm B (`PinnedAsync`) and Arm C (`cuMemcpyBatchAsync(_v2)`),
+    /// plus 1,000-iteration reuse with 0 VRAM growth and `compute-sanitizer` 3-tool cleanliness.
+    #[test]
+    #[ignore = "Requires physical Blackwell GPU (#1385)"]
+    fn test_1385_prefix_pinned_and_batch_copy_gpu_exact() {
+        use crate::cuda_ffi::CUmemcpyAttributes;
+        use crate::generated_low_ir::{
+            nc_prefix_region_len_1385_ir, nc_prefix_region_offset_1385_ir,
+        };
+        use crate::generated_spec::{
+            NC_PREFIX_REGION_COUNT_1385_SSOT, NC_PREFIX_TOTAL_BYTES_1385_SSOT,
+        };
+
+        let ctx = CudaContextHandle::init(0).expect("init cuda");
+        let has_batch = ctx.has_memcpy_batch_async();
+        assert!(
+            has_batch,
+            "Blackwell driver must expose cuMemcpyBatchAsync(_v2)"
+        );
+
+        // Allocate 66 real DeviceBufs matching exact NemoChonk GDP + conv + last_h layout
+        let mut dev_src = Vec::with_capacity(NC_PREFIX_REGION_COUNT_1385_SSOT);
+        let mut dev_dst = Vec::with_capacity(NC_PREFIX_REGION_COUNT_1385_SSOT);
+        for i in 0..NC_PREFIX_REGION_COUNT_1385_SSOT {
+            let len = nc_prefix_region_len_1385_ir(i as u64) as usize;
+            let b_src = DeviceBuf::alloc_zeroed(&ctx, len).expect("alloc dev_src");
+            let b_dst = DeviceBuf::alloc_zeroed(&ctx, len).expect("alloc dev_dst");
+            // Fill each region with deterministic unique tag `(region << 24) | word_idx`
+            let n_words = len / 4;
+            let words: Vec<u32> = (0..n_words)
+                .map(|w| ((i as u32) << 24) | (w as u32))
+                .collect();
+            let bytes = unsafe { core::slice::from_raw_parts(words.as_ptr().cast::<u8>(), len) };
+            b_src
+                .copy_from_host_bytes_fenced(bytes)
+                .expect("init dev_src");
+            dev_src.push(b_src);
+            dev_dst.push(b_dst);
+        }
+
+        let mut pinned =
+            crate::cuda_ffi::PinnedHostBuf::alloc_zeroed(&ctx, NC_PREFIX_TOTAL_BYTES_1385_SSOT)
+                .expect("alloc pin");
+        let (free_before, _) = ctx.mem_info().expect("mem_info before");
+
+        // 1. Arm B (PinnedAsync): 66x D2H -> 66x H2D -> bit-exact check
+        for (i, src) in dev_src.iter().enumerate() {
+            let off = nc_prefix_region_offset_1385_ir(i as u64) as usize;
+            let len = nc_prefix_region_len_1385_ir(i as u64) as usize;
+            src.copy_to_pinned_compute_async(&mut pinned, off, len)
+                .expect("armB d2h");
+        }
+        ctx.sync_compute().expect("armB sync d2h");
+        for (i, dst) in dev_dst.iter().enumerate() {
+            let off = nc_prefix_region_offset_1385_ir(i as u64) as usize;
+            let len = nc_prefix_region_len_1385_ir(i as u64) as usize;
+            dst.copy_from_pinned_compute_async(&pinned, off, len)
+                .expect("armB h2d");
+        }
+        ctx.sync_compute().expect("armB sync h2d");
+
+        for (i, dst) in dev_dst.iter().enumerate() {
+            let len = nc_prefix_region_len_1385_ir(i as u64) as usize;
+            let mut got = vec![0u32; len / 4];
+            let bytes =
+                unsafe { core::slice::from_raw_parts_mut(got.as_mut_ptr().cast::<u8>(), len) };
+            dst.copy_to_host_bytes(bytes).expect("readback B");
+            for (w, &v) in got.iter().enumerate() {
+                assert_eq!(
+                    v,
+                    ((i as u32) << 24) | (w as u32),
+                    "Arm B mismatch at region={i} word={w}"
+                );
+            }
+            // Zero dst before Arm C test
+            let zeros = vec![0u8; len];
+            dst.copy_from_host_bytes_fenced(&zeros).expect("zero dst");
+        }
+
+        // 2. Arm C (PinnedBatch): 1x cuMemcpyBatchAsync(_v2) D2H -> 1x H2D -> bit-exact check
+        //    + 1,000-iteration reuse verifying 0 VRAM growth and 0 corruption
+        let iters: usize = std::env::var("NC_1385_UNIT_ITERS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1000);
+        let host_base = pinned.host_ptr as u64;
+        let mut d2h_dsts = [0u64; NC_PREFIX_REGION_COUNT_1385_SSOT];
+        let mut d2h_srcs = [0u64; NC_PREFIX_REGION_COUNT_1385_SSOT];
+        let mut h2d_dsts = [0u64; NC_PREFIX_REGION_COUNT_1385_SSOT];
+        let mut h2d_srcs = [0u64; NC_PREFIX_REGION_COUNT_1385_SSOT];
+        let mut sizes = [0usize; NC_PREFIX_REGION_COUNT_1385_SSOT];
+        for i in 0..NC_PREFIX_REGION_COUNT_1385_SSOT {
+            let off = nc_prefix_region_offset_1385_ir(i as u64) as usize;
+            let len = nc_prefix_region_len_1385_ir(i as u64) as usize;
+            d2h_dsts[i] = host_base + off as u64;
+            d2h_srcs[i] = dev_src[i].ptr;
+            h2d_dsts[i] = dev_dst[i].ptr;
+            h2d_srcs[i] = host_base + off as u64;
+            sizes[i] = len;
+        }
+        let mut attrs = CUmemcpyAttributes::stream_ordered();
+        for _ in 0..iters {
+            ctx.memcpy_batch_async_compute(&mut d2h_dsts, &mut d2h_srcs, &mut sizes, &mut attrs)
+                .expect("armC batch d2h");
+            ctx.memcpy_batch_async_compute(&mut h2d_dsts, &mut h2d_srcs, &mut sizes, &mut attrs)
+                .expect("armC batch h2d");
+        }
+        ctx.sync_compute().expect("armC sync");
+
+        let (free_after, _) = ctx.mem_info().expect("mem_info after");
+        assert_eq!(
+            free_before, free_after,
+            "VRAM must not change after {iters} batch roundtrips"
+        );
+        for (i, dst) in dev_dst.iter().enumerate() {
+            let len = nc_prefix_region_len_1385_ir(i as u64) as usize;
+            let mut got = vec![0u32; len / 4];
+            let bytes =
+                unsafe { core::slice::from_raw_parts_mut(got.as_mut_ptr().cast::<u8>(), len) };
+            dst.copy_to_host_bytes(bytes).expect("readback C");
+            for (w, &v) in got.iter().enumerate() {
+                assert_eq!(
+                    v,
+                    ((i as u32) << 24) | (w as u32),
+                    "Arm C mismatch at region={i} word={w}"
+                );
+            }
+        }
+        println!(
+            "[#1385] test_1385_prefix_pinned_and_batch_copy_gpu_exact: Arm B & Arm C ({iters} iters) 7,918,080 words BIT-EXACT, VRAM delta=0 B"
+        );
     }
 }

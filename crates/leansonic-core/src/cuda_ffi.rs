@@ -81,7 +81,40 @@ pub const CU_MEM_ALLOCATION_COMP_NONE: u8 = CU_MEM_ALLOC_COMP_NONE_SSOT;
 /// CUDA Driver API `CU_MEM_ALLOCATION_COMP_GENERIC` (`1`, hardware lossless L2-ROP compression, `#967`).
 pub const CU_MEM_ALLOCATION_COMP_GENERIC: u8 = CU_MEM_ALLOC_COMP_GENERIC_SSOT;
 pub const CU_MEM_ALLOCATION_TYPE_PINNED: c_int = CU_MEM_ALLOC_TYPE_PINNED_SSOT;
+pub const CU_MEM_LOCATION_TYPE_NONE: c_int = 0;
 pub const CU_MEM_LOCATION_TYPE_DEVICE: c_int = CU_MEM_LOC_TYPE_DEVICE_SSOT;
+pub const CU_MEM_LOCATION_TYPE_HOST: c_int = 2;
+pub const CU_MEMCPY_SRC_ACCESS_ORDER_STREAM: c_int = 1;
+pub const CU_MEMCPY_FLAG_DEFAULT: c_uint = 0;
+
+/// CUDA 12.8+ / 13.0+ Driver API `CUmemcpyAttributes` (`#1385`, `size=24, align=4`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct CUmemcpyAttributes {
+    pub src_access_order: c_int,
+    pub src_loc_hint: CUmemLocation,
+    pub dst_loc_hint: CUmemLocation,
+    pub flags: c_uint,
+}
+
+impl CUmemcpyAttributes {
+    /// Stream-ordered batch copy attributes for CUDA-allocated device/pinned-host pointers (`#1385`).
+    #[inline]
+    pub const fn stream_ordered() -> Self {
+        Self {
+            src_access_order: CU_MEMCPY_SRC_ACCESS_ORDER_STREAM,
+            src_loc_hint: CUmemLocation {
+                loc_type: CU_MEM_LOCATION_TYPE_NONE,
+                id: 0,
+            },
+            dst_loc_hint: CUmemLocation {
+                loc_type: CU_MEM_LOCATION_TYPE_NONE,
+                id: 0,
+            },
+            flags: CU_MEMCPY_FLAG_DEFAULT,
+        }
+    }
+}
 pub const CU_MEM_ALLOC_GRANULARITY_MINIMUM: c_int = CU_MEM_ALLOC_GRAN_MIN_SSOT;
 pub const CU_MEM_ACCESS_FLAGS_PROT_NONE: c_int = CU_MEM_ACCESS_PROT_NONE_SSOT;
 pub const CU_MEM_ACCESS_FLAGS_PROT_READ: c_int = CU_MEM_ACCESS_PROT_READ_SSOT;
@@ -344,6 +377,33 @@ pub struct CudaApi {
         unsafe extern "C" fn(*mut c_void, CUdeviceptr, usize, CUstream) -> CUresult,
     pub cuMemcpyDtoDAsync_v2:
         unsafe extern "C" fn(CUdeviceptr, CUdeviceptr, usize, CUstream) -> CUresult,
+    /// CUDA 13.0+ Driver API `cuMemcpyBatchAsync_v2` (8 args, no `failIdx`, `#1385`).
+    pub cuMemcpyBatchAsync_v2: Option<
+        unsafe extern "C" fn(
+            *mut CUdeviceptr,
+            *mut CUdeviceptr,
+            *mut usize,
+            usize,
+            *mut CUmemcpyAttributes,
+            *mut usize,
+            usize,
+            CUstream,
+        ) -> CUresult,
+    >,
+    /// CUDA 12.8..12.9 Driver API `cuMemcpyBatchAsync` (9 args, with `failIdx`, `#1385`).
+    pub cuMemcpyBatchAsync: Option<
+        unsafe extern "C" fn(
+            *mut CUdeviceptr,
+            *mut CUdeviceptr,
+            *mut usize,
+            usize,
+            *mut CUmemcpyAttributes,
+            *mut usize,
+            usize,
+            *mut usize,
+            CUstream,
+        ) -> CUresult,
+    >,
     pub cuModuleLoadData: unsafe extern "C" fn(*mut CUmodule, *const c_void) -> CUresult,
     pub cuModuleGetFunction:
         unsafe extern "C" fn(*mut CUfunction, CUmodule, *const c_char) -> CUresult,
@@ -497,6 +557,8 @@ impl CudaContextHandle {
                 cuMemcpyHtoDAsync_v2: load_sym(lib, "cuMemcpyHtoDAsync_v2")?,
                 cuMemcpyDtoHAsync_v2: load_sym(lib, "cuMemcpyDtoHAsync_v2")?,
                 cuMemcpyDtoDAsync_v2: load_sym(lib, "cuMemcpyDtoDAsync_v2")?,
+                cuMemcpyBatchAsync_v2: load_sym(lib, "cuMemcpyBatchAsync_v2").ok(),
+                cuMemcpyBatchAsync: load_sym(lib, "cuMemcpyBatchAsync").ok(),
                 cuModuleLoadData: load_sym(lib, "cuModuleLoadData")?,
                 cuModuleGetFunction: load_sym(lib, "cuModuleGetFunction")?,
                 cuFuncSetAttribute: load_sym(lib, "cuFuncSetAttribute")?,
@@ -1916,6 +1978,152 @@ impl DeviceBuf {
                 "cuMemcpyDtoH_v2",
             )
         }
+    }
+
+    /// Issue `#1385`: Async HtoD from a sub-range `[pinned_offset..pinned_offset+byte_len]` of a
+    /// `PinnedHostBuf` into this `DeviceBuf` on `compute_stream` (no host sync; caller syncs).
+    pub fn copy_from_pinned_compute_async(
+        &self,
+        pinned: &PinnedHostBuf,
+        pinned_offset: usize,
+        byte_len: usize,
+    ) -> Result<(), String> {
+        let dst_ptr =
+            self.checked_dma_ptr(0, byte_len, "DeviceBuf::copy_from_pinned_compute_async")?;
+        if byte_len == 0 {
+            return Ok(());
+        }
+        let end = pinned_offset
+            .checked_add(byte_len)
+            .ok_or_else(|| "copy_from_pinned_compute_async pinned offset overflow".to_string())?;
+        if pinned.host_ptr.is_null() || end > pinned.byte_len {
+            return Err(format!(
+                "copy_from_pinned_compute_async pinned OOB: offset={pinned_offset} len={byte_len} cap={}",
+                pinned.byte_len
+            ));
+        }
+        let src_slice: &[u8] =
+            unsafe { core::slice::from_raw_parts(pinned.host_ptr.add(pinned_offset), byte_len) };
+        let (src_ptr, checked_len) = crate::ffi_borrow::checked_host_ro_ffi_ptr(
+            src_slice,
+            "DeviceBuf::copy_from_pinned_compute_async",
+        )?;
+        let stream = self.ctx.compute_stream;
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuMemcpyHtoDAsync_v2)(dst_ptr, src_ptr, checked_len, stream),
+                "cuMemcpyHtoDAsync_v2",
+            )
+        }
+    }
+
+    /// Issue `#1385`: Async DtoH from this `DeviceBuf` into `[pinned_offset..pinned_offset+byte_len]`
+    /// of a `PinnedHostBuf` on `compute_stream` (no host sync; caller syncs).
+    pub fn copy_to_pinned_compute_async(
+        &self,
+        pinned: &mut PinnedHostBuf,
+        pinned_offset: usize,
+        byte_len: usize,
+    ) -> Result<(), String> {
+        let src_ptr =
+            self.checked_dma_ptr(0, byte_len, "DeviceBuf::copy_to_pinned_compute_async")?;
+        if byte_len == 0 {
+            return Ok(());
+        }
+        let end = pinned_offset
+            .checked_add(byte_len)
+            .ok_or_else(|| "copy_to_pinned_compute_async pinned offset overflow".to_string())?;
+        if pinned.host_ptr.is_null() || end > pinned.byte_len {
+            return Err(format!(
+                "copy_to_pinned_compute_async pinned OOB: offset={pinned_offset} len={byte_len} cap={}",
+                pinned.byte_len
+            ));
+        }
+        let dst_slice: &mut [u8] = unsafe {
+            core::slice::from_raw_parts_mut(pinned.host_ptr.add(pinned_offset), byte_len)
+        };
+        let (dst_ptr, checked_len) = crate::ffi_borrow::checked_host_rw_ffi_ptr(
+            dst_slice,
+            "DeviceBuf::copy_to_pinned_compute_async",
+        )?;
+        let stream = self.ctx.compute_stream;
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuMemcpyDtoHAsync_v2)(dst_ptr, src_ptr, checked_len, stream),
+                "cuMemcpyDtoHAsync_v2",
+            )
+        }
+    }
+}
+
+impl CudaContextHandle {
+    /// Returns `true` iff the loaded CUDA Driver exposes `cuMemcpyBatchAsync_v2` (CUDA 13.0+)
+    /// or `cuMemcpyBatchAsync` (CUDA 12.8+, `#1385`).
+    #[inline]
+    pub fn has_memcpy_batch_async(&self) -> bool {
+        self.api.cuMemcpyBatchAsync_v2.is_some() || self.api.cuMemcpyBatchAsync.is_some()
+    }
+
+    /// Issue `#1385`: Submit a single-attribute stream-ordered batch copy (`numAttrs = 1`,
+    /// `attrsIdxs = [0]`) on `compute_stream` via `cuMemcpyBatchAsync_v2` (CUDA 13.0+) or
+    /// `cuMemcpyBatchAsync` (CUDA 12.8+).
+    ///
+    /// All destination and source pointers MUST be non-overlapping and valid for `sizes[i]` bytes
+    /// on the active CUDA context until `compute_stream` completes.
+    pub fn memcpy_batch_async_compute(
+        &self,
+        dsts: &mut [CUdeviceptr],
+        srcs: &mut [CUdeviceptr],
+        sizes: &mut [usize],
+        attrs: &mut CUmemcpyAttributes,
+    ) -> Result<(), String> {
+        let count = dsts.len();
+        if count == 0 || srcs.len() != count || sizes.len() != count {
+            return Err(format!(
+                "memcpy_batch_async_compute length mismatch: dsts={} srcs={} sizes={}",
+                dsts.len(),
+                srcs.len(),
+                sizes.len()
+            ));
+        }
+        let mut attr_idxs: [usize; 1] = [0];
+        if let Some(f_v2) = self.api.cuMemcpyBatchAsync_v2 {
+            return unsafe {
+                check_cu(
+                    f_v2(
+                        dsts.as_mut_ptr(),
+                        srcs.as_mut_ptr(),
+                        sizes.as_mut_ptr(),
+                        count,
+                        attrs as *mut CUmemcpyAttributes,
+                        attr_idxs.as_mut_ptr(),
+                        1,
+                        self.compute_stream,
+                    ),
+                    "cuMemcpyBatchAsync_v2",
+                )
+            };
+        }
+        if let Some(f_v1) = self.api.cuMemcpyBatchAsync {
+            let mut fail_idx: usize = usize::MAX;
+            return unsafe {
+                check_cu(
+                    f_v1(
+                        dsts.as_mut_ptr(),
+                        srcs.as_mut_ptr(),
+                        sizes.as_mut_ptr(),
+                        count,
+                        attrs as *mut CUmemcpyAttributes,
+                        attr_idxs.as_mut_ptr(),
+                        1,
+                        &mut fail_idx as *mut usize,
+                        self.compute_stream,
+                    ),
+                    "cuMemcpyBatchAsync",
+                )
+            };
+        }
+        Err("cuMemcpyBatchAsync(_v2) unavailable on this CUDA driver".to_string())
     }
 }
 

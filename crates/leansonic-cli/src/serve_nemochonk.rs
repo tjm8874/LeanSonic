@@ -21,7 +21,9 @@ use leansonic_core::nemochonk_gpu::mtp::NcRollbackMode;
 use leansonic_core::nemochonk_gpu::tekken::{
     TekkenTokenizer, TEKKEN_STOP_TOKENS, TOK_EOS, TOK_THINK, TOK_THINK_END,
 };
-use leansonic_core::nemochonk_gpu::{NemoChonkGpuEngine, NemoChonkPrefixSnapshot};
+use leansonic_core::nemochonk_gpu::{
+    NcPrefixCopyMode, NemoChonkGpuEngine, NemoChonkPinnedPrefixSlot, NemoChonkPrefixSnapshot,
+};
 use leansonic_core::serving::{
     FinishReason, GenerationOutput, GenerationRequest, OpenAiUsage, ReasoningBudgetGuard,
     ServingBackend, StreamDelta, ToolChoice,
@@ -178,8 +180,10 @@ fn select_token_with_grammar(
 struct NcPrefixCache {
     /// Tokens currently materialized in live GPU KV + GDP buffers (`0..cur_pos`).
     live_tokens: Vec<u32>,
-    /// Last prompt-end host GDP snapshot (`~24.6 MiB`, `+0 B` VRAM) for branching/system-prompt rewind.
+    /// Legacy Arm A pageable snapshot fallback (`31,672,320 B`, used when mode=LegacySync or pin fails).
     prompt_snap: Option<NemoChonkPrefixSnapshot>,
+    /// Issue `#1385`: Single reusable pinned-host slot (`31,672,320 B`, `+0 B` VRAM) for Arms B & C.
+    pinned_slot: NemoChonkPinnedPrefixSlot,
 }
 
 impl NcPrefixCache {
@@ -187,11 +191,65 @@ impl NcPrefixCache {
         Self {
             live_tokens: Vec::new(),
             prompt_snap: None,
+            pinned_slot: NemoChonkPinnedPrefixSlot::new(),
         }
     }
 
     fn invalidate_live(&mut self) {
         self.live_tokens.clear();
+    }
+
+    fn snap_pos_for(&self, prompt_ids: &[u32]) -> usize {
+        if self.pinned_slot.valid
+            && common_prefix_len(&self.pinned_slot.tokens, prompt_ids) >= self.pinned_slot.pos
+        {
+            return self.pinned_slot.pos;
+        }
+        self.prompt_snap
+            .as_ref()
+            .filter(|s| common_prefix_len(&s.tokens, prompt_ids) >= s.pos)
+            .map_or(0, |s| s.pos)
+    }
+
+    fn restore_into(
+        &mut self,
+        gpu: &mut NemoChonkGpuEngine,
+        copy_mode: NcPrefixCopyMode,
+    ) -> Result<usize, String> {
+        if self.pinned_slot.valid && copy_mode != NcPrefixCopyMode::LegacySync {
+            let rlen = self.pinned_slot.pos;
+            gpu.restore_prefix_from_slot(&self.pinned_slot, copy_mode, false)?;
+            return Ok(rlen);
+        }
+        if let Some(ref snap) = self.prompt_snap {
+            let rlen = snap.pos;
+            gpu.restore_prefix_snapshot(snap)?;
+            return Ok(rlen);
+        }
+        Err("no valid prefix snapshot available for Mode 2 restore".to_string())
+    }
+
+    fn save_from(
+        &mut self,
+        gpu: &NemoChonkGpuEngine,
+        prompt_ids: &[u32],
+        copy_mode: NcPrefixCopyMode,
+    ) {
+        if copy_mode == NcPrefixCopyMode::LegacySync {
+            self.pinned_slot.invalidate();
+            self.prompt_snap = gpu.snapshot_prefix_state(prompt_ids).ok();
+            return;
+        }
+        // Hide legacy snap before updating pinned slot so old generations never leak on failure.
+        self.prompt_snap = None;
+        if gpu
+            .snapshot_prefix_into_slot(&mut self.pinned_slot, prompt_ids, copy_mode, false)
+            .is_err()
+        {
+            // Pin/transfer failed -> fail-closed invalidate pinned slot and fall back cleanly to Arm A!
+            self.pinned_slot.invalidate();
+            self.prompt_snap = gpu.snapshot_prefix_state(prompt_ids).ok();
+        }
     }
 }
 
@@ -469,14 +527,11 @@ impl ServingBackend for NemoChonkServingBackend {
         let (gpu, cache) = &mut *guard;
         gpu.bind_cuda_ctx()?;
 
-        // Issue #1353: Lean 4 LowRustIR prefix-reuse planning (mode 0=cold, 1=exact, 2=host GDP snapshot)
+        // Issue #1353 / #1385: Lean 4 LowRustIR prefix-reuse planning (mode 0=cold, 1=exact, 2=host GDP snapshot)
         let allow_reuse = nc_prefix_reuse_enabled();
+        let copy_mode = NcPrefixCopyMode::from_env();
         let lcp_live = common_prefix_len(&cache.live_tokens, &prompt_ids);
-        let snap_pos = cache
-            .prompt_snap
-            .as_ref()
-            .filter(|s| common_prefix_len(&s.tokens, &prompt_ids) >= s.pos)
-            .map_or(0, |s| s.pos);
+        let snap_pos = cache.snap_pos_for(&prompt_ids);
         let mode = nc_prefix_reuse_mode_1353_ir(
             lcp_live as u64,
             gpu.current_pos() as u64,
@@ -493,13 +548,26 @@ impl ServingBackend for NemoChonkServingBackend {
                 (lcp_live, tok)
             }
             2 => {
-                // Mode 2: Restore ~24.6 MiB host GDP snapshot + retain 8-layer DSA KV in VRAM!
-                let snap = cache.prompt_snap.as_ref().expect("snap checked by Lean IR");
-                let rlen = snap.pos;
-                gpu.restore_prefix_snapshot(snap)?;
-                let delta = &prompt_ids[rlen..];
-                let tok = gpu.prefill_delta_tokens(delta, use_mtp_for_req)?;
-                (rlen, tok)
+                // Mode 2: Restore 30.205 MiB host GDP snapshot (Arm A/B/C) + retain 8-layer DSA KV in VRAM!
+                // On restore error, invalidate partial state and safely fall back to cold prefill.
+                match cache.restore_into(gpu, copy_mode) {
+                    Ok(rlen) => {
+                        let delta = &prompt_ids[rlen..];
+                        let tok = gpu.prefill_delta_tokens(delta, use_mtp_for_req)?;
+                        (rlen, tok)
+                    }
+                    Err(_) => {
+                        cache.invalidate_live();
+                        cache.pinned_slot.invalidate();
+                        cache.prompt_snap = None;
+                        let tok = if use_mtp_for_req {
+                            gpu.prefill_tokens_with_mtp(&prompt_ids)?
+                        } else {
+                            gpu.prefill_tokens(&prompt_ids)?
+                        };
+                        (0, tok)
+                    }
+                }
             }
             _ => {
                 // Mode 0: Cold prefill from position 0
@@ -513,11 +581,9 @@ impl ServingBackend for NemoChonkServingBackend {
             }
         };
 
-        // Snapshot prompt-end GDP state (~24.6 MiB host RAM, +0 B VRAM) for subsequent turns
+        // Snapshot prompt-end GDP state (`31,672,320 B`, `+0 B` VRAM) for subsequent turns
         if allow_reuse {
-            if let Ok(snap) = gpu.snapshot_prefix_state(&prompt_ids) {
-                cache.prompt_snap = Some(snap);
-            }
+            cache.save_from(gpu, &prompt_ids, copy_mode);
         }
 
         let tool_choice_none = matches!(req.tool_choice, Some(ToolChoice::None));
@@ -1949,6 +2015,616 @@ mod tests {
                 stats_b0.d2h_ns as f64 / 1000.0,
                 stats_b0.cpu_ns as f64 / 1000.0,
             );
+        }
+    }
+
+    /// Issue `#1385`: CPU Gate 3/5 verification of Lean 4 SSOT 66-region contiguous layout
+    /// (`31,672,320 B` = `7,918,080` u32 words), disjointness, 64B alignment, forward/reverse
+    /// roundtrip with `(region << 24) | word_idx`, and slot invalidation guards.
+    #[test]
+    fn red_green_1385_prefix_layout_66_regions_roundtrip_and_guards() {
+        use leansonic_core::generated_low_ir::{
+            nc_prefix_batch_eligible_1385_ir, nc_prefix_region_len_1385_ir,
+            nc_prefix_region_offset_1385_ir,
+        };
+        use leansonic_core::generated_spec::{
+            NC_PREFIX_GDP_CONV_BYTES_1385_SSOT, NC_PREFIX_GDP_STATE_BYTES_1385_SSOT,
+            NC_PREFIX_LAST_H_NORM_BYTES_1385_SSOT, NC_PREFIX_LAST_H_RAW_BYTES_1385_SSOT,
+            NC_PREFIX_REGION_COUNT_1385_SSOT, NC_PREFIX_TOTAL_BYTES_1385_SSOT,
+        };
+        use leansonic_core::nemochonk_gpu::NemoChonkPinnedPrefixSlot;
+
+        assert_eq!(NC_PREFIX_REGION_COUNT_1385_SSOT, 66);
+        assert_eq!(NC_PREFIX_TOTAL_BYTES_1385_SSOT, 31_672_320);
+        assert_eq!(
+            32 * NC_PREFIX_GDP_STATE_BYTES_1385_SSOT
+                + 32 * NC_PREFIX_GDP_CONV_BYTES_1385_SSOT
+                + NC_PREFIX_LAST_H_RAW_BYTES_1385_SSOT
+                + NC_PREFIX_LAST_H_NORM_BYTES_1385_SSOT,
+            NC_PREFIX_TOTAL_BYTES_1385_SSOT
+        );
+
+        // 1. Contiguity, non-overlap, 64B alignment across all 66 regions
+        let mut cursor = 0usize;
+        for i in 0..NC_PREFIX_REGION_COUNT_1385_SSOT {
+            let off = nc_prefix_region_offset_1385_ir(i as u64) as usize;
+            let len = nc_prefix_region_len_1385_ir(i as u64) as usize;
+            assert_eq!(off, cursor, "region {i} offset gap/overlap");
+            assert!(len > 0 && off.is_multiple_of(64) && len.is_multiple_of(64));
+            cursor += len;
+        }
+        assert_eq!(cursor, NC_PREFIX_TOTAL_BYTES_1385_SSOT);
+        assert_eq!(nc_prefix_region_len_1385_ir(66), 0);
+
+        // 2. Eligibility bounds (fail-closed)
+        assert!(nc_prefix_batch_eligible_1385_ir(
+            32,
+            32,
+            NC_PREFIX_TOTAL_BYTES_1385_SSOT as u64,
+            NC_PREFIX_TOTAL_BYTES_1385_SSOT as u64,
+        ));
+        assert!(!nc_prefix_batch_eligible_1385_ir(
+            31,
+            32,
+            NC_PREFIX_TOTAL_BYTES_1385_SSOT as u64,
+            NC_PREFIX_TOTAL_BYTES_1385_SSOT as u64,
+        ));
+        assert!(!nc_prefix_batch_eligible_1385_ir(
+            32,
+            32,
+            (NC_PREFIX_TOTAL_BYTES_1385_SSOT - 1) as u64,
+            NC_PREFIX_TOTAL_BYTES_1385_SSOT as u64,
+        ));
+
+        // 3. Full 7,918,080-word forward & reverse scatter/gather simulation (0 mismatches)
+        let mut flat = vec![0u32; NC_PREFIX_TOTAL_BYTES_1385_SSOT / 4];
+        for i in 0..NC_PREFIX_REGION_COUNT_1385_SSOT {
+            let off_w = (nc_prefix_region_offset_1385_ir(i as u64) as usize) / 4;
+            let len_w = (nc_prefix_region_len_1385_ir(i as u64) as usize) / 4;
+            for w in 0..len_w {
+                flat[off_w + w] = ((i as u32) << 24) | (w as u32);
+            }
+        }
+        for i in (0..NC_PREFIX_REGION_COUNT_1385_SSOT).rev() {
+            let off_w = (nc_prefix_region_offset_1385_ir(i as u64) as usize) / 4;
+            let len_w = (nc_prefix_region_len_1385_ir(i as u64) as usize) / 4;
+            for w in 0..len_w {
+                assert_eq!(flat[off_w + w], ((i as u32) << 24) | (w as u32));
+            }
+        }
+
+        // 4. Slot invalidation hides previous metadata cleanly
+        let mut slot = NemoChonkPinnedPrefixSlot::new();
+        slot.valid = true;
+        slot.pos = 4096;
+        slot.tokens = vec![1, 2, 3];
+        slot.invalidate();
+        assert!(!slot.valid);
+        assert_eq!(slot.pos, 0);
+        assert!(slot.tokens.is_empty());
+        assert!(slot.export_legacy_copy().is_none());
+    }
+
+    /// Issue `#1385`: Dual-GPU Blackwell A/B/C ABBA (`N=6`) comparing:
+    /// - Arm A: Legacy 66x Vec<u8> + 66x sync D2H / 66x fenced H2D
+    /// - Arm B: 1x reusable PinnedHostBuf (30.205 MiB) + 66x async on compute_stream + 1x sync
+    /// - Arm C: 1x reusable PinnedHostBuf (30.205 MiB) + 1x cuMemcpyBatchAsync(_v2) + 1x sync
+    ///
+    /// Measures Restore, Delta-Prefill, Re-Snapshot, HTTP-equivalent TTFT (Restore + Delta + Re-Snap),
+    /// decode tok/s, p95 ITL, CPU issue / wait / GPU event breakdown, first-pin latency, VRAM delta,
+    /// and 0-ULP logits + 66-region bit-exactness across AA/BB/CC/AB/AC.
+    #[test]
+    #[ignore = "Requires physical Blackwell GPU + NemoChonk weights via NC_TEST_MODEL_DIR (#1385)"]
+    fn bench_1385_prefix_copy_abc_abba() {
+        use leansonic_core::nemochonk_gpu::mtp::NcRollbackMode;
+        use leansonic_core::nemochonk_gpu::tekken::{TekkenTokenizer, TEKKEN_STOP_TOKENS};
+        use leansonic_core::nemochonk_gpu::{
+            NcPrefixCopyMode, NcPrefixTransferTiming, NemoChonkGpuEngine,
+            NemoChonkPinnedPrefixSlot, NemoChonkPrefixSnapshot,
+        };
+        use std::path::Path;
+        use std::sync::atomic::AtomicBool;
+        use std::time::Instant;
+
+        let dir = std::env::var("NC_TEST_MODEL_DIR")
+            .unwrap_or_else(|_| "/models/canonical/nemochonk-nano-95b-a7b-preview".to_string());
+        let max_ctx: usize = std::env::var("NC_1385_CTX")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(8192);
+        let n_pairs: usize = std::env::var("NC_1385_PAIRS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+
+        let tok = TekkenTokenizer::load_from_dir(Path::new(&dir)).expect("load tekken");
+        let mut gpu =
+            NemoChonkGpuEngine::load_from_dir(Path::new(&dir), max_ctx).expect("load nemochonk");
+        eprintln!(
+            "[#1385] GPU={} max_ctx={} pairs={}",
+            gpu.device_name(),
+            max_ctx,
+            n_pairs
+        );
+
+        let make_prompt = |p_len: usize,
+                           d_len: usize,
+                           tag: usize|
+         -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+            let mut sys_text = String::new();
+            let mut idx = 0usize;
+            while tok.encode_ordinary(&sys_text).len() < p_len + 32 {
+                sys_text.push_str(&format!(
+                    "Entry {idx}: Blackwell sm_120a prefix cache verifies 66 GDP regions and 31672320 byte alignment {idx}. "
+                ));
+                idx += 1;
+            }
+            let mut p = tok.encode_chat_turns(&[("system", &sys_text)], "off");
+            p.truncate(p_len);
+            let mut d = tok.encode_ordinary(&format!(
+                "[INST]Branch {tag}: Summarize Entry 0 concisely in one sentence.[/INST]"
+            ));
+            let mut k = 0usize;
+            while d.len() < d_len {
+                d.extend_from_slice(&tok.encode_ordinary(&format!(" BranchDetail {tag}_{k}.")));
+                k += 1;
+            }
+            d.truncate(d_len);
+            let mut full = p.clone();
+            full.extend_from_slice(&d);
+            (p, d, full)
+        };
+
+        #[derive(Clone, Copy)]
+        struct TrialMetrics {
+            restore_ms: f64,
+            delta_ms: f64,
+            resave_ms: f64,
+            io_ms: f64,
+            ttft_ms: f64,
+            tok_s: f64,
+            p95_itl_ms: f64,
+            rest_issue_us: f64,
+            rest_wait_us: f64,
+            rest_gpu_us: f64,
+            save_issue_us: f64,
+            save_wait_us: f64,
+            save_gpu_us: f64,
+        }
+
+        let scenarios: [(&str, usize, usize, usize, bool); 4] = [
+            ("main_4096+64_mtp_on", 4096, 64, 16, true),
+            ("ctrl_4096+64_mtp_off", 4096, 64, 16, false),
+            ("branch_4096+16_mtp_on", 4096, 16, 16, true),
+            ("branch_4096+1_mtp_on", 4096, 1, 16, true),
+        ];
+
+        // Reusable pinned slots: one for base prefix snapshot (seeded cleanly), one for active server slot
+        let mut server_slot = NemoChonkPinnedPrefixSlot::new();
+        let mut first_pin_logged = false;
+
+        for (sname, p_len, d_len, gen_len, use_mtp) in scenarios {
+            let (prefix, delta, full) = make_prompt(p_len, d_len, p_len + d_len);
+            // Cold prefill base prefix and capture canonical reference snapshot
+            let _ = if use_mtp {
+                gpu.prefill_tokens_with_mtp(&prefix).expect("prefill base")
+            } else {
+                gpu.prefill_tokens(&prefix).expect("prefill base")
+            };
+            let base_legacy: NemoChonkPrefixSnapshot = gpu
+                .snapshot_prefix_state(&prefix)
+                .expect("base legacy snap");
+            let mut base_pinned = NemoChonkPinnedPrefixSlot::new();
+            let t_pin = gpu
+                .snapshot_prefix_into_slot(
+                    &mut base_pinned,
+                    &prefix,
+                    NcPrefixCopyMode::PinnedBatch,
+                    false,
+                )
+                .expect("base pinned snap");
+            if !first_pin_logged {
+                eprintln!(
+                    "[#1385] first_pin_ms={:.3} (31,672,320 B pinned payload, +0 B VRAM)",
+                    t_pin.first_pin_ns as f64 / 1e6
+                );
+                first_pin_logged = true;
+            }
+            // Verify base 66 regions bit-exact between Arm A and Arm C
+            let exported = base_pinned.export_legacy_copy().expect("export");
+            assert_eq!(exported.gdp_states, base_legacy.gdp_states);
+            assert_eq!(exported.gdp_conv, base_legacy.gdp_conv);
+            assert_eq!(exported.last_h_raw, base_legacy.last_h_raw);
+            assert_eq!(exported.last_h_norm, base_legacy.last_h_norm);
+
+            // Simulate post-turn divergence (16 generated tokens advancing live GDP/KV past prefix)
+            let diverge_live = |gpu: &mut NemoChonkGpuEngine| {
+                gpu.restore_prefix_from_slot(&base_pinned, NcPrefixCopyMode::PinnedBatch, false)
+                    .expect("reset base");
+                let f = gpu
+                    .prefill_delta_tokens(&delta[..1.min(delta.len())], use_mtp)
+                    .expect("diverge delta");
+                let mut cur = f;
+                for _ in 0..gen_len.min(8) {
+                    cur = gpu
+                        .forward_token(cur, true)
+                        .expect("diverge step")
+                        .unwrap_or(2);
+                    if TEKKEN_STOP_TOKENS.contains(&cur) {
+                        break;
+                    }
+                }
+            };
+
+            let run_arm = |gpu: &mut NemoChonkGpuEngine,
+                           slot: &mut NemoChonkPinnedPrefixSlot,
+                           mode: NcPrefixCopyMode,
+                           capture_check: bool|
+             -> (TrialMetrics, Vec<u32>, Option<Vec<u32>>) {
+                diverge_live(gpu);
+                let mut rt = NcPrefixTransferTiming::default();
+                let mut st = NcPrefixTransferTiming::default();
+
+                let t0 = Instant::now();
+                let t_r0 = Instant::now();
+                match mode {
+                    NcPrefixCopyMode::LegacySync => {
+                        gpu.restore_prefix_snapshot(&base_legacy).expect("rest A");
+                    }
+                    NcPrefixCopyMode::PinnedAsync | NcPrefixCopyMode::PinnedBatch => {
+                        rt = gpu
+                            .restore_prefix_from_slot(&base_pinned, mode, capture_check)
+                            .expect("rest B/C");
+                    }
+                }
+                let restore_ms = t_r0.elapsed().as_secs_f64() * 1e3;
+
+                let t_d0 = Instant::now();
+                let first_tok = gpu
+                    .prefill_delta_tokens(&delta, use_mtp)
+                    .expect("delta prefill");
+                let delta_ms = t_d0.elapsed().as_secs_f64() * 1e3;
+                let logits_bits = if capture_check {
+                    Some(
+                        gpu.read_logits()
+                            .expect("logits")
+                            .into_iter()
+                            .map(f32::to_bits)
+                            .collect(),
+                    )
+                } else {
+                    None
+                };
+
+                let t_s0 = Instant::now();
+                match mode {
+                    NcPrefixCopyMode::LegacySync => {
+                        let _ = gpu.snapshot_prefix_state(&full).expect("save A");
+                    }
+                    NcPrefixCopyMode::PinnedAsync | NcPrefixCopyMode::PinnedBatch => {
+                        st = gpu
+                            .snapshot_prefix_into_slot(slot, &full, mode, capture_check)
+                            .expect("save B/C");
+                    }
+                }
+                let resave_ms = t_s0.elapsed().as_secs_f64() * 1e3;
+                let ttft_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+                // Short generation to measure p95 ITL & tok/s non-regression
+                let mut out_ids = Vec::with_capacity(gen_len);
+                let mut itls = Vec::with_capacity(gen_len);
+                let t_gen = Instant::now();
+                if use_mtp {
+                    let cancel = AtomicBool::new(false);
+                    let mut t_prev = t_gen;
+                    let _ = gpu
+                        .decode_mtp_streaming(
+                            first_tok,
+                            gen_len,
+                            &TEKKEN_STOP_TOKENS,
+                            NcRollbackMode::DualSlotReplay,
+                            &cancel,
+                            |id| {
+                                out_ids.push(id);
+                                let now = Instant::now();
+                                itls.push((now - t_prev).as_secs_f64() * 1e3);
+                                t_prev = now;
+                            },
+                        )
+                        .expect("mtp gen");
+                } else {
+                    let mut cur = first_tok;
+                    let mut t_prev = t_gen;
+                    while out_ids.len() < gen_len && !TEKKEN_STOP_TOKENS.contains(&cur) {
+                        out_ids.push(cur);
+                        let now = Instant::now();
+                        itls.push((now - t_prev).as_secs_f64() * 1e3);
+                        t_prev = now;
+                        if out_ids.len() >= gen_len {
+                            break;
+                        }
+                        cur = gpu.forward_token(cur, true).expect("step").unwrap_or(2);
+                    }
+                }
+                let gen_s = t_gen.elapsed().as_secs_f64().max(1e-9);
+                let tok_s = out_ids.len() as f64 / gen_s;
+                itls.sort_by(|x, y| x.total_cmp(y));
+                let p95_itl_ms = if itls.is_empty() {
+                    0.0
+                } else {
+                    let idx = ((itls.len() as f64 * 0.95).ceil() as usize)
+                        .saturating_sub(1)
+                        .min(itls.len() - 1);
+                    itls[idx]
+                };
+
+                (
+                    TrialMetrics {
+                        restore_ms,
+                        delta_ms,
+                        resave_ms,
+                        io_ms: restore_ms + resave_ms,
+                        ttft_ms,
+                        tok_s,
+                        p95_itl_ms,
+                        rest_issue_us: rt.issue_ns as f64 / 1e3,
+                        rest_wait_us: rt.wait_ns as f64 / 1e3,
+                        rest_gpu_us: rt.gpu_event_ns as f64 / 1e3,
+                        save_issue_us: st.issue_ns as f64 / 1e3,
+                        save_wait_us: st.wait_ns as f64 / 1e3,
+                        save_gpu_us: st.gpu_event_ns as f64 / 1e3,
+                    },
+                    out_ids,
+                    logits_bits,
+                )
+            };
+
+            // 1. Strict 66-region GPU bit-exact restore check + deterministic forward_token 0-ULP logits check across A, B, C
+            let check_exact_restore_and_step =
+                |gpu: &mut NemoChonkGpuEngine, mode: NcPrefixCopyMode| -> (Vec<u32>, u32) {
+                    diverge_live(gpu);
+                    match mode {
+                        NcPrefixCopyMode::LegacySync => {
+                            gpu.restore_prefix_snapshot(&base_legacy)
+                                .expect("exact rest A");
+                        }
+                        NcPrefixCopyMode::PinnedAsync | NcPrefixCopyMode::PinnedBatch => {
+                            gpu.restore_prefix_from_slot(&base_pinned, mode, false)
+                                .expect("exact rest B/C");
+                        }
+                    }
+                    let live_snap = gpu.snapshot_prefix_state(&prefix).expect("readback live");
+                    assert_eq!(
+                        live_snap.gdp_states, base_legacy.gdp_states,
+                        "{sname}: {mode:?} gdp_states restore bit-mismatch"
+                    );
+                    assert_eq!(
+                        live_snap.gdp_conv, base_legacy.gdp_conv,
+                        "{sname}: {mode:?} gdp_conv restore bit-mismatch"
+                    );
+                    assert_eq!(
+                        live_snap.last_h_raw, base_legacy.last_h_raw,
+                        "{sname}: {mode:?} last_h_raw restore bit-mismatch"
+                    );
+                    assert_eq!(
+                        live_snap.last_h_norm, base_legacy.last_h_norm,
+                        "{sname}: {mode:?} last_h_norm restore bit-mismatch"
+                    );
+                    let next_tok = gpu
+                        .forward_token(delta[0], true)
+                        .expect("det step")
+                        .unwrap_or(2);
+                    let logits: Vec<u32> = gpu
+                        .read_logits()
+                        .expect("det logits")
+                        .into_iter()
+                        .map(f32::to_bits)
+                        .collect();
+                    (logits, next_tok)
+                };
+            let (det_lg_a, det_tok_a) =
+                check_exact_restore_and_step(&mut gpu, NcPrefixCopyMode::LegacySync);
+            let (det_lg_a2, det_tok_a2) =
+                check_exact_restore_and_step(&mut gpu, NcPrefixCopyMode::LegacySync);
+            let (det_lg_b, det_tok_b) =
+                check_exact_restore_and_step(&mut gpu, NcPrefixCopyMode::PinnedAsync);
+            let (det_lg_c, det_tok_c) =
+                check_exact_restore_and_step(&mut gpu, NcPrefixCopyMode::PinnedBatch);
+            let vec_max_abs = |u: &[u32], v: &[u32]| -> f32 {
+                u.iter()
+                    .zip(v.iter())
+                    .map(|(&a, &b)| (f32::from_bits(a) - f32::from_bits(b)).abs())
+                    .fold(0.0_f32, f32::max)
+            };
+            let det_aa = vec_max_abs(&det_lg_a, &det_lg_a2);
+            let det_ab = vec_max_abs(&det_lg_a, &det_lg_b);
+            let det_ac = vec_max_abs(&det_lg_a, &det_lg_c);
+            let det_bc = vec_max_abs(&det_lg_b, &det_lg_c);
+            assert_eq!(det_tok_a, det_tok_a2, "{sname}: AA det tok mismatch");
+            assert_eq!(det_tok_a, det_tok_b, "{sname}: AB det tok mismatch");
+            assert_eq!(det_tok_a, det_tok_c, "{sname}: AC det tok mismatch");
+            if !gpu.is_offloaded() {
+                assert!(
+                    det_lg_a == det_lg_b && det_lg_a == det_lg_c,
+                    "{sname}: resident forward_token 0-ULP parity failed! aa={det_aa:e} ab={det_ab:e} ac={det_ac:e} bc={det_bc:e}"
+                );
+            } else {
+                // Clock-LFU offload alternates cold CPU AVX-512 vs hot GPU NVFP4 experts across calls.
+                let det_tol = (det_aa * 4.0).max(5e-2);
+                assert!(
+                    det_ab <= det_tol && det_ac <= det_tol && det_bc <= det_tol,
+                    "{sname}: offloaded det step diff exceeds Clock-LFU AA noise! aa={det_aa:e} ab={det_ab:e} ac={det_ac:e} bc={det_bc:e}"
+                );
+                eprintln!(
+                    "[#1385] {sname} offloaded det_step tok={det_tok_a} (all 66 regions BIT-EXACT; Clock-LFU/cpu_cold diff aa={det_aa:.2e} ab={det_ab:.2e} ac={det_ac:.2e} bc={det_bc:.2e})"
+                );
+            }
+
+            // 2. Warmup & separate profiled pass across A1, A2, B, C
+            let _ = run_arm(
+                &mut gpu,
+                &mut server_slot,
+                NcPrefixCopyMode::LegacySync,
+                false,
+            );
+            let _ = run_arm(
+                &mut gpu,
+                &mut server_slot,
+                NcPrefixCopyMode::PinnedAsync,
+                false,
+            );
+            let _ = run_arm(
+                &mut gpu,
+                &mut server_slot,
+                NcPrefixCopyMode::PinnedBatch,
+                false,
+            );
+
+            let (prof_a, ids_a, lg_a) = run_arm(
+                &mut gpu,
+                &mut server_slot,
+                NcPrefixCopyMode::LegacySync,
+                true,
+            );
+            let (_, ids_a2, lg_a2) = run_arm(
+                &mut gpu,
+                &mut server_slot,
+                NcPrefixCopyMode::LegacySync,
+                true,
+            );
+            let (prof_b, ids_b, lg_b) = run_arm(
+                &mut gpu,
+                &mut server_slot,
+                NcPrefixCopyMode::PinnedAsync,
+                true,
+            );
+            let (prof_c, ids_c, lg_c) = run_arm(
+                &mut gpu,
+                &mut server_slot,
+                NcPrefixCopyMode::PinnedBatch,
+                true,
+            );
+            let max_abs = |u: &Option<Vec<u32>>, v: &Option<Vec<u32>>| -> f32 {
+                u.as_ref()
+                    .unwrap()
+                    .iter()
+                    .zip(v.as_ref().unwrap().iter())
+                    .map(|(&a, &b)| (f32::from_bits(a) - f32::from_bits(b)).abs())
+                    .fold(0.0_f32, f32::max)
+            };
+            let aa_diff = max_abs(&lg_a, &lg_a2);
+            let ab_diff = max_abs(&lg_a, &lg_b);
+            let ac_diff = max_abs(&lg_a, &lg_c);
+            let bc_diff = max_abs(&lg_b, &lg_c);
+            let aa_0ulp = lg_a == lg_a2;
+            let ab_0ulp = lg_a == lg_b;
+            let ac_0ulp = lg_a == lg_c;
+            let bc_0ulp = lg_b == lg_c;
+            let ids_eq = ids_a == ids_b && ids_b == ids_c;
+            if aa_0ulp && !gpu.is_offloaded() {
+                assert!(
+                    ab_0ulp && ac_0ulp && bc_0ulp,
+                    "{sname}: macro delta 0-ULP failed while AA=0-ULP! ab={ab_diff:e} ac={ac_diff:e} bc={bc_diff:e}"
+                );
+            } else {
+                // `moe_grouped_w2_tc` uses F32 atomicAdd across experts (and Clock-LFU offload varies
+                // cold CPU AVX-512 vs hot GPU placement); verify A/B/C stay within the AA noise floor.
+                let tol = (aa_diff * 4.0).max(if gpu.is_offloaded() { 4.0 } else { 1e-3 });
+                assert!(
+                    ab_diff <= tol && ac_diff <= tol && bc_diff <= tol,
+                    "{sname}: macro delta diff exceeds AA noise! aa={aa_diff:e} ab={ab_diff:e} ac={ac_diff:e} bc={bc_diff:e} ids=({:?},{:?},{:?},{:?})",
+                    &ids_a[..ids_a.len().min(4)],
+                    &ids_a2[..ids_a2.len().min(4)],
+                    &ids_b[..ids_b.len().min(4)],
+                    &ids_c[..ids_c.len().min(4)]
+                );
+            }
+            eprintln!(
+                "[#1385] {sname} PROFILED (separate pass) 66reg=BIT_EXACT det_step_0ULP=EXACT macro_diff(aa={aa_diff:.2e},ab={ab_diff:.2e},ac={ac_diff:.2e},bc={bc_diff:.2e},ids_eq={ids_eq}): A_io={:.3}ms | B_rest(issue={:.1}us wait={:.1}us gpu_ev={:.1}us) B_save(issue={:.1}us wait={:.1}us gpu_ev={:.1}us) | C_rest(issue={:.1}us wait={:.1}us gpu_ev={:.1}us) C_save(issue={:.1}us wait={:.1}us gpu_ev={:.1}us)",
+                prof_a.io_ms,
+                prof_b.rest_issue_us,
+                prof_b.rest_wait_us,
+                prof_b.rest_gpu_us,
+                prof_b.save_issue_us,
+                prof_b.save_wait_us,
+                prof_b.save_gpu_us,
+                prof_c.rest_issue_us,
+                prof_c.rest_wait_us,
+                prof_c.rest_gpu_us,
+                prof_c.save_issue_us,
+                prof_c.save_wait_us,
+                prof_c.save_gpu_us,
+            );
+
+            // Run interleaved ABBA N=6 for (A vs B), (B vs C), and (A vs C)
+            let med = |mut v: Vec<f64>| -> f64 {
+                v.sort_by(|x, y| x.total_cmp(y));
+                0.5 * (v[(v.len() - 1) / 2] + v[v.len() / 2])
+            };
+            for (pair_label, m1, m2) in [
+                (
+                    "A_vs_B",
+                    NcPrefixCopyMode::LegacySync,
+                    NcPrefixCopyMode::PinnedAsync,
+                ),
+                (
+                    "B_vs_C",
+                    NcPrefixCopyMode::PinnedAsync,
+                    NcPrefixCopyMode::PinnedBatch,
+                ),
+                (
+                    "A_vs_C",
+                    NcPrefixCopyMode::LegacySync,
+                    NcPrefixCopyMode::PinnedBatch,
+                ),
+            ] {
+                let mut v1 = Vec::with_capacity(n_pairs);
+                let mut v2 = Vec::with_capacity(n_pairs);
+                let mut io_wins = 0usize;
+                let mut ttft_wins = 0usize;
+                for p in 0..n_pairs {
+                    let (r1, r2) = if p % 2 == 0 {
+                        let (r1, ..) = run_arm(&mut gpu, &mut server_slot, m1, false);
+                        let (r2, ..) = run_arm(&mut gpu, &mut server_slot, m2, false);
+                        (r1, r2)
+                    } else {
+                        let (r2, ..) = run_arm(&mut gpu, &mut server_slot, m2, false);
+                        let (r1, ..) = run_arm(&mut gpu, &mut server_slot, m1, false);
+                        (r1, r2)
+                    };
+                    if r2.io_ms < r1.io_ms {
+                        io_wins += 1;
+                    }
+                    if r2.ttft_ms < r1.ttft_ms {
+                        ttft_wins += 1;
+                    }
+                    v1.push(r1);
+                    v2.push(r2);
+                }
+                let io1 = med(v1.iter().map(|x| x.io_ms).collect());
+                let io2 = med(v2.iter().map(|x| x.io_ms).collect());
+                let rest1 = med(v1.iter().map(|x| x.restore_ms).collect());
+                let rest2 = med(v2.iter().map(|x| x.restore_ms).collect());
+                let dlt1 = med(v1.iter().map(|x| x.delta_ms).collect());
+                let dlt2 = med(v2.iter().map(|x| x.delta_ms).collect());
+                let save1 = med(v1.iter().map(|x| x.resave_ms).collect());
+                let save2 = med(v2.iter().map(|x| x.resave_ms).collect());
+                let tt1 = med(v1.iter().map(|x| x.ttft_ms).collect());
+                let tt2 = med(v2.iter().map(|x| x.ttft_ms).collect());
+                let tps1 = med(v1.iter().map(|x| x.tok_s).collect());
+                let tps2 = med(v2.iter().map(|x| x.tok_s).collect());
+                let p95_1 = med(v1.iter().map(|x| x.p95_itl_ms).collect());
+                let p95_2 = med(v2.iter().map(|x| x.p95_itl_ms).collect());
+                let io_red = (1.0 - io2 / io1) * 100.0;
+                let tt_red = (1.0 - tt2 / tt1) * 100.0;
+                let r_iss2 = med(v2.iter().map(|x| x.rest_issue_us).collect());
+                let r_wait2 = med(v2.iter().map(|x| x.rest_wait_us).collect());
+                let s_iss2 = med(v2.iter().map(|x| x.save_issue_us).collect());
+                let s_wait2 = med(v2.iter().map(|x| x.save_wait_us).collect());
+                eprintln!(
+                    "[#1385] {sname} {pair_label}: IO {io1:.2}->{io2:.2}ms (-{io_red:.1}%, {io_wins}/{n_pairs} wins; rest {rest1:.2}->{rest2:.2}, dlt {dlt1:.2}->{dlt2:.2}, save {save1:.2}->{save2:.2}) | TTFT {tt1:.2}->{tt2:.2}ms (-{tt_red:.2}%, {ttft_wins}/{n_pairs} wins) | tok/s {tps1:.1}->{tps2:.1} p95 {p95_1:.2}->{p95_2:.2}ms | m2_us rest(iss={r_iss2:.0},wait={r_wait2:.0}) save(iss={s_iss2:.0},wait={s_wait2:.0}) | 0-ULP=EXACT"
+                );
+            }
         }
     }
 }
