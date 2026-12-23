@@ -2809,6 +2809,70 @@ pub const fn ms_cli_tokens_0ulp_eq_1403_ir(tokens_exact: bool, logits_sha_eq: bo
     (tokens_exact && logits_sha_eq)
 }
 
+/// SSOT #1414 (cuTile Rust): validates non-empty, overflow-free 2D static tile partition.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tile_partition_2d_valid_1414_ir(rows: u64, cols: u64, tile_r: u64, tile_c: u64, stride_r: u64) -> bool {
+    (((0u64) < (rows)) && (((0u64) < (cols)) && (((0u64) < (tile_r)) && (((0u64) < (tile_c)) && (((cols) <= (stride_r)) && ((rows) <= ((match (18446744073709551615u64).checked_div(stride_r) { Some(v) => v, None => 0u64 }))))))))
+}
+
+/// SSOT #1414 (cuTile Rust): fail-closed tile grid dimension ceil(extent / tile), returning 0 if tile == 0.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tile_partition_grid_dim_1414_ir(extent: u64, tile: u64) -> u64 {
+    (if ((tile) == (0u64)) { 0u64 } else { (match ((extent).saturating_add((tile).saturating_sub(1u64))).checked_div(tile) { Some(v) => v, None => 0u64 }) })
+}
+
+/// SSOT #1414 (cuTile Rust): strict half-open tile range disjointness [lo1,hi1) ∩ [lo2,hi2) = ∅.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tile_ranges_disjoint_1414_ir(lo1: u64, hi1: u64, lo2: u64, hi2: u64) -> bool {
+    (((lo1) < (hi1)) && (((lo2) < (hi2)) && (((hi1) <= (lo2)) || ((hi2) <= (lo1)))))
+}
+
+/// SSOT #1414 (cuTile Rust): checks (r, c) fits within 2D tile shape and flat buffer length.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn tile_2d_linear_in_bounds_1414_ir(r: u64, c: u64, rows: u64, cols: u64, stride_r: u64, total_elems: u64) -> bool {
+    (((r) < (rows)) && (((c) < (cols)) && (((cols) <= (stride_r)) && ((((r).saturating_mul(stride_r)).saturating_add(c)) < (total_elems)))))
+}
+
+/// SSOT #1414 (RESOLVE Layer B): checks observed ULP/error sits within certified bound.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn resolve_error_within_envelope_1414_ir(observed_ulp: u64, bound_ulp: u64) -> bool {
+    ((observed_ulp) <= (bound_ulp))
+}
+
+/// SSOT #1414 (RESOLVE timing perturbation): shared-memory read is race-free iff writer_epoch <= barrier_epoch <= reader_epoch.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn resolve_barrier_order_valid_1414_ir(writer_epoch: u64, barrier_epoch: u64, reader_epoch: u64) -> bool {
+    (((writer_epoch) <= (barrier_epoch)) && ((barrier_epoch) <= (reader_epoch)))
+}
+
+/// SSOT #1414 (RESOLVE): requires >= 16 deterministic timing-perturbation schedule seeds.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn resolve_seed_count_sufficient_1414_ir(n_seeds: u64) -> bool {
+    ((16u64) <= (n_seeds))
+}
+
+/// SSOT #1414 (RESOLVE): bounded loop / reduction step guard step < limit.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn resolve_step_in_budget_1414_ir(step: u64, limit: u64) -> bool {
+    ((step) < (limit))
+}
+
 /// SSOT #1116: collision-free non-negative MTP CUDA-graph cache key.
 #[inline]
 #[rustfmt::skip]

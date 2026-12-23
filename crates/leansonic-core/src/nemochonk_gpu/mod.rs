@@ -4028,7 +4028,19 @@ impl NemoChonkGpuEngine {
                     (&mut p_h as *mut CUdeviceptr).cast(),
                     (&mut p_sl as *mut i32).cast(),
                 ];
-                let grid_x = nc_dsa_pass1_single_16x4_grid_x_1416_ir(seq_len as u64) as u32;
+                let tile_part = crate::tile_partition::TilePartition2D::new(
+                    1,
+                    seq_len,
+                    1,
+                    crate::generated_spec::NC_DSA_PASS1_SINGLE_16X4_KEYS_PER_CTA_1416_SSOT,
+                    self.max_ctx,
+                )
+                .map_err(|e| format!("nc_dsa_pass1_16x4 TilePartition2D invalid: {e:?}"))?;
+                let grid_x = tile_part.grid_c as u32;
+                debug_assert_eq!(
+                    grid_x,
+                    nc_dsa_pass1_single_16x4_grid_x_1416_ir(seq_len as u64) as u32
+                );
                 self.launch(
                     self.fns.dsa_indexer_scores_hist_single_16x4_int8,
                     (grid_x, 1, 1),
@@ -15813,5 +15825,167 @@ mod tests {
             vram_end as f64 / (1024.0 * 1024.0),
             (vram_start as i64 - vram_end as i64) as f64
         );
+    }
+
+    #[test]
+    #[ignore]
+    fn gpu_1414_cutile_static_partition_abba() {
+        use crate::tile_partition::TilePartition2D;
+        let ctx = Arc::new(CudaContextHandle::init(0).expect("CUDA ctx"));
+        let fns = NcKernelFns::compile(&ctx).expect("compile nemochonk_sm120");
+        let stream = ctx.compute_stream;
+
+        let max_ctx = 131_328usize;
+        let d_q = DeviceBuf::alloc_zeroed(&ctx, 4 * 128 * 4).expect("d_q");
+        let d_w = DeviceBuf::alloc_zeroed(&ctx, 4 * 4).expect("d_w");
+        let d_k = DeviceBuf::alloc_zeroed(&ctx, max_ctx * 128).expect("d_k");
+        let d_ks = DeviceBuf::alloc_zeroed(&ctx, max_ctx * 4).expect("d_ks");
+        let d_sc_a = DeviceBuf::alloc_zeroed(&ctx, max_ctx * 4).expect("d_sc_a");
+        let d_sc_b = DeviceBuf::alloc_zeroed(&ctx, max_ctx * 4).expect("d_sc_b");
+        let d_hist_a = DeviceBuf::alloc_zeroed(&ctx, 2048 * 4).expect("d_hist_a");
+        let d_hist_b = DeviceBuf::alloc_zeroed(&ctx, 2048 * 4).expect("d_hist_b");
+
+        let mut h_q = vec![0.0f32; 4 * 128];
+        for (i, v) in h_q.iter_mut().enumerate() {
+            *v = ((i as i32 * 37 % 29) - 14) as f32 * 0.05;
+        }
+        let h_w = [0.25f32, 0.5, 0.75, 1.0];
+        let mut h_k = vec![0u8; max_ctx * 128];
+        for (i, v) in h_k.iter_mut().enumerate() {
+            *v = ((i.wrapping_mul(131) ^ (i >> 7)) & 0xFF) as u8;
+        }
+        let mut h_ks = vec![0.0f32; max_ctx];
+        for (i, v) in h_ks.iter_mut().enumerate() {
+            *v = 0.01 + ((i % 17) as f32) * 0.002;
+        }
+        let as_bytes = |v: &[f32]| -> &[u8] {
+            unsafe {
+                core::slice::from_raw_parts(v.as_ptr().cast::<u8>(), core::mem::size_of_val(v))
+            }
+        };
+        d_q.copy_from_host_bytes(as_bytes(&h_q)).unwrap();
+        d_w.copy_from_host_bytes(as_bytes(&h_w)).unwrap();
+        d_k.copy_from_host_bytes(&h_k).unwrap();
+        d_ks.copy_from_host_bytes(as_bytes(&h_ks)).unwrap();
+        ctx.sync_compute().unwrap();
+
+        let run_arm =
+            |use_tile_part: bool, seq_len: usize, d_sc: CUdeviceptr, d_hist: CUdeviceptr| unsafe {
+                check_cu(
+                    (ctx.api.cuMemsetD32Async)(d_hist, 0, 2048, stream),
+                    "memset hist",
+                )
+                .unwrap();
+                let gx = if use_tile_part {
+                    let tp = TilePartition2D::new(
+                        1,
+                        seq_len,
+                        1,
+                        crate::generated_spec::NC_DSA_PASS1_SINGLE_16X4_KEYS_PER_CTA_1416_SSOT,
+                        max_ctx,
+                    )
+                    .expect("valid static 2D tile partition");
+                    tp.grid_c as u32
+                } else {
+                    nc_dsa_pass1_single_16x4_grid_x_1416_ir(seq_len as u64) as u32
+                };
+                let mut p_qi = d_q.ptr;
+                let mut p_wi = d_w.ptr;
+                let mut p_ik = d_k.ptr;
+                let mut p_iks = d_ks.ptr;
+                let mut p_sc = d_sc;
+                let mut p_h = d_hist;
+                let mut p_sl = seq_len as i32;
+                let mut args: [*mut c_void; 7] = [
+                    (&mut p_qi as *mut CUdeviceptr).cast(),
+                    (&mut p_wi as *mut CUdeviceptr).cast(),
+                    (&mut p_ik as *mut CUdeviceptr).cast(),
+                    (&mut p_iks as *mut CUdeviceptr).cast(),
+                    (&mut p_sc as *mut CUdeviceptr).cast(),
+                    (&mut p_h as *mut CUdeviceptr).cast(),
+                    (&mut p_sl as *mut i32).cast(),
+                ];
+                check_cu(
+                    (ctx.api.cuLaunchKernel)(
+                        fns.dsa_indexer_scores_hist_single_16x4_int8,
+                        gx,
+                        1,
+                        1,
+                        NC_DSA_PASS1_SINGLE_16X4_THREADS_1416_SSOT as u32,
+                        1,
+                        1,
+                        0,
+                        stream,
+                        args.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ),
+                    "launch 16x4",
+                )
+                .unwrap();
+            };
+
+        let med = |mut v: Vec<f64>| -> f64 {
+            v.sort_by(|a, b| a.total_cmp(b));
+            let n = v.len();
+            if n % 2 == 1 {
+                v[n / 2]
+            } else {
+                0.5 * (v[n / 2 - 1] + v[n / 2])
+            }
+        };
+
+        let n_pairs = 6usize;
+        let iters_per_sample = 64usize;
+        for &seq_len in &[4096usize, 32_768, 65_536, 131_072] {
+            // 0-ULP bit-exact parity check
+            run_arm(false, seq_len, d_sc_a.ptr, d_hist_a.ptr);
+            run_arm(true, seq_len, d_sc_b.ptr, d_hist_b.ptr);
+            ctx.sync_compute().unwrap();
+            let mut sa = vec![0.0f32; seq_len];
+            let mut sb = vec![0.0f32; seq_len];
+            d_sc_a.copy_to_host_f32(&mut sa).unwrap();
+            d_sc_b.copy_to_host_f32(&mut sb).unwrap();
+            for i in 0..seq_len {
+                assert_eq!(sa[i].to_bits(), sb[i].to_bits(), "0-ULP mismatch at {i}");
+            }
+
+            // Warmup
+            for _ in 0..8 {
+                run_arm(false, seq_len, d_sc_a.ptr, d_hist_a.ptr);
+                run_arm(true, seq_len, d_sc_b.ptr, d_hist_b.ptr);
+            }
+            ctx.sync_compute().unwrap();
+
+            // Interleaved ABBA host+GPU wall-time measurement (captures host TilePartition2D guard + kernel)
+            let mut a_us = Vec::with_capacity(n_pairs);
+            let mut b_us = Vec::with_capacity(n_pairs);
+            let time_arm = |use_tp: bool| -> f64 {
+                let t0 = std::time::Instant::now();
+                for _ in 0..iters_per_sample {
+                    run_arm(use_tp, seq_len, d_sc_a.ptr, d_hist_a.ptr);
+                }
+                ctx.sync_compute().unwrap();
+                t0.elapsed().as_secs_f64() * 1e6 / iters_per_sample as f64
+            };
+            for p in 0..n_pairs {
+                if p % 2 == 0 {
+                    a_us.push(time_arm(false));
+                    b_us.push(time_arm(true));
+                } else {
+                    b_us.push(time_arm(true));
+                    a_us.push(time_arm(false));
+                }
+            }
+            let ma = med(a_us);
+            let mb = med(b_us);
+            let pct = (mb - ma) / ma * 100.0;
+            eprintln!(
+                "[#1414 GATE4 ABBA N={n_pairs} S={seq_len:>6}] raw={ma:.2} us -> TilePartition2D={mb:.2} us ({pct:+.2}%, 0-ULP=PASS)"
+            );
+            assert!(
+                pct < 2.0,
+                "#1414 Gate 4 ABBA regression at S={seq_len}: {pct:+.2}%"
+            );
+        }
     }
 }

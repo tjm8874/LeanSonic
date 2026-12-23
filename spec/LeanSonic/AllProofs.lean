@@ -93,4 +93,5 @@ import LeanSonic.Proofs.ModelOptSynthesis
 import LeanSonic.Proofs.NemoChonkClusterSsot1387
 import LeanSonic.Proofs.NemoChonkLongCertHead1398
 import LeanSonic.Proofs.MultiseqClusterSsot1403
+import LeanSonic.Proofs.TilePartitionResolve1414
 import LeanSonic.Export.PlanFfi

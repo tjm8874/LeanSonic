@@ -78,5 +78,6 @@ pub mod spec_sampling;
 pub mod state_pool;
 pub mod sticky_slot;
 pub mod tiktoken;
+pub mod tile_partition;
 pub mod vram_admission;
 pub mod weights;
