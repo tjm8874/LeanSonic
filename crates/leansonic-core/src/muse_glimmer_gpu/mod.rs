@@ -2586,6 +2586,33 @@ impl MuseGlimmerGpuEngine {
         self.max_slots
     }
 
+    /// Returns `true` iff `close_len` forced reasoning-budget close tokens fit within
+    /// `max_ctx`, `max_new` (leaving room for at least 1 resumed token), and BasinKV
+    /// `gpu_full_cap` for `slot` (`#1405`, Lean 4 SSOT `mg_budget_close_fits_bounds_1405_ir`).
+    pub fn can_inject_budget_close_slot(
+        &self,
+        slot: usize,
+        emitted: usize,
+        max_new: usize,
+        close_len: usize,
+    ) -> bool {
+        if !mg_slot_in_bounds_1236_ir(slot as u64, self.slot_pos.len() as u64) {
+            return false;
+        }
+        let cur_pos = self.slot_pos[slot] as u64;
+        let basin_full_pos = self.slot_full_pos.get(slot).copied().unwrap_or(0) as u64;
+        crate::generated_low_ir::mg_budget_close_fits_bounds_1405_ir(
+            cur_pos,
+            self.max_ctx as u64,
+            emitted as u64,
+            max_new as u64,
+            close_len as u64,
+            self.basin_cfg.is_some(),
+            basin_full_pos,
+            self.gpu_full_cap as u64,
+        )
+    }
+
     pub fn reset_slot(&mut self, slot: usize) {
         let _ = self.ctx.bind_current();
         if slot == 0 {

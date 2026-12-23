@@ -19,12 +19,14 @@
 
 import LeanSonic.Core.LowRustIR
 import LeanSonic.Proofs.MuseGlimmerSsot1236
+import LeanSonic.Proofs.ServingAndPrompt.InklingAndQwenToolCalls1172
 
 namespace LeanSonic.Proofs.ServingHardening1275_1276
 
 open LeanSonic.Core.HardwareAxioms
 open LeanSonic.Core.LowRustIR
 open LeanSonic.Proofs.MuseGlimmerSsot1236
+open LeanSonic.Proofs.InklingAndQwenToolCalls1172
 
 -- ============================================================================
 -- 1. `#1276` ThinkTagStreamParser / QwenChannelDecoder LowRustIR
@@ -473,6 +475,75 @@ def irNcCertHeadMinPEligible1388Fn : FnDecl :=
       , ("top_k", .u64) ]
     body := .retBool irNcCertHeadMinPEligible1388Expr }
 
+-- ============================================================================
+-- 2i. `#1405` Muse-Glimmer Budget Close Bounds Guard & Inkling-2 `tools_active` Gate
+-- ============================================================================
+
+def irMgBudgetCloseFitsBounds1405Expr : BoolExpr :=
+  .and (.lt (.lit 0) (.var "close_len"))
+    (.and (.lt (.satAdd (.var "cur_pos") (.var "close_len")) (.var "max_ctx"))
+      (.and (.lt (.satAdd (.var "emitted") (.var "close_len")) (.var "max_new"))
+        (.or (.not (.var "has_basin"))
+          (.lt (.satAdd (.var "basin_full_pos") (.var "close_len")) (.var "basin_gpu_full_cap")))))
+
+def irMgBudgetCloseFitsBounds1405Fn : FnDecl :=
+  { name := "mg_budget_close_fits_bounds_1405_ir"
+    doc := "SSOT #1405: allow Muse-Glimmer forced reasoning-budget close_seq injection iff close_len > 0, cur_pos + close_len < max_ctx, emitted + close_len < max_new (leaving room for >=1 resumed token), and BasinKV full_pos + close_len < gpu_full_cap."
+    params :=
+      [ ("cur_pos", .u64)
+      , ("max_ctx", .u64)
+      , ("emitted", .u64)
+      , ("max_new", .u64)
+      , ("close_len", .u64)
+      , ("has_basin", .bool)
+      , ("basin_full_pos", .u64)
+      , ("basin_gpu_full_cap", .u64) ]
+    body := .retBool irMgBudgetCloseFitsBounds1405Expr }
+
+def irInklingChannelEmitTargetWithTools1405Expr : U64Expr :=
+  .ite (.le (.var "tok_id") (.lit inklingOrdinaryVocabMax1172))
+    (.ite (.and (.eq (.var "channel") (.lit 3)) (.not (.var "tools_active")))
+      (.lit 2)
+      (.var "channel"))
+    (.lit 0)
+
+def irInklingChannelEmitTargetWithTools1405Fn : FnDecl :=
+  { name := "inkling_channel_emit_target_with_tools_1405_ir"
+    doc := "SSOT #1405: Inkling-2-Mini emitted byte target with tools_active gate; when tools_active == false, ToolCall (3) redirects to VisibleText (2) so undeclared tool_calls are never extracted."
+    params :=
+      [ ("channel", .u64)
+      , ("tok_id", .u64)
+      , ("tools_active", .bool) ]
+    body := .retU64 irInklingChannelEmitTargetWithTools1405Expr }
+
+def irInklingChannelAcceptToolOpen1405Expr : BoolExpr :=
+  .and (.var "tools_active") (.eq (.var "tok_id") (.lit inklingTokContentToolJson1172))
+
+def irInklingChannelAcceptToolOpen1405Fn : FnDecl :=
+  { name := "inkling_channel_accept_tool_open_1405_ir"
+    doc := "SSOT #1405: open a new tool_calls_raw buffer on TOK_CONTENT_TOOL_JSON (200_005) iff tools_active == true."
+    params :=
+      [ ("tok_id", .u64)
+      , ("tools_active", .bool) ]
+    body := .retBool irInklingChannelAcceptToolOpen1405Expr }
+
+def irInklingChannelNextAnswerCompleteWithTools1405Expr : BoolExpr :=
+  .ite
+    (.or (.eq (.var "tok_id") (.lit inklingTokEndMessage1172))
+      (.and (.var "tools_active") (.eq (.var "tok_id") (.lit inklingTokContentToolJson1172))))
+    (.or (.var "answer_complete") (.eq (.var "channel") (.lit 2)))
+    (.var "answer_complete")
+
+def irInklingChannelNextAnswerCompleteWithTools1405Fn : FnDecl :=
+  { name := "inkling_channel_next_answer_complete_with_tools_1405_ir"
+    doc := "SSOT #1405: Inkling-2-Mini answer_complete transition closing VisibleText on <|end_message|>, or on <|content_invoke_tool_json|> only when tools_active == true."
+    params :=
+      [ ("channel", .u64)
+      , ("answer_complete", .bool)
+      , ("tok_id", .u64)
+      , ("tools_active", .bool) ]
+    body := .retBool irInklingChannelNextAnswerCompleteWithTools1405Expr }
+
 def servingHardening1275_1276Fns : List FnDecl :=
   [ irThinkTextCloseAllowed1276Fn
   , irThinkFenceToggle1276Fn
@@ -495,7 +566,11 @@ def servingHardening1275_1276Fns : List FnDecl :=
   , irHttpReconcileFinishReason1389Fn
   , irNcPrefixExactResendEligible1390Fn
   , irNcCertHeadEligible1388Fn
-  , irNcCertHeadMinPEligible1388Fn ]
+  , irNcCertHeadMinPEligible1388Fn
+  , irMgBudgetCloseFitsBounds1405Fn
+  , irInklingChannelEmitTargetWithTools1405Fn
+  , irInklingChannelAcceptToolOpen1405Fn
+  , irInklingChannelNextAnswerCompleteWithTools1405Fn ]
 
 -- ============================================================================
 -- 3. Formal Safety & Equivalence Theorems (`0 sorry`, `0` custom axioms)
@@ -1080,5 +1155,72 @@ theorem ir_nc_cert_head_minp_eligible_sound_1388 (env : Env)
   simp [irNcCertHeadMinPEligible1388Expr, evalBool, evalU64, u64MaxNat] at hOk ⊢
   rcases hOk with ⟨h1, h2, h3, h4, h5, h6⟩
   exact ⟨h1, h2, h3, h4, h5, h6⟩
+
+theorem ir_mg_budget_close_fits_bounds_sound_1405 (env : Env)
+    (hOk : evalBool env irMgBudgetCloseFitsBounds1405Expr = true) :
+    0 < env.u64Val "close_len" ∧
+    satAdd64 (env.u64Val "cur_pos") (env.u64Val "close_len") < env.u64Val "max_ctx" ∧
+    satAdd64 (env.u64Val "emitted") (env.u64Val "close_len") < env.u64Val "max_new" ∧
+    (env.boolVal "has_basin" = true →
+      satAdd64 (env.u64Val "basin_full_pos") (env.u64Val "close_len") <
+        env.u64Val "basin_gpu_full_cap") := by
+  simp [irMgBudgetCloseFitsBounds1405Expr, evalBool, evalU64] at hOk ⊢
+  rcases hOk with ⟨hLen, hCtx, hNew, hBasin⟩
+  refine ⟨hLen, of_decide_eq_true hCtx, of_decide_eq_true hNew, ?_⟩
+  intro hHas
+  simp [hHas] at hBasin
+  exact of_decide_eq_true hBasin
+
+theorem ir_mg_budget_close_rejects_ctx_overflow_1405 (env : Env)
+    (hOver : env.u64Val "max_ctx" ≤ satAdd64 (env.u64Val "cur_pos") (env.u64Val "close_len")) :
+    evalBool env irMgBudgetCloseFitsBounds1405Expr = false := by
+  cases h : evalBool env irMgBudgetCloseFitsBounds1405Expr
+  · rfl
+  · have hSound := ir_mg_budget_close_fits_bounds_sound_1405 env h
+    omega
+
+theorem ir_mg_budget_close_rejects_max_new_overflow_1405 (env : Env)
+    (hOver : env.u64Val "max_new" ≤ satAdd64 (env.u64Val "emitted") (env.u64Val "close_len")) :
+    evalBool env irMgBudgetCloseFitsBounds1405Expr = false := by
+  cases h : evalBool env irMgBudgetCloseFitsBounds1405Expr
+  · rfl
+  · have hSound := ir_mg_budget_close_fits_bounds_sound_1405 env h
+    omega
+
+theorem ir_mg_budget_close_rejects_basin_overflow_1405 (env : Env)
+    (hBasin : env.boolVal "has_basin" = true)
+    (hOver : env.u64Val "basin_gpu_full_cap" ≤ satAdd64 (env.u64Val "basin_full_pos") (env.u64Val "close_len")) :
+    evalBool env irMgBudgetCloseFitsBounds1405Expr = false := by
+  cases h : evalBool env irMgBudgetCloseFitsBounds1405Expr
+  · rfl
+  · have hSound := (ir_mg_budget_close_fits_bounds_sound_1405 env h).2.2.2 hBasin
+    omega
+
+theorem ir_inkling_emit_target_tools_false_never_toolcall_1405 (env : Env)
+    (hInactive : env.boolVal "tools_active" = false) :
+    evalU64 env irInklingChannelEmitTargetWithTools1405Expr ≠ 3 := by
+  simp only [irInklingChannelEmitTargetWithTools1405Expr, evalU64, evalBool, hInactive,
+    Bool.not_false, Bool.and_true, inklingOrdinaryVocabMax1172, u64MaxNat]
+  split
+  · split
+    · decide
+    · next hNe =>
+      intro hEq
+      have hDec : decide (env.u64Val "channel" = 3) = true := decide_eq_true hEq
+      exact hNe hDec
+  · decide
+
+theorem ir_inkling_emit_target_tools_true_equiv_1172_1405 (env : Env)
+    (hActive : env.boolVal "tools_active" = true) :
+    evalU64 env irInklingChannelEmitTargetWithTools1405Expr =
+      evalU64 env (match irInklingChannelEmitTarget1172Fn.body with
+        | .retU64 e => e | .retBool _ => .lit 0) := by
+  simp [irInklingChannelEmitTargetWithTools1405Expr, irInklingChannelEmitTarget1172Fn,
+    evalU64, evalBool, hActive]
+
+theorem ir_inkling_accept_tool_open_false_when_inactive_1405 (env : Env)
+    (hInactive : env.boolVal "tools_active" = false) :
+    evalBool env irInklingChannelAcceptToolOpen1405Expr = false := by
+  simp [irInklingChannelAcceptToolOpen1405Expr, evalBool, hInactive]
 
 end LeanSonic.Proofs.ServingHardening1275_1276

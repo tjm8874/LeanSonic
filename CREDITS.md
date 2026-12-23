@@ -1869,3 +1869,9 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   `sasasin/sinference#64` discussion documented in `docs/research/dosa_plus_plus_1397_20261223.md`
   and formalized as `dosa_query_fold_contraindicated_1397` in `spec/LeanSonic/Proofs/ModelOptSynthesis.lean`;
   zero code was copied (noting `llm-sys/flash-indexer` carries no SPDX license).
+- **Muse-Glimmer Budget-Close Context/Token Bounds Guard & Inkling-2 Inactive-Tools Channel Gate (`ashhart/TensorFold#11470` Apache-2.0, `jesdga95/basalt#4234` MIT; LeanSonic `#1405`):**
+  Clean-room Lean 4 `LowRustIR` proofs (`mg_budget_close_fits_bounds_1405_ir`,
+  `inkling_channel_emit_target_with_tools_1405_ir`, `inkling_channel_accept_tool_open_1405_ir`,
+  `inkling_channel_next_answer_complete_with_tools_1405_ir`) and serving guards in
+  `crates/leansonic-core/src/muse_glimmer_gpu/mod.rs`, `crates/leansonic-cli/src/serve_muse_glimmer.rs`,
+  `crates/leansonic-cli/src/main.rs`, and `crates/leansonic-cli/src/serve_batch.rs`; zero external code was copied.

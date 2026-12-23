@@ -63,7 +63,7 @@ use leansonic_core::serving::{
     execute_generation_on_slot, json_escape, run_single_prompt, FinishReason, GenerationOutput,
     GenerationRequest, OpenAiUsage, ServingBackend,
 };
-use leansonic_core::tiktoken::{TiktokenBpe, TOK_CONTENT_TOOL_JSON, TOK_END_SAMPLING};
+use leansonic_core::tiktoken::{TiktokenBpe, TOK_END_SAMPLING};
 #[cfg(test)]
 use leansonic_core::tiktoken::{
     TOK_CONTENT_TEXT, TOK_CONTENT_THINKING, TOK_END_MESSAGE, TOK_MSG_MODEL,
@@ -225,6 +225,7 @@ struct InklingChannelDecoder {
     pub answer_complete: bool,
     pub forbid_thinking: bool,
     pub thinking_violated: bool,
+    pub tools_active: bool,
     pub text_bytes: Vec<u8>,
     pub reasoning_bytes: Vec<u8>,
     pub tool_bytes: Vec<u8>,
@@ -237,12 +238,17 @@ impl InklingChannelDecoder {
     }
 
     pub(crate) fn new_for_effort(effort: &str) -> Self {
+        Self::new_for_effort_with_tools(effort, true)
+    }
+
+    pub(crate) fn new_for_effort_with_tools(effort: &str, tools_active: bool) -> Self {
         Self {
             in_model_msg: false,
             channel: ActiveChannel::None,
             answer_complete: false,
             forbid_thinking: is_qwen_thinking_disabled_effort(effort),
             thinking_violated: false,
+            tools_active,
             text_bytes: Vec::new(),
             reasoning_bytes: Vec::new(),
             tool_bytes: Vec::new(),
@@ -251,6 +257,9 @@ impl InklingChannelDecoder {
     }
 
     pub(crate) fn tool_calls_json(&self) -> Vec<String> {
+        if !self.tools_active {
+            return Vec::new();
+        }
         self.tool_calls_raw
             .iter()
             .filter_map(|raw| {
@@ -279,13 +288,19 @@ impl InklingChannelDecoder {
         decode_fn: impl FnOnce(u32) -> &'a [u8],
     ) -> ActiveChannel {
         use leansonic_core::generated_low_ir::{
-            inkling_channel_emit_target_1172_ir, inkling_channel_step_next_answer_complete_1172_ir,
+            inkling_channel_accept_tool_open_1405_ir,
+            inkling_channel_emit_target_with_tools_1405_ir,
+            inkling_channel_next_answer_complete_with_tools_1405_ir,
             inkling_channel_step_next_channel_1172_ir, inkling_channel_step_next_in_model_1172_ir,
             inkling_channel_step_next_thinking_violated_1172_ir,
         };
         let cur_ch = self.channel.to_u64();
         let tid = tok_id as u64;
-        let emitted = ActiveChannel::from_u64(inkling_channel_emit_target_1172_ir(cur_ch, tid));
+        let emitted = ActiveChannel::from_u64(inkling_channel_emit_target_with_tools_1405_ir(
+            cur_ch,
+            tid,
+            self.tools_active,
+        ));
         let next_ch = ActiveChannel::from_u64(inkling_channel_step_next_channel_1172_ir(
             cur_ch,
             self.answer_complete,
@@ -298,8 +313,12 @@ impl InklingChannelDecoder {
             self.forbid_thinking,
             tid,
         );
-        let next_ans_complete =
-            inkling_channel_step_next_answer_complete_1172_ir(cur_ch, self.answer_complete, tid);
+        let next_ans_complete = inkling_channel_next_answer_complete_with_tools_1405_ir(
+            cur_ch,
+            self.answer_complete,
+            tid,
+            self.tools_active,
+        );
         let next_violated = inkling_channel_step_next_thinking_violated_1172_ir(
             self.answer_complete,
             self.forbid_thinking,
@@ -312,7 +331,7 @@ impl InklingChannelDecoder {
         self.answer_complete = next_ans_complete;
         self.thinking_violated = next_violated;
 
-        if tok_id == TOK_CONTENT_TOOL_JSON {
+        if inkling_channel_accept_tool_open_1405_ir(tid, self.tools_active) {
             self.tool_calls_raw.push(Vec::new());
         }
 
@@ -3034,7 +3053,14 @@ impl ServingBackend for InklingGpuServingBackend {
                 return Err(e);
             }
         };
-        let mut dec = InklingChannelDecoder::new_for_effort(effort);
+        let tools_active = leansonic_core::generated_low_ir::serving_tools_inject_active_1352_ir(
+            !req.tools.is_empty(),
+            matches!(
+                req.tool_choice,
+                Some(leansonic_core::serving::ToolChoice::None)
+            ),
+        );
+        let mut dec = InklingChannelDecoder::new_for_effort_with_tools(effort, tools_active);
         let mut vis_cursor = 0usize;
         let mut think_cursor = 0usize;
         let mut emit_ink_tok = |tok_id: u32| {

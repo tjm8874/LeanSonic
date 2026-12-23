@@ -7417,6 +7417,38 @@ pub const fn nc_cert_head_minp_eligible_1388_ir(has_penalties: bool, has_logit_b
     ((!(has_penalties)) && ((!(has_logit_bias)) && ((!(wants_logprobs)) && (((1u64) <= (min_p_milli)) && (((top_p_milli) == (1000u64)) && ((top_k) == (0u64)))))))
 }
 
+/// SSOT #1405: allow Muse-Glimmer forced reasoning-budget close_seq injection iff close_len > 0, cur_pos + close_len < max_ctx, emitted + close_len < max_new (leaving room for >=1 resumed token), and BasinKV full_pos + close_len < gpu_full_cap.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_budget_close_fits_bounds_1405_ir(cur_pos: u64, max_ctx: u64, emitted: u64, max_new: u64, close_len: u64, has_basin: bool, basin_full_pos: u64, basin_gpu_full_cap: u64) -> bool {
+    (((0u64) < (close_len)) && ((((cur_pos).saturating_add(close_len)) < (max_ctx)) && ((((emitted).saturating_add(close_len)) < (max_new)) && ((!(has_basin)) || (((basin_full_pos).saturating_add(close_len)) < (basin_gpu_full_cap))))))
+}
+
+/// SSOT #1405: Inkling-2-Mini emitted byte target with tools_active gate; when tools_active == false, ToolCall (3) redirects to VisibleText (2) so undeclared tool_calls are never extracted.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn inkling_channel_emit_target_with_tools_1405_ir(channel: u64, tok_id: u64, tools_active: bool) -> u64 {
+    (if ((tok_id) <= (199997u64)) { (if (((channel) == (3u64)) && (!(tools_active))) { 2u64 } else { channel }) } else { 0u64 })
+}
+
+/// SSOT #1405: open a new tool_calls_raw buffer on TOK_CONTENT_TOOL_JSON (200_005) iff tools_active == true.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn inkling_channel_accept_tool_open_1405_ir(tok_id: u64, tools_active: bool) -> bool {
+    (tools_active && ((tok_id) == (200005u64)))
+}
+
+/// SSOT #1405: Inkling-2-Mini answer_complete transition closing VisibleText on <|end_message|>, or on <|content_invoke_tool_json|> only when tools_active == true.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn inkling_channel_next_answer_complete_with_tools_1405_ir(channel: u64, answer_complete: bool, tok_id: u64, tools_active: bool) -> bool {
+    (if (((tok_id) == (200010u64)) || (tools_active && ((tok_id) == (200005u64)))) { (answer_complete || ((channel) == (2u64))) } else { answer_complete })
+}
+
 /// SSOT #1274: CertifiedHead batch size bounds (`1 <= m <= max_m`).
 #[inline]
 #[rustfmt::skip]
