@@ -291,8 +291,8 @@ pub const MODEL_TRAITS_CATALOG: &[ModelTraitsSpec] = &[
         has_native_mtp: true,
         has_dflash2: false,
         total_weight_bytes: 52076478464,
-        implemented_mask: 324351,
-        known_backlog_mask: 2048,
+        implemented_mask: 326399,
+        known_backlog_mask: 0,
         required_mask_union: 326399,
     },
 ];

@@ -424,6 +424,55 @@ def irNcPrefixExactResendEligible1390Fn : FnDecl :=
       , ("max_det_len", .u64) ]
     body := .retBool irNcPrefixExactResendEligible1390Expr }
 
+def ncCertHeadVocab1388 : Nat := 262144
+def ncCertHeadDim1388 : Nat := 3072
+def ncCertHeadVTiles16_1388 : Nat := 16384
+def ncCertHeadN64_1388 : Nat := 48
+def ncCertHeadNb16_1388 : Nat := 192
+def ncCertHeadMaxM1388 : Nat := 16
+def ncCertHeadMaxSuspects1388 : Nat := 16384
+def ncCertHeadTopKMax1388 : Nat := 64
+
+def irNcCertHeadEligible1388Expr : BoolExpr :=
+  .and (.var "is_bf16_or_fp8_head")
+    (.and (.not (.var "force_off"))
+      (.or (.var "force_on")
+        (.and (.not (.var "is_offloaded"))
+          (.le (.satAdd (.var "req_vram") (.var "reserve_vram")) (.var "free_vram")))))
+
+def irNcCertHeadEligible1388Fn : FnDecl :=
+  { name := "nc_cert_head_eligible_1388_ir"
+    doc := "SSOT #1388: enable NemoChonk 262K NVFP4 Cauchy-Schwarz Certified LM Head iff output_weight is BF16/MXFP8 (skipping redundant NVFP4-on-NVFP4), not disabled, and VRAM budget permits (or force_on)."
+    params :=
+      [ ("is_bf16_or_fp8_head", .bool)
+      , ("is_offloaded", .bool)
+      , ("force_on", .bool)
+      , ("force_off", .bool)
+      , ("free_vram", .u64)
+      , ("req_vram", .u64)
+      , ("reserve_vram", .u64) ]
+    body := .retBool irNcCertHeadEligible1388Expr }
+
+def irNcCertHeadMinPEligible1388Expr : BoolExpr :=
+  .and (.not (.var "has_penalties"))
+    (.and (.not (.var "has_logit_bias"))
+      (.and (.not (.var "wants_logprobs"))
+        (.and (.le (.lit 1) (.var "min_p_milli"))
+          (.and (.eq (.var "top_p_milli") (.lit 1000))
+            (.eq (.var "top_k") (.lit 0))))))
+
+def irNcCertHeadMinPEligible1388Fn : FnDecl :=
+  { name := "nc_cert_head_minp_eligible_1388_ir"
+    doc := "SSOT #1388: enable 0-ULP analytical min_p cutoff iff no penalties/logit_bias/logprobs, min_p >= 0.001 (min_p_milli >= 1), top_p == 1.0 (1000), and top_k == 0."
+    params :=
+      [ ("has_penalties", .bool)
+      , ("has_logit_bias", .bool)
+      , ("wants_logprobs", .bool)
+      , ("min_p_milli", .u64)
+      , ("top_p_milli", .u64)
+      , ("top_k", .u64) ]
+    body := .retBool irNcCertHeadMinPEligible1388Expr }
+
 def servingHardening1275_1276Fns : List FnDecl :=
   [ irThinkTextCloseAllowed1276Fn
   , irThinkFenceToggle1276Fn
@@ -444,7 +493,9 @@ def servingHardening1275_1276Fns : List FnDecl :=
   , irNcPrefixBatchEligible1385Fn
   , irNcToolCallArgsAccept1389Fn
   , irHttpReconcileFinishReason1389Fn
-  , irNcPrefixExactResendEligible1390Fn ]
+  , irNcPrefixExactResendEligible1390Fn
+  , irNcCertHeadEligible1388Fn
+  , irNcCertHeadMinPEligible1388Fn ]
 
 -- ============================================================================
 -- 3. Formal Safety & Equivalence Theorems (`0 sorry`, `0` custom axioms)
@@ -1000,5 +1051,34 @@ theorem ir_nc_prefix_exact_resend_rejects_over_det_cap_1390 (env : Env)
     evalBool env irNcPrefixExactResendEligible1390Expr = false := by
   have hNotLe : ¬env.u64Val "prompt_len" ≤ env.u64Val "max_det_len" := by omega
   simp [irNcPrefixExactResendEligible1390Expr, evalBool, evalU64, u64MaxNat, hNotLe]
+
+theorem nc_cert_head_dims_exact_1388 :
+    ncCertHeadVTiles16_1388 * 16 = ncCertHeadVocab1388 ∧
+    ncCertHeadN64_1388 * 64 = ncCertHeadDim1388 ∧
+    ncCertHeadNb16_1388 * 16 = ncCertHeadDim1388 ∧
+    ncCertHeadN64_1388 % 8 = 0 := by
+  decide
+
+theorem ir_nc_cert_head_eligible_requires_bf16_or_fp8_1388 (env : Env)
+    (hNot : env.boolVal "is_bf16_or_fp8_head" = false) :
+    evalBool env irNcCertHeadEligible1388Expr = false := by
+  simp [irNcCertHeadEligible1388Expr, evalBool, hNot]
+
+theorem ir_nc_cert_head_eligible_respects_force_off_1388 (env : Env)
+    (hOff : env.boolVal "force_off" = true) :
+    evalBool env irNcCertHeadEligible1388Expr = false := by
+  simp [irNcCertHeadEligible1388Expr, evalBool, hOff]
+
+theorem ir_nc_cert_head_minp_eligible_sound_1388 (env : Env)
+    (hOk : evalBool env irNcCertHeadMinPEligible1388Expr = true) :
+    env.boolVal "has_penalties" = false ∧
+    env.boolVal "has_logit_bias" = false ∧
+    env.boolVal "wants_logprobs" = false ∧
+    1 ≤ env.u64Val "min_p_milli" ∧
+    env.u64Val "top_p_milli" = 1000 ∧
+    env.u64Val "top_k" = 0 := by
+  simp [irNcCertHeadMinPEligible1388Expr, evalBool, evalU64, u64MaxNat] at hOk ⊢
+  rcases hOk with ⟨h1, h2, h3, h4, h5, h6⟩
+  exact ⟨h1, h2, h3, h4, h5, h6⟩
 
 end LeanSonic.Proofs.ServingHardening1275_1276
