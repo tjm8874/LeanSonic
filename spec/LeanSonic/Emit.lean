@@ -55,6 +55,7 @@ import LeanSonic.Proofs.ServingHardening1275_1276
 import LeanSonic.Proofs.NemoChonkClusterSsot1387
 import LeanSonic.Proofs.NemoChonkLongCertHead1398
 import LeanSonic.Proofs.MultiseqClusterSsot1403
+import LeanSonic.Proofs.TilePartitionResolve1414
 import LeanSonic.Proofs.CertHeadAndInk2MtpSsot1274
 import LeanSonic.Proofs.NemoChonkV381Ssot1285
 import LeanSonic.Proofs.MuseGlimmerV381PerfSsot
@@ -985,6 +986,12 @@ def emitRustSpec : String :=
     , "pub const NC_DSA_PASS1_SINGLE_16X4_THREADS_1416_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkVerifyIdxShare1292.ncDsaPass1Single16x4Threads1416 ++ ";"
     , "pub const NC_DSA_PASS1_SINGLE_16X4_MIN_SEQ_1416_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkVerifyIdxShare1292.ncDsaPass1Single16x4MinSeq1416 ++ ";"
     , "pub const NC_DSA_PASS1_SINGLE_16X4_SMEM_BYTES_1416_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkVerifyIdxShare1292.ncDsaPass1Single16x4SmemBytes1416 ++ ";"
+    , "pub const TILE_PARTITION_MIN_SEEDS_1414_SSOT: usize = " ++ toString LeanSonic.Proofs.TilePartitionResolve1414.tilePartitionMinSeeds1414 ++ ";"
+    , "pub const TILE_PARTITION_MAX_DIMS_1414_SSOT: usize = " ++ toString LeanSonic.Proofs.TilePartitionResolve1414.tilePartitionMaxDims1414 ++ ";"
+    , "pub const RESOLVE_REDUCE_MAX_STEPS_1414_SSOT: usize = " ++ toString LeanSonic.Proofs.TilePartitionResolve1414.resolveReduceMaxSteps1414 ++ ";"
+    , "pub const RESOLVE_MIN_RACE_WARPS_1414_SSOT: usize = " ++ toString LeanSonic.Proofs.TilePartitionResolve1414.resolveMinRaceWarps1414 ++ ";"
+    , "pub const RESOLVE_MAX_ULP_TIGHT_1414_SSOT: u64 = " ++ toString LeanSonic.Proofs.TilePartitionResolve1414.resolveMaxUlpTight1414 ++ ";"
+    , "pub const RESOLVE_DEFAULT_SCHEDULE_SEEDS_1414_SSOT: usize = " ++ toString LeanSonic.Proofs.TilePartitionResolve1414.resolveDefaultScheduleSeeds1414 ++ ";"
     , "pub const NC_16GB_TIER_MAX_VRAM_BYTES_1303_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkElasticVram1303.nc16GbTierMaxVramBytes1303 ++ ";"
     , "pub const NC_OFFLOAD_HEADROOM_16GB_BYTES_1303_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkElasticVram1303.ncOffloadHeadroom16GbBytes1303 ++ ";"
     , "pub const NC_ELASTIC_LOW_WM_BYTES_1303_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkElasticVram1303.ncElasticLowWmBytes1303 ++ ";"
@@ -2394,6 +2401,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.specRound2GuardLowRustIrFns ++
         LeanSonic.Proofs.Qwen4MultiseqSsot1115.qwen4MultiseqSsot1115Fns ++
         LeanSonic.Proofs.MultiseqClusterSsot1403.multiseqClusterSsot1403Fns ++
+        LeanSonic.Proofs.TilePartitionResolve1414.tilePartitionResolve1414Fns ++
         LeanSonic.Proofs.Qwen4MtpSsot1116.qwen4MtpSsot1116Fns ++
         LeanSonic.Proofs.SpecDecodeClusterSsot1366.specDecodeClusterSsot1366Fns ++
         LeanSonic.Proofs.SpecDecodeClusterTree1366.specDecodeClusterTree1366Fns ++
