@@ -391,6 +391,39 @@ def irHttpReconcileFinishReason1389Fn : FnDecl :=
       , ("hit_max_tokens", .bool) ]
     body := .retU64 irHttpReconcileFinishReason1389Expr }
 
+def ncPrefixExactResendMaxNonMacro1390 : Nat := 127
+def ncPrefixVocabSize1390 : Nat := 262144
+
+def irNcPrefixExactResendEligible1390Expr : BoolExpr :=
+  .and (.var "allow_exact_resend")
+    (.and (.var "slot_valid_cold_completed")
+      (.and (.var "exact_ids_and_gen_match")
+        (.and (.var "unconstrained_greedy_both")
+          (.and (.var "mtp_state_aligned")
+            (.and (.lt (.lit 0) (.var "prompt_len"))
+              (.and (.eq (.var "slot_pos") (.var "prompt_len"))
+                (.and (.le (.var "prompt_len") (.var "lcp_live"))
+                  (.and (.le (.var "prompt_len") (.var "cur_pos"))
+                    (.and (.lt (.var "first_tok") (.lit ncPrefixVocabSize1390))
+                      (.le (.var "prompt_len") (.var "max_det_len")))))))))))
+
+def irNcPrefixExactResendEligible1390Fn : FnDecl :=
+  { name := "nc_prefix_exact_resend_eligible_1390_ir"
+    doc := "SSOT #1390: allow exact-length resend (delta=0) skipping cold prefill and re-save iff cold-originated valid pinned slot, prior clean completion, live DSA/MTP KV alignment, unconstrained greedy, in-vocab first_tok, and prompt_len <= max_det_len all hold."
+    params :=
+      [ ("allow_exact_resend", .bool)
+      , ("slot_valid_cold_completed", .bool)
+      , ("exact_ids_and_gen_match", .bool)
+      , ("unconstrained_greedy_both", .bool)
+      , ("mtp_state_aligned", .bool)
+      , ("prompt_len", .u64)
+      , ("slot_pos", .u64)
+      , ("lcp_live", .u64)
+      , ("cur_pos", .u64)
+      , ("first_tok", .u64)
+      , ("max_det_len", .u64) ]
+    body := .retBool irNcPrefixExactResendEligible1390Expr }
+
 def servingHardening1275_1276Fns : List FnDecl :=
   [ irThinkTextCloseAllowed1276Fn
   , irThinkFenceToggle1276Fn
@@ -410,7 +443,8 @@ def servingHardening1275_1276Fns : List FnDecl :=
   , irNcPrefixRegionLen1385Fn
   , irNcPrefixBatchEligible1385Fn
   , irNcToolCallArgsAccept1389Fn
-  , irHttpReconcileFinishReason1389Fn ]
+  , irHttpReconcileFinishReason1389Fn
+  , irNcPrefixExactResendEligible1390Fn ]
 
 -- ============================================================================
 -- 3. Formal Safety & Equivalence Theorems (`0 sorry`, `0` custom axioms)
@@ -928,5 +962,43 @@ theorem ir_http_reconcile_finish_reason_preserves_non_tool_1389 (env : Env)
     (hNotTool : env.u64Val "raw_finish_code" ≠ 2) :
     evalU64 env irHttpReconcileFinishReason1389Expr = env.u64Val "raw_finish_code" := by
   simp [irHttpReconcileFinishReason1389Expr, evalU64, evalBool, u64MaxNat, hNotTool]
+
+theorem ir_nc_prefix_exact_resend_sound_1390 (env : Env)
+    (hOk : evalBool env irNcPrefixExactResendEligible1390Expr = true) :
+    env.boolVal "allow_exact_resend" = true ∧
+    env.boolVal "slot_valid_cold_completed" = true ∧
+    env.boolVal "exact_ids_and_gen_match" = true ∧
+    env.boolVal "unconstrained_greedy_both" = true ∧
+    env.boolVal "mtp_state_aligned" = true ∧
+    0 < env.u64Val "prompt_len" ∧
+    env.u64Val "slot_pos" = env.u64Val "prompt_len" ∧
+    env.u64Val "prompt_len" ≤ env.u64Val "lcp_live" ∧
+    env.u64Val "prompt_len" ≤ env.u64Val "cur_pos" ∧
+    env.u64Val "first_tok" < ncPrefixVocabSize1390 ∧
+    env.u64Val "prompt_len" ≤ env.u64Val "max_det_len" := by
+  simp [irNcPrefixExactResendEligible1390Expr, evalBool, evalU64, u64MaxNat,
+    ncPrefixVocabSize1390] at hOk ⊢
+  rcases hOk with ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11⟩
+  exact ⟨h1, h2, h3, h4, h5, h6, of_decide_eq_true h7, of_decide_eq_true h8,
+    of_decide_eq_true h9, h10, of_decide_eq_true h11⟩
+
+theorem ir_nc_prefix_exact_resend_rejects_empty_1390 (env : Env)
+    (hEmpty : env.u64Val "prompt_len" = 0) :
+    evalBool env irNcPrefixExactResendEligible1390Expr = false := by
+  simp [irNcPrefixExactResendEligible1390Expr, evalBool, evalU64, u64MaxNat, hEmpty]
+
+theorem ir_nc_prefix_exact_resend_rejects_oob_tok_1390 (env : Env)
+    (hOob : ncPrefixVocabSize1390 ≤ env.u64Val "first_tok") :
+    evalBool env irNcPrefixExactResendEligible1390Expr = false := by
+  have hNotLt : ¬env.u64Val "first_tok" < 262144 := by
+    unfold ncPrefixVocabSize1390 at hOob; omega
+  simp [irNcPrefixExactResendEligible1390Expr, evalBool, evalU64, u64MaxNat,
+    ncPrefixVocabSize1390, hNotLt]
+
+theorem ir_nc_prefix_exact_resend_rejects_over_det_cap_1390 (env : Env)
+    (hOver : env.u64Val "max_det_len" < env.u64Val "prompt_len") :
+    evalBool env irNcPrefixExactResendEligible1390Expr = false := by
+  have hNotLe : ¬env.u64Val "prompt_len" ≤ env.u64Val "max_det_len" := by omega
+  simp [irNcPrefixExactResendEligible1390Expr, evalBool, evalU64, u64MaxNat, hNotLe]
 
 end LeanSonic.Proofs.ServingHardening1275_1276

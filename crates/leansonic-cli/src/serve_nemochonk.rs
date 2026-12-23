@@ -9,12 +9,13 @@ use std::time::Instant;
 use leansonic_core::generated_low_ir::{
     nc_channel_next_state_1367_ir, nc_finish_reason_tool_calls_1367_ir,
     nc_grammar_argmax_block_idx_1368_ir, nc_grammar_fast_argmax_ok_1368_ir,
-    nc_prefix_reuse_mode_1353_ir, nc_serve_max_new_clamped_1353_ir,
-    serving_tools_inject_active_1352_ir,
+    nc_prefix_exact_resend_eligible_1390_ir, nc_prefix_reuse_mode_1353_ir,
+    nc_serve_max_new_clamped_1353_ir, serving_tools_inject_active_1352_ir,
 };
 use leansonic_core::generated_spec::{
     NC_ARGMAX_BLOCKS_1368_SSOT, NC_CH_REASONING_1367_SSOT, NC_CH_TOOL_ARGS_1367_SSOT,
-    NC_CH_TOOL_NAME_1367_SSOT, NC_CH_VISIBLE_1367_SSOT, NC_VOCAB_SSOT,
+    NC_CH_TOOL_NAME_1367_SSOT, NC_CH_VISIBLE_1367_SSOT,
+    NC_PREFIX_EXACT_RESEND_MAX_NON_MACRO_1390_SSOT, NC_VOCAB_SSOT,
 };
 use leansonic_core::grammar::{AllowBitset, CompiledGrammar, SharedGrammarVocab};
 use leansonic_core::nemochonk_gpu::mtp::NcRollbackMode;
@@ -33,6 +34,22 @@ fn nc_prefix_reuse_enabled() -> bool {
     std::env::var("LEANSONIC_NC_PREFIX_REUSE")
         .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
         .unwrap_or(true)
+}
+
+fn nc_prefix_exact_resend_enabled() -> bool {
+    std::env::var("LEANSONIC_NC_PREFIX_EXACT_RESEND")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false") && !v.eq_ignore_ascii_case("off"))
+        .unwrap_or(true)
+}
+
+#[inline]
+fn req_is_unconstrained_greedy_1390(req: &GenerationRequest) -> bool {
+    req.response_format.is_none()
+        && req.reasoning_budget_tokens.is_none()
+        && req.tools.is_empty()
+        && req.tool_choice.is_none()
+        && req.temperature <= 0.0
+        && req.script_filter.is_none()
 }
 
 fn nc_grammar_argmax_fast_enabled() -> bool {
@@ -184,6 +201,8 @@ struct NcPrefixCache {
     prompt_snap: Option<NemoChonkPrefixSnapshot>,
     /// Issue `#1385`: Single reusable pinned-host slot (`31,672,320 B`, `+0 B` VRAM) for Arms B & C.
     pinned_slot: NemoChonkPinnedPrefixSlot,
+    /// Issue `#1390`: Monotonic KV generation bumped on every cold prefill / reset / restore error.
+    engine_gen: u64,
 }
 
 impl NcPrefixCache {
@@ -192,11 +211,58 @@ impl NcPrefixCache {
             live_tokens: Vec::new(),
             prompt_snap: None,
             pinned_slot: NemoChonkPinnedPrefixSlot::new(),
+            engine_gen: 0,
         }
     }
 
     fn invalidate_live(&mut self) {
         self.live_tokens.clear();
+    }
+
+    /// Issue `#1390`: Check Lean 4 `nc_prefix_exact_resend_eligible_1390_ir` for exact-length
+    /// (`delta == 0`) resend reuse from a cold-originated valid `#1385/#1386` pinned slot.
+    /// Strictly gated to full-resident (`!is_offloaded`) non-macro (`prompt_len <= 127`) prompts
+    /// where independent cold AA/BB/AB is empirically verified `0-ULP` bit-exact.
+    #[allow(clippy::too_many_arguments)]
+    fn exact_resend_first_tok(
+        &self,
+        prompt_ids: &[u32],
+        lcp_live: usize,
+        cur_pos: usize,
+        allow_reuse: bool,
+        allow_exact_resend: bool,
+        is_resident: bool,
+        copy_mode: NcPrefixCopyMode,
+        use_mtp_for_req: bool,
+        req_unconstrained_greedy: bool,
+        max_det_len: usize,
+    ) -> Option<u32> {
+        let slot = &self.pinned_slot;
+        let saved_first = slot.first_tok?;
+        let prompt_len = prompt_ids.len();
+        let mtp_aligned = slot.mtp_enabled == use_mtp_for_req
+            && (!use_mtp_for_req || slot.mtp_kv_pos.saturating_add(1) == prompt_len);
+        let eligible = nc_prefix_exact_resend_eligible_1390_ir(
+            allow_reuse
+                && allow_exact_resend
+                && is_resident
+                && copy_mode != NcPrefixCopyMode::LegacySync,
+            slot.valid && slot.from_cold && slot.prev_completed_ok,
+            slot.tokens == prompt_ids && slot.engine_gen == self.engine_gen,
+            slot.unconstrained_greedy && req_unconstrained_greedy,
+            mtp_aligned,
+            prompt_len as u64,
+            slot.pos as u64,
+            lcp_live as u64,
+            cur_pos as u64,
+            saved_first as u64,
+            max_det_len as u64,
+        );
+        if eligible {
+            Some(saved_first)
+        } else {
+            None
+        }
     }
 
     fn snap_pos_for(&self, prompt_ids: &[u32]) -> usize {
@@ -534,63 +600,109 @@ impl ServingBackend for NemoChonkServingBackend {
         let (gpu, cache) = &mut *guard;
         gpu.bind_cuda_ctx()?;
 
-        // Issue #1353 / #1385: Lean 4 LowRustIR prefix-reuse planning (mode 0=cold, 1=exact, 2=host GDP snapshot)
+        // Issue #1353 / #1385 / #1390: Check exact-length resend (delta=0) BEFORE Mode 0/1/2.
         let allow_reuse = nc_prefix_reuse_enabled();
+        let allow_exact_resend = nc_prefix_exact_resend_enabled();
         let copy_mode = NcPrefixCopyMode::from_env();
+        let req_unconstrained_greedy = req_is_unconstrained_greedy_1390(req);
         let lcp_live = common_prefix_len(&cache.live_tokens, &prompt_ids);
-        let snap_pos = cache.snap_pos_for(&prompt_ids);
-        let mode = nc_prefix_reuse_mode_1353_ir(
-            lcp_live as u64,
-            gpu.current_pos() as u64,
-            snap_pos as u64,
-            prompt_len as u64,
+        let exact_resend_cand = cache.exact_resend_first_tok(
+            &prompt_ids,
+            lcp_live,
+            gpu.current_pos(),
             allow_reuse,
+            allow_exact_resend,
+            !gpu.is_offloaded(),
+            copy_mode,
+            use_mtp_for_req,
+            req_unconstrained_greedy,
+            NC_PREFIX_EXACT_RESEND_MAX_NON_MACRO_1390_SSOT,
         );
 
-        let (reuse_len, first_tok) = match mode {
-            1 => {
-                // Mode 1: Exact in-place continuation (live KV + GDP already at `lcp_live`)
-                let delta = &prompt_ids[lcp_live..];
-                let tok = gpu.prefill_delta_tokens(delta, use_mtp_for_req)?;
-                (lcp_live, tok)
-            }
-            2 => {
-                // Mode 2: Restore 30.205 MiB host GDP snapshot (Arm A/B/C) + retain 8-layer DSA KV in VRAM!
-                // On restore error, invalidate partial state and safely fall back to cold prefill.
+        let (reuse_len, first_tok, exact_resend_hit, from_cold) =
+            if let Some(saved_first) = exact_resend_cand {
+                // Fail-closed: clear prev_completed_ok while executing; re-publish ONLY on clean finish.
+                cache.pinned_slot.mark_prev_completed_ok(false);
                 match cache.restore_into(gpu, copy_mode) {
-                    Ok(rlen) => {
-                        let delta = &prompt_ids[rlen..];
-                        let tok = gpu.prefill_delta_tokens(delta, use_mtp_for_req)?;
-                        (rlen, tok)
-                    }
-                    Err(_) => {
+                    Ok(rlen) if rlen == prompt_len => (rlen, saved_first, true, false),
+                    _ => {
+                        // Restore failure -> discard partial state, bump generation, fall back to cold prefill.
                         cache.invalidate_live();
                         cache.pinned_slot.invalidate();
                         cache.prompt_snap = None;
+                        cache.engine_gen = cache.engine_gen.wrapping_add(1);
                         let tok = if use_mtp_for_req {
                             gpu.prefill_tokens_with_mtp(&prompt_ids)?
                         } else {
                             gpu.prefill_tokens(&prompt_ids)?
                         };
-                        (0, tok)
+                        (0, tok, false, true)
                     }
                 }
-            }
-            _ => {
-                // Mode 0: Cold prefill from position 0
-                cache.invalidate_live();
-                let tok = if use_mtp_for_req {
-                    gpu.prefill_tokens_with_mtp(&prompt_ids)?
-                } else {
-                    gpu.prefill_tokens(&prompt_ids)?
-                };
-                (0, tok)
-            }
-        };
+            } else {
+                let snap_pos = cache.snap_pos_for(&prompt_ids);
+                let mode = nc_prefix_reuse_mode_1353_ir(
+                    lcp_live as u64,
+                    gpu.current_pos() as u64,
+                    snap_pos as u64,
+                    prompt_len as u64,
+                    allow_reuse,
+                );
+                match mode {
+                    1 => {
+                        // Mode 1: Exact in-place continuation (live KV + GDP already at `lcp_live`)
+                        let delta = &prompt_ids[lcp_live..];
+                        let tok = gpu.prefill_delta_tokens(delta, use_mtp_for_req)?;
+                        (lcp_live, tok, false, false)
+                    }
+                    2 => {
+                        // Mode 2: Restore 30.205 MiB host GDP snapshot (Arm A/B/C) + retain 8-layer DSA KV in VRAM!
+                        // On restore error, invalidate partial state and safely fall back to cold prefill.
+                        match cache.restore_into(gpu, copy_mode) {
+                            Ok(rlen) => {
+                                let delta = &prompt_ids[rlen..];
+                                let tok = gpu.prefill_delta_tokens(delta, use_mtp_for_req)?;
+                                (rlen, tok, false, false)
+                            }
+                            Err(_) => {
+                                cache.invalidate_live();
+                                cache.pinned_slot.invalidate();
+                                cache.prompt_snap = None;
+                                cache.engine_gen = cache.engine_gen.wrapping_add(1);
+                                let tok = if use_mtp_for_req {
+                                    gpu.prefill_tokens_with_mtp(&prompt_ids)?
+                                } else {
+                                    gpu.prefill_tokens(&prompt_ids)?
+                                };
+                                (0, tok, false, true)
+                            }
+                        }
+                    }
+                    _ => {
+                        // Mode 0: Cold prefill from position 0
+                        cache.invalidate_live();
+                        cache.engine_gen = cache.engine_gen.wrapping_add(1);
+                        let tok = if use_mtp_for_req {
+                            gpu.prefill_tokens_with_mtp(&prompt_ids)?
+                        } else {
+                            gpu.prefill_tokens(&prompt_ids)?
+                        };
+                        (0, tok, false, true)
+                    }
+                }
+            };
 
-        // Snapshot prompt-end GDP state (`31,672,320 B`, `+0 B` VRAM) for subsequent turns
-        if allow_reuse {
+        // Snapshot prompt-end GDP state (`31,672,320 B`, `+0 B` VRAM) for subsequent turns;
+        // skipped completely (`0` D2H) on `#1390` exact-resend hits because the slot is already identical!
+        if allow_reuse && !exact_resend_hit {
             cache.save_from(gpu, &prompt_ids, copy_mode);
+            cache.pinned_slot.publish_exact_resend_meta(
+                first_tok,
+                from_cold,
+                use_mtp_for_req,
+                req_unconstrained_greedy,
+                cache.engine_gen,
+            );
         }
 
         let tool_choice_none = matches!(req.tool_choice, Some(ToolChoice::None));
@@ -719,8 +831,10 @@ impl ServingBackend for NemoChonkServingBackend {
             let fed = gpu.current_pos().saturating_sub(prompt_len);
             let take = fed.min(all_generated.len());
             cache.live_tokens.extend_from_slice(&all_generated[..take]);
+            cache.pinned_slot.mark_prev_completed_ok(true);
         } else {
             cache.invalidate_live();
+            cache.pinned_slot.mark_prev_completed_ok(false);
         }
 
         let finish_reason =
@@ -2719,5 +2833,505 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Issue `#1390`: CPU Gate 3/5 Red->Green verification of Lean 4 SSOT exact-resend guard
+    /// (`nc_prefix_exact_resend_eligible_1390_ir`) across all positive & fail-closed negative controls,
+    /// confirming existing Mode 0/1/2 semantics (`nc_prefix_reuse_mode_1353_ir`) remain unchanged.
+    #[test]
+    fn red_green_1390_exact_resend_guard_and_controls() {
+        use super::{
+            nc_prefix_exact_resend_eligible_1390_ir, NcPrefixCache,
+            NC_PREFIX_EXACT_RESEND_MAX_NON_MACRO_1390_SSOT,
+        };
+        use leansonic_core::generated_spec::NC_PREFIX_VOCAB_SIZE_1390_SSOT;
+        use leansonic_core::nemochonk_gpu::NcPrefixCopyMode;
+
+        assert_eq!(NC_PREFIX_EXACT_RESEND_MAX_NON_MACRO_1390_SSOT, 127);
+        assert_eq!(NC_PREFIX_VOCAB_SIZE_1390_SSOT, 262_144);
+
+        // 1. Existing Mode 0/1/2 guard STILL returns Mode 0 on exact-length match (`P == snap_pos == prompt_len`)
+        for &p in &[1u64, 28, 64, 127, 128, 1024, 4096] {
+            for &k in &[0u64, 16, 256] {
+                assert_eq!(
+                    nc_prefix_reuse_mode_1353_ir(p, p + k, p, p, true),
+                    0,
+                    "existing #1353 guard must remain Mode 0 on exact length"
+                );
+            }
+        }
+
+        // 2. New #1390 guard admits valid cold-originated completed pinned slot for P=1..=127
+        for p in 1..=127u64 {
+            assert!(
+                nc_prefix_exact_resend_eligible_1390_ir(
+                    true,
+                    true,
+                    true,
+                    true,
+                    true,
+                    p,
+                    p,
+                    p,
+                    p + 16,
+                    1443,
+                    127
+                ),
+                "expected exact resend admission for P={p}"
+            );
+        }
+
+        // 3. Exhaustive fail-closed negative controls
+        assert!(!nc_prefix_exact_resend_eligible_1390_ir(
+            false, true, true, true, true, 127, 127, 127, 143, 1443, 127
+        )); // disabled / legacy
+        assert!(!nc_prefix_exact_resend_eligible_1390_ir(
+            true, false, true, true, true, 127, 127, 127, 143, 1443, 127
+        )); // non-cold / not completed / invalid
+        assert!(!nc_prefix_exact_resend_eligible_1390_ir(
+            true, true, false, true, true, 127, 127, 127, 143, 1443, 127
+        )); // diff token or gen mismatch
+        assert!(!nc_prefix_exact_resend_eligible_1390_ir(
+            true, true, true, false, true, 127, 127, 127, 143, 1443, 127
+        )); // constrained / non-greedy
+        assert!(!nc_prefix_exact_resend_eligible_1390_ir(
+            true, true, true, true, false, 127, 127, 127, 143, 1443, 127
+        )); // MTP state mismatch
+        assert!(!nc_prefix_exact_resend_eligible_1390_ir(
+            true, true, true, true, true, 0, 0, 0, 0, 1443, 127
+        )); // empty prompt
+        assert!(!nc_prefix_exact_resend_eligible_1390_ir(
+            true, true, true, true, true, 127, 126, 127, 143, 1443, 127
+        )); // slot_pos != prompt_len
+        assert!(!nc_prefix_exact_resend_eligible_1390_ir(
+            true, true, true, true, true, 127, 127, 126, 143, 1443, 127
+        )); // lcp_live < prompt_len
+        assert!(!nc_prefix_exact_resend_eligible_1390_ir(
+            true, true, true, true, true, 127, 127, 127, 126, 1443, 127
+        )); // cur_pos < prompt_len
+        assert!(!nc_prefix_exact_resend_eligible_1390_ir(
+            true,
+            true,
+            true,
+            true,
+            true,
+            127,
+            127,
+            127,
+            143,
+            NC_PREFIX_VOCAB_SIZE_1390_SSOT as u64,
+            127
+        )); // OOB first_tok
+        assert!(!nc_prefix_exact_resend_eligible_1390_ir(
+            true, true, true, true, true, 128, 128, 128, 144, 1443, 127
+        )); // over non-macro determinism cap
+
+        // 4. NcPrefixCache exact_resend_first_tok lifecycle: publish -> incomplete -> mark_ok -> hit -> invalidate
+        let mut cache = NcPrefixCache::new();
+        cache.engine_gen = 7;
+        let prompt = vec![10u32; 127];
+        cache.pinned_slot.valid = true;
+        cache.pinned_slot.tokens = prompt.clone();
+        cache.pinned_slot.pos = 127;
+        cache.pinned_slot.mtp_kv_pos = 126;
+        cache
+            .pinned_slot
+            .publish_exact_resend_meta(1443, true, true, true, 7);
+        // Before prev_completed_ok = true -> MUST reject!
+        assert_eq!(
+            cache.exact_resend_first_tok(
+                &prompt,
+                127,
+                143,
+                true,
+                true,
+                true,
+                NcPrefixCopyMode::PinnedBatch,
+                true,
+                true,
+                127
+            ),
+            None
+        );
+        cache.pinned_slot.mark_prev_completed_ok(true);
+        assert_eq!(
+            cache.exact_resend_first_tok(
+                &prompt,
+                127,
+                143,
+                true,
+                true,
+                true,
+                NcPrefixCopyMode::PinnedBatch,
+                true,
+                true,
+                127
+            ),
+            Some(1443)
+        );
+        // Offloaded (Clock-LFU) GPU -> fail-closed rejected!
+        assert_eq!(
+            cache.exact_resend_first_tok(
+                &prompt,
+                127,
+                143,
+                true,
+                true,
+                false,
+                NcPrefixCopyMode::PinnedBatch,
+                true,
+                true,
+                127
+            ),
+            None
+        );
+        // Legacy mode -> rejected
+        assert_eq!(
+            cache.exact_resend_first_tok(
+                &prompt,
+                127,
+                143,
+                true,
+                true,
+                true,
+                NcPrefixCopyMode::LegacySync,
+                true,
+                true,
+                127
+            ),
+            None
+        );
+        // Different MTP setting -> rejected
+        assert_eq!(
+            cache.exact_resend_first_tok(
+                &prompt,
+                127,
+                143,
+                true,
+                true,
+                true,
+                NcPrefixCopyMode::PinnedBatch,
+                false,
+                true,
+                127
+            ),
+            None
+        );
+        // Generation bump -> rejected
+        cache.engine_gen = 8;
+        assert_eq!(
+            cache.exact_resend_first_tok(
+                &prompt,
+                127,
+                143,
+                true,
+                true,
+                true,
+                NcPrefixCopyMode::PinnedBatch,
+                true,
+                true,
+                127
+            ),
+            None
+        );
+    }
+
+    /// Issue `#1390`: Dual-GPU (`RTX PRO 5000 72 GB` resident & `RTX PRO 4500 32 GB` Clock-LFU offload)
+    /// independent cold AA/BB/AB determinism audit + `N=6` interleaved ABBA benchmark + 1,000-resend
+    /// VRAM stability verification across `P ∈ {28, 64, 127, 128, 1024, 4096}` (`MTP on/off`).
+    #[test]
+    #[ignore = "Requires physical Blackwell GPU and NemoChonk weights (#1390)"]
+    fn bench_1390_exact_resend_abba() {
+        use leansonic_core::nemochonk_gpu::mtp::NcRollbackMode;
+        use leansonic_core::nemochonk_gpu::tekken::{TekkenTokenizer, TEKKEN_STOP_TOKENS};
+        use leansonic_core::nemochonk_gpu::{
+            NcPrefixCopyMode, NemoChonkGpuEngine, NemoChonkPinnedPrefixSlot,
+        };
+        use std::path::Path;
+        use std::sync::atomic::AtomicBool;
+        use std::time::Instant;
+
+        let dir = std::env::var("NEMOCHONK_MODEL_DIR")
+            .unwrap_or_else(|_| "/models/canonical/nemochonk-nano-95b-a7b-preview".to_string());
+        let max_ctx: usize = std::env::var("LEANSONIC_CTX")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(8192);
+        let n_pairs: usize = std::env::var("NC_1390_PAIRS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+
+        let tok = TekkenTokenizer::load_from_dir(Path::new(&dir)).expect("load tekken");
+        let mut gpu =
+            NemoChonkGpuEngine::load_from_dir(Path::new(&dir), max_ctx).expect("load nemochonk");
+        eprintln!(
+            "[#1390] GPU={} offloaded={} max_ctx={} pairs={}",
+            gpu.device_name(),
+            gpu.is_offloaded(),
+            max_ctx,
+            n_pairs
+        );
+
+        let make_prompt = |p_len: usize| -> Vec<u32> {
+            let mut sys_text = String::new();
+            let mut idx = 0usize;
+            while tok.encode_ordinary(&sys_text).len() < p_len + 32 {
+                sys_text.push_str(&format!(
+                    "Record {idx}: Blackwell sm_120a exact resend verification checks 66 GDP regions and 0-ULP logits {idx}. "
+                ));
+                idx += 1;
+            }
+            let mut p = tok.encode_chat_turns(&[("user", &sys_text)], "off");
+            p.truncate(p_len);
+            p
+        };
+
+        // Helper: run cold prefill + capture 66-region snap + full-vocab logits + generate `gen_len` tokens
+        let run_cold = |gpu: &mut NemoChonkGpuEngine,
+                        prompt: &[u32],
+                        gen_len: usize,
+                        use_mtp: bool,
+                        slot_opt: Option<&mut NemoChonkPinnedPrefixSlot>|
+         -> (u32, Vec<u32>, Vec<u32>, f64, f64, f64) {
+            let t0 = Instant::now();
+            let first = if use_mtp {
+                gpu.prefill_tokens_with_mtp(prompt).expect("cold prefill")
+            } else {
+                gpu.prefill_tokens(prompt).expect("cold prefill")
+            };
+            let prefill_ms = t0.elapsed().as_secs_f64() * 1e3;
+            let logits_bits: Vec<u32> = gpu
+                .read_logits()
+                .expect("read logits")
+                .into_iter()
+                .map(f32::to_bits)
+                .collect();
+            let t_s = Instant::now();
+            if let Some(slot) = slot_opt {
+                let _ = gpu
+                    .snapshot_prefix_into_slot(slot, prompt, NcPrefixCopyMode::PinnedBatch, false)
+                    .expect("save pinned");
+                slot.publish_exact_resend_meta(first, true, use_mtp, true, 1);
+                slot.mark_prev_completed_ok(true);
+            }
+            let save_ms = t_s.elapsed().as_secs_f64() * 1e3;
+            let ttft_ms = prefill_ms + save_ms;
+
+            let mut out_ids = Vec::with_capacity(gen_len);
+            let mut itls = Vec::with_capacity(gen_len);
+            let t_gen = Instant::now();
+            if use_mtp {
+                let cancel = AtomicBool::new(false);
+                let mut t_prev = t_gen;
+                let _ = gpu
+                    .decode_mtp_streaming(
+                        first,
+                        gen_len,
+                        &TEKKEN_STOP_TOKENS,
+                        NcRollbackMode::DualSlotReplay,
+                        &cancel,
+                        |id| {
+                            out_ids.push(id);
+                            let now = Instant::now();
+                            itls.push((now - t_prev).as_secs_f64() * 1e3);
+                            t_prev = now;
+                        },
+                    )
+                    .expect("mtp decode");
+            } else {
+                let cancel = AtomicBool::new(false);
+                let mut t_prev = t_gen;
+                let _ = gpu
+                    .decode_streaming(first, gen_len, &TEKKEN_STOP_TOKENS, &cancel, |id| {
+                        out_ids.push(id);
+                        let now = Instant::now();
+                        itls.push((now - t_prev).as_secs_f64() * 1e3);
+                        t_prev = now;
+                    })
+                    .expect("solo decode");
+            }
+            let gen_s = t_gen.elapsed().as_secs_f64().max(1e-9);
+            let tok_s = out_ids.len() as f64 / gen_s;
+            itls.sort_by(|x, y| x.total_cmp(y));
+            let p95 = if itls.is_empty() {
+                0.0
+            } else {
+                itls[((itls.len() as f64 * 0.95).ceil() as usize)
+                    .saturating_sub(1)
+                    .min(itls.len() - 1)]
+            };
+            (first, logits_bits, out_ids, ttft_ms, tok_s, p95)
+        };
+
+        let run_exact_resend = |gpu: &mut NemoChonkGpuEngine,
+                                slot: &NemoChonkPinnedPrefixSlot,
+                                gen_len: usize,
+                                use_mtp: bool|
+         -> (u32, Vec<u32>, f64, f64, f64) {
+            let t0 = Instant::now();
+            let _ = gpu
+                .restore_prefix_from_slot(slot, NcPrefixCopyMode::PinnedBatch, false)
+                .expect("restore pinned");
+            let ttft_ms = t0.elapsed().as_secs_f64() * 1e3;
+            let first = slot.first_tok.expect("saved first_tok");
+
+            let mut out_ids = Vec::with_capacity(gen_len);
+            let mut itls = Vec::with_capacity(gen_len);
+            let t_gen = Instant::now();
+            if use_mtp {
+                let cancel = AtomicBool::new(false);
+                let mut t_prev = t_gen;
+                let _ = gpu
+                    .decode_mtp_streaming(
+                        first,
+                        gen_len,
+                        &TEKKEN_STOP_TOKENS,
+                        NcRollbackMode::DualSlotReplay,
+                        &cancel,
+                        |id| {
+                            out_ids.push(id);
+                            let now = Instant::now();
+                            itls.push((now - t_prev).as_secs_f64() * 1e3);
+                            t_prev = now;
+                        },
+                    )
+                    .expect("mtp decode");
+            } else {
+                let cancel = AtomicBool::new(false);
+                let mut t_prev = t_gen;
+                let _ = gpu
+                    .decode_streaming(first, gen_len, &TEKKEN_STOP_TOKENS, &cancel, |id| {
+                        out_ids.push(id);
+                        let now = Instant::now();
+                        itls.push((now - t_prev).as_secs_f64() * 1e3);
+                        t_prev = now;
+                    })
+                    .expect("solo decode");
+            }
+            let gen_s = t_gen.elapsed().as_secs_f64().max(1e-9);
+            let tok_s = out_ids.len() as f64 / gen_s;
+            itls.sort_by(|x, y| x.total_cmp(y));
+            let p95 = if itls.is_empty() {
+                0.0
+            } else {
+                itls[((itls.len() as f64 * 0.95).ceil() as usize)
+                    .saturating_sub(1)
+                    .min(itls.len() - 1)]
+            };
+            (first, out_ids, ttft_ms, tok_s, p95)
+        };
+
+        let mut slot = NemoChonkPinnedPrefixSlot::new();
+        let med = |mut v: Vec<f64>| -> f64 {
+            v.sort_by(|x, y| x.total_cmp(y));
+            0.5 * (v[(v.len() - 1) / 2] + v[v.len() / 2])
+        };
+
+        // 1. Determinism audit across P ∈ {28, 64, 127 (main non-macro), 128, 1024, 4096} for MTP on & off
+        for &(p_len, use_mtp, run_abba) in &[
+            (28usize, true, false),
+            (64, true, false),
+            (127, true, true),
+            (127, false, true),
+            (128, true, true),
+            (1024, true, false),
+            (4096, true, true),
+        ] {
+            let prompt = make_prompt(p_len);
+            // Warmup once so Clock-LFU steady state is established on offloaded GPUs
+            let _ = run_cold(&mut gpu, &prompt, 16, use_mtp, Some(&mut slot));
+            // Independent cold A1 vs independent cold A2 -> save slot -> resend B1 & B2
+            let (f_a1, lg_a1, ids_a1, ..) = run_cold(&mut gpu, &prompt, 64, use_mtp, None);
+            let (f_a2, lg_a2, ids_a2, ..) =
+                run_cold(&mut gpu, &prompt, 64, use_mtp, Some(&mut slot));
+            let (f_b1, ids_b1, ..) = run_exact_resend(&mut gpu, &slot, 64, use_mtp);
+            let (f_b2, ids_b2, ..) = run_exact_resend(&mut gpu, &slot, 64, use_mtp);
+            let max_abs_aa = lg_a1
+                .iter()
+                .zip(lg_a2.iter())
+                .map(|(&a, &b)| (f32::from_bits(a) - f32::from_bits(b)).abs())
+                .fold(0.0_f32, f32::max);
+            let aa_0ulp = lg_a1 == lg_a2 && ids_a1 == ids_a2;
+            let bb_exact = ids_b1 == ids_b2 && f_b1 == f_b2;
+            let ab_exact = f_a2 == f_b1 && ids_a2 == ids_b1 && ids_a1 == ids_b1;
+            eprintln!(
+                "[#1390] DET P={p_len} mtp={use_mtp}: cold_AA_0ULP={aa_0ulp} (max_abs_aa={max_abs_aa:.2e}, tok=({f_a1},{f_a2},{f_b1})) BB_exact={bb_exact} AB_exact={ab_exact} len={}",
+                ids_b1.len()
+            );
+            // Main non-macro resident condition MUST be strictly 0-ULP!
+            if p_len <= 127 && !gpu.is_offloaded() {
+                assert!(
+                    aa_0ulp && bb_exact && ab_exact,
+                    "Resident non-macro P={p_len} mtp={use_mtp} MUST be 100% 0-ULP exact!"
+                );
+            }
+
+            if run_abba {
+                let mut a_ttft = Vec::with_capacity(n_pairs);
+                let mut b_ttft = Vec::with_capacity(n_pairs);
+                let mut a_tps = Vec::with_capacity(n_pairs);
+                let mut b_tps = Vec::with_capacity(n_pairs);
+                let mut a_p95 = Vec::with_capacity(n_pairs);
+                let mut b_p95 = Vec::with_capacity(n_pairs);
+                let mut wins = 0usize;
+                for p in 0..n_pairs {
+                    // Rebuild prior turn (cold + 16 gen + save slot) cleanly before EVERY trial!
+                    let (ta, tpsa, p95a, tb, tpsb, p95b) = if p % 2 == 0 {
+                        let _ = run_cold(&mut gpu, &prompt, 16, use_mtp, Some(&mut slot));
+                        let (_, _, _, ta, tpsa, p95a) =
+                            run_cold(&mut gpu, &prompt, 64, use_mtp, Some(&mut slot));
+                        let _ = run_cold(&mut gpu, &prompt, 16, use_mtp, Some(&mut slot));
+                        let (_, _, tb, tpsb, p95b) = run_exact_resend(&mut gpu, &slot, 64, use_mtp);
+                        (ta, tpsa, p95a, tb, tpsb, p95b)
+                    } else {
+                        let _ = run_cold(&mut gpu, &prompt, 16, use_mtp, Some(&mut slot));
+                        let (_, _, tb, tpsb, p95b) = run_exact_resend(&mut gpu, &slot, 64, use_mtp);
+                        let _ = run_cold(&mut gpu, &prompt, 16, use_mtp, Some(&mut slot));
+                        let (_, _, _, ta, tpsa, p95a) =
+                            run_cold(&mut gpu, &prompt, 64, use_mtp, Some(&mut slot));
+                        (ta, tpsa, p95a, tb, tpsb, p95b)
+                    };
+                    if tb < ta {
+                        wins += 1;
+                    }
+                    a_ttft.push(ta);
+                    b_ttft.push(tb);
+                    a_tps.push(tpsa);
+                    b_tps.push(tpsb);
+                    a_p95.push(p95a);
+                    b_p95.push(p95b);
+                }
+                let ma = med(a_ttft);
+                let mb = med(b_ttft);
+                let red = (1.0 - mb / ma) * 100.0;
+                let tpsa = med(a_tps);
+                let tpsb = med(b_tps);
+                let p95a = med(a_p95);
+                let p95b = med(b_p95);
+                eprintln!(
+                    "[#1390] ABBA P={p_len} mtp={use_mtp}: TTFT {ma:.2}->{mb:.2}ms (-{red:.1}%, {wins}/{n_pairs} wins) | tok/s {tpsa:.1}->{tpsb:.1} | p95_ITL {p95a:.2}->{p95b:.2}ms"
+                );
+            }
+        }
+
+        // 2. 1,000-iteration exact-resend restore loop: verify 0 B VRAM growth
+        let p127 = make_prompt(127);
+        let _ = run_cold(&mut gpu, &p127, 16, true, Some(&mut slot));
+        let free_before = gpu.free_vram_bytes().expect("vram before");
+        for _ in 0..1000 {
+            let _ = gpu
+                .restore_prefix_from_slot(&slot, NcPrefixCopyMode::PinnedBatch, false)
+                .expect("1000-iter restore");
+        }
+        let free_after = gpu.free_vram_bytes().expect("vram after");
+        assert_eq!(
+            free_before, free_after,
+            "1,000 exact-resend restores must allocate 0 B VRAM"
+        );
+        eprintln!(
+            "[#1390] 1000-resend restore loop: VRAM delta=0 B (pinned_bytes={})",
+            slot.pinned_bytes()
+        );
     }
 }

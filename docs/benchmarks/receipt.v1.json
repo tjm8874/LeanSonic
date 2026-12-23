@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "theorem_count": 9695,
+  "theorem_count": 9703,
   "module_count": 143,
   "emit_kernel_theorem_count": 57,
   "locked_theorem_count": 276,
@@ -694,6 +694,8 @@
     "NC_PREFIX_LAST_H_RAW_BYTES_1385_SSOT",
     "NC_PREFIX_LAST_H_NORM_BYTES_1385_SSOT",
     "NC_PREFIX_TOTAL_BYTES_1385_SSOT",
+    "NC_PREFIX_EXACT_RESEND_MAX_NON_MACRO_1390_SSOT",
+    "NC_PREFIX_VOCAB_SIZE_1390_SSOT",
     "NC_TEKKEN_CLASS_UPPER_SSOT",
     "NC_TEKKEN_CLASS_LOWER_SSOT",
     "NC_TEKKEN_CLASS_UNCASED_SSOT",

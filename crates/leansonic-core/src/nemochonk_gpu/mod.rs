@@ -845,6 +845,18 @@ pub struct NemoChonkPinnedPrefixSlot {
     pub mtp_kv_pos: usize,
     pub prompt_history: Vec<u32>,
     pub last_mode: Option<NcPrefixCopyMode>,
+    /// Issue `#1390`: Prompt-end greedy first token ID captured from cold prefill (`+0 B` VRAM).
+    pub first_tok: Option<u32>,
+    /// Issue `#1390`: True iff this snapshot originated directly from a cold prefill (`mode == 0`).
+    pub from_cold: bool,
+    /// Issue `#1390`: Effective MTP enablement used during the cold prefill that produced this slot.
+    pub mtp_enabled: bool,
+    /// Issue `#1390`: True iff the producing request was unconstrained greedy (no grammar/budget/tools/sampling).
+    pub unconstrained_greedy: bool,
+    /// Issue `#1390`: Monotonic engine KV generation counter preventing cross-generation stale hits.
+    pub engine_gen: u64,
+    /// Issue `#1390`: Flipped to `true` ONLY after the producing request completed cleanly without cancel/error.
+    pub prev_completed_ok: bool,
 }
 
 impl Default for NemoChonkPinnedPrefixSlot {
@@ -863,6 +875,12 @@ impl NemoChonkPinnedPrefixSlot {
             mtp_kv_pos: 0,
             prompt_history: Vec::new(),
             last_mode: None,
+            first_tok: None,
+            from_cold: false,
+            mtp_enabled: false,
+            unconstrained_greedy: false,
+            engine_gen: 0,
+            prev_completed_ok: false,
         }
     }
 
@@ -873,6 +891,38 @@ impl NemoChonkPinnedPrefixSlot {
         self.pos = 0;
         self.mtp_kv_pos = 0;
         self.prompt_history.clear();
+        self.first_tok = None;
+        self.from_cold = false;
+        self.mtp_enabled = false;
+        self.unconstrained_greedy = false;
+        self.engine_gen = 0;
+        self.prev_completed_ok = false;
+    }
+
+    /// Issue `#1390`: Atomically associate exact-resend provenance metadata AFTER DMA completion.
+    /// Leaves `prev_completed_ok = false` until `mark_prev_completed_ok(true)` is called upon clean completion.
+    pub fn publish_exact_resend_meta(
+        &mut self,
+        first_tok: u32,
+        from_cold: bool,
+        mtp_enabled: bool,
+        unconstrained_greedy: bool,
+        engine_gen: u64,
+    ) {
+        if self.valid {
+            self.first_tok = Some(first_tok);
+            self.from_cold = from_cold;
+            self.mtp_enabled = mtp_enabled;
+            self.unconstrained_greedy = unconstrained_greedy;
+            self.engine_gen = engine_gen;
+            self.prev_completed_ok = false;
+        }
+    }
+
+    /// Issue `#1390`: Mark whether the request that produced/reused this slot completed cleanly.
+    #[inline]
+    pub fn mark_prev_completed_ok(&mut self, ok: bool) {
+        self.prev_completed_ok = self.valid && ok;
     }
 
     pub fn is_pinned_allocated(&self) -> bool {
@@ -2024,6 +2074,11 @@ impl NemoChonkGpuEngine {
             ctrl.cooldown_rem = 0;
             ctrl.step_counter = 0;
         }
+    }
+
+    /// Current free VRAM in bytes reported by CUDA `cuMemGetInfo_v2` (`#1390`).
+    pub fn free_vram_bytes(&self) -> Result<usize, String> {
+        self.ctx.mem_info().map(|(free, _)| free)
     }
 
     /// Total physical VRAM bytes currently backing all offloaded MoE layers (28 main + MTP).
