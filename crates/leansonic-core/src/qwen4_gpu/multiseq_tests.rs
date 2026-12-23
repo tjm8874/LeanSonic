@@ -100,3 +100,55 @@ fn prepare_reusable_kv_buf_exact_grow_shrink_and_mismatch_812() {
     assert!(!reused3);
     assert_eq!(out3.capacity(), 2048);
 }
+
+/// Issue `#1403` Gate 5 Red->Green fail-closed boundary tests for multi-slot
+/// continuous batching (`slot` bounds, `max_ctx` bounds, duplicate slot shift-safety,
+/// checkpoint truncation, and CurveK bucket bounds).
+#[test]
+fn red_green_1403_multiseq_slot_and_max_ctx_guards() {
+    use crate::generated_low_ir as low_ir;
+
+    // 1. Invalid slot index & duplicate slot detection fail closed (zero OOB / shift UB)
+    assert!(!low_ir::ms_slot_in_bounds_1115_ir(4, 4));
+    assert!(low_ir::ms_slot_in_bounds_1115_ir(3, 4));
+    assert!(!low_ir::ms_shared_prefix_slot_dup_1403_ir(u64::MAX, 64));
+    assert!(low_ir::ms_shared_prefix_slot_dup_1403_ir(1u64 << 5, 5));
+    assert!(!low_ir::ms_shared_prefix_slot_dup_1403_ir(1u64 << 5, 4));
+
+    // 2. max_ctx boundary guards fail closed on pos == max_ctx, pos + m > max_ctx, or u64 wrap
+    assert!(low_ir::ms_slot_pos_in_ctx_1403_ir(8191, 8192));
+    assert!(!low_ir::ms_slot_pos_in_ctx_1403_ir(8192, 8192));
+    assert!(low_ir::ms_verify_slot_window_fits_1403_ir(8184, 8, 8192));
+    assert!(!low_ir::ms_verify_slot_window_fits_1403_ir(8185, 8, 8192));
+    assert!(!low_ir::ms_verify_slot_window_fits_1403_ir(
+        u64::MAX,
+        1,
+        8192
+    ));
+    assert!(!low_ir::ms_ckpt_restore_header_valid_1403_ir(
+        1, 1, 8193, 8192
+    ));
+    assert!(!low_ir::ms_ckpt_restore_header_valid_1403_ir(
+        2, 1, 100, 8192
+    ));
+    assert!(low_ir::ms_ckpt_restore_header_valid_1403_ir(
+        1, 1, 8192, 8192
+    ));
+
+    // 3. Checkpoint read bounds reject overflow & truncation fail-closed
+    assert!(!low_ir::ms_ckpt_read_fits_1403_ir(
+        u64::MAX - 2,
+        8,
+        u64::MAX
+    ));
+    assert!(!low_ir::ms_ckpt_read_fits_1403_ir(16, 8, 23));
+    assert!(low_ir::ms_ckpt_read_fits_1403_ir(16, 8, 24));
+
+    // 4. CurveK bucket quantization always <= cap_k
+    for raw_k in 0..=10u64 {
+        for cap_k in 0..=10u64 {
+            let b = low_ir::ms_cli_curvek_bucket_1403_ir(raw_k, cap_k);
+            assert!(b <= cap_k, "bucket {b} exceeded cap_k {cap_k}");
+        }
+    }
+}

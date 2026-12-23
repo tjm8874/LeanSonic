@@ -2497,6 +2497,318 @@ pub const fn ms_gdn_commit_default_ctas_1115_ir() -> u64 {
     220u64
 }
 
+/// SSOT #1403: RoleSpan half-open interval [start, end) is non-empty iff start < end.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_span_nonempty_1403_ir(start: u64, end: u64) -> bool {
+    ((start) < (end))
+}
+
+/// SSOT #1403: fail-closed Host RAM offload budget check satAdd(used, add) <= budget.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_host_budget_fits_1403_ir(used_bytes: u64, add_bytes: u64, budget_bytes: u64) -> bool {
+    (((used_bytes).saturating_add(add_bytes)) <= (budget_bytes))
+}
+
+/// SSOT #1403: strict O(1) working-set write guard dst_tok < working_set.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_working_set_slot_fits_1403_ir(dst_tok: u64, working_set: u64) -> bool {
+    ((dst_tok) < (working_set))
+}
+
+/// SSOT #1403: emit a SphereBlock iff pending_count == block_size.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_pending_block_ready_1403_ir(pending_count: u64, block_size: u64) -> bool {
+    ((pending_count) == (block_size))
+}
+
+/// SSOT #1403: true iff candidate block range [sink_blocks, cand_end) is non-empty.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_cand_range_nonempty_1403_ir(sink_blocks: u64, cand_end: u64) -> bool {
+    ((sink_blocks) < (cand_end))
+}
+
+/// SSOT #1403: bounded Top-K union loop guard (out_len < k_keep && rank < n_cand).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_need_more_blocks_1403_ir(out_len: u64, k_keep: u64, rank: u64, n_cand: u64) -> bool {
+    (((out_len) < (k_keep)) && ((rank) < (n_cand)))
+}
+
+/// SSOT #1403: use select_nth_unstable_by iff head_pick < n_cand.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_select_partial_1403_ir(head_pick: u64, n_cand: u64) -> bool {
+    ((head_pick) < (n_cand))
+}
+
+/// SSOT #1403: 1-hop successor propagation requires scores.len() >= 2.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_one_hop_applicable_1403_ir(scores_len: u64) -> bool {
+    ((2u64) <= (scores_len))
+}
+
+/// SSOT #1403: classify sparse block authority tier (1=Protected, 2=PureDemoted, 0=Normal).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_authority_block_class_1403_ir(has_protected: bool, has_demoted: bool, has_normal: bool) -> u64 {
+    (if has_protected { 1u64 } else { (if (has_demoted && (!(has_normal))) { 2u64 } else { 0u64 }) })
+}
+
+/// SSOT #1403: true iff blk lies within [sink_blocks, cand_end).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_authority_cand_in_range_1403_ir(blk: u64, sink_blocks: u64, cand_end: u64) -> bool {
+    (((sink_blocks) <= (blk)) && ((blk) < (cand_end)))
+}
+
+/// SSOT #1403: fail-closed Nvfp4QsaBasinStore::push_packed_token layer & slice shape guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_nvfp4_push_valid_1403_ir(qsa_layer: u64, n_qsa_layers: u64, k_len: u64, v_len: u64, c_len: u64, ks_len: u64, vs_len: u64, s_len: u64) -> bool {
+    (((qsa_layer) < (n_qsa_layers)) && (((k_len) == (c_len)) && (((v_len) == (c_len)) && (((ks_len) == (s_len)) && ((vs_len) == (s_len))))))
+}
+
+/// SSOT #1403: fail-closed Nvfp4QsaBasinStore::fetch_packed_token layer & offset bounds guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_nvfp4_fetch_in_bounds_1403_ir(qsa_layer: u64, n_qsa_layers: u64, c0: u64, c_len: u64, k_codes_len: u64, s0: u64, s_len: u64, k_scales_len: u64) -> bool {
+    (((qsa_layer) < (n_qsa_layers)) && ((((c0) <= (k_codes_len)) && ((c_len) <= ((k_codes_len).saturating_sub(c0)))) && (((s0) <= (k_scales_len)) && ((s_len) <= ((k_scales_len).saturating_sub(s0))))))
+}
+
+/// SSOT #1403: IEEE-754 binary16 exponent classification (0=zero/subnormal, 1=inf/nan, 2=normal).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_f16_exp_class_1403_ir(exp: u64) -> u64 {
+    (if ((exp) == (0u64)) { 0u64 } else { (if ((exp) == (31u64)) { 1u64 } else { 2u64 }) })
+}
+
+/// SSOT #1403: strict upper-bound cursor guard idx < limit.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn basin_bound_lt_1403_ir(idx: u64, limit: u64) -> bool {
+    ((idx) < (limit))
+}
+
+/// SSOT #1403: valid Qwen4 concurrent sequence count 1 <= seqs <= 32.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_seq_count_valid_1403_ir(seqs: u64) -> bool {
+    (((1u64) <= (seqs)) && ((seqs) <= (32u64)))
+}
+
+/// SSOT #1403: select bf16_gemv_small_c4 iff rows <= 512 && cols >= 2048.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_gemv_use_small_c4_1403_ir(rows: u64, cols: u64) -> bool {
+    (((rows) <= (512u64)) && ((2048u64) <= (cols)))
+}
+
+/// SSOT #1403: fail-closed slot decode position bound cur_pos < max_ctx.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_slot_pos_in_ctx_1403_ir(cur_pos: u64, max_ctx: u64) -> bool {
+    ((cur_pos) < (max_ctx))
+}
+
+/// SSOT #1403: QSA multi-slot split-KV row budget (64 for C >= 16, else 32).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_split_rows_for_slots_1403_ir(n_slots: u64) -> u64 {
+    (if ((16u64) <= (n_slots)) { 64u64 } else { 32u64 })
+}
+
+/// SSOT #1403: true iff multi-slot path is active (n_slots > 1).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_multi_slot_active_1403_ir(n_slots: u64) -> bool {
+    ((1u64) < (n_slots))
+}
+
+/// SSOT #1403: true iff batch has exactly one active slot (c == 1).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_batch_is_solo_1403_ir(c: u64) -> bool {
+    ((c) == (1u64))
+}
+
+/// SSOT #1403: copy shared QSA prefix via D2D iff src_slot != dst_slot && prefix_len > 0.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_shared_prefix_copy_needed_1403_ir(src_slot: u64, dst_slot: u64, prefix_len: u64) -> bool {
+    (((src_slot) != (dst_slot)) && ((0u64) < (prefix_len)))
+}
+
+/// SSOT #1403: fail-closed shared-prefix prefill header check (1 <= c <= 32, c == prompts_len, c <= num_slots).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_shared_prefix_prefill_valid_1403_ir(c: u64, prompts_len: u64, num_slots: u64) -> bool {
+    (((0u64) < (c)) && (((c) <= (32u64)) && (((c) == (prompts_len)) && ((c) <= (num_slots)))))
+}
+
+/// SSOT #1403: shift-safe duplicate-slot detector in 64-bit seen_mask.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_shared_prefix_slot_dup_1403_ir(seen_mask: u64, slot: u64) -> bool {
+    (((slot) < (64u64)) && ((((({ let _s = slot; if _s < 64u64 { (seen_mask) >> (_s as u32) } else { 0u64 } })) & (1u64))) != (0u64)))
+}
+
+/// SSOT #1403: true iff slot participates at suffix offset prefix_len + step < prompt_len.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_shared_prefix_suffix_active_1403_ir(prefix_len: u64, step: u64, prompt_len: u64) -> bool {
+    (((prefix_len).saturating_add(step)) < (prompt_len))
+}
+
+/// SSOT #1403: true iff suffix step is the final prompt token (prefix_len + step + 1 == prompt_len).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_shared_prefix_suffix_last_1403_ir(prefix_len: u64, step: u64, prompt_len: u64) -> bool {
+    ((((prefix_len).saturating_add(step)).saturating_add(1u64)) == (prompt_len))
+}
+
+/// SSOT #1403: overflow-safe binary checkpoint/snapshot slice read guard cursor <= buf_len && need_bytes <= buf_len - cursor.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_ckpt_read_fits_1403_ir(cursor: u64, need_bytes: u64, buf_len: u64) -> bool {
+    (((cursor) <= (buf_len)) && ((need_bytes) <= ((buf_len).saturating_sub(cursor))))
+}
+
+/// SSOT #1403: prompt-end rewind requires target_pos <= cur_pos unless full-slot restore (allow_gt_pos).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_ckpt_target_pos_valid_1403_ir(allow_gt_pos: bool, target_pos: u64, cur_pos: u64) -> bool {
+    (allow_gt_pos || ((target_pos) <= (cur_pos)))
+}
+
+/// SSOT #1403: fail-closed Q4KVPK01 restore compatibility check (kv_mode match && pos <= max_ctx).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_ckpt_restore_header_valid_1403_ir(snap_kv_mode: u64, cur_kv_mode: u64, snap_pos: u64, max_ctx: u64) -> bool {
+    (((snap_kv_mode) == (cur_kv_mode)) && ((snap_pos) <= (max_ctx)))
+}
+
+/// SSOT #1403: fail-closed verify window upper bound satAdd(pos0, m_per) <= max_ctx.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_verify_slot_window_fits_1403_ir(pos0: u64, m_per: u64, max_ctx: u64) -> bool {
+    (((pos0) <= (max_ctx)) && ((m_per) <= ((max_ctx).saturating_sub(pos0))))
+}
+
+/// SSOT #1403: launch D2D scale/KV copy iff slice_bytes > 0 && src_ptr != 0 && dst_ptr != 0.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_kv_copy_ptrs_valid_1403_ir(slice_bytes: u64, src_ptr: u64, dst_ptr: u64) -> bool {
+    (((0u64) < (slice_bytes)) && (((src_ptr) != (0u64)) && ((dst_ptr) != (0u64))))
+}
+
+/// SSOT #1403: strictly positive count / byte-length guard n > 0.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_count_pos_1403_ir(n: u64) -> bool {
+    ((0u64) < (n))
+}
+
+/// SSOT #1403: exact u64 equality guard for slot/layer/count/offset invariants.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_eq_u64_1403_ir(a: u64, b: u64) -> bool {
+    ((a) == (b))
+}
+
+/// SSOT #1403: strict u64 bound guard a < b for bounded loops and cursors.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_lt_u64_1403_ir(a: u64, b: u64) -> bool {
+    ((a) < (b))
+}
+
+/// SSOT #1403: quantize CurveK batch draft depth into {0, cap_k, 4, 7} bounded by cap_k.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_cli_curvek_bucket_1403_ir(raw_k: u64, cap_k: u64) -> u64 {
+    (if (((5u64) <= (raw_k)) && ((7u64) <= (cap_k))) { 7u64 } else { (if (((2u64) <= (raw_k)) && ((4u64) <= (cap_k))) { 4u64 } else { (if ((2u64) <= (raw_k)) { cap_k } else { 0u64 }) }) })
+}
+
+/// SSOT #1403: emit CLI multiseq diagnostics on first cycle, final cycle, or any 0-ULP mismatch.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_cli_cycle_should_log_1403_ir(cyc: u64, n_cycles: u64, has_mismatch: bool) -> bool {
+    (((cyc) == (1u64)) || (((cyc) == (n_cycles)) || has_mismatch))
+}
+
+/// SSOT #1403: wide-batch DFlash2 speculative path requires has_df2 && active_len >= 2.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_cli_batch_df2_eligible_1403_ir(has_df2: bool, active_len: u64) -> bool {
+    (has_df2 && ((2u64) <= (active_len)))
+}
+
+/// SSOT #1403: Inkling-2 verify_round row budget guard satAdd(rows, run_len) <= round_rows.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_cli_verify_pack_fits_1403_ir(rows: u64, run_len: u64, round_rows: u64) -> bool {
+    (((rows).saturating_add(run_len)) <= (round_rows))
+}
+
+/// SSOT #1403: greedy speculative draft acceptance guard (acc + 1 < run_len && pred == draft).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_cli_accept_match_1403_ir(acc: u64, run_len: u64, pred_tok: u64, draft_tok: u64) -> bool {
+    ((((acc).saturating_add(1u64)) < (run_len)) && ((pred_tok) == (draft_tok)))
+}
+
+/// SSOT #1403: 0-ULP multi-sequence parity requires exact token sequence AND exact logits SHA-256.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ms_cli_tokens_0ulp_eq_1403_ir(tokens_exact: bool, logits_sha_eq: bool) -> bool {
+    (tokens_exact && logits_sha_eq)
+}
+
 /// SSOT #1116: collision-free non-negative MTP CUDA-graph cache key.
 #[inline]
 #[rustfmt::skip]
