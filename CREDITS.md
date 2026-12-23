@@ -1861,3 +1861,11 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   `forward_token_greedy_id_only` routing, and fail-closed `logits_valid` guards
   (`crates/leansonic-core/src/nemochonk_gpu/mod.rs`) were authored completely from scratch;
   zero external code was copied.
+- **NVIDIA Hyperflare (`Helios` Rust Runtime & Unified KV/Recurrent Conversation State) Architectural Comparison (`NVIDIA/hyperflare-inference` Apache-2.0; LeanSonic `#1396`):**
+  Clean-room architecture evaluation of `NVIDIA/hyperflare-inference` (`Apache-2.0 License`)
+  documented in `docs/research/hyperflare_helios_1396_20261223.md`; zero code was copied.
+- **DoSA++ (`One Query, One Scan for Sparse Attention`) Applicability Evaluation & Contraindication Proof (`alphaXiv:2612.dosa-plus-plus-sparse-attention`; LeanSonic `#1397`):**
+  Clean-room evaluation of the public DoSA++ preprint (Fang, Pan, Meng, 2026) and independent
+  `sasasin/sinference#64` discussion documented in `docs/research/dosa_plus_plus_1397_20261223.md`
+  and formalized as `dosa_query_fold_contraindicated_1397` in `spec/LeanSonic/Proofs/ModelOptSynthesis.lean`;
+  zero code was copied (noting `llm-sys/flash-indexer` carries no SPDX license).
