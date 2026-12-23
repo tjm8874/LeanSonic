@@ -840,9 +840,12 @@ impl SynthesizedStrategy {
     }
 }
 
-/// Synthesize a Lean 4-verified 0-ULP optimization strategy via Layer 2 `LowRustIR`.
-pub fn synthesize_strategy(
+/// Synthesize a Lean 4-verified 0-ULP optimization strategy via Layer 2 `LowRustIR`,
+/// attaching an explicit canonical catalog identity only when verified structurally
+/// (never inferred from `display_name` / `_name_or_path`, Issue #1407).
+pub fn synthesize_strategy_with_canonical(
     traits: &ModelArchTraits,
+    canonical_spec: Option<&'static ModelTraitsSpec>,
     sku: &SkuTarget,
     kv_mode: KvPrecisionMode,
     is_greedy: bool,
@@ -875,9 +878,6 @@ pub fn synthesize_strategy(
         is_greedy,
         has_grammar_conflict,
     );
-    let canonical_spec = MODEL_TRAITS_CATALOG
-        .iter()
-        .find(|m| m.display_name == traits.display_name);
     SynthesizedStrategy {
         traits: traits.clone(),
         sku: sku.clone(),
@@ -888,6 +888,19 @@ pub fn synthesize_strategy(
         synthesized_mask: mask,
         conflict_free,
     }
+}
+
+/// Synthesize a Lean 4-verified 0-ULP optimization strategy via Layer 2 `LowRustIR`
+/// without canonical catalog attribution (fail-closed; use
+/// `synthesize_strategy_with_canonical` when canonical identity was structurally resolved).
+pub fn synthesize_strategy(
+    traits: &ModelArchTraits,
+    sku: &SkuTarget,
+    kv_mode: KvPrecisionMode,
+    is_greedy: bool,
+    has_grammar_conflict: bool,
+) -> SynthesizedStrategy {
+    synthesize_strategy_with_canonical(traits, None, sku, kv_mode, is_greedy, has_grammar_conflict)
 }
 
 /// Fail-closed conflict-free check backed directly by Lean 4 `LowRustIR`.
@@ -931,7 +944,14 @@ pub fn synthesize_canonical_default(
         usable_vram_bytes,
         is_half_rate_geforce,
     };
-    Some(synthesize_strategy(&traits, &sku, kv_mode, true, false))
+    Some(synthesize_strategy_with_canonical(
+        &traits,
+        Some(spec),
+        &sku,
+        kv_mode,
+        true,
+        false,
+    ))
 }
 
 /// Verify all 60 cells (`5 models × 4 SKUs × 3 KV modes`) in `LEAN_60_CELL_PARITY_TABLE`
@@ -948,7 +968,7 @@ pub fn check_all_60_cells_parity() -> Result<usize, String> {
             .ok_or_else(|| format!("invalid kv_code {kv_code}"))?;
         let traits = ModelArchTraits::from_spec(spec);
         let sku = SkuTarget::from_ref_sku(sku_spec);
-        let strat = synthesize_strategy(&traits, &sku, kv, true, false);
+        let strat = synthesize_strategy_with_canonical(&traits, Some(spec), &sku, kv, true, false);
         if strat.synthesized_mask != lean_mask {
             return Err(format!(
                 "60-cell parity mismatch for ({}, {}, {}): rust=0x{:05x} != lean=0x{:05x}",
