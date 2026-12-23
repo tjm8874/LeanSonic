@@ -865,9 +865,10 @@ def implementedMask : ModelFamily → Nat
       [ .chunkWyPrefill, .dualOrReadOnlyReplaySsm, .promptEndRecurrentSnapshot
       , .asyncOrQlessRecurrentCommit, .exactFp32StateUnderFp4Kv
       , .detWarpPrefixSumTopk, .kvPrefetchUnrollU4, .sharedVerifyIndexerPass1
-      , .nonFinalChunkFinalLayerEarlyStop, .greedyPatternExtrapWideVerify
-      , .curveKAdaptiveSpecControl, .tokenIdAuthoritativeChannelDecode
-      , .residentFirstDualBusMoe, .mxf8f6f4UnityScaleOnHalfRateGeForce ]
+      , .nonFinalChunkFinalLayerEarlyStop, .cauchySchwarzCertHead
+      , .greedyPatternExtrapWideVerify, .curveKAdaptiveSpecControl
+      , .tokenIdAuthoritativeChannelDecode, .residentFirstDualBusMoe
+      , .mxf8f6f4UnityScaleOnHalfRateGeForce ]
 
 /-- Explicit monotone-shrinking horizontal-rollout backlog mask per model (`v3.8.3` baseline).
     Each bit here tracks a known, intentional gap to drive down to `0`. -/
@@ -876,7 +877,7 @@ def knownBacklogMask : ModelFamily → Nat
   | .qwen38 => maskOfList [.cauchySchwarzCertHead, .greedyPatternExtrapWideVerify]
   | .inkling2 => maskOfList [.nonFinalChunkFinalLayerEarlyStop, .residentFirstDualBusMoe]
   | .museGlimmer => maskOfList [.cauchySchwarzCertHead]
-  | .nemoChonk => maskOfList [.cauchySchwarzCertHead]
+  | .nemoChonk => 0
 
 /-- Required optimization mask across all 4 reference Blackwell SKUs and all 3 KV modes. -/
 def requiredMaskUnion (m : ModelFamily) : Nat :=

@@ -7401,6 +7401,22 @@ pub const fn nc_prefix_exact_resend_eligible_1390_ir(allow_exact_resend: bool, s
     (allow_exact_resend && (slot_valid_cold_completed && (exact_ids_and_gen_match && (unconstrained_greedy_both && (mtp_state_aligned && (((0u64) < (prompt_len)) && (((slot_pos) == (prompt_len)) && (((prompt_len) <= (lcp_live)) && (((prompt_len) <= (cur_pos)) && (((first_tok) < (262144u64)) && ((prompt_len) <= (max_det_len))))))))))))
 }
 
+/// SSOT #1388: enable NemoChonk 262K NVFP4 Cauchy-Schwarz Certified LM Head iff output_weight is BF16/MXFP8 (skipping redundant NVFP4-on-NVFP4), not disabled, and VRAM budget permits (or force_on).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_cert_head_eligible_1388_ir(is_bf16_or_fp8_head: bool, is_offloaded: bool, force_on: bool, force_off: bool, free_vram: u64, req_vram: u64, reserve_vram: u64) -> bool {
+    (is_bf16_or_fp8_head && ((!(force_off)) && (force_on || ((!(is_offloaded)) && (((req_vram).saturating_add(reserve_vram)) <= (free_vram))))))
+}
+
+/// SSOT #1388: enable 0-ULP analytical min_p cutoff iff no penalties/logit_bias/logprobs, min_p >= 0.001 (min_p_milli >= 1), top_p == 1.0 (1000), and top_k == 0.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_cert_head_minp_eligible_1388_ir(has_penalties: bool, has_logit_bias: bool, wants_logprobs: bool, min_p_milli: u64, top_p_milli: u64, top_k: u64) -> bool {
+    ((!(has_penalties)) && ((!(has_logit_bias)) && ((!(wants_logprobs)) && (((1u64) <= (min_p_milli)) && (((top_p_milli) == (1000u64)) && ((top_k) == (0u64)))))))
+}
+
 /// SSOT #1274: CertifiedHead batch size bounds (`1 <= m <= max_m`).
 #[inline]
 #[rustfmt::skip]

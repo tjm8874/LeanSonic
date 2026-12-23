@@ -1167,68 +1167,79 @@ impl NemoChonkGpuEngine {
             if !compute_logits {
                 return Ok(None);
             }
-            // 10. Shared LM head (`output_weight`) + 2-stage deterministic argmax + confidence margin
-            self.launch_linear_gemv_raw(
-                self.output_weight.as_ptr(),
-                self.x_buf.ptr,
-                self.logits_f32.ptr,
-                NC_VOCAB as i32,
-                NC_DIM as i32,
-                1,
-                0,
-                stream,
-            )?;
-            let n_blocks_arg = (NC_VOCAB as u32).div_ceil(1024);
-            {
-                let mut p_l = self.logits_f32.ptr;
-                let mut p_bv = self.argmax_vals.ptr;
-                let mut p_bi = self.argmax_ids.ptr;
-                let mut pv = NC_VOCAB as i32;
-                let mut args: [*mut c_void; 4] = [
-                    (&mut p_l as *mut CUdeviceptr).cast(),
-                    (&mut p_bv as *mut CUdeviceptr).cast(),
-                    (&mut p_bi as *mut CUdeviceptr).cast(),
-                    (&mut pv as *mut i32).cast(),
-                ];
-                self.launch_raw(
-                    self.fns.argmax_stage1,
-                    (n_blocks_arg, 1, 1),
-                    (256, 1, 1),
-                    &mut args,
+            let use_cert_head = self.cert_head_active() && self.mtp_adaptive_tau <= 0.0;
+            if use_cert_head {
+                // Issue #1388: `0-ULP` Cauchy-Schwarz Certified Proxy LM Head for MTP draft step
+                // (saves `1.61 GB -> 453 MiB` BF16 / `830 MB -> 453 MiB` MXFP8 LM-head read per draft).
+                if let Some(ch) = self.cert_head.as_ref() {
+                    ch.enqueue_greedy(self.x_buf.ptr, self.out_tok_dev.ptr, 0, 1, 0, stream)?;
+                }
+            } else {
+                // 10. Shared LM head (`output_weight`) + 2-stage deterministic argmax + confidence margin
+                self.launch_linear_gemv_raw(
+                    self.output_weight.as_ptr(),
+                    self.x_buf.ptr,
+                    self.logits_f32.ptr,
+                    NC_VOCAB as i32,
+                    NC_DIM as i32,
+                    1,
+                    0,
                     stream,
                 )?;
-            }
-            {
-                let mut p_bv = self.argmax_vals.ptr;
-                let mut p_bi = self.argmax_ids.ptr;
-                let mut p_out = self.out_tok_dev.ptr;
-                let mut p_m = self.out_margin_dev.ptr;
-                let mut pn = n_blocks_arg as i32;
-                let mut args: [*mut c_void; 5] = [
-                    (&mut p_bv as *mut CUdeviceptr).cast(),
-                    (&mut p_bi as *mut CUdeviceptr).cast(),
-                    (&mut p_out as *mut CUdeviceptr).cast(),
-                    (&mut p_m as *mut CUdeviceptr).cast(),
-                    (&mut pn as *mut i32).cast(),
-                ];
-                self.launch_raw(
-                    self.fns.argmax_stage2_margin,
-                    (1, 1, 1),
-                    (256, 1, 1),
-                    &mut args,
-                    stream,
-                )?;
+                let n_blocks_arg = (NC_VOCAB as u32).div_ceil(1024);
+                {
+                    let mut p_l = self.logits_f32.ptr;
+                    let mut p_bv = self.argmax_vals.ptr;
+                    let mut p_bi = self.argmax_ids.ptr;
+                    let mut pv = NC_VOCAB as i32;
+                    let mut args: [*mut c_void; 4] = [
+                        (&mut p_l as *mut CUdeviceptr).cast(),
+                        (&mut p_bv as *mut CUdeviceptr).cast(),
+                        (&mut p_bi as *mut CUdeviceptr).cast(),
+                        (&mut pv as *mut i32).cast(),
+                    ];
+                    self.launch_raw(
+                        self.fns.argmax_stage1,
+                        (n_blocks_arg, 1, 1),
+                        (256, 1, 1),
+                        &mut args,
+                        stream,
+                    )?;
+                }
+                {
+                    let mut p_bv = self.argmax_vals.ptr;
+                    let mut p_bi = self.argmax_ids.ptr;
+                    let mut p_out = self.out_tok_dev.ptr;
+                    let mut p_m = self.out_margin_dev.ptr;
+                    let mut pn = n_blocks_arg as i32;
+                    let mut args: [*mut c_void; 5] = [
+                        (&mut p_bv as *mut CUdeviceptr).cast(),
+                        (&mut p_bi as *mut CUdeviceptr).cast(),
+                        (&mut p_out as *mut CUdeviceptr).cast(),
+                        (&mut p_m as *mut CUdeviceptr).cast(),
+                        (&mut pn as *mut i32).cast(),
+                    ];
+                    self.launch_raw(
+                        self.fns.argmax_stage2_margin,
+                        (1, 1, 1),
+                        (256, 1, 1),
+                        &mut args,
+                        stream,
+                    )?;
+                }
             }
         }
         self.ctx.sync_compute()?;
         let mut out_bytes = [0u8; 4];
         self.out_tok_dev.copy_to_host_bytes(&mut out_bytes)?;
-        let mut m_bytes = [0u8; 4];
-        self.out_margin_dev.copy_to_host_bytes(&mut m_bytes)?;
-        Ok(Some((
-            u32::from_le_bytes(out_bytes),
-            f32::from_le_bytes(m_bytes),
-        )))
+        let margin = if self.cert_head_active() && self.mtp_adaptive_tau <= 0.0 {
+            0.0f32
+        } else {
+            let mut m_bytes = [0u8; 4];
+            self.out_margin_dev.copy_to_host_bytes(&mut m_bytes)?;
+            f32::from_le_bytes(m_bytes)
+        };
+        Ok(Some((u32::from_le_bytes(out_bytes), margin)))
     }
 
     /// Commits or rolls back GDP + conv + KV position after `verify_tokens_batch(&cands, mode)`

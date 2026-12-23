@@ -1843,3 +1843,11 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   `tool_calls` array. LeanSonic's Lean 4 SSOT proofs (`ServingHardening1275_1276.lean::nc_tool_call_args_accept_1389_ir`
   and `http_reconcile_finish_reason_1389_ir`), channel decoder guards, and HTTP reconciliation were
   authored completely from scratch; zero external code was copied.
+- **Mistral-5 / NemoChonk 262K 0-ULP Cauchy-Schwarz Certified Proxy LM Head & `min_p` Analytical Cutoff (`jesdga95/basalt#4079` MIT; LeanSonic `#1388`):**
+  Clean-room conceptual inspiration from `jesdga95/basalt` PR `#4079` (`MIT License`, single-GPU
+  two-stage verify LM head & `min_p` cutoff for Mistral-5) combined with LeanSonic's existing
+  `CertifiedHead.lean` outward-rounded Cauchy-Schwarz framework. LeanSonic's `min_p_pruned_row_cannot_survive`
+  Lean 4 proofs (`CertifiedHead.lean`), `ModelOptSynthesis.lean` backlog clearance
+  (`knownBacklogMask .nemoChonk = 0`), Blackwell `mxf4nvf4` kernels (`kernels/include/nemochonk_cert_head_sm120.cuh`),
+  and Rust integration (`crates/leansonic-core/src/nemochonk_gpu/cert_head.rs`) were authored
+  completely from scratch; zero external code was copied.

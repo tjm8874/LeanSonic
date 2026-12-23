@@ -1049,4 +1049,53 @@ theorem strict_monotone_preserves_topK
   have hAll := hCnt fullVocab
   exact ⟨hAll, by unfold inTrueTopK; dsimp only; rw [hAll]⟩
 
+-- ============================================================================
+-- 11. Analytical `min_p` Cutoff Certification (`Issue #1388`, `basalt#4079` clean-room)
+-- ============================================================================
+
+/--
+  Theorem 11A (`min_p_pruned_row_cannot_survive`, Issue `#1388`):
+  In `min_p` sampling (`p_v >= min_p * p_max ⟺ z_v >= z_max + T * ln(min_p) = z_max - Δ`),
+  let `z_seed_max <= z_max` be the exact maximum logit over the evaluated seed rows and let
+  `U(v) >= z_v` be the outward-rounded Cauchy-Schwarz upper bound for vocabulary row `v`.
+  Whenever `U(v) < z_seed_max - Δ`, row `v` strictly satisfies `z_v < z_max - Δ` and can NEVER
+  enter the `min_p` survival set.
+-/
+theorem min_p_pruned_row_cannot_survive
+    (z_v U_v z_seed_max z_max delta : Int)
+    (hUpper : z_v ≤ U_v)
+    (hSeedLeMax : z_seed_max ≤ z_max)
+    (hPruned : U_v < z_seed_max - delta) :
+    z_v < z_max - delta := by
+  omega
+
+/--
+  Theorem 11B (`min_p_outward_cutoff_sound`, Issue `#1388`):
+  When CUDA computes an outward-rounded downward threshold `tau_minp <= z_seed_max - delta`,
+  pruning any row with `U_v < tau_minp` guarantees `z_v < z_max - delta` (zero false pruning).
+-/
+theorem min_p_outward_cutoff_sound
+    (z_v U_v tau_minp z_seed_max z_max delta : Int)
+    (hUpper : z_v ≤ U_v)
+    (hTauLe : tau_minp ≤ z_seed_max - delta)
+    (hSeedLeMax : z_seed_max ≤ z_max)
+    (hPruned : U_v < tau_minp) :
+    z_v < z_max - delta := by
+  omega
+
+/--
+  Theorem 11C (`min_p_survival_set_exact`, Issue `#1388`):
+  Contrapositive completeness: every vocabulary row `v` that survives the true `min_p`
+  threshold (`z_max - delta <= z_v`) MUST pass the outward-rounded Cauchy-Schwarz pruning
+  filter (`tau_minp <= U_v`), guaranteeing `0-ULP` identical `min_p` survival sets.
+-/
+theorem min_p_survival_set_exact
+    (z_v U_v tau_minp z_seed_max z_max delta : Int)
+    (hUpper : z_v ≤ U_v)
+    (hTauLe : tau_minp ≤ z_seed_max - delta)
+    (hSeedLeMax : z_seed_max ≤ z_max)
+    (hSurvives : z_max - delta ≤ z_v) :
+    tau_minp ≤ U_v := by
+  omega
+
 end LeanSonic.Proofs.CertifiedHead

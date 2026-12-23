@@ -8,6 +8,7 @@
 //!   verified via `nc_mxfp4_exp_to_e4m3_1270_ir` in `generated_low_ir.rs`)
 //! - Fits 100% On-VRAM on `NVIDIA RTX PRO 5000 72 GB Blackwell` (`~54.2 GiB / 71.69 GiB`).
 
+pub mod cert_head;
 pub mod cpu_moe;
 pub mod cublaslt_bf16;
 pub mod dense_quant;
@@ -982,6 +983,8 @@ pub struct NemoChonkGpuEngine {
     final_norm_w: DeviceBuf,     // [3072] BF16
     final_read_w: [f32; 3],
     output_weight: NcLinearWeight, // [262144, 3072] BF16 / MXFP8 / NVFP4
+    cert_head: Option<cert_head::NcCertHeadGpu>, // Issue #1388: 0-ULP Cauchy-Schwarz Certified LM Head
+    cert_head_enabled: bool,
     #[allow(dead_code)]
     dense_quant: NcDenseQuantMode,
     dequant_bf16_scratch: Option<DeviceBuf>, // [18528, 3072] BF16 (~108.6 MiB) for quantized prefill TC
@@ -1136,10 +1139,12 @@ impl NemoChonkGpuEngine {
                 .data,
             host_embed,
         )?;
-        let final_norm_w = DeviceBuf::from_host_bytes(
-            &ctx,
-            st.get("norm.weight").ok_or("missing norm.weight")?.data,
-        )?;
+        let final_norm_bytes = st.get("norm.weight").ok_or("missing norm.weight")?.data;
+        let final_norm_hint: Vec<f32> = final_norm_bytes
+            .chunks_exact(2)
+            .map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16))
+            .collect();
+        let final_norm_w = DeviceBuf::from_host_bytes(&ctx, final_norm_bytes)?;
         let final_read_w = load_read_weights(&st, "wide_residual_readout.read_logit")?;
         let output_weight = NcLinearWeight::from_bf16_bytes(
             &ctx,
@@ -1807,6 +1812,21 @@ impl NemoChonkGpuEngine {
             total_blks,
         );
 
+        let cert_head = cert_head::NcCertHeadGpu::try_new(
+            &ctx,
+            output_weight.as_ptr(),
+            Some(&final_norm_hint),
+            offload_rt.is_some(),
+        )?;
+        let cert_head_enabled = cert_head.is_some();
+        if cert_head_enabled {
+            eprintln!(
+                "[nemochonk] Issue #1388 CertHead enabled (head={}, proxy={:.1} MiB, 0-ULP)",
+                dense_quant.label(),
+                cert_head::NcCertHeadGpu::required_vram_bytes() as f64 / (1024.0 * 1024.0),
+            );
+        }
+
         Ok(Self {
             ctx,
             fns,
@@ -1816,6 +1836,8 @@ impl NemoChonkGpuEngine {
             final_norm_w,
             final_read_w,
             output_weight,
+            cert_head,
+            cert_head_enabled,
             dense_quant,
             dequant_bf16_scratch,
             out_margin_dev,
@@ -2074,6 +2096,52 @@ impl NemoChonkGpuEngine {
             ctrl.cooldown_rem = 0;
             ctrl.step_counter = 0;
         }
+    }
+
+    /// Issue `#1388`: Returns `true` iff the `0-ULP` Cauchy-Schwarz Certified Proxy LM Head is active.
+    pub fn cert_head_active(&self) -> bool {
+        self.cert_head_enabled && self.cert_head.is_some()
+    }
+
+    /// Issue `#1388`: Toggle `CertHead` at runtime (invalidates captured decode/verify CUDA graphs
+    /// so `A-B-B-A` benchmarks can compare full-vocab vs CertHead on the same loaded engine).
+    pub fn set_cert_head_enabled(&mut self, enabled: bool) {
+        self.cert_head_enabled = enabled && self.cert_head.is_some();
+        self.decode_graph = None;
+        self.verify_graphs = Default::default();
+    }
+
+    /// Issue `#1388`: Run `0-ULP` Certified Top-K (`1 <= k <= 64`) on the current `x_buf[0]` hidden state.
+    pub fn eval_cert_head_topk(
+        &self,
+        k: usize,
+    ) -> Result<Option<cert_head::NcCertShortlist>, String> {
+        let Some(ref ch) = self.cert_head else {
+            return Ok(None);
+        };
+        ch.eval_topk_exact(self.x_buf.ptr, k)
+    }
+
+    /// Issue `#1388`: Run `0-ULP` Analytical `min_p` Cutoff (`min_p >= 0.001`) on `x_buf[0]`.
+    pub fn eval_cert_head_minp(
+        &self,
+        temp: f32,
+        min_p: f32,
+        has_penalties: bool,
+        has_logit_bias: bool,
+        wants_logprobs: bool,
+    ) -> Result<Option<cert_head::NcCertShortlist>, String> {
+        let Some(ref ch) = self.cert_head else {
+            return Ok(None);
+        };
+        ch.eval_minp_exact(
+            self.x_buf.ptr,
+            temp,
+            min_p,
+            has_penalties,
+            has_logit_bias,
+            wants_logprobs,
+        )
     }
 
     /// Current free VRAM in bytes reported by CUDA `cuMemGetInfo_v2` (`#1390`).
@@ -4970,6 +5038,22 @@ impl NemoChonkGpuEngine {
                 return Ok(());
             }
 
+            // Issue #1388: CUDA-Graph-safe 0-ULP Certified Proxy LM Head (`3.53x` less DRAM vs BF16)
+            // used in Graph decode (`use_dev_state == true`) where caller does not read `logits_f32`.
+            if use_dev_state && self.cert_head_enabled {
+                if let Some(ref ch) = self.cert_head {
+                    ch.enqueue_greedy(
+                        self.x_buf.ptr,
+                        self.out_tok_dev.ptr,
+                        d_pos_ptr,
+                        1,
+                        0,
+                        stream,
+                    )?;
+                    return Ok(());
+                }
+            }
+
             // 3. FP32 Unembedding LM Head [262144, 3072] -> logits_f32
             self.launch_linear_gemv(
                 self.output_weight.as_ptr(),
@@ -7481,11 +7565,17 @@ impl NemoChonkGpuEngine {
 
             if verify_mode.is_some() {
                 let ckpt = self.verify_ckpt.as_ref().unwrap();
+                let out_ptr = ckpt.out_toks_b.ptr;
+                if self.cert_head_enabled && b <= cert_head::NC_CH_MAX_M {
+                    if let Some(ref ch) = self.cert_head {
+                        ch.enqueue_greedy(self.x_buf.ptr, out_ptr, 0, b, 0, stream)?;
+                        return Ok(());
+                    }
+                }
                 // Batched FP32 LM Head (`[B, 262144]` via `nc_bf16_gemv_batch_wshare`)
                 let logits_ptr = ckpt.logits_batch_f32.ptr;
                 let vals_ptr = ckpt.argmax_vals_b.ptr;
                 let ids_ptr = ckpt.argmax_ids_b.ptr;
-                let out_ptr = ckpt.out_toks_b.ptr;
                 self.launch_linear_batch(
                     self.output_weight.as_ptr(),
                     self.x_buf.ptr,
@@ -12182,6 +12272,208 @@ mod tests {
         }
         println!(
             "[#1385] test_1385_prefix_pinned_and_batch_copy_gpu_exact: Arm B & Arm C ({iters} iters) 7,918,080 words BIT-EXACT, VRAM delta=0 B"
+        );
+    }
+
+    /// Issue `#1388`: Real-weights Blackwell GPU verification & `N=6` interleaved ABBA benchmark
+    /// for NemoChonk 262K `0-ULP` Cauchy-Schwarz Certified Proxy LM Head (`K=1`, `Top-K=64`,
+    /// Analytical `min_p=0.005, temp=1.0`, Solo Decode & MTP Verify).
+    #[test]
+    #[ignore = "Requires physical Blackwell GPU and NemoChonk weights (#1388)"]
+    fn bench_1388_nemochonk_cert_head_0ulp_abba() {
+        use std::path::Path;
+        use std::sync::atomic::AtomicBool;
+        use std::time::Instant;
+
+        let dir = std::env::var("NEMOCHONK_MODEL_DIR")
+            .unwrap_or_else(|_| "/models/canonical/nemochonk-nano-95b-a7b-preview".to_string());
+        let n_pairs: usize = std::env::var("NC_1388_PAIRS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let tok = tekken::TekkenTokenizer::load_from_dir(Path::new(&dir)).expect("load tekken");
+        let mut eng = NemoChonkGpuEngine::load_from_dir(Path::new(&dir), 4096).expect("load nc");
+        assert!(
+            eng.cert_head_active(),
+            "CertHead must be active on resident BF16/MXFP8 NemoChonk"
+        );
+        let prompt = tok.encode_chat_turns(
+            &[(
+                "user",
+                "Write a concise technical explanation of CUDA Tensor Core warp-level matrix multiplication and memory coalescing.",
+            )],
+            "off",
+        );
+
+        // 1. 0-ULP Parity on Top-K (K=64) & Analytical min_p (`temp=1.0, min_p=0.005`) across 16 real decode steps
+        eng.set_cert_head_enabled(false);
+        let mut cur = eng.prefill_tokens(&prompt).expect("prefill parity");
+        let mut sum_sus_tk = 0usize;
+        let mut ok_tk = 0usize;
+        let mut sum_sus_mp = 0usize;
+        let mut ok_mp = 0usize;
+        let mut sum_surv_mp = 0usize;
+        for step in 0..16usize {
+            // Advance 1 decode step so `x_buf[0]` is the exact hidden state that produced `logits_f32`!
+            cur = eng.forward_token(cur, true).expect("step").unwrap_or(2);
+            let logits = eng.read_logits().expect("read full logits");
+            let mut full_sorted: Vec<(u32, f32)> = logits
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| (i as u32, v))
+                .collect();
+            full_sorted.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+            // Top-64 0-ULP check (or verified overflow fallback)
+            if let Some((sus_tk, got_tk)) = eng.eval_cert_head_topk(64).expect("topk") {
+                ok_tk += 1;
+                sum_sus_tk += sus_tk;
+                assert_eq!(got_tk.len(), 64);
+                for r in 0..64 {
+                    assert_eq!(
+                        got_tk[r].0, full_sorted[r].0,
+                        "step {step} Top-64 rank {r} ID mismatch"
+                    );
+                    assert_eq!(
+                        got_tk[r].1.to_bits(),
+                        full_sorted[r].1.to_bits(),
+                        "step {step} Top-64 rank {r} 0-ULP logit mismatch"
+                    );
+                }
+            }
+
+            // Analytical min_p=0.005, temp=1.0 0-ULP survival-set check (or verified overflow fallback)
+            if let Some((sus_mp, got_mp)) = eng
+                .eval_cert_head_minp(1.0, 0.005, false, false, false)
+                .expect("minp")
+            {
+                ok_mp += 1;
+                sum_sus_mp += sus_mp;
+                sum_surv_mp += got_mp.len();
+                let z_max = full_sorted[0].1 as f64;
+                let cut = z_max + (0.005f64).ln();
+                let ref_mp: Vec<(u32, u32)> = full_sorted
+                    .iter()
+                    .take_while(|&&(_, z)| (z as f64) >= cut)
+                    .map(|&(id, z)| (id, z.to_bits()))
+                    .collect();
+                let got_mp_bits: Vec<(u32, u32)> =
+                    got_mp.iter().map(|&(id, z)| (id, z.to_bits())).collect();
+                assert_eq!(
+                    got_mp_bits, ref_mp,
+                    "step {step} min_p=0.005 survival set 0-ULP mismatch"
+                );
+            }
+
+            if tekken::TEKKEN_STOP_TOKENS.contains(&cur) {
+                break;
+            }
+        }
+        assert!(
+            ok_tk > 0 && ok_mp > 0,
+            "expected pruned CertHead hits on real steps: ok_tk={ok_tk} ok_mp={ok_mp}"
+        );
+        eprintln!(
+            "[#1388] 16-step Top-64 & min_p=0.005 0-ULP=EXACT (topk_pruned={ok_tk}/16 avg_sus={:.1}, minp_pruned={ok_mp}/16 avg_sus={:.1}, avg_minp_survivors={:.1})",
+            sum_sus_tk as f64 / ok_tk.max(1) as f64,
+            sum_sus_mp as f64 / ok_mp.max(1) as f64,
+            sum_surv_mp as f64 / ok_mp.max(1) as f64
+        );
+
+        let med = |mut v: Vec<f64>| -> f64 {
+            v.sort_by(|x, y| x.total_cmp(y));
+            0.5 * (v[(v.len() - 1) / 2] + v[v.len() / 2])
+        };
+
+        // 2. Solo Decode (`M=1`, CUDA Graph, 128 tokens) 0-ULP parity + N=6 ABBA
+        let run_solo = |eng: &mut NemoChonkGpuEngine, use_ch: bool| -> (Vec<u32>, f64) {
+            eng.set_cert_head_enabled(use_ch);
+            let first = eng.prefill_tokens(&prompt).expect("solo prefill");
+            let mut ids = Vec::with_capacity(128);
+            let cancel = AtomicBool::new(false);
+            let t0 = Instant::now();
+            let _ = eng
+                .decode_streaming(first, 128, &tekken::TEKKEN_STOP_TOKENS, &cancel, |t| {
+                    ids.push(t)
+                })
+                .expect("solo decode");
+            let tps = ids.len() as f64 / t0.elapsed().as_secs_f64().max(1e-9);
+            (ids, tps)
+        };
+        let (solo_a, _) = run_solo(&mut eng, false);
+        let (solo_b, _) = run_solo(&mut eng, true);
+        assert_eq!(solo_a, solo_b, "Solo Decode 128-tok 0-ULP parity failed!");
+
+        let mut sa = Vec::with_capacity(n_pairs);
+        let mut sb = Vec::with_capacity(n_pairs);
+        let mut swins = 0usize;
+        for p in 0..n_pairs {
+            let (ta, tb) = if p % 2 == 0 {
+                (run_solo(&mut eng, false).1, run_solo(&mut eng, true).1)
+            } else {
+                let tb = run_solo(&mut eng, true).1;
+                let ta = run_solo(&mut eng, false).1;
+                (ta, tb)
+            };
+            if tb > ta {
+                swins += 1;
+            }
+            sa.push(ta);
+            sb.push(tb);
+        }
+        let m_sa = med(sa);
+        let m_sb = med(sb);
+        eprintln!(
+            "[#1388] Solo Decode (M=1 Graph, 128 tok, 0-ULP=EXACT): A={m_sa:.2} -> B={m_sb:.2} tok/s ({:+.2}%, {swins}/{n_pairs} wins)",
+            (m_sb - m_sa) / m_sa * 100.0
+        );
+
+        // 3. MTP Verify (`DualSlotReplay`, 128 tokens) 0-ULP parity + N=6 ABBA
+        let run_mtp = |eng: &mut NemoChonkGpuEngine, use_ch: bool| -> (Vec<u32>, f64) {
+            eng.set_cert_head_enabled(use_ch);
+            let first = eng.prefill_tokens_with_mtp(&prompt).expect("mtp prefill");
+            let mut ids = Vec::with_capacity(128);
+            let cancel = AtomicBool::new(false);
+            let t0 = Instant::now();
+            let _ = eng
+                .decode_mtp_streaming(
+                    first,
+                    128,
+                    &tekken::TEKKEN_STOP_TOKENS,
+                    mtp::NcRollbackMode::DualSlotReplay,
+                    &cancel,
+                    |t| ids.push(t),
+                )
+                .expect("mtp decode");
+            let tps = ids.len() as f64 / t0.elapsed().as_secs_f64().max(1e-9);
+            (ids, tps)
+        };
+        let (mtp_a, _) = run_mtp(&mut eng, false);
+        let (mtp_b, _) = run_mtp(&mut eng, true);
+        assert_eq!(mtp_a, mtp_b, "MTP Verify 128-tok 0-ULP parity failed!");
+
+        let mut ma = Vec::with_capacity(n_pairs);
+        let mut mb = Vec::with_capacity(n_pairs);
+        let mut mwins = 0usize;
+        for p in 0..n_pairs {
+            let (ta, tb) = if p % 2 == 0 {
+                (run_mtp(&mut eng, false).1, run_mtp(&mut eng, true).1)
+            } else {
+                let tb = run_mtp(&mut eng, true).1;
+                let ta = run_mtp(&mut eng, false).1;
+                (ta, tb)
+            };
+            if tb > ta {
+                mwins += 1;
+            }
+            ma.push(ta);
+            mb.push(tb);
+        }
+        let m_ma = med(ma);
+        let m_mb = med(mb);
+        eprintln!(
+            "[#1388] MTP Verify (DualSlotReplay, 128 tok, 0-ULP=EXACT): A={m_ma:.2} -> B={m_mb:.2} tok/s ({:+.2}%, {mwins}/{n_pairs} wins)",
+            (m_mb - m_ma) / m_ma * 100.0
         );
     }
 }
