@@ -46,7 +46,8 @@ use crate::generated_low_ir::{
     nc_cursor_has_more_1387_ir, nc_decode_graph_eligible_1387_ir, nc_decode_pos_valid_1387_ir,
     nc_dsa_kv_store_single_1387_ir, nc_dsa_mqa_needs_reduce_1387_ir,
     nc_dsa_mqa_use_prefetch_u4_1331_ir, nc_dsa_par_topk_eligible_1404_ir,
-    nc_dsa_par_topk_n_chunks_1404_ir, nc_dsa_use_split_kv_1387_ir, nc_dsa_use_topk_1387_ir,
+    nc_dsa_par_topk_n_chunks_1404_ir, nc_dsa_pass1_single_16x4_eligible_1416_ir,
+    nc_dsa_pass1_single_16x4_grid_x_1416_ir, nc_dsa_use_split_kv_1387_ir, nc_dsa_use_topk_1387_ir,
     nc_dsa_verify_idx_share_eligible_1292_ir, nc_dsa_verify_idx_share_grid_x_1292_ir,
     nc_dsa_verify_mqa_batch_eligible_1339_ir, nc_dsa_verify_mqa_batch_split_ml_offset_1339_ir,
     nc_dsa_verify_mqa_batch_topk_row_offset_1339_ir, nc_dsa_verify_pass2_batch_eligible_1364_ir,
@@ -69,13 +70,13 @@ use crate::generated_spec::{
     NC_ATTN_HEADS_SSOT, NC_ATTN_HEAD_DIM_SSOT, NC_CERT_HEAD_FAULT_FORCE_OVERFLOW_1398_SSOT,
     NC_DENSE_HIDDEN_SSOT, NC_DIM_SSOT, NC_DSA_IDX_DIM_SSOT, NC_DSA_IDX_HEADS_SSOT,
     NC_DSA_LAYERS_SSOT, NC_DSA_PAR_TOPK_SCRATCH_BYTES_1404_SSOT,
-    NC_DSA_PAR_TOPK_THRESH_BYTES_1404_SSOT, NC_DSA_SPLIT_KV_SSOT, NC_DSA_TOPK_SSOT,
-    NC_ELASTIC_ACTION_GROW_1303_SSOT, NC_ELASTIC_ACTION_SHRINK_1303_SSOT, NC_EPS_IDX_LN_SSOT,
-    NC_EPS_RMS_SSOT, NC_EXPERT_HIDDEN_SSOT, NC_EXPERT_LATENT_SSOT, NC_GDP_CONV_CH_SSOT,
-    NC_GDP_CONV_K_SSOT, NC_GDP_HEADS_SSOT, NC_GDP_HOUSEHOLDER_SSOT, NC_GDP_IN_ROWS_SSOT,
-    NC_GDP_LAYERS_SSOT, NC_GDP_QK_DIM_SSOT, NC_GDP_V_DIM_SSOT, NC_GDP_V_TOTAL_SSOT,
-    NC_KV_BYTES_PER_TOK_BF16_1387_SSOT, NC_KV_BYTES_PER_TOK_INT8_1387_SSOT,
-    NC_KV_RESERVE_THRESHOLD_1387_SSOT, NC_MOE_LAYERS_SSOT,
+    NC_DSA_PAR_TOPK_THRESH_BYTES_1404_SSOT, NC_DSA_PASS1_SINGLE_16X4_THREADS_1416_SSOT,
+    NC_DSA_SPLIT_KV_SSOT, NC_DSA_TOPK_SSOT, NC_ELASTIC_ACTION_GROW_1303_SSOT,
+    NC_ELASTIC_ACTION_SHRINK_1303_SSOT, NC_EPS_IDX_LN_SSOT, NC_EPS_RMS_SSOT, NC_EXPERT_HIDDEN_SSOT,
+    NC_EXPERT_LATENT_SSOT, NC_GDP_CONV_CH_SSOT, NC_GDP_CONV_K_SSOT, NC_GDP_HEADS_SSOT,
+    NC_GDP_HOUSEHOLDER_SSOT, NC_GDP_IN_ROWS_SSOT, NC_GDP_LAYERS_SSOT, NC_GDP_QK_DIM_SSOT,
+    NC_GDP_V_DIM_SSOT, NC_GDP_V_TOTAL_SSOT, NC_KV_BYTES_PER_TOK_BF16_1387_SSOT,
+    NC_KV_BYTES_PER_TOK_INT8_1387_SSOT, NC_KV_RESERVE_THRESHOLD_1387_SSOT, NC_MOE_LAYERS_SSOT,
     NC_MTP_ADAPTIVE_TAU_16GB_MILLI_1313_SSOT, NC_MTP_VERIFY_MAX_B_SSOT, NC_NUM_BLOCKS_SSOT,
     NC_NUM_EXPERTS_SSOT, NC_NUM_RESIDUALS_SSOT, NC_OUT_PROJ_FULL_LOGITS_1398_SSOT,
     NC_OUT_PROJ_GREEDY_ID_ONLY_1398_SSOT, NC_OUT_PROJ_NONE_1398_SSOT,
@@ -324,6 +325,7 @@ struct NcKernelFns {
     dsa_kv_and_idx_k_store_batch_int8: CUfunction,
     layernorm_3072_batch: CUfunction,
     dsa_indexer_scores_hist_batch_int8: CUfunction,
+    dsa_indexer_scores_hist_single_16x4_int8: CUfunction,
     dsa_topk2048_select_batch: CUfunction,
     dsa_topk2048_find_thresh_batch: CUfunction,
     dsa_topk2048_par_count_batch: CUfunction,
@@ -439,6 +441,9 @@ impl NcKernelFns {
             dsa_kv_and_idx_k_store_batch_int8: get_fn("nc_dsa_kv_and_idx_k_store_batch_int8")?,
             layernorm_3072_batch: get_fn("nc_layernorm_3072_batch")?,
             dsa_indexer_scores_hist_batch_int8: get_fn("nc_dsa_indexer_scores_hist_batch_int8")?,
+            dsa_indexer_scores_hist_single_16x4_int8: get_fn(
+                "nc_dsa_indexer_scores_hist_single_16x4_int8",
+            )?,
             dsa_topk2048_select_batch: get_fn("nc_dsa_topk2048_select_batch")?,
             dsa_topk2048_find_thresh_batch: get_fn("nc_dsa_topk2048_find_thresh_batch")?,
             dsa_topk2048_par_count_batch: get_fn("nc_dsa_topk2048_par_count_batch")?,
@@ -1053,6 +1058,7 @@ pub struct NemoChonkGpuEngine {
     idx_hist_single: DeviceBuf, // [2048] U32 for 0-host-sync GPU Radix Top-2048 decode!
     idx_par_topk_scratch: DeviceBuf, // Issue #1404: 8,256 B (< 16 KiB) chunk-parallel Top-2048 scratch
     dsa_par_topk_enabled: bool, // Issue #1404: chunk-parallel Pass-2 Top-2048 toggle (default ON)
+    dsa_pass1_single_16x4_enabled: bool, // Issue #1416: 16-key x 4-head single-row INT8 Pass 1 toggle
     // Scratch buffers (sized for `NC_PREFILL_CHUNK = 64`; decode uses row 0)
     d_pos_dev: DeviceBuf,           // [1] I32
     prefill_tok_ids_dev: DeviceBuf, // [64] U32
@@ -1930,6 +1936,13 @@ impl NemoChonkGpuEngine {
             idx_hist_single,
             idx_par_topk_scratch,
             dsa_par_topk_enabled: true,
+            dsa_pass1_single_16x4_enabled: match std::env::var("LEANSONIC_NC_DSA_PASS1_16X4")
+                .as_deref()
+            {
+                Ok("1") | Ok("true") => true,
+                Ok("0") | Ok("false") => false,
+                _ => offload_rt.is_none(),
+            },
             d_pos_dev,
             prefill_tok_ids_dev,
             streams_buf,
@@ -3908,12 +3921,40 @@ impl NemoChonkGpuEngine {
         }
     }
 
+    /// Runtime toggle for Issue `#1416` 16-key x 4-head single-row INT8 DSA Pass 1 (ABBA harness).
+    pub fn set_dsa_pass1_single_16x4_enabled(&mut self, enabled: bool) {
+        self.dsa_pass1_single_16x4_enabled = enabled;
+    }
+
+    pub(crate) unsafe fn launch_dsa_indexer_single_decode_raw(
+        &self,
+        kv: &NcDsaKvLayer,
+        dsa: &DsaMixerGpu,
+        x_ptr: CUdeviceptr,
+        seq_len: usize,
+        stream: CUstream,
+    ) -> Result<(CUdeviceptr, i32), String> {
+        self.launch_dsa_indexer_single_impl(kv, dsa, x_ptr, seq_len, true, stream)
+    }
+
     pub(crate) unsafe fn launch_dsa_indexer_single_raw(
         &self,
         kv: &NcDsaKvLayer,
         dsa: &DsaMixerGpu,
         x_ptr: CUdeviceptr,
         seq_len: usize,
+        stream: CUstream,
+    ) -> Result<(CUdeviceptr, i32), String> {
+        self.launch_dsa_indexer_single_impl(kv, dsa, x_ptr, seq_len, false, stream)
+    }
+
+    unsafe fn launch_dsa_indexer_single_impl(
+        &self,
+        kv: &NcDsaKvLayer,
+        dsa: &DsaMixerGpu,
+        x_ptr: CUdeviceptr,
+        seq_len: usize,
+        is_single_decode: bool,
         stream: CUstream,
     ) -> Result<(CUdeviceptr, i32), String> {
         {
@@ -3964,7 +4005,38 @@ impl NemoChonkGpuEngine {
                 "memset(idx_hist_single)",
             )?;
             let pos0 = (seq_len - 1) as i32;
-            {
+            if nc_dsa_pass1_single_16x4_eligible_1416_ir(
+                self.dsa_pass1_single_16x4_enabled,
+                is_single_decode,
+                kv.is_int8(),
+                seq_len as u64,
+                self.max_ctx as u64,
+            ) {
+                let mut p_qi = self.idx_q_buf.ptr;
+                let mut p_wi = self.idx_w_buf.ptr;
+                let mut p_ik = kv.idx_k_cache.ptr;
+                let mut p_iks = kv.idx_k_scale.as_ref().unwrap().ptr;
+                let mut p_sc = self.idx_scores.ptr;
+                let mut p_h = self.idx_hist_single.ptr;
+                let mut p_sl = seq_len as i32;
+                let mut args: [*mut c_void; 7] = [
+                    (&mut p_qi as *mut CUdeviceptr).cast(),
+                    (&mut p_wi as *mut CUdeviceptr).cast(),
+                    (&mut p_ik as *mut CUdeviceptr).cast(),
+                    (&mut p_iks as *mut CUdeviceptr).cast(),
+                    (&mut p_sc as *mut CUdeviceptr).cast(),
+                    (&mut p_h as *mut CUdeviceptr).cast(),
+                    (&mut p_sl as *mut i32).cast(),
+                ];
+                let grid_x = nc_dsa_pass1_single_16x4_grid_x_1416_ir(seq_len as u64) as u32;
+                self.launch(
+                    self.fns.dsa_indexer_scores_hist_single_16x4_int8,
+                    (grid_x, 1, 1),
+                    (NC_DSA_PASS1_SINGLE_16X4_THREADS_1416_SSOT as u32, 1, 1),
+                    &mut args,
+                    stream,
+                )?;
+            } else {
                 let mut p_qi = self.idx_q_buf.ptr;
                 let mut p_wi = self.idx_w_buf.ptr;
                 let mut p_ik = kv.idx_k_cache.ptr;
@@ -5278,7 +5350,7 @@ impl NemoChonkGpuEngine {
                         )?;
                         let (topk_ptr, n_attend) =
                             if !use_dev_state && nc_dsa_use_topk_1387_ir(seq_len as u64) {
-                                self.launch_dsa_indexer_single_raw(
+                                self.launch_dsa_indexer_single_decode_raw(
                                     &self.dsa_kv[dsa.dsa_idx],
                                     dsa,
                                     self.x_buf.ptr,
@@ -5982,7 +6054,7 @@ impl NemoChonkGpuEngine {
                             stream,
                         )?;
                         let (topk_ptr, n_attend) = if nc_dsa_use_topk_1387_ir(seq_len as u64) {
-                            self.launch_dsa_indexer_single_raw(
+                            self.launch_dsa_indexer_single_decode_raw(
                                 &self.dsa_kv[dsa.dsa_idx],
                                 dsa,
                                 self.x_buf.ptr,
@@ -14991,6 +15063,755 @@ mod tests {
             vram_loaded_free as f64 / (1024.0 * 1024.0),
             vram_end_free as f64 / (1024.0 * 1024.0),
             (vram_loaded_free as i64 - vram_end_free as i64) as f64,
+        );
+    }
+
+    /// Issue `#1416`: CPU SSOT & fail-closed boundary test for 16-key x 4-head single-row
+    /// INT8 DSA Pass 1 (`nc_dsa_indexer_scores_hist_single_16x4_int8`).
+    #[test]
+    fn red_green_1416_nc_dsa_pass1_single_16x4_ssot() {
+        use crate::generated_spec::{
+            NC_DSA_PASS1_SINGLE_16X4_KEYS_PER_CTA_1416_SSOT,
+            NC_DSA_PASS1_SINGLE_16X4_MIN_SEQ_1416_SSOT,
+            NC_DSA_PASS1_SINGLE_16X4_SMEM_BYTES_1416_SSOT,
+            NC_DSA_PASS1_SINGLE_16X4_THREADS_1416_SSOT,
+        };
+        assert_eq!(NC_DSA_PASS1_SINGLE_16X4_KEYS_PER_CTA_1416_SSOT, 256);
+        assert_eq!(NC_DSA_PASS1_SINGLE_16X4_THREADS_1416_SSOT, 128);
+        assert_eq!(NC_DSA_PASS1_SINGLE_16X4_MIN_SEQ_1416_SSOT, 32768);
+        assert_eq!(NC_DSA_PASS1_SINGLE_16X4_SMEM_BYTES_1416_SSOT, 2192);
+        const { assert!(NC_DSA_PASS1_SINGLE_16X4_SMEM_BYTES_1416_SSOT < 4096) };
+
+        // Must reject short seq, disabled, verify fallback (!is_single_decode), BF16 KV, or stride OOB
+        assert!(!nc_dsa_pass1_single_16x4_eligible_1416_ir(
+            true, true, true, 32767, 65536
+        ));
+        assert!(nc_dsa_pass1_single_16x4_eligible_1416_ir(
+            true, true, true, 32768, 32768
+        ));
+        assert!(nc_dsa_pass1_single_16x4_eligible_1416_ir(
+            true, true, true, 131072, 132096
+        ));
+        assert!(!nc_dsa_pass1_single_16x4_eligible_1416_ir(
+            false, true, true, 65536, 65536
+        ));
+        assert!(!nc_dsa_pass1_single_16x4_eligible_1416_ir(
+            true, false, true, 65536, 65536
+        ));
+        assert!(!nc_dsa_pass1_single_16x4_eligible_1416_ir(
+            true, true, false, 65536, 65536
+        ));
+        assert!(!nc_dsa_pass1_single_16x4_eligible_1416_ir(
+            true, true, true, 65537, 65536
+        ));
+        assert_eq!(nc_dsa_pass1_single_16x4_grid_x_1416_ir(1), 1);
+        assert_eq!(nc_dsa_pass1_single_16x4_grid_x_1416_ir(256), 1);
+        assert_eq!(nc_dsa_pass1_single_16x4_grid_x_1416_ir(257), 2);
+        assert_eq!(nc_dsa_pass1_single_16x4_grid_x_1416_ir(32768), 128);
+        assert_eq!(nc_dsa_pass1_single_16x4_grid_x_1416_ir(131072), 512);
+    }
+
+    /// Issue `#1416`: Weight-free Blackwell GPU FP32 raw-bit `0-ULP` parity, 4-tool sanitizer
+    /// stress test, and `N=6` CUDA-Event Pass-1 microbenchmark (`A=batch_int8 pb=1` vs `B=16x4`).
+    #[test]
+    #[ignore]
+    fn gpu_1416_nc_dsa_pass1_single_16x4_0ulp_and_micro_abba() {
+        let ctx = Arc::new(CudaContextHandle::init(0).expect("CUDA ctx"));
+        let fns = NcKernelFns::compile(&ctx).expect("compile nemochonk_sm120");
+        let stream = ctx.compute_stream;
+        let sanitizer_mode = std::env::var("NC_1416_SANITIZER").is_ok_and(|v| v == "1");
+
+        let max_ctx = 131_328usize;
+        let d_q = DeviceBuf::alloc_zeroed(&ctx, 4 * 128 * 4).expect("d_q");
+        let d_w = DeviceBuf::alloc_zeroed(&ctx, 4 * 4).expect("d_w");
+        let d_k = DeviceBuf::alloc_zeroed(&ctx, max_ctx * 128).expect("d_k");
+        let d_ks = DeviceBuf::alloc_zeroed(&ctx, max_ctx * 4).expect("d_ks");
+        let d_sc_a = DeviceBuf::alloc_zeroed(&ctx, max_ctx * 4).expect("d_sc_a");
+        let d_sc_b = DeviceBuf::alloc_zeroed(&ctx, max_ctx * 4).expect("d_sc_b");
+        let d_hist_a = DeviceBuf::alloc_zeroed(&ctx, 2048 * 4).expect("d_hist_a");
+        let d_hist_b = DeviceBuf::alloc_zeroed(&ctx, 2048 * 4).expect("d_hist_b");
+        let d_topk_a = DeviceBuf::alloc_zeroed(&ctx, 2048 * 4).expect("d_topk_a");
+        let d_topk_b = DeviceBuf::alloc_zeroed(&ctx, 2048 * 4).expect("d_topk_b");
+        let d_scratch = DeviceBuf::alloc_zeroed(&ctx, NC_DSA_PAR_TOPK_SCRATCH_BYTES_1404_SSOT)
+            .expect("d_scratch");
+
+        let sentinel_bits: u32 = 0x5EED_CAFE;
+        let sentinel_f32 = f32::from_bits(sentinel_bits);
+
+        let run_arm = |use_16x4: bool, seq_len: usize, d_sc: CUdeviceptr, d_hist: CUdeviceptr| unsafe {
+            check_cu(
+                (ctx.api.cuMemsetD32Async)(d_hist, 0, 2048, stream),
+                "memset hist",
+            )
+            .unwrap();
+            let mut p_qi = d_q.ptr;
+            let mut p_wi = d_w.ptr;
+            let mut p_ik = d_k.ptr;
+            let mut p_iks = d_ks.ptr;
+            let mut p_sc = d_sc;
+            let mut p_h = d_hist;
+            if use_16x4 {
+                let mut p_sl = seq_len as i32;
+                let mut args: [*mut c_void; 7] = [
+                    (&mut p_qi as *mut CUdeviceptr).cast(),
+                    (&mut p_wi as *mut CUdeviceptr).cast(),
+                    (&mut p_ik as *mut CUdeviceptr).cast(),
+                    (&mut p_iks as *mut CUdeviceptr).cast(),
+                    (&mut p_sc as *mut CUdeviceptr).cast(),
+                    (&mut p_h as *mut CUdeviceptr).cast(),
+                    (&mut p_sl as *mut i32).cast(),
+                ];
+                let gx = nc_dsa_pass1_single_16x4_grid_x_1416_ir(seq_len as u64) as u32;
+                check_cu(
+                    (ctx.api.cuLaunchKernel)(
+                        fns.dsa_indexer_scores_hist_single_16x4_int8,
+                        gx,
+                        1,
+                        1,
+                        NC_DSA_PASS1_SINGLE_16X4_THREADS_1416_SSOT as u32,
+                        1,
+                        1,
+                        0,
+                        stream,
+                        args.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ),
+                    "launch 16x4",
+                )
+                .unwrap();
+            } else {
+                let mut p_p0 = (seq_len - 1) as i32;
+                let mut pb = 1i32;
+                let mut pstr = max_ctx as i32;
+                let mut args: [*mut c_void; 9] = [
+                    (&mut p_qi as *mut CUdeviceptr).cast(),
+                    (&mut p_wi as *mut CUdeviceptr).cast(),
+                    (&mut p_ik as *mut CUdeviceptr).cast(),
+                    (&mut p_iks as *mut CUdeviceptr).cast(),
+                    (&mut p_sc as *mut CUdeviceptr).cast(),
+                    (&mut p_h as *mut CUdeviceptr).cast(),
+                    (&mut p_p0 as *mut i32).cast(),
+                    (&mut pb as *mut i32).cast(),
+                    (&mut pstr as *mut i32).cast(),
+                ];
+                check_cu(
+                    (ctx.api.cuLaunchKernel)(
+                        fns.dsa_indexer_scores_hist_batch_int8,
+                        (seq_len as u32).div_ceil(256),
+                        1,
+                        1,
+                        128,
+                        1,
+                        1,
+                        0,
+                        stream,
+                        args.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ),
+                    "launch batch pb=1",
+                )
+                .unwrap();
+            }
+        };
+
+        let run_pass2 =
+            |seq_len: usize, d_sc: CUdeviceptr, d_hist: CUdeviceptr, d_tk: CUdeviceptr| unsafe {
+                let mut p_sc = d_sc;
+                let mut p_h = d_hist;
+                let mut p_tk = d_tk;
+                let mut p_p0 = (seq_len - 1) as i32;
+                let mut pb = 1i32;
+                let mut pstr = max_ctx as i32;
+                if nc_dsa_par_topk_eligible_1404_ir(true, seq_len as u64, 1, max_ctx as u64) {
+                    let n_chunks = nc_dsa_par_topk_n_chunks_1404_ir(seq_len as u64) as u32;
+                    let mut p_th = d_scratch.ptr;
+                    let mut p_cnt = d_scratch.ptr + NC_DSA_PAR_TOPK_THRESH_BYTES_1404_SSOT as u64;
+                    let mut a1: [*mut c_void; 5] = [
+                        (&mut p_h as *mut CUdeviceptr).cast(),
+                        (&mut p_th as *mut CUdeviceptr).cast(),
+                        (&mut p_p0 as *mut i32).cast(),
+                        (&mut pb as *mut i32).cast(),
+                        (&mut pstr as *mut i32).cast(),
+                    ];
+                    check_cu(
+                        (ctx.api.cuLaunchKernel)(
+                            fns.dsa_topk2048_find_thresh_batch,
+                            1,
+                            1,
+                            1,
+                            256,
+                            1,
+                            1,
+                            0,
+                            stream,
+                            a1.as_mut_ptr(),
+                            core::ptr::null_mut(),
+                        ),
+                        "pass2 find_thresh",
+                    )
+                    .unwrap();
+                    let mut a2: [*mut c_void; 6] = [
+                        (&mut p_sc as *mut CUdeviceptr).cast(),
+                        (&mut p_th as *mut CUdeviceptr).cast(),
+                        (&mut p_cnt as *mut CUdeviceptr).cast(),
+                        (&mut p_p0 as *mut i32).cast(),
+                        (&mut pb as *mut i32).cast(),
+                        (&mut pstr as *mut i32).cast(),
+                    ];
+                    check_cu(
+                        (ctx.api.cuLaunchKernel)(
+                            fns.dsa_topk2048_par_count_batch,
+                            n_chunks,
+                            1,
+                            1,
+                            256,
+                            1,
+                            1,
+                            0,
+                            stream,
+                            a2.as_mut_ptr(),
+                            core::ptr::null_mut(),
+                        ),
+                        "pass2 par_count",
+                    )
+                    .unwrap();
+                    let mut a3: [*mut c_void; 7] = [
+                        (&mut p_sc as *mut CUdeviceptr).cast(),
+                        (&mut p_th as *mut CUdeviceptr).cast(),
+                        (&mut p_cnt as *mut CUdeviceptr).cast(),
+                        (&mut p_tk as *mut CUdeviceptr).cast(),
+                        (&mut p_p0 as *mut i32).cast(),
+                        (&mut pb as *mut i32).cast(),
+                        (&mut pstr as *mut i32).cast(),
+                    ];
+                    check_cu(
+                        (ctx.api.cuLaunchKernel)(
+                            fns.dsa_topk2048_par_scatter_batch,
+                            n_chunks,
+                            1,
+                            1,
+                            256,
+                            1,
+                            1,
+                            0,
+                            stream,
+                            a3.as_mut_ptr(),
+                            core::ptr::null_mut(),
+                        ),
+                        "pass2 par_scatter",
+                    )
+                    .unwrap();
+                } else {
+                    let mut args: [*mut c_void; 6] = [
+                        (&mut p_sc as *mut CUdeviceptr).cast(),
+                        (&mut p_h as *mut CUdeviceptr).cast(),
+                        (&mut p_tk as *mut CUdeviceptr).cast(),
+                        (&mut p_p0 as *mut i32).cast(),
+                        (&mut pb as *mut i32).cast(),
+                        (&mut pstr as *mut i32).cast(),
+                    ];
+                    check_cu(
+                        (ctx.api.cuLaunchKernel)(
+                            fns.dsa_topk2048_select_batch,
+                            1,
+                            1,
+                            1,
+                            256,
+                            1,
+                            1,
+                            0,
+                            stream,
+                            args.as_mut_ptr(),
+                            core::ptr::null_mut(),
+                        ),
+                        "pass2 select",
+                    )
+                    .unwrap();
+                }
+            };
+
+        // 1. Edge cases: random mixed, all-zeros, sign-cancellation, +/-127 extremes, threshold ties
+        let cases: &[(&str, usize, u32)] = if sanitizer_mode {
+            &[
+                ("mixed_2049", 2049, 0),
+                ("cancel_4097", 4097, 2),
+                ("extreme_32769", 32769, 3),
+                ("ties_65537", 65537, 4),
+                ("zeros_131073", 131073, 1),
+            ]
+        } else {
+            &[
+                ("mixed_2049", 2049, 0),
+                ("mixed_2050", 2050, 0),
+                ("zeros_4095", 4095, 1),
+                ("cancel_4096", 4096, 2),
+                ("extreme_4097", 4097, 3),
+                ("ties_32767", 32767, 4),
+                ("mixed_32768", 32768, 0),
+                ("cancel_32769", 32769, 2),
+                ("extreme_65535", 65535, 3),
+                ("mixed_65536", 65536, 0),
+                ("ties_65537", 65537, 4),
+                ("cancel_131071", 131071, 2),
+                ("mixed_131072", 131072, 0),
+                ("extreme_131073", 131073, 3),
+            ]
+        };
+
+        let mut h_q = vec![0.0f32; 4 * 128];
+        let mut h_w = [0.0f32; 4];
+        let mut h_k = vec![0i8; max_ctx * 128];
+        let mut h_ks = vec![0.0f32; max_ctx];
+        let mut h_sc_init = vec![sentinel_f32; max_ctx];
+        let mut h_sc_a = vec![0.0f32; max_ctx];
+        let mut h_sc_b = vec![0.0f32; max_ctx];
+        let mut h_sc_b2 = vec![0.0f32; max_ctx];
+        let mut h_hist_a = vec![0u32; 2048];
+        let mut h_hist_b = vec![0u32; 2048];
+        let mut h_tk_a = vec![0i32; 2048];
+        let mut h_tk_b = vec![0i32; 2048];
+
+        let mut total_score_mismatches = 0usize;
+        let mut max_ulp_diff = 0u32;
+        for &(label, seq_len, kind) in cases {
+            let mut rng = (seq_len as u64)
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1416 + kind as u64);
+            let mut next_u32 = || -> u32 {
+                rng = rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (rng >> 32) as u32
+            };
+            for h in 0..4 {
+                h_w[h] = match kind {
+                    1 => 0.0,
+                    _ => ((next_u32() % 200) as f32 - 50.0) * 0.01,
+                };
+                for d in 0..128 {
+                    h_q[h * 128 + d] = match kind {
+                        1 => 0.0,
+                        2 => {
+                            if d % 2 == 0 {
+                                1.375
+                            } else {
+                                -1.375
+                            }
+                        }
+                        3 => {
+                            if (h + d) % 2 == 0 {
+                                3.5
+                            } else {
+                                -3.5
+                            }
+                        }
+                        4 => 0.25,
+                        _ => ((next_u32() % 4001) as f32 - 2000.0) * 0.001,
+                    };
+                }
+            }
+            for t in 0..seq_len {
+                h_ks[t] = match kind {
+                    1 => 0.0,
+                    4 => 0.015625,
+                    _ => ((next_u32() % 100) as f32 + 1.0) * 0.0005,
+                };
+                let row = &mut h_k[t * 128..(t + 1) * 128];
+                match kind {
+                    1 => row.fill(0),
+                    2 => {
+                        for (d, slot) in row.iter_mut().enumerate() {
+                            *slot = if (t + d) % 2 == 0 { 64 } else { -64 };
+                        }
+                    }
+                    3 => {
+                        for (d, slot) in row.iter_mut().enumerate() {
+                            *slot = if (t * 7 + d) % 3 == 0 { 127 } else { -127 };
+                        }
+                    }
+                    4 => {
+                        // Force heavy threshold ties
+                        let v: i8 = if t % 3 == 0 { 16 } else { 15 };
+                        row.fill(v);
+                    }
+                    _ => {
+                        for slot in row.iter_mut() {
+                            *slot = ((next_u32() % 255) as i32 - 127) as i8;
+                        }
+                    }
+                }
+            }
+            // Poison tail beyond seq_len to catch any OOB writes
+            h_sc_init.fill(sentinel_f32);
+            unsafe {
+                check_cu(
+                    (ctx.api.cuMemcpyHtoD_v2)(d_q.ptr, h_q.as_ptr().cast(), h_q.len() * 4),
+                    "H2D q",
+                )
+                .unwrap();
+                check_cu(
+                    (ctx.api.cuMemcpyHtoD_v2)(d_w.ptr, h_w.as_ptr().cast(), h_w.len() * 4),
+                    "H2D w",
+                )
+                .unwrap();
+                check_cu(
+                    (ctx.api.cuMemcpyHtoD_v2)(d_k.ptr, h_k.as_ptr().cast(), seq_len * 128),
+                    "H2D k",
+                )
+                .unwrap();
+                check_cu(
+                    (ctx.api.cuMemcpyHtoD_v2)(d_ks.ptr, h_ks.as_ptr().cast(), seq_len * 4),
+                    "H2D ks",
+                )
+                .unwrap();
+                check_cu(
+                    (ctx.api.cuMemcpyHtoD_v2)(d_sc_a.ptr, h_sc_init.as_ptr().cast(), max_ctx * 4),
+                    "H2D sc_a",
+                )
+                .unwrap();
+                check_cu(
+                    (ctx.api.cuMemcpyHtoD_v2)(d_sc_b.ptr, h_sc_init.as_ptr().cast(), max_ctx * 4),
+                    "H2D sc_b",
+                )
+                .unwrap();
+            }
+
+            run_arm(false, seq_len, d_sc_a.ptr, d_hist_a.ptr);
+            run_pass2(seq_len, d_sc_a.ptr, d_hist_a.ptr, d_topk_a.ptr);
+            run_arm(true, seq_len, d_sc_b.ptr, d_hist_b.ptr);
+            run_pass2(seq_len, d_sc_b.ptr, d_hist_b.ptr, d_topk_b.ptr);
+            ctx.sync_compute().unwrap();
+
+            unsafe {
+                check_cu(
+                    (ctx.api.cuMemcpyDtoH_v2)(h_sc_a.as_mut_ptr().cast(), d_sc_a.ptr, max_ctx * 4),
+                    "D2H sc_a",
+                )
+                .unwrap();
+                check_cu(
+                    (ctx.api.cuMemcpyDtoH_v2)(h_sc_b.as_mut_ptr().cast(), d_sc_b.ptr, max_ctx * 4),
+                    "D2H sc_b",
+                )
+                .unwrap();
+                check_cu(
+                    (ctx.api.cuMemcpyDtoH_v2)(h_hist_a.as_mut_ptr().cast(), d_hist_a.ptr, 2048 * 4),
+                    "D2H hist_a",
+                )
+                .unwrap();
+                check_cu(
+                    (ctx.api.cuMemcpyDtoH_v2)(h_hist_b.as_mut_ptr().cast(), d_hist_b.ptr, 2048 * 4),
+                    "D2H hist_b",
+                )
+                .unwrap();
+                check_cu(
+                    (ctx.api.cuMemcpyDtoH_v2)(h_tk_a.as_mut_ptr().cast(), d_topk_a.ptr, 2048 * 4),
+                    "D2H tk_a",
+                )
+                .unwrap();
+                check_cu(
+                    (ctx.api.cuMemcpyDtoH_v2)(h_tk_b.as_mut_ptr().cast(), d_topk_b.ptr, 2048 * 4),
+                    "D2H tk_b",
+                )
+                .unwrap();
+            }
+
+            // Re-run B to confirm B/B exact determinism
+            run_arm(true, seq_len, d_sc_b.ptr, d_hist_b.ptr);
+            ctx.sync_compute().unwrap();
+            unsafe {
+                check_cu(
+                    (ctx.api.cuMemcpyDtoH_v2)(h_sc_b2.as_mut_ptr().cast(), d_sc_b.ptr, max_ctx * 4),
+                    "D2H sc_b2",
+                )
+                .unwrap();
+            }
+            for t in 0..max_ctx {
+                assert_eq!(
+                    h_sc_b[t].to_bits(),
+                    h_sc_b2[t].to_bits(),
+                    "#1416 B/B nondeterminism at {label} t={t}"
+                );
+            }
+            // Check untouched canary tail [seq_len..max_ctx)
+            for (t, &v) in h_sc_b.iter().enumerate().take(max_ctx).skip(seq_len) {
+                assert_eq!(
+                    v.to_bits(),
+                    sentinel_bits,
+                    "#1416 OOB tail overwrite at {label} t={t}"
+                );
+            }
+            let mut case_mism = 0usize;
+            for t in 0..seq_len {
+                let ba = h_sc_a[t].to_bits();
+                let bb = h_sc_b[t].to_bits();
+                if ba != bb {
+                    case_mism += 1;
+                    let ulp = ba.abs_diff(bb);
+                    if ulp > max_ulp_diff {
+                        max_ulp_diff = ulp;
+                    }
+                }
+            }
+            let hist_eq = h_hist_a == h_hist_b;
+            let topk_eq = h_tk_a == h_tk_b;
+            eprintln!(
+                "  [#1416 PARITY {label:>14}] seq={seq_len:>6} score_bit_mism={case_mism} max_ulp={max_ulp_diff} hist_eq={hist_eq} topk_eq={topk_eq}"
+            );
+            total_score_mismatches += case_mism;
+            assert_eq!(case_mism, 0, "#1416 score raw-bit mismatch in {label}");
+            assert!(hist_eq, "#1416 hist mismatch in {label}");
+            assert!(topk_eq, "#1416 Top-2048 mismatch in {label}");
+        }
+        eprintln!(
+            "[#1416 PARITY SUMMARY] {}/{} cases 0-ULP EXACT (raw FP32 bits + hist + Top-2048 + tail canary + B/B)",
+            cases.len(),
+            cases.len()
+        );
+        assert_eq!(total_score_mismatches, 0);
+
+        if sanitizer_mode {
+            return;
+        }
+
+        // 2. CUDA-Event N=6 ABBA Pass-1 microbenchmark (1-layer & 8-layer sum)
+        let mut ev0: CUevent = core::ptr::null_mut();
+        let mut ev1: CUevent = core::ptr::null_mut();
+        unsafe {
+            check_cu((ctx.api.cuEventCreate)(&mut ev0, 0), "ev0").unwrap();
+            check_cu((ctx.api.cuEventCreate)(&mut ev1, 0), "ev1").unwrap();
+        }
+        let measure_8layer_us = |use_16x4: bool, seq_len: usize| -> f64 {
+            let reps = 20usize;
+            for _ in 0..4 {
+                for _ in 0..8 {
+                    run_arm(use_16x4, seq_len, d_sc_a.ptr, d_hist_a.ptr);
+                }
+            }
+            ctx.sync_compute().unwrap();
+            unsafe {
+                check_cu((ctx.api.cuEventRecord)(ev0, stream), "rec0").unwrap();
+                for _ in 0..reps {
+                    for _ in 0..8 {
+                        run_arm(use_16x4, seq_len, d_sc_a.ptr, d_hist_a.ptr);
+                    }
+                }
+                check_cu((ctx.api.cuEventRecord)(ev1, stream), "rec1").unwrap();
+                check_cu((ctx.api.cuEventSynchronize)(ev1), "sync1").unwrap();
+                let mut ms = 0.0f32;
+                check_cu(
+                    (ctx.api.cuEventElapsedTime.unwrap())(&mut ms, ev0, ev1),
+                    "elapsed",
+                )
+                .unwrap();
+                (ms as f64) * 1000.0 / (reps as f64)
+            }
+        };
+        for &seq_len in &[4096usize, 32768, 65536, 131072] {
+            let mut va = Vec::new();
+            let mut vb = Vec::new();
+            let mut wins = 0usize;
+            for p in 0..6 {
+                let (ta, tb) = if p % 2 == 0 {
+                    (
+                        measure_8layer_us(false, seq_len),
+                        measure_8layer_us(true, seq_len),
+                    )
+                } else {
+                    let tb = measure_8layer_us(true, seq_len);
+                    let ta = measure_8layer_us(false, seq_len);
+                    (ta, tb)
+                };
+                if tb < ta {
+                    wins += 1;
+                }
+                va.push(ta);
+                vb.push(tb);
+            }
+            va.sort_by(|x, y| x.total_cmp(y));
+            vb.sort_by(|x, y| x.total_cmp(y));
+            let ma = 0.5 * (va[2] + va[3]);
+            let mb = 0.5 * (vb[2] + vb[3]);
+            eprintln!(
+                "  [#1416 MICRO 8L Pass1 P={seq_len:>6}] A={ma:7.2} us ({:5.2}/L) -> B={mb:7.2} us ({:5.2}/L) | {:+.2}% ({:.2}x, wins={wins}/6)",
+                ma / 8.0,
+                mb / 8.0,
+                (mb - ma) / ma * 100.0,
+                ma / mb
+            );
+        }
+        unsafe {
+            let _ = (ctx.api.cuEventDestroy_v2)(ev0);
+            let _ = (ctx.api.cuEventDestroy_v2)(ev1);
+        }
+    }
+
+    /// Issue `#1416`: Real-weights Blackwell E2E `0-ULP` + `N=6` ABBA (`tok/s`, `p95 ITL`, TTFT,
+    /// `+0 B` VRAM) across `P = 4096, 32768, 65536, 131072` (plus optional `gen=256` & repeat/conv).
+    #[test]
+    #[ignore]
+    fn gpu_1416_nc_dsa_pass1_single_16x4_real_e2e_abba() {
+        let dir = std::env::var("NC_TEST_WEIGHTS_DIR")
+            .unwrap_or_else(|_| "/models/canonical/nemochonk-nano-95b-a7b-preview".to_string());
+        let ctx_len: usize = std::env::var("LEANSONIC_CTX")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(132_096);
+        let gen_steps: usize = std::env::var("NC_1416_GEN")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(32);
+        let n_pairs: usize = std::env::var("NC_1416_PAIRS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let mut eng =
+            NemoChonkGpuEngine::load_from_dir(Path::new(&dir), ctx_len).expect("load NemoChonk");
+        assert!(
+            eng.kv_int8,
+            "#1416 real E2E requires LEANSONIC_NC_KV_INT8=1"
+        );
+        let vram_start = eng.free_vram_bytes().expect("vram start");
+
+        let make_prompt = |len: usize, variant: u32| -> Vec<u32> {
+            let mut v = Vec::with_capacity(len);
+            v.push(1u32);
+            match variant {
+                0 => {
+                    // Fixed deterministic #1404 prompt
+                    let mut x = 1404u32.wrapping_mul(1664525).wrapping_add(1013904223);
+                    for i in 1..len {
+                        x = x
+                            .wrapping_mul(1664525)
+                            .wrapping_add(1013904223 ^ (i as u32));
+                        v.push(1000 + (x % 32000));
+                    }
+                }
+                _ => {
+                    // Periodic / structured repeating sequence
+                    let pat = [1234u32, 5678, 9012, 3456, 7890, 2345, 6789, 4321];
+                    for i in 1..len {
+                        v.push(pat[i % pat.len()]);
+                    }
+                }
+            }
+            v
+        };
+
+        let med = |mut v: Vec<f64>| -> f64 {
+            v.sort_by(|x, y| x.total_cmp(y));
+            let n = v.len();
+            if n % 2 == 1 {
+                v[n / 2]
+            } else {
+                0.5 * (v[n / 2 - 1] + v[n / 2])
+            }
+        };
+
+        for &plen in &[4096usize, 32768, 65536, 131072] {
+            if plen + gen_steps + 16 > ctx_len {
+                continue;
+            }
+            let prompt = make_prompt(
+                plen,
+                std::env::var("NC_1416_VARIANT")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0),
+            );
+            let t_pf = Instant::now();
+            let f0 = eng.prefill_macro_chunked(&prompt, false).expect("prefill");
+            let ttft_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
+            let snap = eng.snapshot_prefix_state(&prompt).expect("snap");
+            let vram_pre_decode = eng.free_vram_bytes().expect("vram pre decode");
+
+            let run_once = |eng: &mut NemoChonkGpuEngine, use_16x4: bool| -> (Vec<u32>, f64, f64) {
+                eng.restore_prefix_snapshot(&snap).expect("restore");
+                eng.set_dsa_pass1_single_16x4_enabled(use_16x4);
+                let mut cur = f0;
+                let mut toks = Vec::with_capacity(gen_steps);
+                let mut itls_ms = Vec::with_capacity(gen_steps);
+                let t0 = Instant::now();
+                for _ in 0..gen_steps {
+                    let ts = Instant::now();
+                    cur = eng.forward_token_greedy_id_only(cur).expect("step");
+                    itls_ms.push(ts.elapsed().as_secs_f64() * 1000.0);
+                    toks.push(cur);
+                }
+                let tps = gen_steps as f64 / t0.elapsed().as_secs_f64();
+                itls_ms.sort_by(|x, y| x.total_cmp(y));
+                let p95_idx = ((gen_steps as f64 * 0.95).ceil() as usize)
+                    .saturating_sub(1)
+                    .min(gen_steps - 1);
+                (toks, tps, itls_ms[p95_idx])
+            };
+
+            // Warmup + AA / BB / AB 0-ULP check
+            let (ta1, _, _) = run_once(&mut eng, false);
+            let (ta2, _, _) = run_once(&mut eng, false);
+            let (tb1, _, _) = run_once(&mut eng, true);
+            let (tb2, _, _) = run_once(&mut eng, true);
+            let aa_eq = ta1 == ta2;
+            let bb_eq = tb1 == tb2;
+            let ab_eq = ta1 == tb1;
+            eprintln!(
+                "  [#1416 E2E PARITY P={plen:>6} gen={gen_steps}] AA={aa_eq} BB={bb_eq} AB={ab_eq} (offloaded={})",
+                eng.is_offloaded()
+            );
+            if !eng.is_offloaded() {
+                assert!(
+                    aa_eq && bb_eq && ab_eq,
+                    "#1416 E2E 0-ULP mismatch at P={plen}"
+                );
+            }
+
+            let mut a_tps = Vec::new();
+            let mut b_tps = Vec::new();
+            let mut a_p95 = Vec::new();
+            let mut b_p95 = Vec::new();
+            let mut wins = 0usize;
+            for p in 0..n_pairs {
+                let (ra, pa, rb, pb) = if p % 2 == 0 {
+                    let (_, ra, pa) = run_once(&mut eng, false);
+                    let (_, rb, pb) = run_once(&mut eng, true);
+                    (ra, pa, rb, pb)
+                } else {
+                    let (_, rb, pb) = run_once(&mut eng, true);
+                    let (_, ra, pa) = run_once(&mut eng, false);
+                    (ra, pa, rb, pb)
+                };
+                if rb > ra {
+                    wins += 1;
+                }
+                a_tps.push(ra);
+                b_tps.push(rb);
+                a_p95.push(pa);
+                b_p95.push(pb);
+            }
+            let ma = med(a_tps);
+            let mb = med(b_tps);
+            let mp95a = med(a_p95);
+            let mp95b = med(b_p95);
+            let vram_post_decode = eng.free_vram_bytes().expect("vram post decode");
+            let vram_decode_delta = vram_pre_decode as i64 - vram_post_decode as i64;
+            eprintln!(
+                "  [#1416 REAL E2E P={plen:>6} gen={gen_steps}] A={ma:.2} -> B={mb:.2} tok/s ({:+.2}%, wins={wins}/{n_pairs}) | p95_ITL {mp95a:.3}->{mp95b:.3} ms ({:+.2}%) | TTFT={ttft_ms:.1} ms | decode_vram_delta={vram_decode_delta:+} B",
+                (mb - ma) / ma * 100.0,
+                (mp95b - mp95a) / mp95a * 100.0
+            );
+            if !eng.is_offloaded() {
+                assert_eq!(
+                    vram_decode_delta, 0,
+                    "#1416 must add +0 B VRAM during decode at P={plen}"
+                );
+            }
+        }
+
+        let vram_end = eng.free_vram_bytes().expect("vram end");
+        eprintln!(
+            "[#1416 VRAM] start_free={:.2} MiB -> end_free={:.2} MiB (delta={:+.0} B)",
+            vram_start as f64 / (1024.0 * 1024.0),
+            vram_end as f64 / (1024.0 * 1024.0),
+            (vram_start as i64 - vram_end as i64) as f64
         );
     }
 }
