@@ -822,7 +822,14 @@ impl ServingBackend for InklingBatchServingBackend {
             })
             .map_err(|_| "scheduler stopped".to_string())?;
 
-        let mut dec = InklingChannelDecoder::new_for_effort(effort);
+        let tools_active = leansonic_core::generated_low_ir::serving_tools_inject_active_1352_ir(
+            !req.tools.is_empty(),
+            matches!(
+                req.tool_choice,
+                Some(leansonic_core::serving::ToolChoice::None)
+            ),
+        );
+        let mut dec = InklingChannelDecoder::new_for_effort_with_tools(effort, tools_active);
         let mut vis_cursor = 0usize;
         let mut think_cursor = 0usize;
         let mut generated: Vec<u32> = Vec::new();

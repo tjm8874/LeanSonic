@@ -1496,32 +1496,49 @@ fn spawn_mg_batch_scheduler(
                                     let drop_n = acc.len().saturating_sub(keep);
                                     engine.rollback_slot(slot_id, drop_n);
                                     active[i].budget_dec = None;
-                                    let _ = active[i].events.send(MgBatchEvent::BudgetClosed);
-                                    for &ct in &close_seq {
-                                        let _ = active[i].events.send(MgBatchEvent::Token(ct));
-                                    }
-                                    match engine.prefill_slot(slot_id, &close_seq) {
-                                        Ok(next_tok) => {
-                                            let hit_stop = mg_is_stop_tok_1236_ir(next_tok as u64);
-                                            active[i].cur_tok = next_tok;
-                                            active[i].emitted += 1;
-                                            let send_ok = active[i]
-                                                .events
-                                                .send(MgBatchEvent::Token(next_tok))
-                                                .is_ok();
-                                            if mg_batch_should_finish_1236_ir(
-                                                send_ok,
-                                                hit_stop,
-                                                active[i].emitted as u64,
-                                                active[i].max_new as u64,
-                                            ) {
-                                                finished = true;
-                                                stopped = hit_stop;
-                                            }
+                                    if !engine.can_inject_budget_close_slot(
+                                        slot_id,
+                                        active[i].emitted,
+                                        active[i].max_new,
+                                        close_seq.len(),
+                                    ) {
+                                        // Issue #1405 (TensorFold#11470): close_seq would exceed
+                                        // max_ctx, BasinKV gpu_full_cap, or max_new; terminate
+                                        // cleanly with finish_reason="length" without affecting
+                                        // sibling slots.
+                                        finished = true;
+                                        stopped = false;
+                                    } else {
+                                        let _ = active[i].events.send(MgBatchEvent::BudgetClosed);
+                                        for &ct in &close_seq {
+                                            let _ = active[i].events.send(MgBatchEvent::Token(ct));
                                         }
-                                        Err(e) => {
-                                            let _ = active[i].events.send(MgBatchEvent::Error(e));
-                                            finished = true;
+                                        active[i].emitted += close_seq.len();
+                                        match engine.prefill_slot(slot_id, &close_seq) {
+                                            Ok(next_tok) => {
+                                                let hit_stop =
+                                                    mg_is_stop_tok_1236_ir(next_tok as u64);
+                                                active[i].cur_tok = next_tok;
+                                                active[i].emitted += 1;
+                                                let send_ok = active[i]
+                                                    .events
+                                                    .send(MgBatchEvent::Token(next_tok))
+                                                    .is_ok();
+                                                if mg_batch_should_finish_1236_ir(
+                                                    send_ok,
+                                                    hit_stop,
+                                                    active[i].emitted as u64,
+                                                    active[i].max_new as u64,
+                                                ) {
+                                                    finished = true;
+                                                    stopped = hit_stop;
+                                                }
+                                            }
+                                            Err(e) => {
+                                                let _ =
+                                                    active[i].events.send(MgBatchEvent::Error(e));
+                                                finished = true;
+                                            }
                                         }
                                     }
                                 }
@@ -1592,33 +1609,48 @@ fn spawn_mg_batch_scheduler(
                                     if trigger_close {
                                         let slot_id = active[i].slot;
                                         active[i].budget_dec = None;
-                                        let _ = active[i].events.send(MgBatchEvent::BudgetClosed);
-                                        for &ct in &close_seq {
-                                            let _ = active[i].events.send(MgBatchEvent::Token(ct));
-                                        }
-                                        match engine.prefill_slot(slot_id, &close_seq) {
-                                            Ok(next_tok) => {
-                                                let hs2 = mg_is_stop_tok_1236_ir(next_tok as u64);
-                                                active[i].cur_tok = next_tok;
-                                                active[i].emitted += 1;
-                                                let ok2 = active[i]
-                                                    .events
-                                                    .send(MgBatchEvent::Token(next_tok))
-                                                    .is_ok();
-                                                if mg_batch_should_finish_1236_ir(
-                                                    ok2,
-                                                    hs2,
-                                                    active[i].emitted as u64,
-                                                    active[i].max_new as u64,
-                                                ) {
-                                                    done_now = true;
-                                                    stop_now = hs2;
-                                                }
-                                            }
-                                            Err(e) => {
+                                        if !engine.can_inject_budget_close_slot(
+                                            slot_id,
+                                            active[i].emitted,
+                                            active[i].max_new,
+                                            close_seq.len(),
+                                        ) {
+                                            done_now = true;
+                                            stop_now = false;
+                                        } else {
+                                            let _ =
+                                                active[i].events.send(MgBatchEvent::BudgetClosed);
+                                            for &ct in &close_seq {
                                                 let _ =
-                                                    active[i].events.send(MgBatchEvent::Error(e));
-                                                done_now = true;
+                                                    active[i].events.send(MgBatchEvent::Token(ct));
+                                            }
+                                            active[i].emitted += close_seq.len();
+                                            match engine.prefill_slot(slot_id, &close_seq) {
+                                                Ok(next_tok) => {
+                                                    let hs2 =
+                                                        mg_is_stop_tok_1236_ir(next_tok as u64);
+                                                    active[i].cur_tok = next_tok;
+                                                    active[i].emitted += 1;
+                                                    let ok2 = active[i]
+                                                        .events
+                                                        .send(MgBatchEvent::Token(next_tok))
+                                                        .is_ok();
+                                                    if mg_batch_should_finish_1236_ir(
+                                                        ok2,
+                                                        hs2,
+                                                        active[i].emitted as u64,
+                                                        active[i].max_new as u64,
+                                                    ) {
+                                                        done_now = true;
+                                                        stop_now = hs2;
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    let _ = active[i]
+                                                        .events
+                                                        .send(MgBatchEvent::Error(e));
+                                                    done_now = true;
+                                                }
                                             }
                                         }
                                     }
@@ -1941,25 +1973,33 @@ impl ServingBackend for MuseGlimmerServingBackend {
                         },
                     )?;
                     if need_force_close && !hs && em < max_new && !cancel.load(Ordering::Relaxed) {
-                        forced_close_injected = true;
                         let close_seq = build_mg_budget_close_tokens(&self.tok);
-                        for &ct in &close_seq {
-                            dec.push_token(&self.tok, ct, &mut *on_event);
+                        if engine.can_inject_budget_close_slot(0, em, max_new, close_seq.len()) {
+                            forced_close_injected = true;
+                            for &ct in &close_seq {
+                                token_ids.push(ct as usize);
+                                dec.push_token(&self.tok, ct, &mut *on_event);
+                            }
+                            em += close_seq.len();
+                            let resume_tok = engine.prefill_slot(0, &close_seq)?;
+                            let (em2, hs2, _acc2, _cyc2) = engine.decode_streaming(
+                                resume_tok,
+                                max_new.saturating_sub(em),
+                                self.use_dflash2,
+                                &MG_STOP_TOKENS,
+                                &cancel,
+                                |tok_id| {
+                                    token_ids.push(tok_id as usize);
+                                    dec.push_token(&self.tok, tok_id, &mut *on_event);
+                                },
+                            )?;
+                            em += em2;
+                            hs = hs2;
+                        } else {
+                            // Issue #1405 (TensorFold#11470): close_seq would exceed max_ctx,
+                            // BasinKV gpu_full_cap, or max_new; finish cleanly with length.
+                            hs = false;
                         }
-                        let resume_tok = engine.prefill_slot(0, &close_seq)?;
-                        let (em2, hs2, _acc2, _cyc2) = engine.decode_streaming(
-                            resume_tok,
-                            max_new.saturating_sub(em),
-                            self.use_dflash2,
-                            &MG_STOP_TOKENS,
-                            &cancel,
-                            |tok_id| {
-                                token_ids.push(tok_id as usize);
-                                dec.push_token(&self.tok, tok_id, &mut *on_event);
-                            },
-                        )?;
-                        em += em2;
-                        hs = hs2;
                     }
                     (em, hs)
                 };
@@ -2573,5 +2613,110 @@ mod tests {
         assert_eq!(parsed.tools[0].name, "run");
         assert_eq!(parsed.tools[0].description, "Run cmd");
         assert!(parsed.tools[0].parameters_json.contains("\"cmd\""));
+    }
+
+    /// Gate 5 Real Red->Green (Issue #1405 / TensorFold#11470 & basalt#4234):
+    /// 1. `mg_budget_close_fits_bounds_1405_ir` rejects close_seq injection whenever
+    ///    `cur_pos + close_len >= max_ctx`, `emitted + close_len >= max_new`, or
+    ///    BasinKV `full_pos + close_len >= gpu_full_cap`, preventing `prefill_slot` Err.
+    /// 2. `InklingChannelDecoder` with `tools_active = false` (`tools=[]` or `tool_choice="none"`)
+    ///    never extracts `tool_calls`, keeping spontaneous tool JSON in visible text.
+    #[test]
+    fn red_green_1405_mg_budget_close_bounds_and_inkling2_tools_gate() {
+        use leansonic_core::generated_low_ir::mg_budget_close_fits_bounds_1405_ir;
+        // Part A: Muse-Glimmer close_seq (5 tokens) boundary matrix
+        let close_len = 5u64;
+        // Fits comfortably: cur_pos=100, max_ctx=4096, emitted=10, max_new=64, no basin
+        assert!(mg_budget_close_fits_bounds_1405_ir(
+            100, 4096, 10, 64, close_len, false, 0, 0
+        ));
+        // Exact boundary fit: cur_pos + 5 == max_ctx - 1, emitted + 5 == max_new - 1
+        assert!(mg_budget_close_fits_bounds_1405_ir(
+            4090, 4096, 58, 64, close_len, false, 0, 0
+        ));
+        // Near max_ctx overflow (`cur_pos = max_ctx - 2` -> 4094 + 5 >= 4096) -> MUST reject!
+        assert!(!mg_budget_close_fits_bounds_1405_ir(
+            4094, 4096, 10, 64, close_len, false, 0, 0
+        ));
+        // Exact max_ctx boundary (`cur_pos + 5 == max_ctx`) -> MUST reject (prefill_slot requires `<`)!
+        assert!(!mg_budget_close_fits_bounds_1405_ir(
+            4091, 4096, 10, 64, close_len, false, 0, 0
+        ));
+        // Near max_new overflow (`emitted = max_new - 2`) -> MUST reject!
+        assert!(!mg_budget_close_fits_bounds_1405_ir(
+            100, 4096, 62, 64, close_len, false, 0, 0
+        ));
+        // Exact max_new boundary (`emitted + 5 == max_new`, leaving 0 room for resumed token) -> MUST reject!
+        assert!(!mg_budget_close_fits_bounds_1405_ir(
+            100, 4096, 59, 64, close_len, false, 0, 0
+        ));
+        // BasinKV gpu_full_cap overflow (`basin_full_pos + 5 >= gpu_full_cap`) -> MUST reject!
+        assert!(!mg_budget_close_fits_bounds_1405_ir(
+            100, 32768, 10, 64, close_len, true, 2045, 2048
+        ));
+        // BasinKV fits (`basin_full_pos + 5 < gpu_full_cap`) -> MUST allow!
+        assert!(mg_budget_close_fits_bounds_1405_ir(
+            100, 32768, 10, 64, close_len, true, 2042, 2048
+        ));
+        // Zero close_len -> fail-closed
+        assert!(!mg_budget_close_fits_bounds_1405_ir(
+            100, 4096, 10, 64, 0, false, 0, 0
+        ));
+
+        // Part B: Inkling-2 `tools_active` gate (basalt#4234)
+        use leansonic_core::generated_low_ir::serving_tools_inject_active_1352_ir;
+        let payload = br#"{"name":"get_weather","arguments":{"city":"Tokyo"}}"#;
+
+        // 1. tools=[] -> tools_active = false -> NEVER extracts tool_calls; payload stays visible text
+        let tools_empty_active = serving_tools_inject_active_1352_ir(false, false);
+        assert!(!tools_empty_active);
+        let mut dec_no_tools =
+            crate::InklingChannelDecoder::new_for_effort_with_tools("low", tools_empty_active);
+        dec_no_tools.push_token_with(200_005, |_| b"");
+        let ch = dec_no_tools.push_token_with(10, |_| payload.as_slice());
+        assert_eq!(ch, crate::ActiveChannel::VisibleText);
+        assert!(
+            dec_no_tools.tool_calls_json().is_empty(),
+            "#1405: tools=[] must never emit tool_calls"
+        );
+        assert!(
+            dec_no_tools.tool_bytes.is_empty(),
+            "#1405: tools=[] must not accumulate tool_bytes"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&dec_no_tools.text_bytes),
+            std::str::from_utf8(payload).unwrap()
+        );
+
+        // 2. tools=[...] + tool_choice="none" -> tools_active = false -> NEVER extracts tool_calls
+        let tools_none_active = serving_tools_inject_active_1352_ir(true, true);
+        assert!(!tools_none_active);
+        let mut dec_tc_none =
+            crate::InklingChannelDecoder::new_for_effort_with_tools("low", tools_none_active);
+        dec_tc_none.push_token_with(200_004, |_| b"");
+        dec_tc_none.push_token_with(1, |_| b"Hello ");
+        dec_tc_none.push_token_with(200_005, |_| b"");
+        dec_tc_none.push_token_with(10, |_| payload.as_slice());
+        dec_tc_none.push_token_with(200_004, |_| b"");
+        dec_tc_none.push_token_with(2, |_| b" world");
+        assert!(dec_tc_none.tool_calls_json().is_empty());
+        let vis = String::from_utf8_lossy(&dec_tc_none.text_bytes);
+        assert!(vis.starts_with("Hello "));
+        assert!(vis.contains("get_weather"));
+        assert!(
+            vis.ends_with(" world"),
+            "#1405: subsequent <|content_text|> must remain visible when tools_active=false: {vis}"
+        );
+
+        // 3. tools=[...] + tool_choice="auto" -> tools_active = true -> extracts tool_calls cleanly
+        let tools_auto_active = serving_tools_inject_active_1352_ir(true, false);
+        assert!(tools_auto_active);
+        let mut dec_active =
+            crate::InklingChannelDecoder::new_for_effort_with_tools("low", tools_auto_active);
+        dec_active.push_token_with(200_005, |_| b"");
+        let ch_active = dec_active.push_token_with(10, |_| payload.as_slice());
+        assert_eq!(ch_active, crate::ActiveChannel::ToolCall);
+        assert_eq!(dec_active.tool_calls_json().len(), 1);
+        assert!(dec_active.text_bytes.is_empty());
     }
 }
