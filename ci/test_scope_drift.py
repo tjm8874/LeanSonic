@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -824,6 +825,58 @@ def test_metamorphic_relations_1199() -> None:
         assert mut_res["MR-1"] is False, f"planted prose-matching mutant MUST fail MR-1: {mut_res}"
 
 
+def _extract_git_diff_paths(text: str) -> set[str]:
+    """Extract path arguments from the Gate 1 `git diff --exit-code` multiline block."""
+    m = re.search(r"git diff --exit-code\s*(?:\\\n|\s+)(?P<body>(?:[^\n]+\\\n)*[^\n]+)", text)
+    assert m is not None, "Expected `git diff --exit-code` block in Gate 1 script/workflow"
+    tokens = re.findall(r"[A-Za-z0-9_./-]+\.[A-Za-z0-9_]+", m.group("body"))
+    return set(tokens)
+
+
+def test_emit_lean_generated_files_synced_across_ci_and_local_1408() -> None:
+    """Issue #1408: Every file written by `spec/LeanSonic/Emit.lean` (`def main`) MUST be checked
+    by BOTH CI Gate 1 (`.github/workflows/ci_gates.yml`) AND local Gate 1 (`tools/check_all_gates.sh`),
+    plus `LEAN_GENERATED_FILES` in `crates/leansonic-core/tests/hygiene_gate.rs`."""
+    emit_src = (ROOT / "spec" / "LeanSonic" / "Emit.lean").read_text(encoding="utf-8")
+    main_idx = emit_src.rfind("def main (args : List String)")
+    assert main_idx != -1, "Expected `def main` in spec/LeanSonic/Emit.lean"
+    main_body = emit_src[main_idx:]
+    emitted = set(re.findall(r'repoRoot\s*\+\+\s*"/([^"]+)"', main_body))
+    assert len(emitted) >= 12, f"Expected >= 12 emitted files in Emit.lean, found {sorted(emitted)}"
+    assert "crates/leansonic-core/src/generated_opt_strategy.rs" in emitted
+
+    ci_gates = (ROOT / ".github" / "workflows" / "ci_gates.yml").read_text(encoding="utf-8")
+    ci_paths = _extract_git_diff_paths(ci_gates)
+    missing_ci = sorted(emitted - ci_paths)
+    assert not missing_ci, (
+        f"#1408 drift: .github/workflows/ci_gates.yml Gate 1 `git diff --exit-code` is missing "
+        f"Emit.lean output(s): {missing_ci}"
+    )
+    assert "docs/benchmarks/receipt.v1.json" in ci_paths, (
+        "ci_gates.yml Gate 1 must also verify docs/benchmarks/receipt.v1.json"
+    )
+
+    local_gate = (ROOT / "tools" / "check_all_gates.sh").read_text(encoding="utf-8")
+    local_paths = _extract_git_diff_paths(local_gate)
+    missing_local = sorted(emitted - local_paths)
+    assert not missing_local, (
+        f"#1408 drift: tools/check_all_gates.sh Gate 1 `git diff --exit-code` is missing "
+        f"Emit.lean output(s): {missing_local}"
+    )
+
+    hygiene_rs = (ROOT / "crates" / "leansonic-core" / "tests" / "hygiene_gate.rs").read_text(
+        encoding="utf-8"
+    )
+    m_arr = re.search(r"const LEAN_GENERATED_FILES:\s*&\[&str\]\s*=\s*&\[(?P<items>.*?)\];", hygiene_rs, re.S)
+    assert m_arr is not None, "Expected LEAN_GENERATED_FILES array in hygiene_gate.rs"
+    hygiene_paths = set(re.findall(r'"([^"]+)"', m_arr.group("items")))
+    missing_hygiene = sorted(emitted - hygiene_paths)
+    assert not missing_hygiene, (
+        f"#1408 drift: crates/leansonic-core/tests/hygiene_gate.rs LEAN_GENERATED_FILES is missing "
+        f"Emit.lean output(s): {missing_hygiene}"
+    )
+
+
 def main() -> int:
     test_clean_and_equivalent_glob_pass()
     test_narrow_critical_globs_fails_ratchet()
@@ -836,7 +889,8 @@ def main() -> int:
     test_prose_word_not_mistaken_for_l3_theorem_1120()
     test_cuda_audit_targets_ssot_wired_1122()
     test_metamorphic_relations_1199()
-    print("[PASS] Scope-drift, qualified-L1, unused-binding, #1120 L3-doc, #1122 CUDA-audit-SSOT & #1199 MR-1..MR-7 tests: 11/11 scenarios verified.")
+    test_emit_lean_generated_files_synced_across_ci_and_local_1408()
+    print("[PASS] Scope-drift, qualified-L1, unused-binding, #1120 L3-doc, #1122 CUDA-audit-SSOT, #1199 MR-1..MR-7 & #1408 Emit.lean-CI sync tests: 12/12 scenarios verified.")
     return 0
 
 

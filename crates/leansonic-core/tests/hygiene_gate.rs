@@ -10,9 +10,9 @@
 //! 4. `README.md <= 30 KiB` (`30,720 B`) and `README.ja.md <= 30 KiB` ceilings + zero broken
 //!    relative file/image links across `README.md`, `README.ja.md`, `docs/releases/INDEX.md`,
 //!    and `docs/releases/INDEX.ja.md` (`#515`).
-//! 5. Zero Lean 4 `@generated` drift across all 8 generated SSOT artifacts when running in CI
+//! 5. Zero Lean 4 `@generated` drift across all 12 generated SSOT artifacts when running in CI
 //!    after `lake exe leansonic-gen ..`, plus explicit `06_dense_hc_quant.cuh` & `dense_quant.rs`
-//!    coverage in `docs/ARCHITECTURE_AND_KERNEL_MAP.md` (`#515`).
+//!    coverage in `docs/ARCHITECTURE_AND_KERNEL_MAP.md` (`#515`, `#1408`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -27,9 +27,13 @@ const LEAN_GENERATED_FILES: &[&str] = &[
     "crates/leansonic-core/src/generated_feature_contracts.rs",
     "crates/leansonic-core/src/generated_sku_portability.rs",
     "crates/leansonic-core/src/generated_non_interference.rs",
+    "crates/leansonic-core/src/generated_opt_strategy.rs",
+    "crates/leansonic-core/src/generated_low_ir.rs",
+    "crates/leansonic-tuner/perf_laws.ssot.json",
     "kernels/include/leansonic_verified.cuh",
     "docs/CONFIG_REFERENCE.md",
     "docs/ARCHITECTURE_AND_KERNEL_MAP.md",
+    "spec/LeanSonic/Generated/EmitKernel.lean",
 ];
 
 fn repo_root() -> PathBuf {
@@ -206,4 +210,91 @@ fn lean_ssot_generated_files_synced_in_ci_and_cover_dense_quant() {
             String::from_utf8_lossy(&diff.stdout),
         );
     }
+}
+
+fn extract_emit_lean_paths(emit_src: &str) -> Vec<String> {
+    let main_idx = emit_src
+        .rfind("def main (args : List String)")
+        .expect("def main in spec/LeanSonic/Emit.lean");
+    let main_body = &emit_src[main_idx..];
+    let needle = "repoRoot ++ \"/";
+    let mut out = Vec::new();
+    let mut rest = main_body;
+    while let Some(pos) = rest.find(needle) {
+        let after = &rest[pos + needle.len()..];
+        let end = after.find('"').expect("closing quote in Emit.lean path");
+        out.push(after[..end].to_string());
+        rest = &after[end + 1..];
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn extract_gate1_diff_block(script: &str) -> String {
+    let start = script
+        .find("git diff --exit-code")
+        .expect("git diff --exit-code block in Gate 1 script/workflow");
+    let mut block = String::new();
+    for line in script[start..].lines() {
+        block.push_str(line);
+        block.push('\n');
+        if !line.trim_end().ends_with('\\') {
+            break;
+        }
+    }
+    block
+}
+
+#[test]
+fn emit_lean_generated_files_synced_across_ci_local_and_hygiene_1408() {
+    let root = repo_root();
+    let emit_src = fs::read_to_string(root.join("spec/LeanSonic/Emit.lean"))
+        .expect("read spec/LeanSonic/Emit.lean");
+    let emitted = extract_emit_lean_paths(&emit_src);
+    assert!(
+        emitted.len() >= 12,
+        "expected >= 12 emitted files in Emit.lean, got {:?}",
+        emitted
+    );
+
+    let ci_gates = fs::read_to_string(root.join(".github/workflows/ci_gates.yml"))
+        .expect("read .github/workflows/ci_gates.yml");
+    let ci_block = extract_gate1_diff_block(&ci_gates);
+    let local_gates = fs::read_to_string(root.join("tools/check_all_gates.sh"))
+        .expect("read tools/check_all_gates.sh");
+    let local_block = extract_gate1_diff_block(&local_gates);
+
+    let missing_ci: Vec<&str> = emitted
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !ci_block.contains(p))
+        .collect();
+    assert!(
+        missing_ci.is_empty(),
+        "#1408 drift: .github/workflows/ci_gates.yml Gate 1 `git diff --exit-code` is missing Emit.lean output(s): {:?}",
+        missing_ci
+    );
+
+    let missing_local: Vec<&str> = emitted
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !local_block.contains(p))
+        .collect();
+    assert!(
+        missing_local.is_empty(),
+        "#1408 drift: tools/check_all_gates.sh Gate 1 `git diff --exit-code` is missing Emit.lean output(s): {:?}",
+        missing_local
+    );
+
+    let missing_hygiene: Vec<&str> = emitted
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !LEAN_GENERATED_FILES.contains(p))
+        .collect();
+    assert!(
+        missing_hygiene.is_empty(),
+        "#1408 drift: hygiene_gate.rs LEAN_GENERATED_FILES is missing Emit.lean output(s): {:?}",
+        missing_hygiene
+    );
 }
