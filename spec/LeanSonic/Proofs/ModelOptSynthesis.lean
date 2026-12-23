@@ -929,4 +929,39 @@ theorem five_model_60_cell_matrix_valid :
             (match irCheckOptMaskConflictFree1374Fn.body with | .retBool e => e | .retU64 _ => .lit false)))) = true := by
   decide
 
+-- ============================================================================
+-- 11. Formal Contraindication Records (`#1397` DoSA++ Approximate Indexer)
+-- ============================================================================
+
+/-- Minimum indexer head count and layer count where approximate head-folding (`H -> 1`)
+    can amortize probe/seed/rerank overhead (e.g., DeepSeek-V3.2 `64H × 61L`, GLM-5.2 `32H × 21L`). -/
+def dosaMinSignedIdxHeads1397 : Nat := 16
+def dosaMinSparseLayers1397 : Nat := 16
+
+/-- Admissibility predicate for approximate query-folding sparse indexers (`DoSA++`, `#1397`):
+    strictly forbidden whenever `requireZeroUlp = true` (no exact error certificate) OR when
+    `idxHeads < 16` OR `sparseLayers < 16` OR `allPositiveUnitWeights = true`. -/
+def approxQueryFoldIndexerEligible1397
+    (requireZeroUlp : Bool)
+    (idxHeads sparseLayers : Nat)
+    (allPositiveUnitWeights : Bool) : Bool :=
+  !requireZeroUlp &&
+  decide (dosaMinSignedIdxHeads1397 ≤ idxHeads) &&
+  decide (dosaMinSparseLayers1397 ≤ sparseLayers) &&
+  !allPositiveUnitWeights
+
+/-- **Contraindication Theorem (`dosa_query_fold_contraindicated_1397`)**:
+    1. Under LeanSonic's default `0-ULP` contract (`requireZeroUlp = true`), approximate
+       query-folding (`DoSA++`) is universally forbidden regardless of model size.
+    2. Even if `0-ULP` were relaxed (`requireZeroUlp = false`), BOTH `Qwen3.8-Flash-Next`
+       (`4` heads, `12` QSA layers, all `+1` weights) AND `Mistral-5-Nano / NemoChonk`
+       (`4` heads, `8` DSA layers) are structurally contraindicated (`= false`). -/
+theorem dosa_query_fold_contraindicated_1397 :
+    (∀ h l u, approxQueryFoldIndexerEligible1397 true h l u = false) ∧
+    approxQueryFoldIndexerEligible1397 false 4 12 true = false ∧
+    approxQueryFoldIndexerEligible1397 false 4 8 false = false := by
+  refine ⟨?_, by decide, by decide⟩
+  intro h l u
+  simp [approxQueryFoldIndexerEligible1397]
+
 end LeanSonic.Proofs.ModelOptSynthesis
