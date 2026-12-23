@@ -354,14 +354,21 @@ impl NcChannelDecoder {
     fn flush_current_tool_call(&mut self) {
         let name_str = String::from_utf8_lossy(&self.cur_tool_name);
         let name = name_str.trim();
-        if !name.is_empty() {
-            let args_str = String::from_utf8_lossy(&self.cur_tool_args);
-            let args_trimmed = args_str.trim();
-            let args_val = if args_trimmed.is_empty() {
-                "{}"
-            } else {
-                args_trimmed
-            };
+        let args_str = String::from_utf8_lossy(&self.cur_tool_args);
+        let args_trimmed = args_str.trim();
+        let args_val = if args_trimmed.is_empty() {
+            "{}"
+        } else {
+            args_trimmed
+        };
+        let args_valid_json_obj = matches!(
+            leansonic_core::config::parse_json(args_val),
+            Ok(leansonic_core::config::JsonVal::Object(_))
+        );
+        if leansonic_core::generated_low_ir::nc_tool_call_args_accept_1389_ir(
+            !name.is_empty(),
+            args_valid_json_obj,
+        ) {
             let mut obj = String::with_capacity(name.len() + args_val.len() + 32);
             obj.push_str("{\"name\":\"");
             push_nc_json_escaped(&mut obj, name);
@@ -995,6 +1002,92 @@ mod tests {
         assert_eq!(parsed_c.len(), 1);
         assert_eq!(parsed_c[0].name, "run_cmd");
         assert_eq!(parsed_c[0].arguments_json, "{\"cmd\":\"ls\"}");
+
+        // (c2) Issue `#1389` (`basalt#4132` self-audit): Red->Green malformed tool_calls fail-closed checks
+        //   (1) Truncated JSON arguments (`{"city":"Tok`) at max_tokens MUST be rejected so
+        //       `tool_calls_json` stays empty and `nc_finish_reason_tool_calls_1367_ir` is false.
+        let mut dec_trunc = NcChannelDecoder::new(true, tok.tok_tool_calls(), tok.tok_args());
+        let mut gen_trunc = Vec::new();
+        let mut seq_trunc = vec![TOK_TOOL_CALLS];
+        seq_trunc.extend(tok.encode_ordinary("get_weather"));
+        seq_trunc.push(TOK_ARGS);
+        seq_trunc.extend(tok.encode_ordinary("{\"city\":\"Tok"));
+        for tid in seq_trunc {
+            dec_trunc.push_tok(tid, &tok, &mut gen_trunc, &mut |_| {});
+        }
+        dec_trunc.finish(&mut |_| {});
+        assert!(
+            dec_trunc.tool_calls_json.is_empty(),
+            "#1389: truncated JSON tool_calls args must be rejected fail-closed"
+        );
+        assert!(
+            !leansonic_core::generated_low_ir::nc_finish_reason_tool_calls_1367_ir(
+                dec_trunc.tool_calls_json.len() as u64
+            ),
+            "#1389: finish_reason must not become ToolCalls when args JSON is truncated"
+        );
+
+        //   (2) `basalt#4132` pattern: malformed unclosed args `{"a":300` followed by a new valid
+        //       `[TOOL_CALLS]run[ARGS]{"ok":true}` must reject the broken first call and cleanly
+        //       recover the second valid call.
+        let mut dec_swallow = NcChannelDecoder::new(true, tok.tok_tool_calls(), tok.tok_args());
+        let mut gen_swallow = Vec::new();
+        let mut seq_swallow = vec![TOK_TOOL_CALLS];
+        seq_swallow.extend(tok.encode_ordinary("broken_fn"));
+        seq_swallow.push(TOK_ARGS);
+        seq_swallow.extend(tok.encode_ordinary("{\"a\":300"));
+        seq_swallow.push(TOK_TOOL_CALLS);
+        seq_swallow.extend(tok.encode_ordinary("run"));
+        seq_swallow.push(TOK_ARGS);
+        seq_swallow.extend(tok.encode_ordinary("{\"ok\":true}"));
+        for tid in seq_swallow {
+            dec_swallow.push_tok(tid, &tok, &mut gen_swallow, &mut |_| {});
+        }
+        dec_swallow.finish(&mut |_| {});
+        assert_eq!(dec_swallow.tool_calls_json.len(), 1);
+        let parsed_sw = parse_inkling_json_tool_calls(&dec_swallow.tool_calls_json);
+        assert_eq!(parsed_sw.len(), 1);
+        assert_eq!(parsed_sw[0].name, "run");
+        assert_eq!(parsed_sw[0].arguments_json, "{\"ok\":true}");
+
+        //   (3) Non-object JSON arguments (`[1,2]`) must be rejected; empty args still normalize to `{}`.
+        let mut dec_nonobj = NcChannelDecoder::new(true, tok.tok_tool_calls(), tok.tok_args());
+        let mut gen_nonobj = Vec::new();
+        let mut seq_nonobj = vec![TOK_TOOL_CALLS];
+        seq_nonobj.extend(tok.encode_ordinary("bad_arr"));
+        seq_nonobj.push(TOK_ARGS);
+        seq_nonobj.extend(tok.encode_ordinary("[1,2]"));
+        seq_nonobj.push(TOK_TOOL_CALLS);
+        seq_nonobj.extend(tok.encode_ordinary("ping"));
+        seq_nonobj.push(TOK_ARGS);
+        for tid in seq_nonobj {
+            dec_nonobj.push_tok(tid, &tok, &mut gen_nonobj, &mut |_| {});
+        }
+        dec_nonobj.finish(&mut |_| {});
+        let parsed_no = parse_inkling_json_tool_calls(&dec_nonobj.tool_calls_json);
+        assert_eq!(parsed_no.len(), 1);
+        assert_eq!(parsed_no[0].name, "ping");
+        assert_eq!(parsed_no[0].arguments_json, "{}");
+
+        //   (4) InklingChannelDecoder::tool_calls_json must also reject malformed JSON tool payloads
+        //       and retain valid ones (`#1389`).
+        let mut ink_dec = crate::InklingChannelDecoder::new_for_effort("low");
+        let bad_payload = br#"{"name":"get_weather","arguments":"{\"city\":\"Tok"#;
+        let good_payload = br#"{"name":"get_weather","arguments":{"city":"Osaka"}}"#;
+        ink_dec.push_token_with(200_005, |_| b"");
+        ink_dec.push_token_with(10, |_| bad_payload.as_slice());
+        ink_dec.push_token_with(200_005, |_| b"");
+        ink_dec.push_token_with(11, |_| good_payload.as_slice());
+        let ink_calls = ink_dec.tool_calls_json();
+        assert_eq!(
+            ink_calls.len(),
+            1,
+            "#1389: InklingChannelDecoder must filter out malformed JSON tool_calls"
+        );
+        let parsed_ink = parse_inkling_json_tool_calls(&ink_calls);
+        assert_eq!(parsed_ink.len(), 1);
+        assert_eq!(parsed_ink[0].name, "get_weather");
+        assert!(parsed_ink[0].arguments_json.contains("Osaka"));
 
         // (d) & (e) Mid-conversation `system` after `tool` preserves leading `TOK_SYS` Prefix Reuse,
         // AND structured tools/tool_calls/tool results emit exact Tekken v15 special token IDs (`basalt#3995`).

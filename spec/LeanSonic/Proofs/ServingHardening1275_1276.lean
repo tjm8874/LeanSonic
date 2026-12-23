@@ -366,6 +366,31 @@ def irNcPrefixBatchEligible1385Fn : FnDecl :=
       , ("total_bytes", .u64) ]
     body := .retBool irNcPrefixBatchEligible1385Expr }
 
+def irNcToolCallArgsAccept1389Expr : BoolExpr :=
+  .and (.var "name_nonempty") (.var "args_valid_json_obj")
+
+def irNcToolCallArgsAccept1389Fn : FnDecl :=
+  { name := "nc_tool_call_args_accept_1389_ir"
+    doc := "SSOT #1389: accept a channel tool_call into structured tool_calls_json iff name is non-empty and arguments parse as a valid JSON object (basalt#4132 self-audit)."
+    params := [("name_nonempty", .bool), ("args_valid_json_obj", .bool)]
+    body := .retBool irNcToolCallArgsAccept1389Expr }
+
+def irHttpReconcileFinishReason1389Expr : U64Expr :=
+  .ite (.eq (.var "raw_finish_code") (.lit 2))
+    (.ite (.lt (.lit 0) (.var "valid_tool_calls_count"))
+      (.lit 2)
+      (.ite (.var "hit_max_tokens") (.lit 1) (.lit 0)))
+    (.var "raw_finish_code")
+
+def irHttpReconcileFinishReason1389Fn : FnDecl :=
+  { name := "http_reconcile_finish_reason_1389_ir"
+    doc := "SSOT #1389: reconcile HTTP finish_reason (0=Stop, 1=Length, 2=ToolCalls) so FinishReason::ToolCalls is emitted iff valid formatted tool_calls_count > 0; demotes to Length (1) when truncated at max_tokens else Stop (0)."
+    params :=
+      [ ("raw_finish_code", .u64)
+      , ("valid_tool_calls_count", .u64)
+      , ("hit_max_tokens", .bool) ]
+    body := .retU64 irHttpReconcileFinishReason1389Expr }
+
 def servingHardening1275_1276Fns : List FnDecl :=
   [ irThinkTextCloseAllowed1276Fn
   , irThinkFenceToggle1276Fn
@@ -383,7 +408,9 @@ def servingHardening1275_1276Fns : List FnDecl :=
   , irNcGrammarDecodeU64Key1381Fn
   , irNcPrefixRegionOffset1385Fn
   , irNcPrefixRegionLen1385Fn
-  , irNcPrefixBatchEligible1385Fn ]
+  , irNcPrefixBatchEligible1385Fn
+  , irNcToolCallArgsAccept1389Fn
+  , irHttpReconcileFinishReason1389Fn ]
 
 -- ============================================================================
 -- 3. Formal Safety & Equivalence Theorems (`0 sorry`, `0` custom axioms)
@@ -872,5 +899,34 @@ theorem ir_nc_prefix_batch_eligible_sound_1385 (env : Env)
   simp [irNcPrefixBatchEligible1385Expr, evalBool, evalU64, u64MaxNat,
     ncPrefixGdpLayers1385, ncPrefixTotalBytes1385] at hOk ⊢
   omega
+
+theorem ir_nc_tool_call_args_accept_exact_1389 (env : Env) :
+    evalBool env irNcToolCallArgsAccept1389Expr = true ↔
+      (env.boolVal "name_nonempty" = true ∧ env.boolVal "args_valid_json_obj" = true) := by
+  simp [irNcToolCallArgsAccept1389Expr, evalBool]
+
+theorem ir_http_reconcile_finish_reason_tool_calls_iff_1389 (env : Env) :
+    evalU64 env irHttpReconcileFinishReason1389Expr = 2 ↔
+      (env.u64Val "raw_finish_code" = 2 ∧ 0 < env.u64Val "valid_tool_calls_count") := by
+  simp only [irHttpReconcileFinishReason1389Expr, evalU64, evalBool, u64MaxNat]
+  by_cases hRaw : env.u64Val "raw_finish_code" = 2
+  · by_cases hCnt : 0 < env.u64Val "valid_tool_calls_count"
+    · simp [hRaw, hCnt]
+    · by_cases hTrunc : env.boolVal "hit_max_tokens" = true
+      · simp [hRaw, hCnt, hTrunc]
+      · simp [hRaw, hCnt, hTrunc]
+  · simp [hRaw]
+
+theorem ir_http_reconcile_finish_reason_demotes_empty_1389 (env : Env)
+    (hRaw : env.u64Val "raw_finish_code" = 2)
+    (hEmpty : env.u64Val "valid_tool_calls_count" = 0) :
+    evalU64 env irHttpReconcileFinishReason1389Expr =
+      if env.boolVal "hit_max_tokens" = true then 1 else 0 := by
+  simp [irHttpReconcileFinishReason1389Expr, evalU64, evalBool, u64MaxNat, hRaw, hEmpty]
+
+theorem ir_http_reconcile_finish_reason_preserves_non_tool_1389 (env : Env)
+    (hNotTool : env.u64Val "raw_finish_code" ≠ 2) :
+    evalU64 env irHttpReconcileFinishReason1389Expr = env.u64Val "raw_finish_code" := by
+  simp [irHttpReconcileFinishReason1389Expr, evalU64, evalBool, u64MaxNat, hNotTool]
 
 end LeanSonic.Proofs.ServingHardening1275_1276

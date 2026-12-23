@@ -268,9 +268,35 @@ impl Drop for DisconnectMonitor {
     }
 }
 
+/// Issue `#1389`: Reconcile HTTP `finish_reason` against the actually formatted OpenAI `tool_calls`
+/// payload via Lean 4 SSOT `http_reconcile_finish_reason_1389_ir` so `"finish_reason":"tool_calls"`
+/// is structurally impossible when `tool_calls` is empty.
+#[inline]
+pub(crate) fn reconcile_http_finish_reason(
+    raw: FinishReason,
+    valid_tool_calls_count: usize,
+    hit_max_tokens: bool,
+) -> FinishReason {
+    let raw_code = match raw {
+        FinishReason::Stop => 0u64,
+        FinishReason::Length => 1u64,
+        FinishReason::ToolCalls => 2u64,
+    };
+    match crate::generated_low_ir::http_reconcile_finish_reason_1389_ir(
+        raw_code,
+        valid_tool_calls_count as u64,
+        hit_max_tokens,
+    ) {
+        2 => FinishReason::ToolCalls,
+        1 => FinishReason::Length,
+        _ => FinishReason::Stop,
+    }
+}
+
 /// Coalesces the terminal SSE frames (`FinishChunk` + optional `UsageChunk` + `data: [DONE]\n\n`)
 /// into a single contiguous buffer (`#654`) so the server emits 1 `write_all` + `flush` instead of
 /// 2–3 small writes while preserving the exact `SseProtocolGuard` transition sequence.
+#[cfg(test)]
 pub(crate) fn build_terminal_sse_burst(
     guard: &mut SseProtocolGuard,
     is_chat: bool,
@@ -279,10 +305,30 @@ pub(crate) fn build_terminal_sse_burst(
     out: &GenerationOutput,
     include_usage: bool,
 ) -> String {
+    build_terminal_sse_burst_with_finish(
+        guard,
+        is_chat,
+        req_id,
+        created,
+        out,
+        out.finish_reason,
+        include_usage,
+    )
+}
+
+pub(crate) fn build_terminal_sse_burst_with_finish(
+    guard: &mut SseProtocolGuard,
+    is_chat: bool,
+    req_id: &str,
+    created: u64,
+    out: &GenerationOutput,
+    finish_reason: FinishReason,
+    include_usage: bool,
+) -> String {
     guard
-        .transition(SseFrameKind::FinishChunk(out.finish_reason))
+        .transition(SseFrameKind::FinishChunk(finish_reason))
         .expect("valid SSE finish chunk transition");
-    let fin_str = out.finish_reason.as_openai_str();
+    let fin_str = finish_reason.as_openai_str();
     let mut burst = String::with_capacity(if include_usage { 512 } else { 256 });
     if is_chat {
         burst.push_str(&format!(
@@ -1070,6 +1116,7 @@ fn handle_http_connection_with_limits(
 
                 match gen_res {
                     Ok(out) if !write_failed => {
+                        let mut valid_tc_count = 0usize;
                         if is_chat {
                             if let Some(prev_sig) = turn_prev_msg_sig.as_deref() {
                                 if let Ok(mut rc) = reasoning_cache.lock() {
@@ -1083,6 +1130,7 @@ fn handle_http_connection_with_limits(
                                 true,
                             );
                             if !tc_json.is_empty() {
+                                valid_tc_count = 1;
                                 guard
                                     .transition(SseFrameKind::ContentDelta)
                                     .expect("valid SSE tool_calls delta transition");
@@ -1093,12 +1141,20 @@ fn handle_http_connection_with_limits(
                                 let _ = stream.write_all(tc_chunk.as_bytes());
                             }
                         }
-                        let terminal_burst = build_terminal_sse_burst(
+                        let hit_max_tokens =
+                            req.max_tokens > 0 && out.usage.completion_tokens >= req.max_tokens;
+                        let eff_finish = reconcile_http_finish_reason(
+                            out.finish_reason,
+                            valid_tc_count,
+                            hit_max_tokens,
+                        );
+                        let terminal_burst = build_terminal_sse_burst_with_finish(
                             &mut guard,
                             is_chat,
                             &req_id,
                             created,
                             &out,
+                            eff_finish,
                             req.include_usage,
                         );
                         debug_assert!(guard.is_terminated());
@@ -1175,16 +1231,16 @@ fn handle_http_connection_with_limits(
                         }
                     }
                 }
-                let tool_calls_kv = if is_chat {
+                let (tool_calls_kv, valid_tc_count) = if is_chat {
                     let tc_json =
                         record_and_format_openai_tool_calls(written_calls, &req_id, &out, false);
                     if tc_json.is_empty() {
-                        String::new()
+                        (String::new(), 0usize)
                     } else {
-                        format!(",\"tool_calls\":[{tc_json}]")
+                        (format!(",\"tool_calls\":[{tc_json}]"), 1usize)
                     }
                 } else {
-                    String::new()
+                    (String::new(), 0usize)
                 };
                 let reasoning_kv = if out.reasoning_content.is_empty() {
                     String::new()
@@ -1194,7 +1250,11 @@ fn handle_http_connection_with_limits(
                         json_escape(&out.reasoning_content)
                     )
                 };
-                let fin_str = out.finish_reason.as_openai_str();
+                let hit_max_tokens =
+                    req.max_tokens > 0 && out.usage.completion_tokens >= req.max_tokens;
+                let eff_finish =
+                    reconcile_http_finish_reason(out.finish_reason, valid_tc_count, hit_max_tokens);
+                let fin_str = eff_finish.as_openai_str();
                 let usage_json = out.usage.to_json_object();
                 let resp = if is_chat {
                     format!(
@@ -3187,6 +3247,161 @@ mod salt_http_tests {
                 && tc_inkling.contains("\"id\":\"chatcmpl-ink1-tc0\""),
             "Inkling JSON tool_calls must format into OpenAI tool_calls: {tc_inkling}"
         );
+    }
+
+    /// Real Red->Green Gate 5 test for Issue `#1389` (`basalt#4132` self-audit):
+    /// Verifies that the HTTP layer NEVER emits `"finish_reason":"tool_calls"` when
+    /// `record_and_format_openai_tool_calls` yields an empty `tool_calls` payload (e.g.
+    /// malformed/truncated JSON arguments) in BOTH non-streaming JSON and SSE streaming modes.
+    #[test]
+    fn red_green_1389_http_finish_reason_tool_calls_reconcile() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+
+        // 1. Lean 4 SSOT reconciliation truth table
+        assert_eq!(
+            reconcile_http_finish_reason(FinishReason::ToolCalls, 1, false),
+            FinishReason::ToolCalls
+        );
+        assert_eq!(
+            reconcile_http_finish_reason(FinishReason::ToolCalls, 0, false),
+            FinishReason::Stop
+        );
+        assert_eq!(
+            reconcile_http_finish_reason(FinishReason::ToolCalls, 0, true),
+            FinishReason::Length
+        );
+        assert_eq!(
+            reconcile_http_finish_reason(FinishReason::Stop, 0, true),
+            FinishReason::Stop
+        );
+        assert_eq!(
+            reconcile_http_finish_reason(FinishReason::Length, 0, false),
+            FinishReason::Length
+        );
+
+        // 2. Real TCP round-trip (non-streaming + SSE streaming) against a backend that returns
+        //    FinishReason::ToolCalls alongside a truncated JSON tool call payload.
+        struct BrokenToolCallBackend;
+        impl ServingBackend for BrokenToolCallBackend {
+            fn backend_label(&self) -> String {
+                "broken-tool-call-1389-mock".to_string()
+            }
+            fn model_ids(&self) -> Vec<String> {
+                vec!["nemochonk-nano-95b-a7b-preview".to_string()]
+            }
+            fn generate(
+                &self,
+                req: &GenerationRequest,
+                _slot_id: usize,
+                _on_delta: &mut dyn FnMut(&str),
+            ) -> Result<GenerationOutput, String> {
+                Ok(GenerationOutput {
+                    model: "nemochonk-nano-95b-a7b-preview".to_string(),
+                    text: String::new(),
+                    reasoning_content: String::new(),
+                    tool_calls_json: vec![
+                        r#"{"name":"get_weather","arguments":"{\"city\":\"Tok"}"#.to_string(),
+                    ],
+                    token_ids: vec![1; req.max_tokens.min(4)],
+                    step_logit_bits: Vec::new(),
+                    prefill_chunks_executed: 1,
+                    finish_reason: FinishReason::ToolCalls,
+                    usage: OpenAiUsage::new(10, req.max_tokens.min(4)),
+                    elapsed_ms: 1.0,
+                })
+            }
+        }
+
+        let backend: Arc<dyn ServingBackend> = Arc::new(BrokenToolCallBackend);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind 1389");
+        let addr = listener.local_addr().expect("addr 1389");
+        let leases = Arc::new(SlotLeaseManager::new());
+        let mib = 1024 * 1024;
+        let pool = crate::elastic_slot_pool::ElasticSlotPool::new(
+            16 * 1024 * mib,
+            10 * 1024 * mib,
+            512 * mib,
+            2 * 1024 * mib,
+            64 * mib,
+            12,
+        )
+        .expect("elastic slot pool");
+        let vram_ctrl = Arc::new(crate::elastic_slot_pool::BPauseController::new(pool));
+        let salt = Arc::new(SaltAdmissionController::new(AdmissionPolicy::Off, 1024));
+        let req_seq = Arc::new(AtomicU64::new(1));
+        let written_calls = Arc::new(std::sync::Mutex::new(WrittenToolCallCache::default()));
+        let reasoning_cache = Arc::new(std::sync::Mutex::new(ReasoningHistoryCache::default()));
+        let b_srv = Arc::clone(&backend);
+        let l_srv = Arc::clone(&leases);
+        let v_srv = Arc::clone(&vram_ctrl);
+        let s_srv = Arc::clone(&salt);
+        let q_srv = Arc::clone(&req_seq);
+        let w_srv = Arc::clone(&written_calls);
+        let r_srv = Arc::clone(&reasoning_cache);
+        let srv = std::thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((stream, _)) = listener.accept() {
+                    handle_http_connection(
+                        stream,
+                        &l_srv,
+                        &v_srv,
+                        &s_srv,
+                        &w_srv,
+                        &r_srv,
+                        &q_srv,
+                        "nemochonk-nano-95b-a7b-preview",
+                        b_srv.as_ref(),
+                    );
+                }
+            }
+        });
+
+        // Non-streaming: max_tokens=4 reached -> must demote to "length" (never "tool_calls" with omitted tool_calls)
+        let body_sync = r#"{"model":"nemochonk-nano-95b-a7b-preview","messages":[{"role":"user","content":"weather"}],"max_tokens":4,"stream":false}"#;
+        let mut s1 = TcpStream::connect(addr).expect("connect sync");
+        let req1 = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body_sync.len(),
+            body_sync
+        );
+        s1.write_all(req1.as_bytes()).expect("write sync");
+        let mut resp1 = String::new();
+        s1.read_to_string(&mut resp1).expect("read sync");
+        assert!(
+            !resp1.contains("\"tool_calls\""),
+            "malformed tool_calls must not emit tool_calls array: {resp1}"
+        );
+        assert!(
+            !resp1.contains("\"finish_reason\":\"tool_calls\""),
+            "HTTP non-stream MUST NEVER emit finish_reason=tool_calls when tool_calls is absent: {resp1}"
+        );
+        assert!(
+            resp1.contains("\"finish_reason\":\"length\""),
+            "truncated max_tokens malformed tool call must demote to length: {resp1}"
+        );
+
+        // Streaming SSE: completion_tokens=4 < max_tokens=16 -> must demote to "stop"
+        let body_sse = r#"{"model":"nemochonk-nano-95b-a7b-preview","messages":[{"role":"user","content":"weather"}],"max_tokens":16,"stream":true}"#;
+        let mut s2 = TcpStream::connect(addr).expect("connect sse");
+        let req2 = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body_sse.len(),
+            body_sse
+        );
+        s2.write_all(req2.as_bytes()).expect("write sse");
+        let mut resp2 = String::new();
+        s2.read_to_string(&mut resp2).expect("read sse");
+        assert!(
+            !resp2.contains("\"finish_reason\":\"tool_calls\""),
+            "HTTP SSE MUST NEVER emit finish_reason=tool_calls when no tool_calls chunk was emitted: {resp2}"
+        );
+        assert!(
+            resp2.contains("\"finish_reason\":\"stop\""),
+            "non-truncated malformed tool call must demote to stop: {resp2}"
+        );
+
+        srv.join().expect("join 1389 server");
     }
 
     /// Real Red->Green test for Issue `#1352`:
