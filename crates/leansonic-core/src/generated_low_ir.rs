@@ -7377,6 +7377,22 @@ pub const fn nc_prefix_batch_eligible_1385_ir(gdp_count: u64, conv_count: u64, p
     (((gdp_count) == (32u64)) && (((conv_count) == (32u64)) && (((total_bytes) == (31672320u64)) && ((31672320u64) <= (pinned_bytes)))))
 }
 
+/// SSOT #1389: accept a channel tool_call into structured tool_calls_json iff name is non-empty and arguments parse as a valid JSON object (basalt#4132 self-audit).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_tool_call_args_accept_1389_ir(name_nonempty: bool, args_valid_json_obj: bool) -> bool {
+    (name_nonempty && args_valid_json_obj)
+}
+
+/// SSOT #1389: reconcile HTTP finish_reason (0=Stop, 1=Length, 2=ToolCalls) so FinishReason::ToolCalls is emitted iff valid formatted tool_calls_count > 0; demotes to Length (1) when truncated at max_tokens else Stop (0).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn http_reconcile_finish_reason_1389_ir(raw_finish_code: u64, valid_tool_calls_count: u64, hit_max_tokens: bool) -> u64 {
+    (if ((raw_finish_code) == (2u64)) { (if ((0u64) < (valid_tool_calls_count)) { 2u64 } else { (if hit_max_tokens { 1u64 } else { 0u64 }) }) } else { raw_finish_code })
+}
+
 /// SSOT #1274: CertifiedHead batch size bounds (`1 <= m <= max_m`).
 #[inline]
 #[rustfmt::skip]

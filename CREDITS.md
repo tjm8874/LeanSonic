@@ -1835,3 +1835,11 @@ and passes LeanSonic's own gates (Lean 4 proofs, SASS audit, 0-ULP parity tests)
   (`spec/LeanSonic/Proofs/NemoChonkVerifyIdxShare1292.lean`), `nc_dsa_verify_pass2_batch_eligible_1364_ir`
   guard, and `launch_dsa_indexer_pass2_batch_raw` wiring (`nemochonk_gpu/mod.rs`) were authored
   completely from scratch; zero external code was copied.
+- **Fail-Closed Malformed Tool-Call JSON Filtering & HTTP `FinishReason::ToolCalls` Reconciliation (`jesdga95/basalt#4132` MIT self-audit; LeanSonic `#1389`):**
+  Clean-room problem-discovery credit from `jesdga95/basalt` PR `#4132` (`MIT License`) motivating
+  our self-audit of `NcChannelDecoder`, `InklingChannelDecoder`, and `http_server.rs` so truncated
+  or control-token-swallowing malformed JSON tool-call arguments are rejected fail-closed and HTTP
+  streaming/non-streaming responses can never emit `"finish_reason":"tool_calls"` with an absent
+  `tool_calls` array. LeanSonic's Lean 4 SSOT proofs (`ServingHardening1275_1276.lean::nc_tool_call_args_accept_1389_ir`
+  and `http_reconcile_finish_reason_1389_ir`), channel decoder guards, and HTTP reconciliation were
+  authored completely from scratch; zero external code was copied.

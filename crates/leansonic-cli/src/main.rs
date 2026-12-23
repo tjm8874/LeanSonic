@@ -257,9 +257,17 @@ impl InklingChannelDecoder {
                 let s = String::from_utf8_lossy(raw);
                 let trimmed = s.trim();
                 if trimmed.is_empty() {
+                    return None;
+                }
+                let candidate = trimmed.to_string();
+                if leansonic_core::serving::parse_inkling_json_tool_calls(std::slice::from_ref(
+                    &candidate,
+                ))
+                .is_empty()
+                {
                     None
                 } else {
-                    Some(trimmed.to_string())
+                    Some(candidate)
                 }
             })
             .collect()
