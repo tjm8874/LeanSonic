@@ -1,14 +1,14 @@
 # LeanSonic
 
-LeanSonic は、NVIDIA Blackwell GPU（`sm_120a` / `sm_121a`）向けに構築された **Lean 4 形式検証済み・外部依存ゼロの純 Rust / CUDA 推論エンジン** です。形式証明と自律最適化パイプラインを組み合わせ、次世代ハイブリッド MoE / Dense SWA+NoPE / Looped LLM（**`Mistral-5-Nano`（`NemoChonk-Nano-95B-A7B`）**・**`Qwen4-35B-A3B`**・**`Muse-Glimmer-1.5-30B`**・**`Inkling-2-Mini`**・**`Qwen3.8-Flash-Next`**）をビット完全一致（`0-ULP`）のまま高速実行します。
+LeanSonic は、NVIDIA Blackwell GPU（`sm_120a` / `sm_121a`）向けに構築された **Lean 4 形式検証済み・外部依存ゼロの純 Rust / CUDA 推論エンジン** です。形式証明と自律最適化パイプラインを組み合わせ、次世代 6 モデル（**`Mistral-5-Nano`**・**`Qwen4-35B-A3B`**・**`Muse-Glimmer-1.5-30B`**・**`Inkling-2-Mini`**・**`Qwen3.8-Flash-Next`**・**`Dory2.0-4B`**）をビット完全一致（`0-ULP`）のまま高速実行します。
 
-**[English](./README.md)** | [日本語ドキュメント](./README.ja.md) | **[最新リリース (`v3.9.0`)](https://github.com/tjm8874/LeanSonic/releases/tag/v3.9.0)** | **[`v3.0.0` アーキテクチャ](./docs/V3_ARCHITECTURE.md)** | **[全リリース履歴索引 (`v0.1.0`〜`v3.9.0`)](./docs/releases/INDEX.ja.md)** | **[カーネル＆アーキテクチャ逆引き地図](./docs/ARCHITECTURE_AND_KERNEL_MAP.md)**
+**[English](./README.md)** | [日本語ドキュメント](./README.ja.md) | **[最新リリース (`v3.10.0`)](https://github.com/tjm8874/LeanSonic/releases/tag/v3.10.0)** | **[`v3.10.0` アーキテクチャ](./docs/V3_ARCHITECTURE.md)** | **[全リリース履歴索引 (`v0.1.0`〜`v3.10.0`)](./docs/releases/INDEX.ja.md)** | **[カーネル＆アーキテクチャ逆引き地図](./docs/ARCHITECTURE_AND_KERNEL_MAP.md)**
 
 ---
 
-## 最新 Blackwell 実測ベンチマーク（`v3.9.0` / `main`, `sm_120a`）
+## 最新 Blackwell 実測ベンチマーク（`v3.10.0` / `main`, `sm_120a`）
 
-`v3.9.0`（`10,096` 本の Lean 4 定理 / `153` モジュール）で検証済み：`compute-sanitizer --padding 65536`（`0 errors`・`0 sorry`・独自公理 `0`・モジュラリティ警告 `0`・Critical Domain 全4軸 `100.0%` 検証済 / マジック `0`・忠実度変異 `109/109` 撃墜）・**`0-ULP` 貪欲/Top-K 一致**（`Solo == MTP == DFlash2 == C=1..32 pc=6 == DMTP == --engram-ssd == JSON Grammar`）・**`v3.7.0` `Muse-Glimmer-1.5-30B-NVFP4` 3 エンジン直接対決 `17/17` 全勝**（公式 `muse-inference v0.1.0rc6`・`Basalt v0.10.0` 比、`RTX PRO 5000 72 GB` **`9/9`**・`RTX PRO 4500 32 GB` **`8/8`**、[`v3.7.0` レポート](./docs/releases/v3.7.0_report.ja.md)、`2026-12-19`）、および `Qwen4-35B-A3B` vs `Basalt v0.8.0 bb70ebecd4` 対決（`PRO 5000`: `NVFP4` **`8/8`**・`INT8` **`7/8`** 計 **`15/16`**、`PRO 4500`: **`5/6`** [`v3.6.0` 対決](./docs/benchmarks/rival_basalt_080_qwen4_20261218.md)）＋ 実機 `RTX 5070 Ti 16 GB`（[`2026-12-16`](./docs/benchmarks/rival_basalt_080_qwen4_20261216.md)）で検証済みです。
+`v3.10.0`（`10,096` 本の Lean 4 定理 / `153` モジュール）で検証済み：`compute-sanitizer --padding 65536`（`0 errors`・`0 sorry`・独自公理 `0`・モジュラリティ警告 `0`・Critical Domain 全4軸 `100.0%` 検証済 / マジック `0`・忠実度変異 `109/109` 撃墜）・**`0-ULP` 貪欲/Top-K 一致**（`Solo == MTP == DFlash2 == loop_draft == C=1..32 pc=6 == DMTP == ExpPack == --engram-ssd == JSON Grammar`）・**`v3.7.0` `Muse-Glimmer-1.5-30B-NVFP4` 3 エンジン直接対決 `17/17` 全勝**（公式 `muse-inference v0.1.0rc6`・`Basalt v0.10.0` 比、`RTX PRO 5000 72 GB` **`9/9`**・`RTX PRO 4500 32 GB` **`8/8`**、[`v3.7.0` レポート](./docs/releases/v3.7.0_report.ja.md)、`2026-12-19`）、および `Qwen4-35B-A3B` vs `Basalt v0.8.0 bb70ebecd4` 対決（`PRO 5000`: `NVFP4` **`8/8`**・`INT8` **`7/8`** 計 **`15/16`**、`PRO 4500`: **`5/6`** [`v3.6.0` 対決](./docs/benchmarks/rival_basalt_080_qwen4_20261218.md)）＋ 実機 `RTX 5070 Ti 16 GB`（[`2026-12-16`](./docs/benchmarks/rival_basalt_080_qwen4_20261216.md)）で検証済みです。
 *用語凡例：* **NVFP4**＝Blackwell 4-bit FP4 重み/KV · **DFlash2**＝5 層ブロック拡散投機ドラフター · **DMTP**＝`Qwen3.8` ブロック拡散ドラフター（追加頭 VRAM `0 B`） · **Engram SSD**＝`O_DIRECT`/`io_uring` NVMe 配置 · **0-ULP**＝単独デコードとのビット完全一致。
 
 ### 1. ワークステーション帯（`NVIDIA RTX PRO 5000 72 GB` / `32 GB` Blackwell）
@@ -22,6 +22,7 @@ LeanSonic は、NVIDIA Blackwell GPU（`sm_120a` / `sm_121a`）向けに構築�
 | **`Muse-Glimmer-1.5-30B NVFP4` ★** | **`16.1 GiB`**（`128K` `21.2 GiB`） | **`9,743 tok/s`** (`PRO 5000` / **`7,197`** `PRO 4500`; `128K` `5,665` / `4,137`) | — *（DFlash-2 標準）* | **`329.1 tok/s`** (`PRO 5000` `42.5 ms` / **`239.6`** `PRO 4500` `58.0 ms`; `128K` `229.5`) | **`1,488.9 tok/s`** (`C=16` E2E **`1,310.0`** `PRO 5000` / **`1,132.7`** dec `997.5` E2E `PRO 4500`) | **`128K`**（`32 GB` `BasinKV` `2.1M`） |
 | **`Inkling-2-Mini NVFP4`** | **`18.4 GiB`** | **`15,881 tok/s`** | `194.2 tok/s` | `713 tok/s` (`DFlash2`) | — | `512K`（`BasinKV` / `#871` `64K +27.7%`） |
 | **`Qwen3.8-Flash-Next` (`3.5 bpw`)** | **`40.0 GiB`** | `8,210 tok/s` | `161.5 tok/s` | `432` (`MTP`) · **`336.0`** (`#845` `DMTP` JSON `+18.3%`) | — | `256K+`（`NVFP4` KV） |
+| **`Dory2.0-4B-Q8` (`K=1..4`) ★** | **`4.00 GiB`**（`24K` `6.8 GiB`） | `v1` eager | `88.8` (`K=4`) / `196.7` (`K=1`) | **`127.4 tok/s`**（`PRO 5000` `K=4` `+43.6%` / **`99.5`** `PRO 4500`・`0-ULP` `loop_draft`・HTTP `K=3` **`119.5`**） | — | **`32K`**（Tool `5/6` @ `K=3`） |
 
 - **公平比較注記（`v3.7.0` `Muse-Glimmer-1.5` 3 社比較 ＆ `v3.6.0` `Qwen4` vs `Basalt`）**:
   - **`v3.7.0` `Muse-Glimmer-1.5-30B-NVFP4`（`2026-12-19`・vs 公式 `v0.1.0rc6` & `Basalt v0.10.0`）**: 両機で **`17/17` 全勝**（`PRO 5000` `9/9`: `C=1` **`329.1 tok/s`** / **`42.5 ms`**、`16K/64K/128K` **`9,743/7,571/5,665`**、`C=1 128K` **`229.5`**、`C=4` **`536.4`**、`C=16` **`1,488.9`** dec / `1,310.0` E2E、`C=16 16K` 平均 TTFT **`14.57 s`**；`PRO 4500 32 GB` `8/8`: `C=1` **`239.6`** / **`58.0 ms`**、`16K/64K/128K` **`7,197/5,499/4,137`**、`C=4` **`405.9`**、`C=16` **`1,132.7`** dec / `997.5` E2E、`C=16 16K` 平均 TTFT **`19.66 s`** / `26.2 GiB`）。*（公式は長文 SSE 先頭配信を推論バースト後に遅延させるため TTFT 後の見かけ Decode は高くなるが、実測 Wall 時間は全条件で LeanSonic が最速。）*
@@ -125,6 +126,7 @@ VRAM 容量別の推奨構成・テキスト専用軽量パック作成（`pytho
 | **Inkling-2-Mini DFlash 2** | https://huggingface.co/incoai/Inkling-2-Mini-DFlash2 | 5 層ブロック拡散ドラフター（`LEANSONIC_DFLASH2_DIR` / `--drafter`） | +1.0 GB |
 | **Inkling-2-Mini（BF16 元重み）** | https://huggingface.co/orcarouter/Inkling-2-Mini-abliterated | `leansonic quantize-flist` 入力用 → `13 GB` 16 GB ゼロスピル単一パック生成 | 16 GB+（FLIST 後） |
 | **Qwen3.8-Flash-Next（公式）** | https://huggingface.co/Qwen/Qwen3.8-Flash-Next | `3:1` GDN + QSA + `512` MoE + `51B` Engram（`quantize-flist --bpw 3.5` → `40 GiB` VRAM） | 48 〜 72 GB+ |
+| **Dory2.0-4B（`Q8_K_XL`）** | https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B | 弾性ループ（`K=1..4`）＋追加重み `0 B` `0-ULP` `loop_draft`（重み `4.00 GiB`、`BF16` 比 `KLD < 0.002`） | **8 〜 16 GB+** |
 
 ---
 
@@ -133,8 +135,7 @@ VRAM 容量別の推奨構成・テキスト専用軽量パック作成（`pytho
 全実行時パラメータは [`spec/LeanSonic/ConfigSchema.lean`](./spec/LeanSonic/ConfigSchema.lean) を単一ソースとする **Lean 4 検証済み・外部依存ゼロの Self-Documented `config.json`**（`schema_version: "2.0"`、優先順位 `CLI > config.json > Default`）に統一されています。
 
 ```bash
-# GPU / モデル別の推奨プリセットを生成 (16gb-qwen4 | 16gb-inkling | 32gb-inkling | 72gb-qwen38)
-# (注: Muse-Glimmer-1.5 は `--weights <dir>` と兄弟 `*-assistant` から自動検出するため専用プリセット不要)
+# GPU / モデル別の推奨プリセットを生成 (16gb-qwen4 | 16gb-inkling | 16gb-dory2 | 32gb-inkling | 32gb-muse-glimmer | 32gb-mistral5 | 72gb-qwen38 | 72gb-mistral5)
 ./target/release/leansonic init-config --preset 16gb-qwen4 --output leansonic.json
 
 # config.json で起動（32/64 GB RAM では `--engram-ssd` 推奨）＆ SHA-256 レシート出力
@@ -164,7 +165,7 @@ VRAM 容量別の推奨構成・テキスト専用軽量パック作成（`pytho
                                        ▼
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ 第3層: ミニマム Rust ランタイム ＆ Blackwell PTX (`crates/`, `kernels/`)     │
-│  • 物理分離 5 モデル (`inkling2`/`qwen38`/`qwen4`/`muse_glimmer`/`nemochonk`) │
+│  • 物理分離 6 モデル (`inkling2`/`qwen38`/`qwen4`/`muse_glimmer`/`nemochonk`/`dory2`) │
 │  • W4A4/W8A8 Stream-K・NVFP4 QSA KV・Bevy Runahead・StateTier・Engram SSD    │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -182,15 +183,15 @@ VRAM 容量別の推奨構成・テキスト専用軽量パック作成（`pytho
 
 ## 最新リリース（直近 5 件）
 
-全リリース履歴（`v0.1.0`〜`v3.9.0`）：**[GitHub Releases](https://github.com/tjm8874/LeanSonic/releases)** • **[`docs/releases/INDEX.ja.md`](./docs/releases/INDEX.ja.md)**（[English Index](./docs/releases/INDEX.md)）。
+全リリース履歴（`v0.1.0`〜`v3.10.0`）：**[GitHub Releases](https://github.com/tjm8874/LeanSonic/releases)** • **[`docs/releases/INDEX.ja.md`](./docs/releases/INDEX.ja.md)**（[English Index](./docs/releases/INDEX.md)）。
 
 | リリース | 日時 (UTC) | ハイライト | レポート |
 | :--- | :---: | :--- | :---: |
+| **`v3.10.0`** | `2026-12-24` | **第 6 モデル `Dory2.0-4B` 弾性ループ＆`0-ULP` `loop_draft`（`#1423`）・可逆 `ExpPack` BF16 KV ＆ `PromptParkPool`（`#1425`）・SSOT 監査 #19（`#1424`）・NVMe/RFC 8259（`#1426`）・プリセット＆調査（`#1428`/`#1430`/`#1431`）**: `Dory2.0-4B-Q8`（`4.00 GiB`、`K=4` `PRO 5000` `127.4` `+43.6%` / `PRO 4500` `99.5` `+43.1%`、HTTP `K=3` `119.5`、Tool `5/6` @ `6.80 GiB`）；`ExpPack`（`1.49〜1.51×`・`4.81〜6.41 GB/s`・`+0 B` VRAM）＋ `PromptParkPool`（`Muse-Glimmer 16K` TTFT `17.42×`・`Mistral-5 4K` `8.98×`・`0-ULP`）；**`10,096` 証明済（`153` モジュール・`0 sorry`）** | [JA](./docs/releases/v3.10.0_report.ja.md) / [EN](./docs/releases/v3.10.0_report.md) |
 | **`v3.9.0`** | `2026-12-22` | **構成的 Lean 4 `ModelOptSynthesis` 定理系 ＆ `leansonic strategy` CLI（`#1374` / PR `#1382`）**: `(ModelArchTraits × SKU × KvPrecisionMode)` から `19` 種の既定 `0-ULP` Blackwell 最適化パスと禁忌ガードを Layer 2 `LowRustIR` で自動合成；5 大メタ定理＋5 モデル横展開ラチェット証明、`60/60` セル 3 者一致・未知 6 モデル目自動合成・Gate 5 変異＆CLI E2E 通過；**`9,562` 証明済（`143` モジュール・`0 sorry`・`0 errors`）** | [JA](./docs/releases/v3.9.0_report.ja.md) / [EN](./docs/releases/v3.9.0_report.md) |
-| **`v3.8.3`** | `2026-12-22` | **5 モデル横断高速化 ＆ 超長文崖解消（`Muse-Glimmer-1.5` `64K–256K` Split-KV `+200%〜+349%`・`B=64` LM Head `-74.3%` `1,611 tok/s` [`#1342`/`#1328`]；`Mistral-5-Nano` KV プリフェッチ `u4` `-59.8%` 単体 / `+5.4%` E2E [`#1331`]・行並列 Pass-2 `-72.5%` / `64K +9.22%` / `32K +5.59%` [`#1346`/`#1364`]・`1 KiB` FTZ 安全 Grammar JSON Argmax D2H `-99.5%` / `+6.18%` [`#1368`]・HTTP `serve`＋Tekken v15 `tool_calls` [`#1353`/`#1367`]；横断 `C=1` `0-ULP` Prefix 再利用 `12.81×` / `10.97×` / `7.89×` [`#1353`]・Qwen4/Qwen3.8 KV プリフェッチ `60/60` [`#1347`]・Prefill 早期終了 [`#1348`]・DF2 枝刈り `-11.9%` [`#1351`]・Inkling-2 パターン外挿 `+4.25%` [`#1349`]；PTX 同期/CFG・Qwen4 ＆ SpecDecode/DF2/MTP SSOT `unvD -37.0%`・FFI 監査強化 [`#1326`〜`#1371`]）**: `24` PR・**`9,435` 証明済（`142` モジュール・`0 sorry`・`0 errors`）** | [JA](./docs/releases/v3.8.3_report.ja.md) / [EN](./docs/releases/v3.8.3_report.md) |
-| **`v3.8.2`** | `2026-12-21` | **`Mistral-5-Nano` 16 GB 民生 GPU 大幅高速化（`RTX 5070 Ti` `15.3→120.5` `7.88×` 初回 / `124.9` Conv・`146.8` JSON・`128.9` Prose、Dual-Bus＋`#1319` 常駐先行 `27/27` 全勝・追加 VRAM `0 B`）・`Muse-Glimmer-1.5` パターン外挿＋Wide Verify `B=32..64`（`#1297`/`#1311`: YAML `1,113.9` `+79.6%`・JSON `1,109.0` `+78.1%`・通常負荷 `0.00%`）＋16 GB レシピ＆BasinKV 回収（`#1293`/`#1298`）＋OpenAI `tools`/ATEM（`#1310`）・BorrowSanitizer FFI 来歴 Lean SSOT（`#1318`）・PTX 監査修正（`#1314`/`#1315`）・Qwen3.8/Engram SSOT（`#1296`/`#1309`）**: `15` PR・オープン Issue `0`・**`8,577` 証明済（`137` モジュール・`0 sorry`・`0 errors`）** | [JA](./docs/releases/v3.8.2_report.ja.md) / [EN](./docs/releases/v3.8.2_report.md) |
-| **`v3.8.1`** | `2026-12-20` | **モデル間知見展開（`#1286`: `Muse-Glimmer-1.5` 統一 `128x4` スウィズル `-1.47 GiB` VRAM 削減 ＆ `Qwen4` INT8 KV ホイスト）・融合 Scale-Argmax/Top-16（`#1273`）・`C=1` マルチターン Prefix 再利用（`#1278`: `20.8K` Turn 2 `8.07×`）・`Mistral-5-Nano` MTP スキップ（`#1282`）＆ SSOT 監査（`#1274`/`#1285`: Rust 定数 `74.7% → 80.6%`）・SentryWard/WarpDRF PTX 監査（`#1281`）・サービング堅牢化（`#1275`/`#1276`）**: 全 `9` Issue 完遂（`#1287`〜`#1290`）、`Muse-Glimmer` 重み `16.14 → 14.67 GiB`（`C=1` `+0.18%`・`C=4` `+0.47%`・`3/3` ABBA・`0-ULP`）、`8,231` 証明済（`129` モジュール・`0 sorry`・`0 errors`） | [JA](./docs/releases/v3.8.1_report.ja.md) / [EN](./docs/releases/v3.8.1_report.md) |
-| **`v3.8.0`** | `2026-12-20` | **Blackwell ネイティブ `Mistral-5-Nano`（`95B-A7B`）対応 ＆ `RTX PRO 4500 32 GB` 全 `5/5` 勝（vs `Basalt #run-490`）**: 代数的 `MXFP4→NVFP4`、`DualSlotReplaySSM`、Host-Mapped Embed（`300/512` スロット常駐）、スウィズル統一 `cuBLASLt` NVFP4、12t AVX-512 Hybrid Cold-MoE（`+28.9%`）、Adaptive MTP（`tau=3.5`）、`INT8` 64K DSA KV＋`29.2 KiB` FP16 TC MQA、Chunked WY TF32 `GDP r=3`、`6–8` スロット H2D リング（`PRO 4500`: `16K` **`9,097`** `+20.1%`・`64K` **`8,517`** `+9.6%`・`Conv 191.5`・`Struct JSON 299.6`・`Prose 196.3`；`PRO 5000`: **`12,842/11,888`**・`Struct 378.2`；`8,210` 証明済・`0 errors`） | [JA](./docs/releases/v3.8.0_report.ja.md) / [EN](./docs/releases/v3.8.0_report.md) |
+| **`v3.8.3`** | `2026-12-22` | **5 モデル横断高速化 ＆ 超長文崖解消（`Muse-Glimmer-1.5` `64K–256K` Split-KV `+200%〜+349%`・`B=64` LM Head `-74.3%` `1,611 tok/s` [`#1342`/`#1328`]；`Mistral-5-Nano` KV プリフェッチ `u4` `-59.8%` / `+5.4%` E2E [`#1331`]・行並列 Pass-2 `-72.5%` / `64K +9.22%` [`#1346`/`#1364`]・`1 KiB` Grammar JSON Argmax D2H `-99.5%` [`#1368`]・HTTP `serve`＋`tool_calls` [`#1353`/`#1367`]；横断 `C=1` `0-ULP` Prefix 再利用 `12.81×` / `10.97×` / `7.89×` [`#1353`]・Qwen4/Qwen3.8 KV プリフェッチ [`#1347`]・DF2 枝刈り [`#1351`]・Inkling-2 パターン外挿 [`#1349`]；PTX 同期/CFG・SSOT `unvD -37.0%` [`#1326`〜`#1371`]）**: `24` PR・**`9,435` 証明済（`142` モジュール・`0 sorry`）** | [JA](./docs/releases/v3.8.3_report.ja.md) / [EN](./docs/releases/v3.8.3_report.md) |
+| **`v3.8.2`** | `2026-12-21` | **`Mistral-5-Nano` 16 GB 民生 GPU 大幅高速化（`RTX 5070 Ti` `15.3→120.5` `7.88×` 初回 / `124.9` Conv・`146.8` JSON・`128.9` Prose、Dual-Bus＋`#1319` 常駐先行 `27/27` 全勝・追加 VRAM `0 B`）・`Muse-Glimmer-1.5` パターン外挿＋Wide Verify `B=32..64`（`#1297`/`#1311`: YAML `1,113.9` `+79.6%`・JSON `1,109.0` `+78.1%`）＋16 GB レシピ＆BasinKV 回収（`#1293`/`#1298`）＋OpenAI `tools`（`#1310`）・BorrowSanitizer FFI SSOT（`#1318`）・PTX 監査修正（`#1314`/`#1315`）・Qwen3.8/Engram SSOT（`#1296`/`#1309`）**: `15` PR・**`8,577` 証明済（`137` モジュール・`0 sorry`）** | [JA](./docs/releases/v3.8.2_report.ja.md) / [EN](./docs/releases/v3.8.2_report.md) |
+| **`v3.8.1`** | `2026-12-20` | **モデル間知見展開（`#1286`: `Muse-Glimmer-1.5` 統一 `128x4` スウィズル `-1.47 GiB` ＆ `Qwen4` INT8 KV ホイスト）・融合 Scale-Argmax/Top-16（`#1273`）・`C=1` マルチターン Prefix 再利用（`#1278`: `20.8K` `8.07×`）・`Mistral-5-Nano` MTP スキップ（`#1282`）＆ SSOT 監査（`#1274`/`#1285`）・SentryWard/WarpDRF PTX 監査（`#1281`）・サービング堅牢化（`#1275`/`#1276`）**: 全 `9` Issue 完遂、`8,231` 証明済（`129` モジュール・`0 sorry`） | [JA](./docs/releases/v3.8.1_report.ja.md) / [EN](./docs/releases/v3.8.1_report.md) |
 
 ---
 
