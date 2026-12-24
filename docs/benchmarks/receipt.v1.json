@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
-  "theorem_count": 10231,
-  "module_count": 159,
+  "theorem_count": 10256,
+  "module_count": 160,
   "emit_kernel_theorem_count": 57,
   "locked_theorem_count": 276,
   "theorem_locks_sha256": "331fa50ded998c4ca5b34669834f959a25ed4bea9dbf30569866d849eb5edaeb",
@@ -1116,7 +1116,19 @@
     "VMM_MEM_ACCESS_DESC_LOCATION_OFFSET_899",
     "VMM_MEM_ACCESS_DESC_LOCATION_LOC_TYPE_OFFSET_899",
     "VMM_MEM_ACCESS_DESC_LOCATION_ID_OFFSET_899",
-    "VMM_MEM_ACCESS_DESC_FLAGS_OFFSET_899"
+    "VMM_MEM_ACCESS_DESC_FLAGS_OFFSET_899",
+    "MG_RECENT_TOKENS_CAP_1442_SSOT",
+    "MG_RECENT_TOKENS_DRAIN_1442_SSOT",
+    "MG_FUSED_SCALE_ARGMAX_MAX_B_1442_SSOT",
+    "MG_ATEM_OPEN_TAG_1442_SSOT",
+    "MG_ATEM_CLOSE_TAG_1442_SSOT",
+    "Q4_PF_SPILLED_STAGE_MIN_TOKENS_1442_SSOT",
+    "Q4_PF_UNALIGNED_CAP_1442_SSOT",
+    "Q4_PF_CHUNK_32G_MAX_B_1442_SSOT",
+    "Q4_QSA_FP4_TC_KV_MODE_1442_SSOT",
+    "Q4_QSA_FP4_TC_SM_MAJOR_1442_SSOT",
+    "Q4_QSA_O_NV_MIN_B_1442_SSOT",
+    "Q4_QSA_O_NV_ROW_BYTES_1442_SSOT"
   ],
   "verified_cuda_constants": [
     "kSm120MaxSmemPerSmBytes",
@@ -1149,7 +1161,18 @@
     "kE2M1LutPosLo",
     "kE2M1LutPosHi",
     "kE2M1LutNegLo",
-    "kE2M1LutNegHi"
+    "kE2M1LutNegHi",
+    "kQ4PfNcB1442",
+    "kQ4PfStages32_1442",
+    "kQ4PfStages128_1442",
+    "kQ4PfStages64_1442",
+    "kQ4PfMoeStages64_1442",
+    "kQ4PfMoeStages128_1442",
+    "kQ4MmaZeroScaleIdx1442",
+    "kQ4FastCand2PassCap1442",
+    "kQ4FastRadixCandCap1442",
+    "kQ4RadixClusterThreads1442",
+    "kQ4RadixClusterBinUnit1442"
   ],
   "assumed_unproved_optimizations": [
     "cuda_driver_runtime_ffi",

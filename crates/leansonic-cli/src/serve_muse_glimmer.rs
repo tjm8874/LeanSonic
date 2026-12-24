@@ -9,11 +9,13 @@ use std::time::{Duration, Instant};
 
 use leansonic_core::config::{parse_json, JsonVal};
 use leansonic_core::generated_low_ir::{
-    mg_atem_double_name_split_idx_1310_ir, mg_atem_match_mode_1310_ir,
-    mg_atem_should_extract_1310_ir, mg_bare_header_fits_1261_ir, mg_batch_max_slots_1236_ir,
-    mg_batch_prefill_done_1236_ir, mg_batch_should_finish_1236_ir, mg_both_empty_1236_ir,
-    mg_budget_accept_cap_1275_ir, mg_can_dispatch_slot_1236_ir, mg_can_wait_batch_1236_ir,
-    mg_channel_next_state_with_budget_1275_ir, mg_header_or_bare_recipient_is_self_1261_ir,
+    mg_atem_close_tag_fits_1442_ir, mg_atem_double_name_split_idx_1310_ir,
+    mg_atem_match_mode_1310_ir, mg_atem_open_prefix_fits_1442_ir,
+    mg_atem_open_tag_complete_1442_ir, mg_atem_should_extract_1310_ir, mg_bare_header_fits_1261_ir,
+    mg_batch_max_slots_1236_ir, mg_batch_prefill_done_1236_ir, mg_batch_should_finish_1236_ir,
+    mg_both_empty_1236_ir, mg_budget_accept_cap_1275_ir, mg_can_dispatch_slot_1236_ir,
+    mg_can_wait_batch_1236_ir, mg_channel_next_state_with_budget_1275_ir,
+    mg_header_or_bare_recipient_is_self_1261_ir, mg_header_span_nonempty_1442_ir,
     mg_interleave_burst_steps_v370_ir, mg_is_batched_mode_1236_ir,
     mg_is_channel_message_tok_1236_ir, mg_is_channel_reset_tok_1236_ir, mg_is_control_tok_1236_ir,
     mg_is_long_prompt_v370_ir, mg_is_stop_tok_1236_ir, mg_max_new_clamped_1236_ir,
@@ -23,9 +25,9 @@ use leansonic_core::generated_low_ir::{
     session_park_admit_1425_ir,
 };
 use leansonic_core::generated_spec::{
-    EXPPACK_PARK_MIN_TOKENS_1425_SSOT, MG_BARE_HEADER_MAX_BYTES_SSOT,
-    MG_LONG_PROMPT_INTERLEAVE_THRESHOLD_SSOT, MG_TOK_BOS_SSOT, MG_TOK_EOM_SSOT, MG_TOK_EOS_SSOT,
-    MG_TOK_EOT_SSOT, MG_TOK_MESSAGE_SSOT, MG_TOK_START_SSOT,
+    EXPPACK_PARK_MIN_TOKENS_1425_SSOT, MG_ATEM_CLOSE_TAG_1442_SSOT, MG_ATEM_OPEN_TAG_1442_SSOT,
+    MG_BARE_HEADER_MAX_BYTES_SSOT, MG_LONG_PROMPT_INTERLEAVE_THRESHOLD_SSOT, MG_TOK_BOS_SSOT,
+    MG_TOK_EOM_SSOT, MG_TOK_EOS_SSOT, MG_TOK_EOT_SSOT, MG_TOK_MESSAGE_SSOT, MG_TOK_START_SSOT,
 };
 use leansonic_core::muse_glimmer_gpu::{MuseGlimmerGpuEngine, MuseGlimmerParkedState};
 use leansonic_core::qwen_bpe::QwenBpeTokenizer;
@@ -384,8 +386,8 @@ fn classify_bare_header(s: &str) -> BareHeaderMatch {
     }
 }
 
-const ATEM_OPEN_TAG: &str = "<atem:function_calls>";
-const ATEM_CLOSE_TAG: &str = "</atem:function_calls>";
+const ATEM_OPEN_TAG: &str = MG_ATEM_OPEN_TAG_1442_SSOT;
+const ATEM_CLOSE_TAG: &str = MG_ATEM_CLOSE_TAG_1442_SSOT;
 
 /// Extracts `to=<recipient>` from a channel header buffer (`assistant to=run.run constrain=json`).
 fn extract_header_recipient(header_buf: &str) -> Option<String> {
@@ -397,7 +399,7 @@ fn extract_header_recipient(header_buf: &str) -> Option<String> {
     while end < bytes.len() && is_mg_recip_byte(bytes[end]) {
         end += 1;
     }
-    if end > start {
+    if mg_header_span_nonempty_1442_ir(start as u64, end as u64) {
         Some(header_buf[start..end].to_string())
     } else {
         None
@@ -1013,9 +1015,11 @@ impl MgChannelDecoder {
         for ch in text.chars() {
             if self.in_atem_block {
                 self.atem_hold.push(ch);
-                if self.atem_hold.len() >= ATEM_CLOSE_TAG.len()
-                    && self.atem_hold[self.atem_hold.len() - ATEM_CLOSE_TAG.len()..]
-                        .eq_ignore_ascii_case(ATEM_CLOSE_TAG)
+                if mg_atem_close_tag_fits_1442_ir(
+                    self.atem_hold.len() as u64,
+                    ATEM_CLOSE_TAG.len() as u64,
+                ) && self.atem_hold[self.atem_hold.len() - ATEM_CLOSE_TAG.len()..]
+                    .eq_ignore_ascii_case(ATEM_CLOSE_TAG)
                 {
                     let block = std::mem::take(&mut self.atem_hold);
                     self.in_atem_block = false;
@@ -1034,10 +1038,15 @@ impl MgChannelDecoder {
 
             if !self.atem_hold.is_empty() {
                 self.atem_hold.push(ch);
-                if self.atem_hold.len() <= ATEM_OPEN_TAG.len()
-                    && ATEM_OPEN_TAG[..self.atem_hold.len()].eq_ignore_ascii_case(&self.atem_hold)
+                if mg_atem_open_prefix_fits_1442_ir(
+                    self.atem_hold.len() as u64,
+                    ATEM_OPEN_TAG.len() as u64,
+                ) && ATEM_OPEN_TAG[..self.atem_hold.len()].eq_ignore_ascii_case(&self.atem_hold)
                 {
-                    if self.atem_hold.len() == ATEM_OPEN_TAG.len() {
+                    if mg_atem_open_tag_complete_1442_ir(
+                        self.atem_hold.len() as u64,
+                        ATEM_OPEN_TAG.len() as u64,
+                    ) {
                         if !plain_buf.is_empty() {
                             self.emit_visible_raw(&plain_buf, on_event);
                             plain_buf.clear();

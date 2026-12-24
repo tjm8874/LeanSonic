@@ -106,4 +106,5 @@ import LeanSonic.Proofs.Dory2LiveKvAndGrammar1453_1454
 import LeanSonic.Proofs.ExpPackKv1425
 import LeanSonic.Proofs.ServingBpeBoundedKvSsot1424
 import LeanSonic.Proofs.HardeningAudit1443_1444
+import LeanSonic.Proofs.SelfSsotAudit20_1442
 import LeanSonic.Export.PlanFfi

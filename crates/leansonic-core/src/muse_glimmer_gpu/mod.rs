@@ -19,7 +19,7 @@ use std::time::Instant;
 
 use crate::cuda_ffi::{
     check_cu, compile_cuda_to_ptx_nvrtc, CUdeviceptr, CUevent, CUfunction, CUmodule, CUstream,
-    CapturedGraphExec, CudaContextHandle, DeviceBuf, PinnedHostBuf,
+    CapturedGraphExec, CudaContextHandle, DeviceBuf, PinnedHostBuf, CU_EVENT_DISABLE_TIMING,
 };
 use crate::generated_low_ir::{
     mg_16gb_auto_resident_layers_1293_ir, mg_basin_stage_kv_offset_1298_ir,
@@ -29,20 +29,22 @@ use crate::generated_low_ir::{
     mg_df2_splitkv_align4_1272_ir, mg_df2_splitkv_base_splits_1272_ir,
     mg_df2_splitkv_block_tiles_1272_ir, mg_df2_splitkv_prune_eligible_1272_ir,
     mg_df2_splitkv_used_splits_1272_ir, mg_df2_use_kv5l_gemv_1256_ir,
-    mg_df2_verify_y_blocks_v370_ir, mg_full_attn_index_1236_ir, mg_greedy_wide_verify_cap_1311_ir,
+    mg_df2_verify_y_blocks_v370_ir, mg_full_attn_index_1236_ir,
+    mg_fused_scale_argmax_batch_ok_1442_ir, mg_greedy_wide_verify_cap_1311_ir,
     mg_is_batched_mode_1236_ir, mg_is_df2_target_layer_1236_ir, mg_is_full_attn_1236_ir,
     mg_is_single_row_1236_ir, mg_is_w4a4_batch128_1236_ir, mg_is_w4a4_batch16_1236_ir,
     mg_is_w4a4_batch32_1236_ir, mg_is_w4a4_batch4_1236_ir, mg_is_w4a4_batch64_1236_ir,
     mg_lt_pad16_v370_ir, mg_non_empty_1236_ir, mg_offload_stage_slot_1293_ir,
     mg_pos_fits_ctx_1236_ir, mg_prefill_stop_after_last_kv_1262_ir,
-    mg_should_skip_next_df2_draft_1311_ir, mg_sliding_attn_index_1236_ir,
-    mg_slot_in_bounds_1236_ir, mg_solo_adaptive_select_bucket_1260_ir,
-    mg_solo_splitkv_splits_1342_ir, mg_solo_verify_bucket_idx_1260_ir,
-    mg_solo_verify_bucket_width_1260_ir, mg_splitkv_splits_1236_ir, mg_use_b16_splitk2_v370_ir,
-    mg_use_basin_stage_1236_ir, mg_use_host_mapped_16gb_1293_ir, mg_use_lt_forward_v370_ir,
-    mg_use_lt_lm_head_1260_ir, mg_use_lt_swiglu_v370_ir, mg_use_solo_w4a4_fused_1260_ir,
-    mg_wide_lm_head_tile_rows_1328_ir, mg_wide_lm_head_uses_mlp_gu_1328_ir,
-    mg_wide_verify_bucket_width_1311_ir,
+    mg_recent_tokens_bulk_replace_1442_ir, mg_recent_tokens_drop_count_1442_ir,
+    mg_recent_tokens_need_drain_1442_ir, mg_should_skip_next_df2_draft_1311_ir,
+    mg_sliding_attn_index_1236_ir, mg_slot_in_bounds_1236_ir,
+    mg_solo_adaptive_select_bucket_1260_ir, mg_solo_splitkv_splits_1342_ir,
+    mg_solo_verify_bucket_idx_1260_ir, mg_solo_verify_bucket_width_1260_ir,
+    mg_splitkv_splits_1236_ir, mg_use_b16_splitk2_v370_ir, mg_use_basin_stage_1236_ir,
+    mg_use_host_mapped_16gb_1293_ir, mg_use_lt_forward_v370_ir, mg_use_lt_lm_head_1260_ir,
+    mg_use_lt_swiglu_v370_ir, mg_use_solo_w4a4_fused_1260_ir, mg_wide_lm_head_tile_rows_1328_ir,
+    mg_wide_lm_head_uses_mlp_gu_1328_ir, mg_wide_verify_bucket_width_1311_ir,
 };
 use crate::generated_spec::{
     MG_16GB_RESERVE_BYTES_SSOT, MG_16GB_TIER_THRESHOLD_BYTES_SSOT, MG_ARGMAX_TILES_SSOT,
@@ -52,10 +54,10 @@ use crate::generated_spec::{
     MG_HEADS_SSOT, MG_HEAD_DIM_SSOT, MG_INTER_SSOT, MG_KV_DIM_SSOT, MG_KV_HEADS_SSOT,
     MG_LAYERS_SSOT, MG_LAYER_UNIFIED_BYTES_SSOT, MG_MAX_CHUNK_SSOT, MG_MAX_SPLITKV_SPLITS_SSOT,
     MG_MIN_SPLITKV_SPLITS_SSOT, MG_MLP_MID_LT_ROWS_SSOT, MG_NORM_BUF_ROWS_SSOT,
-    MG_OFFLOAD_STAGING_SLOTS_SSOT, MG_Q_DIM_SSOT, MG_SOLO_ADAPTIVE_MIN_POS_SSOT,
-    MG_SOLO_VERIFY_BUCKETS_SSOT, MG_SWA_LAYERS_SSOT, MG_SWA_RING_CAP_SSOT, MG_SWA_WINDOW_SSOT,
-    MG_VOCAB_SSOT, MG_WIDE_VERIFY_BUCKETS_1311_SSOT, MG_WIDE_VERIFY_MAX_B_1311_SSOT,
-    MG_X1_SCRATCH_ROWS_SSOT,
+    MG_OFFLOAD_STAGING_SLOTS_SSOT, MG_Q_DIM_SSOT, MG_RECENT_TOKENS_CAP_1442_SSOT,
+    MG_RECENT_TOKENS_DRAIN_1442_SSOT, MG_SOLO_ADAPTIVE_MIN_POS_SSOT, MG_SOLO_VERIFY_BUCKETS_SSOT,
+    MG_SWA_LAYERS_SSOT, MG_SWA_RING_CAP_SSOT, MG_SWA_WINDOW_SSOT, MG_VOCAB_SSOT,
+    MG_WIDE_VERIFY_BUCKETS_1311_SSOT, MG_WIDE_VERIFY_MAX_B_1311_SSOT, MG_X1_SCRATCH_ROWS_SSOT,
 };
 use crate::pattern_extrap::{
     extrapolate_pattern_tokens, extrapolate_verbatim_suffix_tokens, pattern_extrap_env_enabled,
@@ -69,7 +71,10 @@ use dflash2::{
     find_muse_glimmer_assistant_dir, MuseGlimmerDflash2Gpu, DF2_BLOCK, DF2_TARGET_LAYERS,
 };
 
-const CUDA_MG_SRC: &str = include_str!("../../../../kernels/muse_glimmer_sm120.cu");
+#[inline]
+fn cuda_mg_src() -> &'static str {
+    include_str!("../../../../kernels/muse_glimmer_sm120.cu")
+}
 
 pub const MG_D: usize = MG_D_SSOT;
 pub const MG_INTER: usize = MG_INTER_SSOT;
@@ -131,13 +136,10 @@ fn mg_fused_scale_argmax_enabled() -> bool {
 
 #[inline]
 fn mg_df2_skip_prefill_taps_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("LEANSONIC_MG_DF2_SKIP_PREFILL_TAPS")
-            .ok()
-            .as_deref()
-            != Some("0")
-    })
+    std::env::var("LEANSONIC_MG_DF2_SKIP_PREFILL_TAPS")
+        .ok()
+        .as_deref()
+        != Some("0")
 }
 
 #[inline]
@@ -1002,7 +1004,6 @@ struct MgOffloadStager {
 
 impl MgOffloadStager {
     fn new(ctx: &Arc<CudaContextHandle>, blob_bytes: usize) -> Result<Self, String> {
-        const CU_EVENT_DISABLE_TIMING: u32 = 0x2;
         let align = MG_BASIN_STAGE_SLICE_ALIGN_SSOT;
         let slot_stride = blob_bytes.div_ceil(align) * align;
         let stage = [
@@ -1067,7 +1068,6 @@ impl MgOffloadStager {
         resident: usize,
         layers: &[MgLayerWeightLoc],
     ) -> Result<Option<MgBasinStageReuse>, String> {
-        const CU_EVENT_DISABLE_TIMING: u32 = 0x2;
         let k = mg_basin_stage_reuse_k_1298_ir(
             true,
             pool.byte_len as u64,
@@ -1319,7 +1319,7 @@ struct MgKernelFns {
 
 impl MgKernelFns {
     fn compile(ctx: &Arc<CudaContextHandle>) -> Result<Self, String> {
-        let img = compile_cuda_to_ptx_nvrtc(CUDA_MG_SRC, "compute_120")?;
+        let img = compile_cuda_to_ptx_nvrtc(cuda_mg_src(), "compute_120")?;
         let mut module: CUmodule = core::ptr::null_mut();
         unsafe {
             check_cu(
@@ -2361,15 +2361,18 @@ impl MuseGlimmerGpuEngine {
     }
 
     fn push_recent_tokens(&mut self, toks: &[u32]) {
-        const MAX_RECENT: usize = 2048;
-        if toks.len() >= MAX_RECENT {
+        const MAX_RECENT: usize = MG_RECENT_TOKENS_CAP_1442_SSOT;
+        if mg_recent_tokens_bulk_replace_1442_ir(toks.len() as u64, MAX_RECENT as u64) {
             self.recent_tokens.clear();
             self.recent_tokens
                 .extend_from_slice(&toks[toks.len() - MAX_RECENT..]);
         } else {
-            let total = self.recent_tokens.len() + toks.len();
-            if total > MAX_RECENT {
-                let drop_n = total - MAX_RECENT;
+            let drop_n = mg_recent_tokens_drop_count_1442_ir(
+                self.recent_tokens.len() as u64,
+                toks.len() as u64,
+                MAX_RECENT as u64,
+            ) as usize;
+            if drop_n > 0 {
                 self.recent_tokens.drain(..drop_n);
             }
             self.recent_tokens.extend_from_slice(toks);
@@ -2377,9 +2380,9 @@ impl MuseGlimmerGpuEngine {
     }
 
     fn push_recent_token(&mut self, tok: u32) {
-        const MAX_RECENT: usize = 2048;
-        if self.recent_tokens.len() >= MAX_RECENT {
-            self.recent_tokens.drain(..512);
+        const MAX_RECENT: usize = MG_RECENT_TOKENS_CAP_1442_SSOT;
+        if mg_recent_tokens_need_drain_1442_ir(self.recent_tokens.len() as u64, MAX_RECENT as u64) {
+            self.recent_tokens.drain(..MG_RECENT_TOKENS_DRAIN_1442_SSOT);
         }
         self.recent_tokens.push(tok);
     }
@@ -3434,7 +3437,7 @@ impl MuseGlimmerGpuEngine {
         out_ids_ptr: CUdeviceptr,
         b: u32,
     ) -> Result<(), String> {
-        if mg_fused_scale_argmax_enabled() && b <= 64 {
+        if mg_fused_scale_argmax_batch_ok_1442_ir(mg_fused_scale_argmax_enabled(), b as u64) {
             let tiles = MG_ARGMAX_TILES_SSOT as u32;
             let mut lgp = logits_ptr;
             let mut rsp: CUdeviceptr = row_scales_opt.unwrap_or(0);

@@ -11,9 +11,7 @@
 //           with 0-ULP identical execution across VRAM Resident and HostPinned Spilled tiers
 //   - FP16 KV (20 KiB/tok) and INT8 KV (10 KiB/tok) up to 1M tokens on RTX PRO 5000 72GB
 
-#ifndef __CUDACC_RTC__
-#include "include/leansonic_verified.cuh"
-#else
+#ifdef __CUDACC_RTC__
 typedef signed char int8_t;
 typedef unsigned char uint8_t;
 typedef unsigned short uint16_t;
@@ -22,6 +20,7 @@ typedef unsigned int uint32_t;
 typedef long long int64_t;
 typedef unsigned long long uint64_t;
 #endif
+#include "include/leansonic_verified.cuh"
 
 namespace {
 

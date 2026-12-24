@@ -144,6 +144,7 @@ pub(crate) struct Q4HotEnv {
     pub prefill_early_stop: bool,
     pub qsa_prefetch_u4: bool,
     pub moe_resident_first: bool,
+    pub qsa_fp4_tc: bool,
 }
 
 impl Q4HotEnv {
@@ -181,6 +182,9 @@ impl Q4HotEnv {
                 .ok()
                 .as_deref()
                 != Some("0"),
+            qsa_fp4_tc: std::env::var("LEANSONIC_QSA_FP4_TC")
+                .map(|v| v != "0")
+                .unwrap_or(true),
         }
     }
 }

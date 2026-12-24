@@ -99,26 +99,31 @@ const Q4_PART_09_SRC: &str =
 /// Inlines `include/qwen4/01..08_*.cuh` + `include/certified_head_sm120.cuh` with exact
 /// byte-for-byte SHA-256 identity against the monolithic `qwen4_sm120.cu` kernel suite (`#505`, `#510`, `#522`, `#530`).
 pub fn inline_qwen4_cuda(source: &str) -> String {
-    let stripped = source
-        .replace(
-            "// LeanSonic — Qwen/Qwen4-35B-A3B Native Blackwell (sm_120a / sm_121a) Kernel Suite (#482, #505)\n// Split into logical headers (`include/qwen4/01..05_*.cuh`) with SHA-256 byte-exact preprocessing.\n#ifndef __CUDACC_RTC__\n#include \"include/leansonic_verified.cuh\"\n#endif\n",
-            "",
-        )
-        .replace("#include \"include/qwen4/01_helpers_and_decode.cuh\"\n", Q4_PART_01_SRC)
-        .replace("#include \"include/qwen4/02_prefill_dense_gdn_qsa.cuh\"\n", Q4_PART_02_SRC)
-        .replace("#include \"include/qwen4/03_prefill_moe_and_multiseq.cuh\"\n", Q4_PART_03_SRC)
-        .replace("#include \"include/qwen4/04_mtp_nvfp4_and_qsa_index.cuh\"\n", Q4_PART_04_SRC)
-        .replace("#include \"include/qwen4/05_spec_verify_and_mask.cuh\"\n", Q4_PART_05_SRC)
-        .replace("#include \"include/qwen4/06_dense_hc_quant.cuh\"\n", Q4_PART_06_SRC)
-        .replace("#include \"include/qwen4/06_dense_hc_quant.cuh\"", Q4_PART_06_SRC)
-        .replace("#include \"include/qwen4/07_loop_adapter.cuh\"\n", Q4_PART_07_SRC)
-        .replace("#include \"include/qwen4/07_loop_adapter.cuh\"", Q4_PART_07_SRC)
-        .replace("#include \"include/qwen4/08_prefill_28k_w8a8_w4a4.cuh\"\n", Q4_PART_08_SRC)
-        .replace("#include \"include/qwen4/08_prefill_28k_w8a8_w4a4.cuh\"", Q4_PART_08_SRC)
-        .replace("#include \"include/qwen4/09_bounded_kv_merge.cuh\"\n", Q4_PART_09_SRC)
-        .replace("#include \"include/qwen4/09_bounded_kv_merge.cuh\"", Q4_PART_09_SRC)
-        .replace("#include \"include/leansonic_verified.cuh\"\n", "");
-    crate::certified_head::inline_cuda(&stripped)
+    let verified = include_str!("../../../../kernels/include/leansonic_verified.cuh")
+        .replace("#pragma once\n", "")
+        .replace("#include <stdint.h>\n", "");
+    let mut s = source.replace(
+        "// LeanSonic — Qwen/Qwen4-35B-A3B Native Blackwell (sm_120a / sm_121a) Kernel Suite (#482, #505)\n// Split into logical headers (`include/qwen4/01..05_*.cuh`) with SHA-256 byte-exact preprocessing.\n#ifndef __CUDACC_RTC__\n#include \"include/leansonic_verified.cuh\"\n#endif\n",
+        "",
+    );
+    for (p, body) in [
+        ("01_helpers_and_decode", Q4_PART_01_SRC),
+        ("02_prefill_dense_gdn_qsa", Q4_PART_02_SRC),
+        ("03_prefill_moe_and_multiseq", Q4_PART_03_SRC),
+        ("04_mtp_nvfp4_and_qsa_index", Q4_PART_04_SRC),
+        ("05_spec_verify_and_mask", Q4_PART_05_SRC),
+        ("06_dense_hc_quant", Q4_PART_06_SRC),
+        ("07_loop_adapter", Q4_PART_07_SRC),
+        ("08_prefill_28k_w8a8_w4a4", Q4_PART_08_SRC),
+        ("09_bounded_kv_merge", Q4_PART_09_SRC),
+    ] {
+        let inc = format!("#include \"include/qwen4/{p}.cuh\"");
+        s = s.replace(&format!("{inc}\n"), body).replace(&inc, body);
+    }
+    s = s
+        .replace("#include \"include/leansonic_verified.cuh\"\n", &verified)
+        .replace("#include \"include/leansonic_verified.cuh\"", &verified);
+    crate::certified_head::inline_cuda(&s)
 }
 
 /// Returns `true` when `dir/config.json` describes `Qwen/Qwen4-35B-A3B`

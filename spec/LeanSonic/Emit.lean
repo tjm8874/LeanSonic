@@ -68,6 +68,7 @@ import LeanSonic.Proofs.Dory2LiveKvAndGrammar1453_1454
 import LeanSonic.Proofs.ExpPackKv1425
 import LeanSonic.Proofs.ServingBpeBoundedKvSsot1424
 import LeanSonic.Proofs.HardeningAudit1443_1444
+import LeanSonic.Proofs.SelfSsotAudit20_1442
 import LeanSonic.Proofs.CertHeadAndInk2MtpSsot1274
 import LeanSonic.Proofs.NemoChonkV381Ssot1285
 import LeanSonic.Proofs.MuseGlimmerV381PerfSsot
@@ -1631,6 +1632,32 @@ def emitRustSpec : String :=
       ++ toString (LeanSonic.Proofs.VramAdmission.abiFieldOffsetOrZero899
           LeanSonic.Proofs.VramAdmission.vmmMemAccessDescLayout899 "flags") ++ ";"
     , ""
+    , "// Self-SSOT % Audit #20 (`#1442`): Muse-Glimmer GPU/Serving & Qwen4 Prefill/GDN-QSA constants"
+    , "pub const MG_RECENT_TOKENS_CAP_1442_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit20_1442.mgRecentTokensCap1442 ++ ";"
+    , "pub const MG_RECENT_TOKENS_DRAIN_1442_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit20_1442.mgRecentTokensDrain1442 ++ ";"
+    , "pub const MG_FUSED_SCALE_ARGMAX_MAX_B_1442_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit20_1442.mgFusedScaleArgmaxMaxB1442 ++ ";"
+    , "pub const MG_ATEM_OPEN_TAG_1442_SSOT: &str = \""
+      ++ LeanSonic.Proofs.SelfSsotAudit20_1442.mgAtemOpenTag1442 ++ "\";"
+    , "pub const MG_ATEM_CLOSE_TAG_1442_SSOT: &str = \""
+      ++ LeanSonic.Proofs.SelfSsotAudit20_1442.mgAtemCloseTag1442 ++ "\";"
+    , "pub const Q4_PF_SPILLED_STAGE_MIN_TOKENS_1442_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit20_1442.q4PfSpilledStageMinTokens1442 ++ ";"
+    , "pub const Q4_PF_UNALIGNED_CAP_1442_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit20_1442.q4PfUnalignedCap1442 ++ ";"
+    , "pub const Q4_PF_CHUNK_32G_MAX_B_1442_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit20_1442.q4PfChunk32gMaxB1442 ++ ";"
+    , "pub const Q4_QSA_FP4_TC_KV_MODE_1442_SSOT: i32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit20_1442.q4QsaFp4TcKvMode1442 ++ ";"
+    , "pub const Q4_QSA_FP4_TC_SM_MAJOR_1442_SSOT: i32 = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit20_1442.q4QsaFp4TcSmMajor1442 ++ ";"
+    , "pub const Q4_QSA_O_NV_MIN_B_1442_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit20_1442.q4QsaONvMinB1442 ++ ";"
+    , "pub const Q4_QSA_O_NV_ROW_BYTES_1442_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.SelfSsotAudit20_1442.q4QsaONvRowBytes1442 ++ ";"
+    , ""
     ]
 
 def emitCudaHeader : String :=
@@ -1685,6 +1712,28 @@ def emitCudaHeader : String :=
     , "static constexpr uint32_t kE2M1LutPosHi = 0x0c080604u;"
     , "static constexpr uint32_t kE2M1LutNegLo = 0xfdfeff00u;"
     , "static constexpr uint32_t kE2M1LutNegHi = 0xf4f8fafcu;"
+    , ""
+    , "// Self-SSOT % Audit #20 (`#1442`): Qwen4 `08_prefill_28k_w8a8_w4a4.cuh` tile, stage & radix constants"
+    , "static constexpr uint32_t kQ4PfNcB1442              = " ++ toString LeanSonic.Proofs.SelfSsotAudit20_1442.q4PfNcB1442 ++ "u;"
+    , "static constexpr uint32_t kQ4PfStages32_1442        = " ++ toString LeanSonic.Proofs.SelfSsotAudit20_1442.q4PfStages32_1442 ++ "u;"
+    , "static constexpr uint32_t kQ4PfStages128_1442       = " ++ toString LeanSonic.Proofs.SelfSsotAudit20_1442.q4PfStages128_1442 ++ "u;"
+    , "static constexpr uint32_t kQ4PfStages64_1442        = " ++ toString LeanSonic.Proofs.SelfSsotAudit20_1442.q4PfStages64_1442 ++ "u;"
+    , "static constexpr uint32_t kQ4PfMoeStages64_1442     = " ++ toString LeanSonic.Proofs.SelfSsotAudit20_1442.q4PfMoeStages64_1442 ++ "u;"
+    , "static constexpr uint32_t kQ4PfMoeStages128_1442    = " ++ toString LeanSonic.Proofs.SelfSsotAudit20_1442.q4PfMoeStages128_1442 ++ "u;"
+    , "static constexpr uint32_t kQ4MmaZeroScaleIdx1442    = " ++ toString LeanSonic.Proofs.SelfSsotAudit20_1442.q4MmaZeroScaleIdx1442 ++ "u;"
+    , "static constexpr uint32_t kQ4FastCand2PassCap1442   = " ++ toString LeanSonic.Proofs.SelfSsotAudit20_1442.q4FastCand2PassCap1442 ++ "u;"
+    , "static constexpr uint32_t kQ4FastRadixCandCap1442   = " ++ toString LeanSonic.Proofs.SelfSsotAudit20_1442.q4FastRadixCandCap1442 ++ "u;"
+    , "static constexpr uint32_t kQ4RadixClusterThreads1442 = " ++ toString LeanSonic.Proofs.SelfSsotAudit20_1442.q4RadixClusterThreads1442 ++ "u;"
+    , "static constexpr uint32_t kQ4RadixClusterBinUnit1442 = " ++ toString LeanSonic.Proofs.SelfSsotAudit20_1442.q4RadixClusterBinUnit1442 ++ "u;"
+    , ""
+    , "static_assert(kQ4PfNcB1442 * 128u == 2048u, \"Q4 prefill kNCb tile exactness\");"
+    , "static_assert(kQ4PfStages32_1442 * 32u == 2048u, \"Q4 prefill 32-stage exactness\");"
+    , "static_assert(kQ4PfStages64_1442 * 64u == 2048u, \"Q4 prefill 64-stage exactness\");"
+    , "static_assert(kQ4PfStages128_1442 * 128u == 2048u, \"Q4 prefill 128-stage exactness\");"
+    , "static_assert(kQ4PfMoeStages64_1442 * 64u == 512u, \"Q4 MoE 64-stage exactness\");"
+    , "static_assert(kQ4PfMoeStages128_1442 * 128u == 512u, \"Q4 MoE 128-stage exactness\");"
+    , "static_assert(kQ4FastCand2PassCap1442 * 8u + 4096u + 2048u == 16384u, \"Q4 2-pass top-k 16KiB SMEM union\");"
+    , "static_assert(kQ4FastRadixCandCap1442 * 4u + 4096u == 16384u, \"Q4 radix top-k 16KiB SMEM union\");"
     , ""
     , "static_assert(kSwaRingCapacityTokens % kKvBlockAlignTokens == 0, \"SWA ring must be 64-aligned\");"
     , "static_assert(kSwaRingCapacityTokens >= kSwaWindowTokens + kMaxBatchRows, \"SWA ring no-clobber\");"
@@ -2555,6 +2604,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.ExpPackKv1425.exppackKv1425Fns ++
         LeanSonic.Proofs.ServingBpeBoundedKvSsot1424.servingBpeBoundedKvSsot1424Fns ++
         LeanSonic.Proofs.HardeningAudit1443_1444.hardeningAudit1443_1444Fns ++
+        LeanSonic.Proofs.SelfSsotAudit20_1442.selfSsotAudit20_1442Fns ++
         LeanSonic.Proofs.Qwen4MtpSsot1116.qwen4MtpSsot1116Fns ++
         LeanSonic.Proofs.SpecDecodeClusterSsot1366.specDecodeClusterSsot1366Fns ++
         LeanSonic.Proofs.SpecDecodeClusterTree1366.specDecodeClusterTree1366Fns ++
