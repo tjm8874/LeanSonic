@@ -2961,6 +2961,30 @@ pub const fn nc_sparse_tile_eligible_1422_ir(enabled: bool, base_1406_eligible: 
     (enabled && (base_1406_eligible && (normal_visible_step && ((!(force_all_warps)) && (is_output_nvfp4 && (((vocab_size) == (262144u64)) && (((mask_words) == (8192u64)) && (((empty_ctas) < (16384u64)) && (((1u64) <= (built_tiles)) && (((built_tiles) <= (32u64)) && (((built_tiles) == ((16384u64).saturating_sub(empty_ctas))) && ((((built_tiles).saturating_mul(8u64)) <= (out_buf_bytes)) && ((out_ptr_mod8) == (0u64))))))))))))))
 }
 
+/// SSOT #1433: enable NemoChonk Block-39 tail-subbatch output/Dense pruning iff prefill_early_stop && !mtp_sync && bi + 1 == n_blocks.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_last_block_tail_prune_1433_ir(prefill_early_stop: bool, bi: u64, n_blocks: u64, mtp_sync: bool) -> bool {
+    (prefill_early_stop && ((!(mtp_sync)) && (((0u64) < (n_blocks)) && (((bi).saturating_add(1u64)) == (n_blocks)))))
+}
+
+/// SSOT #1433: keep Block-39 GDP output projection & wide writeback only for the final tail sub-batch of the final macro-chunk when pruning is active.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_last_block_keep_subbatch_1433_ir(prune_active: bool, is_last_macro: bool, s: u64, sb: u64, cur_b: u64) -> bool {
+    ((!(prune_active)) || (is_last_macro && (((s).saturating_add(sb)) == (cur_b))))
+}
+
+/// SSOT #1433: start offset for Block-39 final-macro Dense FFN (`((cur_b - 1) / sub_b) * sub_b` when pruning, preserving exact tail sub-batch shape).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_last_block_dense_start_1433_ir(prune_active: bool, cur_b: u64, sub_b: u64) -> u64 {
+    (if (prune_active && (((0u64) < (cur_b)) && ((0u64) < (sub_b)))) { ((match ((cur_b).saturating_sub(1u64)).checked_div(sub_b) { Some(v) => v, None => 0u64 })).saturating_mul(sub_b) } else { 0u64 })
+}
+
 /// Lean #1426 LowRustIR: true iff RFC 8259 numeric DFA state `st` is an accepting state.
 #[inline]
 #[rustfmt::skip]

@@ -12,14 +12,16 @@ use crate::cuda_ffi::{
     check_cu, CUdeviceptr, CUevent, CUstream, CudaContextHandle, DeviceBuf, PinnedHostBuf,
 };
 use crate::generated_low_ir::{
-    nc_cursor_has_more_1387_ir, nc_dsa_use_topk_1387_ir, nc_macro_cold_prefetch_has_next_1387_ir,
-    nc_macro_cold_wave_exp_fits_1285_ir, nc_macro_grid_y_valid_1387_ir,
-    nc_macro_layer_tiles_overflow_1387_ir, nc_macro_sub_batch_len_1285_ir,
-    nc_macro_tc_bf16_eligible_1387_ir, nc_macro_tc_nvfp4_eligible_1387_ir,
-    nc_macro_tile_fits_1285_ir, nc_macro_wave_nonempty_1387_ir, nc_macro_wave_pair_fits_1285_ir,
-    nc_macro_wy_gdp_eligible_1387_ir, nc_offload_slot_resident_1387_ir,
-    nc_prefill_ctx_valid_1387_ir, nc_prefill_is_last_chunk_1387_ir,
-    nc_prefill_skip_final_dense_1348_ir, nc_tekken_text_nonempty_1387_ir,
+    nc_cursor_has_more_1387_ir, nc_dsa_use_topk_1387_ir, nc_last_block_dense_start_1433_ir,
+    nc_last_block_keep_subbatch_1433_ir, nc_last_block_tail_prune_1433_ir,
+    nc_macro_cold_prefetch_has_next_1387_ir, nc_macro_cold_wave_exp_fits_1285_ir,
+    nc_macro_grid_y_valid_1387_ir, nc_macro_layer_tiles_overflow_1387_ir,
+    nc_macro_sub_batch_len_1285_ir, nc_macro_tc_bf16_eligible_1387_ir,
+    nc_macro_tc_nvfp4_eligible_1387_ir, nc_macro_tile_fits_1285_ir, nc_macro_wave_nonempty_1387_ir,
+    nc_macro_wave_pair_fits_1285_ir, nc_macro_wy_gdp_eligible_1387_ir,
+    nc_offload_slot_resident_1387_ir, nc_prefill_ctx_valid_1387_ir,
+    nc_prefill_is_last_chunk_1387_ir, nc_prefill_skip_final_dense_1348_ir,
+    nc_tekken_text_nonempty_1387_ir,
 };
 use crate::generated_spec::{
     NC_COLD_WAVE_EXPS_SSOT, NC_LAYER_MAX_TILES_SSOT, NC_MACRO_B_LARGE_1387_SSOT,
@@ -2041,10 +2043,27 @@ impl NemoChonkGpuEngine {
                         };
 
                     // 2b. Mixer (GDP r=3 or DSA INT8 Sparse MQA) in `sub_b = 512` chunks
+                    // Issue `#1433`: on Block 39 (final GDP+Dense block) when early-stop is active
+                    // and MTP KV sync is off, update GDP/conv state across ALL rows, but run output
+                    // gate/RMSNorm/Wo/wide_write ONLY on the final tail sub-batch of the final macro!
+                    let prune_last_block_1433 = self.last_block_tail_prune_1433
+                        && nc_last_block_tail_prune_1433_ir(
+                            self.prefill_early_stop,
+                            bi as u64,
+                            self.blocks.len() as u64,
+                            sync_mtp_kv && self.mtp.is_some(),
+                        );
                     let mut s = 0usize;
                     while nc_cursor_has_more_1387_ir(s as u64, cur_b as u64) {
                         let sb = (cur_b - s).min(NC_MACRO_SUB_B);
                         let str_s = sc.streams_macro.ptr + (s * NC_STREAMS * NC_DIM * 4) as u64;
+                        let keep_sub_1433 = nc_last_block_keep_subbatch_1433_ir(
+                            prune_last_block_1433,
+                            is_last_macro,
+                            s as u64,
+                            sb as u64,
+                            cur_b as u64,
+                        );
                         self.launch_wide_read_macro(
                             str_s,
                             attn_conn.read_w,
@@ -2053,6 +2072,7 @@ impl NemoChonkGpuEngine {
                             sb as i32,
                             stream,
                         )?;
+                        let mut skip_wide_write_1433 = false;
                         match &self.blocks[bi].mixer {
                             MixerGpu::Gdp(gdp) => {
                                 self.launch_linear_macro_tc(
@@ -2110,6 +2130,7 @@ impl NemoChonkGpuEngine {
                                         stream,
                                     )?;
                                 }
+                                let o_raw_ptr: CUdeviceptr = sc.dense_mid_bf16_sub.ptr;
                                 let use_wy_gdp = self.use_wy_gdp;
                                 if nc_macro_wy_gdp_eligible_1387_ir(use_wy_gdp, sb as u64) {
                                     // Stage 4C Chunked WY TF32 Tensor Core GDP r=3 (C=16, 32 steps vs 512!)
@@ -2138,7 +2159,7 @@ impl NemoChonkGpuEngine {
                                         let mut p_co = sc.gdp_conv_sub.ptr;
                                         let mut p_ws = sc.wave_mid_bf16.ptr;
                                         let mut p_st = self.gdp_states[gdp.gdp_idx].ptr;
-                                        let mut p_or = sc.dense_mid_bf16_sub.ptr;
+                                        let mut p_or = o_raw_ptr;
                                         let mut pb = sb as i32;
                                         let mut args: [*mut c_void; 5] = [
                                             (&mut p_co as *mut CUdeviceptr).cast(),
@@ -2159,7 +2180,7 @@ impl NemoChonkGpuEngine {
                                     let mut p_co = sc.gdp_conv_sub.ptr;
                                     let mut p_ri = sc.gdp_in_sub.ptr;
                                     let mut p_st = self.gdp_states[gdp.gdp_idx].ptr;
-                                    let mut p_or = sc.dense_mid_bf16_sub.ptr;
+                                    let mut p_or = o_raw_ptr;
                                     let mut pb = sb as i32;
                                     let mut args: [*mut c_void; 5] = [
                                         (&mut p_co as *mut CUdeviceptr).cast(),
@@ -2176,52 +2197,58 @@ impl NemoChonkGpuEngine {
                                         stream,
                                     )?;
                                 }
-                                {
-                                    let mut p_or = sc.dense_mid_bf16_sub.ptr;
-                                    let mut p_ri = sc.gdp_in_sub.ptr;
-                                    let mut p_onw = gdp.o_norm_w.ptr;
-                                    let mut p_out = sc.gdp_out_sub.ptr;
-                                    let mut eps = NC_EPS_RMS;
-                                    let mut pb = sb as i32;
-                                    let mut args: [*mut c_void; 6] = [
-                                        (&mut p_or as *mut CUdeviceptr).cast(),
-                                        (&mut p_ri as *mut CUdeviceptr).cast(),
-                                        (&mut p_onw as *mut CUdeviceptr).cast(),
-                                        (&mut p_out as *mut CUdeviceptr).cast(),
-                                        (&mut eps as *mut f32).cast(),
-                                        (&mut pb as *mut i32).cast(),
-                                    ];
-                                    self.launch_raw(
-                                        self.fns.gdp_out_gate_rmsnorm_chunk,
-                                        (NC_GDP_HEADS as u32, sb as u32, 1),
-                                        (64, 1, 1),
-                                        &mut args,
+                                if keep_sub_1433 {
+                                    {
+                                        let mut p_or = sc.dense_mid_bf16_sub.ptr;
+                                        let mut p_ri = sc.gdp_in_sub.ptr;
+                                        let mut p_onw = gdp.o_norm_w.ptr;
+                                        let mut p_out = sc.gdp_out_sub.ptr;
+                                        let mut eps = NC_EPS_RMS;
+                                        let mut pb = sb as i32;
+                                        let mut args: [*mut c_void; 6] = [
+                                            (&mut p_or as *mut CUdeviceptr).cast(),
+                                            (&mut p_ri as *mut CUdeviceptr).cast(),
+                                            (&mut p_onw as *mut CUdeviceptr).cast(),
+                                            (&mut p_out as *mut CUdeviceptr).cast(),
+                                            (&mut eps as *mut f32).cast(),
+                                            (&mut pb as *mut i32).cast(),
+                                        ];
+                                        self.launch_raw(
+                                            self.fns.gdp_out_gate_rmsnorm_chunk,
+                                            (NC_GDP_HEADS as u32, sb as u32, 1),
+                                            (64, 1, 1),
+                                            &mut args,
+                                            stream,
+                                        )?;
+                                    }
+                                    self.launch_linear_macro_tc(
+                                        sc,
+                                        gdp.wo.as_ptr(),
+                                        sc.gdp_out_sub.ptr,
+                                        sc.upd_sub.ptr,
+                                        NC_DIM as i32,
+                                        NC_GDP_V_TOTAL as i32,
+                                        sb as i32,
+                                        0,
                                         stream,
                                     )?;
+                                } else {
+                                    skip_wide_write_1433 = true;
                                 }
-                                self.launch_linear_macro_tc(
-                                    sc,
-                                    gdp.wo.as_ptr(),
-                                    sc.gdp_out_sub.ptr,
-                                    sc.upd_sub.ptr,
-                                    NC_DIM as i32,
-                                    NC_GDP_V_TOTAL as i32,
-                                    sb as i32,
-                                    0,
-                                    stream,
-                                )?;
                             }
                             MixerGpu::Dsa(dsa) => {
                                 self.run_dsa_sub_macro(sc, dsa, pos0 + s, sb, stream)?;
                             }
                         }
-                        self.launch_wide_write_macro(
-                            str_s,
-                            sc.upd_sub.ptr,
-                            attn_conn,
-                            sb as i32,
-                            stream,
-                        )?;
+                        if !skip_wide_write_1433 {
+                            self.launch_wide_write_macro(
+                                str_s,
+                                sc.upd_sub.ptr,
+                                attn_conn,
+                                sb as i32,
+                                stream,
+                            )?;
+                        }
                         s += sb;
                     }
 
@@ -2242,7 +2269,11 @@ impl NemoChonkGpuEngine {
                     match &self.blocks[bi].ffn {
                         FfnGpu::None => {}
                         FfnGpu::Dense(dense) => {
-                            let mut s = 0usize;
+                            let mut s = nc_last_block_dense_start_1433_ir(
+                                prune_last_block_1433,
+                                cur_b as u64,
+                                NC_MACRO_SUB_B as u64,
+                            ) as usize;
                             while nc_cursor_has_more_1387_ir(s as u64, cur_b as u64) {
                                 let sb = (cur_b - s).min(NC_MACRO_SUB_B);
                                 let str_s =
