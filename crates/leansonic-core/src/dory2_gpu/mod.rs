@@ -42,6 +42,7 @@ use crate::generated_spec::{
 pub mod gguf;
 pub mod prefix_cache;
 pub mod sol_bench;
+pub mod suffix_spec;
 pub mod tokenizer;
 
 pub use gguf::is_dory2_gguf;
@@ -49,7 +50,8 @@ use gguf::{
     dequant_tensor_to_f32, read_dory2_gguf_header, read_tensor_bytes, repack_q8_0_to_soa,
     Dory2GgufHeader, GGML_TYPE_BF16, GGML_TYPE_Q8_0,
 };
-pub use prefix_cache::{Dory2PrefixCache, Dory2PrefixSnapshot};
+pub use prefix_cache::{Dory2Input14Checkpoint, Dory2PrefixCache, Dory2PrefixSnapshot};
+use suffix_spec::{Dory2DynamicGamma, Dory2SuffixDrafter};
 pub use tokenizer::{
     parse_dory2_xml_tool_calls, Dory2Tokenizer, DORY2_STOP_TOKENS, DORY2_TOK_BOS, DORY2_TOK_IM_END,
     DORY2_TOK_IM_START, DORY2_TOK_THINK, DORY2_TOK_THINK_END, DORY2_TOK_TOOL_CALL,
@@ -85,6 +87,11 @@ pub struct Dory2SpecStats {
     pub draft_ms: f64,
     pub verify_ms: f64,
     pub rollback_ms: f64,
+    pub save_hist_ms: f64,
+    pub suffix_rounds: usize,
+    pub suffix_accepted: usize,
+    pub gamma_sum: usize,
+    pub accept_hist: [usize; 8],
 }
 
 struct Dory2KernelFns {
@@ -93,6 +100,8 @@ struct Dory2KernelFns {
     embed_bf16_f32: CUfunction,
     quant_x_q8_32: CUfunction,
     q8_dp4a_gemv_f32: CUfunction,
+    q8_dp4a_gemv_evict_f32: CUfunction,
+    ad_up_res_q8_f32: CUfunction,
     q8_dp4a_gemm_b8_f32: CUfunction,
     q8_dp4a_gdp6_b1_f32: CUfunction,
     q8_dp4a_gdp6_b8_f32: CUfunction,
@@ -101,6 +110,7 @@ struct Dory2KernelFns {
     w8a8_tc_gemm_bm64_bn128_bk64_f32: CUfunction,
     w8a8_tc_gemm_f32: CUfunction,
     bf16_linear_f32: CUfunction,
+    bf16_state_update_exit_f32: CUfunction,
     bf16_tc_gemm_f32: CUfunction,
     rmsnorm_adaln_q8_f32: CUfunction,
     relu2_f32: CUfunction,
@@ -114,6 +124,7 @@ struct Dory2KernelFns {
     kv_write_bf16: CUfunction,
     nope_gqa_attn_4w_f32: CUfunction,
     nope_gqa_splitkv_4w_f32: CUfunction,
+    nope_gqa_splitkv_4w_evict_f32: CUfunction,
     nope_gqa_splitkv_merge_f32: CUfunction,
     nope_gqa_prefill_tc_f32: CUfunction,
     argmax_stage1_f32: CUfunction,
@@ -147,6 +158,8 @@ impl Dory2KernelFns {
             embed_bf16_f32: get("dory2_embed_bf16_f32")?,
             quant_x_q8_32: get("dory2_quant_x_q8_32")?,
             q8_dp4a_gemv_f32: get("dory2_q8_dp4a_gemv_f32")?,
+            q8_dp4a_gemv_evict_f32: get("dory2_q8_dp4a_gemv_evict_f32")?,
+            ad_up_res_q8_f32: get("dory2_ad_up_res_q8_f32")?,
             q8_dp4a_gemm_b8_f32: get("dory2_q8_dp4a_gemm_b8_f32")?,
             q8_dp4a_gdp6_b1_f32: get("dory2_q8_dp4a_gdp6_b1_f32")?,
             q8_dp4a_gdp6_b8_f32: get("dory2_q8_dp4a_gdp6_b8_f32")?,
@@ -155,6 +168,7 @@ impl Dory2KernelFns {
             w8a8_tc_gemm_bm64_bn128_bk64_f32: get("dory2_w8a8_tc_gemm_bm64_bn128_bk64_f32")?,
             w8a8_tc_gemm_f32: get("dory2_w8a8_tc_gemm_f32")?,
             bf16_linear_f32: get("dory2_bf16_linear_f32")?,
+            bf16_state_update_exit_f32: get("dory2_bf16_state_update_exit_f32")?,
             bf16_tc_gemm_f32: get("dory2_bf16_tc_gemm_f32")?,
             rmsnorm_adaln_q8_f32: get("dory2_rmsnorm_adaln_q8_f32")?,
             relu2_f32: get("dory2_relu2_f32")?,
@@ -168,6 +182,7 @@ impl Dory2KernelFns {
             kv_write_bf16: get("dory2_kv_write_bf16")?,
             nope_gqa_attn_4w_f32: get("dory2_nope_gqa_attn_4w_f32")?,
             nope_gqa_splitkv_4w_f32: get("dory2_nope_gqa_splitkv_4w_f32")?,
+            nope_gqa_splitkv_4w_evict_f32: get("dory2_nope_gqa_splitkv_4w_evict_f32")?,
             nope_gqa_splitkv_merge_f32: get("dory2_nope_gqa_splitkv_merge_f32")?,
             nope_gqa_prefill_tc_f32: get("dory2_nope_gqa_prefill_tc_f32")?,
             argmax_stage1_f32: get("dory2_argmax_stage1_f32")?,
@@ -317,8 +332,14 @@ pub struct Dory2GpuEngine {
     gqa_part_o: DeviceBuf,      // [DORY2_MAX_VERIFY_B, 24, 16, 128] f32
     gqa_part_ml: DeviceBuf,     // [DORY2_MAX_VERIFY_B, 24, 16, 2] f32
     use_cuda_graphs: bool,
+    evict_first_1pass: bool,
+    evict_first_kv: bool,
+    hybrid_suffix_spec: bool,
+    dynamic_gamma: bool,
+    last_prompt_tokens: Vec<u32>,
     solo_graphs: HashMap<(usize, Dory2KvMode, u8), CapturedGraphExec>,
     spec_round_graphs: HashMap<(usize, usize, Dory2KvMode, usize, u8), CapturedGraphExec>,
+    suffix_verify_graphs: HashMap<(usize, usize, Dory2KvMode, usize, u8), CapturedGraphExec>,
     catchup_graphs: HashMap<(usize, Dory2KvMode, usize, u8), CapturedGraphExec>,
     rollback_graphs: HashMap<(usize, usize), CapturedGraphExec>,
 }
@@ -1006,8 +1027,14 @@ impl Dory2GpuEngine {
             use_cuda_graphs: std::env::var("LEANSONIC_DORY2_NO_GRAPH")
                 .map(|v| v != "1")
                 .unwrap_or(true),
+            evict_first_1pass: false,
+            evict_first_kv: false,
+            hybrid_suffix_spec: true,
+            dynamic_gamma: false,
+            last_prompt_tokens: Vec::new(),
             solo_graphs: HashMap::new(),
             spec_round_graphs: HashMap::new(),
+            suffix_verify_graphs: HashMap::new(),
             catchup_graphs: HashMap::new(),
             rollback_graphs: HashMap::new(),
             ctx,
@@ -1117,6 +1144,22 @@ impl Dory2GpuEngine {
 
     pub fn set_use_cuda_graphs(&mut self, enable: bool) {
         self.use_cuda_graphs = enable;
+    }
+
+    pub fn set_evict_first_mode(&mut self, one_pass_weights: bool, streaming_kv: bool) {
+        if self.evict_first_1pass != one_pass_weights || self.evict_first_kv != streaming_kv {
+            self.evict_first_1pass = one_pass_weights;
+            self.evict_first_kv = streaming_kv;
+            self.solo_graphs.clear();
+            self.spec_round_graphs.clear();
+            self.suffix_verify_graphs.clear();
+            self.catchup_graphs.clear();
+        }
+    }
+
+    pub fn set_hybrid_spec_mode(&mut self, suffix_drafter: bool, dynamic_gamma: bool) {
+        self.hybrid_suffix_spec = suffix_drafter;
+        self.dynamic_gamma = dynamic_gamma;
     }
 
     #[inline]
@@ -1248,7 +1291,11 @@ impl Dory2GpuEngine {
                     ];
                     unsafe {
                         self.launch(
-                            self.fns.q8_dp4a_gemv_f32,
+                            if self.evict_first_1pass && *n_out <= 12_288 && *k_in == DORY2_D {
+                                self.fns.q8_dp4a_gemv_evict_f32
+                            } else {
+                                self.fns.q8_dp4a_gemv_f32
+                            },
                             (gx, 1, 1),
                             (256, 1, 1),
                             &mut args,
@@ -1446,7 +1493,8 @@ impl Dory2GpuEngine {
             }
         }
 
-        // 2. Gated Rank-256 Adapter: `ad_down` fuses `ad_gate` (`accum_mode = 3`, 0 `mul_vec`!)
+        // 2. Gated Rank-256 Adapter: `ad_down` fuses `ad_gate` (`accum_mode = 3`), and for Q8
+        // `b <= 8`, `ad_up_res_q8_f32` fuses `quant(ad_mid) + ad_up + u_buf residual + quant(u_buf)`!
         let mixer_u_prequantized = if let Some(ref c) = layer.cond {
             let ag_ptr = c.ad_gate.ptr + (cond_slot * DORY2_RANK * 4) as u64;
             self.run_linear(
@@ -1458,16 +1506,68 @@ impl Dory2GpuEngine {
                 3,
                 fuse_norm_q8,
             )?;
-            self.run_linear(
-                &c.ad_up,
-                self.ad_mid_buf.ptr,
-                self.u_buf.ptr,
-                0,
-                b,
-                1,
-                false,
-            )?;
-            false
+            if let Dory2Linear::Q8Split {
+                w_i8,
+                w_scale_f16,
+                n_out: DORY2_D,
+                k_in: DORY2_RANK,
+            } = &c.ad_up
+            {
+                if b <= DORY2_MAX_VERIFY_B {
+                    let mut pw = w_i8.ptr;
+                    let mut pws = w_scale_f16.ptr;
+                    let mut pam = self.ad_mid_buf.ptr;
+                    let mut pu = self.u_buf.ptr;
+                    let mut pqi = self.q8_x_i8.ptr;
+                    let mut pqs = self.q8_x_scale.ptr;
+                    let mut pb = b as i32;
+                    let mut args: [*mut c_void; 7] = [
+                        (&mut pw as *mut CUdeviceptr).cast(),
+                        (&mut pws as *mut CUdeviceptr).cast(),
+                        (&mut pam as *mut CUdeviceptr).cast(),
+                        (&mut pu as *mut CUdeviceptr).cast(),
+                        (&mut pqi as *mut CUdeviceptr).cast(),
+                        (&mut pqs as *mut CUdeviceptr).cast(),
+                        (&mut pb as *mut i32).cast(),
+                    ];
+                    unsafe {
+                        self.launch(
+                            self.fns.ad_up_res_q8_f32,
+                            (
+                                crate::generated_spec::DORY2_AD_UP_Q8_OUT_BLOCKS_1447V2_SSOT as u32,
+                                b as u32,
+                                1,
+                            ),
+                            (256, 1, 1),
+                            &mut args,
+                            stream,
+                        )?;
+                    }
+                    true
+                } else {
+                    self.run_linear(
+                        &c.ad_up,
+                        self.ad_mid_buf.ptr,
+                        self.u_buf.ptr,
+                        0,
+                        b,
+                        1,
+                        false,
+                    )?;
+                    false
+                }
+            } else {
+                self.run_linear(
+                    &c.ad_up,
+                    self.ad_mid_buf.ptr,
+                    self.u_buf.ptr,
+                    0,
+                    b,
+                    1,
+                    false,
+                )?;
+                false
+            }
         } else {
             fuse_norm_q8
         };
@@ -1962,7 +2062,11 @@ impl Dory2GpuEngine {
                         ];
                         unsafe {
                             self.launch(
-                                self.fns.nope_gqa_splitkv_4w_f32,
+                                if self.evict_first_kv {
+                                    self.fns.nope_gqa_splitkv_4w_evict_f32
+                                } else {
+                                    self.fns.nope_gqa_splitkv_4w_f32
+                                },
                                 (DORY2_ATTN_HEADS_1423_SSOT as u32, splits as u32, b as u32),
                                 (128, 1, 1),
                                 &mut args,
@@ -2278,7 +2382,7 @@ impl Dory2GpuEngine {
                     self.launch(
                         self.fns.seam_entry_f32,
                         (b as u32, 1, 1),
-                        (256, 1, 1),
+                        (512, 1, 1),
                         &mut args,
                         stream,
                     )?;
@@ -2302,8 +2406,8 @@ impl Dory2GpuEngine {
                 )?;
             }
 
-            // State update logits: `W_upd * x_in + b_upd` -> `self.y_buf`
-            {
+            // State update logits + Seam Exit into `self.state_s_buf`
+            if b >= 16 {
                 let mut pw = self.seams.state_update_w.ptr;
                 let mut pbias = self.seams.state_update_b.ptr;
                 let mut px = self.x_in_buf.ptr;
@@ -2324,41 +2428,57 @@ impl Dory2GpuEngine {
                     (&mut pk as *mut i32).cast(),
                     (&mut pam as *mut i32).cast(),
                 ];
-                if b >= 16 {
-                    unsafe {
-                        self.launch(
-                            self.fns.bf16_tc_gemm_f32,
-                            ((DORY2_D as u32).div_ceil(64), (b as u32).div_ceil(64), 1),
-                            (256, 1, 1),
-                            &mut args,
-                            stream,
-                        )?;
-                    }
-                } else {
-                    unsafe {
-                        self.launch(
-                            self.fns.bf16_linear_f32,
-                            ((DORY2_D as u32).div_ceil(8), b as u32, 1),
-                            (256, 1, 1),
-                            &mut args,
-                            stream,
-                        )?;
-                    }
+                unsafe {
+                    self.launch(
+                        self.fns.bf16_tc_gemm_f32,
+                        ((DORY2_D as u32).div_ceil(64), (b as u32).div_ceil(64), 1),
+                        (256, 1, 1),
+                        &mut args,
+                        stream,
+                    )?;
                 }
-            }
-            // State update + Seam Exit into `self.state_s_buf`
-            {
                 let mut ps = self.state_s_buf.ptr;
                 let mut pr = self.x_buf.ptr;
                 let mut pu = self.y_buf.ptr;
                 let mut pa = self.seams.state_alpha_sp.ptr;
                 let mut pex = self.seams.exit_gate.ptr + off_d;
-                let mut pb = b as i32;
+                let mut pb2 = b as i32;
                 let mut pd = DORY2_D as i32;
-                let mut args: [*mut c_void; 7] = [
+                let mut args2: [*mut c_void; 7] = [
                     (&mut ps as *mut CUdeviceptr).cast(),
                     (&mut pr as *mut CUdeviceptr).cast(),
                     (&mut pu as *mut CUdeviceptr).cast(),
+                    (&mut pa as *mut CUdeviceptr).cast(),
+                    (&mut pex as *mut CUdeviceptr).cast(),
+                    (&mut pb2 as *mut i32).cast(),
+                    (&mut pd as *mut i32).cast(),
+                ];
+                unsafe {
+                    self.launch(
+                        self.fns.state_update_exit_f32,
+                        ((DORY2_D as u32).div_ceil(256), b as u32, 1),
+                        (256, 1, 1),
+                        &mut args2,
+                        stream,
+                    )?;
+                }
+            } else {
+                // Fused `W_upd * x_in + b_upd` + `state_update_exit` (`0` `y_buf` roundtrip, `0-ULP`!)
+                let mut pw = self.seams.state_update_w.ptr;
+                let mut pbias = self.seams.state_update_b.ptr;
+                let mut px = self.x_in_buf.ptr;
+                let mut ps = self.state_s_buf.ptr;
+                let mut pr = self.x_buf.ptr;
+                let mut pa = self.seams.state_alpha_sp.ptr;
+                let mut pex = self.seams.exit_gate.ptr + off_d;
+                let mut pb = b as i32;
+                let mut pd = DORY2_D as i32;
+                let mut args: [*mut c_void; 9] = [
+                    (&mut pw as *mut CUdeviceptr).cast(),
+                    (&mut pbias as *mut CUdeviceptr).cast(),
+                    (&mut px as *mut CUdeviceptr).cast(),
+                    (&mut ps as *mut CUdeviceptr).cast(),
+                    (&mut pr as *mut CUdeviceptr).cast(),
                     (&mut pa as *mut CUdeviceptr).cast(),
                     (&mut pex as *mut CUdeviceptr).cast(),
                     (&mut pb as *mut i32).cast(),
@@ -2366,8 +2486,8 @@ impl Dory2GpuEngine {
                 ];
                 unsafe {
                     self.launch(
-                        self.fns.state_update_exit_f32,
-                        ((DORY2_D as u32).div_ceil(256), b as u32, 1),
+                        self.fns.bf16_state_update_exit_f32,
+                        ((DORY2_D as u32).div_ceil(8), b as u32, 1),
                         (256, 1, 1),
                         &mut args,
                         stream,
@@ -2600,6 +2720,7 @@ impl Dory2GpuEngine {
             ));
         }
         self.reset()?;
+        self.last_prompt_tokens = tokens.to_vec();
         self.prefill_tail_tokens(tokens, 0, sync_draft_bank)
     }
 
@@ -2802,15 +2923,34 @@ impl Dory2GpuEngine {
         let num_loops = self.num_loops;
         let draft_loops = self.draft_loops;
         let direct_hist = dory2_draft_direct_hist_enabled_1440_ir(draft_loops as u64);
+        let mut suffix_drafter = if self.hybrid_suffix_spec {
+            let mut sd = Dory2SuffixDrafter::new(&self.last_prompt_tokens);
+            sd.push(cur);
+            Some(sd)
+        } else {
+            None
+        };
+        let mut dyn_gamma = Dory2DynamicGamma::new(gamma, self.dynamic_gamma);
 
         while out.len() < max_new && !cancel.load(Ordering::Relaxed) {
             let rem = max_new - out.len();
-            let g_this = gamma
-                .min(rem)
-                .min(self.max_ctx.saturating_sub(self.pos + 2));
-            if g_this == 0 {
+            let ctx_rem = self.max_ctx.saturating_sub(self.pos + 2);
+            let max_g_avail = rem.min(ctx_rem).min(DORY2_MAX_VERIFY_B - 1);
+            if max_g_avail == 0 {
                 break;
             }
+
+            // `#1447` Comment B.3: Zero-weight `SuffixDrafter` proposal (`0.00 ms` draft!)
+            let suffix_cands = suffix_drafter
+                .as_ref()
+                .map(|sd| sd.propose(DORY2_MAX_VERIFY_B - 1, max_g_avail))
+                .unwrap_or_default();
+            let used_suffix = suffix_cands.len() >= 2;
+            let g_this = if used_suffix {
+                suffix_cands.len()
+            } else {
+                dyn_gamma.current().min(max_g_avail)
+            };
             let pos0 = self.pos;
             let b_ver = g_this + 1;
             let tier0 = Self::gqa_tier_for_pos(pos0);
@@ -2819,7 +2959,6 @@ impl Dory2GpuEngine {
             // If this round crosses a Split-KV tier boundary (`pos = 512` or `8192`),
             // step once with Solo so every token matches Solo's exact GQA tier (`0-ULP`!).
             if tier0 != tier_end {
-                // Keep draft bank synced by advancing 1 token through both Input-14 + Target + Draft
                 let t_step = Instant::now();
                 let next_tok = self.forward_token(cur)?;
                 self.run_recurrent_and_output_dev(
@@ -2841,6 +2980,9 @@ impl Dory2GpuEngine {
                 out.push(next_tok);
                 on_token(next_tok);
                 stats.total_emitted += 1;
+                if let Some(sd) = suffix_drafter.as_mut() {
+                    sd.push(next_tok);
+                }
                 cur = next_tok;
                 continue;
             }
@@ -2848,7 +2990,120 @@ impl Dory2GpuEngine {
             let mut draft_toks = [0u32; DORY2_MAX_VERIFY_B];
             let target_toks: Vec<u32>;
 
-            if self.use_cuda_graphs && direct_hist {
+            if used_suffix {
+                // Zero-weight batched Suffix Verify: 1x Input-14(B) + 1x Target(B, K) + 1x DraftSync(B, d=1)
+                draft_toks[0] = cur;
+                for (i, &t) in suffix_cands.iter().enumerate() {
+                    draft_toks[i + 1] = t;
+                }
+                let mut d_i32 = [0i32; DORY2_MAX_VERIFY_B];
+                for i in 0..b_ver {
+                    d_i32[i] = draft_toks[i] as i32;
+                }
+                let d_bytes =
+                    unsafe { core::slice::from_raw_parts(d_i32.as_ptr().cast::<u8>(), b_ver * 4) };
+                if self.use_cuda_graphs && direct_hist {
+                    let skey = (num_loops, draft_loops, self.kv_mode, g_this, tier0);
+                    if !self.suffix_verify_graphs.contains_key(&skey) {
+                        self.ctx.sync_compute()?;
+                        let graph = CapturedGraphExec::capture(&self.ctx, |_stream| {
+                            self.run_input_block_dev(
+                                self.draft_toks_dev.ptr,
+                                self.draft_h_in_buf.ptr,
+                                b_ver,
+                                self.d_pos_dev.ptr,
+                                0,
+                                tier0,
+                                Some((0, g_this)),
+                            )?;
+                            self.run_recurrent_and_output_dev(
+                                self.draft_h_in_buf.ptr,
+                                b_ver,
+                                self.d_pos_dev.ptr,
+                                0,
+                                tier0,
+                                false,
+                                num_loops,
+                                Some((0, g_this)),
+                                true,
+                                false,
+                            )?;
+                            self.launch_argmax_2stage(b_ver, self.target_toks_dev.ptr)?;
+                            self.run_recurrent_and_output_dev(
+                                self.draft_h_in_buf.ptr,
+                                b_ver,
+                                self.d_pos_dev.ptr,
+                                0,
+                                tier0,
+                                true,
+                                draft_loops,
+                                Some((0, g_this)),
+                                false,
+                                false,
+                            )
+                        })?;
+                        self.suffix_verify_graphs.insert(skey, graph);
+                    }
+                    let t_rnd = Instant::now();
+                    unsafe {
+                        check_cu(
+                            (self.ctx.api.cuMemcpyHtoDAsync_v2)(
+                                self.draft_toks_dev.ptr,
+                                d_bytes.as_ptr().cast(),
+                                d_bytes.len(),
+                                self.ctx.compute_stream,
+                            ),
+                            "h2d suffix draft_toks",
+                        )?;
+                    }
+                    self.h2d_i32_async(self.d_pos_dev.ptr, pos0 as i32)?;
+                    self.suffix_verify_graphs.get(&skey).unwrap().replay()?;
+                    self.ctx.sync_compute()?;
+                    stats.verify_ms += t_rnd.elapsed().as_secs_f64() * 1000.0;
+
+                    let mut t_i32 = [0i32; DORY2_MAX_VERIFY_B];
+                    let t_bytes = unsafe {
+                        core::slice::from_raw_parts_mut(t_i32.as_mut_ptr().cast::<u8>(), b_ver * 4)
+                    };
+                    self.target_toks_dev.copy_to_host_bytes(t_bytes)?;
+                    target_toks = t_i32[..b_ver].iter().map(|&x| x as u32).collect();
+                } else {
+                    let t_rnd = Instant::now();
+                    self.run_input_block(
+                        &draft_toks[..b_ver],
+                        self.draft_h_in_buf.ptr,
+                        pos0,
+                        tier0,
+                        Some((0, g_this)),
+                    )?;
+                    self.run_recurrent_and_output_dev(
+                        self.draft_h_in_buf.ptr,
+                        b_ver,
+                        0,
+                        pos0 as i32,
+                        tier0,
+                        false,
+                        num_loops,
+                        Some((0, g_this)),
+                        true,
+                        false,
+                    )?;
+                    target_toks = self.argmax_logits_rows(b_ver)?;
+                    self.run_recurrent_and_output_dev(
+                        self.draft_h_in_buf.ptr,
+                        b_ver,
+                        0,
+                        pos0 as i32,
+                        tier0,
+                        true,
+                        draft_loops,
+                        Some((0, g_this)),
+                        false,
+                        false,
+                    )?;
+                    stats.verify_ms += t_rnd.elapsed().as_secs_f64() * 1000.0;
+                }
+            } else if self.use_cuda_graphs && direct_hist {
                 // Full-round single CUDA Graph: Draft(0..g) + Input14(g) + TargetVerify(g+1) + Argmax!
                 let key = (num_loops, draft_loops, self.kv_mode, g_this, tier0);
                 if !self.spec_round_graphs.contains_key(&key) {
@@ -2917,7 +3172,6 @@ impl Dory2GpuEngine {
                 self.spec_round_graphs.get(&key).unwrap().replay()?;
                 self.ctx.sync_compute()?;
                 let rnd_ms = t_rnd.elapsed().as_secs_f64() * 1000.0;
-                // Attribute fused single-graph round time cleanly across draft/verify budget
                 stats.verify_ms += rnd_ms;
 
                 let mut d_i32 = [0i32; DORY2_MAX_VERIFY_B];
@@ -2935,7 +3189,7 @@ impl Dory2GpuEngine {
                 }
                 target_toks = t_i32[..b_ver].iter().map(|&x| x as u32).collect();
             } else {
-                // Eager path with `#1440` zero-copy direct history writes (used under compute-sanitizer / --no-graph)
+                // Eager path with `#1440` zero-copy direct history writes
                 let t_d0 = Instant::now();
                 draft_toks[0] = cur;
                 for step in 0..g_this {
@@ -2948,9 +3202,11 @@ impl Dory2GpuEngine {
                         if direct_hist { Some((step, 1)) } else { None },
                     )?;
                     if !direct_hist {
+                        let ts = Instant::now();
                         for s in 0..6 {
                             self.save_slot_step(s, step)?;
                         }
+                        stats.save_hist_ms += ts.elapsed().as_secs_f64() * 1000.0;
                     }
                     self.run_recurrent_and_output_dev(
                         h_dst,
@@ -2965,9 +3221,11 @@ impl Dory2GpuEngine {
                         true,
                     )?;
                     if !direct_hist {
+                        let ts = Instant::now();
                         for s in 56..DORY2_TOTAL_GDP_SLOTS_1423_SSOT {
                             self.save_slot_step(s, step)?;
                         }
+                        stats.save_hist_ms += ts.elapsed().as_secs_f64() * 1000.0;
                     }
                     draft_toks[step + 1] = self.argmax_logits_rows(1)?[0];
                 }
@@ -3002,8 +3260,16 @@ impl Dory2GpuEngine {
             stats.verify_rounds += 1;
             stats.total_drafted += g_this;
             stats.total_accepted += accepted_drafts;
+            stats.gamma_sum += g_this;
+            stats.accept_hist[accepted_drafts.min(7)] += 1;
+            if used_suffix {
+                stats.suffix_rounds += 1;
+                stats.suffix_accepted += accepted_drafts;
+            } else {
+                dyn_gamma.observe(accepted_drafts);
+            }
 
-            // Phase 3: O(1) State Rollback or 1-Token Draft Catchup (CUDA Graph accelerated!)
+            // Phase 3: O(1) State Rollback or 1-Token Draft Catchup (Suffix full-accept needs NEITHER!)
             let t_r0 = Instant::now();
             let last_step = emit_count - 1;
             if emit_count < b_ver {
@@ -3020,40 +3286,42 @@ impl Dory2GpuEngine {
                 } else {
                     self.restore_all_active_slots(num_loops, last_step)?;
                 }
-            } else if self.use_cuda_graphs && direct_hist {
-                let ckey = (draft_loops, self.kv_mode, g_this, tier0);
-                if !self.catchup_graphs.contains_key(&ckey) {
-                    self.ctx.sync_compute()?;
-                    let g = CapturedGraphExec::capture(&self.ctx, |_stream| {
-                        self.run_recurrent_and_output_dev(
-                            self.draft_h_in_buf.ptr + (g_this * row_bytes) as u64,
-                            1,
-                            self.d_pos_dev.ptr,
-                            g_this as i32,
-                            tier0,
-                            true,
-                            draft_loops,
-                            None,
-                            false,
-                            false,
-                        )
-                    })?;
-                    self.catchup_graphs.insert(ckey, g);
+            } else if !used_suffix {
+                if self.use_cuda_graphs && direct_hist {
+                    let ckey = (draft_loops, self.kv_mode, g_this, tier0);
+                    if !self.catchup_graphs.contains_key(&ckey) {
+                        self.ctx.sync_compute()?;
+                        let g = CapturedGraphExec::capture(&self.ctx, |_stream| {
+                            self.run_recurrent_and_output_dev(
+                                self.draft_h_in_buf.ptr + (g_this * row_bytes) as u64,
+                                1,
+                                self.d_pos_dev.ptr,
+                                g_this as i32,
+                                tier0,
+                                true,
+                                draft_loops,
+                                None,
+                                false,
+                                false,
+                            )
+                        })?;
+                        self.catchup_graphs.insert(ckey, g);
+                    }
+                    self.catchup_graphs.get(&ckey).unwrap().replay()?;
+                } else {
+                    self.run_recurrent_and_output_dev(
+                        self.draft_h_in_buf.ptr + (g_this * row_bytes) as u64,
+                        1,
+                        0,
+                        (pos0 + g_this) as i32,
+                        tier0,
+                        true,
+                        draft_loops,
+                        None,
+                        false,
+                        false,
+                    )?;
                 }
-                self.catchup_graphs.get(&ckey).unwrap().replay()?;
-            } else {
-                self.run_recurrent_and_output_dev(
-                    self.draft_h_in_buf.ptr + (g_this * row_bytes) as u64,
-                    1,
-                    0,
-                    (pos0 + g_this) as i32,
-                    tier0,
-                    true,
-                    draft_loops,
-                    None,
-                    false,
-                    false,
-                )?;
             }
             self.pos = dory2_rollback_pos_1423_ir(pos0 as u64, emit_count as u64) as usize;
             stats.rollback_ms += t_r0.elapsed().as_secs_f64() * 1000.0;
@@ -3065,6 +3333,9 @@ impl Dory2GpuEngine {
                 out.push(tok);
                 on_token(tok);
                 stats.total_emitted += 1;
+                if let Some(sd) = suffix_drafter.as_mut() {
+                    sd.push(tok);
+                }
                 cur = tok;
                 if out.len() >= max_new {
                     return Ok((out, false, stats));

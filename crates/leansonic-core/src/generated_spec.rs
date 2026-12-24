@@ -901,6 +901,14 @@ pub const DORY2_PREFILL_CHUNK_1447_SSOT: usize = 512;
 pub const DORY2_TC_BM_1447_SSOT: usize = 64;
 pub const DORY2_TC_BN_1447_SSOT: usize = 128;
 pub const DORY2_TC_BK_1447_SSOT: usize = 64;
+pub const DORY2_MAX_GAMMA_1447V2_SSOT: usize = 7;
+pub const DORY2_SUFFIX_MIN_MATCH_1447V2_SSOT: usize = 6;
+pub const DORY2_AD_UP_Q8_OUT_BLOCKS_1447V2_SSOT: usize = 96;
+pub const DORY2_INPUT14_GDP_SLOTS_1447V2_SSOT: usize = 6;
+pub const DORY2_INPUT14_ATTN_SLOTS_1447V2_SSOT: usize = 2;
+pub const DORY2_PREFIX_TIER_NONE_1447V2_SSOT: u64 = 0;
+pub const DORY2_PREFIX_TIER_INPUT14_1447V2_SSOT: u64 = 1;
+pub const DORY2_PREFIX_TIER_FULL_1447V2_SSOT: u64 = 2;
 
 /// SSOT #1425: ExpPack 0-ULP BF16 KV lossless compression & multi-session PromptParkPool constants.
 pub const EXPPACK_MAGIC_1425_SSOT: usize = 1163415601;
