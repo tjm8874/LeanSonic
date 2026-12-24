@@ -332,7 +332,7 @@ impl Dory2GpuEngine {
         let mut h_in_bytes = vec![0u8; tokens.len() * DORY2_HIN_ROW_BYTES];
         let mut offset = 0usize;
         while offset < tokens.len() {
-            let chunk = (tokens.len() - offset).min(super::DORY2_MAX_BATCH);
+            let chunk = (tokens.len() - offset).min(self.effective_prefill_chunk);
             let tier = if chunk >= 16 {
                 0
             } else {
@@ -410,7 +410,7 @@ impl Dory2GpuEngine {
         let len = ckpt.tokens.len();
         let mut offset = 0usize;
         while offset < len {
-            let chunk = (len - offset).min(super::DORY2_MAX_BATCH);
+            let chunk = (len - offset).min(self.effective_prefill_chunk);
             let is_last = offset + chunk == len;
             let tier = if chunk >= 16 {
                 0

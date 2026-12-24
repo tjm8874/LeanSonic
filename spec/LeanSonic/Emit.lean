@@ -62,6 +62,7 @@ import LeanSonic.Proofs.Rfc8259Number1426
 import LeanSonic.Proofs.Dory2LoopSpec1423
 import LeanSonic.Proofs.Dory2SolOpt1447
 import LeanSonic.Proofs.Dory2RecurrentOpt1447V2
+import LeanSonic.Proofs.Dory2PrefillSplitKv1452
 import LeanSonic.Proofs.ExpPackKv1425
 import LeanSonic.Proofs.ServingBpeBoundedKvSsot1424
 import LeanSonic.Proofs.CertHeadAndInk2MtpSsot1274
@@ -976,6 +977,22 @@ def emitRustSpec : String :=
     , "pub const DORY2_PREFIX_TIER_NONE_1447V2_SSOT: u64 = " ++ toString LeanSonic.Proofs.Dory2RecurrentOpt1447V2.dory2PrefixTierNone1447V2 ++ ";"
     , "pub const DORY2_PREFIX_TIER_INPUT14_1447V2_SSOT: u64 = " ++ toString LeanSonic.Proofs.Dory2RecurrentOpt1447V2.dory2PrefixTierInput141447V2 ++ ";"
     , "pub const DORY2_PREFIX_TIER_FULL_1447V2_SSOT: u64 = " ++ toString LeanSonic.Proofs.Dory2RecurrentOpt1447V2.dory2PrefixTierFull1447V2 ++ ";"
+    , ""
+    , "/// SSOT #1452: Dory2.0-4B Prefill Compute SOL & GQA-3 uint4 Dynamic Split-KV constants."
+    , "pub const DORY2_PREFILL_CHUNK_MIN_1452_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2PrefillSplitKv1452.dory2PrefillChunkMin1452 ++ ";"
+    , "pub const DORY2_PREFILL_CHUNK_MAX_1452_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2PrefillSplitKv1452.dory2PrefillChunkMax1452 ++ ";"
+    , "pub const DORY2_WY_CHUNK_TOK_1452_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2PrefillSplitKv1452.dory2WyChunkTok1452 ++ ";"
+    , "pub const DORY2_WY_VIRTUAL_STEPS_1452_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2PrefillSplitKv1452.dory2WyVirtualSteps1452 ++ ";"
+    , "pub const DORY2_WY_MIN_BATCH_1452_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2PrefillSplitKv1452.dory2WyMinBatch1452 ++ ";"
+    , "pub const DORY2_WY_FLOATS_PER_CHUNK_HEAD_1452_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2PrefillSplitKv1452.dory2WyFloatsPerChunkHead1452 ++ ";"
+    , "pub const DORY2_SPATIAL_CONV_MIN_BATCH_1452_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2PrefillSplitKv1452.dory2SpatialConvMinBatch1452 ++ ";"
+    , "pub const DORY2_SPATIAL_CONV_TILE_T_1452_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2PrefillSplitKv1452.dory2SpatialConvTileT1452 ++ ";"
+    , "pub const DORY2_GQA3_RATIO_1452_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2PrefillSplitKv1452.dory2Gqa3Ratio1452 ++ ";"
+    , "pub const DORY2_GQA3_MAX_SPLITS_1452_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2PrefillSplitKv1452.dory2Gqa3MaxSplits1452 ++ ";"
+    , "pub const DORY2_GQA3_ALIGN_KEYS_1452_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2PrefillSplitKv1452.dory2Gqa3AlignKeys1452 ++ ";"
+    , "pub const DORY2_CUDA_R_8F_E4M3_1452_SSOT: i32 = " ++ toString LeanSonic.Proofs.Dory2PrefillSplitKv1452.dory2CudaR8fE4m31452 ++ ";"
+    , "pub const DORY2_CUBLASLT_DESC_FAST_ACCUM_1452_SSOT: i32 = " ++ toString LeanSonic.Proofs.Dory2PrefillSplitKv1452.dory2CublasLtDescFastAccum1452 ++ ";"
+    , "pub const DORY2_FP8_MIN_DIM_1452_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2PrefillSplitKv1452.dory2Fp8MinDim1452 ++ ";"
     , ""
     , "/// SSOT #1425: ExpPack 0-ULP BF16 KV lossless compression & multi-session PromptParkPool constants."
     , "pub const EXPPACK_MAGIC_1425_SSOT: usize = " ++ toString LeanSonic.Proofs.ExpPackKv1425.exppackMagic1425 ++ ";"
@@ -2522,6 +2539,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.Dory2LoopSpec1423.dory2LoopSpec1423Fns ++
         LeanSonic.Proofs.Dory2SolOpt1447.dory2SolOpt1447Fns ++
         LeanSonic.Proofs.Dory2RecurrentOpt1447V2.dory2RecurrentOpt1447V2Fns ++
+        LeanSonic.Proofs.Dory2PrefillSplitKv1452.dory2PrefillSplitKv1452Fns ++
         LeanSonic.Proofs.ExpPackKv1425.exppackKv1425Fns ++
         LeanSonic.Proofs.ServingBpeBoundedKvSsot1424.servingBpeBoundedKvSsot1424Fns ++
         LeanSonic.Proofs.Qwen4MtpSsot1116.qwen4MtpSsot1116Fns ++
