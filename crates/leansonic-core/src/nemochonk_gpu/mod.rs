@@ -55,7 +55,9 @@ use crate::generated_low_ir::{
     nc_elastic_resize_needed_1387_ir, nc_fast_prefill_chunk_eligible_1387_ir,
     nc_gemv_warps_per_cta_1387_ir, nc_logits_valid_after_single_step_1398_ir,
     nc_model_layer_counts_valid_1387_ir, nc_mtp_bridge_kv_ready_1387_ir,
-    nc_mtp_can_speculate_1285_ir, nc_mtp_depth_idx_valid_1387_ir, nc_mtp_needs_flush_1349_ir,
+    nc_mtp_can_speculate_1285_ir, nc_mtp_chain_copy_bytes_1421_ir,
+    nc_mtp_chain_effective_depth_1421_ir, nc_mtp_chain_eligible_1421_ir,
+    nc_mtp_chain_tok_id_valid_1421_ir, nc_mtp_depth_idx_valid_1387_ir, nc_mtp_needs_flush_1349_ir,
     nc_mtp_should_defer_sync_1349_ir, nc_mtp_skip_logits_1387_ir,
     nc_mtp_step_fallback_solo_1387_ir, nc_mxfp4_exp_to_e4m3_1270_ir, nc_nvfp4_batch_has8_1387_ir,
     nc_nvfp4_gemv_m1_fast_1387_ir, nc_nvfp4_gemv_small_batch_1387_ir,
@@ -77,7 +79,9 @@ use crate::generated_spec::{
     NC_GDP_HOUSEHOLDER_SSOT, NC_GDP_IN_ROWS_SSOT, NC_GDP_LAYERS_SSOT, NC_GDP_QK_DIM_SSOT,
     NC_GDP_V_DIM_SSOT, NC_GDP_V_TOTAL_SSOT, NC_KV_BYTES_PER_TOK_BF16_1387_SSOT,
     NC_KV_BYTES_PER_TOK_INT8_1387_SSOT, NC_KV_RESERVE_THRESHOLD_1387_SSOT, NC_MOE_LAYERS_SSOT,
-    NC_MTP_ADAPTIVE_TAU_16GB_MILLI_1313_SSOT, NC_MTP_VERIFY_MAX_B_SSOT, NC_NUM_BLOCKS_SSOT,
+    NC_MTP_ADAPTIVE_TAU_16GB_MILLI_1313_SSOT, NC_MTP_CHAIN_CANDS_OFFSET_BYTES_1421_SSOT,
+    NC_MTP_CHAIN_PINNED_PAYLOAD_BYTES_1421_SSOT, NC_MTP_CHAIN_POS0_OFFSET_BYTES_1421_SSOT,
+    NC_MTP_CHAIN_PREDS_OFFSET_BYTES_1421_SSOT, NC_MTP_VERIFY_MAX_B_SSOT, NC_NUM_BLOCKS_SSOT,
     NC_NUM_EXPERTS_SSOT, NC_NUM_RESIDUALS_SSOT, NC_OUT_PROJ_FULL_LOGITS_1398_SSOT,
     NC_OUT_PROJ_GREEDY_ID_ONLY_1398_SSOT, NC_OUT_PROJ_NONE_1398_SSOT,
     NC_PATTERN_VERIFY_MAX_B_OFFLOAD_SSOT, NC_PATTERN_VERIFY_MAX_B_RESIDENT_SSOT,
@@ -301,6 +305,7 @@ struct NcKernelFns {
     gdp_replay_commit_r3: CUfunction,
     wide_write_read_final_with_h: CUfunction,
     mtp_concat_norm: CUfunction,
+    mtp_concat_norm_chain: CUfunction,
     single_rmsnorm_dual: CUfunction,
     argmax_batch_stage1: CUfunction,
     argmax_batch_stage2: CUfunction,
@@ -418,6 +423,7 @@ impl NcKernelFns {
             gdp_replay_commit_r3: get_fn("nc_gdp_replay_commit_r3")?,
             wide_write_read_final_with_h: get_fn("nc_wide_write_read_final_with_h")?,
             mtp_concat_norm: get_fn("nc_mtp_concat_norm")?,
+            mtp_concat_norm_chain: get_fn("nc_mtp_concat_norm_chain")?,
             single_rmsnorm_dual: get_fn("nc_single_rmsnorm_dual")?,
             argmax_batch_stage1: get_fn("nc_argmax_batch_stage1")?,
             argmax_batch_stage2: get_fn("nc_argmax_batch_stage2")?,
@@ -1123,6 +1129,11 @@ pub struct NemoChonkGpuEngine {
     prefill_early_stop: bool,
     // Issue #1349: defer serial B=1 MTP KV sync during pattern steps and batch-flush on native MTP resume (0 B extra VRAM).
     mtp_defer_sync: bool,
+    // Issue #1421: GPU-chained fixed-depth MTP draft -> verify (`0` = Arm A legacy, `1` = Arm B 1-sync GPU chain, `2` = Arm C skip margin D2H only).
+    mtp_gpu_chain_mode: u8,
+    mtp_chain_pinned: Option<PinnedHostBuf>,
+    mtp_chain_pinned_in_flight: bool,
+    mtp_chain_fault_inject: Option<(usize, u32)>,
     pending_mtp_h: Vec<u8>,
     pending_mtp_toks: Vec<u32>,
     pending_mtp_h_is_bf16: bool,
@@ -1908,6 +1919,15 @@ impl NemoChonkGpuEngine {
             );
         }
 
+        let mtp_chain_pinned = if offload_rt.is_none() && mtp.is_some() {
+            Some(PinnedHostBuf::alloc_zeroed(
+                &ctx,
+                NC_MTP_CHAIN_PINNED_PAYLOAD_BYTES_1421_SSOT,
+            )?)
+        } else {
+            None
+        };
+
         Ok(Self {
             ctx,
             fns,
@@ -2037,6 +2057,14 @@ impl NemoChonkGpuEngine {
                 std::env::var("LEANSONIC_NC_MTP_DEFER_SYNC").as_deref(),
                 Ok("0") | Ok("false")
             ),
+            mtp_gpu_chain_mode: match std::env::var("LEANSONIC_NC_MTP_GPU_CHAIN").as_deref() {
+                Ok("1") | Ok("true") | Ok("b") | Ok("B") => 1,
+                Ok("2") | Ok("c") | Ok("C") => 2,
+                _ => 0,
+            },
+            mtp_chain_pinned,
+            mtp_chain_pinned_in_flight: false,
+            mtp_chain_fault_inject: None,
             pending_mtp_h: Vec::new(),
             pending_mtp_toks: Vec::new(),
             pending_mtp_h_is_bf16: true,
@@ -2062,6 +2090,26 @@ impl NemoChonkGpuEngine {
         if !self.use_graph {
             self.decode_graph = None;
         }
+    }
+
+    pub fn set_use_verify_graph(&mut self, use_verify_graph: bool) {
+        self.use_verify_graph = use_verify_graph && !self.is_offloaded();
+    }
+
+    /// Sets Issue `#1421` MTP GPU-chaining mode (`0` = Arm A legacy, `1` = Arm B 1-sync GPU chain,
+    /// `2` = Arm C skip margin D2H control).
+    pub fn set_mtp_gpu_chain_mode(&mut self, mode: u8) {
+        self.mtp_gpu_chain_mode = mode;
+    }
+
+    pub fn mtp_gpu_chain_mode(&self) -> u8 {
+        self.mtp_gpu_chain_mode
+    }
+
+    /// Gate-5 test hook (`#1421`): injects an abnormal out-of-range token ID into `prefill_tok_ids_dev[slot]`
+    /// right after draft step `slot - 1` so GPU bounds-clamping + post-sync error rejection can be tested.
+    pub fn set_mtp_chain_fault_inject(&mut self, fault: Option<(usize, u32)>) {
+        self.mtp_chain_fault_inject = fault;
     }
 
     /// Toggles `#1292` shared 4-row INT8 DSA Pass 1 indexer in long-context MTP verify (for same-binary A/B testing).
@@ -2609,6 +2657,7 @@ impl NemoChonkGpuEngine {
     }
 
     pub fn reset(&mut self) -> Result<(), String> {
+        self.ctx.sync_compute()?;
         self.pos = 0;
         self.mtp_kv_pos = 0;
         self.logits_valid = false;
@@ -2617,10 +2666,26 @@ impl NemoChonkGpuEngine {
         self.prompt_history.clear();
         for buf in self.gdp_conv_states.iter().chain(self.gdp_states.iter()) {
             unsafe {
-                check_cu(
-                    (self.ctx.api.cuMemsetD8_v2)(buf.ptr, 0, buf.byte_len),
-                    "cuMemsetD8_v2(gdp_state)",
-                )?;
+                if buf.byte_len % 4 == 0 {
+                    check_cu(
+                        (self.ctx.api.cuMemsetD32Async)(
+                            buf.ptr,
+                            0,
+                            buf.byte_len / 4,
+                            self.ctx.compute_stream,
+                        ),
+                        "cuMemsetD32Async(gdp_state)",
+                    )?;
+                } else {
+                    check_cu(
+                        (self.ctx.api.cuMemsetD8_v2)(buf.ptr, 0, buf.byte_len),
+                        "cuMemsetD8_v2(gdp_state)",
+                    )?;
+                    check_cu(
+                        (self.ctx.api.cuStreamSynchronize)(core::ptr::null_mut()),
+                        "cuStreamSynchronize(gdp_state)",
+                    )?;
+                }
             }
         }
         self.ctx.sync_compute()
@@ -8370,6 +8435,202 @@ impl NemoChonkGpuEngine {
         Ok(res.into_iter().next())
     }
 
+    /// Issue `#1421`: Enqueues target speculative verification for `b` tokens ALREADY resident in
+    /// `self.prefill_tok_ids_dev[0..b]` on `compute_stream` (`0` candidate H2D, `0` legacy stream sync,
+    /// `0` host stream sync). Caller MUST validate `nc_mtp_chain_eligible_1421_ir` beforehand.
+    fn enqueue_verify_from_device_tok_ids(
+        &mut self,
+        b: usize,
+        vmode: NcRollbackMode,
+    ) -> Result<(), String> {
+        let pos0 = self.pos;
+        let stream = self.ctx.compute_stream;
+        let uses_graph = self.use_verify_graph
+            && !self.is_offloaded()
+            && nc_batch_use_verify_dedup_1387_ir(b as u64)
+            && b <= NC_MTP_VERIFY_MAX_B_SSOT
+            && !nc_dsa_use_topk_1387_ir((pos0 + b) as u64);
+        if uses_graph {
+            let bi_g = b - 2;
+            let par = self.ssm_parity & 1;
+            if self.mtp_chain_pinned_in_flight {
+                self.ctx.sync_compute()?;
+                self.mtp_chain_pinned_in_flight = false;
+            }
+            {
+                let pinned = self
+                    .mtp_chain_pinned
+                    .as_mut()
+                    .ok_or("missing mtp_chain_pinned")?;
+                let pos0_bytes = (pos0 as i32).to_le_bytes();
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        pos0_bytes.as_ptr(),
+                        pinned
+                            .host_ptr
+                            .add(NC_MTP_CHAIN_POS0_OFFSET_BYTES_1421_SSOT),
+                        4,
+                    );
+                }
+            }
+            self.mtp_chain_pinned_in_flight = true;
+            let pinned_ref = self.mtp_chain_pinned.as_ref().unwrap();
+            self.d_pos_dev.copy_from_pinned_compute_async(
+                pinned_ref,
+                NC_MTP_CHAIN_POS0_OFFSET_BYTES_1421_SSOT,
+                4,
+            )?;
+            self.verify_graphs[bi_g][1][par]
+                .as_ref()
+                .ok_or("verify_graph not yet captured for #1421 fast path")?
+                .replay()?;
+        } else {
+            self.record_batch_body(stream, b, pos0, false, Some(vmode), false)?;
+        }
+        let ckpt = self
+            .verify_ckpt
+            .as_mut()
+            .ok_or("verify_ckpt not initialized for #1421 fast path")?;
+        ckpt.last_pos0 = pos0;
+        ckpt.last_b = b;
+        ckpt.last_mode = vmode;
+        self.pos = pos0 + b;
+        self.logits_valid = false;
+        Ok(())
+    }
+
+    /// Issue `#1421`: Enqueues `eff_depth ∈ {2, 3}` native MTP draft steps + `B = 1 + eff_depth`
+    /// target verification + `2×` `4*B`-byte async pinned D2H readbacks on `compute_stream` and
+    /// synchronizes ONCE. On any mid-enqueue error, drains `compute_stream` before returning `Err`
+    /// without re-executing partially mutated state.
+    #[allow(clippy::too_many_arguments)]
+    fn run_mtp_gpu_chained_round_1421(
+        &mut self,
+        h_ptr: CUdeviceptr,
+        h_is_bf16: bool,
+        cur: u32,
+        eff_depth: usize,
+        mtp_kv_pos: usize,
+        use_normed_h: bool,
+        mode: NcRollbackMode,
+    ) -> Result<(Vec<u32>, Vec<u32>), String> {
+        let b = 1 + eff_depth;
+        let copy_bytes = nc_mtp_chain_copy_bytes_1421_ir(b as u64) as usize;
+
+        // Strata #10476 discipline: never touch pinned payload while a prior DMA is still in flight.
+        if self.mtp_chain_pinned_in_flight {
+            self.ctx.sync_compute()?;
+            self.mtp_chain_pinned_in_flight = false;
+        }
+        if let Some(ref mut pinned) = self.mtp_chain_pinned {
+            unsafe {
+                core::ptr::write_bytes(pinned.host_ptr, 0xFF, 32);
+            }
+        }
+
+        let enqueue_res: Result<(), String> = (|| {
+            let mut draft_h = h_ptr;
+            let mut draft_h_bf16 = h_is_bf16;
+            for j in 0..eff_depth {
+                self.enqueue_mtp_chain_draft_step(draft_h, draft_h_bf16, cur, j, mtp_kv_pos + j)?;
+                if let Some((fault_slot, bad_id)) = self.mtp_chain_fault_inject {
+                    if fault_slot == j + 1 && fault_slot < b {
+                        unsafe {
+                            check_cu(
+                                (self.ctx.api.cuMemsetD32Async)(
+                                    self.prefill_tok_ids_dev.ptr + (fault_slot * 4) as u64,
+                                    bad_id,
+                                    1,
+                                    self.ctx.compute_stream,
+                                ),
+                                "cuMemsetD32Async(mtp_chain_fault_inject)",
+                            )?;
+                        }
+                    }
+                }
+                if use_normed_h {
+                    draft_h = self.x_buf.ptr;
+                    draft_h_bf16 = true;
+                } else {
+                    draft_h = self.mtp.as_ref().unwrap().x_f32.ptr;
+                    draft_h_bf16 = false;
+                }
+            }
+
+            self.enqueue_verify_from_device_tok_ids(b, mode)?;
+
+            let mut pinned = self
+                .mtp_chain_pinned
+                .take()
+                .ok_or("missing mtp_chain_pinned")?;
+            let d2h_res = (|| {
+                self.prefill_tok_ids_dev.copy_to_pinned_compute_async(
+                    &mut pinned,
+                    NC_MTP_CHAIN_CANDS_OFFSET_BYTES_1421_SSOT,
+                    copy_bytes,
+                )?;
+                self.verify_ckpt
+                    .as_ref()
+                    .ok_or("missing verify_ckpt")?
+                    .out_toks_b
+                    .copy_to_pinned_compute_async(
+                        &mut pinned,
+                        NC_MTP_CHAIN_PREDS_OFFSET_BYTES_1421_SSOT,
+                        copy_bytes,
+                    )?;
+                Ok(())
+            })();
+            self.mtp_chain_pinned = Some(pinned);
+            self.mtp_chain_pinned_in_flight = true;
+            d2h_res
+        })();
+
+        if let Err(e) = enqueue_res {
+            let _ = self.ctx.sync_compute();
+            self.mtp_chain_pinned_in_flight = false;
+            return Err(e);
+        }
+
+        // Single compute_stream wait for the entire `d` MTP drafts + `B` target verify round!
+        if let Err(e) = self.ctx.sync_compute() {
+            self.mtp_chain_pinned_in_flight = false;
+            return Err(e);
+        }
+        self.mtp_chain_pinned_in_flight = false;
+
+        let pinned = self
+            .mtp_chain_pinned
+            .as_ref()
+            .ok_or("missing mtp_chain_pinned after sync")?;
+        let mut cands = Vec::with_capacity(b);
+        let mut preds = Vec::with_capacity(b);
+        for i in 0..b {
+            let c_off = NC_MTP_CHAIN_CANDS_OFFSET_BYTES_1421_SSOT + i * 4;
+            let p_off = NC_MTP_CHAIN_PREDS_OFFSET_BYTES_1421_SSOT + i * 4;
+            let (cid, pid) = unsafe {
+                let cb = core::slice::from_raw_parts(pinned.host_ptr.add(c_off), 4);
+                let pb = core::slice::from_raw_parts(pinned.host_ptr.add(p_off), 4);
+                (
+                    u32::from_le_bytes([cb[0], cb[1], cb[2], cb[3]]),
+                    u32::from_le_bytes([pb[0], pb[1], pb[2], pb[3]]),
+                )
+            };
+            if !nc_mtp_chain_tok_id_valid_1421_ir(cid as u64, NC_VOCAB as u64) {
+                return Err(format!(
+                    "MTP GPU chain (#1421): out-of-range candidate token id {cid} at slot {i} (vocab {NC_VOCAB})"
+                ));
+            }
+            if !nc_mtp_chain_tok_id_valid_1421_ir(pid as u64, NC_VOCAB as u64) {
+                return Err(format!(
+                    "MTP GPU chain (#1421): out-of-range target token id {pid} at slot {i} (vocab {NC_VOCAB})"
+                ));
+            }
+            cands.push(cid);
+            preds.push(pid);
+        }
+        Ok((cands, preds))
+    }
+
     /// Runs a `1 <= B <= 4` speculative verification batch through all 40 blocks using the
     /// specified `NcRollbackMode` (`NaiveSnapshot`, `ReadOnlyReplay`, or `DualSlotReplay`).
     /// Returns the `B` target greedy next-token predictions (`0-ULP` identical to sequential `B=1`!).
@@ -8429,9 +8690,13 @@ impl NemoChonkGpuEngine {
             self.last_h_raw_f32.ptr
         };
         let mut h_is_bf16 = use_normed_h;
+        let mut commit_unsynced = false;
 
         while nc_cursor_has_more_1387_ir(emitted as u64, max_tokens as u64) {
             if cancel.load(Ordering::Relaxed) {
+                if commit_unsynced {
+                    self.ctx.sync_compute()?;
+                }
                 return Ok((emitted, false, stats));
             }
             // Issue #1303: Step-boundary-only live OS free-VRAM Elastic VMM check (`0-ULP` invariant).
@@ -8443,6 +8708,7 @@ impl NemoChonkGpuEngine {
                 rem as u64,
                 nc_mtp_can_speculate(self.pos, self.max_ctx, self.kv_int8),
             ) {
+                commit_unsynced = false;
                 cur = self.forward_token_greedy_id_only(cur)?;
                 if stop_tokens.contains(&cur) {
                     return Ok((emitted, true, stats));
@@ -8470,6 +8736,7 @@ impl NemoChonkGpuEngine {
                     .min(NC_DSA_TOPK.saturating_sub(self.pos))
             };
             let mut cands = Vec::new();
+            let mut chained_target_preds: Option<Vec<u32>> = None;
             let mut used_pattern = false;
             if self.pattern_extrap && pattern_extrap_enabled_1297_ir(true, false, rem_ctx as u64) {
                 let max_verify_w = self.pattern_verify_max_b();
@@ -8526,6 +8793,9 @@ impl NemoChonkGpuEngine {
                         if !nc_tekken_text_nonempty_1387_ir(self.pending_mtp_toks.len() as u64) {
                             self.pending_mtp_h_is_bf16 = h_is_bf16;
                         }
+                        if commit_unsynced {
+                            self.ctx.sync_compute()?;
+                        }
                         let off = self.pending_mtp_h.len();
                         self.pending_mtp_h.resize(off + mtp_row_bytes, 0);
                         unsafe {
@@ -8568,48 +8838,114 @@ impl NemoChonkGpuEngine {
                     let _ = self.flush_pending_mtp_kv()?;
                     mtp_kv_pos = self.mtp_kv_pos;
                 }
-                // Fallback: draft up to `mtp_depth` (`1..=3`, cached at load time; Issue #1350) via native MTP!
-                let max_depth = self.mtp_depth;
-                let draft_n = max_depth.min(rem.saturating_sub(1));
-                cands.reserve(1 + draft_n);
-                cands.push(cur);
-                let mut draft_h = h_ptr;
-                let mut draft_h_bf16 = h_is_bf16;
-                let mut draft_tok = cur;
-                let adaptive_tau = self.mtp_adaptive_tau;
-                for d in 0..draft_n.min(NC_MTP_DEPTH) {
-                    let (next_draft, margin) = self
-                        .run_mtp_single_step(
-                            draft_h,
-                            draft_h_bf16,
-                            draft_tok,
-                            mtp_kv_pos + d,
-                            true,
-                        )?
-                        .ok_or("missing mtp draft token")?;
-                    cands.push(next_draft);
-                    // Adaptive MTP early-stop when top1-top2 confidence margin < adaptive_tau!
-                    if adaptive_tau > 0.0 && margin < adaptive_tau {
-                        break;
+                let eff_depth =
+                    nc_mtp_chain_effective_depth_1421_ir(self.mtp_depth as u64, rem as u64)
+                        as usize;
+                let b_cand = 1 + eff_depth;
+                let uses_graph = self.use_verify_graph
+                    && !self.is_offloaded()
+                    && nc_batch_use_verify_dedup_1387_ir(b_cand as u64)
+                    && b_cand <= NC_MTP_VERIFY_MAX_B_SSOT
+                    && !nc_dsa_use_topk_1387_ir((self.pos + b_cand) as u64);
+                let graph_ready = !uses_graph
+                    || ((2..=NC_MTP_VERIFY_MAX_B_SSOT).contains(&b_cand)
+                        && self.verify_graphs[b_cand - 2][1][self.ssm_parity & 1].is_some());
+                let mtp_all_resident = self
+                    .mtp
+                    .as_ref()
+                    .is_some_and(|m| matches!(m.experts, NcExpertStorage::Resident { .. }));
+                let mtp_kv_int8 = self.mtp.as_ref().is_some_and(|m| m.kv.is_int8());
+                let ckpt_cap_b = self.verify_ckpt.as_ref().map_or(0u64, |c| c.cap_b as u64);
+                let pinned_cap = self
+                    .mtp_chain_pinned
+                    .as_ref()
+                    .map_or(0u64, |p| p.byte_len as u64);
+                if nc_mtp_chain_eligible_1421_ir(
+                    self.mtp_gpu_chain_mode == 1,
+                    false,
+                    !self.is_offloaded(),
+                    mtp_all_resident,
+                    matches!(self.dense_quant, NcDenseQuantMode::Nvfp4),
+                    matches!(self.output_weight.as_ptr(), NcLinearPtr::Nvfp4 { .. }),
+                    self.cert_head_active(),
+                    self.kv_int8,
+                    mtp_kv_int8,
+                    mode == NcRollbackMode::DualSlotReplay,
+                    self.mtp_adaptive_tau == 0.0,
+                    nc_mtp_chain_tok_id_valid_1421_ir(cur as u64, NC_VOCAB as u64),
+                    eff_depth as u64,
+                    self.pos as u64,
+                    mtp_kv_pos as u64,
+                    self.max_ctx as u64,
+                    max_sync_pos as u64,
+                    ckpt_cap_b,
+                    self.prefill_tok_ids_dev.byte_len as u64,
+                    pinned_cap,
+                    graph_ready,
+                ) {
+                    let (ch_cands, ch_preds) = self.run_mtp_gpu_chained_round_1421(
+                        h_ptr,
+                        h_is_bf16,
+                        cur,
+                        eff_depth,
+                        mtp_kv_pos,
+                        use_normed_h,
+                        mode,
+                    )?;
+                    cands = ch_cands;
+                    chained_target_preds = Some(ch_preds);
+                } else {
+                    // Fallback: draft up to `mtp_depth` (`1..=3`, cached at load time; Issue #1350) via native MTP!
+                    let max_depth = self.mtp_depth;
+                    let draft_n = max_depth.min(rem.saturating_sub(1));
+                    cands.reserve(1 + draft_n);
+                    cands.push(cur);
+                    let mut draft_h = h_ptr;
+                    let mut draft_h_bf16 = h_is_bf16;
+                    let mut draft_tok = cur;
+                    let adaptive_tau = self.mtp_adaptive_tau;
+                    for d in 0..draft_n.min(NC_MTP_DEPTH) {
+                        let (next_draft, margin) = self
+                            .run_mtp_single_step(
+                                draft_h,
+                                draft_h_bf16,
+                                draft_tok,
+                                mtp_kv_pos + d,
+                                true,
+                            )?
+                            .ok_or("missing mtp draft token")?;
+                        cands.push(next_draft);
+                        // Adaptive MTP early-stop when top1-top2 confidence margin < adaptive_tau!
+                        if adaptive_tau > 0.0 && margin < adaptive_tau {
+                            break;
+                        }
+                        // Chain post-`mtp_norm` BF16 hidden (`x_buf`) when `use_normed_h` is true!
+                        if use_normed_h {
+                            draft_h = self.x_buf.ptr;
+                            draft_h_bf16 = true;
+                        } else {
+                            draft_h = self.mtp.as_ref().unwrap().x_f32.ptr;
+                            draft_h_bf16 = false;
+                        }
+                        draft_tok = next_draft;
                     }
-                    // Chain post-`mtp_norm` BF16 hidden (`x_buf`) when `use_normed_h` is true!
-                    if use_normed_h {
-                        draft_h = self.x_buf.ptr;
-                        draft_h_bf16 = true;
-                    } else {
-                        draft_h = self.mtp.as_ref().unwrap().x_f32.ptr;
-                        draft_h_bf16 = false;
-                    }
-                    draft_tok = next_draft;
                 }
             }
             let actual_draft_n = cands.len() - 1;
-            stats.draft_ms += t_dr.elapsed().as_secs_f64() * 1000.0;
-
-            // 2. Verify all `B = 1 + actual_draft_n` (`<= 32` pattern / `<= 4` MTP) tokens in ONE batched target forward pass!
-            let t_vf = Instant::now();
-            let target_preds = self.verify_tokens_batch(&cands, mode)?;
-            stats.verify_ms += t_vf.elapsed().as_secs_f64() * 1000.0;
+            let used_chained_round = chained_target_preds.is_some();
+            let target_preds = if let Some(preds) = chained_target_preds {
+                commit_unsynced = false;
+                stats.verify_ms += t_dr.elapsed().as_secs_f64() * 1000.0;
+                preds
+            } else {
+                commit_unsynced = false;
+                stats.draft_ms += t_dr.elapsed().as_secs_f64() * 1000.0;
+                // 2. Verify all `B = 1 + actual_draft_n` (`<= 32` pattern / `<= 4` MTP) tokens in ONE batched target forward pass!
+                let t_vf = Instant::now();
+                let preds = self.verify_tokens_batch(&cands, mode)?;
+                stats.verify_ms += t_vf.elapsed().as_secs_f64() * 1000.0;
+                preds
+            };
             stats.verify_steps += 1;
             stats.total_drafted += actual_draft_n as u64;
 
@@ -8698,7 +9034,15 @@ impl NemoChonkGpuEngine {
                         false,
                     )?;
                 }
-                self.ctx.sync_compute()?;
+                if used_chained_round {
+                    // Issue #1421: keep each GPU-chained MTP round at strictly 1 stream sync!
+                    // GDP replay + accepted-draft MTP KV sync stay ordered on `compute_stream`
+                    // ahead of the next round (and drain cleanly on exit / null-stream D2H).
+                    commit_unsynced = true;
+                } else {
+                    self.ctx.sync_compute()?;
+                    commit_unsynced = false;
+                }
                 stats.commit_ms += t_cm.elapsed().as_secs_f64() * 1000.0;
                 mtp_kv_pos = (mtp_kv_pos + accepted_drafts + 1)
                     .min(self.max_ctx.saturating_sub(NC_MTP_MAX_B));
@@ -8721,10 +9065,16 @@ impl NemoChonkGpuEngine {
                 stats.total_tokens_emitted += 1;
             }
             if hit_stop {
+                if commit_unsynced {
+                    self.ctx.sync_compute()?;
+                }
                 return Ok((emitted, true, stats));
             }
             if nc_cursor_has_more_1387_ir(emitted as u64, max_tokens as u64) {
                 if stop_tokens.contains(&bonus_tok) {
+                    if commit_unsynced {
+                        self.ctx.sync_compute()?;
+                    }
                     return Ok((emitted, true, stats));
                 }
                 on_token(bonus_tok);
@@ -8741,6 +9091,9 @@ impl NemoChonkGpuEngine {
                     + (accepted_row * NC_DIM * 4) as u64
             };
             h_is_bf16 = use_normed_h;
+        }
+        if commit_unsynced {
+            self.ctx.sync_compute()?;
         }
         Ok((emitted, false, stats))
     }
@@ -15987,5 +16340,1077 @@ mod tests {
                 "#1414 Gate 4 ABBA regression at S={seq_len}: {pct:+.2}%"
             );
         }
+    }
+
+    #[test]
+    fn red_green_1421_nc_mtp_gpu_chain_ssot() {
+        use crate::generated_low_ir::{
+            nc_mtp_chain_copy_bytes_1421_ir, nc_mtp_chain_draft_out_slot_1421_ir,
+            nc_mtp_chain_effective_depth_1421_ir, nc_mtp_chain_eligible_1421_ir,
+            nc_mtp_chain_tok_id_valid_1421_ir,
+        };
+        use crate::generated_spec::{
+            NC_MTP_CHAIN_CANDS_OFFSET_BYTES_1421_SSOT, NC_MTP_CHAIN_ERR_OFFSET_BYTES_1421_SSOT,
+            NC_MTP_CHAIN_MAX_B_1421_SSOT, NC_MTP_CHAIN_MAX_DEPTH_1421_SSOT,
+            NC_MTP_CHAIN_MIN_DEPTH_1421_SSOT, NC_MTP_CHAIN_PINNED_PAYLOAD_BYTES_1421_SSOT,
+            NC_MTP_CHAIN_POS0_OFFSET_BYTES_1421_SSOT, NC_MTP_CHAIN_PREDS_OFFSET_BYTES_1421_SSOT,
+        };
+
+        assert_eq!(NC_MTP_CHAIN_MIN_DEPTH_1421_SSOT, 2);
+        assert_eq!(NC_MTP_CHAIN_MAX_DEPTH_1421_SSOT, 3);
+        assert_eq!(NC_MTP_CHAIN_MAX_B_1421_SSOT, 4);
+        assert_eq!(NC_MTP_CHAIN_CANDS_OFFSET_BYTES_1421_SSOT, 0);
+        assert_eq!(NC_MTP_CHAIN_PREDS_OFFSET_BYTES_1421_SSOT, 16);
+        assert_eq!(NC_MTP_CHAIN_POS0_OFFSET_BYTES_1421_SSOT, 32);
+        assert_eq!(NC_MTP_CHAIN_ERR_OFFSET_BYTES_1421_SSOT, 36);
+        assert_eq!(NC_MTP_CHAIN_PINNED_PAYLOAD_BYTES_1421_SSOT, 40);
+
+        assert_eq!(nc_mtp_chain_effective_depth_1421_ir(3, 16), 3);
+        assert_eq!(nc_mtp_chain_effective_depth_1421_ir(3, 4), 3);
+        assert_eq!(nc_mtp_chain_effective_depth_1421_ir(3, 3), 2);
+        assert_eq!(nc_mtp_chain_effective_depth_1421_ir(3, 2), 1);
+        assert_eq!(nc_mtp_chain_effective_depth_1421_ir(2, 16), 2);
+
+        assert_eq!(nc_mtp_chain_draft_out_slot_1421_ir(0), 1);
+        assert_eq!(nc_mtp_chain_draft_out_slot_1421_ir(1), 2);
+        assert_eq!(nc_mtp_chain_draft_out_slot_1421_ir(2), 3);
+        assert_eq!(nc_mtp_chain_copy_bytes_1421_ir(3), 12);
+        assert_eq!(nc_mtp_chain_copy_bytes_1421_ir(4), 16);
+        assert!(nc_mtp_chain_tok_id_valid_1421_ir(262_143, 262_144));
+        assert!(!nc_mtp_chain_tok_id_valid_1421_ir(262_144, 262_144));
+
+        // Eligible baseline (`d = 3`, `B = 4`)
+        let ok = |d: u64,
+                  used_pat: bool,
+                  res: bool,
+                  cert: bool,
+                  kv_i8: bool,
+                  dual: bool,
+                  tau0: bool,
+                  pos0: u64,
+                  mtp_pos: u64,
+                  ckpt: u64,
+                  graph_ok: bool| {
+            nc_mtp_chain_eligible_1421_ir(
+                true, used_pat, res, res, true, true, cert, kv_i8, kv_i8, dual, tau0, true, d,
+                pos0, mtp_pos, 66_560, 66_560, ckpt, 256, 40, graph_ok,
+            )
+        };
+        assert!(ok(
+            3, false, true, false, true, true, true, 512, 511, 4, true
+        ));
+        assert!(ok(
+            2, false, true, false, true, true, true, 66_557, 66_558, 4, true
+        ));
+        // Fail-closed boundaries
+        assert!(!ok(
+            1, false, true, false, true, true, true, 512, 511, 4, true
+        )); // d=1 ineligible
+        assert!(!ok(
+            4, false, true, false, true, true, true, 512, 511, 5, true
+        )); // d=4 ineligible
+        assert!(!ok(
+            3, true, true, false, true, true, true, 512, 511, 4, true
+        )); // pattern active
+        assert!(!ok(
+            3, false, false, false, true, true, true, 512, 511, 4, true
+        )); // offloaded
+        assert!(!ok(
+            3, false, true, true, true, true, true, 512, 511, 4, true
+        )); // CertHead active
+        assert!(!ok(
+            3, false, true, false, false, true, true, 512, 511, 4, true
+        )); // BF16 KV
+        assert!(!ok(
+            3, false, true, false, true, false, true, 512, 511, 4, true
+        )); // non-DualSlot
+        assert!(!ok(
+            3, false, true, false, true, true, false, 512, 511, 4, true
+        )); // tau > 0
+        assert!(!ok(
+            3, false, true, false, true, true, true, 66_557, 511, 4, true
+        )); // pos0 + 4 > 66560
+        assert!(!ok(
+            3, false, true, false, true, true, true, 512, 66_558, 4, true
+        )); // mtp_pos + 3 > 66560
+        assert!(!ok(
+            3, false, true, false, true, true, true, 512, 511, 3, true
+        )); // ckpt_cap_b < 4
+        assert!(!ok(
+            3, false, true, false, true, true, true, 512, 511, 4, false
+        )); // graph uncaptured
+    }
+
+    /// Issue `#1421`: Weight-free GPU `0-ULP` & 4-tool `compute-sanitizer` test for
+    /// `nc_mtp_concat_norm_chain` + `nc_embed_wide_init_batch` out-of-range token ID clamping.
+    #[test]
+    #[ignore]
+    fn gpu_1421_nc_mtp_concat_norm_chain_0ulp_and_oob_guard() {
+        let ctx = Arc::new(CudaContextHandle::init(0).expect("CUDA ctx"));
+        let fns = NcKernelFns::compile(&ctx).expect("compile nemochonk_sm120");
+        let stream = ctx.compute_stream;
+
+        let tiny_vocab = 64usize;
+        let d_emb = DeviceBuf::alloc_zeroed(&ctx, tiny_vocab * NC_DIM * 2).expect("d_emb");
+        let d_hf32 = DeviceBuf::alloc_zeroed(&ctx, NC_DIM * 4).expect("d_hf32");
+        let d_hbf16 = DeviceBuf::alloc_zeroed(&ctx, NC_DIM * 2).expect("d_hbf16");
+        let d_nh = DeviceBuf::alloc_zeroed(&ctx, NC_DIM * 2).expect("d_nh");
+        let d_ne = DeviceBuf::alloc_zeroed(&ctx, NC_DIM * 2).expect("d_ne");
+        let d_ids = DeviceBuf::alloc_zeroed(&ctx, 4 * 4).expect("d_ids");
+        let d_ref = DeviceBuf::alloc_zeroed(&ctx, NC_DIM * 2 * 2).expect("d_ref");
+        let d_got = DeviceBuf::alloc_zeroed(&ctx, NC_DIM * 2 * 2).expect("d_got");
+
+        let mut h_emb = vec![0u16; tiny_vocab * NC_DIM];
+        for (i, v) in h_emb.iter_mut().enumerate() {
+            *v = (0x3C00u16).wrapping_add((i % 251) as u16);
+        }
+        let mut h_f32 = vec![0.0f32; NC_DIM];
+        let mut h_bf16 = vec![0u16; NC_DIM];
+        let mut h_nh = vec![0u16; NC_DIM];
+        let mut h_ne = vec![0u16; NC_DIM];
+        for i in 0..NC_DIM {
+            h_f32[i] = ((i as i32 % 41) - 20) as f32 * 0.03;
+            h_bf16[i] = 0x3F00u16.wrapping_add((i % 63) as u16);
+            h_nh[i] = 0x3F80u16.wrapping_add((i % 17) as u16);
+            h_ne[i] = 0x3F80u16.wrapping_add((i % 19) as u16);
+        }
+        let bytes_u16 = |s: &[u16]| unsafe {
+            core::slice::from_raw_parts(s.as_ptr().cast::<u8>(), core::mem::size_of_val(s))
+        };
+        let bytes_f32 = |s: &[f32]| unsafe {
+            core::slice::from_raw_parts(s.as_ptr().cast::<u8>(), core::mem::size_of_val(s))
+        };
+        let bytes_u32 = |s: &[u32]| unsafe {
+            core::slice::from_raw_parts(s.as_ptr().cast::<u8>(), core::mem::size_of_val(s))
+        };
+        d_emb.copy_from_host_bytes(bytes_u16(&h_emb)).unwrap();
+        d_hf32.copy_from_host_bytes(bytes_f32(&h_f32)).unwrap();
+        d_hbf16.copy_from_host_bytes(bytes_u16(&h_bf16)).unwrap();
+        d_nh.copy_from_host_bytes(bytes_u16(&h_nh)).unwrap();
+        d_ne.copy_from_host_bytes(bytes_u16(&h_ne)).unwrap();
+        d_ids
+            .copy_from_host_bytes(bytes_u32(&[999_999u32, 17, 42, 63]))
+            .unwrap();
+        ctx.sync_compute().unwrap();
+
+        let toks = [5u32, 17, 42, 63];
+        for &ef in &[0i32, 1] {
+            for &hb in &[0i32, 1] {
+                for step_j in 0..3usize {
+                    let h_ptr = if hb != 0 { d_hbf16.ptr } else { d_hf32.ptr };
+                    let expected_tok = toks[step_j];
+                    unsafe {
+                        let mut p_h = h_ptr;
+                        let mut p_emb = d_emb.ptr;
+                        let mut tid = expected_tok;
+                        let mut p_nh = d_nh.ptr;
+                        let mut p_ne = d_ne.ptr;
+                        let mut p_out = d_ref.ptr;
+                        let mut eps = NC_EPS_RMS;
+                        let mut ef_v = ef;
+                        let mut hb_v = hb;
+                        let mut args_ref: [*mut c_void; 9] = [
+                            (&mut p_h as *mut CUdeviceptr).cast(),
+                            (&mut p_emb as *mut CUdeviceptr).cast(),
+                            (&mut tid as *mut u32).cast(),
+                            (&mut p_nh as *mut CUdeviceptr).cast(),
+                            (&mut p_ne as *mut CUdeviceptr).cast(),
+                            (&mut p_out as *mut CUdeviceptr).cast(),
+                            (&mut eps as *mut f32).cast(),
+                            (&mut ef_v as *mut i32).cast(),
+                            (&mut hb_v as *mut i32).cast(),
+                        ];
+                        check_cu(
+                            (ctx.api.cuLaunchKernel)(
+                                fns.mtp_concat_norm,
+                                1,
+                                1,
+                                1,
+                                256,
+                                1,
+                                1,
+                                0,
+                                stream,
+                                args_ref.as_mut_ptr(),
+                                core::ptr::null_mut(),
+                            ),
+                            "launch ref mtp_concat_norm",
+                        )
+                        .unwrap();
+
+                        let mut p_ids = d_ids.ptr;
+                        let mut cur_tok = toks[0];
+                        let mut sj = step_j as i32;
+                        let mut vsz = tiny_vocab as u32;
+                        let mut p_out2 = d_got.ptr;
+                        let mut args_ch: [*mut c_void; 12] = [
+                            (&mut p_h as *mut CUdeviceptr).cast(),
+                            (&mut p_emb as *mut CUdeviceptr).cast(),
+                            (&mut p_ids as *mut CUdeviceptr).cast(),
+                            (&mut cur_tok as *mut u32).cast(),
+                            (&mut sj as *mut i32).cast(),
+                            (&mut vsz as *mut u32).cast(),
+                            (&mut p_nh as *mut CUdeviceptr).cast(),
+                            (&mut p_ne as *mut CUdeviceptr).cast(),
+                            (&mut p_out2 as *mut CUdeviceptr).cast(),
+                            (&mut eps as *mut f32).cast(),
+                            (&mut ef_v as *mut i32).cast(),
+                            (&mut hb_v as *mut i32).cast(),
+                        ];
+                        check_cu(
+                            (ctx.api.cuLaunchKernel)(
+                                fns.mtp_concat_norm_chain,
+                                1,
+                                1,
+                                1,
+                                256,
+                                1,
+                                1,
+                                0,
+                                stream,
+                                args_ch.as_mut_ptr(),
+                                core::ptr::null_mut(),
+                            ),
+                            "launch mtp_concat_norm_chain",
+                        )
+                        .unwrap();
+                    }
+                    ctx.sync_compute().unwrap();
+                    let mut r_bytes = vec![0u8; NC_DIM * 4];
+                    let mut g_bytes = vec![0u8; NC_DIM * 4];
+                    d_ref.copy_to_host_bytes(&mut r_bytes).unwrap();
+                    d_got.copy_to_host_bytes(&mut g_bytes).unwrap();
+                    assert_eq!(
+                        r_bytes, g_bytes,
+                        "0-ULP mismatch at ef={ef} hb={hb} step_j={step_j}"
+                    );
+                    let mut id_bytes = [0u8; 16];
+                    d_ids.copy_to_host_bytes(&mut id_bytes).unwrap();
+                    assert_eq!(
+                        u32::from_le_bytes([id_bytes[0], id_bytes[1], id_bytes[2], id_bytes[3]]),
+                        toks[0]
+                    );
+                }
+            }
+        }
+
+        // Out-of-bounds token ID (`tiny_vocab` and `0xFFFF_FFFF`): must NOT dereference past `d_emb`
+        // under `compute-sanitizer --tool memcheck --padding 65536`, and must leave `d_ids[1]` intact!
+        d_ids
+            .copy_from_host_bytes(bytes_u32(&[5u32, 0xFFFF_FFFF, tiny_vocab as u32, 0]))
+            .unwrap();
+        ctx.sync_compute().unwrap();
+        for step_j in [1i32, 2] {
+            unsafe {
+                let mut p_h = d_hbf16.ptr;
+                let mut p_emb = d_emb.ptr;
+                let mut p_ids = d_ids.ptr;
+                let mut cur_tok = 5u32;
+                let mut sj = step_j;
+                let mut vsz = tiny_vocab as u32;
+                let mut p_nh = d_nh.ptr;
+                let mut p_ne = d_ne.ptr;
+                let mut p_out2 = d_got.ptr;
+                let mut eps = NC_EPS_RMS;
+                let mut ef_v = 1i32;
+                let mut hb_v = 1i32;
+                let mut args_ch: [*mut c_void; 12] = [
+                    (&mut p_h as *mut CUdeviceptr).cast(),
+                    (&mut p_emb as *mut CUdeviceptr).cast(),
+                    (&mut p_ids as *mut CUdeviceptr).cast(),
+                    (&mut cur_tok as *mut u32).cast(),
+                    (&mut sj as *mut i32).cast(),
+                    (&mut vsz as *mut u32).cast(),
+                    (&mut p_nh as *mut CUdeviceptr).cast(),
+                    (&mut p_ne as *mut CUdeviceptr).cast(),
+                    (&mut p_out2 as *mut CUdeviceptr).cast(),
+                    (&mut eps as *mut f32).cast(),
+                    (&mut ef_v as *mut i32).cast(),
+                    (&mut hb_v as *mut i32).cast(),
+                ];
+                check_cu(
+                    (ctx.api.cuLaunchKernel)(
+                        fns.mtp_concat_norm_chain,
+                        1,
+                        1,
+                        1,
+                        256,
+                        1,
+                        1,
+                        0,
+                        stream,
+                        args_ch.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ),
+                    "launch oob-clamped mtp_concat_norm_chain",
+                )
+                .unwrap();
+            }
+        }
+        ctx.sync_compute().unwrap();
+        let mut id_bytes = [0u8; 16];
+        d_ids.copy_to_host_bytes(&mut id_bytes).unwrap();
+        assert_eq!(
+            u32::from_le_bytes([id_bytes[4], id_bytes[5], id_bytes[6], id_bytes[7]]),
+            0xFFFF_FFFF
+        );
+        assert_eq!(
+            u32::from_le_bytes([id_bytes[8], id_bytes[9], id_bytes[10], id_bytes[11]]),
+            tiny_vocab as u32
+        );
+        if std::env::var("NC_1421_SAN_PLANT_OOB").as_deref() == Ok("1") {
+            unsafe {
+                let mut p_h = d_hbf16.ptr;
+                let mut p_emb = d_emb.ptr;
+                let mut p_ids = d_ids.ptr;
+                let mut cur_tok = 5u32;
+                let mut sj = 8i32; // >= 32 B past 16 B exact-size `d_ids` -> memcheck rc == 77!
+                let mut vsz = tiny_vocab as u32;
+                let mut p_nh = d_nh.ptr;
+                let mut p_ne = d_ne.ptr;
+                let mut p_out2 = d_got.ptr;
+                let mut eps = NC_EPS_RMS;
+                let mut ef_v = 1i32;
+                let mut hb_v = 1i32;
+                let mut args_ch: [*mut c_void; 12] = [
+                    (&mut p_h as *mut CUdeviceptr).cast(),
+                    (&mut p_emb as *mut CUdeviceptr).cast(),
+                    (&mut p_ids as *mut CUdeviceptr).cast(),
+                    (&mut cur_tok as *mut u32).cast(),
+                    (&mut sj as *mut i32).cast(),
+                    (&mut vsz as *mut u32).cast(),
+                    (&mut p_nh as *mut CUdeviceptr).cast(),
+                    (&mut p_ne as *mut CUdeviceptr).cast(),
+                    (&mut p_out2 as *mut CUdeviceptr).cast(),
+                    (&mut eps as *mut f32).cast(),
+                    (&mut ef_v as *mut i32).cast(),
+                    (&mut hb_v as *mut i32).cast(),
+                ];
+                let _ = (ctx.api.cuLaunchKernel)(
+                    fns.mtp_concat_norm_chain,
+                    1,
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    stream,
+                    args_ch.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                );
+                let _ = ctx.sync_compute();
+            }
+        }
+        eprintln!("[#1421 KERNEL] 0-ULP 12/12 + OOB bounds-clamp 2/2 PASS");
+    }
+
+    /// Issue `#1421`: Full real-weights `RTX PRO 5000` `0-ULP` edge/state/fault audit + `N=6`
+    /// 3-Arm (`A` legacy, `B` `#1421` 1-sync GPU chain, `C` skip-margin control) ABBA benchmark.
+    #[test]
+    #[ignore]
+    fn gpu_1421_nc_mtp_gpu_chain_real_0ulp_and_abba() {
+        let dir = std::env::var("NC_TEST_WEIGHTS_DIR")
+            .unwrap_or_else(|_| "./weights/nemochonk-nano-95b-a7b-preview".to_string());
+        let suite = std::env::var("NC_1421_SUITE").unwrap_or_else(|_| "all".to_string());
+        let ctx_len: usize = std::env::var("LEANSONIC_CTX")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(66_560);
+        let n_pairs: usize = std::env::var("NC_1421_PAIRS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let gen_len: usize = std::env::var("NC_1421_GEN")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(256);
+
+        let mut eng =
+            NemoChonkGpuEngine::load_from_dir(Path::new(&dir), ctx_len).expect("load NemoChonk");
+        if suite == "offload_ctrl" {
+            assert!(eng.is_offloaded(), "offload_ctrl expects offloaded SKU");
+        } else {
+            assert!(!eng.is_offloaded(), "#1421 targets full-resident C=1");
+        }
+        assert!(eng.kv_int8, "#1421 requires LEANSONIC_NC_KV_INT8=1");
+        assert!(eng.has_native_mtp(), "#1421 requires native MTP");
+        let vram_start = eng.free_vram_bytes().expect("vram start");
+
+        let tok =
+            tekken::TekkenTokenizer::load_from_dir(Path::new(&dir)).expect("load Tekken tokenizer");
+        let conv_base = "Explain the engineering tradeoffs between dense attention, sliding window attention, and dynamic sparse attention for long-context inference on Blackwell GPUs. ";
+        let json_base = "Generate a valid JSON array of 20 server inventory entries with fields id, host, gpu, vram_gb, region, status, and cost_usd. Output JSON only. ";
+        let build_prompt = |base: &str, target_len: usize| -> Vec<u32> {
+            let chunk = tok.encode_ordinary(base);
+            let mut ids = Vec::with_capacity(target_len);
+            ids.push(1);
+            while ids.len() < target_len {
+                let take = (target_len - ids.len()).min(chunk.len());
+                ids.extend_from_slice(&chunk[..take]);
+            }
+            ids
+        };
+
+        // 1. Exhaustive 0-ULP edge, state & planted-fault audit (`suite == "all" || suite == "parity"`)
+        if suite == "all" || suite == "parity" {
+            let p_short = build_prompt(conv_base, 128);
+            let p_cross2048 = build_prompt(conv_base, 2042);
+            let p_repeat = {
+                let mut v = vec![1u32];
+                let pat = tok.encode_ordinary("{\"id\":1,\"status\":\"ok\"},");
+                while v.len() < 160 {
+                    let take = (160 - v.len()).min(pat.len());
+                    v.extend_from_slice(&pat[..take]);
+                }
+                v
+            };
+            let p_tail = build_prompt(conv_base, ctx_len.saturating_sub(14));
+
+            type EdgeCase<'a> = (&'a str, &'a [u32], usize, usize, bool, bool);
+            let edge_cases: Vec<EdgeCase<'_>> = vec![
+                ("rem1_d3", &p_short, 3, 1, false, true),
+                ("rem2_d3", &p_short, 3, 2, false, true),
+                ("rem3_d3_eff2", &p_short, 3, 3, false, true),
+                ("rem4_d3_eff3", &p_short, 3, 4, false, true),
+                ("rem5_d3", &p_short, 3, 5, false, true),
+                ("short_d2_graph_on", &p_short, 2, 32, false, true),
+                ("short_d3_graph_on", &p_short, 3, 48, false, true),
+                ("short_d3_graph_off", &p_short, 3, 48, false, false),
+                ("cross_2048_d3", &p_cross2048, 3, 32, false, true),
+                ("pattern_to_mtp_d3", &p_repeat, 3, 64, true, true),
+                ("ctx_tail_d3", &p_tail, 3, 13, false, true),
+            ];
+
+            for (name, prm, depth, max_new, pat_on, vgraph_on) in edge_cases {
+                eng.set_mtp_depth(depth);
+                eng.set_mtp_adaptive_tau(0.0);
+                eng.set_pattern_extrap(pat_on);
+                eng.set_use_verify_graph(vgraph_on);
+
+                // Prefill once and snapshot post-prefill state (66 GDP/conv/last_h regions + MTP KV)
+                // so all arms (A1, A2, B1, B2, C1) start decode from a 100% bit-identical state
+                // without `moe_grouped_w2_tc` macro-prefill `atomicAdd` jitter on >= 512-tok prompts,
+                // while also exercising both `DualSlotReplay` parities across consecutive runs.
+                let f0 = if prm.len() > NC_DSA_TOPK {
+                    eng.prefill_macro_chunked(prm, true).unwrap()
+                } else {
+                    eng.prefill_tokens_with_mtp(prm).unwrap()
+                };
+                let snap = eng.snapshot_prefix_state(prm).unwrap();
+                let snap_mtp_pos = eng.mtp_kv_pos;
+                let mtp_kv_len = (snap_mtp_pos + 1).min(ctx_len);
+                let (snap_mtp_k, snap_mtp_ks, snap_mtp_v, snap_mtp_vs, snap_mtp_ik, snap_mtp_iks) = {
+                    let mtp = eng.mtp.as_ref().unwrap();
+                    let mut k = vec![0u8; mtp_kv_len * 256];
+                    let mut ks = vec![0u8; mtp_kv_len * 4];
+                    let mut v = vec![0u8; mtp_kv_len * 256];
+                    let mut vs = vec![0u8; mtp_kv_len * 4];
+                    let mut ik = vec![0u8; mtp_kv_len * 128];
+                    let mut iks = vec![0u8; mtp_kv_len * 4];
+                    let copy_sub = |src: &DeviceBuf, dst: &mut [u8]| unsafe {
+                        check_cu(
+                            (eng.ctx.api.cuMemcpyDtoH_v2)(
+                                dst.as_mut_ptr().cast(),
+                                src.ptr,
+                                dst.len(),
+                            ),
+                            "DtoH(mtp_parity_snap)",
+                        )
+                        .unwrap();
+                    };
+                    copy_sub(&mtp.kv.k_cache, &mut k);
+                    copy_sub(mtp.kv.k_scale.as_ref().unwrap(), &mut ks);
+                    copy_sub(&mtp.kv.v_cache, &mut v);
+                    copy_sub(mtp.kv.v_scale.as_ref().unwrap(), &mut vs);
+                    copy_sub(&mtp.kv.idx_k_cache, &mut ik);
+                    copy_sub(mtp.kv.idx_k_scale.as_ref().unwrap(), &mut iks);
+                    (k, ks, v, vs, ik, iks)
+                };
+
+                type StateSnap = (Vec<u32>, bool, NcMtpStats, Vec<u8>, Vec<u8>, u32, Vec<u8>);
+                let run_state =
+                    |eng: &mut NemoChonkGpuEngine, chain_mode: u8, stop: &[u32]| -> StateSnap {
+                        eng.restore_prefix_snapshot(&snap).unwrap();
+                        eng.mtp_kv_pos = snap_mtp_pos;
+                        {
+                            let mtp = eng.mtp.as_ref().unwrap();
+                            mtp.kv
+                                .k_cache
+                                .copy_from_host_bytes_fenced(&snap_mtp_k)
+                                .unwrap();
+                            mtp.kv
+                                .k_scale
+                                .as_ref()
+                                .unwrap()
+                                .copy_from_host_bytes_fenced(&snap_mtp_ks)
+                                .unwrap();
+                            mtp.kv
+                                .v_cache
+                                .copy_from_host_bytes_fenced(&snap_mtp_v)
+                                .unwrap();
+                            mtp.kv
+                                .v_scale
+                                .as_ref()
+                                .unwrap()
+                                .copy_from_host_bytes_fenced(&snap_mtp_vs)
+                                .unwrap();
+                            mtp.kv
+                                .idx_k_cache
+                                .copy_from_host_bytes_fenced(&snap_mtp_ik)
+                                .unwrap();
+                            mtp.kv
+                                .idx_k_scale
+                                .as_ref()
+                                .unwrap()
+                                .copy_from_host_bytes_fenced(&snap_mtp_iks)
+                                .unwrap();
+                        }
+                        eng.ctx.sync_compute().unwrap();
+                        eng.set_mtp_gpu_chain_mode(chain_mode);
+                        let cancel = AtomicBool::new(false);
+                        let mut out = Vec::new();
+                        let (_n, stopped, st) = eng
+                            .decode_mtp_streaming(
+                                f0,
+                                max_new,
+                                stop,
+                                NcRollbackMode::DualSlotReplay,
+                                &cancel,
+                                |t| out.push(t),
+                            )
+                            .unwrap();
+                        let mut gdp0 = vec![0u8; 4096];
+                        eng.gdp_states[0].copy_to_host_bytes(&mut gdp0).unwrap();
+                        let mut conv0 = vec![0u8; 4096];
+                        eng.gdp_conv_states[0]
+                            .copy_to_host_bytes(&mut conv0)
+                            .unwrap();
+                        let (next_tok, logits_sample) = if eng.pos + 1 < eng.max_ctx {
+                            let last_t = *out.last().unwrap_or(&f0);
+                            let nt = eng.forward_token(last_t, true).unwrap().unwrap_or(0);
+                            let mut lg = vec![0u8; 4096];
+                            eng.logits_f32.copy_to_host_bytes(&mut lg).unwrap();
+                            (nt, lg)
+                        } else {
+                            (0, Vec::new())
+                        };
+                        (out, stopped, st, gdp0, conv0, next_tok, logits_sample)
+                    };
+
+                let a1 = run_state(&mut eng, 0, &[]);
+                let a2 = run_state(&mut eng, 0, &[]);
+                let b1 = run_state(&mut eng, 1, &[]);
+                let b2 = run_state(&mut eng, 1, &[]);
+                let c1 = run_state(&mut eng, 2, &[]);
+                assert_eq!(a1.0, a2.0, "A/A tokens mismatch on {name}");
+                assert_eq!(b1.0, b2.0, "B/B tokens mismatch on {name}");
+                assert_eq!(a1.0, b1.0, "A/B tokens 0-ULP mismatch on {name}");
+                assert_eq!(a1.0, c1.0, "A/C tokens 0-ULP mismatch on {name}");
+                assert_eq!(a1.1, b1.1, "A/B stop flag mismatch on {name}");
+                assert_eq!(
+                    a1.2.total_drafted, b1.2.total_drafted,
+                    "drafted mismatch on {name}"
+                );
+                assert_eq!(
+                    a1.2.total_accepted, b1.2.total_accepted,
+                    "accepted mismatch on {name}"
+                );
+                assert_eq!(a1.3, b1.3, "A/B GDP state 0-ULP mismatch on {name}");
+                assert_eq!(a1.4, b1.4, "A/B GDP conv 0-ULP mismatch on {name}");
+                assert_eq!(a1.5, b1.5, "A/B next token 0-ULP mismatch on {name}");
+                assert_eq!(a1.6, b1.6, "A/B next logits 0-ULP mismatch on {name}");
+                eprintln!(
+                    "  [#1421 0-ULP PASS] {name:<20} len={} drafted={} accepted={} swap={} replay={}",
+                    b1.0.len(),
+                    b1.2.total_drafted,
+                    b1.2.total_accepted,
+                    b1.2.swap_commits,
+                    b1.2.replay_commits
+                );
+
+                // Also test EOS stop mid-sequence on `short_d3_graph_on`
+                if name == "short_d3_graph_on" && a1.0.len() >= 10 {
+                    let stop_tok = a1.0[7];
+                    let sa = run_state(&mut eng, 0, &[stop_tok]);
+                    let sb = run_state(&mut eng, 1, &[stop_tok]);
+                    assert!(sa.1 && sb.1, "expected stop hit on {stop_tok}");
+                    assert_eq!(sa.0, sb.0, "EOS stop token sequence mismatch");
+                    eprintln!(
+                        "  [#1421 EOS STOP PASS] stopped cleanly at len={}",
+                        sb.0.len()
+                    );
+                }
+            }
+
+            // Cancel + resume check
+            {
+                eng.set_mtp_depth(3);
+                eng.set_pattern_extrap(false);
+                eng.set_use_verify_graph(true);
+                eng.set_mtp_gpu_chain_mode(1);
+                let f0 = eng.prefill_tokens_with_mtp(&p_short).unwrap();
+                let cancel = AtomicBool::new(false);
+                let mut part = Vec::new();
+                let _ = eng
+                    .decode_mtp_streaming(
+                        f0,
+                        32,
+                        &[],
+                        NcRollbackMode::DualSlotReplay,
+                        &cancel,
+                        |t| {
+                            part.push(t);
+                            if part.len() == 9 {
+                                cancel.store(true, Ordering::Relaxed);
+                            }
+                        },
+                    )
+                    .unwrap();
+                assert!(!part.is_empty());
+                // Fresh session after cancel must still match Arm A 0-ULP!
+                eng.set_mtp_gpu_chain_mode(0);
+                let fa = eng.prefill_tokens_with_mtp(&p_short).unwrap();
+                let mut oa = Vec::new();
+                let _ = eng
+                    .decode_mtp_streaming(
+                        fa,
+                        24,
+                        &[],
+                        NcRollbackMode::DualSlotReplay,
+                        &AtomicBool::new(false),
+                        |t| oa.push(t),
+                    )
+                    .unwrap();
+                eng.set_mtp_gpu_chain_mode(1);
+                let fb = eng.prefill_tokens_with_mtp(&p_short).unwrap();
+                let mut ob = Vec::new();
+                let _ = eng
+                    .decode_mtp_streaming(
+                        fb,
+                        24,
+                        &[],
+                        NcRollbackMode::DualSlotReplay,
+                        &AtomicBool::new(false),
+                        |t| ob.push(t),
+                    )
+                    .unwrap();
+                assert_eq!(oa, ob, "post-cancel resume 0-ULP mismatch");
+                eprintln!("  [#1421 CANCEL+RESUME PASS] post-cancel 24-tok 0-ULP exact");
+            }
+
+            // Gate 5: Planted abnormal out-of-range token ID (`262144` at slot 1, `0xFFFFFFFF` at slot 3)
+            // MUST return `Err(...)` without crashing CUDA context, and subsequent clean run MUST pass!
+            for &(slot, bad_id) in &[(1usize, NC_VOCAB as u32), (3usize, 0xFFFF_FFFFu32)] {
+                eng.set_mtp_depth(3);
+                eng.set_pattern_extrap(false);
+                eng.set_use_verify_graph(true);
+                eng.set_mtp_gpu_chain_mode(1);
+                let f0 = eng.prefill_tokens_with_mtp(&p_short).unwrap();
+                // Warm 2 steps first so verify_graphs[2][1][0..=1] are captured before injecting fault
+                let mut warm = Vec::new();
+                let _ = eng
+                    .decode_mtp_streaming(
+                        f0,
+                        8,
+                        &[],
+                        NcRollbackMode::DualSlotReplay,
+                        &AtomicBool::new(false),
+                        |t| warm.push(t),
+                    )
+                    .unwrap();
+                let f1 = eng.prefill_tokens_with_mtp(&p_short).unwrap();
+                eng.set_mtp_chain_fault_inject(Some((slot, bad_id)));
+                let err_res = eng.decode_mtp_streaming(
+                    f1,
+                    16,
+                    &[],
+                    NcRollbackMode::DualSlotReplay,
+                    &AtomicBool::new(false),
+                    |_| {},
+                );
+                eng.set_mtp_chain_fault_inject(None);
+                assert!(
+                    err_res.is_err(),
+                    "expected Err on planted OOB token id {bad_id} at slot {slot}"
+                );
+                eprintln!(
+                    "  [#1421 GATE5 FAULT PASS] slot={slot} bad_id={bad_id:#x} -> rejected cleanly: {}",
+                    err_res.unwrap_err()
+                );
+            }
+        }
+
+        // 2. Nsight Systems single-mode profile hook (`suite == "nsys_a" | "nsys_b" | "nsys_c"`)
+        if suite.starts_with("nsys_") {
+            let arm: u8 = match suite.as_str() {
+                "nsys_a" => 0,
+                "nsys_c" => 2,
+                _ => 1,
+            };
+            let plen: usize = std::env::var("NC_1421_NSYS_PLEN")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(512);
+            let prm = build_prompt(conv_base, plen);
+            eng.set_mtp_depth(3);
+            eng.set_mtp_adaptive_tau(0.0);
+            eng.set_pattern_extrap(false);
+            eng.set_use_verify_graph(true);
+            eng.set_mtp_gpu_chain_mode(arm);
+            // Initialize macro-prefill scratch at b_macro=512 (matching ABBA) + warm verify graphs
+            let _ = eng
+                .prefill_tokens_with_mtp(&prm[..512.min(prm.len())])
+                .unwrap();
+            let fw = if prm.len() > NC_DSA_TOPK {
+                eng.prefill_macro_chunked(&prm, true).unwrap()
+            } else {
+                eng.prefill_tokens_with_mtp(&prm).unwrap()
+            };
+            let _ = eng
+                .decode_mtp_streaming(
+                    fw,
+                    32,
+                    &[],
+                    NcRollbackMode::DualSlotReplay,
+                    &AtomicBool::new(false),
+                    |_| {},
+                )
+                .unwrap();
+            let f0 = if prm.len() > NC_DSA_TOPK {
+                eng.prefill_macro_chunked(&prm, true).unwrap()
+            } else {
+                eng.prefill_tokens_with_mtp(&prm).unwrap()
+            };
+            eng.ctx.sync_compute().unwrap();
+            // Bracket ONLY the timed decode window with `cuEventRecord` so nsys sqlite queries
+            // isolate exact per-round sync/copy counts and GPU idle gaps!
+            let mut ev_start: CUevent = core::ptr::null_mut();
+            let mut ev_stop: CUevent = core::ptr::null_mut();
+            unsafe {
+                check_cu((eng.ctx.api.cuEventCreate)(&mut ev_start, 0), "ev_start").unwrap();
+                check_cu((eng.ctx.api.cuEventCreate)(&mut ev_stop, 0), "ev_stop").unwrap();
+                check_cu(
+                    (eng.ctx.api.cuEventRecord)(ev_start, eng.ctx.compute_stream),
+                    "rec ev_start",
+                )
+                .unwrap();
+            }
+            let t0 = Instant::now();
+            let (em, _, st) = eng
+                .decode_mtp_streaming(
+                    f0,
+                    gen_len,
+                    &[],
+                    NcRollbackMode::DualSlotReplay,
+                    &AtomicBool::new(false),
+                    |_| {},
+                )
+                .unwrap();
+            let el = t0.elapsed().as_secs_f64();
+            unsafe {
+                check_cu(
+                    (eng.ctx.api.cuEventRecord)(ev_stop, eng.ctx.compute_stream),
+                    "rec ev_stop",
+                )
+                .unwrap();
+                check_cu((eng.ctx.api.cuEventSynchronize)(ev_stop), "sync ev_stop").unwrap();
+                let _ = (eng.ctx.api.cuEventDestroy_v2)(ev_start);
+                let _ = (eng.ctx.api.cuEventDestroy_v2)(ev_stop);
+            }
+            eprintln!(
+                "[#1421 NSYS arm={arm} P={plen} gen={em}] {:.2} tok/s | verify_steps={} drafted={} accepted={}",
+                em as f64 / el,
+                st.verify_steps,
+                st.total_drafted,
+                st.total_accepted
+            );
+            return;
+        }
+
+        // 3. N=6 Interleaved ABBA + Arm C comparison (`suite == "all" || suite == "abba" || suite == "offload_ctrl"`)
+        if suite == "all" || suite == "abba" || suite == "offload_ctrl" {
+            let is_offload_ctrl = suite == "offload_ctrl";
+            let filter = std::env::var("NC_1421_FILTER").unwrap_or_default();
+            let p512_conv = build_prompt(conv_base, 512);
+            let p512_json = build_prompt(json_base, 512);
+            let p16k_conv = build_prompt(conv_base, 16_384.min(ctx_len.saturating_sub(512)));
+            let p16k_json = build_prompt(json_base, 16_384.min(ctx_len.saturating_sub(512)));
+            let p64k_conv = build_prompt(conv_base, 65_536.min(ctx_len.saturating_sub(512)));
+            let p64k_json = build_prompt(json_base, 65_536.min(ctx_len.saturating_sub(512)));
+
+            type BenchCase<'a> = (&'a str, &'a [u32], usize, f32, bool, bool);
+            let cases: Vec<BenchCase<'_>> = vec![
+                ("512_conv_d3_g1", &p512_conv, 3, 0.0, false, true),
+                ("512_conv_d3_g0", &p512_conv, 3, 0.0, false, false),
+                ("512_conv_d2_g1", &p512_conv, 2, 0.0, false, true),
+                ("512_json_d3_g1", &p512_json, 3, 0.0, false, true),
+                ("16K_conv_d3_g1", &p16k_conv, 3, 0.0, false, true),
+                ("16K_json_d3_g1", &p16k_json, 3, 0.0, false, true),
+                ("64K_conv_d3_g1", &p64k_conv, 3, 0.0, false, true),
+                ("64K_conv_d3_g0", &p64k_conv, 3, 0.0, false, false),
+                ("64K_conv_d2_g1", &p64k_conv, 2, 0.0, false, true),
+                ("64K_json_d3_g1", &p64k_json, 3, 0.0, false, true),
+                // Non-eligible controls
+                ("ctrl_512_json_pat1", &p512_json, 3, 0.0, true, true),
+                ("ctrl_512_conv_tau35", &p512_conv, 3, 3.5, false, true),
+                ("ctrl_512_conv_d1", &p512_conv, 1, 0.0, false, true),
+            ];
+
+            let med = |mut v: Vec<f64>| -> f64 {
+                v.sort_by(|a, b| a.total_cmp(b));
+                let n = v.len();
+                if n % 2 == 1 {
+                    v[n / 2]
+                } else {
+                    0.5 * (v[n / 2 - 1] + v[n / 2])
+                }
+            };
+
+            let mut ev0: CUevent = core::ptr::null_mut();
+            let mut ev1: CUevent = core::ptr::null_mut();
+            unsafe {
+                check_cu((eng.ctx.api.cuEventCreate)(&mut ev0, 0), "ev0").unwrap();
+                check_cu((eng.ctx.api.cuEventCreate)(&mut ev1, 0), "ev1").unwrap();
+            }
+
+            for (label, prm, depth, tau, pat_on, vgraph_on) in cases {
+                if !filter.is_empty() && !label.contains(&filter) {
+                    continue;
+                }
+                eng.set_mtp_depth(depth);
+                eng.set_mtp_adaptive_tau(tau);
+                eng.set_pattern_extrap(pat_on);
+                eng.set_use_verify_graph(vgraph_on);
+
+                // Prefill once + snapshot prefix state so ABBA measures identical starting KV/GDP state
+                // without re-prefilling 64K 18 times! Also record real TTFT per arm on 1 clean prefill.
+                let t_pf = Instant::now();
+                let f0 = if prm.len() > NC_DSA_TOPK {
+                    eng.prefill_macro_chunked(prm, true).unwrap()
+                } else {
+                    eng.prefill_tokens_with_mtp(prm).unwrap()
+                };
+                let ttft_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
+                let snap = eng.snapshot_prefix_state(prm).unwrap();
+                let snap_mtp_pos = eng.mtp_kv_pos;
+                let mut snap_last_h_norm = vec![0u8; NC_DIM * 2];
+                let mut snap_last_h_raw = vec![0u8; NC_DIM * 4];
+                eng.last_h_norm_bf16
+                    .copy_to_host_bytes(&mut snap_last_h_norm)
+                    .unwrap();
+                eng.last_h_raw_f32
+                    .copy_to_host_bytes(&mut snap_last_h_raw)
+                    .unwrap();
+                // Snapshot MTP KV cache (`0..=snap_mtp_pos`) so restored runs are 0-ULP identical!
+                let mtp_kv_len = (snap_mtp_pos + 1).min(ctx_len);
+                let (snap_mtp_k, snap_mtp_ks, snap_mtp_v, snap_mtp_vs, snap_mtp_ik, snap_mtp_iks) = {
+                    let mtp = eng.mtp.as_ref().unwrap();
+                    let mut k = vec![0u8; mtp_kv_len * 256];
+                    let mut ks = vec![0u8; mtp_kv_len * 4];
+                    let mut v = vec![0u8; mtp_kv_len * 256];
+                    let mut vs = vec![0u8; mtp_kv_len * 4];
+                    let mut ik = vec![0u8; mtp_kv_len * 128];
+                    let mut iks = vec![0u8; mtp_kv_len * 4];
+                    let copy_sub = |src: &DeviceBuf, dst: &mut [u8]| unsafe {
+                        check_cu(
+                            (eng.ctx.api.cuMemcpyDtoH_v2)(
+                                dst.as_mut_ptr().cast(),
+                                src.ptr,
+                                dst.len(),
+                            ),
+                            "DtoH(mtp_snap)",
+                        )
+                        .unwrap();
+                    };
+                    copy_sub(&mtp.kv.k_cache, &mut k);
+                    copy_sub(mtp.kv.k_scale.as_ref().unwrap(), &mut ks);
+                    copy_sub(&mtp.kv.v_cache, &mut v);
+                    copy_sub(mtp.kv.v_scale.as_ref().unwrap(), &mut vs);
+                    copy_sub(&mtp.kv.idx_k_cache, &mut ik);
+                    copy_sub(mtp.kv.idx_k_scale.as_ref().unwrap(), &mut iks);
+                    (k, ks, v, vs, ik, iks)
+                };
+                let run_arm = |eng: &mut NemoChonkGpuEngine,
+                               arm: u8|
+                 -> (Vec<u32>, f64, f64, f64, NcMtpStats) {
+                    eng.restore_prefix_snapshot(&snap).unwrap();
+                    eng.mtp_kv_pos = snap_mtp_pos;
+                    eng.pending_mtp_h.clear();
+                    eng.pending_mtp_toks.clear();
+                    eng.last_h_norm_bf16
+                        .copy_from_host_bytes_fenced(&snap_last_h_norm)
+                        .unwrap();
+                    eng.last_h_raw_f32
+                        .copy_from_host_bytes_fenced(&snap_last_h_raw)
+                        .unwrap();
+                    {
+                        let mtp = eng.mtp.as_ref().unwrap();
+                        mtp.kv
+                            .k_cache
+                            .copy_from_host_bytes_fenced(&snap_mtp_k)
+                            .unwrap();
+                        mtp.kv
+                            .k_scale
+                            .as_ref()
+                            .unwrap()
+                            .copy_from_host_bytes_fenced(&snap_mtp_ks)
+                            .unwrap();
+                        mtp.kv
+                            .v_cache
+                            .copy_from_host_bytes_fenced(&snap_mtp_v)
+                            .unwrap();
+                        mtp.kv
+                            .v_scale
+                            .as_ref()
+                            .unwrap()
+                            .copy_from_host_bytes_fenced(&snap_mtp_vs)
+                            .unwrap();
+                        mtp.kv
+                            .idx_k_cache
+                            .copy_from_host_bytes_fenced(&snap_mtp_ik)
+                            .unwrap();
+                        mtp.kv
+                            .idx_k_scale
+                            .as_ref()
+                            .unwrap()
+                            .copy_from_host_bytes_fenced(&snap_mtp_iks)
+                            .unwrap();
+                    }
+                    eng.ctx.sync_compute().unwrap();
+                    eng.set_mtp_gpu_chain_mode(arm);
+
+                    let mut toks = Vec::with_capacity(gen_len);
+                    let mut emit_ts = Vec::with_capacity(gen_len);
+                    let stream = eng.ctx.compute_stream;
+                    unsafe {
+                        check_cu((eng.ctx.api.cuEventRecord)(ev0, stream), "rec ev0").unwrap();
+                    }
+                    let t0 = Instant::now();
+                    let mut prev_t = t0;
+                    let (_em, _stop, st) = eng
+                        .decode_mtp_streaming(
+                            f0,
+                            gen_len,
+                            &[],
+                            NcRollbackMode::DualSlotReplay,
+                            &AtomicBool::new(false),
+                            |tid| {
+                                let now = Instant::now();
+                                emit_ts.push((now - prev_t).as_secs_f64() * 1000.0);
+                                prev_t = now;
+                                toks.push(tid);
+                            },
+                        )
+                        .unwrap();
+                    let wall_s = t0.elapsed().as_secs_f64();
+                    unsafe {
+                        check_cu((eng.ctx.api.cuEventRecord)(ev1, stream), "rec ev1").unwrap();
+                        check_cu((eng.ctx.api.cuEventSynchronize)(ev1), "sync ev1").unwrap();
+                    }
+                    let mut gpu_ms: f32 = 0.0;
+                    unsafe {
+                        check_cu(
+                            (eng.ctx.api.cuEventElapsedTime.unwrap())(&mut gpu_ms, ev0, ev1),
+                            "elapsed",
+                        )
+                        .unwrap();
+                    }
+                    let tps = toks.len() as f64 / wall_s;
+                    emit_ts.sort_by(|a, b| a.total_cmp(b));
+                    let p95_idx = ((emit_ts.len() as f64 * 0.95).ceil() as usize)
+                        .saturating_sub(1)
+                        .min(emit_ts.len().saturating_sub(1));
+                    let p95_itl = emit_ts.get(p95_idx).copied().unwrap_or(0.0);
+                    (toks, tps, gpu_ms as f64, p95_itl, st)
+                };
+
+                // Warmup + AA/BB/AB/AC 0-ULP check (captures verify graphs before timed ABBA)
+                let (ta1, _, _, _, _) = run_arm(&mut eng, 0);
+                let (ta2, _, _, _, _) = run_arm(&mut eng, 0);
+                let (tb1, _, _, _, stb) = run_arm(&mut eng, 1);
+                let (tb2, _, _, _, _) = run_arm(&mut eng, 1);
+                let (tc1, _, _, _, _) = run_arm(&mut eng, 2);
+                if !is_offload_ctrl {
+                    assert_eq!(ta1, ta2, "AA mismatch on {label}");
+                    assert_eq!(tb1, tb2, "BB mismatch on {label}");
+                    assert_eq!(ta1, tb1, "AB 0-ULP mismatch on {label}");
+                    assert_eq!(ta1, tc1, "AC 0-ULP mismatch on {label}");
+                }
+                let vram_pre = eng.free_vram_bytes().unwrap();
+
+                let mut a_tps = Vec::with_capacity(n_pairs);
+                let mut b_tps = Vec::with_capacity(n_pairs);
+                let mut c_tps = Vec::with_capacity(n_pairs);
+                let mut a_gpu = Vec::with_capacity(n_pairs);
+                let mut b_gpu = Vec::with_capacity(n_pairs);
+                let mut a_p95 = Vec::with_capacity(n_pairs);
+                let mut b_p95 = Vec::with_capacity(n_pairs);
+                let mut wins_ba = 0usize;
+                let mut wins_bc = 0usize;
+                for p in 0..n_pairs {
+                    let (ra, ga, pa, rb, gb, pb, rc) = if p % 2 == 0 {
+                        let (_, ra, ga, pa, _) = run_arm(&mut eng, 0);
+                        let (_, rc, _, _, _) = run_arm(&mut eng, 2);
+                        let (_, rb, gb, pb, _) = run_arm(&mut eng, 1);
+                        (ra, ga, pa, rb, gb, pb, rc)
+                    } else {
+                        let (_, rb, gb, pb, _) = run_arm(&mut eng, 1);
+                        let (_, rc, _, _, _) = run_arm(&mut eng, 2);
+                        let (_, ra, ga, pa, _) = run_arm(&mut eng, 0);
+                        (ra, ga, pa, rb, gb, pb, rc)
+                    };
+                    if rb > ra {
+                        wins_ba += 1;
+                    }
+                    if rb > rc {
+                        wins_bc += 1;
+                    }
+                    a_tps.push(ra);
+                    b_tps.push(rb);
+                    c_tps.push(rc);
+                    a_gpu.push(ga);
+                    b_gpu.push(gb);
+                    a_p95.push(pa);
+                    b_p95.push(pb);
+                }
+                let ma = med(a_tps);
+                let mb = med(b_tps);
+                let mc = med(c_tps);
+                let mga = med(a_gpu);
+                let mgb = med(b_gpu);
+                let mpa = med(a_p95);
+                let mpb = med(b_p95);
+                let vram_post = eng.free_vram_bytes().unwrap();
+                let vram_delta = vram_pre as i64 - vram_post as i64;
+                eprintln!(
+                    "[#1421 ABBA {label:<20}] A={ma:.2} | C={mc:.2} ({:+.2}%) | B={mb:.2} tok/s (B/A {:+.2}% [{wins_ba}/{n_pairs}], B/C {:+.2}% [{wins_bc}/{n_pairs}]) | GPU_ev {mga:.2}->{mgb:.2} ms ({:+.2}%) | p95_ITL {mpa:.3}->{mpb:.3} ms ({:+.2}%) | TTFT={ttft_ms:.1} ms | steps={} acc={}/{} | vram_delta={vram_delta:+} B",
+                    (mc - ma) / ma * 100.0,
+                    (mb - ma) / ma * 100.0,
+                    (mb - mc) / mc * 100.0,
+                    (mgb - mga) / mga * 100.0,
+                    (mpb - mpa) / mpa * 100.0,
+                    stb.verify_steps,
+                    stb.total_accepted,
+                    stb.total_drafted,
+                );
+                assert_eq!(
+                    vram_delta, 0,
+                    "#1421 decode VRAM delta must be 0 B on {label}"
+                );
+            }
+            unsafe {
+                let _ = (eng.ctx.api.cuEventDestroy_v2)(ev0);
+                let _ = (eng.ctx.api.cuEventDestroy_v2)(ev1);
+            }
+        }
+
+        let vram_end = eng.free_vram_bytes().expect("vram end");
+        eprintln!(
+            "[#1421 VRAM] start_free={:.2} MiB -> end_free={:.2} MiB | pinned_payload={} B (1x 4096 B host page, +0 B device VRAM)",
+            vram_start as f64 / (1024.0 * 1024.0),
+            vram_end as f64 / (1024.0 * 1024.0),
+            NC_MTP_CHAIN_PINNED_PAYLOAD_BYTES_1421_SSOT,
+        );
     }
 }

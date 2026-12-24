@@ -24,6 +24,7 @@ typedef unsigned long long uint64_t;
 namespace {
 
 static constexpr int kNcDim             = 3072;
+static constexpr int kNcVocab           = 262144;
 static constexpr int kNcGdpHeads        = 24;
 static constexpr int kNcGdpDk           = 128;
 static constexpr int kNcGdpDv           = 64;
@@ -1645,7 +1646,10 @@ extern "C" __global__ void nc_embed_wide_init_batch(
     if (b >= B) return;
     const int d = blockIdx.x * blockDim.x + threadIdx.x;
     if (d >= kNcDim) return;
-    const uint64_t tid = static_cast<uint64_t>(tok_ids[b]);
+    const uint32_t raw_tid = tok_ids[b];
+    const uint64_t tid = (raw_tid < static_cast<uint32_t>(kNcVocab))
+        ? static_cast<uint64_t>(raw_tid)
+        : 0ull;
     const float v = nc_bf16_to_f32(tok_embd[tid * kNcDim + d]);
     const int base = b * 3 * kNcDim + d;
     streams[base]              = v;
@@ -2694,6 +2698,72 @@ extern "C" __global__ void nc_mtp_concat_norm(
 ) {
     const int tid = threadIdx.x;
     const uint16_t* e_row = tok_embd + static_cast<uint64_t>(tok_id) * kNcDim;
+    const float* h_f32 = reinterpret_cast<const float*>(h_in);
+    const uint16_t* h_bf16 = reinterpret_cast<const uint16_t*>(h_in);
+    float hv[12], ev[12];
+    float sq_h = 0.0f, sq_e = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 12; ++i) {
+        const int d = i * 256 + tid;
+        const float h = h_is_bf16 ? nc_bf16_to_f32(h_bf16[d]) : h_f32[d];
+        const float e = nc_bf16_to_f32(e_row[d]);
+        hv[i] = h;
+        ev[i] = e;
+        sq_h = fmaf(h, h, sq_h);
+        sq_e = fmaf(e, e, sq_e);
+    }
+    sq_h = nc_warp_sum(sq_h);
+    sq_e = nc_warp_sum(sq_e);
+    __shared__ float sm_h[8], sm_e[8];
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    if (lane == 0) { sm_h[warp] = sq_h; sm_e[warp] = sq_e; }
+    __syncthreads();
+    float th = (lane < 8) ? sm_h[lane] : 0.0f;
+    float te = (lane < 8) ? sm_e[lane] : 0.0f;
+    const float inv_h = rsqrtf(nc_warp_sum(th) * (1.0f / static_cast<float>(kNcDim)) + eps);
+    const float inv_e = rsqrtf(nc_warp_sum(te) * (1.0f / static_cast<float>(kNcDim)) + eps);
+    uint16_t* dst_h = out_6144_bf16 + (e_first ? kNcDim : 0);
+    uint16_t* dst_e = out_6144_bf16 + (e_first ? 0 : kNcDim);
+    #pragma unroll
+    for (int i = 0; i < 12; ++i) {
+        const int d = i * 256 + tid;
+        dst_h[d] = nc_f32_to_bf16_rn(hv[i] * inv_h * nc_bf16_to_f32(norm_h[d]));
+        dst_e[d] = nc_f32_to_bf16_rn(ev[i] * inv_e * nc_bf16_to_f32(norm_e[d]));
+    }
+}
+
+// Issue #1421: Device-chained MTP input fusion for fixed-depth (`d in {2, 3}`, `tau = 0`) native MTP.
+// - `step_j == 0`: consumes `cur_tok` passed by value AND thread 0 stores `tok_ids_dev[0] = cur_tok`.
+// - `step_j > 0`: reads `tok_ids_dev[step_j]` directly from device memory (written by step `step_j - 1`).
+// - Bounds-checks `raw_tok < vocab_size` BEFORE dereferencing `tok_embd` (leaving `tok_ids_dev[step_j]`
+//   intact so post-verify pinned D2H validation deterministically rejects any abnormal ID as an error).
+extern "C" __global__ void nc_mtp_concat_norm_chain(
+    const void* __restrict__ h_in,         // [3072] F32 (or BF16 if h_is_bf16 != 0)
+    const uint16_t* __restrict__ tok_embd, // [vocab, 3072] BF16
+    uint32_t* __restrict__ tok_ids_dev,    // prefill_tok_ids_dev [>= 4]
+    uint32_t cur_tok,                      // host current token ID (used at step_j == 0)
+    int step_j,                            // 0..2
+    uint32_t vocab_size,                   // 262144
+    const uint16_t* __restrict__ norm_h,   // [3072] BF16
+    const uint16_t* __restrict__ norm_e,   // [3072] BF16
+    uint16_t* __restrict__ out_6144_bf16,  // [6144] BF16
+    float eps,
+    int e_first,
+    int h_is_bf16
+) {
+    const int tid = threadIdx.x;
+    uint32_t raw_tok;
+    if (step_j == 0) {
+        raw_tok = cur_tok;
+        if (tid == 0) {
+            tok_ids_dev[0] = cur_tok;
+        }
+    } else {
+        raw_tok = tok_ids_dev[step_j];
+    }
+    const uint32_t safe_tok = (raw_tok < vocab_size) ? raw_tok : 0u;
+    const uint16_t* e_row = tok_embd + static_cast<uint64_t>(safe_tok) * kNcDim;
     const float* h_f32 = reinterpret_cast<const float*>(h_in);
     const uint16_t* h_bf16 = reinterpret_cast<const uint16_t*>(h_in);
     float hv[12], ev[12];

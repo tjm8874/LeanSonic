@@ -2873,6 +2873,46 @@ pub const fn resolve_step_in_budget_1414_ir(step: u64, limit: u64) -> bool {
     ((step) < (limit))
 }
 
+/// SSOT #1421: effective fixed MTP draft depth min(cfg_depth, rem_tokens - 1, 3).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_mtp_chain_effective_depth_1421_ir(cfg_depth: u64, rem_tokens: u64) -> u64 {
+    ({ let _a = ({ let _a = cfg_depth; let _b = (rem_tokens).saturating_sub(1u64); if _a <= _b { _a } else { _b } }); let _b = 3u64; if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1421: slot index j + 1 in prefill_tok_ids_dev written by MTP draft step j.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_mtp_chain_draft_out_slot_1421_ir(step_j: u64) -> u64 {
+    (step_j).saturating_add(1u64)
+}
+
+/// SSOT #1421: exact async pinned D2H byte count 4 * B for B = 1 + d token IDs.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_mtp_chain_copy_bytes_1421_ir(b: u64) -> u64 {
+    (4u64).saturating_mul(b)
+}
+
+/// SSOT #1421: validates tok_id < vocab_size before/after GPU-chained MTP embedding lookup.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_mtp_chain_tok_id_valid_1421_ir(tok_id: u64, vocab_size: u64) -> bool {
+    ((tok_id) < (vocab_size))
+}
+
+/// SSOT #1421: fail-closed eligibility guard for 1-sync GPU-chained fixed-depth MTP draft -> verify.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_mtp_chain_eligible_1421_ir(enable: bool, used_pattern: bool, target_all_resident: bool, mtp_all_resident: bool, dense_is_nvfp4: bool, head_is_nvfp4: bool, cert_head_active: bool, kv_int8: bool, mtp_kv_int8: bool, is_dual_slot_replay: bool, tau_is_zero: bool, cur_tok_valid: bool, eff_depth: u64, pos0: u64, mtp_kv_pos: u64, max_ctx: u64, mtp_max_ctx: u64, ckpt_cap_b: u64, tok_ids_cap_bytes: u64, pinned_cap_bytes: u64, graph_ready_or_not_used: bool) -> bool {
+    (enable && ((!(used_pattern)) && (target_all_resident && (mtp_all_resident && (dense_is_nvfp4 && (head_is_nvfp4 && ((!(cert_head_active)) && (kv_int8 && (mtp_kv_int8 && (is_dual_slot_replay && (tau_is_zero && (cur_tok_valid && (((2u64) <= (eff_depth)) && (((eff_depth) <= (3u64)) && ((((pos0).saturating_add((1u64).saturating_add(eff_depth))) <= (max_ctx)) && ((((mtp_kv_pos).saturating_add(eff_depth)) <= (mtp_max_ctx)) && ((((1u64).saturating_add(eff_depth)) <= (ckpt_cap_b)) && ((((4u64).saturating_mul((1u64).saturating_add(eff_depth))) <= (tok_ids_cap_bytes)) && (((40u64) <= (pinned_cap_bytes)) && graph_ready_or_not_used)))))))))))))))))))
+}
+
 /// SSOT #1116: collision-free non-negative MTP CUDA-graph cache key.
 #[inline]
 #[rustfmt::skip]
