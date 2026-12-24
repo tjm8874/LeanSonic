@@ -131,6 +131,76 @@ pub fn nc_mtp_can_speculate(pos: usize, max_ctx: usize, kv_int8: bool) -> bool {
     nc_mtp_can_speculate_1285_ir(pos as u64, max_ctx as u64, kv_int8)
 }
 
+/// Issue `#1422`: `128 B` (`32 × u32`) by-value sparse-tile kernel argument (`#[repr(C)]`),
+/// matching `struct NcSparseTileArg1422` in `kernels/nemochonk_sm120.cu`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NcSparseTileArg1422 {
+    pub packed: [u32; crate::generated_spec::NC_SPARSE_TILE_MAX_TILES_1422_SSOT],
+}
+
+/// Issue `#1422`: Single linear pass over `allow_words` (`8,192 × u32`) packing all ascending
+/// non-zero 16-row tiles as `(tile_id << 16) | h16`. Returns `None` without truncation if `T == 0`
+/// or `T > 32` (or if `allow_words.len() != 8,192`).
+#[inline]
+pub fn build_sparse_tile_table_1422(allow_words: &[u32]) -> Option<(NcSparseTileArg1422, usize)> {
+    use crate::generated_low_ir::nc_sparse_tile_pack_1422_ir;
+    use crate::generated_spec::{
+        NC_SPARSE_TILE_MASK_WORDS_1422_SSOT, NC_SPARSE_TILE_MAX_TILES_1422_SSOT,
+    };
+    if allow_words.len() != NC_SPARSE_TILE_MASK_WORDS_1422_SSOT {
+        return None;
+    }
+    let mut arg = NcSparseTileArg1422::default();
+    let mut count = 0usize;
+    for (wi, &w) in allow_words.iter().enumerate() {
+        if w == 0 {
+            continue;
+        }
+        let lo = w & 0xFFFFu32;
+        if lo != 0 {
+            if count >= NC_SPARSE_TILE_MAX_TILES_1422_SSOT {
+                return None;
+            }
+            arg.packed[count] = nc_sparse_tile_pack_1422_ir((wi * 2) as u64, lo as u64) as u32;
+            count += 1;
+        }
+        let hi = w >> 16;
+        if hi != 0 {
+            if count >= NC_SPARSE_TILE_MAX_TILES_1422_SSOT {
+                return None;
+            }
+            arg.packed[count] = nc_sparse_tile_pack_1422_ir((wi * 2 + 1) as u64, hi as u64) as u32;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        None
+    } else {
+        Some((arg, count))
+    }
+}
+
+/// Issue `#1422`: CPU mirror of `#1381` / `#1422` FTZ-immune `u64` rank key (`-0 -> +0`,
+/// exclude `NaN` / `-Inf`, allow `+Inf`, tie -> smaller vocab ID) for out-of-timing 0-ULP checks.
+#[inline]
+pub fn nc_grammar_f32_to_u64_key_cpu_1422(val: f32, row_id: u32) -> u64 {
+    let mut u = val.to_bits();
+    if u == 0x8000_0000 {
+        u = 0;
+    }
+    let mag = u & 0x7FFF_FFFF;
+    if mag > 0x7F80_0000 || u == 0xFF80_0000 {
+        return 0;
+    }
+    let rank = if (u & 0x8000_0000) != 0 {
+        !u
+    } else {
+        u | 0x8000_0000
+    };
+    ((rank as u64) << 32) | ((!row_id) as u64)
+}
+
 /// Detects a `Mistral 5 / NemoChonk-Nano-95B` weights directory via `params.json`.
 pub fn is_nemochonk_dir(dir: &Path) -> bool {
     if let Ok(cfg) = std::fs::read_to_string(dir.join("params.json")) {
@@ -314,6 +384,7 @@ struct NcKernelFns {
     nvfp4_gemv_batch_wshare: CUfunction,
     nvfp4_gemv_2r: CUfunction,
     nvfp4_gemv_2r_masked: CUfunction,
+    nvfp4_gemv_2r_sparse_tile_argmax_1422: CUfunction,
     argmax_stage2_margin: CUfunction,
     dequant_mxfp8_to_bf16: CUfunction,
     dequant_nvfp4_to_bf16: CUfunction,
@@ -431,6 +502,9 @@ impl NcKernelFns {
             nvfp4_gemv_batch_wshare: get_fn("nc_nvfp4_gemv_batch_wshare")?,
             nvfp4_gemv_2r: get_fn("nc_nvfp4_gemv_2r")?,
             nvfp4_gemv_2r_masked: get_fn("nc_nvfp4_gemv_2r_masked")?,
+            nvfp4_gemv_2r_sparse_tile_argmax_1422: get_fn(
+                "nc_nvfp4_gemv_2r_sparse_tile_argmax_1422",
+            )?,
             argmax_stage2_margin: get_fn("nc_argmax_stage2_margin")?,
             dequant_mxfp8_to_bf16: get_fn("nc_dequant_mxfp8_to_bf16")?,
             dequant_nvfp4_to_bf16: get_fn("nc_dequant_nvfp4_to_bf16")?,
@@ -2979,6 +3053,341 @@ impl NemoChonkGpuEngine {
             (t3 - t2).as_nanos() as u64,
             (t4 - t3).as_nanos() as u64,
         ))
+    }
+
+    /// Issue `#1422`: Fail-closed eligibility check for the 128 B sparse-tile fused NVFP4
+    /// projection + `u64` rank-key argmax kernel (`1 <= T <= 32`, `!force_all_warps`, exact count
+    /// consistency `built_tiles == 16384 - empty_ctas`, effective `output_weight=nvfp4`).
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn nvfp4_sparse_tile_eligible(
+        &self,
+        allow_words_len: usize,
+        active_pairs: usize,
+        empty_ctas: usize,
+        built_tiles: usize,
+        enabled: bool,
+        base_1406_enabled: bool,
+        normal_visible_step: bool,
+        force_all_warps: bool,
+    ) -> bool {
+        let base_ok =
+            self.nvfp4_masked_lmhead_eligible(allow_words_len, active_pairs, base_1406_enabled);
+        crate::generated_low_ir::nc_sparse_tile_eligible_1422_ir(
+            enabled,
+            base_ok,
+            normal_visible_step,
+            force_all_warps,
+            self.is_output_weight_nvfp4(),
+            NC_VOCAB as u64,
+            allow_words_len as u64,
+            empty_ctas as u64,
+            built_tiles as u64,
+            self.dsa_out_bf16.byte_len as u64,
+            self.dsa_out_bf16.ptr % 8,
+        )
+    }
+
+    /// Issue `#1422`: Single-kernel fused sparse-tile NVFP4 LM Head projection + FTZ-immune `u64`
+    /// rank-key argmax (`+0 B` device VRAM, `0 B` explicit mask H2D, `<= 256 B` D2H, `logits_valid = false`).
+    ///
+    /// Caller MUST have already enqueued `forward_token(cur, false)` on `compute_stream` (producing
+    /// `self.x_buf` and retiring the last layer's `dsa_out_bf16` strictly earlier on `compute_stream`).
+    /// Passing `sync_before_launch = false` avoids a pre-launch host stall, letting CPU sparse-tile
+    /// table construction overlap with the 40-block forward pass.
+    ///
+    /// Returns `(chosen_id, d2h_bytes, launch_and_wait_ns, d2h_ns, cpu_ns, gpu_event_ns)`.
+    #[allow(clippy::type_complexity)]
+    pub fn grammar_sparse_tile_nvfp4_lmhead_argmax_u64(
+        &self,
+        tiles: &NcSparseTileArg1422,
+        tile_count: usize,
+        eos_id: u32,
+        sync_before_launch: bool,
+        measure_gpu_event: bool,
+    ) -> Result<(u32, u64, u64, u64, u64, u64), String> {
+        use crate::generated_low_ir::{
+            nc_grammar_decode_u64_key_1381_ir, nc_sparse_tile_d2h_bytes_1422_ir,
+        };
+        use crate::generated_spec::NC_SPARSE_TILE_MAX_TILES_1422_SSOT;
+        use std::time::Instant;
+
+        let NcLinearPtr::Nvfp4 {
+            data,
+            scale,
+            scale2,
+        } = self.output_weight.as_ptr()
+        else {
+            return Err(
+                "grammar_sparse_tile_nvfp4_lmhead_argmax_u64 requires effective output_weight=nvfp4"
+                    .to_string(),
+            );
+        };
+        if tile_count == 0 || tile_count > NC_SPARSE_TILE_MAX_TILES_1422_SSOT {
+            return Err(format!(
+                "grammar_sparse_tile_nvfp4_lmhead_argmax_u64 invalid tile_count={tile_count}"
+            ));
+        }
+        let d2h_bytes = nc_sparse_tile_d2h_bytes_1422_ir(tile_count as u64) as usize;
+        if d2h_bytes > self.dsa_out_bf16.byte_len || !self.dsa_out_bf16.ptr.is_multiple_of(8) {
+            return Err("grammar_sparse_tile_nvfp4_lmhead_argmax_u64 out buffer invalid".into());
+        }
+        if sync_before_launch {
+            self.ctx.sync_compute()?;
+        }
+
+        let mut ev0: CUevent = core::ptr::null_mut();
+        let mut ev1: CUevent = core::ptr::null_mut();
+        if measure_gpu_event {
+            unsafe {
+                check_cu((self.ctx.api.cuEventCreate)(&mut ev0, 0), "1422 ev0")?;
+                check_cu((self.ctx.api.cuEventCreate)(&mut ev1, 0), "1422 ev1")?;
+            }
+        }
+
+        let t0 = Instant::now();
+        let mut p_d = data;
+        let mut p_s = scale;
+        let mut p_s2 = scale2;
+        let mut p_x = self.x_buf.ptr;
+        let mut tiles_arg = *tiles;
+        let mut p_out = self.dsa_out_bf16.ptr;
+        let mut p_dbg: CUdeviceptr = 0;
+        let mut pm = NC_VOCAB as i32;
+        let mut pk = NC_DIM as i32;
+        let mut args: [*mut c_void; 9] = [
+            (&mut p_d as *mut CUdeviceptr).cast(),
+            (&mut p_s as *mut CUdeviceptr).cast(),
+            (&mut p_s2 as *mut CUdeviceptr).cast(),
+            (&mut p_x as *mut CUdeviceptr).cast(),
+            (&mut tiles_arg as *mut NcSparseTileArg1422).cast(),
+            (&mut p_out as *mut CUdeviceptr).cast(),
+            (&mut p_dbg as *mut CUdeviceptr).cast(),
+            (&mut pm as *mut i32).cast(),
+            (&mut pk as *mut i32).cast(),
+        ];
+        unsafe {
+            if measure_gpu_event {
+                check_cu(
+                    (self.ctx.api.cuEventRecord)(ev0, self.ctx.compute_stream),
+                    "1422 rec ev0",
+                )?;
+            }
+            self.launch(
+                self.fns.nvfp4_gemv_2r_sparse_tile_argmax_1422,
+                (tile_count as u32, 1, 1),
+                (256, 1, 1),
+                &mut args,
+                self.ctx.compute_stream,
+            )?;
+            if measure_gpu_event {
+                check_cu(
+                    (self.ctx.api.cuEventRecord)(ev1, self.ctx.compute_stream),
+                    "1422 rec ev1",
+                )?;
+            }
+        }
+        self.ctx.sync_compute()?;
+        let t1 = Instant::now();
+
+        let gpu_event_ns = if measure_gpu_event {
+            let mut ms: f32 = 0.0;
+            unsafe {
+                let res = (self.ctx.api.cuEventElapsedTime.unwrap())(&mut ms, ev0, ev1);
+                let _ = (self.ctx.api.cuEventDestroy_v2)(ev0);
+                let _ = (self.ctx.api.cuEventDestroy_v2)(ev1);
+                check_cu(res, "1422 elapsed")?;
+            }
+            (ms.max(0.0) as f64 * 1e6) as u64
+        } else {
+            0
+        };
+
+        let mut tile_keys = [0u64; NC_SPARSE_TILE_MAX_TILES_1422_SSOT];
+        let out_bytes: &mut [u8] = unsafe {
+            core::slice::from_raw_parts_mut(tile_keys.as_mut_ptr().cast::<u8>(), d2h_bytes)
+        };
+        self.dsa_out_bf16.copy_to_host_bytes(out_bytes)?;
+        let t2 = Instant::now();
+
+        let best_key = tile_keys[..tile_count].iter().copied().max().unwrap_or(0);
+        let chosen = nc_grammar_decode_u64_key_1381_ir(best_key, eos_id as u64) as u32;
+        let t3 = Instant::now();
+
+        Ok((
+            chosen,
+            d2h_bytes as u64,
+            (t1 - t0).as_nanos() as u64,
+            (t2 - t1).as_nanos() as u64,
+            (t3 - t2).as_nanos() as u64,
+            gpu_event_ns,
+        ))
+    }
+
+    /// Issue `#1422`: Out-of-timing step verification against full `nc_nvfp4_gemv_2r` on the exact
+    /// same `self.x_buf`. Verifies:
+    /// 1. Production call (`debug_logits_out = 0`) leaves poisoned `logits_f32` (`+Inf`) 100% untouched
+    ///    and ignores stale `0xFFFF_FFFF_FFFF_FFFF` poison in `dsa_out_bf16[T..64]`.
+    /// 2. Debug call (`debug_logits_out = self.logits_f32.ptr`) matches full `nc_nvfp4_gemv_2r` FP32
+    ///    raw bits `0-ULP` on EVERY allowed row, leaves every skipped pair untouched `+Inf`, matches
+    ///    EVERY per-tile `u64` partial key `0-bit`, and matches CPU ascending scan winning token ID!
+    pub fn debug_verify_nvfp4_sparse_tile_from_current_x(
+        &self,
+        allow_words: &[u32],
+        eos_id: u32,
+    ) -> Result<(u32, usize, usize), String> {
+        use crate::generated_low_ir::nc_sparse_tile_d2h_bytes_1422_ir;
+        use crate::generated_spec::NC_SPARSE_TILE_MAX_TILES_1422_SSOT;
+
+        let NcLinearPtr::Nvfp4 {
+            data,
+            scale,
+            scale2,
+        } = self.output_weight.as_ptr()
+        else {
+            return Err("requires nvfp4 output_weight".to_string());
+        };
+        let (tile_arg, tile_count) = build_sparse_tile_table_1422(allow_words)
+            .ok_or_else(|| "debug_verify_nvfp4_sparse_tile called with T==0 or T>32".to_string())?;
+
+        // 1. Full reference projection from `self.x_buf`
+        self.ctx.sync_compute()?;
+        unsafe {
+            self.launch_linear_gemv(
+                self.output_weight.as_ptr(),
+                self.x_buf.ptr,
+                self.logits_f32.ptr,
+                NC_VOCAB as i32,
+                NC_DIM as i32,
+                1,
+                0,
+                self.ctx.compute_stream,
+            )?;
+        }
+        self.ctx.sync_compute()?;
+        let mut ref_logits = vec![0.0_f32; NC_VOCAB];
+        self.logits_f32.copy_to_host_f32(&mut ref_logits)?;
+
+        // 2. Poison `logits_f32` with `+Inf` and `dsa_out_bf16[0..64]` with `0xFFFF_FFFF_FFFF_FFFF`
+        let poison_inf = vec![f32::INFINITY; NC_VOCAB];
+        let poison_bytes: &[u8] =
+            unsafe { core::slice::from_raw_parts(poison_inf.as_ptr().cast::<u8>(), NC_VOCAB * 4) };
+        self.logits_f32.copy_from_host_bytes_fenced(poison_bytes)?;
+        let poison_keys = [u64::MAX; 64];
+        let poison_key_bytes: &[u8] =
+            unsafe { core::slice::from_raw_parts(poison_keys.as_ptr().cast::<u8>(), 64 * 8) };
+        self.dsa_out_bf16
+            .copy_from_host_bytes_fenced(poison_key_bytes)?;
+
+        // 3. Production call (`debug_logits_out = 0`): must return exact ID, leave `logits_f32` untouched,
+        //    and leave `dsa_out_bf16[tile_count..64]` poisoned!
+        let (prod_id, ..) = self.grammar_sparse_tile_nvfp4_lmhead_argmax_u64(
+            &tile_arg, tile_count, eos_id, true, false,
+        )?;
+        let mut prod_logits = vec![0.0_f32; NC_VOCAB];
+        self.logits_f32.copy_to_host_f32(&mut prod_logits)?;
+        if prod_logits
+            .iter()
+            .any(|v| v.to_bits() != f32::INFINITY.to_bits())
+        {
+            return Err("production #1422 kernel mutated logits_f32!".to_string());
+        }
+        let mut out_keys_64 = [0u64; 64];
+        let out_keys_bytes: &mut [u8] = unsafe {
+            core::slice::from_raw_parts_mut(out_keys_64.as_mut_ptr().cast::<u8>(), 64 * 8)
+        };
+        self.dsa_out_bf16.copy_to_host_bytes(out_keys_bytes)?;
+        if out_keys_64[tile_count..64].iter().any(|&k| k != u64::MAX) {
+            return Err("production #1422 kernel wrote past out_tile_keys[0..T]!".to_string());
+        }
+
+        // 4. Debug-output call (`debug_logits_out = self.logits_f32.ptr`) to verify raw FP32 bits
+        self.dsa_out_bf16
+            .copy_from_host_bytes_fenced(poison_key_bytes)?;
+        let mut p_d = data;
+        let mut p_s = scale;
+        let mut p_s2 = scale2;
+        let mut p_x = self.x_buf.ptr;
+        let mut tiles_arg = tile_arg;
+        let mut p_out = self.dsa_out_bf16.ptr;
+        let mut p_dbg = self.logits_f32.ptr;
+        let mut pm = NC_VOCAB as i32;
+        let mut pk = NC_DIM as i32;
+        let mut args: [*mut c_void; 9] = [
+            (&mut p_d as *mut CUdeviceptr).cast(),
+            (&mut p_s as *mut CUdeviceptr).cast(),
+            (&mut p_s2 as *mut CUdeviceptr).cast(),
+            (&mut p_x as *mut CUdeviceptr).cast(),
+            (&mut tiles_arg as *mut NcSparseTileArg1422).cast(),
+            (&mut p_out as *mut CUdeviceptr).cast(),
+            (&mut p_dbg as *mut CUdeviceptr).cast(),
+            (&mut pm as *mut i32).cast(),
+            (&mut pk as *mut i32).cast(),
+        ];
+        unsafe {
+            self.launch(
+                self.fns.nvfp4_gemv_2r_sparse_tile_argmax_1422,
+                (tile_count as u32, 1, 1),
+                (256, 1, 1),
+                &mut args,
+                self.ctx.compute_stream,
+            )?;
+        }
+        self.ctx.sync_compute()?;
+        let mut dbg_logits = vec![0.0_f32; NC_VOCAB];
+        self.logits_f32.copy_to_host_f32(&mut dbg_logits)?;
+        let mut dbg_keys = [0u64; NC_SPARSE_TILE_MAX_TILES_1422_SSOT];
+        let d2h_bytes = nc_sparse_tile_d2h_bytes_1422_ir(tile_count as u64) as usize;
+        let dbg_key_bytes: &mut [u8] = unsafe {
+            core::slice::from_raw_parts_mut(dbg_keys.as_mut_ptr().cast::<u8>(), d2h_bytes)
+        };
+        self.dsa_out_bf16.copy_to_host_bytes(dbg_key_bytes)?;
+
+        // 5. Compare every allowed row's FP32 raw bits, every tile's partial key, and CPU winning ID
+        let mut cpu_best_id = eos_id;
+        let mut cpu_best_val = f32::NEG_INFINITY;
+        let mut allowed_checked = 0usize;
+        for ti in 0..tile_count {
+            let entry = tile_arg.packed[ti];
+            let tile_id = (entry >> 16) as usize;
+            let h16 = entry & 0xFFFFu32;
+            let mut expected_tile_key = 0u64;
+            for bit in 0..16usize {
+                if ((h16 >> bit) & 1) != 0 {
+                    let row = tile_id * 16 + bit;
+                    let r = ref_logits[row];
+                    let g = dbg_logits[row];
+                    if g.to_bits() != r.to_bits() {
+                        return Err(format!(
+                            "sparse-tile #1422 row {row} FP32 bit mismatch: got=0x{:08x} ref=0x{:08x}",
+                            g.to_bits(),
+                            r.to_bits()
+                        ));
+                    }
+                    let k = nc_grammar_f32_to_u64_key_cpu_1422(r, row as u32);
+                    if k > expected_tile_key {
+                        expected_tile_key = k;
+                    }
+                    allowed_checked += 1;
+                    if r > cpu_best_val {
+                        cpu_best_val = r;
+                        cpu_best_id = row as u32;
+                    }
+                }
+            }
+            if dbg_keys[ti] != expected_tile_key || out_keys_64[ti] != expected_tile_key {
+                return Err(format!(
+                    "sparse-tile #1422 tile {ti} (tile_id={tile_id}) key mismatch: prod=0x{:016x} dbg=0x{:016x} ref=0x{:016x}",
+                    out_keys_64[ti], dbg_keys[ti], expected_tile_key
+                ));
+            }
+        }
+        if prod_id != cpu_best_id {
+            return Err(format!(
+                "sparse-tile #1422 chosen token mismatch: gpu={prod_id} cpu_ref={cpu_best_id}"
+            ));
+        }
+        Ok((prod_id, tile_count, allowed_checked))
     }
 
     /// Issue `#1406`: Out-of-timing step verification against full `nc_nvfp4_gemv_2r` on the
@@ -17412,5 +17821,426 @@ mod tests {
             vram_end as f64 / (1024.0 * 1024.0),
             NC_MTP_CHAIN_PINNED_PAYLOAD_BYTES_1421_SSOT,
         );
+    }
+
+    /// Issue `#1422`: CPU Red->Green verification of Lean 4 SSOT sparse-tile packing, unpacking,
+    /// boundary row reconstruction (`15/16`, `31/32`, `262143`), `T=0/1/31/32/33` admission/fallback,
+    /// and FTZ-immune `u64` rank-key edge semantics (`±0`, subnormals, `NaN`, `±Inf`, ties).
+    #[test]
+    fn red_green_1422_nc_sparse_tile_ssot_and_pack_parity() {
+        use crate::generated_low_ir::{
+            nc_grammar_decode_u64_key_1381_ir, nc_sparse_tile_d2h_bytes_1422_ir,
+            nc_sparse_tile_eligible_1422_ir, nc_sparse_tile_pack_1422_ir,
+            nc_sparse_tile_row_id_1422_ir, nc_sparse_tile_unpack_id_1422_ir,
+            nc_sparse_tile_unpack_mask_1422_ir,
+        };
+        use crate::generated_spec::{
+            NC_SPARSE_TILE_ARG_BYTES_1422_SSOT, NC_SPARSE_TILE_MASK_WORDS_1422_SSOT,
+            NC_SPARSE_TILE_MAX_D2H_BYTES_1422_SSOT, NC_SPARSE_TILE_MAX_IDS_1422_SSOT,
+            NC_SPARSE_TILE_MAX_TILES_1422_SSOT, NC_SPARSE_TILE_NUM_TILES_1422_SSOT,
+            NC_SPARSE_TILE_ROWS_1422_SSOT, NC_SPARSE_TILE_VOCAB_1422_SSOT,
+        };
+
+        assert_eq!(
+            core::mem::size_of::<NcSparseTileArg1422>(),
+            NC_SPARSE_TILE_ARG_BYTES_1422_SSOT
+        );
+        assert_eq!(NC_SPARSE_TILE_ARG_BYTES_1422_SSOT, 128);
+        assert_eq!(NC_SPARSE_TILE_MAX_TILES_1422_SSOT, 32);
+        assert_eq!(NC_SPARSE_TILE_ROWS_1422_SSOT, 16);
+        assert_eq!(NC_SPARSE_TILE_NUM_TILES_1422_SSOT, 16_384);
+        assert_eq!(NC_SPARSE_TILE_MAX_IDS_1422_SSOT, 512);
+        assert_eq!(NC_SPARSE_TILE_MAX_D2H_BYTES_1422_SSOT, 256);
+        assert_eq!(NC_SPARSE_TILE_MASK_WORDS_1422_SSOT, 8_192);
+        assert_eq!(NC_SPARSE_TILE_VOCAB_1422_SSOT, 262_144);
+
+        // 1. Pack / unpack bijection & boundary row reconstruction (`15/16`, `31/32`, `262143`)
+        for &(tid, h16) in &[
+            (0u64, 1u64),
+            (0, 0x8000),
+            (1, 1),
+            (1, 0x8000),
+            (2, 1),
+            (16_383, 0x8000),
+            (16_383, 0xFFFF),
+        ] {
+            let p = nc_sparse_tile_pack_1422_ir(tid, h16);
+            assert_eq!(nc_sparse_tile_unpack_id_1422_ir(p), tid);
+            assert_eq!(nc_sparse_tile_unpack_mask_1422_ir(p), h16);
+        }
+        assert_eq!(nc_sparse_tile_row_id_1422_ir(0, 7, 1), 15);
+        assert_eq!(nc_sparse_tile_row_id_1422_ir(1, 0, 0), 16);
+        assert_eq!(nc_sparse_tile_row_id_1422_ir(1, 7, 1), 31);
+        assert_eq!(nc_sparse_tile_row_id_1422_ir(2, 0, 0), 32);
+        assert_eq!(nc_sparse_tile_row_id_1422_ir(16_383, 7, 1), 262_143);
+
+        // 2. `build_sparse_tile_table_1422` exact boundary tests: T=0, T=1, T=31, T=32, T=33
+        let empty = vec![0u32; NC_SPARSE_TILE_MASK_WORDS_1422_SSOT];
+        assert!(build_sparse_tile_table_1422(&empty).is_none());
+
+        for t in [1usize, 31, 32, 33] {
+            let mut words = vec![0u32; NC_SPARSE_TILE_MASK_WORDS_1422_SSOT];
+            for k in 0..t {
+                // Place halfwords across lower and upper halves, ending at the last tile when t==32
+                let tile_id = if k + 1 == t && t == 32 {
+                    16_383
+                } else {
+                    k * 3 + (k & 1)
+                };
+                let bit = if k + 1 == t && t == 32 { 15 } else { k % 16 };
+                let wi = tile_id >> 1;
+                let shift = (tile_id & 1) * 16 + bit;
+                words[wi] |= 1u32 << shift;
+            }
+            let res = build_sparse_tile_table_1422(&words);
+            if t <= 32 {
+                let (arg, cnt) = res.expect("T <= 32 must succeed");
+                assert_eq!(cnt, t);
+                assert!(arg.packed[cnt..32].iter().all(|&x| x == 0));
+                assert_eq!(
+                    nc_sparse_tile_d2h_bytes_1422_ir(cnt as u64),
+                    (cnt * 8) as u64
+                );
+                assert!(nc_sparse_tile_eligible_1422_ir(
+                    true,
+                    true,
+                    true,
+                    false,
+                    true,
+                    262_144,
+                    8_192,
+                    (16_384 - cnt) as u64,
+                    cnt as u64,
+                    8192,
+                    0
+                ));
+                // Count mismatch MUST fail closed!
+                assert!(!nc_sparse_tile_eligible_1422_ir(
+                    true,
+                    true,
+                    true,
+                    false,
+                    true,
+                    262_144,
+                    8_192,
+                    (16_384 - cnt + 1) as u64,
+                    cnt as u64,
+                    8192,
+                    0
+                ));
+                // `force_all_warps = true` MUST fail closed!
+                assert!(!nc_sparse_tile_eligible_1422_ir(
+                    true,
+                    true,
+                    true,
+                    true,
+                    true,
+                    262_144,
+                    8_192,
+                    (16_384 - cnt) as u64,
+                    cnt as u64,
+                    8192,
+                    0
+                ));
+            } else {
+                assert!(res.is_none(), "T=33 must fail-closed without truncation");
+                assert!(!nc_sparse_tile_eligible_1422_ir(
+                    true,
+                    true,
+                    true,
+                    false,
+                    true,
+                    262_144,
+                    8_192,
+                    16_384 - 33,
+                    33,
+                    8192,
+                    0
+                ));
+            }
+        }
+
+        // 3. FTZ-immune `u64` rank-key edge checks (`±0`, subnormals, `NaN`, `±Inf`, ties)
+        let k_neg_inf = nc_grammar_f32_to_u64_key_cpu_1422(f32::NEG_INFINITY, 0);
+        let k_nan = nc_grammar_f32_to_u64_key_cpu_1422(f32::NAN, 1);
+        assert_eq!(k_neg_inf, 0);
+        assert_eq!(k_nan, 0);
+        assert_eq!(nc_grammar_decode_u64_key_1381_ir(0, 2), 2); // EOS fallback on empty/all-NaN/-Inf
+        let k_neg_sub = nc_grammar_f32_to_u64_key_cpu_1422(-f32::from_bits(1), 10);
+        let k_neg_zero = nc_grammar_f32_to_u64_key_cpu_1422(-0.0_f32, 15);
+        let k_pos_zero = nc_grammar_f32_to_u64_key_cpu_1422(0.0_f32, 16);
+        let k_pos_sub = nc_grammar_f32_to_u64_key_cpu_1422(f32::from_bits(1), 31);
+        let k_pos_inf = nc_grammar_f32_to_u64_key_cpu_1422(f32::INFINITY, 262_143);
+        assert!(0 < k_neg_sub && k_neg_sub < k_pos_zero && k_pos_zero < k_neg_zero); // -0 == +0 -> smaller ID 15 beats 16!
+        assert!(k_neg_zero < k_pos_sub && k_pos_sub < k_pos_inf);
+        assert_eq!(
+            nc_grammar_decode_u64_key_1381_ir(k_neg_zero.max(k_pos_zero), 2),
+            15
+        );
+        assert_eq!(nc_grammar_decode_u64_key_1381_ir(k_pos_inf, 2), 262_143);
+    }
+
+    /// Issue `#1422`: Standalone GPU kernel 0-ULP edge audit & exact-size 4-tool `compute-sanitizer`
+    /// verification (`T=1/31/32`, IDs `15/16`, `31/32`, `262143`, disallowed `+Inf` sibling, exact
+    /// ties, subnormals, `±0`, `NaN`, `±Inf`, poisoned `out_tile_keys`, plus `NC_1422_SAN_PLANT_OOB=1`
+    /// planted-fault red control).
+    #[test]
+    #[ignore]
+    fn gpu_1422_nc_sparse_tile_nvfp4_0ulp_edges_and_sanitizer() {
+        use crate::generated_low_ir::{
+            nc_grammar_decode_u64_key_1381_ir, nc_sparse_tile_pack_1422_ir,
+        };
+        use crate::generated_spec::NC_SPARSE_TILE_MAX_TILES_1422_SSOT;
+
+        let ctx = Arc::new(CudaContextHandle::init(0).expect("CUDA ctx"));
+        let fns = NcKernelFns::compile(&ctx).expect("compile nemochonk_sm120");
+        let stream = ctx.compute_stream;
+
+        // Exact-size synthetic NVFP4 matrix: `M = 262,144` rows (`16,384` 16-row tiles), `K = 128`
+        // (`n_sb = 8`, `num_k4 = 2`, total W_data = 16 MiB, W_scale = 2 MiB, W_scale2 = 1 MiB).
+        let m = NC_VOCAB;
+        let k = 128usize;
+        let n_sb = k / 16;
+        let num_k4 = n_sb.div_ceil(4);
+        let w_data_len = m * (k / 2);
+        let w_scale_len = (m / 128) * num_k4 * 512;
+
+        // Fill `X[128]` with `1.0` BF16 (`0x3F80`) and `W_data` with `+0.5` (`0x11` -> nibble 1 = 0.5)
+        // and `W_scale` with `1.0` UE4M3 (`0x38` -> 1.0), so raw dot = `128 * 0.5 = 64.0` before `scale2`!
+        let h_x = vec![0x3F80u16; k];
+        let h_w_data = vec![0x11u8; w_data_len];
+        let h_w_scale = vec![0x38u8; w_scale_len];
+        let mut h_s2 = vec![0.0f32; m];
+        // Plant every required numerical edge directly via `W_scale2[row]` (exact 64.0 * scale2)!
+        h_s2[14] = f32::INFINITY; // disallowed sibling of allowed row 15 (+Inf!)
+        h_s2[15] = 0.0_f32; // +0.0 (boundary ID 15)
+        h_s2[16] = -0.0_f32; // -0.0 (boundary ID 16, ties with 15 -> 15 wins!)
+        h_s2[30] = f32::NAN; // allowed NaN -> excluded
+        h_s2[31] = f32::NEG_INFINITY; // allowed -Inf -> excluded (boundary ID 31)
+        h_s2[32] = f32::MIN_POSITIVE; // tiny positive normal (`64 * 2^-126`, survives `--use_fast_math` FTZ)
+        h_s2[33] = -f32::MIN_POSITIVE; // tiny negative normal (`-64 * 2^-126`)
+        h_s2[34] = f32::from_bits(1); // raw subnormal input: verifies 0-ULP FTZ parity with `nc_nvfp4_gemv_2r`
+        h_s2[48] = 0.25_f32; // exact tie with row 49 & row 262_142
+        h_s2[49] = 0.25_f32;
+        h_s2[262_142] = 0.25_f32;
+        h_s2[262_143] = 0.50_f32; // boundary max vocab ID `262,143`
+
+        let d_wd = DeviceBuf::alloc_zeroed(&ctx, w_data_len).unwrap();
+        let d_ws = DeviceBuf::alloc_zeroed(&ctx, w_scale_len).unwrap();
+        let d_s2 = DeviceBuf::alloc_zeroed(&ctx, m * 4).unwrap();
+        let d_x = DeviceBuf::alloc_zeroed(&ctx, k * 2).unwrap();
+        let d_ref = DeviceBuf::alloc_zeroed(&ctx, m * 4).unwrap();
+        let d_dbg = DeviceBuf::alloc_zeroed(&ctx, m * 4).unwrap();
+        let d_out = DeviceBuf::alloc_zeroed(&ctx, NC_SPARSE_TILE_MAX_TILES_1422_SSOT * 8).unwrap();
+
+        let bytes_u16 = |s: &[u16]| unsafe {
+            core::slice::from_raw_parts(s.as_ptr().cast::<u8>(), core::mem::size_of_val(s))
+        };
+        let bytes_f32 = |s: &[f32]| unsafe {
+            core::slice::from_raw_parts(s.as_ptr().cast::<u8>(), core::mem::size_of_val(s))
+        };
+        d_wd.copy_from_host_bytes(&h_w_data).unwrap();
+        d_ws.copy_from_host_bytes(&h_w_scale).unwrap();
+        d_s2.copy_from_host_bytes(bytes_f32(&h_s2)).unwrap();
+        d_x.copy_from_host_bytes(bytes_u16(&h_x)).unwrap();
+        ctx.sync_compute().unwrap();
+
+        // Full reference `nc_nvfp4_gemv_2r` on exact same weights & `X`
+        unsafe {
+            let mut p_d = d_wd.ptr;
+            let mut p_s = d_ws.ptr;
+            let mut p_s2 = d_s2.ptr;
+            let mut p_x = d_x.ptr;
+            let mut p_o = d_ref.ptr;
+            let mut pm = m as i32;
+            let mut pk = k as i32;
+            let mut pmode = 0i32;
+            let mut args: [*mut c_void; 8] = [
+                (&mut p_d as *mut CUdeviceptr).cast(),
+                (&mut p_s as *mut CUdeviceptr).cast(),
+                (&mut p_s2 as *mut CUdeviceptr).cast(),
+                (&mut p_x as *mut CUdeviceptr).cast(),
+                (&mut p_o as *mut CUdeviceptr).cast(),
+                (&mut pm as *mut i32).cast(),
+                (&mut pk as *mut i32).cast(),
+                (&mut pmode as *mut i32).cast(),
+            ];
+            check_cu(
+                (ctx.api.cuLaunchKernel)(
+                    fns.nvfp4_gemv_2r,
+                    (m / 16) as u32,
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    stream,
+                    args.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ),
+                "launch ref nvfp4_gemv_2r",
+            )
+            .unwrap();
+        }
+        ctx.sync_compute().unwrap();
+        let mut ref_logits = vec![0.0_f32; m];
+        d_ref.copy_to_host_f32(&mut ref_logits).unwrap();
+
+        // Sub-case helper: run kernel on `allowed_rows` (must map to `1 <= T <= 32`), verify:
+        // - every allowed row FP32 bit == ref_logits
+        // - every tile key == CPU key
+        // - stale poisoned output entries untouched
+        // - winning ID == expected_id
+        let run_case = |label: &str, allowed_rows: &[usize], expected_id: u32| {
+            let mut words = vec![0u32; m / 32];
+            for &r in allowed_rows {
+                words[r >> 5] |= 1u32 << (r & 31);
+            }
+            let (tile_arg, t_cnt) = build_sparse_tile_table_1422(&words)
+                .unwrap_or_else(|| panic!("{label}: expected 1 <= T <= 32"));
+            let poison_keys = [u64::MAX; NC_SPARSE_TILE_MAX_TILES_1422_SSOT];
+            let pk_bytes = unsafe {
+                core::slice::from_raw_parts(
+                    poison_keys.as_ptr().cast::<u8>(),
+                    NC_SPARSE_TILE_MAX_TILES_1422_SSOT * 8,
+                )
+            };
+            d_out.copy_from_host_bytes_fenced(pk_bytes).unwrap();
+            let poison_f32 = vec![f32::INFINITY; m];
+            d_dbg
+                .copy_from_host_bytes_fenced(bytes_f32(&poison_f32))
+                .unwrap();
+
+            unsafe {
+                let mut p_d = d_wd.ptr;
+                let mut p_s = d_ws.ptr;
+                let mut p_s2 = d_s2.ptr;
+                let mut p_x = d_x.ptr;
+                let mut ta = tile_arg;
+                let mut p_o = d_out.ptr;
+                let mut p_dbg = d_dbg.ptr;
+                let mut pm = m as i32;
+                let mut pk = k as i32;
+                let mut args: [*mut c_void; 9] = [
+                    (&mut p_d as *mut CUdeviceptr).cast(),
+                    (&mut p_s as *mut CUdeviceptr).cast(),
+                    (&mut p_s2 as *mut CUdeviceptr).cast(),
+                    (&mut p_x as *mut CUdeviceptr).cast(),
+                    (&mut ta as *mut NcSparseTileArg1422).cast(),
+                    (&mut p_o as *mut CUdeviceptr).cast(),
+                    (&mut p_dbg as *mut CUdeviceptr).cast(),
+                    (&mut pm as *mut i32).cast(),
+                    (&mut pk as *mut i32).cast(),
+                ];
+                check_cu(
+                    (ctx.api.cuLaunchKernel)(
+                        fns.nvfp4_gemv_2r_sparse_tile_argmax_1422,
+                        t_cnt as u32,
+                        1,
+                        1,
+                        256,
+                        1,
+                        1,
+                        0,
+                        stream,
+                        args.as_mut_ptr(),
+                        core::ptr::null_mut(),
+                    ),
+                    "launch sparse_tile_1422",
+                )
+                .unwrap();
+            }
+            ctx.sync_compute().unwrap();
+            let mut got_keys = [0u64; NC_SPARSE_TILE_MAX_TILES_1422_SSOT];
+            let gk_bytes = unsafe {
+                core::slice::from_raw_parts_mut(
+                    got_keys.as_mut_ptr().cast::<u8>(),
+                    NC_SPARSE_TILE_MAX_TILES_1422_SSOT * 8,
+                )
+            };
+            d_out.copy_to_host_bytes(gk_bytes).unwrap();
+            // Trailing poisoned slots MUST remain untouched!
+            assert!(
+                got_keys[t_cnt..].iter().all(|&v| v == u64::MAX),
+                "{label}: stale slots past T={t_cnt} were overwritten"
+            );
+            let mut got_logits = vec![0.0_f32; m];
+            d_dbg.copy_to_host_f32(&mut got_logits).unwrap();
+            for &r in allowed_rows {
+                assert_eq!(
+                    got_logits[r].to_bits(),
+                    ref_logits[r].to_bits(),
+                    "{label}: row {r} FP32 raw-bit mismatch"
+                );
+            }
+            let best_key = got_keys[..t_cnt].iter().copied().max().unwrap_or(0);
+            let got_id = nc_grammar_decode_u64_key_1381_ir(best_key, 2) as u32;
+            assert_eq!(got_id, expected_id, "{label}: winning ID mismatch");
+        };
+
+        // Case 1: T=1 single tile, allowed=15 (+0.0) with disallowed sibling 14 (+Inf) -> 15 wins (NOT 14!)
+        run_case("disallowed_posinf_sibling", &[15], 15);
+        // Case 2: ±0 tie across tile boundary 15 (+0.0) vs 16 (-0.0) -> smaller ID 15 wins!
+        run_case("pm_zero_boundary_15_16", &[15, 16], 15);
+        // Case 3: NaN (30) & -Inf (31) only -> excluded -> EOS (2)
+        run_case("nan_and_neginf_only_eos", &[30, 31], 2);
+        // Case 4: Tiny positive normal (32) beats subnormal (34), -0 (16), tiny neg (33), NaN (30), -Inf (31)
+        run_case("subnormals_boundary_31_32", &[16, 30, 31, 32, 33, 34], 32);
+        // Case 5: Exact tie across warps & tiles (48, 49, 262142 all 16.0) -> smallest ID 48 wins!
+        run_case("exact_tie_48_49_262142", &[48, 49, 262_142], 48);
+        // Case 6: T=31 tiles with max vocab ID 262,143 winning (`32.0`)
+        let mut t31_rows: Vec<usize> = (0..30).map(|i| i * 16 + 1).collect();
+        t31_rows.push(262_143);
+        run_case("t31_max_id_262143", &t31_rows, 262_143);
+        // Case 7: T=32 full capacity with allowed +Inf on row 14 -> 14 wins!
+        let mut t32_rows: Vec<usize> = (0..31).map(|i| i * 16 + 14).collect();
+        t32_rows.push(262_143);
+        run_case("t32_allowed_posinf_14", &t32_rows, 14);
+
+        // Optional Gate-3 planted OOB sanitizer red control (`NC_1422_SAN_PLANT_OOB=1` -> `rc == 77`)
+        if std::env::var("NC_1422_SAN_PLANT_OOB").as_deref() == Ok("1") {
+            let mut ta = NcSparseTileArg1422::default();
+            for i in 0..32 {
+                ta.packed[i] = nc_sparse_tile_pack_1422_ir(i as u64, 1) as u32;
+            }
+            unsafe {
+                let mut p_d = d_wd.ptr;
+                let mut p_s = d_ws.ptr;
+                let mut p_s2 = d_s2.ptr;
+                let mut p_x = d_x.ptr;
+                let mut p_o = d_out.ptr;
+                let mut p_dbg: CUdeviceptr = 0;
+                let mut pm = m as i32;
+                let mut pk = k as i32;
+                let mut args: [*mut c_void; 9] = [
+                    (&mut p_d as *mut CUdeviceptr).cast(),
+                    (&mut p_s as *mut CUdeviceptr).cast(),
+                    (&mut p_s2 as *mut CUdeviceptr).cast(),
+                    (&mut p_x as *mut CUdeviceptr).cast(),
+                    (&mut ta as *mut NcSparseTileArg1422).cast(),
+                    (&mut p_o as *mut CUdeviceptr).cast(),
+                    (&mut p_dbg as *mut CUdeviceptr).cast(),
+                    (&mut pm as *mut i32).cast(),
+                    (&mut pk as *mut i32).cast(),
+                ];
+                // Launch `grid.x = 34` past exact `32 * 8 = 256 B` `d_out` -> memcheck rc == 77!
+                let _ = (ctx.api.cuLaunchKernel)(
+                    fns.nvfp4_gemv_2r_sparse_tile_argmax_1422,
+                    34,
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    stream,
+                    args.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                );
+                let _ = ctx.sync_compute();
+            }
+        }
+        eprintln!("[#1422 KERNEL] 7/7 edge cases (T=1/31/32, 15/16, 31/32, 262143, +Inf sibling, ±0, NaN, ±Inf, subnormals, ties, poison) 0-ULP PASS");
     }
 }

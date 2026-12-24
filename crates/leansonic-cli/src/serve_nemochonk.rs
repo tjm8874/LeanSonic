@@ -29,7 +29,8 @@ use leansonic_core::nemochonk_gpu::tekken::{
     TekkenTokenizer, TEKKEN_STOP_TOKENS, TOK_EOS, TOK_THINK_END,
 };
 use leansonic_core::nemochonk_gpu::{
-    NcPrefixCopyMode, NemoChonkGpuEngine, NemoChonkPinnedPrefixSlot, NemoChonkPrefixSnapshot,
+    build_sparse_tile_table_1422, NcPrefixCopyMode, NemoChonkGpuEngine, NemoChonkPinnedPrefixSlot,
+    NemoChonkPrefixSnapshot,
 };
 use leansonic_core::serving::{
     FinishReason, GenerationOutput, GenerationRequest, OpenAiUsage, ReasoningBudgetGuard,
@@ -74,6 +75,29 @@ fn nc_grammar_nvfp4_masked_enabled() -> bool {
     std::env::var("LEANSONIC_NC_GRAMMAR_NVFP4_MASKED")
         .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
         .unwrap_or(true)
+}
+
+/// Issue `#1422`: Sparse-tile 128 B fused NVFP4 projection + argmax toggle (`0` = Arm A `#1406`,
+/// `1` = Arm B `#1422`, `2` = Arm C `#1406` + table-build control).
+///
+/// Per dual-GPU `N=12` ABBA (`docs/benchmarks/nc_1422_sparse_tile_nvfp4_20261223.md`):
+/// - Resident (`!is_offloaded`, e.g. `RTX PRO 5000 72 GB`): **Default ON (`1`)** — clears every bar
+///   (`long_enum_array` E2E `+0.78%` [`12/12`], selection `-54.9%` [`12/12`], `0-ULP` `AA/BB/AB/AC`).
+/// - Offloaded (`is_offloaded`, e.g. `RTX PRO 4500 32 GB`): **Opt-in (`0`)** — selection `-44.2%`
+///   (`11/12`) & E2E `+0.43%`, but Clock-LFU cold-expert jitter lowers E2E win rate to `8/12 < 10/12`.
+fn nc_grammar_nvfp4_sparse_tile_mode(is_offloaded: bool) -> u8 {
+    match std::env::var("LEANSONIC_NC_GRAMMAR_NVFP4_SPARSE_TILE").as_deref() {
+        Ok("1") | Ok("true") | Ok("b") | Ok("B") => 1,
+        Ok("2") | Ok("c") | Ok("C") => 2,
+        Ok("0") | Ok("false") | Ok("a") | Ok("A") => 0,
+        _ => {
+            if is_offloaded {
+                0
+            } else {
+                1
+            }
+        }
+    }
 }
 
 /// Issue `#1406`: Count active 2-row NVFP4 GEMV pairs (`P`) and completely empty 16-row CTAs
@@ -141,9 +165,9 @@ fn masked_argmax_with_allow(logits: &[f32], allow: &AllowBitset) -> u32 {
     best_id
 }
 
-/// Issue `#1368` / `#1381` / `#1406`: Per-request telemetry for GPU argmax grammar short-circuit
-/// (`1 MiB -> 1 KiB`), rejected-step GPU masked argmax (`32 KiB H2D + 2 KiB D2H`), and NVFP4
-/// mask-aware 2-row GEMV warp-skip (`#1406`).
+/// Issue `#1368` / `#1381` / `#1406` / `#1422`: Per-request telemetry for GPU argmax grammar
+/// short-circuit, rejected-step GPU masked argmax, NVFP4 warp-skip (`#1406`), and 128 B sparse-tile
+/// fused projection + argmax (`#1422`).
 #[derive(Debug, Default, Clone, Copy)]
 struct NcGrammarSelectStats {
     steps_n: usize,
@@ -151,6 +175,13 @@ struct NcGrammarSelectStats {
     short_circuits_s: usize,
     gpu_masked_m: usize,
     nvfp4_masked_k: usize,
+    sparse_tile_k: usize,
+    sparse_tile_t_sum: u64,
+    sparse_tile_table_ns: u64,
+    sparse_tile_sel_ns: u64,
+    masked_sel_ns: u64,
+    gpu_event_ns: u64,
+    kernel_launches: u64,
     nvfp4_pairs_sum: u64,
     nvfp4_empty_ctas_sum: u64,
     h2d_bytes: u64,
@@ -242,15 +273,12 @@ fn select_token_with_grammar(
     )
 }
 
-/// Issue `#1406`: Unified visible-step forward + grammar token selection shared between
-/// production HTTP serving (`serve_nemochonk.rs`) and the `#1406` empirical benchmark.
+/// Issue `#1406` / `#1422`: Unified visible-step forward + grammar token selection shared between
+/// production HTTP serving (`serve_nemochonk.rs`) and empirical `#1406` / `#1422` benchmarks.
 ///
-/// Fetches `cg.allow_bitset()` ONCE before forwarding `cur`. When effective `output_weight=nvfp4`,
-/// `nvfp4_masked_enabled` is true, and active 2-row pairs `P <= 65,536`, calls
-/// `gpu.forward_token(cur, false)` (skipping full-vocab projection & unconstrained argmax) and
-/// runs `nc_nvfp4_gemv_2r_masked` + `#1381` integer-key masked argmax (`+0 B` VRAM,
-/// `logits_valid=false`). High-density steps (`P > 65,536`) or non-NVFP4 heads reuse the exact
-/// same `AllowBitset` on the existing `forward_token(cur, true)` + `#1368`/`#1381` path.
+/// `sparse_tile_mode`: `0` = Arm A (`#1406` 2-kernel), `1` = Arm B (`#1422` 128 B 1-kernel sparse
+/// tile for `1 <= T <= 32`, falling back to `#1406` on `T == 0` / `T >= 33` / mismatch from the
+/// exact same `x_buf`), `2` = Arm C (`#1406` + sparse-tile table build overhead control).
 #[allow(clippy::too_many_arguments)]
 fn forward_and_select_visible_grammar_token(
     gpu: &mut NemoChonkGpuEngine,
@@ -259,9 +287,15 @@ fn forward_and_select_visible_grammar_token(
     fast_enabled: bool,
     gpu_masked_enabled: bool,
     nvfp4_masked_enabled: bool,
+    sparse_tile_mode: u8,
     force_all_warps: bool,
+    measure_gpu_event: bool,
     stats: &mut NcGrammarSelectStats,
-) -> Result<(u32, usize, usize, bool), String> {
+) -> Result<(u32, usize, usize, bool, bool, usize), String> {
+    use leansonic_core::generated_spec::{
+        NC_SPARSE_TILE_MAX_TILES_1422_SSOT, NC_SPARSE_TILE_NUM_TILES_1422_SSOT,
+    };
+
     let tc0 = Instant::now();
     let allow = cg.allow_bitset();
     let allow_words = allow.as_u32_slice();
@@ -274,10 +308,64 @@ fn forward_and_select_visible_grammar_token(
 
     if gpu.nvfp4_masked_lmhead_eligible(allow_words.len(), active_pairs, nvfp4_masked_enabled) {
         let _ = gpu.forward_token(cur, false)?;
+        let non_empty_tiles = NC_SPARSE_TILE_NUM_TILES_1422_SSOT.saturating_sub(empty_ctas);
+        let want_table = (sparse_tile_mode == 1 || sparse_tile_mode == 2)
+            && !force_all_warps
+            && (1..=NC_SPARSE_TILE_MAX_TILES_1422_SSOT).contains(&non_empty_tiles);
+
+        let mut table_ns = 0u64;
+        if want_table {
+            let tt0 = Instant::now();
+            let built = build_sparse_tile_table_1422(allow_words);
+            table_ns = tt0.elapsed().as_nanos() as u64;
+            stats.sparse_tile_table_ns += table_ns;
+
+            if sparse_tile_mode == 1 {
+                if let Some((tile_arg, built_tiles)) = built {
+                    if gpu.nvfp4_sparse_tile_eligible(
+                        allow_words.len(),
+                        active_pairs,
+                        empty_ctas,
+                        built_tiles,
+                        true,
+                        nvfp4_masked_enabled,
+                        true,
+                        force_all_warps,
+                    ) {
+                        let (tok, d2h_b, wait_ns, d2h_ns, cpu_ns, gpu_ev_ns) = gpu
+                            .grammar_sparse_tile_nvfp4_lmhead_argmax_u64(
+                                &tile_arg,
+                                built_tiles,
+                                TOK_EOS,
+                                measure_gpu_event,
+                                measure_gpu_event,
+                            )?;
+                        let sel_ns = table_ns + wait_ns + d2h_ns + cpu_ns;
+                        stats.steps_n += 1;
+                        stats.nvfp4_masked_k += 1;
+                        stats.sparse_tile_k += 1;
+                        stats.sparse_tile_t_sum += built_tiles as u64;
+                        stats.sparse_tile_sel_ns += sel_ns;
+                        stats.gpu_event_ns += gpu_ev_ns;
+                        stats.kernel_launches += 1;
+                        stats.nvfp4_pairs_sum += active_pairs as u64;
+                        stats.nvfp4_empty_ctas_sum += empty_ctas as u64;
+                        stats.d2h_bytes += d2h_b;
+                        stats.gpu_ns += wait_ns;
+                        stats.d2h_ns += d2h_ns;
+                        stats.cpu_ns += count_ns + table_ns + cpu_ns;
+                        return Ok((tok, active_pairs, empty_ctas, true, true, built_tiles));
+                    }
+                }
+            }
+        }
+
         let (tok, h2d_b, d2h_b, h2d_ns, gpu_ns, d2h_ns, cpu_ns) =
             gpu.grammar_masked_nvfp4_lmhead_argmax_u64(allow_words, TOK_EOS, force_all_warps)?;
         stats.steps_n += 1;
         stats.nvfp4_masked_k += 1;
+        stats.masked_sel_ns += table_ns + h2d_ns + gpu_ns + d2h_ns + cpu_ns;
+        stats.kernel_launches += 2;
         stats.nvfp4_pairs_sum += active_pairs as u64;
         stats.nvfp4_empty_ctas_sum += empty_ctas as u64;
         stats.h2d_bytes += h2d_b;
@@ -285,8 +373,8 @@ fn forward_and_select_visible_grammar_token(
         stats.h2d_ns += h2d_ns;
         stats.gpu_ns += gpu_ns;
         stats.d2h_ns += d2h_ns;
-        stats.cpu_ns += count_ns + cpu_ns;
-        return Ok((tok, active_pairs, empty_ctas, true));
+        stats.cpu_ns += count_ns + table_ns + cpu_ns;
+        return Ok((tok, active_pairs, empty_ctas, true, false, non_empty_tiles));
     }
 
     let next_cand = gpu.forward_token(cur, true)?;
@@ -299,7 +387,7 @@ fn forward_and_select_visible_grammar_token(
         stats,
     )?;
     stats.cpu_ns += count_ns;
-    Ok((tok, active_pairs, empty_ctas, false))
+    Ok((tok, active_pairs, empty_ctas, false, false, 0))
 }
 
 struct NcPrefixCache {
@@ -836,6 +924,7 @@ impl ServingBackend for NemoChonkServingBackend {
             let grammar_fast = nc_grammar_argmax_fast_enabled();
             let grammar_gpu_masked = nc_grammar_gpu_masked_enabled();
             let grammar_nvfp4_masked = nc_grammar_nvfp4_masked_enabled();
+            let grammar_sparse_tile = nc_grammar_nvfp4_sparse_tile_mode(gpu.is_offloaded());
             let mut grammar_stats = NcGrammarSelectStats::default();
             let mut budget_guard = ReasoningBudgetGuard::new(req.reasoning_budget_tokens);
             let mut cur = if let Some(ref mut cg) = grammar {
@@ -916,6 +1005,8 @@ impl ServingBackend for NemoChonkServingBackend {
                             grammar_fast,
                             grammar_gpu_masked,
                             grammar_nvfp4_masked,
+                            grammar_sparse_tile,
+                            false,
                             false,
                             &mut grammar_stats,
                         )?;
@@ -2517,7 +2608,7 @@ mod tests {
                     }
                     cur = if let Some(ref mut cg) = grammar {
                         if !in_think {
-                            let (tok, p, ec, used_nvfp4) =
+                            let (tok, p, ec, used_nvfp4, _, _) =
                                 forward_and_select_visible_grammar_token(
                                     gpu,
                                     cg,
@@ -2525,7 +2616,9 @@ mod tests {
                                     true,
                                     true,
                                     nvfp4_masked,
+                                    0,
                                     force_all_warps,
+                                    false,
                                     &mut stats,
                                 )
                                 .expect("vis step");
@@ -3810,6 +3903,428 @@ mod tests {
         eprintln!(
             "[#1390] 1000-resend restore loop: VRAM delta=0 B (pinned_bytes={})",
             slot.pinned_bytes()
+        );
+    }
+
+    /// Issue `#1422`: Dual-GPU (`RTX PRO 5000` resident & `RTX PRO 4500` `291/512` Clock-LFU `12t AVX-512`)
+    /// `N = 12` 3-Arm interleaved ABBA (`A` = `#1406`, `B` = `#1422` 128 B sparse-tile 1-kernel,
+    /// `C` = `#1406` + table build only) + exhaustive out-of-timing `0-ULP` FP32/partial-key/ID/EOS/next-turn
+    /// audit across all 5 `#1406` grammar workloads.
+    #[test]
+    #[ignore = "Requires physical Blackwell GPU + NemoChonk weights (#1422)"]
+    fn bench_1422_grammar_nvfp4_sparse_tile() {
+        use super::{
+            forward_and_select_visible_grammar_token, select_token_with_grammar,
+            NcGrammarSelectStats,
+        };
+        use leansonic_core::grammar::{
+            CompiledGrammar, JsonSchema, ResponseFormat, SharedGrammarVocab,
+        };
+        use leansonic_core::nemochonk_gpu::tekken::{
+            TekkenTokenizer, TEKKEN_STOP_TOKENS, TOK_EOS, TOK_THINK, TOK_THINK_END,
+        };
+        use leansonic_core::nemochonk_gpu::NemoChonkGpuEngine;
+        use std::path::Path;
+        use std::time::Instant;
+
+        let dir = std::env::var("NC_TEST_MODEL_DIR")
+            .unwrap_or_else(|_| "./weights/nemochonk-nano-95b-a7b-preview".to_string());
+        let max_ctx: usize = std::env::var("NC_1422_CTX")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(8192);
+        let max_new: usize = std::env::var("NC_1422_MAX_NEW")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(256);
+        let n_pairs: usize = std::env::var("NC_1422_PAIRS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(12);
+        let w_filter = std::env::var("NC_1422_FILTER").unwrap_or_default();
+
+        let tok = TekkenTokenizer::load_from_dir(Path::new(&dir)).expect("load tekken");
+        let vocab_bytes: Vec<Vec<u8>> = (0..tok.vocab_size())
+            .map(|i| tok.decode_token_bytes(i as u32).to_vec())
+            .collect();
+        let gvocab = SharedGrammarVocab::from_vocab_bytes(vocab_bytes);
+        let mut gpu =
+            NemoChonkGpuEngine::load_from_dir(Path::new(&dir), max_ctx).expect("load nemochonk");
+        assert!(
+            gpu.is_output_weight_nvfp4(),
+            "#1422 requires LEANSONIC_NC_DENSE_QUANT=nvfp4 (got {})",
+            gpu.output_weight_format_label()
+        );
+        let vram_start = gpu.free_vram_bytes().expect("vram start");
+        eprintln!(
+            "[#1422] GPU={} offload={} output_weight={} output_bytes={} max_ctx={} max_new={} pairs={}",
+            gpu.device_name(),
+            gpu.is_offloaded(),
+            gpu.output_weight_format_label(),
+            gpu.output_weight_vram_bytes(),
+            max_ctx,
+            max_new,
+            n_pairs
+        );
+
+        let strict_schema = r#"{"type":"object","properties":{"status":{"type":"string","enum":["ok","warn","err"]},"count":{"type":"integer"},"score":{"type":"number"},"tag":{"type":"string","enum":["alpha","beta","gamma"]}},"required":["status","count","score","tag"],"additionalProperties":false}"#;
+        let long_enum_schema = r#"{"type":"object","properties":{"items":{"type":"array","items":{"type":"string","enum":["red_cobalt","blue_indigo","green_emerald","amber_ochre","violet_plum","silver_slate","copper_bronze","ivory_pearl"]}},"verdict":{"type":"string","enum":["accept","reject","defer"]}},"required":["items","verdict"],"additionalProperties":false}"#;
+        let parsed_strict = JsonSchema::from_json_str(strict_schema).expect("parse strict");
+        let parsed_long_enum =
+            JsonSchema::from_json_str(long_enum_schema).expect("parse long enum");
+
+        let workloads: [(&str, &str, Option<ResponseFormat>); 5] = [
+            (
+                "free_json_en_ja",
+                "Write a detailed JSON object with keys 'summary_en' and 'summary_ja' explaining GPU memory hierarchy and Tensor Core pipelines in 3 full paragraphs each. Output only JSON.",
+                Some(ResponseFormat::JsonObject),
+            ),
+            (
+                "strict_schema",
+                "Emit a compact JSON status report for a healthy GPU benchmark run with status ok, count 42, score 99.5, tag alpha.",
+                Some(ResponseFormat::JsonSchema {
+                    name: "report".to_string(),
+                    schema: parsed_strict.clone(),
+                }),
+            ),
+            (
+                "high_reject_schema",
+                "Tell me a long story about the ocean in plain English prose with no JSON.",
+                Some(ResponseFormat::JsonSchema {
+                    name: "strict_enum".to_string(),
+                    schema: parsed_strict,
+                }),
+            ),
+            (
+                "long_enum_array",
+                "Write a poem about autumn wind in Japanese haiku form without any JSON or brackets.",
+                Some(ResponseFormat::JsonSchema {
+                    name: "palette_list".to_string(),
+                    schema: parsed_long_enum,
+                }),
+            ),
+            (
+                "no_grammar_ctrl",
+                "Explain CUDA shared memory bank conflicts concisely in 5 bullet points.",
+                None,
+            ),
+        ];
+
+        let med = |v: &mut [f64]| -> f64 {
+            v.sort_by(|x, y| x.total_cmp(y));
+            0.5 * (v[(v.len() - 1) / 2] + v[v.len() / 2])
+        };
+
+        for (wname, user_prompt, rf_opt) in &workloads {
+            if !w_filter.is_empty() && !wname.contains(&w_filter) {
+                continue;
+            }
+            let prompt_ids = tok.encode_chat_prompt(user_prompt, "off");
+
+            type RunOut = (
+                Vec<u32>,
+                bool,
+                u32,
+                f64,
+                f64,
+                f64,
+                NcGrammarSelectStats,
+                Vec<usize>,
+                f64,
+            );
+            let run_once = |gpu: &mut NemoChonkGpuEngine,
+                            sparse_mode: u8,
+                            verify_steps: bool,
+                            measure_gpu_ev: bool|
+             -> RunOut {
+                let t_start = Instant::now();
+                let first_tok = gpu.prefill_tokens(&prompt_ids).expect("prefill");
+                let mut grammar = rf_opt.as_ref().map(|rf| {
+                    CompiledGrammar::from_response_format_shared(rf, &gvocab, vec![TOK_EOS], 256)
+                        .expect("compile grammar")
+                });
+                let mut stats = NcGrammarSelectStats::default();
+                let mut in_think = false;
+                let mut out_ids = Vec::with_capacity(max_new);
+                let mut itl_ms: Vec<f64> = Vec::with_capacity(max_new);
+                let mut t_dist: Vec<usize> = Vec::with_capacity(max_new);
+                let mut hit_eos = false;
+
+                let mut cur = if let Some(ref mut cg) = grammar {
+                    select_token_with_grammar(gpu, cg, Some(first_tok), true, true, &mut stats)
+                        .expect("first sel")
+                } else {
+                    first_tok
+                };
+                let ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+                let t_dec = Instant::now();
+                let mut t_prev = t_dec;
+
+                while out_ids.len() < max_new {
+                    if TEKKEN_STOP_TOKENS.contains(&cur) {
+                        hit_eos = true;
+                        break;
+                    }
+                    if cur == TOK_THINK {
+                        in_think = true;
+                    } else if cur == TOK_THINK_END {
+                        in_think = false;
+                    } else if !in_think {
+                        if let Some(ref mut cg) = grammar {
+                            let _ = cg.advance_token(cur);
+                        }
+                    }
+                    out_ids.push(cur);
+                    if out_ids.len() >= max_new {
+                        break;
+                    }
+                    cur = if let Some(ref mut cg) = grammar {
+                        if !in_think {
+                            let (tok, _p, _ec, _used_nvfp4, used_sparse, t_val) =
+                                forward_and_select_visible_grammar_token(
+                                    gpu,
+                                    cg,
+                                    cur,
+                                    true,
+                                    true,
+                                    true,
+                                    sparse_mode,
+                                    false,
+                                    measure_gpu_ev,
+                                    &mut stats,
+                                )
+                                .expect("vis step");
+                            if used_sparse {
+                                t_dist.push(t_val);
+                            }
+                            if verify_steps && used_sparse {
+                                assert!(
+                                    gpu.read_logits().is_err(),
+                                    "{wname}: read_logits() must fail when logits_valid=false"
+                                );
+                                let (v_id, v_t, _v_allowed) = gpu
+                                    .debug_verify_nvfp4_sparse_tile_from_current_x(
+                                        cg.allow_bitset().as_u32_slice(),
+                                        TOK_EOS,
+                                    )
+                                    .expect("0-ULP sparse-tile vs full verify");
+                                assert_eq!(
+                                    tok,
+                                    v_id,
+                                    "{wname} step {}: sparse tok={tok} != ref={v_id}",
+                                    out_ids.len()
+                                );
+                                assert_eq!(v_t, t_val);
+                            }
+                            tok
+                        } else {
+                            gpu.forward_token(cur, true)
+                                .expect("fwd think")
+                                .unwrap_or(TOK_EOS)
+                        }
+                    } else {
+                        gpu.forward_token(cur, true)
+                            .expect("fwd")
+                            .unwrap_or(TOK_EOS)
+                    };
+                    let now = Instant::now();
+                    itl_ms.push((now - t_prev).as_secs_f64() * 1000.0);
+                    t_prev = now;
+                }
+                let elapsed_s = t_dec.elapsed().as_secs_f64();
+                let tps = out_ids.len() as f64 / elapsed_s.max(1e-9);
+                itl_ms.sort_by(|x, y| x.total_cmp(y));
+                let p95_itl = if itl_ms.is_empty() {
+                    0.0
+                } else {
+                    let idx = ((itl_ms.len() as f64 * 0.95).ceil() as usize)
+                        .saturating_sub(1)
+                        .min(itl_ms.len() - 1);
+                    itl_ms[idx]
+                };
+                // Next-turn state check (only when verifying out-of-timing): feed 1 follow-up token
+                let next_turn_tok = if verify_steps {
+                    let last = *out_ids.last().unwrap_or(&first_tok);
+                    gpu.forward_token(last, true)
+                        .expect("next turn")
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                // Eligible-step selection total (ms): includes table build for Arms B/C
+                let sel_total_ms = if sparse_mode == 1 {
+                    (stats.sparse_tile_sel_ns + stats.masked_sel_ns) as f64 / 1e6
+                } else {
+                    stats.masked_sel_ns as f64 / 1e6
+                };
+                (
+                    out_ids,
+                    hit_eos,
+                    next_turn_tok,
+                    tps,
+                    ttft_ms,
+                    p95_itl,
+                    stats,
+                    t_dist,
+                    sel_total_ms,
+                )
+            };
+
+            // 1. Warmup + out-of-timing AA/BB/AB/AC 0-ULP + GPU-event diagnostic pass
+            let _ = run_once(&mut gpu, 0, false, false);
+            let (ia1, eos_a1, nt_a1, _, _, _, st_a0, _, _) = run_once(&mut gpu, 0, true, false);
+            let (ia2, eos_a2, nt_a2, _, _, _, _, _, _) = run_once(&mut gpu, 0, true, false);
+            let (ib1, eos_b1, nt_b1, _, _, _, st_b0, mut t_dist, _) =
+                run_once(&mut gpu, 1, true, false);
+            let (ib2, eos_b2, nt_b2, _, _, _, _, _, _) = run_once(&mut gpu, 1, true, false);
+            let (ic1, eos_c1, _, _, _, _, st_c0, _, _) = run_once(&mut gpu, 2, false, false);
+            // Separate GPU-event diagnostic pass (synced before launch to isolate pure kernel GPU time)
+            let (_, _, _, _, _, _, st_b_ev, _, _) = run_once(&mut gpu, 1, false, true);
+
+            let aa_exact = ia1 == ia2 && eos_a1 == eos_a2 && nt_a1 == nt_a2;
+            let bb_exact = ib1 == ib2 && eos_b1 == eos_b2 && nt_b1 == nt_b2;
+            let ab_exact = ia1 == ib1 && eos_a1 == eos_b1 && nt_a1 == nt_b1;
+            let ac_exact = ia1 == ic1 && eos_a1 == eos_c1;
+            if !gpu.is_offloaded() {
+                assert!(aa_exact, "{wname}: AA mismatch");
+                assert!(bb_exact, "{wname}: BB mismatch");
+                assert!(ab_exact, "{wname}: AB mismatch");
+                assert!(ac_exact, "{wname}: AC mismatch");
+            }
+            let vram_pre = gpu.free_vram_bytes().expect("vram pre");
+
+            // 2. N=12 Interleaved ABBA across Arms A, B, C (uninstrumented: sync_before_launch=false)
+            let mut a_tps = Vec::with_capacity(n_pairs);
+            let mut b_tps = Vec::with_capacity(n_pairs);
+            let mut c_tps = Vec::with_capacity(n_pairs);
+            let mut a_sel = Vec::with_capacity(n_pairs);
+            let mut b_sel = Vec::with_capacity(n_pairs);
+            let mut c_sel = Vec::with_capacity(n_pairs);
+            let mut a_ttft = Vec::with_capacity(n_pairs);
+            let mut b_ttft = Vec::with_capacity(n_pairs);
+            let mut a_p95 = Vec::with_capacity(n_pairs);
+            let mut b_p95 = Vec::with_capacity(n_pairs);
+            let mut wins_ba = 0usize;
+            let mut wins_bc = 0usize;
+            for p in 0..n_pairs {
+                let ((ta, tta, p95a, sa), (tb, ttb, p95b, sb), (tc, sc)) = if p % 2 == 0 {
+                    let (_, _, _, ta, tta, p95a, _, _, sa) = run_once(&mut gpu, 0, false, false);
+                    let (_, _, _, tc, _, _, _, _, sc) = run_once(&mut gpu, 2, false, false);
+                    let (_, _, _, tb, ttb, p95b, _, _, sb) = run_once(&mut gpu, 1, false, false);
+                    ((ta, tta, p95a, sa), (tb, ttb, p95b, sb), (tc, sc))
+                } else {
+                    let (_, _, _, tb, ttb, p95b, _, _, sb) = run_once(&mut gpu, 1, false, false);
+                    let (_, _, _, tc, _, _, _, _, sc) = run_once(&mut gpu, 2, false, false);
+                    let (_, _, _, ta, tta, p95a, _, _, sa) = run_once(&mut gpu, 0, false, false);
+                    ((ta, tta, p95a, sa), (tb, ttb, p95b, sb), (tc, sc))
+                };
+                if tb > ta {
+                    wins_ba += 1;
+                }
+                if tb > tc {
+                    wins_bc += 1;
+                }
+                a_tps.push(ta);
+                b_tps.push(tb);
+                c_tps.push(tc);
+                a_sel.push(sa);
+                b_sel.push(sb);
+                c_sel.push(sc);
+                a_ttft.push(tta);
+                b_ttft.push(ttb);
+                a_p95.push(p95a);
+                b_p95.push(p95b);
+            }
+            let vram_post = gpu.free_vram_bytes().expect("vram post");
+            let vram_delta = vram_pre as i64 - vram_post as i64;
+            assert_eq!(vram_delta, 0, "{wname}: VRAM delta must be 0 B");
+
+            let med_a = med(&mut a_tps);
+            let med_b = med(&mut b_tps);
+            let med_c = med(&mut c_tps);
+            let gain_ba = (med_b - med_a) / med_a * 100.0;
+            let gain_bc = (med_b - med_c) / med_c * 100.0;
+            let ctrl_ca = (med_c - med_a) / med_a * 100.0;
+            let sel_a = med(&mut a_sel);
+            let sel_b = med(&mut b_sel);
+            let sel_c = med(&mut c_sel);
+            // Separate N=12 isolated selection-time ABBA (both arms sync before selection start,
+            // so `B_iso_sel` includes table build + kernel launch + GPU + D2H + CPU decode apples-to-apples
+            // with Arm A's `#1406` selection time, without contaminating E2E ABBA).
+            let (sel_iso_a, sel_iso_b, sel_iso_red, sel_iso_wins) = if st_b0.sparse_tile_k > 0 {
+                let mut ia_v = Vec::with_capacity(n_pairs);
+                let mut ib_v = Vec::with_capacity(n_pairs);
+                let mut iw = 0usize;
+                for p in 0..n_pairs {
+                    let (sa, sb) = if p % 2 == 0 {
+                        let (_, _, _, _, _, _, _, _, sa) = run_once(&mut gpu, 0, false, false);
+                        let (_, _, _, _, _, _, _, _, sb) = run_once(&mut gpu, 1, false, true);
+                        (sa, sb)
+                    } else {
+                        let (_, _, _, _, _, _, _, _, sb) = run_once(&mut gpu, 1, false, true);
+                        let (_, _, _, _, _, _, _, _, sa) = run_once(&mut gpu, 0, false, false);
+                        (sa, sb)
+                    };
+                    if sb < sa {
+                        iw += 1;
+                    }
+                    ia_v.push(sa);
+                    ib_v.push(sb);
+                }
+                let ma = med(&mut ia_v);
+                let mb = med(&mut ib_v);
+                let red = if ma > 0.0 {
+                    (mb - ma) / ma * 100.0
+                } else {
+                    0.0
+                };
+                (ma, mb, red, iw)
+            } else {
+                (sel_a, sel_b, 0.0, 0)
+            };
+            let ttft_a = med(&mut a_ttft);
+            let ttft_b = med(&mut b_ttft);
+            let p95_a = med(&mut a_p95);
+            let p95_b = med(&mut b_p95);
+
+            t_dist.sort_unstable();
+            let (t_min, t_med, t_p95, t_max) = if t_dist.is_empty() {
+                (0, 0, 0, 0)
+            } else {
+                let n = t_dist.len();
+                (
+                    t_dist[0],
+                    t_dist[n / 2],
+                    t_dist[((n as f64 * 0.95).ceil() as usize)
+                        .saturating_sub(1)
+                        .min(n - 1)],
+                    t_dist[n - 1],
+                )
+            };
+            eprintln!(
+                "[#1422 {wname:<18}] toks={} A={med_a:.2} C={med_c:.2} ({ctrl_ca:+.2}%) B={med_b:.2} tok/s (B/A {gain_ba:+.2}% [{wins_ba}/{n_pairs}], B/C {gain_bc:+.2}% [{wins_bc}/{n_pairs}]) | TTFT {ttft_a:.2}->{ttft_b:.2}ms p95ITL {p95_a:.3}->{p95_b:.3}ms | sparse={}/{} T(min={t_min},med={t_med},p95={t_p95},max={t_max}) | launches A={}->B={} | bytes A(H2D={},D2H={})->B(H2D={},D2H={}) | sel_wall(ms) A={sel_a:.2} C={sel_c:.2} B_ovlp={sel_b:.2} | iso_sel_N{n_pairs}(ms) A={sel_iso_a:.2}->B={sel_iso_b:.2} ({sel_iso_red:+.1}%, {sel_iso_wins}/{n_pairs}) | B_iso_us(tbl={:.0},gpu_ev={:.0},d2h={:.0},wait_ovlp={:.0},c_tbl={:.0}) | AA={aa_exact} BB={bb_exact} AB={ab_exact} AC={ac_exact} vram={vram_delta:+}B",
+                ib1.len(),
+                st_b0.sparse_tile_k,
+                st_b0.steps_n,
+                st_a0.kernel_launches,
+                st_b0.kernel_launches,
+                st_a0.h2d_bytes,
+                st_a0.d2h_bytes,
+                st_b0.h2d_bytes,
+                st_b0.d2h_bytes,
+                st_b_ev.sparse_tile_table_ns as f64 / 1000.0,
+                st_b_ev.gpu_event_ns as f64 / 1000.0,
+                st_b_ev.d2h_ns as f64 / 1000.0,
+                st_b0.gpu_ns as f64 / 1000.0,
+                st_c0.sparse_tile_table_ns as f64 / 1000.0,
+            );
+        }
+        let vram_end = gpu.free_vram_bytes().expect("vram end");
+        eprintln!(
+            "[#1422 VRAM] start_free={:.2} MiB -> end_free={:.2} MiB (delta={:+} B)",
+            vram_start as f64 / (1024.0 * 1024.0),
+            vram_end as f64 / (1024.0 * 1024.0),
+            vram_start as i64 - vram_end as i64
         );
     }
 }

@@ -3306,6 +3306,113 @@ extern "C" __global__ void nc_nvfp4_gemv_2r_masked(
     }
 }
 
+// Issue #1422: 128 B by-value packed non-empty 16-row sparse-tile table (`T <= 32` tiles).
+// Each `packed[i]` stores `(tile_id << 16) | h16`, where `tile_id in 0..16383` and `h16 != 0`.
+struct NcSparseTileArg1422 {
+    uint32_t packed[32];
+};
+
+// Exact `#1381` FTZ-immune FP32 -> packed `uint64_t` sortable rank key:
+// - `-0.0` normalizes to `+0.0` (`0x00000000`)
+// - `NaN` (`(u & 0x7FFFFFFF) > 0x7F800000`) and `-Inf` (`0xFF800000`) -> key `0` (excluded)
+// - finite negative -> `rank = ~u` (`0x00800000..=0x7FFFFFFE`)
+// - non-negative (incl. `+0.0`, subnormals, `+Inf`) -> `rank = u | 0x80000000`
+// - lower 32 bits store `~row_id` so exact ties deterministically prefer the smaller vocab ID.
+__device__ __forceinline__ uint64_t nc_grammar_f32_to_u64_key_1422(float val, uint32_t row_id) {
+    uint32_t u = __float_as_uint(val);
+    if (u == 0x80000000u) u = 0u;
+    const uint32_t mag = u & 0x7FFFFFFFu;
+    if (mag > 0x7F800000u || u == 0xFF800000u) return 0ULL;
+    const uint32_t rank = (u & 0x80000000u) ? (~u) : (u | 0x80000000u);
+    return (static_cast<uint64_t>(rank) << 32) | static_cast<uint64_t>(~row_id);
+}
+
+// Issue #1422: Single-kernel fused sparse-tile NVFP4 2-row GEMV + FTZ-immune `u64` rank-key argmax.
+// - Launched with `grid.x = T` (`1 <= T <= 32`) and `blockDim.x = 256` (`8` warps = `16` rows/CTA).
+// - Uses `const __grid_constant__ NcSparseTileArg1422 tiles` (`128 B` in constant bank, `0` local copies).
+// - NO early warp return: all 8 warps write their partial `uint64_t` key into SMEM before `__syncthreads()`.
+// - Active warps execute the EXACT same FP32 FMA, warp-sum, and `W_scale2` rounding order as
+//   `nc_nvfp4_gemv_2r` / `nc_nvfp4_gemv_2r_masked` (`0-ULP` FP32 raw-bit identity on every allowed row).
+// - Production passes `debug_logits_out = nullptr` (`logits_f32` untouched, `logits_valid = false`).
+extern "C" __global__ void nc_nvfp4_gemv_2r_sparse_tile_argmax_1422(
+    const uint8_t* __restrict__ W_data,
+    const uint8_t* __restrict__ W_scale,
+    const float* __restrict__ W_scale2,
+    const uint16_t* __restrict__ X,
+    const __grid_constant__ NcSparseTileArg1422 tiles,
+    uint64_t* __restrict__ out_tile_keys,
+    float* __restrict__ debug_logits_out,
+    int M,
+    int K
+) {
+    const uint32_t entry = tiles.packed[blockIdx.x];
+    const uint32_t tile_id = entry >> 16;
+    const uint32_t h16 = entry & 0xFFFFu;
+
+    const int tid = threadIdx.x; // 0..255 (8 warps = 16 output rows/CTA)
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int row0 = (static_cast<int>(tile_id) * 8 + warp) * 2;
+
+    __shared__ uint4 s_x[512]; // 8 KiB SMEM (supports K <= 4096)
+    __shared__ uint64_t s_warp_keys[8];
+    const int n_vec8 = K >> 3;
+    const uint4* x_src = reinterpret_cast<const uint4*>(X);
+    for (int idx = tid; idx < n_vec8; idx += 256) {
+        s_x[idx] = nc_bf16_u4_to_f16_u4(x_src[idx]);
+    }
+    __syncthreads();
+
+    const uint32_t pair_bits = (h16 >> (warp << 1)) & 3u;
+    uint64_t warp_key = 0ULL;
+    if (pair_bits != 0u && row0 + 1 < M) {
+        const int n_sb = K >> 4;
+        const int num_k4 = (n_sb + 3) >> 2;
+        const uint2* w0 = reinterpret_cast<const uint2*>(W_data + static_cast<uint64_t>(row0) * (K >> 1));
+        const uint2* w1 = reinterpret_cast<const uint2*>(W_data + static_cast<uint64_t>(row0 + 1) * (K >> 1));
+
+        float a0 = 0.0f, a1 = 0.0f;
+        for (int sb = lane; sb < n_sb; sb += 32) {
+            const uint4 x0 = s_x[sb * 2];
+            const uint4 x1 = s_x[sb * 2 + 1];
+            a0 = fmaf(nc_dot16_e2m1_h2_f32(w0[sb], x0, x1), nc_ue4m3_to_f32(W_scale[nc_swizzle_sc_off(row0, sb, num_k4)]), a0);
+            a1 = fmaf(nc_dot16_e2m1_h2_f32(w1[sb], x0, x1), nc_ue4m3_to_f32(W_scale[nc_swizzle_sc_off(row0 + 1, sb, num_k4)]), a1);
+        }
+
+        a0 = nc_warp_sum(a0) * W_scale2[row0];
+        a1 = nc_warp_sum(a1) * W_scale2[row0 + 1];
+
+        if (lane == 0) {
+            if (debug_logits_out != nullptr) {
+                debug_logits_out[row0]     = a0;
+                debug_logits_out[row0 + 1] = a1;
+            }
+            if ((pair_bits & 1u) != 0u) {
+                const uint64_t k0 = nc_grammar_f32_to_u64_key_1422(a0, static_cast<uint32_t>(row0));
+                if (k0 > warp_key) warp_key = k0;
+            }
+            if ((pair_bits & 2u) != 0u) {
+                const uint64_t k1 = nc_grammar_f32_to_u64_key_1422(a1, static_cast<uint32_t>(row0 + 1));
+                if (k1 > warp_key) warp_key = k1;
+            }
+        }
+    }
+
+    if (lane == 0) {
+        s_warp_keys[warp] = warp_key;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        uint64_t best = s_warp_keys[0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            if (s_warp_keys[w] > best) best = s_warp_keys[w];
+        }
+        out_tile_keys[blockIdx.x] = best;
+    }
+}
+
 // Compute top1/top2 confidence margin alongside `argmax_stage2` (for Adaptive MTP Draft Depth `1..3`).
 extern "C" __global__ void nc_argmax_stage2_margin(
     const float* __restrict__ block_vals,
