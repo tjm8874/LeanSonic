@@ -3073,6 +3073,30 @@ pub const fn dory2_prefix_salt_match_1447_ir(k1: u64, k2: u64, last1: bool, last
     (((k1) == (k2)) && ((last1 && last2) || ((!(last1)) && (!(last2)))))
 }
 
+/// Lean #1447v2 LowRustIR: CurveK-style dynamic gamma controller (`base_gamma <= next <= 7`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_next_gamma_1447v2_ir(cur_gamma: u64, base_gamma: u64, accepted: u64) -> u64 {
+    (if (((if ((cur_gamma) < ((if ((base_gamma) < (1u64)) { 1u64 } else { (if ((7u64) < (base_gamma)) { 7u64 } else { base_gamma }) }))) { (if ((base_gamma) < (1u64)) { 1u64 } else { (if ((7u64) < (base_gamma)) { 7u64 } else { base_gamma }) }) } else { (if ((7u64) < (cur_gamma)) { 7u64 } else { cur_gamma }) })) <= (accepted)) { (if ((7u64) < (((if ((cur_gamma) < ((if ((base_gamma) < (1u64)) { 1u64 } else { (if ((7u64) < (base_gamma)) { 7u64 } else { base_gamma }) }))) { (if ((base_gamma) < (1u64)) { 1u64 } else { (if ((7u64) < (base_gamma)) { 7u64 } else { base_gamma }) }) } else { (if ((7u64) < (cur_gamma)) { 7u64 } else { cur_gamma }) })).saturating_add(1u64))) { 7u64 } else { ((if ((cur_gamma) < ((if ((base_gamma) < (1u64)) { 1u64 } else { (if ((7u64) < (base_gamma)) { 7u64 } else { base_gamma }) }))) { (if ((base_gamma) < (1u64)) { 1u64 } else { (if ((7u64) < (base_gamma)) { 7u64 } else { base_gamma }) }) } else { (if ((7u64) < (cur_gamma)) { 7u64 } else { cur_gamma }) })).saturating_add(1u64) }) } else { (if (((accepted).saturating_add(2u64)) <= ((if ((cur_gamma) < ((if ((base_gamma) < (1u64)) { 1u64 } else { (if ((7u64) < (base_gamma)) { 7u64 } else { base_gamma }) }))) { (if ((base_gamma) < (1u64)) { 1u64 } else { (if ((7u64) < (base_gamma)) { 7u64 } else { base_gamma }) }) } else { (if ((7u64) < (cur_gamma)) { 7u64 } else { cur_gamma }) }))) { (if (((if ((cur_gamma) < ((if ((base_gamma) < (1u64)) { 1u64 } else { (if ((7u64) < (base_gamma)) { 7u64 } else { base_gamma }) }))) { (if ((base_gamma) < (1u64)) { 1u64 } else { (if ((7u64) < (base_gamma)) { 7u64 } else { base_gamma }) }) } else { (if ((7u64) < (cur_gamma)) { 7u64 } else { cur_gamma }) })) <= (((if ((base_gamma) < (1u64)) { 1u64 } else { (if ((7u64) < (base_gamma)) { 7u64 } else { base_gamma }) })).saturating_add(1u64))) { (if ((base_gamma) < (1u64)) { 1u64 } else { (if ((7u64) < (base_gamma)) { 7u64 } else { base_gamma }) }) } else { ((if ((cur_gamma) < ((if ((base_gamma) < (1u64)) { 1u64 } else { (if ((7u64) < (base_gamma)) { 7u64 } else { base_gamma }) }))) { (if ((base_gamma) < (1u64)) { 1u64 } else { (if ((7u64) < (base_gamma)) { 7u64 } else { base_gamma }) }) } else { (if ((7u64) < (cur_gamma)) { 7u64 } else { cur_gamma }) })).saturating_sub(1u64) }) } else { (if ((cur_gamma) < ((if ((base_gamma) < (1u64)) { 1u64 } else { (if ((7u64) < (base_gamma)) { 7u64 } else { base_gamma }) }))) { (if ((base_gamma) < (1u64)) { 1u64 } else { (if ((7u64) < (base_gamma)) { 7u64 } else { base_gamma }) }) } else { (if ((7u64) < (cur_gamma)) { 7u64 } else { cur_gamma }) }) }) })
+}
+
+/// Lean #1447v2 LowRustIR: zero-weight SuffixDrafter candidate count (`0..=7`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_suffix_draft_len_1447v2_ir(match_len: u64, min_match: u64, max_gamma: u64, rem: u64) -> u64 {
+    (if (((match_len) < (min_match)) || ((rem) == (0u64))) { 0u64 } else { (if ((rem) < ((if ((7u64) < (max_gamma)) { 7u64 } else { max_gamma }))) { rem } else { (if ((7u64) < (max_gamma)) { 7u64 } else { max_gamma }) }) })
+}
+
+/// Lean #1447v2 LowRustIR: tiered prefix cache selector (`2=FullState, 1=Input14Boundary, 0=None`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_prefix_tier_select_1447v2_ir(full_bytes: u64, input14_bytes: u64, budget_bytes: u64) -> u64 {
+    (if ((full_bytes) <= (budget_bytes)) { 2u64 } else { (if ((input14_bytes) <= (budget_bytes)) { 1u64 } else { 0u64 }) })
+}
+
 /// Lean #1425 LowRustIR: select closed chunk mode (0=CONST, 1=HUFF iff huff<raw, 2=RAW).
 #[inline]
 #[rustfmt::skip]

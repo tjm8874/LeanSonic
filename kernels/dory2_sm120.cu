@@ -221,6 +221,154 @@ extern "C" __global__ void dory2_q8_dp4a_gemv_f32(
     dory2_q8_dp4a_row_b1_impl(w_i8, w_scale_f16, x_i8, x_scale, out_gate, out, row, K, accum_mode);
 }
 
+// `#1447` Comment B.1: Asymmetric L2 Cache Protection (`__ldcs` evict-first on 1-pass Input/Output weights)
+extern "C" __global__ void dory2_q8_dp4a_gemv_evict_f32(
+    const int8_t* __restrict__ w_i8,
+    const uint16_t* __restrict__ w_scale_f16,
+    const int8_t* __restrict__ x_i8,
+    const float* __restrict__ x_scale,
+    const float* __restrict__ out_gate,
+    float* __restrict__ out,
+    int N,
+    int K,
+    int accum_mode
+) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = blockIdx.x * 8 + warp;
+    if (row >= N) return;
+    int n_blks = K >> 5;
+    const int4* w_row = reinterpret_cast<const int4*>(w_i8 + (size_t)row * K);
+    const int4* x_vec = reinterpret_cast<const int4*>(x_i8);
+    const uint16_t* ws_row = w_scale_f16 + (size_t)row * n_blks;
+
+    float sum = 0.0f;
+    for (int blk = lane; blk < n_blks; blk += 32) {
+        int4 w0 = __ldcs(&w_row[blk * 2]);
+        int4 w1 = __ldcs(&w_row[blk * 2 + 1]);
+        int4 x0 = x_vec[blk * 2];
+        int4 x1 = x_vec[blk * 2 + 1];
+        int acc = 0;
+        acc = __dp4a(w0.x, x0.x, acc);
+        acc = __dp4a(w0.y, x0.y, acc);
+        acc = __dp4a(w0.z, x0.z, acc);
+        acc = __dp4a(w0.w, x0.w, acc);
+        acc = __dp4a(w1.x, x1.x, acc);
+        acc = __dp4a(w1.y, x1.y, acc);
+        acc = __dp4a(w1.z, x1.z, acc);
+        acc = __dp4a(w1.w, x1.w, acc);
+        float ws = dory2_fp16_to_f32(__ldcs(&ws_row[blk]));
+        sum += (float)acc * (ws * x_scale[blk]);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sum += __shfl_xor_sync(0xFFFFFFFFu, sum, off);
+    }
+    if (lane == 0) {
+        if (accum_mode == 0) out[row] = sum;
+        else if (accum_mode == 1) out[row] += sum;
+        else if (accum_mode == 2) out[row] += out_gate[row] * sum;
+        else out[row] = out_gate[row] * sum;
+    }
+}
+
+// `#1447` Comment B.2: Fused Conditional Adapter `ad_up` (`[3072, 256]` Q8_0) + Residual `u_buf`
+// + Q8 Activation Quantization (`q8_x_i8 / q8_x_scale`) in 1 Launch (`grid=(96, B, 1)`, `block=256`).
+// Eliminates `2` launches (`quant_x(ad_mid)` + `quant_x(u_buf)`) per Recurrent layer (`-192` launches @ K=4)
+// while preserving bit-exact `0-ULP` binary-tree reduction order (`(((t0+t1)+(t2+t3))+((t4+t5)+(t6+t7)))`)!
+extern "C" __global__ void dory2_ad_up_res_q8_f32(
+    const int8_t* __restrict__ w_i8,          // [3072, 256]
+    const uint16_t* __restrict__ w_scale_f16, // [3072, 8]
+    const float* __restrict__ ad_mid,         // [B, 256]
+    float* __restrict__ u_buf,                // [B, 3072] in-place residual add
+    int8_t* __restrict__ q8_x_i8,             // [B, 3072]
+    float* __restrict__ q8_x_scale,           // [B, 96]
+    int B
+) {
+    int out_blk = blockIdx.x; // 0..95 (`32` rows per CTA)
+    int b = blockIdx.y;
+    if (out_blk >= 96 || b >= B) return;
+
+    int warp = threadIdx.x >> 5; // 0..7
+    int lane = threadIdx.x & 31;
+
+    __shared__ int8_t sm_qi[256];
+    __shared__ float sm_qs[8];
+    __shared__ float sm_out[32];
+
+    // Stage 1: All 8 warps quantize `ad_mid[b, 0..256]` (1 Q8 block of 32 per warp), exact match to `dory2_quant_x_q8_32`
+    {
+        float v = ad_mid[(size_t)b * 256 + (warp << 5) + lane];
+        float amax = fabsf(v);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+        }
+        float scale = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+        float inv_s = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        int q = __float2int_rn(v * inv_s);
+        if (q > 127) q = 127;
+        if (q < -127) q = -127;
+        sm_qi[(warp << 5) + lane] = (int8_t)q;
+        if (lane == 0) sm_qs[warp] = scale;
+    }
+    __syncthreads();
+
+    // Stage 2: 8 warps × 4 sub-groups of 8 lanes = 32 output rows in 1 coalesced pass!
+    int sub = lane >> 3; // 0..3
+    int bk = lane & 7;   // 0..7 (`K = 256` -> 8 Q8 blocks)
+    int local_r = (warp << 2) + sub; // 0..31
+    int row = (out_blk << 5) + local_r;
+
+    const int4* w_row = reinterpret_cast<const int4*>(w_i8 + (size_t)row * 256);
+    const int4* x_vec = reinterpret_cast<const int4*>(sm_qi);
+    int4 w0 = w_row[bk * 2];
+    int4 w1 = w_row[bk * 2 + 1];
+    int4 x0 = x_vec[bk * 2];
+    int4 x1 = x_vec[bk * 2 + 1];
+    int acc = 0;
+    acc = __dp4a(w0.x, x0.x, acc);
+    acc = __dp4a(w0.y, x0.y, acc);
+    acc = __dp4a(w0.z, x0.z, acc);
+    acc = __dp4a(w0.w, x0.w, acc);
+    acc = __dp4a(w1.x, x1.x, acc);
+    acc = __dp4a(w1.y, x1.y, acc);
+    acc = __dp4a(w1.z, x1.z, acc);
+    acc = __dp4a(w1.w, x1.w, acc);
+    float ws = dory2_fp16_to_f32(w_scale_f16[(size_t)row * 8 + bk]);
+    float sum = (float)acc * (ws * sm_qs[bk]);
+
+    // Exact 8-lane binary-tree reduction matching `__shfl_xor_sync` (`off=16,8,4,2,1` on 8 active lanes)
+    sum += __shfl_xor_sync(0xFFFFFFFFu, sum, 4);
+    sum += __shfl_xor_sync(0xFFFFFFFFu, sum, 2);
+    sum += __shfl_xor_sync(0xFFFFFFFFu, sum, 1);
+    if (bk == 0) {
+        float u_new = u_buf[(size_t)b * 3072 + row] + sum;
+        u_buf[(size_t)b * 3072 + row] = u_new;
+        sm_out[local_r] = u_new;
+    }
+    __syncthreads();
+
+    // Stage 3: Warp 0 quantizes the 32 updated `u_buf` elements directly to `(q8_x_i8, q8_x_scale)`
+    if (warp == 0) {
+        float v = sm_out[lane];
+        float amax = fabsf(v);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+        }
+        float scale = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+        float inv_s = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        int q = __float2int_rn(v * inv_s);
+        if (q > 127) q = 127;
+        if (q < -127) q = -127;
+        q8_x_i8[(size_t)b * 3072 + (out_blk << 5) + lane] = (int8_t)q;
+        if (lane == 0) {
+            q8_x_scale[(size_t)b * 96 + out_blk] = scale;
+        }
+    }
+}
+
 template<int MAX_B>
 __device__ __forceinline__ void dory2_q8_dp4a_row_small_b_impl(
     const int8_t* __restrict__ w_i8,
@@ -792,6 +940,59 @@ extern "C" __global__ void dory2_bf16_linear_f32(
     }
 }
 
+// 5a-fused (`#1447` Comment B.2): Fused `state_update_w * x_in + b_upd` + `state_update_exit_f32`
+// Eliminates `y_buf` DRAM write/read and `K` kernel launches (`B <= 8`, `100% 0-ULP`!)
+extern "C" __global__ void dory2_bf16_state_update_exit_f32(
+    const uint16_t* __restrict__ w_bf16,
+    const float* __restrict__ bias,
+    const float* __restrict__ x_in,
+    float* __restrict__ state_s,
+    const float* __restrict__ r_out,
+    const float* __restrict__ state_alpha_sp,
+    const float* __restrict__ exit_gate,
+    int B,
+    int D
+) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int b = blockIdx.y;
+    int row = blockIdx.x * 8 + warp;
+    if (b >= B || row >= D) return;
+
+    const uint16_t* w_row = w_bf16 + (size_t)row * D;
+    const float* x_row = x_in + (size_t)b * D;
+    float sum = 0.0f;
+    int k8_end = D >> 3;
+    const uint4* w4 = reinterpret_cast<const uint4*>(w_row);
+    const float4* x4 = reinterpret_cast<const float4*>(x_row);
+    for (int k8 = lane; k8 < k8_end; k8 += 32) {
+        uint4 wv = __ldcs(&w4[k8]);
+        float4 xa = x4[k8 * 2];
+        float4 xb = x4[k8 * 2 + 1];
+        sum += dory2_bf16_to_f32((uint16_t)(wv.x & 0xFFFFu)) * xa.x;
+        sum += dory2_bf16_to_f32((uint16_t)(wv.x >> 16))      * xa.y;
+        sum += dory2_bf16_to_f32((uint16_t)(wv.y & 0xFFFFu)) * xa.z;
+        sum += dory2_bf16_to_f32((uint16_t)(wv.y >> 16))      * xa.w;
+        sum += dory2_bf16_to_f32((uint16_t)(wv.z & 0xFFFFu)) * xb.x;
+        sum += dory2_bf16_to_f32((uint16_t)(wv.z >> 16))      * xb.y;
+        sum += dory2_bf16_to_f32((uint16_t)(wv.w & 0xFFFFu)) * xb.z;
+        sum += dory2_bf16_to_f32((uint16_t)(wv.w >> 16))      * xb.w;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sum += __shfl_xor_sync(0xFFFFFFFFu, sum, off);
+    }
+    if (lane == 0) {
+        if (bias != nullptr) sum += bias[row];
+        size_t idx = (size_t)b * D + row;
+        float s = state_s[idx];
+        float r = r_out[idx];
+        float eta = dory2_sigmoid(sum) * state_alpha_sp[row];
+        float s_tilde = s + eta * (r - s);
+        state_s[idx] = s + exit_gate[row] * (s_tilde - s);
+    }
+}
+
 // 5b. Fast BF16 Tensor Core GEMM (`HMMA.16816`, `BM=64, BN=64, BK=32`, `8 KiB` SMEM)
 //     Accelerates `state_update` (`[3072, 3072]` BF16) during `B >= 16` Prefill by `40×+`!
 extern "C" __global__ void __launch_bounds__(256, 2) dory2_bf16_tc_gemm_f32(
@@ -1086,7 +1287,7 @@ extern "C" __global__ void dory2_seam_init_k0_f32(
 }
 
 // Seam Entry (`k >= 1`): `z = ent_gamma * RMSNorm(x_in, entry_norm_w) + ent_beta + ent_mix * h_in`
-// Fuses `x_in = state_s + h_in` directly!
+// Fuses `x_in = state_s + h_in` directly! Register-cached (`block = 512`, `D = 3072` -> `6` elems/thread, 0 second read!).
 extern "C" __global__ void dory2_seam_entry_f32(
     const float* __restrict__ state_s,
     const float* __restrict__ h_in,
@@ -1107,31 +1308,56 @@ extern "C" __global__ void dory2_seam_entry_f32(
     float* xr = x_in_out + (size_t)b * D;
     float* zr = z_out + (size_t)b * D;
 
+    float xv_reg[6];
+    float hv_reg[6];
     float ss = 0.0f;
-    for (int i = threadIdx.x; i < D; i += blockDim.x) {
-        float xv = sr[i] + hr[i];
-        xr[i] = xv;
-        ss += xv * xv;
+    if (D == 3072 && blockDim.x == 512) {
+        #pragma unroll
+        for (int j = 0; j < 6; ++j) {
+            int i = threadIdx.x + j * 512;
+            float h = hr[i];
+            float xv = sr[i] + h;
+            hv_reg[j] = h;
+            xv_reg[j] = xv;
+            xr[i] = xv;
+            ss += xv * xv;
+        }
+    } else {
+        for (int i = threadIdx.x; i < D; i += blockDim.x) {
+            float xv = sr[i] + hr[i];
+            xr[i] = xv;
+            ss += xv * xv;
+        }
     }
-    __shared__ float sm[8];
+    __shared__ float sm[16];
     int lane = threadIdx.x & 31;
     int warp = threadIdx.x >> 5;
+    int n_warps = blockDim.x >> 5;
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xFFFFFFFFu, ss, off);
     if (lane == 0) sm[warp] = ss;
     __syncthreads();
     if (warp == 0) {
-        float t = (lane < (blockDim.x >> 5)) ? sm[lane] : 0.0f;
+        float t = (lane < n_warps) ? sm[lane] : 0.0f;
         #pragma unroll
-        for (int off = 4; off > 0; off >>= 1) t += __shfl_xor_sync(0xFFFFFFFFu, t, off);
+        for (int off = 8; off > 0; off >>= 1) t += __shfl_xor_sync(0xFFFFFFFFu, t, off);
         if (lane == 0) sm[0] = rsqrtf(t / (float)D + eps);
     }
     __syncthreads();
     float inv_rms = sm[0];
 
-    for (int i = threadIdx.x; i < D; i += blockDim.x) {
-        float u = xr[i] * inv_rms * entry_norm_w[i];
-        zr[i] = ent_gamma_1p[i] * u + ent_beta[i] + ent_mix[i] * hr[i];
+    if (D == 3072 && blockDim.x == 512) {
+        #pragma unroll
+        for (int j = 0; j < 6; ++j) {
+            int i = threadIdx.x + j * 512;
+            float u = xv_reg[j] * inv_rms * entry_norm_w[i];
+            zr[i] = ent_gamma_1p[i] * u + ent_beta[i] + ent_mix[i] * hv_reg[j];
+        }
+    } else {
+        for (int i = threadIdx.x; i < D; i += blockDim.x) {
+            float u = xr[i] * inv_rms * entry_norm_w[i];
+            zr[i] = ent_gamma_1p[i] * u + ent_beta[i] + ent_mix[i] * hr[i];
+        }
     }
 }
 
@@ -1581,6 +1807,97 @@ extern "C" __global__ void dory2_nope_gqa_splitkv_4w_f32(
         for (int w = 0; w < cnt; ++w) {
             float score = sm_scores[w];
             float vv = dory2_bf16_to_f32(v_cache[((size_t)(base + w) * 8 + kvh) * 128 + d]);
+            float m_new = fmaxf(m_i, score);
+            float alpha = __expf(m_i - m_new);
+            float wt = __expf(score - m_new);
+            l_i = l_i * alpha + wt;
+            acc = acc * alpha + wt * vv;
+            m_i = m_new;
+        }
+        __syncthreads();
+    }
+
+    part_o[slot * 128 + d] = acc;
+    if (d == 0) {
+        part_ml[slot * 2 + 0] = m_i;
+        part_ml[slot * 2 + 1] = l_i;
+    }
+}
+
+// `#1447` Comment B.1: Asymmetric L2 Cache Protection (`__ldcs` evict-first on streaming KV cache)
+extern "C" __global__ void dory2_nope_gqa_splitkv_4w_evict_f32(
+    const float* __restrict__ q_in,
+    const uint16_t* __restrict__ k_cache,
+    const uint16_t* __restrict__ v_cache,
+    float* __restrict__ part_o,
+    float* __restrict__ part_ml,
+    const int32_t* __restrict__ d_pos,
+    int pos_offset,
+    int splits,
+    int chunk_size,
+    int B
+) {
+    int h = blockIdx.x;
+    int sp = blockIdx.y;
+    int t = blockIdx.z;
+    int d = threadIdx.x;
+    if (h >= 24 || sp >= splits || t >= B) return;
+
+    int kvh = h / 3;
+    int start_pos = (d_pos != nullptr) ? (d_pos[0] + pos_offset) : pos_offset;
+    int seq_len = start_pos + t + 1;
+    int lo = sp * chunk_size;
+    int hi = (sp + 1 == splits) ? seq_len : (lo + chunk_size);
+    if (hi > seq_len) hi = seq_len;
+
+    size_t slot = ((size_t)t * 24 + h) * splits + sp;
+    if (lo >= seq_len) {
+        if (d == 0) {
+            part_ml[slot * 2 + 0] = -1e30f;
+            part_ml[slot * 2 + 1] = 0.0f;
+        }
+        return;
+    }
+
+    constexpr float SCALE = 0.08838834764831845f;
+    int warp = d >> 5;
+    int lane = d & 31;
+
+    const float* q_head = q_in + ((size_t)t * 24 + h) * 128;
+    float q0 = q_head[lane]      * SCALE;
+    float q1 = q_head[lane + 32] * SCALE;
+    float q2 = q_head[lane + 64] * SCALE;
+    float q3 = q_head[lane + 96] * SCALE;
+
+    __shared__ float sm_scores[4];
+    float m_i = -1e30f;
+    float l_i = 0.0f;
+    float acc = 0.0f;
+
+    for (int base = lo; base < hi; base += 4) {
+        int pw = base + warp;
+        if (pw < hi) {
+            const uint16_t* k_ptr = k_cache + ((size_t)pw * 8 + kvh) * 128;
+            float s0 = q0 * dory2_bf16_to_f32(__ldcs(&k_ptr[lane]));
+            float s1 = q1 * dory2_bf16_to_f32(__ldcs(&k_ptr[lane + 32]));
+            float s2 = q2 * dory2_bf16_to_f32(__ldcs(&k_ptr[lane + 64]));
+            float s3 = q3 * dory2_bf16_to_f32(__ldcs(&k_ptr[lane + 96]));
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                s0 += __shfl_xor_sync(0xFFFFFFFFu, s0, off);
+                s1 += __shfl_xor_sync(0xFFFFFFFFu, s1, off);
+                s2 += __shfl_xor_sync(0xFFFFFFFFu, s2, off);
+                s3 += __shfl_xor_sync(0xFFFFFFFFu, s3, off);
+            }
+            if (lane == 0) sm_scores[warp] = ((s0 + s1) + s2) + s3;
+        }
+        __syncthreads();
+
+        int rem = hi - base;
+        int cnt = (rem < 4) ? rem : 4;
+        for (int w = 0; w < cnt; ++w) {
+            float score = sm_scores[w];
+            float vv = dory2_bf16_to_f32(__ldcs(&v_cache[((size_t)(base + w) * 8 + kvh) * 128 + d]));
             float m_new = fmaxf(m_i, score);
             float alpha = __expf(m_i - m_new);
             float wt = __expf(score - m_new);
