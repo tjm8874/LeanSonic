@@ -20,12 +20,14 @@ use leansonic_core::generated_low_ir::{
     mg_is_long_prompt_v370_ir, mg_is_stop_tok_1236_ir, mg_max_new_clamped_1236_ir,
     mg_non_empty_1236_ir, mg_prefix_reuse_plan_1278_ir, mg_prompt_exceeds_ctx_1236_ir,
     mg_reasoning_strength_1236_ir, mg_should_defer_long_prompt_v370_ir, mg_slot_in_bounds_1236_ir,
+    session_park_admit_1425_ir,
 };
 use leansonic_core::generated_spec::{
-    MG_BARE_HEADER_MAX_BYTES_SSOT, MG_LONG_PROMPT_INTERLEAVE_THRESHOLD_SSOT, MG_TOK_BOS_SSOT,
-    MG_TOK_EOM_SSOT, MG_TOK_EOS_SSOT, MG_TOK_EOT_SSOT, MG_TOK_MESSAGE_SSOT, MG_TOK_START_SSOT,
+    EXPPACK_PARK_MIN_TOKENS_1425_SSOT, MG_BARE_HEADER_MAX_BYTES_SSOT,
+    MG_LONG_PROMPT_INTERLEAVE_THRESHOLD_SSOT, MG_TOK_BOS_SSOT, MG_TOK_EOM_SSOT, MG_TOK_EOS_SSOT,
+    MG_TOK_EOT_SSOT, MG_TOK_MESSAGE_SSOT, MG_TOK_START_SSOT,
 };
-use leansonic_core::muse_glimmer_gpu::MuseGlimmerGpuEngine;
+use leansonic_core::muse_glimmer_gpu::{MuseGlimmerGpuEngine, MuseGlimmerParkedState};
 use leansonic_core::qwen_bpe::QwenBpeTokenizer;
 use leansonic_core::serving::{
     eff_rem_at_admission, json_escape, select_next_pending_prefill, ChatToolCall, FinishReason,
@@ -1694,12 +1696,115 @@ fn mg_prefix_reuse_enabled() -> bool {
     std::env::var("LEANSONIC_MG_PREFIX_REUSE").ok().as_deref() == Some("1")
 }
 
-/// Opt-in `C=1` multi-turn KV prefix reuse state (`#1278`).
-/// Tracks the previous prompt's exact token IDs and whether slot-0 KV is valid for reuse.
+fn mg_exppack_enabled() -> bool {
+    std::env::var("LEANSONIC_EXPPACK_KV")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true)
+}
+
+struct MgParkedEntry {
+    tokens: Vec<u32>,
+    state: MuseGlimmerParkedState,
+    last_used: u64,
+}
+
+/// Issue `#1425`: Bounded LRU Host-RAM `PromptParkPool` for `Muse-Glimmer-1.5` (`Pop-Before-Park`
+/// `#728`, cgroup-clamped budget `#683`, `#830` Linux glibc `malloc_trim(0)`, and `0-ULP` `ExpPack`).
+struct MgSessionParkPool {
+    budget_bytes: usize,
+    used_bytes: usize,
+    tick: u64,
+    entries: Vec<MgParkedEntry>,
+}
+
+impl Default for MgSessionParkPool {
+    fn default() -> Self {
+        Self::new(leansonic_core::sticky_slot::resolve_prompt_park_budget_bytes(None))
+    }
+}
+
+impl MgSessionParkPool {
+    fn new(budget_bytes: usize) -> Self {
+        Self {
+            budget_bytes,
+            used_bytes: 0,
+            tick: 0,
+            entries: Vec::new(),
+        }
+    }
+
+    fn pop_longest_strict_prefix(
+        &mut self,
+        prompt_ids: &[u32],
+    ) -> Option<(Vec<u32>, MuseGlimmerParkedState)> {
+        let mut best: Option<(usize, usize)> = None;
+        for (idx, e) in self.entries.iter().enumerate() {
+            let plen = e.tokens.len();
+            if plen >= EXPPACK_PARK_MIN_TOKENS_1425_SSOT
+                && plen < prompt_ids.len()
+                && prompt_ids.starts_with(&e.tokens)
+                && best.is_none_or(|(_, bl)| plen > bl)
+            {
+                best = Some((idx, plen));
+            }
+        }
+        let (idx, _) = best?;
+        let entry = self.entries.swap_remove(idx);
+        self.used_bytes = self.used_bytes.saturating_sub(entry.state.stored_bytes);
+        Some((entry.tokens, entry.state))
+    }
+
+    fn park(&mut self, tokens: Vec<u32>, state: MuseGlimmerParkedState) -> bool {
+        let entry_bytes = state.stored_bytes;
+        if !session_park_admit_1425_ir(
+            self.budget_bytes > 0,
+            tokens.len() as u64,
+            EXPPACK_PARK_MIN_TOKENS_1425_SSOT as u64,
+            entry_bytes as u64,
+            self.budget_bytes as u64,
+        ) {
+            return false;
+        }
+        let mut freed = 0usize;
+        // Drop any duplicate exact-token entry before admitting fresh state
+        if let Some(dup_idx) = self.entries.iter().position(|e| e.tokens == tokens) {
+            let old = self.entries.swap_remove(dup_idx);
+            self.used_bytes = self.used_bytes.saturating_sub(old.state.stored_bytes);
+            freed = freed.saturating_add(old.state.stored_bytes);
+        }
+        while self.used_bytes.saturating_add(entry_bytes) > self.budget_bytes {
+            let Some((lru_idx, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used)
+            else {
+                break;
+            };
+            let evicted = self.entries.swap_remove(lru_idx);
+            self.used_bytes = self.used_bytes.saturating_sub(evicted.state.stored_bytes);
+            freed = freed.saturating_add(evicted.state.stored_bytes);
+        }
+        if leansonic_core::host_ram::should_trim_heap(freed) {
+            let _ = leansonic_core::host_ram::release_free_heap_if_linux();
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.used_bytes = self.used_bytes.saturating_add(entry_bytes);
+        self.entries.push(MgParkedEntry {
+            tokens,
+            state,
+            last_used: self.tick,
+        });
+        true
+    }
+}
+
+/// Opt-in `C=1` multi-turn KV prefix reuse state (`#1278`) + multi-session `PromptParkPool` (`#1425`).
 #[derive(Default)]
 struct MgSinglePrefixState {
     prompt_ids: Vec<u32>,
     valid: bool,
+    park_pool: MgSessionParkPool,
 }
 
 impl MgSinglePrefixState {
@@ -1921,11 +2026,37 @@ impl ServingBackend for MuseGlimmerServingBackend {
                 } else {
                     0
                 };
-                // Invalidate before mutating GPU KV so any error/cancel leaves state conservatively cold.
-                prefix_state.invalidate();
+                // Issue `#1425`: Pop-Before-Park (`#728`) multi-session Host-RAM parking when live
+                // slot-0 cannot satisfy the incoming prompt directly.
+                let mut parked_reuse_len = 0usize;
+                if reuse_len == 0 && mg_prefix_reuse_enabled() && !engine.basin_enabled() {
+                    let popped = prefix_state
+                        .park_pool
+                        .pop_longest_strict_prefix(&prompt_ids);
+                    if prefix_state.valid
+                        && prefix_state.prompt_ids.len() >= EXPPACK_PARK_MIN_TOKENS_1425_SSOT
+                        && prefix_state.park_pool.budget_bytes > 0
+                    {
+                        if let Ok(snap) = engine.snapshot_slot0_state(mg_exppack_enabled()) {
+                            let prev_toks = std::mem::take(&mut prefix_state.prompt_ids);
+                            let _ = prefix_state.park_pool.park(prev_toks, snap);
+                        }
+                    }
+                    prefix_state.invalidate();
+                    if let Some((pop_toks, pop_snap)) = popped {
+                        if engine.restore_slot0_state(&pop_snap).is_ok() {
+                            parked_reuse_len = pop_toks.len();
+                        }
+                    }
+                } else {
+                    // Invalidate before mutating GPU KV so any error/cancel leaves state conservatively cold.
+                    prefix_state.invalidate();
+                }
                 let prefill_slice = if reuse_len > 0 && reuse_len < prompt_ids.len() {
                     engine.restore_prefix_pos_slot0(reuse_len);
                     &prompt_ids[reuse_len..]
+                } else if parked_reuse_len > 0 && parked_reuse_len < prompt_ids.len() {
+                    &prompt_ids[parked_reuse_len..]
                 } else {
                     engine.reset();
                     &prompt_ids[..]

@@ -3033,6 +3033,46 @@ pub const fn dory2_rollback_pos_1423_ir(pos_before: u64, accepted: u64) -> u64 {
     (pos_before).saturating_add(accepted)
 }
 
+/// Lean #1425 LowRustIR: select closed chunk mode (0=CONST, 1=HUFF iff huff<raw, 2=RAW).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn exppack_select_chunk_mode_1425_ir(all_same: bool, huff_bytes: u64, raw_exp_bytes: u64) -> u64 {
+    (if all_same { 0u64 } else { (if ((huff_bytes) < (raw_exp_bytes)) { 1u64 } else { 2u64 }) })
+}
+
+/// Lean #1425 LowRustIR: exact wire byte count of one ExpPack chunk.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn exppack_chunk_wire_bytes_1425_ir(mode: u64, elems: u64, huff_bytes: u64) -> u64 {
+    (12u64).saturating_add((elems).saturating_add((if ((mode) == (0u64)) { 1u64 } else { (if ((mode) == (1u64)) { huff_bytes } else { elems }) })))
+}
+
+/// Lean #1425 LowRustIR: fail-closed decoder chunk header & slice bounds check.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn exppack_validate_chunk_bounds_1425_ir(mode: u64, elems: u64, exp_payload_bytes: u64, offset: u64, total_bytes: u64) -> bool {
+    ((((((mode) <= (2u64)) && ((1u64) <= (elems))) && ((elems) <= (65536u64))) && ((((mode) == (0u64)) && ((exp_payload_bytes) == (1u64))) || ((((mode) == (2u64)) && ((exp_payload_bytes) == (elems))) || (((mode) == (1u64)) && ((6u64) <= (exp_payload_bytes)))))) && (((offset).saturating_add((12u64).saturating_add((elems).saturating_add(exp_payload_bytes)))) <= (total_bytes)))
+}
+
+/// Lean #1425 LowRustIR: non-expansion compressed stream upper bound.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn exppack_max_compressed_bytes_1425_ir(total_elems: u64) -> u64 {
+    (16u64).saturating_add((((match ((total_elems).saturating_add(65535u64)).checked_div(65536u64) { Some(v) => v, None => 0u64 })).saturating_mul(12u64)).saturating_add((2u64).saturating_mul(total_elems)))
+}
+
+/// Lean #1425 LowRustIR: multi-session PromptParkPool admission & budget guard.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn session_park_admit_1425_ir(pool_enabled: bool, prompt_len: u64, min_tokens: u64, entry_bytes: u64, budget_bytes: u64) -> bool {
+    (((pool_enabled && ((min_tokens) <= (prompt_len))) && ((1u64) <= (entry_bytes))) && ((entry_bytes) <= (budget_bytes)))
+}
+
 /// SSOT #1116: collision-free non-negative MTP CUDA-graph cache key.
 #[inline]
 #[rustfmt::skip]

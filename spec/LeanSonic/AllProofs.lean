@@ -98,4 +98,5 @@ import LeanSonic.Proofs.NemoChonkMtpGpuChain1421
 import LeanSonic.Proofs.NemoChonkSparseTile1422
 import LeanSonic.Proofs.Rfc8259Number1426
 import LeanSonic.Proofs.Dory2LoopSpec1423
+import LeanSonic.Proofs.ExpPackKv1425
 import LeanSonic.Export.PlanFfi

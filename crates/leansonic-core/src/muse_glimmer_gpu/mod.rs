@@ -1481,6 +1481,23 @@ pub struct MuseGlimmerGpuEngine {
     df2: Option<MuseGlimmerDflash2Gpu>,
 }
 
+/// Issue `#1425`: Host-RAM parked snapshot of `Muse-Glimmer-1.5` slot-0 BF16 KV state
+/// (13 Global layers + 39 SWA rings + optional 5-layer DFlash-2 ring), optionally compressed
+/// `100% 0-ULP` with `ExpPack`.
+#[derive(Clone)]
+pub struct MuseGlimmerParkedState {
+    pub pos: usize,
+    pub full_pos: usize,
+    pub written_high_water: usize,
+    pub swa_rows: usize,
+    pub df2_ctx_len: Option<usize>,
+    pub df2_active_rows: usize,
+    pub compressed: bool,
+    pub raw_kv_bytes: usize,
+    pub stored_bytes: usize,
+    pub kv_payload: Vec<u8>,
+}
+
 /// Split-KV partition count selection policy for batched `DFlash-2` verification (`#1272`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BatchedDf2SplitKvMode {
@@ -2779,6 +2796,141 @@ impl MuseGlimmerGpuEngine {
         }
         self.solo_adaptive.reset_prompt_calibration();
         self.recent_tokens.clear();
+    }
+
+    /// Issue `#1425`: Capture complete slot-0 BF16 KV state (13 Global layers `[0..pos)` +
+    /// 39 SWA rings `[0..min(pos, swa_ring_cap))` + optional 5-layer DFlash-2 KV ring) into
+    /// Host RAM with optional `0-ULP` lossless `ExpPack` compression (`+0 B` VRAM).
+    pub fn snapshot_slot0_state(
+        &self,
+        use_exppack: bool,
+    ) -> Result<MuseGlimmerParkedState, String> {
+        if self.basin_cfg.is_some() {
+            return Err("snapshot_slot0_state unsupported when BasinKV is active".to_string());
+        }
+        let _ = self.ctx.bind_current();
+        self.ctx.sync_compute()?;
+        let pos = self.pos.min(self.gpu_full_cap);
+        let full_plane_bytes = pos * MG_KV_DIM * 2;
+        let swa_rows = self.written_high_water.max(pos).min(self.swa_ring_cap);
+        let swa_plane_bytes = swa_rows * MG_KV_DIM * 2;
+        let (df2_ctx_len, df2_active_rows, df2_raw) = if let Some(ref df2) = self.df2 {
+            let (cl, ar, buf) = df2.snapshot_slot0_kv_raw()?;
+            (Some(cl), ar, buf)
+        } else {
+            (None, 0, Vec::new())
+        };
+        let target_full_bytes = MG_FULL_LAYERS * 2 * full_plane_bytes;
+        let target_swa_bytes = MG_SWA_LAYERS * 2 * swa_plane_bytes;
+        let raw_bytes = target_full_bytes + target_swa_bytes + df2_raw.len();
+        let mut raw = vec![0u8; raw_bytes];
+        let mut off = 0usize;
+        if full_plane_bytes > 0 {
+            for l in 0..MG_FULL_LAYERS {
+                self.full_k[l].copy_to_host_bytes(&mut raw[off..off + full_plane_bytes])?;
+                off += full_plane_bytes;
+                self.full_v[l].copy_to_host_bytes(&mut raw[off..off + full_plane_bytes])?;
+                off += full_plane_bytes;
+            }
+        }
+        if swa_plane_bytes > 0 {
+            for l in 0..MG_SWA_LAYERS {
+                self.swa_k[l].copy_to_host_bytes(&mut raw[off..off + swa_plane_bytes])?;
+                off += swa_plane_bytes;
+                self.swa_v[l].copy_to_host_bytes(&mut raw[off..off + swa_plane_bytes])?;
+                off += swa_plane_bytes;
+            }
+        }
+        if !df2_raw.is_empty() {
+            raw[off..off + df2_raw.len()].copy_from_slice(&df2_raw);
+        }
+        let kv_payload = if use_exppack {
+            crate::exppack::exppack_compress_bf16_bytes(&raw)?
+        } else {
+            raw
+        };
+        let stored_bytes = kv_payload.len();
+        Ok(MuseGlimmerParkedState {
+            pos,
+            full_pos: self.full_pos.min(self.gpu_full_cap),
+            written_high_water: self.written_high_water,
+            swa_rows,
+            df2_ctx_len,
+            df2_active_rows,
+            compressed: use_exppack,
+            raw_kv_bytes: raw_bytes,
+            stored_bytes,
+            kv_payload,
+        })
+    }
+
+    /// Issue `#1425`: Restore a `MuseGlimmerParkedState` (decompressing `ExpPack` with fail-closed
+    /// bounds/checksum verification if compressed) into live GPU slot-0 with `100% 0-ULP` fidelity.
+    pub fn restore_slot0_state(&mut self, snap: &MuseGlimmerParkedState) -> Result<(), String> {
+        if self.basin_cfg.is_some() {
+            return Err("restore_slot0_state unsupported when BasinKV is active".to_string());
+        }
+        if snap.pos > self.gpu_full_cap || snap.swa_rows > self.swa_ring_cap {
+            return Err("restore_slot0_state: snapshot exceeds engine capacity".to_string());
+        }
+        if snap.df2_ctx_len.is_some() != self.df2.is_some() {
+            return Err("restore_slot0_state: DFlash-2 presence mismatch".to_string());
+        }
+        let raw_owned: Vec<u8>;
+        let raw: &[u8] = if snap.compressed {
+            raw_owned = crate::exppack::exppack_decompress_bf16_bytes(&snap.kv_payload)?;
+            &raw_owned
+        } else {
+            &snap.kv_payload
+        };
+        let full_plane_bytes = snap.pos * MG_KV_DIM * 2;
+        let swa_plane_bytes = snap.swa_rows * MG_KV_DIM * 2;
+        let df2_bytes = if snap.df2_ctx_len.is_some() {
+            dflash2::DF2_LAYERS * 2 * snap.df2_active_rows * dflash2::DF2_KV_DIM * 2
+        } else {
+            0
+        };
+        let expected_raw =
+            MG_FULL_LAYERS * 2 * full_plane_bytes + MG_SWA_LAYERS * 2 * swa_plane_bytes + df2_bytes;
+        if raw.len() != expected_raw || raw.len() != snap.raw_kv_bytes {
+            return Err(format!(
+                "restore_slot0_state: decoded bytes {} != expected {expected_raw}",
+                raw.len()
+            ));
+        }
+        let _ = self.ctx.bind_current();
+        let mut off = 0usize;
+        if full_plane_bytes > 0 {
+            for l in 0..MG_FULL_LAYERS {
+                self.full_k[l].copy_from_host_bytes_fenced(&raw[off..off + full_plane_bytes])?;
+                off += full_plane_bytes;
+                self.full_v[l].copy_from_host_bytes_fenced(&raw[off..off + full_plane_bytes])?;
+                off += full_plane_bytes;
+            }
+        }
+        if swa_plane_bytes > 0 {
+            for l in 0..MG_SWA_LAYERS {
+                self.swa_k[l].copy_from_host_bytes_fenced(&raw[off..off + swa_plane_bytes])?;
+                off += swa_plane_bytes;
+                self.swa_v[l].copy_from_host_bytes_fenced(&raw[off..off + swa_plane_bytes])?;
+                off += swa_plane_bytes;
+            }
+        }
+        if let (Some(ref mut df2), Some(cl)) = (&mut self.df2, snap.df2_ctx_len) {
+            df2.restore_slot0_kv_raw(cl, snap.df2_active_rows, &raw[off..off + df2_bytes])?;
+        }
+        self.pos = snap.pos;
+        self.full_pos = snap.full_pos;
+        self.written_high_water = snap.written_high_water;
+        if let Some(p0) = self.slot_pos.first_mut() {
+            *p0 = snap.pos;
+        }
+        if let Some(fp0) = self.slot_full_pos.first_mut() {
+            *fp0 = snap.full_pos;
+        }
+        self.solo_adaptive.reset_prompt_calibration();
+        self.recent_tokens.clear();
+        self.ctx.sync_compute()
     }
 
     #[inline]
@@ -9673,5 +9825,132 @@ mod tests {
                 (mdb - mda) / mda * 100.0,
             );
         }
+    }
+
+    /// Issue `#1425`: Ceilings-First real BF16 KV `ExpPack` ratio & decode bandwidth +
+    /// alternating `A -> B -> A` (`16K` ctx) `0-ULP` parity & `N=6` ABBA TTFT benchmark.
+    #[test]
+    #[ignore = "Requires physical Blackwell GPU + Muse-Glimmer-1.5-30B-NVFP4 weights (#1425)"]
+    fn gpu_1425_mg_exppack_and_park_pool_0ulp_abba() {
+        let model_dir = std::env::var("MG_TEST_MODEL_DIR")
+            .unwrap_or_else(|_| "./weights/muse-glimmer-1.5-30b-nvfp4".to_string());
+        let ctx_len: usize = std::env::var("MG_1425_CTX")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(16384);
+        let pairs: usize = std::env::var("MG_1425_PAIRS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let mut eng = MuseGlimmerGpuEngine::load_from_dir(Path::new(&model_dir), ctx_len + 256)
+            .expect("load");
+        let has_df2 = eng
+            .load_dflash2_from_dir(Path::new(&model_dir))
+            .unwrap_or(false);
+
+        // Build deterministic 16K Session A prefix + 64-token turn-2 suffix + Session B distractor
+        let mut sess_a_prefix: Vec<u32> = Vec::with_capacity(ctx_len);
+        for i in 0..ctx_len {
+            sess_a_prefix.push(1000 + ((i * 7919 + 17) % 12000) as u32);
+        }
+        let mut sess_a_turn2 = sess_a_prefix.clone();
+        for i in 0..64 {
+            sess_a_turn2.push(5000 + ((i * 3571 + 29) % 4000) as u32);
+        }
+        let mut sess_b: Vec<u32> = Vec::with_capacity(512);
+        for i in 0..512 {
+            sess_b.push(20000 + ((i * 1009 + 7) % 8000) as u32);
+        }
+
+        // 1. Cold prefill Session A prefix -> measure real BF16 KV ExpPack ratio & decode GB/s
+        eng.reset();
+        let _ = eng.prefill_tokens(&sess_a_prefix).expect("prefill A");
+        let snap_raw = eng.snapshot_slot0_state(false).expect("snap raw");
+        let t_enc = Instant::now();
+        let snap_exp = eng.snapshot_slot0_state(true).expect("snap exppack");
+        let enc_ms = t_enc.elapsed().as_secs_f64() * 1e3;
+
+        let t_dec = Instant::now();
+        let dec_raw = crate::exppack::exppack_decompress_bf16_bytes(&snap_exp.kv_payload)
+            .expect("decompress");
+        let dec_s = t_dec.elapsed().as_secs_f64();
+        assert_eq!(
+            dec_raw, snap_raw.kv_payload,
+            "real MG BF16 KV ExpPack 0-ULP mismatch"
+        );
+        let ratio = snap_raw.raw_kv_bytes as f64 / snap_exp.stored_bytes as f64;
+        let dec_gbs = (snap_raw.raw_kv_bytes as f64 / 1e9) / dec_s;
+        println!(
+            "[#1425 MG ExpPack Real KV ctx={ctx_len} df2={has_df2}] raw={:.2} MiB -> exppack={:.2} MiB (ratio={ratio:.3}x) | snap+enc={enc_ms:.2} ms | cpu_decode={:.2} ms ({dec_gbs:.2} GB/s) | 0-ULP=EXACT",
+            snap_raw.raw_kv_bytes as f64 / 1048576.0,
+            snap_exp.stored_bytes as f64 / 1048576.0,
+            dec_s * 1e3
+        );
+
+        // 2. Alternating A -> B -> A 0-ULP parity (Cold A_turn2 vs Parked A -> B -> Restore A + suffix)
+        eng.reset();
+        let cold_first = eng.prefill_tokens(&sess_a_turn2).expect("cold A2");
+        let cold_ids = eng.decode_greedy_n(cold_first, 32).expect("cold gen");
+
+        // Clobber GPU with Session B, then restore parked Session A (ExpPack) + prefill 64-tok suffix
+        eng.reset();
+        let _ = eng.prefill_tokens(&sess_b).expect("prefill B");
+        eng.restore_slot0_state(&snap_exp).expect("restore A");
+        let park_first = eng
+            .prefill_tokens(&sess_a_turn2[ctx_len..])
+            .expect("suffix A2");
+        let park_ids = eng.decode_greedy_n(park_first, 32).expect("park gen");
+        assert_eq!(
+            cold_ids, park_ids,
+            "MG A->B->A PromptParkPool+ExpPack must be 100% 0-ULP identical to cold prefill"
+        );
+        println!(
+            "[#1425 MG A->B->A 0-ULP] PASS: {} tokens bit-exact (first={cold_first}=={park_first})",
+            cold_ids.len()
+        );
+
+        // 3. Interleaved N=6 ABBA TTFT (Arm A: Cold A_turn2 after B vs Arm B: Restore ExpPack A + 64-tok suffix after B)
+        let mut a_ms = Vec::new();
+        let mut b_ms = Vec::new();
+        let mut wins = 0usize;
+        for p in 0..pairs {
+            let run_cold = |e: &mut MuseGlimmerGpuEngine| -> f64 {
+                e.reset();
+                let _ = e.prefill_tokens(&sess_b).unwrap();
+                let t0 = Instant::now();
+                e.reset();
+                let _ = e.prefill_tokens(&sess_a_turn2).unwrap();
+                t0.elapsed().as_secs_f64() * 1e3
+            };
+            let run_park = |e: &mut MuseGlimmerGpuEngine| -> f64 {
+                e.reset();
+                let _ = e.prefill_tokens(&sess_b).unwrap();
+                let t0 = Instant::now();
+                e.restore_slot0_state(&snap_exp).unwrap();
+                let _ = e.prefill_tokens(&sess_a_turn2[ctx_len..]).unwrap();
+                t0.elapsed().as_secs_f64() * 1e3
+            };
+            let (ta, tb) = if p % 2 == 0 {
+                (run_cold(&mut eng), run_park(&mut eng))
+            } else {
+                let b = run_park(&mut eng);
+                let a = run_cold(&mut eng);
+                (a, b)
+            };
+            if tb < ta {
+                wins += 1;
+            }
+            a_ms.push(ta);
+            b_ms.push(tb);
+        }
+        a_ms.sort_by(|x, y| x.total_cmp(y));
+        b_ms.sort_by(|x, y| x.total_cmp(y));
+        let ma = 0.5 * (a_ms[pairs / 2 - 1] + a_ms[pairs / 2]);
+        let mb = 0.5 * (b_ms[pairs / 2 - 1] + b_ms[pairs / 2]);
+        println!(
+            "[#1425 MG ABBA N={pairs} ctx={ctx_len}+64] Cold TTFT={ma:.2} ms -> ExpPack Park Restore TTFT={mb:.2} ms ({:.2}x, {:+.2}%, {wins}/{pairs} wins)",
+            ma / mb,
+            (mb - ma) / ma * 100.0
+        );
     }
 }

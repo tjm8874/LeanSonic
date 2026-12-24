@@ -623,6 +623,48 @@ impl MuseGlimmerDflash2Gpu {
         self.ctx_len = p;
     }
 
+    /// Issue `#1425`: Capture slot-0 5-layer DFlash-2 SWA BF16 KV ring into a contiguous Host-RAM
+    /// byte buffer (`[5][2][active_rows, 1024] BF16`).
+    pub(super) fn snapshot_slot0_kv_raw(&self) -> Result<(usize, usize, Vec<u8>), String> {
+        let active_rows = self.ctx_len.min(DF2_SWA_RING);
+        let plane_bytes = active_rows * DF2_KV_DIM * 2;
+        let mut raw = vec![0u8; DF2_LAYERS * 2 * plane_bytes];
+        if plane_bytes > 0 {
+            let mut off = 0usize;
+            for l in 0..DF2_LAYERS {
+                self.kv_k[l].copy_to_host_bytes(&mut raw[off..off + plane_bytes])?;
+                off += plane_bytes;
+                self.kv_v[l].copy_to_host_bytes(&mut raw[off..off + plane_bytes])?;
+                off += plane_bytes;
+            }
+        }
+        Ok((self.ctx_len, active_rows, raw))
+    }
+
+    /// Issue `#1425`: Restore slot-0 5-layer DFlash-2 SWA BF16 KV ring from a raw Host-RAM buffer.
+    pub(super) fn restore_slot0_kv_raw(
+        &mut self,
+        ctx_len: usize,
+        active_rows: usize,
+        raw: &[u8],
+    ) -> Result<(), String> {
+        let plane_bytes = active_rows * DF2_KV_DIM * 2;
+        if active_rows > DF2_SWA_RING || raw.len() != DF2_LAYERS * 2 * plane_bytes {
+            return Err("mg_df2 restore_slot0_kv_raw: length mismatch".to_string());
+        }
+        if plane_bytes > 0 {
+            let mut off = 0usize;
+            for l in 0..DF2_LAYERS {
+                self.kv_k[l].copy_from_host_bytes_fenced(&raw[off..off + plane_bytes])?;
+                off += plane_bytes;
+                self.kv_v[l].copy_from_host_bytes_fenced(&raw[off..off + plane_bytes])?;
+                off += plane_bytes;
+            }
+        }
+        self.set_ctx_len_slot0(ctx_len);
+        Ok(())
+    }
+
     /// Rewinds a slot's logical DFlash-2 context cursor by `n_drop` tokens (`#1275` mid-block budget cut).
     pub fn rollback_slot(&mut self, slot: usize, n_drop: usize) {
         if mg_slot_in_bounds_1236_ir(slot as u64, self.slot_ctx_len.len() as u64) {

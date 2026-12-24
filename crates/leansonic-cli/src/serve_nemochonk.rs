@@ -16,10 +16,11 @@ use leansonic_core::generated_low_ir::{
     nc_serve_prefix_pinned_eligible_1387_ir, nc_serve_save_prefix_eligible_1387_ir,
     nc_serve_take_one_1387_ir, nc_tekken_is_stop_tok_1285_ir, nc_tekken_json_ctrl_escape_1387_ir,
     nc_tekken_text_nonempty_1387_ir, serving_tools_inject_active_1352_ir,
+    session_park_admit_1425_ir,
 };
 use leansonic_core::generated_spec::{
-    NC_ARGMAX_BLOCKS_1368_SSOT, NC_CH_REASONING_1367_SSOT, NC_CH_TOOL_ARGS_1367_SSOT,
-    NC_CH_TOOL_NAME_1367_SSOT, NC_CH_VISIBLE_1367_SSOT,
+    EXPPACK_PARK_MIN_TOKENS_1425_SSOT, NC_ARGMAX_BLOCKS_1368_SSOT, NC_CH_REASONING_1367_SSOT,
+    NC_CH_TOOL_ARGS_1367_SSOT, NC_CH_TOOL_NAME_1367_SSOT, NC_CH_VISIBLE_1367_SSOT,
     NC_PREFIX_EXACT_RESEND_MAX_NON_MACRO_1390_SSOT, NC_TEKKEN_TOK_THINK_END_SSOT,
     NC_TEKKEN_TOK_THINK_SSOT, NC_VOCAB_SSOT,
 };
@@ -29,8 +30,8 @@ use leansonic_core::nemochonk_gpu::tekken::{
     TekkenTokenizer, TEKKEN_STOP_TOKENS, TOK_EOS, TOK_THINK_END,
 };
 use leansonic_core::nemochonk_gpu::{
-    build_sparse_tile_table_1422, NcPrefixCopyMode, NemoChonkGpuEngine, NemoChonkPinnedPrefixSlot,
-    NemoChonkPrefixSnapshot,
+    build_sparse_tile_table_1422, NcPrefixCopyMode, NemoChonkFullSessionSnapshot,
+    NemoChonkGpuEngine, NemoChonkPinnedPrefixSlot, NemoChonkPrefixSnapshot,
 };
 use leansonic_core::serving::{
     FinishReason, GenerationOutput, GenerationRequest, OpenAiUsage, ReasoningBudgetGuard,
@@ -390,6 +391,102 @@ fn forward_and_select_visible_grammar_token(
     Ok((tok, active_pairs, empty_ctas, false, false, 0))
 }
 
+fn nc_exppack_enabled() -> bool {
+    std::env::var("LEANSONIC_EXPPACK_KV")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true)
+}
+
+struct NcParkedSessionEntry {
+    tokens: Vec<u32>,
+    snap: NemoChonkFullSessionSnapshot,
+    last_used: u64,
+}
+
+/// Issue `#1425`: Bounded LRU multi-session Host-RAM `PromptParkPool` for `NemoChonk`
+/// (`Pop-Before-Park` `#728`, cgroup-clamped budget `#683`, `#830` Linux heap trim, `ExpPack` BF16 KV).
+struct NcSessionParkPool {
+    budget_bytes: usize,
+    used_bytes: usize,
+    tick: u64,
+    entries: Vec<NcParkedSessionEntry>,
+}
+
+impl NcSessionParkPool {
+    fn new(budget_bytes: usize) -> Self {
+        Self {
+            budget_bytes,
+            used_bytes: 0,
+            tick: 0,
+            entries: Vec::new(),
+        }
+    }
+
+    fn pop_longest_strict_prefix(
+        &mut self,
+        prompt_ids: &[u32],
+    ) -> Option<(Vec<u32>, NemoChonkFullSessionSnapshot)> {
+        let mut best: Option<(usize, usize)> = None;
+        for (idx, e) in self.entries.iter().enumerate() {
+            let plen = e.tokens.len();
+            if plen >= EXPPACK_PARK_MIN_TOKENS_1425_SSOT
+                && plen < prompt_ids.len()
+                && prompt_ids.starts_with(&e.tokens)
+                && best.is_none_or(|(_, bl)| plen > bl)
+            {
+                best = Some((idx, plen));
+            }
+        }
+        let (idx, _) = best?;
+        let entry = self.entries.swap_remove(idx);
+        self.used_bytes = self.used_bytes.saturating_sub(entry.snap.stored_bytes);
+        Some((entry.tokens, entry.snap))
+    }
+
+    fn park(&mut self, tokens: Vec<u32>, snap: NemoChonkFullSessionSnapshot) -> bool {
+        let entry_bytes = snap.stored_bytes;
+        if !session_park_admit_1425_ir(
+            self.budget_bytes > 0,
+            tokens.len() as u64,
+            EXPPACK_PARK_MIN_TOKENS_1425_SSOT as u64,
+            entry_bytes as u64,
+            self.budget_bytes as u64,
+        ) {
+            return false;
+        }
+        let mut freed = 0usize;
+        if let Some(dup_idx) = self.entries.iter().position(|e| e.tokens == tokens) {
+            let old = self.entries.swap_remove(dup_idx);
+            self.used_bytes = self.used_bytes.saturating_sub(old.snap.stored_bytes);
+            freed = freed.saturating_add(old.snap.stored_bytes);
+        }
+        while self.used_bytes.saturating_add(entry_bytes) > self.budget_bytes {
+            let Some((lru_idx, _)) = self
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used)
+            else {
+                break;
+            };
+            let evicted = self.entries.swap_remove(lru_idx);
+            self.used_bytes = self.used_bytes.saturating_sub(evicted.snap.stored_bytes);
+            freed = freed.saturating_add(evicted.snap.stored_bytes);
+        }
+        if leansonic_core::host_ram::should_trim_heap(freed) {
+            let _ = leansonic_core::host_ram::release_free_heap_if_linux();
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.used_bytes = self.used_bytes.saturating_add(entry_bytes);
+        self.entries.push(NcParkedSessionEntry {
+            tokens,
+            snap,
+            last_used: self.tick,
+        });
+        true
+    }
+}
+
 struct NcPrefixCache {
     /// Tokens currently materialized in live GPU KV + GDP buffers (`0..cur_pos`).
     live_tokens: Vec<u32>,
@@ -399,6 +496,8 @@ struct NcPrefixCache {
     pinned_slot: NemoChonkPinnedPrefixSlot,
     /// Issue `#1390`: Monotonic KV generation bumped on every cold prefill / reset / restore error.
     engine_gen: u64,
+    /// Issue `#1425`: Bounded LRU multi-session Host-RAM `PromptParkPool` for `A -> B -> A` reuse.
+    park_pool: NcSessionParkPool,
 }
 
 impl NcPrefixCache {
@@ -408,6 +507,9 @@ impl NcPrefixCache {
             prompt_snap: None,
             pinned_slot: NemoChonkPinnedPrefixSlot::new(),
             engine_gen: 0,
+            park_pool: NcSessionParkPool::new(
+                leansonic_core::sticky_slot::resolve_prompt_park_budget_bytes(None),
+            ),
         }
     }
 
@@ -886,15 +988,49 @@ impl ServingBackend for NemoChonkServingBackend {
                     }
                 }
                 _ => {
-                    // Mode 0: Cold prefill from position 0
+                    // Mode 0: Check multi-session PromptParkPool (`#1425`, Pop-Before-Park `#728`)
+                    // before falling back to cold prefill from position 0!
+                    let popped = if allow_reuse {
+                        cache.park_pool.pop_longest_strict_prefix(&prompt_ids)
+                    } else {
+                        None
+                    };
+                    if allow_reuse
+                        && cache.live_tokens.len() >= EXPPACK_PARK_MIN_TOKENS_1425_SSOT
+                        && cache.park_pool.budget_bytes > 0
+                        && gpu.current_pos() == cache.live_tokens.len()
+                    {
+                        if let Ok(full_snap) = gpu
+                            .snapshot_full_session_state(&cache.live_tokens, nc_exppack_enabled())
+                        {
+                            let prev_toks = std::mem::take(&mut cache.live_tokens);
+                            let _ = cache.park_pool.park(prev_toks, full_snap);
+                        }
+                    }
                     cache.invalidate_live();
                     cache.engine_gen = cache.engine_gen.wrapping_add(1);
-                    let tok = if use_mtp_for_req {
-                        gpu.prefill_tokens_with_mtp(&prompt_ids)?
+                    if let Some((pop_toks, pop_snap)) = popped {
+                        if gpu.restore_full_session_state(&pop_snap).is_ok() {
+                            let rlen = pop_toks.len();
+                            let delta = &prompt_ids[rlen..];
+                            let tok = gpu.prefill_delta_tokens(delta, use_mtp_for_req)?;
+                            (rlen, tok, false, false)
+                        } else {
+                            let tok = if use_mtp_for_req {
+                                gpu.prefill_tokens_with_mtp(&prompt_ids)?
+                            } else {
+                                gpu.prefill_tokens(&prompt_ids)?
+                            };
+                            (0, tok, false, true)
+                        }
                     } else {
-                        gpu.prefill_tokens(&prompt_ids)?
-                    };
-                    (0, tok, false, true)
+                        let tok = if use_mtp_for_req {
+                            gpu.prefill_tokens_with_mtp(&prompt_ids)?
+                        } else {
+                            gpu.prefill_tokens(&prompt_ids)?
+                        };
+                        (0, tok, false, true)
+                    }
                 }
             }
         };

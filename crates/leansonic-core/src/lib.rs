@@ -20,6 +20,7 @@ pub mod elastic_slot_pool;
 pub mod engine;
 pub mod engram_ssd;
 pub mod episodic_recall;
+pub mod exppack;
 pub mod ffi_borrow;
 pub mod flist_quant;
 pub mod flist_quant_gpu;
