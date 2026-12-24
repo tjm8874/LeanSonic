@@ -3473,6 +3473,54 @@ pub const fn q4_qsa_use_o_nv_1442_ir(is_bf16_o: bool, has_o_nv: bool, kv_mode: u
     (((((!(is_bf16_o)) && has_o_nv) && (((kv_mode) != (2u64)) || nvfp4_use_tc)) && ((32u64) <= (b))) && (((b).saturating_mul(8192u64)) <= (x_bf16_bytes)))
 }
 
+/// SSOT #1450 (Lachesis ContractLint): tags 0..9 are pure host launch premises; >=10 are impure.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ptx_contract_lint_premise_pure_1450_ir(premise_tag: u64) -> bool {
+    ((premise_tag) < (10u64))
+}
+
+/// SSOT #1450 (Lachesis SURFACE): valid DepartureDir codes (0=stricter, 1=looser, 2=both).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn ptx_departure_dir_valid_1450_ir(dir_code: u64) -> bool {
+    ((dir_code) < (3u64))
+}
+
+/// SSOT #1450 (lean-hardware-float): exact -0.0 binary32 bit check (0x80000000).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn f32_is_neg_zero_bits_1450_ir(f32_bits: u64) -> bool {
+    (((match (f32_bits).checked_rem(4294967296u64) { Some(v) => v, None => 0u64 })) == (2147483648u64))
+}
+
+/// SSOT #1450 (lean-hardware-float): exact binary32 NaN check (abs_bits > 0x7F800000).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn f32_is_nan_bits_1450_ir(f32_bits: u64) -> bool {
+    ((2139095040u64) < ((match ((match (f32_bits).checked_rem(4294967296u64) { Some(v) => v, None => 0u64 })).checked_rem(2147483648u64) { Some(v) => v, None => 0u64 })))
+}
+
+/// SSOT #1450 (lean-hardware-float): bit-exact binary32 -> bf16 RNE conversion with canonical qNaN & -0.0 preservation.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn f32_to_bf16_rne_bits_1450_ir(f32_bits: u64) -> u64 {
+    (if ((2139095040u64) < ((match ((match (f32_bits).checked_rem(4294967296u64) { Some(v) => v, None => 0u64 })).checked_rem(2147483648u64) { Some(v) => v, None => 0u64 }))) { 32704u64 } else { (match ((match ((((match (f32_bits).checked_rem(4294967296u64) { Some(v) => v, None => 0u64 })).saturating_add(32767u64)).saturating_add((match ((match ((match (f32_bits).checked_rem(4294967296u64) { Some(v) => v, None => 0u64 })).checked_div(65536u64) { Some(v) => v, None => 0u64 })).checked_rem(2u64) { Some(v) => v, None => 0u64 }))).checked_div(65536u64) { Some(v) => v, None => 0u64 })).checked_rem(65536u64) { Some(v) => v, None => 0u64 }) })
+}
+
+/// SSOT #1450 (lean-hardware-float Outcome.Permitted): exact bit match, NaN equivalence, or optional FTZ subnormal flush.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn f32_outcome_permitted_1450_ir(expected_bits: u64, actual_bits: u64, allow_ftz: bool) -> bool {
+    ((((match (expected_bits).checked_rem(4294967296u64) { Some(v) => v, None => 0u64 })) == ((match (actual_bits).checked_rem(4294967296u64) { Some(v) => v, None => 0u64 }))) || ((((2139095040u64) < ((match ((match (expected_bits).checked_rem(4294967296u64) { Some(v) => v, None => 0u64 })).checked_rem(2147483648u64) { Some(v) => v, None => 0u64 }))) && ((2139095040u64) < ((match ((match (actual_bits).checked_rem(4294967296u64) { Some(v) => v, None => 0u64 })).checked_rem(2147483648u64) { Some(v) => v, None => 0u64 })))) || ((allow_ftz && (((0u64) < ((match ((match (expected_bits).checked_rem(4294967296u64) { Some(v) => v, None => 0u64 })).checked_rem(2147483648u64) { Some(v) => v, None => 0u64 }))) && (((match ((match (expected_bits).checked_rem(4294967296u64) { Some(v) => v, None => 0u64 })).checked_rem(2147483648u64) { Some(v) => v, None => 0u64 })) < (8388608u64)))) && (((match ((match (actual_bits).checked_rem(4294967296u64) { Some(v) => v, None => 0u64 })).checked_rem(2147483648u64) { Some(v) => v, None => 0u64 })) == (0u64)))))
+}
+
 /// SSOT #1116: collision-free non-negative MTP CUDA-graph cache key.
 #[inline]
 #[rustfmt::skip]

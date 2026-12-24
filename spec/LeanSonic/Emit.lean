@@ -69,6 +69,7 @@ import LeanSonic.Proofs.ExpPackKv1425
 import LeanSonic.Proofs.ServingBpeBoundedKvSsot1424
 import LeanSonic.Proofs.HardeningAudit1443_1444
 import LeanSonic.Proofs.SelfSsotAudit20_1442
+import LeanSonic.Proofs.PtxContractPurityAndFloat1450
 import LeanSonic.Proofs.CertHeadAndInk2MtpSsot1274
 import LeanSonic.Proofs.NemoChonkV381Ssot1285
 import LeanSonic.Proofs.MuseGlimmerV381PerfSsot
@@ -1658,6 +1659,34 @@ def emitRustSpec : String :=
     , "pub const Q4_QSA_O_NV_ROW_BYTES_1442_SSOT: usize = "
       ++ toString LeanSonic.Proofs.SelfSsotAudit20_1442.q4QsaONvRowBytes1442 ++ ";"
     , ""
+    , "// Lachesis & lean-hardware-float SSOT constants (`#1450`)"
+    , "pub const F32_POS_ZERO_BITS_1450_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.PtxContractPurityAndFloat1450.f32PosZeroBits1450 ++ ";"
+    , "pub const F32_NEG_ZERO_BITS_1450_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.PtxContractPurityAndFloat1450.f32NegZeroBits1450 ++ ";"
+    , "pub const F32_CANON_QNAN_BITS_1450_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.PtxContractPurityAndFloat1450.f32CanonQNaNBits1450 ++ ";"
+    , "pub const F16_CANON_QNAN_BITS_1450_SSOT: u16 = "
+      ++ toString LeanSonic.Proofs.PtxContractPurityAndFloat1450.f16CanonQNaNBits1450 ++ ";"
+    , "pub const BF16_NEG_ZERO_BITS_1450_SSOT: u16 = "
+      ++ toString LeanSonic.Proofs.PtxContractPurityAndFloat1450.bf16NegZeroBits1450 ++ ";"
+    , "pub const BF16_CANON_QNAN_BITS_1450_SSOT: u16 = "
+      ++ toString LeanSonic.Proofs.PtxContractPurityAndFloat1450.bf16CanonQNaNBits1450 ++ ";"
+    , "pub const FMA_WITNESS_A_BITS_1450_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.PtxContractPurityAndFloat1450.fmaWitnessABits1450 ++ ";"
+    , "pub const FMA_WITNESS_B_BITS_1450_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.PtxContractPurityAndFloat1450.fmaWitnessBBits1450 ++ ";"
+    , "pub const FMA_WITNESS_C_BITS_1450_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.PtxContractPurityAndFloat1450.fmaWitnessCBits1450 ++ ";"
+    , "pub const FMA_WITNESS_FMA_RESULT_BITS_1450_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.PtxContractPurityAndFloat1450.fmaWitnessFmaResultBits1450 ++ ";"
+    , "pub const FMA_WITNESS_MUL_ADD_RESULT_BITS_1450_SSOT: u32 = "
+      ++ toString LeanSonic.Proofs.PtxContractPurityAndFloat1450.fmaWitnessMulAddResultBits1450 ++ ";"
+    , "pub const PTX_DEPARTURE_LEDGER_COUNT_1450_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.PtxContractPurityAndFloat1450.ptxDepartureLedger1450.length ++ ";"
+    , "pub const PTX_REALIZABLE_WITNESS_COUNT_1450_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.PtxContractPurityAndFloat1450.realizableKernelRegistry1450.length ++ ";"
+    , ""
     ]
 
 def emitCudaHeader : String :=
@@ -2605,6 +2634,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.ServingBpeBoundedKvSsot1424.servingBpeBoundedKvSsot1424Fns ++
         LeanSonic.Proofs.HardeningAudit1443_1444.hardeningAudit1443_1444Fns ++
         LeanSonic.Proofs.SelfSsotAudit20_1442.selfSsotAudit20_1442Fns ++
+        LeanSonic.Proofs.PtxContractPurityAndFloat1450.ptxContractPurityAndFloat1450Fns ++
         LeanSonic.Proofs.Qwen4MtpSsot1116.qwen4MtpSsot1116Fns ++
         LeanSonic.Proofs.SpecDecodeClusterSsot1366.specDecodeClusterSsot1366Fns ++
         LeanSonic.Proofs.SpecDecodeClusterTree1366.specDecodeClusterTree1366Fns ++

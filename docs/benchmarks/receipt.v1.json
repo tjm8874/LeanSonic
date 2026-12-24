@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
-  "theorem_count": 10256,
-  "module_count": 160,
+  "theorem_count": 10423,
+  "module_count": 161,
   "emit_kernel_theorem_count": 57,
   "locked_theorem_count": 276,
   "theorem_locks_sha256": "331fa50ded998c4ca5b34669834f959a25ed4bea9dbf30569866d849eb5edaeb",
@@ -1128,7 +1128,20 @@
     "Q4_QSA_FP4_TC_KV_MODE_1442_SSOT",
     "Q4_QSA_FP4_TC_SM_MAJOR_1442_SSOT",
     "Q4_QSA_O_NV_MIN_B_1442_SSOT",
-    "Q4_QSA_O_NV_ROW_BYTES_1442_SSOT"
+    "Q4_QSA_O_NV_ROW_BYTES_1442_SSOT",
+    "F32_POS_ZERO_BITS_1450_SSOT",
+    "F32_NEG_ZERO_BITS_1450_SSOT",
+    "F32_CANON_QNAN_BITS_1450_SSOT",
+    "F16_CANON_QNAN_BITS_1450_SSOT",
+    "BF16_NEG_ZERO_BITS_1450_SSOT",
+    "BF16_CANON_QNAN_BITS_1450_SSOT",
+    "FMA_WITNESS_A_BITS_1450_SSOT",
+    "FMA_WITNESS_B_BITS_1450_SSOT",
+    "FMA_WITNESS_C_BITS_1450_SSOT",
+    "FMA_WITNESS_FMA_RESULT_BITS_1450_SSOT",
+    "FMA_WITNESS_MUL_ADD_RESULT_BITS_1450_SSOT",
+    "PTX_DEPARTURE_LEDGER_COUNT_1450_SSOT",
+    "PTX_REALIZABLE_WITNESS_COUNT_1450_SSOT"
   ],
   "verified_cuda_constants": [
     "kSm120MaxSmemPerSmBytes",
