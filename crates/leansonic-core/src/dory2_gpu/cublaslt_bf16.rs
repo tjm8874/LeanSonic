@@ -922,6 +922,7 @@ impl super::Dory2GpuEngine {
                 self.max_ctx
             ));
         }
+        self.live_kv.on_kv_write_at(start_offset);
         let mut offset = 0usize;
         while offset < tail_tokens.len() {
             let chunk = (tail_tokens.len() - offset).min(self.effective_prefill_chunk);
@@ -974,6 +975,7 @@ impl super::Dory2GpuEngine {
             offset += chunk;
         }
         self.pos = start_offset + tail_tokens.len();
+        self.logits_valid = true;
         Ok(self.argmax_logits_rows(1)?[0])
     }
 

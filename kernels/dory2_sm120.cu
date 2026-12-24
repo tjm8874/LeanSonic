@@ -3732,3 +3732,131 @@ extern "C" __global__ void dory2_argmax_stage2_f32(
         }
     }
 }
+
+// ============================================================================
+// 12. Issue `#1454`: FTZ-Safe Masked 2-Stage GPU Argmax (`0 B` extra VRAM!)
+// ============================================================================
+// Converts FP32 logits to a strictly monotonic `uint32_t` order key using raw
+// bit patterns (`__float_as_uint`), immune to `--ftz=true` subnormal flushing:
+//   - Masked / NaN / `-inf` -> `0u` (excluded sentinel)
+//   - `-0.0` and `+0.0` -> `0x80000000u` (equal, lowest token ID wins)
+//   - Negative finite (`-FLT_MAX .. -min_subnorm`) -> `~bits` (`0x00800000 .. 0x7FFFFFFE`)
+//   - Positive finite & `+inf` -> `bits | 0x80000000u` (`0x80000001 .. 0xFF800000`)
+
+__device__ __forceinline__ uint32_t dory2_f32_to_order_key_1454(float v) {
+    uint32_t bits = __float_as_uint(v);
+    uint32_t mag = bits & 0x7FFFFFFFu;
+    if (mag > 0x7F800000u || bits == 0xFF800000u) return 0u;
+    if (mag == 0u) return 0x80000000u;
+    return (bits & 0x80000000u) ? (~bits) : (bits | 0x80000000u);
+}
+
+extern "C" __global__ void dory2_argmax_masked_stage1_f32(
+    const float* __restrict__ logits,
+    const uint32_t* __restrict__ allow_mask,
+    uint32_t* __restrict__ out_keys,
+    int32_t* __restrict__ out_ids,
+    int vocab
+) {
+    int blk = blockIdx.x;
+    int chunk = (vocab + 127) >> 7;
+    int start = blk * chunk;
+    int end = start + chunk;
+    if (end > vocab) end = vocab;
+
+    uint32_t best_k = 0u;
+    int32_t best_i = 0x7FFFFFFF;
+    for (int i = start + threadIdx.x; i < end; i += blockDim.x) {
+        uint32_t w = allow_mask[i >> 5];
+        if (((w >> (i & 31)) & 1u) != 0u) {
+            uint32_t k = dory2_f32_to_order_key_1454(logits[i]);
+            if (k > best_k || (k == best_k && k != 0u && i < best_i)) {
+                best_k = k;
+                best_i = i;
+            }
+        }
+    }
+
+    __shared__ uint32_t sm_k[8];
+    __shared__ int32_t sm_i[8];
+    int lane = threadIdx.x & 31;
+    int warp = threadIdx.x >> 5;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        uint32_t ok = __shfl_xor_sync(0xFFFFFFFFu, best_k, off);
+        int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, best_i, off);
+        if (ok > best_k || (ok == best_k && ok != 0u && oi < best_i)) {
+            best_k = ok;
+            best_i = oi;
+        }
+    }
+    if (lane == 0) {
+        sm_k[warp] = best_k;
+        sm_i[warp] = best_i;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        uint32_t bk = (lane < 8) ? sm_k[lane] : 0u;
+        int32_t bi = (lane < 8) ? sm_i[lane] : 0x7FFFFFFF;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            uint32_t ok = __shfl_xor_sync(0xFFFFFFFFu, bk, off);
+            int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+            if (ok > bk || (ok == bk && ok != 0u && oi < bi)) {
+                bk = ok;
+                bi = oi;
+            }
+        }
+        if (lane == 0) {
+            out_keys[blk] = bk;
+            out_ids[blk] = bi;
+        }
+    }
+}
+
+extern "C" __global__ void dory2_argmax_masked_stage2_f32(
+    const uint32_t* __restrict__ in_keys,
+    const int32_t* __restrict__ in_ids,
+    int32_t* __restrict__ out_tok_id,
+    int32_t fallback_tok_id
+) {
+    int tid = threadIdx.x;
+    uint32_t bk = (tid < 128) ? in_keys[tid] : 0u;
+    int32_t bi = (tid < 128) ? in_ids[tid] : 0x7FFFFFFF;
+
+    __shared__ uint32_t sm_k[4];
+    __shared__ int32_t sm_i[4];
+    int lane = tid & 31;
+    int warp = tid >> 5;
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        uint32_t ok = __shfl_xor_sync(0xFFFFFFFFu, bk, off);
+        int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+        if (ok > bk || (ok == bk && ok != 0u && oi < bi)) {
+            bk = ok;
+            bi = oi;
+        }
+    }
+    if (lane == 0) {
+        sm_k[warp] = bk;
+        sm_i[warp] = bi;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        uint32_t fk = (lane < 4) ? sm_k[lane] : 0u;
+        int32_t fi = (lane < 4) ? sm_i[lane] : 0x7FFFFFFF;
+        #pragma unroll
+        for (int off = 2; off > 0; off >>= 1) {
+            uint32_t ok = __shfl_xor_sync(0xFFFFFFFFu, fk, off);
+            int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, fi, off);
+            if (ok > fk || (ok == fk && ok != 0u && oi < fi)) {
+                fk = ok;
+                fi = oi;
+            }
+        }
+        if (lane == 0) {
+            out_tok_id[0] = (fk == 0u) ? fallback_tok_id : fi;
+        }
+    }
+}

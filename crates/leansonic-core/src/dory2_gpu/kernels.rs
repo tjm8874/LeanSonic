@@ -57,6 +57,8 @@ pub(super) struct Dory2KernelFns {
     pub(super) nope_gqa_prefill_tc_bq64_f32: CUfunction,
     pub(super) argmax_stage1_f32: CUfunction,
     pub(super) argmax_stage2_f32: CUfunction,
+    pub(super) argmax_masked_stage1_f32: CUfunction,
+    pub(super) argmax_masked_stage2_f32: CUfunction,
 }
 
 impl Dory2KernelFns {
@@ -129,6 +131,8 @@ impl Dory2KernelFns {
             nope_gqa_prefill_tc_bq64_f32: get("dory2_nope_gqa_prefill_tc_bq64_f32")?,
             argmax_stage1_f32: get("dory2_argmax_stage1_f32")?,
             argmax_stage2_f32: get("dory2_argmax_stage2_f32")?,
+            argmax_masked_stage1_f32: get("dory2_argmax_masked_stage1_f32")?,
+            argmax_masked_stage2_f32: get("dory2_argmax_masked_stage2_f32")?,
         })
     }
 }

@@ -12,8 +12,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use leansonic_core::dory2_gpu::{
-    parse_dory2_xml_tool_calls, Dory2GpuEngine, Dory2KvMode, Dory2PrefixCache, DORY2_STOP_TOKENS,
-    DORY2_TOK_THINK, DORY2_TOK_THINK_END, DORY2_TOK_TOOL_CALL,
+    masked_argmax_dory2_cpu_1454, parse_dory2_xml_tool_calls, Dory2GpuEngine, Dory2KvMode,
+    Dory2PrefixCache, DORY2_STOP_TOKENS, DORY2_TOK_IM_END, DORY2_TOK_THINK, DORY2_TOK_THINK_END,
+    DORY2_TOK_TOOL_CALL,
 };
 use leansonic_core::generated_low_ir::{
     dory2_loop_draft_enabled_1423_ir, dory2_valid_num_loops_1423_ir,
@@ -91,15 +92,7 @@ impl Dory2ServingBackend {
 }
 
 fn masked_argmax_dory2(logits: &[f32], allow: &leansonic_core::grammar::AllowBitset) -> u32 {
-    let mut best_val = f32::NEG_INFINITY;
-    let mut best_id = leansonic_core::dory2_gpu::DORY2_TOK_IM_END;
-    for (id, &v) in logits.iter().enumerate() {
-        if allow.is_allowed(id) && v > best_val {
-            best_val = v;
-            best_id = id as u32;
-        }
-    }
-    best_id
+    masked_argmax_dory2_cpu_1454(logits, allow, DORY2_TOK_IM_END)
 }
 
 impl ServingBackend for Dory2ServingBackend {
@@ -224,20 +217,28 @@ impl ServingBackend for Dory2ServingBackend {
                 self.spec_enabled,
             );
 
-        let (first_tok, cached_tokens) = {
+        let mut in_think = enable_thinking;
+        let need_first_logits = (grammar.is_some() && !in_think) || suppress_tool_call_tok;
+        let (first_tok, cached_tokens, first_logits_opt) = {
             let st = &mut *guard;
-            st.gpu
-                .prefill_with_prefix_cache(&prompt_ids, use_spec, &mut st.prefix_cache)?
+            st.gpu.prefill_with_prefix_cache_for_grammar(
+                &prompt_ids,
+                use_spec,
+                need_first_logits,
+                &mut st.prefix_cache,
+            )?
         };
 
-        let mut in_think = enable_thinking;
         let mut reasoning_ids: Vec<u32> = Vec::new();
         let mut visible_ids: Vec<u32> = Vec::new();
 
         let (all_generated, hit_stop) = if let Some(ref mut cg) = grammar {
             let mut gen = Vec::with_capacity(max_new.min(4096));
             let mut cur = if !in_think {
-                let mut logits = guard.gpu.read_last_logits()?;
+                let mut logits = match first_logits_opt {
+                    Some(fl) => fl,
+                    None => guard.gpu.read_last_logits()?,
+                };
                 if suppress_tool_call_tok {
                     leansonic_core::serving::mask_logits_for_tool_choice_none(
                         &mut logits,
@@ -269,28 +270,30 @@ impl ServingBackend for Dory2ServingBackend {
                 if gen.len() >= max_new {
                     break;
                 }
-                let next_raw = guard.gpu.forward_token(cur)?;
                 cur = if !in_think {
-                    let mut logits = guard.gpu.read_last_logits()?;
+                    // Issue `#1454`: Zero-`512 KiB`-D2H GPU masked 2-stage argmax inside Solo CUDA Graph!
                     if suppress_tool_call_tok {
-                        leansonic_core::serving::mask_logits_for_tool_choice_none(
-                            &mut logits,
-                            Some(&ToolChoice::None),
-                            &[DORY2_TOK_TOOL_CALL as usize],
-                        );
+                        let mut bs = cg.allow_bitset().clone();
+                        bs.disallow(DORY2_TOK_TOOL_CALL as usize);
+                        guard.gpu.forward_token_masked_1454(cur, &bs)?
+                    } else {
+                        guard
+                            .gpu
+                            .forward_token_masked_1454(cur, cg.allow_bitset())?
                     }
-                    masked_argmax_dory2(&logits, cg.allow_bitset())
                 } else {
-                    next_raw
+                    guard.gpu.forward_token(cur)?
                 };
             }
             (gen, stopped)
         } else if suppress_tool_call_tok {
-            // Issue `#1443`: Zero-overhead greedy suppression of `<tool_call>` when `tool_choice="none"`.
-            // Only reads logits if the greedy argmax actually selected `DORY2_TOK_TOOL_CALL`.
+            // Issue `#1443` / `#1454`: Zero-overhead greedy suppression of `<tool_call>` when `tool_choice="none"`.
             let mut gen = Vec::with_capacity(max_new.min(4096));
             let mut cur = if first_tok == DORY2_TOK_TOOL_CALL {
-                let mut logits = guard.gpu.read_last_logits()?;
+                let mut logits = match first_logits_opt {
+                    Some(fl) => fl,
+                    None => guard.gpu.read_last_logits()?,
+                };
                 leansonic_core::serving::mask_logits_for_tool_choice_none(
                     &mut logits,
                     Some(&ToolChoice::None),

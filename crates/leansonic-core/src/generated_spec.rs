@@ -926,6 +926,13 @@ pub const DORY2_CUDA_R_8F_E4M3_1452_SSOT: i32 = 28;
 pub const DORY2_CUBLASLT_DESC_FAST_ACCUM_1452_SSOT: i32 = 25;
 pub const DORY2_FP8_MIN_DIM_1452_SSOT: usize = 512;
 
+/// SSOT #1453/#1454: Dory2 Live GPU KV Reuse & Exact Masked Grammar Argmax constants.
+pub const DORY2_FIRST_LOGITS_BYTES_1454_SSOT: usize = 524288;
+pub const DORY2_ALLOW_MASK_WORDS_1454_SSOT: usize = 4096;
+pub const DORY2_ALLOW_MASK_BYTES_1454_SSOT: usize = 16384;
+pub const DORY2_MASK_ROW1_BYTE_OFFSET_1454_SSOT: usize = 524288;
+pub const DORY2_ARGMAX_STAGE1_BLOCKS_1454_SSOT: usize = 128;
+
 /// SSOT #1425: ExpPack 0-ULP BF16 KV lossless compression & multi-session PromptParkPool constants.
 pub const EXPPACK_MAGIC_1425_SSOT: usize = 1163415601;
 pub const EXPPACK_CHUNK_ELEMS_1425_SSOT: usize = 65536;
