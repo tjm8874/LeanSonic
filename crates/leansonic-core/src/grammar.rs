@@ -844,16 +844,22 @@ enum Frame {
     StringBody {
         escaped: bool,
     },
-    /// Integer grammar: optional `-`, then digits.
+    /// Integer grammar (RFC 8259 Section 6): optional `-`, then `0` or `[1-9][0-9]*`.
     IntStart,
-    IntFirstDigit,
+    IntAfterMinus,
+    IntZero,
     IntDigits,
-    /// Number grammar: optional `-`, digits, optional `.digits`.
+    /// Number grammar (RFC 8259 Section 6): optional `-`, `0` or `[1-9][0-9]*`, optional `.digits`,
+    /// optional `[eE][+-]?digits`.
     NumStart,
-    NumFirstDigit,
+    NumAfterMinus,
+    NumZero,
     NumDigits,
     NumFracFirst,
     NumFracDigits,
+    NumExpStart,
+    NumExpFirst,
+    NumExpDigits,
     /// Ordered object properties emitter: emits required fields deterministically,
     /// and optionally skips/emits non-required fields.
     ObjectFields {
@@ -981,7 +987,12 @@ impl GrammarState {
     pub fn is_accepting(&self) -> bool {
         match self.stack.as_slice() {
             [] => true,
-            [Frame::IntDigits | Frame::NumDigits | Frame::NumFracDigits] => true,
+            [Frame::IntZero
+            | Frame::IntDigits
+            | Frame::NumZero
+            | Frame::NumDigits
+            | Frame::NumFracDigits
+            | Frame::NumExpDigits] => true,
             [Frame::Union(branches)] => branches.iter().any(GrammarState::is_accepting),
             _ => false,
         }
@@ -1205,9 +1216,21 @@ impl GrammarState {
                 }
                 return mask;
             }
-            Some(Frame::IntFirstDigit | Frame::NumFirstDigit | Frame::NumFracFirst) => {
+            Some(
+                Frame::IntAfterMinus
+                | Frame::NumAfterMinus
+                | Frame::NumFracFirst
+                | Frame::NumExpFirst,
+            ) => {
                 let mut mask = [0u64; 4];
                 for &b in b"0123456789" {
+                    mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+                }
+                return mask;
+            }
+            Some(Frame::NumExpStart) => {
+                let mut mask = [0u64; 4];
+                for &b in b"+-0123456789" {
                     mask[(b >> 6) as usize] |= 1u64 << (b & 63);
                 }
                 return mask;
@@ -1424,70 +1447,54 @@ impl GrammarState {
                     return None;
                 }
             }
-            Frame::IntStart => {
-                if grammar_eq_u64_1153_ir(b as u64, b'-' as u64) {
-                    next.stack.push(Frame::IntFirstDigit);
-                } else if b.is_ascii_digit() {
-                    next.stack.push(Frame::IntDigits);
-                } else {
-                    return None;
-                }
-            }
-            Frame::IntFirstDigit => {
-                if b.is_ascii_digit() {
-                    next.stack.push(Frame::IntDigits);
-                } else {
-                    return None;
-                }
-            }
-            Frame::IntDigits => {
-                if b.is_ascii_digit() {
-                    next.stack.push(Frame::IntDigits);
-                } else {
-                    // Integer finished; delegate `b` to parent frame!
-                    next.normalize();
-                    return next.advance_byte(b);
-                }
-            }
-            Frame::NumStart => {
-                if grammar_eq_u64_1153_ir(b as u64, b'-' as u64) {
-                    next.stack.push(Frame::NumFirstDigit);
-                } else if b.is_ascii_digit() {
-                    next.stack.push(Frame::NumDigits);
-                } else {
-                    return None;
-                }
-            }
-            Frame::NumFirstDigit => {
-                if b.is_ascii_digit() {
-                    next.stack.push(Frame::NumDigits);
-                } else {
-                    return None;
-                }
-            }
-            Frame::NumDigits => {
-                if b.is_ascii_digit() {
-                    next.stack.push(Frame::NumDigits);
-                } else if grammar_eq_u64_1153_ir(b as u64, b'.' as u64) {
-                    next.stack.push(Frame::NumFracFirst);
-                } else {
-                    next.normalize();
-                    return next.advance_byte(b);
-                }
-            }
-            Frame::NumFracFirst => {
-                if b.is_ascii_digit() {
-                    next.stack.push(Frame::NumFracDigits);
-                } else {
-                    return None;
-                }
-            }
-            Frame::NumFracDigits => {
-                if b.is_ascii_digit() {
-                    next.stack.push(Frame::NumFracDigits);
-                } else {
-                    next.normalize();
-                    return next.advance_byte(b);
+            Frame::IntStart
+            | Frame::IntAfterMinus
+            | Frame::IntZero
+            | Frame::IntDigits
+            | Frame::NumStart
+            | Frame::NumAfterMinus
+            | Frame::NumZero
+            | Frame::NumDigits
+            | Frame::NumFracFirst
+            | Frame::NumFracDigits
+            | Frame::NumExpStart
+            | Frame::NumExpFirst
+            | Frame::NumExpDigits => {
+                let st_id: u64 = match top {
+                    Frame::IntStart => 0,
+                    Frame::IntAfterMinus => 1,
+                    Frame::IntZero => 2,
+                    Frame::IntDigits => 3,
+                    Frame::NumStart => 4,
+                    Frame::NumAfterMinus => 5,
+                    Frame::NumZero => 6,
+                    Frame::NumDigits => 7,
+                    Frame::NumFracFirst => 8,
+                    Frame::NumFracDigits => 9,
+                    Frame::NumExpStart => 10,
+                    Frame::NumExpFirst => 11,
+                    Frame::NumExpDigits => 12,
+                    _ => unreachable!(),
+                };
+                match crate::generated_low_ir::rfc8259_num_step_1426_ir(st_id, b as u64) {
+                    0 => next.stack.push(Frame::IntStart),
+                    1 => next.stack.push(Frame::IntAfterMinus),
+                    2 => next.stack.push(Frame::IntZero),
+                    3 => next.stack.push(Frame::IntDigits),
+                    4 => next.stack.push(Frame::NumStart),
+                    5 => next.stack.push(Frame::NumAfterMinus),
+                    6 => next.stack.push(Frame::NumZero),
+                    7 => next.stack.push(Frame::NumDigits),
+                    8 => next.stack.push(Frame::NumFracFirst),
+                    9 => next.stack.push(Frame::NumFracDigits),
+                    10 => next.stack.push(Frame::NumExpStart),
+                    11 => next.stack.push(Frame::NumExpFirst),
+                    12 => next.stack.push(Frame::NumExpDigits),
+                    crate::generated_spec::RFC8259_DELEGATE_PARENT_1426_SSOT => {
+                        next.normalize();
+                        return next.advance_byte(b);
+                    }
+                    _ => return None,
                 }
             }
             Frame::ObjectFields {
@@ -1663,7 +1670,13 @@ impl GrammarState {
                 }
                 true
             }
-            Some(Frame::IntDigits) => {
+            Some(Frame::IntZero) => {
+                let mut next = self.clone();
+                next.stack.pop();
+                next.normalize();
+                next.can_accept_bytes(bytes)
+            }
+            Some(Frame::IntDigits | Frame::NumExpDigits) => {
                 let mut idx = 0usize;
                 while grammar_idx_in_bounds_1153_ir(idx as u64, bytes.len() as u64)
                     && bytes[idx].is_ascii_digit()
@@ -1678,7 +1691,7 @@ impl GrammarState {
                 next.normalize();
                 next.can_accept_bytes(&bytes[idx..])
             }
-            Some(Frame::NumDigits) => {
+            Some(Frame::NumDigits | Frame::NumFracDigits) => {
                 let mut idx = 0usize;
                 while grammar_idx_in_bounds_1153_ir(idx as u64, bytes.len() as u64)
                     && bytes[idx].is_ascii_digit()
@@ -1689,21 +1702,6 @@ impl GrammarState {
                     return true;
                 }
                 self.advance_bytes(&bytes[idx..]).is_some()
-            }
-            Some(Frame::NumFracDigits) => {
-                let mut idx = 0usize;
-                while grammar_idx_in_bounds_1153_ir(idx as u64, bytes.len() as u64)
-                    && bytes[idx].is_ascii_digit()
-                {
-                    idx += 1;
-                }
-                if grammar_eq_u64_1153_ir(idx as u64, bytes.len() as u64) {
-                    return true;
-                }
-                let mut next = self.clone();
-                next.stack.pop();
-                next.normalize();
-                next.can_accept_bytes(&bytes[idx..])
             }
             Some(Frame::LiteralUnion { alts, pos }) => {
                 let matching_any = alts.iter().any(|a| {
@@ -5970,6 +5968,139 @@ mod tests {
         assert_eq!(
             crate::generated_spec::GRAMMAR_UNSUPPORTED_SCHEMA_CONSTRAINTS_1337_SSOT.len(),
             32
+        );
+    }
+
+    /// Issue `#1426` (`basalt#4274` self-audit): Real Red->Green regression tests proving strict
+    /// RFC 8259 Section 6 JSON number & integer conformance (scientific notation exponents accepted,
+    /// leading zeros rejected) at both byte-DFA and token-`AllowBitset` levels, plus differential
+    /// parity against `crate::config::parse_json` and `anyOf: [number, string]` union support.
+    #[test]
+    fn red_green_1426_rfc8259_scientific_notation_and_no_leading_zeros() {
+        let obj_schema = JsonSchema::from_json_str(
+            r#"{"type":"object","properties":{"lr":{"type":"number"},"id":{"type":"integer"}},"required":["lr","id"],"additionalProperties":false}"#,
+        )
+        .expect("parse schema");
+
+        let accepts_full = |schema: &JsonSchema, s: &str| -> bool {
+            GrammarState::from_json_schema(schema.clone())
+                .advance_bytes(s.as_bytes())
+                .is_some_and(|st| st.is_accepting())
+        };
+
+        // Required Red->Green cases from Issue #1426
+        assert!(accepts_full(&obj_schema, r#"{"lr": 1e-05, "id": 0}"#));
+        assert!(accepts_full(&obj_schema, r#"{"lr": 2.5E+10, "id": -0}"#));
+        assert!(accepts_full(&obj_schema, r#"{"lr": 0e0, "id": 42}"#));
+        assert!(accepts_full(
+            &obj_schema,
+            r#"{"lr": -0.05e+007, "id": -10}"#
+        ));
+        assert!(!accepts_full(&obj_schema, r#"{"lr": 01, "id": 0}"#));
+        assert!(!accepts_full(&obj_schema, r#"{"lr": -00.5, "id": 0}"#));
+        assert!(!accepts_full(&obj_schema, r#"{"lr": 1e-, "id": 0}"#));
+        assert!(!accepts_full(&obj_schema, r#"{"lr": 1e, "id": 0}"#));
+        assert!(!accepts_full(&obj_schema, r#"{"lr": 1e-05, "id": 00}"#));
+        assert!(!accepts_full(&obj_schema, r#"{"lr": 1e-05, "id": 01}"#));
+        assert!(!accepts_full(&obj_schema, r#"{"lr": 1e-05, "id": -05}"#));
+        assert!(!accepts_full(&obj_schema, r#"{"lr": 1.2.3, "id": 0}"#));
+        assert!(!accepts_full(&obj_schema, r#"{"lr": 1e2e3, "id": 0}"#));
+
+        // Differential parity vs strict JSON parser across standalone number cases
+        let num_cases: &[(&str, bool)] = &[
+            ("0", true),
+            ("-0", true),
+            ("0.5", true),
+            ("-0.05", true),
+            ("42", true),
+            ("-42", true),
+            ("1e-05", true),
+            ("1E+05", true),
+            ("0e0", true),
+            ("6.022e23", true),
+            ("01", false),
+            ("-01", false),
+            ("00.5", false),
+            ("-00.5", false),
+            ("1.", false),
+            (".5", false),
+            ("1e", false),
+            ("1e-", false),
+            ("1E+", false),
+            ("1.2.3", false),
+            ("1e2e3", false),
+        ];
+        for &(lit, expect_ok) in num_cases {
+            assert_eq!(
+                accepts_full(&JsonSchema::Number, lit),
+                expect_ok,
+                "Number DFA mismatch for `{lit}`"
+            );
+            if expect_ok {
+                assert!(
+                    crate::config::parse_json(lit).is_ok(),
+                    "valid RFC 8259 number `{lit}` must parse"
+                );
+            }
+        }
+
+        // Union `anyOf: [number, string]` compatibility
+        let union_schema =
+            JsonSchema::from_json_str(r#"{"anyOf":[{"type":"number"},{"type":"string"}]}"#)
+                .expect("union schema");
+        assert!(accepts_full(&union_schema, "1e-05"));
+        assert!(accepts_full(&union_schema, r#""01""#));
+        assert!(!accepts_full(&union_schema, "01"));
+        assert!(!accepts_full(&union_schema, "1e-"));
+
+        // Token-level AllowBitset verification (`e-05` token MUST be allowed after `{"lr": 1`,
+        // while `01` token MUST be masked after `{"lr": `)
+        let vocab: Vec<Vec<u8>> = vec![
+            b"{\"lr\": ".to_vec(),  // 0
+            b"1".to_vec(),          // 1
+            b"e-05".to_vec(),       // 2
+            b"01".to_vec(),         // 3
+            b"0".to_vec(),          // 4
+            b", \"id\": ".to_vec(), // 5
+            b"00".to_vec(),         // 6
+            b"}".to_vec(),          // 7
+            b"</s>".to_vec(),       // 8 (EOS)
+        ];
+        let shared = SharedGrammarVocab::from_vocab_bytes(vocab);
+        let mut cg = CompiledGrammar::from_response_format_shared(
+            &ResponseFormat::JsonSchema {
+                name: "t".to_string(),
+                schema: obj_schema,
+            },
+            &shared,
+            vec![8],
+            64,
+        )
+        .expect("compile");
+        assert!(cg.advance_token(0), "tok 0");
+        assert!(
+            !cg.allow_bitset().is_allowed(3),
+            "leading-zero `01` must be masked"
+        );
+        assert!(cg.allow_bitset().is_allowed(1), "`1` allowed");
+        assert!(cg.allow_bitset().is_allowed(4), "`0` allowed");
+        assert!(cg.advance_token(1), "tok 1");
+        assert!(
+            cg.allow_bitset().is_allowed(2),
+            "`e-05` must be allowed after `1`"
+        );
+        assert!(cg.advance_token(2), "tok 2 (`e-05`)");
+        assert!(cg.advance_token(5), "tok 5");
+        assert!(
+            !cg.allow_bitset().is_allowed(6),
+            "leading-zero int `00` must be masked"
+        );
+        assert!(cg.allow_bitset().is_allowed(4), "`0` allowed for id");
+        assert!(cg.advance_token(4), "tok 4");
+        assert!(cg.advance_token(7), "tok 7");
+        assert!(
+            cg.allow_bitset().is_allowed(8),
+            "EOS allowed at complete JSON"
         );
     }
 }

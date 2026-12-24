@@ -58,6 +58,7 @@ import LeanSonic.Proofs.MultiseqClusterSsot1403
 import LeanSonic.Proofs.TilePartitionResolve1414
 import LeanSonic.Proofs.NemoChonkMtpGpuChain1421
 import LeanSonic.Proofs.NemoChonkSparseTile1422
+import LeanSonic.Proofs.Rfc8259Number1426
 import LeanSonic.Proofs.CertHeadAndInk2MtpSsot1274
 import LeanSonic.Proofs.NemoChonkV381Ssot1285
 import LeanSonic.Proofs.MuseGlimmerV381PerfSsot
@@ -920,6 +921,10 @@ def emitRustSpec : String :=
     , "pub const NC_SPARSE_TILE_MAX_D2H_BYTES_1422_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkSparseTile1422.ncSparseTileMaxD2hBytes1422 ++ ";"
     , "pub const NC_SPARSE_TILE_MASK_WORDS_1422_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkSparseTile1422.ncSparseTileMaskWords1422 ++ ";"
     , "pub const NC_SPARSE_TILE_VOCAB_1422_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkSparseTile1422.ncSparseTileVocab1422 ++ ";"
+    , ""
+    , "/// SSOT RFC 8259 Section 6 JSON integer/number DFA state codes (`#1426`)."
+    , "pub const RFC8259_DELEGATE_PARENT_1426_SSOT: u64 = " ++ toString LeanSonic.Proofs.Rfc8259Number1426.rfc8259DelegateParent1426 ++ ";"
+    , "pub const RFC8259_REJECT_1426_SSOT: u64 = " ++ toString LeanSonic.Proofs.Rfc8259Number1426.rfc8259Reject1426 ++ ";"
     , "pub const NC_PREFIX_REGION_COUNT_1385_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingHardening1275_1276.ncPrefixRegionCount1385 ++ ";"
     , "pub const NC_PREFIX_GDP_STATE_BYTES_1385_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingHardening1275_1276.ncPrefixGdpStateBytes1385 ++ ";"
     , "pub const NC_PREFIX_GDP_CONV_BYTES_1385_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingHardening1275_1276.ncPrefixGdpConvBytes1385 ++ ";"
@@ -2422,6 +2427,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.TilePartitionResolve1414.tilePartitionResolve1414Fns ++
         LeanSonic.Proofs.NemoChonkMtpGpuChain1421.nemoChonkMtpGpuChain1421Fns ++
         LeanSonic.Proofs.NemoChonkSparseTile1422.nemoChonkSparseTile1422Fns ++
+        LeanSonic.Proofs.Rfc8259Number1426.rfc8259Number1426Fns ++
         LeanSonic.Proofs.Qwen4MtpSsot1116.qwen4MtpSsot1116Fns ++
         LeanSonic.Proofs.SpecDecodeClusterSsot1366.specDecodeClusterSsot1366Fns ++
         LeanSonic.Proofs.SpecDecodeClusterTree1366.specDecodeClusterTree1366Fns ++

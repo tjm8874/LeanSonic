@@ -270,7 +270,7 @@ pub const fn plan_q4_bq_multi4_v320_packed_ir(tot_rows: u64, cols: u64, b: u64, 
 #[rustfmt::skip]
 #[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
 pub const fn is_superseded_tail_snapshot_966_ir(same_identity: bool, e_len: u64, c_len: u64, lcp_len: u64, e_deepest_shared_ckpt: u64, c_covers_shared_ckpt: bool) -> bool {
-    (if (((((!(same_identity)) || ((e_len) == (0u64))) || ((lcp_len) == (0u64))) || ((e_len) < (lcp_len))) || ((c_len) < (lcp_len))) { false } else { (if (((e_len) < (c_len)) && ((lcp_len) == (e_len))) { true } else { ({ let tail_diff: u64 = (e_len).saturating_sub(lcp_len); (((((tail_diff) <= (((e_len) >> 2u32))) && ((0u64) < (e_deepest_shared_ckpt))) && ((e_deepest_shared_ckpt) <= (lcp_len))) && c_covers_shared_ckpt) }) }) })
+    (if (((((!(same_identity)) || ((e_len) == (0u64))) || ((lcp_len) == (0u64))) || ((e_len) < (lcp_len))) || ((c_len) < (lcp_len))) { false } else { (if (((e_len) < (c_len)) && ((lcp_len) == (e_len))) { true } else { ({ let tail_diff: u64 = (e_len).saturating_sub(lcp_len); ((((((0u64) < (tail_diff)) && ((tail_diff) <= (((e_len) >> 2u32)))) && ((0u64) < (e_deepest_shared_ckpt))) && ((e_deepest_shared_ckpt) <= (lcp_len))) && c_covers_shared_ckpt) }) }) })
 }
 
 /// Lean #967 LowRustIR: fail-closed selector returning CU_MEM_ALLOCATION_COMP_GENERIC (1) iff single-GPU, zero export handle_types, device supported (attr 107), and opt-in enabled; otherwise 0.
@@ -2959,6 +2959,22 @@ pub const fn nc_sparse_tile_d2h_bytes_1422_ir(t_nonempty: u64) -> u64 {
 #[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
 pub const fn nc_sparse_tile_eligible_1422_ir(enabled: bool, base_1406_eligible: bool, normal_visible_step: bool, force_all_warps: bool, is_output_nvfp4: bool, vocab_size: u64, mask_words: u64, empty_ctas: u64, built_tiles: u64, out_buf_bytes: u64, out_ptr_mod8: u64) -> bool {
     (enabled && (base_1406_eligible && (normal_visible_step && ((!(force_all_warps)) && (is_output_nvfp4 && (((vocab_size) == (262144u64)) && (((mask_words) == (8192u64)) && (((empty_ctas) < (16384u64)) && (((1u64) <= (built_tiles)) && (((built_tiles) <= (32u64)) && (((built_tiles) == ((16384u64).saturating_sub(empty_ctas))) && ((((built_tiles).saturating_mul(8u64)) <= (out_buf_bytes)) && ((out_ptr_mod8) == (0u64))))))))))))))
+}
+
+/// Lean #1426 LowRustIR: true iff RFC 8259 numeric DFA state `st` is an accepting state.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn rfc8259_num_is_accepting_1426_ir(st: u64) -> bool {
+    (((st) == (2u64)) || (((st) == (3u64)) || (((st) == (6u64)) || (((st) == (7u64)) || (((st) == (9u64)) || ((st) == (12u64)))))))
+}
+
+/// Lean #1426 LowRustIR: strict RFC 8259 Section 6 integer/number DFA transition (0..12 = next state, 13 = delegate to parent, 14 = reject).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn rfc8259_num_step_1426_ir(st: u64, b: u64) -> u64 {
+    (if ((st) == (0u64)) { (if ((b) == (45u64)) { 1u64 } else { (if ((b) == (48u64)) { 2u64 } else { (if (((49u64) <= (b)) && ((b) <= (57u64))) { 3u64 } else { 14u64 }) }) }) } else { (if ((st) == (1u64)) { (if ((b) == (48u64)) { 2u64 } else { (if (((49u64) <= (b)) && ((b) <= (57u64))) { 3u64 } else { 14u64 }) }) } else { (if ((st) == (2u64)) { 13u64 } else { (if ((st) == (3u64)) { (if (((48u64) <= (b)) && ((b) <= (57u64))) { 3u64 } else { 13u64 }) } else { (if ((st) == (4u64)) { (if ((b) == (45u64)) { 5u64 } else { (if ((b) == (48u64)) { 6u64 } else { (if (((49u64) <= (b)) && ((b) <= (57u64))) { 7u64 } else { 14u64 }) }) }) } else { (if ((st) == (5u64)) { (if ((b) == (48u64)) { 6u64 } else { (if (((49u64) <= (b)) && ((b) <= (57u64))) { 7u64 } else { 14u64 }) }) } else { (if ((st) == (6u64)) { (if ((b) == (46u64)) { 8u64 } else { (if (((b) == (101u64)) || ((b) == (69u64))) { 10u64 } else { 13u64 }) }) } else { (if ((st) == (7u64)) { (if (((48u64) <= (b)) && ((b) <= (57u64))) { 7u64 } else { (if ((b) == (46u64)) { 8u64 } else { (if (((b) == (101u64)) || ((b) == (69u64))) { 10u64 } else { 13u64 }) }) }) } else { (if ((st) == (8u64)) { (if (((48u64) <= (b)) && ((b) <= (57u64))) { 9u64 } else { 14u64 }) } else { (if ((st) == (9u64)) { (if (((48u64) <= (b)) && ((b) <= (57u64))) { 9u64 } else { (if (((b) == (101u64)) || ((b) == (69u64))) { 10u64 } else { 13u64 }) }) } else { (if ((st) == (10u64)) { (if (((b) == (43u64)) || ((b) == (45u64))) { 11u64 } else { (if (((48u64) <= (b)) && ((b) <= (57u64))) { 12u64 } else { 14u64 }) }) } else { (if ((st) == (11u64)) { (if (((48u64) <= (b)) && ((b) <= (57u64))) { 12u64 } else { 14u64 }) } else { (if ((st) == (12u64)) { (if (((48u64) <= (b)) && ((b) <= (57u64))) { 12u64 } else { 13u64 }) } else { 14u64 }) }) }) }) }) }) }) }) }) }) }) }) })
 }
 
 /// SSOT #1116: collision-free non-negative MTP CUDA-graph cache key.
