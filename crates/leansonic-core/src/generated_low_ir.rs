@@ -2913,6 +2913,54 @@ pub const fn nc_mtp_chain_eligible_1421_ir(enable: bool, used_pattern: bool, tar
     (enable && ((!(used_pattern)) && (target_all_resident && (mtp_all_resident && (dense_is_nvfp4 && (head_is_nvfp4 && ((!(cert_head_active)) && (kv_int8 && (mtp_kv_int8 && (is_dual_slot_replay && (tau_is_zero && (cur_tok_valid && (((2u64) <= (eff_depth)) && (((eff_depth) <= (3u64)) && ((((pos0).saturating_add((1u64).saturating_add(eff_depth))) <= (max_ctx)) && ((((mtp_kv_pos).saturating_add(eff_depth)) <= (mtp_max_ctx)) && ((((1u64).saturating_add(eff_depth)) <= (ckpt_cap_b)) && ((((4u64).saturating_mul((1u64).saturating_add(eff_depth))) <= (tok_ids_cap_bytes)) && (((40u64) <= (pinned_cap_bytes)) && graph_ready_or_not_used)))))))))))))))))))
 }
 
+/// SSOT #1422: pack 16-row tile_id (0..16383) and non-zero 16-bit halfword h16 into (tile_id << 16) | (h16 & 0xFFFF).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_sparse_tile_pack_1422_ir(tile_id: u64, h16: u64) -> u64 {
+    ((tile_id).saturating_mul(65536u64)).saturating_add((match (h16).checked_rem(65536u64) { Some(v) => v, None => 0u64 }))
+}
+
+/// SSOT #1422: extract 16-row tile index tile_id = packed >> 16 from a packed sparse-tile entry.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_sparse_tile_unpack_id_1422_ir(packed: u64) -> u64 {
+    (match (packed).checked_div(65536u64) { Some(v) => v, None => 0u64 })
+}
+
+/// SSOT #1422: extract 16-bit allow mask h16 = packed & 0xFFFF from a packed sparse-tile entry.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_sparse_tile_unpack_mask_1422_ir(packed: u64) -> u64 {
+    (match (packed).checked_rem(65536u64) { Some(v) => v, None => 0u64 })
+}
+
+/// SSOT #1422: reconstruct global vocab ID 16 * tile_id + 2 * warp + sub.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_sparse_tile_row_id_1422_ir(tile_id: u64, warp: u64, sub: u64) -> u64 {
+    (((tile_id).saturating_mul(16u64)).saturating_add((warp).saturating_mul(2u64))).saturating_add(sub)
+}
+
+/// SSOT #1422: exact D2H readback byte count 8 * T for T per-CTA u64 rank keys.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_sparse_tile_d2h_bytes_1422_ir(t_nonempty: u64) -> u64 {
+    (t_nonempty).saturating_mul(8u64)
+}
+
+/// SSOT #1422: fail-closed eligibility guard for 128 B sparse-tile fused NVFP4 projection + u64 rank-key argmax (1 <= T <= 32, exact count consistency, no truncation).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn nc_sparse_tile_eligible_1422_ir(enabled: bool, base_1406_eligible: bool, normal_visible_step: bool, force_all_warps: bool, is_output_nvfp4: bool, vocab_size: u64, mask_words: u64, empty_ctas: u64, built_tiles: u64, out_buf_bytes: u64, out_ptr_mod8: u64) -> bool {
+    (enabled && (base_1406_eligible && (normal_visible_step && ((!(force_all_warps)) && (is_output_nvfp4 && (((vocab_size) == (262144u64)) && (((mask_words) == (8192u64)) && (((empty_ctas) < (16384u64)) && (((1u64) <= (built_tiles)) && (((built_tiles) <= (32u64)) && (((built_tiles) == ((16384u64).saturating_sub(empty_ctas))) && ((((built_tiles).saturating_mul(8u64)) <= (out_buf_bytes)) && ((out_ptr_mod8) == (0u64))))))))))))))
+}
+
 /// SSOT #1116: collision-free non-negative MTP CUDA-graph cache key.
 #[inline]
 #[rustfmt::skip]

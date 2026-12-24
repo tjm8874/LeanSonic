@@ -57,6 +57,7 @@ import LeanSonic.Proofs.NemoChonkLongCertHead1398
 import LeanSonic.Proofs.MultiseqClusterSsot1403
 import LeanSonic.Proofs.TilePartitionResolve1414
 import LeanSonic.Proofs.NemoChonkMtpGpuChain1421
+import LeanSonic.Proofs.NemoChonkSparseTile1422
 import LeanSonic.Proofs.CertHeadAndInk2MtpSsot1274
 import LeanSonic.Proofs.NemoChonkV381Ssot1285
 import LeanSonic.Proofs.MuseGlimmerV381PerfSsot
@@ -911,6 +912,14 @@ def emitRustSpec : String :=
     , "pub const NC_NVFP4_MASKED_GEMV_MAX_PAIRS_1406_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingHardening1275_1276.ncNvfp4MaskedGemvMaxPairs1406 ++ ";"
     , "pub const NC_NVFP4_MASKED_GEMV_NUM_CTAS_1406_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingHardening1275_1276.ncNvfp4MaskedGemvNumCtas1406 ++ ";"
     , "pub const NC_NVFP4_MASKED_GEMV_PAIR_BYTES_1406_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingHardening1275_1276.ncNvfp4MaskedGemvPairBytes1406 ++ ";"
+    , "pub const NC_SPARSE_TILE_MAX_TILES_1422_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkSparseTile1422.ncSparseTileMaxTiles1422 ++ ";"
+    , "pub const NC_SPARSE_TILE_ARG_BYTES_1422_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkSparseTile1422.ncSparseTileArgBytes1422 ++ ";"
+    , "pub const NC_SPARSE_TILE_ROWS_1422_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkSparseTile1422.ncSparseTileRows1422 ++ ";"
+    , "pub const NC_SPARSE_TILE_NUM_TILES_1422_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkSparseTile1422.ncSparseTileNumTiles1422 ++ ";"
+    , "pub const NC_SPARSE_TILE_MAX_IDS_1422_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkSparseTile1422.ncSparseTileMaxIds1422 ++ ";"
+    , "pub const NC_SPARSE_TILE_MAX_D2H_BYTES_1422_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkSparseTile1422.ncSparseTileMaxD2hBytes1422 ++ ";"
+    , "pub const NC_SPARSE_TILE_MASK_WORDS_1422_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkSparseTile1422.ncSparseTileMaskWords1422 ++ ";"
+    , "pub const NC_SPARSE_TILE_VOCAB_1422_SSOT: usize = " ++ toString LeanSonic.Proofs.NemoChonkSparseTile1422.ncSparseTileVocab1422 ++ ";"
     , "pub const NC_PREFIX_REGION_COUNT_1385_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingHardening1275_1276.ncPrefixRegionCount1385 ++ ";"
     , "pub const NC_PREFIX_GDP_STATE_BYTES_1385_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingHardening1275_1276.ncPrefixGdpStateBytes1385 ++ ";"
     , "pub const NC_PREFIX_GDP_CONV_BYTES_1385_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingHardening1275_1276.ncPrefixGdpConvBytes1385 ++ ";"
@@ -2412,6 +2421,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.MultiseqClusterSsot1403.multiseqClusterSsot1403Fns ++
         LeanSonic.Proofs.TilePartitionResolve1414.tilePartitionResolve1414Fns ++
         LeanSonic.Proofs.NemoChonkMtpGpuChain1421.nemoChonkMtpGpuChain1421Fns ++
+        LeanSonic.Proofs.NemoChonkSparseTile1422.nemoChonkSparseTile1422Fns ++
         LeanSonic.Proofs.Qwen4MtpSsot1116.qwen4MtpSsot1116Fns ++
         LeanSonic.Proofs.SpecDecodeClusterSsot1366.specDecodeClusterSsot1366Fns ++
         LeanSonic.Proofs.SpecDecodeClusterTree1366.specDecodeClusterTree1366Fns ++
