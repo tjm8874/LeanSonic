@@ -106,11 +106,11 @@ pub(crate) fn expected_accepted_tokens(ema: f32, k: usize) -> f64 {
     1.0 + p * (1.0 - p.powi(k as i32)) / (1.0 - p)
 }
 
-/// MoE Coupon-Collector step-time model `T_step(M)` for `E = 128`, `top_k = 8` (`#347` / `#367`).
+/// MoE Coupon-Collector step-time model `T_step(M)` for `E = 128`, `top_k = 8` (`#347` / `#367` / `#1424`).
 #[inline]
 pub(crate) fn moe_coupon_collector_step_time(m_rows: usize) -> f64 {
-    const E: f64 = 128.0;
-    const TOP_K: f64 = 8.0;
+    const E: f64 = leansonic_core::generated_spec::SB_MOE_EXPERTS_1424_SSOT;
+    const TOP_K: f64 = leansonic_core::generated_spec::SB_MOE_TOPK_1424_SSOT;
     let m = m_rows.max(1) as f64;
     let unique_frac = 1.0 - (1.0 - TOP_K / E).powf(m);
     let unique_norm = unique_frac / (TOP_K / E);
@@ -149,12 +149,21 @@ pub(crate) fn choose_batch_k(
     max_ms_rows: usize,
 ) -> Vec<usize> {
     let c = accept_emas.len().min(rem_budgets.len());
-    if c == 0 || spec_k == 0 || c > max_ms_rows {
+    if leansonic_core::generated_low_ir::sb_choose_k_degenerate_1424_ir(
+        c as u64,
+        spec_k as u64,
+        max_ms_rows as u64,
+    ) {
         return vec![0; c];
     }
     if c == 1 {
-        let k_max = (max_ms_rows - 1).min(spec_k);
-        return vec![k_max.min(rem_budgets[0])];
+        return vec![
+            leansonic_core::generated_low_ir::sb_choose_k_single_1424_ir(
+                rem_budgets[0] as u64,
+                spec_k as u64,
+                max_ms_rows as u64,
+            ) as usize,
+        ];
     }
     let caps: Vec<usize> = rem_budgets
         .iter()
@@ -580,8 +589,9 @@ fn consume_spec_verify_slot_1210(a: &mut Active, p: &[u32], acc: usize) -> (usiz
     (keep_len, done_i, closed_mid_block)
 }
 
-/// Spare rows per sequence from which busy rounds (no drafter) still verify context copies.
-pub(crate) const BUSY_COPY_MIN_ROWS: usize = 2;
+/// Spare rows per sequence from which busy rounds (no drafter) still verify context copies (`#1424` SSOT).
+pub(crate) const BUSY_COPY_MIN_ROWS: usize =
+    leansonic_core::generated_spec::SB_BUSY_COPY_MIN_ROWS_1424_SSOT;
 
 /// One speculative round: every active sequence (up to `MAX_MS_ROWS` rows in all) verifies
 /// its pending token plus its own DSpark drafts; accepted tokens are emitted in order, exactly
@@ -599,16 +609,15 @@ fn spec_round(
     let spec_max = std::env::var("LEANSONIC_SERVE_SPEC_MAX")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(4usize);
+        .unwrap_or(leansonic_core::generated_spec::SB_DEFAULT_SPEC_MAX_1424_SSOT);
     let drafting = n <= spec_max;
-    let extra = ((MAX_MS_ROWS - n) / n).min(spec_k);
-    // With a single spare row per sequence (> 32 sequences) a copy's extra verify row costs
-    // more than its token saves (PRO 5000, 32 sequences: -2%), so busy rounds copy from 2 up.
-    let extra = if drafting || extra >= BUSY_COPY_MIN_ROWS {
-        extra
-    } else {
-        0
-    };
+    let extra = leansonic_core::generated_low_ir::sb_spec_extra_rows_1424_ir(
+        n as u64,
+        MAX_MS_ROWS as u64,
+        spec_k as u64,
+        spec_max as u64,
+        BUSY_COPY_MIN_ROWS as u64,
+    ) as usize;
     // Never verify past a request's token budget; apply MoE Coupon-Collector adaptive `choose_batch_k`
     // (#347) when drafting so low-acceptance slots don't saturate MoE expert bandwidth under C >= 2.
     let rem_budgets: Vec<usize> = active[..n]

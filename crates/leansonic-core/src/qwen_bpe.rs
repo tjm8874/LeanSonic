@@ -264,8 +264,8 @@ impl<'a> BpePieceCache<'a> {
 
     #[inline]
     fn hash_slot(&self, piece: &[u8]) -> usize {
-        // Fast 8-byte word hash (deterministic, zero external deps, ~4-8x faster than byte-by-byte FNV-1a).
-        const K: u64 = 0x9E37_79B9_7F4A_7C15;
+        // Fast 8-byte word hash (deterministic, zero external deps, Lean 4 SSOT `#1424`).
+        const K: u64 = crate::generated_spec::BPE_PIECE_HASH_K_1424_SSOT;
         let mut h = (piece.len() as u64).wrapping_mul(K);
         let mut chunks = piece.chunks_exact(8);
         for c in &mut chunks {
@@ -295,14 +295,18 @@ impl<'a> BpePieceCache<'a> {
         if !slot.piece.is_empty() && slot.piece == piece {
             let start = slot.out_start as usize;
             let end = slot.out_end as usize;
-            if start <= end && end <= out.len() {
+            if crate::generated_low_ir::bpe_piece_cache_span_valid_1424_ir(
+                start as u64,
+                end as u64,
+                out.len() as u64,
+            ) {
                 out.extend_from_within(start..end);
                 self.hits += 1;
                 return None;
             }
         }
         self.misses += 1;
-        if self.misses == 256 && self.hits < 4 {
+        if crate::generated_low_ir::bpe_piece_cache_should_disable_1424_ir(self.misses, self.hits) {
             self.disabled = true;
         }
         Some(idx)
@@ -1324,8 +1328,8 @@ impl QwenBpeTokenizer {
         out: &mut Vec<u32>,
         scratch: &mut BpeLongScratch,
     ) {
-        const NONE: u32 = u32::MAX;
-        const DEAD: u32 = u32::MAX - 1;
+        const NONE: u32 = crate::generated_spec::BPE_NODE_NONE_1424_SSOT;
+        const DEAD: u32 = crate::generated_spec::BPE_NODE_DEAD_1424_SSOT;
 
         let n = piece_bytes.len();
         debug_assert!(n >= 2 && n < (DEAD as usize));

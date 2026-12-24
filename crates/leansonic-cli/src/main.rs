@@ -175,7 +175,20 @@ fn write_utf8_prefix(out: &mut impl Write, bytes: &[u8]) -> io::Result<usize> {
                 let end = pos + e.valid_up_to();
                 out.write_all(&bytes[pos..end])?;
                 let Some(invalid_len) = e.error_len() else {
-                    return Ok(end);
+                    let expected = bytes
+                        .get(end)
+                        .map(|&b| {
+                            leansonic_core::generated_low_ir::cli_utf8_expected_seq_len_1424_ir(
+                                b as u64,
+                            )
+                        })
+                        .unwrap_or(1);
+                    let safe_end = leansonic_core::generated_low_ir::cli_utf8_prefix_end_1424_ir(
+                        bytes.len() as u64,
+                        end as u64,
+                        expected,
+                    ) as usize;
+                    return Ok(safe_end);
                 };
                 out.write_all("�".as_bytes())?;
                 pos = end + invalid_len;

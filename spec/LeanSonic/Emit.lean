@@ -61,6 +61,7 @@ import LeanSonic.Proofs.NemoChonkSparseTile1422
 import LeanSonic.Proofs.Rfc8259Number1426
 import LeanSonic.Proofs.Dory2LoopSpec1423
 import LeanSonic.Proofs.ExpPackKv1425
+import LeanSonic.Proofs.ServingBpeBoundedKvSsot1424
 import LeanSonic.Proofs.CertHeadAndInk2MtpSsot1274
 import LeanSonic.Proofs.NemoChonkV381Ssot1285
 import LeanSonic.Proofs.MuseGlimmerV381PerfSsot
@@ -966,6 +967,22 @@ def emitRustSpec : String :=
     , "pub const EXPPACK_STREAM_HEADER_BYTES_1425_SSOT: usize = " ++ toString LeanSonic.Proofs.ExpPackKv1425.exppackStreamHeaderBytes1425 ++ ";"
     , "pub const EXPPACK_CHUNK_HEADER_BYTES_1425_SSOT: usize = " ++ toString LeanSonic.Proofs.ExpPackKv1425.exppackChunkHeaderBytes1425 ++ ";"
     , "pub const EXPPACK_PARK_MIN_TOKENS_1425_SSOT: usize = " ++ toString LeanSonic.Proofs.ExpPackKv1425.exppackParkMinTokens1425 ++ ";"
+    , ""
+    , "/// SSOT #1424: Self-SSOT % Audit #19 constants (bounded_kv_merge, serve_batch, qwen_bpe)."
+    , "pub const BM_DEFAULT_SINKS_1424_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingBpeBoundedKvSsot1424.bmDefaultSinks1424 ++ ";"
+    , "pub const BM_DEFAULT_SUMMARY_1424_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingBpeBoundedKvSsot1424.bmDefaultSummary1424 ++ ";"
+    , "pub const BM_DEFAULT_RECENT_1424_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingBpeBoundedKvSsot1424.bmDefaultRecent1424 ++ ";"
+    , "pub const BM_DEFAULT_HEADROOM_1424_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingBpeBoundedKvSsot1424.bmDefaultHeadroom1424 ++ ";"
+    , "pub const BM_PHYS_HEADROOM_1424_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingBpeBoundedKvSsot1424.bmPhysHeadroom1424 ++ ";"
+    , "pub const BM_MAX_KV_ROW_BYTES_CHECK_1424_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingBpeBoundedKvSsot1424.bmMaxKvRowBytesCheck1424 ++ ";"
+    , "pub const BM_DEFAULT_FRAME_CAP_1424_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingBpeBoundedKvSsot1424.bmDefaultFrameCap1424 ++ ";"
+    , "pub const SB_MOE_EXPERTS_1424_SSOT: f64 = " ++ toString LeanSonic.Proofs.ServingBpeBoundedKvSsot1424.sbMoeExperts1424 ++ ".0;"
+    , "pub const SB_MOE_TOPK_1424_SSOT: f64 = " ++ toString LeanSonic.Proofs.ServingBpeBoundedKvSsot1424.sbMoeTopk1424 ++ ".0;"
+    , "pub const SB_BUSY_COPY_MIN_ROWS_1424_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingBpeBoundedKvSsot1424.sbBusyCopyMinRows1424 ++ ";"
+    , "pub const SB_DEFAULT_SPEC_MAX_1424_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingBpeBoundedKvSsot1424.sbDefaultSpecMax1424 ++ ";"
+    , "pub const BPE_PIECE_HASH_K_1424_SSOT: u64 = " ++ toString LeanSonic.Proofs.ServingBpeBoundedKvSsot1424.bpePieceHashK1424 ++ ";"
+    , "pub const BPE_NODE_NONE_1424_SSOT: u32 = " ++ toString LeanSonic.Proofs.ServingBpeBoundedKvSsot1424.bpeNodeNone1424 ++ ";"
+    , "pub const BPE_NODE_DEAD_1424_SSOT: u32 = " ++ toString LeanSonic.Proofs.ServingBpeBoundedKvSsot1424.bpeNodeDead1424 ++ ";"
     , "pub const NC_PREFIX_REGION_COUNT_1385_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingHardening1275_1276.ncPrefixRegionCount1385 ++ ";"
     , "pub const NC_PREFIX_GDP_STATE_BYTES_1385_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingHardening1275_1276.ncPrefixGdpStateBytes1385 ++ ";"
     , "pub const NC_PREFIX_GDP_CONV_BYTES_1385_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingHardening1275_1276.ncPrefixGdpConvBytes1385 ++ ";"
@@ -2471,6 +2488,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.Rfc8259Number1426.rfc8259Number1426Fns ++
         LeanSonic.Proofs.Dory2LoopSpec1423.dory2LoopSpec1423Fns ++
         LeanSonic.Proofs.ExpPackKv1425.exppackKv1425Fns ++
+        LeanSonic.Proofs.ServingBpeBoundedKvSsot1424.servingBpeBoundedKvSsot1424Fns ++
         LeanSonic.Proofs.Qwen4MtpSsot1116.qwen4MtpSsot1116Fns ++
         LeanSonic.Proofs.SpecDecodeClusterSsot1366.specDecodeClusterSsot1366Fns ++
         LeanSonic.Proofs.SpecDecodeClusterTree1366.specDecodeClusterTree1366Fns ++
