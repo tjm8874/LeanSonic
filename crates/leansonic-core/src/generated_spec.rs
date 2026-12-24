@@ -891,6 +891,17 @@ pub const DORY2_TOTAL_GDP_SLOTS_1423_SSOT: usize = 73;
 pub const DORY2_TOTAL_ATTN_SLOTS_1423_SSOT: usize = 19;
 pub const DORY2_Q8_BLOCK_1423_SSOT: usize = 32;
 
+/// SSOT #1440/#1441/#1445/#1446/#1447: Dory2.0-4B Roofline 95% SOL & Kernel Fusion constants.
+pub const DORY2_GQA_MULTIKEY_WARPS_1447_SSOT: usize = 4;
+pub const DORY2_GQA_SPLITKV_MIN_LEN_1447_SSOT: usize = 512;
+pub const DORY2_GQA_MAX_SPLITS_1447_SSOT: usize = 16;
+pub const DORY2_GDP6_CTA_TOTAL_1446_SSOT: usize = 1840;
+pub const DORY2_GQA3_CTA_TOTAL_1446_SSOT: usize = 640;
+pub const DORY2_PREFILL_CHUNK_1447_SSOT: usize = 512;
+pub const DORY2_TC_BM_1447_SSOT: usize = 64;
+pub const DORY2_TC_BN_1447_SSOT: usize = 128;
+pub const DORY2_TC_BK_1447_SSOT: usize = 64;
+
 /// SSOT #1425: ExpPack 0-ULP BF16 KV lossless compression & multi-session PromptParkPool constants.
 pub const EXPPACK_MAGIC_1425_SSOT: usize = 1163415601;
 pub const EXPPACK_CHUNK_ELEMS_1425_SSOT: usize = 65536;

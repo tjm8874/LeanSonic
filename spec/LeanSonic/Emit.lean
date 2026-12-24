@@ -60,6 +60,7 @@ import LeanSonic.Proofs.NemoChonkMtpGpuChain1421
 import LeanSonic.Proofs.NemoChonkSparseTile1422
 import LeanSonic.Proofs.Rfc8259Number1426
 import LeanSonic.Proofs.Dory2LoopSpec1423
+import LeanSonic.Proofs.Dory2SolOpt1447
 import LeanSonic.Proofs.ExpPackKv1425
 import LeanSonic.Proofs.ServingBpeBoundedKvSsot1424
 import LeanSonic.Proofs.CertHeadAndInk2MtpSsot1274
@@ -955,6 +956,17 @@ def emitRustSpec : String :=
     , "pub const DORY2_TOTAL_GDP_SLOTS_1423_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2LoopSpec1423.dory2TotalGdpSlots1423 ++ ";"
     , "pub const DORY2_TOTAL_ATTN_SLOTS_1423_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2LoopSpec1423.dory2TotalAttnSlots1423 ++ ";"
     , "pub const DORY2_Q8_BLOCK_1423_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2LoopSpec1423.dory2Q8Block1423 ++ ";"
+    , ""
+    , "/// SSOT #1440/#1441/#1445/#1446/#1447: Dory2.0-4B Roofline 95% SOL & Kernel Fusion constants."
+    , "pub const DORY2_GQA_MULTIKEY_WARPS_1447_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2SolOpt1447.dory2GqaMultiKeyWarps1447 ++ ";"
+    , "pub const DORY2_GQA_SPLITKV_MIN_LEN_1447_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2SolOpt1447.dory2GqaSplitKvMinLen1447 ++ ";"
+    , "pub const DORY2_GQA_MAX_SPLITS_1447_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2SolOpt1447.dory2GqaMaxSplits1447 ++ ";"
+    , "pub const DORY2_GDP6_CTA_TOTAL_1446_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2SolOpt1447.dory2Gdp6CtaTotal1446 ++ ";"
+    , "pub const DORY2_GQA3_CTA_TOTAL_1446_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2SolOpt1447.dory2Gqa3CtaTotal1446 ++ ";"
+    , "pub const DORY2_PREFILL_CHUNK_1447_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2SolOpt1447.dory2PrefillChunk1447 ++ ";"
+    , "pub const DORY2_TC_BM_1447_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2SolOpt1447.dory2TcBm1447 ++ ";"
+    , "pub const DORY2_TC_BN_1447_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2SolOpt1447.dory2TcBn1447 ++ ";"
+    , "pub const DORY2_TC_BK_1447_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2SolOpt1447.dory2TcBk1447 ++ ";"
     , ""
     , "/// SSOT #1425: ExpPack 0-ULP BF16 KV lossless compression & multi-session PromptParkPool constants."
     , "pub const EXPPACK_MAGIC_1425_SSOT: usize = " ++ toString LeanSonic.Proofs.ExpPackKv1425.exppackMagic1425 ++ ";"
@@ -2499,6 +2511,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.NemoChonkSparseTile1422.nemoChonkSparseTile1422Fns ++
         LeanSonic.Proofs.Rfc8259Number1426.rfc8259Number1426Fns ++
         LeanSonic.Proofs.Dory2LoopSpec1423.dory2LoopSpec1423Fns ++
+        LeanSonic.Proofs.Dory2SolOpt1447.dory2SolOpt1447Fns ++
         LeanSonic.Proofs.ExpPackKv1425.exppackKv1425Fns ++
         LeanSonic.Proofs.ServingBpeBoundedKvSsot1424.servingBpeBoundedKvSsot1424Fns ++
         LeanSonic.Proofs.Qwen4MtpSsot1116.qwen4MtpSsot1116Fns ++

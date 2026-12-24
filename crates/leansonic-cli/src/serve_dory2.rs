@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use leansonic_core::dory2_gpu::{
-    parse_dory2_xml_tool_calls, Dory2GpuEngine, Dory2KvMode, DORY2_STOP_TOKENS, DORY2_TOK_THINK,
-    DORY2_TOK_THINK_END,
+    parse_dory2_xml_tool_calls, Dory2GpuEngine, Dory2KvMode, Dory2PrefixCache, DORY2_STOP_TOKENS,
+    DORY2_TOK_THINK, DORY2_TOK_THINK_END,
 };
 use leansonic_core::generated_low_ir::{
     dory2_loop_draft_enabled_1423_ir, dory2_valid_num_loops_1423_ir,
@@ -30,6 +30,8 @@ struct Dory2ServeState {
     gpu: Dory2GpuEngine,
     /// Last live prompt+gen salt `(num_loops, kv_mode)` to prevent cross-loop state reuse.
     last_salt: (usize, Dory2KvMode),
+    /// `(num_loops, kv_mode)`-salted multi-turn prefix snapshot cache (`#1447` Phase 5).
+    prefix_cache: Dory2PrefixCache,
 }
 
 pub struct Dory2ServingBackend {
@@ -74,6 +76,7 @@ impl Dory2ServingBackend {
             state: Mutex::new(Dory2ServeState {
                 gpu,
                 last_salt: (default_num_loops, kv_mode),
+                prefix_cache: Dory2PrefixCache::new(4),
             }),
             grammar_vocab,
             device_name,
@@ -218,7 +221,11 @@ impl ServingBackend for Dory2ServingBackend {
                 self.spec_enabled,
             );
 
-        let first_tok = guard.gpu.prefill_tokens(&prompt_ids, use_spec)?;
+        let (first_tok, cached_tokens) = {
+            let st = &mut *guard;
+            st.gpu
+                .prefill_with_prefix_cache(&prompt_ids, use_spec, &mut st.prefix_cache)?
+        };
 
         let mut in_think = enable_thinking;
         let mut reasoning_ids: Vec<u32> = Vec::new();
@@ -311,7 +318,7 @@ impl ServingBackend for Dory2ServingBackend {
             FinishReason::Length
         };
 
-        let usage = OpenAiUsage::with_cached_tokens(prompt_len, all_generated.len(), 0);
+        let usage = OpenAiUsage::with_cached_tokens(prompt_len, all_generated.len(), cached_tokens);
         Ok(GenerationOutput {
             model: "nvidia-nemotron-labs-dory2.0-4b".to_string(),
             text: visible_text,
@@ -319,7 +326,7 @@ impl ServingBackend for Dory2ServingBackend {
             tool_calls_json,
             token_ids: all_generated.into_iter().map(|t| t as usize).collect(),
             step_logit_bits: Vec::new(),
-            prefill_chunks_executed: prompt_len.div_ceil(64),
+            prefill_chunks_executed: prompt_len.saturating_sub(cached_tokens).div_ceil(512),
             finish_reason,
             usage,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
