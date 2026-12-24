@@ -289,7 +289,10 @@ impl Dory2Tokenizer {
         enable_thinking: bool,
     ) -> String {
         let mut s = String::with_capacity(1024);
-        let tools_active = !tools.is_empty() && !matches!(tool_choice, Some(ToolChoice::None));
+        // Issue `#1443`: preserve `<tools>` declarations under `tool_choice: "none"` for prefix reuse.
+        let _ = tool_choice;
+        let tools_active =
+            crate::generated_low_ir::serving_tools_inject_prompt_1443_ir(!tools.is_empty());
         let (sys_msg, rest) = if turns.first().is_some_and(|t| t.role == "system") {
             (turns[0].content, &turns[1..])
         } else {

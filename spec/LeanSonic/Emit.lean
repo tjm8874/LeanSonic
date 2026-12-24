@@ -65,6 +65,7 @@ import LeanSonic.Proofs.Dory2RecurrentOpt1447V2
 import LeanSonic.Proofs.Dory2PrefillSplitKv1452
 import LeanSonic.Proofs.ExpPackKv1425
 import LeanSonic.Proofs.ServingBpeBoundedKvSsot1424
+import LeanSonic.Proofs.HardeningAudit1443_1444
 import LeanSonic.Proofs.CertHeadAndInk2MtpSsot1274
 import LeanSonic.Proofs.NemoChonkV381Ssot1285
 import LeanSonic.Proofs.MuseGlimmerV381PerfSsot
@@ -2542,6 +2543,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.Dory2PrefillSplitKv1452.dory2PrefillSplitKv1452Fns ++
         LeanSonic.Proofs.ExpPackKv1425.exppackKv1425Fns ++
         LeanSonic.Proofs.ServingBpeBoundedKvSsot1424.servingBpeBoundedKvSsot1424Fns ++
+        LeanSonic.Proofs.HardeningAudit1443_1444.hardeningAudit1443_1444Fns ++
         LeanSonic.Proofs.Qwen4MtpSsot1116.qwen4MtpSsot1116Fns ++
         LeanSonic.Proofs.SpecDecodeClusterSsot1366.specDecodeClusterSsot1366Fns ++
         LeanSonic.Proofs.SpecDecodeClusterTree1366.specDecodeClusterTree1366Fns ++

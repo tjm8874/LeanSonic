@@ -15,7 +15,7 @@ use crate::generated_low_ir::{
     nc_tekken_is_stop_tok_1285_ir, nc_tekken_json_ctrl_escape_1387_ir,
     nc_tekken_text_nonempty_1387_ir, nc_tekken_turn_emit_sep_1387_ir,
     nc_tekken_use_long_merge_1387_ir, nc_tekken_vocab_valid_1387_ir,
-    nc_tekken_ws_split_prev_1387_ir, serving_tools_inject_active_1352_ir,
+    nc_tekken_ws_split_prev_1387_ir, serving_tools_inject_prompt_1443_ir,
 };
 use crate::generated_spec::{
     NC_TEKKEN_CLASS_LOWER_SSOT, NC_TEKKEN_CLASS_MARK_SSOT, NC_TEKKEN_CLASS_NUMBER_SSOT,
@@ -325,9 +325,10 @@ impl TekkenTokenizer {
             out.push(TOK_SYS_END);
         }
 
-        // Emit Tekken v15 `[AVAILABLE_TOOLS]...[\/AVAILABLE_TOOLS]` when tools are active (#1367).
-        let tool_choice_none = matches!(tool_choice, Some(ToolChoice::None));
-        if serving_tools_inject_active_1352_ir(!tools.is_empty(), tool_choice_none) {
+        // Emit Tekken v15 `[AVAILABLE_TOOLS]...[/AVAILABLE_TOOLS]` whenever tools are declared
+        // (`#1367` / `#1443`: independent of `tool_choice: "none"` to preserve multi-turn prefix reuse).
+        let _ = tool_choice;
+        if serving_tools_inject_prompt_1443_ir(!tools.is_empty()) {
             let tools_json = format_tekken_available_tools_json(tools);
             out.push(self.tok_available_tools());
             out.extend(self.encode_ordinary(&tools_json));

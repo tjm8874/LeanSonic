@@ -3513,10 +3513,15 @@ mod salt_http_tests {
         assert!(serving_tools_inject_active_1352_ir(true, false));
         assert!(!serving_tools_inject_active_1352_ir(true, true));
         assert!(!serving_tools_inject_active_1352_ir(false, false));
-        assert!(format_openai_tools_system_block(&tools, Some(&ToolChoice::None)).is_none());
+        // Issue `#1443`: `tool_choice: "none"` preserves the exact `<tools>` prompt block as `Auto`
+        // for multi-turn KV/prefix reuse (tool execution is suppressed at extraction/logit layer).
+        let blk_none = format_openai_tools_system_block(&tools, Some(&ToolChoice::None))
+            .expect("tools block preserved under tool_choice=none (#1443)");
         let blk =
             format_openai_tools_system_block(&tools, Some(&ToolChoice::Auto)).expect("tools block");
+        assert_eq!(blk_none, blk);
         assert!(blk.contains("<tools>") && blk.contains("lookup_gpu"));
+        assert!(format_openai_tools_system_block(&[], Some(&ToolChoice::None)).is_none());
 
         let req = GenerationRequest {
             model: "qwen4-35b-a3b".to_string(),

@@ -13,11 +13,11 @@ use std::time::Instant;
 
 use leansonic_core::dory2_gpu::{
     parse_dory2_xml_tool_calls, Dory2GpuEngine, Dory2KvMode, Dory2PrefixCache, DORY2_STOP_TOKENS,
-    DORY2_TOK_THINK, DORY2_TOK_THINK_END,
+    DORY2_TOK_THINK, DORY2_TOK_THINK_END, DORY2_TOK_TOOL_CALL,
 };
 use leansonic_core::generated_low_ir::{
     dory2_loop_draft_enabled_1423_ir, dory2_valid_num_loops_1423_ir,
-    serving_tools_inject_active_1352_ir,
+    serving_tool_choice_none_mask_active_1443_ir, serving_tools_allow_call_1443_ir,
 };
 use leansonic_core::generated_spec::DORY2_VOCAB_1423_SSOT;
 use leansonic_core::grammar::{CompiledGrammar, SharedGrammarVocab};
@@ -154,7 +154,9 @@ impl ServingBackend for Dory2ServingBackend {
         let enable_thinking = !req.thinking_disabled();
         let tool_choice_none = matches!(req.tool_choice, Some(ToolChoice::None));
         let tools_active =
-            serving_tools_inject_active_1352_ir(!req.tools.is_empty(), tool_choice_none);
+            serving_tools_allow_call_1443_ir(!req.tools.is_empty(), tool_choice_none);
+        let suppress_tool_call_tok =
+            serving_tool_choice_none_mask_active_1443_ir(!req.tools.is_empty(), tool_choice_none);
 
         let mut guard = self
             .state
@@ -215,6 +217,7 @@ impl ServingBackend for Dory2ServingBackend {
         });
 
         let use_spec = grammar.is_none()
+            && !suppress_tool_call_tok
             && dory2_loop_draft_enabled_1423_ir(
                 req_loops as u64,
                 self.draft_loops as u64,
@@ -234,7 +237,14 @@ impl ServingBackend for Dory2ServingBackend {
         let (all_generated, hit_stop) = if let Some(ref mut cg) = grammar {
             let mut gen = Vec::with_capacity(max_new.min(4096));
             let mut cur = if !in_think {
-                let logits = guard.gpu.read_last_logits()?;
+                let mut logits = guard.gpu.read_last_logits()?;
+                if suppress_tool_call_tok {
+                    leansonic_core::serving::mask_logits_for_tool_choice_none(
+                        &mut logits,
+                        Some(&ToolChoice::None),
+                        &[DORY2_TOK_TOOL_CALL as usize],
+                    );
+                }
                 masked_argmax_dory2(&logits, cg.allow_bitset())
             } else {
                 first_tok
@@ -261,8 +271,63 @@ impl ServingBackend for Dory2ServingBackend {
                 }
                 let next_raw = guard.gpu.forward_token(cur)?;
                 cur = if !in_think {
-                    let logits = guard.gpu.read_last_logits()?;
+                    let mut logits = guard.gpu.read_last_logits()?;
+                    if suppress_tool_call_tok {
+                        leansonic_core::serving::mask_logits_for_tool_choice_none(
+                            &mut logits,
+                            Some(&ToolChoice::None),
+                            &[DORY2_TOK_TOOL_CALL as usize],
+                        );
+                    }
                     masked_argmax_dory2(&logits, cg.allow_bitset())
+                } else {
+                    next_raw
+                };
+            }
+            (gen, stopped)
+        } else if suppress_tool_call_tok {
+            // Issue `#1443`: Zero-overhead greedy suppression of `<tool_call>` when `tool_choice="none"`.
+            // Only reads logits if the greedy argmax actually selected `DORY2_TOK_TOOL_CALL`.
+            let mut gen = Vec::with_capacity(max_new.min(4096));
+            let mut cur = if first_tok == DORY2_TOK_TOOL_CALL {
+                let mut logits = guard.gpu.read_last_logits()?;
+                leansonic_core::serving::mask_logits_for_tool_choice_none(
+                    &mut logits,
+                    Some(&ToolChoice::None),
+                    &[DORY2_TOK_TOOL_CALL as usize],
+                );
+                argmax_dory2_f32(&logits)
+            } else {
+                first_tok
+            };
+            let mut stopped = false;
+            while gen.len() < max_new && !cancel.load(Ordering::Relaxed) {
+                if DORY2_STOP_TOKENS.contains(&cur) {
+                    stopped = true;
+                    break;
+                }
+                if cur == DORY2_TOK_THINK {
+                    in_think = true;
+                } else if cur == DORY2_TOK_THINK_END {
+                    in_think = false;
+                } else if in_think {
+                    reasoning_ids.push(cur);
+                } else {
+                    visible_ids.push(cur);
+                }
+                gen.push(cur);
+                if gen.len() >= max_new {
+                    break;
+                }
+                let next_raw = guard.gpu.forward_token(cur)?;
+                cur = if next_raw == DORY2_TOK_TOOL_CALL {
+                    let mut logits = guard.gpu.read_last_logits()?;
+                    leansonic_core::serving::mask_logits_for_tool_choice_none(
+                        &mut logits,
+                        Some(&ToolChoice::None),
+                        &[DORY2_TOK_TOOL_CALL as usize],
+                    );
+                    argmax_dory2_f32(&logits)
                 } else {
                     next_raw
                 };
@@ -331,5 +396,65 @@ impl ServingBackend for Dory2ServingBackend {
             usage,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         })
+    }
+}
+
+/// Deterministic lowest-ID-wins greedy argmax over FP32 logits (excluding NaN and `-inf`; `#1443`).
+fn argmax_dory2_f32(logits: &[f32]) -> u32 {
+    let mut best_id = DORY2_STOP_TOKENS[0];
+    let mut best_val = f32::NEG_INFINITY;
+    for (i, &v) in logits.iter().enumerate() {
+        if !v.is_nan() && v > best_val {
+            best_val = v;
+            best_id = i as u32;
+        }
+    }
+    best_id
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use leansonic_core::generated_low_ir::{
+        serving_tool_choice_none_mask_active_1443_ir, serving_tools_allow_call_1443_ir,
+        serving_tools_inject_prompt_1443_ir,
+    };
+    use leansonic_core::serving::{mask_logits_for_tool_choice_none, OpenAiToolDef};
+
+    #[test]
+    fn red_green_1443_dory2_tool_choice_none_mask_and_ssot() {
+        assert!(serving_tools_inject_prompt_1443_ir(true));
+        assert!(!serving_tools_inject_prompt_1443_ir(false));
+        assert!(serving_tools_allow_call_1443_ir(true, false));
+        assert!(!serving_tools_allow_call_1443_ir(true, true));
+        assert!(serving_tool_choice_none_mask_active_1443_ir(true, true));
+        assert!(!serving_tool_choice_none_mask_active_1443_ir(true, false));
+        assert!(!serving_tool_choice_none_mask_active_1443_ir(false, true));
+
+        let mut logits = vec![-1.0f32; 32];
+        logits[DORY2_TOK_TOOL_CALL as usize] = 9.5;
+        logits[7] = 4.2;
+        assert_eq!(argmax_dory2_f32(&logits), DORY2_TOK_TOOL_CALL);
+        mask_logits_for_tool_choice_none(
+            &mut logits,
+            Some(&ToolChoice::None),
+            &[DORY2_TOK_TOOL_CALL as usize],
+        );
+        assert_eq!(argmax_dory2_f32(&logits), 7);
+
+        let tools = vec![OpenAiToolDef {
+            name: "read_file".to_string(),
+            description: "Read a file".to_string(),
+            parameters_json: r#"{"type":"object"}"#.to_string(),
+        }];
+        let req_auto = leansonic_core::serving::format_openai_tools_system_block(
+            &tools,
+            Some(&ToolChoice::Auto),
+        );
+        let req_none = leansonic_core::serving::format_openai_tools_system_block(
+            &tools,
+            Some(&ToolChoice::None),
+        );
+        assert_eq!(req_auto, req_none);
     }
 }
