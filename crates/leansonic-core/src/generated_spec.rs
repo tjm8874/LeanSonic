@@ -1517,3 +1517,17 @@ pub const VMM_MEM_ACCESS_DESC_LOCATION_OFFSET_899: usize = 0;
 pub const VMM_MEM_ACCESS_DESC_LOCATION_LOC_TYPE_OFFSET_899: usize = 0;
 pub const VMM_MEM_ACCESS_DESC_LOCATION_ID_OFFSET_899: usize = 4;
 pub const VMM_MEM_ACCESS_DESC_FLAGS_OFFSET_899: usize = 8;
+
+// Self-SSOT % Audit #20 (`#1442`): Muse-Glimmer GPU/Serving & Qwen4 Prefill/GDN-QSA constants
+pub const MG_RECENT_TOKENS_CAP_1442_SSOT: usize = 2048;
+pub const MG_RECENT_TOKENS_DRAIN_1442_SSOT: usize = 512;
+pub const MG_FUSED_SCALE_ARGMAX_MAX_B_1442_SSOT: u32 = 64;
+pub const MG_ATEM_OPEN_TAG_1442_SSOT: &str = "<atem:function_calls>";
+pub const MG_ATEM_CLOSE_TAG_1442_SSOT: &str = "</atem:function_calls>";
+pub const Q4_PF_SPILLED_STAGE_MIN_TOKENS_1442_SSOT: usize = 128;
+pub const Q4_PF_UNALIGNED_CAP_1442_SSOT: usize = 2048;
+pub const Q4_PF_CHUNK_32G_MAX_B_1442_SSOT: usize = 8192;
+pub const Q4_QSA_FP4_TC_KV_MODE_1442_SSOT: i32 = 2;
+pub const Q4_QSA_FP4_TC_SM_MAJOR_1442_SSOT: i32 = 12;
+pub const Q4_QSA_O_NV_MIN_B_1442_SSOT: usize = 32;
+pub const Q4_QSA_O_NV_ROW_BYTES_1442_SSOT: usize = 8192;

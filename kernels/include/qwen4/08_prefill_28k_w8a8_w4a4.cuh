@@ -798,7 +798,7 @@ __device__ __forceinline__ void q4_pf_shared_gate_up_swiglu_w8a8_impl(
     float acc_g[2][4][4] = {};
     float acc_u[2][4][4] = {};
 
-    constexpr int kNCb = kQ4D >> 7; // 16
+    constexpr int kNCb = static_cast<int>(leansonic::verified::kQ4PfNcB1442); // 16
     issue_a_wg(0, 0);
     for (int cb = 0; cb < kNCb; ++cb) {
         const int cur = cb & 1;
@@ -1034,7 +1034,7 @@ extern "C" __global__ void __launch_bounds__(128, 3) q4_pf_bf16_inproj_ab_tc(
     __shared__ uint32_t sB[2][64][16]; // 8,192 B (`16.00 KiB` -> `3-4 CTAs/SM` inside `64 KiB` carveout!)
 
     float acc[2][4][4] = {};
-    constexpr int kStages = kQ4D >> 5; // 64
+    constexpr int kStages = static_cast<int>(leansonic::verified::kQ4PfStages32_1442); // 64
 
     auto stage_load = [&](int stg, int k0) __attribute__((always_inline)) {
         #pragma unroll
@@ -2849,7 +2849,7 @@ extern "C" __global__ void __launch_bounds__(512, 1) q4_pf_moe_nvfp4_up_w4a4_bm6
 
                 float acc_g[8][4] = {};
                 float acc_u[8][4] = {};
-                constexpr int kStages128 = kQ4D / 128; // 16 (-50% barriers!)
+                constexpr int kStages128 = static_cast<int>(leansonic::verified::kQ4PfStages128_1442); // 16 (-50% barriers!)
 
                 const int xr0 = tid >> 2;      // 0..127
                 const int xr1 = xr0 + 128;     // 128..255
@@ -3065,7 +3065,7 @@ extern "C" __global__ void __launch_bounds__(512, 1) q4_pf_moe_nvfp4_up_w4a4_bm6
 
                 float acc_g[2][4][4] = {};
                 float acc_u[2][4][4] = {};
-                constexpr int kStages = kQ4D / 64; // 32
+                constexpr int kStages = static_cast<int>(leansonic::verified::kQ4PfStages64_1442); // 32
 
                 const int xr2 = tid >> 2; // 0..127 (`1` 16B op per thread!)
                 const int xq4 = tid & 3;
@@ -3395,9 +3395,9 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_moe_nvfp4_down_w4a4_b
             };
 
             float acc[2][4][4] = {};
-            constexpr int kStages = kQ4MoeFf / 64; // 8
+            constexpr int kStages = static_cast<int>(leansonic::verified::kQ4PfMoeStages64_1442); // 8
             if (is_2term == 0) {
-                constexpr int kStages128 = kQ4MoeFf / 128; // 4 (-50% barriers, all 256 threads active, 64B zero-conflict swizzle!)
+                constexpr int kStages128 = static_cast<int>(leansonic::verified::kQ4PfMoeStages128_1442); // 4 (-50% barriers, all 256 threads active, 64B zero-conflict swizzle!)
                 const uint4* x_base = mid_codes_u128 + static_cast<size_t>(pr_a2 >= 0 ? pr_a2 : 0) * 16u + xq4;
                 const uint2* xsc_base = reinterpret_cast<const uint2*>(mid_sc_ptr) + static_cast<size_t>(pr_sc >= 0 ? pr_sc : 0) * 4u;
                 auto issue_x1_k128 = [&](int st, int ks128) __attribute__((always_inline)) {
@@ -4262,7 +4262,7 @@ __device__ __forceinline__ void q4_mma_m16n8k32_e4m3_e2m1(
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1) {
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
-    constexpr unsigned short z = 0;
+    constexpr unsigned short z = static_cast<unsigned short>(leansonic::verified::kQ4MmaZeroScaleIdx1442);
     asm volatile(
         "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
@@ -6619,8 +6619,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) q4_pf_qsa_flash_attn_2q_pdl
 //   tie-breaking, and ascending 512-index output via 64-elem/warp `__shfl_xor` register bitonic sort
 //   with ZERO 3rd-pass global memory reads (with 100% 0-ULP fallback for >1280/>512 pathological ties).
 // - Fixes missing `aligned4 &&` guard on Pass-1 `float4` load.
-constexpr int kQ4FastCand2PassCap = 1280; // 5,120 B x 2 + 4,096 B + 2,048 B = 16,384 B
-constexpr int kQ4FastRadixCandCap = 3072; // 12,288 B + 4,096 B = 16,384 B
+constexpr int kQ4FastCand2PassCap = static_cast<int>(leansonic::verified::kQ4FastCand2PassCap1442); // 5,120 B x 2 + 4,096 B + 2,048 B = 16,384 B
+constexpr int kQ4FastRadixCandCap = static_cast<int>(leansonic::verified::kQ4FastRadixCandCap1442); // 12,288 B + 4,096 B = 16,384 B
 
 template <typename T>
 __device__ __forceinline__ void q4_cas_t(T& x, T& y, bool asc) {
@@ -7280,9 +7280,15 @@ __device__ __forceinline__ void q4_cluster_reduce_and_pick_1209(
     int& s_k_rem,
     int& s_done,
     int& s_win_cnt) {
-    constexpr int kBinsPerCta = N_BINS / CL_N;
-    constexpr int kActiveThreads = (kBinsPerCta < 256) ? kBinsPerCta : 256;
-    constexpr int kBpt = (kBinsPerCta + 255) / 256;
+    constexpr int kBinsPerCta =
+        (N_BINS * static_cast<int>(leansonic::verified::kQ4RadixClusterBinUnit1442)) / CL_N;
+    constexpr int kActiveThreads =
+        (kBinsPerCta < static_cast<int>(leansonic::verified::kQ4RadixClusterThreads1442))
+            ? kBinsPerCta
+            : static_cast<int>(leansonic::verified::kQ4RadixClusterThreads1442);
+    constexpr int kBpt =
+        (kBinsPerCta + static_cast<int>(leansonic::verified::kQ4RadixClusterThreads1442) - 1) /
+        static_cast<int>(leansonic::verified::kQ4RadixClusterThreads1442);
     uint32_t acc[kBpt];
     q4_cluster_sync_1209();
     #pragma unroll
@@ -9045,7 +9051,7 @@ __device__ __forceinline__ void q4_mma_m16n8k32_fp8_ue8m0(
     uint32_t b0, uint32_t b1,
     uint32_t sfa, uint32_t sfb) {
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
-    constexpr unsigned short z = 0;
+    constexpr unsigned short z = static_cast<unsigned short>(leansonic::verified::kQ4MmaZeroScaleIdx1442);
     asm volatile(
         "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"

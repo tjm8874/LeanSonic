@@ -3353,6 +3353,126 @@ pub const fn cgroup_parent_min_step_1444_ir(acc_has: bool, acc_avail: u64, cur_h
     (if (!(cur_has)) { acc_avail } else { (if (!(acc_has)) { cur_avail } else { ({ let _a = acc_avail; let _b = cur_avail; if _a <= _b { _a } else { _b } }) }) })
 }
 
+/// SSOT #1442: replace recent_tokens window in bulk when incoming slice >= cap.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_recent_tokens_bulk_replace_1442_ir(toks_len: u64, cap: u64) -> bool {
+    ((cap) <= (toks_len))
+}
+
+/// SSOT #1442: exact leading tokens to drain so recent_tokens never exceeds cap.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_recent_tokens_drop_count_1442_ir(cur_len: u64, add_len: u64, cap: u64) -> u64 {
+    ((cur_len).saturating_add(add_len)).saturating_sub(cap)
+}
+
+/// SSOT #1442: single-token append drain guard when recent_tokens reaches cap.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_recent_tokens_need_drain_1442_ir(cur_len: u64, cap: u64) -> bool {
+    ((cap) <= (cur_len))
+}
+
+/// SSOT #1442: allow fused scale+argmax kernel only when enabled and batch <= 64.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_fused_scale_argmax_batch_ok_1442_ir(enabled: bool, b: u64) -> bool {
+    (enabled && ((b) <= (64u64)))
+}
+
+/// SSOT #1442: check ATEM hold buffer has enough bytes for closing tag comparison.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_atem_close_tag_fits_1442_ir(hold_len: u64, tag_len: u64) -> bool {
+    ((tag_len) <= (hold_len))
+}
+
+/// SSOT #1442: check ATEM hold buffer length stays within opening tag prefix.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_atem_open_prefix_fits_1442_ir(hold_len: u64, tag_len: u64) -> bool {
+    ((hold_len) <= (tag_len))
+}
+
+/// SSOT #1442: check ATEM hold buffer completed exact opening tag length.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_atem_open_tag_complete_1442_ir(hold_len: u64, tag_len: u64) -> bool {
+    ((hold_len) == (tag_len))
+}
+
+/// SSOT #1442: validate non-empty recipient slice [start_pos, end_pos).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn mg_header_span_nonempty_1442_ir(start_pos: u64, end_pos: u64) -> bool {
+    ((start_pos) < (end_pos))
+}
+
+/// SSOT #1442: enable Qwen4 NVFP4 compact-16GB prefill scratch iff non-FLIST, NVFP4 MXF4, block-quant HC, BF16 HC allowed, and loop inactive.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_pf_nvfp4_compact_16gb_1442_ir(compact_16gb: bool, is_nvfp4_moe: bool, use_mxf4: bool, all_hc_bq: bool, hc_bf16_allowed: bool, loop_active: bool) -> bool {
+    ((((((!(compact_16gb)) && is_nvfp4_moe) && use_mxf4) && all_hc_bq) && hc_bf16_allowed) && (!(loop_active)))
+}
+
+/// SSOT #1442: enable spilled NVFP4 prefill stager iff spilled layers > 0, tokens >= 128, and env toggle enabled.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_pf_spilled_stage_eligible_1442_ir(spilled_count: u64, tok_len: u64, env_pf_stage: bool) -> bool {
+    ((((0u64) < (spilled_count)) && ((128u64) <= (tok_len))) && env_pf_stage)
+}
+
+/// SSOT #1442: release decode Bevy cache before large non-ragged spilled prefill (>= 128 tok).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_pf_release_bevy_cache_1442_ir(spilled_layers: u64, tok_len: u64, is_ragged: bool) -> bool {
+    ((((0u64) < (spilled_layers)) && ((128u64) <= (tok_len))) && (!(is_ragged)))
+}
+
+/// SSOT #1442: cap effective chunk size to 2048 for 32G unaligned prefix continuation.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_pf_cap_eff_max_b_unaligned_1442_ir(is_16gb_tier: bool, max_b: u64, pos: u64, env_chunk_32g: bool) -> u64 {
+    (if (((((!(is_16gb_tier)) && ((2048u64) < (max_b))) && ((max_b) <= (8192u64))) && (((match (pos).checked_rem(16u64) { Some(v) => v, None => 0u64 })) != (0u64))) && env_chunk_32g) { 2048u64 } else { max_b })
+}
+
+/// SSOT #1442: select 1-term W4A4 MoE up-projection when enabled by engine profile or env.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_pf_moe_up_1term_1442_ir(engine_1t: bool, env_1t: bool) -> bool {
+    (engine_1t || env_1t)
+}
+
+/// SSOT #1442: enable Blackwell SM120 FP4 Tensor Core QSA prefill kernel.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_qsa_fp4_tc_eligible_1442_ir(kv_mode: u64, sm_major: u64, env_fp4_tc: bool) -> bool {
+    ((((kv_mode) == (2u64)) && ((sm_major) == (12u64))) && env_fp4_tc)
+}
+
+/// SSOT #1442: enable fused NVFP4 O-projection during QSA prefill with proven x_bf16 scratch bound.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn q4_qsa_use_o_nv_1442_ir(is_bf16_o: bool, has_o_nv: bool, kv_mode: u64, nvfp4_use_tc: bool, b: u64, x_bf16_bytes: u64) -> bool {
+    (((((!(is_bf16_o)) && has_o_nv) && (((kv_mode) != (2u64)) || nvfp4_use_tc)) && ((32u64) <= (b))) && (((b).saturating_mul(8192u64)) <= (x_bf16_bytes)))
+}
+
 /// SSOT #1116: collision-free non-negative MTP CUDA-graph cache key.
 #[inline]
 #[rustfmt::skip]

@@ -47,6 +47,28 @@ static constexpr uint32_t kE2M1LutPosHi = 0x0c080604u;
 static constexpr uint32_t kE2M1LutNegLo = 0xfdfeff00u;
 static constexpr uint32_t kE2M1LutNegHi = 0xf4f8fafcu;
 
+// Self-SSOT % Audit #20 (`#1442`): Qwen4 `08_prefill_28k_w8a8_w4a4.cuh` tile, stage & radix constants
+static constexpr uint32_t kQ4PfNcB1442              = 16u;
+static constexpr uint32_t kQ4PfStages32_1442        = 64u;
+static constexpr uint32_t kQ4PfStages128_1442       = 16u;
+static constexpr uint32_t kQ4PfStages64_1442        = 32u;
+static constexpr uint32_t kQ4PfMoeStages64_1442     = 8u;
+static constexpr uint32_t kQ4PfMoeStages128_1442    = 4u;
+static constexpr uint32_t kQ4MmaZeroScaleIdx1442    = 0u;
+static constexpr uint32_t kQ4FastCand2PassCap1442   = 1280u;
+static constexpr uint32_t kQ4FastRadixCandCap1442   = 3072u;
+static constexpr uint32_t kQ4RadixClusterThreads1442 = 256u;
+static constexpr uint32_t kQ4RadixClusterBinUnit1442 = 1u;
+
+static_assert(kQ4PfNcB1442 * 128u == 2048u, "Q4 prefill kNCb tile exactness");
+static_assert(kQ4PfStages32_1442 * 32u == 2048u, "Q4 prefill 32-stage exactness");
+static_assert(kQ4PfStages64_1442 * 64u == 2048u, "Q4 prefill 64-stage exactness");
+static_assert(kQ4PfStages128_1442 * 128u == 2048u, "Q4 prefill 128-stage exactness");
+static_assert(kQ4PfMoeStages64_1442 * 64u == 512u, "Q4 MoE 64-stage exactness");
+static_assert(kQ4PfMoeStages128_1442 * 128u == 512u, "Q4 MoE 128-stage exactness");
+static_assert(kQ4FastCand2PassCap1442 * 8u + 4096u + 2048u == 16384u, "Q4 2-pass top-k 16KiB SMEM union");
+static_assert(kQ4FastRadixCandCap1442 * 4u + 4096u == 16384u, "Q4 radix top-k 16KiB SMEM union");
+
 static_assert(kSwaRingCapacityTokens % kKvBlockAlignTokens == 0, "SWA ring must be 64-aligned");
 static_assert(kSwaRingCapacityTokens >= kSwaWindowTokens + kMaxBatchRows, "SWA ring no-clobber");
 static_assert(kRecurrentStateSlots >= kMaxConcurrentSlots * (1u + kSpecVerifyWindow), "GDN slot pool no-clobber");

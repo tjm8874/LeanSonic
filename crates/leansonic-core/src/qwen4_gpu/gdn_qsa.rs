@@ -1732,25 +1732,27 @@ impl Qwen4GpuEngine {
                     let pf_o_nv = self.pf_layer_nvfp4[l]
                         .as_ref()
                         .and_then(|nv| nv.attn_out.as_ref());
-                    let use_o_nv = !is_bf16_o
-                        && pf_o_nv.is_some()
-                        && self.pf_scratch.as_ref().is_some_and(|pf_ref| {
-                            (self.kv_mode != 2 || nvfp4_ragged_use_tc)
-                                && b >= 32
-                                && b * 4096 * 2 <= pf_ref.x_bf16.byte_len
-                        });
-                    static QSA_FP4_TC_RAGGED_ENV: std::sync::OnceLock<bool> =
-                        std::sync::OnceLock::new();
-                    let use_fp4_tc = self.kv_mode == 2
-                        && self
-                            .ctx
-                            .compute_capability()
-                            .is_some_and(|(maj, _)| maj == 12)
-                        && *QSA_FP4_TC_RAGGED_ENV.get_or_init(|| {
-                            std::env::var("LEANSONIC_QSA_FP4_TC")
-                                .map(|v| v != "0")
-                                .unwrap_or(true)
-                        });
+                    let x_bf16_bytes = self
+                        .pf_scratch
+                        .as_ref()
+                        .map_or(0u64, |pf_ref| pf_ref.x_bf16.byte_len as u64);
+                    let use_o_nv = crate::generated_low_ir::q4_qsa_use_o_nv_1442_ir(
+                        is_bf16_o,
+                        pf_o_nv.is_some(),
+                        self.kv_mode as u64,
+                        nvfp4_ragged_use_tc,
+                        b as u64,
+                        x_bf16_bytes,
+                    );
+                    let sm_major = self
+                        .ctx
+                        .compute_capability()
+                        .map_or(0u64, |(maj, _)| maj as u64);
+                    let use_fp4_tc = crate::generated_low_ir::q4_qsa_fp4_tc_eligible_1442_ir(
+                        self.kv_mode as u64,
+                        sm_major,
+                        self.hot_env.qsa_fp4_tc,
+                    );
                     let mut qn = q_norm.ptr;
                     let mut kn = k_norm.ptr;
                     let mut ifr = self.inv_freq32.ptr;
@@ -2474,10 +2476,18 @@ impl Qwen4GpuEngine {
                         let pf_o_nv = self.pf_layer_nvfp4[l]
                             .as_ref()
                             .and_then(|nv| nv.attn_out.as_ref());
-                        let use_o_nv = pf_o_nv.is_some()
-                            && self.pf_scratch.as_ref().is_some_and(|pf_ref| {
-                                b >= 32 && b * 4096 * 2 <= pf_ref.x_bf16.byte_len
-                            });
+                        let x_bf16_bytes = self
+                            .pf_scratch
+                            .as_ref()
+                            .map_or(0u64, |pf_ref| pf_ref.x_bf16.byte_len as u64);
+                        let use_o_nv = crate::generated_low_ir::q4_qsa_use_o_nv_1442_ir(
+                            false,
+                            pf_o_nv.is_some(),
+                            self.kv_mode as u64,
+                            true,
+                            b as u64,
+                            x_bf16_bytes,
+                        );
                         if can_fuse_o_q || use_o_nv {
                             let mut ao_null: CUdeviceptr = 0;
                             let mut aob_null: CUdeviceptr = if use_o_nv {
@@ -2486,18 +2496,16 @@ impl Qwen4GpuEngine {
                                 0
                             };
                             let mut qf = if use_o_nv { -1 } else { o_qfmt };
-                            static QSA_FP4_TC_ENV: std::sync::OnceLock<bool> =
-                                std::sync::OnceLock::new();
-                            let use_fp4_tc = self.kv_mode == 2
-                                && self
-                                    .ctx
-                                    .compute_capability()
-                                    .is_some_and(|(maj, _)| maj == 12)
-                                && *QSA_FP4_TC_ENV.get_or_init(|| {
-                                    std::env::var("LEANSONIC_QSA_FP4_TC")
-                                        .map(|v| v != "0")
-                                        .unwrap_or(true)
-                                });
+                            let sm_major = self
+                                .ctx
+                                .compute_capability()
+                                .map_or(0u64, |(maj, _)| maj as u64);
+                            let use_fp4_tc =
+                                crate::generated_low_ir::q4_qsa_fp4_tc_eligible_1442_ir(
+                                    self.kv_mode as u64,
+                                    sm_major,
+                                    self.hot_env.qsa_fp4_tc,
+                                );
                             if sel_batch_ptr == 0 {
                                 let mut oq = if use_o_nv { 0 } else { oq_ptr };
                                 let mut osc = if use_o_nv { 0 } else { osc_ptr };

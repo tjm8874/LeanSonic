@@ -75,12 +75,14 @@ impl Qwen4GpuEngine {
             hc_bf16_env_allowed,
             self.loop_active(),
         );
-        let nvfp4_compact_16gb = !compact_16gb
-            && is_nvfp4_moe
-            && self.use_mxf4_moe_prefill
-            && self.all_hc_block_quant()
-            && hc_bf16_env_allowed
-            && !self.loop_active();
+        let nvfp4_compact_16gb = crate::generated_low_ir::q4_pf_nvfp4_compact_16gb_1442_ir(
+            compact_16gb,
+            is_nvfp4_moe,
+            self.use_mxf4_moe_prefill,
+            self.all_hc_block_quant(),
+            hc_bf16_env_allowed,
+            self.loop_active(),
+        );
         let spilled_nvfp4_layers: Vec<usize> = if self.spilled_layers > 0
             && self.use_mxf4_moe_prefill
             && !self.loop_active()
@@ -97,8 +99,11 @@ impl Qwen4GpuEngine {
         } else {
             Vec::new()
         };
-        let want_spilled_stage =
-            !spilled_nvfp4_layers.is_empty() && tokens.len() >= 128 && self.hot_env.pf_stage;
+        let want_spilled_stage = crate::generated_low_ir::q4_pf_spilled_stage_eligible_1442_ir(
+            spilled_nvfp4_layers.len() as u64,
+            tokens.len() as u64,
+            self.hot_env.pf_stage,
+        );
         let (raw_free_pf, raw_total_pf) = self.ctx.mem_info().unwrap_or((0, 0));
         let budget_pf = std::env::var("LEANSONIC_VRAM_BUDGET_MIB")
             .ok()
@@ -164,7 +169,11 @@ impl Qwen4GpuEngine {
         if self.pf_scratch.is_none() {
             // On spilled 16 GB GPUs with a large prefill (`>= 128` tok), temporarily release any
             // decode `BevyRunaheadCache` so `pf_scratch` + `Q4SpilledPrefillStager` get full VRAM.
-            if self.spilled_layers > 0 && tokens.len() >= 128 && ragged.is_none() {
+            if crate::generated_low_ir::q4_pf_release_bevy_cache_1442_ir(
+                self.spilled_layers as u64,
+                tokens.len() as u64,
+                ragged.is_some(),
+            ) {
                 self.ctx.sync_compute()?;
                 *self.bevy_cache.borrow_mut() = None;
             }
@@ -271,16 +280,12 @@ impl Qwen4GpuEngine {
             // chunks > 2048 can diverge from the 2048-split trajectory; fall back strictly to
             // `eff_cap = 2048` whenever `ragged.is_none()` and `(self.pos & 15) != 0` (when the
             // 32 GiB expansion toggle is active) so every path stays 100% 0-ULP identical.
-            let eff_max_b = if !is_16gb_tier
-                && max_b > 2048
-                && max_b <= 8192
-                && (self.pos & 15) != 0
-                && self.hot_env.pf_chunk_32g
-            {
-                2048
-            } else {
-                max_b
-            };
+            let eff_max_b = crate::generated_low_ir::q4_pf_cap_eff_max_b_unaligned_1442_ir(
+                is_16gb_tier,
+                max_b as u64,
+                self.pos as u64,
+                self.hot_env.pf_chunk_32g,
+            ) as usize;
             let mut out = Vec::new();
             let mut rem = tokens;
             while !rem.is_empty() {
@@ -1693,7 +1698,10 @@ impl Qwen4GpuEngine {
                         }
                     };
                     let df2_taps_mlp = p == 0 && self.dflash2.is_some() && df2_tail.is_some();
-                    let mlp_up_1t = self.use_w4a4_1term_prefill || self.hot_env.pf_w4a4_up_1term;
+                    let mlp_up_1t = crate::generated_low_ir::q4_pf_moe_up_1term_1442_ir(
+                        self.use_w4a4_1term_prefill,
+                        self.hot_env.pf_w4a4_up_1term,
+                    );
                     let mlp_can_bf16_x = b >= 32
                         && self.use_mxf4_moe_prefill
                         && mlp_up_1t
@@ -2278,8 +2286,10 @@ impl Qwen4GpuEngine {
                         )?;
                         if self.use_mxf4_moe_prefill {
                             // Persistent Expert-Major `BM_tok = 64` `cp.async.cg` Grouped MoE (`#530` Pillar 2):
-                            let up_1t =
-                                self.use_w4a4_1term_prefill || self.hot_env.pf_w4a4_up_1term;
+                            let up_1t = crate::generated_low_ir::q4_pf_moe_up_1term_1442_ir(
+                                self.use_w4a4_1term_prefill,
+                                self.hot_env.pf_w4a4_up_1term,
+                            );
                             let is_2t_up = !up_1t;
                             let is_2t_dn = !self.use_w4a4_1term_prefill;
                             let mut is_2t_up_i32 = if is_2t_up { 1i32 } else { 0i32 };
