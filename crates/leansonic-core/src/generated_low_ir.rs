@@ -3129,6 +3129,30 @@ pub const fn dory2_gqa3_splits_for_tier_1452_ir(tier: u64) -> u64 {
     (if ((tier) == (0u64)) { 1u64 } else { (if ((tier) == (1u64)) { 8u64 } else { (if ((tier) == (2u64)) { 16u64 } else { 32u64 }) }) })
 }
 
+/// SSOT #1453: allow skipping 38 BF16 KV H2D copies on FullState restore iff live GPU KV provenance & slot mask strictly cover [0, snap_len).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_live_kv_reuse_eligible_1453_ir(same_engine: bool, same_gen: bool, same_loops: bool, same_kv_mode: bool, same_draft_loops: bool, slots_covered: bool, valid_kv_len: u64, snap_len: u64) -> bool {
+    (same_engine && (same_gen && (same_loops && (same_kv_mode && (same_draft_loops && (slots_covered && (((0u64) < (snap_len)) && ((snap_len) <= (valid_kv_len)))))))))
+}
+
+/// SSOT #1453: shrink valid_kv_len to min(valid_kv_len, write_start) before any KV cache write.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_live_kv_shrink_len_1453_ir(valid_kv_len: u64, write_start: u64) -> u64 {
+    ({ let _a = valid_kv_len; let _b = write_start; if _a <= _b { _a } else { _b } })
+}
+
+/// SSOT #1454: permit exact FullState cache hit only when caller does not need first-token logits or snapshot carries exact first_logits.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_grammar_exact_hit_has_logits_1454_ir(need_first_logits: bool, has_first_logits: bool) -> bool {
+    ((!(need_first_logits)) || has_first_logits)
+}
+
 /// Lean #1425 LowRustIR: select closed chunk mode (0=CONST, 1=HUFF iff huff<raw, 2=RAW).
 #[inline]
 #[rustfmt::skip]

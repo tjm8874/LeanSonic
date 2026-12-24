@@ -63,6 +63,7 @@ import LeanSonic.Proofs.Dory2LoopSpec1423
 import LeanSonic.Proofs.Dory2SolOpt1447
 import LeanSonic.Proofs.Dory2RecurrentOpt1447V2
 import LeanSonic.Proofs.Dory2PrefillSplitKv1452
+import LeanSonic.Proofs.Dory2LiveKvAndGrammar1453_1454
 import LeanSonic.Proofs.ExpPackKv1425
 import LeanSonic.Proofs.ServingBpeBoundedKvSsot1424
 import LeanSonic.Proofs.HardeningAudit1443_1444
@@ -994,6 +995,13 @@ def emitRustSpec : String :=
     , "pub const DORY2_CUDA_R_8F_E4M3_1452_SSOT: i32 = " ++ toString LeanSonic.Proofs.Dory2PrefillSplitKv1452.dory2CudaR8fE4m31452 ++ ";"
     , "pub const DORY2_CUBLASLT_DESC_FAST_ACCUM_1452_SSOT: i32 = " ++ toString LeanSonic.Proofs.Dory2PrefillSplitKv1452.dory2CublasLtDescFastAccum1452 ++ ";"
     , "pub const DORY2_FP8_MIN_DIM_1452_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2PrefillSplitKv1452.dory2Fp8MinDim1452 ++ ";"
+    , ""
+    , "/// SSOT #1453/#1454: Dory2 Live GPU KV Reuse & Exact Masked Grammar Argmax constants."
+    , "pub const DORY2_FIRST_LOGITS_BYTES_1454_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2LiveKvAndGrammar1453_1454.dory2FirstLogitsBytes1454 ++ ";"
+    , "pub const DORY2_ALLOW_MASK_WORDS_1454_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2LiveKvAndGrammar1453_1454.dory2AllowMaskWords1454 ++ ";"
+    , "pub const DORY2_ALLOW_MASK_BYTES_1454_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2LiveKvAndGrammar1453_1454.dory2AllowMaskBytes1454 ++ ";"
+    , "pub const DORY2_MASK_ROW1_BYTE_OFFSET_1454_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2LiveKvAndGrammar1453_1454.dory2MaskRow1ByteOffset1454 ++ ";"
+    , "pub const DORY2_ARGMAX_STAGE1_BLOCKS_1454_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2LiveKvAndGrammar1453_1454.dory2ArgmaxStage1Blocks1454 ++ ";"
     , ""
     , "/// SSOT #1425: ExpPack 0-ULP BF16 KV lossless compression & multi-session PromptParkPool constants."
     , "pub const EXPPACK_MAGIC_1425_SSOT: usize = " ++ toString LeanSonic.Proofs.ExpPackKv1425.exppackMagic1425 ++ ";"
@@ -2541,6 +2549,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.Dory2SolOpt1447.dory2SolOpt1447Fns ++
         LeanSonic.Proofs.Dory2RecurrentOpt1447V2.dory2RecurrentOpt1447V2Fns ++
         LeanSonic.Proofs.Dory2PrefillSplitKv1452.dory2PrefillSplitKv1452Fns ++
+        LeanSonic.Proofs.Dory2LiveKvAndGrammar1453_1454.dory2LiveKvAndGrammar1453_1454Fns ++
         LeanSonic.Proofs.ExpPackKv1425.exppackKv1425Fns ++
         LeanSonic.Proofs.ServingBpeBoundedKvSsot1424.servingBpeBoundedKvSsot1424Fns ++
         LeanSonic.Proofs.HardeningAudit1443_1444.hardeningAudit1443_1444Fns ++

@@ -57,7 +57,10 @@ use gguf::{
     dequant_tensor_to_f32, read_dory2_gguf_header, read_tensor_bytes, repack_q8_0_to_soa,
     Dory2GgufHeader, GGML_TYPE_BF16, GGML_TYPE_Q8_0,
 };
-pub use prefix_cache::{Dory2Input14Checkpoint, Dory2PrefixCache, Dory2PrefixSnapshot};
+pub use prefix_cache::{
+    masked_argmax_dory2_cpu_1454, Dory2Input14Checkpoint, Dory2LiveKvStats, Dory2PrefixCache,
+    Dory2PrefixSnapshot,
+};
 use suffix_spec::{Dory2DynamicGamma, Dory2SuffixDrafter};
 pub use tokenizer::{
     parse_dory2_xml_tool_calls, Dory2Tokenizer, DORY2_STOP_TOKENS, DORY2_TOK_BOS, DORY2_TOK_IM_END,
@@ -257,7 +260,11 @@ pub struct Dory2GpuEngine {
     hybrid_suffix_spec: bool,
     dynamic_gamma: bool,
     last_prompt_tokens: Vec<u32>,
+    live_kv: prefix_cache::Dory2LiveKvTracker,
+    logits_valid: bool,
+    use_gpu_masked_argmax: bool,
     solo_graphs: HashMap<(usize, Dory2KvMode, u8), CapturedGraphExec>,
+    masked_solo_graphs: HashMap<(usize, Dory2KvMode, u8), CapturedGraphExec>,
     spec_round_graphs: HashMap<(usize, usize, Dory2KvMode, usize, u8), CapturedGraphExec>,
     suffix_verify_graphs: HashMap<(usize, usize, Dory2KvMode, usize, u8), CapturedGraphExec>,
     catchup_graphs: HashMap<(usize, Dory2KvMode, usize, u8), CapturedGraphExec>,
@@ -998,7 +1005,11 @@ impl Dory2GpuEngine {
             hybrid_suffix_spec: true,
             dynamic_gamma: false,
             last_prompt_tokens: Vec::new(),
+            live_kv: prefix_cache::Dory2LiveKvTracker::new(),
+            logits_valid: false,
+            use_gpu_masked_argmax: true,
             solo_graphs: HashMap::new(),
+            masked_solo_graphs: HashMap::new(),
             spec_round_graphs: HashMap::new(),
             suffix_verify_graphs: HashMap::new(),
             catchup_graphs: HashMap::new(),
@@ -1093,17 +1104,29 @@ impl Dory2GpuEngine {
         if !dory2_valid_num_loops_1423_ir(k as u64) {
             return Err(format!("invalid Dory2 num_loops={k} (must be 1..=4)"));
         }
+        if self.num_loops != k {
+            self.live_kv.invalidate();
+            self.logits_valid = false;
+        }
         self.num_loops = k;
         Ok(())
     }
 
     pub fn set_kv_mode(&mut self, mode: Dory2KvMode) {
+        if self.kv_mode != mode {
+            self.live_kv.invalidate();
+            self.logits_valid = false;
+        }
         self.kv_mode = mode;
     }
 
     pub fn set_draft_loops(&mut self, d: usize) -> Result<(), String> {
         if d == 0 || d > DORY2_MAX_LOOPS_1423_SSOT {
             return Err(format!("invalid Dory2 draft_loops={d}"));
+        }
+        if self.draft_loops != d {
+            self.live_kv.invalidate();
+            self.logits_valid = false;
         }
         self.draft_loops = d;
         Ok(())
@@ -1118,6 +1141,7 @@ impl Dory2GpuEngine {
             self.evict_first_1pass = one_pass_weights;
             self.evict_first_kv = streaming_kv;
             self.solo_graphs.clear();
+            self.masked_solo_graphs.clear();
             self.spec_round_graphs.clear();
             self.suffix_verify_graphs.clear();
             self.catchup_graphs.clear();
@@ -1152,6 +1176,7 @@ impl Dory2GpuEngine {
             self.use_gqa3_splitkv = use_gqa3_splitkv;
             self.use_gdp_192cta = use_gdp_192cta;
             self.solo_graphs.clear();
+            self.masked_solo_graphs.clear();
             self.spec_round_graphs.clear();
             self.suffix_verify_graphs.clear();
             self.catchup_graphs.clear();
@@ -1175,11 +1200,13 @@ impl Dory2GpuEngine {
         }
         self.ctx.sync_compute()?;
         self.pos = 0;
+        self.live_kv.invalidate();
+        self.logits_valid = false;
         Ok(())
     }
 
     #[inline]
-    unsafe fn launch(
+    pub(super) unsafe fn launch(
         &self,
         f: CUfunction,
         grid: (u32, u32, u32),
@@ -2931,7 +2958,7 @@ impl Dory2GpuEngine {
     }
 
     #[inline]
-    fn h2d_i32_async(&self, dst: CUdeviceptr, val: i32) -> Result<(), String> {
+    pub(super) fn h2d_i32_async(&self, dst: CUdeviceptr, val: i32) -> Result<(), String> {
         unsafe {
             check_cu(
                 (self.ctx.api.cuMemcpyHtoDAsync_v2)(
@@ -2951,6 +2978,7 @@ impl Dory2GpuEngine {
             return Err("Dory2 context limit reached".into());
         }
         let p = self.pos;
+        self.live_kv.on_kv_write_at(p);
         let tier = Self::gqa_tier_for_pos(p);
         if self.use_cuda_graphs {
             let key = (self.num_loops, self.kv_mode, tier);
@@ -2992,6 +3020,7 @@ impl Dory2GpuEngine {
                 unsafe { core::slice::from_raw_parts_mut(out_id.as_mut_ptr().cast::<u8>(), 4) };
             self.target_toks_dev.copy_to_host_bytes(bytes)?;
             self.pos = p + 1;
+            self.logits_valid = true;
             return Ok(out_id[0] as u32);
         }
 
@@ -3009,6 +3038,7 @@ impl Dory2GpuEngine {
             true,
         )?;
         self.pos = p + 1;
+        self.logits_valid = true;
         Ok(self.argmax_logits_rows(1)?[0])
     }
 
@@ -3158,6 +3188,8 @@ impl Dory2GpuEngine {
                 dyn_gamma.current().min(max_g_avail)
             };
             let pos0 = self.pos;
+            self.live_kv.on_kv_write_at(pos0);
+            self.logits_valid = false;
             let b_ver = g_this + 1;
             let tier0 = Self::gqa_tier_for_pos(pos0);
             let tier_end = Self::gqa_tier_for_pos(pos0 + g_this);

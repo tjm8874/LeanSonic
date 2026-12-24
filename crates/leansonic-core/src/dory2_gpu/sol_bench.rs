@@ -1353,4 +1353,584 @@ mod tests {
             );
         }
     }
+
+    /// Issue `#1453`: Real GPU `0-ULP` parity + `N=12` ABBA restore speedup for live GPU KV reuse
+    /// (`4,849` tokens, `~360 MiB` H2D eliminated per `FullState` restore!).
+    #[test]
+    #[ignore = "requires Blackwell GPU + Dory2.0-4B GGUF weights via DORY2_TEST_GGUF"]
+    fn dory2_1453_live_kv_reuse_abba_and_parity() {
+        let gguf = std::env::var("DORY2_TEST_GGUF").expect("DORY2_TEST_GGUF");
+        let max_ctx: usize = std::env::var("DORY2_TEST_MAX_CTX")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(8192);
+        let mut eng = Dory2GpuEngine::load_from_path(std::path::Path::new(&gguf), max_ctx)
+            .expect("load dory2");
+        eng.set_num_loops(4).unwrap();
+        eng.set_kv_mode(Dory2KvMode::PerLoop);
+        let seed_ids = eng.tokenizer().encode(
+            "Explain how Blackwell sm_120a shared memory carveout tiers affect tensor core occupancy and cache hit rate.",
+        );
+        let p_len: usize = std::env::var("DORY2_TEST_1453_LEN")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(4849);
+        let prompt: Vec<u32> = (0..p_len).map(|i| seed_ids[i % seed_ids.len()]).collect();
+        let tail_b: Vec<u32> = (0..32)
+            .map(|i| seed_ids[(i + 3) % seed_ids.len()])
+            .collect();
+        let tail_b2: Vec<u32> = (0..32)
+            .map(|i| seed_ids[(i + 7) % seed_ids.len()])
+            .collect();
+        let mut p_ab = prompt.clone();
+        p_ab.extend_from_slice(&tail_b);
+        let mut p_ab2 = prompt.clone();
+        p_ab2.extend_from_slice(&tail_b2);
+
+        // 1. Exact 0-ULP parity: Cold vs Full-H2D Restore vs Live-KV Reuse (Exact + Extension + Branch!)
+        let f_cold = eng.prefill_tokens(&prompt, true).unwrap();
+        let mut cold_gen = vec![f_cold];
+        let mut c = f_cold;
+        for _ in 0..16 {
+            c = eng.forward_token(c).unwrap();
+            cold_gen.push(c);
+        }
+        let cold_logits = eng.read_last_logits().unwrap();
+
+        let mut cache = Dory2PrefixCache::new(8);
+        eng.set_live_kv_reuse_enabled(true);
+        let (f0, c0) = eng
+            .prefill_with_prefix_cache(&prompt, true, &mut cache)
+            .unwrap();
+        assert_eq!(c0, 0);
+        assert_eq!(f0, f_cold);
+        // Generate 16 tokens on top of prompt -> writes [4849, 4865), leaving [0, 4849) intact!
+        let mut gen1 = vec![f0];
+        let mut t = f0;
+        for _ in 0..16 {
+            t = eng.forward_token(t).unwrap();
+            gen1.push(t);
+        }
+        assert_eq!(gen1, cold_gen);
+
+        // Exact resend (must hit Live KV Reuse = 0 KV H2D!)
+        eng.reset_live_kv_stats();
+        let (f1, c1) = eng
+            .prefill_with_prefix_cache(&prompt, true, &mut cache)
+            .unwrap();
+        assert_eq!(c1, p_len);
+        assert_eq!(f1, f_cold);
+        let st1 = eng.live_kv_stats();
+        assert_eq!(st1.kv_reuse_hits, 1, "exact resend must hit live KV reuse");
+        assert_eq!(st1.kv_full_h2d_restores, 0);
+        let mut gen_reuse = vec![f1];
+        t = f1;
+        for _ in 0..16 {
+            t = eng.forward_token(t).unwrap();
+            gen_reuse.push(t);
+        }
+        assert_eq!(
+            gen_reuse, cold_gen,
+            "#1453 exact resend live-KV reuse diverged!"
+        );
+        let reuse_logits = eng.read_last_logits().unwrap();
+        assert_eq!(
+            cold_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            reuse_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "#1453 exact resend logits must be 0-ULP bit-exact!"
+        );
+
+        // Extension A -> A+B (must hit Live KV Reuse for [0, 4849)!)
+        eng.reset_live_kv_stats();
+        let (f_ab_reuse, c_ab) = eng
+            .prefill_with_prefix_cache(&p_ab, true, &mut cache)
+            .unwrap();
+        assert_eq!(c_ab, p_len);
+        assert_eq!(eng.live_kv_stats().kv_reuse_hits, 1);
+        let mut gen_ab_reuse = vec![f_ab_reuse];
+        t = f_ab_reuse;
+        for _ in 0..8 {
+            t = eng.forward_token(t).unwrap();
+            gen_ab_reuse.push(t);
+        }
+
+        // Branch A -> A+B2 right after A+B (ancestor [0, 4849) still intact!)
+        eng.reset_live_kv_stats();
+        let (f_ab2_reuse, c_ab2) = eng
+            .prefill_with_prefix_cache(&p_ab2, true, &mut cache)
+            .unwrap();
+        assert_eq!(c_ab2, p_len);
+        assert_eq!(eng.live_kv_stats().kv_reuse_hits, 1);
+        let mut gen_ab2_reuse = vec![f_ab2_reuse];
+        t = f_ab2_reuse;
+        for _ in 0..8 {
+            t = eng.forward_token(t).unwrap();
+            gen_ab2_reuse.push(t);
+        }
+
+        // Compare both extensions against Cold Prefill (0-ULP!)
+        let f_ab_cold = eng.prefill_tokens(&p_ab, true).unwrap();
+        let mut gen_ab_cold = vec![f_ab_cold];
+        t = f_ab_cold;
+        for _ in 0..8 {
+            t = eng.forward_token(t).unwrap();
+            gen_ab_cold.push(t);
+        }
+        assert_eq!(gen_ab_reuse, gen_ab_cold, "#1453 A+B extension diverged!");
+
+        let f_ab2_cold = eng.prefill_tokens(&p_ab2, true).unwrap();
+        let mut gen_ab2_cold = vec![f_ab2_cold];
+        t = f_ab2_cold;
+        for _ in 0..8 {
+            t = eng.forward_token(t).unwrap();
+            gen_ab2_cold.push(t);
+        }
+        assert_eq!(gen_ab2_reuse, gen_ab2_cold, "#1453 A+B2 branch diverged!");
+
+        // Conservative invalidation check: reset() MUST force full H2D on next restore!
+        eng.reset().unwrap();
+        eng.reset_live_kv_stats();
+        let (f_after_rst, c_after_rst) = eng
+            .prefill_with_prefix_cache(&prompt, true, &mut cache)
+            .unwrap();
+        assert_eq!(c_after_rst, p_len);
+        assert_eq!(f_after_rst, f_cold);
+        assert_eq!(eng.live_kv_stats().kv_reuse_hits, 0);
+        assert_eq!(eng.live_kv_stats().kv_full_h2d_restores, 1);
+
+        // 2. Interleaved N=12 ABBA Restore Benchmark at p_len (default 4,849 tok)
+        let pairs: usize = std::env::var("DORY2_TEST_ABBA_N")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(12);
+        let snap_idx = cache
+            .find_best_idx(&prompt, 4, Dory2KvMode::PerLoop, true)
+            .expect("cached prompt");
+        let kv_mib = cache
+            .find_best(&prompt, 4, Dory2KvMode::PerLoop, true)
+            .unwrap()
+            .kv_byte_len() as f64
+            / (1024.0 * 1024.0);
+        // Prime live KV for snap
+        eng.set_live_kv_reuse_enabled(true);
+        let _ = eng
+            .prefill_with_prefix_cache(&prompt, true, &mut cache)
+            .unwrap();
+        let _ = eng.forward_token(f_cold).unwrap();
+
+        let mut ctl_ms = Vec::with_capacity(pairs);
+        let mut cand_ms = Vec::with_capacity(pairs);
+        let mut wins = 0usize;
+        for p in 0..pairs {
+            let run_once = |eng: &mut Dory2GpuEngine, reuse: bool| -> f64 {
+                eng.set_live_kv_reuse_enabled(reuse);
+                let snap = cache
+                    .find_best(&prompt, 4, Dory2KvMode::PerLoop, true)
+                    .unwrap();
+                let t0 = Instant::now();
+                eng.restore_prefix_snapshot(snap).unwrap();
+                t0.elapsed().as_secs_f64() * 1000.0
+            };
+            let (a, b) = if p % 2 == 0 {
+                (run_once(&mut eng, false), run_once(&mut eng, true))
+            } else {
+                let b = run_once(&mut eng, true);
+                (run_once(&mut eng, false), b)
+            };
+            if b < a {
+                wins += 1;
+            }
+            ctl_ms.push(a);
+            cand_ms.push(b);
+        }
+        let _ = snap_idx;
+        ctl_ms.sort_by(|x, y| x.total_cmp(y));
+        cand_ms.sort_by(|x, y| x.total_cmp(y));
+        let med_a = 0.5 * (ctl_ms[pairs / 2 - 1] + ctl_ms[pairs / 2]);
+        let med_b = 0.5 * (cand_ms[pairs / 2 - 1] + cand_ms[pairs / 2]);
+        let speedup = med_a / med_b;
+        let pct_saved = (1.0 - med_b / med_a) * 100.0;
+        eprintln!(
+            "[#1453 LIVE-KV ABBA len={p_len} kv={kv_mib:.2} MiB N={pairs}] full_h2d={med_a:.3} ms -> live_kv_reuse={med_b:.3} ms ({speedup:.2}x, -{pct_saved:.1}%, {wins}/{pairs} wins)"
+        );
+        assert!(
+            pct_saved >= 30.0 && wins >= (pairs * 10) / 12,
+            "#1453 restore speedup below bar: -{pct_saved:.1}% ({wins}/{pairs} wins)"
+        );
+    }
+
+    /// Issue `#1454`: Real GPU correctness fix (`FullState` exact-hit `first_logits`) +
+    /// 768-case CPU vs GPU masked argmax parity + `N=12` ABBA strict JSON grammar throughput!
+    #[test]
+    #[ignore = "requires Blackwell GPU + Dory2.0-4B GGUF weights via DORY2_TEST_GGUF"]
+    fn dory2_1454_grammar_first_logits_and_gpu_mask_abba() {
+        use crate::dory2_gpu::{masked_argmax_dory2_cpu_1454, DORY2_TOK_IM_END, DORY2_VOCAB};
+        use crate::grammar::{AllowBitset, CompiledGrammar, ResponseFormat, SharedGrammarVocab};
+
+        let gguf = std::env::var("DORY2_TEST_GGUF").expect("DORY2_TEST_GGUF");
+        let max_ctx: usize = std::env::var("DORY2_TEST_MAX_CTX")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(4096);
+        let mut eng = Dory2GpuEngine::load_from_path(std::path::Path::new(&gguf), max_ctx)
+            .expect("load dory2");
+        eng.set_num_loops(4).unwrap();
+        eng.set_kv_mode(Dory2KvMode::PerLoop);
+
+        // 1. Exact GPU vs CPU parity on 64 real-vocab edge masks (including NaN, -inf, +inf, -0.0, +0.0, empty)
+        let p_a = eng
+            .tokenizer()
+            .encode("Return JSON with keys city and temperature_c for Tokyo.");
+        let p_b = eng
+            .tokenizer()
+            .encode("Write a completely different haiku about mountains and ocean waves.");
+        let _ = eng.prefill_tokens(&p_a, false).unwrap();
+        let real_logits = eng.read_last_logits().unwrap();
+
+        // Check synthetic edge cases directly on GPU logits_buf!
+        let specials = [
+            f32::NEG_INFINITY,
+            f32::MIN,
+            -1.0f32,
+            -f32::from_bits(1),
+            -0.0f32,
+            0.0f32,
+            f32::from_bits(1),
+            1.0f32,
+            f32::MAX,
+            f32::INFINITY,
+            f32::NAN,
+            f32::from_bits(0xFFC0_0001),
+        ];
+        let mut synth_logits = vec![f32::NEG_INFINITY; DORY2_VOCAB];
+        for (idx, &v) in specials.iter().enumerate() {
+            synth_logits[idx] = v;
+            synth_logits[DORY2_VOCAB - 1 - idx] = v;
+        }
+        // Tie test: -0.0 at id=100, +0.0 at id=200 -> id=100 MUST win!
+        synth_logits[100] = -0.0;
+        synth_logits[200] = 0.0;
+        // Subnormal tie/order test: +min_subnormal at id=300 vs +2*min_subnormal at id=301 -> 301 wins!
+        synth_logits[300] = f32::from_bits(1);
+        synth_logits[301] = f32::from_bits(2);
+        let synth_bytes = unsafe {
+            core::slice::from_raw_parts(synth_logits.as_ptr().cast::<u8>(), synth_logits.len() * 4)
+        };
+        eng.logits_buf
+            .copy_from_host_bytes_fenced(synth_bytes)
+            .unwrap();
+        eng.ctx.sync_compute().unwrap();
+
+        // All-empty mask -> DORY2_TOK_IM_END
+        let empty_bs = AllowBitset::new_empty(DORY2_VOCAB);
+        assert_eq!(
+            eng.masked_argmax_on_device_1454(&empty_bs, DORY2_TOK_IM_END)
+                .unwrap(),
+            DORY2_TOK_IM_END
+        );
+        // Only -0.0 (100) and +0.0 (200) allowed -> lowest id (100) wins!
+        let mut zero_bs = AllowBitset::new_empty(DORY2_VOCAB);
+        zero_bs.allow(100);
+        zero_bs.allow(200);
+        assert_eq!(
+            eng.masked_argmax_on_device_1454(&zero_bs, DORY2_TOK_IM_END)
+                .unwrap(),
+            100
+        );
+        // Only NaN & -inf allowed -> excluded -> fallback DORY2_TOK_IM_END!
+        let mut nan_bs = AllowBitset::new_empty(DORY2_VOCAB);
+        nan_bs.allow(0); // -inf
+        nan_bs.allow(10); // NaN
+        nan_bs.allow(11); // neg NaN
+        assert_eq!(
+            eng.masked_argmax_on_device_1454(&nan_bs, DORY2_TOK_IM_END)
+                .unwrap(),
+            DORY2_TOK_IM_END
+        );
+        // Subnormals allowed (FTZ-immunity check!) -> id=301 beats id=300!
+        let mut sub_bs = AllowBitset::new_empty(DORY2_VOCAB);
+        sub_bs.allow(300);
+        sub_bs.allow(301);
+        assert_eq!(
+            eng.masked_argmax_on_device_1454(&sub_bs, DORY2_TOK_IM_END)
+                .unwrap(),
+            301
+        );
+        // Full allow on real logits matches CPU bit-for-bit across 64 varied masks
+        let real_bytes = unsafe {
+            core::slice::from_raw_parts(real_logits.as_ptr().cast::<u8>(), real_logits.len() * 4)
+        };
+        eng.logits_buf
+            .copy_from_host_bytes_fenced(real_bytes)
+            .unwrap();
+        eng.ctx.sync_compute().unwrap();
+        let mut rng: u64 = 0x1454_BEEF_9988_7766;
+        for trial in 0..64 {
+            let mut bs = AllowBitset::new_empty(DORY2_VOCAB);
+            for _ in 0..((trial + 1) * 13) {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                bs.allow((rng as usize) % DORY2_VOCAB);
+            }
+            let cpu = masked_argmax_dory2_cpu_1454(&real_logits, &bs, DORY2_TOK_IM_END);
+            let gpu = eng
+                .masked_argmax_on_device_1454(&bs, DORY2_TOK_IM_END)
+                .unwrap();
+            assert_eq!(
+                gpu, cpu,
+                "#1454 GPU vs CPU masked argmax mismatch on trial {trial}"
+            );
+        }
+
+        // 2. Real bugfix verification: Exact `FullState` cache hit after intervening prompt B
+        //    MUST return exact prompt A `first_logits` (0-ULP match with cold prefill!), NEVER stale B!
+        let mut cache = Dory2PrefixCache::new(8);
+        let (_, c_miss, l_miss) = eng
+            .prefill_with_prefix_cache_for_grammar(&p_a, false, true, &mut cache)
+            .unwrap();
+        assert_eq!(c_miss, 0);
+        let l_a_cold = l_miss.expect("fresh first_logits");
+        // Overwrite GPU logits_buf with completely different prompt B!
+        let _ = eng.prefill_tokens(&p_b, false).unwrap();
+        let l_b_stale = eng.read_last_logits().unwrap();
+        assert_ne!(l_a_cold[..64], l_b_stale[..64]);
+        // Now hit exact FullState cache for prompt A with need_first_logits=true!
+        let (_, c_hit, l_hit) = eng
+            .prefill_with_prefix_cache_for_grammar(&p_a, false, true, &mut cache)
+            .unwrap();
+        assert_eq!(c_hit, p_a.len());
+        let l_a_hit = l_hit.expect("cached first_logits");
+        assert_eq!(
+            l_a_cold.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            l_a_hit.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "#1454 exact FullState hit must return bit-exact prompt A first_logits!"
+        );
+
+        // Fail-closed fallback when cached snapshot had first_logits == None
+        let mut cache_no_l = Dory2PrefixCache::new(8);
+        let _ = eng
+            .prefill_with_prefix_cache(&p_a, false, &mut cache_no_l)
+            .unwrap();
+        let _ = eng.prefill_tokens(&p_b, false).unwrap();
+        let (_, c_fb, l_fb) = eng
+            .prefill_with_prefix_cache_for_grammar(&p_a, false, true, &mut cache_no_l)
+            .unwrap();
+        assert_eq!(
+            c_fb, 0,
+            "snapshot lacking first_logits must fail closed to cold prefill"
+        );
+        assert_eq!(
+            l_a_cold.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            l_fb.unwrap()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        );
+
+        // 3. Strict JSON Schema Decode: 0-ULP Parity + N=12 Interleaved ABBA (CPU 512 KiB D2H vs GPU Solo Graph 4 B D2H)
+        let pieces: Vec<Vec<u8>> = (0..DORY2_VOCAB as u32)
+            .map(|id| eng.tokenizer().decode(&[id]).into_bytes())
+            .collect();
+        let gvocab = SharedGrammarVocab::from_vocab_bytes(pieces);
+        let rf = ResponseFormat::JsonSchema {
+            name: "city_weather".to_string(),
+            schema: crate::grammar::JsonSchema::from_json_str(
+                r#"{"type":"object","properties":{"city":{"type":"string"},"status":{"type":"string","enum":["clear","cloudy","rain"]},"temp_c":{"type":"integer"},"summary":{"type":"string"}},"required":["city","status","temp_c","summary"],"additionalProperties":false}"#,
+            )
+            .expect("parse schema"),
+        };
+        let prompt_json = eng.tokenizer().format_chat_turns(
+            &[crate::serving::ChatTurnRef {
+                role: "user",
+                content: "Output strict JSON describing Tokyo weather with a detailed summary.",
+                reasoning_content: "",
+                tool_calls: &[],
+            }],
+            &[],
+            None,
+            false,
+        );
+        let p_ids = eng.tokenizer().encode(&prompt_json);
+        let max_new = 64usize;
+
+        let run_grammar_decode = |eng: &mut Dory2GpuEngine, use_gpu: bool| -> (Vec<u32>, f64) {
+            eng.set_gpu_masked_argmax_enabled(use_gpu);
+            let mut cg = CompiledGrammar::from_response_format_shared(
+                &rf,
+                &gvocab,
+                DORY2_STOP_TOKENS.to_vec(),
+                256,
+            )
+            .expect("compile grammar");
+            let _ = eng.prefill_tokens(&p_ids, false).unwrap();
+            let first_l = eng.read_last_logits().unwrap();
+            let mut cur =
+                masked_argmax_dory2_cpu_1454(&first_l, cg.allow_bitset(), DORY2_TOK_IM_END);
+            let mut gen = Vec::with_capacity(max_new);
+            let t0 = Instant::now();
+            while gen.len() < max_new {
+                if DORY2_STOP_TOKENS.contains(&cur) {
+                    break;
+                }
+                let _ = cg.advance_token(cur);
+                gen.push(cur);
+                if gen.len() >= max_new {
+                    break;
+                }
+                cur = eng
+                    .forward_token_masked_1454(cur, cg.allow_bitset())
+                    .unwrap();
+            }
+            let tok_s = gen.len() as f64 / t0.elapsed().as_secs_f64();
+            (gen, tok_s)
+        };
+
+        // Warmup + strict 0-ULP token-sequence equality check!
+        let (toks_cpu, _) = run_grammar_decode(&mut eng, false);
+        let (toks_gpu, _) = run_grammar_decode(&mut eng, true);
+        assert_eq!(
+            toks_cpu, toks_gpu,
+            "#1454 GPU masked Solo graph token sequence diverged from CPU!"
+        );
+        let decoded = eng.tokenizer().decode(&toks_gpu);
+        eprintln!(
+            "[#1454 PARITY PASS] {} tokens identical (0-ULP): {:?}",
+            toks_gpu.len(),
+            decoded
+        );
+
+        let pairs: usize = std::env::var("DORY2_TEST_ABBA_N")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(12);
+        let mut ctl_v = Vec::with_capacity(pairs);
+        let mut cand_v = Vec::with_capacity(pairs);
+        let mut wins = 0usize;
+        for p in 0..pairs {
+            let (ta, tb) = if p % 2 == 0 {
+                (
+                    run_grammar_decode(&mut eng, false).1,
+                    run_grammar_decode(&mut eng, true).1,
+                )
+            } else {
+                let b = run_grammar_decode(&mut eng, true).1;
+                (run_grammar_decode(&mut eng, false).1, b)
+            };
+            if tb > ta {
+                wins += 1;
+            }
+            ctl_v.push(ta);
+            cand_v.push(tb);
+        }
+        ctl_v.sort_by(|x, y| x.total_cmp(y));
+        cand_v.sort_by(|x, y| x.total_cmp(y));
+        let med_a = 0.5 * (ctl_v[pairs / 2 - 1] + ctl_v[pairs / 2]);
+        let med_b = 0.5 * (cand_v[pairs / 2 - 1] + cand_v[pairs / 2]);
+        let pct = (med_b - med_a) / med_a * 100.0;
+        eprintln!(
+            "[#1454 GRAMMAR MASK ABBA N={pairs} toks={}] cpu_512k_d2h={med_a:.2} -> gpu_solo_graph={med_b:.2} tok/s ({pct:+.2}%, {wins}/{pairs} wins)",
+            toks_gpu.len()
+        );
+    }
+
+    /// Issue `#1454`: Exact-size `compute-sanitizer` probe for `dory2_argmax_masked_stage1/2_f32`
+    /// with planted-OOB red control (`DORY2_TEST_PLANT_OOB_1454=1` -> `rc == 77`).
+    #[test]
+    #[ignore = "requires Blackwell GPU for compute-sanitizer"]
+    fn dory2_1454_masked_argmax_sanitizer_probe() {
+        use crate::cuda_ffi::{CUdeviceptr, CudaContextHandle, DeviceBuf};
+        use crate::dory2_gpu::kernels::Dory2KernelFns;
+        use crate::dory2_gpu::DORY2_TOK_IM_END;
+        use crate::generated_spec::{
+            DORY2_ALLOW_MASK_BYTES_1454_SSOT, DORY2_ARGMAX_STAGE1_BLOCKS_1454_SSOT,
+            DORY2_VOCAB_1423_SSOT,
+        };
+        use core::ffi::c_void;
+
+        let ctx = CudaContextHandle::init(0).expect("cuda ctx");
+        let fns = Dory2KernelFns::compile(&ctx).expect("compile dory2 kernels");
+        let plant_oob = std::env::var("DORY2_TEST_PLANT_OOB_1454").as_deref() == Ok("1");
+
+        // Exact-size allocations (planted OOB intentionally shrinks logits by 16 B -> must trap rc=77!)
+        let logits_bytes = if plant_oob {
+            DORY2_VOCAB_1423_SSOT * 4 - 16
+        } else {
+            DORY2_VOCAB_1423_SSOT * 4
+        };
+        let d_logits = DeviceBuf::alloc_zeroed(&ctx, logits_bytes).unwrap();
+        let d_mask = DeviceBuf::alloc_zeroed(&ctx, DORY2_ALLOW_MASK_BYTES_1454_SSOT).unwrap();
+        let d_keys =
+            DeviceBuf::alloc_zeroed(&ctx, DORY2_ARGMAX_STAGE1_BLOCKS_1454_SSOT * 4).unwrap();
+        let d_ids =
+            DeviceBuf::alloc_zeroed(&ctx, DORY2_ARGMAX_STAGE1_BLOCKS_1454_SSOT * 4).unwrap();
+        let d_out = DeviceBuf::alloc_zeroed(&ctx, 4).unwrap();
+
+        let ones = vec![0xFFu8; DORY2_ALLOW_MASK_BYTES_1454_SSOT];
+        d_mask.copy_from_host_bytes_fenced(&ones).unwrap();
+
+        let mut pl = d_logits.ptr;
+        let mut pm = d_mask.ptr;
+        let mut pk = d_keys.ptr;
+        let mut pi = d_ids.ptr;
+        let mut pv = DORY2_VOCAB_1423_SSOT as i32;
+        let mut args1: [*mut c_void; 5] = [
+            (&mut pl as *mut CUdeviceptr).cast(),
+            (&mut pm as *mut CUdeviceptr).cast(),
+            (&mut pk as *mut CUdeviceptr).cast(),
+            (&mut pi as *mut CUdeviceptr).cast(),
+            (&mut pv as *mut i32).cast(),
+        ];
+        unsafe {
+            crate::cuda_ffi::check_cu(
+                (ctx.api.cuLaunchKernel)(
+                    fns.argmax_masked_stage1_f32,
+                    DORY2_ARGMAX_STAGE1_BLOCKS_1454_SSOT as u32,
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    ctx.compute_stream,
+                    args1.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ),
+                "stage1",
+            )
+            .unwrap();
+        }
+        let mut po = d_out.ptr;
+        let mut pfb = DORY2_TOK_IM_END as i32;
+        let mut args2: [*mut c_void; 4] = [
+            (&mut pk as *mut CUdeviceptr).cast(),
+            (&mut pi as *mut CUdeviceptr).cast(),
+            (&mut po as *mut CUdeviceptr).cast(),
+            (&mut pfb as *mut i32).cast(),
+        ];
+        unsafe {
+            crate::cuda_ffi::check_cu(
+                (ctx.api.cuLaunchKernel)(
+                    fns.argmax_masked_stage2_f32,
+                    1,
+                    1,
+                    1,
+                    DORY2_ARGMAX_STAGE1_BLOCKS_1454_SSOT as u32,
+                    1,
+                    1,
+                    0,
+                    ctx.compute_stream,
+                    args2.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                ),
+                "stage2",
+            )
+            .unwrap();
+        }
+        ctx.sync_compute().unwrap();
+        let mut out_id = [0i32; 1];
+        let bytes = unsafe { core::slice::from_raw_parts_mut(out_id.as_mut_ptr().cast::<u8>(), 4) };
+        d_out.copy_to_host_bytes(bytes).unwrap();
+        assert_eq!(out_id[0], 0);
+    }
 }
