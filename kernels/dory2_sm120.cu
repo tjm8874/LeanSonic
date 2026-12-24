@@ -14,6 +14,10 @@
 // Invariants enforced across ALL kernels:
 //   - `STACK: 0`, `LOCAL: 0`, `0` spills, `0` `STL/LDL`, `userSmem <= 31,744 B` (`>= 2 CTAs/SM`).
 
+#if !defined(__CUDACC_RTC__)
+#include "include/leansonic_verified.cuh"
+#include <stdint.h>
+#else
 // Zero-header NVRTC-compatible definitions (no <stdint.h> / <cuda_bf16.h> / <cuda_fp16.h>)
 typedef signed char int8_t;
 typedef unsigned char uint8_t;
@@ -23,6 +27,7 @@ typedef int int32_t;
 typedef unsigned int uint32_t;
 typedef long long int64_t;
 typedef unsigned long long uint64_t;
+#endif
 
 __device__ __forceinline__ float dory2_bf16_to_f32(uint16_t h) {
     uint32_t u = (uint32_t)h << 16;
@@ -42,15 +47,15 @@ __device__ __forceinline__ float dory2_fp16_to_f32(uint16_t h) {
 }
 
 __device__ __forceinline__ float dory2_silu(float x) {
-    return x / (1.0f + expf(-x));
+    return x / (1.0f + __expf(-x));
 }
 
 __device__ __forceinline__ float dory2_sigmoid(float x) {
-    return 1.0f / (1.0f + expf(-x));
+    return 1.0f / (1.0f + __expf(-x));
 }
 
 __device__ __forceinline__ float dory2_softplus(float x) {
-    return (x > 20.0f) ? x : log1pf(expf(x));
+    return (x > 20.0f) ? x : __logf(1.0f + __expf(x));
 }
 
 // ============================================================================
@@ -705,7 +710,7 @@ extern "C" __global__ void dory2_gdp_rect_3h_f32(
     for (int t = 0; t < B; ++t) {
         // 1. Decay once at start of token: `g = ssm_a * softplus(a + dt_bias)`
         float g = a_neg_exp * dory2_softplus(a_buf[(size_t)t * 96 + hv] + dt_b);
-        float decay = expf(g);
+        float decay = __expf(g);
         #pragma unroll
         for (int d = 0; d < 32; ++d) {
             s[d] *= decay;
@@ -903,8 +908,8 @@ extern "C" __global__ void dory2_nope_gqa_attn_f32(
         float score = sm_dot[0] + sm_dot[1] + sm_dot[2] + sm_dot[3];
 
         float m_new = fmaxf(m_i, score);
-        float alpha = expf(m_i - m_new);
-        float w = expf(score - m_new);
+        float alpha = __expf(m_i - m_new);
+        float w = __expf(score - m_new);
         l_i = l_i * alpha + w;
         acc = acc * alpha + w * vv;
         m_i = m_new;
