@@ -890,6 +890,18 @@ pub const DORY2_CONV_CHANNELS_1423_SSOT: usize = 11264;
 pub const DORY2_TOTAL_GDP_SLOTS_1423_SSOT: usize = 73;
 pub const DORY2_TOTAL_ATTN_SLOTS_1423_SSOT: usize = 19;
 pub const DORY2_Q8_BLOCK_1423_SSOT: usize = 32;
+
+/// SSOT #1425: ExpPack 0-ULP BF16 KV lossless compression & multi-session PromptParkPool constants.
+pub const EXPPACK_MAGIC_1425_SSOT: usize = 1163415601;
+pub const EXPPACK_CHUNK_ELEMS_1425_SSOT: usize = 65536;
+pub const EXPPACK_MODE_CONST_1425_SSOT: usize = 0;
+pub const EXPPACK_MODE_HUFF_1425_SSOT: usize = 1;
+pub const EXPPACK_MODE_RAW_1425_SSOT: usize = 2;
+pub const EXPPACK_MAX_CODE_BITS_1425_SSOT: usize = 10;
+pub const EXPPACK_LUT_SIZE_1425_SSOT: usize = 1024;
+pub const EXPPACK_STREAM_HEADER_BYTES_1425_SSOT: usize = 16;
+pub const EXPPACK_CHUNK_HEADER_BYTES_1425_SSOT: usize = 12;
+pub const EXPPACK_PARK_MIN_TOKENS_1425_SSOT: usize = 128;
 pub const NC_PREFIX_REGION_COUNT_1385_SSOT: usize = 66;
 pub const NC_PREFIX_GDP_STATE_BYTES_1385_SSOT: usize = 786432;
 pub const NC_PREFIX_GDP_CONV_BYTES_1385_SSOT: usize = 202752;

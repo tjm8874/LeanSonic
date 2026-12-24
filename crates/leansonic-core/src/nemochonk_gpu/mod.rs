@@ -901,6 +901,20 @@ pub struct NemoChonkPrefixSnapshot {
     pub last_h_norm: Vec<u8>,
 }
 
+/// Issue `#1425`: Complete multi-session Host-RAM snapshot of NemoChonk (`32L` GDP `ExactFp32` +
+/// conv + `last_h` + `8L` DSA KV `[0..pos)` + optional MTP KV `[0..mtp_kv_pos)`).
+/// When DSA KV is BF16 (`!kv_int8`), the KV payload is `0-ULP` compressed with `ExpPack`.
+pub struct NemoChonkFullSessionSnapshot {
+    pub gdp: NemoChonkPrefixSnapshot,
+    pub kv_int8: bool,
+    pub kv_compressed: bool,
+    pub has_mtp_kv: bool,
+    pub raw_kv_bytes: usize,
+    pub stored_bytes: usize,
+    pub kv_payload: Vec<u8>,
+    pub kv_scales_raw: Vec<u8>, // non-empty only when kv_int8 == true
+}
+
 /// Issue `#1385`: Prefix-snapshot Host⇄Device copy transport mode (Arms A / B / C).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NcPrefixCopyMode {
@@ -3563,6 +3577,231 @@ impl NemoChonkGpuEngine {
             .copy_from_host_bytes_fenced(&snap.last_h_raw)?;
         self.last_h_norm_bf16
             .copy_from_host_bytes_fenced(&snap.last_h_norm)?;
+        self.ctx.sync_compute()
+    }
+
+    /// Issue `#1425`: Capture complete multi-session Host-RAM state (32L GDP + 8L DSA KV +
+    /// optional MTP KV) with `ExpPack` `0-ULP` BF16 compression when `!self.kv_int8 && use_exppack`.
+    pub fn snapshot_full_session_state(
+        &self,
+        prefix_tokens: &[u32],
+        use_exppack: bool,
+    ) -> Result<NemoChonkFullSessionSnapshot, String> {
+        let gdp = self.snapshot_prefix_state(prefix_tokens)?;
+        let pos = self.pos.min(self.max_ctx);
+        let elem_bytes = if self.kv_int8 { 1usize } else { 2usize };
+        let k_bytes = pos * NC_DSA_HEAD_DIM * elem_bytes;
+        let v_bytes = pos * NC_DSA_HEAD_DIM * elem_bytes;
+        let idx_bytes = pos * NC_DSA_IDX_DIM * elem_bytes;
+        let dsa_layer_bytes = k_bytes + v_bytes + idx_bytes;
+
+        let mtp_pos = if self.mtp.is_some() {
+            self.mtp_kv_pos.min(self.max_ctx)
+        } else {
+            0
+        };
+        let mtp_k_bytes = mtp_pos * NC_DSA_HEAD_DIM * elem_bytes;
+        let mtp_v_bytes = mtp_pos * NC_DSA_HEAD_DIM * elem_bytes;
+        let mtp_idx_bytes = mtp_pos * NC_DSA_IDX_DIM * elem_bytes;
+        let mtp_layer_bytes = if self.mtp.is_some() {
+            mtp_k_bytes + mtp_v_bytes + mtp_idx_bytes
+        } else {
+            0
+        };
+
+        let raw_kv_bytes = NC_DSA_LAYERS_SSOT * dsa_layer_bytes + mtp_layer_bytes;
+        let mut raw_kv = vec![0u8; raw_kv_bytes];
+        let mut off = 0usize;
+        for kv in self.dsa_kv.iter().take(NC_DSA_LAYERS_SSOT) {
+            if k_bytes > 0 {
+                kv.k_cache
+                    .copy_to_host_bytes(&mut raw_kv[off..off + k_bytes])?;
+                off += k_bytes;
+                kv.v_cache
+                    .copy_to_host_bytes(&mut raw_kv[off..off + v_bytes])?;
+                off += v_bytes;
+                kv.idx_k_cache
+                    .copy_to_host_bytes(&mut raw_kv[off..off + idx_bytes])?;
+                off += idx_bytes;
+            }
+        }
+        if let Some(ref mtp) = self.mtp {
+            if mtp_k_bytes > 0 {
+                mtp.kv
+                    .k_cache
+                    .copy_to_host_bytes(&mut raw_kv[off..off + mtp_k_bytes])?;
+                off += mtp_k_bytes;
+                mtp.kv
+                    .v_cache
+                    .copy_to_host_bytes(&mut raw_kv[off..off + mtp_v_bytes])?;
+                off += mtp_v_bytes;
+                mtp.kv
+                    .idx_k_cache
+                    .copy_to_host_bytes(&mut raw_kv[off..off + mtp_idx_bytes])?;
+            }
+        }
+
+        let mut kv_scales_raw = Vec::new();
+        if self.kv_int8 {
+            let sc_bytes = pos * 4;
+            let mtp_sc_bytes = mtp_pos * 4;
+            let total_sc = NC_DSA_LAYERS_SSOT * 3 * sc_bytes
+                + if self.mtp.is_some() {
+                    3 * mtp_sc_bytes
+                } else {
+                    0
+                };
+            kv_scales_raw.resize(total_sc, 0u8);
+            let mut soff = 0usize;
+            for kv in self.dsa_kv.iter().take(NC_DSA_LAYERS_SSOT) {
+                if sc_bytes > 0 {
+                    for sbuf in [&kv.k_scale, &kv.v_scale, &kv.idx_k_scale] {
+                        if let Some(ref sb) = sbuf {
+                            sb.copy_to_host_bytes(&mut kv_scales_raw[soff..soff + sc_bytes])?;
+                        }
+                        soff += sc_bytes;
+                    }
+                }
+            }
+            if let Some(ref mtp) = self.mtp {
+                if mtp_sc_bytes > 0 {
+                    for sbuf in [&mtp.kv.k_scale, &mtp.kv.v_scale, &mtp.kv.idx_k_scale] {
+                        if let Some(ref sb) = sbuf {
+                            sb.copy_to_host_bytes(&mut kv_scales_raw[soff..soff + mtp_sc_bytes])?;
+                        }
+                        soff += mtp_sc_bytes;
+                    }
+                }
+            }
+        }
+
+        let kv_compressed = !self.kv_int8 && use_exppack;
+        let kv_payload = if kv_compressed {
+            crate::exppack::exppack_compress_bf16_bytes(&raw_kv)?
+        } else {
+            raw_kv
+        };
+        let gdp_bytes: usize = gdp.gdp_states.iter().map(|v| v.len()).sum::<usize>()
+            + gdp.gdp_conv.iter().map(|v| v.len()).sum::<usize>()
+            + gdp.last_h_raw.len()
+            + gdp.last_h_norm.len();
+        let stored_bytes = gdp_bytes + kv_payload.len() + kv_scales_raw.len();
+        Ok(NemoChonkFullSessionSnapshot {
+            gdp,
+            kv_int8: self.kv_int8,
+            kv_compressed,
+            has_mtp_kv: self.mtp.is_some(),
+            raw_kv_bytes,
+            stored_bytes,
+            kv_payload,
+            kv_scales_raw,
+        })
+    }
+
+    /// Issue `#1425`: Restore a `NemoChonkFullSessionSnapshot` into active GPU GDP + DSA KV + MTP KV
+    /// buffers with fail-closed `ExpPack` decompression and `100% 0-ULP` fidelity.
+    pub fn restore_full_session_state(
+        &mut self,
+        snap: &NemoChonkFullSessionSnapshot,
+    ) -> Result<(), String> {
+        if snap.kv_int8 != self.kv_int8 {
+            return Err("nc restore_full_session_state: kv_int8 mode mismatch".to_string());
+        }
+        if snap.gdp.pos > self.max_ctx || snap.gdp.mtp_kv_pos > self.max_ctx {
+            return Err("nc restore_full_session_state: snapshot exceeds max_ctx".to_string());
+        }
+        if snap.has_mtp_kv != self.mtp.is_some() {
+            return Err("nc restore_full_session_state: MTP presence mismatch".to_string());
+        }
+        let raw_owned: Vec<u8>;
+        let raw_kv: &[u8] = if snap.kv_compressed {
+            raw_owned = crate::exppack::exppack_decompress_bf16_bytes(&snap.kv_payload)?;
+            &raw_owned
+        } else {
+            &snap.kv_payload
+        };
+        if raw_kv.len() != snap.raw_kv_bytes {
+            return Err(format!(
+                "nc restore_full_session_state: decoded KV len {} != {}",
+                raw_kv.len(),
+                snap.raw_kv_bytes
+            ));
+        }
+
+        // Restore GDP + conv + metadata first
+        self.restore_prefix_snapshot(&snap.gdp)?;
+
+        let pos = snap.gdp.pos;
+        let mtp_pos = if self.mtp.is_some() {
+            snap.gdp.mtp_kv_pos
+        } else {
+            0
+        };
+        let elem_bytes = if self.kv_int8 { 1usize } else { 2usize };
+        let k_bytes = pos * NC_DSA_HEAD_DIM * elem_bytes;
+        let v_bytes = pos * NC_DSA_HEAD_DIM * elem_bytes;
+        let idx_bytes = pos * NC_DSA_IDX_DIM * elem_bytes;
+        let mut off = 0usize;
+        for kv in self.dsa_kv.iter().take(NC_DSA_LAYERS_SSOT) {
+            if k_bytes > 0 {
+                kv.k_cache
+                    .copy_from_host_bytes_fenced(&raw_kv[off..off + k_bytes])?;
+                off += k_bytes;
+                kv.v_cache
+                    .copy_from_host_bytes_fenced(&raw_kv[off..off + v_bytes])?;
+                off += v_bytes;
+                kv.idx_k_cache
+                    .copy_from_host_bytes_fenced(&raw_kv[off..off + idx_bytes])?;
+                off += idx_bytes;
+            }
+        }
+        if let Some(ref mtp) = self.mtp {
+            let mk = mtp_pos * NC_DSA_HEAD_DIM * elem_bytes;
+            let mv = mtp_pos * NC_DSA_HEAD_DIM * elem_bytes;
+            let mi = mtp_pos * NC_DSA_IDX_DIM * elem_bytes;
+            if mk > 0 {
+                mtp.kv
+                    .k_cache
+                    .copy_from_host_bytes_fenced(&raw_kv[off..off + mk])?;
+                off += mk;
+                mtp.kv
+                    .v_cache
+                    .copy_from_host_bytes_fenced(&raw_kv[off..off + mv])?;
+                off += mv;
+                mtp.kv
+                    .idx_k_cache
+                    .copy_from_host_bytes_fenced(&raw_kv[off..off + mi])?;
+            }
+        }
+        if self.kv_int8 {
+            let sc_bytes = pos * 4;
+            let mtp_sc_bytes = mtp_pos * 4;
+            let mut soff = 0usize;
+            for kv in self.dsa_kv.iter().take(NC_DSA_LAYERS_SSOT) {
+                if sc_bytes > 0 {
+                    for sbuf in [&kv.k_scale, &kv.v_scale, &kv.idx_k_scale] {
+                        if let Some(ref sb) = sbuf {
+                            sb.copy_from_host_bytes_fenced(
+                                &snap.kv_scales_raw[soff..soff + sc_bytes],
+                            )?;
+                        }
+                        soff += sc_bytes;
+                    }
+                }
+            }
+            if let Some(ref mtp) = self.mtp {
+                if mtp_sc_bytes > 0 {
+                    for sbuf in [&mtp.kv.k_scale, &mtp.kv.v_scale, &mtp.kv.idx_k_scale] {
+                        if let Some(ref sb) = sbuf {
+                            sb.copy_from_host_bytes_fenced(
+                                &snap.kv_scales_raw[soff..soff + mtp_sc_bytes],
+                            )?;
+                        }
+                        soff += mtp_sc_bytes;
+                    }
+                }
+            }
+        }
         self.ctx.sync_compute()
     }
 
@@ -18242,5 +18481,157 @@ mod tests {
             }
         }
         eprintln!("[#1422 KERNEL] 7/7 edge cases (T=1/31/32, 15/16, 31/32, 262143, +Inf sibling, ±0, NaN, ±Inf, subnormals, ties, poison) 0-ULP PASS");
+    }
+
+    /// Issue `#1425`: Ceilings-First real NemoChonk BF16 DSA KV `ExpPack` ratio & decode bandwidth
+    /// + alternating `A -> B -> A` `0-ULP` parity & `N=6` ABBA TTFT speedup.
+    #[test]
+    #[ignore = "Requires physical Blackwell GPU + NemoChonk weights (#1425)"]
+    fn gpu_1425_nc_exppack_and_park_pool_0ulp_abba() {
+        let model_dir = std::env::var("NC_TEST_MODEL_DIR")
+            .unwrap_or_else(|_| "./weights/nemochonk-nano-95b-a7b-preview".to_string());
+        let ctx_len: usize = std::env::var("NC_1425_CTX")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(16384);
+        let pairs: usize = std::env::var("NC_1425_PAIRS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(6);
+        let mut eng =
+            NemoChonkGpuEngine::load_from_dir(Path::new(&model_dir), ctx_len + 256).expect("load");
+
+        let mut sess_a_prefix: Vec<u32> = Vec::with_capacity(ctx_len);
+        for i in 0..ctx_len {
+            sess_a_prefix.push(1000 + ((i * 7919 + 17) % 12000) as u32);
+        }
+        let mut sess_a_turn2 = sess_a_prefix.clone();
+        for i in 0..64 {
+            sess_a_turn2.push(5000 + ((i * 3571 + 29) % 4000) as u32);
+        }
+        let mut sess_b: Vec<u32> = Vec::with_capacity(512);
+        for i in 0..512 {
+            sess_b.push(20000 + ((i * 1009 + 7) % 8000) as u32);
+        }
+
+        // 1. Measure real NemoChonk DSA KV ExpPack compression & decode bandwidth
+        eng.reset().expect("reset");
+        let _ = eng
+            .prefill_tokens_with_mtp(&sess_a_prefix)
+            .expect("prefill A");
+        let snap_raw = eng
+            .snapshot_full_session_state(&sess_a_prefix, false)
+            .expect("snap raw");
+        let t_enc = Instant::now();
+        let snap_exp = eng
+            .snapshot_full_session_state(&sess_a_prefix, true)
+            .expect("snap exp");
+        let enc_ms = t_enc.elapsed().as_secs_f64() * 1e3;
+
+        if snap_exp.kv_compressed {
+            let t_dec = Instant::now();
+            let dec = crate::exppack::exppack_decompress_bf16_bytes(&snap_exp.kv_payload)
+                .expect("decompress");
+            let dec_s = t_dec.elapsed().as_secs_f64();
+            assert_eq!(
+                dec, snap_raw.kv_payload,
+                "real NC BF16 KV ExpPack 0-ULP mismatch"
+            );
+            let ratio = snap_raw.raw_kv_bytes as f64 / snap_exp.kv_payload.len() as f64;
+            let dec_gbs = (snap_raw.raw_kv_bytes as f64 / 1e9) / dec_s;
+            println!(
+                "[#1425 NC ExpPack Real BF16 KV ctx={ctx_len}] raw={:.2} MiB -> exppack={:.2} MiB (ratio={ratio:.3}x) | snap+enc={enc_ms:.2} ms | cpu_decode={:.2} ms ({dec_gbs:.2} GB/s) | 0-ULP=EXACT",
+                snap_raw.raw_kv_bytes as f64 / 1048576.0,
+                snap_exp.kv_payload.len() as f64 / 1048576.0,
+                dec_s * 1e3
+            );
+        } else {
+            println!(
+                "[#1425 NC INT8 KV Park ctx={ctx_len}] kv_int8=true stored={:.2} MiB | snap={enc_ms:.2} ms",
+                snap_exp.stored_bytes as f64 / 1048576.0
+            );
+        }
+
+        // 2. Alternating A -> B -> A 0-ULP parity:
+        //    Compare in-place multi-turn continuation (`A_prefix -> delta64`, same chunk schedule as
+        //    `#1353`) against `Park(A_prefix) -> Clobber(B) -> Restore(ExpPack A_prefix) -> delta64`.
+        //    Must be 100% 0-ULP bit-exact across all 32 GDP + 8 DSA + 1 MTP KV layers!
+        let ref_first = eng
+            .prefill_delta_tokens(&sess_a_turn2[ctx_len..], true)
+            .expect("ref delta A2");
+        let mut ref_ids = vec![ref_first];
+        let mut cur = ref_first;
+        for _ in 1..24 {
+            cur = eng.forward_token(cur, true).expect("ref step").unwrap();
+            ref_ids.push(cur);
+        }
+
+        eng.reset().expect("reset");
+        let _ = eng.prefill_tokens_with_mtp(&sess_b).expect("prefill B");
+        eng.restore_full_session_state(&snap_exp)
+            .expect("restore A");
+        let park_first = eng
+            .prefill_delta_tokens(&sess_a_turn2[ctx_len..], true)
+            .expect("suffix A2");
+        let mut park_ids = vec![park_first];
+        let mut cur_p = park_first;
+        for _ in 1..24 {
+            cur_p = eng.forward_token(cur_p, true).expect("park step").unwrap();
+            park_ids.push(cur_p);
+        }
+        assert_eq!(
+            ref_ids, park_ids,
+            "NC A->B->A PromptParkPool+ExpPack must be 100% 0-ULP identical to unparked continuation"
+        );
+        println!(
+            "[#1425 NC A->B->A 0-ULP] PASS: {} tokens bit-exact (first={ref_first}=={park_first})",
+            ref_ids.len()
+        );
+
+        // 3. Interleaved N=6 ABBA TTFT
+        let mut a_ms = Vec::new();
+        let mut b_ms = Vec::new();
+        let mut wins = 0usize;
+        for p in 0..pairs {
+            let run_cold = |e: &mut NemoChonkGpuEngine| -> f64 {
+                e.reset().unwrap();
+                let _ = e.prefill_tokens_with_mtp(&sess_b).unwrap();
+                let t0 = Instant::now();
+                e.reset().unwrap();
+                let _ = e.prefill_tokens_with_mtp(&sess_a_turn2).unwrap();
+                t0.elapsed().as_secs_f64() * 1e3
+            };
+            let run_park = |e: &mut NemoChonkGpuEngine| -> f64 {
+                e.reset().unwrap();
+                let _ = e.prefill_tokens_with_mtp(&sess_b).unwrap();
+                let t0 = Instant::now();
+                e.restore_full_session_state(&snap_exp).unwrap();
+                let _ = e
+                    .prefill_delta_tokens(&sess_a_turn2[ctx_len..], true)
+                    .unwrap();
+                t0.elapsed().as_secs_f64() * 1e3
+            };
+            let (ta, tb) = if p % 2 == 0 {
+                (run_cold(&mut eng), run_park(&mut eng))
+            } else {
+                let b = run_park(&mut eng);
+                let a = run_cold(&mut eng);
+                (a, b)
+            };
+            if tb < ta {
+                wins += 1;
+            }
+            a_ms.push(ta);
+            b_ms.push(tb);
+        }
+        a_ms.sort_by(|x, y| x.total_cmp(y));
+        b_ms.sort_by(|x, y| x.total_cmp(y));
+        let ma = 0.5 * (a_ms[pairs / 2 - 1] + a_ms[pairs / 2]);
+        let mb = 0.5 * (b_ms[pairs / 2 - 1] + b_ms[pairs / 2]);
+        println!(
+            "[#1425 NC ABBA N={pairs} ctx={ctx_len}+64] Cold TTFT={ma:.2} ms -> Park Restore TTFT={mb:.2} ms ({:.2}x, {:+.2}%, {wins}/{pairs} wins)",
+            ma / mb,
+            (mb - ma) / ma * 100.0
+        );
     }
 }

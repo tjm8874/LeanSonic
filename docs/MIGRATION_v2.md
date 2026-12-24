@@ -115,3 +115,8 @@ For full transparency (enforced mechanically by `crates/leansonic-core/tests/con
 Set `LEANSONIC_Q4_ADAPTIVE_Q6` to `1` before loading Qwen4-35B-A3B on any Blackwell `sm_120+` GPU (PresetB-Q6Q8, INT8 or NVFP4 KV, one slot, no spill). Leave W8 and FP8 prefill enabled. The engine rejects incompatible loads and multi-slot initialization when opted in. Unset the flag and reload to restore the default layout and policy.
 
 Decode, verification and short prefill share 140 Q6 attention planes. Long prefill keeps the resident FP8 planes. With greedy `--spec auto`, DFlash2, native MTP and the default Weaver Tree settings, the controller uses recent GPU time and accepted prefixes to decide whether to call MTP and how many rows to verify. The verifier still decides every emitted token. Timing can change the number of windows across runs.
+
+
+### `ExpPack` Lossless BF16 KV Compression & Multi-Session `PromptParkPool` (`#1425`)
+
+- `LEANSONIC_EXPPACK_KV` (default `1` / ON; set `0` or `false` to store uncompressed BF16 KV): enables `0-ULP` lossless `rotl16(x, 1)` exponent-plane separation + 10-bit canonical Huffman compression (`ExpPack`) for Host-RAM multi-session `PromptParkPool` snapshots in `Muse-Glimmer-1.5` and `Mistral-5-Nano (NemoChonk)`.
