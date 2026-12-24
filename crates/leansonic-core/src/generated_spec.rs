@@ -910,6 +910,22 @@ pub const DORY2_PREFIX_TIER_NONE_1447V2_SSOT: u64 = 0;
 pub const DORY2_PREFIX_TIER_INPUT14_1447V2_SSOT: u64 = 1;
 pub const DORY2_PREFIX_TIER_FULL_1447V2_SSOT: u64 = 2;
 
+/// SSOT #1452: Dory2.0-4B Prefill Compute SOL & GQA-3 uint4 Dynamic Split-KV constants.
+pub const DORY2_PREFILL_CHUNK_MIN_1452_SSOT: usize = 512;
+pub const DORY2_PREFILL_CHUNK_MAX_1452_SSOT: usize = 4096;
+pub const DORY2_WY_CHUNK_TOK_1452_SSOT: usize = 16;
+pub const DORY2_WY_VIRTUAL_STEPS_1452_SSOT: usize = 48;
+pub const DORY2_WY_MIN_BATCH_1452_SSOT: usize = 32;
+pub const DORY2_WY_FLOATS_PER_CHUNK_HEAD_1452_SSOT: usize = 5392;
+pub const DORY2_SPATIAL_CONV_MIN_BATCH_1452_SSOT: usize = 64;
+pub const DORY2_SPATIAL_CONV_TILE_T_1452_SSOT: usize = 64;
+pub const DORY2_GQA3_RATIO_1452_SSOT: usize = 3;
+pub const DORY2_GQA3_MAX_SPLITS_1452_SSOT: usize = 32;
+pub const DORY2_GQA3_ALIGN_KEYS_1452_SSOT: usize = 64;
+pub const DORY2_CUDA_R_8F_E4M3_1452_SSOT: i32 = 28;
+pub const DORY2_CUBLASLT_DESC_FAST_ACCUM_1452_SSOT: i32 = 25;
+pub const DORY2_FP8_MIN_DIM_1452_SSOT: usize = 512;
+
 /// SSOT #1425: ExpPack 0-ULP BF16 KV lossless compression & multi-session PromptParkPool constants.
 pub const EXPPACK_MAGIC_1425_SSOT: usize = 1163415601;
 pub const EXPPACK_CHUNK_ELEMS_1425_SSOT: usize = 65536;

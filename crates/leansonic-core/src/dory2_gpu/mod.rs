@@ -9,7 +9,6 @@
 
 use core::ffi::c_void;
 use std::collections::HashMap;
-use std::ffi::CString;
 use std::fs::File;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,14 +16,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::cuda_ffi::{
-    check_cu, compile_cuda_to_ptx_nvrtc, CUdeviceptr, CUfunction, CUmodule, CUstream,
-    CapturedGraphExec, CudaContextHandle, DeviceBuf,
+    check_cu, CUdeviceptr, CUfunction, CUstream, CapturedGraphExec, CudaContextHandle, DeviceBuf,
 };
 use crate::generated_low_ir::{
     dory2_attn_slot_idx_1423_ir, dory2_draft_direct_hist_enabled_1440_ir,
-    dory2_gdp_needs_neg_exp_1423_ir, dory2_gdp_slot_idx_1423_ir, dory2_gqa_split_count_1441_ir,
-    dory2_hist_write_valid_1440_ir, dory2_logical_layers_1423_ir, dory2_loop_draft_enabled_1423_ir,
-    dory2_rollback_pos_1423_ir, dory2_valid_num_loops_1423_ir,
+    dory2_gdp_needs_neg_exp_1423_ir, dory2_gdp_slot_idx_1423_ir, dory2_gqa3_splits_for_tier_1452_ir,
+    dory2_gqa3_tier_for_pos_1452_ir, dory2_hist_write_valid_1440_ir, dory2_logical_layers_1423_ir,
+    dory2_loop_draft_enabled_1423_ir, dory2_rollback_pos_1423_ir,
+    dory2_select_prefill_chunk_1452_ir, dory2_valid_num_loops_1423_ir, dory2_wy_num_chunks_1452_ir,
 };
 use crate::generated_spec::{
     DORY2_ADAPTER_RANK_1423_SSOT, DORY2_ATTN_HEADS_1423_SSOT, DORY2_ATTN_HEAD_DIM_1423_SSOT,
@@ -32,18 +31,25 @@ use crate::generated_spec::{
     DORY2_DEFAULT_LOOPS_1423_SSOT, DORY2_FFN_1423_SSOT, DORY2_GDP6_CTA_TOTAL_1446_SSOT,
     DORY2_GDP_HOUSEHOLDER_1423_SSOT, DORY2_GDP_K_HEADS_1423_SSOT, DORY2_GDP_K_HEAD_DIM_1423_SSOT,
     DORY2_GDP_V_HEADS_1423_SSOT, DORY2_GDP_V_HEAD_DIM_1423_SSOT, DORY2_GQA3_CTA_TOTAL_1446_SSOT,
-    DORY2_GQA_MAX_SPLITS_1447_SSOT, DORY2_HIDDEN_1423_SSOT, DORY2_INPUT_LAYERS_1423_SSOT,
-    DORY2_MAX_LOOPS_1423_SSOT, DORY2_PHYS_LAYERS_1423_SSOT, DORY2_PREFILL_CHUNK_1447_SSOT,
-    DORY2_Q8_BLOCK_1423_SSOT, DORY2_RECURRENT_LAYERS_1423_SSOT, DORY2_TC_BM_1447_SSOT,
-    DORY2_TC_BN_1447_SSOT, DORY2_TOTAL_ATTN_SLOTS_1423_SSOT, DORY2_TOTAL_GDP_SLOTS_1423_SSOT,
-    DORY2_VOCAB_1423_SSOT,
+    DORY2_GQA3_MAX_SPLITS_1452_SSOT, DORY2_GQA_MAX_SPLITS_1447_SSOT, DORY2_HIDDEN_1423_SSOT,
+    DORY2_INPUT_LAYERS_1423_SSOT, DORY2_MAX_LOOPS_1423_SSOT, DORY2_PHYS_LAYERS_1423_SSOT,
+    DORY2_Q8_BLOCK_1423_SSOT, DORY2_RECURRENT_LAYERS_1423_SSOT,
+    DORY2_SPATIAL_CONV_MIN_BATCH_1452_SSOT, DORY2_SPATIAL_CONV_TILE_T_1452_SSOT,
+    DORY2_TC_BM_1447_SSOT, DORY2_TC_BN_1447_SSOT, DORY2_TOTAL_ATTN_SLOTS_1423_SSOT,
+    DORY2_TOTAL_GDP_SLOTS_1423_SSOT, DORY2_VOCAB_1423_SSOT,
+    DORY2_WY_FLOATS_PER_CHUNK_HEAD_1452_SSOT, DORY2_WY_MIN_BATCH_1452_SSOT,
 };
 
+pub mod cublaslt_bf16;
 pub mod gguf;
+mod kernels;
 pub mod prefix_cache;
 pub mod sol_bench;
 pub mod suffix_spec;
 pub mod tokenizer;
+
+use cublaslt_bf16::CublasLtBf16;
+use kernels::Dory2KernelFns;
 
 pub use gguf::is_dory2_gguf;
 use gguf::{
@@ -58,8 +64,6 @@ pub use tokenizer::{
     DORY2_TOK_TOOL_CALL_END,
 };
 
-const CUDA_DORY2_SRC: &str = include_str!("../../../../kernels/dory2_sm120.cu");
-
 const DORY2_D: usize = DORY2_HIDDEN_1423_SSOT;
 const DORY2_FFN: usize = DORY2_FFN_1423_SSOT;
 const DORY2_VOCAB: usize = DORY2_VOCAB_1423_SSOT;
@@ -69,7 +73,6 @@ const DORY2_CONV_CH: usize = DORY2_CONV_CHANNELS_1423_SSOT;
 const DORY2_GDP_STATE_FLOATS: usize =
     DORY2_GDP_V_HEADS_1423_SSOT * DORY2_GDP_K_HEAD_DIM_1423_SSOT * DORY2_GDP_V_HEAD_DIM_1423_SSOT;
 const DORY2_CONV_STATE_FLOATS: usize = 3 * DORY2_CONV_CH;
-const DORY2_MAX_BATCH: usize = DORY2_PREFILL_CHUNK_1447_SSOT; // 512 (`#1447`)
 const DORY2_MAX_VERIFY_B: usize = 8; // gamma <= 7 -> B <= 8
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -94,109 +97,13 @@ pub struct Dory2SpecStats {
     pub accept_hist: [usize; 8],
 }
 
-struct Dory2KernelFns {
-    _module: CUmodule,
-    embed_q8_f32: CUfunction,
-    embed_bf16_f32: CUfunction,
-    quant_x_q8_32: CUfunction,
-    q8_dp4a_gemv_f32: CUfunction,
-    q8_dp4a_gemv_evict_f32: CUfunction,
-    ad_up_res_q8_f32: CUfunction,
-    q8_dp4a_gemm_b8_f32: CUfunction,
-    q8_dp4a_gdp6_b1_f32: CUfunction,
-    q8_dp4a_gdp6_b8_f32: CUfunction,
-    q8_dp4a_gqa3_b1_f32: CUfunction,
-    q8_dp4a_gqa3_b8_f32: CUfunction,
-    w8a8_tc_gemm_bm64_bn128_bk64_f32: CUfunction,
-    w8a8_tc_gemm_f32: CUfunction,
-    bf16_linear_f32: CUfunction,
-    bf16_state_update_exit_f32: CUfunction,
-    bf16_tc_gemm_f32: CUfunction,
-    rmsnorm_adaln_q8_f32: CUfunction,
-    relu2_f32: CUfunction,
-    relu2_quant_q8_f32: CUfunction,
-    seam_init_k0_f32: CUfunction,
-    seam_entry_f32: CUfunction,
-    state_update_exit_f32: CUfunction,
-    conv1d_silu_batch_f32: CUfunction,
-    gdp_rect_3h_f32: CUfunction,
-    gated_group_rms_norm_q8_f32: CUfunction,
-    kv_write_bf16: CUfunction,
-    nope_gqa_attn_4w_f32: CUfunction,
-    nope_gqa_splitkv_4w_f32: CUfunction,
-    nope_gqa_splitkv_4w_evict_f32: CUfunction,
-    nope_gqa_splitkv_merge_f32: CUfunction,
-    nope_gqa_prefill_tc_f32: CUfunction,
-    argmax_stage1_f32: CUfunction,
-    argmax_stage2_f32: CUfunction,
-}
-
-impl Dory2KernelFns {
-    fn compile(ctx: &CudaContextHandle) -> Result<Self, String> {
-        let ptx = compile_cuda_to_ptx_nvrtc(CUDA_DORY2_SRC, "compute_120")?;
-        let mut module: CUmodule = core::ptr::null_mut();
-        unsafe {
-            check_cu(
-                (ctx.api.cuModuleLoadData)(&mut module, ptx.as_ptr().cast()),
-                "cuModuleLoadData(dory2)",
-            )?;
-        }
-        let get = |name: &str| -> Result<CUfunction, String> {
-            let cs = CString::new(name).map_err(|e| e.to_string())?;
-            let mut f: CUfunction = core::ptr::null_mut();
-            unsafe {
-                check_cu(
-                    (ctx.api.cuModuleGetFunction)(&mut f, module, cs.as_ptr()),
-                    name,
-                )?;
-            }
-            Ok(f)
-        };
-        Ok(Self {
-            _module: module,
-            embed_q8_f32: get("dory2_embed_q8_f32")?,
-            embed_bf16_f32: get("dory2_embed_bf16_f32")?,
-            quant_x_q8_32: get("dory2_quant_x_q8_32")?,
-            q8_dp4a_gemv_f32: get("dory2_q8_dp4a_gemv_f32")?,
-            q8_dp4a_gemv_evict_f32: get("dory2_q8_dp4a_gemv_evict_f32")?,
-            ad_up_res_q8_f32: get("dory2_ad_up_res_q8_f32")?,
-            q8_dp4a_gemm_b8_f32: get("dory2_q8_dp4a_gemm_b8_f32")?,
-            q8_dp4a_gdp6_b1_f32: get("dory2_q8_dp4a_gdp6_b1_f32")?,
-            q8_dp4a_gdp6_b8_f32: get("dory2_q8_dp4a_gdp6_b8_f32")?,
-            q8_dp4a_gqa3_b1_f32: get("dory2_q8_dp4a_gqa3_b1_f32")?,
-            q8_dp4a_gqa3_b8_f32: get("dory2_q8_dp4a_gqa3_b8_f32")?,
-            w8a8_tc_gemm_bm64_bn128_bk64_f32: get("dory2_w8a8_tc_gemm_bm64_bn128_bk64_f32")?,
-            w8a8_tc_gemm_f32: get("dory2_w8a8_tc_gemm_f32")?,
-            bf16_linear_f32: get("dory2_bf16_linear_f32")?,
-            bf16_state_update_exit_f32: get("dory2_bf16_state_update_exit_f32")?,
-            bf16_tc_gemm_f32: get("dory2_bf16_tc_gemm_f32")?,
-            rmsnorm_adaln_q8_f32: get("dory2_rmsnorm_adaln_q8_f32")?,
-            relu2_f32: get("dory2_relu2_f32")?,
-            relu2_quant_q8_f32: get("dory2_relu2_quant_q8_f32")?,
-            seam_init_k0_f32: get("dory2_seam_init_k0_f32")?,
-            seam_entry_f32: get("dory2_seam_entry_f32")?,
-            state_update_exit_f32: get("dory2_state_update_exit_f32")?,
-            conv1d_silu_batch_f32: get("dory2_conv1d_silu_batch_f32")?,
-            gdp_rect_3h_f32: get("dory2_gdp_rect_3h_f32")?,
-            gated_group_rms_norm_q8_f32: get("dory2_gated_group_rms_norm_q8_f32")?,
-            kv_write_bf16: get("dory2_kv_write_bf16")?,
-            nope_gqa_attn_4w_f32: get("dory2_nope_gqa_attn_4w_f32")?,
-            nope_gqa_splitkv_4w_f32: get("dory2_nope_gqa_splitkv_4w_f32")?,
-            nope_gqa_splitkv_4w_evict_f32: get("dory2_nope_gqa_splitkv_4w_evict_f32")?,
-            nope_gqa_splitkv_merge_f32: get("dory2_nope_gqa_splitkv_merge_f32")?,
-            nope_gqa_prefill_tc_f32: get("dory2_nope_gqa_prefill_tc_f32")?,
-            argmax_stage1_f32: get("dory2_argmax_stage1_f32")?,
-            argmax_stage2_f32: get("dory2_argmax_stage2_f32")?,
-        })
-    }
-}
-
-enum Dory2Linear {
+pub(super) enum Dory2Linear {
     Q8Split {
         w_i8: DeviceBuf,
         w_scale_f16: DeviceBuf,
         n_out: usize,
         k_in: usize,
+        amax: f32,
     },
     Bf16 {
         w_bf16: DeviceBuf,
@@ -299,7 +206,19 @@ pub struct Dory2GpuEngine {
     verify_gdp_hist: Vec<DeviceBuf>, // 73 slots × (DORY2_MAX_VERIFY_B * DORY2_GDP_STATE_FLOATS * 4)
     verify_conv_hist: Vec<DeviceBuf>, // 73 slots × (DORY2_MAX_VERIFY_B * DORY2_CONV_STATE_FLOATS * 4)
 
-    // Reusable activation scratch (all sized for `DORY2_MAX_BATCH`)
+    // Reusable activation scratch (all dynamically sized for `prefill_chunk_cap`, `#1452`)
+    prefill_chunk_cap: usize,
+    effective_prefill_chunk: usize,
+    use_wy_gdp: bool,
+    use_gqa3_splitkv: bool,
+    use_gdp_192cta: bool,
+    pub(super) use_fp8_prefill: bool,
+    cublaslt: Option<CublasLtBf16>,
+    cublaslt_ws: DeviceBuf,
+    fp8_scales: DeviceBuf,
+    w_bf16_scratch: DeviceBuf,
+    x_bf16_scratch: DeviceBuf,
+    wy_gdp_ws: DeviceBuf,
     tok_ids_dev: DeviceBuf,
     x_buf: DeviceBuf,          // [B, 3072]
     h_in_buf: DeviceBuf,       // [B, 3072]
@@ -442,11 +361,19 @@ fn upload_linear(
             d_i8.copy_from_host_bytes(b_i8)?;
             d_s.copy_from_host_bytes(b_s)?;
             *vram_bytes += d_i8.byte_len + d_s.byte_len;
+            let mut max_sc = 0.0_f32;
+            for &h in &w_scale {
+                let s = gguf::f16_bits_to_f32(h).abs();
+                if s > max_sc {
+                    max_sc = s;
+                }
+            }
             Ok(Dory2Linear::Q8Split {
                 w_i8: d_i8,
                 w_scale_f16: d_s,
                 n_out: expected_n,
                 k_in: expected_k,
+                amax: (max_sc * 127.0_f32).max(1e-6_f32),
             })
         }
         GGML_TYPE_BF16 => {
@@ -976,30 +903,59 @@ impl Dory2GpuEngine {
             v_cache.push(DeviceBuf::alloc_zeroed(&ctx, kv_bytes_per_slot)?);
         }
 
-        // 6. Reusable scratch buffers
+        // 6. Reusable scratch buffers (dynamically sized via Lean 4 SSOT `#1452`)
+        let (free_vram_pre, _) = ctx.mem_info().unwrap_or((0, 0));
+        let prefill_chunk_cap =
+            dory2_select_prefill_chunk_1452_ir(free_vram_pre as u64, max_ctx as u64) as usize;
+        let max_wy_chunks = dory2_wy_num_chunks_1452_ir(prefill_chunk_cap as u64) as usize;
+        let wy_ws_bytes = max_wy_chunks
+            * DORY2_GDP_V_HEADS_1423_SSOT
+            * DORY2_WY_FLOATS_PER_CHUNK_HEAD_1452_SSOT
+            * 4;
+        let cublaslt_ws_bytes = 32 * 1024 * 1024;
+        let cublaslt = CublasLtBf16::try_load(cublaslt_ws_bytes);
+        let has_lt = cublaslt.is_some();
         let eng = Self {
-            tok_ids_dev: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_BATCH * 4)?,
-            x_buf: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_BATCH * DORY2_D * 4)?,
-            h_in_buf: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_BATCH * DORY2_D * 4)?,
-            state_s_buf: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_BATCH * DORY2_D * 4)?,
-            x_in_buf: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_BATCH * DORY2_D * 4)?,
-            u_buf: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_BATCH * DORY2_D * 4)?,
-            ad_mid_buf: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_BATCH * DORY2_RANK * 4)?,
-            y_buf: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_BATCH * DORY2_D * 4)?,
-            mlp_mid_buf: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_BATCH * DORY2_FFN * 4)?,
-            gdp_v_buf: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_BATCH * 9216 * 4)?,
-            gdp_k_buf: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_BATCH * 1536 * 4)?,
-            gdp_q_buf: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_BATCH * 512 * 4)?,
-            gdp_z_buf: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_BATCH * DORY2_D * 4)?,
-            gdp_a_buf: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_BATCH * 96 * 4)?,
-            gdp_b_buf: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_BATCH * 288 * 4)?,
-            attn_q_buf: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_BATCH * DORY2_D * 4)?,
-            attn_k_buf: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_BATCH * 1024 * 4)?,
-            attn_v_buf: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_BATCH * 1024 * 4)?,
-            q8_x_i8: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_BATCH * DORY2_FFN)?,
+            prefill_chunk_cap,
+            effective_prefill_chunk: prefill_chunk_cap,
+            use_wy_gdp: true,
+            use_gqa3_splitkv: true,
+            use_gdp_192cta: true,
+            use_fp8_prefill: std::env::var("DORY2_FP8_PREFILL").map(|v| v != "0").unwrap_or(true),
+            cublaslt,
+            cublaslt_ws: DeviceBuf::alloc_zeroed(&ctx, if has_lt { cublaslt_ws_bytes } else { 256 })?,
+            fp8_scales: DeviceBuf::alloc_zeroed(&ctx, 16)?,
+            w_bf16_scratch: DeviceBuf::alloc_zeroed(
+                &ctx,
+                if has_lt { DORY2_FFN * DORY2_D * 2 } else { 256 },
+            )?,
+            x_bf16_scratch: DeviceBuf::alloc_zeroed(
+                &ctx,
+                if has_lt { prefill_chunk_cap * DORY2_FFN * 2 } else { 256 },
+            )?,
+            wy_gdp_ws: DeviceBuf::alloc_zeroed(&ctx, wy_ws_bytes)?,
+            tok_ids_dev: DeviceBuf::alloc_zeroed(&ctx, prefill_chunk_cap * 4)?,
+            x_buf: DeviceBuf::alloc_zeroed(&ctx, prefill_chunk_cap * DORY2_D * 4)?,
+            h_in_buf: DeviceBuf::alloc_zeroed(&ctx, prefill_chunk_cap * DORY2_D * 4)?,
+            state_s_buf: DeviceBuf::alloc_zeroed(&ctx, prefill_chunk_cap * DORY2_D * 4)?,
+            x_in_buf: DeviceBuf::alloc_zeroed(&ctx, prefill_chunk_cap * DORY2_D * 4)?,
+            u_buf: DeviceBuf::alloc_zeroed(&ctx, prefill_chunk_cap * DORY2_D * 4)?,
+            ad_mid_buf: DeviceBuf::alloc_zeroed(&ctx, prefill_chunk_cap * DORY2_RANK * 4)?,
+            y_buf: DeviceBuf::alloc_zeroed(&ctx, prefill_chunk_cap * DORY2_D * 4)?,
+            mlp_mid_buf: DeviceBuf::alloc_zeroed(&ctx, prefill_chunk_cap * DORY2_FFN * 4)?,
+            gdp_v_buf: DeviceBuf::alloc_zeroed(&ctx, prefill_chunk_cap * 9216 * 4)?,
+            gdp_k_buf: DeviceBuf::alloc_zeroed(&ctx, prefill_chunk_cap * 1536 * 4)?,
+            gdp_q_buf: DeviceBuf::alloc_zeroed(&ctx, prefill_chunk_cap * 512 * 4)?,
+            gdp_z_buf: DeviceBuf::alloc_zeroed(&ctx, prefill_chunk_cap * DORY2_D * 4)?,
+            gdp_a_buf: DeviceBuf::alloc_zeroed(&ctx, prefill_chunk_cap * 96 * 4)?,
+            gdp_b_buf: DeviceBuf::alloc_zeroed(&ctx, prefill_chunk_cap * 288 * 4)?,
+            attn_q_buf: DeviceBuf::alloc_zeroed(&ctx, prefill_chunk_cap * DORY2_D * 4)?,
+            attn_k_buf: DeviceBuf::alloc_zeroed(&ctx, prefill_chunk_cap * 1024 * 4)?,
+            attn_v_buf: DeviceBuf::alloc_zeroed(&ctx, prefill_chunk_cap * 1024 * 4)?,
+            q8_x_i8: DeviceBuf::alloc_zeroed(&ctx, prefill_chunk_cap * DORY2_FFN)?,
             q8_x_scale: DeviceBuf::alloc_zeroed(
                 &ctx,
-                DORY2_MAX_BATCH * (DORY2_FFN / DORY2_Q8_BLOCK_1423_SSOT) * 4,
+                prefill_chunk_cap * (DORY2_FFN / DORY2_Q8_BLOCK_1423_SSOT) * 4,
             )?,
             logits_buf: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_VERIFY_B * DORY2_VOCAB * 4)?,
             argmax_vals: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_VERIFY_B * 128 * 4)?,
@@ -1012,7 +968,7 @@ impl Dory2GpuEngine {
                 &ctx,
                 DORY2_MAX_VERIFY_B
                     * DORY2_ATTN_HEADS_1423_SSOT
-                    * DORY2_GQA_MAX_SPLITS_1447_SSOT
+                    * DORY2_GQA3_MAX_SPLITS_1452_SSOT
                     * DORY2_ATTN_HEAD_DIM_1423_SSOT
                     * 4,
             )?,
@@ -1020,7 +976,7 @@ impl Dory2GpuEngine {
                 &ctx,
                 DORY2_MAX_VERIFY_B
                     * DORY2_ATTN_HEADS_1423_SSOT
-                    * DORY2_GQA_MAX_SPLITS_1447_SSOT
+                    * DORY2_GQA3_MAX_SPLITS_1452_SSOT
                     * 2
                     * 4,
             )?,
@@ -1071,7 +1027,7 @@ impl Dory2GpuEngine {
         eng.ctx.sync_compute()?;
         let (free_b, total_b) = eng.ctx.mem_info().unwrap_or((0, 0));
         eprintln!(
-            "[dory2] loaded 52-phys ({} logical @ K={}) {} on `{}` in {:.2}s (weights={:.2} GiB, free={:.2}/{:.2} GiB, max_ctx={}, kv={:?})",
+            "[dory2] loaded 52-phys ({} logical @ K={}) {} on `{}` in {:.2}s (weights={:.2} GiB, free={:.2}/{:.2} GiB, max_ctx={}, prefill_chunk={}, kv={:?})",
             dory2_logical_layers_1423_ir(eng.num_loops as u64),
             eng.num_loops,
             if eng.is_bf16_weights { "BF16" } else { "Q8_K_XL(SoA-W8A8)" },
@@ -1081,6 +1037,7 @@ impl Dory2GpuEngine {
             free_b as f64 / (1024.0 * 1024.0 * 1024.0),
             total_b as f64 / (1024.0 * 1024.0 * 1024.0),
             eng.max_ctx,
+            eng.prefill_chunk_cap,
             eng.kv_mode,
         );
         Ok(eng)
@@ -1162,15 +1119,38 @@ impl Dory2GpuEngine {
         self.dynamic_gamma = dynamic_gamma;
     }
 
+    pub fn set_use_fp8_prefill(&mut self, use_fp8: bool) {
+        self.use_fp8_prefill = use_fp8;
+    }
+
+    pub fn prefill_chunk_cap(&self) -> usize {
+        self.prefill_chunk_cap
+    }
+
+    /// `#1452`: Control Prefill WY-GDP and chunk size (`<= prefill_chunk_cap`) for ABBA & parity testing.
+    pub fn set_prefill_opt_mode(&mut self, use_wy_gdp: bool, chunk_override: Option<usize>) {
+        self.use_wy_gdp = use_wy_gdp;
+        self.effective_prefill_chunk = match chunk_override {
+            Some(c) => c.clamp(64, self.prefill_chunk_cap),
+            None => self.prefill_chunk_cap,
+        };
+    }
+
+    /// `#1452`: Control GQA-3 `uint4` Dynamic Split-KV and `192`-CTA GDP candidate for ABBA & parity testing.
+    pub fn set_decode_opt_mode(&mut self, use_gqa3_splitkv: bool, use_gdp_192cta: bool) {
+        if self.use_gqa3_splitkv != use_gqa3_splitkv || self.use_gdp_192cta != use_gdp_192cta {
+            self.use_gqa3_splitkv = use_gqa3_splitkv;
+            self.use_gdp_192cta = use_gdp_192cta;
+            self.solo_graphs.clear();
+            self.spec_round_graphs.clear();
+            self.suffix_verify_graphs.clear();
+            self.catchup_graphs.clear();
+        }
+    }
+
     #[inline]
     fn gqa_tier_for_pos(pos: usize) -> u8 {
-        if dory2_gqa_split_count_1441_ir((pos + 1) as u64, 1) <= 1 {
-            0
-        } else if pos < 8192 {
-            1
-        } else {
-            2
-        }
+        dory2_gqa3_tier_for_pos_1452_ir(pos as u64) as u8
     }
 
     pub fn reset(&mut self) -> Result<(), String> {
@@ -1257,12 +1237,24 @@ impl Dory2GpuEngine {
         prequantized: bool,
     ) -> Result<(), String> {
         let stream = self.ctx.compute_stream;
+        if self.try_run_linear_cublaslt_bf16(
+            lin,
+            x_ptr,
+            out_ptr,
+            out_gate_ptr,
+            b,
+            accum_mode,
+            prequantized,
+        )? {
+            return Ok(());
+        }
         match lin {
             Dory2Linear::Q8Split {
                 w_i8,
                 w_scale_f16,
                 n_out,
                 k_in,
+                ..
             } => {
                 if !prequantized {
                     self.quantize_x(x_ptr, b, *k_in)?;
@@ -1458,7 +1450,9 @@ impl Dory2GpuEngine {
         } else {
             (0, 0, 0)
         };
-        let fuse_norm_q8 = !self.is_bf16_weights;
+        let use_lt = b >= 128 && self.cublaslt.is_some();
+        let use_fp8 = use_lt && self.use_fp8_prefill && (b & 15) == 0 && !self.is_bf16_weights;
+        let fuse_norm_q8 = !self.is_bf16_weights && !use_lt;
         {
             let mut px = x_ptr;
             let mut pnw = layer.norm_w.ptr;
@@ -1493,9 +1487,8 @@ impl Dory2GpuEngine {
             }
         }
 
-        // 2. Gated Rank-256 Adapter: `ad_down` fuses `ad_gate` (`accum_mode = 3`), and for Q8
-        // `b <= 8`, `ad_up_res_q8_f32` fuses `quant(ad_mid) + ad_up + u_buf residual + quant(u_buf)`!
-        let mixer_u_prequantized = if let Some(ref c) = layer.cond {
+        // 2. Gated Rank-256 Adapter
+        let mut mixer_u_prequantized = if let Some(ref c) = layer.cond {
             let ag_ptr = c.ad_gate.ptr + (cond_slot * DORY2_RANK * 4) as u64;
             self.run_linear(
                 &c.ad_down,
@@ -1511,6 +1504,7 @@ impl Dory2GpuEngine {
                 w_scale_f16,
                 n_out: DORY2_D,
                 k_in: DORY2_RANK,
+                ..
             } = &c.ad_up
             {
                 if b <= DORY2_MAX_VERIFY_B {
@@ -1572,6 +1566,15 @@ impl Dory2GpuEngine {
             fuse_norm_q8
         };
 
+        if use_lt && !mixer_u_prequantized {
+            if use_fp8 {
+                self.convert_f32_to_fp8_scratch(self.u_buf.ptr, b * DORY2_D, false)?;
+            } else {
+                self.convert_f32_to_bf16_scratch(self.u_buf.ptr, b * DORY2_D)?;
+            }
+            mixer_u_prequantized = true;
+        }
+
         let accum_mode = if layer.cond.is_some() { 2 } else { 1 };
 
         // 3. Mixer (`M` = 3-Householder GDP, `*` = NoPE GQA, `-` = Squared-ReLU MLP)
@@ -1601,36 +1604,42 @@ impl Dory2GpuEngine {
                             w_scale_f16: wvs,
                             n_out: 9216,
                             k_in: 3072,
+                            ..
                         },
                         Dory2Linear::Q8Split {
                             w_i8: wk,
                             w_scale_f16: wks,
                             n_out: 1536,
                             k_in: 3072,
+                            ..
                         },
                         Dory2Linear::Q8Split {
                             w_i8: wq,
                             w_scale_f16: wqs,
                             n_out: 512,
                             k_in: 3072,
+                            ..
                         },
                         Dory2Linear::Q8Split {
                             w_i8: wz,
                             w_scale_f16: wzs,
                             n_out: 3072,
                             k_in: 3072,
+                            ..
                         },
                         Dory2Linear::Q8Split {
                             w_i8: wa,
                             w_scale_f16: was,
                             n_out: 96,
                             k_in: 3072,
+                            ..
                         },
                         Dory2Linear::Q8Split {
                             w_i8: wb,
                             w_scale_f16: wbs,
                             n_out: 288,
                             k_in: 3072,
+                            ..
                         },
                     ) if b <= DORY2_MAX_VERIFY_B => {
                         let mut p_wv = wv.ptr;
@@ -1758,76 +1767,256 @@ impl Dory2GpuEngine {
                         (0, 0, 0)
                     };
 
-                // Conv1d + SiLU + direct history write
-                {
-                    let mut pv = self.gdp_v_buf.ptr;
-                    let mut pk = self.gdp_k_buf.ptr;
-                    let mut pq = self.gdp_q_buf.ptr;
-                    let mut pcw = ssm_conv1d_w.ptr;
-                    let mut pcs = self.conv_state[slot].ptr;
-                    let mut phc = hist_conv_ptr;
-                    let mut pb = b as i32;
-                    let mut phr = hist_rows;
-                    let mut args: [*mut c_void; 8] = [
-                        (&mut pv as *mut CUdeviceptr).cast(),
-                        (&mut pk as *mut CUdeviceptr).cast(),
-                        (&mut pq as *mut CUdeviceptr).cast(),
-                        (&mut pcw as *mut CUdeviceptr).cast(),
-                        (&mut pcs as *mut CUdeviceptr).cast(),
-                        (&mut phc as *mut CUdeviceptr).cast(),
-                        (&mut pb as *mut i32).cast(),
-                        (&mut phr as *mut i32).cast(),
-                    ];
-                    unsafe {
-                        self.launch(
-                            self.fns.conv1d_silu_batch_f32,
-                            ((DORY2_CONV_CH as u32).div_ceil(256), 1, 1),
-                            (256, 1, 1),
-                            &mut args,
-                            stream,
-                        )?;
+                // `#1452` Track 1A/1B: Prefill Spatial Conv1d + Chunk-16 WY TF32 GDP (`B >= 32, no hist`)
+                if self.use_wy_gdp && hist_cfg.is_none() && b >= DORY2_WY_MIN_BATCH_1452_SSOT {
+                    let conv_out_ptr: CUdeviceptr = if b >= DORY2_SPATIAL_CONV_MIN_BATCH_1452_SSOT {
+                        let gy = (b as u32).div_ceil(DORY2_SPATIAL_CONV_TILE_T_1452_SSOT as u32);
+                        let mut pv = self.gdp_v_buf.ptr;
+                        let mut pk = self.gdp_k_buf.ptr;
+                        let mut pq = self.gdp_q_buf.ptr;
+                        let mut pcw = ssm_conv1d_w.ptr;
+                        let mut pcs = self.conv_state[slot].ptr;
+                        let mut pco = self.mlp_mid_buf.ptr;
+                        let mut pb = b as i32;
+                        let mut args: [*mut c_void; 7] = [
+                            (&mut pv as *mut CUdeviceptr).cast(),
+                            (&mut pk as *mut CUdeviceptr).cast(),
+                            (&mut pq as *mut CUdeviceptr).cast(),
+                            (&mut pcw as *mut CUdeviceptr).cast(),
+                            (&mut pcs as *mut CUdeviceptr).cast(),
+                            (&mut pco as *mut CUdeviceptr).cast(),
+                            (&mut pb as *mut i32).cast(),
+                        ];
+                        unsafe {
+                            self.launch(
+                                self.fns.conv1d_silu_prefill_f32,
+                                ((DORY2_CONV_CH as u32).div_ceil(256), gy, 1),
+                                (256, 1, 1),
+                                &mut args,
+                                stream,
+                            )?;
+                        }
+                        let mut pco2 = self.mlp_mid_buf.ptr;
+                        let mut pcs2 = self.conv_state[slot].ptr;
+                        let mut pb2 = b as i32;
+                        let mut cargs: [*mut c_void; 3] = [
+                            (&mut pco2 as *mut CUdeviceptr).cast(),
+                            (&mut pcs2 as *mut CUdeviceptr).cast(),
+                            (&mut pb2 as *mut i32).cast(),
+                        ];
+                        unsafe {
+                            self.launch(
+                                self.fns.conv1d_commit_state_f32,
+                                ((DORY2_CONV_CH as u32).div_ceil(256), 1, 1),
+                                (256, 1, 1),
+                                &mut cargs,
+                                stream,
+                            )?;
+                        }
+                        self.mlp_mid_buf.ptr
+                    } else {
+                        let mut pv = self.gdp_v_buf.ptr;
+                        let mut pk = self.gdp_k_buf.ptr;
+                        let mut pq = self.gdp_q_buf.ptr;
+                        let mut pcw = ssm_conv1d_w.ptr;
+                        let mut pcs = self.conv_state[slot].ptr;
+                        let mut phc: CUdeviceptr = 0;
+                        let mut pb = b as i32;
+                        let mut phr = 0i32;
+                        let mut args: [*mut c_void; 8] = [
+                            (&mut pv as *mut CUdeviceptr).cast(),
+                            (&mut pk as *mut CUdeviceptr).cast(),
+                            (&mut pq as *mut CUdeviceptr).cast(),
+                            (&mut pcw as *mut CUdeviceptr).cast(),
+                            (&mut pcs as *mut CUdeviceptr).cast(),
+                            (&mut phc as *mut CUdeviceptr).cast(),
+                            (&mut pb as *mut i32).cast(),
+                            (&mut phr as *mut i32).cast(),
+                        ];
+                        unsafe {
+                            self.launch(
+                                self.fns.conv1d_silu_batch_f32,
+                                ((DORY2_CONV_CH as u32).div_ceil(256), 1, 1),
+                                (256, 1, 1),
+                                &mut args,
+                                stream,
+                            )?;
+                        }
+                        0
+                    };
+                    let n_chunks = dory2_wy_num_chunks_1452_ir(b as u64) as usize;
+                    let total_ch = n_chunks * DORY2_GDP_V_HEADS_1423_SSOT;
+                    let wy_bf16_bytes = total_ch * (48 * 64 + 48 * 32 + 16 * 48) * 2;
+                    let wy_g_bytes = total_ch * 16 * 4;
+                    let kn_bytes = n_chunks * DORY2_GDP_K_HEADS_1423_SSOT * 48 * 64 * 2;
+                    let wy_bf16_ptr = self.wy_gdp_ws.ptr;
+                    let wy_g_ptr = wy_bf16_ptr + ((wy_bf16_bytes + 255) & !255) as u64;
+                    let kn_ptr = wy_g_ptr + ((wy_g_bytes + 255) & !255) as u64;
+                    let qn_ptr = kn_ptr + ((kn_bytes + 255) & !255) as u64;
+                    {
+                        let mut pco = conv_out_ptr;
+                        let mut pq = self.gdp_q_buf.ptr;
+                        let mut pk = self.gdp_k_buf.ptr;
+                        let mut pkn = kn_ptr;
+                        let mut pqn = qn_ptr;
+                        let mut pb = b as i32;
+                        let mut args: [*mut c_void; 6] = [
+                            (&mut pco as *mut CUdeviceptr).cast(),
+                            (&mut pq as *mut CUdeviceptr).cast(),
+                            (&mut pk as *mut CUdeviceptr).cast(),
+                            (&mut pkn as *mut CUdeviceptr).cast(),
+                            (&mut pqn as *mut CUdeviceptr).cast(),
+                            (&mut pb as *mut i32).cast(),
+                        ];
+                        unsafe {
+                            self.launch(
+                                self.fns.gdp_wy_norm_qk_f16,
+                                (DORY2_GDP_K_HEADS_1423_SSOT as u32, n_chunks as u32, 1),
+                                (128, 1, 1),
+                                &mut args,
+                                stream,
+                            )?;
+                        }
+                    }
+                    {
+                        let mut pco = conv_out_ptr;
+                        let mut pv = self.gdp_v_buf.ptr;
+                        let mut pa = self.gdp_a_buf.ptr;
+                        let mut pb_in = self.gdp_b_buf.ptr;
+                        let mut psa = ssm_a.ptr;
+                        let mut pdtb = ssm_dt_bias.ptr;
+                        let mut pkn = kn_ptr;
+                        let mut pqn = qn_ptr;
+                        let mut pws = wy_bf16_ptr;
+                        let mut pwg = wy_g_ptr;
+                        let mut pb = b as i32;
+                        let mut args: [*mut c_void; 11] = [
+                            (&mut pco as *mut CUdeviceptr).cast(),
+                            (&mut pv as *mut CUdeviceptr).cast(),
+                            (&mut pa as *mut CUdeviceptr).cast(),
+                            (&mut pb_in as *mut CUdeviceptr).cast(),
+                            (&mut psa as *mut CUdeviceptr).cast(),
+                            (&mut pdtb as *mut CUdeviceptr).cast(),
+                            (&mut pkn as *mut CUdeviceptr).cast(),
+                            (&mut pqn as *mut CUdeviceptr).cast(),
+                            (&mut pws as *mut CUdeviceptr).cast(),
+                            (&mut pwg as *mut CUdeviceptr).cast(),
+                            (&mut pb as *mut i32).cast(),
+                        ];
+                        unsafe {
+                            self.launch(
+                                self.fns.gdp_wy_prep_f16_c16,
+                                (DORY2_GDP_V_HEADS_1423_SSOT as u32, n_chunks as u32, 1),
+                                (128, 1, 1),
+                                &mut args,
+                                stream,
+                            )?;
+                        }
+                    }
+                    {
+                        let mut pkn = kn_ptr;
+                        let mut pqn = qn_ptr;
+                        let mut pws = wy_bf16_ptr;
+                        let mut pwg = wy_g_ptr;
+                        let mut pst = self.gdp_state[slot].ptr;
+                        let mut po = self.y_buf.ptr;
+                        let mut pb = b as i32;
+                        let mut args: [*mut c_void; 7] = [
+                            (&mut pkn as *mut CUdeviceptr).cast(),
+                            (&mut pqn as *mut CUdeviceptr).cast(),
+                            (&mut pws as *mut CUdeviceptr).cast(),
+                            (&mut pwg as *mut CUdeviceptr).cast(),
+                            (&mut pst as *mut CUdeviceptr).cast(),
+                            (&mut po as *mut CUdeviceptr).cast(),
+                            (&mut pb as *mut i32).cast(),
+                        ];
+                        unsafe {
+                            self.launch(
+                                self.fns.gdp_wy_scan_f16_c16,
+                                (DORY2_GDP_V_HEADS_1423_SSOT as u32, 2, 1),
+                                (128, 1, 1),
+                                &mut args,
+                                stream,
+                            )?;
+                        }
+                    }
+                } else {
+                    // Conv1d + SiLU + direct history write
+                    {
+                        let mut pv = self.gdp_v_buf.ptr;
+                        let mut pk = self.gdp_k_buf.ptr;
+                        let mut pq = self.gdp_q_buf.ptr;
+                        let mut pcw = ssm_conv1d_w.ptr;
+                        let mut pcs = self.conv_state[slot].ptr;
+                        let mut phc = hist_conv_ptr;
+                        let mut pb = b as i32;
+                        let mut phr = hist_rows;
+                        let mut args: [*mut c_void; 8] = [
+                            (&mut pv as *mut CUdeviceptr).cast(),
+                            (&mut pk as *mut CUdeviceptr).cast(),
+                            (&mut pq as *mut CUdeviceptr).cast(),
+                            (&mut pcw as *mut CUdeviceptr).cast(),
+                            (&mut pcs as *mut CUdeviceptr).cast(),
+                            (&mut phc as *mut CUdeviceptr).cast(),
+                            (&mut pb as *mut i32).cast(),
+                            (&mut phr as *mut i32).cast(),
+                        ];
+                        unsafe {
+                            self.launch(
+                                self.fns.conv1d_silu_batch_f32,
+                                ((DORY2_CONV_CH as u32).div_ceil(256), 1, 1),
+                                (256, 1, 1),
+                                &mut args,
+                                stream,
+                            )?;
+                        }
+                    }
+                    // 3-Householder rectangular GDP (`96`-CTA default or `#1452` Track 3 `192`-CTA candidate)
+                    {
+                        let mut pq = self.gdp_q_buf.ptr;
+                        let mut pk = self.gdp_k_buf.ptr;
+                        let mut pv = self.gdp_v_buf.ptr;
+                        let mut pa = self.gdp_a_buf.ptr;
+                        let mut pb_in = self.gdp_b_buf.ptr;
+                        let mut psa = ssm_a.ptr;
+                        let mut pdtb = ssm_dt_bias.ptr;
+                        let mut pst = self.gdp_state[slot].ptr;
+                        let mut phs = hist_gdp_ptr;
+                        let mut po = self.y_buf.ptr;
+                        let mut pb = b as i32;
+                        let mut phr = hist_rows;
+                        let mut args: [*mut c_void; 12] = [
+                            (&mut pq as *mut CUdeviceptr).cast(),
+                            (&mut pk as *mut CUdeviceptr).cast(),
+                            (&mut pv as *mut CUdeviceptr).cast(),
+                            (&mut pa as *mut CUdeviceptr).cast(),
+                            (&mut pb_in as *mut CUdeviceptr).cast(),
+                            (&mut psa as *mut CUdeviceptr).cast(),
+                            (&mut pdtb as *mut CUdeviceptr).cast(),
+                            (&mut pst as *mut CUdeviceptr).cast(),
+                            (&mut phs as *mut CUdeviceptr).cast(),
+                            (&mut po as *mut CUdeviceptr).cast(),
+                            (&mut pb as *mut i32).cast(),
+                            (&mut phr as *mut i32).cast(),
+                        ];
+                        let (gdp_fn, gdp_gx) = if self.use_gdp_192cta {
+                            (
+                                self.fns.gdp_rect_3h_192cta_f32,
+                                (DORY2_GDP_V_HEADS_1423_SSOT * 2) as u32,
+                            )
+                        } else {
+                            (
+                                self.fns.gdp_rect_3h_f32,
+                                DORY2_GDP_V_HEADS_1423_SSOT as u32,
+                            )
+                        };
+                        unsafe {
+                            self.launch(gdp_fn, (gdp_gx, 1, 1), (32, 1, 1), &mut args, stream)?;
+                        }
                     }
                 }
-                // 3-Householder rectangular GDP (`#1445` K-contiguous `[96][32][64]` + `#1440` direct hist)
-                {
-                    let mut pq = self.gdp_q_buf.ptr;
-                    let mut pk = self.gdp_k_buf.ptr;
-                    let mut pv = self.gdp_v_buf.ptr;
-                    let mut pa = self.gdp_a_buf.ptr;
-                    let mut pb_in = self.gdp_b_buf.ptr;
-                    let mut psa = ssm_a.ptr;
-                    let mut pdtb = ssm_dt_bias.ptr;
-                    let mut pst = self.gdp_state[slot].ptr;
-                    let mut phs = hist_gdp_ptr;
-                    let mut po = self.y_buf.ptr;
-                    let mut pb = b as i32;
-                    let mut phr = hist_rows;
-                    let mut args: [*mut c_void; 12] = [
-                        (&mut pq as *mut CUdeviceptr).cast(),
-                        (&mut pk as *mut CUdeviceptr).cast(),
-                        (&mut pv as *mut CUdeviceptr).cast(),
-                        (&mut pa as *mut CUdeviceptr).cast(),
-                        (&mut pb_in as *mut CUdeviceptr).cast(),
-                        (&mut psa as *mut CUdeviceptr).cast(),
-                        (&mut pdtb as *mut CUdeviceptr).cast(),
-                        (&mut pst as *mut CUdeviceptr).cast(),
-                        (&mut phs as *mut CUdeviceptr).cast(),
-                        (&mut po as *mut CUdeviceptr).cast(),
-                        (&mut pb as *mut i32).cast(),
-                        (&mut phr as *mut i32).cast(),
-                    ];
-                    unsafe {
-                        self.launch(
-                            self.fns.gdp_rect_3h_f32,
-                            (DORY2_GDP_V_HEADS_1423_SSOT as u32, 1, 1),
-                            (32, 1, 1),
-                            &mut args,
-                            stream,
-                        )?;
-                    }
-                }
-                // Fused Inner-gated Group RMSNorm + Q8 quantization (for Q8 `o_proj`)
-                let o_is_q8 = matches!(o_proj, Dory2Linear::Q8Split { .. });
+                // Fused Inner-gated Group RMSNorm + optional Q8 quant (`!use_lt`)
+                let o_is_q8 = matches!(o_proj, Dory2Linear::Q8Split { .. }) && !use_lt;
                 {
                     let mut po = self.y_buf.ptr;
                     let mut pz = self.gdp_z_buf.ptr;
@@ -1883,18 +2072,21 @@ impl Dory2GpuEngine {
                             w_scale_f16: wqs,
                             n_out: 3072,
                             k_in: 3072,
+                            ..
                         },
                         Dory2Linear::Q8Split {
                             w_i8: wk,
                             w_scale_f16: wks,
                             n_out: 1024,
                             k_in: 3072,
+                            ..
                         },
                         Dory2Linear::Q8Split {
                             w_i8: wv,
                             w_scale_f16: wvs,
                             n_out: 1024,
                             k_in: 3072,
+                            ..
                         },
                     ) if b <= DORY2_MAX_VERIFY_B => {
                         let mut p_wq = wq.ptr;
@@ -2005,7 +2197,7 @@ impl Dory2GpuEngine {
                         )?;
                     }
                 }
-                // `#1447` Prefill BF16 TC FA2 (`B >= 16`) vs `#1441` 4-Warp Multi-Key / Split-KV
+                // `#1452` Prefill `BQ=64` BF16 TC FA2 (`B >= 16`) vs GQA-3 `uint4` Dynamic Split-KV
                 if b >= 16 && d_pos_ptr == 0 {
                     let mut pq = self.attn_q_buf.ptr;
                     let mut pkc = self.k_cache[slot].ptr;
@@ -2023,10 +2215,10 @@ impl Dory2GpuEngine {
                     ];
                     unsafe {
                         self.launch(
-                            self.fns.nope_gqa_prefill_tc_f32,
+                            self.fns.nope_gqa_prefill_tc_bq64_f32,
                             (
                                 DORY2_ATTN_HEADS_1423_SSOT as u32,
-                                (b as u32).div_ceil(16),
+                                (b as u32).div_ceil(64),
                                 1,
                             ),
                             (128, 1, 1),
@@ -2034,9 +2226,71 @@ impl Dory2GpuEngine {
                             stream,
                         )?;
                     }
+                } else if self.use_gqa3_splitkv && b <= DORY2_MAX_VERIFY_B {
+                    let splits = dory2_gqa3_splits_for_tier_1452_ir(gqa_tier as u64) as i32;
+                    {
+                        let mut pq = self.attn_q_buf.ptr;
+                        let mut pkc = self.k_cache[slot].ptr;
+                        let mut pvc = self.v_cache[slot].ptr;
+                        let mut ppo = self.gqa_part_o.ptr;
+                        let mut ppml = self.gqa_part_ml.ptr;
+                        let mut pdo = self.y_buf.ptr;
+                        let mut pdp = d_pos_ptr;
+                        let mut poff = pos_offset;
+                        let mut psp = splits;
+                        let mut pb = b as i32;
+                        let mut args: [*mut c_void; 10] = [
+                            (&mut pq as *mut CUdeviceptr).cast(),
+                            (&mut pkc as *mut CUdeviceptr).cast(),
+                            (&mut pvc as *mut CUdeviceptr).cast(),
+                            (&mut ppo as *mut CUdeviceptr).cast(),
+                            (&mut ppml as *mut CUdeviceptr).cast(),
+                            (&mut pdo as *mut CUdeviceptr).cast(),
+                            (&mut pdp as *mut CUdeviceptr).cast(),
+                            (&mut poff as *mut i32).cast(),
+                            (&mut psp as *mut i32).cast(),
+                            (&mut pb as *mut i32).cast(),
+                        ];
+                        unsafe {
+                            self.launch(
+                                self.fns.nope_gqa3_splitkv_u4_f32,
+                                (
+                                    DORY2_ATTN_KV_HEADS_1423_SSOT as u32,
+                                    splits as u32,
+                                    b as u32,
+                                ),
+                                (128, 1, 1),
+                                &mut args,
+                                stream,
+                            )?;
+                        }
+                    }
+                    if splits > 1 {
+                        let mut ppo = self.gqa_part_o.ptr;
+                        let mut ppml = self.gqa_part_ml.ptr;
+                        let mut po = self.y_buf.ptr;
+                        let mut psp = splits;
+                        let mut pb = b as i32;
+                        let mut args: [*mut c_void; 5] = [
+                            (&mut ppo as *mut CUdeviceptr).cast(),
+                            (&mut ppml as *mut CUdeviceptr).cast(),
+                            (&mut po as *mut CUdeviceptr).cast(),
+                            (&mut psp as *mut i32).cast(),
+                            (&mut pb as *mut i32).cast(),
+                        ];
+                        unsafe {
+                            self.launch(
+                                self.fns.nope_gqa_splitkv_merge_f32,
+                                (DORY2_ATTN_HEADS_1423_SSOT as u32, b as u32, 1),
+                                (128, 1, 1),
+                                &mut args,
+                                stream,
+                            )?;
+                        }
+                    }
                 } else if gqa_tier > 0 && b <= DORY2_MAX_VERIFY_B {
                     let splits = DORY2_GQA_MAX_SPLITS_1447_SSOT as i32;
-                    let chunk_size = if gqa_tier == 1 { 512i32 } else { 2048i32 };
+                    let chunk_size = if gqa_tier <= 2 { 512i32 } else { 2048i32 };
                     {
                         let mut pq = self.attn_q_buf.ptr;
                         let mut pkc = self.k_cache[slot].ptr;
@@ -2144,8 +2398,14 @@ impl Dory2GpuEngine {
                     0,
                     mixer_u_prequantized,
                 )?;
-                let down_is_q8 = matches!(down_proj, Dory2Linear::Q8Split { .. });
-                if down_is_q8 {
+                let down_is_q8 = matches!(down_proj, Dory2Linear::Q8Split { .. }) && !use_lt;
+                if use_lt {
+                    if use_fp8 {
+                        self.convert_f32_to_fp8_scratch(self.mlp_mid_buf.ptr, b * DORY2_FFN, true)?;
+                    } else {
+                        self.convert_relu2_to_bf16_scratch(self.mlp_mid_buf.ptr, b * DORY2_FFN)?;
+                    }
+                } else if down_is_q8 {
                     let n_blks = DORY2_FFN / DORY2_Q8_BLOCK_1423_SSOT;
                     let gx = (n_blks as u32).div_ceil(8);
                     let mut pm = self.mlp_mid_buf.ptr;
@@ -2193,7 +2453,7 @@ impl Dory2GpuEngine {
                     out_gate_ptr,
                     b,
                     accum_mode,
-                    down_is_q8,
+                    down_is_q8 || use_lt,
                 )?;
             }
         }
@@ -2295,6 +2555,9 @@ impl Dory2GpuEngine {
         let bytes = unsafe {
             core::slice::from_raw_parts(ids_i32.as_ptr().cast::<u8>(), ids_i32.len() * 4)
         };
+        // Ensure prior chunk on non-blocking `compute_stream` has consumed `tok_ids_dev`
+        // before legacy-stream HtoD overwrites it (`#1452` multi-chunk stream-ordering fix!).
+        self.ctx.sync_compute()?;
         self.tok_ids_dev.copy_from_host_bytes_fenced(bytes)?;
         self.run_input_block_dev(
             self.tok_ids_dev.ptr,
@@ -2408,46 +2671,72 @@ impl Dory2GpuEngine {
 
             // State update logits + Seam Exit into `self.state_s_buf`
             if b >= 16 {
-                let mut pw = self.seams.state_update_w.ptr;
-                let mut pbias = self.seams.state_update_b.ptr;
-                let mut px = self.x_in_buf.ptr;
-                let mut pg: CUdeviceptr = 0;
-                let mut po = self.y_buf.ptr;
-                let mut pb = b as i32;
-                let mut pn = DORY2_D as i32;
-                let mut pk = DORY2_D as i32;
-                let mut pam = 0i32;
-                let mut args: [*mut c_void; 9] = [
-                    (&mut pw as *mut CUdeviceptr).cast(),
-                    (&mut pbias as *mut CUdeviceptr).cast(),
-                    (&mut px as *mut CUdeviceptr).cast(),
-                    (&mut pg as *mut CUdeviceptr).cast(),
-                    (&mut po as *mut CUdeviceptr).cast(),
-                    (&mut pb as *mut i32).cast(),
-                    (&mut pn as *mut i32).cast(),
-                    (&mut pk as *mut i32).cast(),
-                    (&mut pam as *mut i32).cast(),
-                ];
-                unsafe {
-                    self.launch(
-                        self.fns.bf16_tc_gemm_f32,
-                        ((DORY2_D as u32).div_ceil(64), (b as u32).div_ceil(64), 1),
-                        (256, 1, 1),
-                        &mut args,
-                        stream,
-                    )?;
+                let mut used_lt_upd = false;
+                if b >= 128 {
+                    if let Some(ref lt) = self.cublaslt {
+                        self.convert_f32_to_bf16_scratch(self.x_in_buf.ptr, b * DORY2_D)?;
+                        lt.gemm_bf16_f32(
+                            self.seams.state_update_w.ptr,
+                            self.x_bf16_scratch.ptr,
+                            self.y_buf.ptr,
+                            b,
+                            DORY2_D,
+                            DORY2_D,
+                            0.0_f32,
+                            self.cublaslt_ws.ptr,
+                            stream,
+                        )?;
+                        used_lt_upd = true;
+                    }
+                }
+                if !used_lt_upd {
+                    let mut pw = self.seams.state_update_w.ptr;
+                    let mut pbias = self.seams.state_update_b.ptr;
+                    let mut px = self.x_in_buf.ptr;
+                    let mut pg: CUdeviceptr = 0;
+                    let mut po = self.y_buf.ptr;
+                    let mut pb = b as i32;
+                    let mut pn = DORY2_D as i32;
+                    let mut pk = DORY2_D as i32;
+                    let mut pam = 0i32;
+                    let mut args: [*mut c_void; 9] = [
+                        (&mut pw as *mut CUdeviceptr).cast(),
+                        (&mut pbias as *mut CUdeviceptr).cast(),
+                        (&mut px as *mut CUdeviceptr).cast(),
+                        (&mut pg as *mut CUdeviceptr).cast(),
+                        (&mut po as *mut CUdeviceptr).cast(),
+                        (&mut pb as *mut i32).cast(),
+                        (&mut pn as *mut i32).cast(),
+                        (&mut pk as *mut i32).cast(),
+                        (&mut pam as *mut i32).cast(),
+                    ];
+                    unsafe {
+                        self.launch(
+                            self.fns.bf16_tc_gemm_f32,
+                            ((DORY2_D as u32).div_ceil(64), (b as u32).div_ceil(64), 1),
+                            (256, 1, 1),
+                            &mut args,
+                            stream,
+                        )?;
+                    }
                 }
                 let mut ps = self.state_s_buf.ptr;
                 let mut pr = self.x_buf.ptr;
                 let mut pu = self.y_buf.ptr;
+                let mut pubias: CUdeviceptr = if used_lt_upd {
+                    self.seams.state_update_b.ptr
+                } else {
+                    0
+                };
                 let mut pa = self.seams.state_alpha_sp.ptr;
                 let mut pex = self.seams.exit_gate.ptr + off_d;
                 let mut pb2 = b as i32;
                 let mut pd = DORY2_D as i32;
-                let mut args2: [*mut c_void; 7] = [
+                let mut args2: [*mut c_void; 8] = [
                     (&mut ps as *mut CUdeviceptr).cast(),
                     (&mut pr as *mut CUdeviceptr).cast(),
                     (&mut pu as *mut CUdeviceptr).cast(),
+                    (&mut pubias as *mut CUdeviceptr).cast(),
                     (&mut pa as *mut CUdeviceptr).cast(),
                     (&mut pex as *mut CUdeviceptr).cast(),
                     (&mut pb2 as *mut i32).cast(),
@@ -2632,96 +2921,6 @@ impl Dory2GpuEngine {
         let mut out = vec![0.0_f32; DORY2_VOCAB];
         self.logits_buf.copy_to_host_f32(&mut out)?;
         Ok(out)
-    }
-
-    /// Prefill only `tail_tokens` starting at `start_offset` (used by `Dory2PrefixCache` partial hits).
-    pub fn prefill_tail_tokens(
-        &mut self,
-        tail_tokens: &[u32],
-        start_offset: usize,
-        sync_draft_bank: bool,
-    ) -> Result<u32, String> {
-        if tail_tokens.is_empty() {
-            return Err("Dory2 prefill_tail_tokens: empty tail".into());
-        }
-        if start_offset + tail_tokens.len() >= self.max_ctx {
-            return Err(format!(
-                "prompt len {} exceeds max_ctx {}",
-                start_offset + tail_tokens.len(),
-                self.max_ctx
-            ));
-        }
-        let mut offset = 0usize;
-        while offset < tail_tokens.len() {
-            let chunk = (tail_tokens.len() - offset).min(DORY2_MAX_BATCH);
-            let is_last = offset + chunk == tail_tokens.len();
-            let abs_pos = start_offset + offset;
-            let tier = if chunk >= 16 {
-                0
-            } else {
-                Self::gqa_tier_for_pos(abs_pos)
-            };
-            self.run_input_block(
-                &tail_tokens[offset..offset + chunk],
-                self.h_in_buf.ptr,
-                abs_pos,
-                tier,
-                None,
-            )?;
-            self.run_recurrent_and_output_dev(
-                self.h_in_buf.ptr,
-                chunk,
-                0,
-                abs_pos as i32,
-                tier,
-                false,
-                self.num_loops,
-                None,
-                false,
-                is_last,
-            )?;
-            if sync_draft_bank
-                && dory2_loop_draft_enabled_1423_ir(
-                    self.num_loops as u64,
-                    self.draft_loops as u64,
-                    true,
-                )
-            {
-                self.run_recurrent_and_output_dev(
-                    self.h_in_buf.ptr,
-                    chunk,
-                    0,
-                    abs_pos as i32,
-                    tier,
-                    true,
-                    self.draft_loops,
-                    None,
-                    false,
-                    false,
-                )?;
-            }
-            offset += chunk;
-        }
-        self.pos = start_offset + tail_tokens.len();
-        Ok(self.argmax_logits_rows(1)?[0])
-    }
-
-    /// Prefill prompt tokens into Target (and Draft 1-loop bank if `sync_draft_bank` is true)
-    /// and return the greedy first generated token.
-    pub fn prefill_tokens(&mut self, tokens: &[u32], sync_draft_bank: bool) -> Result<u32, String> {
-        if tokens.is_empty() {
-            return Err("Dory2 prefill_tokens: empty prompt".into());
-        }
-        if tokens.len() >= self.max_ctx {
-            return Err(format!(
-                "prompt len {} exceeds max_ctx {}",
-                tokens.len(),
-                self.max_ctx
-            ));
-        }
-        self.reset()?;
-        self.last_prompt_tokens = tokens.to_vec();
-        self.prefill_tail_tokens(tokens, 0, sync_draft_bank)
     }
 
     #[inline]
@@ -3346,319 +3545,3 @@ impl Dory2GpuEngine {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Issue `#1423`: CPU Red->Green verification of Lean 4 SSOT slot disjointness, `K=1..4`
-    /// loop admission, `Solo` auto-degradation, GGUF decay sign contract, and XML tool-call parsing.
-    #[test]
-    fn red_green_1423_dory2_ssot_disjoint_and_xml_parser() {
-        assert!(!dory2_valid_num_loops_1423_ir(0));
-        for k in 1u64..=4 {
-            assert!(dory2_valid_num_loops_1423_ir(k));
-            assert_eq!(dory2_logical_layers_1423_ir(k), 28 + 24 * k);
-        }
-        assert!(!dory2_valid_num_loops_1423_ir(5));
-        assert!(!dory2_loop_draft_enabled_1423_ir(1, 1, true));
-        assert!(dory2_loop_draft_enabled_1423_ir(4, 1, true));
-        assert!(!dory2_loop_draft_enabled_1423_ir(4, 1, false));
-        assert!(!dory2_gdp_needs_neg_exp_1423_ir(true));
-        assert!(dory2_gdp_needs_neg_exp_1423_ir(false));
-
-        // Exhaustive slot disjointness check across K=1..4, per_loop & last_loop
-        for nl in 1u64..=4 {
-            let mut tgt_gdp = std::collections::HashSet::new();
-            let mut drf_gdp = std::collections::HashSet::new();
-            for lk in 0..nl {
-                for loc in 0u64..11 {
-                    let s = dory2_gdp_slot_idx_1423_ir(false, 1, loc, lk, nl);
-                    assert!((6..56).contains(&s));
-                    assert!(
-                        tgt_gdp.insert(s),
-                        "GDP recurrent collision nl={nl} lk={lk} loc={loc}"
-                    );
-                }
-            }
-            for loc in 0u64..6 {
-                let s = dory2_gdp_slot_idx_1423_ir(false, 2, loc, 0, nl);
-                assert!((6..56).contains(&s));
-                assert!(tgt_gdp.insert(s));
-            }
-            for loc in 0u64..11 {
-                let s = dory2_gdp_slot_idx_1423_ir(true, 1, loc, 0, nl);
-                assert!((56..73).contains(&s));
-                assert!(drf_gdp.insert(s));
-            }
-            for loc in 0u64..6 {
-                let s = dory2_gdp_slot_idx_1423_ir(true, 2, loc, 0, nl);
-                assert!((56..73).contains(&s));
-                assert!(drf_gdp.insert(s));
-            }
-            assert!(tgt_gdp.is_disjoint(&drf_gdp));
-
-            for last_loop in [false, true] {
-                for lk in 0..nl {
-                    for loc in 0u64..3 {
-                        let ts = dory2_attn_slot_idx_1423_ir(false, last_loop, 1, loc, lk, nl);
-                        let ds = dory2_attn_slot_idx_1423_ir(true, last_loop, 1, loc, 0, nl);
-                        assert!((2..15).contains(&ts));
-                        assert!((15..19).contains(&ds));
-                        if last_loop {
-                            assert_eq!(ts, 2 + loc);
-                        }
-                    }
-                }
-            }
-        }
-
-        // XML tool-call parser verification
-        let sample = "Checking weather.\n<tool_call>\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>";
-        let (vis, calls) = parse_dory2_xml_tool_calls(sample);
-        assert_eq!(vis, "Checking weather.");
-        assert_eq!(calls.len(), 1);
-        assert!(calls[0].contains("\"name\":\"get_weather\""));
-        assert!(calls[0].contains("Tokyo"));
-        assert!(calls[0].contains("3"));
-    }
-
-    /// Issue `#1423`: Standalone GPU 4-tool `compute-sanitizer` (green + planted OOB red `rc==77`)
-    /// + `Solo(K) == loop_draft(d=1 -> K)` `0-ULP` parity + `Q8_K_XL` vs `BF16` KLD + `N=6` ABBA!
-    #[test]
-    #[ignore = "Requires physical Blackwell GPU + Dory2.0-4B GGUF weights (#1423)"]
-    fn gpu_1423_dory2_verify_sanitizer_0ulp_and_abba() {
-        let model_path = std::env::var("DORY2_TEST_GGUF").unwrap_or_else(|_| {
-            "./weights/dory2.0-4b-gguf/NVIDIA-Nemotron-Labs-Dory2.0-4B-Q8_K_XL.gguf".to_string()
-        });
-        let mode = std::env::var("DORY2_1423_MODE").unwrap_or_else(|_| "all".to_string());
-        let max_ctx: usize = std::env::var("DORY2_1423_CTX")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(4096);
-
-        if mode == "plant_oob" {
-            let ctx = CudaContextHandle::init(0).expect("ctx");
-            let fns = Dory2KernelFns::compile(&ctx).expect("compile");
-            let buf = DeviceBuf::alloc_zeroed(&ctx, 256 * 4).unwrap();
-            let mut p = buf.ptr;
-            let mut tot = 272i32; // 16 floats past exact 1024 B buffer -> rc == 77!
-            let mut args: [*mut c_void; 2] = [
-                (&mut p as *mut CUdeviceptr).cast(),
-                (&mut tot as *mut i32).cast(),
-            ];
-            unsafe {
-                let _ = (ctx.api.cuLaunchKernel)(
-                    fns.relu2_f32,
-                    2,
-                    1,
-                    1,
-                    256,
-                    1,
-                    1,
-                    0,
-                    ctx.compute_stream,
-                    args.as_mut_ptr(),
-                    core::ptr::null_mut(),
-                );
-                let _ = ctx.sync_compute();
-            }
-            return;
-        }
-
-        let mut eng =
-            Dory2GpuEngine::load_from_path(Path::new(&model_path), max_ctx).expect("load dory2");
-        let prompt = eng.tokenizer().encode_chat_prompt(
-            "Solve step by step: what is 17 * 23 + 19? Give a concise answer.",
-            false,
-        );
-        let cancel = AtomicBool::new(false);
-
-        if mode == "sanitizer" {
-            let san_k: usize = std::env::var("DORY2_1423_SAN_K")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(4);
-            let san_gen: usize = std::env::var("DORY2_1423_SAN_GEN")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(12);
-            let san_prompt: Vec<u32> = if san_gen <= 4 {
-                prompt[..prompt.len().min(4)].to_vec()
-            } else {
-                prompt.clone()
-            };
-            eng.set_num_loops(san_k).unwrap();
-            let first = eng.prefill_tokens(&san_prompt, true).expect("prefill");
-            let (out, _, st) = eng
-                .decode_loop_draft_streaming(first, san_gen, 2, &DORY2_STOP_TOKENS, &cancel, |_| {})
-                .expect("decode");
-            eprintln!(
-                "[#1423 SANITIZER] PASS: k={san_k} emitted={} rounds={} accepted={}/{}",
-                out.len(),
-                st.verify_rounds,
-                st.total_accepted,
-                st.total_drafted
-            );
-            return;
-        }
-
-        // 1. Verify K=1,2,3,4 generation + Solo(K) == loop_draft(d=1 -> K) 0-ULP parity
-        for k in [1usize, 2, 3, 4] {
-            eng.set_num_loops(k).unwrap();
-            let f_solo = eng.prefill_tokens(&prompt, false).expect("solo prefill");
-            let mut solo_ids = vec![f_solo];
-            let mut cur = f_solo;
-            for _ in 1..32 {
-                if DORY2_STOP_TOKENS.contains(&cur) {
-                    break;
-                }
-                cur = eng.forward_token(cur).expect("solo step");
-                if DORY2_STOP_TOKENS.contains(&cur) {
-                    break;
-                }
-                solo_ids.push(cur);
-            }
-            let text_k = eng.tokenizer().decode(&solo_ids);
-            eprintln!(
-                "[#1423 K={k} Solo] len={} text={:?}",
-                solo_ids.len(),
-                text_k
-            );
-
-            if k >= 2 {
-                let f_spec = eng.prefill_tokens(&prompt, true).expect("spec prefill");
-                assert_eq!(f_solo, f_spec, "K={k} first token mismatch");
-                let (spec_ids, _, st) = eng
-                    .decode_loop_draft_streaming(f_spec, 32, 4, &DORY2_STOP_TOKENS, &cancel, |_| {})
-                    .expect("spec decode");
-                let exact = solo_ids == spec_ids;
-                eprintln!(
-                    "[#1423 K={k} loop_draft] len={} exact_0ulp={} accepted={}/{} (avg_accept={:.2})",
-                    spec_ids.len(),
-                    exact,
-                    st.total_accepted,
-                    st.total_drafted,
-                    if st.verify_rounds > 0 {
-                        st.total_accepted as f64 / st.verify_rounds as f64
-                    } else {
-                        0.0
-                    }
-                );
-                assert_eq!(solo_ids, spec_ids, "K={k} Solo != loop_draft!");
-            }
-        }
-
-        // 2. Optional BF16 vs Q8_K_XL KLD parity check
-        if let Ok(bf16_path) = std::env::var("DORY2_BF16_GGUF") {
-            let mut eng_bf16 = Dory2GpuEngine::load_from_path(Path::new(&bf16_path), 1024)
-                .expect("load bf16 dory2");
-            for k in [1usize, 4] {
-                eng.set_num_loops(k).unwrap();
-                eng_bf16.set_num_loops(k).unwrap();
-                let t_q8 = eng.prefill_tokens(&prompt, false).unwrap();
-                let l_q8 = eng.read_last_logits().unwrap();
-                let t_bf = eng_bf16.prefill_tokens(&prompt, false).unwrap();
-                let l_bf = eng_bf16.read_last_logits().unwrap();
-                let log_softmax = |v: &[f32]| -> Vec<f64> {
-                    let m = v.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
-                    let sum: f64 = v.iter().map(|&x| ((x as f64) - m).exp()).sum();
-                    let lse = m + sum.ln();
-                    v.iter().map(|&x| (x as f64) - lse).collect()
-                };
-                let lp = log_softmax(&l_bf);
-                let lq = log_softmax(&l_q8);
-                let kld: f64 = lp
-                    .iter()
-                    .zip(lq.iter())
-                    .map(|(&p, &q)| p.exp() * (p - q))
-                    .sum();
-                eprintln!(
-                    "[#1423 KLD K={k}] bf16_top1={t_bf} q8_top1={t_q8} match={} KLD={kld:.6}",
-                    t_bf == t_q8
-                );
-                assert!(kld < 0.01, "K={k} Q8_K_XL vs BF16 KLD too high: {kld}");
-            }
-        }
-
-        // 3. Interleaved N=6 ABBA: K=4 Solo vs loop_draft (`gamma=4`)
-        let gen_len = 128usize;
-        let pairs = 6usize;
-        eng.set_num_loops(4).unwrap();
-        let long_prompt = eng.tokenizer().encode_chat_prompt(
-            "Write a clean, well-structured JSON API schema for a banking transaction service with accounts, transfers, and audit logs, followed by a brief explanation.",
-            false,
-        );
-        let run_solo = |e: &mut Dory2GpuEngine| -> (f64, usize) {
-            let f = e.prefill_tokens(&long_prompt, false).unwrap();
-            let t0 = Instant::now();
-            let mut cur = f;
-            let mut n = 1usize;
-            for _ in 1..gen_len {
-                if DORY2_STOP_TOKENS.contains(&cur) {
-                    break;
-                }
-                cur = e.forward_token(cur).unwrap();
-                if DORY2_STOP_TOKENS.contains(&cur) {
-                    break;
-                }
-                n += 1;
-            }
-            (n as f64 / t0.elapsed().as_secs_f64(), n)
-        };
-        let run_spec = |e: &mut Dory2GpuEngine| -> (f64, usize, Dory2SpecStats) {
-            let f = e.prefill_tokens(&long_prompt, true).unwrap();
-            let t0 = Instant::now();
-            let (out, _, st) = e
-                .decode_loop_draft_streaming(f, gen_len, 4, &DORY2_STOP_TOKENS, &cancel, |_| {})
-                .unwrap();
-            (out.len() as f64 / t0.elapsed().as_secs_f64(), out.len(), st)
-        };
-        let _ = run_solo(&mut eng);
-        let _ = run_spec(&mut eng);
-        let mut a_v = Vec::new();
-        let mut b_v = Vec::new();
-        let mut wins = 0usize;
-        let mut last_st = Dory2SpecStats::default();
-        for p in 0..pairs {
-            let (ta, tb) = if p % 2 == 0 {
-                let (a, _) = run_solo(&mut eng);
-                let (b, _, st) = run_spec(&mut eng);
-                last_st = st;
-                (a, b)
-            } else {
-                let (b, _, st) = run_spec(&mut eng);
-                let (a, _) = run_solo(&mut eng);
-                last_st = st;
-                (a, b)
-            };
-            if tb > ta {
-                wins += 1;
-            }
-            a_v.push(ta);
-            b_v.push(tb);
-        }
-        a_v.sort_by(|x, y| x.total_cmp(y));
-        b_v.sort_by(|x, y| x.total_cmp(y));
-        let med_a = 0.5 * (a_v[pairs / 2 - 1] + a_v[pairs / 2]);
-        let med_b = 0.5 * (b_v[pairs / 2 - 1] + b_v[pairs / 2]);
-        let step_ms = if last_st.verify_rounds > 0 {
-            (last_st.draft_ms + last_st.verify_ms + last_st.rollback_ms)
-                / last_st.verify_rounds as f64
-        } else {
-            0.0
-        };
-        let avg_emit = if last_st.verify_rounds > 0 {
-            (last_st.total_emitted.saturating_sub(1)) as f64 / last_st.verify_rounds as f64
-        } else {
-            0.0
-        };
-        eprintln!(
-            "[#1423 ABBA K=4 N={pairs}] Solo={med_a:.2} tok/s -> loop_draft(d=1,g=4)={med_b:.2} tok/s ({:+.2}%, {:.2}x, {wins}/{pairs} wins) | step_ms={step_ms:.2} (draft={:.2}, verify={:.2}, rb={:.2}) avg_emit={avg_emit:.2} tok/rnd",
-            (med_b - med_a) / med_a * 100.0,
-            med_b / med_a,
-            last_st.draft_ms / last_st.verify_rounds.max(1) as f64,
-            last_st.verify_ms / last_st.verify_rounds.max(1) as f64,
-            last_st.rollback_ms / last_st.verify_rounds.max(1) as f64,
-        );
-    }
-}

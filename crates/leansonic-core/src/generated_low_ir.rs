@@ -3097,6 +3097,38 @@ pub const fn dory2_prefix_tier_select_1447v2_ir(full_bytes: u64, input14_bytes: 
     (if ((full_bytes) <= (budget_bytes)) { 2u64 } else { (if ((input14_bytes) <= (budget_bytes)) { 1u64 } else { 0u64 }) })
 }
 
+/// Lean #1452 LowRustIR: dynamic Prefill chunk size (`512/1024/2048/4096`) from free VRAM and `max_ctx`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_select_prefill_chunk_1452_ir(free_vram_bytes: u64, max_ctx: u64) -> u64 {
+    (if (((6442450944u64) <= (free_vram_bytes)) && ((4096u64) <= (max_ctx))) { 4096u64 } else { (if (((3221225472u64) <= (free_vram_bytes)) && ((2048u64) <= (max_ctx))) { 2048u64 } else { (if (((1610612736u64) <= (free_vram_bytes)) && ((1024u64) <= (max_ctx))) { 1024u64 } else { 512u64 }) }) })
+}
+
+/// Lean #1452 LowRustIR: number of `C = 16`-token WY-GDP chunks `ceil(b / 16)`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_wy_num_chunks_1452_ir(b: u64) -> u64 {
+    (match ((b).saturating_add(15u64)).checked_div(16u64) { Some(v) => v, None => 0u64 })
+}
+
+/// Lean #1452 LowRustIR: CUDA-Graph GQA-3 Split-KV tier (`0..3`) for sequence position.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_gqa3_tier_for_pos_1452_ir(pos: u64) -> u64 {
+    (if ((pos) < (512u64)) { 0u64 } else { (if ((pos) < (2048u64)) { 1u64 } else { (if ((pos) < (8192u64)) { 2u64 } else { 3u64 }) }) })
+}
+
+/// Lean #1452 LowRustIR: GQA-3 Split-KV split count (`1, 8, 16, 32`) for tier `0..3`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_gqa3_splits_for_tier_1452_ir(tier: u64) -> u64 {
+    (if ((tier) == (0u64)) { 1u64 } else { (if ((tier) == (1u64)) { 8u64 } else { (if ((tier) == (2u64)) { 16u64 } else { 32u64 }) }) })
+}
+
 /// Lean #1425 LowRustIR: select closed chunk mode (0=CONST, 1=HUFF iff huff<raw, 2=RAW).
 #[inline]
 #[rustfmt::skip]
