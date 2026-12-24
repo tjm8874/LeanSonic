@@ -180,9 +180,12 @@ impl CublasLtBf16 {
                 return None;
             }
             let mut op_desc: CublasLtMatmulDesc = core::ptr::null_mut();
-            if !mg_cublas_ok_1236_ir(
-                desc_create(&mut op_desc, CUBLAS_COMPUTE_32F_SSOT, CUDA_R_32F_SSOT) as u64,
-            ) {
+            if !mg_cublas_ok_1236_ir(desc_create(
+                &mut op_desc,
+                CUBLAS_COMPUTE_32F_SSOT,
+                CUDA_R_32F_SSOT,
+            ) as u64)
+            {
                 lt_destroy(handle);
                 return None;
             }
@@ -226,14 +229,17 @@ impl CublasLtBf16 {
             }
 
             let mut fp8_op_desc: CublasLtMatmulDesc = core::ptr::null_mut();
-            let fp8_ok = mg_cublas_ok_1236_ir(
-                desc_create(&mut fp8_op_desc, CUBLAS_COMPUTE_32F_SSOT, CUDA_R_32F_SSOT) as u64,
-            ) && mg_cublas_ok_1236_ir(desc_set_attr(
-                fp8_op_desc,
-                CUBLASLT_MATMUL_DESC_TRANSA_SSOT,
-                (&op_a as *const i32).cast(),
-                core::mem::size_of::<i32>(),
+            let fp8_ok = mg_cublas_ok_1236_ir(desc_create(
+                &mut fp8_op_desc,
+                CUBLAS_COMPUTE_32F_SSOT,
+                CUDA_R_32F_SSOT,
             ) as u64)
+                && mg_cublas_ok_1236_ir(desc_set_attr(
+                    fp8_op_desc,
+                    CUBLASLT_MATMUL_DESC_TRANSA_SSOT,
+                    (&op_a as *const i32).cast(),
+                    core::mem::size_of::<i32>(),
+                ) as u64)
                 && mg_cublas_ok_1236_ir(desc_set_attr(
                     fp8_op_desc,
                     CUBLASLT_MATMUL_DESC_TRANSB_SSOT,
@@ -396,7 +402,9 @@ impl CublasLtBf16 {
             )
         };
         if !mg_cublas_ok_1236_ir(st as u64) {
-            return Err(format!("cublasLtMatmul failed st={st} for N={n_out} B={b} K={k_in}"));
+            return Err(format!(
+                "cublasLtMatmul failed st={st} for N={n_out} B={b} K={k_in}"
+            ));
         }
         Ok(())
     }

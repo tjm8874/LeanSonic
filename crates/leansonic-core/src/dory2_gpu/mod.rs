@@ -20,10 +20,11 @@ use crate::cuda_ffi::{
 };
 use crate::generated_low_ir::{
     dory2_attn_slot_idx_1423_ir, dory2_draft_direct_hist_enabled_1440_ir,
-    dory2_gdp_needs_neg_exp_1423_ir, dory2_gdp_slot_idx_1423_ir, dory2_gqa3_splits_for_tier_1452_ir,
-    dory2_gqa3_tier_for_pos_1452_ir, dory2_hist_write_valid_1440_ir, dory2_logical_layers_1423_ir,
-    dory2_loop_draft_enabled_1423_ir, dory2_rollback_pos_1423_ir,
-    dory2_select_prefill_chunk_1452_ir, dory2_valid_num_loops_1423_ir, dory2_wy_num_chunks_1452_ir,
+    dory2_gdp_needs_neg_exp_1423_ir, dory2_gdp_slot_idx_1423_ir,
+    dory2_gqa3_splits_for_tier_1452_ir, dory2_gqa3_tier_for_pos_1452_ir,
+    dory2_hist_write_valid_1440_ir, dory2_logical_layers_1423_ir, dory2_loop_draft_enabled_1423_ir,
+    dory2_rollback_pos_1423_ir, dory2_select_prefill_chunk_1452_ir, dory2_valid_num_loops_1423_ir,
+    dory2_wy_num_chunks_1452_ir,
 };
 use crate::generated_spec::{
     DORY2_ADAPTER_RANK_1423_SSOT, DORY2_ATTN_HEADS_1423_SSOT, DORY2_ATTN_HEAD_DIM_1423_SSOT,
@@ -921,9 +922,14 @@ impl Dory2GpuEngine {
             use_wy_gdp: true,
             use_gqa3_splitkv: true,
             use_gdp_192cta: true,
-            use_fp8_prefill: std::env::var("DORY2_FP8_PREFILL").map(|v| v != "0").unwrap_or(true),
+            use_fp8_prefill: std::env::var("DORY2_FP8_PREFILL")
+                .map(|v| v != "0")
+                .unwrap_or(true),
             cublaslt,
-            cublaslt_ws: DeviceBuf::alloc_zeroed(&ctx, if has_lt { cublaslt_ws_bytes } else { 256 })?,
+            cublaslt_ws: DeviceBuf::alloc_zeroed(
+                &ctx,
+                if has_lt { cublaslt_ws_bytes } else { 256 },
+            )?,
             fp8_scales: DeviceBuf::alloc_zeroed(&ctx, 16)?,
             w_bf16_scratch: DeviceBuf::alloc_zeroed(
                 &ctx,
@@ -931,7 +937,11 @@ impl Dory2GpuEngine {
             )?,
             x_bf16_scratch: DeviceBuf::alloc_zeroed(
                 &ctx,
-                if has_lt { prefill_chunk_cap * DORY2_FFN * 2 } else { 256 },
+                if has_lt {
+                    prefill_chunk_cap * DORY2_FFN * 2
+                } else {
+                    256
+                },
             )?,
             wy_gdp_ws: DeviceBuf::alloc_zeroed(&ctx, wy_ws_bytes)?,
             tok_ids_dev: DeviceBuf::alloc_zeroed(&ctx, prefill_chunk_cap * 4)?,
@@ -2005,10 +2015,7 @@ impl Dory2GpuEngine {
                                 (DORY2_GDP_V_HEADS_1423_SSOT * 2) as u32,
                             )
                         } else {
-                            (
-                                self.fns.gdp_rect_3h_f32,
-                                DORY2_GDP_V_HEADS_1423_SSOT as u32,
-                            )
+                            (self.fns.gdp_rect_3h_f32, DORY2_GDP_V_HEADS_1423_SSOT as u32)
                         };
                         unsafe {
                             self.launch(gdp_fn, (gdp_gx, 1, 1), (32, 1, 1), &mut args, stream)?;
@@ -3544,4 +3551,3 @@ impl Dory2GpuEngine {
         Ok((out, false, stats))
     }
 }
-

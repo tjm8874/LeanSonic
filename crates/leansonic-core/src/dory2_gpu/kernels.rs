@@ -2,7 +2,9 @@
 
 use std::ffi::CString;
 
-use crate::cuda_ffi::{check_cu, compile_cuda_to_ptx_nvrtc, CUfunction, CUmodule, CudaContextHandle};
+use crate::cuda_ffi::{
+    check_cu, compile_cuda_to_ptx_nvrtc, CUfunction, CUmodule, CudaContextHandle,
+};
 
 pub(super) const CUDA_DORY2_SRC: &str = include_str!("../../../../kernels/dory2_sm120.cu");
 

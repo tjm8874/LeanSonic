@@ -824,9 +824,9 @@ mod tests {
     #[test]
     #[ignore = "Requires physical Blackwell GPU + Dory2.0-4B GGUF weights (#1423)"]
     fn gpu_1423_dory2_verify_sanitizer_0ulp_and_abba() {
-        use core::ffi::c_void;
         use crate::cuda_ffi::{CUdeviceptr, CudaContextHandle, DeviceBuf};
         use crate::dory2_gpu::{Dory2KernelFns, Dory2SpecStats};
+        use core::ffi::c_void;
 
         let model_path = std::env::var("DORY2_TEST_GGUF").unwrap_or_else(|_| {
             "./weights/dory2.0-4b-gguf/NVIDIA-Nemotron-Labs-Dory2.0-4B-Q8_K_XL.gguf".to_string()
@@ -919,7 +919,11 @@ mod tests {
                 solo_ids.push(cur);
             }
             let text_k = eng.tokenizer().decode(&solo_ids);
-            eprintln!("[#1423 K={k} Solo] len={} text={:?}", solo_ids.len(), text_k);
+            eprintln!(
+                "[#1423 K={k} Solo] len={} text={:?}",
+                solo_ids.len(),
+                text_k
+            );
 
             if k >= 2 {
                 let f_spec = eng.prefill_tokens(&prompt, true).expect("spec prefill");
@@ -1074,7 +1078,9 @@ mod tests {
         }
 
         if mode == "nsys_19k" {
-            let fp8 = std::env::var("DORY2_FP8_PREFILL").map(|v| v != "0").unwrap_or(true);
+            let fp8 = std::env::var("DORY2_FP8_PREFILL")
+                .map(|v| v != "0")
+                .unwrap_or(true);
             eng.set_num_loops(4).unwrap();
             eng.set_kv_mode(Dory2KvMode::PerLoop);
             eng.set_use_fp8_prefill(fp8);
@@ -1084,111 +1090,129 @@ mod tests {
             let t0 = Instant::now();
             let tok = eng.prefill_tokens(&synth, false).unwrap();
             let s = t0.elapsed().as_secs_f64();
-            eprintln!("[#1452 NSYS 19.6K fp8={fp8}] {s:.3} s ({:.1} tok/s) tok={tok}", 19_600.0 / s);
+            eprintln!(
+                "[#1452 NSYS 19.6K fp8={fp8}] {s:.3} s ({:.1} tok/s) tok={tok}",
+                19_600.0 / s
+            );
             return;
         }
 
         // ---- 1. Track 1 Parity: WY-GDP + Spatial Conv1d + BQ=64 FA2 + FP8/BF16 vs Serial GDP ----
         if mode != "prefill_bench" {
-        for &k in &[1usize, 4] {
-            eng.set_num_loops(k).unwrap();
-            eng.set_kv_mode(Dory2KvMode::PerLoop);
-            eng.set_use_cuda_graphs(true);
-            for &pf_len in &[64usize, 512, 4096] {
-                let synth: Vec<u32> = (0..pf_len).map(|i| prompt[i % prompt.len()]).collect();
-                eng.set_use_fp8_prefill(false);
-                eng.set_prefill_opt_mode(false, Some(512));
-                let tok_ref = eng.prefill_tokens(&synth, false).unwrap();
-                let log_ref = eng.read_last_logits().unwrap();
+            for &k in &[1usize, 4] {
+                eng.set_num_loops(k).unwrap();
+                eng.set_kv_mode(Dory2KvMode::PerLoop);
+                eng.set_use_cuda_graphs(true);
+                for &pf_len in &[64usize, 512, 4096] {
+                    let synth: Vec<u32> = (0..pf_len).map(|i| prompt[i % prompt.len()]).collect();
+                    eng.set_use_fp8_prefill(false);
+                    eng.set_prefill_opt_mode(false, Some(512));
+                    let tok_ref = eng.prefill_tokens(&synth, false).unwrap();
+                    let log_ref = eng.read_last_logits().unwrap();
 
-                eng.set_prefill_opt_mode(false, None);
-                let tok_ser4k = eng.prefill_tokens(&synth, false).unwrap();
-                let log_ser4k = eng.read_last_logits().unwrap();
-                let (kld_s4k, ma_s4k) = compute_kld(&log_ref, &log_ser4k);
+                    eng.set_prefill_opt_mode(false, None);
+                    let tok_ser4k = eng.prefill_tokens(&synth, false).unwrap();
+                    let log_ser4k = eng.read_last_logits().unwrap();
+                    let (kld_s4k, ma_s4k) = compute_kld(&log_ref, &log_ser4k);
 
-                eng.set_prefill_opt_mode(true, Some(512));
-                let tok_wy512 = eng.prefill_tokens(&synth, false).unwrap();
-                let log_wy512 = eng.read_last_logits().unwrap();
-                let (kld_w512, ma_w512) = compute_kld(&log_ref, &log_wy512);
+                    eng.set_prefill_opt_mode(true, Some(512));
+                    let tok_wy512 = eng.prefill_tokens(&synth, false).unwrap();
+                    let log_wy512 = eng.read_last_logits().unwrap();
+                    let (kld_w512, ma_w512) = compute_kld(&log_ref, &log_wy512);
 
-                eng.set_prefill_opt_mode(true, None);
-                let tok_wy = eng.prefill_tokens(&synth, false).unwrap();
-                let log_wy = eng.read_last_logits().unwrap();
-                let (kld, max_abs) = compute_kld(&log_ref, &log_wy);
+                    eng.set_prefill_opt_mode(true, None);
+                    let tok_wy = eng.prefill_tokens(&synth, false).unwrap();
+                    let log_wy = eng.read_last_logits().unwrap();
+                    let (kld, max_abs) = compute_kld(&log_ref, &log_wy);
 
-                eng.set_use_fp8_prefill(true);
-                let tok_fp8 = eng.prefill_tokens(&synth, false).unwrap();
-                let log_fp8 = eng.read_last_logits().unwrap();
-                let (kld_fp8, ma_fp8) = compute_kld(&log_ref, &log_fp8);
-                eprintln!(
+                    eng.set_use_fp8_prefill(true);
+                    let tok_fp8 = eng.prefill_tokens(&synth, false).unwrap();
+                    let log_fp8 = eng.read_last_logits().unwrap();
+                    let (kld_fp8, ma_fp8) = compute_kld(&log_ref, &log_fp8);
+                    eprintln!(
                     "[#1452 TRACK1 PARITY K={k} len={pf_len}] ref={tok_ref} ser4k={tok_ser4k}(KLD={kld_s4k:.7},ma={ma_s4k:.5}) wy512={tok_wy512}(KLD={kld_w512:.7},ma={ma_w512:.5}) wy4k={tok_wy}(KLD={kld:.7},ma={max_abs:.5}) fp8={tok_fp8}(KLD={kld_fp8:.7},ma={ma_fp8:.5})"
                 );
-                assert_eq!(tok_ref, tok_ser4k, "ser4k Top-1 mismatch at K={k} len={pf_len}");
-                assert!(kld_s4k < 1e-6, "ser4k chunk-invariance KLD at K={k} len={pf_len}: {kld_s4k}");
-                assert_eq!(tok_ref, tok_wy, "WY-GDP Top-1 mismatch at K={k} len={pf_len}");
-                // FP16 HMMA.16816 WY-GDP: K=1 KLD < 1e-3 (typically ~2.5e-4 at 512, ma ~0.14);
-                // K=4 (124 logical layers) stays < 1e-2 with 100% Top-1 match.
-                let kld_lim = if k == 1 { 1e-3 } else { 1e-2 };
-                assert!(kld < kld_lim, "WY-GDP KLD too high at K={k} len={pf_len}: {kld}");
+                    assert_eq!(
+                        tok_ref, tok_ser4k,
+                        "ser4k Top-1 mismatch at K={k} len={pf_len}"
+                    );
+                    assert!(
+                        kld_s4k < 1e-6,
+                        "ser4k chunk-invariance KLD at K={k} len={pf_len}: {kld_s4k}"
+                    );
+                    assert_eq!(
+                        tok_ref, tok_wy,
+                        "WY-GDP Top-1 mismatch at K={k} len={pf_len}"
+                    );
+                    // FP16 HMMA.16816 WY-GDP: K=1 KLD < 1e-3 (typically ~2.5e-4 at 512, ma ~0.14);
+                    // K=4 (124 logical layers) stays < 1e-2 with 100% Top-1 match.
+                    let kld_lim = if k == 1 { 1e-3 } else { 1e-2 };
+                    assert!(
+                        kld < kld_lim,
+                        "WY-GDP KLD too high at K={k} len={pf_len}: {kld}"
+                    );
+                }
             }
-        }
-        if mode == "prefill_parity" {
-            return;
-        }
+            if mode == "prefill_parity" {
+                return;
+            }
         }
 
         // ---- 2. Track 2 Parity: GQA-3 uint4 Dynamic Split-KV vs Legacy Split-KV (Solo & Verify) ----
         if mode != "prefill_bench" {
-        for &kv_mode in &[Dory2KvMode::PerLoop, Dory2KvMode::LastLoop] {
-            eng.set_num_loops(4).unwrap();
-            eng.set_kv_mode(kv_mode);
-            eng.set_prefill_opt_mode(true, None);
-            for &ctx_len in &[512usize, 4096, 8192, 16_384] {
-                if ctx_len + 64 >= max_ctx {
-                    continue;
-                }
-                let synth: Vec<u32> = (0..ctx_len).map(|i| prompt[i % prompt.len()]).collect();
-                // Legacy Split-KV
-                eng.set_decode_opt_mode(false, false);
-                let f_leg = eng.prefill_tokens(&synth, false).unwrap();
-                let t1_leg = eng.forward_token(f_leg).unwrap();
-                let l1_leg = eng.read_last_logits().unwrap();
-                let mut leg_ids = vec![f_leg, t1_leg];
-                let mut cur = t1_leg;
-                for _ in 0..6 {
-                    cur = eng.forward_token(cur).unwrap();
-                    leg_ids.push(cur);
-                }
+            for &kv_mode in &[Dory2KvMode::PerLoop, Dory2KvMode::LastLoop] {
+                eng.set_num_loops(4).unwrap();
+                eng.set_kv_mode(kv_mode);
+                eng.set_prefill_opt_mode(true, None);
+                for &ctx_len in &[512usize, 4096, 8192, 16_384] {
+                    if ctx_len + 64 >= max_ctx {
+                        continue;
+                    }
+                    let synth: Vec<u32> = (0..ctx_len).map(|i| prompt[i % prompt.len()]).collect();
+                    // Legacy Split-KV
+                    eng.set_decode_opt_mode(false, false);
+                    let f_leg = eng.prefill_tokens(&synth, false).unwrap();
+                    let t1_leg = eng.forward_token(f_leg).unwrap();
+                    let l1_leg = eng.read_last_logits().unwrap();
+                    let mut leg_ids = vec![f_leg, t1_leg];
+                    let mut cur = t1_leg;
+                    for _ in 0..6 {
+                        cur = eng.forward_token(cur).unwrap();
+                        leg_ids.push(cur);
+                    }
 
-                // New GQA-3 uint4 Dynamic Split-KV (Solo)
-                eng.set_decode_opt_mode(true, false);
-                let f_new = eng.prefill_tokens(&synth, false).unwrap();
-                let t1_new = eng.forward_token(f_new).unwrap();
-                let l1_new = eng.read_last_logits().unwrap();
-                let (kld_gqa, max_abs_gqa) = compute_kld(&l1_leg, &l1_new);
-                let mut new_ids = vec![f_new, t1_new];
-                let mut cur2 = t1_new;
-                for _ in 0..6 {
-                    cur2 = eng.forward_token(cur2).unwrap();
-                    new_ids.push(cur2);
-                }
-                assert!(
-                    kld_gqa < 5e-3,
-                    "GQA-3 Split-KV KLD too high ctx={ctx_len} kv={kv_mode:?}: {kld_gqa}"
-                );
+                    // New GQA-3 uint4 Dynamic Split-KV (Solo)
+                    eng.set_decode_opt_mode(true, false);
+                    let f_new = eng.prefill_tokens(&synth, false).unwrap();
+                    let t1_new = eng.forward_token(f_new).unwrap();
+                    let l1_new = eng.read_last_logits().unwrap();
+                    let (kld_gqa, max_abs_gqa) = compute_kld(&l1_leg, &l1_new);
+                    let mut new_ids = vec![f_new, t1_new];
+                    let mut cur2 = t1_new;
+                    for _ in 0..6 {
+                        cur2 = eng.forward_token(cur2).unwrap();
+                        new_ids.push(cur2);
+                    }
+                    assert!(
+                        kld_gqa < 5e-3,
+                        "GQA-3 Split-KV KLD too high ctx={ctx_len} kv={kv_mode:?}: {kld_gqa}"
+                    );
 
-                // Solo == loop_draft Verify 0-ULP parity on GQA-3 Split-KV (pass `&[]` stop tokens so all 8 verify)
-                let f_sp = eng.prefill_tokens(&synth, true).unwrap();
-                let (sp_ids, _, _) = eng
-                    .decode_loop_draft_streaming(f_sp, 8, 4, &[], &cancel, |_| {})
-                    .unwrap();
-                assert_eq!(new_ids, sp_ids, "GQA-3 Solo != loop_draft Verify ctx={ctx_len} kv={kv_mode:?}");
-                eprintln!(
+                    // Solo == loop_draft Verify 0-ULP parity on GQA-3 Split-KV (pass `&[]` stop tokens so all 8 verify)
+                    let f_sp = eng.prefill_tokens(&synth, true).unwrap();
+                    let (sp_ids, _, _) = eng
+                        .decode_loop_draft_streaming(f_sp, 8, 4, &[], &cancel, |_| {})
+                        .unwrap();
+                    assert_eq!(
+                        new_ids, sp_ids,
+                        "GQA-3 Solo != loop_draft Verify ctx={ctx_len} kv={kv_mode:?}"
+                    );
+                    eprintln!(
                     "[#1452 TRACK2 PARITY kv={kv_mode:?} ctx={ctx_len}] GQA3==LoopDraft 0-ULP PASS | LegacyTokMatch={} (KLD={kld_gqa:.8}, max_abs={max_abs_gqa:.6})",
                     leg_ids == new_ids
                 );
+                }
             }
-        }
         }
 
         // ---- 3. Track 1 Prefill Benchmark (N=3 median across chunk=512 serial vs 2048/4096 WY) ----
