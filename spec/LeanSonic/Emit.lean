@@ -65,6 +65,7 @@ import LeanSonic.Proofs.Dory2SolOpt1447
 import LeanSonic.Proofs.Dory2RecurrentOpt1447V2
 import LeanSonic.Proofs.Dory2PrefillSplitKv1452
 import LeanSonic.Proofs.Dory2LiveKvAndGrammar1453_1454
+import LeanSonic.Proofs.Dory2PrefillHardening1457_1458_1459
 import LeanSonic.Proofs.ExpPackKv1425
 import LeanSonic.Proofs.ServingBpeBoundedKvSsot1424
 import LeanSonic.Proofs.HardeningAudit1443_1444
@@ -1687,6 +1688,30 @@ def emitRustSpec : String :=
     , "pub const PTX_REALIZABLE_WITNESS_COUNT_1450_SSOT: usize = "
       ++ toString LeanSonic.Proofs.PtxContractPurityAndFloat1450.realizableKernelRegistry1450.length ++ ";"
     , ""
+    , "// Dory2.0-4B Prefill Quality Default, FP8 Pre-Plan Fallback & Recurrent MLP E4M3 Cache (`#1457`, `#1458`, `#1459`)"
+    , "pub const DORY2_PREFILL_MODE_BF16_DEFAULT_1459_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.Dory2PrefillHardening1457_1458_1459.dory2PrefillModeBf16Default1459 ++ ";"
+    , "pub const DORY2_PREFILL_MODE_FP8_OPTIN_1459_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.Dory2PrefillHardening1457_1458_1459.dory2PrefillModeFp8OptIn1459 ++ ";"
+    , "pub const DORY2_DEFAULT_KLD_LIMIT_PPM_1459_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.Dory2PrefillHardening1457_1458_1459.dory2DefaultKldLimitPpm1459 ++ ";"
+    , "pub const DORY2_SCRATCH_FMT_NONE_1457_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.Dory2PrefillHardening1457_1458_1459.dory2ScratchFmtNone1457 ++ ";"
+    , "pub const DORY2_SCRATCH_FMT_BF16_1457_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.Dory2PrefillHardening1457_1458_1459.dory2ScratchFmtBf161457 ++ ";"
+    , "pub const DORY2_SCRATCH_FMT_FP8_1457_SSOT: u64 = "
+      ++ toString LeanSonic.Proofs.Dory2PrefillHardening1457_1458_1459.dory2ScratchFmtFp81457 ++ ";"
+    , "pub const DORY2_REC_MLP_MATRIX_COUNT_1458_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Dory2PrefillHardening1457_1458_1459.dory2RecMlpMatrixCount1458 ++ ";"
+    , "pub const DORY2_REC_MLP_MATRIX_BYTES_1458_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Dory2PrefillHardening1457_1458_1459.dory2RecMlpMatrixBytes1458 ++ ";"
+    , "pub const DORY2_REC_MLP_TOTAL_E4M3_BYTES_1458_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Dory2PrefillHardening1457_1458_1459.dory2RecMlpTotalE4m3Bytes1458 ++ ";"
+    , "pub const DORY2_REC_MLP_SCALE_POOL_BYTES_1458_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Dory2PrefillHardening1457_1458_1459.dory2RecMlpScalePoolBytes1458 ++ ";"
+    , "pub const DORY2_REC_MLP_BUDGET_MARGIN_BYTES_1458_SSOT: usize = "
+      ++ toString LeanSonic.Proofs.Dory2PrefillHardening1457_1458_1459.dory2RecMlpBudgetMarginBytes1458 ++ ";"
+    , ""
     ]
 
 def emitCudaHeader : String :=
@@ -2630,6 +2655,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.Dory2RecurrentOpt1447V2.dory2RecurrentOpt1447V2Fns ++
         LeanSonic.Proofs.Dory2PrefillSplitKv1452.dory2PrefillSplitKv1452Fns ++
         LeanSonic.Proofs.Dory2LiveKvAndGrammar1453_1454.dory2LiveKvAndGrammar1453_1454Fns ++
+        LeanSonic.Proofs.Dory2PrefillHardening1457_1458_1459.dory2PrefillHardening1457_1458_1459Fns ++
         LeanSonic.Proofs.ExpPackKv1425.exppackKv1425Fns ++
         LeanSonic.Proofs.ServingBpeBoundedKvSsot1424.servingBpeBoundedKvSsot1424Fns ++
         LeanSonic.Proofs.HardeningAudit1443_1444.hardeningAudit1443_1444Fns ++

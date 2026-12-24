@@ -23,8 +23,8 @@ use crate::generated_low_ir::{
     dory2_gdp_needs_neg_exp_1423_ir, dory2_gdp_slot_idx_1423_ir,
     dory2_gqa3_splits_for_tier_1452_ir, dory2_gqa3_tier_for_pos_1452_ir,
     dory2_hist_write_valid_1440_ir, dory2_logical_layers_1423_ir, dory2_loop_draft_enabled_1423_ir,
-    dory2_rollback_pos_1423_ir, dory2_select_prefill_chunk_1452_ir, dory2_valid_num_loops_1423_ir,
-    dory2_wy_num_chunks_1452_ir,
+    dory2_prefill_use_fp8_1459_ir, dory2_rollback_pos_1423_ir, dory2_select_prefill_chunk_1452_ir,
+    dory2_valid_num_loops_1423_ir, dory2_wy_num_chunks_1452_ir,
 };
 use crate::generated_spec::{
     DORY2_ADAPTER_RANK_1423_SSOT, DORY2_ATTN_HEADS_1423_SSOT, DORY2_ATTN_HEAD_DIM_1423_SSOT,
@@ -217,6 +217,7 @@ pub struct Dory2GpuEngine {
     use_gqa3_splitkv: bool,
     use_gdp_192cta: bool,
     pub(super) use_fp8_prefill: bool,
+    prefill_state: cublaslt_bf16::Dory2PrefillState,
     cublaslt: Option<CublasLtBf16>,
     cublaslt_ws: DeviceBuf,
     fp8_scales: DeviceBuf,
@@ -929,9 +930,13 @@ impl Dory2GpuEngine {
             use_wy_gdp: true,
             use_gqa3_splitkv: true,
             use_gdp_192cta: true,
-            use_fp8_prefill: std::env::var("DORY2_FP8_PREFILL")
-                .map(|v| v != "0")
-                .unwrap_or(true),
+            use_fp8_prefill: {
+                let v = std::env::var("DORY2_FP8_PREFILL").ok();
+                dory2_prefill_use_fp8_1459_ir(v.is_some(), v.as_deref() == Some("1"))
+            },
+            prefill_state: cublaslt_bf16::Dory2PrefillState::new(
+                std::env::var("DORY2_FP8_MLP_CACHE").ok().as_deref() != Some("0"),
+            ),
             cublaslt,
             cublaslt_ws: DeviceBuf::alloc_zeroed(
                 &ctx,
@@ -1048,7 +1053,7 @@ impl Dory2GpuEngine {
         eng.ctx.sync_compute()?;
         let (free_b, total_b) = eng.ctx.mem_info().unwrap_or((0, 0));
         eprintln!(
-            "[dory2] loaded 52-phys ({} logical @ K={}) {} on `{}` in {:.2}s (weights={:.2} GiB, free={:.2}/{:.2} GiB, max_ctx={}, prefill_chunk={}, kv={:?})",
+            "[dory2] loaded 52-phys ({} logical @ K={}) {} on `{}` in {:.2}s (weights={:.2} GiB, free={:.2}/{:.2} GiB, max_ctx={}, prefill_chunk={}, prefill_mode={}, kv={:?})",
             dory2_logical_layers_1423_ir(eng.num_loops as u64),
             eng.num_loops,
             if eng.is_bf16_weights { "BF16" } else { "Q8_K_XL(SoA-W8A8)" },
@@ -1059,6 +1064,7 @@ impl Dory2GpuEngine {
             total_b as f64 / (1024.0 * 1024.0 * 1024.0),
             eng.max_ctx,
             eng.prefill_chunk_cap,
+            if eng.use_fp8_prefill { "fp8_optin" } else { "bf16" },
             eng.kv_mode,
         );
         Ok(eng)
@@ -1155,6 +1161,9 @@ impl Dory2GpuEngine {
 
     pub fn set_use_fp8_prefill(&mut self, use_fp8: bool) {
         self.use_fp8_prefill = use_fp8;
+        if !use_fp8 {
+            self.prefill_state.clear_mlp_cache();
+        }
     }
 
     pub fn prefill_chunk_cap(&self) -> usize {
@@ -1273,6 +1282,32 @@ impl Dory2GpuEngine {
         accum_mode: i32,
         prequantized: bool,
     ) -> Result<(), String> {
+        self.run_linear_ex(
+            lin,
+            x_ptr,
+            out_ptr,
+            out_gate_ptr,
+            b,
+            accum_mode,
+            prequantized,
+            false,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_linear_ex(
+        &self,
+        lin: &Dory2Linear,
+        x_ptr: CUdeviceptr,
+        out_ptr: CUdeviceptr,
+        out_gate_ptr: CUdeviceptr,
+        b: usize,
+        accum_mode: i32,
+        prequantized: bool,
+        relu2_input: bool,
+        allow_rec_mlp_cache: bool,
+    ) -> Result<(), String> {
         let stream = self.ctx.compute_stream;
         if self.try_run_linear_cublaslt_bf16(
             lin,
@@ -1282,6 +1317,8 @@ impl Dory2GpuEngine {
             b,
             accum_mode,
             prequantized,
+            relu2_input,
+            allow_rec_mlp_cache,
         )? {
             return Ok(());
         }
@@ -1488,7 +1525,6 @@ impl Dory2GpuEngine {
             (0, 0, 0)
         };
         let use_lt = b >= 128 && self.cublaslt.is_some();
-        let use_fp8 = use_lt && self.use_fp8_prefill && (b & 15) == 0 && !self.is_bf16_weights;
         let fuse_norm_q8 = !self.is_bf16_weights && !use_lt;
         {
             let mut px = x_ptr;
@@ -1603,12 +1639,8 @@ impl Dory2GpuEngine {
             fuse_norm_q8
         };
 
-        if use_lt && !mixer_u_prequantized {
-            if use_fp8 {
-                self.convert_f32_to_fp8_scratch(self.u_buf.ptr, b * DORY2_D, false)?;
-            } else {
-                self.convert_f32_to_bf16_scratch(self.u_buf.ptr, b * DORY2_D)?;
-            }
+        if use_lt {
+            self.prefill_state.invalidate_x_scratch();
             mixer_u_prequantized = true;
         }
 
@@ -2423,7 +2455,8 @@ impl Dory2GpuEngine {
                 )?;
             }
             Dory2Mixer::Mlp { up_proj, down_proj } => {
-                self.run_linear(
+                let is_rec = layer.block_kind == 1;
+                self.run_linear_ex(
                     up_proj,
                     self.u_buf.ptr,
                     self.mlp_mid_buf.ptr,
@@ -2431,14 +2464,12 @@ impl Dory2GpuEngine {
                     b,
                     0,
                     mixer_u_prequantized,
+                    false,
+                    is_rec,
                 )?;
                 let down_is_q8 = matches!(down_proj, Dory2Linear::Q8Split { .. }) && !use_lt;
                 if use_lt {
-                    if use_fp8 {
-                        self.convert_f32_to_fp8_scratch(self.mlp_mid_buf.ptr, b * DORY2_FFN, true)?;
-                    } else {
-                        self.convert_relu2_to_bf16_scratch(self.mlp_mid_buf.ptr, b * DORY2_FFN)?;
-                    }
+                    self.prefill_state.invalidate_x_scratch();
                 } else if down_is_q8 {
                     let n_blks = DORY2_FFN / DORY2_Q8_BLOCK_1423_SSOT;
                     let gx = (n_blks as u32).div_ceil(8);
@@ -2480,7 +2511,7 @@ impl Dory2GpuEngine {
                         )?;
                     }
                 }
-                self.run_linear(
+                self.run_linear_ex(
                     down_proj,
                     self.mlp_mid_buf.ptr,
                     x_ptr,
@@ -2488,6 +2519,8 @@ impl Dory2GpuEngine {
                     b,
                     accum_mode,
                     down_is_q8 || use_lt,
+                    use_lt,
+                    is_rec,
                 )?;
             }
         }
