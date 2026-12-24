@@ -21,23 +21,29 @@
 //! - `rotary_only_reattention_nope_invariant_871`, `ink2_global_pure_nope_invariant_871`
 //! - `bounded_kv_default_off_zero_ulp_871`
 
-use crate::generated_spec::CUDA_MAX_GRID_YZ;
+use crate::generated_low_ir::{
+    bm_frame_dims_valid_1424_ir, bm_phys_cap_fits_i32_1424_ir, bm_rotary_active_1424_ir,
+};
+use crate::generated_spec::{
+    BM_DEFAULT_FRAME_CAP_1424_SSOT, BM_DEFAULT_HEADROOM_1424_SSOT, BM_DEFAULT_RECENT_1424_SSOT,
+    BM_DEFAULT_SINKS_1424_SSOT, BM_DEFAULT_SUMMARY_1424_SSOT, BM_MAX_KV_ROW_BYTES_CHECK_1424_SSOT,
+    BM_PHYS_HEADROOM_1424_SSOT, CUDA_MAX_GRID_YZ,
+};
 
-/// Default permanently-pinned Attention Sink tokens `S`.
-pub const DEFAULT_MERGE_SINKS: usize = 64;
-/// Default Merged Summary Pool slots `M`.
-pub const DEFAULT_MERGE_SUMMARY: usize = 1024;
-/// Default exact Recent Window tokens `W`.
-pub const DEFAULT_MERGE_RECENT: usize = 512;
-/// Default Staging Headroom tokens `H` (also compaction batch size).
-pub const DEFAULT_MERGE_HEADROOM: usize = 512;
-/// Alignment/speculation headroom rows added to `frame.capacity()` for physical KV allocation.
-pub const BOUNDED_MERGE_PHYS_HEADROOM: usize = 16;
-/// Conservative upper-bound KV row byte stride used for overflow checks (`8 * 256 * 4 B`).
-const MAX_KV_ROW_BYTES_CHECK: usize = 8 * 256 * 4;
-/// Canonical total physical frame capacity `S + M + W + H = 2,112`.
-pub const DEFAULT_MERGE_FRAME_CAP: usize =
-    DEFAULT_MERGE_SINKS + DEFAULT_MERGE_SUMMARY + DEFAULT_MERGE_RECENT + DEFAULT_MERGE_HEADROOM;
+/// Default permanently-pinned Attention Sink tokens `S` (Lean 4 SSOT `#1424`).
+pub const DEFAULT_MERGE_SINKS: usize = BM_DEFAULT_SINKS_1424_SSOT;
+/// Default Merged Summary Pool slots `M` (Lean 4 SSOT `#1424`).
+pub const DEFAULT_MERGE_SUMMARY: usize = BM_DEFAULT_SUMMARY_1424_SSOT;
+/// Default exact Recent Window tokens `W` (Lean 4 SSOT `#1424`).
+pub const DEFAULT_MERGE_RECENT: usize = BM_DEFAULT_RECENT_1424_SSOT;
+/// Default Staging Headroom tokens `H` (Lean 4 SSOT `#1424`).
+pub const DEFAULT_MERGE_HEADROOM: usize = BM_DEFAULT_HEADROOM_1424_SSOT;
+/// Alignment/speculation headroom rows added to `frame.capacity()` (Lean 4 SSOT `#1424`).
+pub const BOUNDED_MERGE_PHYS_HEADROOM: usize = BM_PHYS_HEADROOM_1424_SSOT;
+/// Conservative upper-bound KV row byte stride used for overflow checks (Lean 4 SSOT `#1424`).
+const MAX_KV_ROW_BYTES_CHECK: usize = BM_MAX_KV_ROW_BYTES_CHECK_1424_SSOT;
+/// Canonical total physical frame capacity `S + M + W + H = 2,112` (Lean 4 SSOT `#1424`).
+pub const DEFAULT_MERGE_FRAME_CAP: usize = BM_DEFAULT_FRAME_CAP_1424_SSOT;
 
 /// Opt-in bounded KV cache mode (`--bounded-kv off|merge`, `LEANSONIC_BOUNDED_KV`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -155,28 +161,15 @@ impl BoundedMergeFrame {
     /// Validate non-zero, overflow-free, CUDA `i32`/`u32` and `gridDim.y <= CUDA_MAX_GRID_YZ`
     /// (`65,535`) frame geometry before GPU allocation (`#887`, `#894`).
     pub fn validate(self) -> Result<Self, String> {
-        if self.summary_slots == 0 || self.headroom == 0 || self.recent_window == 0 {
-            return Err(format!(
-                "invalid BoundedMergeFrame {self:?}: summary_slots, recent_window, and headroom must be > 0"
-            ));
-        }
         let max_grid_y = CUDA_MAX_GRID_YZ as usize;
-        if self.summary_slots > max_grid_y {
+        if !bm_frame_dims_valid_1424_ir(
+            self.summary_slots as u64,
+            self.recent_window as u64,
+            self.headroom as u64,
+            max_grid_y as u64,
+        ) {
             return Err(format!(
-                "invalid BoundedMergeFrame {self:?}: summary_slots {} exceeds CUDA_MAX_GRID_YZ ({max_grid_y})",
-                self.summary_slots
-            ));
-        }
-        if self.recent_window > max_grid_y {
-            return Err(format!(
-                "invalid BoundedMergeFrame {self:?}: recent_window {} exceeds CUDA_MAX_GRID_YZ ({max_grid_y})",
-                self.recent_window
-            ));
-        }
-        if self.headroom.div_ceil(8) > max_grid_y {
-            return Err(format!(
-                "invalid BoundedMergeFrame {self:?}: ceil(headroom / 8) = {} exceeds CUDA_MAX_GRID_YZ ({max_grid_y})",
-                self.headroom.div_ceil(8)
+                "invalid BoundedMergeFrame {self:?}: positive M/W/H and CUDA_MAX_GRID_YZ ({max_grid_y}) guard failed"
             ));
         }
         let phys_cap = self.checked_phys_cap().ok_or_else(|| {
@@ -184,7 +177,7 @@ impl BoundedMergeFrame {
                 "invalid BoundedMergeFrame {self:?}: S + M + W + H + {BOUNDED_MERGE_PHYS_HEADROOM} overflows usize"
             )
         })?;
-        if phys_cap > i32::MAX as usize {
+        if !bm_phys_cap_fits_i32_1424_ir(phys_cap as u64, i32::MAX as u64) {
             return Err(format!(
                 "invalid BoundedMergeFrame {self:?}: physical capacity {phys_cap} exceeds i32::MAX ({})",
                 i32::MAX
@@ -273,7 +266,7 @@ pub fn apply_rotary_only_reattention_f32(
     inv_freq: &[f32],
     delta_pos: f32,
 ) {
-    if rope_dim == 0 {
+    if !bm_rotary_active_1424_ir(rope_dim as u64) {
         return;
     }
     let half = rope_dim / 2;

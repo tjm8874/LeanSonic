@@ -902,6 +902,22 @@ pub const EXPPACK_LUT_SIZE_1425_SSOT: usize = 1024;
 pub const EXPPACK_STREAM_HEADER_BYTES_1425_SSOT: usize = 16;
 pub const EXPPACK_CHUNK_HEADER_BYTES_1425_SSOT: usize = 12;
 pub const EXPPACK_PARK_MIN_TOKENS_1425_SSOT: usize = 128;
+
+/// SSOT #1424: Self-SSOT % Audit #19 constants (bounded_kv_merge, serve_batch, qwen_bpe).
+pub const BM_DEFAULT_SINKS_1424_SSOT: usize = 64;
+pub const BM_DEFAULT_SUMMARY_1424_SSOT: usize = 1024;
+pub const BM_DEFAULT_RECENT_1424_SSOT: usize = 512;
+pub const BM_DEFAULT_HEADROOM_1424_SSOT: usize = 512;
+pub const BM_PHYS_HEADROOM_1424_SSOT: usize = 16;
+pub const BM_MAX_KV_ROW_BYTES_CHECK_1424_SSOT: usize = 8192;
+pub const BM_DEFAULT_FRAME_CAP_1424_SSOT: usize = 2112;
+pub const SB_MOE_EXPERTS_1424_SSOT: f64 = 128.0;
+pub const SB_MOE_TOPK_1424_SSOT: f64 = 8.0;
+pub const SB_BUSY_COPY_MIN_ROWS_1424_SSOT: usize = 2;
+pub const SB_DEFAULT_SPEC_MAX_1424_SSOT: usize = 4;
+pub const BPE_PIECE_HASH_K_1424_SSOT: u64 = 11400714819323198485;
+pub const BPE_NODE_NONE_1424_SSOT: u32 = 4294967295;
+pub const BPE_NODE_DEAD_1424_SSOT: u32 = 4294967294;
 pub const NC_PREFIX_REGION_COUNT_1385_SSOT: usize = 66;
 pub const NC_PREFIX_GDP_STATE_BYTES_1385_SSOT: usize = 786432;
 pub const NC_PREFIX_GDP_CONV_BYTES_1385_SSOT: usize = 202752;

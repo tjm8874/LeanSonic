@@ -3073,6 +3073,110 @@ pub const fn session_park_admit_1425_ir(pool_enabled: bool, prompt_len: u64, min
     (((pool_enabled && ((min_tokens) <= (prompt_len))) && ((1u64) <= (entry_bytes))) && ((entry_bytes) <= (budget_bytes)))
 }
 
+/// Lean #1424 LowRustIR: validate BoundedMergeFrame positive M,W,H and CUDA gridDim.y bounds.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn bm_frame_dims_valid_1424_ir(summary_slots: u64, recent_window: u64, headroom: u64, max_grid_y: u64) -> bool {
+    (((((((1u64) <= (summary_slots)) && ((1u64) <= (recent_window))) && ((1u64) <= (headroom))) && ((summary_slots) <= (max_grid_y))) && ((recent_window) <= (max_grid_y))) && (((match ((headroom).saturating_add(7u64)).checked_div(8u64) { Some(v) => v, None => 0u64 })) <= (max_grid_y)))
+}
+
+/// Lean #1424 LowRustIR: check physical KV capacity fits in signed i32.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn bm_phys_cap_fits_i32_1424_ir(phys_cap: u64, i32_max: u64) -> bool {
+    ((phys_cap) <= (i32_max))
+}
+
+/// Lean #1424 LowRustIR: true iff BoundedMergeCpuRef occupancy reached frame_cap.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn bm_needs_compact_1424_ir(eff_pos: u64, frame_cap: u64) -> bool {
+    ((frame_cap) <= (eff_pos))
+}
+
+/// Lean #1424 LowRustIR: true iff Rotary-Only ReAttention applies (rope_dim > 0).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn bm_rotary_active_1424_ir(rope_dim: u64) -> bool {
+    ((0u64) < (rope_dim))
+}
+
+/// Lean #1424 LowRustIR: bounded per-sequence speculative verify extra rows.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sb_spec_extra_rows_1424_ir(n: u64, max_rows: u64, spec_k: u64, spec_max: u64, busy_copy_min: u64) -> u64 {
+    (if (((n) == (0u64)) || ((max_rows) < (n))) { 0u64 } else { (if (((n) <= (spec_max)) || ((busy_copy_min) <= (({ let _a = (match ((max_rows).saturating_sub(n)).checked_div(n) { Some(v) => v, None => 0u64 }); let _b = spec_k; if _a <= _b { _a } else { _b } })))) { ({ let _a = (match ((max_rows).saturating_sub(n)).checked_div(n) { Some(v) => v, None => 0u64 }); let _b = spec_k; if _a <= _b { _a } else { _b } }) } else { 0u64 }) })
+}
+
+/// Lean #1424 LowRustIR: true iff choose_batch_k must return all-zero draft lengths.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sb_choose_k_degenerate_1424_ir(c: u64, spec_k: u64, max_rows: u64) -> bool {
+    ((((c) == (0u64)) || ((spec_k) == (0u64))) || ((max_rows) < (c)))
+}
+
+/// Lean #1424 LowRustIR: single-slot choose_batch_k draft cap min(max_rows-1, spec_k, rem_budget).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn sb_choose_k_single_1424_ir(rem_budget: u64, spec_k: u64, max_rows: u64) -> u64 {
+    ({ let _a = ({ let _a = (max_rows).saturating_sub(1u64); let _b = spec_k; if _a <= _b { _a } else { _b } }); let _b = rem_budget; if _a <= _b { _a } else { _b } })
+}
+
+/// Lean #1424 LowRustIR: bounds-safe BpePieceCache slice span start <= end_pos <= out_len.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn bpe_piece_cache_span_valid_1424_ir(start: u64, end_pos: u64, out_len: u64) -> bool {
+    (((start) <= (end_pos)) && ((end_pos) <= (out_len)))
+}
+
+/// Lean #1424 LowRustIR: disable BpePieceCache after 256 misses with < 4 hits.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn bpe_piece_cache_should_disable_1424_ir(misses: u64, hits: u64) -> bool {
+    (((misses) == (256u64)) && ((hits) < (4u64)))
+}
+
+/// Lean #1424 LowRustIR: true iff BPE piece byte length falls in cacheable [min_len, max_len].
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn bpe_use_piece_cache_1424_ir(piece_len: u64, min_len: u64, max_len: u64) -> bool {
+    (((min_len) <= (piece_len)) && ((piece_len) <= (max_len)))
+}
+
+/// Lean #1424 LowRustIR: safe valid UTF-8 streaming prefix boundary (holds back incomplete tail).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cli_utf8_prefix_end_1424_ir(buf_len: u64, start: u64, expected_len: u64) -> u64 {
+    (if (((start).saturating_add(expected_len)) <= (buf_len)) { buf_len } else { start })
+}
+
+/// Lean #1424 LowRustIR: RFC 3629 expected byte length (1..=4) from UTF-8 lead byte.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cli_utf8_expected_seq_len_1424_ir(lead_byte: u64) -> u64 {
+    (if ((lead_byte) < (128u64)) { 1u64 } else { (if ((lead_byte) < (224u64)) { 2u64 } else { (if ((lead_byte) < (240u64)) { 3u64 } else { 4u64 }) }) })
+}
+
+/// Lean #1424 LowRustIR: strict prefix usability check 0 < lcp <= cached_len && lcp < prompt_len.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cli_single_slot_prefix_usable_1424_ir(lcp: u64, cached_len: u64, prompt_len: u64) -> bool {
+    ((((0u64) < (lcp)) && ((lcp) <= (cached_len))) && ((lcp) < (prompt_len)))
+}
+
 /// SSOT #1116: collision-free non-negative MTP CUDA-graph cache key.
 #[inline]
 #[rustfmt::skip]
