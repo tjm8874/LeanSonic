@@ -10,16 +10,16 @@ use std::time::{Duration, Instant};
 use leansonic_core::config::{parse_json, JsonVal};
 use leansonic_core::generated_low_ir::{
     mg_atem_double_name_split_idx_1310_ir, mg_atem_match_mode_1310_ir,
-    mg_atem_should_extract_1310_ir, mg_atem_tool_choice_allows_tools_1310_ir,
-    mg_bare_header_fits_1261_ir, mg_batch_max_slots_1236_ir, mg_batch_prefill_done_1236_ir,
-    mg_batch_should_finish_1236_ir, mg_both_empty_1236_ir, mg_budget_accept_cap_1275_ir,
-    mg_can_dispatch_slot_1236_ir, mg_can_wait_batch_1236_ir,
+    mg_atem_should_extract_1310_ir, mg_bare_header_fits_1261_ir, mg_batch_max_slots_1236_ir,
+    mg_batch_prefill_done_1236_ir, mg_batch_should_finish_1236_ir, mg_both_empty_1236_ir,
+    mg_budget_accept_cap_1275_ir, mg_can_dispatch_slot_1236_ir, mg_can_wait_batch_1236_ir,
     mg_channel_next_state_with_budget_1275_ir, mg_header_or_bare_recipient_is_self_1261_ir,
     mg_interleave_burst_steps_v370_ir, mg_is_batched_mode_1236_ir,
     mg_is_channel_message_tok_1236_ir, mg_is_channel_reset_tok_1236_ir, mg_is_control_tok_1236_ir,
     mg_is_long_prompt_v370_ir, mg_is_stop_tok_1236_ir, mg_max_new_clamped_1236_ir,
     mg_non_empty_1236_ir, mg_prefix_reuse_plan_1278_ir, mg_prompt_exceeds_ctx_1236_ir,
     mg_reasoning_strength_1236_ir, mg_should_defer_long_prompt_v370_ir, mg_slot_in_bounds_1236_ir,
+    serving_tools_allow_call_1443_ir, serving_tools_inject_prompt_1443_ir,
     session_park_admit_1425_ir,
 };
 use leansonic_core::generated_spec::{
@@ -95,10 +95,8 @@ pub fn encode_muse_glimmer_chat_prompt_with_tools(
     tools: &[OpenAiToolDef],
     tool_choice: Option<&ToolChoice>,
 ) -> Vec<u32> {
-    let tools_active = mg_atem_tool_choice_allows_tools_1310_ir(
-        !tools.is_empty(),
-        matches!(tool_choice, Some(ToolChoice::None)),
-    );
+    let _ = tool_choice;
+    let tools_active = serving_tools_inject_prompt_1443_ir(!tools.is_empty());
     let mut ids = Vec::with_capacity(256);
     ids.push(MG_TOK_BOS);
 
@@ -809,7 +807,7 @@ impl MgChannelDecoder {
     }
 
     pub fn with_tools(tools: &[OpenAiToolDef], tool_choice: Option<&ToolChoice>) -> Self {
-        let tools_active = mg_atem_tool_choice_allows_tools_1310_ir(
+        let tools_active = serving_tools_allow_call_1443_ir(
             !tools.is_empty(),
             matches!(tool_choice, Some(ToolChoice::None)),
         );
@@ -2849,5 +2847,11 @@ mod tests {
         assert_eq!(ch_active, crate::ActiveChannel::ToolCall);
         assert_eq!(dec_active.tool_calls_json().len(), 1);
         assert!(dec_active.text_bytes.is_empty());
+
+        // Part C (#1443): Muse-Glimmer `tool_choice: "none"` preserves exact system prompt prefix
+        // (`auto` == `none`) while `MgChannelDecoder` still strictly blocks extraction!
+        assert!(serving_tools_inject_prompt_1443_ir(true));
+        assert!(!serving_tools_allow_call_1443_ir(true, true));
+        assert!(serving_tools_allow_call_1443_ir(true, false));
     }
 }

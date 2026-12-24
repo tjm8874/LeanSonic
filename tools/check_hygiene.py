@@ -251,10 +251,49 @@ RE_CARGO_VERSION = re.compile(r'^\s*version\s*=\s*"(\d+\.\d+\.\d+)"', re.MULTILI
 RE_README_THEOREM_COUNT = re.compile(
     r"(?:`(\d{1,3}(?:,\d{3})+)`(?:\s*(?:Lean 4 theorems|本の Lean 4 定理|定理))|•\s*(?:36 モジュール計\s*)?(\d{1,3}(?:,\d{3})+)\s*(?:theorems|定理))"
 )
+RE_README_MODULARITY_WARNINGS = re.compile(
+    r"`([0-9][0-9,]*)`\s*modularity\s+warnings"
+    r"|モジュラリティ警告\s*`([0-9][0-9,]*)`"
+)
+RE_README_MUTATION_KILLED = re.compile(
+    r"`([0-9][0-9,]*)/([0-9][0-9,]*)`\s*faithfulness\s+mutations\s+killed"
+    r"|忠実度変異\s*`([0-9][0-9,]*)/([0-9][0-9,]*)`\s*撃墜"
+)
+
+
+def _compute_live_faithfulness_metrics(root: pathlib.Path) -> tuple[int | None, int | None]:
+    """Compute live (modularity_warnings, total_faithfulness_mutants) directly from spec/ (#1448)."""
+    spec_dir = root / "spec"
+    locks_path = spec_dir / "theorem_locks.json"
+    linter_path = root / "ci" / "check_lean_spec_faithfulness.py"
+    if not (spec_dir.is_dir() and linter_path.is_file()):
+        return (None, None)
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("_leansonic_faithfulness_1448", linter_path)
+    if spec is None or spec.loader is None:
+        return (None, None)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    lint_res = mod.lint_lean_dir(spec_dir)
+    mod_warnings = int(lint_res.get("modularity", {}).get("warnings", 0))
+    total_mutants: int | None = None
+    if locks_path.is_file():
+        targets = mod.mutation_scope(spec_dir, locks_path)
+        mut_count = 0
+        for fp in sorted(spec_dir.rglob("*.lean")):
+            if ".lake" in fp.parts or fp.name == "lakefile.lean":
+                continue
+            mut_count += len(mod.generate_premise_mutants(fp.read_text(encoding="utf-8"), targets))
+        total_mutants = mut_count
+    return (mod_warnings, total_mutants)
 
 
 def check_release_docs_sync(
-    root: pathlib.Path, expected_lean_theorems: int | None = None
+    root: pathlib.Path,
+    expected_lean_theorems: int | None = None,
+    expected_modularity_warnings: int | None = None,
+    expected_faithfulness_mutants: int | None = None,
 ) -> list[str]:
     """Deterministic guard (#569, #621): README latest tag == Cargo.toml == docs/releases reports
     & INDEX, zero broken relative links, Lean 4 theorem counts synced across README.md/README.ja.md
@@ -640,12 +679,64 @@ def check_release_docs_sync(
         if isinstance(v1_data.get("theorem_count"), int):
             v1_receipt_theorems = int(v1_data["theorem_count"])
 
+    live_mod_warnings, live_total_mutants = _compute_live_faithfulness_metrics(root)
+    if expected_modularity_warnings is None:
+        expected_modularity_warnings = live_mod_warnings
+    if expected_faithfulness_mutants is None:
+        expected_faithfulness_mutants = live_total_mutants
+
     readme_theorem_sets: dict[str, set[int]] = {}
+    readme_mod_warning_sets: dict[str, set[int]] = {}
+    readme_mutation_sets: dict[str, set[tuple[int, int]]] = {}
     for fname in ("README.md", "README.ja.md"):
         fpath = root / fname
         if not fpath.is_file():
             continue
         text = fpath.read_text(encoding="utf-8")
+        mod_matches = {
+            int((m.group(1) or m.group(2)).replace(",", ""))
+            for m in RE_README_MODULARITY_WARNINGS.finditer(text)
+        }
+        if mod_matches:
+            readme_mod_warning_sets[fname] = mod_matches
+            if len(mod_matches) > 1:
+                errors.append(
+                    f"{fname}: inconsistent modularity warning counts inside file: {sorted(mod_matches)} (#1448)"
+                )
+            elif expected_modularity_warnings is not None:
+                only_w = next(iter(mod_matches))
+                if only_w != expected_modularity_warnings:
+                    errors.append(
+                        f"{fname}: modularity warning count {only_w} != live Gate 2 faithfulness count "
+                        f"{expected_modularity_warnings} (#1448)"
+                    )
+        mut_matches = {
+            (
+                int((m.group(1) or m.group(3)).replace(",", "")),
+                int((m.group(2) or m.group(4)).replace(",", "")),
+            )
+            for m in RE_README_MUTATION_KILLED.finditer(text)
+        }
+        if mut_matches:
+            readme_mutation_sets[fname] = mut_matches
+            if len(mut_matches) > 1:
+                errors.append(
+                    f"{fname}: inconsistent faithfulness mutation counts inside file: {sorted(mut_matches)} (#1448)"
+                )
+            else:
+                killed_n, total_n = next(iter(mut_matches))
+                if killed_n > total_n:
+                    errors.append(
+                        f"{fname}: impossible faithfulness mutation ratio {killed_n}/{total_n} (#1448)"
+                    )
+                if expected_faithfulness_mutants is not None and (
+                    killed_n != expected_faithfulness_mutants
+                    or total_n != expected_faithfulness_mutants
+                ):
+                    errors.append(
+                        f"{fname}: faithfulness mutations `{killed_n}/{total_n}` != live locked mutant count "
+                        f"`{expected_faithfulness_mutants}/{expected_faithfulness_mutants}` (#1448)"
+                    )
         if "+44.9%" in text:
             errors.append(
                 f"{fname}: stale/unsourced `+44.9%` Basalt comparison claim must not reappear (#621)"
@@ -696,6 +787,18 @@ def check_release_docs_sync(
             errors.append(
                 f"README Lean 4 theorem count mismatch: README.md={sorted(readme_theorem_sets['README.md'])} "
                 f"!= README.ja.md={sorted(readme_theorem_sets['README.ja.md'])} (#621)"
+            )
+    if len(readme_mod_warning_sets) == 2:
+        if readme_mod_warning_sets["README.md"] != readme_mod_warning_sets["README.ja.md"]:
+            errors.append(
+                f"README modularity warning count mismatch: README.md={sorted(readme_mod_warning_sets['README.md'])} "
+                f"!= README.ja.md={sorted(readme_mod_warning_sets['README.ja.md'])} (#1448)"
+            )
+    if len(readme_mutation_sets) == 2:
+        if readme_mutation_sets["README.md"] != readme_mutation_sets["README.ja.md"]:
+            errors.append(
+                f"README faithfulness mutation count mismatch: README.md={sorted(readme_mutation_sets['README.md'])} "
+                f"!= README.ja.md={sorted(readme_mutation_sets['README.ja.md'])} (#1448)"
             )
 
     return errors
@@ -824,9 +927,41 @@ def run_self_test() -> int:
         assert any("Latest Releases table top row" in e for e in errs), "must detect stale Latest Releases row (#997)"
         assert any("Release Archive range end" in e for e in errs), "must detect stale archive range (#997)"
 
+        # Plant 7 (#1448): README modularity warning & faithfulness mutation count drift
+        (troot / "README.md").write_text(
+            "[Latest](https://github.com/tjm8874/LeanSonic/releases/tag/v9.9.9) "
+            "(`0` modularity warnings, `109/109` faithfulness mutations killed)\n",
+            encoding="utf-8",
+        )
+        (troot / "README.ja.md").write_text(
+            "[最新](https://github.com/tjm8874/LeanSonic/releases/tag/v9.9.9) "
+            "（モジュラリティ警告 `11`・忠実度変異 `135/135` 撃墜）\n",
+            encoding="utf-8",
+        )
+        errs_1448 = check_release_docs_sync(
+            troot, expected_modularity_warnings=11, expected_faithfulness_mutants=135
+        )
+        assert any("modularity warning count 0 != live" in e for e in errs_1448), errs_1448
+        assert any("faithfulness mutations `109/109`" in e for e in errs_1448), errs_1448
+        assert any("modularity warning count mismatch" in e for e in errs_1448), errs_1448
+        assert any("faithfulness mutation count mismatch" in e for e in errs_1448), errs_1448
+
+        # Clean #1448 match passes
+        (troot / "README.md").write_text(
+            "[Latest](https://github.com/tjm8874/LeanSonic/releases/tag/v9.9.9) "
+            "(`11` modularity warnings, `135/135` faithfulness mutations killed)\n",
+            encoding="utf-8",
+        )
+        assert (
+            check_release_docs_sync(
+                troot, expected_modularity_warnings=11, expected_faithfulness_mutants=135
+            )
+            == []
+        ), "clean #1448 modularity/mutation sync must pass"
+
     print(
         f"[PASS] Hygiene self-test: 1 clean + {len(negatives)} planted-violation + "
-        "7 release/headline-sync cases verified."
+        "8 release/headline/faithfulness-sync cases verified."
     )
     return 0
 

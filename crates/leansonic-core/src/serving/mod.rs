@@ -1947,16 +1947,15 @@ impl GenerationRequest {
     }
 }
 
-/// Issue `#1352`: Canonical OpenAI `req.tools` system-prompt block shared across Qwen4, Qwen3.8,
-/// and Inkling-2 backends, gated by Lean 4 `serving_tools_inject_active_1352_ir`.
+/// Issue `#1352` / `#1443`: Canonical OpenAI `req.tools` system-prompt block shared across Qwen4,
+/// Qwen3.8, and Inkling-2 backends. Gated by Lean 4 `serving_tools_inject_prompt_1443_ir` so
+/// `tool_choice: "none"` preserves the exact `<tools>` declaration prefix (`auto` == `none`) for
+/// multi-turn KV/prefix reuse while tool execution is suppressed at decode/extraction time.
 pub fn format_openai_tools_system_block(
     tools: &[OpenAiToolDef],
     tool_choice: Option<&ToolChoice>,
 ) -> Option<String> {
-    let active = crate::generated_low_ir::serving_tools_inject_active_1352_ir(
-        !tools.is_empty(),
-        matches!(tool_choice, Some(ToolChoice::None)),
-    );
+    let active = crate::generated_low_ir::serving_tools_inject_prompt_1443_ir(!tools.is_empty());
     if !active {
         return None;
     }

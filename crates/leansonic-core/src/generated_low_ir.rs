@@ -3273,6 +3273,38 @@ pub const fn cli_single_slot_prefix_usable_1424_ir(lcp: u64, cached_len: u64, pr
     ((((0u64) < (lcp)) && ((lcp) <= (cached_len))) && ((lcp) < (prompt_len)))
 }
 
+/// SSOT #1443: inject tool declarations into prompt whenever tools are non-empty, independent of tool_choice=none so multi-turn prefix caches stay hot.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn serving_tools_inject_prompt_1443_ir(has_tools: bool) -> bool {
+    has_tools
+}
+
+/// SSOT #1443: allow structured tool-call extraction only when tools are declared and tool_choice != none.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn serving_tools_allow_call_1443_ir(has_tools: bool, tool_choice_none: bool) -> bool {
+    (has_tools && (!(tool_choice_none)))
+}
+
+/// SSOT #1443: activate tool-call opener logit suppression iff tools are present and tool_choice == none (0-ULP no-op otherwise).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn serving_tool_choice_none_mask_active_1443_ir(has_tools: bool, tool_choice_none: bool) -> bool {
+    (has_tools && tool_choice_none)
+}
+
+/// SSOT #1444: fold step returning tightest available memory limit across cgroup ancestor hierarchy.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn cgroup_parent_min_step_1444_ir(acc_has: bool, acc_avail: u64, cur_has: bool, cur_avail: u64) -> u64 {
+    (if (!(cur_has)) { acc_avail } else { (if (!(acc_has)) { cur_avail } else { ({ let _a = acc_avail; let _b = cur_avail; if _a <= _b { _a } else { _b } }) }) })
+}
+
 /// SSOT #1116: collision-free non-negative MTP CUDA-graph cache key.
 #[inline]
 #[rustfmt::skip]

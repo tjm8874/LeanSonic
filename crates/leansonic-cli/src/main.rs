@@ -3068,7 +3068,7 @@ impl ServingBackend for InklingGpuServingBackend {
                 return Err(e);
             }
         };
-        let tools_active = leansonic_core::generated_low_ir::serving_tools_inject_active_1352_ir(
+        let tools_active = leansonic_core::generated_low_ir::serving_tools_allow_call_1443_ir(
             !req.tools.is_empty(),
             matches!(
                 req.tool_choice,

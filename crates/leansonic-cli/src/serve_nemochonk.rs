@@ -15,8 +15,8 @@ use leansonic_core::generated_low_ir::{
     nc_serve_grammar_track_visible_1387_ir, nc_serve_max_new_clamped_1353_ir,
     nc_serve_prefix_pinned_eligible_1387_ir, nc_serve_save_prefix_eligible_1387_ir,
     nc_serve_take_one_1387_ir, nc_tekken_is_stop_tok_1285_ir, nc_tekken_json_ctrl_escape_1387_ir,
-    nc_tekken_text_nonempty_1387_ir, serving_tools_inject_active_1352_ir,
-    session_park_admit_1425_ir,
+    nc_tekken_text_nonempty_1387_ir, serving_tool_choice_none_mask_active_1443_ir,
+    serving_tools_allow_call_1443_ir, session_park_admit_1425_ir,
 };
 use leansonic_core::generated_spec::{
     EXPPACK_PARK_MIN_TOKENS_1425_SSOT, NC_ARGMAX_BLOCKS_1368_SSOT, NC_CH_REASONING_1367_SSOT,
@@ -896,7 +896,13 @@ impl ServingBackend for NemoChonkServingBackend {
                 256,
             )
         });
-        let use_step_loop = grammar.is_some() || req.reasoning_budget_tokens.is_some();
+        let tool_choice_none = matches!(req.tool_choice, Some(ToolChoice::None));
+        let tools_active =
+            serving_tools_allow_call_1443_ir(!req.tools.is_empty(), tool_choice_none);
+        let suppress_tool_call_tok =
+            serving_tool_choice_none_mask_active_1443_ir(!req.tools.is_empty(), tool_choice_none);
+        let use_step_loop =
+            grammar.is_some() || req.reasoning_budget_tokens.is_some() || suppress_tool_call_tok;
         let use_mtp_for_req = self.spec_enabled && !use_step_loop;
 
         let mut guard = self
@@ -910,7 +916,8 @@ impl ServingBackend for NemoChonkServingBackend {
         let allow_reuse = nc_prefix_reuse_enabled();
         let allow_exact_resend = nc_prefix_exact_resend_enabled();
         let copy_mode = NcPrefixCopyMode::from_env();
-        let req_unconstrained_greedy = req_is_unconstrained_greedy_1390(req);
+        let req_unconstrained_greedy =
+            req_is_unconstrained_greedy_1390(req) && !suppress_tool_call_tok;
         let lcp_live = common_prefix_len(&cache.live_tokens, &prompt_ids);
         let exact_resend_cand = cache.exact_resend_first_tok(
             &prompt_ids,
@@ -1048,11 +1055,8 @@ impl ServingBackend for NemoChonkServingBackend {
             );
         }
 
-        let tool_choice_none = matches!(req.tool_choice, Some(ToolChoice::None));
-        let tools_active =
-            serving_tools_inject_active_1352_ir(!req.tools.is_empty(), tool_choice_none);
-        let mut ch_dec =
-            NcChannelDecoder::new(tools_active, self.tok.tok_tool_calls(), self.tok.tok_args());
+        let tok_tool_calls = self.tok.tok_tool_calls();
+        let mut ch_dec = NcChannelDecoder::new(tools_active, tok_tool_calls, self.tok.tok_args());
         let mut all_generated: Vec<u32> = Vec::with_capacity(max_new.min(4096));
         let tok_ref = &self.tok;
 
@@ -1072,6 +1076,14 @@ impl ServingBackend for NemoChonkServingBackend {
                     grammar_gpu_masked,
                     &mut grammar_stats,
                 )?
+            } else if suppress_tool_call_tok && first_tok == tok_tool_calls {
+                let mut logits = gpu.read_logits()?;
+                leansonic_core::serving::mask_logits_for_tool_choice_none(
+                    &mut logits,
+                    Some(&ToolChoice::None),
+                    &[tok_tool_calls as usize],
+                );
+                argmax_nc_f32(&logits)
             } else {
                 first_tok
             };
@@ -1151,7 +1163,18 @@ impl ServingBackend for NemoChonkServingBackend {
                         gpu.forward_token(cur, true)?.unwrap_or(TOK_EOS)
                     }
                 } else {
-                    gpu.forward_token(cur, true)?.unwrap_or(TOK_EOS)
+                    let next_raw = gpu.forward_token(cur, true)?.unwrap_or(TOK_EOS);
+                    if suppress_tool_call_tok && next_raw == tok_tool_calls {
+                        let mut logits = gpu.read_logits()?;
+                        leansonic_core::serving::mask_logits_for_tool_choice_none(
+                            &mut logits,
+                            Some(&ToolChoice::None),
+                            &[tok_tool_calls as usize],
+                        );
+                        argmax_nc_f32(&logits)
+                    } else {
+                        next_raw
+                    }
                 };
             }
             stopped
@@ -1216,12 +1239,50 @@ impl ServingBackend for NemoChonkServingBackend {
     }
 }
 
+/// Deterministic lowest-ID-wins greedy argmax over FP32 logits (excluding NaN and `-inf`; `#1443`).
+fn argmax_nc_f32(logits: &[f32]) -> u32 {
+    let mut best_id = TOK_EOS;
+    let mut best_val = f32::NEG_INFINITY;
+    for (i, &v) in logits.iter().enumerate() {
+        if !v.is_nan() && v > best_val {
+            best_val = v;
+            best_id = i as u32;
+        }
+    }
+    best_id
+}
+
 #[cfg(test)]
 mod tests {
     use leansonic_core::generated_low_ir::{
         ink2_c1_prefix_reuse_len_1353_ir, nc_prefix_reuse_mode_1353_ir,
         nc_serve_max_new_clamped_1353_ir, q38_c1_prefix_reuse_mode_1353_ir,
+        serving_tool_choice_none_mask_active_1443_ir, serving_tools_allow_call_1443_ir,
+        serving_tools_inject_prompt_1443_ir,
     };
+
+    #[test]
+    fn red_green_1443_nemochonk_tool_choice_none_prefix_and_logit_mask() {
+        use leansonic_core::nemochonk_gpu::tekken::TOK_TOOL_CALLS;
+        use leansonic_core::serving::{mask_logits_for_tool_choice_none, ToolChoice};
+
+        assert!(serving_tools_inject_prompt_1443_ir(true));
+        assert!(!serving_tools_allow_call_1443_ir(true, true));
+        assert!(serving_tool_choice_none_mask_active_1443_ir(true, true));
+        assert!(!serving_tool_choice_none_mask_active_1443_ir(true, false));
+
+        // Verify TOK_TOOL_CALLS suppression picks exact next-best token when tool_choice="none".
+        let mut logits = vec![-2.0f32; 64];
+        logits[TOK_TOOL_CALLS as usize] = 12.0;
+        logits[42] = 5.5;
+        assert_eq!(super::argmax_nc_f32(&logits), TOK_TOOL_CALLS);
+        mask_logits_for_tool_choice_none(
+            &mut logits,
+            Some(&ToolChoice::None),
+            &[TOK_TOOL_CALLS as usize],
+        );
+        assert_eq!(super::argmax_nc_f32(&logits), 42);
+    }
 
     /// Issue `#1353`: Red->Green unit verification of all 4 Lean 4 LowRustIR prefix-reuse
     /// and Mistral-5-Nano serve guards + Tekken multi-turn chat encoding parity.

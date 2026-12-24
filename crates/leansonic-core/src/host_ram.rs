@@ -4,13 +4,13 @@
 //! so default memory budgets never exceed container cgroup limits or host `MemAvailable`.
 
 use crate::generated_low_ir::{
-    cgroup_avail_bytes_ir, cgroup_v1_limit_is_bounded_ir, effective_host_ram_bytes_ir,
-    should_trim_heap_ir,
+    cgroup_avail_bytes_ir, cgroup_parent_min_step_1444_ir, cgroup_v1_limit_is_bounded_ir,
+    effective_host_ram_bytes_ir, should_trim_heap_ir,
 };
 use crate::generated_spec::{
     CGROUP_V1_UNLIMITED_THRESHOLD_SSOT, HEAP_TRIM_MIN_DESTROYED_BYTES_SSOT,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Linux cgroup v1 "unlimited" sentinel threshold (`>= 1 EiB` treated as unlimited; `#664`, `#1081` Lean SSOT).
 pub const CGROUP_V1_UNLIMITED_THRESHOLD: u64 = CGROUP_V1_UNLIMITED_THRESHOLD_SSOT;
@@ -84,25 +84,112 @@ fn read_proc_meminfo_available_bytes() -> Option<usize> {
     None
 }
 
-fn read_linux_cgroup_available_bytes() -> Option<usize> {
-    let root = Path::new("/sys/fs/cgroup");
-    if let Some(avail) = read_cgroup_available_bytes_from_root(root) {
-        return Some(avail);
+/// Validate that a relative cgroup path extracted from `/proc/self/cgroup` contains no
+/// traversal components (`..`), NUL bytes, or backslashes (`#1444`).
+pub fn is_safe_cgroup_rel_path(rel: &str) -> bool {
+    if rel.contains('\0') || rel.contains('\\') {
+        return false;
     }
-    // Nested cgroup v2 hierarchy (`0::<rel_path>` in `/proc/self/cgroup`)
-    if let Ok(cg_txt) = std::fs::read_to_string("/proc/self/cgroup") {
-        for line in cg_txt.lines() {
-            if let Some(rel) = line.strip_prefix("0::") {
-                let rel = rel.trim().trim_start_matches('/');
-                if !rel.is_empty() {
-                    if let Some(avail) = read_cgroup_available_bytes_from_root(&root.join(rel)) {
-                        return Some(avail);
-                    }
-                }
-            }
+    for comp in rel.split('/') {
+        if comp == ".." {
+            return false;
         }
     }
-    None
+    true
+}
+
+#[inline]
+fn fold_cgroup_min(acc: Option<usize>, cur: Option<usize>) -> Option<usize> {
+    match (acc, cur) {
+        (None, None) => None,
+        (Some(a), None) => Some(cgroup_parent_min_step_1444_ir(true, a as u64, false, 0) as usize),
+        (None, Some(c)) => Some(cgroup_parent_min_step_1444_ir(false, 0, true, c as u64) as usize),
+        (Some(a), Some(c)) => {
+            Some(cgroup_parent_min_step_1444_ir(true, a as u64, true, c as u64) as usize)
+        }
+    }
+}
+
+fn read_cgroup_v2_dir_available(dir: &Path) -> Option<usize> {
+    let max_txt = std::fs::read_to_string(dir.join("memory.max")).ok()?;
+    let cur_txt = std::fs::read_to_string(dir.join("memory.current")).unwrap_or_default();
+    parse_cgroup_v2_available(&max_txt, &cur_txt)
+}
+
+fn read_cgroup_v1_dir_available(dir: &Path) -> Option<usize> {
+    let lim_txt = std::fs::read_to_string(dir.join("memory.limit_in_bytes")).ok()?;
+    let use_txt = std::fs::read_to_string(dir.join("memory.usage_in_bytes")).unwrap_or_default();
+    parse_cgroup_v1_available(&lim_txt, &use_txt)
+}
+
+/// Walk a cgroup v2 directory hierarchy from `root` down through every ancestor of `rel_path`
+/// (e.g., `user.slice`, `user-1000.slice`, leaf) and return the tightest available memory limit
+/// across the entire ancestor chain (`#1444`, Strata#11375 self-audit).
+pub fn read_cgroup_v2_available_hierarchy(root: &Path, rel_path: &str) -> Option<usize> {
+    let mut best = read_cgroup_v2_dir_available(root);
+    let trimmed = rel_path.trim().trim_start_matches('/');
+    if trimmed.is_empty() || !is_safe_cgroup_rel_path(trimmed) {
+        return best;
+    }
+    let mut cur_dir: PathBuf = root.to_path_buf();
+    for seg in trimmed.split('/').filter(|s| !s.is_empty() && *s != ".") {
+        cur_dir.push(seg);
+        best = fold_cgroup_min(best, read_cgroup_v2_dir_available(&cur_dir));
+    }
+    best
+}
+
+/// Walk a cgroup v1 `memory` controller hierarchy from `v1_mem_root` down through every ancestor
+/// of `rel_path` and return the tightest available memory limit (`#1444`).
+pub fn read_cgroup_v1_available_hierarchy(v1_mem_root: &Path, rel_path: &str) -> Option<usize> {
+    let mut best = read_cgroup_v1_dir_available(v1_mem_root);
+    let trimmed = rel_path.trim().trim_start_matches('/');
+    if trimmed.is_empty() || !is_safe_cgroup_rel_path(trimmed) {
+        return best;
+    }
+    let mut cur_dir: PathBuf = v1_mem_root.to_path_buf();
+    for seg in trimmed.split('/').filter(|s| !s.is_empty() && *s != ".") {
+        cur_dir.push(seg);
+        best = fold_cgroup_min(best, read_cgroup_v1_dir_available(&cur_dir));
+    }
+    best
+}
+
+/// Parse `/proc/self/cgroup` content and walk both cgroup v2 (`0::<rel>`) and cgroup v1
+/// (`<id>:...memory...:<rel>`) ancestor hierarchies under `root`, returning the minimum
+/// available memory across all bounded ancestors (`#1444`).
+pub fn read_cgroup_available_from_proc_text(root: &Path, proc_cgroup_txt: &str) -> Option<usize> {
+    let mut best = read_cgroup_available_bytes_from_root(root);
+    let v1_mem_root = root.join("memory");
+    for line in proc_cgroup_txt.lines() {
+        let mut parts = line.splitn(3, ':');
+        let Some(_hier_id) = parts.next() else {
+            continue;
+        };
+        let Some(controllers) = parts.next() else {
+            continue;
+        };
+        let Some(rel) = parts.next() else {
+            continue;
+        };
+        if controllers.is_empty() {
+            // cgroup v2 unified hierarchy (`0::<rel_path>`)
+            best = fold_cgroup_min(best, read_cgroup_v2_available_hierarchy(root, rel));
+        } else if controllers.split(',').any(|c| c.trim() == "memory") {
+            // cgroup v1 memory controller (`<id>:memory:<rel_path>`)
+            best = fold_cgroup_min(best, read_cgroup_v1_available_hierarchy(&v1_mem_root, rel));
+        }
+    }
+    best
+}
+
+fn read_linux_cgroup_available_bytes() -> Option<usize> {
+    let root = Path::new("/sys/fs/cgroup");
+    if let Ok(cg_txt) = std::fs::read_to_string("/proc/self/cgroup") {
+        read_cgroup_available_from_proc_text(root, &cg_txt)
+    } else {
+        read_cgroup_available_bytes_from_root(root)
+    }
 }
 
 /// Probe currently available Host/cgroup RAM in bytes (#683).
@@ -249,5 +336,120 @@ Rss:                1024 kB
             effective_host_ram_bytes(usize::MAX, Some(usize::MAX)),
             usize::MAX
         );
+    }
+
+    /// Gate 5 Real Red->Green (Issue #1444 / Strata#11375 self-audit):
+    /// Walks cgroup v2 and v1 parent slices (`user.slice`, `user-1000.slice`) instead of
+    /// stopping at root or inspecting only the leaf directory, and rejects `..` traversal.
+    #[test]
+    fn red_green_1444_cgroup_v2_v1_parent_hierarchy_recursive_min() {
+        let base = std::env::temp_dir().join(format!(
+            "leansonic_cgroup_1444_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // 1. systemd cgroup v2: root=max, user.slice=16 GiB (used 2 GiB -> 14 GiB),
+        //    user-1000.slice=8 GiB (used 1 GiB -> 7 GiB), leaf=max -> MUST return 7 GiB!
+        let leaf_v2 = base.join("user.slice/user-1000.slice/session-42.scope");
+        std::fs::create_dir_all(&leaf_v2).unwrap();
+        std::fs::write(base.join("memory.max"), "max\n").unwrap();
+        std::fs::write(
+            base.join("user.slice/memory.max"),
+            format!("{}\n", 16usize << 30),
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("user.slice/memory.current"),
+            format!("{}\n", 2usize << 30),
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("user.slice/user-1000.slice/memory.max"),
+            format!("{}\n", 8usize << 30),
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("user.slice/user-1000.slice/memory.current"),
+            format!("{}\n", 1usize << 30),
+        )
+        .unwrap();
+        std::fs::write(leaf_v2.join("memory.max"), "max\n").unwrap();
+
+        let proc_v2 = "0::/user.slice/user-1000.slice/session-42.scope\n";
+        assert_eq!(
+            read_cgroup_available_from_proc_text(&base, proc_v2),
+            Some(7usize << 30)
+        );
+
+        // 2. Tighter leaf (3 GiB max, 1 GiB current -> 2 GiB) wins over parent 7 GiB
+        std::fs::write(leaf_v2.join("memory.max"), format!("{}\n", 3usize << 30)).unwrap();
+        std::fs::write(
+            leaf_v2.join("memory.current"),
+            format!("{}\n", 1usize << 30),
+        )
+        .unwrap();
+        assert_eq!(
+            read_cgroup_available_from_proc_text(&base, proc_v2),
+            Some(2usize << 30)
+        );
+
+        // 3. Over-limit ancestor saturates to 0 bytes (never underflows)
+        std::fs::write(
+            base.join("user.slice/user-1000.slice/memory.current"),
+            format!("{}\n", 9usize << 30),
+        )
+        .unwrap();
+        assert_eq!(
+            read_cgroup_available_from_proc_text(&base, proc_v2),
+            Some(0)
+        );
+
+        // 4. cgroup v1 parent hierarchy (`4:memory:/kubepods/pod123/ctr456`)
+        let v1_root = base.join("v1test");
+        let v1_leaf = v1_root.join("memory/kubepods/pod123/ctr456");
+        std::fs::create_dir_all(&v1_leaf).unwrap();
+        std::fs::write(
+            v1_root.join("memory/memory.limit_in_bytes"),
+            format!("{}\n", CGROUP_V1_UNLIMITED_THRESHOLD + 4096),
+        )
+        .unwrap();
+        std::fs::write(
+            v1_root.join("memory/kubepods/memory.limit_in_bytes"),
+            format!("{}\n", 12usize << 30),
+        )
+        .unwrap();
+        std::fs::write(
+            v1_root.join("memory/kubepods/memory.usage_in_bytes"),
+            format!("{}\n", 4usize << 30),
+        )
+        .unwrap();
+        std::fs::write(
+            v1_leaf.join("memory.limit_in_bytes"),
+            format!("{}\n", CGROUP_V1_UNLIMITED_THRESHOLD),
+        )
+        .unwrap();
+        let proc_v1 = "4:cpu,memory:/kubepods/pod123/ctr456\n";
+        assert_eq!(
+            read_cgroup_available_from_proc_text(&v1_root, proc_v1),
+            Some(8usize << 30)
+        );
+
+        // 5. Path traversal (`..`, `\`, NUL) rejected fail-closed
+        assert!(!is_safe_cgroup_rel_path("../etc/passwd"));
+        assert!(!is_safe_cgroup_rel_path("user.slice/../../root"));
+        assert!(!is_safe_cgroup_rel_path("user.slice\\bad"));
+        assert!(!is_safe_cgroup_rel_path("user.slice\0bad"));
+        assert!(is_safe_cgroup_rel_path("user.slice/user-1000.slice"));
+        assert_eq!(
+            read_cgroup_v2_available_hierarchy(&v1_root, "../../outside"),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
