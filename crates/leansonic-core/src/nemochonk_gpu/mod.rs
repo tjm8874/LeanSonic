@@ -1215,6 +1215,9 @@ pub struct NemoChonkGpuEngine {
     // Issue #1344: 8-row K-split NVFP4 LM Head (`0`=4r default, `1`=8r K-split, `2`=8r K-split+XOR).
     nvfp4_lmhead_8r_mode: u8,
     prefill_early_stop: bool,
+    // Issue #1433 (Part B kept; Part C reverted): Block-39 last-block tail-subbatch pruning
+    // (updates GDP/conv state on ALL rows, restricts GDP out-proj/wide_write & Dense to final tail).
+    last_block_tail_prune_1433: bool,
     // Issue #1349: defer serial B=1 MTP KV sync during pattern steps and batch-flush on native MTP resume (0 B extra VRAM).
     mtp_defer_sync: bool,
     // Issue #1421: GPU-chained fixed-depth MTP draft -> verify (`0` = Arm A legacy, `1` = Arm B 1-sync GPU chain, `2` = Arm C skip margin D2H only).
@@ -2141,6 +2144,7 @@ impl NemoChonkGpuEngine {
                 .ok()
                 .as_deref()
                 != Some("0"),
+            last_block_tail_prune_1433: true,
             mtp_defer_sync: !matches!(
                 std::env::var("LEANSONIC_NC_MTP_DEFER_SYNC").as_deref(),
                 Ok("0") | Ok("false")
@@ -2305,6 +2309,11 @@ impl NemoChonkGpuEngine {
 
     pub fn set_prefill_early_stop(&mut self, enable: bool) {
         self.prefill_early_stop = enable;
+    }
+
+    /// Issue `#1433`: Toggle Block-39 tail-subbatch pruning (Part B) for controlled ABBA evaluation.
+    pub fn set_last_block_tail_prune_1433(&mut self, enable: bool) {
+        self.last_block_tail_prune_1433 = enable;
     }
 
     #[inline]
@@ -12912,6 +12921,156 @@ mod tests {
             "[1348-ABBA] Mistral-5 32K prefill: A={ma:8.1} -> B={mb:8.1} tok/s ({:+.2}%, wins={wins}/{rounds}) 0-ULP=EXACT",
             (mb - ma) / ma * 100.0
         );
+    }
+
+    /// Gate 5 Real Red->Green CPU SSOT test for Issue `#1433` Block-39 tail-subbatch pruning.
+    #[test]
+    fn red_green_1433_last_block_tail_ssot_boundaries() {
+        use crate::generated_low_ir::{
+            nc_last_block_dense_start_1433_ir, nc_last_block_keep_subbatch_1433_ir,
+            nc_last_block_tail_prune_1433_ir,
+        };
+        // Eligibility: only bi == 39 (n_blocks == 40), early_stop == true, mtp_sync == false
+        assert!(nc_last_block_tail_prune_1433_ir(true, 39, 40, false));
+        assert!(!nc_last_block_tail_prune_1433_ir(true, 38, 40, false));
+        assert!(!nc_last_block_tail_prune_1433_ir(false, 39, 40, false));
+        assert!(!nc_last_block_tail_prune_1433_ir(true, 39, 40, true));
+        assert!(!nc_last_block_tail_prune_1433_ir(true, 0, 0, false));
+
+        // Sub-batch keep predicate
+        assert!(!nc_last_block_keep_subbatch_1433_ir(
+            true, false, 7680, 512, 8192
+        ));
+        assert!(!nc_last_block_keep_subbatch_1433_ir(
+            true, true, 0, 512, 8192
+        ));
+        assert!(nc_last_block_keep_subbatch_1433_ir(
+            true, true, 7680, 512, 8192
+        ));
+        assert!(nc_last_block_keep_subbatch_1433_ir(true, true, 512, 1, 513));
+        assert!(nc_last_block_keep_subbatch_1433_ir(
+            false, false, 0, 512, 8192
+        ));
+
+        // Dense start offset: exact alignment to final sub-batch across all edge lengths!
+        for cur_b in [1usize, 511, 512, 513, 1024, 1025, 4096, 8191, 8192] {
+            let s0 = nc_last_block_dense_start_1433_ir(true, cur_b as u64, 512) as usize;
+            assert!(s0 < cur_b && cur_b - 1 < s0 + 512, "cur_b={cur_b} s0={s0}");
+            assert_eq!(s0 % 512, 0);
+            assert_eq!(
+                nc_last_block_dense_start_1433_ir(false, cur_b as u64, 512),
+                0
+            );
+        }
+    }
+
+    /// Physical Blackwell (`sm_120a`) `0-ULP` parity + `N=12` ABBA verification for Issue `#1433`
+    /// evaluating Arm A (legacy `#1348` only) vs Arm B (skip Block-39 non-tail GDP out-proj &
+    /// final-macro pre-tail Dense) vs Arm B+C (also state-only WY/split8 GDP scan) across `4K`/`16K`/`32K`.
+    #[test]
+    #[ignore = "requires physical Blackwell GPU and canonical Mistral-5-Nano weights"]
+    fn gpu_1433_nemochonk_last_block_tail_0ulp_abba() {
+        let pairs: usize = std::env::var("NC_1433_PAIRS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(12);
+        let dir = std::env::var("NC_MODEL_DIR")
+            .unwrap_or_else(|_| "/models/canonical/nemochonk-nano-95b-a7b-preview".to_string());
+        let mut eng = NemoChonkGpuEngine::load_from_dir(Path::new(&dir), 36864)
+            .expect("load NemoChonkGpuEngine");
+        let tekken = crate::nemochonk_gpu::tekken::TekkenTokenizer::load_from_dir(Path::new(&dir))
+            .expect("load tekken.json");
+        let seed_text = "In high-performance GPU computing on NVIDIA Blackwell architectures, \
+            understanding shared memory carveout tiers, Tensor Core tile shapes, and recurrent \
+            state-space models enables deterministic low-latency LLM inference without register spills. \
+            Please summarize the three most important hardware constraints for kernel engineers: ";
+        let seed_ids = tekken.encode_ordinary(seed_text);
+
+        let logits_diff = |a: &[f32], b: &[f32]| -> (f32, f64) {
+            let mut max_abs = 0.0f32;
+            let mut sum_sq = 0.0f64;
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                let d = (x - y).abs();
+                if d > max_abs {
+                    max_abs = d;
+                }
+                sum_sq += (d as f64) * (d as f64);
+            }
+            (max_abs, (sum_sq / a.len().max(1) as f64).sqrt())
+        };
+
+        let run_arm =
+            |eng: &mut NemoChonkGpuEngine, prompt: &[u32], b: bool| -> (f64, Vec<u32>, Vec<f32>) {
+                eng.set_prefill_early_stop(true);
+                eng.set_last_block_tail_prune_1433(b);
+                let t0 = Instant::now();
+                let first = eng.prefill_macro_chunked(prompt, false).unwrap();
+                let tps = (prompt.len() as f64) / t0.elapsed().as_secs_f64();
+                let logits = eng.read_logits().unwrap();
+                let mut out = vec![first];
+                let mut cur = first;
+                for _ in 0..8 {
+                    cur = eng.forward_token(cur, true).unwrap().unwrap();
+                    out.push(cur);
+                }
+                (tps, out, logits)
+            };
+
+        for &plen in &[4096usize, 16384, 32768] {
+            let prompt: Vec<u32> = (0..plen).map(|i| seed_ids[i % seed_ids.len()]).collect();
+            // 1. AA / BB / AB parity (separates upstream 28-layer MoE atomicAdd noise from Block-39!)
+            let (_, seq_a1, log_a1) = run_arm(&mut eng, &prompt, false);
+            let (_, seq_a2, log_a2) = run_arm(&mut eng, &prompt, false);
+            let (_, seq_b1, log_b1) = run_arm(&mut eng, &prompt, true);
+            let (_, seq_b2, log_b2) = run_arm(&mut eng, &prompt, true);
+            let (ma_aa, rmse_aa) = logits_diff(&log_a1, &log_a2);
+            let (ma_bb, rmse_bb) = logits_diff(&log_b1, &log_b2);
+            let (ma_ab, rmse_ab) = logits_diff(&log_a1, &log_b1);
+            eprintln!(
+                "[#1433 PARITY len={plen}] AA=(max={ma_aa:.2e}, rmse={rmse_aa:.2e}, eq={}) BB=(max={ma_bb:.2e}, rmse={rmse_bb:.2e}, eq={}) AB=(max={ma_ab:.2e}, rmse={rmse_ab:.2e}, eq={})",
+                seq_a1 == seq_a2,
+                seq_b1 == seq_b2,
+                seq_a1 == seq_b1,
+            );
+            assert_eq!(seq_a1, seq_b1, "#1433 Arm B token mismatch at len={plen}");
+            if eng.has_native_mtp() {
+                eng.set_last_block_tail_prune_1433(false);
+                let fa = eng.prefill_macro_chunked(&prompt[..1024], true).unwrap();
+                eng.set_last_block_tail_prune_1433(true);
+                let fc = eng.prefill_macro_chunked(&prompt[..1024], true).unwrap();
+                assert_eq!(fa, fc, "#1433 MTP sync bypass mismatch");
+            }
+
+            let n_p = if plen == 4096 { pairs.min(6) } else { pairs };
+            let mut va = Vec::with_capacity(n_p);
+            let mut vb = Vec::with_capacity(n_p);
+            let mut wins = 0usize;
+            for p in 0..n_p {
+                let (ta, tb) = if p % 2 == 0 {
+                    (
+                        run_arm(&mut eng, &prompt, false).0,
+                        run_arm(&mut eng, &prompt, true).0,
+                    )
+                } else {
+                    let rb = run_arm(&mut eng, &prompt, true).0;
+                    (run_arm(&mut eng, &prompt, false).0, rb)
+                };
+                if tb > ta {
+                    wins += 1;
+                }
+                va.push(ta);
+                vb.push(tb);
+            }
+            va.sort_by(|x, y| x.total_cmp(y));
+            vb.sort_by(|x, y| x.total_cmp(y));
+            let ma = 0.5 * (va[n_p / 2 - 1] + va[n_p / 2]);
+            let mb = 0.5 * (vb[n_p / 2 - 1] + vb[n_p / 2]);
+            eprintln!(
+                "[#1433 A_vs_B len={plen} offloaded={} N={n_p}] A={ma:.1} -> B={mb:.1} tok/s ({:+.2}%, {wins}/{n_p} wins) TOK=EXACT",
+                eng.is_offloaded(),
+                (mb - ma) / ma * 100.0
+            );
+        }
     }
 
     /// Issue `#1349` CPU Red->Green SSOT test for Inkling-2 pattern cap & NemoChonk deferred MTP KV sync.

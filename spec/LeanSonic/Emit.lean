@@ -58,6 +58,7 @@ import LeanSonic.Proofs.MultiseqClusterSsot1403
 import LeanSonic.Proofs.TilePartitionResolve1414
 import LeanSonic.Proofs.NemoChonkMtpGpuChain1421
 import LeanSonic.Proofs.NemoChonkSparseTile1422
+import LeanSonic.Proofs.NemoChonkLastBlockTail1433
 import LeanSonic.Proofs.Rfc8259Number1426
 import LeanSonic.Proofs.Dory2LoopSpec1423
 import LeanSonic.Proofs.Dory2SolOpt1447
@@ -2544,6 +2545,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.TilePartitionResolve1414.tilePartitionResolve1414Fns ++
         LeanSonic.Proofs.NemoChonkMtpGpuChain1421.nemoChonkMtpGpuChain1421Fns ++
         LeanSonic.Proofs.NemoChonkSparseTile1422.nemoChonkSparseTile1422Fns ++
+        LeanSonic.Proofs.NemoChonkLastBlockTail1433.nemoChonkLastBlockTail1433Fns ++
         LeanSonic.Proofs.Rfc8259Number1426.rfc8259Number1426Fns ++
         LeanSonic.Proofs.Dory2LoopSpec1423.dory2LoopSpec1423Fns ++
         LeanSonic.Proofs.Dory2SolOpt1447.dory2SolOpt1447Fns ++
