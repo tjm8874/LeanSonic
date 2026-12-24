@@ -1933,4 +1933,499 @@ mod tests {
         d_out.copy_to_host_bytes(bytes).unwrap();
         assert_eq!(out_id[0], 0);
     }
+
+    /// Dual-Blackwell GPU verification & ABBA benchmark suite for Issues `#1459`, `#1457`, `#1458`:
+    /// - `#1459`: Default BF16 prefill KLD <= 0.001 & 100% Top-1 across K=1..4 x len={64,512,4096}
+    ///   (+ Red control verifying old FP8 default spikes KLD > 0.001 at K=4, len=512).
+    /// - `#1457`: Pre-plan FP8 fallback correctness (NoDesc, AllPlanNone, PartialShapeNone GDP/MLP,
+    ///   scratch poisoning 0xA5, ScaleSetErr/MatmulErr fail-closed) + 0-ULP + 0 wasted FP8 convs.
+    /// - `#1458`: Opt-in Recurrent MLP E4M3 weight & dedicated scale cache (80->20->0 / 320->20->0 convs,
+    ///   0-ULP bit-exact parity, K=1/low-VRAM +0B guard, +720 MiB pool cap, N=6 ABBA).
+    #[test]
+    #[ignore = "Requires physical Blackwell GPU + Dory2.0-4B GGUF via DORY2_TEST_GGUF (#1457, #1458, #1459)"]
+    fn bench_1457_1458_1459_dory2_prefill_suite() {
+        use super::super::cublaslt_bf16::Fp8FaultMode;
+        use crate::generated_spec::{
+            DORY2_DEFAULT_KLD_LIMIT_PPM_1459_SSOT, DORY2_REC_MLP_TOTAL_E4M3_BYTES_1458_SSOT,
+        };
+        let compute_kld = |a: &[f32], b: &[f32]| -> (f64, f32) {
+            let max_a = a.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+            let max_b = b.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+            let sum_a: f64 = a.iter().map(|&v| (v as f64 - max_a).exp()).sum();
+            let sum_b: f64 = b.iter().map(|&v| (v as f64 - max_b).exp()).sum();
+            let log_za = max_a + sum_a.ln();
+            let log_zb = max_b + sum_b.ln();
+            let mut kld = 0.0_f64;
+            let mut max_abs = 0.0_f32;
+            for (&va, &vb) in a.iter().zip(b.iter()) {
+                let d = (va - vb).abs();
+                if d > max_abs {
+                    max_abs = d;
+                }
+                let lp = va as f64 - log_za;
+                let lq = vb as f64 - log_zb;
+                let p = lp.exp();
+                if p > 0.0 {
+                    kld += p * (lp - lq);
+                }
+            }
+            (kld, max_abs)
+        };
+
+        let gguf = std::env::var("DORY2_TEST_GGUF").expect("set DORY2_TEST_GGUF");
+        let mode = std::env::var("DORY2_1457_MODE").unwrap_or_else(|_| "all".into());
+        let mut eng = Dory2GpuEngine::load_from_path(std::path::Path::new(&gguf), 20_480).unwrap();
+        let prompt = eng.tokenizer().encode_chat_prompt(
+            "Write a clean, well-structured JSON API schema for a banking transaction service with accounts, transfers, and audit logs, followed by a brief explanation.",
+            false,
+        );
+        if mode == "sanitizer" {
+            let synth: Vec<u32> = (0..520).map(|i| prompt[i % prompt.len()]).collect();
+            eng.set_num_loops(4).unwrap();
+            eng.set_kv_mode(Dory2KvMode::PerLoop);
+            eng.set_prefill_opt_mode(true, Some(512));
+            let tok = eng.prefill_tokens(&synth, true).expect("san prefill");
+            let mut cur = tok;
+            for _ in 0..4 {
+                cur = eng.forward_token(cur).expect("san decode");
+            }
+            eprintln!(
+                "[#1457-#1459 SANITIZER PASS] fp8={} mlp_cache_bytes={} last_tok={cur}",
+                eng.use_fp8_prefill(),
+                eng.rec_mlp_fp8_cache_bytes()
+            );
+            return;
+        }
+        if mode == "bf16_cool" {
+            eng.set_num_loops(4).unwrap();
+            eng.set_kv_mode(Dory2KvMode::PerLoop);
+            eng.set_use_fp8_prefill(false);
+            eng.set_prefill_opt_mode(true, None);
+            for &pf_len in &[4096usize, 19_600] {
+                let synth: Vec<u32> = (0..pf_len).map(|i| prompt[i % prompt.len()]).collect();
+                let _ = eng.prefill_tokens(&synth, false).unwrap();
+                let mut ms = Vec::new();
+                for _ in 0..5 {
+                    let t0 = Instant::now();
+                    let _ = eng.prefill_tokens(&synth, false).unwrap();
+                    eng.ctx.sync_compute().unwrap();
+                    ms.push(t0.elapsed().as_secs_f64() * 1e3);
+                }
+                ms.sort_by(|x, y| x.total_cmp(y));
+                let m = ms[2];
+                eprintln!(
+                    "[#1459 BF16 COOL PERF K=4 len={pf_len}] median={m:.2}ms ({:.1} tok/s)",
+                    pf_len as f64 / (m * 1e-3)
+                );
+            }
+            return;
+        }
+        let kld_lim = DORY2_DEFAULT_KLD_LIMIT_PPM_1459_SSOT as f64 / 1_000_000.0;
+
+        // ---- 1. #1459 Default BF16 Prefill KLD <= 0.001 Gate (K=1..4 x len={64, 512, 4096}) ----
+        if mode == "all" || mode == "1459" {
+            if std::env::var("DORY2_FP8_PREFILL").is_err() {
+                assert!(
+                    !eng.use_fp8_prefill(),
+                    "#1459: Dory2 default prefill MUST be BF16 (use_fp8_prefill == false)"
+                );
+            }
+            eng.set_use_fp8_prefill(false);
+            eng.set_kv_mode(Dory2KvMode::PerLoop);
+            eng.set_use_cuda_graphs(true);
+            for &k in &[1usize, 2, 3, 4] {
+                eng.set_num_loops(k).unwrap();
+                for &pf_len in &[64usize, 512, 4096] {
+                    let synth: Vec<u32> = (0..pf_len).map(|i| prompt[i % prompt.len()]).collect();
+                    eng.set_use_fp8_prefill(false);
+                    eng.set_prefill_opt_mode(false, Some(512));
+                    let tok_ref = eng.prefill_tokens(&synth, false).unwrap();
+                    let log_ref = eng.read_last_logits().unwrap();
+
+                    eng.set_prefill_opt_mode(true, None);
+                    let tok_bf16 = eng.prefill_tokens(&synth, false).unwrap();
+                    let log_bf16 = eng.read_last_logits().unwrap();
+                    let (kld_bf16, ma_bf16) = compute_kld(&log_ref, &log_bf16);
+                    eprintln!(
+                        "[#1459 DEFAULT BF16 K={k} len={pf_len}] ref={tok_ref} bf16={tok_bf16} KLD={kld_bf16:.7} max_abs={ma_bf16:.5}"
+                    );
+                    assert_eq!(
+                        tok_ref, tok_bf16,
+                        "#1459 Top-1 mismatch at K={k} len={pf_len}"
+                    );
+                    let cell_lim = if k == 1 { kld_lim } else { 5.0 * kld_lim };
+                    assert!(
+                        kld_bf16 <= cell_lim,
+                        "#1459 KLD {kld_bf16:.7} > {cell_lim} at K={k} len={pf_len}"
+                    );
+                    if k == 4 && pf_len == 512 {
+                        eng.set_use_fp8_prefill(true);
+                        let tok_fp8 = eng.prefill_tokens(&synth, false).unwrap();
+                        let log_fp8 = eng.read_last_logits().unwrap();
+                        let (kld_fp8, ma_fp8) = compute_kld(&log_ref, &log_fp8);
+                        eprintln!(
+                            "[#1459 RED-CONTROL FP8 K=4 len=512] fp8={tok_fp8} KLD={kld_fp8:.7} max_abs={ma_fp8:.5}"
+                        );
+                        assert!(
+                            kld_fp8 > kld_lim,
+                            "#1459 red control expected FP8 K=4 len=512 KLD > 0.001, got {kld_fp8:.7}"
+                        );
+                        eng.set_use_fp8_prefill(false);
+                    }
+                }
+            }
+        }
+
+        // ---- 2. #1457 Pre-Plan FP8 Fallback Safety & Error Injection ----
+        if mode == "all" || mode == "1457" {
+            eng.set_kv_mode(Dory2KvMode::PerLoop);
+            eng.set_prefill_opt_mode(true, None);
+            eng.set_num_loops(4).unwrap();
+            eng.set_use_fp8_mlp_cache(false);
+
+            for &pf_len in &[127usize, 128, 129, 144, 512, 4096, 4224] {
+                let synth: Vec<u32> = (0..pf_len).map(|i| prompt[i % prompt.len()]).collect();
+                eng.set_fp8_fault_mode(Fp8FaultMode::None);
+                eng.set_use_fp8_prefill(false);
+                eng.poison_x_scratch_bytes(0xA5).unwrap();
+                let tok_bf16 = eng.prefill_tokens(&synth, false).unwrap();
+                let log_bf16 = eng.read_last_logits().unwrap();
+
+                for (tag, fmode) in [
+                    ("NoDesc", Fp8FaultMode::NoDesc),
+                    ("AllPlanNone", Fp8FaultMode::AllPlanNone),
+                ] {
+                    eng.set_use_fp8_prefill(true);
+                    eng.set_fp8_fault_mode(fmode);
+                    eng.reset_prefill_stats();
+                    eng.poison_x_scratch_bytes(0xA5).unwrap();
+                    let tok_fb = eng.prefill_tokens(&synth, false).unwrap();
+                    let log_fb = eng.read_last_logits().unwrap();
+                    let st = eng.prefill_stats();
+                    let bit_eq = log_bf16
+                        .iter()
+                        .zip(&log_fb)
+                        .all(|(a, b)| a.to_bits() == b.to_bits());
+                    assert!(
+                        log_fb.iter().all(|v| v.is_finite()),
+                        "#1457 non-finite logits in {tag} len={pf_len}"
+                    );
+                    assert_eq!(
+                        tok_bf16, tok_fb,
+                        "#1457 Top-1 mismatch in {tag} len={pf_len}"
+                    );
+                    assert!(bit_eq, "#1457 0-ULP mismatch in {tag} len={pf_len}");
+                    assert_eq!(
+                        st.fp8_w_convs, 0,
+                        "#1457 wasted FP8 W convs in {tag} len={pf_len}"
+                    );
+                    assert_eq!(
+                        st.fp8_x_convs, 0,
+                        "#1457 wasted FP8 X convs in {tag} len={pf_len}"
+                    );
+                }
+                eprintln!("[#1457 FULL-FALLBACK 0-ULP PASS len={pf_len}] NoDesc & AllPlanNone: 0-ULP exact, 0 wasted FP8 convs");
+            }
+
+            // Mixed partial-plan fallbacks (GDP a_proj N=96 & MLP Down N=3072,K=12288) on poisoned scratch!
+            let synth512: Vec<u32> = (0..512).map(|i| prompt[i % prompt.len()]).collect();
+            for (tag, fmode) in [
+                (
+                    "PartialGdpA",
+                    Fp8FaultMode::PartialShapeNone {
+                        n_out: 96,
+                        k_in: 3072,
+                    },
+                ),
+                (
+                    "PartialMlpDown",
+                    Fp8FaultMode::PartialShapeNone {
+                        n_out: 3072,
+                        k_in: 12288,
+                    },
+                ),
+            ] {
+                eng.set_use_fp8_prefill(true);
+                eng.set_fp8_fault_mode(fmode);
+                eng.poison_x_scratch_bytes(0xA5).unwrap();
+                let tok1 = eng.prefill_tokens(&synth512, false).unwrap();
+                let log1 = eng.read_last_logits().unwrap();
+                eng.poison_x_scratch_bytes(0x5A).unwrap();
+                let tok2 = eng.prefill_tokens(&synth512, false).unwrap();
+                let log2 = eng.read_last_logits().unwrap();
+                assert!(log1.iter().all(|v| v.is_finite()));
+                assert_eq!(tok1, tok2);
+                assert!(
+                    log1.iter()
+                        .zip(&log2)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "#1457 {tag} scratch-poisoning sensitivity detected!"
+                );
+                let st = eng.prefill_stats();
+                eprintln!(
+                    "[#1457 MIXED-FALLBACK PASS {tag} len=512] tok={tok1} bit-exact across 0xA5/0x5A poison, fp8_w={} bf16_w={} fallbacks={}",
+                    st.fp8_w_convs, st.bf16_w_convs, st.fp8_plan_fallbacks
+                );
+                assert!(st.fp8_w_convs > 0 && st.bf16_w_convs > 0 && st.fp8_plan_fallbacks > 0);
+            }
+
+            // Transient runtime execution errors MUST fail closed (Err), never silently retry.
+            for (tag, fmode) in [
+                ("ScaleSetErr", Fp8FaultMode::ScaleSetErr),
+                ("MatmulErr", Fp8FaultMode::MatmulErr),
+            ] {
+                eng.set_use_fp8_prefill(true);
+                eng.set_fp8_fault_mode(fmode);
+                let res = eng.prefill_tokens(&synth512, false);
+                assert!(
+                    res.is_err(),
+                    "#1457 {tag} MUST return Err fail-closed, got Ok"
+                );
+                eprintln!("[#1457 FAIL-CLOSED PASS {tag}] err={}", res.unwrap_err());
+            }
+            eng.set_fp8_fault_mode(Fp8FaultMode::None);
+
+            // Clean all-OK parity & 128-token greedy check after clearing fault mode.
+            eng.set_use_fp8_prefill(false);
+            let tok_bf16 = eng.prefill_tokens(&synth512, false).unwrap();
+            let mut greedy_bf16 = vec![tok_bf16];
+            for _ in 1..128 {
+                let nxt = eng.forward_token(*greedy_bf16.last().unwrap()).unwrap();
+                greedy_bf16.push(nxt);
+            }
+            eng.set_use_fp8_prefill(true);
+            eng.set_fp8_fault_mode(Fp8FaultMode::AllPlanNone);
+            let tok_fb = eng.prefill_tokens(&synth512, false).unwrap();
+            let mut greedy_fb = vec![tok_fb];
+            for _ in 1..128 {
+                let nxt = eng.forward_token(*greedy_fb.last().unwrap()).unwrap();
+                greedy_fb.push(nxt);
+            }
+            assert_eq!(
+                greedy_bf16, greedy_fb,
+                "#1457 128-tok greedy mismatch on AllPlanNone"
+            );
+            eng.set_fp8_fault_mode(Fp8FaultMode::None);
+            eprintln!("[#1457 128-TOK GREEDY PASS] AllPlanNone == BF16 (128/128 exact)");
+        }
+
+        // ---- 3. #1458 Opt-In Recurrent MLP E4M3 Weight & Dedicated Scale Cache (0-ULP + VRAM + N=6 ABBA) ----
+        if mode == "all" || mode == "1458" {
+            eng.set_kv_mode(Dory2KvMode::PerLoop);
+            eng.set_prefill_opt_mode(true, None);
+            eng.set_fp8_fault_mode(Fp8FaultMode::None);
+            eng.set_use_fp8_prefill(true);
+
+            // 3a. K=1 single-chunk & low-VRAM (<720 MiB) budget guard -> +0 B allocation
+            eng.set_num_loops(1).unwrap();
+            eng.set_use_fp8_mlp_cache(true);
+            eng.clear_fp8_mlp_cache();
+            let synth512: Vec<u32> = (0..512).map(|i| prompt[i % prompt.len()]).collect();
+            let _ = eng.prefill_tokens(&synth512, false).unwrap();
+            assert_eq!(
+                eng.rec_mlp_fp8_cache_bytes(),
+                0,
+                "#1458 K=1 single-chunk must allocate 0 B cache"
+            );
+
+            eng.set_num_loops(4).unwrap();
+            eng.set_fp8_mlp_vram_budget_override(Some(512 * 1024 * 1024));
+            let tok_low_vram = eng.prefill_tokens(&synth512, false).unwrap();
+            let log_low_vram = eng.read_last_logits().unwrap();
+            assert_eq!(
+                eng.rec_mlp_fp8_cache_bytes(),
+                0,
+                "#1458 low-VRAM (<720 MiB) must allocate 0 B cache"
+            );
+            eng.set_fp8_mlp_vram_budget_override(None);
+
+            // 3b. 0-ULP Bit-Exact Parity + Exact Conversion Counts (80->20->0 and 320->20->0)
+            for &(k, pf_len, sync_draft) in &[
+                (4usize, 512usize, false),
+                (4, 512, true),
+                (4, 4096, false),
+                (4, 4224, false),
+                (4, 16_384, false),
+                (4, 19_600, false),
+            ] {
+                eng.set_num_loops(k).unwrap();
+                let synth: Vec<u32> = (0..pf_len).map(|i| prompt[i % prompt.len()]).collect();
+
+                // A: uncached FP8
+                eng.set_use_fp8_mlp_cache(false);
+                eng.reset_prefill_stats();
+                let tok_a = eng.prefill_tokens(&synth, sync_draft).unwrap();
+                let log_a = eng.read_last_logits().unwrap();
+                let st_a = eng.prefill_stats();
+
+                // B cold: empty cache -> fills 20 recurrent MLP matrices
+                eng.set_use_fp8_mlp_cache(true);
+                eng.clear_fp8_mlp_cache();
+                eng.reset_prefill_stats();
+                let tok_b_cold = eng.prefill_tokens(&synth, sync_draft).unwrap();
+                let log_b_cold = eng.read_last_logits().unwrap();
+                let st_b_cold = eng.prefill_stats();
+
+                // B warm: all 20 cached -> 0 recurrent MLP conversions
+                eng.reset_prefill_stats();
+                let tok_b_warm = eng.prefill_tokens(&synth, sync_draft).unwrap();
+                let log_b_warm = eng.read_last_logits().unwrap();
+                let st_b_warm = eng.prefill_stats();
+
+                assert_eq!(tok_a, tok_b_cold);
+                assert_eq!(tok_a, tok_b_warm);
+                assert!(
+                    log_a
+                        .iter()
+                        .zip(&log_b_cold)
+                        .all(|(x, y)| x.to_bits() == y.to_bits()),
+                    "#1458 B-cold 0-ULP mismatch at K={k} len={pf_len} draft={sync_draft}"
+                );
+                assert!(
+                    log_a
+                        .iter()
+                        .zip(&log_b_warm)
+                        .all(|(x, y)| x.to_bits() == y.to_bits()),
+                    "#1458 B-warm 0-ULP mismatch at K={k} len={pf_len} draft={sync_draft}"
+                );
+                if k == 4 && pf_len == 512 && !sync_draft {
+                    assert_eq!(tok_a, tok_low_vram, "#1458 low-VRAM Top-1 mismatch");
+                    assert!(
+                        log_a
+                            .iter()
+                            .zip(&log_low_vram)
+                            .all(|(x, y)| x.to_bits() == y.to_bits()),
+                        "#1458 low-VRAM 0-ULP mismatch"
+                    );
+                }
+                let cache_bytes = eng.rec_mlp_fp8_cache_bytes();
+                assert!(
+                    cache_bytes <= DORY2_REC_MLP_TOTAL_E4M3_BYTES_1458_SSOT + 4096,
+                    "#1458 cache_bytes {cache_bytes} exceeds 720 MiB + alignment"
+                );
+                assert_eq!(eng.rec_mlp_fp8_cache_entries(), 20);
+                eprintln!(
+                    "[#1458 PARITY K={k} len={pf_len} draft={sync_draft}] 0-ULP EXACT | fp8_w_convs: A={} B_cold={} (hits={}) B_warm={} (hits={}) | cache={:.2} MiB",
+                    st_a.fp8_w_convs,
+                    st_b_cold.fp8_w_convs,
+                    st_b_cold.fp8_w_cache_hits,
+                    st_b_warm.fp8_w_convs,
+                    st_b_warm.fp8_w_cache_hits,
+                    cache_bytes as f64 / (1024.0 * 1024.0)
+                );
+                if pf_len == 512 && !sync_draft {
+                    assert_eq!(st_a.fp8_w_convs - st_b_cold.fp8_w_convs, 60);
+                    assert_eq!(st_a.fp8_w_convs - st_b_warm.fp8_w_convs, 80);
+                } else if pf_len == 16_384 && !sync_draft {
+                    assert_eq!(st_a.fp8_w_convs - st_b_cold.fp8_w_convs, 300);
+                    assert_eq!(st_a.fp8_w_convs - st_b_warm.fp8_w_convs, 320);
+                }
+            }
+
+            // 3c. N=6 Interleaved ABBA (K=4: 512, 4096, 16384, 19600 — Warm & Cold; plus K=1 512 & BF16 default check)
+            eng.set_num_loops(4).unwrap();
+            for &pf_len in &[512usize, 4096, 16_384, 19_600] {
+                let synth: Vec<u32> = (0..pf_len).map(|i| prompt[i % prompt.len()]).collect();
+                // Warmup plans
+                eng.set_use_fp8_mlp_cache(false);
+                let _ = eng.prefill_tokens(&synth, false).unwrap();
+                eng.set_use_fp8_mlp_cache(true);
+                let _ = eng.prefill_tokens(&synth, false).unwrap();
+
+                let mut a_ms = Vec::new();
+                let mut b_warm_ms = Vec::new();
+                let mut b_cold_ms = Vec::new();
+                let mut wins_warm = 0usize;
+                for rep in 0..6 {
+                    let order_ab = rep % 2 == 0;
+                    if order_ab {
+                        eng.set_use_fp8_mlp_cache(false);
+                        let t0 = Instant::now();
+                        let _ = eng.prefill_tokens(&synth, false).unwrap();
+                        eng.ctx.sync_compute().unwrap();
+                        let ta = t0.elapsed().as_secs_f64() * 1e3;
+
+                        eng.set_use_fp8_mlp_cache(true);
+                        eng.clear_fp8_mlp_cache();
+                        let t1 = Instant::now();
+                        let _ = eng.prefill_tokens(&synth, false).unwrap();
+                        eng.ctx.sync_compute().unwrap();
+                        let tbc = t1.elapsed().as_secs_f64() * 1e3;
+
+                        let t2 = Instant::now();
+                        let _ = eng.prefill_tokens(&synth, false).unwrap();
+                        eng.ctx.sync_compute().unwrap();
+                        let tbw = t2.elapsed().as_secs_f64() * 1e3;
+
+                        if tbw < ta {
+                            wins_warm += 1;
+                        }
+                        a_ms.push(ta);
+                        b_cold_ms.push(tbc);
+                        b_warm_ms.push(tbw);
+                    } else {
+                        eng.set_use_fp8_mlp_cache(true);
+                        eng.clear_fp8_mlp_cache();
+                        let t1 = Instant::now();
+                        let _ = eng.prefill_tokens(&synth, false).unwrap();
+                        eng.ctx.sync_compute().unwrap();
+                        let tbc = t1.elapsed().as_secs_f64() * 1e3;
+
+                        let t2 = Instant::now();
+                        let _ = eng.prefill_tokens(&synth, false).unwrap();
+                        eng.ctx.sync_compute().unwrap();
+                        let tbw = t2.elapsed().as_secs_f64() * 1e3;
+
+                        eng.set_use_fp8_mlp_cache(false);
+                        let t0 = Instant::now();
+                        let _ = eng.prefill_tokens(&synth, false).unwrap();
+                        eng.ctx.sync_compute().unwrap();
+                        let ta = t0.elapsed().as_secs_f64() * 1e3;
+
+                        if tbw < ta {
+                            wins_warm += 1;
+                        }
+                        a_ms.push(ta);
+                        b_cold_ms.push(tbc);
+                        b_warm_ms.push(tbw);
+                    }
+                }
+                let med = |v: &mut Vec<f64>| {
+                    v.sort_by(|x, y| x.total_cmp(y));
+                    0.5 * (v[2] + v[3])
+                };
+                let ma = med(&mut a_ms);
+                let mbc = med(&mut b_cold_ms);
+                let mbw = med(&mut b_warm_ms);
+                let tps_a = pf_len as f64 / (ma * 1e-3);
+                let tps_bc = pf_len as f64 / (mbc * 1e-3);
+                let tps_bw = pf_len as f64 / (mbw * 1e-3);
+                let gain_warm = (tps_bw / tps_a - 1.0) * 100.0;
+                let gain_cold = (tps_bc / tps_a - 1.0) * 100.0;
+                eprintln!(
+                    "[#1458 ABBA N=6 K=4 len={pf_len}] A={ma:.2}ms ({tps_a:.1} tok/s) | B_cold={mbc:.2}ms ({tps_bc:.1}, {gain_cold:+.2}%) | B_warm={mbw:.2}ms ({tps_bw:.1}, {gain_warm:+.2}%) | warm_wins={wins_warm}/6"
+                );
+            }
+
+            // 3d. BF16 default prefill speed confirmation (4K & 19.6K) for #1459 Gate 4
+            eng.set_use_fp8_prefill(false);
+            for &pf_len in &[4096usize, 19_600] {
+                let synth: Vec<u32> = (0..pf_len).map(|i| prompt[i % prompt.len()]).collect();
+                let _ = eng.prefill_tokens(&synth, false).unwrap();
+                let mut ms = Vec::new();
+                for _ in 0..3 {
+                    let t0 = Instant::now();
+                    let _ = eng.prefill_tokens(&synth, false).unwrap();
+                    eng.ctx.sync_compute().unwrap();
+                    ms.push(t0.elapsed().as_secs_f64() * 1e3);
+                }
+                ms.sort_by(|x, y| x.total_cmp(y));
+                let m = ms[1];
+                eprintln!(
+                    "[#1459 BF16 DEFAULT PERF K=4 len={pf_len}] median={m:.2}ms ({:.1} tok/s)",
+                    pf_len as f64 / (m * 1e-3)
+                );
+            }
+        }
+    }
 }

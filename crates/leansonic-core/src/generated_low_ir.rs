@@ -3177,6 +3177,46 @@ pub const fn dory2_grammar_exact_hit_has_logits_1454_ir(need_first_logits: bool,
     ((!(need_first_logits)) || has_first_logits)
 }
 
+/// SSOT #1459: Dory2 prefill defaults to BF16 (KLD<=0.001); FP8 requires explicit DORY2_FP8_PREFILL=1.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_prefill_use_fp8_1459_ir(env_set: bool, env_is_one: bool) -> bool {
+    (env_set && env_is_one)
+}
+
+/// SSOT #1457: only cache negative FP8 heuristic plan for permanent unsupported status (7 or 15).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_fp8_plan_permanent_fail_1457_ir(status: u64) -> bool {
+    (((status) == (7u64)) || ((status) == (15u64)))
+}
+
+/// SSOT #1457: shared x_bf16_scratch reuse requires exact match on format (!=0), src ptr, elems, relu2 mode, and generation.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_shared_input_cache_hit_1457_ir(cur_fmt: u64, req_fmt: u64, cur_src: u64, req_src: u64, cur_elems: u64, req_elems: u64, cur_relu2: bool, req_relu2: bool, cur_gen: u64, req_gen: u64) -> bool {
+    (((((((req_fmt) != (0u64)) && ((cur_fmt) == (req_fmt))) && ((cur_src) == (req_src))) && ((cur_elems) == (req_elems))) && ((cur_relu2 && req_relu2) || ((!(cur_relu2)) && (!(req_relu2))))) && ((cur_gen) == (req_gen)))
+}
+
+/// SSOT #1457: pre-check FP8 shape/alignment eligibility before any X or W conversion.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_fp8_shape_eligible_1457_ir(use_fp8: bool, b: u64, n_out: u64, k_in: u64, max_w_elems: u64, min_dim: u64, shared_input: bool) -> bool {
+    (((((((use_fp8 && ((128u64) <= (b))) && (((match (b).checked_rem(16u64) { Some(v) => v, None => 0u64 })) == (0u64))) && (((match (n_out).checked_rem(16u64) { Some(v) => v, None => 0u64 })) == (0u64))) && (((match (k_in).checked_rem(16u64) { Some(v) => v, None => 0u64 })) == (0u64))) && (((n_out).saturating_mul(k_in)) <= (max_w_elems))) && (((match ((n_out).saturating_mul(k_in)).checked_rem(8u64) { Some(v) => v, None => 0u64 })) == (0u64))) && (shared_input || (((min_dim) <= (n_out)) && ((min_dim) <= (k_in)))))
+}
+
+/// SSOT #1458: enable opt-in 720 MiB recurrent MLP E4M3 cache iff opt_in, fp8, q8, multi-loop or multi-chunk, and free VRAM >= needed + 256 MiB margin.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_rec_mlp_fp8_cache_admit_1458_ir(opt_in: bool, use_fp8: bool, is_q8: bool, num_loops: u64, total_tokens: u64, chunk_cap: u64, free_vram_bytes: u64, needed_bytes: u64) -> bool {
+    ((((opt_in && use_fp8) && is_q8) && (((1u64) < (num_loops)) || ((chunk_cap) < (total_tokens)))) && (((needed_bytes).saturating_add(268435456u64)) <= (free_vram_bytes)))
+}
+
 /// Lean #1425 LowRustIR: select closed chunk mode (0=CONST, 1=HUFF iff huff<raw, 2=RAW).
 #[inline]
 #[rustfmt::skip]
