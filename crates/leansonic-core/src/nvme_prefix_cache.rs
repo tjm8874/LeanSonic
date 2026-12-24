@@ -9330,4 +9330,95 @@ mod streaming_evict_tests {
         assert_eq!(rec_off, rec_on);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    /// Issue `#1426` (`Strata#11200` self-audit): Real Red->Green regression test verifying that
+    /// parking an unchanged equal-length snapshot into RAM and calling `disk.drop_superseded(...)`
+    /// NEVER unlinks the persistent NVMe `.evict.bin` entry or erases its `#1131` `reuse_count`,
+    /// while strict extensions and genuine `<= 25%` tail rewrites (`0 < tail_diff <= e_len / 4`)
+    /// continue to be reclaimed as before.
+    #[test]
+    fn red_green_1426_equal_len_nvme_snapshot_not_superseded() {
+        use crate::generated_low_ir::is_superseded_tail_snapshot_966_ir;
+        use crate::sticky_slot::PromptParkKey;
+
+        // 1. Direct Lean 4 LowRustIR boundary checks
+        assert!(
+            !is_superseded_tail_snapshot_966_ir(true, 4096, 4096, 4096, 2048, true),
+            "identical equal-length snapshot must NEVER be tail-superseded (#1426 / Strata#11200)"
+        );
+        // Strict extension still superseded
+        assert!(is_superseded_tail_snapshot_966_ir(
+            true, 4096, 4200, 4096, 2048, true
+        ));
+        // Genuine <=25% tail rewrite (`tail_diff = 512 > 0`) still superseded
+        assert!(is_superseded_tail_snapshot_966_ir(
+            true, 4096, 4096, 3584, 2048, true
+        ));
+        // >25% divergence still protected
+        assert!(!is_superseded_tail_snapshot_966_ir(
+            true, 4096, 4096, 2048, 2048, true
+        ));
+
+        // 2. End-to-end StreamingDiskParkStore test: park 4,096-token session with ckpt=2,048 on
+        //    NVMe, bump reuse_count via restore, then call drop_superseded with identical tokens
+        //    (simulating RAM park after NVMe restore) -> NVMe entry & reuse_count MUST survive!
+        let dir =
+            std::env::temp_dir().join(format!("leansonic_1426_strata11200_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store =
+            StreamingDiskParkStore::open_checked(&dir, 64 * 1024 * 1024, 8 * 1024, 100, true)
+                .expect("open disk store");
+        let tokens: Vec<u32> = (100u32..4196u32).collect();
+        let key = PromptParkKey::from_tokens_with_loop("qwen4-test", "nvfp4", &tokens, "", 1);
+        let kv_payload = vec![0xA5u8; 4096];
+        let rec_payload = vec![0x5Au8; 1024];
+        let mut combined = Vec::with_capacity(kv_payload.len() + rec_payload.len());
+        combined.extend_from_slice(&kv_payload);
+        combined.extend_from_slice(&rec_payload);
+        let rcpt = store
+            .stream_park_byte_stream_with_checkpoints(
+                key.clone(),
+                tokens.clone(),
+                kv_payload.len(),
+                rec_payload.len(),
+                &[2048],
+                |off, dst| {
+                    dst.copy_from_slice(&combined[off..off + dst.len()]);
+                    Ok(())
+                },
+                |_| Ok(()),
+            )
+            .expect("park");
+        assert_eq!(rcpt.total_bytes, combined.len());
+        assert_eq!(store.len(), 1);
+
+        // Simulate RAM-park follow-up `drop_superseded` with identical equal-length tokens + ckpt
+        let dropped = store.drop_superseded(&key, &tokens, &[2048]);
+        assert_eq!(
+            dropped, 0,
+            "equal-length identical snapshot must NOT be dropped from NVMe (#1426)"
+        );
+        assert_eq!(store.len(), 1);
+
+        // Simulate subsequent RAM eviction: full restore from NVMe MUST still succeed 100% intact!
+        let mut query = tokens.clone();
+        query.push(9999);
+        let (rlen, snap, _) = store
+            .restore_longest_prefix_respelled_matching(
+                "qwen4-test",
+                "nvfp4",
+                &query,
+                "",
+                1,
+                None,
+                |_| true,
+            )
+            .expect("restore ok")
+            .expect("NVMe snapshot must still exist after equal-len drop_superseded");
+        assert_eq!(rlen, tokens.len());
+        assert_eq!(snap.kv_bytes, kv_payload);
+        assert_eq!(snap.recurrent_bytes, rec_payload);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

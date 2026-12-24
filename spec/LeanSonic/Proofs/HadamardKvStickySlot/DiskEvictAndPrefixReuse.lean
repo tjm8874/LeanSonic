@@ -276,10 +276,25 @@ def isSupersededTailSnapshot966
     true
   else
     let tailDiff := eLen - lcpLen
+    decide (0 < tailDiff) &&
     decide (tailDiff ≤ eLen / 4) &&
     decide (0 < eDeepestSharedCkpt) &&
     decide (eDeepestSharedCkpt ≤ lcpLen) &&
     cCoversSharedCkpt
+
+/-- **Theorem (`identical_equal_len_never_tail_superseded_1426`, Issue #1426 / `Strata#11200`)**:
+    An identical equal-length snapshot (`eLen = cLen ∧ lcpLen = eLen`) MUST NEVER be classified
+    as a tail-rewritten superseded snapshot; otherwise parking an unchanged NVMe-restored session
+    back into RAM would unlink its persistent `.evict.bin` file and erase its `#1131` `reuse_count`. -/
+theorem identical_equal_len_never_tail_superseded_1426
+    (sameIdentity : Bool) (eLen cLen lcpLen eDeepestSharedCkpt : Nat)
+    (cCoversSharedCkpt : Bool)
+    (hEqLen : eLen = cLen) (hFullLcp : lcpLen = eLen) :
+    isSupersededTailSnapshot966 sameIdentity eLen cLen lcpLen eDeepestSharedCkpt cCoversSharedCkpt =
+      false := by
+  unfold isSupersededTailSnapshot966
+  rw [hFullLcp, ← hEqLen]
+  simp
 
 /-- **Theorem (`superseded_tail_non_clobber_shared_root_966`, Issue #966)**:
     When two sessions diverge by more than `25%` of `e` (`eLen / 4 < eLen - lcpLen`, e.g.,
@@ -299,7 +314,7 @@ theorem superseded_tail_non_clobber_shared_root_966
       have : lcpLen ≠ eLen := by omega
       exact beq_false_of_ne this
     simp [hNeEq]
-    intro hLe _ _
+    intro _ hLe _ _
     omega
 
 /-- **Theorem (`superseded_tail_drop_preserves_budget_966`, Issue #966)**:
@@ -339,7 +354,9 @@ def irIsSupersededTailSnapshot966Expr : LeanSonic.Core.LowRustIR.BoolExpr :=
       LeanSonic.Core.LowRustIR.BoolExpr.and
         (LeanSonic.Core.LowRustIR.BoolExpr.and
           (LeanSonic.Core.LowRustIR.BoolExpr.and
-            (.le (.var "tail_diff") (.shr eLen 2))
+            (LeanSonic.Core.LowRustIR.BoolExpr.and
+              (.lt (.lit 0) (.var "tail_diff"))
+              (.le (.var "tail_diff") (.shr eLen 2)))
             (.lt (.lit 0) ckpt))
           (.le ckpt lcp))
         cov
