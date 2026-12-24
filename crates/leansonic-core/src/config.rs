@@ -88,7 +88,8 @@ impl LeanSonicConfig {
         Self { values }
     }
 
-    /// Builds a recommended preset configuration (`16gb-inkling`, `16gb-qwen4`, `32gb-inkling`, `72gb-qwen38`).
+    /// Builds a recommended preset configuration (`16gb-qwen4`, `16gb-inkling`, `16gb-dory2`,
+    /// `32gb-inkling`, `32gb-muse-glimmer`, `32gb-mistral5`, `72gb-qwen38`, `72gb-mistral5`).
     pub fn from_preset(preset: &str) -> Result<Self, String> {
         let mut cfg = Self::from_defaults();
         match preset {
@@ -128,6 +129,18 @@ impl LeanSonicConfig {
                 cfg.set("speculative", "spec_depth", ConfigVal::Str("auto".into()))?;
                 cfg.set("serving", "max_slots", ConfigVal::Nat(4))?;
             }
+            "16gb-dory2" => {
+                // Dory2.0-4B-Q8 (4.00 GiB weights, ~6.8 GiB @ 24K ctx) with 0-ULP loop_draft:
+                // Fits comfortably on 16 GB Blackwell GPUs with full K=1..4 elastic loops.
+                cfg.set("model", "max_context", ConfigVal::Nat(32_768))?;
+                cfg.set("model", "effort", ConfigVal::Str("none".into()))?;
+                cfg.set("memory", "kv_cache", ConfigVal::Str("fp16".into()))?;
+                cfg.set("memory", "sparse_kv", ConfigVal::Bool(false))?;
+                cfg.set("memory", "prefill_chunk", ConfigVal::Nat(512))?;
+                cfg.set("memory", "prompt_park_gib", ConfigVal::Nat(4))?;
+                cfg.set("speculative", "spec_depth", ConfigVal::Str("auto".into()))?;
+                cfg.set("serving", "max_slots", ConfigVal::Nat(1))?;
+            }
             "32gb-inkling" => {
                 cfg.set("model", "max_context", ConfigVal::Nat(65_536))?;
                 cfg.set("memory", "sparse_kv", ConfigVal::Bool(false))?;
@@ -136,6 +149,30 @@ impl LeanSonicConfig {
                 cfg.set("memory", "prompt_park_gib", ConfigVal::Nat(8))?;
                 cfg.set("speculative", "spec_depth", ConfigVal::Str("auto".into()))?;
                 cfg.set("serving", "max_slots", ConfigVal::Nat(8))?;
+            }
+            "32gb-muse-glimmer" => {
+                // RTX PRO 4500 32 GB preset for Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2:
+                // Unified 14.67 GiB weights + C=1..16 continuous batching + ExpPack PromptParkPool.
+                cfg.set("model", "max_context", ConfigVal::Nat(131_072))?;
+                cfg.set("model", "effort", ConfigVal::Str("none".into()))?;
+                cfg.set("memory", "kv_cache", ConfigVal::Str("fp16".into()))?;
+                cfg.set("memory", "sparse_kv", ConfigVal::Bool(false))?;
+                cfg.set("memory", "prefill_chunk", ConfigVal::Nat(1_024))?;
+                cfg.set("memory", "prompt_park_gib", ConfigVal::Nat(8))?;
+                cfg.set("speculative", "spec_depth", ConfigVal::Str("auto".into()))?;
+                cfg.set("serving", "max_slots", ConfigVal::Nat(16))?;
+            }
+            "32gb-mistral5" => {
+                // RTX PRO 4500 32 GB preset for Mistral-5-Nano (95B-A7B NVFP4 + Native MTP):
+                // ~28.5 GiB resident + Elastic VMM cold experts + INT8 64K DSA KV.
+                cfg.set("model", "max_context", ConfigVal::Nat(65_536))?;
+                cfg.set("model", "effort", ConfigVal::Str("none".into()))?;
+                cfg.set("memory", "kv_cache", ConfigVal::Str("int8".into()))?;
+                cfg.set("memory", "sparse_kv", ConfigVal::Bool(false))?;
+                cfg.set("memory", "prefill_chunk", ConfigVal::Nat(1_024))?;
+                cfg.set("memory", "prompt_park_gib", ConfigVal::Nat(8))?;
+                cfg.set("speculative", "spec_depth", ConfigVal::Str("auto".into()))?;
+                cfg.set("serving", "max_slots", ConfigVal::Nat(1))?;
             }
             "72gb-qwen38" => {
                 cfg.set("model", "max_context", ConfigVal::Nat(65_536))?;
@@ -149,9 +186,21 @@ impl LeanSonicConfig {
                 cfg.set("speculative", "mtp_vocab", ConfigVal::Nat(32_768))?;
                 cfg.set("serving", "max_slots", ConfigVal::Nat(4))?;
             }
+            "72gb-mistral5" => {
+                // RTX PRO 5000 72 GB preset for Mistral-5-Nano (95B-A7B NVFP4 + Native MTP):
+                // Full ~48.5 GiB resident VRAM + INT8 64K DSA KV + ExpPack PromptParkPool.
+                cfg.set("model", "max_context", ConfigVal::Nat(65_536))?;
+                cfg.set("model", "effort", ConfigVal::Str("none".into()))?;
+                cfg.set("memory", "kv_cache", ConfigVal::Str("int8".into()))?;
+                cfg.set("memory", "sparse_kv", ConfigVal::Bool(false))?;
+                cfg.set("memory", "prefill_chunk", ConfigVal::Nat(1_024))?;
+                cfg.set("memory", "prompt_park_gib", ConfigVal::Nat(16))?;
+                cfg.set("speculative", "spec_depth", ConfigVal::Str("auto".into()))?;
+                cfg.set("serving", "max_slots", ConfigVal::Nat(1))?;
+            }
             other => {
                 return Err(format!(
-                    "unknown preset `{other}` (expected `16gb-qwen4`, `16gb-inkling`, `32gb-inkling`, or `72gb-qwen38`)"
+                    "unknown preset `{other}` (expected `16gb-qwen4`, `16gb-inkling`, `16gb-dory2`, `32gb-inkling`, `32gb-muse-glimmer`, `32gb-mistral5`, `72gb-qwen38`, or `72gb-mistral5`)"
                 ));
             }
         }
@@ -794,7 +843,16 @@ mod tests {
 
     #[test]
     fn presets_roundtrip_self_documented_json_and_sha256() {
-        for preset in ["16gb-qwen4", "16gb-inkling", "32gb-inkling", "72gb-qwen38"] {
+        for preset in [
+            "16gb-qwen4",
+            "16gb-inkling",
+            "16gb-dory2",
+            "32gb-inkling",
+            "32gb-muse-glimmer",
+            "32gb-mistral5",
+            "72gb-qwen38",
+            "72gb-mistral5",
+        ] {
             let c1 = LeanSonicConfig::from_preset(preset).expect("valid preset");
             let json = c1.to_self_documented_json();
             assert!(json.contains("\"schema_version\": \"2.0\""));

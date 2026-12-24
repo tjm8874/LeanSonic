@@ -1,14 +1,14 @@
 # LeanSonic
 
-LeanSonic is a Lean 4-verified, zero-dependency Rust and CUDA inference engine for NVIDIA Blackwell GPUs (`sm_120a` / `sm_121a`). It pairs formal hardware proofs with an autonomous optimization pipeline to run next-generation hybrid MoE, dense SWA/NoPE, and looped LLMs — **`Mistral-5-Nano` (`NemoChonk-Nano-95B-A7B`)**, **`Qwen4-35B-A3B`**, **`Muse-Glimmer-1.5-30B`**, **`Inkling-2-Mini`**, and **`Qwen3.8-Flash-Next`** — at bit-exact (`0-ULP`) parity.
+LeanSonic is a Lean 4-verified, zero-dependency Rust and CUDA inference engine for NVIDIA Blackwell GPUs (`sm_120a` / `sm_121a`). It pairs formal hardware proofs with an autonomous optimization pipeline to run 6 next-generation hybrid MoE, dense SWA/NoPE, and looped LLMs — **`Mistral-5-Nano` (`NemoChonk-Nano-95B-A7B`)**, **`Qwen4-35B-A3B`**, **`Muse-Glimmer-1.5-30B`**, **`Inkling-2-Mini`**, **`Qwen3.8-Flash-Next`**, and **`Dory2.0-4B`** — at bit-exact (`0-ULP`) parity.
 
-[English](./README.md) | **[日本語ドキュメント](./README.ja.md)** | **[Latest Release (`v3.9.0`)](https://github.com/tjm8874/LeanSonic/releases/tag/v3.9.0)** | **[`v3.0.0` Architecture](./docs/V3_ARCHITECTURE.md)** | **[Release Archive (`v0.1.0`–`v3.9.0`)](./docs/releases/INDEX.md)** | **[Kernel & Architecture Map](./docs/ARCHITECTURE_AND_KERNEL_MAP.md)**
+[English](./README.md) | **[日本語ドキュメント](./README.ja.md)** | **[Latest Release (`v3.10.0`)](https://github.com/tjm8874/LeanSonic/releases/tag/v3.10.0)** | **[`v3.10.0` Architecture](./docs/V3_ARCHITECTURE.md)** | **[Release Archive (`v0.1.0`–`v3.10.0`)](./docs/releases/INDEX.md)** | **[Kernel & Architecture Map](./docs/ARCHITECTURE_AND_KERNEL_MAP.md)**
 
 ---
 
-## Latest Blackwell Benchmarks (`v3.9.0` / `main`, `sm_120a`)
+## Latest Blackwell Benchmarks (`v3.10.0` / `main`, `sm_120a`)
 
-Verified on `v3.9.0` (`10,096` Lean 4 theorems / `153` modules) with `compute-sanitizer --padding 65536` (`0 errors`, `0 sorry`, `0` custom axioms, `0` modularity warnings, Critical Domain consts/fns/branches/loops `100.0%` guarded & verified / `0` magic literals, `109/109` faithfulness mutations killed), **`0-ULP` greedy/Top-K parity** (`Solo == MTP == DFlash2 == C=1..32 pc=6 == DMTP == --engram-ssd == JSON Grammar`), **`v3.7.0` `Muse-Glimmer-1.5-30B-NVFP4` `17/17` 3-way clean sweep** vs Official `muse-inference v0.1.0rc6` & `Basalt v0.10.0` (`RTX PRO 5000 72 GB` **`9/9`** & `RTX PRO 4500 32 GB` **`8/8`**, [`v3.7.0` Report](./docs/releases/v3.7.0_report.md), `2026-12-19`), and same-day `Qwen4-35B-A3B` head-to-head receipts vs **`Basalt v0.8.0 (bb70ebecd4)`** on `RTX PRO 5000 72 GB` (`NVFP4` **`8/8`**, `INT8` **`7/8`**, total **`15/16`**) & `RTX PRO 4500 32 GB` (**`5/6`**) ([`v3.6.0` Showdown](./docs/benchmarks/rival_basalt_080_qwen4_20261218.md), `2026-12-18`) plus physical `RTX 5070 Ti 16 GB` ([`2026-12-16` receipt](./docs/benchmarks/rival_basalt_080_qwen4_20261216.md)).
+Verified on `v3.10.0` (`10,096` Lean 4 theorems / `153` modules) with `compute-sanitizer --padding 65536` (`0 errors`, `0 sorry`, `0` custom axioms, `0` modularity warnings, Critical Domain consts/fns/branches/loops `100.0%` guarded & verified / `0` magic literals, `109/109` faithfulness mutations killed), **`0-ULP` greedy/Top-K parity** (`Solo == MTP == DFlash2 == loop_draft == C=1..32 pc=6 == DMTP == ExpPack == --engram-ssd == JSON Grammar`), **`v3.7.0` `Muse-Glimmer-1.5-30B-NVFP4` `17/17` 3-way clean sweep** vs Official `muse-inference v0.1.0rc6` & `Basalt v0.10.0` (`RTX PRO 5000 72 GB` **`9/9`** & `RTX PRO 4500 32 GB` **`8/8`**, [`v3.7.0` Report](./docs/releases/v3.7.0_report.md), `2026-12-19`), and same-day `Qwen4-35B-A3B` head-to-head receipts vs **`Basalt v0.8.0 (bb70ebecd4)`** on `RTX PRO 5000 72 GB` (`NVFP4` **`8/8`**, `INT8` **`7/8`**, total **`15/16`**) & `RTX PRO 4500 32 GB` (**`5/6`**) ([`v3.6.0` Showdown](./docs/benchmarks/rival_basalt_080_qwen4_20261218.md), `2026-12-18`) plus physical `RTX 5070 Ti 16 GB` ([`2026-12-16` receipt](./docs/benchmarks/rival_basalt_080_qwen4_20261216.md)).
 *Glossary:* **NVFP4** = 4-bit Blackwell FP4 weights/KV · **DFlash2** = 5-layer block-diffusion speculative drafter · **DMTP** = `Qwen3.8` block-diffusion drafter (`0 B` extra head VRAM) · **Engram SSD** = `O_DIRECT`/`io_uring` NVMe offload for N-gram embeddings · **0-ULP** = bit-exact output match vs solo decode.
 
 ### 1. Workstation Tier (`NVIDIA RTX PRO 5000 72 GB` / `32 GB` Blackwell)
@@ -22,6 +22,7 @@ Verified on `v3.9.0` (`10,096` Lean 4 theorems / `153` modules) with `compute-sa
 | **`Muse-Glimmer-1.5-30B NVFP4` ★** | **`16.1 GiB`** (`21.2 GiB` @ `128K`) | **`9,743 tok/s`** (`PRO 5000` / **`7,197`** `PRO 4500`; `128K` `5,665` / `4,137`) | — *(DFlash-2 default)* | **`329.1 tok/s`** (`PRO 5000` `42.5 ms` TTFT / **`239.6`** `PRO 4500` `58.0 ms`; `128K` `229.5`) | **`1,488.9 tok/s`** (`C=16` E2E **`1,310.0`** `PRO 5000` / **`1,132.7`** dec `997.5` E2E `PRO 4500`) | **`128K`** (`2.1M` opt-in `BasinKV` on `32 GB`) |
 | **`Inkling-2-Mini NVFP4`** | **`18.4 GiB`** | **`15,881 tok/s`** | `194.2 tok/s` | `713 tok/s` (`DFlash2`) | — | `512K` (`BasinKV` / `#871` `64K +27.7%`) |
 | **`Qwen3.8-Flash-Next` (`3.5 bpw`)** | **`40.0 GiB`** | `8,210 tok/s` | `161.5 tok/s` | `432` (`MTP`) · **`336.0`** (`#845` `DMTP` JSON `+18.3%`) | — | `256K+` (`NVFP4` KV) |
+| **`Dory2.0-4B-Q8` (`K=1..4`) ★** | **`4.00 GiB`** (`6.8 GiB` @ `24K`) | `v1` eager | `88.8` (`K=4`) / `196.7` (`K=1`) | **`127.4 tok/s`** (`PRO 5000` `K=4` `+43.6%` / **`99.5`** `PRO 4500`, `0-ULP` `loop_draft`, HTTP `K=3` **`119.5`**) | — | **`32K`** (Tool `5/6` @ `K=3`) |
 
 - **Fair head-to-head notes (`v3.7.0` `Muse-Glimmer-1.5-30B-NVFP4` 3-Way & `v3.6.0` `Qwen4-35B-A3B NVFP4` vs `Basalt`)**:
   - **`v3.7.0` `Muse-Glimmer-1.5-30B-NVFP4` (`2026-12-19`, vs Official `muse-inference v0.1.0rc6` & `Basalt v0.10.0`)**: **`17/17` clean sweep** across `RTX PRO 5000 72 GB` (`9/9`: `C=1` **`329.1 tok/s`** / **`42.5 ms`** TTFT, `16K/64K/128K` **`9,743 / 7,571 / 5,665`**, `C=1 128K` **`229.5`**, `C=4` **`536.4`** dec / `511.1` E2E, `C=16` **`1,488.9`** dec / `1,310.0` E2E, `C=16 16K` Avg TTFT **`14.57 s`**) & `RTX PRO 4500 32 GB` (`8/8`: `C=1` **`239.6`** / **`58.0 ms`**, `16K/64K/128K` **`7,197 / 5,499 / 4,137`**, `C=4` **`405.9`**, `C=16` **`1,132.7`** dec / `997.5` E2E, `C=16 16K` Avg TTFT **`19.66 s`** in `26.2 GiB`). *(Official delays long-prompt SSE first-token emission past an initial reasoning burst, inflating post-TTFT decode while trailing LeanSonic on end-to-end wall clock in every case.)*
@@ -125,6 +126,7 @@ Full VRAM-tiered setup, lossless text-only repacking (`python3 tools/pack_inklin
 | **Inkling-2-Mini DFlash 2** | https://huggingface.co/incoai/Inkling-2-Mini-DFlash2 | 5-layer Block-Diffusion drafter (`LEANSONIC_DFLASH2_DIR` / `--drafter`) | +1.0 GB |
 | **Inkling-2-Mini (BF16 Source)** | https://huggingface.co/orcarouter/Inkling-2-Mini-abliterated | Unquantized BF16 input for `leansonic quantize-flist` → `13 GB` 16 GB Zero-Spill pack | 16 GB+ (FLIST) |
 | **Qwen3.8-Flash-Next (Official)** | https://huggingface.co/Qwen/Qwen3.8-Flash-Next | `3:1` GDN + QSA + `512`-Expert MoE + `51B` Engram (`quantize-flist --bpw 3.5` → `40 GiB` VRAM) | 48 – 72 GB+ |
+| **Dory2.0-4B (`Q8_K_XL`)** | https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B | Elastic recurrent loops (`K=1..4`) + `0 B` extra-weight `0-ULP` `loop_draft` (`4.00 GiB` weights, `BF16` `KLD < 0.002`) | **8 – 16 GB+** |
 
 ---
 
@@ -133,8 +135,7 @@ Full VRAM-tiered setup, lossless text-only repacking (`python3 tools/pack_inklin
 Runtime configuration is unified into a **Lean 4-verified, zero-dependency Self-Documented `config.json`** (`schema_version: "2.0"`), generated from [`spec/LeanSonic/ConfigSchema.lean`](./spec/LeanSonic/ConfigSchema.lean) with proved precedence (`CLI > config.json > Default`).
 
 ```bash
-# Generate a Self-Documented preset (16gb-qwen4 | 16gb-inkling | 32gb-inkling | 72gb-qwen38)
-# (Note: Muse-Glimmer-1.5 auto-detects from `--weights <dir>` + sibling `*-assistant` without needing a preset)
+# Generate a Self-Documented preset (16gb-qwen4 | 16gb-inkling | 16gb-dory2 | 32gb-inkling | 32gb-muse-glimmer | 32gb-mistral5 | 72gb-qwen38 | 72gb-mistral5)
 ./target/release/leansonic init-config --preset 16gb-qwen4 --output leansonic.json
 
 # Launch with config.json (add `--engram-ssd` for 32/64 GB Host RAM) & inspect SHA-256 receipt
@@ -164,7 +165,7 @@ Runtime configuration is unified into a **Lean 4-verified, zero-dependency Self-
                                        ▼
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ Layer 3: Minimalist Rust Runtime & Blackwell PTX (`crates/`, `kernels/`)     │
-│  • 5 isolated backends (`inkling2`/`qwen38`/`qwen4`/`muse_glimmer`/`nemochonk`) │
+│  • 6 isolated backends (`inkling2`/`qwen38`/`qwen4`/`muse_glimmer`/`nemochonk`/`dory2`) │
 │  • W4A4/W8A8 Stream-K, NVFP4 QSA KV, Bevy Runahead, StateTier, & Engram SSD  │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -182,15 +183,15 @@ Runtime configuration is unified into a **Lean 4-verified, zero-dependency Self-
 
 ## Latest Releases (Top 5)
 
-Full engineering archive (`v0.1.0` – `v3.9.0`): **[GitHub Releases](https://github.com/tjm8874/LeanSonic/releases)** • **[`docs/releases/INDEX.md`](./docs/releases/INDEX.md)** ([日本語索引](./docs/releases/INDEX.ja.md)).
+Full engineering archive (`v0.1.0` – `v3.10.0`): **[GitHub Releases](https://github.com/tjm8874/LeanSonic/releases)** • **[`docs/releases/INDEX.md`](./docs/releases/INDEX.md)** ([日本語索引](./docs/releases/INDEX.ja.md)).
 
 | Release | Date (UTC) | Highlights | Report |
 | :--- | :---: | :--- | :---: |
+| **`v3.10.0`** | `2026-12-24` | **6th Native Model `Dory2.0-4B` Elastic Loops + `0-ULP` `loop_draft` (`#1423`), Lossless `ExpPack` BF16 KV & `PromptParkPool` (`#1425`), Self-SSOT Audit #19 (`#1424`), NVMe/RFC 8259 Hardening (`#1426`), & Presets/Docs Sync (`#1428`, `#1430`, `#1431`)**: `Dory2.0-4B-Q8` (`4.00 GiB`, `K=4` ABBA `PRO 5000` `127.4` `+43.6%` / `PRO 4500` `99.5` `+43.1%`, HTTP `K=3` `119.5`, Tool `5/6` in `6.80 GiB`); `ExpPack` (`1.49–1.51×`, `4.81–6.41 GB/s`, `+0 B` VRAM) + `PromptParkPool` (`Muse-Glimmer` `16K` TTFT `17.42×`, `Mistral-5` `4K` `8.98×`, `0-ULP`); **`10,096` proved (`153` modules, `0 sorry`)** | [EN](./docs/releases/v3.10.0_report.md) / [JA](./docs/releases/v3.10.0_report.ja.md) |
 | **`v3.9.0`** | `2026-12-22` | **Constructive Lean 4 `ModelOptSynthesis` Theorem System & `leansonic strategy` CLI (`#1374` / PR `#1382`)**: Automatically synthesizes conflict-free `0-ULP` Blackwell optimization strategies (`19` canonical passes, `3` opt-in guards) from `(ModelArchTraits × SKU × KvPrecisionMode)` via Layer 2 `LowRustIR`; proves all `5` meta-theorems + `5`-model horizontal rollout ratchet; verifies `60/60` cell 3-way parity (`Lean == LowRustIR == config.json`), unknown `6th+`-model auto-synthesis, and Gate 5 fail-closed / CLI E2E; **`9,562` proved (`143` modules, `0 sorry`, `0 errors`)** | [EN](./docs/releases/v3.9.0_report.md) / [JA](./docs/releases/v3.9.0_report.ja.md) |
 | **`v3.8.3`** | `2026-12-22` | **5-Model Cross-Pollination & Ultra-Long-Context Sweep (`Muse-Glimmer-1.5` `64K–256K` Split-KV `+200%–+349%` & `B=64` LM Head `-74.3%` `1,611 tok/s` [`#1342`/`#1328`]; `Mistral-5-Nano` KV Prefetch `u4` `-59.8%` micro / `+5.4%` E2E [`#1331`], Row-Parallel Pass-2 `-72.5%` / `64K +9.22%` / `32K +5.59%` [`#1346`/`#1364`], `1 KiB` FTZ-Safe Grammar JSON Argmax `-99.5%` D2H / `+6.18%` [`#1368`], HTTP `serve` + Tekken v15 `tool_calls` [`#1353`/`#1367`]; Cross-Model `C=1` `0-ULP` Prefix Reuse `12.81×` / `10.97×` / `7.89×` [`#1353`], Qwen4/Qwen3.8 KV Prefetch `60/60` [`#1347`], Prefill Early-Stop [`#1348`], DF2 Pruning `-11.9%` [`#1351`], Inkling-2 Pattern Extrap `+4.25%` [`#1349`]; PTX Sync/CFG, Qwen4 & SpecDecode/DF2/MTP SSOT `-37.0%` `unvD`, FFI Audit [`#1326`–`#1371`])**: `24` PRs, **`9,435` proved (`142` modules, `0 sorry`, `0 errors`)** | [EN](./docs/releases/v3.8.3_report.md) / [JA](./docs/releases/v3.8.3_report.ja.md) |
 | **`v3.8.2`** | `2026-12-21` | **`Mistral-5-Nano` 16 GB Consumer GPU Tuning (`RTX 5070 Ti` `15.3→120.5` `7.88×` cold / `124.9` Conv, `146.8` JSON, `128.9` Prose; Dual-Bus + `#1319` Resident-First `27/27` wins, `0 B` VRAM), `Muse-Glimmer-1.5` Pattern Extrap + Wide Verify `B=32..64` (`#1297`/`#1311`: YAML `1,113.9` `+79.6%`, JSON `1,109.0` `+78.1%`, `0.00%` Conv/Prose overhead) + 16 GB Recipe & BasinKV Reclaim (`#1293`/`#1298`) + OpenAI `tools`/ATEM (`#1310`), BorrowSanitizer FFI Provenance Lean SSOT (`#1318`), PTX Audit Fixes (`#1314`/`#1315`), & Qwen3.8/Engram SSOT (`#1296`/`#1309`)**: `15` PRs, `0` open issues, **`8,577` proved (`137` modules, `0 sorry`, `0 errors`)** | [EN](./docs/releases/v3.8.2_report.md) / [JA](./docs/releases/v3.8.2_report.ja.md) |
 | **`v3.8.1`** | `2026-12-20` | **Cross-Model Transfer (`#1286`: `Muse-Glimmer-1.5` Unified `128x4` Swizzle `-1.47 GiB` VRAM & `Qwen4` INT8 KV Hoist), Fused Scale-Argmax/Top-16 (`#1273`), `C=1` Multi-Turn Prefix Reuse (`#1278`: `20.8K` Turn-2 `8.07×`), `Mistral-5-Nano` MTP Skip (`#1282`) & SSOT Audit (`#1274`/`#1285`: Rust Consts `74.7% → 80.6%`), SentryWard/WarpDRF PTX Audit (`#1281`), & Serving Hardening (`#1275`/`#1276`)**: `9/9` issues closed (`#1287`–`#1290`), `Muse-Glimmer` `weights 16.14 → 14.67 GiB` (`C=1` `+0.18%`, `C=4` `+0.47%`, `3/3` ABBA, `0-ULP`), `8,231` proved (`129` modules, `0 sorry`, `0 errors`) | [EN](./docs/releases/v3.8.1_report.md) / [JA](./docs/releases/v3.8.1_report.ja.md) |
-| **`v3.8.0`** | `2026-12-20` | **Native Blackwell `Mistral-5-Nano` (`NemoChonk-Nano-95B-A7B`) Support & `RTX PRO 4500 32 GB` Sweep (`5/5` vs `Basalt #run-490`)**: Algebraic `MXFP4→NVFP4` (`99.30%` `0-ULP`), `DualSlotReplaySSM`, Host-Mapped Embed (`+1.50 GiB` → `300/512` slots/layer), swizzled `cuBLASLt` NVFP4 (`0 B` extra VRAM), 12t AVX-512 Hybrid Cold-MoE (`+28.9%`), Adaptive MTP (`tau=3.5`), `INT8` 64K DSA KV + `29.2 KiB` FP16 TC MQA, Chunked WY TF32 `GDP r=3` (`0 B` extra VRAM), & `6–8`-slot interleaved H2D ring (`PRO 4500`: `16K` **`9,097`** `+20.1%`, `64K` **`8,517`** `+9.6%`, `Conv 191.5`, `Struct JSON 299.6`, `Prose 196.3`; `PRO 5000`: **`12,842 / 11,888`**, `Struct 378.2`; `8,210` proved, `0 errors`) | [EN](./docs/releases/v3.8.0_report.md) / [JA](./docs/releases/v3.8.0_report.ja.md) |
 
 ---
 

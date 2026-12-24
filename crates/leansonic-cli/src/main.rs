@@ -107,7 +107,7 @@ fn print_help() {
     println!("  leansonic serve [--weights <dir>] [--spec 0..7|auto] [--effort none|low|high] [--host 127.0.0.1] [--port 8080] [--model inkling-2-mini]");
     println!("  leansonic quantize-flist --input <bf16_dir> [--base <q38_dir>] --output <out_dir> [--profile 16gb-jp-en-code] [--bpw 2.5|3.0|3.5|4.0|6.0] [--scale-mode u8|shift2] [--beam 8..128] [--cd-iters N] [--hq] [--calib <file.fcal>] [--device auto|cuda|cpu] [--max-layers N] [--threads N]");
     println!("  leansonic collect-calib --weights <model_dir> --output <calib.fcal> [--calib-preset default|jp-en-code] [--text <corpus.txt>] [--max-tokens N]");
-    println!("  leansonic init-config --preset <16gb-qwen4|16gb-inkling|32gb-inkling|72gb-qwen38> [--output <config.json>]");
+    println!("  leansonic init-config --preset <16gb-qwen4|16gb-inkling|16gb-dory2|32gb-inkling|32gb-muse-glimmer|32gb-mistral5|72gb-qwen38|72gb-mistral5> [--output <config.json>]");
     println!("  leansonic dump-config [--config <config.json>] [--preset <name>] [--sha256-only]");
     println!("  leansonic impact [--diff <base>..HEAD | --files <f1,f2,...> | --trace-kernel <name>] [--audit] [--json]");
     println!("  leansonic strategy --model <dir|config.json|slug> [--sku <5070ti|pro4500|pro5000|gb10> | --vram-gib <N>] [--geforce] [--kv <bf16|int8|nvfp4>] [--non-greedy] [--grammar-conflict] [--json]");

@@ -72,12 +72,12 @@ deriving DecidableEq, Repr
 def configCatalog : List ParamSpec :=
   [ -- Group 1: `model`
     { group := "model", name := "weights"
-    , description := "Path to model weights directory (FLIST v1/v2, NVFP4, or Qwen3.8 pack)"
+    , description := "Path to model weights directory or GGUF (FLIST v1/v2, NVFP4, FP8, Qwen3.8, Mistral-5-Nano, Muse-Glimmer-1.5, or Dory2.0-4B)"
     , rangeDesc := "non-empty filesystem path | null"
     , domain := .optPath, defaultVal := .vNull
     , cliFlag := "--weights", legacyEnvVar := "LEANSONIC_Q38_MODEL" }
   , { group := "model", name := "dflash2_dir"
-    , description := "Optional path to DFlash 2 block-drafter weights directory for Inkling-2-Mini"
+    , description := "Optional path to DFlash 2 block-drafter weights directory (Inkling-2-Mini, Qwen4-35B-A3B, or Muse-Glimmer-1.5)"
     , rangeDesc := "non-empty filesystem path | null"
     , domain := .optPath, defaultVal := .vNull
     , cliFlag := "--dflash2-dir", legacyEnvVar := "LEANSONIC_DFLASH2_DIR" }
