@@ -616,4 +616,14 @@ pub const KERNEL_FAMILY_CATALOG: &[KernelFamilySpec] = &[
         min_test_cmd: "cargo test -p leansonic-core nemochonk",
         min_bench_cmd: "./target/release/leansonic verify-parity",
     },
+    KernelFamilySpec {
+        prefix_pattern: "dory2_",
+        component: ComponentId::CommonHeaders,
+        stage: "Dory2::Target+LoopDraft (52-phys/124-logical Elastic Loops K=1..4, 3-Householder GDP, NoPE GQA & W8A8/DP4A; see Dory2LoopSpec1423.lean)",
+        cuda_unit: "kernels/dory2_sm120.cu",
+        rust_callers: "crates/leansonic-core/src/dory2_gpu/mod.rs",
+        lean_theorems: &["spec/LeanSonic/Core/MathAndIsa.lean (LeanSonic.Core.MathAndIsa.butterfly_reduce4_0ulp_exact)", "spec/LeanSonic/Core/MathAndIsa.lean (LeanSonic.Core.MathAndIsa.smem_interval_boundary_exact)", "spec/LeanSonic/Proofs/GrammarBitset/CoreAndBitset.lean (LeanSonic.Proofs.GrammarBitset.masked_argmax_sound)"],
+        min_test_cmd: "cargo test -p leansonic-core dory2_gpu",
+        min_bench_cmd: "python3 tools/bench_tool_usage_6models_1423.py --bin ./target/release/leansonic --only dory2_4b",
+    },
 ];

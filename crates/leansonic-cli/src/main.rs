@@ -10,6 +10,7 @@ mod eval_kld;
 mod eval_memt;
 mod multiseq;
 mod serve_batch;
+mod serve_dory2;
 mod serve_muse_glimmer;
 mod serve_nemochonk;
 mod serve_qwen4;
@@ -1449,6 +1450,7 @@ fn cmd_prompt(args: &[String]) -> Result<(), String> {
         top_p,
         seed,
         script_filter: None,
+        num_loops: None,
     };
 
     if emit_json {
@@ -4025,6 +4027,9 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     let mut script_filter = leansonic_core::serving::ScriptFilterMode::Off;
     let mut admission_policy = leansonic_core::serving::AdmissionPolicy::Off;
     let mut prefill_yield_chunk_opt: Option<usize> = None;
+    let mut dory2_num_loops: usize = leansonic_core::generated_spec::DORY2_DEFAULT_LOOPS_1423_SSOT;
+    let mut dory2_kv_mode = leansonic_core::dory2_gpu::Dory2KvMode::PerLoop;
+    let mut dory2_draft_loops: usize = 1;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -4092,7 +4097,41 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
             "--spec" => {
                 i += 1;
                 let raw = args.get(i).ok_or("missing value after --spec")?;
-                (spec_opt, spec_auto) = parse_spec_flag(raw)?;
+                if raw.eq_ignore_ascii_case("loop_draft") {
+                    spec_opt = Some(4);
+                    spec_auto = false;
+                } else {
+                    (spec_opt, spec_auto) = parse_spec_flag(raw)?;
+                }
+            }
+            "--num-loops" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value after --num-loops")?;
+                dory2_num_loops = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --num-loops: {raw}"))?;
+            }
+            "--draft-loops" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value after --draft-loops")?;
+                dory2_draft_loops = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --draft-loops: {raw}"))?;
+            }
+            "--recurrent-kv-mode" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("missing value after --recurrent-kv-mode")?;
+                dory2_kv_mode = match raw.as_str() {
+                    "per_loop" => leansonic_core::dory2_gpu::Dory2KvMode::PerLoop,
+                    "last_loop" => leansonic_core::dory2_gpu::Dory2KvMode::LastLoop,
+                    other => {
+                        return Err(format!(
+                            "invalid --recurrent-kv-mode: {other} (expected per_loop or last_loop)"
+                        ))
+                    }
+                };
             }
             "--drafter" => {
                 i += 1;
@@ -4229,6 +4268,39 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
 
     if let Some(dir_str) = weights_dir {
         let dir = Path::new(&dir_str);
+        let is_dory2_path = leansonic_core::dory2_gpu::is_dory2_gguf(dir)
+            || (dir.is_dir()
+                && (dir
+                    .join("NVIDIA-Nemotron-Labs-Dory2.0-4B-Q8_K_XL.gguf")
+                    .is_file()
+                    || dir
+                        .join("NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf")
+                        .is_file()));
+        if is_dory2_path {
+            let max_ctx = env::var("LEANSONIC_CTX")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(32768);
+            let gpu = leansonic_core::dory2_gpu::Dory2GpuEngine::load_from_path(dir, max_ctx)?;
+            let want_spec = spec_auto || spec_opt != Some(0);
+            let backend: Arc<dyn ServingBackend> = Arc::new(serve_dory2::Dory2ServingBackend::new(
+                gpu,
+                dory2_num_loops,
+                dory2_kv_mode,
+                dory2_draft_loops,
+                want_spec,
+            )?);
+            let salt_cap = max_ctx.saturating_mul(16);
+            return leansonic_core::serving::serve_openai_http_with_backend_and_admission(
+                &host,
+                port,
+                "nvidia-nemotron-labs-dory2.0-4b",
+                backend,
+                admission_policy,
+                salt_cap,
+            )
+            .map_err(|e| format!("server I/O error: {e}"));
+        }
         if !dir.is_dir() {
             return Err(format!(
                 "weights directory not found: {} (download weights first; e.g. `hf download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir ./weights/Qwen4-35B-A3B-NVFP4`)",
@@ -4629,6 +4701,7 @@ fn verify_prompt_vs_serve_parity() -> Result<(), String> {
         top_p: 1.0,
         seed: 42,
         script_filter: None,
+        num_loops: None,
     };
     let solo = run_single_prompt(&req, |_, _| {});
     let slot_served = execute_generation_on_slot(&req, 53, |_, _| {});

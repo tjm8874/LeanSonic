@@ -369,6 +369,7 @@ fn single_prompt_minus_p_and_openai_serve_http_sse_are_0ulp_identical() {
             top_p: 1.0,
             seed: 42,
             script_filter: None,
+            num_loops: None,
         },
         |_, _| {},
     );
@@ -400,6 +401,7 @@ fn single_prompt_minus_p_and_openai_serve_http_sse_are_0ulp_identical() {
             top_p: 1.0,
             seed: 42,
             script_filter: None,
+            num_loops: None,
         },
         37,
         |_, _| {},

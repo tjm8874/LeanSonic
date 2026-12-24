@@ -1,0 +1,2661 @@
+//! Native `NVIDIA-Nemotron-Labs-Dory2.0-4B` Blackwell (`sm_120a`/`sm_121a`) Full-GPU Engine (`#1423`).
+//!
+//! Clean-room implementation governed by `spec/LeanSonic/Proofs/Dory2LoopSpec1423.lean`:
+//! - GGUF `Q8_K_XL` (`4.40 GB`, repacked to 16-byte aligned SoA `Q8_0` for full-rate `sm_120a`
+//!   `m16n8k32.s8.s8.s32` W8A8 INT8 Tensor Core + vectorized `int4` DP4A GEMV) & `BF16` parity.
+//! - Elastic Latent Recurrence `K ∈ {1, 2, 3, 4}` (default `K = 4`), `per_loop` / `last_loop` KV.
+//! - Built-in `loop_draft` self-speculative decoding (`0 B` extra weights, `0-ULP` Input-14 sharing,
+//!   isolated 1-Loop Draft State Bank, `O(1)` rollback).
+
+use core::ffi::c_void;
+use std::ffi::CString;
+use std::fs::File;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+use crate::cuda_ffi::{
+    check_cu, compile_cuda_to_ptx_nvrtc, CUdeviceptr, CUfunction, CUmodule, CUstream,
+    CudaContextHandle, DeviceBuf,
+};
+use crate::generated_low_ir::{
+    dory2_attn_slot_idx_1423_ir, dory2_gdp_needs_neg_exp_1423_ir, dory2_gdp_slot_idx_1423_ir,
+    dory2_logical_layers_1423_ir, dory2_loop_draft_enabled_1423_ir, dory2_rollback_pos_1423_ir,
+    dory2_valid_num_loops_1423_ir,
+};
+use crate::generated_spec::{
+    DORY2_ADAPTER_RANK_1423_SSOT, DORY2_ATTN_HEADS_1423_SSOT, DORY2_ATTN_HEAD_DIM_1423_SSOT,
+    DORY2_ATTN_KV_HEADS_1423_SSOT, DORY2_COND_DIM_1423_SSOT, DORY2_CONV_CHANNELS_1423_SSOT,
+    DORY2_DEFAULT_LOOPS_1423_SSOT, DORY2_FFN_1423_SSOT, DORY2_GDP_HOUSEHOLDER_1423_SSOT,
+    DORY2_GDP_K_HEADS_1423_SSOT, DORY2_GDP_K_HEAD_DIM_1423_SSOT, DORY2_GDP_V_HEADS_1423_SSOT,
+    DORY2_GDP_V_HEAD_DIM_1423_SSOT, DORY2_HIDDEN_1423_SSOT, DORY2_INPUT_LAYERS_1423_SSOT,
+    DORY2_MAX_LOOPS_1423_SSOT, DORY2_PHYS_LAYERS_1423_SSOT, DORY2_Q8_BLOCK_1423_SSOT,
+    DORY2_RECURRENT_LAYERS_1423_SSOT, DORY2_TOTAL_ATTN_SLOTS_1423_SSOT,
+    DORY2_TOTAL_GDP_SLOTS_1423_SSOT, DORY2_VOCAB_1423_SSOT,
+};
+
+pub mod gguf;
+pub mod tokenizer;
+
+pub use gguf::is_dory2_gguf;
+use gguf::{
+    dequant_tensor_to_f32, read_dory2_gguf_header, read_tensor_bytes, repack_q8_0_to_soa,
+    Dory2GgufHeader, GGML_TYPE_BF16, GGML_TYPE_Q8_0,
+};
+pub use tokenizer::{
+    parse_dory2_xml_tool_calls, Dory2Tokenizer, DORY2_STOP_TOKENS, DORY2_TOK_BOS, DORY2_TOK_IM_END,
+    DORY2_TOK_IM_START, DORY2_TOK_THINK, DORY2_TOK_THINK_END, DORY2_TOK_TOOL_CALL,
+    DORY2_TOK_TOOL_CALL_END,
+};
+
+const CUDA_DORY2_SRC: &str = include_str!("../../../../kernels/dory2_sm120.cu");
+
+const DORY2_D: usize = DORY2_HIDDEN_1423_SSOT;
+const DORY2_FFN: usize = DORY2_FFN_1423_SSOT;
+const DORY2_VOCAB: usize = DORY2_VOCAB_1423_SSOT;
+const DORY2_COND: usize = DORY2_COND_DIM_1423_SSOT;
+const DORY2_RANK: usize = DORY2_ADAPTER_RANK_1423_SSOT;
+const DORY2_CONV_CH: usize = DORY2_CONV_CHANNELS_1423_SSOT;
+const DORY2_GDP_STATE_FLOATS: usize =
+    DORY2_GDP_V_HEADS_1423_SSOT * DORY2_GDP_K_HEAD_DIM_1423_SSOT * DORY2_GDP_V_HEAD_DIM_1423_SSOT;
+const DORY2_CONV_STATE_FLOATS: usize = 3 * DORY2_CONV_CH;
+const DORY2_MAX_BATCH: usize = 64;
+const DORY2_MAX_VERIFY_B: usize = 8; // gamma <= 7 -> B <= 8
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Dory2KvMode {
+    PerLoop,
+    LastLoop,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Dory2SpecStats {
+    pub verify_rounds: usize,
+    pub total_drafted: usize,
+    pub total_accepted: usize,
+    pub total_emitted: usize,
+    pub draft_ms: f64,
+    pub verify_ms: f64,
+    pub rollback_ms: f64,
+}
+
+struct Dory2KernelFns {
+    _module: CUmodule,
+    embed_q8_f32: CUfunction,
+    embed_bf16_f32: CUfunction,
+    quant_x_q8_32: CUfunction,
+    q8_dp4a_gemv_f32: CUfunction,
+    q8_dp4a_gemm_b8_f32: CUfunction,
+    w8a8_tc_gemm_f32: CUfunction,
+    bf16_linear_f32: CUfunction,
+    rmsnorm_adaln_f32: CUfunction,
+    mul_vec_f32: CUfunction,
+    relu2_f32: CUfunction,
+    add_vec_f32: CUfunction,
+    seam_entry_f32: CUfunction,
+    state_update_exit_f32: CUfunction,
+    conv1d_silu_batch_f32: CUfunction,
+    gdp_rect_3h_f32: CUfunction,
+    gated_group_rms_norm_f32: CUfunction,
+    kv_write_bf16: CUfunction,
+    nope_gqa_attn_f32: CUfunction,
+    argmax_stage1_f32: CUfunction,
+}
+
+impl Dory2KernelFns {
+    fn compile(ctx: &CudaContextHandle) -> Result<Self, String> {
+        let ptx = compile_cuda_to_ptx_nvrtc(CUDA_DORY2_SRC, "compute_120")?;
+        let mut module: CUmodule = core::ptr::null_mut();
+        unsafe {
+            check_cu(
+                (ctx.api.cuModuleLoadData)(&mut module, ptx.as_ptr().cast()),
+                "cuModuleLoadData(dory2)",
+            )?;
+        }
+        let get = |name: &str| -> Result<CUfunction, String> {
+            let cs = CString::new(name).map_err(|e| e.to_string())?;
+            let mut f: CUfunction = core::ptr::null_mut();
+            unsafe {
+                check_cu(
+                    (ctx.api.cuModuleGetFunction)(&mut f, module, cs.as_ptr()),
+                    name,
+                )?;
+            }
+            Ok(f)
+        };
+        Ok(Self {
+            _module: module,
+            embed_q8_f32: get("dory2_embed_q8_f32")?,
+            embed_bf16_f32: get("dory2_embed_bf16_f32")?,
+            quant_x_q8_32: get("dory2_quant_x_q8_32")?,
+            q8_dp4a_gemv_f32: get("dory2_q8_dp4a_gemv_f32")?,
+            q8_dp4a_gemm_b8_f32: get("dory2_q8_dp4a_gemm_b8_f32")?,
+            w8a8_tc_gemm_f32: get("dory2_w8a8_tc_gemm_f32")?,
+            bf16_linear_f32: get("dory2_bf16_linear_f32")?,
+            rmsnorm_adaln_f32: get("dory2_rmsnorm_adaln_f32")?,
+            mul_vec_f32: get("dory2_mul_vec_f32")?,
+            relu2_f32: get("dory2_relu2_f32")?,
+            add_vec_f32: get("dory2_add_vec_f32")?,
+            seam_entry_f32: get("dory2_seam_entry_f32")?,
+            state_update_exit_f32: get("dory2_state_update_exit_f32")?,
+            conv1d_silu_batch_f32: get("dory2_conv1d_silu_batch_f32")?,
+            gdp_rect_3h_f32: get("dory2_gdp_rect_3h_f32")?,
+            gated_group_rms_norm_f32: get("dory2_gated_group_rms_norm_f32")?,
+            kv_write_bf16: get("dory2_kv_write_bf16")?,
+            nope_gqa_attn_f32: get("dory2_nope_gqa_attn_f32")?,
+            argmax_stage1_f32: get("dory2_argmax_stage1_f32")?,
+        })
+    }
+}
+
+enum Dory2Linear {
+    Q8Split {
+        w_i8: DeviceBuf,
+        w_scale_f16: DeviceBuf,
+        n_out: usize,
+        k_in: usize,
+    },
+    Bf16 {
+        w_bf16: DeviceBuf,
+        n_out: usize,
+        k_in: usize,
+    },
+}
+
+/// Precomputed per-`(K, r)` modulation vectors for a conditioned layer (`layer_idx >= 14`),
+/// eliminating 4 GEMVs per visited layer with `0-ULP` mathematical exactness.
+struct LayerCondBank {
+    /// Stacked `[num_slots, 3072]` FP32 (`1 + W_gamma * c + b_gamma`)
+    gamma_1p: DeviceBuf,
+    /// Stacked `[num_slots, 3072]` FP32 (`W_beta * c + b_beta`)
+    beta: DeviceBuf,
+    /// Stacked `[num_slots, 256]` FP32 (`W_ad_gate * c + b_ad_gate`)
+    ad_gate: DeviceBuf,
+    /// Stacked `[num_slots, 3072]` FP32 (`1 + W_gate * c + b_gate`)
+    out_gate: DeviceBuf,
+    ad_down: Dory2Linear,
+    ad_up: Dory2Linear,
+}
+
+#[allow(clippy::large_enum_variant)]
+enum Dory2Mixer {
+    Gdp {
+        local_idx: usize,
+        q_proj: Dory2Linear,
+        k_proj: Dory2Linear,
+        v_proj: Dory2Linear,
+        z_gate: Dory2Linear,
+        a_proj: Dory2Linear,
+        b_proj: Dory2Linear,
+        o_proj: Dory2Linear,
+        ssm_a: DeviceBuf,
+        ssm_dt_bias: DeviceBuf,
+        ssm_conv1d_w: DeviceBuf,
+        ssm_norm_w: DeviceBuf,
+    },
+    Attn {
+        local_idx: usize,
+        q_proj: Dory2Linear,
+        k_proj: Dory2Linear,
+        v_proj: Dory2Linear,
+        o_proj: Dory2Linear,
+    },
+    Mlp {
+        up_proj: Dory2Linear,
+        down_proj: Dory2Linear,
+    },
+}
+
+struct Dory2Layer {
+    block_kind: u64, // 0 = Input, 1 = Recurrent, 2 = Output
+    norm_w: DeviceBuf,
+    cond: Option<LayerCondBank>,
+    mixer: Dory2Mixer,
+}
+
+struct Dory2GlobalSeams {
+    entry_norm_w: DeviceBuf,
+    /// 10 precomputed slots `(K=1..4, k=0..K-1)` × `3072` FP32
+    ent_gamma_1p: DeviceBuf,
+    ent_beta: DeviceBuf,
+    ent_mix: DeviceBuf,
+    exit_gate: DeviceBuf,
+    state_alpha_sp: DeviceBuf,
+    state_update_w: DeviceBuf,
+    state_update_b: DeviceBuf,
+}
+
+pub struct Dory2GpuEngine {
+    ctx: Arc<CudaContextHandle>,
+    fns: Dory2KernelFns,
+    tokenizer: Dory2Tokenizer,
+    rms_eps: f32,
+    max_ctx: usize,
+    pos: usize,
+    num_loops: usize,
+    kv_mode: Dory2KvMode,
+    draft_loops: usize,
+    is_bf16_weights: bool,
+    vram_weight_bytes: usize,
+
+    // Weights
+    embed: Dory2Linear,
+    output_norm_w: DeviceBuf,
+    lm_head: Dory2Linear,
+    seams: Dory2GlobalSeams,
+    layers: Vec<Dory2Layer>,
+
+    // State banks (`73` GDP + `19` Attn slots, Lean 4 SSOT disjoint)
+    gdp_state: Vec<DeviceBuf>,
+    conv_state: Vec<DeviceBuf>,
+    k_cache: Vec<DeviceBuf>,
+    v_cache: Vec<DeviceBuf>,
+
+    // O(1) Speculative Verify / Draft Rollback Snapshots
+    /// Target Recurrent+Output GDP step history `[50][B <= 8]` + Input-14 `[6][B <= 8]` + Draft `[17][B <= 8]`
+    verify_gdp_hist: Vec<DeviceBuf>, // 73 slots × (DORY2_MAX_VERIFY_B * DORY2_GDP_STATE_FLOATS * 4)
+    verify_conv_hist: Vec<DeviceBuf>, // 73 slots × (DORY2_MAX_VERIFY_B * DORY2_CONV_STATE_FLOATS * 4)
+
+    // Reusable activation scratch (all sized for `DORY2_MAX_BATCH`)
+    tok_ids_dev: DeviceBuf,
+    x_buf: DeviceBuf,          // [B, 3072]
+    h_in_buf: DeviceBuf,       // [B, 3072]
+    state_s_buf: DeviceBuf,    // [B, 3072]
+    x_in_buf: DeviceBuf,       // [B, 3072]
+    u_buf: DeviceBuf,          // [B, 3072]
+    ad_mid_buf: DeviceBuf,     // [B, 256]
+    y_buf: DeviceBuf,          // [B, 3072]
+    mlp_mid_buf: DeviceBuf,    // [B, 12288]
+    gdp_v_buf: DeviceBuf,      // [B, 9216]
+    gdp_k_buf: DeviceBuf,      // [B, 1536]
+    gdp_q_buf: DeviceBuf,      // [B, 512]
+    gdp_z_buf: DeviceBuf,      // [B, 3072]
+    gdp_a_buf: DeviceBuf,      // [B, 96]
+    gdp_b_buf: DeviceBuf,      // [B, 288]
+    attn_q_buf: DeviceBuf,     // [B, 3072]
+    attn_k_buf: DeviceBuf,     // [B, 1024]
+    attn_v_buf: DeviceBuf,     // [B, 1024]
+    q8_x_i8: DeviceBuf,        // [B, 12288] int8
+    q8_x_scale: DeviceBuf,     // [B, 384] f32
+    logits_buf: DeviceBuf,     // [DORY2_MAX_VERIFY_B, 131072] f32
+    argmax_vals: DeviceBuf,    // [DORY2_MAX_VERIFY_B, 128] f32
+    argmax_ids: DeviceBuf,     // [DORY2_MAX_VERIFY_B, 128] i32
+    draft_h_in_buf: DeviceBuf, // [DORY2_MAX_VERIFY_B, 3072] f32 (`0-ULP` shared Input-14 output)
+}
+
+// SAFETY: `Dory2GpuEngine` owns CUDA device handles (`CUmodule`, `CUfunction`, `DeviceBuf`)
+// exclusively; every entry point binds the engine's CUDA context (`self.ctx.bind_current()`)
+// and callers serialize access under a `Mutex` (matching `NemoChonkGpuEngine` / `MuseGlimmerGpuEngine`).
+unsafe impl Send for Dory2GpuEngine {}
+
+#[inline]
+fn rec_cond_slot(num_loops: usize, loop_k: usize) -> usize {
+    (num_loops * (num_loops - 1)) / 2 + loop_k
+}
+
+#[inline]
+fn silu_f32(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+
+#[inline]
+fn softplus_f32(x: f32) -> f32 {
+    if x > 20.0 {
+        x
+    } else {
+        (x.exp()).ln_1p()
+    }
+}
+
+fn matvec_f32(w: &[f32], x: &[f32], bias: Option<&[f32]>, n_out: usize, k_in: usize) -> Vec<f32> {
+    let mut out = vec![0.0_f32; n_out];
+    for r in 0..n_out {
+        let row = &w[r * k_in..(r + 1) * k_in];
+        let mut s = 0.0_f64;
+        for c in 0..k_in {
+            s += (row[c] as f64) * (x[c] as f64);
+        }
+        if let Some(b) = bias {
+            s += b[r] as f64;
+        }
+        out[r] = s as f32;
+    }
+    out
+}
+
+fn sinusoidal_embed_256(v: f32) -> [f32; DORY2_COND] {
+    let mut out = [0.0_f32; DORY2_COND];
+    let half = DORY2_COND / 2;
+    let ln100 = 100.0_f64.ln();
+    for i in 0..half {
+        let freq = (-ln100 * (i as f64) / (half as f64)).exp();
+        let angle = 100.0_f64 * (v as f64) * freq;
+        out[i] = angle.cos() as f32;
+        out[half + i] = angle.sin() as f32;
+    }
+    out
+}
+
+fn upload_f32(ctx: &Arc<CudaContextHandle>, data: &[f32]) -> Result<DeviceBuf, String> {
+    let buf = DeviceBuf::alloc_zeroed(ctx, core::mem::size_of_val(data))?;
+    let bytes = unsafe {
+        core::slice::from_raw_parts(data.as_ptr().cast::<u8>(), core::mem::size_of_val(data))
+    };
+    buf.copy_from_host_bytes(bytes)?;
+    Ok(buf)
+}
+
+fn upload_linear(
+    ctx: &Arc<CudaContextHandle>,
+    file: &mut File,
+    hdr: &Dory2GgufHeader,
+    name: &str,
+    expected_k: usize,
+    expected_n: usize,
+    vram_bytes: &mut usize,
+) -> Result<Dory2Linear, String> {
+    let info = hdr
+        .tensors
+        .get(name)
+        .ok_or_else(|| format!("missing GGUF tensor `{name}`"))?;
+    if info.dims.len() < 2
+        || info.dims[0] as usize != expected_k
+        || info.dims[1] as usize != expected_n
+    {
+        return Err(format!(
+            "tensor `{name}` dims {:?} != ({expected_k}, {expected_n})",
+            info.dims
+        ));
+    }
+    let raw = read_tensor_bytes(file, hdr.data_offset, info)?;
+    match info.ggml_type {
+        GGML_TYPE_Q8_0 => {
+            let (w_i8, w_scale) = repack_q8_0_to_soa(&raw)?;
+            let d_i8 = DeviceBuf::alloc_zeroed(ctx, w_i8.len())?;
+            let d_s = DeviceBuf::alloc_zeroed(ctx, w_scale.len() * 2)?;
+            let b_i8 =
+                unsafe { core::slice::from_raw_parts(w_i8.as_ptr().cast::<u8>(), w_i8.len()) };
+            let b_s = unsafe {
+                core::slice::from_raw_parts(w_scale.as_ptr().cast::<u8>(), w_scale.len() * 2)
+            };
+            d_i8.copy_from_host_bytes(b_i8)?;
+            d_s.copy_from_host_bytes(b_s)?;
+            *vram_bytes += d_i8.byte_len + d_s.byte_len;
+            Ok(Dory2Linear::Q8Split {
+                w_i8: d_i8,
+                w_scale_f16: d_s,
+                n_out: expected_n,
+                k_in: expected_k,
+            })
+        }
+        GGML_TYPE_BF16 => {
+            let d_bf16 = DeviceBuf::alloc_zeroed(ctx, raw.len())?;
+            d_bf16.copy_from_host_bytes(&raw)?;
+            *vram_bytes += d_bf16.byte_len;
+            Ok(Dory2Linear::Bf16 {
+                w_bf16: d_bf16,
+                n_out: expected_n,
+                k_in: expected_k,
+            })
+        }
+        other => Err(format!("linear `{name}` unsupported ggml_type {other}")),
+    }
+}
+
+fn load_f32_tensor(file: &mut File, hdr: &Dory2GgufHeader, name: &str) -> Result<Vec<f32>, String> {
+    let info = hdr
+        .tensors
+        .get(name)
+        .ok_or_else(|| format!("missing GGUF tensor `{name}`"))?;
+    let raw = read_tensor_bytes(file, hdr.data_offset, info)?;
+    dequant_tensor_to_f32(&raw, info.ggml_type)
+}
+
+impl Dory2GpuEngine {
+    /// Load `NVIDIA-Nemotron-Labs-Dory2.0-4B` from a GGUF file (`Q8_K_XL.gguf` or `BF16.gguf`)
+    /// or directory containing one.
+    pub fn load_from_path(path: &Path, max_ctx: usize) -> Result<Self, String> {
+        let gguf_path = if path.is_dir() {
+            let q8 = path.join("NVIDIA-Nemotron-Labs-Dory2.0-4B-Q8_K_XL.gguf");
+            if q8.is_file() {
+                q8
+            } else {
+                let bf16 = path.join("NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16.gguf");
+                if bf16.is_file() {
+                    bf16
+                } else {
+                    return Err(format!("no Dory2.0 GGUF found in {}", path.display()));
+                }
+            }
+        } else {
+            path.to_path_buf()
+        };
+
+        let t_load = Instant::now();
+        let hdr = read_dory2_gguf_header(&gguf_path)?;
+        if hdr.block_count != DORY2_PHYS_LAYERS_1423_SSOT
+            || hdr.hidden_size != DORY2_D
+            || hdr.ffn_size != DORY2_FFN
+            || hdr.layer_pattern.len() != DORY2_PHYS_LAYERS_1423_SSOT
+        {
+            return Err(format!(
+                "unexpected Dory2 dimensions: blocks={} hidden={} ffn={} pat_len={}",
+                hdr.block_count,
+                hdr.hidden_size,
+                hdr.ffn_size,
+                hdr.layer_pattern.len()
+            ));
+        }
+
+        let ctx = CudaContextHandle::init(0)?;
+        let fns = Dory2KernelFns::compile(&ctx)?;
+        let tokenizer =
+            Dory2Tokenizer::from_gguf_vocab(hdr.vocab_tokens.clone(), hdr.vocab_merges.clone());
+        let mut file = File::open(&gguf_path).map_err(|e| e.to_string())?;
+        let mut vram_weight_bytes = 0usize;
+
+        // 1. Precompute all 14 condition vectors `c_r(K)` for `K = 1..=4, r = 0..=K`
+        let cond_up_w = load_f32_tensor(&mut file, &hdr, "loop_cond_up.weight")?;
+        let cond_up_b = load_f32_tensor(&mut file, &hdr, "loop_cond_up.bias")?;
+        let cond_dn_w = load_f32_tensor(&mut file, &hdr, "loop_cond_down.weight")?;
+        let cond_dn_b = load_f32_tensor(&mut file, &hdr, "loop_cond_down.bias")?;
+
+        let compute_cond = |progress: f32, budget: f32| -> Vec<f32> {
+            let p_emb = sinusoidal_embed_256(progress);
+            let b_emb = sinusoidal_embed_256(budget);
+            let mut inp = [0.0_f32; DORY2_COND * 2];
+            inp[..DORY2_COND].copy_from_slice(&p_emb);
+            inp[DORY2_COND..].copy_from_slice(&b_emb);
+            let mut h = matvec_f32(
+                &cond_up_w,
+                &inp,
+                Some(&cond_up_b),
+                DORY2_COND,
+                DORY2_COND * 2,
+            );
+            for v in &mut h {
+                *v = silu_f32(*v);
+            }
+            matvec_f32(&cond_dn_w, &h, Some(&cond_dn_b), DORY2_COND, DORY2_COND)
+        };
+
+        // 10 recurrent cond vectors `(K=1..=4, k=0..K)` & 4 output cond vectors `(K=1..=4)`
+        let mut rec_conds: Vec<Vec<f32>> = Vec::with_capacity(10);
+        let mut out_conds: Vec<Vec<f32>> = Vec::with_capacity(4);
+        for k_tot in 1..=DORY2_MAX_LOOPS_1423_SSOT {
+            let budget =
+                (k_tot.min(DORY2_MAX_LOOPS_1423_SSOT) as f32) / (DORY2_MAX_LOOPS_1423_SSOT as f32);
+            for lk in 0..k_tot {
+                let progress = ((lk + 1) as f32) / (k_tot as f32);
+                rec_conds.push(compute_cond(progress, budget));
+            }
+            out_conds.push(compute_cond(1.0, budget));
+        }
+
+        // 2. Precompute Global Seams (`10` slots × `3072`)
+        let entry_norm_w = upload_f32(
+            &ctx,
+            &load_f32_tensor(&mut file, &hdr, "loop_entry_norm.weight")?,
+        )?;
+        let eg_w = load_f32_tensor(&mut file, &hdr, "loop_entry_gamma.weight")?;
+        let eg_b = load_f32_tensor(&mut file, &hdr, "loop_entry_gamma.bias")?;
+        let eb_w = load_f32_tensor(&mut file, &hdr, "loop_entry_beta.weight")?;
+        let eb_b = load_f32_tensor(&mut file, &hdr, "loop_entry_beta.bias")?;
+        let em_w = load_f32_tensor(&mut file, &hdr, "loop_input_mix.weight")?;
+        let em_b = load_f32_tensor(&mut file, &hdr, "loop_input_mix.bias")?;
+        let ex_w = load_f32_tensor(&mut file, &hdr, "loop_exit_gate.weight")?;
+        let ex_b = load_f32_tensor(&mut file, &hdr, "loop_exit_gate.bias")?;
+
+        let mut ent_gamma_all = Vec::with_capacity(10 * DORY2_D);
+        let mut ent_beta_all = Vec::with_capacity(10 * DORY2_D);
+        let mut ent_mix_all = Vec::with_capacity(10 * DORY2_D);
+        let mut exit_gate_all = Vec::with_capacity(10 * DORY2_D);
+        let mut slot_i = 0usize;
+        for k_tot in 1..=DORY2_MAX_LOOPS_1423_SSOT {
+            for lk in 0..k_tot {
+                let c = &rec_conds[slot_i];
+                slot_i += 1;
+                let mut g = matvec_f32(&eg_w, c, Some(&eg_b), DORY2_D, DORY2_COND);
+                for v in &mut g {
+                    *v += 1.0;
+                }
+                let b = matvec_f32(&eb_w, c, Some(&eb_b), DORY2_D, DORY2_COND);
+                let m = matvec_f32(&em_w, c, Some(&em_b), DORY2_D, DORY2_COND);
+                let mut ex = matvec_f32(&ex_w, c, Some(&ex_b), DORY2_D, DORY2_COND);
+                if lk == 0 {
+                    for v in &mut ex {
+                        *v += 1.0;
+                    }
+                }
+                ent_gamma_all.extend_from_slice(&g);
+                ent_beta_all.extend_from_slice(&b);
+                ent_mix_all.extend_from_slice(&m);
+                exit_gate_all.extend_from_slice(&ex);
+            }
+        }
+
+        let state_alpha_raw = load_f32_tensor(&mut file, &hdr, "state_alpha.weight")?;
+        let state_alpha_sp_vec: Vec<f32> = state_alpha_raw.into_iter().map(softplus_f32).collect();
+        let su_info = hdr
+            .tensors
+            .get("state_update.weight")
+            .ok_or("missing state_update.weight")?;
+        let su_raw = read_tensor_bytes(&mut file, hdr.data_offset, su_info)?;
+        let state_update_w = DeviceBuf::alloc_zeroed(&ctx, su_raw.len())?;
+        state_update_w.copy_from_host_bytes(&su_raw)?;
+        vram_weight_bytes += state_update_w.byte_len;
+        let state_update_b = upload_f32(
+            &ctx,
+            &load_f32_tensor(&mut file, &hdr, "state_update.bias")?,
+        )?;
+
+        let seams = Dory2GlobalSeams {
+            entry_norm_w,
+            ent_gamma_1p: upload_f32(&ctx, &ent_gamma_all)?,
+            ent_beta: upload_f32(&ctx, &ent_beta_all)?,
+            ent_mix: upload_f32(&ctx, &ent_mix_all)?,
+            exit_gate: upload_f32(&ctx, &exit_gate_all)?,
+            state_alpha_sp: upload_f32(&ctx, &state_alpha_sp_vec)?,
+            state_update_w,
+            state_update_b,
+        };
+        vram_weight_bytes += seams.ent_gamma_1p.byte_len * 4;
+
+        // 3. Embeddings & LM Head
+        let embed = upload_linear(
+            &ctx,
+            &mut file,
+            &hdr,
+            "token_embd.weight",
+            DORY2_D,
+            DORY2_VOCAB,
+            &mut vram_weight_bytes,
+        )?;
+        let is_bf16_weights = matches!(embed, Dory2Linear::Bf16 { .. });
+        let output_norm_w = upload_f32(
+            &ctx,
+            &load_f32_tensor(&mut file, &hdr, "output_norm.weight")?,
+        )?;
+        let lm_head = upload_linear(
+            &ctx,
+            &mut file,
+            &hdr,
+            "output.weight",
+            DORY2_D,
+            DORY2_VOCAB,
+            &mut vram_weight_bytes,
+        )?;
+
+        // 4. Load all 52 physical layers & precompute per-layer modulation banks (`layer >= 14`)
+        let mut layers = Vec::with_capacity(DORY2_PHYS_LAYERS_1423_SSOT);
+        let mut gdp_in_i = 0usize;
+        let mut gdp_rec_i = 0usize;
+        let mut gdp_out_i = 0usize;
+        let mut attn_in_i = 0usize;
+        let mut attn_rec_i = 0usize;
+        let mut attn_out_i = 0usize;
+
+        let pat_bytes = hdr.layer_pattern.as_bytes();
+        for (l, &ch) in pat_bytes.iter().enumerate() {
+            let block_kind: u64 = if l < DORY2_INPUT_LAYERS_1423_SSOT {
+                0
+            } else if l < DORY2_INPUT_LAYERS_1423_SSOT + DORY2_RECURRENT_LAYERS_1423_SSOT {
+                1
+            } else {
+                2
+            };
+            let norm_w = upload_f32(
+                &ctx,
+                &load_f32_tensor(&mut file, &hdr, &format!("blk.{l}.attn_norm.weight"))?,
+            )?;
+
+            let cond = if block_kind != 0 {
+                let c_list = if block_kind == 1 {
+                    &rec_conds
+                } else {
+                    &out_conds
+                };
+                let gw = load_f32_tensor(&mut file, &hdr, &format!("blk.{l}.loop_gamma.weight"))?;
+                let gb = load_f32_tensor(&mut file, &hdr, &format!("blk.{l}.loop_gamma.bias"))?;
+                let bw = load_f32_tensor(&mut file, &hdr, &format!("blk.{l}.loop_beta.weight"))?;
+                let bb = load_f32_tensor(&mut file, &hdr, &format!("blk.{l}.loop_beta.bias"))?;
+                let agw = load_f32_tensor(
+                    &mut file,
+                    &hdr,
+                    &format!("blk.{l}.loop_adapter_gate.weight"),
+                )?;
+                let agb =
+                    load_f32_tensor(&mut file, &hdr, &format!("blk.{l}.loop_adapter_gate.bias"))?;
+                let ow = load_f32_tensor(&mut file, &hdr, &format!("blk.{l}.loop_gate.weight"))?;
+                let ob = load_f32_tensor(&mut file, &hdr, &format!("blk.{l}.loop_gate.bias"))?;
+
+                let mut g_all = Vec::with_capacity(c_list.len() * DORY2_D);
+                let mut b_all = Vec::with_capacity(c_list.len() * DORY2_D);
+                let mut ag_all = Vec::with_capacity(c_list.len() * DORY2_RANK);
+                let mut og_all = Vec::with_capacity(c_list.len() * DORY2_D);
+                for c in c_list {
+                    let mut gv = matvec_f32(&gw, c, Some(&gb), DORY2_D, DORY2_COND);
+                    for v in &mut gv {
+                        *v += 1.0;
+                    }
+                    let bv = matvec_f32(&bw, c, Some(&bb), DORY2_D, DORY2_COND);
+                    let agv = matvec_f32(&agw, c, Some(&agb), DORY2_RANK, DORY2_COND);
+                    let mut ogv = matvec_f32(&ow, c, Some(&ob), DORY2_D, DORY2_COND);
+                    for v in &mut ogv {
+                        *v += 1.0;
+                    }
+                    g_all.extend_from_slice(&gv);
+                    b_all.extend_from_slice(&bv);
+                    ag_all.extend_from_slice(&agv);
+                    og_all.extend_from_slice(&ogv);
+                }
+                let ad_down = upload_linear(
+                    &ctx,
+                    &mut file,
+                    &hdr,
+                    &format!("blk.{l}.loop_adapter_down.weight"),
+                    DORY2_D,
+                    DORY2_RANK,
+                    &mut vram_weight_bytes,
+                )?;
+                let ad_up = upload_linear(
+                    &ctx,
+                    &mut file,
+                    &hdr,
+                    &format!("blk.{l}.loop_adapter_up.weight"),
+                    DORY2_RANK,
+                    DORY2_D,
+                    &mut vram_weight_bytes,
+                )?;
+                let bank = LayerCondBank {
+                    gamma_1p: upload_f32(&ctx, &g_all)?,
+                    beta: upload_f32(&ctx, &b_all)?,
+                    ad_gate: upload_f32(&ctx, &ag_all)?,
+                    out_gate: upload_f32(&ctx, &og_all)?,
+                    ad_down,
+                    ad_up,
+                };
+                vram_weight_bytes += bank.gamma_1p.byte_len
+                    + bank.beta.byte_len
+                    + bank.ad_gate.byte_len
+                    + bank.out_gate.byte_len;
+                Some(bank)
+            } else {
+                None
+            };
+
+            let mixer = match ch {
+                b'M' => {
+                    let local_idx = match block_kind {
+                        0 => {
+                            let i = gdp_in_i;
+                            gdp_in_i += 1;
+                            i
+                        }
+                        1 => {
+                            let i = gdp_rec_i;
+                            gdp_rec_i += 1;
+                            i
+                        }
+                        _ => {
+                            let i = gdp_out_i;
+                            gdp_out_i += 1;
+                            i
+                        }
+                    };
+                    let mut ssm_a_vec =
+                        load_f32_tensor(&mut file, &hdr, &format!("blk.{l}.ssm_a"))?;
+                    // Lean 4 SSOT Trap-1 guard: GGUF `ssm_a` already stores `-exp(A_log)`!
+                    if dory2_gdp_needs_neg_exp_1423_ir(true) {
+                        for v in &mut ssm_a_vec {
+                            *v = -v.exp();
+                        }
+                    }
+                    Dory2Mixer::Gdp {
+                        local_idx,
+                        q_proj: upload_linear(
+                            &ctx,
+                            &mut file,
+                            &hdr,
+                            &format!("blk.{l}.attn_q.weight"),
+                            DORY2_D,
+                            DORY2_GDP_K_HEADS_1423_SSOT * DORY2_GDP_K_HEAD_DIM_1423_SSOT,
+                            &mut vram_weight_bytes,
+                        )?,
+                        k_proj: upload_linear(
+                            &ctx,
+                            &mut file,
+                            &hdr,
+                            &format!("blk.{l}.attn_k.weight"),
+                            DORY2_D,
+                            DORY2_GDP_HOUSEHOLDER_1423_SSOT
+                                * DORY2_GDP_K_HEADS_1423_SSOT
+                                * DORY2_GDP_K_HEAD_DIM_1423_SSOT,
+                            &mut vram_weight_bytes,
+                        )?,
+                        v_proj: upload_linear(
+                            &ctx,
+                            &mut file,
+                            &hdr,
+                            &format!("blk.{l}.attn_v.weight"),
+                            DORY2_D,
+                            DORY2_GDP_HOUSEHOLDER_1423_SSOT
+                                * DORY2_GDP_V_HEADS_1423_SSOT
+                                * DORY2_GDP_V_HEAD_DIM_1423_SSOT,
+                            &mut vram_weight_bytes,
+                        )?,
+                        z_gate: upload_linear(
+                            &ctx,
+                            &mut file,
+                            &hdr,
+                            &format!("blk.{l}.attn_gate.weight"),
+                            DORY2_D,
+                            DORY2_D,
+                            &mut vram_weight_bytes,
+                        )?,
+                        a_proj: upload_linear(
+                            &ctx,
+                            &mut file,
+                            &hdr,
+                            &format!("blk.{l}.ssm_alpha.weight"),
+                            DORY2_D,
+                            DORY2_GDP_V_HEADS_1423_SSOT,
+                            &mut vram_weight_bytes,
+                        )?,
+                        b_proj: upload_linear(
+                            &ctx,
+                            &mut file,
+                            &hdr,
+                            &format!("blk.{l}.ssm_beta.weight"),
+                            DORY2_D,
+                            DORY2_GDP_HOUSEHOLDER_1423_SSOT * DORY2_GDP_V_HEADS_1423_SSOT,
+                            &mut vram_weight_bytes,
+                        )?,
+                        o_proj: upload_linear(
+                            &ctx,
+                            &mut file,
+                            &hdr,
+                            &format!("blk.{l}.ssm_out.weight"),
+                            DORY2_D,
+                            DORY2_D,
+                            &mut vram_weight_bytes,
+                        )?,
+                        ssm_a: upload_f32(&ctx, &ssm_a_vec)?,
+                        ssm_dt_bias: upload_f32(
+                            &ctx,
+                            &load_f32_tensor(&mut file, &hdr, &format!("blk.{l}.ssm_dt.bias"))?,
+                        )?,
+                        ssm_conv1d_w: upload_f32(
+                            &ctx,
+                            &load_f32_tensor(
+                                &mut file,
+                                &hdr,
+                                &format!("blk.{l}.ssm_conv1d.weight"),
+                            )?,
+                        )?,
+                        ssm_norm_w: upload_f32(
+                            &ctx,
+                            &load_f32_tensor(&mut file, &hdr, &format!("blk.{l}.ssm_norm.weight"))?,
+                        )?,
+                    }
+                }
+                b'*' => {
+                    let local_idx = match block_kind {
+                        0 => {
+                            let i = attn_in_i;
+                            attn_in_i += 1;
+                            i
+                        }
+                        1 => {
+                            let i = attn_rec_i;
+                            attn_rec_i += 1;
+                            i
+                        }
+                        _ => {
+                            let i = attn_out_i;
+                            attn_out_i += 1;
+                            i
+                        }
+                    };
+                    let kv_dim = DORY2_ATTN_KV_HEADS_1423_SSOT * DORY2_ATTN_HEAD_DIM_1423_SSOT;
+                    let q_dim = DORY2_ATTN_HEADS_1423_SSOT * DORY2_ATTN_HEAD_DIM_1423_SSOT;
+                    Dory2Mixer::Attn {
+                        local_idx,
+                        q_proj: upload_linear(
+                            &ctx,
+                            &mut file,
+                            &hdr,
+                            &format!("blk.{l}.attn_q.weight"),
+                            DORY2_D,
+                            q_dim,
+                            &mut vram_weight_bytes,
+                        )?,
+                        k_proj: upload_linear(
+                            &ctx,
+                            &mut file,
+                            &hdr,
+                            &format!("blk.{l}.attn_k.weight"),
+                            DORY2_D,
+                            kv_dim,
+                            &mut vram_weight_bytes,
+                        )?,
+                        v_proj: upload_linear(
+                            &ctx,
+                            &mut file,
+                            &hdr,
+                            &format!("blk.{l}.attn_v.weight"),
+                            DORY2_D,
+                            kv_dim,
+                            &mut vram_weight_bytes,
+                        )?,
+                        o_proj: upload_linear(
+                            &ctx,
+                            &mut file,
+                            &hdr,
+                            &format!("blk.{l}.attn_output.weight"),
+                            q_dim,
+                            DORY2_D,
+                            &mut vram_weight_bytes,
+                        )?,
+                    }
+                }
+                b'-' => Dory2Mixer::Mlp {
+                    up_proj: upload_linear(
+                        &ctx,
+                        &mut file,
+                        &hdr,
+                        &format!("blk.{l}.ffn_up.weight"),
+                        DORY2_D,
+                        DORY2_FFN,
+                        &mut vram_weight_bytes,
+                    )?,
+                    down_proj: upload_linear(
+                        &ctx,
+                        &mut file,
+                        &hdr,
+                        &format!("blk.{l}.ffn_down.weight"),
+                        DORY2_FFN,
+                        DORY2_D,
+                        &mut vram_weight_bytes,
+                    )?,
+                },
+                other => return Err(format!("unknown layer pattern char `{}`", other as char)),
+            };
+            layers.push(Dory2Layer {
+                block_kind,
+                norm_w,
+                cond,
+                mixer,
+            });
+        }
+
+        // 5. Allocate state banks (Lean 4 SSOT disjoint: 73 GDP slots, 19 Attn slots)
+        let mut gdp_state = Vec::with_capacity(DORY2_TOTAL_GDP_SLOTS_1423_SSOT);
+        let mut conv_state = Vec::with_capacity(DORY2_TOTAL_GDP_SLOTS_1423_SSOT);
+        let mut verify_gdp_hist = Vec::with_capacity(DORY2_TOTAL_GDP_SLOTS_1423_SSOT);
+        let mut verify_conv_hist = Vec::with_capacity(DORY2_TOTAL_GDP_SLOTS_1423_SSOT);
+        for _ in 0..DORY2_TOTAL_GDP_SLOTS_1423_SSOT {
+            gdp_state.push(DeviceBuf::alloc_zeroed(&ctx, DORY2_GDP_STATE_FLOATS * 4)?);
+            conv_state.push(DeviceBuf::alloc_zeroed(&ctx, DORY2_CONV_STATE_FLOATS * 4)?);
+            verify_gdp_hist.push(DeviceBuf::alloc_zeroed(
+                &ctx,
+                DORY2_MAX_VERIFY_B * DORY2_GDP_STATE_FLOATS * 4,
+            )?);
+            verify_conv_hist.push(DeviceBuf::alloc_zeroed(
+                &ctx,
+                DORY2_MAX_VERIFY_B * DORY2_CONV_STATE_FLOATS * 4,
+            )?);
+        }
+        let kv_bytes_per_slot =
+            max_ctx * DORY2_ATTN_KV_HEADS_1423_SSOT * DORY2_ATTN_HEAD_DIM_1423_SSOT * 2;
+        let mut k_cache = Vec::with_capacity(DORY2_TOTAL_ATTN_SLOTS_1423_SSOT);
+        let mut v_cache = Vec::with_capacity(DORY2_TOTAL_ATTN_SLOTS_1423_SSOT);
+        for _ in 0..DORY2_TOTAL_ATTN_SLOTS_1423_SSOT {
+            k_cache.push(DeviceBuf::alloc_zeroed(&ctx, kv_bytes_per_slot)?);
+            v_cache.push(DeviceBuf::alloc_zeroed(&ctx, kv_bytes_per_slot)?);
+        }
+
+        // 6. Reusable scratch buffers
+        let eng = Self {
+            tok_ids_dev: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_BATCH * 4)?,
+            x_buf: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_BATCH * DORY2_D * 4)?,
+            h_in_buf: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_BATCH * DORY2_D * 4)?,
+            state_s_buf: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_BATCH * DORY2_D * 4)?,
+            x_in_buf: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_BATCH * DORY2_D * 4)?,
+            u_buf: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_BATCH * DORY2_D * 4)?,
+            ad_mid_buf: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_BATCH * DORY2_RANK * 4)?,
+            y_buf: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_BATCH * DORY2_D * 4)?,
+            mlp_mid_buf: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_BATCH * DORY2_FFN * 4)?,
+            gdp_v_buf: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_BATCH * 9216 * 4)?,
+            gdp_k_buf: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_BATCH * 1536 * 4)?,
+            gdp_q_buf: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_BATCH * 512 * 4)?,
+            gdp_z_buf: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_BATCH * DORY2_D * 4)?,
+            gdp_a_buf: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_BATCH * 96 * 4)?,
+            gdp_b_buf: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_BATCH * 288 * 4)?,
+            attn_q_buf: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_BATCH * DORY2_D * 4)?,
+            attn_k_buf: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_BATCH * 1024 * 4)?,
+            attn_v_buf: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_BATCH * 1024 * 4)?,
+            q8_x_i8: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_BATCH * DORY2_FFN)?,
+            q8_x_scale: DeviceBuf::alloc_zeroed(
+                &ctx,
+                DORY2_MAX_BATCH * (DORY2_FFN / DORY2_Q8_BLOCK_1423_SSOT) * 4,
+            )?,
+            logits_buf: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_VERIFY_B * DORY2_VOCAB * 4)?,
+            argmax_vals: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_VERIFY_B * 128 * 4)?,
+            argmax_ids: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_VERIFY_B * 128 * 4)?,
+            draft_h_in_buf: DeviceBuf::alloc_zeroed(&ctx, DORY2_MAX_VERIFY_B * DORY2_D * 4)?,
+            ctx,
+            fns,
+            tokenizer,
+            rms_eps: hdr.rms_eps,
+            max_ctx,
+            pos: 0,
+            num_loops: if dory2_valid_num_loops_1423_ir(hdr.default_num_loops as u64) {
+                hdr.default_num_loops
+            } else {
+                DORY2_DEFAULT_LOOPS_1423_SSOT
+            },
+            kv_mode: if hdr.default_last_loop {
+                Dory2KvMode::LastLoop
+            } else {
+                Dory2KvMode::PerLoop
+            },
+            draft_loops: 1,
+            is_bf16_weights,
+            vram_weight_bytes,
+            embed,
+            output_norm_w,
+            lm_head,
+            seams,
+            layers,
+            gdp_state,
+            conv_state,
+            k_cache,
+            v_cache,
+            verify_gdp_hist,
+            verify_conv_hist,
+        };
+        eng.ctx.sync_compute()?;
+        let (free_b, total_b) = eng.ctx.mem_info().unwrap_or((0, 0));
+        eprintln!(
+            "[dory2] loaded 52-phys ({} logical @ K={}) {} on `{}` in {:.2}s (weights={:.2} GiB, free={:.2}/{:.2} GiB, max_ctx={}, kv={:?})",
+            dory2_logical_layers_1423_ir(eng.num_loops as u64),
+            eng.num_loops,
+            if eng.is_bf16_weights { "BF16" } else { "Q8_K_XL(SoA-W8A8)" },
+            eng.ctx.device_name,
+            t_load.elapsed().as_secs_f64(),
+            eng.vram_weight_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            free_b as f64 / (1024.0 * 1024.0 * 1024.0),
+            total_b as f64 / (1024.0 * 1024.0 * 1024.0),
+            eng.max_ctx,
+            eng.kv_mode,
+        );
+        Ok(eng)
+    }
+
+    pub fn bind_cuda_ctx(&self) -> Result<(), String> {
+        self.ctx.bind_current()
+    }
+
+    pub fn device_name(&self) -> &str {
+        &self.ctx.device_name
+    }
+
+    pub fn tokenizer(&self) -> &Dory2Tokenizer {
+        &self.tokenizer
+    }
+
+    pub fn max_ctx(&self) -> usize {
+        self.max_ctx
+    }
+
+    pub fn current_pos(&self) -> usize {
+        self.pos
+    }
+
+    pub fn num_loops(&self) -> usize {
+        self.num_loops
+    }
+
+    pub fn kv_mode(&self) -> Dory2KvMode {
+        self.kv_mode
+    }
+
+    pub fn vram_weight_bytes(&self) -> usize {
+        self.vram_weight_bytes
+    }
+
+    pub fn free_vram_bytes(&self) -> Result<usize, String> {
+        Ok(self.ctx.mem_info()?.0)
+    }
+
+    pub fn set_num_loops(&mut self, k: usize) -> Result<(), String> {
+        if !dory2_valid_num_loops_1423_ir(k as u64) {
+            return Err(format!("invalid Dory2 num_loops={k} (must be 1..=4)"));
+        }
+        self.num_loops = k;
+        Ok(())
+    }
+
+    pub fn set_kv_mode(&mut self, mode: Dory2KvMode) {
+        self.kv_mode = mode;
+    }
+
+    pub fn set_draft_loops(&mut self, d: usize) -> Result<(), String> {
+        if d == 0 || d > DORY2_MAX_LOOPS_1423_SSOT {
+            return Err(format!("invalid Dory2 draft_loops={d}"));
+        }
+        self.draft_loops = d;
+        Ok(())
+    }
+
+    pub fn reset(&mut self) -> Result<(), String> {
+        let stream = self.ctx.compute_stream;
+        for buf in self.gdp_state.iter().chain(self.conv_state.iter()) {
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuMemsetD32Async)(buf.ptr, 0, buf.byte_len / 4, stream),
+                    "dory2 reset memset",
+                )?;
+            }
+        }
+        self.ctx.sync_compute()?;
+        self.pos = 0;
+        Ok(())
+    }
+
+    #[inline]
+    unsafe fn launch(
+        &self,
+        f: CUfunction,
+        grid: (u32, u32, u32),
+        block: (u32, u32, u32),
+        args: &mut [*mut c_void],
+        stream: CUstream,
+    ) -> Result<(), String> {
+        check_cu(
+            (self.ctx.api.cuLaunchKernel)(
+                f,
+                grid.0,
+                grid.1,
+                grid.2,
+                block.0,
+                block.1,
+                block.2,
+                0,
+                stream,
+                args.as_mut_ptr(),
+                core::ptr::null_mut(),
+            ),
+            "dory2 cuLaunchKernel",
+        )
+    }
+
+    fn quantize_x(&self, x_ptr: CUdeviceptr, b: usize, k: usize) -> Result<(), String> {
+        let stream = self.ctx.compute_stream;
+        let n_blks = k / DORY2_Q8_BLOCK_1423_SSOT;
+        let warps_per_cta = 8u32;
+        let gx = (n_blks as u32).div_ceil(warps_per_cta);
+        let mut px = x_ptr;
+        let mut pi8 = self.q8_x_i8.ptr;
+        let mut psc = self.q8_x_scale.ptr;
+        let mut pb = b as i32;
+        let mut pk = k as i32;
+        let mut args: [*mut c_void; 5] = [
+            (&mut px as *mut CUdeviceptr).cast(),
+            (&mut pi8 as *mut CUdeviceptr).cast(),
+            (&mut psc as *mut CUdeviceptr).cast(),
+            (&mut pb as *mut i32).cast(),
+            (&mut pk as *mut i32).cast(),
+        ];
+        unsafe {
+            self.launch(
+                self.fns.quant_x_q8_32,
+                (gx, b as u32, 1),
+                (256, 1, 1),
+                &mut args,
+                stream,
+            )
+        }
+    }
+
+    /// Run a linear projection (`Q8_0` SoA or `BF16`). If `prequantized` is true, `self.q8_x_i8/scale`
+    /// already holds the quantized `x_ptr` (saves redundant quantization across Q/K/V/Z/A/B sharing `u_buf`!).
+    #[allow(clippy::too_many_arguments)]
+    fn run_linear(
+        &self,
+        lin: &Dory2Linear,
+        x_ptr: CUdeviceptr,
+        out_ptr: CUdeviceptr,
+        out_gate_ptr: CUdeviceptr,
+        b: usize,
+        accum_mode: i32,
+        prequantized: bool,
+    ) -> Result<(), String> {
+        let stream = self.ctx.compute_stream;
+        match lin {
+            Dory2Linear::Q8Split {
+                w_i8,
+                w_scale_f16,
+                n_out,
+                k_in,
+            } => {
+                if !prequantized {
+                    self.quantize_x(x_ptr, b, *k_in)?;
+                }
+                let mut pw = w_i8.ptr;
+                let mut pws = w_scale_f16.ptr;
+                let mut px = self.q8_x_i8.ptr;
+                let mut pxs = self.q8_x_scale.ptr;
+                let mut pg = out_gate_ptr;
+                let mut po = out_ptr;
+                let mut pn = *n_out as i32;
+                let mut pk = *k_in as i32;
+                let mut pam = accum_mode;
+                if b == 1 {
+                    let gx = (*n_out as u32).div_ceil(8);
+                    let mut args: [*mut c_void; 9] = [
+                        (&mut pw as *mut CUdeviceptr).cast(),
+                        (&mut pws as *mut CUdeviceptr).cast(),
+                        (&mut px as *mut CUdeviceptr).cast(),
+                        (&mut pxs as *mut CUdeviceptr).cast(),
+                        (&mut pg as *mut CUdeviceptr).cast(),
+                        (&mut po as *mut CUdeviceptr).cast(),
+                        (&mut pn as *mut i32).cast(),
+                        (&mut pk as *mut i32).cast(),
+                        (&mut pam as *mut i32).cast(),
+                    ];
+                    unsafe {
+                        self.launch(
+                            self.fns.q8_dp4a_gemv_f32,
+                            (gx, 1, 1),
+                            (256, 1, 1),
+                            &mut args,
+                            stream,
+                        )
+                    }
+                } else if b <= DORY2_MAX_VERIFY_B {
+                    let gx = (*n_out as u32).div_ceil(8);
+                    let mut pb = b as i32;
+                    let mut args: [*mut c_void; 10] = [
+                        (&mut pw as *mut CUdeviceptr).cast(),
+                        (&mut pws as *mut CUdeviceptr).cast(),
+                        (&mut px as *mut CUdeviceptr).cast(),
+                        (&mut pxs as *mut CUdeviceptr).cast(),
+                        (&mut pg as *mut CUdeviceptr).cast(),
+                        (&mut po as *mut CUdeviceptr).cast(),
+                        (&mut pb as *mut i32).cast(),
+                        (&mut pn as *mut i32).cast(),
+                        (&mut pk as *mut i32).cast(),
+                        (&mut pam as *mut i32).cast(),
+                    ];
+                    unsafe {
+                        self.launch(
+                            self.fns.q8_dp4a_gemm_b8_f32,
+                            (gx, 1, 1),
+                            (256, 1, 1),
+                            &mut args,
+                            stream,
+                        )
+                    }
+                } else {
+                    let gx = (*n_out as u32).div_ceil(64);
+                    let gy = (b as u32).div_ceil(16);
+                    let mut pb = b as i32;
+                    let mut args: [*mut c_void; 10] = [
+                        (&mut pw as *mut CUdeviceptr).cast(),
+                        (&mut pws as *mut CUdeviceptr).cast(),
+                        (&mut px as *mut CUdeviceptr).cast(),
+                        (&mut pxs as *mut CUdeviceptr).cast(),
+                        (&mut pg as *mut CUdeviceptr).cast(),
+                        (&mut po as *mut CUdeviceptr).cast(),
+                        (&mut pb as *mut i32).cast(),
+                        (&mut pn as *mut i32).cast(),
+                        (&mut pk as *mut i32).cast(),
+                        (&mut pam as *mut i32).cast(),
+                    ];
+                    unsafe {
+                        self.launch(
+                            self.fns.w8a8_tc_gemm_f32,
+                            (gx, gy, 1),
+                            (256, 1, 1),
+                            &mut args,
+                            stream,
+                        )
+                    }
+                }
+            }
+            Dory2Linear::Bf16 {
+                w_bf16,
+                n_out,
+                k_in,
+            } => {
+                let gx = (*n_out as u32).div_ceil(8);
+                let mut pw = w_bf16.ptr;
+                let mut pbias: CUdeviceptr = 0;
+                let mut px = x_ptr;
+                let mut pg = out_gate_ptr;
+                let mut po = out_ptr;
+                let mut pb = b as i32;
+                let mut pn = *n_out as i32;
+                let mut pk = *k_in as i32;
+                let mut pam = accum_mode;
+                let mut args: [*mut c_void; 9] = [
+                    (&mut pw as *mut CUdeviceptr).cast(),
+                    (&mut pbias as *mut CUdeviceptr).cast(),
+                    (&mut px as *mut CUdeviceptr).cast(),
+                    (&mut pg as *mut CUdeviceptr).cast(),
+                    (&mut po as *mut CUdeviceptr).cast(),
+                    (&mut pb as *mut i32).cast(),
+                    (&mut pn as *mut i32).cast(),
+                    (&mut pk as *mut i32).cast(),
+                    (&mut pam as *mut i32).cast(),
+                ];
+                unsafe {
+                    self.launch(
+                        self.fns.bf16_linear_f32,
+                        (gx, b as u32, 1),
+                        (256, 1, 1),
+                        &mut args,
+                        stream,
+                    )
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_layer(
+        &self,
+        layer: &Dory2Layer,
+        x_ptr: CUdeviceptr,
+        b: usize,
+        start_pos: usize,
+        bank_is_draft: bool,
+        loop_k: usize,
+        num_loops: usize,
+        cond_slot: usize,
+        record_verify_hist: bool,
+    ) -> Result<(), String> {
+        let stream = self.ctx.compute_stream;
+        let last_loop = self.kv_mode == Dory2KvMode::LastLoop;
+
+        // 1. RMSNorm (+ AdaLN for conditioned layers `14..51`)
+        let (gamma_ptr, beta_ptr, out_gate_ptr) = if let Some(ref c) = layer.cond {
+            let off_d = (cond_slot * DORY2_D * 4) as u64;
+            (
+                c.gamma_1p.ptr + off_d,
+                c.beta.ptr + off_d,
+                c.out_gate.ptr + off_d,
+            )
+        } else {
+            (0, 0, 0)
+        };
+        {
+            let mut px = x_ptr;
+            let mut pnw = layer.norm_w.ptr;
+            let mut pg = gamma_ptr;
+            let mut pbt = beta_ptr;
+            let mut po = self.u_buf.ptr;
+            let mut pb = b as i32;
+            let mut pd = DORY2_D as i32;
+            let mut peps = self.rms_eps;
+            let mut args: [*mut c_void; 8] = [
+                (&mut px as *mut CUdeviceptr).cast(),
+                (&mut pnw as *mut CUdeviceptr).cast(),
+                (&mut pg as *mut CUdeviceptr).cast(),
+                (&mut pbt as *mut CUdeviceptr).cast(),
+                (&mut po as *mut CUdeviceptr).cast(),
+                (&mut pb as *mut i32).cast(),
+                (&mut pd as *mut i32).cast(),
+                (&mut peps as *mut f32).cast(),
+            ];
+            unsafe {
+                self.launch(
+                    self.fns.rmsnorm_adaln_f32,
+                    (b as u32, 1, 1),
+                    (256, 1, 1),
+                    &mut args,
+                    stream,
+                )?;
+            }
+        }
+
+        // 2. Gated Rank-256 Adapter (`u_2 = u_1 + W_ad_up(ad_gate * (W_ad_down u_1))`)
+        if let Some(ref c) = layer.cond {
+            self.run_linear(
+                &c.ad_down,
+                self.u_buf.ptr,
+                self.ad_mid_buf.ptr,
+                0,
+                b,
+                0,
+                false,
+            )?;
+            let ag_ptr = c.ad_gate.ptr + (cond_slot * DORY2_RANK * 4) as u64;
+            {
+                let mut pm = self.ad_mid_buf.ptr;
+                let mut pag = ag_ptr;
+                let mut pb = b as i32;
+                let mut pr = DORY2_RANK as i32;
+                let mut args: [*mut c_void; 4] = [
+                    (&mut pm as *mut CUdeviceptr).cast(),
+                    (&mut pag as *mut CUdeviceptr).cast(),
+                    (&mut pb as *mut i32).cast(),
+                    (&mut pr as *mut i32).cast(),
+                ];
+                unsafe {
+                    self.launch(
+                        self.fns.mul_vec_f32,
+                        (1, b as u32, 1),
+                        (256, 1, 1),
+                        &mut args,
+                        stream,
+                    )?;
+                }
+            }
+            self.run_linear(
+                &c.ad_up,
+                self.ad_mid_buf.ptr,
+                self.u_buf.ptr,
+                0,
+                b,
+                1,
+                false,
+            )?;
+        }
+
+        let accum_mode = if layer.cond.is_some() { 2 } else { 1 };
+
+        // 3. Mixer (`M` = 3-Householder GDP, `*` = NoPE GQA, `-` = Squared-ReLU MLP)
+        match &layer.mixer {
+            Dory2Mixer::Gdp {
+                local_idx,
+                q_proj,
+                k_proj,
+                v_proj,
+                z_gate,
+                a_proj,
+                b_proj,
+                o_proj,
+                ssm_a,
+                ssm_dt_bias,
+                ssm_conv1d_w,
+                ssm_norm_w,
+            } => {
+                // Quantize `u_buf` ONCE for all 6 input projections!
+                if !self.is_bf16_weights {
+                    self.quantize_x(self.u_buf.ptr, b, DORY2_D)?;
+                }
+                self.run_linear(v_proj, self.u_buf.ptr, self.gdp_v_buf.ptr, 0, b, 0, true)?;
+                self.run_linear(k_proj, self.u_buf.ptr, self.gdp_k_buf.ptr, 0, b, 0, true)?;
+                self.run_linear(q_proj, self.u_buf.ptr, self.gdp_q_buf.ptr, 0, b, 0, true)?;
+                self.run_linear(z_gate, self.u_buf.ptr, self.gdp_z_buf.ptr, 0, b, 0, true)?;
+                self.run_linear(a_proj, self.u_buf.ptr, self.gdp_a_buf.ptr, 0, b, 0, true)?;
+                self.run_linear(b_proj, self.u_buf.ptr, self.gdp_b_buf.ptr, 0, b, 0, true)?;
+
+                let slot = dory2_gdp_slot_idx_1423_ir(
+                    bank_is_draft,
+                    layer.block_kind,
+                    *local_idx as u64,
+                    loop_k as u64,
+                    num_loops as u64,
+                ) as usize;
+                let hist_conv_ptr = if record_verify_hist {
+                    self.verify_conv_hist[slot].ptr
+                } else {
+                    0
+                };
+                let hist_gdp_ptr = if record_verify_hist {
+                    self.verify_gdp_hist[slot].ptr
+                } else {
+                    0
+                };
+
+                // Conv1d + SiLU
+                {
+                    let mut pv = self.gdp_v_buf.ptr;
+                    let mut pk = self.gdp_k_buf.ptr;
+                    let mut pq = self.gdp_q_buf.ptr;
+                    let mut pcw = ssm_conv1d_w.ptr;
+                    let mut pcs = self.conv_state[slot].ptr;
+                    let mut phc = hist_conv_ptr;
+                    let mut pb = b as i32;
+                    let mut args: [*mut c_void; 7] = [
+                        (&mut pv as *mut CUdeviceptr).cast(),
+                        (&mut pk as *mut CUdeviceptr).cast(),
+                        (&mut pq as *mut CUdeviceptr).cast(),
+                        (&mut pcw as *mut CUdeviceptr).cast(),
+                        (&mut pcs as *mut CUdeviceptr).cast(),
+                        (&mut phc as *mut CUdeviceptr).cast(),
+                        (&mut pb as *mut i32).cast(),
+                    ];
+                    unsafe {
+                        self.launch(
+                            self.fns.conv1d_silu_batch_f32,
+                            ((DORY2_CONV_CH as u32).div_ceil(256), 1, 1),
+                            (256, 1, 1),
+                            &mut args,
+                            stream,
+                        )?;
+                    }
+                }
+                // 3-Householder rectangular GDP
+                {
+                    let mut pq = self.gdp_q_buf.ptr;
+                    let mut pk = self.gdp_k_buf.ptr;
+                    let mut pv = self.gdp_v_buf.ptr;
+                    let mut pa = self.gdp_a_buf.ptr;
+                    let mut pb_in = self.gdp_b_buf.ptr;
+                    let mut psa = ssm_a.ptr;
+                    let mut pdtb = ssm_dt_bias.ptr;
+                    let mut pst = self.gdp_state[slot].ptr;
+                    let mut phs = hist_gdp_ptr;
+                    let mut po = self.y_buf.ptr;
+                    let mut pb = b as i32;
+                    let mut args: [*mut c_void; 11] = [
+                        (&mut pq as *mut CUdeviceptr).cast(),
+                        (&mut pk as *mut CUdeviceptr).cast(),
+                        (&mut pv as *mut CUdeviceptr).cast(),
+                        (&mut pa as *mut CUdeviceptr).cast(),
+                        (&mut pb_in as *mut CUdeviceptr).cast(),
+                        (&mut psa as *mut CUdeviceptr).cast(),
+                        (&mut pdtb as *mut CUdeviceptr).cast(),
+                        (&mut pst as *mut CUdeviceptr).cast(),
+                        (&mut phs as *mut CUdeviceptr).cast(),
+                        (&mut po as *mut CUdeviceptr).cast(),
+                        (&mut pb as *mut i32).cast(),
+                    ];
+                    unsafe {
+                        self.launch(
+                            self.fns.gdp_rect_3h_f32,
+                            (DORY2_GDP_V_HEADS_1423_SSOT as u32, 1, 1),
+                            (64, 1, 1),
+                            &mut args,
+                            stream,
+                        )?;
+                    }
+                }
+                // Inner-gated Group RMSNorm (Trap 2)
+                {
+                    let mut po = self.y_buf.ptr;
+                    let mut pz = self.gdp_z_buf.ptr;
+                    let mut pw = ssm_norm_w.ptr;
+                    let mut pb = b as i32;
+                    let mut peps = self.rms_eps;
+                    let mut args: [*mut c_void; 5] = [
+                        (&mut po as *mut CUdeviceptr).cast(),
+                        (&mut pz as *mut CUdeviceptr).cast(),
+                        (&mut pw as *mut CUdeviceptr).cast(),
+                        (&mut pb as *mut i32).cast(),
+                        (&mut peps as *mut f32).cast(),
+                    ];
+                    unsafe {
+                        self.launch(
+                            self.fns.gated_group_rms_norm_f32,
+                            (8, b as u32, 1),
+                            (256, 1, 1),
+                            &mut args,
+                            stream,
+                        )?;
+                    }
+                }
+                self.run_linear(
+                    o_proj,
+                    self.y_buf.ptr,
+                    x_ptr,
+                    out_gate_ptr,
+                    b,
+                    accum_mode,
+                    false,
+                )?;
+            }
+            Dory2Mixer::Attn {
+                local_idx,
+                q_proj,
+                k_proj,
+                v_proj,
+                o_proj,
+            } => {
+                if !self.is_bf16_weights {
+                    self.quantize_x(self.u_buf.ptr, b, DORY2_D)?;
+                }
+                self.run_linear(q_proj, self.u_buf.ptr, self.attn_q_buf.ptr, 0, b, 0, true)?;
+                self.run_linear(k_proj, self.u_buf.ptr, self.attn_k_buf.ptr, 0, b, 0, true)?;
+                self.run_linear(v_proj, self.u_buf.ptr, self.attn_v_buf.ptr, 0, b, 0, true)?;
+
+                let slot = dory2_attn_slot_idx_1423_ir(
+                    bank_is_draft,
+                    last_loop,
+                    layer.block_kind,
+                    *local_idx as u64,
+                    loop_k as u64,
+                    num_loops as u64,
+                ) as usize;
+                {
+                    let mut pk = self.attn_k_buf.ptr;
+                    let mut pv = self.attn_v_buf.ptr;
+                    let mut pkc = self.k_cache[slot].ptr;
+                    let mut pvc = self.v_cache[slot].ptr;
+                    let mut psp = start_pos as i32;
+                    let mut pb = b as i32;
+                    let mut args: [*mut c_void; 6] = [
+                        (&mut pk as *mut CUdeviceptr).cast(),
+                        (&mut pv as *mut CUdeviceptr).cast(),
+                        (&mut pkc as *mut CUdeviceptr).cast(),
+                        (&mut pvc as *mut CUdeviceptr).cast(),
+                        (&mut psp as *mut i32).cast(),
+                        (&mut pb as *mut i32).cast(),
+                    ];
+                    unsafe {
+                        self.launch(
+                            self.fns.kv_write_bf16,
+                            (4, b as u32, 1),
+                            (256, 1, 1),
+                            &mut args,
+                            stream,
+                        )?;
+                    }
+                }
+                {
+                    let mut pq = self.attn_q_buf.ptr;
+                    let mut pkc = self.k_cache[slot].ptr;
+                    let mut pvc = self.v_cache[slot].ptr;
+                    let mut po = self.y_buf.ptr;
+                    let mut psp = start_pos as i32;
+                    let mut pb = b as i32;
+                    let mut args: [*mut c_void; 6] = [
+                        (&mut pq as *mut CUdeviceptr).cast(),
+                        (&mut pkc as *mut CUdeviceptr).cast(),
+                        (&mut pvc as *mut CUdeviceptr).cast(),
+                        (&mut po as *mut CUdeviceptr).cast(),
+                        (&mut psp as *mut i32).cast(),
+                        (&mut pb as *mut i32).cast(),
+                    ];
+                    unsafe {
+                        self.launch(
+                            self.fns.nope_gqa_attn_f32,
+                            (DORY2_ATTN_HEADS_1423_SSOT as u32, b as u32, 1),
+                            (128, 1, 1),
+                            &mut args,
+                            stream,
+                        )?;
+                    }
+                }
+                self.run_linear(
+                    o_proj,
+                    self.y_buf.ptr,
+                    x_ptr,
+                    out_gate_ptr,
+                    b,
+                    accum_mode,
+                    false,
+                )?;
+            }
+            Dory2Mixer::Mlp { up_proj, down_proj } => {
+                self.run_linear(
+                    up_proj,
+                    self.u_buf.ptr,
+                    self.mlp_mid_buf.ptr,
+                    0,
+                    b,
+                    0,
+                    false,
+                )?;
+                {
+                    let mut pm = self.mlp_mid_buf.ptr;
+                    let mut tot = (b * DORY2_FFN) as i32;
+                    let mut args: [*mut c_void; 2] = [
+                        (&mut pm as *mut CUdeviceptr).cast(),
+                        (&mut tot as *mut i32).cast(),
+                    ];
+                    unsafe {
+                        self.launch(
+                            self.fns.relu2_f32,
+                            ((tot as u32).div_ceil(256), 1, 1),
+                            (256, 1, 1),
+                            &mut args,
+                            stream,
+                        )?;
+                    }
+                }
+                self.run_linear(
+                    down_proj,
+                    self.mlp_mid_buf.ptr,
+                    x_ptr,
+                    out_gate_ptr,
+                    b,
+                    accum_mode,
+                    false,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Run Input Block (`layers 0..13`) on `tokens` at `start_pos`, leaving `h_in` in `self.h_in_buf`.
+    fn run_input_block(
+        &self,
+        tokens: &[u32],
+        start_pos: usize,
+        record_verify_hist: bool,
+    ) -> Result<(), String> {
+        let b = tokens.len();
+        let stream = self.ctx.compute_stream;
+        let ids_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+        let bytes = unsafe {
+            core::slice::from_raw_parts(ids_i32.as_ptr().cast::<u8>(), ids_i32.len() * 4)
+        };
+        self.tok_ids_dev.copy_from_host_bytes_fenced(bytes)?;
+
+        // Embed -> `self.h_in_buf`
+        match &self.embed {
+            Dory2Linear::Q8Split {
+                w_i8, w_scale_f16, ..
+            } => {
+                let mut pw = w_i8.ptr;
+                let mut pws = w_scale_f16.ptr;
+                let mut pt = self.tok_ids_dev.ptr;
+                let mut po = self.h_in_buf.ptr;
+                let mut pb = b as i32;
+                let mut pd = DORY2_D as i32;
+                let mut args: [*mut c_void; 6] = [
+                    (&mut pw as *mut CUdeviceptr).cast(),
+                    (&mut pws as *mut CUdeviceptr).cast(),
+                    (&mut pt as *mut CUdeviceptr).cast(),
+                    (&mut po as *mut CUdeviceptr).cast(),
+                    (&mut pb as *mut i32).cast(),
+                    (&mut pd as *mut i32).cast(),
+                ];
+                unsafe {
+                    self.launch(
+                        self.fns.embed_q8_f32,
+                        ((DORY2_D as u32).div_ceil(256), b as u32, 1),
+                        (256, 1, 1),
+                        &mut args,
+                        stream,
+                    )?;
+                }
+            }
+            Dory2Linear::Bf16 { w_bf16, .. } => {
+                let mut pw = w_bf16.ptr;
+                let mut pt = self.tok_ids_dev.ptr;
+                let mut po = self.h_in_buf.ptr;
+                let mut pb = b as i32;
+                let mut pd = DORY2_D as i32;
+                let mut args: [*mut c_void; 5] = [
+                    (&mut pw as *mut CUdeviceptr).cast(),
+                    (&mut pt as *mut CUdeviceptr).cast(),
+                    (&mut po as *mut CUdeviceptr).cast(),
+                    (&mut pb as *mut i32).cast(),
+                    (&mut pd as *mut i32).cast(),
+                ];
+                unsafe {
+                    self.launch(
+                        self.fns.embed_bf16_f32,
+                        ((DORY2_D as u32).div_ceil(256), b as u32, 1),
+                        (256, 1, 1),
+                        &mut args,
+                        stream,
+                    )?;
+                }
+            }
+        }
+
+        for l in 0..DORY2_INPUT_LAYERS_1423_SSOT {
+            self.run_layer(
+                &self.layers[l],
+                self.h_in_buf.ptr,
+                b,
+                start_pos,
+                false,
+                0,
+                1,
+                0,
+                record_verify_hist,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Run Recurrent (`14..37`, `num_loops` times) + Output (`38..51`) starting from `h_in_ptr`
+    /// (`[b, 3072]`) into `self.state_s_buf`, optionally projecting final logits into `self.logits_buf`
+    /// (`rows_to_project = 0` skips LM Head; `1` projects last row; `b` projects all `b` rows).
+    #[allow(clippy::too_many_arguments)]
+    fn run_recurrent_and_output(
+        &self,
+        h_in_ptr: CUdeviceptr,
+        b: usize,
+        start_pos: usize,
+        bank_is_draft: bool,
+        num_loops: usize,
+        record_verify_hist: bool,
+        project_all_rows: bool,
+        project_last_row: bool,
+    ) -> Result<(), String> {
+        let stream = self.ctx.compute_stream;
+        let bytes_bd = b * DORY2_D * 4;
+        // s_0 = h_in
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                    self.state_s_buf.ptr,
+                    h_in_ptr,
+                    bytes_bd,
+                    stream,
+                ),
+                "dory2 s0 = h_in",
+            )?;
+        }
+
+        let rec_start = DORY2_INPUT_LAYERS_1423_SSOT;
+        let rec_end = rec_start + DORY2_RECURRENT_LAYERS_1423_SSOT;
+
+        for lk in 0..num_loops {
+            let cslot = rec_cond_slot(num_loops, lk);
+            let off_d = (cslot * DORY2_D * 4) as u64;
+
+            // x_in = s_k + h_in
+            {
+                let mut pa = self.state_s_buf.ptr;
+                let mut pb_in = h_in_ptr;
+                let mut po = self.x_in_buf.ptr;
+                let mut tot = (b * DORY2_D) as i32;
+                let mut args: [*mut c_void; 4] = [
+                    (&mut pa as *mut CUdeviceptr).cast(),
+                    (&mut pb_in as *mut CUdeviceptr).cast(),
+                    (&mut po as *mut CUdeviceptr).cast(),
+                    (&mut tot as *mut i32).cast(),
+                ];
+                unsafe {
+                    self.launch(
+                        self.fns.add_vec_f32,
+                        ((tot as u32).div_ceil(256), 1, 1),
+                        (256, 1, 1),
+                        &mut args,
+                        stream,
+                    )?;
+                }
+            }
+
+            // Seam Entry: k == 0 -> z = x_in; k >= 1 -> conditioned RMSNorm(x_in) + mix * h_in
+            if lk == 0 {
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                            self.x_buf.ptr,
+                            self.x_in_buf.ptr,
+                            bytes_bd,
+                            stream,
+                        ),
+                        "dory2 z0 = x_in",
+                    )?;
+                }
+            } else {
+                let mut pxin = self.x_in_buf.ptr;
+                let mut phin = h_in_ptr;
+                let mut penw = self.seams.entry_norm_w.ptr;
+                let mut peg = self.seams.ent_gamma_1p.ptr + off_d;
+                let mut peb = self.seams.ent_beta.ptr + off_d;
+                let mut pem = self.seams.ent_mix.ptr + off_d;
+                let mut pz = self.x_buf.ptr;
+                let mut pb = b as i32;
+                let mut pd = DORY2_D as i32;
+                let mut peps = self.rms_eps;
+                let mut args: [*mut c_void; 10] = [
+                    (&mut pxin as *mut CUdeviceptr).cast(),
+                    (&mut phin as *mut CUdeviceptr).cast(),
+                    (&mut penw as *mut CUdeviceptr).cast(),
+                    (&mut peg as *mut CUdeviceptr).cast(),
+                    (&mut peb as *mut CUdeviceptr).cast(),
+                    (&mut pem as *mut CUdeviceptr).cast(),
+                    (&mut pz as *mut CUdeviceptr).cast(),
+                    (&mut pb as *mut i32).cast(),
+                    (&mut pd as *mut i32).cast(),
+                    (&mut peps as *mut f32).cast(),
+                ];
+                unsafe {
+                    self.launch(
+                        self.fns.seam_entry_f32,
+                        (b as u32, 1, 1),
+                        (256, 1, 1),
+                        &mut args,
+                        stream,
+                    )?;
+                }
+            }
+
+            // Recurrent 24 layers
+            for l in rec_start..rec_end {
+                self.run_layer(
+                    &self.layers[l],
+                    self.x_buf.ptr,
+                    b,
+                    start_pos,
+                    bank_is_draft,
+                    lk,
+                    num_loops,
+                    cslot,
+                    record_verify_hist,
+                )?;
+            }
+
+            // State update logits: `W_upd * x_in + b_upd` -> `self.y_buf`
+            {
+                let mut pw = self.seams.state_update_w.ptr;
+                let mut pbias = self.seams.state_update_b.ptr;
+                let mut px = self.x_in_buf.ptr;
+                let mut pg: CUdeviceptr = 0;
+                let mut po = self.y_buf.ptr;
+                let mut pb = b as i32;
+                let mut pn = DORY2_D as i32;
+                let mut pk = DORY2_D as i32;
+                let mut pam = 0i32;
+                let mut args: [*mut c_void; 9] = [
+                    (&mut pw as *mut CUdeviceptr).cast(),
+                    (&mut pbias as *mut CUdeviceptr).cast(),
+                    (&mut px as *mut CUdeviceptr).cast(),
+                    (&mut pg as *mut CUdeviceptr).cast(),
+                    (&mut po as *mut CUdeviceptr).cast(),
+                    (&mut pb as *mut i32).cast(),
+                    (&mut pn as *mut i32).cast(),
+                    (&mut pk as *mut i32).cast(),
+                    (&mut pam as *mut i32).cast(),
+                ];
+                unsafe {
+                    self.launch(
+                        self.fns.bf16_linear_f32,
+                        ((DORY2_D as u32).div_ceil(8), b as u32, 1),
+                        (256, 1, 1),
+                        &mut args,
+                        stream,
+                    )?;
+                }
+            }
+            // State update + Seam Exit into `self.state_s_buf`
+            {
+                let mut ps = self.state_s_buf.ptr;
+                let mut pr = self.x_buf.ptr;
+                let mut pu = self.y_buf.ptr;
+                let mut pa = self.seams.state_alpha_sp.ptr;
+                let mut pex = self.seams.exit_gate.ptr + off_d;
+                let mut pb = b as i32;
+                let mut pd = DORY2_D as i32;
+                let mut args: [*mut c_void; 7] = [
+                    (&mut ps as *mut CUdeviceptr).cast(),
+                    (&mut pr as *mut CUdeviceptr).cast(),
+                    (&mut pu as *mut CUdeviceptr).cast(),
+                    (&mut pa as *mut CUdeviceptr).cast(),
+                    (&mut pex as *mut CUdeviceptr).cast(),
+                    (&mut pb as *mut i32).cast(),
+                    (&mut pd as *mut i32).cast(),
+                ];
+                unsafe {
+                    self.launch(
+                        self.fns.state_update_exit_f32,
+                        ((DORY2_D as u32).div_ceil(256), b as u32, 1),
+                        (256, 1, 1),
+                        &mut args,
+                        stream,
+                    )?;
+                }
+            }
+        }
+
+        // Output 14 layers (`cond_slot = num_loops - 1`)
+        let out_cslot = num_loops - 1;
+        for l in rec_end..DORY2_PHYS_LAYERS_1423_SSOT {
+            self.run_layer(
+                &self.layers[l],
+                self.state_s_buf.ptr,
+                b,
+                start_pos,
+                bank_is_draft,
+                0,
+                num_loops,
+                out_cslot,
+                record_verify_hist,
+            )?;
+        }
+
+        if project_all_rows || project_last_row {
+            let (src_ptr, rows) = if project_all_rows {
+                (self.state_s_buf.ptr, b)
+            } else {
+                (self.state_s_buf.ptr + ((b - 1) * DORY2_D * 4) as u64, 1)
+            };
+            // Final RMSNorm -> `self.u_buf`
+            {
+                let mut px = src_ptr;
+                let mut pnw = self.output_norm_w.ptr;
+                let mut pg: CUdeviceptr = 0;
+                let mut pbt: CUdeviceptr = 0;
+                let mut po = self.u_buf.ptr;
+                let mut pb = rows as i32;
+                let mut pd = DORY2_D as i32;
+                let mut peps = self.rms_eps;
+                let mut args: [*mut c_void; 8] = [
+                    (&mut px as *mut CUdeviceptr).cast(),
+                    (&mut pnw as *mut CUdeviceptr).cast(),
+                    (&mut pg as *mut CUdeviceptr).cast(),
+                    (&mut pbt as *mut CUdeviceptr).cast(),
+                    (&mut po as *mut CUdeviceptr).cast(),
+                    (&mut pb as *mut i32).cast(),
+                    (&mut pd as *mut i32).cast(),
+                    (&mut peps as *mut f32).cast(),
+                ];
+                unsafe {
+                    self.launch(
+                        self.fns.rmsnorm_adaln_f32,
+                        (rows as u32, 1, 1),
+                        (256, 1, 1),
+                        &mut args,
+                        stream,
+                    )?;
+                }
+            }
+            self.run_linear(
+                &self.lm_head,
+                self.u_buf.ptr,
+                self.logits_buf.ptr,
+                0,
+                rows,
+                0,
+                false,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn argmax_logits_rows(&self, rows: usize) -> Result<Vec<u32>, String> {
+        let stream = self.ctx.compute_stream;
+        let mut pl = self.logits_buf.ptr;
+        let mut pv = self.argmax_vals.ptr;
+        let mut pi = self.argmax_ids.ptr;
+        let mut pb = rows as i32;
+        let mut pvoc = DORY2_VOCAB as i32;
+        let mut args: [*mut c_void; 5] = [
+            (&mut pl as *mut CUdeviceptr).cast(),
+            (&mut pv as *mut CUdeviceptr).cast(),
+            (&mut pi as *mut CUdeviceptr).cast(),
+            (&mut pb as *mut i32).cast(),
+            (&mut pvoc as *mut i32).cast(),
+        ];
+        unsafe {
+            self.launch(
+                self.fns.argmax_stage1_f32,
+                (128, rows as u32, 1),
+                (256, 1, 1),
+                &mut args,
+                stream,
+            )?;
+        }
+        self.ctx.sync_compute()?;
+        let mut vals = vec![0.0_f32; rows * 128];
+        let mut ids = vec![0i32; rows * 128];
+        self.argmax_vals.copy_to_host_f32(&mut vals)?;
+        let id_bytes = unsafe {
+            core::slice::from_raw_parts_mut(ids.as_mut_ptr().cast::<u8>(), ids.len() * 4)
+        };
+        self.argmax_ids.copy_to_host_bytes(id_bytes)?;
+        let mut out = Vec::with_capacity(rows);
+        for r in 0..rows {
+            let mut bv = f32::NEG_INFINITY;
+            let mut bi = 0i32;
+            for blk in 0..128 {
+                let v = vals[r * 128 + blk];
+                let i = ids[r * 128 + blk];
+                if v > bv || (v == bv && i < bi) {
+                    bv = v;
+                    bi = i;
+                }
+            }
+            out.push(bi as u32);
+        }
+        Ok(out)
+    }
+
+    pub fn read_last_logits(&self) -> Result<Vec<f32>, String> {
+        self.ctx.sync_compute()?;
+        let mut out = vec![0.0_f32; DORY2_VOCAB];
+        self.logits_buf.copy_to_host_f32(&mut out)?;
+        Ok(out)
+    }
+
+    /// Prefill prompt tokens into Target (and Draft 1-loop bank if `sync_draft_bank` is true)
+    /// and return the greedy first generated token.
+    pub fn prefill_tokens(&mut self, tokens: &[u32], sync_draft_bank: bool) -> Result<u32, String> {
+        if tokens.is_empty() {
+            return Err("Dory2 prefill_tokens: empty prompt".into());
+        }
+        if tokens.len() >= self.max_ctx {
+            return Err(format!(
+                "prompt len {} exceeds max_ctx {}",
+                tokens.len(),
+                self.max_ctx
+            ));
+        }
+        self.reset()?;
+        let mut offset = 0usize;
+        while offset < tokens.len() {
+            let chunk = (tokens.len() - offset).min(DORY2_MAX_BATCH);
+            let is_last = offset + chunk == tokens.len();
+            self.run_input_block(&tokens[offset..offset + chunk], offset, false)?;
+            self.run_recurrent_and_output(
+                self.h_in_buf.ptr,
+                chunk,
+                offset,
+                false,
+                self.num_loops,
+                false,
+                false,
+                is_last,
+            )?;
+            if sync_draft_bank
+                && dory2_loop_draft_enabled_1423_ir(
+                    self.num_loops as u64,
+                    self.draft_loops as u64,
+                    true,
+                )
+            {
+                self.run_recurrent_and_output(
+                    self.h_in_buf.ptr,
+                    chunk,
+                    offset,
+                    true,
+                    self.draft_loops,
+                    false,
+                    false,
+                    false,
+                )?;
+            }
+            offset += chunk;
+        }
+        self.pos = tokens.len();
+        Ok(self.argmax_logits_rows(1)?[0])
+    }
+
+    /// Single-token Solo forward step (`B = 1`) at `self.pos`.
+    pub fn forward_token(&mut self, tok: u32) -> Result<u32, String> {
+        if self.pos + 1 >= self.max_ctx {
+            return Err("Dory2 context limit reached".into());
+        }
+        let p = self.pos;
+        self.run_input_block(&[tok], p, false)?;
+        self.run_recurrent_and_output(
+            self.h_in_buf.ptr,
+            1,
+            p,
+            false,
+            self.num_loops,
+            false,
+            false,
+            true,
+        )?;
+        self.pos = p + 1;
+        Ok(self.argmax_logits_rows(1)?[0])
+    }
+
+    fn save_slot_step(&self, slot: usize, step: usize) -> Result<(), String> {
+        let stream = self.ctx.compute_stream;
+        let gdp_bytes = DORY2_GDP_STATE_FLOATS * 4;
+        let conv_bytes = DORY2_CONV_STATE_FLOATS * 4;
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                    self.verify_gdp_hist[slot].ptr + (step * gdp_bytes) as u64,
+                    self.gdp_state[slot].ptr,
+                    gdp_bytes,
+                    stream,
+                ),
+                "save gdp step",
+            )?;
+            check_cu(
+                (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                    self.verify_conv_hist[slot].ptr + (step * conv_bytes) as u64,
+                    self.conv_state[slot].ptr,
+                    conv_bytes,
+                    stream,
+                ),
+                "save conv step",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn restore_slot_step(&self, slot: usize, step: usize) -> Result<(), String> {
+        let stream = self.ctx.compute_stream;
+        let gdp_bytes = DORY2_GDP_STATE_FLOATS * 4;
+        let conv_bytes = DORY2_CONV_STATE_FLOATS * 4;
+        unsafe {
+            check_cu(
+                (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                    self.gdp_state[slot].ptr,
+                    self.verify_gdp_hist[slot].ptr + (step * gdp_bytes) as u64,
+                    gdp_bytes,
+                    stream,
+                ),
+                "restore gdp step",
+            )?;
+            check_cu(
+                (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                    self.conv_state[slot].ptr,
+                    self.verify_conv_hist[slot].ptr + (step * conv_bytes) as u64,
+                    conv_bytes,
+                    stream,
+                ),
+                "restore conv step",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Built-in `loop_draft` self-speculative streaming decode (`0 B` extra weights, `0-ULP`
+    /// Input-14 sharing, `O(1)` rollback, automatically degrades to `Solo` when `num_loops == 1`).
+    pub fn decode_loop_draft_streaming<F>(
+        &mut self,
+        first_tok: u32,
+        max_new: usize,
+        gamma: usize,
+        stop_tokens: &[u32],
+        cancel: &AtomicBool,
+        mut on_token: F,
+    ) -> Result<(Vec<u32>, bool, Dory2SpecStats), String>
+    where
+        F: FnMut(u32),
+    {
+        let mut stats = Dory2SpecStats::default();
+        let mut out = Vec::with_capacity(max_new.min(4096));
+        if max_new == 0 {
+            return Ok((out, false, stats));
+        }
+
+        let gamma = gamma.clamp(1, DORY2_MAX_VERIFY_B - 1);
+        let use_spec =
+            dory2_loop_draft_enabled_1423_ir(self.num_loops as u64, self.draft_loops as u64, true);
+
+        let mut cur = first_tok;
+        if stop_tokens.contains(&cur) {
+            return Ok((out, true, stats));
+        }
+        out.push(cur);
+        on_token(cur);
+        stats.total_emitted = 1;
+
+        if !use_spec {
+            while out.len() < max_new && !cancel.load(Ordering::Relaxed) {
+                cur = self.forward_token(cur)?;
+                if stop_tokens.contains(&cur) {
+                    return Ok((out, true, stats));
+                }
+                out.push(cur);
+                on_token(cur);
+                stats.total_emitted += 1;
+            }
+            return Ok((out, false, stats));
+        }
+
+        let stream = self.ctx.compute_stream;
+        let row_bytes = DORY2_D * 4;
+        let num_loops = self.num_loops;
+        let draft_loops = self.draft_loops;
+
+        while out.len() < max_new && !cancel.load(Ordering::Relaxed) {
+            let rem = max_new - out.len();
+            let g_this = gamma
+                .min(rem)
+                .min(self.max_ctx.saturating_sub(self.pos + 2));
+            if g_this == 0 {
+                break;
+            }
+            let pos0 = self.pos;
+            let b_ver = g_this + 1;
+
+            // Phase 1: Draft `g_this` tokens using Input-14 (shared `0-ULP`) + 1-Loop Draft Bank
+            let t_d0 = Instant::now();
+            let mut draft_toks = [0u32; DORY2_MAX_VERIFY_B];
+            draft_toks[0] = cur;
+            for step in 0..g_this {
+                self.run_input_block(&[draft_toks[step]], pos0 + step, false)?;
+                // Save `h_in[step]` for zero-recompute Target verify AND Input-14 GDP/Conv snapshot
+                unsafe {
+                    check_cu(
+                        (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                            self.draft_h_in_buf.ptr + (step * row_bytes) as u64,
+                            self.h_in_buf.ptr,
+                            row_bytes,
+                            stream,
+                        ),
+                        "copy draft h_in",
+                    )?;
+                }
+                for s in 0..6 {
+                    self.save_slot_step(s, step)?;
+                }
+                // Run 1-Loop Draft Bank (Recurrent + Output only, skipping Input-14!)
+                self.run_recurrent_and_output(
+                    self.h_in_buf.ptr,
+                    1,
+                    pos0 + step,
+                    true,
+                    draft_loops,
+                    false,
+                    false,
+                    true,
+                )?;
+                for s in 56..DORY2_TOTAL_GDP_SLOTS_1423_SSOT {
+                    self.save_slot_step(s, step)?;
+                }
+                draft_toks[step + 1] = self.argmax_logits_rows(1)?[0];
+            }
+            // Also compute `h_in[g_this]` for the last draft token (still zero recompute in Target!)
+            self.run_input_block(&[draft_toks[g_this]], pos0 + g_this, false)?;
+            unsafe {
+                check_cu(
+                    (self.ctx.api.cuMemcpyDtoDAsync_v2)(
+                        self.draft_h_in_buf.ptr + (g_this * row_bytes) as u64,
+                        self.h_in_buf.ptr,
+                        row_bytes,
+                        stream,
+                    ),
+                    "copy last draft h_in",
+                )?;
+            }
+            for s in 0..6 {
+                self.save_slot_step(s, g_this)?;
+            }
+            stats.draft_ms += t_d0.elapsed().as_secs_f64() * 1000.0;
+
+            // Phase 2: Single-sweep Target K-loop Verify on `B = g_this + 1` saved `h_in` rows
+            //          (Input-14 completely skipped!)
+            let t_v0 = Instant::now();
+            self.run_recurrent_and_output(
+                self.draft_h_in_buf.ptr,
+                b_ver,
+                pos0,
+                false,
+                num_loops,
+                true,
+                true,
+                false,
+            )?;
+            let target_toks = self.argmax_logits_rows(b_ver)?;
+            stats.verify_ms += t_v0.elapsed().as_secs_f64() * 1000.0;
+
+            // Compare `target_toks[0..g_this]` against `draft_toks[1..=g_this]`
+            let mut accepted_drafts = 0usize;
+            while accepted_drafts < g_this
+                && target_toks[accepted_drafts] == draft_toks[accepted_drafts + 1]
+            {
+                accepted_drafts += 1;
+            }
+            let emit_count = accepted_drafts + 1; // `1..=(g_this + 1)`
+            stats.verify_rounds += 1;
+            stats.total_drafted += g_this;
+            stats.total_accepted += accepted_drafts;
+
+            // Phase 3: O(1) State Rollback to exact committed position `pos0 + emit_count`
+            let t_r0 = Instant::now();
+            let last_step = emit_count - 1;
+            if emit_count < b_ver {
+                for s in 0..6 {
+                    self.restore_slot_step(s, last_step)?;
+                }
+                let target_end = 6 + num_loops * 11 + 6;
+                for s in 6..target_end {
+                    self.restore_slot_step(s, last_step)?;
+                }
+                for s in 56..DORY2_TOTAL_GDP_SLOTS_1423_SSOT {
+                    self.restore_slot_step(s, last_step)?;
+                }
+            } else {
+                // All `g_this` drafts accepted (`emit_count == g_this + 1`):
+                // Input-14 and Target are ALREADY at `pos0 + b_ver`; catch up Draft bank by 1 token!
+                self.run_recurrent_and_output(
+                    self.draft_h_in_buf.ptr + (g_this * row_bytes) as u64,
+                    1,
+                    pos0 + g_this,
+                    true,
+                    draft_loops,
+                    false,
+                    false,
+                    false,
+                )?;
+            }
+            self.pos = dory2_rollback_pos_1423_ir(pos0 as u64, emit_count as u64) as usize;
+            stats.rollback_ms += t_r0.elapsed().as_secs_f64() * 1000.0;
+
+            for &tok in &target_toks[..emit_count] {
+                if stop_tokens.contains(&tok) {
+                    return Ok((out, true, stats));
+                }
+                out.push(tok);
+                on_token(tok);
+                stats.total_emitted += 1;
+                cur = tok;
+                if out.len() >= max_new {
+                    return Ok((out, false, stats));
+                }
+            }
+        }
+        Ok((out, false, stats))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Issue `#1423`: CPU Red->Green verification of Lean 4 SSOT slot disjointness, `K=1..4`
+    /// loop admission, `Solo` auto-degradation, GGUF decay sign contract, and XML tool-call parsing.
+    #[test]
+    fn red_green_1423_dory2_ssot_disjoint_and_xml_parser() {
+        assert!(!dory2_valid_num_loops_1423_ir(0));
+        for k in 1u64..=4 {
+            assert!(dory2_valid_num_loops_1423_ir(k));
+            assert_eq!(dory2_logical_layers_1423_ir(k), 28 + 24 * k);
+        }
+        assert!(!dory2_valid_num_loops_1423_ir(5));
+        assert!(!dory2_loop_draft_enabled_1423_ir(1, 1, true));
+        assert!(dory2_loop_draft_enabled_1423_ir(4, 1, true));
+        assert!(!dory2_loop_draft_enabled_1423_ir(4, 1, false));
+        assert!(!dory2_gdp_needs_neg_exp_1423_ir(true));
+        assert!(dory2_gdp_needs_neg_exp_1423_ir(false));
+
+        // Exhaustive slot disjointness check across K=1..4, per_loop & last_loop
+        for nl in 1u64..=4 {
+            let mut tgt_gdp = std::collections::HashSet::new();
+            let mut drf_gdp = std::collections::HashSet::new();
+            for lk in 0..nl {
+                for loc in 0u64..11 {
+                    let s = dory2_gdp_slot_idx_1423_ir(false, 1, loc, lk, nl);
+                    assert!((6..56).contains(&s));
+                    assert!(
+                        tgt_gdp.insert(s),
+                        "GDP recurrent collision nl={nl} lk={lk} loc={loc}"
+                    );
+                }
+            }
+            for loc in 0u64..6 {
+                let s = dory2_gdp_slot_idx_1423_ir(false, 2, loc, 0, nl);
+                assert!((6..56).contains(&s));
+                assert!(tgt_gdp.insert(s));
+            }
+            for loc in 0u64..11 {
+                let s = dory2_gdp_slot_idx_1423_ir(true, 1, loc, 0, nl);
+                assert!((56..73).contains(&s));
+                assert!(drf_gdp.insert(s));
+            }
+            for loc in 0u64..6 {
+                let s = dory2_gdp_slot_idx_1423_ir(true, 2, loc, 0, nl);
+                assert!((56..73).contains(&s));
+                assert!(drf_gdp.insert(s));
+            }
+            assert!(tgt_gdp.is_disjoint(&drf_gdp));
+
+            for last_loop in [false, true] {
+                for lk in 0..nl {
+                    for loc in 0u64..3 {
+                        let ts = dory2_attn_slot_idx_1423_ir(false, last_loop, 1, loc, lk, nl);
+                        let ds = dory2_attn_slot_idx_1423_ir(true, last_loop, 1, loc, 0, nl);
+                        assert!((2..15).contains(&ts));
+                        assert!((15..19).contains(&ds));
+                        if last_loop {
+                            assert_eq!(ts, 2 + loc);
+                        }
+                    }
+                }
+            }
+        }
+
+        // XML tool-call parser verification
+        let sample = "Checking weather.\n<tool_call>\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>";
+        let (vis, calls) = parse_dory2_xml_tool_calls(sample);
+        assert_eq!(vis, "Checking weather.");
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].contains("\"name\":\"get_weather\""));
+        assert!(calls[0].contains("Tokyo"));
+        assert!(calls[0].contains("3"));
+    }
+
+    /// Issue `#1423`: Standalone GPU 4-tool `compute-sanitizer` (green + planted OOB red `rc==77`)
+    /// + `Solo(K) == loop_draft(d=1 -> K)` `0-ULP` parity + `Q8_K_XL` vs `BF16` KLD + `N=6` ABBA!
+    #[test]
+    #[ignore = "Requires physical Blackwell GPU + Dory2.0-4B GGUF weights (#1423)"]
+    fn gpu_1423_dory2_verify_sanitizer_0ulp_and_abba() {
+        let model_path = std::env::var("DORY2_TEST_GGUF").unwrap_or_else(|_| {
+            "./weights/dory2.0-4b-gguf/NVIDIA-Nemotron-Labs-Dory2.0-4B-Q8_K_XL.gguf".to_string()
+        });
+        let mode = std::env::var("DORY2_1423_MODE").unwrap_or_else(|_| "all".to_string());
+        let max_ctx: usize = std::env::var("DORY2_1423_CTX")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(4096);
+
+        if mode == "plant_oob" {
+            let ctx = CudaContextHandle::init(0).expect("ctx");
+            let fns = Dory2KernelFns::compile(&ctx).expect("compile");
+            let buf = DeviceBuf::alloc_zeroed(&ctx, 256 * 4).unwrap();
+            let mut p = buf.ptr;
+            let mut tot = 272i32; // 16 floats past exact 1024 B buffer -> rc == 77!
+            let mut args: [*mut c_void; 2] = [
+                (&mut p as *mut CUdeviceptr).cast(),
+                (&mut tot as *mut i32).cast(),
+            ];
+            unsafe {
+                let _ = (ctx.api.cuLaunchKernel)(
+                    fns.relu2_f32,
+                    2,
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    ctx.compute_stream,
+                    args.as_mut_ptr(),
+                    core::ptr::null_mut(),
+                );
+                let _ = ctx.sync_compute();
+            }
+            return;
+        }
+
+        let mut eng =
+            Dory2GpuEngine::load_from_path(Path::new(&model_path), max_ctx).expect("load dory2");
+        let prompt = eng.tokenizer().encode_chat_prompt(
+            "Solve step by step: what is 17 * 23 + 19? Give a concise answer.",
+            false,
+        );
+        let cancel = AtomicBool::new(false);
+
+        if mode == "sanitizer" {
+            let san_k: usize = std::env::var("DORY2_1423_SAN_K")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(4);
+            let san_gen: usize = std::env::var("DORY2_1423_SAN_GEN")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(12);
+            let san_prompt: Vec<u32> = if san_gen <= 4 {
+                prompt[..prompt.len().min(4)].to_vec()
+            } else {
+                prompt.clone()
+            };
+            eng.set_num_loops(san_k).unwrap();
+            let first = eng.prefill_tokens(&san_prompt, true).expect("prefill");
+            let (out, _, st) = eng
+                .decode_loop_draft_streaming(first, san_gen, 2, &DORY2_STOP_TOKENS, &cancel, |_| {})
+                .expect("decode");
+            eprintln!(
+                "[#1423 SANITIZER] PASS: k={san_k} emitted={} rounds={} accepted={}/{}",
+                out.len(),
+                st.verify_rounds,
+                st.total_accepted,
+                st.total_drafted
+            );
+            return;
+        }
+
+        // 1. Verify K=1,2,3,4 generation + Solo(K) == loop_draft(d=1 -> K) 0-ULP parity
+        for k in [1usize, 2, 3, 4] {
+            eng.set_num_loops(k).unwrap();
+            let f_solo = eng.prefill_tokens(&prompt, false).expect("solo prefill");
+            let mut solo_ids = vec![f_solo];
+            let mut cur = f_solo;
+            for _ in 1..32 {
+                if DORY2_STOP_TOKENS.contains(&cur) {
+                    break;
+                }
+                cur = eng.forward_token(cur).expect("solo step");
+                if DORY2_STOP_TOKENS.contains(&cur) {
+                    break;
+                }
+                solo_ids.push(cur);
+            }
+            let text_k = eng.tokenizer().decode(&solo_ids);
+            eprintln!(
+                "[#1423 K={k} Solo] len={} text={:?}",
+                solo_ids.len(),
+                text_k
+            );
+
+            if k >= 2 {
+                let f_spec = eng.prefill_tokens(&prompt, true).expect("spec prefill");
+                assert_eq!(f_solo, f_spec, "K={k} first token mismatch");
+                let (spec_ids, _, st) = eng
+                    .decode_loop_draft_streaming(f_spec, 32, 4, &DORY2_STOP_TOKENS, &cancel, |_| {})
+                    .expect("spec decode");
+                let exact = solo_ids == spec_ids;
+                eprintln!(
+                    "[#1423 K={k} loop_draft] len={} exact_0ulp={} accepted={}/{} (avg_accept={:.2})",
+                    spec_ids.len(),
+                    exact,
+                    st.total_accepted,
+                    st.total_drafted,
+                    if st.verify_rounds > 0 {
+                        st.total_accepted as f64 / st.verify_rounds as f64
+                    } else {
+                        0.0
+                    }
+                );
+                assert_eq!(solo_ids, spec_ids, "K={k} Solo != loop_draft!");
+            }
+        }
+
+        // 2. Optional BF16 vs Q8_K_XL KLD parity check
+        if let Ok(bf16_path) = std::env::var("DORY2_BF16_GGUF") {
+            let mut eng_bf16 = Dory2GpuEngine::load_from_path(Path::new(&bf16_path), 1024)
+                .expect("load bf16 dory2");
+            for k in [1usize, 4] {
+                eng.set_num_loops(k).unwrap();
+                eng_bf16.set_num_loops(k).unwrap();
+                let t_q8 = eng.prefill_tokens(&prompt, false).unwrap();
+                let l_q8 = eng.read_last_logits().unwrap();
+                let t_bf = eng_bf16.prefill_tokens(&prompt, false).unwrap();
+                let l_bf = eng_bf16.read_last_logits().unwrap();
+                let log_softmax = |v: &[f32]| -> Vec<f64> {
+                    let m = v.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+                    let sum: f64 = v.iter().map(|&x| ((x as f64) - m).exp()).sum();
+                    let lse = m + sum.ln();
+                    v.iter().map(|&x| (x as f64) - lse).collect()
+                };
+                let lp = log_softmax(&l_bf);
+                let lq = log_softmax(&l_q8);
+                let kld: f64 = lp
+                    .iter()
+                    .zip(lq.iter())
+                    .map(|(&p, &q)| p.exp() * (p - q))
+                    .sum();
+                eprintln!(
+                    "[#1423 KLD K={k}] bf16_top1={t_bf} q8_top1={t_q8} match={} KLD={kld:.6}",
+                    t_bf == t_q8
+                );
+                assert!(kld < 0.01, "K={k} Q8_K_XL vs BF16 KLD too high: {kld}");
+            }
+        }
+
+        // 3. Interleaved N=6 ABBA: K=4 Solo vs loop_draft (`gamma=4`)
+        let gen_len = 128usize;
+        let pairs = 6usize;
+        eng.set_num_loops(4).unwrap();
+        let long_prompt = eng.tokenizer().encode_chat_prompt(
+            "Write a clean, well-structured JSON API schema for a banking transaction service with accounts, transfers, and audit logs, followed by a brief explanation.",
+            false,
+        );
+        let run_solo = |e: &mut Dory2GpuEngine| -> (f64, usize) {
+            let f = e.prefill_tokens(&long_prompt, false).unwrap();
+            let t0 = Instant::now();
+            let mut cur = f;
+            let mut n = 1usize;
+            for _ in 1..gen_len {
+                if DORY2_STOP_TOKENS.contains(&cur) {
+                    break;
+                }
+                cur = e.forward_token(cur).unwrap();
+                if DORY2_STOP_TOKENS.contains(&cur) {
+                    break;
+                }
+                n += 1;
+            }
+            (n as f64 / t0.elapsed().as_secs_f64(), n)
+        };
+        let run_spec = |e: &mut Dory2GpuEngine| -> (f64, usize, Dory2SpecStats) {
+            let f = e.prefill_tokens(&long_prompt, true).unwrap();
+            let t0 = Instant::now();
+            let (out, _, st) = e
+                .decode_loop_draft_streaming(f, gen_len, 4, &DORY2_STOP_TOKENS, &cancel, |_| {})
+                .unwrap();
+            (out.len() as f64 / t0.elapsed().as_secs_f64(), out.len(), st)
+        };
+        let _ = run_solo(&mut eng);
+        let _ = run_spec(&mut eng);
+        let mut a_v = Vec::new();
+        let mut b_v = Vec::new();
+        let mut wins = 0usize;
+        let mut last_st = Dory2SpecStats::default();
+        for p in 0..pairs {
+            let (ta, tb) = if p % 2 == 0 {
+                let (a, _) = run_solo(&mut eng);
+                let (b, _, st) = run_spec(&mut eng);
+                last_st = st;
+                (a, b)
+            } else {
+                let (b, _, st) = run_spec(&mut eng);
+                let (a, _) = run_solo(&mut eng);
+                last_st = st;
+                (a, b)
+            };
+            if tb > ta {
+                wins += 1;
+            }
+            a_v.push(ta);
+            b_v.push(tb);
+        }
+        a_v.sort_by(|x, y| x.total_cmp(y));
+        b_v.sort_by(|x, y| x.total_cmp(y));
+        let med_a = 0.5 * (a_v[pairs / 2 - 1] + a_v[pairs / 2]);
+        let med_b = 0.5 * (b_v[pairs / 2 - 1] + b_v[pairs / 2]);
+        let step_ms = if last_st.verify_rounds > 0 {
+            (last_st.draft_ms + last_st.verify_ms + last_st.rollback_ms)
+                / last_st.verify_rounds as f64
+        } else {
+            0.0
+        };
+        let avg_emit = if last_st.verify_rounds > 0 {
+            (last_st.total_emitted.saturating_sub(1)) as f64 / last_st.verify_rounds as f64
+        } else {
+            0.0
+        };
+        eprintln!(
+            "[#1423 ABBA K=4 N={pairs}] Solo={med_a:.2} tok/s -> loop_draft(d=1,g=4)={med_b:.2} tok/s ({:+.2}%, {:.2}x, {wins}/{pairs} wins) | step_ms={step_ms:.2} (draft={:.2}, verify={:.2}, rb={:.2}) avg_emit={avg_emit:.2} tok/rnd",
+            (med_b - med_a) / med_a * 100.0,
+            med_b / med_a,
+            last_st.draft_ms / last_st.verify_rounds.max(1) as f64,
+            last_st.verify_ms / last_st.verify_rounds.max(1) as f64,
+            last_st.rollback_ms / last_st.verify_rounds.max(1) as f64,
+        );
+    }
+}

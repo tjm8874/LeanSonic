@@ -1,0 +1,328 @@
+//! `NVIDIA-Nemotron-Labs-Dory2.0-4B` OpenAI-compatible HTTP `serve` backend (`#1423`).
+//!
+//! Supports:
+//! - GGUF `Q8_K_XL` (`4.40 GB`, Blackwell `sm_120a` SoA `Q8_0` DP4A / W8A8 INT8 TC) & `BF16`.
+//! - Dynamic per-request `num_loops ∈ {1, 2, 3, 4}` (default `K = 4`, also accepts `vllm_xargs.num_loops`).
+//! - `per_loop` / `last_loop` KV modes with `(num_loops, kv_mode)`-salted Prefix Cache isolation.
+//! - Built-in `loop_draft` self-speculative decoding (`0 B` extra weights, `0-ULP` Input-14 sharing).
+//! - `<think>...</think>` reasoning separation + `<tool_call><function=...><parameter=...>...</parameter></function></tool_call>` XML parsing + `response_format` JSON grammar.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use leansonic_core::dory2_gpu::{
+    parse_dory2_xml_tool_calls, Dory2GpuEngine, Dory2KvMode, DORY2_STOP_TOKENS, DORY2_TOK_THINK,
+    DORY2_TOK_THINK_END,
+};
+use leansonic_core::generated_low_ir::{
+    dory2_loop_draft_enabled_1423_ir, dory2_valid_num_loops_1423_ir,
+    serving_tools_inject_active_1352_ir,
+};
+use leansonic_core::generated_spec::DORY2_VOCAB_1423_SSOT;
+use leansonic_core::grammar::{CompiledGrammar, SharedGrammarVocab};
+use leansonic_core::serving::{
+    FinishReason, GenerationOutput, GenerationRequest, OpenAiUsage, ServingBackend, StreamDelta,
+    ToolChoice,
+};
+
+struct Dory2ServeState {
+    gpu: Dory2GpuEngine,
+    /// Last live prompt+gen salt `(num_loops, kv_mode)` to prevent cross-loop state reuse.
+    last_salt: (usize, Dory2KvMode),
+}
+
+pub struct Dory2ServingBackend {
+    state: Mutex<Dory2ServeState>,
+    grammar_vocab: Arc<SharedGrammarVocab>,
+    device_name: String,
+    max_ctx: usize,
+    default_num_loops: usize,
+    kv_mode: Dory2KvMode,
+    draft_loops: usize,
+    spec_enabled: bool,
+    gamma: usize,
+}
+
+impl Dory2ServingBackend {
+    pub fn new(
+        mut gpu: Dory2GpuEngine,
+        default_num_loops: usize,
+        kv_mode: Dory2KvMode,
+        draft_loops: usize,
+        spec_enabled: bool,
+    ) -> Result<Self, String> {
+        gpu.set_num_loops(default_num_loops)?;
+        gpu.set_kv_mode(kv_mode);
+        gpu.set_draft_loops(draft_loops)?;
+
+        let vocab_size = gpu.tokenizer().vocab_size().min(DORY2_VOCAB_1423_SSOT);
+        let mut vocab_bytes = Vec::with_capacity(vocab_size);
+        for id in 0..vocab_size {
+            vocab_bytes.push(gpu.tokenizer().decode_token_bytes(id as u32).to_vec());
+        }
+        let grammar_vocab = Arc::new(SharedGrammarVocab::from_vocab_bytes(vocab_bytes));
+        let device_name = gpu.device_name().to_string();
+        let max_ctx = gpu.max_ctx();
+        let gamma = std::env::var("LEANSONIC_DORY2_GAMMA")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(4usize)
+            .clamp(1, 7);
+
+        Ok(Self {
+            state: Mutex::new(Dory2ServeState {
+                gpu,
+                last_salt: (default_num_loops, kv_mode),
+            }),
+            grammar_vocab,
+            device_name,
+            max_ctx,
+            default_num_loops,
+            kv_mode,
+            draft_loops,
+            spec_enabled,
+            gamma,
+        })
+    }
+}
+
+fn masked_argmax_dory2(logits: &[f32], allow: &leansonic_core::grammar::AllowBitset) -> u32 {
+    let mut best_val = f32::NEG_INFINITY;
+    let mut best_id = leansonic_core::dory2_gpu::DORY2_TOK_IM_END;
+    for (id, &v) in logits.iter().enumerate() {
+        if allow.is_allowed(id) && v > best_val {
+            best_val = v;
+            best_id = id as u32;
+        }
+    }
+    best_id
+}
+
+impl ServingBackend for Dory2ServingBackend {
+    fn backend_label(&self) -> String {
+        format!(
+            "blackwell-gpu:{} (dory2.0-4b-q8, K={}, kv={:?}, loop_draft={})",
+            self.device_name, self.default_num_loops, self.kv_mode, self.spec_enabled
+        )
+    }
+
+    fn model_ids(&self) -> Vec<String> {
+        vec![
+            "nvidia-nemotron-labs-dory2.0-4b".to_string(),
+            "dory2.0-4b".to_string(),
+        ]
+    }
+
+    fn supports_response_format_grammar(&self) -> bool {
+        true
+    }
+
+    fn generate(
+        &self,
+        req: &GenerationRequest,
+        slot_id: usize,
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<GenerationOutput, String> {
+        self.generate_stream_cancellable(
+            req,
+            slot_id,
+            Arc::new(AtomicBool::new(false)),
+            &mut |ev| {
+                if let StreamDelta::Visible(s) = ev {
+                    on_delta(s);
+                }
+            },
+        )
+    }
+
+    fn generate_stream_cancellable(
+        &self,
+        req: &GenerationRequest,
+        _slot_id: usize,
+        cancel: Arc<AtomicBool>,
+        on_event: &mut dyn FnMut(StreamDelta<'_>),
+    ) -> Result<GenerationOutput, String> {
+        let t0 = Instant::now();
+        let req_loops = req.num_loops.unwrap_or(self.default_num_loops);
+        if !dory2_valid_num_loops_1423_ir(req_loops as u64) {
+            return Err(format!("invalid num_loops={req_loops} (must be 1..=4)"));
+        }
+        let enable_thinking = !req.thinking_disabled();
+        let tool_choice_none = matches!(req.tool_choice, Some(ToolChoice::None));
+        let tools_active =
+            serving_tools_inject_active_1352_ir(!req.tools.is_empty(), tool_choice_none);
+
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "Dory2ServingBackend mutex poisoned".to_string())?;
+        guard.gpu.bind_cuda_ctx()?;
+
+        // Salt check: switch loop count dynamically with zero reload and isolated KV/GDP state
+        let cur_salt = (req_loops, self.kv_mode);
+        if guard.last_salt != cur_salt {
+            guard.gpu.set_num_loops(req_loops)?;
+            guard.gpu.set_kv_mode(self.kv_mode);
+            guard.last_salt = cur_salt;
+        }
+
+        let formatted_prompt = {
+            let structured = req.structured_turns();
+            if structured.is_empty() {
+                guard.gpu.tokenizer().format_chat_turns(
+                    &[leansonic_core::serving::ChatTurnRef {
+                        role: "user",
+                        content: &req.prompt,
+                        reasoning_content: "",
+                        tool_calls: &[],
+                    }],
+                    &req.tools,
+                    req.tool_choice.as_ref(),
+                    enable_thinking,
+                )
+            } else {
+                guard.gpu.tokenizer().format_chat_turns(
+                    &structured,
+                    &req.tools,
+                    req.tool_choice.as_ref(),
+                    enable_thinking,
+                )
+            }
+        };
+        let prompt_ids = guard.gpu.tokenizer().encode(&formatted_prompt);
+        let prompt_len = prompt_ids.len();
+        if prompt_len >= self.max_ctx {
+            return Err(format!(
+                "prompt length {prompt_len} exceeds Dory2 max_ctx {}",
+                self.max_ctx
+            ));
+        }
+        let max_new = req
+            .max_tokens
+            .clamp(1, self.max_ctx.saturating_sub(prompt_len));
+
+        let mut grammar = req.response_format.as_ref().and_then(|rf| {
+            CompiledGrammar::from_response_format_shared(
+                rf,
+                &self.grammar_vocab,
+                DORY2_STOP_TOKENS.to_vec(),
+                256,
+            )
+        });
+
+        let use_spec = grammar.is_none()
+            && dory2_loop_draft_enabled_1423_ir(
+                req_loops as u64,
+                self.draft_loops as u64,
+                self.spec_enabled,
+            );
+
+        let first_tok = guard.gpu.prefill_tokens(&prompt_ids, use_spec)?;
+
+        let mut in_think = enable_thinking;
+        let mut reasoning_ids: Vec<u32> = Vec::new();
+        let mut visible_ids: Vec<u32> = Vec::new();
+
+        let (all_generated, hit_stop) = if let Some(ref mut cg) = grammar {
+            let mut gen = Vec::with_capacity(max_new.min(4096));
+            let mut cur = if !in_think {
+                let logits = guard.gpu.read_last_logits()?;
+                masked_argmax_dory2(&logits, cg.allow_bitset())
+            } else {
+                first_tok
+            };
+            let mut stopped = false;
+            while gen.len() < max_new && !cancel.load(Ordering::Relaxed) {
+                if DORY2_STOP_TOKENS.contains(&cur) {
+                    stopped = true;
+                    break;
+                }
+                if cur == DORY2_TOK_THINK {
+                    in_think = true;
+                } else if cur == DORY2_TOK_THINK_END {
+                    in_think = false;
+                } else if in_think {
+                    reasoning_ids.push(cur);
+                } else {
+                    let _ = cg.advance_token(cur);
+                    visible_ids.push(cur);
+                }
+                gen.push(cur);
+                if gen.len() >= max_new {
+                    break;
+                }
+                let next_raw = guard.gpu.forward_token(cur)?;
+                cur = if !in_think {
+                    let logits = guard.gpu.read_last_logits()?;
+                    masked_argmax_dory2(&logits, cg.allow_bitset())
+                } else {
+                    next_raw
+                };
+            }
+            (gen, stopped)
+        } else {
+            let (gen, stopped, _stats) = guard.gpu.decode_loop_draft_streaming(
+                first_tok,
+                max_new,
+                self.gamma,
+                &DORY2_STOP_TOKENS,
+                &cancel,
+                |tok| {
+                    if tok == DORY2_TOK_THINK {
+                        in_think = true;
+                    } else if tok == DORY2_TOK_THINK_END {
+                        in_think = false;
+                    } else if in_think {
+                        reasoning_ids.push(tok);
+                    } else {
+                        visible_ids.push(tok);
+                    }
+                },
+            )?;
+            (gen, stopped)
+        };
+
+        let reasoning_content = guard
+            .gpu
+            .tokenizer()
+            .decode(&reasoning_ids)
+            .trim()
+            .to_string();
+        let raw_visible = guard.gpu.tokenizer().decode(&visible_ids);
+        let (visible_text, tool_calls_json) = if tools_active {
+            parse_dory2_xml_tool_calls(&raw_visible)
+        } else {
+            (raw_visible.trim().to_string(), Vec::new())
+        };
+
+        if !reasoning_content.is_empty() {
+            on_event(StreamDelta::Reasoning(&reasoning_content));
+        }
+        if !visible_text.is_empty() {
+            on_event(StreamDelta::Visible(&visible_text));
+        }
+
+        let finish_reason = if !tool_calls_json.is_empty() {
+            FinishReason::ToolCalls
+        } else if hit_stop {
+            FinishReason::Stop
+        } else {
+            FinishReason::Length
+        };
+
+        let usage = OpenAiUsage::with_cached_tokens(prompt_len, all_generated.len(), 0);
+        Ok(GenerationOutput {
+            model: "nvidia-nemotron-labs-dory2.0-4b".to_string(),
+            text: visible_text,
+            reasoning_content,
+            tool_calls_json,
+            token_ids: all_generated.into_iter().map(|t| t as usize).collect(),
+            step_logit_bits: Vec::new(),
+            prefill_chunks_executed: prompt_len.div_ceil(64),
+            finish_reason,
+            usage,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+}

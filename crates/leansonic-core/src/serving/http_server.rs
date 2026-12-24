@@ -3538,6 +3538,7 @@ mod salt_http_tests {
             top_p: 1.0,
             seed: 42,
             script_filter: None,
+            num_loops: None,
         };
         let mut sys_buf = String::new();
         let turns = req.structured_turns_with_tools(&mut sys_buf);
