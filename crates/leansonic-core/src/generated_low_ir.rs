@@ -3033,6 +3033,46 @@ pub const fn dory2_rollback_pos_1423_ir(pos_before: u64, accepted: u64) -> u64 {
     (pos_before).saturating_add(accepted)
 }
 
+/// Lean #1440 LowRustIR: true iff direct history write slice `base + rows <= 8`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_hist_write_valid_1440_ir(base: u64, rows: u64) -> bool {
+    (((base).saturating_add(rows)) <= (8u64))
+}
+
+/// Lean #1440 LowRustIR: true iff `draft_loops == 1` (single-loop draft bank layout).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_draft_direct_hist_enabled_1440_ir(draft_loops: u64) -> bool {
+    ((draft_loops) == (1u64))
+}
+
+/// Lean #1441 LowRustIR: deterministic Split-KV split count (`1` for short/batch, `2..=16` for long `B=1`).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_gqa_split_count_1441_ir(seq_len: u64, b: u64) -> u64 {
+    (if (((b) != (1u64)) || ((seq_len) < (512u64))) { 1u64 } else { (if (((match (seq_len).checked_div(256u64) { Some(v) => v, None => 0u64 })) < (2u64)) { 1u64 } else { (if ((16u64) < ((match (seq_len).checked_div(256u64) { Some(v) => v, None => 0u64 }))) { 16u64 } else { (match (seq_len).checked_div(256u64) { Some(v) => v, None => 0u64 }) }) }) })
+}
+
+/// Lean #1445 LowRustIR: D-coalesced 1-warp GDP state flat index `((hv * 64) + k) * 32 + d`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_gdp_state_idx_dcoalesced_1445_ir(hv: u64, k: u64, d: u64) -> u64 {
+    ((((hv).saturating_mul(64u64)).saturating_add(k)).saturating_mul(32u64)).saturating_add(d)
+}
+
+/// Lean #1447 LowRustIR: fail-closed `(num_loops, last_loop)` prefix cache salt match.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_prefix_salt_match_1447_ir(k1: u64, k2: u64, last1: bool, last2: bool) -> bool {
+    (((k1) == (k2)) && ((last1 && last2) || ((!(last1)) && (!(last2)))))
+}
+
 /// Lean #1425 LowRustIR: select closed chunk mode (0=CONST, 1=HUFF iff huff<raw, 2=RAW).
 #[inline]
 #[rustfmt::skip]
