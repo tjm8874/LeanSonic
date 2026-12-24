@@ -15,6 +15,7 @@ pub mod certified_head;
 pub mod config;
 pub mod cpu_governor;
 pub mod cuda_ffi;
+pub mod dory2_gpu;
 pub mod elastic_slot_pool;
 pub mod engine;
 pub mod engram_ssd;

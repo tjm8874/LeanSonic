@@ -2977,6 +2977,62 @@ pub const fn rfc8259_num_step_1426_ir(st: u64, b: u64) -> u64 {
     (if ((st) == (0u64)) { (if ((b) == (45u64)) { 1u64 } else { (if ((b) == (48u64)) { 2u64 } else { (if (((49u64) <= (b)) && ((b) <= (57u64))) { 3u64 } else { 14u64 }) }) }) } else { (if ((st) == (1u64)) { (if ((b) == (48u64)) { 2u64 } else { (if (((49u64) <= (b)) && ((b) <= (57u64))) { 3u64 } else { 14u64 }) }) } else { (if ((st) == (2u64)) { 13u64 } else { (if ((st) == (3u64)) { (if (((48u64) <= (b)) && ((b) <= (57u64))) { 3u64 } else { 13u64 }) } else { (if ((st) == (4u64)) { (if ((b) == (45u64)) { 5u64 } else { (if ((b) == (48u64)) { 6u64 } else { (if (((49u64) <= (b)) && ((b) <= (57u64))) { 7u64 } else { 14u64 }) }) }) } else { (if ((st) == (5u64)) { (if ((b) == (48u64)) { 6u64 } else { (if (((49u64) <= (b)) && ((b) <= (57u64))) { 7u64 } else { 14u64 }) }) } else { (if ((st) == (6u64)) { (if ((b) == (46u64)) { 8u64 } else { (if (((b) == (101u64)) || ((b) == (69u64))) { 10u64 } else { 13u64 }) }) } else { (if ((st) == (7u64)) { (if (((48u64) <= (b)) && ((b) <= (57u64))) { 7u64 } else { (if ((b) == (46u64)) { 8u64 } else { (if (((b) == (101u64)) || ((b) == (69u64))) { 10u64 } else { 13u64 }) }) }) } else { (if ((st) == (8u64)) { (if (((48u64) <= (b)) && ((b) <= (57u64))) { 9u64 } else { 14u64 }) } else { (if ((st) == (9u64)) { (if (((48u64) <= (b)) && ((b) <= (57u64))) { 9u64 } else { (if (((b) == (101u64)) || ((b) == (69u64))) { 10u64 } else { 13u64 }) }) } else { (if ((st) == (10u64)) { (if (((b) == (43u64)) || ((b) == (45u64))) { 11u64 } else { (if (((48u64) <= (b)) && ((b) <= (57u64))) { 12u64 } else { 14u64 }) }) } else { (if ((st) == (11u64)) { (if (((48u64) <= (b)) && ((b) <= (57u64))) { 12u64 } else { 14u64 }) } else { (if ((st) == (12u64)) { (if (((48u64) <= (b)) && ((b) <= (57u64))) { 12u64 } else { 13u64 }) } else { 14u64 }) }) }) }) }) }) }) }) }) }) }) }) })
 }
 
+/// Lean #1423 LowRustIR: true iff `1 <= k <= 4`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_valid_num_loops_1423_ir(k: u64) -> bool {
+    (((1u64) <= (k)) && ((k) <= (4u64)))
+}
+
+/// Lean #1423 LowRustIR: logical visited layers `28 + 24 * k`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_logical_layers_1423_ir(k: u64) -> u64 {
+    (28u64).saturating_add((24u64).saturating_mul(k))
+}
+
+/// Lean #1423 LowRustIR: true iff `want_spec && 1 <= draft_loops < num_loops <= 4`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_loop_draft_enabled_1423_ir(num_loops: u64, draft_loops: u64, want_spec: bool) -> bool {
+    (((want_spec && ((1u64) <= (draft_loops))) && ((draft_loops) < (num_loops))) && ((num_loops) <= (4u64)))
+}
+
+/// Lean #1423 LowRustIR: disjoint GDP slot index (`0..72`, per-loop even in `last_loop` mode).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_gdp_slot_idx_1423_ir(bank_is_draft: bool, block_kind: u64, local_idx: u64, loop_k: u64, num_loops: u64) -> u64 {
+    (if ((block_kind) == (0u64)) { local_idx } else { (if bank_is_draft { (if ((block_kind) == (1u64)) { (56u64).saturating_add(local_idx) } else { (67u64).saturating_add(local_idx) }) } else { (if ((block_kind) == (1u64)) { ((6u64).saturating_add((loop_k).saturating_mul(11u64))).saturating_add(local_idx) } else { ((6u64).saturating_add((num_loops).saturating_mul(11u64))).saturating_add(local_idx) }) }) })
+}
+
+/// Lean #1423 LowRustIR: disjoint Attention KV slot index (`0..18`, collapsing only recurrent layers in `last_loop` mode).
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_attn_slot_idx_1423_ir(bank_is_draft: bool, last_loop: bool, block_kind: u64, local_idx: u64, loop_k: u64, num_loops: u64) -> u64 {
+    (if ((block_kind) == (0u64)) { local_idx } else { (if bank_is_draft { (if ((block_kind) == (1u64)) { (15u64).saturating_add(local_idx) } else { (18u64).saturating_add(local_idx) }) } else { (if ((block_kind) == (1u64)) { ((2u64).saturating_add((if last_loop { 0u64 } else { (loop_k).saturating_mul(3u64) }))).saturating_add(local_idx) } else { ((2u64).saturating_add((if last_loop { 3u64 } else { (num_loops).saturating_mul(3u64) }))).saturating_add(local_idx) }) }) })
+}
+
+/// Lean #1423 LowRustIR: false for GGUF (`ssm_a` already stores `-exp(A_log)`), true for raw safetensors.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_gdp_needs_neg_exp_1423_ir(is_gguf: bool) -> bool {
+    (!(is_gguf))
+}
+
+/// Lean #1423 LowRustIR: exact post-verify rollback position `pos_before + accepted`.
+#[inline]
+#[rustfmt::skip]
+#[allow(clippy::too_many_arguments, clippy::collapsible_else_if, clippy::double_parens, unused_parens)]
+pub const fn dory2_rollback_pos_1423_ir(pos_before: u64, accepted: u64) -> u64 {
+    (pos_before).saturating_add(accepted)
+}
+
 /// SSOT #1116: collision-free non-negative MTP CUDA-graph cache key.
 #[inline]
 #[rustfmt::skip]

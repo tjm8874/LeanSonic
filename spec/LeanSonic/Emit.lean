@@ -59,6 +59,7 @@ import LeanSonic.Proofs.TilePartitionResolve1414
 import LeanSonic.Proofs.NemoChonkMtpGpuChain1421
 import LeanSonic.Proofs.NemoChonkSparseTile1422
 import LeanSonic.Proofs.Rfc8259Number1426
+import LeanSonic.Proofs.Dory2LoopSpec1423
 import LeanSonic.Proofs.CertHeadAndInk2MtpSsot1274
 import LeanSonic.Proofs.NemoChonkV381Ssot1285
 import LeanSonic.Proofs.MuseGlimmerV381PerfSsot
@@ -925,6 +926,33 @@ def emitRustSpec : String :=
     , "/// SSOT RFC 8259 Section 6 JSON integer/number DFA state codes (`#1426`)."
     , "pub const RFC8259_DELEGATE_PARENT_1426_SSOT: u64 = " ++ toString LeanSonic.Proofs.Rfc8259Number1426.rfc8259DelegateParent1426 ++ ";"
     , "pub const RFC8259_REJECT_1426_SSOT: u64 = " ++ toString LeanSonic.Proofs.Rfc8259Number1426.rfc8259Reject1426 ++ ";"
+    , ""
+    , "/// SSOT NVIDIA-Nemotron-Labs-Dory2.0-4B Elastic Latent Recurrence constants (`#1423`)."
+    , "pub const DORY2_VOCAB_1423_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2LoopSpec1423.dory2Vocab1423 ++ ";"
+    , "pub const DORY2_HIDDEN_1423_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2LoopSpec1423.dory2Hidden1423 ++ ";"
+    , "pub const DORY2_FFN_1423_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2LoopSpec1423.dory2Ffn1423 ++ ";"
+    , "pub const DORY2_MAX_POS_1423_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2LoopSpec1423.dory2MaxPos1423 ++ ";"
+    , "pub const DORY2_PHYS_LAYERS_1423_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2LoopSpec1423.dory2PhysLayers1423 ++ ";"
+    , "pub const DORY2_INPUT_LAYERS_1423_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2LoopSpec1423.dory2InputLayers1423 ++ ";"
+    , "pub const DORY2_RECURRENT_LAYERS_1423_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2LoopSpec1423.dory2RecurrentLayers1423 ++ ";"
+    , "pub const DORY2_OUTPUT_LAYERS_1423_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2LoopSpec1423.dory2OutputLayers1423 ++ ";"
+    , "pub const DORY2_MAX_LOOPS_1423_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2LoopSpec1423.dory2MaxLoops1423 ++ ";"
+    , "pub const DORY2_DEFAULT_LOOPS_1423_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2LoopSpec1423.dory2DefaultLoops1423 ++ ";"
+    , "pub const DORY2_COND_DIM_1423_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2LoopSpec1423.dory2CondDim1423 ++ ";"
+    , "pub const DORY2_ADAPTER_RANK_1423_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2LoopSpec1423.dory2AdapterRank1423 ++ ";"
+    , "pub const DORY2_ATTN_HEADS_1423_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2LoopSpec1423.dory2AttnHeads1423 ++ ";"
+    , "pub const DORY2_ATTN_KV_HEADS_1423_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2LoopSpec1423.dory2AttnKvHeads1423 ++ ";"
+    , "pub const DORY2_ATTN_HEAD_DIM_1423_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2LoopSpec1423.dory2AttnHeadDim1423 ++ ";"
+    , "pub const DORY2_GDP_V_HEADS_1423_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2LoopSpec1423.dory2GdpVHeads1423 ++ ";"
+    , "pub const DORY2_GDP_V_HEAD_DIM_1423_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2LoopSpec1423.dory2GdpVHeadDim1423 ++ ";"
+    , "pub const DORY2_GDP_K_HEADS_1423_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2LoopSpec1423.dory2GdpKHeads1423 ++ ";"
+    , "pub const DORY2_GDP_K_HEAD_DIM_1423_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2LoopSpec1423.dory2GdpKHeadDim1423 ++ ";"
+    , "pub const DORY2_GDP_HOUSEHOLDER_1423_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2LoopSpec1423.dory2GdpHouseholder1423 ++ ";"
+    , "pub const DORY2_CONV_KERNEL_1423_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2LoopSpec1423.dory2ConvKernel1423 ++ ";"
+    , "pub const DORY2_CONV_CHANNELS_1423_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2LoopSpec1423.dory2ConvChannels1423 ++ ";"
+    , "pub const DORY2_TOTAL_GDP_SLOTS_1423_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2LoopSpec1423.dory2TotalGdpSlots1423 ++ ";"
+    , "pub const DORY2_TOTAL_ATTN_SLOTS_1423_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2LoopSpec1423.dory2TotalAttnSlots1423 ++ ";"
+    , "pub const DORY2_Q8_BLOCK_1423_SSOT: usize = " ++ toString LeanSonic.Proofs.Dory2LoopSpec1423.dory2Q8Block1423 ++ ";"
     , "pub const NC_PREFIX_REGION_COUNT_1385_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingHardening1275_1276.ncPrefixRegionCount1385 ++ ";"
     , "pub const NC_PREFIX_GDP_STATE_BYTES_1385_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingHardening1275_1276.ncPrefixGdpStateBytes1385 ++ ";"
     , "pub const NC_PREFIX_GDP_CONV_BYTES_1385_SSOT: usize = " ++ toString LeanSonic.Proofs.ServingHardening1275_1276.ncPrefixGdpConvBytes1385 ++ ";"
@@ -2428,6 +2456,7 @@ def main (args : List String) : IO UInt32 := do
         LeanSonic.Proofs.NemoChonkMtpGpuChain1421.nemoChonkMtpGpuChain1421Fns ++
         LeanSonic.Proofs.NemoChonkSparseTile1422.nemoChonkSparseTile1422Fns ++
         LeanSonic.Proofs.Rfc8259Number1426.rfc8259Number1426Fns ++
+        LeanSonic.Proofs.Dory2LoopSpec1423.dory2LoopSpec1423Fns ++
         LeanSonic.Proofs.Qwen4MtpSsot1116.qwen4MtpSsot1116Fns ++
         LeanSonic.Proofs.SpecDecodeClusterSsot1366.specDecodeClusterSsot1366Fns ++
         LeanSonic.Proofs.SpecDecodeClusterTree1366.specDecodeClusterTree1366Fns ++

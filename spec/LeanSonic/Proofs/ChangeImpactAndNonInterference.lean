@@ -974,6 +974,17 @@ def kernelFamilyCatalog : List KernelFamilySpec :=
         , { file := "spec/LeanSonic/Proofs/NemoChonk.lean", declName := "LeanSonic.Proofs.NemoChonk.nc_gdp_state_exact_24mib_1270" } ]
     , minTestCmd    := "cargo test -p leansonic-core nemochonk"
     , minBenchCmd   := "./target/release/leansonic verify-parity" }
+  , { prefixPattern := "dory2_"
+    , component     := .commonHeaders
+    , stage         := "Dory2::Target+LoopDraft (52-phys/124-logical Elastic Loops K=1..4, 3-Householder GDP, NoPE GQA & W8A8/DP4A; see Dory2LoopSpec1423.lean)"
+    , cudaUnit      := "kernels/dory2_sm120.cu"
+    , rustCallers   := "crates/leansonic-core/src/dory2_gpu/mod.rs"
+    , leanTheorems  :=
+        [ { file := "spec/LeanSonic/Core/MathAndIsa.lean", declName := "LeanSonic.Core.MathAndIsa.butterfly_reduce4_0ulp_exact" }
+        , { file := "spec/LeanSonic/Core/MathAndIsa.lean", declName := "LeanSonic.Core.MathAndIsa.smem_interval_boundary_exact" }
+        , { file := "spec/LeanSonic/Proofs/GrammarBitset/CoreAndBitset.lean", declName := "LeanSonic.Proofs.GrammarBitset.masked_argmax_sound" } ]
+    , minTestCmd    := "cargo test -p leansonic-core dory2_gpu"
+    , minBenchCmd   := "python3 tools/bench_tool_usage_6models_1423.py --bin ./target/release/leansonic --only dory2_4b" }
   ]
 
 /-- Theorem 4A (`Issue #505` Pillar 2): Every registered kernel family maps to at least one

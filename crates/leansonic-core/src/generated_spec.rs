@@ -863,6 +863,33 @@ pub const NC_SPARSE_TILE_VOCAB_1422_SSOT: usize = 262144;
 /// SSOT RFC 8259 Section 6 JSON integer/number DFA state codes (`#1426`).
 pub const RFC8259_DELEGATE_PARENT_1426_SSOT: u64 = 13;
 pub const RFC8259_REJECT_1426_SSOT: u64 = 14;
+
+/// SSOT NVIDIA-Nemotron-Labs-Dory2.0-4B Elastic Latent Recurrence constants (`#1423`).
+pub const DORY2_VOCAB_1423_SSOT: usize = 131072;
+pub const DORY2_HIDDEN_1423_SSOT: usize = 3072;
+pub const DORY2_FFN_1423_SSOT: usize = 12288;
+pub const DORY2_MAX_POS_1423_SSOT: usize = 262144;
+pub const DORY2_PHYS_LAYERS_1423_SSOT: usize = 52;
+pub const DORY2_INPUT_LAYERS_1423_SSOT: usize = 14;
+pub const DORY2_RECURRENT_LAYERS_1423_SSOT: usize = 24;
+pub const DORY2_OUTPUT_LAYERS_1423_SSOT: usize = 14;
+pub const DORY2_MAX_LOOPS_1423_SSOT: usize = 4;
+pub const DORY2_DEFAULT_LOOPS_1423_SSOT: usize = 4;
+pub const DORY2_COND_DIM_1423_SSOT: usize = 256;
+pub const DORY2_ADAPTER_RANK_1423_SSOT: usize = 256;
+pub const DORY2_ATTN_HEADS_1423_SSOT: usize = 24;
+pub const DORY2_ATTN_KV_HEADS_1423_SSOT: usize = 8;
+pub const DORY2_ATTN_HEAD_DIM_1423_SSOT: usize = 128;
+pub const DORY2_GDP_V_HEADS_1423_SSOT: usize = 96;
+pub const DORY2_GDP_V_HEAD_DIM_1423_SSOT: usize = 32;
+pub const DORY2_GDP_K_HEADS_1423_SSOT: usize = 8;
+pub const DORY2_GDP_K_HEAD_DIM_1423_SSOT: usize = 64;
+pub const DORY2_GDP_HOUSEHOLDER_1423_SSOT: usize = 3;
+pub const DORY2_CONV_KERNEL_1423_SSOT: usize = 4;
+pub const DORY2_CONV_CHANNELS_1423_SSOT: usize = 11264;
+pub const DORY2_TOTAL_GDP_SLOTS_1423_SSOT: usize = 73;
+pub const DORY2_TOTAL_ATTN_SLOTS_1423_SSOT: usize = 19;
+pub const DORY2_Q8_BLOCK_1423_SSOT: usize = 32;
 pub const NC_PREFIX_REGION_COUNT_1385_SSOT: usize = 66;
 pub const NC_PREFIX_GDP_STATE_BYTES_1385_SSOT: usize = 786432;
 pub const NC_PREFIX_GDP_CONV_BYTES_1385_SSOT: usize = 202752;

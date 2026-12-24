@@ -1833,6 +1833,8 @@ pub struct GenerationRequest {
     pub seed: u64,
     /// Optional per-request `ScriptGuard` override (`"off" | "ja" | "auto"`, `#614`).
     pub script_filter: Option<ScriptFilterMode>,
+    /// Optional per-request Dory2.0 loop count (`1..=4`, accepts `"num_loops"` or `"vllm_xargs.num_loops"`, `#1423`).
+    pub num_loops: Option<usize>,
 }
 
 impl GenerationRequest {
@@ -3204,6 +3206,10 @@ pub fn parse_openai_generation_request(
     } else {
         None
     };
+    let num_loops = extract_json_usize(body, "num_loops").or_else(|| {
+        find_json_key_value_start(body, "vllm_xargs")
+            .and_then(|pos| extract_json_usize(&body[pos..], "num_loops"))
+    });
 
     if let Some(raw_prompt) = extract_json_string(body, "prompt") {
         return Ok(GenerationRequest {
@@ -3226,6 +3232,7 @@ pub fn parse_openai_generation_request(
             top_p,
             seed,
             script_filter,
+            num_loops,
         });
     }
 
@@ -3348,6 +3355,7 @@ pub fn parse_openai_generation_request(
         top_p,
         seed,
         script_filter,
+        num_loops,
     })
 }
 
