@@ -353,6 +353,10 @@ def audit_ptx_fp_contract(loc: str, raw_body: str) -> list[str]:
                 violations.append(
                     f"{loc}: @ptx_fp_mode=ieee_rne_no_ftz rejects `{full_op}` (#1247)"
                 )
+            elif op in ("add", "sub", "mul") and "rn" not in mods:
+                violations.append(
+                    f"{loc}: D-UNF violation under @ptx_fp_mode=ieee_rne_no_ftz: `{full_op}` lacks explicit `.rn` rounding modifier (allows silent ptxas FMA contraction, #1450)"
+                )
         elif mode == "approx_allowed":
             if op in PTX_FP_ARITH_OPS:
                 if has_ftz or has_approx or has_non_rne:
@@ -2402,6 +2406,132 @@ def run_self_test() -> int:
     )
     if run_self_test_1326_1327() != 0:
         return 1
+    if run_self_test_1450() != 0:
+        return 1
+    return 0
+
+
+RE_IMPURE_PREMISE_1450 = re.compile(r"\.(?:threadTraceDep|ptxInternalReg|semanticOutcome)\b")
+RE_DEPARTURE_ENTRY_1450 = re.compile(r"entryId\s*:=\s*\"([^\"]+)\"([^}]*)\}")
+RE_DEPARTURE_DIR_1450 = re.compile(r"\bdir\s*:=\s*\.(stricter|looser|both)\b")
+RE_REALIZABLE_DEF_1450 = re.compile(
+    r"def\s+(witness[A-Za-z0-9_]+)\s*:\s*RealizableContract1450\s*:=\s*\{([\s\S]*?)hRealizable\s*:=[^\n]*\}"
+)
+
+
+def audit_lean_ptx_contract_surface_1450(spec_text: str, label: str = "PtxContractPurityAndFloat1450.lean") -> list[str]:
+    """Lachesis `ContractLint` + `Realizable` + `DepartureDir` (`SURFACE`) static verifier (#1450)."""
+    violations: list[str] = []
+    # 1. Verify every RealizableContract1450 witness uses only pure LaunchPremise constructors.
+    witnesses = list(RE_REALIZABLE_DEF_1450.finditer(spec_text))
+    if not witnesses:
+        violations.append(f"{label}: missing RealizableContract1450 non-vacuity witnesses (#1450)")
+    for wm in witnesses:
+        wname, wbody = wm.group(1), wm.group(2)
+        impure = RE_IMPURE_PREMISE_1450.search(wbody)
+        if impure:
+            violations.append(
+                f"{label}: ContractLint violation in `{wname}`: impure premise `{impure.group(0)}` references execution state/trace (#1450)"
+            )
+    # 2. Verify every DepartureEntry1450 declares an explicit DepartureDir (stricter/looser/both).
+    m_ledger = re.search(r"def\s+ptxDepartureLedger1450\s*:\s*List\s+DepartureEntry1450\s*:=\s*\[([\s\S]*?)\n\s*\]", spec_text)
+    if not m_ledger:
+        violations.append(f"{label}: missing ptxDepartureLedger1450 (#1450)")
+    else:
+        ledger_body = m_ledger.group(1)
+        entries = list(RE_DEPARTURE_ENTRY_1450.finditer(ledger_body))
+        if not entries:
+            violations.append(f"{label}: ptxDepartureLedger1450 has 0 entries (#1450)")
+        seen_dirs: set[str] = set()
+        for em in entries:
+            eid, ebody = em.group(1), em.group(2)
+            dm = RE_DEPARTURE_DIR_1450.search(ebody)
+            if not dm:
+                violations.append(
+                    f"{label}: DepartureEntry `{eid}` missing valid `dir := .(stricter|looser|both)` (#1450)"
+                )
+            else:
+                seen_dirs.add(dm.group(1))
+        if len(seen_dirs) < 3:
+            violations.append(
+                f"{label}: ptxDepartureLedger1450 must cover stricter/looser/both (saw {sorted(seen_dirs)}, #1450)"
+            )
+    # 3. Verify trustedClosureManifest1450 is present and non-empty.
+    m_manifest = re.search(r"def\s+trustedClosureManifest1450\s*:\s*List\s+String\s*:=\s*\[([\s\S]*?)\]", spec_text)
+    if not m_manifest or not re.findall(r'"([^"]+)"', m_manifest.group(1)):
+        violations.append(f"{label}: missing or empty trustedClosureManifest1450 (#1450)")
+    return violations
+
+
+def run_self_test_1450() -> int:
+    """Planted-fault mutation-killing self-test for Issue #1450 (Lachesis ContractLint / SURFACE / D-UNF)."""
+    # 1. D-UNF explicit rounding clean vs mutant PTX
+    clean_dunf = """
+    .version 8.7
+    .target sm_120a
+    .address_size 64
+    .visible .entry k_dunf_clean(.param .u64 out) {
+        // @ptx_fp_mode = ieee_rne_no_ftz
+        .reg .f32 %f<4>;
+        mul.rn.f32 %f2, %f0, %f1;
+        add.rn.f32 %f3, %f2, %f1;
+        sub.rn.f32 %f3, %f3, %f0;
+        ret;
+    }
+    """
+    res_clean = audit_ptx_text("clean_dunf_1450.ptx", clean_dunf)
+    if res_clean:
+        print(f"[FAIL] #1450 clean D-UNF PTX rejected: {res_clean}", file=sys.stderr)
+        return 1
+    dunf_mutants = [
+        ("dunf_bare_mul_f32_1450.ptx", clean_dunf.replace("mul.rn.f32", "mul.f32")),
+        ("dunf_bare_add_f32_1450.ptx", clean_dunf.replace("add.rn.f32", "add.f32")),
+        ("dunf_bare_sub_f32_1450.ptx", clean_dunf.replace("sub.rn.f32", "sub.f32")),
+        ("dunf_mul_ftz_1450.ptx", clean_dunf.replace("mul.rn.f32", "mul.rn.ftz.f32")),
+    ]
+    for name, src in dunf_mutants:
+        res = audit_ptx_text(name, src)
+        if not res:
+            print(f"[FAIL] #1450 D-UNF mutant `{name}` was NOT caught!", file=sys.stderr)
+            return 1
+
+    # 2. ContractLint / Realizable / DepartureDir planted-fault mutants
+    clean_spec = """
+def witnessClean1450 : RealizableContract1450 :=
+  { kernelName := "k_clean"
+    premise := sm120StandardLaunchPremise1450 65536
+    witness := { gridX := 1, gridY := 1, gridZ := 1, threadsPerCta := 128, smemBytes := 1024, barId := 0, numStages := 2, stageStrideBytes := 512, waitGroupN := 0 }
+    hPure := by decide
+    hRealizable := by decide }
+
+def ptxDepartureLedger1450 : List DepartureEntry1450 :=
+  [ { entryId := "D1", modelRef := "M1", ptxIsaClause := "C1", dir := .stricter, rationale := "R1" }
+  , { entryId := "D2", modelRef := "M2", ptxIsaClause := "C2", dir := .looser, rationale := "R2" }
+  , { entryId := "D3", modelRef := "M3", ptxIsaClause := "C3", dir := .both, rationale := "R3" }
+  ]
+
+def trustedClosureManifest1450 : List String :=
+  [ "LeanSonic.Core.HardwareAxioms" ]
+"""
+    if audit_lean_ptx_contract_surface_1450(clean_spec, "clean_1450.lean"):
+        print("[FAIL] #1450 clean Lachesis surface rejected!", file=sys.stderr)
+        return 1
+    surface_mutants = [
+        ("impure_trace_1450.lean", clean_spec.replace("sm120StandardLaunchPremise1450 65536", ".threadTraceDep 0")),
+        ("impure_reg_1450.lean", clean_spec.replace("sm120StandardLaunchPremise1450 65536", ".ptxInternalReg 4")),
+        ("impure_outcome_1450.lean", clean_spec.replace("sm120StandardLaunchPremise1450 65536", ".semanticOutcome 42")),
+        ("missing_dep_dir_1450.lean", clean_spec.replace("dir := .stricter", "dir := .unknown")),
+        ("empty_manifest_1450.lean", clean_spec.replace('[ "LeanSonic.Core.HardwareAxioms" ]', "[]")),
+    ]
+    for name, src in surface_mutants:
+        res = audit_lean_ptx_contract_surface_1450(src, name)
+        if not res:
+            print(f"[FAIL] #1450 Lachesis surface mutant `{name}` was NOT caught!", file=sys.stderr)
+            return 1
+    print(
+        f"[PASS] Lachesis ContractLint / SURFACE / D-UNF self-test (#1450): "
+        f"2 clean + {len(dunf_mutants) + len(surface_mutants)} mutants verified (100% kill rate)."
+    )
     return 0
 
 
@@ -2475,6 +2605,18 @@ def main() -> int:
 
     # Issue #1040: verify Qwen4 Rust host launch registry wiring & bar.sync bounds on every CPU Gate 2 run
     all_violations.extend(audit_qwen4_rust_launch_wiring(args.root))
+
+    # Issue #1450: verify Lachesis ContractLint purity, Realizable witnesses, DepartureDir ledger & trusted closure
+    spec_1450 = args.root / "spec" / "LeanSonic" / "Proofs" / "PtxContractPurityAndFloat1450.lean"
+    if not spec_1450.is_file():
+        all_violations.append("missing spec/LeanSonic/Proofs/PtxContractPurityAndFloat1450.lean (#1450)")
+    else:
+        all_violations.extend(
+            audit_lean_ptx_contract_surface_1450(
+                spec_1450.read_text(encoding="utf-8", errors="replace"),
+                spec_1450.relative_to(args.root).as_posix(),
+            )
+        )
 
     if all_violations:
         print(f"[FAIL] PTX Lean kernel safety audit found {len(all_violations)} violation(s):", file=sys.stderr)
