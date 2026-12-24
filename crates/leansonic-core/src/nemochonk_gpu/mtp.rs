@@ -15,7 +15,8 @@ use crate::cuda_ffi::{check_cu, CUdeviceptr, CudaContextHandle, DeviceBuf};
 use crate::generated_low_ir::{
     nc_dsa_use_split_kv_1387_ir, nc_dsa_use_topk_1387_ir,
     nc_dual_split_promoted_byte_offset_1319_ir, nc_dual_split_should_split_1319_ir,
-    nc_gdp_rollback_action_1270_ir, nc_mtp_cert_head_eligible_1387_ir, nc_mtp_skip_logits_1387_ir,
+    nc_gdp_rollback_action_1270_ir, nc_mtp_cert_head_eligible_1387_ir,
+    nc_mtp_chain_draft_out_slot_1421_ir, nc_mtp_skip_logits_1387_ir,
     nc_offload_all_resident_1387_ir, nc_offload_has_gpu_work_1387_ir,
     nc_offload_wait_dma_before_moe_1387_ir, nc_ratio_denom_valid_1387_ir,
     nc_rollback_is_replay_1387_ir, nc_rollback_is_swap_1387_ir, nc_verify_ckpt_needs_grow_1387_ir,
@@ -515,6 +516,80 @@ impl NemoChonkGpuEngine {
         kv_pos: usize,
         compute_logits: bool,
     ) -> Result<Option<(u32, f32)>, String> {
+        let out_tok_ptr = self.out_tok_dev.ptr;
+        let has_logits = self.enqueue_mtp_single_step_inner(
+            mtp,
+            h_ptr,
+            h_is_bf16,
+            tok_id,
+            None,
+            out_tok_ptr,
+            kv_pos,
+            compute_logits,
+        )?;
+        if !has_logits {
+            return Ok(None);
+        }
+        self.ctx.sync_compute()?;
+        let mut out_bytes = [0u8; 4];
+        self.out_tok_dev.copy_to_host_bytes(&mut out_bytes)?;
+        // Issue #1421 Arm C control (`mtp_gpu_chain_mode == 2`): skips ONLY the `4 B` margin D2H
+        // when `mtp_adaptive_tau <= 0.0`, keeping the per-step `sync_compute()` + ID D2H intact.
+        let margin = if nc_mtp_cert_head_eligible_1387_ir(
+            self.cert_head_active(),
+            self.mtp_adaptive_tau <= 0.0,
+        ) || (self.mtp_gpu_chain_mode == 2 && self.mtp_adaptive_tau <= 0.0)
+        {
+            0.0f32
+        } else {
+            let mut m_bytes = [0u8; 4];
+            self.out_margin_dev.copy_to_host_bytes(&mut m_bytes)?;
+            f32::from_le_bytes(m_bytes)
+        };
+        Ok(Some((u32::from_le_bytes(out_bytes), margin)))
+    }
+
+    /// Issue `#1421`: Enqueues ONE device-chained native MTP draft step `step_j` (`0..d-1`)
+    /// onto `compute_stream` without any host stream synchronization or D2H readback.
+    /// Step `0` writes `cur_tok` to `prefill_tok_ids_dev[0]`; step `j` reads `prefill_tok_ids_dev[j]`
+    /// (for `j > 0`) and writes its greedy draft token ID to `prefill_tok_ids_dev[j + 1]`.
+    pub(crate) fn enqueue_mtp_chain_draft_step(
+        &mut self,
+        h_ptr: CUdeviceptr,
+        h_is_bf16: bool,
+        cur_tok: u32,
+        step_j: usize,
+        kv_pos: usize,
+    ) -> Result<(), String> {
+        let mut mtp = self.mtp.take().ok_or("native MTP layer not loaded")?;
+        let out_slot = nc_mtp_chain_draft_out_slot_1421_ir(step_j as u64);
+        let out_tok_ptr = self.prefill_tok_ids_dev.ptr + out_slot * 4;
+        let res = self.enqueue_mtp_single_step_inner(
+            &mut mtp,
+            h_ptr,
+            h_is_bf16,
+            cur_tok,
+            Some(step_j),
+            out_tok_ptr,
+            kv_pos,
+            true,
+        );
+        self.mtp = Some(mtp);
+        res.map(|_| ())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_mtp_single_step_inner(
+        &mut self,
+        mtp: &mut NcMtpLayerGpu,
+        h_ptr: CUdeviceptr,
+        h_is_bf16: bool,
+        tok_id: u32,
+        chain_step_j: Option<usize>,
+        out_tok_ptr: CUdeviceptr,
+        kv_pos: usize,
+        compute_logits: bool,
+    ) -> Result<bool, String> {
         let stream = self.ctx.compute_stream;
         let seq_len = kv_pos + 1;
         let e_first = i32::from(mtp.e_first);
@@ -522,7 +597,41 @@ impl NemoChonkGpuEngine {
 
         unsafe {
             // 1. Concat [RMSNorm(e, mtp_norm_e), RMSNorm(h, mtp_norm_h)] -> concat_bf16 [6144]
-            {
+            if let Some(step_j) = chain_step_j {
+                let mut p_h = h_ptr;
+                let mut p_emb = self.tok_embd.dev_ptr();
+                let mut p_ids = self.prefill_tok_ids_dev.ptr;
+                let mut tid = tok_id;
+                let mut sj = step_j as i32;
+                let mut vsz = NC_VOCAB as u32;
+                let mut p_nh = mtp.mtp_norm_h.ptr;
+                let mut p_ne = mtp.mtp_norm_e.ptr;
+                let mut p_out = mtp.concat_bf16.ptr;
+                let mut eps = NC_EPS_RMS;
+                let mut ef = e_first;
+                let mut hb = h_bf16_flag;
+                let mut args: [*mut c_void; 12] = [
+                    (&mut p_h as *mut CUdeviceptr).cast(),
+                    (&mut p_emb as *mut CUdeviceptr).cast(),
+                    (&mut p_ids as *mut CUdeviceptr).cast(),
+                    (&mut tid as *mut u32).cast(),
+                    (&mut sj as *mut i32).cast(),
+                    (&mut vsz as *mut u32).cast(),
+                    (&mut p_nh as *mut CUdeviceptr).cast(),
+                    (&mut p_ne as *mut CUdeviceptr).cast(),
+                    (&mut p_out as *mut CUdeviceptr).cast(),
+                    (&mut eps as *mut f32).cast(),
+                    (&mut ef as *mut i32).cast(),
+                    (&mut hb as *mut i32).cast(),
+                ];
+                self.launch_raw(
+                    self.fns.mtp_concat_norm_chain,
+                    (1, 1, 1),
+                    (256, 1, 1),
+                    &mut args,
+                    stream,
+                )?;
+            } else {
                 let mut p_h = h_ptr;
                 let mut p_emb = self.tok_embd.dev_ptr();
                 let mut tid = tok_id;
@@ -683,7 +792,7 @@ impl NemoChonkGpuEngine {
             // KV-only fast path (`!compute_logits`): K/V/idx_K caches are now updated at `kv_pos`;
             // skip DSA attention, router, 10 routed MoE experts, shared FFN, and LM head (~18x faster)!
             if nc_mtp_skip_logits_1387_ir(compute_logits) {
-                return Ok(None);
+                return Ok(false);
             }
             let (topk_ptr, n_attend) = if nc_dsa_use_topk_1387_ir(seq_len as u64) {
                 self.launch_dsa_indexer_single_raw(
@@ -1173,17 +1282,19 @@ impl NemoChonkGpuEngine {
             }
 
             if nc_mtp_skip_logits_1387_ir(compute_logits) {
-                return Ok(None);
+                return Ok(false);
             }
             self.logits_valid = false;
-            if nc_mtp_cert_head_eligible_1387_ir(
-                self.cert_head_active(),
-                self.mtp_adaptive_tau <= 0.0,
-            ) {
+            if chain_step_j.is_none()
+                && nc_mtp_cert_head_eligible_1387_ir(
+                    self.cert_head_active(),
+                    self.mtp_adaptive_tau <= 0.0,
+                )
+            {
                 // Issue #1388: `0-ULP` Cauchy-Schwarz Certified Proxy LM Head for MTP draft step
                 // (saves `1.61 GB -> 453 MiB` BF16 / `830 MB -> 453 MiB` MXFP8 LM-head read per draft).
                 if let Some(ch) = self.cert_head.as_ref() {
-                    ch.enqueue_greedy(self.x_buf.ptr, self.out_tok_dev.ptr, 0, 1, 0, stream)?;
+                    ch.enqueue_greedy(self.x_buf.ptr, out_tok_ptr, 0, 1, 0, stream)?;
                 }
             } else {
                 // 10. Shared LM head (`output_weight`) + 2-stage deterministic argmax + confidence margin
@@ -1220,7 +1331,7 @@ impl NemoChonkGpuEngine {
                 {
                     let mut p_bv = self.argmax_vals.ptr;
                     let mut p_bi = self.argmax_ids.ptr;
-                    let mut p_out = self.out_tok_dev.ptr;
+                    let mut p_out = out_tok_ptr;
                     let mut p_m = self.out_margin_dev.ptr;
                     let mut pn = n_blocks_arg as i32;
                     let mut args: [*mut c_void; 5] = [
@@ -1240,20 +1351,7 @@ impl NemoChonkGpuEngine {
                 }
             }
         }
-        self.ctx.sync_compute()?;
-        let mut out_bytes = [0u8; 4];
-        self.out_tok_dev.copy_to_host_bytes(&mut out_bytes)?;
-        let margin = if nc_mtp_cert_head_eligible_1387_ir(
-            self.cert_head_active(),
-            self.mtp_adaptive_tau <= 0.0,
-        ) {
-            0.0f32
-        } else {
-            let mut m_bytes = [0u8; 4];
-            self.out_margin_dev.copy_to_host_bytes(&mut m_bytes)?;
-            f32::from_le_bytes(m_bytes)
-        };
-        Ok(Some((u32::from_le_bytes(out_bytes), margin)))
+        Ok(true)
     }
 
     /// Commits or rolls back GDP + conv + KV position after `verify_tokens_batch(&cands, mode)`
